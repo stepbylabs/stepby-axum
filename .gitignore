@@ -93,3 +93,9 @@ data/*.db.bak*
 /commit_msg*.txt
 /_m.txt
 /scripts/_tmp_*.py
+
+# 取证件与盘上变异的备份区（b150 收口：`_scratch/` 此前在两子仓**都未被忽略**——
+# 历轮把变异日志、`.orig` 备份、以及 ㉕ 那种 113 MB 级 exe 对账副本都放这里，
+# 一次 `git add -A` 就会把证据链（含二进制）提进仓；根仓 `/.gitignore:67` 早就忽略了同名目录，
+# 两子仓漏了这一条属于"同一件事写两处必然漂"的又一形态（AGENTS ㉘）。
+/_scratch/

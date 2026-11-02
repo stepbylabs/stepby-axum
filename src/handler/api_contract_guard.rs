@@ -1,6 +1,6 @@
 //! API 出口契约总锁（批七十四 轮 27，§一.4/§一.5/§一.16）
 //!
-//! 四族判据，全部是**反向**判据（问"该做的都做了吗"，不是"做了的对吗"）：
+//! 五族判据，全部是**反向**判据（问"该做的都做了吗"，不是"做了的对吗"）：
 //!
 //! 1. **错误/成功体契约**（C.8）：handler 不得手搓 `{"code":200,"msg":"ok"}`，
 //!    也不得把返回类型写成 `Result<Json<serde_json::Value>, _>`。手搓体绕过 i18n、
@@ -20,6 +20,16 @@
 //!    写在一个从未校验的 DTO 上，视觉效果与"已校验"完全相同，测试也照样绿——它是**静默的死规则**。
 //!    实测本批抓到 4 条（`BindOauthDto.handoff` / `ReportStatusDto.status` / `SubStatusDto.status` /
 //!    `FlowGraphSubmitDto.{flow_code,title}`），全部已改为 `ValidatedJson`。
+//! 5. **裸 SQL 的解码失败不得被折成默认值**（批一百五十 项 34）：`QueryResult::try_get` 返回
+//!    `Result`，而 `Result` 有三种事实——读到值、值本身是 NULL、**这一列定不了位**。
+//!    `.unwrap_or(0)` / `.ok()` 折叠掉的正是第三种：SCIM 列表把 `COUNT(*)` 读失败折成
+//!    `totalResults = 0` 而 `resources` 非空 ⇒ 违反分页契约，IdP 据此**漏建**同步对象；
+//!    逐行折 0 再 `filter(!= 0)` ⇒ 整行静默丢弃、响应照常 200 且零留痕。
+//!    唯一合法来路是 [`crate::common::raw_cell`]（`Err` 带列名上抛）。判据两条腿方向不同：
+//!    **承诺面**（本批关掉的两份 SCIM 文件 0 处 + 接线点数达标）与**全生产码棘轮**
+//!    （这一族还有历史欠账，按实登记，所以判"新增即红 / 减少必须同批刷新"而不是"存在即红"——
+//!    后者唯一的结局是被放宽，前言 ⑯(c)）。同步腿的存在理由见 `fold_scan::sync_shape_hits`：
+//!    `try_get` 没有 `.await`，要求它的那一把对它结构性打不中。
 //!
 //! 口径与同目录 [`fail_closed_guard`] / [`no_panic_guard`] 一致：只扫 `#[cfg(test)]` 之前的生产码，
 //! 并剔除 `//` 行（治理点的注释会引用被禁写法作为说明）。
@@ -1854,6 +1864,233 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
             dto_wire_shape_hits(&files10).len(),
             1,
             "⑩ 限定名背后的真 DTO 必须仍被判定（这里它是违规的）"
+        );
+    }
+
+    // ==================== 判据 5：裸 SQL 解码失败不得折成默认值（b150 项 34） ====================
+
+    /// 被折的形态清单。`unwrap_or(` 与 `unwrap_or_default()` 是两支互不包含的字面
+    /// （前者匹配不到后者），必须都给；`.ok()` 是这一族"换个写法绕过去"的第一号形态。
+    const TRY_GET_FOLDS: &[&str] = &["unwrap_or(", "unwrap_or_default()", ".ok()"];
+
+    /// 清单与夹具表的数量由编译期钉住：加一支而不加夹具 ⇒ 构建失败（前言 ⑥/㉘）。
+    const _: () = assert!(TRY_GET_FOLDS.len() == 3);
+
+    /// 同步腿（[`crate::common::fold_scan::sync_shape_hits`]）：`QueryResult::try_get` 在
+    /// sea-orm 2.0.4 **没有** `.await`，要求它的那一把对它结构性打不中。
+    fn try_get_folds(text: &str) -> Vec<crate::common::fold_scan::FoldHazard> {
+        crate::common::fold_scan::sync_shape_hits(text, ".try_get", TRY_GET_FOLDS)
+    }
+
+    /// 折叠点的**可行动定位**：`Comments::Drop` 的视图行号与真实行号有偏差，
+    /// 不换算就会把人支使去改另一行（本文件 `real_line_of` 立过的同一形状）。
+    fn fold_positions(
+        rel: &str,
+        text: &str,
+        folds: &[crate::common::fold_scan::FoldHazard],
+    ) -> String {
+        folds
+            .iter()
+            .map(|h| {
+                let (line, excerpt) = real_line_of(rel, text, h.line);
+                format!("行 {line}〔{}〕`{excerpt}`", h.needle)
+            })
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
+
+    /// 本批关掉的两份 SCIM 文件 + 各自**至少要有的** `raw_cell::` 接线点数。
+    ///
+    /// 计数而不是"出现过"：只判"文件里提到过通道"时，撤掉其中一个读点照样绿
+    /// （b134(c) 实测过的同一形状）。
+    const SCIM_PROMISES: &[(&str, usize)] = &[
+        ("src/service/scim_service.rs", 2),
+        ("src/service/scim_group_service.rs", 2),
+    ];
+
+    /// 通道消费者各自的 **`raw_cell::` 接线点数下限**（与 SCIM 承诺面刻意分开的另一条腿）。
+    ///
+    /// 为什么单列一张表：`initialize/tenant.rs` 还有历史折叠欠账（见下面的棘轮），
+    /// 把它塞进 `SCIM_PROMISES` 等于要求它 0 折叠——那是"每轮必红的判据"，结局是被放宽
+    /// （前言 ⑯(c)）。这里只判**它确已接线的读数不再退回手写**，方向与承诺面不同、互不顶班。
+    ///
+    /// 2 处的来历：Phase 3 换源的 `dept_id`（`required_i64`）与 `parent_id`（`optional_i64`）
+    /// ——`optional_i64` 在本批之前是**零消费者**，而模块文档声称租户侧在用它（注释与事实相反）。
+    const RAW_CELL_WIRING: &[(&str, usize)] = &[("src/initialize/tenant.rs", 2)];
+
+    /// 全生产码的被折读点**棘轮**（只许降）。
+    ///
+    /// 为什么不判"存在即红"：这一族有历史欠账（`src/ai/service.rs` 29 处、
+    /// `initialize/tenant.rs` 14 处、`report_dataset_service.rs` 7 处…共 17 个文件），
+    /// 一次关掉全部是另一批次的工作量；判"存在"的唯一结局是被人放宽（前言 ⑯(c)）。
+    /// 取"新增即红 + 减少必须同批把数刷新"两个方向，于是欠账只可能变小、不可能变大。
+    ///
+    /// **基线数由本批实测给**（b150 项 34 落锁那一轮）：`sync_shape_hits` 在 `roots=["src"]`
+    /// 的生产码视图（剔 `#[cfg(test)]` 之后、剔注释行）上数出 **82** 处。
+    /// 计数口径是"形态出现次数"，同一行两支（`.ok().unwrap_or(0)`）算两处——口径必须写出来，
+    /// 否则下一批把 82 与 81 的差异当成"少了一处缺陷"去查（前言 ㉘）。
+    const TRY_GET_FOLD_BASELINE: usize = 82;
+
+    #[test]
+    fn raw_sql_decoding_must_not_fold_errors() {
+        let mut problems: Vec<String> = Vec::new();
+
+        // ① 承诺面：本批关掉的两份文件必须 0 处折叠，且接线点数达标
+        for (rel, want_wiring) in SCIM_PROMISES {
+            let text = prod_src(rel);
+            assert!(
+                !text.is_empty(),
+                "SCIM 承诺面文件 {rel} 读不到生产码视图 ⇒ 采集面坏了，不得据此判任何结论"
+            );
+            let folds = try_get_folds(&text);
+            if !folds.is_empty() {
+                problems.push(format!(
+                    "{rel} 仍有把 `try_get` 解码失败折成默认值的读点 {} 处：{}\n  \
+                     失败之后谁能看见什么：IdP 收到 200 + 缺行，`totalResults` 与 `resources` 自相矛盾，\
+                     而服务端零留痕。改走 `common::raw_cell::required_i64` / `aggregate_count`。",
+                    folds.len(),
+                    fold_positions(rel, &text, &folds)
+                ));
+            }
+            let wiring = text.matches("raw_cell::").count();
+            if wiring < *want_wiring {
+                problems.push(format!(
+                    "{rel} 的 `raw_cell::` 接线点实测 {wiring} 处，承诺至少 {want_wiring} 处 \
+                     ⇒ 有读点被退回裸折叠或整段删除"
+                ));
+            }
+        }
+
+        // ①b 接线面：消费者的 `raw_cell::` 调用点数不得退回手写
+        for (rel, want_wiring) in RAW_CELL_WIRING {
+            let text = prod_src(rel);
+            assert!(
+                !text.is_empty(),
+                "通道消费者文件 {rel} 读不到生产码视图 ⇒ 采集面坏了，不得据此判任何结论"
+            );
+            let wiring = text.matches("raw_cell::").count();
+            if wiring < *want_wiring {
+                problems.push(format!(
+                    "{rel} 的 `raw_cell::` 接线点实测 {wiring} 处，承诺至少 {want_wiring} 处 \
+                     ⇒ 有读点被退回手写解码（同一句纪律写两遍就有两个严格度）"
+                ));
+            }
+        }
+
+        // ② 棘轮面：全生产码的被折读点
+        let files = to_rel_pairs(prod_scan::prod_files(&scan_cfg(SELF_EXCLUDE, &["src"])));
+        assert!(
+            files.len() > 300,
+            "采集面必须覆盖全仓生产码（实际 {} 个文件，过小说明遍历坏了）",
+            files.len()
+        );
+        let mut measured = 0usize;
+        let mut per_file: Vec<String> = Vec::new();
+        // 采集面自证：这一族有多少个 `try_get` 读点（"扫到了读点但一处折叠都没抓到"
+        // 与"这一族根本不存在"必须分得开，否则解析器坏了会被读成"欠账已清零"——前言 ⑥）
+        let receiver_sites: usize = files
+            .iter()
+            .map(|(_, text)| text.matches(".try_get").count())
+            .sum();
+        assert!(
+            receiver_sites > 100,
+            "生产码必须扫得到 `try_get` 读点（实际 {receiver_sites}）⇒ 采集面坏了，本轮结论不作数"
+        );
+        for (rel, text) in &files {
+            let folds = try_get_folds(text);
+            if folds.is_empty() {
+                continue;
+            }
+            measured += folds.len();
+            per_file.push(format!(
+                "{rel}: ×{}（{}）",
+                folds.len(),
+                fold_positions(rel, text, &folds)
+            ));
+        }
+        if measured == 0 {
+            problems.push(format!(
+                "采集面里有 {receiver_sites} 个 `try_get` 读点，却一处折叠都没抓到 \
+                 ⇒ 坏的是判据自己的输入（形态清单/接收者写错），**不得**据此把基线降到 0"
+            ));
+        } else if measured > TRY_GET_FOLD_BASELINE {
+            problems.push(format!(
+                "裸 SQL 解码折叠**新增**：基线 {TRY_GET_FOLD_BASELINE} 处 / 本轮实测 {measured} 处。\n{}",
+                per_file.join("\n")
+            ));
+        } else if measured < TRY_GET_FOLD_BASELINE {
+            problems.push(format!(
+                "裸 SQL 解码折叠欠账已减少（基线 {TRY_GET_FOLD_BASELINE} → 实测 {measured}）\
+                 ⇒ 必须**同批**把 `TRY_GET_FOLD_BASELINE` 降到实测值。拿旧基线继续比等于白赚一个更松的尺（前言 ⑩）。"
+            ));
+        }
+
+        assert!(
+            problems.is_empty(),
+            "裸 SQL（`try_get`）解码失败被折成默认值（{} 条问题）：\n{}",
+            problems.len(),
+            problems.join("\n")
+        );
+        // 计数口径与本轮实测同屏留痕：棘轮的数必须能被复述，不然下一批无从判断它怎么变的
+        println!(
+            "try_get 折叠棘轮：实测 {measured} 处 / 基线 {TRY_GET_FOLD_BASELINE} 处 / 采集面 {} 文件",
+            files.len()
+        );
+    }
+
+    /// 棘轮的刀口必须真能落下：三支形态各自都要有夹具被抓，且上抛写法不得被误报。
+    ///
+    /// 三条腿互相顶不了：只断"总数被抓"的话，删掉清单里的任意一支都可能被另一支
+    /// 碰巧打中（b149 夹具表的同一课）。
+    #[test]
+    fn try_get_fold_lock_catches_synthetic_violations() {
+        // ① 每一支单独给 ⇒ 单独必须被抓（三支三条，逐支点名）
+        let fixtures = [
+            (
+                "unwrap_or(",
+                "let id = row.try_get::<i64>(\"\", \"user_id\").unwrap_or(0);\n",
+            ),
+            (
+                "unwrap_or_default()",
+                "let name = row.try_get::<String>(\"\", \"name\").unwrap_or_default();\n",
+            ),
+            (".ok()", "let c = row.try_get::<i64>(\"\", \"c\").ok();\n"),
+        ];
+        assert_eq!(
+            fixtures.len(),
+            TRY_GET_FOLDS.len(),
+            "夹具表必须与形态表逐支对齐（形态 {} 支 / 夹具 {} 支）",
+            TRY_GET_FOLDS.len(),
+            fixtures.len()
+        );
+        for (index, (want, code)) in fixtures.into_iter().enumerate() {
+            let declared = TRY_GET_FOLDS[index];
+            assert_eq!(
+                want, declared,
+                "夹具 #{index} 必须与形态表**同序**，否则下面逐支断言判的不是这一支"
+            );
+            let hits = try_get_folds(code);
+            assert_eq!(hits.len(), 1, "合成违规必须恰被抓到一次：{code} ⇒ {hits:?}");
+            assert_eq!(
+                hits[0].needle, declared,
+                "夹具 {want} 必须由这一支抓到；被抓到别的支就是巧合，这一支本身没有牙"
+            );
+        }
+        // ② 合规：错误原样上抛 / 走唯一通道
+        let good = "let id = crate::common::raw_cell::required_i64(row, \"user_id\")?;\n";
+        assert!(try_get_folds(good).is_empty(), "上抛写法不得误报：{good}");
+        // ③ 接收者不是 `try_get` 的同语句折叠不归这一把（那是 `fold_scan` 的整族尺管的）
+        let other = "let n = q.count(db).await.unwrap_or(0);\n";
+        assert!(
+            try_get_folds(other).is_empty(),
+            "没有 `try_get` 的折叠不得算这一族的账，否则两条腿会把同一处报两遍：{other}"
+        );
+        // ④ 跨行链式必须命中（真实缺陷常写成 json! 里的一项）
+        let multiline = "let rows = json!({\n    \"id\": row\n        .try_get::<i64>(\"\", \"id\")\n        .unwrap_or(0),\n});\n";
+        assert_eq!(
+            try_get_folds(multiline).len(),
+            1,
+            "跨行链式不得从刀口下溜过去"
         );
     }
 }

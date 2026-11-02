@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::NaiveDateTime;
-use sea_orm::Set;
+use sea_orm::{NotSet, Set};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -61,6 +61,25 @@ pub const DEFAULT_STEP_TIMEOUT_SECS: u64 = 15;
 /// 取 600 的判据：200 步 × 3s 平均 ≈ 10 分钟，正好是"一整段人工流程"的量级上限；
 /// 再长就应该拆成多个录制，而不是让一个后台任务跑一小时。
 pub const REPLAY_BUDGET_SECS: u64 = 600;
+/// 步骤循环的预算（秒）：必须**严格小于**后台任务的取消线，留出落终态的时间。
+///
+/// 为什么不能直接用取消线：`spawn_tracked` 的超时是**取消 future**，而落终态写在
+/// `execute_steps` 返回之后 —— 取消那一刻清理一次都不执行，`op_recording_run` 与
+/// `sys_task` 会永久停在 `running`（b140(a)：写在 `await` 之后的清理不是清理保证）。
+/// 所以预算必须在循环内部判，让"判到点"与"落终态"在同一个不会被丢弃的位置完成。
+///
+/// 为什么是 500 而不是 540：预算在**每次迭代开头**判，所以在预算边界前一刻起跑的那一步
+/// 仍会跑满它自己的出站超时（上限 [`MAX_STEP_TIMEOUT_SECS`]）。最坏路径是
+/// 「步骤预算 + 单步超时 + 收尾余量」，只把后两项算进去，落终态才真的不会被腰斩。
+pub const REPLAY_STEP_BUDGET_SECS: u64 = 500;
+/// 收尾余量（秒）：落运行终态 + 任务收口 + 进度写库。
+pub const REPLAY_SETTLE_MARGIN_SECS: u64 = 60;
+/// 关系由编译期钳住：有人把任一预算调到撞上取消线，**构建失败**而不是某次真实腰斩。
+const _: () = assert!(
+    REPLAY_STEP_BUDGET_SECS + MAX_STEP_TIMEOUT_SECS + REPLAY_SETTLE_MARGIN_SECS
+        <= REPLAY_BUDGET_SECS,
+    "回放步骤预算 + 单步超时上限 + 收尾余量不得超过后台取消线，否则落终态会被腰斩"
+);
 /// 响应体留存上限（字节）：只留开头用于归因，不把大响应搬进库。
 pub const RESPONSE_EXCERPT_BYTES: usize = 2048;
 /// 逐步骤结局：单步在回放里的最终定性。
@@ -164,7 +183,11 @@ pub struct StepPreview {
 pub struct RunDetailVo {
     #[serde(flatten)]
     pub run: RunModel,
+    #[serde(rename = "steps")]
     pub steps: Vec<StepOutcome>,
+    /// 明细读不出来（true）与"真跑了 0 步"（false + steps 为空）是两种界面。
+    #[serde(rename = "stepsUnreadable")]
+    pub steps_unreadable: bool,
 }
 
 /// 回放执行器
@@ -292,13 +315,24 @@ impl OpRecordingReplayService {
                 )
                 .await;
                 if let Err(e) = outcome {
-                    // 兜底：任何未预期错误都要落终态，否则任务行会永久停在 running
+                    // 兜底：任何未预期错误都要落终态，否则任务行会永久停在 running。
+                    // 这两次写**不得**丢弃结局（判据见
+                    // `replay_settle_writes_must_never_discard_their_outcome`）：兜底路径本身就是
+                    // "已经出错了"，它再失败一次若不留痕，日志上就与"任务正在正常跑"逐字节同形（b90⑤）。
                     tracing::warn!(run_id, error = %e, "回放执行异常中止");
-                    let _ = settle_run(&repo, run_id, "failed", 0, total, 0, None, vec![]).await;
-                    let _ = state_bg
-                        .task_service
-                        .fail_task(task_id, format!("回放异常中止：{e}"), &state_bg)
-                        .await;
+                    trace_task_write(
+                        "settle_run",
+                        run_id,
+                        settle_run(&repo, run_id, "failed", 0, total, 0, None, vec![]).await,
+                    );
+                    trace_task_write(
+                        "fail_task",
+                        run_id,
+                        state_bg
+                            .task_service
+                            .fail_task(task_id, format!("回放异常中止：{e}"), &state_bg)
+                            .await,
+                    );
                 }
             },
         );
@@ -332,12 +366,24 @@ impl OpRecordingReplayService {
             .await?
             .filter(|r| tenant_scope.is_none_or(|t| r.tenant_id == t))
             .ok_or_else(|| ServiceError::not_found(pick("回放记录不存在", "Run not found")))?;
-        let steps: Vec<StepOutcome> = run
-            .detail_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
-        Ok(RunDetailVo { run, steps })
+        // detail_json 有三种事实：从未写（None）/ 真跑了 0 步（"[]"）/ 读不出来（脏数据或
+        // 结构变更）。原先的 `.ok().unwrap_or_default()` 把第三种折成第二种 ⇒ 抽屉显示"0 步"
+        // 而 succeeded/failed 仍有数，即"读失败被显示成没有"（㊷①）在后端的断面。
+        let (steps, steps_unreadable) = match run.detail_json.as_deref() {
+            None => (Vec::new(), false),
+            Some(raw) => match serde_json::from_str::<Vec<StepOutcome>>(raw) {
+                Ok(v) => (v, false),
+                Err(e) => {
+                    tracing::warn!(run_id, error = %e, "回放明细解码失败：按『读不出来』上报，不得当成 0 步");
+                    (Vec::new(), true)
+                }
+            },
+        };
+        Ok(RunDetailVo {
+            run,
+            steps,
+            steps_unreadable,
+        })
     }
 
     pub async fn runs_of(
@@ -359,7 +405,8 @@ impl OpRecordingReplayService {
 /// 来自网络或对端行为，不可能来自两套渲染逻辑的漂移。
 ///
 /// 这两个辅助函数是模块私有：这里刻意用代码 Span 而不是文档链接——公有文档链到私有项
-/// 会让 `cargo doc -D warnings` 直接失败（b145 同族，见台账 N-147-D）。
+/// 会让 `cargo doc -D warnings` 直接失败。该族由 `run-gates.py` 的 `docgate` 常驻判，
+/// b145 收口首跑就红在一次新写的同类注释上（EXIT=101）。
 pub fn preview_steps(
     steps: &[StepModel],
     base_url: &str,
@@ -434,10 +481,29 @@ async fn execute_steps(
     let mut succeeded = 0i32;
     let mut skipped = 0i32;
     let mut aborted = false;
+    let mut budget_hit = false;
+    let loop_started = Instant::now();
 
     for (idx, st) in steps.iter().enumerate() {
+        // 预算到点必须在**循环体内**判：外层 `spawn_tracked` 的取消会丢弃整个 future，
+        // 那时落终态一次都执行不到（见 REPLAY_STEP_BUDGET_SECS 的注释）。
+        if !aborted && loop_started.elapsed() >= Duration::from_secs(REPLAY_STEP_BUDGET_SECS) {
+            aborted = true;
+            budget_hit = true;
+        }
         if aborted {
             skipped += 1;
+            let reason = if budget_hit {
+                pick(
+                    "回放预算到点，本步未执行",
+                    "Replay budget exhausted, this step was not executed",
+                )
+            } else {
+                pick(
+                    "前序步骤失败，已按 stopOnError 跳过",
+                    "Skipped because an earlier step failed (stopOnError)",
+                )
+            };
             outcomes.push(StepOutcome {
                 seq: st.seq,
                 method: st.method.clone(),
@@ -446,13 +512,7 @@ async fn execute_steps(
                 ok: false,
                 skipped: true,
                 duration_ms: 0,
-                error: Some(
-                    pick(
-                        "前序步骤失败，已按 stopOnError 跳过",
-                        "Skipped because an earlier step failed (stopOnError)",
-                    )
-                    .to_string(),
-                ),
+                error: Some(reason.to_string()),
                 response_excerpt: None,
             });
             continue;
@@ -520,27 +580,47 @@ async fn execute_steps(
         outcomes.push(outcome);
 
         // 进度：按"已处理步数"推进（跳过与失败都算已处理——它们是事实，不是待办）
-        let _ = state
-            .task_service
-            .update_progress(task_id, (idx as i32 + 1) as i64, Some(total as i64), &state)
-            .await;
+        trace_task_write(
+            "update_progress",
+            run_id,
+            state
+                .task_service
+                .update_progress(task_id, (idx as i32 + 1) as i64, Some(total as i64), &state)
+                .await,
+        );
 
-        // 中途把结论写进 detail_json：任务被超时中断时，已跑完的步骤仍可归因
-        let _ = repo
-            .update_run(RunActiveModel {
+        // 中途把结论写进 detail_json：任务被中断时，已跑完的步骤仍可归因
+        let detail = serde_json::to_string(&outcomes).ok();
+        if detail.is_none() {
+            // 序列化失败不得折成 "[]"：那会把已跑完的 N 步证据换成"没有步骤"（b90⑤）
+            tracing::warn!(
+                run_id,
+                "回放逐步明细序列化失败：本拍跳过该列，保留上一拍的值"
+            );
+        }
+        trace_task_write(
+            "update_run",
+            run_id,
+            repo.update_run(RunActiveModel {
                 run_id: Set(run_id),
                 succeeded: Set(succeeded),
                 failed: Set(failed),
                 skipped: Set(skipped),
-                detail_json: Set(Some(
-                    serde_json::to_string(&outcomes).unwrap_or_else(|_| "[]".to_string()),
-                )),
+                detail_json: match detail {
+                    Some(s) => Set(Some(s)),
+                    None => NotSet,
+                },
                 ..Default::default()
             })
-            .await;
+            .await,
+        );
     }
 
-    let final_status = if failed == 0 {
+    let final_status = if budget_hit {
+        // 预算到点时即便已跑完的步骤全绿，也不能报 success：还有一批步骤根本没执行，
+        // "全绿"会把"没跑完"洗成"跑通了"（㊷①的镜像）。
+        "failed"
+    } else if failed == 0 {
         "success"
     } else if succeeded == 0 {
         "failed"
@@ -561,28 +641,55 @@ async fn execute_steps(
     .await?;
 
     if final_status == "success" {
-        let _ = state
-            .task_service
-            .complete_task(
-                task_id,
-                Some(format!(
-                    "{} {succeeded}/{total}",
-                    pick("回放完成", "Replay finished")
-                )),
-                &state,
-            )
-            .await;
-    } else {
-        let msg = format!(
-            "{}：{} {succeeded} / {} {failed} / {} {skipped}",
-            pick("回放未全部通过", "Replay did not fully pass"),
-            pick("成功", "ok"),
-            pick("失败", "failed"),
-            pick("跳过", "skipped")
+        trace_task_write(
+            "complete_task",
+            run_id,
+            state
+                .task_service
+                .complete_task(
+                    task_id,
+                    Some(format!(
+                        "{} {succeeded}/{total}",
+                        pick("回放完成", "Replay finished")
+                    )),
+                    &state,
+                )
+                .await,
         );
-        let _ = state.task_service.fail_task(task_id, msg, &state).await;
+    } else {
+        let msg = if budget_hit {
+            format!(
+                "{}（{} {}s，已处理 {}/{} 步）",
+                pick("回放预算到点", "Replay budget exhausted"),
+                pick("预算", "budget"),
+                REPLAY_STEP_BUDGET_SECS,
+                (succeeded + failed + skipped),
+                total
+            )
+        } else {
+            format!(
+                "{}：{} {succeeded} / {} {failed} / {} {skipped}",
+                pick("回放未全部通过", "Replay did not fully pass"),
+                pick("成功", "ok"),
+                pick("失败", "failed"),
+                pick("跳过", "skipped")
+            )
+        };
+        trace_task_write(
+            "fail_task",
+            run_id,
+            state.task_service.fail_task(task_id, msg, &state).await,
+        );
     }
     Ok(())
+}
+
+/// 后台链路里对任务表/运行表的写结局不得静默丢弃：失败必须留痕，否则"任务永久停在
+/// running"与"任务正在正常跑"在日志上逐字节同形（b90⑤ 的"失败之后谁能看见什么"）。
+fn trace_task_write<T, E: std::fmt::Display>(label: &str, run_id: i64, res: Result<T, E>) {
+    if let Err(e) = res {
+        tracing::warn!(run_id, label, error = %e, "回放收口写库失败（不中断回放，但必须可归因）");
+    }
 }
 
 /// 落运行终态（幂等：重复调用只改终态字段）。
@@ -1120,5 +1227,193 @@ mod tests {
             "预检必须指出缺失变量，实际：{:?}",
             preview[1].problem
         );
+    }
+
+    // ---------- 收口写必须留痕（形状锁） ----------
+
+    /// 取 `at` 之后到第一个 `;` 的语句窗（跨行链式必须在同一个窗里判，
+    /// 按相邻字符匹配恰好漏掉真实缺陷那种写法——前言 ⑬ 的同族）。
+    fn stmt_window(code: &str, at: usize) -> &str {
+        let rest = &code[at..];
+        let end = rest.find(';').map(|p| p + 1).unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    /// 收口写名单**由生产码视图派生**：每个 `trace_task_write(` 调用的第一个实参（标签串）
+    /// 就是它包裹的那个写函数名，逐支取回作为名单。
+    ///
+    /// 为什么不手抄：手抄版只列了三支，`update_progress` / `update_run` 两支不在名单里
+    /// ——把这两支退回裸丢弃，形状锁**照常绿**（"0 违规"来自"没在看"，不是来自"没有"）。
+    /// 派生之后，新增一处走留痕通道的收口写会自动进名单；标签形状变了则由
+    /// `settle_write_labels_match_real_calls` 那条判据点名。
+    fn settle_write_names(code: &str) -> Vec<String> {
+        //  needle 逐段拼接：判据源码里不得出现连续字面量（㊴②）
+        let call = concat!("trace", "_task_write", "(");
+        let mut out: Vec<String> = Vec::new();
+        let mut from = 0usize;
+        while let Some(rel) = code[from..].find(call) {
+            let at = from + rel + call.len();
+            // 定义处写作 `fn trace_task_write<`（不带 `(`），所以这里只会命中调用点
+            let rest = code[at..].trim_start();
+            if let Some(label) = rest.strip_prefix('"').and_then(|s| s.split('"').next())
+                && !out.iter().any(|n| n == label)
+            {
+                out.push(label.to_string());
+            }
+            from = at;
+        }
+        out
+    }
+
+    /// 「丢弃结局」的字面形状：同样按段拼，反向 needle（谁出现谁红）不得落在判据源码里。
+    fn discard_needle() -> &'static str {
+        concat!("let", " _ =")
+    }
+
+    /// 留痕通道在本模块的**调用点数下限**（本批实测真实树断面 6 处）。
+    /// 取实测值而不是"留一档余量"：这是一条棘轮——新增收口写只会往上走，
+    /// 往下走说明有站点被退回裸丢弃或整段删除，那正是本锁要抓的事。
+    /// 条件与文案共用这一个数（⑧「标签与计数同源」）。
+    const MIN_WIRED_TRACE_WRITES: usize = 6;
+    /// 派生名单的去重下限（真实树断面 5 支不同标签）。解析坏了会得 0 支，
+    /// "名单为空"与"没有违规"在 ① 那条判据里逐字节同形，所以必须单独判（⑥）。
+    const MIN_DISTINCT_SETTLE_WRITES: usize = 5;
+
+    /// 逐处扫出「丢弃结局 + 同一语句窗内出现收口写」的形状，返回 1 起的行号。
+    /// 名单由调用方传入：同一份尺同时判真实树与合成夹具（两份实现必漂，㉘）。
+    fn discarded_settle_writes(code: &str, names: &[String]) -> Vec<usize> {
+        let code = code.replace("\r\n", "\n");
+        let needle = discard_needle();
+        let mut out = Vec::new();
+        let mut from = 0usize;
+        while let Some(rel) = code[from..].find(needle) {
+            let at = from + rel;
+            let window = stmt_window(&code, at);
+            if names.iter().any(|n| window.contains(&format!("{n}("))) {
+                out.push(code[..at].matches('\n').count() + 1);
+            }
+            from = at + needle.len();
+        }
+        out
+    }
+
+    /// 派生出的每一支标签，必须在生产码视图里真的以 `标签(` 的形态被调用。
+    ///
+    /// 这一条把"名单由派生给"这件事本身钉住：若有人把标签写成与函数名无关的串
+    /// （如 `"task-fail"` 而实参调 `fail_task(`），名单就悄悄失去约束力——那是
+    /// "锁的输入形状坏了"，与"违规归零"在 ① 那条判据里同形。
+    #[test]
+    fn settle_write_labels_match_real_calls() {
+        let cfg = crate::common::prod_scan::Scan {
+            strip_test_code: true,
+            comments: crate::common::prod_scan::Comments::Blank,
+            include_integration_tests: false,
+            exclude: &[],
+            roots: &["src/service"],
+        };
+        let text =
+            crate::common::prod_scan::prod_file("src/service/op_recording_replay.rs", &cfg).text();
+        let names = settle_write_names(&text);
+        assert!(
+            names.len() >= MIN_DISTINCT_SETTLE_WRITES,
+            "名单由 `trace_task_write` 的标签实参派生，实测 {} 支（下限 {}）\
+             ⇒ 解析没跑起来或标签形状变了，不得据此判任何结论：{:?}",
+            names.len(),
+            MIN_DISTINCT_SETTLE_WRITES,
+            names
+        );
+        for name in &names {
+            assert!(
+                text.contains(&format!("{name}(")),
+                "标签 {name} 在生产码视图里找不到对应的调用形状 `{name}(` ⇒ 名单与实参脱钩"
+            );
+        }
+    }
+
+    /// 兜底与收口路径上对 `op_recording_run` / `sys_task` 的写，结局**不得被丢弃**。
+    ///
+    /// 立案：本模块的兜底分支此前正是丢弃写法 —— 兜底本身就是"已经出错了"那一刻，
+    /// 它再失败一次若不留痕，"任务永久停在 running"与"任务正在正常跑"在日志上
+    /// **逐字节同形**（b90⑤ 的"失败之后谁能看见什么"）。
+    ///
+    /// 方向取"新增即红"而不是"存在即红"（本批已把它清零，故当前真实树必须 0 处），
+    /// 并由 `trace_task_write(` 的**调用点数下限**自证采集面：只判"0 违规"而不判
+    /// "已知站点仍在"的锁，会在有人整段删除时保持绿（67(c)/㉔）。
+    #[test]
+    fn replay_settle_writes_must_never_discard_their_outcome() {
+        let cfg = crate::common::prod_scan::Scan {
+            strip_test_code: true,
+            comments: crate::common::prod_scan::Comments::Blank,
+            include_integration_tests: false,
+            exclude: &[],
+            roots: &["src/service"],
+        };
+        let file = crate::common::prod_scan::prod_file("src/service/op_recording_replay.rs", &cfg);
+        let text = file.text();
+        assert!(
+            text.contains("spawn_tracked"),
+            "生产码视图必须取到后台派发处（取不到 ⇒ 采集面坏了，不得据此判任何结论）"
+        );
+
+        // ① 真实树：0 处丢弃（名单取真实树派生结果，不另抄一份）
+        let names = settle_write_names(&text);
+        let violations = discarded_settle_writes(&text, &names);
+        assert!(
+            violations.is_empty(),
+            "收口写被丢弃 {violations:?}（行号）—— 兜底/收口的失败必须走 trace_task_write 留痕"
+        );
+
+        // ② 采集面自证：留痕通道本身必须还在被消费。数字**只写一处**：条件与文案共用
+        // `MIN_WIRED_TRACE_WRITES`，否则改阈值时标签会指着旧承诺（⑧「标签与计数同源」
+        // ——本轮变异 A2 就是这样暴露的：条件已是 99、文案还打「承诺 ≥5」）。
+        let wired = text.matches("trace_task_write(").count();
+        assert!(
+            wired >= MIN_WIRED_TRACE_WRITES,
+            "`trace_task_write(` 调用点实测 {wired} 处（承诺 ≥{MIN_WIRED_TRACE_WRITES}）\
+             ⇒ 有收口写被退回裸丢弃或整段删除"
+        );
+
+        // ③ 合成违规：**逐支**派生名单各造一处丢弃形状（新增一支收口写自动多一条用例，
+        // 不需要有人记得往这里加），另配一处**跨行链式**（按相邻字符匹配的尺会漏那一支）。
+        for name in &names {
+            let bad_flat = format!("let _ = {name}(task_id, msg, &state).await;\n");
+            let hits = discarded_settle_writes(&bad_flat, &names);
+            assert_eq!(
+                hits.len(),
+                1,
+                "合成违规（收口写 {name} 被裸丢弃）必须恰被抓到一次，实际 {hits:?}"
+            );
+        }
+        let bad = [
+            "let x = 1;\nlet _ = settle_run(&repo, run_id, \"failed\", 0, total, 0, None, vec![]).await;\n",
+            "let _ = state\n    .task_service\n    .fail_task(task_id, msg, &state)\n    .await;\n",
+            "let _ = repo\n    .update_run(RunActiveModel { status: Set(\"failed\".into()), .. })\n    .await;\n",
+        ];
+        for (index, code) in bad.into_iter().enumerate() {
+            let hits = discarded_settle_writes(code, &names);
+            assert_eq!(
+                hits.len(),
+                1,
+                "合成违规 #{index} 必须恰被抓到一次，实际 {hits:?}"
+            );
+        }
+
+        // ④ 合规与无关形状**不得**报：三种反向退化各挡一种
+        let ok = [
+            // (a) 走留痕通道
+            "trace_task_write(\"fail_task\", run_id, state.task_service.fail_task(task_id, msg, &state).await);\n",
+            // (b) 正常路径上抛
+            "settle_run(&repo, run_id, \"success\", 1, 0, 0, Some(now), vec![]).await?;\n",
+            // (c) 丢弃的**不是**收口写：这一支把判据钉在"收口写"上，放宽它就会误报一片，
+            //     结局是被当噪声调宽（⑯(c)）
+            "let _ = tokio::spawn(async {});\n",
+        ];
+        for (index, code) in ok.into_iter().enumerate() {
+            let hits = discarded_settle_writes(code, &names);
+            assert!(
+                hits.is_empty(),
+                "合规形状 #{index} 不得报，实际 {hits:?}\n{code}"
+            );
+        }
     }
 }

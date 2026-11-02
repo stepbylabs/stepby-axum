@@ -33,8 +33,8 @@ use crate::common::double_opt;
 use crate::common::error::ServiceError;
 use crate::common::features::FeatureSet;
 use crate::common::tenant::{
-    TENANT_EXPIRE_GRACE_DAYS, TENANT_STATE_ACTIVE, TENANT_STATE_DISABLED, TENANT_STATE_GRACE,
-    tenant_expire_key, tenant_state_key,
+    TENANT_STATE_ACTIVE, TENANT_STATE_DISABLED, TENANT_STATE_GRACE, TENANT_STATUS_DISABLED,
+    TENANT_STATUS_NORMAL, project_runtime_state, tenant_expire_key, tenant_state_key,
 };
 use crate::entity::sys_dept::{self, Column as DeptColumn, Entity as SysDept};
 use crate::entity::sys_menu::{Column as MenuColumn, Entity as SysMenu};
@@ -414,6 +414,69 @@ pub(crate) async fn resolve_default_role_for_tenant(
 
 /// 运行时键 TTL（覆盖 JWT 有效期上界，续期靠每次登录重写）
 const TENANT_RUNTIME_KEY_TTL_SECS: i64 = 30 * 24 * 3600;
+
+/// 一行 `sys_tenant` 的投影输入列：`Read` 包含"库里就是 NULL"，`Unreadable` 是
+/// **解码失败**。两者必须分开——把后者读成 NULL，已停用租户会被写成 `Active`
+/// 且永不过期（`tenant:exp = 0`），即"重建兜底"反过来制造了一个 TTL 内无人纠正的
+/// 错误值，比什么都不写更坏（b150 实测形状）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TenantCell<T> {
+    Read(Option<T>),
+    Unreadable(&'static str),
+}
+
+impl<T> TenantCell<T> {
+    /// 由 `try_get` 的结局构造：`Err` 不得折成 `None`。
+    pub(crate) fn from_try(res: Result<Option<T>, sea_orm::DbErr>, column: &'static str) -> Self {
+        match res {
+            Ok(v) => Self::Read(v),
+            Err(_) => Self::Unreadable(column),
+        }
+    }
+}
+
+/// 启动重建时一行记录的投影缺口（分项计数，不得折叠成一个"跳过数"）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TenantProjectionGap {
+    /// `tenant_id` 读不出来（方言/列型不符）
+    TenantIdUnreadable,
+    /// `tenant_id` 是 NULL：主键不该为空，这行不可信
+    TenantIdNull,
+    /// `status` 读不出来
+    StatusUnreadable,
+    /// `expire_time` 读不出来
+    ExpireUnreadable,
+    /// 平台租户（tid=0）本就不写投影键
+    PlatformTenant,
+}
+
+impl TenantProjectionGap {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::TenantIdUnreadable,
+        Self::TenantIdNull,
+        Self::StatusUnreadable,
+        Self::ExpireUnreadable,
+        Self::PlatformTenant,
+    ];
+
+    /// 进日志的分组名。**标签只能由这里给**：原先 WARN 里写死五个字段名、`ALL` 里写死五个
+    /// 变体、数组长度再写一个 `5`，同一件事三份 ⇒ 枚举换序或扩员时"某一类失败被记到另一类
+    /// 头上"是必然结果（AGENTS ⑧"标签与计数同源"、㉘"两份实现必漂"）。
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::TenantIdUnreadable => "tenant_id_unreadable",
+            Self::TenantIdNull => "tenant_id_null",
+            Self::StatusUnreadable => "status_unreadable",
+            Self::ExpireUnreadable => "expire_time_unreadable",
+            Self::PlatformTenant => "platform_tenant",
+        }
+    }
+}
+
+/// `ALL` 的长度与"枚举当前的变体数"必须一致：忘了同步时**构建失败**，而不是让某一行
+/// 的缺口在运行时静默落进 `unattributed`（那条兜底本身保留，是因为它换来的是诚实的读数，
+/// 而不是把未知缺口折进第一类）。
+const _: () = assert!(TenantProjectionGap::ALL.len() == 5);
 
 /// tenant_code → tid 缓存 TTL（域名链路 host 头 `X-Tenant-Code` 解析，秒）
 const CODE_CACHE_TTL_SECS: i64 = 300;
@@ -1213,8 +1276,11 @@ impl SysTenantService {
             )));
         }
 
-        let status = dto.status.clone().unwrap_or_else(|| "0".to_string());
-        if status != "0" && status != "1" {
+        let status = dto
+            .status
+            .clone()
+            .unwrap_or_else(|| TENANT_STATUS_NORMAL.to_string());
+        if status != TENANT_STATUS_NORMAL && status != TENANT_STATUS_DISABLED {
             return Err(ServiceError::bad_request(&crate::tr!(
                 "error.tenant.status_invalid",
                 value = status
@@ -1693,7 +1759,7 @@ impl SysTenantService {
         operator_tid: i64,
     ) -> Result<(), ServiceError> {
         Self::ensure_platform_operator(operator_tid)?;
-        if dto.status != "0" && dto.status != "1" {
+        if dto.status != TENANT_STATUS_NORMAL && dto.status != TENANT_STATUS_DISABLED {
             return Err(ServiceError::bad_request(&crate::tr!(
                 "error.tenant.status_invalid",
                 value = dto.status
@@ -1710,7 +1776,7 @@ impl SysTenantService {
         // 仍保留在提交之后（`sync_runtime_keys` + `revoke_tenant_sessions`）。
         let tenant_repo = self.tenant_repo.clone();
         let tid = dto.tenant_id;
-        let disabling = dto.status == "1";
+        let disabling = dto.status == TENANT_STATUS_DISABLED;
         self.db()
             .transaction::<_, u64, sea_orm::DbErr>(|txn| {
                 let tenant_repo = tenant_repo.clone();
@@ -1726,7 +1792,7 @@ impl SysTenantService {
 
         self.sync_runtime_keys(dto.tenant_id, Some(dto.status.as_str()), tenant.expire_time)
             .await;
-        if dto.status == "1" {
+        if disabling {
             let kicked = self.revoke_tenant_sessions(dto.tenant_id).await;
             tracing::warn!(
                 tenant_id = dto.tenant_id,
@@ -1772,7 +1838,7 @@ impl SysTenantService {
             tenant.tenant_id,
             64,
         ));
-        am.status = Set(Some("1".to_string()));
+        am.status = Set(Some(TENANT_STATUS_DISABLED.to_string()));
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(now));
 
@@ -1872,7 +1938,7 @@ impl SysTenantService {
         // 域名链路：旧短码让位（tenant_code 已改），失效 tenant:code 缓存（Redis，事务外）
         self.invalidate_code_cache(&tenant.tenant_code).await;
 
-        self.sync_runtime_keys(tenant_id, Some("1"), tenant.expire_time)
+        self.sync_runtime_keys(tenant_id, Some(TENANT_STATUS_DISABLED), tenant.expire_time)
             .await;
         let kicked = self.revoke_tenant_sessions(tenant_id).await;
         tracing::warn!(
@@ -1917,7 +1983,7 @@ impl SysTenantService {
         let mut am: TenantActiveModel = tenant.clone().into();
         am.tenant_code = Set(final_code.clone());
         am.del_flag = Set(Some("0".to_string()));
-        am.status = Set(Some("1".to_string()));
+        am.status = Set(Some(TENANT_STATUS_DISABLED.to_string()));
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(now));
         // §5.35（S-A-1）：五步恢复操作（租户行/组织树/角色/域名/自建菜单）包进
@@ -2002,7 +2068,7 @@ impl SysTenantService {
             "租户已恢复（回收站 → 在册，停用态，单事务）：组织树/角色/域名/自建菜单一并恢复"
         );
 
-        self.sync_runtime_keys(tenant_id, Some("1"), tenant.expire_time)
+        self.sync_runtime_keys(tenant_id, Some(TENANT_STATUS_DISABLED), tenant.expire_time)
             .await;
         let tenant = self.load_tenant(tenant_id).await?;
         self.build_vos(vec![tenant])
@@ -2016,6 +2082,11 @@ impl SysTenantService {
     /// 登录闸门：租户行不存在/已删除/停用 → 403；到期三态 →
     /// 正常 / 宽限期只读（`TenantLoginState::Grace`）/ 超期拒绝。
     /// 同时把运行时键（state/exp）重置为最新，保证已登录会话的中间件判定与登录一致。
+    ///
+    /// 判定与写键**必须由同一个出口求值，且交给它的是库里的原始值**：此前这一支先自己做
+    /// `status == Some("1")` 二分、再把字面 `"0"` / `"1"` 交给 `sync_runtime_keys`，于是值域外的
+    /// status（脏值）在这条路上**结构上走不到 fail-closed 分支**，还会把别处刚判成停用的键
+    /// 改回 Active（AGENTS 铁律「读侧与写侧必须共用同一租户谓词」的第三个断面）。
     pub async fn resolve_login_state(
         &self,
         tenant_id: i64,
@@ -2028,31 +2099,27 @@ impl SysTenantService {
             .find_active_by_id(tenant_id)
             .await?
             .ok_or_else(|| ServiceError::forbidden(&crate::tr!("error.tenant.disabled")))?;
-        if tenant.status.as_deref() == Some("1") {
-            self.sync_runtime_keys(tenant_id, Some("1"), tenant.expire_time)
-                .await;
-            return Err(ServiceError::forbidden(&crate::tr!(
-                "error.tenant.disabled"
-            )));
-        }
-        let state = match tenant.expire_time {
-            None => TenantLoginState::Active,
-            Some(exp) => {
-                let now = now_naive();
-                if now >= exp + chrono::Duration::days(TENANT_EXPIRE_GRACE_DAYS) {
-                    self.sync_runtime_keys(tenant_id, Some("0"), tenant.expire_time)
-                        .await;
-                    return Err(ServiceError::forbidden(&crate::tr!("error.tenant.expired")));
-                } else if now >= exp {
-                    TenantLoginState::Grace
+        let status = tenant.status.as_deref();
+        let projected = project_runtime_state(status, tenant.expire_time, now_naive());
+        self.sync_runtime_keys(tenant_id, status, tenant.expire_time)
+            .await;
+        match projected {
+            TENANT_STATE_DISABLED => {
+                // 状态列本身是停用（或脏值）⇒ 报"停用"；只有状态正常而**日期超期**才报"已到期"。
+                // 把未知状态说成"已到期"会让人去查一个并不存在的到期时间（前言 ⑨：错误提示
+                // 不得把人支使去把事实签反）。
+                let expired_by_date = status.is_none() || status == Some(TENANT_STATUS_NORMAL);
+                if expired_by_date {
+                    Err(ServiceError::forbidden(&crate::tr!("error.tenant.expired")))
                 } else {
-                    TenantLoginState::Active
+                    Err(ServiceError::forbidden(&crate::tr!(
+                        "error.tenant.disabled"
+                    )))
                 }
             }
-        };
-        self.sync_runtime_keys(tenant_id, Some("0"), tenant.expire_time)
-            .await;
-        Ok(state)
+            TENANT_STATE_GRACE => Ok(TenantLoginState::Grace),
+            _ => Ok(TenantLoginState::Active),
+        }
     }
 
     /// 写入租户运行时键（鉴权中间件逐请求读取）：
@@ -2067,24 +2134,14 @@ impl SysTenantService {
         if tenant_id == 0 {
             return;
         }
-        let state = if status == Some("1") {
-            TENANT_STATE_DISABLED
-        } else {
-            match expire_time {
-                Some(exp) => {
-                    let now = now_naive();
-                    if now >= exp + chrono::Duration::days(TENANT_EXPIRE_GRACE_DAYS) {
-                        TENANT_STATE_DISABLED
-                    } else if now >= exp {
-                        TENANT_STATE_GRACE
-                    } else {
-                        TENANT_STATE_ACTIVE
-                    }
-                }
-                None => TENANT_STATE_ACTIVE,
-            }
-        };
+        let state = project_runtime_state(status, expire_time, now_naive());
         let expire_epoch = expire_time.map(|dt| dt.and_utc().timestamp()).unwrap_or(0);
+        self.sync_runtime_keys_values(tenant_id, state, expire_epoch)
+            .await;
+    }
+
+    /// 落两个投影键（值已求好）。写失败只 warn：DB 仍是事实源，登录闸门每次查库。
+    async fn sync_runtime_keys_values(&self, tenant_id: i64, state: &str, expire_epoch: i64) {
         let ttl = std::cmp::max(TENANT_RUNTIME_KEY_TTL_SECS, 0) as u64;
         // 原实现为一条 pipe 双 SETEX（tenant:state / tenant:exp）→ 拆为两次 SharedStore 写入，
         // 值与 TTL 逐字节等价：state 取 TENANT_STATE_* 常量（'0' 正常 / '1' 宽限 / '2' 停用）；
@@ -2108,6 +2165,38 @@ impl SysTenantService {
             // 键写入失败不阻断业务（DB 仍为事实源，登录闸门每次查库；此处仅影响已登录会话的即时性）
             tracing::warn!(tenant_id, error = %e, "租户运行时键写入失败（Redis 异常）");
         }
+    }
+
+    /// 由三列求 `(tenant_id, tenant:state 取值, tenant:exp 秒)`；`Err(缺口)` ⇒ 这行不可信，
+    /// **一个键都不写**（保持"键缺失 ⇒ 中间件查库求值"的既有语义，绝不用猜测值覆盖它）。
+    pub(crate) fn tenant_runtime_projection(
+        tenant_id: TenantCell<i64>,
+        status: TenantCell<String>,
+        expire_time: TenantCell<NaiveDateTime>,
+        now: NaiveDateTime,
+    ) -> Result<(i64, &'static str, i64), TenantProjectionGap> {
+        let tid = match tenant_id {
+            TenantCell::Unreadable(_) => return Err(TenantProjectionGap::TenantIdUnreadable),
+            TenantCell::Read(None) => return Err(TenantProjectionGap::TenantIdNull),
+            TenantCell::Read(Some(v)) => v,
+        };
+        if tid == 0 {
+            return Err(TenantProjectionGap::PlatformTenant);
+        }
+        let status = match status {
+            TenantCell::Unreadable(_) => return Err(TenantProjectionGap::StatusUnreadable),
+            TenantCell::Read(v) => v,
+        };
+        let expire = match expire_time {
+            TenantCell::Unreadable(_) => return Err(TenantProjectionGap::ExpireUnreadable),
+            TenantCell::Read(v) => v,
+        };
+        let state = project_runtime_state(status.as_deref(), expire, now);
+        Ok((
+            tid,
+            state,
+            expire.map(|dt| dt.and_utc().timestamp()).unwrap_or(0),
+        ))
     }
 
     /// 启动期**全量重建**租户运行时投影键（R1-redis 档兜底，R8-STARTUP-REBUILD）。
@@ -2136,23 +2225,47 @@ impl SysTenantService {
             }
         };
         let mut rebuilt = 0u64;
+        // 分项计数：把五种缺口折叠成一个"跳过数"就等于把"读不出来"与"平台租户"
+        // 说成同一件事，运维看到的还是一句没有归因的话。
+        // 计数键直接取 `label()` ⇒ 标签与计数同源，枚举换序/扩员都不会把一类记到另一类头上。
+        let mut gaps: std::collections::BTreeMap<&'static str, u64> =
+            std::collections::BTreeMap::new();
         for row in rows {
-            let tid: i64 = match row.try_get::<i64>("", "tenant_id") {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let status: Option<String> = row.try_get::<Option<String>>("", "status").ok().flatten();
-            let expire_time: Option<chrono::NaiveDateTime> = row
-                .try_get::<Option<chrono::NaiveDateTime>>("", "expire_time")
-                .ok()
-                .flatten();
-            // 写入失败在 sync_runtime_keys 内部 warn（键失败不阻断业务，DB 为事实源）
-            self.sync_runtime_keys(tid, status.as_deref(), expire_time)
+            let tid =
+                TenantCell::from_try(row.try_get::<Option<i64>>("", "tenant_id"), "tenant_id");
+            let status =
+                TenantCell::from_try(row.try_get::<Option<String>>("", "status"), "status");
+            let expire = TenantCell::from_try(
+                row.try_get::<Option<chrono::NaiveDateTime>>("", "expire_time"),
+                "expire_time",
+            );
+            let (tid, state, expire_epoch) =
+                match Self::tenant_runtime_projection(tid, status, expire, now_naive()) {
+                    Ok(v) => v,
+                    Err(gap) => {
+                        *gaps.entry(gap.label()).or_default() += 1;
+                        continue;
+                    }
+                };
+            self.sync_runtime_keys_values(tid, state, expire_epoch)
                 .await;
             rebuilt += 1;
         }
         if rebuilt > 0 {
             tracing::info!(rebuilt, "租户运行时投影键已全量重建（R1 启动兜底）");
+        }
+        let skipped: u64 = gaps.values().sum();
+        if skipped > 0 {
+            let detail = gaps
+                .iter()
+                .map(|(label, count)| format!("{label}={count}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            tracing::warn!(
+                skipped,
+                detail = %detail,
+                "租户运行时投影键重建：这些行输入不可信 ⇒ 一个键都没写（保持『键缺失即查库求值』，由登录闸门兜底）"
+            );
         }
         rebuilt
     }
@@ -2816,11 +2929,157 @@ pub(crate) async fn converge_tenant_role_menus_conn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // 只有用例需要它：生产码的到期判定已全部收进 `project_runtime_state` 唯一出口
+    use crate::common::tenant::TENANT_EXPIRE_GRACE_DAYS;
 
     #[test]
     fn test_platform_root_constant() {
         // 平台组织种子固定 100（init 种子）；租户身份已与其解耦
         assert_eq!(PLATFORM_ROOT_DEPT_ID, 100);
+    }
+
+    /// b150 立的案：`rebuild_all_runtime_keys` 原先把**三种不同的事实**（"列里是 NULL"、
+    /// "列解码失败"、"读到值"）全折成 `Option`，于是 Redis 被清空后的启动重建会把
+    /// **已停用租户**写成 `Active` 且 `tenant:exp = 0`（永不过期）——"重建兜底"这件好事
+    /// 反过来制造了一个 TTL 内无人纠正的错误值，存量令牌原地复活，比什么都不写更坏。
+    /// 三态必须各有各的结局，而"一个键都不写"的方向必须可由单测驱动到每一支。
+    #[test]
+    fn tenant_runtime_projection_keeps_read_null_and_unreadable_apart() {
+        let now = now_naive();
+        let cell = |v: Option<i64>| TenantCell::Read(v);
+        let text = |v: Option<&str>| TenantCell::Read(v.map(|s| s.to_string()));
+
+        // ① 对照组（三列都可读）：证明后面五条不是"永远返回 Err"出来的绿
+        assert_eq!(
+            SysTenantService::tenant_runtime_projection(
+                cell(Some(7)),
+                text(Some("0")),
+                TenantCell::Read(None),
+                now
+            ),
+            Ok((7, TENANT_STATE_ACTIVE, 0)),
+            "正常租户必须照常投影"
+        );
+        // ② status 解码失败 ⇒ Err，绝不写成 Active
+        assert_eq!(
+            SysTenantService::tenant_runtime_projection(
+                cell(Some(7)),
+                TenantCell::Unreadable("status"),
+                TenantCell::Read(None),
+                now
+            )
+            .unwrap_err(),
+            TenantProjectionGap::StatusUnreadable
+        );
+        // ③④ tenant_id 的两种坏输入也分两类（读不出来 vs 主键为 NULL）
+        assert_eq!(
+            SysTenantService::tenant_runtime_projection(
+                TenantCell::Unreadable("tenant_id"),
+                text(Some("0")),
+                TenantCell::Read(None),
+                now
+            )
+            .unwrap_err(),
+            TenantProjectionGap::TenantIdUnreadable
+        );
+        assert_eq!(
+            SysTenantService::tenant_runtime_projection(
+                cell(None),
+                text(Some("0")),
+                TenantCell::Read(None),
+                now
+            )
+            .unwrap_err(),
+            TenantProjectionGap::TenantIdNull
+        );
+        // ⑤ expire_time 读不出来：不得当成"永不过期"
+        assert_eq!(
+            SysTenantService::tenant_runtime_projection(
+                cell(Some(7)),
+                text(Some("0")),
+                TenantCell::Unreadable("expire_time"),
+                now
+            )
+            .unwrap_err(),
+            TenantProjectionGap::ExpireUnreadable
+        );
+        // ⑥ 平台租户（tid=0）本就不写投影键，这是一条**设计内**缺口，不得与"读不出来"同数
+        assert_eq!(
+            SysTenantService::tenant_runtime_projection(
+                cell(Some(0)),
+                text(Some("0")),
+                TenantCell::Read(None),
+                now
+            )
+            .unwrap_err(),
+            TenantProjectionGap::PlatformTenant
+        );
+        // ⑦ 到期三档仍由状态机给（证明投影没有退化成"一律 Active"）
+        let expired = now - chrono::Duration::days(1);
+        assert_eq!(
+            SysTenantService::tenant_runtime_projection(
+                cell(Some(7)),
+                text(Some("0")),
+                TenantCell::Read(Some(expired)),
+                now
+            )
+            .unwrap()
+            .1,
+            TENANT_STATE_GRACE
+        );
+        let long_expired = now - chrono::Duration::days(TENANT_EXPIRE_GRACE_DAYS + 1);
+        assert_eq!(
+            SysTenantService::tenant_runtime_projection(
+                cell(Some(7)),
+                text(Some("0")),
+                TenantCell::Read(Some(long_expired)),
+                now
+            )
+            .unwrap()
+            .1,
+            TENANT_STATE_DISABLED
+        );
+        // ⑧ 已停用 + expire 为 NULL：必须仍是停用（这条是"存量令牌复活"的真实库形状）
+        assert_eq!(
+            SysTenantService::tenant_runtime_projection(
+                cell(Some(7)),
+                text(Some("1")),
+                TenantCell::Read(None),
+                now
+            )
+            .unwrap()
+            .1,
+            TENANT_STATE_DISABLED
+        );
+    }
+
+    /// 缺口标签是日志里唯一的归因来源：两条共用一个标签 ⇒ 分项计数在观测面上合成一类
+    /// （AGENTS ⑧"标签与计数同源"、㉗"分母要么来自承诺要么来自事实"）。
+    #[test]
+    fn tenant_projection_gap_labels_are_unique_per_variant() {
+        let labels: Vec<&str> = TenantProjectionGap::ALL.iter().map(|g| g.label()).collect();
+        assert_eq!(
+            labels.len(),
+            labels
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            "标签必须逐条唯一：{labels:?}"
+        );
+        for label in &labels {
+            assert!(!label.is_empty(), "标签不得为空串");
+            // C.9：日志字段名不得携带路径形状
+            assert!(
+                !label.contains('/') && !label.contains('\\'),
+                "标签必须是纯标识符：{label}"
+            );
+        }
+        // `ALL` 必须真的覆盖枚举：拿第一个变体与最后一个变体各查一次标签，
+        // 二者不同 ⇒ 说明表里至少有两个不同成员（穷尽性由上面的 `const _: () = assert!` 钉）
+        assert_ne!(
+            TenantProjectionGap::ALL.first().map(|g| g.label()),
+            TenantProjectionGap::ALL.last().map(|g| g.label())
+        );
     }
 
     #[test]

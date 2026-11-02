@@ -334,17 +334,18 @@ impl ScimGroupService {
             }
         }
         let count_sql = format!("SELECT COUNT(*) AS c FROM sys_scim_group WHERE {where_clause}");
-        let total = self
-            .db()
-            .query_one_raw(Statement::from_sql_and_values(
-                backend,
-                count_sql,
-                values.clone(),
-            ))
-            .await
-            .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?
-            .and_then(|r| r.try_get::<i64>("", "c").ok())
-            .unwrap_or(0) as u64;
+        let total = crate::common::raw_cell::aggregate_count(
+            self.db()
+                .query_one_raw(Statement::from_sql_and_values(
+                    backend,
+                    count_sql,
+                    values.clone(),
+                ))
+                .await
+                .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?,
+            "c",
+        )
+        .map_err(|e| ScimError::new(500, e))? as u64;
         let list_sql = format!(
             "SELECT group_id FROM sys_scim_group WHERE {where_clause} ORDER BY group_id LIMIT {count} OFFSET {}",
             start - 1
@@ -355,11 +356,15 @@ impl ScimGroupService {
             .await
             .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?;
         // 批量装配（消除 N+1）：1 次 IN 查组 → 1 次 IN 查成员 → 1 次 IN 查用户
-        let gids: Vec<i64> = rows
-            .iter()
-            .map(|r| r.try_get::<i64>("", "group_id").unwrap_or(0))
-            .filter(|gid| *gid != 0)
-            .collect();
+        // 任一行的主键读不出来 ⇒ 整页 500：`unwrap_or(0)` + `filter(!= 0)` 会把"解码失败"
+        // 变成"这个组不存在"，IdP 据此漏建且零留痕（见 common::raw_cell 的立案）。
+        let mut gids: Vec<i64> = Vec::with_capacity(rows.len());
+        for r in &rows {
+            gids.push(
+                crate::common::raw_cell::required_i64(r, "group_id")
+                    .map_err(|e| ScimError::new(500, e))?,
+            );
+        }
         let resources = self.build_resources_batch(&gids, base_url).await?;
         Ok(ScimGroupListResponse {
             schemas: vec!["urn:ietf:params:scim:api:messages:2.0:ListResponse".to_string()],

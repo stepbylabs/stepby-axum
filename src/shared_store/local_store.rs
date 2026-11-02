@@ -27,8 +27,9 @@
 //!   [`LocalStore::set_add`] / [`SharedStore::set_rem`] / [`SharedStore::set_members`]，与 Redis 档 SMEMBERS 语义对齐）；
 //! - `blacklist:{hash}` / `sso:at:{hash}` 的阻断语义统一由 `sys_token_revocation` 承载
 //!   （source 归类，见 [`LocalStore::auth_gate_check`]）；
-//! - `tenant:state:{tid}` / `tenant:exp:{tid}` 由 `sys_tenant` 现场投影求值
-//!   （对齐 `sys_tenant_service.rs:1897-1914` sync_runtime_keys）。
+//! - `tenant:state:{tid}` / `tenant:exp:{tid}` 由 `sys_tenant` 现场投影求值，
+//!   状态机走 [`crate::common::tenant::project_runtime_state`]（与登录闸门、逐次变更、
+//!   启动全量重建**同一个出口**，此处不得自己再写一份）。
 
 use async_trait::async_trait;
 use chrono::NaiveDateTime;
@@ -37,9 +38,8 @@ use sea_orm::{
     QueryFilter, Set, Statement, TransactionTrait, Value,
 };
 
-use crate::common::tenant::{
-    TENANT_EXPIRE_GRACE_DAYS, TENANT_STATE_ACTIVE, TENANT_STATE_DISABLED, TENANT_STATE_GRACE,
-};
+use crate::common::datetime::now_naive;
+use crate::common::tenant::project_runtime_state;
 use crate::entity::sys_shared_kv::{
     ActiveModel as KvActive, Column as KvColumn, Entity as KvEntity, Model as KvModel,
 };
@@ -182,10 +182,14 @@ impl SharedStore for LocalStore {
         //    "同一语义两份实现必漂"，且漂移的后果是登录令牌被自己的闸门拒绝。
         let pwd_ver = self.pwd_ver_read(uid).await?;
 
-        // ③ 租户运行时（tid=0 平台租户不查询，两字段恒 None——对齐 middleware/auth.rs:95）
-        //    投影逻辑对齐 sys_tenant_service.rs:1897-1914 sync_runtime_keys：
-        //    DB status '1'（停用）→ 键值 '2'；expire_time 按宽限 7 天三态投影为 '0'/'1'/'2'；
-        //    tenant:exp 键值 = 到期 UTC 秒（NULL → 0 = 永不过期）。
+        // ③ 租户运行时（tid=0 平台租户不查询，两字段恒 None——对齐 `middleware::auth`）
+        //    状态机取 `common::tenant::project_runtime_state`（唯一出口）：
+        //    DB status '1'（停用）与**值域外的脏 status** → 键值 '2'；expire_time 按宽限
+        //    三态投影为 '0'/'1'/'2'；tenant:exp 键值 = 到期 UTC 秒（NULL → 0 = 永不过期）。
+        //    此前这里内联了第二份状态机，且比出口少「脏 status fail-closed」那一支：
+        //    同一句纪律写两遍就有两个严格度（AGENTS ㉘），后果是库里的 status 被写坏时
+        //    local 档闸门照常放行（已停用租户的存量令牌复活），而 redis 档判停用——
+        //    档位切换会改变安全语义，正是 SharedStore 双档设计禁止的形态。
         let (tenant_state, tenant_expire) = if tid == 0 {
             (None, None)
         } else {
@@ -207,19 +211,9 @@ impl SharedStore for LocalStore {
                     let expire_time: Option<NaiveDateTime> = r
                         .try_get::<Option<NaiveDateTime>>("", "expire_time")
                         .map_err(|e| StoreError::backend(&e))?;
-                    let exp_ts = expire_time.map(|dt| dt.and_utc().timestamp());
-                    let state = if status.as_deref() == Some("1") {
-                        TENANT_STATE_DISABLED
-                    } else {
-                        match exp_ts {
-                            Some(exp) if now >= exp + TENANT_EXPIRE_GRACE_DAYS * 24 * 3600 => {
-                                TENANT_STATE_DISABLED
-                            }
-                            Some(exp) if now >= exp => TENANT_STATE_GRACE,
-                            _ => TENANT_STATE_ACTIVE,
-                        }
-                    };
-                    (Some(state.to_string()), Some(exp_ts.unwrap_or(0)))
+                    let state = project_runtime_state(status.as_deref(), expire_time, now_naive());
+                    let exp_ts = expire_time.map(|dt| dt.and_utc().timestamp()).unwrap_or(0);
+                    (Some(state.to_string()), Some(exp_ts))
                 }
             }
         };

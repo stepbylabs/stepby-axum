@@ -8,6 +8,8 @@
 //! 单租户现状（所有数据 tid=0、所有用户 tid=0）下行为完全等价，立项后无需
 //! 再改过滤规则，只需租户管理功能维护 sys_user.tenant_id 与数据归属。
 
+use chrono::NaiveDateTime;
+
 /// 计算租户过滤值：返回 Some(tid) 表示查询需附加 `tenant_id = tid` 条件；
 /// None 表示平台管理员（tid=0）不过滤。
 pub fn tenant_scope(tid: i64) -> Option<i64> {
@@ -83,6 +85,48 @@ pub fn eval_tenant_runtime_state(
         return TenantRuntimeState::Grace;
     }
     TenantRuntimeState::Active
+}
+
+/// `sys_tenant.status` 值域（与投影键的 `tenant:state` 是**两套编码**，不可混用：
+/// 前者 '0' 正常 / '1' 停用，后者 '0' 正常 / '1' 宽限只读 / '2' 停用）。
+pub const TENANT_STATUS_NORMAL: &str = "0";
+/// `sys_tenant.status`：停用
+pub const TENANT_STATUS_DISABLED: &str = "1";
+
+/// 由 `sys_tenant.status` 与到期时间求 `tenant:state` 的取值（**状态机唯一出口**：
+/// 登录闸门、逐次变更、启动全量重建、local 档逐请求查库求值四处共用）。
+/// 写成纯函数是为了能被单测驱动到每一个档位。
+///
+/// 值域外的 status **fail-closed 判停用**：这一层把未知值读成"正常"就等于漏放行，
+/// 而读成"停用"最坏是管理员看见一条 WARN 后改回数据（可自愈），不会造成跨租户面。
+///
+/// 为什么住在 `common` 而不是某个 service：`shared_store`（存储层）与 `service`（业务层）
+/// 都要消费它，而存储层反向依赖 service 会把"存储可调业务"变成先例。它与上面的
+/// [`eval_tenant_runtime_state`] 是同一个键编码的两半（写侧投影 / 读侧求值），必须同源。
+pub fn project_runtime_state(
+    status: Option<&str>,
+    expire_time: Option<NaiveDateTime>,
+    now: NaiveDateTime,
+) -> &'static str {
+    if status == Some(TENANT_STATUS_DISABLED) {
+        return TENANT_STATE_DISABLED;
+    }
+    if let Some(other) = status
+        && other != TENANT_STATUS_NORMAL
+    {
+        tracing::warn!(
+            status = other,
+            "租户状态值不在已知值域（'0'/'1'）：按停用处理，请核对 sys_tenant.status 的来源"
+        );
+        return TENANT_STATE_DISABLED;
+    }
+    match expire_time {
+        Some(exp) if now >= exp + chrono::Duration::days(TENANT_EXPIRE_GRACE_DAYS) => {
+            TENANT_STATE_DISABLED
+        }
+        Some(exp) if now >= exp => TENANT_STATE_GRACE,
+        _ => TENANT_STATE_ACTIVE,
+    }
 }
 
 /// 平台专属能力 perms 前缀（台账 §3.1 原则 B：平台能力不进租户可授集合）。
@@ -436,6 +480,134 @@ mod tests {
     fn test_tenant_runtime_keys() {
         assert_eq!(tenant_state_key(9), "tenant:state:9");
         assert_eq!(tenant_expire_key(9), "tenant:exp:9");
+    }
+
+    /// 值域外的 status（'2'、'9'、空串）一律 fail-closed 判停用——把未知读成"正常"是漏放行，
+    /// 读成"停用"最坏是一条 WARN 后可自愈。
+    #[test]
+    fn project_runtime_state_falls_closed_on_unknown_status() {
+        let now = chrono::Utc::now().naive_utc();
+        for unknown in ["2", "9", "", "x"] {
+            assert_eq!(
+                project_runtime_state(Some(unknown), None, now),
+                TENANT_STATE_DISABLED,
+                "值域外 status {unknown} 必须按停用处理"
+            );
+        }
+        // 对照组：已知两档 + NULL（NULL = 没填，按正常走到期判定，不是值域外）
+        assert_eq!(
+            project_runtime_state(Some(TENANT_STATUS_NORMAL), None, now),
+            TENANT_STATE_ACTIVE
+        );
+        assert_eq!(
+            project_runtime_state(Some(TENANT_STATUS_DISABLED), None, now),
+            TENANT_STATE_DISABLED
+        );
+        assert_eq!(project_runtime_state(None, None, now), TENANT_STATE_ACTIVE);
+    }
+
+    /// 到期三档 + 「已停用且 expire 为 NULL」这条真实库形状（存量令牌复活事故的形状）。
+    #[test]
+    fn project_runtime_state_covers_all_expiry_tiers() {
+        let now = chrono::Utc::now().naive_utc();
+        // 未到期 → Active
+        assert_eq!(
+            project_runtime_state(
+                Some(TENANT_STATUS_NORMAL),
+                Some(now + chrono::Duration::days(1)),
+                now
+            ),
+            TENANT_STATE_ACTIVE
+        );
+        // 到期 1 天（宽限期内）→ Grace 只读
+        assert_eq!(
+            project_runtime_state(
+                Some(TENANT_STATUS_NORMAL),
+                Some(now - chrono::Duration::days(1)),
+                now
+            ),
+            TENANT_STATE_GRACE
+        );
+        // 超出宽限期 → Disabled
+        assert_eq!(
+            project_runtime_state(
+                Some(TENANT_STATUS_NORMAL),
+                Some(now - chrono::Duration::days(TENANT_EXPIRE_GRACE_DAYS + 1)),
+                now
+            ),
+            TENANT_STATE_DISABLED
+        );
+        // 已停用 + expire 为 NULL：必须仍是停用（停用优先于到期判定，与状态列是否填到期时间无关）
+        assert_eq!(
+            project_runtime_state(Some(TENANT_STATUS_DISABLED), None, now),
+            TENANT_STATE_DISABLED
+        );
+    }
+
+    /// 「第二份状态机」的形状签名：谁自己拼宽限算式或手写 `'0'/'1'/'2'` 编码，谁就不会
+    /// 与唯一出口同严格度。本批实测 local 档少一条 fail-closed 分支（脏 status 被读成
+    /// "正常"⇒ 已停用租户的存量令牌照常放行），就是这个形状在两个文件里各活了一份。
+    fn hand_rolled_machine(lines: &[String]) -> Vec<&'static str> {
+        const FORBIDDEN: &[&str] = &[
+            "TENANT_EXPIRE_GRACE_DAYS",
+            "TENANT_STATE_ACTIVE",
+            "TENANT_STATE_GRACE",
+            "TENANT_STATE_DISABLED",
+        ];
+        let mut hits: Vec<&'static str> = FORBIDDEN
+            .iter()
+            .copied()
+            .filter(|needle| lines.iter().any(|l| l.contains(needle)))
+            .collect();
+        if !lines.iter().any(|l| l.contains("project_runtime_state(")) {
+            hits.push("<未调用唯一出口 project_runtime_state>");
+        }
+        hits
+    }
+
+    /// 接线反查 + 可证伪：local 档的逐请求求值必须走唯一出口，且合成违规必须被抓。
+    ///
+    /// 采集面是**单个文件**（`prod_file`），不是目录，所以判据源码里的字面 needle
+    /// 不会被自己扫到（前言 ㊴② 那条"反向 needle 不得出现在判据源码里"成立于"判据与
+    /// 被检对象同文件"的形态；这里扩面到目录之前必须先把 needle 拼起来）。
+    #[test]
+    fn local_store_uses_the_single_tenant_state_machine() {
+        use crate::common::prod_scan::{ProdFile, Scan, prod_file};
+        let ProdFile { lines, .. } = prod_file("src/shared_store/local_store.rs", &Scan::default());
+        // 采集面自证：这文件的生产视图不可能只有几十行（读空了必须响亮失败，前言 ⑥）
+        assert!(
+            lines.len() > 400,
+            "local_store 生产视图只剩 {} 行 ⇒ 采集面坏了，不是「没有第二份状态机」",
+            lines.len()
+        );
+        assert!(
+            hand_rolled_machine(&lines).is_empty(),
+            "local 档不得自带第二份租户状态机：{:?}",
+            hand_rolled_machine(&lines)
+        );
+
+        // 正控：把缺陷形状（本批修前的真实代码）塞进去，必须被抓
+        let synthetic = vec![
+            "let state = if status.as_deref() == Some(\"1\") {".to_string(),
+            "TENANT_STATE_DISABLED".to_string(),
+            "} else if now >= exp + TENANT_EXPIRE_GRACE_DAYS * 24 * 3600 {".to_string(),
+            "Some(exp) if now >= exp => TENANT_STATE_GRACE,".to_string(),
+            "_ => TENANT_STATE_ACTIVE,".to_string(),
+        ];
+        let hits = hand_rolled_machine(&synthetic);
+        assert!(
+            hits.len() >= 4,
+            "合成违规（旧的内联状态机 + 缺出口调用）必须逐条点名，实际 {hits:?}"
+        );
+        // 合规反例：只有出口调用，不得报
+        let ok = vec![
+            "let state = project_runtime_state(status.as_deref(), expire_time, now_naive());"
+                .to_string(),
+        ];
+        assert!(
+            hand_rolled_machine(&ok).is_empty(),
+            "唯一出口的调用点不得被误报"
+        );
     }
 
     #[test]

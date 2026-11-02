@@ -59,6 +59,23 @@ const CHANNEL_TYPES: &[&str] = &["email", "sms", "site", "wecom_robot", "dingtal
 /// 默认最大重试次数
 const DEFAULT_MAX_RETRY: i32 = 3;
 
+/// `sys_msg_channel` / `sys_msg_template` 的启用态取值（'0'=启用 / '1'=停用）。
+const MSG_STATUS_ENABLED: &str = "0";
+
+/// 一条消息配置（渠道或模板）当前是否**可用于发送**。
+///
+/// **NULL 按未启用处理**：两列都是 `Option<String>`，`insert` 缺省写 `'0'`，但存量行 /
+/// 外部写入可能留 NULL——把"读不到状态"当成"启用"等于让一条状态不明的配置通过校验
+/// 并真的发出去（AGENTS 判据⑧"取不到不得读成有值"在这一族的形状）。
+///
+/// 抽成函数而不是各处再手写"状态列与启用码的字面比较"：告警规则的**配置期**
+/// 校验必须与**发送期**同判据（见 [`SysMsgService::resolve_send_targets`]），两份实现
+/// 必然漂（AGENTS ㉘）。判据载体：`tests::enablement_predicate_is_the_single_authority`
+/// 钉住"生产码里不得再有第二份字面比较"。
+pub(crate) fn msg_enabled(status: &Option<String>) -> bool {
+    status.as_deref() == Some(MSG_STATUS_ENABLED)
+}
+
 /// 重试批次里「投递渠道已不存在」的处理策略（b130 / N-129-B）。
 ///
 /// 两个取值**刻意方向相反**，改动前先读这里：
@@ -490,7 +507,7 @@ impl SysMsgService {
         let Some(template) = self.template_repo.find_by_code(template_code, None).await? else {
             return Ok(None);
         };
-        if template.status.as_deref() != Some("0") {
+        if !msg_enabled(&template.status) {
             return Ok(None);
         }
         Ok(Some((
@@ -887,7 +904,7 @@ impl SysMsgService {
             .find_by_code(channel_code, crate::common::tenant::tenant_scope(tenant_id))
             .await?
             .ok_or_else(|| ServiceError::bad_request(&crate::tr!("error.msg.channel_not_found")))?;
-        if channel.status.as_deref() != Some("0") {
+        if !msg_enabled(&channel.status) {
             return Err(ServiceError::bad_request(&crate::tr!(
                 "error.msg.channel_disabled"
             )));
@@ -1369,6 +1386,62 @@ impl SysMsgService {
 
     // ==================== 直接发送 & 重试 ====================
 
+    /// 解析发送目标（模板行 + 实际投递渠道行）——** [`Self::send`] 用的就是这一份判定**。
+    ///
+    /// 为什么单独成函数（b150 评审 B1）：告警规则的 `add` / `edit` 必须在**配置期**就
+    /// 证明"这条通知真得出去"。改造前校验只判"这一行存不存在"（`find_by_id` 连软删
+    /// 都不剔），于是软删 / 停用的渠道或模板照样 200 落库，直到触发时 `send` 在
+    /// `DelFlag='0'` 或 `status='0'` 上失败 ⇒ 运维界面写着"已配通知"、实际永久漏通知。
+    /// 把同一套判定抄第二遍必然漂（AGENTS ㉘），所以校验侧调用的就是发送侧的这一个函数。
+    ///
+    /// `channel_code = None` 时取模板默认渠道（与改造前的 `send` 逐字等价）。
+    /// 错误语义与顺序保持 `send` 原样：模板缺失 404 → 跨租户 403 → 模板停用 400 →
+    /// 渠道缺失 404 → 渠道停用 400。
+    ///
+    /// 判据载体：`integration_tests::monitor_alert::test_alert_notify_targets_reference_integrity`
+    /// （软删/停用/跨租户三种形状各判"400 **且零落库**"，合法配对为对照组）+
+    /// `sys_msg_service` 的等价性单测（`send` 抽出的这段判定与抽取前逐条同结局）。
+    pub async fn resolve_send_targets(
+        &self,
+        template_code: &str,
+        channel_code: Option<&str>,
+        operator_tid: i64,
+    ) -> Result<(SysMsgTemplateModel, SysMsgChannelModel), ServiceError> {
+        let template = self
+            .template_repo
+            // 按编码全局查找后做 tenant_allowed 判定（跨租户明确返回 403，不静默降级）
+            .find_by_code(template_code, None)
+            .await?
+            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.msg.template_not_found")))?;
+        // 越权防护：租户管理员不得跨租户使用消息模板
+        if !crate::common::tenant::tenant_allowed(operator_tid, template.tenant_id) {
+            return Err(ServiceError::forbidden(&crate::tr!(
+                "error.common.forbidden"
+            )));
+        }
+        if !msg_enabled(&template.status) {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.msg.template_disabled"
+            )));
+        }
+
+        let resolved_channel_code = channel_code.unwrap_or(template.channel_code.as_str());
+        let channel = self
+            .channel_repo
+            .find_by_code(
+                resolved_channel_code,
+                crate::common::tenant::tenant_scope(template.tenant_id),
+            )
+            .await?
+            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.msg.channel_not_found")))?;
+        if !msg_enabled(&channel.status) {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.msg.channel_disabled"
+            )));
+        }
+        Ok((template, channel))
+    }
+
     /// 按模板 + 渠道 + 参数直接发送，并写入发送记录
     ///
     /// 投递成功记录 status='0'；投递失败记录 status='2'（待重试）并由重试机制兜底。
@@ -1378,43 +1451,37 @@ impl SysMsgService {
         operator: &str,
         operator_tid: i64,
     ) -> Result<SysMsgSendLogModel, ServiceError> {
+        // 校验排在解析**之前**是错误语义的一部分：入参形状不成立（模板编码空 / 收件地址超长）
+        // 必须回 400，而不是先去查库回 404。`send_resolved` 里那句校验是给"不经本函数"
+        // 的调用点（告警触发期）兜底的，两者对同一个 dto 结论相同。
         crate::common::i18n::validate(&dto)?;
 
-        let template = self
-            .template_repo
-            // 按编码全局查找后做 tenant_allowed 判定（跨租户明确返回 403，不静默降级）
-            .find_by_code(&dto.template_code, None)
-            .await?
-            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.msg.template_not_found")))?;
-        // 越权防护：租户管理员不得跨租户使用消息模板
-        if !crate::common::tenant::tenant_allowed(operator_tid, template.tenant_id) {
-            return Err(ServiceError::forbidden(&crate::tr!(
-                "error.common.forbidden"
-            )));
-        }
-        if template.status.as_deref() != Some("0") {
-            return Err(ServiceError::bad_request(&crate::tr!(
-                "error.msg.template_disabled"
-            )));
-        }
-
-        let channel_code = dto
-            .channel_code
-            .clone()
-            .unwrap_or_else(|| template.channel_code.clone());
-        let channel = self
-            .channel_repo
-            .find_by_code(
-                &channel_code,
-                crate::common::tenant::tenant_scope(template.tenant_id),
+        let (template, channel) = self
+            .resolve_send_targets(
+                &dto.template_code,
+                dto.channel_code.as_deref(),
+                operator_tid,
             )
-            .await?
-            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.msg.channel_not_found")))?;
-        if channel.status.as_deref() != Some("0") {
-            return Err(ServiceError::bad_request(&crate::tr!(
-                "error.msg.channel_disabled"
-            )));
-        }
+            .await?;
+        self.send_resolved(dto, template, channel, operator).await
+    }
+
+    /// 投递**已经解析好的**模板行 + 渠道行——`send` 解析之后的那一段，抽出来是单一实现。
+    ///
+    /// 为什么要这个入口（b150 评审 B1 的第二半）：告警规则在**配置期**已经用
+    /// `resolve_send_targets` 校验过某一对具体的行，触发期若再调 `send`，就会**第二次**
+    /// 按 `code + 模板租户` 解析一次。两次解析之间的任何差异（渠道在这中间被改/停用、
+    /// 唯一键形状变化）都会让"校验过的那一行"与"真正投递的那一行"不是同一行——
+    /// 而 AGENTS 铁律①要求派生结论的成立前提由**代码路径**保证，不得靠注释声明"天然成立"。
+    /// 让触发期直接消费配置期返回的那两行，这条缝隙结构上不存在。
+    pub async fn send_resolved(
+        &self,
+        dto: SendDto,
+        template: SysMsgTemplateModel,
+        channel: SysMsgChannelModel,
+        operator: &str,
+    ) -> Result<SysMsgSendLogModel, ServiceError> {
+        crate::common::i18n::validate(&dto)?;
 
         let subject = render_template(&template.template_subject, &dto.params);
         let content = render_template(&template.template_content, &dto.params);
@@ -1849,6 +1916,272 @@ mod tests {",
             // **快照行原样传入**——`retry_logs(` 仍被禁，`find_by_ids` 不得出现在这里。
             p_body.contains("self.retry_loaded_logs(pending,"),
             "retry_pending 必须把快照行直接交给重试体"
+        );
+    }
+
+    /// 启用态判定的**三态**：NULL 不得读成"启用"。
+    ///
+    /// 这一条是纯函数判据，集成测试造不出 NULL（两条写入来路都显式给 `'0'`），
+    /// 所以只能在这里钉方向——把它"放宽"成 `status.as_deref() != Some("1")` 之后，
+    /// 一条状态不明的渠道会通过配置期校验并真的被发送。
+    #[test]
+    fn msg_enabled_is_fail_closed_on_unknown_status() {
+        assert!(msg_enabled(&Some("0".to_string())), "'0' = 启用");
+        assert!(!msg_enabled(&Some("1".to_string())), "'1' = 停用");
+        assert!(
+            !msg_enabled(&Some("01".to_string())),
+            "必须逐字等于启用码，不得用前缀/包含判定"
+        );
+        assert!(
+            !msg_enabled(&None),
+            "NULL（读不到状态）必须按未启用处理，与 `AGENTS` 判据⑧同向"
+        );
+    }
+
+    /// b150 评审 B1 的形状锁：消息配置的"能不能发"只有**一份**判定，且配置期与发送期
+    /// 共用同一个解析出口。
+    ///
+    /// 立的案是告警规则那侧曾自己写了一份"这一行存不存在"，而发送侧写的是
+    /// `DelFlag='0'` + 启用码 + 按模板租户取渠道 ⇒ 软删/停用/跨租户配对照样 200
+    /// 落库、永久漏通知。两份实现必然漂（AGENTS ㉘），所以这一族由本锁钉住"不许有第二份"：
+    /// ① 生产码里不得再出现状态字面比较（`msg_enabled` 自己用常量，不参与匹配）；
+    /// ② 判定调用点数量固定，新增旁路或删站点都必须同步这条锁；
+    /// ③ `send` 必须经 `resolve_send_targets`，不得把那段判定复制回自己体内；
+    /// ④ 可证伪：合成违规必须被同一个 needle 数到。
+    #[test]
+    fn enablement_predicate_is_the_single_authority() {
+        let src = production_src();
+        // needle 用拼接得到：反向 needle 不得以连续字面量出现在被检文本可达的范围内
+        // （AGENTS ㊴②）。这里靠 production_src() 已剔测试模块，拼接是第二道保险。
+        let enabled_lit = concat!("Some", "(\"0\")");
+        let disabled_lit = concat!("Some", "(\"1\")");
+        for needle in [enabled_lit, disabled_lit] {
+            assert_eq!(
+                src.matches(needle).count(),
+                0,
+                "启用态只能由 `msg_enabled` 判，生产码不得再写字面比较；命中形状: {needle}"
+            );
+        }
+        // 1 处定义 + 4 个判定站点（模板渲染回落 / 渠道存在性 / 模板启用 / 渠道启用）
+        assert_eq!(
+            src.matches("msg_enabled(").count(),
+            5,
+            "判定调用点必须逐条在册；新增旁路或删站点都要同步这条锁"
+        );
+        assert_eq!(
+            src.matches("resolve_send_targets(").count(),
+            2,
+            "解析出口必须只有 1 定义 + 1 消费（send）；告警侧那份是跨文件 pub 调用，不在本文件计数内"
+        );
+
+        // send **函数体**内不得再出现"自己判启用态"的形状（取配平体而不是"到下一段注释"：
+        // 边界靠相邻函数的注释文本，别人改名就会把别的函数体计进来判红——本仓已三次踩到）
+        let send_body = crate::common::prod_scan::fn_body(src, "pub async fn send(")
+            .expect("send 必须存在且花括号闭合（B1 的发送侧入口）");
+        assert!(
+            send_body.contains("resolve_send_targets("),
+            "send 必须经共用解析出口，否则配置期校验与发送期判定是两份东西"
+        );
+        for needle in ["template_disabled", "channel_disabled", enabled_lit] {
+            assert!(
+                !send_body.contains(needle),
+                "send 体内不得再写一份启用态判定/文案，那正是第二份实现：命中 {needle}"
+            );
+        }
+
+        // 合成违规必须被同一条尺数到（只"期望它含 needle"是恒真断言，等于没测）
+        let synthetic = format!("{src}\nif c.status.as_deref() != {enabled_lit} {{ return; }}\n");
+        assert_eq!(
+            synthetic.matches(enabled_lit).count(),
+            1,
+            "needle 必须恰好抓到合成违规这一个形状"
+        );
+    }
+
+    /// b150 收口：投递段只能有**一份**实现（`send` = 解析 + 委托，`send_resolved` = 渲染 + 投递 + 留痕）。
+    ///
+    /// 立的案是告警触发期原本调 `send`，于是同一次通知被解析**两次**（配置期一次、投递前一次）。
+    /// 两次取值今天恰好同一行，依据只是"code 列全局唯一"这条 DDL 事实（见
+    /// `code_columns_are_globally_unique_in_migrated_schema`），而不是代码路径 ⇒ 一旦有人把
+    /// `send` 的后半段复制回去，"校验过的行 == 投递的行"就重新变成一个假设。
+    #[test]
+    fn delivery_tail_has_exactly_one_implementation() {
+        let src = production_src();
+        // **刀口只落在代码上**：注释与字符串字面量里的 `send_resolved(` 不得进计数——否则"给这段
+        // 代码写一句文档"就会让锁假红（本仓真实前例是 `#[cfg(test)]` 那句把生产码从采集面删掉）。
+        // 掩码逐字节等长，所以 `fn_body` 的偏移照常可用；`fn_body` 返回切片的输入是掩码文本，
+        // 于是它交回来的也是"只剩代码"的那一段。
+        let code = crate::common::prod_scan::masked_body_source(src);
+        // 定义唯一：投递后半段在这份文件里只有一份实现（0 = 被搬走/改名，>1 = 有人复制）
+        assert_eq!(
+            code.matches("pub async fn send_resolved(").count(),
+            1,
+            "投递后半段必须只有一份定义（0=被搬走或改名，此时另两支文件里的调用点会断编译；>1=有人复制）"
+        );
+
+        let send_body = crate::common::prod_scan::fn_body(&code, "pub async fn send(")
+            .expect("send 必须存在且花括号闭合");
+        let tail_body = crate::common::prod_scan::fn_body(&code, "pub async fn send_resolved(")
+            .expect("send_resolved 必须存在且花括号闭合");
+        // 委托恰好一次：0 = 后半段被复制回 `send`（本批改造前的形状）或委托被摘，2 = 重复投递。
+        // **只数 `send` 体内的出现**——全文计数会把"别处新增一个合法调用点"判成缺陷（本批设计时
+        // 由变异盘上实测抓到的假红方向，见台账 b150 §4 补 2）。
+        assert_eq!(
+            send_body.matches(".send_resolved(").count(),
+            1,
+            "`send` 必须恰好委托投递段一次（0=后半段被复制回来或被摘掉，>1=同一次发送投递两遍）"
+        );
+        // 掩码这一腿必须承重：合成断面里"只在注释中出现的 needle"不得被读成代码
+        let synth = crate::common::prod_scan::masked_body_source(
+            "// dispatch(&channel); SysMsgSendLogActiveModel\nfn a() { let _ = 1; }\n",
+        );
+        for folded in ["dispatch(", "SysMsgSendLogActiveModel"] {
+            assert!(
+                !synth.contains(folded),
+                "注释里的形状被折白后不得仍被 needle 命中（命中说明这条判据读的是原文而不是代码）：{folded}"
+            );
+        }
+        assert!(
+            synth.contains("let _ = 1;"),
+            "掩码不得把真代码一起吃掉（否则上面两支否定面是恒真）"
+        );
+
+        // 纯判据：委托必须发生在"自己干活"之前——先渲染再委托等于把后半段抄了两遍
+        fn delegates_before_doing_work(body: &str) -> bool {
+            match (body.find("send_resolved("), body.find("render_template(")) {
+                (Some(call), Some(work)) => call < work,
+                // 没有 render 是合规形状（send 只解析后委托）；取不到委托则一律不合规
+                (Some(_), None) => true,
+                _ => false,
+            }
+        }
+        assert!(
+            delegates_before_doing_work(&send_body),
+            "send 必须先委托再干活：体内出现 render_template 就是第二份投递实现"
+        );
+        assert!(
+            !send_body.contains("dispatch(") && !send_body.contains("SysMsgSendLogActiveModel"),
+            "投递与留痕只能在 send_resolved 里发生（send 体内出现即第二份实现）"
+        );
+        for needle in [
+            "render_template(&template.template_subject",
+            "dispatch(&channel",
+            "SysMsgSendLogActiveModel",
+        ] {
+            assert!(
+                tail_body.contains(needle),
+                "投递段必须留在唯一实现里（缺 {needle} ⇒ 上面三支否定面全部退化成恒真）"
+            );
+        }
+        // 反例必须被同一条纯函数抓到（否则"顺序"这支只是"两个调用都在体内"的别名）
+        assert!(
+            !delegates_before_doing_work("render_template(a); send_resolved(b);"),
+            "先干活再委托不得读成合规"
+        );
+        assert!(
+            !delegates_before_doing_work("render_template(a); dispatch(&channel);"),
+            "整条委托被复制掉时不得读成通过"
+        );
+        assert!(
+            delegates_before_doing_work(
+                "let (t, c) = resolve(a).await?; send_resolved(b, t, c).await"
+            ),
+            "正控：解析后直接委托必须判为合规"
+        );
+    }
+
+    /// b150 收口的**关系锁**：按 code 取行这条路径的"至多一行"保证来自 DDL，不是来自代码。
+    ///
+    /// `find_by_code(..).one()` 在 sea-orm 里是 `LIMIT 1` 且**没有 ORDER BY**——同码多行时它
+    /// 返回哪一行由存储引擎决定。今天不会发生，因为 `channel_code` / `template_code` 建表原文
+    /// 就写着全局 `UNIQUE`（`m20260818_000002_msg_module`）。但"多租户评审迟早把唯一键改成
+    /// `(tenant_id, code)`"是这条链上可预见的下一步，而那一步做完，`resolve_send_targets` 里
+    /// `find_by_code(template_code, None)`（平台租户 scope=None ⇒ 全库）就会**静默**变成任意行，
+    /// 全部现有测试照常绿。这条锁把因果关系签死：**改唯一键形状必须同时改按 code 取行的站点**。
+    ///
+    /// 判据跑真实迁移建库（与 b128 `policies_match_migrated_schema` 同一把尺），并用
+    /// `sys_user` 的两枚唯一索引（一枚单列 + 一枚复合）作活体正控——证明采集面读到了东西、
+    /// 且复合与单列分得开，而不是"扫不到所以没缺口"。
+    #[tokio::test]
+    async fn code_columns_are_globally_unique_in_migrated_schema() {
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移库创建失败");
+
+        /// 某表的非主键唯一索引 → 列集合（升序，便于与期望集合直接比较）。
+        /// 列名读不到一律折成空串——**不得用 `?` 抛错**：抛错会让"某一枚索引读不动"与
+        /// "这张表没有唯一索引"在同一条断言里同形，而这两件事要做的动作完全相反。
+        /// 采集面坏掉由函数末尾 `sys_user` 的两枚活体正控兜住（空串进不了期望集合）。
+        async fn unique_index_cols(db: &DatabaseConnection, table: &str) -> Vec<Vec<String>> {
+            let rows = db
+                .query_all_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    format!(r#"PRAGMA index_list("{table}")"#),
+                ))
+                .await
+                .unwrap_or_else(|e| panic!("{table} 的 PRAGMA index_list 读取失败: {e}"));
+            let mut out = Vec::new();
+            for row in rows {
+                let name = row.try_get::<String>("", "name").unwrap_or_default();
+                let unique = row.try_get::<i64>("", "unique").unwrap_or(0) == 1;
+                let origin = row.try_get::<String>("", "origin").unwrap_or_default();
+                if !unique || origin == "pk" {
+                    continue;
+                }
+                let cols_rows = db
+                    .query_all_raw(Statement::from_string(
+                        DatabaseBackend::Sqlite,
+                        format!(r#"PRAGMA index_info("{name}")"#),
+                    ))
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!("{table}.{name} 的 PRAGMA index_info 读取失败: {e}")
+                    });
+                let mut cols: Vec<String> = cols_rows
+                    .iter()
+                    .map(|c| c.try_get::<String>("", "name").unwrap_or_default())
+                    .collect();
+                cols.sort();
+                out.push(cols);
+            }
+            out
+        }
+
+        for (table, column) in [
+            ("sys_msg_channel", "channel_code"),
+            ("sys_msg_template", "template_code"),
+        ] {
+            let found = unique_index_cols(&db, table).await;
+            assert_eq!(
+                found,
+                vec![vec![column.to_string()]],
+                "{} 的「非主键唯一索引」必须恰好是 {} 单列全局唯一——按 code 取行 \
+                 (`find_by_code(..).one()` = LIMIT 1 且无 ORDER BY) 的「至多一行」唯一依据就是它。\
+                 若把唯一键改成 (tenant_id, {}) 这类复合形状，必须同批把 `resolve_send_targets` \
+                 的模板/渠道解析改成按 ID 取行，并同步本锁。",
+                table,
+                column,
+                column
+            );
+        }
+
+        // 活体正控：同一把尺在 sys_user 上必须读到两枚唯一索引（一枚单列 + 一枚复合）——
+        // 否则上面两支可能只是"什么都没扫到"的恒真比较（前言 ⑥/⑬）。
+        let user_idx = unique_index_cols(&db, "sys_user").await;
+        assert!(
+            user_idx.contains(&vec!["user_name".to_string()]),
+            "正控失败：sys_user 的单列唯一索引 user_name 没被读到，说明采集逻辑坏了: {:?}",
+            user_idx
+        );
+        assert!(
+            user_idx.contains(&vec![
+                "scim_external_id".to_string(),
+                "tenant_id".to_string()
+            ]),
+            "正控失败：sys_user 的复合唯一索引 (tenant_id, scim_external_id) 没被读到/列集合解析错: {:?}",
+            user_idx
         );
     }
 }

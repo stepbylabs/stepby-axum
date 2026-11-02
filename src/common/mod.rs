@@ -35,6 +35,8 @@ pub mod perm_format;
 // `perm:user:*` 缓存失效的唯一实现（四条触发路径同源，见该模块文档的"四份实现"立案）
 pub mod perm_cache;
 pub mod pwd_policy;
+// 裸 SQL 单元格解码口径（`Err` 不得折成 0 / NULL；SCIM 分页契约与租户投影都靠它）
+pub mod raw_cell;
 // 共享态读写的结局三态通道（`Err` 不得读成「未命中 / 未抢占」；计数 + 首告 + `/metrics` 同源）
 //
 // ⚠ 声明位置在测试专属模块**之前**：它是生产模块，必须落在默认口径的生产视图里

@@ -528,8 +528,10 @@ error:
     metric_fetch_failed: 指标采集失败，请稍后重试
     comparator_invalid: 比较器不合法（仅允许 gt/lt/ge/le）
     enabled_invalid: 启用状态不合法（仅允许 0/1）
-    channel_unsupported: 通知渠道类型暂不支持（仅支持站内信/邮件）
+    channel_unsupported: 通知渠道类型暂不支持自动发送（当前支持站内信/邮件/企业微信群机器人/钉钉群机器人）
     no_recipient: 管理员邮箱未配置，无法发送邮件通知
+    notify_targets_incomplete: 通知渠道与消息模板必须同时配置或同时留空，只配其一不会发送
+    notify_template_not_found: 通知消息模板不存在，无法保存告警规则
   oper_log:
     id_invalid: 日志 ID 不合法
     anonymous: 匿名
@@ -891,3 +893,7 @@ alert:
     not_fired: 指标 %{metric} 当前值 %{value}，未命中条件（%{comparator} %{threshold}）
     silent: 规则处于静默期内（%{minutes} 分钟），跳过本次通知
     no_channel: 命中阈值但未配置有效通知渠道，仅记录触发
+    notify_unavailable: 命中阈值但通知链路不可用（%{reason}），本次未发送
+    notify_send_failed: 通知发送失败（%{reason}），已交由消息重试机制兜底
+    notify_queued_for_retry: 投递未成功（%{reason}），本次已记录待重试
+    reason_unrecorded: 未记录失败原因

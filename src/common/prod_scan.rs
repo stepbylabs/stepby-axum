@@ -440,6 +440,142 @@ pub fn require_volume(files: &[ProdFile], min_files: usize, min_lines: usize, wh
     );
 }
 
+/// 把源码里的**非代码**部分（行注释、块注释、字符串字面量内容）折成等长空白。
+///
+/// # 为什么掩码是承重的
+///
+/// 朴素的 `{}` 计数会被字符串与注释里的括号带偏：`panic!("未配对 {")` 让深度**凭空 +1**，
+/// 函数体于是算歪到下一个 `}` 才结束（实测本仓 `sys_tenant_service.rs`、
+/// `sys_msg_service.rs` 各有这种串）。注释同理（`// 未配对 {`），而 `//` 与 `///` 在文本上
+/// 同形 ⇒ **文档注释里的假形状也会算歪刀口**——本模块自己就写着这样的句子。
+///
+/// 所以判据读到的必须只是代码。折成空白而不是删除，是为了让偏移量与原文**逐字节等长**，
+/// 掩码文本上算出的下标可以直接切回原文（`fn_body` 返回的仍是原样文本，调用方能据此判文案）。
+///
+/// 已知局限（按实登记，改动前先读这里）：
+/// - 不解析原始字符串 `r"…"` / 字节字符串 —— 其中的括号会被当作真实深度；
+/// - **不**处理字符字面量：`'{'` 会凭空造一个深度。不处理 `'` 的原因是它同时是生命周期
+///   定界符（`&'a str`、`'static`），把它当字符串起点会把两个 `'` 之间的大段代码折成空白，
+///   那是比 `'{'` 更常发生的错法。两侧都由 `selftests` 的正控/反证盯着：真实使用点必须
+///   取到体，形状坏时必须 `None` 而不是给出一段歪的。
+pub fn masked_body_source(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // 行注释：整行折白（`///` 与 `//` 同形，必须一起折）
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let end = text[i..].find('\n').map(|o| i + o).unwrap_or(bytes.len());
+            fold_bytes(&mut out, &bytes[i..end]);
+            i = end;
+            continue;
+        }
+        // 块注释（不做嵌套：判据读的是普通 `/* … */`）
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let end = text[i..]
+                .find("*/")
+                .map(|o| i + o + 2)
+                .unwrap_or(bytes.len());
+            fold_bytes(&mut out, &bytes[i..end]);
+            i = end;
+            continue;
+        }
+        // 字符串字面量：定界符保留、内容折白（`\` 让它后一字节一起进内容 ⇒
+        // `\"` 不会被当成结束引号，`\n` 不会被当成真换行）
+        if bytes[i] == b'"' {
+            out.push('"');
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' {
+                    let next = (i + 2).min(bytes.len());
+                    fold_bytes(&mut out, &bytes[i..next]);
+                    i = next;
+                    continue;
+                }
+                fold_bytes(&mut out, &bytes[i..i + 1]);
+                i += 1;
+            }
+            if i < bytes.len() {
+                out.push('"');
+                i += 1;
+            }
+            continue;
+        }
+        // 字符字面量：只在形如 `'<c>'` / `'\x'` 时折内容。`'` 同时是生命周期定界符
+        // （`&'a str`、`'static`、`<'a, 'b>`），那些形状后面紧跟的不是闭合 `'` ⇒ 原样保留。
+        // 不处理它就漏掉两类真实形状：`'{'`/`'}'` 会凭空造/销深度，而 **`'"'` 会在这里
+        // 提前开一个"字符串"**并把直到下一个 `"` 之间的代码折成空白（本仓实测
+        // `op_recording_replay.rs` 的 `strip_prefix('"')` + `split('"')` 正是这一对）。
+        if bytes[i] == b'\'' && is_char_literal(bytes, i) {
+            out.push('\'');
+            let close = if bytes[i + 1] == b'\\' { i + 3 } else { i + 2 };
+            fold_bytes(&mut out, &bytes[i + 1..close]);
+            out.push('\'');
+            i = close + 1;
+            continue;
+        }
+        // 其余按**字符**原样复制，保证掩码后与掩码前逐字节等长（偏移可直接复用）
+        let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        out.push_str(&text[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+/// `'` 处是否真的是一个字符字面量（而不是生命周期）。
+fn is_char_literal(bytes: &[u8], i: usize) -> bool {
+    // '<单字符>'
+    if i + 2 < bytes.len() && bytes[i + 2] == b'\'' && bytes[i + 1] != b'\\' {
+        return true;
+    }
+    // '<转义序列>'：`\n`、`\'`、`\\`、`\u{…}` 里的花括号同样必须折掉，否则又是凭空造深度
+    if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+        return true;
+    }
+    false
+}
+
+/// 按字节折成等长空白（换行原样保留 ⇒ 行号与"顶格 `}`"这类形状不失效）。
+///
+/// 逐字节而不是逐字符，是因为多字节字符折成**一个**空格会缩短文本，[fn_body] 的偏移就会
+/// 漂到别的位置——"区间算歪"是本仓反复立案的形状。UTF-8 的后续字节恒 ≥0x80，不可能等于
+/// `\n`(0x0A) 或 `"`(0x22) ⇒ 按字节扫不会把汉字的某个字节误判成 ASCII 标点。
+fn fold_bytes(out: &mut String, span: &[u8]) {
+    for b in span {
+        out.push(if *b == b'\n' { '\n' } else { ' ' });
+    }
+}
+
+/// 取函数体（**含**首尾花括号）；签名找不到、或配平不闭合一律 `None`，由调用方响亮失败。
+///
+/// 先 [`masked_body_source`] 再配平，返回的是**原文**那一段（字符串/注释仍是原样，
+/// 调用方可以继续判文案）。找不到时返回 `None` 而不是 panic：判据需要按自己的语义
+/// 决定"是改名了还是形状坏了"，两种文案指向的动作不同。
+pub fn fn_body(text: &str, signature: &str) -> Option<String> {
+    let masked = masked_body_source(text);
+    debug_assert_eq!(
+        masked.len(),
+        text.len(),
+        "掩码必须逐字节等长，否则 fn_body 返回的切片会指向错误的位置"
+    );
+    let at = masked.find(signature)?;
+    let open = at + masked[at..].find('{')?;
+    let mut depth = 0usize;
+    for (i, ch) in masked[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(text[open..=open + i].to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// 控制组：合成源码必须能被下游判据抓到，同时注释里的模式串不得被当成代码。
 ///
 /// 抽成公开函数是因为六把锁都需要同一个证明；各自再写一遍就又回到六个版本的扫描器了。
@@ -782,5 +918,136 @@ mod selftests {
                 "{rel} 的声明形状不构成'只在测试里编译'，不得排除（宁可多算生产码）：{set:?}"
             );
         }
+    }
+
+    /// 掩码必须**逐字节等长**：`fn_body` 用掩码文本算偏移、用原文切片，长度一漂就切错位置。
+    ///
+    /// 这一条专门钉"按字符折会缩短"那个错法：中文一个字符 3 字节，折成 1 个空格就少 2 字节。
+    #[test]
+    fn masking_is_byte_exact() {
+        let src = "/// 文档里有未配对的 {\nfn a() {\n    let s = \"中文 { 未配对\";\n    let n = 1; // 尾注释 {\n}\n";
+        let masked = masked_body_source(src);
+        assert_eq!(masked.len(), src.len(), "掩码后字节数必须一字不差");
+        assert_eq!(
+            masked.matches('\n').count(),
+            src.matches('\n').count(),
+            "换行必须保留，否则行号与顶格右花括号这类形状一起失效"
+        );
+        // 掩码后的文本里不应再有注释/字符串内容
+        assert!(!masked.contains("未配对"));
+        assert!(masked.contains("let n = 1;"));
+    }
+
+    /// 字符串与注释里的花括号**不得**参与配平——它们会凭空造深度，把函数体算歪到
+    /// 下一个真正的 `}` 之后（那是"区间算歪"这一族的第三个断面）。
+    #[test]
+    fn fn_body_ignores_braces_in_strings_and_comments() {
+        let src = "fn skewed() {\n    panic!(\"未配对 {\");\n    // 又是 { \n    let last = 1;\n}\nfn next() { let x = 2; }\n";
+        let body = fn_body(src, "fn skewed()").expect("必须取到体");
+        assert!(
+            body.contains("let last = 1;"),
+            "体必须包住真实的最后一句：{body}"
+        );
+        assert!(
+            !body.contains("fn next()"),
+            "字符串/注释里的假 `{{` 不得把深度抬高到跨过一个函数：{body}"
+        );
+        // 对照：不掩码时同一份文本确实会算歪（证明这条腿是承重的，不是恒真）
+        let naive = {
+            let at = src.find('{').expect("夹具必须有花括号");
+            let mut depth = 0usize;
+            let mut end = src.len();
+            for (i, ch) in src[at..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = at + i + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            src[at..end].to_string()
+        };
+        assert!(
+            naive.contains("fn next()"),
+            "夹具必须能区分'掩码承重'与'两边都对'——朴素计数在这里恰好也正确，说明夹具坏了"
+        );
+    }
+
+    /// 取不到就必须是 `None`（不得给一段歪的），且**签名找不到**与**不闭合**分得开。
+    #[test]
+    fn fn_body_fails_loudly_instead_of_giving_a_skewed_slice() {
+        assert!(fn_body("fn a() { let x = 1; }\n", "fn missing(").is_none());
+        // 不闭合（被截断的文件/掩码误判）⇒ None，而不是把余下全文当体返回
+        assert!(fn_body("fn a() { let x = 1;\n", "fn a()").is_none());
+        // 签名后没有花括号（trait 方法声明只有分号）同样不得给体
+        assert!(fn_body("trait T { fn a(); }\n", "fn a()").is_none());
+    }
+
+    /// 字符字面量必须**折内容**，而生命周期必须**不折**——两个方向都是真实形状。
+    ///
+    /// `'"'` 是本批在 `op_recording_replay.rs` 里实测到的那一对：不认字符字面量时，第一个
+    /// `"` 会提前开一个"字符串"，把直到 `split('"')` 之间的大段**代码**折成空白，函数体
+    /// 于是少读；`'{'`/`'}'` 则凭空加/销深度。反过来把 `'` 一律当字符串起点，会吞掉
+    /// `&'a str` 这类真实码——那才是更坏的错法。
+    /// 仍未覆盖（按实登记的局限）：`'\u{7B}'` 这类带花括号的 unicode 转义、原始字符串 `r"…"`。
+    #[test]
+    fn char_literals_are_folded_while_lifetimes_are_not() {
+        let open = "fn c() {\n    let brace = '{';\n    let last = 1;\n}\nfn after() {}\n";
+        let body = fn_body(open, "fn c()").expect("夹具必须取到体");
+        assert!(
+            body.contains("let last") && !body.contains("fn after()"),
+            "多出来的花括号不得进深度（否则体算歪到下一个函数）：{body}"
+        );
+        let close = "fn c() {\n    let brace = '}';\n    let last = 1;\n}\nfn after() {}\n";
+        let body = fn_body(close, "fn c()").expect("夹具必须取到体");
+        assert!(
+            body.contains("let last") && !body.contains("fn after()"),
+            "提前归零的那一支同样不得算歪：{body}"
+        );
+        // 真实形状：`strip_prefix('"')` 与 `split('"')` 之间夹着必须被读到的代码
+        let quote = "fn q() {\n    let a = s.strip_prefix('\"');\n    let b = s.split('\"').next();\n    let last = 1;\n}\nfn after() {}\n";
+        let body = fn_body(quote, "fn q()").expect("含字符字面量引号的函数必须取到体");
+        assert!(
+            body.contains("let last"),
+            "不认字符字面量时第一个引号会提前开字符串，把中间的大段代码折掉 ⇒ 判据少读而照常绿：{body}"
+        );
+        // 反向：生命周期不是字符字面量，代码必须留在掩码视图里
+        let masked = masked_body_source("fn f<'a>(x: &'a str) { let y = x; }\n");
+        assert!(
+            masked.contains("&'a str"),
+            "把 `'a` 当字符串起点会吞掉真实代码：{masked}"
+        );
+        // 转义支：`\n` 与 `\\` 都必须认成字面量
+        let esc = "fn e() {\n    let nl = '\\n';\n    let bs = '\\\\';\n    let last = 1;\n}\n";
+        let body = fn_body(esc, "fn e()").expect("转义字符字面量必须取到体");
+        assert!(body.contains("let last"), "转义那一支算歪了：{body}");
+    }
+
+    /// 输入非空且形状对（前言 ⑬）：真实文件里那些**确实含假括号**的函数必须被取到，
+    /// 且取到的体落在正确的边界内。合成夹具只能证明规则，证明不了本仓的真实形状。
+    #[test]
+    fn fn_body_works_on_real_files_with_fake_braces() {
+        let text = std::fs::read_to_string(repo_root().join("src/service/sys_msg_service.rs"))
+            .expect("判据源缺失必须响亮失败");
+        let body = fn_body(&text, "pub async fn send(").expect("send 必须取得到体");
+        assert!(
+            body.contains("resolve_send_targets("),
+            "send 的体必须含真实调用点；取到歪区间说明掩码失效（长度 {}）",
+            body.len()
+        );
+        assert!(
+            !body.contains("pub async fn "),
+            "体不得跨过本函数的闭合延伸到下一个函数"
+        );
+        // 该文件确有"字符串里的花括号"这一形状（`"{}"` 模板占位），掩码若不生效这里就会歪
+        assert!(
+            text.contains("\"{}\""),
+            "对照组失效：本仓已不再有这种夹具，掩码这条腿不再被真实文件检验"
+        );
     }
 }

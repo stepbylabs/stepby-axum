@@ -284,17 +284,18 @@ impl ScimService {
         }
         // 计数 + 分页（filter 值参数化绑定，白名单列名拼接安全）
         let count_sql = format!("SELECT COUNT(*) AS c FROM sys_user WHERE {where_clause}");
-        let total = self
-            .db()
-            .query_one_raw(Statement::from_sql_and_values(
-                backend,
-                count_sql,
-                values.clone(),
-            ))
-            .await
-            .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?
-            .and_then(|r| r.try_get::<i64>("", "c").ok())
-            .unwrap_or(0) as u64;
+        let total = crate::common::raw_cell::aggregate_count(
+            self.db()
+                .query_one_raw(Statement::from_sql_and_values(
+                    backend,
+                    count_sql,
+                    values.clone(),
+                ))
+                .await
+                .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?,
+            "c",
+        )
+        .map_err(|e| ScimError::new(500, e))? as u64;
         let list_sql = format!(
             "SELECT user_id FROM sys_user WHERE {where_clause} ORDER BY user_id LIMIT {count} OFFSET {}",
             start - 1
@@ -307,11 +308,14 @@ impl ScimService {
         // B-3：原实现逐条 `find_by_id(uid).one(db)` 回查完整行 = N+1（每页 count 条 → count 次往返）。
         // 改为一次 `is_in(user_ids)` 批量查回，再按原始顺序重排（SQL 已 ORDER BY user_id，
         // 这里保持同一顺序以免资源顺序漂移——SCIM 客户端可能依赖稳定分页序号）。
-        let uids: Vec<i64> = rows
-            .iter()
-            .map(|r| r.try_get::<i64>("", "user_id").unwrap_or(0))
-            .filter(|uid| *uid != 0)
-            .collect();
+        let mut uids: Vec<i64> = Vec::with_capacity(rows.len());
+        for r in &rows {
+            // 同 scim_group_service：主键读不出来 ⇒ 整页 500，不得 `unwrap_or(0)` 后丢行
+            uids.push(
+                crate::common::raw_cell::required_i64(r, "user_id")
+                    .map_err(|e| ScimError::new(500, e))?,
+            );
+        }
         let mut by_id: std::collections::HashMap<i64, ScimUserFields> =
             std::collections::HashMap::with_capacity(uids.len());
         if !uids.is_empty() {

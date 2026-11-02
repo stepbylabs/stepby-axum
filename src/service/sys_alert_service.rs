@@ -15,12 +15,21 @@
 //!   仅抢占成功方发送通知；并发/多实例重复评估不会重复发送。
 //! - 指标采集为纯读操作，可任意重入。
 //!
-//! 通知发送（真实调用链）：规则配置了 `notify_channel_id` + `notify_template_id`
-//! 时，按模板 ID 解析 template_code，收件人按渠道类型落地：
-//! - `site`（站内信）→ to_addr = 管理员用户 id "1"
-//! - `email` → to_addr = 管理员用户（user_id=1）的邮箱（为空则跳过发送并记日志）
+//! 通知发送（真实调用链，b150 评审 B1 收口后）：规则配了 `notify_channel_id` +
+//! `notify_template_id` 时，整条链路由**同一个** `SysAlertService::resolve_notify_route`
+//! 解析出「投递渠道 + 收件人 + 模板编码」，**配置期校验与触发期发送都调它**：
+//! - 投递渠道 = 规则上选的那一条（与前端 `alert.form.notifyChannel`「通知渠道」的语义一致；
+//!   改造前它只决定收件人形状、真正投递用的是**模板自带**的默认渠道 ⇒ 两者类型不一致时
+//!   `dispatch("site")` 把邮箱串 `parse::<i64>()` 失败后 `return Ok(())`，发送日志记
+//!   "成功"而没有任何人收到）；
+//! - 收件人按渠道类型落地：`site`（站内信）→ 管理员用户 id `"1"`；`email` → 管理员
+//!   （user_id=1）的邮箱（为空则报错）；`wecom_robot` / `dingtalk_robot` → 群即收件人
+//!   （to_addr 占位空串）；`sms` 明确不支持（告警链路没有手机号来源，见
+//!   `error.alert.channel_unsupported`）。
 //!
-//! 渠道/模板缺失或停用时跳过发送但照常更新 last_fired_at（告警事实不丢，日志可见）。
+//! 因此"校验通过但发不出"在结构上不可能：渠道软删/停用、模板软删/停用、模板与渠道
+//! 不同租户（`send` 按 `tenant_scope(模板租户)` 取渠道）都在 `add` / `edit` 当场 400。
+//! 渠道/模板**缺失**（未配置）时跳过发送但照常更新 last_fired_at（告警事实不丢，日志可见）。
 
 use std::sync::Arc;
 
@@ -39,14 +48,31 @@ use crate::entity::sys_alert_rule::{
 };
 use crate::entity::sys_job_log;
 use crate::entity::sys_logininfor;
-use crate::entity::sys_msg_template;
+use crate::entity::sys_msg_channel::Model as SysMsgChannelModel;
+use crate::entity::sys_msg_template::Model as SysMsgTemplateModel;
 use crate::entity::sys_user;
 use crate::repository::sys_alert_rule::SysAlertRuleRepository;
+use crate::repository::sys_msg_channel::SysMsgChannelRepository;
+use crate::repository::sys_msg_template::SysMsgTemplateRepository;
 use crate::service::sys_msg_service::{SendDto, SysMsgService};
 use crate::shared_store::SharedStore;
 
 /// 管理员用户主键（站内信/邮箱收件人约定，与种子数据 admin 一致）
 const ADMIN_USER_ID: i64 = 1;
+
+/// `sys_msg_send_log.status`：投递成功。
+///
+/// 评估结果只在"这一次真发出去了"时返回 `None`（无补充说明）；`'1'`/`'2'`（失败/待重试）
+/// 都必须把结局带到调用方界面上——发送日志里的失败如果只写在日志里，运维看到的仍是
+/// "已触发通知"。
+const MSG_SEND_LOG_DELIVERED: &str = "0";
+
+/// 告警通知以**平台租户**身份发送（告警规则是平台运维面，`platform_only_guard` 守住入口）。
+///
+/// 抽成常量而不是两处各写 `0`：配置期校验与触发期发送必须落在**同一个**租户谓词上
+/// （AGENTS 铁律①"读侧与写侧共用同一租户谓词"），否则校验按平台放行、发送按他租收窄
+/// 就是"校验通过但发不出"。
+const ALERT_OPERATOR_TID: i64 = 0;
 
 // ==================== 白名单 ====================
 
@@ -197,12 +223,29 @@ fn default_enabled() -> String {
 
 // ==================== Service ====================
 
+/// 一条通知链路解析出来的发送要素（见 [`SysAlertService::resolve_notify_route`]）。
+///
+/// 回带的是 `resolve_send_targets` **返回的那两行本身**，而不是它们的编码。
+/// 上一版只回带 `channel_code` / `template_code`，于是触发期调 `send` 时会按编码**再解析一次**
+/// ——校验过的行与投递的行是否同一行，就变成了一件事后由"编码列全局唯一"这个 DDL 事实
+/// 兜着的假设，而那个假设没有任何判据钉住。现在触发期把这两行原样交给
+/// `SysMsgService::send_resolved`，两次解析塌缩成一次，假设不再有生效路径。
+struct NotifyRoute {
+    template: SysMsgTemplateModel,
+    channel: SysMsgChannelModel,
+    to_addr: String,
+}
+
 /// 告警规则 Service
 pub struct SysAlertService {
     repo: SysAlertRuleRepository,
     db: DatabaseConnection,
     store: Arc<dyn SharedStore>,
     msg_service: SysMsgService,
+    /// 通知目标的「按 ID 取行」用（启用态/软删判定交给 `msg_service::resolve_send_targets`，
+    /// 那里才是发送侧真正消费的那一份）
+    channel_repo: SysMsgChannelRepository,
+    template_repo: SysMsgTemplateRepository,
 }
 
 impl SysAlertService {
@@ -210,6 +253,8 @@ impl SysAlertService {
         Self {
             repo: SysAlertRuleRepository::new(db.clone()),
             msg_service: SysMsgService::new(db.clone(), config),
+            channel_repo: SysMsgChannelRepository::new(db.clone()),
+            template_repo: SysMsgTemplateRepository::new(db.clone()),
             db,
             store,
         }
@@ -272,6 +317,106 @@ impl SysAlertService {
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.alert.rule_not_found")))
     }
 
+    /// 校验通知目标：**配了就必须真的能发出去**。
+    ///
+    /// 立案：改造前 `add` / `edit` 完全不校验 `notify_channel_id` 与 `notify_template_id`，
+    /// 悬空 ID 照常落库并回 200，直到某次触发才在评估侧打一条 WARN 跳过发送 ⇒ 运维界面
+    /// 写着"已配通知"而实际永久漏通知（前端 b133 只修了下拉截断，引用完整性没人管）。
+    ///
+    /// b150 评审 B1 又把这一族收干净：上一批的校验判的是"这一行存不存在"（`find_by_id`
+    /// 连软删都不剔），而发送侧判的是 `DelFlag='0'` + `status='0'` + 按模板租户取渠道 ⇒
+    /// **软删/停用/跨租户配对**仍然 200 落库、仍然永久漏通知。现在配置期直接调用发送侧的
+    /// 同一个解析（[`SysAlertService::resolve_notify_route`] ⇒ `SysMsgService::resolve_send_targets`），
+    /// "校验通过但发不出"结构上不可能（AGENTS ㉘：同一句判定抄两遍必然漂）。
+    ///
+    /// 只配一半也拒：`(Some, None)` 在评估侧走「未配置通知渠道」分支，等于用户以为配了、
+    /// 系统认为没配。
+    ///
+    /// 判据载体：`integration_tests::monitor_alert::test_alert_notify_targets_reference_integrity`
+    /// （悬空 / 半配 / 发不出的类型 / 软删 / 停用 / 跨租户配对各判"400 **且零落库**"，
+    /// add 与 edit 两侧各配合法对照组）。
+    async fn validate_notify_targets(
+        &self,
+        channel_id: Option<i64>,
+        template_id: Option<i64>,
+    ) -> Result<(), ServiceError> {
+        let (channel_id, template_id) = match (channel_id, template_id) {
+            (None, None) => return Ok(()),
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(ServiceError::bad_request(&crate::tr!(
+                    "error.alert.notify_targets_incomplete"
+                )));
+            }
+            (Some(c), Some(t)) => (c, t),
+        };
+        self.resolve_notify_route(channel_id, template_id)
+            .await
+            .map(|_| ())
+    }
+
+    /// 解析整条通知链路——**配置期校验（[`Self::validate_notify_targets`]）与触发期发送
+    /// （[`Self::notify`]）调用的是这一个函数**。
+    ///
+    /// 四步各有独立的失败形状，缺一就有"校验说行、发送说不行"的缝隙：
+    /// ① 模板按 ID 取且剔软删；② 渠道按 ID 取且剔软删；③ 启用态与租户配对**走发送侧那一份
+    /// 判定**（`resolve_send_targets` 内 `tenant_allowed` + `tenant_scope(模板租户)` 两道），
+    /// 并且**以它返回的两行作为后续唯一事实源**；④ 收件人按渠道类型落地，类型没有收件人来源
+    /// （`sms`）⇒ 当场拒，不留一条触发期 WARN。
+    ///
+    /// ③ 排在 ④ **之前**、且③的返回行一路带到投递，是 b150 收口补的两条腿。改造前 ④ 读的
+    /// 是"按 ID 取来的那一行"、③ 的结果被丢弃，而真正投递用的是 ③ 按 `code + 模板租户`
+    /// 收窄后重新取来的行——**两次取行**（按 id 一次、按 code 一次）。它们今天恰好一致，
+    /// 唯一依据是 `channel_code` / `template_code` 这两列**全局 UNIQUE**（`m20260818_000002_msg_module`
+    /// 建表原文），于是 `find_by_code(..).one()`（sea-orm 的 `one()` = `LIMIT 1` 且**无 ORDER BY**）
+    /// 结构上至多命中一行。这条假设当时没有任何判据钉住：把唯一键改成"租户内唯一"
+    /// （多租户评审迟早要问的那一步）就会让同一段代码显示 A 租的收件人、投递 B 租的同名渠道，
+    /// 而全部现有测试照常绿。现在 ④ 与投递都消费 ③ 返回的那两行，第二次取行不再有生效路径；
+    /// 唯一键的形状本身由 `sys_msg_service` 的 `code_columns_are_globally_unique_in_migrated_schema`
+    /// 钉住（改它必先红，并写明需要同批改成按 ID 解析的站点）。"配对判定天然成立"不能只在注释里声明（AGENTS 铁律「多租户」）。
+    ///
+    /// 第 ③ 步刻意**保留** `resolve_send_targets` 的错误消息（那是运维看得懂的"哪个目标停用
+    /// 了"），只把 4xx 的**状态**归一成 400（写侧参数不成立才是 C.8 契约）；
+    /// 5xx 一律原样上抛——把存储故障说成"你填错了"是本仓反复立案的同一族缺陷。
+    async fn resolve_notify_route(
+        &self,
+        channel_id: i64,
+        template_id: i64,
+    ) -> Result<NotifyRoute, ServiceError> {
+        let by_id_template = self
+            .template_repo
+            .find_active_by_id(template_id)
+            .await?
+            .ok_or_else(|| {
+                ServiceError::bad_request(&crate::tr!("error.alert.notify_template_not_found"))
+            })?;
+        let by_id_channel = self
+            .channel_repo
+            .find_active_by_id(channel_id)
+            .await?
+            .ok_or_else(|| ServiceError::bad_request(&crate::tr!("error.msg.channel_not_found")))?;
+        let (template, channel) = self
+            .msg_service
+            .resolve_send_targets(
+                &by_id_template.template_code,
+                Some(by_id_channel.channel_code.as_str()),
+                ALERT_OPERATOR_TID,
+            )
+            .await
+            .map_err(|e| {
+                if e.code >= 500 {
+                    e
+                } else {
+                    ServiceError::bad_request(&e.message)
+                }
+            })?;
+        let to_addr = Self::recipient_for(&self.db, &channel).await?;
+        Ok(NotifyRoute {
+            template,
+            channel,
+            to_addr,
+        })
+    }
+
     /// 新增告警规则（metric / comparator 白名单校验）
     pub async fn add(
         &self,
@@ -282,6 +427,8 @@ impl SysAlertService {
         Self::validate_metric(&dto.metric)?;
         Self::validate_comparator(&dto.comparator)?;
         Self::validate_enabled(&dto.enabled)?;
+        self.validate_notify_targets(dto.notify_channel_id, dto.notify_template_id)
+            .await?;
 
         let am = AlertRuleActiveModel {
             name: Set(dto.name),
@@ -312,6 +459,8 @@ impl SysAlertService {
         Self::validate_metric(&dto.metric)?;
         Self::validate_comparator(&dto.comparator)?;
         Self::validate_enabled(&dto.enabled)?;
+        self.validate_notify_targets(dto.notify_channel_id, dto.notify_template_id)
+            .await?;
 
         let existed = self.get_by_id(dto.id).await?;
         let am = AlertRuleActiveModel {
@@ -482,6 +631,12 @@ impl SysAlertService {
     ///
     /// 返回 Some(reason) 表示发送链路有值得反馈给调用方的说明（渠道缺失/收件人为空）；
     /// 返回 None 表示通知已正常发出（或无模板参数场景，均以发送日志为准）。
+    ///
+    /// 链路解析与配置期校验**同源**（[`Self::resolve_notify_route`]），且 `channel_code`
+    /// **显式传规则配置的那一条**——改造前这里传 `None`，实际投递走的是模板自带的默认渠道，
+    /// 于是"通知渠道"这个字段只决定收件人形状：规则选 email、模板默认 site 时 `to_addr`
+    /// 是一串邮箱，`dispatch("site")` 把它 `parse::<i64>()` 失败后 `return Ok(())` ⇒
+    /// 发送日志记 status='0'（成功）而没有任何人收到（界面与日志同时说谎）。
     async fn notify(&self, rule: &AlertRuleModel, value: f64) -> Option<String> {
         // 未配置渠道/模板：跳过发送，仅日志留痕（last_fired_at 已在 claim_fire 中更新）
         let (channel_id, template_id) = match (rule.notify_channel_id, rule.notify_template_id) {
@@ -497,35 +652,23 @@ impl SysAlertService {
             }
         };
 
-        // 按模板 ID 解析 template_code（SysMsgService::send 以编码为入参）
-        let template = match sys_msg_template::Entity::find_by_id(template_id)
-            .one(&self.db)
-            .await
-        {
-            Ok(Some(t)) => t.template_code,
-            Ok(None) => {
-                tracing::warn!(
-                    "告警规则 id={} 通知模板 {template_id} 不存在，跳过发送（last_fired_at 已更新）",
-                    rule.id
-                );
-                return Some(crate::tr!("alert.evaluate.no_channel"));
-            }
+        // 整条链路：模板/渠道存在且未软删、类型有收件人来源、启用态与租户配对全部成立
+        let route = match self.resolve_notify_route(channel_id, template_id).await {
+            Ok(r) => r,
             Err(e) => {
-                tracing::error!("告警规则 id={} 查询通知模板失败: {}", rule.id, e);
-                return Some(crate::tr!("alert.evaluate.no_channel"));
-            }
-        };
-
-        // 解析渠道类型 → 收件人（site: 管理员站内信 / email: 管理员邮箱）
-        let to_addr = match Self::resolve_recipient(&self.db, channel_id).await {
-            Ok(addr) => addr,
-            Err(e) => {
+                // 配置在保存之后被改坏（渠道被停用/删除、模板被软删…）是**运维需要立刻知道**
+                // 的事：告警事实已经落库而通知一次都没出去，只打一条 WARN 就没人看得见。
+                // 故 reason 用真实故障文案而不是复用「未配置通知渠道」——那句话会把
+                // "配置坏了"说成"这人根本没配"（b149 一族：失败必须带着能被归因的形态到达）。
                 tracing::warn!(
-                    "告警规则 id={} 解析通知收件人失败: {}（last_fired_at 已更新，不发送）",
+                    "告警规则 id={} 通知链路不可用: {}（last_fired_at 已更新，不发送）",
                     rule.id,
                     e.message
                 );
-                return Some(crate::tr!("alert.evaluate.no_channel"));
+                return Some(crate::tr!(
+                    "alert.evaluate.notify_unavailable",
+                    reason = e.message.clone()
+                ));
             }
         };
 
@@ -540,12 +683,17 @@ impl SysAlertService {
         .collect();
 
         let dto = SendDto {
-            template_code: template,
-            channel_code: None, // 缺省使用模板默认渠道
-            to_addr,
+            template_code: route.template.template_code.clone(),
+            channel_code: Some(route.channel.channel_code.clone()),
+            to_addr: route.to_addr,
             params,
         };
-        match self.msg_service.send(dto, "alert-engine", 0).await {
+        // 投递消费的就是配置期解析出来的那两行——不再第二次按 code 取行（见 NotifyRoute 文档）
+        match self
+            .msg_service
+            .send_resolved(dto, route.template, route.channel, "alert-engine")
+            .await
+        {
             Ok(log) => {
                 tracing::info!(
                     "告警规则 id={}（{}）触发通知已发送 template={:?} status={:?}",
@@ -554,7 +702,20 @@ impl SysAlertService {
                     log.template_code,
                     log.status
                 );
-                None
+                // `status='2'` = 落库成功但**投递失败**（等重试机制兜底）。返回 None 会被
+                // 调用方读成"通知已送达"，而实际一次都没投出去——发送日志里的结局必须
+                // 同屏出现在评估结果里（b149 一族：失败不得藏进成功形状）。
+                if log.status.as_deref() == Some(MSG_SEND_LOG_DELIVERED) {
+                    None
+                } else {
+                    Some(crate::tr!(
+                        "alert.evaluate.notify_queued_for_retry",
+                        reason = log
+                            .last_error
+                            .clone()
+                            .unwrap_or_else(|| crate::tr!("alert.evaluate.reason_unrecorded"))
+                    ))
+                }
             }
             Err(e) => {
                 tracing::error!(
@@ -562,7 +723,10 @@ impl SysAlertService {
                     rule.id,
                     e.message
                 );
-                Some(crate::tr!("alert.evaluate.no_channel"))
+                Some(crate::tr!(
+                    "alert.evaluate.notify_send_failed",
+                    reason = e.message.clone()
+                ))
             }
         }
     }
@@ -660,18 +824,16 @@ impl SysAlertService {
         }
     }
 
-    /// 解析通知收件人：按渠道 ID 取渠道类型
+    /// 渠道类型 → 收件人（**入参是已按发送侧谓词取回的渠道行**，这里不再判存在性/启用态）。
     /// - `site` → 管理员用户 id（站内信 to_addr 约定）
-    /// - `email` → 管理员用户邮箱（为空则报错，由调用方跳过发送）
-    async fn resolve_recipient(
+    /// - `email` → 管理员用户邮箱（为空则报错——没有收件人来源的配置在保存时就该拒，
+    ///   不能留到触发期打一条 WARN）
+    /// - `wecom_robot` / `dingtalk_robot` → 群即收件人（to_addr 占位空串，dispatch 忽略）
+    /// - `sms` → 明确不支持：告警链路没有"管理员手机号"这一来源
+    async fn recipient_for(
         db: &DatabaseConnection,
-        channel_id: i64,
+        channel: &SysMsgChannelModel,
     ) -> Result<String, ServiceError> {
-        let channel = crate::entity::sys_msg_channel::Entity::find_by_id(channel_id)
-            .one(db)
-            .await?
-            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.msg.channel_not_found")))?;
-
         match channel.channel_type.as_str() {
             "site" => Ok(ADMIN_USER_ID.to_string()),
             "email" => {
@@ -915,6 +1077,214 @@ mod tests {
                 && summary.contains("下一轮")
                 && summary.contains("规则不丢"),
             "闸满文案必须可行动（点名入口 + 重试时机 + 不丢规则），实际: {summary}"
+        );
+    }
+
+    /// b150 评审 B1 的形状锁：**配置期校验与触发期发送必须是同一条解析**，且校验排在写库之前。
+    ///
+    /// 立的案（两半，各自都真实发生过）：
+    /// 1. `add`/`edit` 曾完全不校验通知目标 ⇒ 悬空 ID 200 落库，直到某次触发才在评估侧打一条
+    ///    WARN 跳过发送——界面写着"已配通知"而实际永久漏通知，且没有任何人能看到那条 WARN。
+    /// 2. `notify()` 曾传 `channel_code: None`，实际投递走模板自带的默认渠道 ⇒ 规则上那个
+    ///    "通知渠道"只决定收件人形状。渠道选 email、模板默认 site 时 `to_addr` 是邮箱串，
+    ///    `dispatch("site")` 里 `parse::<i64>()` 失败后 `return Ok(())` ⇒ 发送日志记
+    ///    status='0'（成功）而没有任何人收到——日志与界面同时说谎。
+    ///
+    /// 这两半各自都能"测试通过"（第一条只测了端点返回码，第二条当时根本没有判据），
+    /// 所以这一族由四条腿钉住，且**顺序**与**同源**都必须是被判的对象：
+    /// ① add / edit 都在构造 ActiveModel **之前**调用校验（写一半再报错等于没校验）；
+    /// ② 校验体只委托给 `resolve_notify_route`，不自己写一份"存不存在"；
+    /// ③ 该解析四条腿齐（模板按 ID 剔软删 / 渠道按 ID 剔软删 / 发送侧判定 / 收件人来源），
+    ///    且**配对判定排在收件人之前**、后续字段只取判定返回的那两行——b150 收口实测缺陷；
+    /// ④ 发送体必须带规则配置的渠道，`channel_code: None` 这一形状不得再出现。
+    #[test]
+    fn notify_targets_share_one_resolution_and_gate_the_write() {
+        let text = crate::common::prod_scan::prod_file(
+            "src/service/sys_alert_service.rs",
+            &crate::common::prod_scan::Scan::default(),
+        )
+        .text();
+        // 代码形状一律读**掩码**文本（注释与字符串里的字面量不参与判定），而**文案键**读原文——
+        // 那三枚 i18n 键本身就是字符串字面量，掩码会把它们折白。两种输入各有归属：
+        // 混用要么让"给这段代码写一句注释"变成假红，要么让文案键永远取不到。
+        let code = crate::common::prod_scan::masked_body_source(&text);
+        assert_eq!(
+            code.len(),
+            text.len(),
+            "掩码必须逐字节等长，否则 fn_body 的偏移会切错位置"
+        );
+
+        /// 「校验排在写库之前」的纯判据：两个偏移都在，且校验在前。
+        fn validated_before_write(body: &str) -> bool {
+            match (
+                body.find("validate_notify_targets("),
+                body.find("AlertRuleActiveModel {"),
+            ) {
+                (Some(check), Some(write)) => check < write,
+                // 取不到任何一侧都算失败：缺校验 = 本批缺陷；缺写库锚点 = 形状改名，
+                // 判据不得把"看不见"读成"合规"（AGENTS ⑧ 那一族）。
+                _ => false,
+            }
+        }
+
+        /// 「租户配对判定排在收件人取值之前」的纯判据——与上面同形，判的是**顺序**而不是
+        /// "两处都出现过调用"：收件人若取自配对判定**之前**的那一行，界面上那句话就读的是
+        /// "按 ID 取来的那一次查询"，而投递用的是按 code 收窄后的**第二次查询**——两次取行
+        /// 今天恰好同一行，唯一依据是 code 列全局 UNIQUE（由
+        /// `code_columns_are_globally_unique_in_migrated_schema` 钉住），而不是代码路径。
+        fn paired_before_recipient(body: &str) -> bool {
+            match (
+                body.find("resolve_send_targets("),
+                body.find("recipient_for("),
+            ) {
+                (Some(pair), Some(recipient)) => pair < recipient,
+                _ => false,
+            }
+        }
+
+        for name in ["pub async fn add(", "pub async fn edit("] {
+            let body = crate::common::prod_scan::fn_body(&code, name)
+                .unwrap_or_else(|| panic!("{name} 必须存在且花括号闭合"));
+            assert!(
+                validated_before_write(&body),
+                "{name} 必须在校验通知目标之后才构造 ActiveModel——先写后判会把坏配置留在库里"
+            );
+        }
+        // 顺序反例必须被同一条纯函数抓到（否则这条判据是"两处都出现过调用"的别名）
+        assert!(
+            !validated_before_write(
+                "AlertRuleActiveModel { id }; validate_notify_targets(a, b).await?;"
+            ),
+            "反例不得被误判为合规"
+        );
+        assert!(
+            !validated_before_write("AlertRuleActiveModel { id };"),
+            "整条校验被删掉时不得读成通过"
+        );
+
+        // ② 校验体只委托，不自己再写一份引用检查
+        let v = crate::common::prod_scan::fn_body(&code, "async fn validate_notify_targets(")
+            .expect("validate_notify_targets 必须存在");
+        assert!(
+            v.contains("resolve_notify_route("),
+            "配置期必须走与发送期同一条解析（两份实现必然漂，AGENTS ㉘）"
+        );
+        for second_copy in ["find_by_id(", "::Entity::find()", "sql("] {
+            assert!(
+                !v.contains(second_copy),
+                "校验体不得另起一份查询——那正是本批立案的第二份实现：命中 {second_copy}"
+            );
+        }
+
+        // ③ 四条腿齐
+        let r = crate::common::prod_scan::fn_body(&code, "async fn resolve_notify_route(")
+            .expect("resolve_notify_route 必须存在");
+        assert_eq!(
+            r.matches("find_active_by_id(").count(),
+            2,
+            "模板与渠道各一条「剔软删按 ID 取行」，缺一侧就回到\"这一行存在但已停用/软删\""
+        );
+        assert!(
+            r.contains("recipient_for(") && r.contains("resolve_send_targets("),
+            "收件人来源与发送侧判定都必须在同一条解析里（sms 这类\"没有收件人来源\"必须配置期就拒）"
+        );
+        assert!(
+            paired_before_recipient(&r),
+            "「按 code + 模板租户收窄」必须排在收件人取值之前——改造前收件人取自配对判定之前的那一行，
+             界面显示的行与投递的行由两次独立查询给出，一致性只剩「DDL 恰好全局唯一」这条没被钉住的假设"
+        );
+        // 收件人与路由字段只能取判定**返回**的那两行；取自"按 ID 取来的那一行"就是本批立案的形状
+        assert!(
+            !r.contains("recipient_for(&self.db, &by_id_channel"),
+            "收件人必须由配对后的渠道决定（`&by_id_channel` 正是缺陷形状：读的行与投递的行不是同一行）"
+        );
+        for discarded in [
+            "channel_code: by_id_channel",
+            "template_code: by_id_template",
+        ] {
+            assert!(
+                !r.contains(discarded),
+                "解析返回的两行才是投递真正消费的行；路由里出现 {discarded} 等于把判定结果丢掉"
+            );
+        }
+        // 正向腿：路由必须把配对判定返回的**两行**整体带走（结构体字段声明也在这条函数体之后，
+        // 这里按 NotifyRoute 的字段文本判）。缺这条，上面的两支否定面会退化成恒真——
+        // "把字段名改掉"这种合法重构（变异 B4）恰好能把否定面全部洗掉。
+        let route_struct = code
+            .find("struct NotifyRoute {")
+            .map(|i| &code[i..i + 400])
+            .unwrap_or_default();
+        for sourced in [
+            "template: SysMsgTemplateModel",
+            "channel: SysMsgChannelModel",
+        ] {
+            assert!(
+                route_struct.contains(sourced),
+                "NotifyRoute 必须持有配对判定返回的两行（缺 {sourced} ⇒ 调用点只能按 code 再查一次）"
+            );
+        }
+        for loose_code in ["channel_code: String", "template_code: String"] {
+            assert!(
+                !route_struct.contains(loose_code),
+                "路由里出现裸编码字段 {loose_code} 就是「第二次按 code 取行」的入口"
+            );
+        }
+        // 反例必须被同一条纯函数抓到，否则"顺序"这条判据是"两个调用都在体内"的别名
+        assert!(
+            !paired_before_recipient("recipient_for(&self.db, c); resolve_send_targets(a).await?;"),
+            "收件人排在配对判定之前不得读成合规"
+        );
+        assert!(
+            !paired_before_recipient("resolve_send_targets(a).await?;"),
+            "整条收件人取值被删掉时不得读成通过"
+        );
+        assert!(
+            r.contains("if e.code >= 500"),
+            "存储故障不得被折成\"你填错了\"——4xx 归一成 400、5xx 原样上抛是这条解析的语义"
+        );
+
+        // ④ 发送体：渠道取规则配置的那一条
+        let n = crate::common::prod_scan::fn_body(&code, "async fn notify(")
+            .expect("notify 必须存在（评估引擎唯一发送出口）");
+        // 文案键是**字符串字面量**，掩码会把它们折白 ⇒ 那一支单独读原文（两种输入各有归属）。
+        let n_raw = crate::common::prod_scan::fn_body(&text, "async fn notify(")
+            .expect("notify 必须存在（文案键那一支读原文）");
+        assert!(
+            n.contains("resolve_notify_route("),
+            "触发期必须走同一条解析，否则校验通过的链路仍可能在发送时换一条"
+        );
+        assert!(
+            n.contains("channel_code: Some("),
+            "必须把规则配置的渠道交给发送侧（b150 前的缺陷形状是 None ⇒ 实际投递走模板默认渠道）"
+        );
+        // 投递腿：触发期必须把配置期解析出的**那两行**交给 send_resolved，而不是再走一次
+        // 按 code 的解析。摘掉这一腿，"校验过的行 == 投递的行"就重新变成 DDL 假设。
+        assert!(
+            n.contains("send_resolved(dto, route.template, route.channel"),
+            "触发期必须消费配置期返回的两行（缺它 ⇒ 投递会第二次按 code 取行）"
+        );
+        assert!(
+            !n.contains(".send(dto"),
+            "发送体不得再调 `send`——那正是第二次解析的入口（本批改造前的形状）"
+        );
+        assert!(
+            !n.contains("channel_code: None"),
+            "`channel_code: None` 就是本批立案的那个形状，不得再出现在发送体里"
+        );
+        // 结局必须三分：送达 / 投递失败待重试 / 发送报错，各自文案不同
+        for key in [
+            "alert.evaluate.notify_unavailable",
+            "alert.evaluate.notify_send_failed",
+            "alert.evaluate.notify_queued_for_retry",
+        ] {
+            assert!(
+                n_raw.contains(key),
+                "触发期失败必须有可归因的独立结局：缺 {key}"
+            );
+        }
+        assert!(
+            n.contains("MSG_SEND_LOG_DELIVERED"),
+            "只有发送日志记'投递成功'才允许返回 None（无补充说明）"
         );
     }
 }

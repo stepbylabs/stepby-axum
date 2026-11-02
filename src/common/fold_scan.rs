@@ -142,26 +142,58 @@ pub fn all_hazards(code: &str) -> Vec<FoldHazard> {
 /// 同一语句内「指定接收者 + 指定折叠形态 + 一次 `.await`」三者同时成立。
 ///
 /// 为什么需要这一把而不直接用 [`folds_errors_into_defaults`]：后者判的是整族
-/// 「有 `Err` 来源被折成值」，本仓仍有**尚未立案**的成员（`try_get` 解码那一族 74 处
-/// 已按实登记为待处置）；这一把只锁**已经关掉、且不得再长回来**的具体形状，
+/// 「有 `Err` 来源被折成值」，本仓仍有**尚未立案**的成员（`try_get` 解码那一族已改由
+/// [`sync_shape_hits`] 单独成尺，并作为棘轮登记在
+/// `handler::api_contract_guard::raw_sql_decoding_must_not_fold_errors`，基线 82 只许降）；
+/// 这一把只锁**已经关掉、且不得再长回来**的具体形状，
 /// 于是允许表小到可以逐条写自足理由（AGENTS ㉘：登记表必须逐条自足）。
 /// `receiver` 与 `fold` 都按字面匹配——两者都是 ASCII，且都是**缺陷形状本身**，
 /// 不需要正则（写正则会把 needle 的语义藏在转义里，判据红时无法复述它抓的是什么）。
 pub fn shape_hits(code: &str, receiver: &'static str, fold: &'static str) -> Vec<FoldHazard> {
+    hits_inner(code, receiver, &[fold], true)
+}
+
+/// 同步读的折叠形态：**不要求** `.await`。
+///
+/// 存在的理由与中毒腿完全同型，而且更贵：`QueryResult::try_get` 在 sea-orm 2.0.4 是
+/// **同步**方法（返回 `Result<S, DbErr>`，无 `await`），拿要求 `.await` 的那一把去判它，
+/// 判据**结构性打不中**而报告长得和干净一模一样（前言 ⑥/⑬）。
+/// `folds` 由调用方给全形态清单——`unwrap_or(` 与 `unwrap_or_default()` 是两支不同的字面
+/// （前者匹配不到后者），只给一支就是"换个写法绕过去"的历史形态。
+pub fn sync_shape_hits(
+    code: &str,
+    receiver: &'static str,
+    folds: &'static [&'static str],
+) -> Vec<FoldHazard> {
+    hits_inner(code, receiver, folds, false)
+}
+
+/// 两把尺的共同实现。`require_await` 这一维**必须由调用方显式选**：`.await` 只是
+/// "这条语句里确实有一次异步 `Err` 来源"的代理证据，同步读没有它。
+///
+/// 同一件事写两遍就有两个严格度（AGENTS ㉘），所以这里只留一份语句切分与匹配逻辑。
+fn hits_inner(
+    code: &str,
+    receiver: &str,
+    folds: &[&'static str],
+    require_await: bool,
+) -> Vec<FoldHazard> {
     let code = normalized(code);
     let mut out = Vec::new();
-    let mut from = 0usize;
-    while let Some(rel) = code[from..].find(fold) {
-        let at = from + rel;
-        let (start, end) = statement_range(&code, at);
-        let stmt = &code[start..end];
-        if stmt.contains(".await") && stmt.contains(receiver) {
-            out.push(FoldHazard {
-                needle: fold,
-                line: line_of(&code, at),
-            });
+    for fold in folds {
+        let mut from = 0usize;
+        while let Some(rel) = code[from..].find(fold) {
+            let at = from + rel;
+            let (start, end) = statement_range(&code, at);
+            let stmt = &code[start..end];
+            if (!require_await || stmt.contains(".await")) && stmt.contains(receiver) {
+                out.push(FoldHazard {
+                    needle: fold,
+                    line: line_of(&code, at),
+                });
+            }
+            from = at + fold.len();
         }
-        from = at + fold.len();
     }
     out.sort();
     out.dedup();
@@ -320,6 +352,57 @@ let guard = self.0.lock().ok();
         );
         let hits = folds_errors_into_defaults(&crlf);
         assert_eq!(hits.first().map(|h| h.line), Some(3));
+    }
+
+    /// 同步腿必须抓到 `.await` 腿**结构上看不见**的形状，且两腿不得互顶。
+    ///
+    /// 立这条的用处：`try_get` 那一族最初就是照 `shape_hits` 写的 ⇒ 判据恒零命中、
+    /// 报告与"干净"逐字节同形（前言 ⑥/⑬，中毒腿的同型教训在第二族上重演一次）。
+    #[test]
+    fn sync_leg_catches_what_the_await_leg_cannot() {
+        let sync_fold = "let id = row.try_get::<i64>(\"\", \"user_id\").unwrap_or(0);
+";
+        assert_eq!(
+            sync_shape_hits(sync_fold, ".try_get", &["unwrap_or("]).len(),
+            1,
+            "同步读被折成 0：新腿必须抓到"
+        );
+        assert!(
+            shape_hits(sync_fold, ".try_get", "unwrap_or(").is_empty(),
+            "同一条语句里没有 `.await` ⇒ 要求 `.await` 的那一把**必然**看不见它              （这条断言就是新腿存在的全部理由；把新腿的实现改成要求 `.await`，它立刻红）"
+        );
+        // 形态清单必须两支都给：`unwrap_or(` 匹配不到 `unwrap_or_default()`
+        let default_fold = "let name = row.try_get::<String>(\"\", \"name\").unwrap_or_default();
+";
+        assert!(
+            sync_shape_hits(default_fold, ".try_get", &["unwrap_or("]).is_empty(),
+            "只给 `unwrap_or(` 一支 ⇒ `unwrap_or_default()` 从刀口下溜过去（缺陷形状没被抓到，             而不是合规）"
+        );
+        assert_eq!(
+            sync_shape_hits(
+                default_fold,
+                ".try_get",
+                &["unwrap_or(", "unwrap_or_default()"]
+            )
+            .len(),
+            1,
+            "补上第二支必须抓到"
+        );
+        // 合规：错误原样上抛，不折
+        let good = "let id = raw_cell::required_i64(row, \"user_id\")?;
+";
+        assert!(
+            sync_shape_hits(good, ".try_get", &["unwrap_or(", "unwrap_or_default()"]).is_empty()
+        );
+        // 异步那一族在同步腿下同样要看得到：两腿是**并列**而不是互替（否则"新腿取代旧腿"
+        // 会被读成合规，而 `set_nx_ex(..).await.unwrap_or(false)` 那一型就没人管了）
+        let async_fold = "let n = q.count(db).await.unwrap_or(0);
+";
+        assert_eq!(
+            sync_shape_hits(async_fold, "count(", &["unwrap_or("]).len(),
+            1
+        );
+        assert_eq!(shape_hits(async_fold, "count(", "unwrap_or(").len(), 1);
     }
 
     /// 采集面自证：空文本必须得出"零命中"，而**真实存在折叠**的文本必须非零——

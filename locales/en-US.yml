@@ -528,8 +528,10 @@ error:
     metric_fetch_failed: Failed to collect metric, please retry later
     comparator_invalid: Invalid comparator (only gt/lt/ge/le allowed)
     enabled_invalid: Invalid enabled status (only 0/1 allowed)
-    channel_unsupported: Notification channel type not supported (site/email only)
+    channel_unsupported: Notification channel type cannot auto-send (site / email / WeCom robot / DingTalk robot are supported)
     no_recipient: Admin email not configured, unable to send email notification
+    notify_targets_incomplete: Notification channel and message template must be set together or both left empty; setting only one sends nothing
+    notify_template_not_found: The notification message template does not exist, alert rule cannot be saved
   oper_log:
     id_invalid: Invalid log ID
     anonymous: Anonymous
@@ -891,3 +893,7 @@ alert:
     not_fired: Metric %{metric} current value %{value}, condition not met (%{comparator} %{threshold})
     silent: Rule is within the silence window (%{minutes} minutes), notification skipped this time
     no_channel: Threshold hit but no valid notification channel configured, only recorded
+    notify_unavailable: Threshold hit but the notification route is unavailable (%{reason}); nothing was sent
+    notify_send_failed: Notification failed (%{reason}); handed over to the message retry mechanism
+    notify_queued_for_retry: Delivery did not succeed (%{reason}); recorded for retry
+    reason_unrecorded: no failure reason recorded

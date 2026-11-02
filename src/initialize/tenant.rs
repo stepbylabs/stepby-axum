@@ -474,18 +474,22 @@ pub(crate) async fn ensure_tenant_phase3(db: &DatabaseConnection) -> anyhow::Res
         .await?;
     let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
     for row in &dept_rows {
-        let Ok(id) = row.try_get::<i64>("", "dept_id") else {
-            return Err(anyhow::anyhow!(
-                "Phase 3 换源中止：sys_dept.dept_id 无法按 BIGINT 读出（列类型/affinity 与预期不符），\
-                 继续执行会按残缺的父子图 remap 并永久阻止重试——请先修列形状"
-            ));
-        };
-        let Ok(pid) = row.try_get::<Option<i64>>("", "parent_id") else {
-            return Err(anyhow::anyhow!(
-                "Phase 3 换源中止：sys_dept.parent_id 无法按 BIGINT 读出（dept_id={id}），\
+        // 解码口径走 `common::raw_cell`（与 SCIM 同一把尺）：这里保留换源专属的动作指引，
+        // 但"Err 与 NULL 必须分家"这件事不在每个站点重写一遍——同一句纪律写两遍就有两个严格度。
+        // 列名限定由这里给：`raw_cell` 只知道自己读的是哪一列，不知道读的是哪张表，
+        // 而运维据此行动需要的恰是 `表.列`（集成用例判的就是这个限定名可见）。
+        let id = crate::common::raw_cell::required_i64(row, "dept_id").map_err(|e| {
+            anyhow::anyhow!(
+                "Phase 3 换源中止：sys_dept.dept_id 读不出来：{e}；\
+                 继续执行会按残缺的父子图 remap 并永久阻止重试（请先修列形状）"
+            )
+        })?;
+        let pid = crate::common::raw_cell::optional_i64(row, "parent_id").map_err(|e| {
+            anyhow::anyhow!(
+                "Phase 3 换源中止：sys_dept.parent_id 读不出来（dept_id={id}）：{e}；\
                  该行会被整棵子树漏在旧租户下且重启不自愈"
-            ));
-        };
+            )
+        })?;
         if let Some(pid) = pid {
             children.entry(pid).or_default().push(id);
         }
@@ -1804,29 +1808,159 @@ mod menu_scope_tests {
         Some(read_at < txn_at)
     }
 
+    /// Phase 3 父子图 `parent_id` 读点的**当前真实形态**（正向锚点）。
+    ///
+    /// 拆段拼接：本行源码里不出现连续的完整字面量——采集口径若被放宽回"整份文件"，
+    /// 肯定面会把自己读成"改造仍然成立"（上面记的那次实测，同一事故的两个方向）。
+    ///
+    /// 由形状锁与合成夹具**共用一份**：夹具按想象中的写法构造，证的是夹具而不是判据
+    /// （前言 ㉓「夹具的形状必须等于生产码真实产出的形状」在本仓的第六个断面）。
+    fn phase3_parent_read() -> String {
+        concat!("raw_cell::optional_i64(row, ", r#""parent_id")"#).to_string()
+    }
+
+    /// 取 `call` 之后**紧邻**的方法名（去掉全部空白后比较，故折行不改变结论）。
+    ///
+    /// 返回 `None` 的三种形状都是"结果没有就地转成中止"：调用点是表达式终点（后面直接 `;`）、
+    /// 后面跟的是 `?` 以外的运算符、或整段被换掉。它刻意不返回 `Some("")` 之类的空值——
+    /// "取不到"与"取到但名字不对"必须能分开说（前言 ⑧「标签与计数同源」在归因面上的形态）。
+    fn method_right_after(src: &str, call: &str) -> Option<String> {
+        let tight = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
+        let (tight_src, tight_call) = (tight(src), tight(call));
+        let at = tight_src.find(&tight_call)? + tight_call.len();
+        let rest = tight_src[at..].strip_prefix('.')?;
+        rest.split('(')
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    /// 读点的**三项体检**（一律在去空白视图上做，故 `cargo fmt` 把链折到下一行不改变结论，前言 ⑰）。
+    ///
+    /// 为什么一把锁要拆成三个能各自判红的量：只判"后随方法是不是 `map_err`"留着一个真实空洞——
+    /// `optional_i64(..).map_err(..).unwrap_or(None)` 的第一项完全合规，而 `Err` 照样被消化掉。
+    /// 三项互相顶不了，这一点由下面的夹具逐一证（夹具 ⑥ 就是那枚空洞）。
+    struct ParentSite {
+        /// 紧邻后随方法（`None` = 调用点后面不是方法链，例如结果先绑给了中间变量）
+        next: Option<String>,
+        /// 所在语句是否以 `?` 结束（把 `Err` 真的抛出去，而不是就地消化）
+        ends_with_try: bool,
+        /// 这一句里出现的折叠方法名（逐个点名，报错要能照着改）
+        folds: Vec<String>,
+    }
+
+    fn parent_read_site(src: &str, call: &str) -> Option<ParentSite> {
+        let tight: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+        let call_tight: String = call.chars().filter(|c| !c.is_whitespace()).collect();
+        let at = tight.find(&call_tight)? + call_tight.len();
+        let tail = &tight[at..];
+        // 语句边界 = 紧凑视图里第一个 `;`。换源文案里的分号一律写成全角 `；`，所以不会被提前截断；
+        // 万一将来有人改写半角分号，截短的句子不再以 `?` 结尾 ⇒ 红，而不是静默放行（方向取严）。
+        let stmt = match tail.find(';') {
+            Some(end) => &tail[..end],
+            None => tail,
+        };
+        let folds = ["ok", "unwrap_or", "unwrap_or_default", "map_or"]
+            .iter()
+            .filter(|m| stmt.contains(&format!(".{m}(")))
+            .map(|m| (*m).to_string())
+            .collect();
+        Some(ParentSite {
+            next: method_right_after(src, call),
+            ends_with_try: stmt.ends_with('?'),
+            folds,
+        })
+    }
+
+    /// 上面两条判定的可证伪性：六种形状各指向一个不同结局。
+    ///
+    /// 立这条而不是"真实树上跑一次"的原因：真实树上三项恒 `map_err / true / []`，把实现改成
+    /// 恒合规都不会让真实树转红——腿的牙只能由夹具证（与位置腿同族）。
+    /// 其中 ② 专门钉 `cargo fmt` 不得成为假红的来源（前言 ⑰），⑥ 专门钉"第一项合规但整句仍折叠"
+    /// 那一型必须由后两项抓到（三项互相顶不了，这是本用例的全部意义）。
+    #[test]
+    fn parent_read_site_legs_are_falsifiable_by_synthetic_fixtures() {
+        let call = phase3_parent_read();
+        // ① 合规：就地 map_err 并以 `?` 抛出
+        let site = parent_read_site(&format!("{call}.map_err(|e| boom(e))?;"), &call)
+            .expect("合规形状必须取到体检结果");
+        assert_eq!(site.next.as_deref(), Some("map_err"), "合规形状的后随方法");
+        assert!(site.ends_with_try, "合规语句必须以 `?` 结束");
+        assert!(
+            site.folds.is_empty(),
+            "合规形状不得数出折叠：{:?}",
+            site.folds
+        );
+        // ② 同一形状但链被折行 ⇒ 三项结论逐字不变（空白不敏感）
+        let wrapped = format!("{call}\n    .map_err(|e| {{\n        boom(e)\n    }})?;");
+        let site = parent_read_site(&wrapped, &call).expect("折行不得让体检取不到读点");
+        assert_eq!(
+            (site.next.as_deref(), site.ends_with_try, site.folds.clone()),
+            (Some("map_err"), true, Vec::new()),
+            "`cargo fmt` 把链折到下一行不得改变任何一项结论（前言 ⑰：只能判语义，不能判字节）"
+        );
+        // ③ 直接折叠 ⇒ 三项同时可归因（点名方法，而不是只说"没有 map_err"）
+        let site = parent_read_site(&format!("{call}.unwrap_or(None);"), &call).expect("③");
+        assert_eq!(
+            (site.next.as_deref(), site.ends_with_try, site.folds),
+            (Some("unwrap_or"), false, vec!["unwrap_or".to_string()]),
+            "把 Err 读成默认值必须被三项同时数出来"
+        );
+        // ④ 结果先绑给中间变量 ⇒ next=None（不得读成"合规"，也不得与"取不到"同形）
+        let site = parent_read_site(
+            &format!("let r = {call};\nlet pid = match r {{ Ok(v) => v, Err(_) => None }};"),
+            &call,
+        )
+        .expect("④");
+        assert_eq!(site.next, None, "调用点后面不是方法链时必须给 None");
+        assert!(!site.ends_with_try, "第一句以 `;` 结束 ⇒ 没有抛出");
+        // ⑤ 调用点根本不在这份视图里 ⇒ 整体 None（采集面塌了不得读成违规形态）
+        assert!(
+            parent_read_site("fn other() {{}}", &call).is_none(),
+            "needle 缺失必须与\"取到了但不合规\"分开"
+        );
+        // ⑥ **那项空洞**：第一项完全合规，但链尾把 `Err` 又折掉 ⇒ 只能由后两项判红
+        let site = parent_read_site(
+            &format!("{call}.map_err(|e| boom(e)).unwrap_or(None);"),
+            &call,
+        )
+        .expect("⑥");
+        assert_eq!(
+            site.next.as_deref(),
+            Some("map_err"),
+            "本项**刻意仍然合规**——它就是抓不住那一型的那一项"
+        );
+        assert!(
+            !site.ends_with_try && site.folds.contains(&"unwrap_or".to_string()),
+            "后两项才是承重的：实测 ends_with_try={} folds={:?}",
+            site.ends_with_try,
+            site.folds
+        );
+    }
+
     /// 位置腿自身的可证伪性：合成三种形状，各指向一个不同结局。
     ///
     /// 立这条的理由不是"多一个测试"：真实树上这一条永远是 `Some(true)`，把判定改成恒
     /// `Some(true)`（变异 T-I）之后**真实树照常绿**——也就是说这条腿的牙只能由夹具证。
     #[test]
     fn transaction_position_leg_is_falsifiable_by_synthetic_fixtures() {
-        const READ: &str = "let Ok(pid) = row.try_get::<";
+        let read = phase3_parent_read();
         const TXN: &str = "let txn = db.begin().await?;";
         // 正控：读在事务之前 ⇒ 放行
         assert_eq!(
-            read_before_transaction(&format!("{READ}\n{TXN}"), READ, TXN),
+            read_before_transaction(&format!("{read}\n{TXN}"), &read, TXN),
             Some(true),
             "合规形状必须放行，否则这一条会变成每轮必红"
         );
         // 缺陷形状：读被挪进事务内 ⇒ 必须判否
         assert_eq!(
-            read_before_transaction(&format!("{TXN}\n{READ}"), READ, TXN),
+            read_before_transaction(&format!("{TXN}\n{read}"), &read, TXN),
             Some(false),
             "读被挪到事务开始之后必须判否，不得读成放行"
         );
         // 输入坏了：任一 needle 缺失 ⇒ None（不得当成"没有违规"，也不得当成"顺序反了"）
-        assert_eq!(read_before_transaction(TXN, READ, TXN), None);
-        assert_eq!(read_before_transaction(READ, READ, TXN), None);
+        assert_eq!(read_before_transaction(TXN, &read, TXN), None);
+        assert_eq!(read_before_transaction(&read, &read, TXN), None);
     }
 
     /// 形状锁（同族第二处，Phase 3 换源）：`sys_dept` 父子关系的读失败不得再被折成
@@ -1836,6 +1970,11 @@ mod menu_scope_tests {
     /// 按残缺父子图跑完 ⇒ 漏掉的部门永久留在旧 `tenant_id` 下，重启不自愈。
     ///
     /// 判据方向：`Err` 必须成为**中止**（`return Err`），`NULL` 仍是跳过（那是值不是故障）。
+    ///
+    /// b150 项 34 把裸 SQL 的解码收进 `common::raw_cell`（三态只实现一遍）之后，这一把的
+    /// 正向锚点从"`let Ok(..) else { return Err }` 的字面量"换成"接线走单源 **且** 结局仍是
+    /// 中止"。**这不是放松**：旧的折叠形态照旧判红，新增的是"退回本文件手写解码"也必须红——
+    /// 只判字面量的锁在换实现那天会静默失效（前言 ⑮「写了没接线=没写」在判据侧的镜像）。
     #[test]
     fn phase3_bfs_read_errors_abort_instead_of_dropping_rows() {
         let src = tenant_prod_view();
@@ -1849,13 +1988,33 @@ mod menu_scope_tests {
             !src.contains(banned),
             "parent_id 的 Err 又被折成\"跳过\"，换源会按残缺子树 remap 且重启不再修"
         );
-        let required = concat!(
-            "let Ok(pid) = row.try_get::<",
-            r#"Option<i64>>("", "parent_id") else"#
+        let required = phase3_parent_read();
+        assert!(
+            src.contains(&required),
+            "parent_id 的解码必须经 `common::raw_cell` 单源；退回本文件手写 `try_get` \
+             等于给同一句纪律长出第二个严格度"
+        );
+        // 接上单源 ≠ 修好：`raw_cell` 返回 `Result`，调用点照样能把它折掉。
+        // 判据取读点所在**那一句**的三项形状，而不是"文件里提过 map_err"：正向 needle 的作用域
+        // 比被测那一支大就等于没测那一支（前言 ㉔ 的同族新断面）。三项各自可判红、互相顶不了，
+        // 由 `parent_read_site_legs_are_falsifiable_by_synthetic_fixtures` 逐条证（含 ⑥ 那枚空洞）。
+        let site = parent_read_site(&src, &required)
+            .expect("上一条断言已保证该形态在生产视图里；这里取不到说明判据自己坏了");
+        assert_eq!(
+            site.next.as_deref(),
+            Some("map_err"),
+            "读点的 `Err` 必须就地映射成中止（左侧是实测的后随方法）：`ok`/`unwrap_or`/`map_or` \
+             都是把故障读成\"没有这一行\"；`None` 说明结果先绑给了中间变量、`Err` 分支写在别处——\
+             那条路径这条判据看不见，所以宁可判红也不要放宽成\"文件里提过 map_err\""
         );
         assert!(
-            src.contains(required),
-            "parent_id 读侧必须显式把 Err 变成中止（`let … else {{ return Err }}`）"
+            site.ends_with_try,
+            "读点所在语句必须以 `?` 结束（把 Err 真的抛出去）；实测句末不是 `?` ⇒ 结果被就地消化"
+        );
+        assert!(
+            site.folds.is_empty(),
+            "这一句里出现折叠方法 {:?} ⇒ `Err` 又被读成\"没有这一行\"，换源会按残缺子树 remap",
+            site.folds
         );
         // 中止必须真的发生在**写之前**：BFS 建图排在 `db.begin()` 之前，
         // 而"跳过根部门"那一条在事务内——它现在必须是 return Err（未提交即整体回滚）。
@@ -1863,7 +2022,7 @@ mod menu_scope_tests {
         // 让"needle 取不到"与"顺序对"在比较式里长得一样（缺一个就是 `MAX < MAX` ⇒ 恒假，
         // 或 `0 < MAX` ⇒ 恒真），而断言照常绿。取不到必须由 `None` 单独说一件事。
         assert_eq!(
-            read_before_transaction(&src, required, "let txn = db.begin().await?;"),
+            read_before_transaction(&src, &required, "let txn = db.begin().await?;"),
             Some(true),
             "父子图读取必须排在事务开始之前（否则中止时已写入的行留在未回滚状态）；\
              两个 needle 任一个取不到都是 `None`，同样判红——不得读成放行"
