@@ -1478,6 +1478,11 @@ impl SysRoleService {
     /// 安全校验（P0-C3）：
     /// - 超管角色保护：禁止操作 SUPER_ADMIN_ROLE_ID 的授权
     /// - 垂直越权校验：operator 不得对高于自身角色的用户执行取消授权
+    ///
+    /// b153 项 1 刻意**不**给这里加「角色租户 ↔ 用户租户」一致性腿：
+    /// 本函数只删关联行，删除一条脏关联永远是安全的，而且它正是脏行的
+    /// **清理通道**——把它判成 403 等于把"解除一次错误授权"变成不可能，
+    /// 与项目定位（能力齐备、入口不能封死）相反。
     pub async fn cancel_all_auth_users(
         &self,
         dto: AuthUserSelectDto,
@@ -1529,11 +1534,17 @@ impl SysRoleService {
     /// 只校验目标用户是不够的：`selectAll` 的语义是"把这个角色挂给这些人"，
     /// 角色若属平台层（`tenant_id=0`）或他租，租户操作者就能借授权把自己人
     /// 提升为平台角色的持有者——人没跨租，权限跨了。
+    ///
+    /// 返回值是**这次读到的角色归属**（b153 项 1 / N-152-C）：`select_all_auth_users`
+    /// 还要拿它判「用户租户 ↔ 角色租户」一致性。刻意返回而不是让调用方再
+    /// `find_by_id` 一次——同一份事实读两遍就是第二份实现，两遍之间没有锁，
+    /// 而"第二次读到什么"没有任何判据约束（台账 b150 §4 补 2 同一条纪律）。
+    /// 其余调用点只关心成败，忽略返回值即可（不改语义）。
     async fn ensure_role_in_operator_tenant(
         &self,
         operator_tid: i64,
         role_id: i64,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<i64, ServiceError> {
         let role = self
             .role_repo
             .base()
@@ -1545,7 +1556,7 @@ impl SysRoleService {
                 "error.common.forbidden"
             )));
         }
-        Ok(())
+        Ok(role.tenant_id)
     }
 
     /// §5.35（S-A-2）：校验目标用户与操作者同租户（横向越权防护）。
@@ -1603,16 +1614,46 @@ impl SysRoleService {
         // 横向越权：不得把平台角色/他租角色授予本租用户。
         // 目标用户同租只证明"人"没跨租，不证明"角色"没跨租；缺它就是
         // "把平台角色挂给租户用户"的提权通道。
-        self.ensure_role_in_operator_tenant(operator_tid, dto.role_id)
+        let role_tid = self
+            .ensure_role_in_operator_tenant(operator_tid, dto.role_id)
             .await?;
+
+        // b153 项 1（N-152-C）：归属一致性还差第二条腿——**角色租户必须等于用户租户**。
+        // 上一段那条判据对平台操作者（tid=0）恒放行（`tenant_allowed(0, x) == true`），
+        // 于是"平台把租户角色挂到平台用户"或"把平台角色挂到租户用户"都不被拦；
+        // 而读侧（`SysRoleRepository::find_by_user_id`）自本批起按
+        // `role_grant_is_consistent` 收敛，这类行**不再参与档位与授权面**。
+        // 只改读侧等于"写入成功但从未生效"（AGENTS「写了没接线=没写」的镜像：
+        // **写侧继续造脏行、读侧静默丢弃**），所以入口必须响亮拒绝。
+        // 一次 `is_in` 批取（`tenant_ids_by_user_ids` 不过滤软删 ⇒ 与原先逐条
+        // `find_by_id` 的口径一致），替代循环里的 `ensure_user_in_operator_tenant`
+        // 以免同一份事实读两遍。
+        let user_tids: std::collections::HashMap<i64, i64> = self
+            .user_repo
+            .tenant_ids_by_user_ids(&user_ids)
+            .await?
+            .into_iter()
+            .collect();
 
         // 垂直越权校验：批量检查每个目标用户
         for target_user_id in &user_ids {
             self.check_vertical_auth_by_user_id(operator_user_id, *target_user_id)
                 .await?;
+            let target_tid = *user_tids
+                .get(target_user_id)
+                .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.user.not_found")))?;
             // §5.35（S-A-2）：横向越权校验——跨租户 user_ids 一律拒绝
-            self.ensure_user_in_operator_tenant(operator_tid, *target_user_id)
-                .await?;
+            if !crate::common::tenant::tenant_allowed(operator_tid, target_tid) {
+                return Err(ServiceError::forbidden(&crate::tr!(
+                    "error.common.forbidden"
+                )));
+            }
+            // 授权一致性：角色与用户必须同租户（判据与读侧共用 `common::tenant`）
+            if !crate::common::tenant::role_grant_is_consistent(role_tid, target_tid) {
+                return Err(ServiceError::forbidden(&crate::tr!(
+                    "error.user.role_tenant_mismatch"
+                )));
+            }
         }
 
         // 先查已存在的关联，避免重复插入（通过 Repository）

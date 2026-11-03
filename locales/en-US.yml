@@ -252,6 +252,9 @@ error:
     pwd_change_token_invalidate_failed: Password was changed, but session revocation failed. Please sign in again; contact an administrator immediately if access persists.
     status_change_revoke_failed: User status was updated, but session revocation failed (old tokens may still be valid). Please retry.
     delete_revoke_failed: Session revocation failed; the delete was cancelled (no user was deleted). Please retry.
+    role_tenant_mismatch: The role and the user belong to different tenants; no grant was made
+    role_grant_target_missing: "Role %{ids} does not exist; no grant was made"
+    role_grant_no_tenant_default: "Tenant %{tenant_id} has no usable own ordinary role and creating one failed; no grant was made. Check that the tenant exists and its package has menus"
     erasure_disabled: User anonymization capability is not enabled
     erasure_platform_only: Only platform administrators can anonymize users
     erasure_forbidden: Platform users and the super administrator cannot be anonymized

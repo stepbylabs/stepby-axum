@@ -796,8 +796,16 @@ async fn resolve_policy(
                 .await?;
             // b71 N+1 治理：原实现循环逐个 find_by_id，角色用户多时每次审批提交放大 N 次查询；
             // 改为一次 is_in 批查后内存过滤（仅启用且未删除的用户可作为审批人，语义不变）。
-            // 列投影（b74 §一.16 同族）：审批人判定只用 (user_id, status, del_flag)，
+            // 列投影（b74 §一.16 同族）：审批人判定只用 (user_id, status, del_flag, tenant_id)，
             // 未投影会把 `password`（argon2 摘要）读进审批链路内存
+            //
+            // 租户一致性（b153 项 1 的**第三条读侧**，收台账 b152 N-152-C）：`sys_user_role`
+            // 无 `tenant_id`，上面只把**角色**收窄到单据租户，成员**用户**仍可能来自他租
+            // （`tenant_allowed` 对平台操作者恒放行 ⇒ 脏关联是可造出来的事实）。
+            // 不拦的后果不是"少一个审批人"而是**单据永久卡死**：他租用户收不到本租待办
+            // （待办列表按操作者租户过滤），提交方却收到 200，于是永远等不到那次审批。
+            // 判据与另两条读侧同源（`common::tenant::grant_ends_match`），方向取**响亮拒绝**
+            // （落到下面 `role_no_active_user` 的 400），而不是放行一个看不见的审批人。
             let user_ids: Vec<i64> = urs.iter().map(|ur| ur.user_id).collect();
             let users = if user_ids.is_empty() {
                 Vec::new()
@@ -807,17 +815,20 @@ async fn resolve_policy(
                     .column(sys_user::Column::UserId)
                     .column(sys_user::Column::Status)
                     .column(sys_user::Column::DelFlag)
+                    .column(sys_user::Column::TenantId)
                     .filter(sys_user::Column::UserId.is_in(user_ids))
-                    .into_tuple::<(i64, Option<String>, Option<String>)>()
+                    .into_tuple::<(i64, Option<String>, Option<String>, i64)>()
                     .all(conn)
                     .await?
             };
             let ids: Vec<i64> = users
                 .into_iter()
-                .filter(|(_, status, del_flag)| {
-                    status.as_deref() == Some("0") && del_flag.as_deref() != Some("2")
+                .filter(|(_, status, del_flag, user_tid)| {
+                    status.as_deref() == Some("0")
+                        && del_flag.as_deref() != Some("2")
+                        && crate::common::tenant::grant_ends_match(role.tenant_id, *user_tid)
                 })
-                .map(|(user_id, _, _)| user_id)
+                .map(|(user_id, _, _, _)| user_id)
                 .collect();
             if ids.is_empty() {
                 return Err(ServiceError::bad_request(&crate::tr!(

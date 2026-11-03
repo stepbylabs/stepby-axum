@@ -474,6 +474,13 @@ mod tests {
     }
 
     /// 绑定 user → role（sys_user_role 仅 user_id/role_id/source 三列，全量指定）
+    ///
+    /// ⚠ 绑定之前**必须先 `insert_user`**：`sys_user_role` 是无 `tenant_id` 的关联表，
+    /// 角色侧的租户一致性要拿「用户行自己的 `tenant_id`」比出来（b153 项 1，
+    /// `SysRoleRepository::find_by_user_id`）。用户行不存在时读侧一律 fail-closed 返回空
+    /// 角色集 ⇒ 只 bind 不 insert 的夹具会让「取到哪些角色」这条链**结构上没有生效路径**，
+    /// 而它恰好会让"hidden 为空"那类断言空跑恒绿（AGENTS ㉓：夹具形状必须等于生产码
+    /// 真实产出的形状——真实操作者永远来自一条有 `sys_user` 行的登录态）。
     async fn bind_user_role(db: &DatabaseConnection, user_id: i64, role_id: i64) {
         SysUserRole::insert(UserRoleActiveModel {
             user_id: sea_orm::Set(user_id),
@@ -486,6 +493,9 @@ mod tests {
     }
 
     /// 构造带手机号/邮箱的普通用户
+    ///
+    /// `tenant_id` 不设 ⇒ 走库默认 **0（平台）**，与本文件 `insert_role` 的
+    /// `tenant_id: Set(0)` 同侧 ⇒ 租户一致性谓词放行，角色/菜单链照常解析。
     async fn insert_user(db: &DatabaseConnection, user_id: i64) {
         SysUser::insert(UserActiveModel {
             user_id: sea_orm::Set(user_id),
@@ -641,6 +651,9 @@ mod tests {
         insert_user(&db, 55).await;
         bind_user_role(&db, 55, 99).await;
         insert_hidden_row(&db, 99, "phonenumber").await;
+        // user 66：操作者必须有自己的 sys_user 行（见 `bind_user_role` 文档），
+        // 否则读侧 fail-closed ⇒ 角色集恒空 ⇒ ③ 的"空"就与超管判定无关了（空跑恒绿）。
+        insert_user(&db, 66).await;
         // user 66 绑定平台超管角色（种子 role_id=1：is_system && tenant_id==0）
         bind_user_role(&db, 66, 1).await;
         // user 66 也绑一个隐藏角色：验证超管判定优先于隐藏行
@@ -704,6 +717,9 @@ mod tests {
         insert_user(&db, 55).await;
         bind_user_role(&db, 55, 99).await;
         // operator 88 只隐藏 email；查 user 55（非本人）
+        // 同样必须先有 sys_user 行——否则 hidden 恒空，本用例的两条断言会退化成
+        // "未隐藏"分支（email 原值泄漏反而被判绿）。
+        insert_user(&db, 88).await;
         bind_user_role(&db, 88, 99).await;
         insert_hidden_row(&db, 99, "email").await;
 
@@ -742,6 +758,9 @@ mod tests {
         let db = test_db().await;
         set_config_enabled(&db, true).await;
         insert_role(&db, 99, false).await;
+        // 操作者行必须在：否则"hidden 恒空"将由**用户行缺失**满足，而不是由能力位拦截
+        // 满足——本用例声称的可证伪性（能力位层失效则立即变红）随之消失。
+        insert_user(&db, 55).await;
         bind_user_role(&db, 55, 99).await;
         insert_hidden_row(&db, 99, "phonenumber").await;
 

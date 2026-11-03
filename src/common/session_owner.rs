@@ -313,12 +313,11 @@ mod tests {
     /// `cargo fmt` 完全可以在下一位作者改窄条件时把它折成两行——按原文 `join("\n")` 匹配的
     /// 锚点那天起就**结构上打不中**，而报告长得和干净一模一样
     /// （b128 `anchor_form` 那一课的同一形状，判据不得红在自己的输入排版上）。
+    ///
+    /// 实现住在 [`crate::common::prod_scan::squeezed_prod_view`]：同一把尺写两份必然漂（AGENTS ㉘），
+    /// 后续新增的跨行锚点锁一律走那里而不是在这里再抄一遍。
     fn squeezed(rel: &str) -> String {
-        prod_view(rel)
-            .join(" ")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
+        crate::common::prod_scan::squeezed_prod_view(rel)
     }
 
     #[test]

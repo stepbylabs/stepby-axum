@@ -421,6 +421,31 @@ pub fn prod_file(rel: &str, cfg: &Scan<'_>) -> ProdFile {
     }
 }
 
+/// 单文件的**生产码 + 折叠全部空白**视图（锚点跨行写法专用）。
+///
+/// 为什么折叠是承重的：`cargo fmt` 会在下一位作者改窄条件、加长实参时把一条语句折成
+/// 两行（多行 raw string 里的 SQL 天然跨行）。按原文匹配锚点的锁从那天起**结构上打不中**，
+/// 而报告长得和干净一模一样（b128 `anchor_form` 那一课的同一形状：判据不得红在自己的
+/// 输入排版上）。折叠只改空白、不改语义单元的顺序，因此"锚点在不在"这件事与排版无关。
+///
+/// 口径取 [`Comments::Drop`]：注释里提一句锚点**不算接线**（前言 ⑮「写了没接线=没写」）。
+/// 文件缺失由 [`prod_file`] 响亮失败（`unwrap_or_else(panic)`），空视图不会被读成"没有违规"
+/// ——调用方必须自己带锚点计数下限。
+pub fn squeezed_prod_view(rel: &str) -> String {
+    prod_file(
+        rel,
+        &Scan {
+            comments: Comments::Drop,
+            ..Default::default()
+        },
+    )
+    .lines
+    .join(" ")
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
 /// 体量下限探针：**每个**使用本扫描器的锁都必须先过它。
 ///
 /// 判据循环跑在空集合上是绿的，而"绿"在这里没有任何含义——所以这里把"扫到了多少文件、

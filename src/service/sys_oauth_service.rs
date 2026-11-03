@@ -1197,6 +1197,7 @@ impl SysOauthService {
             crate::service::sys_tenant_service::resolve_default_role_for_tenant(
                 self.user_repo.base().db(),
                 provider_tid,
+                crate::service::sys_tenant_service::DefaultRoleOrigin::OauthAutoRegister,
             )
             .await?;
         let user_role_repo = self.user_role_repo.clone();

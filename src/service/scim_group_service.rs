@@ -382,7 +382,19 @@ impl ScimGroupService {
     }
 
     /// 解析 members[].value → user_id 列表（去重；校验用户存在且未软删 → 400）
-    async fn parse_member_ids(&self, body: &serde_json::Value) -> Result<Vec<i64>, ScimError> {
+    ///
+    /// `group_tid` 是**本组所属租户**（b153 项 1 / N-152-C）：成员关系是授权的起点，
+    /// 组会把自己绑定的角色/部门写给每一个成员。若允许「他租用户 ∈ 本租组」，
+    /// `grant_member_targets` 就会落下跨租 `sys_user_role` 行——读侧自本批起按
+    /// `common::tenant::grant_ends_match` 收敛，那些行**写了也不生效**（AGENTS 铁律
+    /// 「先读后派生写：读侧与写侧必须共用同一租户谓词」的反面）。所以这里在入口就拒。
+    ///
+    /// 平台组（`tenant_id = 0`）只收平台用户，是同一条式的特例，不受影响。
+    async fn parse_member_ids(
+        &self,
+        body: &serde_json::Value,
+        group_tid: i64,
+    ) -> Result<Vec<i64>, ScimError> {
         let raw = body
             .get("members")
             .and_then(|v| v.as_array())
@@ -404,29 +416,36 @@ impl ScimGroupService {
         // b71 N+1 治理：成员存在性由循环逐个 find_by_id 收敛为一次 `is_in` 批查；
         // 报错文案与"按 ids 原序报告首个缺失成员"的语义保持不变。
         if !ids.is_empty() {
-            // 存在性判定下推到 SQL + 只投影 user_id：原实现把整行（含 `password`）
-            // 读进内存再内存过滤，两件事都不必要。
+            // 存在性判定下推到 SQL + 只投影 (user_id, tenant_id)：原实现把整行（含 `password`）
+            // 读进内存再内存过滤，两件事都不必要；本批需要租户列，但**只要这两列**。
             // NULL 安全：`del_flag` 可为 NULL，SQL 的 `<> '2'` 对 NULL 求值为 NULL（会漏掉
             // 存量 NULL 行），而旧内存判定 `as_deref() != Some("2")` 把 NULL 视为存活 ⇒
             // 必须显式补 `IS NULL` 分支，否则语义漂移。
-            let alive: std::collections::HashSet<i64> = sys_user::Entity::find()
+            let alive: std::collections::HashMap<i64, i64> = sys_user::Entity::find()
                 .select_only()
                 .column(sys_user::Column::UserId)
+                .column(sys_user::Column::TenantId)
                 .filter(sys_user::Column::UserId.is_in(ids.clone()))
                 .filter(
                     sea_orm::Condition::any()
                         .add(sys_user::Column::DelFlag.ne("2"))
                         .add(sys_user::Column::DelFlag.is_null()),
                 )
-                .into_tuple::<i64>()
+                .into_tuple::<(i64, i64)>()
                 .all(self.db())
                 .await
                 .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?
                 .into_iter()
                 .collect();
             for uid in &ids {
-                if !alive.contains(uid) {
+                let Some(user_tid) = alive.get(uid) else {
                     return Err(ScimError::new(400, format!("member user not found: {uid}")));
+                };
+                if !crate::common::tenant::grant_ends_match(group_tid, *user_tid) {
+                    return Err(ScimError::new(
+                        403,
+                        format!("成员用户与本组不属于同一租户: {uid}"),
+                    ));
                 }
             }
         }
@@ -473,7 +492,8 @@ impl ScimGroupService {
                 return Err(ScimError::new(409, "externalId 已存在"));
             }
         }
-        let member_ids = self.parse_member_ids(body).await?;
+        // 新建组的归属就是凭据租户（下面 `tenant_id` 同一事实），成员必须同租
+        let member_ids = self.parse_member_ids(body, self.tenant_id).await?;
         let now = crate::common::datetime::now_naive();
         // v5-N2 Phase 3：归属 SCIM 凭据所属租户（0 = 平台租户）；取代先前硬编码 Set(0)
         let tenant_id = self.tenant_id;
@@ -551,7 +571,9 @@ impl ScimGroupService {
             }
             _ => m.external_id.clone(),
         };
-        let member_ids = self.parse_member_ids(body).await?;
+        // b153 项 1：成员归属按**本组**租户判，不按凭据租户判——`find_active` 走
+        // `tenant_allowed`，平台凭据（tid=0）可操作租户组，此时两侧不同源。
+        let member_ids = self.parse_member_ids(body, m.tenant_id).await?;
         let now = crate::common::datetime::now_naive();
 
         let updated = self
@@ -615,7 +637,7 @@ impl ScimGroupService {
                                 // b71：绑定集合按组一次加载（原每个成员各重读一遍 GroupBinding）
                                 let targets = member_target_ids(txn, current.group_id).await?;
                                 for uid in parse_member_values(&value)? {
-                                    validate_member(txn, uid).await?;
+                                    validate_member(txn, uid, current.tenant_id).await?;
                                     insert_member(txn, current.group_id, uid, now).await?;
                                     grant_member(
                                         txn,
@@ -636,7 +658,7 @@ impl ScimGroupService {
                             ("replace", "members") => {
                                 let ids = parse_member_values(&value)?;
                                 for uid in &ids {
-                                    validate_member(txn, *uid).await?;
+                                    validate_member(txn, *uid, current.tenant_id).await?;
                                 }
                                 diff_members(
                                     txn,
@@ -675,7 +697,7 @@ impl ScimGroupService {
                                 if let Some(mv) = value.get("members") {
                                     let ids = parse_member_values(mv)?;
                                     for uid in &ids {
-                                        validate_member(txn, *uid).await?;
+                                        validate_member(txn, *uid, current.tenant_id).await?;
                                     }
                                     diff_members(
                                         txn,
@@ -926,6 +948,17 @@ impl ScimGroupService {
                         if !crate::common::tenant::tenant_allowed(operator_tid, role.tenant_id) {
                             return Err(ScimError::new(403, format!("角色不属于当前租户: {t}")));
                         }
+                        // b153 项 1（N-152-C）第二条腿：`tenant_allowed` 对平台操作者
+                        // （tid=0）恒放行，于是"平台把租户角色绑到另一租户的组"不拦；
+                        // 而绑定会经 `grant_member_targets` 落成成员身上的 `sys_user_role` 行，
+                        // 读侧自本批起按同一谓词收敛 ⇒ 写了不生效。判据与读侧同源：
+                        // **角色租户 == 本组租户**（组成员租户已由成员腿保证与组一致）。
+                        if !crate::common::tenant::grant_ends_match(m.tenant_id, role.tenant_id) {
+                            return Err(ScimError::new(
+                                403,
+                                format!("角色与本组不属于同一租户: {t}"),
+                            ));
+                        }
                     }
                     MAPPING_DEPT => {
                         let Some(dept) = depts.get(t) else {
@@ -934,6 +967,15 @@ impl ScimGroupService {
                         // 同理：跨租户部门绑定同样是越权（组→部门映射会改本租户用户的兼职归属）
                         if !crate::common::tenant::tenant_allowed(operator_tid, dept.tenant_id) {
                             return Err(ScimError::new(403, format!("部门不属于当前租户: {t}")));
+                        }
+                        // 同上（b153 项 1）：部门腿对平台操作者也须收敛到"与本组同租户"，
+                        // 否则平台可把租户组的兼职指向平台部门，落下的 `sys_user_dept` 行
+                        // 在本租部门树里不可见（写了不生效 + 跨租引用）。
+                        if !crate::common::tenant::grant_ends_match(m.tenant_id, dept.tenant_id) {
+                            return Err(ScimError::new(
+                                403,
+                                format!("部门与本组不属于同一租户: {t}"),
+                            ));
                         }
                     }
                     other => {
@@ -1166,17 +1208,29 @@ fn parse_member_values(value: &serde_json::Value) -> Result<Vec<i64>, ScimError>
     Ok(ids)
 }
 
-/// 校验成员用户存在且未软删（fail-fast，IdP 重试语义）
-async fn validate_member<C: ConnectionTrait>(txn: &C, user_id: i64) -> Result<(), ScimError> {
-    let exists = sys_user::Entity::find_by_id(user_id)
+/// 校验成员用户存在且未软删（fail-fast，IdP 重试语义），并校验其**与本组同租户**
+/// （b153 项 1 / N-152-C，判据与读侧共用 [`crate::common::tenant::grant_ends_match`]：
+/// 组成员会拿到本组绑定的角色/部门，跨租成员 ⇒ 落下的 `sys_user_role` 行写了也不生效）。
+async fn validate_member<C: ConnectionTrait>(
+    txn: &C,
+    user_id: i64,
+    group_tid: i64,
+) -> Result<(), ScimError> {
+    let user = sys_user::Entity::find_by_id(user_id)
         .one(txn)
         .await
         .map_err(db_err_500)?
         .filter(|u| u.del_flag.as_deref() != Some("2"));
-    if exists.is_none() {
+    let Some(user) = user else {
         return Err(ScimError::new(
             400,
             format!("member user not found: {user_id}"),
+        ));
+    };
+    if !crate::common::tenant::grant_ends_match(group_tid, user.tenant_id) {
+        return Err(ScimError::new(
+            403,
+            format!("成员用户与本组不属于同一租户: {user_id}"),
         ));
     }
     Ok(())

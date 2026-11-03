@@ -221,6 +221,125 @@ pub fn tenant_allowed(operator_tid: i64, resource_tid: i64) -> bool {
     operator_tid == 0 || operator_tid == resource_tid
 }
 
+/// 授权一致性判据的**唯一实现**：任何一条「把 A 端的权限接到 B 端」的关联行，
+/// 只有 **A 与 B 同租户**才是合法授权。
+///
+/// 与 [`tenant_allowed`] 的区别是必须存在的：`tenant_allowed` 问「这个操作者能不能碰
+/// 这条资源」，平台操作者（`tid = 0`）恒放行；而一条**已经落库**的授权是否合法，
+/// 与此刻谁在读写无关。用 `tenant_allowed` 做读侧过滤 ⇒ 平台侧一次抖动就等价于
+/// 「不过滤」，正是本仓反复禁止的「取不到限制读成不限制」（AGENTS 铁律「多租户」读侧断面）。
+///
+/// 具名包装 [`role_grant_is_consistent`] 是给「用户 ↔ 角色」这一对用的（名字即语义），
+/// 「成员 ↔ 组」「绑定目标 ↔ 组」两对直接用本函数。**不要再另写一份 `==`**——
+/// 同一句纪律写几遍就有几个严格度（AGENTS ㉘）。
+pub fn grant_ends_match(left_tid: i64, right_tid: i64) -> bool {
+    left_tid == right_tid
+}
+
+/// [`grant_ends_match`] 在「用户 ↔ 角色」这一对上的具名包装。
+///
+/// 为什么平台角色（`tenant_id = 0`）挂给租户用户也**不合法**（这条不是保守，是本仓既有定案）：
+/// 角色的两条授权面都按**角色自己的租户**定义——`data_scope = 2`（自定义）指向
+/// `sys_role_dept` 的部门集合、`sys_role_menu` 指向该租户菜单集合下的 perms；把它挂给另一租户
+/// 的用户，等于让 A 租的部门集合与授权面参与 B 租用户的可见范围计算。
+/// `sys_oauth_service` 的第三方自动注册路径早就按这条写（注释原文：「绝不回退平台角色以免跨租户
+/// 引用」，取不到本租普通角色时宁可**不绑定**）；平台用户（`tenant_id = 0`）持平台角色是本式的
+/// 特例（两侧同租），不受影响。
+pub fn role_grant_is_consistent(user_tid: i64, role_tid: i64) -> bool {
+    grant_ends_match(user_tid, role_tid)
+}
+
+/// 授权收敛计划里**单个槽位**的结局。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantSlot {
+    /// 两端同租 ⇒ 原样保留该角色。
+    Keep(i64),
+    /// 跨租 ⇒ 换成**用户所在租户自己的**普通角色（id 由调用方解析，见
+    /// `service::sys_tenant_service::resolve_default_role_for_tenant`）。
+    ConvergeToTenantDefault,
+}
+
+/// [`plan_role_grant`] 的产出：三类结局**分开计数**，不得折叠。
+///
+/// 「角色查不到」与「角色不属于本租」的处置动作完全相反：前者是入参/数据问题
+/// ⇒ 整批不执行并点名（b127/b130 的批量语义）；后者是授权语义问题 ⇒ 有合法收敛解，
+/// 拦下来等于砍掉「给租户用户授角色」这项能力。折叠成一句话就让人去查错方向（AGENTS ⑨）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleGrantPlan {
+    /// 与入参**同序**的槽位（入参须已由调用方去重）。
+    pub slots: Vec<GrantSlot>,
+    /// 入参里查无此角色的 id（按首次出现序）。
+    pub missing: Vec<i64>,
+    /// 因跨租被收敛掉的**原始**角色 id（按首次出现序）——记原 id 不记新 id，
+    /// 否则日志里"授权收敛到了哪个档位"会被当成用户原本要的那个。
+    pub converged: Vec<i64>,
+}
+
+impl RoleGrantPlan {
+    /// 是否一个字都不必改（零缺失且全部同租）。
+    pub fn is_noop(&self) -> bool {
+        self.missing.is_empty()
+            && self
+                .slots
+                .iter()
+                .all(|slot| matches!(slot, GrantSlot::Keep(_)))
+    }
+}
+
+/// 人工授权入口的**收敛规划**（纯函数，b153 项 1）。
+///
+/// 为什么不"一律拒绝"：本仓的角色面里，租户自己的普通角色**可能尚未创建**（只有
+/// OAuth 自动建号那条通道会按需创建它），而平台用户/租户用户在管理端能选到的角色列表
+/// 含平台角色。一刀切拒绝会让「平台管理员给租户新建用户并授普通角色」这条路
+/// 结构上永远走不通（b153 权威轮 main F69 实测），而项目定位禁止"收益低就砍功能"。
+/// 收敛到**本租普通角色**同时满足两侧：不产生跨租户角色引用（与
+/// `role_grant_is_consistent` 同一条判据）、不越权（普通角色而非管理员角色）、
+/// 能力仍齐（用户拿到角色，且这条授权在下一次保存时把存量脏关联一并修好）。
+///
+/// `known` 是 `role_id → tenant_id` 的一次批查结果（含软删行，语义同
+/// `SysUserServiceImpl::ensure_roles_match_user_tenant` 的旧实现）。
+pub fn plan_role_grant(
+    user_tid: i64,
+    role_ids: &[i64],
+    known: &std::collections::BTreeMap<i64, i64>,
+) -> RoleGrantPlan {
+    let mut slots = Vec::with_capacity(role_ids.len());
+    let mut missing = Vec::new();
+    let mut converged = Vec::new();
+    for id in role_ids {
+        match known.get(id) {
+            None => missing.push(*id),
+            Some(role_tid) => {
+                if role_grant_is_consistent(user_tid, *role_tid) {
+                    slots.push(GrantSlot::Keep(*id));
+                } else {
+                    slots.push(GrantSlot::ConvergeToTenantDefault);
+                    converged.push(*id);
+                }
+            }
+        }
+    }
+    RoleGrantPlan {
+        slots,
+        missing,
+        converged,
+    }
+}
+
+/// 把计划落成实际要写入的角色 id：`Keep` 原样、`Converge` 换成解析到的本租默认角色，
+/// 再按首次出现序去重（多个跨租槽位必然收敛到同一个 id）。
+pub fn apply_grant_plan(plan: &RoleGrantPlan, tenant_default_role_id: i64) -> Vec<i64> {
+    let ids = plan
+        .slots
+        .iter()
+        .map(|slot| match slot {
+            GrantSlot::Keep(id) => *id,
+            GrantSlot::ConvergeToTenantDefault => tenant_default_role_id,
+        })
+        .collect::<Vec<_>>();
+    crate::common::batch_ids::dedupe_preserving_order(&ids)
+}
+
 // ==================== §27.13.1/§27.13.4「表 → 过滤接入」矩阵与授予前门禁 ====================
 
 /// 租户表读路径的过滤接入档位（§27.13.1 矩阵的代码侧登记口径）。
@@ -453,6 +572,441 @@ mod tests {
         assert!(tenant_allowed(0, 7), "平台管理员可操作任意租户资源");
         assert!(tenant_allowed(5, 5), "本租户资源可操作");
         assert!(!tenant_allowed(5, 7), "跨租户资源拒绝");
+    }
+
+    /// 授权一致性判据与操作者判据**必须可区分**（b153 项 1）。
+    ///
+    /// 关键一条：`tenant_allowed(0, 7)` 为真而 `role_grant_is_consistent(0, 7)` 为假——
+    /// 平台操作者不能碰的从来不是「这条授权」，而是「这次改写能不能替别的租户落授权」。
+    /// 拿前者当读侧过滤，平台侧读到的就是「全不过滤」，那正是本仓禁止的失效形态。
+    #[test]
+    fn role_grant_consistency_is_stricter_than_operator_permission() {
+        assert!(role_grant_is_consistent(5, 5), "同租户授权合法");
+        assert!(
+            role_grant_is_consistent(0, 0),
+            "平台用户持平台角色（同租特例）"
+        );
+        assert!(
+            !role_grant_is_consistent(5, 7),
+            "他租户角色不得参与本租用户的权限计算"
+        );
+        assert!(
+            !role_grant_is_consistent(5, 0),
+            "平台角色不得挂给租户用户（`sys_oauth_service` 已按这条写）"
+        );
+        assert!(
+            !role_grant_is_consistent(0, 5),
+            "反向同理：租户角色不得挂给平台用户"
+        );
+    }
+
+    /// 两条判据不得被「统一」成一个：这条断言专门钉住「只有平台+同租这一格是重合的」。
+    #[test]
+    fn the_two_predicates_differ_exactly_on_the_platform_side() {
+        let operator_allows = |t: i64| tenant_allowed(0, t);
+        let grant_ok = |t: i64| role_grant_is_consistent(0, t);
+        assert!(operator_allows(0) && grant_ok(0), "平台+平台：两侧都放行");
+        assert!(
+            operator_allows(7) && !grant_ok(7),
+            "平台操作者能改这条资源，不代表这条授权合法"
+        );
+    }
+
+    /// 一致性判据**只有一个实现**：具名包装必须逐格等于 `grant_ends_match`。
+    /// 立的形状是 AGENTS ㉘——同一句纪律写几遍就有几个严格度；本仓有三对使用面
+    /// （用户↔角色、成员↔组、绑定目标↔组），任何一格自己内联 `==` 都会成为第四份实现。
+    #[test]
+    fn the_named_wrapper_and_the_base_judge_agree_on_every_pair() {
+        let sides = [-1_i64, 0, 5, 7];
+        for a in sides {
+            for b in sides {
+                assert_eq!(
+                    role_grant_is_consistent(a, b),
+                    grant_ends_match(a, b),
+                    "({a},{b}) 两侧不一致 ⇒ 有人另写了一份判据"
+                );
+            }
+        }
+    }
+
+    // ==================== b153 项 1：授权收敛规划（纯函数）的方向全覆盖 ====================
+
+    fn known(pairs: &[(i64, i64)]) -> std::collections::BTreeMap<i64, i64> {
+        pairs.iter().copied().collect()
+    }
+
+    /// 六个方向逐一钉死：同租保留（① ②）、跨租收敛（③ ④ ⑤）、查无此角色（⑥）。
+    /// 「一律保留」与「一律收敛」两种坏实现各自只会红其中几条，互不顶班；
+    /// 「把缺失也当成收敛」则红在 ⑥——那正是让人去"换角色"而不是查数据的错方向。
+    #[test]
+    fn plan_role_grant_covers_every_direction() {
+        // 平台普通角色 = 2（tenant 0）；租户 5 自己的普通角色 = 11；租户 7 的角色 = 21
+        let map = known(&[(2, 0), (11, 5), (21, 7)]);
+
+        // ① 平台用户 + 平台角色 ⇒ 保留（两侧同租，这是判据的特例而不是例外）
+        let p = plan_role_grant(0, &[2], &map);
+        assert_eq!(
+            p.slots,
+            vec![GrantSlot::Keep(2)],
+            "① 平台用户持平台角色必须原样保留（收敛它就是无谓改写）"
+        );
+        assert!(
+            p.is_noop(),
+            "① 没有任何改写时计划必须是空操作，否则每次保存都白跑一次角色解析"
+        );
+
+        // ② 租户用户 + 本租角色 ⇒ 保留
+        let p = plan_role_grant(5, &[11], &map);
+        assert_eq!(
+            p.slots,
+            vec![GrantSlot::Keep(11)],
+            "② 本租授权不得被「收敛」成别的东西"
+        );
+        assert!(p.is_noop(), "② 合法授权必须零改写");
+
+        // ③ 租户用户 + 平台角色（b153 权威轮 main F69 的真实形状）⇒ 收敛
+        let p = plan_role_grant(5, &[2], &map);
+        assert_eq!(
+            p.slots,
+            vec![GrantSlot::ConvergeToTenantDefault],
+            "③ 跨租引用必须收敛到本租普通角色，而不是原样落库"
+        );
+        assert_eq!(
+            p.converged,
+            vec![2],
+            "③ 收敛明细必须记**原始**角色 id；记成新 id 就看不出用户原本要什么"
+        );
+        assert!(!p.is_noop(), "③ 有收敛的计划不得读成空操作");
+
+        // ④ 租户用户 + 他租角色 ⇒ 同样收敛
+        let p = plan_role_grant(5, &[21], &map);
+        assert_eq!(
+            p.slots,
+            vec![GrantSlot::ConvergeToTenantDefault],
+            "④ 他租角色同样不能挂给本租用户"
+        );
+        assert_eq!(p.converged, vec![21], "④ 收敛明细必须点名那个他租角色");
+
+        // ⑤ 反方向（他租角色 → 平台用户）⇒ 同等处理：判据不分方向
+        let p = plan_role_grant(0, &[11], &map);
+        assert_eq!(
+            p.slots,
+            vec![GrantSlot::ConvergeToTenantDefault],
+            "⑤ 只拦「租户用户拿平台角色」而放行反方向，等于留着一条对称的脏写法"
+        );
+
+        // ⑥ 查无此角色 ⇒ 只进 missing，不进 slots，也不进 converged
+        let p = plan_role_grant(5, &[99], &map);
+        assert!(
+            p.slots.is_empty(),
+            "⑥ 缺失的角色不得出现在写入集合里（当成同租保留就是凭空授权）"
+        );
+        assert_eq!(
+            p.missing,
+            vec![99],
+            "⑥ 缺失必须点名，需要的动作是查入参/数据"
+        );
+        assert!(
+            p.converged.is_empty(),
+            "⑥ 缺失不是收敛：两类结局折叠就没人去查数据"
+        );
+        assert!(!p.is_noop(), "⑥ 有缺失的计划必须判红，不是空操作");
+    }
+
+    /// 混合批：保留位与收敛位**同序共存**，缺失位单独点名。
+    #[test]
+    fn plan_role_grant_keeps_slot_order_and_separates_missing() {
+        let map = known(&[(2, 0), (11, 5), (21, 7)]);
+        let p = plan_role_grant(5, &[2, 99, 11, 21], &map);
+        assert_eq!(
+            p.slots,
+            vec![
+                GrantSlot::ConvergeToTenantDefault,
+                GrantSlot::Keep(11),
+                GrantSlot::ConvergeToTenantDefault,
+            ],
+            "槽位必须与入参同序：写入集合按它落成，乱序就是把 A 的授权写到 B 上"
+        );
+        assert_eq!(p.missing, vec![99]);
+        assert_eq!(p.converged, vec![2, 21]);
+        assert_eq!(
+            p.slots.len() + p.missing.len(),
+            4,
+            "每个入参必须恰好落进一个槽位或缺失集合（既不重复计数也不静默丢弃）"
+        );
+    }
+
+    /// 收敛槽位由调用方解析出本租默认角色后填入；多个跨租槽位必然收敛到同一个 id ⇒ 再去重。
+    #[test]
+    fn apply_grant_plan_fills_converged_slots_and_dedupes() {
+        let map = known(&[(2, 0), (3, 0), (11, 5), (21, 7)]);
+        let p = plan_role_grant(5, &[2, 11, 3, 21], &map);
+        assert_eq!(
+            apply_grant_plan(&p, 11),
+            vec![11],
+            "两个平台角色 + 一个他租角色全部收敛到本租 11，并与本来就在列表里的 11 合成一条"
+        );
+
+        // 对照组：全 Keep 的批一个 id 都不动，顺序保持——「拿默认角色顶掉一切」在这里红
+        let same = plan_role_grant(5, &[11, 12], &known(&[(11, 5), (12, 5)]));
+        assert_eq!(
+            apply_grant_plan(&same, 999),
+            vec![11, 12],
+            "全部同租时不得被默认角色改写"
+        );
+
+        // 空输入 ⇒ 空写入，且 `is_noop` 为真（调用方据此连角色解析都省掉）
+        let empty = plan_role_grant(5, &[], &map);
+        assert!(
+            empty.is_noop() && apply_grant_plan(&empty, 11).is_empty(),
+            "空授权必须既是空操作也落不成任何角色"
+        );
+    }
+
+    // ==================== b153 项 1（台账 b152 N-152-C）：两侧实现形状锁 ====================
+    //
+    // 这条判据有**两份**实现：Rust 侧（`grant_ends_match` / `role_grant_is_consistent`）与
+    // SQL 侧（`SysMenuRepository::find_by_user_id` 里的 `AND r.tenant_id = su.tenant_id`）。
+    // 不能合并成一份的原因是 DB-21：按用户取菜单是 `getRouters` 热路径，单次 JOIN 是刻意的
+    // （退回"先取角色再两跳"是性能回归，AGENTS D.11）。所以这里的锁只判一件事：
+    // **两支 SQL 都带着谓词，且每个 Rust 侧消费点都还接在判据上**。
+    // 「两份实现会不会算出不同结果」由集成用例 `data_scope_tenant` 判**用户真的看得见什么**
+    // 来兜住，而不是由这里的文本匹配兜住。
+
+    /// SQL 侧：按用户取菜单的那一支的识别锚点。
+    const MENU_SQL_BRANCH: &str = "WHERE ur.user_id =";
+    /// SQL 侧：谓词本身（折叠空白后的形态）。
+    const MENU_SQL_PREDICATE: &str = "r.tenant_id = su.tenant_id";
+
+    /// 取「折叠视图」里每一支按用户取菜单的 SQL，返回（支数，缺谓词的支号）。
+    ///
+    /// 支尾取「下一支锚点」与 raw string 结束符 `"#` 里**更早**的那个：谓词必须写在**本支
+    /// SQL 之内**。不这么切的后果是真实缺陷形状打不中——把谓词从某一支删掉、只要它在文件
+    /// 别处（另一支、或下一支的 SQL 里）还出现一次，`text.contains(..)` 就恒成立。
+    /// 真实树与合成夹具走**同一个函数**（㉘：两份实现必漂）。
+    fn menu_sql_predicate_scan(text: &str) -> (usize, Vec<usize>) {
+        let mut branches = 0usize;
+        let mut missing = Vec::new();
+        let mut rest = text;
+        while let Some(pos) = rest.find(MENU_SQL_BRANCH) {
+            branches += 1;
+            let tail = &rest[pos + MENU_SQL_BRANCH.len()..];
+            let end = match (tail.find("\"#"), tail.find(MENU_SQL_BRANCH)) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => tail.len(),
+            };
+            if !tail[..end].contains(MENU_SQL_PREDICATE) {
+                missing.push(branches);
+            }
+            rest = tail;
+        }
+        (branches, missing)
+    }
+
+    /// 接线反查的**计数**形态：锚点在视图里出现 `< at_least` 次即给出可行动文案。
+    ///
+    /// 为什么不写"文件里出现过一次就算接上"（b134(c) 的同一课）：一个判据有多个消费点时，
+    /// 撤掉其中一处、另一处仍满足"存在"，于是门禁照常绿而实际少了一条腿。
+    fn wiring_gaps(text: &str, anchor: &str, at_least: usize) -> Option<String> {
+        let n = text.matches(anchor).count();
+        if n >= at_least {
+            return None;
+        }
+        Some(format!("锚点「{anchor}」实际 {n} 处 / 至少 {at_least} 处"))
+    }
+
+    /// 生产码视图（`src/**` 全量）里的锚点计数口径：只看 `Comments::Drop` 之后的行。
+    /// 抽出来是为了让"注释里提一句不算接线"这条反证与真实树用同一把尺。
+    fn squeezed_lines(text: &str) -> String {
+        crate::common::prod_scan::normalize(
+            text,
+            &crate::common::prod_scan::Scan {
+                comments: crate::common::prod_scan::Comments::Drop,
+                ..Default::default()
+            },
+        )
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+    }
+
+    #[test]
+    fn sys_menu_sql_carries_the_tenant_predicate() {
+        let menu = crate::common::prod_scan::squeezed_prod_view("src/repository/sys_menu.rs");
+        let (branches, missing) = menu_sql_predicate_scan(&menu);
+        // 支数下限是"输入没坏"的自证：改名/搬文件让锚点一个都取不到时，缺谓词集合也是空的，
+        // 于是"扫不到"与"干净"逐字节同形（前言 ⑥）。当前实测两支（MySQL 占位符 `?` + 通用 `$1`）。
+        assert!(
+            branches >= 2,
+            "按用户取菜单的 SQL 只取到 {branches} 支（应至少两支）⇒ 采集面坏了，\
+             本条判据的『缺谓词 0』不成立，不得当作通过"
+        );
+        assert!(
+            missing.is_empty(),
+            "SQL 侧少了租户一致性谓词 `{MENU_SQL_PREDICATE}` 的支号：{missing:?}（共 {branches} 支）\
+             ——脏 `sys_user_role` 关联会照常下发他租菜单与 perms"
+        );
+    }
+
+    /// Rust 侧：判据的每一个消费点都必须**还在**（按文件计数，不按"文件里提过一句"）。
+    /// 下限由实测给出（b153 落地当轮）：
+    /// `sys_role.rs` 读侧 1 / `sys_user_service.rs` 三个授权入口 + 规划器 + 落地器各 1 /
+    /// `sys_role_service.rs` 批量授权（**刻意保持拒绝**：换角色等于换掉操作对象）1 /
+    /// `scim_group_service.rs` 成员与双向绑定 4 / `sys_flow_service.rs` 审批人解析（第三条读侧）1。
+    ///
+    /// 锚点形状有两条约束，方向相反，都承重：
+    /// ① **不得写完整的 `self.名字(`**——`cargo fmt` 会把长调用折成 `self` 换行 `.名字(`，
+    ///    按完整字面量匹配就会**因为排版而失配**（b140(e) 那把"格式无关"的尺在锚点侧的断面）；
+    /// ② **不得写裸的 `名字(`**——函数**定义**那一行自己就把计数顶住，删掉一个调用点照常绿
+    ///    （⑤b 专门钉这一支）。带前导点的末段形状同时满足两条。
+    #[test]
+    fn every_rust_side_consumer_stays_wired_to_the_grant_predicate() {
+        let table: &[(&str, &str, usize)] = &[
+            ("src/repository/sys_role.rs", "role_grant_is_consistent(", 1),
+            (
+                "src/service/sys_user_service.rs",
+                ".converge_roles_to_user_tenant(",
+                3,
+            ),
+            (
+                "src/service/sys_user_service.rs",
+                "tenant::plan_role_grant(",
+                1,
+            ),
+            (
+                "src/service/sys_user_service.rs",
+                "tenant::apply_grant_plan(",
+                1,
+            ),
+            (
+                "src/service/sys_role_service.rs",
+                "role_grant_is_consistent(",
+                1,
+            ),
+            ("src/service/scim_group_service.rs", "grant_ends_match(", 4),
+            ("src/service/sys_flow_service.rs", "grant_ends_match(", 1),
+        ];
+        let mut gaps = Vec::new();
+        for (rel, anchor, at_least) in table {
+            let view = crate::common::prod_scan::squeezed_prod_view(rel);
+            if let Some(g) = wiring_gaps(&view, anchor, *at_least) {
+                gaps.push(format!("{rel}：{g}"));
+            }
+        }
+        assert!(
+            gaps.is_empty(),
+            "授权一致性判据的接线塌了（读侧或写侧少一条腿，跨租关联就能落库或生效）：{}",
+            gaps.join("；")
+        );
+    }
+
+    /// 上面两把锁的**可证伪性**：真实形状必须放行，缺陷形状必须被抓，且
+    /// "谓词写在 SQL 之外"不得算数（否则删掉一支的谓词照样绿）。
+    #[test]
+    fn grant_predicate_lock_is_falsifiable_on_both_sides() {
+        // 两支各写成一段，形状与真实文件同构（MySQL 用 `?`、通用用 `$1`）。
+        let join = "INNER JOIN sys_user_role ur ON rm.role_id = ur.role_id";
+        let pred = format!("AND {MENU_SQL_PREDICATE}");
+        let branch1 = format!(
+            "MySql => {{ r#\"SELECT m.* FROM sys_menu m {join} \
+             WHERE ur.user_id = ? AND m.del_flag = '0' {pred} ORDER BY m.order_num ASC\"# }}"
+        );
+        let branch2 = format!(
+            "_ => {{ r#\"SELECT m.* FROM sys_menu m {join} \
+             WHERE ur.user_id = $1 {pred} ORDER BY m.order_num ASC\"# }}"
+        );
+        let ok = format!("let sql = match backend {{ {branch1} {branch2} }}");
+        assert_eq!(
+            menu_sql_predicate_scan(&squeezed_lines(&ok)),
+            (2, Vec::new()),
+            "① 合规形状必须恰好取出两支且零缺口（取到 0 支时的『零缺口』是假绿）"
+        );
+
+        // ② 第一支有、第二支没有 ⇒ 只点名第 2 支（两支互不顶班）
+        let branch2_no_pred = branch2.replace(&pred, "");
+        let one_missing = ok.replace(&branch2, &branch2_no_pred);
+        assert_ne!(
+            one_missing, ok,
+            "② 夹具必须先证明第二支真的被改掉了，否则这条断言是空跑"
+        );
+        assert_eq!(
+            menu_sql_predicate_scan(&squeezed_lines(&one_missing)),
+            (2, vec![2]),
+            "② 删掉一支的谓词必须被点名，且不牵连另一支"
+        );
+
+        // ③ 谓词写在 SQL **之外**（raw string 结束之后的代码里）⇒ 仍必须判缺
+        let outside = format!(
+            "let sql = r#\"SELECT * FROM sys_menu m WHERE ur.user_id = ?\"#;\n\
+             // 注释里写了也没用\nlet _ = \"{pred}\";"
+        );
+        assert_eq!(
+            menu_sql_predicate_scan(&squeezed_lines(&outside)).1,
+            vec![1],
+            "③ 谓词出现在本支 SQL 之外不得洗白这一支（否则删谓词照样绿）"
+        );
+        // ④ 锚点整体取不到（改名/搬走）⇒ 支数为 0，由支数下限那条判红，不得读成"没有问题"
+        assert_eq!(
+            menu_sql_predicate_scan("fn unrelated() {}").0,
+            0,
+            "④ 一支都没取到必须报 0，交给下限闸"
+        );
+
+        // ⑤ 计数型接线反查：少一处必须点名并打出两个数（"实际 N / 至少 M"）。
+        //    夹具用**当前生产锚点**的形状（改函数名时这条必须跟着改，否则它测的是旧名字）。
+        let three = ".converge_roles_to_user_tenant(a); .converge_roles_to_user_tenant(b); \
+                     .converge_roles_to_user_tenant(c);";
+        assert!(
+            wiring_gaps(three, ".converge_roles_to_user_tenant(", 3).is_none(),
+            "⑤ 夹具自身必须先证明三处都满足，否则后面的『少一处必红』是空跑"
+        );
+        let two = three.replace(".converge_roles_to_user_tenant(c);", "");
+        assert_ne!(
+            two, three,
+            "⑤ 夹具必须真的被改掉一处，否则断言的是自己的算术"
+        );
+        let gap = wiring_gaps(&two, ".converge_roles_to_user_tenant(", 3)
+            .expect("⑤ 少一个调用点必须判缺口，不是\"文件里出现过就算接上\"");
+        assert!(
+            gap.contains("实际 2 处") && gap.contains("至少 3 处"),
+            "⑤ 缺口文案必须打出实测数与要求数：{gap}"
+        );
+
+        // ⑤b 函数**定义**那一行不得算作接线（否则删掉一个调用点仍被定义顶住 ⇒ 恒绿）。
+        let def_only = "async fn converge_roles_to_user_tenant(a: i64) -> i64 { a }";
+        assert_eq!(
+            def_only.matches("converge_roles_to_user_tenant(").count(),
+            1,
+            "⑤b 正控：裸名形状**确实**命中定义行 ⇒ 证明『带前导点』这一维是承重的，不是巧合"
+        );
+        assert!(
+            wiring_gaps(def_only, ".converge_roles_to_user_tenant(", 3).is_some(),
+            "⑤b 只有定义、零调用点时必须判缺口"
+        );
+
+        // ⑤c 排版换行（`self` 与 `.名字(` 分居两行）经折叠视图后必须照常计数——
+        //    这一支专门钉上一把锁的约束①：锚点若写成完整字面量，`cargo fmt` 一折行
+        //    真实树就当场红（红在排版上而不是红在代码上，b140(e) 的同一课）。
+        let broken = "let x = self\n    .converge_roles_to_user_tenant(t, ids)\n    .await?;";
+        let broken_view = squeezed_lines(broken);
+        assert!(
+            wiring_gaps(&broken_view, ".converge_roles_to_user_tenant(", 1).is_none(),
+            "⑤c 换行折叠后的调用必须算作接线：{broken_view}"
+        );
+        assert!(
+            wiring_gaps(&broken_view, "self.converge_roles_to_user_tenant(", 1).is_some(),
+            "⑤c 对照组：完整字面量在这份输入上确实打不中 ⇒ 锚点形状不是随便选的：{broken_view}"
+        );
+
+        // ⑥ 只在注释里出现 ⇒ 折叠视图里一个都不剩（"写了没接线=没写"的反面）
+        let only_comment = "// TODO 这里应该调 grant_ends_match(grant_ends_match(\nfn f() {}";
+        assert!(
+            wiring_gaps(&squeezed_lines(only_comment), "grant_ends_match(", 1).is_some(),
+            "⑥ 注释里提到判据不得算作接线"
+        );
     }
 
     #[test]

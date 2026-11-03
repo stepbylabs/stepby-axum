@@ -301,3 +301,78 @@ async fn it_doc_scope_excludes_disabled_and_deleted_roles() {
         "软删角色（回收站中的历史角色）不得把视图放开成全部"
     );
 }
+
+/// ⑤（b153 项 1 的第三条读侧，收台账 b152 N-152-C）：**脏 `sys_user_role`**（A 租角色 ↔ B 租用户）
+/// 不得被解析成审批人，且"成员全是脏的"必须**响亮拒绝**而不是回一个空列表。
+///
+/// 立项理由不是"少一个审批人"这种小事：`resolve_policy` 上面只把**角色**按单据租户收窄，
+/// 成员用户此前不判租户。而脏关联是**可造的**——写侧 `tenant_allowed` 对平台操作者（tid=0）
+/// 恒放行。不拦的结局是**单据永久卡死**：B 租用户看不到 A 租待办（待办列表按操作者租户过滤），
+/// A 租提交方却收到 200，于是这一次审批永远不会发生。**沉默的卡死比一次 400 坏得多**，
+/// 所以两条断言方向分别是"排除他租成员"与"一个都不剩时必须报错"。
+///
+/// 对照组（前言 ⑭：只判"闸门生效"的判据可以同时被"这个入口永远解析不出人"满足）：
+/// 同租成员必须**照常**入列，否则"排除了 9423"什么都证明不了。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn it_dirty_member_from_another_tenant_is_not_an_approver() {
+    let ctx = TestContext::new().await;
+    let db = &ctx.state.db;
+    const KEY: &str = "it_b152_dirty_member";
+    const KEY_DIRTY_ONLY: &str = "it_b152_dirty_only";
+
+    // 申请人（A 租，不带角色 ⇒ 不会被自审剔除干扰成员集合）
+    insert_user(db, 9421, TID_A, Some(DEPT_A)).await;
+    // A 租角色 9471：一名同租成员（对照组）+ 一名**他租**成员（脏关联）
+    insert_role(db, 9471, TID_A, KEY, "3", "0", "0").await;
+    insert_user(db, 9422, TID_A, Some(DEPT_A)).await;
+    bind_role(db, 9422, 9471).await;
+    insert_user(db, 9423, TID_B, Some(DEPT_A)).await;
+    bind_role(db, 9423, 9471).await; // ← 脏关联：A 租角色挂了 B 租用户
+
+    let got = resolve_node_assignees(db, &role_node(KEY), 9421, Some(DEPT_A), Some(TID_A))
+        .await
+        .expect("含脏成员的节点必须仍能解析（同租成员可用）");
+    assert_eq!(
+        got,
+        vec![9422],
+        "他租成员必须被排除、同租成员必须保留（两条同时成立才说明判的是租户而不是别的）"
+    );
+
+    // 全员皆脏 ⇒ 必须响亮拒绝：回 Ok(vec![]) 会被上层当成"解析出人"，
+    // 而实际没有任何人能审 ⇒ 正是本条要消除的静默卡死。
+    insert_role(db, 9472, TID_A, KEY_DIRTY_ONLY, "3", "0", "0").await;
+    bind_role(db, 9423, 9472).await;
+    let err = resolve_node_assignees(
+        db,
+        &role_node(KEY_DIRTY_ONLY),
+        9421,
+        Some(DEPT_A),
+        Some(TID_A),
+    )
+    .await
+    .expect_err("角色成员全是脏关联时必须拒绝，不得静默放行");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("审批角色下无可用用户") || msg.contains("role_no_active_user"),
+        "报错必须是「该角色下无可用审批人」的具体原因，实际: {msg}"
+    );
+
+    // 对照组二：把那名 B 租用户换成**同租**绑定 ⇒ 同一个角色必须解析出他
+    // （证明上一条的拒绝来自租户不一致，而不是"这个角色查不出人"）。
+    insert_user(db, 9424, TID_A, Some(DEPT_A)).await;
+    bind_role(db, 9424, 9472).await;
+    let ok = resolve_node_assignees(
+        db,
+        &role_node(KEY_DIRTY_ONLY),
+        9421,
+        Some(DEPT_A),
+        Some(TID_A),
+    )
+    .await
+    .expect("补上同租成员后必须解析成功");
+    assert_eq!(
+        ok,
+        vec![9424],
+        "同租成员必须入列（否则「全员皆脏 ⇒ 拒绝」那条断言是假绿）"
+    );
+}

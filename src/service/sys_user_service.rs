@@ -1619,6 +1619,95 @@ impl SysUserService {
         Self::assert_tenant_allowed(operator_tid, &tids)
     }
 
+    /// 授权一致性收敛（b153 项 1 / N-152-C）：把「不属于用户所在租户」的角色**收敛成
+    /// 该租户自己的普通角色**，而不是整批拒绝。
+    ///
+    /// 为什么 `ensure_roles_tenant_allowed` 不够，两条腿都必须存在：
+    /// - `operator` 腿只回答「这个操作者能不能碰这个角色」。平台操作者（tid=0）
+    ///   对它**恒放行**（`tenant_allowed(0, x) == true`），于是平台侧可以把
+    ///   租户 7 的角色挂到租户 5 的用户身上——写侧完全不拦，而读侧一旦按租户收敛，
+    ///   这条授权就**静默失效**（用户拿不到本该拿到的档位），两边都不报错。
+    /// - `user` 腿回答「这次授权本身合不合法」，与操作者是谁无关。
+    ///
+    /// 「不合法」的判定取**严格相等**（`common::tenant::role_grant_is_consistent`），
+    /// 而非 `tenant_allowed`——差异恰好落在「平台 + 非零租户」这一格（`common::tenant::
+    /// tests::the_two_predicates_differ_exactly_on_the_platform_side` 钉住）。既有定案同源：
+    /// OAuth 自动注册建默认角色时明确「绝不回退平台角色以免跨租户引用」（`sys_oauth_service`），
+    /// 本函数把同一条口径铺到人工授权三入口，并复用**同一条**解析路径。
+    ///
+    /// 为什么是**收敛**而不是拒绝（这条是本函数形状的全部理由）：本仓租户自己的普通角色
+    /// **可能尚未创建**——只有 OAuth 自动建号那条通道会按需创建它。一刀切拒绝的实测后果是
+    /// 「平台管理员给租户新建用户并授普通角色」结构上永远走不通（b153 权威轮 main F69 三条红
+    /// 就是这么来的），而项目定位禁止"收益低就把功能砍掉"。收敛同时满足三件事：不产生跨租
+    /// 引用（与读侧同一条判据）、不越权（拿普通角色而非管理员角色）、能力仍齐——且下一次
+    /// 保存顺带把存量脏关联修好（收窄是安全方向，b128「修复不回溯存量」在这里由写侧自然补齐）。
+    ///
+    /// **`sys_role_service` 的「把这 N 个人接到角色 R 上」不做收敛**（同一判据、相反结局，
+    /// 是刻意的）：那里的操作对象**就是那个角色**，把它换成另一个角色等于替用户改掉了他要
+    /// 操作的东西，只能响亮拒绝；本函数的操作对象是**用户的授权面**，收敛到本租档位恰是
+    /// 该入口想要的结果。两处共同守住的是「不产生跨租引用」，不是「结局必须一样」。
+    ///
+    /// 结局：返回**应当写入**的角色集合（未触发收敛时就等于入参的去重结果）。
+    /// 「入参没带角色 ⇒ 授权面不动」这一支留在调用方表达（三个入口各自的 `Option` 语义
+    /// 不同：add/edit 由 DTO 决定、assign 恒有集合），本函数不留一条结构上走不到的分支。
+    /// 两类缺口分别点名——「角色不存在」与「解析不到本租普通角色」需要的动作完全相反
+    /// （前者查入参/数据，后者查租户配置与角色创建），折叠成一句话就让人去查错方向（AGENTS ⑨）。
+    async fn converge_roles_to_user_tenant(
+        &self,
+        user_tid: i64,
+        role_ids: &[i64],
+    ) -> Result<Vec<i64>, ServiceError> {
+        let ids = crate::common::batch_ids::dedupe_preserving_order(role_ids);
+        if ids.is_empty() {
+            return Ok(ids);
+        }
+        // 一次批查取 (role_id, tenant_id)；含软删角色（软删行仍占着授权语义，
+        // 且「删除后同名重建」由软删让位策略管理，不在本函数职责内）。
+        let known: std::collections::BTreeMap<i64, i64> = self
+            .role_repo
+            .id_tenant_pairs_by_ids(&ids)
+            .await?
+            .into_iter()
+            .collect();
+        let plan = crate::common::tenant::plan_role_grant(user_tid, &ids, &known);
+        if !plan.missing.is_empty() {
+            let missing: Vec<String> = plan.missing.iter().map(|id| id.to_string()).collect();
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.user.role_grant_target_missing",
+                ids = missing.join(", ")
+            )));
+        }
+        if plan.is_noop() {
+            return Ok(ids);
+        }
+        // 收敛目标 = 用户所在租户自己的普通角色（与 OAuth 自动建号同一条解析路径，
+        // 差别只在 `create_by` / `remark` 的留痕来源）。取不到 ⇒ 明确拒绝：
+        // **不得**回退平台角色（那正是要消除的跨租引用），也**不得**静默丢掉这次授权
+        // 后仍报「保存成功」（那是把「没补上」说成「已经补好」）。
+        let default_role_id = crate::service::sys_tenant_service::resolve_default_role_for_tenant(
+            self.db(),
+            user_tid,
+            crate::service::sys_tenant_service::DefaultRoleOrigin::UserGrant,
+        )
+        .await?
+        .ok_or_else(|| {
+            ServiceError::bad_request(&crate::tr!(
+                "error.user.role_grant_no_tenant_default",
+                tenant_id = user_tid.to_string()
+            ))
+        })?;
+        tracing::info!(
+            user_tid,
+            converged = ?plan.converged,
+            to_role_id = default_role_id,
+            "授权收敛：跨租角色已换成本租户普通角色（不产生跨租引用）"
+        );
+        Ok(crate::common::tenant::apply_grant_plan(
+            &plan,
+            default_role_id,
+        ))
+    }
+
     /// 越权防护：批量部门 ID（主/兼职）必须与 operator 同租户（operator_tid=0 平台管理员放行）
     async fn ensure_depts_tenant_allowed(
         &self,
@@ -1700,6 +1789,17 @@ impl SysUserService {
         // 越权防护：不允许跨租户授角色 / 绑定兼职部门 / 绑定岗位
         self.ensure_roles_tenant_allowed(operator_tid, dto.role_ids.as_deref())
             .await?;
+        // b153 项 1：新建用户的归属就是 `user_tenant_id`，被授角色必须与它一致；
+        // 跨租角色**收敛**成本租普通角色，查无此角色则整批不执行。收敛结果必须由写入侧
+        // 真正消费——只校验不改写等于「闸是摆设，脏行照常落库」。
+        let granted_role_ids = match dto.role_ids.as_deref() {
+            Some(ids) => Some(
+                self.converge_roles_to_user_tenant(user_tenant_id, ids)
+                    .await?,
+            ),
+            // 入参没带角色集合 ⇒ 授权面一字不动
+            None => None,
+        };
         self.ensure_depts_tenant_allowed(operator_tid, dto.dept_ids.as_deref())
             .await?;
         self.ensure_posts_tenant_allowed(operator_tid, dto.post_ids.as_deref())
@@ -1744,7 +1844,7 @@ impl SysUserService {
                 // 多租户 Phase 2：tenant_id 随主部门自动解析（闭包外已算好）
                 user_am.tenant_id = Set(user_tenant_id);
 
-                let role_ids = dto.role_ids.clone();
+                let role_ids = granted_role_ids.clone();
                 let post_ids = dto.post_ids.clone();
                 let dept_ids = dto.dept_ids.clone().map(|ids| {
                     // 兼职部门：排除与主部门重复项（主部门唯一事实源 = dept_id）
@@ -1939,6 +2039,23 @@ impl SysUserService {
         // 越权防护：不允许跨租户授角色 / 绑定兼职部门 / 绑定岗位
         self.ensure_roles_tenant_allowed(operator_tid, dto.role_ids.as_deref())
             .await?;
+        // b153 项 1：授权一致性看的是**用户改完之后的归属**，不是操作者的归属。
+        // 主部门变更时 tenant_id 会随 dept 树根重算（上一段刚判过 `tenant_allowed`），
+        // 所以本次要用的租户是 `new_tenant_id`；未变更主部门则维持 `existing.tenant_id`。
+        // 这里若取错边（用 operator_tid），平台操作者改租户用户时会放行平台角色，
+        // 而改完的用户仍属原租户 ⇒ 脏关联照常落库。
+        let effective_user_tid = if dto.dept_id.is_some() {
+            new_tenant_id
+        } else {
+            existing.tenant_id
+        };
+        let granted_role_ids = match dto.role_ids.as_deref() {
+            Some(ids) => Some(
+                self.converge_roles_to_user_tenant(effective_user_tid, ids)
+                    .await?,
+            ),
+            None => None,
+        };
         self.ensure_depts_tenant_allowed(operator_tid, dto.dept_ids.as_deref())
             .await?;
         self.ensure_posts_tenant_allowed(operator_tid, dto.post_ids.as_deref())
@@ -1982,7 +2099,7 @@ impl SysUserService {
                 am.update_by = Set(Some(operator.to_string()));
                 am.update_time = Set(Some(now));
 
-                let role_ids = dto.role_ids.clone();
+                let role_ids = granted_role_ids.clone();
                 let post_ids = dto.post_ids.clone();
                 let dept_ids = dto.dept_ids.clone().map(|ids| {
                     // 兼职部门：排除与主部门重复项
@@ -2698,11 +2815,17 @@ impl SysUserService {
         // `sys_role_menu` 获得授权面（跨租户提权 / 越界可见）。
         self.ensure_roles_tenant_allowed(operator_tid, Some(&role_ids))
             .await?;
+        // b153 项 1：目标用户的归属就是 `existing.tenant_id`（本入口不改主部门，
+        // 所以不存在 edit_user 那种"改完之后归属变了"的分支）。收敛结果必须由下面的
+        // 写入消费：只校验不改写，脏关联照样落库，读侧的收窄就变成"用户少了档位"。
+        let granted_role_ids = self
+            .converge_roles_to_user_tenant(existing.tenant_id, &role_ids)
+            .await?;
 
         let user_role_repo = self.user_role_repo.clone();
         self.db()
             .transaction::<_, (), sea_orm::DbErr>(|txn| {
-                let role_ids = role_ids.clone();
+                let role_ids = granted_role_ids.clone();
                 async move {
                     // 先删除旧关联（通过 Repository；v5-D12 Group：仅删管理员手授行
                     // source='admin'，保留 SCIM 组联动行——消除回写抖动）

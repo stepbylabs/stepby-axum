@@ -18,7 +18,10 @@
 //!
 //! ## 可证伪性
 //! 移除 `assign_user_roles` 里的 `ensure_roles_tenant_allowed` 调用，用例 1/2 即从 403 变 Ok；
-//! 移除 `edit_user` 里的 `ensure_posts_tenant_allowed` 调用，用例 4 即从 403 变 Ok。
+//! 移除 `edit_user` 里的 `ensure_posts_tenant_allowed` 调用，用例 4 即从 403 变 Ok；
+//! 把 `converge_roles_to_user_tenant` 改回"不一致就 403"（b153 改掉的那个形状），用例 ⑨
+//! 从放行变 Err 且落库回查无从执行；把它改成"只校验不改写"，用例 ⑨ 的
+//! `assert_ne!(landed, ROLE_PLATFORM)` 即红——两条腿各自独立，互不顶班。
 //!
 //! 命名空间隔离：租户用 9030/9031，user_id 用 9201+，role_id 用 9211+，post_id 用 9221+，
 //! 避免与种子（admin user_id=1、role 2）及其它用例冲突。
@@ -302,9 +305,13 @@ async fn insert_tenant(db: &DatabaseConnection, id: i64, code: &str) {
 }
 
 async fn resolve(db: &DatabaseConnection, tid: i64) -> Option<i64> {
-    crate::service::sys_tenant_service::resolve_default_role_for_tenant(db, tid)
-        .await
-        .expect("resolve_default_role_for_tenant 不应返回 Err")
+    crate::service::sys_tenant_service::resolve_default_role_for_tenant(
+        db,
+        tid,
+        crate::service::sys_tenant_service::DefaultRoleOrigin::OauthAutoRegister,
+    )
+    .await
+    .expect("resolve_default_role_for_tenant 不应返回 Err")
 }
 
 /// ⑤ 对照：平台租户仍绑平台普通角色（行为不变）。
@@ -409,5 +416,152 @@ async fn test_default_role_for_missing_tenant_is_none() {
         resolve(&ctx.state.db, 999_999).await,
         None,
         "租户不存在时必须 fail-closed（不绑定角色、不用平台角色兜底）"
+    );
+}
+
+// ============================================================================
+// b153 项 1（收台账 b152 N-152-C）：**人工授权入口的收敛结局**——平台操作者把平台
+// 角色授给租户用户时，落库的必须是**该租户自己的普通角色**，而不是平台角色。
+//
+// 为什么这一族只能由集成用例判，`common::tenant` 的纯函数用例判不了：
+// `plan_role_grant` 只决定「哪个槽位要收敛」，**收敛到谁**由 `resolve_default_role_for_tenant`
+// 查库/建角色决定；而「收敛结果真的被写入侧消费」只有落库回查能证明。后两者恰是本批
+// 设计过程中改掉过的两个缺陷形状：入口**整批拒绝** ⇒ 平台管理员给租户建用户永远失败
+// （b153 权威轮 main F69 三条红）；入口**只校验不改写** ⇒ 脏关联照常落库，闸是摆设。
+//
+// 对照组三向，缺一即"永远拒绝"或"永远放行"也能满足断言（前言 ⑭）：
+// - 平台操作者 + 平台角色 + 租户用户 ⇒ **放行**且落本租角色（收敛，不是拒绝）；
+// - 同租角色 ⇒ **原样**落库且**不凭空建角色**（收敛没把合法授权一起洗掉）；
+// - 角色不存在 ⇒ 400 且**零落库**（b127/b130 的整批原子语义）。
+// 「租户操作者 + 平台角色 ⇒ 403」由上面的用例①单独承重（`ensure_roles_tenant_allowed`
+// 那条腿与收敛互不顶班：摘掉它红用例①，摘掉收敛红用例⑨）。
+// ============================================================================
+
+/// 目标用户当前的授权面（角色 id 升序）。
+async fn bound_role_ids(db: &DatabaseConnection, user_id: i64) -> Vec<i64> {
+    let mut ids: Vec<i64> = crate::entity::sys_user_role::Entity::find()
+        .filter(crate::entity::sys_user_role::Column::UserId.eq(user_id))
+        .all(db)
+        .await
+        .expect("查询 sys_user_role 失败")
+        .into_iter()
+        .map(|r| r.role_id)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// ⑨ **收敛核心**：平台操作者把平台角色授给租户用户 ⇒ 放行，落库的是该租户自己的普通角色。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_platform_operator_grant_converges_to_tenant_own_role() {
+    let ctx = TestContext::new().await;
+    let db = &ctx.state.db;
+    seed(&ctx).await;
+    insert_tenant(db, TID_A, TENANT_CODE_COMMON).await;
+
+    ctx.state
+        .user_service
+        .assign_user_roles(
+            TARGET_USER_ID,
+            vec![ROLE_PLATFORM],
+            OPERATOR_USER_ID,
+            TID_PLATFORM,
+        )
+        .await
+        .expect("平台操作者授平台角色给租户用户必须放行（收敛到本租普通角色，不得整批拒绝）");
+
+    let bound = bound_role_ids(db, TARGET_USER_ID).await;
+    assert_eq!(bound.len(), 1, "收敛后必须只剩一条授权：{bound:?}");
+    let landed = bound[0];
+    assert_ne!(
+        landed, ROLE_PLATFORM,
+        "绝不能把平台角色落到租户用户上（那正是要消除的跨租引用）"
+    );
+    let role = sys_role::Entity::find_by_id(landed)
+        .one(db)
+        .await
+        .expect("查询角色失败")
+        .expect("收敛后的角色必须真实存在");
+    assert_eq!(
+        role.tenant_id, TID_A,
+        "落库角色必须归属**用户所在**租户（不是操作者、不是平台）"
+    );
+    assert_eq!(role.role_key, format!("{TENANT_CODE_COMMON}_common"));
+    // 留痕来源：共用解析器不得把人工收敛说成 OAuth 自动建号（"注释与事实相反"的数据版）。
+    assert_eq!(
+        role.create_by.as_deref(),
+        Some("user:grant"),
+        "由人工授权按需创建的角色，create_by 必须是授权收敛这条通道"
+    );
+}
+
+/// ⑩ 对照：同租户角色必须**原样**落库，且不得凭空创建租户普通角色。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_same_tenant_grant_lands_unchanged_without_creating_role() {
+    let ctx = TestContext::new().await;
+    let db = &ctx.state.db;
+    seed(&ctx).await;
+    insert_tenant(db, TID_A, TENANT_CODE_COMMON).await;
+
+    ctx.state
+        .user_service
+        .assign_user_roles(
+            TARGET_USER_ID,
+            vec![ROLE_OWN],
+            OPERATOR_USER_ID,
+            TID_PLATFORM,
+        )
+        .await
+        .expect("同租户授权必须照常放行");
+
+    assert_eq!(
+        bound_role_ids(db, TARGET_USER_ID).await,
+        vec![ROLE_OWN],
+        "合法授权不得被改写（把 Keep 也换成默认角色就是越权收窄）"
+    );
+    let created = sys_role::Entity::find()
+        .filter(sys_role::Column::TenantId.eq(TID_A))
+        .filter(sys_role::Column::RoleKey.eq(format!("{TENANT_CODE_COMMON}_common")))
+        .count(db)
+        .await
+        .expect("统计角色失败");
+    assert_eq!(
+        created, 0,
+        "没有跨租槽位时不得白跑一次角色创建（`is_noop` 那条短路是承重的）"
+    );
+}
+
+/// ⑪ 角色不存在 ⇒ 400 且**整批零落库**（缺失与收敛两类结局不得折叠）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_missing_role_rejects_whole_batch_with_no_rows_written() {
+    let ctx = TestContext::new().await;
+    let db = &ctx.state.db;
+    seed(&ctx).await;
+    insert_tenant(db, TID_A, TENANT_CODE_COMMON).await;
+
+    let err = ctx
+        .state
+        .user_service
+        .assign_user_roles(
+            TARGET_USER_ID,
+            vec![ROLE_OWN, 999_999],
+            OPERATOR_USER_ID,
+            TID_PLATFORM,
+        )
+        .await
+        .expect_err("角色不存在必须被拒（不得当作同租保留，也不得顺手收敛）");
+    assert_eq!(
+        err.code, 400,
+        "应为 400，实际 {}：{}",
+        err.code, err.message
+    );
+    assert!(
+        err.message.contains("999999"),
+        "必须点名缺失的那个 id：{}",
+        err.message
+    );
+    assert!(
+        bound_role_ids(db, TARGET_USER_ID).await.is_empty(),
+        "整批不执行 ⇒ 同批里合法的那条也不得落库（b127/b130 批量语义）"
     );
 }

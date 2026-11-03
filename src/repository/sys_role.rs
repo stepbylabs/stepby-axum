@@ -14,6 +14,7 @@ use sea_orm::*;
 use crate::common::like_escape;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_role::{ActiveModel, Column, Entity as SysRole, Model};
+use crate::entity::sys_user;
 use crate::entity::sys_user_role::{Column as UserRoleColumn, Entity as SysUserRole};
 use crate::repository::base::BaseRepository;
 
@@ -76,10 +77,22 @@ impl SysRoleRepository {
             .await
     }
 
-    /// 按用户 ID 查询其所有未删除且未停用的角色
-    /// 通过 sys_user_role 关联表查询
+    /// 按用户 ID 查询其**生效中**的角色：未删除、未停用，且**与该用户同租户**。
     ///
     /// 过滤 status='1'（停用）的角色：角色被禁用后，用户不应再使用该角色的权限（P0-43）
+    ///
+    /// 租户一致性（b153 项 1，收台账 b152 N-152-C）：`sys_user_role` 是**无 `tenant_id` 的关联表**，
+    /// 蓝本 §27.13.1 对它的「依赖父表 JOIN 即可安全」判定，前提正是「写入时校验父资源归属」；
+    /// 而写入侧长期只校验「角色与**操作者**同租」（`tenant_allowed`），平台操作者（tid=0）恒放行
+    /// ⇒ 一行 `role.tenant_id ≠ user.tenant_id` 的关联（手工改库 / 外部同步 / 平台侧一次手滑）
+    /// 会让**他租角色的档位**参与本租用户的可见范围计算：`data_scope` 取的是这些角色的**最小值**
+    /// （最宽松者生效），一行 `data_scope='1'` 的他租角色就把本租 operator 的收窄整个顶掉；
+    /// `is_platform_super_admin()` 同理是一枚「读到即通配权限」的短路（perms = `*:*:*`）。
+    /// 两条都是往**更宽**的方向漂 ⇒ 判据落在读侧，而不指望关联表永远干净。
+    ///
+    /// 两条失败出口的方向都取「少补」而不是「不限制」：
+    /// - 用户行**读不出**（`Err`）⇒ 上抛，由各调用方按 C.8 契约 fail-closed；
+    /// - 用户行**不存在**（`None`，例如已物理删除）⇒ 返回空集合——没有任何授权事实可依据。
     pub async fn find_by_user_id(&self, user_id: i64) -> Result<Vec<Model>, DbErr> {
         // 先查用户角色关联表，获取 role_id 列表
         let user_roles: Vec<i64> = SysUserRole::find()
@@ -94,13 +107,29 @@ impl SysRoleRepository {
             return Ok(vec![]);
         }
 
+        // 该用户自己的归属租户（判据本体见 `common::tenant::role_grant_is_consistent`，
+        // 写侧 attach 路径共用同一函数，不在两侧各写一份等式）。
+        let user_tid = sys_user::Entity::find()
+            .filter(sys_user::Column::UserId.eq(user_id))
+            .select_only()
+            .column(sys_user::Column::TenantId)
+            .into_tuple::<i64>()
+            .one(self.base.db())
+            .await?;
+        let Some(user_tid) = user_tid else {
+            return Ok(vec![]);
+        };
+
         // 再查角色表，过滤已删除和已停用的角色
-        SysRole::find()
+        Ok(SysRole::find()
             .filter(Column::RoleId.is_in(user_roles))
             .filter(Column::DelFlag.eq("0"))
             .filter(Column::Status.eq("0"))
             .all(self.base.db())
-            .await
+            .await?
+            .into_iter()
+            .filter(|r| crate::common::tenant::role_grant_is_consistent(user_tid, r.tenant_id))
+            .collect())
     }
 
     /// 角色下拉选项查询（启用 + 未删 + 租户行级过滤，按 role_sort 排序）
@@ -262,6 +291,27 @@ impl SysRoleRepository {
             .column(Column::TenantId)
             .filter(Column::RoleId.is_in(ids.to_vec()))
             .into_tuple::<i64>()
+            .all(self.base.db())
+            .await
+    }
+
+    /// 批量取 `(role_id, tenant_id)` 配对，**含软删角色**、**不含不存在的 ID**。
+    ///
+    /// 为什么不复用 [`Self::tenant_ids_by_ids`]：那条只回租户集合，配对关系丢失，
+    /// 「角色 12 属于 B 租、用户属于 A 租」这类逐条判定无从下手；为什么这里**不**过滤
+    /// `del_flag`：授权校验要区分「这个角色存在但已软删」与「这个 ID 从来不是角色」，
+    /// 后者必须响亮拒绝（`upsert_admin_grants_conn` 会照原样插入关联行，不拦就是让
+    /// **正规 API 自己**制造悬挂链接——读侧取不到角色而静默少授权，界面却写「授权成功」）。
+    pub async fn id_tenant_pairs_by_ids(&self, ids: &[i64]) -> Result<Vec<(i64, i64)>, DbErr> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        SysRole::find()
+            .select_only()
+            .column(Column::RoleId)
+            .column(Column::TenantId)
+            .filter(Column::RoleId.is_in(ids.to_vec()))
+            .into_tuple::<(i64, i64)>()
             .all(self.base.db())
             .await
     }

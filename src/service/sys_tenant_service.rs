@@ -77,8 +77,12 @@ use crate::shared_store::SharedStore;
 /// （§27.1 决策 5：`dept_id = 100` 降级，删除 `ensure_not_platform_root` 一类特判）。
 pub const PLATFORM_ROOT_DEPT_ID: i64 = 100;
 
-/// 平台"普通角色"角色 ID（init 种子）：新建租户默认管理员角色的菜单上限来源
-const COMMON_ROLE_ID: i64 = 2;
+/// 平台"普通角色"角色 ID（init 种子）：新建租户默认管理员角色的菜单上限来源。
+///
+/// **不在此处再定义一份值**：`governance::COMMON_ROLE_ID` 是本仓该事实的唯一来源
+/// （角色默认授权判据 `governance::COMMON_ROLE_*` 同族），本地 `const = 2` 是它的
+/// 第二份抄本——抄本不会报错，只会在下一次改种子时静默漂（前言 72(a)）。
+use governance::COMMON_ROLE_ID;
 
 /// 租户初始化时随默认管理员角色一并授予的"租户自助能力"按钮权限（§27.8 / §29）：
 /// 平台普通角色（`COMMON_ROLE_ID`）只有 config/dict 的 list/query，缺 add/edit/remove
@@ -278,7 +282,50 @@ async fn find_role_id_by_key(
         .map(|r| r.role_id))
 }
 
-/// **OAuth 自动建号的默认角色**解析（GAP-C 根治，第十一批）。
+/// 租户普通角色的**创建来源**：只影响 `create_by` / `remark` 两个留痕字段，
+/// 不影响角色语义（母版、菜单、数据范围一律同一条路径）。
+///
+/// 为什么必须有这个参数而不是让两条路径共用 `"oauth:auto-register"`：
+/// 手工授权入口按需创建的租户普通角色若写成 OAuth 自动建号，`sys_role.create_by`
+/// 就把**操作人身份**记成了另一个系统 ——「注释与事实相反」的数据版，
+/// 且事后无法区分某角色由哪条通道产生（排障与治理回收都需要这个归属）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DefaultRoleOrigin {
+    /// 供应商首次登录自动建号（`sys_oauth_service`）。
+    OauthAutoRegister,
+    /// 人工授权入口把平台普通角色收敛到该租户自己的普通角色（`sys_user_service`，b153 项 1）。
+    UserGrant,
+}
+
+impl DefaultRoleOrigin {
+    fn actor(self) -> &'static str {
+        match self {
+            Self::OauthAutoRegister => "oauth:auto-register",
+            Self::UserGrant => "user:grant",
+        }
+    }
+
+    fn remark(self) -> &'static str {
+        match self {
+            Self::OauthAutoRegister => {
+                "OAuth 自动建号默认角色（租户普通角色；菜单 = 平台普通角色菜单 ∩ 可授予 ∩ 套餐白名单）"
+            }
+            Self::UserGrant => {
+                "授权收敛创建的租户普通角色（原请求为平台普通角色；菜单 = 平台普通角色菜单 ∩ 可授予 ∩ 套餐白名单）"
+            }
+        }
+    }
+
+    /// 日志前缀：共用解析器不得把两条通道说成同一条（b153 项 1）。
+    fn label(self) -> &'static str {
+        match self {
+            Self::OauthAutoRegister => "OAuth 自动建号",
+            Self::UserGrant => "人工授权收敛",
+        }
+    }
+}
+
+/// **租户默认普通角色**解析（GAP-C 根治，第十一批；b153 项 1 起两条通道共用）。
 ///
 /// 背景：原实现无条件绑定 `DEFAULT_ROLE_ID`(=2)——那是**平台**普通角色（`tenant_id = 0`）；
 /// 当供应商属租户 T（`provider_tid != 0`）时，就形成"租户用户 → 平台角色"的**跨租户引用**
@@ -297,6 +344,7 @@ async fn find_role_id_by_key(
 pub(crate) async fn resolve_default_role_for_tenant(
     db: &DatabaseConnection,
     tenant_id: i64,
+    origin: DefaultRoleOrigin,
 ) -> Result<Option<i64>, ServiceError> {
     if tenant_id == 0 {
         return Ok(Some(COMMON_ROLE_ID));
@@ -309,7 +357,8 @@ pub(crate) async fn resolve_default_role_for_tenant(
     else {
         tracing::warn!(
             tenant_id,
-            "OAuth 自动建号：租户不存在，跳过默认角色绑定（fail-closed）"
+            origin = origin.label(),
+            "解析租户默认普通角色：租户不存在，跳过默认角色绑定（fail-closed）"
         );
         return Ok(None);
     };
@@ -348,7 +397,8 @@ pub(crate) async fn resolve_default_role_for_tenant(
             let whitelist = whitelist.clone();
             let features = features.clone();
             Box::pin(async move {
-                let menu_ids = tenant_role_menu_ids(txn, whitelist.as_ref(), &features, false).await?;
+                let menu_ids =
+                    tenant_role_menu_ids(txn, whitelist.as_ref(), &features, false).await?;
                 let am = SysRoleActiveModel {
                     role_id: NotSet,
                     tenant_id: Set(tenant_id),
@@ -363,14 +413,11 @@ pub(crate) async fn resolve_default_role_for_tenant(
                     // 非系统角色：不享超管短路（与租户管理员角色一致）
                     is_system: Set(false),
                     del_flag: Set(Some("0".to_string())),
-                    create_by: Set(Some("oauth:auto-register".to_string())),
+                    create_by: Set(Some(origin.actor().to_string())),
                     create_time: Set(Some(now)),
-                    update_by: Set(Some("oauth:auto-register".to_string())),
+                    update_by: Set(Some(origin.actor().to_string())),
                     update_time: Set(Some(now)),
-                    remark: Set(Some(
-                        "OAuth 自动建号默认角色（租户普通角色；菜单 = 平台普通角色菜单 ∩ 可授予 ∩ 套餐白名单）"
-                            .to_string(),
-                    )),
+                    remark: Set(Some(origin.remark().to_string())),
                 };
                 let role = role_repo.base().insert_conn(txn, am).await?;
                 if !menu_ids.is_empty() {
@@ -394,7 +441,8 @@ pub(crate) async fn resolve_default_role_for_tenant(
                 tenant_id,
                 role_id,
                 role_key = %role_key,
-                "OAuth 自动建号：已创建租户普通角色（跨租户角色引用已消除）"
+                origin = origin.label(),
+                "已创建租户普通角色（跨租户角色引用已消除）"
             );
             Ok(Some(role_id))
         }
@@ -406,7 +454,8 @@ pub(crate) async fn resolve_default_role_for_tenant(
             tracing::warn!(
                 tenant_id,
                 error = %e,
-                "OAuth 自动建号：创建租户普通角色失败，跳过绑定（fail-closed，不使用平台角色兜底）"
+                origin = origin.label(),
+                "创建租户普通角色失败，跳过绑定（fail-closed，不使用平台角色兜底）"
             );
             Ok(None)
         }

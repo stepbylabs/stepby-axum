@@ -108,6 +108,20 @@ impl SysMenuRepository {
     /// 改为单次 JOIN 查询，减少数据库往返开销。
     /// 使用 DISTINCT 去重：同一菜单可能被用户的多个角色同时授予。
     /// 按 order_num 升序、menu_id 升序排序，确保菜单顺序正确。
+    ///
+    /// **租户一致性谓词（b153 项 1，收台账 b152 N-152-C）**：
+    /// `AND r.tenant_id = su.tenant_id` 与 [`crate::common::tenant::grant_ends_match`]
+    /// 是**同一条判据**，这里是它的 SQL 侧——`sys_user_role` 是无 `tenant_id` 的关联表，
+    /// 一致性只能由两侧各自的租户列比出来。为什么本函数不能改成调用
+    /// `SysRoleRepository::find_by_user_id` 再两跳查（那样只有一份实现）：DB-21 的
+    /// 单次 JOIN 是为了把 3 次往返压成 1 次，菜单树在每个已登录用户的 `getRouters`
+    /// 上都要跑，退回去是热路径回归（AGENTS D.11）。
+    /// 因此这条 SQL 的形状由两把锁钉住：
+    /// ① 本文件内的谓词字面量（形状锁 `sys_menu_sql_carries_the_tenant_predicate`，
+    ///    在 `common::tenant` 的用例模块里——它是 `#[cfg(test)]` 项，不能写成 rustdoc 链接）；
+    /// ② 真库集成用例（脏关联既不档位也不菜单，见 `integration_tests::data_scope_tenant`）。
+    /// 两份实现必然漂移的那个风险，由 ② 兜住——**它判的是用户真的看得见/看不见哪些菜单**，
+    /// 不是判据里写了什么。
     pub async fn find_by_user_id(&self, user_id: i64) -> Result<Vec<Model>, DbErr> {
         let db = self.base.db();
         let backend = db.get_database_backend();
@@ -117,14 +131,18 @@ impl SysMenuRepository {
                 r#"SELECT DISTINCT m.* FROM sys_menu m
                 INNER JOIN sys_role_menu rm ON m.menu_id = rm.menu_id
                 INNER JOIN sys_user_role ur ON rm.role_id = ur.role_id
-                WHERE ur.user_id = ? AND m.del_flag = '0'
+                INNER JOIN sys_role r ON r.role_id = ur.role_id
+                INNER JOIN sys_user su ON su.user_id = ur.user_id
+                WHERE ur.user_id = ? AND m.del_flag = '0' AND r.tenant_id = su.tenant_id
                 ORDER BY m.order_num ASC, m.menu_id ASC"#
             }
             _ => {
                 r#"SELECT DISTINCT m.* FROM sys_menu m
                 INNER JOIN sys_role_menu rm ON m.menu_id = rm.menu_id
                 INNER JOIN sys_user_role ur ON rm.role_id = ur.role_id
-                WHERE ur.user_id = $1 AND m.del_flag = '0'
+                INNER JOIN sys_role r ON r.role_id = ur.role_id
+                INNER JOIN sys_user su ON su.user_id = ur.user_id
+                WHERE ur.user_id = $1 AND m.del_flag = '0' AND r.tenant_id = su.tenant_id
                 ORDER BY m.order_num ASC, m.menu_id ASC"#
             }
         };
