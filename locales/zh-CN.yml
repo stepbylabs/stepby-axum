@@ -122,6 +122,7 @@ error:
     failure_title: 第三方登录失败
   flow:
     dept_missing: 无法确定提交人所属部门，请完善用户部门信息
+    tenant_missing: 无法确定提交人所属租户，无法按租户解析审批角色
     dept_not_found: 提交人所属部门不存在
     leader_missing: 该部门未设置主管（leader_user_id），无法发起「部门主管审批」
     role_not_found: 审批角色不存在

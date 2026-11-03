@@ -88,7 +88,8 @@ impl SysFrontendErrorRepository {
         if let Some(s) = source {
             query = query.filter(Column::Source.eq(s));
         }
-        // 排除来源：空切片视同不过滤（避免生成 `NOT IN ()` 这种非法/全真条件）
+        // 排除来源：空切片视同不过滤。sea-query 把 `NOT IN (空)` 折成永真 `1 = 1`，与"不加这条
+        // 谓词"同果——这里拦掉是为了少一条恒真谓词，而不是防非法 SQL。
         if let Some(ex) = exclude_source.filter(|v| !v.is_empty()) {
             query = query.filter(Column::Source.is_not_in(ex.iter().cloned()));
         }
@@ -169,8 +170,13 @@ impl SysFrontendErrorRepository {
     ///
     /// 多租户与其它删除口径同义：`tenant_scope = Some(tid)` → 仅本租户；`None`（平台）→ 不过滤。
     ///
-    /// 空来源集合直接返回 0 且不执行删除：`IN ()` 是非法 SQL，而 `NOT IN ()` 在多数方言里
-    /// 恒真（会把整表当成"其余"清掉）——两种都比不清更糟，因此在入口拦掉而不是交给查询层。
+    /// 空来源集合直接返回 0 且不执行删除。理由**不是**"非法 SQL"——sea-query 1.0.2 会把空集合的
+    /// `IN` / `NOT IN` 折成常量谓词（`backend/query_builder.rs` 里 `if t.is_empty()` 那两条分支：
+    /// `IN` ⇒ `1 = 2` 永假、`NOT IN` ⇒ `1 = 1` 永真），任何方言都能执行。
+    /// 危险在 `Except(空)`：折成永真就是"没有要排除的来源 ⇒ 整表都是其余"，一次保留期清理会把
+    /// 全部历史行删掉。今天唯一的调用点（`clean_split_vital`）传的是单元素数组，这一支结构上
+    /// 不可达——短路的职责是把"将来有人传空切片"这个一眼就能犯的错拦在入口，而不是修当前行为。
+    /// `Only(空)` 那一支两条路径同果（永假 ⇒ 零行），在那条路径上短路只是省一次往返。
     pub async fn delete_older_than_sources(
         &self,
         cutoff: NaiveDateTime,

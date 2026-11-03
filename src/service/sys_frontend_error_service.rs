@@ -54,7 +54,8 @@ const ALLOWED_DEVICE_TYPES: &[&str] = &["mobile", "tablet", "desktop"];
 
 /// 归一化 `exclude_source`（逗号分隔）→ 白名单内的去重来源列表。
 ///
-/// - 空串/全空白/全非法 ⇒ `None`（不过滤），避免生成 `NOT IN ()` 这类"全真或非法"条件；
+/// - 空串/全空白/全非法 ⇒ `None`（不过滤）：`NOT IN (空)` 经 sea-query 折成永真 `1 = 1`，
+///   与"没传"同义，交出去只会多出一条恒真谓词；
 /// - 只保留 `ALLOWED_SOURCES` 内的值（与上报侧归一化同源，防止拼错就静默失效）；
 /// - 大小写与空白容忍（`VITAL , other` ⇒ `["vital","other"]`）。
 fn normalize_exclude_sources(raw: Option<&str>) -> Option<Vec<String>> {
@@ -536,7 +537,7 @@ mod tests {
             normalize_exclude_sources(Some("vital,vital")),
             Some(vec!["vital".to_string()])
         );
-        // 非法值全丢弃 ⇒ 不过滤（与"没传"同义，避免 NOT IN () 这种非法条件）
+        // 非法值全丢弃 ⇒ 不过滤（与"没传"同义；`NOT IN (空)` 折成永真，交出去只是多一条恒真谓词）
         assert_eq!(normalize_exclude_sources(Some("not-a-source")), None);
         assert_eq!(normalize_exclude_sources(Some(" , , ")), None);
         // 缺省/空串 ⇒ 不过滤

@@ -55,6 +55,25 @@ impl SysMsgTemplateRepository {
         q.one(self.base.db()).await
     }
 
+    /// 按模板编码批量查询模板（未删除；单次 SELECT，**不带租户收窄**）
+    ///
+    /// b152（B5）：与 `sys_msg_channel::find_by_codes` 同一对——重试批次原先每行一次单键取行
+    /// （且坐在**投递循环里**带 `?` 上抛），现在整批一次读回，租户谓词由 `sys_msg_service` 的
+    /// 纯函数 `sms_cloud_template_code` 逐行套上（与 [`Self::find_by_code`] 的 `TenantId.eq` 同
+    /// 一句话，等价性由 `sys_msg_channel` tests 的 `batch_scope_narrowing_matches_find_by_code_scope`
+    /// 在真实迁移库上对两张表逐档对账）。
+    /// 每个 code 至多一行的依据同样是 `template_code` 的全局 UNIQUE（同一把形状锁钉住）。
+    pub async fn find_by_codes(&self, template_codes: &[String]) -> Result<Vec<Model>, DbErr> {
+        if template_codes.is_empty() {
+            return Ok(Vec::new());
+        }
+        SysMsgTemplate::find()
+            .filter(Column::TemplateCode.is_in(template_codes.to_vec()))
+            .filter(Column::DelFlag.eq("0"))
+            .all(self.base.db())
+            .await
+    }
+
     /// 按 ID 列表批量查询模板（单次 SELECT）
     pub async fn find_by_ids(&self, template_ids: &[i64]) -> Result<Vec<Model>, DbErr> {
         if template_ids.is_empty() {

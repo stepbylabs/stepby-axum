@@ -16,6 +16,20 @@ pub fn tenant_scope(tid: i64) -> Option<i64> {
     (tid != 0).then_some(tid)
 }
 
+/// [`tenant_scope`] 的**内存侧等价谓词**：批量读回候选集后逐行收窄用这一句。
+///
+/// 为什么必须有它：把 N 次"单键 + 租户条件"的 SELECT 收成一次批量读时，SQL 里那句
+/// `WHERE tenant_id = ?` 不会跟着搬进循环——于是"批查"很容易长成"顺手把租户过滤丢了"
+/// （AGENTS 铁律「多租户」：先读后派生的编排里，读侧与写侧必须共用同一租户谓词）。
+/// 有了这一句，两侧各自表达的是**同一条**规则，且能被同一对用例双向钉住：
+/// `scope=None` 放行一切、`Some(t)` 只放行 `row_tid == t`。
+pub fn scope_allows(scope: Option<i64>, row_tid: i64) -> bool {
+    match scope {
+        None => true,
+        Some(tid) => tid == row_tid,
+    }
+}
+
 // ==================== Phase 3：租户运行时状态（会话吊销/到期三态）====================
 //
 // 设计（§27.4）：**不**在 JWT 中新增租户版本声明，而是把租户生命周期状态投影为

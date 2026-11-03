@@ -204,14 +204,27 @@ mod tests {
     // ===================== 生产码形状锁（「读失败折成空值」这一族）=====================
     //
     // 本模块的三条规则只有在**所有**归属读取都走它的时候才成立。改造前四处站点
-    // （列表 / Redis 降级列表 / 强退 / 在线数）是同一段代码复制四遍，所以判据不能
-    // 「逐站点记得改」——必须由事实派生采集面：谁调了归属读取，谁就必须给出结局。
+    // （列表 / Redis 降级列表 / 强退 / 在线数）是同一段代码复制四遍，而**第五处**
+    // （`sys_tenant_service::revoke_tenant_sessions` 的整租户踢线，b152）连复制都没复制——
+    // 它手搓了一次 `SysUser::find().select_only()…into_tuple()`，于是按方法名取锚点的
+    // 这两条腿**结构上看不见它**，它的 `unwrap_or_default()` 静默了三批。**第六处**
+    // （`sys_report_board_service::src_online_count`，b152 同批清出）是同一形状的**第二副样子**
+    // （"修一处不是修一类"又成立一次）：它也手搓投影，而折叠形态换成了
+    // `if … && let Ok(rows) = ….await { }` 链式——比 `unwrap_or_default()` 更隐蔽，
+    // 因为链式的失败分支在结构上不存在，而写 `&& let Ok(` 的那行**不以 `if let` 开头**，
+    // 常驻门禁 `scripts/iflet_ok_scan.py` 的旧刀口（行首锚定）同样看不见它。
+    // 所以判据不能「逐站点记得改」——必须由事实派生采集面：谁调了归属读取，谁就必须给出结局。
     //
     // 三条腿互相顶不了：
     //   腿 1 folded_reads —— 锚点窗口里出现「折成空值」的标记 ⇒ 违规（与接线无关，最硬）
     //   腿 2 unwired_reads —— 锚点窗口里既没 `?` 上抛也没进本类型 ⇒ 违规（防「新站点各写一份」）
-    //   腿 3 出口唯一 —— `LegacyOwnerLookup::from_outcome(` 生产码**恰 4 处**（扩员必须显式改这里）
+    //   腿 3 出口唯一 —— `LegacyOwnerLookup::from_outcome(` 生产码**恰 6 处**（扩员必须显式改这里）
     // 外加采集面体量地板，与「合成违规必须被抓 / 合规形状必须不报」的正控。
+    //
+    // **已知局限（按实登记，不放宽）**：锚点按方法名取 ⇒ 手搓投影结构上不进这三条腿。
+    // 那一族的通用载体不是这里，而是 `scripts/iflet_ok_scan.py`（b152 起含链式 `&& let Ok(…) = …await`
+    // 支，零容忍门禁）——本模块管"归属读取必须给结局"，那把管"异步 Err 不得被静默折叠"，
+    // 两者判的不是同一件事，谁也不得替代谁。
 
     /// 归属读取锚点（带前导点：只认**调用点**，不认 `pub async fn` 定义点）
     const OWNER_READS: [&str; 3] = [
@@ -294,6 +307,20 @@ mod tests {
         .lines
     }
 
+    /// 生产码视图 + **折叠全部空白**。
+    ///
+    /// 用在"跨行语句"的锚点上：`if let Some(reason) = … && 条件 > 0 { }` 这种链式写法，
+    /// `cargo fmt` 完全可以在下一位作者改窄条件时把它折成两行——按原文 `join("\n")` 匹配的
+    /// 锚点那天起就**结构上打不中**，而报告长得和干净一模一样
+    /// （b128 `anchor_form` 那一课的同一形状，判据不得红在自己的输入排版上）。
+    fn squeezed(rel: &str) -> String {
+        prod_view(rel)
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     #[test]
     fn owner_read_folding_and_unwired_sites_are_zero_in_production_code() {
         let cfg = crate::common::prod_scan::Scan {
@@ -333,21 +360,23 @@ mod tests {
             "读了归属却没给出结局（既不 `?` 上抛也不进 LegacyOwnerLookup）：{}",
             unwired.join("、")
         );
-        // 出口唯一 + 站点数守恒：新增第五处必须**显式**改这一句，逼作者回答「失败时谁看见」
+        // 出口唯一 + 站点数守恒：新增第七处必须**显式**改这一句，逼作者回答「失败时谁看见」
         assert_eq!(
-            outlets, 4,
-            "LegacyOwnerLookup::from_outcome 必须恰 4 处（列表 / 降级列表 / 强退 / 在线数）；\
-             多出来要说清第 5 个入口是谁，少了就是有人把结局类型绕过去了"
+            outlets, 6,
+            "LegacyOwnerLookup::from_outcome 必须恰 6 处（列表 / 降级列表 / 强退 / 在线数 / \
+             租户踢线 / 看板在线数）；多出来要说清第 7 个入口是谁，少了就是有人把结局类型绕过去了"
         );
     }
 
     #[test]
-    fn the_four_real_sites_are_actually_wired_through_the_outcome_type() {
+    fn the_six_real_sites_are_actually_wired_through_the_outcome_type() {
         // 反向腿：只判「0 违规」的锁，在有人整段删除接线时**照常绿**——所以每个消费文件
         // 必须逐个证实确实引用了结局类型，且引用数逐只对上。
         let expect = [
             ("src/handler/monitor_online_handler.rs", 3), // 列表 / 强退 / 降级列表
             ("src/service/dashboard_service.rs", 1),      // 在线数
+            ("src/service/sys_tenant_service.rs", 1),     // 整租户踢线（b152）
+            ("src/service/sys_report_board_service.rs", 1), // 看板在线数（b152）
         ];
         for (rel, want) in expect {
             let text = prod_view(rel).join("\n");
@@ -369,6 +398,144 @@ mod tests {
                 .count(),
             3,
             "三处租户侧响亮失败点（列表 / 强退 / 降级列表）都得用同一个键，少一处就是那里还在撒谎"
+        );
+    }
+
+    /// 第五处（整租户踢线）的契约与在线用户域**刻意不同**，因此单独成尺。
+    ///
+    /// 前四处都有"操作者"在等一个响应，回查失败可以 503；踢线是平台侧的后台清扫，
+    /// 没有调用方可以拒，所以它的失败去向只有两件事：**不踢** + **让人知道没踢全**
+    /// （计数 + WARN）。六把锚点里缺任何一件，都退回"漏吊销不可归因"的原缺陷形状。
+    #[test]
+    fn the_revocation_site_reports_instead_of_answering() {
+        let kick = squeezed("src/service/sys_tenant_service.rs");
+        for needle in [
+            "kick_decision(",
+            "unproven_sessions",
+            "unproven_rts",
+            // 钉**整条 `if let` 语句头**而不是 `legacy_owner.failed()` 这个名字：
+            // 后者在 `if false && legacy_owner.failed().is_some()` 这种"写了但不执行"的形状里
+            // 照样存在 ⇒ 留痕那条腿就只是装饰（前言 ⑮「写了没接线=没写」在日志面上的形状）。
+            "if let Some(reason) = legacy_owner.failed()",
+            "tracing::warn!",
+        ] {
+            assert!(
+                kick.contains(needle),
+                "租户踢线缺少 `{needle}`：回查失败必须既**不动**别人的会话，又**留痕**"
+            );
+        }
+        // 反向腿：手搓的第二份归属查询不得长回来（锚点按方法名取 ⇒ 它一出现就绕开全部三条腿）
+        assert!(
+            !kick.contains("legacy_tids"),
+            "租户踢线又回到了手搓回查 + `legacy_tids` 折叠的形状（必须走 `LegacyOwnerLookup`）"
+        );
+    }
+
+    /// 两处"在线数"站点（首页与看板）的契约是同一句话：**少算可以，静默不行**。
+    ///
+    /// 它们没有调用方可以拒（不像列表/强退能 503），所以失败去向只有两件事：
+    /// 按"不含这些旧会话"计 + **把受影响条数与原因写进 WARN**。两处各判四件事，
+    /// 缺任何一件就退回"数据库挂了 = 没人在线"的原缺陷形状。
+    /// 看板那处另加一条反向腿：手搓的 `(i64, i64)` 投影必须 0 处——它是三条腿的锚点盲区，
+    /// 也是这个缺陷静默三批的成因（改法不是加豁免，是把读取收回仓储单一事实源）。
+    #[test]
+    fn the_counting_sites_warn_when_ownership_is_unproven() {
+        for rel in [
+            "src/service/dashboard_service.rs",
+            "src/service/sys_report_board_service.rs",
+        ] {
+            let body = squeezed(rel);
+            for needle in [
+                "LegacyOwnerLookup::from_outcome(",
+                "if let Some(reason) = legacy_owner.failed()",
+                "OwnerVerdict::Known(",
+                "tracing::warn!",
+            ] {
+                assert!(
+                    body.contains(needle),
+                    "{rel} 的在线数缺少 `{needle}`：回查失败必须既算得出数、又算得出少了谁"
+                );
+            }
+        }
+        // 折叠形状由腿 1（锚点窗口）判，这里不重复判 `unwrap_or(0)`：那个字面量在本仓
+        // 另有合法用法（趋势分桶补零），全文计数会把合法站点报成缺陷（前言 ⑯(c)）。
+        let board = prod_view("src/service/sys_report_board_service.rs").join("\n");
+        assert!(
+            !board.contains("into_tuple::<(i64, i64)>()"),
+            "看板在线数回到了手搓投影的形状 ⇒ 它不在归属锚点面上，读失败会再次静默"
+        );
+    }
+
+    /// 三个"在线面"（首页在线数 / 看板在线数 / 在线用户列表）必须共用**同一份**归属谓词。
+    ///
+    /// 立案经过：b152 把看板那处手搓回查收进仓储时，顺手把谓词从"不过滤软删"换成了
+    /// "过滤软删"——换完恰好与首页、列表一致（那两处经 `sys_user_service::tenant_ids_by_user_ids`
+    /// 委托到 `find_tenant_ids_by_user_ids`），但这件事**当时只写在注释里**，而本仓已经
+    /// 多次实证"派生记录的前提只在注释里声明 ⇒ 下一次改名/搬文件就静默失效"。
+    /// 更要紧的是这句：三个数回答的是同一个问题（"本租户现在几个人在线"），
+    /// 而看板与首页并排显示在两块面板上、列表是它们的下钻面——谓词一分为二时，
+    /// 用户看到的是"在线数 3、列表 2 行"这种自相矛盾的数，且没有任何判据知道。
+    ///
+    /// 判法刻意**不写死该用哪一份**：先从唯一的决策点（service 的委托）里**读出**它选了哪份，
+    /// 再要求绕过 service 直连仓储的站点点**同一份**。这样"整体换谓词"是一次合法改动
+    /// （① 变了，② 跟着变，两处一起换不红），而"某一处自己漂"必红——
+    /// 锁的是关系，不是某个字面量（前言 ⑰「判据只能判语义不能判字节」在谓词面上的同一条）。
+    ///
+    /// ⚠ 与踢线族**刻意相反**：`revoke_tenant_sessions` 必须用**不过滤软删**的那一份
+    /// （软删行的存量凭证更该失效），由
+    /// `sys_tenant_service::tests::revocation_owner_lookup_uses_the_repository_single_source`
+    /// 单独钉住。两处判的不是同一件事，谁也不得被"统一"掉。
+    #[test]
+    fn the_online_surfaces_share_one_owner_predicate() {
+        const FILTERED: &str = ".find_tenant_ids_by_user_ids(";
+        const UNFILTERED: &str = ".tenant_ids_by_user_ids(";
+        // 两个候选互为"包含"陷阱的反面：`_` 挡住了 `.`，所以两条 needle 不会互相命中。
+        assert!(
+            !FILTERED.contains(UNFILTERED),
+            "needle 自身形状坏了（一条满足另一条 ⇒ 本判据恒真）"
+        );
+
+        // ① 唯一决策点：service 的批量归属方法必须委托到仓储的**某一份**，且只能是一份
+        let svc = prod_view("src/service/sys_user_service.rs").join("\n");
+        let body = crate::common::prod_scan::fn_body(&svc, "pub async fn tenant_ids_by_user_ids")
+            .expect("采集面失效：读不到 `sys_user_service::tenant_ids_by_user_ids` 的函数体（改名/搬走 ⇒ 三个在线面的谓词归属无从判断，先修这一句）");
+        let filtered = body.contains(FILTERED);
+        let unfiltered = body.contains(UNFILTERED);
+        assert!(
+            filtered != unfiltered,
+            "service 的归属委托必须恰好点到仓储的一份（排软删 / 不过滤）：\
+             实测排软删={filtered}、不过滤={unfiltered}——两份都在或都不在，说明决策点被拆开了"
+        );
+        let chosen = if filtered { FILTERED } else { UNFILTERED };
+        let other = if filtered { UNFILTERED } else { FILTERED };
+
+        // ② 经 service 的两个站点：不得自己再点一份（那会把 ① 变成第二事实源）
+        for rel in [
+            "src/service/dashboard_service.rs",
+            "src/handler/monitor_online_handler.rs",
+        ] {
+            let text = prod_view(rel).join("\n");
+            assert!(
+                text.contains(UNFILTERED),
+                "{rel} 没有经 `sys_user_service::tenant_ids_by_user_ids` 取归属 ⇒ \
+                 在线面的谓词不再由唯一决策点给出"
+            );
+            assert!(
+                !text.contains(FILTERED),
+                "{rel} 绕开 service 直连了排软删的那一份 ⇒ 出现第二个谓词决策点"
+            );
+        }
+
+        // ③ 唯一直连仓储的站点（看板）：必须点与 ① **同一份**
+        let board = prod_view("src/service/sys_report_board_service.rs").join("\n");
+        assert!(
+            board.contains(chosen),
+            "看板在线数与首页/列表用了不同的 `del_flag` 谓词（决策点选的是 `{chosen}`）⇒ \
+             同一问题两个数"
+        );
+        assert!(
+            !board.contains(other),
+            "看板在线数同时点了两份归属查询（`{other}` 与 `{chosen}`）⇒ 谓词又分叉了"
         );
     }
 

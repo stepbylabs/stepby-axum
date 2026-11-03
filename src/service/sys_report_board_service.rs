@@ -30,9 +30,11 @@ use serde_json::Value;
 use utoipa::ToSchema;
 
 use crate::common::error::ServiceError;
+use crate::common::session_owner::{LegacyOwnerLookup, OwnerVerdict};
 use crate::entity::sys_msg_send_log::{Column as MsgLogColumn, Entity as SysMsgSendLog};
 use crate::entity::sys_user::{Column as UserColumn, Entity as SysUser};
 use crate::repository::sys_report_board::SysReportBoardRepository;
+use crate::repository::sys_user::SysUserRepository;
 use crate::service::sys_logininfor_service::SysLogininforService;
 use crate::shared_store::SharedStore;
 
@@ -277,6 +279,7 @@ fn validate_enabled(enabled: &str) -> Result<(), ServiceError> {
 pub struct SysReportBoardService {
     repo: SysReportBoardRepository,
     logininfor_service: SysLogininforService,
+    user_repo: SysUserRepository,
     db: DatabaseConnection,
     store: Arc<dyn SharedStore>,
 }
@@ -286,6 +289,7 @@ impl SysReportBoardService {
         Self {
             repo: SysReportBoardRepository::new(db.clone()),
             logininfor_service: SysLogininforService::new(db.clone()),
+            user_repo: SysUserRepository::new(db.clone()),
             db,
             store,
         }
@@ -614,34 +618,56 @@ impl SysReportBoardService {
             .collect();
 
         // 旧会话兜底：tenant_id=0 的会话按 user_id 回查 sys_user.tenant_id
+        //
+        // b152：这里原先手搓了一次 `SysUser::find()…into_tuple()` 并把它折进
+        // `if … && let Ok(rows) = ….await { }`——一次数据库故障因此被读成"这些旧会话
+        // 都不在本租户"，在线数**静默变短**而日志一条没有（读失败 ≠ 没有这件事）。
+        // 它同时是归属判据的锚点盲区：`common::session_owner` 的三条腿按**方法名**取锚点，
+        // 手搓的查询结构上不在任何一条腿的视野里，所以这个形状静默了三批。
+        // 现在与 dashboard `count_online_sessions` 同源：走仓储批量方法 + 结局类型，
+        // 失败按「不含这些旧会话」计并 WARN 出受影响条数（残余口径同 N-149-A，
+        // 区别只在于这句话有可归因的日志撑着，而不是静默）。
+        //
+        // **谓词也一并换了**（这条不是顺手，是必须说清的交付事实）：手搓那份不带 `del_flag`，
+        // 而首页在线数与在线用户列表走的是 `find_tenant_ids_by_user_ids`（排 `del_flag='2'`）
+        // ⇒ 改造前"软删用户的旧会话计进本租户在线数、却在在线列表里看不见"这一对
+        // 自相矛盾的数，现在三处同谓词。**代价**：软删用户仍存活的旧会话不再进这一格数。
+        // 该会话不会因此消失（`delete_user` 只失效权限缓存、`delete_users` 连这一步都没有），
+        // 它随 `online:*` 的 TTL 自然过期，而这一段窗口里它对本租户既不可见也踢不掉
+        // ——这一条是既有行为、与本批的谓词对齐无关，按实登记为待处置项而不是在这里扩大影响面。
+        // 谓词同向这件事不得只写在注释里，由 `session_owner::tests` 的
+        // `the_online_surfaces_share_one_owner_predicate` 逐站点钉住（改任一处即红）。
         let legacy_user_ids: Vec<i64> = sessions
             .iter()
             .filter(|s| s.tenant_id == 0 && s.user_id > 0)
             .map(|s| s.user_id)
             .collect();
-        let mut legacy_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
-        if !legacy_user_ids.is_empty()
-            && let Ok(rows) = SysUser::find()
-                .filter(UserColumn::UserId.is_in(legacy_user_ids))
-                .select_only()
-                .column(UserColumn::UserId)
-                .column(UserColumn::TenantId)
-                .into_tuple::<(i64, i64)>()
-                .all(&self.db)
+        let legacy_owner = LegacyOwnerLookup::from_outcome(
+            &legacy_user_ids,
+            self.user_repo
+                .find_tenant_ids_by_user_ids(&legacy_user_ids)
                 .await
-        {
-            for (uid, tid) in rows {
-                legacy_map.insert(uid, tid);
-            }
+                .map(|rows| rows.into_iter().collect())
+                .map_err(|e| e.to_string()),
+        );
+        if let Some(reason) = legacy_owner.failed() {
+            tracing::warn!(
+                "看板在线数租户回查失败：本租户在线数已按「不含这些旧会话」计（待回查 {} 条，可能少算）: {}",
+                legacy_user_ids.len(),
+                crate::common::redact::fold_abs_paths(reason)
+            );
         }
 
         let count = sessions
             .iter()
             .filter(|s| {
-                let session_tid = if s.tenant_id != 0 {
-                    s.tenant_id
-                } else {
-                    legacy_map.get(&s.user_id).copied().unwrap_or(0)
+                // Unknown（查不了）与 Orphan（这份谓词下查不到人）在这一条路上都按"不属于本
+                // 租户"计（operator_tid != 0 时）。⚠ 只有 Unknown 那一支与改造前同数：改造前
+                // 的回查不过滤 `del_flag`，软删用户的旧会话会被算进本租户——上面那段写明
+                // 这正是本批对齐掉的差异。区别是现在两种事实分得开，且失败有 WARN 可归因。
+                let session_tid = match legacy_owner.owner_of(s.tenant_id, &s.user_id) {
+                    OwnerVerdict::Known(tid) => tid,
+                    _ => 0,
                 };
                 session_tid == operator_tid
             })

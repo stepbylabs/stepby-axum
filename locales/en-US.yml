@@ -122,6 +122,7 @@ error:
     failure_title: Third-party login failed
   flow:
     dept_missing: Cannot determine the applicant's department, please complete user department info
+    tenant_missing: Cannot determine the applicant's tenant, so the approval role cannot be resolved safely
     dept_not_found: The applicant's department does not exist
     leader_missing: This department has no leader set (leader_user_id); the "Dept Leader" approval cannot start
     role_not_found: Approval role not found

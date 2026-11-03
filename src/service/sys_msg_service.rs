@@ -1573,6 +1573,95 @@ impl SysMsgService {
             .await
     }
 
+    /// 一条重试行**是否需要**云端模板 code，以及按哪个本系统模板编码去取。
+    ///
+    /// 「只有 sms 渠道才要还原云厂商模板」这一条规则只在这里写一次：前置批查（要取哪些编码）
+    /// 与逐行还原 code 两处都经它。写两遍就会有两种严格度（AGENTS ㉘），而漂移的方向恰好是
+    /// 「批查少取一类、投递多解一类」——那种不一致不会有任何编译错误。
+    fn sms_template_lookup_key<'a>(
+        log: &'a SysMsgSendLogModel,
+        channel: &SysMsgChannelModel,
+    ) -> Option<&'a str> {
+        if channel.channel_type != "sms" {
+            return None;
+        }
+        log.template_code.as_deref().filter(|code| !code.is_empty())
+    }
+
+    /// 「批量读回前先把这一批的 code 归一」的唯一实现：去重 + 保留首次出现顺序。
+    ///
+    /// 与 `common::batch_ids::dedupe_preserving_order`（i64 入参那一族）同一语义，只是这里归的是
+    /// 字符串编码；渠道 code 与模板 code 两处调用共用这一份——同一件事在本文件写两遍必漂（㉘），
+    /// 而 b152 的 clippy 变异轮正是先在其中一处改出第三种写法的。
+    /// 借用 `&'a str` 做集合键 ⇒ 每个唯一值只分配一次 `String`。
+    fn unique_codes<'a>(codes: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<String> = Vec::new();
+        for code in codes {
+            if seen.insert(code) {
+                out.push(code.to_string());
+            }
+        }
+        out
+    }
+
+    /// 纯函数：把「批量取回的渠道行」按**每行自己的租户作用域**切成可投递与孤儿两组。
+    ///
+    /// 为什么单独成函数、而不是把那条 `.filter(..)` 留在重试体内（b152 B5）：这一族的租户谓词
+    /// 是从 SQL 侧（`find_by_code(.., Some(tid))` 的 `WHERE tenant_id = ?`）搬到内存侧的，
+    /// 搬错了没有任何既有用例报错，只会把**别租的渠道当自己的**投出去。留在体内时它只能按
+    /// 「字面出现几次」判；抽出来之后可以由行为断言逐档驱动（平台 / 本租 / 他租 / 空编码 / 缺行），
+    /// 摘掉判定必须让单测转红——形状锁因此退化成只钉接线。
+    fn split_retry_targets(
+        logs: Vec<SysMsgSendLogModel>,
+        channel_by_code: &HashMap<String, SysMsgChannelModel>,
+    ) -> (
+        Vec<(SysMsgSendLogModel, SysMsgChannelModel)>,
+        Vec<SysMsgSendLogModel>,
+    ) {
+        let mut resolved = Vec::with_capacity(logs.len());
+        let mut orphans: Vec<SysMsgSendLogModel> = Vec::new();
+        for log in logs {
+            let found = log
+                .channel_code
+                .as_deref()
+                .filter(|code| !code.is_empty())
+                .and_then(|code| channel_by_code.get(code))
+                .filter(|channel| {
+                    crate::common::tenant::scope_allows(
+                        crate::common::tenant::tenant_scope(log.tenant_id),
+                        channel.tenant_id,
+                    )
+                });
+            match found {
+                Some(channel) => resolved.push((log, channel.clone())),
+                None => orphans.push(log),
+            }
+        }
+        (resolved, orphans)
+    }
+
+    /// 纯函数：这一行重试真正要带给云厂商的模板 code。
+    ///
+    /// 取不到一律 `None`，与改造前「模板行不存在 / 属别租 / 没配云端 code」三种情形的结局相同
+    /// （走本系统已渲染好的正文投递，不替换成云端模板）——批量读把「有没有这一行」的判定搬进
+    /// 了内存，所以这里必须把 `scope_allows` 一并搬过来，而不是只查 map。
+    fn sms_cloud_template_code(
+        log: &SysMsgSendLogModel,
+        channel: &SysMsgChannelModel,
+        template_by_code: &HashMap<String, SysMsgTemplateModel>,
+    ) -> Option<String> {
+        Self::sms_template_lookup_key(log, channel)
+            .and_then(|code| template_by_code.get(code))
+            .filter(|template| {
+                crate::common::tenant::scope_allows(
+                    crate::common::tenant::tenant_scope(log.tenant_id),
+                    template.tenant_id,
+                )
+            })
+            .and_then(|template| template.sms_template_code.clone())
+    }
+
     /// 对**已加载的行**逐条重试，认领版本号取行加载时的 `retry_count`。
     ///
     /// 为什么必须用加载时的快照而不是在循环里重读：`retry_pending` 的两步之间
@@ -1585,6 +1674,23 @@ impl SysMsgService {
     /// 用户无法判断哪些真的发出去了，这是**静默的部分成功**，比整批拒绝坏得多。
     /// 解析通过后，投递用的就是同一份渠道快照（不再二次查询，避免两处口径漂移）。
     ///
+    /// b152（B5）把这一条**补完整**：b130 只挪了渠道，模板那一次单键 `find_by_code` 仍留在
+    /// 投递循环里带 `?` 上抛——同一个形状在另一半上原样活着（"修一处不是修一类"），而且两处
+    /// 都是每行一次 SELECT。现在渠道与模板各**一次批量读**回，投递循环里一个会抛的**读**都不剩，
+    /// 只剩「认领」和「回写」两个必须发生的写。
+    ///
+    /// 批量读不带租户条件（`channel_code` / `template_code` 是全局唯一列，见
+    /// `code_columns_are_globally_unique_in_migrated_schema`），租户谓词因此从 SQL 侧搬进内存侧，
+    /// 由 `split_retry_targets` / `sms_cloud_template_code` 套用共用的
+    /// `common::tenant::scope_allows`。搬错了不会有任何编译错误，只会把别租的渠道/模板当自己的，
+    /// 所以这一族有**三条各挡一种坏法**的判据：
+    /// - 纯函数单测（`split_retry_targets_applies_the_tenant_scope_in_memory`、
+    ///   `sms_cloud_template_code_requires_matching_tenant_scope`）钉**收窄本身**——摘掉判定必须让单测红；
+    /// - 形状锁 `retry_targets_are_resolved_in_batch_before_any_claim` 钉**接线**——批查与两条纯函数
+    ///   必须排在 `claim_retry` 之前，重试体内不得再出现单键取行或自己另写一份租户判定；
+    /// - 等价锁 `batch_scope_narrowing_matches_find_by_code_scope` 钉**搬迁前后是否同一件事**——
+    ///   在真实迁移库上逐档对账「批查 + 内存收窄」与「单键 SQL 过滤」（三档 scope × 两张表 × 三种行态）。
+    ///
     /// `orphan_policy` 的两个取值**刻意方向相反**（见该枚举的注释）：显式 id 的批次要
     /// 原子拒绝，调度器自选的批次必须能排空——单行前置失效若让整批每轮都失败，
     /// 队列会永久卡在那一行上，比部分成功更糟。
@@ -1593,23 +1699,19 @@ impl SysMsgService {
         logs: Vec<crate::entity::sys_msg_send_log::Model>,
         orphan_policy: OrphanChannelPolicy,
     ) -> Result<u64, ServiceError> {
-        let mut resolved: Vec<(crate::entity::sys_msg_send_log::Model, _)> =
-            Vec::with_capacity(logs.len());
-        let mut orphans: Vec<crate::entity::sys_msg_send_log::Model> = Vec::new();
-        for log in logs {
-            let channel_code = log.channel_code.clone().unwrap_or_default();
-            match self
-                .channel_repo
-                .find_by_code(
-                    &channel_code,
-                    crate::common::tenant::tenant_scope(log.tenant_id),
-                )
-                .await?
-            {
-                Some(channel) => resolved.push((log, channel)),
-                None => orphans.push(log),
-            }
+        // b152（B5）：整批一次读回，替代改造前"每行一次单键取渠道"。租户收窄在
+        // `split_retry_targets` 里发生（纯函数 ⇒ 可由行为断言逐档驱动，见其注释）。
+        let channel_codes = Self::unique_codes(
+            logs.iter()
+                .filter_map(|log| log.channel_code.as_deref())
+                .filter(|code| !code.is_empty()),
+        );
+        let mut channel_by_code: HashMap<String, SysMsgChannelModel> =
+            HashMap::with_capacity(channel_codes.len());
+        for row in self.channel_repo.find_by_codes(&channel_codes).await? {
+            channel_by_code.insert(row.channel_code.clone(), row);
         }
+        let (resolved, orphans) = Self::split_retry_targets(logs, &channel_by_code);
 
         match orphan_policy {
             OrphanChannelPolicy::AbortBatch => {
@@ -1646,28 +1748,33 @@ impl SysMsgService {
         }
 
         let handled_orphans = orphans.len() as u64;
+
+        // G-07 扩展：sms 渠道重试时还原云厂商投递上下文——云端模板 code 从原模板行取
+        // （log.template_code 是本系统模板编码），原始参数从 sms_params 快照还原。
+        //
+        // b152（B5）：这一步此前**坐在投递循环里**并带 `?` 上抛 ⇒ 批内第 k 行遇到一次
+        // 数据库故障时，前 k-1 行已经真实投递出去（`dispatch` 不可回滚），接口却整批报错
+        // 且不返回 `processed`——正是 b130 给渠道修掉的那个形状在模板这一半原样留着。
+        // 现在整批一次读回，投递循环里只剩「认领」和「回写」两个必须发生的写；
+        // 「哪些行需要模板」由 `sms_template_lookup_key` 单点判定，取 code 由纯函数完成。
+        let template_codes = Self::unique_codes(
+            resolved
+                .iter()
+                .filter_map(|(log, channel)| Self::sms_template_lookup_key(log, channel)),
+        );
+        let mut template_by_code: HashMap<String, SysMsgTemplateModel> =
+            HashMap::with_capacity(template_codes.len());
+        for row in self.template_repo.find_by_codes(&template_codes).await? {
+            template_by_code.insert(row.template_code.clone(), row);
+        }
+
         let mut processed = 0u64;
         for (log, channel) in resolved {
             let subject = log.subject.clone().unwrap_or_default();
             let content = log.content.clone().unwrap_or_default();
             let now = crate::common::datetime::now_naive();
 
-            // G-07 扩展：sms 渠道重试时还原云厂商投递上下文——云端模板 code 从原模板行取
-            // （log.template_code 是本系统模板编码），原始参数从 sms_params 快照还原
-            let cloud_code: Option<String> = if channel.channel_type == "sms" {
-                match log.template_code.as_deref() {
-                    Some(tc) => {
-                        let t = self
-                            .template_repo
-                            .find_by_code(tc, crate::common::tenant::tenant_scope(log.tenant_id))
-                            .await?;
-                        t.and_then(|t| t.sms_template_code)
-                    }
-                    None => None,
-                }
-            } else {
-                None
-            };
+            let cloud_code = Self::sms_cloud_template_code(&log, &channel, &template_by_code);
             let sms_ctx = cloud_code.as_deref().map(|c| SmsCloudCtx {
                 template_code: c,
                 params_json: log.sms_params.clone().unwrap_or_else(|| "{}".into()),
@@ -1916,6 +2023,419 @@ mod tests {",
             // **快照行原样传入**——`retry_logs(` 仍被禁，`find_by_ids` 不得出现在这里。
             p_body.contains("self.retry_loaded_logs(pending,"),
             "retry_pending 必须把快照行直接交给重试体"
+        );
+    }
+
+    // ==================== b152（B5）：重试批次的前置解析 ====================
+    //
+    // 夹具用 `entity::*::Model` 的结构体字面量（与 `common::data_scope` 同一写法）：
+    // sea-orm 2.0.4 只生成 `TryFrom<ActiveModel> for Model`，未赋值的列会直接报错，
+    // 走 ActiveModel 反而要写满每一个字段还要吞一次 `try_into`——不如把字段显式列全。
+
+    fn b152_log(
+        log_id: i64,
+        tenant_id: i64,
+        channel_code: Option<&str>,
+        template_code: Option<&str>,
+    ) -> SysMsgSendLogModel {
+        SysMsgSendLogModel {
+            tenant_id,
+            log_id,
+            template_code: template_code.map(str::to_string),
+            channel_code: channel_code.map(str::to_string),
+            to_addr: "13900000000".to_string(),
+            subject: None,
+            content: Some("正文".to_string()),
+            sms_params: Some("{\"name\":\"x\"}".to_string()),
+            status: Some("2".to_string()),
+            retry_count: Some(0),
+            max_retry_count: Some(3),
+            last_error: None,
+            send_time: None,
+            remark: None,
+            create_time: None,
+        }
+    }
+
+    fn b152_channel(tenant_id: i64, code: &str, channel_type: &str) -> SysMsgChannelModel {
+        SysMsgChannelModel {
+            tenant_id,
+            channel_id: 900_000 + tenant_id,
+            channel_name: format!("b152_{code}"),
+            channel_code: code.to_string(),
+            channel_type: channel_type.to_string(),
+            config_json: None,
+            status: Some("0".to_string()),
+            create_by: None,
+            create_time: None,
+            update_by: None,
+            update_time: None,
+            remark: None,
+            del_flag: Some("0".to_string()),
+        }
+    }
+
+    fn b152_template(tenant_id: i64, code: &str, cloud: Option<&str>) -> SysMsgTemplateModel {
+        SysMsgTemplateModel {
+            tenant_id,
+            template_id: 910_000 + tenant_id,
+            template_name: format!("b152_{code}"),
+            template_code: code.to_string(),
+            channel_code: "sms".to_string(),
+            template_subject: "主题".to_string(),
+            template_content: "正文 {{name}}".to_string(),
+            sms_template_code: cloud.map(str::to_string),
+            status: Some("0".to_string()),
+            create_by: None,
+            create_time: None,
+            update_by: None,
+            update_time: None,
+            remark: None,
+            del_flag: Some("0".to_string()),
+        }
+    }
+
+    /// 内存侧租户收窄的**行为**判据（b152 B5）：摘掉 `split_retry_targets` 里那条
+    /// `.filter(scope_allows(..))`，本用例必须红——形状锁给不了这个载体（它只数得出字面出现几次）。
+    ///
+    /// 三条断言共用**同一份**渠道集合，差别只在行自己的 `tenant_id`：于是"取不到"这一结局
+    /// 只可能由租户判定产生，不可能由"批查没取回那一行"蒙过去（那是 ④⑤⑥ 三条的成因，分开数）。
+    #[test]
+    fn split_retry_targets_applies_the_tenant_scope_in_memory() {
+        let own = "b152_mem_own";
+        let other = "b152_mem_other";
+        let mut by_code: HashMap<String, SysMsgChannelModel> = HashMap::new();
+        for row in [
+            b152_channel(7, own, "email"),
+            b152_channel(8, other, "email"),
+        ] {
+            by_code.insert(row.channel_code.clone(), row);
+        }
+
+        let logs = vec![
+            // ① 本租行命中本租渠道
+            b152_log(1, 7, Some(own), None),
+            // ② 同一份渠道行对别租的行必须算孤儿
+            b152_log(2, 8, Some(own), None),
+            // ③ 平台租户（tid=0 ⇒ scope=None）不过滤：这是 `tenant_scope` 的既有语义，
+            //    把它"顺手收紧"会让平台侧的重试永远找不到渠道
+            b152_log(3, 0, Some(other), None),
+            // ④⑤⑥ 空编码 / 没有编码 / 编码不在集合里：三种都必须落孤儿，与改造前逐条同结局
+            b152_log(5, 7, Some(""), None),
+            b152_log(6, 7, None, None),
+            b152_log(7, 7, Some("b152_mem_missing"), None),
+        ];
+        let (resolved, orphans) = SysMsgService::split_retry_targets(logs, &by_code);
+
+        let mut hits: Vec<(i64, i64)> = resolved
+            .iter()
+            .map(|(log, channel)| (log.log_id, channel.tenant_id))
+            .collect();
+        hits.sort();
+        assert_eq!(
+            hits,
+            vec![(1, 7), (3, 8)],
+            "可投递集合必须恰是「本租命中 + 平台不过滤」两条：出现 (2,7) 是跨租泄漏（收窄被摘），\
+             缺 (3,8) 是把平台语义也收窄了"
+        );
+        let orphan_ids: Vec<i64> = orphans.iter().map(|log| log.log_id).collect();
+        assert_eq!(
+            orphan_ids,
+            vec![2, 5, 6, 7],
+            "别租行与三种「没有渠道」都必须落孤儿，且顺序跟住入参顺序（AbortBatch 要点名第一条）"
+        );
+        assert_eq!(
+            resolved.len() + orphans.len(),
+            6,
+            "每一行必须恰好归入一组（既不许丢行也不许一行两处）"
+        );
+    }
+
+    /// 云端模板 code 的行为判据：非 sms / 跨租 / 缺行 / 没配 code / 空编码都必须 `None`，
+    /// 而本租与平台必须 `Some`——两个方向都判，"永远返回 None 的假修复"才打不中（AGENTS ⑭）。
+    #[test]
+    fn sms_cloud_template_code_requires_matching_tenant_scope() {
+        let tpl = "b152_mem_tpl";
+        let mut by_code: HashMap<String, SysMsgTemplateModel> = HashMap::new();
+        by_code.insert(tpl.to_string(), b152_template(7, tpl, Some("SMS_7001")));
+        let sms = b152_channel(7, "sms", "sms");
+
+        assert_eq!(
+            SysMsgService::sms_cloud_template_code(
+                &b152_log(1, 7, Some("sms"), Some(tpl)),
+                &sms,
+                &by_code
+            ),
+            Some("SMS_7001".to_string()),
+            "本租 sms 行必须还原出云端模板 code（收窄不得把自己的也剔掉）"
+        );
+        assert_eq!(
+            SysMsgService::sms_cloud_template_code(
+                &b152_log(2, 8, Some("sms"), Some(tpl)),
+                &b152_channel(8, "sms", "sms"),
+                &by_code
+            ),
+            None,
+            "别租的同一份模板行必须取不到（摘掉判定就把别租模板当自己的发出去）"
+        );
+        assert_eq!(
+            SysMsgService::sms_cloud_template_code(
+                &b152_log(3, 7, Some("email"), Some(tpl)),
+                &b152_channel(7, "email", "email"),
+                &by_code
+            ),
+            None,
+            "非 sms 渠道即使带着 template_code 也不得还原云端 code（这条规则只写在一处）"
+        );
+        assert_eq!(
+            SysMsgService::sms_cloud_template_code(
+                &b152_log(4, 0, Some("sms"), Some(tpl)),
+                &sms,
+                &by_code
+            ),
+            Some("SMS_7001".to_string()),
+            "平台租户（scope=None）必须照常取到"
+        );
+        by_code.insert(
+            "b152_mem_nocloud".to_string(),
+            b152_template(7, "b152_mem_nocloud", None),
+        );
+        assert_eq!(
+            SysMsgService::sms_cloud_template_code(
+                &b152_log(5, 7, Some("sms"), Some("b152_mem_nocloud")),
+                &sms,
+                &by_code
+            ),
+            None,
+            "NULL 云端 code 走本系统正文，不得凭空造一个"
+        );
+        assert_eq!(
+            SysMsgService::sms_cloud_template_code(
+                &b152_log(6, 7, Some("sms"), Some("b152_mem_absent")),
+                &sms,
+                &by_code
+            ),
+            None,
+            "模板行不存在时必须 None，与改造前单键取行的 `let Some(..) else` 同结局"
+        );
+        // 空串编码：库里的确可能存在一行 `template_code = ''`（非本用例造的夹具列，实体上可为空），
+        // 所以"空即不查"必须由行为断言钉住，而不是靠"大概不会有空码"的假设。
+        by_code.insert(String::new(), b152_template(7, "", Some("SMS_EMPTY")));
+        assert_eq!(
+            SysMsgService::sms_cloud_template_code(
+                &b152_log(7, 7, Some("sms"), Some("")),
+                &sms,
+                &by_code
+            ),
+            None,
+            "空模板编码必须按「没有模板」处理，否则空串行会被当成本系统的模板投出去"
+        );
+    }
+
+    /// 形状锁（b152 B5）：重试的**前置解析**必须整体排在第一次认领之前，且只经那三条纯函数。
+    ///
+    /// 立的案是 b130 只挪了渠道、模板那次单键读留在投递循环里：批内第 k 行一次数据库故障 ⇒
+    /// 前 k-1 行已真实投递、接口整批报错且不回 `processed`。这条锁只判**接线**（收窄本身由上面
+    /// 两支单测判——计数证明不了规则生效），刀口一律落在掩码后的代码上（注释里的形状不进面）。
+    #[test]
+    fn retry_targets_are_resolved_in_batch_before_any_claim() {
+        let masked = crate::common::prod_scan::masked_body_source(production_src());
+        let body = crate::common::prod_scan::fn_body(&masked, "async fn retry_loaded_logs(")
+            .expect("retry_loaded_logs 必须存在且花括号闭合");
+        let body = body.as_str();
+        assert!(
+            body.len() > 2_000,
+            "函数体必须取回一段真码（过短说明采集面坏了，下面的否定面全是恒真）：\
+             体 {} 字节 / 掩码后全文 {} 字节",
+            body.len(),
+            masked.len()
+        );
+
+        // 判定条件抽成 closure：一条事实只写一遍，聚合式与归因式共用同一份实现（AGENTS ㉘）
+        let two_batches = |b: &str| b.matches(".find_by_codes(").count() == 2;
+        let batch_before_claim = |b: &str| {
+            match (b.rfind(".find_by_codes("), b.find("claim_retry(")) {
+                (Some(last), Some(claim)) => last < claim,
+                // 取不到任一侧一律不合规（"没批查"不得读成"批查排在前面"）
+                _ => false,
+            }
+        };
+        let no_single_key = |b: &str| b.matches(".find_by_code(").count() == 0;
+        let no_inline_scope = |b: &str| b.matches("scope_allows(").count() == 0;
+        let helpers_wired = |b: &str| {
+            b.matches("Self::split_retry_targets(").count() == 1
+                && b.matches("Self::sms_cloud_template_code(").count() == 1
+                && b.matches("Self::sms_template_lookup_key(").count() == 1
+        };
+        let sound = |b: &str| {
+            two_batches(b)
+                && batch_before_claim(b)
+                && no_single_key(b)
+                && no_inline_scope(b)
+                && helpers_wired(b)
+        };
+
+        assert!(
+            sound(body),
+            "重试体的前置解析不合规｜批查恰两次={}/批查早于认领={}/无单键取行={}/\
+             体内无自写租户判定={}/三条纯函数各一次={}（逐项含义见各 closure）",
+            two_batches(body),
+            batch_before_claim(body),
+            no_single_key(body),
+            no_inline_scope(body),
+            helpers_wired(body)
+        );
+
+        // 定义/调用两条探测都不得假设「名字后面紧跟左括号」。
+        //
+        // 本批第一次真跑就红在这里：`sms_template_lookup_key<'a>(` 带生命周期参数，
+        // 按 `fn 名字(` 取定义会把那份**真存在**的定义读成 0 处——于是"改名/搬走"这一支
+        // 在带泛型的定义上结构上打不中（正向 needle 被自己的形状假设吃掉，AGENTS ㉔/㊴ 同族）。
+        // 定义侧改成「`fn 名字` 之后必须落在标识符边界」，调用侧改成 `Self::名字(`
+        // （三个 helper 都是固有方法，`Self::` 前缀把定义行天然排除在外，不必再猜签名形状）。
+        let def_sites = |text: &str, bare: &str| -> usize {
+            let probe = format!("fn {bare}");
+            text.match_indices(&probe)
+                .filter(|(at, hit)| {
+                    text[*at + hit.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| !(c.is_alphanumeric() || c == '_'))
+                })
+                .count()
+        };
+
+        // 两条探测自身的可证伪（探针恒真时，下面那圈逐函数对等于没判）
+        assert_eq!(
+            def_sites("fn no_generic(x: u8) -> u8 { x }", "no_generic"),
+            1,
+            "定义探针必须取到不带泛型的那一份"
+        );
+        assert_eq!(
+            def_sites(
+                "fn with_generic<'a>(x: &'a str) -> &'a str { x }",
+                "with_generic"
+            ),
+            1,
+            "带泛型的定义同样必须被取到（这正是本批真跑红掉的形状）"
+        );
+        assert_eq!(
+            def_sites("fn longer_name_suffix() {}\nfn z() {}", "longer_name"),
+            0,
+            "名字未由标识符边界收尾时不得算定义（否则前缀撞名会把别人的函数记成这一份）"
+        );
+        assert_eq!(
+            def_sites("fn duplicated() {}\nfn duplicated() {}", "duplicated"),
+            2,
+            "复制出来的第二份定义必须数得到（否则 defs==1 这条断言永远成立）"
+        );
+
+        // 定义侧：三条纯函数各一份定义、且都被真码调用（定义了没接线=没写，AGENTS ⑮）
+        for (bare, defs, calls) in [
+            ("split_retry_targets", 1usize, 1usize),
+            ("sms_cloud_template_code", 1, 1),
+            ("sms_template_lookup_key", 1, 2),
+        ] {
+            assert_eq!(
+                def_sites(&masked, bare),
+                defs,
+                "纯函数 {bare} 必须只有一份定义（0=被搬走或改名，>1=有人复制）"
+            );
+            assert_eq!(
+                masked.matches(&format!("Self::{bare}(")).count(),
+                calls,
+                "纯函数 {bare} 的调用点必须逐条在册（少于预期=接线被摘，多于预期=长了第二处）"
+            );
+        }
+
+        // 可证伪：四种缺陷形状各由**指定那一支**抓到（少了这组，聚合式可以靠"全都永远为真"绿着）
+        let per_row = "async fn retry_loaded_logs() {\n\
+             for (log, channel) in resolved {\n\
+                 let cloud = self.template_repo.find_by_code(t, scope).await?;\n\
+                 self.send_log_repo.claim_retry(log.log_id, v).await?;\n\
+                 self.dispatch(&channel).await\n\
+             }\n}\n";
+        assert!(
+            !sound(per_row),
+            "缺陷①（改造前：每行一次单键取行、无批查）必须判为不合规"
+        );
+        assert!(!two_batches(per_row), "缺陷①应由「批查恰两次」这一支抓到");
+
+        let late_batch = "async fn retry_loaded_logs() {\n\
+             self.send_log_repo.claim_retry(a, v).await?;\n\
+             let _ = self.channel_repo.find_by_codes(&c).await?;\n\
+             let _ = self.template_repo.find_by_codes(&t).await?;\n\
+             Self::split_retry_targets(logs, &m);\n\
+             let _ = Self::sms_template_lookup_key(&l, &c);\n\
+             Self::sms_cloud_template_code(&l, &c, &m)\n}\n";
+        assert!(
+            !sound(late_batch),
+            "缺陷②（批查仍在、却排在认领之后 = 部分成功没修掉）必须判为不合规"
+        );
+        assert!(
+            !batch_before_claim(late_batch),
+            "缺陷②应由「批查早于认领」这一支抓到"
+        );
+        // 独立性：其余各腿在这一枚夹具上必须照常成立（否则"只红自己那条"是假的）
+        assert!(
+            two_batches(late_batch)
+                && no_single_key(late_batch)
+                && no_inline_scope(late_batch)
+                && helpers_wired(late_batch),
+            "缺陷②的夹具只能坏在顺序上——其他腿也得判绿，它才是「顺序」这一维的受控对照"
+        );
+
+        let inline_scope = "async fn retry_loaded_logs() {\n\
+             let _ = self.channel_repo.find_by_codes(&c).await?;\n\
+             let _ = self.template_repo.find_by_codes(&t).await?;\n\
+             let ok = scope_allows(s, tid);\n\
+             Self::split_retry_targets(logs, &m);\n\
+             let _ = Self::sms_template_lookup_key(&l, &c);\n\
+             Self::sms_cloud_template_code(&l, &c, &m);\n\
+             self.send_log_repo.claim_retry(a, v).await\n}\n";
+        assert!(
+            !sound(inline_scope),
+            "缺陷③（接线在，但体内又写一份租户判定 = 两份实现必漂）必须判为不合规"
+        );
+        assert!(
+            !no_inline_scope(inline_scope),
+            "缺陷③应由「体内不得出现 scope_allows」这一支抓到"
+        );
+        assert!(
+            two_batches(inline_scope)
+                && batch_before_claim(inline_scope)
+                && no_single_key(inline_scope)
+                && helpers_wired(inline_scope),
+            "缺陷③的夹具只多写了那份自写判定——接线与顺序都得判绿，这一支才是独立承重的"
+        );
+
+        let unwired = "async fn retry_loaded_logs() {\n\
+             let _ = self.channel_repo.find_by_codes(&c).await?;\n\
+             let _ = self.template_repo.find_by_codes(&t).await?;\n\
+             self.send_log_repo.claim_retry(a, v).await\n}\n";
+        assert!(
+            !sound(unwired),
+            "缺陷④（只批查、不分组 = 纯函数定义了没接线）必须判为不合规"
+        );
+        assert!(
+            !helpers_wired(unwired),
+            "缺陷④应由「三条纯函数各调用一次」这一支抓到"
+        );
+        assert!(
+            two_batches(unwired)
+                && batch_before_claim(unwired)
+                && no_single_key(unwired)
+                && no_inline_scope(unwired),
+            "缺陷④的夹具只少了接线——批查、顺序、单键、自写判定都得判绿，接线这一支才看得见"
+        );
+
+        // 掩码这一腿必须承重：只在注释里出现的形状不得进面（否则"给这段代码写句文档"就判红）
+        let synth = crate::common::prod_scan::masked_body_source(
+            "// let _ = self.channel_repo.find_by_codes(&c);\nfn a() { let _ = 1; }\n",
+        );
+        assert!(
+            !synth.contains(".find_by_codes(") && synth.contains("let _ = 1;"),
+            "注释里的 needle 不得被折进采集面，真代码也不得被一起吃掉"
         );
     }
 

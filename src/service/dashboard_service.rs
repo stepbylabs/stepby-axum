@@ -380,7 +380,8 @@ async fn count_online_sessions(state: &Arc<AppState>, tenant_scope: Option<i64>)
         tracing::warn!(
             "在线数租户回查失败：本租户在线数已按「不含这些旧会话」计（待回查 {} 条，可能少算）: {}",
             legacy_user_ids.len(),
-            reason
+            // C.9：DbErr 串可能带 SQLite 文件绝对路径，日志面同样只报文件名（与看板在线数同一形状）
+            crate::common::redact::fold_abs_paths(reason)
         );
     }
 

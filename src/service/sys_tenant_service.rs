@@ -32,6 +32,7 @@ use crate::common::datetime::{self, now_naive};
 use crate::common::double_opt;
 use crate::common::error::ServiceError;
 use crate::common::features::FeatureSet;
+use crate::common::session_owner::{LegacyOwnerLookup, OwnerVerdict};
 use crate::common::tenant::{
     TENANT_STATE_ACTIVE, TENANT_STATE_DISABLED, TENANT_STATE_GRACE, TENANT_STATUS_DISABLED,
     TENANT_STATUS_NORMAL, project_runtime_state, tenant_expire_key, tenant_state_key,
@@ -2275,6 +2276,10 @@ impl SysTenantService {
     /// `sys_user.tenant_id`）→ 原子 Lua「黑名单 + 清 online + 清 SSO AT 绑定」。
     /// 返回被吊销的会话数；Redis 异常返回 0（运行时键仍会拦截后续请求，不静默放行）。
     ///
+    /// 旧会话（JSON 无 `tenant_id`）的归属回查**失败**时：这些条一律**不吊销**并计入
+    /// `unproven_*` WARN（见 ⑥ 的去向理由）——宁可这次没踢全，也不在一次数据库抖动里
+    /// 去踢归属从未被证明的、可能属于**别的租户**的会话。
+    ///
     /// P0-1-a：同口径追加吊销该租户全部 SSO refresh_token（`sso:rt:*`）——停用后存量 RT
     /// 若不清理，可在 token_refresh 处续期身份（RT 绑定为权威结构 `RefreshBinding`）。
     /// P0-1-b（F-7）：即时吊销该租户全部 PAT（`sys_pat.status` '0'→'1'）。
@@ -2361,33 +2366,43 @@ impl SysTenantService {
             rt_entries.push((rt_hash, binding));
         }
         // ③ 一次批量回查同时覆盖 online 与 RT 的 legacy user_id 集合
-        let mut legacy_tids: HashMap<i64, i64> = HashMap::new();
-        if !legacy_user_ids.is_empty() {
-            legacy_user_ids.sort_unstable();
-            legacy_user_ids.dedup();
-            let rows = SysUser::find()
-                .select_only()
-                .column(UserColumn::UserId)
-                .column(UserColumn::TenantId)
-                .filter(UserColumn::UserId.is_in(legacy_user_ids))
-                .into_tuple::<(i64, i64)>()
-                .all(self.db())
+        //
+        // b152：改造前这里是本文件手搓的一次 `SysUser::find().select_only()…into_tuple()`
+        // 再 `.all(db).await.unwrap_or_default()` —— 两个问题叠在一处：
+        //   · **查询失败被折成空表** ⇒ 下面每条旧会话都算成 `tenant_id = 0` ⇒ 不等于本租户
+        //     ⇒ **一条都没踢**，而函数照常返回一个数（漏吊销既不进返回值也不进日志）；
+        //     这是 AGENTS 69(a)「读不出来 ≠ 没有这件事」在吊销面上的第六个断面。
+        //   · 手搓的那一份是 `sys_user` 归属回查的**第二份实现**（单一事实源在
+        //     `SysUserRepository`），而形状锁（`common::session_owner` 的两条腿）按方法名
+        //     取锚点 ⇒ 这一处**结构上不在任何判据的视野里**，所以它静默了三批。
+        // 现在走仓储、并把结局装进 `LegacyOwnerLookup`：`Err` 与「查到了但没有这个用户」
+        // 从此是两个值（后者仍按既有口径视为平台会话 = 现状）。
+        // 取 `tenant_ids_by_user_ids`（**不过滤软删**）而不是 `find_tenant_ids_by_user_ids`：
+        // 吊销的语义是"这个人的存量凭证必须失效"，软删用户的在线会话尤其该踢；
+        // 换成带 `del_flag='0'` 的那一份会让软删行的旧会话永久踢不掉（方向必须相反的场景）。
+        legacy_user_ids.sort_unstable();
+        legacy_user_ids.dedup();
+        let legacy_owner = LegacyOwnerLookup::from_outcome(
+            &legacy_user_ids,
+            self.user_repo
+                .tenant_ids_by_user_ids(&legacy_user_ids)
                 .await
-                .unwrap_or_default();
-            for (uid, tid) in rows {
-                legacy_tids.insert(uid, tid);
-            }
-        }
+                .map(|rows| rows.into_iter().collect())
+                .map_err(|e| e.to_string()),
+        );
+        // 归属**证明不了**的条数（回查失败时全部旧会话都落在这一档）
+        let mut unproven_sessions = 0usize;
+        let mut unproven_rts = 0usize;
         let now_secs = chrono::Utc::now().timestamp();
         let mut revoked = 0u64;
         for (token_hash, session) in sessions {
-            let session_tid = if session.tenant_id != 0 {
-                session.tenant_id
-            } else {
-                legacy_tids.get(&session.user_id).copied().unwrap_or(0)
-            };
-            if session_tid != tenant_id {
-                continue;
+            match kick_decision(&legacy_owner, session.tenant_id, session.user_id, tenant_id) {
+                Kick::Revoke => {}
+                Kick::NotMine => continue,
+                Kick::Unproven => {
+                    unproven_sessions += 1;
+                    continue;
+                }
             }
             let ttl = if session.exp > 0 {
                 std::cmp::max(session.exp.saturating_sub(now_secs), 1)
@@ -2410,13 +2425,12 @@ impl SysTenantService {
         //   外层不再保留 chunks 循环。
         let mut rt_hashes: Vec<String> = Vec::new();
         for (rt_hash, binding) in rt_entries {
-            let rt_tid = if binding.tid != 0 {
-                binding.tid
-            } else {
-                legacy_tids.get(&binding.user_id).copied().unwrap_or(0)
-            };
-            if rt_tid == tenant_id {
-                rt_hashes.push(rt_hash);
+            match kick_decision(&legacy_owner, binding.tid, binding.user_id, tenant_id) {
+                Kick::Revoke => rt_hashes.push(rt_hash),
+                Kick::NotMine => {}
+                Kick::Unproven => {
+                    unproven_rts += 1;
+                }
             }
         }
         let rt_del_keys: Vec<String> = rt_hashes.iter().map(|h| format!("sso:rt:{h}")).collect();
@@ -2446,6 +2460,25 @@ impl SysTenantService {
             Err(e) => {
                 tracing::warn!(tenant_id, error = %e, "租户踢线：PAT 吊销失败（DB 异常）")
             }
+        }
+        // ⑥ 归属证明不了的存量凭证**必须留痕**（本批缺陷的另一半：改造前它连一条日志都没有）。
+        //
+        // 去向取"不踢"而不是"全踢"：`Err` 时把 `tenant_id = 0` 的旧会话一律按本租户处理，
+        // 会在一次数据库抖动里踢掉**别的租户**的会话（跨租户动作不可逆，AGENTS 铁律「租户隔离
+        // 边界」）。而漏踢的安全兜底已经由 ① 的运行时键承担——停用/删除在各自事务内已提交，
+        // 后续每个请求都会在鉴权闸门处被拒，踢线只是让它**立刻**生效。
+        // 所以正确的代价是"这次没踢全 + 让人知道没踢全"，而不是"猜一个归属然后动手"。
+        if let Some(reason) = legacy_owner.failed()
+            && unproven_sessions + unproven_rts > 0
+        {
+            tracing::warn!(
+                tenant_id,
+                unproven_sessions,
+                unproven_rts,
+                detail = %crate::common::redact::fold_abs_paths(reason),
+                "租户踢线：这些存量会话/刷新令牌的租户归属无法证明 ⇒ 本轮未吊销\
+                （运行时键仍会拦后续请求；请重试踢线或检查数据库连通性）"
+            );
         }
         revoked
     }
@@ -2747,6 +2780,38 @@ impl SysTenantService {
             .count(self.db())
             .await?;
         Ok(count)
+    }
+}
+
+/// 一条存量凭证在"整租户清扫"里的三种去向。
+///
+/// 为什么不能只判"踢 / 不踢"：改造前 `NotMine` 与 `Unproven` 是同一条 `continue`
+/// ——一次数据库抖动让每条旧会话都算成 `tenant_id = 0`，于是"确实不是这个租户的"
+/// 与"根本没证明是谁的"在返回值、日志和界面上逐字节同形（AGENTS 69(a) 族）。
+/// 把第三档做成一个**值**，才可能对它计数、留痕，也才有判据可钉。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kick {
+    /// 归属已证明且等于本租户 ⇒ 吊销
+    Revoke,
+    /// 归属已证明属于他租户，或用户行确实不存在（孤儿按平台会话 = 现状）⇒ 不动
+    NotMine,
+    /// 归属**无法证明**（回查失败）⇒ 不动，但必须计数并 WARN
+    Unproven,
+}
+
+/// 单条存量凭证的踢线判定（纯函数：三档各有自己的用例，也各有自己的盘上变异）。
+///
+/// `item_tid` 是凭证自己携带的 `tenant_id`（online 的 `tenant_id` / RT 的 `tid`），
+/// `0` = 旧结构无该字段，归属只能由 `lookup` 回查证明。
+///
+/// 一条**承重**的不变式：`item_tid != 0` 时判定完全不看 `lookup`——否则一次数据库抖动
+/// 会把 v2.13+ 的新会话一起拖成 `Unproven`，那是把故障放大成"整轮吊销全都不做"。
+/// 这条由 [`LegacyOwnerLookup::owner_of`] 单点保证，本函数只补"等不等于本租户"这一维。
+fn kick_decision(lookup: &LegacyOwnerLookup, item_tid: i64, user_id: i64, tenant_id: i64) -> Kick {
+    match lookup.owner_of(item_tid, &user_id) {
+        OwnerVerdict::Known(tid) if tid == tenant_id => Kick::Revoke,
+        OwnerVerdict::Known(_) | OwnerVerdict::Orphan => Kick::NotMine,
+        OwnerVerdict::Unknown => Kick::Unproven,
     }
 }
 
@@ -3201,6 +3266,90 @@ mod tests {
         assert!(
             body("revoke_tenant_sessions").contains("revoke_tenant_pats_conn(self.db()"),
             "正控失败：`revoke_tenant_sessions` 的幂等重试调用点不见了（抽取器或代码形状变了）"
+        );
+    }
+
+    /// 三档去向各自独立：`NotMine`（**数据事实**）与 `Unproven`（**存储故障**）必须是两个值。
+    ///
+    /// 立项形状（b152）：改造前这两档共用同一条 `continue`——`unwrap_or_default()` 把一次
+    /// 数据库抖动变成"每条旧会话都算成 `tenant_id = 0`"，于是整租户踢线一条都不踢，
+    /// 而返回值、日志、界面三处都读不出"没踢"和"不该踢"的区别（AGENTS 69(a) 族）。
+    ///
+    /// 承重的是**方向**：回查失败只拖得住"自己不携带 tid 的旧凭证"，绝不能把 v2.13+ 的
+    /// 新会话一起判成不可证明——那会把一次抖动放大成"整轮吊销全都不做"。
+    #[test]
+    fn kick_decision_keeps_unprovable_and_absent_apart() {
+        let mut owned = HashMap::new();
+        owned.insert(7i64, 3i64);
+        owned.insert(8i64, 9i64);
+        let resolved = LegacyOwnerLookup::Resolved(owned);
+        let empty = LegacyOwnerLookup::Resolved(HashMap::new());
+        let failed = LegacyOwnerLookup::<i64>::Failed("no such table: sys_user".to_string());
+
+        // 回查成功：命中本租户 / 命中他租户 / 用户行确实不存在（孤儿按平台会话 = 现状）
+        assert_eq!(kick_decision(&resolved, 0, 7, 3), Kick::Revoke);
+        assert_eq!(kick_decision(&resolved, 0, 8, 3), Kick::NotMine);
+        assert_eq!(kick_decision(&empty, 0, 7, 3), Kick::NotMine);
+
+        // 回查失败：旧凭证一律 Unproven —— 不得折成 0 再当作"NotMine"悄悄跳过
+        assert_eq!(
+            kick_decision(&failed, 0, 7, 3),
+            Kick::Unproven,
+            "读不出来不得被读成「不属于本租户」"
+        );
+        assert_eq!(kick_decision(&failed, 0, 8, 3), Kick::Unproven);
+
+        // 方向相反的一对：自带归属的凭证由**自己**证明，回查失败拖不动它们
+        assert_eq!(kick_decision(&failed, 3, 7, 3), Kick::Revoke);
+        assert_eq!(kick_decision(&failed, 9, 7, 3), Kick::NotMine);
+
+        // 没有旧凭证需要回查时，出现一条 `tid = 0` 的行按孤儿处理（不凭空判失败）
+        assert_eq!(
+            kick_decision(&LegacyOwnerLookup::<i64>::NotNeeded, 0, 7, 3),
+            Kick::NotMine
+        );
+    }
+
+    /// 踢线的归属回查必须走**仓储单一事实源**，且**不得**过滤软删。
+    ///
+    /// 两件事都是"换个写法就静默失效"的形状，所以钉函数体而不是钉全文件：
+    /// · 手搓一次 `SysUser::find()` 会让 `session_owner` 的三条锚点腿**结构上看不见**这一处
+    ///   （本仓实测静默三批）；
+    /// · 误用带 `del_flag = '0'` 的那一份（`find_tenant_ids_by_user_ids`，在线列表口径）
+    ///   会让**软删用户**的旧会话永久踢不掉——吊销的语义恰恰相反，软删行的存量凭证更该失效。
+    ///   这一条由 `integration_tests::tenant_kick_owner_lookup` 的行为用例同时兜住。
+    #[test]
+    fn revocation_owner_lookup_uses_the_repository_single_source() {
+        let cfg = crate::common::prod_scan::Scan {
+            comments: crate::common::prod_scan::Comments::Drop,
+            ..Default::default()
+        };
+        let file = crate::common::prod_scan::prod_file("src/service/sys_tenant_service.rs", &cfg);
+        let body =
+            crate::common::prod_scan::fn_body(&file.text(), "async fn revoke_tenant_sessions")
+                .expect("形状锁的输入坏了：找不到 revoke_tenant_sessions（改名必须同步改这里）");
+        assert!(
+            body.len() > 800,
+            "函数体只有 {} 字节 ⇒ 抽取器失效，下面的断言都不成立",
+            body.len()
+        );
+        for needle in [
+            ".tenant_ids_by_user_ids(&legacy_user_ids)",
+            "LegacyOwnerLookup::from_outcome(",
+            "kick_decision(",
+        ] {
+            assert!(
+                body.contains(needle),
+                "踢线的归属回查缺少 `{needle}`（单一事实源 / 结局类型 / 三档去向接线）"
+            );
+        }
+        assert!(
+            !body.contains("find_tenant_ids_by_user_ids("),
+            "踢线不得改用过滤软删的那一份归属查询（软删用户的存量凭证同样必须失效）"
+        );
+        assert!(
+            !body.contains("unwrap_or_default()"),
+            "归属回查的失败不得再被折成空值（读不出来 ≠ 没有这件事）"
         );
     }
 

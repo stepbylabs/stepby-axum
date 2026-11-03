@@ -608,7 +608,7 @@ async fn test_flow_pat_boundary() {
 /// 链路 11：管理视图 data_scope 的仓储层可见范围过滤（W-5 / 方案 §7.6「部门树 + 本人」）
 ///
 /// 覆盖 `FlowDocScope` 三个分支在真实 SQL 上的行为（`All` / `Depts` / `Applicant`），
-/// 并验证空部门集合短路（不生成 `IN ()`）与超管全量不受影响。
+/// 并验证空部门集合只返回空结果、超管全量不受影响。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_flow_doc_scope_filtering() {
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};

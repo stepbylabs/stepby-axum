@@ -58,8 +58,9 @@ pub fn flow_nodes() -> Vec<NodeSpec> {
 
 /// 审批链提供者（**推进**路径用：引擎按 `task.biz_type` 取注册项后回调本函数）
 ///
-/// 链取自 `flow_nodes()`（常量链，非数据驱动）；`dept_id = None` 表示由引擎回退
-/// 读取申请人当前部门快照（`sys_user.dept_id`），用于 `DeptLeader` 策略定位。
+/// 链取自 `flow_nodes()`（常量链，非数据驱动）；`dept_id = None` / `tenant_id = None`
+/// 表示由引擎回退读取申请人当前部门/租户快照（`sys_user.dept_id` / `.tenant_id`），
+/// 分别用于 `DeptLeader` 与 `Role` 策略定位。
 fn flow_chain(
     _db: &DatabaseConnection,
     _biz_id: i64,
@@ -70,6 +71,7 @@ fn flow_chain(
         Ok(RoundChain {
             nodes: flow_nodes(),
             dept_id: None,
+            tenant_id: None,
         })
     })
 }
@@ -277,9 +279,11 @@ impl {{ table.className }}Service {
             .first()
             .cloned()
             .ok_or_else(|| ServiceError::internal(&crate::tr!("error.gen.flow_nodes_empty")))?;
-        // 引擎规则（自审剔除 + admin 回退）单点复用，不复制到生成代码
+        // 引擎规则（自审剔除 + admin 回退）单点复用，不复制到生成代码。
+        // `tenant_id` = 申请人租户（上面已校验单据租户与之一致）：`Role` 策略必须按它收窄，
+        // 否则 `role_key` 会命中其他租户的同名角色（`sys_role` 唯一键是租户内的）。
         let assignees: Vec<i64> =
-            resolve_node_assignees(&self.db, &first, applicant_id, dept_id).await?;
+            resolve_node_assignees(&self.db, &first, applicant_id, dept_id, Some(tenant_id)).await?;
 
         let now = crate::common::datetime::now_naive();
         let due_at = Some(now + chrono::Duration::hours(config.flow.timeout_hours));

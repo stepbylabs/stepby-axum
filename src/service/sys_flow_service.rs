@@ -78,6 +78,16 @@ pub mod biz_type {
         /// 申请人部门快照（`DeptLeader` 策略定位用）。
         /// `None` = 由引擎回退读取申请人当前部门（见 `approve_or_reject`）。
         pub dept_id: Option<i64>,
+        /// 申请人**租户**快照（`Role` 策略定位用）。
+        /// `None` = 由引擎回退读取申请人当前租户（与 `dept_id` 同一条回退查询）。
+        ///
+        /// 为什么必须是上下文而不是让解析器自己去猜：`sys_role.role_key` 的唯一索引是
+        /// `uk_sys_role_tenant_key (tenant_id, role_key)` —— 同名角色在**每个租户**都合法，
+        /// 不带租户取角色会命中另一个租户的角色，把**他租用户**变成本单据的审批人
+        /// （待办出现在别人租户的成员名下）。单据/任务/流水归属提交人租户（Phase 2 定案），
+        /// 所以审批人作用域就是提交人租户；平台图（`tenant_id=0`）被租户引用时同理
+        /// —— 解析的是**引用方租户**自己的同名角色。
+        pub tenant_id: Option<i64>,
     }
 
     /// 审批链提供者：引擎**不感知任何单据表**，链由业务适配层给出。
@@ -127,6 +137,7 @@ pub mod biz_type {
             Ok(RoundChain {
                 nodes: demo_nodes(&doc.flow_mode),
                 dept_id: doc.dept_id,
+                tenant_id: Some(doc.tenant_id),
             })
         })
     }
@@ -190,6 +201,7 @@ pub mod biz_type {
             Ok(RoundChain {
                 nodes,
                 dept_id: doc.dept_id,
+                tenant_id: Some(doc.tenant_id),
             })
         })
     }
@@ -740,6 +752,7 @@ async fn resolve_policy(
     conn: &impl ConnectionTrait,
     policy: &ApproverPolicy,
     applicant_dept_id: Option<i64>,
+    applicant_tenant_id: Option<i64>,
 ) -> Result<Vec<i64>, ServiceError> {
     match policy {
         ApproverPolicy::User { user_id } => Ok(vec![*user_id]),
@@ -759,8 +772,21 @@ async fn resolve_policy(
             }
         }
         ApproverPolicy::Role { role_key } => {
+            // 租户作用域（b152）：`sys_role.role_key` 的唯一性是**租户内**的
+            // （`uk_sys_role_tenant_key`），不带租户取会命中他租的同名角色，把别租用户
+            // 变成本单据的审批人。取不到租户 = 证明不了作用域 ⇒ 显式报错，不得回退成"不限"。
+            let tid = applicant_tenant_id.ok_or_else(|| {
+                ServiceError::bad_request(&crate::tr!("error.flow.tenant_missing"))
+            })?;
+            // 角色可用性判定与 `SysRoleRepository::find_by_user_id`（data_scope / 菜单 /
+            // 字段权限各面的单一事实源）**同口径**：未删除 + 未停用。此前只判用户侧
+            // status/del_flag，角色被停用后其成员仍会被解析成审批人——同一事实在两条链上
+            // 有两个严格度必然漂（AGENTS ㉘）。
             let role = sys_role::Entity::find()
                 .filter(sys_role::Column::RoleKey.eq(role_key))
+                .filter(sys_role::Column::TenantId.eq(tid))
+                .filter(sys_role::Column::DelFlag.eq("0"))
+                .filter(sys_role::Column::Status.eq("0"))
                 .one(conn)
                 .await?
                 .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.flow.role_not_found")))?;
@@ -808,13 +834,25 @@ async fn resolve_policy(
 ///
 /// `pub` 供业务适配层（代码生成器的 `flow` 模板）复用：自审剔除与 admin 回退是**引擎规则**，
 /// 复制到生成代码会随引擎演进而漂移。
+///
+/// `applicant_tenant_id` = **单据归属租户**（= 提交人租户，Phase 2 定案）：`Role` 策略按
+/// `role_key` 取角色时必须用它收窄，否则同名角色会命中他租（见 `resolve_policy`）。
+/// 传 `None` 且节点含 `Role` 策略 ⇒ 显式 400，不回退成"不限租户"。
 pub async fn resolve_node_assignees(
     conn: &impl ConnectionTrait,
     spec: &NodeSpec,
     applicant_id: i64,
     applicant_dept_id: Option<i64>,
+    applicant_tenant_id: Option<i64>,
 ) -> Result<Vec<i64>, ServiceError> {
-    let pairs = resolve_node_assignee_pairs(conn, spec, applicant_id, applicant_dept_id).await?;
+    let pairs = resolve_node_assignee_pairs(
+        conn,
+        spec,
+        applicant_id,
+        applicant_dept_id,
+        applicant_tenant_id,
+    )
+    .await?;
     Ok(pairs.into_iter().map(|(uid, _)| uid).collect())
 }
 
@@ -827,6 +865,7 @@ pub async fn resolve_node_assignee_pairs(
     spec: &NodeSpec,
     applicant_id: i64,
     applicant_dept_id: Option<i64>,
+    applicant_tenant_id: Option<i64>,
 ) -> Result<Vec<(i64, i64)>, ServiceError> {
     let mut pairs: Vec<(i64, i64)> = Vec::new();
     for (idx, p) in spec.policies.iter().enumerate() {
@@ -836,7 +875,7 @@ pub async fn resolve_node_assignee_pairs(
             .copied()
             .filter(|w| *w > 0)
             .unwrap_or(1);
-        for uid in resolve_policy(conn, p, applicant_dept_id).await? {
+        for uid in resolve_policy(conn, p, applicant_dept_id, applicant_tenant_id).await? {
             pairs.push((uid, weight));
         }
     }
@@ -926,8 +965,14 @@ impl SysFlowService {
             .first()
             .cloned()
             .ok_or_else(|| ServiceError::bad_request(&crate::tr!("error.flow.mode_invalid")))?;
-        let assignee_pairs =
-            resolve_node_assignee_pairs(&self.db, &first, applicant_id, dept_id).await?;
+        let assignee_pairs = resolve_node_assignee_pairs(
+            &self.db,
+            &first,
+            applicant_id,
+            dept_id,
+            Some(applicant_tid),
+        )
+        .await?;
         let weights: Vec<i64> = assignee_pairs.iter().map(|(_, w)| *w).collect();
         let assignees: Vec<i64> = assignee_pairs.iter().map(|(u, _)| *u).collect();
 
@@ -1076,8 +1121,14 @@ impl SysFlowService {
             .first()
             .cloned()
             .ok_or_else(|| ServiceError::bad_request(&crate::tr!("error.flow.graph_no_approve")))?;
-        let assignee_pairs =
-            resolve_node_assignee_pairs(&self.db, &first, applicant_id, dept_id).await?;
+        let assignee_pairs = resolve_node_assignee_pairs(
+            &self.db,
+            &first,
+            applicant_id,
+            dept_id,
+            Some(applicant_tid),
+        )
+        .await?;
         let weights: Vec<i64> = assignee_pairs.iter().map(|(_, w)| *w).collect();
         let assignees: Vec<i64> = assignee_pairs.iter().map(|(u, _)| *u).collect();
 
@@ -1413,24 +1464,34 @@ impl SysFlowService {
             })?;
             // 部门快照：适配层给出优先（demo = 单据 `dept_id`）；缺失时回退申请人当前部门
             let chain = (reg.chain)(&self.db, task.biz_id).await?;
-            let dept_id = match chain.dept_id {
-                Some(d) => Some(d),
-                None => sys_user::Entity::find_by_id(task.applicant_id)
-                    .one(&self.db)
-                    .await
-                    .map_err(db_to_svc)?
-                    .and_then(|u| u.dept_id),
+            // 部门 + 租户快照：适配层给出优先（demo / 图单据 = 单据列）；任一缺失时
+            // **一次**回退读取申请人当前值——两条回退各查同一行就是第二份实现（AGENTS ㉘）。
+            let (dept_id, tenant_id) = match (chain.dept_id, chain.tenant_id) {
+                (Some(d), Some(t)) => (Some(d), Some(t)),
+                _ => {
+                    let applicant = sys_user::Entity::find_by_id(task.applicant_id)
+                        .one(&self.db)
+                        .await
+                        .map_err(db_to_svc)?;
+                    (
+                        chain.dept_id.or(applicant.as_ref().and_then(|u| u.dept_id)),
+                        chain
+                            .tenant_id
+                            .or_else(|| applicant.as_ref().map(|u| u.tenant_id)),
+                    )
+                }
             };
             let specs = chain.nodes;
             let next = specs.iter().find(|s| s.node_seq > task.node_seq);
             match next {
                 Some(next_spec) => {
-                    // 推进下一节点（按提交人部门解析，快照；G-02 M2：weighted 行带权重/门槛）
+                    // 推进下一节点（按提交人部门/租户解析，快照；G-02 M2：weighted 行带权重/门槛）
                     let assignee_pairs = resolve_node_assignee_pairs(
                         &self.db,
                         next_spec,
                         task.applicant_id,
                         dept_id,
+                        tenant_id,
                     )
                     .await?;
                     let weights: Vec<i64> = assignee_pairs.iter().map(|(_, w)| *w).collect();
@@ -2119,8 +2180,14 @@ impl SysFlowService {
             .first()
             .cloned()
             .ok_or_else(|| ServiceError::bad_request(&crate::tr!("error.flow.mode_invalid")))?;
-        let assignee_pairs =
-            resolve_node_assignee_pairs(&self.db, &first, doc.applicant_id, doc.dept_id).await?;
+        let assignee_pairs = resolve_node_assignee_pairs(
+            &self.db,
+            &first,
+            doc.applicant_id,
+            doc.dept_id,
+            Some(doc.tenant_id),
+        )
+        .await?;
         let weights: Vec<i64> = assignee_pairs.iter().map(|(_, w)| *w).collect();
         let assignees: Vec<i64> = assignee_pairs.iter().map(|(u, _)| *u).collect();
         let now = crate::common::datetime::now_naive();
@@ -2406,20 +2473,23 @@ impl SysFlowService {
         ))
     }
 
-    /// 查询操作者的全部角色（用于 data_scope 解析）
+    /// 查询操作者**生效中**的角色（用于 data_scope 解析）。
+    ///
+    /// 单一事实源 = [`crate::repository::sys_role::SysRoleRepository::find_by_user_id`]
+    /// （`sys_dept` / `sys_role` /
+    /// `sys_user` 各服务的 data_scope 解析全部走它）。此前本函数手写「`sys_user_role`
+    /// 取 role_id → `sys_role` 批查」两跳，与仓储同形但**少了 `del_flag='0'` 与
+    /// `status='0'` 两道过滤**，于是：
+    /// - 软删角色（回收站里的历史角色）只要 `data_scope='1'`，仍会让单据管理视图对
+    ///   操作者放开**全部**可见范围——授权已被撤销，可见范围却没跟着收窄；
+    /// - 停用角色同理（P0-43 定的就是"角色禁用后其权限不再生效"）。
+    ///
+    /// 两者都是往**更宽**的方向漂，属权限面缺陷而非显示差异。
     async fn operator_roles(&self, operator_id: i64) -> Result<Vec<sys_role::Model>, ServiceError> {
-        let links = sys_user_role::Entity::find()
-            .filter(sys_user_role::Column::UserId.eq(operator_id))
-            .all(&self.db)
-            .await?;
-        if links.is_empty() {
-            return Ok(Vec::new());
-        }
-        let role_ids: Vec<i64> = links.into_iter().map(|l| l.role_id).collect();
-        Ok(sys_role::Entity::find()
-            .filter(sys_role::Column::RoleId.is_in(role_ids))
-            .all(&self.db)
-            .await?)
+        crate::repository::sys_role::SysRoleRepository::new(self.db.clone())
+            .find_by_user_id(operator_id)
+            .await
+            .map_err(db_to_svc)
     }
 
     // ---------- 离岗自动转办（W-4 / 方案 §7.6） ----------
@@ -3101,6 +3171,191 @@ pub(super) fn tx_to_svc(e: TransactionError<ServiceError>) -> ServiceError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ==================== b152 B1：两把接线形状锁 ====================
+    //
+    // 立的案都在**同一条链**上：`sys_role` 的可用性判定此前在本服务里有**两份实现**，
+    // 而两份的严格度不同（AGENTS ㉘）。
+    // - `operator_roles`（data_scope 解析）手写「`sys_user_role` → `sys_role`」两跳，
+    //   不滤 `del_flag`/`status` ⇒ 软删或停用的 `data_scope='1'` 角色仍把单据管理视图
+    //   放开成**全部可见**（授权已回收，可见范围没跟着收窄）；
+    // - `resolve_policy`（审批人解析）按 `role_key` 取角色**不带租户**，而
+    //   `sys_role.role_key` 的唯一索引是 `uk_sys_role_tenant_key (tenant_id, role_key)`
+    //   ⇒ 同名角色命中**他租**那一行，把他租用户解析成本单据的审批人（跨租户投递待办）。
+    // 两处都按根收进单一事实源/单一谓词；下面的锁判的是"接线还在不在"，行为面由
+    // `integration_tests/flow_approver_tenant.rs` 在真库上判。
+
+    /// 掩码后的本文件代码视图（注释与字符串里的字面量不参与判定，AGENTS ㉓）。
+    fn self_source_pair() -> (String, String) {
+        let text = crate::common::prod_scan::prod_file(
+            "src/service/sys_flow_service.rs",
+            &crate::common::prod_scan::Scan::default(),
+        )
+        .text();
+        let code = crate::common::prod_scan::masked_body_source(&text);
+        assert_eq!(
+            code.len(),
+            text.len(),
+            "掩码必须逐字节等长，否则 fn_body 的偏移会切错位置"
+        );
+        (text, code)
+    }
+
+    /// 某列的过滤条件是否**与字面量 `"0"` 比较**——形状读掩码、字面量读原文。
+    ///
+    /// 为什么要两侧：掩码会把 `Column::DelFlag.eq("0")` 折成 `Column::DelFlag.eq("  ")`，
+    /// 只在掩码上找 `"0"` 的结构是**永远打不中**（第一版就是这么写的，红在判据自己身上）；
+    /// 而只在原文上找，注释里写一句同样的字面量也算数。掩码逐字节等长 ⇒ 同一个偏移
+    /// 在两份视图里指向同一位置，于是"代码里有这个调用"（掩码）与"它比的是 0"（原文）
+    /// 可以对同一个站点同时成立。
+    fn filter_equals_zero(masked_body: &str, raw_body: &str, column: &str) -> bool {
+        let needle = format!("Column::{column}.eq(");
+        match masked_body.find(&needle) {
+            // 取不到调用点 = 这道过滤根本不存在；原文在同一偏移必须是 `.eq("0")`
+            Some(off) => raw_body[off..].starts_with(&format!("{needle}\"0\")")),
+            None => false,
+        }
+    }
+
+    /// 纯判据：按 `role_key` 取审批角色的查询必须同时带**租户 + 未删 + 未停用**三道过滤。
+    ///
+    /// 取不到任何一道都算不合格：缺租户 = 本批缺陷；形状改名（`Column::TenantId` 换成
+    /// 别名）= 判据看不见，不得把"看不见"读成"合规"（AGENTS ⑧）。
+    fn role_lookup_is_scoped(masked_body: &str, raw_body: &str) -> bool {
+        masked_body.contains("Column::RoleKey.eq(")
+            && masked_body.contains("Column::TenantId.eq(")
+            && filter_equals_zero(masked_body, raw_body, "DelFlag")
+            && filter_equals_zero(masked_body, raw_body, "Status")
+    }
+
+    /// 合成夹具走**同一把尺**：给一段源码文本，返回它对"租户+未删+未停用"是否合格。
+    fn synth_scoped(src: &str) -> bool {
+        let masked = crate::common::prod_scan::masked_body_source(src);
+        role_lookup_is_scoped(&masked, src)
+    }
+
+    /// 纯判据：取"某个用户的角色"只能经仓储的单一入口，不得再手写两跳。
+    fn role_source_is_single_entry(body: &str) -> bool {
+        body.contains(".find_by_user_id(") && !body.contains("sys_user_role::Entity::find(")
+    }
+
+    #[test]
+    fn approver_role_lookup_is_scoped_to_the_doc_tenant() {
+        let (raw, code) = self_source_pair();
+        let masked_body = crate::common::prod_scan::fn_body(&code, "async fn resolve_policy")
+            .expect("resolve_policy 函数体必须取到（改名要先改判据）");
+        let raw_body = crate::common::prod_scan::fn_body(&raw, "async fn resolve_policy")
+            .expect("同一函数在原文视图里也必须取到（两侧偏移必须同源）");
+        assert_eq!(
+            masked_body.len(),
+            raw_body.len(),
+            "两侧函数体必须同区间，否则偏移对不上"
+        );
+        assert!(
+            role_lookup_is_scoped(&masked_body, &raw_body),
+            "审批角色解析必须按 租户+未删+未停用 三重收窄，实际函数体:\n{raw_body}"
+        );
+
+        // 合成双向 ①：改造前的真实形状（只按 role_key 取）必须判否
+        let before = r#"
+            let role = sys_role::Entity::find()
+                .filter(sys_role::Column::RoleKey.eq(role_key))
+                .one(conn)
+                .await?;
+        "#;
+        assert!(
+            !synth_scoped(before),
+            "缺陷形状（无租户过滤）必须被本判据判否"
+        );
+
+        // 合成双向 ②：只补租户、不判角色可用性 —— 同样不合格（半个修复）
+        let half = r#"
+            let role = sys_role::Entity::find()
+                .filter(sys_role::Column::RoleKey.eq(role_key))
+                .filter(sys_role::Column::TenantId.eq(tid))
+                .one(conn)
+                .await?;
+        "#;
+        assert!(!synth_scoped(half), "缺 del_flag/status 的半截修复必须判否");
+
+        // 合成双向 ③：合规形状必须放行（否则判据退化成"永远红"）；
+        // 这一条同时是"字面量读原文"的活体正控——只在掩码上找 "0" 的写法会让它恒假。
+        let good = r#"
+            let role = sys_role::Entity::find()
+                .filter(sys_role::Column::RoleKey.eq(role_key))
+                .filter(sys_role::Column::TenantId.eq(tid))
+                .filter(sys_role::Column::DelFlag.eq("0"))
+                .filter(sys_role::Column::Status.eq("0"))
+                .one(conn)
+                .await?;
+        "#;
+        assert!(synth_scoped(good), "合规夹具必须放行");
+
+        // 反证 ④：把租户过滤**只写进注释**的函数体不得算合格（刀口只能落在代码上）
+        let comment_only = r#"
+            // .filter(sys_role::Column::TenantId.eq(tid))
+            let role = sys_role::Entity::find()
+                .filter(sys_role::Column::RoleKey.eq(role_key))
+                .one(conn)
+                .await?;
+        "#;
+        assert!(
+            !synth_scoped(comment_only),
+            "注释里提一句租户过滤不得算已接线"
+        );
+
+        // 反证 ⑤：字面量被写进注释（代码里比的是别的值）必须判否——
+        // 少了这一条，`filter_equals_zero` 就退化成"原文里出现过就行"。
+        let fake_literal = r#"
+            // Column::DelFlag.eq("0")
+            let role = sys_role::Entity::find()
+                .filter(sys_role::Column::RoleKey.eq(role_key))
+                .filter(sys_role::Column::TenantId.eq(tid))
+                .filter(sys_role::Column::DelFlag.eq("1"))
+                .filter(sys_role::Column::Status.eq("0"))
+                .one(conn)
+                .await?;
+        "#;
+        assert!(
+            !synth_scoped(fake_literal),
+            "注释里的 \"0\" 不得替代码里的过滤背书"
+        );
+    }
+
+    #[test]
+    fn operator_roles_delegates_to_the_single_role_source() {
+        let (_raw, code) = self_source_pair();
+        let body = crate::common::prod_scan::fn_body(&code, "async fn operator_roles")
+            .expect("operator_roles 函数体必须取到");
+        assert!(
+            role_source_is_single_entry(&body),
+            "操作者角色必须走 SysRoleRepository::find_by_user_id（单一事实源），实际:\n{body}"
+        );
+
+        // 合成双向：改造前的手写两跳必须判否
+        let before = r#"
+            let links = sys_user_role::Entity::find()
+                .filter(sys_user_role::Column::UserId.eq(operator_id))
+                .all(&self.db)
+                .await?;
+            Ok(sys_role::Entity::find()
+                .filter(sys_role::Column::RoleId.is_in(role_ids))
+                .all(&self.db)
+                .await?)
+        "#;
+        assert!(
+            !role_source_is_single_entry(before),
+            "手写两跳（无租户/无 del_flag 过滤的那一副样子）必须被本判据判否"
+        );
+        // 正向对照：只调仓储 = 合格；且"既调仓储又自己查关联表"也不得算合格
+        let good = "SysRoleRepository::new(self.db.clone()).find_by_user_id(operator_id).await";
+        assert!(role_source_is_single_entry(good), "合规夹具必须放行");
+        let mixed = format!("{good}\nlet again = sys_user_role::Entity::find();");
+        assert!(
+            !role_source_is_single_entry(&mixed),
+            "第二份实现哪怕只残留一处读取，也必须判否"
+        );
+    }
 
     /// W-7：升级提醒判定纯函数的全部分支（时间快进不可行，故抽纯函数单测）
     #[test]

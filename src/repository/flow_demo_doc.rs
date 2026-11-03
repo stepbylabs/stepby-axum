@@ -77,7 +77,8 @@ impl FlowDemoDocRepository {
         match doc_scope {
             FlowDocScope::All => {}
             FlowDocScope::Depts(ids) => {
-                // 空部门集合表示"不可见任何单据"：直接短路，避免生成 `IN ()` 非法 SQL
+                // 空部门集合表示"不可见任何单据"。sea-query 1.0.2 把 `IN (空)` 折成永假 `1 = 2`，
+                // 两支同果（都不取行）；这里显式短路是为了不发出一条注定为假的查询——分页计数也会跑。
                 if ids.is_empty() {
                     return Ok((vec![], 0));
                 }
