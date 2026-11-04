@@ -348,6 +348,11 @@ pub async fn metrics(
     // 只有分档计数能让人判断这是缓存效果打折、还是提醒整轮停发。
     s.push_str(&crate::common::store_outcome::render_prometheus());
 
+    // b154：裸 SQL 单元格类型阶梯的结局计数（hit / null / unreadable + 去重列数）。
+    // "报表有些列是空的"本来是唯一能被看见的症状，而"这格真的是 NULL"与"驱动解不出这个列型"
+    // 在那个症状里逐字节同形；分档计数 + 去重面宽度才能区分"一次坏查询扫了上万格"与"一批列都坏"。
+    s.push_str(&crate::common::raw_cell::render_prometheus());
+
     Ok(s)
 }
 

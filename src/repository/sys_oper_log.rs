@@ -605,8 +605,10 @@ impl SysOperLogRepository {
         let mut counts: HashMap<String, (i64, i64)> = HashMap::with_capacity(rows.len());
         for row in rows {
             let d: String = row.try_get("", "d")?;
-            let success: i64 = row.try_get("", "success").unwrap_or(0);
-            let fail: i64 = row.try_get("", "fail").unwrap_or(0);
+            // 计数读不出来时走通道的缺省档（0 + WARN + 计数）而不是裸折：这一族喂的是操作趋势图，
+            // 折成 0 与"那天真的没有操作"在图上逐像素同形，而日志里原本零条线索。
+            let success = crate::common::raw_cell::cell_i64(&row, "success");
+            let fail = crate::common::raw_cell::cell_i64(&row, "fail");
             counts.insert(d, (success, fail));
         }
 

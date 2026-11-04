@@ -955,8 +955,14 @@ impl SysBackupService {
             ))
             .await?
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.backup.tenant_not_found")))?;
-        let tenant_code: String = tenant_row.try_get("", "tenant_code").unwrap_or_default();
-        let tenant_name: String = tenant_row.try_get("", "tenant_name").unwrap_or_default();
+        // 租户身份读不出来 ⇒ **整次导出失败**。这两个值会写进归档件，而归档是恢复动作的
+        // 唯一输入：折成空串等于产出一份"租户编码为空"的档案，事后不可自愈（b154）。
+        // 与 `sys_audit_change_service::resolve_operator` 的分工只看一件事——缺省值会不会
+        // 成为不可逆动作的输入；会 ⇒ 上抛，不会 ⇒ 缺省 + 留痕。
+        let tenant_code = crate::common::raw_cell::required_str(&tenant_row, "tenant_code")
+            .map_err(|e| ServiceError::internal(&format!("租户编码读取失败: {e}")))?;
+        let tenant_name = crate::common::raw_cell::required_str(&tenant_row, "tenant_name")
+            .map_err(|e| ServiceError::internal(&format!("租户名称读取失败: {e}")))?;
 
         // 2. 逐表导出（表 / 列缺失则跳过并登记，兼容历史库）
         let mut tables = serde_json::Map::new();

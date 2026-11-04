@@ -324,11 +324,16 @@ impl SysLogininforRepository {
         let stmt = Statement::from_sql_and_values(backend, sql, values);
         let rows = self.base.db().query_all_raw(stmt).await?;
 
-        let mut map: HashMap<String, (i64, i64)> = HashMap::new();
+        let mut map: HashMap<String, (i64, i64)> = HashMap::with_capacity(rows.len());
         for row in rows {
-            let d: String = row.try_get("", "d").unwrap_or_default();
-            let success: i64 = row.try_get("", "success").unwrap_or(0);
-            let fail: i64 = row.try_get("", "fail").unwrap_or(0);
+            // 日期键与兄弟实现 `sys_oper_log::daily_counts` 同口径：**上抛**。折成空串会把这一天的
+            // 计数挂在一个永不匹配的键上 ⇒ 接口照常 200、图上少一天、日志零线索（两处写法不同就有
+            // 两个严格度，前言 ㉘）。
+            let d = crate::common::raw_cell::required_str(&row, "d")
+                .map_err(|e| DbErr::Exec(RuntimeErr::Internal(e)))?;
+            // 两个计数喂的是趋势图 ⇒ 走通道缺省档（0 + WARN + 计数），不得裸折
+            let success = crate::common::raw_cell::cell_i64(&row, "success");
+            let fail = crate::common::raw_cell::cell_i64(&row, "fail");
             map.insert(d, (success, fail));
         }
 

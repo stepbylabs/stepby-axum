@@ -328,10 +328,11 @@ pub(crate) async fn ensure_user_country_code_column(db: &DatabaseConnection) -> 
                     "PRAGMA table_info(sys_user)",
                 ))
                 .await?;
+            // 走 `cell_text` 而不是裸折：列名读不出来时这里仍按"该列不存在"走（随后 ADD COLUMN
+            // 若真撞已存在列会响亮失败），但通道会留一条 WARN + 计数，"探测坏了"与"列真的没有"
+            // 在日志里分得开（`common::raw_cell` 的缺省档）。
             rows.iter().any(|row| {
-                row.try_get::<String>("", "name")
-                    .map(|n| n.eq_ignore_ascii_case("country_code"))
-                    .unwrap_or(false)
+                crate::common::raw_cell::cell_text(row, "name").eq_ignore_ascii_case("country_code")
             })
         }
         DatabaseBackend::Postgres => {
@@ -445,9 +446,7 @@ pub(crate) async fn ensure_task_operator_id_column(db: &DatabaseConnection) -> a
                 ))
                 .await?;
             rows.iter().any(|row| {
-                row.try_get::<String>("", "name")
-                    .map(|n| n.eq_ignore_ascii_case("operator_id"))
-                    .unwrap_or(false)
+                crate::common::raw_cell::cell_text(row, "name").eq_ignore_ascii_case("operator_id")
             })
         }
         DatabaseBackend::Postgres => {
@@ -541,9 +540,7 @@ pub(crate) async fn ensure_oper_log_diff_column(db: &DatabaseConnection) -> anyh
                 ))
                 .await?;
             rows.iter().any(|row| {
-                row.try_get::<String>("", "name")
-                    .map(|n| n.eq_ignore_ascii_case("oper_diff"))
-                    .unwrap_or(false)
+                crate::common::raw_cell::cell_text(row, "name").eq_ignore_ascii_case("oper_diff")
             })
         }
         DatabaseBackend::Postgres => {

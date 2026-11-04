@@ -38,9 +38,20 @@ async fn run_migrator_if_fresh_db(db: &DatabaseConnection) -> anyhow::Result<()>
         .query_one_raw(Statement::from_string(backend, sql.to_string()))
         .await
         .map_err(|e| anyhow::anyhow!("探测 seaql_migrations 失败: {}", e))?;
-    let n = row
-        .and_then(|r| r.try_get::<i64>("", "n").ok())
-        .unwrap_or(0);
+    // 这个计数决定"跑不跑 Migrator::up"，读不出来时**两个方向都不能默认**：
+    // 折成 0 ⇒ 对存量库跑全量迁移（`ALTER TABLE ADD COLUMN` 无守卫的那几条会二次生效），
+    // 折成"非 0" ⇒ 全新库永不建表。两侧都不可逆 ⇒ 一律中止启动，让运维看见这一条。
+    let n = match row {
+        Some(r) => crate::common::raw_cell::required_i64(&r, "n").map_err(|e| {
+            anyhow::anyhow!("seaql_migrations 计数无法判定库新旧，跳过迁移判定: {e}")
+        })?,
+        None => {
+            return Err(anyhow::anyhow!(
+                "探测 seaql_migrations 返回空结果集（COUNT(*) 恒有一行）⇒ 无法判定库新旧，\
+                 不得据此决定 Migrator::up 跑或不跑"
+            ));
+        }
+    };
     if n > 0 {
         tracing::info!("检测到存量库（seaql_migrations 存在），跳过 Migrator::up（启动不跑迁移）");
         return Ok(());

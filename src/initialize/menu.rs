@@ -119,8 +119,24 @@ pub(crate) async fn ensure_menu_structure_optimize(db: &DatabaseConnection) -> a
         ))
         .await
     {
-        Ok(row) => row.and_then(|r| r.try_get_by_index::<i64>(0).ok()),
-        Err(_) => None,
+        Ok(row) => row.and_then(
+            |r| match crate::common::raw_cell::required_i64(&r, "menu_id") {
+                Ok(id) => Some(id),
+                // 行在而列读不出来 ⇒ 按"不存在"走一次幂等插入（Sqlite/MySQL 是 IGNORE；PG 撞主键
+                // 会由下面的 `?` 响亮失败）。留痕不可省：否则"目录被历史行占着"与"目录缺失"同形。
+                Err(e) => {
+                    tracing::warn!(
+                        "菜单 3950 存在性探测的 menu_id 解码失败，本轮按不存在处理: {e}"
+                    );
+                    None
+                }
+            },
+        ),
+        // 查询本身失败同样按"不存在"处理，但必须留痕——这条分支此前把故障洗成了"目录缺失"
+        Err(e) => {
+            tracing::warn!("菜单 3950 存在性探测查询失败，本轮按不存在处理: {e}");
+            None
+        }
     };
     if exists.is_none() {
         let prefix = match backend {
@@ -507,14 +523,17 @@ pub(crate) async fn ensure_upload_config_menu(db: &DatabaseConnection) -> anyhow
         // 若被非目标菜单占位（如历史 e2e 孤儿残留），OR IGNORE 会静默失效
         // 且无任何日志（实测缺陷：孤儿 test-menu-* 占位导致 OSS 菜单从未落库，
         // uploadConfig 页面入口丢失）。此处显性化冲突，交由人工/测试侧清理重建。
+        // 三种结局要分得开：列值真是 NULL / 列读不出来 / 读到了别的组件名。
+        // 用 Result<Option<String>, String> 承载，下面的 WARN 把它原样打出来。
         let existing = occupied
             .first()
-            .and_then(|r| r.try_get::<String>("", "component").ok());
-        if existing.as_deref() == Some("system/uploadConfig/index") {
+            .map(|r| crate::common::raw_cell::required_str(r, "component"))
+            .transpose();
+        if matches!(&existing, Ok(Some(c)) if c == "system/uploadConfig/index") {
             return Ok(());
         }
         tracing::warn!(
-            "menu_id=4103 已被其他菜单占用（component={:?}）——OSS 存储配置菜单补建跳过；\
+            "menu_id=4103 未被本菜单占用或 component 读不出来（读得={:?}）——OSS 存储配置菜单补建跳过；\
              请清理占位菜单后重启，或将 G-11 菜单迁移至其他 menu_id",
             existing
         );
@@ -778,7 +797,19 @@ pub(crate) async fn ensure_flow_report_menus(db: &DatabaseConnection) -> anyhow:
             ))
             .await?;
         if let Some(row) = occupied.first() {
-            let existing = row.try_get::<String>("", "perms").ok();
+            // perms 读不出来时**不得**走"占位垃圾行 ⇒ 整行 UPDATE 覆盖"那一支：
+            // 把一次解码故障签成"这行是垃圾"会改掉真实菜单的授权键（perms 是权限判定的输入），
+            // 而启动期没有第二次机会归因。留痕并跳过本条 = 本轮不修正，管理员可手工处理。
+            let existing = match crate::common::raw_cell::required_str(row, "perms") {
+                Ok(perms) => Some(perms),
+                Err(e) => {
+                    tracing::warn!(
+                        "菜单 {} 的 perms 解码失败，本轮跳过自动修正（不覆盖读不出来的行）: {e}",
+                        m.menu_id
+                    );
+                    continue;
+                }
+            };
             if existing.as_deref() == Some(m.perms) {
                 continue;
             }

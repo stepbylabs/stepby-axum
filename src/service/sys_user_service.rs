@@ -1028,10 +1028,18 @@ impl SysUserService {
             .query_all_raw(Statement::from_string(backend, sql))
             .await
         {
-            Ok(rows) => rows
-                .iter()
-                .filter_map(|r| r.try_get::<i64>("", "user_id").ok())
-                .collect(),
+            // 逐行走 `common::raw_cell` 的解码通道：解不出来的那一行会少标记一个用户
+            // （界面上显示"未绑定"，是**少报**方向、不越权），但必须留下可归因的痕迹——
+            // 此前 `.ok()` + `filter_map` 让"第三方绑定整片消失"读起来像"这些人本来就没绑"。
+            Ok(rows) => {
+                let mut bound = std::collections::HashSet::with_capacity(rows.len());
+                for r in &rows {
+                    if let Some(id) = crate::common::raw_cell::cell_json(r, "user_id").as_i64() {
+                        bound.insert(id);
+                    }
+                }
+                bound
+            }
             Err(e) => {
                 tracing::warn!("查询第三方绑定集合失败（标记降级为未绑定）: {}", e);
                 std::collections::HashSet::new()

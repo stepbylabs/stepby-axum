@@ -367,15 +367,17 @@ impl GenTableRepository {
         .await?;
 
         // 精确总数：COUNT 查询（已排除已导入表，P0-9 修复：不再用当前页内存过滤行数充当 total）
-        let total: i64 = db
+        let total_row = db
             .query_one_raw(Statement::from_sql_and_values(
                 backend,
                 &count_sql,
                 count_values,
             ))
-            .await?
-            .and_then(|row| row.try_get("", "count").ok())
-            .unwrap_or(0);
+            .await?;
+        // 计数读不出来 ⇒ 上抛，**不折成 0**：`total = 0` 配上非空的 `rows` 是一个自相矛盾的
+        // 响应，代码生成页的分页器据此把"库里明明有的表"整片判成不存在，而界面上零提示。
+        let total = crate::common::raw_cell::aggregate_count(total_row, "count")
+            .map_err(|e| DbErr::Exec(RuntimeErr::Internal(e)))?;
 
         Ok((rows, std::cmp::max(total, 0) as u64))
     }

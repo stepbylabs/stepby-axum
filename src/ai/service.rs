@@ -2,7 +2,7 @@
 
 use anyhow::{Context as _, Result};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::ai::provider::{AiProvider, OpenAiCompatibleProvider};
 use crate::ai::sql_guard;
@@ -93,15 +93,17 @@ impl AiService {
                 }
                 backend => unreachable!("unknown backend: {backend:?}"),
             };
-            let cols = rows
-                .iter()
-                .map(|r| {
-                    Ok((
-                        r.try_get::<String>("", "name").unwrap_or_default(),
-                        r.try_get::<String>("", "type").unwrap_or_default(),
-                    ))
-                })
-                .collect::<Result<Vec<_>, sea_orm::DbErr>>()?;
+            // 列名与列型是喂给模型的 schema 文本本身：读失败折成空串会得到
+            // `- orders(,)` 这种**看着合法**的残缺 schema，模型据此生成的 SQL 只会莫名其妙失败，
+            // 而运维从界面看不出"schema 探测坏了"。这里函数已在 Result 链上，一律上抛。
+            let mut cols = Vec::with_capacity(rows.len());
+            for r in &rows {
+                let name = crate::common::raw_cell::required_str(r, "name")
+                    .map_err(|e| anyhow::anyhow!("表 `{table}` 的 information_schema 列名：{e}"))?;
+                let col_type = crate::common::raw_cell::required_str(r, "type")
+                    .map_err(|e| anyhow::anyhow!("表 `{table}` 的 information_schema 列型：{e}"))?;
+                cols.push((name, col_type));
+            }
             if !cols.is_empty() {
                 out.push(TableSchema {
                     name: table.clone(),
@@ -177,96 +179,36 @@ impl AiService {
     }
 
     /// 受控执行守卫通过的 SQL，返回 (列名, 行数组)。
-    /// 走 sea-orm 池透出的 sqlx 连接池（三库 Row::columns 均可用）。
+    ///
+    /// 三库共用 sea-orm 的 `query_all_raw` 一条通路，单元格一律经
+    /// [`crate::common::raw_cell::cell_json`] 解码。此前这里为三方言各写一遍 sqlx 裸通路，
+    /// 且 `try_get(i).unwrap_or(Value::Null)` 把"解不出来"折成 `null`——盘上实测 SQLite 的
+    /// TEXT / INTEGER 列**根本解不出** `serde_json::Value`（sqlx 分别报 `expected value` 与
+    /// `mismatched types`），于是 AI 问数的结果表格整片空白，而界面与日志都说不出为什么
+    /// （AGENTS ㉘：同一句纪律写几遍就有几个严格度；b149：故障不得折成默认值）。
     async fn execute_rows(&self, sql: &str) -> Result<(Vec<String>, Vec<Value>)> {
-        use sqlx::{Column, Row};
-        // SAFETY §5.52（sqlx 0.9 SqlSafeStr 审计）：sql 为 LLM 生成且已过 sql_guard
-        // 四重守卫（只读 SELECT/表白名单/逐表租户谓词/LIMIT 收敛）——该守卫正是本模块的
-        // 安全边界，AssertSqlSafe 为官方人工审计豁免通道。
         let backend = self.db.get_database_backend();
-        let sql_owned = sql.to_string();
         // 执行预算：`[ai].timeout_secs` 同时约束 LLM 请求与受控 SQL 执行。守卫挡得住
         // 越权与超大 LIMIT，但挡不住"合法 SELECT 的笛卡尔/聚合慢查询"——没有这一层，
         // PG/MySQL 只会受 60s 的语句超时约束，SQLite 更是完全无界。超时后 future 被
-        // 丢弃，sqlx 会关闭该连接（PG/MySQL 服务端随之取消），请求侧不再等待。
+        // 丢弃，驱动会关闭该连接（PG/MySQL 服务端随之取消），请求侧不再等待。
         let budget = std::time::Duration::from_secs(self.config.timeout_secs.max(1));
-        macro_rules! fetch_rows {
-            ($pool:expr) => {{
-                let fut = sqlx::query(sqlx::AssertSqlSafe(sql_owned.clone())).fetch_all($pool);
-                tokio::time::timeout(budget, fut)
-                    .await
-                    .map_err(|_| {
-                        anyhow::anyhow!("查询超时（已等待 {} 秒）", budget.as_secs())
-                    })??
-            }};
-        }
-        let (columns, rows): (Vec<String>, Vec<Vec<Value>>) = match backend {
-            DbBackend::Sqlite => {
-                let pool = self.db.get_sqlite_connection_pool();
-                let rows = fetch_rows!(pool);
-                let columns: Vec<String> = rows
-                    .first()
-                    .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
-                    .unwrap_or_default();
-                let mut data = Vec::with_capacity(rows.len());
-                for r in &rows {
-                    let mut row = Vec::with_capacity(columns.len());
-                    for i in 0..columns.len() {
-                        let v: Value = r.try_get(i).unwrap_or(Value::Null);
-                        row.push(v);
-                    }
-                    data.push(row);
-                }
-                (columns, data)
-            }
-            DbBackend::Postgres => {
-                let pool = self.db.get_postgres_connection_pool();
-                let rows = fetch_rows!(pool);
-                let columns: Vec<String> = rows
-                    .first()
-                    .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
-                    .unwrap_or_default();
-                let mut data = Vec::with_capacity(rows.len());
-                for r in &rows {
-                    let mut row = Vec::with_capacity(columns.len());
-                    for i in 0..columns.len() {
-                        let v: Value = r.try_get(i).unwrap_or(Value::Null);
-                        row.push(v);
-                    }
-                    data.push(row);
-                }
-                (columns, data)
-            }
-            DbBackend::MySql => {
-                let pool = self.db.get_mysql_connection_pool();
-                let rows = fetch_rows!(pool);
-                let columns: Vec<String> = rows
-                    .first()
-                    .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
-                    .unwrap_or_default();
-                let mut data = Vec::with_capacity(rows.len());
-                for r in &rows {
-                    let mut row = Vec::with_capacity(columns.len());
-                    for i in 0..columns.len() {
-                        let v: Value = r.try_get(i).unwrap_or(Value::Null);
-                        row.push(v);
-                    }
-                    data.push(row);
-                }
-                (columns, data)
-            }
-            backend => unreachable!("unknown backend: {backend:?}"),
-        };
+        let stmt = Statement::from_string(backend, sql.to_string());
+        let rows = tokio::time::timeout(budget, self.db.query_all_raw(stmt))
+            .await
+            .map_err(|_| anyhow::anyhow!("查询超时（已等待 {} 秒）", budget.as_secs()))??;
+        let columns = rows
+            .first()
+            .map(sea_orm::QueryResult::column_names)
+            .unwrap_or_default();
         let rows_json = rows
-            .into_iter()
+            .iter()
             .map(|row| {
-                json!(
-                    columns
-                        .iter()
-                        .cloned()
-                        .zip(row.into_iter())
-                        .collect::<std::collections::BTreeMap<String, Value>>()
-                )
+                let mut obj = serde_json::Map::with_capacity(columns.len());
+                for name in &columns {
+                    obj.insert(name.clone(), crate::common::raw_cell::cell_json(row, name));
+                }
+                Value::Object(obj)
             })
             .collect();
         Ok((columns, rows_json))
@@ -426,9 +368,10 @@ impl AiService {
                 [tenant_id.into(), user_id.into()],
             ))
             .await?;
-        let total: i64 = total_row
-            .and_then(|r| r.try_get::<i64>("", "c").ok())
-            .unwrap_or(0);
+        // 聚合行读不出来 ⇒ 上抛，不折成 0：`total: 0` 配上非空的 `items` 是一个
+        // 自相矛盾的响应，而分页器会据此把后面的页全部判成"没有数据"。
+        let total = crate::common::raw_cell::aggregate_count(total_row, "c")
+            .map_err(|e| anyhow::anyhow!("AI 历史总数读取失败: {e}"))?;
         let rows = self
             .db
             .query_all_raw(crate::common::sql_dialect::stmt(
@@ -443,22 +386,7 @@ impl AiService {
                 ],
             ))
             .await?;
-        let items = rows
-            .iter()
-            .map(|r| {
-                serde_json::json!({
-                    "id": r.try_get::<i64>("", "id").unwrap_or(0),
-                    "question": r.try_get::<String>("", "question").unwrap_or_default(),
-                    "sql": r.try_get::<String>("", "sql_text").unwrap_or_default(),
-                    "tables": r.try_get::<String>("", "tables_used").unwrap_or_default(),
-                    "rowsCount": r.try_get::<i64>("", "rows_count").unwrap_or(0),
-                    "durationMs": r.try_get::<i64>("", "duration_ms").unwrap_or(0),
-                    "success": r.try_get::<String>("", "success").unwrap_or_default() == "1",
-                    "errorMsg": r.try_get::<Option<String>>("", "error_msg").unwrap_or_default(),
-                    "createTime": r.try_get::<String>("", "create_time").unwrap_or_default(),
-                })
-            })
-            .collect();
+        let items = rows.iter().map(|r| history_item(r, false)).collect();
         Ok((items, total))
     }
 
@@ -490,9 +418,8 @@ impl AiService {
                 binds.clone(),
             ))
             .await?;
-        let total: i64 = total_row
-            .and_then(|r| r.try_get::<i64>("", "c").ok())
-            .unwrap_or(0);
+        let total = crate::common::raw_cell::aggregate_count(total_row, "c")
+            .map_err(|e| anyhow::anyhow!("AI 历史总数读取失败: {e}"))?;
         let rows = self
             .db
             .query_all_raw(crate::common::sql_dialect::stmt(
@@ -510,26 +437,7 @@ impl AiService {
                 },
             ))
             .await?;
-        let items = rows
-            .iter()
-            .map(|r| {
-                serde_json::json!({
-                    "id": r.try_get::<i64>("", "id").unwrap_or(0),
-                    // 列名是 `tenant_id` / `user_id`（见上面的 SELECT）；按 camelCase 去取会恒得 0，
-                    // 而 `unwrap_or(0)` 把"取不到列"洗成合法值 ⇒ 前端两列对每行都显示 0（b97 实测）。
-                    "tenantId": r.try_get::<i64>("", "tenant_id").unwrap_or(0),
-                    "userId": r.try_get::<i64>("", "user_id").unwrap_or(0),
-                    "question": r.try_get::<String>("", "question").unwrap_or_default(),
-                    "sql": r.try_get::<String>("", "sql_text").unwrap_or_default(),
-                    "tables": r.try_get::<String>("", "tables_used").unwrap_or_default(),
-                    "rowsCount": r.try_get::<i64>("", "rows_count").unwrap_or(0),
-                    "durationMs": r.try_get::<i64>("", "duration_ms").unwrap_or(0),
-                    "success": r.try_get::<String>("", "success").unwrap_or_default() == "1",
-                    "errorMsg": r.try_get::<Option<String>>("", "error_msg").unwrap_or_default(),
-                    "createTime": r.try_get::<String>("", "create_time").unwrap_or_default(),
-                })
-            })
-            .collect();
+        let items = rows.iter().map(|r| history_item(r, true)).collect();
         Ok((items, total))
     }
 
@@ -566,6 +474,83 @@ impl AiService {
             ))
             .await?;
         Ok(res.rows_affected() > 0)
+    }
+}
+
+/// 历史行 → 前端 JSON：本人视图与管理视图**共用一份实现**（AGENTS ㉘——同一句纪律写两遍，
+/// 就有两个严格度，两批之后它们已经各自漂过）。
+///
+/// 每一格走 [`crate::common::raw_cell::cell_json`]。此前这里两处各写一遍
+/// `try_get::<i64>("", "id").unwrap_or(0)` / `.unwrap_or_default()`：一次列解码失败被折成
+/// `0` 或空串，于是"这行没有租户"与"这行的租户列读不出来"在界面上逐字节同形。b97 立的那条案
+/// （按 camelCase 取列 ⇒ 恒 0）用的尺是**列名**，而这一族真正的洞是 `unwrap_or` —— 列名取对
+/// 了，照样把故障洗成合法值。
+///
+/// `with_owner` 是两视图唯一的差异：`tenant_id` / `user_id` 只出现在管理视图的 SELECT 里，
+/// 本人视图去取它们会落到"读不出来"那一档（凭空多两条留痕与计数），所以由调用方决定取不取。
+fn history_item(row: &sea_orm::QueryResult, with_owner: bool) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    if with_owner {
+        obj.insert(
+            "tenantId".to_string(),
+            crate::common::raw_cell::cell_json(row, "tenant_id"),
+        );
+        obj.insert(
+            "userId".to_string(),
+            crate::common::raw_cell::cell_json(row, "user_id"),
+        );
+    }
+    obj.insert(
+        "id".to_string(),
+        crate::common::raw_cell::cell_json(row, "id"),
+    );
+    obj.insert(
+        "question".to_string(),
+        crate::common::raw_cell::cell_json(row, "question"),
+    );
+    obj.insert(
+        "sql".to_string(),
+        crate::common::raw_cell::cell_json(row, "sql_text"),
+    );
+    obj.insert(
+        "tables".to_string(),
+        crate::common::raw_cell::cell_json(row, "tables_used"),
+    );
+    obj.insert(
+        "rowsCount".to_string(),
+        crate::common::raw_cell::cell_json(row, "rows_count"),
+    );
+    obj.insert(
+        "durationMs".to_string(),
+        crate::common::raw_cell::cell_json(row, "duration_ms"),
+    );
+    obj.insert(
+        "success".to_string(),
+        serde_json::Value::Bool(truthy(&crate::common::raw_cell::cell_json(row, "success"))),
+    );
+    obj.insert(
+        "errorMsg".to_string(),
+        crate::common::raw_cell::cell_json(row, "error_msg"),
+    );
+    obj.insert(
+        "createTime".to_string(),
+        crate::common::raw_cell::cell_json(row, "create_time"),
+    );
+    serde_json::Value::Object(obj)
+}
+
+/// `success` 列的形态归一：本仓写入侧存文本 `'1'` / `'0'`，但 SQLite 的动态类型下
+/// 外部工具（以及三方言各自的原生 BOOL 列）可以给出 `1` / `true`。
+///
+/// 原实现只认 `try_get::<String>(...) == "1"`，因此在 PG/MySQL 把该列建成布尔或整数时
+/// **恒为 false**（解码失败 ⇒ 折成空串），界面上每条成功问答都显示"失败"。读不出来时
+/// `cell_json` 已经留痕 + 计数，这里只负责给出该字段的安全缺省值。
+fn truthy(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => s == "1" || s.eq_ignore_ascii_case("true"),
+        serde_json::Value::Number(n) => n.as_i64() == Some(1),
+        serde_json::Value::Bool(b) => *b,
+        _ => false,
     }
 }
 
@@ -641,5 +626,114 @@ mod tests {
         assert_eq!(items[0]["question"], "q");
         assert_eq!(items[0]["rowsCount"], 3);
         assert_eq!(items[0]["success"], true);
+    }
+
+    /// 结果表格的**逐型读数定性**（b154 立案处的常驻判据，取代当初的一次性取证探针）：
+    /// 文本 / 整数 / 浮点 / JSON 文本 / NULL 五格必须各得其形，且 NULL **不得**被算成故障。
+    ///
+    /// 立案事实（盘上实测，非推断）：改造前走 `sqlx::Row::try_get::<serde_json::Value>(i)`
+    /// 再 `unwrap_or(Value::Null)`，SQLite 的 TEXT 列报 `expected value`、INTEGER 列报
+    /// `mismatched types; … not compatible with SQL type INTEGER` ⇒ AI 问数的结果表格
+    /// **整片空白**，而界面与日志没有任何一处能说出为什么。这条用例现在钉的是反向承诺：
+    /// 只要阶梯被改回"解不出即 `null`"或列型顺序被挪动，它就红。
+    #[tokio::test]
+    async fn execute_rows_decodes_every_sqlite_cell_shape() {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连");
+        db.execute_unprepared(
+            "CREATE TABLE b154_cells (b154_text TEXT, b154_int INTEGER, b154_real REAL, \
+             b154_json TEXT, b154_null TEXT)",
+        )
+        .await
+        .expect("建表");
+        db.execute_unprepared("INSERT INTO b154_cells VALUES ('hello', 7, 1.5, '{\"k\":1}', NULL)")
+            .await
+            .expect("插入夹具");
+
+        let svc = AiService::new(db, AiConfig::default());
+        let (columns, rows) = svc
+            .execute_rows(
+                "SELECT b154_text, b154_int, b154_real, b154_json, b154_null FROM b154_cells",
+            )
+            .await
+            .expect("受控执行");
+        assert_eq!(
+            columns,
+            vec![
+                "b154_text".to_string(),
+                "b154_int".to_string(),
+                "b154_real".to_string(),
+                "b154_json".to_string(),
+                "b154_null".to_string()
+            ],
+            "列名必须按 SELECT 顺序给出——前端表头的列序由它决定"
+        );
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row["b154_text"], "hello", "文本列不得再被折成 null");
+        assert_eq!(
+            row["b154_int"], 7,
+            "整数列必须是数字而不是字符串：前端按数值右对齐与排序"
+        );
+        assert_eq!(row["b154_real"], 1.5, "浮点列不得被整数探针抢先吃掉");
+        assert_eq!(
+            row["b154_json"], "{\"k\":1}",
+            "SQLite 里 JSON 存在 TEXT 列上，声明型就是文本 ⇒ 原样渲染，不得假装解析"
+        );
+        assert!(row["b154_null"].is_null(), "NULL 仍是 null");
+        assert!(
+            !crate::common::raw_cell::column_registered("b154_null"),
+            "真 NULL 不得进故障留痕表：否则合法空值会把故障面刷宽"
+        );
+    }
+
+    /// 阶梯顺序的**反面**用例：文本优先于整数，才能保住 SQLite 动态类型下"存着 `'123'` 的
+    /// 列"这个事实（它是文本，不是数字）；而这条只能靠一张故意把整数存进 TEXT 列的表来证。
+    #[tokio::test]
+    async fn execute_rows_keeps_a_numeric_text_as_text() {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连");
+        db.execute_unprepared("CREATE TABLE b154_numeric_text (b154_num_text TEXT)")
+            .await
+            .expect("建表");
+        db.execute_unprepared("INSERT INTO b154_numeric_text VALUES ('123')")
+            .await
+            .expect("插入夹具");
+
+        let svc = AiService::new(db, AiConfig::default());
+        let (_, rows) = svc
+            .execute_rows("SELECT b154_num_text FROM b154_numeric_text")
+            .await
+            .expect("受控执行");
+        assert_eq!(
+            rows[0]["b154_num_text"], "123",
+            "文本优先于整数：把 `'123'` 渲染成数字 123 会悄悄改掉这一列的类型语义"
+        );
+    }
+
+    /// `success` 三形归一：文本 `'1'`（本仓写入侧）、整数 `1`（SQLite 动态类型 / 外部工具）、
+    /// 布尔 `true`（三方言原生 BOOL 列）都得读成成功——原实现只认第一种，其余在
+    /// `try_get::<String>` 解码失败后被折成空串 ⇒ 每条成功问答在管理界面显示"失败"。
+    #[test]
+    fn truthy_accepts_every_storage_shape_of_the_success_flag() {
+        for v in [
+            serde_json::json!("1"),
+            serde_json::json!(1),
+            serde_json::json!(true),
+            serde_json::json!("TRUE"),
+        ] {
+            assert!(truthy(&v), "{v} 必须读成成功");
+        }
+        for v in [
+            serde_json::json!("0"),
+            serde_json::json!(0),
+            serde_json::json!(false),
+            serde_json::json!(""),
+            serde_json::Value::Null,
+        ] {
+            assert!(!truthy(&v), "{v} 必须读成失败");
+        }
     }
 }

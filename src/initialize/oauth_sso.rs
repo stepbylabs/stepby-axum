@@ -73,9 +73,9 @@ pub(crate) async fn sso_has_column(
     };
     if backend == DatabaseBackend::Sqlite {
         Ok(rows.iter().any(|row| {
-            row.try_get::<String>("", "name")
-                .map(|n| n.eq_ignore_ascii_case(column))
-                .unwrap_or(false)
+            // 走通道而非裸折：列名读不出来时按"该列不存在"走（后续 ADD COLUMN 若撞已存在列会响亮
+            // 失败），但通道留下 WARN + 计数，故障与"真的没有这一列"在日志里分得开。
+            crate::common::raw_cell::cell_text(row, "name").eq_ignore_ascii_case(column)
         }))
     } else {
         Ok(!rows.is_empty())
@@ -312,11 +312,15 @@ pub(crate) async fn sso_startup_self_check(db: &DatabaseConnection, settings: &S
             .await
         {
             Ok(Some(row)) => {
-                let count = row.try_get::<i64>("", "c").unwrap_or(0);
-                if count > 0 {
-                    tracing::warn!(
+                // 折成 0 会让"撞名检查"在解码失败时静默通过（这条检查存在的意义就是发现问题）
+                match crate::common::raw_cell::required_i64(&row, "c") {
+                    Ok(count) if count > 0 => tracing::warn!(
                         "SSO 启动自检：存在与平台 JWT 命名空间撞名的 client_id='{reserved}'，请尽快整改（v4 §1.3）"
-                    );
+                    ),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(
+                        "SSO 启动自检：client_id='{reserved}' 的撞名计数读不出来，本轮未能确认命名空间冲突: {e}"
+                    ),
                 }
             }
             Ok(None) => {}
@@ -449,8 +453,17 @@ pub(crate) async fn ensure_sso_rs256_keys(
         .query_all_raw(Statement::from_string(backend, select_sql))
         .await?;
     for row in rows {
-        let pk = row.try_get::<i64>("", "pk").unwrap_or(0);
-        let cid = row.try_get::<String>("", "cid").unwrap_or_default();
+        // pk 是下面 UPDATE 的 WHERE 键：折成 0 会把私钥写到 `sso_client_id = 0` 那行（若存在）
+        // 或一行都不写——而 keygen 已经跑完，日志还会打"已生成"。这一列必须严格读，读不出来就跳过
+        // 本客户端：`rsa_private_key IS NULL` 仍是筛选条件，下次启动自愈。
+        let Ok(pk) = crate::common::raw_cell::required_i64(&row, "pk") else {
+            tracing::error!(
+                "v5-D2 RSA 密钥回填跳过：sso_client_id 读不出来，不得按 0 更新（会写错行或写空）"
+            );
+            continue;
+        };
+        // cid 只是日志归属，不参与写侧 ⇒ 走缺省档（空串 + WARN + 计数）
+        let cid = crate::common::raw_cell::cell_text(&row, "cid");
         // v5-D2 修正：keygen 在专用大栈线程执行（tokio 栈上 stack overflow 硬崩，
         // 与 sso_service::generate_rsa_private_pem 同款防护）
         let pem = match tokio::task::spawn_blocking(|| {
@@ -695,8 +708,23 @@ pub(crate) async fn ensure_sso_rate_limit_tiers(db: &DatabaseConnection) -> anyh
             .query_one_raw(Statement::from_string(backend, count_sql))
             .await?
         {
-            Some(row) => row.try_get::<i64>("", "c").unwrap_or(0) > 0,
-            None => false,
+            Some(row) => match crate::common::raw_cell::required_i64(&row, "c") {
+                Ok(count) => count > 0,
+                // 折成"不存在"会紧接着走 plain INSERT ⇒ 撞 route_pattern 唯一键 ⇒ `.await?`
+                // 把整个启动打断，报的还是 SQL 错而不是"计数读不出来"。跳过本档 = 本轮不播种，
+                // 下一轮自愈（这一族是"只补缺失"，不是不可逆迁移）。
+                Err(e) => {
+                    tracing::warn!(
+                        "SSO 限流分档 {pattern} 的存在性计数读不出来，本轮跳过该档: {e}"
+                    );
+                    continue;
+                }
+            },
+            // COUNT(*) 恒有一行；空结果集同样按"判不了"处理，不得当成"不存在"
+            None => {
+                tracing::warn!("SSO 限流分档 {pattern} 的存在性探测返回空结果集，本轮跳过该档");
+                continue;
+            }
         };
         if exists {
             continue;
@@ -718,15 +746,21 @@ pub(crate) async fn ensure_sso_rate_limit_tiers(db: &DatabaseConnection) -> anyh
 }
 
 /// 读取一条 `SELECT COUNT(*) AS c ...` 的结果（跨方言返回 i64）。
+///
+/// 读不出来一律上抛，不折成 0：两个调用点都拿"== 0"决定"这一档/这一行要不要播种"，
+/// 折成 0 会紧接着对已存在的行发 plain `INSERT`（显式主键 ⇒ 撞唯一键，`.await?` 打断启动，
+/// 报的还是 SQL 错而不是"计数读不出来"）。计数判不了就说判不了。
 pub(crate) async fn count_scalar(db: &DatabaseConnection, sql: String) -> anyhow::Result<i64> {
     let backend = db.get_database_backend();
     let row = db
         .query_one_raw(Statement::from_string(backend, sql))
         .await?;
-    match row {
-        Some(r) => Ok(r.try_get::<i64>("", "c").unwrap_or(0)),
-        None => Ok(0),
-    }
+    let Some(row) = row else {
+        return Err(anyhow::anyhow!(
+            "COUNT 查询返回空结果集（COUNT(*) 恒有一行）⇒ 无法判定计数，不得按 0 处理"
+        ));
+    };
+    crate::common::raw_cell::required_i64(&row, "c").map_err(anyhow::Error::msg)
 }
 
 pub(crate) async fn revoke_legacy_sso_at_tokens(store: &Arc<dyn SharedStore>) {

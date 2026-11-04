@@ -501,15 +501,24 @@ pub(crate) async fn ensure_tenant_phase3(db: &DatabaseConnection) -> anyhow::Res
             remap_tables.push(t);
         }
     }
-    let default_pkg: Option<i64> = db
+    // 一次性换源里，"读不出来"与"没有标准版"是两件事：折成 None 会把整族租户的 package_id
+    // 写成 NULL，而幂等判据（映射表非空）从此阻止重试 ⇒ 残缺状态永久留库（AGENTS 铁律「唯一
+    // 不可逆的一次性迁移里，读失败必须中止整轮」）。列真的没有行才允许 None。
+    let default_pkg_row = db
         .query_one_raw(Statement::from_string(
             backend,
             "SELECT package_id FROM sys_tenant_package WHERE package_name = '标准版' AND del_flag = '0' \
              ORDER BY package_id LIMIT 1"
                 .to_string(),
         ))
-        .await?
-        .and_then(|r| r.try_get::<i64>("", "package_id").ok());
+        .await?;
+    let default_pkg: Option<i64> = match default_pkg_row.as_ref() {
+        Some(r) => Some(
+            crate::common::raw_cell::required_i64(r, "package_id")
+                .map_err(|e| anyhow::anyhow!("Phase 3 换源中止：默认套餐 {e}"))?,
+        ),
+        None => None,
+    };
 
     let txn = db.begin().await?;
     let mut migrated = 0usize;
@@ -522,17 +531,30 @@ pub(crate) async fn ensure_tenant_phase3(db: &DatabaseConnection) -> anyhow::Res
                  跳过会让该根部门对应的租户整族缺失且重启不自愈"
             ));
         };
-        let dept_name = root
-            .try_get::<Option<String>>("", "dept_name")
-            .ok()
-            .flatten()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("租户{root_dept_id}"));
-        let status = root
-            .try_get::<Option<String>>("", "status")
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "0".to_string());
+        // 两个字段缺省后的**后果**不同，所以结局也不同（AGENTS「缺省值会不会成为不可逆动作的输入」）：
+        // dept_name 只是显示名，管理员随时可改、不参与任何判定 ⇒ 缺省 + 留痕；
+        // status 决定这个租户算不算已停用 ⇒ 折成 '0' 会把停用租户复活，而换源是一次性且幂等判据
+        // 不让重试 ⇒ 中止整轮。真 NULL 与"读不出来"也分得开（optional_str 的 Ok(None) 与 Err）。
+        let dept_name = match crate::common::raw_cell::optional_str(root, "dept_name") {
+            Ok(Some(name)) if !name.trim().is_empty() => name,
+            Ok(_) => format!("租户{root_dept_id}"),
+            Err(e) => {
+                tracing::warn!(
+                    "Phase 3 换源：旧根部门 {root_dept_id} 的 dept_name 读不出来，按占位名写入（可由管理员修改）: {e}"
+                );
+                format!("租户{root_dept_id}")
+            }
+        };
+        let status = match crate::common::raw_cell::optional_str(root, "status") {
+            Ok(Some(status)) if !status.trim().is_empty() => status,
+            Ok(_) => "0".to_string(),
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "Phase 3 换源中止：旧根部门 {root_dept_id} 的 status {e}；\
+                     按 '0'（正常）写会把已停用租户建成正常租户，而换源完成后幂等判据不再重试"
+                ));
+            }
+        };
         let code = format!("t{root_dept_id}");
         let pkg_id: Value = match default_pkg {
             Some(v) => v.into(),
@@ -560,7 +582,10 @@ pub(crate) async fn ensure_tenant_phase3(db: &DatabaseConnection) -> anyhow::Res
             ],
         ))
         .await?;
-        let new_tid = txn
+        // 回读的 tenant_id 是映射表与后续业务改写的外键 ⇒ 严格读。原实现把"解码失败"折进
+        // `.ok_or_else(|| …回读 tenant_id 为空)`，报错文案指错了方向（行在、值在读不出来），
+        // 而 `new_tid` 一旦算错就是把旧租户数据挂到别人的新主键上。
+        let new_tid_row = txn
             .query_one_raw(Statement::from_sql_and_values(
                 backend,
                 format!(
@@ -569,12 +594,23 @@ pub(crate) async fn ensure_tenant_phase3(db: &DatabaseConnection) -> anyhow::Res
                 ),
                 [code.clone().into()],
             ))
-            .await?
-            .and_then(|r| r.try_get::<i64>("", "tenant_id").ok())
-            .filter(|v| *v > 0)
-            .ok_or_else(|| {
-                anyhow::anyhow!("Phase 3 换源失败：tenant_code={code} 插入后回读 tenant_id 为空")
-            })?;
+            .await?;
+        let new_tid = match new_tid_row.as_ref() {
+            Some(r) => crate::common::raw_cell::required_i64(r, "tenant_id").map_err(|e| {
+                anyhow::anyhow!("Phase 3 换源失败：tenant_code={code} 插入后回读 tenant_id：{e}")
+            })?,
+            None => {
+                return Err(anyhow::anyhow!(
+                    "Phase 3 换源失败：tenant_code={code} 插入后回读不到租户行"
+                ));
+            }
+        };
+        if new_tid <= 0 {
+            return Err(anyhow::anyhow!(
+                "Phase 3 换源失败：tenant_code={code} 回读到非正 tenant_id={new_tid}，\
+                 映射表会写下无效主键"
+            ));
+        }
         // 映射表与业务改写同事务写入（回滚唯一依赖，禁止清理）
         txn.execute_raw(Statement::from_sql_and_values(
             backend,
@@ -983,6 +1019,21 @@ pub(crate) async fn ensure_tenant_role_menu_governance(
             "?".to_string()
         }
     };
+    // `sys_role_menu` 的 (role_id, menu_id) 主键 ⇒ 重复执行必须 0 行而不是撞主键。
+    // 提到函数作用域是单一事实源：本函数有两条写入口（①' 按 perms 回填 role 2、④ 按角色补自助按钮），
+    // 各自内联一份三方言前缀就有两个严格度（前言 ㉘）；而少一份守卫的后果是**多副本共库同时启动**时
+    // 后写的那实例撞主键、`.await?` 把整轮治理打断（形状：A 实例读完 granted 之后 B 插入同一对）。
+    let insert_prefix = match backend {
+        DatabaseBackend::Sqlite => "INSERT OR IGNORE INTO ",
+        DatabaseBackend::Postgres => "INSERT INTO ",
+        DatabaseBackend::MySql => "INSERT IGNORE INTO ",
+        backend => unreachable!("unknown backend: {backend:?}"),
+    };
+    let conflict_suffix = if backend == DatabaseBackend::Postgres {
+        " ON CONFLICT DO NOTHING"
+    } else {
+        ""
+    };
 
     // ---- ① 剔除平台专属菜单（域名管理 / 代码生成 / 缓存监控 / 备份 / …）----
     // 目标角色：平台普通角色（role_id=2，只读白名单曾保底授予）+ 存量租户自建角色
@@ -1040,17 +1091,6 @@ pub(crate) async fn ensure_tenant_role_menu_governance(
             .map(ph)
             .collect::<Vec<_>>()
             .join(", ");
-        let insert_prefix = match backend {
-            DatabaseBackend::Sqlite => "INSERT OR IGNORE INTO ",
-            DatabaseBackend::Postgres => "INSERT INTO ",
-            DatabaseBackend::MySql => "INSERT IGNORE INTO ",
-            backend => unreachable!("unknown backend: {backend:?}"),
-        };
-        let conflict_suffix = if backend == DatabaseBackend::Postgres {
-            " ON CONFLICT DO NOTHING"
-        } else {
-            ""
-        };
         // b89 项 2：语句体改由 governance 的单一事实源产出（DB 侧套 common 授权策略）。
         // 缺它时"能力位一开 ⇒ 备份下载/租户导航/域名写按钮进 common"是结构上必然的，
         // 而 common 是新租户管理员的菜单模板源，等于把平台面复制到每一个新租户。
@@ -1091,12 +1131,35 @@ pub(crate) async fn ensure_tenant_role_menu_governance(
         ))
         .await?;
     let mut perm_menu: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    let mut unreadable_menu_rows = 0usize;
     for row in &menu_rows {
-        let menu_id = row.try_get::<i64>("", "menu_id").ok();
-        let perms = row.try_get::<Option<String>>("", "perms").ok().flatten();
-        if let (Some(menu_id), Some(perms)) = (menu_id, perms) {
-            perm_menu.entry(perms).or_insert(menu_id);
+        // 读不出来的行**不计入** perm_menu ⇒ 本轮少补（下一轮启动或管理员手工授予都能补上）。
+        // 方向与下面的 `SkipUnknownScope` 刻意一致：多补是把越权授权写进 sys_role_menu，
+        // 事后既无法归因也无法回滚；少补只是晚一轮生效。但"少补"必须可见——原实现把两支
+        // `.ok()` 折在一起，一整批菜单读不出来时 `targets` 变空，日志打的还是"自助能力菜单不存在"。
+        let menu_id = crate::common::raw_cell::required_i64(row, "menu_id");
+        let perms = crate::common::raw_cell::optional_str(row, "perms");
+        match (menu_id, perms) {
+            (Ok(menu_id), Ok(Some(perms))) => {
+                perm_menu.entry(perms).or_insert(menu_id);
+            }
+            (Ok(_), Ok(_)) => {} // perms 真的是 NULL：这一行本来没有授权键，不是故障
+            (menu_result, perms_result) => {
+                unreadable_menu_rows += 1;
+                tracing::warn!(
+                    "Phase 3.5h 跳过一条 sys_menu（本轮少补）：menu_id 读得={:?} perms 读得={:?}",
+                    menu_result.err(),
+                    perms_result.err()
+                );
+            }
         }
+    }
+    if unreadable_menu_rows > 0 {
+        tracing::warn!(
+            unreadable = unreadable_menu_rows,
+            scanned = menu_rows.len(),
+            "Phase 3.5h 有菜单行解码失败，本轮授权回填按少补方向进行（不得据此认为能力菜单缺失）"
+        );
     }
     let mut targets: Vec<i64> = self_service_perms
         .iter()
@@ -1213,11 +1276,20 @@ pub(crate) async fn ensure_tenant_role_menu_governance(
         .await?;
     let mut granted: std::collections::HashMap<i64, std::collections::HashSet<i64>> =
         std::collections::HashMap::new();
+    let mut granted_rows_unreadable = 0usize;
     for row in &granted_rows {
-        let role_id = row.try_get::<i64>("", "role_id").ok();
-        let menu_id = row.try_get::<i64>("", "menu_id").ok();
-        if let (Some(role_id), Some(menu_id)) = (role_id, menu_id) {
-            granted.entry(role_id).or_default().insert(menu_id);
+        // 读不出来的既有授权不进 `granted` ⇒ 那一对 (role, menu) 会被再插一次。插入侧已按
+        // (role_id, menu_id) 主键幂等（`insert_prefix` / `conflict_suffix`），落到库里是 0 行，
+        // 所以这里的缺省方向是安全的；但"多少行既有授权读不出来"必须计数——它是
+        // "本轮为什么重复执行了插入"的唯一出口（原来两支 `.ok()` 折在一起，零留痕）。
+        match (
+            crate::common::raw_cell::required_i64(row, "role_id"),
+            crate::common::raw_cell::required_i64(row, "menu_id"),
+        ) {
+            (Ok(role_id), Ok(menu_id)) => {
+                granted.entry(role_id).or_default().insert(menu_id);
+            }
+            _ => granted_rows_unreadable += 1,
         }
     }
 
@@ -1248,7 +1320,7 @@ pub(crate) async fn ensure_tenant_role_menu_governance(
             db.execute_raw(Statement::from_sql_and_values(
                 backend,
                 format!(
-                    "INSERT INTO sys_role_menu (role_id, menu_id) VALUES ({}, {})",
+                    "{insert_prefix}sys_role_menu (role_id, menu_id) VALUES ({}, {}){conflict_suffix}",
                     ph(1),
                     ph(2)
                 ),
@@ -1263,20 +1335,22 @@ pub(crate) async fn ensure_tenant_role_menu_governance(
         || roles_skipped_unknown_scope > 0
         || roles_skipped_missing_tenant > 0
         || roles_unidentifiable > 0
+        || granted_rows_unreadable > 0
     {
-        // 方向取"少补"，但**不得静默**：这五个量是"本轮补齐动作有没有按白名单约束执行"的唯一出口。
-        // 五个量而不是一个总数，是因为它们指向的排查动作各不相同（行不可归属 / 值不可读 /
-        // 租户不在册 / 角色行不可归属），合成一个数就只剩"少补了 N 个"这句无法行动的话。
+        // 方向取"少补"，但**不得静默**：这些量是"本轮补齐动作有没有按白名单约束执行"的唯一出口。
+        // 六个量而不是一个总数，是因为它们指向的排查动作各不相同（行不可归属 / 值不可读 /
+        // 租户不在册 / 角色行不可归属 / 既有授权读不出来），合成一个数就只剩"少补了 N 个"这句无法行动的话。
         tracing::warn!(
             pkg_rows_unattributable,
             pkg_scope_unknown,
             roles_skipped_unknown_scope,
             roles_skipped_missing_tenant,
             roles_unidentifiable,
+            granted_rows_unreadable,
             inserted,
-            "Phase 3.5h 部分租户的套餐范围读不出来 ⇒ 这些角色的自助权限本轮未补齐\
-             （含 sys_tenant 里没有对应行、套餐行无法归属、menu_ids 不可解码三种）；\
-             待套餐行可读后由下一次启动自愈，或由管理员在角色授权页手工授予"
+            "Phase 3.5h 部分租户的套餐范围或既有授权读不出来 ⇒ 这些角色的自助权限本轮未补齐\
+             （含 sys_tenant 里没有对应行、套餐行无法归属、menu_ids 不可解码、既有授权行解码失败四种）；\
+             待相关行可读后由下一次启动自愈，或由管理员在角色授权页手工授予"
         );
     }
     tracing::info!(
@@ -1330,12 +1404,22 @@ pub(crate) async fn ensure_legacy_upload_paths(
         .await?;
 
     let (mut migrated, mut moved, mut skipped) = (0u64, 0u64, 0u64);
+    let mut unreadable = 0usize;
     for row in &rows {
-        let Some(user_id) = row.try_get::<i64>("", "user_id").ok() else {
+        // `tenant_id` 直接拼进**新文件路径**：折成 0 会把头像/附件挪进租户 0 的目录，
+        // 文件系统上的移动不是幂等的，跑一半就永久错位（且跨租户面）。`user_id` 决定归属，
+        // 同理。读不出来一律跳过并计数——WHERE 条件（`avatar LIKE '/uploads/%'`）在跳过之后
+        // 仍然成立，下一次启动会再选中这一行 ⇒ 跳过是"延后"而不是"漏掉"。
+        let (Ok(user_id), Ok(tenant_id)) = (
+            crate::common::raw_cell::required_i64(row, "user_id"),
+            crate::common::raw_cell::required_i64(row, "tenant_id"),
+        ) else {
+            unreadable += 1;
             continue;
         };
-        let tenant_id = row.try_get::<i64>("", "tenant_id").ok().unwrap_or(0);
-        let Some(avatar) = row.try_get::<Option<String>>("", "avatar").ok().flatten() else {
+        // WHERE 已保证非 NULL ⇒ NULL 与"读不出来"里只剩后者，用严格读法
+        let Ok(avatar) = crate::common::raw_cell::required_str(row, "avatar") else {
+            unreadable += 1;
             continue;
         };
         let segs: Vec<&str> = avatar.trim_matches('/').split('/').collect();
@@ -1426,10 +1510,23 @@ pub(crate) async fn ensure_legacy_upload_paths(
         }
     }
 
+    if unreadable > 0 {
+        // 与 `skipped` 分开的理由：skipped 是"这行本来就不该动 / 需要人工处置"，
+        // unreadable 是"我们还没看清这行" ⇒ 动作不同（前者查数据，后者查驱动/列型），
+        // 混在一起就只剩一句无法行动的话。
+        tracing::warn!(
+            unreadable,
+            scanned = rows.len(),
+            "存量上传路径回填：有行的 user_id / tenant_id / avatar 解码失败 ⇒ 这些行本轮未处理，\
+             下次启动仍会重新选中（不得按 tenant 0 搬文件，那会把附件挪进别的租户目录）"
+        );
+    }
+
     tracing::info!(
         migrated,
         moved,
         skipped,
+        unreadable,
         scanned = rows.len(),
         "存量上传路径回填完成（幂等：扁平 uploads/kind/key → prefix/tid/key，缺 tid 段的历史引用已租户化）"
     );
@@ -1475,6 +1572,11 @@ pub(crate) async fn drop_tenant_index(
 }
 
 /// 标量计数（三方言；表不存在时返回 0，供幂等探测用）
+/// 表行数（表不存在 ⇒ 0；**计数读不出来一律上抛**）。
+///
+/// 三个调用点都拿 `== 0` 决定"要不要播种 / 要不要跑 Phase 3 换源"，折成 0 会让**已迁移的库**
+/// 被判定成"还没迁" ⇒ 二次执行换源（映射表已有行时写重复关系），而换源侧的幂等判据本身
+/// 就是这个计数。计数判不了就说判不了，不得替调用方决定一个会让它动笔的数。
 pub(crate) async fn tenant_scalar_count(
     db: &DatabaseConnection,
     table: &str,
@@ -1489,9 +1591,14 @@ pub(crate) async fn tenant_scalar_count(
             format!("SELECT COUNT(*) AS c FROM {table}"),
         ))
         .await?;
-    Ok(row
-        .and_then(|r| r.try_get::<i64>("", "c").ok())
-        .unwrap_or(0))
+    let Some(row) = row else {
+        return Err(anyhow::anyhow!(
+            "表 {table} 的 COUNT(*) 返回空结果集 ⇒ 无法判定行数，不得按 0 处理"
+        ));
+    };
+    crate::common::raw_cell::required_i64(&row, "c").map_err(|e| {
+        anyhow::anyhow!("表 {table} 的行数{e}；该计数决定播种与换源要不要执行 ⇒ 中止本轮启动")
+    })
 }
 
 /// 方言感知的幂等索引创建：三方言统一委托 `migration::ensure_index_ddl`
@@ -1735,8 +1842,10 @@ mod menu_scope_tests {
     ///   判据对它声称的那件事没有任何约束力（比恒红更坏：它看起来在工作）。
     ///
     /// 同一个"取整份文件而不是取生产视图"的缺陷同时供给这两种相反结局（AGENTS ㉔/㊴②
-    /// 在本仓的第五次复发）。另一条同批实测：`SRC.matches("Phase 3 换源中止").count()` 在整份
-    /// 文件上会把**本测试自己的字面量**算成第四处——"3"这条等式只有在生产视图里才是判据。
+    /// 在本仓的第五次复发）。另一条同批实测：那条中止文案的**计数等式**在整份文件上永远多算——
+    /// 判据自己的字面量、以及本模块文档里描述它的那句话，都会被读成"又多了一处必中止读点"。
+    /// 所以这一族等式只在生产视图里成立（具体数字一律由 `tenant_prod_view()` 的实测给，
+    /// 不在注释里抄：72(a)「记下来的数漂的时候不报错」）。
     ///
     /// 为什么两把锁共用这一个 helper 而各自再写一遍：函数体切片（按下一个顶格 `pub(crate)
     /// async fn` 取界）与生产视图是两种严格度，写两遍必然漂（AGENTS ㉘）；这里统一取
@@ -2029,9 +2138,24 @@ mod menu_scope_tests {
         );
         assert_eq!(
             src.matches("Phase 3 换源中止").count(),
-            3,
-            "三处必中止读取各有一条点名文案（dept_id / parent_id / 根部门行），\
-             少一处说明某一处又退回 `continue`；多一处说明判据把自己读了进来"
+            5,
+            "五处必中止读取各有一条点名文案（建图行的 `dept_id` / 建图行的 `parent_id` / \
+             默认套餐行 / 根部门行的 `dept_id` / 根部门行的 `status`），少一处说明某一处又退回 \
+             `continue`；多一处说明判据把自己读了进来（本断言只读生产视图，\
+             见 `tenant_prod_view_cuts_at_the_test_module`）"
+        );
+        // 计数之外还必须有"五条文案互不相同"这一条：否则"某一处退回 `continue`（少一条）"
+        // 可以被"另一处复制了一份文案"（多一条）在总数上完全抵消（㉗：总数相同而成员换了，
+        // 在总数口径下读起来像零漂移）。取每条含文案的那一行去重，必须是同样五个。
+        let distinct: std::collections::BTreeSet<&str> = src
+            .lines()
+            .filter(|line| line.contains("Phase 3 换源中止"))
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            distinct.len(),
+            5,
+            "五条中止文案必须逐条自足且互不相同（各自点名哪一列读不出来），实得 {distinct:?}"
         );
     }
 }

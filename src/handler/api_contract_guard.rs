@@ -1876,6 +1876,26 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
     /// 清单与夹具表的数量由编译期钉住：加一支而不加夹具 ⇒ 构建失败（前言 ⑥/㉘）。
     const _: () = assert!(TRY_GET_FOLDS.len() == 3);
 
+    /// 三支形态各自的**合成折叠**，与 `TRY_GET_FOLDS` **同序**。
+    ///
+    /// 同一份夹具被两处消费：`try_get_fold_lock_catches_synthetic_violations` 逐支验"必须由
+    /// 这一支抓到"，`raw_sql_decoding_must_not_fold_errors` 用它当**扫描器的活体正控**——
+    /// 真实欠账被改完之后就剩 0 处，"刀口还在不在"只能由构造出来的形状作证
+    /// （前言 ⑥：零捕获与"扫了且干净"同形；⑯(c)：拿"必须存在真欠账"当自证 = 每轮必红 = 被放宽）。
+    /// 每条都是**一整条语句**（自带 `;`）：拼接后仍逐条独立配对，不会因语句边界合并而少计。
+    const FOLD_FIXTURES: &[(&str, &str)] = &[
+        (
+            "unwrap_or(",
+            "let id = row.try_get::<i64>(\"\", \"user_id\").unwrap_or(0);\n",
+        ),
+        (
+            "unwrap_or_default()",
+            "let name = row.try_get::<String>(\"\", \"name\").unwrap_or_default();\n",
+        ),
+        (".ok()", "let c = row.try_get::<i64>(\"\", \"c\").ok();\n"),
+    ];
+    const _: () = assert!(FOLD_FIXTURES.len() == 3);
+
     /// 同步腿（[`crate::common::fold_scan::sync_shape_hits`]）：`QueryResult::try_get` 在
     /// sea-orm 2.0.4 **没有** `.await`，要求它的那一把对它结构性打不中。
     fn try_get_folds(text: &str) -> Vec<crate::common::fold_scan::FoldHazard> {
@@ -1914,22 +1934,187 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
     /// 把它塞进 `SCIM_PROMISES` 等于要求它 0 折叠——那是"每轮必红的判据"，结局是被放宽
     /// （前言 ⑯(c)）。这里只判**它确已接线的读数不再退回手写**，方向与承诺面不同、互不顶班。
     ///
-    /// 2 处的来历：Phase 3 换源的 `dept_id`（`required_i64`）与 `parent_id`（`optional_i64`）
-    /// ——`optional_i64` 在本批之前是**零消费者**，而模块文档声称租户侧在用它（注释与事实相反）。
-    const RAW_CELL_WIRING: &[(&str, usize)] = &[("src/initialize/tenant.rs", 2)];
+    /// 数字一律取"当前**代码**调用点数"（注释里的 `[`raw_cell::x`]` 链接不计，见
+    /// [`code_wiring_count`]），于是任何一处读数被退回手写都当场红；b154 之前这张表只有
+    /// `tenant.rs` 一条（2 处的来历：Phase 3 换源的 `dept_id` 与 `parent_id`，而
+    /// `optional_i64` 在本批之前是**零消费者**，模块文档却声称租户侧在用它——注释与事实相反）。
+    /// 本批把 37 处折读点改成走通道，消费者面因此从 3 个文件扩到 18 个：
+    /// 不扩这张表就等于"通道存在、接线没人管"（前言 ⑮：写了没接线=没写）。
+    ///
+    /// 两条本批实测的取数教训（都记在这里，因为它们决定这些数字能不能信）：
+    /// ① **`src/handler/health.rs` 是下面那条"消费者集合必须与引用面逐条相同"的腿第一次
+    ///    真跑时抓出来的**——它只有一处 `raw_cell::`，却是整条通道**可观测性**的唯一出口
+    ///    （`render_prometheus()`：解不开 / 缺省 / 命中三档计数）。删掉那一行，指标族恒不可见，
+    ///    而 17 个读点文件一个都不会红：这正是"通道写了、出口没人管"的形状。
+    /// ② `ai/service.rs` 与 `initialize/tenant.rs` 的**承诺数最初各抄高 1**：我把它们
+    ///    `#[cfg(test)]` 模块里的自证调用点（`column_registered` 的负控、`concat!` 拼的形状锁
+    ///    夹具）也计了进去，而本锁读的是生产码视图 ⇒ 红的是**我的数**，不是产品。按生产码
+    ///    逐行清点后才改准（16 = 101/103/211/376/427/505…546；14 = 481…1598，1925 行在测试段内）。
+    const RAW_CELL_WIRING: &[(&str, usize)] = &[
+        ("src/ai/service.rs", 16),
+        ("src/handler/health.rs", 1),
+        ("src/initialize/mod.rs", 1),
+        ("src/initialize/menu.rs", 3),
+        ("src/initialize/oauth_sso.rs", 6),
+        ("src/initialize/schema.rs", 3),
+        ("src/initialize/tenant.rs", 14),
+        ("src/repository/gen_table.rs", 1),
+        ("src/repository/sys_frontend_error.rs", 1),
+        ("src/repository/sys_logininfor.rs", 3),
+        ("src/repository/sys_notice_read.rs", 1),
+        ("src/repository/sys_oper_log.rs", 2),
+        ("src/service/report_dataset_service.rs", 2),
+        ("src/service/sys_audit_change_service.rs", 2),
+        ("src/service/sys_backup_service.rs", 2),
+        ("src/service/sys_user_service.rs", 1),
+    ];
 
-    /// 全生产码的被折读点**棘轮**（只许降）。
+    /// 消费者表的条数与 SCIM 两份加起来必须覆盖"当前所有引用了通道的生产文件"——
+    /// 新增消费者而不登记，就是给下一批留一个"接线没人判"的空洞（⑬：采集面自证）。
+    const _: () = assert!(RAW_CELL_WIRING.len() == 16);
+
+    /// 只看代码行的 `raw_cell::` 调用点数：`//`/`///`/`//!` 开头的行不参与。
     ///
-    /// 为什么不判"存在即红"：这一族有历史欠账（`src/ai/service.rs` 29 处、
-    /// `initialize/tenant.rs` 14 处、`report_dataset_service.rs` 7 处…共 17 个文件），
-    /// 一次关掉全部是另一批次的工作量；判"存在"的唯一结局是被人放宽（前言 ⑯(c)）。
-    /// 取"新增即红 + 减少必须同批把数刷新"两个方向，于是欠账只可能变小、不可能变大。
+    /// 为什么要剔注释（前言 ⑬ 的同一课）：模块文档与 rustdoc 链接里写 `[`raw_cell::cell_json`]`
+    /// 是**说明**，不是消费点；把它们计入，"删掉两处真调用、留下两句注释"这种退化就扫不出来了。
+    /// 实测口径（`src/ai/service.rs`，四个数各自可对账）：生产码视图里的代码行 **16**、
+    /// 生产码视图含注释 **18**、全文件含注释 **19**（多出的那行在 `#[cfg(test)]` 段里）。
+    /// 已知局限（按实登记）：行尾注释（`code(); // 见 raw_cell::x`）仍会计入——
+    /// 真实树没有这种写法，而把它剔掉需要一份行内注释解析器，那是另一个影响面。
+    fn code_wiring_count(text: &str) -> usize {
+        text.lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .map(|line| line.matches("raw_cell::").count())
+            .sum()
+    }
+
+    /// 消费者集合与登记集合的**双向**对账；有问题时产出**一条**同时点名两个方向的问题。
     ///
-    /// **基线数由本批实测给**（b150 项 34 落锁那一轮）：`sync_shape_hits` 在 `roots=["src"]`
-    /// 的生产码视图（剔 `#[cfg(test)]` 之后、剔注释行）上数出 **82** 处。
-    /// 计数口径是"形态出现次数"，同一行两支（`.ok().unwrap_or(0)`）算两处——口径必须写出来，
-    /// 否则下一批把 82 与 81 的差异当成"少了一处缺陷"去查（前言 ㉘）。
-    const TRY_GET_FOLD_BASELINE: usize = 82;
+    /// 抽成纯函数供真判据与合成用例共用（㉘：同一件事写两遍必然漂）。这条腿在真实树上
+    /// 长期不红，而**摘掉它真树照常绿**——它的牙只能由夹具证（⑥「反脆弱必须配正控」在
+    /// 对账面上的形态），接线由 `consumer_face_reconciliation_is_wired_and_falsifiable` 钉。
+    ///
+    /// 两个方向必须同时给出：只取一支时，"新增消费者未登记"与"登记了但不再消费"会在同一句
+    /// "集合不等"里互相顶掉，报错文案说不出该登记还是该撤条（⑨：报错必须能归因）。
+    fn consumer_face_problems(consumers: &[&str], registered: &[&str]) -> Vec<String> {
+        let consumer_set: std::collections::BTreeSet<&str> = consumers.iter().copied().collect();
+        let registered_set: std::collections::BTreeSet<&str> = registered.iter().copied().collect();
+        // 集合语义 ⇒ 输入里的重复条目不参与差集（否则"表里抄重一行"会被报成一条真缺口）
+        let unregistered: Vec<&str> = consumer_set.difference(&registered_set).copied().collect();
+        let stale: Vec<&str> = registered_set.difference(&consumer_set).copied().collect();
+        if unregistered.is_empty() && stale.is_empty() {
+            return Vec::new();
+        }
+        vec![format!(
+            "通道消费者清单与事实不符：实测消费而**未登记** {unregistered:?} / \
+             登记了而实测**不再消费** {stale:?} ⇒ `SCIM_PROMISES` + `RAW_CELL_WIRING` \
+             必须与生产码的 `raw_cell::` 引用面**逐条同集合**（新增消费者当场登记，\
+             消费者整段撤走当场撤条）"
+        )]
+    }
+
+    /// 一处被认可的折叠欠账：文件、允许处数、以及**为什么这一处允许折**。
+    struct FoldDebt {
+        file: &'static str,
+        count: usize,
+        why: &'static str,
+    }
+
+    /// 欠账对账的**纯实现**：真实树的本体与合成正控共用这一份。
+    ///
+    /// 为什么要抽出来（前言 ⑥）：对账若写在测试体内，"把这段循环删掉"这件事在报告里
+    /// 与"对账通过"逐字节同形；抽成函数后合成用例能逐方向喂进去，删除任何一支都红。
+    ///
+    /// 六个方向，每个只由一件事触发（⑨：报错必须能归因，"总数对不上"不算结论）：
+    /// ① 登记表里同一文件出现两次 ⇒ 只有一条生效，额度被静默放大；
+    /// ② `why` 短于 24 字符或含"同上" ⇒ 理由不自足（前言 ㉘）；
+    /// ③ 实测里出现未登记的文件 ⇒ 新增这一族必须同批带理由登记；
+    /// ④ 实测 > 登记 ⇒ 该文件新增折叠；
+    /// ⑤ 实测 < 登记 ⇒ 欠账已减少，必须**同批**把登记数改小（拿旧额度继续比等于白赚一个
+    ///    更松的尺，前言 ⑩）；
+    /// ⑥ 登记了而实测没有这一文件 ⇒ 撤销通道；`surface` 决定文案是"已清偿，撤销"还是
+    ///    "文件不在采集面（改名/搬走），不得留一条指向不存在的登记"。
+    fn fold_debt_problems(
+        measured: &[(String, usize, String)],
+        debts: &[FoldDebt],
+        surface: &[String],
+    ) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut seen_debt_files: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for debt in debts {
+            if !seen_debt_files.insert(debt.file) {
+                out.push(format!(
+                    "欠账表里 {} 登记了两次 ⇒ 只有一条生效，额度被静默放大",
+                    debt.file
+                ));
+            }
+            let why_chars = debt.why.chars().count();
+            if why_chars < 24 || debt.why.contains("同上") {
+                out.push(format!(
+                    "{} 的欠账理由不自足（{why_chars} 字符）⇒ 登记表必须逐条说清\
+                     \"失败折成默认值之后谁能看见什么、这一批为什么不修\"（前言 ㉘）",
+                    debt.file
+                ));
+            }
+        }
+        for (rel, count, positions) in measured {
+            match debts.iter().find(|debt| debt.file == *rel) {
+                None => out.push(format!(
+                    "{rel} 把 `try_get` 解码失败折成默认值 {count} 处而**未登记**：{positions}\n  \
+                     这一族的失败不是空值：改走 `common::raw_cell::required_*`（缺省值会成为不可逆动作的输入 ⇒ 上抛）\
+                     或 `cell_text` / `cell_i64`（不会 ⇒ 缺省 + 留痕 + 计数），\n  \
+                     确需保留时在 `TRY_GET_FOLD_DEBTS` 带自足理由登记这一处。"
+                )),
+                Some(debt) if count > &debt.count => out.push(format!(
+                    "{rel} 的折叠欠账**新增**：登记 {} 处 / 实测 {count} 处：{positions}",
+                    debt.count
+                )),
+                Some(debt) if count < &debt.count => out.push(format!(
+                    "{rel} 的折叠欠账已减少（登记 {} → 实测 {count}）⇒ 必须**同批**把登记数改小。\
+                     拿旧额度继续比等于白赚一个更松的尺（前言 ⑩）。位置：{positions}",
+                    debt.count
+                )),
+                Some(_) => {}
+            }
+        }
+        for debt in debts {
+            if measured.iter().any(|(rel, _, _)| rel == debt.file) {
+                continue;
+            }
+            let in_surface = surface.iter().any(|rel| rel == debt.file);
+            out.push(format!(
+                "欠账登记的 {} 本轮实测 0 处 ⇒ {}",
+                debt.file,
+                if in_surface {
+                    "该文件仍在采集面而折叠已清零 ⇒ **撤销这条登记**（留着它，下一次真新增会被洗成\"仍在额度内\"）"
+                } else {
+                    "该文件**不在采集面**（改名或搬走）⇒ 把登记改成新路径，或确认欠账已关掉后撤销；不得留一条指向不存在的登记"
+                }
+            ));
+        }
+        out
+    }
+
+    /// 全生产码被折读点的**欠账表**（按文件登记），取代 b150 的单一棘轮数。
+    ///
+    /// 为什么换尺（b154 实测）：`TRY_GET_FOLD_BASELINE = 82` 是一枚"记下来的数"。本批把
+    /// `ai/service.rs` 的三份方言分支收成一份 `cell_json`，实测落到 81，棘轮当场红在"数没刷"
+    /// 上——而它答不出**少掉的那一处属于哪个文件、是不是这一批动的**，下一批只能重做一遍取证
+    /// （前言 72(a)：记下来的数漂的时候不报错；㉗：分母要来自承诺而不是本轮事实的总数）。
+    /// 按文件登记之后，方向各自可证伪，实现见 [`fold_debt_problems`]（六个方向逐条合成用例）。
+    ///
+    /// **当前表为空**——b154 把 harvested 的 40 处折读点逐条判过：37 处改成走
+    /// `common::raw_cell` 的上抛 / 缺省 + 留痕两档，2 处（`ai/service.rs` 的
+    /// information_schema 列清单、`report_dataset_service.rs` 的方言列名探针）按根修掉，
+    /// 1 处（`raw_cell.rs` 的 `cell_i64`）经复查是**扫描器把尾表达式与 50 行外的读点配成了
+    /// 同一条语句**——那是判据自己的洞，修的是解析器而不是登记一条假欠账。
+    /// 所以"允许保留"这条通道今天没有使用者，但必须留着：判"存在即红"在这一族并不成立
+    /// （合法的缺省档很多，见模块文档 `common::raw_cell` 的两条 API 分界），
+    /// 每轮必红的结局是被放宽（前言 ⑯(c)）。
+    ///
+    /// `why` 必须逐条自足（前言 ㉘）：说清"失败折成默认值之后谁能看见什么、这一批为什么不修"，
+    /// 不写"同上""历史遗留"这类跨条目指代。
+    const TRY_GET_FOLD_DEBTS: &[FoldDebt] = &[];
 
     #[test]
     fn raw_sql_decoding_must_not_fold_errors() {
@@ -1952,7 +2137,7 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
                     fold_positions(rel, &text, &folds)
                 ));
             }
-            let wiring = text.matches("raw_cell::").count();
+            let wiring = code_wiring_count(&text);
             if wiring < *want_wiring {
                 problems.push(format!(
                     "{rel} 的 `raw_cell::` 接线点实测 {wiring} 处，承诺至少 {want_wiring} 处 \
@@ -1968,7 +2153,7 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
                 !text.is_empty(),
                 "通道消费者文件 {rel} 读不到生产码视图 ⇒ 采集面坏了，不得据此判任何结论"
             );
-            let wiring = text.matches("raw_cell::").count();
+            let wiring = code_wiring_count(&text);
             if wiring < *want_wiring {
                 problems.push(format!(
                     "{rel} 的 `raw_cell::` 接线点实测 {wiring} 处，承诺至少 {want_wiring} 处 \
@@ -1977,51 +2162,76 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
             }
         }
 
-        // ② 棘轮面：全生产码的被折读点
+        // ② 欠账面：全生产码的被折读点与登记表逐文件对账
         let files = to_rel_pairs(prod_scan::prod_files(&scan_cfg(SELF_EXCLUDE, &["src"])));
         assert!(
             files.len() > 300,
             "采集面必须覆盖全仓生产码（实际 {} 个文件，过小说明遍历坏了）",
             files.len()
         );
-        let mut measured = 0usize;
-        let mut per_file: Vec<String> = Vec::new();
-        // 采集面自证：这一族有多少个 `try_get` 读点（"扫到了读点但一处折叠都没抓到"
-        // 与"这一族根本不存在"必须分得开，否则解析器坏了会被读成"欠账已清零"——前言 ⑥）
+        // ①c 消费者面自证：两张表的并集必须**恰好**等于"生产码里真的调用了通道"的文件集合。
+        // 只判"登记过的文件接线够不够"是不够的：新增消费者而不登记，它的接线数从此没人判
+        // （通道存在、接线漏判 = 下一批的洞）；登记了而该文件不再引用，表里就留了一条
+        // 指向不存在的承诺（前言 ⑥/㉘：登记型判据必须双向对账，且"扫不到"不得读成"干净"）。
+        let consumers: Vec<&str> = files
+            .iter()
+            .filter(|(_, text)| code_wiring_count(text) > 0)
+            .map(|(rel, _)| rel.as_str())
+            .collect();
+        let registered: Vec<&str> = SCIM_PROMISES
+            .iter()
+            .chain(RAW_CELL_WIRING)
+            .map(|(rel, _)| *rel)
+            .collect();
+        // 一条表达式把"算"与"交出去"绑在一起：分成两句时，`let gaps = …; drop(gaps);`
+        // 这种"算了但没进结论"的写法在接线反查里看着仍然合规（⑮ 的第二断面）。
+        problems.extend(consumer_face_problems(&consumers, &registered));
+        // 采集面自证改由**关系**给出，不再是一枚记住的下限。
+        // 起因是本批实测：`.try_get` 读点由 120+ 降到 81（三份方言分支并成一份 `cell_json`），
+        // 旧那句 `receiver_sites > 100` 于是红在自己的算术上而不是产品上——"记下来的数"在
+        // **判据自己的输入**上同样会漂（前言 72(a)）。方向仍取"宁可多查一轮"：一个读点都没扫到
+        // ⇒ 接收者写法变了或生产码视图被剔空，此时任何"欠账为 0"都不可信。
         let receiver_sites: usize = files
             .iter()
             .map(|(_, text)| text.matches(".try_get").count())
             .sum();
         assert!(
-            receiver_sites > 100,
+            receiver_sites > 0,
             "生产码必须扫得到 `try_get` 读点（实际 {receiver_sites}）⇒ 采集面坏了，本轮结论不作数"
         );
+        let mut measured: Vec<(String, usize, String)> = Vec::new();
         for (rel, text) in &files {
             let folds = try_get_folds(text);
             if folds.is_empty() {
                 continue;
             }
-            measured += folds.len();
-            per_file.push(format!(
-                "{rel}: ×{}（{}）",
-                folds.len(),
-                fold_positions(rel, text, &folds)
-            ));
+            measured.push((rel.clone(), folds.len(), fold_positions(rel, text, &folds)));
         }
-        if measured == 0 {
+        let measured_total: usize = measured.iter().map(|(_, count, _)| count).sum();
+        // 每支折叠形态都挂在同一个 `.try_get` 读点上，而一个读点最多带 TRY_GET_FOLDS.len() 支
+        // （`sync_shape_hits` 按语句区间配对后的上界）。超上界 ⇒ 计数口径坏了，不得据此判欠账。
+        assert!(
+            measured_total <= receiver_sites * TRY_GET_FOLDS.len(),
+            "折叠计数 {measured_total} 超过「读点数 × 形态数」上界（{receiver_sites} × {}）\
+             ⇒ 采集口径坏了，本轮结论不作数",
+            TRY_GET_FOLDS.len()
+        );
+        let surface: Vec<String> = files.iter().map(|(rel, _)| rel.clone()).collect();
+        problems.extend(fold_debt_problems(&measured, TRY_GET_FOLD_DEBTS, &surface));
+
+        // 采集面自证**不得依赖真实欠账的存在**：本批把实测的 40 处折叠全部改完 ⇒
+        // `measured_total` 就是 0，而"扫不到"与"扫了且干净"在报告里逐字节同形（前言 ⑥/㉘）。
+        // 旧那句 `measured_total == 0 ⇒ 红` 于是把"欠账清零"变成了每轮必红，结局是被放宽
+        // （⑯(c)）。正控一律取**构造出来的夹具**：扫描器、登记表、对账三条腿都必须在夹具上
+        // 给出指定方向的结论，而不是靠"世界上还有坏代码"来证明自己在工作。
+        let control_text: String = FOLD_FIXTURES.iter().map(|(_, code)| *code).collect();
+        let control = try_get_folds(&control_text);
+        if control.len() != FOLD_FIXTURES.len() {
             problems.push(format!(
-                "采集面里有 {receiver_sites} 个 `try_get` 读点，却一处折叠都没抓到 \
-                 ⇒ 坏的是判据自己的输入（形态清单/接收者写错），**不得**据此把基线降到 0"
-            ));
-        } else if measured > TRY_GET_FOLD_BASELINE {
-            problems.push(format!(
-                "裸 SQL 解码折叠**新增**：基线 {TRY_GET_FOLD_BASELINE} 处 / 本轮实测 {measured} 处。\n{}",
-                per_file.join("\n")
-            ));
-        } else if measured < TRY_GET_FOLD_BASELINE {
-            problems.push(format!(
-                "裸 SQL 解码折叠欠账已减少（基线 {TRY_GET_FOLD_BASELINE} → 实测 {measured}）\
-                 ⇒ 必须**同批**把 `TRY_GET_FOLD_BASELINE` 降到实测值。拿旧基线继续比等于白赚一个更松的尺（前言 ⑩）。"
+                "扫描器在 {} 支合成折叠夹具上只抓到 {} 处 ⇒ 刀口坏了（掩码 / 语句边界 / 形态清单），\
+                 此时真实树测出 0 处**不得**被读成『没有欠账』",
+                FOLD_FIXTURES.len(),
+                control.len()
             ));
         }
 
@@ -2031,10 +2241,17 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
             problems.len(),
             problems.join("\n")
         );
-        // 计数口径与本轮实测同屏留痕：棘轮的数必须能被复述，不然下一批无从判断它怎么变的
+        // 计数口径与本轮实测同屏留痕：欠账的数必须能被复述，不然下一批无从判断它怎么变的
+        let registered_total: usize = TRY_GET_FOLD_DEBTS.iter().map(|d| d.count).sum();
         println!(
-            "try_get 折叠棘轮：实测 {measured} 处 / 基线 {TRY_GET_FOLD_BASELINE} 处 / 采集面 {} 文件",
-            files.len()
+            "try_get 折叠欠账：实测 {measured_total} 处 / 登记 {registered_total} 处 / \
+             有欠账的文件 {} 个（登记 {} 条）/ 读点 {receiver_sites} / 采集面 {} 文件 / \
+             通道消费者 {} 个文件（登记 {} 条）",
+            measured.len(),
+            TRY_GET_FOLD_DEBTS.len(),
+            files.len(),
+            consumers.len(),
+            registered.len()
         );
     }
 
@@ -2045,17 +2262,7 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
     #[test]
     fn try_get_fold_lock_catches_synthetic_violations() {
         // ① 每一支单独给 ⇒ 单独必须被抓（三支三条，逐支点名）
-        let fixtures = [
-            (
-                "unwrap_or(",
-                "let id = row.try_get::<i64>(\"\", \"user_id\").unwrap_or(0);\n",
-            ),
-            (
-                "unwrap_or_default()",
-                "let name = row.try_get::<String>(\"\", \"name\").unwrap_or_default();\n",
-            ),
-            (".ok()", "let c = row.try_get::<i64>(\"\", \"c\").ok();\n"),
-        ];
+        let fixtures = FOLD_FIXTURES;
         assert_eq!(
             fixtures.len(),
             TRY_GET_FOLDS.len(),
@@ -2063,7 +2270,7 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
             TRY_GET_FOLDS.len(),
             fixtures.len()
         );
-        for (index, (want, code)) in fixtures.into_iter().enumerate() {
+        for (index, &(want, code)) in fixtures.iter().enumerate() {
             let declared = TRY_GET_FOLDS[index];
             assert_eq!(
                 want, declared,
@@ -2091,6 +2298,242 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
             try_get_folds(multiline).len(),
             1,
             "跨行链式不得从刀口下溜过去"
+        );
+        // ⑤ 注释不得决定刀口（前言 ⑬ 的同一课在 JS 侧 Rust 侧各立过一次）：
+        //    文档注释里写"此前是 `row.try_get(..).ok()`"是**说明**，不是缺陷形状。
+        //    摘掉掩码 ⇒ 这一条红（本批实测：`raw_cell.rs` 的模块文档正写着这种例子）。
+        let doc_only = "/// 此前写的是 `row.try_get::<i64>(\"\", \"c\").ok()`，现在改上抛了。\npub fn f() {}\n";
+        assert!(
+            try_get_folds(doc_only).is_empty(),
+            "注释里的缺陷形状不得被抓：{doc_only}"
+        );
+        // ⑥ 语句边界必须是硬墙：尾表达式（函数体最后一行没有 `;`）不得与**另一个函数**里的
+        //    读点配对。b154 实测的假红正是这一型——`cell_i64` 的 `.as_i64().unwrap_or(0)`
+        //    与 50 行外 `optional_i64` 的 `.try_get` 被算成同一条语句，
+        //    于是"判据红在自己的解析器上，而文案把人支使去改一个没问题的文件"（⑨）。
+        let far_apart = "\
+pub fn a(row: &QueryResult) -> Result<Option<i64>, String> {
+    row.try_get::<Option<i64>>(\"\", \"c\")
+        .map_err(|e| e.to_string())
+}
+
+pub fn b(row: &QueryResult) -> i64 {
+    cell_json(row, \"c\").as_i64().unwrap_or(0)
+}
+";
+        assert!(
+            try_get_folds(far_apart).is_empty(),
+            "折叠与 `try_get` 分处两个函数体时不得配对（区间被花括号截断才是对的）：{far_apart}"
+        );
+        // ⑥b 反向：同一函数体内的折叠**必须**配对——否则"补上花括号边界"会把真缺陷也放出去。
+        let same_body = "\
+pub fn b(row: &QueryResult) -> i64 {
+    row.try_get::<i64>(\"\", \"c\").unwrap_or(0)
+}
+";
+        assert_eq!(
+            try_get_folds(same_body).len(),
+            1,
+            "同一函数体内的折叠必须抓到：{same_body}"
+        );
+        // ⑦ 接线计数只认代码行：注释里的 rustdoc 链接 `[`raw_cell::cell_json`]` 不是消费点。
+        // 这一条同时是两张表的方向判据——把 `code_wiring_count` 改回整文件 `matches` 计数，
+        // ⑦a 立刻红（注释被算成接线 ⇒ "删掉真调用、留下两句注释"扫不出来）。
+        let wiring = "\
+//! 本文件的解码走 [`crate::common::raw_cell::cell_json`] 那一条通道。
+pub fn f(row: &QueryResult) -> i64 {
+    raw_cell::required_i64(row, \"id\").unwrap_or(0)
+}
+// 旧写法：raw_cell::cell_text(..)
+";
+        assert_eq!(
+            code_wiring_count(wiring),
+            1,
+            "⑦a 注释行（`//!` / `//`）不得计入接线点数：只有函数体那一行是真消费"
+        );
+        assert!(
+            wiring.contains("raw_cell::")
+                && code_wiring_count(wiring) < wiring.matches("raw_cell::").count(),
+            "⑦b 剔注释必须真的在承重：整文件计数比代码行计数大 ⇒ 两者不同集合，判据用的是后者"
+        );
+        assert_eq!(
+            code_wiring_count("pub fn f() {}\n"),
+            0,
+            "⑦c 没有接线就是 0，不得凭空给数"
+        );
+    }
+
+    /// 欠账对账的六个方向必须**各自**能被证伪（前言 ⑥：反脆弱腿要承重；⑨：报错要归因）。
+    ///
+    /// 每条用例只改一件事，并断言**抛出的结论只点名那一支**——只断"红/不红"的话，
+    /// 任何一支被摘掉都可能被另一支碰巧满足（㉘ 的那次自曝：理由太短时被 `.why` 抢先抛出，
+    /// 于是"方法表外"那条用例其实从没检验过 `.method`）。
+    #[test]
+    fn fold_debt_reconciliation_has_six_independent_directions() {
+        let long_why = "缺省值只少显示一列，且 cell_json 那一侧已经留痕并计数，运维看得见。";
+        let m = |rel: &str, count: usize| {
+            (
+                rel.to_string(),
+                count,
+                format!("{rel}:行 1〔.ok()〕示例位置"),
+            )
+        };
+        let d = |rel: &'static str, count: usize, why: &'static str| FoldDebt {
+            file: rel,
+            count,
+            why,
+        };
+        let surface =
+            |rels: &[&str]| -> Vec<String> { rels.iter().map(|s| s.to_string()).collect() };
+        let only = |problems: Vec<String>, key: &str| -> bool {
+            problems.len() == 1 && problems[0].contains(key)
+        };
+
+        // ⓪ 干净基线：登记 = 实测 ⇒ 一条问题都不许有（否则"全都放行"也能过这组用例）
+        let base_measured = vec![m("src/a.rs", 2)];
+        let base_debts = [d("src/a.rs", 2, long_why)];
+        let base_surface = surface(&["src/a.rs"]);
+        assert!(
+            fold_debt_problems(&base_measured, &base_debts, &base_surface).is_empty(),
+            "登记与实测一致时必须干净放行——这是下面五支用例的对照组"
+        );
+
+        // ① 同一文件登记两次 ⇒ 只报"重复"这一支
+        let dup = [d("src/a.rs", 2, long_why), d("src/a.rs", 2, long_why)];
+        let got = fold_debt_problems(&base_measured, &dup, &base_surface);
+        assert!(
+            only(got.clone(), "登记了两次"),
+            "① 重复登记必须点名『额度被静默放大』，实得 {got:?}"
+        );
+        // 与②合流时的方向也必须看清（同一条登记既重复又短理由 ⇒ 两支都要报）
+        let dup_short = [d("src/a.rs", 2, "同上"), d("src/a.rs", 2, "同上")];
+        let both = fold_debt_problems(&base_measured, &dup_short, &base_surface);
+        assert_eq!(
+            both.len(),
+            3,
+            "①+② 合流：重复 1 条 + 短理由 2 条，实得 {both:?}"
+        );
+
+        // ② 理由不自足（短 / 跨条目指代）⇒ 只报"不自足"，且文案必须带字符数
+        let short = [d("src/a.rs", 2, "历史遗留")];
+        let got = fold_debt_problems(&base_measured, &short, &base_surface);
+        assert!(
+            only(got.clone(), "理由不自足") && got[0].contains("（4 字符）"),
+            "② 短理由必须点名，并把**实测**字符数打进入口（不数 `bytes()`，否则中文算成 3 倍），实得 {got:?}"
+        );
+        let cross_ref = [d("src/a.rs", 2, "同上，只是端点不同")];
+        let got = fold_debt_problems(&base_measured, &cross_ref, &base_surface);
+        assert!(
+            only(got.clone(), "理由不自足"),
+            "② 跨条目指代即使够长也必须报（条目集合一变就指向另一条理由），实得 {got:?}"
+        );
+
+        // ③ 实测里出现未登记的文件 ⇒ 报"未登记"并带位置
+        let got = fold_debt_problems(
+            &[m("src/a.rs", 2), m("src/new.rs", 1)],
+            &base_debts,
+            &base_surface,
+        );
+        assert!(
+            only(got.clone(), "未登记") && got[0].contains("src/new.rs"),
+            "③ 新文件必须点名到自己，实得 {got:?}"
+        );
+
+        // ④ 实测 > 登记 ⇒ 报"新增"；⑤ 实测 < 登记 ⇒ 报"已减少"。两支方向相反，
+        // 把比较式写反（或写成 !=）就有一支结构上打不中——所以两支各一条且互不顶班。
+        let got = fold_debt_problems(&[m("src/a.rs", 3)], &base_debts, &base_surface);
+        assert!(
+            only(got.clone(), "**新增**"),
+            "④ 超额度必须报『新增』，实得 {got:?}"
+        );
+        let got = fold_debt_problems(&[m("src/a.rs", 1)], &base_debts, &base_surface);
+        assert!(
+            only(got.clone(), "已减少"),
+            "⑤ 欠账变小必须要求同批改小登记，实得 {got:?}"
+        );
+
+        // ⑥ 登记了而实测没有 ⇒ 文案必须按"文件是否仍在采集面"分岔（两种成因的动作相反）
+        let got = fold_debt_problems(&[], &base_debts, &base_surface);
+        assert!(
+            only(got.clone(), "撤销这条登记"),
+            "⑥ 文件仍在采集面 ⇒ 是真清偿，必须要求撤销，实得 {got:?}"
+        );
+        let got = fold_debt_problems(&[], &base_debts, &surface(&["src/other.rs"]));
+        assert!(
+            only(got.clone(), "不在采集面"),
+            "⑥ 文件不在采集面 ⇒ 是改名/搬走，不得把人支使去撤销一条还没还的账，实得 {got:?}"
+        );
+
+        // ⑦ 采集面自证：真实树清零之后，扫描器仍必须能在夹具上抓到三支（活体正控）。
+        // 这条断言住在 `raw_sql_decoding_must_not_fold_errors` 里，这里只钉住它的判据本身
+        // ——把掩码或语句边界改坏时，夹具文本必须**照样**给出 3 处，而不是 0 处。
+        let control: String = FOLD_FIXTURES.iter().map(|(_, code)| *code).collect();
+        assert_eq!(
+            try_get_folds(&control).len(),
+            FOLD_FIXTURES.len(),
+            "拼接后的夹具集合必须逐支都还在刀口下（少一支就是配对逻辑坏了）"
+        );
+    }
+
+    /// 消费者集合对账（①c 那条腿）的**四个方向**与**接线**。
+    ///
+    /// 立项理由与 `fold_debt_reconciliation_has_six_independent_directions` 同一条：这条腿
+    /// 只在"有新增消费者"的那一刻红（本批实测抓到 `src/handler/health.rs`——它唯一一处
+    /// `raw_cell::` 是 `render_prometheus()`，即整条通道可观测性的出口），其余每一轮它都绿，
+    /// 于是"把它摘掉"这件事在真树上**不产生红**（⑮：写了没接线=没写；这里更进一步，
+    /// 接线本身也要被钉）。
+    #[test]
+    fn consumer_face_reconciliation_is_wired_and_falsifiable() {
+        let (a, b, c) = ("src/a.rs", "src/b.rs", "src/c.rs");
+        // ① 同集合 ⇒ 一条问题都不产（正控：放行必须是"取到数且相等"，不是"取不到数"）
+        assert!(
+            consumer_face_problems(&[a, b], &[a, b]).is_empty(),
+            "集合相等必须放行，否则这条判据每轮必红、结局是被放宽（⑯(c)）"
+        );
+        // ② 实测多出一个消费者 ⇒ 只报"未登记"，且点名到文件
+        let got = consumer_face_problems(&[a, b, c], &[a, b]);
+        assert_eq!(got.len(), 1, "② 必须恰产一条，实得 {got:?}");
+        assert!(
+            got[0].contains("未登记** [\"src/c.rs\"]") && got[0].contains("不再消费** []"),
+            "② 方向必须写清是『该登记』而不是『该撤条』，动作相反（⑨），实得 {:?}",
+            got[0]
+        );
+        // ③ 登记了而实测不再消费 ⇒ 只报"不再消费"（与②相反方向，两支互不顶班）
+        let got = consumer_face_problems(&[a], &[a, b]);
+        assert_eq!(got.len(), 1, "③ 必须恰产一条，实得 {got:?}");
+        assert!(
+            got[0].contains("未登记** []") && got[0].contains("不再消费** [\"src/b.rs\"]"),
+            "③ 文件不再引用通道时必须要求撤条，留一条指向不存在的承诺会让下一批照着改库，实得 {:?}",
+            got[0]
+        );
+        // ④ 两个方向同时成立 ⇒ 两支都点名，不得在"集合不等"这一句话里互相抵消
+        let got = consumer_face_problems(&[a, c], &[a, b]);
+        assert_eq!(got.len(), 1, "④ 一次对账只产一条汇总（两个方向同属一件事）");
+        assert!(
+            got[0].contains("未登记** [\"src/c.rs\"]")
+                && got[0].contains("不再消费** [\"src/b.rs\"]"),
+            "④ 双向必须同时可见，实得 {:?}",
+            got[0]
+        );
+        // ⑤ 输入里的重复条目不参与差集（否则"登记表面抄重一行"会被报成一条真缺口）
+        assert!(
+            consumer_face_problems(&[a, a, b], &[a, b, b]).is_empty(),
+            "集合语义：重复行不得造出差集"
+        );
+        // ⑥ 接线反查：真判据的函数体内必须真的调用这条纯函数。
+        // 作用域刻意收窄到那一个函数体（㉔②：本文件里 `consumer_face_problems(` 这个字面串
+        // 还写在上面这些断言的**隔壁函数**里，按全文 `contains` 会匹配到自己而恒绿）。
+        // needle 取"整条表达式"而不是"函数名"：`let gaps = 算出来; drop(gaps)` 这种
+        // 算了却不交进结论的写法，按函数名匹配照样绿（⑮ 的第二断面）。
+        let text = include_str!("api_contract_guard.rs");
+        let body = prod_scan::fn_body(text, "fn raw_sql_decoding_must_not_fold_errors()")
+            .expect("取不到那条判据的函数体 ⇒ 它被改名或整段删除，这条对账腿已经没人接线");
+        assert!(
+            body.contains(concat!(
+                "problems.extend(consumer_face_problems(",
+                "&consumers, &registered));"
+            )),
+            "消费者对账的结果必须被交进结论（纯函数有牙但没人咬 = 没接线，⑮）"
         );
     }
 }

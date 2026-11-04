@@ -85,10 +85,19 @@ impl SysDeptRepository {
         };
         let stmt = Statement::from_sql_and_values(backend, sql, [dept_id.into()]);
         let rows = self.base.db().query_all_raw(stmt).await?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|r| r.try_get_by_index::<i64>(0).ok())
-            .collect())
+        // 逐行解码失败**上抛**，不得 `.ok()` 后 `filter_map` 丢掉那一行：这个集合既进数据
+        // 权限的 `dept_id IN (…)`（少一个 ⇒ 管理员看不见自己本应看见的子树，且界面说不出原因），
+        // 也进部门级联操作的受影响范围（少一个 ⇒ 级联漏部门，留下孤儿行）。
+        // 采集面已经返回 `Result`，全部调用点都 `?` 透传，所以这里响亮失败不新增任何失败形态。
+        rows.iter()
+            .map(|r| {
+                r.try_get_by_index::<i64>(0).map_err(|e| {
+                    DbErr::Exec(sea_orm::RuntimeErr::Internal(format!(
+                        "部门子树结果第 0 列解码失败: {e}"
+                    )))
+                })
+            })
+            .collect()
     }
 
     /// 按 dept_id 列表批量查询未删除部门（用于用户分页 N+1 优化）

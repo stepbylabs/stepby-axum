@@ -296,7 +296,8 @@ impl SysFrontendErrorRepository {
         let mut counts: HashMap<String, i64> = HashMap::with_capacity(rows.len());
         for row in rows {
             let d: String = row.try_get("", "d")?;
-            let c: i64 = row.try_get("", "c").unwrap_or(0);
+            // 折成 0 时趋势图上"那天没有前端错误"与"计数读不出来"同形 ⇒ 走通道缺省档（留痕 + 计数）
+            let c = crate::common::raw_cell::cell_i64(&row, "c");
             counts.insert(d, c);
         }
         let mut result = Vec::with_capacity(days as usize);

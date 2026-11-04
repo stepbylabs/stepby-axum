@@ -535,7 +535,7 @@ impl ReportDatasetService {
 
         // 列名提取（G-01 M3 优化）：临时视图探针取真实列名（表达式列含数据库默认命名）；
         // 探针失败（方言差异/权限）回退词法推断——fail-open 但结果恒为合法列名清单，
-        // 下游 try_get 失败容忍为 Null。
+        // 下游按 `common::raw_cell::cell_json` 解码，解不出的列留痕 + 计数而不是静默成空。
         // ⚠️ 必须在遍历行**之前**做：此前它挂在 `idx == 0` 分支里，于是"合法但当前 0 行"
         // 的查询（新表、筛选无命中）拿到空 columns ⇒ 设计器字段选择器整块空，
         // 还把空清单当采样结果写进 columns_meta 缓存（批七十五 B4）。
@@ -549,24 +549,12 @@ impl ReportDatasetService {
         for row in &rows {
             let mut obj = serde_json::Map::new();
             for col in &columns {
-                let v = row
-                    .try_get::<Option<String>>("", col.as_str())
-                    .ok()
-                    .flatten()
-                    .map(serde_json::Value::String)
-                    .or_else(|| {
-                        row.try_get::<Option<i64>>("", col.as_str())
-                            .ok()
-                            .flatten()
-                            .map(|n| serde_json::json!(n))
-                    })
-                    .or_else(|| {
-                        row.try_get::<Option<f64>>("", col.as_str())
-                            .ok()
-                            .flatten()
-                            .map(|n| serde_json::json!(n))
-                    })
-                    .unwrap_or(serde_json::Value::Null);
+                // 单一阶梯（`common::raw_cell`）：文本→整数→浮点→布尔→四种时间形态，
+                // 且把"驱动解不出这一型"与"这格真的是 NULL"分成两种结局——前者留痕 + 计数。
+                // 此前这里是一份四步 `.ok().flatten()` 的私有拷贝：PG 的 `BOOLEAN`/`TIMESTAMP`
+                // 列一律折成 `null`，界面上与"这列没有值"逐像素同形，且没有任何地方能说
+                // "是解码失败不是空值"（b154，AGENTS ㉘：同一句纪律写几遍就有几个严格度）。
+                let v = crate::common::raw_cell::cell_json(row, col);
                 obj.insert(col.clone(), v);
             }
             out_rows.push(serde_json::Value::Object(obj));
@@ -924,28 +912,34 @@ async fn probe_columns_via_temp_view(
             format!("DROP VIEW IF EXISTS {probe_name}"),
         ))
         .await;
-    let mut cols = Vec::new();
-    for row in &rows {
-        let name: Option<String> = match backend {
-            // PRAGMA table_info 返回列名在 "name" 字段
-            sea_orm::DatabaseBackend::Sqlite => {
-                row.try_get::<Option<String>>("", "name").ok().flatten()
+    let mut cols = Vec::with_capacity(rows.len());
+    // 列标签由上面那条 SQL 决定，不是由"挨个试到成功"决定：SQLite 的 `PRAGMA table_info`
+    // 把列名放在 `name`，而 `SELECT column_name …` 的结果标签就是写下去的 `column_name`
+    // （MySQL 用表达式文本作标签，PG 折叠成小写）。此前这里还兜底试了一次 `COLUMN_NAME`
+    // ——那条别名在本函数产出的 SQL 上**结构上不可能出现**，它唯一的作用是给三次 `.ok()`
+    // 提供借口：把"这一列根本不存在"与"驱动解不出这一列"折成同一个 `None`，于是
+    // **少掉几列**这件事既不进界面也不进日志，报表设计器显示的字段清单与真表不符而零信号。
+    let label = match backend {
+        sea_orm::DatabaseBackend::Sqlite => "name",
+        _ => "column_name",
+    };
+    for (index, row) in rows.iter().enumerate() {
+        match crate::common::raw_cell::optional_str(row, label) {
+            Ok(Some(name)) if !name.is_empty() => cols.push(name),
+            // 合法空值：这一行没有列名（探针取到了不该取到的行），跳过但不算故障。
+            Ok(_) => {}
+            Err(e) => {
+                // 读不出来 ⇒ 整个探针的结论不可信：交回 `None` 让调用方走词法推断，
+                // 并把"第几行、哪一列"留痕（缺省值只是少一列，但**必须能被归因**）。
+                tracing::warn!(
+                    "列元数据探针第 {index} 行的 `{label}` 读不出来，回退词法推断：{}",
+                    crate::middleware::oper_log::safe_truncate(
+                        &crate::common::redact::fold_abs_paths(&e),
+                        200
+                    )
+                );
+                return None;
             }
-            _ => row
-                .try_get::<Option<String>>("", "column_name")
-                .ok()
-                .flatten()
-                .or_else(|| {
-                    // MySQL 返回大写列别名
-                    row.try_get::<Option<String>>("", "COLUMN_NAME")
-                        .ok()
-                        .flatten()
-                }),
-        };
-        if let Some(n) = name
-            && !n.is_empty()
-        {
-            cols.push(n);
         }
     }
     if cols.is_empty() { None } else { Some(cols) }

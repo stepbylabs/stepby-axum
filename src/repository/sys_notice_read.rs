@@ -212,9 +212,12 @@ impl SysNoticeReadRepository {
                 values.clone(),
             ))
             .await?;
-        let total: u64 = count_result
-            .map(|row| u64::try_from(row.try_get::<i64>("", "count").unwrap_or(0)).unwrap_or(0))
-            .unwrap_or(0);
+        // 计数读不出来 ⇒ 上抛，不折成 0（`total` 与随后的 `rows` 必须来自同一个事实源，
+        // 否则"已读列表有 N 行、总数 0"这种自相矛盾的响应会合法地发出去；b154、AGENTS ㉑）。
+        // 负值仍然夹到 0——那是对**值**的守卫，与"读不出来"是两种结局，不得合并。
+        let total = crate::common::raw_cell::aggregate_count(count_result, "count")
+            .map(|count| if count < 0 { 0 } else { count as u64 })
+            .map_err(|e| DbErr::Exec(RuntimeErr::Internal(e)))?;
 
         // 动态排序（service 层白名单已解析）：expr 来自常量白名单，方向为受限 bool
         let order_clause = match sort {

@@ -199,7 +199,9 @@ pub fn diff_changed_fields(before: Option<&Value>, after: Option<&Value>) -> Vec
 /// - 均无 → (0, "")
 ///
 /// 回查失败降级为 (0, name) / (id, "")，**不阻断业务事务**——操作人信息缺失
-/// 可接受（列可空），业务写入失败不可接受。
+/// 可接受（列可空），业务写入失败不可接受。但"降级"不等于"无声"：查询级失败当场 WARN，
+/// 单元格级失败由 `common::raw_cell` 留痕 + 计数（b154——改造前三件事压成同一个缺省值，
+/// 于是"审计库连接抖动"与"这个人已被删除"在留痕里同形）。
 pub async fn resolve_operator<C: ConnectionTrait>(
     conn: &C,
     user_id: Option<i64>,
@@ -220,30 +222,45 @@ pub async fn resolve_operator<C: ConnectionTrait>(
         (Some(id), Some(name)) => (id, name.to_string()),
         (Some(id), None) => {
             let sql = marker("SELECT user_name FROM sys_user WHERE user_id = ? LIMIT 1");
-            let row = conn
+            // 三件事必须分开：查询报错 / 查不到这个人 / 这一列解不出来。改造前 `.ok().flatten()`
+            // 与 `.ok().unwrap_or_default()` 把三者压成同一个 `""`，于是"审计库连接抖动"与
+            // "这个人已被删除"在留痕里长得一模一样，而审计行的操作人列是事后追责的唯一依据。
+            match conn
                 .query_one_raw(Statement::from_sql_and_values(backend, &sql, [id.into()]))
                 .await
-                .ok()
-                .flatten();
-            let name = row
-                .and_then(|r| r.try_get::<String>("", "user_name").ok())
-                .unwrap_or_default();
-            (id, name)
+            {
+                // 查询级失败没有可归因的列名，也不在阶梯里，所以在这里当场留痕（低频真故障）。
+                Ok(None) => (id, String::new()),
+                Ok(Some(row)) => (id, crate::common::raw_cell::cell_text(&row, "user_name")),
+                Err(e) => {
+                    tracing::warn!(
+                        "审计留痕回查操作人姓名失败（该行按缺省记录，业务照常提交）: {e}"
+                    );
+                    (id, String::new())
+                }
+            }
         }
         (None, Some(name)) => {
             // 排除软删行：软删用户 user_name 已被释放改写，不会撞正常名
             let sql = marker(
                 "SELECT user_id FROM sys_user WHERE user_name = ? AND (del_flag IS NULL OR del_flag <> '2') LIMIT 1",
             );
-            let row = conn
+            match conn
                 .query_one_raw(Statement::from_sql_and_values(backend, &sql, [name.into()]))
                 .await
-                .ok()
-                .flatten();
-            let id = row
-                .and_then(|r| r.try_get::<i64>("", "user_id").ok())
-                .unwrap_or(0);
-            (id, name.to_string())
+            {
+                Ok(Some(row)) => (
+                    crate::common::raw_cell::cell_i64(&row, "user_id"),
+                    name.to_string(),
+                ),
+                Ok(None) => (0, name.to_string()),
+                Err(e) => {
+                    tracing::warn!(
+                        "审计留痕回查操作人编号失败（该行按缺省记录，业务照常提交）: {e}"
+                    );
+                    (0, name.to_string())
+                }
+            }
         }
         (None, None) => (0, String::new()),
     }

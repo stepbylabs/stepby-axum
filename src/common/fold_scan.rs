@@ -58,10 +58,20 @@ const POISON_NEEDLES: &[&str] = &[".lock().ok()", "if let Ok("];
 const _: () = assert!(FOLD_NEEDLES.len() == 8);
 const _: () = assert!(POISON_NEEDLES.len() == 2);
 
-/// 行尾归一：判据读的是**语义**，CRLF 工作树不得让跨行语句的判据结构性失效
-/// （AGENTS ㉘/b140(i) 那条"行尾漂移是判据假红的隐形来源"）。
-fn normalized(code: &str) -> String {
-    code.replace("\r\n", "\n")
+/// 行尾归一 + 掩码：判据读的是**代码**，不是注释与字符串。
+///
+/// 两层归一各有各的成因，且都落在"判据读自己的输入"这一族：
+/// - 行尾（CRLF）：b140(i) 实测工作树可以漂成 CRLF 而 `git status` 一字不显，
+///   跨行哨兵因此在自己的输入上永不成立；
+/// - 注释与字符串：`masked_body_source` 折成**等长空白**，所以偏移量仍可直接切回原文
+///   （`line_of` 的行号不受影响）。AGENTS ⑬ 立案的那次事故就是文档注释里写着
+///   `` `#[cfg(test)]` 用例 `` 而把扫描器自己的采集面截断；折叠形态的 needle 更短、
+///   更容易出现在注释里（本模块自己的文档就写着 `unwrap_or(` 的例子）。
+///
+/// 掩码的已知局限照抄 `prod_scan::masked_body_source`（原始字符串 / 字符字面量的判定形状），
+/// 不在此另写一份——另写一份就必然漂（㉘）。
+fn normalized_code(code: &str) -> String {
+    crate::common::prod_scan::masked_body_source(&code.replace("\r\n", "\n"))
 }
 
 /// 1 起的行号（`at` 为字符偏移；调用方保证 `at` 落在 `code` 的字符边界上——
@@ -70,20 +80,35 @@ fn line_of(code: &str, at: usize) -> usize {
     code[..at].matches('\n').count() + 1
 }
 
-/// 取 `at` 所在语句（按 `;` 切，边界取"上一个 `;` 之后"到"下一个 `;`"）。
+/// 取 `at` 所在语句：边界取 `;` 与 `{` / `}` 里**最近**的那一个。
 ///
 /// 为什么按语句而不是按行：真实缺陷常写成跨行链式
 /// （`q.count(db)\n .await\n .map(..)\n .unwrap_or(0);`），按行判会把 `.await` 与
 /// `unwrap_or` 拆到两行里，于是**每一条跨行写法都恰好漏掉**（b148 项 24 实测过同族）。
+///
+/// 为什么三个边界而不是只按 `;`（b154 实测补）：本仓大量使用**尾表达式**写法
+/// （`pub fn f(..) -> i64 {\n    expr\n}` 体末没有分号），只按 `;` 切时这条"语句"会一路
+/// 吞到下一个分号——实测 `common/raw_cell.rs` 的 `cell_i64` 因此与 **50 行之外**
+/// `optional_i64` 里的 `.try_get` 配成了"同一条语句"，让一把干净的通道实现被报成折叠欠账。
+/// **判据红在自己的解析器上**（⑰/b128(e) 的同族：把排版结构当成了语义），
+/// 而报错文案还会把人支使去改那个根本没问题文件（⑨）。花括号是比 `;` 更硬的墙：
+/// 函数体、模块体、闭包体都到它为止，链式调用（`.await` / `.map(|c| ..)`）上没有它，
+/// 所以跨行链式不受影响；闭包体内的折叠两侧都在同一个 `{}` 里，照样配对。
 fn statement_range(code: &str, at: usize) -> (usize, usize) {
-    let start = code[..at].rfind(';').map(|p| p + 1).unwrap_or(0);
-    let end = code[at..].find(';').map(|p| at + p).unwrap_or(code.len());
+    let start = code[..at]
+        .rfind([';', '{', '}'])
+        .map(|p| p + 1)
+        .unwrap_or(0);
+    let end = code[at..]
+        .find([';', '{', '}'])
+        .map(|p| at + p)
+        .unwrap_or(code.len());
     (start, end)
 }
 
 /// 一次 `Err` 来源被折成值：同一语句内既有 needle 又有 `.await`。
 pub fn folds_errors_into_defaults(code: &str) -> Vec<FoldHazard> {
-    let code = normalized(code);
+    let code = normalized_code(code);
     let mut out = Vec::new();
     for needle in FOLD_NEEDLES {
         let mut from = 0usize;
@@ -108,7 +133,7 @@ pub fn folds_errors_into_defaults(code: &str) -> Vec<FoldHazard> {
 ///
 /// 这一支**不要求** `.await`——`Mutex::lock` 本身就是同步的，套上那条前提会结构性打不中。
 pub fn lock_poison_folds(code: &str) -> Vec<FoldHazard> {
-    let code = normalized(code);
+    let code = normalized_code(code);
     let mut out = Vec::new();
     for needle in POISON_NEEDLES {
         let mut from = 0usize;
@@ -143,8 +168,10 @@ pub fn all_hazards(code: &str) -> Vec<FoldHazard> {
 ///
 /// 为什么需要这一把而不直接用 [`folds_errors_into_defaults`]：后者判的是整族
 /// 「有 `Err` 来源被折成值」，本仓仍有**尚未立案**的成员（`try_get` 解码那一族已改由
-/// [`sync_shape_hits`] 单独成尺，并作为棘轮登记在
-/// `handler::api_contract_guard::raw_sql_decoding_must_not_fold_errors`，基线 82 只许降）；
+/// [`sync_shape_hits`] 单独成尺，并登记在
+/// `handler::api_contract_guard::raw_sql_decoding_must_not_fold_errors`——那一把判的是
+/// **按文件登记的欠账表**，不是"某个总数只许降"：b154 把 40 处折读点逐条收掉后，
+/// 表里已经清空，而清空态必须由"合成夹具活体对照"作证，不能由"实测 0 即红"来作证）；
 /// 这一把只锁**已经关掉、且不得再长回来**的具体形状，
 /// 于是允许表小到可以逐条写自足理由（AGENTS ㉘：登记表必须逐条自足）。
 /// `receiver` 与 `fold` 都按字面匹配——两者都是 ASCII，且都是**缺陷形状本身**，
@@ -178,7 +205,7 @@ fn hits_inner(
     folds: &[&'static str],
     require_await: bool,
 ) -> Vec<FoldHazard> {
-    let code = normalized(code);
+    let code = normalized_code(code);
     let mut out = Vec::new();
     for fold in folds {
         let mut from = 0usize;
