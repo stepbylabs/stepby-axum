@@ -5,12 +5,14 @@
 //!
 //! 1. **第一层 · 平台开关**：`sys_config.sys.fieldPerm.enabled`（governance::CONFIGS
 //!    登记，Coverage::Locked 平台锁定）。热加载取值经 `SysConfigService`
-//!    cache-aside 读取（改配置即时生效）。取值 != "true"（含配置缺失/读取失败）⇒
-//!    fail-safe 短路为空集合 / 矩阵接口拒绝。**默认 'false' ⇒ 全系统关闭态零行为变化**。
+//!    cache-aside 读取（改配置即时生效）。取值 != "true"（含配置行缺失）⇒ **明确关闭**，
+//!    短路为裁剪空集合 / 矩阵接口 403；**权威存储读不出来 ⇒ 拒绝**，不得折成"关闭"——
+//!    裁剪面上"关闭"的含义是"不隐藏任何字段"（b155 项 3，见 [`FieldPermSwitch`]）。
+//!    **默认 'false' ⇒ 全系统关闭态零行为变化**。
 //! 2. **第二层 · 套餐能力位**：`role.field_perm`（governance::FEATURES 登记，
 //!    默认 off = 无此位即不可用）。平台操作者（tid==0，无套餐概念）跳过本层；
 //!    租户操作者经 `tenant_features_conn`（平台天花板 ∩ 套餐覆盖）判定，
-//!    off ⇒ 空集合 / 接口拒绝。
+//!    明确 off ⇒ 同上关闭态；读不出来 ⇒ 同上拒绝。
 //! 3. **第三层 · 角色授权**：`sys_role_field_perm` 行（hidden 语义）。operator
 //!    所有角色的 hidden 行取**并集**（任一角色声明隐藏即隐藏）。
 //!
@@ -22,8 +24,10 @@
 //! # 关闭态无行为变化（可证伪）
 //!
 //! 默认部署（config=false、能力位 off、矩阵无行）下 `hidden_fields` 恒返回空集合，
-//! 列表 VO 字段全量——服务层单测 `hidden_fields_disabled_returns_empty` 与
-//! `user_page_hidden_fields_disabled_keeps_all_columns` 锁死该契约。
+//! 列表 VO 字段全量——由 `tests::hidden_fields_disabled_has_zero_behavior_change`（裁剪链
+//! 三层 + 列表 VO）与集成用例
+//! `integration_tests::capability_features::test_ui_entry_flags_are_delivered_and_follow_capability`
+//! （`getInfo` 的 `showFieldPerm=false`）锁死该契约。
 
 use std::collections::HashSet;
 
@@ -44,13 +48,40 @@ use crate::service::sys_config_service::SysConfigService;
 /// 首期只开 user 域两字段（与 M1 脱敏字段对齐）。
 pub const FIELD_PERM_TABLES: &[(&str, &[&str])] = &[("sys_user", &["phonenumber", "email"])];
 
-/// 第一层平台开关的 `sys_config` 键（值与迁移种子共享同一字符串常量的语义副本；
-/// 迁移侧常量见 `migration::m20261003_000005_role_field_perm::FIELD_PERM_ENABLED_CONFIG_KEY`）
-/// 第一层平台开关的 `sys_config` 键（`getInfo` 的 `showFieldPerm` 判定与服务层
-/// `platform_enabled` **同源**消费，常量化避免两处漂移）
+/// 第一层平台开关的 `sys_config` 键（迁移侧同名常量见
+/// `migration::m20261003_000005_role_field_perm::FIELD_PERM_ENABLED_CONFIG_KEY`）。
+///
+/// ⚠ "同源"在这里只覆盖**键名**：判定链的求值住在 `SysRoleFieldPermService::enablement`（私有项，
+/// 不写文档链接——公有文档链到私有项只在 `--document-private-items` 下才解析，去掉就会断），
+/// 而 `getInfo` 的 `showFieldPerm` 是它的**第二份实现**（折叠方向刻意相反，见那里的注释），
+/// 按实登记为 N-155-A。常量化避免的是"两处把键名抄成不同字符串"，不是"两处判据一致"。
 pub const FIELD_PERM_ENABLED_CONFIG_KEY: &str = "sys.fieldPerm.enabled";
 /// 第二层租户能力位键（与 `governance::FEATURES` 登记项逐字一致；同上同源消费）
 pub const FIELD_PERM_FEATURE_KEY: &str = "role.field_perm";
+
+/// 开关链的**三态**结局：「关着」与「读不出来」必须是两个值。
+///
+/// 立项（b155 项 3）是这一族在同一个函数里的第二个断面：b144 A6 把第三、四层（角色行 /
+/// 矩阵行）的读失败改成上抛，而第一、二层仍写作 `match … { Ok(Some(v)) => …, _ => false }`
+/// ——`sys_config_service::get_config_value_by_key_cached` 的文档注释明确写着
+/// "**`Err` 只剩『权威存储读不出来』这一种含义，调用方不得把它折成 `Ok(None)`**"。
+///
+/// 为什么折成 `false` 在这里是**缺陷**而不是"保守姿态"：`hidden_fields` 里 `false` 的下游
+/// 语义是「返回空集合」= 不隐藏任何字段。一次 DB 抖动于是表现得像"这个人没有被隐藏的字段"，
+/// 把管理员设为隐藏的手机号/身份证原样发给调用者——**「因为读不到所以空」与「本来就没有」
+/// 必须是两种结局**（AGENTS 条目 65 / 69(a) 在**后端裁剪链**上的断面）。
+///
+/// `Unreadable` 带**层标识**：两层的动作方向不同（配置行缺失要去补种子，套餐能力集坏了要查
+/// 租户数据），归因粒度也是判据的一部分（AGENTS 条目 71(f)）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldPermSwitch {
+    /// 两层都明确通过 ⇒ 裁剪生效
+    On,
+    /// 任一层明确不满足 ⇒ 关闭态（零行为变化 / 入口不下发）
+    Off,
+    /// 某一层的权威存储读不出来 ⇒ **不得**读成 `Off`
+    Unreadable(&'static str),
+}
 
 /// 查白名单：返回业务表的受控字段清单（未登记的 table_key 返回 None）
 pub fn field_perm_whitelist(table_key: &str) -> Option<&'static [&'static str]> {
@@ -101,79 +132,102 @@ impl SysRoleFieldPermService {
 
     // ==================== 开关判定链（三层收敛，单一入口） ====================
 
-    /// 第一层：平台开关是否开启（热加载；配置缺失/读取失败 = 关闭，fail-safe）
-    async fn platform_enabled(&self) -> bool {
-        match self
+    /// 第一层：平台开关。`Ok(false)` = **明确**关闭（配置行缺失，或值不是 `true`）；
+    /// `Err` = 权威存储读不出来。
+    ///
+    /// 旧形状 `match … { Ok(Some(v)) => …, _ => false }` 把这两支折成一支，违反
+    /// `SysConfigService::get_config_value_by_key_cached` 自己写下的调用方契约。
+    async fn platform_switch(&self) -> Result<bool, ServiceError> {
+        let stored = self
             .config_service
             .get_config_value_by_key_cached(FIELD_PERM_ENABLED_CONFIG_KEY, None)
-            .await
-        {
-            Ok(Some(val)) => val.trim().eq_ignore_ascii_case("true"),
-            _ => false,
-        }
+            .await?;
+        Ok(stored
+            .as_deref()
+            .is_some_and(|val| val.trim().eq_ignore_ascii_case("true")))
     }
 
-    /// 第二层：套餐能力位是否可用。
+    /// 第二层：套餐能力位。`Ok(false)` = 明确 `off`；`Err` = 能力集读不出来。
     ///
-    /// 平台操作者（tid==0，无套餐概念）恒可用（由第一层平台开关统一管平台侧姿态）；
-    /// 租户操作者取**有效能力集**（平台层 `[features]` 天花板 ∩ 套餐 `features` 覆盖），
-    /// off / 查询失败 ⇒ 不可用（fail-closed）。
-    async fn tenant_capable(&self, db: &DatabaseConnection, operator_tid: i64) -> bool {
+    /// 平台操作者（tid==0，无套餐概念）恒可用（由第一层平台开关统一管平台侧姿态）。
+    /// 旧注释写"查询失败 ⇒ 不可用（fail-closed）"——**在裁剪面上「不可用」= 「不裁剪」=
+    /// 放开隐藏字段**，那句注释与事实相反（本仓抓到"注释与实现相反"的又一处）；现在
+    /// 失败一律上抛，由两个消费者各按自己的方向裁决。
+    async fn tenant_capable(&self, operator_tid: i64) -> Result<bool, ServiceError> {
         if operator_tid == 0 {
-            return true;
+            return Ok(true);
         }
-        let features: FeatureSet = match crate::service::sys_tenant_service::tenant_features_conn(
-            db,
+        let features: FeatureSet = crate::service::sys_tenant_service::tenant_features_conn(
+            &self.db,
             operator_tid,
         )
         .await
-        {
-            Ok(f) => f,
-            Err(e) => {
-                tracing::warn!(
-                    tenant_id = operator_tid,
-                    "字段级权限能力位判定：查询租户能力集失败，fail-closed 视为不可用: {}",
-                    e
-                );
-                return false;
-            }
-        };
-        features.mode(FIELD_PERM_FEATURE_KEY) != FEATURE_OFF
+        .map_err(|e| {
+            tracing::warn!(
+                tenant_id = operator_tid,
+                error = %e,
+                "字段级权限能力位判定：租户能力集读不出来（不得折成「不可用」——裁剪面上那一支的含义是放开隐藏字段）"
+            );
+            ServiceError::internal(&crate::tr!("error.common.db_failed"))
+        })?;
+        Ok(features.mode(FIELD_PERM_FEATURE_KEY) != FEATURE_OFF)
     }
 
-    /// 开关链前置校验（矩阵读写接口共用）：任一层不满足 ⇒ 拒绝（i18n 明确提示）
+    /// 开关链的**唯一求值**（两层短路顺序不变：第一层明确关闭时不去读第二层，
+    /// 关闭态因此仍然只发生一次配置读）。
+    ///
+    /// 任一层读不出来 ⇒ `Unreadable(那一层的标识)`；**不得**折算成 `Off`，也不得折成
+    /// 一个不带标识的"未知"（两层的补救动作方向相反：查 `sys_config` 行 vs 查租户套餐）。
+    pub(crate) async fn enablement(&self, operator_tid: i64) -> FieldPermSwitch {
+        match self.platform_switch().await {
+            Ok(false) => return FieldPermSwitch::Off,
+            Err(_) => return FieldPermSwitch::Unreadable(FIELD_PERM_ENABLED_CONFIG_KEY),
+            Ok(true) => {}
+        }
+        match self.tenant_capable(operator_tid).await {
+            Ok(false) => FieldPermSwitch::Off,
+            Ok(true) => FieldPermSwitch::On,
+            Err(_) => FieldPermSwitch::Unreadable(FIELD_PERM_FEATURE_KEY),
+        }
+    }
+
+    /// 开关链前置校验（矩阵读写接口共用）。
+    ///
+    /// 三种结局三种话：`On` 放行 / `Off` ⇒ 403（功能未开通，前端隐藏入口）/
+    /// `Unreadable` ⇒ 500 ——把服务故障说成"功能未开通"，用户会去提工单要求开启一个
+    /// 本来已经开启的功能（AGENTS 条目 68(f)：读失败不得折算成"能力位关闭"）。
     async fn ensure_enabled(&self, operator_tid: i64) -> Result<(), ServiceError> {
-        // 第一层：平台开关
-        if !self.platform_enabled().await {
-            return Err(ServiceError::forbidden(&crate::tr!(
+        match self.enablement(operator_tid).await {
+            FieldPermSwitch::On => Ok(()),
+            FieldPermSwitch::Off => Err(ServiceError::forbidden(&crate::tr!(
                 "error.fieldperm.disabled"
-            )));
+            ))),
+            FieldPermSwitch::Unreadable(layer) => {
+                tracing::warn!(
+                    layer,
+                    "字段级权限开关链未能判定：权威存储读不出来（拒绝，不说成功也不说未开通）"
+                );
+                Err(ServiceError::internal(&crate::tr!("error.common.internal")))
+            }
         }
-        // 第二层：套餐能力位
-        if !self.tenant_capable(&self.db, operator_tid).await {
-            return Err(ServiceError::forbidden(&crate::tr!(
-                "error.fieldperm.disabled"
-            )));
-        }
-        Ok(())
     }
 
     // ==================== 裁剪判定单一入口 ====================
 
     /// **裁剪判定单一入口**：operator 查看业务表 `table_key` 时应隐藏的字段集合。
     ///
-    /// 判定链（任一不满足 ⇒ `Ok(空集合)` = 无裁剪 = 关闭态零行为变化）：
+    /// 判定链（**明确**不满足 ⇒ `Ok(空集合)` = 无裁剪 = 关闭态零行为变化）：
     /// 1. table_key 必须在白名单内（未登记表不裁剪）；
     /// 2. 第一层平台开关必须开启（热加载）；
     /// 3. 第二层套餐能力位（租户操作者）必须可用；
     /// 4. operator 含超管 ⇒ 恒空（管理员不受限）；
     /// 5. operator 全部角色的 hidden 行并集。
     ///
-    /// `Err` 只在**判定所依赖的存储读不出来**时发生（角色行 / 矩阵行）。旧实现把这两种
-    /// 失败折成空集合并把日志写成"fail-closed 返回空集合"——**注释与事实相反**：空集合
-    /// 是"什么都不隐藏"，即 fail-**open**，正是这个特性会把管理员设为隐藏的手机号/身份证
-    /// 在一次 DB 抖动里原样发给调用者（本仓第四次抓到"注释与实现相反"，前三次见
-    /// AGENTS 测试门禁 ㉒/㉟ 与台账 b140）。
+    /// `Err` 在**判定所依赖的任一存储读不出来**时发生：开关链两层（b155 项 3 补）+ 角色行 /
+    /// 矩阵行（b144 A6 补）。旧实现把这四类失败都折成空集合并把日志写成"fail-closed 返回
+    /// 空集合"——**注释与事实相反**：空集合是"什么都不隐藏"，即 fail-**open**，正是这个特性
+    /// 会把管理员设为隐藏的手机号/身份证在一次 DB 抖动里原样发给调用者（本仓抓到"注释与
+    /// 实现相反"的一处，前几处见 AGENTS 测试门禁 ㉒/㉟ 与台账 b140）。
     ///
     /// 为什么改成拒绝**不新增失败面**：判定与紧随其后的列表读的是同一个连接池，
     /// 存储真故障时那次列表读同样会失败；区别只在于"失败时说了什么"——
@@ -200,13 +254,23 @@ impl SysRoleFieldPermService {
             return Ok(HashSet::new());
         };
 
-        // 1) 第一层：平台开关（关闭 ⇒ 短路，关闭态零行为变化）
-        if !self.platform_enabled().await {
-            return Ok(HashSet::new());
-        }
-        // 2) 第二层：套餐能力位
-        if !self.tenant_capable(&self.db, operator_tid).await {
-            return Ok(HashSet::new());
+        // 1+2) 开关链（唯一求值）：明确关闭 ⇒ 短路（关闭态零行为变化）；
+        //      读不出来 ⇒ 拒绝。这一支的方向与 ensure_enabled 相反是**刻意的**：
+        //      这里的"不裁剪"是「把隐藏字段原样发出去」，而那里的"不裁剪"是「功能没开」。
+        match self.enablement(operator_tid).await {
+            FieldPermSwitch::On => {}
+            FieldPermSwitch::Off => return Ok(HashSet::new()),
+            FieldPermSwitch::Unreadable(layer) => {
+                tracing::warn!(
+                    layer,
+                    operator_user_id = op_uid,
+                    table_key = %table_key,
+                    "字段级权限裁剪：开关链读不出来，拒绝响应（不放开隐藏字段）"
+                );
+                return Err(ServiceError::internal(&crate::tr!(
+                    "error.common.db_failed"
+                )));
+            }
         }
         // 3) 管理员豁免：超管（user_id==1 或平台超管角色 = *:*:* 持有来源）恒不受限
         let roles: Vec<SysRoleModel> =
@@ -404,6 +468,95 @@ mod tests {
             "探针形状确实不带 Result（否则第 1 条是虚锁）"
         );
     }
+
+    /// b155 项 3（形状锁）：开关链两层**不得**把「读不出来」折成「关闭」。
+    ///
+    /// 为什么行为用例之外还要一把锁：用例只证这一次夹具的结局，而"具体臂 + 一支兜底"这种
+    /// 折叠是**新增分支时最容易顺手写回的**形状——b155 立项的成因正是 b144 修了第三、四层
+    /// 而把第一、二层留在旧形状里。锁按**函数体区间**取（AGENTS 条目 66(c)/77：按"处"计
+    /// 就要给每一处身份，全文计数会把别处的合法形状算进来），读的是 `prod_file` 的
+    /// **生产视图**（注释折白、`#[cfg(test)]` 剔除 ⇒ 反向 needle 不会在本文件自己的
+    /// 注释或用例里自证，㉔）。
+    #[test]
+    fn enablement_chain_never_folds_read_failure_into_off() {
+        use crate::common::prod_scan::{Scan, fn_body, prod_file};
+        let text = prod_file(
+            "src/service/sys_role_field_perm_service.rs",
+            &Scan::default(),
+        )
+        .text();
+
+        let body = |sig: &str| -> String {
+            fn_body(&text, sig)
+                .unwrap_or_else(|| panic!("取不到函数体 ⇒ 签名已改名或形状坏了：{sig}"))
+        };
+
+        let platform = body("async fn platform_switch(&self) -> Result<bool, ServiceError>");
+        let capable =
+            body("async fn tenant_capable(&self, operator_tid: i64) -> Result<bool, ServiceError>");
+        let judge =
+            body("pub(crate) async fn enablement(&self, operator_tid: i64) -> FieldPermSwitch");
+        let gate =
+            body("async fn ensure_enabled(&self, operator_tid: i64) -> Result<(), ServiceError>");
+        let hidden = body("pub async fn hidden_fields(");
+
+        // 1) 两层的读失败都必须交出去：第一层走 `?`，第二层走 map_err（带留痕）
+        assert!(
+            platform
+                .contains("get_config_value_by_key_cached(FIELD_PERM_ENABLED_CONFIG_KEY, None)"),
+            "第一层必须读治理锁定键本身，不得另抄一份键名字符串"
+        );
+        assert!(
+            platform.contains(".await?;"),
+            "第一层必须把 Err 原样交出（返回布尔而不返回 Result 就没有「读不出来」这一档）"
+        );
+        assert!(
+            capable.contains("tenant_features_conn(") && capable.contains("map_err"),
+            "第二层必须经单一能力集入口，且失败要留痕后上抛"
+        );
+
+        // 2) 反向：三处求值体内都不得出现"把一次读失败折算成一个布尔"的兜底臂
+        for (name, view) in [
+            ("platform_switch", &platform),
+            ("tenant_capable", &capable),
+            ("enablement", &judge),
+        ] {
+            assert!(
+                !view.contains("_ => false") && !view.contains(".ok()"),
+                "{name} 体内出现了把读失败折成布尔的兜底形状（缺陷形状本身，勿放宽本条）"
+            );
+        }
+
+        // 3) 三态各有裁决，且**两个消费者各写一支**：计数为 2 而不是"出现过一次"
+        assert_eq!(
+            text.matches("FieldPermSwitch::Unreadable(layer) =>")
+                .count(),
+            2,
+            "矩阵接口与裁剪入口都必须自带 Unreadable 分支（少一支 = 某一侧又被折回关闭态）"
+        );
+        assert!(
+            judge.contains("Unreadable(FIELD_PERM_ENABLED_CONFIG_KEY)")
+                && judge.contains("Unreadable(FIELD_PERM_FEATURE_KEY)"),
+            "两层必须各自给出层标识（补救动作方向相反，归因粒度也是判据的一部分）"
+        );
+        assert!(
+            gate.contains("Err(ServiceError::internal("),
+            "矩阵接口的 Unreadable 必须是 500 而不是 403"
+        );
+        assert!(
+            hidden.contains("FieldPermSwitch::Off => return Ok(HashSet::new())")
+                && hidden.contains("FieldPermSwitch::Unreadable(layer) =>"),
+            "裁剪入口必须把「明确关闭」与「读不出来」分成两支"
+        );
+
+        // 4) 活性正控：缺陷形状（改造前的两层 match）必须被第 2 条的 needle 抓到，
+        //    否则 2) 是一条永远打不中的虚锁（AGENTS ⑥）。
+        let defective = "match read.await { Ok(Some(v)) => v == \"true\", _ => false }";
+        assert!(
+            defective.contains("_ => false"),
+            "探针确实带兜底臂（第 2 条不是虚锁）"
+        );
+    }
     use std::sync::Arc;
 
     use crate::entity::sys_role::{ActiveModel as RoleActiveModel, Entity as SysRole};
@@ -425,8 +578,12 @@ mod tests {
         db
     }
 
-    /// 每次新建独立 LocalStore ⇒ config 缓存为空，读到的值必然反映当前 DB 行
-    ///（热加载语义：改配置后新 service 实例立即可见）
+    /// 每次新建独立 `LocalStore`。
+    ///
+    /// ⚠ 它**不**自带内存缓存（`LocalStore` 只有 `db` 一个字段），cache-aside 的缓存行住在
+    /// 同一座库的 `sys_shared_kv` 里。所以"新实例 ⇒ 读到新值"只在**这座库还没被读过**时成立
+    /// （测试库每例新建 ⇒ 本文件既有用例都成立）；一个用例里先读过、再改配置，第二次读
+    /// 仍会命中旧缓存。要打断权威存储请一并清缓存，见 [`break_authority`]。
     fn make_service(db: &DatabaseConnection) -> SysRoleFieldPermService {
         let store: Arc<dyn crate::shared_store::SharedStore> =
             Arc::new(LocalStore::new(db.clone()));
@@ -535,6 +692,13 @@ mod tests {
 
         // config 保持种子默认 'false' = 关闭态
         let svc = make_service(&db);
+        // 关闭态必须是 **Off**（读到了、值不是 true），不能是 Unreadable：
+        // 默认部署若被判成"读不出来"，本批的三态就把零行为变化变成了全站 500。
+        assert_eq!(
+            svc.enablement(0).await,
+            FieldPermSwitch::Off,
+            "默认种子（config='false'）必须判明确关闭"
+        );
 
         // ① 关闭态：hidden 恒空
         assert!(
@@ -766,6 +930,12 @@ mod tests {
 
         let svc = make_service(&db);
         // tid=300：无 sys_tenant 行 → tenant_features_conn 回落平台默认（全 off）
+        assert_eq!(
+            svc.enablement(300).await,
+            FieldPermSwitch::Off,
+            "读到了、能力位明确 off ⇒ 必须是 Off（与「读不出来」分开；后者见 \
+             enablement_layer2_unreadable_refuses_instead_of_off）"
+        );
         assert!(
             svc.hidden_fields(Some(55), 300, "sys_user")
                 .await
@@ -787,6 +957,147 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(werr.code, 403, "能力位缺失时矩阵写必须 403");
+    }
+
+    // ==================== 开关链三态：「读不出来」≠「关闭」（b155 项 3） ====================
+
+    /// 打断判定所依赖的**权威存储**，并同时清空缓存层。
+    ///
+    /// 为什么必须一起清 `sys_shared_kv`：`local` 档的 `LocalStore` 只带一个 `db` 字段，
+    /// cache-aside 的缓存**存在同一座库里**、不存在 service 实例里。本族用例先跑正控读，
+    /// 那一层的值于是已经躺在缓存表里；只 DROP 权威表的话下一次读仍命中缓存 ⇒
+    /// "读不出来"这一支**结构上打不中**，用例只会空跑恒绿（AGENTS ㉓：夹具的形状必须
+    /// 等于生产码真实产出的形状——生产码里"缓存已过期/未命中而权威库坏了"是真实断面）。
+    async fn break_authority(db: &DatabaseConnection, table: &str) {
+        db.execute_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "DELETE FROM sys_shared_kv".to_string(),
+        ))
+        .await
+        .unwrap();
+        db.execute_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            format!("DROP TABLE {table}"),
+        ))
+        .await
+        .unwrap();
+    }
+
+    /// **第一层（平台开关）读不出来 ⇒ 拒绝，而不是"关闭态"**。
+    ///
+    /// 正控先行：存储完好时这套夹具**必须**裁剪 ⇒ 之后的"不裁剪"只能来自存储故障，
+    /// 不能来自夹具本来就没有生效路径（AGENTS ⑥：否定面必须先证明条件确实成立）。
+    /// 打断之后三件事同判：① `enablement` 落 `Unreadable(第一层标识)`；
+    /// ② 裁剪入口返回 `Err` 而非 `Ok(空集合)`（旧形状在这里把管理员设为隐藏的手机号
+    /// 原样发给调用者）；③ 矩阵接口 500 而不是 403（把服务故障说成"功能未开通"，
+    /// 用户会去提工单要求开启一个本来已经开启的功能，AGENTS 条目 68(f)）。
+    #[tokio::test]
+    async fn enablement_layer1_unreadable_refuses_instead_of_off() {
+        let db = test_db().await;
+        set_config_enabled(&db, true).await;
+        insert_role(&db, 99, false).await;
+        insert_user(&db, 55).await;
+        bind_user_role(&db, 55, 99).await;
+        insert_hidden_row(&db, 99, "phonenumber").await;
+
+        // 正控：完好存储下这套夹具判 On 且真的裁剪
+        let svc = make_service(&db);
+        assert_eq!(
+            svc.enablement(0).await,
+            FieldPermSwitch::On,
+            "正控：两层都必须判定通过"
+        );
+        assert_eq!(
+            svc.hidden_fields(Some(55), 0, "sys_user").await.unwrap(),
+            HashSet::from(["phonenumber".to_string()]),
+            "正控：夹具本身会裁剪（否则下面「必须拒绝」的断言是空跑）"
+        );
+
+        break_authority(&db, "sys_config").await;
+        let svc = make_service(&db);
+        assert_eq!(
+            svc.enablement(0).await,
+            FieldPermSwitch::Unreadable(FIELD_PERM_ENABLED_CONFIG_KEY),
+            "第一层读不出来必须是 Unreadable，不得折成 Off"
+        );
+        let err = svc
+            .hidden_fields(Some(55), 0, "sys_user")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code, 500,
+            "裁剪入口必须拒绝；旧形状在这一支返回空集合 = 放开隐藏字段"
+        );
+        let merr = svc.get_matrix(99, 0, "sys_user").await.unwrap_err();
+        assert_eq!(
+            merr.code, 500,
+            "矩阵读不得把存储故障说成「功能未开通」（403）"
+        );
+        let werr = svc
+            .save_matrix(
+                99,
+                0,
+                "sys_user",
+                FieldPermSaveDto {
+                    hidden_fields: vec![],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(werr.code, 500, "矩阵写同理");
+    }
+
+    /// **第二层（套餐能力位）读不出来 ⇒ 同一形状，但标识必须是第二层**。
+    ///
+    /// 与 `tenant_without_capability_is_blocked` 是**一对**：同一套夹具、同一个 tid=300，
+    /// 只换"sys_tenant 在不在"这一件事——
+    /// · 表在（读得到，只是没有该租户的行 ⇒ 平台默认全 off）⇒ `Off` + `Ok(空集合)` + 403；
+    /// · 表坏了（读不出来）⇒ `Unreadable(FIELD_PERM_FEATURE_KEY)` + `Err(500)`。
+    /// 两条同时成立才把 `Ok(false)` 与 `Err` 真正分成两支；少了前一条，"永远拒绝"也能过；
+    /// 少了后一条，"永远折成关闭"也能过。层标识必须不同：两层的补救动作方向相反
+    /// （补 `sys_config` 种子行 vs 查租户套餐数据），归因粒度也是判据的一部分（条目 71(f)）。
+    #[tokio::test]
+    async fn enablement_layer2_unreadable_refuses_instead_of_off() {
+        let db = test_db().await;
+        set_config_enabled(&db, true).await;
+        insert_role(&db, 99, false).await;
+        insert_user(&db, 55).await;
+        bind_user_role(&db, 55, 99).await;
+        insert_hidden_row(&db, 99, "phonenumber").await;
+
+        // 读得到：tid=300 无租户行 ⇒ 平台默认 ⇒ 能力位 off ⇒ 明确关闭
+        let svc = make_service(&db);
+        assert_eq!(svc.enablement(300).await, FieldPermSwitch::Off);
+        assert!(
+            svc.hidden_fields(Some(55), 300, "sys_user")
+                .await
+                .unwrap()
+                .is_empty(),
+            "读得到且明确 off 时仍走关闭态零行为变化"
+        );
+        assert_eq!(
+            svc.get_matrix(99, 300, "sys_user").await.unwrap_err().code,
+            403,
+            "能力位缺失（读到了）才是 403"
+        );
+
+        break_authority(&db, "sys_tenant").await;
+        let svc = make_service(&db);
+        assert_eq!(
+            svc.enablement(300).await,
+            FieldPermSwitch::Unreadable(FIELD_PERM_FEATURE_KEY),
+            "第二层读不出来必须带**第二层**标识，不得折成 Off"
+        );
+        let err = svc
+            .hidden_fields(Some(55), 300, "sys_user")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, 500, "能力集读不出来时不得放开隐藏字段");
+        assert_eq!(
+            svc.get_matrix(99, 300, "sys_user").await.unwrap_err().code,
+            500,
+            "同一夹具的 403 与 500 必须由「读得到」与「读不出来」分别决定"
+        );
     }
 
     // ==================== 矩阵 API：保存/回读一致 + UNIQUE 幂等 ====================

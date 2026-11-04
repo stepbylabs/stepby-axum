@@ -135,7 +135,8 @@ impl MigrationTrait for Migration {
                 [],
             ))
             .await?
-            .map(|row| row.try_get_by_index::<i64>(0).unwrap_or(0));
+            .map(|row| row.try_get_by_index::<i64>(0))
+            .transpose()?;
         if exists.is_none() {
             let now = if backend == DatabaseBackend::Sqlite {
                 "'2026-09-28 00:00:00'".to_string()

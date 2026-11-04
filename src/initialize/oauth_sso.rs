@@ -1,7 +1,8 @@
 // stepby-axum/src/initialize/oauth_sso.rs
 
 use crate::config::Settings;
-use crate::shared_store::SharedStore;
+use crate::shared_store::{SharedStore, StoreError};
+use async_trait::async_trait;
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use std::sync::Arc;
 
@@ -763,38 +764,123 @@ pub(crate) async fn count_scalar(db: &DatabaseConnection, sql: String) -> anyhow
     crate::common::raw_cell::required_i64(&row, "c").map_err(anyhow::Error::msg)
 }
 
-pub(crate) async fn revoke_legacy_sso_at_tokens(store: &Arc<dyn SharedStore>) {
-    const LEGACY_MARKER: &str = "sso:v4_legacy_at_migrated";
-    const LEGACY_AT_PREFIX: &str = "sso:at:";
-    /// 历史 JWT 型 SSO AT 的最大剩余寿命 = 平台 JWT TTL 上限（expire_hours ≤ 24h）
-    const LEGACY_TTL_FLOOR_SECS: u64 = 86_400;
-    /// 幂等标记 TTL。原实现为无 TTL 的永久 SETNX；trait 的 NX 语义统一带 TTL，
-    /// 取 10 年近似"永久"（标记丢失的最坏后果 = 重跑一次幂等转写，无害）。
-    const MARKER_TTL_SECS: u64 = 10 * 365 * 24 * 3600;
+/// 存量转写的幂等标记（SETNX）。
+const LEGACY_MARKER: &str = "sso:v4_legacy_at_migrated";
+/// 历史 JWT 型 SSO 访问令牌的绑定键前缀。
+const LEGACY_AT_PREFIX: &str = "sso:at:";
+/// 历史 JWT 型 SSO AT 的最大剩余寿命 = 平台 JWT TTL 上限（expire_hours ≤ 24h）
+const LEGACY_TTL_FLOOR_SECS: i64 = 86_400;
+/// 幂等标记 TTL。原实现为无 TTL 的永久 SETNX；trait 的 NX 语义统一带 TTL，
+/// 取 10 年近似"永久"（标记丢失的最坏后果 = 重跑一次幂等转写，无害）。
+const MARKER_TTL_SECS: u64 = 10 * 365 * 24 * 3600;
 
-    // 幂等标记（SETNX；已标记即跳过转写）。store 内部已管超时/事务，无需 cmd_timeout 包裹。
-    match store.set_nx_ex(LEGACY_MARKER, "1", MARKER_TTL_SECS).await {
+/// 存量转写所需的共享态能力（本作业只依赖这五件事）。
+///
+/// 抽窄 trait 的两个理由与 [`crate::service::sso_service`] 的 `TokenRevokeOps` 同源：
+///
+/// 1. **注入式证伪**：「标记必须按结局交还」这条判据要求能构造出"SCAN 读不出来""某条绑定
+///    登记失败"这类真实存储不会配合的断面。`SharedStore` 有三十余个方法，为测四条分支
+///    实现整张 trait，写出来的桩与生产行为没有关系，还会随 trait 增长长期腐化。
+/// 2. **把纪律写进签名**：这里刻意**不给 `scan` 开 `max` 形参**——安全吊销必须扫到尾，
+///    截断版结构上无法被请求。旧实现靠注释守这一条，而注释不承重。
+#[async_trait]
+trait LegacyAtOps: Send + Sync {
+    async fn set_nx_ex(&self, key: &str, val: &str, ttl_secs: u64) -> Result<bool, StoreError>;
+    async fn scan(&self, pattern: &str) -> Result<Vec<String>, StoreError>;
+    async fn get(&self, key: &str) -> Result<Option<String>, StoreError>;
+    async fn del(&self, keys: &[String]) -> Result<u64, StoreError>;
+    async fn revocation_add(&self, hash: &str, exp_at: i64, source: &str)
+    -> Result<(), StoreError>;
+}
+
+#[async_trait]
+impl LegacyAtOps for dyn SharedStore {
+    async fn set_nx_ex(&self, key: &str, val: &str, ttl_secs: u64) -> Result<bool, StoreError> {
+        SharedStore::set_nx_ex(self, key, val, ttl_secs).await
+    }
+    async fn scan(&self, pattern: &str) -> Result<Vec<String>, StoreError> {
+        // `None` = 不限量扫描；形状锁钉住这一处（见 tests 的同一把锁）。
+        SharedStore::scan(self, pattern, None).await
+    }
+    async fn get(&self, key: &str) -> Result<Option<String>, StoreError> {
+        SharedStore::get(self, key).await
+    }
+    async fn del(&self, keys: &[String]) -> Result<u64, StoreError> {
+        SharedStore::del(self, keys).await
+    }
+    async fn revocation_add(
+        &self,
+        hash: &str,
+        exp_at: i64,
+        source: &str,
+    ) -> Result<(), StoreError> {
+        SharedStore::revocation_add(self, hash, exp_at, source).await
+    }
+}
+
+/// 一轮存量转写的结局。生产路径据此打日志，判据据此断言"标记到底还在不在"。
+#[derive(Debug, PartialEq, Eq)]
+enum LegacyAtOutcome {
+    /// 没抢到标记（其它副本正在做，或已做完）——**不得**去删别人的标记。
+    NotClaimed,
+    /// 抢到了但 SCAN 读不出来：本轮一条都没处理。标记已交还 ⇒ 下次启动真会重试。
+    ScanUnreadable,
+    /// 抢到了但有绑定没处理完（读不出来 / 登记失败）。标记已交还 ⇒ 下次启动继续。
+    Deferred {
+        migrated: usize,
+        skipped: usize,
+        failed: usize,
+    },
+    /// 全部绑定处理完毕（含"一条都没有"）。标记保留。
+    Complete { migrated: usize, skipped: usize },
+}
+
+/// 交还**本轮刚抢到**的幂等标记，让下一轮启动真的会重试。
+///
+/// 只在抢到之后调用——未抢到时标记属于别的副本，删它等于把别人的进度擦掉。
+/// 交还本身失败只留痕：标记 TTL 取 10 年，删不掉就意味着这一轮的转写永不重试，
+/// 所以文案必须给出人工通道（那是此时唯一生效的路径）。
+async fn release_legacy_marker<S: LegacyAtOps + ?Sized>(ops: &S) {
+    if let Err(e) = ops.del(&[LEGACY_MARKER.to_string()]).await {
+        tracing::warn!("v4-F1 幂等标记交还失败，需人工 DEL {LEGACY_MARKER} 才会重试: {e}");
+    }
+}
+
+/// 把历史 JWT 型 SSO 访问令牌转写进 blacklist（v4-F1 存量面）。
+///
+/// **标记按结局交还**：旧实现只要抢到就把标记留着，无论后面做没做成——SCAN 读不出来、
+/// 某条绑定登记失败都只打一句"下次启动重试"，而标记还在，下次启动第一句 SETNX 就返回
+/// `false` 直接退出，**那句话结构上永远不会生效**（b146：幂等判据永久阻止重试，跑一半
+/// 等于错一半）。现在只有"全部处理完毕"才保留标记，其余结局一律交还。
+async fn run_legacy_at_migration<S: LegacyAtOps + ?Sized>(ops: &S) -> LegacyAtOutcome {
+    // 幂等标记（SETNX；已标记即跳过转写）。ops 内部已管超时/事务，无需 cmd_timeout 包裹。
+    match ops.set_nx_ex(LEGACY_MARKER, "1", MARKER_TTL_SECS).await {
         Err(e) => {
             tracing::warn!("v4-F1 存量转写跳过（共享态存储不可达，下次启动重试）: {e}");
-            return;
+            return LegacyAtOutcome::NotClaimed;
         }
-        Ok(false) => return, // 已标记：转写已完成
+        Ok(false) => return LegacyAtOutcome::NotClaimed, // 已标记：转写已完成
         Ok(true) => {}
     }
 
-    // 全量扫描 sso:at:*（安全吊销必须扫到尾，禁用截断版）
-    let keys = match store.scan(&format!("{LEGACY_AT_PREFIX}*"), None).await {
+    // 全量扫描 sso:at:*（窄 trait 不给截断通道，见 [`LegacyAtOps`] 的签名理由）
+    let keys = match ops.scan(&format!("{LEGACY_AT_PREFIX}*")).await {
         Ok(v) => v,
         Err(e) => {
-            tracing::warn!(
-                "v4-F1 存量转写 SCAN 失败（已置标记，可用 DEL {LEGACY_MARKER} 重跑）: {e}"
-            );
-            return;
+            tracing::warn!("v4-F1 存量转写 SCAN 失败: {e}");
+            release_legacy_marker(ops).await;
+            return LegacyAtOutcome::ScanUnreadable;
         }
     };
 
     let mut migrated = 0usize;
     let mut skipped = 0usize;
+    let mut failed = 0usize;
+    // 时刻只取一次（同一轮的所有 blacklist 行共用同一基准，便于按轮归因）。
+    // 旧实现写 `SystemTime…unwrap_or(0)`：时钟回拨/早于 epoch 时 expire_at 落到 1970，
+    // blacklist 行**当场过期** = 吊销没生效而日志照打"已转写吊销 N 条"（假成功）。
+    let now = chrono::Utc::now().timestamp();
+
     for key in &keys {
         let Some(hash) = key.strip_prefix(LEGACY_AT_PREFIX) else {
             continue;
@@ -802,55 +888,88 @@ pub(crate) async fn revoke_legacy_sso_at_tokens(store: &Arc<dyn SharedStore>) {
         if hash.is_empty() {
             continue;
         }
-        // v5 核查：A 形态活跃绑定（value 含 access_token_hash）不转写，防误杀
-        let is_legacy = store
-            .get(key)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|v| serde_json::from_str::<serde_json::Value>(&v).ok())
-            .map(|json| !json.get("access_token_hash").is_some());
-        match is_legacy {
-            Some(false) => {
-                skipped += 1;
+        // v5 核查：A 形态活跃绑定（value 含 access_token_hash）不转写，防误杀。
+        // 三态必须分开：**读不出来**时无法判定它是历史形态还是活跃绑定，按过期清理
+        // 处理就是误杀活跃会话（删绑定 + 用户被迫重登）⇒ 本轮跳过、计入待重试。
+        let is_active_binding = match ops.get(key).await {
+            Err(e) => {
+                failed += 1;
+                tracing::warn!(
+                    "v4-F1 绑定 {key} 读取失败，本轮不处理（不删绑定、不写 blacklist）: {e}"
+                );
                 continue;
             }
-            None => {
-                // 读取/解析失败（key 已过期或 value 异常）→ 按过期清理处理
-            }
-            _ => {}
+            // 键已消失 ⇒ 无活跃会话可误杀，按过期清理处理。
+            Ok(None) => false,
+            // 值损坏 ⇒ 同样按过期清理处理（多吊销一段 hash 属 fail-safe，无越权风险）；
+            // 只有"读得出且带 access_token_hash"才认作活跃绑定。
+            Ok(Some(v)) => serde_json::from_str::<serde_json::Value>(&v)
+                .map(|json| json.get("access_token_hash").is_some())
+                .unwrap_or(false),
+        };
+        if is_active_binding {
+            skipped += 1;
+            continue;
         }
         // TTL 语义：原实现 effective_ttl = max(剩余TTL, 24h) ≥ 24h；trait 未暴露 TTL 读数，
         // 统一取下界 24h（对已失效/不存在键多吊销一段 hash 属 fail-safe，无越权风险）。
-        let effective_ttl = LEGACY_TTL_FLOOR_SECS;
-        let expire_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0)
-            + effective_ttl as i64;
+        let expire_at = now + LEGACY_TTL_FLOOR_SECS;
         // blacklist 登记（redis 档 = SETEX + DB 权威层双写；local 档 = INSERT 权威层）
-        let set = store.revocation_add(hash, expire_at, "sso_legacy_at").await;
-        match set {
-            Ok(()) => {
-                // 绑定转写成功后删除原 key：userinfo（只认绑定）与业务路由（认 blacklist）
-                // 双路径同时立即 401
-                if let Err(e) = store.del(std::slice::from_ref(key)).await {
-                    tracing::warn!(key = %key, error = %e, "SSO 旧令牌键清理失败，可能延迟 401（已写入 blacklist，安全语义不受影响）")
-                }
-                migrated += 1;
+        if let Err(e) = ops.revocation_add(hash, expire_at, "sso_legacy_at").await {
+            failed += 1;
+            tracing::warn!("v4-F1 绑定 {key} 转写失败（不删绑定，标记将在本轮结束时交还）: {e}");
+            continue;
+        }
+        // 绑定转写成功后删除原 key：userinfo（只认绑定）与业务路由（认 blacklist）
+        // 双路径同时立即 401。删除失败不改安全结论——blacklist 已写，故**不**计入待重试。
+        if let Err(e) = ops.del(std::slice::from_ref(key)).await {
+            tracing::warn!(
+                "SSO 旧令牌键 {key} 清理失败，可能延迟 401（已写入 blacklist，安全语义不受影响）: {e}"
+            );
+        }
+        migrated += 1;
+    }
+
+    if failed > 0 {
+        release_legacy_marker(ops).await;
+        return LegacyAtOutcome::Deferred {
+            migrated,
+            skipped,
+            failed,
+        };
+    }
+    LegacyAtOutcome::Complete { migrated, skipped }
+}
+
+/// 生产入口：跑一轮存量转写并把结局翻成运维看得见的话。
+pub(crate) async fn revoke_legacy_sso_at_tokens(store: &Arc<dyn SharedStore>) {
+    match run_legacy_at_migration(store.as_ref()).await {
+        LegacyAtOutcome::NotClaimed => {}
+        LegacyAtOutcome::ScanUnreadable => {
+            tracing::warn!("v4-F1 存量转写本轮未处理任何键，幂等标记已交还 ⇒ 下次启动自动重试")
+        }
+        LegacyAtOutcome::Deferred {
+            migrated,
+            skipped,
+            failed,
+        } => {
+            tracing::warn!(
+                "v4-F1 存量转写本轮未完成（转写 {migrated}、跳过 {skipped}、待重试 {failed}），\
+                 幂等标记已交还 ⇒ 下次启动继续"
+            )
+        }
+        LegacyAtOutcome::Complete { migrated, skipped } => {
+            if migrated > 0 {
+                tracing::info!(
+                    "v4-F1 已转写吊销历史 JWT 型 SSO 访问令牌 {migrated} 条（blacklist，TTL≥24h）"
+                );
             }
-            Err(e) => {
-                tracing::warn!("v4-F1 绑定 {} 转写失败（跳过，下次启动重试）: {e}", key);
+            if skipped > 0 {
+                tracing::info!(
+                    "v4-F1 跳过 A 形态活跃绑定 {skipped} 条（含 access_token_hash，不转写）"
+                );
             }
         }
-    }
-    if migrated > 0 {
-        tracing::info!(
-            "v4-F1 已转写吊销历史 JWT 型 SSO 访问令牌 {migrated} 条（blacklist，TTL≥24h）"
-        );
-    }
-    if skipped > 0 {
-        tracing::info!("v4-F1 跳过 A 形态活跃绑定 {skipped} 条（含 access_token_hash，不转写）");
     }
 }
 
@@ -897,4 +1016,380 @@ pub(crate) async fn ensure_oauth_client_prev_secret_column(
     .await?;
     tracing::info!("sys_oauth_client.previous_client_secret_hash 列已补建（SSO D9 存量库兜底）");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::prod_scan;
+    use std::sync::Mutex;
+
+    /// 注入式桩：只实现 [`LegacyAtOps`] 的五个方法，用来构造真实存储不会配合的断面
+    /// （SCAN 读不出来 / 某条绑定读不出来 / 某条登记失败）。
+    ///
+    /// `scan` 的返回集合与 `get` 的取值都由 `values` 派生，所以"扫到的键"与"读得到的键"
+    /// 不可能互相矛盾——桩自己不会造出一个生产上打不出的断面（㉓）。
+    struct SpyStore {
+        /// `set_nx_ex` 的返回值（false = 别的副本已抢到）
+        claim: bool,
+        scan_fail: bool,
+        values: Vec<(String, String)>,
+        get_fail_for: Vec<String>,
+        add_fail_for: Vec<String>,
+        dels: Mutex<Vec<String>>,
+        adds: Mutex<Vec<(String, i64)>>,
+        scans: Mutex<Vec<String>>,
+    }
+
+    impl SpyStore {
+        fn new(values: Vec<(&str, &str)>) -> Self {
+            Self {
+                claim: true,
+                scan_fail: false,
+                values: values
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                get_fail_for: Vec::new(),
+                add_fail_for: Vec::new(),
+                dels: Mutex::new(Vec::new()),
+                adds: Mutex::new(Vec::new()),
+                scans: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn dels(&self) -> Vec<String> {
+            self.dels.lock().expect("记录锁可用").clone()
+        }
+
+        fn adds(&self) -> Vec<(String, i64)> {
+            self.adds.lock().expect("记录锁可用").clone()
+        }
+
+        fn scans(&self) -> Vec<String> {
+            self.scans.lock().expect("记录锁可用").clone()
+        }
+
+        /// 对幂等标记的删除次数（本轮"交还"了几次）。
+        fn marker_deletes(&self) -> usize {
+            self.dels()
+                .iter()
+                .filter(|k| k.as_str() == LEGACY_MARKER)
+                .count()
+        }
+
+        fn legacy_key(hash: &str) -> String {
+            format!("{LEGACY_AT_PREFIX}{hash}")
+        }
+    }
+
+    #[async_trait]
+    impl LegacyAtOps for SpyStore {
+        async fn set_nx_ex(&self, _key: &str, _val: &str, _ttl: u64) -> Result<bool, StoreError> {
+            Ok(self.claim)
+        }
+
+        async fn scan(&self, pattern: &str) -> Result<Vec<String>, StoreError> {
+            self.scans
+                .lock()
+                .expect("记录锁可用")
+                .push(pattern.to_string());
+            if self.scan_fail {
+                return Err(StoreError::Backend("injected scan failure".into()));
+            }
+            Ok(self.values.iter().map(|(k, _)| k.clone()).collect())
+        }
+
+        async fn get(&self, key: &str) -> Result<Option<String>, StoreError> {
+            if self.get_fail_for.iter().any(|k| k == key) {
+                return Err(StoreError::Backend("injected get failure".into()));
+            }
+            Ok(self
+                .values
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone()))
+        }
+
+        async fn del(&self, keys: &[String]) -> Result<u64, StoreError> {
+            self.dels
+                .lock()
+                .expect("记录锁可用")
+                .extend(keys.iter().cloned());
+            Ok(keys.len() as u64)
+        }
+
+        async fn revocation_add(
+            &self,
+            hash: &str,
+            exp_at: i64,
+            _source: &str,
+        ) -> Result<(), StoreError> {
+            self.adds
+                .lock()
+                .expect("记录锁可用")
+                .push((hash.to_string(), exp_at));
+            if self.add_fail_for.iter().any(|h| h == hash) {
+                return Err(StoreError::Backend("injected add failure".into()));
+            }
+            Ok(())
+        }
+    }
+
+    /// 抢到了标记却什么都没做成（SCAN 读不出来）⇒ **标记必须交还**。
+    ///
+    /// 旧实现把标记留在存储里，只打一句"可用 DEL 重跑"，于是那句"下次启动重试"结构上
+    /// 永远不生效：下次启动第一句 SETNX 返回 false 就退出了。这条用例钉的是"交还"这个
+    /// 动作本身，不是文案。
+    #[tokio::test]
+    async fn scan_unreadable_releases_the_claimed_marker() {
+        let mut ops = SpyStore::new(Vec::new());
+        ops.scan_fail = true;
+
+        assert_eq!(
+            run_legacy_at_migration(&ops).await,
+            LegacyAtOutcome::ScanUnreadable
+        );
+        assert_eq!(
+            ops.marker_deletes(),
+            1,
+            "SCAN 读不出来时标记必须交还，否则幂等判据永久挡住重试"
+        );
+        assert!(ops.adds().is_empty(), "一条都没扫到 ⇒ 一条都不该登记");
+        assert_eq!(
+            ops.scans(),
+            vec![format!("{LEGACY_AT_PREFIX}*")],
+            "扫描必须走 sso:at:* 全量形态"
+        );
+    }
+
+    /// 对照组：没抢到标记时**不得**去删它——那颗标记属于别的副本，删它等于把别人的进度擦掉。
+    /// 少了这一条，上一条用例的"交还"动作可以被写成"永远删标记"而照样全绿。
+    #[tokio::test]
+    async fn unclaimed_marker_is_never_deleted() {
+        let mut ops = SpyStore::new(vec![(SpyStore::legacy_key("h-legacy").as_str(), "{}")]);
+        ops.claim = false;
+
+        assert_eq!(
+            run_legacy_at_migration(&ops).await,
+            LegacyAtOutcome::NotClaimed
+        );
+        assert!(
+            ops.dels().is_empty(),
+            "没抢到标记就不得删除，也不得扫描：{:#?}",
+            ops.dels()
+        );
+        assert!(ops.scans().is_empty(), "没抢到就不该扫描");
+    }
+
+    /// 绑定**读不出来**不得折成"按过期清理处理"：那一刻无法判定它是历史 JWT 形态还是
+    /// A 形态活跃绑定，按清理处理就是误杀活跃会话（删绑定 + 用户被迫重登）。
+    /// 本轮跳过它、计入待重试，并交还标记让下次继续。
+    #[tokio::test]
+    async fn binding_read_failure_is_not_folded_into_expired_cleanup() {
+        let key = SpyStore::legacy_key("h-pending");
+        let mut ops = SpyStore::new(vec![(key.as_str(), r#"{"client_id":"app","user_id":1}"#)]);
+        ops.get_fail_for = vec![key.clone()];
+
+        assert_eq!(
+            run_legacy_at_migration(&ops).await,
+            LegacyAtOutcome::Deferred {
+                migrated: 0,
+                skipped: 0,
+                failed: 1
+            }
+        );
+        assert!(
+            ops.adds().is_empty(),
+            "读不出来时不得写 blacklist（不知道是不是活跃绑定）"
+        );
+        assert_eq!(
+            ops.dels(),
+            vec![LEGACY_MARKER.to_string()],
+            "只交还标记、不删绑定：绑定留给下一轮判定"
+        );
+    }
+
+    /// 三种结局必须分家：登记成功的键被删、登记失败的键留着、活跃绑定既不删也不登记。
+    /// `adds()` 记的是**尝试**序列，所以它同时证明"活跃绑定一次都没被登记"。
+    #[tokio::test]
+    async fn partial_failure_defers_and_releases_marker() {
+        let done = SpyStore::legacy_key("h-ok");
+        let pending = SpyStore::legacy_key("h-fail");
+        let active = SpyStore::legacy_key("h-active");
+        let mut ops = SpyStore::new(vec![
+            (done.as_str(), r#"{"client_id":"app_old","user_id":1}"#),
+            (pending.as_str(), r#"{"client_id":"app_old","user_id":2}"#),
+            (
+                active.as_str(),
+                r#"{"client_id":"app_now","access_token_hash":"self"}"#,
+            ),
+        ]);
+        ops.add_fail_for = vec!["h-fail".to_string()];
+
+        assert_eq!(
+            run_legacy_at_migration(&ops).await,
+            LegacyAtOutcome::Deferred {
+                migrated: 1,
+                skipped: 1,
+                failed: 1
+            }
+        );
+        assert_eq!(
+            ops.adds().into_iter().map(|(h, _)| h).collect::<Vec<_>>(),
+            vec!["h-ok".to_string(), "h-fail".to_string()],
+            "A 形态活跃绑定不得被登记吊销"
+        );
+        assert_eq!(
+            ops.dels(),
+            vec![done.clone(), LEGACY_MARKER.to_string()],
+            "登记成功的键删掉、失败的键留着、标记交还——顺序即本轮事实"
+        );
+    }
+
+    /// 全部处理完毕 ⇒ 标记**保留**（交还它等于每次重启都重扫一遍），且 blacklist 的过期
+    /// 时刻锚在"本轮时刻 + 24h 下界"。
+    ///
+    /// ⚠ 时刻这一支的**取值通道**由下面那把形状锁承重，这里只能钉住"值对"：健康机器上
+    /// `SystemTime…unwrap_or(0)` 与 chrono 给出同一个数，行为用例看不见那个折叠（桩不会
+    /// 让时钟早于 epoch）。所以"把基准时刻换成 0"的变异必须由这一条抓到，而"换回 SystemTime
+    /// 通道"的变异只能由形状锁抓到——两条腿互不顶班。
+    #[tokio::test]
+    async fn complete_round_keeps_marker_and_expires_from_now() {
+        let key = SpyStore::legacy_key("h-legacy");
+        let ops = SpyStore::new(vec![(
+            key.as_str(),
+            r#"{"client_id":"app_old","user_id":1}"#,
+        )]);
+
+        assert_eq!(
+            run_legacy_at_migration(&ops).await,
+            LegacyAtOutcome::Complete {
+                migrated: 1,
+                skipped: 0
+            }
+        );
+        assert_eq!(
+            ops.dels(),
+            vec![key],
+            "本轮全部做完 ⇒ 只删绑定，标记必须留下"
+        );
+
+        let adds = ops.adds();
+        let (hash, expire_at) = adds.first().expect("必须登记一次");
+        assert_eq!(hash, "h-legacy");
+        let now = chrono::Utc::now().timestamp();
+        assert!(
+            expire_at.abs_diff(now + LEGACY_TTL_FLOOR_SECS) <= 60,
+            "blacklist 过期时刻必须是「本轮时刻 + 24h 下界」，实际 {expire_at} vs {now}"
+        );
+    }
+
+    /// 形状锁：四段函数体各钉一条，区间由花括号配平界住，所以本测试模块里的同名字面量
+    /// 不可能把任何一支顶住。needle 一律 `concat!` 拼装——反向 needle（谁出现谁红）若以
+    /// 连续字面量写在判据自己的源码里，"文件里提到过"就恒成立（㉔）。
+    ///
+    /// 比较一律在**去空白与逗号**后的 token 序列上做（b128 的 `anchor_form` 同一条纪律）：
+    /// `cargo fmt` 会把长调用折成 `release_legacy_marker(ops)` + 换行 + `.await`，也会把实参表
+    /// 竖排并补上**尾逗号**——代码事实一字未改而按字节匹配的锁会红在排版上。
+    #[test]
+    fn legacy_at_marker_release_and_fold_discipline_is_wired() {
+        fn flat(s: &str) -> String {
+            s.chars()
+                .filter(|c| !c.is_whitespace() && *c != ',')
+                .collect()
+        }
+
+        let text = include_str!("oauth_sso.rs");
+        let sig_run =
+            "async fn run_legacy_at_migration<S: LegacyAtOps + ?Sized>(ops: &S) -> LegacyAtOutcome";
+        let run = prod_scan::fn_body(text, sig_run)
+            .unwrap_or_else(|| panic!("取不到函数体 ⇒ 签名已改名或形状坏了：{sig_run}"));
+        let run = flat(&run);
+
+        // ① 交还点恰两处：SCAN 读不出来 + 有绑定待重试。少一处 = 那种失败又会永久挡住重试。
+        let release = flat(concat!("release_legacy_", "marker(ops).await"));
+        let releases = run.matches(&release).count();
+        assert_eq!(
+            releases, 2,
+            "标记交还点必须是「SCAN 失败」与「有待重试」两处，实际 {releases}"
+        );
+
+        // ② 共享态读点不得再用 `.ok()` 折叠（旧实现靠它把"读不出来"混进"按过期清理处理"）。
+        let ok_fold = flat(concat!(".", "ok()"));
+        assert!(
+            !run.contains(&ok_fold),
+            "本轮的读点必须逐态分流，不得把共享态失败折成默认值"
+        );
+
+        // ③ 时刻不得有 epoch 折叠兜底，且必须走本仓唯一口径。
+        let epoch_fold = flat(concat!(".unwrap_or(", "0)"));
+        assert!(
+            !run.contains(&epoch_fold),
+            "过期时刻不得用 unwrap_or(0) 兜底——那会把吊销写到早已过期的时刻上而照打「已转写」"
+        );
+        let chrono_now = flat("chrono::Utc::now().timestamp()");
+        assert!(
+            run.contains(&chrono_now),
+            "时刻必须走 chrono（与 local_store / redis_store 同源）"
+        );
+
+        // ④ 入口只是转调：它自己不得抢标记（抢了就不归 run 管，交还通道随之失效）。
+        let sig_entry =
+            "pub(crate) async fn revoke_legacy_sso_at_tokens(store: &Arc<dyn SharedStore>)";
+        let entry = prod_scan::fn_body(text, sig_entry)
+            .unwrap_or_else(|| panic!("取不到函数体 ⇒ 签名已改名或形状坏了：{sig_entry}"));
+        let entry = flat(&entry);
+        assert!(
+            entry.contains(&flat("run_legacy_at_migration(")),
+            "生产入口必须转调 run_legacy_at_migration，否则交还通道没有生效路径"
+        );
+        let claim = flat(concat!("set_", "nx_ex"));
+        assert!(
+            !entry.contains(&claim),
+            "生产入口不得自己抢幂等标记——标记的归属必须只有一个持有者"
+        );
+
+        // ⑤ 全量扫描出口必须显式不限量（窄 trait 没有 max 形参，唯一能截断的地方就是这里）。
+        let sig_impl = "impl LegacyAtOps for dyn SharedStore";
+        let impl_body = prod_scan::fn_body(text, sig_impl)
+            .unwrap_or_else(|| panic!("取不到函数体 ⇒ 签名已改名或形状坏了：{sig_impl}"));
+        let impl_body = flat(&impl_body);
+        let full_scan = flat("SharedStore::scan(self, pattern, None)");
+        assert!(
+            impl_body.contains(&full_scan),
+            "共享态适配层必须以 None（不限量）调 scan，截断版会静默少吊销存量令牌"
+        );
+
+        // 活性正控：折叠形状本身必须真的能被上面几支抓到，否则"不含"是空转。夹具刻意
+        // **带换行**——按字节匹配的话这些形状全都命中不了，那"抓不到"就会被读成"很严格"。
+        let defective = flat(concat!(
+            "let v = store.get(key).await",
+            ".ok()\n    .flatten();\n",
+            "let t = clock.unwrap_or(",
+            "\n    0);\n",
+            "release_legacy_",
+            "marker(ops)\n    .await;\n",
+            "release_legacy_",
+            "marker(ops).await;\n",
+            "SharedStore::scan(\n    self, pattern, None,\n)"
+        ));
+        assert!(
+            defective.contains(&ok_fold),
+            "`.ok()` 锚点失效 ⇒ 折叠形状会被当成合规"
+        );
+        assert!(
+            defective.contains(&epoch_fold),
+            "epoch 折叠锚点失效 ⇒ unwrap_or(0) 会被当成合规"
+        );
+        assert_eq!(
+            defective.matches(&release).count(),
+            2,
+            "交还点计数失效 ⇒ 少一处交还也照样绿"
+        );
+        assert!(
+            defective.contains(&full_scan),
+            "scan 锚点失效 ⇒ 截断版扫描无人看（这一条同时钉住「去空白」是承重的）"
+        );
+    }
 }

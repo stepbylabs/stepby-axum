@@ -27,6 +27,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 use futures::FutureExt;
 
+use crate::common::error::ServiceError;
 use crate::service::sys_oper_log_service::OperLogRecord;
 use crate::state::AppState;
 use crate::utils::ip::extract_client_ip;
@@ -389,14 +390,18 @@ pub async fn oper_log_middleware(
     };
 
     // Tier-S #2：PUT 成功后重新读取变更后快照，逐字段计算 before→after 差异
-    // 仅在"修改"类操作且请求成功（HTTP 2xx）时计算；写入未改变数据时 before==after，diff 为空
+    // 仅在"修改"类操作且请求成功（HTTP 2xx）时计算。两种"没有差异"必须分开：
+    // 写入未改变数据 ⇒ `"[]"`（服务端**确认**无变化）；读不出来 / 没有 before ⇒ `""`
+    // （本条**没有**权威 diff，前端据此才允许回退启发式）。二者此前同为空串，
+    // 于是"算不出"被显示成"猜出的差异"（b155 项 3⑥，AGENTS ㉷①）。
     let oper_diff = if business_type == 2 && status == "0" {
         match (record_id, &before_value) {
-            (Some(id), Some(before_val)) => match fetch_snapshot_value(&state, &oper_url, id).await
-            {
-                Some(after_val) => compute_field_diff(before_val, &after_val),
-                None => String::new(),
-            },
+            (Some(id), Some(before_val)) => {
+                match read_snapshot_for_audit(&state, &oper_url, id).await {
+                    Some(after_val) => compute_field_diff(before_val, &after_val),
+                    None => String::new(),
+                }
+            }
             _ => String::new(),
         }
     } else {
@@ -535,103 +540,182 @@ fn extract_record_id(oper_url: &str, body: Option<&[u8]>) -> Option<i64> {
     })
 }
 
-/// 按路径前缀 + 记录 ID 重新读取实体快照（Value 形式）
+/// 「404 = 这一行不存在」的码值事实源。
+///
+/// 为什么不直接在各臂写字面量：读侧判的语义是「这一行确实不在」，而不是「这个错误码
+/// 恰好等于 404」。两者的对账由 `the_absent_arm_follows_the_not_found_constructor` 钉住——
+/// `ServiceError::not_found` 的码若改了，那条锁一起红，而不是让读侧把故障读成「不存在」
+/// （或反过来把正常的幂等 DELETE 刷成 WARN）。
+const SNAPSHOT_NOT_FOUND_CODE: i32 = 404;
+
+/// 审计快照的读取结局（b155 项 3⑥）。
+///
+/// 立项事实：改造前 `fetch_snapshot_value` 把**三件不同的事**折成同一个 `None`——
+/// ① 库里确实没有这一行（各 service 的 `get_*_by_id` 一律 `ok_or_else(ServiceError::not_found)`）；
+/// ② 读不出来（DB 抖动、连接池耗尽、序列化失败）；
+/// ③ 路径前缀不在快照采集面内（函数尾的 `else { None }`）。
+/// ① 在「变更前快照」语义下是**正常结局**（DELETE 一条已不存在的行），②是**故障**，
+/// 而两者在审计面上逐字节同形：`oper_before` 留空、`oper_diff` 留空。前端把 `oper_diff`
+/// 的空串读成「这条日志没有权威 diff」⇒ 静默回退 `heuristicDiff`
+/// （`views/monitor/operlog/diff.ts` 明写「仅对无 oper_diff 的旧数据使用」），
+/// 于是「服务端没算出来」被显示成「服务端猜出来的差异」——AGENTS ㉷①
+/// 「『失败』与『没有』必须在界面上可区分」在审计面上的断面。
+///
+/// `Debug` 只为单测的失败文案存在：红的时候必须说清落进了哪一臂。只说「落错了」
+/// 就等于把归因丢了（前言 ⑩：崩掉同样非零，但「红在哪条」丢了）。
+#[derive(Debug)]
+enum SnapshotRead {
+    /// 读到实体并序列化成功
+    Found(serde_json::Value),
+    /// 这一行确实不在（含软删）：正常结局，不留痕
+    Absent,
+    /// 读不出来：必须留痕，且不得被当成「没有这一行」
+    Unreadable(String),
+}
+
+/// 把一次「服务层读 + 序列化」归一成结局——纯函数，三条臂各有反证。
+///
+/// `Err(code != 404)` 一律算 Unreadable：快照读点全部按平台视角调用
+/// （`get_role_by_id(id, None)`、`get_post_by_id(id, 0)`…），越权分支结构上到不了，
+/// 真到了也只可能是「读不出这个实体」的另一种故障，方向取「向留痕倾斜」（69(a)）。
+///
+/// 序列化失败也走 Unreadable 而不是 `Some(Value::Null)`：旧写法的
+/// `serde_json::to_value(&vo).unwrap_or_default()` 会产出 `Null`，于是
+/// `oper_before` 落库成字符串 `"null"`（界面上显示 null），而 diff 侧
+/// `Null.as_object()` = None ⇒ 空串 ⇒ 又回退启发式——**读到了**这件事被折成
+/// 两种相反的坏结局，比"没读到"更难归因。
+fn snapshot_outcome<T: serde::Serialize>(read: Result<T, ServiceError>) -> SnapshotRead {
+    match read {
+        Ok(vo) => match serde_json::to_value(&vo) {
+            Ok(value) => SnapshotRead::Found(value),
+            Err(e) => SnapshotRead::Unreadable(format!("序列化失败: {e}")),
+        },
+        Err(e) if e.code == SNAPSHOT_NOT_FOUND_CODE => SnapshotRead::Absent,
+        Err(e) => SnapshotRead::Unreadable(format!("code={} message={}", e.code, e.message)),
+    }
+}
+
+/// 「读不出来」的唯一留痕出口：两处调用点共用，文案点名**哪个路径、哪条 ID、哪一类失败**。
+///
+/// `Absent` 与「路径不在面内」**不打**——前者在 DELETE 幂等路径上每轮必发，后者属采集面
+/// 而不是故障；给必然发生的正常事配一条 WARN，就是下一批把它放宽的开始（⑯(c)）。
+/// 实体值本身不进日志（快照里可能正是口令/PII，C.9）；错误串先过 `fold_abs_paths`。
+fn report_snapshot_gap(oper_url: &str, id: i64, why: &str) {
+    tracing::warn!(
+        oper_url,
+        id,
+        "审计快照读不出来：该条日志的 before/diff 只能回退启发式对比（原因 {}）",
+        crate::common::redact::fold_abs_paths(why)
+    );
+}
+
+/// 按路径前缀 + 记录 ID 重新读取实体快照
 ///
 /// 供变更前快照与变更后 diff 计算复用：
 /// - 根据请求路径前缀分派到对应 service 的 get_*_by_id
 /// - 各 service 返回值均实现 serde::Serialize（Model 或 VO）
-/// - 路径不匹配或查询失败时返回 None，不影响主流程
+/// - 返回 `None` 只表达「这个路径本来就没有快照面」；有面而读不出交 [`SnapshotRead`]
 async fn fetch_snapshot_value(
     state: &Arc<AppState>,
     oper_url: &str,
     id: i64,
-) -> Option<serde_json::Value> {
+) -> Option<SnapshotRead> {
     // 根据路径前缀分派到对应 service
     if oper_url.starts_with("/system/user") {
-        state
-            .user_service
-            .get_user_by_id(id)
-            .await
-            .ok()
-            .map(|vo| serde_json::to_value(&vo).unwrap_or_default())
+        Some(snapshot_outcome(
+            state.user_service.get_user_by_id(id).await,
+        ))
     } else if oper_url.starts_with("/system/role") {
-        state
-            .role_service
-            .get_role_by_id(id, None) // 内部快照提取：无操作人上下文，不过滤
-            .await
-            .ok()
-            .map(|vo| serde_json::to_value(&vo).unwrap_or_default())
+        Some(snapshot_outcome(
+            state
+                .role_service
+                .get_role_by_id(id, None) // 内部快照提取：无操作人上下文，不过滤
+                .await,
+        ))
     } else if oper_url.starts_with("/system/menu") {
-        state
-            .menu_service
-            .get_menu_by_id(id)
-            .await
-            .ok()
-            .map(|m| serde_json::to_value(&m).unwrap_or_default())
+        Some(snapshot_outcome(
+            state.menu_service.get_menu_by_id(id).await,
+        ))
     } else if oper_url.starts_with("/system/dept") {
-        state
-            .dept_service
-            .get_dept_by_id(id, None, None) // 内部快照提取：无操作人上下文，不过滤
-            .await
-            .ok()
-            .map(|m| serde_json::to_value(&m).unwrap_or_default())
+        Some(snapshot_outcome(
+            state
+                .dept_service
+                .get_dept_by_id(id, None, None) // 内部快照提取：无操作人上下文，不过滤
+                .await,
+        ))
     } else if oper_url.starts_with("/system/post") {
-        state
-            .post_service
-            .get_post_by_id(id, 0) // 内部快照提取：0=平台视角，不做租户越权过滤
-            .await
-            .ok()
-            .map(|m| serde_json::to_value(&m).unwrap_or_default())
+        Some(snapshot_outcome(
+            state
+                .post_service
+                .get_post_by_id(id, 0) // 内部快照提取：0=平台视角，不做租户越权过滤
+                .await,
+        ))
     } else if oper_url.starts_with("/system/config") {
-        state
-            .config_service
-            .get_config_by_id(id, None) // 内部快照提取：无操作人上下文，不过滤（平台视角）
-            .await
-            .ok()
-            .map(|m| serde_json::to_value(&m).unwrap_or_default())
+        Some(snapshot_outcome(
+            state
+                .config_service
+                .get_config_by_id(id, None) // 内部快照提取：无操作人上下文，不过滤（平台视角）
+                .await,
+        ))
     } else if oper_url.starts_with("/system/notice") {
-        state
-            .notice_service
-            .get_notice_by_id(id, 0) // 内部快照提取：0=平台视角，不做租户越权过滤
-            .await
-            .ok()
-            .map(|m| serde_json::to_value(&m).unwrap_or_default())
+        Some(snapshot_outcome(
+            state
+                .notice_service
+                .get_notice_by_id(id, 0) // 内部快照提取：0=平台视角，不做租户越权过滤
+                .await,
+        ))
     } else if oper_url.starts_with("/system/dict/type") {
-        state
-            .dict_service
-            .get_dict_type_by_id(id, None) // 内部快照提取：无操作人上下文，不过滤（平台视角）
-            .await
-            .ok()
-            .map(|m| serde_json::to_value(&m).unwrap_or_default())
+        Some(snapshot_outcome(
+            state
+                .dict_service
+                .get_dict_type_by_id(id, None) // 内部快照提取：无操作人上下文，不过滤（平台视角）
+                .await,
+        ))
     } else if oper_url.starts_with("/system/dict/data") {
-        state
-            .dict_service
-            .get_dict_data_by_id(id, None) // 内部快照提取：无操作人上下文，不过滤（平台视角）
-            .await
-            .ok()
-            .map(|m| serde_json::to_value(&m).unwrap_or_default())
+        Some(snapshot_outcome(
+            state
+                .dict_service
+                .get_dict_data_by_id(id, None) // 内部快照提取：无操作人上下文，不过滤（平台视角）
+                .await,
+        ))
     } else if oper_url.starts_with("/monitor/job") {
-        state
-            .job_service
-            .get_job_by_id(id)
-            .await
-            .ok()
-            .map(|vo| serde_json::to_value(&vo).unwrap_or_default())
+        Some(snapshot_outcome(state.job_service.get_job_by_id(id).await))
     } else {
         None
     }
 }
 
+/// 审计快照的唯一读取出口：分派 + 「读不出来必须留痕」+ 折成可落库的 `Option<Value>`。
+///
+/// 两处调用点（变更前快照、PUT 成功后的 diff）都走这里，于是「接了读取却忘了接留痕」
+/// 在结构上不可能发生——留痕住在本函数而不是调用方（AGENTS ⑮「写了必须有生效路径」）。
+async fn read_snapshot_for_audit(
+    state: &Arc<AppState>,
+    oper_url: &str,
+    id: i64,
+) -> Option<serde_json::Value> {
+    match fetch_snapshot_value(state, oper_url, id).await {
+        Some(SnapshotRead::Found(value)) => Some(value),
+        // 这一行确实不在：before 快照语义下是正常结局（DELETE 幂等路径），不留痕
+        Some(SnapshotRead::Absent) => None,
+        Some(SnapshotRead::Unreadable(why)) => {
+            report_snapshot_gap(oper_url, id, &why);
+            None
+        }
+        // 路径不在快照采集面内：不是故障，也不是「这一行没了」，是这类操作本就没有 before
+        None => None,
+    }
+}
+
 /// 捕获变更前数据快照（仅对 PUT/DELETE 请求）
 ///
-/// 根据请求路径前缀和记录 ID，调用对应 service 查询旧数据并序列化为 JSON 字符串。
-/// 失败时返回空字符串（不影响主流程）。
+/// 根据请求路径前缀和记录 ID，调用对应 service 查询旧数据并序列化为 JSON。
 ///
 /// 设计要点：
 /// - 仅对 PUT/DELETE 触发（POST 是新增，无"变更前"概念）
 /// - ID 优先从 URL 路径末段解析，若 URL 无数字 ID 则从请求体 JSON 提取（如 PUT /system/config）
 /// - 通过路径前缀分派到对应 service（见 fetch_snapshot_value）
-/// - 查询失败或路径不匹配时返回 None，不影响主流程
+/// - 「读不出来」不留空即走：交 [`report_snapshot_gap`] 点名，`Absent` 与"路径不在面内"静默
 async fn capture_before_snapshot(
     state: &Arc<AppState>,
     method: &Method,
@@ -643,14 +727,23 @@ async fn capture_before_snapshot(
         return None;
     }
     let id = id?; // 无 ID，跳过
-    fetch_snapshot_value(state, oper_url, id).await
+    read_snapshot_for_audit(state, oper_url, id).await
 }
 
 /// 计算字段级 before→after 差异（Tier-S #2）
 ///
 /// 比对变更前/后两个 JSON 对象的顶层字段，输出 JSON 数组
 /// `[{field, old, new}]`。仅记录发生变化的字段，敏感字段（密码/token/手机号等）
-/// 值统一脱敏为 "***"（审计 diff 不应泄露明文）。数组为空时返回空字符串。
+/// 值统一脱敏为 "***"（审计 diff 不应泄露明文）。
+///
+/// 三种返回形状各有归属，且**只有前者与后者的区分是判据**：
+/// - 非空数组串 ⇒ 权威差异；
+/// - `"[]"` ⇒ 服务端**确认**无字段变化（b155 项 3⑥ 之前这里返回空串，于是
+///   「确认没变」与「根本没算出来」在 `sys_oper_log.oper_diff` 上逐字节同形，
+///   前端 `detail.vue` 那条「oper_diff 存在但为空数组 ⇒ 不回退启发式」的分支
+///   **从来没有生效路径**——⑮「写过的字段必须有生效路径」在审计面上的断面）；
+/// - 空串 ⇒ 本条没有权威 diff（两侧不都是对象 / 序列化失败），前端据此才回退启发式。
+///
 /// 结果按 MAX_LOG_FIELD_LEN 截断，避免超长。
 fn compute_field_diff(before: &serde_json::Value, after: &serde_json::Value) -> String {
     let (Some(bmap), Some(omap)) = (before.as_object(), after.as_object()) else {
@@ -689,8 +782,12 @@ fn compute_field_diff(before: &serde_json::Value, after: &serde_json::Value) -> 
     }
 
     if diffs.is_empty() {
-        return String::new();
+        // 「确认无变化」写空数组而不是空串：空串在前端等于「本条没有权威 diff」⇒ 回退
+        // 启发式，于是"没变"会被显示成 operParam 与 jsonResult 之间那些并不存在的差异。
+        return "[]".to_string();
     }
+    // 序列化失败交空串（「算不出权威 diff」）而不是半截 JSON——方向与 `report_snapshot_gap`
+    // 一致：算不出就承认算不出，让前端走它自己那条回退分支。
     let s = serde_json::to_string(&diffs).unwrap_or_default();
     safe_truncate(&s, MAX_LOG_FIELD_LEN)
 }
@@ -1632,5 +1729,246 @@ mod tests {
             !fold_scan::lock_poison_folds(defective).is_empty(),
             "反例文本没被抓到 ⇒ 判据恒真（前言 ⑥）"
         );
+    }
+
+    /// 一个**必然序列化失败**的夹具。
+    ///
+    /// 为什么不能拿 `f64::NAN` 造这一臂：`serde_json::to_value(NAN)` 写的是 `null`
+    /// 而**不是 Err**，用它当夹具时"序列化失败"那条臂在测试里根本走不到，
+    /// 判据会绿着把生产形状漏掉（AGENTS ㉓：夹具的形状必须等于被检对象的真实产出形状）。
+    struct AlwaysFails;
+
+    impl serde::Serialize for AlwaysFails {
+        fn serialize<S: serde::Serializer>(&self, _s: S) -> Result<S::Ok, S::Error> {
+            Err(<S::Error as serde::ser::Error>::custom(
+                "夹具：序列化必然失败",
+            ))
+        }
+    }
+
+    /// 快照读取的三条臂必须是**三种可区分的结局**（b155 项 3⑥ 立案的那一折）。
+    #[test]
+    fn snapshot_outcome_keeps_the_three_outcomes_distinct() {
+        // ① 读到 ⇒ Found，且实体原样交出去
+        let vo = serde_json::json!({ "userId": 7, "userName": "e2e" });
+        match snapshot_outcome(Ok::<_, ServiceError>(vo.clone())) {
+            SnapshotRead::Found(value) => assert_eq!(value, vo, "Found 必须原样携带读到的实体"),
+            other => panic!("读到实体却落进 {other:?} ⇒ 快照值在归一层被丢掉"),
+        }
+        // ② 这一行确实不在 ⇒ Absent，且不带故障文案（否则 DELETE 的幂等路径每轮刷 WARN）
+        match snapshot_outcome(Err::<serde_json::Value, _>(ServiceError::not_found(
+            "不存在",
+        ))) {
+            SnapshotRead::Absent => {}
+            other => panic!("「没有这一行」落进 {other:?} ⇒ 正常结局被当成故障留痕"),
+        }
+        // ③ 读不出来 ⇒ Unreadable，且原因里必须看得见码值与文案（可归因，不是一个「失败」）
+        match snapshot_outcome(Err::<serde_json::Value, _>(ServiceError::new(
+            503,
+            "连接池耗尽",
+        ))) {
+            SnapshotRead::Unreadable(why) => {
+                assert!(why.contains("503"), "留痕里看不见码值 ⇒ 无法归因：{why}");
+                assert!(why.contains("连接池耗尽"), "留痕里看不见原因：{why}");
+            }
+            other => panic!("故障被折成 {other:?} ⇒ 在审计面上与「没有这一行」逐字节同形"),
+        }
+        // ④ 序列化失败同样算 Unreadable，**绝不**产出 `Some(Value::Null)`
+        //（旧写法的 `unwrap_or_default()` 会落库成字符串 "null"，界面显示 null）
+        match snapshot_outcome(Ok::<_, ServiceError>(AlwaysFails)) {
+            SnapshotRead::Unreadable(why) => {
+                assert!(why.contains("序列化失败"), "留痕没说是哪一腿坏了：{why}")
+            }
+            other => panic!("序列化失败落进 {other:?} ⇒ 又被折成了正常值"),
+        }
+    }
+
+    /// 「404 ⇒ 这一行不存在」是一条**关系**，不是记住的数字（72(a)）。
+    ///
+    /// `ServiceError::not_found` 的码值若被改动，本锁与 `SNAPSHOT_NOT_FOUND_CODE` 一起红；
+    /// 少了这一条，读侧就会把真故障读成「不存在」（静默）或把正常幂等 DELETE 刷成 WARN（噪声），
+    /// 两个方向都由这里拦住。
+    #[test]
+    fn the_absent_arm_follows_the_not_found_constructor() {
+        assert_eq!(
+            ServiceError::not_found("x").code,
+            SNAPSHOT_NOT_FOUND_CODE,
+            "`ServiceError::not_found` 的码值变了 ⇒ 读侧的「这一行不存在」判据必须同批改"
+        );
+        // 反向：其余构造器都不得落进这个码，否则故障被 Absent 吞掉
+        for other in [
+            ServiceError::internal("x").code,
+            ServiceError::bad_request("x").code,
+            ServiceError::forbidden("x").code,
+            ServiceError::unauthorized("x").code,
+        ] {
+            assert_ne!(
+                other, SNAPSHOT_NOT_FOUND_CODE,
+                "码值 {other} 与「不存在」撞了"
+            );
+        }
+        // 越权（403）在快照读点上结构上到不了（全部按平台视角调用）；
+        // 真到了也只能算「读不出来」——方向取「向留痕倾斜」（69(a)），不为其单开一档。
+        assert!(
+            matches!(
+                snapshot_outcome(Err::<serde_json::Value, _>(ServiceError::forbidden("x"))),
+                SnapshotRead::Unreadable(_)
+            ),
+            "非 404 的错误必须算读不出来"
+        );
+    }
+
+    /// `oper_diff` 的三种形状必须互不相同（b155 项 3⑥ 的另一半：确认没变 ≠ 算不出来）。
+    #[test]
+    fn confirmed_no_change_is_not_the_same_shape_as_no_authority() {
+        let a = serde_json::json!({ "userName": "x", "status": "0" });
+        // ① 两侧都是对象且逐字段相同 ⇒ "[]"（服务端**确认**无变化）
+        assert_eq!(
+            compute_field_diff(&a, &a),
+            "[]",
+            "确认无变化必须写空数组：空串在前端等于「本条没有权威 diff」⇒ 静默回退启发式"
+        );
+        // ② 真有变化 ⇒ 非空数组，且只记变化的字段
+        let b = serde_json::json!({ "userName": "y", "status": "0" });
+        let raw = compute_field_diff(&a, &b);
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("② 必须是合法 JSON 数组：{raw}（{e}）"));
+        assert_eq!(parsed.len(), 1, "只应记 userName，实测 {raw}");
+        assert_eq!(parsed[0]["field"], "userName");
+        // ③ 有一侧不是对象 ⇒ 空串 =「算不出权威 diff」，前端据此才允许回退
+        assert_eq!(
+            compute_field_diff(&serde_json::Value::Null, &a),
+            String::new(),
+            "非对象输入不得被写成「确认无变化」"
+        );
+        assert_eq!(
+            compute_field_diff(&a, &serde_json::json!([1, 2])),
+            String::new(),
+            "数组侧同样算「没有权威结果」"
+        );
+        // ④ 敏感字段两向：新旧都遮蔽，明文不得进审计
+        let p1 = serde_json::json!({ "newPassword": "old-secret" });
+        let p2 = serde_json::json!({ "newPassword": "new-secret" });
+        let masked = compute_field_diff(&p1, &p2);
+        assert!(
+            masked.contains("***") && !masked.contains("secret"),
+            "口令明文进审计：{masked}"
+        );
+    }
+
+    /// 审计快照的读取面**不得再把失败折成正常值**，且两处消费点都必须接在留痕出口上。
+    ///
+    /// 五条腿各自独立（放宽任一条只红它自己那一支，其余照常绿）：
+    /// ① `fetch_snapshot_value` 体内折叠形态 0 处（用共用尺 `fold_scan`，不另写一份 ㉘）；
+    /// ② 分派臂数 == 结局归一调用数（新增一条前缀却绕开归一 ⇒ 红），面另有下限（⑥）；
+    /// ③ 留痕出口必须在读取出口**体内**被调用（全文 contains 会被隔壁洗绿，㉔②）；
+    /// ④ 两处消费点各自必须经唯一出口（"文件里出现过一次"顶不了两处，66(c)）；
+    /// ⑤ `fetch_snapshot_value` 的直接调用点恰为「定义 + 唯一出口」两处 ⇒ 无人绕过留痕。
+    /// 外加 ⑥ 结局枚举每一臂都有生产消费点（㉜(a)：加了臂没接线 = 恒不生效的静默通道）。
+    #[test]
+    fn audit_snapshot_reads_must_not_fold_failures() {
+        use crate::common::{fold_scan, prod_scan};
+        let scan = prod_scan::Scan::default();
+        let text = prod_scan::prod_file("src/middleware/oper_log.rs", &scan).text();
+        let masked = prod_scan::masked_body_source(&text);
+        let squeeze = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
+        let body_of = |sig: &str| -> String {
+            prod_scan::fn_body(&text, sig).unwrap_or_else(|| {
+                panic!("取不到 `{sig}` 的函数体 ⇒ 它被改名或整段删除，这条锁已经没人钉住")
+            })
+        };
+
+        // —— ① 折叠形态 0 处 + 共用尺的活性反证
+        let fetch_body = body_of("async fn fetch_snapshot_value");
+        let hazards = fold_scan::folds_errors_into_defaults(&fetch_body);
+        assert!(
+            hazards.is_empty(),
+            "快照分派里又出现把 Err 折成正常值的形状：{hazards:?}——\
+             「读不出来」会与「没有这一行」在审计面上同形（b155 项 3⑥ 立的案）"
+        );
+        let old_shape = "state.user_service.get_user_by_id(id).await.ok()\n    .map(|vo| serde_json::to_value(&vo).unwrap_or_default());";
+        assert_eq!(
+            fold_scan::folds_errors_into_defaults(old_shape).len(),
+            2,
+            "共用尺抓不住被修掉的旧形状 ⇒ ① 这一条恒真（前言 ⑥）"
+        );
+
+        // —— ② 臂数与归一调用数的关系（面由事实派生，下限只问"是不是空转"）
+        let arms = fetch_body.matches("starts_with(").count();
+        let routed = fetch_body.matches("snapshot_outcome(").count();
+        assert!(
+            arms >= 8,
+            "快照分派面只有 {arms} 条 ⇒ 采集面坏了，本轮这条锁不作数（扫少了 ≠ 干净）"
+        );
+        assert_eq!(
+            arms, routed,
+            "{arms} 条路径前缀里有 {routed} 条走了结局归一 ⇒ 有臂把失败又折回了一个正常值"
+        );
+
+        // —— ③ 留痕必须在出口体内被调用，且"只 match Found"的写法必须判缺口
+        let audit_body = body_of("async fn read_snapshot_for_audit");
+        let gap_call = concat!("report_snapshot_gap(", "oper_url, id, &why)");
+        assert!(
+            squeeze(&audit_body).contains(&squeeze(gap_call)),
+            "`read_snapshot_for_audit` 没接留痕出口 ⇒ 「读不出来」重新变成静默"
+        );
+        let silent_body = "{ match fetch_snapshot_value(state, oper_url, id).await { \
+                            Some(SnapshotRead::Found(v)) => Some(v), _ => None } }";
+        assert!(
+            !squeeze(silent_body).contains(&squeeze(gap_call)),
+            "反例没被判成缺口 ⇒ ③ 这条腿恒真（它声称要挡的正是这一形状）"
+        );
+
+        // —— ④ 两处消费点各自接线（作用域取各自的函数体，不按全文"出现过"）
+        let exit_needle = concat!("read_snapshot_for_", "audit(");
+        for sig in [
+            "async fn capture_before_snapshot",
+            "pub async fn oper_log_middleware",
+        ] {
+            let body = body_of(sig);
+            assert!(
+                squeeze(&body).contains(&squeeze(exit_needle)),
+                "`{sig}` 没有经唯一出口读快照 ⇒ 它拿到的是未归一的结局，留痕在这一支上缺席"
+            );
+        }
+        assert!(
+            !squeeze(&body_of("fn snapshot_outcome")).contains(&squeeze(exit_needle)),
+            "反例（归一函数自己）不得被算成消费点 ⇒ 否则这一腿恒真"
+        );
+
+        // —— ⑤ 不得有第三处绕过出口直接调分派函数
+        let bypass = masked.matches("fetch_snapshot_value(").count();
+        assert_eq!(
+            bypass, 2,
+            "`fetch_snapshot_value` 的调用点必须恰为「定义 + 唯一出口」两处，实测 {bypass} \
+             ⇒ 有新增消费者绕过留痕出口（留痕住出口内部，绕过它就等于没有留痕）"
+        );
+
+        // —— ⑥ 结局枚举的每一臂都必须有生产消费点（臂名由声明段派生，不手抄）
+        let enum_body = body_of("enum SnapshotRead {");
+        let variants: Vec<&str> = enum_body
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('}'))
+            .map(|l| l.split(|c: char| !c.is_alphanumeric()).next().unwrap_or(""))
+            // 只认真正的臂名：大写字母开头（文档注释里的中文行首字符不是大写，天然被排除）
+            .filter(|l| !l.is_empty() && l.chars().next().is_some_and(|c| c.is_uppercase()))
+            .filter(|l| *l != "SnapshotRead")
+            .collect();
+        let wired = |name: &str| masked.matches(&format!("SnapshotRead::{name}")).count();
+        assert!(
+            variants.len() >= 3,
+            "结局枚举只解出 {} 个臂 ⇒ 声明段解析坏了，本条不作数（扫少了 ≠ 干净）",
+            variants.len()
+        );
+        for name in variants {
+            assert!(
+                wired(name) >= 1,
+                "结局 `{name}` 在声明之外没有任何生产消费点 ⇒ 它是一条恒不生效的臂（㉜(a)：\
+                 加了臂没接线，读取面看着三分、实际仍走同一支）"
+            );
+        }
+        // 正控的对头：计数器不得"对任何名字都返回非零"，否则上面三条恒真
+        assert_eq!(wired("NeverWiredArm"), 0, "消费点计数器坏了 ⇒ ⑥ 这一条恒真");
     }
 }

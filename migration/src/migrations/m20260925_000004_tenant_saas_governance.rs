@@ -18,17 +18,22 @@
 //!      安全项 → `platform_only`；可下放项 → `platform_default`。
 //!
 //! 幂等：列存在性探测后 ALTER（sqlite pragma / pg·mysql information_schema）；
-//! 删索引用方言分支（sqlite/pg `DROP INDEX IF EXISTS`，mysql 先查 information_schema）；
-//! 建索引复用 `execute_index_ddl_ic`。**唯一索引创建失败只告警不阻断**
-//! （存量数据可能存在同租户重复 key，属数据问题，不应阻断启动/迁移）。
+//! 删索引走跨迁移唯一实现 [`crate::drop_index_idempotent`]（b155 项 3 之前本文件与
+//! `_000005` 各带一份私有副本，副本用 `COUNT(*)…unwrap_or(0)` 判存在 ⇒ 探测失败被折成
+//! 「索引不存在」⇒ 跳过删除 ⇒ 旧单列全局唯一原样留着而迁移记账成功）；
+//! 建索引走 [`crate::create_unique_index_tolerant`]（同一族的两份私有副本一并收编）。
+//! **唯一索引创建失败只告警不阻断**（存量数据可能存在同租户重复 key，属数据问题，
+//! 不应阻断启动/迁移）。
 //! `sys_oper_log.target_tenant_id` 由另一条代码链路写入，本迁移不碰实体。
 
-use crate::IndexDdlExt;
 use governance::{keys_with_coverage, Coverage};
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::Statement;
 
 pub struct Migration;
+
+/// 本迁移在共享 DDL 工具留痕里的身份（`migration::create_unique_index_tolerant` 的 label）。
+const LABEL: &str = "m20260925_000004";
 
 /// 判断当前数据库是否为 SQLite
 fn is_sqlite(manager: &SchemaManager<'_>) -> bool {
@@ -48,6 +53,12 @@ fn is_postgres(manager: &SchemaManager<'_>) -> bool {
 
 /// 幂等加列：存在性探测后 `ALTER TABLE ADD COLUMN`（三方言）。
 /// `column_def` 为列类型 + 约束，如 `VARCHAR(32) NOT NULL DEFAULT 'platform_only'`。
+///
+/// 大小写与模式口径与仓内其余探测对齐，理由见
+/// `m20260925_000001_multitenant_phase2::ensure_tenant_column` 的文档（同一族，不重述）：
+/// SQLite 侧 `lower(name) = lower('…')` 对齐 `eq_ignore_ascii_case`；
+/// PG 侧必须带 `table_schema = current_schema()`，否则别处的同名列会把"缺列"读成"有列"，
+/// 补列被静默跳过。
 async fn ensure_column(
     manager: &SchemaManager<'_>,
     table: &str,
@@ -56,11 +67,15 @@ async fn ensure_column(
 ) -> Result<(), DbErr> {
     let conn = manager.get_connection();
     let exists_sql = if is_sqlite(manager) {
-        format!("SELECT COUNT(*) AS n FROM pragma_table_info('{table}') WHERE name = '{column}'")
+        format!(
+            "SELECT COUNT(*) AS n FROM pragma_table_info('{table}') \
+             WHERE lower(name) = lower('{column}')"
+        )
     } else if is_postgres(manager) {
         format!(
             "SELECT COUNT(*) AS n FROM information_schema.columns \
-             WHERE table_name = '{table}' AND column_name = '{column}'"
+             WHERE table_schema = current_schema() AND table_name = '{table}' \
+               AND column_name = '{column}'"
         )
     } else {
         format!(
@@ -74,14 +89,7 @@ async fn ensure_column(
             exists_sql,
         ))
         .await?;
-    let exists = row
-        .map(|r| {
-            r.try_get::<i64>("", "n")
-                .or_else(|_| r.try_get::<i32>("", "n").map(i64::from))
-                .unwrap_or(0)
-        })
-        .unwrap_or(0)
-        > 0;
+    let exists = crate::probe_count(row, "n")? > 0;
     if exists {
         return Ok(());
     }
@@ -89,60 +97,6 @@ async fn ensure_column(
         "ALTER TABLE {table} ADD COLUMN {column} {column_def}"
     ))
     .await?;
-    Ok(())
-}
-
-/// 幂等删索引（三方言）：sqlite/pg 直接 `DROP INDEX IF EXISTS`；
-/// MySQL 无该从句，先查 information_schema.statistics 判存在再
-/// `DROP INDEX <idx> ON <table>`。
-async fn drop_index_idempotent(
-    manager: &SchemaManager<'_>,
-    table: &str,
-    index: &str,
-) -> Result<(), DbErr> {
-    let conn = manager.get_connection();
-    if is_sqlite(manager) || is_postgres(manager) {
-        conn.execute_unprepared(&format!("DROP INDEX IF EXISTS {index}"))
-            .await?;
-        return Ok(());
-    }
-    let row = conn
-        .query_one_raw(Statement::from_string(
-            conn.get_database_backend(),
-            format!(
-                "SELECT COUNT(*) AS n FROM information_schema.statistics \
-                 WHERE table_schema = DATABASE() AND table_name = '{table}' AND index_name = '{index}'"
-            ),
-        ))
-        .await?;
-    let exists = row
-        .map(|r| {
-            r.try_get::<i64>("", "n")
-                .or_else(|_| r.try_get::<i32>("", "n").map(i64::from))
-                .unwrap_or(0)
-        })
-        .unwrap_or(0)
-        > 0;
-    if exists {
-        conn.execute_unprepared(&format!("DROP INDEX {index} ON {table}"))
-            .await?;
-    }
-    Ok(())
-}
-
-/// 建唯一索引：失败只告警不阻断（存量数据同租户重复 key 属数据问题）。
-async fn create_unique_index_tolerant(
-    manager: &SchemaManager<'_>,
-    table: &str,
-    index: &str,
-    columns: &str,
-) -> Result<(), DbErr> {
-    let sql = format!("CREATE UNIQUE INDEX {index} ON {table} ({columns})");
-    if let Err(e) = manager.get_connection().execute_index_ddl_ic(&sql).await {
-        eprintln!(
-            "[migration m20260925_000004] 唯一索引 {index} 创建失败（存量数据可能存在同租户重复，已跳过不阻断启动）: {e}"
-        );
-    }
     Ok(())
 }
 
@@ -223,8 +177,8 @@ impl MigrationTrait for Migration {
                 "tenant_id, dict_type",
             ),
         ] {
-            drop_index_idempotent(manager, table, old_index).await?;
-            create_unique_index_tolerant(manager, table, new_index, cols).await?;
+            crate::drop_index_idempotent(conn, table, old_index).await?;
+            crate::create_unique_index_tolerant(conn, LABEL, table, new_index, cols).await?;
         }
 
         // ---- 4. config 治理元数据 seed（幂等 UPDATE，只改治理列，不动 config_value）----
@@ -282,12 +236,8 @@ impl MigrationTrait for Migration {
                 "dict_type",
             ),
         ] {
-            drop_index_idempotent(manager, table, new_index).await?;
-            let _ = conn
-                .execute_index_ddl_ic(&format!(
-                    "CREATE UNIQUE INDEX {old_index} ON {table} ({old_col})"
-                ))
-                .await;
+            crate::drop_index_idempotent(conn, table, new_index).await?;
+            crate::create_unique_index_tolerant(conn, LABEL, table, old_index, old_col).await?;
         }
         for (table, column) in [
             ("sys_config", "visible_to_tenant"),

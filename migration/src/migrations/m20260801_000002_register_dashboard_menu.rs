@@ -75,13 +75,17 @@ impl MigrationTrait for Migration {
                 [],
             ))
             .await?
-            .map(|row| row.try_get_by_index::<i64>(0).unwrap_or(0));
+            .map(|row| row.try_get_by_index::<i64>(0))
+            .transpose()?;
 
         if existing.is_some() {
             return Ok(()); // 已存在，跳过
         }
 
         // 2. 获取下一个 menu_id
+        // `COALESCE(MAX(..),0)+1` 必然回一行；读不出来（无行 / 解码失败）时**中止迁移**，
+        // 不得回退成一个硬编码 id——那会把菜单插到别的编号上，而记账显示"迁移成功"
+        //（b155 项 3：此前这里折成 2043）。
         let next_id: i64 = conn
             .query_one_raw(Statement::from_sql_and_values(
                 backend,
@@ -89,8 +93,9 @@ impl MigrationTrait for Migration {
                 [],
             ))
             .await?
-            .map(|row| row.try_get_by_index::<i64>(0).unwrap_or(2043))
-            .unwrap_or(2043);
+            .map(|row| row.try_get_by_index::<i64>(0))
+            .transpose()?
+            .ok_or_else(|| DbErr::Custom("取不到下一个 menu_id ⇒ 中止，不得猜一个".into()))?;
 
         // 3. 插入菜单（含 i18n_key='menu.dashboard'，确保语言切换时菜单名能正确翻译）
         // 多数据库兼容：SQLite 用预计算时间字符串，MySQL/PostgreSQL 用 NOW()

@@ -15,88 +15,21 @@
 //! **不包含** `sys_tenant.tenant_code` / `sys_tenant_domain.domain`：二者是平台全局语义
 //! （租户短码、域名在全平台范围内必须唯一），保持单列唯一索引，属正确设计。
 //!
-//! 幂等：删索引用方言分支（sqlite/pg `DROP INDEX IF EXISTS`，mysql 先查
-//! information_schema）；建索引复用 `execute_index_ddl_ic`。**唯一索引创建失败只告警
+//! 幂等：删索引与建索引都走跨迁移唯一实现 [`crate::drop_index_idempotent`] /
+//! [`crate::create_unique_index_tolerant`]（此前本文件与 `_000004` 各带一份逐字副本，
+//! 副本用 `COUNT(*)…unwrap_or(0)` 判存在 ⇒ 探测失败被折成「索引不存在」⇒ 跳过删除 ⇒
+//! 旧单列全局唯一原样留着而迁移记账成功，见 b155 项 3）。**唯一索引创建失败只告警
 //! 不阻断**（存量数据可能存在同租户重复键，属数据问题，不应阻断启动/迁移）。
 //!
 //! 本迁移与 `src/initialize/mod.rs::ensure_tenant_unique_scope` 为**双写**关系
 //! （存量库启动不跑 `Migrator::up`，由 AppInitializer 幂等兜底）——修改时必须两处同步。
 
-use crate::IndexDdlExt;
 use sea_orm_migration::prelude::*;
-use sea_orm_migration::sea_orm::Statement;
 
 pub struct Migration;
 
-/// 判断当前数据库是否为 SQLite
-fn is_sqlite(manager: &SchemaManager<'_>) -> bool {
-    matches!(
-        manager.get_connection().get_database_backend(),
-        sea_orm_migration::sea_orm::DatabaseBackend::Sqlite
-    )
-}
-
-/// 判断当前数据库是否为 PostgreSQL
-fn is_postgres(manager: &SchemaManager<'_>) -> bool {
-    matches!(
-        manager.get_connection().get_database_backend(),
-        sea_orm_migration::sea_orm::DatabaseBackend::Postgres
-    )
-}
-
-/// 幂等删索引（三方言）：sqlite/pg 直接 `DROP INDEX IF EXISTS`；
-/// MySQL 无该从句，先查 information_schema.statistics 判存在再
-/// `DROP INDEX <idx> ON <table>`。
-async fn drop_index_idempotent(
-    manager: &SchemaManager<'_>,
-    table: &str,
-    index: &str,
-) -> Result<(), DbErr> {
-    let conn = manager.get_connection();
-    if is_sqlite(manager) || is_postgres(manager) {
-        conn.execute_unprepared(&format!("DROP INDEX IF EXISTS {index}"))
-            .await?;
-        return Ok(());
-    }
-    let row = conn
-        .query_one_raw(Statement::from_string(
-            conn.get_database_backend(),
-            format!(
-                "SELECT COUNT(*) AS n FROM information_schema.statistics \
-                 WHERE table_schema = DATABASE() AND table_name = '{table}' AND index_name = '{index}'"
-            ),
-        ))
-        .await?;
-    let exists = row
-        .map(|r| {
-            r.try_get::<i64>("", "n")
-                .or_else(|_| r.try_get::<i32>("", "n").map(i64::from))
-                .unwrap_or(0)
-        })
-        .unwrap_or(0)
-        > 0;
-    if exists {
-        conn.execute_unprepared(&format!("DROP INDEX {index} ON {table}"))
-            .await?;
-    }
-    Ok(())
-}
-
-/// 建唯一索引：失败只告警不阻断（存量数据同租户重复键属数据问题）。
-async fn create_unique_index_tolerant(
-    manager: &SchemaManager<'_>,
-    table: &str,
-    index: &str,
-    columns: &str,
-) -> Result<(), DbErr> {
-    let sql = format!("CREATE UNIQUE INDEX {index} ON {table} ({columns})");
-    if let Err(e) = manager.get_connection().execute_index_ddl_ic(&sql).await {
-        eprintln!(
-            "[migration m20260925_000005] 唯一索引 {index} 创建失败（存量数据可能存在同租户重复，已跳过不阻断启动）: {e}"
-        );
-    }
-    Ok(())
-}
+/// 本迁移在共享 DDL 工具留痕里的身份（`migration::create_unique_index_tolerant` 的 label）。
+const LABEL: &str = "m20260925_000005";
 
 /// 待租户化的唯一域：(表, 旧单列唯一索引, 旧索引列, 新复合唯一索引, 复合列)
 const UNIQUE_SCOPES: &[(&str, &str, &str, &str, &str)] = &[
@@ -125,17 +58,19 @@ impl MigrationName for Migration {
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
         for (table, old_index, _old_cols, new_index, new_cols) in UNIQUE_SCOPES {
-            drop_index_idempotent(manager, table, old_index).await?;
-            create_unique_index_tolerant(manager, table, new_index, new_cols).await?;
+            crate::drop_index_idempotent(conn, table, old_index).await?;
+            crate::create_unique_index_tolerant(conn, LABEL, table, new_index, new_cols).await?;
         }
         Ok(())
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
         for (table, old_index, old_cols, new_index, _new_cols) in UNIQUE_SCOPES {
-            drop_index_idempotent(manager, table, new_index).await?;
-            create_unique_index_tolerant(manager, table, old_index, old_cols).await?;
+            crate::drop_index_idempotent(conn, table, new_index).await?;
+            crate::create_unique_index_tolerant(conn, LABEL, table, old_index, old_cols).await?;
         }
         Ok(())
     }

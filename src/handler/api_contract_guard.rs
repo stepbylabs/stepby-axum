@@ -2116,6 +2116,90 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
     /// 不写"同上""历史遗留"这类跨条目指代。
     const TRY_GET_FOLD_DEBTS: &[FoldDebt] = &[];
 
+    /// 折叠判据的采集根（**本体与面自证共用同一份**：写两遍就有两个严格度，前言 ㉘）。
+    /// `migration/src` 是 b155 项 3 新纳入的根——迁移侧同样在用裸 SQL 判存在性，而它把
+    /// 「读不出来」折成「不存在」之后紧接着发的是**改 schema 的语句**，且一次性迁移不重试。
+    const FOLD_SCAN_ROOTS: &[&str] = &["src", "migration/src"];
+
+    /// 跨 crate 采集面的**关系型**活性来源：迁移清单 `mod.rs` 编译期嵌入，不记数字
+    /// （前言 72(a)：记下来的数漂的时候不报错；⑬：锁的输入必须实测）。
+    const MIGRATION_MODS: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/migration/src/migrations/mod.rs"
+    ));
+
+    /// 迁移清单里"承诺至少 N 处调用两个唯一出口"的消费者（`(文件, 删除侧, 建索引侧)`）。
+    ///
+    /// 下限取 2 = `up()` 与 `down()` 各一处；将来在同一迁移里多接一张表只会多不会少。
+    /// 这两份是**承诺面**（谁必须走通道），与 `probe_ddl_gaps` 的派生面（谁写了探测 SQL）
+    /// 是两个问题，刻意分开设：合并成一栏就退回"最松的那个当尺"（㉗）。
+    const MIGRATION_DDL_CONSUMERS: &[(&str, usize, usize)] = &[
+        (
+            "migration/src/migrations/m20260925_000004_tenant_saas_governance.rs",
+            2,
+            2,
+        ),
+        (
+            "migration/src/migrations/m20260925_000005_tenant_unique_scope.rs",
+            2,
+            2,
+        ),
+    ];
+
+    /// 从 `migrations/mod.rs` 的正文里抽出它声明的迁移模块文件名。
+    /// 只认 `pub mod m…;` 这一种真实形状（该文件里另有 `pub use` 与注释行）。
+    fn declared_migration_paths(text: &str) -> Vec<String> {
+        text.lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                let rest = line.strip_prefix("pub mod ")?;
+                let name = rest.trim_end_matches(';').trim();
+                (name.starts_with('m')
+                    && name.ends_with(|c: char| c.is_ascii_digit() || c.is_alphabetic()))
+                .then(|| format!("migration/src/migrations/{name}.rs"))
+            })
+            .collect()
+    }
+
+    /// 跨 crate 采集面的**活性自证**（`raw_sql_decoding_must_not_fold_errors` 与
+    /// `migration_probe_ddl_is_single_source_and_not_folded` 共用一份，㉘）。
+    ///
+    /// 两条方向刻意不合并：
+    /// ① 只判相等 ⇒ "改名 + 漏登记"两个错误互相抵掉、总数照旧；
+    /// ② 只判逐名 ⇒ 清单解析坏掉时声明集合为空、判据恒绿（⑯(c) 的反面：先证明输入非空）。
+    ///
+    /// 关系而不是数字：`migration/src` 这一根"没生效"与"迁移侧本来干净"在报告里逐字节
+    /// 同形（前言 ⑥/⑬），所以不写下限常量，写"清单声明数 == 进面的迁移模块数"。
+    fn migration_face_gaps(face_rels: &[&str], declared: &[String]) -> Vec<String> {
+        let mut gaps = Vec::new();
+        let face_modules = face_rels
+            .iter()
+            .filter(|p| **p != "migration/src/migrations/mod.rs")
+            .count();
+        if face_modules != declared.len() {
+            gaps.push(format!(
+                "迁移侧采集面有 {face_modules} 个迁移文件，而 `migrations/mod.rs` 声明了 {} 个 \
+                 `pub mod m…` ⇒ 两边不同数（面少于声明 ⇒ `migration/src` 这根坏了、迁移侧的读点 \
+                 不在判据视野内；面多于声明 ⇒ 有文件漏登记，另有 `migration_registry` 锁判它）。",
+                declared.len()
+            ));
+        }
+        let missing: Vec<&str> = declared
+            .iter()
+            .filter(|p| !face_rels.iter().any(|r| r == *p))
+            .map(|p| p.as_str())
+            .collect();
+        if !missing.is_empty() {
+            gaps.push(format!(
+                "清单声明的迁移模块有 {} 个不在采集面里（首例 {:?}）⇒ 采集根坏了或文件被挪走，\
+                 此时「迁移侧 0 处」读起来像结论、实际是空集算术（前言 ⑥）。",
+                missing.len(),
+                missing.first()
+            ));
+        }
+        gaps
+    }
+
     #[test]
     fn raw_sql_decoding_must_not_fold_errors() {
         let mut problems: Vec<String> = Vec::new();
@@ -2162,12 +2246,31 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
             }
         }
 
-        // ② 欠账面：全生产码的被折读点与登记表逐文件对账
-        let files = to_rel_pairs(prod_scan::prod_files(&scan_cfg(SELF_EXCLUDE, &["src"])));
+        // ② 欠账面：全生产码的被折读点与登记表逐文件对账。
+        // b155 项 3 把 `migration/src` 一起纳入：迁移侧同样在用裸 SQL 判存在性，而它折叠的
+        // 后果比业务侧更不可逆（一次性迁移不重试 ⇒ 旧索引/缺列永久留着）。
+        let files = to_rel_pairs(prod_scan::prod_files(&scan_cfg(
+            SELF_EXCLUDE,
+            FOLD_SCAN_ROOTS,
+        )));
         assert!(
             files.len() > 300,
             "采集面必须覆盖全仓生产码（实际 {} 个文件，过小说明遍历坏了）",
             files.len()
+        );
+        // ②a 跨 crate 的**新根**必须有活性证明。关系与两条方向的取舍写在
+        // `migration_face_gaps`（与探测 DDL 判据共用一份，㉘）。
+        let migration_face: Vec<&str> = files
+            .iter()
+            .filter(|(rel, _)| rel.starts_with("migration/src/migrations/"))
+            .map(|(rel, _)| rel.as_str())
+            .collect();
+        let declared = declared_migration_paths(MIGRATION_MODS);
+        let face_gaps = migration_face_gaps(&migration_face, &declared);
+        assert!(
+            face_gaps.is_empty(),
+            "迁移侧采集面的活性自证不过 ⇒ 本轮的折叠计数不作数：{}",
+            face_gaps.join(" ")
         );
         // ①c 消费者面自证：两张表的并集必须**恰好**等于"生产码里真的调用了通道"的文件集合。
         // 只判"登记过的文件接线够不够"是不够的：新增消费者而不登记，它的接线数从此没人判
@@ -2245,11 +2348,12 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
         let registered_total: usize = TRY_GET_FOLD_DEBTS.iter().map(|d| d.count).sum();
         println!(
             "try_get 折叠欠账：实测 {measured_total} 处 / 登记 {registered_total} 处 / \
-             有欠账的文件 {} 个（登记 {} 条）/ 读点 {receiver_sites} / 采集面 {} 文件 / \
+             有欠账的文件 {} 个（登记 {} 条）/ 读点 {receiver_sites} / 采集面 {} 文件（迁移侧 {}）/ \
              通道消费者 {} 个文件（登记 {} 条）",
             measured.len(),
             TRY_GET_FOLD_DEBTS.len(),
             files.len(),
+            migration_face.len(),
             consumers.len(),
             registered.len()
         );
@@ -2360,6 +2464,79 @@ pub fn f(row: &QueryResult) -> i64 {
             code_wiring_count("pub fn f() {}\n"),
             0,
             "⑦c 没有接线就是 0，不得凭空给数"
+        );
+        // ⑧ 跨 crate 采集面的活性尺读的是**清单正文**，所以它自己也要双向：
+        //    只判"真实清单非空"的话，抽取器改成永远返回空集 ⇒ `face_modules == 0` 不成立、
+        //    红在相等式上而不是红在"这条腿坏了"，人会把产品签成缺陷（⑨）。
+        let synth = "\
+// pub mod m99999999_000001_comment_only;
+pub mod m20260101_000001_alpha;
+pub mod m20260102_000002_beta;
+pub use m20260101_000001_alpha::Migration;
+mod tests;
+";
+        let got = declared_migration_paths(synth);
+        assert_eq!(
+            got,
+            vec![
+                "migration/src/migrations/m20260101_000001_alpha.rs".to_string(),
+                "migration/src/migrations/m20260102_000002_beta.rs".to_string(),
+            ],
+            "⑧a 只认 `pub mod m…;` 声明行：注释、`pub use`、非 pub 的 `mod tests;` 一律不进清单"
+        );
+        assert!(
+            declared_migration_paths("pub struct Migrator;\n").is_empty(),
+            "⑧b 没有声明就是空集，不得凭空给数（空集会让相等式自己红，而不是被这条腿归因）"
+        );
+        // ⑧c 真实清单必须**非空**：这条是"相等式不会在两侧同时坏成 0==0"的前提。
+        // 取的是粗下限（与 `seed_diff.py` 的 `MIN_ON_DISK_MIGRATIONS`、上面的 `files.len() > 300`
+        // 同一口径），承重判据仍是上一条的相等式——下限只负责"抽取器整体坏了"这一型。
+        assert!(
+            declared_migration_paths(MIGRATION_MODS).len() > 100,
+            "真实 `migrations/mod.rs` 只抽出 {} 条声明 ⇒ 清单形状变了或嵌入路径取错文件，\
+             此时相等式两边可能同时是 0，跨 crate 采集根就失去了活性证明",
+            declared_migration_paths(MIGRATION_MODS).len()
+        );
+        // ⑨ `migration_face_gaps` 的两条方向必须**各自**可证伪（它现在被两把锁共用，㉘）。
+        //    关键在于"互相抵掉"那一型：面里多一枚没登记的、少一枚登记过的，**总数相等**，
+        //    只判相等式就恒绿——那正是 ⑧ 注释里写的坏法，必须有一条用例真的把它钉住。
+        let mod_line = "migration/src/migrations/mod.rs";
+        let a = "migration/src/migrations/m20260101_000001_alpha.rs";
+        let extra = "migration/src/migrations/m20991231_99999999_extra.rs";
+        let one = |p: &str| -> String { p.to_string() };
+        let gaps_of = |face: &[&str], declared: &[String]| migration_face_gaps(face, declared);
+        assert!(
+            gaps_of(&[mod_line, a], &[one(a)]).is_empty(),
+            "⑨a 形状对上的面与清单不得报（否则每轮必红，结局是被放宽，⑯(c)）"
+        );
+        let only_count = gaps_of(&[mod_line, a, extra], &[one(a)]);
+        assert_eq!(
+            only_count.len(),
+            1,
+            "⑨b 面多于清单 ⇒ 只该报相等式，实测 {only_count:?}"
+        );
+        assert!(
+            only_count[0].contains("两边不同数"),
+            "⑨b 的文案必须能归因到相等式这一支，实测 {:?}",
+            only_count[0]
+        );
+        let only_name = gaps_of(&[mod_line, extra], &[one(a)]);
+        assert_eq!(
+            only_name.len(),
+            1,
+            "⑨c 「多一枚没登记的 + 少一枚登记过的」总数相等 ⇒ 相等式放行，逐名必须抓住它，\
+             实测 {only_name:?}"
+        );
+        assert!(
+            only_name[0].contains("不在采集面里"),
+            "⑨c 的文案必须归因到逐名这一支，实测 {:?}",
+            only_name[0]
+        );
+        assert!(
+            gaps_of(&[mod_line], &[]).is_empty(),
+            "⑨d 清单抽取器坏成空集时，本函数**必须不报**（0 == 0 恒成立）——\
+             这就是 ⑧c 那条「真实清单必须非空」独立存在的全部理由：把两条腿并成一条，\
+             抽取器坏了就没人红"
         );
     }
 
@@ -2534,6 +2711,633 @@ pub fn f(row: &QueryResult) -> i64 {
                 "&consumers, &registered));"
             )),
             "消费者对账的结果必须被交进结论（纯函数有牙但没人咬 = 没接线，⑮）"
+        );
+    }
+
+    /// 逐行遮蔽**行注释**（等长折白）：刀口只能落在代码上，注释里的 SQL 形状不得决定判据（⑬）。
+    ///
+    /// 本面里 `information_schema.columns` 与 `current_schema()` 都同时出现在真字面量
+    /// **和**我新写的文档注释里 —— 不遮蔽注释，判据就会把一段解释读成一个探测。
+    /// 两条刻意的取向：
+    /// - **不**遮蔽以 `*` 开头的行：实测本仓 39 行代码（`*guard = Some(v)` 这类解引用赋值）
+    ///   以它开头，而没有任何块注释续行写着这些标记 —— 遮蔽它们等于把生产码剔出采集面，
+    ///   方向必须是"宁可多算生产码"（㉔/b84 派生排除口径）。
+    /// - 行尾注释**不**遮蔽（方向取"多报"）：把 SQL 写进行尾注释会被报成缺谓词，
+    ///   红得看得见、可归因；反过来若把它遮蔽掉，"这个谓词到底有没有发出去"就静默失踪了。
+    fn code_only_view(text: &str) -> String {
+        text.split_inclusive('\n')
+            .map(|line| {
+                if line.trim_start().starts_with("//") {
+                    let keep = line.len() - line.trim_end_matches(['\r', '\n']).len();
+                    let mut out = " ".repeat(line.len() - keep);
+                    out.push_str(&line[line.len() - keep..]);
+                    out
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect()
+    }
+
+    /// 取 `at` 所在的**字符串字面量**片段（按未转义的 `"` 定界）。
+    ///
+    /// 判"这一段 SQL 里有没有那个谓词"必须按字面量取：按整文件取会让一个文件里
+    /// 「PG 那支补了、MySQL 那支没补」的形状照常绿（66(c) 在作用域面上的同一件事）。
+    fn enclosing_string_literal(text: &str, at: usize) -> Option<&str> {
+        let before = text[..at].rfind('"')?;
+        let bytes = text.as_bytes();
+        let mut i = before + 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                return Some(&text[before + 1..i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// 列存在性探测的**方言谓词**判据（采集面只有迁移模块，见本体锁 ①）。
+    ///
+    /// 三条各自挡一种坏法，且**互不顶班**：
+    /// ④a SQLite 的 `pragma_table_info(…) WHERE name = '…'` 是**大小写敏感**比较，而列名比的是
+    ///    标识符 —— 仓内另外几份探测走 `eq_ignore_ascii_case`，同一个规则两个严格度就是 ㉘
+    ///    立过的那件事。大小写不同的存量列会被读成"不存在"，紧接着的 ALTER 撞 duplicate column。
+    /// ④b `information_schema.columns` 是**全库所有 schema** 的清单：PG 支不带 schema 谓词时，
+    ///    别处（同库另一 schema、测试临时 schema）的同名同列会把"缺列"读成"有列"，
+    ///    补列被**静默跳过** —— 探测成功、无错误、结构永远缺那一列。
+    /// ④c 四份 `has_column` 把谓词放进 `{schema}` 插值（`format!` 模板里根本没有
+    ///    `table_schema` 字面量，㉘"字符串形状锁看不见 format! 模板"），所以 ④b 放行它，
+    ///    但**该文件必须同时给出两个方言值** —— 否则"把两分支改成只剩 MySQL 那一支"
+    ///    这种退化在字面量上完全看不见。
+    fn column_probe_gaps(rel: &str, view: &str) -> Vec<String> {
+        let mut gaps = Vec::new();
+        let sqlite_marker = concat!("pragma", "_table_info(");
+        let cols_marker = concat!("information_schema.", "columns");
+        for (marker, kind) in [(sqlite_marker, "SQLite"), (cols_marker, "PG/MySQL")] {
+            let mut from = 0usize;
+            while let Some(rel_at) = view[from..].find(marker) {
+                let at = from + rel_at;
+                from = at + marker.len();
+                let Some(lit) = enclosing_string_literal(view, at) else {
+                    gaps.push(format!(
+                        "{rel} 的 {kind} 探测标记 {marker} 落在取不出边界的字符串之外 ⇒ 判据的输入形状坏了，\
+                         不得据此判任何结论"
+                    ));
+                    continue;
+                };
+                let squeezed = nospace(lit);
+                if kind == "SQLite" {
+                    // 表值函数形态才有 WHERE 过滤；`PRAGMA table_info(…)`（带空格那形）返回全部列、
+                    // 在 Rust 侧按 name 过滤，不走这一支。
+                    if squeezed.contains("WHERE") && !squeezed.contains("lower(name)") {
+                        gaps.push(format!(
+                            "{rel} 的 SQLite 列探测按**大小写敏感**比较列名（实测片段：{squeezed}）\
+                             ⇒ 与仓内 `eq_ignore_ascii_case` 那几份口径相反，存量库里大小写不同的\
+                             同名列会被读成「不存在」，紧接着发的是改 schema 的 ALTER"
+                        ));
+                    }
+                    continue;
+                }
+                let qualified = squeezed.contains("table_schema") || squeezed.contains("{schema}");
+                if !qualified {
+                    gaps.push(format!(
+                        "{rel} 的 {kind} 列探测缺 schema 谓词（实测片段：{squeezed}）\
+                         ⇒ `information_schema.columns` 是全库所有 schema 的清单，别处同名同列会把\
+                         「缺列」读成「有列」，补列被静默跳过且没有任何错误可归因"
+                    ));
+                } else if squeezed.contains("{schema}") {
+                    // 谓词住在插值里 ⇒ 只能判"两个方言值是否都还在册"
+                    if !view.contains("current_schema()") || !view.contains("DATABASE()") {
+                        gaps.push(format!(
+                            "{rel} 用 `{{schema}}` 插值补 schema 谓词，但文件里取不到\
+                             `current_schema()` 与 `DATABASE()` 两个方言值 ⇒ 两分支塌成一支时，\
+                             另一方言的探测静默失去限定"
+                        ));
+                    }
+                }
+            }
+        }
+        gaps
+    }
+
+    /// 迁移文件「探测型 DDL」的静态判据（**本体与合成夹具共用一份实现**，㉘）。
+    ///
+    /// 两个方向，各自挡一种坏法：
+    /// ① 私有副本复活 ⇒ 报。`_000004` / `_000005` 各带过一份逐字相同的 drop/create 副本，
+    ///    两份实现必漂（本批把 drop 侧的折叠改掉时，正因为有两份才漏了一份）。
+    /// ② 写了计数探测 SQL 却零处消费共享解码器 ⇒ 报。折叠锁判的是**形态**
+    ///    （`try_get … .unwrap_or(..)`），这一条判的是**配对关系**：有人把折叠改写成
+    ///    `match … { _ => 0 }` 或 `let n = row.map(..).unwrap_or(0)`（不带 `try_get`）
+    ///    就躲过了形态锁，而"读不出来"照样被签成"这一列/这个索引不存在"。
+    /// ③ 列存在性探测的方言谓词形状（④a/④b/④c，见 [`column_probe_gaps`]）。
+    ///
+    /// SQL 字面量只在**未掩码**的文本里可见（掩码会把字符串折白，b150 §12.7），
+    /// 代码形状只读**掩码**后的文本（注释里的 rustdoc 链接不是消费点，⑦）——两种输入
+    /// 各有归属，混用其中一种就有一支静默失效。列探测那一支还要第三种输入：
+    /// 注释遮蔽后的视图（⑬：注释里写的 SQL 形状不得决定刀口）。
+    fn probe_ddl_gaps(rel: &str, code: &str, masked: &str) -> Vec<String> {
+        let mut gaps = Vec::new();
+        // 反向 needle 一律拼接：完整字面串写进本文件会被"扫描生产码视图"的自己命中（㉔②）
+        for (name, needle) in [
+            (
+                "drop_index_idempotent",
+                concat!("async fn drop", "_index_idempotent"),
+            ),
+            (
+                "create_unique_index_tolerant",
+                concat!("async fn create", "_unique_index_tolerant"),
+            ),
+        ] {
+            if masked.contains(needle) {
+                gaps.push(format!(
+                    "{rel} 里复活了 {name} 的私有副本 ⇒ 唯一出口之外有了第二份实现"
+                ));
+            }
+        }
+        if code.contains(concat!("COUNT(", "*) AS"))
+            && masked.matches(concat!("crate::", "probe_count(")).count() == 0
+        {
+            gaps.push(format!(
+                "{rel} 有计数探测 SQL（`COUNT(*) AS …`）却零处 `crate::probe_count(` 消费 \
+                 ⇒ 「读不出来」正在被折成一个数，而它紧接着发的是改 schema 的语句"
+            ));
+        }
+        // ③ 列探测的方言谓词形状：输入取**注释遮蔽**后的视图（⑬），字面量本身要原文可见。
+        gaps.extend(column_probe_gaps(rel, &code_only_view(code)));
+        gaps
+    }
+
+    /// 去空白比 token 序列：`cargo fmt` 的折行不得决定判据（⑰ / b128 `anchor_form`）。
+    fn nospace(text: &str) -> String {
+        text.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    /// `probe_count` 的**类型面**判据（抽成纯函数，喂去空白后的 lib 文本）。
+    ///
+    /// 为什么这一支不走盘上变异：把真签名从 `Result<i64, DbErr>` 改开，调用点那句 `?`
+    /// 当场编译失败 —— 主 crate 的测试根本跑不起来（依赖 crate 先编译），"红"就分不清是
+    /// 判据的牙还是编译器的牙。判类型只能判形状，所以两侧都交合成夹具（⑥⑬）。
+    fn probe_count_signature_gap(squeezed_lib: &str) -> Option<String> {
+        let Some(at) = squeezed_lib.find(concat!("fn", "probe_count(")) else {
+            return Some(
+                "取不到 `probe_count` 的签名 ⇒ 共享解码器被改名或删除，迁移侧的探测又回到各写各的"
+                    .to_string(),
+            );
+        };
+        let sig = match squeezed_lib[at..].find('{') {
+            Some(rel) => &squeezed_lib[at..at + rel],
+            None => &squeezed_lib[at..],
+        };
+        if sig.contains(concat!("->Result<i64,", "DbErr>")) {
+            return None;
+        }
+        Some(format!(
+            "`probe_count` 的返回类型不是 `Result<i64, DbErr>`（实测签名片段：{sig}）\
+             ⇒ 「读不出来」重新变成一个可以传下去的值"
+        ))
+    }
+
+    /// 迁移 crate 的探测型 DDL 必须单源、探测失败不得折成默认值（b155 项 3）。
+    ///
+    /// 三条腿互相顶不了：消费面（谁在用共享实现）、定义面（共享实现自己有没有退化）、
+    /// 夹具面（前两支在合成坏形状上必须报、在合成合规形状上必须不报）。
+    #[test]
+    fn migration_probe_ddl_is_single_source_and_not_folded() {
+        let mut problems: Vec<String> = Vec::new();
+        let cfg = scan_cfg(SELF_EXCLUDE, FOLD_SCAN_ROOTS);
+        let all = prod_scan::prod_files(&cfg);
+
+        // ① 私有副本反查的面 = **全部迁移模块**，不是"写了计数 SQL 的那几个文件"。
+        //    原私有副本住在 `_000004` **和** `_000005`，而 `_000005` 里没有 `COUNT(*) AS`
+        //    ——按计数面取面，那一份在结构上永远抓不到（本批规划盘上变异时才发现；
+        //    ㉓/⑬：新判据的采集面永远要先假设有洞）。计数配对那一支自带 `COUNT(` 前提，
+        //    扩面只会多抓、不会误报。
+        let ddl_face: Vec<(String, String)> = all
+            .iter()
+            .filter(|f| f.rel.starts_with("migration/src/migrations/"))
+            .map(|f| (f.rel.clone(), f.text()))
+            .collect();
+        //    面自己还得先证明"这根生效了"——关系而不是数字（⑧/⑬），与折叠判据共用同一份实现。
+        let face_rels: Vec<&str> = ddl_face.iter().map(|(rel, _)| rel.as_str()).collect();
+        let declared = declared_migration_paths(MIGRATION_MODS);
+        let face_gaps = migration_face_gaps(&face_rels, &declared);
+        assert!(
+            face_gaps.is_empty(),
+            "迁移探测 DDL 判据的采集面坏了 ⇒ 本轮不作数：{}",
+            face_gaps.join(" ")
+        );
+        //    计数探测文件（配对腿的面）**由事实派生**，不手抄清单；空面 ⇒ 判据空转（⑥）。
+        let probe_face: Vec<&(String, String)> = ddl_face
+            .iter()
+            .filter(|(_, code)| code.contains(concat!("COUNT(", "*) AS")))
+            .collect();
+        assert!(
+            !probe_face.is_empty(),
+            "迁移侧没有任何「计数探测」文件进面 ⇒ 探测 SQL 的写法换了形状，这条配对判据已经空转，\
+             此时「迁移侧单源」不得被读成结论"
+        );
+        for (rel, code) in &ddl_face {
+            let masked = prod_scan::masked_body_source(code);
+            problems.extend(probe_ddl_gaps(rel, code, &masked));
+        }
+
+        // ② 两个唯一出口的**逐文件计数**消费（66(c)：文件里"提过一句"证明不了每个入口都接了它；
+        //    78(c)②：needle 必须带前导点，否则函数定义那一行自己就把计数顶住）。
+        //    下限取 2 = up() 与 down() 各一处；将来加新表只会多不会少，所以方向是 `>=`。
+        for (rel, want_drop, want_create) in MIGRATION_DDL_CONSUMERS {
+            let code = prod_src(rel);
+            assert!(
+                !code.is_empty(),
+                "迁移消费者文件 {rel} 读不到生产码视图 ⇒ 采集面坏了，不得据此判任何结论"
+            );
+            let masked = prod_scan::masked_body_source(&code);
+            for (name, needle, want) in [
+                (
+                    "删除侧唯一出口",
+                    concat!("crate::", "drop_index_idempotent("),
+                    *want_drop,
+                ),
+                (
+                    "建索引侧唯一出口",
+                    concat!("crate::", "create_unique_index_tolerant("),
+                    *want_create,
+                ),
+            ] {
+                let got = masked.matches(needle).count();
+                if got < want {
+                    problems.push(format!(
+                        "{rel} 的{name}调用点实测 {got} 处，承诺至少 {want} 处 \
+                         ⇒ 有入口退回私有写法（up/down 两侧必须同时走同一条通道）"
+                    ));
+                }
+            }
+        }
+
+        // ③ 定义面：共享实现自己不得退化。
+        let lib_text = prod_src("migration/src/lib.rs");
+        assert!(
+            !lib_text.is_empty(),
+            "migration/src/lib.rs 读不到生产码视图 ⇒ 采集面坏了，本条结论不作数"
+        );
+        //   ③a drop 侧必须"探测 → 只发该发的语句"，且探测失败上抛（③b 的 R-11 反例是吞文案）
+        let drop_body = prod_scan::fn_body(&lib_text, "fn drop_index_idempotent").expect(
+            "取不到 `drop_index_idempotent` 的函数体 ⇒ 它被改名或整段删除，这条腿已经没人接线",
+        );
+        let drop_masked = prod_scan::masked_body_source(&drop_body);
+        let drop_squeezed = nospace(&drop_masked);
+        assert!(
+            drop_squeezed.contains(&nospace(concat!(
+                "index_exists(",
+                "conn, backend, table, index).await?"
+            ))),
+            "`drop_index_idempotent` 的函数体必须把探测结果用 `?` 交出去（上抛），\
+             实测文本里没有这条表达式 ⇒ 探测失败正在被折成「索引不存在」而跳过删除"
+        );
+        for fold in [concat!("unwrap", "_or"), concat!(".ok(", ")")] {
+            assert!(
+                !drop_squeezed.contains(fold),
+                "`drop_index_idempotent` 的函数体里出现了折叠形态 {fold} ⇒ 故障被折成默认值（b155 项 3 立案形状）"
+            );
+        }
+        //   ③b 探测计划必须是纯函数分派，`IF EXISTS` 只发给自带该从句的方言。
+        //       SQL 字面量住在字符串里 ⇒ 这一支读**原文**（掩码会把字符串折白，b150 §12.7）。
+        let plan_body = prod_scan::fn_body(&lib_text, "fn drop_index_plan").expect(
+            "取不到 `drop_index_plan` 的函数体 ⇒ 方言分派被搬回 async 体里，纯函数腿没人测了（㉓）",
+        );
+        let plan_squeezed = nospace(&plan_body);
+        assert!(
+            plan_squeezed.contains(&nospace(concat!("DROP INDEX IF EXISTS", " {index}"))),
+            "`drop_index_plan` 的幂等支必须仍产出 `DROP INDEX IF EXISTS <索引名>`（不带表名）"
+        );
+        assert!(
+            plan_squeezed.contains(&nospace(concat!("DROP INDEX {index} ON", " {table}"))),
+            "`drop_index_plan` 的探测支必须仍产出 `DROP INDEX <索引名> ON <表>`（MySQL 需要表名）"
+        );
+        //   ③c `probe_count` 的返回类型必须是 Result——"取不到"在类型层就不可能被读成一个数
+        if let Some(gap) = probe_count_signature_gap(&nospace(&lib_text)) {
+            panic!("{gap}");
+        }
+
+        assert!(
+            problems.is_empty(),
+            "迁移侧探测型 DDL 破了单源/上抛约定（{} 条问题）：\n{}",
+            problems.len(),
+            problems.join("\n")
+        );
+
+        // ④ 夹具面：①②两支必须在合成坏形状上报、在合成合规形状上不报。
+        //    少了"必须不报"这一支，`probe_ddl_gaps` 退化成恒报也能过（⑥）。
+        let bad_sql = "let row = conn.query_one_raw(Statement::from_string(b, \
+                       \"SELECT COUNT(*) AS n FROM t\".into())).await?;\n";
+        let synth_bad = format!(
+            "{bad_sql}async fn drop_index_idempotent<C>(conn: &C) {{}}\n\
+             async fn create_unique_index_tolerant<C>(conn: &C) {{}}\n"
+        );
+        let synth_bad_masked = prod_scan::masked_body_source(&synth_bad);
+        let bad_gaps = probe_ddl_gaps("synth/bad.rs", &synth_bad, &synth_bad_masked);
+        assert_eq!(
+            bad_gaps.len(),
+            3,
+            "合成坏形状必须三条全报（两份私有副本 + 一条无消费），实测 {bad_gaps:?}"
+        );
+        let synth_ok = format!(
+            "{bad_sql}let exists = crate::probe_count(row, \"n\")? > 0;\n\
+             crate::drop_index_idempotent(conn, table, index).await?;\n"
+        );
+        let synth_ok_masked = prod_scan::masked_body_source(&synth_ok);
+        assert!(
+            probe_ddl_gaps("synth/ok.rs", &synth_ok, &synth_ok_masked).is_empty(),
+            "合规形状不得被报（否则这一支每轮必红，结局是被放宽，⑯(c)）"
+        );
+        // ④c 列探测方言谓词的三对双向（⑥：每条"必须报"都要有一条"必须不报"的姊妹，
+        //      否则判据退化成恒报也能过）：
+        //      大小写敏感 / 缺 schema 谓词 / 插值塌成一支 —— 各自只报自己那一条。
+        let probe = |sql: &str, extra: &str| {
+            let code = format!(
+                "let s = format!(\"{sql}\");\n{extra}let _ = crate::probe_count(row, \"n\")?;\n"
+            );
+            let masked = prod_scan::masked_body_source(&code);
+            probe_ddl_gaps("synth/probe.rs", &code, &masked)
+        };
+        //   必须报 ①：SQLite 大小写敏感
+        let g1 = probe(
+            "SELECT COUNT(*) AS n FROM pragma_table_info('{table}') WHERE name = '{column}'",
+            "",
+        );
+        assert_eq!(
+            g1.len(),
+            1,
+            "大小写敏感的 SQLite 探测必须被点名，实测 {g1:?}"
+        );
+        assert!(
+            g1[0].contains("eq_ignore_ascii_case"),
+            "文案必须说出它与哪一份口径相反（⑨：照着提示做的人得知道对齐到哪儿）"
+        );
+        //   必须报 ②：PG 支缺 schema 谓词
+        let g2 = probe(
+            "SELECT COUNT(*) AS n FROM information_schema.columns WHERE table_name = '{table}'",
+            "let _ = \"table_schema = DATABASE()\";\n",
+        );
+        assert_eq!(g2.len(), 1, "缺 schema 谓词的列探测必须被点名，实测 {g2:?}");
+        assert!(
+            g2[0].contains("schema"),
+            "文案必须点名坏的是 schema 限定，实测 {}",
+            g2[0]
+        );
+        //   必须报 ③：`{schema}` 插值 + 两方言值只剩一支（④c 的牙）
+        let g3 = probe(
+            "SELECT 1 FROM information_schema.columns WHERE table_name='{table}' AND {schema}",
+            "let schema = \"table_schema=DATABASE()\";\n",
+        );
+        assert_eq!(g3.len(), 1, "插值谓词塌成一支必须被点名，实测 {g3:?}");
+        assert!(
+            g3[0].contains("current_schema"),
+            "文案必须点名缺的是 PG 那一个方言值，实测 {}",
+            g3[0]
+        );
+        //   必须不报：三种合规形状各一条（改后的真实形态）
+        for (sql, extra) in [
+            (
+                "SELECT COUNT(*) AS n FROM pragma_table_info('{table}') \
+                 WHERE lower(name) = lower('{column}'",
+                "",
+            ),
+            (
+                "SELECT COUNT(*) AS n FROM information_schema.columns \
+                 WHERE table_schema = current_schema() AND table_name = '{table}'",
+                "",
+            ),
+            (
+                "SELECT 1 FROM information_schema.columns WHERE table_name='{table}' AND {schema}",
+                "let schema = if pg { \"table_schema=current_schema()\" } else { \
+                 \"table_schema=DATABASE()\" };\n",
+            ),
+        ] {
+            assert!(
+                probe(sql, extra).is_empty(),
+                "合规列探测不得被报（sql={sql}），否则每轮必红、结局是被放宽（⑯(c)）"
+            );
+        }
+        //   必须不报：**注释里**写着坏形状（⑬：刀口只能落在代码上）。
+        //   这一支是 `code_only_view` 的活体正控——摘掉注释遮蔽，它就红。
+        let commented = "/// 旧写法是 `WHERE name = '{column}'`，PG 支曾缺 \
+                        information_schema.columns 的 table_schema。\nfn f() {}\n";
+        let commented_masked = prod_scan::masked_body_source(commented);
+        assert!(
+            probe_ddl_gaps("synth/comment.rs", commented, &commented_masked).is_empty(),
+            "注释里提到的 SQL 形状不得进面（⑬：注释不得决定刀口）"
+        );
+        // ④b 类型面三支：折叠签名 / 改名 / 合规签名。**没有"必须不报"这一支，
+        //      判据退化成恒报也能过**（⑥：反脆弱必须配正控）。
+        assert!(
+            probe_count_signature_gap("pubfnprobe_count(row:V,alias:&str)->i64{0}").is_some(),
+            "把 `Result` 换成裸 `i64` 就是本批修掉的缺陷形状，必须被点名"
+        );
+        assert!(
+            probe_count_signature_gap("pub fn other_thing() {}\n").is_some(),
+            "共享解码器被改名 ⇒ 必须红，不得读成「没有这一条约束」"
+        );
+        assert!(
+            probe_count_signature_gap(
+                "pubfnprobe_count(row:Option<QueryResult>,alias:&str,)->Result<i64,DbErr>{x}"
+            )
+            .is_none(),
+            "合规签名不得被报"
+        );
+
+        println!(
+            "迁移探测 DDL 单源核对：迁移模块面 {} 个 / 计数探测文件 {} 个 / 出口承诺消费者 {} 个 / \
+             三条腿（消费·定义·夹具）均在真实文本与合成夹具上各判一次",
+            ddl_face.len(),
+            probe_face.len(),
+            MIGRATION_DDL_CONSUMERS.len()
+        );
+
+        // ⑤ 接线反查：三条纯函数的结论必须**真的交进结论**（⑮：算了却不咬 = 没接线）。
+        //    锚点一律 `concat!` 拼 + 去空白比：**把作用域收窄到本判据的函数体还不够**——
+        //    这些字面串就写在被扫的那段里（assert 自己那一行），按原文 `contains` 会匹配到
+        //    断言自身而恒绿。本批第一次盘上变异（把消费点改成 `let _discarded = …`）实测
+        //    **18 条全绿**，红的是这条纪律自己，不是产品（㉔② 在本仓的又一处复发）。
+        let self_body = prod_scan::fn_body(
+            include_str!("api_contract_guard.rs"),
+            "fn migration_probe_ddl_is_single_source_and_not_folded()",
+        )
+        .expect("取不到本判据的函数体 ⇒ 它被改名或整段删除，这条接线腿已经没人钉住");
+        let self_squeezed = nospace(&self_body);
+        for (name, needle) in [
+            (
+                "真实文件上的 `probe_ddl_gaps` 结果交进 problems",
+                concat!("problems.extend(probe_ddl_gaps(", "rel, code, &masked));"),
+            ),
+            (
+                "采集面活性自证由本判据消费",
+                concat!(
+                    "let face_gaps = migration_face_gaps(",
+                    "&face_rels, &declared);"
+                ),
+            ),
+            (
+                "类型面的结论取自 lib 文本",
+                concat!(
+                    "if let Some(gap) = probe_count_signature_gap(",
+                    "&nospace(&lib_text))"
+                ),
+            ),
+        ] {
+            assert!(
+                self_squeezed.contains(&nospace(needle)),
+                "{name} 这条消费点不在本判据的函数体里 ⇒ 要么被摘掉，要么换了写法而锚点没跟；\
+                 只喂合成夹具的判据管不到真码（⑬），注释里写「同源」不算（⑮）"
+            );
+        }
+    }
+
+    /// `information_schema` 查询把 schema **钉成字符串字面量**的反查（生产码全脸，b155 项 3）。
+    ///
+    /// 立案形状是 `gen_table` 的 PG 两支写死 `table_schema='public'`：本仓的库名由连接串给
+    /// （MySQL 用 `DATABASE()`、PG 其余六处用 `current_schema()`，`ai::service` 还专门写了
+    /// "不可省"），把应用装在非 `public` schema 的部署里，代码生成的「导入表 / 同步列」两条面
+    /// 查出来恒为空 —— 功能存在、界面看不见、库里一条错误都没有。这正是 ㉘ 说的那件事：
+    /// **同一条规则写几遍，就有几个严格度**，而最松的那一份决定了实际行为。
+    ///
+    /// 判据方向取"钉死字面量"而不是"必须有谓词"：报表数据集的临时视图探针
+    /// （`report_dataset_service::probe_columns_via_temp_view`）**合法地不带** schema 谓词
+    /// （TEMP 视图住在 `pg_temp`，加 `current_schema()` 反而查不到），按"必须有谓词"判它
+    /// 就是给一个正确形状编一条豁免（⑯(c)）。
+    ///
+    /// 返回 `(缺口, 标记出现次数)`：次数交给调用方做采集面自证——
+    /// 解析器坏了与"扫了且干净"在只返回缺口的形状下逐字节同形（⑥）。
+    ///
+    /// 作用域取**整文件**而不是"同一段字面量"：这是盘上量出来的，不是设计出来的。
+    /// `gen_table` 的真实形状是 where 子句单独成一个 `&str`，再插进
+    /// `"SELECT … FROM information_schema.tables WHERE {}"` —— 按字面量取就恰好放过本批立案
+    /// 的那个缺陷（⑬：判据的采集面假设必须由第一次真跑证伪）。方向因此是"这个文件在查
+    /// `information_schema`" AND "这个文件里有把 schema 钉成字面量的形状"。
+    fn schema_pin_gaps(rel: &str, view: &str) -> (Vec<String>, usize) {
+        // 反向 needle 拼接 + 去空白形态：完整字面串写进本文件会被"扫生产码视图"命中（㉔②），
+        // 而去空白是因为 `cargo fmt` 折一行/加空格不得决定判据（⑰）。
+        let marker = concat!("information_schema", ".");
+        let pin = nospace(concat!("table_schema", "='"));
+        let queried = view.matches(marker).count();
+        if queried == 0 {
+            return (Vec::new(), 0);
+        }
+        let squeezed = nospace(view);
+        match squeezed.find(&pin) {
+            Some(at) => {
+                let end = (at + pin.len() + 48).min(squeezed.len());
+                (
+                    vec![format!(
+                        "{rel} 在查 {marker}* 的同时把 schema 钉成了字符串字面量\
+                         （实测片段：{}）⇒ 非默认 schema 的部署里这一面恒为空，而 MySQL 侧走的是 \
+                         `DATABASE()`、PG 其余各处走 `current_schema()`：同一条规则两个严格度（㉘）。\
+                         PG 请用 `current_schema()`",
+                        &squeezed[at..end]
+                    )],
+                    queried,
+                )
+            }
+            None => (Vec::new(), queried),
+        }
+    }
+
+    /// 生产码里任何 `information_schema` 查询都不得把 schema 钉成字面量。
+    ///
+    /// 这一支为什么必须是形状锁而不是集成用例：测试环境的方言是 SQLite，PG 那两支
+    /// **结构上跑不到**（78(c)③ 实测过同族：摘掉 MySQL 支的租户谓词，集成用例全绿，
+    /// 只有形状锁点名），所以"改了 PG 支没人知道"这件事只能由文本形状承重。
+    #[test]
+    fn information_schema_queries_never_pin_a_schema_by_literal() {
+        let cfg = scan_cfg(SELF_EXCLUDE, FOLD_SCAN_ROOTS);
+        let all = prod_scan::prod_files(&cfg);
+        //   采集面体量由工具自证（⑥：扫少了与"干净"同形）
+        prod_scan::require_volume(&all, 300, 40_000, "information_schema schema 钉死反查");
+        let mut problems: Vec<String> = Vec::new();
+        let mut markers = 0usize;
+        for f in &all {
+            let (gaps, n) = schema_pin_gaps(&f.rel, &code_only_view(&f.text()));
+            problems.extend(gaps);
+            markers += n;
+        }
+        assert!(
+            markers >= 10,
+            "`information_schema.` 标记在生产码视图里只数到 {markers} 处 ⇒ 采集面或标记串坏了，\
+             此时「无钉死」不得被读成结论（⑥：采不到东西不等于干净）"
+        );
+        assert!(
+            problems.is_empty(),
+            "生产码把 schema 钉成了字面量（{} 条）：\n{}",
+            problems.len(),
+            problems.join("\n")
+        );
+
+        //   夹具面：两支坏形状各配一条"必须报"，四支合规形状与一支注释形状"必须不报"
+        //   （⑥：反脆弱必须配正控；只写"必须报"的判据，恒报也能过）。
+        let run = |text: &str| schema_pin_gaps("synth.rs", &code_only_view(text));
+
+        // 必须报 ①：**本批立案的真实形状** —— 标记与钉死分处两个字面量。
+        //   这一支是"作用域取整文件"的活体正控：按字面量取作用域，它就恰好放过 `gen_table`。
+        let split = concat!(
+            "let where_clause = \"table_schema='public' AND table_type='BASE TABLE'\";\n",
+            "let sql = format!(\"SELECT table_name FROM information_schema.tables \
+             WHERE {}\", where_clause);",
+        );
+        let (split_gaps, split_markers) = run(split);
+        assert_eq!(
+            split_gaps.len(),
+            1,
+            "标记与钉死分处两个字面量必须照样被点名（这正是 gen_table 的形状），实测 {split_gaps:?}"
+        );
+        assert!(
+            split_gaps[0].contains("current_schema"),
+            "文案必须给出该换成什么（⑨：照着提示做的人得能直接动手）"
+        );
+        assert_eq!(
+            split_markers, 1,
+            "夹具的标记必须被数到（数不到 ⇒ 采集面或标记串坏了，此时「无钉死」不得读成结论）"
+        );
+        // 必须报 ②：钉死就写在查询串字面量内部（作用域收窄到字面量时只有这一支报得出）。
+        let inline = "let s = \"SELECT column_name FROM information_schema.columns \
+                      WHERE table_schema='public' AND table_name = $1\";";
+        let (inline_gaps, inline_markers) = run(inline);
+        assert_eq!(
+            inline_gaps.len(),
+            1,
+            "字面量内部的钉死同样必须被点名，实测 {inline_gaps:?}"
+        );
+        assert_eq!(inline_markers, 1, "夹具 ② 的标记必须被数到");
+
+        for ok in [
+            "let s = \"SELECT 1 FROM information_schema.columns WHERE table_name=$1 \
+             AND table_schema = current_schema()\";",
+            "let s = \"SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() \
+             AND table_name = ?\";",
+            "let s = \"SELECT 1 FROM information_schema.tables WHERE {}\";",
+            //  临时视图探针：合法地不带 schema 谓词（钉"必须有谓词"就会在这里长出一条豁免）
+            "let s = \"SELECT column_name FROM information_schema.columns \
+             WHERE table_name = '__rs_probe'\";",
+            //  有钉死形状但**不查** `information_schema` ⇒ 与本判据无关（标记这条腿必须承重，
+            //    否则任何拼表名的 SQL 都会被连坐）
+            "let _ = \"table_schema='public'\";",
+            //  注释里同时写着标记与钉死 ⇒ 不得进面（⑬：注释不得决定刀口；摘掉 `code_only_view`
+            //    的遮蔽，这一支立刻红 —— 它是遮蔽腿的活体正控）
+            "/// 旧写法是 `SELECT * FROM information_schema.tables WHERE table_schema='public'`，\n\
+             /// 现已换成 current_schema()\nfn f() {}\n",
+        ] {
+            let (gaps, _) = run(ok);
+            assert!(
+                gaps.is_empty(),
+                "合规形状不得被报（ok={ok}），否则每轮必红、结局是被放宽（⑯(c)）"
+            );
+        }
+        println!(
+            "information_schema schema 钉死反查：生产码面 {} 个文件 / 标记 {markers} 处 / 0 处把 schema 钉成字面量 \
+             （PG 用 current_schema()、MySQL 用 DATABASE()、TEMP 视图探针刻意不带谓词）",
+            all.len()
         );
     }
 }

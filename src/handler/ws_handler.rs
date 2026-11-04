@@ -19,7 +19,10 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+// b155 项 3：广播订阅的三态裁决需要 `broadcast::error::RecvError`，故把该模块显式引进来
+// （原先本文件只经 `state.ws_broadcast` 间接使用它，错误类型从未出现在任何签名上——
+// 那正是"错误从未被处理"的原因）。
+use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 
 use crate::jwt::JwtUtils;
@@ -378,10 +381,31 @@ async fn handle_ws(
     loop {
         tokio::select! {
             // 接收全局广播消息并转发给客户端（公开消息）
-            Ok(msg) = rx.recv() => {
-                let text = msg.to_json();
-                if sender.send(Message::Text(text.into())).await.is_err() {
+            //
+            // b155 项 3：原先写 `Ok(msg) = rx.recv()` —— select! 的**模式不匹配会把这一分支
+            // 永久禁用且不报错**，于是 `Err(Lagged)`（客户端消费不过来，环形缓冲溢出）或
+            // `Err(Closed)`（所有 Sender 已 drop）发生时，这条连接继续心跳、继续收定向消息、
+            // 客户端也看不到任何异常，而广播面**从此永久静默**。改成绑定完整 `Result` 并交
+            // 给 `broadcast_recv_step` 裁决：落后 ⇒ 留痕继续，通道关闭 ⇒ 终止。
+            res = rx.recv() => {
+                let step = broadcast_recv_step(res);
+                if step.close {
+                    info!(user_id = user_id, "WebSocket 广播通道已关闭，结束连接");
                     break;
+                }
+                if step.dropped > 0 {
+                    warn!(
+                        user_id = user_id,
+                        dropped = step.dropped,
+                        "WebSocket 广播订阅落后（客户端消费不过来），已错过若干帧并保持连接；\
+                         客户端下一次显式取数会补齐现状"
+                    );
+                }
+                if let Some(msg) = step.frame {
+                    let text = msg.to_json();
+                    if sender.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
                 }
             }
             // 会话到期：先告知客户端原因，再断开（客户端据此提示重新登录）
@@ -503,11 +527,320 @@ fn session_expiry_delay(now_secs: i64, exp_secs: i64) -> Duration {
     }
 }
 
+/// 广播订阅这一拍该做什么（b155 项 3）。
+///
+/// 三个字段都是**结论**，不是过程量：`frame` 是要写给客户端的帧，`close` 是这条连接
+/// 还要不要继续跑，`dropped` 是落后期间永久错过的帧数（必须进 WARN，丢了就没法归因）。
+/// 之所以把裁决抽出来：`tokio::select!` 的分支模式**不匹配会把该分支永久禁用而不报错**，
+/// 于是原先的 `Ok(msg) = rx.recv()` 在 `Err(Lagged)`/`Err(Closed)` 时让这条连接
+/// "看起来在线、实际再也收不到任何广播"——没有日志、没有断连、前端也不会重连。
+/// 裁决放在纯函数里，三种结局才各自有可证伪的用例（分支里的 `break` 是文本，
+/// 而 `close` 是值）。
+struct WsBroadcastStep {
+    frame: Option<WsMessage>,
+    close: bool,
+    dropped: u64,
+}
+
+/// 把 `broadcast::Receiver::recv` 的三态折算成 [`WsBroadcastStep`]。
+///
+/// 取向：**落后不等于坏**。环形缓冲溢出说明客户端消费不过来（后台标签页被节流、
+/// 网络抖动、任务进度风暴），连接本身是健康的，后续帧照常可达 ⇒ 断连是把可恢复的
+/// 观测丢包升级成用户可见的"通知断了"。通道关闭（所有 `Sender` 已 drop ⇒ 进程正在收尾，
+/// 不会再有任何广播）才是终止态。
+fn broadcast_recv_step(res: Result<WsMessage, broadcast::error::RecvError>) -> WsBroadcastStep {
+    match res {
+        Ok(msg) => WsBroadcastStep {
+            frame: Some(msg),
+            close: false,
+            dropped: 0,
+        },
+        Err(broadcast::error::RecvError::Lagged(dropped)) => WsBroadcastStep {
+            frame: None,
+            close: false,
+            dropped,
+        },
+        Err(broadcast::error::RecvError::Closed) => WsBroadcastStep {
+            frame: None,
+            close: true,
+            dropped: 0,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::session_expiry_delay;
+    use super::{WsMessage, broadcast_recv_step, session_expiry_delay};
     use crate::common::prod_scan::{self, ProdFile, Scan};
     use std::time::Duration;
+    use tokio::sync::broadcast;
+
+    // ==================== b155 项 3：广播订阅的三态 ====================
+
+    /// 三种结局必须**两两不同**，且 `Lagged` 与 `Closed` 的"要不要断连"必须相反。
+    ///
+    /// 为什么单独立这条：把"客户端消费不过来"折成"通道关闭"（同一个 `close = true`）
+    /// 看起来只是保守，实际是把一次可恢复的观测丢包升级成用户可见的"通知断了 + 重连"，
+    /// 而反向折叠（`Closed` 也只留痕）会让连接永远挂在一个再也不会来帧的订阅上。
+    /// 断言取**产出**而不是文本（70(c)：文案改了、结论没改，判据要看不见那种"修"）。
+    #[test]
+    fn broadcast_recv_step_keeps_the_three_outcomes_apart() {
+        let msg = WsMessage::new("system", serde_json::json!({ "kind": "x" }));
+        let ok = broadcast_recv_step(Ok(msg.clone()));
+        assert!(ok.frame.is_some(), "正常帧必须交出去转发");
+        assert!(!ok.close, "收到帧不得结束连接");
+        assert_eq!(ok.dropped, 0, "正常帧没有丢包");
+
+        let lag = broadcast_recv_step(Err(broadcast::error::RecvError::Lagged(7)));
+        assert!(lag.frame.is_none(), "落后时没有帧可发（不得凭空造一帧）");
+        assert!(
+            !lag.close,
+            "落后是**可恢复**的观测丢包：连接健康，断连是把小故障升级成大故障"
+        );
+        assert_eq!(lag.dropped, 7, "丢了几帧必须原样带出来，否则 WARN 无从归因");
+
+        let shut = broadcast_recv_step(Err(broadcast::error::RecvError::Closed));
+        assert!(shut.frame.is_none());
+        assert!(
+            shut.close,
+            "所有发送端已 drop ⇒ 这条订阅永远不会再来帧，必须终止"
+        );
+        assert_eq!(shut.dropped, 0);
+
+        //   方向相反的两态不得被折叠成同一种结局（⑯(c) 的镜像：折叠即静默）
+        assert_ne!(
+            lag.dropped, shut.dropped,
+            "Lagged 带丢包数、Closed 不带 ⇒ 两者必须可区分"
+        );
+        assert_ne!(
+            lag.close, shut.close,
+            "Lagged 保持连接、Closed 终止 ⇒ 折叠就是编造结局"
+        );
+    }
+
+    /// 夹具活性：`Lagged` 与 `Closed` 在**真通道**上确实能造出来，且同一种构造下
+    /// 正常容量必须回 `Ok`（对照组）。
+    ///
+    /// 这条不是为了测 tokio，是为了测上面那条用例的输入：如果 `Lagged(7)` 是手搓的
+    /// 而真通道永远不会产生它，那三条断言判的是想象出来的形状（㉓）。
+    #[tokio::test]
+    async fn lagged_and_closed_are_reachable_on_real_channels() {
+        //   用 `recv().await` 而不是 `try_recv()`：后者的错误类型是另一个枚举
+        //   （`TryRecvError`，多一个 `Empty` 臂），拿它喂 `broadcast_recv_step` 就变成
+        //   自造转换夹具；生产臂拿到的正是 `recv()` 的 `Result<_, RecvError>`（㉓）。
+        //   容量 1 的通道：订阅者一帧不读，第二帧就把它挤成 Lagged
+        let (tx, _) = broadcast::channel::<WsMessage>(1);
+        let mut rx = tx.subscribe();
+        tx.send(WsMessage::new("a", serde_json::json!({}))).unwrap();
+        tx.send(WsMessage::new("b", serde_json::json!({}))).unwrap();
+        let res = rx.recv().await;
+        assert!(
+            matches!(res, Err(broadcast::error::RecvError::Lagged(_))),
+            "容量 1 + 连发两帧必须产生 Lagged（上面那条用例的输入形状在真通道上成立），实测 {}",
+            outcome_tag(&res)
+        );
+        //   真通道的 Lagged 交进裁决函数，结局必须与手搓夹具一致（不然用例判的是想象形状）
+        let lag = broadcast_recv_step(res);
+        assert!(!lag.close, "真通道上的 Lagged 经裁决后仍不得断连");
+        assert!(lag.frame.is_none(), "真通道上的 Lagged 不得凭空造帧");
+
+        //   对照组：容量足够时同样的两次发送必须正常收到 —— 否则上面的 Err 是恒真的
+        let (tx2, _) = broadcast::channel::<WsMessage>(8);
+        let mut rx2 = tx2.subscribe();
+        tx2.send(WsMessage::new("a", serde_json::json!({})))
+            .unwrap();
+        tx2.send(WsMessage::new("b", serde_json::json!({})))
+            .unwrap();
+        let got = rx2.recv().await;
+        assert!(
+            got.is_ok(),
+            "容量 8 的正常通道不得被判成落后（对照组，⑭：闸门生效与按钮失灵不得同形）"
+        );
+        assert_eq!(outcome_tag(&got), "Ok", "对照组的结局标签必须如实可归因");
+
+        //   Closed：发送端全部 drop 之后
+        let (tx3, _) = broadcast::channel::<WsMessage>(4);
+        let mut rx3 = tx3.subscribe();
+        drop(tx3);
+        let res3 = rx3.recv().await;
+        assert!(
+            matches!(res3, Err(broadcast::error::RecvError::Closed)),
+            "发送端 drop 后必须得到 Closed（终止态在真通道上成立）"
+        );
+        assert!(
+            broadcast_recv_step(res3).close,
+            "真通道上的 Closed 经裁决后必须走终止分支"
+        );
+    }
+
+    /// `{res:?}` 的另一条腿：`RecvError` 不实现 `Debug` 之外的可读形状时，
+    /// 失败文案得能说出**是哪一种结局**，而不是打出一串无从归因的字节。
+    fn outcome_tag(res: &Result<WsMessage, broadcast::error::RecvError>) -> &'static str {
+        match res {
+            Ok(_) => "Ok",
+            Err(broadcast::error::RecvError::Lagged(_)) => "Err(Lagged)",
+            Err(broadcast::error::RecvError::Closed) => "Err(Closed)",
+        }
+    }
+
+    /// 广播接收臂的形状锁（生产码视图）。
+    ///
+    /// 三条腿各自对应一种坏法：
+    /// ① 臂的**模式侧只接 `Ok(..)`** ⇒ select! 在 `Err` 时把这一分支永久禁用且不报错，
+    ///    正是本批修掉的缺陷形状；
+    /// ② 臂体绕开 `broadcast_recv_step` 自己折算 ⇒ 同一句裁决两处实现（㉘），
+    ///    纯函数的用例从此管不到真链路；
+    /// ③ 裁决的三个字段有任一没被消费 ⇒ 那一态被折回"什么都不做"（⑮：算了却不咬 = 没接线）。
+    fn broadcast_arm_gaps(rel: &str, view: &str) -> Vec<String> {
+        let mut gaps = Vec::new();
+        // needle 拼接：完整的 `rx.recv()` 在本文件里同时出现在 `user_rx.recv()` 中，
+        // 而判据源码自己也不能含可被反向命中的整串（㉔②）。
+        let needle = concat!("rx", ".recv()");
+        let mut heads: Vec<usize> = Vec::new();
+        for (idx, _) in view.match_indices(needle) {
+            let prev_ident = view[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            // 前一个字符是标识符字符 ⇒ 这是 `user_rx.recv()`（mpsc 的 Option 结局，另论）
+            if !prev_ident {
+                heads.push(idx);
+            }
+        }
+        if heads.is_empty() {
+            gaps.push(format!(
+                "{rel} 的生产码视图里找不到广播接收臂 ⇒ 采集面坏了（改名/搬文件/整段删除都会到这里），\
+                 不得据此判任何结论（⑥：扫不到 ≠ 干净）"
+            ));
+            return gaps;
+        }
+        for idx in heads {
+            let line_start = view[..idx].rfind('\n').map(|p| p + 1).unwrap_or(0);
+            let head = &view[line_start..idx];
+            if head.contains("Ok(") {
+                gaps.push(format!(
+                    "{rel} 的广播接收臂把模式写成 `Ok(..) = {needle}` ⇒ `Err(Lagged)`/`Err(Closed)` \
+                     会被 select! **静默禁用整条分支**（连接看起来在线，广播从此永久不再到达）。改成绑定完整 \
+                     `Result` 并交 `broadcast_recv_step` 裁决"
+                ));
+            }
+        }
+        let body = match prod_scan::fn_body(view, "async fn handle_ws(") {
+            Some(b) => b,
+            None => {
+                gaps.push(format!(
+                    "{rel} 取不到 `handle_ws` 的函数体 ⇒ 它被改名或整段删除，这条臂没人钉住了"
+                ));
+                return gaps;
+            }
+        };
+        let squeezed = body.replace(' ', "");
+        if !squeezed.contains("broadcast_recv_step(") {
+            gaps.push(format!(
+                "{rel} 的 `handle_ws` 里没有 `broadcast_recv_step(` 这个裁决点 ⇒ 要么臂被删，\
+                 要么在原地自己折算结局（同一句规则两份实现，纯函数的用例就管不到真链路了，㉘）"
+            ));
+        }
+        for field in ["close", "dropped", "frame"] {
+            if !squeezed.contains(&format!(".{field}")) {
+                gaps.push(format!(
+                    "{rel} 的广播臂没有消费裁决的 `.{field}` 字段 ⇒ 那一态被折回「什么都不做」，\
+                     而它的用户可见结局正是本批立案的那件事"
+                ));
+            }
+        }
+        gaps
+    }
+
+    /// 真文件必须干净，三种缺陷形状必须各自被抓（合成双向，⑥）。
+    #[test]
+    fn handle_ws_binds_the_whole_recv_result() {
+        let f = prod_scan::prod_file("src/handler/ws_handler.rs", &Scan::default());
+        prod_scan::require_volume(std::slice::from_ref(&f), 1, 200, "广播臂三态形状锁");
+        let view = f.text();
+        let gaps = broadcast_arm_gaps("src/handler/ws_handler.rs", &view);
+        assert!(
+            gaps.is_empty(),
+            "广播订阅臂不合规（{} 条）：\n{}",
+            gaps.len(),
+            gaps.join("\n")
+        );
+
+        //   合规夹具逐行拼接（不用跨行字符串续行：反斜杠续行与 `\n` 混写过一次
+        //   "unknown character escape"，形状锁的输入坏了红的是判据自己）。
+        let compliant = concat!(
+            "async fn handle_ws() {\n",
+            "    loop {\n",
+            "        tokio::select! {\n",
+            "            res = rx.recv() => {\n",
+            "                let step = broadcast_recv_step(res);\n",
+            "                if step.close { break; }\n",
+            "                if step.dropped > 0 { warn!(dropped = step.dropped); }\n",
+            "                if let Some(m) = step.frame { send(m).await; }\n",
+            "            }\n",
+            "            Some(msg) = user_rx.recv() => { send(msg).await; }\n",
+            "            _ = expiry => { break; }\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        );
+        assert!(
+            broadcast_arm_gaps("synth_ok.rs", compliant).is_empty(),
+            "合规形状不得被报（否则每轮必红、结局是被放宽，⑯(c)）"
+        );
+
+        //   ① 缺陷：模式侧只接 Ok（本批修掉的正是这一形状）
+        let swallowed = compliant.replace("res = rx.recv()", "Ok(msg) = rx.recv()");
+        let g1 = broadcast_arm_gaps("synth_1.rs", &swallowed);
+        assert_eq!(
+            g1.len(),
+            1,
+            "`Ok(..) = rx.recv()` 必须被点名（那是静默禁用分支的缺陷形状），实测 {g1:?}"
+        );
+        assert!(
+            g1[0].contains("静默禁用"),
+            "文案必须说出坏在哪个机制上，实测 {}",
+            g1[0]
+        );
+
+        //   ② 缺陷：绕开裁决函数，在臂里自己折算
+        let forked = compliant.replace(
+            "let step = broadcast_recv_step(res);",
+            "let step = fold_it(res);",
+        );
+        let g2 = broadcast_arm_gaps("synth_2.rs", &forked);
+        assert_eq!(g2.len(), 1, "第二份裁决实现必须被点名，实测 {g2:?}");
+
+        //   ③ 缺陷：丢包字段没人消费（落后被折成"什么都不做"）
+        let no_drop =
+            compliant.replace("if step.dropped > 0 { warn!(dropped = step.dropped); }", "");
+        let g3 = broadcast_arm_gaps("synth_3.rs", &no_drop);
+        assert_eq!(g3.len(), 1, "少了丢包留痕必须被点名，实测 {g3:?}");
+        assert!(
+            g3[0].contains(".dropped"),
+            "文案必须点名坏的是哪个字段，实测 {}",
+            g3[0]
+        );
+
+        //   采集面坏了必须响亮失败：删掉整条臂 ⇒ 不得读成"干净"
+        let gone = compliant.replace("res = rx.recv()", "res = other.recv()");
+        let g4 = broadcast_arm_gaps("synth_4.rs", &gone);
+        assert_eq!(
+            g4.len(),
+            1,
+            "找不到广播臂 ⇒ 必须报「采集面坏了」，实测 {g4:?}"
+        );
+        assert!(
+            g4[0].contains("采集面坏了"),
+            "文案必须说清坏的是输入而不是结论"
+        );
+
+        println!(
+            "广播臂三态形状锁：真文件 {} 行 / 合规 + ① 静默禁用 + ② 第二份裁决 + ③ 丢包不留痕 + \
+             ④ 臂被删 ⇒ 五个方向各判一次",
+            view.lines().count()
+        );
+    }
 
     #[test]
     fn session_expiry_boundaries() {

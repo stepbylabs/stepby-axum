@@ -39,6 +39,9 @@ fn is_postgres(manager: &SchemaManager<'_>) -> bool {
 }
 
 /// 幂等加列：存在性探测后 `ALTER TABLE ADD COLUMN`（三方言）。
+///
+/// 大小写与模式口径与仓内其余探测对齐，理由见
+/// `m20260925_000001_multitenant_phase2::ensure_tenant_column` 的文档（同一族，不重述）。
 async fn ensure_column(
     manager: &SchemaManager<'_>,
     table: &str,
@@ -47,11 +50,15 @@ async fn ensure_column(
 ) -> Result<(), DbErr> {
     let conn = manager.get_connection();
     let exists_sql = if is_sqlite(manager) {
-        format!("SELECT COUNT(*) AS n FROM pragma_table_info('{table}') WHERE name = '{column}'")
+        format!(
+            "SELECT COUNT(*) AS n FROM pragma_table_info('{table}') \
+             WHERE lower(name) = lower('{column}')"
+        )
     } else if is_postgres(manager) {
         format!(
             "SELECT COUNT(*) AS n FROM information_schema.columns \
-             WHERE table_name = '{table}' AND column_name = '{column}'"
+             WHERE table_schema = current_schema() AND table_name = '{table}' \
+               AND column_name = '{column}'"
         )
     } else {
         format!(
@@ -65,14 +72,7 @@ async fn ensure_column(
             exists_sql,
         ))
         .await?;
-    let exists = row
-        .map(|r| {
-            r.try_get::<i64>("", "n")
-                .or_else(|_| r.try_get::<i32>("", "n").map(i64::from))
-                .unwrap_or(0)
-        })
-        .unwrap_or(0)
-        > 0;
+    let exists = crate::probe_count(row, "n")? > 0;
     if exists {
         return Ok(());
     }

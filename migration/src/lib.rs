@@ -284,6 +284,105 @@ where
     Ok(!conn.query_all_raw(stmt).await?.is_empty())
 }
 
+/// 幂等删索引（三方言唯一实现）。
+///
+/// SQLite / PostgreSQL 有 `DROP INDEX IF EXISTS`，直接发；MySQL 没有该从句（实测 1064），
+/// 因此走 [`index_exists`] 探测后再 `DROP INDEX <idx> ON <table>`。
+///
+/// **为什么不是「先删、把 1091 当不存在」**：那是批七十七 R-11 已经按三库实测否掉的形态
+/// （见 [`IndexDdlExt`] 的文档与 `integration_tests/ddl_dialect_discipline.rs` 判据 A）——
+/// PG 事务里首错即 aborted，吞掉一条失败会把同一迁移剩下的语句一起废掉，而报出来的还是
+/// 与首错无关的二级错。本仓的既有正解一律是「探测 → 只发该发的语句」。
+///
+/// 立项原因（b155 项 3）：此前 `_000004` / `_000005` 各带一份私有副本，且用
+/// `SELECT COUNT(*) AS n …` + `try_get` + `.unwrap_or(0)` 判存在性。折叠掉的
+/// 不是空值而是**故障**：探测读不出来 ⇒ 当成「索引不存在」⇒ 跳过删除 ⇒ 紧接着的复合唯一
+/// `CREATE` 撞在幸存的旧单列全局唯一上 ⇒ 只 WARN 不阻断 ⇒ 迁移记账成功而**旧全局唯一索引
+/// 原样留着**（租户化这件事静默没发生），且一次性迁移不会重试。同一族在 create 侧
+/// （[`index_exists`] 的注释）已立案修过，drop 侧留了两份副本没跟上。
+pub async fn drop_index_idempotent<C>(conn: &C, table: &str, index: &str) -> Result<(), DbErr>
+where
+    C: ConnectionTrait,
+{
+    let backend = conn.get_database_backend();
+    let sql = match drop_index_plan(backend, table, index) {
+        DropIndexPlan::Direct(sql) => return conn.execute_unprepared(&sql).await.map(|_| ()),
+        // 存在性判断的失败必须上抛，不得折成「不存在」而跳过删除。
+        DropIndexPlan::ProbeThen(sql) => {
+            if index_exists(conn, backend, table, index).await? {
+                sql
+            } else {
+                return Ok(());
+            }
+        }
+    };
+    conn.execute_unprepared(&sql).await.map(|_| ())
+}
+
+/// [`drop_index_idempotent`] 的**语句计划**（纯函数，本体与单测共用一份实现）。
+///
+/// 抽出理由与 b128 `anchor_form`、b150 `stormScan` 同一条：分支若只长在 `async` 体里，
+/// 它就没有任何测试能喂进去，"MySQL 支退回按错误文案吞" 这类改动的结局是照常绿。
+pub enum DropIndexPlan {
+    /// 该方言自带幂等从句 ⇒ 单条语句直接发
+    Direct(String),
+    /// 该方言没有幂等从句 ⇒ 必须先探测存在性，命中才发这条语句
+    ProbeThen(String),
+}
+
+pub fn drop_index_plan(backend: DatabaseBackend, table: &str, index: &str) -> DropIndexPlan {
+    match backend {
+        DatabaseBackend::Sqlite | DatabaseBackend::Postgres => {
+            DropIndexPlan::Direct(format!("DROP INDEX IF EXISTS {index}"))
+        }
+        // MySQL（及其它有 `… ON <table>` 删除语法的后端）：没有 `IF EXISTS` 从句，
+        // 只能探测后再删——见 [`drop_index_idempotent`] 文档里 R-11 那段。
+        _ => DropIndexPlan::ProbeThen(format!("DROP INDEX {index} ON {table}")),
+    }
+}
+
+/// 读探测查询的计数列（`SELECT COUNT(*) AS n …`），**跨迁移唯一实现**。
+///
+/// 两种"读不出来"（没有行 / 解码失败）一律上抛，不得折成 `0`：`0` 会被调用方读成
+/// 「列不存在」，于是紧接着发一条改 schema 的 `ALTER … ADD COLUMN`——把一次探测故障
+/// 写成一次结构变更，而迁移账上看起来是"补列成功"。立 b155 项 3 时把 `_000001` /
+/// `_000004` / `_000010` 三份逐字相同的折叠副本收到这里（同一件事写三遍就有三个严格度）。
+pub fn probe_count(
+    row: Option<sea_orm_migration::sea_orm::QueryResult>,
+    alias: &str,
+) -> Result<i64, DbErr> {
+    let row = row.ok_or_else(|| DbErr::Custom(format!("探测查询没有返回计数行（{alias}）")))?;
+    row.try_get::<i64>("", alias)
+        .or_else(|_| row.try_get::<i32>("", alias).map(i64::from))
+}
+
+/// 建唯一索引：**失败只告警不阻断**，跨迁移唯一实现（`label` 用于把留痕归到具体迁移）。
+///
+/// 这是刻意的取舍而不是漏掉的 `?`：存量库里同租户重复键属**数据问题**，让它在启动期硬失败
+/// 会把整条迁移链连同后面的 seed 一起废掉，用户看到的只有"起不来"而没有可修的清单。
+/// 因此这一支只要求"看得见"（stderr 点名索引与错误），不要求"做成了"。
+///
+/// 立 b155 项 3 时一并收编：`_000004` / `_000005` 各带一份逐字相同的私有副本（只差日志前缀），
+/// 与同批的 [`drop_index_idempotent`] 是同一族"一件事写两遍"。
+pub async fn create_unique_index_tolerant<C>(
+    conn: &C,
+    label: &str,
+    table: &str,
+    index: &str,
+    columns: &str,
+) -> Result<(), DbErr>
+where
+    C: ConnectionTrait + IndexDdlExt,
+{
+    let sql = format!("CREATE UNIQUE INDEX {index} ON {table} ({columns})");
+    if let Err(e) = conn.execute_index_ddl_ic(&sql).await {
+        eprintln!(
+            "[migration {label}] 唯一索引 {index} 创建失败（存量数据可能存在同租户重复，已跳过不阻断启动）: {e}"
+        );
+    }
+    Ok(())
+}
+
 /// 数据库迁移管理器
 
 #[async_trait::async_trait]
@@ -542,5 +641,131 @@ mod tests {
         // 列名恰好叫 on（PG 允许带引号）时，`(ON)` 整 token 不等于 ON，不会被误判
         let (i2, t2) = parse_index_ddl("CREATE INDEX idx_g ON sys_menu (meta, (ON))").unwrap();
         assert_eq!((i2.as_str(), t2.as_str()), ("idx_g", "sys_menu"));
+    }
+
+    // ==================== b155 项 3：探测型 DDL 的两个纯函数 ====================
+
+    /// `DROP INDEX` 的方言分派必须由**语句形状**作证，而不只判"命中了哪个枚举"。
+    ///
+    /// 两个方向刻意不对称，写反了必须红：`Direct` 支不得带表名（PG/SQLite 的 `DROP INDEX`
+    /// 不接受 `ON <table>`，带上是语法错）；`ProbeThen` 支**必须**带（MySQL 不带表名时删的是
+    /// 全局索引名空间里的那一个，跨表重名会删错对象）。只判枚举命中 ⇒ 把两条 SQL 互换照样绿。
+    #[test]
+    fn drop_index_plan_两支的语句形状各自必须成立() {
+        use super::{drop_index_plan, DropIndexPlan};
+        use sea_orm_migration::sea_orm::DatabaseBackend;
+
+        let cases = [
+            ("sqlite", DatabaseBackend::Sqlite),
+            ("postgres", DatabaseBackend::Postgres),
+        ];
+        for (name, backend) in cases {
+            let sql = match drop_index_plan(backend, "sys_user", "uk_old") {
+                DropIndexPlan::Direct(sql) => sql,
+                DropIndexPlan::ProbeThen(_) => panic!(
+                    "{name} 自带 IF EXISTS，必须单句直发；绕一趟探测会让幂等依赖一次额外查询往返"
+                ),
+            };
+            assert_eq!(sql, "DROP INDEX IF EXISTS uk_old", "{name} 支的语句文本");
+            assert!(
+                !sql.contains("sys_user"),
+                "{name} 支不得带表名（该方言的 DROP INDEX 不接受）：{sql}"
+            );
+        }
+
+        let mysql = match drop_index_plan(DatabaseBackend::MySql, "sys_user", "uk_old") {
+            DropIndexPlan::ProbeThen(sql) => sql,
+            DropIndexPlan::Direct(_) => panic!(
+                "MySQL 没有 DROP INDEX IF EXISTS（批七十七三库实测 1064），必须走探测支；\
+                 退回单句直发就是 R-11 判据 A 否掉的「按错误文案吞」"
+            ),
+        };
+        assert_eq!(mysql, "DROP INDEX uk_old ON sys_user");
+        assert!(
+            mysql.contains("sys_user"),
+            "MySQL 支必须带表名，否则删的是另一个表上的同名索引：{mysql}"
+        );
+    }
+
+    /// 探测「没有返回行」必须上抛，而且**文案点名是哪一列**——两个别名的产出必须不同。
+    ///
+    /// 判产出而不是判字面：只断"抛了"的话，把别名插值摘掉（写成一句通用文案）照样绿，
+    /// 而调用方紧接着发的是改 schema 的 `ALTER`，归因丢了就等于把人支使去猜哪一列（前言 ⑩）。
+    #[test]
+    fn probe_count_无行必须上抛且按别名归因() {
+        use super::probe_count;
+        let one = probe_count(None, "n").expect_err("没有行不得折成 0");
+        let two = probe_count(None, "cnt").expect_err("同上");
+        assert!(
+            one.to_string().contains("n") && two.to_string().contains("cnt"),
+            "两条文案都该带上自己的别名：{one} / {two}"
+        );
+        assert_ne!(
+            one.to_string(),
+            two.to_string(),
+            "别名不同却产出同一句话 ⇒ 插值没生效，故障将无法定位到哪一列"
+        );
+    }
+
+    /// 真行上的三种结局：**解得出数 / 一行都没有 / 有行但取不到那条计数列**。
+    ///
+    /// 夹具一律由真实 SQLite 产出（前言 ㉓：造夹具要按被测方的**产出码**而不是按它的注释），
+    /// 所以这里连接内存库跑三条真查询，而不是手搓 `QueryResult`。第三支就是被修的缺陷形状：
+    /// 旧写法 `.unwrap_or(0)` 把"读不出来"折成"这一列不存在"，紧接着发 `ALTER … ADD COLUMN`，
+    /// 于是一次解码故障被写成一次结构变更，而迁移账上记的是"补列成功"。
+    #[tokio::test]
+    async fn probe_count_真行三结局解出计数而读不出必须上抛() {
+        use super::probe_count;
+        use sea_orm_migration::sea_orm::{ConnectionTrait, Database, Statement};
+
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存 SQLite 起不来 ⇒ 这条用例什么都没判");
+        let backend = db.get_database_backend();
+
+        // ① 正控：聚合计数确实解得出 1
+        let counted = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT COUNT(*) AS n FROM (SELECT 1 AS one) t",
+            ))
+            .await
+            .expect("计数查询必须成功")
+            .expect("聚合查询必然有一行");
+        assert_eq!(
+            probe_count(Some(counted), "n").expect("正控必须解出计数"),
+            1
+        );
+
+        // ② 没有行的结局：`query_one_raw`（生产码用的就是这一个）给 None ⇒ 上抛，不得读成 0
+        let empty = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT one AS n FROM (SELECT 1 AS one) t WHERE 0",
+            ))
+            .await
+            .expect("查询本身必须成功");
+        assert!(
+            empty.is_none(),
+            "夹具必须真的返回零行，否则这一支什么都没判（WHERE 0 写在派生表外面才对）"
+        );
+        assert!(
+            probe_count(empty, "n").is_err(),
+            "None 不得折成 0——那会被调用方读成「这列不存在」"
+        );
+
+        // ③ 行在、列名也对不上 ⇒ 解码失败同样上抛（对照旧折叠的正是这一支）
+        let text_row = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT one AS wrong_alias FROM (SELECT 'x' AS one) t",
+            ))
+            .await
+            .expect("文本列查询必须成功")
+            .expect("夹具必须真产出一行");
+        assert!(
+            probe_count(Some(text_row), "n").is_err(),
+            "取不到名为 n 的计数列必须报错，而不是折成 0"
+        );
     }
 }

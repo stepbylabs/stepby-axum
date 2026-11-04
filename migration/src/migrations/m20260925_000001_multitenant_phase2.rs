@@ -51,14 +51,30 @@ fn is_postgres(manager: &SchemaManager<'_>) -> bool {
 
 /// 幂等加列：列已存在则跳过（防存量库经 AppInitializer 兜底补列后迁移重放报
 /// duplicate column）。
+///
+/// 两侧的大小写/模式口径与仓内其余探测对齐（b155 项 3）：
+/// - SQLite 走 `lower(name) = lower('…')`，与 `initialize::oauth_sso::sso_has_column`
+///   的 `eq_ignore_ascii_case` 同向 —— 列名比的是**标识符**，大小写不是语义。
+///   写成 `name = 'tenant_id'` 时，存量库里若列名是 `TENANT_ID`（大小写不敏感的
+///   MySQL 迁移产物被原样搬进 SQLite 的真形态），探测说"没有这一列"，紧接着的
+///   `ALTER TABLE ADD COLUMN` 就撞 duplicate column 让整条迁移红。
+/// - PostgreSQL 必须带 `table_schema = current_schema()`：`information_schema.columns`
+///   是**全库所有 schema** 的列清单，缺这一条时别的 schema（同库多租户 schema、
+///   测试用的临时 schema）里同名同列会让探测说"已经有了"，于是这一租的表永远补不上列
+///   —— 而且是**静默**的（探测成功、跳过、无错误）。MySQL 侧同理，只是它的
+///   schema 就是 `DATABASE()`，本来就带。
 async fn ensure_tenant_column(manager: &SchemaManager<'_>, table: &str) -> Result<(), DbErr> {
     let conn = manager.get_connection();
     let exists_sql = if is_sqlite(manager) {
-        format!("SELECT COUNT(*) AS n FROM pragma_table_info('{table}') WHERE name = 'tenant_id'")
+        format!(
+            "SELECT COUNT(*) AS n FROM pragma_table_info('{table}') \
+             WHERE lower(name) = lower('tenant_id')"
+        )
     } else if is_postgres(manager) {
         format!(
             "SELECT COUNT(*) AS n FROM information_schema.columns \
-             WHERE table_name = '{table}' AND column_name = 'tenant_id'"
+             WHERE table_schema = current_schema() AND table_name = '{table}' \
+               AND column_name = 'tenant_id'"
         )
     } else {
         format!(
@@ -72,14 +88,9 @@ async fn ensure_tenant_column(manager: &SchemaManager<'_>, table: &str) -> Resul
             exists_sql,
         ))
         .await?;
-    let exists = row
-        .map(|r| {
-            r.try_get::<i64>("", "n")
-                .or_else(|_| r.try_get::<i32>("", "n").map(i64::from))
-                .unwrap_or(0)
-        })
-        .unwrap_or(0)
-        > 0;
+    // 探测失败（无行 / 解码不出来）一律上抛，不得折成「列不存在」：0 会紧接着发一条
+    // 改 schema 的 ALTER，把一次探测故障写成一次结构变更（b155 项 3，见 [`crate::probe_count`]）。
+    let exists = crate::probe_count(row, "n")? > 0;
     if exists {
         // 列已存在（存量库经 AppInitializer 兜底补列）：静默跳过
         return Ok(());

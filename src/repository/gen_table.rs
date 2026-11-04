@@ -278,8 +278,15 @@ impl GenTableRepository {
                     (sql, count_sql, data_vals, vals)
                 }
                 DatabaseBackend::Postgres => {
-                    let mut where_clause =
-                        "table_schema='public' AND table_type='BASE TABLE'".to_string();
+                    // schema 取 `current_schema()` 而不是写死 `'public'`：与仓内其余方言探测
+                    // 同一条规则（MySQL 侧用 `DATABASE()`，见下方；`ai::service` 还专门写了
+                    // "不可省"的理由）。写死 `'public'` 时，把应用装在专用 schema
+                    // （连接串带 `options=-c search_path=…` 或 `SET search_path`）的部署里，
+                    // 「导入/同步表」这一面查询恒为空 —— 功能存在但看不见也点不动，
+                    // 而库里没有任何错误可归因（㉘：同一句规则写两遍就有两个严格度）。
+                    let mut where_clause = "table_schema = current_schema() \
+                                            AND table_type = 'BASE TABLE'"
+                        .to_string();
                     let mut vals: Vec<Value> = Vec::new();
                     let mut idx = 1usize;
                     if !imported.is_empty() {
@@ -431,7 +438,8 @@ impl GenTableRepository {
                      CASE WHEN column_default LIKE 'nextval%' THEN 'PRI' ELSE '' END AS column_key, \
                      CASE WHEN column_default LIKE 'nextval%' THEN 'auto_increment' ELSE '' END AS extra, \
                      ordinal_position::bigint \
-                     FROM information_schema.columns WHERE table_name=$1 AND table_schema='public' ORDER BY ordinal_position";
+                     FROM information_schema.columns WHERE table_name=$1 \
+                     AND table_schema = current_schema() ORDER BY ordinal_position";
                 DbColumnInfo::find_by_statement(Statement::from_sql_and_values(
                     backend,
                     sql,

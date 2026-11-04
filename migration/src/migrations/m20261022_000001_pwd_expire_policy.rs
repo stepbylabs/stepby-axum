@@ -99,11 +99,17 @@ async fn has_column(manager: &SchemaManager<'_>, table: &str, column: &str) -> R
                     format!("PRAGMA table_info({table})"),
                 ))
                 .await?;
-            Ok(rows.iter().any(|row| {
-                row.try_get::<String>("", "name")
-                    .map(|n| n.eq_ignore_ascii_case(column))
-                    .unwrap_or(false)
-            }))
+            // 解码失败一律上抛，不得折成「这一列不匹配」：那会把"读不出来"读成
+            // "列不存在" ⇒ 接着发 ALTER（b155 项 3 的同族；本仓正解是探测失败即中止）。
+            for row in rows {
+                if row
+                    .try_get::<String>("", "name")?
+                    .eq_ignore_ascii_case(column)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
         _ => {
             let schema = if backend == sea_orm::DatabaseBackend::Postgres {
