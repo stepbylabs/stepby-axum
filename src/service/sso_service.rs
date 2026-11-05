@@ -34,6 +34,8 @@ use utoipa::{IntoParams, ToSchema};
 
 use crate::common::datetime;
 use crate::common::error::ServiceError;
+// 令牌绑定归属判定的结局通道（五档不得互相同形；计数 + 首告 + `/metrics` 同源）
+use crate::common::token_binding::{self, RevokeTally, Site, Verdict};
 use crate::config::settings::SsoConsentTicketMode;
 use crate::config::{JwtConfig, SsoConfig};
 use crate::entity::sys_oauth_client::{ActiveModel as ClientActiveModel, Model as ClientModel};
@@ -1729,8 +1731,13 @@ impl SsoService {
         // exp_at 缺失（迁移期存量绑定）按 fail-safe 返回 inactive 并 WARN——RFC 7662
         // 允许对不确定令牌保守不报告；存量 AT 最长一个 TTL 周期（默认 1h）后自然消亡。
         let Some(exp_at) = binding.exp_at else {
+            // 归因取"哪个客户端 / 哪个租户的存量绑定"，**不点令牌**：哈希不可逆却是
+            // 稳定的会话标识，落进日志就能把同一条会话跨批次串起来（AGENTS C.9，
+            // 与 `common::token_binding` 的"永不报键名 / 令牌哈希"同一口径）。
+            // 缺 `exp_at` 集中在迁移期某条签发链上，按客户端定位已经够动作。
             tracing::warn!(
-                token_hash = %token_hash,
+                client_id = %binding.client_id,
+                tenant_id = binding.tid,
                 "内省绑定缺 exp_at（迁移期存量），按 inactive 返回（fail-safe）"
             );
             return Ok(inactive);
@@ -2158,8 +2165,10 @@ impl SsoService {
     ) -> Result<bool, ServiceError> {
         let revoked = self.consent_repo.revoke(user_id, client_id).await?;
         if revoked {
-            self.revoke_user_client_tokens(store, user_id, client_id)
+            let tally = self
+                .revoke_user_client_tokens(store, user_id, client_id)
                 .await;
+            log_revoke_tally("用户撤销 SSO 授权", &tally);
         }
         Ok(revoked)
     }
@@ -2509,9 +2518,11 @@ impl SsoService {
         // v5 第九轮修正：原误用 revoke_user_sso_tokens（**全量**吊销该用户所有客户端的
         // AT）——删客户端 A 不应波及用户对客户端 B 的有效会话；
         // 现按 client 粒度（仅删 client_id 匹配的绑定与 online）。
+        let mut cascade = RevokeTally::default();
         for (uid, client_id) in pending_revocations {
-            self.revoke_user_client_tokens(store, uid, &client_id).await;
+            cascade.merge(&self.revoke_user_client_tokens(store, uid, &client_id).await);
         }
+        log_revoke_tally("删除 SSO 客户端", &cascade);
 
         Ok(())
     }
@@ -2548,9 +2559,11 @@ impl SsoService {
         // v5-S6：停用 → 按 client 粒度吊销该客户端名下全部用户的 AT
         if enabled != "1" {
             let user_ids = self.consent_repo.user_ids_by_client(&client_id).await?;
+            let mut cascade = RevokeTally::default();
             for uid in user_ids {
-                self.revoke_user_client_tokens(store, uid, &client_id).await;
+                cascade.merge(&self.revoke_user_client_tokens(store, uid, &client_id).await);
             }
+            log_revoke_tally("停用 SSO 客户端", &cascade);
         }
         Ok(())
     }
@@ -2647,92 +2660,127 @@ impl SsoService {
 
     /// 按客户端粒度吊销某用户的 SSO access_token（v4-R8 自助撤销授权的级联动作）：
     /// 读取每个 AT 的绑定 JSON，仅删除 `client_id` 匹配的令牌及其在线会话。
+    ///
+    /// **b156**：改造前本函数返回 `()`，绑定解不开时走
+    /// `.and_then(…).ok().map(…).unwrap_or(false)` —— `false` 同时表示"键不在 /
+    /// 别家客户端 / 解不开 / 读失败"四件事，于是**漏吊销既不进计数也不进日志**，
+    /// 而三个调用点刚对用户说过"已撤销"。现在归属判定一律经
+    /// [`token_binding::classify`]，返回 [`RevokeTally`] 由调用点汇总成一条留痕。
+    /// 判不了的两支**不删也不报错**（理由与前提锁见 `common::token_binding` 模块文档）。
     pub async fn revoke_user_client_tokens(
         &self,
         store: &Arc<dyn SharedStore>,
         user_id: i64,
         client_id: &str,
-    ) {
+    ) -> RevokeTally {
+        let mut tally = RevokeTally::default();
+
         let user_at_key = format!("{}{}", USER_AT_KEY_PREFIX, user_id);
-        // b102：索引读失败不再静默按空集继续——撤权会整段漏掉，必须留痕（fail-visible）
+        // b102：索引读失败不再静默按空集继续——撤权会整段漏掉，必须留痕（fail-visible）。
+        // b156：除了 ERROR 日志还进 `index_read_failed`：这一段**整条链**无从枚举，
+        // 与"某一条判不了"是两种严重程度，并成一个数会让人查错方向（⑯(a)）。
         let hashes: Vec<String> = match store.set_members(&user_at_key).await {
             Ok(v) => v,
             Err(e) => {
+                tally.index_read_failed += 1;
                 tracing::error!(user_id, client_id, error = %e, "读取用户 SSO AT 索引失败（按客户端撤权不完整）");
                 Vec::new()
             }
         };
-        let mut revoked = 0usize;
-        let mut failed = 0usize;
+        let mut at_unresolved = 0usize;
+        let mut at_reason: Option<String> = None;
         for h in &hashes {
             let at_key = format!("{}{}", AT_KEY_PREFIX, h);
-            let matched = match store.get(&at_key).await {
-                Ok(v) => v
-                    .and_then(|j| serde_json::from_str::<AccessBinding>(&j).ok())
-                    .map(|b| b.client_id == client_id)
-                    .unwrap_or(false),
+            let (verdict, reason) =
+                token_binding::classify::<AccessBinding, _>(store.get(&at_key).await, |b| {
+                    b.client_id == client_id
+                });
+            token_binding::record(Site::SsoRevokeAt, verdict);
+            if verdict.is_unresolved() {
+                at_unresolved += 1;
+                if reason.is_some() {
+                    tally.binding_read_failed += 1;
+                    at_reason = reason;
+                } else {
+                    tally.unreadable += 1;
+                }
+                continue;
+            }
+            // `Absent`（键已不在，正常过期）与 `NotTarget`（属于别的客户端）都无事可做；
+            // 二者与上面两支在计数里各占一档，不再共用一个 `false`。
+            if verdict != Verdict::Target {
+                continue;
+            }
+            match store.del(&[at_key, format!("online:{}", h)]).await {
+                Ok(_) => tally.revoked += 1,
                 Err(e) => {
-                    failed += 1;
-                    tracing::warn!(user_id, client_id, error = %e, "读取 SSO AT 绑定失败（跳过该令牌）");
-                    false
-                }
-            };
-            if matched {
-                match store.del(&[at_key, format!("online:{}", h)]).await {
-                    Ok(_) => revoked += 1,
-                    Err(e) => {
-                        failed += 1;
-                        tracing::error!(user_id, client_id, error = %e, "删除 SSO AT 失败");
-                    }
-                }
-                if let Err(e) = store.set_rem(&user_at_key, h).await {
-                    tracing::warn!(user_id, client_id, error = %e, "移除 SSO AT 索引成员失败（悬空成员由下次全量吊销自愈）");
+                    tally.delete_failed += 1;
+                    tracing::error!(user_id, client_id, error = %e, "删除 SSO AT 失败");
                 }
             }
+            if let Err(e) = store.set_rem(&user_at_key, h).await {
+                tracing::warn!(user_id, client_id, error = %e, "移除 SSO AT 索引成员失败（悬空成员由下次全量吊销自愈）");
+            }
         }
+        if at_unresolved > 0 {
+            token_binding::warn_once(
+                Site::SsoRevokeAt,
+                &token_binding::unresolved_detail("AT", at_unresolved, at_reason.as_deref()),
+            );
+        }
+
         // v5-D3 修正：按 client 粒度同步吊销 refresh_token（RT 轮换链终止）——
         // 否则撤权/删客户端/停用后 RT 仍可换出新 AT，级联吊销被架空
         let user_rt_key = format!("{}{}", USER_RT_KEY_PREFIX, user_id);
         let rt_hashes: Vec<String> = match store.set_members(&user_rt_key).await {
             Ok(v) => v,
             Err(e) => {
+                tally.index_read_failed += 1;
                 tracing::error!(user_id, client_id, error = %e, "读取用户 SSO RT 索引失败（按客户端撤权不完整）");
                 Vec::new()
             }
         };
+        let mut rt_unresolved = 0usize;
+        let mut rt_reason: Option<String> = None;
         for h in &rt_hashes {
             let rt_key = format!("{}{}", RT_KEY_PREFIX, h);
-            let matched = match store.get(&rt_key).await {
-                Ok(v) => v
-                    .and_then(|j| serde_json::from_str::<RefreshBinding>(&j).ok())
-                    .map(|b| b.client_id == client_id)
-                    .unwrap_or(false),
+            let (verdict, reason) =
+                token_binding::classify::<RefreshBinding, _>(store.get(&rt_key).await, |b| {
+                    b.client_id == client_id
+                });
+            token_binding::record(Site::SsoRevokeRt, verdict);
+            if verdict.is_unresolved() {
+                rt_unresolved += 1;
+                if reason.is_some() {
+                    tally.binding_read_failed += 1;
+                    rt_reason = reason;
+                } else {
+                    tally.unreadable += 1;
+                }
+                continue;
+            }
+            if verdict != Verdict::Target {
+                continue;
+            }
+            match store.del(&[rt_key]).await {
+                Ok(_) => tally.revoked += 1,
                 Err(e) => {
-                    failed += 1;
-                    tracing::warn!(user_id, client_id, error = %e, "读取 SSO RT 绑定失败（跳过该令牌）");
-                    false
-                }
-            };
-            if matched {
-                match store.del(&[rt_key]).await {
-                    Ok(_) => revoked += 1,
-                    Err(e) => {
-                        failed += 1;
-                        tracing::error!(user_id, client_id, error = %e, "删除 SSO RT 失败");
-                    }
-                }
-                if let Err(e) = store.set_rem(&user_rt_key, h).await {
-                    tracing::warn!(user_id, client_id, error = %e, "移除 SSO RT 索引成员失败（悬空成员由下次全量吊销自愈）");
+                    tally.delete_failed += 1;
+                    tracing::error!(user_id, client_id, error = %e, "删除 SSO RT 失败");
                 }
             }
+            if let Err(e) = store.set_rem(&user_rt_key, h).await {
+                tracing::warn!(user_id, client_id, error = %e, "移除 SSO RT 索引成员失败（悬空成员由下次全量吊销自愈）");
+            }
         }
-        tracing::info!(
-            user_id,
-            client_id,
-            count = revoked,
-            failed,
-            "按客户端吊销用户 SSO 令牌完成"
-        );
+        if rt_unresolved > 0 {
+            token_binding::warn_once(
+                Site::SsoRevokeRt,
+                &token_binding::unresolved_detail("RT", rt_unresolved, rt_reason.as_deref()),
+            );
+        }
+
+        tally
     }
 
     /// v4-P0-B：end_session 真实登出（RP-initiated Single Logout）。
@@ -2966,6 +3014,28 @@ impl SsoService {
         whitelist: &[String],
     ) -> Option<String> {
         resolve_redirect_uri(requested, whitelist)
+    }
+}
+
+/// 级联吊销结局的**唯一**留痕出口（三个调用点各打一条，不得各自发明措辞，㉘）。
+///
+/// 立项是"返回值不存在 ⇒ 判不了的条数无人知晓"：`revoke_user_client_tokens` 改造前返回
+/// `()`，调用点连"有缺口"这件事都拿不到。现在结局由 [`RevokeTally`] 交出来，这里只做
+/// 一件事——**有缺口就 WARN，做了动作就 INFO，什么都没发生就不打扰**（b69：日志面被
+/// 无信号的行刷成流水，真正的失败就没人看见了）。
+///
+/// `detail` 只含计数，不含键名 / 哈希 / PII（C.9）；逐档的分布看
+/// `/metrics` 的 `stepby_token_binding_total{site,verdict}`。
+fn log_revoke_tally(action: &str, tally: &RevokeTally) {
+    if tally.is_incomplete() {
+        tracing::warn!(
+            action,
+            detail = %tally.detail(),
+            "SSO 存量令牌处置不完整：授权面已收口（后续签发/内省都会被拒），\
+             但有令牌没被处置——判不了的条数见 /metrics 的 stepby_token_binding_total"
+        );
+    } else if tally.revoked > 0 {
+        tracing::info!(action, detail = %tally.detail(), "SSO 存量令牌按客户端吊销完成");
     }
 }
 

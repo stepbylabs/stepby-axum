@@ -87,6 +87,35 @@ impl LocalStore {
         crate::common::sql_dialect::stmt_vec(self.db.get_database_backend(), sql, values)
     }
 
+    /// 惰性清理一条**已过期**行（`get` / `ttl` 共用这一份实现）。
+    ///
+    /// 为什么必须是单一实现：原先两处各自手写同一条 DELETE，一处失败记 `debug`、一处
+    /// `let _ =` 完全无痕（㉘：同一句纪律写两遍就有两个严格度）。删除失败的真实代价是
+    /// **表只会长**——症状是磁盘占用而不是正确性，没人会去查 `sys_shared_kv`，所以
+    /// "清理有没有在跑 / 有没有在失败"必须由
+    /// [`crate::common::store_outcome::Site::LocalKeyPurge`] 的计数作证。
+    ///
+    /// 返回结局**不**影响调用点的读取语义（过期就是不存在），因此本函数**不返回结局**：
+    /// 调用点对 `Failed` 能做的动作是"无"，而"无"正是通道自己已经做完的事（计数 + 首告）；
+    /// 挂一个没有任何消费点的返回值，等于把"调用点会处置它"写成假承诺（AGENTS ⑮ 的反面，
+    /// 与本批删掉 `BindingRead::ReadFailed` 死支同一族）。键名不落日志（可能含会话标识，C.9），
+    /// 故障留痕由通道自己按站点标签打一条。
+    async fn purge_expired_key(&self, key: &str) {
+        let raw = self
+            .db
+            .execute_raw(self.stmt(
+                "DELETE FROM sys_shared_kv WHERE kv_key = ?",
+                vec![key.to_owned().into()],
+            ))
+            .await
+            .map(|r| r.rows_affected())
+            .map_err(|e| e.to_string());
+        crate::common::store_outcome::note_delete(
+            crate::common::store_outcome::Site::LocalKeyPurge,
+            raw,
+        );
+    }
+
     /// UPSERT `sys_shared_kv`：先 SELECT 后 UPDATE/INSERT（跨方言通用写法）；
     /// INSERT 撞 PK（并发首插竞态）回退为更新，语义对齐 Redis SETEX 的无条件覆盖。
     /// `expire_at = None` 表示永不过期（对应无 TTL 键，如 pwd_ver 一类键族）。
@@ -359,18 +388,8 @@ impl SharedStore for LocalStore {
         {
             Some(m) if is_expired(m.expire_at) => {
                 // 惰性清理：读时发现已过期即删除（等价 Redis 键自然过期后消失）。
-                // 删除失败只记 debug：本函数已返回 None，语义正确；把失败升成 WARN 会在
-                // 数据库短暂不可用时把每次读都刷成告警。键名不落日志（可能含会话标识）。
-                if let Err(e) = self
-                    .db
-                    .execute_raw(self.stmt(
-                        "DELETE FROM sys_shared_kv WHERE kv_key = ?",
-                        vec![key.to_owned().into()],
-                    ))
-                    .await
-                {
-                    tracing::debug!(error = %e, "过期共享键惰性删除失败（下次读取会重试）");
-                }
+                // 失败留痕与计数由 `purge_expired_key` 单一实现负责，本函数照常返回 None。
+                self.purge_expired_key(key).await;
                 Ok(None)
             }
             Some(m) => Ok(Some(m.kv_value)),
@@ -508,9 +527,13 @@ impl SharedStore for LocalStore {
                 Err(IncrErr::Failed(e)) => return Err(e),
             }
         }
-        Err(StoreError::Backend(format!(
-            "incr_with_ttl 并发冲突重试耗尽: {key}"
-        )))
+        // 文案**不带键名**：调用方会把这枚 `StoreError` 原样 `%e` 打进日志，而键名里含
+        // 会话/用户标识（`online:{hash}`、`pwd_ver:{uid}`）——与 b90 那条"键名不落日志"
+        // 同一条 C.9 口径。取数侧的归因不因此变模糊：调用点知道自己在增哪一个键，
+        // 而"重试耗尽"本身已经是可行动的结局。
+        Err(StoreError::Backend(
+            "incr_with_ttl 并发冲突重试耗尽".to_string(),
+        ))
     }
 
     /// 剩余存活秒数。过期行按"键不存在"处理并惰性删除，与 `get` **同一判定口径**
@@ -522,13 +545,8 @@ impl SharedStore for LocalStore {
             .map_err(|e| StoreError::backend(&e))?
         {
             Some(m) if is_expired(m.expire_at) => {
-                let _ = self
-                    .db
-                    .execute_raw(self.stmt(
-                        "DELETE FROM sys_shared_kv WHERE kv_key = ?",
-                        vec![key.to_owned().into()],
-                    ))
-                    .await;
+                // 与 `get` 同一份清理实现：原先这里是 `let _ = …`，删除失败一次痕迹都不留
+                self.purge_expired_key(key).await;
                 Ok(None)
             }
             Some(m) => Ok(m.expire_at.map(|t| (t - now_secs()).max(0))),
@@ -745,9 +763,13 @@ impl SharedStore for LocalStore {
             txn.commit().await.map_err(|e| StoreError::backend(&e))?;
             return Ok(());
         }
-        Err(StoreError::Backend(format!(
-            "revoke_session 并发冲突重试耗尽: {token_hash}"
-        )))
+        // 同 `incr_with_ttl` 那一支：**令牌哈希不得进错误文案**（AGENTS C.9）。
+        // 这条错误会从租户踢线/监控强退两条路径被 `%e` 打进日志，而哈希是**稳定的**
+        // 会话标识 —— 拿到日志的人能用它把同一条会话在多个批次里串起来，
+        // 而"是哪一条"对处置没有增量（失败的这一条要么已被运行时键拦下，要么整批重试）。
+        Err(StoreError::Backend(
+            "revoke_session 并发冲突重试耗尽".to_string(),
+        ))
     }
 
     /// 全量吊销某用户 SSO 令牌（sso_service.rs:2510-2572 revoke_user_sso_tokens 语义照搬，
@@ -1106,6 +1128,240 @@ mod tests {
             "第二次读仍为 None（行已删）"
         );
         let _ = std::fs::remove_file(path);
+    }
+
+    /// 惰性清理必须**走通道**：`get` 与 `ttl` 两处共用 `purge_expired_key`，
+    /// 该实现把结局交给 `store_outcome::note_delete`（失败留痕 + 计数）。
+    ///
+    /// 立项形状（本批实测）：原先两处各写一遍 DELETE，一处 `tracing::debug!`、一处
+    /// `let _ =` —— 删除一直失败也不会有任何可见信号，代价是 `sys_shared_kv` 只增不减，
+    /// 而"清理在跑"与"清理从未成功"在观测面上逐字节同形（AGENTS ⑥）。
+    #[tokio::test]
+    async fn expired_purge_is_observed_through_the_shared_channel() {
+        use crate::common::store_outcome::{Site, WriteAck, write_count};
+
+        let (s, _db, path) = new_store().await;
+        let done_before = write_count(Site::LocalKeyPurge, WriteAck::Done);
+
+        //   ① `get` 一支：读到过期行 ⇒ 通道前进，且行真的消失
+        s.set_ex("k:purge:get", "x", 0).await.unwrap();
+        assert_eq!(s.get("k:purge:get").await.unwrap(), None);
+        let after_get = write_count(Site::LocalKeyPurge, WriteAck::Done);
+        assert!(
+            after_get > done_before,
+            "`get` 的惰性删除没有走通道（计数一次都没前进）：前 {done_before} 后 {after_get}"
+        );
+
+        //   ② `ttl` 一支：**独立**前进一次——两处若共用实现漏了一处，这一条就红
+        //     （盘上变异：把 `ttl` 换回 `let _ = …` ⇒ 本条与形状锁各红自己那条）
+        s.set_ex("k:purge:ttl", "y", 0).await.unwrap();
+        assert_eq!(s.ttl("k:purge:ttl").await.unwrap(), None);
+        let after_ttl = write_count(Site::LocalKeyPurge, WriteAck::Done);
+        assert!(
+            after_ttl > after_get,
+            "`ttl` 的惰性删除没有走通道（原先正是 `let _ =` 那一支）：① 后 {after_get} ② 后 {after_ttl}"
+        );
+
+        //   ③ 对照组：未过期键必须**不**走清理分支。判据取"读数本身"而不是全局计数
+        //     ——计数是进程累计的，并行用例都在推动它，拿它做相等断言就是让绿红由并行度
+        //     决定（AGENTS ④）；而 `ttl` 回了 `Some(n)` 就结构上证明没进过期分支。
+        s.set_ex("k:purge:alive", "z", 600).await.unwrap();
+        assert_eq!(s.get("k:purge:alive").await.unwrap().as_deref(), Some("z"));
+        let live_ttl = s.ttl("k:purge:alive").await.unwrap();
+        assert!(
+            matches!(live_ttl, Some(n) if n > 0 && n <= 600),
+            "未过期键的 ttl 必须返回剩余秒数而不是 None（None = 走了过期分支 ⇒ 行会被删）：{live_ttl:?}"
+        );
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 形状锁：两处读取点都只许经单一实现清理，清理实现只许经通道记结局。
+    ///
+    /// 行为用例证明"通了"，这一把证明"没有第二份实现"（㉘）——两者互相顶不了：
+    /// 把 `ttl` 复制成第二条裸 DELETE 时行为用例仍然全绿（它只判自己那一支走没走通道）。
+    #[test]
+    fn expired_purge_has_exactly_one_implementation() {
+        let cfg = crate::common::prod_scan::Scan {
+            comments: crate::common::prod_scan::Comments::Drop,
+            ..Default::default()
+        };
+        let file = crate::common::prod_scan::prod_file("src/shared_store/local_store.rs", &cfg);
+        crate::common::prod_scan::require_volume(
+            std::slice::from_ref(&file),
+            1,
+            300,
+            "惰性清理单一实现锁",
+        );
+        let view = file.text();
+        assert!(
+            purge_route_gaps(&view).is_empty(),
+            "惰性清理的接线不合规（{} 条）：\n{}",
+            purge_route_gaps(&view).len(),
+            purge_route_gaps(&view).join("\n")
+        );
+
+        //   反证一：把 ttl 换回缺陷形状（`let _ = …` 裸删）必须被点名
+        let synth_letdrop = view.replace(
+            "self.purge_expired_key(key).await;\n                Ok(None)\n            }\n            Some(m) => Ok(m.expire_at",
+            "let _ = self.db.execute_raw(self.stmt(\"DELETE FROM sys_shared_kv WHERE kv_key = ?\", \
+             vec![key.to_owned().into()])).await;\n                Ok(None)\n            }\n            Some(m) => Ok(m.expire_at",
+        );
+        assert_ne!(
+            synth_letdrop, view,
+            "合成夹具没换成功（生产码那一支的文本形状变了）⇒ 这条反证等于没跑（⑥）"
+        );
+        let g1 = purge_route_gaps(&synth_letdrop);
+        assert!(
+            g1.iter().any(|g| g.contains("ttl")),
+            "`ttl` 退回裸删除必须被点名，实测 {g1:?}"
+        );
+
+        //   反证二：清理实现绕开通道（自己 `let _ =` / 只 debug 不留痕）必须被点名
+        let synth_bypass = view.replace("note_delete(", "let _ = note_dead(");
+        assert_ne!(synth_bypass, view, "合成夹具没换成功 ⇒ 这条反证等于没跑");
+        let g2 = purge_route_gaps(&synth_bypass);
+        assert!(
+            g2.iter().any(|g| g.contains("通道")),
+            "清理实现绕开通道必须被点名，实测 {g2:?}"
+        );
+
+        //   反证三：合规形状不得被报（否则每轮必红、结局是被放宽，⑯(c)）
+        assert!(
+            purge_route_gaps(&synth_bypass.replace("let _ = note_dead(", "note_delete("))
+                .is_empty(),
+            "还原后的合规形状仍被报 ⇒ 判据读的不是事实"
+        );
+
+        //   反证四：签名重新返回结局类型必须被点名（⑥ 的签名级负向锁）。
+        //   这一支的成立前提是真的：本函数**曾经**返回 `WriteAck`，而两个调用点
+        //   都是语句形、类型没有 `#[must_use]` ⇒ 丢掉结局在编译期无声。
+        let synth_returns = view.replace(
+            "async fn purge_expired_key(&self, key: &str) {",
+            "async fn purge_expired_key(&self, key: &str) -> crate::common::store_outcome::WriteAck {",
+        );
+        assert_ne!(
+            synth_returns, view,
+            "合成夹具没换成功 ⇒ 这条反证等于没跑（⑥）"
+        );
+        let g4 = purge_route_gaps(&synth_returns);
+        assert!(
+            g4.iter().any(|g| g.contains("返回结局类型")),
+            "签名重新返回结局必须被点名，实测 {g4:?}"
+        );
+        //   同一条腿的**方向相反**对照：真实视图不得报这一条（否则"不返回结局"也红）
+        assert!(
+            !purge_route_gaps(&view)
+                .iter()
+                .any(|g| g.contains("返回结局类型")),
+            "当前实现不返回结局，却被这条负向锁点名 ⇒ 判据红在自己的输入上"
+        );
+        //   输入坏了的那一支：签名不在视图里 ⇒ 必须报"采集面坏了"，不得静默放行
+        assert!(
+            purge_route_gaps(&view.replace(
+                "async fn purge_expired_key(&self",
+                "async fn renamed_purge(&self"
+            ))
+            .iter()
+            .any(|g| g.contains("签名段") || g.contains("找不到")),
+            "找不到签名时必须响亮失败（零捕获 ≠ 干净，⑥）"
+        );
+    }
+
+    /// 取 `purge_expired_key` 的**签名段**（从 `async fn …` 到第一个 `{` 之前）。
+    ///
+    /// 返回 `None` = 签名不在视图里 ⇒ 调用方必须把它读成"采集面坏了"，不得读成"没有违规"
+    /// （前言 ⑥：零捕获与干净在报告里逐字节同形）。整段取而不取"那一行"，是为了让
+    /// `cargo fmt` 把长签名折成多行时 `->` 仍落在窗口内（㉘：判语义不判字节）。
+    fn purge_helper_head(view: &str) -> Option<&str> {
+        let at = view.find("async fn purge_expired_key(&self")?;
+        let rest = &view[at..];
+        Some(match rest.find('{') {
+            Some(b) => &rest[..b],
+            None => rest,
+        })
+    }
+
+    /// 惰性清理接线的判据（抽成纯函数，反证与真实树共用同一份实现，㉘）。
+    fn purge_route_gaps(view: &str) -> Vec<String> {
+        let mut gaps = Vec::new();
+        let helper =
+            match crate::common::prod_scan::fn_body(view, "async fn purge_expired_key(&self") {
+                Some(b) => b,
+                None => {
+                    gaps.push(
+                        "找不到 `purge_expired_key` ⇒ 单一实现被删或改名，下面三条都不成立"
+                            .to_string(),
+                    );
+                    return gaps;
+                }
+            };
+        if !helper.contains("note_delete(") {
+            gaps.push("清理实现没有把结局交给通道（`note_delete(`）⇒ 失败重新变成无痕".to_string());
+        }
+        if !helper.contains("Site::LocalKeyPurge") {
+            gaps.push(
+                "清理实现没有登记站点 `Site::LocalKeyPurge` ⇒ 计数与指标里看不见这一族".to_string(),
+            );
+        }
+        if !helper.contains("map_err") {
+            gaps.push(
+                "清理实现的错误必须被折叠成留痕文本（`map_err`）⇒ 否则只能静默丢弃".to_string(),
+            );
+        }
+        //   ⑥（b156）签名级负向锁：这个 helper **不返回结局类型**。
+        //   它返回 `WriteAck` 时，两个调用点都写成语句形 `self.purge_expired_key(key).await;`
+        //   —— 类型不是 `#[must_use]` ⇒ rustc 一声不响，"接收了结果又把结果丢掉"这件事
+        //   在编译期和测试面上都不留痕迹（AGENTS ⑮ 的签名版：没有消费点的返回值就是假承诺）。
+        //   刀口取"签名起点到第一个 `{`"这一段而不是整行（㉘/⑰：判语义不判字节，
+        //   `cargo fmt` 把长签名折成多行时 `->` 会落在续行上）。
+        let signature_head = purge_helper_head(view);
+        match signature_head {
+            None => gaps.push(
+                "找不到 `purge_expired_key` 的签名段 ⇒ 采集面坏了，这条负向锁等于没跑".to_string(),
+            ),
+            Some(head) if head.contains("->") => gaps.push(
+                "`purge_expired_key` 又开始返回结局类型 ⇒ 调用点仍会把结局丢在原地，\
+                 而没有任何编译期信号看得见（本批 ⑥）。要么让调用方真的消费结局并给类型加 \
+                 `#[must_use]`，要么保持返回 `()`"
+                    .to_string(),
+            ),
+            Some(_) => {}
+        }
+        for (name, head) in [
+            ("get", "async fn get(&self"),
+            ("ttl", "async fn ttl(&self"),
+            ("consume", "async fn consume(&self"),
+            ("decr", "async fn decr(&self"),
+        ] {
+            let Some(body) = crate::common::prod_scan::fn_body(view, head) else {
+                gaps.push(format!("找不到 `{name}` 的函数体 ⇒ 采集面坏了"));
+                continue;
+            };
+            if name == "consume" || name == "decr" {
+                //   事务内的删除**必须**继续 `?` 上抛（它决定事务结局），不得被"顺手收进通道"
+                //   改成尽力而为——那是把已提交的语义换成另一个语义。这里只钉"仍上抛"。
+                if !body.contains("map_err(|e| StoreError::backend(&e))?")
+                    && !body.contains("map_err(failed)?")
+                {
+                    gaps.push(format!(
+                        "`{name}` 在事务内的删除不再上抛 ⇒ 事务结局与删除结局脱钩"
+                    ));
+                }
+                continue;
+            }
+            if !body.contains("purge_expired_key(") {
+                gaps.push(format!(
+                    "`{name}` 没有走单一清理实现（自己手写 DELETE = 第二份实现，㉘）"
+                ));
+            }
+            if body.contains("let _ = self") || body.contains("tracing::debug!") {
+                gaps.push(format!(
+                    "`{name}` 里仍有无痕丢弃（`let _ = self` / `tracing::debug!`）"
+                ));
+            }
+        }
+        gaps
     }
 
     #[tokio::test]

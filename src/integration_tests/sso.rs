@@ -2324,3 +2324,321 @@ async fn test_sso_batch4_optional_switches_are_absent_when_off() {
         "关闭态 /sso/client-logo 应 404，实际: {status}"
     );
 }
+
+/// b156 项 48（撤权侧真实链路）：**解不开的绑定**必须"不删 + 进计数 + 让调用点知道
+/// 本次不完整"，而同一用户同一客户端的好绑定必须照常吊销、别家客户端不得连坐。
+///
+/// 三条一起判才成立（⑥ 的正控纪律）：只断"坏绑定还在"可以由"整个函数什么都不做"
+/// 满足，只断"好绑定被删"可以由"把判不了的也一并删掉"满足——改造前的
+/// `unwrap_or(false)` 恰好后一种都能做到。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_client_revoke_keeps_unreadable_binding_and_counts_it() {
+    use crate::common::token_binding::{Site, Verdict, count_of};
+
+    let ctx = sso_ctx().await;
+    let store = ctx.state.store.clone();
+    const UID: i64 = 8156001;
+    const CID: &str = "it_sso_b156_unreadable";
+
+    let good_hash = crate::utils::crypto::token_hash("b156-good-opaque-at");
+    let bad_hash = crate::utils::crypto::token_hash("b156-broken-opaque-at");
+    let other_hash = crate::utils::crypto::token_hash("b156-other-client-opaque-at");
+    let at_key = |h: &str| format!("sso:at:{h}");
+    // 夹具形状 = `issue_access_token` 真实写出的那九个字段（㉓：夹具必须等于生产码
+    // 产出形状）。缺 `username` 这类**必填**字段时，本用例红在下面的 `revoked == 1`
+    // / `unreadable == 1` 上——那时该改的是这里的夹具，不是判据。
+    let binding_json = |client: &str| {
+        serde_json::json!({
+            "client_id": client,
+            "user_id": UID,
+            "username": "it_b156_u",
+            "nick_name": "",
+            "email": "",
+            "scope": ["openid"],
+            "auth_time": 1_760_000_000_i64,
+            "tid": 0,
+            "exp_at": chrono::Utc::now().timestamp() + 3600,
+        })
+        .to_string()
+    };
+
+    store
+        .set_ex(&at_key(&good_hash), &binding_json(CID), 3600)
+        .await
+        .expect("写好绑定失败");
+    store
+        .set_ex(&at_key(&bad_hash), "}{ 这不是 JSON", 3600)
+        .await
+        .expect("写坏绑定失败");
+    store
+        .set_ex(
+            &at_key(&other_hash),
+            &binding_json("it_sso_b156_other"),
+            3600,
+        )
+        .await
+        .expect("写他客户端绑定失败");
+    let index_key = format!("sso:user_at:{UID}");
+    for h in [&good_hash, &bad_hash, &other_hash] {
+        store
+            .set_add(&index_key, h, 3600)
+            .await
+            .expect("写 AT 索引失败");
+    }
+
+    // 计数只断**严格前进**：`COUNTS` 是进程级全局量，并行轮里别的用例也会记同一档
+    // （AGENTS ④：绿红不得由并行度决定）。
+    let before = count_of(Site::SsoRevokeAt, Verdict::Unreadable);
+    let tally = ctx
+        .state
+        .sso_service
+        .revoke_user_client_tokens(&store, UID, CID)
+        .await;
+
+    // ① 五档各归其位：改造前这四件事共用一个 `false`，`revoked` 之外无任何信号
+    assert_eq!(
+        tally.revoked,
+        1,
+        "本客户端的好绑定应恰好删除一条，实际结局 [{}]——若三条全落在 unreadable，\
+         先怀疑上面的夹具形状已不等于 `issue_access_token` 写出的字段集（㉓），\
+         该改夹具而不是改判据",
+        tally.detail()
+    );
+    assert_eq!(
+        tally.unreadable, 1,
+        "解不开的绑定必须记一条 unreadable（不删，但必须数得到）"
+    );
+    assert_eq!(
+        tally.binding_read_failed, 0,
+        "「解不开」与「存储读失败」是两种相反的动作方向，不得并档"
+    );
+    assert_eq!(tally.delete_failed, 0, "存储侧没有拒绝，不该记删除失败");
+    assert_eq!(
+        tally.index_read_failed, 0,
+        "索引读到了 ⇒ 不得冒充「整条链无从枚举」"
+    );
+    assert!(
+        tally.is_incomplete(),
+        "有东西没被处置、而调用点刚对用户说过「已撤销」⇒ 必须判不完整"
+    );
+
+    // ② 三条键的终态：判不了的不删、命中本客户端的删、别家客户端的不得连坐
+    assert!(
+        store
+            .get(&at_key(&bad_hash))
+            .await
+            .expect("读坏绑定失败")
+            .is_some(),
+        "解不开的绑定不得被删——它本来就不可用，而删归属不明的键等于替**另一个客户端**\
+         做不可逆动作（AGENTS 78(a)）"
+    );
+    assert!(
+        store
+            .get(&at_key(&good_hash))
+            .await
+            .expect("读好绑定失败")
+            .is_none(),
+        "本客户端的好绑定必须被吊销（这条也挡住「整段没执行」那种假修复）"
+    );
+    assert!(
+        store
+            .get(&at_key(&other_hash))
+            .await
+            .expect("读他客户端绑定失败")
+            .is_some(),
+        "别家客户端的绑定不得被连坐——那正是本批立案时把四件事折成一个 `false` 的反面"
+    );
+
+    // ③ 计数真的前进（判不了只写日志、不进通道，就是"采了不判"）
+    let after = count_of(Site::SsoRevokeAt, Verdict::Unreadable);
+    assert!(
+        after > before,
+        "解不开必须进 stepby_token_binding_total{{site=\"sso_revoke_at\",verdict=\"unreadable\"}}，\
+         实际 {before} → {after}"
+    );
+
+    // ④ 留痕文本不含任何会话标识（C.9：`detail()` 会被拼进 WARN）
+    let detail = tally.detail();
+    for secret in [&bad_hash, &good_hash, &other_hash] {
+        assert!(
+            !detail.contains(secret),
+            "留痕里不得出现令牌哈希（它本身就是会话标识）：{detail}"
+        );
+    }
+    assert!(
+        !detail.contains("sso:at:") && !detail.contains("client_id"),
+        "留痕里不得出现键名或绑定字段：{detail}"
+    );
+
+    let _ = store
+        .del(&[
+            at_key(&good_hash),
+            at_key(&bad_hash),
+            at_key(&other_hash),
+            index_key,
+        ])
+        .await;
+}
+
+/// b156 项 48（踢线侧真实链路）：租户停用扫描到的绑定**解不开**时必须
+/// "不删 + 计数 + 首告留痕"，而同一租户的好绑定照常吊销、异租户不得连坐。
+///
+/// 这一侧的解码与归属判定天然分在两段（归属要等 legacy 批量回查之后才判得出来），
+/// 所以缺陷形状是 `let Ok(…) else { continue }`——连一次计数都没有。本用例把
+/// "`Unreadable` 有自己的数"钉在真实 store 链路上，而不只在单测的通道层。
+///
+/// **两条轴各自判**（RT 与在线会话）：合成一个数就说不清"单个客户端的绑定坏了"与
+/// "整租户下线的扫描坏了"，而盘上变异只摘其中一条时必须只红对应那一条。
+///
+/// 在线会话那一支同时是 `Kick::NotMine ⇒ continue` 的**行为**载体（形状锁只能证明那行代码
+/// 在，不能证明它改变了控制流）：本租一条必须被吊销、他租一条必须幸存，两方向各判一件事，
+/// 而 `revoked` 取相等而非 `>=`（成因与教训见下面那段注释）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_tenant_kick_keeps_unreadable_bindings_and_counts_both_axes() {
+    use crate::common::token_binding::{Site, Verdict, count_of};
+
+    let ctx = sso_ctx().await;
+    let store = ctx.state.store.clone();
+    const TID: i64 = 9011;
+    const OTHER_TID: i64 = 9012;
+    const UID: i64 = 1;
+
+    let rt_key = |name: &str| format!("sso:rt:{}", crate::utils::crypto::token_hash(name));
+    let online_key = |name: &str| format!("online:{}", crate::utils::crypto::token_hash(name));
+    let rt_json = |tid: i64| {
+        serde_json::json!({
+            "client_id": "app_it_tenant",
+            "user_id": UID,
+            "username": "u",
+            "scope": ["openid"],
+            "tid": tid,
+        })
+        .to_string()
+    };
+    // 在线会话（`utils::crypto::OnlineSession`）的**可解开标量**：`tenant_id` 非 0 时
+    // 归属由这一列直接判定，不需要 legacy 回查，因此它才是 `revoked` 这个返回值的合法来源。
+    let online_json = |tid: i64, uid: i64| {
+        serde_json::json!({
+            "user_id": uid,
+            "username": "u",
+            "ip": "127.0.0.1",
+            "login_time": "2026-11-05 00:00:00",
+            "browser": "itest",
+            "os": "itest",
+            "jti": format!("b156-kick-{tid}-{uid}"),
+            "exp": 0,
+            "source": "login",
+            "tenant_id": tid,
+        })
+        .to_string()
+    };
+
+    let good = rt_key("b156-kick-good");
+    let broken = rt_key("b156-kick-broken");
+    let other = rt_key("b156-kick-other");
+    let online_broken = online_key("b156-kick-online-broken");
+    let online_mine = online_key("b156-kick-online-mine");
+    let online_other = online_key("b156-kick-online-other");
+    store
+        .set_ex(&good, &rt_json(TID), 3600)
+        .await
+        .expect("写本租户 RT 失败");
+    store
+        .set_ex(&broken, "}{ 这不是 JSON", 3600)
+        .await
+        .expect("写坏 RT 失败");
+    store
+        .set_ex(&other, &rt_json(OTHER_TID), 3600)
+        .await
+        .expect("写异租户 RT 失败");
+    store
+        .set_ex(&online_broken, "}{ 这不是 JSON", 3600)
+        .await
+        .expect("写坏在线会话失败");
+    store
+        .set_ex(&online_mine, &online_json(TID, 9_011_001), 3600)
+        .await
+        .expect("写本租户在线会话失败");
+    store
+        .set_ex(&online_other, &online_json(OTHER_TID, 9_012_001), 3600)
+        .await
+        .expect("写异租户在线会话失败");
+
+    let before_rt = count_of(Site::TenantKickRt, Verdict::Unreadable);
+    let before_online = count_of(Site::TenantKickOnline, Verdict::Unreadable);
+    let revoked = ctx.state.tenant_service.revoke_tenant_sessions(TID).await;
+    // `revoked` 只数**在线会话**那一支真正走到 `Kick::Revoke` 的条数（RT 的吊销数另记）。
+    // 取相等而不是 `>= 1`：本用例跑在**自己独占的 Redis DB**（`build_isolated_state_with` 每次
+    // 抢占一个槽位并 FLUSHDB），库里的在线会话只有三条——本租这条、他租那条，以及 harness
+    // 自己 `login(admin)` 那条（`tenant_id = 0` ⇒ 归属回查判为平台会话 ⇒ NotMine）。
+    // 所以"恰好 1"是**由本用例自己造的数据**给出的确定值，而 `>= 1` 曾经是这个判据的坏形状：
+    // 它上线时 `Kick::NotMine` 那一臂丢了 `continue`，harness 的平台会话被连坐吊销并把数顶到
+    // 1，于是这条断言**靠被测缺陷本身转绿**（三批全量轮皆然），把 continue 按根补回来的那一刻
+    // 它当场变红——正是 AGENTS ㉖/78(c) 说的"锁绿不等于判据接对了"。
+    assert_eq!(
+        revoked, 1,
+        "必须只吊销本租户那一条在线会话（他租与平台会话一条都不能动），实际 {revoked}"
+    );
+
+    assert!(
+        store
+            .get(&online_mine)
+            .await
+            .expect("读本租户在线会话失败")
+            .is_none(),
+        "本租户的可解码在线会话必须被吊销"
+    );
+    assert!(
+        store
+            .get(&online_other)
+            .await
+            .expect("读异租户在线会话失败")
+            .is_some(),
+        "异租户的在线会话不得被连坐：`Kick::NotMine` 必须换回控制流（continue），\
+         只记一笔观测不改变行为——少一次 continue 就是一次对他租的不可逆吊销"
+    );
+    assert!(
+        store.get(&good).await.expect("读本租户 RT 失败").is_none(),
+        "本租户的好 RT 必须被吊销"
+    );
+    assert!(
+        store.get(&broken).await.expect("读坏 RT 失败").is_some(),
+        "解不开的 RT 不得被删：归属判不了时删它，就是把别的租户的令牌当成自己的处置掉了"
+    );
+    assert!(
+        store.get(&other).await.expect("读异租户 RT 失败").is_some(),
+        "异租户 RT 不得被连坐"
+    );
+    assert!(
+        store
+            .get(&online_broken)
+            .await
+            .expect("读坏在线会话失败")
+            .is_some(),
+        "解不开的在线会话同样不得被删（与 RT 同一理由）"
+    );
+
+    let after_rt = count_of(Site::TenantKickRt, Verdict::Unreadable);
+    assert!(
+        after_rt > before_rt,
+        "踢线侧 RT 的「判不了」必须进自己的站点（与撤权侧合成一个数就说不清是单个客户端\
+         的绑定坏了、还是整库扫描抖动），实际 {before_rt} → {after_rt}"
+    );
+    let after_online = count_of(Site::TenantKickOnline, Verdict::Unreadable);
+    assert!(
+        after_online > before_online,
+        "在线会话那一支的「判不了」必须**单独**有一个数：它与 RT 是两条相反的动作方向\
+         （重试点「注销」 vs 查会话写入侧），折叠成一条就只剩一句日志，实际 {before_online} → {after_online}"
+    );
+
+    let _ = store
+        .del(&[
+            good,
+            broken,
+            other,
+            online_broken,
+            online_mine,
+            online_other,
+        ])
+        .await;
+}

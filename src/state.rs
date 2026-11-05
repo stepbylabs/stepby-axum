@@ -5,6 +5,7 @@
 //! 方案 docs/optimization/ZERO-DEPENDENCY-DEPLOYMENT-PLAN-2026-10-01.md），
 //! 调用点通过 trait 方法读写共享态，不再感知具体档位。
 
+use crate::common::ws_queue;
 use crate::config::Settings;
 use crate::handler::ws_handler::WsMessage;
 use crate::observability::Observability;
@@ -30,9 +31,13 @@ use tokio::sync::{broadcast, mpsc};
 /// `tenant_id` 取握手 JWT 的 `tid`（与请求期租户判定同源）。公告类消息按它过滤：
 /// 平台操作者（tid=0）与租户用户各自只收到本租户的公告；跨租户推送在本仓
 /// 结构上不成立（b100 立，配套集成测试 `ws_broadcast_to_tenant_is_scoped`）。
+///
+/// `tx` 是**有界**发送端（容量 = `ws_queue::USER_QUEUE_CAPACITY`，b156 收 N-155-E）：
+/// 此前写成 `UnboundedSender`，于是"客户端消费不过来"这件事在结构上不可能发生，
+/// 队列长度只由内存决定，而 `MAX_WS_CONN_PER_USER` 限的是连接数不是排队字节数。
 pub struct WsConn {
     pub tenant_id: i64,
-    pub tx: mpsc::UnboundedSender<WsMessage>,
+    pub tx: mpsc::Sender<WsMessage>,
 }
 
 /// 应用全局共享状态
@@ -190,12 +195,7 @@ impl AppState {
     /// 注册一个用户的 WebSocket 连接发送端（连接建立时调用）
     ///
     /// `tenant_id` 为握手 JWT 的 `tid`；公告推送按它过滤（见 [`WsConn`]）。
-    pub fn register_ws_user(
-        &self,
-        user_id: i64,
-        tenant_id: i64,
-        tx: mpsc::UnboundedSender<WsMessage>,
-    ) {
+    pub fn register_ws_user(&self, user_id: i64, tenant_id: i64, tx: mpsc::Sender<WsMessage>) {
         // 锁中毒容错：与 broadcast_to_user 同款范式（unwrap_or_else into_inner），
         // 避免某线程 panic 污染锁后，WS 注册/注销链路被放大为进程级连锁 panic（W-6/5-3）
         let mut users = self.ws_users.write().unwrap_or_else(|e| e.into_inner());
@@ -206,7 +206,7 @@ impl AppState {
     }
 
     /// 注销一个用户的 WebSocket 连接发送端（连接关闭时调用）
-    pub fn unregister_ws_user(&self, user_id: i64, tx: &mpsc::UnboundedSender<WsMessage>) {
+    pub fn unregister_ws_user(&self, user_id: i64, tx: &mpsc::Sender<WsMessage>) {
         let mut users = self.ws_users.write().unwrap_or_else(|e| e.into_inner());
         if let Some(conns) = users.get_mut(&user_id) {
             conns.retain(|c| !c.tx.same_channel(tx));
@@ -221,6 +221,10 @@ impl AppState {
     /// 与全局广播不同，仅目标用户的连接收到；用户不在线时静默丢弃。
     /// 用于 forceLogout（含 tokenHash/userId/userName）与 taskProgress 等
     /// 仅与特定用户相关的消息，杜绝跨用户信息泄漏。
+    ///
+    /// 队列满时**丢这一帧并计数**（不阻塞、不报错）：WS 帧是提示通道，撤权权威在
+    /// 共享态、进度权威在库，客户端下一次取数即补齐 —— 理由与三档结局见
+    /// [`crate::common::ws_queue`] 的模块文档（b156 收 N-155-E）。
     pub fn broadcast_to_user(&self, user_id: i64, msg_type: &str, data: serde_json::Value) {
         let msg = WsMessage::new(msg_type, data);
         // 锁中毒容错：与 scheduler/registry.rs 同款范式（unwrap_or_else into_inner），
@@ -228,9 +232,17 @@ impl AppState {
         let users = self.ws_users.read().unwrap_or_else(|e| e.into_inner());
         if let Some(conns) = users.get(&user_id) {
             for conn in conns {
-                // 对端已关闭时 send 返回 Err，忽略（连接关闭时会走 unregister 清理）
-                if conn.tx.send(msg.clone()).is_err() {
-                    tracing::debug!(user_id, "WebSocket 定向投递失败（连接已关闭）");
+                // 投递一律经唯一通道：入队 + 计数 + 首告 WARN 一起做（两处发送点各写一遍
+                // 就有两个严格度，㉘）。结局只在本函数用于 debug 归因——
+                // 「谁被丢了」按 user_id 定位，「丢过没有」按 /metrics 定位。
+                if ws_queue::deliver(ws_queue::Scope::User, &conn.tx, msg.clone())
+                    != ws_queue::QueueOutcome::Delivered
+                {
+                    tracing::debug!(
+                        user_id,
+                        msg_type,
+                        "WebSocket 定向投递未入队（结局与规模见 /metrics 的 stepby_ws_queue_total）"
+                    );
                 }
             }
         }
@@ -243,6 +255,10 @@ impl AppState {
     /// 却永远收不到），本方法把"公告发布"接上，同时把越权面收在租户边界内。
     ///
     /// 返回投递到的连接数（0 = 该租户无在线用户，属正常路径）。
+    ///
+    /// "投递到"只算**真的入队**的那些连接：队列满与连接收尾都不计入，
+    /// 三档各自的规模由 `/metrics` 的 `stepby_ws_queue_total{scope="tenant"}` 给，
+    /// 这个返回值只回答"这次有几条连接收到了提示"。
     pub fn broadcast_to_tenant(
         &self,
         tenant_id: i64,
@@ -254,14 +270,43 @@ impl AppState {
         let mut delivered = 0usize;
         for conns in users.values() {
             for conn in conns.iter().filter(|c| c.tenant_id == tenant_id) {
-                if conn.tx.send(msg.clone()).is_ok() {
+                if ws_queue::deliver(ws_queue::Scope::Tenant, &conn.tx, msg.clone())
+                    == ws_queue::QueueOutcome::Delivered
+                {
                     delivered += 1;
                 } else {
-                    tracing::debug!(tenant_id, "WebSocket 租户广播投递失败（连接已关闭）");
+                    tracing::debug!(
+                        tenant_id,
+                        msg_type,
+                        "WebSocket 租户广播未入队（结局与规模见 /metrics 的 stepby_ws_queue_total）"
+                    );
                 }
             }
         }
         delivered
+    }
+
+    /// 定向队列的实时快照（`/metrics` 的"事实"那一栏，b156）。
+    ///
+    /// 取 `min` 而不是均值或总和：均值会把"一条连接彻底堵死"摊平成"整体还有余量"，
+    /// 而那恰恰是运维需要看见的那一条。没有在册连接 ⇒ `None`（不是 0、不是容量）：
+    /// "没人"与"很空"必须是两个读数（与台账 b149 那条"故障与没有必须可区分"同族）。
+    pub fn ws_queue_snapshot(&self) -> ws_queue::QueueSnapshot {
+        let users = self.ws_users.read().unwrap_or_else(|e| e.into_inner());
+        let mut live_connections = 0usize;
+        let mut min_remaining_frames: Option<usize> = None;
+        for conns in users.values() {
+            for conn in conns {
+                live_connections += 1;
+                let remaining = conn.tx.capacity();
+                min_remaining_frames =
+                    Some(min_remaining_frames.map_or(remaining, |cur| cur.min(remaining)));
+            }
+        }
+        ws_queue::QueueSnapshot {
+            live_connections,
+            min_remaining_frames,
+        }
     }
 
     /// 构建 AppState 时初始化全部 Service

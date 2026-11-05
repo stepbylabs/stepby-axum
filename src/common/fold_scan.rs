@@ -52,11 +52,37 @@ const FOLD_NEEDLES: &[&str] = &[
 /// "审计字段没写到" 与 "锁被前一个 panic 弄坏了" 在界面上同形。
 const POISON_NEEDLES: &[&str] = &[".lock().ok()", "if let Ok("];
 
+/// 「同步 fs / 目录扫描把结局整个吞掉」的形态：既没有 `.await`，也没有共享态接收者，
+/// 上面两把尺的收窄前提对它们**都不成立**。
+///
+/// 立项是 b156 的孤儿分片清理（`common::upload_chunk::sweep_stale_chunk_dirs`）：改造前
+/// · `if stale && std::fs::remove_dir_all(p).is_ok() { removed += 1 }` ⇒ "删除失败一次"
+///   与"本轮无残留"同形；
+/// · `...metadata().and_then(|m| m.modified()).ok().and_then(|age| ...).is_some_and(...)`
+///   ⇒ "时刻取不到"读成"还新鲜、不删"；
+/// · 逐条目 `flat_map(|e| e.ok())` ⇒ "这一条读不出来"从采集面上消失（连计数都没有）；
+/// · `let _ = std::fs::remove_dir(t)` ⇒ 非空之外的真故障无痕。
+///
+/// 这三形状**都不在** [`FOLD_NEEDLES`] 的匹配面上（那一把按"同句有 `.await`"收窄），
+/// 所以必须独立成尺——把"已有覆盖"记在一张结构性抓不到的表上，比不覆盖更坏
+/// （AGENTS ⑯(c)：前提不成立的判据是负资产 / ㉜(a)：恒 0 档看着像有观测）。
+const SILENT_FOLD_NEEDLES: &[&str] = &[
+    // Result 当 bool 用而不分流：`if x.is_ok()` 的 false 支把 Err 整条吞掉。
+    ".is_ok()",
+    // Option/Result 链式折叠：取不到 ⇒ false ⇒ 与"确认还新鲜"同形。
+    "is_some_and(",
+    // `Option<io::Result<T>>` 的双层折叠：条目坏了 ⇒ 当成"没有这个条目"。
+    ".flatten()",
+    // 显式丢掉结局。
+    "let _ =",
+];
+
 // 编译期把"needle 表 ↔ 夹具表"的数量钉住：删一支 needle 而不删对应夹具 ⇒ 构建失败；
 // 加一支 needle 而不加夹具 ⇒ 同样失败。这一族锁的历史形态就是"needle 拼错/漏写而
 // 真实树照样全绿"（前言 ⑥/⑬/㉘），只靠运行时逐条断言仍要有人记得跑。
 const _: () = assert!(FOLD_NEEDLES.len() == 8);
 const _: () = assert!(POISON_NEEDLES.len() == 2);
+const _: () = assert!(SILENT_FOLD_NEEDLES.len() == 4);
 
 /// 行尾归一 + 掩码：判据读的是**代码**，不是注释与字符串。
 ///
@@ -195,6 +221,32 @@ pub fn sync_shape_hits(
     hits_inner(code, receiver, folds, false)
 }
 
+/// 同步 fs 扫描的静默吞掉：**命中即记**，既不要求 `.await`，也不要求某个接收者。
+///
+/// 与 [`lock_poison_folds`] 的差别在收窄方向：那一把要求"同一语句里有 `.lock()`"，
+/// 因为中毒只可能发生在锁上；本把**没有可收窄的代理证据**——这些形态出现在目录扫描循环里
+/// 本身就是缺陷形状。所以收窄责任落在调用方：**采集面必须只取被约束的那一段**
+/// （AGENTS b150(g)：写全文计数型判据之前先问"这个数为什么会变"；拿它扫整仓会误报一片，
+/// 结局是被放宽）。
+pub fn silent_folds(code: &str) -> Vec<FoldHazard> {
+    let code = normalized_code(code);
+    let mut out = Vec::new();
+    for needle in SILENT_FOLD_NEEDLES {
+        let mut from = 0usize;
+        while let Some(rel) = code[from..].find(needle) {
+            let at = from + rel;
+            out.push(FoldHazard {
+                needle,
+                line: line_of(&code, at),
+            });
+            from = at + needle.len();
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// 两把尺的共同实现。`require_await` 这一维**必须由调用方显式选**：`.await` 只是
 /// "这条语句里确实有一次异步 `Err` 来源"的代理证据，同步读没有它。
 ///
@@ -279,6 +331,84 @@ mod tests {
                 "夹具 #{needle_index}（{code}）必须由 {want} 这一支抓到 ⇒                  抓到的是别的支就是巧合，这一支本身没有牙"
             );
         }
+    }
+
+    /// 静默吞掉那一族同样必须**逐支有牙**：本表的成因正是"另两把尺的前提不成立，
+    /// 于是这一族长期没人管"，如果 needle 拼错，新的形状照样结构性打不中（⑥/⑬）。
+    ///
+    /// 夹具一律取自 b156 改造前 scheduler 清理任务里**真实存在过**的四副样子，
+    /// 不是凭空造的语法（㉓：夹具的形状必须等于生产码真实产出的形状）。
+    #[test]
+    fn every_silent_fold_needle_is_actually_caught() {
+        let fixtures = [
+            "if stale && std::fs::remove_dir_all(p).is_ok() { removed += 1; }",
+            "let stale = mtime_opt.is_some_and(|age| age > stale_after);",
+            "for entry in std::fs::read_dir(dir).flatten() {",
+            "let _ = std::fs::remove_dir(tenant_entry.path());",
+        ];
+        let expected = [".is_ok()", "is_some_and(", ".flatten()", "let _ ="];
+        assert_eq!(
+            expected.len(),
+            SILENT_FOLD_NEEDLES.len(),
+            "夹具表必须与 needle 表逐支对齐（needle {} 支 / 夹具 {} 支）",
+            SILENT_FOLD_NEEDLES.len(),
+            expected.len()
+        );
+        for ((i, code), want) in fixtures.iter().enumerate().zip(expected) {
+            let hits = silent_folds(code);
+            assert_eq!(
+                hits.len(),
+                1,
+                "夹具 #{i}（{code}）必须恰被抓到一次，实际 {hits:?}"
+            );
+            assert_eq!(
+                hits[0].needle, want,
+                "夹具 #{i}（{code}）必须由 {want} 这一支抓到 ⇒ 抓到别支就是巧合"
+            );
+        }
+        // 对照组：三态分流后的合规写法必须**不报**（否则这把尺一接进任何锁就每轮必红，
+        // 结局是被放宽——⑯(c) 的反面形态）。
+        let clean = "match classify_remove(&std::fs::remove_dir_all(p)) {\n\
+                     \x20   RemoveOutcome::Removed => out.removed += 1,\n\
+                     \x20   RemoveOutcome::AlreadyGone => {}\n\
+                     \x20   RemoveOutcome::Failed => out.remove_failed += 1,\n\
+                     \x20}\n\
+                     if let Err(e) = std::fs::remove_dir(t) {\n\
+                     \x20   let benign = matches!(e.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty);\n\
+                     \x20   if !benign { out.prune_unexpected += 1; }\n\
+                     }";
+        assert_eq!(
+            silent_folds(clean),
+            vec![],
+            "合规的三态分流不得被这一族 needle 命中"
+        );
+    }
+
+    /// 注释与字符串里的折叠形态**不得**进面（⑬：刀口只能落在代码上）。
+    ///
+    /// 这一条不是"顺手加的"：本模块与 scheduler 的注释里都逐字写着改造前的
+    /// `remove_dir_all(..).is_ok()` 与 `is_some_and(..)`——那是**说明**，不是缺陷。
+    /// 判据读原文就会每轮红在自己人的注释上，把人支使去删掉最有价值的那段来历（⑨）。
+    #[test]
+    fn silent_folds_ignore_comments_and_strings() {
+        let commented = "// 改造前：if stale && remove_dir_all(p).is_ok() { n += 1 }\n\
+                         let x = 1;";
+        assert_eq!(silent_folds(commented), vec![], "注释里的历史形状不是缺陷");
+        let str_lit = "let msg = \"旧实现里有 let _ = remove_dir(t); 这一句\";";
+        assert_eq!(
+            silent_folds(str_lit),
+            vec![],
+            "字符串字面量里的形状不是缺陷"
+        );
+        // 同一支 needle 落在代码上必须照常抓到（防"读不到"读成"合规"）
+        let real = "let msg = \"注释\";\nlet _ = std::fs::remove_dir(t);";
+        let hits = silent_folds(real);
+        assert_eq!(
+            hits.len(),
+            1,
+            "代码里的 `let _ =` 必须照常抓到，实际 {hits:?}"
+        );
+        assert_eq!(hits[0].line, 2, "行号必须指到真身那一行，实际 {hits:?}");
     }
 
     /// 跨行链式写法必须仍能命中（按行判的尺会在这里漏，而真实缺陷正是这个形状）。

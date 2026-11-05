@@ -424,4 +424,211 @@ mod tests {
         }
         assert_eq!(redact_query_values(""), "");
     }
+
+    // ==== 会话标识进日志的形状锁（b156 ⑧）====================================
+    //
+    // 立项事实：租户踢线对**每条**吊销失败的会话打 `warn!(token_hash = %token_hash, …)`。
+    // 哈希不可逆，却是一枚**稳定的**会话标识（同一会话在任何一条日志里都是同一串），
+    // 一次存储抖动就把整批会话标识写进日志面，拿到日志的人能把它跨批次串起来。
+    // 这与本批 `common::token_binding` 模块文档那句"永不报键名 / 令牌哈希"直接矛盾，
+    // 也与 C.9"判据是未认证者能从这条字符串推断出什么"同一条口径。
+    //
+    // 改造前实测：全 `src` 生产码的字段形态恰好 2 处（`sys_tenant_service.rs` 的踢线臂、
+    // `sso_service.rs` 内省的缺 `exp_at` 臂），两处都已换成"计数 + 客户端/租户"这种
+    // **不是标识符**的归因 ⇒ 今天能立一条通用锁、判 0 违规，而不是逐点记得。
+
+    /// 名字类**分段**拼出：判据源码里不出现连续的被禁词（前言 ㉔——反向 needle
+    /// 若以字面量落在判据自己身上，"谁出现谁红"就会被判据自己的登记行满足掉）。
+    fn identity_names() -> String {
+        [
+            ("to", "ken"),
+            ("ha", "sh"),
+            ("se", "cret"),
+            ("pass", "word"),
+            ("pass", "wd"),
+            ("cre", "dential"),
+            ("pri", "vate_key"),
+            ("licen", "se_key"),
+            ("api", "_key"),
+        ]
+        .iter()
+        .map(|(a, b)| format!("{a}{b}"))
+        .collect::<Vec<_>>()
+        .join("|")
+    }
+
+    /// 文本里"标识符被当成日志字段"的 **(行号, 该行)**。
+    ///
+    /// 两条分支：`标识符 = %expr`（tracing 字段形态）与 `, %标识符` / `( %标识符`
+    /// （tracing 的 `%` 简写）。两型都只在**代码**里成立，所以匹配读掩码后的视图：
+    /// 实测今天原文命中的一整批全是两类合法形状——参数化 SQL 里的 `token_hash = ?`
+    /// （字符串内容）与描述被禁形状的注释（`sys_tenant_service.rs:2485` 正是本批留下的
+    /// 取证句）。读原文的锁会红在自己的文档上（前言 74(d)"解释规则的文本自己触犯规则"），
+    /// 读掩码后代码的锁判的才是"这个标识符真的进了日志字段"。
+    ///
+    /// 入参是**生产码视图**（注释行已 blank、字符串仍在）：掩码只用于匹配，
+    /// 给人看的那一行取入参原文（前言 ⑯(a)"匹配读掩码、显示取原文"）——
+    /// 把掩码后的行打给人看，会把 `"Lua 执行失败"` 折成一片空白，归因时还得再开一次文件。
+    ///
+    /// 已知局限（按实登记）：本锁判的是**字段名**，值是截断尾串还是全量它看不见；
+    /// 字段名落在名字类里就一律要求改归因（下面红字文案给出两条动作）。
+    fn identity_log_hits(code: &str) -> Vec<(usize, String)> {
+        static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+            let names = identity_names();
+            regex::Regex::new(&format!(
+                r"[A-Za-z0-9_]*(?:{names})[A-Za-z0-9_]*\s*=\s*[%?]|[,(]\s*[%?]\s*[A-Za-z0-9_]*(?:{names})[A-Za-z0-9_]*\b"
+            ))
+            .expect("静态正则")
+        });
+        let view = crate::common::prod_scan::masked_body_source(code);
+        let lines: Vec<&str> = code.lines().collect();
+        RE.find_iter(&view)
+            .map(|m| {
+                // 掩码逐字节等长、normalize(Blank) 不删行 ⇒ 视图行号 == 文件行号
+                let line = view[..m.start()].matches('\n').count() + 1;
+                let excerpt = lines.get(line - 1).map(|l| l.trim()).unwrap_or_default();
+                (line, excerpt.to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn identity_log_hits_is_falsifiable_on_both_sides() {
+        // 必须被抓：字段形态 / `%` 简写 / `cargo fmt` 折成多行 / `?` Debug 形态
+        let caught: &[(&str, &str)] = &[
+            (
+                "字段形态",
+                r#"tracing::warn!(token_hash = %token_hash, "Lua 执行失败");"#,
+            ),
+            ("% 简写", r#"tracing::warn!("吊销失败", %token_hash);"#),
+            (
+                "折成多行",
+                "tracing::warn!(\n    license_key = %cfg.license_key,\n    \"轮换失败\",\n);",
+            ),
+            (
+                "Debug 形态",
+                r#"tracing::error!(secret_value = ?v, "读取失败");"#,
+            ),
+            ("API 密钥", r#"tracing::info!(api_key = %k, "渠道配置");"#),
+        ];
+        for (tag, src) in caught {
+            let hits = identity_log_hits(src);
+            let n = hits.len();
+            assert_eq!(hits.len(), 1, "{tag} 形状必须被抓（实测 {n} 处）：{src}");
+        }
+        // 凭证行必须带得上那一行——只报行号不报正文，人得去开文件才知道红在哪（前言 ⑨）
+        let first = identity_log_hits(r#"tracing::warn!(token_hash = %token_hash, "x");"#);
+        assert_eq!(first[0].0, 1, "行号取的是掩码视图，必须与原文行号一致");
+        assert!(
+            first[0].1.contains("token_hash"),
+            "凭证必须带上那一行，实测 {:?}",
+            first[0].1
+        );
+
+        // 不得被抓：合法归因字段 / 键构造 / 参数化 SQL / 赋值 / 取模 / 注释与字符串里的同名文本
+        let clean: &[(&str, &str)] = &[
+            (
+                "合法字段（客户端与租户不是会话标识）",
+                r#"tracing::warn!(client_id = %client.client_id, tenant_id = binding.tid, "缺 exp_at");"#,
+            ),
+            (
+                "键构造（目的地是存储键，不是日志）",
+                r#"let k = format!("blacklist:{token_hash}");"#,
+            ),
+            (
+                "参数化 SQL 的 = ?",
+                r#"sqlx::query("UPDATE sys_user SET password_version = ? WHERE user_id = ?")"#,
+            ),
+            (
+                "赋值与函数调用",
+                "let token_hash = crate::utils::crypto::token_hash(raw);",
+            ),
+            ("取模", "let slot = idx % token_count;"),
+            (
+                "注释里描述被禁形状",
+                "// 改造前这里是 warn!(token_hash = %token_hash, …)\nlet revoked = 0u64;",
+            ),
+            (
+                "文档注释里的键名样例",
+                "/// 键名形如 `online:{hash}`。\npub fn f() {}",
+            ),
+            ("比较与 !=", "if a != token_hash && b == ?Sized { }"),
+        ];
+        for (tag, src) in clean {
+            let hits = identity_log_hits(src);
+            assert!(hits.is_empty(), "误伤：{tag} ⇒ {src}（实测 {hits:?}）");
+        }
+    }
+
+    #[test]
+    fn session_identifiers_are_never_logged_as_fields() {
+        let cfg = crate::common::prod_scan::Scan::default();
+        let files = crate::common::prod_scan::prod_files(&cfg);
+        crate::common::prod_scan::require_volume(&files, 300, 40_000, "标识符日志锁的生产码采集面");
+
+        // 反空转正控：本批改掉的两处站点必须**在这把尺的视野里**。
+        // 采集面走不到它们时"0 违规"与"没判"逐字节同形（前言 ⑥）。
+        let rels: Vec<&str> = files.iter().map(|f| f.rel.as_str()).collect();
+        for rel in [
+            "src/service/sys_tenant_service.rs",
+            "src/service/sso_service.rs",
+            "src/shared_store/local_store.rs",
+        ] {
+            assert!(
+                rels.contains(&rel),
+                "采集面里没有 {rel} ⇒ 这把锁对它空转，不得当成通过（先修采集面，再谈结论）"
+            );
+        }
+
+        let mut problems: Vec<String> = Vec::new();
+        for f in &files {
+            for (line, excerpt) in identity_log_hits(&f.text()) {
+                problems.push(format!("{}:{line}\n    {excerpt}", f.rel));
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "会话/凭据标识被当成日志字段打出去（C.9：判据是\"拿到日志的人能推断出什么\"）。\
+             标识符是不可逆的，但它是**稳定的**会话标识，落进日志就能把同一条会话跨批次串起来。\
+             两条动作，按这一行到底想说什么选：\n\
+             ① 改成不含标识符的归因——计数 + 主体（`tenant_id` / `client_id`）+ 原因样张\
+             （原因文案本身也不得带键名，见 `shared_store/local_store.rs` 那两支 StoreError）；\n\
+             ② 这个值确实可公开（截断尾串、长度、布尔）⇒ 字段名换成不含这些词的名，\
+             并在注释写明值的形态——本锁按字段名判定，名字与值同源才判得准。\n\
+             不得反过来放宽名字类：那等于承认\"日志面上可以留稳定会话标识\"。\n{}",
+            problems.join("\n")
+        );
+    }
+
+    /// 「已知站点仍在」这一腿：0 违规的锁在有人**整段删掉**被约束的代码时照样绿
+    /// （前言 67(c)）。这里钉住本批那两支 `StoreError` 文案既在、也没有把标识符塞回去。
+    #[test]
+    fn local_store_retry_exhaustion_messages_stay_identifier_free() {
+        let view = crate::common::prod_scan::squeezed_prod_view("src/shared_store/local_store.rs");
+        for needle in [
+            "incr_with_ttl 并发冲突重试耗尽",
+            "revoke_session 并发冲突重试耗尽",
+        ] {
+            let mut hits = view.match_indices(needle);
+            let (at, _) = hits.next().unwrap_or_else(|| {
+                panic!(
+                    "已知站点消失了：{needle} —— 改名或整段删除都让这把锁失去对象，不得读成\"通过\""
+                )
+            });
+            assert!(
+                hits.next().is_none(),
+                "{needle} 在视图里出现多次 ⇒ 先看清是哪两处，登记要逐条对账"
+            );
+            // 文案必须是**闭合的**字面量：紧跟右引号。中间一旦再接别的东西，
+            // 最可能就是 `format!("…: {{key}}")` 那种把标识符塞回错误串的旧形状
+            // （调用方把这枚 StoreError 原样 `%e` 打进日志）。
+            let tail = &view[at + needle.len()..];
+            let head = tail.chars().next().unwrap_or_default();
+            assert_eq!(
+                head, '"',
+                "{needle} 之后必须紧跟字符串右引号，现在接的是 {head:?} —— \
+                 错误文案里塞回键名/哈希等于把标识符交给上层 %e 打进日志（C.9）"
+            );
+        }
+    }
 }

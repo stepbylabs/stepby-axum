@@ -7,6 +7,9 @@ pub mod clear_fields;
 pub mod constants;
 pub mod cron_compat;
 pub mod custom_scope;
+// 看板/用户统计各读点的结局通道（`Err` 不得折成 0 / 空集合；逐点 Option + 计数 + 首告 +
+// `/metrics` 同源，见该模块文档的立案理由）。
+pub mod dashboard_outcome;
 pub mod data_scope;
 pub mod dataset_sql;
 pub mod datetime;
@@ -43,6 +46,21 @@ pub mod raw_cell;
 // （`every_site_label_is_wired_in_production_code` 与各形状锁的采集面都靠接线反查它，
 // 排到刀口之后 = 整个模块对采集面消失，而报告长得和"干净"一模一样）。
 pub mod store_outcome;
+// SSO / 租户踢线的**绑定判定结局**通道（"解不开绑定"不得折成"不是它的令牌"；
+// 五档结局 + 逐档计数 + 首告 + `/metrics` 同源，立案理由与"判不了为何不删也不报错"
+// 的取舍都写在该模块文档里，并由前提锁 `unreadable_bindings_are_inert_on_every_consumer_path`
+// 钉住该取舍的前提仍然成立）。
+//
+// ⚠ 与 `store_outcome` / `ws_queue` 同侧（排在下面那批 `#[cfg(test)]` 声明**之前**）：
+// 本文件的生产视图刀口取第一个 `#[cfg(test)]` 行，落到它之后 = 这条声明从读
+// `common/mod.rs` 的接线反查里消失（㉓「锁的输入非空且形状对」与「写了没接线＝没写」同源）。
+pub mod token_binding;
+// WebSocket 每连接定向队列的背压与结局观测（有界容量 + 三档计数 + 首告 + `/metrics` 三条量，
+// 见该模块文档的立案理由）。
+//
+// ⚠ 与 `store_outcome` 同侧（排在下面那批 `#[cfg(test)]` 声明**之前**）：本文件的生产视图
+// 刀口取第一个 `#[cfg(test)]` 行，落到它之后 = 这条声明从读 `common/mod.rs` 的判据眼里消失。
+pub mod ws_queue;
 // 形状锁共用的生产码采集器：**只在测试构建存在**（`pub(crate)` 供各锁模块的 tests 使用）。
 // 采集口径（`#[cfg(test)]` 截断、注释行处理、自豁免、体量下限）收在这一个文件里，
 // 理由与六份旧实现的口径对照见该模块文档。

@@ -98,15 +98,355 @@ pub fn validate_session_id(session_id: &str) -> Result<(), AppError> {
     }
 }
 
+/// 分片暂存区的目录名（双下划线前缀与业务目录 file/avatar 隔离）。
+///
+/// **唯一**一处字面量：改造前 scheduler 的清理任务另写了一份 `root.join("__chunks")`，
+/// 两份字面量就是两份布局事实源（AGENTS ㉘）。它们今天恰好一致，而"恰好一致"不是保证——
+/// 改名那天写入侧照常写、清理侧扫空目录，孤儿文件无限堆积且**没有任何判据会红**。
+pub const CHUNKS_DIR_NAME: &str = "__chunks";
+
+/// 分片暂存区根目录：`{upload_root}/__chunks`
+///
+/// 写入侧（[`chunk_dir`]）与清理侧（[`sweep_stale_chunk_dirs`]）都必须经这一条路径取根。
+pub fn chunks_root(upload_root: &std::path::Path) -> PathBuf {
+    upload_root.join(CHUNKS_DIR_NAME)
+}
+
 /// 分片暂存目录：`{upload_root}/__chunks/{tid}/{sid}/`
 ///
 /// `__chunks` 双下划线前缀与业务目录（file/avatar）隔离；租户维度二级隔离。
 /// 返回 abs 路径（不存在则由调用方在写分片时 create_dir_all）。
 pub fn chunk_dir(upload_root: &std::path::Path, tenant_id: i64, session_id: &str) -> PathBuf {
-    upload_root
-        .join("__chunks")
+    chunks_root(upload_root)
         .join(tenant_id.to_string())
         .join(session_id)
+}
+
+/// 一次目录读取的结局：**"没有条目"与"读不出来"是两件事**（AGENTS 69/70 一族在文件系统侧的断面）。
+///
+/// 改造前清理任务写的是 `let Ok(tenant_dirs) = std::fs::read_dir(&chunks_root) else { return 0 }`
+/// 与逐租户的 `else { continue }`——权限被拒、盘满、句柄耗尽、目录正在被换出，全部读成
+/// "暂存区很干净"。表现是运维看到的"孤儿文件已兜底清理"根本没发生，且一条痕迹都不留。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirRead {
+    /// 目录存在且读成功（条目见 `DirListing::entries`）
+    Listed,
+    /// 目录不存在：从未使用过分片上传，或上一轮已清空 ⇒ **不是**缺陷
+    Absent,
+    /// 读不出来（存在但打不开/枚举失败）⇒ **不是**"没有残留"
+    Unreadable,
+}
+
+/// [`list_dir`] 的产出：结局 + 条目路径 + 失败原因（已折叠绝对路径，C.9）。
+#[derive(Debug)]
+pub struct DirListing {
+    pub outcome: DirRead,
+    pub entries: Vec<PathBuf>,
+    /// 仅 [`DirRead::Unreadable`] 时有值：一句可归因的原因（不含绝对路径）。
+    pub reason: Option<String>,
+    /// 枚举过程中单个条目读取失败的条数（瞬时抖动的痕迹，不得静默丢弃）。
+    pub entry_errors: usize,
+}
+
+/// `NotFound` 一支的裁决：**"这条路不存在"与"这条路存在却枚举不出"是两件事**。
+///
+/// 拆成纯函数的两个理由都由盘上给出，不是为拆而拆：
+/// ① 这一支在本机**构造不出来**——它要求"路径在场而 `read_dir` 报 NotFound"。本机实测
+///    创建符号链接被拒（`New-Item -ItemType SymbolicLink` ⇒ `UnauthorizedAccessException`，
+///    未开开发者模式且非管理员），而把文件当目录读在 Windows 上落进的是 `Err(e)` 那第三支
+///    （kind 是 `Uncategorized`，不是 `NotFound`）。于是判定本身只能由"输入 → 结局"的纯对账
+///    证伪（㉖：新判据的采集面只能由把缺陷形状改回去的真变异给）。
+/// ② 拆出来之后调用点才有可静态抓的锚：它必须把**在场探测的真值**递进来。写成常量
+///    `false` 就是本项要消除的那一类折叠（MA 那枚变异改的正是这一句，端到端零红），
+///    而"存在 ⇒ Absent"的取反同样只能由形状锁抓。
+#[must_use]
+pub fn not_found_outcome(path_present: bool) -> DirRead {
+    if path_present {
+        DirRead::Unreadable
+    } else {
+        DirRead::Absent
+    }
+}
+
+/// 读一个目录并**保留三态**——本模块所有目录扫描的唯一入口。
+pub fn list_dir(dir: &std::path::Path) -> DirListing {
+    match std::fs::read_dir(dir) {
+        Ok(iter) => {
+            let mut entries = Vec::new();
+            let mut entry_errors = 0usize;
+            for item in iter {
+                match item {
+                    Ok(entry) => entries.push(entry.path()),
+                    Err(e) => {
+                        entry_errors += 1;
+                        tracing::warn!(
+                            error = %crate::common::redact::fold_abs_paths(&e.to_string()),
+                            "分片暂存区扫描：单个目录条目读取失败（该条目本轮未被检查，下一轮仍有机会）"
+                        );
+                    }
+                }
+            }
+            DirListing {
+                outcome: DirRead::Listed,
+                entries,
+                reason: None,
+                entry_errors,
+            }
+        }
+        // 目录不存在是常态（未用过分片上传的部署、上一轮已清空），与"读不出来"必须分开
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // 这一步是承重的：`NotFound` 也可能来自"**这条路存在但不是目录**"——Windows 把
+            // `ERROR_DIRECTORY` 解成 Uncategorized、Linux 把 `ENOTDIR` 解成 `NotADirectory`，
+            // 两侧 kind 不一致，任何按 kind 的判定都会随平台漂移。用元数据把"确实不存在"与
+            // "存在但读不了"分开——后者正是本项要消除的那一类静默失效。
+            let outcome = not_found_outcome(std::fs::symlink_metadata(dir).is_ok());
+            DirListing {
+                entries: Vec::new(),
+                reason: (outcome == DirRead::Unreadable).then(|| {
+                    crate::common::redact::fold_abs_paths(&format!("存在但无法作为目录读取: {e}"))
+                }),
+                entry_errors: 0,
+                outcome,
+            }
+        }
+        Err(e) => DirListing {
+            outcome: DirRead::Unreadable,
+            entries: Vec::new(),
+            reason: Some(crate::common::redact::fold_abs_paths(&e.to_string())),
+            entry_errors: 0,
+        },
+    }
+}
+
+/// 会话目录的"是否过期"判定：**取不到时刻**不得读成"不过期"。
+///
+/// 改造前是 `.metadata().and_then(|m| m.modified()).ok().and_then(|age| …).is_some_and(…)`
+/// ——四段折叠把"时刻读不出来"折成 `false`（= 新鲜的、不删），与"确实还新鲜"同形。
+/// 那一支的真实成因是元数据竞态（扫描与删除并发）或平台限制，本轮**不动它**并留计数，
+/// 下一轮再看一眼——这比"按最旧处理直接删"安全，也比"当作新鲜悄悄跳过"诚实。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleVerdict {
+    /// 已超过 `stale_after` ⇒ 可删
+    Stale,
+    /// 仍在窗口内（含 mtime 晚于 `now` 的时钟偏移：不删）
+    Fresh,
+    /// 时刻取不到 ⇒ 本轮不删，只计数
+    Unknown,
+}
+
+/// 纯函数：由 mtime、`now` 与阈值给出三态判定（`None` ⇒ [`StaleVerdict::Unknown`]）。
+pub fn stale_verdict(
+    mtime: Option<std::time::SystemTime>,
+    now: std::time::SystemTime,
+    stale_after: std::time::Duration,
+) -> StaleVerdict {
+    let Some(mtime) = mtime else {
+        return StaleVerdict::Unknown;
+    };
+    match now.duration_since(mtime) {
+        Ok(age) if age > stale_after => StaleVerdict::Stale,
+        // 含 age <= stale_after（还新鲜）与 Err(mtime 在 now 之后 = 时钟偏移）——两者都**不删**
+        _ => StaleVerdict::Fresh,
+    }
+}
+
+/// 删除结局归类：`NotFound`（已被 abort / complete 删掉）= 幂等成功，其它 `Err` = 真失败。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveOutcome {
+    Removed,
+    AlreadyGone,
+    Failed,
+}
+
+/// 纯函数：把一次 `remove_dir_all` 的结局折成三态（**只有三态**，不给"失败"留静默通道）。
+pub fn classify_remove(res: &Result<(), std::io::Error>) -> RemoveOutcome {
+    match res {
+        Ok(()) => RemoveOutcome::Removed,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => RemoveOutcome::AlreadyGone,
+        Err(e) => {
+            tracing::warn!(
+                error = %crate::common::redact::fold_abs_paths(&e.to_string()),
+                "分片暂存目录清理失败（孤儿文件下一轮重试）"
+            );
+            RemoveOutcome::Failed
+        }
+    }
+}
+
+/// 一轮孤儿分片清理的结局：**每个数各自可归因**，不合并成"清理了几个"。
+///
+/// 计数一律不含路径（C.9：绝对路径不得进日志/对外文本）。
+///
+/// **刻意不 `impl Default`**：`root` 没有安全的缺省值——把"根目录状态未知"落成 `Absent`
+/// 就等于本项要消除的那个缺陷换了个位置（"没检查"读成"没残留"）。构造只能来自
+/// [`sweep_stale_chunk_dirs`]，这样每一轮的每个数都有出处。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaleSweep {
+    /// 本轮删除的会话目录数
+    pub removed: usize,
+    /// 判定过期但删除失败（下一轮重试）
+    pub remove_failed: usize,
+    /// 租户层目录"存在却列不出来"的租户数——这些租户下的会话**一个都没被列出**
+    ///
+    /// 判据是**分方向**的，两种相反取向（AGENTS 69/70/73 那一族在这里的落点）：
+    /// · **多一个数**（拆出第二层租户计数却没有任何递增点）⇒ 一条恒 0 的档，
+    ///   "有观测"的样子比没观测更坏（㉜(a) 同族）；
+    /// · **少一个数**（把它折叠进 `removed`/"本轮干净"）⇒ 真故障读成成功。
+    /// 两个方向各由一条判据盯着：本字段的计数腿（合成租户层不可读 ⇒ 必须进数）与
+    /// `chunk_cleanup_folds_are_gone_in_both_implementations` 那条形状腿（折叠形状必须点名）。
+    pub unreadable_tenants: usize,
+    /// mtime 取不到而本轮未删的会话目录
+    pub mtime_unknown: usize,
+    /// 枚举目录条目时的瞬时失败条数（根 + 租户两层合计）
+    pub entry_errors: usize,
+    /// 清理空租户目录时**非良性**的失败条数（`DirectoryNotEmpty`/`NotFound` 属常态，不计）
+    pub prune_unexpected: usize,
+    /// 根目录的三态结局
+    pub root: DirRead,
+}
+
+impl StaleSweep {
+    /// 模块内私有构造：`root` 的起点是 **`Unreadable`**（不是 `Absent`）。
+    ///
+    /// 这是 fail-closed 的方向：在根目录真的被读过之前，"本轮残留数"就是不可知的，
+    /// 于是 `needs_attention()` 会如实为真。将来任何新增的提前返回分支忘了赋值，症状是
+    /// 多打一行 WARN，而不是"把没检查读成没残留"——那正是本项要消除的形状。
+    fn new() -> Self {
+        Self {
+            removed: 0,
+            remove_failed: 0,
+            unreadable_tenants: 0,
+            mtime_unknown: 0,
+            entry_errors: 0,
+            prune_unexpected: 0,
+            root: DirRead::Unreadable,
+        }
+    }
+
+    /// 是否需要在日志里点名：**"该动手却没做成"**的每一类都算，`Absent` 与"本轮无过期"不算。
+    ///
+    /// 方向取"宁多勿漏"：漏一次 ⇒ 孤儿文件无限堆积且无人知道；多报一次 ⇒ 一行 WARN。
+    pub fn needs_attention(&self) -> bool {
+        self.remove_failed > 0
+            || self.unreadable_tenants > 0
+            || self.mtime_unknown > 0
+            || self.entry_errors > 0
+            || self.prune_unexpected > 0
+            || self.root == DirRead::Unreadable
+    }
+
+    /// 一句自足的结论（不含路径，不含"同上"）：供 WARN/INFO 直接打出。
+    pub fn detail(&self) -> String {
+        let root = match self.root {
+            DirRead::Listed => "listed",
+            DirRead::Absent => "absent",
+            DirRead::Unreadable => "unreadable",
+        };
+        format!(
+            "root={root} removed={} remove_failed={} unreadable_tenants={} \
+             mtime_unknown={} entry_errors={} prune_unexpected={}",
+            self.removed,
+            self.remove_failed,
+            self.unreadable_tenants,
+            self.mtime_unknown,
+            self.entry_errors,
+            self.prune_unexpected,
+        )
+    }
+}
+
+/// 扫 `{upload_root}/__chunks/{tid}/{sid}/` 并删除 mtime 超过 `stale_after` 的会话目录。
+///
+/// **同步阻塞 fs**——调用方必须包在 `spawn_blocking` 里（§5.55 收散点，慢盘不占 Tokio worker）。
+/// `now` 由调用方给出（判据可注入时刻，不必等真过 TTL 两小时才能证伪）。
+///
+/// 语义与改造前逐条对齐，只把"读不出来"从静默改为计数：
+/// · 会话目录过期 ⇒ 递归删除，失败进 `remove_failed`（下一轮重试）；
+/// · 租户目录删完会话后空了 ⇒ 顺带清掉，非空/已消失属常态，其它失败进 `prune_unexpected`；
+/// · 根目录不存在 ⇒ `root=Absent`，正常安静返回（未使用分片上传的部署每轮都会走到这里）。
+pub fn sweep_stale_chunk_dirs(
+    upload_root: &std::path::Path,
+    stale_after: std::time::Duration,
+    now: std::time::SystemTime,
+) -> StaleSweep {
+    let mut out = StaleSweep::new();
+    let root = chunks_root(upload_root);
+    let tenants = list_dir(&root);
+    out.root = tenants.outcome;
+    out.entry_errors = tenants.entry_errors;
+    if tenants.outcome != DirRead::Listed {
+        if let Some(reason) = tenants.reason {
+            tracing::warn!(
+                root = %crate::common::redact::fold_abs_paths(&reason),
+                "chunk_cleanup: 分片暂存区根目录读不出来 ⇒ 本轮一条残留都没检查"
+            );
+        }
+        return out;
+    }
+
+    for tenant_path in tenants.entries {
+        let sessions = list_dir(&tenant_path);
+        out.entry_errors += sessions.entry_errors;
+        match sessions.outcome {
+            // 这一层读不出来 ⇒ 该租户下的残留本轮一个都没检查（不是"该租户没有残留"）
+            DirRead::Unreadable => {
+                out.unreadable_tenants += 1;
+                if let Some(reason) = sessions.reason {
+                    tracing::warn!(
+                        detail = %reason,
+                        "chunk_cleanup: 租户分片目录读不出来 ⇒ 跳过该租户，下一轮重试"
+                    );
+                }
+                continue;
+            }
+            // 目录在两次读之间被 complete/abort 删掉了 ⇒ 无事可做
+            DirRead::Absent => {}
+            DirRead::Listed => {}
+        }
+
+        for session_path in sessions.entries {
+            let mtime = match std::fs::metadata(&session_path) {
+                Ok(m) => m.modified().ok(),
+                Err(e) => {
+                    // 元数据都取不到：连"它还在不在"都判不了 ⇒ 不删，只计数
+                    tracing::warn!(
+                        detail = %crate::common::redact::fold_abs_paths(&e.to_string()),
+                        "chunk_cleanup: 会话目录元数据读取失败 ⇒ 本轮不删"
+                    );
+                    out.mtime_unknown += 1;
+                    continue;
+                }
+            };
+            match stale_verdict(mtime, now, stale_after) {
+                StaleVerdict::Fresh => {}
+                StaleVerdict::Unknown => out.mtime_unknown += 1,
+                StaleVerdict::Stale => {
+                    match classify_remove(&std::fs::remove_dir_all(&session_path)) {
+                        RemoveOutcome::Removed => out.removed += 1,
+                        RemoveOutcome::AlreadyGone => {}
+                        RemoveOutcome::Failed => out.remove_failed += 1,
+                    }
+                }
+            }
+        }
+
+        // 租户目录空了顺带清掉（保持暂存区扁平）。非空是常态 ⇒ 不算失败；
+        // 其它错误（权限/IO）才进计数，否则一次真故障会被"正常空目录清理"的噪声永久埋掉。
+        if let Err(e) = std::fs::remove_dir(&tenant_path) {
+            let benign = matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+            );
+            if !benign {
+                out.prune_unexpected += 1;
+                tracing::warn!(
+                    detail = %crate::common::redact::fold_abs_paths(&e.to_string()),
+                    "chunk_cleanup: 空的租户分片目录清理失败"
+                );
+            }
+        }
+    }
+    out
 }
 
 /// 分片文件名（索引零填充定宽，字典序 = 数值序，便于目录巡检与排序清理）
@@ -382,4 +722,685 @@ mod tests {
         // 二次清理（目录已不存在）静默成功
         cleanup_chunk_dir(&tmp).await;
     }
+
+    // ==================== b156 #50：孤儿分片清理的三态通道 ====================
+
+    /// 一个一次性暂存区根目录（`{tmp}/uploads`），用例结束物理删除。
+    ///
+    /// 刻意用 uuid 命名：清理判据扫的是**真实目录树**，同机并行用例若共用 `__chunks`
+    /// 就会互相删到对方的夹具（AGENTS ㉕：隔离必须由磁盘作证，不能由名字作证）。
+    struct ScratchRoot(PathBuf);
+
+    impl ScratchRoot {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("it_{tag}_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).expect("建一次性暂存区根目录失败");
+            Self(root)
+        }
+
+        fn session(&self, tenant: i64, sid: &str) -> PathBuf {
+            let dir = chunk_dir(&self.0, tenant, sid);
+            std::fs::create_dir_all(&dir).expect("建会话目录失败");
+            std::fs::write(dir.join("00000000.part"), b"x").expect("写分片夹具失败");
+            dir
+        }
+
+        /// 在 `after` 之后**确实拿到一个更大的 mtime** 时才把目录留在原地。
+        ///
+        /// 立项是实测事实，不是谨慎：本机（NTFS + Windows 系统时钟）目录 mtime 的更新
+        /// 粒度约 15.6ms —— 连续创建两个目录会得到**完全相同**的时间戳（探针读数
+        /// `diff_ns=0`，且事后往目录里追加条目也不刷新它的 mtime）。于是"一老一新"的
+        /// 混合态**不能**由创建顺序假设，只能观察到时间戳真的分开才算夹具成立
+        /// （㉞：落定只能由事实判，不能由秒表判）。
+        /// 取不到分离 ⇒ 响亮 panic 并写出预算，绝不把判据放宽成"两个时间戳相同也算"。
+        fn session_after(&self, tenant: i64, sid: &str, after: std::time::SystemTime) -> PathBuf {
+            for _ in 0..40 {
+                let dir = self.session(tenant, sid);
+                if dir_mtime(&dir) > after {
+                    return dir;
+                }
+                std::fs::remove_dir_all(&dir).expect("回收未分开的夹具目录失败");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!(
+                "40 次重试（≈200ms）内目录 mtime 都没有前进 ⇒ 本机文件系统的时间戳粒度\u{3e}\
+                 该夹具的预算，必须换构造方式（例如显式设置 mtime），不得放宽混合态判据"
+            )
+        }
+    }
+
+    impl Drop for ScratchRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 取目录的 mtime（判据只用来**推阈值**，不假设创建顺序）。
+    ///
+    /// 取不到就 panic 并点名是哪个夹具：那属"判据的输入坏了"（AGENTS ②），不得让后面的
+    /// 断言拿一个假时刻继续跑——那样红出来会被读成产品缺陷。
+    fn dir_mtime(dir: &std::path::Path) -> std::time::SystemTime {
+        std::fs::metadata(dir)
+            .and_then(|m| m.modified())
+            .unwrap_or_else(|e| {
+                panic!(
+                    "夹具目录的 mtime 取不到 ⇒ 阈值无从推起（{}）",
+                    crate::common::redact::fold_abs_paths(&e.to_string())
+                )
+            })
+    }
+
+    /// A：混合态——只有超过阈值的会话目录被删，新鲜的那个原样留着。
+    ///
+    /// 这是**行为**判据（不是"函数体里出现过 list_dir"那种形状锁）：删错了就是删错了，
+    /// 只能由磁盘上的存在性作证（AGENTS 78(c)：语义只能由行为用例承重）。
+    #[test]
+    fn sweep_deletes_only_the_stale_session_dir() {
+        let tmp = ScratchRoot::new("b156_sweep_a");
+        let old = tmp.session(7, "sid-old");
+        let m_old = dir_mtime(&old);
+        // 阈值由**实测的两个时间戳**推出，不假设"过了多少毫秒"：夹具保证 m_fresh > m_old，
+        // 取二者间距的一半 ⇒ old 必然越过阈值、fresh 的 age 恰为 0 必然留在阈值内。
+        let fresh = tmp.session_after(7, "sid-fresh", m_old);
+        let m_fresh = dir_mtime(&fresh);
+        let age_old = m_fresh
+            .duration_since(m_old)
+            .expect("夹具已保证 m_fresh 晚于 m_old");
+        assert!(
+            age_old >= std::time::Duration::from_millis(1),
+            "夹具的分离幅度 {age_old:?} 小于 1ms ⇒ 在本机的时间戳表示（FILETIME 100ns 粒度）\
+             下不足以撑开一个可判定的阈值，混合态没被构造出来"
+        );
+        let stale_after = age_old / 2;
+
+        let sweep = sweep_stale_chunk_dirs(&tmp.0, stale_after, m_fresh);
+        assert_eq!(
+            sweep.root,
+            DirRead::Listed,
+            "根目录必须判为可读，实际 {sweep:?}"
+        );
+        assert_eq!(sweep.removed, 1, "只应删掉过期那一个，实际 {sweep:?}");
+        assert_eq!(sweep.remove_failed, 0, "{sweep:?}");
+        assert!(
+            !old.exists() && fresh.exists(),
+            "过期目录必须消失、新鲜目录必须原样在（old 已删={} / fresh 仍在={}）",
+            !old.exists(),
+            fresh.exists()
+        );
+        assert!(
+            !sweep.needs_attention(),
+            "干净的一轮（删掉了该删的、没删不该删的）不得报需要关注：{}",
+            sweep.detail()
+        );
+    }
+
+    /// A2：`stale_after` 生效方向——同一条目录在"阈值还没到"时必须留在原地。
+    ///
+    /// 少了这一条对照组，"永远不删"的实现也能通过 A（A 只断"过期那个被删"）。
+    #[test]
+    fn sweep_keeps_the_dir_when_threshold_not_reached() {
+        let tmp = ScratchRoot::new("b156_sweep_a2");
+        let dir = tmp.session(9, "sid-only");
+        let m = dir_mtime(&dir);
+        let one_sec = std::time::Duration::from_secs(1);
+        let sweep = sweep_stale_chunk_dirs(&tmp.0, one_sec, m + one_sec);
+        assert_eq!(
+            (sweep.removed, sweep.remove_failed, dir.exists()),
+            (0, 0, true),
+            "age 恰等于阈值（严格大于才过期）时必须不删，实际 {sweep:?}"
+        );
+        assert!(
+            !sweep.needs_attention(),
+            "阈值未到属正常安静：{}",
+            sweep.detail()
+        );
+        // 正向对照：把 `now` 再推后 1ms 就必须删 ⇒ 证明上面那个 0 是"没到点"而不是"没在扫"。
+        // 取 1ms 而不是 1ns：`SystemTime` 在本机按 FILETIME（100ns）往返，实测 `±1ns`
+        // 被截回原值 ⇒ 那条对照会**恒不删**，判据就红在自己的时刻精度上（⑯(a) 的同族）。
+        let again = sweep_stale_chunk_dirs(
+            &tmp.0,
+            one_sec,
+            m + one_sec + std::time::Duration::from_millis(1),
+        );
+        assert_eq!(
+            (again.removed, again.root, dir.exists()),
+            (1, DirRead::Listed, false),
+            "同一夹具过点后必须删掉，否则上一条的 0 无法归因于阈值：{again:?}"
+        );
+    }
+
+    /// B：根目录不存在 ⇒ 安静（`Absent` 且不需要关注），与"存在但读不出来"必须分成两档。
+    #[test]
+    fn absent_root_is_quiet_but_unreadable_root_is_not() {
+        let tmp = ScratchRoot::new("b156_sweep_b");
+        let sweep = sweep_stale_chunk_dirs(
+            &tmp.0,
+            std::time::Duration::from_secs(1),
+            std::time::SystemTime::now(),
+        );
+        assert_eq!(
+            sweep.root,
+            DirRead::Absent,
+            "未用过分片上传的部署必须读成缺失，实际 {sweep:?}"
+        );
+        assert!(
+            !sweep.needs_attention(),
+            "缺失态是常态，不得每轮产出噪声（⑯(c)）：{}",
+            sweep.detail()
+        );
+        assert_eq!(sweep.removed, 0, "{sweep:?}");
+
+        // 存在但**不是目录** ⇒ 绝不能读成"没有残留"。这是本项立案的形状：
+        // `let Ok(..) = read_dir(..) else { return 0 }` 在这一支给出的正是"零残留"。
+        std::fs::write(chunks_root(&tmp.0), b"not a dir").expect("把 __chunks 写成文件失败");
+        let bad = sweep_stale_chunk_dirs(
+            &tmp.0,
+            std::time::Duration::from_secs(1),
+            std::time::SystemTime::now(),
+        );
+        assert_eq!(
+            bad.root,
+            DirRead::Unreadable,
+            "路径存在却不是目录 ⇒ 必须判 Unreadable（两侧 kind 不一致由 symlink_metadata 兜住）：{bad:?}"
+        );
+        assert!(
+            bad.needs_attention(),
+            "根本没检查成的一轮必须可观测，否则兜底承诺是假的：{}",
+            bad.detail()
+        );
+        assert!(
+            !bad.detail().contains(&tmp.0.to_string_lossy().to_string()),
+            "detail 不得含绝对路径（C.9）：{}",
+            bad.detail()
+        );
+    }
+
+    /// C：租户层条目"存在却列不出来" ⇒ 进 `unreadable_tenants` 并跳过该租户，
+    /// 而**同一次扫描里另一个租户照常清理**（少这一半，"整轮放弃"也能把计数做出 1）。
+    #[test]
+    fn unreadable_tenant_is_counted_without_stopping_the_round() {
+        let tmp = ScratchRoot::new("b156_sweep_c");
+        // 租户层的父层必须先存在，否则"写一个坏租户条目"根本落不了地
+        // （实测失败形状：`NotFound`——`__chunks` 还没被任何夹具创建过）。
+        std::fs::create_dir_all(chunks_root(&tmp.0)).expect("建租户层根目录失败");
+        let dead = chunks_root(&tmp.0).join("11");
+        std::fs::write(&dead, b"corrupt").expect("把租户条目写成文件失败");
+        let victim = tmp.session(12, "sid-stale");
+        let now = dir_mtime(&victim) + std::time::Duration::from_secs(2);
+
+        let sweep = sweep_stale_chunk_dirs(&tmp.0, std::time::Duration::from_secs(1), now);
+        assert_eq!(
+            sweep.unreadable_tenants, 1,
+            "坏租户必须进自己的数：{sweep:?}"
+        );
+        assert_eq!(
+            sweep.removed, 1,
+            "坏租户不得让整轮放弃（其余租户照常清理）：{sweep:?}"
+        );
+        assert!(!victim.exists(), "好租户下的过期目录必须被删：{sweep:?}");
+        assert!(
+            sweep.needs_attention(),
+            "有租户没检查成 ⇒ 本轮残留数不可知，必须可观测：{}",
+            sweep.detail()
+        );
+    }
+
+    /// D：`stale_verdict` 的三态与边界（纯函数，注入时刻 ⇒ 不依赖真过 TTL 两小时）。
+    ///
+    /// 越过阈值那一支取 **1ms** 而不是 1ns：实测本机 `SystemTime` 的运算按 FILETIME
+    /// 的 100ns 粒度往返，`±1ns` 会被截回原值 ⇒ 那种对照会**恒不成立**，判据红在自己的
+    /// 时刻精度上而不是产品上（⑯(a)）。"严格大于"这一维由上面那条"恰等于阈值 ⇒ Fresh"
+    /// 单独钉住，越过幅度多大都不改变它是否成立。
+    #[test]
+    fn stale_verdict_separates_fresh_stale_and_unknown() {
+        let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+        let gap = std::time::Duration::from_secs(10);
+        assert_eq!(
+            stale_verdict(None, base, gap),
+            StaleVerdict::Unknown,
+            "时刻取不到**不得**读成「新鲜不删」"
+        );
+        assert_eq!(
+            stale_verdict(Some(base), base, gap),
+            StaleVerdict::Fresh,
+            "age=0 远未到阈值"
+        );
+        assert_eq!(
+            stale_verdict(Some(base - gap), base, gap),
+            StaleVerdict::Fresh,
+            "恰好等于阈值不判过期（严格大于）——这条边界写成等号会让刚过点的目录被删"
+        );
+        assert_eq!(
+            stale_verdict(
+                Some(base - gap - std::time::Duration::from_millis(1)),
+                base,
+                gap
+            ),
+            StaleVerdict::Stale,
+            "超过阈值 1ms 即过期"
+        );
+        // mtime 晚于 now（NTP 回拨 / 时钟偏移）：`duration_since` 返回 Err ⇒ 判新鲜而不是"过期删除"
+        assert_eq!(
+            stale_verdict(Some(base + gap), base, gap),
+            StaleVerdict::Fresh,
+            "未来的 mtime 属时钟异常，不得据此删除用户数据"
+        );
+    }
+
+    /// E：删除结局三态——幂等消失 ≠ 成功，真失败必须计数且留痕。
+    #[test]
+    fn remove_outcome_separates_removed_gone_and_failed() {
+        let tmp = ScratchRoot::new("b156_sweep_e");
+        let dir = tmp.session(3, "sid-remove");
+        let ok = std::fs::remove_dir_all(&dir);
+        assert_eq!(classify_remove(&ok), RemoveOutcome::Removed, "{ok:?}");
+
+        // 真实 NotFound：对已不存在的目录再删一次（complete/abort 抢先清理的常态）
+        let gone = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            classify_remove(&gone),
+            RemoveOutcome::AlreadyGone,
+            "幂等消失不得计成失败，否则每轮都有一堆假告警：{gone:?}"
+        );
+
+        let denied: Result<(), std::io::Error> = Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "synthetic",
+        ));
+        assert_eq!(
+            classify_remove(&denied),
+            RemoveOutcome::Failed,
+            "真故障必须落进 Failed（否则「清理失败」与「没有残留」同形）"
+        );
+    }
+
+    /// 纯对账：`NotFound` 一支的裁决**两个方向都受力**。
+    ///
+    /// 这一支在本机造不出来（`not_found_outcome` 的文档写明了实测缘由），所以判定本身
+    /// 只能由"输入 → 结局"的纯用例证伪——把两个分支改回折叠形状必须红（㉖）。
+    #[test]
+    fn not_found_outcome_separates_absent_from_present_but_unreadable() {
+        assert_eq!(
+            not_found_outcome(false),
+            DirRead::Absent,
+            "确实不存在 ⇒ 静默，不得报成读不出来"
+        );
+        assert_eq!(
+            not_found_outcome(true),
+            DirRead::Unreadable,
+            "在场却枚举不出 ⇒ 必须不是 Absent（本项要消除的正是这一折）"
+        );
+        assert_ne!(
+            not_found_outcome(true),
+            not_found_outcome(false),
+            "两种结局同形 ⇒ 三态退化成两态"
+        );
+    }
+
+    /// 接线反查：`list_dir` 的 `NotFound` 一支必须把**在场探测的真值**递给裁决。
+    ///
+    /// 立项是盘上变异 MA：把 `is_ok()` 换成常量 `false` 之后**端到端零红**（Windows 上
+    /// 这一支走不到），判定与调用点之间没有任何可抓的缝。这条尺把"递常量""递取反""没有
+    /// 调用点"三个坏形状各签一条，合规形状必须不报（否则反证抓到的是写法而不是缺陷）。
+    #[test]
+    fn not_found_arm_feeds_the_presence_probe_into_the_decision() {
+        let body = crate::common::prod_scan::fn_body(&chunks_production_view(), "pub fn list_dir(")
+            .expect("list_dir 的函数体必须取得到（改名或形状变了就同步改判据，不得放宽）");
+        let gaps = not_found_wiring_gaps(&body);
+        assert!(
+            gaps.is_empty(),
+            "NotFound 一支的裁决没有吃到在场探测 ⇒ {gaps:?}"
+        );
+
+        let constant = not_found_wiring_gaps(&synthetic_list_dir_body("false"));
+        assert_eq!(
+            constant.len(),
+            1,
+            "递常量 false 的形状（正是 MA 那一枚）必须恰好报一条：{constant:?}"
+        );
+        let negated = not_found_wiring_gaps(&synthetic_list_dir_body(
+            "std::fs::symlink_metadata(dir).is_err()",
+        ));
+        assert_eq!(
+            negated.len(),
+            1,
+            "把在场探测取反的形状必须恰好报一条：{negated:?}"
+        );
+        let absent_call = not_found_wiring_gaps(
+            "fn list_dir(dir: &std::path::Path) -> DirListing { DirListing { outcome: DirRead::Absent, entries: Vec::new(), reason: None, entry_errors: 0 } }",
+        );
+        assert_eq!(
+            absent_call.len(),
+            1,
+            "裁决调用点整个消失时必须报（\"判定存在但没人调\"= 没判，⑮）：{absent_call:?}"
+        );
+        assert!(
+            not_found_wiring_gaps(&synthetic_list_dir_body(
+                "std::fs::symlink_metadata(dir).is_ok()",
+            ))
+            .is_empty(),
+            "合规的合成形状不得误报 ⇒ 否则上面三条抓到的是字符串而不是缺陷"
+        );
+    }
+
+    /// 合成一个只含"裁决调用"的体，实参由参数给——四个方向共用同一份口径（两份实现必漂，㉘）。
+    fn synthetic_list_dir_body(arg: &str) -> String {
+        format!(
+            "fn list_dir_probe(dir: &std::path::Path) {{ let _ = {}{arg}); }}",
+            ["not_found_outcome", "("].concat()
+        )
+    }
+
+    /// `not_found_outcome` 调用点的**实参区间**（按括号配对取，取不到即 `None`）。
+    ///
+    /// needle 按段拼：这个字面串若完整写在判据源码里，反查会因为"文件里提到过它"而恒成立（㉔）。
+    fn not_found_call_arg(code: &str) -> Option<String> {
+        let head = ["not_found_outcome", "("].concat();
+        let at = code.find(&head)? + head.len();
+        let mut depth = 1usize;
+        let mut out = String::new();
+        for ch in code[at..].chars() {
+            match ch {
+                '(' => {
+                    depth += 1;
+                    out.push(ch);
+                }
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(out);
+                    }
+                    out.push(ch);
+                }
+                _ => out.push(ch),
+            }
+        }
+        None
+    }
+
+    /// 三个坏方向各返回**恰好一条**原因（先具体后一般，两个方向同时坏时抓到最先的那条即可）。
+    ///
+    /// 读的是**掩码后并按空白压扁**的体：注释里提一句不得算接上（⑬），
+    /// `cargo fmt` 把调用折成多行不得算断开（⑰：陈旧性只能判语义，不能判字节）。
+    fn not_found_wiring_gaps(body: &str) -> Vec<String> {
+        let code = flattened_code(body);
+        let Some(arg) = not_found_call_arg(&code) else {
+            return vec!["裁决函数从未被调用 ⇒ 判定与接线各自存在、互不相干".to_string()];
+        };
+        if arg == "true" || arg == "false" {
+            return vec![format!("实参是字面常量 ⇒ 三态被折回两态：{arg}")];
+        }
+        if arg.contains(".is_err()") || arg.starts_with('!') {
+            return vec![format!(
+                "实参把在场探测取反 ⇒ \"在场\"会被读成\"不在场\"：{arg}"
+            )];
+        }
+        if !arg.contains(&["symlink", "_metadata"].concat()) {
+            return vec![format!("递给裁决的实参里没有在场探测：{arg}")];
+        }
+        Vec::new()
+    }
+
+    /// F：形状锁——清理体与调度器接线都不得再用折叠形态；采集面**收窄到被约束的那一段**，
+    /// 并由合成反证自证有牙（"存在一次"与"每一处"之分，AGENTS 66(c)；区间收窄，b150(g)）。
+    #[test]
+    fn chunk_cleanup_folds_are_gone_in_both_implementations() {
+        use crate::common::fold_scan::silent_folds;
+
+        let gaps = silent_folds(sweep_body_source().as_str());
+        assert!(
+            gaps.is_empty(),
+            "清理实现里重新出现折叠形态 ⇒ 静默失效回来了：{gaps:?}"
+        );
+        // 区间必须真的取到了东西：空串与"没有折叠"在上面的断言里逐字节同形（⑥）。
+        // 锚点取**体内**的调用而不是函数名——`fn_body` 给的是花括号之间的内容，
+        // 永远不含签名，拿名字判会恒假（㉖：分支的作用由实测给，不由作者给）。
+        assert!(
+            sweep_body_source().contains("list_dir("),
+            "清理体窗口里连 `list_dir(` 都没有 ⇒ 区间取错了，这把形状锁结构性失明"
+        );
+
+        // 有牙反证：四种历史形状逐一喂进同一把尺，每一种都必须被点名
+        for synthetic in [
+            "if stale && std::fs::remove_dir_all(p).is_ok() { removed += 1; }",
+            "let stale = m.is_some_and(|age| age > gap);",
+            "for e in std::fs::read_dir(d).flatten() {",
+            "let _ = std::fs::remove_dir(t);",
+        ] {
+            assert!(
+                !silent_folds(synthetic).is_empty(),
+                "合成折叠必须被抓到，否则这把尺结构性失明：{synthetic}"
+            );
+        }
+
+        // 调度器那一侧：接线在、但清理体一个字都不留在任务里（两处实现必漂，㉘）
+        let (masked, raw) = scheduler_chunk_job_source();
+        assert!(
+            masked.contains("sweep_stale_chunk_dirs("),
+            "定时任务必须走单一实现，实际:\n{masked}"
+        );
+        for banned in [
+            "read_dir",
+            "remove_dir_all",
+            "remove_dir(",
+            "is_some_and(",
+            "stale_after >",
+        ] {
+            assert!(
+                !masked.contains(banned),
+                "定时任务里不得再留第二份清理实现（片段 {banned}）"
+            );
+        }
+        // 掩码承重：改造说明的注释里逐条写着改造前的形状，不掩码这条判据就会红在散文上
+        // （⑬：刀口只能落在代码上）。这一段确实有东西被折掉，才算证明读的是代码。
+        assert_ne!(
+            masked, raw,
+            "任务闭包里的注释/字符串必须被折掉 ⇒ 反查读的是散文而不是代码"
+        );
+    }
+
+    /// G：`StaleSweep` 的**每一个**计数字段都必须在清理体里有写入点。
+    ///
+    /// 立项是 ㉜(a)：拆出一档计数却没有任何递增点，症状是日志里多一条恒 0 的数——
+    /// "有观测"的样子比没观测更坏，因为它把"这件事从没发生"伪装成"这件事发生了且是零"。
+    /// 判据**不抄 HEAD 的字段名清单**（手抄的清单必然漂，㉘），而是从结构体定义派生集合，
+    /// 再逐个回查清理体：新增一档而忘了接线 ⇒ 这里红，删掉一处接线 ⇒ 这里也红。
+    #[test]
+    fn every_sweep_counter_has_an_increment_point() {
+        let counters = sweep_counter_fields();
+        assert!(
+            counters.len() >= 5,
+            "从 StaleSweep 只派生出 {} 个计数字段 ⇒ 结构体解析空跑了（扫不到 ≠ 干净，⑥）：{counters:?}",
+            counters.len()
+        );
+        let gaps = missing_increments(&counters, &sweep_body_source());
+        assert!(
+            gaps.is_empty(),
+            "这些计数字段在清理体里没有任何写入点 ⇒ 一条恒 0 的档：{gaps:?}"
+        );
+
+        // 有牙反证：三个方向都受力，缺任何一个都可能让这把尺恒绿
+        let one = ["removed".to_string()];
+        assert_eq!(
+            missing_increments(&one, "fn x() { out.remove_failed += 1; }"),
+            one.to_vec(),
+            "缺递增点必须被点名，否则这把尺结构性失明"
+        );
+        assert!(
+            missing_increments(&one, "fn x() { out.removed += 1; }").is_empty(),
+            "有递增点必须不报（方向取准，不是见字段就红）"
+        );
+        assert_eq!(
+            missing_increments(&one, "// out.removed += 1\nfn x() {}"),
+            one.to_vec(),
+            "只在注释里提一句不得算接上 ⇒ 回查必须读掩码后的代码（⑬）"
+        );
+    }
+
+    /// 清理实现的**函数体**（不含同模块里其它无关函数），供形状锁读。
+    ///
+    /// 收窄而不是取"到 `#[cfg(test)]` 之前的整段"：那一窗口里有 `cleanup_chunk_dir` 等
+    /// 与本项无关的实现，合法写法会让这把锁每轮产出噪声（⑯(c)）。
+    fn sweep_body_source() -> String {
+        crate::common::prod_scan::fn_body(
+            &chunks_production_view(),
+            "pub fn sweep_stale_chunk_dirs(",
+        )
+        .expect("清理实现的函数体必须取得到（改名或形状变了就同步改判据，不得放宽）")
+    }
+
+    /// 生产视图（测试模块之前的一切）。
+    ///
+    /// 函数体与结构体两条腿共用同一份边界：两处各写一遍切法，改天就会漂（㉘）。
+    fn chunks_production_view() -> String {
+        let src = include_str!("upload_chunk.rs");
+        let cut = src
+            .find(CHUNKS_TEST_CUT)
+            .expect("必须能在测试模块属性处切出生产视图");
+        src[..cut].to_string()
+    }
+
+    /// 从 `StaleSweep` 的定义派生 `usize` 计数字段名。
+    ///
+    /// `root: DirRead` 不在集合里——它是枚举结局，由三态判据（`absent_root_is_quiet_…`）
+    /// 与 `needs_attention()` 单独盯，拿"有没有 `out.root=`"当尺只会多一条噪声。
+    fn sweep_counter_fields() -> Vec<String> {
+        let body =
+            crate::common::prod_scan::fn_body(&chunks_production_view(), "pub struct StaleSweep")
+                .expect("StaleSweep 的定义体必须取得到");
+        body.lines()
+            .map(str::trim)
+            .filter_map(|line| line.strip_prefix("pub "))
+            .filter_map(|rest| rest.split_once(':'))
+            .filter(|(_, ty)| ty.trim().trim_end_matches(',') == "usize")
+            .map(|(name, _)| name.trim().to_string())
+            .collect()
+    }
+
+    /// 逐个计数字段回查写入点：`out.<字段> += …` 或 `out.<字段> = …`。
+    ///
+    /// 读的是**掩码后并按空白压扁**的体：注释里的"顺手提一句"不得算接上（⑬），
+    /// 而 `out.x\n    += 1` 这种 `cargo fmt` 折行形状不得算没接上（⑰：陈旧性只能判语义）。
+    fn missing_increments(fields: &[String], body: &str) -> Vec<String> {
+        let code = flattened_code(body);
+        fields
+            .iter()
+            .filter(|name| {
+                let plus = format!("out.{name}+=");
+                let assign = format!("out.{name}=");
+                !(code.contains(&plus) || code.contains(&assign))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// 每个计数字段都必须到达**运维看得见的那一句**：`detail()`。
+    ///
+    /// 上一条判据钉的是"数在涨"，这一条钉的是"涨的时候有人看得见"——两者互相顶不了：
+    /// 新增一档并接上递增点、却忘了写进 `detail()`，症状是日志与告警里永远缺这一档，
+    /// 而清理体照旧打"本轮已处理"（AGENTS ㉜(a)：有观测、没出口 = 没观测）。
+    #[test]
+    fn every_sweep_counter_reaches_the_operator_visible_detail() {
+        let counters = sweep_counter_fields();
+        assert!(
+            counters.len() >= 5,
+            "从 StaleSweep 只派生出 {} 个计数字段 ⇒ 结构体解析空跑了（扫不到 ≠ 干净，⑥）：{counters:?}",
+            counters.len()
+        );
+        let gaps = counters_without_reference(&counters, &detail_body_source(), "self.");
+        assert!(
+            gaps.is_empty(),
+            "这些计数字段没进 `detail()` ⇒ 运维看到的结论里根本没有这一档：{gaps:?}"
+        );
+
+        // 有牙反证：三个方向都受力——少一档 / 两档都在 / 只在注释里提一句
+        let two = ["removed".to_string(), "mtime_unknown".to_string()];
+        assert_eq!(
+            counters_without_reference(
+                &two,
+                "fn detail(&self) -> String { format!(\"x={}\", self.removed) }",
+                "self."
+            )
+            .len(),
+            1,
+            "少一档必须恰好报一条（缺出口与缺递增点是两件事，各抓各的）"
+        );
+        assert!(
+            counters_without_reference(
+                &two,
+                "fn detail(&self) -> String { let _ = self.removed; let _ = self.mtime_unknown; String::new() }",
+                "self."
+            )
+            .is_empty(),
+            "两档都在时必须不报 ⇒ 否则上面那条抓到的是字符串而不是缺陷"
+        );
+        assert_eq!(
+            counters_without_reference(
+                &two,
+                "// self.removed 早就印过了\nfn detail(&self) -> String { let _ = self.mtime_unknown; String::new() }",
+                "self."
+            )
+            .len(),
+            1,
+            "只在注释里提一句不得算出口（⑬）"
+        );
+    }
+
+    /// `detail()` 的函数体——与清理体、计数字段共用同一份生产视图（切法两份必漂，㉘）。
+    fn detail_body_source() -> String {
+        crate::common::prod_scan::fn_body(&chunks_production_view(), "pub fn detail(&self")
+            .expect("detail() 的函数体必须取得到（改名或形状变了就同步改判据，不得放宽）")
+    }
+
+    /// 逐个字段回查"`<前缀><字段>`"是否出现在压扁后的体里。
+    ///
+    /// 与 `missing_increments` 是**两个判据**（那一条要写入点，本条要出口点），
+    /// 但共用同一份 `flattened_code`：掩码与压空白各写一遍必然漂（㉘）。
+    fn counters_without_reference(fields: &[String], body: &str, prefix: &str) -> Vec<String> {
+        let code = flattened_code(body);
+        fields
+            .iter()
+            .filter(|name| !code.contains(&format!("{prefix}{name}")))
+            .cloned()
+            .collect()
+    }
+
+    /// 掩码（注释与字符串折掉）后再压掉全部空白。
+    ///
+    /// 两个方向都是承重的：注释里"顺手提一句"不得算接上（⑬），而 `cargo fmt` 把一行折成
+    /// 多行不得算断开（⑰：陈旧性只能判语义，不能判字节）。
+    fn flattened_code(body: &str) -> String {
+        crate::common::prod_scan::masked_body_source(body)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    }
+
+    /// 调度器里那条分片清理任务的闭包体：返回（**掩码后**，原文）两份。
+    ///
+    /// 两份一起给，是为了让"掩码承重"这件事自己可证（上一条判据的 `assert_ne!`）——
+    /// 只给掩码后的那份，就无法区分"注释被折掉了"与"这一段本来就没注释"。
+    ///
+    /// 视图边界：切在测试模块之前（needle 按全文匹配会被判据自己的源码喂饱，㊴），
+    /// 窗口取 `"chunk cleanup task"` 之后第一个任务闭包。
+    fn scheduler_chunk_job_source() -> (String, String) {
+        let src = include_str!("../scheduler/mod.rs");
+        let cut = src
+            .find(&["\n#[cfg(test)]\n", "mod tests {"].concat())
+            .expect("调度器的测试模块边界必须存在");
+        let prod = &src[..cut];
+        let at = prod
+            .find(&["\"", "chunk cleanup task", "\""].concat())
+            .expect("分片清理任务的注册锚点必须在生产视图里");
+        let closure =
+            crate::common::prod_scan::fn_body(&prod[at..], &["move |_uuid, _l|", " {"].concat())
+                .expect("任务闭包体必须取得到（形状变了就同步改判据，不得放宽）");
+        (
+            crate::common::prod_scan::masked_body_source(&closure),
+            closure,
+        )
+    }
+
+    /// 测试模块边界（拼出来而不是写全，免得判据读到自己那一行，㉔）。
+    const CHUNKS_TEST_CUT: &str = "\n#[cfg(test)]";
 }

@@ -58,6 +58,12 @@ pub enum Site {
     FlowRemindWindow,
     /// 超时提醒的跨实例互斥窗（升级提醒）
     FlowEscalateWindow,
+    /// `local` 档读到已过期行时的**惰性删除**（`get` / `ttl` 共用同一实现）。
+    ///
+    /// 立项理由：删除失败原先一个记 `debug`、一个 `let _ =` 完全无痕，于是"清理根本没在
+    /// 发生"与"清理得干干净净"在观测面上逐字节同形——表只会一直长，症状是磁盘而非正确性，
+    /// 谁都不会去查 `sys_shared_kv`。
+    LocalKeyPurge,
 }
 
 impl Site {
@@ -70,6 +76,7 @@ impl Site {
         Site::SessionOldHashRead,
         Site::FlowRemindWindow,
         Site::FlowEscalateWindow,
+        Site::LocalKeyPurge,
     ];
 
     /// 进日志与指标的标签（**不含键名**，见模块文档的边界条目）。
@@ -82,16 +89,21 @@ impl Site {
             Site::SessionOldHashRead => "login_old_session_lookup",
             Site::FlowRemindWindow => "flow_remind_window",
             Site::FlowEscalateWindow => "flow_escalate_window",
+            Site::LocalKeyPurge => "local_key_purge",
         }
     }
 
     /// 枚举标识符序列，与 `ALL` **逐位对应**（类型层就钉住长度）。
     ///
     /// 为什么接线反查要用它而不是 `label()`：生产码写的是 `Site::SsoLogoRead`，而指标标签
-    /// `sso_logo_read` 从不以字面量出现在消费者里——拿标签去反查会把七条站点全报成
+    /// `sso_logo_read` 从不以字面量出现在消费者里——拿标签去反查会把**当时全部**站点报成
     /// "没接线"（本批第一次真跑正是这副样子），而"匹配不到就放行"等于把这条锁关掉。
     /// 方向取"标识符必须出现在采集面里"：拼错一个名字 ⇒ 那条站点立刻红。
-    pub const VARIANTS: [&'static str; 7] = [
+    ///
+    /// 由同一条理由，这一族**不写 `label()` 的逆映射**：反查的输入是标识符而不是标签，
+    /// 所以"从源码文本取出标签后要能回到 `Site`"这件事在本仓没有消费点；此前那个
+    /// `from_label` 只由它自己的测试供养（AGENTS ⑮ 的反面：写了没人接 = 没写）。
+    pub const VARIANTS: [&'static str; 8] = [
         "SsoLogoRead",
         "SsoLogoWrite",
         "SsoUserinfoRead",
@@ -99,17 +111,12 @@ impl Site {
         "SessionOldHashRead",
         "FlowRemindWindow",
         "FlowEscalateWindow",
+        "LocalKeyPurge",
     ];
 
     /// 该站点在源码里的标识符（接线反查的 needle）。
     pub fn variant(self) -> &'static str {
         Site::VARIANTS[self.index()]
-    }
-
-    /// `label()` 的逆映射：接线反查从源码文本取出标签后要能回到 `Site`，
-    /// 回不去 = 那条站点没有事实源。
-    pub fn from_label(label: &str) -> Option<Site> {
-        Site::ALL.iter().copied().find(|s| s.label() == label)
     }
 
     fn index(self) -> usize {
@@ -219,7 +226,7 @@ impl WriteAck {
 }
 
 // 编译期把"数组长度 = 采集面长度"钉死：扩 `Site` 忘了改数组，构建即失败。
-const _: () = assert!(Site::ALL.len() == 7);
+const _: () = assert!(Site::ALL.len() == 8);
 const _: () = assert!(CacheRead::LABELS.len() == 3);
 const _: () = assert!(Window::ALL.len() == 3);
 const _: () = assert!(WriteAck::ALL.len() == 2);
@@ -302,6 +309,39 @@ pub fn classify_write(raw: Result<(), StoreError>) -> (WriteAck, Option<String>)
         Ok(()) => (WriteAck::Done, None),
         Err(e) => (WriteAck::Failed, Some(e.to_string())),
     }
+}
+
+/// **纯**分类：惰性删除一条过期行的返回 → 结局 + （故障时）留痕文本。
+///
+/// `Ok(0)`（行已被别处清掉 / 本来就没有）算 [`WriteAck::Done`]：这一族的语义是
+/// "这次删除** attempt **有没有出错"，不是"有没有删到东西"——把幂等成功折进 `Failed`
+/// 会让每次正常清理都变成告警，结局是被放宽（AGENTS ⑯(c)）。
+pub fn classify_delete(raw: Result<u64, String>) -> (WriteAck, Option<String>) {
+    match raw {
+        Ok(_) => (WriteAck::Done, None),
+        Err(detail) => (WriteAck::Failed, Some(detail)),
+    }
+}
+
+/// 记一次尽力删除的结局：**失败必须留痕并计数**，但调用点的读取结局不受它影响。
+///
+/// 与 [`write_best_effort`] 同取向，只是输入是驱动层的 `rows_affected` / 错误串
+/// （`local` 档自己发的语句不经 `SharedStore` trait，拿不到 `StoreError`）。
+pub fn note_delete(site: Site, raw: Result<u64, String>) -> WriteAck {
+    let (outcome, detail) = classify_delete(raw);
+    if let Some(detail) = detail {
+        warn_once(site, &detail);
+    }
+    record_write(site, outcome);
+    outcome
+}
+
+/// 某站点某写侧结局的**当前**累计（判据与运维自查用）。
+///
+/// 为什么要有这个读数而不是只靠 `/metrics`：判据必须能证明"通道真的被走了一次"
+/// （AGENTS ⑥：零捕获 ≠ 干净），而渲染文本里的数字在同一进程里会被别的用例推动。
+pub fn write_count(site: Site, outcome: WriteAck) -> u64 {
+    WRITE_COUNTS[write_slot(site, outcome)].load(Ordering::Relaxed)
 }
 
 /// 读一个键，**三态**返回。
@@ -423,10 +463,18 @@ mod tests {
                 site.label()
             );
         }
-        assert_eq!(Site::ALL.len(), 7, "采集面条数与编译期钳不一致");
+        //   条数**不在这里再抄一遍**：这个数字唯一写在编译期钳 `const _: () = assert!(…)`，
+        //   运行时抄第二份就会出现"扩了一站、忘改这里"的假红，或更坏的"改了那里、这里
+        //   恒成立"（AGENTS 72(a)：记下来的数漂的时候不报错）。
+        //   这里只判"标签集合与站点集合同数"——两条站点共用标签时 `seen` 会少一格。
+        assert_eq!(
+            seen.len(),
+            Site::ALL.len(),
+            "标签集合比 ALL 少 {} 格 ⇒ 有站点共用标签（指标里会并成同一桶）",
+            Site::ALL.len() - seen.len()
+        );
     }
 
-    /// `from_label` 与 `label()` 必须**双向闭合**。
     /// `VARIANTS` 与 `ALL` 必须**逐位**对应：数组长度由类型钉死，顺序错了则由这一条抓。
     ///
     /// 名字本身拼错不在这里判（判不了——没有编译期事实可比），它表现为"该站点没接线"，
@@ -446,14 +494,6 @@ mod tests {
             );
         }
         assert_eq!(Site::VARIANTS.len(), Site::ALL.len());
-    }
-
-    #[test]
-    fn label_roundtrip_is_closed() {
-        for site in Site::ALL {
-            assert_eq!(Site::from_label(site.label()), Some(*site));
-        }
-        assert_eq!(Site::from_label("不存在的标签"), None);
     }
 
     /// 结局族的序位与标签必须**同源**：`index()` 与 `ALL` 的顺序错开 ⇒
@@ -524,6 +564,63 @@ mod tests {
         assert_eq!(failed, WriteAck::Failed);
         assert!(d1.is_none());
         assert!(d2.expect("写失败必须留痕").contains("READONLY"));
+    }
+
+    /// 惰性删除的三支结局：`Ok(1)` / `Ok(0)` 都是成功，`Err` 必须留痕。
+    ///
+    /// **`Ok(0)` 算成功**是本批刻意定下的口径：行已被别处清掉（另一协程的读、保留期清理）
+    /// 是常态，把它折进 `Failed` 会让每次正常清理都产生一条告警，结局是被放宽（⑯(c)）。
+    /// 两支成功 + 一支失败各有用例，方向相反的形状由 `note_delete_advances` 与
+    /// `count_slots_are_disjoint_per_site_and_outcome` 分别兜住。
+    #[test]
+    fn classify_delete_treats_idempotent_zero_as_success() {
+        let (one, d1) = classify_delete(Ok(1));
+        let (none, d2) = classify_delete(Ok(0));
+        let (bad, d3) = classify_delete(Err("no such table: sys_shared_kv".to_string()));
+        assert_eq!(one, WriteAck::Done, "删到一行 = 成功");
+        assert_eq!(none, WriteAck::Done, "删了 0 行也是成功（幂等）");
+        assert!(
+            d1.is_none() && d2.is_none(),
+            "成功不得留痕（否则告警里分不清『发生过故障』与『一直在清』）"
+        );
+        assert_eq!(bad, WriteAck::Failed);
+        assert!(
+            d3.as_ref()
+                .expect("删除失败必须留痕")
+                .contains("sys_shared_kv"),
+            "留痕文本必须带着驱动层的原话，实测 {d3:?}"
+        );
+    }
+
+    /// `note_delete` 必须真的前进计数（同一档连记两次严格前进，b149 的同一条纪律）。
+    ///
+    /// 取"严格前进"而不是"恰好 +1"：计数是进程累计的，并行用例也在推它，相等断言会让
+    /// 绿红由并行度决定（AGENTS ④）。
+    #[test]
+    fn note_delete_advances_the_site_counters() {
+        let b0 = write_count(Site::LocalKeyPurge, WriteAck::Done);
+        assert_eq!(note_delete(Site::LocalKeyPurge, Ok(1)), WriteAck::Done);
+        let b1 = write_count(Site::LocalKeyPurge, WriteAck::Done);
+        assert!(b1 > b0, "成功一支必须前进计数：{b0} → {b1}");
+        assert_eq!(
+            note_delete(Site::LocalKeyPurge, Ok(0)).label(),
+            WriteAck::Done.label(),
+            "幂等成功必须记进同一档"
+        );
+        assert!(
+            write_count(Site::LocalKeyPurge, WriteAck::Done) > b1,
+            "第二次记录不得被静默丢弃（`const` 数组每次取值的副本缺陷正是这一形状）"
+        );
+
+        let f0 = write_count(Site::LocalKeyPurge, WriteAck::Failed);
+        assert_eq!(
+            note_delete(Site::LocalKeyPurge, Err("disk full".to_string())),
+            WriteAck::Failed
+        );
+        assert!(
+            write_count(Site::LocalKeyPurge, WriteAck::Failed) > f0,
+            "失败一支必须前进**失败**档计数（只前进成功档 = 故障被记成了正常）"
+        );
     }
 
     /// 指标族由采集面派生：每个站点的每种结局各一条，**漏一项就渲染不出**。
@@ -750,6 +847,27 @@ mod tests {
         assert!(
             write.contains("record_write("),
             "write_best_effort 必须把结局记进计数面：{write}"
+        );
+
+        //   第四支（b156）：`note_delete` 是**同步**壳（删除语句由调用方自己发，拿不到
+        //   `StoreError`），但它必须与另三支同样经过"分类 → 留痕 → 记档"三步——
+        //   少了任何一步，惰性删除的失败就又回到"无痕"那一族。
+        let del = function_body("pub fn note_delete");
+        assert!(
+            del.contains("classify_delete("),
+            "note_delete 绕过分类器 ⇒ 幂等成功与故障在结局上不可区分：{del}"
+        );
+        assert!(
+            del.contains("warn_once("),
+            "note_delete 必须留痕（本批立项的就是无痕丢弃）：{del}"
+        );
+        assert!(
+            del.contains("record_write("),
+            "note_delete 必须把结局记进计数面：{del}"
+        );
+        assert!(
+            !del.contains(".unwrap_or(") && !del.contains("let _ ="),
+            "note_delete 里不得折叠/丢弃：{del}"
         );
 
         // 活性反证：缺陷形状（本批修掉的原样）必须被同一判据抓到

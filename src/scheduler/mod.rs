@@ -735,48 +735,51 @@ impl JobScheduler {
                     let ttl = config.upload.chunk_session_ttl_secs;
                     let stale_after = std::time::Duration::from_secs(ttl + 600);
                     let root = crate::common::upload::resolve_upload_dir("uploads").await;
-                    let chunks_root = root.join("__chunks");
                     // b71：目录扫描/删除为阻塞 fs（read_dir/remove_dir_all），慢盘或大目录时
                     // 会阻塞 Tokio worker——包 spawn_blocking（与 monitor_log_handler 同模式）
-                    let removed = tokio::task::spawn_blocking(move || -> usize {
-                        let mut removed = 0usize;
-                        // 无分片暂存区（从未使用过分片上传）时返回 0
-                        let Ok(tenant_dirs) = std::fs::read_dir(&chunks_root) else {
-                            return 0;
-                        };
-                        let now = std::time::SystemTime::now();
-                        for tenant_entry in tenant_dirs.flatten() {
-                            let Ok(session_dirs) = std::fs::read_dir(tenant_entry.path()) else {
-                                continue;
-                            };
-                            for session_entry in session_dirs.flatten() {
-                                let stale = session_entry
-                                    .metadata()
-                                    .and_then(|m| m.modified())
-                                    .ok()
-                                    .and_then(|mtime| now.duration_since(mtime).ok())
-                                    .is_some_and(|age| age > stale_after);
-                                if stale && std::fs::remove_dir_all(session_entry.path()).is_ok() {
-                                    removed += 1;
-                                }
-                            }
-                            // 租户目录空了顺带清掉（保持暂存区扁平）
-                            let _ = std::fs::remove_dir(tenant_entry.path());
-                        }
-                        removed
+                    //
+                    // b156：改造前这里是三处折叠叠在同一段——
+                    //   · `let Ok(tenant_dirs) = read_dir(&chunks_root) else { return 0 }`：
+                    //     权限被拒 / 盘满 / 句柄耗尽 ⇒ 读成"暂存区干净"；
+                    //   · 逐租户 `let Ok(session_dirs) = … else { continue }`：该租户下的残留
+                    //     **一个都没检查**，却与"该租户没有残留"产出同一个结局；
+                    //   · mtime 的 `.ok().and_then(…).is_some_and(…)` 四段折叠把"时刻读不出来"
+                    //     折成"还新鲜、不删"，以及 `if stale && remove_dir_all(..).is_ok()`
+                    //     让删除失败一次痕迹都不留（AGENTS 69(a)/70(a) 同族：失败之后谁能看见什么）。
+                    // 现在全部走 `common::upload_chunk::sweep_stale_chunk_dirs` 单一实现，
+                    // 根目录路径也由同一模块的 `chunks_root` 给（不在这里重复一份字面量）。
+                    let sweep = tokio::task::spawn_blocking(move || {
+                        crate::common::upload_chunk::sweep_stale_chunk_dirs(
+                            &root,
+                            stale_after,
+                            std::time::SystemTime::now(),
+                        )
                     })
                     .await;
-                    let removed = match removed {
-                        Ok(n) => n,
+                    match sweep {
+                        Ok(sweep) => {
+                            if sweep.removed > 0 {
+                                tracing::info!(
+                                    removed = sweep.removed,
+                                    ttl,
+                                    detail = %sweep.detail(),
+                                    "chunk_cleanup: 已清理过期分片目录"
+                                );
+                            }
+                            // "本轮没删东西"有两种相反成因：真的没有残留 / 根本没检查成功。
+                            // 后者必须可见——否则兜底承诺（孤儿文件不会无限堆积）就是假的。
+                            if sweep.needs_attention() {
+                                tracing::warn!(
+                                    ttl,
+                                    detail = %sweep.detail(),
+                                    "chunk_cleanup: 暂存区未被完整检查或有目录未清成 ⇒ \
+                                    本轮残留数不可知，下一轮重试"
+                                );
+                            }
+                        }
                         Err(e) => {
                             tracing::warn!("chunk_cleanup: spawn_blocking join 失败: {e}");
-                            0
                         }
-                    };
-                    if removed > 0 {
-                        tracing::info!(
-                            "chunk_cleanup: 已清理过期分片目录 {removed} 个（TTL={ttl}s）"
-                        );
                     }
                 })
             },

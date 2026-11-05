@@ -353,6 +353,28 @@ pub async fn metrics(
     // 在那个症状里逐字节同形；分档计数 + 去重面宽度才能区分"一次坏查询扫了上万格"与"一批列都坏"。
     s.push_str(&crate::common::raw_cell::render_prometheus());
 
+    // b156：WebSocket 定向队列的三条量（承诺 = 每连接容量 / 事实 = 在册连接数与
+    // **最紧那条**还剩几格 / 结局 = delivered｜dropped_full｜closed 累计）。
+    // 快照必须在渲染时现取：缓存一份"上一次的排队深度"会把观测面变回一个静默的闸
+    // （AGENTS A.2「背压只有客户端能看见 = 背压被藏了起来」在 WS 侧的断面）。
+    s.push_str(&crate::common::ws_queue::render_prometheus(
+        state.ws_queue_snapshot(),
+    ));
+
+    // b156：看板/用户统计**读点结局**两态（采集面 = `Item::ALL × Outcome::ALL`）。
+    // 这一族立项是因为看板此前把「读不出来」直接折成 0 与空数组：首页写着"用户总数 0"
+    // 「最近操作日志无」，而事实是那一次查询失败——界面、日志、指标三层同时全绿。
+    // 逐点 `Option` 只解决"坏一路不牵连其余"，不解决"这一格为什么空"；
+    // 只有分档计数能让人判断该查数据库还是查数据本身（AGENTS ㊷① 在后端产出侧的断面）。
+    s.push_str(&crate::common::dashboard_outcome::render_prometheus());
+
+    // b156：令牌绑定判定的结局计数（采集面 = `Site::ALL × Verdict::LABELS`）。
+    // 吊销链把「绑定解不开」折成「这个令牌不属于该客户端」时，症状是「解绑/停用/删除客户端
+    // 之后，令牌照旧能用」——不报错、不留痕、界面全绿。五档里只有 `target` 会真删，
+    // `unreadable` / `read_failed` 必须有自己的数，运维才能判断该修密钥存储还是该查数据本身
+    // （AGENTS 69(a)「读不出来 ≠ 没有这件事」在吊销侧的断面）。
+    s.push_str(&crate::common::token_binding::render_prometheus());
+
     Ok(s)
 }
 

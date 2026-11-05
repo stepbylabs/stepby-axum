@@ -249,7 +249,11 @@ pub async fn get_server(
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DbPoolInfo {
-    /// 数据库方言（sqlite | mysql | postgres；连接不可用时为 unknown）
+    /// 数据库方言（`sqlite` | `mysql` | `postgres`）
+    ///
+    /// 值由 `get_database_backend()` 派生，**恒为这三者之一**：未知变体在
+    /// [`db_pool_gauges`] 的兜底臂里带着 `{backend:?}` 直接 panic，不会产出一个
+    /// "看起来像方言名"的占位串（㉜(a)：兜底臂必须可归因）。
     pub db_kind: String,
     /// 当前池内连接总数
     pub pool_size: u64,
@@ -266,7 +270,11 @@ pub struct DbPoolInfo {
 /// 返回 `(方言名, pool_size, num_idle)`：
 /// - 先按 `get_database_backend()` 判方言（不调用任何 panic 路径），**变体匹配时**
 ///   才调用对应 getter —— 同方言下 getter 不会 panic（backend 与 inner 变体恒一致）；
-/// - 无 sqlx 池的变体（Disconnected / Mock / Proxy）按约定诚实降级为 0。
+/// - 无 sqlx 池的变体取 0：`Disconnected` / `Mock` / `Proxy` 在本应用里**结构上到不了**
+///   （`AppState::db` 由启动期的真实连接池构造，测试用的也是 Sqlite 池），所以这里不给它
+///   另开一条"读不到"的通道——为一个不可能发生的形状建通道，每轮只会产出噪声（⑯(c)）。
+///   这条前提由"三个真实变体各自取 `Pool::size()`/`num_idle()`"这一支支承担：将来新增
+///   方言时，上面的方言臂会先 `unreachable!` 点名，不会静默走进这一支。
 pub fn db_pool_gauges(db: &sea_orm::DatabaseConnection) -> (&'static str, u64, u64) {
     use sea_orm::DatabaseConnectionType;
 

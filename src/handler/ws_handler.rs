@@ -338,7 +338,11 @@ async fn handle_ws(
     let mut rx = state.ws_broadcast.subscribe();
     // 用户定向消息通道（P0-2 越权广播修复）：forceLogout / taskProgress 等
     // 含用户身份/会话信息的消息经此通道仅投递到目标用户，杜绝跨用户泄漏。
-    let (user_tx, mut user_rx) = mpsc::unbounded_channel::<WsMessage>();
+    // b156（收 N-155-E）：**有界**通道。此前是 unbounded ⇒ 慢客户端的排队长度只由内存
+    // 决定，且"这一帧到底进没进队列"在发送侧被折成 `is_err()` 一句 debug；现在溢出是
+    // 一个真实的、被计数并被首告 WARN 的结局，投递一律经 `common::ws_queue::deliver`。
+    let (user_tx, mut user_rx) =
+        mpsc::channel::<WsMessage>(crate::common::ws_queue::USER_QUEUE_CAPACITY);
     // 注册到定向投递注册表（clone 一份进注册表，本地保留原件用于关闭时注销）
     state.register_ws_user(user_id, tenant_id, user_tx.clone());
     // RAII：确保任何退出路径（包括 Future 被 drop/panic）都能从注册表注销，避免悬挂发送端
@@ -423,7 +427,23 @@ async fn handle_ws(
                 break;
             }
             // 接收用户定向消息并转发给客户端（P0-2：forceLogout / taskProgress 等）
-            Some(msg) = user_rx.recv() => {
+            //
+            // b156（收 N-155-E 的第二半）：原先写 `Some(msg) = user_rx.recv()`，与本文件
+            // 广播臂（b155）和下行臂（P4）曾经是**同一个形状**——select! 的模式不匹配会把
+            // 这一分支禁用且不留任何痕迹。今天"发送端全部释放"要同时凑齐三件事（注册表摘掉、
+            // RAII 守卫释放、本地原件被 drop），所以 None 当前到不了；但这句成立的前提散在
+            // 两个文件里，任何一次重构凑齐它，症状就是"连接照常心跳、客户端显示在线，
+            // 而强退与任务进度**从此永久不再到达**"。改成绑定完整 `Option`：None ⇒ 这条
+            // 连接再也不可能收到定向提示，保留它只会让"在线"这个读数骗人，故留痕后终止
+            // （与广播臂 `close ⇒ break` 同一裁决；客户端重连即重新登记发送端 = 自愈）。
+            opt = user_rx.recv() => {
+                let Some(msg) = opt else {
+                    warn!(
+                        user_id = user_id,
+                        "WebSocket 定向通道已关闭（发送端全部释放），结束连接"
+                    );
+                    break;
+                };
                 let text = msg.to_json();
                 if sender.send(Message::Text(text.into())).await.is_err() {
                     break;
@@ -494,11 +514,11 @@ async fn handle_ws(
 struct WsUserChannelGuard {
     state: Arc<AppState>,
     user_id: i64,
-    tx: mpsc::UnboundedSender<WsMessage>,
+    tx: mpsc::Sender<WsMessage>,
 }
 
 impl WsUserChannelGuard {
-    fn new(state: Arc<AppState>, user_id: i64, tx: mpsc::UnboundedSender<WsMessage>) -> Self {
+    fn new(state: Arc<AppState>, user_id: i64, tx: mpsc::Sender<WsMessage>) -> Self {
         Self { state, user_id, tx }
     }
 }
@@ -572,6 +592,7 @@ fn broadcast_recv_step(res: Result<WsMessage, broadcast::error::RecvError>) -> W
 mod tests {
     use super::{WsMessage, broadcast_recv_step, session_expiry_delay};
     use crate::common::prod_scan::{self, ProdFile, Scan};
+    use crate::common::ws_queue;
     use std::time::Duration;
     use tokio::sync::broadcast;
 
@@ -778,7 +799,9 @@ mod tests {
             "                if step.dropped > 0 { warn!(dropped = step.dropped); }\n",
             "                if let Some(m) = step.frame { send(m).await; }\n",
             "            }\n",
-            "            Some(msg) = user_rx.recv() => { send(msg).await; }\n",
+            "            opt = user_rx.recv() => { let Some(msg) = opt else { break; };\n",
+            "                send(msg).await;\n",
+            "            }\n",
             "            _ = expiry => { break; }\n",
             "        }\n",
             "    }\n",
@@ -991,5 +1014,392 @@ mod tests {
         assert!(hits_in("state.broadcast_to_user(1, \"x\", v);").is_empty());
         assert!(hits_in("let (tx, _rx) = tokio::sync::broadcast::channel(16);").is_empty());
         assert!(hits_in("// state.broadcast() 在生产码里禁用\nfn f() {}").is_empty());
+    }
+
+    // ==================== b156：定向队列的有界性、唯一通道与观测接线 ====================
+
+    /// 定向队列的四处契约收成**一份**纯判据（输入 = 三份生产码视图，输出 = 缺口清单）。
+    ///
+    /// 为什么必须是一份而不是三个 `#[test]` 各读各的文件：同一句纪律写三遍就有三个
+    /// 严格度（㉘），而合成违规只有能喂进同一个函数才算"这条腿真的受力"。
+    ///
+    /// 判的四件事（每一件都对应一个"照常绿"的坏法）：
+    /// ① 每条连接的定向通道**有界**且容量取代码常量 —— 否则慢客户端的排队深度只由内存
+    ///    决定，而 `MAX_WS_CONN_PER_USER` 限的是连接数不是字节数（N-155-E 的前一半）；
+    /// ② 定向臂绑定**完整 `Option`** —— `Some(..) = user_rx.recv()` 模式不匹配会把分支
+    ///    禁用且不报错，症状与 b155 刚修掉的广播臂逐字相同（N-155-E 的后一半）；
+    /// ③ 两个发送点都经 `ws_queue::deliver` 且**作用域各归各位** —— 绕过唯一通道就是
+    ///    绕过计数与首告；作用域接反则运维按 `scope=` 归因时指错故障面（B.4）；
+    /// ④ `/metrics` 的渲染与快照**都在接线** —— "写了没接线 = 没写"（⑮），有闸没观测
+    ///    等于背压被藏起来（A.2）。
+    fn ws_queue_gaps(ws_view: &str, state_view: &str, health_view: &str) -> Vec<String> {
+        let mut gaps = Vec::new();
+
+        // --- ① / ②：每连接通道的形状（锚点取不到 ⇒ 采集面坏了，不得读成"干净"，⑥）---
+        let ws_body = match prod_scan::fn_body(ws_view, "async fn handle_ws(") {
+            Some(b) => b,
+            None => {
+                gaps.push(
+                    "ws_handler 取不到 `handle_ws` 的函数体 ⇒ 它被改名或整段删除，\
+                     定向队列的有界性没人钉住了；不得据此判任何结论（⑥：扫不到 ≠ 干净）"
+                        .to_string(),
+                );
+                return gaps;
+            }
+        };
+        let ws_squeezed = ws_body.replace(' ', "");
+        if !ws_squeezed.contains("mpsc::channel::<WsMessage>(") {
+            gaps.push(
+                "ws_handler 的 `handle_ws` 里没有 `mpsc::channel::<WsMessage>(..)` ⇒ \
+                 定向通道又回到了无界形状（慢客户端的排队深度只由内存决定）"
+                    .to_string(),
+            );
+        }
+        if !ws_squeezed.contains("USER_QUEUE_CAPACITY") {
+            gaps.push(
+                "ws_handler 建通道时没取 `USER_QUEUE_CAPACITY` ⇒ 容量与承诺各说各话\
+                 （`/metrics` 的 `stepby_ws_queue_capacity` 渲染的是常量，不是这里实际用的数）"
+                    .to_string(),
+            );
+        }
+        if ws_squeezed.contains("unbounded_channel") {
+            gaps.push(
+                "ws_handler 的 `handle_ws` 里又出现了 unbounded 通道 ⇒ 队列满在结构上不可能发生，\
+                 `dropped_full` 这一档计数永远是 0，而它正是本批立观测的理由"
+                    .to_string(),
+            );
+        }
+        //   定向臂：按行首判定"是不是把结局折成了模式"（与广播臂的 `Ok(` 检查同形）。
+        let recv_needle = concat!("user_", "rx.recv()");
+        if ws_body.contains(recv_needle) {
+            for (idx, _) in ws_body.match_indices(recv_needle) {
+                let line_start = ws_body[..idx].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                let head = &ws_body[line_start..idx];
+                if head.contains("Some(") {
+                    gaps.push(
+                        "ws_handler 的定向接收臂把模式写成 `Some(..) = user_rx.recv()` ⇒ \
+                         发送端全部释放时 select! 会**静默禁用整条分支**（连接看起来在线，\
+                         forceLogout / taskProgress 从此永久不再到达）。改成绑定完整 `Option` \
+                         并在 `None` 时终止（与广播臂的 `close ⇒ break` 同一裁决）"
+                            .to_string(),
+                    );
+                }
+            }
+        } else {
+            gaps.push(
+                "ws_handler 的生产码视图里找不到定向接收臂 ⇒ 采集面坏了（改名/搬文件/整段删除\
+                 都会到这里），不得据此判任何结论（⑥）"
+                    .to_string(),
+            );
+        }
+
+        // --- ③：两个发送点经唯一通道，且作用域与函数体一一对应 ---
+        for (signature, scope) in [
+            ("pub fn broadcast_to_user(", "Scope::User"),
+            ("pub fn broadcast_to_tenant(", "Scope::Tenant"),
+        ] {
+            let body = match prod_scan::fn_body(state_view, signature) {
+                Some(b) => b,
+                None => {
+                    gaps.push(format!(
+                        "state 取不到 `{signature}` 的函数体 ⇒ 定向/租户广播的发送点之一\
+                         被改名或整段删除，唯一通道没人钉住了（⑥：扫不到 ≠ 干净）"
+                    ));
+                    continue;
+                }
+            };
+            let squeezed = body.replace(' ', "");
+            let want = format!("deliver(ws_queue::{scope},");
+            if !squeezed.contains(&want) {
+                gaps.push(format!(
+                    "state 的 `{signature}` 没有经 `ws_queue::deliver(ws_queue::{scope}, ..)` ⇒ \
+                     要么绕过了唯一通道（入队/计数/首告三件事少做了后两件），要么把作用域接到了\
+                     另一侧（`/metrics` 按 `scope=` 归因会指错故障面：公告风暴替慢客户端背锅）"
+                ));
+            }
+            for bare in [".tx.send(", ".tx.try_send("] {
+                if squeezed.contains(bare) {
+                    gaps.push(format!(
+                        "state 的 `{signature}` 里还有裸 `{bare}` ⇒ 这一处的结局没进计数面、\
+                         也不会触发首告（同一句纪律两份实现，纯函数的用例管不到真链路，㉘）"
+                    ));
+                }
+            }
+        }
+
+        //   快照必须量出来，不是编出来：`min_remaining_frames` 的唯一合法来源是 `capacity()`。
+        let snap = match prod_scan::fn_body(state_view, "pub fn ws_queue_snapshot(") {
+            Some(b) => b,
+            None => {
+                gaps.push(
+                    "state 取不到 `ws_queue_snapshot` 的函数体 ⇒ 「事实」那一栏的实现没了，\
+                     而 health 侧还在渲染它（要么编译不过要么渲染的是别的数）"
+                        .to_string(),
+                );
+                String::new()
+            }
+        };
+        if !snap.is_empty() && !snap.replace(' ', "").contains("capacity()") {
+            gaps.push(
+                "state 的 `ws_queue_snapshot` 没读 `capacity()` ⇒ 「最紧那条队列还剩几格」是编的\
+                 （回落成常量或 0 都是把取不到读成结论，与 `NaN > 容差` 恒 false 同族，⑧）"
+                    .to_string(),
+            );
+        }
+
+        // --- ④：观测必须接线（写了没接线 = 没写，⑮）---
+        for needle in ["ws_queue::render_prometheus(", "ws_queue_snapshot("] {
+            if !health_view.replace(' ', "").contains(needle) {
+                gaps.push(format!(
+                    "health.rs 的 `/metrics` 出口没有 `{needle}` 这一环 ⇒ WS 队列有闸、没观测，\
+                     运维收到的症状只是「通知有时候不来」（A.2：背压只有客户端能看见 = 被藏起来）"
+                ));
+            }
+        }
+
+        gaps
+    }
+
+    /// 真文件必须四处契约全闭合。
+    #[test]
+    fn directed_ws_queue_contracts_are_all_closed() {
+        let ws = prod_scan::prod_file("src/handler/ws_handler.rs", &Scan::default());
+        let state = prod_scan::prod_file("src/state.rs", &Scan::default());
+        let health = prod_scan::prod_file("src/handler/health.rs", &Scan::default());
+        prod_scan::require_volume(
+            &[ws.clone(), state.clone(), health.clone()],
+            3,
+            600,
+            "定向队列有界性与观测接线锁",
+        );
+        let gaps = ws_queue_gaps(&ws.text(), &state.text(), &health.text());
+        assert!(
+            gaps.is_empty(),
+            "定向队列的四处契约没有全部闭合（{} 条）：\n{}",
+            gaps.len(),
+            gaps.join("\n")
+        );
+    }
+
+    /// 合规夹具不得被报，四种缺陷形状必须各自被抓，采集面坏了必须响亮失败（⑥）。
+    #[test]
+    fn directed_ws_queue_lock_is_falsifiable() {
+        //   合规夹具：三视图各取本批生产码的压缩同形样本（跨行字符串一律 concat!，
+        //   理由同 b155 那条——反斜杠续行与 `\n` 混写过一次，形状锁的输入坏了红的是判据自己）。
+        let ws_ok = concat!(
+            "async fn handle_ws() {\n",
+            "    let (user_tx, mut user_rx) =\n",
+            "        mpsc::channel::<WsMessage>(crate::common::ws_queue::USER_QUEUE_CAPACITY);\n",
+            "    state.register_ws_user(user_id, tenant_id, user_tx.clone());\n",
+            "    loop {\n",
+            "        tokio::select! {\n",
+            "            opt = user_rx.recv() => {\n",
+            "                let Some(msg) = opt else { break; };\n",
+            "                send(msg).await;\n",
+            "            }\n",
+            "            _ = heartbeat.tick() => {}\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        );
+        //   用户侧发送块**抽成常量**给夹具与变异模式共用：夹具与"改掉它"的字符串必须逐字节
+        //   同源。第一版在模式串里写了 `\` 续行，它吃掉换行后的缩进而 fixture 带着 12 个空格
+        //   ⇒ `replace` 静默无效、那条用例空跑（下面的 assert_ne 就是为这一刻准备的，⑥）。
+        const USER_SEND_BLOCK: &str = concat!(
+            "            if ws_queue::deliver(ws_queue::Scope::User, &conn.tx, msg.clone())\n",
+            "                != ws_queue::QueueOutcome::Delivered\n",
+            "            { debug!(); }\n",
+        );
+        let state_ok = [
+            "impl AppState {\n",
+            "    pub fn broadcast_to_user(&self, user_id: i64, msg_type: &str, data: Value) {\n",
+            "        for conn in conns {\n",
+            USER_SEND_BLOCK,
+            "        }\n",
+            "    }\n",
+            "    pub fn broadcast_to_tenant(&self, tenant_id: i64, msg_type: &str, data: Value) -> usize {\n",
+            "        for conn in conns {\n",
+            "            if ws_queue::deliver(ws_queue::Scope::Tenant, &conn.tx, msg.clone())\n",
+            "                == ws_queue::QueueOutcome::Delivered\n",
+            "            { delivered += 1; }\n",
+            "        }\n",
+            "        delivered\n",
+            "    }\n",
+            "    pub fn ws_queue_snapshot(&self) -> QueueSnapshot {\n",
+            "        let remaining = conn.tx.capacity();\n",
+            "        QueueSnapshot { live_connections: n, min_remaining_frames: Some(remaining) }\n",
+            "    }\n",
+            "}\n",
+        ]
+        .concat();
+        let health_ok = concat!(
+            "pub async fn metrics(state: &AppState) -> String {\n",
+            "    s.push_str(&crate::common::ws_queue::render_prometheus(\n",
+            "        state.ws_queue_snapshot(),\n",
+            "    ));\n",
+            "    s\n",
+            "}\n",
+        );
+        assert!(
+            ws_queue_gaps(ws_ok, &state_ok, health_ok).is_empty(),
+            "合规形状不得被报（否则每轮必红、结局是被放宽，⑯(c)）"
+        );
+
+        //   ① 缺陷：又回到无界通道。这一个形状**同时**违反三条独立谓词——没有有界构造、
+        //   没取容量常量、出现了 unbounded——三条都必须各自点名（少报任何一条，就是
+        //   "摘掉一支也照常红同样条数"，那三支互相顶了班）。条数由实测给，不是推断：
+        //   第一版把它写成 2，红出来的正是我自己数的这一支。
+        let unbounded = ws_ok.replace(
+            "mpsc::channel::<WsMessage>(crate::common::ws_queue::USER_QUEUE_CAPACITY);",
+            "mpsc::unbounded_channel::<WsMessage>();",
+        );
+        let g1 = ws_queue_gaps(&unbounded, &state_ok, health_ok);
+        assert_eq!(g1.len(), 3, "无界形状必须同时报三条，实测 {g1:?}");
+        for (clause, reason) in [
+            ("又回到了无界形状", "有界构造整条消失"),
+            ("容量与承诺各说各话", "容量常量没被消费"),
+            ("队列满在结构上不可能发生", "出现了 unbounded 通道"),
+        ] {
+            assert!(
+                g1.iter().any(|g| g.contains(clause)),
+                "{reason} 必须有自己那条文案，实测 {g1:?}"
+            );
+        }
+
+        //   ② 缺陷：定向臂把结局折成模式（b155 那条纪律在 mpsc 上的断面）
+        let folded = ws_ok.replace(
+            "opt = user_rx.recv() => {\n                let Some(msg) = opt else { break; };\n",
+            "Some(msg) = user_rx.recv() => {\n",
+        );
+        let g2 = ws_queue_gaps(&folded, &state_ok, health_ok);
+        assert_eq!(g2.len(), 1, "折成模式的定向臂必须被点名，实测 {g2:?}");
+        assert!(
+            g2[0].contains("静默禁用"),
+            "文案必须说出坏在哪个机制上，实测 {}",
+            g2[0]
+        );
+
+        //   ②b 缺陷：定向臂整段消失 ⇒ 报的是「采集面坏了」，不是「干净」
+        let no_arm = folded.replace("Some(msg) = user_rx.recv() => {", "other_rx.poll() => {");
+        let g2b = ws_queue_gaps(&no_arm, &state_ok, health_ok);
+        assert_eq!(g2b.len(), 1, "找不到定向臂必须报输入坏了，实测 {g2b:?}");
+        assert!(
+            g2b[0].contains("采集面坏了"),
+            "文案必须说清坏的是输入而不是结论，实测 {}",
+            g2b[0]
+        );
+
+        //   ③ 缺陷：一处发送点绕过唯一通道、走裸 send
+        let bypassed =
+            state_ok.replace(USER_SEND_BLOCK, "            conn.tx.send(msg.clone());\n");
+        assert_ne!(
+            bypassed, state_ok,
+            "夹具必须真的改掉那一句（否则这条用例空跑恒绿，⑥）"
+        );
+        let g3 = ws_queue_gaps(ws_ok, &bypassed, health_ok);
+        assert_eq!(g3.len(), 2, "绕过通道 + 裸 send 各报一条，实测 {g3:?}");
+
+        //   ③b 缺陷：作用域接反（两个函数都投 Scope::User）⇒ 计数分桶错
+        let swapped = state_ok.replace(
+            "ws_queue::deliver(ws_queue::Scope::Tenant,",
+            "ws_queue::deliver(ws_queue::Scope::User,",
+        );
+        let g3b = ws_queue_gaps(ws_ok, &swapped, health_ok);
+        assert_eq!(g3b.len(), 1, "租户侧接错作用域必须被点名，实测 {g3b:?}");
+        assert!(
+            g3b[0].contains("Scope::Tenant"),
+            "文案必须写出缺的是哪个作用域，实测 {}",
+            g3b[0]
+        );
+
+        //   ③c 缺陷：快照不读实测容量 ⇒ 「还剩几格」是编的
+        let invented = state_ok.replace("let remaining = conn.tx.capacity();", "");
+        let g3c = ws_queue_gaps(ws_ok, &invented, health_ok);
+        assert_eq!(g3c.len(), 1, "快照取不到事实必须被点名，实测 {g3c:?}");
+
+        //   ④ 缺陷：指标没接线 / 快照没被取（两个方向：摘渲染、摘快照）
+        let no_render = health_ok.replace("render_prometheus(", "rendered_elsewhere(");
+        let g4 = ws_queue_gaps(ws_ok, &state_ok, &no_render);
+        assert_eq!(g4.len(), 1, "渲染被摘掉必须被点名，实测 {g4:?}");
+        assert!(
+            g4[0].contains("有闸、没观测"),
+            "文案必须说出用户可见结局，实测 {}",
+            g4[0]
+        );
+        let no_snapshot = health_ok.replace("state.ws_queue_snapshot(),", "");
+        let g4b = ws_queue_gaps(ws_ok, &state_ok, &no_snapshot);
+        assert_eq!(g4b.len(), 1, "快照取数被摘掉必须被点名，实测 {g4b:?}");
+
+        println!(
+            "定向队列形状锁：真文件三视图 + 合规夹具 + ① 无界 + ② 折成模式 + ②b 臂被删 + \
+             ③ 绕过通道 + ③b 作用域接反 + ③c 快照编数 + ④ 渲染/快照未接线 ⇒ 八个方向各判一次"
+        );
+    }
+
+    /// 枚举扩员反查（㉜(a)）：`Scope::ALL` 的每个变体都必须有**生产消费点**。
+    ///
+    /// 立项形状：给 `Scope` 加一族（例如 `Global`）却忘了接发送点 ⇒ `/metrics` 会渲染
+    /// 出一行恒 0 的 `scope="global"`，看起来"有观测"，实际那条面上永远不会发生任何事。
+    ///
+    /// needle **必须带模块路径**（`ws_queue::Scope::Tenant`），裸 `Scope::Tenant` 会被
+    /// 本仓另外三枚同后缀枚举洗绿：`DomainScope::Tenant(..)`
+    /// （`service/sys_tenant_domain_service.rs`）、`NavScope::TenantViewOnly(..)`
+    /// （`service/sys_tenant_nav_service.rs`）、`TaskScope::TenantNeutral`
+    /// （`scheduler/registry.rs`）——三处**都在生产码采集面里**，于是"把 `state.rs` 那条
+    /// WS 接线整行删掉"这一枚盘上变异照常绿（㉔：反查的输入不得由与被审对象无关的文本
+    /// 供给）。真接线的两处发送点写的正是带路径的形态，所以带路径只可能由真消费点满足。
+    #[test]
+    fn every_ws_scope_is_wired_in_production_code() {
+        let scan = Scan {
+            exclude: &["src/common/ws_queue.rs"],
+            ..Scan::default()
+        };
+        let files = prod_scan::prod_files(&scan);
+        prod_scan::require_volume(&files, 300, 40_000, "WS 作用域接线反查面");
+        let texts: Vec<String> = files.iter().map(|f| f.text()).collect();
+        for scope in ws_queue::Scope::ALL {
+            let needle = format!("ws_queue::Scope::{scope:?}");
+            assert!(
+                texts.iter().any(|t| t.contains(&needle)),
+                "作用域 {needle} 在采集面里却没有任何生产码用它 ⇒ 通道写了没接线，\
+                 /metrics 会出一条恒 0 的档"
+            );
+        }
+        //   区分度自证（"带路径"这一维承重与否由实测给，不由推断给）：只含同后缀枚举的
+        //   文本必须满足裸 needle 而**不**满足带路径 needle——否则本条的修法只是装饰。
+        let wash = "DomainScope::Tenant(tid) | TaskScope::TenantNeutral";
+        assert!(
+            wash.contains("Scope::Tenant"),
+            "洗绿夹具坏了（形状与那三枚枚举不同）⇒ 下面两条对账没有意义（⑥）"
+        );
+        assert!(
+            !wash.contains("ws_queue::Scope::Tenant"),
+            "带路径 needle 竟然也被同后缀枚举满足 ⇒ 路径没有承重，needle 写法要重想"
+        );
+        //   真实面上两者必须**不等**：裸的命中一批同名枚举，带路径的只命中真接线。
+        //   两者同数 ⇒ 面上的同名枚举已经消失，这条前提不再成立（按实测决定留还是撤，
+        //   不得让一条没有区分度的 needle 假装还在管事，⑯(c)）。
+        let bare_hits = texts.iter().filter(|t| t.contains("Scope::Tenant")).count();
+        let wired_hits = texts
+            .iter()
+            .filter(|t| t.contains("ws_queue::Scope::Tenant"))
+            .count();
+        assert!(
+            wired_hits >= 1,
+            "带路径 needle 一个文件都没命中 ⇒ WS 的租户发送点被删或改名"
+        );
+        assert!(
+            bare_hits > wired_hits,
+            "裸 needle 命中 {bare_hits} 个文件、带路径命中 {wired_hits} 个 ⇒ 两者之间已无同名\
+             后缀枚举，本条的区分度前提不成立：要么改判据形状，要么把它撤掉，不得留着"
+        );
+        // 活性正控：一个"只存在于枚举、不存在于消费者"的名字必须真的取不到
+        // （否则上面那个 any() 可能是在拿空集合骗自己）。
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("ws_queue::Scope::B156ScopeThatDoesNotExist")),
+            "反控文本竟然在面里出现 ⇒ 采集面含了不该含的文件"
+        );
     }
 }

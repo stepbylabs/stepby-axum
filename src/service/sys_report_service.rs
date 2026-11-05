@@ -6,9 +6,15 @@
 //! - 报表快照生成（复用现有 dashboard/登录统计聚合逻辑，不自建聚合引擎）
 //! - 定时订阅推送（按 cron 到期的订阅生成快照并经邮件 / 站内信投递）
 //!
-//! 快照来源（复用既有服务，避免重复造轮子）：
+//! 快照来源（**复用既有服务与既有口径**，不自建聚合）：
 //! - login_stats：复用 SysLogininforService::daily_stats + count_today_failed_ips
-//! - user_stats：复用 dashboard 用户统计聚合逻辑（sys_user 表直接聚合）
+//! - user_stats：复用 `dashboard_service` 的用户维度聚合原语（`count_users_total` /
+//!   `count_active_users` / `count_disabled_users` / `count_users_created_since` /
+//!   `list_create_times_since` / `bucket_create_trend`）。
+//!   ⚠ 本句在 b156 之前是**假的**：这里曾自建一份 `sys_user` 过滤（私有 `count_of`），
+//!   且"本周新增"多带一个 `status='0'`，与工作台/用户统计页的 `newUsersThisWeek`
+//!   同名不同值（㉘）。并轨由本批落到位，`snapshot_user_reads_the_shared_user_aggregates`
+//!   把"这个键只有一个口径"钉成判据。
 //! - msg_stats：复用 sys_msg_send_log 表投递统计聚合
 //! - custom：透传报表配置 JSON
 //!
@@ -20,8 +26,8 @@ use chrono::NaiveDateTime;
 use futures::future::FutureExt;
 use garde::Validate;
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set, TransactionTrait,
+    ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, Set,
+    TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,9 +45,9 @@ use crate::entity::sys_report::{
 use crate::entity::sys_report_sub::{
     ActiveModel as SysReportSubActiveModel, Column as SubColumn, Model as SysReportSubModel,
 };
-use crate::entity::sys_user::{Column as UserColumn, Entity as SysUser};
 use crate::repository::sys_report::SysReportRepository;
 use crate::repository::sys_report_sub::SysReportSubRepository;
+use crate::service::dashboard_service;
 use crate::service::{MailerService, SysLogininforService};
 use crate::utils::parse_id_list;
 
@@ -49,10 +55,8 @@ use crate::utils::parse_id_list;
 pub const REPORT_TYPES: &[&str] = &["login_stats", "user_stats", "msg_stats", "custom"];
 /// 状态启用值（status='0' = 启用）
 const STATUS_ENABLED: &str = "0";
-/// 默认快照统计天数（login_stats / user_stats 未在 config 指定时使用）
+/// 默认快照统计天数（login_stats 未在 config 指定时使用）
 const DEFAULT_STAT_DAYS: i64 = 7;
-/// 用户趋势统计天数（user_stats 创建趋势，对齐 dashboard）
-const USER_TREND_DAYS: i64 = 30;
 
 // ==================== DTO ====================
 
@@ -998,55 +1002,36 @@ impl SysReportService {
     }
 
     /// 用户统计快照：总量/启用/停用/近 7 天新增 + 近 30 天创建趋势
+    ///
+    /// 五个数一律走 `dashboard_service` 的那一组聚合原语（单一口径）。此前这里自建
+    /// 一份 `sys_user` 过滤（私有 `count_of`），并给"本周新增"额外加了 `status='0'`，
+    /// 而产出的键名与工作台/用户统计页的 `newUsersThisWeek` **完全相同** ⇒ 同一个名字
+    /// 两个数（㉘），且模块文档写着"复用 dashboard 聚合逻辑"而并不复用（注释与事实相反）。
+    ///
+    /// 与看板的**唯一**差别是结局：快照走 `?` 上抛——快照要落库并对外投递，
+    /// 半张报表比一次失败更坏；看板走逐点 `Option`（一格取不到不牵连其余）。
     async fn snapshot_user(&self, tenant_id: i64) -> Result<Value, ServiceError> {
-        use chrono::{Duration, NaiveTime};
         let db = self.report_repo.base().db();
-        let now = crate::common::datetime::today_utc();
-        let week_ago = now - Duration::days(7);
-        let month_ago = now - Duration::days(USER_TREND_DAYS - 1);
-        let week_begin = week_ago.and_time(NaiveTime::MIN);
-        let month_begin = month_ago.and_time(NaiveTime::MIN);
-
         // 按报表所属租户统计用户维度（出租户不过滤）
         let tenant = crate::common::tenant::tenant_scope(tenant_id);
-        let total = count_of(db, None, tenant).await?;
-        let active = count_of(db, Some(("0", None)), tenant).await?;
-        let disabled = count_of(db, Some(("1", None)), tenant).await?;
-        let new_this_week = count_of(db, Some(("0", Some(week_begin))), tenant).await?;
 
-        let mut query = SysUser::find()
-            .filter(UserColumn::DelFlag.ne("2"))
-            .filter(UserColumn::CreateTime.gte(month_begin));
-        if let Some(tid) = tenant {
-            query = query.filter(UserColumn::TenantId.eq(tid));
-        }
-        // §一.16 列投影：这条链只要"每一天新增几个"，`password` 摘要出现在这里没有任何
-        // 功能理由。NULL 分支显式下推 SQL（原实现是 `if let Some(ct)` 的内存过滤 ⇒ 语义等价）。
-        let recent_create_times: Vec<NaiveDateTime> = query
-            .filter(UserColumn::CreateTime.is_not_null())
-            .select_only()
-            .column(UserColumn::CreateTime)
-            .order_by_asc(UserColumn::CreateTime)
-            .into_tuple::<NaiveDateTime>()
-            .all(db)
-            .await?;
-
-        let mut trend_map: std::collections::HashMap<String, i64> =
-            std::collections::HashMap::new();
-        for ct in &recent_create_times {
-            *trend_map
-                .entry(ct.format("%Y-%m-%d").to_string())
-                .or_insert(0) += 1;
-        }
-        let mut trend = Vec::new();
-        for i in 0..USER_TREND_DAYS {
-            let date = month_ago + Duration::days(i);
-            let date_str = date.format("%Y-%m-%d").to_string();
-            trend.push(serde_json::json!({
-                "date": date_str,
-                "count": trend_map.get(&date_str).copied().unwrap_or(0),
-            }));
-        }
+        let trend_begin = dashboard_service::trend_begin();
+        let total = dashboard_service::count_users_total(db, tenant).await?;
+        let active = dashboard_service::count_active_users(db, tenant).await?;
+        let disabled = dashboard_service::count_disabled_users(db, tenant).await?;
+        let new_this_week = dashboard_service::count_users_created_since(
+            db,
+            tenant,
+            dashboard_service::week_begin(),
+        )
+        .await?;
+        let create_times =
+            dashboard_service::list_create_times_since(db, tenant, trend_begin).await?;
+        let trend = dashboard_service::bucket_create_trend(
+            &create_times,
+            trend_begin,
+            dashboard_service::USER_TREND_DAYS,
+        );
 
         Ok(serde_json::json!({
             "totalUsers": total,
@@ -1300,27 +1285,6 @@ impl SysReportService {
             site_msgs,
         })
     }
-}
-
-/// 用户数统计辅助（可选 status 过滤 + 可选 create_time 下限）
-async fn count_of(
-    db: &DatabaseConnection,
-    filter: Option<(&str, Option<NaiveDateTime>)>,
-    tenant: Option<i64>,
-) -> Result<i64, ServiceError> {
-    let mut q = SysUser::find();
-    q = q.filter(UserColumn::DelFlag.ne("2"));
-    if let Some(tid) = tenant {
-        q = q.filter(UserColumn::TenantId.eq(tid));
-    }
-    if let Some((status, gt)) = filter {
-        q = q.filter(UserColumn::Status.eq(status));
-        if let Some(begin) = gt {
-            q = q.filter(UserColumn::CreateTime.gte(begin));
-        }
-    }
-    let count = q.count(db).await?;
-    Ok(i64::try_from(count).unwrap_or(i64::MAX))
 }
 
 // ==================== 单元测试 ====================
@@ -1644,7 +1608,6 @@ mod tests {
             "snapshot_login",
             "snapshot_user",
             "snapshot_msg",
-            "count_of",
         ] {
             let hits = fold_hits(&function_body(name));
             assert!(
@@ -1737,6 +1700,103 @@ mod tests {
         assert!(
             fold_hits(compliant).is_empty(),
             "合规形状（含派生默认值与整数溢出兜底）不得被误报"
+        );
+    }
+
+    /// "本报自己再算一遍用户聚合"的字面形态。
+    ///
+    /// 两把锁**共用这一份清单**（㉘：同一句纪律写两遍就有两个严格度——正向锁与
+    /// 活性夹具各持一份清单，改一边就漂，夹具里那份"抓不到的形状"会变成装饰）。
+    fn own_user_aggregate_forms() -> &'static [&'static str] {
+        &[
+            "count_of(",
+            "SysUser::find()",
+            "UserColumn::Status.eq(",
+            "Duration::days(7)",
+            "const USER_TREND_DAYS",
+        ]
+    }
+
+    /// 用户维度快照必须**读的是** `dashboard_service` 的那一组共用原语。
+    ///
+    /// 方向与 `dashboard_service` 侧那两把互补：那边数"实现只有一份"，这边数
+    /// "报表确实接上了"。只钉一侧的锁，另一侧被人改回自建聚合时没有任何东西会变红
+    /// （⑮：接了没人钉 = 没接）。
+    ///
+    /// 刀口取 `snapshot_user` 的函数体而不是整份文件（㉔：正向 needle 的作用域
+    /// 比被测那一支大，等于没测那一支——本文件的测试码里就写着这些字面量）。
+    #[test]
+    fn snapshot_user_reads_the_shared_user_aggregates() {
+        let body = function_body("snapshot_user");
+        for needle in [
+            "dashboard_service::count_users_total(",
+            "dashboard_service::count_active_users(",
+            "dashboard_service::count_disabled_users(",
+            "dashboard_service::count_users_created_since(",
+            "dashboard_service::list_create_times_since(",
+            "dashboard_service::bucket_create_trend(",
+            "dashboard_service::week_begin()",
+            "dashboard_service::trend_begin()",
+            "dashboard_service::USER_TREND_DAYS",
+        ] {
+            assert!(
+                body.contains(needle),
+                "用户快照少了一路共用读点 ⇒ 该维度又变成第二份口径：{needle}"
+            );
+        }
+        for own in own_user_aggregate_forms() {
+            assert!(
+                !body.contains(own),
+                "用户快照里不得出现第二份自建用户聚合的形态：{own}"
+            );
+        }
+        assert_eq!(
+            body.matches("newUsersThisWeek").count(),
+            1,
+            "「本周新增」在快照产物里只能出现一次（同名两键 = 两个数，消费方按哪一个都不对）"
+        );
+    }
+
+    /// 上面那把锁的活性：把缺陷形状喂给**同一份清单**，五个形态必须逐一在场，
+    /// 否则"body 里没有那些词"只是文本巧合而不是判据（⑥：反脆弱必须配正控）。
+    #[test]
+    fn snapshot_user_shared_aggregate_lock_is_falsifiable() {
+        let head_shape = r#"{
+            const USER_TREND_DAYS: i64 = 30;
+            let db = self.report_repo.base().db();
+            let tenant = crate::common::tenant::tenant_scope(tenant_id);
+            let total = count_of(db, None, tenant).await?;
+            let new_this_week = count_of(
+                db,
+                Some((STATUS_ENABLED, Some(now_naive() - Duration::days(7)))),
+                tenant,
+            )
+            .await?;
+            let times = SysUser::find()
+                .filter(UserColumn::Status.eq(STATUS_ENABLED))
+                .all(db)
+                .await?;
+            let trend = (0..USER_TREND_DAYS).map(|offset| build(offset)).collect::<Vec<_>>();
+            Ok(serde_json::json!({ "newUsersThisWeek": new_this_week, "createTrend": trend }))
+        }"#;
+        for own in own_user_aggregate_forms() {
+            assert!(
+                head_shape.contains(own),
+                "缺陷形状必须含这一形态，否则反向断言是空的：{own}"
+            );
+        }
+        // 同一把尺的两个方向：缺陷形状命中清单、真实实现一个都不命中
+        let body = function_body("snapshot_user");
+        assert!(
+            own_user_aggregate_forms()
+                .iter()
+                .all(|own| !body.contains(*own)),
+            "真实实现必须落在这一把尺的合规支（否则上面那条正控与它判的不是同一件事）"
+        );
+        assert_eq!(
+            head_shape.matches("newUsersThisWeek").count(),
+            1,
+            "夹具里的同名键只能有一次：两次的形状属于另一族缺陷，不该由本锁宣称覆盖"
         );
     }
 }

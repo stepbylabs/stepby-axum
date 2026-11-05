@@ -33,10 +33,12 @@ use crate::common::double_opt;
 use crate::common::error::ServiceError;
 use crate::common::features::FeatureSet;
 use crate::common::session_owner::{LegacyOwnerLookup, OwnerVerdict};
+// 绑定/会话解码结局的判定通道（"解不开"不得折成"不是本租户的"；计数 + 首告 + `/metrics`）
 use crate::common::tenant::{
     TENANT_STATE_ACTIVE, TENANT_STATE_DISABLED, TENANT_STATE_GRACE, TENANT_STATUS_DISABLED,
     TENANT_STATUS_NORMAL, project_runtime_state, tenant_expire_key, tenant_state_key,
 };
+use crate::common::token_binding::{self, Site, Verdict};
 use crate::entity::sys_dept::{self, Column as DeptColumn, Entity as SysDept};
 use crate::entity::sys_menu::{Column as MenuColumn, Entity as SysMenu};
 use crate::entity::sys_pat::{Column as PatColumn, Entity as SysPat};
@@ -2333,6 +2335,12 @@ impl SysTenantService {
     /// 若不清理，可在 token_refresh 处续期身份（RT 绑定为权威结构 `RefreshBinding`）。
     /// P0-1-b（F-7）：即时吊销该租户全部 PAT（`sys_pat.status` '0'→'1'）。
     /// 以上两步为 best-effort：Redis/DB 异常一律 warn，不 panic、不阻断其它吊销。
+    ///
+    /// b156：两条扫描（`online:*` / `sso:rt:*`）的**绑定解码结局**一律走
+    /// [`crate::common::token_binding`]——"键不在了 / 不是本租户 / 是本租户 /
+    /// 解不开 / 读失败"五档各有一个数，其中"解不开"必须显形：改造前它和"不是本租户"
+    /// 共用一个静默的 `continue`，运维侧的症状是"这个租户本来就没人在线"，而事实是
+    /// 有一批归属不明的存量凭证根本没被处置。判不了时**不删也不报错**的理由与该模块文档。
     pub async fn revoke_tenant_sessions(&self, tenant_id: i64) -> u64 {
         if tenant_id == 0 {
             return 0;
@@ -2344,6 +2352,7 @@ impl SysTenantService {
         let keys = match self.store.scan("online:*", None).await {
             Ok(k) => k,
             Err(e) => {
+                token_binding::record_batch_read_failure(Site::TenantKickOnline);
                 tracing::warn!(tenant_id, error = %e, "租户踢线：SCAN online:* 失败");
                 Vec::new()
             }
@@ -2354,25 +2363,44 @@ impl SysTenantService {
             match self.store.get_many(&keys).await {
                 Ok(v) => v,
                 Err(e) => {
+                    token_binding::record_batch_read_failure(Site::TenantKickOnline);
                     tracing::warn!(tenant_id, error = %e, "租户踢线：MGET online 失败");
                     Vec::new()
                 }
             }
         };
         // 解析会话；旧会话（无 tenant_id）先收集 user_id 以便批量回查
+        //
+        // b156：改造前这一段是 `let Some(json) = value else { continue }` +
+        // `let Ok(session) = serde_json::from_str(..) else { continue }` —— 两条"读不到/
+        // 解不开"和"这一项本来就不存在"共用同一个静默 `continue`，于是**坏掉的在线会话既不
+        // 计数也不留痕**：运维看到的表现是"这个租户本来就没人在线"（AGENTS 69(a) 的同一族，
+        // 在踢线面上的断面）。现在解码层的三支结局各有一个数，批次层的读失败另记一档
+        // （`common::token_binding`）—— 两支的严重度相反：前者是"这一条判不了归属"，
+        // 后者是"这一段无从枚举"，合成一个数就说不清该查键的编码还是查存储。
         let mut sessions = Vec::new();
         let mut legacy_user_ids = Vec::new();
+        let mut online_unreadable = 0usize;
         for (key, value) in keys.iter().zip(values.iter()) {
-            let Some(json) = value else { continue };
-            let Ok(session) = serde_json::from_str::<crate::utils::crypto::OnlineSession>(json)
-            else {
-                continue;
-            };
-            let token_hash = key.strip_prefix("online:").unwrap_or(key).to_string();
-            if session.tenant_id == 0 && tenant_id != 0 {
-                legacy_user_ids.push(session.user_id);
+            match token_binding::decode_binding::<crate::utils::crypto::OnlineSession>(
+                value.clone(),
+            ) {
+                // SCAN 与 MGET 之间键自己过期：无事可做，**不是**漏踢（记一笔就够）
+                token_binding::BindingRead::Absent => {
+                    token_binding::record(Site::TenantKickOnline, Verdict::Absent);
+                }
+                token_binding::BindingRead::Unreadable => {
+                    token_binding::record(Site::TenantKickOnline, Verdict::Unreadable);
+                    online_unreadable += 1;
+                }
+                token_binding::BindingRead::Binding(session) => {
+                    let token_hash = key.strip_prefix("online:").unwrap_or(key).to_string();
+                    if session.tenant_id == 0 && tenant_id != 0 {
+                        legacy_user_ids.push(session.user_id);
+                    }
+                    sessions.push((token_hash, session));
+                }
             }
-            sessions.push((token_hash, session));
         }
         // ② SSO 刷新令牌（sso:rt:*）：以权威结构 RefreshBinding 解析
         //   - tid == tenant_id → 直接命中；
@@ -2387,6 +2415,7 @@ impl SysTenantService {
         let rt_keys = match self.store.scan("sso:rt:*", None).await {
             Ok(k) => k,
             Err(e) => {
+                token_binding::record_batch_read_failure(Site::TenantKickRt);
                 tracing::warn!(tenant_id, error = %e, "租户踢线：SCAN sso:rt:* 失败");
                 Vec::new()
             }
@@ -2397,22 +2426,31 @@ impl SysTenantService {
             match self.store.get_many(&rt_keys).await {
                 Ok(v) => v,
                 Err(e) => {
+                    token_binding::record_batch_read_failure(Site::TenantKickRt);
                     tracing::warn!(tenant_id, error = %e, "租户踢线：MGET sso:rt 失败");
                     Vec::new()
                 }
             }
         };
         let mut rt_entries = Vec::new();
+        let mut rt_unreadable = 0usize;
         for (key, value) in rt_keys.iter().zip(rt_values.iter()) {
-            let Some(json) = value else { continue };
-            let Ok(binding) = serde_json::from_str::<RefreshBinding>(json) else {
-                continue;
-            };
-            let rt_hash = key.strip_prefix("sso:rt:").unwrap_or(key).to_string();
-            if binding.tid == 0 {
-                legacy_user_ids.push(binding.user_id);
+            match token_binding::decode_binding::<RefreshBinding>(value.clone()) {
+                token_binding::BindingRead::Absent => {
+                    token_binding::record(Site::TenantKickRt, Verdict::Absent);
+                }
+                token_binding::BindingRead::Unreadable => {
+                    token_binding::record(Site::TenantKickRt, Verdict::Unreadable);
+                    rt_unreadable += 1;
+                }
+                token_binding::BindingRead::Binding(binding) => {
+                    let rt_hash = key.strip_prefix("sso:rt:").unwrap_or(key).to_string();
+                    if binding.tid == 0 {
+                        legacy_user_ids.push(binding.user_id);
+                    }
+                    rt_entries.push((rt_hash, binding));
+                }
             }
-            rt_entries.push((rt_hash, binding));
         }
         // ③ 一次批量回查同时覆盖 online 与 RT 的 legacy user_id 集合
         //
@@ -2444,10 +2482,27 @@ impl SysTenantService {
         let mut unproven_rts = 0usize;
         let now_secs = chrono::Utc::now().timestamp();
         let mut revoked = 0u64;
+        // 失败条数 + 一个原因样张。改造前这里是**逐条** `warn!(token_hash = %token_hash, …)`：
+        // 令牌哈希不可逆，但它是**稳定的**会话标识（同一会话在任何一条日志里都是同一串），
+        // 一次存储抖动就会把整批会话标识写进日志面 —— C.9 明令不得打印的字段，也与本批
+        // `common::token_binding` 那句"永不报键名 / 令牌哈希"直接矛盾。
+        // 现在与 ④ 的 RT 批量 DEL 同一形状：一次动作只留一条**不含标识符**的 WARN，
+        // 数量与原因同源（"哪一条"对处置无增量：要么已被运行时键拦下，要么整批重试）。
+        let mut revoke_failed = 0usize;
+        let mut revoke_failure_sample: Option<String> = None;
         for (token_hash, session) in sessions {
             match kick_decision(&legacy_owner, session.tenant_id, session.user_id, tenant_id) {
-                Kick::Revoke => {}
-                Kick::NotMine => continue,
+                Kick::Revoke => token_binding::record(Site::TenantKickOnline, Verdict::Target),
+                // `NotMine` **必须 continue**：归属已证明不属于本租户的会话，一次吊销都是
+                // 对他租的不可逆动作（AGENTS 铁律「多租户」）。记一笔 NotTarget 只是观测，
+                // 观测不得替控制流做决定——少了 continue 时计数与日志看着全对，行为已越界。
+                Kick::NotMine => {
+                    token_binding::record(Site::TenantKickOnline, Verdict::NotTarget);
+                    continue;
+                }
+                // `Unproven` **刻意不记**：那是"归属回查"这一轴的缺口，已由 ⑥ 的
+                // `unproven_sessions` WARN 带原因留痕；在这里再记一笔会把同一个缺口数两遍
+                // （计数与日志必须同源，不能各自另立一份口径）。
                 Kick::Unproven => {
                     unproven_sessions += 1;
                     continue;
@@ -2463,9 +2518,28 @@ impl SysTenantService {
             match self.store.revoke_session(&token_hash, ttl as u64).await {
                 Ok(_) => revoked += 1,
                 Err(e) => {
-                    tracing::warn!(tenant_id, token_hash = %token_hash, error = %e, "租户踢线：Lua 执行失败")
+                    revoke_failed += 1;
+                    revoke_failure_sample.get_or_insert_with(|| e.to_string());
                 }
             }
+        }
+
+        if revoke_failed > 0 {
+            // `None` 一支结构上打不中（`revoke_failed` 与样张在同一个 `Err` 臂里成对写入），
+            // 但缺原因**不得**读成"没有原因"：给一个显式哨兵，而不是把空串当兜底——
+            // 空串与"存储返回了一条空错误"在日志面上逐字节同形（AGENTS 70(a)）。
+            let detail = match revoke_failure_sample.as_deref() {
+                Some(sample) => crate::common::redact::fold_abs_paths(sample),
+                None => String::from("（未取到原因样张）"),
+            };
+            tracing::warn!(
+                tenant_id,
+                revoke_failed,
+                revoked,
+                detail = %detail,
+                "租户踢线：这些在线会话吊销失败 ⇒ 本轮未拉黑（运行时键仍会拦后续请求；\
+                 请重试踢线或检查存储连通性）"
+            );
         }
 
         // ④（P0-1-a）吊销该租户全部 SSO refresh_token（无需维护索引键，扫描即自愈）
@@ -2475,8 +2549,12 @@ impl SysTenantService {
         let mut rt_hashes: Vec<String> = Vec::new();
         for (rt_hash, binding) in rt_entries {
             match kick_decision(&legacy_owner, binding.tid, binding.user_id, tenant_id) {
-                Kick::Revoke => rt_hashes.push(rt_hash),
-                Kick::NotMine => {}
+                Kick::Revoke => {
+                    token_binding::record(Site::TenantKickRt, Verdict::Target);
+                    rt_hashes.push(rt_hash);
+                }
+                Kick::NotMine => token_binding::record(Site::TenantKickRt, Verdict::NotTarget),
+                // 同 online 一支：`Unproven` 由 ⑥ 的 WARN 负责，不在此重复计数
                 Kick::Unproven => {
                     unproven_rts += 1;
                 }
@@ -2527,6 +2605,25 @@ impl SysTenantService {
                 detail = %crate::common::redact::fold_abs_paths(reason),
                 "租户踢线：这些存量会话/刷新令牌的租户归属无法证明 ⇒ 本轮未吊销\
                 （运行时键仍会拦后续请求；请重试踢线或检查数据库连通性）"
+            );
+        }
+        // ⑦ 解不开的绑定：与"归属回查失败"是**两个相反的动作方向**，所以各留各的话。
+        //
+        // ⑥ 那一支需要人去"重试踢线 / 查数据库"；这一支需要人去查**那条 JSON 为什么坏了**
+        // （多半是主密钥换过、或旧版本格式没跟上），把它折进同一句 WARN 就没人会去查后者。
+        // 处置一律取"不删"：解不开的会话/令牌归属不明，删它等于对**别的租户**做不可逆动作
+        // （AGENTS 78(a)）；而这些绑定本来就不可用（`common::token_binding` 的前提锁钉住），
+        // 所以代价只是"多活一个 TTL"，而"有几条判不了"必须由计数 + 首告到达能行动的人。
+        if online_unreadable > 0 {
+            token_binding::warn_once(
+                Site::TenantKickOnline,
+                &token_binding::unresolved_detail("在线会话", online_unreadable, None),
+            );
+        }
+        if rt_unreadable > 0 {
+            token_binding::warn_once(
+                Site::TenantKickRt,
+                &token_binding::unresolved_detail("刷新令牌", rt_unreadable, None),
             );
         }
         revoked
@@ -3359,6 +3456,18 @@ mod tests {
         );
     }
 
+    /// 取 `Kick::NotMine =>` 那一支的**臂文本**（到下一个 `Kick::` 或文件尾为止）。
+    ///
+    /// 只按臂取、不按整段区间取：区间里别处的 `continue`（`Unproven` 那一支就有）会把
+    /// "NotMine 没 continue"洗成放行——与 AGENTS ㉔「正向 needle 的作用域比被测那一支大，
+    /// 等于没测那一支」同一条。
+    fn kick_notmine_arm(text: &str) -> Option<&str> {
+        let at = text.find("Kick::NotMine =>")?;
+        let rest = &text[at + "Kick::NotMine =>".len()..];
+        let end = rest.find("Kick::").unwrap_or(rest.len());
+        Some(rest[..end].trim())
+    }
+
     /// 踢线的归属回查必须走**仓储单一事实源**，且**不得**过滤软删。
     ///
     /// 两件事都是"换个写法就静默失效"的形状，所以钉函数体而不是钉全文件：
@@ -3399,6 +3508,63 @@ mod tests {
         assert!(
             !body.contains("unwrap_or_default()"),
             "归属回查的失败不得再被折成空值（读不出来 ≠ 没有这件事）"
+        );
+
+        //   online 一支的 `Kick::NotMine` **必须 continue**：吊销他租的在线会话是不可逆动作，
+        //   而"记一笔观测"看着像处理过了。本批就丢过一次 `continue`（改 match 臂时保留了
+        //   record 却忘了换控制流），由 `tenant_kick_owner_lookup` 的计数断言当场抓住。
+        let online_at = body
+            .find("for (token_hash, session) in sessions")
+            .expect("形状锁的输入坏了：找不到 online 循环（改名/搬函数必须同步改这里）");
+        let rt_at = body
+            .find("for (rt_hash, binding) in rt_entries")
+            .expect("形状锁的输入坏了：找不到 refresh_token 循环");
+        assert!(
+            online_at < rt_at,
+            "online 必须排在 refresh_token 之前，否则下面取的是别人的区间"
+        );
+        let online_region = &body[online_at..rt_at];
+        let arm = kick_notmine_arm(online_region)
+            .expect("online 一支必须显式处理 `Kick::NotMine`（缺席即折回「什么都不做」）");
+        assert!(
+            arm.contains("continue"),
+            "online 的 `Kick::NotMine` 臂没有 continue ⇒ 他租会话会被一起吊销：{arm}"
+        );
+
+        //   反证（合成双向，⑥）：邻居臂带着 `continue` 时，缺自己那一支的 continue 必须判否
+        //   —— 这一条同时钉住 needle 的**作用域**（㉔），否则"取整段区间"的写法恒绿。
+        let synth_missing = concat!(
+            "for (token_hash, session) in sessions {\n",
+            "    match kick_decision(..) {\n",
+            "        Kick::Revoke => token_binding::record(Site::TenantKickOnline, Verdict::Target),\n",
+            "        Kick::NotMine => token_binding::record(Site::TenantKickOnline, Verdict::NotTarget),\n",
+            "        Kick::Unproven => { unproven_sessions += 1; continue; }\n",
+            "    }\n",
+            "    revoke_session(&token_hash, ttl).await;\n",
+            "}\n",
+        );
+        let synth_arm = kick_notmine_arm(synth_missing).expect("合成夹具必须取得到 NotMine 臂");
+        assert!(
+            !synth_arm.contains("continue"),
+            "合成夹具坏了：邻居臂的 continue 漏进了臂文本，判据的作用域不成立：{synth_arm}"
+        );
+        assert!(
+            synth_arm.contains("record("),
+            "反证夹具必须**带着**观测调用——否则测的是「臂整个没了」，不是「只少了控制流」"
+        );
+        let synth_ok = synth_missing.replace(
+            "Kick::NotMine => token_binding::record(Site::TenantKickOnline, Verdict::NotTarget),",
+            "Kick::NotMine => { token_binding::record(Site::TenantKickOnline, Verdict::NotTarget); continue; }",
+        );
+        assert_ne!(
+            synth_ok, synth_missing,
+            "合规夹具没换成功（续行/字面量写错），这条正控等于没跑"
+        );
+        assert!(
+            kick_notmine_arm(&synth_ok)
+                .expect("合规夹具取得到臂")
+                .contains("continue"),
+            "合规形状必须放行（否则本判据每轮必红、结局是被放宽，⑯(c)）"
         );
     }
 
