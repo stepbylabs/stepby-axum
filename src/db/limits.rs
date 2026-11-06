@@ -40,9 +40,23 @@ fn clamp_depth(raw: u32) -> u32 {
 /// 便于集成测试在不同配置下多次建池而不互相覆盖）。
 pub fn init(config: &DatabaseConfig) {
     let depth = clamp_depth(config.dept_cte_max_depth);
-    let _ = DEPT_CTE_MAX_DEPTH.set(depth);
+    // b157 项 4：这一行原先是 `let _ = DEPT_CTE_MAX_DEPTH.set(depth);` 然后把 `depth`
+    // 打进 info——**重复建池时那不是生效值**（第一次写才算数，第二次被静默丢弃），
+    // 于是日志说 8、实际下发 4，正是下面那条注释自己禁止的"显示 8、实际 4"。
+    // `get_or_init` 读出的一定是"这一刻真正生效的数"；两者不等时另外留一条 WARN。
+    // 与 `utils::crypto` 的密钥注入共用的是**判据**（`common::fold_scan` 的
+    // "写结局不得丢弃"腿），不是同一段实现——密钥的留痕不得带值，深度可以，
+    // 两者能说的话本就不同（C.9）。
+    let effective = *DEPT_CTE_MAX_DEPTH.get_or_init(|| depth);
+    if effective != depth {
+        tracing::warn!(
+            dept_cte_max_depth = effective,
+            attempted = depth,
+            "部门 CTE 深度快照已有生效值，本次配置被忽略（首写优先，多次建池以第一次为准）"
+        );
+    }
     tracing::info!(
-        dept_cte_max_depth = depth,
+        dept_cte_max_depth = effective,
         // 打**生效值**而不是配置原值：配成 `u64::MAX` 时显示原值会让人以为超时是 1.8e19 秒，
         // 而实际下发的是夹取后的 3600 秒（AGENTS C.7 禁止"管理端显示 8、实际 4"这类行为分裂）。
         statement_timeout_ms = config.statement_timeout_ms(),

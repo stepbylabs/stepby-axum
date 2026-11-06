@@ -64,6 +64,17 @@ pub enum Site {
     /// 发生"与"清理得干干净净"在观测面上逐字节同形——表只会一直长，症状是磁盘而非正确性，
     /// 谁都不会去查 `sys_shared_kv`。
     LocalKeyPurge,
+    /// 用户角色 + 权限合并缓存（`perm:{uid}`）的读。
+    ///
+    /// 两处读点（锁外首读与持锁 double-check）**共用本站点**：它们是同一份缓存的同一个
+    /// 问题，分成两站会让"这次故障影响面"在指标里被读成两件事。
+    PermCacheRead,
+    /// 参数配置单层缓存（`read_cache_layer`）的读
+    ConfigCacheRead,
+    /// 字典数据单层缓存（`read_dict_cache_layer`）的读
+    DictCacheRead,
+    /// 限流档位共享缓存的读（`local_cache → 共享存储 → DB` 的中间那层）
+    RateLimitCacheRead,
 }
 
 impl Site {
@@ -77,6 +88,10 @@ impl Site {
         Site::FlowRemindWindow,
         Site::FlowEscalateWindow,
         Site::LocalKeyPurge,
+        Site::PermCacheRead,
+        Site::ConfigCacheRead,
+        Site::DictCacheRead,
+        Site::RateLimitCacheRead,
     ];
 
     /// 进日志与指标的标签（**不含键名**，见模块文档的边界条目）。
@@ -90,6 +105,10 @@ impl Site {
             Site::FlowRemindWindow => "flow_remind_window",
             Site::FlowEscalateWindow => "flow_escalate_window",
             Site::LocalKeyPurge => "local_key_purge",
+            Site::PermCacheRead => "perm_cache_read",
+            Site::ConfigCacheRead => "config_cache_read",
+            Site::DictCacheRead => "dict_cache_read",
+            Site::RateLimitCacheRead => "rate_limit_cache_read",
         }
     }
 
@@ -103,7 +122,7 @@ impl Site {
     /// 由同一条理由，这一族**不写 `label()` 的逆映射**：反查的输入是标识符而不是标签，
     /// 所以"从源码文本取出标签后要能回到 `Site`"这件事在本仓没有消费点；此前那个
     /// `from_label` 只由它自己的测试供养（AGENTS ⑮ 的反面：写了没人接 = 没写）。
-    pub const VARIANTS: [&'static str; 8] = [
+    pub const VARIANTS: [&'static str; 12] = [
         "SsoLogoRead",
         "SsoLogoWrite",
         "SsoUserinfoRead",
@@ -112,6 +131,10 @@ impl Site {
         "FlowRemindWindow",
         "FlowEscalateWindow",
         "LocalKeyPurge",
+        "PermCacheRead",
+        "ConfigCacheRead",
+        "DictCacheRead",
+        "RateLimitCacheRead",
     ];
 
     /// 该站点在源码里的标识符（接线反查的 needle）。
@@ -226,7 +249,12 @@ impl WriteAck {
 }
 
 // 编译期把"数组长度 = 采集面长度"钉死：扩 `Site` 忘了改数组，构建即失败。
-const _: () = assert!(Site::ALL.len() == 8);
+//
+// 这里的 **8 → 12 是刻意写死的数字**，不是"忘了改成派生"：采负面一旦变化，作者必须在这里
+// 被顶一次（否则新增站点可以只改 `ALL` 而不改 `VARIANTS`，接线反查会把新站点报成"没接线"，
+// 而那听起来像"别人忘了接"而不是"我忘了登记"）。"记关系不记数字"这条纪律管的是**判据里
+// 抄来的数**（㉘/72(a)），不管编译期闸——闸的价值恰恰在于它不会因为事实变了就自动跟着变。
+const _: () = assert!(Site::ALL.len() == 12);
 const _: () = assert!(CacheRead::LABELS.len() == 3);
 const _: () = assert!(Window::ALL.len() == 3);
 const _: () = assert!(WriteAck::ALL.len() == 2);
@@ -793,6 +821,177 @@ mod tests {
                 .iter()
                 .any(|t| t.contains("Site::B149SiteThatDoesNotExist")),
             "反控文本竟然在面里出现 ⇒ 采集面含了不该含的文件"
+        );
+    }
+
+    // ==================== 缓存读折叠判据（b157 项 9）====================
+
+    /// 缓存读的接收者：`self.store.get(` 与裸 `store.get(` 共用一条判据（同一件事不写两遍，㉘）。
+    const CACHE_FOLD_RECEIVER: &str = "store.get(";
+    /// 折叠形态清单。只给一支就是"换个写法绕过去"的历史形态（`.ok()` 被抓就改
+    /// `.unwrap_or(None)`），所以两支同时在册。
+    const CACHE_FOLD_FORMS: [&str; 2] = [".ok()", ".unwrap_or("];
+
+    /// 已知读点：文件 → 该文件必须登记的站点标识符。
+    ///
+    /// 这张表存在的原因是「0 违规」单独不构成证据——把整段读缓存删掉同样 0 违规，而那条链
+    /// 就再没有共享存储层了（AGENTS 67(c)/66(c)：接线反查要判"已知站点仍在"，并按处计数
+    /// 而不是"文件里出现过一次"）。
+    const CACHE_READ_SITES: [(&str, &str); 4] = [
+        ("src/service/sys_menu_service.rs", "PermCacheRead"),
+        ("src/service/sys_config_service.rs", "ConfigCacheRead"),
+        ("src/service/sys_dict_service.rs", "DictCacheRead"),
+        (
+            "src/service/sys_rate_limit_service.rs",
+            "RateLimitCacheRead",
+        ),
+    ];
+
+    /// **缓存读的「读不出来」必须有名字**（b157 项 9）。
+    ///
+    /// 立的案：service 层四条缓存读链（权限合并 / 参数配置 / 字典数据 / 限流档位）原样写的是
+    /// `store.get(..).await.ok().flatten()` —— `Err`（后端坏了）与 `Ok(None)`（键确实没有）
+    /// 产出**同一个** `None`。降级方向本身是对的（DB 是权威层，回源取真值），缺的是**结局的
+    /// 名字**：于是"Redis 整片坏了"与"这个用户第一次登录"在日志、指标与用户可见延迟上逐字节
+    /// 同形，运维收到的症状只剩"有时候慢"。修法因此是把五条读点收进既有 [`read_key`] 通道
+    /// （三态结局 + 每站点一条 WARN + `/metrics` 分档计数），**不是**给折叠编理由，也不是把
+    /// "记得写注释"当判据（AGENTS b149(b)：两种失败做同一件事，不等于它们是同一种失败）。
+    ///
+    /// 与下一把 [`async_wrappers_go_through_the_classifiers`] 的分工刻意不同：那一把判**通道
+    /// 内部**（壳有没有真经过分类器），本把判**通道之外**（调用点有没有绕开壳）——同一句话的
+    /// 两个断面，少任何一个都留有一条静默通道。
+    ///
+    /// 采集口径用 [`fold_scan`](crate::common::fold_scan) 的**同步腿**（不要求 `.await`）：
+    /// 方向取"宁可多扫"，要求 `.await` 的那一把会让别的写法隐身（前言 ⑬）。
+    #[test]
+    fn cache_reads_must_not_fold_unavailable_into_miss() {
+        let scan = Scan {
+            // 本文件与 fold_scan 里都写着被禁形态的示例串，算进面则每条恒命中（前言 ㉔）。
+            exclude: &["src/common/store_outcome.rs", "src/common/fold_scan.rs"],
+            ..Scan::default()
+        };
+        let files = prod_scan::prod_files(&scan);
+        prod_scan::require_volume(&files, 300, 40_000, "缓存读折叠判据面");
+
+        let hits = |code: &str| {
+            crate::common::fold_scan::sync_shape_hits(code, CACHE_FOLD_RECEIVER, &CACHE_FOLD_FORMS)
+        };
+
+        // ① 真实树 0 处，且接收者必须真的扫得到东西（"扫不到"与"干净"逐字节同形，前言 ⑥）。
+        let mut hazards = Vec::new();
+        let mut receivers = 0usize;
+        for file in &files {
+            let code = file.text();
+            receivers += code.matches(CACHE_FOLD_RECEIVER).count();
+            for hit in hits(&code) {
+                hazards.push(format!("{}:{} 支=\"{}\"", file.rel, hit.line, hit.needle));
+            }
+        }
+        assert!(
+            hazards.is_empty(),
+            "缓存读把 `Err`（读不出来）折成 `None`（未命中）：{hazards:?} ⇒ 必须经 \
+             `store_outcome::read_key(..)` 取三态结局。`Miss` 与 `Unavailable` 允许同向降级，\
+             不允许合并观测。"
+        );
+        assert!(
+            receivers >= 8,
+            "接收者 `{CACHE_FOLD_RECEIVER}` 在生产码视图里只出现 {receivers} 处 ⇒ 采集面坏了，\
+             上面那个 0 不作数（宁可红一条判据，也不得把\"没扫到\"读成\"没有\"）"
+        );
+
+        // ② 两支形态各自必须被抓。⚠ **夹具逐支单独喂、形态两支同时给**：这样
+        //    `got.len() == 1` 同时证明"自己那一支抓到了"与"另一支没有替它顶班"。
+        //    （不能反过来把两支夹具拼进同一份文本再按下标断"第 0 支是谁"——`sync_shape_hits`
+        //    的返回按 (needle, line) 排序去重，那样判的是排序而不是刀口，b157 实测踩过一次。）
+        let per_form = [
+            (
+                ".ok()",
+                "let cached: Option<String> = self.store.get(&key).await.ok().flatten();",
+            ),
+            (
+                ".unwrap_or(",
+                "let cached = store.get(key).await.unwrap_or(None);",
+            ),
+        ];
+        assert_eq!(
+            per_form.len(),
+            CACHE_FOLD_FORMS.len(),
+            "夹具表与形态表必须逐支对齐（少一支就是那支没有牙）"
+        );
+        for (form, fixture) in per_form {
+            // 第三参要 `&'static [&'static str]`：`&CACHE_FOLD_FORMS` 走常量提升可以，
+            // `&[form]` 借的是临时量 ⇒ E0716（本批第一次编译实测撞到的）。
+            let got = crate::common::fold_scan::sync_shape_hits(
+                fixture,
+                CACHE_FOLD_RECEIVER,
+                &CACHE_FOLD_FORMS,
+            );
+            assert_eq!(
+                got.len(),
+                1,
+                "夹具 `{fixture}` 必须恰被一支形态抓到，实得 {got:?}"
+            );
+            assert_eq!(
+                got[0].needle, form,
+                "抓到它的必须是它自己那一支，否则两支互相顶掉了独立证伪能力"
+            );
+        }
+        // 两支同时在场 ⇒ 必须两条都记（防"命中第一支就 return"的实现）
+        let both =
+            "let a = self.store.get(&k).await.ok(); let b = store.get(&j).await.unwrap_or(None);";
+        assert_eq!(
+            hits(both).len(),
+            2,
+            "两支形态同在一份文本里时必须各记一条：{:?}",
+            hits(both)
+        );
+
+        // ③ 合规反例：接收者在场而折叠不在场 ⇒ 不得报（否则唯一的修法变成"别读缓存"）。
+        let compliant = "let cached = store_outcome::read_key(self.store.as_ref(), &key, Site::PermCacheRead).await;\nlet raw = store.get(key).await;";
+        assert!(
+            hits(compliant).is_empty(),
+            "走通道的形状不得判红：{:?}",
+            hits(compliant)
+        );
+        // 刀口只能落在代码上：注释里的同一形状不得算违规（前言 ㉓）。
+        let commented = "// 改造前这里是 store.get(&key).await.ok().flatten()\nlet cached = read_key(store, &key, Site::PermCacheRead).await;";
+        assert!(
+            hits(commented).is_empty(),
+            "注释里提到被禁形状不得算违规：{:?}",
+            hits(commented)
+        );
+
+        // ④ 接线反查：四条读点必须都还在通道上（只判"0 违规"的锁会在整段删除时保持绿）。
+        for (rel, variant) in CACHE_READ_SITES {
+            // 判**关系**而不是判算术：写 `ALL.len() - 8` 那种式子，下一次有人扩别的站点
+            // 就会红在这张表上（72(a)：记下来的数漂的时候不报错）。
+            assert!(
+                Site::VARIANTS.contains(&variant),
+                "{variant} 没登记进采集面 ⇒ {rel} 的结局既不进计数也不进 `/metrics`"
+            );
+            let text = prod_scan::prod_file(rel, &scan).text();
+            assert!(
+                text.contains("store_outcome::read_key("),
+                "{rel} 不再经 `store_outcome::read_key` ⇒ 那条缓存读重新回到\"故障即未命中\""
+            );
+            assert!(
+                text.contains(&format!("Site::{variant}")),
+                "{rel} 没有登记站点 `{variant}` ⇒ 故障留痕与指标分档都归不了因"
+            );
+        }
+        // 权限链有**两处**读点（锁外首读 + 持锁 double-check）；按"出现过一次"判会放走其中
+        // 一处退回折叠（AGENTS 66(c)：接线反查要计数，不要"存在"）。
+        let menu = prod_scan::prod_file("src/service/sys_menu_service.rs", &scan).text();
+        let menu_calls = menu.matches("store_outcome::read_key(").count();
+        assert!(
+            menu_calls >= 2,
+            "权限链两处读点实得 {menu_calls} 处 ⇒ double-check 那条不得漏接"
+        );
+
+        println!(
+            "缓存读折叠判据：折叠 0 处 / 接收者 {receivers} 处 / 接线站点 {} 条 / 权限链读点 {menu_calls} 处 / 形态 {} 支（夹具逐支被抓）",
+            CACHE_READ_SITES.len(),
+            CACHE_FOLD_FORMS.len()
         );
     }
 

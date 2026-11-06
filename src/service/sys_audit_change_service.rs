@@ -112,7 +112,15 @@ pub async fn record_change<C: ConnectionTrait>(
         table_name: Set(table.to_string()),
         row_pk: Set(pk.to_string()),
         action: Set(action.to_string()),
-        changed_fields: Set(serde_json::to_string(&changed).unwrap_or_else(|_| "[]".to_string())),
+        // 读侧按 JSON 数组解析这一列（拿不到合法数组就崩），所以回落值只能是 `"[]"`——
+        // 这一族的诚实做法不是换一个更怪的字符串，而是**让这一次降级可归因**：
+        // 站点 `audit_changed_fields` 的 WARN 与整条审计行同时存在，运维才分得清
+        // "这次真的没改字段"与"清单编码坏了"。
+        changed_fields: Set(crate::common::json_text::to_json_text(
+            &changed,
+            "audit_changed_fields",
+            "[]",
+        )),
         before_data: Set(before_json),
         after_data: Set(after_json),
         // 操作人 ID=0 或名为空视为未知（0 不映射到任何真实用户；空串存 NULL）
@@ -453,7 +461,7 @@ pub async fn audit_insert<C: ConnectionTrait, S: serde::Serialize>(
     operator_name: Option<&str>,
 ) -> Result<(), sea_orm::DbErr> {
     let operator = resolve_operator(conn, operator_user_id, operator_name).await;
-    let after = serde_json::to_value(after).unwrap_or(Value::Null);
+    let after = crate::common::audit_snapshot::snapshot_or_null(after, "audit_insert");
     record_change(conn, table, pk, ACTION_INSERT, None, Some(after), operator).await
 }
 
@@ -468,8 +476,8 @@ pub async fn audit_update<C: ConnectionTrait, B: serde::Serialize, A: serde::Ser
     operator_name: Option<&str>,
 ) -> Result<(), sea_orm::DbErr> {
     let operator = resolve_operator(conn, operator_user_id, operator_name).await;
-    let before = serde_json::to_value(before).unwrap_or(Value::Null);
-    let after = serde_json::to_value(after).unwrap_or(Value::Null);
+    let before = crate::common::audit_snapshot::snapshot_or_null(before, "audit_update");
+    let after = crate::common::audit_snapshot::snapshot_or_null(after, "audit_update");
     record_change(
         conn,
         table,
@@ -492,7 +500,7 @@ pub async fn audit_delete<C: ConnectionTrait, S: serde::Serialize>(
     operator_name: Option<&str>,
 ) -> Result<(), sea_orm::DbErr> {
     let operator = resolve_operator(conn, operator_user_id, operator_name).await;
-    let before = serde_json::to_value(before).unwrap_or(Value::Null);
+    let before = crate::common::audit_snapshot::snapshot_or_null(before, "audit_delete");
     record_change(conn, table, pk, ACTION_DELETE, Some(before), None, operator).await
 }
 

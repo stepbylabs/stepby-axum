@@ -1876,7 +1876,8 @@ impl SysUserService {
 
                     // 1.5 审计合规域：INSERT 变更留痕（同事务提交/回滚，失败令业务一并回滚；
                     //     敏感列 password 由 record_change 内部统一打码）
-                    let after = serde_json::to_value(&new_user).unwrap_or(serde_json::Value::Null);
+                    let after =
+                        crate::common::audit_snapshot::snapshot_or_null(&new_user, "add_user");
                     let audit_operator =
                         crate::service::sys_audit_change_service::resolve_operator(
                             txn,
@@ -2069,7 +2070,8 @@ impl SysUserService {
         self.ensure_posts_tenant_allowed(operator_tid, dto.post_ids.as_deref())
             .await?;
         // 审计合规域：变更前快照（必须在 existing 被 move 进事务闭包之前计算）
-        let before_snapshot = serde_json::to_value(&existing).unwrap_or(serde_json::Value::Null);
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_user");
         let user_repo = self.user_repo.clone();
         let user_role_repo = self.user_role_repo.clone();
         let user_post_repo = self.user_post_repo.clone();
@@ -2171,7 +2173,8 @@ impl SysUserService {
 
                     // 5. 审计合规域：UPDATE 变更留痕（同事务提交/回滚，失败令业务一并回滚；
                     //     敏感列 password 由 record_change 内部统一打码）
-                    let after = serde_json::to_value(&updated).unwrap_or(serde_json::Value::Null);
+                    let after =
+                        crate::common::audit_snapshot::snapshot_or_null(&updated, "edit_user");
                     let audit_operator =
                         crate::service::sys_audit_change_service::resolve_operator(
                             txn,
@@ -2271,7 +2274,8 @@ impl SysUserService {
             .map(|ext| crate::common::soft_delete_key::freed_key(ext, user_id, 255));
 
         // 审计合规域：变更前快照（必须在 existing 被 move 进事务闭包之前计算）
-        let before_snapshot = serde_json::to_value(&existing).unwrap_or(serde_json::Value::Null);
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&existing, "delete_user");
         let user_repo = self.user_repo.clone();
         let user_role_repo = self.user_role_repo.clone();
         let user_post_repo = self.user_post_repo.clone();

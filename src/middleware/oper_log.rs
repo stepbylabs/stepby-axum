@@ -160,6 +160,11 @@ pub async fn oper_log_middleware(
     let method = req.method().clone();
     // 归一化 nest 前缀（/prod-api|/dev-api|/stage-api）：模块推断按去前缀的路由模板匹配，
     // 否则同源部署下所有操作日志都会被推断为"其他"（W-1 同源缺陷）。
+    // ⚠ 末句 `unwrap_or_default()` **不是**本批消除的那一族"读不出来折成空"（负结论按实登记，
+    // 台账 b157 §3）：`MatchedPath` 缺失只发生在路由本身没匹配上（404/未注册路径），那一刻
+    // **确实没有**路由模板——空串是这件事的真实取值，而不是对故障的猜测。它的后果也只到
+    // "模块列显示『其他』"为止，不参与任何授权或租户边界判定；给它补一条 WARN 会让每条 404
+    // 都多一行噪声（⑯(c)：前提不成立的判据是每轮产出噪声的负资产）。
     let matched_path = req
         .extensions()
         .get::<MatchedPath>()
@@ -282,10 +287,7 @@ pub async fn oper_log_middleware(
     // 同时用于：① oper_before 字段；② PUT 成功后与变更后快照比对得到字段级 diff
     let before_value = capture_before_snapshot(&state, &method, &oper_url, record_id).await;
     let oper_before = match &before_value {
-        Some(v) => safe_truncate(
-            &serde_json::to_string(v).unwrap_or_default(),
-            MAX_LOG_FIELD_LEN,
-        ),
+        Some(v) => safe_truncate(&audit_value_json("oper_before", v), MAX_LOG_FIELD_LEN),
         None => String::new(),
     };
 
@@ -609,6 +611,31 @@ fn report_snapshot_gap(oper_url: &str, id: i64, why: &str) {
     );
 }
 
+/// 审计文本列的 `Value → JSON` **唯一**序列化出口（b157 项 4c）。
+///
+/// 为什么这一支可以"失败也返回空串"：入参类型是 `&Value`，而 `Value` 的表示本身就排除了
+/// `serde_json::to_string` 唯一的两条失败来路——浮点 `NaN`/`Inf` 存不进 `Value::Number`
+/// （`from_f64` 返回 `None`），对象键在 `Value::Object` 里已经是 `String`。所以这两处调用
+/// **结构上不可能**拿到 `Err`。
+///
+/// 按 AGENTS ㉜(a)「结构上到不了的分支可以保留，但它必须点名」：原先两处都写
+/// `.unwrap_or_default()`，那等于把"上游哪天把 `&Value` 换成真正会失败的 `&T`"静默吸收掉，
+/// 而**没有任何判据会红**（⑥：少报比缺检查更危险）。留痕用 `error` 而不是 panic——
+/// 审计面不得把用户的请求赔进去。
+fn audit_value_json(site: &str, value: &serde_json::Value) -> String {
+    match serde_json::to_string(value) {
+        Ok(text) => text,
+        Err(e) => {
+            tracing::error!(
+                site,
+                "审计序列化出口收到一个不可能失败的 Value（该列按空快照记录，原因 {}）",
+                crate::common::redact::fold_abs_paths(&e.to_string())
+            );
+            String::new()
+        }
+    }
+}
+
 /// 按路径前缀 + 记录 ID 重新读取实体快照
 ///
 /// 供变更前快照与变更后 diff 计算复用：
@@ -787,8 +814,9 @@ fn compute_field_diff(before: &serde_json::Value, after: &serde_json::Value) -> 
         return "[]".to_string();
     }
     // 序列化失败交空串（「算不出权威 diff」）而不是半截 JSON——方向与 `report_snapshot_gap`
-    // 一致：算不出就承认算不出，让前端走它自己那条回退分支。
-    let s = serde_json::to_string(&diffs).unwrap_or_default();
+    // 一致：算不出就承认算不出，让前端走它自己那条回退分支。走 [`audit_value_json`]
+    // 而不是裸 `.unwrap_or_default()`：`Vec<Value>` 同样结构上不可能失败，真失败了要有名字。
+    let s = audit_value_json("field_diff", &serde_json::Value::Array(diffs));
     safe_truncate(&s, MAX_LOG_FIELD_LEN)
 }
 
@@ -889,6 +917,13 @@ const SENSITIVE_FLAT_KEYS: &[&str] = &[
     "api_key",
 ];
 
+/// 请求参数脱敏失败（已改写却序列化不回来）时使用的占位串。
+///
+/// 为什么与 `REDACTED_BODY` 分两条：这两句写进的是**不同的列**（`oper_param` /
+/// `oper_response`），一句 "response body unavailable" 出现在请求参数列里，读日志的人会去
+/// 查响应链而缺陷在入参侧——归因文案说错面，与没有文案同样坏（前言 ⑨ 的同一族）。
+const REDACTED_PARAM: &str = "<request param unavailable or contains sensitive data>";
+
 /// 脱敏请求参数（移除敏感字段值）
 ///
 /// REGRESS-010：扩展脱敏字段，覆盖 phone/mobile/phonenumber/idCard/idcard/id_card
@@ -908,7 +943,15 @@ pub(crate) fn sanitize_param(s: String) -> String {
     // 优先尝试 JSON 解析 + 递归脱敏（更准确，能覆盖嵌套对象）
     if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&s) {
         sanitize_value(&mut value);
-        return serde_json::to_string(&value).unwrap_or(s);
+        // 改造前这里是 `unwrap_or(s)`——`s` 是**未脱敏的原文**，于是"这一串解不开"被折算成
+        // "把原样交出去"，方向恰好与上面 `sanitize_value` 的全部工作相反（fail-open）。
+        // 与 `sanitize_response_body` 的同一句纪律此前在两处各写一遍、一处关了一处没关，
+        // 现在两处共用 to_masked_text：它的签名里没有原文，这一支结构上写不出来。
+        return crate::common::json_text::to_masked_text(
+            &value,
+            "oper_param_sanitize",
+            REDACTED_PARAM,
+        );
     }
 
     // 非 JSON（form-encoded 等）：字符串模式脱敏
@@ -1093,8 +1136,20 @@ pub(crate) fn sanitize_response_body(body: &str) -> String {
     };
     sanitize_value(&mut value);
     // B5：序列化失败同样返回脱敏占位，绝不回写原始 body
-    serde_json::to_string(&value).unwrap_or_else(|_| REDACTED_BODY.to_string())
+    crate::common::json_text::to_masked_text(&value, "oper_body_sanitize", REDACTED_BODY)
 }
+
+/// 「字符串里再装一段 JSON」脱敏重排失败时使用的占位串。
+///
+/// 为什么是**第三条**而不是复用上面两条（㉘：同一件事写两遍就有两个严格度，
+/// 但这里是三件不同的事，合并反而会丢掉归因）：
+/// - `REDACTED_PARAM` / `REDACTED_BODY` 说的是"整个请求参数 / 整个响应体没脱敏成"；
+/// - 本条说的是"外层已经脱敏成功，只有内嵌那一段 JSON 重排失败"。
+///   运维看到前者会去查请求层，看到本条会去查内嵌列的形状——动作方向不同。
+///
+/// 方向仍是"交出哨兵而不是交出原文"：这一支生效的前提是内层确实脱敏出了差异，
+/// 于是失败时保留原文 = 把密钥留在跨租户可见的审计列里。
+const REDACTED_NESTED: &str = "<nested json payload redacted: inner reserialization failed>";
 
 /// 递归脱敏 JSON 值
 fn sanitize_value(v: &mut serde_json::Value) {
@@ -1202,9 +1257,14 @@ fn sanitize_value(v: &mut serde_json::Value) {
             if sanitized == parsed {
                 return;
             }
-            if let Ok(text) = serde_json::to_string(&sanitized) {
-                *v = serde_json::Value::String(text);
-            }
+            // 失败分支不得留在原处：这一支重写的前提是"内层确实脱敏出了差异"，
+            // 于是序列化失败时**不写**= 把带密钥的原文留在 `oper_param` 里，
+            // 是"降级可以、交出原文不行"里唯一不允许的那一档。
+            *v = serde_json::Value::String(crate::common::json_text::to_masked_text(
+                &sanitized,
+                "oper_nested_string_resanitize",
+                REDACTED_NESTED,
+            ));
         }
         _ => {}
     }

@@ -218,12 +218,85 @@ pub fn hex_encode_digest(digest: &[u8]) -> String {
 
 // ==================== 运行时主密钥（G-14 通用层：EncryptedString 列类型的密钥源） ====================
 
+/// 一次密钥注入的结局（b157 项 4）。
+///
+/// 立案：两个 setter 原先都写成 `let _ = SLOT.set(key)`。"首写优先"本身是设计，
+/// 但**第二把密钥被丢掉**这件事从来没有出口——于是"这份数据究竟是哪把密钥加过密的"
+/// 只能靠猜。这与 migration 那一族同形：丢弃的必须是一个**有出口可归因的结局**，
+/// 而不是一个 `()`（AGENTS 前言 70：失败要带着能被归因的形态到达能行动的人面前）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyInjection {
+    /// 槽位为空 ⇒ 本次注入成为生效值
+    Adopted,
+    /// 与已生效值逐字符相同 ⇒ 幂等，无事发生（集成测试反复 init 的正常形态）
+    Redundant,
+    /// 与已生效值不同 ⇒ **本次注入没有生效**，必须留痕（产生它的闭包是本文件私有的
+    /// `inject_runtime_key`，首写优先、后写只留 WARN）
+    Conflicting,
+    /// 该槽位把空串解读为"没有这项配置"（轮换旧密钥）⇒ 不写入、也不占用槽位
+    NotProvided,
+}
+
+/// 纯判定：**已生效值**与**本次要注入的值**之间是哪一种结局。
+///
+/// 抽成纯函数的理由（AGENTS ㉖/⑯(c)）：`OnceLock` 全局态不可逆（本模块
+/// `INJECTED_PREV` 那条注释写的同一个约束），拿真实槽位只能测出第一次 `Adopted`，
+/// 后面三支结构上到不了；判定与留痕分离后，留痕也只需要一份实现。
+pub fn classify_key_injection(existing: Option<&str>, incoming: &str) -> KeyInjection {
+    match existing {
+        None => KeyInjection::Adopted,
+        Some(live) if live == incoming => KeyInjection::Redundant,
+        Some(_) => KeyInjection::Conflicting,
+    }
+}
+
 /// 运行时主密钥（进程级 OnceLock；AppInitializer 启动时注入 settings.config_enc_key）
 static RUNTIME_MASTER_KEY: OnceLock<String> = OnceLock::new();
 
-/// 注入运行时主密钥（启动期调用一次；重复调用为 no-op，首写优先）
-pub fn set_runtime_master_key(key: String) {
-    let _ = RUNTIME_MASTER_KEY.set(key);
+/// 冲突留痕的**文案**（纯函数）。
+///
+/// 单独成函数有两个理由：① 判据可以直接断言"到达日志的那串字符"，不必在测试里装
+/// tracing subscriber（全局 subscriber 进程唯一且不可逆，会污染 logger 的启动用例）；
+/// ② C.9 的口径（未认证者能从这条字符串推断出什么）判的就是文本，密钥不得进文本这件事
+/// 必须是**可断言的对象**，而不是散落在 `warn!` 宏参数里的写法。
+fn key_conflict_detail(name: &str, live_chars: usize, incoming_chars: usize) -> String {
+    format!(
+        "密钥 `{name}` 已有生效值（{live_chars} 字符），本次注入（{incoming_chars} 字符）被忽略——\
+         首写优先；晚注入等于没注入，若这不是预期请检查启动序（两侧只报长度，密钥本身不入日志）"
+    )
+}
+
+/// 注入的**唯一**通道：判定 ⇒ 写入 ⇒ 只对 `Conflicting` 留痕。
+///
+/// WARN 只点名槽位名与两侧**字符长度**，绝不打印密钥本身（AGENTS C.9：密钥属敏感字段）。
+/// `name` 用配置键名而不是内部变量名：运维在 `config.toml` 里找的是前者。
+fn inject_runtime_key(slot: &OnceLock<String>, key: &str, name: &str) -> KeyInjection {
+    let outcome = classify_key_injection(slot.get().map(String::as_str), key);
+    if outcome == KeyInjection::Adopted {
+        if slot.set(key.to_string()).is_err() {
+            // 并发下另一个线程先写成了 ⇒ 以"已生效值"为准重新判定。本仓启动序是单线程，
+            // 这一支结构上到不了，但重新判定比丢弃诚实（㉜(a)：到不了的分支要点名它凭什么到不了）。
+            return classify_key_injection(slot.get().map(String::as_str), key);
+        }
+        return KeyInjection::Adopted;
+    }
+    if outcome == KeyInjection::Conflicting {
+        // 取不到生效值属结构上到不了：Conflicting 只在读出 Some 时才可能产生（㉜(a) 点名兜底臂）。
+        let live_chars = match slot.get() {
+            Some(live) => live.chars().count(),
+            None => unreachable!("Conflicting 判定要求槽位已有值：{name}"),
+        };
+        tracing::warn!(
+            "{}",
+            key_conflict_detail(name, live_chars, key.chars().count())
+        );
+    }
+    outcome
+}
+
+/// 注入运行时主密钥（启动期调用一次；首写优先，重复注入的结局见 [`KeyInjection`]）。
+pub fn set_runtime_master_key(key: String) -> KeyInjection {
+    inject_runtime_key(&RUNTIME_MASTER_KEY, &key, "config_enc_key")
 }
 
 /// 读取运行时主密钥（EncryptedString 列类型的 seal/unseal 密钥源）
@@ -247,12 +320,13 @@ static RUNTIME_PREVIOUS_KEY: OnceLock<String> = OnceLock::new();
 /// 注入轮换过渡期旧密钥（启动期调用一次；首写优先，与 [`set_runtime_master_key`] 同口径）。
 ///
 /// 空串**不写入**：空 = "没有轮换期"，必须保持 [`runtime_previous_key`] 返回 `None`
-/// 的既有语义（`enc3:k0` 存量在无旧密钥时解密失败并给出可指引的错误）。
-pub fn set_runtime_previous_key(key: String) {
+/// 的既有语义（`enc3:k0` 存量在无旧密钥时解密失败并给出可指引的错误）。这一支的结局是
+/// [`KeyInjection::NotProvided`]——"没配"与"配了但被忽略"是两种指令，不得共用一个静默出口。
+pub fn set_runtime_previous_key(key: String) -> KeyInjection {
     if key.is_empty() {
-        return;
+        return KeyInjection::NotProvided;
     }
-    let _ = RUNTIME_PREVIOUS_KEY.set(key);
+    inject_runtime_key(&RUNTIME_PREVIOUS_KEY, &key, "config_enc_key_previous")
 }
 
 /// 读取轮换过渡期旧密钥（未注入 ⇒ `None`）
@@ -612,6 +686,164 @@ mod crypto_tests {
                 .iter()
                 .any(|l| l.contains("set_runtime_previous_key(settings.config_enc_key_previous")),
             "启动注入语句必须存在且取的是 Settings 字段（否则配置文件那一进不了解密路径）"
+        );
+    }
+
+    /// 四支结局都要有自己的**生产**生产者（AGENTS ㉜(a)/71：枚举扩员而不接线，
+    /// 界面上看着"有观测"，实际那一支永远走不到）。
+    ///
+    /// `Adopted`/`Redundant`/`Conflicting` 由 [`inject_runtime_key`] 产出（启动注入与
+    /// 测试注入都是真实调用点），`NotProvided` 由 `set_runtime_previous_key` 的空串支产出
+    /// ——空串**不写入**是既有语义（"没有轮换期" ≠ "轮换期是空"），它必须有自己的名字，
+    /// 否则"没配"与"配了但被忽略"两种指令共用一个静默出口。
+    #[test]
+    fn key_injection_classification_covers_all_four_outcomes() {
+        assert_eq!(
+            classify_key_injection(None, "any-key"),
+            KeyInjection::Adopted,
+            "空槽必须判成首次生效"
+        );
+        assert_eq!(
+            classify_key_injection(Some("k"), "k"),
+            KeyInjection::Redundant,
+            "逐字符相同是幂等重放，不得报冲突"
+        );
+        assert_eq!(
+            classify_key_injection(Some("k"), "j"),
+            KeyInjection::Conflicting,
+            "不同值必须判成未生效——这一支正是被 `let _ =` 吞掉的那件事"
+        );
+        assert_eq!(
+            classify_key_injection(None, ""),
+            KeyInjection::Adopted,
+            "主密钥的空串按既有语义仍写入（读回来同为空串，与未初始化不可区分）"
+        );
+        // NotProvided 走的是 setter 自己的空串短路；它不改写全局槽位，因此与测试顺序无关。
+        assert_eq!(
+            set_runtime_previous_key(String::new()),
+            KeyInjection::NotProvided,
+            "空轮换期必须给出可区分的结局，而不是静默 return"
+        );
+    }
+
+    /// 真实通道上的三种先后（本地 OnceLock——全局槽位不可逆，见 517 行那条约束）。
+    ///
+    /// 断的是**两件事**：① 首写保持生效（第二把没有悄悄换掉加密事实的来源）；
+    /// ② 到达日志的那串文本点名两侧长度、且不含任何一把密钥（C.9）。
+    #[test]
+    fn second_different_injection_is_named_not_swallowed() {
+        let first = "first-secret-value-AAAA";
+        let second = "second-secret-value-BBBB";
+        let slot: OnceLock<String> = OnceLock::new();
+
+        assert_eq!(
+            inject_runtime_key(&slot, first, "config_enc_key"),
+            KeyInjection::Adopted
+        );
+        assert_eq!(
+            inject_runtime_key(&slot, first, "config_enc_key"),
+            KeyInjection::Redundant,
+            "同一把密钥重放（集成测试反复 init）不得报冲突"
+        );
+        assert_eq!(
+            inject_runtime_key(&slot, second, "config_enc_key"),
+            KeyInjection::Conflicting,
+            "换了密钥必须显式判成「本次没生效」"
+        );
+        assert_eq!(
+            slot.get().map(String::as_str),
+            Some(first),
+            "首写优先：第二把不得改写生效值"
+        );
+
+        // 长度取**实测的数**而不是手抄字面量（72(a)：记下来的数漂的时候不报错）
+        let detail = key_conflict_detail(
+            "config_enc_key",
+            first.chars().count(),
+            second.chars().count(),
+        );
+        let live_len = format!("{} 字符", first.chars().count());
+        let incoming_len = format!("{} 字符", second.chars().count());
+        assert!(
+            detail.contains("config_enc_key")
+                && detail.contains(&live_len)
+                && detail.contains(&incoming_len),
+            "留痕必须说得出哪个槽位、两侧各多长，实得：{detail}"
+        );
+        for secret in [first, second] {
+            assert!(
+                !detail.contains(secret),
+                "密钥本身不得进入日志文本（C.9），实得：{detail}"
+            );
+        }
+    }
+
+    /// 形状锁：两个 setter 必须**共用一条通道**，且旧的丢弃写法不得在生产码复活。
+    ///
+    /// 为什么不能只靠上面两条用例：把 `set_runtime_master_key` 改回
+    /// `let _ = RUNTIME_MASTER_KEY.set(key)` 之后，分类函数与本地槽位用例**照常全绿**
+    /// （它们不经过那两个 setter）——只有读源码才能证明"结局真的被消费"。
+    #[test]
+    fn both_setters_share_one_injection_channel() {
+        use crate::common::prod_scan;
+
+        let cfg = prod_scan::Scan::default();
+        let file = prod_scan::prod_file("src/utils/crypto.rs", &cfg);
+        assert!(
+            file.nonempty_lines() > 120,
+            "crypto.rs 只读到 {} 行有效码，采集面坏了，本判据不作数",
+            file.nonempty_lines()
+        );
+        let count = |needle: &str| file.lines.iter().filter(|l| l.contains(needle)).count();
+
+        // ① 缺陷形状必须 0 处
+        assert_eq!(
+            count("let _ = RUNTIME_"),
+            0,
+            "两处 OnceLock 写入的结局又被丢弃了（首写之外的那一次必须走 inject_runtime_key）"
+        );
+        // ② 通道接线必须恰为 2（两个 setter 各一处；写成 1 处就是"另一把又自己 set 了"）
+        assert_eq!(
+            count("inject_runtime_key(&RUNTIME_"),
+            2,
+            "两个 setter 必须都经唯一通道，实得注入点不为 2"
+        );
+        // ③ 顺序也是判据（⑨ 在同一函数内部的用法）：previous 的空串短路**必须排在**
+        //    通道调用之前——排后面就是"空串先占用槽位，之后任何真实旧密钥都读成 Conflicting"。
+        let empty_guard = file
+            .lines
+            .iter()
+            .position(|l| l.contains("if key.is_empty()"))
+            .expect("set_runtime_previous_key 的空串短路必须仍在册");
+        let prev_channel = file
+            .lines
+            .iter()
+            .position(|l| l.contains("inject_runtime_key(&RUNTIME_PREVIOUS_KEY"))
+            .expect("previous setter 必须经唯一通道");
+        assert!(
+            empty_guard < prev_channel,
+            "空串短路（第 {} 行）必须早于通道调用（第 {} 行）",
+            empty_guard + 1,
+            prev_channel + 1
+        );
+
+        // ④ 合成违规必须被抓（否则 ① 是一条永远打不中的空判据）
+        let synth = prod_scan::normalize(
+            "pub fn set_runtime_master_key(key: String) {\n    let _ = RUNTIME_MASTER_KEY.set(key);\n}\n",
+            &cfg,
+        );
+        assert!(
+            synth.iter().any(|l| l.contains("let _ = RUNTIME_")),
+            "扫描器必须抓到丢弃写结局的写法，实得 {synth:?}"
+        );
+        // ⑤ 注释/文档里提到同一写法不得算成违规（刀口只能落在代码上）
+        let commented = prod_scan::normalize(
+            "// 这里原先写 let _ = RUNTIME_MASTER_KEY.set(key);，b157 起改成唯一通道\n",
+            &cfg,
+        );
+        assert!(
+            !commented.iter().any(|l| l.contains("let _ = RUNTIME_")),
+            "注释形态不得决定判据，实得 {commented:?}"
         );
     }
 

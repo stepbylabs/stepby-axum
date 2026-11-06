@@ -19,6 +19,7 @@ use utoipa::{IntoParams, ToSchema};
 use crate::common::error::ServiceError;
 use crate::common::page::{PageDomain, default_page_num, default_page_size};
 use crate::common::sort::{self, SortOrder};
+use crate::common::store_outcome::{self, CacheRead, Site};
 use crate::entity::sys_dict_data::{
     ActiveModel as SysDictDataActiveModel, Column as DictDataColumn, Model as SysDictDataModel,
 };
@@ -601,7 +602,8 @@ impl SysDictService {
         // 部分更新语义快照（2026-09-26 缺陷修复）：status 未传时保持现值，避免字典类型被静默置 NULL 失效
         let existing_status = existing.status.clone();
         // 审计合规域：变更前快照（必须在 existing 被 move 进 ActiveModel 之前计算）
-        let before_snapshot = serde_json::to_value(&existing).unwrap_or(serde_json::Value::Null);
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_dict_type");
         let mut am: SysDictTypeActiveModel = existing.into();
         am.dict_name = Set(Some(dto.dict_name));
         am.dict_type = Set(Some(dto.dict_type.clone()));
@@ -842,18 +844,23 @@ impl SysDictService {
         store: &Arc<dyn SharedStore>,
         key: &str,
     ) -> Option<Option<Vec<SysDictDataModel>>> {
-        let cached: Option<String> = store.get(key).await.ok().flatten();
+        let cached = store_outcome::read_key(&**store, key, Site::DictCacheRead).await;
         match cached {
-            None => None,
-            Some(json_str) if json_str == DICT_NULL_MARKER => Some(None),
-            Some(json_str) => match serde_json::from_str::<Vec<SysDictDataModel>>(&json_str) {
-                Ok(rows) => Some(Some(rows)),
-                Err(e) => {
-                    // 缓存数据损坏 → 视为未命中，回退查 DB
-                    tracing::warn!("字典缓存 {} 反序列化失败，回退查 DB: {}", key, e);
-                    None
+            CacheRead::Hit(json_str) if json_str == DICT_NULL_MARKER => Some(None),
+            CacheRead::Hit(json_str) => {
+                match serde_json::from_str::<Vec<SysDictDataModel>>(&json_str) {
+                    Ok(rows) => Some(Some(rows)),
+                    Err(e) => {
+                        // 缓存数据损坏 → 视为未命中，回退查 DB（损坏与故障分两档：损坏是内容问题，
+                        // 已在此点名；故障由通道按站点留痕，两者都不得静默）
+                        tracing::warn!("字典缓存 {} 反序列化失败，回退查 DB: {}", key, e);
+                        None
+                    }
                 }
-            },
+            }
+            // `Miss`（键确实没有）与 `Unavailable`（读不出来）在这里同向——都回源查 DB；
+            // 但"Redis 坏了"与"这个字典类型没有缓存"必须是两条可归因的事实（b157 项 9）。
+            CacheRead::Miss | CacheRead::Unavailable => None,
         }
     }
 
@@ -1122,7 +1129,8 @@ impl SysDictService {
         let existing_default = existing.is_default.clone();
         let existing_status = existing.status.clone();
         // 审计合规域：变更前快照（必须在 existing 被 move 进 ActiveModel 之前计算）
-        let before_snapshot = serde_json::to_value(&existing).unwrap_or(serde_json::Value::Null);
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_dict_data");
         let mut am: SysDictDataActiveModel = existing.into();
         am.dict_sort = Set(dto.dict_sort.or(existing_sort));
         am.dict_label = Set(Some(dto.dict_label));

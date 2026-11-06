@@ -275,26 +275,79 @@ mod no_panic_mod {
             .collect()
     }
 
-    /// 兜底臂模式里**绑定的名字**：`x =>` 允许，`x @ Pattern =>` 也允许
-    /// （后者是"只想点名整个值、不关心变体内部"时的写法，本批 `mode @ CacheMode::Auto` 就是）。
-    fn arm_binding(pat: &str) -> Option<String> {
-        let pat = pat.trim();
-        if pat == "_" {
-            return None;
-        }
-        if is_plain_ident(pat) {
-            return Some(pat.to_string());
-        }
-        if let Some((head, rest)) = pat.split_once('@') {
-            let head = head.trim();
-            if is_plain_ident(head) && !rest.trim().is_empty() {
-                return Some(head.to_string());
+    /// prelude 里的**单元常量模式**：写成裸标识符，但 Rust 把它们解析成路径模式，
+    /// 既不引入绑定、也不携带运行时值。
+    ///
+    /// 立案（b157）：本批新写的 `src/utils/crypto.rs` 兜底臂是
+    /// `None => unreachable!("Conflicting 判定要求槽位已有值：{name}")`，而旧 `arm_binding`
+    /// 只看"是不是裸标识符"，于是把 `None` 当成绑定并要求内插 `{None:?}`——打印一个
+    /// **编译期唯一的字面量**，零信息。更坏的是同一族的 `CacheMode::Auto =>` 走的是另一支
+    /// （报"模式没有绑定名字"），于是**同一类模式有两种相反的报错**，正是本仓立过多次的
+    /// "同一件事两把尺"。现按"到达时能不能说出到达的是什么"重分成三档。
+    const UNIT_CONST_PATTERNS: &[&str] = &["None", "true", "false"];
+
+    /// 模式里**真正引入绑定**的名字。三条判据是语法事实，不是"看起来像变量名"的启发式：
+    /// 紧邻 `::` 任一侧的段是路径；后面紧跟 `(` 的是构造器名；[`UNIT_CONST_PATTERNS`] 里的名字
+    /// 是单元常量。三者都不是绑定。
+    ///
+    /// 保守方向刻意取"宁可多要求内插"：结构体模式 `Sys { a }` 里的 `Sys` 会被当成绑定
+    /// （它后面是 `{` 而非 `(`），于是那一档要求文案内插 `{Sys:?}`——**更严而不是更松**，
+    /// 而本仓生产码没有该形态（真树断面见 [`every_production_unreachable_names_its_value`] 的打印）。
+    fn arm_bindings(pat: &str) -> Vec<String> {
+        let cs: Vec<char> = pat.chars().collect();
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < cs.len() {
+            if !(cs[i].is_ascii_alphabetic() || cs[i] == '_') {
+                i += 1;
+                continue;
             }
+            let mut j = i;
+            while j < cs.len() && (cs[j].is_ascii_alphanumeric() || cs[j] == '_') {
+                j += 1;
+            }
+            let tok: String = cs[i..j].iter().collect();
+            let mut k = j;
+            while k < cs.len() && cs[k] == ' ' {
+                k += 1;
+            }
+            let mut p = i;
+            while p > 0 && cs[p - 1] == ' ' {
+                p -= 1;
+            }
+            let next_is_path = k + 1 < cs.len() && cs[k] == ':' && cs[k + 1] == ':';
+            let prev_is_path = p >= 2 && cs[p - 2] == ':' && cs[p - 1] == ':';
+            let next_is_ctor = k < cs.len() && cs[k] == '(';
+            let is_binding = !next_is_path
+                && !prev_is_path
+                && !next_is_ctor
+                && tok != "_"
+                && !UNIT_CONST_PATTERNS.contains(&tok.as_str());
+            if is_binding && !out.contains(&tok) {
+                out.push(tok);
+            }
+            i = j;
         }
-        None
+        out
+    }
+
+    /// `unreachable!(…)` 是否带了消息（`unreachable!()` 与 `unreachable!("…")` 的区别）。
+    fn unreachable_has_message(body: &str) -> bool {
+        let Some(idx) = body.find(ANY_ARM_MARK) else {
+            return false;
+        };
+        !body[idx + ANY_ARM_MARK.len()..]
+            .trim_start()
+            .starts_with(')')
     }
 
     /// 单条非后端族兜底臂的归因判据（与后端族同一取向：**到达时必须说得出到达的是什么**）。
+    ///
+    /// 三档方向**刻意不同**，因为"能说什么"由模式形状决定，不是风格差异：
+    /// ① 有绑定的臂 ⇒ 值域由运行时决定，必须内插那个绑定；
+    /// ② 无绑定但点名了具体形态的臂（`None`、`true`、`CacheMode::Auto`）⇒ "是什么"编译期已定，
+    ///    要求的是**凭什么说它到不了**（消息非空）；
+    /// ③ `_` 与根本没有臂的裸调用 ⇒ 既不指向具体形态也无值可打印 ⇒ 一律不可归因。
     fn generic_unreachable_violation(arm: &str) -> Option<String> {
         let arm = arm.trim();
         let Some((pat, body)) = arm.split_once("=>") else {
@@ -302,17 +355,29 @@ mod no_panic_mod {
                 "裸 `unreachable!(…)` 不在带绑定的臂上 ⇒ 到达时只留下一句 internal error，说不出是哪个变体: {arm}"
             ));
         };
-        let Some(binding) = arm_binding(pat) else {
+        let bindings = arm_bindings(pat);
+        if !bindings.is_empty() {
+            let named = bindings.iter().any(|b| {
+                body.contains(&format!("{{{b}:?}}")) || body.contains(&format!("{{{b}:#?}}"))
+            });
+            if named {
+                return None;
+            }
+            let hint = format!("{{{}:?}}", bindings[0]);
             return Some(format!(
-                "兜底臂的模式 `{}` 没有绑定名字 ⇒ panic 无法点名到达的值: {arm}",
-                pat.trim()
+                "panic 文案没有以 Debug 内插它绑定的 {}（应写成 {hint}）: {arm}",
+                bindings.join(" / ")
             ));
-        };
-        let dbg = format!("{{{binding}:?}}");
-        let alt = format!("{{{binding}:#?}}");
-        if !body.contains(&dbg) && !body.contains(&alt) {
+        }
+        let pat = pat.trim();
+        if pat == "_" {
             return Some(format!(
-                "panic 文案没有以 Debug 内插它绑定的 `{binding}`（应写成 {dbg}）: {arm}"
+                "兜底臂的模式 `_` 既无绑定也不指向具体形态 ⇒ panic 说不出到达的是谁: {arm}"
+            ));
+        }
+        if !unreachable_has_message(body) {
+            return Some(format!(
+                "模式 `{pat}` 不携带运行时值（到达的是谁由编译期唯一确定），但消息为空 ⇒ 它凭什么到不了没人说: {arm}"
             ));
         }
         None
@@ -375,10 +440,28 @@ mod no_panic_mod {
                 true,
             ),
             (r#"m => unreachable!("不该到这里: {m:#?}"),"#, true),
+            // b157 新增的三档：单元常量模式与具名变体**不携带值**，要求的是"凭什么到不了"（消息非空）
+            (
+                r#"None => unreachable!("Conflicting 判定要求槽位已有值：{name}"),"#,
+                true,
+            ),
+            (
+                r#"CacheMode::Auto => unreachable!("上一档已被 resolve_mode 归一"),"#,
+                true,
+            ),
+            (
+                r#"Some(None) => unreachable!("槽位集合里不该出现 None 的 None"),"#,
+                true,
+            ),
             // 四种"到达了却说不出是谁"⇒ 必须各自被抓
             (r#"unreachable!(),"#, false),
             (r#"CacheMode::Auto => unreachable!(),"#, false),
             (r#"_ => unreachable!("不可能的档位"),"#, false),
+            // 单元模式而消息为空：这一支原先被"没有绑定名字"顺带抓住，
+            // 现在必须自己成立——否则②档退化成"任何非 `_` 模式一律放行"（⑯ 的放宽形状）
+            (r#"None => unreachable!(),"#, false),
+            // 带绑定的构造器臂而文案只讲理由：②档不得把它顺带放行（②与①的分界承重腿）
+            (r#"Some(live) => unreachable!("槽位已有值"),"#, false),
             (
                 r#"mode @ CacheMode::Auto => unreachable!("auto 已裁决"),"#,
                 false,

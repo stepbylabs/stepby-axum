@@ -1158,7 +1158,8 @@ impl GenTableService {
 
         let now = crate::common::datetime::now_naive();
         // 审计合规域：变更前快照（existing 被 into() 转移前计算）
-        let before_snapshot = serde_json::to_value(&existing).unwrap_or(serde_json::Value::Null);
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&existing, "update_table");
         let mut am: GenTableActiveModel = existing.into();
         am.table_name = Set(dto.table_name);
         am.table_comment = Set(dto.table_comment);

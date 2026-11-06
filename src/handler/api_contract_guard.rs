@@ -1996,7 +1996,15 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
     ///
     /// 两个方向必须同时给出：只取一支时，"新增消费者未登记"与"登记了但不再消费"会在同一句
     /// "集合不等"里互相顶掉，报错文案说不出该登记还是该撤条（⑨：报错必须能归因）。
-    fn consumer_face_problems(consumers: &[&str], registered: &[&str]) -> Vec<String> {
+    ///
+    /// 报错文案里的**通道名与登记表名由调用方给**：这句是人会照着行动的话，把
+    /// `raw_cell` 的登记表名交给你去修 `SNAPSHOT_WIRING`，等于把人支使去改错的地方（⑨）。
+    fn face_reconciliation_problems(
+        consumers: &[&str],
+        registered: &[&str],
+        channel: &str,
+        registries: &str,
+    ) -> Vec<String> {
         let consumer_set: std::collections::BTreeSet<&str> = consumers.iter().copied().collect();
         let registered_set: std::collections::BTreeSet<&str> = registered.iter().copied().collect();
         // 集合语义 ⇒ 输入里的重复条目不参与差集（否则"表里抄重一行"会被报成一条真缺口）
@@ -2007,10 +2015,19 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
         }
         vec![format!(
             "通道消费者清单与事实不符：实测消费而**未登记** {unregistered:?} / \
-             登记了而实测**不再消费** {stale:?} ⇒ `SCIM_PROMISES` + `RAW_CELL_WIRING` \
-             必须与生产码的 `raw_cell::` 引用面**逐条同集合**（新增消费者当场登记，\
-             消费者整段撤走当场撤条）"
+             登记了而实测**不再消费** {stale:?} ⇒ {registries} 必须与生产码的 `{channel}` \
+             引用面**逐条同集合**（新增消费者当场登记，消费者整段撤走当场撤条）"
         )]
+    }
+
+    /// `raw_cell` 那一族的实例（登记表名与通道名都写死在这一句里，因为它只有这一个使用者）。
+    fn consumer_face_problems(consumers: &[&str], registered: &[&str]) -> Vec<String> {
+        face_reconciliation_problems(
+            consumers,
+            registered,
+            "raw_cell::",
+            "`SCIM_PROMISES` + `RAW_CELL_WIRING`",
+        )
     }
 
     /// 一处被认可的折叠欠账：文件、允许处数、以及**为什么这一处允许折**。
@@ -2356,6 +2373,278 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
             migration_face.len(),
             consumers.len(),
             registered.len()
+        );
+    }
+
+    /// 审计快照通道（`common::audit_snapshot::snapshot_or_null`）的**接线表**：
+    /// 文件 → 至少要有的调用点数。
+    ///
+    /// 计数而不是"出现过"：只判"文件里提到过通道"时，撤掉其中一个读点照样绿
+    /// （b134(c) 实测过的同一形状）。b157 项 4 实测 **31 处 / 13 个服务文件**。
+    const SNAPSHOT_WIRING: &[(&str, usize)] = &[
+        ("src/service/gen_table_service.rs", 1),
+        ("src/service/sys_audit_change_service.rs", 4),
+        ("src/service/sys_config_service.rs", 2),
+        ("src/service/sys_dept_service.rs", 2),
+        ("src/service/sys_dict_service.rs", 2),
+        ("src/service/sys_job_service.rs", 1),
+        ("src/service/sys_menu_service.rs", 2),
+        ("src/service/sys_notice_service.rs", 1),
+        ("src/service/sys_post_service.rs", 1),
+        ("src/service/sys_role_service.rs", 4),
+        ("src/service/sys_tenant_service.rs", 3),
+        ("src/service/sys_user_service.rs", 4),
+        ("src/service/sys_web_hook_service.rs", 4),
+    ];
+
+    /// 表条数与站点总数由编译期钉住：漏登记一个文件、或改一处而不改表 ⇒ **构建失败**，
+    /// 不必等谁记得跑判据（前言 ⑥/㉘：真实树照样全绿的那族形状就是"登记表少一行"）。
+    const _: () = assert!(SNAPSHOT_WIRING.len() == 13);
+
+    /// 接线计数：限定路径写法只有一条来路（`use …::snapshot_or_null` 的裸名调用不在本仓写法里，
+    /// 而把它算进来会让本文件里那条断言字符串自己顶住计数——㉔：反向 needle 不得由自己的字面量供给）。
+    fn snapshot_wiring_count(text: &str) -> usize {
+        text.matches("audit_snapshot::snapshot_or_null(").count()
+    }
+
+    /// 五支被替代形态各自的**合成折叠**，与 `audit_snapshot::FOLD_FORMS_REPLACED` **同序**。
+    ///
+    /// 与 `FOLD_FIXTURES` 同一设计：真实欠账清零之后，"刀口还在不在"只能由构造的形状作证
+    /// （前言 ⑥/⑯(c)）；每条都是一整条语句，拼接后仍逐条独立配对。
+    const SNAPSHOT_FOLD_FIXTURES: &[(&str, &str)] = &[
+        (
+            ".unwrap_or(Value::Null)",
+            "let before = serde_json::to_value(&existing).unwrap_or(Value::Null);\n",
+        ),
+        (
+            ".unwrap_or(serde_json::Value::Null)",
+            "let before = serde_json::to_value(&existing).unwrap_or(serde_json::Value::Null);\n",
+        ),
+        (
+            ".unwrap_or_else(|_| Value::Null)",
+            "let after = serde_json::to_value(&new).unwrap_or_else(|_| Value::Null);\n",
+        ),
+        (
+            ".unwrap_or_default()",
+            "let after = serde_json::to_value(&new).unwrap_or_default();\n",
+        ),
+        (".ok()", "let after = serde_json::to_value(&new).ok();\n"),
+    ];
+    const _: () = assert!(SNAPSHOT_FOLD_FIXTURES.len() == 5);
+
+    /// 审计快照的序列化失败不得被折成"这次变更前后都是空"（b157 项 4）。
+    ///
+    /// # 为什么这一族值得单独一把，而不是并进 `raw_sql_decoding_must_not_fold_errors`
+    ///
+    /// 那一把的量是**欠账表**（合法的缺省档很多，见 `common::raw_cell` 的 API 分界），
+    /// 而本把量的是**已经清零、且不得再长回来**的形状：快照内容是写进 `sys_audit_change`
+    /// 的对外可见事实（b157 项 5 写进代码的分界），"序列化不了"与"前后都是空"在库里
+    /// 逐字节同形 ⇒ 留痕页显示"无变更内容"而真实变更照常落库。零欠账表是刻意的：
+    /// 这一族没有任何合法保留理由（要不上抛、要走本通道留痕，两条都是合规写法）。
+    ///
+    /// # 四条腿各挡一种坏法，互不顶班
+    ///
+    /// ① 内容闸（真实树 0 处）挡"新写一处折成 Null"；
+    /// ② 活体正控（五支夹具逐支必须被抓）挡"needle 拼错 / 掩码把刀口吃掉"——
+    ///    ① 的"0 处"与"一条都没扫到"在报告里同形（前言 ⑥）；
+    /// ③ 承诺面（`SNAPSHOT_WIRING` 逐文件计数）与 ④ 双向对账挡"出口写好了、调用点各折各的"
+    ///    与"整段删除出口"（67(c)/㉔：只有"0 违规"没有"已知站点仍在"的锁，会在删除时保持绿）；
+    ///    ③ 是**下界**、④ 是**集合相等**，方向不同——新增文件未进集合时 ③ 一条都不红。
+    #[test]
+    fn audit_snapshot_serialization_must_be_traced() {
+        let mut problems: Vec<String> = Vec::new();
+        let forms = crate::common::audit_snapshot::FOLD_FORMS_REPLACED;
+
+        // 采集面与折叠族同根（`migration/src` 也进面：迁移侧同样会把序列化失败折成默认值，
+        // 而它的后果是一次性、不重试）。
+        let files = to_rel_pairs(prod_scan::prod_files(&scan_cfg(
+            SELF_EXCLUDE,
+            FOLD_SCAN_ROOTS,
+        )));
+        assert!(
+            files.len() > 300,
+            "采集面必须覆盖全仓生产码（实际 {} 个文件，过小说明遍历坏了）",
+            files.len()
+        );
+
+        // ② 先证刀口有牙，再谈 ① 的"0 处"。
+        let control_text: String = SNAPSHOT_FOLD_FIXTURES
+            .iter()
+            .map(|(_, code)| *code)
+            .collect();
+        let control = crate::common::fold_scan::sync_shape_hits(&control_text, "to_value(", forms);
+        assert_eq!(
+            control.len(),
+            SNAPSHOT_FOLD_FIXTURES.len(),
+            "五支合成折叠夹具必须逐支被抓（实得 {control:?}）⇒ 形态表或掩码坏了，\
+             此时真实树的「0 处」不得读成『没有折叠』"
+        );
+        for (index, (want, code)) in SNAPSHOT_FOLD_FIXTURES.iter().enumerate() {
+            // 逐支**单独**喂：`sync_shape_hits` 的结果按 needle 排序， concatenated 之后
+            // "第 i 条命中"与"第 i 支夹具"根本不对应——那时逐支点名判的是排序而不是牙。
+            let one = crate::common::fold_scan::sync_shape_hits(code, "to_value(", forms);
+            assert_eq!(
+                one.len(),
+                1,
+                "夹具 #{index}（{want}）必须恰被抓到一次，实得 {one:?}"
+            );
+            assert_eq!(
+                one[0].needle, *want,
+                "夹具 #{index} 必须由 {want} 这一支抓到 ⇒ 抓到别支就是巧合，这一支本身没有牙"
+            );
+        }
+
+        // ① 内容闸：真实树 0 处（无欠账表，见上方理由）。
+        // 接收者点数先算出来当"输入非空"的正控：一支都没扫到 ⇒ 是采集坏了，不是干净。
+        let receiver_sites: usize = files
+            .iter()
+            .map(|(_, text)| text.matches("to_value(").count())
+            .sum();
+        assert!(
+            receiver_sites > 0,
+            "生产码必须扫得到 `to_value(` 读点（实际 {receiver_sites}）⇒ 采集面坏了，本轮结论不作数"
+        );
+        for (rel, text) in &files {
+            let folds = crate::common::fold_scan::sync_shape_hits(text, "to_value(", forms);
+            if folds.is_empty() {
+                continue;
+            }
+            problems.push(format!(
+                "{rel} 把一次实体序列化失败折成空值 {n} 处：{where}\n  \
+                 失败之后谁能看见什么：留痕页显示「无变更内容」，而真实变更已在本事务内落库\n  \
+                 ⇒ 合规域里一条看不见的空洞。改走 `common::audit_snapshot::snapshot_or_null(&vo, \"<这次操作>\")`\n  \
+                 （失败照旧记 null，但 WARN 点名站点；要中止这次写则直接 `?` 上抛——两支都合规，折成默认值不合规）。",
+                n = folds.len(),
+                where = fold_positions(rel, text, &folds)
+            ));
+        }
+
+        // ③ 承诺面：13 个服务文件各自的接线点数下界。
+        for (rel, want) in SNAPSHOT_WIRING {
+            let text = prod_src(rel);
+            assert!(
+                !text.is_empty(),
+                "审计快照站点文件 {rel} 读不到生产码视图 ⇒ 采集面坏了，不得据此判任何结论"
+            );
+            let got = snapshot_wiring_count(&text);
+            if got < *want {
+                problems.push(format!(
+                    "{rel} 的 `audit_snapshot::snapshot_or_null(` 接线点实测 {got} 处，\
+                     承诺至少 {want} 处 ⇒ 有站点被退回就地折叠（出口还在、这一处不再留痕）"
+                ));
+            }
+        }
+
+        // ④ 双向对账：登记表集合必须**恰好**等于"生产码真的调用了通道"的文件集合。
+        // 与 ③ 方向不同：③ 只看"登记过的够不够"，④ 还看"有没有新增消费者没人登记"
+        // （通道存在、接线漏判 = 下一批的洞，前言 ⑮/⑬）。
+        let consumers: Vec<&str> = files
+            .iter()
+            .filter(|(_, text)| snapshot_wiring_count(text) > 0)
+            .map(|(rel, _)| rel.as_str())
+            .collect();
+        let registered: Vec<&str> = SNAPSHOT_WIRING.iter().map(|(rel, _)| *rel).collect();
+        // 一条表达式把"算"与"交出去"绑在一起：分成两句时 `drop(gaps)` 那种写法照样绿（⑮）。
+        problems.extend(face_reconciliation_problems(
+            &consumers,
+            &registered,
+            "audit_snapshot::snapshot_or_null(",
+            "`SNAPSHOT_WIRING`",
+        ));
+
+        assert!(
+            problems.is_empty(),
+            "审计快照序列化失败被折成「无变更内容」（{} 条问题）：\n{}",
+            problems.len(),
+            problems.join("\n")
+        );
+        let wired_total: usize = SNAPSHOT_WIRING.iter().map(|(_, want)| want).sum();
+        println!(
+            "审计快照通道：站点 {wired_total} 处承诺 / 消费者 {} 个文件（登记 {} 条）/ \
+             `to_value(` 读点 {receiver_sites} / 采集面 {} 文件 / 被替代形态 {} 支（夹具逐支被抓）",
+            consumers.len(),
+            registered.len(),
+            files.len(),
+            forms.len()
+        );
+    }
+
+    /// 上面那把的合成夹具必须与生产模块那张表同序同数，而它的**三条**接线反查必须各自可证伪。
+    ///
+    /// 立项形状（前言 ⑥/㉘）：内容闸只判"真实树 0 处"，那么 needle 拼错、掩码吃掉刀口、
+    /// 登记表少一行这三种坏法都不会产生红；把它们做成锁的，是这一条用例里**指定方向**的
+    /// 夹具与反证，而不是"我相信我写对了"。
+    #[test]
+    fn audit_snapshot_lock_legs_are_falsifiable_and_wired() {
+        let forms = crate::common::audit_snapshot::FOLD_FORMS_REPLACED;
+        // ① 夹具表与生产模块那张表**逐支同序**（单源：形态住在出口侧）。
+        //    只断总数会放过"顺序换了"——② 的逐支断言就会把别的支的牙记在这一支头上。
+        assert_eq!(
+            SNAPSHOT_FOLD_FIXTURES.len(),
+            forms.len(),
+            "夹具表必须与形态表逐支对齐（形态 {} 支 / 夹具 {} 支）",
+            forms.len(),
+            SNAPSHOT_FOLD_FIXTURES.len()
+        );
+        for (index, (needle, _)) in SNAPSHOT_FOLD_FIXTURES.iter().enumerate() {
+            assert_eq!(
+                *needle, forms[index],
+                "夹具 #{index} 的形态串必须等于出口侧表项 ⇒ 不等就是在两处各写一份（㉘）"
+            );
+        }
+
+        // ② 反证一：同一条语句里没有 `to_value(` ⇒ 不属于这一族。
+        //    放宽这一支等于把全仓任何一次 `unwrap_or_default()` 判成缺陷，结局是被放宽（⑯(c)）。
+        let unrelated = "let body = resp.text().await.unwrap_or_default();\n";
+        assert!(
+            crate::common::fold_scan::sync_shape_hits(unrelated, "to_value(", forms).is_empty(),
+            "与序列化无关的默认值不得算这一族"
+        );
+        // ③ 反证二：合规的上抛不得报——它是本通道**之外**的另一种正确结局。
+        let propagated = "let snap = serde_json::to_value(&vo)?;\n";
+        assert!(
+            crate::common::fold_scan::sync_shape_hits(propagated, "to_value(", forms).is_empty(),
+            "上抛不是折叠，报它等于把合规写法判成缺陷"
+        );
+        // ④ 反证三：注释里**引用**缺陷形状不得进面（⑬：刀口只能落在代码上）。
+        //    本仓的模块文档与这条判据的说明都会写出改造前的样子，读原文就会每轮红在自己人身上。
+        let commented = "// 改造前：let b = serde_json::to_value(&existing).unwrap_or(Value::Null);\n\
+                         let a = 1;\n";
+        assert!(
+            crate::common::fold_scan::sync_shape_hits(commented, "to_value(", forms).is_empty(),
+            "注释里的历史形状不是缺陷"
+        );
+        // 同一支落在代码上必须照常抓到（防"读不到"读成"合规"）
+        let real = "// 注释\nlet b = serde_json::to_value(&existing).unwrap_or(Value::Null);\n";
+        let hits = crate::common::fold_scan::sync_shape_hits(real, "to_value(", forms);
+        assert_eq!(hits.len(), 1, "代码里的折叠必须抓到，实得 {hits:?}");
+
+        // ⑤ 接线反查之一：③④ 两条腿的结果必须真被交进结论。
+        // 作用域收窄到判据自己的函数体（㉔②：这些字面串在本文件别处也出现，按全文
+        // `contains` 会匹配到这条用例自己而恒绿）。
+        let text = include_str!("api_contract_guard.rs");
+        let body = prod_scan::fn_body(text, "fn audit_snapshot_serialization_must_be_traced()")
+            .expect("取不到那条判据的函数体 ⇒ 它被改名或整段删除，这两条腿已经没人接线");
+        assert!(
+            body.contains("problems.extend(face_reconciliation_problems("),
+            "双向对账的结果必须被交进结论（纯函数有牙但没人咬 = 没接线，⑮）"
+        );
+        assert!(
+            body.contains("snapshot_wiring_count(&text)"),
+            "承诺面计数必须被交进结论 ⇒ 摘掉它，整段删除出口仍然只会被 ④ 的集合方向抓到，\
+             而\"删掉一个文件里的一处\"在两处都看不见"
+        );
+        // ⑥ 接线反查之二：内容闸①那条循环的 `problems.push` 同样必须被交进结论。
+        //     前两条反查管的是③④，而①是"循环体里 push 一条"的形状：把它换成
+        //     `let _ = format!(..)` 后，"真实树 0 处"退化成一个**不产生任何 problem 的空循环**——
+        //     整段删除出口（④ 抓到）与"一处退回折叠"（① 本该抓到）从此共用同一个盲区。
+        //     匹配取**去空白后的 token 序列**（⑰：`cargo fmt` 的折行不得决定判据）。
+        let squeezed = nospace(&body);
+        assert!(
+            squeezed.contains(&nospace(
+                "problems.push(format!(\n                \"{rel} 把一次实体序列化失败折成空值"
+            )),
+            "折叠站点必须被交进结论 ⇒ 摘掉那句 push 后，内容闸只在报告里数问题、不再制造问题（⑮）"
         );
     }
 

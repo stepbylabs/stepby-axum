@@ -721,7 +721,7 @@ pub fn normalize_step(input: StepInput<'_>) -> Result<StepSeed, ServiceError> {
         if filtered.is_empty() {
             None
         } else {
-            serde_json::to_string(&filtered).ok()
+            crate::common::json_text::to_json_text_opt(&filtered, "recording_header_import")
         }
     });
 
@@ -752,7 +752,7 @@ pub fn build_script(
     recording: &RecordingModel,
     steps: &[StepModel],
     base_url: &str,
-) -> String {
+) -> Result<String, ServiceError> {
     let base = base_url.trim_end_matches('/');
     match format {
         ScriptFormat::Curl => {
@@ -793,7 +793,7 @@ pub fn build_script(
                 }
                 s.push('\n');
             }
-            s
+            Ok(s)
         }
         ScriptFormat::Http => {
             let mut s = String::new();
@@ -829,7 +829,7 @@ pub fn build_script(
                 }
                 s.push('\n');
             }
-            s
+            Ok(s)
         }
         ScriptFormat::Json => {
             let steps_json: Vec<serde_json::Value> = steps
@@ -855,13 +855,26 @@ pub fn build_script(
                     })
                 })
                 .collect();
-            serde_json::to_string_pretty(&serde_json::json!({
+            // 导出件是"导出 → 导入 → 真跑"这条链的**输入**：交 `{}` 会被导入侧读成"这份
+            // 快照本来就没有步骤"，于是文件看起来完整、重放零步骤，而界面写着导出成功
+            // （b148 实测过的同一族）。这一支不降级。
+            let snapshot = serde_json::json!({
                 "name": recording.name,
                 "description": recording.description,
                 "baseUrl": base,
                 "steps": steps_json,
-            }))
-            .unwrap_or_else(|_| "{}".to_string())
+            });
+            crate::common::json_text::to_pretty_json_text_opt(&snapshot, "recording_export_json")
+                .map_or_else(
+                    // 留痕由通道做（站点 `recording_export_json`），这里只决定"对外说什么话"：
+                    // 没有这份导出件，比交一份空的导出件诚实。
+                    || {
+                        Err(ServiceError::internal(&crate::tr!(
+                            "error.common.process_failed"
+                        )))
+                    },
+                    Ok,
+                )
         }
     }
 }
@@ -1375,7 +1388,7 @@ impl OpRecordingService {
                 "This recording has no steps to export",
             )));
         }
-        let content = build_script(format, &detail.recording, &detail.steps, base_url);
+        let content = build_script(format, &detail.recording, &detail.steps, base_url)?;
         let filename = format!(
             "recording-{}-{}.{}",
             detail.recording.recording_id,

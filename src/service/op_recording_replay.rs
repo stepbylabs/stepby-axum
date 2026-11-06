@@ -369,8 +369,13 @@ impl OpRecordingReplayService {
         // detail_json 有三种事实：从未写（None）/ 真跑了 0 步（"[]"）/ 读不出来（脏数据或
         // 结构变更）。原先的 `.ok().unwrap_or_default()` 把第三种折成第二种 ⇒ 抽屉显示"0 步"
         // 而 succeeded/failed 仍有数，即"读失败被显示成没有"（㊷①）在后端的断面。
+        //
+        // `None` 现在也有两种来路（b157 项 10）：这一步从来没跑到（三列计数都是 0）与
+        // **序列化失败交出 NULL**。后者配上非零计数就是同一句谎话的另一个形状，所以按
+        // "计数说有话、明细说没话"判成读不出来，而不是按"没跑过"判成空。
+        let counted = run.succeeded + run.failed + run.skipped;
         let (steps, steps_unreadable) = match run.detail_json.as_deref() {
-            None => (Vec::new(), false),
+            None => (Vec::new(), counted > 0),
             Some(raw) => match serde_json::from_str::<Vec<StepOutcome>>(raw) {
                 Ok(v) => (v, false),
                 Err(e) => {
@@ -589,15 +594,10 @@ async fn execute_steps(
                 .await,
         );
 
-        // 中途把结论写进 detail_json：任务被中断时，已跑完的步骤仍可归因
-        let detail = serde_json::to_string(&outcomes).ok();
-        if detail.is_none() {
-            // 序列化失败不得折成 "[]"：那会把已跑完的 N 步证据换成"没有步骤"（b90⑤）
-            tracing::warn!(
-                run_id,
-                "回放逐步明细序列化失败：本拍跳过该列，保留上一拍的值"
-            );
-        }
+        // 中途把结论写进 detail_json：任务被中断时，已跑完的步骤仍可归因。
+        // 失败 ⇒ None ⇒ `NotSet`（本列保持上一拍的值）；不得折成 "[]"——那会把已跑完的
+        // N 步证据换成"没有步骤"（b90⑤）。留痕由通道给，站点名可归因。
+        let detail = crate::common::json_text::to_json_text_opt(&outcomes, "recording_step_detail");
         trace_task_write(
             "update_run",
             run_id,
@@ -711,8 +711,11 @@ async fn settle_run(
         failed: Set(failed),
         skipped: Set(skipped),
         finished_at: Set(finished_at),
-        detail_json: Set(Some(
-            serde_json::to_string(&outcomes).unwrap_or_else(|_| "[]".to_string()),
+        // 失败 ⇒ NULL 而不是 `"[]"`：后者断言"这一步没跑过任何环节"，而 succeeded/failed
+        // 两列当时已经落库，两份事实在同一行里互相矛盾（㊷①的后端断面）。
+        detail_json: Set(crate::common::json_text::to_json_text_opt(
+            &outcomes,
+            "recording_run_detail",
         )),
         ..Default::default()
     })
@@ -1104,7 +1107,8 @@ mod tests {
             &recording(),
             &steps,
             "http://127.0.0.1:8080/",
-        );
+        )
+        .expect("Curl 导出只拼接字符串，不经过序列化通道，不可能失败");
         assert!(script.starts_with("#!/usr/bin/env bash"));
         assert!(script.contains("set -euo pipefail"), "脚本必须遇错即停");
         assert!(
@@ -1123,7 +1127,8 @@ mod tests {
     #[test]
     fn http_script_uses_variables_and_base() {
         let steps = vec![step(1, "POST", "/system/dept", Some("{}"))];
-        let script = build_script(ScriptFormat::Http, &recording(), &steps, "http://h:1");
+        let script = build_script(ScriptFormat::Http, &recording(), &steps, "http://h:1")
+            .expect("Http 导出只拼接字符串，不经过序列化通道，不可能失败");
         // 定义侧 @base / @token，引用侧 {{base}} / {{token}}——这是 .http 文件的真实语法，
         // 写成 {base} 或 {base 客户端不会替换，脚本会打到字面地址上。
         assert!(script.contains("@base = http://h:1"));
@@ -1145,7 +1150,8 @@ mod tests {
         with_meta.headers_json = Some(r#"{"accept":"application/json"}"#.to_string());
         with_meta.extract_json = Some(r#"{"deptId":"data.deptId"}"#.to_string());
         let steps = vec![with_meta];
-        let script = build_script(ScriptFormat::Json, &recording(), &steps, "http://h:1");
+        let script = build_script(ScriptFormat::Json, &recording(), &steps, "http://h:1")
+            .expect("导出必须给出真实内容，失败时上抛而不是交空快照");
         let parsed: serde_json::Value = serde_json::from_str(&script).expect("必须是合法 JSON");
         assert_eq!(parsed["steps"].as_array().map(|a| a.len()), Some(1));
         assert_eq!(parsed["baseUrl"], "http://h:1");
@@ -1162,12 +1168,10 @@ mod tests {
         );
         // 反向：没有这两项的步骤不得凭空造出空对象（导入端要能区分「没有」与「空」）
         let plain = vec![step(2, "GET", "/system/dept", None)];
-        let parsed_plain: serde_json::Value = serde_json::from_str(&build_script(
-            ScriptFormat::Json,
-            &recording(),
-            &plain,
-            "http://h:1",
-        ))
+        let parsed_plain: serde_json::Value = serde_json::from_str(
+            &build_script(ScriptFormat::Json, &recording(), &plain, "http://h:1")
+                .expect("导出必须给出真实内容，失败时上抛而不是交空快照"),
+        )
         .expect("合法 JSON");
         assert!(parsed_plain["steps"][0]["headers"].is_null());
         assert!(parsed_plain["steps"][0]["extractJson"].is_null());

@@ -21,6 +21,7 @@ use utoipa::{IntoParams, ToSchema};
 use crate::common::error::ServiceError;
 use crate::common::page::{PageDomain, default_page_num, default_page_size};
 use crate::common::sort::{self, SortOrder};
+use crate::common::store_outcome::{self, CacheRead, Site};
 use crate::entity::sys_rate_limit::{
     ActiveModel as SysRateLimitActiveModel, Column as RateLimitColumn, Model as SysRateLimitModel,
 };
@@ -412,10 +413,13 @@ impl SysRateLimitService {
         }
 
         // 1. 尝试从共享存储读取（R8-CONC-013：命令级超时已内建于 store 实现层，
-        //    防止存储挂起导致请求阻塞；错误/超时 → 未命中，降级到 DB）
-        let cached: Option<String> = self.store.get(&key).await.ok().flatten();
+        //    防止存储挂起导致请求阻塞；错误/超时 → 回源 DB）。`Miss` 与 `Unavailable`
+        //    在这一层同向降级，但**不得在观测面上合并**：档位读不出来时每个请求都退回查 DB，
+        //    正确性还在、延迟与 DB 压力变了——运维必须能看见"这一轮共享存储没帮上忙"（b157 项 9）。
+        let cached =
+            store_outcome::read_key(self.store.as_ref(), &key, Site::RateLimitCacheRead).await;
 
-        if let Some(val) = cached
+        if let CacheRead::Hit(val) = cached
             && let Ok(cached_config) = serde_json::from_str::<RateLimitConfigCached>(&val)
         {
             let tier: RateLimitTier = cached_config.into();
@@ -429,7 +433,7 @@ impl SysRateLimitService {
             self.cleanup_local_cache();
             return Ok(tier);
         }
-        // 反序列化失败或缓存未命中，继续查 DB（缓存损坏时后续会覆盖）
+        // 反序列化失败、缓存未命中或**读不出来**，继续查 DB（缓存损坏时后续会覆盖）
 
         // 2. 查 DB：先精确匹配 route_pattern=route（且 enabled=true），未命中则用 "*"
         //    `own_tier` 记录**是否命中了本路由自己的档位**——中间件据此决定分桶口径：

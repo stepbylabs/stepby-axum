@@ -328,9 +328,7 @@ impl AiService {
                 question.into(),
                 sql.into(),
                 tables.join(",").into(),
-                serde_json::to_string(columns)
-                    .unwrap_or_else(|_| "[]".into())
-                    .into(),
+                crate::common::json_text::to_json_text(columns, "ai_history_columns", "[]").into(),
                 (rows_count as i64).into(),
                 (duration_ms as i64).into(),
                 (if success { "1" } else { "0" }).into(),

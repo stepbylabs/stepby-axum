@@ -1,9 +1,16 @@
 // stepby-axum/src/common/mod.rs
 
+// 审计快照序列化的唯一出口：`to_value(..).unwrap_or(Value::Null)` 那 31 处的替代——
+// 序列化失败可以降级成 null，但必须留痕点名是哪个站点（立案理由见该模块文档）。
+pub mod audit_snapshot;
 pub mod background;
 // 批量操作入参归一（去重保序的唯一实现；重复 id 不得被判成"不存在"）
 pub mod batch_ids;
 pub mod clear_fields;
+// 策略类配置键（强改密闸门 / 口令有效期 / 登录 IP 名单 / 告警阈值）读取结局的单一通道：
+// 「读出来了有值 / 读出来了没这行 / 读不出来」三态不得折叠，抖动时沿用最后一次成功读取的
+// 策略而不是悄悄落回默认档（立案理由见该模块文档）。
+pub mod config_policy;
 pub mod constants;
 pub mod cron_compat;
 pub mod custom_scope;
@@ -28,6 +35,8 @@ pub mod http_download;
 pub mod http_status;
 pub mod i18n;
 pub mod image;
+// 序列化出「一段 JSON 文本」这一步失败的单一通道（脱敏出口绝不交原文、落库空载荷必须点名）
+pub mod json_text;
 // 出站 HTTP 客户端构造的单一事实源（系统信任库缺失时回落内嵌根证书，构造期绝不 panic）
 pub mod outbound_client;
 // 出站错误响应体的读取/遮蔽/截断单一通道（"读不到"不得折成空串）

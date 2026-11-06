@@ -291,22 +291,24 @@ impl MigrationTrait for Migration {
             };
             conn.execute_unprepared(&sql).await?;
         }
-        // 删菜单种子（幂等：IF EXISTS 仅 PG/SQLite 支持，MySQL 用 DELETE 影响行数容忍 0）
+        // 删菜单种子。
+        // b157 订正（原注释说"MySQL 用 DELETE 影响行数容忍 0"）：**三方言的 DELETE 命中 0 行
+        // 都不是错误**，所以这里原先的 `let _ =` 一件正向的事都没买到，只买到了"真故障静默"
+        // （外键约束、表缺失、权限不足一律看不见）。回滚没做完却被记成"已回滚"，
+        // 下一次 `up()` 会带着同样的显式 `menu_id` 重播 ⇒ 主键冲突，而那条错误指不回这里。
         let menu_ids = AUDIT_MENU_ROWS
             .iter()
             .map(|(id, ..)| id.to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        let _ = conn
-            .execute_unprepared(&format!(
-                "DELETE FROM sys_role_menu WHERE menu_id IN ({menu_ids})"
-            ))
-            .await;
-        let _ = conn
-            .execute_unprepared(&format!(
-                "DELETE FROM sys_menu WHERE menu_id IN ({menu_ids})"
-            ))
-            .await;
+        conn.execute_unprepared(&format!(
+            "DELETE FROM sys_role_menu WHERE menu_id IN ({menu_ids})"
+        ))
+        .await?;
+        conn.execute_unprepared(&format!(
+            "DELETE FROM sys_menu WHERE menu_id IN ({menu_ids})"
+        ))
+        .await?;
         // 删表（加列不回滚：SQLite 不支持 DROP COLUMN，保持"迁移只进不退"惯例）
         conn.execute_unprepared("DROP TABLE IF EXISTS sys_audit_change")
             .await?;

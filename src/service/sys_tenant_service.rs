@@ -1674,7 +1674,7 @@ impl SysTenantService {
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(now));
         // 审计合规域：变更前快照（tenant 此前为 clone().into()，本行仍持有完整改前行）
-        let before_snapshot = serde_json::to_value(&tenant).unwrap_or(serde_json::Value::Null);
+        let before_snapshot = crate::common::audit_snapshot::snapshot_or_null(&tenant, "edit");
         // 事务：租户行更新 + 审计留痕 + 根部门同步原子化
         // （根部门同步原在事务外独立写，存在"租户行已提交、根部门同步失败"的
         //   不一致窗口——本轮一并修复并接入审计留痕）
@@ -1687,7 +1687,7 @@ impl SysTenantService {
             Some(dept_id) => {
                 let dept = self.dept_repo.base().find_by_id(dept_id).await?;
                 dept.map(|dept| {
-                    let before = serde_json::to_value(&dept).unwrap_or(serde_json::Value::Null);
+                    let before = crate::common::audit_snapshot::snapshot_or_null(&dept, "edit");
                     let (existing_leader, existing_phone, existing_email) =
                         (dept.leader.clone(), dept.phone.clone(), dept.email.clone());
                     let mut dam: sys_dept::ActiveModel = dept.into();
@@ -1898,7 +1898,7 @@ impl SysTenantService {
         // 域名 + 租户自建菜单，任一失败整体回滚，避免部分级联的部分成功状态。
         // 返回角色软删行数仅用于日志。
         // 审计合规域：变更前快照（tenant 此后仍被引用，快照独立持有改前行状态）
-        let before_snapshot = serde_json::to_value(&tenant).unwrap_or(serde_json::Value::Null);
+        let before_snapshot = crate::common::audit_snapshot::snapshot_or_null(&tenant, "remove");
         let tenant_repo = self.tenant_repo.clone();
         let tid = tenant_id;
         let operator_name = operator.to_string();

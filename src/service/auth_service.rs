@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use totp_rs::{Algorithm, Builder, Secret};
 use utoipa::ToSchema;
 
+use crate::common::config_policy::{self, PolicySlot};
 use crate::common::constants::SECS_PER_HOUR;
 use crate::common::error::ServiceError;
 use crate::config::{JwtConfig, Settings, TenantColumnMode, TenantFilterMode};
@@ -280,6 +281,53 @@ pub struct LoginContext<'a> {
 
 // ==================== Service 实现 ====================
 
+/// 登录/注册面三个策略键的快照槽位（b157 项 1：读不出来 ⇒ 沿用本作用域最后一次成功读取的值）。
+///
+/// 为什么这三个也走通道：
+/// - `sys.login.blackIPList` 读不出来时旧形状 `return Ok(())` ⇒ **名单整条不生效**，被拉黑的
+///   IP 照常登录（AGENTS 铁律「范围读失败不得回退成不限制」在登录面上的断面）；
+/// - `sys.account.captchaEnabled` 读不出来 ⇒ 折成"缺行"落默认 `true`，方向偏安全但**管理员
+///   显式关掉的验证码会在一次抖动后自己回来**（用户侧症状：突然要多输一次验证码，无人能归因）；
+/// - `sys.account.registerUser` 读不出来 ⇒ 折成默认 `false`，方向偏安全，但已开放的注册入口
+///   会随抖动忽开忽关（同一份配置，两种结局，界面不报错）。
+///
+/// 快照按作用域分片，所以抖动中的租户 B 不会沿用租户 A 的开关（见 `common::config_policy` 模块注释）。
+static CAPTCHA_SLOT: PolicySlot<bool> = PolicySlot::new();
+static REGISTER_SLOT: PolicySlot<bool> = PolicySlot::new();
+static BLACK_IP_SLOT: PolicySlot<Option<String>> = PolicySlot::new();
+static FIELD_PERM_SLOT: PolicySlot<bool> = PolicySlot::new();
+
+/// 验证码开关键名（默认开 = 安全态）。
+const CAPTCHA_ENABLED_CONFIG_KEY: &str = "sys.account.captchaEnabled";
+/// 注册开关键名（默认关 = 安全态）。
+const REGISTER_USER_CONFIG_KEY: &str = "sys.account.registerUser";
+
+/// 一个布尔型策略开关的解析口径：`explicit_true` 决定"什么算开"。
+///
+/// 两条既有规则逐字保留（`!eq_ignore_ascii_case("false")` 与 `eq_ignore_ascii_case("true")`）——
+/// 验证码是"非 false 即开"，注册是"非 true 即关"。这不是风格差异而是**默认方向差异**，
+/// 所以做成参数而不是统一成一个。
+fn parse_bool_flag(raw: Option<&str>, explicit_true: bool) -> bool {
+    match (raw, explicit_true) {
+        (Some(v), true) => v.trim().eq_ignore_ascii_case("true"),
+        (Some(v), false) => !v.trim().eq_ignore_ascii_case("false"),
+        // 读出来了但没有这一行 ⇒ 各自的文档默认档（与改造前的 `_ =>` 分支同值）
+        (None, true) => false,
+        (None, false) => true,
+    }
+}
+
+/// 黑名单原文 → 生效名单：`None`（没这一行，或值为空白）= **没有名单**；`Some` = 名单原文。
+///
+/// 抽成纯函数的理由：`Some("")` 与 `None` 在下游必须同形（都放行），而"空串被当成一份
+/// 名单"会让 `split` 出来零条规则、命中判定恒 false——结果一样但形状不同，判据只能由
+/// 直接喂两种输入来钉（AGENTS ㉓：夹具的形状必须等于生产码真实产出的形状）。
+fn blacklist_list(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
 /// 认证服务（不依赖任何 Web 类型）
 ///
 /// 持有 4 个 Service/Repository：
@@ -333,21 +381,25 @@ impl AuthService {
     /// H-4：通过 SysConfigService 的 Redis cache-aside 缓存读取，减少登录流程 DB 查询。
     ///
     /// 返回规则：
-    /// - 配置不存在或读取失败：默认 true（安全失败，偏向开启验证码）
+    /// - 配置不存在：默认 true（安全失败，偏向开启验证码）
     /// - 配置值为 "false"（不区分大小写）：返回 false
     /// - 其他值：返回 true
+    /// - **读不出来**：沿用本作用域最后一次成功读取的值（`common::config_policy`）——
+    ///   管理员显式关掉的验证码不得被一次抖动打开，反之亦然。
     ///
     /// 多租户 Phase 3：`tenant_id` 为 host 解析出的租户上下文（匿名路径无登录态）。
     /// 该键属 platform_only，租户层无覆盖行，实际回落平台默认层；传租户 ID 保证语义一致。
     async fn is_captcha_enabled(&self, tenant_id: Option<i64>) -> bool {
-        match self
-            .config_service
-            .get_config_value_by_key_cached("sys.account.captchaEnabled", tenant_id)
-            .await
-        {
-            Ok(Some(val)) => !val.eq_ignore_ascii_case("false"),
-            _ => true,
-        }
+        config_policy::read(
+            &CAPTCHA_SLOT,
+            CAPTCHA_ENABLED_CONFIG_KEY,
+            &self.config_service,
+            tenant_id,
+            parse_bool_flag(None, false),
+            |raw| parse_bool_flag(raw, false),
+        )
+        .await
+        .value
     }
 
     /// 读取注册开关（sys_config.sys.account.registerUser）
@@ -355,21 +407,24 @@ impl AuthService {
     /// H-4：通过 SysConfigService 的 Redis cache-aside 缓存读取，减少注册流程 DB 查询。
     ///
     /// 返回规则（P0-R12-001）：
-    /// - 配置不存在或读取失败：默认 false（安全失败：配置缺失时禁止注册）
+    /// - 配置不存在：默认 false（安全失败：配置缺失时禁止注册）
     /// - 配置值为 "true"（不区分大小写）：返回 true
     /// - 其他值：返回 false
+    /// - **读不出来**：沿用本作用域最后一次成功读取的值（同上，开关不随抖动翻转）。
     ///
     /// 多租户 Phase 3：`tenant_id` 为 host 解析出的租户上下文；该键属 platform_only，
     /// 租户层无覆盖行，实际回落平台默认层。
     async fn is_register_enabled(&self, tenant_id: Option<i64>) -> bool {
-        match self
-            .config_service
-            .get_config_value_by_key_cached("sys.account.registerUser", tenant_id)
-            .await
-        {
-            Ok(Some(val)) => val.eq_ignore_ascii_case("true"),
-            _ => false,
-        }
+        config_policy::read(
+            &REGISTER_SLOT,
+            REGISTER_USER_CONFIG_KEY,
+            &self.config_service,
+            tenant_id,
+            parse_bool_flag(None, true),
+            |raw| parse_bool_flag(raw, true),
+        )
+        .await
+        .value
     }
 
     /// 能力位 `auth.webauthn` 的**平台层**姿态（与 `WebauthnService::ensure_enabled` 同一判据）。
@@ -554,19 +609,25 @@ impl AuthService {
     /// 命中 ⇒ 写失败登录日志 + 拒绝。
     ///
     /// - 分隔符：逗号 / 分号 / 换行 / 空白（对齐参数页多值录入习惯）；
-    /// - fail-open：键缺失/读取失败 ⇒ 放行（黑名单是附加防线，密码校验/限流/
-    ///   账号锁定仍生效；与 RuoYi 原版语义一致）；
+    /// - **键缺失** ⇒ 放行（黑名单是附加防线，密码校验/限流/账号锁定仍生效；与 RuoYi
+    ///   原版语义一致）；**读不出来** ⇒ 沿用本作用域最后一次成功读取的名单（b157 项 1）：
+    ///   旧形状 `_ => return Ok(())` 让一次 Redis 抖动把黑名单整层关掉，被拉黑的 IP 照常
+    ///   登录而界面、日志、`/metrics` 三层同时全绿——AGENTS 铁律「范围读失败不得回退成
+    ///   不限制」在登录面上的断面（前两处是 b74 B5 的删除请求集与保留期清理）；
     /// - 对外文案 `error.auth.ip_blacklisted`（"网络环境不允许"——不给攻击者
     ///   确认名单命中的信号），日志侧用 `log.auth.ip_blacklisted`（可诊断）。
     async fn enforce_ip_blacklist(&self, ctx: &LoginContext<'_>) -> Result<(), ServiceError> {
-        let list = match self
-            .config_service
-            .get_config_value_by_key_cached(governance::SYS_LOGIN_BLACK_IP_LIST, None)
-            .await
-        {
-            Ok(Some(v)) if !v.trim().is_empty() => v,
-            _ => return Ok(()),
-        };
+        let list = config_policy::read(
+            &BLACK_IP_SLOT,
+            governance::SYS_LOGIN_BLACK_IP_LIST,
+            &self.config_service,
+            None,
+            None,
+            blacklist_list,
+        )
+        .await
+        .value;
+        let Some(list) = list else { return Ok(()) };
         let blocked = list
             .split([',', ';', '\n', '\r', ' '])
             .map(str::trim)
@@ -1506,17 +1567,15 @@ impl AuthService {
         // （口令最后一次"作为知识交付给用户"的时刻；随机不可知口令的账号该列为 NULL ⇒ 不过期）。
         // 这一位**只报事实**，是否据此强制由下面的总闸 `forceFirstLoginChangePwd` 决定，
         // 因此运维可以先开天数观察下发情况，再开强闸门禁（三段台阶，默认全关）。
-        let expire_days = crate::common::pwd_policy::parse_expire_days(
-            self.config_service
-                .get_config_value_by_key_cached(
-                    crate::common::pwd_policy::PWD_EXPIRE_DAYS_CONFIG_KEY,
-                    Some(operator_tid),
-                )
-                .await
-                .ok()
-                .flatten()
-                .as_deref(),
-        );
+        //
+        // 读侧走 `common::pwd_policy` 的**共享槽位**（与 `middleware/pwd_gate.rs` 同一个
+        // `PolicySlot<i64>`）：这里与闸门读的是同一个键，两份槽位 = 两份真相——一次抖动就可能
+        // 让闸门按 90 天拦人、而这里按 0 天说"不必改密"（b157 项 1）。
+        let expire_days = crate::common::pwd_policy::resolve_expire_days(
+            &self.config_service,
+            Some(operator_tid),
+        )
+        .await;
         let is_password_expired = crate::common::pwd_policy::password_expired(
             crate::common::datetime::now_naive(),
             user.pwd_update_time,
@@ -1527,19 +1586,14 @@ impl AuthService {
         // （初始密码未修改 || 口令过期）时置 true，前端据此强制跳转改密页；
         // 服务端是否据此**拦截**另由 `sys.user.pwdChangeGate` 决定
         // （middleware/pwd_gate.rs，与这里共用 `common::pwd_policy` 判据，不抄第二份口径）。
-        // 开关查询失败按关闭态处理（fail-safe：不明确的姿态不拦截用户）。
-        let force_pwd_change_enabled = match self
-            .config_service
-            .get_config_value_by_key_cached(
-                crate::common::pwd_policy::FORCE_PWD_CHANGE_CONFIG_KEY,
-                Some(operator_tid),
-            )
-            .await
-        {
-            // 显式 "true" 才开启（fail-safe：缺省/失败/任意其它值一律按关闭态，不误拦用户）
-            Ok(Some(val)) => val.eq_ignore_ascii_case("true"),
-            _ => false,
-        };
+        // 读不出来 ⇒ 沿用本租户最后一次已生效的姿态（共享槽位，同上一条）：旧注释写的
+        // "查询失败按关闭态处理（fail-safe：不明确的姿态不拦截用户）"是**折成默认**的说法，
+        // 它让一次抖动把管理员显式开启的强改密整层关掉而 `/getInfo` 照常返回 200。
+        let force_pwd_change_enabled = crate::common::pwd_policy::resolve_force_change(
+            &self.config_service,
+            Some(operator_tid),
+        )
+        .await;
         let must_change_password = crate::common::pwd_policy::must_change_password(
             force_pwd_change_enabled,
             user.must_change_pwd.as_deref(),
@@ -1577,20 +1631,26 @@ impl AuthService {
         // SSO 关闭时 OIDC 端点不注册 ⇒ 入口同步隐藏。
         let show_sso_grants = self.config.sso.enabled;
         // 角色管理「字段权限」入口决策：与 `sys_role_field_perm_service::ensure_enabled`
-        // 开关链**同源同判据**——第一层平台 `sys_config` 开关（fail-safe 关闭）+
-        // 第二层租户能力位 `role.field_perm`（平台操作者恒可用，由平台开关统一管姿态）。
+        // 开关链**同源同判据**——第一层平台 `sys_config` 开关 + 第二层租户能力位
+        // `role.field_perm`（平台操作者恒可用，由平台开关统一管姿态）。
+        //
+        // 第一层的失败姿态与写侧**刻意不同**，这不是口径漂移而是两个动作的代价不对称：
+        // - 写侧（`platform_switch` 上抛 `Err` ⇒ `Unreadable` ⇒ 500）：读不出来时**不得**让人
+        //   改动一份"是否裁剪"的授权矩阵，拒绝是唯一诚实的结局；
+        // - 这里（入口显隐）：读不出来时沿用平台层最后一次成功读取的值 ⇒ 管理员开着的入口
+        //   不因一次抖动消失（旧形状 `_ => false` 正是把"读不出来"折成"功能没开"，
+        //   用户会去提工单要求开启一个本来已经开启的功能——AGENTS 条目 68(f)）。
         let show_field_perm = {
-            let platform_on = match self
-                .config_service
-                .get_config_value_by_key_cached(
-                    crate::service::sys_role_field_perm_service::FIELD_PERM_ENABLED_CONFIG_KEY,
-                    None,
-                )
-                .await
-            {
-                Ok(Some(val)) => val.trim().eq_ignore_ascii_case("true"),
-                _ => false,
-            };
+            let platform_on = config_policy::read(
+                &FIELD_PERM_SLOT,
+                crate::service::sys_role_field_perm_service::FIELD_PERM_ENABLED_CONFIG_KEY,
+                &self.config_service,
+                None,
+                false,
+                |raw| raw.is_some_and(|v| v.trim().eq_ignore_ascii_case("true")),
+            )
+            .await
+            .value;
             if !platform_on {
                 false
             } else if operator_tid == 0 {
@@ -1601,7 +1661,9 @@ impl AuthService {
                         f.mode(crate::service::sys_role_field_perm_service::FIELD_PERM_FEATURE_KEY)
                             != crate::common::features::FEATURE_OFF
                     }
-                    // 查询失败 fail-closed：不明确的姿态不下发入口
+                    // 能力集读不出来 ⇒ 不下发入口。这一支**不**走快照：能力位由套餐写路径
+                    // 实时收敛（改套餐即失效本缓存），沿用旧值可能把已被收回的能力继续放出，
+                    // 而入口消失的代价只是一次刷新——方向取"少给一个入口"而不是"多给一个"。
                     Err(_) => false,
                 }
             }
@@ -3555,5 +3617,52 @@ mod tests {
         );
         // 对照：空串既不是 None 也不是数值 ⇒ 同一 fail-closed 分支
         assert_eq!(fail_count_from_store(Some(String::new()), max), (max, true));
+    }
+    /// b157 项 1：两个布尔开关的解析口径**各自保留**——验证码是"非 `false` 即开"，
+    /// 注册是"非 `true` 即关"。这两条方向相反且都不该被"统一"掉：统一成显式 true 会让
+    /// 存量部署的验证码在一次抖动后自己关掉（等于把安全态关掉），统一成非 false 会把
+    /// 注册入口默认放开。缺行 ⇒ 各自的文档默认档。
+    #[test]
+    fn bool_flags_keep_their_own_default_direction() {
+        // 显式 true 档（注册开关）：只有字面 true 算开
+        assert!(parse_bool_flag(Some("true"), true));
+        assert!(
+            parse_bool_flag(Some(" TRUE "), true),
+            "大小写与空白都算显式开"
+        );
+        assert!(
+            !parse_bool_flag(Some("1"), true),
+            "非字面 true 一律关：注册默认不开"
+        );
+        assert!(!parse_bool_flag(Some("false"), true));
+        assert!(
+            !parse_bool_flag(None, true),
+            "缺行 ⇒ 该开关的文档默认档 = 关"
+        );
+        // 非显式 false 档（验证码开关）：除字面 false 之外都算开
+        assert!(!parse_bool_flag(Some("false"), false));
+        assert!(!parse_bool_flag(Some(" FALSE "), false));
+        assert!(parse_bool_flag(Some("true"), false));
+        assert!(
+            parse_bool_flag(Some("1"), false),
+            "既有语义：非 false 即开，垃圾值不得关掉防线"
+        );
+        assert!(parse_bool_flag(None, false), "缺行 ⇒ 验证码默认开 = 安全态");
+    }
+
+    /// b157 项 1：黑名单原文的三种输入必须给出两种**可区分**的结论——
+    /// 没这一行与空白值都是"没有名单"，有值是"名单原文"。判据不是"结果对不对"而是
+    /// "空串会不会被当成一份名单传下去"：那样的话 `split` 出零条规则、命中恒 false，
+    /// 结局与放行同形但形状不同，下一次改动就可能把它读成"名单里有东西"。
+    #[test]
+    fn blacklist_list_separates_absent_blank_and_value() {
+        assert_eq!(blacklist_list(None), None);
+        assert_eq!(blacklist_list(Some("")), None);
+        assert_eq!(blacklist_list(Some("   ")), None, "纯空白不得成为一份名单");
+        assert_eq!(
+            blacklist_list(Some(" 10.0.0.1,10.0.0.2 ")).as_deref(),
+            Some("10.0.0.1,10.0.0.2"),
+            "有值必须原样交出去（两端空白清掉、中间分隔不动）"
+        );
     }
 }

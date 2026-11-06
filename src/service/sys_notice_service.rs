@@ -670,7 +670,8 @@ impl SysNoticeService {
         let existing_title_for_push = existing.notice_title.clone();
         let existing_content_for_push = existing_content.clone();
         // 审计合规域：变更前快照（必须在 existing 被 move 进 ActiveModel 之前计算）
-        let before_snapshot = serde_json::to_value(&existing).unwrap_or(serde_json::Value::Null);
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_notice");
         let mut am: SysNoticeActiveModel = existing.into();
         am.notice_title = Set(dto.notice_title);
         am.notice_type = Set(dto.notice_type);

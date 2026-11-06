@@ -76,17 +76,23 @@ pub(crate) fn msg_enabled(status: &Option<String>) -> bool {
     status.as_deref() == Some(MSG_STATUS_ENABLED)
 }
 
-/// 重试批次里「投递渠道已不存在」的处理策略（b130 / N-129-B）。
+/// 重试批次里「某一行的前置条件不成立」的处理策略（b130 / N-129-B）。
+///
+/// 名称取"前置条件"而不是"渠道"：b130 立项时只有「投递渠道已被删除」一个来源，b157 项 3
+/// 加入第二个来源「参数快照读不出来」——两者是同一条判据（这一行**永远投不出去**），
+/// 而名字只点其中一个的话，下一个来源进来时这里又会变成一句说不全事实的注释。
 ///
 /// 两个取值**刻意方向相反**，改动前先读这里：
-/// - [`AbortBatch`](OrphanChannelPolicy::AbortBatch)：显式点名 id 的批次（前端批量重试）。
-///   任一行前置不成立 ⇒ 整批 404 且**零投递**——用户要能看见"哪条前置坏了"，
+/// - [`AbortBatch`](RetryPreconditionPolicy::AbortBatch)：显式点名 id 的批次（前端批量重试）。
+///   任一行前置不成立 ⇒ 整批 4xx/5xx 且**零投递**——用户要能看见"哪条前置坏了"，
 ///   而不是拿到一个"部分成功"的 404（旧实现正是后者：前几条真发出去了，接口却报失败）。
-/// - [`FailRow`](OrphanChannelPolicy::FailRow)：调度器自选的待重试批次。那一行**永远投不出去**
-///   （渠道已删），若让它整批失败，调度器每轮都会在同一行上终止，队列**永不排空**。
+///   渠道缺失走 404（补建渠道就能重来），快照读不出来走 500（这是本行存储的故障，
+///   不是用户点错了哪一条）。
+/// - [`FailRow`](RetryPreconditionPolicy::FailRow)：调度器自选的待重试批次。那一行**永远投不出去**，
+///   若让它整批失败，调度器每轮都会在同一行上终止，队列**永不排空**。
 ///   故该行落终态失败并写明原因，其余行照常投递。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OrphanChannelPolicy {
+pub enum RetryPreconditionPolicy {
     AbortBatch,
     FailRow,
 }
@@ -331,6 +337,16 @@ pub struct TemplateAddDto {
     /// 模板内容（支持 {{var}} 变量）
     #[garde(length(min = 1))]
     pub template_content: String,
+    /// 云厂商短信模板 code（aliyun / tencent 的模板 ID）。
+    ///
+    /// b157：这一列自 G-07 起就在，投递内核也一直消费它（`sms_cloud_template_code`），
+    /// 但新增/修改 DTO **从来没带这个字段** ⇒ 管理员建好云厂商渠道之后，每一次发送都固定
+    /// 收到「必须由配置了云端模板 code 的模板投递」，而管理端没有任何入口能填它——
+    /// 整条云厂商模板制投递链路在唯一一处缺口上永久不可跑通（AGENTS 项目定位：能力必须可配置）。
+    /// 空白一律按"没有"落库（见 `normalized_cloud_code`），不做跨渠道校验：渠道可以从
+    /// generic 改成云厂商形态，那时这个 code 就生效，拒绝保存只会逼人删了模板重建。
+    #[garde(length(max = 64))]
+    pub sms_template_code: Option<String>,
     #[garde(skip)]
     pub status: Option<String>,
     #[garde(length(max = 500))]
@@ -356,6 +372,10 @@ pub struct TemplateEditDto {
     /// 模板内容（支持 {{var}} 变量）
     #[garde(length(min = 1))]
     pub template_content: String,
+    /// 云厂商短信模板 code：**未传 = 保持现值**，**传空白 = 显式清除**（与 `status`
+    /// 同一套部分更新语义，见 `edit_template` 的注释）。
+    #[garde(length(max = 64))]
+    pub sms_template_code: Option<String>,
     #[garde(skip)]
     pub status: Option<String>,
     #[garde(length(max = 500))]
@@ -475,11 +495,20 @@ pub struct SysMsgService {
     pref_repo: SysUserPrefRepository,
 }
 
-/// 云厂商模板制投递上下文（G-07 扩展）：云端模板 code + 原始渲染参数 JSON 快照。
-/// 快照落 `sys_msg_send_log.sms_params`，重试时原样还原（云厂商无法从渲染后文本反推参数）。
-struct SmsCloudCtx<'a> {
-    template_code: &'a str,
-    params_json: String,
+/// 云厂商模板制投递上下文（G-07 扩展）：云端模板 code + **已解析**的渲染参数。
+///
+/// 为什么这里存的不是 JSON 串而是 `Value`（b157 项 3）：改造前投递点写的是
+/// `from_str(&ctx.params_json).unwrap_or(json!({}))`，于是"这串参数读不出来"被折成
+/// "这个模板没有变量"——实际发生的是一次**已经发出去、无法撤回**的空参数短信（模板
+/// 里的 `{{code}}` 原样出现在用户手机上），而落库还记成 `status='0'` 成功。解析失败与
+/// 参数为空是两件事，必须由**类型**分开：构造上下文时解析，解析不了的行不允许进入投递。
+///
+/// 两个字段都取**所有权**而不是借用：重试路径要在任何认领之前把整批的参数还原完，
+/// 还原结果必须能装进一个跨越循环所有权的集合；借用版本只能靠"循环里再解一次"绕开，
+/// 而那正是本项要消除的第二份实现。一次 `String` 分配相对云端 HTTPS 往返可忽略。
+struct SmsCloudCtx {
+    template_code: String,
+    params: serde_json::Value,
 }
 
 impl SysMsgService {
@@ -945,6 +974,7 @@ impl SysMsgService {
             channel_code: Set(channel_code),
             template_subject: Set(dto.template_subject),
             template_content: Set(dto.template_content),
+            sms_template_code: Set(Self::normalized_cloud_code(dto.sms_template_code)),
             status: Set(dto.status.or(Some("0".to_string()))),
             remark: Set(dto.remark),
             create_by: Set(Some(operator.to_string())),
@@ -991,12 +1021,20 @@ impl SysMsgService {
 
         // status 未传时保持现值（避免模板被静默置 NULL 失效）
         let existing_status = existing.status.clone();
+        // 云端模板 code 与 status 同一套部分更新语义：未传=保持、传空白=清除。
+        // 必须在 `existing.into()` 之前取现值——`into()` 会搬走那一列。
+        let existing_cloud_code = existing.sms_template_code.clone();
+        let cloud_code_patch = match dto.sms_template_code {
+            None => existing_cloud_code,
+            Some(raw) => Self::normalized_cloud_code(Some(raw)),
+        };
         let mut am: SysMsgTemplateActiveModel = existing.into();
         am.template_name = Set(dto.template_name);
         am.template_code = Set(dto.template_code);
         am.channel_code = Set(channel_code);
         am.template_subject = Set(dto.template_subject);
         am.template_content = Set(dto.template_content);
+        am.sms_template_code = Set(cloud_code_patch);
         am.status = Set(dto.status.or(existing_status));
         am.remark = Set(dto.remark);
         am.update_by = Set(Some(operator.to_string()));
@@ -1147,7 +1185,7 @@ impl SysMsgService {
         to_addr: &str,
         subject: &str,
         content: &str,
-        sms_ctx: Option<SmsCloudCtx<'_>>,
+        sms_ctx: Option<SmsCloudCtx>,
     ) -> Result<(), ServiceError> {
         match channel.channel_type.as_str() {
             "email" => {
@@ -1240,18 +1278,17 @@ impl SysMsgService {
                                         "error.msg.sms_config_invalid"
                                     ))
                                 })?;
-                        let params: serde_json::Value =
-                            serde_json::from_str(&ctx.params_json).unwrap_or(serde_json::json!({}));
+                        let params = &ctx.params;
                         let cloud_started = std::time::Instant::now();
                         let result = match kind {
                             crate::service::sms_provider::SmsProviderKind::Aliyun => {
                                 crate::service::sms_provider::AliyunSmsProvider::new()
-                                    .send_templated(&cloud, to_addr, ctx.template_code, &params)
+                                    .send_templated(&cloud, to_addr, &ctx.template_code, params)
                                     .await
                             }
                             _ => {
                                 crate::service::sms_provider::TencentSmsProvider::new()
-                                    .send_templated(&cloud, to_addr, ctx.template_code, &params)
+                                    .send_templated(&cloud, to_addr, &ctx.template_code, params)
                                     .await
                             }
                         };
@@ -1488,20 +1525,31 @@ impl SysMsgService {
         let now = crate::common::datetime::now_naive();
 
         // G-07 扩展：sms 渠道记录原始参数快照（云厂商重试还原用）；云端模板 code 存在时
-        // 组装模板制投递上下文（generic 网关忽略 sms_ctx，自由文本照投）
-        let sms_params_snapshot = if channel.channel_type == "sms" {
-            serde_json::to_string(&dto.params).ok()
+        // 组装模板制投递上下文（generic 网关忽略 sms_ctx，自由文本照投）。
+        //
+        // b157 项 3：落库的字节与投递用的对象由**同一次序列化 + 同一次解析**给出（见
+        // `sms_params_pair`）。改造前这里写 `to_string(..).ok()`（失败 ⇒ 整列 NULL），投递点
+        // 再 `from_str(..).unwrap_or(json!({}))`——同一份参数被折叠两次，结局是一条**空参数短信
+        // 真的发了出去**（模板里的 `{{code}}` 原样出现在用户手机上，不可撤回），而落库记成
+        // `status='0'` 成功。失败发生在任何副作用之前 ⇒ 这一行根本不存在，不是"发错了"。
+        let sms_pair = if channel.channel_type == "sms" {
+            Some(Self::sms_params_pair(&dto.params)?)
         } else {
             None
         };
-        let sms_ctx = template
-            .sms_template_code
-            .as_deref()
-            .filter(|c| !c.trim().is_empty())
-            .map(|c| SmsCloudCtx {
-                template_code: c,
-                params_json: sms_params_snapshot.clone().unwrap_or_else(|| "{}".into()),
-            });
+        let sms_params_snapshot = sms_pair.as_ref().map(|(raw, _)| raw.clone());
+        // 判"这个模板配没配云端 code"与"投出去的那个 code 是什么"必须同形，且**同一条实现**：
+        // 写侧（add / edit）经 `normalized_cloud_code` 落库，读侧若再自己 `.filter(trim)` 一遍，
+        // 存量里的未归一值就会带着空白真的拿去签名（云端必然拒签 + 留下一条待重试记录），
+        // 而管理端看起来"已配置"。AGENTS ㉘：同一句纪律写两遍就有两个严格度。
+        let cloud_template_code = Self::normalized_cloud_code(template.sms_template_code.clone());
+        let sms_ctx = match (cloud_template_code, sms_pair) {
+            (Some(code), Some((_, params))) => Some(SmsCloudCtx {
+                template_code: code,
+                params,
+            }),
+            _ => None,
+        };
 
         let (status, last_error, send_time) = match self
             .dispatch(&channel, &dto.to_addr, &subject, &content, sms_ctx)
@@ -1569,7 +1617,7 @@ impl SysMsgService {
                 "error.common.forbidden"
             )));
         }
-        self.retry_loaded_logs(logs, OrphanChannelPolicy::AbortBatch)
+        self.retry_loaded_logs(logs, RetryPreconditionPolicy::AbortBatch)
             .await
     }
 
@@ -1588,7 +1636,18 @@ impl SysMsgService {
         log.template_code.as_deref().filter(|code| !code.is_empty())
     }
 
-    /// 「批量读回前先把这一批的 code 归一」的唯一实现：去重 + 保留首次出现顺序。
+    /// **单个**云端模板 code 的唯一归一：去首尾空白，空白一律算"没有"。
+    ///
+    /// 写侧（add / edit）与两处读侧（首投组装、重试还原）都走这里 ⇒ 判"有没有"与取"是什么"
+    /// 是同一条实现。为什么必须归一而不是原样落库/原样投出：`sms_cloud_template_code` 只判
+    /// `Some(code)`，`" "` 会被当成"这个模板配了云端 code"并真的拿去签发给云厂商（发出去必然
+    /// 失败、还留下一条待重试记录），而管理端看起来"已经配置了"。判"有没有"的那一把尺
+    /// 与写"是什么"的那一把尺必须同形（㉘：同一句纪律写两遍就有两个严格度）。
+    fn normalized_cloud_code(raw: Option<String>) -> Option<String> {
+        raw.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    }
+
+    /// 「批量取回前先把这一批的 code 归一」的唯一实现：去重 + 保留首次出现顺序。
     ///
     /// 与 `common::batch_ids::dedupe_preserving_order`（i64 入参那一族）同一语义，只是这里归的是
     /// 字符串编码；渠道 code 与模板 code 两处调用共用这一份——同一件事在本文件写两遍必漂（㉘），
@@ -1659,7 +1718,100 @@ impl SysMsgService {
                     template.tenant_id,
                 )
             })
-            .and_then(|template| template.sms_template_code.clone())
+            .and_then(|template| Self::normalized_cloud_code(template.sms_template_code.clone()))
+    }
+
+    /// 纯函数：这一行的投递会不会真的走到「云厂商模板制」支路（= `dispatch` 消费 `sms_ctx`
+    /// 的充要条件）。
+    ///
+    /// 判据与 `dispatch` 共用 `detect_provider_kind`，**不另写一份 `provider` 字符串匹配**
+    /// （㉘：同一句纪律写两遍就有两个严格度）。这一条同时是"坏快照该不该拦这次重试"的判据：
+    /// generic 网关走自由文本投递、从不读 `sms_params`，若只按"模板有没有云端 code"就拒绝，
+    /// 一条 generic 记录会因为一个没人消费的坏快照被永久挡在重试之外——判据比消费面宽，
+    /// 就是拿判据砍掉既有能力（项目定位：能力全备）。
+    fn is_cloud_sms_channel(channel: &SysMsgChannelModel) -> bool {
+        if channel.channel_type != "sms" {
+            return false;
+        }
+        matches!(
+            crate::service::sms_provider::detect_provider_kind(
+                channel.config_json.as_ref().map(|e| e.0.as_str())
+            ),
+            crate::service::sms_provider::SmsProviderKind::Aliyun
+                | crate::service::sms_provider::SmsProviderKind::Tencent
+        )
+    }
+
+    /// 由模板参数产出「**落库的字节** + **可直接投递的对象**」，两者同源。
+    ///
+    /// 为什么一次序列化、立刻反解回来，而不是 `to_value` 直接用：`sys_msg_send_log.sms_params`
+    /// 存的就是这串字节，重试时还原的也是它。让**首投走一遍与重试完全相同的解析路径**，
+    /// 才不会出现"首投成功、重试永远失败"这种只在两条通道分别构造参数时才可能存在的分裂。
+    ///
+    /// 为什么必须上抛而不是折成 `{}`：序列化 `HashMap<String, String>` 在实践中不会失败，
+    /// 真失败说明这一行的参数根本没法还原——带着空参数投出去是不可撤回的外部副作用，
+    /// 而落库还会记成成功（AGENTS C.8「失败必须能被归因」在出站面上的形态）。
+    fn sms_params_pair(
+        params: &HashMap<String, String>,
+    ) -> Result<(String, serde_json::Value), ServiceError> {
+        let snapshot = serde_json::to_string(params).map_err(|e| {
+            tracing::warn!(error = %e, "短信参数快照序列化失败：本次投递中止（不得用空参数替代）");
+            ServiceError::internal(&crate::tr!("error.msg.sms_params_invalid"))
+        })?;
+        let value = Self::parse_sms_params(&snapshot).map_err(|e| {
+            tracing::warn!(error = %e, "短信参数快照回解失败：本次投递中止");
+            ServiceError::internal(&crate::tr!("error.msg.sms_params_invalid"))
+        })?;
+        Ok((snapshot, value))
+    }
+
+    /// 把快照字节解析成云端模板参数对象；**解析不了 ≠ 参数为空**。
+    fn parse_sms_params(snapshot: &str) -> Result<serde_json::Value, serde_json::Error> {
+        serde_json::from_str(snapshot)
+    }
+
+    /// 从落库快照还原重试要用的参数，三态分流（本仓反复立的那条：读不出来不得折成"没有"）。
+    ///
+    /// - `Ok(Some(合法 JSON))` = 参数还原成功；
+    /// - `Ok(None)`（列本来就是 `NULL`）= **当时没有记录参数**（generic 渠道、或 G-07 之前的
+    ///   存量行）。这是合法的"没有"，按空对象投：零变量的云端模板本来就该收到空参数，
+    ///   把它判成失败会砍掉"重试存量短信记录"这项既有能力（项目定位：能力全备）；
+    /// - `Err` = 列里**有内容但读不出来** ⇒ 绝不允许当成"没有参数"投出去。空串同样落在这一支：
+    ///   本服务写出的快照最少是 `{}`，`""` 不是"当时没有参数"的合法形状。
+    ///
+    /// 这里刻意只返回 `serde_json::Error` 而**不返回 `ServiceError`**：坏快照的结局由**入口**
+    /// 决定（人工批次整批拒绝、调度器该行落终态），归因要点的 `log_id` 也只有调用方知道。
+    /// 在本函数里就把结局签成一种，等于替两个入口做同一个相反的决定（b130 那条纪律）。
+    fn restore_sms_params(
+        stored: Option<&String>,
+    ) -> Result<Option<serde_json::Value>, serde_json::Error> {
+        let Some(raw) = stored else {
+            return Ok(None);
+        };
+        Self::parse_sms_params(raw).map(Some)
+    }
+
+    /// 把一行**永远不可能重试成功**的发送记录落终态失败（`status='1'` + 写明原因 + 计一次数）。
+    ///
+    /// 这一份实现同时服务"投递渠道已被删除"与"参数快照读不出来"两个来源（b157 项 3 新增后者）。
+    /// 抽出来的理由与㉘同一条：两处各写一遍 `update` 就必然漂——一处漏 `retry_count + 1`（计数
+    /// 与队列口径不符）、一处把终态写成 `'2'`（该行永远留在队列里，把每轮都钉在同一行上），
+    /// 而这两种坏法都不会让任何既有用例变红。终态与"待重试"的分别只在**这一处**决定。
+    async fn terminate_unrecoverable_row(
+        &self,
+        log: &SysMsgSendLogModel,
+        reason: &str,
+    ) -> Result<(), ServiceError> {
+        self.send_log_repo
+            .update(SysMsgSendLogActiveModel {
+                log_id: Set(log.log_id),
+                status: Set(Some("1".to_string())),
+                retry_count: Set(Some(log.retry_count.unwrap_or(0) + 1)),
+                last_error: Set(Some(reason.to_string())),
+                ..Default::default()
+            })
+            .await?;
+        Ok(())
     }
 
     /// 对**已加载的行**逐条重试，认领版本号取行加载时的 `retry_count`。
@@ -1691,13 +1843,14 @@ impl SysMsgService {
     /// - 等价锁 `batch_scope_narrowing_matches_find_by_code_scope` 钉**搬迁前后是否同一件事**——
     ///   在真实迁移库上逐档对账「批查 + 内存收窄」与「单键 SQL 过滤」（三档 scope × 两张表 × 三种行态）。
     ///
-    /// `orphan_policy` 的两个取值**刻意方向相反**（见该枚举的注释）：显式 id 的批次要
+    /// `precondition_policy` 的两个取值**刻意方向相反**（见该枚举的注释）：显式 id 的批次要
     /// 原子拒绝，调度器自选的批次必须能排空——单行前置失效若让整批每轮都失败，
-    /// 队列会永久卡在那一行上，比部分成功更糟。
+    /// 队列会永久卡在那一行上，比部分成功更糟。b157 项 3 起，这条分流同时管**两个**前置来源
+    /// （渠道已删除 / 参数快照读不出来），因为它们是同一条判据。
     async fn retry_loaded_logs(
         &self,
         logs: Vec<crate::entity::sys_msg_send_log::Model>,
-        orphan_policy: OrphanChannelPolicy,
+        precondition_policy: RetryPreconditionPolicy,
     ) -> Result<u64, ServiceError> {
         // b152（B5）：整批一次读回，替代改造前"每行一次单键取渠道"。租户收窄在
         // `split_retry_targets` 里发生（纯函数 ⇒ 可由行为断言逐档驱动，见其注释）。
@@ -1713,8 +1866,8 @@ impl SysMsgService {
         }
         let (resolved, orphans) = Self::split_retry_targets(logs, &channel_by_code);
 
-        match orphan_policy {
-            OrphanChannelPolicy::AbortBatch => {
+        match precondition_policy {
+            RetryPreconditionPolicy::AbortBatch => {
                 if let Some(orphan) = orphans.first() {
                     return Err(ServiceError::not_found(&crate::tr!(
                         "error.msg.retry_channel_missing",
@@ -1722,27 +1875,24 @@ impl SysMsgService {
                     )));
                 }
             }
-            OrphanChannelPolicy::FailRow => {
+            RetryPreconditionPolicy::FailRow => {
                 // 渠道已消失 = 这条**永远投不出去**：落终态失败并写明原因，
                 // 让批次能继续排空。用户补建渠道后可手动「标记待重试」把它交回队列。
+                //
+                // b157 项 3：文案取 `_row` 那一支而不是复用整批拒绝的那一条——同一条判据
+                // 在两个入口方向相反，"整批未投递"这句话写进**行级** `last_error`
+                // 就是界面在撒谎（这一批的其它行确实投出去了）。
                 for orphan in &orphans {
-                    let retry_count = orphan.retry_count.unwrap_or(0) + 1;
-                    let reason =
-                        crate::tr!("error.msg.retry_channel_missing", log_id = orphan.log_id);
+                    let reason = crate::tr!(
+                        "error.msg.retry_channel_missing_row",
+                        log_id = orphan.log_id
+                    );
                     tracing::warn!(
                         log_id = orphan.log_id,
                         channel_code = orphan.channel_code.as_deref().unwrap_or(""),
                         "重试批次的投递渠道已不存在：该行落终态失败，批内其它行照常重试"
                     );
-                    self.send_log_repo
-                        .update(SysMsgSendLogActiveModel {
-                            log_id: Set(orphan.log_id),
-                            status: Set(Some("1".to_string())),
-                            retry_count: Set(Some(retry_count)),
-                            last_error: Set(Some(reason)),
-                            ..Default::default()
-                        })
-                        .await?;
+                    self.terminate_unrecoverable_row(orphan, &reason).await?;
                 }
             }
         }
@@ -1768,17 +1918,87 @@ impl SysMsgService {
             template_by_code.insert(row.template_code.clone(), row);
         }
 
-        let mut processed = 0u64;
+        // b157 项 3：模板制投递要的参数从落库快照还原，且这一步同样排在**任何认领与投递之前**
+        // （与上面给模板行读回立的 b130/b152 纪律同一条）。改造前这里是
+        // `params_json: log.sms_params.clone().unwrap_or_else(|| "{}".into())`，投递点再
+        // `from_str(..).unwrap_or(json!({}))`：一串**读不出来**的参数被折成"这个模板没有变量"，
+        // 于是一条空参数短信真的发出去（`{{code}}` 原样出现在用户手机上、不可撤回），而落库
+        // 记成 `status='0'` 成功——用户看到"已重发"，收件人看到乱码。
+        //
+        // 坏快照与"渠道已被删除"是同一条判据（这一行**永远投不出去**），所以
+        // `precondition_policy` 的两个方向在这里同样成立：人工批次整批拒绝（零认领零投递），
+        // 调度器让该行落终态失败、批内其余照常排空——坏快照重试一万次也一样坏，留在队列里
+        // 等于每轮把整批钉在同一行上。
+        //
+        // 只还原"这一行确实会把参数交出去"的记录：判据是 `is_cloud_sms_channel` **且**
+        // `sms_cloud_template_code` 取得到 code，与 `dispatch` 消费 `sms_ctx` 的条件同形。
+        // 比消费面宽（例如 generic 渠道的模板恰好配了云端 code）就会因为一个没人读的坏快照
+        // 拒绝一次合法重试，那是拿判据砍掉既有能力——generic 网关的存量行本来就允许
+        // `sms_params` 为空。
+        let mut targets: Vec<(SysMsgSendLogModel, SysMsgChannelModel, Option<SmsCloudCtx>)> =
+            Vec::with_capacity(resolved.len());
+        let mut broken_snapshots: Vec<SysMsgSendLogModel> = Vec::new();
         for (log, channel) in resolved {
+            // 只有 dispatch 真的会消费参数的行才受这条判据约束（generic 渠道走自由文本投递）。
+            let cloud_code = if Self::is_cloud_sms_channel(&channel) {
+                Self::sms_cloud_template_code(&log, &channel, &template_by_code)
+            } else {
+                None
+            };
+            let Some(template_code) = cloud_code else {
+                targets.push((log, channel, None));
+                continue;
+            };
+            match Self::restore_sms_params(log.sms_params.as_ref()) {
+                Ok(params) => targets.push((
+                    log,
+                    channel,
+                    Some(SmsCloudCtx {
+                        template_code,
+                        params: params.unwrap_or_else(|| serde_json::json!({})),
+                    }),
+                )),
+                Err(e) => {
+                    tracing::warn!(
+                        log_id = log.log_id,
+                        error = %e,
+                        "短信重试：sys_msg_send_log.sms_params 无法解析 ⇒ 按入口分流，绝不投空参数"
+                    );
+                    broken_snapshots.push(log);
+                }
+            }
+        }
+
+        match precondition_policy {
+            RetryPreconditionPolicy::AbortBatch => {
+                if let Some(broken) = broken_snapshots.first() {
+                    return Err(ServiceError::internal(&crate::tr!(
+                        "error.msg.retry_params_unreadable",
+                        log_id = broken.log_id
+                    )));
+                }
+            }
+            RetryPreconditionPolicy::FailRow => {
+                for broken in &broken_snapshots {
+                    let reason = crate::tr!(
+                        "error.msg.retry_params_unreadable_row",
+                        log_id = broken.log_id
+                    );
+                    tracing::warn!(
+                        log_id = broken.log_id,
+                        "短信参数快照读不出来：该行落终态失败，批内其它记录照常重试"
+                    );
+                    self.terminate_unrecoverable_row(broken, &reason).await?;
+                }
+            }
+        }
+        let handled_broken = broken_snapshots.len() as u64;
+
+        let mut processed = 0u64;
+        for (log, channel, sms_ctx) in targets {
             let subject = log.subject.clone().unwrap_or_default();
             let content = log.content.clone().unwrap_or_default();
             let now = crate::common::datetime::now_naive();
-
-            let cloud_code = Self::sms_cloud_template_code(&log, &channel, &template_by_code);
-            let sms_ctx = cloud_code.as_deref().map(|c| SmsCloudCtx {
-                template_code: c,
-                params_json: log.sms_params.clone().unwrap_or_else(|| "{}".into()),
-            });
 
             // 原子认领（b129）：`dispatch` 是**真实外部投递**，不可回滚。两个并发重试原先都
             // 从同一份快照出发 ⇒ 各投一次（重复短信/邮件）、两次回写同一个 retry_count
@@ -1834,7 +2054,7 @@ impl SysMsgService {
             self.send_log_repo.update(am).await?;
             processed += 1;
         }
-        Ok(processed + handled_orphans)
+        Ok(processed + handled_orphans + handled_broken)
     }
 
     /// 把指定 log_id 交回重试队列（前端「标记待重试」按钮）：
@@ -1865,7 +2085,8 @@ impl SysMsgService {
     ///
     /// 查询 status='2' 且 retry_count < max_retry_count 的记录，最多 batch_limit 条，逐条重发。
     ///
-    /// 返回值 = **本轮处理的条数**（真正投递的 + 因投递渠道已删除而落终态失败的）。
+    /// 返回值 = **本轮处理的条数**：真正投递的，加上两类落终态失败的——投递渠道已删除的，
+    /// 以及参数快照读不出来的（b157 项 3）。
     /// 后者必须计入：若只数"投递过几条"，一批全是死信时会打出 0，与"本轮无事可做"
     /// 逐字节同形，而队列其实被清理过（b130）。
     pub async fn retry_pending(
@@ -1885,7 +2106,7 @@ impl SysMsgService {
         }
         // 直接把**这批快照行**交给重试体：不走 `retry_logs(ids)` 的二次加载，
         // 否则两次调度各自重读会拿到不同版本、双双通过认领（b129 台账 §1 C）。
-        self.retry_loaded_logs(pending, OrphanChannelPolicy::FailRow)
+        self.retry_loaded_logs(pending, RetryPreconditionPolicy::FailRow)
             .await
     }
 
@@ -1974,6 +2195,57 @@ mod tests {",
             )
             .expect("测试模块边界必须存在");
         &src[..cut]
+    }
+
+    /// 定义侧计数：`fn 名字` 之后必须落在**标识符边界**，才算这一份定义。
+    ///
+    /// 本批第一次真跑就红在这里：`sms_template_lookup_key<'a>(` 带生命周期参数，
+    /// 按 `fn 名字(` 取定义会把那份**真存在**的定义读成 0 处——"改名/搬走"这一支因此在
+    /// 带泛型的定义上结构上打不中（正向 needle 被自己的形状假设吃掉，AGENTS ㉔/㊴ 同族）。
+    ///
+    /// 抽成模块级 helper 而不是留在某一把锁体内（㉘：同一件事写两遍就有两个严格度）：
+    /// b157 项 3 的新锁同样要数定义，两处各写一份 ⇒ 其中一份改了另一份不知道。
+    fn def_sites(text: &str, bare: &str) -> usize {
+        let probe = format!("fn {bare}");
+        text.match_indices(&probe)
+            .filter(|(at, hit)| {
+                text[*at + hit.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !(c.is_alphanumeric() || c == '_'))
+            })
+            .count()
+    }
+
+    /// 探针自身必须可证伪：`def_sites` 恒返 1（或恒返 0）时，所有 `defs == 1` 断言同形。
+    ///
+    /// 这条不是"顺手加的用例"——它是下面那几把锁的**唯一**载体：那些锁只在真源码上数一次，
+    /// 真源码此刻恰好只有一份定义，探针坏了它们照样绿（⑥「反脆弱用例必须配一条正控」的镜像）。
+    #[test]
+    fn the_definition_probe_is_falsifiable() {
+        assert_eq!(
+            def_sites("fn no_generic(x: u8) -> u8 { x }", "no_generic"),
+            1,
+            "定义探针必须取到不带泛型的那一份"
+        );
+        assert_eq!(
+            def_sites(
+                "fn with_generic<'a>(x: &'a str) -> &'a str { x }",
+                "with_generic"
+            ),
+            1,
+            "带泛型的定义同样必须被取到（这正是本批真跑红掉的形状）"
+        );
+        assert_eq!(
+            def_sites("fn longer_name_suffix() {}\nfn z() {}", "longer_name"),
+            0,
+            "名字未由标识符边界收尾时不得算定义（否则前缀撞名会把别人的函数记成这一份）"
+        );
+        assert_eq!(
+            def_sites("fn duplicated() {}\nfn duplicated() {}", "duplicated"),
+            2,
+            "复制出来的第二份定义必须数得到（否则 defs==1 这条断言永远成立）"
+        );
     }
 
     /// 接线反查：重试必须先按「加载时的快照版本」认领，再投递；批量路径不得二次加载。
@@ -2286,50 +2558,9 @@ mod tests {",
             helpers_wired(body)
         );
 
-        // 定义/调用两条探测都不得假设「名字后面紧跟左括号」。
-        //
-        // 本批第一次真跑就红在这里：`sms_template_lookup_key<'a>(` 带生命周期参数，
-        // 按 `fn 名字(` 取定义会把那份**真存在**的定义读成 0 处——于是"改名/搬走"这一支
-        // 在带泛型的定义上结构上打不中（正向 needle 被自己的形状假设吃掉，AGENTS ㉔/㊴ 同族）。
-        // 定义侧改成「`fn 名字` 之后必须落在标识符边界」，调用侧改成 `Self::名字(`
+        // 定义/调用两条探测都由模块级 `def_sites` 提供（其自身可证伪见
+        // `the_definition_probe_is_falsifiable`）；调用侧用 `Self::名字(`
         // （三个 helper 都是固有方法，`Self::` 前缀把定义行天然排除在外，不必再猜签名形状）。
-        let def_sites = |text: &str, bare: &str| -> usize {
-            let probe = format!("fn {bare}");
-            text.match_indices(&probe)
-                .filter(|(at, hit)| {
-                    text[*at + hit.len()..]
-                        .chars()
-                        .next()
-                        .is_some_and(|c| !(c.is_alphanumeric() || c == '_'))
-                })
-                .count()
-        };
-
-        // 两条探测自身的可证伪（探针恒真时，下面那圈逐函数对等于没判）
-        assert_eq!(
-            def_sites("fn no_generic(x: u8) -> u8 { x }", "no_generic"),
-            1,
-            "定义探针必须取到不带泛型的那一份"
-        );
-        assert_eq!(
-            def_sites(
-                "fn with_generic<'a>(x: &'a str) -> &'a str { x }",
-                "with_generic"
-            ),
-            1,
-            "带泛型的定义同样必须被取到（这正是本批真跑红掉的形状）"
-        );
-        assert_eq!(
-            def_sites("fn longer_name_suffix() {}\nfn z() {}", "longer_name"),
-            0,
-            "名字未由标识符边界收尾时不得算定义（否则前缀撞名会把别人的函数记成这一份）"
-        );
-        assert_eq!(
-            def_sites("fn duplicated() {}\nfn duplicated() {}", "duplicated"),
-            2,
-            "复制出来的第二份定义必须数得到（否则 defs==1 这条断言永远成立）"
-        );
-
         // 定义侧：三条纯函数各一份定义、且都被真码调用（定义了没接线=没写，AGENTS ⑮）
         for (bare, defs, calls) in [
             ("split_retry_targets", 1usize, 1usize),
@@ -2436,6 +2667,455 @@ mod tests {",
         assert!(
             !synth.contains(".find_by_codes(") && synth.contains("let _ = 1;"),
             "注释里的 needle 不得被折进采集面，真代码也不得被一起吃掉"
+        );
+    }
+
+    // ==================== b157 项 3：短信参数快照的三态与"判定不得宽于消费面" ====================
+
+    /// 快照还原的**三态**必须各有独立结局（`Ok(Some)` / `Ok(None)` / `Err`）。
+    ///
+    /// 改造前这里是 `params_json: …unwrap_or_else(|| "{}")` + 投递点 `unwrap_or(json!({}))`，
+    /// 于是「读不出来」与「当时没记参数」产出同一个空对象：一条 `{{code}}` 原样出现在收件人
+    /// 手机上（`dispatch` 是不可撤回的外部副作用），而落库记成 `status='0'` 成功。
+    /// 三支各有必须存在的理由，放宽任何一支都会长出一个新缺陷：
+    /// - 把 `NULL` 也判失败 ⇒ 砍掉"重试存量短信记录"这项既有能力（generic 渠道与 G-07 之前的
+    ///   存量行 `sms_params` 本来就是 NULL）；
+    /// - 把坏快照读成"没有参数" ⇒ 就是本批修掉的缺陷本身；
+    /// - 把 `{}` 读成 NULL ⇒ 零变量的云端模板确实要收到一个空对象参数，两者不是同一种"没有"。
+    #[test]
+    fn sms_param_snapshot_keeps_three_outcomes_apart() {
+        // ① 合法快照 ⇒ Ok(Some(参数本身))
+        let good = "{\"name\":\"x\"}".to_string();
+        let restored = SysMsgService::restore_sms_params(Some(&good))
+            .expect("合法快照必须还原成功")
+            .expect("非 NULL 列不得还原成 None");
+        assert_eq!(
+            restored["name"],
+            serde_json::json!("x"),
+            "还原出来的必须是那次投递真正用过的参数"
+        );
+
+        // ② NULL ⇒ Ok(None)（合法结局，绝不判失败）
+        assert_eq!(
+            SysMsgService::restore_sms_params(None).unwrap(),
+            None,
+            "NULL = 当时没有记录参数，必须是\"成功且没有\"而不是失败"
+        );
+
+        // ③ 空对象 ⇒ Ok(Some({}))，与 ② 是两个状态
+        let empty_obj = "{}".to_string();
+        let obj = SysMsgService::restore_sms_params(Some(&empty_obj))
+            .unwrap()
+            .expect("空对象是\"记了参数但一个变量都没有\"，不得与 NULL 合并");
+        assert!(obj.is_object() && obj.as_object().is_some_and(|m| m.is_empty()));
+
+        // ④ 有内容但读不出来 ⇒ Err（空串也算：本服务写出的快照最少是 `{}`）
+        for (label, raw) in [
+            ("空串", String::new()),
+            ("截断的对象", "{\"name\":".to_string()),
+            ("非 JSON 文本", "not-json".to_string()),
+        ] {
+            assert!(
+                SysMsgService::restore_sms_params(Some(&raw)).is_err(),
+                "{label} 必须读成 Err——把它当\"没有参数\"投出去就是不可撤回的错误投递"
+            );
+        }
+
+        // ⑤ 往返：首投写出的字节必须能被重试原样读回（同一条解析路径）
+        //    这一支是"首投成功、重试永远失败"这一族的唯一载体：两条通道各构造一次参数时，
+        //    序列化与反解的不对称不会被任何单侧用例看见。
+        let mut params = HashMap::new();
+        params.insert("code".to_string(), "123456".to_string());
+        params.insert("name".to_string(), "张三".to_string());
+        let (snapshot, delivered) =
+            SysMsgService::sms_params_pair(&params).expect("合法参数必须同源产出");
+        let again = SysMsgService::restore_sms_params(Some(&snapshot))
+            .unwrap()
+            .expect("首投落库的快照必须还原出 Some");
+        assert_eq!(
+            again, delivered,
+            "首投用的参数对象与重试还原的参数对象必须逐字段相等"
+        );
+
+        // ⑥ 零参数同样往返成功（对照组：证明 ④ 的严格不是"什么都拒绝"）
+        let (empty_snapshot, empty_delivered) =
+            SysMsgService::sms_params_pair(&HashMap::new()).expect("零参数必须有合法快照");
+        assert_eq!(empty_snapshot, "{}", "零参数写出的必须是空对象而非 NULL");
+        assert_eq!(
+            SysMsgService::restore_sms_params(Some(&empty_snapshot))
+                .unwrap()
+                .as_ref(),
+            Some(&empty_delivered),
+            "零变量的云端模板：首投与重试必须拿到同一个空对象"
+        );
+    }
+
+    /// 云端短信的**形状判定**与**编码归一**都必须与消费面同形（b157 项 3）。
+    ///
+    /// 两条各挡一种坏法：
+    /// - `is_cloud_sms_channel` 若宽于 `dispatch` 的消费条件（例如 generic 渠道的模板恰好配了
+    ///   云端 code 就纳入判定），一条**没人会读参数**的记录会因为坏快照被永久挡在重试之外——
+    ///   那是拿判据砍掉既有能力；若窄了，则真的会被消费的坏快照漏判、空参数照样投出去。
+    /// - `normalized_cloud_code` 是"有没有"与"是什么"的唯一实现：库里存 `" "` 时，
+    ///   判"有"而投 `" "` 会真的发给云厂商（必然失败并留下一条待重试记录），管理端却显示"已配置"。
+    #[test]
+    fn cloud_sms_shape_and_code_normalization_match_dispatch() {
+        let aliyun = r#"{"provider":"aliyun","endpoint":"https://dysmsapi.aliyuncs.com","access_key_id":"AK","access_key_secret":"SK","sign_name":"签名"}"#;
+        let tencent = r#"{"provider":"tencent","secret_id":"AK","secret_key":"SK","sdk_app_id":"1600000000","sign_name":"签名"}"#;
+        let generic = r#"{"gateway_url":"http://127.0.0.1:1/send"}"#;
+        let broken = r#"{"provider":"aliyun"#;
+
+        // (渠道类型, config_json, 期望)
+        let cases = [
+            ("sms", Some(aliyun), true, "阿里云 sms 必须走模板制"),
+            ("sms", Some(tencent), true, "腾讯云 sms 必须走模板制"),
+            (
+                "sms",
+                Some(generic),
+                false,
+                "generic 网关走自由文本，从不读参数",
+            ),
+            (
+                "sms",
+                None,
+                false,
+                "没配渠道配置一律按 generic 处理（fail-closed）",
+            ),
+            (
+                "sms",
+                Some(broken),
+                false,
+                "配置本身读不出来时必须不纳入，判定不得抛错",
+            ),
+            (
+                "email",
+                Some(aliyun),
+                false,
+                "非 sms 渠道即使带着阿里云配置也不消费参数",
+            ),
+            ("site", Some(aliyun), false, "站内信同样不消费参数"),
+        ];
+        for (kind, cfg, want, why) in cases {
+            let mut channel = b152_channel(7, "sms", kind);
+            channel.config_json = cfg.map(|raw| EncryptedString(raw.to_string()));
+            assert_eq!(SysMsgService::is_cloud_sms_channel(&channel), want, "{why}");
+
+            // 与消费面同源的行为证明：sms 渠道上，本判定必须恰好等于 `dispatch` 用来选
+            // provider 的那把尺（共用 `detect_provider_kind`，不另写一份 provider 字符串匹配）。
+            if kind == "sms" {
+                let provider_side = matches!(
+                    crate::service::sms_provider::detect_provider_kind(
+                        channel.config_json.as_ref().map(|e| e.0.as_str())
+                    ),
+                    crate::service::sms_provider::SmsProviderKind::Aliyun
+                        | crate::service::sms_provider::SmsProviderKind::Tencent
+                );
+                assert_eq!(
+                    want, provider_side,
+                    "{why}：判定与 dispatch 的消费条件必须逐档同形（宽了砍能力、窄了漏投递）"
+                );
+            }
+        }
+
+        // 编码归一的三档
+        assert_eq!(
+            SysMsgService::normalized_cloud_code(None),
+            None,
+            "NULL = 没配"
+        );
+        assert_eq!(
+            SysMsgService::normalized_cloud_code(Some("   ".to_string())),
+            None,
+            "纯空白必须算\"没配\"，否则会被当成云端 code 真的发给云厂商"
+        );
+        assert_eq!(
+            SysMsgService::normalized_cloud_code(Some(" SMS_7001 ".to_string())),
+            Some("SMS_7001".to_string()),
+            "两侧空白必须抹掉：云厂商按编码精确查模板"
+        );
+
+        // 读侧取 code 时同样归一（写侧与读侧是同一条实现，㉘）
+        let mut by_code: HashMap<String, SysMsgTemplateModel> = HashMap::new();
+        by_code.insert(
+            "b157_padded_tpl".to_string(),
+            b152_template(7, "b157_padded_tpl", Some("  SMS_9  ")),
+        );
+        assert_eq!(
+            SysMsgService::sms_cloud_template_code(
+                &b152_log(1, 7, Some("sms"), Some("b157_padded_tpl")),
+                &b152_channel(7, "sms", "sms"),
+                &by_code
+            ),
+            Some("SMS_9".to_string()),
+            "重试还原出的必须是归一后的编码（不判归一则库里带空白的行永远签不发）"
+        );
+        by_code.insert(
+            "b157_blank_tpl".to_string(),
+            b152_template(7, "b157_blank_tpl", Some("  ")),
+        );
+        assert_eq!(
+            SysMsgService::sms_cloud_template_code(
+                &b152_log(2, 7, Some("sms"), Some("b157_blank_tpl")),
+                &b152_channel(7, "sms", "sms"),
+                &by_code
+            ),
+            None,
+            "空白编码在写侧与读侧必须得到同一个结局：走本系统正文，不投一个空 code"
+        );
+    }
+
+    /// 形状锁：坏快照必须在**任何认领之前**判完，且判定链上不许留第二把尺。
+    ///
+    /// 这一条判的是**接线**（行为由上面两支单测 + 下面两支集成用例判）：
+    /// - 还原若排在 `claim_retry` 之后，前 k-1 行已经真实投递、接口才整批报错，
+    ///   正是 b130 给渠道修掉的那个"静默部分成功"在参数这一半原样活着；
+    /// - 判定若不走 `is_cloud_sms_channel` 而是自己再判一次 `provider` 字符串，
+    ///   两份实现必漂（㉘），漂的方向恰好是"宽于消费面"⇒ 砍掉 generic 渠道的重试能力；
+    /// - 终态回写若在各分流点手写 `update`，一处漏 `retry_count + 1`、一处把终态写成 `'2'`
+    ///   （该行永远留在队列里，把每轮钉在同一行上），两种坏法都不让既有用例变红。
+    #[test]
+    fn broken_snapshot_decided_before_any_claim_and_never_folded() {
+        let masked = crate::common::prod_scan::masked_body_source(production_src());
+        let body = crate::common::prod_scan::fn_body(&masked, "async fn retry_loaded_logs(")
+            .expect("retry_loaded_logs 必须存在且花括号闭合");
+        let body = body.as_str();
+        assert!(
+            body.len() > 2_000,
+            "函数体必须取回一段真码（过短说明采集面坏了，下面的否定面全是恒真）：\
+             体 {} 字节 / 掩码后全文 {} 字节",
+            body.len(),
+            masked.len()
+        );
+
+        let restored_before_claim = |b: &str| {
+            b.matches("Self::restore_sms_params(").count() == 1
+                && match (b.find("Self::restore_sms_params("), b.find(".claim_retry(")) {
+                    (Some(restore), Some(claim)) => restore < claim,
+                    // 取不到任一侧一律不合规（"没还原"不得读成"还原排在前面"）
+                    _ => false,
+                }
+        };
+        let gate_shares_dispatch_scale =
+            |b: &str| b.matches("Self::is_cloud_sms_channel(").count() == 1;
+        let one_terminal_shape =
+            |b: &str| b.matches("self.terminate_unrecoverable_row(").count() == 2;
+        let no_inline_parse = |b: &str| b.matches("serde_json::from_str(").count() == 0;
+        let both_policies_applied = |b: &str| {
+            b.matches("RetryPreconditionPolicy::AbortBatch").count() == 2
+                && b.matches("RetryPreconditionPolicy::FailRow").count() == 2
+        };
+        let sound = |b: &str| {
+            restored_before_claim(b)
+                && gate_shares_dispatch_scale(b)
+                && one_terminal_shape(b)
+                && no_inline_parse(b)
+                && both_policies_applied(b)
+        };
+
+        assert!(
+            sound(body),
+            "重试体的坏快照处理不合规｜还原恰一次且早于认领={}/与消费面共用形状判定={}/\
+             终态只有一处实现={}/体内不自己解析={}/两来源各走两入口分流={}（逐项含义见各 closure）",
+            restored_before_claim(body),
+            gate_shares_dispatch_scale(body),
+            one_terminal_shape(body),
+            no_inline_parse(body),
+            both_policies_applied(body)
+        );
+
+        // 两个入口的方向**刻意相反**（b130）：这一支必须在入口函数体上单独判，
+        // 因为体内只有 match 分支、看不出哪个入口带哪个策略。
+        let manual = crate::common::prod_scan::fn_body(&masked, "pub async fn retry_logs(")
+            .expect("retry_logs 必须存在且花括号闭合");
+        let scheduled = crate::common::prod_scan::fn_body(&masked, "pub async fn retry_pending(")
+            .expect("retry_pending 必须存在且花括号闭合");
+        assert!(
+            manual.contains("RetryPreconditionPolicy::AbortBatch")
+                && !manual.contains("RetryPreconditionPolicy::FailRow"),
+            "人工点名批次必须整批拒绝：部分成功对用户不可解释，且认领之前就没人被投递"
+        );
+        assert!(
+            scheduled.contains("RetryPreconditionPolicy::FailRow")
+                && !scheduled.contains("RetryPreconditionPolicy::AbortBatch"),
+            "调度器批次必须逐行落终态：否则一行脏数据把整个重试队列永久钉死"
+        );
+
+        // 文件级：五个 helper 各一份定义、归一实现被四处消费、解析只有一条路径。
+        for (bare, defs, calls) in [
+            ("restore_sms_params", 1usize, 1usize),
+            ("parse_sms_params", 1, 2),
+            ("is_cloud_sms_channel", 1, 1),
+            ("normalized_cloud_code", 1, 4),
+            ("terminate_unrecoverable_row", 1, 2),
+            ("sms_params_pair", 1, 1),
+        ] {
+            assert_eq!(
+                def_sites(&masked, bare),
+                defs,
+                "{bare} 必须只有一份定义（0=被搬走或改名，>1=有人复制了一份实现）"
+            );
+            assert_eq!(
+                masked.matches(&format!("Self::{bare}(")).count()
+                    + masked.matches(&format!("self.{bare}(")).count(),
+                calls,
+                "{bare} 的消费点必须逐条在册（少了=接线被摘，多了=长了第二处实现）"
+            );
+        }
+        assert_eq!(
+            masked.matches("serde_json::from_str(").count(),
+            1,
+            "全文件只允许 parse_sms_params 内部那一次解析：第二条解析路径就是第二把尺"
+        );
+
+        // 负向：改造前的折叠形状一律不得回来。三条**今天就躺在注释里**（正是它们把这段
+        // 缺陷解释给人看），所以同时要求"原文有、掩码后没有"——这才证明归零的是**掩码**，
+        // 而不是采集面坏了（⑥：否定面必须先证明 X 那行真在采集面里）。
+        let raw = production_src();
+        for shape in ["params_json", "sms_params.clone()", ".unwrap_or(json!("] {
+            assert!(
+                raw.contains(shape),
+                "原文必须仍有 {shape}（它只应被掩码剔掉；原文也没有时这条否定面是空的，说明夹具与判据都失效了）"
+            );
+            assert_eq!(
+                masked.matches(shape).count(),
+                0,
+                "{shape} 在代码文本里必须 0 处：读侧一旦重新自己折叠参数，坏快照就又投得出去了"
+            );
+        }
+
+        // 每条腿的"必须被抓"正控：把缺陷形状真的放进一段合成码，掩码后必须数得到
+        // （否则上面那条 ==0 可能只是 needle 结构上打不中——㉔ 在本仓的老账）。
+        let synth = crate::common::prod_scan::masked_body_source(
+            "fn a() {\n\
+                 let p = log.sms_params.clone().unwrap_or(json!(1));\n\
+                 let _ = ctx.params_json;\n\
+             }\n",
+        );
+        for shape in ["sms_params.clone()", ".unwrap_or(json!(", "params_json"] {
+            assert!(
+                synth.contains(shape),
+                "合成违规 {shape} 必须在掩码后存活——不存活时真树上的 0 处毫无意义"
+            );
+        }
+        assert!(
+            crate::common::prod_scan::masked_body_source(
+                "// let p = log.sms_params.clone();\nfn a() { let _ = 1; }\n"
+            )
+            .contains("let _ = 1;"),
+            "注释里的折叠形状不得进面，而同一行的真代码不得被一起吃掉"
+        );
+
+        // 合法的"零变量"支必须仍在：拒坏快照不等于不许空参数（NULL 那一档是既有能力）。
+        assert_eq!(
+            masked
+                .matches("unwrap_or_else(|| serde_json::json!({}))")
+                .count(),
+            1,
+            "NULL 分支必须恰有一处把\"没记参数\"落成空对象——少了它就是把 NULL 也判失败"
+        );
+
+        // ---- 四枚缺陷夹具：各自只坏一支（少了这组，聚合式又能靠"全都永远为真"绿着）----
+        let base = "async fn retry_loaded_logs() {\n\
+             let _ = Self::is_cloud_sms_channel(&c);\n\
+             match Self::restore_sms_params(log.sms_params.as_ref()) {\n\
+                 Ok(v) => push(v.unwrap_or_else(|| serde_json::json!({})),),\n\
+                 Err(_) => broken.push(log),\n\
+             }\n\
+             match policy {\n\
+                 RetryPreconditionPolicy::AbortBatch => return Err(e),\n\
+                 RetryPreconditionPolicy::FailRow => { self.terminate_unrecoverable_row(r, &why).await?; }\n\
+             }\n\
+             match policy {\n\
+                 RetryPreconditionPolicy::AbortBatch => {}\n\
+                 RetryPreconditionPolicy::FailRow => { self.terminate_unrecoverable_row(r, &why).await?; }\n\
+             }\n\
+             self.send_log_repo.claim_retry(id, v).await\n}\n";
+        assert!(
+            sound(base),
+            "夹具基准形状必须合规（否则下面每一支的\"只红自己那条\"都无从判起）"
+        );
+
+        // 缺陷①：还原挪到认领之后（= 部分成功回来了）。
+        let f1 = base.replace(
+            "self.send_log_repo.claim_retry(id, v).await\n}",
+            "self.send_log_repo.claim_retry(id, v).await;\n\
+             match Self::restore_sms_params(p) { Ok(v) => v, Err(_) => json!(0) }\n}",
+        );
+        assert!(f1 != base, "缺陷①必须真的改动夹具");
+        assert!(!sound(&f1), "缺陷①（还原晚于认领）必须判不合规");
+        assert!(
+            !restored_before_claim(&f1)
+                && gate_shares_dispatch_scale(&f1)
+                && no_inline_parse(&f1)
+                && both_policies_applied(&f1),
+            "缺陷①只能坏在顺序上：`restore` 出现两次 ⇒ 由「还原恰一次」这一支抓到，\
+             其余三支必须在同一枚夹具上照常成立"
+        );
+
+        // 缺陷②：整段还原消失（回到"直接投快照"）。
+        let f2 = base.replace(
+            "match Self::restore_sms_params(log.sms_params.as_ref()) {\n\
+                 Ok(v) => push(v.unwrap_or_else(|| serde_json::json!({})),),\n\
+                 Err(_) => broken.push(log),\n\
+             }",
+            "push(json!({}),)",
+        );
+        assert!(f2 != base, "缺陷②必须真的改动夹具");
+        assert!(!sound(&f2), "缺陷②（不再还原）必须判不合规");
+        assert!(
+            !restored_before_claim(&f2)
+                && gate_shares_dispatch_scale(&f2)
+                && one_terminal_shape(&f2)
+                && no_inline_parse(&f2)
+                && both_policies_applied(&f2),
+            "缺陷②只少了还原这一处调用，其余四支必须照常成立"
+        );
+
+        // 缺陷③：判定宽于消费面（generic 渠道也纳入 ⇒ 坏快照挡掉合法重试）。
+        let f3 = base.replace(
+            "let _ = Self::is_cloud_sms_channel(&c);",
+            "let _ = !Self::sms_cloud_template_code(&l, &c, &m).is_empty();",
+        );
+        assert!(f3 != base, "缺陷③必须真的改动夹具");
+        assert!(!sound(&f3), "缺陷③（自己另写一份形状判定）必须判不合规");
+        assert!(
+            !gate_shares_dispatch_scale(&f3)
+                && restored_before_claim(&f3)
+                && one_terminal_shape(&f3)
+                && no_inline_parse(&f3)
+                && both_policies_applied(&f3),
+            "缺陷③只换了判据来源，顺序/终态/解析/分流三支必须照常成立"
+        );
+
+        // 缺陷④：分流点**之一**改成手写终态回写（= 同一语义长出两份实现）。
+        // 必须用 `replacen(.., 1)`：Rust 的 `str::replace` 换**全部**匹配（与 JS 只换第一处
+        // 相反），两处一起换 ⇒ `terminate` 归零，"只判出现过一次"的宽松写法也会跟着红，
+        // 这一枚夹具就顶不出计数形态与存在形态的差别（判据自己的形状假设要一条条验，㉓）。
+        let f4 = base.replacen(
+            "RetryPreconditionPolicy::FailRow => { self.terminate_unrecoverable_row(r, &why).await?; }",
+            "RetryPreconditionPolicy::FailRow => { self.send_log_repo.update(am).await?; }",
+            1,
+        );
+        assert!(f4 != base, "缺陷④必须真的改动夹具");
+        assert!(!sound(&f4), "缺陷④（终态回写长出第二处）必须判不合规");
+        assert!(
+            !one_terminal_shape(&f4)
+                && restored_before_claim(&f4)
+                && gate_shares_dispatch_scale(&f4)
+                && no_inline_parse(&f4)
+                && both_policies_applied(&f4),
+            "缺陷④只把共用出口换成现写 update，其余四支必须照常成立"
+        );
+        // 这一枚夹具的另一半价值：`terminate` 还剩**一处** ⇒ "出现过一次即合规"的写法照常绿，
+        // 只有计数形态（== 2）能抓住它。两个断言同时成立才叫"计数形态承重"。
+        let remaining = f4.matches("self.terminate_unrecoverable_row(").count();
+        assert_eq!(
+            remaining, 1,
+            "缺陷④必须是\"还剩一处\"的形状：0 处说明 replace 换了全部匹配（应改 replacen）"
+        );
+        assert!(
+            remaining >= 1,
+            "存在形态在这一枚夹具上恒成立 ⇒ 把 one_terminal_shape 放宽成\"出现过一次\"就等于没判"
         );
     }
 

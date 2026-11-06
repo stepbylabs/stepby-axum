@@ -33,6 +33,7 @@ use utoipa::{IntoParams, ToSchema};
 use crate::common::error::ServiceError;
 use crate::common::page::{PageDomain, default_page_num, default_page_size};
 use crate::common::sort::{self, SortOrder};
+use crate::common::store_outcome::{self, CacheRead, Site};
 use crate::entity::sys_config::{
     ActiveModel as SysConfigActiveModel, Column as ConfigColumn, Model as SysConfigModel,
 };
@@ -258,14 +259,19 @@ impl SysConfigService {
     /// `None` = 未命中或共享存储异常（fail-open 降级到 DB）。
     async fn read_cache_layer(&self, cache_key: &str) -> Option<Option<String>> {
         // 命令级超时/错误 → 未命中（降级到 DB）——由 store 实现层内建
-        let cached: Option<String> = self.store.get(cache_key).await.ok().flatten();
-        cached.map(|val| {
-            if val == CONFIG_NULL_MARKER {
+        let cached =
+            store_outcome::read_key(self.store.as_ref(), cache_key, Site::ConfigCacheRead).await;
+        match cached {
+            CacheRead::Hit(val) => Some(if val == CONFIG_NULL_MARKER {
                 None
             } else {
                 Some(val)
-            }
-        })
+            }),
+            // `Miss`（键确实没有）与 `Unavailable`（读不出来）在这一层都回源查 DB——DB 是
+            // 权威层，降级方向是对的；但两者**不是同一种失败**，留痕与计数必须分档，
+            // 否则"Redis 整片坏了"在观测面上长得和"这个键从没人写过"一模一样（b157 项 9）。
+            CacheRead::Miss | CacheRead::Unavailable => None,
+        }
     }
 
     /// 写单层缓存（best-effort）：Some 值按正常 TTL；None 写 sentinel 并按短 TTL 防穿透。
@@ -777,7 +783,8 @@ impl SysConfigService {
         );
 
         // 审计合规域：变更前快照（必须在 existing 被 move 进 ActiveModel 之前计算）
-        let before_snapshot = serde_json::to_value(&existing).unwrap_or(serde_json::Value::Null);
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_config");
 
         let now = crate::common::datetime::now_naive();
         let mut am: SysConfigActiveModel = existing.into();
@@ -861,7 +868,8 @@ impl SysConfigService {
                     let model = config_repo.base().update_conn(txn, am).await?;
 
                     // 审计合规域：UPDATE 变更留痕（敏感列由 record_change 内部统一打码）
-                    let after = serde_json::to_value(&model).unwrap_or(serde_json::Value::Null);
+                    let after =
+                        crate::common::audit_snapshot::snapshot_or_null(&model, "edit_config");
                     let audit_operator =
                         crate::service::sys_audit_change_service::resolve_operator(
                             txn,

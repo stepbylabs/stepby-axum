@@ -121,9 +121,23 @@ async fn read_full_body(body: Body) -> Result<Vec<u8>, ServiceError> {
     }
 }
 
+/// 从请求里取**租户域**，并把「平台域」与「证不了归属」分成两个事实。
+///
+/// `Some(0)` 与 `None` 语义相反：前者是 Claims 里真实写着 `tenant_id = 0`（平台域——
+/// 平台租户的自建类型集合正是这一档的正确答案），后者是**这一层没能证明这次请求属于谁**。
+/// 原实现 `.map(|c| c.tid).unwrap_or(0)` 把两者折叠，于是缺 Claims 的租户请求会把自己的
+/// 下拉写进 `tid=0` 这个"平台域"键，随后任何租户读同一个键 ⇒ **跨租户串读**
+/// （白名单里的 `optionselect` 内容 = 本租户自建类型 + 平台类型，§27.8 把 tid 放进 key
+/// 为的正是挡住这一条）。归属证不了时的正确结局是**整条缓存通道不走**（读写都跳过），
+/// 而不是替请求猜一个域——猜错的成本是一份能对外复用 60s 的他租数据。
+fn tenant_scope_of(req: &axum::extract::Request) -> Option<i64> {
+    req.extensions().get::<Claims>().map(|c| c.tid)
+}
+
 /// 响应缓存中间件
 ///
 /// - 非 GET 或未命中白名单 → 直接放行（不读缓存、不写缓存）。
+/// - 命中白名单但未读到租户域 → 放行且不读不写缓存（见 `tenant_scope_of`）。
 /// - 命中白名单且缓存命中 → 直接返回缓存体（含 Content-Type/Content-Length）。
 /// - 命中白名单但未命中 → 放行下游；下游为 2xx 成功时按 body 存缓存，否则不缓存。
 pub async fn response_cache_middleware(
@@ -140,8 +154,13 @@ pub async fn response_cache_middleware(
     }
 
     // 多租户（§27.8）：key 必须携带租户 ID，否则本租户自建字典类型会被跨租户共享缓存串读。
-    // 本中间件位于 auth_middleware 之后，Claims 已注入 extensions；缺失时按平台域（0）处理。
-    let tid = req.extensions().get::<Claims>().map(|c| c.tid).unwrap_or(0);
+    // 本中间件位于 auth_middleware 之后，Claims 已注入 extensions；**读不到归属时整条
+    // 缓存通道不走**（见 `tenant_scope_of`），并留一条 WARN：走到这里说明层序变了或
+    // Claims 没注入，属结构缺陷而非运行时噪声，必须让运维看得见而不是静默降级。
+    let Some(tid) = tenant_scope_of(&req) else {
+        tracing::warn!(path = %path, "响应缓存：请求里没有 Claims，无法证明租户域 ⇒ 本次跳过缓存读写");
+        return next.run(req).await;
+    };
     let key = format!("{} {}#tid={}", method, path, tid);
 
     // 1. 缓存命中：直接返回缓存体
@@ -359,6 +378,140 @@ mod tests {
         assert!(
             fold_hits("let bytes = read_full_body(body).await?;\nnext.run(req).await?\n")
                 .is_empty()
+        );
+    }
+
+    // ============ b157 项 2：读不到 Claims 不得折成「平台域（0）」 ============
+
+    /// 只填判据需要的字段，其余取编译期合法的占位值。
+    ///
+    /// 为什么不在这里造一份"完整 Claims"：本锁判的是 **tid 的三种读法**，
+    /// 与签名、过期时间无关；把八个字段都写全反而会让"Claims 结构变了"这件事
+    /// 以编译错误的形式出现在一条缓存锁上（影响面归错地方）。
+    fn sample_claims(tid: i64) -> Claims {
+        Claims {
+            sub: "1".into(),
+            username: "it".into(),
+            exp: 0,
+            iat: 0,
+            iss: "it".into(),
+            aud: "it".into(),
+            jti: "it".into(),
+            pwd_ver: 0,
+            pat_scopes: None,
+            tid,
+        }
+    }
+
+    /// `Some(0)`（平台域）与 `None`（**证不了归属**）必须是两个事实。
+    #[test]
+    fn tenant_scope_separates_platform_domain_from_unknown() {
+        let bare = axum::extract::Request::new(Body::empty());
+        assert_eq!(
+            tenant_scope_of(&bare),
+            None,
+            "没有 Claims 时必须读出 None ⇒ 调用方据此跳过缓存（原实现折成 0 就是这一条的回归）"
+        );
+        let mut platform = axum::extract::Request::new(Body::empty());
+        platform.extensions_mut().insert(sample_claims(0));
+        assert_eq!(
+            tenant_scope_of(&platform),
+            Some(0),
+            "平台域是**读出来的事实**，不是缺省值——它与 None 走不同分支"
+        );
+        let mut other = axum::extract::Request::new(Body::empty());
+        other.extensions_mut().insert(sample_claims(7));
+        assert_eq!(tenant_scope_of(&other), Some(7), "租户域必须原样带出");
+        // 三个读数不得有两个同形（None 与 Some(0) 折叠正是本批的缺陷形状）
+        assert_ne!(
+            tenant_scope_of(&bare),
+            tenant_scope_of(&platform),
+            "「没有 Claims」与「Claims 写着 tid=0」必须可区分"
+        );
+    }
+
+    /// 中间件里那一步的**顺序**也是判据：跳过缓存必须排在构造 key 之前。
+    ///
+    /// 只判"没有 `unwrap_or(0)`"不够——把猜测挪到别处（`unwrap_or_else(|| 0)`、
+    /// `tid.unwrap_or_default()`）照样是同一个缺陷；所以三条腿分别钉：
+    /// ① Claims 只在 `tenant_scope_of` 一处被读（第二处来路 = 两份实现必漂）；
+    /// ② 中间件体内不得出现任何"取不到就当 0"的形态；
+    /// ③ `tenant_scope_of` 的调用与提前返回必须**先于** `let key =`——顺序反了
+    ///    等于仍然拿猜出来的域去构造 key（AGENTS ⑨「闸的顺序也是判据」在此的形态：
+    ///    这条早退就是那道闸）。
+    #[test]
+    fn missing_claims_bails_out_before_any_cache_key_is_built() {
+        use crate::common::prod_scan::masked_body_source;
+        let middleware = masked_body_source(&function_body("response_cache_middleware"));
+        // ① Claims 的唯一读取点
+        assert!(
+            !middleware.contains("get::<Claims>()"),
+            "中间件体内不得再出现第二处 Claims 读取（归属判定只允许住在一个函数里）"
+        );
+        let scope = masked_body_source(&function_body("tenant_scope_of"));
+        assert!(
+            scope.contains("get::<Claims>()"),
+            "`tenant_scope_of` 必须真的是 Claims 的读取点（改名/搬走后本锁不得静默放行）"
+        );
+        // ② 无"取不到就当 0"
+        for banned in [
+            "unwrap_or(0)",
+            "unwrap_or_else(|| 0)",
+            "unwrap_or_default()",
+            "tid.unwrap",
+        ] {
+            assert!(
+                !middleware.contains(banned),
+                "租户域不得有「取不到就当 0」的来路：`{banned}` 仍在中间件里 ⇒ 缺 Claims 的租户会共用平台域缓存"
+            );
+        }
+        // ③ 早退排在构造 key 之前
+        let at_scope = middleware
+            .find("tenant_scope_of(&req)")
+            .expect("中间件必须经 tenant_scope_of 取归属（没有这一句 = 归属判定没接线）");
+        let at_key = middleware
+            .find("let key =")
+            .expect("找不到 key 构造点 ⇒ 判据的输入已坏，不得据此判通过");
+        assert!(
+            at_scope < at_key,
+            "归属判定必须排在 key 构造之前（否则缺 Claims 时仍会用猜出来的域写入缓存）"
+        );
+        let bail = middleware[at_scope..at_key]
+            .find("return next.run(req).await")
+            .expect("归属取不到时必须直接放行下游（跳过缓存读写），而不是继续往下构造 key");
+        assert!(
+            !middleware[at_scope..at_scope + bail].contains("cache.inner.get"),
+            "跳过缓存意味着**读**也不能发生：早退之前不得触碰缓存"
+        );
+    }
+
+    /// 活性反证：HEAD 的形状必须被上面那把尺抓到，否则那条断言是恒真的装饰
+    /// （AGENTS ⑥：反脆弱用例必须配一条期望成功的正控，反之亦然）。
+    #[test]
+    fn platform_domain_fold_detector_is_falsifiable() {
+        let head_shape = "let tid = req.extensions().get::<Claims>().map(|c| c.tid).unwrap_or(0);\n\
+                          let key = format!(\"{} {}#tid={}\", method, path, tid);\n";
+        let masked = crate::common::prod_scan::masked_body_source(head_shape);
+        assert!(
+            masked.contains("get::<Claims>()"),
+            "夹具必须落在①那条腿的视野里（掩码不得把代码折没）"
+        );
+        assert!(
+            masked.contains("unwrap_or(0)"),
+            "夹具必须落在②那条腿的视野里"
+        );
+        assert!(
+            !masked.contains("tenant_scope_of(&req)"),
+            "夹具也不得满足③——旧形状三点全违，才能证明新锁不是换个写法绕过去"
+        );
+        // 正控：修复后的形状必须**不**被②抓到
+        let fixed = crate::common::prod_scan::masked_body_source(
+            "let Some(tid) = tenant_scope_of(&req) else {\n    return next.run(req).await;\n};\n\
+             let key = format!(\"{} {}#tid={}\", method, path, tid);\n",
+        );
+        assert!(
+            !fixed.contains("unwrap_or(0)") && !fixed.contains("get::<Claims>()"),
+            "合规夹具不得被判红（否则这条锁会每轮噪声）"
         );
     }
 }

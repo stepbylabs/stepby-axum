@@ -73,8 +73,16 @@ impl WsMessage {
         }
     }
 
-    pub fn to_json(&self) -> String {
-        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
+    /// 帧文本：序列化失败时**不出这一帧**（`None`），而不是发一帧 `{}`。
+    ///
+    /// 为什么取"跳过"而不是"发空帧"：`{}` 在客户端是一条**已送达的消息**，
+    /// `switch (msg.type)` 落到默认分支什么都不做——它比"没收到"更坏，因为前端与运维都
+    /// 无从知道这一帧的内容被吞掉了。跳过 + 通道留痕让这件事在日志里有唯一一处可归因。
+    ///
+    /// `site` 由调用方给（连接 / 过期 / 广播 / 用户帧 / 心跳各一支）：六种帧的丢失后果
+    /// 不同，归因粒度也是判据的一部分——只写 `ws_frame` 的日志说不出是哪一次。
+    pub fn frame_text(&self, site: &str) -> Option<String> {
+        crate::common::json_text::to_json_text_opt(self, site)
     }
 }
 
@@ -360,7 +368,9 @@ async fn handle_ws(
             "userName": user_name
         }),
     );
-    let _ = sender.send(Message::Text(welcome.to_json().into())).await;
+    if let Some(text) = welcome.frame_text("ws_welcome_frame") {
+        let _ = sender.send(Message::Text(text.into())).await;
+    }
 
     // C7-1：心跳定时器 + 超时检测
     let mut heartbeat = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
@@ -406,8 +416,10 @@ async fn handle_ws(
                     );
                 }
                 if let Some(msg) = step.frame {
-                    let text = msg.to_json();
-                    if sender.send(Message::Text(text.into())).await.is_err() {
+                    // 帧文本序列化不了 ⇒ 不发这一帧（见 `frame_text` 的分界）
+                    if let Some(text) = msg.frame_text("ws_broadcast_frame")
+                        && sender.send(Message::Text(text.into())).await.is_err()
+                    {
                         break;
                     }
                 }
@@ -422,7 +434,10 @@ async fn handle_ws(
                         "message": crate::tr!("websocket.sessionExpired")
                     }),
                 );
-                let _ = sender.send(Message::Text(expired.to_json().into())).await;
+                if let Some(text) = expired.frame_text("ws_session_expired_frame") {
+                    let _ = sender.send(Message::Text(text.into())).await;
+                }
+                // 关闭帧本身不依赖上面的原因帧：原因送不出去也要终止会话
                 let _ = sender.send(Message::Close(None)).await;
                 break;
             }
@@ -444,8 +459,9 @@ async fn handle_ws(
                     );
                     break;
                 };
-                let text = msg.to_json();
-                if sender.send(Message::Text(text.into())).await.is_err() {
+                if let Some(text) = msg.frame_text("ws_user_frame")
+                    && sender.send(Message::Text(text.into())).await.is_err()
+                {
                     break;
                 }
             }
@@ -465,7 +481,9 @@ async fn handle_ws(
                         // 客户端发送 ping，回复 pong
                         if text.as_str() == "ping" {
                             let pong = WsMessage::new("pong", serde_json::json!({"time": chrono::Utc::now().timestamp_millis()}));
-                            let _ = sender.send(Message::Text(pong.to_json().into())).await;
+                            if let Some(text) = pong.frame_text("ws_pong_frame") {
+                                let _ = sender.send(Message::Text(text.into())).await;
+                            }
                         }
                     }
                     Message::Pong(_) => {
@@ -488,7 +506,9 @@ async fn handle_ws(
             // 心跳：每 30 秒发送一次 ping
             _ = heartbeat.tick() => {
                 let ping = WsMessage::new("ping", serde_json::json!({"time": chrono::Utc::now().timestamp_millis()}));
-                if sender.send(Message::Text(ping.to_json().into())).await.is_err() {
+                if let Some(text) = ping.frame_text("ws_ping_frame")
+                    && sender.send(Message::Text(text.into())).await.is_err()
+                {
                     break;
                 }
             }

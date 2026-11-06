@@ -44,19 +44,35 @@ async fn applied(db: &DatabaseConnection) -> usize {
 }
 
 /// 最近一条已应用迁移的名字（回滚失败时用来指出"卡在谁身上"）。
+///
+/// **空列表也必须有一个能读出来的名字**（b157 项 5）：原先这里写的是
+/// `.map(|v| ... .unwrap_or_default())`，列表为空 ⇒ 名字是空串，报错行印成
+/// 「回滚失败：卡在 （本次已回滚 0 条…」。那句话看着像判据坏了，而"卡在谁身上"
+/// 这个信息整条丢掉——它恰是这条 CLI 存在的理由（本仓第一次三库回滚演练就是靠这句
+/// 定位到 PG 的第 64 条）。同一个写法还让 `fold_scan` 的"同句有 `.await`"代理证据
+/// 在本文件命中两次：**折成空串和折成故障在文案上不可区分**，所以两头一起改。
 async fn newest_applied(db: &DatabaseConnection) -> String {
-    Migrator::get_applied_migrations(db)
-        .await
-        .map(|v| v.last().map(|m| m.name().to_string()).unwrap_or_default())
-        .unwrap_or_else(|e| format!("<读取已应用列表失败: {e}>"))
+    match Migrator::get_applied_migrations(db).await {
+        Ok(v) => match v.last() {
+            // 计数说"还有已应用"而列表为空 ⇒ 两次查询之间有并发写，与"读不出来"不同类
+            None => "<已应用列表为空>".to_string(),
+            Some(m) => m.name().to_string(),
+        },
+        Err(e) => format!("<读取已应用列表失败: {e}>"),
+    }
 }
 
 /// 下一条待执行迁移的名字（前滚失败时用来指出"卡在谁身上"）。
+///
+/// 与 [`newest_applied`] 同一条纪律：空列表给**专属哨兵**，不得折成空串。
 async fn next_pending(db: &DatabaseConnection) -> String {
-    Migrator::get_pending_migrations(db)
-        .await
-        .map(|v| v.first().map(|m| m.name().to_string()).unwrap_or_default())
-        .unwrap_or_else(|e| format!("<读取待执行列表失败: {e}>"))
+    match Migrator::get_pending_migrations(db).await {
+        Ok(v) => match v.first() {
+            None => "<待执行列表为空>".to_string(),
+            Some(m) => m.name().to_string(),
+        },
+        Err(e) => format!("<读取待执行列表失败: {e}>"),
+    }
 }
 
 /// 解析 `[步数]`：缺省 = 全量；`0`/非整数 = 退出码 2（不 panic、也不静默当成"全量"）。

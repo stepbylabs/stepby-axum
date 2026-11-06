@@ -12,18 +12,26 @@ use axum::response::Response;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use crate::common::config_policy::{self, PolicySlot};
 use crate::common::constants::MAX_BATCH_DELETE_SIZE;
 use crate::common::error::ServiceError;
 use crate::common::excel::{CellValue, ExcelColumn, export_to_excel_with_fields};
 use crate::common::{AjaxResult, AppError, TableDataInfo};
 use crate::entity::sys_oper_log::Model as SysOperLogModel;
 use crate::middleware::Operator;
+use crate::service::sys_config_service::SysConfigService;
 use crate::service::sys_oper_log_service::{
     AlarmStatusVo, AuditStatsVo, ComplianceReportVo, OperLogQueryDto, OperLogTypeStatsVo,
 };
 use crate::state::AppState;
 use crate::utils::ip::extract_client_ip;
 use crate::utils::parse_id_list;
+/// 三个告警阈值的键名与默认值：唯一事实源在迁移文件里（种子体与读点共用，杜绝两处手抄）。
+use migration::migrations::m20260818_000003_audit_alarm_config::{
+    ALARM_FAIL_RATE_THRESHOLD_CONFIG_DEFAULT, ALARM_FAIL_RATE_THRESHOLD_CONFIG_KEY,
+    ALARM_FAIL_THRESHOLD_CONFIG_DEFAULT, ALARM_FAIL_THRESHOLD_CONFIG_KEY,
+    ALARM_WINDOW_MINUTES_CONFIG_DEFAULT, ALARM_WINDOW_MINUTES_CONFIG_KEY,
+};
 use utoipa::IntoParams;
 
 /// GET /monitor/operlog/list
@@ -603,6 +611,10 @@ pub async fn compliance_report(
 /// - sys.audit.alarm.window_minutes      窗口分钟数（默认 5）
 /// - sys.audit.alarm.fail_threshold      同一对象失败次数阈值（默认 5）
 /// - sys.audit.alarm.fail_rate_threshold 失败率百分比阈值（默认 30）
+///
+/// 「读不出来」不走默认值：三个阈值都经 `common::config_policy` 的槽位读取，读不出来沿用
+/// 本进程最后一次成功读取的那一档，只有从未读过才落回种子默认（口径见该模块说明；
+/// 槽位本身是本文件私有的 `ALARM_WINDOW_SLOT` 等三个 `PolicySlot`，不对外链）。
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AlarmStatusQuery {
@@ -612,6 +624,60 @@ pub struct AlarmStatusQuery {
     pub fail_threshold: Option<i64>,
     /// 失败率（百分比）阈值
     pub fail_rate_threshold: Option<i64>,
+}
+
+/// 三个告警阈值各自的快照槽位（b157 项 1：都是平台层键，作用域恒为 `platform`）。
+///
+/// 阈值本身是"这次查询用哪一档灵敏度"的事实。读不出来时折成内置默认，等于把管理员调过的
+/// 灵敏度悄悄换成出厂值，而界面、日志、`/metrics` 三层同时看不出灵敏度变了——沿用上一次的
+/// 值才是"那档灵敏度仍在执行"。三个键各一份槽位：一份槽位装三个键就没有"哪个键的快照"可言。
+static ALARM_WINDOW_SLOT: PolicySlot<i64> = PolicySlot::new();
+static ALARM_FAIL_SLOT: PolicySlot<i64> = PolicySlot::new();
+static ALARM_FAIL_RATE_SLOT: PolicySlot<i64> = PolicySlot::new();
+
+/// 种子默认档 → `i64`：解析不出来取**区间下界**。
+///
+/// 下界是"最灵敏的那一档"（窗口 1 分钟 / 阈值 1 次 / 失败率 0%）——种子文本坏了属于
+/// 配置侧事故，此时宁可多报不可漏报；取上界则等于把告警静默关掉（方向必须是"向报错倾斜"）。
+fn alarm_seed_default(seed: &str, range: (i64, i64)) -> i64 {
+    seed.trim()
+        .parse::<i64>()
+        .unwrap_or(range.0)
+        .clamp(range.0, range.1)
+}
+
+/// 一次读 → 生效阈值：缺失 / 非数字 ⇒ 默认档；越界 ⇒ 夹进合法区间。
+///
+/// 抽成纯函数是因为"管理员填了个 `30s` 进去"这种形状只有直接喂进来才判得动，
+/// 而它必须与生产解析闭包**同源**（两份实现必漂）。
+fn alarm_value(raw: Option<&str>, parsed_default: i64, range: (i64, i64)) -> i64 {
+    raw.and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(parsed_default)
+        .clamp(range.0, range.1)
+}
+
+/// 读一个告警阈值：解析失败（非数字 / 空）按文档默认档，并夹到合法区间。
+///
+/// `default` 取自迁移种子体（`{KEY, DEFAULT}` 常量对），不在此另写字面量；夹取区间是
+/// 展示层的护栏（越界值不得把整屏统计带偏），因此放在通道之后而不是 `parse` 之前。
+async fn alarm_threshold(
+    slot: &PolicySlot<i64>,
+    config_key: &'static str,
+    seed_default: &'static str,
+    service: &SysConfigService,
+    range: (i64, i64),
+) -> i64 {
+    let parsed_default = alarm_seed_default(seed_default, range);
+    config_policy::read(
+        slot,
+        config_key,
+        service,
+        None,
+        parsed_default,
+        move |raw| alarm_value(raw, parsed_default, range),
+    )
+    .await
+    .value
 }
 
 /// GET /monitor/operlog/alarm-status
@@ -630,47 +696,48 @@ pub async fn alarm_status(
     operator: Operator,
     Query(params): Query<AlarmStatusQuery>,
 ) -> Result<AjaxResult<AlarmStatusVo>, AppError> {
-    // 读系统配置（带默认值），返回失效时回退默认
+    // 读系统配置（带默认值）：显式参数优先；未给参数时取配置值，读不出来沿用本进程
+    // 上一次成功读取的那一档（见 `alarm_threshold`），只有从未读过才落回种子默认。
     let window_minutes = match params.window_minutes {
         Some(v) => v.clamp(1, 1440),
         None => {
             // 多租户 Phase 3：告警阈值为 platform_only 安全底线，无操作人上下文，按平台默认层读取（None）
-            let v = state
-                .config_service
-                .get_config_value_by_key_cached("sys.audit.alarm.window_minutes", None)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|s| s.trim().parse::<i64>().ok());
-            v.unwrap_or(5).clamp(1, 1440)
+            alarm_threshold(
+                &ALARM_WINDOW_SLOT,
+                ALARM_WINDOW_MINUTES_CONFIG_KEY,
+                ALARM_WINDOW_MINUTES_CONFIG_DEFAULT,
+                &state.config_service,
+                (1, 1440),
+            )
+            .await
         }
     };
     let fail_threshold = match params.fail_threshold {
         Some(v) => v.max(1),
         None => {
             // 多租户 Phase 3：告警阈值为 platform_only 安全底线，无操作人上下文，按平台默认层读取（None）
-            let v = state
-                .config_service
-                .get_config_value_by_key_cached("sys.audit.alarm.fail_threshold", None)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|s| s.trim().parse::<i64>().ok());
-            v.unwrap_or(5).max(1)
+            alarm_threshold(
+                &ALARM_FAIL_SLOT,
+                ALARM_FAIL_THRESHOLD_CONFIG_KEY,
+                ALARM_FAIL_THRESHOLD_CONFIG_DEFAULT,
+                &state.config_service,
+                (1, i64::MAX),
+            )
+            .await
         }
     };
     let fail_rate_threshold = match params.fail_rate_threshold {
         Some(v) => v.clamp(0, 100),
         None => {
             // 多租户 Phase 3：告警阈值为 platform_only 安全底线，无操作人上下文，按平台默认层读取（None）
-            let v = state
-                .config_service
-                .get_config_value_by_key_cached("sys.audit.alarm.fail_rate_threshold", None)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|s| s.trim().parse::<i64>().ok());
-            v.unwrap_or(30).clamp(0, 100)
+            alarm_threshold(
+                &ALARM_FAIL_RATE_SLOT,
+                ALARM_FAIL_RATE_THRESHOLD_CONFIG_KEY,
+                ALARM_FAIL_RATE_THRESHOLD_CONFIG_DEFAULT,
+                &state.config_service,
+                (0, 100),
+            )
+            .await
         }
     };
 
@@ -850,6 +917,7 @@ pub async fn archive_download(
 
 #[cfg(test)]
 mod tests {
+    use super::{alarm_seed_default, alarm_value};
     use crate::common::prod_scan::{Scan, prod_file};
 
     /// 生产码视图里"任务状态被 `let _ =` 静默吞掉"的行号（缺陷形状，b90 之前四处）。
@@ -901,5 +969,32 @@ mod tests {
             silent_state_drop_lines("if let Err(err) = state\n    .task_service").is_empty(),
             "合规写法不得误报"
         );
+    }
+
+    /// b157 项 1：告警阈值的三种读结局必须给出**可区分**的档位。
+    ///
+    /// 判据取"值"而不是"有没有值"：`Some("30s")`（管理员手滑）与 `None`（没这一行）
+    /// 在旧形状 `_ => 默认` 下同形；夹取方向也必须钉住——种子文本坏了取下界（最灵敏档，
+    /// 宁可多报），而不是上界（那等于把告警静默关掉）。
+    #[test]
+    fn alarm_threshold_parsing_clamps_and_fails_toward_reporting() {
+        let range = (1i64, 1440i64);
+        // 合法值原样生效（两端空白清掉）
+        assert_eq!(alarm_value(Some(" 30 "), 5, range), 30);
+        // 非数字 / 空 ⇒ 默认档：不得把垃圾值当 0 用（0 会被夹成下界 = 每 1 分钟告警）
+        assert_eq!(alarm_value(Some("30s"), 5, range), 5);
+        assert_eq!(alarm_value(Some(""), 5, range), 5);
+        // 越界 ⇒ 夹进合法区间（上限方向）
+        assert_eq!(alarm_value(Some("99999"), 5, range), 1440);
+        // 下界方向的负值同样夹住，不得把窗口变成负数
+        assert_eq!(alarm_value(Some("-5"), 5, range), 1);
+        // 种子默认文本本身坏了 ⇒ 取区间下界（最灵敏），而不是上界或 0
+        assert_eq!(alarm_seed_default("abc", range), 1);
+        assert_eq!(alarm_seed_default(" 8 ", range), 8);
+        assert_eq!(alarm_seed_default("99999", range), 1440);
+        // 失败率档的区间含 0 ⇒ 0 是合法值，不得被"非零才生效"的写法吞掉
+        let rate = (0i64, 100i64);
+        assert_eq!(alarm_value(Some("0"), 30, rate), 0, "0% 阈值必须能配出来");
+        assert_eq!(alarm_value(Some("150"), 30, rate), 100);
     }
 }

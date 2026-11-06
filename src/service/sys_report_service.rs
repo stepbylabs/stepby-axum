@@ -352,7 +352,13 @@ fn is_valid_email(email: &str) -> bool {
 /// 渲染文本快照正文（邮件纯文本 / 站内信共用）
 fn render_report_text(report: &SysReportModel, snapshot: &Value) -> String {
     let generated = now_naive().format("%Y-%m-%d %H:%M:%S").to_string();
-    let pretty = serde_json::to_string_pretty(snapshot).unwrap_or_else(|_| "{}".to_string());
+    // 走唯一通道而不是就地折叠：就地 `unwrap_or_else` 会**静默**把一份真实快照换成 `{}`
+    // 并发给所有收件人（正文看着像"报表就是空的"，而库里快照完好、无人知道发过这一封）。
+    // 说明这一支的可达性：入参是 `serde_json::Value`，而 `Value` 里装不下 NaN
+    // （`Number::from_f64(NaN)` 返回 None）、也没有非字符串键的 map ⇒ 序列化结构上不会失败。
+    // 保留分支但必须由通道点名站点（㉜(a)），而不是留一处"看着像有兜底"的裸折叠。
+    let pretty =
+        crate::common::json_text::to_pretty_json_text(snapshot, "report_email_text_body", "{}");
     format!(
         "报表：{}\n类型：{}\n生成时间：{}\n\n{}",
         report.report_name, report.report_type, generated, pretty
@@ -362,7 +368,10 @@ fn render_report_text(report: &SysReportModel, snapshot: &Value) -> String {
 /// 渲染 HTML 快照正文（邮件用）
 fn render_report_html(report: &SysReportModel, snapshot: &Value) -> String {
     let generated = now_naive().format("%Y-%m-%d %H:%M:%S").to_string();
-    let pretty = serde_json::to_string_pretty(snapshot).unwrap_or_else(|_| "{}".to_string());
+    // 同 `render_report_text`：文本档与 HTML 档共用同一条通道，
+    // 两处的空载荷刻意同值（`{}`），否则两份正文会给出互相矛盾的"空"形状。
+    let pretty =
+        crate::common::json_text::to_pretty_json_text(snapshot, "report_email_html_body", "{}");
     let body = pretty
         .replace('&', "&amp;")
         .replace('<', "&lt;")

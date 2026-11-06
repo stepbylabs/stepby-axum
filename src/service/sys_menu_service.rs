@@ -20,6 +20,7 @@ use utoipa::{IntoParams, ToSchema};
 
 use crate::common::constants::menu_type as menu_kind;
 use crate::common::error::ServiceError;
+use crate::common::store_outcome::{self, CacheRead, Site};
 use crate::common::{TreeSelectVo, like_escape};
 use crate::entity::sys_menu::{
     ActiveModel as SysMenuActiveModel, Column as MenuColumn, Entity as SysMenu,
@@ -542,7 +543,8 @@ impl SysMenuService {
 
         let now = crate::common::datetime::now_naive();
         // 审计合规域：变更前快照（必须在 existing 被 move 进 ActiveModel 之前计算）
-        let before_snapshot = serde_json::to_value(&existing).unwrap_or(serde_json::Value::Null);
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_menu");
         let mut am: SysMenuActiveModel = existing.into();
         am.parent_id = Set(Some(parent_id));
         if let Some(ref name) = dto.menu_name {
@@ -629,7 +631,8 @@ impl SysMenuService {
             return Err(ServiceError::not_found(&crate::tr!("error.menu.not_found")));
         }
         // 审计合规域：变更前快照（existing 随后被 move 进事务闭包）
-        let before_snapshot = serde_json::to_value(&existing).unwrap_or(serde_json::Value::Null);
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&existing, "delete_menu");
 
         let menu_repo = self.menu_repo.clone();
         let role_menu_repo = self.role_menu_repo.clone();
@@ -766,6 +769,32 @@ impl SysMenuService {
         Ok(permissions)
     }
 
+    /// 权限缓存值的**唯一**解码出口：命中返回 `(roles, permissions)`，读不出来返回 `None`
+    /// **并留痕**。
+    ///
+    /// 抽成一份实现的理由（AGENTS ㉘「同一句纪律写两遍，就有几个严格度」）：这条读路径在
+    /// 同一次请求里会出现**两次**——锁外的快速路径与拿到 singleflight 锁之后的 double-check。
+    /// 改造前锁外是 `match … Err(e) => warn!`、锁内是 `if let Ok(val) = …`（失败直接往下走），
+    /// 于是**同一份损坏缓存在两处给出两种可观测性**：走快路径的人日志里看得见 WARN，
+    /// 在锁里撞上它的请求只多花一次 DB 往返、什么痕迹都没有。
+    ///
+    /// 这里"读不出来 ⇒ 回退查 DB"是**设计**而不是缺陷：缓存不是权威层，DB 才是，
+    /// 降级不改变任何对外可见事实。按 b157 项 5 写进代码的分界，缺的不是上抛，是留痕。
+    fn decode_perm_cache(key: &str, json_str: &str) -> Option<(Vec<String>, Vec<String>)> {
+        // 空值标记：用户无角色，返回空列表（防穿透）
+        if json_str == PERM_NULL_MARKER {
+            return Some((vec![], vec![]));
+        }
+        match serde_json::from_str::<PermCacheValue>(json_str) {
+            Ok(val) => Some((val.roles, val.permissions)),
+            Err(e) => {
+                // 缓存数据损坏，记日志并回退到 DB
+                tracing::warn!("权限缓存 {key} 反序列化失败，回退查 DB: {e}");
+                None
+            }
+        }
+    }
+
     /// 合并查询用户角色 + 权限标识（缓存命中时 0 次 DB）
     ///
     /// 返回 (role_keys, permissions)：
@@ -780,21 +809,15 @@ impl SysMenuService {
     ) -> Result<(Vec<String>, Vec<String>), ServiceError> {
         let key = format!("{}{}", PERM_CACHE_PREFIX, user_id);
 
-        // 1. 尝试读取缓存
-        let cached: Option<String> = self.store.get(&key).await.ok().flatten();
+        // 1. 尝试读取缓存。`Miss`（键确实没有）与 `Unavailable`（读不出来）在这一层**同向**
+        //    ——都回源查 DB，DB 是权威层，降级方向是对的；但两者不得在观测面上合并，否则
+        //    "Redis 整片坏了"与"这个用户第一次登录"在运维眼里一模一样（b157 项 9）。
+        let cached = store_outcome::read_key(self.store.as_ref(), &key, Site::PermCacheRead).await;
 
-        if let Some(json_str) = cached {
-            // 空值标记：用户无角色，返回空列表（防穿透）
-            if json_str == PERM_NULL_MARKER {
-                return Ok((vec![], vec![]));
-            }
-            match serde_json::from_str::<PermCacheValue>(&json_str) {
-                Ok(val) => return Ok((val.roles, val.permissions)),
-                Err(e) => {
-                    // 缓存数据损坏，记日志并回退到 DB
-                    tracing::warn!("权限缓存 {} 反序列化失败，回退查 DB: {}", key, e);
-                }
-            }
+        if let CacheRead::Hit(json_str) = cached
+            && let Some(hit) = Self::decode_perm_cache(&key, &json_str)
+        {
+            return Ok(hit);
         }
 
         // 2. 缓存未命中或损坏，通过 singleflight 串行化 DB 查询（防击穿）
@@ -810,14 +833,16 @@ impl SysMenuService {
         let result: Result<(Vec<String>, Vec<String>), ServiceError> = async {
             let _guard = inflight_lock.lock().await;
 
-            // double-check：持有锁后再次查缓存，可能已被前一个持锁请求填充
-            let cached: Option<String> = self.store.get(&key).await.ok().flatten();
-            if let Some(json_str) = cached {
-                if json_str == PERM_NULL_MARKER {
-                    return Ok((vec![], vec![]));
-                }
-                if let Ok(val) = serde_json::from_str::<PermCacheValue>(&json_str) {
-                    return Ok((val.roles, val.permissions));
+            // double-check：持有锁后再次查缓存，可能已被前一个持锁请求填充。
+            // 与锁外那条读点**共用同一站点**——同一份缓存的同一个问题，分成两站会让
+            // "这次故障的影响面"在指标里被读成两件事。
+            let cached =
+                store_outcome::read_key(self.store.as_ref(), &key, Site::PermCacheRead).await;
+            if let CacheRead::Hit(json_str) = cached {
+                // 与锁外那一条读点**共用同一个解码出口**：损坏缓存在两处都必须留下同一条
+                // WARN（b157 项 4；原先这里是 `if let Ok(val) = …`，静默往下查 DB）。
+                if let Some(hit) = Self::decode_perm_cache(&key, &json_str) {
+                    return Ok(hit);
                 }
             }
 
@@ -862,10 +887,12 @@ impl SysMenuService {
                 roles: role_keys.clone(),
                 permissions: permissions.clone(),
             };
-            let json = serde_json::to_string(&cache_value).unwrap_or_else(|e| {
-                tracing::warn!("序列化权限缓存失败，跳过缓存写入: {}", e);
-                PERM_NULL_MARKER.to_string()
-            });
+            // 交出既有哨兵 = "这一次没缓存"，读侧按未命中回源（与下面显式写哨兵那一支同源）。
+            let json = crate::common::json_text::to_json_text(
+                &cache_value,
+                "perm_cache_write",
+                PERM_NULL_MARKER,
+            );
             if let Err(e) = self.store.set_ex(&key, &json, PERM_CACHE_TTL as u64).await {
                 tracing::warn!("写入权限缓存 {} 失败: {}", key, e);
             }
@@ -1094,4 +1121,112 @@ fn menu_model_tree_to_select(m: SysMenuModel) -> TreeSelectVo {
         .map(menu_model_tree_to_select)
         .collect();
     vo
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 解码出口的**产出三态**：命中 / 空值标记 / 读不出来，三个结局必须互不相同。
+    ///
+    /// 承重的是"损坏 ⇒ `None`"这一支：把它写成 `Some((vec![], vec![]))` 就把"缓存坏了"
+    /// 读成"这个用户没有任何权限"——正是本批在另外六个读点上收掉的那一族在权限面上的形状
+    /// （AGENTS 铁律「多租户」读侧断面）。返回 `None` 让调用点照常查 DB，语义是
+    /// "我不知道，去问权威层"，不是"我知道，答案是空"。
+    #[test]
+    fn perm_cache_decode_distinguishes_hit_null_marker_and_unreadable() {
+        let hit = SysMenuService::decode_perm_cache(
+            "k",
+            r#"{"roles":["admin"],"permissions":["*:*:*","system:user:list"]}"#,
+        )
+        .expect("合法缓存值必须命中");
+        assert_eq!(
+            hit,
+            (
+                vec!["admin".to_string()],
+                vec!["*:*:*".to_string(), "system:user:list".to_string()]
+            ),
+            "两个字段都必须原样取出（只回一个就是丢数据）"
+        );
+
+        let marker = SysMenuService::decode_perm_cache("k", PERM_NULL_MARKER)
+            .expect("空值标记是命中，不是读不出来");
+        assert_eq!(
+            marker,
+            (vec![], vec![]),
+            "防穿透标记必须产出空列表（否则无角色用户每次请求都打 DB）"
+        );
+
+        // 「损坏」与「空值标记」在输入侧只差一个字符串，产出侧必须分家。
+        for broken in [
+            "{\"roles\": [",
+            "",
+            "null",
+            r#"{"roles":"admin","permissions":[]}"#,
+        ] {
+            assert!(
+                SysMenuService::decode_perm_cache("k", broken).is_none(),
+                "解不开的值不得读成「这个用户没有权限」：{broken:?}"
+            );
+        }
+    }
+
+    /// 出口唯一 + 两处读点都接线（b157 项 4）。
+    ///
+    /// 两个方向都必须判：`from_str::<PermCacheValue>` 出现两次 ⇒ 又变成两份实现（一处
+    /// WARN、一处静默，严格度由时机决定）；`Self::decode_perm_cache(` 少于两处 ⇒ 有人把
+    /// 锁内那次 double-check 改回裸解码，于是"0 违规"其实只是"一条腿没人看"。
+    ///
+    /// 采集视图取 [`prod_scan::squeezed_prod_view`]：空白串折成单空格、注释整行剔除，
+    /// 于是 `cargo fmt` 把长调用折成两行时锚点不失配（b128 `anchor_form` 那一课），
+    /// 而"注释里提一句"也不算接线（⑮）。注意它只折叠空白，**不**在 `(` `::` 旁插空格，
+    /// 所以锚点按源码字面写。
+    #[test]
+    fn perm_cache_decode_stays_the_single_wired_outlet() {
+        let view = crate::common::prod_scan::squeezed_prod_view("src/service/sys_menu_service.rs");
+        assert!(
+            view.contains("fn decode_perm_cache(key: &str, json_str: &str)"),
+            "唯一解码出口必须还在（整段删除会让下面几条计数失去意义）"
+        );
+        assert_eq!(
+            view.matches("serde_json::from_str::<PermCacheValue>")
+                .count(),
+            1,
+            "权限缓存值的解码只能有一处（两处 = 两份实现，严格度必然漂，㉘）"
+        );
+        assert_eq!(
+            view.matches("Self::decode_perm_cache(").count(),
+            2,
+            "锁外快速路径与锁内 double-check 都必须经这一条通道（改成一处就是静默降级复活）"
+        );
+        assert_eq!(
+            view.matches(concat!("if let Ok", "(")).count(),
+            0,
+            "本文件的权限缓存读路径原先就是裸 `if let Ok(val) = …`（失败直接往下走、\
+             什么痕迹都没有）；这个形状回来即缺陷复活"
+        );
+
+        // 出口**内部**：Err 臂必须留痕。分界按 b157 项 5 写进代码——"读不出来就回退查 DB"
+        // 是设计（缓存不是权威层），缺的从来不是上抛，是"这一次到底没读到"的那条痕迹。
+        // 取 `fn_body` 而不是全文计数：全文里 `tracing::warn!` 本来就有别处的合法站点，
+        // 那样子删掉这一支也照样绿（㉔：正向 needle 的作用域比被测那一支大 = 没测那一支）。
+        let file = crate::common::prod_scan::prod_file(
+            "src/service/sys_menu_service.rs",
+            &crate::common::prod_scan::Scan::default(),
+        );
+        let body = crate::common::prod_scan::fn_body(&file.text(), "fn decode_perm_cache")
+            .expect("唯一解码出口必须还能取到函数体");
+        let err_arm = body
+            .split("Err(e) =>")
+            .nth(1)
+            .expect("Err 臂必须在（改成 `let _ = e` 或整臂删除即本锁该红）");
+        assert!(
+            err_arm.contains("tracing::warn!"),
+            "解码失败的分支必须留痕：静默回退让「缓存坏了」与「缓存没命中」在观测面上同形"
+        );
+        assert!(
+            err_arm.contains("None"),
+            "失败结局必须返回 None（回退查 DB），不得折成 `Some(空列表)`（那是把故障签成事实）"
+        );
+    }
 }

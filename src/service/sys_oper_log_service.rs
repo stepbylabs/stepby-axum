@@ -90,11 +90,25 @@ fn derive_chain_key(jwt_secret: &str) -> [u8; 32] {
 }
 
 /// 计算 payload 的 SHA-256 指纹（hex）。JSON 序列化按 struct 字段声明序，输出确定性一致。
-fn payload_hex_digest(payload: &ChainPayload) -> String {
-    let json = serde_json::to_string(payload).unwrap_or_default();
+///
+/// `None` = **指纹算不出来**，不得读成"指纹是空串的哈希"。此前这里折成
+/// `serde_json::to_string(payload).unwrap_or_default()` ⇒ 空串 → SHA-256 →
+/// `e3b0c442…` 这一枚**常量**：两条各自序列化失败的日志会拿到同一个 payload 指纹，
+/// 于是链上写下的是一枚"看着像正常节点"的哈希，而它不携带任何内容事实——
+/// 防篡改链最贵的失效不是断，是**假续接**（校验端只能报 valid，真篡改反而被这枚常量盖住）。
+/// 结局分两路，两处都按本函数既有的保守取向走（见 `verify_chain` 里
+/// "oper_time 缺失按删除前已存在处理"同一条方向选择）：
+/// - 写入侧 `attach_chain_hash`（本模块 impl 内的私有方法）：`Ok(None)` 降级 NULL（与抢锁失败/乱序那两支同源，
+///   校验端跳过 NULL 行 ⇒ 链在下一个非 NULL 节点续接，不会写假哈希）；
+/// - 校验侧：`valid = false` 并报出该 `oper_id`（误报 broken 优于漏报篡改）。
+///
+/// 序列化在本形状上几乎不可能失败（字段全是 String/整数/NaiveDateTime），所以它是
+/// ㉜(a) 那一类"结构上到不了但必须点名"的分支：通道自己按站点 WARN 交回 None。
+fn payload_hex_digest(payload: &ChainPayload) -> Option<String> {
+    let json = crate::common::json_text::to_json_text_opt(payload, "oper_chain_payload_digest")?;
     let mut hasher = Sha256::new();
     hasher.update(json.as_bytes());
-    crate::utils::crypto::hex_encode_digest(&hasher.finalize())
+    Some(crate::utils::crypto::hex_encode_digest(&hasher.finalize()))
 }
 
 /// 计算链节点哈希：HMAC-SHA256(key, prev || "|" || oper_id || "|" || payload_hash)
@@ -1313,6 +1327,8 @@ impl SysOperLogService {
     /// 流程：SETNX 抢锁（300ms 间隔 × 3 次）→ 查前驱非 NULL chain_hash →
     /// HMAC-SHA256(prev | oper_id | payload_hash) → UPDATE 回写 → 释放锁。
     /// 抢锁失败返回 `Ok(None)`（降级 NULL）；DB 错误向上传播由调用方告警。
+    /// 载荷指纹算不出来同样返回 `Ok(None)`（见 [`payload_hex_digest`]）——宁可留一个
+    /// 空位让后续节点续接，也不写一枚不携带内容事实的哈希。
     async fn attach_chain_hash(
         &self,
         ctx: &OperChainCtx,
@@ -1377,7 +1393,19 @@ impl SysOperLogService {
             .find_prev_chain_hash(oper_id)
             .await?
             .unwrap_or_default();
-        let payload_hash = payload_hex_digest(payload);
+        let payload_hash = match payload_hex_digest(payload) {
+            Some(hash) => hash,
+            None => {
+                // 算不出指纹 ⇒ 不写哈希（本条降级 NULL，与上面两支降级同源）。
+                // 绝不写"空载荷的哈希"——那会把一条内容未知的位置伪装成链上的合法节点。
+                tracing::warn!(
+                    oper_id,
+                    "链载荷指纹无法计算，本条降级为 NULL（链将在后续非 NULL 节点续写）"
+                );
+                chain_lock.release().await;
+                return Ok(None);
+            }
+        };
         let chain_hash = compute_chain_hash(&ctx.key, &prev, oper_id, &payload_hash);
         self.oper_log_repo
             .set_chain_hash(oper_id, &chain_hash)
@@ -1451,7 +1479,23 @@ impl SysOperLogService {
                 PrevSeed::Anchor(h) => h,
             };
             let payload = ChainPayload::from_model(m);
-            let payload_hash = payload_hex_digest(&payload);
+            let payload_hash = match payload_hex_digest(&payload) {
+                Some(hash) => hash,
+                None => {
+                    // 取不到指纹 ≠ 校验通过：按"这一节点对不上"处理（与上面
+                    // `oper_time` 缺失取 MIN 的保守方向同一条），并点名站点便于归因。
+                    tracing::warn!(
+                        oper_id = m.oper_id,
+                        "链校验：本行载荷指纹无法计算，按 broken 处理（不是漏报篡改）"
+                    );
+                    return Ok(ChainVerifyVo {
+                        checked: rows.len() as i64,
+                        broken_at_oper_id: Some(m.oper_id),
+                        gap_count,
+                        valid: false,
+                    });
+                }
+            };
             let expected = compute_chain_hash(&ctx.key, &seed_str, m.oper_id, &payload_hash);
             if expected != stored {
                 return Ok(ChainVerifyVo {
@@ -1703,14 +1747,19 @@ mod tests {
         let rec = sample_record();
         let p1 = ChainPayload::from_parts(&rec, "2026-10-03 10:00:00.000000");
         let p2 = ChainPayload::from_parts(&rec, "2026-10-03 10:00:01.000000");
-        let h1 = payload_hex_digest(&p1);
-        let h1b = payload_hex_digest(&p1);
+        let h1 = payload_hex_digest(&p1).expect("合法载荷必须算得出指纹（None 即降级/判 broken）");
+        let h1b = payload_hex_digest(&p1).expect("同上");
         assert_eq!(h1, h1b, "同一负载指纹必须确定");
 
         let c1 = compute_chain_hash(&key, "", 1, &h1);
         let c1b = compute_chain_hash(&key, "", 1, &h1);
         let c2 = compute_chain_hash(&key, &c1, 2, &h1);
-        let c3 = compute_chain_hash(&key, "", 1, &payload_hex_digest(&p2));
+        let c3 = compute_chain_hash(
+            &key,
+            "",
+            1,
+            &payload_hex_digest(&p2).expect("合法载荷必须算得出指纹"),
+        );
         assert_eq!(c1, c1b, "同输入链哈希必须确定");
         assert_ne!(c1, c2, "前驱变化必须改变链哈希");
         assert_ne!(c1, c3, "负载变化必须改变链哈希");

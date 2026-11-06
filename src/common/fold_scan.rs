@@ -203,7 +203,7 @@ pub fn all_hazards(code: &str) -> Vec<FoldHazard> {
 /// `receiver` 与 `fold` 都按字面匹配——两者都是 ASCII，且都是**缺陷形状本身**，
 /// 不需要正则（写正则会把 needle 的语义藏在转义里，判据红时无法复述它抓的是什么）。
 pub fn shape_hits(code: &str, receiver: &'static str, fold: &'static str) -> Vec<FoldHazard> {
-    hits_inner(code, receiver, &[fold], true)
+    hits_inner(code, receiver, &[fold], true, false)
 }
 
 /// 同步读的折叠形态：**不要求** `.await`。
@@ -218,7 +218,112 @@ pub fn sync_shape_hits(
     receiver: &'static str,
     folds: &'static [&'static str],
 ) -> Vec<FoldHazard> {
-    hits_inner(code, receiver, folds, false)
+    hits_inner(code, receiver, folds, false, false)
+}
+
+/// 与 [`sync_shape_hits`] 同一套窗口与形态表，只多一条方向：**接收者必须出现在折叠之前**。
+///
+/// 存在的理由不是"另一种写法"，而是这一族里唯一会让判据**红在无关代码上**的形状——
+/// 构造器式的多参数调用没有 `;`，语句窗口会一路吞到下一个边界，把下一行的接收者
+/// 和本行的无关默认值配成一次折叠（成因与实测那一枚都写在 [`hits_inner`] 里）。
+/// 因此这把尺用来配 [`trailing_fold_after_receiver`] 取并集：窗口腿管"折叠与接收者隔了
+/// 别的调用"的链式写法，相邻腿管"参数跨行构建"的 `json!` 写法，方向腿保证窗口腿不再
+/// 靠运气躲开假阳性。三把各自只红自己那一条腿，见 `json_text` 的 `tests`。
+pub fn sync_shape_hits_before_receiver(
+    code: &str,
+    receiver: &'static str,
+    folds: &'static [&'static str],
+) -> Vec<FoldHazard> {
+    hits_inner(code, receiver, folds, false, true)
+}
+
+/// 接收者的调用**紧后面**就是折叠形态：跨行构建的参数表达式在语句窗口里看不见接收者。
+///
+/// 为什么 [`sync_shape_hits`] 不够：它判的是"同一条语句里有接收者、有折叠形态"，而窗口在
+/// `{` / `}` 处截断（那一维的成因与代价都写在 [`statement_range`] 上）。本仓最常见的序列化
+/// 写法恰好是这个形状：
+///
+/// ```text
+/// let text = serde_json::to_string(&json!({   // 接收者在这一行
+///     "a": a,
+/// })).unwrap_or_default();                     // 折叠在 `}` 之后 ⇒ 两行不在同一段里
+/// ```
+///
+/// `json!` 的 `}` 把窗口切断，于是这一族**结构性打不中**，而"0 处"的报告与"一条都没扫到"
+/// 逐字节同形（前言 ⑥/⑬）。b157 项 10 的改造前实测里，出站 JSON 文本有多处正是这个形状。
+///
+/// 修法取**相邻性**而不是把窗口放宽回只按 `;`：放宽会把 b154 实测过的 `raw_cell.rs` 假阳性
+/// 重新引进来（㉘：同一件事写两遍就有两个严格度，而这里第二遍比第一遍更松）。
+/// 相邻判据的失败方向是**漏报而不是误报**：掩码只把注释折成等长空白，字符串按
+/// `prod_scan::masked_body_source` 原样保留，所以字符串里的 `)` 只会让深度回走多吞一段、
+/// 让随后的字面相等判定不成立（漏报），结构上造不出"把合规代码判成缺陷"的形状。
+/// 同行写法在两把尺下都命中 ⇒ 采集面取**两把尺的并**，不是用这把替换那把。
+pub fn trailing_fold_after_receiver(
+    code: &str,
+    receiver: &'static str,
+    folds: &'static [&'static str],
+) -> Vec<FoldHazard> {
+    // 整个推理建立在"receiver 自带开括号"上：`serde_json::to_string(` 末尾那个 `(` 就是被
+    // 配对的那一个。少了这一句，传 `"serde_json::to_string"` 会静默配不上任何一处（恒空集，
+    // 而恒空集与"干净"同形——前言 ⑥）。
+    assert!(
+        receiver.ends_with('('),
+        "trailing_fold_after_receiver 的接收者必须以 `(` 结尾，实得 `{receiver}`"
+    );
+    let code = normalized_code(code);
+    let mut out = Vec::new();
+    for fold in folds {
+        let mut from = 0usize;
+        while let Some(rel) = code[from..].find(fold) {
+            let at = from + rel;
+            if closes_receiver_call(&code, at, receiver) {
+                out.push(FoldHazard {
+                    needle: fold,
+                    line: line_of(&code, at),
+                });
+            }
+            from = at + fold.len();
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// `fold_at` 之前跳过空白若是 `)`，回走到它的配对 `(`，检查那一处是否正好是 `receiver`。
+///
+/// 配对的判点是那枚 `(` **本身**，而 `receiver` 以它结尾 ⇒ 字面串的起点在这枚括号的
+/// **前面** `receiver.len() - 1` 字节处。第一版直接 `code[index..index + len]`，比的是
+/// `(…` 开头的那一段，于是**任何**形状都配不上、这一腿恒返空集——而恒空集与"这一族干净"
+/// 在报告里逐字节同形（前言 ⑥）。抓住它的不是肉眼，是 `json_text` 那条**逐对**（接收者 ×
+/// 形态）的活性正控：只断总数的写法在这里同样会绿。
+fn closes_receiver_call(code: &str, fold_at: usize, receiver: &str) -> bool {
+    let before = code[..fold_at].trim_end();
+    let Some(prefix) = before.strip_suffix(')') else {
+        return false;
+    };
+    let mut depth = 1i32;
+    for (index, ch) in prefix.char_indices().rev() {
+        match ch {
+            ')' => depth += 1,
+            '(' => {
+                depth -= 1;
+                if depth == 0 {
+                    // `checked_sub` + `get` 而不是直接切片：needle 全是 ASCII，但落点
+                    // （文件开头、或多字节字符中间）取不到时必须返回 None ⇒ false，
+                    // 不 panic；方向同样是漏报而不是误报。
+                    let Some(start) = index.checked_sub(receiver.len() - 1) else {
+                        return false;
+                    };
+                    return code
+                        .get(start..start + receiver.len())
+                        .is_some_and(|head| head == receiver);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// 同步 fs 扫描的静默吞掉：**命中即记**，既不要求 `.await`，也不要求某个接收者。
@@ -256,6 +361,7 @@ fn hits_inner(
     receiver: &str,
     folds: &[&'static str],
     require_await: bool,
+    receiver_before_fold: bool,
 ) -> Vec<FoldHazard> {
     let code = normalized_code(code);
     let mut out = Vec::new();
@@ -265,7 +371,20 @@ fn hits_inner(
             let at = from + rel;
             let (start, end) = statement_range(&code, at);
             let stmt = &code[start..end];
-            if (!require_await || stmt.contains(".await")) && stmt.contains(receiver) {
+            // `receiver_before_fold` 取的是"**折叠之前**的那一段里有接收者"：
+            // 构造器式的多参数调用（`Set(a),\n Set(b)`）里没有 `;`，窗口会一路吞到下一个边界，
+            // 于是**下一行**的接收者与**本行**的无关默认值被配成"同一次折叠"。b157 项 10 的
+            // HEAD 断面实测到一枚：`sys_flow_service.rs` 的权重回退 `.unwrap_or(1)` 与 3 行外
+            // 的 `serde_json::to_string(spec.actions)` 配对 ⇒ 一把干净的通道实现被报成折叠欠账
+            // （⑰/b154 的同族，且 ⑨：报错会把人支使去改那个没问题的文件）。
+            // 方向不放宽成"整段有接收者"，也不收紧成"必须紧邻"——紧邻由
+            // [`trailing_fold_after_receiver`] 单独承担，两把尺取并集。
+            let needle_zone = if receiver_before_fold {
+                &stmt[..at - start]
+            } else {
+                stmt
+            };
+            if (!require_await || stmt.contains(".await")) && needle_zone.contains(receiver) {
                 out.push(FoldHazard {
                     needle: fold,
                     line: line_of(&code, at),
@@ -562,6 +681,147 @@ let guard = self.0.lock().ok();
         assert_eq!(shape_hits(async_fold, "count(", "unwrap_or(").len(), 1);
     }
 
+    /// 相邻腿必须抓到窗口腿**结构上看不见**的多行形状，且不得把窗口放宽回只按 `;`。
+    ///
+    /// 三条断言的方向刻意不同，各挡一种退化：
+    /// ① 多行 `json!` 的折叠：窗口腿 0 条 ⇒ 少了相邻腿就是"0 处"冒充"干净"（⑥/⑬）；
+    /// ② 同一份文本在相邻腿下恰 1 条，且报的是这一支形态；
+    /// ③ **尾表达式 + 接收者在 50 行之外**那个 b154 实测过的假阳性形状必须仍为 0 条——
+    ///    这一腿是"相邻"而不是"`;` 之外都算同一句"的唯一载体；少了它，"我把窗口放宽了"
+    ///    在报告里与"这一族真的没有缺陷"同形。
+    #[test]
+    fn adjacency_leg_catches_multiline_receiver_without_widening_the_window() {
+        let receiver = "serde_json::to_string(";
+        // 显式 `'static`：局部 `let` 数组的借用不是 'static，而 `sync_shape_hits` 的形参是
+        // `&'static [&'static str]`（各把锁共用同一张形态表，不允许每处各拷一份）。
+        let folds: &'static [&'static str] = &[".unwrap_or(", ".unwrap_or_default()"];
+        // ① + ② 跨行构建参数：接收者与折叠被 `json!` 的 `}` 切成两段。
+        let multiline = "let text = serde_json::to_string(&json!({
+    \"a\": a,
+})).unwrap_or_default();
+";
+        assert_eq!(
+            sync_shape_hits(multiline, receiver, folds).len(),
+            0,
+            "窗口腿在多行参数下必须打不中（这正是相邻腿存在的全部理由）"
+        );
+        let hits = trailing_fold_after_receiver(multiline, receiver, folds);
+        assert_eq!(hits.len(), 1, "多行形状必须被相邻腿抓到：{hits:?}");
+        assert_eq!(
+            hits[0].needle, ".unwrap_or_default()",
+            "报别支就是巧合，这一支本身没有牙"
+        );
+        assert_eq!(hits[0].line, 3, "行号必须指到折叠那一行，实际 {hits:?}");
+
+        // 同行写法两把尺都要看到：并集不是替换（否则"新腿取代旧腿"会被读成合规）。
+        let same_line = "let text = serde_json::to_string(&vo).unwrap_or_default();
+";
+        assert_eq!(sync_shape_hits(same_line, receiver, folds).len(), 1);
+        assert_eq!(
+            trailing_fold_after_receiver(same_line, receiver, folds).len(),
+            1
+        );
+
+        // ③ 反证：尾表达式之间没有 `;`，只放宽窗口就会把上一句的接收者算进这一句。
+        let tail_expr = "pub fn one(id: i64) -> String {
+    serde_json::to_string(&id).unwrap()
+}
+pub fn two(count: i64) -> String {
+    render(count).unwrap_or_default()
+}
+";
+        assert!(
+            trailing_fold_after_receiver(tail_expr, receiver, folds).is_empty(),
+            "别的调用的折叠不得因为上一句里有接收者就被算成这一族：{tail_expr}"
+        );
+        assert!(
+            sync_shape_hits(tail_expr, receiver, folds).is_empty(),
+            "窗口腿的花括号边界（b154）同样不得退回只按 `;`"
+        );
+
+        // 反证二：折叠不在调用括号之后（中间还有别的形态）不属于这一形状。
+        let not_adjacent = "let text = serde_json::to_string(&vo).unwrap().len();
+let pad = other().unwrap_or_default();
+";
+        assert_eq!(
+            trailing_fold_after_receiver(not_adjacent, receiver, folds).len(),
+            0,
+            "折叠前必须正好是接收者调用的那个 `)`"
+        );
+
+        // 反证三：别的接收者紧后面折叠 ⇒ 不属这一族（否则任何一次 `.unwrap_or(` 都会红，
+        // 结局是被放宽，⑯(c)）。
+        let other_call = "let n = q.count(db).unwrap_or(0);
+";
+        assert!(
+            trailing_fold_after_receiver(other_call, receiver, folds).is_empty(),
+            "接收者必须逐字对上，不能只看`(`"
+        );
+
+        // 反证四：注释里的形状不进面（⑬：刀口只能落在代码上）。本模块与 json_text 的文档
+        // 里逐字写着改造前的 `serde_json::to_string(..).unwrap_or_default()`。
+        let commented = "// let text = serde_json::to_string(&vo).unwrap_or_default();
+let ok = 1;
+";
+        assert!(
+            trailing_fold_after_receiver(commented, receiver, folds).is_empty(),
+            "注释里的历史形状不是缺陷"
+        );
+    }
+
+    /// 方向腿必须挡住"下一行的接收者配上一行的无关默认值"，同时仍抓到隔了一次调用的折叠。
+    ///
+    /// 两腿的分工必须由**同一份文本上的相反结论**作证，不能各写一条各抓各的夹具
+    /// （㉘：同一句纪律写两遍就有两个严格度；这里要证明的是"并集"确实比任一条更宽）。
+    #[test]
+    fn the_direction_leg_kills_builder_bleed_and_keeps_chained_folds() {
+        let receiver = "serde_json::to_string(";
+        let folds: &'static [&'static str] = &[".unwrap_or(", ".unwrap_or_default()"];
+        // HEAD 断面里真实存在过的那一枚：构造器多参数调用没有 `;`，无方向窗口一路吞到下一行。
+        let builder = "Some(
+    Set(spec
+        .weights
+        .get(idx)
+        .unwrap_or(1)),
+)
+actions_json: Set(
+    serde_json::to_string(spec.actions).unwrap_or_default(),
+)
+";
+        assert!(
+            sync_shape_hits(builder, receiver, folds)
+                .iter()
+                .any(|h| h.line == 5),
+            "无方向的那把尺**必须**把第 5 行的权重回退报成折叠——它就是 HEAD 断面里实测到的假阳性"
+        );
+        assert!(
+            sync_shape_hits_before_receiver(builder, receiver, folds)
+                .iter()
+                .all(|h| h.line != 5),
+            "方向腿必须不再把第 5 行算进来：{builder}"
+        );
+        assert_eq!(
+            sync_shape_hits_before_receiver(builder, receiver, folds).len(),
+            1,
+            "而同一份文本里的真折叠（第 8 行）必须照常抓到——方向腿不得退化成恒空"
+        );
+
+        // 隔了一次调用的链式折叠：相邻腿看不见（折叠前紧邻的是 `map` 的 `)`），
+        // 方向腿必须看见。少了这条，"换个写法绕过去"就又回到"0 处"冒充干净。
+        let chained =
+            "let text = serde_json::to_string(&vo).map(|s| s.to_uppercase()).unwrap_or_default();
+";
+        assert!(
+            trailing_fold_after_receiver(chained, receiver, folds).is_empty(),
+            "紧邻尺在这枚形状上打不中是**预期**（否则下面的方向腿断言就成了空话）"
+        );
+        assert_eq!(
+            sync_shape_hits_before_receiver(chained, receiver, folds).len(),
+            1,
+            "链式写法必须由方向腿抓到"
+        );
+    }
+
     /// 采集面自证：空文本必须得出"零命中"，而**真实存在折叠**的文本必须非零——
     /// 这一条挡住"解析器坏了 ⇒ 永远干净"（前言 ⑥）。
     #[test]
@@ -806,5 +1066,321 @@ let guard = self.0.lock().ok();
             flow.text().contains("store_outcome::acquire_window("),
             "流程提醒/升级窗口必须走结局三态"
         );
+    }
+
+    // ---- 同步写结局丢弃（b157 项 4）--------------------------------------
+
+    /// 「`let _ = <槽位>.set(..)`」必须 0 处——**零豁免**。
+    ///
+    /// 立项是两处真实站点（`db/limits.rs` 的深度快照、`utils/crypto.rs` 的两个运行时密钥槽）：
+    /// `OnceLock::set` 返回 `Result<(), T>`，"首写优先"是设计，但**丢弃结局**不是设计——
+    /// 它同时丢掉两件事：① 第二次注入其实没生效（配置改了、界面上看不出来，C.7
+    /// "管理端显示 8、实际 4"的同一形状）；② 日志打的是**本次尝试值**而不是**生效值**
+    /// （`limits.rs` 改造前正是这样：日志说 8、槽里是 4）。
+    ///
+    /// 为什么这一把可以零豁免（先量后写，不是先写再登记）：全仓 `let _ =` 实测 58 处，
+    /// 其中接收者是 `.set(` 的只有上面那 3 行；两处 `let _ = …await`（WS 发送 / 事务回滚）
+    /// 由 `ASYNC_DISCARD_FORMS` 那条**分界判据**排除在本把采集面之外（接收者对不上），
+    /// `let _ = std::fs::remove_dir(t)` 这类同理。所以本把只锁"写结局被丢"这一件事，
+    /// 不必为不存在的形状编豁免（⑯(c)）。
+    ///
+    /// 与 `LOCKED_SHAPES` 的关系刻意相反：那一张按 (文件, 形态) 计数并允许逐条登记，
+    /// 本把是**恒 0**——因为"合法的首写优先"已经有自己的表达法（`get_or_init` /
+    /// 先 `get()` 分类再决定要不要写），不需要任何豁免通道。留豁免等于留一个
+    /// "下一个丢弃点就登记掉"的出口。
+    #[test]
+    fn once_lock_write_outcome_is_never_discarded() {
+        let cfg = crate::common::prod_scan::Scan {
+            strip_test_code: true,
+            comments: crate::common::prod_scan::Comments::Blank,
+            include_integration_tests: false,
+            exclude: &["src/common/fold_scan.rs"],
+            roots: &["src"],
+        };
+        let files = crate::common::prod_scan::prod_files(&cfg);
+        crate::common::prod_scan::require_volume(&files, 300, 40_000, "同步写结局锁的生产码采集面");
+
+        let mut hits: Vec<String> = Vec::new();
+        for f in &files {
+            for h in sync_shape_hits(&f.text(), ".set(", &["let _ ="]) {
+                hits.push(format!("{}:{} 的 {}", f.rel, h.line, h.needle));
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "同步写结局被丢弃（{} 处）：\n{}\n\
+             判据不是「这算不算错误」，而是「失败之后谁能看见什么」：槽位没写进去时\
+             界面与日志都照常说「已配置」（b157 项 4）。",
+            hits.len(),
+            hits.join("\n")
+        );
+
+        // 已知站点反查：本批修掉的三处必须**仍以另一种形态在册**，否则"0 处"可能只是
+        // 通道被整段删除（㉔：只有"0 违规"没有"已知站点仍在"的锁，会在删除时保持绿）。
+        let crypto = crate::common::prod_scan::prod_file("src/utils/crypto.rs", &cfg);
+        assert_eq!(
+            crypto
+                .text()
+                .matches("inject_runtime_key(&RUNTIME_")
+                .count(),
+            2,
+            "两个运行时密钥 setter 必须都经唯一注入通道（改成直接 `slot.set(..)` 即本锁失效）"
+        );
+        let limits = crate::common::prod_scan::prod_file("src/db/limits.rs", &cfg);
+        // 恰 2 处，且**两处各有职责**：读侧兜底（未 init 时的默认值）与写侧快照。
+        // 不写"≥1"而写"==2 且两段各自命中"，是因为"存在一次"证明不了另一支还在（㉔）。
+        assert_eq!(
+            limits
+                .text()
+                .matches("DEPT_CTE_MAX_DEPTH.get_or_init(")
+                .count(),
+            2,
+            "深度槽必须有两处 `get_or_init`：`dept_cte_max_depth()` 的兜底与 `init()` 的快照回读"
+        );
+        assert!(
+            limits
+                .text()
+                .contains("let effective = *DEPT_CTE_MAX_DEPTH.get_or_init(|| depth);"),
+            "`init()` 必须回读**生效值**再打日志（打 `depth` 原值就是本锁立案的那条形状）"
+        );
+        assert!(
+            limits
+                .text()
+                .contains("*DEPT_CTE_MAX_DEPTH.get_or_init(|| 30)"),
+            "读侧兜底 30 必须在册（与 `default_db_dept_cte_max_depth` 同值那一档，\
+             删掉它会让未 init 的调用点崩而不是回落）"
+        );
+
+        // 合成双向：缺陷形状必抓 / `.await` 变体同样必抓（本把不要求 `.await`，
+        // 异步写结局同样不得丢）/ 非 `.set(` 接收者必不抓（否则采集面会误报一片）。
+        let sync_defect = "    let _ = SLOT.set(value);\n";
+        assert_eq!(
+            sync_shape_hits(sync_defect, ".set(", &["let _ ="]).len(),
+            1,
+            "同步写结局丢弃必须被抓（合成违规）"
+        );
+        let await_defect = "    let _ = SLOT.set(value).await;\n";
+        assert_eq!(
+            sync_shape_hits(await_defect, ".set(", &["let _ ="]).len(),
+            1,
+            "同形状加 `.await` 不得从这一把下溜过去"
+        );
+        let other_receiver = "    let _ = std::fs::remove_dir(target);\n";
+        assert!(
+            sync_shape_hits(other_receiver, ".set(", &["let _ ="]).is_empty(),
+            "本把只判「写结局被丢」这一件事；fs 删除的丢弃由 `silent_folds` 那把按\
+             被约束片段判，不得在这里重复计数（㉘：同一维度两处写就有两个严格度）"
+        );
+        let comment_only =
+            "    // 这里原先写 let _ = SLOT.set(value);\n    SLOT.set(value).ok();\n";
+        assert!(
+            sync_shape_hits(comment_only, ".set(", &["let _ ="]).is_empty(),
+            "注释里的缺陷形状不得算违规（⑬：刀口只能落在代码上）——但注意同一行的 `.ok()`\
+             由另一把尺负责，本把它不该抓也抓不到"
+        );
+    }
+
+    // ---- migration crate 的"结局丢弃"面（b157 项 5）------------------------
+
+    /// [`FOLD_NEEDLES`] 之外、只在这把锁里判的丢弃写法。
+    ///
+    /// **为什么不并进共用表**（㉘：共用实现加一支等于同时改变另外五把消费者的口径）：
+    /// 真实树里 `src/handler/ws_handler.rs` 有 6 处 `let _ = sender.send(..).await`、
+    /// `src/shared_store/local_store.rs` 有 4 处 `let _ = txn.rollback().await`。
+    /// 它们与本批在 migration 里消掉的那 7 处**不是同一件事**，分界不是"哪个更重要"，
+    /// 而是一条可复述的判据：
+    ///
+    /// > **被丢弃的这个结局会不会改变对外可见的事实**（库内容 / 迁移版本号 / 投递范围）。
+    ///
+    /// WS 发送失败意味着"对端已经不在了"，事务回滚失败意味着"这个事务已经坏了"——
+    /// 两者的下游都是连接/事务重建，没有对外事实被写错；而 migration 的 `down()` 里
+    /// 丢一条 DELETE 的结局，会把"回滚没做完"记成"已回滚"（见本锁的立项说明）。
+    /// 所以这一支只锁它的成因成立的那一面，而不是拿整仓当采集面制造每轮噪声（⑯(c)）。
+    const ASYNC_DISCARD_FORMS: &[&str] = &["let _ ="];
+
+    /// 一把尺跑完"折叠 + 中毒 + 注解形丢弃 + 裸丢弃"四族。
+    ///
+    /// 真实面与合成夹具**必须共用这一份**：反脆弱腿另写一遍判据，就出现"删掉真判据那句
+    /// 比较、合成用例照样绿"的形状（⑥/㉘ 实测过的反脆弱不承重）。
+    fn all_async_discards(code: &str) -> Vec<FoldHazard> {
+        let mut out = all_hazards(code);
+        for form in ASYNC_DISCARD_FORMS {
+            out.extend(shape_hits(code, ".await", form));
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// migration crate 的生产码采集面：**由目录事实派生**，不写文件清单。
+    ///
+    /// 迁移只增不减（改名/删除一条迁移本身就是需要回查的事故），手抄清单的代价是
+    /// "新加的那条迁移从加进来那天起不受任何判据约束"（⑯(b) 的镜像：采集面要跟着
+    /// 事实的迁移面走，与 `e2e_assertion_scan.py` 那条同一条纪律）。
+    fn migration_face() -> Vec<crate::common::prod_scan::ProdFile> {
+        crate::common::prod_scan::prod_files(&default_migration_cfg())
+    }
+
+    /// b157 消掉的那三处 `down()` 里，"删种子"语句必须仍在生产码视图里。
+    ///
+    /// 这一腿挡的是"整段删除"：只判"0 处违规"的锁，把 `down()` 的 DELETE 全删掉之后
+    /// 照样绿（㉔/67(c)：只有"未登记必红"、没有"已知站点仍在"的锁会在删除时静默）。
+    const MIGRATION_DOWN_SITES: &[(&str, &str)] = &[
+        (
+            "migration/src/migrations/m20261003_000001_audit_change.rs",
+            "审计变更表的菜单种子删除段",
+        ),
+        (
+            "migration/src/migrations/m20261003_000005_role_field_perm.rs",
+            "字段权限三层开关的菜单种子删除段",
+        ),
+        (
+            "migration/src/migrations/m20261003_000006_report_board.rs",
+            "报表看板的菜单种子删除段",
+        ),
+    ];
+
+    /// migration crate 里"异步结局被丢弃"必须 0 处。
+    ///
+    /// **立项的是一条被写错的事实**（㉒"注释与事实相反"的第七次）：三个 `down()` 里
+    /// 共 7 处 `let _ = conn.execute_unprepared(..).await;`，注释都写着
+    /// "MySQL 用 DELETE 影响行数容忍 0"。那句话不成立——**三方言的 DELETE 命中 0 行
+    /// 都不是错误**（那是 `Ok(0)`，不是 `Err`），于是 `let _ =` 唯一买到的是
+    /// "外键拦住 / 表不存在 / 权限不足"三种真故障一起静默。
+    ///
+    /// 后果不是"回滚没做成"而是**"回滚没做成却被记成已回滚"**：sea-orm 的
+    /// `seaql_migrations` 版本号照样回退，下一次 `up()` 用同样的显式 `menu_id` 重播
+    /// 必撞主键冲突，而报错只说 `duplicate entry`，与真正的成因（那条被吞掉的 DELETE）
+    /// 隔了一整趟迁移——这正是 AGENTS ⑨ 说的"错误提示把人支使去查错的地方"。
+    ///
+    /// 三处已改为 `.await?`（失败即中断本条迁移，运维拿到的是"这一条回滚失败 + 卡在谁身上"），
+    /// 因此本锁**不需要允许表**：没有一条合法站点要登记，也就不存在"豁免静默死亡"。
+    ///
+    /// **步序本身也是判据**（⑨ 在同一把锁内部的用法）：先跑夹具侧的"有牙 / 不咬合规"
+    /// 与真实输入的"追加一条必好多报一条"，最后才读真实面的结论。顺序反过来时，
+    /// 一支**被放宽的尺**会先在真实面上报出它自己造成的红——本批盘上变异 C 实测正是
+    /// 这个形状（摘掉 `.await` 收窄 ⇒ 红在"真实面 2 处"而不是红在"③ 这条反证"），
+    /// 那句红出来会被读成"产品有 2 处要修"，而该修的是判据（⑨：照着提示做就是把事实签反）。
+    #[test]
+    fn migration_crate_never_discards_an_async_outcome() {
+        // ---- 口径闸：这一族必须有牙，且不得咬到不该咬的地方 ----
+        // ① 缺陷形状（改造前真实存在的写法，㉓：夹具形状 = 生产码真实产出形状）
+        let defect = "let _ = conn\n    .execute_unprepared(&format!(\"DELETE FROM sys_menu WHERE menu_id IN ({ids})\"))\n    .await;\n";
+        let hits = all_async_discards(defect);
+        assert_eq!(
+            hits.len(),
+            1,
+            "跨行写法的裸丢弃必须被抓（按行判的尺会在这里漏，而真实缺陷正是这个形状）：{hits:?}"
+        );
+        assert_eq!(
+            hits[0].needle, "let _ =",
+            "必须由裸丢弃这一支抓到：{hits:?}"
+        );
+
+        // ② 修复后的形状（上抛）不得报
+        let propagated = "conn.execute_unprepared(&format!(\"DELETE FROM sys_menu WHERE menu_id IN ({ids})\")).await?;\n";
+        assert_eq!(
+            all_async_discards(propagated),
+            vec![],
+            "`.await?` 是合规形态，报它等于每轮必红 ⇒ 结局是被放宽（⑯(c)）"
+        );
+
+        // ③ 非异步的 `let _ =` 不得报：本锁的收窄前提是"同一条语句里确实有 `.await`"，
+        //    拿它当"见到 `let _ =` 就红"的尺会误报一片（`let _ = now;` 在本仓是合法的去未用警告）
+        let sync_discard = "let _ = now; // druid 关联无需时间戳\n";
+        assert_eq!(
+            all_async_discards(sync_discard),
+            vec![],
+            "没有失败通道被丢弃的 `let _ =` 不属于这一族"
+        );
+
+        // ④ 注释与字符串里的形状不得进面（⑬：刀口只能落在代码上；
+        //    本批订正的那三处注释里逐字写着改造前的 `let _ =`）
+        let commented = "// 原先的 `let _ = conn.execute(..).await;` 只买到静默\nlet x = 1;\n";
+        assert_eq!(
+            all_async_discards(commented),
+            vec![],
+            "注释里说明缺陷历史不是缺陷"
+        );
+
+        // ⑤ 注解形丢弃照常抓（两支不得互顶）
+        let annotated = "let _: Result<(), _> = conn.execute_unprepared(sql).await;\n";
+        let hits = all_async_discards(annotated);
+        assert_eq!(hits.len(), 1, "注解形丢弃必须由既有那一支抓到：{hits:?}");
+        assert_eq!(hits[0].needle, "let _: Result");
+
+        // ---- 采集面与刀口受力 ----
+        let files = migration_face();
+        // 采集面地板：与 `seed_diff.py` 的 `MIN_ON_DISK_MIGRATIONS = 100` 同一个数、
+        // 同一个理由——迁移数量只会涨不会跌，跌破它只能说明目录改名让扫描器扫不到东西
+        // （"锁静默失效"），而不是"违规归零"（⑥）。
+        crate::common::prod_scan::require_volume(
+            &files,
+            100,
+            8_000,
+            "migration crate 生产码采集面",
+        );
+
+        // ⑥ 差异法活性：同一份真实输入末尾追加一条合成违规，命中数必须恰 +1。
+        //    这一腿是"0 处"与"一条都没扫到"之间唯一的区分（⑥/⑬）。
+        for f in &files {
+            let text = f.text();
+            let base = all_async_discards(&text).len();
+            let plus = all_async_discards(&format!(
+                "{text}\nlet _ = conn.execute_unprepared(sql).await;\n"
+            ))
+            .len();
+            assert_eq!(
+                plus,
+                base + 1,
+                "{}：末尾追加一条合成违规必须恰好多报一条（实际 基线 {base} / 追加后 {plus}）\
+                 ⇒ 不等就说明这一族的刀口在该文件上根本没受力",
+                f.rel
+            );
+        }
+
+        // ---- 内容闸 ----
+        let mut problems: Vec<String> = Vec::new();
+        for f in &files {
+            let hits = all_async_discards(&f.text());
+            if !hits.is_empty() {
+                problems.push(format!(
+                    "{}: {} ⇒ {}",
+                    f.rel,
+                    hits.iter()
+                        .map(|h| format!("第 {} 行 {}", h.line, h.needle))
+                        .collect::<Vec<_>>()
+                        .join("；"),
+                    "回滚/前滚里丢掉的异步结局会被记成已完成，下一次 up() 撞主键而报错指向别处"
+                ));
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "migration crate 有 {} 处结局被丢弃：\n{}",
+            problems.len(),
+            problems.join("\n")
+        );
+
+        // 已知站点仍在（上面那句"0 处"只有配上这一腿才不是"整段删除"的另一种读法）
+        for (rel, what) in MIGRATION_DOWN_SITES {
+            let f = crate::common::prod_scan::prod_file(rel, &default_migration_cfg());
+            assert!(
+                f.text().contains("execute_unprepared("),
+                "{rel} 的{what}在生产码视图里读不到 ⇒ 那段删除被整段删掉了，\
+                 本锁的\"0 处\"是因为没东西可判，不是因为写法改对了"
+            );
+        }
+    }
+
+    /// migration 面的采集口径（单一来源，供上面的真实面与"已知站点仍在"腿共用）。
+    fn default_migration_cfg() -> crate::common::prod_scan::Scan<'static> {
+        crate::common::prod_scan::Scan {
+            strip_test_code: true,
+            comments: crate::common::prod_scan::Comments::Blank,
+            include_integration_tests: false,
+            exclude: &[],
+            roots: &["migration/src"],
+        }
     }
 }

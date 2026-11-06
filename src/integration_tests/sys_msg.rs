@@ -8,7 +8,9 @@
 //!   `test_msg_mark_pending_requeues_failed_log`）
 //!
 //! 说明：admin 为超管会短路 permission 中间件，直接经 TestContext 接口即可，无需权限头。
-//! 为避免真实 SMTP/外部网关，全部使用 type=sms 的渠道（dispatch 模拟成功，status='0'）。
+//! 出站一律用 `type=sms` 的渠道，网关指向 `127.0.0.1:1`（必然连接被拒）：**不做任何投递模拟**，
+//! 每次真实投递都留下确定结局（失败 ⇒ `status='2'` 待重试），用例因此既能断"有没有被投过"，
+//! 也能断"投递结果有没有被如实写回"。
 
 use axum::body::Body;
 use axum::extract::connect_info::ConnectInfo;
@@ -1220,7 +1222,7 @@ async fn test_msg_retry_batch_preflights_channels_before_any_delivery() {
     );
 }
 
-/// b130：调度器自选的待重试批次**不得**被单行前置失效卡死（`OrphanChannelPolicy::FailRow`）。
+/// b130：调度器自选的待重试批次**不得**被单行前置失效卡死（`RetryPreconditionPolicy::FailRow`）。
 ///
 /// 与上一条用例是同一缺陷的两个相反方向：显式 id 的批次要原子拒绝，而调度器批次若也整批
 /// 失败，那一行**永远**投不出去（渠道已删），每轮调度都会在同一行上终止 ⇒ 待重试队列
@@ -1335,6 +1337,264 @@ async fn test_msg_retry_pending_fails_orphan_row_without_blocking_batch() {
         delivered["status"].as_str(),
         Some("2"),
         "死网关下仍失败、保持待重试（未达上限），实际：{delivered}"
+    );
+}
+
+/// b157 项 3：建一个**云厂商形态**的 sms 渠道（阿里云模板制）并返回 channelId。
+///
+/// 为什么不能复用 `create_sms_channel`：generic 网关的投递**从不读** `sms_params`，
+/// 坏快照在那条链上根本不构成前置条件——判定宽于消费面就会把"generic 渠道允许参数为空"
+/// 这项既有能力砍掉（AGENTS 项目定位）。本用例必须落在真的会消费参数的那一类渠道上。
+///
+/// 端点同样指向 `127.0.0.1:1`（必然连接被拒）：投递留下确定结局，且不依赖外网与真实签名。
+async fn create_cloud_sms_channel(ctx: &TestContext, code: &str) -> i64 {
+    let config_json = r#"{"provider":"aliyun","endpoint":"http://127.0.0.1:1/dysms","access_key_id":"AK","access_key_secret":"SK","sign_name":"it签名"}"#;
+    let v = ctx
+        .post_json(
+            "/system/msg/channel",
+            serde_json::json!({
+                "channelName": format!("it_msg_{code}"),
+                "channelCode": code,
+                "channelType": "sms",
+                "configJson": config_json,
+                "status": "0"
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    v["data"]["channelId"].as_i64().expect("channelId 应为数字")
+}
+
+/// 建一条**带云端模板编码**的模板（缺这一条 ⇒ `sms_cloud_template_code` 取不到 ⇒ 该行不进门
+/// 禁，坏快照也就不可能被判到——它是判定的第二个必要条件，必须显式造出来）。
+async fn create_cloud_template(ctx: &TestContext, tpl: &str, ch: &str) -> i64 {
+    let v = ctx
+        .post_json(
+            "/system/msg/template",
+            serde_json::json!({
+                "templateName": format!("it_msg_{tpl}"),
+                "templateCode": tpl,
+                "channelCode": ch,
+                "templateSubject": "【it_snap】{{name}}",
+                "templateContent": "内容 {{code}}",
+                "smsTemplateCode": format!("SMS_{tpl}"),
+                "status": "0"
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    v["data"]["templateId"]
+        .as_i64()
+        .expect("templateId 应为数字")
+}
+
+/// 造出「两条云端短信记录，B 的参数快照被改成读不出来的字节」这一断面。
+///
+/// 损坏方式取**直写库**而不是 API：没有任何端点会把 `sms_params` 写成残缺 JSON，
+/// 而这一列的真实损坏来源正是人工修数据、迁移半途、列宽截断——判据必须建立在
+/// "库里就是有这么一行"之上，不能要求先有一个造它的合法入口。
+///
+/// 返回 `(log_a, log_b, to_a, to_b)`。
+async fn two_cloud_sms_logs(ctx: &TestContext, suffix: &str) -> (i64, i64, String, String) {
+    let ch_a = format!("it_sn_a_{suffix}");
+    let ch_b = format!("it_sn_b_{suffix}");
+    let tpl_a = format!("it_sn_a_tpl_{suffix}");
+    let tpl_b = format!("it_sn_b_tpl_{suffix}");
+    create_cloud_sms_channel(ctx, &ch_a).await;
+    create_cloud_sms_channel(ctx, &ch_b).await;
+    create_cloud_template(ctx, &tpl_a, &ch_a).await;
+    create_cloud_template(ctx, &tpl_b, &ch_b).await;
+
+    let mut log_ids = Vec::new();
+    let mut to_addrs = Vec::new();
+    for (idx, tpl) in [&tpl_a, &tpl_b].into_iter().enumerate() {
+        let to = format!("1370000{:04}", idx);
+        let v = ctx
+            .post_json(
+                "/system/msg/send",
+                serde_json::json!({
+                    "templateCode": tpl,
+                    "toAddr": to,
+                    "params": { "name": "snap", "code": "9413" }
+                }),
+            )
+            .await;
+        ctx.assert_ok(&v);
+        assert_eq!(
+            v["data"]["status"].as_str(),
+            Some("2"),
+            "死端点下首投必须失败并入待重试（否则这条链根本没被走过）：{v}"
+        );
+        assert_eq!(
+            v["data"]["retryCount"].as_i64(),
+            Some(0),
+            "send 失败只入队、不算一次重试：{v}"
+        );
+        log_ids.push(v["data"]["logId"].as_i64().expect("send 应返回 logId"));
+        to_addrs.push(to);
+    }
+
+    // 把 B 的快照改成残缺 JSON：有内容、读不出来 ⇒ 必须走 Err 支（不是 NULL 支）
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, Value};
+    ctx.state
+        .db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "UPDATE sys_msg_send_log SET sms_params = ? WHERE log_id = ?",
+            [Value::from("{\"name\":"), Value::from(log_ids[1])],
+        ))
+        .await
+        .expect("损坏 B 的参数快照必须落库（否则整条用例判的是两条健康记录）");
+
+    (
+        log_ids[0],
+        log_ids[1],
+        to_addrs[0].clone(),
+        to_addrs[1].clone(),
+    )
+}
+
+/// b157 项 3（调度器侧）：参数快照读不出来的行必须**逐行落终态**，批内其余照常排空。
+///
+/// 与"渠道已被删除"是同一条判据（这一行永远投不出去），因此 b130 的分流方向在这里同样成立：
+/// 坏快照重试一万次也一样坏，留在队列里等于每轮把整批钉在同一行上。
+///
+/// 断言的三件事缺一不可：
+/// - `data == 2`：证明"落终态"也算一次处理，而不是悄悄丢掉一行；
+/// - B 行 `status='1'` + 原因含「读不出来」：证明走的是 Err 支而不是 NULL 支
+///   （NULL 支会把 B 当零参数模板真的投出去，结局是 `status='2'`，这条断言当场红）；
+/// - A 行的原因**不含**「读不出来」：证明判定没有连坐到同批的健康行（连坐 = 一条脏行
+///   让整批永久失败，正是本批要消除的形状）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_msg_retry_pending_fails_unreadable_snapshot_without_blocking_batch() {
+    let _outbound = MSG_OUTBOUND_TEST_LOCK.lock().await;
+    let ctx = TestContext::new().await;
+    let suffix = unique_suffix();
+    let (log_a, log_b, to_a, to_b) = two_cloud_sms_logs(&ctx, &suffix).await;
+
+    let v = ctx
+        .post_json("/system/msg/log/retryPending/10", serde_json::json!({}))
+        .await;
+    ctx.assert_ok(&v);
+    assert_eq!(
+        v["data"].as_u64(),
+        Some(2),
+        "本轮处理条数 = 投递 1 条 + 坏快照落终态 1 条，实际：{v}"
+    );
+
+    let broken = log_row(&ctx, &to_b, log_b).await;
+    assert_eq!(
+        broken["status"].as_str(),
+        Some("1"),
+        "参数读不出来的行必须落**终态失败**（否则待重试队列永不排空），实际：{broken}"
+    );
+    assert_eq!(
+        broken["retryCount"].as_i64(),
+        Some(1),
+        "落终态同样要记一次已处理（与投递行同一口径），实际：{broken}"
+    );
+    let broken_reason = broken["lastError"].as_str().unwrap_or_default();
+    assert!(
+        broken_reason.contains("读不出来"),
+        "失败原因必须写明是快照读不出来（用户据此判断「重投不会成功」），实际：{broken}"
+    );
+    assert!(
+        !broken_reason.contains("整批未投递"),
+        "行级原因不得复用整批拒绝的文案——同一批的 A 确实投出去了，那句话在这里是假的：{broken}"
+    );
+
+    let healthy = log_row(&ctx, &to_a, log_a).await;
+    assert_eq!(
+        healthy["retryCount"].as_i64(),
+        Some(1),
+        "同批健康行必须照常被认领并投递，实际：{healthy}"
+    );
+    assert_eq!(
+        healthy["status"].as_str(),
+        Some("2"),
+        "死端点下仍失败、保持待重试（未达上限），实际：{healthy}"
+    );
+    assert!(
+        !healthy["lastError"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("读不出来"),
+        "健康行的原因不得被连坐成快照问题（它的快照是好的），实际：{healthy}"
+    );
+}
+
+/// b157 项 3（人工侧）：显式点名 id 的批次遇到读不出来的快照必须**整批拒绝、零认领**。
+///
+/// 方向与上一条**刻意相反**（b130 那条纪律的第二个前置来源）：用户点名了这两条，
+/// 部分成功就无从解释；`claim_retry` 是不可回滚的外部副作用，必须排在全部判定之后。
+///
+/// `retry_count == 0` 是本判据的观察量（认领即 +1）。它必须由对照组证伪：
+/// 单条重试 A 时这一记号确实会动 ⇒ "一直是 0"才等于"投递循环一次都没进"，
+/// 而不是"这个字段没人写"。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_msg_retry_batch_aborts_before_any_claim_on_unreadable_snapshot() {
+    let ctx = TestContext::new().await;
+    let suffix = unique_suffix();
+    let (log_a, log_b, to_a, to_b) = two_cloud_sms_logs(&ctx, &suffix).await;
+
+    let (status, body) = ctx
+        .send_raw(raw_req(
+            &ctx,
+            Method::POST,
+            &format!("/system/msg/log/retry/{log_a},{log_b}"),
+            Some(serde_json::json!({})),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "坏快照是服务端故障而非用户输入非法，必须 500 且整批拒绝，实际 {status}：{body}"
+    );
+    let msg = body["msg"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("读不出来"),
+        "错误消息必须说明是参数快照读不出来（而不是「参数为空」），实际：{body}"
+    );
+    assert!(
+        msg.contains(&log_b.to_string()),
+        "错误消息必须点名是哪条记录（{log_b}），否则用户只能逐条试，实际：{body}"
+    );
+
+    for (id, to_addr, label) in [
+        (log_a, &to_a, "A（健康行）"),
+        (log_b, &to_b, "B（坏快照行）"),
+    ] {
+        let row = log_row(&ctx, to_addr, id).await;
+        assert_eq!(
+            row["retryCount"].as_i64(),
+            Some(0),
+            "前置校验失败时 {label} 也不许被认领（认领会 +1 并真实投递）：{row}"
+        );
+        assert_eq!(
+            row["status"].as_str(),
+            Some("2"),
+            "人工批次必须**零回写**：{label} 既没投递也没落终态，实际：{row}"
+        );
+    }
+
+    // 对照组：单条重试健康行 A ⇒ 真的走到投递，认领记号必须动
+    let v = ctx
+        .post_json(
+            &format!("/system/msg/log/retry/{log_a}"),
+            serde_json::json!({}),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    assert_eq!(
+        v["data"].as_u64(),
+        Some(1),
+        "对照组的单条重试必须真的处理 1 条（证明上面那两条 =0 不是「这个字段没人写」），实际：{v}"
+    );
+    let row_a = log_row(&ctx, &to_a, log_a).await;
+    assert_eq!(
+        row_a["retryCount"].as_i64(),
+        Some(1),
+        "认领必须留下 retry_count+1 的记号——上一条断言（=0）依赖它可证伪：{row_a}"
     );
 }
 

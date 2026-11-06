@@ -598,7 +598,11 @@ error:
     template_id_invalid: Invalid message template ID
     log_not_found: Send log does not exist
     log_id_invalid: Invalid send log ID
+    sms_params_invalid: 'SMS parameters cannot be assembled into the cloud template payload; this delivery was aborted (empty parameters are never substituted)'
     retry_channel_missing: "Channel for send log %{log_id} does not exist; the whole batch was not delivered"
+    retry_channel_missing_row: "Channel for send log %{log_id} does not exist; this row is now terminally failed. Recreate the channel and mark it pending again to retry."
+    retry_params_unreadable: "Stored SMS parameters for send log %{log_id} cannot be parsed; the whole batch was not delivered"
+    retry_params_unreadable_row: "Stored SMS parameters for send log %{log_id} cannot be parsed; this row is now terminally failed. Retrying will not succeed until the parameters are fixed."
   notice:
     not_found: Notice does not exist
     id_invalid: Invalid notice ID

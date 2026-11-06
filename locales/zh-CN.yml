@@ -598,7 +598,11 @@ error:
     template_id_invalid: 消息模板 ID 不合法
     log_not_found: 发送日志不存在
     log_id_invalid: 发送日志 ID 不合法
+    sms_params_invalid: '短信参数无法组装成云端模板的渲染参数，本次投递中止（不得用空参数替代）'
     retry_channel_missing: "发送记录 %{log_id} 的渠道不存在，整批未投递"
+    retry_channel_missing_row: "发送记录 %{log_id} 的渠道不存在，该行已落终态失败；补建渠道后可标记待重试"
+    retry_params_unreadable: "发送记录 %{log_id} 的短信参数快照读不出来，整批未投递"
+    retry_params_unreadable_row: "发送记录 %{log_id} 的短信参数快照读不出来，该行已落终态失败；重投不会成功，需人工清理该行参数"
   notice:
     not_found: 通知公告不存在
     id_invalid: 通知公告 ID 不合法

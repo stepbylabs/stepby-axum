@@ -26,12 +26,17 @@
 //! 反过来，若把这类账号纳入拦截，用户既不知道旧口令、又进不了任何业务接口 = 永久死锁，
 //! 只能靠管理员重置解救——那不是"更安全"，是不可用。
 //!
-//! ## 失败姿态
+//! ## 失败姿态（b157 项 1 改写：旧注释与旧实现都是"读不出来 ⇒ 放行"）
 //!
-//! 档位/开关读取失败 ⇒ 放行（fail-safe：不明确的姿态不得拦截用户；与
-//! `get_info` 的 `force_pwd_change_enabled` 同口径）。**口令姿态查库失败 ⇒ 拒绝请求**
-//! （fail-closed 的唯一例外理由：既然管理员已显式开启闸门，"查不到这个人"绝不能当成"放行"，
-//! 否则删号/越权令牌可借一次 DB 抖动绕过闸门）。
+//! 档位/开关**读不出来**（`sys_config` 权威存储抖动）时，闸门**沿用本进程上一次成功读取并
+//! 已在执行的那条策略**（`common::config_policy` 按作用域分片的快照）——存储抖动不得把
+//! "管理员显式开启的闸门"整层关掉，也不得凭空发明一条更严的策略。只有本进程**从未成功读过**
+//! 该作用域时才落回代码默认档（= 关闭态 = 放行），且这两支在 `/metrics` 与日志里**分流**
+//! （`stale_snapshot` / `never_read`，动作相反）。旧形状 `.ok().flatten()` 把这一维折成
+//! "缺行"，于是一次 Redis 抖动就让管理端显示的"强制改密已开启"失去生效路径而无人知晓。
+//!
+//! **口令姿态查库失败 ⇒ 拒绝请求**（fail-closed 的唯一例外理由：既然管理员已显式开启闸门，
+//! "查不到这个人"绝不能当成"放行"，否则删号/越权令牌可借一次 DB 抖动绕过闸门）。
 
 use std::sync::Arc;
 
@@ -67,28 +72,16 @@ pub async fn pwd_gate_middleware(
         .cloned()
         .ok_or_else(|| AppError::unauthorized(&crate::tr!("error.auth.login_info_missing")))?;
 
-    // 1. 闸门档位：off（默认/缺行/不可解析）⇒ 立即放行，不查库
-    let gate_raw = state
-        .config_service
-        .get_config_value_by_key_cached(pwd_policy::PWD_CHANGE_GATE_CONFIG_KEY, Some(claims.tid))
-        .await
-        .ok()
-        .flatten();
-    let gate = PwdChangeGate::parse(gate_raw.as_deref());
+    // 1. 闸门档位：off（缺行/不可解析）⇒ 立即放行，不查库。
+    //    读不出来 ⇒ 沿用本租户上一次已生效的档位（见模块注释"失败姿态"）。
+    let gate = pwd_policy::resolve_gate(&state.config_service, Some(claims.tid)).await;
     if gate == PwdChangeGate::Off {
         return Ok(next.run(req).await);
     }
 
     // 2. 总闸：强改开关未开 ⇒ 无人"必须"改密，闸门不得凭空拦人
-    let force_enabled = match state
-        .config_service
-        .get_config_value_by_key_cached(pwd_policy::FORCE_PWD_CHANGE_CONFIG_KEY, Some(claims.tid))
-        .await
-    {
-        Ok(Some(v)) => v.eq_ignore_ascii_case("true"),
-        _ => false,
-    };
-    if !force_enabled {
+    let force = pwd_policy::resolve_force_change(&state.config_service, Some(claims.tid)).await;
+    if !force {
         return Ok(next.run(req).await);
     }
 
@@ -122,18 +115,7 @@ pub async fn pwd_gate_middleware(
         return Err(AppError::unauthorized(&crate::tr!("error.user.not_found")));
     };
 
-    let days = pwd_policy::parse_expire_days(
-        state
-            .config_service
-            .get_config_value_by_key_cached(
-                pwd_policy::PWD_EXPIRE_DAYS_CONFIG_KEY,
-                Some(claims.tid),
-            )
-            .await
-            .ok()
-            .flatten()
-            .as_deref(),
-    );
+    let days = pwd_policy::resolve_expire_days(&state.config_service, Some(claims.tid)).await;
     let reason = pwd_policy::classify(
         true,
         must_change_pwd.as_deref(),

@@ -282,9 +282,14 @@ impl FeatureSet {
     }
 
     /// 序列化为 JSON（无覆盖时输出 `{}`，可直接落 `sys_tenant_package.features`）。
+    ///
+    /// 失败经 [`crate::common::json_text`] 留痕后仍交 `{}`——**代价必须说清**：`{}` 读回来
+    /// 是"所有能力位取默认档（跟随平台天花板）"，于是管理员给这个套餐**显式解锁过的档位**
+    /// 整块消失（租户侧表现为菜单可见但请求 403 的假入口，见开关规范④）。降级可以、静默
+    /// 不行：没有站点名的 WARN 时，这件事只能从"套餐能力莫名变少"倒推。
     pub fn to_json(&self) -> String {
-        // BTreeMap<String,String> 的序列化不会失败；失败时退回 `{}`（= 全默认）而非 panic
-        serde_json::to_string(&self.overrides).unwrap_or_else(|_| "{}".to_string())
+        // BTreeMap<String,String> 的序列化不会失败；这一支的结局由通道点名后交出（不 panic）
+        crate::common::json_text::to_json_text(&self.overrides, "package_features", "{}")
     }
 }
 

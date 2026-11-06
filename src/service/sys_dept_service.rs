@@ -649,8 +649,10 @@ impl SysDeptService {
                 let operator_owned = operator_owned.clone();
                 let existing_clone = existing.clone();
                 // 审计合规域：变更前快照（必须在 existing_clone 被 into 消费前计算）
-                let before_snapshot =
-                    serde_json::to_value(&existing_clone).unwrap_or(serde_json::Value::Null);
+                let before_snapshot = crate::common::audit_snapshot::snapshot_or_null(
+                    &existing_clone,
+                    "edit_dept_locked",
+                );
                 async move {
                     let mut am: SysDeptActiveModel = existing_clone.into();
                     am.parent_id = Set(Some(parent_id));
@@ -741,7 +743,8 @@ impl SysDeptService {
         }
 
         // 审计合规域：变更前快照（existing 被 move 进事务闭包前计算）
-        let before_snapshot = serde_json::to_value(&existing).unwrap_or(serde_json::Value::Null);
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&existing, "delete_dept");
 
         let dept_repo = self.dept_repo.clone();
         let user_repo = self.user_repo.clone();

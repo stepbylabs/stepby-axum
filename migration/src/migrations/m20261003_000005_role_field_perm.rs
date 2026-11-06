@@ -248,28 +248,28 @@ impl MigrationTrait for Migration {
             };
             conn.execute_unprepared(&sql).await?;
         }
-        // 删菜单种子（幂等：IF EXISTS 仅 PG/SQLite 支持，MySQL 用 DELETE 影响行数容忍 0）
+        // 删菜单种子。
+        // b157 订正（原注释说"MySQL 用 DELETE 影响行数容忍 0"）：**三方言的 DELETE 命中 0 行
+        // 都不是错误**，原先的 `let _ =` 只买到了"真故障静默"（外键、表缺失、权限）。
+        // 回滚没做完却被记成"已回滚"⇒ 下一次 `up()` 用同样的显式 menu_id 重播必撞主键冲突。
         let menu_ids = FIELD_PERM_MENU_ROWS
             .iter()
             .map(|(id, ..)| id.to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        let _ = conn
-            .execute_unprepared(&format!(
-                "DELETE FROM sys_role_menu WHERE menu_id IN ({menu_ids})"
-            ))
-            .await;
-        let _ = conn
-            .execute_unprepared(&format!(
-                "DELETE FROM sys_menu WHERE menu_id IN ({menu_ids})"
-            ))
-            .await;
+        conn.execute_unprepared(&format!(
+            "DELETE FROM sys_role_menu WHERE menu_id IN ({menu_ids})"
+        ))
+        .await?;
+        conn.execute_unprepared(&format!(
+            "DELETE FROM sys_menu WHERE menu_id IN ({menu_ids})"
+        ))
+        .await?;
         // 删 config 种子（回滚仅清本迁移引入的开关行）
-        let _ = conn
-            .execute_unprepared(&format!(
-                "DELETE FROM sys_config WHERE config_key = '{FIELD_PERM_ENABLED_CONFIG_KEY}'"
-            ))
-            .await;
+        conn.execute_unprepared(&format!(
+            "DELETE FROM sys_config WHERE config_key = '{FIELD_PERM_ENABLED_CONFIG_KEY}'"
+        ))
+        .await?;
         // 删表
         conn.execute_unprepared("DROP TABLE IF EXISTS sys_role_field_perm")
             .await?;

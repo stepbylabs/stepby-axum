@@ -26,12 +26,23 @@
 //!   必漂，b78 R-22 同族）。
 //! - **键名与默认值由迁移侧单一定义处再导出**（`PWD_*_CONFIG_KEY`），本模块不得另写一份字面量。
 //!
+//! ## 三个策略键的**读**也在本模块（b157 项 1）
+//!
+//! 闸门（`middleware/pwd_gate.rs`）与下发（`auth_service::get_info`）读的是**同样三个键**。
+//! 若两边各持一份"最后一次成功读取的值"，一次存储抖动就可能让**同一时刻**闸门按 `deny_write`
+//! 拦人、而 `/getInfo` 按默认档说"不必改密"——两份快照 = 两份真相（AGENTS 铁律「同一份事实
+//! 读两遍不增加任何保证」的读侧断面）。所以槽位与 `resolve_*` 入口收敛在这里，消费者只调
+//! 帮助函数，不再各自持有 `PolicySlot`。
+//!
 //! ## 默认值 = 现状
 //!
 //! `sys.user.pwdExpireDays = 0`（永不过期）与 `sys.user.pwdChangeGate = off`（不拦）
 //! ⇒ 存量部署升级后行为逐字节不变；判定链在 `off` 档不查库、不算过期。
 
 use chrono::NaiveDateTime;
+
+use crate::common::config_policy::{self, PolicySlot};
+use crate::service::sys_config_service::SysConfigService;
 
 /// 两个热键的键名与默认值：唯一事实源在迁移文件里（种子体与判定链共用，杜绝两处手抄）。
 pub use migration::migrations::m20261022_000001_pwd_expire_policy::{
@@ -43,6 +54,54 @@ pub use migration::migrations::m20261022_000001_pwd_expire_policy::{
 pub use migration::migrations::m20261004_000003_force_pwd_change::{
     FORCE_PWD_CHANGE_CONFIG_DEFAULT, FORCE_PWD_CHANGE_CONFIG_KEY,
 };
+
+/// 三个策略键的读通道槽位（快照按作用域分片，见 `common::config_policy` 模块注释）。
+pub static GATE_SLOT: PolicySlot<PwdChangeGate> = PolicySlot::new();
+pub static FORCE_SLOT: PolicySlot<bool> = PolicySlot::new();
+pub static DAYS_SLOT: PolicySlot<i64> = PolicySlot::new();
+
+/// 闸门档位：`sys.user.pwdChangeGate`。读不出来 ⇒ 沿用本作用域上一次**已在执行**的档位，
+/// 只有本进程从未成功读过该作用域才落回默认档（`off`）。
+pub async fn resolve_gate(service: &SysConfigService, tenant_id: Option<i64>) -> PwdChangeGate {
+    config_policy::read(
+        &GATE_SLOT,
+        PWD_CHANGE_GATE_CONFIG_KEY,
+        service,
+        tenant_id,
+        PwdChangeGate::parse(Some(PWD_CHANGE_GATE_CONFIG_DEFAULT)),
+        PwdChangeGate::parse,
+    )
+    .await
+    .value
+}
+
+/// 强改密总闸：`sys.user.forceFirstLoginChangePwd`（显式 `true` 才开）。
+pub async fn resolve_force_change(service: &SysConfigService, tenant_id: Option<i64>) -> bool {
+    config_policy::read(
+        &FORCE_SLOT,
+        FORCE_PWD_CHANGE_CONFIG_KEY,
+        service,
+        tenant_id,
+        FORCE_PWD_CHANGE_CONFIG_DEFAULT.eq_ignore_ascii_case("true"),
+        |raw| raw.is_some_and(|v| v.eq_ignore_ascii_case("true")),
+    )
+    .await
+    .value
+}
+
+/// 口令有效天数：`sys.user.pwdExpireDays`（0 = 永不过期 = 现状）。
+pub async fn resolve_expire_days(service: &SysConfigService, tenant_id: Option<i64>) -> i64 {
+    config_policy::read(
+        &DAYS_SLOT,
+        PWD_EXPIRE_DAYS_CONFIG_KEY,
+        service,
+        tenant_id,
+        parse_expire_days(Some(PWD_EXPIRE_DAYS_CONFIG_DEFAULT)),
+        parse_expire_days,
+    )
+    .await
+    .value
+}
 
 const SECONDS_PER_DAY: i64 = 86_400;
 

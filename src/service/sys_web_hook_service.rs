@@ -125,6 +125,33 @@ pub fn convert_legacy_event_types(event_types: &str) -> Option<Vec<String>> {
     if items.is_empty() { None } else { Some(items) }
 }
 
+/// 订阅键列表 → `subscribed_events` 列值（**单一实现**，b157 项 6）。
+///
+/// `Ok(None)` = 「订阅全部」，而它**只允许**由 `keys = None` 这一条来路产生（即
+/// `event_types` 空白/全空元素——那才是存量语义里的"没配订阅"）。序列化失败一律上抛：
+/// 旧写法 `to_string(&v).unwrap_or_default()` 后接 `.filter(|s| !s.is_empty())`，
+/// 编码一坏就产出 `""` → 被过滤成 `None` → 写回库里的含义是"这个回调订阅了目录里的
+/// **每一个**事件"。那是把一次故障放宽成对外投递范围扩大（本来只想收 `login_success`
+/// 的收件人，下次任意事件都会打过去），与 AGENTS 铁律「范围读失败不得回退成不限制」
+/// 是同一条纪律在**写侧**的断面。
+///
+/// 泛型不是风格：`Vec<String>` 今天不会序列化失败，于是那一支在纯行为测试里**结构上
+/// 打不中**；留出 `T: Serialize` 才能让判据注入"编码必然报错"的夹具，把"上抛而不是
+/// 折成 None"这条方向钉成可证伪的断言（AGENTS ⑥：反脆弱用例必须真能转红）。
+fn encode_subscribed_column<T: serde::Serialize>(
+    keys: Option<T>,
+) -> Result<Option<String>, ServiceError> {
+    let Some(keys) = keys else { return Ok(None) };
+    serde_json::to_string(&keys)
+        .map(Some)
+        .map_err(|_| ServiceError::internal(&crate::tr!("error.common.process_failed")))
+}
+
+/// 存量 `event_types` 口径 → 列值（新增/修改两条兼容路径共用）。
+fn legacy_subscribed_column(event_types: &str) -> Result<Option<String>, ServiceError> {
+    encode_subscribed_column(convert_legacy_event_types(event_types))
+}
+
 /// 出站请求最大体长（1 MiB，防止 payload 异常膨胀）
 const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 /// 响应体截断存储上限（8 KiB）
@@ -883,9 +910,7 @@ impl SysWebHookService {
                 let extra = Self::legacy_event_types_allowlist(&event_types);
                 self.validate_subscribed_events(&keys, &extra).await?
             }
-            None => convert_legacy_event_types(&event_types)
-                .map(|v| serde_json::to_string(&v).unwrap_or_default())
-                .filter(|s| !s.is_empty()),
+            None => legacy_subscribed_column(&event_types)?,
         };
         self.validate_target_url(&dto.target_url).await?;
 
@@ -927,7 +952,7 @@ impl SysWebHookService {
                     let new_hook = hook_repo.base().insert_conn(txn, am).await?;
 
                     // 审计合规域：INSERT 变更留痕（同事务提交/回滚）
-                    let after = serde_json::to_value(&new_hook).unwrap_or(serde_json::Value::Null);
+                    let after = crate::common::audit_snapshot::snapshot_or_null(&new_hook, "add");
                     let audit_operator =
                         crate::service::sys_audit_change_service::resolve_operator(
                             txn,
@@ -1015,9 +1040,7 @@ impl SysWebHookService {
                 let et_changed =
                     dto.event_types.as_deref().map(str::trim) != Some(existing_event_types.trim());
                 if dto.event_types.is_some() && et_changed {
-                    convert_legacy_event_types(&event_types)
-                        .map(|v| serde_json::to_string(&v).unwrap_or_default())
-                        .filter(|s| !s.is_empty())
+                    legacy_subscribed_column(&event_types)?
                 } else {
                     existing_subscribed_events
                 }
@@ -1030,7 +1053,7 @@ impl SysWebHookService {
 
         let now = crate::common::datetime::now_naive();
         // 审计合规域：变更前快照（必须在 existing 被 move 进 ActiveModel 之前计算）
-        let before_snapshot = serde_json::to_value(&existing).unwrap_or(serde_json::Value::Null);
+        let before_snapshot = crate::common::audit_snapshot::snapshot_or_null(&existing, "edit");
         let mut am: SysWebHookActiveModel = existing.into();
         am.hook_name = Set(dto.hook_name);
         am.event_types = Set(event_types);
@@ -1068,7 +1091,7 @@ impl SysWebHookService {
                     let updated = hook_repo.base().update_conn(txn, am).await?;
 
                     // 审计合规域：UPDATE 变更留痕（同事务提交/回滚）
-                    let after = serde_json::to_value(&updated).unwrap_or(serde_json::Value::Null);
+                    let after = crate::common::audit_snapshot::snapshot_or_null(&updated, "edit");
                     let audit_operator =
                         crate::service::sys_audit_change_service::resolve_operator(
                             txn,
@@ -1117,7 +1140,7 @@ impl SysWebHookService {
         // 审计合规域：变更前快照（批量逐条留痕，必须在 existing 被 move 进事务闭包之前计算）
         let before_snapshots: Vec<serde_json::Value> = existing
             .iter()
-            .map(|h| serde_json::to_value(h).unwrap_or(serde_json::Value::Null))
+            .map(|h| crate::common::audit_snapshot::snapshot_or_null(h, "remove"))
             .collect();
         let log_repo = self.log_repo.clone();
         let hook_repo = self.hook_repo.clone();
@@ -1179,13 +1202,23 @@ impl SysWebHookService {
     // ==================== 出站投递 ====================
 
     /// 构建出站请求体（json / form-urlencoded）
-    fn build_body(&self, hook: &SysWebHookModel, payload: &serde_json::Value) -> String {
-        let body = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
+    ///
+    /// `None` = 载荷序列化不出来 ⇒ **本次投递不得发出**，由调用方 [`Self::deliver`] 在任何
+    /// 落库之前上抛。此前这里折成 `"{}"`，一次失败会同时造出两件不可逆的事：
+    /// ① 向目标地址真的投递了一个 `{}` 事件（接收方按"发生了但内容为空"处理，
+    ///    外部系统可能据此改状态——出站事实一旦发出就不能收回）；
+    /// ② `sys_web_hook_log.payload` 里存下 `"{}"`，留痕与真实事件内容**逐字段自洽**，
+    ///    事后无人能从审计面看出这条不是真载荷（AGENTS「派生记录的成立前提不得只在注释里声明」）。
+    /// 可达性按实说：入参是 `serde_json::Value`，而 `Value` 装不下 NaN、也没有非字符串键的
+    /// map ⇒ 序列化结构上不会失败，所以这是一条"到不了但必须点名"的分支（㉜(a)）；
+    /// 通道按站点 WARN 交回 `None`，本函数把它如实上抛，而不是就地编一个空载荷。
+    fn build_body(&self, hook: &SysWebHookModel, payload: &serde_json::Value) -> Option<String> {
         if hook.content_type == "form-urlencoded" {
-            flatten_json_to_form(payload)
-        } else {
-            body
+            // 表单路径不经过 JSON 文本序列化（`flatten_json_to_form` 自己逐标量转串、
+            // 结构上没有失败出口），因此只有 json 档需要走序列化通道。
+            return Some(flatten_json_to_form(payload));
         }
+        crate::common::json_text::to_json_text_opt(payload, "webhook_outbound_body")
     }
 
     /// 执行一次出站投递并写入 sys_web_hook_log
@@ -1201,7 +1234,17 @@ impl SysWebHookService {
         source: Option<&str>,
     ) -> Result<DeliveryResult, ServiceError> {
         let start = Instant::now();
-        let body = self.build_body(hook, payload);
+        let body = match self.build_body(hook, payload) {
+            Some(body) => body,
+            None => {
+                // 在插入日志行**之前**上抛：先落 `status="0"`（处理中）再失败，
+                // 会留下一条永不推进的行——重试队列每轮都把它当"进行中"跳过，
+                // 管理端则永远显示"投递中"。这里没有任何已提交的外部事实需要收尾。
+                return Err(ServiceError::internal(&crate::tr!(
+                    "error.common.process_failed"
+                )));
+            }
+        };
         let timeout =
             Duration::from_secs(hook.timeout_secs.clamp(1, MAX_TIMEOUT_SECS as i32) as u64);
 
@@ -2003,12 +2046,59 @@ mod tests {
         );
     }
 
+    /// b157 项 6：`Ok(None)`（= 订阅全部）只能由"没配订阅"这一条来路产生。
+    ///
+    /// 立项形状是 `to_string(&v).unwrap_or_default()` 后接 `.filter(|s| !s.is_empty())`：
+    /// 编码一坏就落进 `None`，于是**故障把订阅范围放大成目录里的每一个事件**，而界面上
+    /// 只有一句"保存成功"。三条断言各自挡一种退化：
+    /// ① 合法入参必须真编码出 JSON（否则"永不失败"的分支被摘掉也测不出）；
+    /// ② 空白必须 `Ok(None)`（这是唯一合法的"订阅全部"来路，不能被误判成错误）；
+    /// ③ **编码必然失败的夹具必须 `Err` 而不是 `Ok(None)`**——这一支是这条判据存在的理由，
+    ///    也是它唯一能被证伪的地方（`Vec<String>` 今天不会坏，所以必须泛型注入）。
+    #[test]
+    fn subscribe_all_is_never_a_fallback_for_a_failed_encode() {
+        use serde::ser::{Error as _, Serializer};
+
+        /// 序列化一定失败的夹具：只让判据有第二条来路可走（上抛），不留"折成 None"。
+        struct Broken;
+        impl serde::Serialize for Broken {
+            fn serialize<S: Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+                Err(S::Error::custom("b157 夹具：编码失败"))
+            }
+        }
+
+        // ① 合法入参：出 JSON，且是数组串而不是空串
+        assert_eq!(
+            encode_subscribed_column(Some(vec!["login.success".to_string()])).unwrap(),
+            Some(r#"["login.success"]"#.to_string()),
+            "非空键列表必须编码成 JSON 数组串"
+        );
+        // ② 唯一合法的"订阅全部"来路
+        assert_eq!(
+            encode_subscribed_column(None::<Vec<String>>).unwrap(),
+            None,
+            "未配订阅才是订阅全部"
+        );
+        // 反向：空白 event_types 走兼容通道同样只在这一条上得到 None
+        assert_eq!(legacy_subscribed_column("").unwrap(), None);
+        assert_eq!(legacy_subscribed_column(" , ").unwrap(), None);
+        // ③ 编码失败必须上抛——摘掉 map_err 改回 unwrap_or_default 就会在这里红。
+        // 用 match 而不是 `expect_err`：后者在 Ok 一臂只打出库自带的
+        // "called `Result::unwrap_err()` on an `Ok` value"，把"订阅全部"这一后果丢了（⑨）。
+        let err = match encode_subscribed_column(Some(Broken)) {
+            Ok(v) => panic!("编码失败必须返回 Err，不得折成 Ok(None) ⇒ 订阅全部，实际 Ok({v:?})"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, 500, "结局必须是可归因的服务端错误：{err:?}");
+    }
+
     #[test]
     fn dispatch_and_emit_match_consistently_after_mapping() {
         // 方案 C 防回归：dispatch（映射后走 subscribed_events）与 emit（目录键直配）
-        // 对同一 hook 的匹配结果必须一致
-        let converted = convert_legacy_event_types("login_success,my_event")
-            .map(|v| serde_json::to_string(&v).unwrap_or_default());
+        // 对同一 hook 的匹配结果必须一致。编码走**生产码那一条通道**，不在测试里
+        // 手搓 `to_string().unwrap_or_default()`（那会让测试的形状定义生产的形状，㉓）。
+        let converted = legacy_subscribed_column("login_success,my_event")
+            .expect("合法 event_types 的编码不应失败");
         let sub = converted.as_deref();
         assert_eq!(
             sub,

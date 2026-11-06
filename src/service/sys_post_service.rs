@@ -298,7 +298,8 @@ impl SysPostService {
         let existing_sort = existing.post_sort;
         let existing_status = existing.status.clone();
         // 审计合规域：变更前快照（必须在 existing 被 move 进 ActiveModel 之前计算）
-        let before_snapshot = serde_json::to_value(&existing).unwrap_or(serde_json::Value::Null);
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_post");
         let mut am: SysPostActiveModel = existing.into();
         am.post_code = Set(dto.post_code);
         am.post_name = Set(dto.post_name);

@@ -177,8 +177,15 @@ fn default_enabled() -> String {
 pub struct BoardVo {
     pub id: i64,
     pub name: String,
-    /// 看板配置（强类型后回传，保证前端拿到的即校验通过的形态）
-    pub config: ReportBoardConfig,
+    /// 看板配置（强类型后回传，保证前端拿到的即校验通过的形态）。
+    ///
+    /// **`None` 与"空看板"是两种状态**：`None` 表示库里那一列的内容不是本服务写得出的配置
+    /// （改库 / schema 演进 / 历史脏行），前端必须显式说"这份看板的配置读不出来"并**禁止保存**；
+    /// `{ cards: [] }` 才是用户真的没有卡片。把前者折成后者就是本模块立案的那个形状——
+    /// 用户在空画布上点一次保存，把本来还能救的配置覆盖掉。
+    /// 读侧的逐行结局（列表不为一行停摆）与写侧的响亮失败（详情/更新）都记在
+    /// `stored_config_from_json`（本模块私有）上。
+    pub config: Option<ReportBoardConfig>,
     pub enabled: String,
     pub create_time: Option<String>,
     pub update_time: Option<String>,
@@ -194,6 +201,50 @@ pub fn parse_config_value(v: &Value) -> Result<ReportBoardConfig, ServiceError> 
             reason = e.to_string()
         ))
     })
+}
+
+/// 库内 `config` 列 → 强类型（**读不出来不得读成"空看板"**）。
+///
+/// 此前两处读点折成 `unwrap_or_default()`，结局是把"这一行的配置不是本服务写出去的"
+/// （改库 / schema 演进 / 历史脏行）显示成"你还没有任何卡片"——而列里的真实内容仍在：
+/// 用户看到空画布、点一次保存，就把原本还能救的配置覆盖成空布局。
+/// 这与 AGENTS 测试门禁里的「『因为失败而空』与『本来就没有』必须是两种界面」
+/// 同一条纪律，只是这一族的面在配置列上：默认值在这里不是"少显示一点"，而是下一次写的输入。
+///
+/// `id` 只用于归因（该行属于已鉴权的属主，不越权泄露）。
+///
+/// **两个调用方向刻意相反**（b130 那条"同一件事在两个入口方向相反"在读侧的断面）：
+/// 详情与更新走 [`board_vo_strict`] / `update` 里的 `?`（要的就是这一份 ⇒ 响亮失败），
+/// 列表走 [`board_vo_tolerant`]（一行脏数据不得把整页带走，且脏行必须留在界面上才删得掉）。
+/// 两侧的"留痕"都只有这一处 WARN，所以第二种做法不是"把失败折掉"，而是把失败
+/// **换成一个看得见的缺失状态**。
+fn stored_config_from_json(raw: &str, id: i64) -> Result<ReportBoardConfig, ServiceError> {
+    serde_json::from_str::<ReportBoardConfig>(raw).map_err(|e| {
+        tracing::warn!(board_id = id, "看板配置列无法解析: {}", e);
+        ServiceError::bad_request(&crate::tr!(
+            "error.report_board.config_invalid",
+            reason = format!("stored config of board {id} is unreadable: {e}")
+        ))
+    })
+}
+
+/// 强类型 config → 库内文本（**唯一序列化出口**，㉘：两处写点不得各写一份折叠）。
+///
+/// 此前两处都是 `unwrap_or_else(|_| "{}".to_string())`：一次序列化失败会把用户的整份
+/// 布局写成空对象，而接口照常返回 200 且响应体里回显的是**真实** config——
+/// 屏幕说"已保存"，库里存的是 `{}`（㊶「失败被藏进成功形状」）。
+/// 校验（[`validate_config`]）已经过了 yet 序列化不出来，属 ㉜(a) 那类"结构上到不了
+/// 但必须点名"的分支：通道按站点 WARN 交回 `None`，这里折算成 400——
+/// 动作方向是"改这份配置再来"，不是"再点一次保存"。
+fn config_to_json(config: &ReportBoardConfig) -> Result<String, ServiceError> {
+    crate::common::json_text::to_json_text_opt(config, "report_board_config_column").ok_or_else(
+        || {
+            ServiceError::bad_request(&crate::tr!(
+                "error.report_board.config_invalid",
+                reason = "config is not serializable"
+            ))
+        },
+    )
 }
 
 /// 校验看板配置业务规则：
@@ -298,9 +349,12 @@ impl SysReportBoardService {
     // ==================== CRUD（v1 仅本人） ====================
 
     /// 查询本人看板清单
+    ///
+    /// 逐行结局（`board_vo_tolerant`，本模块私有）：配置列读不动的那一行带着 `config = None` 回来，
+    /// 其余行照常可见可删——一行脏数据不得把整个列表带走。
     pub async fn list(&self, user_id: i64) -> Result<Vec<BoardVo>, ServiceError> {
         let rows = self.repo.find_by_user_id(user_id).await?;
-        Ok(rows.iter().map(board_vo_from_model).collect())
+        Ok(rows.iter().map(board_vo_tolerant).collect())
     }
 
     /// 查询本人单个看板（他人/不存在 → 404 语义，不区分两者防 ID 探测）
@@ -310,7 +364,7 @@ impl SysReportBoardService {
             .find_by_id_and_user(id, user_id)
             .await?
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.report_board.not_found")))?;
-        Ok(board_vo_from_model(&m))
+        board_vo_strict(&m)
     }
 
     /// 创建看板（同名预检 → 400；config 强类型校验 → 400）
@@ -336,7 +390,7 @@ impl SysReportBoardService {
             id: 0,
             user_id,
             name: dto.name.clone(),
-            config: serde_json::to_string(&config).unwrap_or_else(|_| "{}".to_string()),
+            config: config_to_json(&config)?,
             enabled: dto.enabled.clone(),
             create_time: None,
             update_time: None,
@@ -345,7 +399,9 @@ impl SysReportBoardService {
         Ok(BoardVo {
             id,
             name: dto.name,
-            config,
+            // 这一支的 config 刚经 [`validate_config`] 校验并序列化成功 ⇒ 必定是 `Some`；
+            // 写成 `None` 的分支在这里不存在，所以不做映射（凭空造一个不可达状态也是假功能）。
+            config: Some(config),
             enabled: dto.enabled,
             create_time: None,
             update_time: None,
@@ -380,15 +436,24 @@ impl SysReportBoardService {
             }
             None => existing.enabled.clone(),
         };
-        // config：提供则强类型校验并覆盖；未提供沿用现有
+        // config：提供则强类型校验并覆盖；未提供沿用现有（读不出来 ⇒ 400，
+        // 不得折成默认空布局：那会让随后的保存把真实配置覆盖掉）
         let config = match &dto.config {
             Some(v) => {
                 let c = parse_config_value(v)?;
                 validate_config(&c)?;
                 c
             }
-            None => serde_json::from_str::<ReportBoardConfig>(&existing.config).unwrap_or_default(),
+            None => stored_config_from_json(&existing.config, id)?,
         };
+
+        // 只在"这一轮真的带 config"时序列化；失败即中止整次更新（零写入）。
+        // 放在同名预检之前：既然注定要失败，就不该先把"名称重复"这类无关结论给用户。
+        let config_column = dto
+            .config
+            .as_ref()
+            .map(|_| config_to_json(&config))
+            .transpose()?;
 
         // 同名预检（排除自身）
         if self.repo.name_exists(user_id, &name, Some(id)).await? {
@@ -403,8 +468,7 @@ impl SysReportBoardService {
                 id,
                 user_id,
                 dto.name.map(|_| name.clone()),
-                dto.config
-                    .map(|_| serde_json::to_string(&config).unwrap_or_else(|_| "{}".to_string())),
+                config_column,
                 dto.enabled.map(|_| enabled.clone()),
             )
             .await?;
@@ -416,7 +480,7 @@ impl SysReportBoardService {
         Ok(BoardVo {
             id,
             name,
-            config,
+            config: Some(config),
             enabled,
             create_time: None,
             update_time: None,
@@ -720,12 +784,19 @@ impl SysReportBoardService {
     }
 }
 
-/// Model → VO（config 强类型回传）
-fn board_vo_from_model(m: &crate::entity::sys_report_board::Model) -> BoardVo {
+/// Model → VO 的**唯一**构造点（`config` 由调用方按"这一页能不能容忍一行读不动"决定）。
+///
+/// 为什么把 `config` 做成参数而不是两份函数各写一遍 VO：字段清单写两遍必然漂（㉘），
+/// 而这里恰好有两种结局（列表逐行、详情整份）——两种结局共用同一个构造，只在
+/// "读不动时上抛还是交出 `None`"这一维上分岔。
+fn board_vo_from(
+    m: &crate::entity::sys_report_board::Model,
+    config: Option<ReportBoardConfig>,
+) -> BoardVo {
     BoardVo {
         id: m.id,
         name: m.name.clone(),
-        config: serde_json::from_str::<ReportBoardConfig>(&m.config).unwrap_or_default(),
+        config,
         enabled: m.enabled.clone(),
         create_time: m
             .create_time
@@ -734,6 +805,31 @@ fn board_vo_from_model(m: &crate::entity::sys_report_board::Model) -> BoardVo {
             .update_time
             .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string()),
     }
+}
+
+/// 严格侧：一行读不动 ⇒ 整次请求 400（详情与更新走这一支）。
+///
+/// 调用方要的就是**这一份**看板，失败点名的正是它，动作方向明确（改这份配置或删掉重建）。
+fn board_vo_strict(m: &crate::entity::sys_report_board::Model) -> Result<BoardVo, ServiceError> {
+    Ok(board_vo_from(
+        m,
+        Some(stored_config_from_json(&m.config, m.id)?),
+    ))
+}
+
+/// 宽容侧：**逐行**结局，脏行不得把整页带走（列表走这一支）。
+///
+/// 与 b127(b) 的"行已查出、计数失败让整页 500"是同一条纪律的第二个断面：读列表时
+/// 用户要的是"我有哪些看板"，那一列读不动并不改变这一事实。更关键的是**可达性**——
+/// 整页 400 时那枚脏行在界面上根本看不见，唯一出路是手工改库；逐行 `None` 时它照常列在
+/// 那里、带着"配置读不出来"的显式提示，删除入口（`DELETE /{id}` 只认 id）照常可用。
+/// 失败不是被折掉：`stored_config_from_json` 已经 WARN 点名 `board_id` 与原因，
+/// `None` 让它在界面上占一个看得见的状态（㊷①：「失败且从未成功」不是空态）。
+fn board_vo_tolerant(m: &crate::entity::sys_report_board::Model) -> BoardVo {
+    // 留痕已在 `stored_config_from_json` 那一侧做过（WARN 点名 `board_id` 与原因），
+    // 这里的 `.ok()` 只把那个**已经响过的**结局折算成界面上看得见的缺失，不是把失败折掉。
+    let config = stored_config_from_json(&m.config, m.id).ok();
+    board_vo_from(m, config)
 }
 
 #[cfg(test)]

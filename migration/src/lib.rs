@@ -222,12 +222,32 @@ where
             .await
             .map(|_| ()),
         Err(e) => {
-            let _ = conn
+            // 回滚到保存点这件事本身**不能静默**：它失败意味着事务状态已不由我们掌控
+            // （PG 首错即 aborted、SQLite 的 SAVEPOINT 名不存在 ⇒ 外层根本没有开保存点），
+            // 下一次 `?` 报出的会是"事务已损坏"而不是这里的真因。
+            // 但**也不得替换掉原始错误**：`e` 才是那条 DDL 为什么失败的归因，
+            // 把 `?` 用在这里等于把「索引建不起来」改写成「ROLLBACK 不成」（AGENTS ⑨：
+            // 错误提示把人支使去查错的地方）。所以留 WARN 痕 + 原样上抛。
+            if let Err(re) = conn
                 .execute_unprepared(&format!("ROLLBACK TO SAVEPOINT {IDX_SAVEPOINT}"))
-                .await;
-            let _ = conn
+                .await
+            {
+                // 本 crate 未引入 tracing（Cargo.toml 不可改动），沿用 `[migration][warn]` 到 stderr
+                eprintln!(
+                    "[migration][warn] ensure_index_ddl ROLLBACK TO {IDX_SAVEPOINT} \
+                     index={index} table={table}: 回滚保存点失败，事务状态已不确定，\
+                     请核对该索引是否残留: {re}"
+                );
+            }
+            if let Err(re) = conn
                 .execute_unprepared(&format!("RELEASE SAVEPOINT {IDX_SAVEPOINT}"))
-                .await;
+                .await
+            {
+                eprintln!(
+                    "[migration][warn] ensure_index_ddl RELEASE {IDX_SAVEPOINT} \
+                     index={index} table={table}: 释放保存点失败，该连接可能被复用到下一次迁移: {re}"
+                );
+            }
             Err(e)
         }
     }

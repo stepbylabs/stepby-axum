@@ -643,7 +643,8 @@ impl SysRoleService {
                     let new_role = role_repo.base().insert_conn(txn, am).await?;
 
                     // 1.5 审计合规域：INSERT 变更留痕（同事务提交/回滚，失败令业务一并回滚）
-                    let after = serde_json::to_value(&new_role).unwrap_or(serde_json::Value::Null);
+                    let after =
+                        crate::common::audit_snapshot::snapshot_or_null(&new_role, "add_role");
                     let audit_operator =
                         crate::service::sys_audit_change_service::resolve_operator(
                             txn,
@@ -759,7 +760,8 @@ impl SysRoleService {
         }
 
         // 审计合规域：变更前快照（必须在 existing 被 move 进事务闭包之前计算）
-        let before_snapshot = serde_json::to_value(&existing).unwrap_or(serde_json::Value::Null);
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_role");
         let role_repo = self.role_repo.clone();
         let role_menu_repo = self.role_menu_repo.clone();
         let result = self
@@ -821,7 +823,8 @@ impl SysRoleService {
                     }
 
                     // 3. 审计合规域：UPDATE 变更留痕（同事务提交/回滚，失败令业务一并回滚）
-                    let after = serde_json::to_value(&updated).unwrap_or(serde_json::Value::Null);
+                    let after =
+                        crate::common::audit_snapshot::snapshot_or_null(&updated, "edit_role");
                     let audit_operator =
                         crate::service::sys_audit_change_service::resolve_operator(
                             txn,
@@ -889,7 +892,8 @@ impl SysRoleService {
             crate::common::soft_delete_key::freed_key(&existing.role_key, role_id, 100);
 
         // 审计合规域：变更前快照（必须在 existing 被 move 进事务闭包之前计算）
-        let before_snapshot = serde_json::to_value(&existing).unwrap_or(serde_json::Value::Null);
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&existing, "delete_role");
         let role_repo = self.role_repo.clone();
         let role_menu_repo = self.role_menu_repo.clone();
         let role_field_perm_repo = self.role_field_perm_repo.clone();

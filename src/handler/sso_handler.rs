@@ -779,7 +779,8 @@ pub async fn userinfo(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
         // RFC 6750：userinfo 响应不得被缓存
         Ok(claims) => {
             if let Some(key) = cache_key.as_deref()
-                && let Ok(raw) = serde_json::to_string(&claims)
+                && let Some(raw) =
+                    crate::common::json_text::to_json_text_opt(&claims, "sso_userinfo_cache_write")
             {
                 // 尽力写：失败的唯一后果是"下次仍未命中"，但结局必须有档——
                 // 此前 `let _: Result<(), _> =` 是"接收了结果又把结局丢掉"的注解形写法，

@@ -51,7 +51,7 @@ const SSO_BINDING_SENSITIVE_FIELDS: &[&str] = &["username", "email", "nick_name"
 const ONLINE_SESSION_SENSITIVE_FIELDS: &[&str] = &["username", "ip"];
 
 /// 对 `sso:at:` / `online:` 类缓存值做个人信息脱敏：JSON 中命中敏感字段替换为固定掩码；
-/// 非 JSON / 无敏感字段时原样返回
+/// 非 JSON / 无敏感字段时原样返回；**已改写却序列化不回来时交掩码**（绝不交回原文）
 fn mask_sso_binding_value(value: &str, fields: &[&str]) -> String {
     let Ok(mut json) = serde_json::from_str::<serde_json::Value>(value) else {
         return value.to_string();
@@ -68,7 +68,10 @@ fn mask_sso_binding_value(value: &str, fields: &[&str]) -> String {
             return value.to_string();
         }
     }
-    serde_json::to_string(&json).unwrap_or_else(|_| value.to_string())
+    // 遮蔽后重新序列化。这一支改造前写 `unwrap_or_else(|_| value.to_string())`——失败时把
+    // **未脱敏的原文**交回界面，方向是 fail-open；`json` 已是被改写过的那份，绝不回退到
+    // 入参。通道签名里没有原文，所以这一支结构上写不出来（见 common::json_text 分界 2）。
+    crate::common::json_text::to_masked_text(&json, "cache_sso_binding_mask", "***")
 }
 
 /// 校验缓存前缀是否在白名单内，防止通配符滥用或误删关键键

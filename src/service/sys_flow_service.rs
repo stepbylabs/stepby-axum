@@ -1516,8 +1516,16 @@ impl SysFlowService {
                     let db = &self.db;
                     let next_name = next_spec.node_name.clone();
                     let next_seq = next_spec.node_seq;
-                    let next_actions_json = serde_json::to_string(&next_spec.actions)
-                        .unwrap_or_else(|_| "[]".to_string());
+                    // 快照动作白名单：失败**不能**交出 NULL —— `ensure_action_allowed` 的
+                    // `None ⇒ Ok(())` 是"存量行向后兼容全开放"，把编码失败写成 NULL 等于
+                    // 给审批人放开 delegate / 加签 / 减签三项高危动作（AGENTS 铁律
+                    // 「范围读失败不得回退成不限制」在写侧的断面）。回落 `"[]"` = 白名单为空
+                    // = 全部 403，是安全方向；代价由站点 WARN 承担，不靠人记住。
+                    let next_actions_json = crate::common::json_text::to_json_text(
+                        &next_spec.actions,
+                        "flow_task_actions_snapshot",
+                        "[]",
+                    );
                     let task_biz_type = task.biz_type.clone();
                     let task_title = task.title.clone();
                     let task_applicant_name = task.applicant_name.clone();
@@ -3076,9 +3084,11 @@ pub async fn engine_open_round(
                 .filter(|w| *w > 0)
                 .unwrap_or(1)),
             threshold: Set(spec.node_threshold),
-            actions_json: Set(Some(
-                serde_json::to_string(spec.actions).unwrap_or_else(|_| "[]".to_string()),
-            )),
+            actions_json: Set(Some(crate::common::json_text::to_json_text(
+                spec.actions,
+                "flow_task_actions_snapshot",
+                "[]",
+            ))),
             title: Set(Some(spec.title.to_string())),
             applicant_id: Set(spec.applicant_id),
             applicant_name: Set(spec.applicant_name.map(|s| s.to_string())),

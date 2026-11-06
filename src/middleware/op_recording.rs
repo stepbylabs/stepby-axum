@@ -183,7 +183,7 @@ pub async fn op_recording_middleware(
         if map.is_empty() {
             None
         } else {
-            serde_json::to_string(&map).ok()
+            crate::common::json_text::to_json_text_opt(&map, "recording_header_capture")
         }
     };
 

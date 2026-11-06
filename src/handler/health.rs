@@ -375,6 +375,14 @@ pub async fn metrics(
     // （AGENTS 69(a)「读不出来 ≠ 没有这件事」在吊销侧的断面）。
     s.push_str(&crate::common::token_binding::render_prometheus());
 
+    // b157：策略类配置键的读取结局三态 + 兜底来源分流（采集面 = `ReadOutcome::ALL`
+    // 与 `FallbackKind::ALL`）。这一族立项是因为闸门类键（强改密 / 口令有效期 / IP 黑名单 /
+    // 告警阈值）把「存储抖动」折成「这个开关是关的」——一次 Redis 不可用就把整层准入判定
+    // 静默关掉，而管理端、日志、指标三层同时全绿。`stale_snapshot`（沿用最后一次已生效的
+    // 策略）与 `never_read`（本进程从未成功读过 ⇒ 落回代码默认档）给运维的动作相反，
+    // 所以必须有两个数而不是一个"回退了"的数（AGENTS 69(a) 在配置读侧的断面）。
+    s.push_str(&crate::common::config_policy::render_prometheus());
+
     Ok(s)
 }
 

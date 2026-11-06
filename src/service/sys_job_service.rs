@@ -543,7 +543,8 @@ impl SysJobService {
         let new_status = dto.status.unwrap_or_else(|| old_status.clone());
 
         // 审计合规域：变更前快照（UPDATE 前取存量行）
-        let before_snapshot = serde_json::to_value(&existing).unwrap_or(serde_json::Value::Null);
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_job");
 
         let model = sys_job::ActiveModel {
             job_id: Set(dto.job_id),

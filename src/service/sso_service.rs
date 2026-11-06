@@ -1361,7 +1361,11 @@ impl SsoService {
             // Phase 3：SSO 在线会话携带租户 ID（随授权码绑定继承，供租户分层展示/定向踢线）
             tenant_id: binding.tid,
         };
-        if let Ok(json) = serde_json::to_string(&online) {
+        // 失败 ⇒ 这一支整个跳过（不写在线键），但**必须留痕**：此前 `if let Ok(..)` 只在
+        // Ok 臂里做事，结局是"令牌已发出而在线会话不存在"，界面上看不到任何不一致。
+        if let Some(json) =
+            crate::common::json_text::to_json_text_opt(&online, "sso_online_session_write")
+        {
             let online_key = format!("online:{}", binding.access_token_hash);
             store
                 .set_ex(&online_key, &json, at_ttl)
@@ -2316,9 +2320,9 @@ impl SsoService {
             )?),
             client_name: Set(dto.client_name.trim().to_string()),
             logo_uri: Set(logo_uri),
-            redirect_uris: Set(to_json_array(&redirect_uris)),
-            scopes: Set(to_json_array(&scopes)),
-            grant_types: Set(to_json_array(&grant_types)),
+            redirect_uris: Set(to_json_array(&redirect_uris)?),
+            scopes: Set(to_json_array(&scopes)?),
+            grant_types: Set(to_json_array(&grant_types)?),
             consent_required: Set(normalize_flag(dto.consent_required.as_deref(), "1")),
             enabled: Set(normalize_flag(dto.enabled.as_deref(), "1")),
             remark: Set(dto.remark),
@@ -2413,9 +2417,9 @@ impl SsoService {
         let mut am: ClientActiveModel = m.into();
         am.client_name = Set(dto.client_name.trim().to_string());
         am.logo_uri = Set(logo_uri);
-        am.redirect_uris = Set(to_json_array(&redirect_uris));
-        am.scopes = Set(to_json_array(&scopes));
-        am.grant_types = Set(to_json_array(&grant_types));
+        am.redirect_uris = Set(to_json_array(&redirect_uris)?);
+        am.scopes = Set(to_json_array(&scopes)?);
+        am.grant_types = Set(to_json_array(&grant_types)?);
         am.id_token_alg = Set(id_token_alg);
         if let Some(sealed) = new_rsa_key {
             am.rsa_private_key = Set(Some(sealed));
@@ -3363,8 +3367,15 @@ fn normalize_flag(input: Option<&str>, default: &str) -> String {
     }
 }
 
-fn to_json_array(list: &[String]) -> String {
-    serde_json::to_string(list).unwrap_or_else(|_| "[]".to_string())
+/// 客户端三张列表列（`redirect_uris` / `scopes` / `grant_types`）的编码。
+///
+/// 失败**上抛而不是交 `"[]"`**：这三列都是授权判定的输入——回调白名单为空 ⇒ 任何
+/// `redirect_uri` 都不被接受，`grant_types` 为空 ⇒ 换令牌必失败。交出空数组会把
+/// "编码坏了"写成一份**看起来像管理员故意这么配**的客户端，而保存接口回 200，
+/// 下一次真实授权失败时没人怀疑到这一次保存上。留痕由通道给（站点 `sso_client_array`）。
+fn to_json_array(list: &[String]) -> Result<String, ServiceError> {
+    crate::common::json_text::to_json_text_opt(list, "sso_client_array")
+        .ok_or_else(|| ServiceError::internal(&crate::tr!("error.common.process_failed")))
 }
 
 fn client_to_vo(m: ClientModel) -> SsoClientVo {
