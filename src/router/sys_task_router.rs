@@ -1,7 +1,7 @@
 //! 任务进度中心路由注册
 //!
 //! 路由结构：
-//! - /system/task/* — 任务进度（3 个接口）
+//! - /system/task/* — 任务进度（4 个接口；b172 起新增 `{taskId}/replay-ref` 跨链引用）
 
 use axum::Router;
 use axum::routing::get;
@@ -18,5 +18,11 @@ pub fn task_routes() -> Router<Arc<AppState>> {
         .route(
             "/system/task/{taskId}",
             get(sys_task_handler::get_info).delete(sys_task_handler::remove),
+        )
+        // b172：回放任务的来源引用（任务页「查看录制」跨链）。
+        // 比同级 `{taskId}` 深一段、方法集只有 GET，与上面两级不产生静态/参数歧义。
+        .route(
+            "/system/task/{taskId}/replay-ref",
+            get(sys_task_handler::replay_ref),
         )
 }

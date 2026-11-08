@@ -1,9 +1,10 @@
 //! 任务进度中心 Handler（Axum 原生实现）
 //!
 //! 接口路径对齐 stepby-vue 前端：
-//! - GET    /system/task/list          分页查询任务
-//! - GET    /system/task/{taskId}      查询任务详情
-//! - DELETE /system/task/{taskIds}     批量删除任务
+//! - GET    /system/task/list                分页查询任务
+//! - GET    /system/task/{taskId}            查询任务详情
+//! - DELETE /system/task/{taskIds}           批量删除任务
+//! - GET    /system/task/{taskId}/replay-ref 回放任务的来源引用（b172 跨链）
 //!
 //! 任务创建/进度更新由其他业务模块（如 oper_log export >1000 行时）调用 SysTaskService。
 
@@ -110,4 +111,31 @@ pub async fn remove(
         .delete_tasks(ids, operator.tenant_id())
         .await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.delete")))
+}
+
+/// GET /system/task/{taskId}/replay-ref
+/// 回放任务的来源引用（b172：任务页「查看录制」跨链）。
+///
+/// 权限模型：复用任务列表的可见性（能看见这行任务的人就能拿到引用），引用本身
+/// 只含 recordingId/runId/名称——真正的步骤明细仍由录制侧接口按 `tool:recording`
+/// 权限族另行把关；前端按钮再挂 `tool:recording:list` 做纵深防御。
+#[utoipa::path(
+    get,
+    path = "/system/task/{taskId}/replay-ref",
+    responses(
+        (status = 200, description = "查询成功", body = AjaxResult<crate::service::op_recording_replay::ReplayRefVo>),
+        (status = 404, description = "该任务没有关联的回放记录（或引用对当前租户不可见）"),
+    ),
+    tag = "system-task"
+)]
+pub async fn replay_ref(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    Path(task_id): Path<i64>,
+) -> Result<AjaxResult<crate::service::op_recording_replay::ReplayRefVo>, AppError> {
+    let vo = state
+        .op_recording_replay_service
+        .replay_ref_by_task(task_id, crate::common::tenant::tenant_scope(operator.tenant_id()))
+        .await?;
+    Ok(AjaxResult::success(vo))
 }

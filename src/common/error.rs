@@ -75,6 +75,12 @@ impl ServiceError {
         Self::new(403, msg)
     }
 
+    /// 409 冲突——资源当前状态不允许该操作（b172：同录制已有 running 回放）。
+    /// 与 400 的分界：400 是"请求本身不合法"，409 是"请求合法但此刻执行会打架"。
+    pub fn conflict(msg: &str) -> Self {
+        Self::new(409, msg)
+    }
+
     /// 500 内部错误
     pub fn internal(msg: &str) -> Self {
         Self::new(500, msg)
@@ -310,6 +316,12 @@ impl AppError {
     /// 403 禁止访问
     pub fn forbidden(msg: &str) -> Self {
         Self::new(403, msg)
+    }
+
+    /// 409 冲突——资源当前状态不允许该操作（b172：同录制已有 running 回放）。
+    /// 与 400 的分界：400 是"请求本身不合法"，409 是"请求合法但此刻执行会打架"。
+    pub fn conflict(msg: &str) -> Self {
+        Self::new(409, msg)
     }
 
     /// 500 内部错误

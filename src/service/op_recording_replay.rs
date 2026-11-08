@@ -190,6 +190,19 @@ pub struct RunDetailVo {
     pub steps_unreadable: bool,
 }
 
+/// 任务行 → 回放来源的引用（b172：任务页「查看录制」跨链的取数）。
+///
+/// 刻意只给四个字段：任务页只需要"跳到哪条录制、哪个运行"；步骤明细、变量等
+/// 一概不给——那个页面已有 `GET .../runs/{runId}`，跨链端点做的是**指路**不是搬运。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayRefVo {
+    pub recording_id: i64,
+    pub recording_name: String,
+    pub run_id: i64,
+    pub run_status: String,
+}
+
 /// 回放执行器
 pub struct OpRecordingReplayService {
     repo: OpRecordingRepository,
@@ -248,6 +261,31 @@ impl OpRecordingReplayService {
                 total: steps.len() as i32,
                 preview: Some(preview),
             });
+        }
+
+        // b172 并发守卫：同一录制同一租户已有 `running` 回放 ⇒ 409。
+        // 放在 dry_run 分支之后——预检只是字符串渲染，不占执行通道，不必拦；
+        // 放在 create_task 之前——守卫失败不留"任务行建了却没跑"的孤儿。
+        // 全局重活闸（resource_gate，RecordingReplay 上限 2）管的是"整机最多几个在跑"，
+        // 这里管的是"同一条录制不被重复执行"：重复执行会让目标 API 收到两轮同样的
+        // 写操作，且两条运行记录交错推进，谁也说不清哪条结论算数。
+        // 残余竞态如实说明：判据与落库之间非原子（跨 PG/MySQL/SQLite 无统一的部分
+        // 唯一索引可用），双击同刻穿透的概率与代价都极低，且全局闸仍在兜底。
+        if let Some(running) = self
+            .repo
+            .find_running_run_of(recording_id, tenant_scope)
+            .await?
+        {
+            return Err(ServiceError::conflict(pick(
+                &format!(
+                    "该录制已有回放正在运行（运行 #{}），请等它结束或查看其结论后再试",
+                    running.run_id
+                ),
+                &format!(
+                    "A replay is already running for this recording (run #{}); wait for it to finish or check its result first",
+                    running.run_id
+                ),
+            )));
         }
 
         let total = steps.len() as i32;
@@ -401,6 +439,37 @@ impl OpRecordingReplayService {
             .repo
             .runs_of(recording_id, tenant_scope, limit.clamp(1, 100))
             .await?)
+    }
+
+    /// 任务行 → 回放来源的引用（b172 任务页「查看录制」）。
+    ///
+    /// 可见性三关，缺一不可：① 任务行下必须真的挂过回放（`op_recording_run.task_id`
+    /// 是唯一的结构化关联——任务名里的「回放：X」只是文案，不是数据）；② run 必须在
+    /// 调用方租户内（跨租户一律 404，不回答"存在但你看不见"）；③ 录制本体也必须可见
+    /// （录制被删后 `purge_children` 会带走 run，但两删之间有时间窗，宁可多拦一道）。
+    pub async fn replay_ref_by_task(
+        &self,
+        task_id: i64,
+        tenant_scope: Option<i64>,
+    ) -> Result<ReplayRefVo, ServiceError> {
+        let run = self
+            .repo
+            .find_run_by_task(task_id)
+            .await?
+            .filter(|r| tenant_scope.is_none_or(|t| r.tenant_id == t))
+            .ok_or_else(|| {
+                ServiceError::not_found(pick(
+                    "该任务没有关联的回放记录",
+                    "No replay run is associated with this task",
+                ))
+            })?;
+        let detail = self.recorder.detail(run.recording_id, tenant_scope).await?;
+        Ok(ReplayRefVo {
+            recording_id: run.recording_id,
+            recording_name: detail.recording.name,
+            run_id: run.run_id,
+            run_status: run.status,
+        })
     }
 }
 

@@ -723,6 +723,13 @@ const PERM_ROUTE_TABLE: &[(&str, &str, &str)] = &[
     ("GET", "/system/task/list", "system:task:list"),
     ("GET", "/system/task/{taskId}", "system:task:query"),
     ("DELETE", "/system/task/{taskId}", "system:task:remove"),
+    // b172：回放任务→录制引用。挂 system:task:list——能看见任务行的人就能拿引用
+    // （引用只含指路四字段；步骤明细仍由 tool:recording 族另行把关）
+    (
+        "GET",
+        "/system/task/{taskId}/replay-ref",
+        "system:task:list",
+    ),
 
     // ===== API 限流配置 =====
     // P0-3 修复：原完全缺失权限映射，任意登录用户可增删改限流规则，
@@ -1934,6 +1941,7 @@ mod tests {
             ("GET", "/system/task/list"),
             ("GET", "/system/task/{taskId}"),
             ("DELETE", "/system/task/{taskId}"),
+            ("GET", "/system/task/{taskId}/replay-ref"),
             // op_recording_router（b148 补齐：b147 只登记了权限映射，没进这份清单 ⇒ 那把
             // "受保护路由必须有权映射"的锁当时**看不到**这 10 条路，等于少锁了一层）
             ("GET", "/tool/recording/list"),

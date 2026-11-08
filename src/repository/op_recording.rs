@@ -420,6 +420,32 @@ impl OpRecordingRepository {
         Run::find_by_id(run_id).one(self.base.db()).await
     }
 
+    /// 该录制当前 `running` 的回放（b172 并发守卫的取数；同一时刻至多一条——
+    /// 孤儿 running 已由 b140 的启动收敛兜底，所以这个判据可信）。
+    pub async fn find_running_run_of(
+        &self,
+        recording_id: i64,
+        tenant_scope: Option<i64>,
+    ) -> Result<Option<RunModel>, DbErr> {
+        let mut q = Run::find()
+            .filter(RunColumn::RecordingId.eq(recording_id))
+            .filter(RunColumn::Status.eq("running"));
+        if let Some(t) = tenant_scope {
+            q = q.filter(RunColumn::TenantId.eq(t));
+        }
+        q.one(self.base.db()).await
+    }
+
+    /// 按任务行找回放运行（b172 任务→录制跨链的取数）。
+    /// 与 [`Self::find_run`] 同风格：不在这层做租户过滤，由服务层统一判（见 run_detail）。
+    pub async fn find_run_by_task(&self, task_id: i64) -> Result<Option<RunModel>, DbErr> {
+        Run::find()
+            .filter(RunColumn::TaskId.eq(task_id))
+            .order_by_desc(RunColumn::RunId)
+            .one(self.base.db())
+            .await
+    }
+
     pub async fn runs_of(
         &self,
         recording_id: i64,
