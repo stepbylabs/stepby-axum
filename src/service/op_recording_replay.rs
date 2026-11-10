@@ -43,6 +43,7 @@ use crate::common::error::ServiceError;
 use crate::common::i18n::pick;
 use crate::entity::sys_op_recording_run::{ActiveModel as RunActiveModel, Model as RunModel};
 use crate::entity::sys_op_recording_step::Model as StepModel;
+use crate::entity::sys_task::Model as SysTaskModel;
 use crate::observability::metrics::OutboundGuard;
 use crate::repository::op_recording::OpRecordingRepository;
 use crate::service::op_recording::{
@@ -82,6 +83,32 @@ const _: () = assert!(
 );
 /// 响应体留存上限（字节）：只留开头用于归因，不把大响应搬进库。
 pub const RESPONSE_EXCERPT_BYTES: usize = 2048;
+/// 回放启动闸的租约（秒）：窗口只有「查 running + 两次插入」三个快 DB 操作，
+/// 30s 与 PAT/部门闸同档——正常路径靠显式释放，TTL 只是持锁进程崩溃时的止损。
+const REPLAY_START_LOCK_TTL_SECS: u64 = 30;
+/// `running` 运行行的陈旧线（秒）：超过它仍在 `running` 的行只可能是进程崩溃 / panic /
+/// 取消留下的孤儿——正常执行的整条链路（步骤预算 500 + 单步上限 30 + 收尾 60）被
+/// 后台取消线 600 封顶，结构上不可能跑得更久。留 180s 余量给跨副本时钟偏差与收尾写库。
+///
+/// 为什么必须有这条线：孤儿 `running` 会让 `find_running_run_of` 永远返回 Some，
+/// 该录制此后**永久 409**（没有任何取消入口），任务页也永久停在"进行中"；
+/// 重启也不自愈——没有任何启动收敛扫描这张表（b174 实测）。
+pub const STALE_RUN_AFTER_SECS: u64 = REPLAY_BUDGET_SECS + 180;
+
+/// 陈旧判定：`started_at` 缺失 ⇒ 陈旧的（运行行插入时恒写它，缺它说明这一行不可能有活的
+/// 执行者）；未来时刻（时钟回拨）⇒ 不陈旧（宁可多拒一次，不误杀可能仍活着的那次运行）。
+fn running_run_is_stale(
+    started_at: Option<chrono::NaiveDateTime>,
+    now: chrono::NaiveDateTime,
+) -> bool {
+    match started_at {
+        Some(t) => {
+            let age = (now - t).num_seconds();
+            age >= STALE_RUN_AFTER_SECS as i64
+        }
+        None => true,
+    }
+}
 /// 逐步骤结局：单步在回放里的最终定性。
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -263,70 +290,34 @@ impl OpRecordingReplayService {
             });
         }
 
-        // b172 并发守卫：同一录制同一租户已有 `running` 回放 ⇒ 409。
-        // 放在 dry_run 分支之后——预检只是字符串渲染，不占执行通道，不必拦；
-        // 放在 create_task 之前——守卫失败不留"任务行建了却没跑"的孤儿。
+        // b172 并发守卫 + b174 收进互斥闸（N-172-A 收口）：同一录制已有 `running`
+        // 回放 ⇒ 409 点名运行号；「查 running → 建任务 → 落运行行」三步一个决定，
+        // 判据与落库之间的竞态由 write_guard 收成原子窗口（A.1 / b129 同族，跨方言
+        // 跨副本同一语义）。闸按 recording_id 分片；抢不到 ⇒ 429（另一个启动正在
+        // 进行），运行行落库即释放——此后并发的启动由闸内的 running 判据接管。
+        // 放在 dry_run 分支之后：预检只是字符串渲染，不占执行通道，不必拦。
         // 全局重活闸（resource_gate，RecordingReplay 上限 2）管的是"整机最多几个在跑"，
         // 这里管的是"同一条录制不被重复执行"：重复执行会让目标 API 收到两轮同样的
         // 写操作，且两条运行记录交错推进，谁也说不清哪条结论算数。
-        // 残余竞态如实说明：判据与落库之间非原子（跨 PG/MySQL/SQLite 无统一的部分
-        // 唯一索引可用），双击同刻穿透的概率与代价都极低，且全局闸仍在兜底。
-        if let Some(running) = self
-            .repo
-            .find_running_run_of(recording_id, tenant_scope)
-            .await?
-        {
-            return Err(ServiceError::conflict(pick(
-                &format!(
-                    "该录制已有回放正在运行（运行 #{}），请等它结束或查看其结论后再试",
-                    running.run_id
-                ),
-                &format!(
-                    "A replay is already running for this recording (run #{}); wait for it to finish or check its result first",
-                    running.run_id
-                ),
-            )));
-        }
-
+        let key = crate::common::write_guard::recording_replay_key(recording_id);
         let total = steps.len() as i32;
-        let now = crate::common::datetime::now_naive();
-
-        // ① 任务进度行（前端浮层据此显示）
-        let task = self
-            .recorder
-            .task_service()
-            .create_task(
-                TaskCreateDto {
-                    task_type: "replay".to_string(),
-                    task_name: truncate(&format!("回放：{}", detail.recording.name), 200),
-                    total: total as i64,
-                    operator_id,
-                },
-                operator,
-                tenant_id,
+        let (task, run) = crate::common::write_guard::with_write_guard(
+            state.store.as_ref(),
+            &key,
+            REPLAY_START_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            self.start_locked(
                 &state,
-            )
-            .await?;
-
-        // ② 运行记录（先把 running 落库，再 spawn，避免"跑完了却没有上行"）
-        let run = self
-            .repo
-            .insert_run(RunActiveModel {
-                tenant_id: Set(tenant_id),
-                recording_id: Set(recording_id),
-                task_id: Set(Some(task.task_id)),
-                status: Set("running".to_string()),
-                total: Set(total),
-                succeeded: Set(0),
-                failed: Set(0),
-                skipped: Set(0),
-                detail_json: Set(Some("[]".to_string())),
-                operator: Set(Some(operator.to_string())),
-                started_at: Set(Some(now)),
-                finished_at: Set(None),
-                ..Default::default()
-            })
-            .await?;
+                recording_id,
+                tenant_id,
+                tenant_scope,
+                operator,
+                operator_id,
+                &detail.recording.name,
+                total,
+            ),
+        )
+        .await?;
 
         // ③ 异步执行
         let repo = self.repo.clone();
@@ -381,6 +372,121 @@ impl OpRecordingReplayService {
             total,
             preview: None,
         })
+    }
+
+    /// [`Self::start`] 的闸内实现。**只能**经 `start` 调用——直接调用会绕过同录制互斥。
+    /// 窗口覆盖「读 running → 判断 → 建任务 → 落运行行」整段；运行行落库（自动提交）
+    /// 之后由调用方释放闸，spawn 在闸外——执行段不占着启动窗口。
+    #[allow(clippy::too_many_arguments)]
+    async fn start_locked(
+        &self,
+        state: &AppState,
+        recording_id: i64,
+        tenant_id: i64,
+        tenant_scope: Option<i64>,
+        operator: &str,
+        operator_id: Option<i64>,
+        recording_name: &str,
+        total: i32,
+    ) -> Result<(SysTaskModel, RunModel), ServiceError> {
+        // 闸内重读：抢闸之前不做任何判据读（write_guard 约束 ①），这份快照才是决定用的。
+        let now = crate::common::datetime::now_naive();
+        if let Some(running) = self
+            .repo
+            .find_running_run_of(recording_id, tenant_scope)
+            .await?
+        {
+            if !running_run_is_stale(running.started_at, now) {
+                return Err(ServiceError::conflict(pick(
+                    &format!(
+                        "该录制已有回放正在运行（运行 #{}），请等它结束或查看其结论后再试",
+                        running.run_id
+                    ),
+                    &format!(
+                        "A replay is already running for this recording (run #{}); wait for it to finish or check its result first",
+                        running.run_id
+                    ),
+                )));
+            }
+            // 孤儿回收：只改状态与完成时刻，**保留**已落库的成功/失败计数与逐步骤明细——
+            // 那些是崩溃前真跑过的证据，回收动作没有资格把它们换成 "[]"。释放闸后由下一次
+            // 启动接管，所以这里直接继续往下建新运行行。
+            tracing::warn!(
+                run_id = running.run_id,
+                recording_id,
+                started_at = ?running.started_at,
+                "回收陈旧 running 运行（进程崩溃/超时未收口留下的孤儿），释放该录制的回放通道"
+            );
+            self.repo
+                .update_run(RunActiveModel {
+                    run_id: Set(running.run_id),
+                    status: Set("failed".to_string()),
+                    finished_at: Set(Some(now)),
+                    ..Default::default()
+                })
+                .await?;
+            if let Some(stale_task_id) = running.task_id {
+                // 任务行是展示面：收口失败只留痕，不阻断本次启动（运行行已释放，
+                // 「两条 running」这条不变量已经成立）。标签取**函数名**而不是
+                // `fail_stale_task`——`settle_write_labels_match_real_calls` 逐支反查
+                // 「标签(` 的调用形状，自定义标签会让名单与实参脱钩。
+                trace_task_write(
+                    "fail_task",
+                    running.run_id,
+                    state
+                        .task_service
+                        .fail_task(
+                            stale_task_id,
+                            pick(
+                                "回放已被系统回收：运行超过预算仍未收口（进程崩溃或超时）",
+                                "Replay reclaimed by the system: the run exceeded its budget without settling (crash or timeout)",
+                            )
+                            .to_string(),
+                            state,
+                        )
+                        .await,
+                );
+            }
+        }
+
+        // ① 任务进度行（前端浮层据此显示）
+        let task = self
+            .recorder
+            .task_service()
+            .create_task(
+                TaskCreateDto {
+                    task_type: "replay".to_string(),
+                    task_name: truncate(&format!("回放：{}", recording_name), 200),
+                    total: total as i64,
+                    operator_id,
+                },
+                operator,
+                tenant_id,
+                state,
+            )
+            .await?;
+
+        // ② 运行记录（先把 running 落库，再 spawn，避免"跑完了却没有上行"）
+        let run = self
+            .repo
+            .insert_run(RunActiveModel {
+                tenant_id: Set(tenant_id),
+                recording_id: Set(recording_id),
+                task_id: Set(Some(task.task_id)),
+                status: Set("running".to_string()),
+                total: Set(total),
+                succeeded: Set(0),
+                failed: Set(0),
+                skipped: Set(0),
+                detail_json: Set(Some("[]".to_string())),
+                operator: Set(Some(operator.to_string())),
+                started_at: Set(Some(now)),
+                finished_at: Set(None),
+                ..Default::default()
+            })
+            .await?;
+
+        Ok((task, run))
     }
 
     /// 预检：渲染每一步的最终请求（含变量替换）并给出问题清单。
@@ -1262,6 +1368,31 @@ mod tests {
         );
     }
 
+    // ---------- 陈旧运行收敛 ----------
+
+    #[test]
+    fn stale_running_run_verdict_is_boundary_exact() {
+        let now = crate::common::datetime::now_naive();
+        let at = |secs: i64| Some(now - chrono::Duration::seconds(secs));
+        assert!(!running_run_is_stale(at(0), now), "刚起跑的行必须算活着");
+        assert!(
+            !running_run_is_stale(at(STALE_RUN_AFTER_SECS as i64 - 1), now),
+            "差一秒到线仍是活着"
+        );
+        assert!(
+            running_run_is_stale(at(STALE_RUN_AFTER_SECS as i64), now),
+            "恰好到线必须算陈旧（边界取 >=，与常量注释一致）"
+        );
+        assert!(
+            running_run_is_stale(None, now),
+            "缺 started_at 的行不可能有活执行者 ⇒ 必须回收"
+        );
+        assert!(
+            !running_run_is_stale(Some(now + chrono::Duration::seconds(60)), now),
+            "未来时刻（时钟回拨 / 跨副本偏差）不得误杀"
+        );
+    }
+
     // ---------- 预检 ----------
 
     #[test]
@@ -1488,5 +1619,57 @@ mod tests {
                 "合规形状 #{index} 不得报，实际 {hits:?}\n{code}"
             );
         }
+    }
+
+    /// 接线反查：`start` 必须是唯一进入回放启动闸的入口，且判据读必须在闸内。
+    ///
+    /// 缺陷形状（b172 / N-172-A）：「查 running → 建任务 → 落运行行」三步无互斥，
+    /// 双击同刻穿透 ⇒ 目标 API 收到两轮同样的写。闸必须包住整段（读侧在内），
+    /// 闸内实现只允许被 `start` 调用一次（多一处调用 = 多一条绕闸路径）。
+    #[test]
+    fn start_is_the_only_entry_into_the_replay_guard() {
+        let cfg = crate::common::prod_scan::Scan {
+            strip_test_code: true,
+            comments: crate::common::prod_scan::Comments::Blank,
+            include_integration_tests: false,
+            exclude: &[],
+            roots: &["src/service"],
+        };
+        let file = crate::common::prod_scan::prod_file("src/service/op_recording_replay.rs", &cfg);
+        let text = file.text();
+        assert_eq!(
+            text.matches("start_locked(").count(),
+            2,
+            "闸内实现只允许定义 + start 一处调用"
+        );
+        assert_eq!(
+            text.matches("with_write_guard(").count(),
+            1,
+            "回放启动闸只允许在 start 里抢一次"
+        );
+        assert_eq!(
+            text.matches("recording_replay_key(").count(),
+            1,
+            "锁键必须由 recording_replay_key 单点派生"
+        );
+
+        let start = text.find("pub async fn start(").expect("start 必须存在");
+        let end = text[start..]
+            .find("async fn start_locked(")
+            .expect("start 与闸内实现的边界必须存在")
+            + start;
+        let body = &text[start..end];
+        assert!(
+            body.contains("with_write_guard("),
+            "抢锁必须发生在 start 内"
+        );
+        assert!(
+            body.contains("recording_replay_key(recording_id)"),
+            "锁键必须按录制分片"
+        );
+        assert!(
+            !body.contains("find_running_run_of("),
+            "判据读不得留在闸外的 start 段——抢闸之前的快照不能用作决定（write_guard 约束 ①）"
+        );
     }
 }

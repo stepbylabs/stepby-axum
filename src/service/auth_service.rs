@@ -182,6 +182,11 @@ pub struct CaptchaVo {
 pub struct GetInfoVo {
     /// 用户信息（password 字段已清空为 None）
     pub user: SysUserModel,
+    /// 主部门名称（`sys_dept.dept_name`；无部门 / 部门读取失败 ⇒ None）
+    ///
+    /// 工作台的「所属部门」此前读前端 `userStore.deptName`，而本字段从未下发
+    /// ⇒ 有部门的用户也恒显示"未分配部门"（b174：字段一直存在、链路却断在契约上）。
+    pub dept_name: Option<String>,
     /// 角色 key 列表（超管为 ["admin"]）
     pub roles: Vec<String>,
     /// 权限标识列表（超管为 ["*:*:*"]）
@@ -1544,6 +1549,9 @@ impl AuthService {
         operator_tid: i64,
     ) -> Result<GetInfoVo, ServiceError> {
         let vo = self.user_service.get_user_by_id(user_id).await?;
+        // 部门名与 user 来自同一次 get_user_by_id（`UserVo.dept` 已按 dept_id 查回），
+        // 不在这里另查一次——同一份事实读两遍就是两个失败面（b150）。
+        let dept_name = vo.dept.as_ref().map(|d| d.dept_name.clone());
         let mut user = vo.user;
         // 清空密码，避免泄露密文（双重保险，entity 已 #[serde(skip_serializing)]）
         user.password = None;
@@ -1671,6 +1679,7 @@ impl AuthService {
 
         Ok(GetInfoVo {
             user,
+            dept_name,
             roles,
             permissions,
             pwd_chrtype,

@@ -61,6 +61,14 @@ async fn test_login_then_getinfo_smoke() {
         "admin 用户的 permissions 应包含 '*:*:*'，实际: {:?}",
         v2
     );
+    // b174：主部门名必须随 getInfo 一次下发（工作台「所属部门」的唯一数据来源）。
+    // 种子 admin 的 dept_id=103（m20250711_000001_init 的 sys_dept 种子 = 研发部门）。
+    assert_eq!(
+        v2["deptName"].as_str(),
+        Some("研发部门"),
+        "getInfo 应下发主部门名，实际: {:?}",
+        v2
+    );
 
     // 3. 无 token 访问受保护接口 → 401
     let resp3 = app

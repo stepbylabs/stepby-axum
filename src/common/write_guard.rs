@@ -42,6 +42,13 @@ pub fn dept_tree_key(tenant_id: i64) -> String {
     format!("{LOCK_PREFIX}dept:tree:{tenant_id}")
 }
 
+/// 录制回放启动闸：按**录制**分片（`recording_id` 是全局主键，平台代管与租户自管
+/// 天然落同一条键）。互斥的是「查 running → 建任务 → 落运行行」这个决定，不是执行段——
+/// 运行行落库即释放，后续请求由 `find_running_run_of` 的 409 接管（b174 / N-172-A）。
+pub fn recording_replay_key(recording_id: i64) -> String {
+    format!("{LOCK_PREFIX}recording:replay:{recording_id}")
+}
+
 /// 抢闸 → 执行 → 释放。`on_busy` 在闸已被占用时构造错误（调用方决定 409/429 与文案）。
 ///
 /// `fut` 是惰性的：抢闸失败时它**不会**被执行，所以不要在外面先做有副作用的准备动作。

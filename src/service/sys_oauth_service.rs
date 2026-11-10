@@ -283,6 +283,11 @@ pub struct EnabledProviderVo {
     pub provider_id: i64,
     pub provider_code: String,
     pub provider_name: String,
+    /// 提供商类型（github / gitee / wecom / oidc …），登录页据此选图标。
+    ///
+    /// b174 之前本字段未下发，而前端一直在读 `p.providerType` ⇒ 恒 undefined、所有第三方
+    /// 登录按钮都退化成同一个默认图标（`provider_code` 是管理员自定的，不能反推类型）。
+    pub provider_type: String,
     /// 跳转授权 URL（由 begin_oauth 生成）
     pub authorize_url: String,
     pub redirect_uri: String,
@@ -719,6 +724,9 @@ impl SysOauthService {
             provider_id: provider.provider_id,
             provider_code: provider.provider_code,
             provider_name: provider.provider_name,
+            // 与公开列表同一契约：发起登录的响应也带类型，前端无需两套形状
+            // （`begin_oauth` 与 `list_enabled_providers` 产出同一个 Vo）。
+            provider_type: provider.provider_type,
             authorize_url,
             redirect_uri,
         })
@@ -984,6 +992,7 @@ impl SysOauthService {
                 provider_id: p.provider_id,
                 provider_code: p.provider_code.clone(),
                 provider_name: p.provider_name.clone(),
+                provider_type: p.provider_type.clone(),
                 authorize_url: String::new(), // 实际 URL 由 begin_oauth 生成（带 state）
                 redirect_uri: p.redirect_uri.clone(),
             })

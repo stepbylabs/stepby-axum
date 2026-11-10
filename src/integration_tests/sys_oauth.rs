@@ -150,11 +150,16 @@ async fn test_oauth_provider_crud_chain() {
     ctx.assert_ok(&v);
     let v = ctx.get_json("/oauth2/providers").await;
     let providers = v["data"].as_array().expect("data 应为数组");
-    assert!(
-        providers
-            .iter()
-            .any(|p| p["providerCode"] == "it_oa_github"),
-        "启用后公开列表应包含新提供商，实际: {v}"
+    let hit = providers
+        .iter()
+        .find(|p| p["providerCode"] == "it_oa_github")
+        .unwrap_or_else(|| panic!("启用后公开列表应包含新提供商，实际: {v}"));
+    // b174：providerType 必须随公开列表下发——登录页据此选图标，而 providerCode 是
+    // 管理员自定的串（本用例特意写成 it_oa_github 而不是 github），不能反推类型。
+    assert_eq!(
+        hit["providerType"].as_str(),
+        Some("github"),
+        "公开列表必须下发 providerType，实际: {v}"
     );
 
     // 7. 删除提供商

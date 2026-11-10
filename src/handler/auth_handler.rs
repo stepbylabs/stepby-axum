@@ -62,6 +62,11 @@ pub struct GetInfoResult {
     pub code: i32,
     pub msg: String,
     pub user: serde_json::Value,
+    /// 主部门名称（工作台「所属部门」的唯一数据来源；无部门 ⇒ null）
+    ///
+    /// 必须在这里**显式透传**：Service 层的 `GetInfoVo` 与本结构是两份字段清单，
+    /// 只给 Vo 加字段而漏掉这一处，响应体里就没有它（b174 实证：集成测试当场判红）。
+    pub dept_name: Option<String>,
     pub roles: Vec<String>,
     pub permissions: Vec<String>,
     /// 密码加密类型
@@ -409,6 +414,7 @@ pub async fn get_info(
         code: 200,
         msg: crate::tr!("msg.success.default"),
         user: user_value,
+        dept_name: vo.dept_name,
         roles: vo.roles,
         permissions: vo.permissions,
         pwd_chrtype: vo.pwd_chrtype,

@@ -420,8 +420,13 @@ impl OpRecordingRepository {
         Run::find_by_id(run_id).one(self.base.db()).await
     }
 
-    /// 该录制当前 `running` 的回放（b172 并发守卫的取数；同一时刻至多一条——
-    /// 孤儿 running 已由 b140 的启动收敛兜底，所以这个判据可信）。
+    /// 该录制当前 `running` 的回放（b172 并发守卫的取数）。
+    ///
+    /// 「同一时刻至多一条」由**启动闸**（`write_guard::recording_replay_key`，b174）保证：
+    /// 「查 running → 建任务 → 落运行行」是一个原子决定。进程崩溃/超时留下的孤儿 `running`
+    /// **没有**任何启动扫描收敛（b174 实测：本表不在任何 initialize 兜底里），由
+    /// `op_recording_replay::start` 在下次启动时按 `STALE_RUN_AFTER_SECS` 回收并落 `failed`——
+    /// 因此调用方拿到 Some 时必须区分「真在跑」与「陈旧孤儿」，不能一律 409。
     pub async fn find_running_run_of(
         &self,
         recording_id: i64,

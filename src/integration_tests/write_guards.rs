@@ -311,3 +311,316 @@ async fn test_msg_retry_claim_rejects_the_same_snapshot_twice() {
     .await;
     assert_eq!(null_after, 1, "NULL 认领后必须落成 1（不是 NULL+1 丢值）");
 }
+
+/// D：回放启动闸被占用时，启动请求必须 429 且**零任务/零运行行**；释放后照常启动。
+///
+/// 缺陷形状（b172 / N-172-A）：「查 running → 建任务 → 落运行行」三步无互斥，
+/// 双击同刻穿透 ⇒ 目标 API 收到两轮同样的写操作、两条运行记录交错推进。
+/// `server.port` 钳到无监听端口：对照组真启动后执行段立刻连接拒绝并落终态，
+/// 不触碰任何真实服务（启动段的成功与执行段的结局是两件事）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_replay_start_rejected_while_guard_held() {
+    let ctx = TestContext::new_with(&[], |s| s.server.port = 1).await;
+    let v = ctx
+        .post_json(
+            "/tool/recording",
+            serde_json::json!({ "name": "it_b174_guard" }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    let rid = v["data"]["recordingId"].as_i64().expect("recordingId");
+    let v = ctx
+        .post_json(
+            &format!("/tool/recording/{rid}/steps"),
+            serde_json::json!({ "method": "GET", "path": "/system/notice/list" }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+
+    let key = crate::common::write_guard::recording_replay_key(rid);
+    let tasks_before: i64 = query_scalar(
+        &ctx,
+        "SELECT COUNT(*) AS v FROM sys_task WHERE task_type = 'replay'",
+    )
+    .await;
+    let runs_before: i64 = query_scalar(
+        &ctx,
+        &format!("SELECT COUNT(*) AS v FROM sys_op_recording_run WHERE recording_id = {rid}"),
+    )
+    .await;
+
+    // 抢住闸（等价于「另一个并发请求正在做 running 判断 + 落库」）
+    assert!(
+        ctx.state
+            .store
+            .set_nx_ex(&key, "1", 30)
+            .await
+            .expect("占用闸失败"),
+        "首次占用必须成功"
+    );
+    let (status, body) = ctx
+        .send_raw(raw_req(
+            &ctx,
+            Method::POST,
+            &format!("/tool/recording/{rid}/replay"),
+            Some(serde_json::json!({})),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "闸被占用时必须 429，实际 body={body}"
+    );
+    assert_eq!(
+        body["code"].as_i64(),
+        Some(429),
+        "业务码必须同步为 429: {body}"
+    );
+    let tasks_blocked: i64 = query_scalar(
+        &ctx,
+        "SELECT COUNT(*) AS v FROM sys_task WHERE task_type = 'replay'",
+    )
+    .await;
+    let runs_blocked: i64 = query_scalar(
+        &ctx,
+        &format!("SELECT COUNT(*) AS v FROM sys_op_recording_run WHERE recording_id = {rid}"),
+    )
+    .await;
+    assert_eq!(tasks_blocked, tasks_before, "被拒的请求不得建任务行");
+    assert_eq!(runs_blocked, runs_before, "被拒的请求不得落运行行");
+
+    // 对照组：释放闸之后，同一请求必须照常启动（否则「永远拒绝」也能过上面断言）
+    ctx.state
+        .store
+        .del(std::slice::from_ref(&key))
+        .await
+        .expect("释放闸失败");
+    let v = ctx
+        .post_json(
+            &format!("/tool/recording/{rid}/replay"),
+            serde_json::json!({}),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    let run_id = v["data"]["runId"].as_i64().expect("runId");
+    assert!(run_id > 0, "启动成功必须返回真实运行号");
+    let runs_after: i64 = query_scalar(
+        &ctx,
+        &format!("SELECT COUNT(*) AS v FROM sys_op_recording_run WHERE recording_id = {rid}"),
+    )
+    .await;
+    let tasks_after: i64 = query_scalar(
+        &ctx,
+        "SELECT COUNT(*) AS v FROM sys_task WHERE task_type = 'replay'",
+    )
+    .await;
+    assert_eq!(runs_after, runs_before + 1, "释放后必须真正落一条运行行");
+    assert_eq!(tasks_after, tasks_before + 1, "释放后必须真正建一条任务行");
+
+    // 等执行段落终态（端口拒连 ⇒ 很快落 failed），避免测试结束后还有后台写
+    let mut settled = false;
+    for _ in 0..100 {
+        let st: String = query_scalar(
+            &ctx,
+            &format!("SELECT status AS v FROM sys_op_recording_run WHERE run_id = {run_id}"),
+        )
+        .await;
+        if st != "running" {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(settled, "执行段必须在端口拒连后落终态（不得永久 running）");
+}
+
+/// D2：闸内判据的 409 语义在收闸后保持不变——已有 running 运行时点名拒绝且零新行。
+///
+/// 直接落一条 running 夹具（确定性，不依赖执行段时序）：这是 b172 守卫的既有语义，
+/// b174 把它搬进闸内后必须逐字保持（F158 ⑲ 的 e2e 判据同此形状）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_replay_start_conflicts_while_a_run_is_running() {
+    let ctx = TestContext::new_with(&[], |s| s.server.port = 1).await;
+    let v = ctx
+        .post_json(
+            "/tool/recording",
+            serde_json::json!({ "name": "it_b174_conflict" }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    let rid = v["data"]["recordingId"].as_i64().expect("recordingId");
+    let v = ctx
+        .post_json(
+            &format!("/tool/recording/{rid}/steps"),
+            serde_json::json!({ "method": "GET", "path": "/system/notice/list" }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+
+    // 夹具必须是**活着的** running：生产码 insert_run 恒写 started_at，而缺 started_at 的行
+    // 不可能有执行者 —— b174 起那种形状按陈旧孤儿回收（两条判据各自守在对面：
+    // `test_replay_start_reclaims_stale_running_run` 用超线时刻，本用例用当下的时刻）。
+    let now_s = crate::common::datetime::now_naive()
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    ctx.state
+        .db
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            format!(
+                "INSERT INTO sys_op_recording_run (recording_id, tenant_id, status, total, started_at) \
+                 VALUES ({rid}, 0, 'running', 1, '{now_s}')"
+            ),
+        ))
+        .await
+        .expect("插入 running 夹具失败");
+    let running_id: i64 = query_scalar(
+        &ctx,
+        &format!("SELECT MAX(run_id) AS v FROM sys_op_recording_run WHERE recording_id = {rid}"),
+    )
+    .await;
+    let tasks_before: i64 = query_scalar(
+        &ctx,
+        "SELECT COUNT(*) AS v FROM sys_task WHERE task_type = 'replay'",
+    )
+    .await;
+
+    let (status, body) = ctx
+        .send_raw(raw_req(
+            &ctx,
+            Method::POST,
+            &format!("/tool/recording/{rid}/replay"),
+            Some(serde_json::json!({})),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "已有 running 运行时必须 409，实际 body={body}"
+    );
+    assert_eq!(body["code"].as_i64(), Some(409));
+    let msg = body["msg"].as_str().expect("msg");
+    assert!(
+        msg.contains(&format!("#{running_id}")),
+        "409 必须点名运行号（双语任一形态），实际 msg={msg}"
+    );
+    let tasks_after: i64 = query_scalar(
+        &ctx,
+        "SELECT COUNT(*) AS v FROM sys_task WHERE task_type = 'replay'",
+    )
+    .await;
+    let runs_after: i64 = query_scalar(
+        &ctx,
+        &format!("SELECT COUNT(*) AS v FROM sys_op_recording_run WHERE recording_id = {rid}"),
+    )
+    .await;
+    assert_eq!(tasks_after, tasks_before, "409 不得建任务行");
+    assert_eq!(runs_after, 1, "409 不得落新运行行");
+}
+
+/// D3：陈旧 `running` 孤儿必须被**回收**而不是永久 409（b174 追加）。
+///
+/// 缺陷形状：进程崩溃 / panic / 后台取消都会留下 `status='running'` 的运行行，而这张表
+/// **没有任何启动收敛扫描**（`STALE_RUN_AFTER_SECS` 的注释里写着实测结论）。若启动路径
+/// 对 Some 一律 409，该录制此后**永久不可回放**，任务页也永久停在"进行中"——
+/// 使用者没有任何取消入口，只能改库。回收必须同时满足三条：旧行落 `failed` 且带完成时刻、
+/// **保留**崩溃前已落库的计数与逐步骤明细（证据不是回收动作的牺牲品）、本次启动照常成功。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_replay_start_reclaims_stale_running_run() {
+    let ctx = TestContext::new_with(&[], |s| s.server.port = 1).await;
+    let v = ctx
+        .post_json(
+            "/tool/recording",
+            serde_json::json!({ "name": "it_b174_stale" }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    let rid = v["data"]["recordingId"].as_i64().expect("recordingId");
+    let v = ctx
+        .post_json(
+            &format!("/tool/recording/{rid}/steps"),
+            serde_json::json!({ "method": "GET", "path": "/system/notice/list" }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+
+    let old = crate::common::datetime::now_naive()
+        - chrono::Duration::seconds(
+            crate::service::op_recording_replay::STALE_RUN_AFTER_SECS as i64 + 60,
+        );
+    let old_s = old.format("%Y-%m-%d %H:%M:%S").to_string();
+    ctx.state
+        .db
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            format!(
+                "INSERT INTO sys_op_recording_run \
+                 (recording_id, tenant_id, status, total, succeeded, detail_json, started_at) \
+                 VALUES ({rid}, 0, 'running', 5, 2, '[{{\"seq\":1,\"ok\":true}}]', '{old_s}')"
+            ),
+        ))
+        .await
+        .expect("插入陈旧 running 夹具失败");
+    let stale_id: i64 = query_scalar(
+        &ctx,
+        &format!("SELECT MAX(run_id) AS v FROM sys_op_recording_run WHERE recording_id = {rid}"),
+    )
+    .await;
+
+    // 陈旧孤儿不得挡住启动：必须成功，且新运行行与旧行不同。
+    let v = ctx
+        .post_json(
+            &format!("/tool/recording/{rid}/replay"),
+            serde_json::json!({}),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    let new_run = v["data"]["runId"].as_i64().expect("runId");
+    assert_ne!(new_run, stale_id, "新运行必须是新行，不能复用孤儿行");
+
+    let old_status: String = query_scalar(
+        &ctx,
+        &format!("SELECT status AS v FROM sys_op_recording_run WHERE run_id = {stale_id}"),
+    )
+    .await;
+    assert_eq!(old_status, "failed", "陈旧行必须被收口为 failed");
+    let old_finished: i64 = query_scalar(
+        &ctx,
+        &format!(
+            "SELECT (finished_at IS NOT NULL) AS v FROM sys_op_recording_run WHERE run_id = {stale_id}"
+        ),
+    )
+    .await;
+    assert_eq!(old_finished, 1, "回收必须补完成时刻");
+    let old_succeeded: i64 = query_scalar(
+        &ctx,
+        &format!("SELECT succeeded AS v FROM sys_op_recording_run WHERE run_id = {stale_id}"),
+    )
+    .await;
+    assert_eq!(old_succeeded, 2, "回收不得重置崩溃前已落库的计数");
+    let old_detail: String = query_scalar(
+        &ctx,
+        &format!("SELECT detail_json AS v FROM sys_op_recording_run WHERE run_id = {stale_id}"),
+    )
+    .await;
+    assert!(
+        old_detail.contains("seq"),
+        "回收不得用 [] 覆盖崩溃前的逐步骤明细，实际={old_detail}"
+    );
+
+    // 等新运行落终态（端口拒连 ⇒ 很快 failed），避免测试结束后还有后台写。
+    let mut settled = false;
+    for _ in 0..100 {
+        let st: String = query_scalar(
+            &ctx,
+            &format!("SELECT status AS v FROM sys_op_recording_run WHERE run_id = {new_run}"),
+        )
+        .await;
+        if st != "running" {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(settled, "新运行必须在端口拒连后落终态");
+}

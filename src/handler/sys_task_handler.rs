@@ -135,7 +135,10 @@ pub async fn replay_ref(
 ) -> Result<AjaxResult<crate::service::op_recording_replay::ReplayRefVo>, AppError> {
     let vo = state
         .op_recording_replay_service
-        .replay_ref_by_task(task_id, crate::common::tenant::tenant_scope(operator.tenant_id()))
+        .replay_ref_by_task(
+            task_id,
+            crate::common::tenant::tenant_scope(operator.tenant_id()),
+        )
         .await?;
     Ok(AjaxResult::success(vo))
 }
