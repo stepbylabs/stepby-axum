@@ -324,6 +324,9 @@ pub struct CreateTableResultVo {
 /// b139：`BTreeMap` 而非 `HashMap`——ZIP 条目顺序由此确定，同样的表生成两次得到
 /// **逐字节相同**的压缩包（可做校验和/缓存/跨环境比对）。`HashMap` 的迭代顺序随机，
 /// 于是 `genCode` 每点一次产出的 ZIP 字节都不同，而内容其实完全一致。
+/// 定序只是可复现的一半：zip 8.6 的 `SimpleFileOptions::default()` 把**当前墙钟**
+/// 写进条目时间戳，跨秒两次生成字节仍不同（b175 实测该用例因此偶发红）——两个打包
+/// 站点都显式 `.last_modified_time(zip::DateTime::DEFAULT)`，缺一即不成立。
 pub type PreviewCodeVo = BTreeMap<String, String>;
 
 /// 单张表导入的准备数据（校验 + 只读元数据已就绪，待事务内写入）
@@ -1462,8 +1465,11 @@ impl GenTableService {
         let mut buf = Vec::new();
         {
             let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            // 钉住条目时间戳：`SimpleFileOptions::default()` 取当前墙钟，跨秒两次生成字节不同，
+            // 与"同输入可复现（校验和/缓存/跨环境比对）"的契约冲突。
             let options = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated);
+                .compression_method(zip::CompressionMethod::Deflated)
+                .last_modified_time(zip::DateTime::DEFAULT);
 
             for (path, content) in &files {
                 let entry = if prefix.is_empty() {
@@ -1513,8 +1519,10 @@ impl GenTableService {
         let mut buf = Vec::new();
         {
             let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            // 与单表生成同口径：时间戳钉死，整包字节可复现。
             let options = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated);
+                .compression_method(zip::CompressionMethod::Deflated)
+                .last_modified_time(zip::DateTime::DEFAULT);
 
             for table_name in table_names {
                 let table = table_by_name.get(table_name.as_str()).ok_or_else(|| {

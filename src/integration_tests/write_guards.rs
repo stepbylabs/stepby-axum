@@ -19,6 +19,7 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use std::net::SocketAddr;
 
 use super::TestContext;
+use crate::jwt::JwtUtils;
 
 /// 构造带鉴权头 + ConnectInfo 的原始请求（用于断言非 200 状态码与响应体）。
 fn raw_req(
@@ -27,10 +28,21 @@ fn raw_req(
     uri: &str,
     body: Option<serde_json::Value>,
 ) -> Request<Body> {
+    raw_req_with_token(ctx, &ctx.token, method, uri, body)
+}
+
+/// 同 [`raw_req`]，但用指定 Bearer 令牌（租户操作者断言的入口）。
+fn raw_req_with_token(
+    ctx: &TestContext,
+    token: &str,
+    method: Method,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> Request<Body> {
     let builder = Request::builder()
         .method(method)
         .uri(uri)
-        .header("authorization", format!("Bearer {}", ctx.token));
+        .header("authorization", format!("Bearer {token}"));
     let mut req = match body {
         Some(b) => builder
             .header("content-type", "application/json")
@@ -41,6 +53,13 @@ fn raw_req(
     req.extensions_mut()
         .insert(ConnectInfo(SocketAddr::from((ctx.peer_ip, 4321))));
     req
+}
+
+/// 租户操作者合成令牌（与 `monitor_alert.rs` 同构：超管主体短路 RBAC，租户归属由 tid 携带）。
+fn token_with_tid(ctx: &TestContext, tid: i64) -> String {
+    let (token, _claims) = JwtUtils::generate_token("1", "admin", &ctx.state.config.jwt, 0, tid)
+        .expect("签发合成租户令牌失败");
+    token
 }
 
 /// 单值查询（sqlite 夹具库）。调用方 SQL 必须给结果列起别名 `v`。
@@ -623,4 +642,185 @@ async fn test_replay_start_reclaims_stale_running_run() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(settled, "新运行必须在端口拒连后落终态");
+}
+
+/// D4：并发判据是**录制维度**的全局不变量——跨操作者租户同样生效（b175 / N-172-A）。
+///
+/// 缺陷形状：`find_running_run_of` 曾按**操作者租户**过滤，而运行行的 `tenant_id` 记的是
+/// **发起者**租户。平台管理员（tid=0）为租户 5 的录制启动回放后，租户管理员看不到那条
+/// running ⇒ 同一录制被并发执行两轮、目标 API 收到两轮同样的写。这里直插一条 tid=0 的
+/// running（等价于平台刚启动），再用租户 5 的令牌请求启动：必须 409 且点名运行号，
+/// 且零新任务行、零新运行行。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_replay_start_conflict_is_global_across_operator_tenants() {
+    let ctx = TestContext::new_with(&[], |s| s.server.port = 1).await;
+    let tenant_token = token_with_tid(&ctx, 5);
+    let (status, v) = ctx
+        .send_raw(raw_req_with_token(
+            &ctx,
+            &tenant_token,
+            Method::POST,
+            "/tool/recording",
+            Some(serde_json::json!({ "name": "it_b175_global" })),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "租户令牌建录制必须成功：{v}");
+    let rid = v["data"]["recordingId"].as_i64().expect("recordingId");
+    let (status, v) = ctx
+        .send_raw(raw_req_with_token(
+            &ctx,
+            &tenant_token,
+            Method::POST,
+            &format!("/tool/recording/{rid}/steps"),
+            Some(serde_json::json!({ "method": "GET", "path": "/system/notice/list" })),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "租户令牌追加步骤必须成功：{v}");
+    let rec_tenant: i64 = query_scalar(
+        &ctx,
+        &format!("SELECT tenant_id AS v FROM sys_op_recording WHERE recording_id = {rid}"),
+    )
+    .await;
+    assert_eq!(rec_tenant, 5, "夹具前提：录制必须归属租户 5");
+
+    // 平台替该租户启动：运行行的 tenant_id=0、时刻是**当下**（活行，不是陈旧孤儿）
+    let now_s = crate::common::datetime::now_naive()
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    ctx.state
+        .db
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            format!(
+                "INSERT INTO sys_op_recording_run (recording_id, tenant_id, status, total, started_at) \
+                 VALUES ({rid}, 0, 'running', 1, '{now_s}')"
+            ),
+        ))
+        .await
+        .expect("插入平台发起的 running 夹具失败");
+    let running_id: i64 = query_scalar(
+        &ctx,
+        &format!("SELECT MAX(run_id) AS v FROM sys_op_recording_run WHERE recording_id = {rid}"),
+    )
+    .await;
+    let tasks_before: i64 = query_scalar(
+        &ctx,
+        "SELECT COUNT(*) AS v FROM sys_task WHERE task_type = 'replay'",
+    )
+    .await;
+
+    let (status, body) = ctx
+        .send_raw(raw_req_with_token(
+            &ctx,
+            &tenant_token,
+            Method::POST,
+            &format!("/tool/recording/{rid}/replay"),
+            Some(serde_json::json!({})),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "平台发起的 running 必须挡住租户侧的重复启动，实际 body={body}"
+    );
+    assert_eq!(body["code"].as_i64(), Some(409));
+    let msg = body["msg"].as_str().expect("msg");
+    assert!(
+        msg.contains(&format!("#{running_id}")),
+        "409 必须点名正在运行的运行号，实际 msg={msg}"
+    );
+    let tasks_after: i64 = query_scalar(
+        &ctx,
+        "SELECT COUNT(*) AS v FROM sys_task WHERE task_type = 'replay'",
+    )
+    .await;
+    let runs_after: i64 = query_scalar(
+        &ctx,
+        &format!("SELECT COUNT(*) AS v FROM sys_op_recording_run WHERE recording_id = {rid}"),
+    )
+    .await;
+    assert_eq!(tasks_after, tasks_before, "被拒的启动不得建任务行");
+    assert_eq!(runs_after, 1, "被拒的启动不得落新运行行");
+}
+
+/// D5：「每录制至多一条 running」由**迁移产出的真实 schema**兜底（b175）。
+///
+/// 集成库由 `Migrator::up` 建表，所以这条用例同时证明三件事：索引真的建了、第二条
+/// running 真的插不进去（不是只靠服务层判据）、首条收口之后重跑通道仍然通。
+/// 服务层的 409 映射以「错误能被 `is_unique_violation` 认出」为前提，这里一并断掉——
+/// 否则约束撞出来的会是 500。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_active_run_unique_index_exists_and_bounds_running() {
+    let ctx = TestContext::new_with(&[], |s| s.server.port = 1).await;
+    let v = ctx
+        .post_json(
+            "/tool/recording",
+            serde_json::json!({ "name": "it_b175_unique" }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    let rid = v["data"]["recordingId"].as_i64().expect("recordingId");
+
+    let indexes = ctx
+        .state
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA index_list('sys_op_recording_run')".to_string(),
+        ))
+        .await
+        .expect("读取索引清单失败");
+    let names: Vec<String> = indexes
+        .iter()
+        .map(|r| r.try_get::<String>("", "name").expect("索引名"))
+        .collect();
+    assert!(
+        names.iter().any(|n| n == "uk_op_recording_run_active"),
+        "迁移必须落下 uk_op_recording_run_active（否则并发兜底只剩服务层判据），实际={names:?}"
+    );
+
+    let now_s = crate::common::datetime::now_naive()
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let insert_running = |tag: &'static str| {
+        let sql = format!(
+            "INSERT INTO sys_op_recording_run (recording_id, tenant_id, status, total, started_at) \
+             VALUES ({rid}, 0, 'running', 1, '{now_s}')"
+        );
+        let db = ctx.state.db.clone();
+        async move {
+            (
+                tag,
+                db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite, sql))
+                    .await,
+            )
+        }
+    };
+    let (_, first) = insert_running("first").await;
+    first.expect("首条 running 必须能插入");
+    let first_run: i64 = query_scalar(
+        &ctx,
+        &format!("SELECT MAX(run_id) AS v FROM sys_op_recording_run WHERE recording_id = {rid}"),
+    )
+    .await;
+    let (_, second) = insert_running("second").await;
+    let err = second.expect_err("同录制第二条 running 必须被唯一索引拒绝");
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("unique"),
+        "约束冲突的报错文本必须可被 is_unique_violation 认出，实际={err}"
+    );
+
+    ctx.state
+        .db
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            format!(
+                "UPDATE sys_op_recording_run SET status='failed', finished_at='{now_s}' \
+                 WHERE run_id = {first_run}"
+            ),
+        ))
+        .await
+        .expect("收口首条失败");
+    let (_, retry) = insert_running("retry").await;
+    retry.expect("首条收口后同一录制必须能再次启动");
 }

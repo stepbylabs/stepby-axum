@@ -109,6 +109,30 @@ fn running_run_is_stale(
         None => true,
     }
 }
+
+/// 409：「该录制已有回放正在运行」并点名运行号。
+/// 闸内判据与数据库唯一约束兜底（b175）共用同一文案——两条路径的结局必须可区分于 500。
+fn conflict_already_running(run_id: i64) -> ServiceError {
+    ServiceError::conflict(pick(
+        &format!(
+            "该录制已有回放正在运行（运行 #{}），请等它结束或查看其结论后再试",
+            run_id
+        ),
+        &format!(
+            "A replay is already running for this recording (run #{}); wait for it to finish or check its result first",
+            run_id
+        ),
+    ))
+}
+
+/// 409：启动竞态的兜底文案——读到的那条运行行刚结束，或另一个实例刚插入成功。
+/// 刻意不点名运行号：此刻没有可指认的 `running` 行，编一个号会把人支使去查错对象。
+fn conflict_start_race() -> ServiceError {
+    ServiceError::conflict(pick(
+        "该录制刚被另一个启动占用，请稍后重试",
+        "Another replay start for this recording just won the race; retry shortly",
+    ))
+}
 /// 逐步骤结局：单步在回放里的最终定性。
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -310,7 +334,6 @@ impl OpRecordingReplayService {
                 &state,
                 recording_id,
                 tenant_id,
-                tenant_scope,
                 operator,
                 operator_id,
                 &detail.recording.name,
@@ -383,70 +406,20 @@ impl OpRecordingReplayService {
         state: &AppState,
         recording_id: i64,
         tenant_id: i64,
-        tenant_scope: Option<i64>,
         operator: &str,
         operator_id: Option<i64>,
         recording_name: &str,
         total: i32,
     ) -> Result<(SysTaskModel, RunModel), ServiceError> {
         // 闸内重读：抢闸之前不做任何判据读（write_guard 约束 ①），这份快照才是决定用的。
+        // 判据是**录制维度**的全局不变量，不得按操作者租户过滤（b175：平台发起的运行行
+        // 必须同样挡住租户侧的重复启动）。
         let now = crate::common::datetime::now_naive();
-        if let Some(running) = self
-            .repo
-            .find_running_run_of(recording_id, tenant_scope)
-            .await?
-        {
+        if let Some(running) = self.repo.find_running_run_of(recording_id).await? {
             if !running_run_is_stale(running.started_at, now) {
-                return Err(ServiceError::conflict(pick(
-                    &format!(
-                        "该录制已有回放正在运行（运行 #{}），请等它结束或查看其结论后再试",
-                        running.run_id
-                    ),
-                    &format!(
-                        "A replay is already running for this recording (run #{}); wait for it to finish or check its result first",
-                        running.run_id
-                    ),
-                )));
+                return Err(conflict_already_running(running.run_id));
             }
-            // 孤儿回收：只改状态与完成时刻，**保留**已落库的成功/失败计数与逐步骤明细——
-            // 那些是崩溃前真跑过的证据，回收动作没有资格把它们换成 "[]"。释放闸后由下一次
-            // 启动接管，所以这里直接继续往下建新运行行。
-            tracing::warn!(
-                run_id = running.run_id,
-                recording_id,
-                started_at = ?running.started_at,
-                "回收陈旧 running 运行（进程崩溃/超时未收口留下的孤儿），释放该录制的回放通道"
-            );
-            self.repo
-                .update_run(RunActiveModel {
-                    run_id: Set(running.run_id),
-                    status: Set("failed".to_string()),
-                    finished_at: Set(Some(now)),
-                    ..Default::default()
-                })
-                .await?;
-            if let Some(stale_task_id) = running.task_id {
-                // 任务行是展示面：收口失败只留痕，不阻断本次启动（运行行已释放，
-                // 「两条 running」这条不变量已经成立）。标签取**函数名**而不是
-                // `fail_stale_task`——`settle_write_labels_match_real_calls` 逐支反查
-                // 「标签(` 的调用形状，自定义标签会让名单与实参脱钩。
-                trace_task_write(
-                    "fail_task",
-                    running.run_id,
-                    state
-                        .task_service
-                        .fail_task(
-                            stale_task_id,
-                            pick(
-                                "回放已被系统回收：运行超过预算仍未收口（进程崩溃或超时）",
-                                "Replay reclaimed by the system: the run exceeded its budget without settling (crash or timeout)",
-                            )
-                            .to_string(),
-                            state,
-                        )
-                        .await,
-                );
-            }
+            self.reclaim_stale_run(state, &running, now).await?;
         }
 
         // ① 任务进度行（前端浮层据此显示）
@@ -467,26 +440,147 @@ impl OpRecordingReplayService {
             .await?;
 
         // ② 运行记录（先把 running 落库，再 spawn，避免"跑完了却没有上行"）
-        let run = self
-            .repo
-            .insert_run(RunActiveModel {
-                tenant_id: Set(tenant_id),
-                recording_id: Set(recording_id),
-                task_id: Set(Some(task.task_id)),
-                status: Set("running".to_string()),
-                total: Set(total),
-                succeeded: Set(0),
-                failed: Set(0),
-                skipped: Set(0),
-                detail_json: Set(Some("[]".to_string())),
-                operator: Set(Some(operator.to_string())),
-                started_at: Set(Some(now)),
-                finished_at: Set(None),
+        //
+        // 数据库唯一约束 `uk_op_recording_run_active`（b175 迁移）是第二道保险：闸失效、
+        // 旧版本实例或跨副本并发落库时，第二次 INSERT 会撞唯一索引。撞了不能返回 500——
+        // 那会把一次正常的并发冲突读成服务故障；按同一 409 语义收口，并尽量点名正在跑的
+        // 运行号。约束挡住的那条若已是陈旧孤儿，回收后重试一次（与闸内判据同一处置）。
+        let mut retried = false;
+        let run = loop {
+            let inserted = self
+                .repo
+                .insert_run(RunActiveModel {
+                    tenant_id: Set(tenant_id),
+                    recording_id: Set(recording_id),
+                    task_id: Set(Some(task.task_id)),
+                    status: Set("running".to_string()),
+                    total: Set(total),
+                    succeeded: Set(0),
+                    failed: Set(0),
+                    skipped: Set(0),
+                    detail_json: Set(Some("[]".to_string())),
+                    operator: Set(Some(operator.to_string())),
+                    started_at: Set(Some(now)),
+                    finished_at: Set(None),
+                    ..Default::default()
+                })
+                .await;
+            match inserted {
+                Ok(run) => break run,
+                Err(e) if crate::repository::op_recording::is_unique_violation(&e) => {
+                    match self.repo.find_running_run_of(recording_id).await? {
+                        Some(running) if !running_run_is_stale(running.started_at, now) => {
+                            let conflict = conflict_already_running(running.run_id);
+                            self.compensate_unstarted_task(
+                                state,
+                                task.task_id,
+                                conflict.message.clone(),
+                            )
+                            .await;
+                            return Err(conflict);
+                        }
+                        Some(running) => {
+                            if let Err(e) = self.reclaim_stale_run(state, &running, now).await {
+                                let conflict = conflict_start_race();
+                                self.compensate_unstarted_task(
+                                    state,
+                                    task.task_id,
+                                    conflict.message.clone(),
+                                )
+                                .await;
+                                return Err(e);
+                            }
+                        }
+                        None => {}
+                    }
+                    if retried {
+                        // 回收/重读之后仍然撞约束：只可能是另一个实例刚插入成功。
+                        let conflict = conflict_start_race();
+                        self.compensate_unstarted_task(
+                            state,
+                            task.task_id,
+                            conflict.message.clone(),
+                        )
+                        .await;
+                        return Err(conflict);
+                    }
+                    retried = true;
+                }
+                Err(e) => {
+                    // 非唯一冲突：任务行不能孤儿化在"进行中"，否则任务页永远停着一条假进度。
+                    self.compensate_unstarted_task(
+                        state,
+                        task.task_id,
+                        pick(
+                            "回放未能启动（运行记录落库失败）",
+                            "Replay could not start: the run record failed to persist",
+                        )
+                        .to_string(),
+                    )
+                    .await;
+                    return Err(e.into());
+                }
+            }
+        };
+
+        Ok((task, run))
+    }
+
+    /// 回收陈旧 `running` 运行（进程崩溃/超时留下的孤儿）：落 `failed` + 完成时刻，
+    /// **保留**已落库的计数与逐步骤明细——那是崩溃前真跑过的证据，回收动作没有资格
+    /// 把它们换成 `[]`。任务行是展示面：收口失败只留痕，不阻断本次启动（运行行已释放，
+    /// 「至多一条 running」的不变量已经成立）。
+    async fn reclaim_stale_run(
+        &self,
+        state: &AppState,
+        running: &RunModel,
+        now: NaiveDateTime,
+    ) -> Result<(), ServiceError> {
+        tracing::warn!(
+            run_id = running.run_id,
+            recording_id = running.recording_id,
+            started_at = ?running.started_at,
+            "回收陈旧 running 运行（进程崩溃/超时未收口留下的孤儿），释放该录制的回放通道"
+        );
+        self.repo
+            .update_run(RunActiveModel {
+                run_id: Set(running.run_id),
+                status: Set("failed".to_string()),
+                finished_at: Set(Some(now)),
                 ..Default::default()
             })
             .await?;
+        if let Some(stale_task_id) = running.task_id {
+            // 标签取**函数名**而不是 `fail_stale_task`——`settle_write_labels_match_real_calls`
+            // 逐支反查「标签(` 的调用形状，自定义标签会让名单与实参脱钩。
+            trace_task_write(
+                "fail_task",
+                running.run_id,
+                state
+                    .task_service
+                    .fail_task(
+                        stale_task_id,
+                        pick(
+                            "回放已被系统回收：运行超过预算仍未收口（进程崩溃或超时）",
+                            "Replay reclaimed by the system: the run exceeded its budget without settling (crash or timeout)",
+                        )
+                        .to_string(),
+                        state,
+                    )
+                    .await,
+            );
+        }
+        Ok(())
+    }
 
-        Ok((task, run))
+    /// 启动未成功时回收已建好的任务行：任务页不能留一条永远"进行中"的孤儿。
+    /// 这是收口写，结局必须留痕（`trace_task_write`），补偿失败不得静默。
+    async fn compensate_unstarted_task(&self, state: &AppState, task_id: i64, reason: String) {
+        trace_task_write(
+            "fail_task",
+            task_id,
+            state.task_service.fail_task(task_id, reason, state).await,
+        );
     }
 
     /// 预检：渲染每一步的最终请求（含变量替换）并给出问题清单。
@@ -1670,6 +1764,67 @@ mod tests {
         assert!(
             !body.contains("find_running_run_of("),
             "判据读不得留在闸外的 start 段——抢闸之前的快照不能用作决定（write_guard 约束 ①）"
+        );
+
+        // b175 / N-172-A：判据读与唯一约束的两条腿各自钉住，缺一条都是「只靠咨询式防重」。
+        let locked_start = text
+            .find("async fn start_locked(")
+            .expect("闸内实现必须存在");
+        let locked_end = text[locked_start..]
+            .find("async fn reclaim_stale_run(")
+            .expect("闸内实现与回收实现的边界必须存在")
+            + locked_start;
+        let locked = &text[locked_start..locked_end];
+        assert!(
+            locked.contains("find_running_run_of(recording_id)"),
+            "判据必须按录制 ID 全局读（b175：按操作者租户过滤会让平台发起的运行行失明）"
+        );
+        assert_eq!(
+            locked.matches("find_running_run_of(").count(),
+            2,
+            "闸内必须读一次 running、撞约束后再读一次，两处都走同一全局判据"
+        );
+        assert_eq!(
+            locked.matches("is_unique_violation(").count(),
+            1,
+            "唯一冲突只允许有一个判定点：撞约束必须映射成 409，不得落到 500"
+        );
+        assert!(
+            locked.matches("compensate_unstarted_task(").count() >= 3,
+            "冲突 / 竞态 / 落库失败三条出口都必须补偿已建的任务行（否则任务页永久停在假进度）"
+        );
+    }
+
+    /// 判据读必须是**录制维度**的：`find_running_run_of` 体内不得出现租户谓词（b175）。
+    ///
+    /// 这条锁判的是"读侧与不变量同源"——运行行的 tenant 是发起者租户，把它当过滤条件
+    /// 就等于用操作者身份回答"这条录制有没有在跑"，跨操作者时必然答错。
+    #[test]
+    fn running_run_lookup_is_recording_scoped_not_tenant_scoped() {
+        let cfg = crate::common::prod_scan::Scan {
+            strip_test_code: true,
+            comments: crate::common::prod_scan::Comments::Blank,
+            include_integration_tests: false,
+            exclude: &[],
+            roots: &["src/repository"],
+        };
+        let file = crate::common::prod_scan::prod_file("src/repository/op_recording.rs", &cfg);
+        let text = file.text();
+        let start = text
+            .find("pub async fn find_running_run_of(")
+            .expect("判据读必须存在");
+        let end = text[start..]
+            .find("pub async fn find_run_by_task(")
+            .expect("判据读与下一函数的边界必须存在")
+            + start;
+        let body = &text[start..end];
+        assert!(
+            !body.contains("TenantId"),
+            "判据按录制维度收敛，不得按租户过滤（b175 缺陷形状）"
+        );
+        assert!(
+            body.contains("RunColumn::RecordingId.eq(recording_id)"),
+            "判据必须显式按录制 ID 过滤（否则一次全表 running 会误伤所有录制）"
         );
     }
 }

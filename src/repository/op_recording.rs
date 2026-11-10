@@ -422,23 +422,25 @@ impl OpRecordingRepository {
 
     /// 该录制当前 `running` 的回放（b172 并发守卫的取数）。
     ///
-    /// 「同一时刻至多一条」由**启动闸**（`write_guard::recording_replay_key`，b174）保证：
-    /// 「查 running → 建任务 → 落运行行」是一个原子决定。进程崩溃/超时留下的孤儿 `running`
-    /// **没有**任何启动扫描收敛（b174 实测：本表不在任何 initialize 兜底里），由
-    /// `op_recording_replay::start` 在下次启动时按 `STALE_RUN_AFTER_SECS` 回收并落 `failed`——
-    /// 因此调用方拿到 Some 时必须区分「真在跑」与「陈旧孤儿」，不能一律 409。
-    pub async fn find_running_run_of(
-        &self,
-        recording_id: i64,
-        tenant_scope: Option<i64>,
-    ) -> Result<Option<RunModel>, DbErr> {
-        let mut q = Run::find()
+    /// **不按 `tenant_id` 过滤**：运行行的租户是「发起者租户」，而"同一录制不被重复执行"
+    /// 是**录制维度**的全局不变量。平台管理员（tid=0）为租户录制启动回放后落下的运行行，
+    /// 必须同样挡住该租户管理员的重复启动（b175 实测：按操作者租户过滤时租户侧查不到
+    /// 平台发起的运行 ⇒ 同一录制被并发执行两轮，目标 API 收到两轮同样的写）。
+    /// 录制可见性已由调用方在 `detail()` 校验，本函数只回答"这条录制有没有在跑"。
+    ///
+    /// 三重保证：① `write_guard` 把「查 → 建任务 → 落运行行」收成原子窗口（b174）；
+    /// ② 本判据给出可读的 409 与运行号；③ 数据库唯一约束
+    /// （`uk_op_recording_run_active`，b175 迁移）兜底——判据漏了写也进不去。
+    ///
+    /// 进程崩溃/超时留下的孤儿 `running` **没有**任何启动扫描收敛（b174 实测：本表不在
+    /// 任何 initialize 兜底里），由 `op_recording_replay::start` 按 `STALE_RUN_AFTER_SECS`
+    /// 回收并落 `failed`——因此调用方拿到 Some 时必须区分「真在跑」与「陈旧孤儿」，不能一律 409。
+    pub async fn find_running_run_of(&self, recording_id: i64) -> Result<Option<RunModel>, DbErr> {
+        Run::find()
             .filter(RunColumn::RecordingId.eq(recording_id))
-            .filter(RunColumn::Status.eq("running"));
-        if let Some(t) = tenant_scope {
-            q = q.filter(RunColumn::TenantId.eq(t));
-        }
-        q.one(self.base.db()).await
+            .filter(RunColumn::Status.eq("running"))
+            .one(self.base.db())
+            .await
     }
 
     /// 按任务行找回放运行（b172 任务→录制跨链的取数）。
@@ -518,9 +520,11 @@ pub struct StepSeed {
 
 /// 唯一约束冲突判定（三方言的报错文本不同，取子串交集）。
 ///
-/// 只用于"重试一次"这一处；判定失败的最坏结果是重试缺席、错误照常上抛，
+/// 两处使用：步骤追加的"重试一次"，以及回放启动的「每录制至多一条 running」
+/// 数据库约束（b175）——后者撞约束说明另一个启动已经落库，必须映射成同一个 409
+/// 而不是 500。判定失败的最坏结果是重试/映射缺席、错误照常上抛，
 /// **不会**把一次普通失败误判成成功。
-fn is_unique_violation(e: &DbErr) -> bool {
+pub(crate) fn is_unique_violation(e: &DbErr) -> bool {
     let text = e.to_string().to_ascii_lowercase();
     text.contains("unique") || text.contains("duplicate")
 }
@@ -583,6 +587,10 @@ mod tests {
                 finished_at DATETIME
             )"#,
             "CREATE UNIQUE INDEX uk_op_recording_step_seq ON sys_op_recording_step (recording_id, seq)",
+            // 与 b175 迁移 `m20261110_000001_op_recording_run_active_unique` 同形（SQLite 支）：
+            // 夹具缺这条索引，`insert_run` 的唯一冲突分支在这一层就没有可证伪的夹具。
+            "CREATE UNIQUE INDEX uk_op_recording_run_active ON sys_op_recording_run (recording_id) \
+             WHERE status = 'running'",
         ] {
             db.execute_unprepared(ddl).await.expect("建表失败");
         }
@@ -758,6 +766,93 @@ mod tests {
         );
         let none = repo.runs_of(rec.recording_id, Some(4), 10).await.unwrap();
         assert!(none.is_empty(), "他租户不得看到本租户的回放记录");
+    }
+
+    /// 「每录制至多一条 running」必须是**数据库**不变量，而不只是服务层判据（b175 / N-172-A）。
+    ///
+    /// 夹具与迁移 `m20261110_000001_op_recording_run_active_unique` 的 SQLite 支同形
+    /// （部分唯一索引 `uk_op_recording_run_active`）。两个方向同时判：① 同录制第二条
+    /// running 必须被拒，且错误可被 `is_unique_violation` 认出（服务层据此映射 409，
+    /// 漏判就会把正常的并发冲突读成 500）；② 首条落终态之后同一录制必须还能再开一条
+    /// running——回收/重跑通道不得被约束锁死。
+    #[tokio::test]
+    async fn active_run_unique_index_rejects_second_running_and_allows_after_settle() {
+        let db = mem_db().await;
+        let repo = OpRecordingRepository::new(db);
+        let rec = repo.insert(seed(0)).await.unwrap();
+        let running = |tenant: i64| RunActiveModel {
+            tenant_id: Set(tenant),
+            recording_id: Set(rec.recording_id),
+            status: Set("running".to_string()),
+            total: Set(1),
+            ..Default::default()
+        };
+        let first = repo.insert_run(running(0)).await.expect("首条 running");
+        let err = repo.insert_run(running(5)).await.expect_err(
+            "同录制第二条 running 必须被唯一索引拒绝（换租户也不行——判据是录制维度的）",
+        );
+        assert!(
+            is_unique_violation(&err),
+            "约束冲突必须被 is_unique_violation 认出（否则服务层会把它当 500）：{err}"
+        );
+
+        // 非 running 的历史行不受约束：同一录制可以有很多条 success/failed
+        for st in ["success", "failed"] {
+            repo.insert_run(RunActiveModel {
+                status: Set(st.to_string()),
+                ..running(0)
+            })
+            .await
+            .unwrap_or_else(|e| panic!("{st} 行不得被 running 约束挡住：{e}"));
+        }
+
+        repo.update_run(RunActiveModel {
+            run_id: Set(first.run_id),
+            status: Set("failed".to_string()),
+            finished_at: Set(Some(now_naive())),
+            ..Default::default()
+        })
+        .await
+        .expect("收口首条");
+        repo.insert_run(running(0))
+            .await
+            .expect("收口之后同一录制必须能再次启动");
+    }
+
+    /// 判据是**录制维度**的全局不变量：运行行的 `tenant_id` 是发起者租户，
+    /// 平台（tid=0）为租户 7 的录制启动的运行行必须同样被看到（b175）。
+    ///
+    /// 缺陷形状：按操作者租户过滤时，平台发起的运行行对租户侧不可见 ⇒ 同一录制被并发
+    /// 执行两轮。这里让录制与运行行分属不同租户，正是那条过滤会失明的最小断面。
+    #[tokio::test]
+    async fn find_running_run_of_is_global_across_operator_tenants() {
+        let db = mem_db().await;
+        let repo = OpRecordingRepository::new(db);
+        let rec = repo.insert(seed(7)).await.unwrap();
+        repo.insert_run(RunActiveModel {
+            tenant_id: Set(0),
+            recording_id: Set(rec.recording_id),
+            status: Set("running".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            repo.find_running_run_of(rec.recording_id)
+                .await
+                .unwrap()
+                .map(|r| r.tenant_id),
+            Some(0),
+            "平台发起的运行行必须被录制维度的判据看到"
+        );
+        let other = repo.insert(seed(7)).await.unwrap();
+        assert!(
+            repo.find_running_run_of(other.recording_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "判据必须按录制收敛，不得整表误伤"
+        );
     }
 
     /// 唯一约束冲突判定必须真的认得出三方言的报错文本。
