@@ -1,5 +1,7 @@
 /target
 /frontend-dist
+# 根工作区的工具缓存（vitest 等）会在子仓留 node_modules/，不得让它把子仓工作树标脏
+node_modules/
 *.db
 *.rdb
 verify-embedded/
