@@ -432,9 +432,10 @@ impl OpRecordingRepository {
     /// ② 本判据给出可读的 409 与运行号；③ 数据库唯一约束
     /// （`uk_op_recording_run_active`，b175 迁移）兜底——判据漏了写也进不去。
     ///
-    /// 进程崩溃/超时留下的孤儿 `running` **没有**任何启动扫描收敛（b174 实测：本表不在
-    /// 任何 initialize 兜底里），由 `op_recording_replay::start` 按 `STALE_RUN_AFTER_SECS`
-    /// 回收并落 `failed`——因此调用方拿到 Some 时必须区分「真在跑」与「陈旧孤儿」，不能一律 409。
+    /// 进程崩溃/超时留下的孤儿 `running` 由两条通道收敛：`op_recording_replay::start` 在
+    /// 启动闸内按 `STALE_RUN_AFTER_SECS` 惰性回收（b174），以及 `spawn_stale_run_reclaimer`
+    /// 的周期扫描（b177，启动首轮 + 每 5 分钟）。因此调用方拿到 Some 时必须区分
+    /// 「真在跑」与「陈旧孤儿」，不能一律 409。
     pub async fn find_running_run_of(&self, recording_id: i64) -> Result<Option<RunModel>, DbErr> {
         Run::find()
             .filter(RunColumn::RecordingId.eq(recording_id))
@@ -450,6 +451,32 @@ impl OpRecordingRepository {
             .filter(RunColumn::TaskId.eq(task_id))
             .order_by_desc(RunColumn::RunId)
             .one(self.base.db())
+            .await
+    }
+
+    /// 全局扫描「陈旧 running」（b177 / N-174-B 收口：周期性惰性回收的取数）。
+    ///
+    /// 判据与 [`super::super::service::op_recording_replay`] 的 `running_run_is_stale`
+    /// **同向**：`started_at` 缺失 ⇒ 陈旧；`started_at <= cutoff` ⇒ 陈旧（边界取等，
+    /// 与 `age >= STALE_RUN_AFTER_SECS` 逐值一致）。未来时刻不在此取数面内。
+    ///
+    /// **不按租户过滤**：孤儿运行是进程崩溃留下的，与归属无关；按租户筛会漏掉
+    /// 平台代管租户发起的那部分。
+    pub async fn find_stale_running(
+        &self,
+        cutoff: NaiveDateTime,
+        limit: u64,
+    ) -> Result<Vec<RunModel>, DbErr> {
+        Run::find()
+            .filter(RunColumn::Status.eq("running"))
+            .filter(
+                Condition::any()
+                    .add(RunColumn::StartedAt.is_null())
+                    .add(RunColumn::StartedAt.lte(cutoff)),
+            )
+            .order_by_asc(RunColumn::RunId)
+            .limit(limit)
+            .all(self.base.db())
             .await
     }
 
@@ -853,6 +880,74 @@ mod tests {
                 .is_none(),
             "判据必须按录制收敛，不得整表误伤"
         );
+    }
+
+    /// 周期性回收的取数面（b177 / N-174-B）：只取「running 且已过陈旧线」的行。
+    ///
+    /// 四处对照，缺一条就说明判据被放宽或收窄了：
+    /// - 过线的 running ⇒ 命中；
+    /// - `started_at` 缺失 ⇒ 命中（运行行插入时恒写它，缺它说明不可能有活执行者）；
+    /// - 未过线的 running ⇒ **不**命中（活着的运行不得被误杀）；
+    /// - 已落终态的旧行 ⇒ 不命中（终态不是回收对象）。
+    #[tokio::test]
+    async fn find_stale_running_hits_only_overdue_running_rows() {
+        let db = mem_db().await;
+        let repo = OpRecordingRepository::new(db);
+        let now = now_naive();
+        let cutoff = now - chrono::Duration::seconds(780);
+
+        let mut ids = Vec::new();
+        for (started_at, status) in [
+            (Some(now - chrono::Duration::seconds(1000)), "running"),
+            (None, "running"),
+            (Some(now - chrono::Duration::seconds(10)), "running"),
+            (Some(now - chrono::Duration::seconds(1000)), "failed"),
+        ] {
+            let rec = repo.insert(seed(0)).await.unwrap();
+            let run = repo
+                .insert_run(RunActiveModel {
+                    tenant_id: Set(0),
+                    recording_id: Set(rec.recording_id),
+                    status: Set(status.to_string()),
+                    started_at: Set(started_at),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            ids.push(run.run_id);
+        }
+
+        let stale = repo.find_stale_running(cutoff, 10).await.unwrap();
+        let got: Vec<i64> = stale.iter().map(|r| r.run_id).collect();
+        assert_eq!(
+            got,
+            vec![ids[0], ids[1]],
+            "只应命中「过线 running」与「started_at 缺失的 running」，且按 run_id 升序"
+        );
+
+        // 边界取等：`started_at == cutoff` 与 `age >= 陈旧线` 同向，必须命中（否则恰好落在
+        // 线上那一秒的孤儿永远不会被回收）
+        let rec = repo.insert(seed(0)).await.unwrap();
+        let edge = repo
+            .insert_run(RunActiveModel {
+                tenant_id: Set(0),
+                recording_id: Set(rec.recording_id),
+                status: Set("running".to_string()),
+                started_at: Set(Some(cutoff)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let at_edge = repo.find_stale_running(cutoff, 10).await.unwrap();
+        assert!(
+            at_edge.iter().any(|r| r.run_id == edge.run_id),
+            "边界上的行必须命中（与 running_run_is_stale 的 age >= 阈值同向）"
+        );
+
+        // 单轮上限只限制取数面，不改变判据
+        let limited = repo.find_stale_running(cutoff, 1).await.unwrap();
+        assert_eq!(limited.len(), 1, "limit 必须生效");
+        assert_eq!(limited[0].run_id, ids[0], "按 run_id 升序取最早的孤儿");
     }
 
     /// 唯一约束冲突判定必须真的认得出三方言的报错文本。

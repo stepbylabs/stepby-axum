@@ -91,9 +91,25 @@ const REPLAY_START_LOCK_TTL_SECS: u64 = 30;
 /// 后台取消线 600 封顶，结构上不可能跑得更久。留 180s 余量给跨副本时钟偏差与收尾写库。
 ///
 /// 为什么必须有这条线：孤儿 `running` 会让 `find_running_run_of` 永远返回 Some，
-/// 该录制此后**永久 409**（没有任何取消入口），任务页也永久停在"进行中"；
-/// 重启也不自愈——没有任何启动收敛扫描这张表（b174 实测）。
+/// 该录制此后**永久 409**（没有任何取消入口），任务页也永久停在"进行中"。
+/// b174 实测本表不在任何启动兜底里 ⇒ b177 补上 `OpRecordingReplayService::spawn_stale_run_reclaimer`
+/// 的周期扫描（启动首轮立即执行 + 每 [`STALE_RECLAIM_INTERVAL_SECS`] 一轮）。
 pub const STALE_RUN_AFTER_SECS: u64 = REPLAY_BUDGET_SECS + 180;
+
+/// 周期性回收的单轮上限：正常库里孤儿是个位数，上限只防止一次扫全表。
+pub const STALE_RECLAIM_BATCH: u64 = 100;
+/// 周期性回收的周期（秒）：与登录异常检测同档（5 分钟）。
+///
+/// 为什么不是"只在启动时扫一次"：进程可能连续运行数周，期间崩溃的孤儿（例如 OOM / panic）
+/// 若只在下次启动才收敛，界面会长期显示一次永不结束的"运行中"。惰性回收（`start` 入口）
+/// 只覆盖"有人再次启动同一录制"，没人重试时仍需这一条兜底。
+pub const STALE_RECLAIM_INTERVAL_SECS: u64 = 300;
+/// 周期性回收每轮的预算：批量 DB 写 + 任务收口，按轻量后台任务档（AGENTS B.6）。
+pub const STALE_RECLAIM_BUDGET: Duration = crate::common::background::LIGHT_DB_BUDGET;
+/// 后台任务标签（`bg:<label>` 结局族）
+pub const STALE_RECLAIM_LABEL: &str = "replayStaleReclaim";
+/// 关系由编译期钳住：扫描周期必须小于陈旧线，否则孤儿跨线后仍要等一整个周期。
+const _: () = assert!(STALE_RECLAIM_INTERVAL_SECS < STALE_RUN_AFTER_SECS);
 
 /// 陈旧判定：`started_at` 缺失 ⇒ 陈旧的（运行行插入时恒写它，缺它说明这一行不可能有活的
 /// 执行者）；未来时刻（时钟回拨）⇒ 不陈旧（宁可多拒一次，不误杀可能仍活着的那次运行）。
@@ -252,6 +268,20 @@ pub struct ReplayRefVo {
     pub recording_name: String,
     pub run_id: i64,
     pub run_status: String,
+}
+
+/// 一轮陈旧 running 回收的计数（b177）。
+///
+/// `failed` 与 `reclaimed` 必须分开：前者是"这一轮没处置成功、下一轮还要再来"，
+/// 压进同一个数字会让"库里没有孤儿"与"回收一直在失败"无法区分。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReclaimSummary {
+    /// 本轮取到的候选行数（超过单轮上限时为上限值）
+    pub scanned: usize,
+    /// 成功落成 `failed` 的行数
+    pub reclaimed: usize,
+    /// 处置失败的行数（留痕，下一轮重试）
+    pub failed: usize,
 }
 
 /// 回放执行器
@@ -571,6 +601,89 @@ impl OpRecordingReplayService {
             );
         }
         Ok(())
+    }
+
+    /// 批量回收陈旧 `running` 运行（b177 / N-174-B 收口）。
+    ///
+    /// 与 `start` 入口的惰性回收**共用** `reclaim_stale_run`（同一处落 `failed`、
+    /// 同一处收口任务行），区别只在触发者：这里由周期任务扫描全表，不要求"有人再次启动"。
+    ///
+    /// 逐行独立处置：某一行回收失败（DB 抖动 / 任务行已被删除）只计数留痕，不阻断本轮其余行——
+    /// 一行失败就整轮回滚，会让它后面的孤儿永远排在队首，形成结构性饥饿。
+    pub async fn reclaim_stale_runs(
+        &self,
+        state: &AppState,
+        limit: u64,
+    ) -> Result<ReclaimSummary, ServiceError> {
+        let now = crate::common::datetime::now_naive();
+        // 与 running_run_is_stale 同向：age >= 陈旧线 ⇔ started_at <= now - 陈旧线
+        let cutoff = now - chrono::Duration::seconds(STALE_RUN_AFTER_SECS as i64);
+        let candidates = self.repo.find_stale_running(cutoff, limit).await?;
+        let mut summary = ReclaimSummary {
+            scanned: candidates.len(),
+            ..Default::default()
+        };
+        for run in &candidates {
+            match self.reclaim_stale_run(state, run, now).await {
+                Ok(()) => summary.reclaimed += 1,
+                Err(e) => {
+                    summary.failed += 1;
+                    tracing::warn!(
+                        run_id = run.run_id,
+                        recording_id = run.recording_id,
+                        error = %e.message,
+                        "陈旧回放回收失败（下一轮重试，不影响其余行）"
+                    );
+                }
+            }
+        }
+        Ok(summary)
+    }
+
+    /// 启动周期回收循环（b177）：首轮立即执行，此后每 [`STALE_RECLAIM_INTERVAL_SECS`] 一轮。
+    ///
+    /// 长驻循环不套外层超时（AGENTS B.6 的边界），但**每一轮**都经 `run_tracked`：
+    /// 超时 + panic 隔离 + 失败留痕 + `bg:replayStaleReclaim` 指标齐备。
+    /// 周期取启动只读常量，不引入热改配置（改了就分裂成"部分实例在扫、部分不在"）。
+    pub fn spawn_stale_run_reclaimer(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(STALE_RECLAIM_INTERVAL_SECS));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let round_state = state.clone();
+                let metrics = Some(state.observability.metrics.clone());
+                crate::common::background::run_tracked(
+                    STALE_RECLAIM_LABEL,
+                    STALE_RECLAIM_BUDGET,
+                    metrics,
+                    async move {
+                        match round_state
+                            .op_recording_replay_service
+                            .reclaim_stale_runs(&round_state, STALE_RECLAIM_BATCH)
+                            .await
+                        {
+                            Ok(s) if s.reclaimed > 0 => tracing::warn!(
+                                scanned = s.scanned,
+                                reclaimed = s.reclaimed,
+                                failed = s.failed,
+                                "回放孤儿 running 周期回收：已把超时未收口的运行落成 failed"
+                            ),
+                            Ok(s) if s.failed > 0 => tracing::warn!(
+                                scanned = s.scanned,
+                                failed = s.failed,
+                                "回放孤儿 running 周期回收：本轮有行回收失败（下一轮重试）"
+                            ),
+                            Ok(_) => tracing::debug!("回放孤儿 running 周期回收：本轮无陈旧行"),
+                            Err(e) => {
+                                tracing::warn!(error = %e.message, "回放孤儿 running 周期回收失败（下一轮重试）")
+                            }
+                        }
+                    },
+                )
+                .await;
+            }
+        })
     }
 
     /// 启动未成功时回收已建好的任务行：任务页不能留一条永远"进行中"的孤儿。

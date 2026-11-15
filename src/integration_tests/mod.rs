@@ -52,6 +52,7 @@ mod oauth_unbind_http;
 mod path_param_decode;
 mod platform_guard;
 mod pwd_expiry;
+mod replay_reclaim;
 mod report_dataset;
 mod resource_gate;
 mod response_cache;

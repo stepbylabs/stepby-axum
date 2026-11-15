@@ -74,6 +74,13 @@ async fn async_main() -> anyhow::Result<()> {
             Some(gc_metrics),
         );
     }
+    // 回放孤儿 `running` 的周期回收（b177 / N-174-B）：首轮立即执行，此后每 5 分钟一轮。
+    // 本表不在任何启动兜底里（b174 实测），而惰性回收只在"有人再次启动同一录制"时触发
+    // ⇒ 无人重试时界面会长期显示一次永不结束的"运行中"。回收只按陈旧线（预算上限 + 180s
+    // 余量）落 `failed`，不触碰仍在预算内执行的运行。
+    stepby_axum::service::op_recording_replay::OpRecordingReplayService::spawn_stale_run_reclaimer(
+        state.clone(),
+    );
     let app = router::build_app(state);
     if probe_state.config.health.external_probe_mode()
         != stepby_axum::config::settings::ExternalProbeMode::Off
