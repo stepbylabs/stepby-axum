@@ -418,3 +418,53 @@ async fn it_cross_tenant_role_grant_is_inert_on_both_read_sides() {
         "平台用户持平台角色必须仍是超管——这一条红了说明一致性判据把同租特例也挡掉了"
     );
 }
+
+/// b188（B1）：角色自定义数据范围（data_scope=2）写入 dept_ids 时，租户操作者不得绑定
+/// 他租/平台部门（从属 id 归属校验）。证伪：旧实现只校验角色归属、dept_ids 原样落库 ⇒ 本测试红。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn it_data_scope_rejects_cross_tenant_dept_ids() {
+    use crate::service::sys_role_service::{DataScopeDto, SysRoleService};
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+    let ctx = TestContext::new().await;
+    let db = &ctx.state.db;
+    let backend = DatabaseBackend::Sqlite;
+
+    // 本租角色（tid=9010）+ 他租部门（tid=9020）
+    insert_role(db, 9902, TID_A, "2").await;
+    db.execute_raw(Statement::from_sql_and_values(
+        backend,
+        "INSERT OR IGNORE INTO sys_dept (dept_id, dept_name, tenant_id, del_flag) VALUES (9903, 'it_b_dept', 9020, '0')",
+        [],
+    ))
+    .await
+    .expect("插入他租部门失败");
+
+    let service = SysRoleService::new(db.clone(), ctx.state.store.clone());
+    let dto = |dept_ids: Vec<i64>| DataScopeDto {
+        role_id: 9902,
+        data_scope: "2".into(),
+        dept_ids,
+        dept_check_strictly: Some(true),
+    };
+
+    // ① 租户 A 绑定他租部门 ⇒ 403
+    let err = service
+        .update_data_scope(dto(vec![9903]), "it", TID_A)
+        .await
+        .expect_err("跨租部门必须拒绝");
+    assert_eq!(err.code, 403, "跨租部门必须是 forbidden，实际: {err:?}");
+
+    // ② 不存在的部门 id 不参与校验（跳过语义），不得因此报错——旧端口径一致
+    let missing = service
+        .update_data_scope(dto(vec![999999]), "it", TID_A)
+        .await;
+    assert!(
+        missing.is_ok(),
+        "不存在的部门 id 应跳过而非报错: {missing:?}"
+    );
+
+    // ③ 平台操作者（tid=0）绑定他租部门 ⇒ 放行（平台代管能力不被误伤）
+    let platform = service.update_data_scope(dto(vec![9903]), "admin", 0).await;
+    assert!(platform.is_ok(), "平台代管必须放行: {platform:?}");
+}

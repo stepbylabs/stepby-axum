@@ -304,6 +304,16 @@ mod tests {
             "delete_by_role_and_users(",
         ),
         (
+            "src/service/sys_role_service.rs",
+            "update_data_scope",
+            "let models: Vec<SysRoleDeptActiveModel> =",
+        ),
+        (
+            "src/service/data_rule_service.rs",
+            "set_role_bindings",
+            "for rid in role_ids {",
+        ),
+        (
             "src/service/sys_post_service.rs",
             "delete_posts",
             "for post_id in &post_ids_inner",
@@ -389,7 +399,7 @@ mod tests {
         // 且条数不低于登记表——防止"表被清空 ⇒ 零违规"这种空转。
         assert_eq!(
             DEDUPE_USAGE_SITES.len(),
-            11,
+            13,
             "登记表被改动却没有同步判据口径"
         );
     }

@@ -200,6 +200,14 @@ impl DataRuleService {
         operator: &str,
     ) -> Result<i64, ServiceError> {
         Self::validate_dto(&dto)?;
+        // b188：从属角色归属校验必须**在任何写之前**完成。旧实现把它放在 set_role_bindings
+        // 内部（规则主体已 insert/update 落库之后），跨租角色触发 403 时规则主体已提交 ⇒
+        // 留下一条无绑定的孤儿规则，调用方重试又再建一条（写侧事故 + 数据污染）。此处前置
+        // 校验，任何异租角色都在写规则主体之前被挡住；平台操作者 tid=0 放行（平台代管能力）。
+        if let Some(role_ids) = &dto.role_ids {
+            self.ensure_role_ids_tenant_allowed(role_ids, operator_tid)
+                .await?;
+        }
         // 落库时间统一走 `common::datetime::now_naive()`（UTC）。本行原为
         // `chrono::Local::now().naive_local()`（批七十四 B1 实测）⇒ dev 库
         // `sys_data_rule` 6 行 create_time 比同库 `sys_post` 等表快整 8 小时，
@@ -253,14 +261,43 @@ impl DataRuleService {
             }
         };
 
-        // 角色关联全量覆盖
+        // 角色关联全量覆盖（归属校验已在写规则主体之前完成，见 save 顶部）
         if let Some(role_ids) = &dto.role_ids {
             self.set_role_bindings(rule_id, role_ids).await?;
         }
         Ok(rule_id)
     }
 
+    /// b188（N-187-A）：`sys_role_data_rule` 是无 tenant_id 的关联表，绑定前必须校验父资源
+    /// （role）归属——与 sys_user_service 的岗位、B1 的部门同口径。旧实现不校验 ⇒ 租户
+    /// 操作者可把规则绑到平台角色或其他租户角色，在平台视角（ctx.tenant_id=0 不做规则
+    /// 租户过滤）下注入该规则收窄/放宽数据面。批量取实际存在角色的 tenant_id，任一异租
+    /// 即 403（fail-closed）；平台操作者 tid=0 放行（保留平台代管能力）；不存在的 id
+    /// 不在结果中（跳过，与既有 ensure_roles_tenant_allowed 语义一致）。
+    ///
+    /// 抽成独立方法由 `save` 在**写规则主体之前**调用：校验失败时不得留下孤儿规则。
+    async fn ensure_role_ids_tenant_allowed(
+        &self,
+        role_ids: &[i64],
+        operator_tid: i64,
+    ) -> Result<(), ServiceError> {
+        if role_ids.is_empty() {
+            return Ok(());
+        }
+        let repo = crate::repository::sys_role::SysRoleRepository::new((*self.db).clone());
+        let tids = repo.tenant_ids_by_ids(role_ids).await?;
+        for tid in &tids {
+            if !crate::common::tenant::tenant_allowed(operator_tid, *tid) {
+                return Err(ServiceError::forbidden(&crate::tr!(
+                    "error.common.forbidden"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     async fn set_role_bindings(&self, rule_id: i64, role_ids: &[i64]) -> Result<(), ServiceError> {
+        let role_ids = crate::common::batch_ids::dedupe_preserving_order(role_ids);
         use sea_orm::TransactionTrait;
         let txn = self.db.begin().await?;
         sys_role_data_rule::Entity::delete_many()
@@ -269,7 +306,7 @@ impl DataRuleService {
             .await?;
         for rid in role_ids {
             let am = sys_role_data_rule::ActiveModel {
-                role_id: Set(*rid),
+                role_id: Set(rid),
                 rule_id: Set(rule_id),
             };
             am.insert(&txn).await?;

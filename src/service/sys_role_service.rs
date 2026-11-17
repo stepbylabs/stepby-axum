@@ -1208,9 +1208,30 @@ impl SysRoleService {
             )));
         }
 
+        // b188：从属 id 列表归属校验——`sys_role_dept` 是无 tenant_id 的关联表，其"依赖父表
+        // JOIN 安全"的前提是**写入时校验父资源归属**（与 sys_user_service 的岗位同口径）。
+        // 旧实现只校验了主角色的归属，dept_ids（#[garde(skip)]）原样落库 ⇒ 租户操作者可把
+        // 他租/平台部门塞进本租角色的自定义数据范围，污染数据范围运算、形成跨租引用。
+        // 用与 ensure_depts_tenant_allowed 同源的批量查询：不存在的 id 不出现在结果中（跳过），
+        // 任一异租即 403（fail-closed）；顺带去重（DEDUPE_USAGE_SITES 登记）。
+        let dept_ids = if dto.data_scope == "2" {
+            let raw = dto.dept_ids.clone();
+            let raw = crate::common::batch_ids::dedupe_preserving_order(&raw);
+            let tids = self.dept_repo.tenant_ids_by_ids(&raw).await?;
+            for tid in &tids {
+                if !crate::common::tenant::tenant_allowed(operator_tid, *tid) {
+                    return Err(ServiceError::forbidden(&crate::tr!(
+                        "error.common.forbidden"
+                    )));
+                }
+            }
+            raw
+        } else {
+            Vec::new()
+        };
+
         let now = crate::common::datetime::now_naive();
         let data_scope = dto.data_scope.clone();
-        let dept_ids = dto.dept_ids.clone();
         let role_id = dto.role_id;
         let dept_check_strictly = dto.dept_check_strictly;
         let operator = operator.to_string();

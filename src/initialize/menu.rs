@@ -3,6 +3,10 @@
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use std::collections::BTreeSet;
 
+// 原置于文件末尾（test mod 之后），clippy::items_after_test_module 在 --all-targets
+// 门禁下报错；use 在模块作用域内与书写位置无关，移到顶部以保持名称解析语义不变。
+use super::*;
+
 // ===== b180 / N-177-B 余项：启动期菜单图标对账（仅告警不阻断）=====
 //
 // 静态守卫（前端 svgMenuIcons.guard.test.ts）只能覆盖"写进源码的种子/迁移"图标名，
@@ -1384,5 +1388,3 @@ mod menu_icon_audit_tests {
         assert!(unknown_menu_icons(&icons).is_empty(), "全部合法时不应告警");
     }
 }
-
-use super::*;

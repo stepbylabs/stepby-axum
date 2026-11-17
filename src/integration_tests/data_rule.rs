@@ -254,3 +254,70 @@ async fn test_data_rule_no_rules_is_noop() {
         .expect("空条件查询失败");
     assert!(visible.len() >= 2, "无规则时不应收窄数据面");
 }
+
+/// b188（N-187-A）：规则绑定角色时，租户操作者不得绑到他租/平台角色（从属 id 归属校验）。
+/// 证伪：若 set_role_bindings 不查 role.tenant_id，租户 A 绑定平台角色 2 会成功 ⇒ 本测试红。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_data_rule_rejects_cross_tenant_role_binding() {
+    use crate::service::data_rule_service::{DataRuleDto, DataRuleService};
+
+    let ctx = TestContext::new().await;
+    let db = &ctx.state.db;
+    let backend = DatabaseBackend::Sqlite;
+
+    // 平台角色 2 是种子（tenant_id=0）；再造一条明确属于租户 B 的角色 9901
+    db.execute_raw(Statement::from_sql_and_values(
+        backend,
+        "INSERT OR IGNORE INTO sys_role (role_id, role_name, role_key, role_sort, data_scope, status, tenant_id, del_flag) \
+         VALUES (9901, 'it_b_role', 'it_b_role', 0, '1', '0', 9020, '0')",
+        [],
+    ))
+    .await
+    .expect("插入他租角色失败");
+
+    let service = DataRuleService::new(std::sync::Arc::new(db.clone()));
+    let dto = |role_ids: Vec<i64>| DataRuleDto {
+        rule_id: None,
+        rule_name: "it_rule_binding".into(),
+        table_name: "sys_user".into(),
+        field_name: "user_name".into(),
+        op: "eq".into(),
+        value_type: "fixed".into(),
+        rule_value: Some("x".into()),
+        status: Some("0".into()),
+        role_ids: Some(role_ids),
+    };
+
+    // ① 租户 A（tid=9010）绑平台角色 2 ⇒ 必须 403
+    let err = service
+        .save(dto(vec![2]), 9010, "it")
+        .await
+        .expect_err("跨租（绑平台角色）必须拒绝");
+    assert_eq!(err.code, 403, "跨租绑定必须是 forbidden，实际: {err:?}");
+
+    // ② 租户 A 绑租户 B 角色 9901 ⇒ 必须 403
+    let err2 = service
+        .save(dto(vec![9901]), 9010, "it")
+        .await
+        .expect_err("跨租（绑他租角色）必须拒绝");
+    assert_eq!(err2.code, 403, "跨租绑定必须是 forbidden，实际: {err2:?}");
+
+    // ②b 写侧不变量：两次 403 都发生在**写规则主体之前**，不得留下无绑定的孤儿规则。
+    // 证伪：把 save 顶部的 ensure_role_ids_tenant_allowed 挪到 set_role_bindings 之后（即
+    // 旧结构），本断言变 2 ⇒ 红。这样才真正钉住"校验早于任何写"的顺序，而不是只验状态码。
+    let orphan = db
+        .query_one_raw(Statement::from_sql_and_values(
+            backend,
+            "SELECT COUNT(*) AS n FROM sys_data_rule WHERE rule_name = 'it_rule_binding' AND tenant_id = 9010",
+            [],
+        ))
+        .await
+        .expect("查孤儿规则失败")
+        .expect("COUNT 必有一行");
+    let orphan_n: i64 = orphan.try_get::<i64>("", "n").expect("n 列应为整数");
+    assert_eq!(orphan_n, 0, "被拒的跨租保存不得留下孤儿规则，实际 {orphan_n} 条");
+
+    // ③ 平台操作者（tid=0）绑平台角色 ⇒ 必须成功（平台代管能力不被误伤）
+    let ok = service.save(dto(vec![2]), 0, "admin").await;
+    assert!(ok.is_ok(), "平台代管绑定平台角色必须放行: {ok:?}");
+}

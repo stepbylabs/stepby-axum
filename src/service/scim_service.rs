@@ -733,9 +733,12 @@ mod tests {
             i64::MAX as u64,
             "u64::MAX 必须钳到 i64::MAX，不得溢出 OFFSET"
         );
-        // 活性：与"只钳下界"的旧写法必须可分（否则本测恒绿）
+        // 活性：与"只钳下界"的旧写法必须可分（否则本测恒绿）。用闭包保留 `.max(1)` 的真实
+        // 形状，既证明旧写法结果会溢出，又不触发 clippy::unnecessary_min_or_max（它只对
+        // 字面 `u64::MAX.max(1)` 的常量折叠报警）。
+        let old_lower_bound_only = |v: u64| v.max(1);
         assert_ne!(
-            u64::MAX.max(1),
+            old_lower_bound_only(u64::MAX),
             i64::MAX as u64,
             "旧写法 .max(1) 会溢出，本测必须能区分"
         );

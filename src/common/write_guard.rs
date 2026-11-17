@@ -131,10 +131,12 @@ mod tests {
             );
             let pin = std::pin::pin!(guard_future);
             // 驱动到"业务体已进入" ⇒ 闸已被抢，此时 drop
-            let _ = tokio::select! {
+            // 两个分支都产出 unit（pin 分支为 !），无需 `let _ =` 包一层——
+            // clippy::let_unit_value 在 --all-targets 门禁下会把它判成错误。
+            tokio::select! {
                 _ = pin => unreachable!("never_rx 不该完成"),
                 _ = entered_rx => {},
-            };
+            }
             // pin 在此离开作用域被 drop ⇒ 内部 guard 的 Drop spawn 后台删除
         }
 
