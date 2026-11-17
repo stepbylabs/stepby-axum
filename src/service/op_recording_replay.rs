@@ -498,7 +498,27 @@ impl OpRecordingReplayService {
             match inserted {
                 Ok(run) => break run,
                 Err(e) if crate::repository::op_recording::is_unique_violation(&e) => {
-                    match self.repo.find_running_run_of(recording_id).await? {
+                    // 撞约束后的重读是一次独立的 DB 调用，它可能自己失败（连接池抖动/超时）。
+                    // 这里绝不能像别处那样用 `?` 直接上抛：任务行已在 :456 建好，`?` 会跳过
+                    // 本分支全部补偿 ⇒ task 永久停在 running，且运行行没落库 ⇒ 周期回收也
+                    // 扫不到它 ⇒ 没有任何自愈通道（b178 / 与同函数另外三条出口同构）。
+                    let running = match self.repo.find_running_run_of(recording_id).await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            self.compensate_unstarted_task(
+                                state,
+                                task.task_id,
+                                pick(
+                                    "回放未能启动（运行状态确认失败）",
+                                    "Replay could not start: failed to confirm run state",
+                                )
+                                .to_string(),
+                            )
+                            .await;
+                            return Err(e.into());
+                        }
+                    };
+                    match running {
                         Some(running) if !running_run_is_stale(running.started_at, now) => {
                             let conflict = conflict_already_running(running.run_id);
                             self.compensate_unstarted_task(
@@ -1185,7 +1205,25 @@ async fn run_one(
                 buf.extend_from_slice(&chunk[..take]);
             }
             Ok(None) => break,
-            Err(_) => break,
+            Err(e) => {
+                // b178：此前 `Err(_) => break` 把"响应体读取中断"折成"响应到此为止"——
+                // 无 WARN、无指标，而调用方 OutboundGuard 因 run_one 返回 Ok 仍记 outcome=ok，
+                // 于是一次导致后续变量抽取连锁失败的故障在可观测面上**完全消失**（b155-157
+                // "读失败不得折成正常值"族在本模块的漏网点）。按故障面分桶记一条子阶段结局：
+                // component 加 `:body_read` 后缀带 op（b72），不扩 outcome 枚举；WARN 带 step
+                // 序号可归因。已读到的部分仍照旧抽取（大响应只取前若干字节是有意设计）。
+                crate::observability::metrics::MetricsRegistry::global().record_outbound(
+                    "recording_replay:body_read",
+                    "error",
+                    started.elapsed().as_secs_f64(),
+                );
+                tracing::warn!(
+                    seq = st.seq,
+                    error = %e,
+                    "回放响应体读取中断：已收片段可能不完整，后续变量抽取可能失败"
+                );
+                break;
+            }
         }
     }
     let excerpt = if buf.is_empty() {
@@ -1830,6 +1868,43 @@ mod tests {
 
     /// 接线反查：`start` 必须是唯一进入回放启动闸的入口，且判据读必须在闸内。
     ///
+    /// b178：响应体流式读取的 `Err` 分支不得再是裸 `break`——那会把"读取中断"折成
+    /// "响应正常结束"，且调用方的 OutboundGuard 因 run_one 返回 Ok 记 outcome=ok，
+    /// 故障在可观测面完全消失。判据取 run_one 里的 chunk 循环窗口，名由生产码派生。
+    #[test]
+    fn replay_body_read_error_is_observed_not_folded_into_success() {
+        let cfg = crate::common::prod_scan::Scan {
+            strip_test_code: true,
+            comments: crate::common::prod_scan::Comments::Blank,
+            include_integration_tests: false,
+            exclude: &[],
+            roots: &["src/service"],
+        };
+        let text =
+            crate::common::prod_scan::prod_file("src/service/op_recording_replay.rs", &cfg).text();
+        // 采集面自证：必须在 run_one 里找到 chunk 循环（取不到 = 扫描坏了，不得判"无违规"）
+        let run_one_at = text
+            .find("async fn run_one(")
+            .expect("run_one 必须存在");
+        let chunk_at = text[run_one_at..]
+            .find("body.chunk()")
+            .expect("run_one 里必须存在响应体 chunk 读取");
+        let window = &text[run_one_at + chunk_at..];
+        let window = &window[..window.find("let excerpt =").unwrap_or(window.len())];
+        assert!(
+            window.contains("Err(e) =>"),
+            "chunk 读取的 Err 必须具名绑定错误（b178：裸 `Err(_) => break` 会把故障吞掉）"
+        );
+        assert!(
+            window.contains("recording_replay:body_read") && window.contains("\"error\""),
+            "chunk 读取失败必须按故障面分桶记录一条 outcome=error（component 带 :body_read）"
+        );
+        assert!(
+            window.contains("tracing::warn!"),
+            "chunk 读取失败必须留一条带步骤序号的 WARN 供归因"
+        );
+    }
+
     /// 缺陷形状（b172 / N-172-A）：「查 running → 建任务 → 落运行行」三步无互斥，
     /// 双击同刻穿透 ⇒ 目标 API 收到两轮同样的写。闸必须包住整段（读侧在内），
     /// 闸内实现只允许被 `start` 调用一次（多一处调用 = 多一条绕闸路径）。
@@ -1903,8 +1978,27 @@ mod tests {
             "唯一冲突只允许有一个判定点：撞约束必须映射成 409，不得落到 500"
         );
         assert!(
-            locked.matches("compensate_unstarted_task(").count() >= 3,
-            "冲突 / 竞态 / 落库失败三条出口都必须补偿已建的任务行（否则任务页永久停在假进度）"
+            locked.matches("compensate_unstarted_task(").count() >= 4,
+            "冲突 / 竞态 / 落库失败 / 撞约束后重读失败四条出口都必须补偿已建的任务行\
+             （否则任务页永久停在假进度；b178：重读失败曾是唯一漏补偿的出口）"
+        );
+        // b178：撞约束后的第二次重读必须**就地处理 Err 并补偿**。若退回 `.await?`，
+        // 任务行（:456 已建）会永久停在 running，且运行行没落库 ⇒ 周期回收也扫不到，
+        // 与另外三条出口的"补偿后退出"语义不一致。取 is_unique_violation 分支窗口来判，
+        // 避免误伤闸内第一次读（那次在 create_task 之前，用 ? 上抛无需补偿）。
+        let unique_at = locked
+            .find("is_unique_violation(")
+            .expect("唯一冲突判定点必须存在");
+        let after_unique = &locked[unique_at..];
+        let branch_end = after_unique
+            .find("retried = true")
+            .unwrap_or(after_unique.len());
+        let unique_branch = &after_unique[..branch_end];
+        assert!(
+            unique_branch.contains("find_running_run_of(recording_id).await")
+                && !unique_branch.contains("find_running_run_of(recording_id).await?")
+                && unique_branch.contains("compensate_unstarted_task("),
+            "撞约束后重读失败的出口必须就地 match + 补偿，不得用 ? 直接上抛跳过补偿（b178）"
         );
     }
 
