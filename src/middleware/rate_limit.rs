@@ -446,7 +446,9 @@ mod tests {
             "路由提取必须收敛到 rate_limit_route_of 单一实现"
         );
         // 取函数体窗口，判其 MatchedPath 分支确经归一化（不能只看文件里出现了这个名）
-        let start = text.find("fn rate_limit_route_of(").expect("提取函数必须存在");
+        let start = text
+            .find("fn rate_limit_route_of(")
+            .expect("提取函数必须存在");
         let end = text[start..]
             .find("\n}")
             .map(|p| p + start)

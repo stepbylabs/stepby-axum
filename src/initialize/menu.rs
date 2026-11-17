@@ -19,19 +19,114 @@ use std::collections::BTreeSet;
 /// 精灵图合法图标名快照（与 stepby-vue/src/assets/icons/svg/ 的 .svg 文件名集合一致；
 /// 由前端守卫双向钉住，勿手工漂移）。
 pub(crate) const SPRITE_ICON_NAMES: &[&str] = &[
-    "404", "ai", "alert", "audit", "backup", "bell", "bug", "build", "button", "cascader",
-    "chart", "checkbox", "clipboard", "code", "color", "component", "connection", "dashboard",
-    "date", "date-range", "dict", "documentation", "download", "drag", "druid", "edit",
-    "education", "email", "enter", "example", "excel", "exit-fullscreen", "eye", "eye-open",
-    "form", "fullscreen", "gitee", "github", "guide", "history", "icon", "info", "input",
-    "international", "ip", "job", "key", "language", "link", "list", "lock", "log",
-    "logininfor", "logo", "mail", "message", "money", "monitor", "moon", "more-up", "nested",
-    "number", "online", "password", "pdf", "people", "peoples", "phone", "post", "qq",
-    "question", "radio", "rate", "redis", "redis-list", "row", "rule", "search", "select",
-    "send", "server", "shopping", "size", "skill", "slider", "star", "sunny", "swagger",
-    "switch", "system", "tab", "table", "task", "textarea", "theme", "time", "time-range",
-    "tool", "tree", "tree-table", "upload", "user", "validCode", "video", "warning", "wechat",
-    "wecom", "zip",
+    "404",
+    "ai",
+    "alert",
+    "audit",
+    "backup",
+    "bell",
+    "bug",
+    "build",
+    "button",
+    "cascader",
+    "chart",
+    "checkbox",
+    "clipboard",
+    "code",
+    "color",
+    "component",
+    "connection",
+    "dashboard",
+    "date",
+    "date-range",
+    "dict",
+    "documentation",
+    "download",
+    "drag",
+    "druid",
+    "edit",
+    "education",
+    "email",
+    "enter",
+    "example",
+    "excel",
+    "exit-fullscreen",
+    "eye",
+    "eye-open",
+    "form",
+    "fullscreen",
+    "gitee",
+    "github",
+    "guide",
+    "history",
+    "icon",
+    "info",
+    "input",
+    "international",
+    "ip",
+    "job",
+    "key",
+    "language",
+    "link",
+    "list",
+    "lock",
+    "log",
+    "logininfor",
+    "logo",
+    "mail",
+    "message",
+    "money",
+    "monitor",
+    "moon",
+    "more-up",
+    "nested",
+    "number",
+    "online",
+    "password",
+    "pdf",
+    "people",
+    "peoples",
+    "phone",
+    "post",
+    "qq",
+    "question",
+    "radio",
+    "rate",
+    "redis",
+    "redis-list",
+    "row",
+    "rule",
+    "search",
+    "select",
+    "send",
+    "server",
+    "shopping",
+    "size",
+    "skill",
+    "slider",
+    "star",
+    "sunny",
+    "swagger",
+    "switch",
+    "system",
+    "tab",
+    "table",
+    "task",
+    "textarea",
+    "theme",
+    "time",
+    "time-range",
+    "tool",
+    "tree",
+    "tree-table",
+    "upload",
+    "user",
+    "validCode",
+    "video",
+    "warning",
+    "wechat",
+    "wecom",
+    "zip",
 ];
 
 /// 纯函数：DB 里 C/M 行的 icon 集合 → 精灵图未登记的未知名（去重、字典序）。
@@ -1259,8 +1354,8 @@ mod menu_icon_audit_tests {
     #[test]
     fn unknown_menu_icons_names_only_unregistered_and_ignores_placeholders() {
         let icons = vec![
-            Some("dashboard".to_string()), // 合法
-            Some("component".to_string()), // 合法（回退图标自身）
+            Some("dashboard".to_string()),          // 合法
+            Some("component".to_string()),          // 合法（回退图标自身）
             Some("definitely-missing".to_string()), // 未知名 —— 证伪核心：格式完全合法，只有集合差能抓
             Some("ghost-icon-xyz".to_string()),     // 另一个未知名
             Some("definitely-missing".to_string()), // 重复 —— 须去重
@@ -1271,7 +1366,10 @@ mod menu_icon_audit_tests {
         ];
         assert_eq!(
             unknown_menu_icons(&icons),
-            vec!["definitely-missing".to_string(), "ghost-icon-xyz".to_string()],
+            vec![
+                "definitely-missing".to_string(),
+                "ghost-icon-xyz".to_string()
+            ],
             "未知名须去重+字典序；占位/NULL/合法名不得进入"
         );
     }
@@ -1283,10 +1381,7 @@ mod menu_icon_audit_tests {
             Some("user".to_string()),
             Some("system".to_string()),
         ];
-        assert!(
-            unknown_menu_icons(&icons).is_empty(),
-            "全部合法时不应告警"
-        );
+        assert!(unknown_menu_icons(&icons).is_empty(), "全部合法时不应告警");
     }
 }
 

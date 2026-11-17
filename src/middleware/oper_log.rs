@@ -2057,7 +2057,10 @@ mod tests {
         let text = crate::common::prod_scan::prod_file("src/middleware/oper_log.rs", &cfg).text();
         // 采集面自证：生产码里恰好两处 to_bytes（请求体 + 响应体）
         let to_bytes_sites = text.matches("to_bytes(").count();
-        assert_eq!(to_bytes_sites, 2, "生产码应有请求体/响应体两处 to_bytes，实测 {to_bytes_sites}");
+        assert_eq!(
+            to_bytes_sites, 2,
+            "生产码应有请求体/响应体两处 to_bytes，实测 {to_bytes_sites}"
+        );
         // 失败原因必须被带出：两处 Some(e.to_string())
         let carried = text.matches("Some(e.to_string())").count();
         assert!(
@@ -2067,12 +2070,20 @@ mod tests {
         // 两个日志字段都必须落哨兵（下限 2，且必须在 oper_param / json_result 的赋值窗口内）
         let sentinel = "unreadable_sentinel(";
         let sites = text.matches(sentinel).count();
-        assert!(sites >= 2, "oper_param 与 json_result 都必须落读取失败哨兵，实测 {sites}");
+        assert!(
+            sites >= 2,
+            "oper_param 与 json_result 都必须落读取失败哨兵，实测 {sites}"
+        );
 
         // 逐处校验：`let <field> = match &..._err { Some(err) => unreadable_sentinel ... }`。
         // 必须锚到 `= match`（oper_param 在"超大请求体"分支还有一个 format! 赋值，是合法旁路）。
-        for (field, matcher) in [("oper_param", "let oper_param = match &read_err"),
-                                ("json_result_raw", "let json_result_raw = match &resp_read_err")] {
+        for (field, matcher) in [
+            ("oper_param", "let oper_param = match &read_err"),
+            (
+                "json_result_raw",
+                "let json_result_raw = match &resp_read_err",
+            ),
+        ] {
             let at = text
                 .find(matcher)
                 .unwrap_or_else(|| panic!("日志字段 {field} 的 match 赋值处消失"));
@@ -2086,7 +2097,10 @@ mod tests {
         }
         // 合成双向：把一处的哨兵分支换成空串必须被点名（判据不得恒绿）
         let broken = text.replacen(
-            concat!("Some(err) => crate::common::outbound_error_body::", "unreadable_sentinel(err)"),
+            concat!(
+                "Some(err) => crate::common::outbound_error_body::",
+                "unreadable_sentinel(err)"
+            ),
             "Some(_err) => String::new()",
             1,
         );

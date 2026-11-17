@@ -206,7 +206,7 @@ impl SysPatService {
         // 闸按 user_id 分片：不同用户互不阻塞；平台与租户路径对同一用户也落同一条键。
         let key = crate::common::write_guard::pat_create_key(user_id);
         crate::common::write_guard::with_write_guard(
-            self.store.as_ref(),
+            &self.store,
             &key,
             PAT_CREATE_LOCK_TTL_SECS,
             || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),

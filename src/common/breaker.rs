@@ -117,7 +117,11 @@ enum BreakerState {
     /// 打开：冷却期内一律不放行；记录打开时刻用于判定到期。
     Open { opened_at: Instant },
     /// 半开：冷却到期后**只放行一次探测**（`probe_pending` 为真表示已有探测在途）。
-    HalfOpen { probe_pending: bool },
+    /// `since` 记录进入半开的时刻，用于探测在途被取消后的**超时自愈**（b184）——
+    /// 承载探测的 future 被 drop（超时/进程收尾）时 `record_at` 永不调用，没有 `since`
+    /// 就无法区分"探测还在飞"与"探测已丢失"，`probe_pending` 会永久卡 true 让该 URL
+    /// 出站静默停摆。
+    HalfOpen { probe_pending: bool, since: Instant },
 }
 
 /// **可测纯核**：不依赖全局、不依赖 tokio，`now: Instant` 由调用方显式传入。
@@ -165,6 +169,7 @@ impl BreakerRegistry {
                         url.to_string(),
                         BreakerState::HalfOpen {
                             probe_pending: true,
+                            since: now,
                         },
                     );
                     true
@@ -174,16 +179,33 @@ impl BreakerRegistry {
             }
             Some(BreakerState::HalfOpen {
                 probe_pending: true,
-            }) => false, // 探测在途，不放行
+                since,
+            }) => {
+                // b184：探测在途超过一个冷却周期仍无 record_at ⇒ 探测 future 已被取消
+                // （超时/进程收尾），reset 成 Open 重新计时，让下一个周期能再探测。
+                // 不放行本次（避免探测风暴），但保证通道不会永久停摆。
+                if now.duration_since(since) >= self.cooldown {
+                    states.insert(url.to_string(), BreakerState::Open { opened_at: now });
+                    tracing::warn!(
+                        host = %host_of(url),
+                        "出站熔断探测超时自愈（探测 future 被取消，重新进入冷却）"
+                    );
+                }
+                false
+            }
             Some(BreakerState::HalfOpen {
                 probe_pending: false,
+                ..
             }) => {
                 // 理论不可达（半开态要么在放行时置 pending，要么立即转 Closed/Open）；
-                // 保守起见：补放行一次。
+                // 保守起见：补放行一次，并把自愈时钟刷新到 now——否则会沿用旧的 since，
+                // 若它已超过一个冷却周期，下次 try_acquire 会立刻把刚放行的探测误判成
+                // "超时自愈"而 reset 回 Open（与"补放行一次探测"的语义自相矛盾）。
                 states.insert(
                     url.to_string(),
                     BreakerState::HalfOpen {
                         probe_pending: true,
+                        since: now,
                     },
                 );
                 true
@@ -382,6 +404,36 @@ mod tests {
         assert!(
             !reg.try_acquire_at(url, t1),
             "探测在途时再调必须 false（半开只放一个探测）"
+        );
+    }
+
+    /// 3b（b184）：探测 future 被取消（超时/进程收尾）⇒ `record_at` 永不调用 ⇒
+    /// `probe_pending` 不能永久卡 true；超过一个冷却周期后必须自愈（重新 Open 计时，
+    /// 下一个周期能再探测），否则该 URL 出站永久静默停摆。
+    #[test]
+    fn test_cancelled_probe_self_heals_after_cooldown() {
+        let cooldown_secs = 30;
+        let reg = on(3, cooldown_secs);
+        let t0 = Instant::now();
+        let url = "https://hook.example.com/probe-cancelled";
+        for _ in 0..3 {
+            reg.record_at(url, false, t0);
+        }
+        let t_probe = t0 + Duration::from_secs(cooldown_secs);
+        assert!(reg.try_acquire_at(url, t_probe), "冷却到期放行探测");
+        // 探测 future 在此后被丢弃——没有 record_at。探测在途期间恒 false。
+        assert!(!reg.try_acquire_at(url, t_probe + Duration::from_secs(1)));
+        // 超过一个冷却周期 ⇒ 自愈：状态重置为 Open 重新计时，本次仍 false（避免探测风暴）
+        let t_heal = t_probe + Duration::from_secs(cooldown_secs);
+        assert!(
+            !reg.try_acquire_at(url, t_heal),
+            "探测超时自愈时应重置冷却、本次不放行"
+        );
+        // 再过一个完整冷却周期 ⇒ 能再次探测（通道恢复，不再永久停摆）
+        let t_retry = t_heal + Duration::from_secs(cooldown_secs);
+        assert!(
+            reg.try_acquire_at(url, t_retry),
+            "自愈后必须能再次探测，不得永久锁死"
         );
     }
 

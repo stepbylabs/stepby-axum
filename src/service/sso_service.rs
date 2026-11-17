@@ -2142,7 +2142,11 @@ impl SsoService {
             return Ok(Vec::new());
         };
         // b181：post_logout_redirect_uri 校验也是授权边界，解码失败必须留痕（fail-closed 不变）
-        Ok(decode_authz_list(&c.redirect_uris, "redirect_uris", &c.client_id))
+        Ok(decode_authz_list(
+            &c.redirect_uris,
+            "redirect_uris",
+            &c.client_id,
+        ))
     }
 
     // -------------------- 自助授权管理（v4-R8） --------------------
@@ -4201,8 +4205,14 @@ mod tests {
         // 展示豁免区：这些函数只把字段拼进 VO/DTO 给人看，折空不改任何放行判定。
         // 每个豁免带理由，且签名必须仍在文本里存在（失效的豁免要报撤销）。
         const DISPLAY_FNS: &[(&str, &str)] = &[
-            ("fn list_user_grants(", "已授权应用列表：仅展示 scope 快照，不参与放行判定"),
-            ("fn client_to_vo(", "客户端详情 VO：字段仅展示，判定另走 decode_authz_list"),
+            (
+                "fn list_user_grants(",
+                "已授权应用列表：仅展示 scope 快照，不参与放行判定",
+            ),
+            (
+                "fn client_to_vo(",
+                "客户端详情 VO：字段仅展示，判定另走 decode_authz_list",
+            ),
         ];
         // 纯判据：文本里 `from_str(&...).unwrap_or_default()` 落在展示豁免区外 ⇒ 点名。
         // 真实树与合成夹具共用同一份实现（判据不得有两套口径）。
@@ -4223,10 +4233,7 @@ mod tests {
             let mut cursor = 0usize;
             while let Some(p) = text[cursor..].find(fold) {
                 let abs = cursor + p;
-                let semi = text[abs..]
-                    .find(';')
-                    .map(|i| abs + i)
-                    .unwrap_or(text.len());
+                let semi = text[abs..].find(';').map(|i| abs + i).unwrap_or(text.len());
                 let stmt = &text[abs..semi];
                 if stmt.contains(needle_default)
                     && !exempt.iter().any(|(s, e)| abs >= *s && abs < *e)
@@ -4256,7 +4263,10 @@ mod tests {
         );
         // must-hit：两个展示函数必须仍在真实文本里（删掉它们会让豁免静默失效）
         for (sig, _) in DISPLAY_FNS {
-            assert!(text.contains(sig), "展示豁免函数 {sig} 从生产码消失（应同步撤销豁免）");
+            assert!(
+                text.contains(sig),
+                "展示豁免函数 {sig} 从生产码消失（应同步撤销豁免）"
+            );
         }
         let violations = silent_fold_violations(&text);
         assert!(
@@ -4266,16 +4276,16 @@ mod tests {
         );
 
         // 合成双向：① 展示区外的裸解码必须被点名；② 展示区内的同形状不得误报。
-        let sfc = |sig: &str, body: &str| {
-            format!("{sig} {{\n  {body}\n}}\n\nfn next_fn() {{}}")
-        };
+        let sfc = |sig: &str, body: &str| format!("{sig} {{\n  {body}\n}}\n\nfn next_fn() {{}}");
         let bad = sfc(
             "fn authorize()",
             "let whitelist: Vec<String> = serde_json::from_str(&client.redirect_uris).unwrap_or_default();",
         );
         let bad_out = silent_fold_violations(&bad);
         assert!(
-            bad_out.iter().any(|m| m.contains("authorize") || m.contains("from_str")),
+            bad_out
+                .iter()
+                .any(|m| m.contains("authorize") || m.contains("from_str")),
             "合成坏形状（授权判定区的裸解码）必须被点名，实际：{bad_out:?}"
         );
         let good = sfc(

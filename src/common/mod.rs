@@ -31,9 +31,11 @@ pub mod features;
 pub mod flow_graph;
 // 请求路径已持有锁的 RAII 守卫（显式释放优先，Drop 兜底；handler future 可被丢弃）
 pub mod held_lock;
+// b184：已抢占的幂等槽位 RAII 守卫（成功保留 / 失败删除 / 取消 Drop 兜底删除）
 pub mod http_download;
 pub mod http_status;
 pub mod i18n;
+pub mod idempotency_slot;
 pub mod image;
 // 序列化出「一段 JSON 文本」这一步失败的单一通道（脱敏出口绝不交原文、落库空载荷必须点名）
 pub mod json_text;

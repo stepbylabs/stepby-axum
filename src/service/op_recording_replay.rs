@@ -355,7 +355,7 @@ impl OpRecordingReplayService {
         let key = crate::common::write_guard::recording_replay_key(recording_id);
         let total = steps.len() as i32;
         let (task, run) = crate::common::write_guard::with_write_guard(
-            state.store.as_ref(),
+            &state.store,
             &key,
             REPLAY_START_LOCK_TTL_SECS,
             || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
@@ -1882,9 +1882,7 @@ mod tests {
         let text =
             crate::common::prod_scan::prod_file("src/service/op_recording_replay.rs", &cfg).text();
         // 采集面自证：必须在 run_one 里找到 chunk 循环（取不到 = 扫描坏了，不得判"无违规"）
-        let run_one_at = text
-            .find("async fn run_one(")
-            .expect("run_one 必须存在");
+        let run_one_at = text.find("async fn run_one(").expect("run_one 必须存在");
         let chunk_at = text[run_one_at..]
             .find("body.chunk()")
             .expect("run_one 里必须存在响应体 chunk 读取");
@@ -2045,9 +2043,8 @@ mod tests {
             exclude: &[],
             roots: &["src/service"],
         };
-        let text = crate::common::prod_scan::prod_file(
-            "src/service/op_recording_replay.rs", &cfg,
-        ).text();
+        let text =
+            crate::common::prod_scan::prod_file("src/service/op_recording_replay.rs", &cfg).text();
         // ① 真相点：run_one 里 send 后必须有主出站的三态记录（ok + timeout/error 两分支 = 2 处调用）
         let main_record = "record_outbound(\n                \"recording_replay\",";
         let n_main = text.matches(main_record).count();
@@ -2063,11 +2060,7 @@ mod tests {
             "recording_replay 不得再叠 OutboundGuard（Drop 双计 + 未出网记 error）"
         );
         // ③ 合成双向：把一处 send 后记录换成 Guard 形状，①②必须同时判否
-        let broken = text.replacen(
-            main_record,
-            guard,
-            1,
-        );
+        let broken = text.replacen(main_record, guard, 1);
         assert!(
             broken.matches(main_record).count() < n_main && broken.contains(guard),
             "合成：把 send 记录换成 Guard 后，主记录数必须减少且 Guard 出现（判据不得恒绿）"

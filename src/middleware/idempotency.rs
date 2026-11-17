@@ -186,28 +186,23 @@ pub async fn idempotency_middleware(
             .into_response();
     }
 
-    // 6. 首次请求，放行执行
-    //    注意：不缓存响应结果（简化实现）。如需缓存，可在 next.run(req).await 后
-    //    将响应体存入 Redis，重复请求时直接返回缓存响应。
-    //    当前实现仅做"拦截重复请求"，符合防重复提交的核心目标。
-    //
-    //    P1 修复：请求失败（4xx/5xx）时释放幂等槽位，允许客户端使用相同 key 重试。
-    //    幂等性的核心目标是"允许客户端安全重试"，若失败请求仍占用槽位 24 小时，
-    //    客户端无法重试失败操作（如参数校验失败、权限不足、内部错误），违背语义。
-    //    仅对成功响应（2xx）保留槽位，防止真正的重复提交。
+    // 6. 首次请求，放行执行。
+    //    P1 修复（b184）：用 IdempotencySlot RAII 守卫管理槽位结局，而非在 await 之后手写 DEL。
+    //    handler future 可被丢弃（客户端断开 / 120s 止损层 / 进程收尾）——旧写法停在
+    //    `next.run().await` 上时 DEL 永不执行，槽位挂满 TTL(24h)，客户端同 key 重试一律 409，
+    //    而第一次请求从未成功完成。守卫语义：成功 keep（保留满 TTL，防真重复提交）、
+    //    失败 release（删除，允许重试）、取消 Drop 兜底（spawn 后台删除）——与 held_lock 同族。
+    let mut slot = crate::common::idempotency_slot::IdempotencySlot::new(
+        state.store.clone(),
+        redis_key.clone(),
+    );
     let response = next.run(req).await;
     let status = response.status();
-    if !status.is_success() {
-        // 失败响应释放槽位，允许客户端重试
-        // best-effort：DEL 失败不影响响应返回，槽位会在 TTL 后自动过期
-        if let Err(e) = state.store.del(std::slice::from_ref(&redis_key)).await {
-            tracing::warn!(
-                error = %e,
-                redis_key = %redis_key,
-                status = %status.as_u16(),
-                "幂等槽位 DEL 失败，槽位将在 TTL 后自动过期"
-            );
-        }
+    if status.is_success() {
+        slot.keep();
+    } else {
+        // 失败响应释放槽位，允许客户端重试（best-effort：DEL 失败只告警，TTL 兜底）
+        slot.release().await;
     }
     response
 }

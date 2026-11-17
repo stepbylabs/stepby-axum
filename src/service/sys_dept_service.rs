@@ -534,7 +534,7 @@ impl SysDeptService {
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.dept.not_found")))?;
         let key = crate::common::write_guard::dept_tree_key(lock_tid);
         crate::common::write_guard::with_write_guard(
-            self.store.as_ref(),
+            &self.store,
             &key,
             DEPT_TREE_LOCK_TTL_SECS,
             || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),

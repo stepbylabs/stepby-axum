@@ -24,8 +24,10 @@
 //! **止损**，不是互斥窗口的长度依据——正常路径靠显式释放。
 
 use std::future::Future;
+use std::sync::Arc;
 
 use crate::common::error::ServiceError;
+use crate::common::idempotency_slot::HeldKeyLease;
 use crate::shared_store::SharedStore;
 
 /// 锁键的统一前缀。与 Redis 其他键族（`pat:` / `tenant:` / `session:` 等）分开命名，
@@ -52,8 +54,15 @@ pub fn recording_replay_key(recording_id: i64) -> String {
 /// 抢闸 → 执行 → 释放。`on_busy` 在闸已被占用时构造错误（调用方决定 409/429 与文案）。
 ///
 /// `fut` 是惰性的：抢闸失败时它**不会**被执行，所以不要在外面先做有副作用的准备动作。
+///
+/// **释放的正确性（b184）**：闸用一个 RAII 守卫持有——显式 `release().await` 在业务
+/// await 返回后删除闸并 disarm；若 `fut` 的 future 被丢弃（客户端断开 / router 的 120s
+/// 止损层 / 进程收尾），Drop 兜底会 spawn 一次后台删除。旧写法在 `fut.await` **之后**才
+/// 手写 `store.del(...)`，future 在 await 点被丢弃时那行永不执行 ⇒ 闸挂满 TTL（PAT 30s /
+/// 部门树 / 回放启动），期间该用户/租户/录制的所有写操作一律收到假 409，而并没有并发。
+/// 这与 `held_lock.rs` / `idempotency_slot.rs` 修的是同一族缺陷（共用 `HeldKeyLease`）。
 pub async fn with_write_guard<T, Fut, B>(
-    store: &dyn SharedStore,
+    store: &Arc<dyn SharedStore>,
     key: &str,
     ttl_secs: u64,
     on_busy: B,
@@ -74,12 +83,12 @@ where
         return Err(on_busy());
     }
 
+    // guard 持有 Arc 克隆：显式 release 与 Drop 兜底幂等共存，覆盖整个 await 窗口。
+    let mut guard = HeldKeyLease::new(store.clone(), key.to_string());
     let result = fut.await;
-
-    // 释放失败不是业务失败：TTL 会兜底，但必须留痕（否则「锁泄漏」只能靠下次操作失败才发现）。
-    if let Err(e) = store.del(&[key.to_string()]).await {
-        tracing::warn!(lock = key, error = %e, "写路径互斥闸释放失败（将随 TTL 过期）");
-    }
+    // 显式释放（best-effort：删除失败只告警、TTL 兜底）——disarm 后 Drop 不再重复删除。
+    // 写闸无论业务成功/失败都必须释放，因此这里无条件 release（不像幂等槽成功时 keep）。
+    guard.release().await;
     result
 }
 
@@ -95,13 +104,63 @@ mod tests {
         std::sync::Arc::new(LocalStore::new(db))
     }
 
+    /// b184：future 在业务 await 点被丢弃（客户端断开 / 120s 止损 / 进程收尾）时，
+    /// 闸必须由 Drop 兜底释放——否则该键挂满 TTL，期间所有写操作收到假 409。
+    /// 这是本批修复的核心证据：旧写法在 `fut.await` 之后才手写 `del`，被丢弃时永不执行。
+    #[tokio::test]
+    async fn cancelled_future_releases_guard_via_drop() {
+        let store = test_store().await;
+        let key = pat_create_key(99);
+
+        // 构造一个"抢到闸后停在 await 点永不返回"的 future，用 select! 在它占闸后主动丢弃。
+        // 用一个 oneshot 通知"业务体已进入"确保闸确实已被抢占，再 drop 整个 with_write_guard future。
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (never_tx, never_rx) = tokio::sync::oneshot::channel::<()>();
+        let _never_tx_keep = never_tx; // 保持 sender 存活 ⇒ never_rx.await 永不完成
+        {
+            let guard_future = with_write_guard(
+                &store,
+                &key,
+                30,
+                || ServiceError::new(429, "busy"),
+                async move {
+                    let _ = entered_tx.send(());
+                    let _ = never_rx.await; // 永远停在 await 点
+                    Ok::<_, ServiceError>(())
+                },
+            );
+            let pin = std::pin::pin!(guard_future);
+            // 驱动到"业务体已进入" ⇒ 闸已被抢，此时 drop
+            let _ = tokio::select! {
+                _ = pin => unreachable!("never_rx 不该完成"),
+                _ = entered_rx => {},
+            };
+            // pin 在此离开作用域被 drop ⇒ 内部 guard 的 Drop spawn 后台删除
+        }
+
+        // 轮询重抢（不用固定 sleep）：Drop 兜底的后台删除完成后必须能立刻再抢到。
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut reacquired = false;
+        while tokio::time::Instant::now() < deadline {
+            if store.set_nx_ex(&key, "1", 30).await.unwrap() {
+                reacquired = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            reacquired,
+            "future 被丢弃后闸必须由 Drop 兜底释放，否则该键在 TTL 内被假 409 锁死"
+        );
+    }
+
     /// 抢到闸时闭包被执行，且执行后闸被释放（同一键可以再次抢到）。
     #[tokio::test]
     async fn guard_runs_body_and_releases_afterwards() {
         let store = test_store().await;
         let key = pat_create_key(7);
         let value = with_write_guard(
-            store.as_ref(),
+            &store,
             &key,
             30,
             || ServiceError::bad_request("busy"),
@@ -129,7 +188,7 @@ mod tests {
         let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ran_in_body = ran.clone();
         let err = with_write_guard(
-            store.as_ref(),
+            &store,
             &key,
             30,
             || ServiceError::new(429, "busy"),
@@ -160,13 +219,9 @@ mod tests {
     async fn guard_releases_after_body_error() {
         let store = test_store().await;
         let key = pat_create_key(11);
-        let err = with_write_guard(
-            store.as_ref(),
-            &key,
-            30,
-            || ServiceError::new(429, "busy"),
-            async { Err::<i32, _>(ServiceError::bad_request("body failed")) },
-        )
+        let err = with_write_guard(&store, &key, 30, || ServiceError::new(429, "busy"), async {
+            Err::<i32, _>(ServiceError::bad_request("body failed"))
+        })
         .await
         .expect_err("闭包错误必须原样上抛");
         assert_eq!(err.code, 400, "上抛的必须是业务闭包自己的错误");
@@ -187,7 +242,7 @@ mod tests {
         // `DatabaseConnection` 是克隆共享同一连接池：关掉克隆即关掉整池，
         // 后续任何查询都会失败 —— 这就是真实的「存储不可用」断面。
         db.clone().close().await.expect("关闭连接池失败");
-        let store = LocalStore::new(db);
+        let store: Arc<dyn SharedStore> = std::sync::Arc::new(LocalStore::new(db));
 
         let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ran_in_body = ran.clone();
