@@ -128,6 +128,15 @@ impl DataRuleService {
                 "error.dataRule.in_value_required"
             )));
         }
+        // b185：like 是字面子串匹配，模式串只能来自 fixed 的 rule_value（前端仅在
+        // valueType=fixed 时才展示规则值输入框）。放行 like+非fixed 会在求值期退化成
+        // LIKE '%%' 匹配全部行——多规则 Condition::any() 以 OR 合并，一条放宽即整批
+        // 越权（跨用户/跨租户可见）。写入侧 fail-closed；空值由上面的 fixed_value_required 拦。
+        if dto.op == "like" && dto.value_type != "fixed" {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.dataRule.like_requires_fixed"
+            )));
+        }
         // b74 B2：`rule_value` 必须有长度上限。它不进 `like_escape`（那里的 100 字符兜底
         // 是给**不受信查询输入**用的；规则值里的 `%` 是管理员有意写的通配符，转义等于砍掉
         // like 规则能力）。但它会在求值期拼成 `LIKE '%<值>%'` 打在无索引列上 ⇒
@@ -383,7 +392,16 @@ impl DataRuleService {
                 "eq" => field_expr.eq(value_expr),
                 "ne" => field_expr.ne(value_expr),
                 "like" => {
-                    field_expr.like(format!("%{}%", r.rule_value.clone().unwrap_or_default()))
+                    // b185 fail-open 收口：like 是字面子串匹配，模式串必须来自 fixed 的
+                    // rule_value。旧实现直接用 rule_value.unwrap_or_default()，非 fixed 值类型
+                    // （current_user/current_tenant 等，前端不展示输入框）或空值都会拼成
+                    // LIKE '%%' 匹配全部行；Condition::any() 的 OR 语意下一条命中即放行全表
+                    // ⇒ 数据权限静默失效。与 in/current_dept 同口径：求不出有效约束就跳过。
+                    // 写入侧 validate_dto 已拒绝 like+非fixed 与 like+空值，这里防存量脏数据。
+                    if r.value_type != "fixed" || r.rule_value.as_deref().unwrap_or("").trim().is_empty() {
+                        continue;
+                    }
+                    field_expr.like(format!("%{}%", r.rule_value.as_deref().unwrap_or("")))
                 }
                 "gt" => field_expr.gt(value_expr),
                 "lt" => field_expr.lt(value_expr),
@@ -481,6 +499,37 @@ mod tests {
         // in + 有值 → 通过
         assert!(DataRuleService::validate_dto(&dto("in", "fixed", Some("1,2,3"))).is_ok());
         // 非 in 操作符不受此约束（current_tenant 无值仍合法）
+        assert!(DataRuleService::validate_dto(&dto("eq", "current_tenant", None)).is_ok());
+    }
+
+    /// b185：op=like 只接受 fixed 值类型——非 fixed（无 rule_value）在求值期会退化成
+    /// LIKE '%%' 匹配全部行，OR 合并下放宽整批数据面。写入侧必须 fail-closed。
+    #[test]
+    fn validate_like_requires_fixed_value_type() {
+        let dto = |op: &str, vt: &str, rv: Option<&str>| DataRuleDto {
+            rule_id: None,
+            rule_name: "t".into(),
+            table_name: "sys_user".into(),
+            field_name: "user_name".into(),
+            op: op.into(),
+            value_type: vt.into(),
+            rule_value: rv.map(|s| s.into()),
+            status: None,
+            role_ids: None,
+        };
+        // like + fixed + 非空：合法
+        assert!(DataRuleService::validate_dto(&dto("like", "fixed", Some("admin"))).is_ok());
+        // like + 非fixed（即便带 rule_value 也拒绝：前端不展示输入框，语义无意义且易退化成全匹配）
+        for vt in ["current_user", "current_dept", "current_dept_children", "current_tenant"] {
+            let err = DataRuleService::validate_dto(&dto("like", vt, None))
+                .expect_err("like + 非fixed 必须拒绝");
+            assert_eq!(err.code, 400);
+        }
+        // like + fixed + 空值：由 fixed_value_required 拦（不是误判成 like_requires_fixed）
+        let empty = DataRuleService::validate_dto(&dto("like", "fixed", None))
+            .expect_err("like + fixed + 空值必须拒绝");
+        assert_eq!(empty.code, 400);
+        // 非 like 操作符不受此约束：eq + current_tenant 无值仍合法
         assert!(DataRuleService::validate_dto(&dto("eq", "current_tenant", None)).is_ok());
     }
 

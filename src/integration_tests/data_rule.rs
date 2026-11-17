@@ -125,6 +125,78 @@ async fn test_data_rule_conditions_inject_and_evaluate() {
     );
 }
 
+/// b185 fail-open 回归：`like` 规则若 value_type≠fixed 或 rule_value 为空，求值期必须
+/// **跳过该规则**而不是拼成 LIKE '%%' 匹配全部行。直插脏数据绕过 validate_dto（模拟
+/// 存量库/遷移写入），验证求值侧的兜底；与写入侧单元测试构成双向。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_data_rule_like_dirty_rule_is_skipped_not_match_all() {
+    let ctx = TestContext::new().await;
+    let db = &ctx.state.db;
+    let backend = DatabaseBackend::Sqlite;
+
+    // 三条脏 like 规则，都挂在平台角色 2：
+    //  - 9201: like + current_tenant + NULL（非fixed，前端无输入框）
+    //  - 9202: like + fixed + '   '（空模式串）
+    //  - 9203: like + current_user + 'x'（非fixed，即便带值也跳过）
+    // 再配一条**生效**的 eq 规则 9204（user_name='stepby'）确保求值链本身没坏。
+    let rules: Vec<(i64, &str, &str, &str, &str, &str, Option<&str>)> = vec![
+        (9201, "脏-like-非fixed空值", "sys_user", "user_name", "like", "current_tenant", None),
+        (9202, "脏-like-fixed空模式", "sys_user", "user_name", "like", "fixed", Some("   ")),
+        (9203, "脏-like-非fixed带值", "sys_user", "user_name", "like", "current_user", Some("x")),
+        (9204, "生效-eq", "sys_user", "user_name", "eq", "fixed", Some("stepby")),
+    ];
+    for (id, name, table, field, op, vt, rv) in rules {
+        db.execute_raw(Statement::from_sql_and_values(
+            backend,
+            "INSERT OR IGNORE INTO sys_data_rule (rule_id, rule_name, table_name, field_name, op, value_type, rule_value, status, tenant_id, create_by, create_time, del_flag) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, '0', 0, 'admin', CURRENT_TIMESTAMP, '0')",
+            [
+                id.into(), name.into(), table.into(), field.into(), op.into(), vt.into(),
+                rv.map(|s| s.into()).unwrap_or(sea_orm::Value::String(None)),
+            ],
+        ))
+        .await
+        .expect("插入脏规则失败");
+        db.execute_raw(Statement::from_sql_and_values(
+            backend,
+            "INSERT OR IGNORE INTO sys_role_data_rule (role_id, rule_id) VALUES (?, ?)",
+            [2i64.into(), id.into()],
+        ))
+        .await
+        .expect("绑定角色失败");
+    }
+
+    let service = crate::service::data_rule_service::DataRuleService::new(std::sync::Arc::new(
+        ctx.state.db.clone(),
+    ));
+    let rule_ctx = crate::service::data_rule_service::DataRuleContext {
+        tenant_id: 0,
+        user_id: 1,
+        dept_id: Some(103),
+        dept_children: vec![103],
+    };
+    let cond = service
+        .build_conditions(&rule_ctx, "sys_user", &[2])
+        .await
+        .expect("求值失败")
+        .expect("有生效的 eq 规则，条件不应为 None");
+
+    let visible = crate::entity::sys_user::Entity::find()
+        .filter(crate::entity::sys_user::Column::DelFlag.eq("0"))
+        .filter(cond)
+        .all(db)
+        .await
+        .expect("带规则条件查询失败");
+    let names: Vec<&str> = visible.iter().map(|u| u.user_name.as_str()).collect();
+
+    // 关键断言：脏 like 规则被跳过，未把条件放宽成「全部可见」——只剩 eq 规则的 stepby。
+    assert_eq!(
+        names,
+        vec!["stepby"],
+        "脏 like 规则不得退化成 LIKE '%%' 放行全表，应只保留生效 eq 规则的结果: {names:?}"
+    );
+}
+
 /// 无规则场景：返回空 Condition，调用方查询行为与未接入一致（opt-in 渐进）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_data_rule_no_rules_is_noop() {

@@ -742,6 +742,7 @@ error:
     value_type_invalid: "Invalid value type: %{value}"
     fixed_value_required: "fixed value type requires a rule value"
     in_value_required: "in operator requires a comma-separated value list"
+    like_requires_fixed: "like operator only supports fixed value type (pattern must come from rule value)"
     value_too_long: "Rule value is too long (max 500 chars)"
     not_found: "Rule not found"
 
