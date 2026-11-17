@@ -1026,10 +1026,7 @@ mod tests {
         // 每条登记前缀都必须真被某个已知 perms 命中（登记了却没人用 ⇒ 剪除判据空转）
         for (key, prefixes) in DESIGNER_CAPABILITY_PERM_PREFIXES {
             for p in *prefixes {
-                assert_eq!(
-                    designer_capability_for(&format!("{p}list")).as_deref(),
-                    Some(*key)
-                );
+                assert_eq!(designer_capability_for(&format!("{p}list")), Some(*key));
             }
         }
     }
@@ -1852,7 +1849,7 @@ export const SIDE_THEME_OPTIONS = ['theme-auto', 'theme-dark', 'theme-light'] as
                         i += 1;
                     }
                 }
-                3 | 4 | 5 => {
+                3..=5 => {
                     out.push(c);
                     if c == '\\' {
                         if let Some(x) = n {

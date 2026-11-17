@@ -315,7 +315,10 @@ async fn test_data_rule_rejects_cross_tenant_role_binding() {
         .expect("查孤儿规则失败")
         .expect("COUNT 必有一行");
     let orphan_n: i64 = orphan.try_get::<i64>("", "n").expect("n 列应为整数");
-    assert_eq!(orphan_n, 0, "被拒的跨租保存不得留下孤儿规则，实际 {orphan_n} 条");
+    assert_eq!(
+        orphan_n, 0,
+        "被拒的跨租保存不得留下孤儿规则，实际 {orphan_n} 条"
+    );
 
     // ③ 平台操作者（tid=0）绑平台角色 ⇒ 必须成功（平台代管能力不被误伤）
     let ok = service.save(dto(vec![2]), 0, "admin").await;
