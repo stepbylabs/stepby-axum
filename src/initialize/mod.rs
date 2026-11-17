@@ -703,6 +703,13 @@ impl AppInitializer {
             .await
             .map_err(|e| anyhow::anyhow!("初始化多租户 Phase 3.5h 租户角色菜单治理失败: {}", e))?;
 
+        // 4.5zz b180 / N-177-B 余项：启动期菜单图标对账（仅告警不阻断）。
+        // 必须位于全部 ensure_* 菜单兜底之后——否则存量库后续兜底写入的图标不在本次对账
+        // 断面内，判据失真（与 3.5h 治理"收回类必须最后"同款顺序不变式）。
+        // 只查 C/M 行（页面/目录渲染图标），F 按钮的 icon 不渲染、不纳入（与前端守卫口径一致）。
+        // 手工建菜单/直改库写入的未知名静态守卫够不着，这里给数据面错误一个可观测落点。
+        menu_icon_startup_audit(&db).await;
+
         // 5. 提前创建 IP 归属地查询器和 IP 库管理 Service
         // 原因：scheduler 需要在闭包内调用 IpLocationService::update_now，
         // 而 IpLocator 又需要被 AppState 共享，故提前创建后同时注入 scheduler 和 AppState

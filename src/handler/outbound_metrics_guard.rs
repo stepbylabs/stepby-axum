@@ -179,13 +179,16 @@ mod outbound_metrics_guard_lock {
             "try_new",
             Disposition::Caller("src/storage/mod.rs", "storage:"),
         ),
-        // 操作录制回放（b147）：客户端在 `execute_steps` 里构造一次、逐步骤复用；
-        // 结局由同函数循环体里的 `OutboundGuard::start("recording_replay")` 逐步记账
-        // （一次回放 = N 条 outbound 事实，放在 run_one 里会让"构造失败"也记成出站）。
+        // 操作录制回放（b147 建，b181 收口）：reqwest::Client 在 `execute_steps` 构造一次、
+        // 逐步骤复用；唯一记账点在同文件 `run_one` 的 `req.send()` 之后，显式三态记一条
+        // `record_outbound("recording_replay", ok|error|timeout, …)`——只在真正出网时记，
+        // 构造/render/substitute 阶段失败不出网就不记（无幽灵出站）。
+        // 此前 execute_steps 里另叠一枚 OutboundGuard，Drop 再记一条 ⇒ 真实出站双计；
+        // b181 删 Guard，构造点仍登记在 execute_steps，记账在同文件别处 ⇒ SameFile。
         (
             "src/service/op_recording_replay.rs",
             "execute_steps",
-            Disposition::ThisFn(r#"OutboundGuard::start("recording_replay")"#),
+            Disposition::SameFile(r#"record_outbound("recording_replay""#),
         ),
     ];
 

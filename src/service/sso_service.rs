@@ -749,8 +749,9 @@ impl SsoService {
         }
 
         let whitelist: Vec<String> =
-            serde_json::from_str(&client.redirect_uris).unwrap_or_default();
-        let client_scopes: Vec<String> = serde_json::from_str(&client.scopes).unwrap_or_default();
+            decode_authz_list(&client.redirect_uris, "redirect_uris", &client.client_id);
+        let client_scopes: Vec<String> =
+            decode_authz_list(&client.scopes, "scopes", &client.client_id);
 
         // 3. redirect_uri 解析（精确匹配白名单）；缺失/不匹配均不可信 → 硬错误，
         //    遵循 RFC 6749 §4.1.2.1：redirect_uri 缺失或不匹配时 MUST NOT 自动回跳。
@@ -848,7 +849,8 @@ impl SsoService {
             let need = match granted {
                 None => true,
                 Some(row) => {
-                    let gv: Vec<String> = serde_json::from_str(&row.scopes).unwrap_or_default();
+                    let gv: Vec<String> =
+                        decode_authz_list(&row.scopes, "consent.scopes", &client.client_id);
                     !scopes_subset(&requested, &gv)
                 }
             };
@@ -930,7 +932,7 @@ impl SsoService {
             return Ok(None);
         };
         let whitelist: Vec<String> =
-            serde_json::from_str(&client.redirect_uris).unwrap_or_default();
+            decode_authz_list(&client.redirect_uris, "redirect_uris", &client.client_id);
         Ok(self.resolve_redirect_uri(params.redirect_uri.as_deref(), &whitelist))
     }
 
@@ -997,8 +999,9 @@ impl SsoService {
             )));
         }
         let whitelist: Vec<String> =
-            serde_json::from_str(&client.redirect_uris).unwrap_or_default();
-        let client_scopes: Vec<String> = serde_json::from_str(&client.scopes).unwrap_or_default();
+            decode_authz_list(&client.redirect_uris, "redirect_uris", &client.client_id);
+        let client_scopes: Vec<String> =
+            decode_authz_list(&client.scopes, "scopes", &client.client_id);
         let redirect_uri = self
             .resolve_redirect_uri(dto.redirect_uri.as_deref(), &whitelist)
             .ok_or_else(|| {
@@ -1274,7 +1277,7 @@ impl SsoService {
         config: &SsoConfig,
     ) -> Result<Option<(String, u64)>, OidcError> {
         let grant_types: Vec<String> =
-            serde_json::from_str(&client.grant_types).unwrap_or_default();
+            decode_authz_list(&client.grant_types, "grant_types", &client.client_id);
         if !grant_types.iter().any(|g| g == "refresh_token") {
             return Ok(None);
         }
@@ -2138,7 +2141,8 @@ impl SsoService {
         let Some(c) = self.client_repo.find_by_client_id(client_id).await? else {
             return Ok(Vec::new());
         };
-        Ok(serde_json::from_str(&c.redirect_uris).unwrap_or_default())
+        // b181：post_logout_redirect_uri 校验也是授权边界，解码失败必须留痕（fail-closed 不变）
+        Ok(decode_authz_list(&c.redirect_uris, "redirect_uris", &c.client_id))
     }
 
     // -------------------- 自助授权管理（v4-R8） --------------------
@@ -3040,6 +3044,28 @@ fn log_revoke_tally(action: &str, tally: &RevokeTally) {
         );
     } else if tally.revoked > 0 {
         tracing::info!(action, detail = %tally.detail(), "SSO 存量令牌按客户端吊销完成");
+    }
+}
+
+/// 授权边界的 JSON 列表解码（b181）：解码失败**不能与"真的没配"同形且静默**。
+///
+/// 这些字段（redirect_uris / scopes / grant_types / 同意记录的 scopes）决定放行判据：
+/// `unwrap_or_default()` 会把"库里的 JSON 坏了"折成空集合，与"本来就没配"逐字节同形且零日志，
+/// 一旦授权整体失效，运维没有任何可行动线索（分不清是数据坏了还是没配）。
+/// 本函数保持原有 fail-closed 语义（失败仍返回空，绝不放大授权），只补一条带 client_id
+/// 与字段名的 WARN 留痕——把"配置损坏"与"未配置"从可观测面分开。不做 `.await`，不改变控制流。
+fn decode_authz_list(raw: &str, field: &str, client_id: &str) -> Vec<String> {
+    match serde_json::from_str::<Vec<String>>(raw) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(
+                client_id = %client_id,
+                field = %field,
+                error = %e,
+                "SSO 授权边界 JSON 列表解码失败，按空集合 fail-closed 处理（请核对该客户端落库数据）"
+            );
+            Vec::new()
+        }
     }
 }
 
@@ -4164,6 +4190,101 @@ mod tests {
         assert!(
             !body.contains(concat!("let _: ", "Result<")),
             "吊销段不得再用 `let _: Result` 吞掉共享态失败"
+        );
+    }
+
+    /// b181：授权边界的 JSON 列表解码失败必须与"没配"分开留痕，不得静默折叠。
+    /// 生产码里决定放行判据的解码必须走 `decode_authz_list`（内含 WARN），
+    /// 只有 `client_to_vo` 的展示解码容许 `unwrap_or_default`（不改任何判定，且 VO 只给人看）。
+    #[test]
+    fn authz_boundary_decoding_never_folds_errors_silently() {
+        // 展示豁免区：这些函数只把字段拼进 VO/DTO 给人看，折空不改任何放行判定。
+        // 每个豁免带理由，且签名必须仍在文本里存在（失效的豁免要报撤销）。
+        const DISPLAY_FNS: &[(&str, &str)] = &[
+            ("fn list_user_grants(", "已授权应用列表：仅展示 scope 快照，不参与放行判定"),
+            ("fn client_to_vo(", "客户端详情 VO：字段仅展示，判定另走 decode_authz_list"),
+        ];
+        // 纯判据：文本里 `from_str(&...).unwrap_or_default()` 落在展示豁免区外 ⇒ 点名。
+        // 真实树与合成夹具共用同一份实现（判据不得有两套口径）。
+        fn silent_fold_violations(text: &str) -> Vec<String> {
+            let mut exempt: Vec<(usize, usize)> = Vec::new();
+            for (sig, why) in DISPLAY_FNS {
+                assert!(!why.is_empty(), "展示豁免必须带理由");
+                // 合成夹具里豁免函数可以不存在（此时没有豁免区）；真实树另用 must-hit 钉住。
+                if let Some(at) = text.find(sig) {
+                    let rest = &text[at..];
+                    let end = at + rest.find("\nfn ").unwrap_or(rest.len());
+                    exempt.push((at, end));
+                }
+            }
+            let fold = concat!("from_str", "(", "&"); // 拆开，避免判据字面量被自己扫到
+            let needle_default = "unwrap_or_default()";
+            let mut out: Vec<String> = Vec::new();
+            let mut cursor = 0usize;
+            while let Some(p) = text[cursor..].find(fold) {
+                let abs = cursor + p;
+                let semi = text[abs..]
+                    .find(';')
+                    .map(|i| abs + i)
+                    .unwrap_or(text.len());
+                let stmt = &text[abs..semi];
+                if stmt.contains(needle_default)
+                    && !exempt.iter().any(|(s, e)| abs >= *s && abs < *e)
+                {
+                    let line = text[..abs].chars().filter(|c| *c == '\n').count() + 1;
+                    out.push(format!("L{line}: {}", stmt.trim()));
+                }
+                cursor = abs + fold.len();
+            }
+            out
+        }
+
+        let cfg = crate::common::prod_scan::Scan {
+            strip_test_code: true,
+            comments: crate::common::prod_scan::Comments::Blank,
+            include_integration_tests: false,
+            exclude: &[],
+            roots: &["src/service"],
+        };
+        let text = crate::common::prod_scan::prod_file("src/service/sso_service.rs", &cfg).text();
+        // 采集面自证：helper 必须存在且调用点达到下限（防"整段删掉"恒绿）
+        let call_sites = text.matches("decode_authz_list(").count();
+        assert!(
+            call_sites >= 8,
+            "授权边界解码调用点应 >= 8（含 helper 定义 1 处），实测 {call_sites}——\
+             采集面坏了或有人绕开了 helper，不得据此判无违规"
+        );
+        // must-hit：两个展示函数必须仍在真实文本里（删掉它们会让豁免静默失效）
+        for (sig, _) in DISPLAY_FNS {
+            assert!(text.contains(sig), "展示豁免函数 {sig} 从生产码消失（应同步撤销豁免）");
+        }
+        let violations = silent_fold_violations(&text);
+        assert!(
+            violations.is_empty(),
+            "授权边界解码失败被静默折成默认值（应走 decode_authz_list 留 WARN）：\n{}",
+            violations.join("\n")
+        );
+
+        // 合成双向：① 展示区外的裸解码必须被点名；② 展示区内的同形状不得误报。
+        let sfc = |sig: &str, body: &str| {
+            format!("{sig} {{\n  {body}\n}}\n\nfn next_fn() {{}}")
+        };
+        let bad = sfc(
+            "fn authorize()",
+            "let whitelist: Vec<String> = serde_json::from_str(&client.redirect_uris).unwrap_or_default();",
+        );
+        let bad_out = silent_fold_violations(&bad);
+        assert!(
+            bad_out.iter().any(|m| m.contains("authorize") || m.contains("from_str")),
+            "合成坏形状（授权判定区的裸解码）必须被点名，实际：{bad_out:?}"
+        );
+        let good = sfc(
+            DISPLAY_FNS[1].0,
+            "let scopes: Vec<String> = serde_json::from_str(&m.scopes).unwrap_or_default();",
+        );
+        assert!(
+            silent_fold_violations(&good).is_empty(),
+            "展示区的同形状不得误报（否则为安全把合法值也挡掉）"
         );
     }
 }

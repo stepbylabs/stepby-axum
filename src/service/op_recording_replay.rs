@@ -44,7 +44,6 @@ use crate::common::i18n::pick;
 use crate::entity::sys_op_recording_run::{ActiveModel as RunActiveModel, Model as RunModel};
 use crate::entity::sys_op_recording_step::Model as StepModel;
 use crate::entity::sys_task::Model as SysTaskModel;
-use crate::observability::metrics::OutboundGuard;
 use crate::repository::op_recording::OpRecordingRepository;
 use crate::service::op_recording::{
     OpRecordingService, extract_json_path, parse_extract_rules, redact_json_like, substitute_vars,
@@ -926,14 +925,14 @@ async fn execute_steps(
         }
 
         let started = Instant::now();
-        // 每一步都出网一次 ⇒ 一个 guard 记一条 `stepby_outbound_requests_total{component="recording_replay"}`
-        // 与一次耗时。不放 `run_one` 里是因为"一次回放 N 次出站"才是观测单位：
-        // 放在这里既能逐步骤看 latency，也不会把"构造失败"误记成一次成功出站。
-        let mut outbound = OutboundGuard::start("recording_replay");
+        // b181：出站指标的唯一真相点在 `run_one` 的 `req.send()` 之后（显式三态
+        // ok/error/timeout，且只在真正出网时记）。此前这里还叠了一枚 OutboundGuard，
+        // Drop 无条件再记一条 ⇒ 每次真实出站双计，且 validate/render/substitute 阶段
+        // 尚未出网就失败的步骤也被记成 error 出站（幽灵事实）。删 Guard 后：
+        // 出网记一条、未出网不记，指标口径与真实入口一致。
         let outcome = match run_one(&client, &base, &token, st, &mut vars, options.timeout()).await
         {
             Ok((status, excerpt)) => {
-                outbound.succeeded();
                 let expect_ok = match st.expect_status {
                     Some(exp) => status == exp,
                     None => (200..400).contains(&status),
@@ -1207,7 +1206,7 @@ async fn run_one(
             Ok(None) => break,
             Err(e) => {
                 // b178：此前 `Err(_) => break` 把"响应体读取中断"折成"响应到此为止"——
-                // 无 WARN、无指标，而调用方 OutboundGuard 因 run_one 返回 Ok 仍记 outcome=ok，
+                // 无 WARN、无指标，而主出站结局（run_one 的 send 后显式记录）仍记 ok，
                 // 于是一次导致后续变量抽取连锁失败的故障在可观测面上**完全消失**（b155-157
                 // "读失败不得折成正常值"族在本模块的漏网点）。按故障面分桶记一条子阶段结局：
                 // component 加 `:body_read` 后缀带 op（b72），不扩 outcome 枚举；WARN 带 step
@@ -1869,7 +1868,7 @@ mod tests {
     /// 接线反查：`start` 必须是唯一进入回放启动闸的入口，且判据读必须在闸内。
     ///
     /// b178：响应体流式读取的 `Err` 分支不得再是裸 `break`——那会把"读取中断"折成
-    /// "响应正常结束"，且调用方的 OutboundGuard 因 run_one 返回 Ok 记 outcome=ok，
+    /// "响应正常结束"，而主出站结局（run_one 的 send 后显式记录）仍记 ok，
     /// 故障在可观测面完全消失。判据取 run_one 里的 chunk 循环窗口，名由生产码派生。
     #[test]
     fn replay_body_read_error_is_observed_not_folded_into_success() {
@@ -2032,6 +2031,46 @@ mod tests {
         assert!(
             body.contains("RunColumn::RecordingId.eq(recording_id)"),
             "判据必须显式按录制 ID 过滤（否则一次全表 running 会误伤所有录制）"
+        );
+    }
+
+    /// b181：回放出站指标只能由 run_one 的 send 后显式三态记录产出（一次出网一条），
+    /// 不得再叠 OutboundGuard——Guard 的 Drop 会无条件再记一条，且把未出网失败记成 error。
+    #[test]
+    fn replay_outbound_is_recorded_once_at_send_not_by_a_guard() {
+        let cfg = crate::common::prod_scan::Scan {
+            strip_test_code: true,
+            comments: crate::common::prod_scan::Comments::Blank,
+            include_integration_tests: false,
+            exclude: &[],
+            roots: &["src/service"],
+        };
+        let text = crate::common::prod_scan::prod_file(
+            "src/service/op_recording_replay.rs", &cfg,
+        ).text();
+        // ① 真相点：run_one 里 send 后必须有主出站的三态记录（ok + timeout/error 两分支 = 2 处调用）
+        let main_record = "record_outbound(\n                \"recording_replay\",";
+        let n_main = text.matches(main_record).count();
+        assert!(
+            n_main == 2,
+            "run_one 的 send 结局分支应各有 1 处主出站记录（Ok + Err），实测 {n_main}——\
+             多一处即双计、少一处即漏记"
+        );
+        // ② 不得有同名 Guard 记账（Drop 会无条件再记一次 + 幽灵出站）
+        let guard = concat!("OutboundGuard::start", "(\"recording_replay\")");
+        assert!(
+            !text.contains(guard),
+            "recording_replay 不得再叠 OutboundGuard（Drop 双计 + 未出网记 error）"
+        );
+        // ③ 合成双向：把一处 send 后记录换成 Guard 形状，①②必须同时判否
+        let broken = text.replacen(
+            main_record,
+            guard,
+            1,
+        );
+        assert!(
+            broken.matches(main_record).count() < n_main && broken.contains(guard),
+            "合成：把 send 记录换成 Guard 后，主记录数必须减少且 Guard 出现（判据不得恒绿）"
         );
     }
 }

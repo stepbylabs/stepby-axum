@@ -1,6 +1,106 @@
 // stepby-axum/src/initialize/menu.rs
 
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
+use std::collections::BTreeSet;
+
+// ===== b180 / N-177-B 余项：启动期菜单图标对账（仅告警不阻断）=====
+//
+// 静态守卫（前端 svgMenuIcons.guard.test.ts）只能覆盖"写进源码的种子/迁移"图标名，
+// 手工建菜单、直改库写入的未知名在源码里不存在，静态手段结构性够不着——运行时靠
+// SvgIcon 回退到 component 兜住（不留空白），但数据面错误需要一个可观测落点。
+// 这里在启动期做一次 DB DISTINCT 对账：sys_menu 里 C/M 行（会渲染图标；F 按钮行不渲染）
+// 的 icon 若不在精灵图合法集合里，就打一条结构化 WARN 点名未知名。仅告警不阻断
+// （同 sso_startup_self_check / tenant_host_chain_self_check 口径，存量部署先启动后整改）。
+//
+// 合法集合事实源 = 前端 src/assets/icons/svg/*.svg 的文件名；此处硬编码一份快照，
+// 由前端守卫 spriteIconsManifestMatchesSprites 与 svg 目录**双向**对账，防止快照漂移——
+// 新增/删除 sprite 时若忘记同步本表，前端守卫即红（比后端静默漏检更早暴露）。
+
+/// 精灵图合法图标名快照（与 stepby-vue/src/assets/icons/svg/ 的 .svg 文件名集合一致；
+/// 由前端守卫双向钉住，勿手工漂移）。
+pub(crate) const SPRITE_ICON_NAMES: &[&str] = &[
+    "404", "ai", "alert", "audit", "backup", "bell", "bug", "build", "button", "cascader",
+    "chart", "checkbox", "clipboard", "code", "color", "component", "connection", "dashboard",
+    "date", "date-range", "dict", "documentation", "download", "drag", "druid", "edit",
+    "education", "email", "enter", "example", "excel", "exit-fullscreen", "eye", "eye-open",
+    "form", "fullscreen", "gitee", "github", "guide", "history", "icon", "info", "input",
+    "international", "ip", "job", "key", "language", "link", "list", "lock", "log",
+    "logininfor", "logo", "mail", "message", "money", "monitor", "moon", "more-up", "nested",
+    "number", "online", "password", "pdf", "people", "peoples", "phone", "post", "qq",
+    "question", "radio", "rate", "redis", "redis-list", "row", "rule", "search", "select",
+    "send", "server", "shopping", "size", "skill", "slider", "star", "sunny", "swagger",
+    "switch", "system", "tab", "table", "task", "textarea", "theme", "time", "time-range",
+    "tool", "tree", "tree-table", "upload", "user", "validCode", "video", "warning", "wechat",
+    "wecom", "zip",
+];
+
+/// 纯函数：DB 里 C/M 行的 icon 集合 → 精灵图未登记的未知名（去重、字典序）。
+///
+/// 忽略空串 / `#`（历史占位）/ 按钮图标——调用方 SQL 已过滤 menu_type，这里再过滤
+/// 占位值使函数对任意输入稳健，便于可证伪单测。
+pub(crate) fn unknown_menu_icons(db_icons: &[Option<String>]) -> Vec<String> {
+    let allowed: BTreeSet<&str> = SPRITE_ICON_NAMES.iter().copied().collect();
+    let mut unknown = BTreeSet::new();
+    for icon in db_icons.iter().flatten() {
+        let name = icon.trim();
+        if name.is_empty() || name == "#" {
+            continue;
+        }
+        if !allowed.contains(name) {
+            unknown.insert(name.to_string());
+        }
+    }
+    unknown.into_iter().collect()
+}
+
+/// 启动期对账入口：查 sys_menu 的 C/M 行 icon，与精灵图合法集合比对。
+///
+/// 任何失败（表缺失 / 查询错 / 解码错）都只 WARN 不阻断——这是自检而非准入门槛。
+/// 走强类型 ORM（而非裸 SQL + try_get 解码）：Model 的 icon/menu_type 由 SeaORM 解码，
+/// 失败随 `.all().await?` 上抛到 Err 分支，不折成默认值（对齐 api_contract_guard 的
+/// "裸 SQL 解码不得折叠"纪律，避免 b180 全量首跑抓到的那处 .ok() 折叠）。
+pub(crate) async fn menu_icon_startup_audit(db: &DatabaseConnection) {
+    use crate::entity::sys_menu::{Column as MenuColumn, Entity as SysMenu};
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    let models = match SysMenu::find()
+        .filter(MenuColumn::DelFlag.eq("0"))
+        .filter(MenuColumn::MenuType.is_in(["C", "M"]))
+        .all(db)
+        .await
+    {
+        Ok(models) => models,
+        Err(e) => {
+            tracing::warn!(
+                target: "menu_icon_audit",
+                error = %e,
+                "启动期菜单图标对账查询失败（不阻断启动，下次启动重试）"
+            );
+            return;
+        }
+    };
+    // menu_type ∈ {C,M} 与前端守卫口径一致：只有页面/目录渲染图标，F 按钮不渲染。
+    // DISTINCT 交给 BTreeSet —— 与 audit_menu_icons 的去重口径一致，且不依赖方言。
+    let icons: Vec<Option<String>> = models.into_iter().map(|m| m.icon).collect();
+    let unknown = unknown_menu_icons(&icons);
+    if unknown.is_empty() {
+        tracing::info!(
+            target: "menu_icon_audit",
+            scanned = icons.len(),
+            sprite_count = SPRITE_ICON_NAMES.len(),
+            "启动期菜单图标对账：C/M 行的 icon 全部在精灵图里"
+        );
+    } else {
+        tracing::warn!(
+            target: "menu_icon_audit",
+            scanned = icons.len(),
+            sprite_count = SPRITE_ICON_NAMES.len(),
+            unknown_count = unknown.len(),
+            unknown = ?unknown,
+            "启动期菜单图标对账：存在精灵图未登记的图标名（侧边栏留空白，SvgIcon 已回退到 component 兜底；请修数据或补 sprite）"
+        );
+    }
+}
 
 /// 幂等确保 AI 助手菜单就绪（NL2SQL v4.1，menu_id 4100 顶级 C 菜单，perms `ai:chat`）。
 ///
@@ -1130,6 +1230,64 @@ pub(crate) async fn ensure_dead_config_keys_retired(db: &DatabaseConnection) -> 
     ))
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod menu_icon_audit_tests {
+    use super::*;
+
+    #[test]
+    fn sprite_snapshot_has_full_coverage_and_must_hits() {
+        // 采集面下限 + must-hit：防"快照被清空/缩水后全绿"的伪判据；
+        // 前端守卫 spriteIconsManifestMatchesSprites 还会与 svg 目录逐名双向对账。
+        assert!(
+            SPRITE_ICON_NAMES.len() >= 100,
+            "精灵图快照缩水（{} < 100），对账失去意义",
+            SPRITE_ICON_NAMES.len()
+        );
+        let set: BTreeSet<&str> = SPRITE_ICON_NAMES.iter().copied().collect();
+        for must in ["dashboard", "component", "peoples", "system"] {
+            assert!(set.contains(must), "must-hit 图标 {must} 不在快照里");
+        }
+        let dupes: BTreeSet<&&str> = SPRITE_ICON_NAMES
+            .iter()
+            .filter(|n| SPRITE_ICON_NAMES.iter().filter(|m| m == n).count() > 1)
+            .collect();
+        assert!(dupes.is_empty(), "快照有重复项：{dupes:?}");
+    }
+
+    #[test]
+    fn unknown_menu_icons_names_only_unregistered_and_ignores_placeholders() {
+        let icons = vec![
+            Some("dashboard".to_string()), // 合法
+            Some("component".to_string()), // 合法（回退图标自身）
+            Some("definitely-missing".to_string()), // 未知名 —— 证伪核心：格式完全合法，只有集合差能抓
+            Some("ghost-icon-xyz".to_string()),     // 另一个未知名
+            Some("definitely-missing".to_string()), // 重复 —— 须去重
+            Some("#".to_string()),                  // 占位 —— 忽略
+            Some("  ".to_string()),                 // 空白 —— 忽略
+            Some("".to_string()),                   // 空串 —— 忽略
+            None,                                   // NULL —— 忽略
+        ];
+        assert_eq!(
+            unknown_menu_icons(&icons),
+            vec!["definitely-missing".to_string(), "ghost-icon-xyz".to_string()],
+            "未知名须去重+字典序；占位/NULL/合法名不得进入"
+        );
+    }
+
+    #[test]
+    fn unknown_menu_icons_is_empty_when_all_registered() {
+        let icons = vec![
+            Some("dashboard".to_string()),
+            Some("user".to_string()),
+            Some("system".to_string()),
+        ];
+        assert!(
+            unknown_menu_icons(&icons).is_empty(),
+            "全部合法时不应告警"
+        );
+    }
 }
 
 use super::*;
