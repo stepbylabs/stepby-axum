@@ -57,8 +57,24 @@ use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
+use crate::middleware::normalize_api_prefix;
 use crate::state::AppState;
 use crate::utils::ip::extract_client_ip;
+
+/// 取限流判定用的路由模板（去同源前缀）。
+///
+/// b179：`MatchedPath` 会保留 `nest` 前缀（如 `/prod-api/system/user/profile/updatePwd`），
+/// 而 `sys_rate_limit.route_pattern` 与敏感档位矩阵（`SENSITIVE_LIMIT_TIERS`）全以**去前缀**
+/// 模板登记。此前直接取 `as_str()` 不做归一化 ⇒ 同源部署下精确匹配必然失败、静默回退 `*`
+/// 全局默认 ⇒ 改密 / TOTP / AK 轮换等严档全部失效（与 permission.rs:65 同款缺陷，那里已修）。
+/// 回退分支用 `req.uri().path()`：在 nest 子路由内它已被 StripPrefix 剥离前缀，本就是去前缀的，
+/// 不要再归一化（否则与 permission 的回退口径相反）。
+pub(crate) fn rate_limit_route_of(req: &Request) -> String {
+    req.extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|p| normalize_api_prefix(p.as_str()).to_string())
+        .unwrap_or_else(|| req.uri().path().to_string())
+}
 
 /// 令牌桶配置
 #[derive(Clone, Copy, Debug)]
@@ -318,12 +334,9 @@ pub async fn rate_limit_middleware(
     // §5.35（逐文件审计 F-MW-2）：用 MatchedPath（路由模板）而非原始 path——
     //   嵌入式同源部署下原始 path 带 /prod-api 前缀，会导致 DB 中按模板登记的
     //   精确限流规则全部失配、静默回退 "*"；与 permission（MatchedPath）口径对齐。
-    let oper_url = req
-        .extensions()
-        .get::<axum::extract::MatchedPath>()
-        .map(axum::extract::MatchedPath::as_str)
-        .unwrap_or_else(|| req.uri().path())
-        .to_string();
+    // b179：MatchedPath 同样带前缀，必须经 rate_limit_route_of 归一化后再查表，
+    //   否则这里的"修复"反而在同源部署下让精确档位全部失配（见该函数文档）。
+    let oper_url = rate_limit_route_of(&req);
     let tier = match state
         .rate_limit_service
         .resolve_tier_for_route(&oper_url)
@@ -413,6 +426,47 @@ fn rate_limit_unavailable_response() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// b179：限流判定的路由键必须归一化同源前缀，否则精确档位在嵌入式部署下全部失配。
+    /// 这条锁取生产码视图（剥掉 `#[cfg(test)]` 段），判的是提取函数本体，而非"调用处恰好写了"。
+    /// 反向证据：permission.rs:65-76 同款缺陷曾让 /prod-api/* 整体绕过 RBAC，那里已归一化；
+    /// 本锁把同一纪律钉到限流中间件，防止有人把 `rate_limit_route_of` 改回裸 `as_str()`。
+    #[test]
+    fn rate_limit_route_key_normalizes_api_prefix() {
+        let cfg = crate::common::prod_scan::Scan {
+            strip_test_code: true,
+            comments: crate::common::prod_scan::Comments::Blank,
+            include_integration_tests: false,
+            exclude: &[],
+            roots: &["src/middleware"],
+        };
+        let text = crate::common::prod_scan::prod_file("src/middleware/rate_limit.rs", &cfg).text();
+        assert!(
+            text.contains("fn rate_limit_route_of("),
+            "路由提取必须收敛到 rate_limit_route_of 单一实现"
+        );
+        // 取函数体窗口，判其 MatchedPath 分支确经归一化（不能只看文件里出现了这个名）
+        let start = text.find("fn rate_limit_route_of(").expect("提取函数必须存在");
+        let end = text[start..]
+            .find("\n}")
+            .map(|p| p + start)
+            .expect("函数边界必须存在");
+        let body = &text[start..end];
+        assert!(
+            body.contains("normalize_api_prefix("),
+            "rate_limit_route_of 的 MatchedPath 分支必须归一化前缀（b179：裸 as_str 会让敏感限流档位在同源部署下失效）"
+        );
+        // 中间件主流程必须调用该函数，不能自己另写一条未归一化的提取
+        assert!(
+            text.contains("let oper_url = rate_limit_route_of("),
+            "主流程的 oper_url 必须由 rate_limit_route_of 派生"
+        );
+        assert_eq!(
+            text.matches("MatchedPath::as_str").count(),
+            0,
+            "主流程不得残留裸 MatchedPath::as_str 提取（那是 b179 修复的缺陷形状）"
+        );
+    }
 
     #[test]
     fn test_token_bucket_allows_burst() {
