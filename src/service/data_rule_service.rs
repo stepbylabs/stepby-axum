@@ -398,7 +398,9 @@ impl DataRuleService {
                     // LIKE '%%' 匹配全部行；Condition::any() 的 OR 语意下一条命中即放行全表
                     // ⇒ 数据权限静默失效。与 in/current_dept 同口径：求不出有效约束就跳过。
                     // 写入侧 validate_dto 已拒绝 like+非fixed 与 like+空值，这里防存量脏数据。
-                    if r.value_type != "fixed" || r.rule_value.as_deref().unwrap_or("").trim().is_empty() {
+                    if r.value_type != "fixed"
+                        || r.rule_value.as_deref().unwrap_or("").trim().is_empty()
+                    {
                         continue;
                     }
                     field_expr.like(format!("%{}%", r.rule_value.as_deref().unwrap_or("")))
@@ -520,7 +522,12 @@ mod tests {
         // like + fixed + 非空：合法
         assert!(DataRuleService::validate_dto(&dto("like", "fixed", Some("admin"))).is_ok());
         // like + 非fixed（即便带 rule_value 也拒绝：前端不展示输入框，语义无意义且易退化成全匹配）
-        for vt in ["current_user", "current_dept", "current_dept_children", "current_tenant"] {
+        for vt in [
+            "current_user",
+            "current_dept",
+            "current_dept_children",
+            "current_tenant",
+        ] {
             let err = DataRuleService::validate_dto(&dto("like", vt, None))
                 .expect_err("like + 非fixed 必须拒绝");
             assert_eq!(err.code, 400);

@@ -25,6 +25,12 @@
 //!
 //! 字符串处理口径：反斜杠**不**当转义符（MySQL 与标准 SQL 解释不一致）。取"先结束
 //! 字符串"的保守解释 ⇒ 会看到更多关键字/分号，方向是拒绝而不是放行。
+//!
+//! 行注释口径（b186）：同时剥 `-- ` 与 MySQL 的 `#`（本项目支持 mysql:// 方言）。漏剥 `#`
+//! 会让"`SELECT * FROM sys_user # WHERE tenant_id = 5`"在守卫眼里带着租户谓词、在 MySQL
+//! 实际执行时却没有（`#` 之后整行是注释）⇒ 跨租户读取 + LIMIT 硬顶双重绕过。三方言统一
+//! 按"注释先行剥离再判定"处理，宁可在 PG/SQLite 上把 `#` 当注释剥掉（它们本会报语法错，
+//! 属拒绝方向），也不让它成为 MySQL 上的谓词伪造通道。
 
 /// 守卫拒绝原因（可安全展示给调用者，不泄露内部 SQL 文本之外的任何信息）
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +74,14 @@ fn strip_comments(sql: &str) -> String {
             continue;
         }
         if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // b186：MySQL `#` 行注释与 `--` 同口径剥离。`#` 在单引号字面量内已由上面的
+        // `in_single` 分支先行处理（字面量里的 '#' 原样保留），这里只处理代码区的 '#'。
+        if bytes[i] == b'#' {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
@@ -953,5 +967,58 @@ mod tests {
         ] {
             assert!(guard(sql, 0, &tables(), 100).is_ok(), "should allow: {sql}");
         }
+    }
+
+    /// b186：MySQL `#` 行注释不得成为租户谓词/LIMIT 的伪造通道。
+    /// `#` 之后在 MySQL 里整行不执行；守卫必须先剥注释再判定，否则
+    /// `SELECT * FROM sys_user # WHERE tenant_id = 5` 在守卫眼里带谓词、实际全表读。
+    #[test]
+    fn mysql_hash_comment_cannot_smuggle_tenant_predicate_or_limit() {
+        // 注释里的 tenant_id 在 MySQL 下不执行 ⇒ 剥注释后无谓词 ⇒ 租户调用者必须被拒
+        assert!(
+            guard(
+                "SELECT * FROM sys_user # WHERE tenant_id = 5",
+                5,
+                &tables(),
+                100
+            )
+            .is_err(),
+            "注释内的伪租户谓词不得算数"
+        );
+        // 字面量内的 '#' 不是注释，不得误伤：真实谓词在 WHERE 中应放行
+        assert!(
+            guard(
+                "SELECT * FROM sys_user WHERE note = 'a#b' AND tenant_id = 5",
+                5,
+                &tables(),
+                100
+            )
+            .is_ok(),
+            "字符串字面量里的 # 不得被当注释剥离"
+        );
+        // `#` 注释后接危险关键字：剥注释后必须现形（与 -- 同口径）
+        assert!(
+            guard(
+                "SELECT * FROM sys_user #\nDELETE FROM sys_user",
+                0,
+                &tables(),
+                100
+            )
+            .is_err(),
+            "换行后的 DML 不得被 # 藏住"
+        );
+        // 平台调用者（tid=0）无租户谓词要求，但 `#` 仍应被剥掉，执行的 SQL 不含注释
+        let g = guard(
+            "SELECT user_name FROM sys_user # trailing",
+            0,
+            &tables(),
+            100,
+        )
+        .expect("平台调用者应放行");
+        assert!(
+            !g.sql.contains('#'),
+            "交给执行的 SQL 不得残留 '#' 注释: {}",
+            g.sql
+        );
     }
 }

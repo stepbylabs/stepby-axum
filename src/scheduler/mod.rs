@@ -1912,6 +1912,24 @@ pub(crate) async fn run_cleanup_expired_logs(
     outcome
 }
 
+/// b187：把各子清理的失败标签折叠成整轮结局——空 ⇒ Ok（全成功）；非空 ⇒ Err（**逐条列出，
+/// 一项都不吞**）。纯函数便于双向证伪：失败不得静默消失、成功不得误报失败。
+///
+/// 为什么必须有这一层：改造前内层每个子清理的 `Err` 臂只写日志、函数末尾恒 `Ok`，于是外层
+/// 「失败不写标记 ⇒ 下次启动补跑」与 `record_job_execution(..., "failed", ...)` 全是死代码——
+/// DB 故障时过期日志无限堆积而 `/metrics` 全程绿灯（失败被洗成成功 = fail-open）。
+fn retention_outcome(failures: &[String]) -> Result<String, String> {
+    if failures.is_empty() {
+        Ok("cleanup_expired_logs 完成".to_string())
+    } else {
+        Err(format!(
+            "cleanup_expired_logs 有 {} 类清理失败（本轮不写成功标记，下次启动补跑）: {}",
+            failures.len(),
+            failures.join("; ")
+        ))
+    }
+}
+
 /// 清理体本体（被 [`run_cleanup_expired_logs`] 包装以统一留痕）。
 async fn cleanup_expired_logs_inner(
     db: DatabaseConnection,
@@ -1926,6 +1944,10 @@ async fn cleanup_expired_logs_inner(
         return Ok("retention_mode=keep（显式保留档），本轮跳过".to_string());
     }
     tracing::info!("内置任务 cleanup_expired_logs 开始执行：清理过期日志");
+
+    // b187：收集各类清理的失败标签（各表仍独立清理、互不中断）；末尾统一折叠成结局，
+    // 让外层的"失败不写标记 + metric failed + 下次补跑"重新成为活代码。
+    let mut failures: Vec<String> = Vec::new();
 
     // 清理操作日志
     let oper_log_service = crate::service::sys_oper_log_service::SysOperLogService::new(db.clone());
@@ -1950,6 +1972,7 @@ async fn cleanup_expired_logs_inner(
         }
         Err(e) => {
             tracing::error!("cleanup_expired_logs: 清理操作日志失败: {}", e);
+            failures.push(format!("操作日志: {e}"));
         }
     }
 
@@ -1964,6 +1987,7 @@ async fn cleanup_expired_logs_inner(
         }
         Err(e) => {
             tracing::error!("cleanup_expired_logs: 清理登录日志失败: {}", e);
+            failures.push(format!("登录日志: {e}"));
         }
     }
 
@@ -2009,6 +2033,7 @@ async fn cleanup_expired_logs_inner(
         },
         Err(e) => {
             tracing::error!("cleanup_expired_logs: 清理前端错误/埋点失败: {}", e);
+            failures.push(format!("前端错误/埋点: {e}"));
         }
     }
 
@@ -2029,6 +2054,7 @@ async fn cleanup_expired_logs_inner(
         }
         Err(e) => {
             tracing::error!("cleanup_expired_logs: 清理变更留痕失败: {}", e);
+            failures.push(format!("变更留痕: {e}"));
         }
     }
 
@@ -2050,6 +2076,7 @@ async fn cleanup_expired_logs_inner(
         }
         Err(e) => {
             tracing::error!("cleanup_expired_logs: 清理消息发送记录失败: {}", e);
+            failures.push(format!("消息发送记录: {e}"));
         }
     }
 
@@ -2061,7 +2088,7 @@ async fn cleanup_expired_logs_inner(
     // 清扫为 no-op（多档统一执行，无档位分支）。
     let _now_ms = chrono::Utc::now().timestamp_millis();
 
-    Ok("cleanup_expired_logs 完成".to_string())
+    retention_outcome(&failures).map_err(std::convert::Into::into)
 }
 
 fn register_builtin_tasks(
@@ -2184,6 +2211,60 @@ mod tests {
             .find("\n#[cfg(test)]\nmod tests {")
             .expect("测试模块边界必须存在");
         &src[..cut]
+    }
+
+    // ---- b187：保留期清理失败传播（消除"Err 洗成 Ok"fail-open）----
+
+    /// 结局折叠的双向证伪：空失败 ⇒ Ok；任一失败 ⇒ Err 且逐条点名、不吞。
+    #[test]
+    fn retention_outcome_folds_failures_and_never_washes_them_ok() {
+        assert!(retention_outcome(&[]).is_ok(), "无失败必须 Ok");
+        let one = vec!["操作日志: db down".to_string()];
+        let err = retention_outcome(&one).expect_err("有失败必须 Err，不得折叠成 Ok");
+        assert!(err.contains("1 类清理失败"), "失败类别数必须点名: {err}");
+        assert!(err.contains("操作日志: db down"), "失败标签必须带出: {err}");
+        assert!(err.contains("下次启动补跑"), "必须声明补跑语义: {err}");
+
+        let many = vec![
+            "操作日志: db down".to_string(),
+            "登录日志: locked".to_string(),
+            "前端错误/埋点: io".to_string(),
+            "变更留痕: timeout".to_string(),
+            "消息发送记录: disk full".to_string(),
+        ];
+        let err2 = retention_outcome(&many).expect_err("多类失败必须 Err");
+        assert!(err2.contains("5 类清理失败"), "五类都要计数: {err2}");
+        for label in &many {
+            assert!(err2.contains(label), "每类失败标签都必须在结局里: {err2}");
+        }
+    }
+
+    /// 形状锁：内层五类清理的 Err 臂必须各自 push 到 failures，且末尾走 retention_outcome；
+    /// 少一处 push（改回只打日志）或缺 outcome 调用 ⇒ 本测试红（防回归成恒 Ok）。
+    #[test]
+    fn cleanup_inner_every_err_arm_records_failure_and_folds_outcome() {
+        let pv = production_view();
+        let inner = pv
+            .find("async fn cleanup_expired_logs_inner(")
+            .expect("内层清理函数必须存在");
+        let tail = pv
+            .find("fn register_builtin_tasks(")
+            .expect("内层清理函数边界必须存在");
+        let body = &pv[inner..tail];
+        let push_count = body.matches("failures.push(").count();
+        assert_eq!(
+            push_count, 5,
+            "五类子清理（oper_log/logininfor/frontend_error/audit_change/msg_send）的 Err 臂都必须登记失败，实际 {push_count} 处"
+        );
+        assert!(
+            body.contains("retention_outcome(&failures)"),
+            "内层末尾必须经 retention_outcome 折叠结局（改回恒 Ok 会让补跑/metric 成死代码）"
+        );
+        // 外层必须按 outcome 分派：Ok 写标记+success、Err 记 failed 且不写标记
+        assert!(
+            pv.contains("record_job_execution(\n                \"cleanup_expired_logs\",\n                \"failed\""),
+            "外层必须有 failed 结局分支"
+        );
     }
 
     /// 纯函数：从「构造函数名 → 函数体」的映射里取 `build(..., <bool>)` 的委派值。

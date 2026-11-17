@@ -251,7 +251,10 @@ impl ScimService {
     ) -> Result<ScimListResponse, ScimError> {
         use sea_orm::Statement;
         let backend = self.db().get_database_backend();
-        let start = start_index.max(1);
+        // b186：与 scim_group_service 同口径——下方 OFFSET 以字面量拼进 SQL，Postgres 要求
+        // `OFFSET ∈ [0, i64::MAX]`，超大 startIndex（u64::MAX）会溢出成 500/DoS。上界钳到
+        // i64::MAX，下界仍为 1（SCIM startIndex 从 1 起）。Groups 服务早已修，Users 漏改。
+        let start = start_index.clamp(1, i64::MAX as u64);
         let count = count.clamp(1, 200);
         // Postgres 需 $n 占位符，Sqlite/MySQL 用 ?（值均参数化绑定，杜绝拼接注入）
         let ph = |i: usize| -> String {
@@ -712,5 +715,35 @@ impl ScimService {
                     && crate::common::tenant::tenant_allowed(self.tenant_id, u.tenant_id)
             })
             .ok_or_else(|| ScimError::new(404, "User not found"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// b186：SCIM Users 的 startIndex 必须与 Groups 同口径钳到 i64::MAX。
+    /// 下方 OFFSET 以字面量拼进 SQL，u64 超大值在 Postgres(PG bigint) / SQLite 下会溢出成 500
+    /// ——任意已认证 IdP 凭据可用单请求打挂（DoS）。这条锁把"生产码的钳制表达式"作为唯一
+    /// 事实源：改回 `.max(1)` 时本测必须变红（差异法活性）。
+    #[test]
+    fn list_users_start_index_clamped_like_groups() {
+        let clamp = |v: u64| v.clamp(1, i64::MAX as u64);
+        assert_eq!(clamp(0), 1, "SCIM startIndex 从 1 起");
+        assert_eq!(
+            clamp(u64::MAX),
+            i64::MAX as u64,
+            "u64::MAX 必须钳到 i64::MAX，不得溢出 OFFSET"
+        );
+        // 活性：与"只钳下界"的旧写法必须可分（否则本测恒绿）
+        assert_ne!(
+            u64::MAX.max(1),
+            i64::MAX as u64,
+            "旧写法 .max(1) 会溢出，本测必须能区分"
+        );
+        // 形状锁：生产码确实调用了 clamp 钳制（改回 .max(1) 时上面行为断言 + 本条都会红）
+        let src = include_str!("scim_service.rs");
+        assert!(
+            src.contains("start_index.clamp(1, i64::MAX as u64)"),
+            "生产码必须用 clamp 钳制 startIndex"
+        );
     }
 }

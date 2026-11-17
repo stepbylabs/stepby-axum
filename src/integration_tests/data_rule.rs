@@ -140,10 +140,42 @@ async fn test_data_rule_like_dirty_rule_is_skipped_not_match_all() {
     //  - 9203: like + current_user + 'x'（非fixed，即便带值也跳过）
     // 再配一条**生效**的 eq 规则 9204（user_name='stepby'）确保求值链本身没坏。
     let rules: Vec<(i64, &str, &str, &str, &str, &str, Option<&str>)> = vec![
-        (9201, "脏-like-非fixed空值", "sys_user", "user_name", "like", "current_tenant", None),
-        (9202, "脏-like-fixed空模式", "sys_user", "user_name", "like", "fixed", Some("   ")),
-        (9203, "脏-like-非fixed带值", "sys_user", "user_name", "like", "current_user", Some("x")),
-        (9204, "生效-eq", "sys_user", "user_name", "eq", "fixed", Some("stepby")),
+        (
+            9201,
+            "脏-like-非fixed空值",
+            "sys_user",
+            "user_name",
+            "like",
+            "current_tenant",
+            None,
+        ),
+        (
+            9202,
+            "脏-like-fixed空模式",
+            "sys_user",
+            "user_name",
+            "like",
+            "fixed",
+            Some("   "),
+        ),
+        (
+            9203,
+            "脏-like-非fixed带值",
+            "sys_user",
+            "user_name",
+            "like",
+            "current_user",
+            Some("x"),
+        ),
+        (
+            9204,
+            "生效-eq",
+            "sys_user",
+            "user_name",
+            "eq",
+            "fixed",
+            Some("stepby"),
+        ),
     ];
     for (id, name, table, field, op, vt, rv) in rules {
         db.execute_raw(Statement::from_sql_and_values(

@@ -44,7 +44,12 @@ pub fn validate_select_template(sql: &str) -> Result<Vec<String>, String> {
     if stripped.contains('(') {
         return Err("首版不支持括号子查询（请用视图封装后 SELECT）".to_string());
     }
-    if upper.contains("--") || upper.contains("/*") {
+    // b186：MySQL `#` 行注释必须同样拒绝。本项目支持 mysql:// 方言，而试跑会在模板末尾
+    // 追加 `LIMIT 100`——MySQL 下 `SELECT ... # note LIMIT 100` 整段是注释，硬顶失效、
+    // 返回全表；PG/SQLite 下则是语法错（保存侧"校验通过"、试跑永久 500）。漏掉 `#`
+    // 与本模块 B4（末尾分号吞 LIMIT）是同一类"校验器放行的形态无法安全追加子句"缺陷。
+    // `upper` 来自 strip_string_literals，字面量里的 '#' 已被抹为空格，不会误伤。
+    if upper.contains("--") || upper.contains("/*") || upper.contains('#') {
         return Err("不允许 SQL 注释".to_string());
     }
     // 5. 多语句：去掉字面量后若存在分号，则只允许**末尾一个**分号
@@ -316,6 +321,14 @@ mod tests {
     fn test_comment_rejected() {
         assert!(validate_select_template("SELECT user_id FROM sys_user -- comment").is_err());
         assert!(validate_select_template("SELECT /* hidden */ user_id FROM sys_user").is_err());
+        // b186：MySQL `#` 行注释同样拒绝（否则试跑追加的 LIMIT 100 被注释吞掉 ⇒ 全表拉取）
+        assert!(validate_select_template("SELECT user_id FROM sys_user # note").is_err());
+        assert!(validate_select_template("SELECT user_id #\nFROM sys_user").is_err());
+        // 字面量里的 # 不是注释，不得误伤
+        assert!(validate_select_template("SELECT '#' AS hash FROM sys_user").is_ok());
+        assert!(
+            validate_select_template("SELECT user_name FROM sys_user WHERE remark = 'a#b'").is_ok()
+        );
     }
 
     #[test]
