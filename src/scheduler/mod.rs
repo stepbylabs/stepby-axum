@@ -2080,13 +2080,14 @@ async fn cleanup_expired_logs_inner(
         }
     }
 
-    // sys_shared_kv：过期键物理清扫（批五十四）
+    // sys_shared_kv：过期键清扫不在此任务内（b191 收口 N-189-A）。
     //
-    // 背景：local 档共享态以本表承载，`is_expired` 仅在读路径过滤、
-    // 过期行无任何清扫（e2e 实测 10 天 3387 行 100% 过期堆积——rate_limit
-    // config 缓存键为主）；redis 档 TTL 由 Redis 天然过期、本表零写入，
-    // 清扫为 no-op（多档统一执行，无档位分支）。
-    let _now_ms = chrono::Utc::now().timestamp_millis();
+    // 批五十四曾在此计算 `let _now_ms = ...` 打算物理清扫，但该语句从未接线——
+    // 一个计算后即丢弃的死变量，却让本任务Doc声称覆盖"过期共享键"。真正的清扫
+    // 自批八十五起由 `shared_store::gc::spawn_shared_store_gc`（main.rs 常驻任务，
+    // 每间隔执行 `cleanup_expired_shared_rows`，三方言 DELETE + 与读路径同口径）承担；
+    // redis 档 TTL 由 Redis 天然过期、本表零写入。故此处删去死代码与虚假能力声明，
+    // 本任务只折叠上面五类（oper_log/logininfor/frontend_error/audit_change/msg_send_log）的 failures。
 
     retention_outcome(&failures).map_err(std::convert::Into::into)
 }
@@ -2151,7 +2152,8 @@ fn register_builtin_tasks(
     );
 
     // cleanup_expired_logs — 保留期清理任务（P0-R81-019；批五十九统一清理体）
-    // 清理超保留期的操作日志/登录日志/前端错误/变更留痕/发送记录/过期共享键
+    // 清理超保留期的操作日志/登录日志/前端错误/变更留痕/发送记录五类
+    // （过期共享键由 main.rs 常驻的 shared_store::gc 承担，不在此任务内，见 N-189-A）
     // （run_cleanup_expired_logs 统一清理体，与 03:00 cron 完全同源——
     //   历史版本此入口仅覆盖 oper_log/logininfor 两类，b56/b57 新增的五类清理
     //   在手动触发路径缺失，本替换为真实修复）。

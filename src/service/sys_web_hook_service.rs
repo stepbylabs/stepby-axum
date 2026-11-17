@@ -1297,10 +1297,15 @@ impl SysWebHookService {
                     builder =
                         builder.header("X-Webhook-Signature", format!("sha256={}", signature));
                 }
-                let req = builder.body(body.clone()).build().map_err(|e| {
-                    ServiceError::bad_request(&format!("WebHook 出站请求构建失败: {e}"))
-                })?;
-                http.execute(req).await.map_err(|e| e.to_string())
+                // b191：`.build()?` 曾在日志行 insert（1270）之后把 ServiceError 直接上抛，
+                // 跳过 finish_log + record_outbound ⇒ 该行永久卡 status="0"（进行中）、重试队列
+                // 每轮跳过、管理端永远显示"投递中"，且出站指标漏记一次失败。构建失败（多为
+                // target_url 非法）与 execute 失败同属"传输失败"终态：映射成 Err(String) 融入
+                // resp，照常走下面统一的 finish_log + 指标，绝不提前 return（见 1273 注释）。
+                match builder.body(body.clone()).build() {
+                    Ok(req) => http.execute(req).await.map_err(|e| e.to_string()),
+                    Err(e) => Err(format!("WebHook 出站请求构建失败: {e}")),
+                }
             }
         };
 
@@ -2493,5 +2498,51 @@ mod tests {
         let log = svc.get_log_by_id(res.log_id, 0).await.unwrap();
         assert_eq!(log.status, "1");
         assert!(log.error_msg.is_some());
+    }
+
+    /// b191：请求构建失败（target_url 非法）必须与 execute 失败走同一条"传输失败"终态。
+    /// 变异证伪：把生产码改回 `.build().map_err(ServiceError)?` 提前返回，本测试的 deliver
+    /// 会变 Err（unwrap 失败）+ 日志行卡在 status="0" ⇒ 红；修正后 deliver 返回 Ok(ok=false)
+    /// 且日志 status="1"、error_msg 含"构建失败"。
+    #[tokio::test]
+    async fn deliver_build_failure_finishes_log_instead_of_leaving_it_stuck() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .unwrap();
+        let svc = SysWebHookService::new(db.clone());
+        let hook = SysWebHookModel {
+            tenant_id: 0,
+            id: 3,
+            hook_name: "非法 URL".to_string(),
+            event_types: "login_success".to_string(),
+            subscribed_events: None,
+            // 含空格 ⇒ reqwest RequestBuilder::build() 解析 URL 失败（不经保存故无 SSRF 拦截）
+            target_url: "http://bad host with space/hook".to_string(),
+            secret: None,
+            content_type: "json".to_string(),
+            timeout_secs: 2,
+            status: "0".to_string(),
+            remark: None,
+            create_by: None,
+            create_time: None,
+            update_by: None,
+            update_time: None,
+            del_flag: "0".to_string(),
+        };
+        // 构建失败不得从函数提前上抛成 Err——否则调用方拿不到 log_id，且日志卡死无人回填。
+        let res = svc
+            .deliver(&hook, "login_success", &serde_json::json!({}), None)
+            .await
+            .expect("构建失败应作为投递终态返回 Ok(DeliveryResult)，不得上抛 ServiceError");
+        assert!(!res.ok, "构建失败应判为投递失败: {res:?}");
+        let log = svc.get_log_by_id(res.log_id, 0).await.unwrap();
+        assert_eq!(log.status, "1", "日志行不得卡在 status=0（进行中）");
+        assert!(
+            log.error_msg
+                .as_deref()
+                .is_some_and(|m| m.contains("构建失败")),
+            "error_msg 应标明构建失败，实得: {:?}",
+            log.error_msg
+        );
     }
 }
