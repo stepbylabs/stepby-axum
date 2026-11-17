@@ -2900,6 +2900,29 @@ fn default_jwt_audience() -> String {
     "stepby".to_string()
 }
 
+/// 弱/占位密钥判据（单一事实源，b183）。
+///
+/// `jwt.secret` / `jwt.previous_secrets` / `config_enc_key` / `config_enc_key_previous`
+/// 四个密钥通道共用这一份 deny-list。此前只有 jwt 两通道过闸，`config_enc_key` 只查长度 ⇒
+/// `.env.example` 的 53 字符占位串（`please-set-a-strong-random-key...`）长度达标、公开可查，
+/// 却被当真密钥启用 AES-256-GCM（假安全 + 离线可破）。新增 `please-set` / `strong-random-key`
+/// 模式覆盖该串，`test_` / `example` / `password` / `changeme` 覆盖历史占位族。
+/// 大小写不敏感；用 deny-list 而非熵评分，避免误杀合法开发密钥（向后兼容）。
+fn is_weak_secret(value: &str) -> bool {
+    const WEAK_PATTERNS: &[&str] = &[
+        "changeme",
+        "change_me",
+        "test_",
+        "stepby_local_test_",
+        "example",
+        "password",
+        "please-set",
+        "strong-random-key",
+    ];
+    let lower = value.to_lowercase();
+    WEAK_PATTERNS.iter().any(|p| lower.contains(p))
+}
+
 impl Settings {
     /// 共享态是否落在 Redis（即 `[cache].mode` 的裁决结果，含 `auto` 的可用性判断）。
     ///
@@ -3355,7 +3378,7 @@ impl Settings {
 
     /// 校验敏感配置不使用默认占位符
     ///
-    /// 若 jwt.secret 或 database.url 包含占位符（CHANGE_ME），
+    /// 若 jwt.secret / config_enc_key / database.url 等包含占位符（CHANGE_ME），
     /// 启动时直接报错拒绝，防止生产环境使用不安全配置。
     fn validate_secrets(&self) -> anyhow::Result<()> {
         // A3（config_version）：当前仅支持版本 1。更高版本意味着配置由更新的程序生成，
@@ -3368,19 +3391,10 @@ impl Settings {
                 self.config_version
             );
         }
-        // B10：显式拒绝弱/占位密钥（大小写不敏感 deny-list），覆盖 CHANGE_ME（旧逻辑）、
-        // 测试前缀 stepby_local_test_*、example/password/test_ 等常见弱密钥模式。
-        // 使用 deny-list 而非激进熵评分，避免误杀合法开发密钥（向后兼容）。
-        let weak_patterns: &[&str] = &[
-            "changeme",
-            "change_me",
-            "test_",
-            "stepby_local_test_",
-            "example",
-            "password",
-        ];
-        let secret_lower = self.jwt.secret.to_lowercase();
-        if weak_patterns.iter().any(|p| secret_lower.contains(p)) {
+        // B10：显式拒绝弱/占位密钥（大小写不敏感 deny-list）——单一判据 is_weak_secret，
+        // 覆盖全部密钥通道（jwt.secret / previous_secrets / config_enc_key(_previous)），
+        // 避免"只给 jwt.secret 装了闸、config_enc_key 却在长度上放行 .env.example 占位串"的不对称。
+        if is_weak_secret(&self.jwt.secret) {
             anyhow::bail!(
                 "jwt.secret 不能使用弱/占位密钥（命中禁止模式），请通过环境变量 JWT_SECRET 设置真实强密钥（至少 32 字符）"
             );
@@ -3400,8 +3414,7 @@ impl Settings {
         // 密钥轮换（多密钥共存）：旧密钥同样参与验签，故强度下限与当前密钥一致——
         // 弱旧密钥会削弱整体签名强度，必须 fail-closed 拒绝启动（不留"过渡期降级"缺口）。
         for (idx, prev) in self.jwt.previous_secrets.iter().enumerate() {
-            let prev_lower = prev.to_lowercase();
-            if weak_patterns.iter().any(|p| prev_lower.contains(p)) {
+            if is_weak_secret(prev) {
                 anyhow::bail!(
                     "jwt.previous_secrets[{idx}] 命中弱/占位密钥禁止模式，请移除或更换为真实强密钥"
                 );
@@ -3420,23 +3433,40 @@ impl Settings {
                 "JWT 密钥轮换过渡期：当前密钥用于签发，previous_secrets 仅用于验签回退；超过最长有效期后请清空该列表"
             );
         }
-        // B8：CONFIG_ENC_KEY 用于派生 AES-256-GCM 密钥（crypto.rs 以 SHA256(master_key) 作 KDF）。
+        // B8：CONFIG_ENC_KEY 用于派生 AES-256-GCM 密钥（crypto.rs 以 PBKDF2/SHA256(master_key) 作 KDF）。
         // 若显式配置但熵不足（<32 字符），派生出的密钥可被离线暴力枚举，故强制长度下限。
+        // b183：长度之外还要走与 jwt.secret 同一份 is_weak_secret deny-list——`.env.example` 的
+        // 占位串 `please-set-a-strong-random-key-at-least-32-chars-long` 长度 53 但公开可查，
+        // 旧逻辑只看长度 ⇒ 占位值被当真密钥启用 AES 加密（假安全 + 离线可破）。必须先拒占位再验长度。
         // 空值（未配置）保持宽容：系统以明文 fail-open 存储（运行期敏感凭据保存入口已
         // fail-closed 拒绝，见 ip_location_service::save_config），以免破坏依赖空密钥的开发/测试环境。
-        if !self.config_enc_key.is_empty() && self.config_enc_key.len() < 32 {
-            anyhow::bail!(
-                "CONFIG_ENC_KEY 长度不足 32 字符（当前 {} 字符），低熵密钥无法保证 AES-256-GCM 安全，请使用 ≥32 随机字符",
-                self.config_enc_key.len()
-            );
+        if !self.config_enc_key.is_empty() {
+            if is_weak_secret(&self.config_enc_key) {
+                anyhow::bail!(
+                    "CONFIG_ENC_KEY 命中弱/占位密钥禁止模式（例如 .env.example 的示例串），请用 `openssl rand -base64 48` 生成真实随机密钥"
+                );
+            }
+            if self.config_enc_key.len() < 32 {
+                anyhow::bail!(
+                    "CONFIG_ENC_KEY 长度不足 32 字符（当前 {} 字符），低熵密钥无法保证 AES-256-GCM 安全，请使用 ≥32 随机字符",
+                    self.config_enc_key.len()
+                );
+            }
         }
         // G-14：轮换过渡期旧密钥同样强制强度下限——弱旧密钥会削弱整体加密强度
         // （存量密文经 k0 可被弱密钥离线枚举），对齐 jwt.previous_secrets 的 fail-closed 口径。
-        if !self.config_enc_key_previous.is_empty() && self.config_enc_key_previous.len() < 32 {
-            anyhow::bail!(
-                "CONFIG_ENC_KEY_PREVIOUS 长度不足 32 字符（当前 {} 字符），轮换过渡期旧密钥同样需要满足强度下限",
-                self.config_enc_key_previous.len()
-            );
+        if !self.config_enc_key_previous.is_empty() {
+            if is_weak_secret(&self.config_enc_key_previous) {
+                anyhow::bail!(
+                    "CONFIG_ENC_KEY_PREVIOUS 命中弱/占位密钥禁止模式，请移除或更换为真实随机密钥"
+                );
+            }
+            if self.config_enc_key_previous.len() < 32 {
+                anyhow::bail!(
+                    "CONFIG_ENC_KEY_PREVIOUS 长度不足 32 字符（当前 {} 字符），轮换过渡期旧密钥同样需要满足强度下限",
+                    self.config_enc_key_previous.len()
+                );
+            }
         }
         // v4-P1-2：SSO 启用时强制显式 issuer（https，localhost/127.0.0.1 例外）。
         // 不再允许按请求 Host 推导 issuer——Host 头可被攻击者伪造，issuer 可被诱导错配。
@@ -4515,6 +4545,34 @@ mod tests {
         let mut s5 = make_test_settings();
         s5.jwt.secret = "example_secret_key_012345678901234567890".to_string();
         assert!(s5.validate_secrets().is_err(), "example 弱模式应被拒绝");
+
+        // b183：config_enc_key 必须与 jwt.secret 同样拒绝弱/占位串。旧逻辑只查长度，
+        // .env.example 的 53 字符占位串会绕过——这里逐条钉死两种占位模式与长度下限。
+        let placeholder = "please-set-a-strong-random-key-at-least-32-chars-long";
+        assert!(
+            is_weak_secret(placeholder) && placeholder.len() >= 32,
+            "占位串必须同时满足「命中弱模式」与「长度达标」——否则测不出只查长度的旧缺陷"
+        );
+        let mut s6 = make_test_settings();
+        s6.config_enc_key = placeholder.to_string();
+        assert!(
+            s6.validate_secrets().is_err(),
+            "长度达标的示例占位串也必须被拒（旧逻辑只查长度会漏）"
+        );
+        let mut s7 = make_test_settings();
+        s7.config_enc_key_previous = "CHANGE_ME_old_enc_key_01234567890123456789".to_string();
+        assert!(
+            s7.validate_secrets().is_err(),
+            "轮换旧密钥同样必须拒绝弱/占位串"
+        );
+        // 合法强加密密钥应放行（避免 deny-list 误杀）
+        let mut s8 = make_test_settings();
+        s8.config_enc_key = "9f3a7c1e5b8d2046af9c2e7d581b3c40".to_string();
+        s8.config_enc_key_previous = "c1e5b8d2046af9c2e7d581b3c409f3a7".to_string();
+        assert!(
+            s8.validate_secrets().is_ok(),
+            "真实随机加密密钥（含轮换旧密钥）应被接受"
+        );
     }
 
     /// WEBAUTHN_ORIGIN / WEBAUTHN_RP_ID 环境覆盖（容器/CI/E2E 自含，无需改 gitignore 的本机配置）。

@@ -106,8 +106,10 @@ cors_origins = [
 # 生产环境配置为反向代理的真实 IP，如 ["127.0.0.1", "10.0.0.0/8"]
 trusted_proxies = []
 # 是否启用 API 文档（Swagger UI / OpenAPI JSON）
-# 默认 false（生产 fail-closed），开发环境显式设为 true
-docs_enabled = true
+# 默认 false（生产 fail-closed）。模板与 serde 默认值一致取 false——
+# 若模板写 true，`cp config.toml.example config.toml` 的生产部署会直接暴露 Swagger，
+# 与注释声明的"生产 fail-closed"矛盾。开发环境需开启时显式改为 true。
+docs_enabled = false
 # P2-33：HTTP 状态码约定（`legacy` | `restful`）
 #   legacy（**默认 = 现状零变更**）：已知业务码（400/401/403/404/409/422/429/500/503）
 #     映射为同名真实 HTTP 状态；**未归类业务码回落 200 OK**（body.code 才是权威业务码）。
