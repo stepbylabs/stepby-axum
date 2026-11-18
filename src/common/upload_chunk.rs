@@ -476,7 +476,9 @@ pub fn received_from_disk(dir: &std::path::Path, total_parts: u32) -> Option<Vec
         }
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let Some(stem) = name.strip_suffix(".part") else { continue };
+        let Some(stem) = name.strip_suffix(".part") else {
+            continue;
+        };
         if stem.len() != 8 || !stem.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
@@ -792,7 +794,10 @@ mod tests {
             received: BTreeSet::from([0, 1, 2]),
             ..session.clone()
         };
-        assert!(merge_parts(&tmp, &full_meta).await.is_err(), "磁盘缺片时 session 声称齐全也必须 Err");
+        assert!(
+            merge_parts(&tmp, &full_meta).await.is_err(),
+            "磁盘缺片时 session 声称齐全也必须 Err"
+        );
 
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }

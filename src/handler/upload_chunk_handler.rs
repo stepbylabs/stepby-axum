@@ -274,9 +274,9 @@ pub async fn chunk_session(
     let dir = chunk_dir(&root, operator.tenant_id(), &session_id);
     let received_idx = crate::common::upload_chunk::received_from_disk(&dir, session.total_parts)
         .ok_or_else(|| {
-            tracing::error!("分片目录读取失败（断点续传判据不可得）");
-            AppError::internal(&crate::tr!("error.common_handler.chunk_store_unavailable"))
-        })?;
+        tracing::error!("分片目录读取失败（断点续传判据不可得）");
+        AppError::internal(&crate::tr!("error.common_handler.chunk_store_unavailable"))
+    })?;
     Ok(AjaxResult::success(ChunkProgressVo {
         session_id,
         received: received_idx.len() as u32,
