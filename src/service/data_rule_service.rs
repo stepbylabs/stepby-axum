@@ -12,8 +12,8 @@
 use crate::common::error::ServiceError;
 use crate::entity::{sys_data_rule, sys_role_data_rule};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, Set,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -214,6 +214,12 @@ impl DataRuleService {
         // 即"同一库内两种时间口径并存"；且部署到 UTC- 时区后差异反向，
         // `db_state_audit` 的未来时间检查看不见（负偏移盲区，见台账 §3.2-3）。
         let now = crate::common::datetime::now_naive();
+        // 主体 upsert 与角色绑定必须同属一个事务：任一步失败整体回滚，杜绝
+        // "规则主体已落库、绑定写失败 ⇒ 无绑定孤儿规则"的半应用状态（对照 remove()
+        // 的软删 + 清绑定单事务）。归属校验已在事务外前置完成（见 save 顶部），
+        // 校验失败既不占写锁也不产生任何写。
+        use sea_orm::TransactionTrait;
+        let txn = self.db.begin().await?;
         let rule_id = match dto.rule_id {
             None => {
                 let am = sys_data_rule::ActiveModel {
@@ -230,12 +236,12 @@ impl DataRuleService {
                     del_flag: Set(Some("0".into())),
                     ..Default::default()
                 };
-                let inserted = am.insert(self.db.as_ref()).await?;
+                let inserted = am.insert(&txn).await?;
                 inserted.rule_id
             }
             Some(id) => {
                 let existing = sys_data_rule::Entity::find_by_id(id)
-                    .one(self.db.as_ref())
+                    .one(&txn)
                     .await?
                     .ok_or_else(|| {
                         ServiceError::not_found(&crate::tr!("error.dataRule.not_found"))
@@ -256,15 +262,16 @@ impl DataRuleService {
                 am.status = Set(dto.status.clone().unwrap_or_else(|| "0".into()));
                 am.update_by = Set(Some(operator.to_string()));
                 am.update_time = Set(Some(now));
-                am.update(self.db.as_ref()).await?;
+                am.update(&txn).await?;
                 id
             }
         };
 
         // 角色关联全量覆盖（归属校验已在写规则主体之前完成，见 save 顶部）
         if let Some(role_ids) = &dto.role_ids {
-            self.set_role_bindings(rule_id, role_ids).await?;
+            Self::set_role_bindings(&txn, rule_id, role_ids).await?;
         }
+        txn.commit().await?;
         Ok(rule_id)
     }
 
@@ -296,22 +303,26 @@ impl DataRuleService {
         Ok(())
     }
 
-    async fn set_role_bindings(&self, rule_id: i64, role_ids: &[i64]) -> Result<(), ServiceError> {
+    /// 角色关联全量覆盖的**绑定写**（不含事务边界，由调用方决定）：`save` 把它与
+    /// 主体 upsert 放进同一事务，任一步失败整体回滚。接收 `&C: ConnectionTrait`
+    /// 既能吃事务连接（`&DatabaseTransaction`）也能吃普通连接，职责单一、无重复逻辑。
+    async fn set_role_bindings<C: ConnectionTrait>(
+        conn: &C,
+        rule_id: i64,
+        role_ids: &[i64],
+    ) -> Result<(), ServiceError> {
         let role_ids = crate::common::batch_ids::dedupe_preserving_order(role_ids);
-        use sea_orm::TransactionTrait;
-        let txn = self.db.begin().await?;
         sys_role_data_rule::Entity::delete_many()
             .filter(sys_role_data_rule::Column::RuleId.eq(rule_id))
-            .exec(&txn)
+            .exec(conn)
             .await?;
         for rid in role_ids {
             let am = sys_role_data_rule::ActiveModel {
                 role_id: Set(rid),
                 rule_id: Set(rule_id),
             };
-            am.insert(&txn).await?;
+            am.insert(conn).await?;
         }
-        txn.commit().await?;
         Ok(())
     }
 

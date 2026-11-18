@@ -324,3 +324,71 @@ async fn test_data_rule_rejects_cross_tenant_role_binding() {
     let ok = service.save(dto(vec![2]), 0, "admin").await;
     assert!(ok.is_ok(), "平台代管绑定平台角色必须放行: {ok:?}");
 }
+
+/// 单事务原子性回归：save 的主体 upsert 与角色绑定必须同属一个事务。注入
+/// "绑定写失败"（SQLite BEFORE INSERT TRIGGER 抛 ABORT）后，save 必须返回 Err，
+/// 且规则主体行数=0（整体回滚）——否则会留下无绑定的孤儿规则（永不生效、
+/// 重试又建一条重复规则）。
+///
+/// 证伪：把 save 拆回旧形态（主体走 self.db 自动提交 + 绑定单独 begin/commit），
+/// 主体已落库 ⇒ 本测试最后一行变红（n=1）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_data_rule_save_rolls_back_body_when_binding_write_fails() {
+    use crate::service::data_rule_service::{DataRuleDto, DataRuleService};
+
+    let ctx = TestContext::new().await;
+    let db = &ctx.state.db;
+    let backend = DatabaseBackend::Sqlite;
+    let service = DataRuleService::new(std::sync::Arc::new(db.clone()));
+    let dto = |name: &str| DataRuleDto {
+        rule_id: None,
+        rule_name: name.into(),
+        table_name: "sys_user".into(),
+        field_name: "user_name".into(),
+        op: "eq".into(),
+        value_type: "fixed".into(),
+        rule_value: Some("x".into()),
+        status: Some("0".into()),
+        // 平台角色 2；平台操作者 tid=0 放行归属校验，确保失败只来自绑定注入。
+        role_ids: Some(vec![2]),
+    };
+
+    // ① 对照：未注入时同样的 dto 必须保存成功。证明后续 Err 确实来自绑定写注入，
+    // 而不是 dto 校验/角色归属等其它原因（排除"因校验失败而无主体"的假阳性）。
+    let ok = service.save(dto("it_atomic_save_happy"), 0, "admin").await;
+    assert!(ok.is_ok(), "无注入时保存必须成功: {ok:?}");
+
+    // ② 故障注入：sys_role_data_rule 上 BEFORE INSERT 触发器抛 ABORT，
+    // 让绑定写失败而主体写本身完全正常。
+    db.execute_raw(Statement::from_sql_and_values(
+        backend,
+        "CREATE TRIGGER it_fail_role_rule_bind BEFORE INSERT ON sys_role_data_rule \
+         BEGIN SELECT RAISE(ABORT, 'injected_binding_failure'); END",
+        [],
+    ))
+    .await
+    .expect("注入绑定写失败触发器失败");
+
+    // ③ save 必须返回 Err（DB 执行错误 → 500）；若它"吞掉"绑定失败返回 Ok 同样是缺陷。
+    let err = service
+        .save(dto("it_atomic_save_rollback"), 0, "admin")
+        .await
+        .expect_err("绑定写失败时 save 必须返回 Err");
+    assert_eq!(err.code, 500, "注入的是 DB 执行错误，应为内部错误: {err:?}");
+
+    // ④ 关键断言：主体必须整体回滚——行数=0，而不只是"返回了 Err"。
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            backend,
+            "SELECT COUNT(*) AS n FROM sys_data_rule WHERE rule_name = 'it_atomic_save_rollback'",
+            [],
+        ))
+        .await
+        .expect("查规则主体失败")
+        .expect("COUNT 必有一行");
+    let n: i64 = row.try_get::<i64>("", "n").expect("n 列应为整数");
+    assert_eq!(
+        n, 0,
+        "绑定写失败必须整体回滚，不得留下无绑定孤儿规则，实际 {n} 条"
+    );
+}
