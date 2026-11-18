@@ -82,6 +82,41 @@ impl ChunkSession {
     }
 }
 
+/// complete 幂等结果载荷（b197）：与会话键分开存放，TTL 到期才失效。
+///
+/// 立的案：complete 是"拼接 → 整对象扫描 → 落最终存储 → 删会话键"的长任务，前端在
+/// `LONG_TASK_TIMEOUT`（390s）后按网络错误重试同一 sessionId。旧实现删会话键在最后，
+/// 两个并发 complete 会各自 `get` 到会话、各自 `save_upload_bytes` 生成**不同的 UUID 文件名**
+/// ⇒ 同一份上传落两份最终文件，其中一份成永久孤儿（chunk_cleanup 只扫暂存区、不扫最终对象）。
+/// 且若重试在首个 complete 删键之后到达，会拿 400 session_missing——用户看到失败，文件却已上传。
+///
+/// 修复是**幂等 complete**：成功后把结果写进本结构对应的键，重复/并发请求先读它并原样回放，
+/// 不再二次落盘。与 `write_guard::chunk_complete_key` 的互斥闸配合——闸保证"判定首次"与
+/// "落盘 + 记账"是同一原子决定（AGENTS b129）；本结构保证闸释放后任何迟到请求都能拿到同一结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletedUpload {
+    pub url: String,
+    pub file_name: String,
+    pub new_file_name: String,
+    pub original_filename: String,
+}
+
+impl CompletedUpload {
+    /// SharedStore key（与会话键同租户维度，独立前缀避免撞名）
+    pub fn result_key(tenant_id: i64, session_id: &str) -> String {
+        format!("upload_complete:{tenant_id}:{session_id}")
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, AppError> {
+        serde_json::from_str(raw)
+            .map_err(|e| AppError::bad_request(&format!("分片完成结果数据损坏: {e}")))
+    }
+
+    pub fn serialize(&self) -> String {
+        serde_json::to_string(self).expect("CompletedUpload 序列化不变量被违反")
+    }
+}
+
 /// 校验 session_id 形态（UUID，防路径穿越/键注入）
 pub fn validate_session_id(session_id: &str) -> Result<(), AppError> {
     let ok = !session_id.is_empty()
@@ -755,6 +790,35 @@ mod tests {
         assert_eq!(parsed_legacy.total_size, 0);
         s.received.insert(1);
         assert_eq!(s.received.len(), 3);
+    }
+
+    /// b197：幂等结果键必须与会话键同租户维度、独立前缀，且结果载荷可往返。
+    #[test]
+    fn test_completed_upload_result_key_and_roundtrip() {
+        let done = CompletedUpload {
+            url: "/uploads/5/uuid.pdf".to_string(),
+            file_name: "/uploads/5/uuid.pdf".to_string(),
+            new_file_name: "uuid.pdf".to_string(),
+            original_filename: "报告.pdf".to_string(),
+        };
+        let raw = done.serialize();
+        let parsed = CompletedUpload::parse(&raw).unwrap();
+        assert_eq!(parsed.url, done.url);
+        assert_eq!(parsed.original_filename, done.original_filename);
+        // 键含租户维度、与会话键前缀不同（撞名会让 get 会话拿到结果 JSON）
+        assert_eq!(
+            CompletedUpload::result_key(5, "abc"),
+            "upload_complete:5:abc"
+        );
+        assert_ne!(
+            CompletedUpload::result_key(5, "abc"),
+            ChunkSession::store_key(5, "abc")
+        );
+        assert_ne!(
+            CompletedUpload::result_key(5, "abc"),
+            CompletedUpload::result_key(6, "abc")
+        );
+        assert!(CompletedUpload::parse("not-json").is_err());
     }
 
     #[tokio::test]

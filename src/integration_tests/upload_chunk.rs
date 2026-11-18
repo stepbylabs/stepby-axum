@@ -151,15 +151,22 @@ async fn test_chunk_upload_full_chain() {
         .expect("读取下载体失败");
     assert_eq!(&bytes[..], b"AAABBBCCC", "拼接内容应与分片顺序一致");
 
-    // 5. complete 后会话已清理：再次 complete → 400（会话不存在，防重复 complete）
-    let (st, _) = ctx
+    // 5. b197 幂等 complete：重复/迟到 complete 必须回放首次的同一结果（200 + 同 URL），
+    //    不得生成第二份文件、也不得报 400 让"其实已成功"的用户看到失败。
+    //    （旧契约是"重复 complete → 400"，但前端 390s 超时重试会拿到这个 400 ⇒ 反馈分裂。）
+    let (st, v2) = ctx
         .send_raw(ctx.request(
             Method::POST,
             "/common/upload/chunk/complete",
             Some(serde_json::json!({ "sessionId": session_id })),
         ))
         .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "重复 complete 应 400");
+    assert_eq!(st, StatusCode::OK, "幂等重复 complete 应 200 回放: {v2}");
+    assert_eq!(
+        v2["data"]["url"].as_str(),
+        Some(url.as_str()),
+        "重复 complete 必须回放首次的同一 URL（不得二次落盘/不得反馈分裂）: {v2}"
+    );
 }
 
 /// 错误分支：缺片 complete / 未知会话 / 危险扩展名 / 超总上限 / abort 清理
@@ -448,4 +455,108 @@ async fn test_switch_backend_chain() {
             .starts_with("/uploads/0/file/"),
         "上传 URL 应位于 file 目录: {v}"
     );
+}
+
+/// b197 幂等 complete 并发实证：同一会话两个 complete 同时到达，只能落一份最终文件。
+/// 闸（write_guard）让"判首次→落盘→写结果键"原子化：一个请求真正拼接落盘，另一个
+/// 双检命中结果键后回放同一 URL。两个响应必须 200 且 URL 相同——无二次落盘、无反馈分裂。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_chunk_upload_concurrent_complete_is_idempotent() {
+    let ctx = TestContext::new().await;
+
+    // init + 上传 3 片（与快乐路径同形状，且多片拼接放大并发窗口）
+    let (st, v) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            "/common/upload/chunk/init",
+            Some(serde_json::json!({
+                "fileName": "it-concurrent.txt", "totalParts": 3, "totalSize": 9, "partSize": 3
+            })),
+        ))
+        .await;
+    assert_eq!(st, StatusCode::OK, "init 应成功: {v}");
+    let session_id = v["data"]["sessionId"].as_str().unwrap().to_string();
+    let boundary = "it-chunk-boundary";
+    for (idx, data) in [(0u32, b"AAA".as_slice()), (1, b"BBB"), (2, b"CCC")] {
+        let (st, v) = send_multipart(
+            &ctx,
+            Method::POST,
+            "/common/upload/chunk/part",
+            chunk_part_body(boundary, &session_id, idx, data),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "part {idx} 应成功: {v}");
+    }
+
+    // 两个 complete 请求并发：各自 clone Router，同时发出
+    let body = serde_json::json!({ "sessionId": session_id });
+    let r1 = ctx.request(
+        Method::POST,
+        "/common/upload/chunk/complete",
+        Some(body.clone()),
+    );
+    let r2 = ctx.request(Method::POST, "/common/upload/chunk/complete", Some(body));
+    let (resp1, resp2) = tokio::join!(ctx.app.clone().oneshot(r1), ctx.app.clone().oneshot(r2));
+    let resp1 = resp1.expect("complete#1 执行失败");
+    let resp2 = resp2.expect("complete#2 执行失败");
+    let st1 = resp1.status();
+    let st2 = resp2.status();
+    let b1 = axum::body::to_bytes(resp1.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let b2 = axum::body::to_bytes(resp2.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v1: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+    let v2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+
+    // 互斥闸的 on_busy 是 fail-fast 429（与 PAT/回放闸同口径），前端 isRetryableCompleteError
+    // 会对 429 重试。故并发两票的合法结局：一票 200 真正落盘，另一票 200（命中结果键回放）
+    // 或 429（抢闸失败）；429 的那票按前端语义重试后必须拿到与首票相同的 URL。
+    assert!(
+        (st1 == StatusCode::OK || st1 == StatusCode::TOO_MANY_REQUESTS)
+            && (st2 == StatusCode::OK || st2 == StatusCode::TOO_MANY_REQUESTS),
+        "并发 complete 只能是 200 或 429（闸忙）: {st1} {v1} / {st2} {v2}"
+    );
+    assert!(
+        st1 == StatusCode::OK || st2 == StatusCode::OK,
+        "至少一票必须抢到闸完成: {st1} {v1} / {st2} {v2}"
+    );
+
+    let first_url = if st1 == StatusCode::OK {
+        v1["data"]["url"]
+            .as_str()
+            .expect("首票 200 应带 url")
+            .to_string()
+    } else {
+        v2["data"]["url"]
+            .as_str()
+            .expect("首票 200 应带 url")
+            .to_string()
+    };
+
+    // 429 的失败票按前端语义重试（此时闸已释放）⇒ 必须命中幂等结果键回放同一 URL，
+    // 而不是报 400 session_missing、也不是生成第二份文件。
+    for (st, v) in [(st1, &v1), (st2, &v2)] {
+        if st == StatusCode::TOO_MANY_REQUESTS {
+            let retry = ctx.request(
+                Method::POST,
+                "/common/upload/chunk/complete",
+                Some(serde_json::json!({ "sessionId": session_id })),
+            );
+            let (rst, rv) = ctx.send_raw(retry).await;
+            assert_eq!(rst, StatusCode::OK, "429 票重试必须 200 回放: {rv}");
+            assert_eq!(
+                rv["data"]["url"].as_str(),
+                Some(first_url.as_str()),
+                "重试必须回放首票同一 URL（无二次落盘/无反馈分裂）: {rv}"
+            );
+        } else {
+            assert_eq!(
+                v["data"]["url"].as_str(),
+                Some(first_url.as_str()),
+                "200 票的 URL 必须与首票一致: {v}"
+            );
+        }
+    }
 }

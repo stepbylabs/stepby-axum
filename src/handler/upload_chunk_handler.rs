@@ -17,10 +17,10 @@ use utoipa::ToSchema;
 
 use crate::common::upload::{read_field_limited, resolve_upload_dir};
 use crate::common::upload_chunk::{
-    ChunkSession, chunk_dir, cleanup_chunk_dir, complete_semaphore, merge_parts, part_file_name,
-    validate_init, validate_session_id,
+    ChunkSession, CompletedUpload, chunk_dir, cleanup_chunk_dir, complete_semaphore, merge_parts,
+    part_file_name, validate_init, validate_session_id,
 };
-use crate::common::{AjaxResult, AppError};
+use crate::common::{AjaxResult, AppError, ServiceError};
 use crate::handler::common_handler::CommonUploadResult;
 use crate::middleware::auth::Operator;
 use crate::state::AppState;
@@ -298,70 +298,135 @@ pub async fn chunk_complete(
 ) -> Result<AjaxResult<CommonUploadResult>, AppError> {
     validate_session_id(&dto.session_id)?;
     let cfg = &state.config.upload;
+    let tenant_id = operator.tenant_id();
 
     // G-10 约束 3：并发硬上限（fail-closed 快速失败，不排队占连接）
     let _permit = complete_semaphore()
         .try_acquire()
         .map_err(|_| AppError::new(429, crate::tr!("error.common_handler.chunk_busy")))?;
 
-    let key = ChunkSession::store_key(operator.tenant_id(), &dto.session_id);
-    let raw = state
-        .store
-        .get(&key)
-        .await
-        .map_err(|e| {
-            tracing::error!("分片会话读取失败（共享态存储不可用）: {e}");
-            AppError::internal(&crate::tr!("error.common_handler.chunk_store_unavailable"))
-        })?
-        .ok_or_else(|| {
-            AppError::bad_request(&crate::tr!("error.common_handler.chunk_session_missing"))
-        })?;
-    let session = ChunkSession::parse(&raw)?;
+    let key = ChunkSession::store_key(tenant_id, &dto.session_id);
+    let result_key = CompletedUpload::result_key(tenant_id, &dto.session_id);
 
-    let root = resolve_upload_dir("uploads").await;
-    let dir = chunk_dir(&root, operator.tenant_id(), &dto.session_id);
-    // 拼接（内存语义：总上限 × 并发许可；见 upload_chunk 模块注释）
-    let bytes = merge_parts(&dir, &session).await?;
+    // b197 幂等回放（快路径，闸外）：此前已完整成功的会话，直接返回同一结果，不再二次落盘。
+    // 覆盖两种迟到：① 前端 390s 超时后的重试；② 用户双击 complete。两者都拿同一 URL，
+    // 既无"成功/失败反馈分裂"，也无第二份孤儿文件。结果键读失败一律 fail-closed（不得当 miss）。
+    match state.store.get(&result_key).await {
+        Ok(Some(raw)) => {
+            let done = CompletedUpload::parse(&raw)?;
+            return Ok(AjaxResult::success(CommonUploadResult {
+                code: 200,
+                msg: crate::tr!("error.common_handler.upload_success").to_string(),
+                url: done.url.clone(),
+                file_name: done.file_name,
+                new_file_name: done.new_file_name,
+                original_filename: done.original_filename,
+            }));
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::error!(key = %result_key, error = %e, "分片完成结果读取失败（共享态存储不可用）");
+            return Err(AppError::internal(&crate::tr!(
+                "error.common_handler.chunk_store_unavailable"
+            )));
+        }
+    }
 
-    // 整对象扫描（merge 后唯一有效扫描点；分片阶段刻意不扫）
-    crate::common::upload_scan::ensure_clean(&state.config.upload_scan, &session.file_name, &bytes)
-        .await?;
+    // b197 互斥闸（AGENTS b129「读-判断-写」必须走 write_guard）：
+    // 把"判首次 → 读会话 → 拼接 → 扫描 → 落盘 → 删会话键 → 写结果键"收进同一原子窗口。
+    // 闸按会话分片：同一 session 的并发/重复 complete 落同一把锁；不同会话互不阻塞。
+    // 关键顺序：**先写结果键、后删会话键**——删键失败时结果键仍在，迟到请求命中回放而非二次落盘。
+    let guard_key = crate::common::write_guard::chunk_complete_key(tenant_id, &dto.session_id);
+    let done = crate::common::write_guard::with_write_guard(
+        &state.store,
+        &guard_key,
+        cfg.chunk_session_ttl_secs,
+        || ServiceError::new(429, crate::tr!("error.common_handler.chunk_busy")),
+        async {
+            // 双检：等闸期间另一请求可能已完成并写了结果键 → 直接回放，绝不二次落盘。
+            if let Some(raw) = state.store.get(&result_key).await.map_err(|e| {
+                tracing::error!(key = %result_key, error = %e, "分片完成结果读取失败");
+                ServiceError::internal(&crate::tr!("error.common_handler.chunk_store_unavailable"))
+            })? {
+                return CompletedUpload::parse(&raw).map_err(|e| ServiceError::new(e.code, e.message));
+            }
 
-    // 统一校验链 + 落最终存储（白名单/magic bytes/UUID 命名/backend.save）
-    // 批次十八：kind 用 CommonChunked——大小上限走 common_chunk_max_total_size（1GB），
-    // 否则合并对象 >common_max_size(10MB) 必被拒（G-10 死能力缺陷，curl 复现实证）
-    let storage = state.resolve_storage().await?;
-    let saved = crate::common::upload::save_upload_bytes(
-        storage.as_ref(),
-        &bytes,
-        Some(&session.ext),
-        Some(&session.file_name),
-        cfg,
-        operator.tenant_id(),
-        crate::common::upload::UploadKind::CommonChunked,
+            let raw = state
+                .store
+                .get(&key)
+                .await
+                .map_err(|e| {
+                    tracing::error!("分片会话读取失败（共享态存储不可用）: {e}");
+                    ServiceError::internal(&crate::tr!("error.common_handler.chunk_store_unavailable"))
+                })?
+                .ok_or_else(|| {
+                    ServiceError::bad_request(&crate::tr!("error.common_handler.chunk_session_missing"))
+                })?;
+            let session = ChunkSession::parse(&raw).map_err(|e| ServiceError::new(e.code, e.message))?;
+
+            let root = resolve_upload_dir("uploads").await;
+            let dir = chunk_dir(&root, tenant_id, &dto.session_id);
+            // 拼接（内存语义：总上限 × 并发许可；见 upload_chunk 模块注释）
+            let bytes = merge_parts(&dir, &session)
+                .await
+                .map_err(|e| ServiceError::new(e.code, e.message))?;
+
+            // 整对象扫描（merge 后唯一有效扫描点；分片阶段刻意不扫）
+            crate::common::upload_scan::ensure_clean(&state.config.upload_scan, &session.file_name, &bytes)
+                .await
+                .map_err(|e| ServiceError::new(e.code, e.message))?;
+
+            // 统一校验链 + 落最终存储（批次十八：CommonChunked 走 1GB 上限）
+            let storage = state.resolve_storage().await?;
+            let saved = crate::common::upload::save_upload_bytes(
+                storage.as_ref(),
+                &bytes,
+                Some(&session.ext),
+                Some(&session.file_name),
+                cfg,
+                tenant_id,
+                crate::common::upload::UploadKind::CommonChunked,
+            )
+            .await
+            .map_err(|e| ServiceError::new(e.code, e.message))?;
+
+            let done = CompletedUpload {
+                url: saved.url.clone(),
+                file_name: saved.url,
+                new_file_name: saved.new_filename,
+                original_filename: saved.original_filename.unwrap_or_default(),
+            };
+
+            // 先写结果键（幂等回放凭据），再删会话键与暂存分片。
+            // 结果键写失败 ⇒ fail-closed 返回错误：此时文件已落但会话键还在，重试会走双检
+            // 再次尝试写结果键；只有在结果键真正落库后才删会话键，杜绝"无回放凭据的重复落盘"。
+            if let Err(e) = state.store.set_ex(&result_key, &done.serialize(), cfg.chunk_session_ttl_secs).await {
+                tracing::error!(key = %result_key, error = %e, "分片完成结果写入失败（幂等凭据不可得）");
+                return Err(ServiceError::internal(&crate::tr!("error.common_handler.chunk_store_unavailable")));
+            }
+            if let Err(e) = state.store.del(std::slice::from_ref(&key)).await {
+                tracing::warn!(key = %key, error = %e, "分片上传会话键删除失败（结果键已落，回放仍有效）")
+            }
+            cleanup_chunk_dir(&dir).await;
+
+            tracing::info!(
+                tenant_id,
+                file = %session.file_name,
+                size = bytes.len(),
+                "分片上传完成"
+            );
+            Ok(done)
+        },
     )
     .await?;
 
-    // 清理会话与暂存分片（先删会话键防重复 complete，再删文件）
-    // 删会话键失败会让分片会话残留至 TTL，期间重复 complete 可再次读已清目录 → 需可观测
-    if let Err(e) = state.store.del(std::slice::from_ref(&key)).await {
-        tracing::warn!(key = %key, error = %e, "分片上传会话键删除失败，分片会话将残留至 TTL 过期")
-    }
-    cleanup_chunk_dir(&dir).await;
-
-    tracing::info!(
-        tenant_id = operator.tenant_id(),
-        file = %session.file_name,
-        size = bytes.len(),
-        "分片上传完成"
-    );
     Ok(AjaxResult::success(CommonUploadResult {
         code: 200,
         msg: crate::tr!("error.common_handler.upload_success").to_string(),
-        url: saved.url.clone(),
-        file_name: saved.url,
-        new_file_name: saved.new_filename,
-        original_filename: saved.original_filename.unwrap_or_default(),
+        url: done.url.clone(),
+        file_name: done.file_name,
+        new_file_name: done.new_file_name,
+        original_filename: done.original_filename,
     }))
 }
 

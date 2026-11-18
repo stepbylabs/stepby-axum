@@ -51,6 +51,14 @@ pub fn recording_replay_key(recording_id: i64) -> String {
     format!("{LOCK_PREFIX}recording:replay:{recording_id}")
 }
 
+/// 分片合并闸：按**会话**分片（同一 session 的重复/并发 complete 必须落同一条键）。
+/// 互斥的是"读会话 → 拼接 → 整对象扫描 → 落最终存储 → 删会话键"这一整段——
+/// 与 PAT/部门树同族「读-判断-写」，只是键的粒度是上传会话（b197）。
+/// 平台代管与租户自管天然落不同 tid（会话键本就含 tid），不共享同一会话。
+pub fn chunk_complete_key(tenant_id: i64, session_id: &str) -> String {
+    format!("{LOCK_PREFIX}chunk:complete:{tenant_id}:{session_id}")
+}
+
 /// 抢闸 → 执行 → 释放。`on_busy` 在闸已被占用时构造错误（调用方决定 409/429 与文案）。
 ///
 /// `fut` 是惰性的：抢闸失败时它**不会**被执行，所以不要在外面先做有副作用的准备动作。
@@ -215,6 +223,26 @@ mod tests {
         assert_ne!(dept_tree_key(1), dept_tree_key(2));
         assert!(pat_create_key(9).starts_with(LOCK_PREFIX));
         assert!(dept_tree_key(9).starts_with(LOCK_PREFIX));
+    }
+
+    /// b197：分片合并闸必须按会话分片——同一会话的重复 complete 落同一把锁（互斥成立），
+    /// 不同会话/不同租户互不阻塞（不得用全局单锁把并发上传串行化）。
+    #[test]
+    fn chunk_complete_key_is_scoped_by_tenant_and_session() {
+        assert_eq!(
+            chunk_complete_key(3, "sess-A"),
+            chunk_complete_key(3, "sess-A"),
+            "同一会话必须落同一把锁，否则重复 complete 不互斥"
+        );
+        assert_ne!(
+            chunk_complete_key(3, "sess-A"),
+            chunk_complete_key(3, "sess-B")
+        );
+        assert_ne!(
+            chunk_complete_key(3, "sess-A"),
+            chunk_complete_key(4, "sess-A")
+        );
+        assert!(chunk_complete_key(9, "s").starts_with(LOCK_PREFIX));
     }
     /// 业务闭包返回错误时闸也必须释放：否则一次普通校验失败会把该用户锁到 TTL 到期。
     #[tokio::test]
