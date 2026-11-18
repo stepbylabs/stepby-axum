@@ -197,7 +197,7 @@ pub async fn chunk_part(
         .ok_or_else(|| {
             AppError::bad_request(&crate::tr!("error.common_handler.chunk_session_missing"))
         })?;
-    let mut session = ChunkSession::parse(&raw)?;
+    let session = ChunkSession::parse(&raw)?;
 
     // 序号必须落在会话声明的 [0, total_parts) 内（批七十五 B2）。
     // 越界序号会照常写盘并塞进 `received`，于是 `received.len()` 与"0..total_parts 是否齐"
@@ -224,23 +224,27 @@ pub async fn chunk_part(
         .await
         .map_err(|e| AppError::internal(&format!("分片写入失败: {e}")))?;
 
-    if session.received.insert(index) {
-        // 刷新 TTL（滑动过期：持续上传的会话不因中途停顿被清）
-        state
-            .store
-            .set_ex(&key, &session.serialize(), cfg.chunk_session_ttl_secs)
-            .await
-            .map_err(|e| {
-                tracing::error!("分片会话更新失败（共享态存储不可用）: {e}");
-                AppError::internal(&crate::tr!("error.common_handler.chunk_store_unavailable"))
-            })?;
-    }
+    // b194：不再读改写 session.received（3 路并发会互相覆盖 ⇒ 永久少片）。分片落盘本身就是
+    // 事实源；这里只滑动续期会话键（TTL 防长期上传中途过期），进度从磁盘实际分片扫描得出。
+    state
+        .store
+        .set_ex(&key, &session.serialize(), cfg.chunk_session_ttl_secs)
+        .await
+        .map_err(|e| {
+            tracing::error!("分片会话续期失败（共享态存储不可用）: {e}");
+            AppError::internal(&crate::tr!("error.common_handler.chunk_store_unavailable"))
+        })?;
+    let on_disk = crate::common::upload_chunk::received_from_disk(&dir, session.total_parts)
+        .ok_or_else(|| {
+            tracing::error!("分片目录读取失败（上传进度判据不可得）");
+            AppError::internal(&crate::tr!("error.common_handler.chunk_store_unavailable"))
+        })?;
 
     Ok(AjaxResult::success(ChunkProgressVo {
         session_id,
-        received: session.received.len() as u32,
+        received: on_disk.len() as u32,
         total_parts: session.total_parts,
-        complete: session.received.len() == session.total_parts as usize,
+        complete: on_disk.len() as u32 == session.total_parts,
         received_indexes: None,
     }))
 }
@@ -264,13 +268,22 @@ pub async fn chunk_session(
             AppError::bad_request(&crate::tr!("error.common_handler.chunk_session_missing"))
         })?;
     let session = ChunkSession::parse(&raw)?;
+    // b194：断点续传的权威索引来自磁盘实际分片（与 chunk_part/merge 同源），不再读
+    // 并发读改写会丢片的 session.received。目录读不出来 fail-closed，不读成"没有分片"。
+    let root = resolve_upload_dir("uploads").await;
+    let dir = chunk_dir(&root, operator.tenant_id(), &session_id);
+    let received_idx = crate::common::upload_chunk::received_from_disk(&dir, session.total_parts)
+        .ok_or_else(|| {
+            tracing::error!("分片目录读取失败（断点续传判据不可得）");
+            AppError::internal(&crate::tr!("error.common_handler.chunk_store_unavailable"))
+        })?;
     Ok(AjaxResult::success(ChunkProgressVo {
         session_id,
-        received: session.received.len() as u32,
+        received: received_idx.len() as u32,
         total_parts: session.total_parts,
-        complete: session.received.len() == session.total_parts as usize,
+        complete: received_idx.len() as u32 == session.total_parts,
         // 断点续传核心：返回已收索引列表，客户端据此只补传缺失片
-        received_indexes: Some(session.received.into_iter().collect()),
+        received_indexes: Some(received_idx),
     }))
 }
 

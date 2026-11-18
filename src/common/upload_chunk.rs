@@ -454,6 +454,43 @@ pub fn part_file_name(index: u32) -> String {
     format!("{index:08}.part")
 }
 
+/// b194：从**磁盘分片文件**反解已收索引——这是 received 的唯一事实源。
+///
+/// 为什么不用 session JSON 里的 `received`：那是一份"读-改-写"的整体快照，前端 3 路并发
+/// 传片时各请求读同一旧值、各自 insert 后整体覆盖 ⇒ 后写覆盖先写、永久少片，会话卡到 TTL
+/// 过期。磁盘上的 `00000003.part` 文件是每次 `chunk_part` 写入后**天然存在**的事实，不需要
+/// 任何锁或原子原语；merge 本来就逐个读这些文件，故以它为权威与 merge 判定完全同源。
+///
+/// 只认严格 `NNNNNNNN.part`（8 位数字 + 后缀）且索引 < total_parts，忽略其它文件（防残留/
+/// 伪造文件名混入 receivedIndexes）。目录读不出来时返回 None —— 调用方必须 fail-closed 报错，
+/// 不得读成"没收到任何分片"（空集与读不出来必须可区分，同 b129 三态纪律）。
+pub fn received_from_disk(dir: &std::path::Path, total_parts: u32) -> Option<Vec<u32>> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut out = Vec::new();
+    for entry in rd {
+        let entry = entry.ok()?;
+        // 只认普通文件：同名目录（哪怕索引在范围内）不是分片，merge 也读不出 ⇒ 不进索引，
+        // 否则断点续传会以为收到了那片而不再补传，最后 merge 卡死。
+        if !entry.file_type().ok()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(stem) = name.strip_suffix(".part") else { continue };
+        if stem.len() != 8 || !stem.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(idx) = stem.parse::<u32>()
+            && idx < total_parts
+        {
+            out.push(idx);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    Some(out)
+}
+
 /// init 校验：扩展名白名单 + 危险拒绝 + 总大小上限 + 分片大小与 body limit 相容
 ///
 /// 与 [`crate::common::upload::save_upload_bytes`] 的校验口径一致（同一套
@@ -535,10 +572,16 @@ pub async fn merge_parts(
     dir: &std::path::Path,
     session: &ChunkSession,
 ) -> Result<Vec<u8>, AppError> {
-    if session.received.len() != session.total_parts as usize {
+    // b194：完整性判据从 session.received（并发读改写会丢片）迁到磁盘事实源。
+    // 目录读不出来 ⇒ fail-closed（空集与"读不出来"必须可区分，不得读成"没有分片"）。
+    let on_disk = received_from_disk(dir, session.total_parts).ok_or_else(|| {
+        tracing::error!("分片目录读取失败（merge 完整性判据不可得）");
+        AppError::internal(&crate::tr!("error.common_handler.chunk_store_unavailable"))
+    })?;
+    if on_disk.len() != session.total_parts as usize {
         return Err(AppError::bad_request(&crate::tr!(
             "error.common_handler.chunk_parts_missing",
-            received = session.received.len(),
+            received = on_disk.len(),
             total = session.total_parts
         )));
     }
@@ -589,6 +632,40 @@ mod tests {
             chunk_session_ttl_secs: 7200,
             s3: Default::default(),
         }
+    }
+
+    /// b194：磁盘是 received 的事实源。并发落 0/2/1 三片（乱序）后扫描必须全收且有序——
+    /// 这正是 session JSON read-modify-write 会丢、而磁盘不会丢的形态（可证伪）。
+    #[test]
+    fn received_from_disk_is_ordered_and_complete_regardless_of_write_order() {
+        let td = std::env::temp_dir().join(format!("chunk_recv_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&td).unwrap();
+        for idx in [2u32, 0, 1] {
+            std::fs::write(td.join(part_file_name(idx)), b"x").unwrap();
+        }
+        // 噪声：非法文件名、越界索引，都不得进 received
+        std::fs::write(td.join("nonsense.part"), b"x").unwrap();
+        std::fs::write(td.join("99999999.part"), b"x").unwrap(); // >= total_parts(3)
+        let got = received_from_disk(&td, 3).expect("目录可读");
+        assert_eq!(got, vec![0, 1, 2]);
+        std::fs::remove_dir_all(&td).ok();
+    }
+
+    /// 目录伪装成分片名（在索引范围内）不得被算作已收——否则断点续传误判后 merge 卡死。
+    #[test]
+    fn received_from_disk_ignores_directory_disguised_as_part() {
+        let td = std::env::temp_dir().join(format!("chunk_dirpart_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(td.join(part_file_name(0))).unwrap(); // 00000000.part 是目录
+        let got = received_from_disk(&td, 3).expect("目录可读");
+        assert!(got.is_empty(), "目录不得被算作分片：{got:?}");
+        std::fs::remove_dir_all(&td).ok();
+    }
+
+    /// fail-closed：目录读不出来必须返回 None（调用方报错），不得读成"没有分片"（空集）。
+    #[test]
+    fn received_from_disk_unreadable_is_none_not_empty() {
+        let missing = std::env::temp_dir().join(format!("chunk_no_such_{}", uuid::Uuid::new_v4()));
+        assert_eq!(received_from_disk(&missing, 3), None);
     }
 
     #[test]
@@ -698,18 +775,24 @@ mod tests {
         let merged = merge_parts(&tmp, &session).await.unwrap();
         assert_eq!(merged, b"AAABBBCC");
 
-        // 缺片：received 声称 3 片但磁盘缺 1 片 → Err
+        // b194：session.received 为空（并发覆盖丢失的旧快照）但磁盘有全部分片 ⇒ merge 必须成功。
+        // 这一条钉死"磁盘是权威、不再读 session.received"——若实现退回旧判据，这里立刻红。
+        let stale_meta = ChunkSession {
+            received: BTreeSet::new(),
+            ..session.clone()
+        };
+        assert_eq!(merge_parts(&tmp, &stale_meta).await.unwrap(), b"AAABBBCC");
+
+        // 缺片：磁盘少 1 片 → Err（与 session.received 声称多少无关）
         tokio::fs::remove_file(tmp.join(part_file_name(1)))
             .await
             .unwrap();
         assert!(merge_parts(&tmp, &session).await.is_err());
-
-        // received 数不足 → Err（快失败，不读盘）
-        let partial = ChunkSession {
-            received: BTreeSet::from([0]),
-            ..session
+        let full_meta = ChunkSession {
+            received: BTreeSet::from([0, 1, 2]),
+            ..session.clone()
         };
-        assert!(merge_parts(&tmp, &partial).await.is_err());
+        assert!(merge_parts(&tmp, &full_meta).await.is_err(), "磁盘缺片时 session 声称齐全也必须 Err");
 
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
