@@ -627,7 +627,10 @@ pub async fn remove(
     // （`tenant_ids_by_user_ids` 单条 `is_in` SELECT user_id,tenant_id）。
     // "可解析"判定不变：`get_user_by_id` 对 del_flag='2' 返回 not_found，
     // 而批量方法过滤 del_flag='0'，两者对"存在行"的定义一致。
-    {
+    // b198：审计归属与 WebHook 事件租户共用同一份"唯一主体租户"决议——
+    // 平台代管删除单一租户的用户时，事件应投给该租户回调组；跨多租户/解析失败时
+    // 无单一主体，回落操作者租户（与审计 target_tenant_id 保持 NULL 的口径一致）。
+    let event_tenant_id = {
         let tid_map = state.user_service.tenant_ids_by_user_ids(&user_ids).await?;
         let distinct_ids: std::collections::HashSet<i64> = user_ids.iter().copied().collect();
         let all_resolved = distinct_ids.iter().all(|id| tid_map.contains_key(id));
@@ -637,10 +640,12 @@ pub async fn remove(
             .collect();
         resolved.sort_unstable();
         resolved.dedup();
-        if all_resolved && resolved.len() == 1 {
-            target_tenant.set(resolved[0]);
+        let subject = (all_resolved && resolved.len() == 1).then(|| resolved[0]);
+        if let Some(tid) = subject {
+            target_tenant.set(tid);
         }
-    }
+        crate::service::sys_web_hook_service::event_tenant_id(subject, operator.tenant_id())
+    };
 
     // b104：撤权必须排在删除**之前**——删除是破坏性且不可重放的操作（用户行已软删后
     // 重试只会拿到 404），而 `pwd_ver` 递增与 SSO 令牌索引都以"用户行仍在"为前提。
@@ -687,16 +692,16 @@ pub async fn remove(
     }
 
     // Webhook 事件目录（开放域）：删除及联动清理已完成，派发 user.deleted（含批量 ID 列表）
-    // P0 跨租户修复：tenant_id 取操作者租户（与 payload tenantId 同源），事件仅投递给同租户回调
+    // b198 跨租户修复：tenant_id 与 payload tenantId 同源取事件主体（被删用户）租户
     crate::service::sys_web_hook_service::emit_event(
         &state,
         "user.deleted",
         serde_json::json!({
             "userIds": deleted_user_ids,
-            "tenantId": operator.tenant_id(),
+            "tenantId": event_tenant_id,
             "operator": operator.username(),
         }),
-        operator.tenant_id(),
+        event_tenant_id,
     )
     .await;
 

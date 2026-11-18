@@ -256,14 +256,18 @@ pub async fn edit(
     target_tenant: TargetTenant,
     Json(dto): Json<RoleEditDto>,
 ) -> Result<AjaxResult<serde_json::Value>, AppError> {
-    // 多租户 Phase 3：记录被操作角色所属租户，供审计 target_tenant_id（平台代管场景）
-    // b71 吞错治理：归属预读失败必须留痕，不得静默回落到操作者租户。
-    match state.role_service.get_role_by_id(dto.role_id, None).await {
-        Ok(vo) => target_tenant.set(vo.role.tenant_id),
-        Err(e) => {
-            tracing::warn!(role_id = dto.role_id, error = %e, "审计归属预读失败，target_tenant_id 回落操作者租户")
-        }
-    }
+    // 多租户 Phase 3：记录被操作角色所属租户，供审计 target_tenant_id（平台代管场景）。
+    // b198：一次权威读取同时供审计归属与 WebHook 事件租户（与 user.updated 的 b71 修复同构）。
+    // 平台管理员（tid=0）代管编辑租户角色时，role.updated 事件必须投递给**角色所属租户**的
+    // 回调组，payload tenantId 也必须是该租户——否则目标租户订阅者收不到事件、且 tenantId
+    // 被写成 0（错误归属）。fail-closed：预读失败时 edit_role 内部的 find_by_id 也必失败，
+    // 故不改变用户可见结果，只是把"错误归属的事件"从可能变成不可能。
+    let target_vo = state.role_service.get_role_by_id(dto.role_id, None).await?;
+    let event_tenant_id = crate::service::sys_web_hook_service::event_tenant_id(
+        Some(target_vo.role.tenant_id),
+        operator.tenant_id(),
+    );
+    target_tenant.set(target_vo.role.tenant_id);
     // 提前取出目标角色 ID（dto 将被 edit_role 按值消费）
     let target_role_id = dto.role_id;
     state
@@ -271,16 +275,16 @@ pub async fn edit(
         .edit_role(dto, operator.username(), operator.tenant_id())
         .await?;
     // Webhook 事件目录（开放域）：编辑事务已提交，派发 role.updated
-    // P0 跨租户修复：tenant_id 取操作者租户（与 payload tenantId 同源），事件仅投递给同租户回调
+    // b198 跨租户修复：tenant_id 与 payload tenantId 同源取事件主体（目标角色）租户
     crate::service::sys_web_hook_service::emit_event(
         &state,
         "role.updated",
         serde_json::json!({
             "roleId": target_role_id,
-            "tenantId": operator.tenant_id(),
+            "tenantId": event_tenant_id,
             "operator": operator.username(),
         }),
-        operator.tenant_id(),
+        event_tenant_id,
     )
     .await;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.edit")))
@@ -326,7 +330,10 @@ pub async fn remove(
     //
     // b71 N+1 治理：与用户批量删除同族——原先逐 ID 调 `get_role_by_id`（每次附带菜单/权限
     // 装配）只为读 tenant_id；改走 service 的批量口径单条 `is_in` 查询。
-    {
+    // b198：审计归属与 WebHook 事件租户共用同一份"唯一主体租户"决议——
+    // 平台代管删除单一租户的角色时，事件应投给该租户回调组；跨多租户/解析失败时
+    // 无单一主体，回落操作者租户（与审计 target_tenant_id 保持 NULL 的口径一致）。
+    let event_tenant_id = {
         let tid_map = state.role_service.tenant_ids_by_role_ids(&role_ids).await?;
         let distinct_ids: std::collections::HashSet<i64> = role_ids.iter().copied().collect();
         let all_resolved = distinct_ids.iter().all(|id| tid_map.contains_key(id));
@@ -336,10 +343,12 @@ pub async fn remove(
             .collect();
         resolved.sort_unstable();
         resolved.dedup();
-        if all_resolved && resolved.len() == 1 {
-            target_tenant.set(resolved[0]);
+        let subject = (all_resolved && resolved.len() == 1).then(|| resolved[0]);
+        if let Some(tid) = subject {
+            target_tenant.set(tid);
         }
-    }
+        crate::service::sys_web_hook_service::event_tenant_id(subject, operator.tenant_id())
+    };
 
     // 克隆一份用于事件派发（delete_roles 按值消费原列表）
     let deleted_role_ids = role_ids.clone();
@@ -348,16 +357,16 @@ pub async fn remove(
         .delete_roles(role_ids, operator.username(), operator.tenant_id())
         .await?;
     // Webhook 事件目录（开放域）：删除事务已提交，派发 role.deleted（含批量 ID 列表）
-    // P0 跨租户修复：tenant_id 取操作者租户（与 payload tenantId 同源），事件仅投递给同租户回调
+    // b198 跨租户修复：tenant_id 与 payload tenantId 同源取事件主体（被删角色）租户
     crate::service::sys_web_hook_service::emit_event(
         &state,
         "role.deleted",
         serde_json::json!({
             "roleIds": deleted_role_ids,
-            "tenantId": operator.tenant_id(),
+            "tenantId": event_tenant_id,
             "operator": operator.username(),
         }),
-        operator.tenant_id(),
+        event_tenant_id,
     )
     .await;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.delete")))

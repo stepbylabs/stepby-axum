@@ -606,6 +606,22 @@ fn filter_groups_by_tenant(
         .collect()
 }
 
+/// WebHook 目录事件的**主体租户决议**（b198）：单一事实源，供所有"改/删了某种资源"
+/// 的 handler 复用，杜绝同一个事件一处取主体租户、一处取操作者租户的口径分裂。
+///
+/// - `subject_tenant`：单主体事件=该资源所属租户；批量事件=所有被操作资源租户去重的唯一值
+///   （调用方已证 `all_resolved && len==1` 才传 `Some`）；跨多租户/解析失败传 `None`。
+/// - `operator_tenant`：操作者租户，仅在 `subject_tenant=None`（无唯一主体）时作回落——
+///   此时"一批跨租户资源"没有单一归属，事件投给操作者回调组，与审计 target_tenant_id
+///   保持 NULL 的口径一致（AGENTS「Err/NULL/空三态分治」）。
+///
+/// 为什么不能一律取操作者租户：平台管理员（tid=0）代管编辑/删除租户资源时，事件会被
+/// 投给平台 hook，而**目标租户的订阅者永远收不到**，payload `tenantId` 也被写成 0（错误
+/// 归属）——与 user.updated 的 b71 修复是同一族跨租户投递缺陷。
+pub fn event_tenant_id(subject_tenant: Option<i64>, operator_tenant: i64) -> i64 {
+    subject_tenant.unwrap_or(operator_tenant)
+}
+
 /// 计算请求体签名：HMAC-SHA256(key=secret, data=body) 的十六进制串
 ///
 /// 无 secret 时返回空串（不签名）。约定请求头写入 `X-Webhook-Signature: sha256={hex}`，
@@ -2013,6 +2029,35 @@ pub async fn emit_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// b198：主体租户决议三态锁。把 `unwrap_or` 换成恒定 `operator_tenant`（=旧缺陷口径）
+    /// 时，前两例必红；换成恒定 `subject`（无回落）时第三例必红——双向钉死口径。
+    #[test]
+    fn event_tenant_id_prefers_subject_and_falls_back_only_when_absent() {
+        // 有唯一主体：无论操作者是谁（含平台 tid=0），一律取主体租户
+        assert_eq!(
+            event_tenant_id(Some(42), 0),
+            42,
+            "平台代管编辑/删除租户资源：事件必须投给主体租户 42，而非平台 0"
+        );
+        assert_eq!(
+            event_tenant_id(Some(7), 99),
+            7,
+            "主体租户优先于操作者租户（即使操作者是另一租户管理员）"
+        );
+        // 主体为 0（平台资源被平台操作者改）时仍是合法主体，不能被当成"无主体"
+        assert_eq!(
+            event_tenant_id(Some(0), 5),
+            0,
+            "主体 tenant_id=0 是有效主体，不得回落"
+        );
+        // 无唯一主体（跨多租户 / 解析失败）：回落操作者租户
+        assert_eq!(
+            event_tenant_id(None, 8),
+            8,
+            "无唯一主体时回落操作者租户（跨租户批量按审计 NULL 口径）"
+        );
+    }
 
     #[test]
     fn map_legacy_event_key_translates_known_names() {
