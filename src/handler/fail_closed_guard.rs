@@ -110,14 +110,44 @@ mod fail_closed_mod {
         );
     }
 
+    /// b198：role 侧 WebHook 事件/审计归属口径的对称专测（与 user 同族）。
+    /// b198 把 role.updated/deleted 事件从"操作者租户"改为"事件主体租户"，
+    /// role.edit 的归属预读同步从 WARN 回落升级为 fail-closed——本锁钉住三件事：
+    /// ① edit 必须 `?` 权威读取（读失败即失败，不静默回落）；
+    /// ② 不得再出现 fail-open 回落写法；
+    /// ③ 事件投递经 event_tenant_id 决议（单一事实源），而非直接用 operator.tenant_id()。
+    #[test]
+    fn role_event_tenant_must_come_from_authoritative_read() {
+        assert_absent(
+            "src/handler/sys_role_handler.rs",
+            ".unwrap_or(operator.tenant_id());",
+            "role.updated/deleted 事件租户归属不得在读失败时回落操作者租户（跨租户投递风险）",
+        );
+        let prod = prod_src("src/handler/sys_role_handler.rs");
+        assert!(
+            prod.contains("get_role_by_id(dto.role_id, None).await?"),
+            "sys_role_handler::edit 必须以 `?` 读取目标角色租户归属（不得静默回落）"
+        );
+        // 事件租户决议必须走单一事实源角色（三处改删事件共用），不得散落 operator.tenant_id() 直投
+        let emit_sites = prod
+            .match_indices("sys_web_hook_service::event_tenant_id(")
+            .count();
+        assert!(
+            emit_sites >= 2,
+            "role 的改/删事件租户必须经 event_tenant_id 决议（edit + remove 至少 2 处），实际 {emit_sites} 处"
+        );
+    }
+
     #[test]
     fn audit_tenant_attribution_failures_are_logged() {
         // 平台代管场景的审计 target_tenant_id 预读允许"不阻断主操作"，但必须留痕。
         // （user 侧另有专测：编辑 fail-closed + 匿名化留痕，故此处不含 sys_user_handler.rs）
+        // b198：role 侧已从"WARN 回落"升级为与 user 同口径的 fail-closed 权威读取
+        // （见 role_event_tenant_must_come_from_authoritative_read），故同样移出本表——
+        // 它不再有"预读失败回落"这一路径，要求 WARN 留痕等于逼它退回 fail-open。
         let cases = [
             ("src/handler/sys_dept_handler.rs", 2),
             ("src/handler/sys_post_handler.rs", 1),
-            ("src/handler/sys_role_handler.rs", 1),
         ];
         for (rel, expect_min) in cases {
             let prod = prod_src(rel);
