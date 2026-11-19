@@ -53,6 +53,9 @@ pub const FEATURE_USER_ERASURE: &str = "privacy.user_erasure";
 pub const MODE_PRECHECK: &str = "precheck";
 /// 执行所需最低档位。
 pub const MODE_FULL: &str = "full";
+/// 匿名化写闸租约（b204 P2-1）：整窗含 SSO token 全量吊销出站 + 字段置换事务，
+/// 比 PAT 创建（30s）长；正常路径显式释放，TTL 只是持锁进程崩溃时的止损。
+const ERASURE_LOCK_TTL_SECS: u64 = 60;
 
 /// 将被匿名化的字段清单（预检与执行共用的**单一事实源**）。
 ///
@@ -294,8 +297,31 @@ impl UserErasureService {
         operator: &str,
         operator_tid: i64,
     ) -> Result<UserErasureReport, ServiceError> {
+        // 守卫先于抢闸：能力位 / 平台专属是纯判定，快速失败，不必占用互斥键。
         self.ensure_mode(MODE_FULL)?;
         Self::ensure_platform_operator(operator_tid)?;
+        // b204 P2-1：读目标 → 判幂等 → 撤权（全量 SSO token 吊销出站）→ 字段置换事务提交
+        // 是一个"读-判断-写"决定。并发两次调用都读到"未匿名化"时会各自执行撤权与审计
+        // （结果幂等但外部副作用重复）。按目标用户分片加原子闸覆盖整窗，释放置于提交之后，
+        // 存储不可用 fail-closed（with_write_guard 内建）。
+        let key = crate::common::write_guard::erasure_key(user_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            ERASURE_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            self.anonymize_user_locked(user_id, operator),
+        )
+        .await
+    }
+
+    /// `anonymize_user` 的闸内实现。**只能**经 [`Self::anonymize_user`] 调用——
+    /// 直接调用会绕过写闸互斥（同 `SysPatService::create_locked` 纪律）。
+    async fn anonymize_user_locked(
+        &self,
+        user_id: i64,
+        operator: &str,
+    ) -> Result<UserErasureReport, ServiceError> {
         let target = self.load_target(user_id).await?;
 
         // 幂等：已是匿名化态 ⇒ 不重复写、不报错
@@ -391,5 +417,66 @@ impl UserErasureService {
             sso_binding_count,
             online_session_count,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// b204 P2-1：匿名化的"读目标 → 判幂等 → 撤权 → 事务提交"整窗必须被写闸包住，
+    /// 且闸内实现只允许被公开入口调用一次（多一处调用 = 多一条绕闸路径）。
+    /// 形状锁针对的是源码结构本身——行为层由 write_guard 的 cancelled_future / 抢占测试覆盖。
+    #[test]
+    fn anonymize_user_is_the_only_entry_into_the_erasure_guard() {
+        // 截到测试模块之前——否则下面测试里对 erasure_key 的调用会污染计数
+        const FULL: &str = include_str!("user_erasure_service.rs");
+        let src = FULL.split("#[cfg(test)]").next().expect("测试模块边界必须存在");
+        assert_eq!(
+            src.matches("anonymize_user_locked(").count(),
+            2,
+            "闸内实现只允许定义 + 公开入口一处调用"
+        );
+        assert_eq!(
+            src.matches("with_write_guard(").count(),
+            1,
+            "匿名化写闸只允许抢一次"
+        );
+        assert_eq!(
+            src.matches("erasure_key(").count(),
+            1,
+            "锁键必须由 erasure_key 单点派生"
+        );
+
+        let start = src.find("pub async fn anonymize_user(").expect("公开入口必须存在");
+        let boundary = src[start..]
+            .find("`anonymize_user` 的闸内实现")
+            .expect("公开入口与闸内实现的边界注释必须存在")
+            + start;
+        let body = &src[start..boundary];
+        assert!(body.len() > 300, "公开入口函数体切片异常（长度 {}）", body.len());
+        assert!(body.contains("with_write_guard("), "抢锁必须发生在公开入口内");
+        assert!(body.contains("erasure_key(user_id)"), "锁键必须按目标用户分片");
+        assert!(
+            body.find("with_write_guard(").unwrap()
+                < body.find("anonymize_user_locked(").unwrap(),
+            "必须先抢闸再调用闸内实现（顺序反了等于没闸）"
+        );
+        // 守卫必须先于抢闸（纯判定快速失败，不占锁）
+        assert!(
+            body.find("ensure_mode(").unwrap() < body.find("with_write_guard(").unwrap(),
+            "能力位守卫必须早于抢闸"
+        );
+    }
+
+    #[test]
+    fn erasure_key_is_user_scoped() {
+        assert_eq!(
+            crate::common::write_guard::erasure_key(42),
+            "lock:erasure:42",
+            "锁键按目标用户分片，不同用户互不阻塞"
+        );
+        assert_ne!(
+            crate::common::write_guard::erasure_key(42),
+            crate::common::write_guard::erasure_key(43),
+        );
     }
 }

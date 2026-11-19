@@ -51,6 +51,15 @@ pub fn recording_replay_key(recording_id: i64) -> String {
     format!("{LOCK_PREFIX}recording:replay:{recording_id}")
 }
 
+/// 用户匿名化闸：按**目标用户**分片（同一用户的重复/并发 anonymize 必须落同一条键）。
+/// 互斥的是"读目标 → 判幂等 → 撤权（含全量 SSO token 吊销出站）→ 字段置换事务提交"
+/// 整段——不做互斥时两个并发请求会各自通过 `is_anonymized` 判断，重复执行撤权外部副作用
+/// 与审计留痕（结果幂等但副作用有界重复，b204 P2-1）。平台代管场景没有租户维度，
+/// 锁键只按全局主键 user_id，天然覆盖所有调用路径。
+pub fn erasure_key(user_id: i64) -> String {
+    format!("{LOCK_PREFIX}erasure:{user_id}")
+}
+
 /// 分片合并闸：按**会话**分片（同一 session 的重复/并发 complete 必须落同一条键）。
 /// 互斥的是"读会话 → 拼接 → 整对象扫描 → 落最终存储 → 删会话键"这一整段——
 /// 与 PAT/部门树同族「读-判断-写」，只是键的粒度是上传会话（b197）。
