@@ -482,8 +482,13 @@ impl ScimGroupService {
             if ext.len() > 255 {
                 return Err(ScimError::new(400, "externalId 长度须 ≤255"));
             }
+            // b202：唯一索引为 uk_scim_group_tenant_external (tenant_id, external_id)
+            // ——同租户内唯一、跨租户合法同值。读侧查重必须与写侧 tenant_id:Set(self.tenant_id)
+            // 共用同一精确租户谓词（与 put_user:560 同形）；不带 tenant 会把别租同 ext 误判
+            // 409，合法建组被拒。DB 错误上抛，不折叠成"不重复"放行。
             if ScimGroup::find()
                 .filter(GroupCol::ExternalId.eq(ext))
+                .filter(GroupCol::TenantId.eq(self.tenant_id))
                 .one(self.db())
                 .await
                 .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?
@@ -1573,4 +1578,45 @@ async fn teardown_group(txn: &DatabaseTransaction, group_id: i64) -> Result<(), 
         am.update(txn).await.map_err(db_err_500)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// b202：组 externalId 查重的两处站点（create_user/create_group 与 put_user）
+    /// 都必须带精确 tenant 谓词，与唯一索引 uk_scim_group_tenant_external
+    /// (tenant_id, external_id) 的复合口径一致。修复前 create 站点缺该谓词 ⇒
+    /// 他租户同 ext 被误判 409，合法建组被拒。
+    /// 可证伪：删掉任一处 `.filter(...TenantId.eq(...))` 即变红。
+    #[test]
+    fn external_id_checks_are_tenant_scoped() {
+        let src = include_str!("scim_group_service.rs");
+        // 逐行扫描：每条 `ExternalId.eq(ext)` 查询站点，向上看 3 行内是否出现
+        // `GroupCol::TenantId.eq(` 谓词。按行而非字节切片，避免切进 UTF-8 中文字符中。
+        let lines: Vec<&str> = src.lines().collect();
+        let check_sites: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, ln)| {
+                ln.trim_start()
+                    .starts_with(".filter(GroupCol::ExternalId.eq(ext))")
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            check_sites.len(),
+            2,
+            "create 与 put 两处 externalId 查重都必须在（实际 {}）",
+            check_sites.len()
+        );
+        for (n, &i) in check_sites.iter().enumerate() {
+            // 两处谓词相对 ExternalId 行的位置不同（create 在后、put 在前），故上下都看。
+            let hi = (i + 2).min(lines.len().saturating_sub(1));
+            let window: String = lines[i.saturating_sub(3)..=hi].join("\n");
+            assert!(
+                window.contains("GroupCol::TenantId.eq("),
+                "第 {} 处 externalId 查重缺 tenant 谓词 ⇒ 跨租户误判 409",
+                n + 1
+            );
+        }
+    }
 }

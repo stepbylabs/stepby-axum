@@ -21,7 +21,7 @@ use crate::repository::sys_user::SysUserRepository;
 use crate::shared_store::SharedStore;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
-    EntityTrait, QueryFilter, Set, TransactionTrait, Value,
+    EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait, Value,
 };
 use std::sync::Arc;
 
@@ -440,11 +440,8 @@ impl ScimService {
             if ext.len() > 255 {
                 return Err(ScimError::new(400, "externalId 长度须 ≤255"));
             }
-            if sys_user::Entity::find()
-                .filter(sys_user::Column::ScimExternalId.eq(ext))
-                .one(self.db())
-                .await
-                .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?
+            if Self::external_id_owner(self.db(), self.tenant_id, ext)
+                .await?
                 .is_some()
             {
                 return Err(ScimError::new(409, "externalId 已存在"));
@@ -532,15 +529,45 @@ impl ScimService {
         if ext.len() > 255 {
             return Err(ScimError::new(400, "externalId 长度须 ≤255"));
         }
-        let taken = sys_user::Entity::find()
-            .filter(sys_user::Column::ScimExternalId.eq(ext))
-            .one(self.db())
-            .await
-            .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?;
-        if taken.is_some_and(|u| u.user_id != self_id) {
+        if Self::external_id_owner(self.db(), self.tenant_id, ext)
+            .await?
+            .is_some_and(|id| id != self_id)
+        {
             return Err(ScimError::new(409, "externalId 已存在"));
         }
         Ok(())
+    }
+
+    /// externalId 占用查询的**唯一事实源**：读侧必须与写侧共用同一租户谓词。
+    ///
+    /// b202 根因：create_user（原 :443）与 ensure_external_id_available（原 :535）的
+    /// `ScimExternalId.eq(ext)` 查询**无 tenant 谓词**，而 DB 唯一索引是
+    /// `uk_sys_user_tenant_scim (tenant_id, scim_external_id)`（**同租户内唯一、跨租户
+    /// 合法同值**），写侧落的是 `tenant_id: Set(self.tenant_id)`。读侧全局查 ⇒ 他租户
+    /// 用同一 externalId（各 IdP 常从 1 开始编号，极常见）时本租户建号/PUT/PATCH 被
+    /// 误判 409，合法 provisioning 被拒且用户无从自行修复。
+    ///
+    /// 为何用**精确** `TenantId.eq(tenant_id)` 而非 `tenant_scope(tenant_id)`：
+    /// 唯一索引按精确 tenant_id 分组，平台租户 0 也是其中一组；`tenant_scope(0)=None`
+    /// 会把全租户同 ext 都算成冲突，反而制造平台侧误报。SCIM 是凭据归属租户隔离端点，
+    /// 精确匹配与写侧 `Set(self.tenant_id)` 严格同口径（对照 `scim_group_service::put_user`
+    /// 的 `GroupCol::TenantId.eq(m.tenant_id)` 既有正确实现）。
+    /// 数据库错误一律上抛（fail-closed，b71 口径：不得折叠成"不重复"放行）。
+    async fn external_id_owner(
+        db: &DatabaseConnection,
+        tenant_id: i64,
+        ext: &str,
+    ) -> Result<Option<i64>, ScimError> {
+        let owner = sys_user::Entity::find()
+            .filter(sys_user::Column::ScimExternalId.eq(ext))
+            .filter(sys_user::Column::TenantId.eq(tenant_id))
+            .select_only()
+            .column(sys_user::Column::UserId)
+            .into_tuple::<(i64,)>()
+            .one(db)
+            .await
+            .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?;
+        Ok(owner.map(|(id,)| id))
     }
 
     /// PUT /Users/{id}：全量更新（userName 不可变；未提供的可选字段置空）
@@ -720,6 +747,8 @@ impl ScimService {
 
 #[cfg(test)]
 mod tests {
+    use sea_orm::ConnectionTrait;
+
     /// b186：SCIM Users 的 startIndex 必须与 Groups 同口径钳到 i64::MAX。
     /// 下方 OFFSET 以字面量拼进 SQL，u64 超大值在 Postgres(PG bigint) / SQLite 下会溢出成 500
     /// ——任意已认证 IdP 凭据可用单请求打挂（DoS）。这条锁把"生产码的钳制表达式"作为唯一
@@ -747,6 +776,91 @@ mod tests {
         assert!(
             src.contains("start_index.clamp(1, i64::MAX as u64)"),
             "生产码必须用 clamp 钳制 startIndex"
+        );
+    }
+
+    /// b202：externalId 唯一性必须按**精确租户**隔离（对照 DB 唯一索引
+    /// `uk_sys_user_tenant_scim (tenant_id, scim_external_id)`）。
+    ///
+    /// 立项事实：修复前 create_user / ensure_external_id_available 的查重 SQL 无
+    /// tenant 谓词，而他租户用同一 externalId（各 IdP 常从 1 开始编号）时本租户建号
+    /// 被误判 409。本测是**可证伪**的：把 helper 里那句 `.filter(TenantId.eq(tenant_id))`
+    /// 删除 ⇒ "他租户占用不误判本租"断言立刻变红。
+    async fn seed_external_id_db() -> sea_orm::DatabaseConnection {
+        let db = sea_orm::Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连");
+        db.execute_unprepared(
+            "CREATE TABLE sys_user (
+                user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id INTEGER NOT NULL,
+                scim_external_id VARCHAR(255)
+            )",
+        )
+        .await
+        .expect("建表");
+        // 租户 7 与租户 9 各用同一 externalId —— 复合唯一索引下的合法状态
+        db.execute_unprepared(
+            "INSERT INTO sys_user (tenant_id, scim_external_id) VALUES \
+             (7, 'idp-shared-001'), (9, 'idp-shared-001'), (7, 'idp-own-002')",
+        )
+        .await
+        .expect("插入夹具");
+        db
+    }
+
+    #[tokio::test]
+    async fn external_id_owner_is_scoped_to_exact_tenant() {
+        let db = seed_external_id_db().await;
+        use super::ScimService;
+        // 本租户 7 查 idp-shared-001 → 命中 7 的 user_id=1，不返回 9 的 id=2
+        let owner7 = ScimService::external_id_owner(&db, 7, "idp-shared-001")
+            .await
+            .expect("查询租户7");
+        assert_eq!(owner7, Some(1), "必须命中本租户的行（user_id=1）");
+        // 租户 9 查同一 ext → 命中 9 的 user_id=2
+        let owner9 = ScimService::external_id_owner(&db, 9, "idp-shared-001")
+            .await
+            .expect("查询租户9");
+        assert_eq!(owner9, Some(2), "必须命中租户9自己的行（user_id=2）");
+        // 租户 11（无此 ext）→ 放行（None），修复前会因全局查返回 Some 而误判 409
+        let owner11 = ScimService::external_id_owner(&db, 11, "idp-shared-001")
+            .await
+            .expect("查询租户11");
+        assert_eq!(owner11, None, "他租户占用的 ext 不得误判为本租户已占用");
+        // 精确租户语义：平台 0 不是"通配"， tenant 0 下无该 ext ⇒ None（与 tenant_scope 相反）
+        let owner0 = ScimService::external_id_owner(&db, 0, "idp-shared-001")
+            .await
+            .expect("查询平台租户0");
+        assert_eq!(owner0, None, "平台租户 0 也必须精确匹配，不得通配全租户");
+        // 不存在的 ext 一律放行
+        assert_eq!(
+            ScimService::external_id_owner(&db, 7, "does-not-exist")
+                .await
+                .expect("查询不存在 ext"),
+            None
+        );
+    }
+
+    /// 正向可证伪：源码里 create_user 与 ensure 两处都必须走 `external_id_owner`
+    /// 单一事实源；任何一处回退成裸 `ScimExternalId.eq` 内联查询即变红。
+    #[test]
+    fn external_id_checks_route_through_scoped_helper() {
+        let src = include_str!("scim_service.rs");
+        // 以 `if Self::external_id_owner` 行首锚点计数：只匹配生产码两处调用分支，
+        // 不会把本测试断言里的字符串字面量算进去。
+        let helper_call_count = src
+            .lines()
+            .filter(|ln| ln.trim_start().starts_with("if Self::external_id_owner("))
+            .count();
+        assert!(
+            helper_call_count == 2,
+            "create_user 与 ensure 两处都必须调用 external_id_owner（实际 {helper_call_count} 处）"
+        );
+        // helper 本体必须含精确 tenant 谓词
+        assert!(
+            src.contains("Column::TenantId.eq(tenant_id)"),
+            "external_id_owner 必须用精确租户谓词"
         );
     }
 }
