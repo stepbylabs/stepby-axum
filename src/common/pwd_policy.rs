@@ -410,7 +410,9 @@ mod tests {
     fn password_write_sites_must_record_pwd_age() {
         // EXEMPT：写了 password 但**不该**刷新口令年龄的路径，逐条带理由。
         // - upgrade_password_hash：MD5→Argon2 静默换哈希，用户口令没变 ⇒ 刷新等于把过期时钟归零；
-        // - anonymize_user：口令被清空（None）而非替换，账号不再具备口令登录面；
+        // - anonymize_user_locked：口令被清空（None）而非替换，账号不再具备口令登录面；
+        //   b204 起匿名化逻辑从 `anonymize_user` 抽到闸内实现 `anonymize_user_locked`，
+        //   豁免键随之更新（nearest_fn 按实际写站点所在函数名判定，改名不更新=锁误报）。
         // - auto_create_and_bind / create_user：随机生成、**无人可知**的占位口令，记年龄会让
         //   IdP / 第三方托管账号在 `deny_*` 档下被锁在"无法自助解除"的闸门里
         //   （白名单里的 updatePwd 要求旧口令）。
@@ -419,7 +421,7 @@ mod tests {
                 "upgrade_password_hash",
                 "哈希算法升级，口令未变：刷新即抹掉口令年龄",
             ),
-            ("anonymize_user", "口令置 None（匿名化），不是新口令"),
+            ("anonymize_user_locked", "口令置 None（匿名化），不是新口令"),
             ("auto_create_and_bind", "OAuth 自动建号：占位口令无人可知"),
             ("create_user", "SCIM 供给：随机口令只进哈希"),
         ];

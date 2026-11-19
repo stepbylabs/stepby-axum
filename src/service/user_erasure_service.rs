@@ -429,7 +429,10 @@ mod tests {
     fn anonymize_user_is_the_only_entry_into_the_erasure_guard() {
         // 截到测试模块之前——否则下面测试里对 erasure_key 的调用会污染计数
         const FULL: &str = include_str!("user_erasure_service.rs");
-        let src = FULL.split("#[cfg(test)]").next().expect("测试模块边界必须存在");
+        let src = FULL
+            .split("#[cfg(test)]")
+            .next()
+            .expect("测试模块边界必须存在");
         assert_eq!(
             src.matches("anonymize_user_locked(").count(),
             2,
@@ -446,18 +449,29 @@ mod tests {
             "锁键必须由 erasure_key 单点派生"
         );
 
-        let start = src.find("pub async fn anonymize_user(").expect("公开入口必须存在");
+        let start = src
+            .find("pub async fn anonymize_user(")
+            .expect("公开入口必须存在");
         let boundary = src[start..]
             .find("`anonymize_user` 的闸内实现")
             .expect("公开入口与闸内实现的边界注释必须存在")
             + start;
         let body = &src[start..boundary];
-        assert!(body.len() > 300, "公开入口函数体切片异常（长度 {}）", body.len());
-        assert!(body.contains("with_write_guard("), "抢锁必须发生在公开入口内");
-        assert!(body.contains("erasure_key(user_id)"), "锁键必须按目标用户分片");
         assert!(
-            body.find("with_write_guard(").unwrap()
-                < body.find("anonymize_user_locked(").unwrap(),
+            body.len() > 300,
+            "公开入口函数体切片异常（长度 {}）",
+            body.len()
+        );
+        assert!(
+            body.contains("with_write_guard("),
+            "抢锁必须发生在公开入口内"
+        );
+        assert!(
+            body.contains("erasure_key(user_id)"),
+            "锁键必须按目标用户分片"
+        );
+        assert!(
+            body.find("with_write_guard(").unwrap() < body.find("anonymize_user_locked(").unwrap(),
             "必须先抢闸再调用闸内实现（顺序反了等于没闸）"
         );
         // 守卫必须先于抢闸（纯判定快速失败，不占锁）
