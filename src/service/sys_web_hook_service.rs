@@ -1249,7 +1249,6 @@ impl SysWebHookService {
         payload: &serde_json::Value,
         source: Option<&str>,
     ) -> Result<DeliveryResult, ServiceError> {
-        let start = Instant::now();
         let body = match self.build_body(hook, payload) {
             Some(body) => body,
             None => {
@@ -1261,6 +1260,27 @@ impl SysWebHookService {
                 )));
             }
         };
+        self.deliver_body(hook, event_type, &body, source).await
+    }
+
+    /// 按**已构造好的 body 原文**执行一次出站投递（deliver 与 retry_logs 共用的唯一出站通道）。
+    ///
+    /// b216：拆出这一层是为了让重试能"原样重发"——此前 retry_logs 把 log.payload（投递体
+    /// 文本）反序列化回 `Value` 再交给 deliver 重建 body，对 form-urlencoded（存的是
+    /// `a=1&b=2` 而非 JSON）与超长截断体必然解析失败，而 `.ok().unwrap_or_else(空壳)` 把失败
+    /// 折叠成 `{"event":…,"note":"retry"}`：向外部系统发出**丢失全部业务字段的空壳事件**，
+    /// 且 content_type 硬编码 json、接口仍报成功。出站事实不可撤回，静默空壳与
+    /// sys_msg_service 已治理的"空参数短信"同族（存 Value + 失败上抛 + 三态）。
+    /// 这里让 body 原文直达出站，签名按原 body 重算，content_type 由调用方按真实配置传入，
+    /// 从结构上消除"序列化产物反推原始载荷"的降级链。
+    async fn deliver_body(
+        &self,
+        hook: &SysWebHookModel,
+        event_type: &str,
+        body: &str,
+        source: Option<&str>,
+    ) -> Result<DeliveryResult, ServiceError> {
+        let start = Instant::now();
         let timeout =
             Duration::from_secs(hook.timeout_secs.clamp(1, MAX_TIMEOUT_SECS as i32) as u64);
 
@@ -1273,7 +1293,7 @@ impl SysWebHookService {
             hook_name: Set(Some(hook.hook_name.clone())),
             event_type: Set(event_type.to_string()),
             target_url: Set(hook.target_url.clone()),
-            payload: Set(Some(truncate_utf8(&body, MAX_PAYLOAD_BYTES))),
+            payload: Set(Some(truncate_utf8(body, MAX_PAYLOAD_BYTES))),
             status: Set("0".to_string()), // 0=处理中/成功，1=失败
             status_code: Set(None),
             response: Set(None),
@@ -1307,7 +1327,7 @@ impl SysWebHookService {
                         .as_ref()
                         .map(|e| e.0.as_str())
                         .unwrap_or_default(),
-                    &body,
+                    body,
                 );
                 if !signature.is_empty() {
                     builder =
@@ -1318,7 +1338,7 @@ impl SysWebHookService {
                 // 每轮跳过、管理端永远显示"投递中"，且出站指标漏记一次失败。构建失败（多为
                 // target_url 非法）与 execute 失败同属"传输失败"终态：映射成 Err(String) 融入
                 // resp，照常走下面统一的 finish_log + 指标，绝不提前 return（见 1273 注释）。
-                match builder.body(body.clone()).build() {
+                match builder.body(body.to_string()).build() {
                     Ok(req) => http.execute(req).await.map_err(|e| e.to_string()),
                     Err(e) => Err(format!("WebHook 出站请求构建失败: {e}")),
                 }
@@ -1756,15 +1776,38 @@ impl SysWebHookService {
             // 按原样以无密钥投递，语义与改造前一致）
             // G-14：EncryptedString 读取已自动 unseal——虚拟 hook 直接持有
             // Option<EncryptedString>（deliver 签名点统一从 .0 取明文）
-            let (hook_id, target_url, secret) = match log.hook_id.and_then(|id| hooks.get(&id)) {
-                Some(h) => (h.id, h.target_url.clone(), h.secret.clone()),
-                None => (log.hook_id.unwrap_or(-1), log.target_url.clone(), None),
-            };
-            let payload: serde_json::Value = log
-                .payload
-                .as_deref()
-                .and_then(|p| serde_json::from_str(p).ok())
-                .unwrap_or_else(|| serde_json::json!({ "event": log.event_type, "note": "retry" }));
+            let (hook_id, target_url, secret, hook_content_type) =
+                match log.hook_id.and_then(|id| hooks.get(&id)) {
+                    Some(h) => (
+                        h.id,
+                        h.target_url.clone(),
+                        h.secret.clone(),
+                        Some(h.content_type.clone()),
+                    ),
+                    None => (
+                        log.hook_id.unwrap_or(-1),
+                        log.target_url.clone(),
+                        None,
+                        None,
+                    ),
+                };
+            // b216：原样重发 log.payload 里保存的**投递体文本**，不再反序列化回 Value
+            // 再重建 body。此前 `from_str(..).ok().unwrap_or_else(空壳)` 对 form-urlencoded
+            // （存的是 `a=1&b=2`）与超长截断体必然失败，静默发出丢失全部业务字段的空壳事件，
+            // 且 content_type 硬编码 json。出站事实不可撤回，解析失败不得回退占位载荷。
+            let (body, content_type) =
+                match retry_body_from_log(log.payload.as_deref(), hook_content_type.as_deref()) {
+                    Some(v) => v,
+                    None => {
+                        // 历史脏数据：payload 缺失 ⇒ 没有可重发的原始事实，fail-closed 跳过，
+                        // 绝不凭 event_type 编一个空壳投出去（与 sys_msg_service 三态同口径）。
+                        tracing::warn!(
+                            retry_of_log = log.id,
+                            "WebHook 重试跳过：原记录无 payload，无法原样重发"
+                        );
+                        continue;
+                    }
+                };
             let hook = SysWebHookModel {
                 // 投递用临时构造（不入库）：tenant_id 沿用原记录，保证重试产物归属不变
                 tenant_id: log.tenant_id,
@@ -1774,7 +1817,7 @@ impl SysWebHookService {
                 subscribed_events: None,
                 target_url,
                 secret,
-                content_type: "json".to_string(),
+                content_type,
                 timeout_secs: 10,
                 status: "0".to_string(),
                 remark: None,
@@ -1784,9 +1827,9 @@ impl SysWebHookService {
                 update_time: None,
                 del_flag: "0".to_string(),
             };
-            // deliver 内部会再写一条新记录；成功以交付结果为准
+            // deliver_body 内部会再写一条新记录；成功以交付结果为准
             match self
-                .deliver(&hook, &log.event_type, &payload, Some(LOG_SOURCE_RETRY))
+                .deliver_body(&hook, &log.event_type, &body, Some(LOG_SOURCE_RETRY))
                 .await
             {
                 Ok(r) if r.ok => ok_count += 1,
@@ -1964,6 +2007,37 @@ fn content_type_header(content_type: &str) -> &'static str {
         "application/x-www-form-urlencoded"
     } else {
         "application/json"
+    }
+}
+
+/// 重试时的载荷还原（b216 纯函数，供 retry_logs 与单测共用同一口径）。
+///
+/// 返回 `(body 原文, content_type)`；`None` = 原记录无可重发事实，调用方 fail-closed 跳过。
+/// 三态：① payload 缺失/空 ⇒ None（绝不编空壳）；② hook 在 ⇒ 用真实 content_type；
+/// ③ hook 删 ⇒ 按 body 形状推断。body **原样返回**，不做任何 JSON 反序列化/重建
+/// （那正是 form 档与截断体被降级成 `note:retry` 空壳的根因）。
+fn retry_body_from_log(
+    payload: Option<&str>,
+    hook_content_type: Option<&str>,
+) -> Option<(String, String)> {
+    let body = payload.filter(|b| !b.is_empty())?;
+    let content_type = hook_content_type
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| infer_content_type_from_body(body).to_string());
+    Some((body.to_string(), content_type))
+}
+
+/// 从保存的投递体文本推断 content_type（仅用于 hook 已被删除、无快照配置可依的降级路径）。
+///
+/// b216：JSON 序列化（serde_json::Value）顶层以 `{`（对象）或 `[`（数组）开头；
+/// form-urlencoded 是 `k=v&...`（标识符开头）。这不是解析器而是有依据的形状判据——
+/// 比硬编码 `"json"` 正确，且 hook 仍在时会用真实 `hook.content_type`，此函数只在无快照时兜底。
+fn infer_content_type_from_body(body: &str) -> &'static str {
+    if body.trim_start().starts_with(['{', '[']) {
+        "json"
+    } else {
+        "form-urlencoded"
     }
 }
 
@@ -2589,5 +2663,42 @@ mod tests {
             "error_msg 应标明构建失败，实得: {:?}",
             log.error_msg
         );
+    }
+
+    /// b216：重试载荷还原三态锁——form 串/JSON 原文不得被降级成 note:retry 空壳。
+    /// 变异：把 body 换成 `from_str(..).ok().unwrap_or(空壳)` 的旧口径时，前两例必红。
+    #[test]
+    fn retry_body_from_log_preserves_original_body_and_content_type() {
+        // ① form-urlencoded：payload 列存的是 `a=1&b=2` 文本，必须原样重发（不再反序列化失败回退）
+        let form = retry_body_from_log(Some("userId=1&userName=admin"), Some("form-urlencoded"));
+        assert_eq!(
+            form,
+            Some((
+                "userId=1&userName=admin".to_string(),
+                "form-urlencoded".to_string()
+            )),
+            "form 串必须原样重发且 content_type 用真实配置，不得变空壳"
+        );
+        // ② JSON：hook 在被删场景仍原样重发，不用 event_type 编占位
+        let json = retry_body_from_log(Some(r#"{"userId":1,"ts":42}"#), Some("json"));
+        assert_eq!(
+            json,
+            Some((r#"{"userId":1,"ts":42}"#.to_string(), "json".to_string())),
+            "JSON body 原文必须保留全部业务字段"
+        );
+        // ③ hook 已删：按 body 形状推断 content_type，不硬编码 json
+        let inferred_form = retry_body_from_log(Some("k=v&x=1"), None);
+        assert_eq!(
+            inferred_form,
+            Some(("k=v&x=1".to_string(), "form-urlencoded".to_string())),
+            "hook 删除后 form 串不得被硬编码成 json 重发"
+        );
+        assert_eq!(
+            retry_body_from_log(Some(r#"{"a":1}"#), None),
+            Some((r#"{"a":1}"#.to_string(), "json".to_string()))
+        );
+        // ④ 无 payload：fail-closed 跳过，绝不发空壳
+        assert_eq!(retry_body_from_log(None, Some("json")), None);
+        assert_eq!(retry_body_from_log(Some(""), None), None);
     }
 }

@@ -695,6 +695,94 @@ async fn test_webhook_retry_reports_real_delivery_result() {
     ctx.assert_ok(&v);
 }
 
+/// b216：form-urlencoded 回调重试必须**原样重发**原始业务字段，不得降级成 note:retry 空壳。
+///
+/// 可证伪：修复前 retry_logs 把 payload 列存的 `userId=1&userName=admin`（form 串，非 JSON）
+/// 用 `from_str(..).ok().unwrap_or_else(空壳)` 反推 ⇒ 新 log.payload 变成
+/// `{"event":"login_success","note":"retry"}`，业务字段全丢且 content_type 硬编码 json。
+/// 本用例断言重试产生的新留痕 payload 仍含原始 form 字段、且绝不含 note:retry 空壳标记。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_webhook_retry_form_payload_is_not_degraded_to_placeholder() {
+    let ctx = TestContext::new().await;
+
+    let v = ctx
+        .post_json(
+            "/monitor/webHook",
+            serde_json::json!({
+                "hookName": "itb216_form重试保真载体",
+                "eventTypes": "login_success",
+                "targetUrl": "http://8.8.8.8:59999/webhook",
+                "contentType": "form-urlencoded",
+                "timeoutSecs": 2,
+                "status": "0"
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+
+    let v = ctx
+        .get_json("/monitor/webHook/list?hookName=itb216_form重试保真载体")
+        .await;
+    let rows = v["rows"].as_array().expect("rows 应为数组");
+    assert_eq!(rows.len(), 1, "应查到 1 条 form 回调，实际: {v}");
+    let hook_id = rows[0]["id"].as_i64().expect("id 应为数字");
+
+    // 1. test 投递带真实业务字段；目标不可达 ⇒ 失败留痕的 payload 列存 form 串
+    let v = ctx
+        .post_json(
+            &format!("/monitor/webHook/{hook_id}/test"),
+            serde_json::json!({
+                "eventType": "login_success",
+                "payload": { "userId": 1, "userName": "admin" }
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    assert_eq!(v["data"]["ok"].as_bool(), Some(false), "不可达目标应判失败");
+    let log_id = v["data"]["logId"].as_i64().expect("test 应返回 logId");
+
+    // 2. 重试该失败留痕
+    let v = ctx
+        .post_json(
+            &format!("/monitor/webHook/log/{log_id}/retry"),
+            serde_json::Value::Null,
+        )
+        .await;
+    ctx.assert_ok(&v);
+
+    // 3. 新留痕必须保留原始 form 字段，不得是 note:retry 空壳
+    let v = ctx
+        .get_json(&format!(
+            "/monitor/webHook/log/list?hookId={hook_id}&pageSize=10"
+        ))
+        .await;
+    let logs = v["rows"].as_array().expect("rows 应为数组");
+    assert!(logs.len() >= 2, "重试应产生第二条留痕：{logs:?}");
+    let any_preserved = logs.iter().any(|l| {
+        l["payload"]
+            .as_str()
+            .is_some_and(|p| p.contains("userId") && p.contains("userName"))
+    });
+    assert!(
+        any_preserved,
+        "重试留痕 payload 必须保留原始 form 业务字段，不得降级为 note:retry 空壳：{logs:?}"
+    );
+    let any_placeholder = logs.iter().any(|l| {
+        l["payload"]
+            .as_str()
+            .is_some_and(|p| p.contains("note") && p.contains("retry"))
+    });
+    assert!(
+        !any_placeholder,
+        "不得出现 note:retry 占位空壳载荷：{logs:?}"
+    );
+
+    let v = ctx
+        .delete_json(&format!("/monitor/webHook/{hook_id}"))
+        .await;
+    ctx.assert_ok(&v);
+}
+
 /// 清空推送记录：保留期清理 + 全量清空在**同一事务**内完成，且必须按租户作用域收敛。
 ///
 /// 可证伪：
