@@ -182,6 +182,51 @@ async fn test_ai_history_delete_http_covers_own_and_foreign_rows() {
     );
 }
 
+/// ③ **导出端点的真实字节**：分页视图的 100 行上限不得影响导出（b226）。
+///
+/// 为什么必须判 HTTP 字节而不是 service 返回值：这条缺陷的受害面正好落在"DTO 上限
+/// → service 钳制 → xlsx 行数 → 截断头"这条链上，service 层单测只能钉住第一段。
+/// 150 行夹具 ⇒ 响应 xlsx 必须是 1 行表头 + 150 行数据；未达 `EXPORT_MAX_ROWS`
+/// 时 `X-Export-Truncated` 必须**不出现**（此前这里恒为 100 行、也恒不置位）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ai_history_export_http_ignores_page_cap() {
+    let ctx = TestContext::new().await;
+    for i in 0..150i64 {
+        insert_history(
+            &ctx,
+            9200 + i,
+            0,
+            1,
+            &format!("导出夹具-{i}"),
+            "SELECT 1 FROM sys_user",
+        )
+        .await;
+    }
+
+    let (status, headers, bytes) = ctx
+        .send_binary(ctx.request(
+            axum::http::Method::GET,
+            "/system/ai/history/admin/export",
+            None,
+        ))
+        .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "导出必须 200");
+
+    let rows = crate::common::excel::read_xlsx_rows(&bytes).expect("响应必须是可解析的 xlsx");
+    assert_eq!(
+        rows.len(),
+        151,
+        "1 行表头 + 150 行数据（分页视图的 100 行上限不得钳住导出），实际 {}",
+        rows.len()
+    );
+
+    // 未达 EXPORT_MAX_ROWS ⇒ 不得谎报截断（两向钉：恒置位与恒不置位都是缺陷）
+    assert!(
+        headers.get("x-export-truncated").is_none(),
+        "150 行远低于导出上限，不得置截断标记"
+    );
+}
+
 /// ①**DTO 线上键名契约** + 重放成功闭环（含异步留痕）。
 ///
 /// 前半段判关闭态 403（能力位关 = 响亮拒绝，不是静默空结果），后半段热开后判真实重放：
