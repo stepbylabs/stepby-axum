@@ -72,17 +72,43 @@ pub fn parse_local_date_to_utc_naive(s: &str) -> Option<NaiveDateTime> {
     Some(dt_local.with_timezone(&Utc).naive_local())
 }
 
-/// 解析日期查询参数（前端回传的 `%Y-%m-%d` 本地日）为对应的 UTC `NaiveDateTime`。
+/// 把**用户本地时刻**（无时区信息的 NaiveDateTime）按服务器本地时区解释为 UTC 瞬间。
 ///
-/// 统一各 Service 的 `begin_time` / `end_time` 时间范围过滤解析入口：
-/// - 复用 [`parse_local_date_to_utc_naive`] 做"本地日 → UTC 瞬间"换算，
-///   使过滤边界与库内 UTC 存储时间戳一致（修复此前部分 service 用裸
-///   `NaiveDateTime::parse_from_str` 导致非 UTC 时区下边界错位的问题）。
-/// - 解析失败返回 `400` `error.common.time_format_invalid`。
+/// b218 P1：与 [`parse_local_date_to_utc_naive`] 同一换算口径（本地 → UTC），只是入参是
+/// 完整时刻而非日起点。两个函数共用这一支，杜绝"日期走本地换算、时刻走字面 UTC"的口径漂移。
+fn local_naive_to_utc_naive(naive: NaiveDateTime) -> Option<NaiveDateTime> {
+    let dt_local: DateTime<Local> = naive.and_local_timezone(Local).single()?;
+    Some(dt_local.with_timezone(&Utc).naive_local())
+}
+
+/// 解析日期查询参数为对应的 UTC `NaiveDateTime`（**所有 time 范围过滤的唯一入口**）。
 ///
-/// 各 Service 的私有 `parse_time` 应统一委托本函数，消除重复样板（见 P2 收敛）。
+/// b218 P1 契约断裂修复：前端有两类日期选择器——
+/// - `value-format="YYYY-MM-DD"`（user/dict/config/backup/task/role/gen 等）回传**纯日期**；
+/// - `value-format="YYYY-MM-DD HH:mm:ss"`（operlog/logininfor/msg/webhook/frontendError/
+///   auditChange/tenant 等 8 视图）回传**完整时刻**（含 `23:59:59`）。
+///
+/// 旧实现只认 `%Y-%m-%d`，`NaiveDate::parse_from_str` 对尾部完整时刻报 `TOO_LONG`
+/// （chrono 0.4.45 `parse_internal`：`Ok(_) => Err(TOO_LONG)`）⇒ 这 8 类列表/导出只要选
+/// 时间范围就 400。e2e 只校验搜索表单存在、从未提交日期范围，18 轮门禁全绿而缺陷一直在。
+///
+/// 修法：三种**用户本地**形态都接受，统一走"本地 → UTC"换算（与库内 UTC 存储对齐）：
+/// 1. `%Y-%m-%d` 纯日期（日起点 00:00:00）；
+/// 2. `%Y-%m-%d %H:%M:%S` 完整时刻（空格分隔，前端 value-format 默认值）；
+/// 3. `%Y-%m-%dT%H:%M:%S` ISO-T 分隔（防御前端升级）。
+///
+/// 注意：这里**不**接受带 Z/偏移的 RFC3339 查询参数——那些是带时区语义的绝对时刻，
+/// 与"用户本地日 → UTC"的筛选契约不同；实体字段反序列化走 `parse_flexible` 处理它们
+/// （私有函数，此处不用 intra-doc 链接指向，避免公开文档的 private-intra-doc-links 告警）。
+/// 解析失败返回 `400` `error.common.time_format_invalid`。
 pub fn parse_query_date(s: &str) -> Result<NaiveDateTime, ServiceError> {
-    parse_local_date_to_utc_naive(s).ok_or_else(|| {
+    let parsed = NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .ok()
+        .map(|d| d.and_time(NaiveTime::MIN))
+        .or_else(|| NaiveDateTime::parse_from_str(s, DATETIME_FORMAT).ok())
+        .or_else(|| NaiveDateTime::parse_from_str(s, DATETIME_ISO).ok())
+        .and_then(local_naive_to_utc_naive);
+    parsed.ok_or_else(|| {
         ServiceError::bad_request(&crate::tr!("error.common.time_format_invalid", s = s))
     })
 }
@@ -693,6 +719,23 @@ mod tests {
         assert!(err.is_err());
         let err = err.unwrap_err();
         assert_eq!(err.code, 400);
+    }
+
+    #[test]
+    fn test_b218_query_date_accepts_full_datetime() {
+        // b218 P1 回归锁：前端 8 个视图的 value-format="YYYY-MM-DD HH:mm:ss" 会回传完整
+        // 时间串（含 23:59:59），旧实现只认纯日期 ⇒ 这 8 类列表/导出选时间范围必 400。
+        // 三种用户本地形态都必须成功，且与纯日期共用同一"本地 → UTC"换算口径。
+        assert!(parse_query_date("2026-12-31 23:59:59").is_ok());
+        assert!(parse_query_date("2026-12-31T23:59:59").is_ok());
+        // 纯日期仍兼容（回归保护，不得因新增形态破坏既有调用方）
+        assert!(parse_query_date("2026-08-05").is_ok());
+        // 完整时刻与同日日起点必须是不同瞬间（证明没有把时刻截断成日期）
+        let day_start = parse_query_date("2026-08-05 00:00:00").unwrap();
+        let day_end = parse_query_date("2026-08-05 23:59:59").unwrap();
+        assert!(day_end > day_start);
+        // 非法时刻仍须 400（不得放宽成"任何非空字符串都放行"）
+        assert_eq!(parse_query_date("2026-13-40 99:99:99").unwrap_err().code, 400);
     }
 
     #[test]
