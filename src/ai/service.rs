@@ -389,6 +389,15 @@ impl AiService {
     }
 
     /// 管理/平台视图历史分页（租户管理员=本租户全量；平台=跨租户 tenant_id 可选）
+    ///
+    /// **页大小上限 100 只属于"分页视图"**（`MAX_PAGE_SIZE` 语义）。导出走
+    /// [`Self::export_admin_history`]，上限由导出方自己给——两者共用
+    /// `query_admin_history` 的 SQL，但**钳制在各入口**。
+    ///
+    /// 为什么不能把钳制写在共用查询里（b226 立案）：旧实现 `list_admin_history` 内部
+    /// `size.clamp(1, 100)`，导出把 `EXPORT_MAX_ROWS` 传进来后被**再钳一次** ⇒
+    /// 导出文件恒为 100 行；而 `export_to_excel` 的截断探测是"行数 ≥ 50000"，
+    /// 于是连 `X-Export-Truncated` 都不会置位——用户看到"导出成功"，拿到的是被砍掉的数据。
     pub async fn list_admin_history(
         &self,
         caller_tid: i64,
@@ -396,9 +405,22 @@ impl AiService {
         page: u64,
         size: u64,
     ) -> Result<(Vec<serde_json::Value>, i64), anyhow::Error> {
-        let backend = self.db.get_database_backend();
         let size = size.clamp(1, 100);
         let offset = (page.saturating_sub(1)).saturating_mul(size);
+        self.query_admin_history(caller_tid, tenant_filter, offset, size)
+            .await
+    }
+
+    /// 管理/平台视图历史的**唯一 SQL 生成点**（分页与导出共用）：
+    /// `offset`/`limit` 由调用方按各自语义算好，本函数不再二次钳制页大小。
+    async fn query_admin_history(
+        &self,
+        caller_tid: i64,
+        tenant_filter: Option<i64>,
+        offset: u64,
+        size: u64,
+    ) -> Result<(Vec<serde_json::Value>, i64), anyhow::Error> {
+        let backend = self.db.get_database_backend();
         // 平台（tid=0）：tenant_filter 有值查单租户，无值跨全量；租户管理员：强制本租户
         let (where_sql, binds): (String, Vec<sea_orm::Value>) = if caller_tid == 0 {
             match tenant_filter {
@@ -440,8 +462,12 @@ impl AiService {
     }
 
     /// 导出管理/平台视图历史（§5.55 AI-02 结果导出）：
-    /// 与 list_admin_history 同口径（租户过滤一致），但 size 上限放宽到
-    /// EXPORT_MAX_ROWS（导出语义）——复用同一 SQL 生成路径。
+    /// 与 `list_admin_history` **同口径**（同一段 SQL 与租户过滤），但上限是导出语义的
+    /// `EXPORT_MAX_ROWS`，**不经过分页视图的 100 行钳制**。
+    ///
+    /// `max_rows` 由 handler 传 `EXPORT_MAX_ROWS`；这里再钳一次是防调用方传离谱值
+    /// （上限只能更小、永不放宽）。达到上限时由 `export_to_excel` 的
+    /// `auto_truncated`（行数 ≥ EXPORT_MAX_ROWS）置 `X-Export-Truncated`。
     pub async fn export_admin_history(
         &self,
         caller_tid: i64,
@@ -450,7 +476,7 @@ impl AiService {
     ) -> Result<Vec<serde_json::Value>, anyhow::Error> {
         let size = max_rows.clamp(1, crate::common::page::EXPORT_MAX_ROWS);
         let (items, _) = self
-            .list_admin_history(caller_tid, tenant_filter, 1, size)
+            .query_admin_history(caller_tid, tenant_filter, 0, size)
             .await?;
         Ok(items)
     }
@@ -624,6 +650,89 @@ mod tests {
         assert_eq!(items[0]["question"], "q");
         assert_eq!(items[0]["rowsCount"], 3);
         assert_eq!(items[0]["success"], true);
+    }
+
+    /// 导出**不得**被分页视图的 100 行上限钳住（b226）。
+    ///
+    /// 立案事实：`export_admin_history` 把 `EXPORT_MAX_ROWS` 传给 `list_admin_history`，
+    /// 而后者内部 `size.clamp(1, 100)` 又钳了一次 ⇒ 无论库里有几万行，导出的 Excel
+    /// **恒为 100 行**。更隐蔽的是截断标记：`export_to_excel` 判"行数 ≥ 50000"，
+    /// 100 永远不够 ⇒ 连 `X-Export-Truncated` 都不置位，用户只看到"导出成功"。
+    /// 所以本用例的判据必须**落在真实行数**上（150 行：页面 100、导出 150），
+    /// 只断言"导出不报错"或"行数 > 0"都会让这条缺陷继续绿。
+    #[tokio::test]
+    async fn export_admin_history_ignores_page_size_cap() {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连");
+        db.execute_unprepared(
+            "CREATE TABLE ai_chat_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                question TEXT NOT NULL DEFAULT '',
+                sql_text TEXT NOT NULL DEFAULT '',
+                tables_used TEXT NOT NULL DEFAULT '',
+                rows_count INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                success TEXT NOT NULL DEFAULT '1',
+                error_msg TEXT,
+                create_time TEXT NOT NULL DEFAULT ''
+            )",
+        )
+        .await
+        .expect("建表");
+        // 150 行：本租 140 + 他租 10（后者同时验证导出仍受租户口径约束）
+        for i in 0..150 {
+            let tid = if i < 140 { 7 } else { 8 };
+            db.execute_unprepared(&format!(
+                "INSERT INTO ai_chat_history (tenant_id, user_id, question, create_time)                  VALUES ({tid}, 9, 'q{i}', '2026-10-26 00:00:00')"
+            ))
+            .await
+            .expect("插入夹具");
+        }
+
+        let svc = AiService::new(db, AiConfig::default());
+        // 分页视图：上限仍是 MAX_PAGE_SIZE（传入 500 也只能拿 100，这是视图的契约）
+        let (page_items, total) = svc
+            .list_admin_history(0, None, 1, 500)
+            .await
+            .expect("分页查询");
+        assert_eq!(total, 150, "总数必须是真实行数，不能跟着页大小变");
+        assert_eq!(page_items.len(), 100, "分页视图仍受 100 行上限约束");
+
+        // 导出：上限是导出语义（这里给 EXPORT_MAX_ROWS），必须拿到全部 150 行
+        let exported = svc
+            .export_admin_history(0, None, crate::common::page::EXPORT_MAX_ROWS)
+            .await
+            .expect("导出查询");
+        assert_eq!(
+            exported.len(),
+            150,
+            "导出被分页上限钳住 ⇒ 用户拿到的是被砍掉的数据（b226）"
+        );
+        assert_eq!(
+            exported[0]["question"], "q149",
+            "导出按 id 倒序，首行应是最新一条"
+        );
+        assert_eq!(exported[149]["question"], "q0");
+
+        // 租户口径不变：租户 7 的导出只含本租 140 行
+        let tenant_only = svc
+            .export_admin_history(7, Some(8), crate::common::page::EXPORT_MAX_ROWS)
+            .await
+            .expect("租户导出");
+        assert_eq!(
+            tenant_only.len(),
+            140,
+            "租户管理员即使传他租 id 也只能导出本租"
+        );
+        assert!(
+            tenant_only
+                .iter()
+                .all(|r| r["tenantId"].as_i64() == Some(7)),
+            "导出行不得越出租户边界"
+        );
     }
 
     /// 结果表格的**逐型读数定性**（b154 立案处的常驻判据，取代当初的一次性取证探针）：
