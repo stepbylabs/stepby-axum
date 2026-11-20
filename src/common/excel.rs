@@ -116,11 +116,27 @@ fn import_cell_to_string(d: &calamine::Data) -> String {
     }
 }
 
+/// 单文件允许的最大数据行数（含表头；b225）。
+///
+/// 为什么必须有：上传字节上限（`MAX_IMPORT_SIZE` = 5 MiB）**封不住行数**——短字符串行
+/// 可以塞进几十万行，先解析成 `Vec<Vec<String>>` 再逐行入事务是纯内存/锁放大，
+/// 且租户配额行会在整个事务期间被 `lock_exclusive` 占住。超限在**读取阶段**就失败，
+/// 错误文案给出上限，调用方据此拆分文件。
+pub const MAX_IMPORT_ROWS: usize = 10_000;
+
 /// 读取 xlsx 字节，返回首个工作表的行矩阵（每行是字符串化后的单元格列表）
 ///
 /// - 仅支持 `.xlsx`（OLE/宏/旧版 xls 不做支持，前端已限制扩展名）
 /// - 空数据返回空 Vec；首行为表头（调用方自行跳过/校验）
+/// - 行数不超过 [`MAX_IMPORT_ROWS`]（见 `read_xlsx_rows_limited`）
 pub fn read_xlsx_rows(bytes: &[u8]) -> Result<Vec<Vec<String>>, AppError> {
+    read_xlsx_rows_limited(bytes, MAX_IMPORT_ROWS)
+}
+
+/// [`read_xlsx_rows`] 的限量版本：超过 `max_rows` 立即 400（不把整表读进内存）。
+///
+/// 逐行 `take` 而不是"先 collect 再判长度"——后者在最坏输入上已经付过内存代价。
+pub fn read_xlsx_rows_limited(bytes: &[u8], max_rows: usize) -> Result<Vec<Vec<String>>, AppError> {
     let mut workbook = Xlsx::new(Cursor::new(bytes)).map_err(|e| {
         AppError::bad_request(&crate::tr!("error.excel.import_parse_failed", e = e))
     })?;
@@ -131,10 +147,17 @@ pub fn read_xlsx_rows(bytes: &[u8]) -> Result<Vec<Vec<String>>, AppError> {
     let range = workbook.worksheet_range(&sheet_name).map_err(|e| {
         AppError::bad_request(&crate::tr!("error.excel.import_parse_failed", e = e))
     })?;
-    Ok(range
-        .rows()
-        .map(|r| r.iter().map(import_cell_to_string).collect::<Vec<_>>())
-        .collect())
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for row in range.rows() {
+        if out.len() >= max_rows {
+            return Err(AppError::bad_request(&crate::tr!(
+                "error.excel.too_many_rows",
+                max = max_rows
+            )));
+        }
+        out.push(row.iter().map(import_cell_to_string).collect());
+    }
+    Ok(out)
 }
 
 /// 通用 Excel 导出（全字段）
@@ -648,6 +671,36 @@ mod tests {
         let bytes = wb.save_to_buffer().expect("空工作簿保存失败");
         let rows = read_xlsx_rows(&bytes).expect("空工作簿应可读");
         assert!(rows.is_empty());
+    }
+
+    // ---------- b225：导入行数硬顶 ----------
+
+    /// 行数硬顶：超过 `max_rows` 在**读取阶段**就 400（含表头计数），恰好等于上限时放行。
+    ///
+    /// 为什么钉"等于上限仍放行"：上限的判断写成 `>` 而不是 `>=`，差一行的批会被无故拒绝；
+    /// 两个方向都要有断言，否则"总是拒绝"也能让"超限被拒"这条通过。
+    #[test]
+    fn read_xlsx_rows_limited_caps_rows() {
+        let columns = vec![ImportColumn {
+            header: ("用户名", "Username"),
+            sample: "admin",
+            width: 20.0,
+        }];
+        let bytes = build_import_template_bytes("导入用户", &columns, true).expect("模板生成失败");
+
+        let ok = read_xlsx_rows_limited(&bytes, 2).expect("2 行上限应放行");
+        assert_eq!(ok.len(), 2, "表头 + 示例行 = 2 行");
+        assert_eq!(ok[0], vec!["用户名"]);
+
+        let err = read_xlsx_rows_limited(&bytes, 1).expect_err("1 行上限必须拒绝 2 行文件");
+        assert_eq!(err.code, 400, "超限必须是 400（可行动），实际: {err:?}");
+        assert!(
+            err.message.contains('1'),
+            "错误必须给出上限，实际: {}",
+            err.message
+        );
+        // 默认入口沿用同一个上限常量
+        assert_eq!(MAX_IMPORT_ROWS, 10_000);
     }
 
     // ---------- 导入模板（B3） ----------

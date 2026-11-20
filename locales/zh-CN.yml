@@ -247,6 +247,7 @@ error:
     import_login_format: 登录名称仅允许字母、数字、下划线
     import_nick_required: 用户姓名不能为空
     import_dept_not_found: "部门「%{name}」不存在"
+    import_dept_ambiguous: "部门名称「%{name}」在多个租户下重名（tenant_id：%{tids}），无法确定归属；请改用唯一部门名，或在该租户内导入"
     import_duplicate_in_file: 与文件中其它行登录名称重复
     pwd_reset_token_invalidate_failed: 密码已重置，但会话吊销失败（旧令牌可能仍在有效期内），请重试
     pwd_change_token_invalidate_failed: 密码已修改，但会话吊销失败；请重新登录，若仍可访问请立即联系管理员
@@ -408,6 +409,7 @@ error:
     data_write_failed: 写入数据失败
     generate_failed: 生成 Excel 失败
     import_parse_failed: 解析 Excel 文件失败：%{e}，请使用下载的模板填写，勿改动表头
+    too_many_rows: "单个文件最多 %{max} 行（含表头），请拆分后再导入"
   ip_location:
     source_invalid: 更新源必须为 maxmind 或 p3terx
     unknown_source_type: "未知的更新源类型: %{s}"

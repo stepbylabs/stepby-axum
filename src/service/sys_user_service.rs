@@ -475,6 +475,56 @@ pub fn parse_import_rows(rows: &[Vec<String>]) -> Vec<ImportUserRow> {
     out
 }
 
+/// 导入行目标解析失败的两条结局（都只让**该行**失败，不中断整批）
+#[derive(Debug, PartialEq, Eq)]
+pub enum ImportTargetError {
+    /// 部门名在本操作者可见范围内不存在
+    DeptNotFound,
+    /// 部门名在本操作者可见范围内重名（同名部门分属多个可见租户 / 同租户重名）
+    DeptAmbiguous(Vec<i64>),
+}
+
+/// 解析导入行的「目标部门 + 归属租户」。
+///
+/// 判据（三条，缺一条都会造出"用户跑到别的租户"或"整批无故失败"）：
+/// 1. 部门名留空 ⇒ `(None, operator_tid)`：**归属操作者自己的租户**，不是平台租户 0。
+///    原实现写死 0 ⇒ 租户管理员导入"不填部门"的行时每行都被 `tenant_allowed(租户, 0)`
+///    判成越权（模板里"部门名称"本来就不是必填项），整批 100% 失败。
+/// 2. 候选必须先按 `scope_allows(tenant_scope(operator_tid), row_tid)` 收窄再匹配：
+///    原实现全量加载所有租户的部门后"先到先赢"⇒ 同名部门分属两租户时，
+///    租户管理员可能命中别人的部门（然后被越权检查拒掉，报"无权限"），
+///    平台管理员则会把用户**静默写进排序靠前的那个租户**。
+/// 3. 收窄后仍多于一个 ⇒ 显式歧义错误（点名租户），不允许静默挑一个。
+pub fn resolve_import_target(
+    operator_tid: i64,
+    dept_name: Option<&str>,
+    candidates: &[(String, i64, i64)],
+) -> Result<(Option<i64>, i64), ImportTargetError> {
+    let scope = crate::common::tenant::tenant_scope(operator_tid);
+    let Some(name) = dept_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((None, operator_tid));
+    };
+    let mut hits: Vec<(i64, i64)> = candidates
+        .iter()
+        .filter(|(candidate, _, tid)| {
+            candidate == name && crate::common::tenant::scope_allows(scope, *tid)
+        })
+        .map(|(_, dept_id, tid)| (*dept_id, *tid))
+        .collect();
+    hits.sort_unstable();
+    hits.dedup();
+    match hits.as_slice() {
+        [] => Err(ImportTargetError::DeptNotFound),
+        [one] => Ok((Some(one.0), one.1)),
+        many => {
+            // 报错文案里的租户列表按 tid 升序（提示是给人看的，不能随 dept_id 排序漂移）
+            let mut tids: Vec<i64> = many.iter().map(|(_, tid)| *tid).collect();
+            tids.sort_unstable();
+            Err(ImportTargetError::DeptAmbiguous(tids))
+        }
+    }
+}
+
 /// 结构级校验（纯函数，不触库）；返回 Err(错误文案) 表示该行不通过
 pub fn validate_import_row(row: &ImportUserRow) -> Result<(), String> {
     let login = row.login_name.trim();
@@ -1559,13 +1609,23 @@ impl SysUserService {
         })
     }
 
-    /// 新增用户（事务：插入用户 + 批量插入角色关联）
-    /// 多租户 Phase 2：租户归属单一来源 = `sys_dept.tenant_id`
-    /// - 无主部门 → 平台租户 0（平台用户）；
-    /// - 有主部门 → 直接取该部门 `tenant_id`（0 即平台租户/平台用户）。
-    pub async fn resolve_user_tenant(&self, dept_id: Option<i64>) -> Result<i64, ServiceError> {
+    /// 用户的归属租户：有主部门 ⇒ 该部门所属租户；无主部门 ⇒ `fallback_tid`
+    /// （多租户 Phase 2：租户归属单一来源 = `sys_dept.tenant_id`）。
+    ///
+    /// **为什么不能写死 0**（b225）：`fallback_tid = 0` 意味着"无部门 = 平台用户"，
+    /// 于是租户管理员创建/导入**不选主部门**的用户时，算出的归属是平台租户，紧接着的
+    /// `tenant_allowed(租户, 0)` 判越权 ⇒ 整个请求 403（导入则是每行报"无权限"）。
+    /// 主部门本来就不是必填项，这条链路对租户管理员等于永久不可用。
+    ///
+    /// 口径统一为"谁建的归谁"：新增/导入传**操作者租户**；编辑传**用户当前租户**
+    /// （清空主部门不得把用户搬去平台）。
+    pub async fn resolve_user_tenant(
+        &self,
+        dept_id: Option<i64>,
+        fallback_tid: i64,
+    ) -> Result<i64, ServiceError> {
         let Some(dept_id) = dept_id else {
-            return Ok(0);
+            return Ok(fallback_tid);
         };
         let dept = self
             .dept_repo
@@ -1787,7 +1847,7 @@ impl SysUserService {
                 ServiceError::internal(&crate::tr!("error.common.password_encrypt_failed"))
             })??;
         // 多租户 Phase 2：tenant_id 随主部门自动解析（dept 树根=租户）
-        let user_tenant_id = self.resolve_user_tenant(dto.dept_id).await?;
+        let user_tenant_id = self.resolve_user_tenant(dto.dept_id, operator_tid).await?;
         // 越权防护：租户管理员不得把用户建到其它租户的部门下
         if !crate::common::tenant::tenant_allowed(operator_tid, user_tenant_id) {
             return Err(ServiceError::forbidden(&crate::tr!(
@@ -2036,7 +2096,10 @@ impl SysUserService {
         }
 
         // 多租户 Phase 2：主部门变更时 tenant_id 联动重算（dept 树根=租户）
-        let new_tenant_id = self.resolve_user_tenant(dto.dept_id).await?;
+        // 编辑：无主部门时维持用户现有归属（清空部门不得把用户搬去平台租户）
+        let new_tenant_id = self
+            .resolve_user_tenant(dto.dept_id, existing.tenant_id)
+            .await?;
         // 越权防护：主部门变更后的新归属必须与 operator 同租户
         if dto.dept_id.is_some()
             && !crate::common::tenant::tenant_allowed(operator_tid, new_tenant_id)
@@ -3053,11 +3116,15 @@ impl SysUserService {
         operator_tid: i64,
         default_password: &str,
     ) -> Result<ImportResultVo, ServiceError> {
-        use crate::common::excel::read_xlsx_rows;
         use std::collections::{HashMap, HashSet};
 
-        let raw_rows =
-            read_xlsx_rows(&xlsx_bytes).map_err(|e| ServiceError::bad_request(&e.message))?;
+        // 行数硬顶（b225）：文件字节上限（5 MiB）封不住行数——短字符串行可以塞进几十万行，
+        // 解析成 `Vec<Vec<String>>` 再逐行入事务是纯内存/锁放大。超限直接 400 并说明上限。
+        let raw_rows = crate::common::excel::read_xlsx_rows_limited(
+            &xlsx_bytes,
+            crate::common::excel::MAX_IMPORT_ROWS,
+        )
+        .map_err(|e| ServiceError::bad_request(&e.message))?;
         let parsed = parse_import_rows(&raw_rows);
 
         let mut error_list: Vec<ImportErrorItem> = Vec::new();
@@ -3094,21 +3161,21 @@ impl SysUserService {
             .filter(|s| !s.is_empty())
             .collect();
 
-        // 部门名(trim) → (dept_id, tenant_id)（仅取未删除且精确同名）
+        // 部门候选：(名字, dept_id, tenant_id)（仅取未删除且精确同名）
         // 多租户 Phase 2：租户归属单一来源 = sys_dept.tenant_id，随部门一次读回避免逐行查库
         //
         // b71 N+1 治理：原实现"每个部门名一次 LIKE 点查"（千行导入 = 千次往返）。改为
-        // 一次加载未删除部门全量后内存精确匹配——匹配口径不变（两侧 trim 后全等），
-        // 同名部门沿用"先到先赢"（原 `find` 取 DB 返回序首个，现取扫描序首个）。
-        let mut dept_map: HashMap<String, (i64, i64)> = HashMap::new();
+        // 一次加载未删除部门后内存精确匹配。b225：加载范围按**操作者可见租户**收窄
+        // （`tenant_scope`），且保留全部同名命中交给 `resolve_import_target` 判歧义——
+        // 原来 `find_active_all(None)` + `or_insert`（先到先赢）会把用户静默写进别的租户。
+        let mut dept_candidates: Vec<(String, i64, i64)> = Vec::new();
         if !dept_names.is_empty() {
-            let depts = self.dept_repo.find_active_all(None).await?;
+            let scope = crate::common::tenant::tenant_scope(operator_tid);
+            let depts = self.dept_repo.find_active_all(scope).await?;
             for dept in depts {
                 let trimmed = dept.dept_name.trim();
                 if dept_names.contains(trimmed) {
-                    dept_map
-                        .entry(trimmed.to_string())
-                        .or_insert((dept.dept_id, dept.tenant_id));
+                    dept_candidates.push((trimmed.to_string(), dept.dept_id, dept.tenant_id));
                 }
             }
         }
@@ -3152,24 +3219,61 @@ impl SysUserService {
                 });
                 continue;
             }
-            let (dept_id, row_tenant_id) = match row
+            // "部门名称留空"对**新增**与**更新**是两种语义：
+            // - 新增：归操作者租户（主部门非必填）；
+            // - 更新（updateSupport）：维持该用户现有部门与租户——登录名全局唯一，身份已经确定，
+            //   "不填部门"只能读成"不改部门"。否则平台管理员重传租户用户时会被
+            //   "已存在 + 租户不一致"挡住（b201 的"修正后重传"闭环对租户用户走不通）。
+            let dept_name = row
                 .dept_name
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty());
+            let (dept_id, row_tenant_id) = if dept_name.is_none()
+                && let Some(existing_user) = existing_users.get(&login).filter(|_| update_support)
             {
-                Some(name) => match dept_map.get(name) {
-                    Some((id, tid)) => (Some(*id), *tid),
-                    None => {
+                if !crate::common::tenant::tenant_allowed(operator_tid, existing_user.tenant_id) {
+                    error_list.push(ImportErrorItem {
+                        row_num: row.row_num,
+                        error: crate::tr!("error.common.forbidden"),
+                    });
+                    continue;
+                }
+                (existing_user.dept_id, existing_user.tenant_id)
+            } else {
+                match resolve_import_target(
+                    operator_tid,
+                    row.dept_name.as_deref(),
+                    &dept_candidates,
+                ) {
+                    Ok(v) => v,
+                    Err(ImportTargetError::DeptNotFound) => {
                         error_list.push(ImportErrorItem {
                             row_num: row.row_num,
-                            error: crate::tr!("error.user.import_dept_not_found", name = name),
+                            error: crate::tr!(
+                                "error.user.import_dept_not_found",
+                                name = row.dept_name.as_deref().unwrap_or("").trim()
+                            ),
                         });
                         continue;
                     }
-                },
-                // 无部门 → 平台租户 0（平台用户）
-                None => (None, 0),
+                    Err(ImportTargetError::DeptAmbiguous(tids)) => {
+                        error_list.push(ImportErrorItem {
+                            row_num: row.row_num,
+                            error: crate::tr!(
+                                "error.user.import_dept_ambiguous",
+                                name = row.dept_name.as_deref().unwrap_or("").trim(),
+                                tids = tids
+                                    .iter()
+                                    .map(|t| t.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                                    .as_str()
+                            ),
+                        });
+                        continue;
+                    }
+                }
             };
             // 越权防护：该行归属租户必须与 operator 同租户，否则仅该行失败、不中断整批
             if !crate::common::tenant::tenant_allowed(operator_tid, row_tenant_id) {
@@ -3517,6 +3621,48 @@ mod tests {
                 .expect_err(&format!("{bad:?} 非法取值必须被拒绝"));
             assert_eq!(err.code, 400, "{bad:?} 应返回 400");
         }
+    }
+
+    /// b225：导入行目标解析——缺部门归操作者租户、跨租部门不可见、同名歧义必须显式报错
+    #[test]
+    fn resolve_import_target_scopes_depts_to_operator() {
+        let candidates = vec![
+            ("研发部".to_string(), 11_i64, 9054_i64),
+            ("研发部".to_string(), 12_i64, 9053_i64),
+            ("平台部".to_string(), 13_i64, 0_i64),
+        ];
+        // 1) 部门留空 ⇒ 操作者自己的租户（不是 0）
+        assert_eq!(
+            resolve_import_target(9053, None, &candidates),
+            Ok((None, 9053))
+        );
+        assert_eq!(
+            resolve_import_target(9053, Some("   "), &candidates),
+            Ok((None, 9053))
+        );
+        // 2) 租户只能命中自己的同名部门（他租同名被 scope 隐藏，不得"先到先赢"）
+        assert_eq!(
+            resolve_import_target(9053, Some("研发部"), &candidates),
+            Ok((Some(12), 9053))
+        );
+        // 3) 平台可见全部 ⇒ 同名跨租无法确定归属，必须报歧义并点名租户
+        assert_eq!(
+            resolve_import_target(0, Some("研发部"), &candidates),
+            Err(ImportTargetError::DeptAmbiguous(vec![9053, 9054]))
+        );
+        // 4) 租户看不到平台部门；平台命中唯一部门正常
+        assert_eq!(
+            resolve_import_target(9053, Some("平台部"), &candidates),
+            Err(ImportTargetError::DeptNotFound)
+        );
+        assert_eq!(
+            resolve_import_target(0, Some("平台部"), &candidates),
+            Ok((Some(13), 0))
+        );
+        assert_eq!(
+            resolve_import_target(9053, Some("不存在的部门"), &candidates),
+            Err(ImportTargetError::DeptNotFound)
+        );
     }
 
     fn row(

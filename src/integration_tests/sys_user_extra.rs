@@ -250,3 +250,205 @@ async fn test_user_avatar_upload() {
         "imgUrl 应为 png 路径，实际: {img_url}"
     );
 }
+
+// ==================== b225：批量导入的租户/部门归属（跨租同名不再静默错配） ====================
+
+/// 生成一份导入 xlsx：登录名 + 昵称 + 指定部门名（可为空）。
+fn build_import_xlsx(login: &'static str, nick: &'static str, dept: &'static str) -> Vec<u8> {
+    use crate::common::excel::{ImportColumn, build_import_template_bytes};
+    let columns = [
+        ImportColumn {
+            header: ("登录名称", "Login Name"),
+            sample: login,
+            width: 18.0,
+        },
+        ImportColumn {
+            header: ("用户姓名", "Nickname"),
+            sample: nick,
+            width: 14.0,
+        },
+        ImportColumn {
+            header: ("部门名称", "Department"),
+            sample: dept,
+            width: 18.0,
+        },
+        ImportColumn {
+            header: ("手机号码", "Phone"),
+            sample: "",
+            width: 18.0,
+        },
+        ImportColumn {
+            header: ("邮箱", "Email"),
+            sample: "",
+            width: 26.0,
+        },
+        ImportColumn {
+            header: ("性别", "Gender"),
+            sample: "",
+            width: 10.0,
+        },
+        ImportColumn {
+            header: ("状态", "Status"),
+            sample: "",
+            width: 10.0,
+        },
+    ];
+    build_import_template_bytes("导入用户", &columns, true).expect("生成导入模板失败")
+}
+
+/// 插入一个可用（不限账号数）的租户行，供租户侧导入使用。
+async fn insert_unlimited_tenant(ctx: &TestContext, tid: i64, code: &str) {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    ctx.state
+        .db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "INSERT OR IGNORE INTO sys_tenant (tenant_id, tenant_code, tenant_name, status, del_flag) \
+             VALUES (?, ?, ?, '0', '0')",
+            [tid.into(), code.into(), format!("b225-{code}").into()],
+        ))
+        .await
+        .expect("插入租户失败");
+}
+
+/// 插入一个部门（指定归属租户）。
+async fn insert_dept(ctx: &TestContext, dept_id: i64, name: &str, tid: i64) {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    ctx.state
+        .db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "INSERT OR IGNORE INTO sys_dept (dept_id, tenant_id, parent_id, ancestors, dept_name, order_num, \
+             leader, phone, email, status, del_flag) \
+             VALUES (?, ?, 0, '0', ?, 0, '', '', '', '0', '0')",
+            [dept_id.into(), tid.into(), name.into()],
+        ))
+        .await
+        .expect("插入部门失败");
+}
+
+async fn user_tenant_of(ctx: &TestContext, login: &str) -> Option<i64> {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    ctx.state
+        .db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT tenant_id FROM sys_user WHERE user_name = ? AND del_flag = '0'",
+            [login.into()],
+        ))
+        .await
+        .expect("查询用户失败")
+        .and_then(|r| r.try_get::<i64>("", "tenant_id").ok())
+}
+
+/// b225 主判据：批量导入的归属租户由**操作者**决定，部门名只在操作者可见范围内解析。
+///
+/// 三段：
+/// 1. 租户管理员导入**不填部门**的行 ⇒ 成功，用户落在**本租户**（原实现写死平台租户 0，
+///    随后被 `tenant_allowed(租户, 0)` 判越权 ⇒ 整批 100% 失败，而"部门名称"本就不是必填项）；
+/// 2. 同名部门分属两个租户时，租户管理员只命中自己那个（原实现全量加载后"先到先赢"，
+///    可能命中他租部门再报"无权限"）；
+/// 3. 平台管理员遇到跨租同名部门 ⇒ 该行显式报歧义（点名租户），**不得静默写进某一边**。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_b225_import_resolves_tenant_and_dept_scope() {
+    let ctx = TestContext::new().await;
+    insert_unlimited_tenant(&ctx, 9053, "it_b225_a").await;
+    insert_unlimited_tenant(&ctx, 9054, "it_b225_b").await;
+    insert_dept(&ctx, 9201, "it_b225_同名部", 9053).await;
+    insert_dept(&ctx, 9202, "it_b225_同名部", 9054).await;
+
+    let svc = &ctx.state.user_service;
+
+    // ---- 1) 租户导入不填部门 ⇒ 落在本租户 ----
+    let bytes = build_import_xlsx("it_b225_nodept", "无部门导入", "");
+    let res = svc
+        .import_users(bytes, false, "tester", 9053, "Init@123456")
+        .await
+        .expect("租户导入不应整体失败");
+    assert_eq!(
+        res.success, 1,
+        "不填部门的行必须成功（部门是可选列），错误: {:?}",
+        res.error_list
+    );
+    assert_eq!(
+        user_tenant_of(&ctx, "it_b225_nodept").await,
+        Some(9053),
+        "无部门行的归属租户必须是操作者租户，不是平台租户"
+    );
+
+    // ---- 1b) 同一条判据在"单条新增"入口同样生效（无部门 ⇒ 操作者租户）----
+    let dto = crate::service::sys_user_service::UserAddDto {
+        dept_id: None,
+        user_name: "it_b225_add".to_string(),
+        nick_name: "无部门新增".to_string(),
+        email: None,
+        phonenumber: None,
+        country_code: None,
+        sex: None,
+        password: "Init@123456".to_string(),
+        status: None,
+        role_ids: None,
+        post_ids: None,
+        dept_ids: None,
+        remark: None,
+    };
+    let created = svc
+        .add_user(dto, "tester", 9053)
+        .await
+        .expect("租户管理员创建不选主部门的用户必须可用（主部门非必填）");
+    assert_eq!(
+        created.tenant_id, 9053,
+        "无主部门用户的归属租户 = 操作者租户（此前写死 0 ⇒ 403）"
+    );
+
+    // ---- 1c) 平台重传租户用户（不填部门）⇒ 维持现有归属 ----
+    // 登录名全局唯一 ⇒ "不填部门"只能读成"不改部门"；否则平台管理员重传会被
+    // "用户名已存在 + 租户不一致"挡住，b201 的"修正后重传"闭环对租户用户走不通。
+    let bytes = build_import_xlsx("it_b225_nodept", "无部门导入（改）", "");
+    let res = svc
+        .import_users(bytes, true, "tester", 0, "Init@123456")
+        .await
+        .expect("重传不应整体失败");
+    assert_eq!(
+        res.success, 1,
+        "更新分支不填部门必须放行（维持现有归属），错误: {:?}",
+        res.error_list
+    );
+    assert_eq!(
+        user_tenant_of(&ctx, "it_b225_nodept").await,
+        Some(9053),
+        "更新不得把租户用户搬到平台租户"
+    );
+
+    // ---- 2) 租户导入同名部门 ⇒ 命中自己租户的那一个 ----
+    let bytes = build_import_xlsx("it_b225_dept", "同名部门导入", "it_b225_同名部");
+    let res = svc
+        .import_users(bytes, false, "tester", 9053, "Init@123456")
+        .await
+        .expect("租户导入不应整体失败");
+    assert_eq!(res.success, 1, "错误: {:?}", res.error_list);
+    assert_eq!(
+        user_tenant_of(&ctx, "it_b225_dept").await,
+        Some(9053),
+        "同名部门必须解析到本租户（不得命中他租的同名部门）"
+    );
+
+    // ---- 3) 平台导入同名部门 ⇒ 显式歧义，且一行都不落库 ----
+    let bytes = build_import_xlsx("it_b225_ambig", "歧义导入", "it_b225_同名部");
+    let res = svc
+        .import_users(bytes, false, "tester", 0, "Init@123456")
+        .await
+        .expect("歧义不是整体失败，而是逐行报错");
+    assert_eq!(res.success, 0, "跨租同名部门不得静默选中一个");
+    assert_eq!(res.error_list.len(), 1, "{:?}", res.error_list);
+    assert!(
+        res.error_list[0].error.contains("9053") && res.error_list[0].error.contains("9054"),
+        "错误必须点名两个候选租户: {:?}",
+        res.error_list
+    );
+    assert_eq!(
+        user_tenant_of(&ctx, "it_b225_ambig").await,
+        None,
+        "歧义行不得落库（否则就是静默写进某个租户）"
+    );
+}

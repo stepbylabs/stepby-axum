@@ -247,6 +247,7 @@ error:
     import_login_format: Login name only allows letters, digits, and underscores
     import_nick_required: Nickname is required
     import_dept_not_found: "Department \"%{name}\" does not exist"
+    import_dept_ambiguous: "Department \"%{name}\" exists under multiple tenants (tenant_id: %{tids}); cannot determine the owner — rename it uniquely or import inside that tenant"
     import_duplicate_in_file: Duplicate login name within the file
     pwd_reset_token_invalidate_failed: Password was reset, but session revocation failed (old tokens may still be valid). Please retry.
     pwd_change_token_invalidate_failed: Password was changed, but session revocation failed. Please sign in again; contact an administrator immediately if access persists.
@@ -392,6 +393,7 @@ error:
     data_write_failed: Failed to write data
     generate_failed: Failed to generate Excel
     import_parse_failed: "Failed to parse Excel file: %{e}. Please fill in the downloaded template and keep the header row unchanged"
+    too_many_rows: "A single file may contain at most %{max} rows (header included); split the file and retry"
   ip_location:
     source_invalid: Update source must be maxmind or p3terx
     unknown_source_type: "Unknown update source type: %{s}"
