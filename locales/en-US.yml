@@ -507,6 +507,15 @@ error:
     sql_invalid: SQL template validation failed
     sql_must_select: SQL template must start with SELECT
     scope_required: Dataset row-level scope validation failed
+    chart_invalid: Dashboard chart config is invalid (charts must be an array of objects)
+    chart_dataset_required: Chart is not bound to a dataset
+    chart_dataset_missing: "Chart %{chart} references a dataset that does not exist or was deleted (datasetId=%{id})"
+    chart_dataset_forbidden: "Chart %{chart} references a dataset you cannot access (cross-tenant)"
+    chart_dataset_disabled: "Chart %{chart} references a dataset that is disabled"
+    chart_param_missing: "Chart %{chart} dataset is missing required parameter %{param}"
+    dataset_in_use: "Dataset \"%{name}\" is referenced by %{count} dashboard(s) (%{dashboards}); remove those charts first"
+    chart_dataset_sql_invalid: "Chart %{chart} references a dataset whose SQL template is invalid: %{reason}"
+    params_undeclared: "Template placeholders are not declared in params_schema (inputs are rendered from the schema, so undeclared params cannot be filled): %{names}"
   report_sub:
     id_empty: Subscription ID must not be empty
     not_found: Subscription does not exist

@@ -53,6 +53,7 @@ mod path_param_decode;
 mod platform_guard;
 mod pwd_expiry;
 mod replay_reclaim;
+mod report_dashboard_integrity;
 mod report_dataset;
 mod report_dataset_scope;
 mod resource_gate;

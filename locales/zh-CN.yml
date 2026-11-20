@@ -507,6 +507,15 @@ error:
     sql_invalid: SQL 模板校验失败
     sql_must_select: SQL 模板必须以 SELECT 开头
     scope_required: 数据集行级作用域校验失败
+    chart_invalid: 大屏图表配置不合法（charts 必须是对象数组）
+    chart_dataset_required: 图表未绑定数据集
+    chart_dataset_missing: "图表 %{chart} 引用的数据集不存在或已删除（datasetId=%{id}）"
+    chart_dataset_forbidden: "图表 %{chart} 引用了无权访问的数据集（跨租户）"
+    chart_dataset_disabled: "图表 %{chart} 引用的数据集已停用"
+    chart_param_missing: "图表 %{chart} 引用的数据集缺少必填参数 %{param}"
+    dataset_in_use: "数据集「%{name}」正被 %{count} 个大屏引用（%{dashboards}），请先从这些大屏移除对应图表"
+    chart_dataset_sql_invalid: "图表 %{chart} 引用的数据集 SQL 模板不合法：%{reason}"
+    params_undeclared: "模板占位符未在 params_schema 声明（参数的输入框只按 schema 渲染，未声明就无处可填）：%{names}"
   report_sub:
     id_empty: 订阅 ID 不能为空
     not_found: 订阅不存在

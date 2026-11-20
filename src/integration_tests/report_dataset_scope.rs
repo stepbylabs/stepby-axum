@@ -25,15 +25,25 @@ use crate::service::report_dataset_service::{
 const TENANT: i64 = 9053;
 
 fn upsert(code: &str, sql: &str) -> DatasetUpsertDto {
+    upsert_with(code, sql, None)
+}
+
+/// b224 起：模板里的占位符必须在 `params_schema` 声明（否则界面上没有输入框可填），
+/// 所以带 `:param` 的用例要多带一份 schema
+fn upsert_with(code: &str, sql: &str, schema: Option<serde_json::Value>) -> DatasetUpsertDto {
     DatasetUpsertDto {
         dataset_id: None,
         dataset_code: code.to_string(),
         dataset_name: "b223".to_string(),
         sql_template: sql.to_string(),
-        params_schema: None,
+        params_schema: schema,
         status: None,
         remark: None,
     }
+}
+
+fn code_schema() -> Option<serde_json::Value> {
+    Some(serde_json::json!([{ "name": "code", "type": "string", "required": true }]))
 }
 
 /// 直接落一行**租户归属**的数据集（不走保存侧）——既用于构造"存量模板"，
@@ -120,9 +130,10 @@ async fn test_b223_tenant_dataset_row_scope() {
     // ---- 1) 平台数据集无谓词：可建可跑，且跨租可见 ----
     let plat = svc
         .add_dataset(
-            upsert(
+            upsert_with(
                 "it_b223_platform",
                 "SELECT dataset_code, tenant_id FROM report_dataset WHERE dataset_code = :code",
+                code_schema(),
             ),
             "tester",
             0,
@@ -272,9 +283,10 @@ async fn test_b223_tenant_dataset_row_scope() {
     // ---- 10) 参数化 `SELECT *`：列名走真实探针 ----
     let star = svc
         .add_dataset(
-            upsert(
+            upsert_with(
                 "it_b223_star",
                 "SELECT * FROM report_dataset WHERE dataset_code = :code",
+                code_schema(),
             ),
             "tester",
             0,

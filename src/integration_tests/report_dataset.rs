@@ -242,6 +242,7 @@ async fn test_report_dataset_crud_chain() {
             "datasetCode": "it_ds_daily",
             "datasetName": "集成测试·日报数据集（改）",
             "sqlTemplate": "SELECT user_id, user_name FROM sys_user WHERE status = :status",
+            "paramsSchema": [{"name": "status", "type": "string", "required": true}],
             "status": "0"
         }),
     )

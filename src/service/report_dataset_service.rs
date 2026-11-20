@@ -337,6 +337,7 @@ impl ReportDatasetService {
                     crate::tr!("error.report.scope_required")
                 ))
             })?;
+        ensure_params_declared(&dto.sql_template, dto.params_schema.as_ref())?;
         let dup = ReportDatasetEntity::find()
             .filter(ReportDatasetColumn::TenantId.eq(operator_tid))
             .filter(ReportDatasetColumn::DatasetCode.eq(dto.dataset_code.as_str()))
@@ -402,6 +403,7 @@ impl ReportDatasetService {
                     crate::tr!("error.report.scope_required")
                 ))
             })?;
+        ensure_params_declared(&dto.sql_template, dto.params_schema.as_ref())?;
         let mut am: ReportDatasetActiveModel = m.into();
         am.dataset_name = Set(dto.dataset_name);
         am.sql_template = Set(dto.sql_template);
@@ -440,23 +442,30 @@ impl ReportDatasetService {
             .await?;
         let mut by_id: std::collections::HashMap<i64, ReportDatasetModel> =
             rows.into_iter().map(|m| (m.dataset_id, m)).collect();
-        // (id, 原 code)：改名值必须逐行不同，故把原 code 一起带出来（上面已从 map 里移出）
-        let mut deletable: Vec<(i64, String)> = Vec::new();
+        // (id, 原 code, 归属租户)：改名值必须逐行不同，故把原 code 一起带出来；租户用于
+        // 删除前的引用扫描范围（平台看板可引用任意租户数据集）。
+        let mut deletable: Vec<(i64, String, i64)> = Vec::new();
         for id in dataset_ids {
             if let Some(m) = by_id
                 .remove(&id)
                 .filter(|mm| mm.del_flag.as_deref() == Some("0"))
             {
                 self.ensure_access(m.tenant_id, operator_tid)?;
-                deletable.push((id, m.dataset_code));
+                deletable.push((id, m.dataset_code, m.tenant_id));
             }
+        }
+        // 引用完整性（b224）：被大屏引用的数据集不得直接删——删了之后大屏每张图永久报
+        // "数据集不存在"，而删除者当时看不到任何提示。级联删图表会把别人的画布悄悄改掉，
+        // 因此选择拦下来并点名看板。判据在事务内，阻塞时一行都不改。
+        if let Some(err) = dataset_in_use_error(dataset_delete_blockers(&txn, &deletable).await?) {
+            return Err(err);
         }
         if !deletable.is_empty() {
             // 逐行 UPDATE 而非一次 `is_in`：软删必须**同时释放唯一键** `uq_report_dataset_code`
             // （唯一索引不含 del_flag），而每行要写入的改名值各不相同 ⇒ 批量语句拼不出。
             // 保留批量读（上方一次 is_in 批查）以维持"错误顺序按入参、无 2N 次往返"的既有语义。
             let now = crate::common::datetime::now_naive();
-            for (id, code) in &deletable {
+            for (id, code, _tid) in &deletable {
                 ReportDatasetEntity::update_many()
                     .col_expr(
                         ReportDatasetColumn::DelFlag,
@@ -520,7 +529,9 @@ impl ReportDatasetService {
                     crate::tr!("error.report.scope_required")
                 ))
             })?;
-        // 参数核对：请求参数 ⊆ 声明占位符；缺失参数按 NULL 绑定（模板允许 IS NULL 语义）。
+        // 参数核对：模板里的**每个**占位符都必须在请求里出现——缺一个就 400 点名。
+        // 刻意不"缺失即绑 NULL"：静默绑 NULL 会让"忘了填"显示成"查不到数据"（与真实空结果同形），
+        // 显式报错才是可行动的。保存期的大屏校验与这里同判（`runtime_params_of`）。
         // 保留参数 `:__scope_tid` 由服务端注入，不属于"客户端必填"。
         for name in &param_names {
             if name == crate::common::dataset_scope::SCOPE_PARAM {
@@ -690,6 +701,8 @@ impl ReportDatasetService {
                 "error.report.layout_invalid"
             )));
         }
+        // 形态校验（与权限无关）：charts 必须是数组、每张图必须有正整数 datasetId
+        let chart_refs = parse_chart_refs(&dto.layout_json)?;
         let now = crate::common::datetime::now_naive();
         if let Some(dashboard_id) = dto.dashboard_id {
             let m = ReportDashboardEntity::find_by_id(dashboard_id)
@@ -700,6 +713,9 @@ impl ReportDatasetService {
                     ServiceError::not_found(&crate::tr!("error.report.dashboard_not_found"))
                 })?;
             self.ensure_access(m.tenant_id, operator_tid)?;
+            // 引用完整性（b224）：先确认"这块看板归你"，再校验图表引用的数据集——
+            // 顺序不能反，否则无权碰这块看板的人能借错误文案逐个探测数据集 id 是否存在
+            self.validate_chart_refs(operator_tid, &chart_refs).await?;
             let mut am: ReportDashboardActiveModel = m.into();
             am.dashboard_name = Set(dto.dashboard_name);
             am.layout_json = Set(dto.layout_json.to_string());
@@ -722,6 +738,8 @@ impl ReportDatasetService {
                     "error.report.dashboard_code_duplicate"
                 )));
             }
+            // 引用完整性（b224）：新建路径没有"看板归属"可先验，直接校验图表引用
+            self.validate_chart_refs(operator_tid, &chart_refs).await?;
             let am = ReportDashboardActiveModel {
                 tenant_id: Set(operator_tid),
                 dashboard_code: Set(dto.dashboard_code),
@@ -742,6 +760,52 @@ impl ReportDatasetService {
                 .await?;
             Ok(DashboardVo::from_model(&model))
         }
+    }
+
+    /// 读图表引用涉及的数据集事实（存在性 / 归属 / 启用档位 / 必填参数）
+    async fn load_chart_dataset_facts(
+        &self,
+        refs: &[ChartRef],
+    ) -> Result<std::collections::HashMap<i64, ChartDatasetFacts>, ServiceError> {
+        let mut ids: Vec<i64> = refs.iter().map(|r| r.dataset_id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut out = std::collections::HashMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let rows = ReportDatasetEntity::find()
+            .filter(ReportDatasetColumn::DatasetId.is_in(ids))
+            .filter(ReportDatasetColumn::DelFlag.eq("0"))
+            .all(&self.db)
+            .await?;
+        for m in rows {
+            let parsed = runtime_params_of(&m.sql_template);
+            let (required_params, template_error) = match parsed {
+                Ok(names) => (names, None),
+                Err(e) => (Vec::new(), Some(e)),
+            };
+            out.insert(
+                m.dataset_id,
+                ChartDatasetFacts {
+                    tenant_id: m.tenant_id,
+                    status: m.status,
+                    required_params,
+                    template_error,
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    /// 保存期引用校验（DB 侧取事实 → 纯函数判据）
+    async fn validate_chart_refs(
+        &self,
+        operator_tid: i64,
+        refs: &[ChartRef],
+    ) -> Result<(), ServiceError> {
+        let facts = self.load_chart_dataset_facts(refs).await?;
+        validate_chart_refs(operator_tid, refs, &facts)
     }
 
     pub async fn remove_dashboard(
@@ -806,6 +870,283 @@ impl ReportDatasetService {
             .map_err(|e| ServiceError::internal(&format!("提交事务失败: {e}")))?;
         Ok(())
     }
+}
+
+// ==================== 大屏 → 数据集的引用完整性（b224） ====================
+//
+// 判据来源：`report_dashboard.layout_json.charts[].datasetId` 是**唯一**把大屏和数据集绑起来的
+// 地方，而它此前没有任何校验——
+//   ① 保存期：可以存进不存在的 / 已停用的 / 他租的数据集 ⇒ 运行态每张图永久报错，
+//      作者在保存那一刻看不到任何提示（"保存成功"与"大屏可用"是两件事）；
+//   ② 删除期：`remove_dataset` 不查引用 ⇒ 删掉被大屏引用的数据集，大屏静默坏掉。
+// 同族的报表删除（`sys_report_service::delete_report`）走的是"级联软删订阅"，故数据集侧要么级联、
+// 要么拦。级联会把用户的画布悄悄改掉（图表消失），因此选择**拦 + 点名**。
+
+/// 单张图表对数据集的引用（保存期校验的输入，从 `layout_json` 解析而来）
+#[derive(Debug, Clone)]
+struct ChartRef {
+    /// 展示用标识：`chartId` 缺失时退化为 `#序号`
+    chart_id: String,
+    dataset_id: i64,
+    /// 图表自带的参数（键值对；非对象视为未提供）
+    params: serde_json::Map<String, serde_json::Value>,
+}
+
+/// 数据集在校验时需要的事实（与 DB 行解耦，便于纯函数单测）
+#[derive(Debug, Clone)]
+struct ChartDatasetFacts {
+    tenant_id: i64,
+    status: String,
+    /// **运行期**会要求的参数：模板里的**全部**占位符（剔除服务端保留参数）。
+    ///
+    /// 为什么不用 `params_schema.required`：`preview_dataset` 对每个占位符都要求"请求里必须有"
+    /// （缺一个就 400），与 schema 的 `required` 标志无关——保存期若按 schema 判，一张"schema 标了
+    /// optional、模板里却用到"的图会存得进去、渲染时永远 400，正是本批要消灭的"保存成功、运行必错"。
+    required_params: Vec<String>,
+    /// 模板自身不合法（存量坏行）的原因：保存期如实拒绝，而不是猜它要什么参数
+    template_error: Option<String>,
+}
+
+/// 解析 `layout_json.charts` 的图表引用。
+///
+/// 形态校验与权限无关，故在 `save_dashboard` 最前面调用：`charts` 必须是数组、每个元素必须是
+/// 对象、`datasetId` 必须是正整数——这三条前端 `sanitizeChart` 已保证，能在这里失败说明
+/// 调用方绕过了设计器（或写坏了），fail-closed 比"静默跳过这张卡片"安全：
+/// 静默跳过等于把作者以为存在的图表悄悄存丢。
+fn parse_chart_refs(layout: &serde_json::Value) -> Result<Vec<ChartRef>, ServiceError> {
+    let Some(charts) = layout.get("charts") else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = charts.as_array() else {
+        return Err(ServiceError::bad_request(&crate::tr!(
+            "error.report.chart_invalid"
+        )));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            return Err(ServiceError::bad_request(&format!(
+                "{}: #{}",
+                crate::tr!("error.report.chart_invalid"),
+                idx + 1
+            )));
+        };
+        let chart_id = obj
+            .get("chartId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("#{}", idx + 1));
+        let dataset_id = obj
+            .get("datasetId")
+            .and_then(|v| v.as_i64())
+            .filter(|v| *v > 0)
+            .ok_or_else(|| {
+                ServiceError::bad_request(&format!(
+                    "{}: {}",
+                    crate::tr!("error.report.chart_dataset_required"),
+                    chart_id
+                ))
+            })?;
+        let params = obj
+            .get("params")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        out.push(ChartRef {
+            chart_id,
+            dataset_id,
+            params,
+        });
+    }
+    Ok(out)
+}
+
+/// 模板占位符必须全部在 `params_schema` 里声明：否则**任何界面都填不出这个参数**
+/// （试跑对话框与设计器属性面板都按 schema 渲染输入）——数据集从保存那刻起就不可用，
+/// 而作者只看到"缺少必填参数"却找不到输入框。保留参数不要求声明（服务端注入）。
+fn undeclared_params(
+    sql_template: &str,
+    schema: Option<&serde_json::Value>,
+) -> Result<Vec<String>, String> {
+    let names = crate::common::dataset_sql::validate_select_template(sql_template)?;
+    let mut declared: std::collections::HashSet<String> = Default::default();
+    if let Some(items) = schema.and_then(|s| s.as_array()) {
+        for item in items {
+            if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                let name = name.trim();
+                if !name.is_empty() {
+                    declared.insert(name.to_string());
+                }
+            }
+        }
+    }
+    Ok(names
+        .into_iter()
+        .filter(|n| n != crate::common::dataset_scope::SCOPE_PARAM && !declared.contains(n))
+        .collect())
+}
+
+/// 覆盖判据的服务端接线：`Err` = 400（点名缺声明的占位符）
+fn ensure_params_declared(
+    sql_template: &str,
+    schema: Option<&serde_json::Value>,
+) -> Result<(), ServiceError> {
+    let missing = undeclared_params(sql_template, schema).map_err(|e| {
+        ServiceError::bad_request(&format!("{}: {e}", crate::tr!("error.report.sql_invalid")))
+    })?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(ServiceError::bad_request(&crate::tr!(
+        "error.report.params_undeclared",
+        names = missing.join(", ").as_str()
+    )))
+}
+
+/// 模板 → **运行期必填**参数名（模型与 `preview_dataset` 同一判据：占位符全量，剔除保留参数）
+///
+/// `Err(原因)` = 模板本身不合法（存量坏行 / 手改库），保存期如实拒绝。
+fn runtime_params_of(sql_template: &str) -> Result<Vec<String>, String> {
+    let names = crate::common::dataset_sql::validate_select_template(sql_template)?;
+    Ok(names
+        .into_iter()
+        .filter(|n| n != crate::common::dataset_scope::SCOPE_PARAM)
+        .collect())
+}
+
+/// 参数值是否"填了"：缺失 / `null` / 空串都算没填（空串在 `bind_named_params` 里会被当值绑定，
+/// 但界面上"留空"的语义是"没填"，两者必须同判，否则保存放行、运行期报参数缺失）
+fn param_filled(params: &serde_json::Map<String, serde_json::Value>, name: &str) -> bool {
+    match params.get(name) {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// 引用判据（纯函数）：每张图的 datasetId 必须存在、可见、未停用，且必填参数齐全。
+fn validate_chart_refs(
+    operator_tid: i64,
+    refs: &[ChartRef],
+    facts: &std::collections::HashMap<i64, ChartDatasetFacts>,
+) -> Result<(), ServiceError> {
+    for r in refs {
+        let Some(f) = facts.get(&r.dataset_id) else {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.report.chart_dataset_missing",
+                chart = r.chart_id.as_str(),
+                id = r.dataset_id
+            )));
+        };
+        // 与 `ensure_access` 同一把尺：平台（0）恒放行，租户只能引用自己的数据集
+        if !crate::common::tenant::tenant_allowed(operator_tid, f.tenant_id) {
+            return Err(ServiceError::forbidden(&crate::tr!(
+                "error.report.chart_dataset_forbidden",
+                chart = r.chart_id.as_str()
+            )));
+        }
+        if f.status != "0" {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.report.chart_dataset_disabled",
+                chart = r.chart_id.as_str()
+            )));
+        }
+        if let Some(e) = &f.template_error {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.report.chart_dataset_sql_invalid",
+                chart = r.chart_id.as_str(),
+                reason = e.as_str()
+            )));
+        }
+        for name in &f.required_params {
+            if !param_filled(&r.params, name) {
+                return Err(ServiceError::bad_request(&crate::tr!(
+                    "error.report.chart_param_missing",
+                    chart = r.chart_id.as_str(),
+                    param = name.as_str()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 扫描引用待删数据集的大屏，返回 `[(数据集编码, 引用它的看板名)]`（只含真有引用的项）。
+///
+/// 扫描范围必须覆盖**两个方向**：平台看板（`tenant_id = 0`）可引用任意租户的数据集，
+/// 所以租户数据集被删时也要看平台看板；平台数据集若被历史数据里的租户看板引用
+/// （保存侧 b224 起已不可能，但存量库可能有），则退化为全表扫描——宁多扫不漏判。
+async fn dataset_delete_blockers<C: ConnectionTrait>(
+    conn: &C,
+    deletable: &[(i64, String, i64)],
+) -> Result<Vec<(String, Vec<String>)>, ServiceError> {
+    use std::collections::{HashMap, HashSet};
+    if deletable.is_empty() {
+        return Ok(Vec::new());
+    }
+    let targets: HashSet<i64> = deletable.iter().map(|(id, _, _)| *id).collect();
+    let scan_all = deletable.iter().any(|(_, _, tid)| *tid == 0);
+    let mut scope: Vec<i64> = deletable.iter().map(|(_, _, tid)| *tid).collect();
+    scope.push(0);
+    scope.sort_unstable();
+    scope.dedup();
+
+    let mut q = ReportDashboardEntity::find().filter(ReportDashboardColumn::DelFlag.eq("0"));
+    if !scan_all {
+        q = q.filter(ReportDashboardColumn::TenantId.is_in(scope));
+    }
+    let rows = q.all(conn).await?;
+
+    let mut hits: HashMap<i64, Vec<String>> = HashMap::new();
+    for row in rows {
+        let layout: serde_json::Value =
+            serde_json::from_str(&row.layout_json).unwrap_or(serde_json::Value::Null);
+        let Some(charts) = layout.get("charts").and_then(|c| c.as_array()) else {
+            continue;
+        };
+        let mut seen: HashSet<i64> = HashSet::new();
+        for chart in charts {
+            let Some(id) = chart.get("datasetId").and_then(|v| v.as_i64()) else {
+                continue;
+            };
+            // 同一块看板里两张图用同一个数据集只记一次（报错文案要的是"哪块看板"）
+            if targets.contains(&id) && seen.insert(id) {
+                hits.entry(id).or_default().push(row.dashboard_name.clone());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (id, code, _) in deletable {
+        if let Some(names) = hits.get(id) {
+            out.push((code.clone(), names.clone()));
+        }
+    }
+    Ok(out)
+}
+
+/// 引用阻塞 → 可行动的错误（`None` = 无引用，可继续删除）
+fn dataset_in_use_error(blockers: Vec<(String, Vec<String>)>) -> Option<ServiceError> {
+    let (code, names) = blockers.first()?;
+    let mut shown = names
+        .iter()
+        .take(3)
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join("、");
+    if names.len() > 3 {
+        shown.push_str(&format!("… +{}", names.len() - 3));
+    }
+    let mut msg = crate::tr!(
+        "error.report.dataset_in_use",
+        name = code.as_str(),
+        count = names.len(),
+        dashboards = shown.as_str()
+    );
+    if blockers.len() > 1 {
+        msg.push_str(&format!("；另有 {} 个数据集同样被引用", blockers.len() - 1));
+    }
+    Some(ServiceError::bad_request(&msg))
 }
 
 /// preview 的 `LIMIT` 硬顶拼接（本文件**唯一**的"往模板后追加子句"点）。
@@ -1349,5 +1690,188 @@ mod tests {
             "字面量必须逐字保留，实际：{sql}"
         );
         assert_eq!(values.len(), 1, "只该有一个绑定，实际 {}", values.len());
+    }
+
+    // ==================== b224：大屏 → 数据集引用完整性 ====================
+
+    fn facts(tenant_id: i64, status: &str, required: &[&str]) -> ChartDatasetFacts {
+        ChartDatasetFacts {
+            tenant_id,
+            status: status.to_string(),
+            required_params: required.iter().map(|s| s.to_string()).collect(),
+            template_error: None,
+        }
+    }
+
+    fn map_of(
+        items: &[(i64, ChartDatasetFacts)],
+    ) -> std::collections::HashMap<i64, ChartDatasetFacts> {
+        items.iter().cloned().collect()
+    }
+
+    /// 形态：缺 `charts` 视为无图表；`charts` 非数组 / 元素非对象 / 缺 datasetId 一律 400。
+    ///
+    /// 这三条是"静默丢图表"的反面：绕过设计器写进来的坏形态必须被拒，否则保存成功、
+    /// 打开时卡片消失，作者无从知道是哪一步吃掉的。
+    #[test]
+    fn parse_chart_refs_rejects_malformed_layout() {
+        assert!(
+            parse_chart_refs(&serde_json::json!({ "schemaVersion": 2 }))
+                .expect("无 charts 视为空画布")
+                .is_empty()
+        );
+        assert_eq!(
+            parse_chart_refs(&serde_json::json!({ "charts": {} }))
+                .expect_err("charts 非数组必须拒")
+                .code,
+            400
+        );
+        assert_eq!(
+            parse_chart_refs(&serde_json::json!({ "charts": ["x"] }))
+                .expect_err("元素非对象必须拒")
+                .code,
+            400
+        );
+        let err = parse_chart_refs(&serde_json::json!({
+            "charts": [{ "chartId": "chart_9", "chartType": "bar" }]
+        }))
+        .expect_err("缺 datasetId 必须拒");
+        assert_eq!(err.code, 400);
+        assert!(
+            format!("{err:?}").contains("chart_9"),
+            "必须点名是哪张图: {err:?}"
+        );
+    }
+
+    /// 判据四条：存在 / 可见 / 未停用 / 必填参数齐全；合法画布必须放行（对照组）。
+    #[test]
+    fn validate_chart_refs_checks_existence_visibility_status_and_params() {
+        let refs = parse_chart_refs(&serde_json::json!({
+            "charts": [
+                { "chartId": "c1", "datasetId": 1, "params": { "start": "2026-01-01" } }
+            ]
+        }))
+        .expect("形态合法");
+
+        // 1) 数据集不存在：400 且点名 chartId
+        let err =
+            validate_chart_refs(0, &refs, &map_of(&[])).expect_err("引用不存在的数据集必须拒");
+        assert_eq!(err.code, 400);
+        assert!(format!("{err:?}").contains("c1"), "{err:?}");
+
+        // 2) 跨租户：租户操作者引用别人的数据集 ⇒ 403
+        let err = validate_chart_refs(9053, &refs, &map_of(&[(1, facts(9054, "0", &[]))]))
+            .expect_err("跨租户引用必须拒");
+        assert_eq!(err.code, 403, "{err:?}");
+
+        // 3) 已停用：400
+        let err = validate_chart_refs(9053, &refs, &map_of(&[(1, facts(9053, "1", &[]))]))
+            .expect_err("停用数据集必须拒");
+        assert_eq!(err.code, 400);
+
+        // 4) 必填参数：缺 / 空串 / null 都算没填
+        let need = map_of(&[(1, facts(9053, "0", &["start"]))]);
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({ "start": "" }),
+            serde_json::json!({ "start": null }),
+        ] {
+            let refs_bad = parse_chart_refs(&serde_json::json!({
+                "charts": [{ "chartId": "c1", "datasetId": 1, "params": bad }]
+            }))
+            .expect("形态合法");
+            let err = validate_chart_refs(9053, &refs_bad, &need).expect_err("必填参数未填必须拒");
+            assert_eq!(err.code, 400, "params={bad} 应被拒");
+            assert!(format!("{err:?}").contains("start"), "{err:?}");
+        }
+
+        // 5) 对照组：齐全 + 归属正确 + 启用 ⇒ 放行
+        validate_chart_refs(9053, &refs, &map_of(&[(1, facts(9053, "0", &["start"]))]))
+            .expect("合法引用必须放行");
+        // 平台操作者（0）可引用任意租户的数据集（与 ensure_access 同一把尺）
+        validate_chart_refs(0, &refs, &map_of(&[(1, facts(9054, "0", &["start"]))]))
+            .expect("平台操作者必须放行");
+    }
+
+    /// 模板占位符必须声明在 `params_schema` 里（否则界面上没有输入框可填）；
+    /// 保留参数、空名条目、非数组 schema 的口径逐条钉住
+    #[test]
+    fn undeclared_params_requires_schema_coverage() {
+        let sql = "SELECT a FROM t WHERE a = :a AND b = :b AND tenant_id = :__scope_tid";
+        assert_eq!(
+            undeclared_params(sql, None).expect("模板合法"),
+            vec!["a".to_string(), "b".to_string()],
+            "无 schema 时占位符全部算未声明（保留参数除外）"
+        );
+        let partial = serde_json::json!([{ "name": "a" }, { "name": " " }, "junk", { "x": 1 }]);
+        assert_eq!(
+            undeclared_params(sql, Some(&partial)).expect("模板合法"),
+            vec!["b".to_string()],
+            "已声明的不报，空名/脏条目不得当成声明"
+        );
+        let full = serde_json::json!([{ "name": "a" }, { "name": "b" }]);
+        assert!(
+            undeclared_params(sql, Some(&full))
+                .expect("模板合法")
+                .is_empty()
+        );
+        assert!(
+            undeclared_params("DELETE FROM t", Some(&full)).is_err(),
+            "坏模板先报模板错（与保存侧校验器同一文案通道）"
+        );
+    }
+
+    /// 模板 → 运行期必填参数：**全部**占位符（与 `preview_dataset` 同判），保留参数剔除；
+    /// 坏模板给出原因而不是"猜它要什么参数"
+    #[test]
+    fn runtime_params_of_matches_preview_contract() {
+        assert_eq!(
+            runtime_params_of(
+                "SELECT a FROM t WHERE tenant_id = :__scope_tid AND a = :a AND b = :b"
+            )
+            .expect("合法模板"),
+            vec!["a".to_string(), "b".to_string()],
+            "保留参数由服务端注入，不算客户端必填"
+        );
+        assert!(
+            runtime_params_of("SELECT a FROM t")
+                .expect("无占位符")
+                .is_empty(),
+            "无参数模板不得凭空要求参数"
+        );
+        assert!(
+            runtime_params_of("DELETE FROM t").is_err(),
+            "非 SELECT 模板必须给出错误（存量坏行）"
+        );
+    }
+
+    /// 引用阻塞 → 错误文案：点名数据集 + 数量 + 看板名（>3 时截断），无引用返回 None
+    #[test]
+    fn dataset_in_use_error_names_dataset_and_dashboards() {
+        assert!(dataset_in_use_error(Vec::new()).is_none());
+        let err = dataset_in_use_error(vec![(
+            "ds_a".to_string(),
+            vec!["看板一".to_string(), "看板二".to_string()],
+        )])
+        .expect("有引用必须给错");
+        assert_eq!(err.code, 400);
+        let text = format!("{err:?}");
+        assert!(text.contains("ds_a"), "{text}");
+        assert!(text.contains("看板一"), "{text}");
+
+        let many = dataset_in_use_error(vec![
+            (
+                "ds_b".to_string(),
+                (1..=5).map(|i| format!("看板{i}")).collect::<Vec<_>>(),
+            ),
+            ("ds_c".to_string(), vec!["另一块".to_string()]),
+        ])
+        .expect("有引用必须给错");
+        let text = format!("{many:?}");
+        assert!(text.contains("+2"), "超过 3 块要截断计数: {text}");
+        assert!(
+            text.contains("另有 1 个数据集"),
+            "多数据集要交代总量: {text}"
+        );
     }
 }
