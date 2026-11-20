@@ -113,6 +113,29 @@ pub fn parse_query_date(s: &str) -> Result<NaiveDateTime, ServiceError> {
     })
 }
 
+/// 把**清理/删除区间的 end 入参**解析为"含用户指定最后一格"的 UTC 上界（供 `lte(end)` 用）。
+///
+/// 为什么要有独立函数（b221 P1）：区间**清理**（物理删除 + 防篡改锚点，不可逆）与区间
+/// **查询过滤**对 end 的语义不同——
+/// - 查询过滤：end 是什么就筛到什么，`parse_query_date` 直接用；
+/// - 清理：用户传纯日期 `2026-10-02` 的意图是"清理 10-02 全天"，必须把上界扩到当天末尾；
+///   传完整时刻 `2026-10-02 23:59:59` 的意图是"精确到这一秒"，只能扩到这一秒末尾。
+///
+/// b218 前 `parse_query_date` 只认纯日期，operlog 清理靠无条件 `+1day` 表达"含全天"；
+/// b218 放宽它接受完整时刻后，`+1day` 会把完整时刻多延一整天 ⇒ 物理多删一天且不可逆。
+/// 同时 frontendError/logininfor 两个同类清理入口**没有** `+1day`，纯日期 end 只删零点一瞬、
+/// 漏掉全天。三处口径各自为政。本函数把"含全天/含该秒"收敛为唯一事实源，三个清理入口共用，
+/// 杜绝再次漂移。返回的上界可直接喂 `lte()`；若调用方用 `lt()`，传 `上界 + 1ns`。
+pub fn parse_cleanup_end(s: &str) -> Result<NaiveDateTime, ServiceError> {
+    let base = parse_query_date(s)?;
+    let last_unit = if parse_local_date_to_utc_naive(s).is_some() {
+        chrono::Duration::days(1) // 纯日期：次日零点（不含）⇒ lte 上界是当天 23:59:59.999…
+    } else {
+        chrono::Duration::seconds(1) // 完整时刻：该秒+1s（不含）⇒ lte 上界是该秒末
+    };
+    Ok(base + last_unit - chrono::Duration::nanoseconds(1))
+}
+
 /// 序列化 NaiveDateTime 为 RFC3339 `2026-01-01T00:00:00Z`（UTC 语义，补 Z 使所有 JSON 消费者按 UTC 解析）
 pub fn serialize<S>(dt: &NaiveDateTime, serializer: S) -> Result<S::Ok, S::Error>
 where
@@ -735,7 +758,37 @@ mod tests {
         let day_end = parse_query_date("2026-08-05 23:59:59").unwrap();
         assert!(day_end > day_start);
         // 非法时刻仍须 400（不得放宽成"任何非空字符串都放行"）
-        assert_eq!(parse_query_date("2026-13-40 99:99:99").unwrap_err().code, 400);
+        assert_eq!(
+            parse_query_date("2026-13-40 99:99:99").unwrap_err().code,
+            400
+        );
+    }
+
+    #[test]
+    fn test_parse_cleanup_end_two_shapes() {
+        // b221：清理区间 end 的两种形态必须落在"用户指定最后一格"，且互不越界。
+        // 纯日期 → 当天末尾（23:59:59.999999999），不是次日、不是当日零点。
+        let pure = parse_cleanup_end("2026-10-04").unwrap();
+        let day_start = parse_query_date("2026-10-04").unwrap();
+        let next_day = parse_query_date("2026-10-05").unwrap();
+        assert_eq!(pure, next_day - chrono::Duration::nanoseconds(1));
+        assert!(pure > day_start);
+        // 完整时刻 → 该秒末尾，绝不多延一天（b218 后无条件 +1day 会多删一整天）。
+        let exact = parse_cleanup_end("2026-10-04 23:59:59").unwrap();
+        assert_eq!(
+            exact,
+            parse_query_date("2026-10-04 23:59:59").unwrap() + chrono::Duration::seconds(1)
+                - chrono::Duration::nanoseconds(1)
+        );
+        // 23:59:59 与纯日期等价于"含当天全天"（都落在当天末，绝不多延到次日）。
+        assert_eq!(
+            exact, pure,
+            "当天最后一秒与纯日期的清理上界应相同，都不越界到次日"
+        );
+        // 反例：早于当天的完整时刻，上界严格更早（证明未把时刻扩成整天）。
+        let early = parse_cleanup_end("2026-10-04 08:00:00").unwrap();
+        assert!(early < pure && early > day_start);
+        assert_eq!(parse_cleanup_end("2026-13-40").unwrap_err().code, 400);
     }
 
     #[test]

@@ -474,8 +474,11 @@ impl SysFrontendErrorService {
             Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
             _ => None,
         };
+        // b221：清理区间 end 上界口径收敛到 parse_cleanup_end（纯日期→含全天、
+        // 完整时刻→含该秒），与 operlog/logininfor 共用。旧实现直接 parse_query_date，
+        // 纯日期 end 只删零点一瞬、漏掉当天其余行却返回"成功清理"。
         let end = match end_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
+            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_cleanup_end(s)?),
             _ => None,
         };
         let result = self

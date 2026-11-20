@@ -649,21 +649,16 @@ impl SysOperLogService {
             )));
         };
         let begin = crate::common::datetime::parse_query_date(begin_raw)?;
-        // `end` 是本地日，清理"到 10-02"必须含 10-02 全天；库内是 UTC 瞬间，
-        // 故取次日零点（不含）为上界，而不是把 end 当日零点当上界（那会漏掉
-        // end 当天零点之后的全部行，却返回"成功清理"）。
-        let end_exclusive =
-            crate::common::datetime::parse_query_date(end_raw)? + chrono::Duration::days(1);
-        if begin >= end_exclusive {
+        // b221：end 上界口径（纯日期→含全天、完整时刻→含该秒）收敛到
+        // parse_cleanup_end 单一事实源，与 frontendError/logininfor 两个同类清理入口共用；
+        // 旧的无条件 +1day 在 b218 放宽入参后会把完整时刻多延一整天（物理删除不可逆）。
+        let end = crate::common::datetime::parse_cleanup_end(end_raw)?;
+        if begin > end {
             return Err(ServiceError::bad_request(&crate::tr!(
                 "error.oper_log.range_invalid"
             )));
         }
-        let cond = SysOperLogRepository::range_condition(
-            Some(begin),
-            Some(end_exclusive - chrono::Duration::nanoseconds(1)),
-            tenant_scope,
-        );
+        let cond = SysOperLogRepository::range_condition(Some(begin), Some(end), tenant_scope);
         self.register_anchor_and_delete(cond, LogRetentionMode::Delete, None)
             .await
     }
@@ -2213,6 +2208,49 @@ mod tests {
             .map(|m| m.oper_id)
             .collect();
         assert_eq!(ids, vec![4], "次日行必须幸存，实际: {ids:?}");
+    }
+
+    /// b221 P1：b218 放宽 parse_query_date 接受完整时刻后，区间清理的 `+1day` 对
+    /// `end=YYYY-MM-DD HH:mm:ss` 会多删一整天（物理删除 + 防篡改锚点，不可逆）。
+    /// 用户已精确到秒时必须只删到那一秒，次日及 end 之后的当天余量都须幸存。
+    #[tokio::test]
+    async fn range_cleanup_full_datetime_end_does_not_delete_extra_day() {
+        use sea_orm::EntityTrait;
+
+        let (db, svc) = chain_fixture().await;
+        let day_start = crate::common::datetime::parse_query_date("2026-10-04").unwrap();
+        let h = chrono::Duration::hours;
+        let s = chrono::Duration::seconds;
+        // end 之前 1 秒：应删
+        insert_log_row_at(&db, 1, day_start + h(23) + s(58)).await;
+        // end 那一秒本身：应删（边界含该秒）
+        insert_log_row_at(&db, 2, day_start + h(23) + s(59)).await;
+        // end 之后 1 秒（同一天）：应幸存
+        insert_log_row_at(&db, 3, day_start + h(24)).await;
+        // 次日同一时刻：应幸存（b218 旧行为会把它连同整日一起删掉）
+        insert_log_row_at(&db, 4, day_start + h(48) + s(59)).await;
+
+        let end_raw = "2026-10-04 23:59:59".to_string();
+        let affected = svc
+            .clean_oper_logs_by_range(Some("2026-10-04 00:00:00".to_string()), Some(end_raw), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            affected, 2,
+            "只删 end 那一秒及之前（次日行绝不能被 +1day 吞掉）"
+        );
+        let ids: Vec<i64> = crate::entity::sys_oper_log::Entity::find()
+            .all(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.oper_id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![3, 4],
+            "end 之后的当天行与次日行必须幸存，实际: {ids:?}"
+        );
     }
 
     // ---------- 批七十五 B3：物理删除只能出自锚点编排（形状锁） ----------
