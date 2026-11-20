@@ -18,6 +18,7 @@ pub mod custom_scope;
 // `/metrics` 同源，见该模块文档的立案理由）。
 pub mod dashboard_outcome;
 pub mod data_scope;
+pub mod dataset_scope;
 pub mod dataset_sql;
 pub mod datetime;
 pub mod double_opt;

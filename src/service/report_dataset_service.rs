@@ -327,6 +327,16 @@ impl ReportDatasetService {
         crate::common::dataset_sql::validate_select_template(&dto.sql_template).map_err(|e| {
             ServiceError::bad_request(&format!("{}: {e}", crate::tr!("error.report.sql_invalid")))
         })?;
+        // 行级作用域（b223）：租户数据集保存侧同判据 fail-closed——否则"保存成功、试跑 400"
+        // 只是把缺陷搬到另一个面（b75-B4 的教训：校验器与执行侧的口径必须同一把尺）
+        crate::common::dataset_scope::enforce(&self.db, &dto.sql_template, operator_tid)
+            .await
+            .map_err(|e| {
+                ServiceError::bad_request(&format!(
+                    "{}: {e}",
+                    crate::tr!("error.report.scope_required")
+                ))
+            })?;
         let dup = ReportDatasetEntity::find()
             .filter(ReportDatasetColumn::TenantId.eq(operator_tid))
             .filter(ReportDatasetColumn::DatasetCode.eq(dto.dataset_code.as_str()))
@@ -382,6 +392,16 @@ impl ReportDatasetService {
         crate::common::dataset_sql::validate_select_template(&dto.sql_template).map_err(|e| {
             ServiceError::bad_request(&format!("{}: {e}", crate::tr!("error.report.sql_invalid")))
         })?;
+        // 行级作用域按**行归属租户**判定（不是操作者租户）：平台操作者改写租户数据集时
+        // 也必须留下作用域谓词，否则一次"平台代管编辑"就把租户数据集变成跨租读入口
+        crate::common::dataset_scope::enforce(&self.db, &dto.sql_template, m.tenant_id)
+            .await
+            .map_err(|e| {
+                ServiceError::bad_request(&format!(
+                    "{}: {e}",
+                    crate::tr!("error.report.scope_required")
+                ))
+            })?;
         let mut am: ReportDatasetActiveModel = m.into();
         am.dataset_name = Set(dto.dataset_name);
         am.sql_template = Set(dto.sql_template);
@@ -490,8 +510,22 @@ impl ReportDatasetService {
                     crate::tr!("error.report.sql_invalid")
                 ))
             })?;
-        // 参数核对：请求参数 ⊆ 声明占位符；缺失参数按 NULL 绑定（模板允许 IS NULL 语义）
+        // 行级作用域（b223）：**执行侧**是兜底面——存量模板、以及绕过保存侧直接改库的行，
+        // 都必须在这里被拦住（保存侧那道只为把错误提前到作者面前）
+        crate::common::dataset_scope::enforce(&self.db, &m.sql_template, m.tenant_id)
+            .await
+            .map_err(|e| {
+                ServiceError::bad_request(&format!(
+                    "{}: {e}",
+                    crate::tr!("error.report.scope_required")
+                ))
+            })?;
+        // 参数核对：请求参数 ⊆ 声明占位符；缺失参数按 NULL 绑定（模板允许 IS NULL 语义）。
+        // 保留参数 `:__scope_tid` 由服务端注入，不属于"客户端必填"。
         for name in &param_names {
+            if name == crate::common::dataset_scope::SCOPE_PARAM {
+                continue;
+            }
             if !dto.params.contains_key(name) {
                 return Err(ServiceError::bad_request(&format!(
                     "{}: {name}",
@@ -506,9 +540,18 @@ impl ReportDatasetService {
             .map_err(|_| ServiceError::internal(&crate::tr!("error.report.busy")))?;
         let _permit = permit;
 
-        // 参数绑定：:name → ? 占位符（按方言）+ 值序列
+        // 参数绑定：:name → ? 占位符（按方言）+ 值序列。
+        // 作用域值只由**数据集归属租户**决定：客户端同名传值一律覆盖（否则"谓词在、值由
+        // 调用方给"等于没有过滤——这是本判据最容易漏的一侧）。
+        let mut bound_params = dto.params.clone();
+        if m.tenant_id != 0 {
+            bound_params.insert(
+                crate::common::dataset_scope::SCOPE_PARAM.to_string(),
+                serde_json::json!(m.tenant_id),
+            );
+        }
         let backend = self.db.get_database_backend();
-        let (sql_bound, values) = bind_named_params(&m.sql_template, &dto.params, backend)
+        let (sql_bound, values) = bind_named_params(&m.sql_template, &bound_params, backend)
             .map_err(|detail| {
                 ServiceError::bad_request(&format!(
                     "{}: {detail}",
@@ -539,7 +582,12 @@ impl ReportDatasetService {
         // ⚠️ 必须在遍历行**之前**做：此前它挂在 `idx == 0` 分支里，于是"合法但当前 0 行"
         // 的查询（新表、筛选无命中）拿到空 columns ⇒ 设计器字段选择器整块空，
         // 还把空清单当采样结果写进 columns_meta 缓存（批七十五 B4）。
-        let columns = match probe_columns_via_temp_view(&self.db, &m.sql_template).await {
+        let columns = match probe_columns_via_temp_view(
+            &self.db,
+            &crate::common::dataset_sql::mask_params_as_null(&m.sql_template),
+        )
+        .await
+        {
             Some(c) => c,
             None => infer_columns(&m.sql_template, &self.db)
                 .await
@@ -787,26 +835,35 @@ fn bind_named_params(
     params: &std::collections::HashMap<String, serde_json::Value>,
     backend: sea_orm::DatabaseBackend,
 ) -> Result<(String, Vec<sea_orm::Value>), String> {
-    let mut out = String::with_capacity(sql_template.len() + 16);
+    // 逐字节搬运（b223 实测：`bytes[i] as char` 会把多字节 UTF-8 的每个字节扩成 2 字节再编码
+    // ⇒ 模板里的中文字面量被静默改写，`WHERE remark = '中文'` 查的就不是那个值了）。
+    // 本函数的契约是"只替换占位符，其余逐字节不变"。
+    let mut out: Vec<u8> = Vec::with_capacity(sql_template.len() + 16);
     let mut values: Vec<sea_orm::Value> = Vec::new();
     let bytes = sql_template.as_bytes();
     let mut i = 0usize;
     let mut in_quote = false;
     let mut pg_index = 1usize;
     while i < bytes.len() {
-        let c = bytes[i] as char;
+        let c = bytes[i];
         match c {
-            '\'' => {
+            b'\'' => {
                 if in_quote && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    out.push_str("''");
+                    out.extend_from_slice(b"''");
                     i += 2;
                     continue;
                 }
                 in_quote = !in_quote;
-                out.push('\'');
+                out.push(b'\'');
                 i += 1;
             }
-            ':' if !in_quote => {
+            b':' if !in_quote => {
+                // `::`（PG 类型转换）不是参数起点
+                if i > 0 && bytes[i - 1] == b':' {
+                    out.push(b':');
+                    i += 1;
+                    continue;
+                }
                 let start = i + 1;
                 let mut end = start;
                 while end < bytes.len() {
@@ -846,15 +903,15 @@ fn bind_named_params(
                     values.push(v);
                     match backend {
                         sea_orm::DatabaseBackend::Postgres => {
-                            out.push_str(&format!("${pg_index}"));
+                            out.extend_from_slice(format!("${pg_index}").as_bytes());
                             pg_index += 1;
                         }
-                        _ => out.push('?'),
+                        _ => out.push(b'?'),
                     }
                     i = end;
                     continue;
                 }
-                out.push(':');
+                out.push(b':');
                 i += 1;
             }
             _ => {
@@ -863,11 +920,15 @@ fn bind_named_params(
             }
         }
     }
-    Ok((out, values))
+    // 只把占位符换成 ASCII 串、其余字节原样搬运 ⇒ 结果恒为合法 UTF-8
+    let sql = String::from_utf8(out)
+        .map_err(|e| format!("模板编码非法（{} 字节）", e.as_bytes().len()))?;
+    Ok((sql, values))
 }
 
 /// 列名推断：对模板 `SELECT a, b FROM t` 的**顶层投影列清单**做词法提取
-/// （校验器已保证无括号/无子查询，顶层逗号切分安全）
+/// （b223 起模板允许函数调用括号，切分走 `dataset_sql::split_top_level_commas`，
+/// 不再假设"无括号"——`COUNT(a, b)` 的逗号不属于投影列分隔）
 /// 列元数据采样（G-01 M3 优化）：**临时视图探针**取真实列名——
 /// `CREATE TEMPORARY VIEW __rs_probe AS {template}` 后按方言读视图列
 /// （sqlite `PRAGMA table_info` / mysql+pg `information_schema.columns`），
@@ -960,7 +1021,8 @@ async fn infer_columns(
         None => &sql_template[sel_pos + 6..],
     };
     let mut cols = Vec::new();
-    for part in proj.split(',') {
+    // b223：模板允许函数调用括号（`COUNT(a, b)`），切分必须按**顶层**逗号
+    for part in crate::common::dataset_sql::split_top_level_commas(proj) {
         let part = part.trim();
         if part.is_empty() {
             continue;

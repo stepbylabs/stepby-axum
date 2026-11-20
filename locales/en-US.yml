@@ -506,6 +506,7 @@ error:
     query_timeout: Dataset query timed out
     sql_invalid: SQL template validation failed
     sql_must_select: SQL template must start with SELECT
+    scope_required: Dataset row-level scope validation failed
   report_sub:
     id_empty: Subscription ID must not be empty
     not_found: Subscription does not exist

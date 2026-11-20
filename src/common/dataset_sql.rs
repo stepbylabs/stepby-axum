@@ -8,7 +8,11 @@
 //! - 拒绝多语句（`;` 分隔的第二条语句）、拒绝注释截断（`--` / `/* */`）；
 //!   **末尾单个分号刻意放行**（管理员从 SQL 客户端复制的语句通常带它）⇒ 任何要往模板
 //!   后面**追加子句**的执行侧必须先过 [`strip_trailing_semicolon`]，否则拼出的是两条语句；
-//! - 拒绝 UNION（防止借 UNION 偷带任意子查询）、拒绝子查询括号嵌套（首版从简）；
+//! - 拒绝 UNION（防止借 UNION 偷带任意子查询）；
+//! - **括号策略**（b223）：只允许**函数调用括号**（`COUNT(*)` / `SUM(amount)`），
+//!   子查询（`IN (SELECT …)`）与分组（`(a OR b)`）一律拒绝——见 `validate_parens`；
+//! - 拒绝模板自带 `LIMIT`/`OFFSET`：试跑会统一追加 `LIMIT` 硬顶，自带即拼成两条子句
+//!   （与"末尾分号"同一类，见 [`strip_trailing_semicolon`] 的说明）；
 //! - 占位符仅 `:param` 命名形态，参数名限标识符字符，且与 params_schema 声明一致（调用方核对）；
 //! - **只读兜底**：DB 连接账号建议收窄为只读（部署文档级），纵深防御。
 //!
@@ -37,12 +41,20 @@ pub fn validate_select_template(sql: &str) -> Result<Vec<String>, String> {
             return Err(format!("SQL 模板包含禁止的关键字: {b}"));
         }
     }
-    // 4. UNION / 括号子查询 / 注释 / 多语句
+    // 4. UNION / 括号策略 / 注释 / 多语句
     if has_word(&upper, "UNION") {
         return Err("不允许 UNION（复杂查询请拆为视图或数据集）".to_string());
     }
-    if stripped.contains('(') {
-        return Err("首版不支持括号子查询（请用视图封装后 SELECT）".to_string());
+    validate_parens(&stripped)?;
+    // 4b. 模板自带 LIMIT/OFFSET ⇒ 试跑追加的硬顶会拼成 `LIMIT 10 LIMIT 100`
+    // （b223：与 B4 末尾分号同一类"校验器放行的形态无法安全追加子句"——保存通过、
+    // 试跑永久 500，且用户看不出差在哪）
+    for kw in ["LIMIT", "OFFSET"] {
+        if has_word(&upper, kw) {
+            return Err(format!(
+                "模板不得自带 {kw}（试跑会统一追加 LIMIT 硬顶，请在数据集消费侧分页）"
+            ));
+        }
     }
     // b186：MySQL `#` 行注释必须同样拒绝。本项目支持 mysql:// 方言，而试跑会在模板末尾
     // 追加 `LIMIT 100`——MySQL 下 `SELECT ... # note LIMIT 100` 整段是注释，硬顶失效、
@@ -131,30 +143,174 @@ pub fn strip_trailing_semicolon(sql: &str) -> &str {
 }
 
 /// 去掉字符串字面量内容（保留结构），供关键字扫描使用（防 `SELECT 'DELETE FROM x'` 误报/漏报）
-fn strip_string_literals(sql: &str) -> String {
+///
+/// **长度不变**（每个被抹掉的字节换成一个空格）⇒ 调用方拿到的偏移量与原文逐字节对齐，
+/// 可直接用来切片原文报错/取标识符（`dataset_scope` 的 FROM/JOIN 解析依赖这一点）。
+///
+/// 逐字节处理而非 `bytes[i] as char`：后者把多字节 UTF-8 的每个字节扩成 2 字节再编码，
+/// 偏移量与总长度一起漂移——本函数的唯一契约就是"等长"，漂移会让下游切片错位甚至 panic
+/// （b223 实测：`SELECT '中文' AS x, user_id FROM …` 之后的偏移全部偏 3 字节）。
+pub(crate) fn strip_string_literals(sql: &str) -> String {
     let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut in_quote = false;
     let mut i = 0usize;
     while i < bytes.len() {
-        let c = bytes[i] as char;
-        if c == '\'' {
+        let c = bytes[i];
+        if c == b'\'' {
             if in_quote && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                // 字面量内的转义单引号：两个字节都抹白（长度不变）
+                out.push(b' ');
+                out.push(b' ');
                 i += 2;
                 continue;
             }
             in_quote = !in_quote;
-            out.push(' ');
+            out.push(b' ');
             i += 1;
             continue;
         }
         if in_quote {
-            out.push(' ');
+            out.push(b' ');
         } else {
             out.push(c);
         }
         i += 1;
     }
+    // 只把 ASCII 字节换成空格、其余字节原样搬运 ⇒ 结果恒为合法 UTF-8；
+    // 万一不成立也宁可给空串让上层 fail-closed，不得把损坏的偏移量传下去。
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// 把模板里的 `:name` 命名占位符整体替换成 SQL `NULL`（**只给列名探针用**）。
+///
+/// 用例（b223）：列名探针靠 `CREATE TEMPORARY VIEW … AS <模板>` 让数据库引擎命名表达式列，
+/// 而**参数化模板**在视图定义里无法带参数 ⇒ 探针必然失败 ⇒ 回退词法推断，
+/// 于是"带参数 + `SELECT *`"的数据集在设计器里看到的列名是 `col1`（无参数时同一条却正常）。
+/// 探针只关心列名、不关心行，把参数抹成 `NULL` 既能让视图定义成立（`= NULL` 是合法谓词），
+/// 又不会执行到任何一行数据。
+///
+/// `::`（PG 类型转换）不是参数起点，必须原样保留——否则 `a::int` 会被改写成 `a:NULL`。
+pub(crate) fn mask_params_as_null(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(sql.len());
+    let mut i = 0usize;
+    let mut in_quote = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match c {
+            b'\'' => {
+                in_quote = !in_quote;
+                out.push(c);
+                i += 1;
+            }
+            b':' if !in_quote => {
+                let prev_is_colon = i > 0 && bytes[i - 1] == b':';
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                if !prev_is_colon && end > start {
+                    out.extend_from_slice(b"NULL");
+                    i = end;
+                    continue;
+                }
+                out.push(c);
+                i += 1;
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// 允许的括号形态：**函数调用**（`COUNT(*)` / `SUM(amount)` / `COALESCE(a, b)`）。
+///
+/// 其余形态一律拒绝，因为它们会破坏两个下游前提：
+/// - 子查询 `IN (SELECT …)` / `FROM (SELECT …) t` ⇒ 关系解析看不到内层表，租户谓词判定失效；
+/// - 分组 `(a OR b)` ⇒ 顶层不再是一条 AND 链，谓词落点不可判。
+///
+/// 判据是"`(` 紧邻的前导词"：函数名不是保留字，而 `IN` / `FROM` / `AND` / `NOT` 这些
+/// 关键字后面跟 `(` 一定是子查询或分组。**这是黑名单式的**，所以名单必须覆盖所有
+/// 能引出括号的保留字；新增关键字时同步扩这张表（`paren_policy_covers_keyword_introducers`）。
+const PAREN_INTRODUCERS: &[&str] = &[
+    "SELECT", "FROM", "JOIN", "WHERE", "AND", "OR", "NOT", "IN", "EXISTS", "ANY", "ALL", "SOME",
+    "VALUES", "UNION", "ON", "HAVING", "BY", "THEN", "ELSE", "WHEN", "CASE", "LIKE", "BETWEEN",
+    "IS", "AS", "INTO", "USING", "DISTINCT", "SET", "GROUP", "ORDER", "LIMIT",
+];
+
+fn validate_parens(sql: &str) -> Result<(), String> {
+    let bytes = sql.as_bytes();
+    let mut depth = 0usize;
+    for i in 0..bytes.len() {
+        match bytes[i] {
+            b'(' => {
+                // 回看紧邻的标识符词（跳过空白）
+                let mut j = i;
+                while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+                    j -= 1;
+                }
+                let end = j;
+                while j > 0 && (bytes[j - 1].is_ascii_alphanumeric() || bytes[j - 1] == b'_') {
+                    j -= 1;
+                }
+                let word = sql[j..end].to_ascii_uppercase();
+                if word.is_empty() {
+                    return Err(
+                        "不允许括号分组/子查询（仅允许函数调用括号，如 COUNT(*)）".to_string()
+                    );
+                }
+                if PAREN_INTRODUCERS.contains(&word.as_str()) {
+                    return Err(format!(
+                        "不允许 `{word} (` 形态（子查询/分组括号），仅允许函数调用括号"
+                    ));
+                }
+                depth += 1;
+            }
+            b')' => {
+                if depth == 0 {
+                    return Err("括号不配对（右括号多于左括号）".to_string());
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err("括号不配对（左括号未闭合）".to_string());
+    }
+    Ok(())
+}
+
+/// 按**顶层**逗号切分（函数括号内的逗号不切）。
+///
+/// b223 起模板允许 `COUNT(*)`/`SUM(a, b)` 这类函数调用括号，投影列清单不能再按裸
+/// `split(',')` 切——`COUNT(a, b)` 会被切成两列，列元数据凭空多一项、少一项都对不上真实结果集。
+pub fn split_top_level_commas(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut in_quote = false;
+    let mut start = 0usize;
+    for (i, b) in bytes.iter().enumerate() {
+        match b {
+            b'\'' => in_quote = !in_quote,
+            b'(' if !in_quote => depth += 1,
+            b')' if !in_quote => depth = depth.saturating_sub(1),
+            b',' if !in_quote && depth == 0 => {
+                out.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&text[start..]);
     out
 }
 
@@ -369,5 +525,142 @@ mod tests {
     fn test_keyword_as_column_prefix_not_banned() {
         // 列名含黑名单词前缀不误伤（如 updated_by）
         assert!(validate_select_template("SELECT updated_by FROM sys_user").is_ok());
+    }
+
+    // ==================== b223：括号策略（函数调用放行 / 子查询与分组拒绝） ====================
+
+    #[test]
+    fn function_call_parens_allowed() {
+        for sql in [
+            "SELECT COUNT(*) AS cnt FROM sys_user",
+            "SELECT dept_id, COUNT(*) AS cnt FROM sys_user GROUP BY dept_id",
+            "SELECT SUM(amount) AS total FROM sys_order WHERE tenant_id = :__scope_tid",
+            "SELECT COALESCE(remark, nick_name) AS label FROM sys_user",
+            "SELECT MAX(user_id) AS max_id FROM sys_user",
+        ] {
+            validate_select_template(sql)
+                .unwrap_or_else(|e| panic!("函数调用括号应放行: {sql} → {e}"));
+        }
+    }
+
+    #[test]
+    fn subquery_parens_still_rejected() {
+        for sql in [
+            "SELECT user_id FROM sys_user WHERE dept_id IN (SELECT dept_id FROM sys_dept)",
+            "SELECT user_id FROM sys_user WHERE dept_id IN(SELECT dept_id FROM sys_dept)",
+            "SELECT t.user_id FROM (SELECT user_id FROM sys_user) t",
+            "SELECT user_id FROM sys_user WHERE EXISTS (SELECT 1 FROM sys_dept)",
+            "SELECT user_id FROM sys_user WHERE dept_id = ANY (SELECT dept_id FROM sys_dept)",
+        ] {
+            let e = validate_select_template(sql).expect_err("子查询括号必须拒绝");
+            assert!(e.contains("括号"), "错误文案应点名括号策略: {sql} → {e}");
+        }
+    }
+
+    #[test]
+    fn grouping_parens_rejected() {
+        for sql in [
+            "SELECT user_id FROM sys_user WHERE (status = '0' OR status = '1')",
+            "SELECT user_id FROM sys_user WHERE status = '0' AND (dept_id = 1 OR dept_id = 2)",
+            "SELECT user_id FROM sys_user WHERE NOT (status = '0')",
+        ] {
+            assert!(
+                validate_select_template(sql).is_err(),
+                "分组括号必须拒绝（顶层不再是 AND 链，租户谓词落点不可判）: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn unbalanced_parens_rejected() {
+        assert!(validate_select_template("SELECT COUNT(* FROM sys_user").is_err());
+        assert!(validate_select_template("SELECT COUNT) FROM sys_user").is_err());
+    }
+
+    /// 黑名单自检：名单里每个关键字后面跟 `(` 都必须真的被判红。
+    /// 防的是"名单里写了个打错的关键字（`EXIST`），于是 `EXISTS (` 悄悄放行"。
+    #[test]
+    fn paren_policy_covers_keyword_introducers() {
+        for kw in PAREN_INTRODUCERS {
+            let sql = format!("a {kw} (b)");
+            assert!(
+                validate_parens(&sql).is_err(),
+                "关键字 `{kw}` 后跟括号必须被拒绝（黑名单条目失效）"
+            );
+        }
+        // 反例：普通函数名不得被误伤
+        assert!(validate_parens("a my_func (b)").is_ok());
+    }
+
+    #[test]
+    fn limit_and_offset_in_template_rejected() {
+        for sql in [
+            "SELECT user_id FROM sys_user LIMIT 10",
+            "SELECT user_id FROM sys_user limit 10 offset 5",
+            "SELECT user_id FROM sys_user OFFSET 5",
+        ] {
+            let e = validate_select_template(sql).expect_err("自带 LIMIT/OFFSET 必须拒绝");
+            assert!(e.contains("LIMIT") || e.contains("OFFSET"), "{e}");
+        }
+        // 字面量里的 LIMIT 不是子句
+        assert!(
+            validate_select_template("SELECT 'LIMIT 10' AS note FROM sys_user").is_ok(),
+            "字面量里的 LIMIT 不得误伤"
+        );
+    }
+
+    // ==================== b223：等长 / 逐字节不变 的两条归一函数 ====================
+
+    #[test]
+    fn strip_string_literals_keeps_byte_length() {
+        for sql in [
+            "SELECT '中文' AS x, user_id FROM sys_user",
+            "SELECT 'it''s' AS x FROM sys_user WHERE a = 1",
+            "SELECT '🙂' AS emoji FROM sys_user",
+        ] {
+            let out = strip_string_literals(sql);
+            assert_eq!(
+                out.len(),
+                sql.len(),
+                "抹白必须等长（下游按字节偏移切片）: {sql}"
+            );
+            assert!(
+                out.is_char_boundary(out.len()),
+                "结果必须是合法 UTF-8 边界: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn mask_params_as_null_replaces_params_only() {
+        assert_eq!(
+            mask_params_as_null("SELECT a FROM t WHERE b = :b AND c = :c"),
+            "SELECT a FROM t WHERE b = NULL AND c = NULL"
+        );
+        // 字面量里的 `:x` 不是参数
+        assert_eq!(
+            mask_params_as_null("SELECT ':b' AS s FROM t"),
+            "SELECT ':b' AS s FROM t"
+        );
+        // PG 类型转换 `::int` 不得被改写成 `:NULL`
+        assert_eq!(
+            mask_params_as_null("SELECT a::int AS n FROM t WHERE b = :b"),
+            "SELECT a::int AS n FROM t WHERE b = NULL"
+        );
+        // 中文字面量逐字节保留（探针只替换占位符）
+        assert_eq!(
+            mask_params_as_null("SELECT '中文' AS s FROM t WHERE b = :b"),
+            "SELECT '中文' AS s FROM t WHERE b = NULL"
+        );
+    }
+
+    #[test]
+    fn split_top_level_commas_ignores_function_commas() {
+        let cols = split_top_level_commas("user_id, COUNT(*), COALESCE(a, b) AS label");
+        assert_eq!(cols.len(), 3, "函数内逗号不得切分: {cols:?}");
+        assert_eq!(cols[2].trim(), "COALESCE(a, b) AS label");
+        // 字面量里的逗号同样不切
+        let cols = split_top_level_commas("'a,b' AS s, user_id");
+        assert_eq!(cols.len(), 2, "{cols:?}");
     }
 }

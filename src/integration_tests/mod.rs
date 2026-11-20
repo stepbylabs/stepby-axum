@@ -54,6 +54,7 @@ mod platform_guard;
 mod pwd_expiry;
 mod replay_reclaim;
 mod report_dataset;
+mod report_dataset_scope;
 mod resource_gate;
 mod response_cache;
 mod retention_cleanup;

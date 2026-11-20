@@ -506,6 +506,7 @@ error:
     query_timeout: 数据集查询超时
     sql_invalid: SQL 模板校验失败
     sql_must_select: SQL 模板必须以 SELECT 开头
+    scope_required: 数据集行级作用域校验失败
   report_sub:
     id_empty: 订阅 ID 不能为空
     not_found: 订阅不存在
