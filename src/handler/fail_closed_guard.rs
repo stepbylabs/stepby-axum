@@ -53,11 +53,30 @@ mod fail_closed_mod {
 
     #[test]
     fn scim_external_id_uniqueness_must_not_swallow_db_error() {
-        assert_absent(
+        // b215：采集面从单文件扩为"SCIM externalId 查重的全部同判据调用方"。
+        // user 侧（scim_service）与 group 侧（scim_group_service）是同一判据的两份实现：
+        // DB 错误不得折叠成"不重复"放行 + 查重必须带精确 tenant 谓词。此前本锁只认 user，
+        // group 侧若回退成 `if let Ok(Some(other))` 裸放行，全仓 fail-open 守卫无一处会红
+        // （b202 四类同缺陷的镜像，铁律第 3 条"修一处不是修一类"）。
+        for rel in [
             "src/service/scim_service.rs",
-            "if let Ok(Some(other))",
-            "externalId 唯一性校验必须把 DB 故障上抛（否则重复映射静默入库）",
-        );
+            "src/service/scim_group_service.rs",
+        ] {
+            assert_absent(
+                rel,
+                "if let Ok(Some(other))",
+                "externalId 唯一性校验必须把 DB 故障上抛（否则重复映射静默入库）",
+            );
+            // 正向锁：查重链必须带精确 tenant 谓词（缺了会把别租同 externalId 误判 409）。
+            // 两侧形状不同（user: Column::TenantId.eq(tenant_id)，group: GroupCol::TenantId.eq(self.tenant_id)），
+            // 且各自已有更严格的自锁（scim_service.rs:862 / scim_group_service.rs:1616 按行判完整形状），
+            // 这里只钉共同存在性 `TenantId.eq(` 作为采集面门槛，避免形状分歧造成假红。
+            let prod = prod_src(rel);
+            assert!(
+                prod.contains("TenantId.eq("),
+                "{rel}: SCIM externalId 查重必须带精确 tenant 谓词（跨租户同值合法）"
+            );
+        }
     }
 
     #[test]
