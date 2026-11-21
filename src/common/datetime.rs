@@ -113,6 +113,49 @@ pub fn parse_query_date(s: &str) -> Result<NaiveDateTime, ServiceError> {
     })
 }
 
+/// b238 P2：纯日期 end 的"日历日次日零点"计算，**可注入**日历步进与本地→UTC 解析。
+///
+/// 为什么不用固定 `Duration::days(1)`：`base` 是**UTC**瞬间，而用户选的是**本地日历日**。
+/// 在有夏令时的部署时区，切换日只有 23/25 小时，`base + 86400s` 会落在次日本地 01:00 /
+/// 23:00，而不是次日 00:00——`lte(end)` 于是多算/漏算一小时（查询串日、清理多删/漏删）。
+/// 正解是按**日历**推进到次日零点，再用该日的本地时区偏移换 UTC；DST 由 chrono 的
+/// `and_local_timezone(Local)` 正确吸收。
+///
+/// 注入 `next_day` 与 `to_utc` 两个闭包，是为了能在**无 DST 的机器**上用合成时钟
+/// （下方 `dst_*` 测试）证伪"固定 +24h"的旧口径——否则本机 +08:00 恒等于 24h，
+/// 任何测试都无法区分两种实现（假绿）。
+fn end_of_local_date_with<F, G>(
+    s: &str,
+    next_day: F,
+    to_utc: G,
+) -> Result<NaiveDateTime, ServiceError>
+where
+    F: FnOnce(NaiveDate) -> Option<NaiveDate>,
+    G: FnOnce(NaiveDate) -> Option<NaiveDateTime>,
+{
+    let date = NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| {
+        ServiceError::bad_request(&crate::tr!("error.common.time_format_invalid", s = s))
+    })?;
+    let next = next_day(date).ok_or_else(|| {
+        ServiceError::bad_request(&crate::tr!("error.common.time_format_invalid", s = s))
+    })?;
+    // 次日零点的 UTC 瞬间 -1ns = 当日最后一格（lte 含尾上界）
+    to_utc(next)
+        .map(|t| t - chrono::Duration::nanoseconds(1))
+        .ok_or_else(|| {
+            ServiceError::bad_request(&crate::tr!("error.common.time_format_invalid", s = s))
+        })
+}
+
+/// 生产入口：日历步进用 `succ_opt`，本地→UTC 复用 [`parse_local_date_to_utc_naive`]（同一换算口径）。
+fn calendar_next_day(date: NaiveDate) -> Option<NaiveDate> {
+    date.succ_opt()
+}
+
+fn local_date_midnight_utc(date: NaiveDate) -> Option<NaiveDateTime> {
+    parse_local_date_to_utc_naive(&date.format("%Y-%m-%d").to_string())
+}
+
 /// 把**任意区间 end 入参**（查询过滤 / 清理删除）解析为"含用户指定最后一格"的 UTC 上界
 /// （供 `lte(end)` 用）。这是所有 end 边界的**单一事实源**（b229 P1）。
 ///
@@ -133,13 +176,15 @@ pub fn parse_query_date(s: &str) -> Result<NaiveDateTime, ServiceError> {
 /// 本函数按"纯日期 +1day / 完整时刻 +1s"区分，杜绝漂移。返回上界可直接喂 `lte()`；
 /// 若调用方用 `lt()`，传 `上界 + 1ns`。
 pub fn parse_query_end(s: &str) -> Result<NaiveDateTime, ServiceError> {
+    // b238 P2：纯日期走**日历日次日零点**（本地时区换 UTC），DST 切换日的 23/25 小时正确；
+    // 完整时刻保持"该秒 +1s -1ns"（绝对时刻，无日历日语义，不受 DST 影响）。
+    // 用 parse_local_date_to_utc_naive(s).is_some() 判定纯日期，与既有口径一致
+    // （完整时刻串在该解析下失败 ⇒ 落到完整时刻分支）。
+    if parse_local_date_to_utc_naive(s).is_some() {
+        return end_of_local_date_with(s, calendar_next_day, local_date_midnight_utc);
+    }
     let base = parse_query_date(s)?;
-    let last_unit = if parse_local_date_to_utc_naive(s).is_some() {
-        chrono::Duration::days(1) // 纯日期：次日零点（不含）⇒ lte 上界是当天 23:59:59.999…
-    } else {
-        chrono::Duration::seconds(1) // 完整时刻：该秒+1s（不含）⇒ lte 上界是该秒末
-    };
-    Ok(base + last_unit - chrono::Duration::nanoseconds(1))
+    Ok(base + chrono::Duration::seconds(1) - chrono::Duration::nanoseconds(1))
 }
 
 /// 清理/删除区间的 end 入参——语义与查询 end 完全相同，委托 [`parse_query_end`] 单一事实源。
@@ -821,6 +866,68 @@ mod tests {
         // 完整时刻 end 该秒末，与纯日期 end 等价（都是当天末）
         assert_eq!(parse_query_end("2026-10-04 23:59:59").unwrap(), query_end);
         assert_eq!(parse_query_end("2026-13-40").unwrap_err().code, 400);
+    }
+
+    /// b238 P2 证伪：用合成"本地→UTC"模拟夏令时切换日，证明新口径按**日历次日零点**
+    /// 取上界，而不是固定 `base + 86400s`。本机 +08:00 无 DST，两种实现恒等，
+    /// 只有注入合成时钟才能区别——这也是把计算抽成 `end_of_local_date_with` 的原因。
+    #[test]
+    fn dst_fall_back_day_end_is_next_calendar_midnight_not_fixed_24h() {
+        // 回拨日：本地 2026-11-01 是 25 小时。次日零点 UTC 比"当日零点+24h"晚 1 小时。
+        let s = "2026-11-01";
+        let next = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
+        // 合成 to_utc：次日零点映射到"某固定 UTC + 25h"（模拟回拨后偏移 -1h）
+        let anchor = NaiveDate::from_ymd_opt(2026, 11, 1)
+            .unwrap()
+            .and_time(NaiveTime::MIN);
+        let fake_to_utc = |d: NaiveDate| -> Option<NaiveDateTime> {
+            assert_eq!(d, next, "必须按日历走到次日，不是当日+固定秒数");
+            Some(anchor + chrono::Duration::hours(25))
+        };
+        let end = end_of_local_date_with(s, calendar_next_day, fake_to_utc).unwrap();
+        // 正确：次日零点(25h) - 1ns；旧缺陷"当日零点 + 24h - 1ns"会少算最后一小时
+        let want = anchor + chrono::Duration::hours(25) - chrono::Duration::nanoseconds(1);
+        let old_wrong = anchor + chrono::Duration::hours(24) - chrono::Duration::nanoseconds(1);
+        assert_eq!(end, want);
+        assert_ne!(end, old_wrong, "固定 +24h 在回拨日会漏掉最后一小时");
+    }
+
+    #[test]
+    fn dst_spring_forward_day_end_is_next_calendar_midnight_not_fixed_24h() {
+        // 前拨日：本地 2026-03-08 是 23 小时。次日零点 UTC 比"当日零点+24h"早 1 小时。
+        let s = "2026-03-08";
+        let next = NaiveDate::from_ymd_opt(2026, 3, 9).unwrap();
+        let anchor = NaiveDate::from_ymd_opt(2026, 3, 8)
+            .unwrap()
+            .and_time(NaiveTime::MIN);
+        let fake_to_utc = |d: NaiveDate| -> Option<NaiveDateTime> {
+            assert_eq!(d, next);
+            Some(anchor + chrono::Duration::hours(23))
+        };
+        let end = end_of_local_date_with(s, calendar_next_day, fake_to_utc).unwrap();
+        let want = anchor + chrono::Duration::hours(23) - chrono::Duration::nanoseconds(1);
+        let old_wrong = anchor + chrono::Duration::hours(24) - chrono::Duration::nanoseconds(1);
+        assert_eq!(end, want);
+        assert_ne!(end, old_wrong, "固定 +24h 在前拨日会多算一小时到次日");
+    }
+
+    /// b238 P2 形状锁：生产 `parse_query_end` 的纯日期分支必须委托日历辅助函数，
+    /// 不得回退成 `base + Duration::days(1)`（回拨/前拨日错误口径）。仅扫生产段。
+    #[test]
+    fn query_end_pure_date_uses_calendar_helper() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let raw = std::fs::read_to_string(root.join("src/common/datetime.rs")).unwrap();
+        let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+        let at = prod
+            .find("pub fn parse_query_end")
+            .expect("parse_query_end 必须存在");
+        let fn_text = &prod[at..];
+        let end_at = fn_text.find("\n}").unwrap_or(fn_text.len());
+        let fn_text = &fn_text[..end_at];
+        assert!(
+            fn_text.contains("end_of_local_date_with"),
+            "parse_query_end 的纯日期分支必须委托 end_of_local_date_with（日历日口径）"
+        );
     }
 
     /// b229 P1 形状锁：所有**查询** end_time 分支必须走 `parse_query_end`（含尾上界），
