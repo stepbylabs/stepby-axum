@@ -242,36 +242,67 @@ mod tests {
         out
     }
 
-    /// 形状锁：Repository 层不得再用未转义的模糊匹配
+    /// 模糊匹配契约的**有意例外**（逐条带理由 + 登记后必须命中）。
     ///
-    /// 采集面 = `src` 生产码视图（剥 `#[cfg(test)]`、注释置空）里的 `src/repository/*.rs`。
-    /// 真实树必须 0 违规；`fuzzy_violation_detector_is_falsifiable` 钉住判据本身能转红。
+    /// 只有"同一契约下的明确取舍"才配进这张表；登记项在真实语料里若已不存在，
+    /// 下方用例会判红（语料变了而登记留在表里 = 给未来同类缺陷留了后门）。
+    const FUZZY_ALLOWLIST: &[(&str, &str, &str)] = &[(
+        "src/service/data_rule_service.rs",
+        // 判据报出的违规串从 `.like(` 起算（不含接收者 `field_expr.`），
+        // 登记串必须与那个形状逐字对齐，否则"登记了却永远不命中"。
+        r#".like(format!("%{}%", r.rule_value.as_deref().unwrap_or("")))"#,
+        "b74 B2：数据规则 like 的 rule_value 由管理员编写，`%` 是**有意**的通配符；\
+         且 like_escape 的 100 字符兜底会砍掉 500 字符规则能力（写入侧另有 RULE_VALUE_MAX 上限）",
+    )];
+
+    /// 形状锁：模糊搜索必须走 `like_escape`
+    ///
+    /// 采集面 = `src` 生产码视图（剥 `#[cfg(test)]`、注释置空）里的 **`src/repository/*.rs`
+    /// ∪ `src/service/*.rs`**。真实树必须 0 违规；`fuzzy_violation_detector_is_falsifiable`
+    /// 钉住判据本身能转红。
+    ///
+    /// b239：此前只扫 repository，service 层 3 处 `Column::*.contains()`（报表数据集/看板
+    /// 的 name/code 搜索）从未进面——同一契约（`common::like_escape` 文档明写"所有
+    /// `.like(format!("%{}%", input))` 调用应使用 like_escape"）在另一层有 3 份副本却零守卫。
     #[test]
-    fn repository_fuzzy_search_must_go_through_like_escape() {
+    fn fuzzy_search_must_go_through_like_escape_across_layers() {
         let cfg = Scan::default();
         let repos: Vec<prod_scan::ProdFile> = prod_scan::prod_files(&cfg)
             .into_iter()
-            .filter(|f| f.rel.starts_with("src/repository/"))
+            .filter(|f| f.rel.starts_with("src/repository/") || f.rel.starts_with("src/service/"))
             .collect();
         // 采集面自证：少扫了文件与「扫完是干净的」在报告里同形。
-        prod_scan::require_volume(&repos, 45, 8_000, "repository 模糊搜索形状锁");
+        prod_scan::require_volume(&repos, 95, 30_000, "repository+service 模糊搜索形状锁");
 
         let mut violations = Vec::new();
+        let mut allow_hits = vec![0usize; FUZZY_ALLOWLIST.len()];
         let mut like_sites = 0usize;
         for f in &repos {
             let text = f.text();
-            like_sites += text.matches(".like(").count();
+            like_sites += text.matches(".like(").count() + text.matches(".contains(").count();
             for v in fuzzy_violations(&text) {
-                violations.push(format!("{}: {}", f.rel, v));
+                match FUZZY_ALLOWLIST
+                    .iter()
+                    .position(|(rel, needle, _)| f.rel == *rel && v.contains(needle))
+                {
+                    Some(i) => allow_hits[i] += 1,
+                    None => violations.push(format!("{}: {}", f.rel, v)),
+                }
             }
         }
         assert!(
             like_sites >= 40,
-            "LIKE 调用点只数到 {like_sites} 处（下限 40）⇒ 判据的采集面坏了，不是「没有违规」"
+            "LIKE/CONTAINS 调用点只数到 {like_sites} 处（下限 40）⇒ 判据的采集面坏了，不是「没有违规」"
         );
+        for (i, (rel, _, why)) in FUZZY_ALLOWLIST.iter().enumerate() {
+            assert!(
+                allow_hits[i] > 0,
+                "白名单登记未命中（{rel}）：{why} —— 语料已变，请复核后删除或更新登记"
+            );
+        }
         assert!(
             violations.is_empty(),
-            "Repository 模糊搜索必须走 like_escape（{} 处）:\n{}",
+            "Repository/Service 模糊搜索必须走 like_escape（{} 处）:\n{}",
             violations.len(),
             violations.join("\n")
         );

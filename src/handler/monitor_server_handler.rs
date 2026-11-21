@@ -411,14 +411,14 @@ fn get_local_ip() -> String {
 }
 
 /// 格式化 epoch 时间戳为可读字符串
+///
+/// b239：委托 `common::datetime::format_local_epoch` 单一事实源——改造前这里按
+/// `LocalResult::Single` 匹配、其余分支返回**空串**，回拨日同一墙钟出现两次时
+/// "启动时间"一栏直接变空白（与本批 datetime 三态收敛同一判据的第二份副本）。
 fn format_epoch(epoch: u64) -> String {
-    use chrono::TimeZone;
     // R11：防 u64→i64 溢出（epoch > i64::MAX 时回绕为负数导致时间错误）
     let epoch_i64 = i64::try_from(epoch).unwrap_or(i64::MAX);
-    match chrono::Local.timestamp_opt(epoch_i64, 0) {
-        chrono::LocalResult::Single(t) => t.format("%Y-%m-%d %H:%M:%S").to_string(),
-        _ => String::new(),
-    }
+    crate::common::datetime::format_local_epoch(epoch_i64).unwrap_or_default()
 }
 
 /// 格式化秒数时长为 "X天X小时X分钟"

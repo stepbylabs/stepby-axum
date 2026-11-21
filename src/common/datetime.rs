@@ -17,7 +17,7 @@
 //! - `2026-01-01 00:00:00`（空格分隔，前端日期选择器）
 //! - `2026-01-01T00:00:00`（ISO 8601）
 
-use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use chrono::{DateTime, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Deserializer, Serializer};
 
 use crate::common::error::ServiceError;
@@ -54,6 +54,74 @@ pub fn today_utc() -> NaiveDate {
     Utc::now().date_naive()
 }
 
+/// 本地墙钟时刻落在歧义/空档时取哪一侧（b239）。
+///
+/// chrono 的 [`LocalResult`] 有**三**态，而"本地墙钟 → UTC 瞬间"这个动作只在 `Single`
+/// 时才有唯一解。改造前两处解析都写成 `.single()?`，等于把 `Ambiguous` 与 `None` **一起**
+/// 折叠成"解析失败" ⇒ 有夏令时的部署时区里，回拨日那一小时（同一墙钟出现两次）与
+/// 前拨日被跳过的那一小时（墙钟不存在）都会被判成 400「时间格式非法」——
+/// 用户选了一个**合法的本地时间**却被告知格式错。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalBias {
+    /// `Ambiguous` 取**较早**一次出现：区间起点、单点查询的默认口径
+    /// （回拨日从第一次出现起算，不跳过重复的那一小时里的前半段数据）。
+    Earliest,
+    /// `Ambiguous` 取**较晚**一次出现：区间终点口径。
+    ///
+    /// 回拨日同一墙钟出现两次，`lte(较晚)` 才能把两次出现之间的行一并纳入
+    /// （取较早会漏掉第二段）。与 b229/b238 的"end 含用户指定最后一格"同一条语义。
+    Latest,
+}
+
+/// 前拨空档向后探测的上限（分钟）。
+///
+/// 真实 IANA 空档最长 2 小时（多数 1 小时、Lord Howe 30 分钟），取 3 小时留余量；
+/// 用完仍无解 ⇒ 该墙钟在当地**整天不存在**（如 Pacific/Apia 2011-12-30 被跳过），
+/// 此时返回 `None` 让调用方报错才是诚实的。
+const LOCAL_GAP_PROBE_MINUTES: i64 = 180;
+
+/// 把"本地墙钟 → `LocalResult`"收敛成确定的 UTC 瞬间（b239 单一事实源）。
+///
+/// 三态处理：
+/// - `Single`：唯一解，直接用；
+/// - `Ambiguous(earliest, latest)`：按 `bias` 取一侧（chrono 保证参数顺序为"较早, 较晚"）；
+/// - `None`（前拨空档 / 时区数据缺失）：**逐分钟向后探测**空档宽度，取第一个合法瞬间——
+///   与 `java.time.ZonedDateTime.of` 对 gap 的处理同向（把不存在的墙钟推到空档结束处），
+///   使"本地日起点落在空档里"的那一天仍能查询，而不是整条请求 400。
+///
+/// 探测按分钟步进：真实空档都是整小时/半小时边界，分钟粒度足够；上限见
+/// [`LOCAL_GAP_PROBE_MINUTES`]。
+fn resolve_local_naive_with<F>(
+    naive: NaiveDateTime,
+    bias: LocalBias,
+    mut resolve: F,
+) -> Option<NaiveDateTime>
+where
+    F: FnMut(NaiveDateTime) -> LocalResult<DateTime<Local>>,
+{
+    let mut probe = naive;
+    for _ in 0..=LOCAL_GAP_PROBE_MINUTES {
+        match resolve(probe) {
+            LocalResult::Single(dt) => return Some(dt.with_timezone(&Utc).naive_local()),
+            LocalResult::Ambiguous(earliest, latest) => {
+                let picked = if bias == LocalBias::Latest {
+                    latest
+                } else {
+                    earliest
+                };
+                return Some(picked.with_timezone(&Utc).naive_local());
+            }
+            LocalResult::None => probe += chrono::Duration::minutes(1),
+        }
+    }
+    None
+}
+
+/// 生产解析器：服务器本地时区。
+fn resolve_local_naive(naive: NaiveDateTime, bias: LocalBias) -> Option<NaiveDateTime> {
+    resolve_local_naive_with(naive, bias, |n| n.and_local_timezone(Local))
+}
+
 /// 将"用户本地日期"字符串（`%Y-%m-%d`）转换为对应的 UTC `NaiveDateTime`
 /// （即该本地日 00:00 对应的 UTC 瞬间）。
 ///
@@ -64,21 +132,25 @@ pub fn today_utc() -> NaiveDate {
 /// 前提假设：服务器时区 ≈ 用户时区（标准单区域部署假设）。若服务器以 UTC 运行，
 /// 则本函数等价于直接解析为 UTC 日起点（无偏移）。
 ///
-/// 返回 `None` 表示字符串格式非法。
+/// 返回 `None` 表示字符串格式非法，或该本地日整天不存在（跨日时区跳变）。
+/// 歧义/空档日的起点口径见 [`LocalBias::Earliest`]。
 pub fn parse_local_date_to_utc_naive(s: &str) -> Option<NaiveDateTime> {
+    parse_local_date_to_utc_naive_with_bias(s, LocalBias::Earliest)
+}
+
+/// [`parse_local_date_to_utc_naive`] 的带方向版本（区间终点要 `Latest`）。
+pub fn parse_local_date_to_utc_naive_with_bias(s: &str, bias: LocalBias) -> Option<NaiveDateTime> {
     let d = NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?;
-    let local_dt = d.and_time(NaiveTime::MIN);
-    let dt_local: DateTime<Local> = local_dt.and_local_timezone(Local).single()?;
-    Some(dt_local.with_timezone(&Utc).naive_local())
+    resolve_local_naive(d.and_time(NaiveTime::MIN), bias)
 }
 
 /// 把**用户本地时刻**（无时区信息的 NaiveDateTime）按服务器本地时区解释为 UTC 瞬间。
 ///
 /// b218 P1：与 [`parse_local_date_to_utc_naive`] 同一换算口径（本地 → UTC），只是入参是
 /// 完整时刻而非日起点。两个函数共用这一支，杜绝"日期走本地换算、时刻走字面 UTC"的口径漂移。
-fn local_naive_to_utc_naive(naive: NaiveDateTime) -> Option<NaiveDateTime> {
-    let dt_local: DateTime<Local> = naive.and_local_timezone(Local).single()?;
-    Some(dt_local.with_timezone(&Utc).naive_local())
+/// b239：方向由调用方给（起点 `Earliest` / 终点 `Latest`），不再把歧义折叠成失败。
+fn local_naive_to_utc_naive(naive: NaiveDateTime, bias: LocalBias) -> Option<NaiveDateTime> {
+    resolve_local_naive(naive, bias)
 }
 
 /// 解析日期查询参数为对应的 UTC `NaiveDateTime`（**所有 time 范围过滤的唯一入口**）。
@@ -102,12 +174,17 @@ fn local_naive_to_utc_naive(naive: NaiveDateTime) -> Option<NaiveDateTime> {
 /// （私有函数，此处不用 intra-doc 链接指向，避免公开文档的 private-intra-doc-links 告警）。
 /// 解析失败返回 `400` `error.common.time_format_invalid`。
 pub fn parse_query_date(s: &str) -> Result<NaiveDateTime, ServiceError> {
+    parse_query_datetime_with(s, LocalBias::Earliest)
+}
+
+/// [`parse_query_date`] 的带方向版本（区间终点用 `LocalBias::Latest`）。
+fn parse_query_datetime_with(s: &str, bias: LocalBias) -> Result<NaiveDateTime, ServiceError> {
     let parsed = NaiveDate::parse_from_str(s, "%Y-%m-%d")
         .ok()
         .map(|d| d.and_time(NaiveTime::MIN))
         .or_else(|| NaiveDateTime::parse_from_str(s, DATETIME_FORMAT).ok())
         .or_else(|| NaiveDateTime::parse_from_str(s, DATETIME_ISO).ok())
-        .and_then(local_naive_to_utc_naive);
+        .and_then(|naive| local_naive_to_utc_naive(naive, bias));
     parsed.ok_or_else(|| {
         ServiceError::bad_request(&crate::tr!("error.common.time_format_invalid", s = s))
     })
@@ -147,13 +224,24 @@ where
         })
 }
 
-/// 生产入口：日历步进用 `succ_opt`，本地→UTC 复用 [`parse_local_date_to_utc_naive`]（同一换算口径）。
+/// 生产入口：日历步进用 `succ_opt`，本地→UTC 复用 [`parse_local_date_to_utc_naive_with_bias`]
+/// （同一换算口径；终点取 `Latest` 使回拨日重复的那一小时也落在"当日"内）。
 fn calendar_next_day(date: NaiveDate) -> Option<NaiveDate> {
     date.succ_opt()
 }
 
 fn local_date_midnight_utc(date: NaiveDate) -> Option<NaiveDateTime> {
-    parse_local_date_to_utc_naive(&date.format("%Y-%m-%d").to_string())
+    parse_local_date_to_utc_naive_with_bias(&date.format("%Y-%m-%d").to_string(), LocalBias::Latest)
+}
+
+/// 入参**语法**是否为纯日期（`%Y-%m-%d`）。
+///
+/// b239：这是"纯日期 / 完整时刻"的分流判据，必须打在**输入形态**上。
+/// 改造前用 `parse_local_date_to_utc_naive(s).is_some()` 判定，把"转换成功"当成"是纯日期"——
+/// 于是在本地午夜落在 DST 空档/歧义里的时区，一个合法的纯日期被误判成"完整时刻"，
+/// 再经同一支转换失败 ⇒ 整条请求 400（判据打在归一化结果上而不是输入形态上，b235 的镜像）。
+fn is_pure_date(s: &str) -> bool {
+    NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
 }
 
 /// 把**任意区间 end 入参**（查询过滤 / 清理删除）解析为"含用户指定最后一格"的 UTC 上界
@@ -178,12 +266,12 @@ fn local_date_midnight_utc(date: NaiveDate) -> Option<NaiveDateTime> {
 pub fn parse_query_end(s: &str) -> Result<NaiveDateTime, ServiceError> {
     // b238 P2：纯日期走**日历日次日零点**（本地时区换 UTC），DST 切换日的 23/25 小时正确；
     // 完整时刻保持"该秒 +1s -1ns"（绝对时刻，无日历日语义，不受 DST 影响）。
-    // 用 parse_local_date_to_utc_naive(s).is_some() 判定纯日期，与既有口径一致
-    // （完整时刻串在该解析下失败 ⇒ 落到完整时刻分支）。
-    if parse_local_date_to_utc_naive(s).is_some() {
+    // b239：分流判据改为**语法**判定（is_pure_date）——合法的纯日期不得因"本地转换失败"
+    // 被误判成完整时刻（空档/歧义时区里那会把查询变成 400）。
+    if is_pure_date(s) {
         return end_of_local_date_with(s, calendar_next_day, local_date_midnight_utc);
     }
-    let base = parse_query_date(s)?;
+    let base = parse_query_datetime_with(s, LocalBias::Latest)?;
     Ok(base + chrono::Duration::seconds(1) - chrono::Duration::nanoseconds(1))
 }
 
@@ -191,6 +279,27 @@ pub fn parse_query_end(s: &str) -> Result<NaiveDateTime, ServiceError> {
 /// 保留此名字以兼容 b221 的三个清理入口，杜绝两套实现漂移。
 pub fn parse_cleanup_end(s: &str) -> Result<NaiveDateTime, ServiceError> {
     parse_query_end(s)
+}
+
+/// epoch 秒 → 本地可读时间（`%Y-%m-%d %H:%M:%S`）。
+///
+/// b239（与 `resolve_local_naive_with` 同一判据的另一份副本；该助手是私有项，此处用行内代码
+/// 而不是 intra-doc 链接——b236 的教训：公开文档链私有项会让 `cargo doc -D warnings` 失败）：改造前调用点按
+/// `LocalResult::Single` 匹配、其余分支渲染**空串**——回拨日同一墙钟出现两次时
+/// "启动时间"一栏直接变空白，且没有任何一处说出来。这里取**较早**一次（展示口径要确定，
+/// 不因部署时区在这一小时里跳来跳去）；时区数据缺失/溢出仍返回 `None`（确实无法表示）。
+pub fn format_local_epoch(epoch: i64) -> Option<String> {
+    render_local_result(Local.timestamp_opt(epoch, 0))
+}
+
+/// [`format_local_epoch`] 的纯函数内核（可注入合成 `LocalResult` 做可证伪测试）。
+fn render_local_result(r: LocalResult<DateTime<Local>>) -> Option<String> {
+    let dt = match r {
+        LocalResult::Single(dt) => dt,
+        LocalResult::Ambiguous(earliest, _) => earliest,
+        LocalResult::None => return None,
+    };
+    Some(dt.format(DATETIME_FORMAT).to_string())
 }
 
 /// 序列化 NaiveDateTime 为 RFC3339 `2026-01-01T00:00:00Z`（UTC 语义，补 Z 使所有 JSON 消费者按 UTC 解析）
@@ -909,6 +1018,141 @@ mod tests {
         let old_wrong = anchor + chrono::Duration::hours(24) - chrono::Duration::nanoseconds(1);
         assert_eq!(end, want);
         assert_ne!(end, old_wrong, "固定 +24h 在前拨日会多算一小时到次日");
+    }
+
+    /// b239：`LocalResult` 三态收敛——`Ambiguous` 按方向取一侧，绝不折叠成失败。
+    ///
+    /// 证伪方式：旧实现 `and_local_timezone(Local).single()?` 对 `Ambiguous` 返回 `None`，
+    /// 本测试喂合成的 `Ambiguous(earliest, latest)`，旧实现下两个断言都会失败（`None != Some`）。
+    #[test]
+    fn local_result_ambiguous_picks_by_bias() {
+        let earliest = Local.timestamp_opt(1_000_000_000, 0).single().unwrap();
+        let latest = Local.timestamp_opt(1_003_600_000, 0).single().unwrap();
+        assert!(earliest < latest, "chrono 约定 Ambiguous(earliest, latest)");
+        let naive = NaiveDate::from_ymd_opt(2026, 11, 1)
+            .unwrap()
+            .and_hms_opt(0, 30, 0)
+            .unwrap();
+        let pick = |bias: LocalBias| {
+            resolve_local_naive_with(naive, bias, |_| LocalResult::Ambiguous(earliest, latest))
+        };
+        assert_eq!(
+            pick(LocalBias::Earliest),
+            Some(earliest.with_timezone(&Utc).naive_local())
+        );
+        assert_eq!(
+            pick(LocalBias::Latest),
+            Some(latest.with_timezone(&Utc).naive_local())
+        );
+        assert_ne!(
+            pick(LocalBias::Earliest),
+            pick(LocalBias::Latest),
+            "回拨日两个方向必须给出不同瞬间，否则 end 会漏掉重复的那一小时"
+        );
+        // Single 分支不受方向影响
+        let single =
+            resolve_local_naive_with(naive, LocalBias::Latest, |_| LocalResult::Single(earliest));
+        assert_eq!(single, Some(earliest.with_timezone(&Utc).naive_local()));
+    }
+
+    /// b239：前拨空档（墙钟不存在）向后探测到第一个合法瞬间，而不是整条请求 400。
+    #[test]
+    fn local_gap_probes_forward_to_first_valid_instant() {
+        let naive = NaiveDate::from_ymd_opt(2026, 3, 8)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        let valid = Local.timestamp_opt(1_000_000_000, 0).single().unwrap();
+        let mut calls = 0;
+        let got = resolve_local_naive_with(naive, LocalBias::Earliest, |probe| {
+            calls += 1;
+            if calls <= 2 {
+                assert_eq!(probe, naive + chrono::Duration::minutes(calls - 1));
+                LocalResult::None
+            } else {
+                LocalResult::Single(valid)
+            }
+        });
+        assert_eq!(calls, 3, "必须逐分钟探测，不能在第一次 None 就放弃");
+        assert_eq!(got, Some(valid.with_timezone(&Utc).naive_local()));
+    }
+
+    /// b239：探测有上限——整天不存在的日期（跨日时区跳变）仍返回 `None`，不无限循环。
+    #[test]
+    fn local_gap_probe_is_bounded() {
+        let naive = NaiveDate::from_ymd_opt(2011, 12, 30)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        let mut calls = 0;
+        let got = resolve_local_naive_with(naive, LocalBias::Earliest, |_| {
+            calls += 1;
+            LocalResult::None
+        });
+        assert_eq!(got, None);
+        assert_eq!(
+            calls,
+            LOCAL_GAP_PROBE_MINUTES + 1,
+            "探测次数必须恰为上限+1（0..=上限），既不完全放弃也不无界"
+        );
+    }
+
+    /// b239：纯日期分流判据必须打在输入**语法**上——合法日历日即使本地转换失败也不算完整时刻。
+    #[test]
+    fn pure_date_predicate_is_syntactic() {
+        assert!(is_pure_date("2026-10-04"));
+        assert!(
+            is_pure_date("2024-02-29"),
+            "闰日语法合法（是否转换成功是另一回事）"
+        );
+        assert!(!is_pure_date("2026-10-04 23:59:59"));
+        assert!(!is_pure_date("2026-10-04T23:59:59"));
+        assert!(!is_pure_date("2026-13-40"), "非法日历日不是纯日期");
+        assert!(!is_pure_date(""));
+    }
+
+    /// b239 形状锁：`parse_query_end` 不得再用"转换成功"当纯日期判据
+    /// （回退成 `parse_local_date_to_utc_naive(s).is_some()` 立即红）。仅扫生产段。
+    #[test]
+    fn query_end_pure_date_predicate_is_syntactic_shape_lock() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let raw = std::fs::read_to_string(root.join("src/common/datetime.rs")).unwrap();
+        let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+        let at = prod
+            .find("pub fn parse_query_end")
+            .expect("parse_query_end 必须存在");
+        let fn_text = &prod[at..];
+        let end_at = fn_text.find("\n}").unwrap_or(fn_text.len());
+        let fn_text = &fn_text[..end_at];
+        assert!(
+            fn_text.contains("is_pure_date"),
+            "纯日期分流必须用语法判据 is_pure_date"
+        );
+        assert!(
+            !fn_text.contains("parse_local_date_to_utc_naive(s).is_some()"),
+            "不得把本地转换成功当作纯日期判据（空档/歧义时区会把合法日期判成 400）"
+        );
+    }
+
+    /// b239：`format_local_epoch` 的三态——`Ambiguous` 取较早一次（此前渲染空串），
+    /// `None` 才返回 `None`。合成 `LocalResult` 使本机无 DST 也可证伪。
+    #[test]
+    fn format_local_epoch_renders_ambiguous_earliest() {
+        let earliest = Local.timestamp_opt(1_000_000_000, 0).single().unwrap();
+        let latest = Local.timestamp_opt(1_003_600_000, 0).single().unwrap();
+        let got = render_local_result(LocalResult::Ambiguous(earliest, latest));
+        assert_eq!(got, Some(earliest.format(DATETIME_FORMAT).to_string()));
+        assert!(got.as_deref().is_some_and(|s| !s.is_empty()));
+        assert_eq!(render_local_result(LocalResult::None), None);
+        assert_eq!(
+            render_local_result(LocalResult::Single(earliest)),
+            Some(earliest.format(DATETIME_FORMAT).to_string())
+        );
+        // 生产入口与内核同一口径（不是"写了没接线"）
+        assert_eq!(
+            format_local_epoch(1_000_000_000),
+            Some(earliest.format(DATETIME_FORMAT).to_string())
+        );
     }
 
     /// b238 P2 形状锁：生产 `parse_query_end` 的纯日期分支必须委托日历辅助函数，

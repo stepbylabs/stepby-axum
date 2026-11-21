@@ -2,7 +2,7 @@
 //! DP-01 数据权限规则管理路由（system 域）
 
 use axum::Router;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use std::sync::Arc;
 
 use crate::handler::data_rule_handler;
@@ -14,6 +14,8 @@ pub fn data_rule_routes() -> Router<Arc<AppState>> {
         .route("/system/dataRule", post(data_rule_handler::save))
         .route(
             "/system/dataRule/{id}",
-            axum::routing::delete(data_rule_handler::remove),
+            // b239：编辑拆出 PUT（权限键 `system:dataRule:edit` 与前端按钮判据同源），
+            // DELETE 保持原地。合并写法显式列出，避免后续新增方法时漏挂权限映射。
+            put(data_rule_handler::update).delete(data_rule_handler::remove),
         )
 }

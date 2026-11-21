@@ -535,6 +535,8 @@ const PERM_ROUTE_TABLE: &[(&str, &str, &str)] = &[
     ("GET", "/system/dataRule/list", "system:dataRule:list"),
     ("GET", "/system/ai/history/admin/export", "monitor:aiHistory:list"),
     ("POST", "/system/dataRule", "system:dataRule:add"),
+    // b239：编辑走 PUT（此前复用 POST ⇒ 只认 add，`edit` 角色的按钮是假入口）
+    ("PUT", "/system/dataRule/{id}", "system:dataRule:edit"),
     ("DELETE", "/system/dataRule/{id}", "system:dataRule:remove"),    // AI-02：查询历史（本人=ai:chat 自查；管理视图=monitor:aiHistory:list 平台+租户管理员）
     ("GET", "/system/ai/history", "ai:chat"),
     ("DELETE", "/system/ai/history/{id}", "ai:chat"),
@@ -1855,6 +1857,12 @@ mod tests {
             ("POST", "/system/uploadConfig/test"),
             ("POST", "/system/uploadConfig/switchBackend"),
             // DP-01：数据权限规则管理（挂角色生效——perms 与菜单 4117-4120 对齐）
+            // b239：本族四条路由此前**整族漏登记**（注释在、条目不在）⇒ 权限映射被删/改也测不出来；
+            // 补登时一并覆盖新增的 PUT（编辑与新增拆开后走 `system:dataRule:edit`）。
+            ("GET", "/system/dataRule/list"),
+            ("POST", "/system/dataRule"),
+            ("PUT", "/system/dataRule/{id}"),
+            ("DELETE", "/system/dataRule/{id}"),
             ("GET", "/system/ai/history"),
             ("DELETE", "/system/ai/history/{id}"),
             ("GET", "/system/ai/history/admin"),

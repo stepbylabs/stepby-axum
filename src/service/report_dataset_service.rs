@@ -336,7 +336,12 @@ impl ReportDatasetService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            select = select.filter(ReportDatasetColumn::DatasetName.contains(name));
+            // b239：`.contains()` 是 `LIKE '%v%'` 的**无转义**形态（SeaORM 不支持 ESCAPE），
+            // 搜索框输入 `%` 会命中全表。全站口径统一走 like_escape（见 common::like_escape）。
+            select = select.filter(
+                ReportDatasetColumn::DatasetName
+                    .like(format!("%{}%", crate::common::like_escape(name))),
+            );
         }
         if let Some(code) = query
             .dataset_code
@@ -344,7 +349,10 @@ impl ReportDatasetService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            select = select.filter(ReportDatasetColumn::DatasetCode.contains(code));
+            select = select.filter(
+                ReportDatasetColumn::DatasetCode
+                    .like(format!("%{}%", crate::common::like_escape(code))),
+            );
         }
         if let Some(status) = query
             .status
@@ -745,7 +753,11 @@ impl ReportDatasetService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            select = select.filter(ReportDashboardColumn::DashboardName.contains(name));
+            // b239：同 DatasetName 的口径（`.contains()` 无转义 ⇒ `%` 命中全表）
+            select = select.filter(
+                ReportDashboardColumn::DashboardName
+                    .like(format!("%{}%", crate::common::like_escape(name))),
+            );
         }
         let total = select.clone().count(&self.db).await?;
         let rows = select
