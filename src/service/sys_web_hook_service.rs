@@ -702,10 +702,15 @@ pub struct SysWebHookService {
     /// 而不是新开一个结局类。
     http: Option<reqwest::Client>,
     db: DatabaseConnection,
+    /// b232：失败日志重试闸（按 log_id 分片，与报表订阅闸同族）。共享态走 SharedStore 抽象。
+    store: Arc<dyn crate::shared_store::SharedStore>,
 }
 
+/// b232：单条失败日志重试闸租约时长（秒）。覆盖"读日志 → 原样重发 HTTP → 写新日志行"整窗。
+const WEBHOOK_RETRY_LOCK_TTL_SECS: u64 = 60;
+
 impl SysWebHookService {
-    pub fn new(db: DatabaseConnection) -> Self {
+    pub fn new(db: DatabaseConnection, store: Arc<dyn crate::shared_store::SharedStore>) -> Self {
         let http = crate::common::outbound_client::build_with("webhook", |b| {
             b.redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))
@@ -722,6 +727,7 @@ impl SysWebHookService {
             event_repo: SysWebhookEventRepository::new(db.clone()),
             http,
             db,
+            store,
         }
     }
 
@@ -1642,14 +1648,20 @@ impl SysWebHookService {
         ));
     }
 
-    /// 用共享 http 客户端构造投递器（供事件分发内部使用）
+    /// 用共享 http 客户端构造投递器（供事件分发内部使用）。
+    /// 只走 `deliver`（每事件投一次、无重试去重语义），不进 `retry_logs` 的互斥闸；
+    /// store 从同一 db 起一个 local 视图即可——该投递器不调用带闸的重试路径。
     fn with_shared(db: DatabaseConnection, http: Arc<reqwest::Client>) -> Self {
+        let store: Arc<dyn crate::shared_store::SharedStore> = Arc::new(
+            crate::shared_store::local_store::LocalStore::new(db.clone()),
+        );
         Self {
             hook_repo: SysWebHookRepository::new(db.clone()),
             log_repo: SysWebHookLogRepository::new(db.clone()),
             event_repo: SysWebhookEventRepository::new(db.clone()),
             http: Some((*http).clone()),
             db,
+            store,
         }
     }
 
@@ -1908,21 +1920,50 @@ impl SysWebHookService {
                 update_time: None,
                 del_flag: "0".to_string(),
             };
-            // deliver_body 内部会再写一条新记录；成功以交付结果为准
-            match self
-                .deliver_body(&hook, &log.event_type, &body, Some(LOG_SOURCE_RETRY))
-                .await
-            {
-                Ok(r) if r.ok => ok_count += 1,
-                Ok(r) => tracing::warn!(
-                    retry_of_log = log.id,
-                    status_code = r.status_code,
-                    error = ?r.error,
-                    "WebHook 重试投递未成功"
+            // b232：按 log_id 抢跨实例互斥闸，覆盖"投递 → 写新日志行"整窗。
+            // 两次并发重试同一条失败日志时只有一个拿到闸，另一个跳过——否则目标端点
+            // 收到两份相同签名的重放 payload（外部事实不可撤回）。
+            // 闸放在所有前置判定（租户校验、payload 原样解析）之后：判定失败的分支先
+            // `continue`，不会"认领了却没投"；抢不到闸时把该条当作"另一路正在重试"跳过。
+            let log_id = log.id;
+            let key = crate::common::write_guard::webhook_retry_key(log_id);
+            let deliver = crate::common::write_guard::with_write_guard(
+                &self.store,
+                &key,
+                WEBHOOK_RETRY_LOCK_TTL_SECS,
+                || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+                async {
+                    // deliver_body 内部会再写一条新记录；成功以交付结果为准
+                    match self
+                        .deliver_body(&hook, &log.event_type, &body, Some(LOG_SOURCE_RETRY))
+                        .await
+                    {
+                        Ok(r) if r.ok => Ok(true),
+                        Ok(r) => {
+                            tracing::warn!(
+                                retry_of_log = log_id,
+                                status_code = r.status_code,
+                                error = ?r.error,
+                                "WebHook 重试投递未成功"
+                            );
+                            Ok(false)
+                        }
+                        Err(e) => {
+                            tracing::warn!(retry_of_log = log_id, error = %e, "WebHook 重试投递异常");
+                            Ok(false)
+                        }
+                    }
+                },
+            )
+            .await;
+            match deliver {
+                Ok(true) => ok_count += 1,
+                Ok(false) => {}
+                Err(e) if e.code == 429 => tracing::info!(
+                    retry_of_log = log_id,
+                    "WebHook 重试跳过：另一路正在重试同一条日志（跨实例互斥闸）"
                 ),
-                Err(e) => {
-                    tracing::warn!(retry_of_log = log.id, error = %e, "WebHook 重试投递异常");
-                }
+                Err(e) => return Err(e), // 存储不可用 fail-closed，不得静默吞成"跳过"
             }
         }
         Ok(ok_count)
@@ -2341,7 +2382,12 @@ mod tests {
         let db = crate::repository::test_support::migrated_db()
             .await
             .unwrap();
-        let svc = SysWebHookService::new(db.clone());
+        let svc = SysWebHookService::new(
+            db.clone(),
+            std::sync::Arc::new(crate::shared_store::local_store::LocalStore::new(
+                db.clone(),
+            )),
+        );
 
         // 停用一个种子事件：目录里存在但 enabled='0' 必须拒绝新订阅
         let disabled = EventCatalog::find()
@@ -2506,7 +2552,12 @@ mod tests {
         let db = crate::repository::test_support::migrated_db()
             .await
             .unwrap();
-        let svc = SysWebHookService::new(db.clone());
+        let svc = SysWebHookService::new(
+            db.clone(),
+            std::sync::Arc::new(crate::shared_store::local_store::LocalStore::new(
+                db.clone(),
+            )),
+        );
 
         // 租户 7：105 行（其中 5 行 hook_name 含 "keep"），租户 8：3 行（须被隔离）
         let mut rows: Vec<SysWebHookActiveModel> = Vec::new();
@@ -2792,7 +2843,12 @@ mod tests {
         let db = crate::repository::test_support::migrated_db()
             .await
             .unwrap();
-        let svc = SysWebHookService::new(db.clone());
+        let svc = SysWebHookService::new(
+            db.clone(),
+            std::sync::Arc::new(crate::shared_store::local_store::LocalStore::new(
+                db.clone(),
+            )),
+        );
         let hook = SysWebHookModel {
             tenant_id: 0,
             id: 1,
@@ -2847,7 +2903,12 @@ mod tests {
         let db = crate::repository::test_support::migrated_db()
             .await
             .unwrap();
-        let svc = SysWebHookService::new(db.clone());
+        let svc = SysWebHookService::new(
+            db.clone(),
+            std::sync::Arc::new(crate::shared_store::local_store::LocalStore::new(
+                db.clone(),
+            )),
+        );
         let hook = SysWebHookModel {
             tenant_id: 0,
             id: 2,
@@ -2885,7 +2946,12 @@ mod tests {
         let db = crate::repository::test_support::migrated_db()
             .await
             .unwrap();
-        let svc = SysWebHookService::new(db.clone());
+        let svc = SysWebHookService::new(
+            db.clone(),
+            std::sync::Arc::new(crate::shared_store::local_store::LocalStore::new(
+                db.clone(),
+            )),
+        );
         let hook = SysWebHookModel {
             tenant_id: 0,
             id: 3,
@@ -2957,5 +3023,62 @@ mod tests {
         // ④ 无 payload：fail-closed 跳过，绝不发空壳
         assert_eq!(retry_body_from_log(None, Some("json")), None);
         assert_eq!(retry_body_from_log(Some(""), None), None);
+    }
+
+    // ==================== b232：失败日志重试跨实例互斥闸（重复投递回归锁） ====================
+
+    /// 形状锁：deliver_body 的调用点（重试语义）必须被 write_guard 包住，且闸在投递之前。
+    /// 判据取真源码；正常事件派发的 deliver_body 调用点不在面内（那条是"每事件投一次"，无去重需求）。
+    #[test]
+    fn webhook_retry_is_guarded_before_delivery() {
+        const FULL: &str = include_str!("../service/sys_web_hook_service.rs");
+        let src = FULL
+            .split("#[cfg(test)]")
+            .next()
+            .expect("测试模块边界必须存在");
+
+        assert_eq!(
+            src.matches("with_write_guard(").count(),
+            1,
+            "重试闸只允许抢一次"
+        );
+        assert_eq!(
+            src.matches("webhook_retry_key(").count(),
+            1,
+            "锁键必须由 webhook_retry_key 单点派生"
+        );
+        // 抢闸语句必须出现在 retry_logs 函数体内
+        let start = src
+            .find("pub async fn retry_logs(")
+            .expect("retry_logs 必须存在");
+        let next_fn = src[start..]
+            .find("// ==================== 事件目录")
+            .expect("retry_logs 之后应有边界注释");
+        let body = &src[start..start + next_fn];
+        assert!(
+            body.contains("with_write_guard("),
+            "抢闸必须在 retry_logs 内"
+        );
+        assert!(
+            body.find("with_write_guard(").unwrap() < body.find("deliver_body(").unwrap(),
+            "必须先抢闸再投递（顺序反了等于没闸）"
+        );
+        assert!(
+            body.contains("webhook_retry_key(log_id)"),
+            "锁键必须按日志主键分片"
+        );
+        // fail-closed：429 分支不可静默吞成跳过（存储不可用必须上抛）
+        assert!(
+            body.contains("Err(e) => return Err(e)"),
+            "存储不可用必须 fail-closed 上抛，不得吞成跳过"
+        );
+    }
+
+    #[test]
+    fn webhook_retry_key_is_sharded_by_log_id() {
+        let k1 = crate::common::write_guard::webhook_retry_key(7);
+        let k2 = crate::common::write_guard::webhook_retry_key(8);
+        assert_ne!(k1, k2, "不同日志必须落不同锁键");
+        assert!(k1.starts_with("lock:") && k1.contains('7'));
     }
 }

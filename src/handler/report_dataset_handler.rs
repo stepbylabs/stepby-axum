@@ -479,11 +479,11 @@ mod list_paging_guard {
     #[test]
     fn mask_lex_blinds_comments_and_literals_but_keeps_real_calls() {
         let src = concat!(
-            "/// 找 `_page( 0 ,` 形态的写死起点\n",           // 行注释：假形态
-            "/* 块注释里也有 _page( 0 , 这个样例 */\n",       // 块注释：假形态
-            "let s = \"_page( 0 , 在字符串里\";\n",           // 字符串：假形态
-            "let raw = r#\"_page( 0 , 原始串\"#;\n",          // 原始串：假形态
-            "let ch = '0';\n",                                 // 字符字面量
+            "/// 找 `_page( 0 ,` 形态的写死起点\n",     // 行注释：假形态
+            "/* 块注释里也有 _page( 0 , 这个样例 */\n", // 块注释：假形态
+            "let s = \"_page( 0 , 在字符串里\";\n",     // 字符串：假形态
+            "let raw = r#\"_page( 0 , 原始串\"#;\n",    // 原始串：假形态
+            "let ch = '0';\n",                          // 字符字面量
             "let (a, b) = svc.get_dataset_page(\n  0,\n  20,\n tid,\n).await?;\n", // 真实写死：必须抓
         );
         let masked = mask_lex(src);

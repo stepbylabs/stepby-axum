@@ -684,8 +684,9 @@ impl JobScheduler {
                         return;
                     };
 
-                    let report_service =
-                        crate::service::sys_report_service::SysReportService::new(db, config);
+                    let report_service = crate::service::sys_report_service::SysReportService::new(
+                        db, config, store,
+                    );
 
                     match report_service.run_due_subscriptions().await {
                         Ok(n) => {

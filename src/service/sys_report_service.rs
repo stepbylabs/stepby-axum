@@ -432,10 +432,21 @@ pub struct SysReportService {
     logininfor_service: SysLogininforService,
     /// G-16：站内信推送改走统一投递内核（模板渲染 + dispatch + 重试链），不再直插 send_log
     msg_service: crate::service::sys_msg_service::SysMsgService,
+    /// b232：订阅推送跨实例互斥闸（手动 `sub_run` 与定时 `run_due_subscriptions` 共用）。
+    /// 共享态走 SharedStore 统一抽象（auto/local/redis 三档），不硬编码 Redis。
+    store: Arc<dyn crate::shared_store::SharedStore>,
 }
 
+/// b232：单条订阅推送闸的租约时长（秒）。覆盖"读 sub → 快照 → 邮件/站内信投递 → 写
+/// last_run_time"整窗；投递随收件人数线性增长，取 120s  Enough 容纳大订阅，崩溃由 TTL 止损。
+const REPORT_SUB_PUSH_LOCK_TTL_SECS: u64 = 120;
+
 impl SysReportService {
-    pub fn new(db: DatabaseConnection, config: Arc<Settings>) -> Self {
+    pub fn new(
+        db: DatabaseConnection,
+        config: Arc<Settings>,
+        store: Arc<dyn crate::shared_store::SharedStore>,
+    ) -> Self {
         Self {
             report_repo: SysReportRepository::new(db.clone()),
             sub_repo: SysReportSubRepository::new(db.clone()),
@@ -443,6 +454,7 @@ impl SysReportService {
             mailer: MailerService::new(config.clone()),
             logininfor_service: SysLogininforService::new(db.clone()),
             msg_service: crate::service::sys_msg_service::SysMsgService::new(db, config),
+            store,
         }
     }
 
@@ -1140,8 +1152,29 @@ impl SysReportService {
         Ok(ran)
     }
 
-    /// 执行单个订阅：生成快照 + 邮件/站内信投递 + 更新 last_run_time
+    /// 执行单个订阅：按 sub_id 抢跨实例互斥闸后调用闸内实现。
+    ///
+    /// b232：手动 `run_sub_now` 与定时 `run_due_subscriptions` 都汇入这里，共用同一条闸。
+    /// 闸覆盖"读 sub → 快照 → 邮件/站内信投递（不可回滚外部副作用）→ 写 last_run_time"整窗，
+    /// 释放置于投递之后（with_write_guard 内建 RAII）；抢不到闸 ⇒ 该订阅正由另一路推送，
+    /// 跳过本次（429，定时侧记 WARN、手动侧前端提示"正在推送"），避免收件人收到两份。
     async fn run_subscription(
+        &self,
+        sub: &SysReportSubModel,
+    ) -> Result<PushSummaryVo, ServiceError> {
+        let key = crate::common::write_guard::report_sub_push_key(sub.sub_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            REPORT_SUB_PUSH_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            self.run_subscription_locked(sub),
+        )
+        .await
+    }
+
+    /// 闸内实现——**只能**经 [`Self::run_subscription`] 调用，直接调用会绕过互斥闸。
+    async fn run_subscription_locked(
         &self,
         sub: &SysReportSubModel,
     ) -> Result<PushSummaryVo, ServiceError> {
@@ -1176,14 +1209,34 @@ impl SysReportService {
         // 下一个 cron 周期到来前不会再重试。
         let mut delivery_attempts = 0u64;
 
-        // 邮件推送：逐封发送（MailerService 未启用时自动降级为 no-op）
+        // 邮件推送：逐封发送。
+        // b232-B1：此前直接调 `send_text`——MailerService 未启用时它走 `send_gate()` 的
+        // Off 分支返回 `Ok(())` no-op，被本处计成 `emails_sent += 1`，于是"全部失败不推进
+        // last_run_time"（b98）的判定被绕过：平台邮件关闭时，本轮一封没发却记成功、推进
+        // 执行时间。与同投递体内站内信"模板缺失→warn 不计成功"口径相反。
+        // 更优方案：复用 `availability()` 三态（与 sys_msg_service 同源判据）——
+        // Off→warn 一次且**不计 attempts**（渠道关闭=没有尝试，符合 b98"没尝试仍算完成"），
+        // Broken→计入 attempt，send_text 会返回 Err 自然计失败，不伪装成成功。
         if sub.push_email == "1" {
-            let emails = split_emails(&sub.receive_email);
-            for email in &emails {
-                delivery_attempts += 1;
-                match self.mailer.send_text(email, &title, &text_body).await {
-                    Ok(()) => emails_sent += 1,
-                    Err(e) => tracing::warn!("报表订阅邮件发送失败 to={}: {}", email, e.message),
+            match self.mailer.availability() {
+                crate::service::mailer_service::MailAvailability::Off => {
+                    tracing::warn!(
+                        "报表订阅邮件推送跳过：平台邮件未启用（sub_id={}）；如需邮件投递请开启 mail.enabled",
+                        sub.sub_id
+                    );
+                }
+                crate::service::mailer_service::MailAvailability::Broken
+                | crate::service::mailer_service::MailAvailability::Ready => {
+                    let emails = split_emails(&sub.receive_email);
+                    for email in &emails {
+                        delivery_attempts += 1;
+                        match self.mailer.send_text(email, &title, &text_body).await {
+                            Ok(()) => emails_sent += 1,
+                            Err(e) => {
+                                tracing::warn!("报表订阅邮件发送失败 to={}: {}", email, e.message)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1494,6 +1547,109 @@ mod tests {
         );
         assert_eq!(SysReportService::parse_ids("").unwrap(), Vec::<i64>::new());
         assert!(SysReportService::parse_ids("1,abc").is_err());
+    }
+
+    // ==================== b232：订阅推送跨实例互斥闸（重复投递回归锁） ====================
+
+    /// 形状锁：手动与定时两入口必须共用同一条闸，且闸在投递之前。
+    /// 判据取**真源码**而非注释声明——"注释说加了闸"不等于"代码先抢闸后投递"。
+    #[test]
+    fn report_push_is_guarded_before_any_delivery() {
+        const FULL: &str = include_str!("../service/sys_report_service.rs");
+        let src = FULL
+            .split("#[cfg(test)]")
+            .next()
+            .expect("测试模块边界必须存在");
+
+        // 闸内实现只允许定义 + 公开入口调用两处（多一处 = 有旁路绕过互斥）
+        assert_eq!(
+            src.matches("run_subscription_locked(").count(),
+            2,
+            "闸内实现只允许定义 + 公开入口一处调用（实测 {}）",
+            src.matches("run_subscription_locked(").count()
+        );
+        assert_eq!(
+            src.matches("with_write_guard(").count(),
+            1,
+            "推送闸只允许抢一次"
+        );
+        assert_eq!(
+            src.matches("report_sub_push_key(").count(),
+            1,
+            "锁键必须由 report_sub_push_key 单点派生"
+        );
+
+        let start = src
+            .find("async fn run_subscription(")
+            .expect("公开入口必须存在");
+        let boundary = src[start..]
+            .find("async fn run_subscription_locked(")
+            .expect("公开入口与闸内实现的边界必须存在")
+            + start;
+        let gate_body = &src[start..boundary];
+        assert!(
+            gate_body.contains("with_write_guard("),
+            "抢锁必须发生在公开入口内（不能只在闸内实现里写）"
+        );
+        assert!(
+            gate_body.contains("report_sub_push_key(sub.sub_id)"),
+            "锁键必须按订阅分片（手动与定时落同一条键）"
+        );
+        assert!(
+            gate_body.find("with_write_guard(").unwrap()
+                < gate_body.find("run_subscription_locked(").unwrap(),
+            "必须先抢闸再调用闸内实现（顺序反了等于没闸）"
+        );
+        // 投递体（邮件/站内信）只在闸内实现里出现，公开入口不得有旁路投递
+        let locked_body = &src[boundary..];
+        assert!(
+            locked_body.contains("mailer.send_text") && locked_body.contains("msg_service.send"),
+            "投递体必须在闸内实现里（实测未找到邮件/站内信投递）"
+        );
+    }
+
+    /// b232-B1：邮件投递分支必须用 availability() 三态，不得把 Off 的 no-op 折叠成成功。
+    /// 判据取真源码；"裸 send_text 无三态守卫"是 b98"全部失败不推进 last_run_time"被绕过的根因。
+    #[test]
+    fn report_email_delivery_distinguishes_off_from_broken() {
+        const FULL: &str = include_str!("../service/sys_report_service.rs");
+        let src = FULL
+            .split("#[cfg(test)]")
+            .next()
+            .expect("测试模块边界必须存在");
+
+        // 三态判据必须出现（与 sys_msg_service 同源）：Off / Broken / Ready 三个 arm 齐全
+        assert!(
+            src.contains("MailAvailability::Off =>"),
+            "邮件分支必须显式处理 Off（未启用不得计成成功）"
+        );
+        assert!(
+            src.contains("MailAvailability::Broken") && src.contains("MailAvailability::Ready"),
+            "Broken/Ready 必须并入实际投递分支（Broken 计失败，不能伪装成跳过）"
+        );
+        // 判据必须出现在 send_text 调用之前（顺序反了 = 先发了才判，等于没判）
+        let gate = src
+            .find("MailAvailability::Off =>")
+            .expect("三态判据必须存在");
+        let send = src
+            .find("self.mailer.send_text")
+            .expect("邮件投递调用必须存在");
+        assert!(
+            gate < send,
+            "三态判据必须在 send_text 之前，否则 Off 已被折叠成成功"
+        );
+    }
+
+    /// 锁键分片自证：不同 sub_id 落不同键，且前缀与业务键空间隔离。
+    #[test]
+    fn report_push_key_is_sharded_by_sub_id() {
+        let k1 = crate::common::write_guard::report_sub_push_key(42);
+        let k2 = crate::common::write_guard::report_sub_push_key(43);
+        assert_ne!(k1, k2, "不同订阅必须落不同锁键，否则互不相关的订阅被串行化");
+        assert!(
+            k1.contains("42") && k1.starts_with("lock:"),
+            "锁键须带锁前缀"
+        );
     }
 
     // ==================== b89 项 1：订阅接收人的租户收敛（跨租户投递回归锁） ====================

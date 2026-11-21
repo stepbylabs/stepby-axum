@@ -68,6 +68,25 @@ pub fn chunk_complete_key(tenant_id: i64, session_id: &str) -> String {
     format!("{LOCK_PREFIX}chunk:complete:{tenant_id}:{session_id}")
 }
 
+/// 报表订阅推送闸：按**订阅**分片（sub_id 是全局主键，手动 `sub_run` 与定时
+/// `run_due_subscriptions` 必须落同一条键，否则两路互不互斥）。
+/// b232：互斥的是"读 sub → 判到期 → 生成快照 → 邮件/站内信投递（不可回滚外部副作用）
+/// → 写 last_run_time"整窗。原实现在 1288 行投递后才裸写 last_run_time，
+/// 定时×手动 / 手动×手动并发会用同一旧快照各自完整投递一次 ⇒ 收件人收到两份报表。
+/// 用独立锁键而非把 last_run_time 当 CAS 版本号，是为了保留"全部投递失败不推进
+/// last_run_time"的既有语义（b98）——版本号 CAS 会把失败轮也记成已执行。
+pub fn report_sub_push_key(sub_id: i64) -> String {
+    format!("{LOCK_PREFIX}report:sub:push:{sub_id}")
+}
+
+/// WebHook 失败日志重试闸：按**日志主键**分片（同一 log 的两次手动重试必须落同一条键）。
+/// b232：`retry_logs` 读失败日志后逐条 `deliver_body`（外部 HTTP，不可回滚），
+/// 原日志状态始终为 '1'、没有 CAS 认领 ⇒ 两次并发重试各发一次 HTTP，
+/// 目标端点收到两份相同签名的重放。锁覆盖"读 → 原样重发 → 写新日志行"整窗。
+pub fn webhook_retry_key(log_id: i64) -> String {
+    format!("{LOCK_PREFIX}webhook:retry:{log_id}")
+}
+
 /// 抢闸 → 执行 → 释放。`on_busy` 在闸已被占用时构造错误（调用方决定 409/429 与文案）。
 ///
 /// `fut` 是惰性的：抢闸失败时它**不会**被执行，所以不要在外面先做有副作用的准备动作。

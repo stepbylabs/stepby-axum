@@ -478,13 +478,13 @@ impl AppState {
                 config.scim.tenant_id,
             ),
             http_debug_service: SysHttpDebugService::default(),
-            report_service: SysReportService::new(db.clone(), config.clone()),
+            report_service: SysReportService::new(db.clone(), config.clone(), store.clone()),
             report_board_service:
                 crate::service::sys_report_board_service::SysReportBoardService::new(
                     db.clone(),
                     store.clone(),
                 ),
-            web_hook_service: SysWebHookService::new(db.clone()),
+            web_hook_service: SysWebHookService::new(db.clone(), store.clone()),
             ai_config_service: Arc::new(crate::ai::config_service::AiConfigService::new(
                 db.clone().into(),
                 config_service_for_ai,
