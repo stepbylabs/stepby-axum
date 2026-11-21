@@ -93,10 +93,12 @@ pub enum HeavyEntry {
     BoardSourceData,
     /// 操作录制回放（b147 扩员）：一次回放连续出网 N 次并可能写对端业务数据
     RecordingReplay,
+    /// 操作日志链校验（b240 扩员）：**全表读 + 逐条 HMAC 重算**，成本随日志量线性增长
+    ChainVerify,
 }
 
 /// 成员数（数组长度与 `ALL` 共用；新增变体必须同时改这里，否则类型检查会失败）。
-const ENTRY_COUNT: usize = 16;
+const ENTRY_COUNT: usize = 17;
 
 /// 闸满后给客户端的退避提示（秒）。取 30 的理由：这一族单次耗时在 10 秒～数分钟，
 /// 30 秒既不会让人立刻重试打在同一次运行上，也不至于长到像"服务坏了"。
@@ -124,6 +126,7 @@ impl HeavyEntry {
         HeavyEntry::BackupDownload,
         HeavyEntry::BoardSourceData,
         HeavyEntry::RecordingReplay,
+        HeavyEntry::ChainVerify,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -144,6 +147,7 @@ impl HeavyEntry {
             HeavyEntry::BackupDownload => "backup:download",
             HeavyEntry::BoardSourceData => "report:board-source",
             HeavyEntry::RecordingReplay => "tool:recording-replay",
+            HeavyEntry::ChainVerify => "operlog:chain-verify",
         }
     }
 
@@ -200,6 +204,12 @@ impl HeavyEntry {
             // 两个管理员同时回放已覆盖正常需求；取更大只会让"多条回放同时打同一个目标
             // 服务"成为新的过载来源，而取 1 会让并行集成测试之间互相 429（假失败）。
             HeavyEntry::RecordingReplay => 2,
+            // 链校验：全表读 + 逐条 HMAC 重算，不写盘但 CPU 与内存都线性于日志量
+            // （`find_chained_ascending` 无分页）。取 4 的判据不是"运维会点四次"，
+            // 而是三条 verify-chain 集成测试（平台专属链路）会并发跑——取 1~2 会让
+            // 门禁绿红由并行度决定（与 `export:excel=8` / `db:bulk-delete=4` 同一条
+            // "不得制造时序性假失败"约束）；正常运维下这是人手动点的一次校验。
+            HeavyEntry::ChainVerify => 4,
         }
     }
 
@@ -221,6 +231,7 @@ impl HeavyEntry {
             HeavyEntry::BackupDownload => 13,
             HeavyEntry::BoardSourceData => 14,
             HeavyEntry::RecordingReplay => 15,
+            HeavyEntry::ChainVerify => 16,
         }
     }
 
@@ -418,7 +429,7 @@ mod tests {
             "成员表必须与枚举一一对应"
         );
         assert_eq!(
-            ENTRY_COUNT, 16,
+            ENTRY_COUNT, 17,
             "成员数变了 ⇒ 槽位/计数表/接线反查都要同步扩"
         );
         for (i, entry) in HeavyEntry::ALL.iter().copied().enumerate() {
@@ -723,6 +734,16 @@ mod tests {
                 "HeavyEntry::RecordingReplay",
                 "src/handler/op_recording_handler.rs",
                 ".start(",
+            ),
+            (
+                // b240：`GET /monitor/operlog/verify-chain` 从链首**全表读 + 逐条重算
+                // HMAC**（`find_chained_ascending` 无分页，链哈希跨租户串联决定了不能
+                // 只验子集）。b89 立闸时这一条漏了——它随日志量线性变重，正是闸要挡的形态。
+                // 取闸必须排在 `verify_chain()` 之前，否则闸满时全表已经读完了。
+                "operlog:chain-verify",
+                "HeavyEntry::ChainVerify",
+                "src/handler/sys_oper_log_handler.rs",
+                "verify_chain()",
             ),
         ];
         // 正向 + 反向：ALL 与登记表必须逐成员对上（缺哪一侧都由这一条点名）。

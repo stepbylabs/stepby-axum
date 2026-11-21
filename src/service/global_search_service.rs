@@ -11,10 +11,14 @@
 //!   （None = 平台操作者不过滤，Some(tid) = 仅本租户），与 dashboard_stats 口径一致；
 //!   sys_menu 为全局菜单无租户列，不做过滤。
 //! - 逻辑删除过滤：实体带 del_flag 列的统一排除 '2'（已删除）。
-//! - 性能安全：每域 cap 硬顶（sea-orm limit），q 中通配符（% _）剥离防 LIKE 注入放大扫描。
+//! - 性能安全：每域 cap 硬顶（sea-orm limit），q 中通配符按 **LIKE 转义 + 显式 ESCAPE**
+//!   处理——既不能放大扫描（`%` 不得变成全表），也不能把用户输入的字面 `_` 吃掉
+//!   （`sys_user` / `zhang_san` 这类词必须能搜到自己，见 [`SanitizedQuery`]）。
 //! - 排序：前缀命中优先（Rust 侧排序），域内次序按各实体主键/创建序稳定输出。
 
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{
+    ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, sea_query::LikeExpr,
+};
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -58,24 +62,65 @@ pub enum SearchDomain {
     Template,
 }
 
-/// 搜索词最短有效字符数——**净化后**判据的单一事实源（b235）。
+/// 搜索词最短有效字符数——**剔除通配符后**判据的单一事实源（b235）。
 ///
 /// 旧实现把长度判据打在原始 q（handler `Q_MIN_CHARS`）而净化在 service，
 /// 输入 `%_`（2 字符）通过判据后净化成空串 ⇒ 每个域执行 `LIKE '%%'` 全表扫描。
 pub const MIN_QUERY_CHARS: usize = 2;
 
-/// 清洗搜索词：剥离 LIKE 通配符（% _）与首尾空白，防止通配符放大全表扫描。
+/// 净化后的搜索词：**LIKE 模式与长度判据一次算清，调用方拿不到"半净化"的串**。
 ///
-/// 返回 `None` = 净化后不足最短长度（不打 DB）。handler 与本函数共用这一入口，
-/// 判据不再分裂在"原始串长度"与"净化结果"两处。
-pub fn sanitized_query(q: &str) -> Option<String> {
-    let clean = sanitize_q(q);
-    (clean.chars().count() >= MIN_QUERY_CHARS).then_some(clean)
+/// ## 为什么不是单纯"剥离 % 和 _"（b240）
+///
+/// b235 的净化把 `%` **和** `_` 一起删掉。`%` 确实必须处理（一个 `%` 打穿全表），
+/// 但 `_` 是**单字符**通配符：删掉它等于把用户搜的词改写成另一个词——
+/// 搜 `sys_user` 变成搜 `sysuser`，**永远搜不到 `sys_user` 自己**（配置键、字典类型、
+/// 用户名 `zhang_san` 全是下划线命名），而会命中 `sysuser`。这不是安全取舍，
+/// 是"搜自己的名字搜不到"的功能缺陷。`%` 同理会把 `50%` 改写成 `50`，命中 `500`。
+///
+/// ## 正确形态
+///
+/// 转义 `\` `%` `_` 三个字符，交由 `fuzzy_like` 生成带 `ESCAPE '\'` 的 LIKE：
+/// 用户输入的字面量按字面量匹配（能搜到自己），不再具有通配能力（不能放大扫描）。
+/// 长度判据仍打在**剔除通配符后的字符数**上——`%_`、`___` 这类纯通配输入不打 DB。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SanitizedQuery {
+    /// 完整 LIKE 模式：两侧 `%` + 已转义的词，配合 `fuzzy_like` 使用
+    pub pattern: String,
+    /// trim 后的原始词，仅用于 Rust 侧前缀排序（不进 SQL，不参与匹配）
+    pub raw: String,
 }
 
-/// 纯净化（委托 [`sanitized_query`] 的单一实现之外，供测试对净化结果直接断言）。
-fn sanitize_q(q: &str) -> String {
-    q.trim().replace(['%', '_'], "").trim().to_string()
+/// 清洗搜索词：[`SanitizedQuery`] 的唯一构造点。
+///
+/// 返回 `None` = 剔除通配符后不足 [`MIN_QUERY_CHARS`]（不打 DB）。
+/// handler 与本模块共用这一入口，判据不再分裂在"原始串长度"与"净化结果"两处。
+pub fn sanitized_query(q: &str) -> Option<SanitizedQuery> {
+    let raw = q.trim();
+    // 长度判据：纯通配符输入（`%_` / `___`）净化后为空 ⇒ 不打 DB。
+    let substantive = raw.chars().filter(|c| *c != '%' && *c != '_').count();
+    if substantive < MIN_QUERY_CHARS {
+        return None;
+    }
+    // 转义顺序：反斜杠必须先转（否则会把后面补的转义符再转一遍）。
+    let escaped = raw
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    Some(SanitizedQuery {
+        pattern: format!("%{escaped}%"),
+        raw: raw.to_string(),
+    })
+}
+
+/// 转义感知的模糊匹配表达式——全模块唯一构造点。
+///
+/// `pattern` 必须来自 [`SanitizedQuery::pattern`]（已转义）。`ESCAPE '\'` 子句不可省：
+/// SQLite 的 LIKE **没有**默认转义符（MySQL 有），只转义不加 ESCAPE 时
+/// `\%` 在 SQLite 下会被当成"字面反斜杠 + 任意串"，比不转义更糟——同一份代码在
+/// 两种方言下行为相反。SeaQuery 的三方言渲染都会输出 `ESCAPE`（`expr/trait.rs` 文档用例）。
+fn fuzzy_like<C: ColumnTrait>(col: C, pattern: &str) -> sea_orm::sea_query::SimpleExpr {
+    col.like(LikeExpr::new(pattern).escape('\\'))
 }
 
 /// 域内排序：前缀命中（大小写不敏感）优先，其余保持原序
@@ -91,7 +136,8 @@ fn sort_prefix_first(items: &mut [GlobalSearchItem], q: &str) {
 /// `q`：原始搜索词（本函数用 [`sanitized_query`] 统一净化 + 长度判定）。
 /// 净化后不足 [`MIN_QUERY_CHARS`] 直接返回空结果——**不打 DB**。
 /// 这道防御性判据与 handler 的同源：即便有人绕过 handler 直接调本函数，也不会
-/// 因空串生成 `LIKE '%%'` 全表扫描。
+/// 因空串生成 `LIKE '%%'` 全表扫描（handler 传入它自己那份 [`SanitizedQuery::raw`]，
+/// 两者都调用同一个纯函数，结果必然一致）。
 pub async fn global_search(
     db: &sea_orm::DatabaseConnection,
     domains: &[SearchDomain],
@@ -104,18 +150,18 @@ pub async fn global_search(
     let mut out: Vec<GlobalSearchItem> = Vec::new();
     for &domain in domains {
         let mut items = match domain {
-            SearchDomain::User => search_user(db, tenant_scope, &q).await?,
-            SearchDomain::Dept => search_dept(db, tenant_scope, &q).await?,
-            SearchDomain::Tenant => search_tenant(db, tenant_scope, &q).await?,
-            SearchDomain::Role => search_role(db, tenant_scope, &q).await?,
-            SearchDomain::Menu => search_menu(db, &q).await?,
-            SearchDomain::Job => search_job(db, tenant_scope, &q).await?,
-            SearchDomain::Config => search_config(db, tenant_scope, &q).await?,
-            SearchDomain::Notice => search_notice(db, tenant_scope, &q).await?,
-            SearchDomain::Task => search_task(db, tenant_scope, &q).await?,
-            SearchDomain::Template => search_template(db, tenant_scope, &q).await?,
+            SearchDomain::User => search_user(db, tenant_scope, &q.pattern).await?,
+            SearchDomain::Dept => search_dept(db, tenant_scope, &q.pattern).await?,
+            SearchDomain::Tenant => search_tenant(db, tenant_scope, &q.pattern).await?,
+            SearchDomain::Role => search_role(db, tenant_scope, &q.pattern).await?,
+            SearchDomain::Menu => search_menu(db, &q.pattern).await?,
+            SearchDomain::Job => search_job(db, tenant_scope, &q.pattern).await?,
+            SearchDomain::Config => search_config(db, tenant_scope, &q.pattern).await?,
+            SearchDomain::Notice => search_notice(db, tenant_scope, &q.pattern).await?,
+            SearchDomain::Task => search_task(db, tenant_scope, &q.pattern).await?,
+            SearchDomain::Template => search_template(db, tenant_scope, &q.pattern).await?,
         };
-        sort_prefix_first(&mut items, &q);
+        sort_prefix_first(&mut items, &q.raw);
         out.extend(items);
     }
     Ok(out)
@@ -125,7 +171,7 @@ pub async fn global_search(
 async fn search_user(
     db: &sea_orm::DatabaseConnection,
     tenant_scope: Option<i64>,
-    q: &str,
+    pattern: &str,
 ) -> Result<Vec<GlobalSearchItem>, sea_orm::DbErr> {
     use sys_user::Column as Col;
     let mut query = sys_user::Entity::find()
@@ -136,8 +182,8 @@ async fn search_user(
         .filter(Col::DelFlag.ne("2"))
         .filter(
             sea_orm::Condition::any()
-                .add(Col::UserName.contains(q))
-                .add(Col::NickName.contains(q)),
+                .add(fuzzy_like(Col::UserName, pattern))
+                .add(fuzzy_like(Col::NickName, pattern)),
         );
     if let Some(tid) = tenant_scope {
         query = query.filter(Col::TenantId.eq(tid));
@@ -166,12 +212,12 @@ async fn search_user(
 async fn search_dept(
     db: &sea_orm::DatabaseConnection,
     tenant_scope: Option<i64>,
-    q: &str,
+    pattern: &str,
 ) -> Result<Vec<GlobalSearchItem>, sea_orm::DbErr> {
     use sys_dept::Column as Col;
     let mut query = sys_dept::Entity::find()
         .filter(Col::DelFlag.ne("2"))
-        .filter(Col::DeptName.contains(q));
+        .filter(fuzzy_like(Col::DeptName, pattern));
     if let Some(tid) = tenant_scope {
         query = query.filter(Col::TenantId.eq(tid));
     }
@@ -196,12 +242,12 @@ async fn search_dept(
 async fn search_tenant(
     db: &sea_orm::DatabaseConnection,
     tenant_scope: Option<i64>,
-    q: &str,
+    pattern: &str,
 ) -> Result<Vec<GlobalSearchItem>, sea_orm::DbErr> {
     use sys_tenant::Column as Col;
     let mut query = sys_tenant::Entity::find()
         .filter(Col::DelFlag.ne("2"))
-        .filter(Col::TenantName.contains(q));
+        .filter(fuzzy_like(Col::TenantName, pattern));
     if let Some(tid) = tenant_scope {
         query = query.filter(Col::TenantId.eq(tid));
     }
@@ -226,12 +272,12 @@ async fn search_tenant(
 async fn search_role(
     db: &sea_orm::DatabaseConnection,
     tenant_scope: Option<i64>,
-    q: &str,
+    pattern: &str,
 ) -> Result<Vec<GlobalSearchItem>, sea_orm::DbErr> {
     use sys_role::Column as Col;
     let mut query = sys_role::Entity::find()
         .filter(Col::DelFlag.ne("2"))
-        .filter(Col::RoleName.contains(q));
+        .filter(fuzzy_like(Col::RoleName, pattern));
     if let Some(tid) = tenant_scope {
         query = query.filter(Col::TenantId.eq(tid));
     }
@@ -257,12 +303,12 @@ async fn search_role(
 /// sys_menu 为全局菜单表，无 tenant_id 列，不做租户过滤。
 async fn search_menu(
     db: &sea_orm::DatabaseConnection,
-    q: &str,
+    pattern: &str,
 ) -> Result<Vec<GlobalSearchItem>, sea_orm::DbErr> {
     use sys_menu::Column as Col;
     let rows = sys_menu::Entity::find()
         .filter(Col::DelFlag.ne("2"))
-        .filter(Col::MenuName.contains(q))
+        .filter(fuzzy_like(Col::MenuName, pattern))
         .order_by_asc(Col::MenuId)
         .limit(PER_DOMAIN_CAP)
         .all(db)
@@ -283,12 +329,12 @@ async fn search_menu(
 async fn search_job(
     db: &sea_orm::DatabaseConnection,
     tenant_scope: Option<i64>,
-    q: &str,
+    pattern: &str,
 ) -> Result<Vec<GlobalSearchItem>, sea_orm::DbErr> {
     use sys_job::Column as Col;
     let mut query = sys_job::Entity::find()
         .filter(Col::DelFlag.ne("2"))
-        .filter(Col::JobName.contains(q));
+        .filter(fuzzy_like(Col::JobName, pattern));
     if let Some(tid) = tenant_scope {
         query = query.filter(Col::TenantId.eq(tid));
     }
@@ -315,13 +361,13 @@ async fn search_job(
 async fn search_config(
     db: &sea_orm::DatabaseConnection,
     tenant_scope: Option<i64>,
-    q: &str,
+    pattern: &str,
 ) -> Result<Vec<GlobalSearchItem>, sea_orm::DbErr> {
     use sys_config::Column as Col;
     let mut query = sys_config::Entity::find().filter(
         sea_orm::Condition::any()
-            .add(Col::ConfigKey.contains(q))
-            .add(Col::ConfigName.contains(q)),
+            .add(fuzzy_like(Col::ConfigKey, pattern))
+            .add(fuzzy_like(Col::ConfigName, pattern)),
     );
     if let Some(tid) = tenant_scope {
         query = query.filter(Col::TenantId.eq(tid));
@@ -349,10 +395,10 @@ async fn search_config(
 async fn search_notice(
     db: &sea_orm::DatabaseConnection,
     tenant_scope: Option<i64>,
-    q: &str,
+    pattern: &str,
 ) -> Result<Vec<GlobalSearchItem>, sea_orm::DbErr> {
     use sys_notice::Column as Col;
-    let mut query = sys_notice::Entity::find().filter(Col::NoticeTitle.contains(q));
+    let mut query = sys_notice::Entity::find().filter(fuzzy_like(Col::NoticeTitle, pattern));
     if let Some(tid) = tenant_scope {
         query = query.filter(Col::TenantId.eq(tid));
     }
@@ -379,10 +425,10 @@ async fn search_notice(
 async fn search_task(
     db: &sea_orm::DatabaseConnection,
     tenant_scope: Option<i64>,
-    q: &str,
+    pattern: &str,
 ) -> Result<Vec<GlobalSearchItem>, sea_orm::DbErr> {
     use sys_task::Column as Col;
-    let mut query = sys_task::Entity::find().filter(Col::TaskName.contains(q));
+    let mut query = sys_task::Entity::find().filter(fuzzy_like(Col::TaskName, pattern));
     if let Some(tid) = tenant_scope {
         query = query.filter(Col::TenantId.eq(tid));
     }
@@ -407,12 +453,12 @@ async fn search_task(
 async fn search_template(
     db: &sea_orm::DatabaseConnection,
     tenant_scope: Option<i64>,
-    q: &str,
+    pattern: &str,
 ) -> Result<Vec<GlobalSearchItem>, sea_orm::DbErr> {
     use sys_msg_template::Column as Col;
     let mut query = sys_msg_template::Entity::find()
         .filter(Col::DelFlag.ne("2"))
-        .filter(Col::TemplateName.contains(q));
+        .filter(fuzzy_like(Col::TemplateName, pattern));
     if let Some(tid) = tenant_scope {
         query = query.filter(Col::TenantId.eq(tid));
     }
@@ -447,22 +493,127 @@ mod tests {
         }
     }
 
-    /// b235：净化后长度判据是单一事实源——`%_`（原始 2 字符）净化成空串必须判 None，
-    /// 否则会打 `LIKE '%%'` 全表扫描。handler 与 service 共用这一函数。
+    /// b235：长度判据打在**剔除通配符后的实质字符数**上——纯通配符输入不打 DB。
+    /// b240：放行时返回的结构同时含 LIKE 模式与原始词，调用方拿不到"半净化"的串。
     #[test]
     fn sanitized_query_rejects_wildcard_only_input_after_cleaning() {
-        assert_eq!(sanitized_query("%_"), None, "纯通配符净化后为空 ⇒ 不打 DB");
-        assert_eq!(sanitized_query("%%"), None);
-        assert_eq!(sanitized_query("__"), None);
-        assert_eq!(sanitized_query("  %  "), None, "首尾空白 + 单通配符 ⇒ 空");
+        assert!(
+            sanitized_query("%_").is_none(),
+            "纯通配符净化后为空 ⇒ 不打 DB"
+        );
+        assert!(sanitized_query("%%").is_none());
+        assert!(sanitized_query("__").is_none());
+        assert!(
+            sanitized_query("  %  ").is_none(),
+            "首尾空白 + 单通配符 ⇒ 空"
+        );
         assert_eq!(
             sanitized_query("ab"),
-            Some("ab".to_string()),
+            Some(SanitizedQuery {
+                pattern: "%ab%".to_string(),
+                raw: "ab".to_string()
+            }),
             "正常 2 字符必须放行（对照组，防止判据永远拒绝）"
         );
-        assert_eq!(sanitized_query(" a b "), Some("a b".to_string()));
-        // 净化后不足 2 字符的也要拒（`a%` → `a`）。
-        assert_eq!(sanitized_query("a%"), None, "净化后只剩 1 字符 ⇒ 不打 DB");
+        assert_eq!(
+            sanitized_query(" a b "),
+            Some(SanitizedQuery {
+                pattern: "%a b%".to_string(),
+                raw: "a b".to_string()
+            })
+        );
+        // 剔除通配符后不足 2 字符的也要拒（`a%` → 实质 1 字符）。
+        assert!(
+            sanitized_query("a%").is_none(),
+            "净化后只剩 1 字符 ⇒ 不打 DB"
+        );
+        assert!(
+            sanitized_query("_a_").is_none(),
+            "实质 1 字符（两边是通配符）"
+        );
+    }
+
+    /// b240 立的案：`_` 是**单字符**通配符，剥离它等于把用户搜的词改写掉。
+    /// `sys_user` / `zhang_san` 这类下划线命名必须按字面量转义，否则
+    /// `sanitize_q` 把它变成 `sysuser` ⇒ **搜自己的名字搜不到**；
+    /// `%` 同理会把 `50%` 改写成 `50` ⇒ 命中 `500`。
+    #[test]
+    fn sanitized_query_escapes_literal_wildcards_instead_of_stripping() {
+        assert_eq!(
+            sanitized_query("sys_user"),
+            Some(SanitizedQuery {
+                pattern: "%sys\\_user%".to_string(),
+                raw: "sys_user".to_string()
+            }),
+            "字面下划线必须转义保留（否则搜不到 sys_user 自己）"
+        );
+        assert_eq!(
+            sanitized_query("50%"),
+            Some(SanitizedQuery {
+                pattern: "%50\\%%".to_string(),
+                raw: "50%".to_string()
+            }),
+            "字面百分号必须转义保留（否则 50% 变成 50 命中 500）"
+        );
+        // 反斜杠必须最先转义：输入 `a\b` 只有一个字面反斜杠，转义后是 `a\\b`。
+        assert_eq!(
+            sanitized_query("a\\b").map(|q| q.pattern),
+            Some("%a\\\\b%".to_string()),
+            "反斜杠先转义，不能被后面的补转义二次污染"
+        );
+        // 首尾空白归一，内部空白保留。
+        assert_eq!(
+            sanitized_query("  zhang  san ").map(|q| q.raw),
+            Some("zhang  san".to_string())
+        );
+    }
+
+    /// b240 运行态证伪：内存 SQLite 上真跑一次 LIKE。
+    ///
+    /// 旧实现（剥离下划线）在第一条断言上必红：`zhang_san` → `zhangsan`
+    /// ⇒ `LIKE '%zhangsan%'` 不命中 `zhang_san` 行。第二条断言同时钉住
+    /// "不会反过来命中 `zhangxsan`"（`_` 未转义时会命中，那是另一个方向的错）。
+    #[tokio::test]
+    async fn global_search_matches_literal_underscore_in_sqlite() {
+        use sea_orm::ConnectionTrait;
+        let db = sea_orm::Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连");
+        // 最小列集：search_user 只投影 (user_id, user_name, nick_name)，
+        // 过滤 del_flag，tenant_scope=None 时不碰 tenant_id。
+        db.execute_unprepared(
+            "CREATE TABLE sys_user (\
+               user_id INTEGER PRIMARY KEY, user_name TEXT NOT NULL, \
+               nick_name TEXT NOT NULL, del_flag TEXT NOT NULL DEFAULT '0', \
+               tenant_id INTEGER NOT NULL DEFAULT 0)",
+        )
+        .await
+        .expect("建表");
+        db.execute_unprepared(
+            "INSERT INTO sys_user (user_id, user_name, nick_name) VALUES \
+             (1, 'zhang_san', '张三'), (2, 'zhangxsan', '张三X')",
+        )
+        .await
+        .expect("插种子");
+
+        let hit = global_search(&db, &[SearchDomain::User], None, "zhang_san")
+            .await
+            .expect("搜索不得报错");
+        assert_eq!(
+            hit.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(),
+            vec!["zhang_san"],
+            "字面下划线词必须命中自己，且不得把 `_` 当通配符命中 zhangxsan"
+        );
+
+        // 对照组：不含下划线的前缀仍按普通子串命中（防止转义把正常搜索改坏）。
+        let hit = global_search(&db, &[SearchDomain::User], None, "zhangx")
+            .await
+            .expect("搜索不得报错");
+        assert_eq!(
+            hit.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(),
+            vec!["zhangxsan"],
+            "普通子串匹配不受转义影响"
+        );
     }
 
     /// global_search 自身的防御性空串判据：绕过 handler 直接调用也不打 DB。
@@ -475,20 +626,6 @@ mod tests {
             .await
             .expect("空串净化不得报错");
         assert!(out.is_empty(), "绕过 handler 也不能用 LIKE '%%' 打全表");
-    }
-
-    /// LIKE 通配符剥离（防"一个 `%` 打穿全表扫描"）+ 首尾空白归一。
-    #[test]
-    fn sanitize_q_strips_like_wildcards_and_whitespace() {
-        assert_eq!(sanitize_q("  zhang san "), "zhang san");
-        assert_eq!(sanitize_q("%"), "");
-        assert_eq!(sanitize_q("%%%"), "");
-        assert_eq!(sanitize_q("_"), "");
-        // 通配符在中间也被剥离（否则 `a%b` 会命中 aXb 这类非预期行）
-        assert_eq!(sanitize_q("a%b_c"), "abc");
-        // 内部空白保留（搜索词本身可以含空格）
-        assert_eq!(sanitize_q("zhang  san"), "zhang  san");
-        assert_eq!(sanitize_q(""), "");
     }
 
     /// 前缀命中优先，且大小写不敏感；非前缀项保持原有相对次序。

@@ -105,7 +105,7 @@ pub async fn global_search(
 
     // 4. 执行检索（每域 cap 5、前缀优先排序），总条数截断到 limit（硬顶性能安全）
     let mut items =
-        global_search_service::global_search(&state.db, &domains, tenant_scope, &q).await?;
+        global_search_service::global_search(&state.db, &domains, tenant_scope, &q.raw).await?;
     items.truncate(limit as usize);
 
     Ok(AjaxResult::success(items))

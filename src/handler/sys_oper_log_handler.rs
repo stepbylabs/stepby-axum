@@ -784,6 +784,11 @@ pub async fn verify_chain(
             "error.oper_log.verify_platform_only"
         ))));
     }
+    // b240：全表读 + 逐条 HMAC 重算，成本线性于日志量——b89 立资源闸时漏了这一条。
+    // 按 A.2「人类可重来的动作 ⇒ 取拒绝」：闸满立即 429，不排队。
+    let _gate = crate::common::resource_gate::try_enter(
+        crate::common::resource_gate::HeavyEntry::ChainVerify,
+    )?;
     let vo = state.oper_log_service.verify_chain().await?;
     Ok(AjaxResult::success(vo))
 }
