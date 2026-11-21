@@ -4,7 +4,7 @@
 //! - POST /report/dataset/preview                    试跑（LIMIT 100 + Semaphore）
 //! - GET/POST/PUT/DELETE /report/dashboard（+/{id}）
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use crate::common::ValidatedJson;
 use crate::common::{AjaxResult, AppError, TableDataInfo};
 use crate::middleware::Operator;
 use crate::service::report_dataset_service::{
-    DashboardUpsertDto, DatasetPreviewDto, DatasetUpsertDto,
+    DashboardQueryDto, DashboardUpsertDto, DatasetPreviewDto, DatasetQueryDto, DatasetUpsertDto,
 };
 use crate::state::AppState;
 use crate::utils::parse_id_list;
@@ -21,6 +21,7 @@ use crate::utils::parse_id_list;
 #[utoipa::path(
     get,
     path = "/report/dataset/list",
+    params(DatasetQueryDto),
     responses(
         (status = 200, description = "查询成功", body = TableDataInfo<crate::service::report_dataset_service::DatasetVo>),
     ),
@@ -29,10 +30,11 @@ use crate::utils::parse_id_list;
 pub async fn dataset_list(
     State(state): State<Arc<AppState>>,
     operator: Operator,
+    Query(query): Query<DatasetQueryDto>,
 ) -> Result<TableDataInfo<crate::service::report_dataset_service::DatasetVo>, AppError> {
     let (rows, total) = state
         .report_dataset_service
-        .get_dataset_page(0, 200, operator.tenant_id())
+        .get_dataset_page(query, operator.tenant_id())
         .await?;
     Ok(TableDataInfo::new(total, rows))
 }
@@ -150,16 +152,18 @@ pub async fn dataset_preview(
 #[utoipa::path(
     get,
     path = "/report/dashboard/list",
+    params(DashboardQueryDto),
     responses((status = 200, description = "查询成功")),
     tag = "report"
 )]
 pub async fn dashboard_list(
     State(state): State<Arc<AppState>>,
     operator: Operator,
+    Query(query): Query<DashboardQueryDto>,
 ) -> Result<TableDataInfo<crate::service::report_dataset_service::DashboardVo>, AppError> {
     let (rows, total) = state
         .report_dataset_service
-        .get_dashboard_page(0, 200, operator.tenant_id())
+        .get_dashboard_page(query, operator.tenant_id())
         .await?;
     Ok(TableDataInfo::new(total, rows))
 }

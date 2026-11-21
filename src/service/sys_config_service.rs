@@ -1274,8 +1274,8 @@ mod tests {
         use super::ConfigQueryDto;
         use crate::common::page::{default_page_num, default_page_size};
         use crate::repository::test_support::migrated_db;
-        use sea_orm::ConnectionTrait;
         use crate::shared_store::{LocalStore, SharedStore};
+        use sea_orm::ConnectionTrait;
         use std::sync::Arc;
 
         let db = migrated_db().await.expect("迁移后的临时库");
@@ -1317,7 +1317,8 @@ mod tests {
             .expect("纯日期 end 查询不应报错");
         let keys: Vec<&str> = rows.iter().map(|r| r.config_key.as_str()).collect();
         assert_eq!(
-            keys, vec!["b229-end-onday"],
+            keys,
+            vec!["b229-end-onday"],
             "纯日期 end=2026-10-04 必须含当天 10:00 的行；若 end 被截成当日零点则此处为空（D1 缺陷）"
         );
     }

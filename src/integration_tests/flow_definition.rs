@@ -14,7 +14,9 @@
 
 use super::TestContext;
 use crate::service::flow_definition_service::{FlowDefUpsertDto, FlowDefinitionService};
-use crate::service::report_dataset_service::{DatasetUpsertDto, ReportDatasetService};
+use crate::service::report_dataset_service::{
+    DatasetQueryDto, DatasetUpsertDto, ReportDatasetService,
+};
 use axum::body::Body;
 use axum::extract::connect_info::ConnectInfo;
 use axum::http::{Method, Request, StatusCode};
@@ -381,13 +383,13 @@ async fn test_report_designer_tenant_gating() {
 
     // 租户读面：off 档同样 403（b89 项 6 补的守卫）
     let err = svc
-        .get_dataset_page(0, 10, 9052)
+        .get_dataset_page(DatasetQueryDto::default(), 9052)
         .await
         .expect_err("report.designer off 档租户读面必须被拒");
     assert_eq!(err.code, 403, "report.designer off 档租户读面必须 403");
     // 对照组：平台（tid=0）读面放行
     let (_rows, _total) = svc
-        .get_dataset_page(0, 10, 0)
+        .get_dataset_page(DatasetQueryDto::default(), 0)
         .await
         .expect("平台读面必须放行");
 

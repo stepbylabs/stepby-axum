@@ -819,10 +819,7 @@ mod tests {
             parse_query_date("2026-10-05").unwrap() - chrono::Duration::nanoseconds(1)
         );
         // 完整时刻 end 该秒末，与纯日期 end 等价（都是当天末）
-        assert_eq!(
-            parse_query_end("2026-10-04 23:59:59").unwrap(),
-            query_end
-        );
+        assert_eq!(parse_query_end("2026-10-04 23:59:59").unwrap(), query_end);
         assert_eq!(parse_query_end("2026-13-40").unwrap_err().code, 400);
     }
 
@@ -834,7 +831,11 @@ mod tests {
     fn query_end_branch_never_uses_parse_query_date() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/service");
         let files = collect_rs(&root);
-        assert!(files.len() >= 50, "采集面塌了（service/*.rs 不足 50 个）：{:?}", files.len());
+        assert!(
+            files.len() >= 50,
+            "采集面塌了（service/*.rs 不足 50 个）：{:?}",
+            files.len()
+        );
         let mut hits = Vec::new();
         for f in &files {
             let text = std::fs::read_to_string(f).expect("service 源码必须可读");

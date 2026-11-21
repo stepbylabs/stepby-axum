@@ -2601,7 +2601,9 @@ mod tests {
 
         // ③ 租户隔离 + 过滤口径：租户 7 导出不含 foreign-；hook_name 过滤仍生效
         assert!(
-            exported.iter().all(|r| !r.hook_name.starts_with("foreign-")),
+            exported
+                .iter()
+                .all(|r| !r.hook_name.starts_with("foreign-")),
             "导出必须保留租户隔离，不得混入租户 8 的行"
         );
         let filtered = svc

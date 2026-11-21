@@ -17,9 +17,10 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 
 use crate::common::error::ServiceError;
+use crate::common::page::{default_page_num, default_page_size, page_args, page_args_capped};
 use crate::entity::prelude::{ReportDashboardModel, ReportDatasetModel};
 use crate::entity::report_dashboard::Column as ReportDashboardColumn;
 use crate::entity::report_dashboard::{
@@ -183,6 +184,66 @@ impl DashboardVo {
     }
 }
 
+// ==================== 列表查询 DTO（分页/过滤的单一事实源） ====================
+
+/// `GET /report/dataset/list` 的查询参数。
+///
+/// b230：handler 此前把 `(0, 200)` 写死，前端的 `pageNum/pageSize/datasetName` 全部被吞掉——
+/// 管理页搜索无效、翻页恒同一份数据；设计器的 `fetchAllPages` 拿到 `total` 后逐页请求，
+/// 每页都收到同一批行，直到 1000 行上限才停，画布下拉出现重复数据集。
+#[derive(Debug, Clone, Deserialize, IntoParams, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DatasetQueryDto {
+    #[serde(default = "default_page_num")]
+    pub page_num: u64,
+    #[serde(default = "default_page_size")]
+    pub page_size: u64,
+    /// 数据集名称模糊匹配（空串按未过滤处理）
+    pub dataset_name: Option<String>,
+    /// 数据集编码模糊匹配
+    pub dataset_code: Option<String>,
+    /// 状态精确匹配（'0' 启用 / '1' 停用）
+    pub status: Option<String>,
+}
+
+impl Default for DatasetQueryDto {
+    fn default() -> Self {
+        Self {
+            page_num: default_page_num(),
+            page_size: default_page_size(),
+            dataset_name: None,
+            dataset_code: None,
+            status: None,
+        }
+    }
+}
+
+/// 大屏列表默认页大小：保持旧端点"一次给全"的行为（设计器/预览页不传参数）。
+const DASHBOARD_DEFAULT_PAGE_SIZE: u64 = 200;
+fn default_dashboard_page_size() -> u64 {
+    DASHBOARD_DEFAULT_PAGE_SIZE
+}
+
+#[derive(Debug, Clone, Deserialize, IntoParams, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardQueryDto {
+    #[serde(default = "default_page_num")]
+    pub page_num: u64,
+    #[serde(default = "default_dashboard_page_size")]
+    pub page_size: u64,
+    pub dashboard_name: Option<String>,
+}
+
+impl Default for DashboardQueryDto {
+    fn default() -> Self {
+        Self {
+            page_num: default_page_num(),
+            page_size: default_dashboard_page_size(),
+            dashboard_name: None,
+        }
+    }
+}
+
 // ==================== Service ====================
 
 #[derive(Clone)]
@@ -259,14 +320,39 @@ impl ReportDatasetService {
 
     pub async fn get_dataset_page(
         &self,
-        offset: u64,
-        limit: u64,
+        query: DatasetQueryDto,
         operator_tid: i64,
     ) -> Result<(Vec<DatasetVo>, u64), ServiceError> {
         self.ensure_designer_read(operator_tid).await?;
+        // 单一事实源：limit 先钳 100，offset 按同一 limit 推导，杜绝错位跳行 / i64 回绕。
+        let (offset, limit) = page_args(query.page_num, query.page_size);
         let mut select = ReportDatasetEntity::find().filter(ReportDatasetColumn::DelFlag.eq("0"));
         if let Some(t) = crate::common::tenant::tenant_scope(operator_tid) {
             select = select.filter(ReportDatasetColumn::TenantId.eq(t));
+        }
+        if let Some(name) = query
+            .dataset_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            select = select.filter(ReportDatasetColumn::DatasetName.contains(name));
+        }
+        if let Some(code) = query
+            .dataset_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            select = select.filter(ReportDatasetColumn::DatasetCode.contains(code));
+        }
+        if let Some(status) = query
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            select = select.filter(ReportDatasetColumn::Status.eq(status));
         }
         let total = select.clone().count(&self.db).await?;
         let rows = select
@@ -641,15 +727,25 @@ impl ReportDatasetService {
 
     pub async fn get_dashboard_page(
         &self,
-        offset: u64,
-        limit: u64,
+        query: DashboardQueryDto,
         operator_tid: i64,
     ) -> Result<(Vec<DashboardVo>, u64), ServiceError> {
         self.ensure_designer_read(operator_tid).await?;
+        // 与数据集列表同一条分页判据；默认页大小 200 保持旧端点"一次给全"的契约。
+        let (offset, limit) =
+            page_args_capped(query.page_num, query.page_size, DASHBOARD_DEFAULT_PAGE_SIZE);
         let mut select =
             ReportDashboardEntity::find().filter(ReportDashboardColumn::DelFlag.eq("0"));
         if let Some(t) = crate::common::tenant::tenant_scope(operator_tid) {
             select = select.filter(ReportDashboardColumn::TenantId.eq(t));
+        }
+        if let Some(name) = query
+            .dashboard_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            select = select.filter(ReportDashboardColumn::DashboardName.contains(name));
         }
         let total = select.clone().count(&self.db).await?;
         let rows = select
@@ -1873,5 +1969,138 @@ mod tests {
             text.contains("另有 1 个数据集"),
             "多数据集要交代总量: {text}"
         );
+    }
+
+    /// b230 单测（不依赖 Redis/全量迁移）：列表方法必须真正消费 DTO 的页码与过滤条件。
+    /// 平台操作者 tid=0 不过能力位守卫，故可在内存 SQLite 最小表上证伪。
+    #[tokio::test]
+    async fn list_query_dto_drives_paging_and_filter() {
+        use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库连接");
+        db.execute_unprepared(
+            "CREATE TABLE report_dataset (
+                dataset_id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL,
+                dataset_code TEXT NOT NULL, dataset_name TEXT NOT NULL,
+                sql_template TEXT NOT NULL, params_schema TEXT, columns_meta TEXT,
+                status TEXT NOT NULL, remark TEXT, create_by TEXT, create_time TEXT,
+                update_by TEXT, update_time TEXT, del_flag TEXT)",
+        )
+        .await
+        .expect("建表");
+        for (id, code, name) in [
+            (1, "ds_a", "it-alpha-one"),
+            (2, "ds_b", "it-alpha-two"),
+            (3, "ds_c", "it-beta"),
+        ] {
+            db.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "INSERT INTO report_dataset VALUES (?, ?, ?, ?, 'SELECT 1', NULL, NULL, '0', NULL, NULL, NULL, NULL, NULL, '0')",
+                [id.into(), 0i64.into(), code.into(), name.into()],
+            ))
+            .await
+            .expect("插入数据集");
+        }
+        let svc = ReportDatasetService::new(db);
+
+        let (rows, total) = svc
+            .get_dataset_page(
+                DatasetQueryDto {
+                    page_num: 1,
+                    page_size: 1,
+                    dataset_name: Some("it-alpha".to_string()),
+                    ..DatasetQueryDto::default()
+                },
+                0,
+            )
+            .await
+            .expect("第一页");
+        assert_eq!(total, 2, "过滤后 total 必须收敛");
+        assert_eq!(rows.len(), 1, "pageSize=1 必须只回一行");
+        assert!(rows[0].dataset_name.starts_with("it-alpha"));
+
+        let (page2, _) = svc
+            .get_dataset_page(
+                DatasetQueryDto {
+                    page_num: 2,
+                    page_size: 1,
+                    dataset_name: Some("it-alpha".to_string()),
+                    ..DatasetQueryDto::default()
+                },
+                0,
+            )
+            .await
+            .expect("第二页");
+        assert_eq!(page2.len(), 1);
+        assert_ne!(page2[0].dataset_id, rows[0].dataset_id, "两页不得重复");
+
+        let (all, total_all) = svc
+            .get_dataset_page(DatasetQueryDto::default(), 0)
+            .await
+            .expect("默认列表");
+        assert_eq!(total_all, 3, "无过滤时 total 是未软删全集");
+        assert_eq!(all.len(), 3, "默认 pageSize=10 应覆盖三行");
+
+        let (far, _) = svc
+            .get_dataset_page(
+                DatasetQueryDto {
+                    page_num: u64::MAX,
+                    ..DatasetQueryDto::default()
+                },
+                0,
+            )
+            .await
+            .expect("超大页码必须为空集而不是 500");
+        assert!(far.is_empty(), "不存在页必须空集");
+    }
+
+    #[tokio::test]
+    async fn dashboard_list_query_dto_keeps_default_page_size() {
+        use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库连接");
+        db.execute_unprepared(
+            "CREATE TABLE report_dashboard (
+                dashboard_id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL,
+                dashboard_code TEXT NOT NULL, dashboard_name TEXT NOT NULL,
+                layout_json TEXT NOT NULL, schema_version INTEGER NOT NULL,
+                status TEXT NOT NULL, remark TEXT, create_by TEXT, create_time TEXT,
+                update_by TEXT, update_time TEXT, del_flag TEXT)",
+        )
+        .await
+        .expect("建表");
+        for (id, name) in [(1, "sales-board"), (2, "ops-board")] {
+            db.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "INSERT INTO report_dashboard VALUES (?, 0, ?, ?, '{}', 2, '0', NULL, NULL, NULL, NULL, NULL, '0')",
+                [id.into(), format!("code_{id}").into(), name.into()],
+            ))
+            .await
+            .expect("插入大屏");
+        }
+        let svc = ReportDatasetService::new(db);
+        let (rows, total) = svc
+            .get_dashboard_page(DashboardQueryDto::default(), 0)
+            .await
+            .expect("默认列表必须保持旧端点一次给全的契约");
+        assert_eq!(total, 2);
+        assert_eq!(rows.len(), 2, "默认 pageSize=200 不得把旧调用方截成 10 行");
+
+        let (filtered, filtered_total) = svc
+            .get_dashboard_page(
+                DashboardQueryDto {
+                    dashboard_name: Some("ops".to_string()),
+                    ..DashboardQueryDto::default()
+                },
+                0,
+            )
+            .await
+            .expect("名称过滤");
+        assert_eq!(filtered_total, 1);
+        assert_eq!(filtered[0].dashboard_name, "ops-board");
     }
 }

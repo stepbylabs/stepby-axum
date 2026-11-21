@@ -547,8 +547,8 @@ mod tests {
             "let off = crate::common::page::offset_of(page_num, limit);",
             "let (off, lim) = page_args(params.page_num, params.page_size);",
             "let (offset, size) = page_args_capped(page, size, 100);",
-            "        .saturating_sub(1)",  // offset_of 内部的跨行写法（变量名不在同一行）
-            "index.saturating_sub(1)",  // 非分页变量
+            "        .saturating_sub(1)", // offset_of 内部的跨行写法（变量名不在同一行）
+            "index.saturating_sub(1)",    // 非分页变量
             "let start = today - Duration::days(days - 1);",
             ".gt(min_count - 1)",
             "let w = (cols - 1) * gap;",
