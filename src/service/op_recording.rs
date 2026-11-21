@@ -45,16 +45,12 @@ use crate::entity::sys_op_recording::{
 };
 use crate::entity::sys_op_recording_step::Model as StepModel;
 use crate::repository::op_recording::{OpRecordingRepository, StepSeed};
+// 上限判据的单一事实源在 repository 层（写入侧事务内条件更新用同一常量）。
+// service 层 re-export 仅供文案/预检引用，避免两处各持一份 200 而漂移。
+pub use crate::repository::op_recording::MAX_STEPS_PER_RECORDING;
 use crate::service::sys_task_service::SysTaskService;
 
 // ==================== 硬上限 ====================
-
-/// 单个录制最多保留的步骤数。
-///
-/// 取 200 的判据：一次人工业务流程（新建→配置→提交→审批→验收）通常 10~30 步；
-/// 200 步足够覆盖"把一整套初始化脚本录进来"，同时保证一次回放在 30s×200 的最坏
-/// 情况下仍是分钟级（回放本身还有重活闸与逐步超时）。
-pub const MAX_STEPS_PER_RECORDING: i32 = 200;
 
 /// 单步请求体采集上限（64 KiB）。
 ///
@@ -1139,10 +1135,22 @@ impl OpRecordingService {
             expect_status: dto.expect_status,
             note: dto.note.as_deref(),
         })?;
+        // repo 事务内的条件更新是上限/归档的权威判据（覆盖并发旧快照）。
+        // 这里把它的标记错误翻成 400；前置 `step_count >= MAX` 仅是 UX 快速失败。
         let (model, _seq) = self
             .repo
             .append_step(recording_id, tenant_id, seed, now)
-            .await?;
+            .await
+            .map_err(|e| {
+                if crate::repository::op_recording::is_step_limit_error(&e) {
+                    ServiceError::bad_request(&format!(
+                        "{} ({MAX_STEPS_PER_RECORDING})",
+                        pick("该录制步骤数已达上限", "Recording reached the step limit")
+                    ))
+                } else {
+                    e.into()
+                }
+            })?;
         Ok(model)
     }
 
@@ -1329,7 +1337,16 @@ impl OpRecordingService {
                 },
                 now,
             )
-            .await?;
+            .await
+            .map_err(|e| {
+                // 采集路径的"已满/归档"是达到上限的确定性结果，不是数据库故障——
+                // 翻成 400 让中间件记 error 归因清晰，不误报 500。
+                if crate::repository::op_recording::is_step_limit_error(&e) {
+                    ServiceError::bad_request("recording step limit reached")
+                } else {
+                    e.into()
+                }
+            })?;
         Ok(model)
     }
 

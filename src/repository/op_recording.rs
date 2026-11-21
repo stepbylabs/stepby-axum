@@ -32,6 +32,29 @@ use crate::entity::sys_op_recording_step::{
 };
 use crate::repository::base::BaseRepository;
 
+/// 单个录制最多保留的步骤数——**写入侧的单一事实源**。
+///
+/// 取 200 的判据：一次人工业务流程（新建→配置→提交→审批→验收）通常 10~30 步；
+/// 200 步足够覆盖"把一整套初始化脚本录进来"，同时保证一次回放在 30s×200 的最坏
+/// 情况下仍是分钟级（回放本身还有重活闸与逐步超时）。
+///
+/// 上限不由 service/middleware 各自持有一份：
+/// 上限的**权威判定**只在 [`OpRecordingRepository::append_step_once`] 的事务内做
+/// （`step_count < MAX` 的条件更新 + rows_affected），两条入口（手动追加 / HTTP 采集）
+/// 都经此闸，因此并发下不可能各自读到旧快照、双双通过而突破硬顶。
+/// service 层 `pub use` 本常量仅供判空文案与导入预检，不再作为写入判据。
+pub const MAX_STEPS_PER_RECORDING: i32 = 200;
+
+/// 条件更新未推进（0 行）时返回的专用错误标记：表示"已满或已归档"。
+/// 用 `DbErr::Custom` 承载语义，service 层用 [`is_step_limit_error`] 识别并翻成 400；
+/// 不复用通用 `RecordNotUpdated`——后者在 `From<DbErr>` 里映射成 404，会误导调用方。
+pub(crate) const STEP_SLOT_FULL_TAG: &str = "op_recording_step_slot_full";
+
+/// 识别"步骤槽位已满"错误（与 `is_unique_violation` 同风格：三方言文本不统一，取标记子串）。
+pub(crate) fn is_step_limit_error(e: &DbErr) -> bool {
+    e.to_string().contains(STEP_SLOT_FULL_TAG)
+}
+
 /// 录制抬头 Repository
 #[derive(Clone)]
 pub struct OpRecordingRepository {
@@ -171,10 +194,14 @@ impl OpRecordingRepository {
         Step::find_by_id(step_id).one(self.base.db()).await
     }
 
-    /// 追加一步（事务内取下一个 seq + 推进抬头 step_count）。
+    /// 追加一步（事务内**先原子占位** + 取下一个 seq + 推进抬头 step_count）。
     ///
     /// 撞唯一索引（并发抢同一个 seq）时**重试一次**；第二次仍撞则把错误上抛，
     /// 由服务层翻成可读的 409 而不是 500。
+    ///
+    /// 「已满 / 已归档」由事务内的条件更新判定（见 [`Self::append_step_once`]），
+    /// 返回带 [`STEP_SLOT_FULL_TAG`] 的错误，**不重试**（重试不可能改变已满的事实），
+    /// 由 service 层翻成 400。
     pub async fn append_step(
         &self,
         recording_id: i64,
@@ -191,10 +218,26 @@ impl OpRecordingRepository {
                 self.append_step_once(recording_id, tenant_id, &step, now)
                     .await
             }
+            // 已满 / 归档是确定性终态，重试一次没有意义。
+            Err(e) if is_step_limit_error(&e) => Err(e),
             Err(e) => Err(e),
         }
     }
 
+    /// 事务内**先原子占位再插步骤**：
+    ///
+    /// ```sql
+    /// UPDATE sys_op_recording SET step_count = step_count + 1
+    ///  WHERE recording_id = ? AND status <> 'archived' AND step_count < 200
+    /// ```
+    /// `rows_affected == 0` 即"已满 / 已归档 / 不存在"——返回标记错误并让事务回滚，
+    /// **不会插入步骤**。这条 UPDATE 是上限判定的唯一事实源：判定与自增合成一条
+    /// 原子语句，处于同一写事务内，不存在"读旧快照 → 判 → 写"的窗口（AGENTS A.1 b129）。
+    /// 手动入口与 HTTP 采集入口都调 `append_step`，因此自动共用此闸，无需各自加锁
+    /// （各自加锁会复制判据、必然漂移）。
+    ///
+    /// 占位成功后再 `SELECT MAX(seq)+1` 插步骤：并发抢同一 seq 仍由唯一索引兜底 +
+    /// 外层重试一次；此时 step_count 已被本事务占用，回滚时一并撤销，不留孤儿步骤。
     async fn append_step_once(
         &self,
         recording_id: i64,
@@ -204,6 +247,21 @@ impl OpRecordingRepository {
     ) -> Result<(StepModel, i32), DbErr> {
         let txn = self.base.db().begin().await?;
 
+        // ① 原子占位：上限与归档判据都在条件里，判定即自增（单一事实源）。
+        let bumped = Recording::update_many()
+            .col_expr(Column::StepCount, Expr::cust("step_count + 1"))
+            .col_expr(Column::UpdateTime, Expr::value(now))
+            .filter(Column::RecordingId.eq(recording_id))
+            .filter(Column::Status.ne("archived"))
+            .filter(Column::StepCount.lt(MAX_STEPS_PER_RECORDING))
+            .exec(&txn)
+            .await?;
+        if bumped.rows_affected == 0 {
+            // 事务随 Err drop 自动回滚；此刻尚未插入任何步骤。
+            return Err(DbErr::Custom(STEP_SLOT_FULL_TAG.to_string()));
+        }
+
+        // ② 占位成功后取下一个 seq 并插入步骤。
         let max_seq: Option<i32> = Step::find()
             .filter(StepColumn::RecordingId.eq(recording_id))
             .order_by_desc(StepColumn::Seq)
@@ -229,14 +287,6 @@ impl OpRecordingRepository {
             ..Default::default()
         };
         let model = am.insert(&txn).await?;
-
-        // 派生列与来源同事务提交：崩溃不会留下"列表 4 步、明细 3 步"
-        Recording::update_many()
-            .col_expr(Column::StepCount, Expr::cust("step_count + 1"))
-            .col_expr(Column::UpdateTime, Expr::value(now))
-            .filter(Column::RecordingId.eq(recording_id))
-            .exec(&txn)
-            .await?;
 
         txn.commit().await?;
         Ok((model, seq))
@@ -1139,5 +1189,104 @@ mod tests {
             .is_some(),
             "同租户必须能改"
         );
+    }
+
+    /// 上限权威闸的证伪测试（b234）：判定与自增必须在同一条条件 UPDATE 内。
+    /// 旧实现"事务外读 step_count 判 MAX → 事务内无条件 +1"在并发下双双放行；
+    /// 这里把抬头预置到临界/满载，断言条件更新是唯一放行点，且不产生孤儿步骤。
+    #[tokio::test]
+    async fn append_step_upper_limit_enforced_by_conditional_bump() {
+        let db = mem_db().await;
+        let repo = OpRecordingRepository::new(db);
+        let now = now_naive();
+
+        // ① 满载（step_count == MAX）：拒绝，且不插步骤、计数不变。
+        let full_head = repo.insert(seed(0)).await.unwrap();
+        Recording::update_many()
+            .col_expr(Column::StepCount, Expr::value(MAX_STEPS_PER_RECORDING))
+            .filter(Column::RecordingId.eq(full_head.recording_id))
+            .exec(repo.base.db())
+            .await
+            .unwrap();
+        let err = repo
+            .append_step(full_head.recording_id, 0, step("/overflow"), now)
+            .await
+            .expect_err("满载录制必须拒绝追加");
+        assert!(
+            is_step_limit_error(&err),
+            "满载应返回带 STEP_SLOT_FULL_TAG 的错误，实际: {err}"
+        );
+        assert!(
+            repo.steps_of(full_head.recording_id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "被拒的追加不得留下孤儿步骤（占位与插入必须同事务回滚）"
+        );
+        let head = repo
+            .find_by_id(full_head.recording_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            head.step_count, MAX_STEPS_PER_RECORDING,
+            "被拒的追加不得推进 step_count"
+        );
+
+        // ② 临界（MAX-1）：最后一步恰好能成功，计数到 MAX；再一次被拒。
+        let edge_head = repo.insert(seed(0)).await.unwrap();
+        Recording::update_many()
+            .col_expr(Column::StepCount, Expr::value(MAX_STEPS_PER_RECORDING - 1))
+            .filter(Column::RecordingId.eq(edge_head.recording_id))
+            .exec(repo.base.db())
+            .await
+            .unwrap();
+        repo.append_step(edge_head.recording_id, 0, step("/last"), now)
+            .await
+            .expect("第 MAX 步应成功");
+        let edge = repo
+            .find_by_id(edge_head.recording_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(edge.step_count, MAX_STEPS_PER_RECORDING);
+        assert_eq!(
+            repo.steps_of(edge_head.recording_id).await.unwrap().len(),
+            1
+        );
+        assert!(
+            repo.append_step(edge_head.recording_id, 0, step("/past"), now)
+                .await
+                .is_err(),
+            "超过 MAX 后必须拒绝"
+        );
+
+        // ③ 归档态：即使未满载也必须拒绝（归档判据同样下沉到条件更新）。
+        let archived_head = repo.insert(seed(0)).await.unwrap();
+        Recording::update_many()
+            .col_expr(Column::Status, Expr::value("archived"))
+            .filter(Column::RecordingId.eq(archived_head.recording_id))
+            .exec(repo.base.db())
+            .await
+            .unwrap();
+        let err = repo
+            .append_step(archived_head.recording_id, 0, step("/arch"), now)
+            .await
+            .expect_err("归档录制必须拒绝追加");
+        assert!(is_step_limit_error(&err));
+        assert!(
+            repo.steps_of(archived_head.recording_id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "归档态被拒的追加不得留下孤儿步骤"
+        );
+
+        // ④ 正常态：未满载且非归档，照常追加（对照组，防止"闸永远拒绝"也能让上面变绿）。
+        let ok_head = repo.insert(seed(0)).await.unwrap();
+        repo.append_step(ok_head.recording_id, 0, step("/ok"), now)
+            .await
+            .expect("正常录制必须能追加");
+        assert_eq!(repo.steps_of(ok_head.recording_id).await.unwrap().len(), 1);
     }
 }
