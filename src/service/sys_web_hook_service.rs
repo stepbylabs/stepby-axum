@@ -868,6 +868,42 @@ impl SysWebHookService {
         Ok((rows.into_iter().map(WebHookVo::from_model).collect(), total))
     }
 
+    /// 导出全量回调配置（b228）：与 `list` 同过滤/排序/租户口径，但绕过
+    /// `PageDomain::limit()` 的 100 行钳制，按 `EXPORT_MAX_ROWS` 取全量。
+    ///
+    /// 此前导出端点把 `page_size = EXPORT_MAX_ROWS` 传给 `list`，`PageDomain::limit()`
+    /// 仍把它钳回 100 ⇒ 超过 100 条配置时静默只导出前 100 条（用户以为导全了）。
+    /// 与 `sys_oper_log_service::export_oper_logs` 同一范式：直接给 repository 传
+    /// `(0, EXPORT_MAX_ROWS)`，不经过分页上限。
+    pub async fn export_hooks(
+        &self,
+        query: WebHookQueryDto,
+        operator_tid: i64,
+    ) -> Result<Vec<WebHookVo>, ServiceError> {
+        let page = PageDomain::from(&query);
+        let sort = page.order_by_column.as_deref().and_then(|prop| {
+            sort::resolve_column::<crate::entity::sys_web_hook::Entity>(
+                prop,
+                WEB_HOOK_SORTABLE_COLUMNS,
+            )
+            .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
+        });
+        let (rows, _) = self
+            .hook_repo
+            .find_page_filtered(
+                0,
+                crate::common::page::EXPORT_MAX_ROWS,
+                query.hook_name.as_deref(),
+                query.event_types.as_deref(),
+                query.status.as_deref(),
+                crate::common::tenant::tenant_scope(operator_tid),
+                sort,
+            )
+            .await
+            .map_err(ServiceError::from)?;
+        Ok(rows.into_iter().map(WebHookVo::from_model).collect())
+    }
+
     /// 查询回调查配置**详情**（脱敏 VO；跨租户按主键访问 → 403）
     pub async fn detail(&self, id: i64, operator_tid: i64) -> Result<WebHookVo, ServiceError> {
         self.get_by_id(id, operator_tid)
@@ -1679,6 +1715,51 @@ impl SysWebHookService {
             .map_err(ServiceError::from)
     }
 
+    /// 导出全量推送记录（b228）：与 `list_logs` 同过滤/排序/时间/租户口径，但绕过
+    /// `PageDomain::limit()` 的 100 行钳制，按 `EXPORT_MAX_ROWS` 取全量。
+    ///
+    /// 与 [`Self::export_hooks`] 同时修：此前两处导出都把 `EXPORT_MAX_ROWS` 喂给分页
+    /// `list`，实际仍被钳到 100 行静默残缺。时间范围必须在此重新解析（与 list_logs
+    /// 同源 `parse_query_date`），否则导出会忽略用户选的时间窗。
+    pub async fn export_logs(
+        &self,
+        query: WebHookLogQueryDto,
+        operator_tid: i64,
+    ) -> Result<Vec<SysWebHookLogModel>, ServiceError> {
+        let page = PageDomain::from(&query);
+        let sort = page.order_by_column.as_deref().and_then(|prop| {
+            sort::resolve_column::<crate::entity::sys_web_hook_log::Entity>(
+                prop,
+                WEB_HOOK_LOG_SORTABLE_COLUMNS,
+            )
+            .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
+        });
+        let begin_time = match query.begin_time.as_deref() {
+            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
+            _ => None,
+        };
+        let end_time = match query.end_time.as_deref() {
+            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
+            _ => None,
+        };
+        let (rows, _) = self
+            .log_repo
+            .find_page_filtered(
+                0,
+                crate::common::page::EXPORT_MAX_ROWS,
+                query.hook_id,
+                query.event_type.as_deref(),
+                query.status.as_deref(),
+                begin_time,
+                end_time,
+                crate::common::tenant::tenant_scope(operator_tid),
+                sort,
+            )
+            .await
+            .map_err(ServiceError::from)?;
+        Ok(rows)
+    }
+
     /// 根据 id 查询推送记录详情（跨租户按主键访问 → 403）
     pub async fn get_log_by_id(
         &self,
@@ -2410,6 +2491,180 @@ mod tests {
         );
         // 不存在的租户：任何回调都不命中（fail-closed）
         assert_eq!(ids_by(999, "user.created"), Vec::<i64>::new());
+    }
+
+    /// b228：导出必须绕过 `PageDomain::limit()` 的 100 行钳制，且保留 list 的过滤
+    /// 与租户口径。改前 `export` handler 把 `page_size=EXPORT_MAX_ROWS` 喂给 `list`，
+    /// `PageDomain::limit()` 仍钳到 100 ⇒ 105 行只导出 100 行且无任何提示。
+    /// 三条断言各自挡一种退化：① 钳制真实存在（否则本测试无意义）；② export 拿到全量；
+    /// ③ 导出保留租户隔离与 hook_name 过滤（防"为绕过钳制而裸查整表"）。
+    #[tokio::test]
+    async fn export_hooks_bypasses_page_cap_and_keeps_filter_and_tenant_scope() {
+        use crate::entity::sys_web_hook::Entity as Hook;
+        use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter};
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .unwrap();
+        let svc = SysWebHookService::new(db.clone());
+
+        // 租户 7：105 行（其中 5 行 hook_name 含 "keep"），租户 8：3 行（须被隔离）
+        let mut rows: Vec<SysWebHookActiveModel> = Vec::new();
+        for i in 0..105i64 {
+            rows.push(SysWebHookActiveModel {
+                tenant_id: Set(7),
+                hook_name: Set(format!("cand-{i:03}")),
+                event_types: Set(String::new()),
+                subscribed_events: Set(None),
+                target_url: Set("http://127.0.0.1:1/hook".to_string()),
+                secret: Set(None),
+                content_type: Set("json".to_string()),
+                timeout_secs: Set(2),
+                status: Set("0".to_string()),
+                remark: Set(None),
+                create_by: Set(None),
+                create_time: Set(None),
+                update_by: Set(None),
+                update_time: Set(None),
+                del_flag: Set("0".to_string()),
+                id: sea_orm::NotSet,
+            });
+        }
+        for i in 0..5i64 {
+            rows.push(SysWebHookActiveModel {
+                tenant_id: Set(7),
+                hook_name: Set(format!("keep-{i}")),
+                event_types: Set(String::new()),
+                subscribed_events: Set(None),
+                target_url: Set("http://127.0.0.1:1/hook".to_string()),
+                secret: Set(None),
+                content_type: Set("json".to_string()),
+                timeout_secs: Set(2),
+                status: Set("0".to_string()),
+                remark: Set(None),
+                create_by: Set(None),
+                create_time: Set(None),
+                update_by: Set(None),
+                update_time: Set(None),
+                del_flag: Set("0".to_string()),
+                id: sea_orm::NotSet,
+            });
+        }
+        for i in 0..3i64 {
+            rows.push(SysWebHookActiveModel {
+                tenant_id: Set(8),
+                hook_name: Set(format!("foreign-{i}")),
+                event_types: Set(String::new()),
+                subscribed_events: Set(None),
+                target_url: Set("http://127.0.0.1:1/hook".to_string()),
+                secret: Set(None),
+                content_type: Set("json".to_string()),
+                timeout_secs: Set(2),
+                status: Set("0".to_string()),
+                remark: Set(None),
+                create_by: Set(None),
+                create_time: Set(None),
+                update_by: Set(None),
+                update_time: Set(None),
+                del_flag: Set("0".to_string()),
+                id: sea_orm::NotSet,
+            });
+        }
+        Hook::insert_many(rows).exec(&db).await.unwrap();
+
+        let big_query = || WebHookQueryDto {
+            page_num: 1,
+            page_size: crate::common::page::EXPORT_MAX_ROWS,
+            order_by_column: None,
+            is_asc: None,
+            hook_name: None,
+            event_types: None,
+            status: None,
+        };
+
+        // ① 钳制确实存在：分页视图 100 行上限（改前 export 复用它 ⇒ 缺陷根因）
+        let (page_rows, _) = svc.list(big_query(), 7).await.unwrap();
+        assert_eq!(
+            page_rows.len(),
+            100,
+            "分页视图应钳到 100 行（若此断言红，说明钳制前提已变，需重审本测试）"
+        );
+
+        // ② export 绕过钳制：租户 7 的 110 行全量拿到
+        let exported = svc.export_hooks(big_query(), 7).await.unwrap();
+        assert_eq!(
+            exported.len(),
+            110,
+            "导出必须绕过 100 行钳制拿到租户 7 全部 110 行，实际 {}",
+            exported.len()
+        );
+
+        // ③ 租户隔离 + 过滤口径：租户 7 导出不含 foreign-；hook_name 过滤仍生效
+        assert!(
+            exported.iter().all(|r| !r.hook_name.starts_with("foreign-")),
+            "导出必须保留租户隔离，不得混入租户 8 的行"
+        );
+        let filtered = svc
+            .export_hooks(
+                WebHookQueryDto {
+                    hook_name: Some("keep".to_string()),
+                    ..big_query()
+                },
+                7,
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered.len(), 5, "导出必须保留 hook_name 过滤口径");
+        assert!(
+            filtered.iter().all(|r| r.hook_name.starts_with("keep-")),
+            "过滤结果不得夹带其它行"
+        );
+
+        // ④ 软删行不进导出（与 list 同 DelFlag 口径）
+        let one = Hook::find()
+            .filter(crate::entity::sys_web_hook::Column::HookName.eq("cand-000"))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut deleted: SysWebHookActiveModel = one.into();
+        deleted.del_flag = Set("2".to_string());
+        deleted.update(&db).await.unwrap();
+        let after = svc.export_hooks(big_query(), 7).await.unwrap();
+        assert_eq!(after.len(), 109, "软删行不得进导出（与 list 同口径）");
+
+        // ⑤ b228 B2 根因取证：status 折叠成 Some("") ⇒ `status = ''` 恒空（缺陷后果）；
+        // Some("0") 只返回启用行。handler 必须原样透传 Option，不得把 None 折成 Some("")。
+        let empty_status = svc
+            .export_hooks(
+                WebHookQueryDto {
+                    status: Some(String::new()),
+                    ..big_query()
+                },
+                7,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            empty_status.len(),
+            0,
+            "status=Some(\"\") 必然恒空——这正是 B2 折叠缺陷的后果，取证明"
+        );
+        let enabled = svc
+            .export_hooks(
+                WebHookQueryDto {
+                    status: Some("0".to_string()),
+                    ..big_query()
+                },
+                7,
+            )
+            .await
+            .unwrap();
+        assert_eq!(enabled.len(), 109, "status=Some(\"0\") 应返回全部启用行");
+        assert!(
+            enabled.iter().all(|r| r.status == "0"),
+            "status 过滤结果必须都是启用行"
+        );
     }
 
     #[test]

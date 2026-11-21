@@ -199,9 +199,11 @@ pub async fn export(
     operator: Operator,
     Form(query): Form<WebHookQueryDto>,
 ) -> Result<Response, AppError> {
+    // b228：走 export_hooks 全量口径（EXPORT_MAX_ROWS），不再复用 list 分页逻辑
+    // ——PageDomain::limit() 会把 50000 钳回 100，静默只导出前 100 条。
     let rows = state
         .web_hook_service
-        .list(
+        .export_hooks(
             WebHookQueryDto {
                 page_num: 1,
                 page_size: crate::common::page::EXPORT_MAX_ROWS,
@@ -209,12 +211,14 @@ pub async fn export(
                 is_asc: query.is_asc,
                 hook_name: query.hook_name,
                 event_types: query.event_types,
-                status: Some(query.status.unwrap_or_default()),
+                // b228：原样透传 status（Option<String>）。旧写法 Some(query.status.unwrap_or_default())
+                // 把"未选状态"折成 Some("") ⇒ repository 加 `status = ''` 过滤 ⇒ 导出恒空，
+                // 而 list 端点是直接透传 query 的（status=None 不过滤）。两端口径必须一致。
+                status: query.status,
             },
             operator.tenant_id(),
         )
-        .await?
-        .0;
+        .await?;
 
     let columns = [
         ExcelColumn {
@@ -461,9 +465,11 @@ pub async fn log_export(
     operator: Operator,
     Form(query): Form<WebHookLogQueryDto>,
 ) -> Result<Response, AppError> {
+    // b228：走 export_logs 全量口径（EXPORT_MAX_ROWS），与 list_logs 同过滤/时间/租户口径，
+    // 但绕过 PageDomain::limit() 的 100 行钳制。
     let rows = state
         .web_hook_service
-        .list_logs(
+        .export_logs(
             WebHookLogQueryDto {
                 page_num: 1,
                 page_size: crate::common::page::EXPORT_MAX_ROWS,
@@ -471,14 +477,14 @@ pub async fn log_export(
                 is_asc: query.is_asc,
                 hook_id: query.hook_id,
                 event_type: query.event_type,
-                status: Some(query.status.unwrap_or_default()),
+                // b228：同上——未选状态必须是 None（不过滤），不得折成 Some("") 恒空。
+                status: query.status,
                 begin_time: query.begin_time,
                 end_time: query.end_time,
             },
             operator.tenant_id(),
         )
-        .await?
-        .0;
+        .await?;
 
     let columns = [
         ExcelColumn {
