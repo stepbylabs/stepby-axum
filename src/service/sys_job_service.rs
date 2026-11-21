@@ -917,14 +917,14 @@ impl SysJobService {
             .ok_or_else(|| {
                 ServiceError::bad_request(&crate::tr!("error.job.stats_window_overflow"))
             })?;
-        let begin_utc = window_start_local
-            .and_time(chrono::NaiveTime::MIN)
-            .and_local_timezone(chrono::Local)
-            .single()
-            .map(|dt| dt.with_timezone(&chrono::Utc).naive_utc())
-            .ok_or_else(|| {
-                ServiceError::bad_request(&crate::tr!("error.job.stats_window_parse"))
-            })?;
+        // b241：窗口起点走 b239 的三态单一事实源（起点 Earliest）——此前 `.single()` 把
+        // 午夜切换时区（如 America/Santiago）那一天的 00:00 折成解析失败 ⇒ 整个 stats 接口 400。
+        // 传日期串复用 parse_local_date_to_utc_naive_with_bias（内部含空档逐分钟探测）。
+        let begin_utc = crate::common::datetime::parse_local_date_to_utc_naive_with_bias(
+            &window_start_local.format("%Y-%m-%d").to_string(),
+            crate::common::datetime::LocalBias::Earliest,
+        )
+        .ok_or_else(|| ServiceError::bad_request(&crate::tr!("error.job.stats_window_parse")))?;
 
         let rows = self
             .job_log_repo
@@ -1316,6 +1316,24 @@ mod job_stats_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// b241 形状锁：stats 窗口起点必须走 b239 三态单一事实源（Earliest），
+    /// 不得回退成 `and_local_timezone(Local).single()`（午夜 DST 切换时区整条接口 400）。
+    #[test]
+    fn job_stats_window_uses_three_state_helper() {
+        let raw = include_str!("sys_job_service.rs");
+        let at = raw.find("pub async fn get_job_log_stats(").unwrap();
+        let end = raw[at..].find("\n    }").unwrap() + at;
+        let body = &raw[at..end];
+        assert!(
+            body.contains("parse_local_date_to_utc_naive_with_bias"),
+            "stats 窗口起点必须委托 parse_local_date_to_utc_naive_with_bias"
+        );
+        assert!(
+            !body.contains("and_local_timezone"),
+            "stats 窗口起点不得再用 and_local_timezone(Local).single()"
+        );
+    }
 
     #[test]
     fn test_calc_next_valid_time_valid() {

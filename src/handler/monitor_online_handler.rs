@@ -306,14 +306,14 @@ fn logininfor_time_millis(dt: chrono::NaiveDateTime) -> i64 {
 }
 
 /// `OnlineSession.login_time`（`chrono::Local::now()` 的本地墙钟字符串）→ 毫秒时间戳。
+///
+/// b241：三态还原委托 [`crate::common::datetime::wallclock_to_millis`] 单一事实源——
+/// 此前 `.single()` 把 DST 回拨日的 `Ambiguous`（同一墙钟两次）折成 `None` ⇒ `unwrap_or_default()`
+/// = epoch 0，在线列表把当天登录显示成 1970；前拨日空档同理。解析失败（非法串）仍按 0。
 fn session_login_time_millis(raw: &str) -> i64 {
     chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S")
-        .map(|dt| {
-            dt.and_local_timezone(chrono::Local)
-                .single()
-                .map(|t| t.timestamp_millis())
-                .unwrap_or_default()
-        })
+        .ok()
+        .and_then(crate::common::datetime::wallclock_to_millis)
         .unwrap_or_default()
 }
 
@@ -901,6 +901,25 @@ mod tests {
             session_login_time_millis("not-a-time"),
             0,
             "不可解析按 0（前端按缺失展示）"
+        );
+    }
+
+    /// b241 形状锁：主路径 `session_login_time_millis` 必须委托 wallclock_to_millis 单一事实源，
+    /// 函数体内不得再出现 `.single()`（DST 三态折叠退回 epoch 0 的旧形态）。
+    /// 本机 UTC 无 DST，行为判据抓不到这个变异，只能靠形状锁。
+    #[test]
+    fn session_time_uses_three_state_single_source() {
+        let src = include_str!("monitor_online_handler.rs");
+        let at = src.find("fn session_login_time_millis(").unwrap();
+        let end = src[at..].find("\n}").unwrap() + at;
+        let body = &src[at..end];
+        assert!(
+            body.contains("wallclock_to_millis"),
+            "session_login_time_millis 必须委托 wallclock_to_millis（DST 三态收敛）"
+        );
+        assert!(
+            !body.contains(".single()"),
+            "session_login_time_millis 不得再用 .single()（回拨日折成 epoch 0）"
         );
     }
 

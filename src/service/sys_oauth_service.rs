@@ -1495,8 +1495,18 @@ fn percent_decoder(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let mut i = 0;
     while i < b.len() {
+        // b241：`s[i+1..i+3]` 是按字节切片；若 `%` 后紧跟多字节 UTF-8 字符（外部 IdP 的
+        // form-encoded 响应，`%中…`），i+3 不是 char boundary ⇒ 直接 panic（500 且可远程触发）。
+        // 改用 `get()`：非 char boundary 返回 None ⇒ 原样 push `%` 继续，绝不 panic。
         if b[i] == b'%' && i + 3 <= b.len() {
-            let hex = &s[i + 1..i + 3];
+            let hex = match s.get(i + 1..i + 3) {
+                Some(h) => h,
+                None => {
+                    bytes.push(b[i]);
+                    i += 1;
+                    continue;
+                }
+            };
             if let Ok(byte) = u8::from_str_radix(hex, 16) {
                 bytes.push(byte);
                 i += 3;
@@ -1603,6 +1613,24 @@ mod tests {
         let enc = urlencode(raw);
         let dec = percent_decode(&enc);
         assert_eq!(dec, raw);
+    }
+
+    /// b241 变异实证：`%` 紧跟多字节 UTF-8 字符时旧实现 `&s[i+1..i+3]` 落在字符中间 ⇒ panic。
+    /// 新实现 `get()` 返回 None、原样保留 `%`，整串逐字节还原（不丢数据也不 panic）。
+    #[test]
+    fn test_percent_decode_multibyte_after_percent_never_panics() {
+        let cases = ["名字%中文值", "x%中y", "%🎉emoji", "a%20中%FF文", "%中中中"];
+        for raw in cases {
+            // 直接调用（不 catch_unwind）：若退回字节切片形态，本测试当场 panic 转红。
+            assert_eq!(
+                percent_decode(raw),
+                raw,
+                "输入 {raw} 必须原样保留且不 panic"
+            );
+        }
+        // 对照组：合法 %XX 仍正常解码（证明"不 panic"不是靠关掉解码功能）
+        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(percent_decode("%E4%B8%AD"), "中");
     }
 
     #[test]

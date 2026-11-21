@@ -292,6 +292,29 @@ pub fn format_local_epoch(epoch: i64) -> Option<String> {
     render_local_result(Local.timestamp_opt(epoch, 0))
 }
 
+/// b241：**本地墙钟字符串 → 毫秒时间戳**的单一事实源（与 [`format_local_epoch`] 反向的另一支）。
+///
+/// b239 只收口了 `epoch → 展示串`（`format_local_epoch`）与查询 end 的本地换算，
+/// 在线会话列表的 `session.login_time`（`Local::now()` 写出的本地墙钟串）反向还原仍用
+/// `.single()`：DST 回拨日同一墙钟出现两次 ⇒ `LocalResult::Ambiguous` ⇒ `.single()` 返回
+/// `None` ⇒ `unwrap_or_default()` 折成 **epoch 0**，在线列表把当天登录显示成 1970-01-01；
+/// 前拨日被跳过的那一小时同理。这里把三态交给 [`resolve_local_naive_with`]（起点取
+/// `Earliest`，与展示口径一致），解析不了才返回 `None`（调用方按"缺失"显示 0）。
+///
+/// 注入 `resolve` 闭包是为了能在无 DST 的本机上喂合成 `LocalResult` 证伪（否则两种实现恒等）。
+fn wallclock_to_millis_with<F>(naive: NaiveDateTime, resolve: F) -> Option<i64>
+where
+    F: FnMut(NaiveDateTime) -> LocalResult<DateTime<Local>>,
+{
+    resolve_local_naive_with(naive, LocalBias::Earliest, resolve)
+        .map(|dt| dt.and_utc().timestamp_millis())
+}
+
+/// 生产入口：把本地墙钟 `NaiveDateTime` 按服务器时区还原为毫秒（DST 三态已收敛）。
+pub fn wallclock_to_millis(naive: NaiveDateTime) -> Option<i64> {
+    wallclock_to_millis_with(naive, |n| n.and_local_timezone(Local))
+}
+
 /// [`format_local_epoch`] 的纯函数内核（可注入合成 `LocalResult` 做可证伪测试）。
 fn render_local_result(r: LocalResult<DateTime<Local>>) -> Option<String> {
     let dt = match r {
@@ -1053,6 +1076,51 @@ mod tests {
         let single =
             resolve_local_naive_with(naive, LocalBias::Latest, |_| LocalResult::Single(earliest));
         assert_eq!(single, Some(earliest.with_timezone(&Utc).naive_local()));
+    }
+
+    /// b241 变异实证：墙钟串 → 毫秒在 DST 回拨日必须取 Earliest，而不是 `.single()` 折成 None(=0)。
+    /// 用合成 `LocalResult::Ambiguous` 喂入——本机无 DST，真实 Local 下两种实现恒等。
+    #[test]
+    fn wallclock_millis_resolves_ambiguous_to_earliest_not_zero() {
+        let naive = NaiveDate::from_ymd_opt(2026, 11, 1)
+            .unwrap()
+            .and_hms_opt(1, 30, 0)
+            .unwrap();
+        let early = Local.timestamp_opt(1_700_000_000, 0).single().unwrap();
+        let late = Local.timestamp_opt(1_700_003_600, 0).single().unwrap();
+        let got = wallclock_to_millis_with(naive, |_| LocalResult::Ambiguous(early, late));
+        // 旧实现 `.single().unwrap_or_default()` ⇒ 0；新实现必须给出真实毫秒（较早那次）。
+        assert_eq!(got, Some(early.timestamp_millis()));
+        assert_ne!(got, Some(0));
+        let wrong_single = LocalResult::Ambiguous(early, late)
+            .single()
+            .map(|t| t.timestamp_millis());
+        assert_eq!(wrong_single, None, "对照组：旧口径确实折成 None");
+    }
+
+    /// b241：前拨空档的墙钟串同样探测到第一个合法瞬间，不折成 0。
+    #[test]
+    fn wallclock_millis_probes_gap_instead_of_zero() {
+        let naive = NaiveDate::from_ymd_opt(2026, 3, 8)
+            .unwrap()
+            .and_hms_opt(2, 30, 0)
+            .unwrap();
+        let valid = Local.timestamp_opt(1_000_000_000, 0).single().unwrap();
+        let got = wallclock_to_millis_with(naive, |_| LocalResult::None);
+        // LocalResult::None 无真实时刻可探测 ⇒ 返回 None（调用方按缺失显示），但绝不静默折 0 当作"登录时刻"。
+        assert_eq!(got, None);
+        assert_ne!(got, Some(0));
+        // 对照组：探测一次后命中合法瞬间 ⇒ 返回该瞬间
+        let mut calls = 0;
+        let probed = wallclock_to_millis_with(naive, |_| {
+            calls += 1;
+            if calls <= 1 {
+                LocalResult::None
+            } else {
+                LocalResult::Single(valid)
+            }
+        });
+        assert_eq!(probed, Some(valid.timestamp_millis()));
     }
 
     /// b239：前拨空档（墙钟不存在）向后探测到第一个合法瞬间，而不是整条请求 400。
