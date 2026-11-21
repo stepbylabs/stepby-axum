@@ -7,9 +7,13 @@
 // - 只缓存白名单中的「静态元数据」接口（字典下拉、字典按类型、参数按 key）。
 //   白名单不包含任何带当前用户身份差异的接口（如 /system/user/list、
 //   /system/menu/list 等），避免缓存污染登录态、权限判断与个人数据泄漏。
-// - 缓存 key = "GET <path>#tid=<tid>"，TTL 默认 60s（可配置），进程内 moka 缓存。
+// - 缓存 key = "GET <path>?<query>#tid=<tid>"，TTL 默认 60s（可配置），进程内 moka 缓存。
 //   多租户（§27.8）：白名单中的字典类型下拉内容随租户域变化（本租户自建类型 + 平台类型），
 //   故 key 必须携带租户 ID，杜绝跨租户共享缓存导致的数据串读。
+//   b243：key 同时携带 query string——当前白名单唯一端点（optionselect）无查询参数，
+//   带上 query 行为完全等价（空 query 退化为原形状）；但它从结构上堵住"未来误把带参
+//   GET 端点加进白名单后，pageNum=1 与 pageNum=2 共用同一 key 串数据"的隐患。
+//   键不含身份信息与 Authorization（这些 header 不入 key），仍只服务已登录用户。
 //
 // 挂载位置与安全说明：
 // - 作为 protected 路由栈中 auth_middleware 之后、rate_limit 之前的 route_layer（最外层之一）。
@@ -104,6 +108,18 @@ impl ResponseCache {
     }
 }
 
+/// 构造缓存键的**单一事实源**（b243）：`METHOD path[?query]#tid=N`。
+///
+/// 空 query 退化为旧形状 `METHOD path#tid=N`（当前白名单端点即此形态，完全兼容）；
+/// 非空 query 追加 `?query` 让不同参数的响应各占一条缓存，杜绝跨请求串数据。
+fn cache_key(method: &Method, path: &str, query: &str, tid: i64) -> String {
+    if query.is_empty() {
+        format!("{method} {path}#tid={tid}")
+    } else {
+        format!("{method} {path}?{query}#tid={tid}")
+    }
+}
+
 /// 全量读取下游响应体。
 ///
 /// 读体失败（下游流中断 / 应用层包装故障）必须**响亮失败**：原实现
@@ -147,6 +163,9 @@ pub async fn response_cache_middleware(
 ) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    // b243：query 在 key 构造前取出（`next.run(req)` 之后 req 被 move，取不到）。
+    // 与租户判定同属"构造 key 之前必须完成的取值"。
+    let query = req.uri().query().unwrap_or("").to_string();
 
     // 仅缓存幂等只读 GET 且命中白名单的请求
     if method != Method::GET || !cache.is_whitelisted(&path) {
@@ -161,7 +180,8 @@ pub async fn response_cache_middleware(
         tracing::warn!(path = %path, "响应缓存：请求里没有 Claims，无法证明租户域 ⇒ 本次跳过缓存读写");
         return next.run(req).await;
     };
-    let key = format!("{} {}#tid={}", method, path, tid);
+    // b243：键构造走单一事实源（含 query 维度，语义见 cache_key 文档）。
+    let key = cache_key(&method, &path, &query, tid);
 
     // 1. 缓存命中：直接返回缓存体
     if let Some(cached) = cache.inner.get(&key).await {
@@ -427,6 +447,69 @@ mod tests {
             tenant_scope_of(&bare),
             tenant_scope_of(&platform),
             "「没有 Claims」与「Claims 写着 tid=0」必须可区分"
+        );
+    }
+
+    /// b243：缓存键必须纳入 query string（结构锁）。
+    ///
+    /// 当前白名单唯一端点无查询参数，把 query 放进键行为完全等价；但省掉 query 会留下
+    /// 一个结构性开口——未来任何带参 GET 端点被加进白名单，`pageNum=1` 与 `pageNum=2`
+    /// 就会共用同一 key 串数据。这里在**代码结构**上钉住两件事：
+    /// ① `req.uri().query()` 的取值必须存在且排在 `next.run(req)` 之前（req 被 move 后取不到）；
+    /// ② `let key = …` 的构造视图里必须出现 query 变量（两个分支至少一个用到）。
+    /// 任一支被删（退回只按 path 缓存）即红——与 b241/b242 门禁"结构锁"同一纪律。
+    #[test]
+    fn cache_key_includes_query_before_req_is_moved() {
+        use crate::common::prod_scan::masked_body_source;
+        let view = masked_body_source(&function_body("response_cache_middleware"));
+        let at_query = view
+            .find("uri()")
+            .and_then(|p| view[p..].find("query()").map(|q| p + q))
+            .or_else(|| view.find("query()"))
+            .expect("中间件必须经 req.uri().query() 取 query（缺了就退回只按 path 缓存）");
+        let at_next = view
+            .find("next.run(req)")
+            .expect("找不到下游调用点 ⇒ 判据输入已坏，不得据此判通过");
+        assert!(
+            at_query < at_next,
+            "query 取值必须排在 next.run(req) 之前：req 在下游调用处被 move，之后再取不到 query"
+        );
+        let at_key = view
+            .find("let key =")
+            .expect("找不到 key 构造点 ⇒ 判据输入已坏");
+        let key_view = &view[at_key..];
+        assert!(
+            key_view.contains("cache_key(") && key_view.contains("query"),
+            "缓存键必须委托单一事实源 cache_key 且传入 query，否则带参端点会跨请求串数据：{key_view:.80}"
+        );
+    }
+
+    /// 单一事实源的**值级**测试（可证伪）：不同 query 出不同键；空 query 与旧形状逐字符相同
+    /// （保证当前白名单端点的缓存行为完全不变）；租户 ID 仍是隔离维度；不同方法不串。
+    #[test]
+    fn cache_key_separates_query_tenant_and_method() {
+        let p = "/system/dict/type/optionselect";
+        // 空 query 退化为旧形状——当前白名单端点的行为零变化
+        assert_eq!(
+            cache_key(&Method::GET, p, "", 0),
+            format!("GET {p}#tid=0"),
+            "空 query 必须与 b242 及以前的键逐字符相同（兼容性）"
+        );
+        // 不同 query 必须不同键
+        let a = cache_key(&Method::GET, "/x/list", "pageNum=1", 0);
+        let b = cache_key(&Method::GET, "/x/list", "pageNum=2", 0);
+        assert_ne!(a, b, "不同查询参数不得共用缓存键（否则分页串数据）");
+        assert!(a.contains("?pageNum=1"), "非空 query 必须进键：{a}");
+        // 租户维度仍隔离（同 query 不同 tid 不同键）
+        assert_ne!(
+            cache_key(&Method::GET, "/x/list", "q=1", 7),
+            cache_key(&Method::GET, "/x/list", "q=1", 8),
+            "query 相同但租户不同仍须分键"
+        );
+        // 方法维度仍隔离
+        assert_ne!(
+            cache_key(&Method::GET, "/x", "q=1", 0),
+            cache_key(&Method::POST, "/x", "q=1", 0)
         );
     }
 
