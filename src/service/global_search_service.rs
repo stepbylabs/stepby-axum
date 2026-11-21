@@ -58,7 +58,22 @@ pub enum SearchDomain {
     Template,
 }
 
-/// 清洗搜索词：剥离 LIKE 通配符（% _）与首尾空白，防止通配符放大全表扫描
+/// 搜索词最短有效字符数——**净化后**判据的单一事实源（b235）。
+///
+/// 旧实现把长度判据打在原始 q（handler `Q_MIN_CHARS`）而净化在 service，
+/// 输入 `%_`（2 字符）通过判据后净化成空串 ⇒ 每个域执行 `LIKE '%%'` 全表扫描。
+pub const MIN_QUERY_CHARS: usize = 2;
+
+/// 清洗搜索词：剥离 LIKE 通配符（% _）与首尾空白，防止通配符放大全表扫描。
+///
+/// 返回 `None` = 净化后不足最短长度（不打 DB）。handler 与本函数共用这一入口，
+/// 判据不再分裂在"原始串长度"与"净化结果"两处。
+pub fn sanitized_query(q: &str) -> Option<String> {
+    let clean = sanitize_q(q);
+    (clean.chars().count() >= MIN_QUERY_CHARS).then_some(clean)
+}
+
+/// 纯净化（委托 [`sanitized_query`] 的单一实现之外，供测试对净化结果直接断言）。
 fn sanitize_q(q: &str) -> String {
     q.trim().replace(['%', '_'], "").trim().to_string()
 }
@@ -73,14 +88,19 @@ fn sort_prefix_first(items: &mut [GlobalSearchItem], q: &str) {
 ///
 /// `domains`：本次允许检索的域（由 handler 按操作者权限计算）；
 /// `tenant_scope`：租户过滤（None = 平台操作者）；
-/// `q`：已通过最短长度校验的原始搜索词（本函数负责通配符清洗）。
+/// `q`：原始搜索词（本函数用 [`sanitized_query`] 统一净化 + 长度判定）。
+/// 净化后不足 [`MIN_QUERY_CHARS`] 直接返回空结果——**不打 DB**。
+/// 这道防御性判据与 handler 的同源：即便有人绕过 handler 直接调本函数，也不会
+/// 因空串生成 `LIKE '%%'` 全表扫描。
 pub async fn global_search(
     db: &sea_orm::DatabaseConnection,
     domains: &[SearchDomain],
     tenant_scope: Option<i64>,
     q: &str,
 ) -> Result<Vec<GlobalSearchItem>, sea_orm::DbErr> {
-    let q = sanitize_q(q);
+    let Some(q) = sanitized_query(q) else {
+        return Ok(Vec::new());
+    };
     let mut out: Vec<GlobalSearchItem> = Vec::new();
     for &domain in domains {
         let mut items = match domain {
@@ -425,6 +445,36 @@ mod tests {
             subtitle: String::new(),
             url: "/x".to_string(),
         }
+    }
+
+    /// b235：净化后长度判据是单一事实源——`%_`（原始 2 字符）净化成空串必须判 None，
+    /// 否则会打 `LIKE '%%'` 全表扫描。handler 与 service 共用这一函数。
+    #[test]
+    fn sanitized_query_rejects_wildcard_only_input_after_cleaning() {
+        assert_eq!(sanitized_query("%_"), None, "纯通配符净化后为空 ⇒ 不打 DB");
+        assert_eq!(sanitized_query("%%"), None);
+        assert_eq!(sanitized_query("__"), None);
+        assert_eq!(sanitized_query("  %  "), None, "首尾空白 + 单通配符 ⇒ 空");
+        assert_eq!(
+            sanitized_query("ab"),
+            Some("ab".to_string()),
+            "正常 2 字符必须放行（对照组，防止判据永远拒绝）"
+        );
+        assert_eq!(sanitized_query(" a b "), Some("a b".to_string()));
+        // 净化后不足 2 字符的也要拒（`a%` → `a`）。
+        assert_eq!(sanitized_query("a%"), None, "净化后只剩 1 字符 ⇒ 不打 DB");
+    }
+
+    /// global_search 自身的防御性空串判据：绕过 handler 直接调用也不打 DB。
+    #[tokio::test]
+    async fn global_search_empty_after_sanitize_returns_without_db() {
+        let db = sea_orm::Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连");
+        let out = global_search(&db, &[SearchDomain::User], None, "%_")
+            .await
+            .expect("空串净化不得报错");
+        assert!(out.is_empty(), "绕过 handler 也不能用 LIKE '%%' 打全表");
     }
 
     /// LIKE 通配符剥离（防"一个 `%` 打穿全表扫描"）+ 首尾空白归一。

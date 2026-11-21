@@ -35,8 +35,6 @@ pub struct GlobalSearchParams {
     pub limit: Option<u64>,
 }
 
-/// q 的最短有效字符数（不足直接返回空结果，不打 DB）
-const Q_MIN_CHARS: usize = 2;
 /// 返回条数硬顶（性能安全：防止 limit 被刷大）
 const LIMIT_MAX: u64 = 20;
 /// 默认返回条数
@@ -59,12 +57,13 @@ pub async fn global_search(
     operator: Operator,
     Query(params): Query<GlobalSearchParams>,
 ) -> Result<AjaxResult<Vec<global_search_service::GlobalSearchItem>>, AppError> {
-    // 1. 参数规整：q 最短 2 字符（含首尾空白剥离），limit 硬顶 20 默认 10
-    let q = params.q.unwrap_or_default();
-    if q.trim().chars().count() < Q_MIN_CHARS {
-        // 过短不打 DB，直接空结果（前端搜索框行为契约）
+    // 1. 参数规整：q 经 service 的 sanitized_query 统一净化 + 最短长度判定
+    // （b235：旧实现在此打长度判据于原始 q，净化却在 service，`%_` 通过判据后
+    //  净化成空串 ⇒ LIKE '%%' 全表扫描。判据已收敛到 service 单一入口。）
+    let Some(q) = global_search_service::sanitized_query(&params.q.unwrap_or_default()) else {
+        // 净化后过短不打 DB，直接空结果（前端搜索框行为契约）
         return Ok(AjaxResult::success(Vec::new()));
-    }
+    };
     let limit = params.limit.unwrap_or(LIMIT_DEFAULT).clamp(1, LIMIT_MAX);
 
     // 2. 解析操作者，取权限列表（与 permission_middleware 同一数据源，含缓存）

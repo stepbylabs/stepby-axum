@@ -229,21 +229,17 @@ pub async fn get_names(
         .await
         .map_err(map_scan_error)?;
 
-    // 按前缀分组统计
+    // 按前缀分组统计——分组口径与 prefixStats 共用 key_prefix（b235：对完整键做
+    // 白名单最长匹配，sso:at:abc 归到 "sso:at:" 而非首冒号的 "sso:"）。
     let mut groups: HashMap<String, usize> = HashMap::new();
     for key in &keys {
-        let prefix = if let Some(idx) = key.find(':') {
-            &key[..=idx] // 包含冒号
-        } else {
-            key.as_str()
-        };
-        *groups.entry(prefix.to_string()).or_insert(0) += 1;
+        *groups.entry(key_prefix(key)).or_insert(0) += 1;
     }
 
     // 仅保留白名单前缀组：getKeys/清理接口按 ALLOWED_CACHE_PREFIXES 校验（防通配符滥用），
     // getNames 若不过滤会列出点击后必 400 的"死行"（前端行点击仅拿到拦截器统一报错，
     // 行本身不可操作=假入口）。口径与 get_keys/清理接口的 validate_cache_prefix 单点收敛。
-    groups.retain(|name, _| ALLOWED_CACHE_PREFIXES.iter().any(|p| name.starts_with(p)));
+    groups.retain(|name, _| key_in_allowlist(name));
 
     let list: Vec<SysCache> = groups
         .into_iter()
@@ -602,12 +598,32 @@ fn parse_redis_info(text: &str) -> HashMap<String, String> {
 /// 提取键前缀（冒号前含冒号；无冒号则整键）
 ///
 /// 与 get_names 分组逻辑一致的独立封装，供 prefixStats 使用。
+/// 缓存键 → 展示/统计用的分组前缀（**白名单口径的单一事实源**，b235）。
+///
+/// 旧实现只取首冒号：`sso:at:abc` → `sso:`，而白名单只含 `sso:at:`/`sso:user_at:`，
+/// `groups.retain` 用 `name.starts_with(p)` 时整组被丢弃 ⇒ SSO 缓存在 getNames 列表里
+/// 消失（假死行），但 getKeys 又能取到（可操作性存在、可见性缺失）。
+/// 改为对**完整键**按白名单最长匹配：命中则返回白名单前缀本身（含冒号），
+/// 未命中仍回退首冒号（供 retain 过滤掉）。get_names / prefixStats 共用此函数，
+/// 列表可见性与可操作性在结构上同源。
 fn key_prefix(key: &str) -> String {
+    if let Some(prefix) = ALLOWED_CACHE_PREFIXES
+        .iter()
+        .filter(|p| key.starts_with(**p))
+        .max_by_key(|p| p.len())
+    {
+        return (*prefix).to_string();
+    }
     if let Some(idx) = key.find(':') {
         key[..=idx].to_string()
     } else {
         key.to_string()
     }
+}
+
+/// 判定缓存键是否落在白名单前缀内——与 `key_prefix` 共用最长匹配口径。
+fn key_in_allowlist(key: &str) -> bool {
+    ALLOWED_CACHE_PREFIXES.iter().any(|p| key.starts_with(*p))
 }
 
 /// 批量读取各键值字节长度（string KV 的占用提示，适配说明见 get_hot_keys），
@@ -702,23 +718,52 @@ mod tests {
 
     #[test]
     fn get_names_retains_only_whitelisted_prefix_groups() {
-        // 模拟 get_names 分组结果：白名单组 + 非白名单组（如 rate_limit:/pwd_ver:）
+        // b235：旧测试手工塞 "sso:at:" 组名，没走真实 key_prefix ⇒ 假绿（真实键
+        // sso:at:xxx 被归到 "sso:" 后被 retain 丢弃）。改为喂真实键、走真实分组函数。
         let mut groups: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        for (name, count) in [
-            ("dict:", 3),
-            ("sys_config:", 2),
-            ("rate_limit:", 5),
-            ("pwd_ver:", 1),
-            ("sso:at:", 4),
+        for key in [
+            "dict:user:1",
+            "dict:user:2",
+            "dict:user:3",
+            "sys_config:site_name",
+            "sys_config:lang",
+            "sso:at:abc",
+            "sso:at:def",
+            "sso:user_at:1",
+            "sso:user_at:2",
+            "rate_limit:x",
+            "pwd_ver:y",
         ] {
-            groups.insert(name.to_string(), count);
+            *groups.entry(key_prefix(key)).or_insert(0) += 1;
         }
-        groups.retain(|name, _| ALLOWED_CACHE_PREFIXES.iter().any(|p| name.starts_with(p)));
-        assert!(groups.contains_key("dict:"));
-        assert!(groups.contains_key("sys_config:"));
-        assert!(groups.contains_key("sso:at:"));
-        assert!(!groups.contains_key("rate_limit:"));
+        groups.retain(|name, _| key_in_allowlist(name));
+        assert_eq!(groups.get("dict:"), Some(&3));
+        assert_eq!(groups.get("sys_config:"), Some(&2));
+        assert_eq!(
+            groups.get("sso:at:"),
+            Some(&2),
+            "SSO AT 缓存必须可见（旧实现归到 sso: 被丢弃 = 死行）"
+        );
+        assert_eq!(groups.get("sso:user_at:"), Some(&2));
+        assert!(!groups.contains_key("rate_limit:"), "非白名单前缀不得出现");
         assert!(!groups.contains_key("pwd_ver:"));
+        assert!(!groups.contains_key("sso:"), "不得出现首冒号的伪分组");
+    }
+
+    #[test]
+    fn key_prefix_matches_longest_allowlisted_prefix() {
+        // 分组函数的真实行为（对照旧测试 key_prefix_keeps_colon_and_falls_back_to_whole_key）：
+        // 白名单前缀按最长匹配命中 → 返回完整白名单前缀；未命中 → 首冒号回退。
+        assert_eq!(key_prefix("sso:at:abc"), "sso:at:");
+        assert_eq!(key_prefix("sso:user_at:1"), "sso:user_at:");
+        assert_eq!(key_prefix("dict:user:1"), "dict:");
+        assert_eq!(
+            key_prefix("rate_limit:x"),
+            "rate_limit:",
+            "非白名单仍回退首冒号供过滤"
+        );
+        assert!(key_in_allowlist("sso:at:abc"));
+        assert!(!key_in_allowlist("rate_limit:x"));
     }
 
     #[test]

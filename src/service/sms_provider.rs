@@ -556,8 +556,11 @@ impl TencentSmsProvider {
         });
         let payload = body.to_string();
 
-        let ts = chrono::Utc::now().timestamp();
-        let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        // b235：单点取时——ts 与 date 必须来自同一时刻。旧实现两次 Utc::now()，
+        // 恰跨 UTC 00:00:00 时 ts 属前一日、date 属次日 ⇒ 云端验签失败、短信投递丢失。
+        let now = chrono::Utc::now();
+        let ts = now.timestamp();
+        let date = now.format("%Y-%m-%d").to_string();
         let payload_hash = {
             let mut hasher = sha2::Sha256::new();
             hasher.update(payload.as_bytes());
@@ -647,6 +650,27 @@ impl Default for TencentSmsProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// b235：TC3 签名路径的 ts 与 date 必须来自同一 `Utc::now()` 快照。
+    /// 静态守卫扫本文件源码：若 `string_to_sign` 构造前出现两次 `Utc::now()` 即判红
+    /// （旧实现 ts/date 各取一次，跨 UTC 零点验签失败）。阿里云路径只取一次，作对照组。
+    #[test]
+    fn tc3_signature_uses_a_single_time_snapshot() {
+        let src = include_str!("sms_provider.rs");
+        // 生产段（排除 tests 模块自身）里 Utc::now() 必须恰好 2 次：阿里云 1 + TC3 1。
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let now_calls = prod.matches("chrono::Utc::now()").count();
+        assert_eq!(
+            now_calls, 2,
+            "生产段 Utc::now() 应恰好 2 次（阿里云 timestamp + TC3 单点快照），实际 {now_calls}；\
+             若 TC3 又拆成两次取时，跨 UTC 零点会验签失败"
+        );
+        // TC3 段：let now = Utc::now() 后 ts/date 都从 now 派生。
+        assert!(
+            prod.contains("let now = chrono::Utc::now()"),
+            "TC3 必须单点取时"
+        );
+    }
 
     /// 本地 listener 用例专用客户端：显式 `.no_proxy()`。
     ///
