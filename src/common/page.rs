@@ -467,6 +467,7 @@ mod tests {
     /// `((page_num - 1) as usize).saturating_mul(...)` 三种真实形态。
     fn raw_page_offset_hit(line: &str) -> bool {
         static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        static RE_SAT_SUB_1: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
         let re = RE.get_or_init(|| {
             // 允许字段访问形态（`query.page_num`）：真实代码就是这么写的，
             // 只认裸标识符会让判据对最常见的手算形态失明
@@ -475,7 +476,23 @@ mod tests {
             )
             .expect("正则必须可编译")
         });
+        // b229 P1：同族的 `.saturating_sub(1)` 形态曾整类逃逸——ai/service.rs 用
+        // `(page.saturating_sub(1)).saturating_mul(size)` 手算 offset，缺 i64::MAX 上钳，
+        // 超大 page 让 `offset as i64` 翻负 ⇒ SQL OFFSET 500。原判据只认 `(x - 1)`，
+        // 对 saturating_sub 形态全盲（控制组里那条"合法写法"其实恒不命中，是假控制）。
+        let sat_re = RE_SAT_SUB_1.get_or_init(|| {
+            regex::Regex::new(
+                r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\.saturating_sub\s*\(\s*1\s*\)",
+            )
+            .expect("正则必须可编译")
+        });
         for cap in re.captures_iter(line) {
+            let name = cap[1].to_lowercase();
+            if name.contains("page") || name.contains("num") {
+                return true;
+            }
+        }
+        for cap in sat_re.captures_iter(line) {
             let name = cap[1].to_lowercase();
             if name.contains("page") || name.contains("num") {
                 return true;
@@ -519,6 +536,9 @@ mod tests {
             "let (a, b) = ((num - 1) * size, size);",
             "((page_num - 1) as usize).saturating_mul(page_size),",
             "    (query.page_num - 1) * query.page_size,",
+            // b229：saturating_sub 同族（ai/service.rs 原手算形态）——必须被抓到
+            "let offset = (page.saturating_sub(1)).saturating_mul(size);",
+            "query.page_num.saturating_sub(1).saturating_mul(limit)",
         ] {
             assert!(raw_page_offset_hit(src), "手算分页形态必须被抓到: {src}");
         }
@@ -526,7 +546,9 @@ mod tests {
         for src in [
             "let off = crate::common::page::offset_of(page_num, limit);",
             "let (off, lim) = page_args(params.page_num, params.page_size);",
-            "page_num.saturating_sub(1).saturating_mul(limit)",
+            "let (offset, size) = page_args_capped(page, size, 100);",
+            "        .saturating_sub(1)",  // offset_of 内部的跨行写法（变量名不在同一行）
+            "index.saturating_sub(1)",  // 非分页变量
             "let start = today - Duration::days(days - 1);",
             ".gt(min_count - 1)",
             "let w = (cols - 1) * gap;",

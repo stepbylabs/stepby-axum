@@ -1696,7 +1696,7 @@ impl SysWebHookService {
             _ => None,
         };
         let end_time = match query.end_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
+            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_end(s)?),
             _ => None,
         };
         self.log_repo
@@ -1739,7 +1739,7 @@ impl SysWebHookService {
             _ => None,
         };
         let end_time = match query.end_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
+            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_end(s)?),
             _ => None,
         };
         let (rows, _) = self

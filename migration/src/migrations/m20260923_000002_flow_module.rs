@@ -18,6 +18,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use crate::IndexDdlExt;
+
 pub struct Migration;
 
 /// 判断当前数据库是否为 SQLite
@@ -506,30 +508,28 @@ async fn up_dept_leader_user_id(manager: &SchemaManager<'_>) -> Result<(), DbErr
 /// 索引（唯一索引含 biz_type + round_no；assignee 过滤索引供待办列表）
 async fn up_indexes(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
     let conn = manager.get_connection();
-    // mysql 不支持 CREATE INDEX IF NOT EXISTS；迁移由 seaql_migrations 保证只执行一次
-    let ine = if is_postgres(manager) || is_sqlite(manager) {
-        "IF NOT EXISTS "
-    } else {
-        ""
-    };
+    // b229：原实现靠方言前缀 `IF NOT EXISTS`（PG/SQLite）——但 MySQL 8.0 不支持该子句，
+    // 退化成裸 CREATE INDEX。正常路径由 seaql_migrations 记账只跑一次无碍，但 MySQL DDL
+    // 隐式提交（不随迁移事务回滚）：全新库首次迁移若在"建索引后、记账前"失败，重放时
+    // 索引已存在 ⇒ ERROR 1061 Duplicate key name ⇒ 迁移链卡死。改用三方言统一的幂等工具
+    // execute_index_ddl_ic（先探测存在性再建），去掉 ine 方言分支。
     let normal = [
         // 待办列表（assignee + status）
-        "idx_flow_task_assignee ON sys_flow_task (assignee_id, status)",
+        "CREATE INDEX idx_flow_task_assignee ON sys_flow_task (assignee_id, status)",
         // 超时扫描（status + due_at）
-        "idx_flow_task_due ON sys_flow_task (status, due_at)",
+        "CREATE INDEX idx_flow_task_due ON sys_flow_task (status, due_at)",
         // 流水时间线
-        "idx_flow_log_biz ON sys_flow_log (biz_type, biz_id, round_no)",
+        "CREATE INDEX idx_flow_log_biz ON sys_flow_log (biz_type, biz_id, round_no)",
         // 示例单据（发起人列表 + 状态过滤）
-        "idx_flow_doc_applicant ON flow_demo_doc (applicant_id, status)",
+        "CREATE INDEX idx_flow_doc_applicant ON flow_demo_doc (applicant_id, status)",
     ];
     for stmt in normal {
-        conn.execute_unprepared(&format!("CREATE INDEX {ine}{stmt}"))
-            .await?;
+        conn.execute_index_ddl_ic(stmt).await?;
     }
     // 幂等唯一键（V4-E1：biz_type + round_no 维度）
-    conn.execute_unprepared(&format!(
-        "CREATE UNIQUE INDEX {ine}uk_flow_task_biz ON sys_flow_task (biz_type, biz_id, round_no, node_seq, assignee_id)"
-    ))
+    conn.execute_index_ddl_ic(
+        "CREATE UNIQUE INDEX uk_flow_task_biz ON sys_flow_task (biz_type, biz_id, round_no, node_seq, assignee_id)",
+    )
     .await?;
     Ok(())
 }

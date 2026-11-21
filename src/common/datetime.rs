@@ -113,20 +113,26 @@ pub fn parse_query_date(s: &str) -> Result<NaiveDateTime, ServiceError> {
     })
 }
 
-/// 把**清理/删除区间的 end 入参**解析为"含用户指定最后一格"的 UTC 上界（供 `lte(end)` 用）。
+/// 把**任意区间 end 入参**（查询过滤 / 清理删除）解析为"含用户指定最后一格"的 UTC 上界
+/// （供 `lte(end)` 用）。这是所有 end 边界的**单一事实源**（b229 P1）。
 ///
-/// 为什么要有独立函数（b221 P1）：区间**清理**（物理删除 + 防篡改锚点，不可逆）与区间
-/// **查询过滤**对 end 的语义不同——
-/// - 查询过滤：end 是什么就筛到什么，`parse_query_date` 直接用；
-/// - 清理：用户传纯日期 `2026-10-02` 的意图是"清理 10-02 全天"，必须把上界扩到当天末尾；
-///   传完整时刻 `2026-10-02 23:59:59` 的意图是"精确到这一秒"，只能扩到这一秒末尾。
+/// 语义（对纯日期与完整时刻两种前端取值分别正确）：
+/// - 用户传纯日期 `2026-10-02`（`value-format="YYYY-MM-DD"` 的 user/dict/config 等视图）：
+///   意图是"筛到/处理 10-02 全天"，上界扩到当天末尾 `23:59:59.999…`；
+/// - 用户传完整时刻 `2026-10-02 23:59:59`（operlog/logininfor 等视图）：
+///   意图是"精确到这一秒"，上界扩到该秒末 `23:59:59.999…`。
+///
+/// b229 P1：此前只有**清理**入口走这套语义（`parse_cleanup_end`，b221 建），
+/// **查询过滤**路径仍把 end 直连 `parse_query_date`——纯日期 end 被解析成当日零点，
+/// `lte(零点)` 漏掉整个结束日（user/dict/config/backup/task/role/gen 等纯日期视图全部中招，
+/// 导出复用同一路径同样漏数据）。查询 end 与清理 end 的语义本应一致：都是"用户指定的最后一格"，
+/// 故把该实现提升为所有 end 入参的公共出口，查询侧不得再直连 `parse_query_date`。
 ///
 /// b218 前 `parse_query_date` 只认纯日期，operlog 清理靠无条件 `+1day` 表达"含全天"；
 /// b218 放宽它接受完整时刻后，`+1day` 会把完整时刻多延一整天 ⇒ 物理多删一天且不可逆。
-/// 同时 frontendError/logininfor 两个同类清理入口**没有** `+1day`，纯日期 end 只删零点一瞬、
-/// 漏掉全天。三处口径各自为政。本函数把"含全天/含该秒"收敛为唯一事实源，三个清理入口共用，
-/// 杜绝再次漂移。返回的上界可直接喂 `lte()`；若调用方用 `lt()`，传 `上界 + 1ns`。
-pub fn parse_cleanup_end(s: &str) -> Result<NaiveDateTime, ServiceError> {
+/// 本函数按"纯日期 +1day / 完整时刻 +1s"区分，杜绝漂移。返回上界可直接喂 `lte()`；
+/// 若调用方用 `lt()`，传 `上界 + 1ns`。
+pub fn parse_query_end(s: &str) -> Result<NaiveDateTime, ServiceError> {
     let base = parse_query_date(s)?;
     let last_unit = if parse_local_date_to_utc_naive(s).is_some() {
         chrono::Duration::days(1) // 纯日期：次日零点（不含）⇒ lte 上界是当天 23:59:59.999…
@@ -134,6 +140,12 @@ pub fn parse_cleanup_end(s: &str) -> Result<NaiveDateTime, ServiceError> {
         chrono::Duration::seconds(1) // 完整时刻：该秒+1s（不含）⇒ lte 上界是该秒末
     };
     Ok(base + last_unit - chrono::Duration::nanoseconds(1))
+}
+
+/// 清理/删除区间的 end 入参——语义与查询 end 完全相同，委托 [`parse_query_end`] 单一事实源。
+/// 保留此名字以兼容 b221 的三个清理入口，杜绝两套实现漂移。
+pub fn parse_cleanup_end(s: &str) -> Result<NaiveDateTime, ServiceError> {
+    parse_query_end(s)
 }
 
 /// 序列化 NaiveDateTime 为 RFC3339 `2026-01-01T00:00:00Z`（UTC 语义，补 Z 使所有 JSON 消费者按 UTC 解析）
@@ -789,6 +801,62 @@ mod tests {
         let early = parse_cleanup_end("2026-10-04 08:00:00").unwrap();
         assert!(early < pure && early > day_start);
         assert_eq!(parse_cleanup_end("2026-13-40").unwrap_err().code, 400);
+    }
+
+    /// b229 P1：查询 end 与清理 end 共用单一事实源。纯日期 end 必须落在当天末，
+    /// 绝不是当日零点（否则 `lte(end)` 漏掉整个结束日）。
+    #[test]
+    fn test_parse_query_end_is_single_source_and_includes_whole_day() {
+        let day_start = parse_query_date("2026-10-04").unwrap();
+        let query_end = parse_query_end("2026-10-04").unwrap();
+        // 与清理出口同值（单一事实源，摘掉委托立即红）
+        assert_eq!(query_end, parse_cleanup_end("2026-10-04").unwrap());
+        // 纯日期 end 必须 > 当日零点（D1 缺陷反面：`lte(零点)` 漏整天）
+        assert!(query_end > day_start, "纯日期 end 必须含全天而非停在零点");
+        // 恰好落在次日零点前一纳秒
+        assert_eq!(
+            query_end,
+            parse_query_date("2026-10-05").unwrap() - chrono::Duration::nanoseconds(1)
+        );
+        // 完整时刻 end 该秒末，与纯日期 end 等价（都是当天末）
+        assert_eq!(
+            parse_query_end("2026-10-04 23:59:59").unwrap(),
+            query_end
+        );
+        assert_eq!(parse_query_end("2026-13-40").unwrap_err().code, 400);
+    }
+
+    /// b229 P1 形状锁：所有**查询** end_time 分支必须走 `parse_query_end`（含尾上界），
+    /// 不得直连 `parse_query_date`（纯日期会被截成当日零点、`lte` 漏掉整个结束日）。
+    /// 清理路径的 end 走 `parse_cleanup_end`（现委托 parse_query_end），同族已收敛。
+    /// 采集面 = service/*.rs 全部生产码；体量下限防止扫描器塌成"扫不到=没有违规"。
+    #[test]
+    fn query_end_branch_never_uses_parse_query_date() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/service");
+        let files = collect_rs(&root);
+        assert!(files.len() >= 50, "采集面塌了（service/*.rs 不足 50 个）：{:?}", files.len());
+        let mut hits = Vec::new();
+        for f in &files {
+            let text = std::fs::read_to_string(f).expect("service 源码必须可读");
+            let lines = strip_comments(&text);
+            let v: Vec<&str> = lines.lines().collect();
+            for (i, line) in v.iter().enumerate() {
+                if line.contains("end_time.as_deref()") && line.contains("match") {
+                    // 该 match 块的分支体在随后 4 行内
+                    for body in v.iter().skip(i + 1).take(4) {
+                        if body.contains("parse_query_date") {
+                            hits.push(format!("{}:{} {}", f.display(), i + 1, body.trim()));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "查询 end 分支必须走 parse_query_end（含全天/含该秒），不得直连 parse_query_date：\n{}",
+            hits.join("\n")
+        );
     }
 
     #[test]

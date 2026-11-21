@@ -934,7 +934,7 @@ impl SysUserService {
             _ => None,
         };
         let end = match query.end_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
+            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_end(s)?),
             _ => None,
         };
 
@@ -1220,7 +1220,7 @@ impl SysUserService {
             _ => None,
         };
         let end = match query.end_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
+            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_end(s)?),
             _ => None,
         };
 

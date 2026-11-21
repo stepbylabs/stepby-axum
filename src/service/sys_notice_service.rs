@@ -372,7 +372,7 @@ impl SysNoticeService {
             None => None,
         };
         let end = match query.end_time.as_deref() {
-            Some(s) => Some(crate::common::datetime::parse_query_date(s)?),
+            Some(s) => Some(crate::common::datetime::parse_query_end(s)?),
             None => None,
         };
         // 枚举位先过白名单：非法值 400（不得静默当成"未填"，否则前端的筛选又变成一个

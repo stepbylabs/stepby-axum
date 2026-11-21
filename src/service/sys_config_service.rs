@@ -535,7 +535,7 @@ impl SysConfigService {
             _ => None,
         };
         let end = match query.end_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
+            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_end(s)?),
             _ => None,
         };
 
@@ -1068,7 +1068,7 @@ impl SysConfigService {
             _ => None,
         };
         let end = match query.end_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
+            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_end(s)?),
             _ => None,
         };
 
@@ -1263,5 +1263,62 @@ mod tests {
         );
         // best-effort 档不得 panic / 不得上抛（只留 WARN）
         svc.refresh_cache_best_effort("test").await;
+    }
+
+    /// b229 D1：纯日期 end 必须含整个结束日。插入 10:00 落在结束日当天的行，
+    /// 用 `begin=end="2026-10-04"`（纯日期，前端 `value-format="YYYY-MM-DD"` 的真实形态）
+    /// 查询，断言当天行被返回。改回 `parse_query_date` 时 end 被截成 10-04 00:00，
+    /// 10-04 10:00 那行会被 `lte` 排除 ⇒ 测试红。
+    #[tokio::test]
+    async fn pure_date_end_includes_whole_end_day() {
+        use super::ConfigQueryDto;
+        use crate::common::page::{default_page_num, default_page_size};
+        use crate::repository::test_support::migrated_db;
+        use sea_orm::ConnectionTrait;
+        use crate::shared_store::{LocalStore, SharedStore};
+        use std::sync::Arc;
+
+        let db = migrated_db().await.expect("迁移后的临时库");
+        // 用 raw SQL 指定历史 create_time（ActiveModel 的 before_save 会用 now 覆盖）
+        for (key, day) in [
+            ("b229-end-before", "2026-10-03"),
+            ("b229-end-onday", "2026-10-04"),
+            ("b229-end-after", "2026-10-05"),
+        ] {
+            let sql = format!(
+                "INSERT INTO sys_config (tenant_id, config_id, config_name, config_key, config_value, \
+                 config_type, scope, tenant_editable, visible_to_tenant, create_by, create_time, \
+                 update_by, update_time, remark) VALUES \
+                 (0, NULL, '{key}', '{key}', 'v', 'N', 'platform_default', '0', '1', 'seed', \
+                 '{day} 10:00:00', 'seed', '{day} 10:00:00', '')"
+            );
+            db.execute_unprepared(&sql)
+                .await
+                .expect("插入带指定 create_time 的配置行");
+        }
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let svc = SysConfigService::new(db, store);
+        let (rows, _) = svc
+            .get_config_page(
+                ConfigQueryDto {
+                    page_num: default_page_num(),
+                    page_size: default_page_size(),
+                    order_by_column: None,
+                    is_asc: None,
+                    config_name: None,
+                    config_key: Some("b229-end-".to_string()),
+                    config_type: None,
+                    begin_time: Some("2026-10-04".to_string()),
+                    end_time: Some("2026-10-04".to_string()),
+                },
+                None,
+            )
+            .await
+            .expect("纯日期 end 查询不应报错");
+        let keys: Vec<&str> = rows.iter().map(|r| r.config_key.as_str()).collect();
+        assert_eq!(
+            keys, vec!["b229-end-onday"],
+            "纯日期 end=2026-10-04 必须含当天 10:00 的行；若 end 被截成当日零点则此处为空（D1 缺陷）"
+        );
     }
 }

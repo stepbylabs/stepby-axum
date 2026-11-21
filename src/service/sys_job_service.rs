@@ -841,7 +841,7 @@ impl SysJobService {
                     _ => None,
                 },
                 match query.end_time.as_deref() {
-                    Some(v) if !v.is_empty() => Some(crate::common::datetime::parse_query_date(v)?),
+                    Some(v) if !v.is_empty() => Some(crate::common::datetime::parse_query_end(v)?),
                     _ => None,
                 },
                 tenant_scope,
@@ -998,7 +998,7 @@ impl SysJobService {
                     _ => None,
                 },
                 match query.end_time.as_deref() {
-                    Some(v) if !v.is_empty() => Some(crate::common::datetime::parse_query_date(v)?),
+                    Some(v) if !v.is_empty() => Some(crate::common::datetime::parse_query_end(v)?),
                     _ => None,
                 },
                 tenant_scope,

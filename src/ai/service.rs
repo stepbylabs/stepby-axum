@@ -356,8 +356,11 @@ impl AiService {
         size: u64,
     ) -> Result<(Vec<serde_json::Value>, i64), anyhow::Error> {
         let backend = self.db.get_database_backend();
-        let size = size.clamp(1, 100);
-        let offset = (page.saturating_sub(1)).saturating_mul(size);
+        // b229 P1：offset 必须走单一事实源 page_args_capped——它除了钳页大小，还把
+        // offset 饱和到 i64::MAX。旧手算 `(page-1)*size` 虽 saturating_mul 防了 u64 回绕，
+        // 但缺 i64::MAX 上钳：page 极大时 offset as i64 翻成负数 ⇒ SQL `OFFSET -N` 500，
+        // 而"深到不存在的页"正确语义是空集。
+        let (offset, size) = crate::common::page::page_args_capped(page, size, 100);
         let total_row = self
             .db
             .query_one_raw(crate::common::sql_dialect::stmt(
@@ -405,8 +408,9 @@ impl AiService {
         page: u64,
         size: u64,
     ) -> Result<(Vec<serde_json::Value>, i64), anyhow::Error> {
-        let size = size.clamp(1, 100);
-        let offset = (page.saturating_sub(1)).saturating_mul(size);
+        // b229 P1：同 list_my_history——offset 走 page_args_capped 饱和到 i64::MAX，
+        // 深页返回空集而非 `OFFSET -N` 500。
+        let (offset, size) = crate::common::page::page_args_capped(page, size, 100);
         self.query_admin_history(caller_tid, tenant_filter, offset, size)
             .await
     }

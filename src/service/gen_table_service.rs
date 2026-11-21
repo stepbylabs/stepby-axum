@@ -621,7 +621,7 @@ impl GenTableService {
             None => None,
         };
         let end = match query.end_time.as_deref() {
-            Some(s) => Some(crate::common::datetime::parse_query_date(s)?),
+            Some(s) => Some(crate::common::datetime::parse_query_end(s)?),
             None => None,
         };
 
