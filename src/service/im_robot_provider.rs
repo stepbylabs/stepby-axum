@@ -68,35 +68,31 @@ pub fn build_robot_body(content: &str) -> serde_json::Value {
     json!({ "msgtype": "text", "text": { "content": content } })
 }
 
-/// percent-encode base64 中的 URL 保留字符（钉钉要求 sign 做 urlEncode；
-/// 手写最小实现——与 sms_provider 的 pop_encode 同风格，避免引入额外依赖）
-fn encode_base64_for_url(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'+' => out.push_str("%2B"),
-            b'/' => out.push_str("%2F"),
-            b'=' => out.push_str("%3D"),
-            _ => out.push(b as char),
-        }
-    }
-    out
-}
-
-/// 钉钉加签 URL：`{webhookUrl}&timestamp={ms}&sign={urlencode(base64(hmac-sha256(secret, "{ts}\n{secret}")))}`
+/// 钉钉加签 URL：`{webhookUrl}?/&timestamp={ms}&sign={urlencode(base64(hmac-sha256(secret, "{ts}\n{secret}")))}`
 ///
-/// webhookUrl 已含 `access_token=...` 查询参数，故追加用 `&`。
-pub fn dingtalk_signed_url(webhook_url: &str, secret: &str, timestamp_ms: u64) -> String {
+/// b217 B1：旧实现硬编码 `&` 拼 `timestamp`/`sign`，隐含"webhookUrl 必带 `?access_token=`"这一
+/// 未经验证的假设——配置层只做 SSRF 校验，并不保证 URL 带 query；不带 query 时参数被拼进
+/// path（`…/send&timestamp=…`）⇒ 投递必失败。改为用 `url::Url::query_pairs_mut()` 追加，
+/// 由 URL 类型按"有无 query"自动选 `?`/`&`，并对 base64 保留字符做正确的 form-urlencode
+/// （`+`→`%2B`、`/`→`%2F`、`=`→`%3D`），移除手写 encode 副本（单一事实源）。
+/// 非法 URL ⇒ `Err` fail-closed（配置坏不得静默发出错误投递），而非 panic。
+pub fn dingtalk_signed_url(
+    webhook_url: &str,
+    secret: &str,
+    timestamp_ms: u64,
+) -> Result<String, String> {
     let string_to_sign = format!("{timestamp_ms}\n{secret}");
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
         .expect("HMAC 接受任意长度 key，不变量不可能失败");
     mac.update(string_to_sign.as_bytes());
     use base64::Engine as _;
     let sign = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
-    format!(
-        "{webhook_url}&timestamp={timestamp_ms}&sign={}",
-        encode_base64_for_url(&sign)
-    )
+    let mut url = url::Url::parse(webhook_url)
+        .map_err(|e| format!("钉钉 webhook URL 非法，无法加签投递：{e}"))?;
+    url.query_pairs_mut()
+        .append_pair("timestamp", &timestamp_ms.to_string())
+        .append_pair("sign", &sign);
+    Ok(url.to_string())
 }
 
 /// 解析机器人响应 errcode（0 = 成功）
@@ -221,7 +217,7 @@ impl DingTalkRobotProvider {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
-                dingtalk_signed_url(&cfg.webhook_url, secret, ts)
+                dingtalk_signed_url(&cfg.webhook_url, secret, ts)?
             }
             None => cfg.webhook_url.clone(),
         };
@@ -282,13 +278,15 @@ mod tests {
             "https://oapi.dingtalk.com/robot/send?access_token=ABC",
             "SEC7d9cf6",
             1_791_500_000_000,
-        );
+        )
+        .unwrap();
         // 确定性：同参重算一致
         let again = dingtalk_signed_url(
             "https://oapi.dingtalk.com/robot/send?access_token=ABC",
             "SEC7d9cf6",
             1_791_500_000_000,
-        );
+        )
+        .unwrap();
         assert_eq!(url, again);
         // 形状：timestamp + sign 追加；base64 保留字符被 percent-encode
         assert!(url.starts_with(
@@ -301,8 +299,38 @@ mod tests {
             "https://oapi.dingtalk.com/robot/send?access_token=ABC",
             "SEC-other",
             1_791_500_000_000,
-        );
+        )
+        .unwrap();
         assert_ne!(url, other);
+    }
+
+    /// b217 B1 证伪：webhookUrl 不带 query 时参数必须进 query（`?`），不得拼进 path（`&`）。
+    #[test]
+    fn test_dingtalk_signed_url_without_existing_query() {
+        let url = dingtalk_signed_url(
+            "https://oapi.dingtalk.com/robot/send",
+            "SEC7d9cf6",
+            1_791_500_000_000,
+        )
+        .unwrap();
+        assert!(
+            url.starts_with("https://oapi.dingtalk.com/robot/send?timestamp=1791500000000&sign="),
+            "无 query 的 webhook 必须用 ? 起始 query，实际: {url}"
+        );
+        let parsed = url::Url::parse(&url).unwrap();
+        let pairs: Vec<(String, String)> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(pairs.len(), 2, "query 必须恰好两个参数: {pairs:?}");
+        assert_eq!(pairs[0].0, "timestamp");
+        assert_eq!(pairs[0].1, "1791500000000");
+        assert_eq!(pairs[1].0, "sign");
+        // 解码后 sign 是标准 base64（含 +//= 之一），证明 percent-encode 后仍可还原
+        assert!(pairs[1].1.contains('+') || pairs[1].1.contains('/') || pairs[1].1.ends_with('='));
+    }
+
+    /// 非法 URL fail-closed：不得 panic、不得静默产出错误 URL。
+    #[test]
+    fn test_dingtalk_signed_url_rejects_invalid_url() {
+        assert!(dingtalk_signed_url("not a url", "SEC", 1).is_err());
     }
 
     #[test]
