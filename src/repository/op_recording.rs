@@ -39,14 +39,14 @@ use crate::repository::base::BaseRepository;
 /// 情况下仍是分钟级（回放本身还有重活闸与逐步超时）。
 ///
 /// 上限不由 service/middleware 各自持有一份：
-/// 上限的**权威判定**只在 [`OpRecordingRepository::append_step_once`] 的事务内做
+/// 上限的**权威判定**只在 `OpRecordingRepository::append_step_once` 的事务内做
 /// （`step_count < MAX` 的条件更新 + rows_affected），两条入口（手动追加 / HTTP 采集）
 /// 都经此闸，因此并发下不可能各自读到旧快照、双双通过而突破硬顶。
 /// service 层 `pub use` 本常量仅供判空文案与导入预检，不再作为写入判据。
 pub const MAX_STEPS_PER_RECORDING: i32 = 200;
 
 /// 条件更新未推进（0 行）时返回的专用错误标记：表示"已满或已归档"。
-/// 用 `DbErr::Custom` 承载语义，service 层用 [`is_step_limit_error`] 识别并翻成 400；
+/// 用 `DbErr::Custom` 承载语义，service 层用 `is_step_limit_error` 识别并翻成 400；
 /// 不复用通用 `RecordNotUpdated`——后者在 `From<DbErr>` 里映射成 404，会误导调用方。
 pub(crate) const STEP_SLOT_FULL_TAG: &str = "op_recording_step_slot_full";
 
@@ -199,8 +199,8 @@ impl OpRecordingRepository {
     /// 撞唯一索引（并发抢同一个 seq）时**重试一次**；第二次仍撞则把错误上抛，
     /// 由服务层翻成可读的 409 而不是 500。
     ///
-    /// 「已满 / 已归档」由事务内的条件更新判定（见 [`Self::append_step_once`]），
-    /// 返回带 [`STEP_SLOT_FULL_TAG`] 的错误，**不重试**（重试不可能改变已满的事实），
+    /// 「已满 / 已归档」由事务内的条件更新判定（见 `Self::append_step_once`），
+    /// 返回带 `STEP_SLOT_FULL_TAG` 的错误，**不重试**（重试不可能改变已满的事实），
     /// 由 service 层翻成 400。
     pub async fn append_step(
         &self,
