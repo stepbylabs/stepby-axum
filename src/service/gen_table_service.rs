@@ -617,12 +617,12 @@ impl GenTableService {
         });
 
         let begin = match query.begin_time.as_deref() {
-            Some(s) => Some(crate::common::datetime::parse_query_date(s)?),
-            None => None,
+            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
+            _ => None,
         };
         let end = match query.end_time.as_deref() {
-            Some(s) => Some(crate::common::datetime::parse_query_end(s)?),
-            None => None,
+            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_end(s)?),
+            _ => None,
         };
 
         let (rows, total) = self

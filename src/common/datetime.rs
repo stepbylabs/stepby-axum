@@ -1004,4 +1004,50 @@ mod tests {
         // 非法串 → 解析失败（不静默降级为清空）
         assert!(serde_json::from_str::<Dto>(r#"{"expire_time":"garbage"}"#).is_err());
     }
+
+    /// b233 B1：所有查询日期解析点必须挡住空串。
+    ///
+    /// 前端 daterange 清空会发空串（同 `deserialize_double_opt` 的兼容语义），而
+    /// `parse_query_date("")` 返回 400。历史上 36 处用 `Some(s) if !s.is_empty()` 守卫，
+    /// 但 gen_table/dict×2/notice 共 8 处漏网 ⇒ 用户清空日期筛选就报 400。
+    /// 判据取真源码：service 目录下任何 `Some(x) => Some(...parse_query_...)` 的无守卫
+    /// match arm 一律判红；合法形态有三种——`if !x.is_empty()` 守卫、`.filter(|s| !s.trim()
+    /// .is_empty())` 前置过滤、或测试夹具字符串。
+    #[test]
+    fn all_query_date_parse_arms_guard_empty_string() {
+        let service_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/service");
+        let mut offenders: Vec<String> = Vec::new();
+        for entry in
+            std::fs::read_dir(&service_dir).expect("service 目录必须可读（读不到不得当成没有违例）")
+        {
+            let path = entry.expect("目录项必须可读").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("service 源码必须可读");
+            // 只取生产段（排除 #[cfg(test)] 夹具里故意构造的坏形状）
+            let prod = text.split("#[cfg(test)]").next().unwrap_or(&text);
+            for (i, line) in prod.lines().enumerate() {
+                let l = line.trim();
+                // 无守卫的 match arm：Some(x) => Some(... parse_query_date/end(x) ...)
+                if l.starts_with("Some(")
+                    && l.contains("=> Some(")
+                    && (l.contains("parse_query_date(") || l.contains("parse_query_end("))
+                    && !l.contains("is_empty()")
+                {
+                    offenders.push(format!(
+                        "{}:{}: {}",
+                        path.file_name().unwrap().to_string_lossy(),
+                        i + 1,
+                        l
+                    ));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "查询日期解析存在无空串守卫的 match arm（清空日期筛选会 400）：\n{}",
+            offenders.join("\n")
+        );
+    }
 }

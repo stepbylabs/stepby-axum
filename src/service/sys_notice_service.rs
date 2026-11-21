@@ -368,12 +368,12 @@ impl SysNoticeService {
         });
 
         let begin = match query.begin_time.as_deref() {
-            Some(s) => Some(crate::common::datetime::parse_query_date(s)?),
-            None => None,
+            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
+            _ => None,
         };
         let end = match query.end_time.as_deref() {
-            Some(s) => Some(crate::common::datetime::parse_query_end(s)?),
-            None => None,
+            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_end(s)?),
+            _ => None,
         };
         // 枚举位先过白名单：非法值 400（不得静默当成"未填"，否则前端的筛选又变成一个
         // "选了值、发了请求、列表一条没少"的假控件——status 原本的处境正是如此）
