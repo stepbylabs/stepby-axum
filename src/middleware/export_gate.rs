@@ -40,12 +40,19 @@ pub async fn export_gate_middleware(req: Request, next: Next) -> Result<Response
 mod tests {
     use super::*;
 
-    /// 路由表是**唯一采集面**：从**全部生产 `.rs`** 的 `.route("…")` 注册里抓 `/export`，
-    /// 逐条过判据；少于 17 条即拒绝判据（扫不全 ≠ 没缺口）。
+    /// 路由表是**唯一采集面**：从**全部生产 `.rs`** 的 `.route("…")` 注册里抓路由，
+    /// 逐条过判据；少于 17 条 `/export` 即拒绝判据（扫不全 ≠ 没缺口）。
     ///
     /// 采集面为什么不是 `src/router/*.rs`：b98 新增的 `/system/audit-change/export`
     /// 注册在 `src/audit/router.rs`——按目录枚举的旧采集面看不见它，而"新增导出端点
     /// 沿用命名即自动进闸"这条承诺正是靠这份采集面兑现的。
+    ///
+    /// b245：原实现只把 `ends_with("/export")` 的路由收进 `paths`，再逐条
+    /// `assert!(is_export_path(p))`——`is_export_path` 就是 `ends_with("/export")`，
+    /// 这条断言**恒真**，永远抓不到"新增了一个导出端点但没按 `/export` 命名"这条它
+    /// 声称要防的情况。改为收集**所有含 export 的路由**，要求每条要么符合 `/export`
+    /// 后缀（自动进闸）、要么在具名豁免表里带理由——这样任何新增的非规范导出端点
+    /// 都会在测试里显式fail，逼其要么改命名、要么登记理由。
     #[test]
     fn export_path_predicate_covers_registered_routes() {
         use crate::common::prod_scan::{Scan, prod_files};
@@ -63,26 +70,50 @@ mod tests {
                 };
                 let Some(end) = rest.find('"') else { continue };
                 let p = &rest[..end];
-                if p.ends_with("/export") {
+                // b245：收全部含 export 的路由（不再只收 /export 后缀）——否则下面
+                // 的断言恒真。非规范命名正是要被这条测试抓出来的东西。
+                if p.to_ascii_lowercase().contains("export") {
                     paths.push(p.to_string());
                 }
             }
         }
         paths.sort();
         paths.dedup();
+        let conforming: Vec<&String> = paths.iter().filter(|p| is_export_path(p)).collect();
         assert!(
-            paths.len() >= 17,
+            conforming.len() >= 17,
             "导出路由采集面只有 {} 条（<17 ⇒ 扫描器走偏，不得据此判通过）: {paths:?}",
-            paths.len()
+            conforming.len()
         );
-        for p in &paths {
-            assert!(is_export_path(p), "导出路由不在前置闸采集面: {p}");
-        }
         // 采集面必须真的伸到 `src/router/` 之外（否则下限一改就退回旧盲区）。
         assert!(
             paths.iter().any(|p| p == "/system/audit-change/export"),
             "`src/audit/router.rs` 的导出端点不在采集面里: {paths:?}"
         );
+
+        // 非规范命名的 export 路由必须逐条登记理由。两类合法例外：
+        //  - backup 导出是流式 JSON 数据包，走自己的 `backup:{tid}:{uid}` 写锁与
+        //    request_timeout 流式档，不是 ExcelExport 资源族，不该进 excel 前置闸；
+        // 其余任何含 export 却不以 /export 结尾的路由都会在这里 fail，逼新增端点
+        // 要么改命名进闸、要么带着理由显式登记（假入口不得静默溜过前置背压）。
+        const NONCONFORMING_EXEMPT: &[&str] = &[
+            "/system/backup/self-export",
+            "/system/backup/tenant-export/{tenantId}",
+        ];
+        let nonconforming: Vec<&String> = paths.iter().filter(|p| !is_export_path(p)).collect();
+        for p in &nonconforming {
+            assert!(
+                NONCONFORMING_EXEMPT.contains(&p.as_str()),
+                "含 export 却未以 /export 结尾、且未登记豁免的路由：{p}；请改名为 /export 后缀，或在 NONCONFORMING_EXEMPT 登记理由"
+            );
+        }
+        // 豁免表不得腐化：登记的每条都必须在真实路由面里（删了端点仍留豁免 = 假登记）。
+        for &p in NONCONFORMING_EXEMPT {
+            assert!(
+                paths.iter().any(|x| x == p),
+                "NONCONFORMING_EXEMPT 登记的路由已不存在（豁免腐化）：{p}"
+            );
+        }
 
         // 反证：相似但非导出路径不得被误伤（后缀判据只认 `/export` 整段）
         for p in [
