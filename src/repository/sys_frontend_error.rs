@@ -33,14 +33,15 @@ pub struct SysFrontendErrorRepository {
 }
 
 impl SysFrontendErrorRepository {
+    /// 数据库句柄（服务层需要开启事务时使用）。
+    pub fn db(&self) -> &DatabaseConnection {
+        self.base.db()
+    }
+
     pub fn new(db: DatabaseConnection) -> Self {
         Self {
             base: BaseRepository::new(db),
         }
-    }
-
-    pub fn db(&self) -> &DatabaseConnection {
-        self.base.db()
     }
 
     /// 按 id 查询单条
@@ -183,6 +184,22 @@ impl SysFrontendErrorRepository {
         tenant_scope: Option<i64>,
         filter: SourceFilter<'_>,
     ) -> Result<u64, DbErr> {
+        self.delete_older_than_sources_conn(self.base.db(), cutoff, tenant_scope, filter)
+            .await
+    }
+
+    /// 按时间 + 来源集合删除（指定连接版，b271）：供「vital / 其余」两档清理在**同一事务**
+    /// 内提交——改造前两条 DELETE 各自提交，第二条失败时第一条已落库而函数返回 Err，
+    /// 清理结果不可重放，计数也与真实清理量不一致。
+    ///
+    /// 谓词与 [`Self::delete_older_than_sources`] 共用本实现（两条路径不得各写一份）。
+    pub async fn delete_older_than_sources_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        cutoff: NaiveDateTime,
+        tenant_scope: Option<i64>,
+        filter: SourceFilter<'_>,
+    ) -> Result<u64, DbErr> {
         let sources: &[String] = match filter {
             SourceFilter::Only(v) | SourceFilter::Except(v) => v,
         };
@@ -197,7 +214,7 @@ impl SysFrontendErrorRepository {
         if let Some(t) = tenant_scope {
             query = query.filter(Column::TenantId.eq(t));
         }
-        let result = query.exec(self.base.db()).await?;
+        let result = query.exec(conn).await?;
         Ok(result.rows_affected)
     }
 

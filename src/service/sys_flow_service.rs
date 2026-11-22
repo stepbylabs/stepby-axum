@@ -1147,14 +1147,15 @@ impl SysFlowService {
         let dept_id = user.dept_id;
         let applicant_tid = user.tenant_id;
 
-        // 绑定已发布版本（租户可引用平台图 tid=0 与本租户图；版本快照 = is_latest 行）
-        let def = crate::entity::prelude::FlowDefinition::find()
-            .filter(crate::entity::flow_definition::Column::FlowCode.eq(dto.flow_code.as_str()))
-            .filter(crate::entity::flow_definition::Column::IsLatest.eq("1"))
-            .filter(crate::entity::flow_definition::Column::Status.eq("1"))
-            .filter(crate::entity::flow_definition::Column::DelFlag.eq("0"))
-            .filter(crate::entity::flow_definition::Column::TenantId.is_in(vec![0, applicant_tid]))
-            .one(&self.db)
+        // 绑定已发布版本（版本快照 = is_latest 行）。
+        //
+        // 多租户优先级（b271）：**本租户图覆盖平台图**。改造前把 `tenant_id IN (0, tid)`
+        // 交给 `.one()`（`LIMIT 1`）而**没有 ORDER BY**：平台种子图 `demo_v2` 与租户自建
+        // 同 code 图并存时，取哪一行由数据库扫描顺序决定 ⇒ 租户可能被静默绑到平台图
+        // （节点/审批人与租户配置不符），或反过来让平台租户误用租户图。
+        // 这里改成两条显式查询：先本租户、未命中再平台；平台租户（tid=0）只有一条路。
+        let def = self
+            .find_published_definition(&dto.flow_code, applicant_tid)
             .await?
             .ok_or_else(|| {
                 ServiceError::not_found(&crate::tr!("error.flow.graph_not_published"))
@@ -3125,6 +3126,35 @@ impl SysFlowService {
             .find_by_id(task_id)
             .await?
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.flow.task_not_found")))
+    }
+
+    /// 已发布流程定义的**唯一解析入口**：本租户图优先，未命中回落平台图。
+    ///
+    /// 为什么不是一条 `tenant_id IN (0, tid)` 的查询：`.one()` 是 `LIMIT 1` 且没有
+    /// `ORDER BY`，两行并存时结果不可预期；而"租户覆盖平台"是配置域（`sys_config`
+    /// 生效视图）已有的明确语义，审批链必须同一口径。平台租户（`tid = 0`）只查一次。
+    async fn find_published_definition(
+        &self,
+        flow_code: &str,
+        tenant_tid: i64,
+    ) -> Result<Option<crate::entity::flow_definition::Model>, ServiceError> {
+        use crate::entity::flow_definition::Column as DefCol;
+        let query = |tid: i64| {
+            crate::entity::prelude::FlowDefinition::find()
+                .filter(DefCol::FlowCode.eq(flow_code))
+                .filter(DefCol::IsLatest.eq("1"))
+                .filter(DefCol::Status.eq("1"))
+                .filter(DefCol::DelFlag.eq("0"))
+                .filter(DefCol::TenantId.eq(tid))
+                .one(&self.db)
+        };
+        if let Some(def) = query(tenant_tid).await? {
+            return Ok(Some(def));
+        }
+        if tenant_tid != 0 {
+            return query(0).await.map_err(ServiceError::from);
+        }
+        Ok(None)
     }
 
     async fn doc_by_id(&self, doc_id: i64) -> Result<flow_demo_doc::Model, ServiceError> {

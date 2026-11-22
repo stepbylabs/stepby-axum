@@ -364,19 +364,55 @@ async fn search_config(
     pattern: &str,
 ) -> Result<Vec<GlobalSearchItem>, sea_orm::DbErr> {
     use sys_config::Column as Col;
-    let mut query = sys_config::Entity::find().filter(
-        sea_orm::Condition::any()
-            .add(fuzzy_like(Col::ConfigKey, pattern))
-            .add(fuzzy_like(Col::ConfigName, pattern)),
-    );
-    if let Some(tid) = tenant_scope {
-        query = query.filter(Col::TenantId.eq(tid));
-    }
-    let rows = query
-        .order_by_asc(Col::ConfigId)
-        .limit(PER_DOMAIN_CAP)
-        .all(db)
-        .await?;
+    // 租户口径必须与**配置列表/按键读取的生效视图**一致（b271）：
+    // `find_effective_all` / `find_effective_page` 的可见面是
+    // 「本租户自己的行（含 tenant_private）+ 平台 `visible_to_tenant='1'` 的行，
+    // 同 key 以租户行覆盖平台行」。改造前这里只查 `tenant_id = tid`，
+    // 于是平台下放的配置在列表里看得见、在搜索框里搜不到——同一份"租户可见配置"
+    // 两个口径（功能缺陷，非越权）。平台操作者（None）仍看全量。
+    let matched = || {
+        sys_config::Entity::find().filter(
+            sea_orm::Condition::any()
+                .add(fuzzy_like(Col::ConfigKey, pattern))
+                .add(fuzzy_like(Col::ConfigName, pattern)),
+        )
+    };
+    let rows = match tenant_scope {
+        Some(tid) => {
+            let own = matched()
+                .filter(Col::TenantId.eq(tid))
+                .order_by_asc(Col::ConfigId)
+                .limit(PER_DOMAIN_CAP)
+                .all(db)
+                .await?;
+            let platform = matched()
+                .filter(Col::TenantId.eq(0))
+                .filter(Col::VisibleToTenant.eq("1"))
+                .order_by_asc(Col::ConfigId)
+                .limit(PER_DOMAIN_CAP)
+                .all(db)
+                .await?;
+            // 同 key 以租户行覆盖平台行（与 `find_effective_all` 第 3 步同判据）
+            let overridden: std::collections::HashSet<String> =
+                own.iter().map(|m| m.config_key.clone()).collect();
+            let mut merged = own;
+            merged.extend(
+                platform
+                    .into_iter()
+                    .filter(|p| !overridden.contains(&p.config_key)),
+            );
+            merged.sort_by_key(|m| m.config_id);
+            merged.truncate(PER_DOMAIN_CAP as usize);
+            merged
+        }
+        None => {
+            matched()
+                .order_by_asc(Col::ConfigId)
+                .limit(PER_DOMAIN_CAP)
+                .all(db)
+                .await?
+        }
+    };
     Ok(rows
         .into_iter()
         .map(|m| GlobalSearchItem {

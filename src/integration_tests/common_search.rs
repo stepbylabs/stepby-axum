@@ -105,3 +105,98 @@ async fn test_global_search_chain() {
     let items = v["data"].as_array().expect("data 应为数组，实际: {v}");
     assert!(items.len() <= 20, "limit 硬顶 20，实际: {v}");
 }
+
+/// b271：配置域的搜索可见面必须等于**配置列表的生效视图**。
+///
+/// 改造前 `search_config` 对租户只查 `tenant_id = tid`：平台下放行
+/// （`visible_to_tenant='1'`）在 `/system/config/list` 里看得见、在全局搜索里搜不到；
+/// 同 key 还可能出现租户行/平台行两份。本用例判四件事：
+/// - 本租户行命中；
+/// - 平台 `visible_to_tenant='1'` 行命中（改造前必漏）；
+/// - 平台 `visible_to_tenant='0'` 行**不得**命中（不能借搜索绕过可见性）；
+/// - 同 key 的平台行被租户行覆盖，结果里只出现租户那一份。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_global_search_config_matches_effective_view() {
+    use crate::entity::sys_config;
+    use crate::service::global_search_service::{SearchDomain, global_search};
+    use sea_orm::{ActiveModelTrait, Set};
+
+    const TID: i64 = 9095;
+    let ctx = TestContext::new().await;
+
+    let now = crate::common::datetime::now_naive();
+    let mk = |tid: i64, key: &str, name: &str, visible: &str| sys_config::ActiveModel {
+        tenant_id: Set(tid),
+        config_key: Set(key.to_string()),
+        config_name: Set(Some(name.to_string())),
+        config_value: Set(Some("1".to_string())),
+        visible_to_tenant: Set(Some(visible.to_string())),
+        create_time: Set(Some(now)),
+        update_time: Set(Some(now)),
+        ..Default::default()
+    };
+    let tenant_row = mk(TID, "it_b271_tenant_key", "租户自有配置", "0")
+        .insert(&ctx.state.db)
+        .await
+        .expect("插入租户配置失败");
+    mk(0, "it_b271_visible_key", "平台下放配置", "1")
+        .insert(&ctx.state.db)
+        .await
+        .expect("插入平台可见配置失败");
+    mk(0, "it_b271_hidden_key", "平台私有配置", "0")
+        .insert(&ctx.state.db)
+        .await
+        .expect("插入平台私有配置失败");
+    // 同 key：平台行 + 租户行，租户行必须覆盖平台行
+    mk(0, "it_b271_shared_key", "平台同名配置", "1")
+        .insert(&ctx.state.db)
+        .await
+        .expect("插入平台同名配置失败");
+    let shared_tenant = mk(TID, "it_b271_shared_key", "租户同名配置", "0")
+        .insert(&ctx.state.db)
+        .await
+        .expect("插入租户同名配置失败");
+
+    let items = global_search(&ctx.state.db, &[SearchDomain::Config], Some(TID), "it_b271")
+        .await
+        .expect("配置域搜索失败");
+
+    let keys: Vec<&str> = items.iter().map(|i| i.title.as_str()).collect();
+    assert!(
+        keys.contains(&"it_b271_tenant_key"),
+        "本租户配置必须命中，实际: {keys:?}"
+    );
+    assert!(
+        keys.contains(&"it_b271_visible_key"),
+        "平台下放（visible_to_tenant=1）配置必须命中——列表里有、搜不到正是本项缺陷，实际: {keys:?}"
+    );
+    assert!(
+        !keys.contains(&"it_b271_hidden_key"),
+        "平台私有（visible_to_tenant=0）配置不得被搜索绕过可见性，实际: {keys:?}"
+    );
+    let shared: Vec<&crate::service::global_search_service::GlobalSearchItem> = items
+        .iter()
+        .filter(|i| i.title == "it_b271_shared_key")
+        .collect();
+    assert_eq!(shared.len(), 1, "同 key 只能出现一份（租户行覆盖平台行）");
+    assert_eq!(
+        shared[0].id, shared_tenant.config_id,
+        "同 key 必须保留租户行而不是平台行"
+    );
+
+    // 反向对照：平台操作者（None）仍看全量——平台私有行必须出现，
+    // 证明上一条的"不命中"来自租户可见性判据，不是这行根本没写进去。
+    let platform_items = global_search(&ctx.state.db, &[SearchDomain::Config], None, "it_b271")
+        .await
+        .expect("平台配置域搜索失败");
+    let platform_keys: Vec<&str> = platform_items.iter().map(|i| i.title.as_str()).collect();
+    assert!(
+        platform_keys.contains(&"it_b271_hidden_key"),
+        "平台操作者必须能看到平台私有配置，实际: {platform_keys:?}"
+    );
+    assert!(
+        platform_keys.contains(&"it_b271_tenant_key"),
+        "平台操作者看全量（含租户行，与既有 tenant_scope=None 口径一致），实际: {platform_keys:?}"
+    );
+    let _ = tenant_row;
+}

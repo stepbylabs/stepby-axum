@@ -36,6 +36,7 @@ mod file_common;
 mod flow;
 mod flow_action_dict;
 mod flow_approver_tenant;
+mod flow_def_precedence;
 mod flow_definition;
 mod flow_graph_doc;
 mod flow_task_tenant;

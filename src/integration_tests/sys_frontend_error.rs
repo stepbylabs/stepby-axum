@@ -320,3 +320,79 @@ async fn test_frontend_error_telemetry_is_sanitized_on_ingest() {
         row["stack"]
     );
 }
+
+/// b271：保留期分档清理的**两条 DELETE 必须同事务**。
+///
+/// 改造前两次 `delete_older_than_sources` 各自提交：第二条失败时第一条已落库，
+/// 函数却返回 Err——调度器看到一次失败，下轮重跑只补删其余，`(vitals, others)`
+/// 计数与真实清理量不一致，且半次清理无法区分"本来就没有"与"已经删过"。
+///
+/// 判据用 SQLite 触发器在第二条 DELETE 上**真实制造失败**：若仍是两条独立事务，
+/// vital 行会已被删掉（测试红）；同事务则整体回滚（vital 行仍在）。
+/// 随后移除触发器重跑 ⇒ 两档都清干净且计数为 (1,1)，证明失败来自事务而不是判据坏死。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn it_clean_split_vital_is_atomic() {
+    use crate::entity::sys_frontend_error;
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, PaginatorTrait, Set};
+
+    let ctx = TestContext::new().await;
+    let svc = &ctx.state.frontend_error_service;
+    let old = crate::common::datetime::now_naive() - chrono::Duration::days(10);
+    for (level, source, name) in [("info", "vital", "LCP"), ("error", "vue", "TypeError")] {
+        sys_frontend_error::ActiveModel {
+            tenant_id: Set(0),
+            level: Set(level.to_string()),
+            source: Set(source.to_string()),
+            name: Set(Some(name.to_string())),
+            create_time: Set(Some(old)),
+            ..Default::default()
+        }
+        .insert(&ctx.state.db)
+        .await
+        .expect("插入前端异常行失败");
+    }
+
+    // 第二条 DELETE（source NOT IN ('vital')）真实失败
+    ctx.state
+        .db
+        .execute_unprepared(
+            "CREATE TRIGGER it_b271_abort_vue BEFORE DELETE ON sys_frontend_error \
+             WHEN OLD.source = 'vue' BEGIN SELECT RAISE(ABORT, 'it_b271 boom'); END;",
+        )
+        .await
+        .expect("创建触发器失败");
+
+    let err = svc
+        .clean_split_vital(0, 0, None)
+        .await
+        .expect_err("第二条 DELETE 失败时整轮必须报错");
+    assert_eq!(err.code, 500, "数据库故障属内部错误");
+
+    let remaining = sys_frontend_error::Entity::find()
+        .count(&ctx.state.db)
+        .await
+        .expect("统计前端异常行失败");
+    assert_eq!(
+        remaining, 2,
+        "第一条 DELETE 必须随事务回滚（vital 行不得在失败轮被删掉）"
+    );
+
+    // 移除故障注入 ⇒ 同一条判据必须真的能清干净，且两档计数各自正确
+    ctx.state
+        .db
+        .execute_unprepared("DROP TRIGGER it_b271_abort_vue")
+        .await
+        .expect("删除触发器失败");
+    let (vitals, others) = svc
+        .clean_split_vital(0, 0, None)
+        .await
+        .expect("移除故障后清理必须成功");
+    assert_eq!((vitals, others), (1, 1), "两档计数必须各自正确");
+    assert_eq!(
+        sys_frontend_error::Entity::find()
+            .count(&ctx.state.db)
+            .await
+            .expect("统计失败"),
+        0
+    );
+}

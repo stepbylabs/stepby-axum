@@ -9,7 +9,7 @@
 //!
 //! 不依赖任何 Web 框架类型（axum / tower / tower-http）。
 
-use sea_orm::{DatabaseConnection, Set};
+use sea_orm::{DatabaseConnection, Set, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
@@ -440,24 +440,39 @@ impl SysFrontendErrorService {
         tenant_scope: Option<i64>,
     ) -> Result<(u64, u64), ServiceError> {
         use crate::repository::sys_frontend_error::SourceFilter;
-        let vital = [SOURCE_VITAL.to_string()];
+        // b271：两档删除**同事务**。两条谓词互斥且并集覆盖全表，但"语义上分两刀"不等于
+        // "可以各自提交"——第二条失败时第一条已落库，函数却返回 Err：调度器只看到一次失败，
+        // 下轮重跑只补删其余，`(vitals, others)` 的计数与真实清理量对不上，且这半次清理
+        // 无法区分"本来就没有 vital"与"已经删过"。与 `sys_web_hook_service::clean_logs`
+        // 的"两删同事务、任一失败整体回滚"口径对齐。
         let now = crate::common::datetime::now_naive();
-        let vitals = self
-            .repo
-            .delete_older_than_sources(
-                now - chrono::Duration::days(vital_days),
-                tenant_scope,
-                SourceFilter::Only(&vital),
-            )
-            .await?;
-        let others = self
-            .repo
-            .delete_older_than_sources(
-                now - chrono::Duration::days(other_days),
-                tenant_scope,
-                SourceFilter::Except(&vital),
-            )
-            .await?;
+        let repo = self.repo.clone();
+        let db = repo.db().clone();
+        let (vitals, others) = db
+            .transaction::<_, (u64, u64), sea_orm::DbErr>(|txn| {
+                Box::pin(async move {
+                    let vital = [SOURCE_VITAL.to_string()];
+                    let vitals = repo
+                        .delete_older_than_sources_conn(
+                            txn,
+                            now - chrono::Duration::days(vital_days),
+                            tenant_scope,
+                            SourceFilter::Only(&vital),
+                        )
+                        .await?;
+                    let others = repo
+                        .delete_older_than_sources_conn(
+                            txn,
+                            now - chrono::Duration::days(other_days),
+                            tenant_scope,
+                            SourceFilter::Except(&vital),
+                        )
+                        .await?;
+                    Ok((vitals, others))
+                })
+            })
+            .await
+            .map_err(ServiceError::from)?;
         Ok((vitals, others))
     }
 
