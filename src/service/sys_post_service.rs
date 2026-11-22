@@ -177,6 +177,27 @@ impl SysPostService {
         Ok(rows)
     }
 
+    /// 批量读取岗位 id → tenant_id 映射（b252 N+1 治理，对齐 user/role 同族口径）。
+    ///
+    /// 批量删除岗位的审计归属预解析原先逐 ID 调 [`Self::get_post_by_id`]（带租户校验、
+    /// 语义远超"只读取 tenant_id"），DELETE 一批 N 个岗位要打 N 次往返；本方法用仓储
+    /// `find_by_ids` 单条 `is_in` 查询收敛为一次。口径与 `get_post_by_id` 对齐：
+    /// `del_flag='2'` 视为不存在（`find_by_ids` 过滤 `del_flag='0'`），未命中的 id 不进 map，
+    /// 由调用方以 `all_resolved` 判定。授权真相仍在 `delete_posts` 事务内的
+    /// `tenant_allowed`，本方法只服务审计归属决议，不承担授权。
+    pub async fn tenant_ids_by_post_ids(
+        &self,
+        post_ids: &[i64],
+    ) -> Result<std::collections::HashMap<i64, i64>, ServiceError> {
+        Ok(self
+            .post_repo
+            .find_by_ids(post_ids.to_vec())
+            .await?
+            .into_iter()
+            .map(|p| (p.post_id, p.tenant_id))
+            .collect())
+    }
+
     /// 根据 post_id 查询岗位详情
     ///
     /// `operator_tid`：操作者租户。租户管理员只能读取本租户岗位（平台 0 放行）；
@@ -454,5 +475,104 @@ impl SysPostService {
             )
             .await?;
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::tenant::tenant_allowed;
+    use crate::repository::test_support::migrated_db;
+    use sea_orm::ConnectionTrait;
+
+    /// b252 B1：批量审计归属预解析走单条 `is_in`，口径与逐条 `get_post_by_id` 对齐——
+    /// ① 未软删的行按 id → tenant_id 返回；② 软删行（del_flag='2'）不进 map（等价于 not_found）；
+    /// ③ 跨租户 id 的 tenant_id 仍返回（授权由 delete_posts 事务判，不由本方法判）。
+    #[tokio::test]
+    async fn tenant_ids_by_post_ids_batch_shape_matches_per_id_read() {
+        let db = migrated_db().await.expect("迁移后的临时库");
+        // 显式 post_id 插入，覆盖两个租户 + 一行软删
+        for (pid, tid, del) in [
+            (9101i64, 7i64, "0"),
+            (9102, 7, "0"),
+            (9103, 8, "0"),
+            (9104, 7, "2"),
+        ] {
+            let sql = format!(
+                "INSERT INTO sys_post (post_id, tenant_id, post_code, post_name, post_sort, \
+                 del_flag) VALUES ({pid}, {tid}, 'b252-{pid}', 'post-{pid}', 0, '{del}')"
+            );
+            db.execute_unprepared(&sql)
+                .await
+                .expect("插入岗位测试行");
+        }
+        let svc = SysPostService::new(db.clone());
+        let map = svc
+            .tenant_ids_by_post_ids(&[9101, 9102, 9103, 9104, 9999])
+            .await
+            .expect("批量映射不得报错");
+
+        assert_eq!(map.len(), 3, "软删行 9104 与不存在行 9999 都不得进 map");
+        assert_eq!(map.get(&9101).copied(), Some(7), "租户 7 岗位归属");
+        assert_eq!(map.get(&9102).copied(), Some(7), "同租户第二行也进 map");
+        assert_eq!(map.get(&9103).copied(), Some(8), "跨租岗位 tenant_id 原样返回");
+        assert!(!map.contains_key(&9104), "软删行等价于 not_found");
+        assert!(!map.contains_key(&9999), "不存在行不得进 map");
+
+        // 复现 handler 的 all_resolved 语义：全部 id 命中 + 全部 tenant_allowed 才解析成功。
+        let ids = [9101i64, 9102, 9103];
+        let distinct: std::collections::HashSet<i64> = ids.iter().copied().collect();
+        let all_same_tenant = distinct.iter().all(|id| map.contains_key(id))
+            && map
+                .values()
+                .all(|tid| tenant_allowed(7, *tid));
+        assert!(
+            !all_same_tenant,
+            "租户 7 操作者面对跨租 9103，all_resolved 必须为 false（对齐原 get_post_by_id 的 forbidden）"
+        );
+        let ids_same = [9101i64, 9102];
+        let distinct_same: std::collections::HashSet<i64> = ids_same.iter().copied().collect();
+        let tids_same: Vec<i64> = distinct_same
+            .iter()
+            .filter_map(|id| map.get(id).copied())
+            .collect();
+        let all_same = distinct_same.iter().all(|id| map.contains_key(id))
+            && tids_same.iter().all(|tid| tenant_allowed(7, *tid));
+        assert!(all_same, "两个同租岗位应解析为单一主体租户");
+        assert_eq!(tids_same, vec![7, 7], "同租岗位 tenant_id 列表");
+    }
+
+    /// b252 B1 静态锁：批量删除岗位的审计归属预解析不得退回逐条 `get_post_by_id` N+1。
+    /// 纯源码对账，覆盖 handler 自身（user/role 同族已批量化，post 是最后的漏网点）。
+    #[test]
+    fn batch_delete_audit_uses_bulk_lookup_not_n_plus_one() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/handler/sys_post_handler.rs");
+        let src = std::fs::read_to_string(&path).expect("读取 post handler 源码");
+        // 只截取批量删除 `remove` 函数体（单条 get/update 合法使用 get_post_by_id，不得误伤）
+        let start = src
+            .find("pub async fn remove(")
+            .expect("批量删除 remove 入口");
+        let after = &src[start..];
+        let end = after
+            .find("\npub async fn ")
+            .unwrap_or(after.len());
+        let body: String = after[..end]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !body.contains("get_post_by_id"),
+            "remove 函数体不得逐条 get_post_by_id（N+1 回归）"
+        );
+        assert!(
+            body.contains("tenant_ids_by_post_ids"),
+            "必须走批量口径 tenant_ids_by_post_ids"
+        );
+        assert!(
+            body.contains("tenant_allowed"),
+            "必须保留跨租户 all_resolved 语义（对齐原 forbidden 判据）"
+        );
     }
 }

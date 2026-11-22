@@ -196,23 +196,26 @@ pub async fn remove(
 
     // 多租户 Phase 3：解析被删岗位所属租户，全部可解析且唯一时记录审计 target_tenant_id
     // （跨多个租户或存在解析失败时保持 NULL，避免误标归属）
+    //
+    // b252 N+1 治理：原先逐 ID 调 `get_post_by_id`（每次带租户校验、语义远超"读 tenant_id"），
+    // 一批 N 个岗位要打 N 次往返。改走 service 批量口径 `tenant_ids_by_post_ids` 单条
+    // `is_in` 查询，与 user/role 批量删除同族。原逐条口径对"不存在/软删"（not_found）与
+    // "跨租户"（forbidden）都返回 Err ⇒ all_resolved=false；批取后在**内存**用同样的两判据
+    // 复现该语义（id 未进 map = 不存在；tenant_allowed 不过 = 跨租），零 DB 往返。
+    // 授权真相仍在 `delete_posts` 事务内的 `tenant_allowed`，此处只决议审计归属。
     {
-        let mut resolved: Vec<i64> = Vec::new();
-        let mut all_resolved = true;
-        for pid in &ids {
-            match state
-                .post_service
-                .get_post_by_id(*pid, operator.tenant_id())
-                .await
-            {
-                Ok(post) => {
-                    if !resolved.contains(&post.tenant_id) {
-                        resolved.push(post.tenant_id);
-                    }
-                }
-                Err(_) => all_resolved = false,
-            }
-        }
+        let tid_map = state.post_service.tenant_ids_by_post_ids(&ids).await?;
+        let distinct: std::collections::HashSet<i64> = ids.iter().copied().collect();
+        let all_resolved = distinct.iter().all(|id| tid_map.contains_key(id))
+            && tid_map
+                .values()
+                .all(|tid| crate::common::tenant::tenant_allowed(operator.tenant_id(), *tid));
+        let mut resolved: Vec<i64> = distinct
+            .iter()
+            .filter_map(|id| tid_map.get(id).copied())
+            .collect();
+        resolved.sort_unstable();
+        resolved.dedup();
         if all_resolved && resolved.len() == 1 {
             target_tenant.set(resolved[0]);
         }
