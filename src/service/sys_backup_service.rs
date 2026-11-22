@@ -838,8 +838,9 @@ impl SysBackupService {
         let (status, error_msg) = match result {
             // 退出码 0 但产物为空 ⇒ 不能记成功：这样的"备份"既不可恢复也不可下载，
             // 却会占掉一个保留位并把最旧的可用备份轮转掉。
+            // 产物清理统一交给下方 `status == "failed"` 的唯一出口（见 :864 附近），
+            // 本分支不重复清理——否则新增失败分支又会各写一份清理而漏网。
             Ok(()) if file_size <= 0 => {
-                remove_partial_backup(&file_path).await;
                 tracing::error!(
                     "备份产物为空 (backup_id={})，按失败处理（子进程退出码为 0）",
                     backup_id
@@ -858,6 +859,13 @@ impl SysBackupService {
                 )
             }
         };
+
+        // 半份产物清理的**唯一出口**：只要本轮判定为失败（含子进程非零退出、
+        // spawn/timeout/wait 错误、退出码 0 但产物为空），一律在这里清理一次。
+        // 子进程层不再各自清理——新增任何 Err 路径都自动被这道闸覆盖（单一事实源）。
+        if status == "failed" {
+            remove_partial_backup(&file_path).await;
+        }
 
         // 更新日志状态
         let mut update_am: SysBackupLogActiveModel = log_model.into();
@@ -1091,7 +1099,7 @@ impl SysBackupService {
             })?
             .map_err(|_| ServiceError::internal(&crate::tr!("error.backup.process_exec_failed")))?;
             if !output.status.success() {
-                remove_partial_backup(file_path).await;
+                // 半份产物由 create_backup 的失败唯一出口统一清理，本层不重复。
                 let err = String::from_utf8_lossy(&output.stderr).to_string();
                 return Err(ServiceError::internal(&crate::tr!(
                     "error.backup.sqlite3_backup_failed",
@@ -1151,7 +1159,7 @@ impl SysBackupService {
         .map_err(|_| ServiceError::internal(&crate::tr!("error.backup.process_exec_failed")))?;
 
         if !output.status.success() {
-            remove_partial_backup(file_path).await;
+            // 半份产物由 create_backup 的失败唯一出口统一清理，本层不重复。
             let err = String::from_utf8_lossy(&output.stderr).to_string();
             return Err(ServiceError::internal(&crate::tr!(
                 "error.backup.process_nonzero_exit",
@@ -1808,5 +1816,56 @@ mod backup_restore_contract_tests {
         );
         // 两种引号同时出现：拒绝而不是拼一个可疑命令
         assert!(sqlite_dot_arg(Path::new("D:/a'b\"c/db")).is_err());
+    }
+
+    /// 失败路径的半份产物清理必须是**上层唯一出口**（b263）：
+    /// 子进程 spawn/timeout/wait 失败时 `?` 直接返回，文件已 create 却可能残留；
+    /// 把清理收敛到 create_backup 的 `status == "failed"` 一处，新增任何 Err 路径
+    /// 都自动覆盖。散落在子进程层的清理副本会随新分支再次漏网，故结构上禁掉。
+    #[test]
+    fn partial_backup_cleanup_is_single_sourced_at_failed_status() {
+        let src = include_str!("sys_backup_service.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+
+        // ① 唯一出口存在：status=failed ⇒ 清理恰好一次（在 create_backup 段内）
+        let create_start = prod
+            .find("pub async fn create_backup(")
+            .expect("create_backup 必须存在");
+        let create_end = prod
+            .find("/// 执行备份子进程")
+            .expect("create_backup 结束锚点必须存在");
+        let create_body = &prod[create_start..create_end];
+        assert!(
+            create_body.contains("if status == \"failed\""),
+            "必须有 status=failed 的唯一清理出口"
+        );
+        let cleanup_in_create = create_body
+            .matches("remove_partial_backup(&file_path)")
+            .count();
+        assert_eq!(
+            cleanup_in_create, 1,
+            "create_backup 内清理必须恰好一处，实际 {cleanup_in_create}（散落副本会漏网）"
+        );
+
+        // ② 子进程层不得再有清理副本（否则两套口径漂移）
+        let proc_start = prod
+            .find("async fn run_backup_process(")
+            .expect("run_backup_process 必须存在");
+        let proc_end = prod
+            .find("/// 恢复数据库备份")
+            .expect("run_backup_process 结束锚点必须存在");
+        assert!(proc_end > proc_start, "锚点顺序必须正确");
+        let proc_body = &prod[proc_start..proc_end];
+        assert_eq!(
+            proc_body.matches("remove_partial_backup(").count(),
+            0,
+            "子进程层不得自行清理——清理责任全收口在 create_backup 失败出口"
+        );
+
+        // ③ 三条易漏的 `?` 早退路径仍在（防止有人误删子进程而让守卫空转）
+        assert!(
+            proc_body.contains(".spawn()") && proc_body.contains(".await"),
+            "子进程执行链必须仍在"
+        );
     }
 }
