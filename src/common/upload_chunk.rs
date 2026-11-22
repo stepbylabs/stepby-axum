@@ -528,6 +528,16 @@ pub fn received_from_disk(dir: &std::path::Path, total_parts: u32) -> Option<Vec
     Some(out)
 }
 
+/// 单片期望大小（服务端由 `total_size`/`total_parts` 推导，向上取整）。
+///
+/// 单一事实源：init 的"单片 ≤ body limit"预检与 upload_part 落盘前的"实际字节数
+/// ≤ 期望"校验必须共用这一份推导，否则两处口径漂移会让超限分片写入暂存盘，
+/// 累计可达 `total_parts × body_limit`（远超 total_size）⇒ 磁盘/OOM DoS（b255）。
+/// 末片允许更小（余片），但**任何一片都不得超过 expected_part**。
+pub fn expected_part_size(total_size: u64, total_parts: u32) -> u64 {
+    total_size.div_ceil(total_parts as u64)
+}
+
 /// init 校验：扩展名白名单 + 危险拒绝 + 总大小上限 + 分片大小与 body limit 相容
 ///
 /// 与 [`crate::common::upload::save_upload_bytes`] 的校验口径一致（同一套
@@ -581,7 +591,7 @@ pub fn validate_init(
         )));
     }
     // 分片大小必须 ≤ 请求体上限（否则单个分片本身会被 body limit 拦截）
-    let expected_part = total_size.div_ceil(total_parts as u64);
+    let expected_part = expected_part_size(total_size, total_parts);
     if expected_part > body_limit as u64 {
         return Err(AppError::bad_request(&crate::tr!(
             "error.common_handler.chunk_part_too_large",
@@ -669,6 +679,21 @@ mod tests {
             chunk_session_ttl_secs: 7200,
             s3: Default::default(),
         }
+    }
+
+    /// b255：单片上限由服务端推导，任何一片都不得超；末片可更小。
+    #[test]
+    fn expected_part_size_is_server_derived_and_bounded() {
+        assert_eq!(expected_part_size(100, 10), 10); // 整除
+        assert_eq!(expected_part_size(101, 10), 11); // 向上取整
+        assert_eq!(expected_part_size(1, 10_000), 1); // 极端小片：上限 1 字节
+        // 放大攻击形态：声明 1MB/10000 片 ⇒ 单片上限 105 字节，不是 body_limit。
+        let cap = expected_part_size(1024 * 1024, 10_000);
+        assert!(cap <= 105, "单片上限必须来自 total_size 推导，实得 {cap}");
+        assert!(
+            cap * 10_000 <= 1024 * 1024 + 10_000,
+            "累计落盘不超过声明总量（含取整）"
+        );
     }
 
     /// b194：磁盘是 received 的事实源。并发落 0/2/1 三片（乱序）后扫描必须全收且有序——

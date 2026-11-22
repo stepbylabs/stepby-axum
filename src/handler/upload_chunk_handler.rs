@@ -17,8 +17,8 @@ use utoipa::ToSchema;
 
 use crate::common::upload::{read_field_limited, resolve_upload_dir};
 use crate::common::upload_chunk::{
-    ChunkSession, CompletedUpload, chunk_dir, cleanup_chunk_dir, complete_semaphore, merge_parts,
-    part_file_name, validate_init, validate_session_id,
+    ChunkSession, CompletedUpload, chunk_dir, cleanup_chunk_dir, complete_semaphore,
+    expected_part_size, merge_parts, part_file_name, validate_init, validate_session_id,
 };
 use crate::common::{AjaxResult, AppError, ServiceError};
 use crate::handler::common_handler::CommonUploadResult;
@@ -208,6 +208,18 @@ pub async fn chunk_part(
             "error.common_handler.chunk_index_out_of_range",
             index = index,
             max = session.total_parts.saturating_sub(1)
+        )));
+    }
+
+    // b255：实际分片字节数必须 ≤ 服务端从 total_size/total_parts 推导的单片上限。
+    // 只靠 body limit（单片 ≤ 全局上限）挡不住"声明 1MB/10000 片、每片写 body_limit"
+    // 的放大：落盘累计可达 total_parts × body_limit（远超 total_size），merge 时再把
+    // 所有片读进内存 ⇒ 磁盘耗尽 + OOM，且发生在 save_upload_bytes 的总大小校验之前。
+    // 与 validate_init 共用 expected_part_size 单一事实源，末片允许更小但不得超上限。
+    let part_limit = expected_part_size(session.total_size, session.total_parts);
+    if bytes.len() as u64 > part_limit {
+        return Err(AppError::bad_request(&crate::tr!(
+            "error.common_handler.chunk_parts_invalid"
         )));
     }
 
@@ -522,6 +534,30 @@ mod tests {
             text.matches("error.file.multipart_parse_failed").count(),
             1,
             "键名出现次数应为 1（只在唯一出口里），实测更多 ⇒ 并行通道回来了"
+        );
+    }
+
+    /// b255 形状锁：chunk_part 落盘前必须有单片字节数校验（防磁盘/OOM 放大 DoS）。
+    /// 只测 expected_part_size 函数本身不够——有人从 handler 摘掉这道闸，函数仍在却不受用。
+    #[test]
+    fn chunk_part_checks_actual_bytes_before_writing() {
+        let cfg = crate::common::prod_scan::Scan::default();
+        let text =
+            crate::common::prod_scan::prod_file("src/handler/upload_chunk_handler.rs", &cfg).text();
+        let body = text
+            .split("pub async fn chunk_part(")
+            .nth(1)
+            .expect("chunk_part 必须存在")
+            .split("\npub async fn ")
+            .next()
+            .expect("函数体边界");
+        let check = body
+            .find("expected_part_size(session.total_size, session.total_parts)")
+            .expect("单片上限校验必须存在（服务端推导，非 body limit）");
+        let write = body.find("tokio::fs::write").expect("落盘点必须存在");
+        assert!(
+            check < write,
+            "单片字节数校验必须排在落盘之前，否则超限分片已写进暂存盘（DoS 窗口）"
         );
     }
 }
