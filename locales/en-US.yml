@@ -118,6 +118,8 @@ error:
     password_wrong: Local account password verification failed
     unbind_self_last: "Unbind rejected: only one account source (local/third-party) remains for this account"
     unknown_error: Third-party login failed, please try again
+    upstream_denied: You cancelled the third-party authorization. Retry login to continue
+    upstream_invalid_scope: Invalid third-party authorization scope, please retry login
     local_user_not_found: Local account does not exist or is disabled
     failure_title: Third-party login failed
   flow:

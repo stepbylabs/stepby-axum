@@ -278,6 +278,8 @@ async fn test_oauth_provider_validation_errors() {
     );
 }
 
+use percent_encoding::percent_decode_str;
+
 /// 授权发起与绑定管理端点。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_oauth_authorize_and_bindings() {
@@ -319,6 +321,70 @@ async fn test_oauth_authorize_and_bindings() {
     let v = ctx.get_json("/oauth2/my-bindings").await;
     let data = v["data"].as_array().expect("data 应为数组");
     assert!(data.is_empty(), "初始应无任何第三方绑定，实际: {v}");
+}
+
+/// b274（V-1）：OAuth 回调的上游 `error` 参数是**攻击者/第三方可控**的查询参数——
+/// 修复前直接拼进错误消息并 302 到前端登录页展示（公开端点不可信字符串直出，
+/// 可被用于在登录页渲染任意文案做钓鱼）。修复后按 RFC 6749 §5.2 白名单映射：
+/// 仅 `access_denied` / `invalid_scope` 给出用户可自救文案，其余（含未知值）
+/// 折叠 `unknown_error` 通用文案——**重定向 Location 的 error 参数不得含原始攻击串**。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_oauth_callback_error_param_never_echoes_attacker_string() {
+    let ctx = TestContext::new().await;
+    let location_error_of = |headers: &axum::http::HeaderMap| -> String {
+        let loc = headers
+            .get(axum::http::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        loc.split("error=").nth(1).unwrap_or_default().to_string()
+    };
+
+    // ① 未知/恶意值：重定向到登录页，error 参数必须是 URL 编码的通用文案（不含攻击串）
+    let attack = "%3Cscript%3Ealert(1)%3C%2Fscript%3E";
+    let (status, headers, _) = ctx
+        .send_binary(ctx.request(
+            Method::GET,
+            &format!("/oauth2/callback?error={attack}&state=x"),
+            None,
+        ))
+        .await;
+    assert!(
+        status.is_redirection(),
+        "上游拒绝授权应 3xx 重定向到前端登录页，实际: {status}"
+    );
+    let err_param = location_error_of(&headers);
+    assert!(
+        !err_param.contains("<script>"),
+        "error 参数不得回显攻击串（解码前后都不行），实际: {err_param}"
+    );
+
+    // ② 已知白名单值 access_denied：给用户可自救文案
+    let (status, headers, _) = ctx
+        .send_binary(ctx.request(Method::GET, "/oauth2/callback?error=access_denied", None))
+        .await;
+    assert!(status.is_redirection(), "实际: {status}");
+    let err_param = location_error_of(&headers);
+    let decoded = percent_decode_str(&err_param)
+        .decode_utf8_lossy()
+        .to_string();
+    assert!(
+        decoded.contains("取消") || decoded.to_lowercase().contains("cancel"),
+        "access_denied 必须映射为「您取消了授权」类自救文案，实际: {decoded}"
+    );
+
+    // ③ 对照：无 error 参数时走正常校验链（缺 code → code_missing，映射分支不误伤业务码面）
+    let (status, headers, _) = ctx
+        .send_binary(ctx.request(Method::GET, "/oauth2/callback", None))
+        .await;
+    assert!(status.is_redirection(), "实际: {status}");
+    let decoded = percent_decode_str(&location_error_of(&headers))
+        .decode_utf8_lossy()
+        .to_string();
+    assert!(
+        decoded.contains("code") || decoded.contains("授权码"),
+        "无 error 参数应报 code_missing（业务码面不回归），实际: {decoded}"
+    );
 }
 
 /// b272：租户的 provider 管理面必须对齐登录页生效视图——平台下发行（tid=0）在

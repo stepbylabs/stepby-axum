@@ -787,13 +787,19 @@ impl SysOauthService {
         base_scheme: &str,
         store: &Arc<dyn SharedStore>,
     ) -> Result<OauthCallResult, ServiceError> {
-        // 上游拒绝授权
+        // 上游拒绝授权。b274（V-1）：`err` 是**攻击者/第三方可控**的查询参数——此前直接拼进
+        // 错误消息、经 handler 302 到前端登录页展示，构成公开端点上的不可信字符串直出
+        // （可被用于在登录页渲染任意文案做钓鱼）。改为 RFC 6749 §5.2 白名单映射：仅用户
+        // 可自救的场景给出具体文案，其余（含未知值）折叠 `unknown_error`；原始串只进
+        // tracing（运维排障不丢上下文），不进响应体。
         if let Some(err) = dto.error {
-            return Err(ServiceError::bad_request(&format!(
-                "{}: {}",
-                crate::tr!("error.oauth.unknown_error"),
-                err
-            )));
+            tracing::warn!(upstream_error = %err, "OAuth 回调收到上游拒绝授权错误");
+            let msg = match err.as_str() {
+                "access_denied" => crate::tr!("error.oauth.upstream_denied"),
+                "invalid_scope" => crate::tr!("error.oauth.upstream_invalid_scope"),
+                _ => crate::tr!("error.oauth.unknown_error"),
+            };
+            return Err(ServiceError::bad_request(&msg));
         }
         let code = dto
             .code

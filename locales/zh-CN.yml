@@ -118,6 +118,8 @@ error:
     password_wrong: 本地账号密码校验失败
     unbind_self_last: 已解绑，当前仅剩一个账号来源（本地/第三方），不可再解绑
     unknown_error: 第三方登录处理失败，请稍后再试
+    upstream_denied: 您取消了第三方授权，如需继续请重新发起登录
+    upstream_invalid_scope: 第三方授权范围无效，请重新发起登录
     local_user_not_found: 本地账号不存在或已停用
     failure_title: 第三方登录失败
   flow:

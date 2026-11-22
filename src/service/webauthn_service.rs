@@ -348,6 +348,12 @@ impl WebauthnService {
         let resolved = self.ensure_ready()?.clone();
         let user = self.load_active_user(user_id).await?;
         let config = self.passkey_config(&resolved);
+        // b274（W-2）：指纹在 move 进 lib 前提取（见 claim_assertion_consumed）。
+        let digest = assertion_digest(
+            &dto.id,
+            &dto.response.client_data_json,
+            &dto.response.attestation_object,
+        );
         finish_registration(
             self,
             &user.user_id.to_string(),
@@ -357,6 +363,8 @@ impl WebauthnService {
         )
         .await
         .map_err(map_passkey_error)?;
+        // 证明校验通过后抢"本断言包已消费"闸：并发双成功只有首个放行。
+        self.claim_assertion_consumed(&digest).await?;
         Ok(())
     }
 
@@ -427,6 +435,12 @@ impl WebauthnService {
         let resolved = self.ensure_ready()?.clone();
         let config = self.passkey_config(&resolved);
         let user = self.load_login_user(username).await?;
+        // b274（W-2）：指纹在 move 进 lib 前提取（见 claim_assertion_consumed）。
+        let digest = assertion_digest(
+            &dto.id,
+            &dto.response.client_data_json,
+            &dto.response.authenticator_data,
+        );
         let user_id = finish_login(self, &config, dto.into_lib(), now_ms())
             .await
             .map_err(map_login_finish_error)?;
@@ -434,6 +448,8 @@ impl WebauthnService {
         if user_id != user.user_id.to_string() {
             return Err(login_failed());
         }
+        // 断言校验通过后抢"本断言包已消费"闸：并发重放的双成功只有首个放行。
+        self.claim_assertion_consumed(&digest).await?;
         Ok(user)
     }
 }
@@ -642,9 +658,55 @@ impl PasskeyStore for WebauthnService {
 
 // ==================== 工具 ====================
 
+/// 断言包消费闸键前缀（b274 W-2：finish 成功后的"本断言包已消费"原子占用票）
+const ASSERTION_CONSUMED_PREFIX: &str = "webauthn:assertion-consumed:";
+/// 闸票 TTL：只需覆盖"同一断言包并发/快速重投"窗口（state 本身另有分钟级 TTL 兜底）
+const ASSERTION_CONSUMED_TTL: u64 = 60;
+
+/// 断言包指纹：`id || client_data_json || authenticator/attestation_data` 的 SHA-256。
+///
+/// 三段都是 base64url 的确定性字符串 ⇒ 同一断言包重投必得同指纹，正常重试
+/// （新 challenge ⇒ 新 client_data）必得不同指纹——与 lib 内部 state_id 派生规则解耦。
+fn assertion_digest(id: &str, client_data_json: &str, auth_data: &str) -> String {
+    crate::utils::crypto::token_hash(&format!("{id}{client_data_json}{auth_data}"))
+}
+
 /// 与密码登录失败**同形**的通用错误（防用户名枚举；码与文案完全一致）。
 fn login_failed() -> ServiceError {
     ServiceError::unauthorized(&crate::tr!("error.auth.login_failed"))
+}
+
+impl WebauthnService {
+    /// b274（W-2）：断言包消费闸。
+    ///
+    /// 背景与缺口：`passkey-server` 0.1.4 的 finish 流程是 `get_state`（普通 GET）→
+    /// 校验 → 末尾 `delete_state`（普通 DEL）——校验到删除之间存在窗口，同一断言包
+    /// 并发重投可双双通过校验（登录 ⇒ 双会话；注册有凭据唯一索引兜底）。
+    ///
+    /// 修法：在**校验通过之后**（本仓的两个 finish 入口）对本断言包指纹做
+    /// `SETNX+EX` 占用——首个成功的 finish 拿到闸继续签发；并发重放的第二次
+    /// finish 即便也通过了 lib 校验，也会在闸上被拒。占用票失败重试不受影响
+    /// （失败请求不设闸，重新发起必然是新 challenge 新指纹）。
+    ///
+    /// 存储故障 fail-closed：闸操作失败一律拒绝（宁可让用户重试一次，不可放过重放）。
+    async fn claim_assertion_consumed(&self, digest: &str) -> Result<(), ServiceError> {
+        let key = format!("{ASSERTION_CONSUMED_PREFIX}{digest}");
+        let acquired = self
+            .store
+            .set_nx_ex(&key, "1", ASSERTION_CONSUMED_TTL)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "WebAuthn 断言消费闸存储异常（fail-closed）");
+                ServiceError::internal(&crate::tr!("error.webauthn.session_expired"))
+            })?;
+        if !acquired {
+            tracing::warn!("WebAuthn 断言包重放被消费闸拦截（同一断言的第二次成功 finish）");
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.webauthn.session_expired"
+            )));
+        }
+        Ok(())
+    }
 }
 
 fn now_ms() -> i64 {

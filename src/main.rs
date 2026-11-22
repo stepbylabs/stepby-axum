@@ -81,6 +81,17 @@ async fn async_main() -> anyhow::Result<()> {
     stepby_axum::service::op_recording_replay::OpRecordingReplayService::spawn_stale_run_reclaimer(
         state.clone(),
     );
+    // b274（Y'-1）：`/metrics` 匿名开放警示。metrics_token 为空时鉴权分支整段跳过
+    // （health.rs"向后兼容"缺省），未认证者可拉取版本号/DB 连通性/连接池/全量 HTTP
+    // 指标/资源闸余量——与 DOCS_ENABLED、PERMISSION_DENY_BY_DEFAULT 两个同族开关
+    // 的 fail-closed 缺省不一致，且此前唯一的信号是文档。debug 构建下匿名访问是
+    // 本地 curl/Prometheus 的文档化意图（不刷屏）；release 构建下启动即 WARN。
+    if !cfg!(debug_assertions) && state.config.monitor.metrics_token.is_empty() {
+        tracing::warn!(
+            "[monitor].metrics_token 未配置：/metrics 将匿名开放（版本号/DB 连通性/连接池/HTTP 指标/资源闸余量可被未认证拉取）。\
+             请配置该 token，或在反向代理层限制 /metrics 来源"
+        );
+    }
     let app = router::build_app(state);
     if probe_state.config.health.external_probe_mode()
         != stepby_axum::config::settings::ExternalProbeMode::Off

@@ -1026,7 +1026,16 @@ impl SsoService {
                 return Err(invalid());
             }
             let key = format!("{CONSENT_TICKET_KEY_PREFIX}{ticket_id}");
-            let raw: Option<String> = store.get(&key).await.map_err(|_| invalid())?;
+            // b274（W-1）：原子取删（GETDEL / 事务取删）。此前 GET→校验→DEL 三步分离，
+            // 并发两个同票请求可在对方 DEL 前双双通过校验 ⇒ 同一票据签发两张授权码，
+            // 破坏本段自述的"一次性消费"不变式（自愈失败仅降级 WARN）。对齐 RT 链路
+            // （consume_authorization_code / RT 轮换）的原子范式：并发双用只有第一次
+            // 能取到。副作用说明：校验不匹配时票也已被消费——这是**更紧**的方向
+            // （原实现"不匹配不烧票"反而留出了拿票无限试参数的探测旁路）。
+            let raw: Option<String> = store.consume(&key).await.map_err(|e| {
+                tracing::error!(error = %e, "同意票据原子消费失败（存储异常）");
+                invalid()
+            })?;
             let Some(ticket) = raw.and_then(|s| serde_json::from_str::<ConsentTicket>(&s).ok())
             else {
                 return Err(invalid());
@@ -1046,11 +1055,7 @@ impl SsoService {
             ) {
                 return Err(invalid());
             }
-            // 校验通过 ⇒ **一次性消费**（批准与拒绝都消费；重放必然失败）。
-            // DEL 失败不影响本次结果（票已通过校验），但会记 WARN 供运维发现存储异常。
-            if let Err(e) = store.del(std::slice::from_ref(&key)).await {
-                tracing::warn!(error = %e, "同意票据消费失败（DEL）；该票据在 TTL 内可能仍可重放");
-            }
+            // 校验通过 ⇒ 票已在上面的 consume 中被原子消费（批准与拒绝都消费；重放必然失败）。
         }
 
         // 拒绝：回跳携带 access_denied（v3-P2'-3：错误描述不得误用"未登录"文案）

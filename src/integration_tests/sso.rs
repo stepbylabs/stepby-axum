@@ -526,21 +526,39 @@ async fn test_sso_consent_ticket_required() {
         200,
         "伪造票必须拒绝"
     );
-    // 4. 合法票但改了 state ⇒ 拒绝，且票**未被消费**
+    // 4. 合法票但改了 state ⇒ 拒绝，且票**已被消费**（b274 W-1：consume 原子取删后
+    //    "校验不匹配也烧票"——旧语义不烧票会让拿到票的攻击者可无限穷举绑定参数；
+    //    现在只有一次试参机会，正常用户传错重走 authorize 拿新票即可）
     assert_ne!(
         consent_code(&ctx, &cid, Some(&ticket), "openid profile", "st_TAMPERED").await,
         200,
         "回显参数与票面不一致必须拒绝"
     );
-    // 4b. 同票 + 原 state ⇒ 仍可成功（证明第 4 步未消费票）
-    assert_eq!(
+    // 4b. 烧票后同票 + 原 state ⇒ 拒绝（证明第 4 步确实消费了票——探测旁路已封）
+    assert_ne!(
         consent_code(&ctx, &cid, Some(&ticket), "openid profile", "st_42").await,
         200,
-        "参数一致应放行（也证明上一步未消费票）"
+        "参数不匹配的尝试必须烧掉票（防穷举），重试同票不得放行"
+    );
+    // 4c. 重新 authorize 拿**新票** ⇒ 成功（证明消费闸不误伤正常流程）
+    let (status, headers, _) = raw_get(
+        &ctx.app,
+        ctx.peer_ip,
+        &authorize_url(&cid, PKCE_CHALLENGE, REDIRECT_URI_ENC),
+        &[("cookie", cookie.as_str())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FOUND);
+    let ticket2 = query_param(&location_of(&headers), "ticket").expect("重发必须拿到新票");
+    assert_ne!(ticket2, ticket, "新票必须是新 id");
+    assert_eq!(
+        consent_code(&ctx, &cid, Some(&ticket2), "openid profile", "st_42").await,
+        200,
+        "新票 + 一致参数应放行（正常流程不受烧票语义影响）"
     );
     // 5. 一次性：同票重放 ⇒ 拒绝
     assert_ne!(
-        consent_code(&ctx, &cid, Some(&ticket), "openid profile", "st_42").await,
+        consent_code(&ctx, &cid, Some(&ticket2), "openid profile", "st_42").await,
         200,
         "票一次性使用，重放必须拒绝"
     );
