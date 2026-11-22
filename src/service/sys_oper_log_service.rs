@@ -1190,16 +1190,25 @@ impl SysOperLogService {
                 oper_url: m.oper_url.unwrap_or_default(),
                 oper_ip: m.oper_ip.unwrap_or_default(),
                 error_msg: m.error_msg.unwrap_or_default(),
+                // b273（Q-1）：oper_time 是业务数据字段——库值 UTC，裸 format 会被前端按
+                // "空格分隔串=本地时间"契约解析（+08 部署显示早 8 小时，与同页 daily 趋势
+                // 的 UTC 日界对不上）。统一经 format_utc_naive_local 换算成真本地墙钟。
+                // 注意：`ChainPayload::from_model` 里同形状的 format 是**链哈希载荷规范化
+                // 输入**，绝不能跟着换算（会破全链历史哈希）。
                 oper_time: m
                     .oper_time
-                    .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+                    .map(crate::common::datetime::format_utc_naive_local)
                     .unwrap_or_default(),
             })
             .collect();
 
-        let now = chrono::Local::now();
-        let period_to = now.format("%Y-%m-%d 23:59:59").to_string();
-        let period_from = (now - chrono::Duration::days(days))
+        // b273（Q-1）：周期元数据与查询窗口同源（today_utc 公式，与 `stats_window_start` /
+        // `stats_daily` 严格一致）——原 Local 墙钟造的日期与 UTC 日界窗口差一个时区偏移
+        // （+08 部署下报告头声称的周期比实际窗口晚一天起止），且原 period_from 还比窗口
+        // 多覆盖一天（now-days vs today-(days-1)）。
+        let today = crate::common::datetime::today_utc();
+        let period_to = today.format("%Y-%m-%d 23:59:59").to_string();
+        let period_from = (today - chrono::Duration::days(days - 1))
             .format("%Y-%m-%d 00:00:00")
             .to_string();
 
@@ -1210,7 +1219,9 @@ impl SysOperLogService {
             top_modules,
             daily,
             anomalies,
-            generated_at: now.format("%Y-%m-%d %H:%M:%S").to_string(),
+            // "报告生成时刻"属显示型字段，保持本地墙钟（datetime.rs 显示型契约，
+            // `local_clock_never_feeds_persisted_time_columns` 形状锁的 EXEMPT 面）。
+            generated_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             period_from,
             period_to,
         })
@@ -1426,11 +1437,14 @@ impl SysOperLogService {
             )));
         };
 
-        let rows = self
+        // b273：分批流式校验（keyset 游标）。`checked` 口径与旧"全量一次载入"完全一致
+        // （= 链上 chain_hash 非 NULL 行数，由一次聚合查询给出）；批间只携带 prev 哈希
+        // 与 prev_oper_id 两个标量，顺序/前驱链/锚点判定逻辑逐行不变。
+        let checked = self
             .oper_log_repo
-            .find_chained_ascending()
+            .count_chained()
             .await
-            .map_err(|e| ServiceError::internal(&format!("读取操作日志链失败: {}", e)))?;
+            .map_err(|e| ServiceError::internal(&format!("统计操作日志链失败: {}", e)))?;
 
         // 批次十九：锚点快照（链感知保留）——verify 从"链首起验"升级为
         // "锚点链 + 幸存链整体重算"。被物理删除的区间（cleanup / 手动 clean）
@@ -1456,55 +1470,73 @@ impl SysOperLogService {
 
         let mut prev = String::from(GENESIS_SEED);
         let mut prev_oper_id: Option<i64> = None;
-        for m in &rows {
-            let Some(stored) = m.chain_hash.as_deref() else {
-                // 查询已过滤 NULL，理论不可达；防御性跳过
-                continue;
-            };
-            // 种子判定：当前行真实前驱 = 幸存前驱行（Carry）或被删尾行（Anchor）
-            let seed_str: String = match resolve_prev_seed(
-                prev_oper_id,
-                m.oper_id,
-                // oper_time 理论必有；缺失时按"删除前已存在"处理（保守方向：误报
-                // broken 而非漏报篡改）
-                m.oper_time.unwrap_or(chrono::NaiveDateTime::MIN),
-                &anchors,
-            ) {
-                PrevSeed::Carry => prev.clone(),
-                PrevSeed::Anchor(h) => h,
-            };
-            let payload = ChainPayload::from_model(m);
-            let payload_hash = match payload_hex_digest(&payload) {
-                Some(hash) => hash,
-                None => {
-                    // 取不到指纹 ≠ 校验通过：按"这一节点对不上"处理（与上面
-                    // `oper_time` 缺失取 MIN 的保守方向同一条），并点名站点便于归因。
-                    tracing::warn!(
-                        oper_id = m.oper_id,
-                        "链校验：本行载荷指纹无法计算，按 broken 处理（不是漏报篡改）"
-                    );
+        // 批大小取 1000：单批内存 = 1000 行整列（含 detail 大字段）≈ 数十 MB 上界，
+        // 且 keyset 游标按主键推进，扫描全程不重不漏。
+        const CHAIN_VERIFY_BATCH: u64 = 1000;
+        let mut cursor: i64 = 0;
+        loop {
+            let rows = self
+                .oper_log_repo
+                .find_chained_batch(cursor, CHAIN_VERIFY_BATCH)
+                .await
+                .map_err(|e| ServiceError::internal(&format!("读取操作日志链失败: {}", e)))?;
+            if rows.is_empty() {
+                break;
+            }
+            for m in &rows {
+                let Some(stored) = m.chain_hash.as_deref() else {
+                    // 查询已过滤 NULL，理论不可达；防御性跳过
+                    continue;
+                };
+                cursor = cursor.max(m.oper_id);
+                // 种子判定：当前行真实前驱 = 幸存前驱行（Carry）或被删尾行（Anchor）
+                let seed_str: String = match resolve_prev_seed(
+                    prev_oper_id,
+                    m.oper_id,
+                    // oper_time 理论必有；缺失时按"删除前已存在"处理（保守方向：误报
+                    // broken 而非漏报篡改）
+                    m.oper_time.unwrap_or(chrono::NaiveDateTime::MIN),
+                    &anchors,
+                ) {
+                    PrevSeed::Carry => prev.clone(),
+                    PrevSeed::Anchor(h) => h,
+                };
+                let payload = ChainPayload::from_model(m);
+                let payload_hash = match payload_hex_digest(&payload) {
+                    Some(hash) => hash,
+                    None => {
+                        // 取不到指纹 ≠ 校验通过：按"这一节点对不上"处理（与上面
+                        // `oper_time` 缺失取 MIN 的保守方向同一条），并点名站点便于归因。
+                        tracing::warn!(
+                            oper_id = m.oper_id,
+                            "链校验：本行载荷指纹无法计算，按 broken 处理（不是漏报篡改）"
+                        );
+                        return Ok(ChainVerifyVo {
+                            checked,
+                            broken_at_oper_id: Some(m.oper_id),
+                            gap_count,
+                            valid: false,
+                        });
+                    }
+                };
+                let expected = compute_chain_hash(&ctx.key, &seed_str, m.oper_id, &payload_hash);
+                if expected != stored {
                     return Ok(ChainVerifyVo {
-                        checked: rows.len() as i64,
+                        checked,
                         broken_at_oper_id: Some(m.oper_id),
                         gap_count,
                         valid: false,
                     });
                 }
-            };
-            let expected = compute_chain_hash(&ctx.key, &seed_str, m.oper_id, &payload_hash);
-            if expected != stored {
-                return Ok(ChainVerifyVo {
-                    checked: rows.len() as i64,
-                    broken_at_oper_id: Some(m.oper_id),
-                    gap_count,
-                    valid: false,
-                });
+                prev = stored.to_string();
+                prev_oper_id = Some(m.oper_id);
             }
-            prev = stored.to_string();
-            prev_oper_id = Some(m.oper_id);
+            if (rows.len() as u64) < CHAIN_VERIFY_BATCH {
+                break;
+            }
         }
         Ok(ChainVerifyVo {
-            checked: rows.len() as i64,
+            checked,
             broken_at_oper_id: None,
             gap_count,
             valid: true,
@@ -1671,6 +1703,8 @@ pub struct OperLogAnomaly {
     pub oper_url: String,
     pub oper_ip: String,
     pub error_msg: String,
+    /// 操作时间——**服务器本地墙钟展示串**（`%Y-%m-%d %H:%M:%S`；b273 起由库内 UTC 值
+    /// 经 `format_utc_naive_local` 换算，此前是 UTC 裸串被前端按本地解析 → 早 8 小时）。
     pub oper_time: String,
 }
 

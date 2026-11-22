@@ -209,6 +209,43 @@ impl SysUserRoleRepository {
             .await
     }
 
+    /// 统计一批角色**各自**的关联用户数（b273 N+1 合并）
+    ///
+    /// 批量删除的事务内 TOCTOU 重查从"逐角色 COUNT"（上限 100 ⇒ 100 次往返）合并为
+    /// 一次 `GROUP BY role_id`；未出现在结果里的角色 ⇒ 关联数为 0（语义与逐角色
+    /// COUNT 完全一致）。返回 `(role_id, user_count)` 对。
+    pub async fn count_by_role_ids_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        role_ids: &[i64],
+    ) -> Result<Vec<(i64, i64)>, DbErr> {
+        use sea_orm::sea_query::Expr;
+        SysUserRole::find()
+            .filter(Column::RoleId.is_in(role_ids.iter().copied()))
+            .select_only()
+            .column(Column::RoleId)
+            .column_as(Expr::col(Column::UserId).count(), "cnt")
+            .group_by(Column::RoleId)
+            .into_tuple::<(i64, i64)>()
+            .all(conn)
+            .await
+    }
+
+    /// 删除一批角色的所有用户关联（b273 N+1 合并：批量删除的"冗余保护"批删）
+    ///
+    /// 与逐角色调用 [`Self::delete_by_role_id_conn`] 完全同语义（按 role_id 物理删除），
+    /// 差异只在往返次数（N → 1）。
+    pub async fn delete_by_role_ids_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        role_ids: &[i64],
+    ) -> Result<DeleteResult, DbErr> {
+        SysUserRole::delete_many()
+            .filter(Column::RoleId.is_in(role_ids.iter().copied()))
+            .exec(conn)
+            .await
+    }
+
     /// 批量插入关联（使用指定连接，用于事务内调用）
     pub async fn insert_many_conn<C: ConnectionTrait>(
         &self,

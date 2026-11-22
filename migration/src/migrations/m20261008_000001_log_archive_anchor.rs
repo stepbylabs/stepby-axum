@@ -4,7 +4,8 @@
 //! 背景：防篡改 HMAC 链恒开（state.rs `with_chain`），而 `cleanup_expired_logs`
 //! 物理删除 90 天前日志——首次真删即把 verify-chain 打成恒 broken（幸存首行的
 //! stored hash 用被删尾行 hash 作前驱计算，verify 起点空种子必不匹配；
-//! `find_chained_ascending` 注释自认"任何子集校验都会因缺失前驱而误报断裂"）。
+//! `find_chained_ascending` 注释自认"任何子集校验都会因缺失前驱而误报断裂"；
+//! b273 起该读取改为 `find_chained_batch` keyset 分批形态，"整链重算"语义不变）。
 //!
 //! 方案：**删除锚点登记**——任何物理删除路径（cleanup job / 手动 clean）删除前，
 //! 把被删区间内"最后一个链行"（chain_hash 非 NULL）的边界与 hash 写入锚点表；

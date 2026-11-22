@@ -2522,27 +2522,40 @@ impl SysUserService {
         }
 
         // 批量删除：单个事务包装所有操作
+        // b273：关联清理已合并为 is_in 批删（直接走实体 delete_many），不再需要
+        // user_role/user_post/user_dept 三个 repo 的闭包捕获。
         let user_repo = self.user_repo.clone();
-        let user_role_repo = self.user_role_repo.clone();
-        let user_post_repo = self.user_post_repo.clone();
-        let user_dept_repo = self.user_dept_repo.clone();
         let db = self.db().clone();
 
         db.transaction::<_, (), sea_orm::DbErr>(|txn| {
             async move {
+                // b273（N+1 合并）：原逐 id 点查存在性（批量上限 100 ⇒ 最多 100 次事务内
+                // 往返）改为一次 IN 批查建 map；关联清理从"每用户 8 条 DELETE"（800 条）
+                // 合并为 8 条 is_in 批删。审计留痕与软删 update 逐行内容不同（freed_key
+                // 依赖 user_id），保持循环执行；同一事务内顺序无关（全部按 user_id 删除）。
+                let all_ids = user_ids.clone();
+                let mut found: std::collections::HashMap<i64, SysUserModel> = user_repo
+                    .base()
+                    .find_many_conn(
+                        txn,
+                        crate::entity::sys_user::Entity::find()
+                            .filter(UserColumn::UserId.is_in(user_ids.iter().copied())),
+                    )
+                    .await?
+                    .into_iter()
+                    .map(|m| (m.user_id, m))
+                    .collect();
+
                 for user_id in user_ids {
-                    // 1. 查询用户存在性（事务内，防止 TOCTOU）
-                    let existing = user_repo
-                        .base()
-                        .find_by_id_conn(txn, user_id)
-                        .await?
-                        .ok_or_else(|| {
-                            sea_orm::DbErr::Custom(format!(
-                                "{}: {}",
-                                crate::tr!("error.user.not_found"),
-                                user_id
-                            ))
-                        })?;
+                    // 1. 查询用户存在性（事务内批查结果，防 TOCTOU 语义与原逐条点查一致：
+                    //    本事务内先批读后写，同一事务可见自己的写 ⇒ 与逐条点查等价）
+                    let existing = found.remove(&user_id).ok_or_else(|| {
+                        sea_orm::DbErr::Custom(format!(
+                            "{}: {}",
+                            crate::tr!("error.user.not_found"),
+                            user_id
+                        ))
+                    })?;
                     if existing.del_flag.as_deref() == Some("2") {
                         return Err(sea_orm::DbErr::Custom(format!(
                             "{}: {}",
@@ -2583,39 +2596,48 @@ impl SysUserService {
                         am.scim_external_id = Set(Some(ext));
                     }
                     user_repo.base().update_conn(txn, am).await?;
-
-                    // 5. 物理删除 sys_user_role 关联
-                    user_role_repo.delete_by_user_id_conn(txn, user_id).await?;
-
-                    // 6. 物理删除 sys_user_post 关联（SEC-005：补全孤儿记录清理）
-                    user_post_repo.delete_by_user_id_conn(txn, user_id).await?;
-
-                    // 7. 多部门任职：物理删除兼职部门关联（孤儿记录清理）
-                    user_dept_repo.delete_by_user_id_conn(txn, user_id).await?;
-
-                    // 8. E1-a/E1-b：与 delete_user 同口径清理——PAT（无 del_flag 硬删）、
-                    //    登录凭据、消息偏好、第三方绑定、公告已读记录
-                    SysPat::delete_many()
-                        .filter(PatColumn::UserId.eq(user_id))
-                        .exec(txn)
-                        .await?;
-                    SysUserCredential::delete_many()
-                        .filter(UserCredentialColumn::UserId.eq(user_id))
-                        .exec(txn)
-                        .await?;
-                    SysUserPref::delete_many()
-                        .filter(UserPrefColumn::UserId.eq(user_id))
-                        .exec(txn)
-                        .await?;
-                    SysOauthUser::delete_many()
-                        .filter(OauthUserColumn::UserId.eq(user_id))
-                        .exec(txn)
-                        .await?;
-                    SysNoticeRead::delete_many()
-                        .filter(NoticeReadColumn::UserId.eq(user_id))
-                        .exec(txn)
-                        .await?;
                 }
+
+                // 5-8. 关联清理批量化：与逐用户删除完全同语义（按 user_id 物理删除），
+                // 差异只在往返次数（8N → 8）。
+                crate::entity::sys_user_role::Entity::delete_many()
+                    .filter(
+                        crate::entity::sys_user_role::Column::UserId.is_in(all_ids.iter().copied()),
+                    )
+                    .exec(txn)
+                    .await?;
+                crate::entity::sys_user_post::Entity::delete_many()
+                    .filter(
+                        crate::entity::sys_user_post::Column::UserId.is_in(all_ids.iter().copied()),
+                    )
+                    .exec(txn)
+                    .await?;
+                crate::entity::sys_user_dept::Entity::delete_many()
+                    .filter(
+                        crate::entity::sys_user_dept::Column::UserId.is_in(all_ids.iter().copied()),
+                    )
+                    .exec(txn)
+                    .await?;
+                SysPat::delete_many()
+                    .filter(PatColumn::UserId.is_in(all_ids.iter().copied()))
+                    .exec(txn)
+                    .await?;
+                SysUserCredential::delete_many()
+                    .filter(UserCredentialColumn::UserId.is_in(all_ids.iter().copied()))
+                    .exec(txn)
+                    .await?;
+                SysUserPref::delete_many()
+                    .filter(UserPrefColumn::UserId.is_in(all_ids.iter().copied()))
+                    .exec(txn)
+                    .await?;
+                SysOauthUser::delete_many()
+                    .filter(OauthUserColumn::UserId.is_in(all_ids.iter().copied()))
+                    .exec(txn)
+                    .await?;
+                SysNoticeRead::delete_many()
+                    .filter(NoticeReadColumn::UserId.is_in(all_ids.iter().copied()))
+                    .exec(txn)
+                    .await?;
                 Ok(())
             }
             .boxed()

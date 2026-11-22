@@ -204,11 +204,12 @@ impl HeavyEntry {
             // 两个管理员同时回放已覆盖正常需求；取更大只会让"多条回放同时打同一个目标
             // 服务"成为新的过载来源，而取 1 会让并行集成测试之间互相 429（假失败）。
             HeavyEntry::RecordingReplay => 2,
-            // 链校验：全表读 + 逐条 HMAC 重算，不写盘但 CPU 与内存都线性于日志量
-            // （`find_chained_ascending` 无分页）。取 4 的判据不是"运维会点四次"，
-            // 而是三条 verify-chain 集成测试（平台专属链路）会并发跑——取 1~2 会让
-            // 门禁绿红由并行度决定（与 `export:excel=8` / `db:bulk-delete=4` 同一条
-            // "不得制造时序性假失败"约束）；正常运维下这是人手动点的一次校验。
+            // 链校验：逐条 HMAC 重算，不写盘但 CPU 线性于日志量（b273 已改 keyset
+            // 分批流式校验 `find_chained_batch`，内存不再 O(全量整行)，CPU 仍全链）。
+            // 取 4 的判据不是"运维会点四次"，而是三条 verify-chain 集成测试
+            // （平台专属链路）会并发跑——取 1~2 会让门禁绿红由并行度决定
+            // （与 `export:excel=8` / `db:bulk-delete=4` 同一条"不得制造时序性
+            // 假失败"约束）；正常运维下这是人手动点的一次校验。
             HeavyEntry::ChainVerify => 4,
         }
     }
@@ -736,10 +737,11 @@ mod tests {
                 ".start(",
             ),
             (
-                // b240：`GET /monitor/operlog/verify-chain` 从链首**全表读 + 逐条重算
-                // HMAC**（`find_chained_ascending` 无分页，链哈希跨租户串联决定了不能
-                // 只验子集）。b89 立闸时这一条漏了——它随日志量线性变重，正是闸要挡的形态。
-                // 取闸必须排在 `verify_chain()` 之前，否则闸满时全表已经读完了。
+                // b240：`GET /monitor/operlog/verify-chain` 从链首**逐条重算
+                // HMAC**（链哈希跨租户串联决定了不能只验子集；b273 已改 keyset
+                // 分批流式，内存不再随全量整行放大，CPU 仍线性）。b89 立闸时
+                // 这一条漏了——它随日志量线性变重，正是闸要挡的形态。
+                // 取闸必须排在 `verify_chain()` 之前，否则闸满时扫描已经开跑。
                 "operlog:chain-verify",
                 "HeavyEntry::ChainVerify",
                 "src/handler/sys_oper_log_handler.rs",

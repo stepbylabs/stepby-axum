@@ -325,6 +325,21 @@ fn render_local_result(r: LocalResult<DateTime<Local>>) -> Option<String> {
     Some(dt.format(DATETIME_FORMAT).to_string())
 }
 
+/// b273：**UTC NaiveDateTime → 本地墙钟展示串**（[`format_local_epoch`] 的同族另一支，
+/// 从 UTC naive 出发）。
+///
+/// 合规报告的 `anomalies[].oper_time` 这类显示型字段：库值是 UTC（`now_naive` 写入），
+/// 直接 `format("%Y-%m-%d %H:%M:%S")` 裸转会把 UTC 值以"本地时间"契约的形态交给前端
+/// （+08 部署显示比实际早 8 小时，与同页 daily 趋势的 UTC 日界对不上）。换算用
+/// `Local.from_utc_datetime`——每个 UTC 瞬间恰映射一个本地墙钟，**没有 DST 三态**
+/// （回拨歧义只出现在"本地→UTC"方向），恒有值无需 `Option`。
+pub fn format_utc_naive_local(dt: NaiveDateTime) -> String {
+    Local
+        .from_utc_datetime(&dt)
+        .format(DATETIME_FORMAT)
+        .to_string()
+}
+
 /// 序列化 NaiveDateTime 为 RFC3339 `2026-01-01T00:00:00Z`（UTC 语义，补 Z 使所有 JSON 消费者按 UTC 解析）
 pub fn serialize<S>(dt: &NaiveDateTime, serializer: S) -> Result<S::Ok, S::Error>
 where

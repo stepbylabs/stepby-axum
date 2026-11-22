@@ -1043,19 +1043,22 @@ impl ScimGroupService {
         self.db()
             .transaction::<_, (), ScimError>(|txn| {
                 Box::pin(async move {
+                    // b273（N+1 合并）：逐 id 点查（上限 100 ⇒ 100 次事务内往返）改为一次
+                    // IN 批查建 map；判定口径逐项不变（del_flag != '2' 且 tenant_allowed）。
+                    let mut found: HashMap<i64, GroupModel> = ScimGroup::find()
+                        .filter(GroupCol::GroupId.is_in(unique.iter().copied()))
+                        .all(txn)
+                        .await
+                        .map_err(db_err_500)?
+                        .into_iter()
+                        .map(|g| (g.group_id, g))
+                        .collect();
                     let mut missing: Vec<i64> = Vec::new();
                     for id in &unique {
-                        let visible = ScimGroup::find_by_id(*id)
-                            .one(txn)
-                            .await
-                            .map_err(db_err_500)?
-                            .is_some_and(|g| {
-                                g.del_flag.as_deref() != Some("2")
-                                    && crate::common::tenant::tenant_allowed(
-                                        operator_tid,
-                                        g.tenant_id,
-                                    )
-                            });
+                        let visible = found.remove(id).is_some_and(|g| {
+                            g.del_flag.as_deref() != Some("2")
+                                && crate::common::tenant::tenant_allowed(operator_tid, g.tenant_id)
+                        });
                         if !visible {
                             missing.push(*id);
                         }

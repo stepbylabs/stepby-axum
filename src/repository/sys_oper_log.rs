@@ -306,7 +306,7 @@ impl SysOperLogRepository {
     /// 批量删除的散段切分基准（批次十九收尾）：锚点段按"链行序相邻且中间无幸存
     /// 链行"切分——范围查询取全集后内存切分，避免逐段查询。
     ///
-    /// **刻意不带租户过滤**（与 `find_prev_chain_hash` / `find_chained_ascending` 同类，
+    /// **刻意不带租户过滤**（与 `find_prev_chain_hash` / `find_chained_batch` 同类，
     /// 已按类登记在 `scripts/tenant-audit-allow.json` 的 R1 白名单，由 R9 调用点锁补偿）：
     /// 哈希链跨租户全局串联，段边界必须看见他租幸存行，否则会把"中间隔着他租链行"
     /// 误判成相邻段。租户语义由**调用方**保证——`min_id/max_id` 必须由授权集
@@ -443,13 +443,40 @@ impl SysOperLogRepository {
         Ok(())
     }
 
-    /// 按 oper_id 升序拉取全部 chain_hash 非 NULL 的日志（verify-chain 全链校验用）
+    /// 统计 chain_hash 非 NULL 的行数（verify-chain 的 `checked` 总量口径）
     ///
-    /// 链校验必须全量执行：链哈希跨租户串联，任何子集校验都会因缺失前驱而误报断裂。
-    pub async fn find_chained_ascending(&self) -> Result<Vec<Model>, DbErr> {
+    /// 分批校验无法一次性知道链节点总数；本计数用一次聚合查询给出与
+    /// "全量一次载入"完全相同的 `checked` 口径（VO 契约不变）。
+    pub async fn count_chained(&self) -> Result<i64, DbErr> {
+        use sea_orm::sea_query::Expr;
+        let res = SysOperLog::find()
+            .filter(Column::ChainHash.is_not_null())
+            .select_only()
+            .column_as(Expr::col(Column::OperId).count(), "cnt")
+            .into_tuple::<i64>()
+            .one(self.base.db())
+            .await?;
+        Ok(res.unwrap_or(0))
+    }
+
+    /// 按 oper_id 升序拉取一批 chain_hash 非 NULL 的日志（verify-chain 分批校验用）
+    ///
+    /// b273：全链校验必须按 oper_id 升序整链重算（链哈希跨租户串联，任何子集校验
+    /// 都会因缺失前驱而误报断裂）——但**一次性载入全表全列**（含 oper_param/json_result
+    /// 等 detail 大字段）在几十万行量级是数百 MB 级内存放大。改为 keyset 分批：
+    /// 调用方以 `oper_id > after_oper_id` 游标逐批拉取（`limit` 为批大小），
+    /// 批间只携带 `prev` 哈希与 `prev_oper_id` 两个标量，校验语义与全量一次载入完全一致
+    /// （顺序不变、前驱链不变），内存从 O(全量×整行) 降到 O(批×整行)。
+    pub async fn find_chained_batch(
+        &self,
+        after_oper_id: i64,
+        limit: u64,
+    ) -> Result<Vec<Model>, DbErr> {
         SysOperLog::find()
             .filter(Column::ChainHash.is_not_null())
+            .filter(Column::OperId.gt(after_oper_id))
             .order_by_asc(Column::OperId)
+            .limit(limit)
             .all(self.base.db())
             .await
     }

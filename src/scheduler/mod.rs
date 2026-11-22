@@ -568,65 +568,16 @@ impl JobScheduler {
                     }
 
                     for (ip, count) in anomaly_ips {
-                        let dedup_key = format!("login_anomaly:{}", ip);
-                        // SETNX 去重：30 分钟内同一 IP 不重复创建告警
-                        // P3 修复: 区分存储错误与 key 已存在，共享态存储故障时仍创建告警（宁可重复也不漏报）
-                        let acquired = match store.set_nx_ex(&dedup_key, "1", DEDUP_TTL_SECS).await
-                        {
-                            Ok(true) => true,   // 成功获取去重锁
-                            Ok(false) => false, // key 已存在，跳过
-                            Err(e) => {
-                                tracing::warn!(
-                                    "login_anomaly_detector: Redis 去重查询失败，仍创建告警: {}",
-                                    e
-                                );
-                                true // 存储故障时仍创建告警（fail-open for alerting）
-                            }
-                        };
-
-                        if !acquired {
-                            tracing::debug!(
-                                "login_anomaly_detector: IP {} 在 {} 分钟内已告警，跳过",
-                                ip,
-                                DEDUP_TTL_SECS / 60
-                            );
-                            continue;
-                        }
-
-                        let dto = crate::service::sys_notice_service::NoticeAddDto {
-                            notice_title: crate::tr!("notice.login_anomaly.title", ip = ip),
-                            notice_type: "1".to_string(),
-                            notice_content: Some(crate::tr!(
-                                "notice.login_anomaly.content",
-                                minutes = WINDOW_MINUTES,
-                                ip = ip,
-                                count = count
-                            )),
-                            status: Some("0".to_string()),
-                            remark: Some(format!("auto-detected;ip={};count={}", ip, count)),
-                            notify_email: false,
-                        };
-
-                        match notice_service
-                            // 系统级（定时任务）无操作者租户上下文 → 平台租户 0
-                            .add_notice(dto, "system/scheduler", 0, None)
-                            .await
-                        {
-                            Ok(_) => {
-                                tracing::warn!(
-                                    "login_anomaly_detector: 已为 IP {} 创建告警通知（失败 {} 次）",
-                                    ip,
-                                    count
-                                );
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    "login_anomaly_detector: 为 IP {} 创建告警失败: {}",
-                                    ip,
-                                    e
-                                );
-                            }
-                        }
+                        // b273：逐 IP 告警逻辑提取到 alert_login_anomaly_for_ip 可测内核
+                        //（含 P-1 的失败回收去重键；此处保持扫描语义不变）。
+                        alert_login_anomaly_for_ip(
+                            store.as_ref(),
+                            &notice_service,
+                            &ip,
+                            count,
+                            DEDUP_TTL_SECS,
+                        )
+                        .await;
                     }
                 })
             },
@@ -1969,6 +1920,89 @@ fn retention_outcome(failures: &[String]) -> Result<String, String> {
     }
 }
 
+/// 为单个异常 IP 创建撞库告警（`login_anomaly_detector` 的可测内核，b273 提取）。
+///
+/// 返回"告警是否已创建"。去重（SETNX `ttl_secs` 秒）→ 建告警通知：
+/// - `Ok(false)`：去重命中（30 分钟内已告警，本轮跳过）；
+/// - 存储故障（`set_nx_ex` Err）：fail-open 仍创建——**宁可重复也不漏报**。
+///
+/// **P-1：notice 落库失败时必须回收去重键。** 否则该 IP 的告警在 TTL 窗口内被
+/// "去重命中 ⇒ continue"吞掉，TTL 过期后失败登录已滑出 5 分钟统计窗口 ⇒ 这次撞库
+/// 告警**永久丢失**——恰是本函数 fail-open 取向声称要防的"漏报"。回收本身
+/// best-effort：删除失败只留痕（TTL 兜底，键最终消失，不会永久卡死）。
+async fn alert_login_anomaly_for_ip(
+    store: &dyn crate::shared_store::SharedStore,
+    notice_service: &crate::service::sys_notice_service::SysNoticeService,
+    ip: &str,
+    count: i64,
+    ttl_secs: u64,
+) -> bool {
+    let dedup_key = format!("login_anomaly:{}", ip);
+    // SETNX 去重：TTL 窗口内同一 IP 不重复创建告警
+    // P3 修复: 区分存储错误与 key 已存在，共享态存储故障时仍创建告警（宁可重复也不漏报）
+    let acquired = match store.set_nx_ex(&dedup_key, "1", ttl_secs).await {
+        Ok(true) => true,   // 成功获取去重锁
+        Ok(false) => false, // key 已存在，跳过
+        Err(e) => {
+            tracing::warn!(
+                "login_anomaly_detector: Redis 去重查询失败，仍创建告警: {}",
+                e
+            );
+            true // 存储故障时仍创建告警（fail-open for alerting）
+        }
+    };
+
+    if !acquired {
+        tracing::debug!(
+            "login_anomaly_detector: IP {} 在 {} 分钟内已告警，跳过",
+            ip,
+            ttl_secs / 60
+        );
+        return false;
+    }
+
+    let dto = crate::service::sys_notice_service::NoticeAddDto {
+        notice_title: crate::tr!("notice.login_anomaly.title", ip = ip),
+        notice_type: "1".to_string(),
+        notice_content: Some(crate::tr!(
+            "notice.login_anomaly.content",
+            minutes = crate::common::constants::LOGIN_ANOMALY_WINDOW_MINS,
+            ip = ip,
+            count = count
+        )),
+        status: Some("0".to_string()),
+        remark: Some(format!("auto-detected;ip={};count={}", ip, count)),
+        notify_email: false,
+    };
+
+    match notice_service
+        // 系统级（定时任务）无操作者租户上下文 → 平台租户 0
+        .add_notice(dto, "system/scheduler", 0, None)
+        .await
+    {
+        Ok(_) => {
+            tracing::warn!(
+                "login_anomaly_detector: 已为 IP {} 创建告警通知（失败 {} 次）",
+                ip,
+                count
+            );
+            true
+        }
+        Err(e) => {
+            tracing::error!("login_anomaly_detector: 为 IP {} 创建告警失败: {}", ip, e);
+            // P-1：回收去重键（best-effort）——下轮 5 分钟扫描即可重发，与
+            // "宁可重复也不漏报"同一取向；删除失败只留痕（TTL 兜底）。
+            if let Err(del_err) = store.del(std::slice::from_ref(&dedup_key)).await {
+                tracing::error!(
+                    "login_anomaly_detector: 回收去重键失败（TTL 到期前该 IP 告警丢失）: {}",
+                    del_err
+                );
+            }
+            false
+        }
+    }
+}
+
 /// 清理体本体（被 [`run_cleanup_expired_logs`] 包装以统一留痕）。
 async fn cleanup_expired_logs_inner(
     db: DatabaseConnection,
@@ -2305,6 +2339,51 @@ mod tests {
         assert!(
             pv.contains("record_job_execution(\n                \"cleanup_expired_logs\",\n                \"failed\""),
             "外层必须有 failed 结局分支"
+        );
+    }
+
+    /// 形状锁（P-1，b273）：login_anomaly 告警创建失败必须回收去重键。
+    ///
+    /// 行为在调度闭包里（无 DB 夹具可直测），按 b187 形状锁先例钉生产码：`Err` 臂
+    /// 必须对 `login_anomaly:{ip}` 调 `store.del`——改回"只打日志不回收"会让该 IP 的
+    /// 撞库告警在 TTL 窗口内被去重分支吞掉、TTL 过期后失败登录滑出统计窗口 ⇒ 永久
+    /// 漏报。同时钉住内核的三条既有语义：SETNX 去重、存储故障 fail-open、去重命中跳过
+    /// （提取内核不得丢分支），以及闭包循环必须走内核（不得内联展开回旧形状）。
+    #[test]
+    fn login_anomaly_notice_err_arm_reclaims_dedup_key() {
+        let pv = production_view();
+        let start = pv
+            .find("async fn alert_login_anomaly_for_ip(")
+            .expect("可测内核必须存在（不得内联回闭包）");
+        let rest = &pv[start..];
+        let end = rest
+            .find("\n/// ")
+            .expect("内核函数体边界必须存在（下一个 doc 项）");
+        let body = rest[..end].split_whitespace().collect::<Vec<_>>().join(" ");
+
+        assert!(
+            body.contains("store.del(std::slice::from_ref(&dedup_key))"),
+            "notice Err 臂必须回收去重键（P-1）：实际: {}",
+            &body[..body.len().min(600)]
+        );
+        assert!(
+            body.contains("set_nx_ex(&dedup_key"),
+            "去重 SETNX 分支必须仍在"
+        );
+        assert!(
+            body.contains("仍创建告警"),
+            "存储故障 fail-open 分支必须仍在（宁可重复也不漏报）"
+        );
+        assert!(body.contains("return false;"), "去重命中跳过分支必须仍在");
+        // 调用面：闭包循环必须经内核（内联展开即丢形状锁保护面）
+        assert!(
+            pv.contains("alert_login_anomaly_for_ip(\n                            store.as_ref(),"),
+            "闭包循环必须调用可测内核"
+        );
+        // 回收失败不得吞（留痕钉住）：del 的 Err 臂必须有日志
+        assert!(
+            body.contains("回收去重键失败"),
+            "del 失败必须留痕（TTL 兜底语义要说清）"
         );
     }
 

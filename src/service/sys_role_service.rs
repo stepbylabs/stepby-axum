@@ -9,7 +9,7 @@
 
 use futures::future::FutureExt;
 use garde::Validate;
-use sea_orm::{DatabaseConnection, Set, TransactionTrait};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait};
 use serde::Deserialize;
 use std::sync::Arc;
 use ts_rs::TS;
@@ -1021,10 +1021,10 @@ impl SysRoleService {
         }
 
         // 批量删除：单个事务包装所有操作
+        // b273：关联清理已合并为批删（role_menu/role_dept 直接走实体 delete_many，
+        // field_perm/user_role 用 repo 批量形态），不再需要这两个 repo 的闭包捕获。
         let role_repo = self.role_repo.clone();
-        let role_menu_repo = self.role_menu_repo.clone();
         let role_field_perm_repo = self.role_field_perm_repo.clone();
-        let role_dept_repo = self.role_dept_repo.clone();
         let user_role_repo = self.user_role_repo.clone();
         let db = self.db().clone();
         let operator_owned = operator.to_string();
@@ -1032,18 +1032,36 @@ impl SysRoleService {
         let txn_result = db
             .transaction::<_, (), sea_orm::DbErr>(|txn| {
                 async move {
+                    // b273（N+1 合并）：原逐角色"点查 + COUNT"（上限 100 ⇒ 最多 200 次事务内
+                    // 往返）改为一次 IN 批查建 map + 一次 GROUP BY 计数；关联清理从
+                    // "每角色 4 条 DELETE"合并为 4 条批删。审计留痕与软删 update 逐行内容
+                    // 不同（freed_key 依赖 role_id），保持循环执行。
+                    let all_ids = role_ids.clone();
+                    let mut found: std::collections::HashMap<i64, SysRoleModel> = role_repo
+                        .base()
+                        .find_many_conn(
+                            txn,
+                            crate::entity::sys_role::Entity::find()
+                                .filter(RoleColumn::RoleId.is_in(role_ids.iter().copied())),
+                        )
+                        .await?
+                        .into_iter()
+                        .map(|m| (m.role_id, m))
+                        .collect();
+                    let user_counts: std::collections::HashMap<i64, i64> = user_role_repo
+                        .count_by_role_ids_conn(txn, &all_ids)
+                        .await?
+                        .into_iter()
+                        .collect();
+
                     for role_id in role_ids {
-                        // 1. 查询角色存在性（事务内，防止 TOCTOU）
-                        let existing = role_repo
-                            .base()
-                            .find_by_id_conn(txn, role_id)
-                            .await?
-                            .ok_or_else(|| {
-                                sea_orm::DbErr::Custom(crate::tr!(
-                                    "error.role.not_found_by_id",
-                                    id = role_id
-                                ))
-                            })?;
+                        // 1. 查询角色存在性（事务内批查结果，防 TOCTOU 语义与原逐条点查一致）
+                        let existing = found.remove(&role_id).ok_or_else(|| {
+                            sea_orm::DbErr::Custom(crate::tr!(
+                                "error.role.not_found_by_id",
+                                id = role_id
+                            ))
+                        })?;
                         if existing.del_flag.as_deref() == Some("2") {
                             return Err(sea_orm::DbErr::Custom(crate::tr!(
                                 "error.role.not_found_by_id",
@@ -1051,8 +1069,8 @@ impl SysRoleService {
                             )));
                         }
 
-                        // 2. TOCTOU 防护：事务内重新检查用户关联
-                        let user_count = user_role_repo.count_by_role_id_conn(txn, role_id).await?;
+                        // 2. TOCTOU 防护：事务内重新检查用户关联（批查结果，缺失=0）
+                        let user_count = user_counts.get(&role_id).copied().unwrap_or(0);
                         if user_count > 0 {
                             return Err(sea_orm::DbErr::Custom(crate::tr!(
                                 "error.role.assigned_to_user",
@@ -1084,22 +1102,34 @@ impl SysRoleService {
                         am.del_flag = Set(Some("2".to_string()));
                         am.role_key = Set(deleted_role_key);
                         role_repo.base().update_conn(txn, am).await?;
-
-                        // 5. 物理删除 sys_role_menu 关联
-                        role_menu_repo.delete_by_role_id_conn(txn, role_id).await?;
-
-                        // 5.5 物理删除 sys_role_field_perm 级联（对齐 role_menu 清理纪律）
-                        role_field_perm_repo
-                            .delete_by_role_ids_conn(txn, &[role_id])
-                            .await?;
-
-                        // 5.6 物理删除 sys_role_dept 级联（b270，与单条删除同判据）：
-                        //     漏清会让"角色已删、部门删不掉"成为永久死路。
-                        role_dept_repo.delete_by_role_id_conn(txn, role_id).await?;
-
-                        // 6. 物理删除 sys_user_role 关联（冗余保护）
-                        user_role_repo.delete_by_role_id_conn(txn, role_id).await?;
                     }
+
+                    // 5-6. 关联清理批量化：与逐角色删除完全同语义（按 role_id 物理删除），
+                    // 差异只在往返次数（4N → 4）。
+                    crate::entity::sys_role_menu::Entity::delete_many()
+                        .filter(
+                            crate::entity::sys_role_menu::Column::RoleId
+                                .is_in(all_ids.iter().copied()),
+                        )
+                        .exec(txn)
+                        .await?;
+                    // 5.5 物理删除 sys_role_field_perm 级联（repo 自带批量形态）
+                    role_field_perm_repo
+                        .delete_by_role_ids_conn(txn, &all_ids)
+                        .await?;
+                    // 5.6 物理删除 sys_role_dept 级联（b270，与单条删除同判据）：
+                    //     漏清会让"角色已删、部门删不掉"成为永久死路。
+                    crate::entity::sys_role_dept::Entity::delete_many()
+                        .filter(
+                            crate::entity::sys_role_dept::Column::RoleId
+                                .is_in(all_ids.iter().copied()),
+                        )
+                        .exec(txn)
+                        .await?;
+                    // 6. 物理删除 sys_user_role 关联（冗余保护）
+                    user_role_repo
+                        .delete_by_role_ids_conn(txn, &all_ids)
+                        .await?;
                     Ok(())
                 }
                 .boxed()
