@@ -502,9 +502,7 @@ mod tests {
                 "INSERT INTO sys_post (post_id, tenant_id, post_code, post_name, post_sort, \
                  del_flag) VALUES ({pid}, {tid}, 'b252-{pid}', 'post-{pid}', 0, '{del}')"
             );
-            db.execute_unprepared(&sql)
-                .await
-                .expect("插入岗位测试行");
+            db.execute_unprepared(&sql).await.expect("插入岗位测试行");
         }
         let svc = SysPostService::new(db.clone());
         let map = svc
@@ -515,7 +513,11 @@ mod tests {
         assert_eq!(map.len(), 3, "软删行 9104 与不存在行 9999 都不得进 map");
         assert_eq!(map.get(&9101).copied(), Some(7), "租户 7 岗位归属");
         assert_eq!(map.get(&9102).copied(), Some(7), "同租户第二行也进 map");
-        assert_eq!(map.get(&9103).copied(), Some(8), "跨租岗位 tenant_id 原样返回");
+        assert_eq!(
+            map.get(&9103).copied(),
+            Some(8),
+            "跨租岗位 tenant_id 原样返回"
+        );
         assert!(!map.contains_key(&9104), "软删行等价于 not_found");
         assert!(!map.contains_key(&9999), "不存在行不得进 map");
 
@@ -523,9 +525,7 @@ mod tests {
         let ids = [9101i64, 9102, 9103];
         let distinct: std::collections::HashSet<i64> = ids.iter().copied().collect();
         let all_same_tenant = distinct.iter().all(|id| map.contains_key(id))
-            && map
-                .values()
-                .all(|tid| tenant_allowed(7, *tid));
+            && map.values().all(|tid| tenant_allowed(7, *tid));
         assert!(
             !all_same_tenant,
             "租户 7 操作者面对跨租 9103，all_resolved 必须为 false（对齐原 get_post_by_id 的 forbidden）"
@@ -554,9 +554,7 @@ mod tests {
             .find("pub async fn remove(")
             .expect("批量删除 remove 入口");
         let after = &src[start..];
-        let end = after
-            .find("\npub async fn ")
-            .unwrap_or(after.len());
+        let end = after.find("\npub async fn ").unwrap_or(after.len());
         let body: String = after[..end]
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))

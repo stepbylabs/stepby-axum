@@ -1025,7 +1025,10 @@ mod tests {
         let body = code_only(&function_body("revoke_all_for_user"));
         // 两处索引读（AT/RT）都必须是 `?` 上抛形态
         let read_calls = body.matches("self.set_members(").count();
-        assert_eq!(read_calls, 2, "AT/RT 两次索引读都应存在（改名/改结构后本锁必须同步）");
+        assert_eq!(
+            read_calls, 2,
+            "AT/RT 两次索引读都应存在（改名/改结构后本锁必须同步）"
+        );
         let propagated = body
             .lines()
             .filter(|l| l.contains("self.set_members("))

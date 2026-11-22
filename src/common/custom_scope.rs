@@ -107,6 +107,49 @@ pub const USER_CUSTOM_COLUMNS: &[&str] = &[
     "sex",
 ];
 
+/// 列类型判据（b254）：`USER_CUSTOM_COLUMNS` 中每列的值类型。
+///
+/// 唯一事实源——`derive_user_custom_conditions` 的类型兼容性预检与
+/// `sys_user.rs::map_user_custom_scope` 的 `int_col!/str_col!` 分派必须逐列对齐：
+/// 整数列只接受整数字面量且不支持 `LIKE`，文本列只接受单引号字符串。
+/// 二者一旦漂移，类型错配条件会在派生层通过、映射层被静默丢弃 ⇒ fail-open 越权。
+pub(crate) fn user_column_is_int(column: &str) -> Option<bool> {
+    match column {
+        "user_id" | "dept_id" => Some(true),
+        "user_name" | "nick_name" | "phonenumber" | "email" | "status" | "sex" => Some(false),
+        _ => None,
+    }
+}
+
+/// 校验一组已解析条件与列类型是否兼容（b254 fail-closed）。
+///
+/// `parse_single` 只认 `column op value` 文法 + 列白名单，不校验 `op`/`value` 与列类型
+/// 是否匹配：`status >= 5`（文本列配整数值）、`dept_id LIKE 'x'`（整数列配 LIKE）
+/// 都能通过解析，却在 `map_user_custom_scope` 被 `as_str()?`/`as_i64()?` 静默丢弃。
+/// 若一个 `data_scope=2` 角色的全部条件都类型错配，`build_filter` 返回 `None`，
+/// 字段级过滤完全消失 ⇒ 越权放大，与 `derive_user_custom_conditions` 的 fail-closed
+/// 设计自相矛盾。本函数在派生层（拿到值语义、早于 mapper）做同一判据的预检，
+/// 任一条件错配即返回 `Err`，与解析失败同路 ⇒ 服务层 400 拒绝本次请求。
+fn validate_condition_types(conds: &[CustomCondition]) -> Result<(), ParseError> {
+    for c in conds {
+        let is_int = user_column_is_int(&c.column).ok_or_else(|| {
+            ParseError(format!("列 {} 无类型判据（类型表与白名单漂移）", c.column))
+        })?;
+        let type_ok = if is_int {
+            c.value.as_i64().is_some() && c.op != Op::Like
+        } else {
+            c.value.as_str().is_some()
+        };
+        if !type_ok {
+            return Err(ParseError(format!(
+                "条件 `{} {:?} {:?}` 与列类型不兼容（整数列须用整数字面量且不支持 LIKE，文本列须用单引号字符串）",
+                c.column, c.op, c.value
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// 把 `custom_sql` 的原始片段字符串切分为若干子条件（按 `AND` 连接）。
 ///
 /// 用逐字符扫描，仅在**引号外**识别 ` AND ` 分隔符（不区分大小写），避免在字符串
@@ -265,7 +308,12 @@ pub fn derive_user_custom_conditions(
             continue;
         };
         match parse_custom_sql(sql, USER_CUSTOM_COLUMNS) {
-            Ok(conds) if !conds.is_empty() => return Ok(Some(conds)),
+            Ok(conds) if !conds.is_empty() => {
+                // b254：类型错配条件会在 mapper 里被静默丢弃 ⇒ 全丢弃时字段级过滤
+                // 消失（fail-open）。在派生层按同一类型判据预检，错配即拒绝请求。
+                validate_condition_types(&conds)?;
+                return Ok(Some(conds));
+            }
             Ok(_) => continue,
             Err(e) => {
                 tracing::warn!(
@@ -464,6 +512,95 @@ mod tests {
             derive_user_custom_conditions(&[role(1, Some("2"), Some("1=1; DROP TABLE sys_user"))])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn derive_rejects_type_mismatch_fail_closed() {
+        // b254：类型错配条件能通过 parse（列在白名单+文法合法），但在 mapper 里被
+        // 静默丢弃 ⇒ 全丢弃时字段级过滤消失（fail-open 越权）。派生层预检必须拒绝。
+        for bad in [
+            "status >= 5",                       // 文本列配整数值
+            "user_name > 3",                     // 文本列配整数值
+            "dept_id LIKE 'x'",                  // 整数列配 LIKE
+            "user_id = 'abc'",                   // 整数列配字符串
+            "status = '0' AND dept_id LIKE 'x'", // 混合：其中一条错配也要整体拒绝
+        ] {
+            let conds = parse_custom_sql(bad, USER_CUSTOM_COLUMNS).unwrap();
+            assert!(
+                validate_condition_types(&conds).is_err(),
+                "类型错配必须 fail-closed: {bad}"
+            );
+            assert!(
+                derive_user_custom_conditions(&[role(1, Some("2"), Some(bad))]).is_err(),
+                "派生层必须拒绝类型错配的 custom_sql: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn derive_accepts_type_compatible_conditions() {
+        // 正控：合法类型组合必须照常通过（零回归）
+        for good in [
+            "status = '0'",
+            "dept_id >= 100",
+            "user_id != 0",
+            "status = '0' AND dept_id >= 100",
+            "user_name LIKE 'admin%'",
+        ] {
+            assert!(
+                derive_user_custom_conditions(&[role(1, Some("2"), Some(good))]).is_ok(),
+                "合法类型组合不得被误拒: {good}"
+            );
+        }
+    }
+
+    #[test]
+    fn type_table_covers_whitelist_exactly() {
+        // 类型判据必须与列白名单逐列对齐：白名单每列都有类型、表外列无类型。
+        // 这是 build_filter ↔ map_user_custom_scope 不漂移的结构锁。
+        for col in USER_CUSTOM_COLUMNS {
+            assert!(
+                user_column_is_int(col).is_some(),
+                "白名单列缺类型判据: {col}"
+            );
+        }
+        assert_eq!(user_column_is_int("password"), None);
+        assert_eq!(user_column_is_int("user_id"), Some(true));
+        assert_eq!(user_column_is_int("dept_id"), Some(true));
+        assert_eq!(user_column_is_int("status"), Some(false));
+        assert_eq!(user_column_is_int("sex"), Some(false));
+    }
+
+    #[test]
+    fn mapper_type_dispatch_matches_single_source() {
+        // b254 单源锁：派生层预检（user_column_is_int）与 mapper 的 int_col!/str_col!
+        // 分派是两处类型知识；一旦漂移（改了判据表忘了改 mapper，或反之），类型错配
+        // 条件会在派生层通过、mapper 丢弃 ⇒ fail-open 越权。本锁编译期读 mapper 源码，
+        // 逐列比对两条分派，漂移即红。
+        let mapper = include_str!("../repository/sys_user.rs");
+        let mapper_body = mapper
+            .split("fn map_user_custom_scope")
+            .nth(1)
+            .expect("mapper 函数必须存在")
+            .split("\n///")
+            .next()
+            .expect("mapper 函数体边界");
+        for col in USER_CUSTOM_COLUMNS {
+            let is_int = user_column_is_int(col).unwrap();
+            let int_branch = format!("\"{col}\" => int_col!");
+            let str_branch = format!("\"{col}\" => str_col!");
+            if is_int {
+                assert!(
+                    mapper_body.contains(&int_branch) && !mapper_body.contains(&str_branch),
+                    "判据称 {col} 为整数列，但 mapper 分派不一致（fail-open 风险）"
+                );
+            } else {
+                assert!(
+                    mapper_body.contains(&str_branch) && !mapper_body.contains(&int_branch),
+                    "判据称 {col} 为文本列，但 mapper 分派不一致（fail-open 风险）"
+                );
+            }
+        }
     }
 
     #[test]

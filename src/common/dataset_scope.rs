@@ -741,11 +741,26 @@ mod tests {
         // scope、violations 为空 ⇒ 模板保存通过，执行期 `tenant_id != :__scope_tid`
         // 返回除本租户外的所有行（跨租越权）。所有非等值比较运算符都必须被拒绝。
         for (label, sql) in [
-            ("ne", "SELECT user_id FROM sys_user WHERE tenant_id != :__scope_tid"),
-            ("lt", "SELECT user_id FROM sys_user WHERE tenant_id < :__scope_tid"),
-            ("gt", "SELECT user_id FROM sys_user WHERE tenant_id > :__scope_tid"),
-            ("le", "SELECT user_id FROM sys_user WHERE tenant_id <= :__scope_tid"),
-            ("ge", "SELECT user_id FROM sys_user WHERE tenant_id >= :__scope_tid"),
+            (
+                "ne",
+                "SELECT user_id FROM sys_user WHERE tenant_id != :__scope_tid",
+            ),
+            (
+                "lt",
+                "SELECT user_id FROM sys_user WHERE tenant_id < :__scope_tid",
+            ),
+            (
+                "gt",
+                "SELECT user_id FROM sys_user WHERE tenant_id > :__scope_tid",
+            ),
+            (
+                "le",
+                "SELECT user_id FROM sys_user WHERE tenant_id <= :__scope_tid",
+            ),
+            (
+                "ge",
+                "SELECT user_id FROM sys_user WHERE tenant_id >= :__scope_tid",
+            ),
         ] {
             let p = check(sql, &[("sys_user", RelationFacts::table(true))]);
             assert!(
@@ -753,7 +768,8 @@ mod tests {
                 "{label} 比较运算符不得当作合法 scope 放行（跨租越权）: {p:?}"
             );
             assert!(
-                p.iter().any(|m| m.contains("sys_user") || m.contains("只能出现在")),
+                p.iter()
+                    .any(|m| m.contains("sys_user") || m.contains("只能出现在")),
                 "{label} 必须点名缺过滤或参数错位: {p:?}"
             );
         }
