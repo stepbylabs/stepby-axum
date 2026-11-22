@@ -1399,6 +1399,7 @@ async fn test_flow_act_unregistered_biz_type_fails_closed() {
         .flow_service
         .act(
             1,
+            0,
             false,
             task.task_id,
             FlowActionDto {
@@ -1521,6 +1522,7 @@ async fn test_flow_done_title_is_tenant_scoped() {
         .flow_service
         .done_page(
             operator_id,
+            0,
             FlowPageQuery {
                 page_num: Some(1),
                 page_size: Some(50),

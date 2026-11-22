@@ -38,6 +38,7 @@ mod flow_action_dict;
 mod flow_approver_tenant;
 mod flow_definition;
 mod flow_graph_doc;
+mod flow_task_tenant;
 mod http_contract;
 mod i18n_keys;
 mod ip_location;

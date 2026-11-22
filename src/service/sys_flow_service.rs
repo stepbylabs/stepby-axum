@@ -893,12 +893,45 @@ pub async fn resolve_node_assignee_pairs(
             pairs.push((uid, weight));
         }
     }
-    let pairs = dedupe_and_guard(pairs, applicant_id);
+    let mut pairs = dedupe_and_guard(pairs, applicant_id);
     if pairs.is_empty() {
         // 全链自审 → 显式拒绝（保持 V2 §6-4 原错误语义：防单据卡死）
         return Err(ServiceError::bad_request(&crate::tr!(
             "error.flow.self_approve_chain"
         )));
+    }
+    // 多租户（b270）：**解析结果的最后一个出口**统一按单据租户收尾。
+    //
+    // 为什么必须在共用函数里做、而不是逐个策略各写一遍：审批人有四条来源
+    // （`User` 指派 / `DeptLeader` / `Role` 成员 / 自审剔除后的 admin 补位），
+    // 其中 `Role` 已在 b153 收窄，另外三条仍可能产生他租用户——
+    //   · `User{user_id}` 是设计器里手填的裸 ID，保存期不校验租户；
+    //   · `DeptLeader` 取的是申请人部门主管（正常同租，但脏部门数据/跨租调岗可造）；
+    //   · `dedupe_and_guard` 的 admin 补位是硬编码 `SUPER_ADMIN_USER_ID`（平台租户）。
+    // 任何一条漏网都不是"少一个审批人"：他租用户看不到本租待办（待办按操作者租户过滤），
+    // 单据会**静默卡死**在 200 之后。故这里一次性按 `grant_ends_match` 收口，收完为空
+    // 必须响亮拒绝，不得回 `Ok(vec![])` 让上层误以为解析出了人。
+    if let Some(tid) = applicant_tenant_id {
+        let ids: Vec<i64> = pairs.iter().map(|(uid, _)| *uid).collect();
+        let users = sys_user::Entity::find()
+            .select_only()
+            .column(sys_user::Column::UserId)
+            .column(sys_user::Column::TenantId)
+            .filter(sys_user::Column::UserId.is_in(ids))
+            .into_tuple::<(i64, i64)>()
+            .all(conn)
+            .await?;
+        let same_tenant: Vec<i64> = users
+            .into_iter()
+            .filter(|(_, user_tid)| crate::common::tenant::grant_ends_match(tid, *user_tid))
+            .map(|(user_id, _)| user_id)
+            .collect();
+        pairs.retain(|(uid, _)| same_tenant.contains(uid));
+        if pairs.is_empty() {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.flow.assignee_tenant_mismatch"
+            )));
+        }
     }
     Ok(pairs)
 }
@@ -929,7 +962,9 @@ fn dedupe_and_guard(pairs: Vec<(i64, i64)>, applicant_id: i64) -> Vec<(i64, i64)
         // 与同族 resolve_reassign_target:2586 / resolve_escalation_target:2628 的
         // `c == applicant_id → continue` 口径对齐：补位候选必须先排除提交人。
         if applicant_id != crate::common::constants::SUPER_ADMIN_USER_ID
-            && !seen.iter().any(|(uid, _)| *uid == crate::common::constants::SUPER_ADMIN_USER_ID)
+            && !seen
+                .iter()
+                .any(|(uid, _)| *uid == crate::common::constants::SUPER_ADMIN_USER_ID)
         {
             seen.push((crate::common::constants::SUPER_ADMIN_USER_ID, 1));
         }
@@ -1248,6 +1283,7 @@ impl SysFlowService {
     pub async fn act(
         &self,
         operator_id: i64,
+        operator_tid: i64,
         is_pat: bool,
         task_id: i64,
         dto: FlowActionDto,
@@ -1258,7 +1294,10 @@ impl SysFlowService {
             )));
         }
         match dto.action.as_str() {
-            "approve" | "reject" => self.approve_or_reject(operator_id, task_id, &dto).await,
+            "approve" | "reject" => {
+                self.approve_or_reject(operator_id, operator_tid, task_id, &dto)
+                    .await
+            }
             "withdraw" => {
                 self.withdraw(operator_id, task_id, dto.comment.as_deref())
                     .await
@@ -1267,16 +1306,28 @@ impl SysFlowService {
                 let to = dto.to_user_id.ok_or_else(|| {
                     ServiceError::bad_request(&crate::tr!("error.flow.to_user_required"))
                 })?;
-                self.transfer(operator_id, task_id, to, dto.comment.as_deref())
-                    .await
+                self.transfer(
+                    operator_id,
+                    operator_tid,
+                    task_id,
+                    to,
+                    dto.comment.as_deref(),
+                )
+                .await
             }
             // G-02 M2：委派（处理完回不到 A；delegate_from 落库审计）
             "delegate" => {
                 let to = dto.to_user_id.ok_or_else(|| {
                     ServiceError::bad_request(&crate::tr!("error.flow.to_user_required"))
                 })?;
-                self.delegate(operator_id, task_id, to, dto.comment.as_deref())
-                    .await
+                self.delegate(
+                    operator_id,
+                    operator_tid,
+                    task_id,
+                    to,
+                    dto.comment.as_deref(),
+                )
+                .await
             }
             _ => Err(ServiceError::bad_request(&crate::tr!(
                 "error.flow.action_invalid"
@@ -1288,10 +1339,13 @@ impl SysFlowService {
     async fn approve_or_reject(
         &self,
         operator_id: i64,
+        operator_tid: i64,
         task_id: i64,
         dto: &FlowActionDto,
     ) -> Result<FlowActOutcome, ServiceError> {
-        let task = self.load_task_for_act(task_id, operator_id).await?;
+        let task = self
+            .load_task_for_act(task_id, operator_id, operator_tid)
+            .await?;
         let approve = dto.action == "approve";
 
         // 业务类型必须已注册（W-19）：推进/终止都要用注册项的链与投影回写。
@@ -1325,7 +1379,12 @@ impl SysFlowService {
         // 驳回：终止型（同单当前轮全部 pending → cancelled；V4-E4）
         if !approve {
             self.task_repo()
-                .cancel_pending_by_biz(&task.biz_type, task.biz_id, task.round_no)
+                .cancel_pending_by_biz(
+                    &task.biz_type,
+                    task.biz_id,
+                    task.round_no,
+                    Some(task.tenant_id),
+                )
                 .await?;
             self.write_log(
                 &task.biz_type,
@@ -1600,7 +1659,12 @@ impl SysFlowService {
                     // 全部节点完成 → 办结（同单残余 pending 全部取消）
                     to_status = "approved";
                     self.task_repo()
-                        .cancel_pending_by_biz(&task.biz_type, task.biz_id, task.round_no)
+                        .cancel_pending_by_biz(
+                            &task.biz_type,
+                            task.biz_id,
+                            task.round_no,
+                            Some(task.tenant_id),
+                        )
                         .await?;
                     self.sync_projection(
                         &task.biz_type,
@@ -1705,7 +1769,13 @@ impl SysFlowService {
                 let log_am = log_am.clone();
                 Box::pin(async move {
                     let affected = task_repo
-                        .cancel_pending_by_biz_conn(txn, &task_biz_type, task_biz_id, task_round_no)
+                        .cancel_pending_by_biz_conn(
+                            txn,
+                            &task_biz_type,
+                            task_biz_id,
+                            task_round_no,
+                            Some(task_tenant_id),
+                        )
                         .await
                         .map_err(db_to_svc)?;
                     if affected == 0 {
@@ -1749,11 +1819,14 @@ impl SysFlowService {
     async fn transfer(
         &self,
         operator_id: i64,
+        operator_tid: i64,
         task_id: i64,
         to_user_id: i64,
         comment: Option<&str>,
     ) -> Result<FlowActOutcome, ServiceError> {
-        let task = self.load_task_for_act(task_id, operator_id).await?;
+        let task = self
+            .load_task_for_act(task_id, operator_id, operator_tid)
+            .await?;
         if to_user_id == operator_id {
             return Err(ServiceError::bad_request(&crate::tr!(
                 "error.flow.transfer_to_self"
@@ -1772,6 +1845,16 @@ impl SysFlowService {
         if target.status.as_deref() != Some("0") || target.del_flag.as_deref() == Some("2") {
             return Err(ServiceError::bad_request(&crate::tr!(
                 "error.flow.user_disabled"
+            )));
+        }
+        // 多租户（b270）：审批任务归属**单据租户**，审批人必须与之同租户。
+        // 此前只判"用户存在且启用"，A 租审批人可把任务转给 B 租任意用户 ⇒ 对方待办
+        // 里出现他租单据（跨租泄漏），且本租审批链永久卡在"看不见的持有人"手上。
+        // 用 `grant_ends_match`（严格相等）而不是 `tenant_allowed`：后者对平台操作者
+        // 恒放行，会把"平台管理员能看"误当成"这条授权合法"。
+        if !crate::common::tenant::grant_ends_match(task.tenant_id, target.tenant_id) {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.flow.target_tenant_mismatch"
             )));
         }
 
@@ -1859,11 +1942,14 @@ impl SysFlowService {
     pub async fn delegate(
         &self,
         operator_id: i64,
+        operator_tid: i64,
         task_id: i64,
         to_user_id: i64,
         comment: Option<&str>,
     ) -> Result<FlowActOutcome, ServiceError> {
-        let task = self.load_task_for_act(task_id, operator_id).await?;
+        let task = self
+            .load_task_for_act(task_id, operator_id, operator_tid)
+            .await?;
         ensure_action_allowed(task.actions_json.as_deref(), "delegate")?;
         if to_user_id == operator_id {
             return Err(ServiceError::bad_request(&crate::tr!(
@@ -1883,6 +1969,12 @@ impl SysFlowService {
         if target.status.as_deref() != Some("0") || target.del_flag.as_deref() == Some("2") {
             return Err(ServiceError::bad_request(&crate::tr!(
                 "error.flow.user_disabled"
+            )));
+        }
+        // 多租户（b270）：与 transfer 同一判据——受托人必须与单据同租户
+        if !crate::common::tenant::grant_ends_match(task.tenant_id, target.tenant_id) {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.flow.target_tenant_mismatch"
             )));
         }
         let affected = self
@@ -1928,6 +2020,7 @@ impl SysFlowService {
     pub async fn countersign_del(
         &self,
         operator_id: i64,
+        operator_tid: i64,
         is_pat: bool,
         task_id: i64,
         to_user_id: i64,
@@ -1938,7 +2031,9 @@ impl SysFlowService {
                 "error.flow.pat_forbidden"
             )));
         }
-        let task = self.load_task_for_act(task_id, operator_id).await?;
+        let task = self
+            .load_task_for_act(task_id, operator_id, operator_tid)
+            .await?;
         ensure_action_allowed(task.actions_json.as_deref(), "countersign_del")?;
         let rows = self
             .task_repo()
@@ -2046,6 +2141,7 @@ impl SysFlowService {
     pub async fn countersign_add(
         &self,
         operator_id: i64,
+        operator_tid: i64,
         is_pat: bool,
         task_id: i64,
         to_user_id: i64,
@@ -2055,7 +2151,9 @@ impl SysFlowService {
                 "error.flow.pat_forbidden"
             )));
         }
-        let task = self.load_task_for_act(task_id, operator_id).await?;
+        let task = self
+            .load_task_for_act(task_id, operator_id, operator_tid)
+            .await?;
         ensure_action_allowed(task.actions_json.as_deref(), "countersign_add")?;
         if task.status != "pending" {
             return Err(ServiceError::bad_request(&crate::tr!(
@@ -2082,6 +2180,13 @@ impl SysFlowService {
                 "error.flow.user_disabled"
             )));
         }
+        // 多租户（b270）：会签人必须与单据同租户（同 transfer/delegate 判据）。
+        // 缺这一条时，加签的目标用户收不到本租待办、也点不开详情 ⇒ 节点永久差一票。
+        if !crate::common::tenant::grant_ends_match(task.tenant_id, target.tenant_id) {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.flow.target_tenant_mismatch"
+            )));
+        }
         // 防重：同轮同节点已存在该审批人（含已处理行）→ 400，避免唯一索引报错暴露为 500
         if self
             .task_repo()
@@ -2091,6 +2196,7 @@ impl SysFlowService {
                 task.round_no,
                 task.node_seq,
                 to_user_id,
+                Some(task.tenant_id),
             )
             .await?
         {
@@ -2105,21 +2211,21 @@ impl SysFlowService {
         let task_applicant_name = task.applicant_name.clone();
         let task_node_name = task.node_name.clone();
         let task_due_at = task.due_at;
+        let task_repo = self.task_repo();
         self.db
             .transaction::<_, (), ServiceError>(|txn| {
+                let task_repo = task_repo.clone();
                 Box::pin(async move {
-                    // 1) 同轮同节点 pending 行升级为会签
-                    sys_flow_task::Entity::update_many()
-                        .col_expr(
-                            sys_flow_task::Column::TaskType,
-                            sea_query::Expr::value("countersign"),
+                    // 1) 同轮同节点 pending 行升级为会签（带租户收敛：不得改到他租同号单据）
+                    task_repo
+                        .mark_node_countersign_conn(
+                            txn,
+                            &task_biz_type,
+                            task.biz_id,
+                            task.round_no,
+                            task.node_seq,
+                            Some(task.tenant_id),
                         )
-                        .filter(sys_flow_task::Column::BizType.eq(task_biz_type.clone()))
-                        .filter(sys_flow_task::Column::BizId.eq(task.biz_id))
-                        .filter(sys_flow_task::Column::RoundNo.eq(task.round_no))
-                        .filter(sys_flow_task::Column::NodeSeq.eq(task.node_seq))
-                        .filter(sys_flow_task::Column::Status.eq("pending"))
-                        .exec(txn)
                         .await
                         .map_err(super::sys_flow_service::db_to_svc)?;
 
@@ -2302,18 +2408,34 @@ impl SysFlowService {
     pub async fn todo_page(
         &self,
         operator_id: i64,
+        operator_tid: i64,
         query: FlowPageQuery,
     ) -> Result<(Vec<sys_flow_task::Model>, u64), ServiceError> {
         let (offset, limit) = page_args(&query);
         Ok(self
             .task_repo()
-            .find_todo_page(operator_id, offset, limit)
+            .find_todo_page(
+                operator_id,
+                crate::common::tenant::tenant_scope(operator_tid),
+                offset,
+                limit,
+            )
             .await?)
     }
 
     /// 待办数量（红点）
-    pub async fn pending_count(&self, operator_id: i64) -> Result<u64, ServiceError> {
-        Ok(self.task_repo().count_pending(operator_id).await?)
+    pub async fn pending_count(
+        &self,
+        operator_id: i64,
+        operator_tid: i64,
+    ) -> Result<u64, ServiceError> {
+        Ok(self
+            .task_repo()
+            .count_pending(
+                operator_id,
+                crate::common::tenant::tenant_scope(operator_tid),
+            )
+            .await?)
     }
 
     /// 我发起的单据（applicant = 当前用户）
@@ -2335,12 +2457,18 @@ impl SysFlowService {
     pub async fn done_page(
         &self,
         operator_id: i64,
+        operator_tid: i64,
         query: FlowPageQuery,
     ) -> Result<(Vec<FlowDoneVo>, u64), ServiceError> {
         let (offset, limit) = page_args(&query);
         let (rows, total) = self
             .log_repo()
-            .find_done_page(operator_id, offset, limit)
+            .find_done_page(
+                operator_id,
+                crate::common::tenant::tenant_scope(operator_tid),
+                offset,
+                limit,
+            )
             .await?;
         // 标题补齐：内置示例单据联查单据表；其它业务类型回退 task 行快照（W-19）。
         // 键含 biz_type，避免不同业务类型主键相同时标题串台。
@@ -2645,13 +2773,23 @@ impl SysFlowService {
     }
 
     /// 任务详情 + 单据信息 + 时间线（assignee / 发起人 / 持有 system:flow:list 者可看）
+    ///
+    /// 多租户（b270）：除归属关系外，操作者还必须能碰到**任务所属租户**
+    /// （`tenant_allowed`：平台操作者放行、租户操作者仅本租）。此前管理视图只判
+    /// `system:flow:list` 权限，任何租户管理员按 taskId 直查即可读到**他租单据正文与时间线**。
     pub async fn task_detail(
         &self,
         operator_id: i64,
+        operator_tid: i64,
         is_manager: bool,
         task_id: i64,
     ) -> Result<serde_json::Value, ServiceError> {
         let task = self.task_by_id(task_id).await?;
+        if !crate::common::tenant::tenant_allowed(operator_tid, task.tenant_id) {
+            return Err(ServiceError::forbidden(&crate::tr!(
+                "error.common.forbidden"
+            )));
+        }
         if task.assignee_id != operator_id && task.applicant_id != operator_id && !is_manager {
             return Err(ServiceError::forbidden(&crate::tr!(
                 "error.flow.not_assignee"
@@ -2673,6 +2811,14 @@ impl SysFlowService {
         // 原实现 `.await.ok()` 会让一次抖动在界面上表现为「这条任务没有关联单据」。
         let doc = if task.biz_type == biz_type::DEMO_DOC {
             match self.doc_by_id(task.biz_id).await {
+                // 纵深防御（b270）：单据是**按 task 的 biz_id 直取**的，若单据归属租户与
+                // 任务不一致（脏数据/直改库），内联返回等于绕过上面的任务租户判定。
+                // 宁可让这一页报 403，也不把归属不明的正文当成"这条任务的单据"。
+                Ok(doc) if !crate::common::tenant::tenant_allowed(operator_tid, doc.tenant_id) => {
+                    return Err(ServiceError::forbidden(&crate::tr!(
+                        "error.common.forbidden"
+                    )));
+                }
                 Ok(doc) => Some(doc),
                 Err(e) if e.code == 404 => None,
                 Err(e) => return Err(e),
@@ -2988,13 +3134,23 @@ impl SysFlowService {
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.flow.doc_not_found")))
     }
 
-    /// 审批动作前置校验：仅 assignee 本人可操作（水平越权防护，V2-P0-4）
+    /// 审批动作前置校验：仅 assignee 本人可操作（水平越权防护，V2-P0-4），
+    /// 且操作者必须能碰到**任务所属租户**（垂向越权防护，b270）。
+    ///
+    /// 两个判据缺一不可：只判 assignee 时，历史脏数据（跨租改派或直改库）会让
+    /// 他租用户以自己的会话推进本租审批链；只判租户时，同租任意用户都能代人审批。
     async fn load_task_for_act(
         &self,
         task_id: i64,
         operator_id: i64,
+        operator_tid: i64,
     ) -> Result<sys_flow_task::Model, ServiceError> {
         let task = self.task_by_id(task_id).await?;
+        if !crate::common::tenant::tenant_allowed(operator_tid, task.tenant_id) {
+            return Err(ServiceError::forbidden(&crate::tr!(
+                "error.common.forbidden"
+            )));
+        }
         if task.assignee_id != operator_id {
             return Err(ServiceError::forbidden(&crate::tr!(
                 "error.flow.not_assignee"
@@ -3212,7 +3368,8 @@ mod tests {
         let pairs = vec![(1_i64, 1_i64), (2_i64, 1_i64)];
         let out = dedupe_and_guard(pairs, crate::common::constants::SUPER_ADMIN_USER_ID);
         assert!(
-            !out.iter().any(|(uid, _)| *uid == crate::common::constants::SUPER_ADMIN_USER_ID),
+            !out.iter()
+                .any(|(uid, _)| *uid == crate::common::constants::SUPER_ADMIN_USER_ID),
             "超管作为提交人不得被 admin 补位重新加回审批人（自审禁止 V2 §6-4）：{out:?}"
         );
         assert_eq!(out, vec![(2_i64, 1_i64)], "其他审批人应保留");
@@ -3221,7 +3378,10 @@ mod tests {
         let out2 = dedupe_and_guard(vec![(5_i64, 1_i64), (2_i64, 1_i64)], 5);
         assert_eq!(
             out2,
-            vec![(2_i64, 1_i64), (crate::common::constants::SUPER_ADMIN_USER_ID, 1)],
+            vec![
+                (2_i64, 1_i64),
+                (crate::common::constants::SUPER_ADMIN_USER_ID, 1)
+            ],
             "普通用户提交时 admin 补位仍应生效"
         );
 

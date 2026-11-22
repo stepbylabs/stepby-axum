@@ -130,6 +130,8 @@ error:
     no_assignee: Cannot resolve any valid approver, please ask the admin to check the approval policy
     user_not_found: User not found
     user_disabled: Target user is disabled, cannot transfer
+    target_tenant_mismatch: The target user does not belong to the document's tenant; transfer, delegation, and countersign are not allowed
+    assignee_tenant_mismatch: No resolved approver belongs to the document's tenant; the submission was rejected to avoid a permanently stuck document
     mode_invalid: Invalid approval mode (single/countersign/or_sign/weighted)
     delegate_self_forbidden: Cannot delegate the task to yourself
     countersign_del_not_found: The target user is not at the current approval node

@@ -130,6 +130,8 @@ error:
     no_assignee: 无法解析出有效审批人，请联系管理员检查审批策略
     user_not_found: 用户不存在
     user_disabled: 目标用户已停用，无法转办
+    target_tenant_mismatch: 目标用户不属于本单据所属租户，无法转办/委派/加签
+    assignee_tenant_mismatch: 解析出的审批人均不属于单据所属租户，已拒绝发起（避免单据永久卡死）
     mode_invalid: 审批模式不合法（single/countersign/or_sign/weighted）
     delegate_self_forbidden: 不能把任务委派给自己
     countersign_del_not_found: 被减签人不在当前审批节点

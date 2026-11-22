@@ -32,15 +32,24 @@ impl SysFlowTaskRepository {
     }
 
     /// 我的待办（assignee + status 过滤；跨 biz_type 聚合，title 已冗余）
+    ///
+    /// 多租户（b270）：`tenant_scope = Some(tid)` → 仅本租户任务；`None`（平台）→ 不限。
+    /// **只按 assignee 过滤是不够的**：`sys_flow_task` 的租户是**单据归属租户**，
+    /// 而脏数据（历史跨租改派、或直接改库）可以让一条他租任务挂在本用户名下。
+    /// 待办是"用户能看到什么单据"的入口，必须与 `task_detail`/审批动作同一租户谓词。
     pub async fn find_todo_page(
         &self,
         assignee_id: i64,
+        tenant_scope: Option<i64>,
         offset: u64,
         limit: u64,
     ) -> Result<(Vec<Model>, u64), DbErr> {
-        let query = SysFlowTask::find()
+        let mut query = SysFlowTask::find()
             .filter(Column::AssigneeId.eq(assignee_id))
             .filter(Column::Status.eq("pending"));
+        if let Some(tid) = tenant_scope {
+            query = query.filter(Column::TenantId.eq(tid));
+        }
         let total = query.clone().count(self.base.db()).await?;
         let rows = query
             .order_by_desc(Column::CreateTime)
@@ -51,13 +60,20 @@ impl SysFlowTaskRepository {
         Ok((rows, total))
     }
 
-    /// 当前用户待办数量（红点）
-    pub async fn count_pending(&self, assignee_id: i64) -> Result<u64, DbErr> {
-        SysFlowTask::find()
+    /// 当前用户待办数量（红点）——租户口径与 [`Self::find_todo_page`] 必须一致，
+    /// 否则红点显示的数是列表里永远看不到的那几条。
+    pub async fn count_pending(
+        &self,
+        assignee_id: i64,
+        tenant_scope: Option<i64>,
+    ) -> Result<u64, DbErr> {
+        let mut query = SysFlowTask::find()
             .filter(Column::AssigneeId.eq(assignee_id))
-            .filter(Column::Status.eq("pending"))
-            .count(self.base.db())
-            .await
+            .filter(Column::Status.eq("pending"));
+        if let Some(tid) = tenant_scope {
+            query = query.filter(Column::TenantId.eq(tid));
+        }
+        query.count(self.base.db()).await
     }
 
     /// 某审批人的全部 pending 待办（离岗自动转办入口，W-4；不分页，量级受待办规模约束）
@@ -203,6 +219,10 @@ impl SysFlowTaskRepository {
     }
 
     /// 同轮同节点是否已存在指定审批人的任务行（加签防重，W-3）
+    ///
+    /// 多租户（b270）：`(biz_type, biz_id, round_no, node_seq)` 在
+    /// `uk_flow_task_tenant_biz` 下**不跨租户唯一**，不收敛会把"他租同号单据里已有该审批人"
+    /// 判成本节点重复，从而把一个合法的加签请求拒掉（假冲突）。
     pub async fn exists_node_assignee(
         &self,
         biz_type: &str,
@@ -210,46 +230,82 @@ impl SysFlowTaskRepository {
         round_no: i32,
         node_seq: i32,
         assignee_id: i64,
+        tenant_scope: Option<i64>,
     ) -> Result<bool, DbErr> {
-        Ok(SysFlowTask::find()
+        let mut query = SysFlowTask::find()
             .filter(Column::BizType.eq(biz_type))
             .filter(Column::BizId.eq(biz_id))
             .filter(Column::RoundNo.eq(round_no))
             .filter(Column::NodeSeq.eq(node_seq))
-            .filter(Column::AssigneeId.eq(assignee_id))
-            .count(self.base.db())
-            .await?
-            > 0)
+            .filter(Column::AssigneeId.eq(assignee_id));
+        if let Some(tid) = tenant_scope {
+            query = query.filter(Column::TenantId.eq(tid));
+        }
+        Ok(query.count(self.base.db()).await? > 0)
     }
 
     /// 将同轮同节点的全部 pending 行升级为会签（加签语义：节点由单审转会签，须全部通过）
+    ///
+    /// 多租户（b270）：`tenant_scope` 与调用方任务的 `tenant_id` 同源；缺了它会把
+    /// **他租同号单据**的待办也改成会签（跨租户篡改审批口径），且本租户节点判定会被
+    /// 他租行污染。加签/减签是显式人工动作，必须精确到本租户。
     pub async fn mark_node_countersign(
         &self,
         biz_type: &str,
         biz_id: i64,
         round_no: i32,
         node_seq: i32,
+        tenant_scope: Option<i64>,
     ) -> Result<u64, DbErr> {
-        let res = SysFlowTask::update_many()
+        self.mark_node_countersign_conn(
+            self.base.db(),
+            biz_type,
+            biz_id,
+            round_no,
+            node_seq,
+            tenant_scope,
+        )
+        .await
+    }
+
+    /// 升级会签（指定连接版）：加签与「升级待办 + 追加会签行 + 流水」同事务提交，
+    /// 谓词与 [`Self::mark_node_countersign`] 共用本实现（两条路径不得各写一份）。
+    pub async fn mark_node_countersign_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        biz_type: &str,
+        biz_id: i64,
+        round_no: i32,
+        node_seq: i32,
+        tenant_scope: Option<i64>,
+    ) -> Result<u64, DbErr> {
+        let mut upd = SysFlowTask::update_many()
             .col_expr(Column::TaskType, Expr::value("countersign"))
             .filter(Column::BizType.eq(biz_type))
             .filter(Column::BizId.eq(biz_id))
             .filter(Column::RoundNo.eq(round_no))
             .filter(Column::NodeSeq.eq(node_seq))
-            .filter(Column::Status.eq("pending"))
-            .exec(self.base.db())
-            .await?;
+            .filter(Column::Status.eq("pending"));
+        if let Some(tid) = tenant_scope {
+            upd = upd.filter(Column::TenantId.eq(tid));
+        }
+        let res = upd.exec(conn).await?;
         Ok(res.rows_affected)
     }
 
     /// 批量取消同单据的 pending 行（撤回 / 驳回终止；V4-E4 task 行状态机）
+    ///
+    /// 多租户（b270）：`(biz_type, biz_id, round_no)` 不跨租户唯一（见
+    /// [`Self::find_by_biz_round`] 的索引说明），不收敛会把**他租同号单据**的待办一起取消
+    /// ⇒ 对方单据永久卡死。调用方一律传本任务行的 `tenant_id`。
     pub async fn cancel_pending_by_biz(
         &self,
         biz_type: &str,
         biz_id: i64,
         round_no: i32,
+        tenant_scope: Option<i64>,
     ) -> Result<u64, DbErr> {
-        self.cancel_pending_by_biz_conn(self.base.db(), biz_type, biz_id, round_no)
+        self.cancel_pending_by_biz_conn(self.base.db(), biz_type, biz_id, round_no, tenant_scope)
             .await
     }
 
@@ -261,16 +317,19 @@ impl SysFlowTaskRepository {
         biz_type: &str,
         biz_id: i64,
         round_no: i32,
+        tenant_scope: Option<i64>,
     ) -> Result<u64, DbErr> {
-        let res = SysFlowTask::update_many()
+        let mut upd = SysFlowTask::update_many()
             .col_expr(Column::Status, Expr::value("cancelled"))
             .col_expr(Column::ActedAt, Expr::current_timestamp())
             .filter(Column::BizType.eq(biz_type))
             .filter(Column::BizId.eq(biz_id))
             .filter(Column::RoundNo.eq(round_no))
-            .filter(Column::Status.eq("pending"))
-            .exec(conn)
-            .await?;
+            .filter(Column::Status.eq("pending"));
+        if let Some(tid) = tenant_scope {
+            upd = upd.filter(Column::TenantId.eq(tid));
+        }
+        let res = upd.exec(conn).await?;
         Ok(res.rows_affected)
     }
 

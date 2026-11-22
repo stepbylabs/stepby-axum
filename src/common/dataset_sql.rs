@@ -379,10 +379,9 @@ mod tests {
             "`::numeric` 是类型转换，不得被当成参数名 numeric"
         );
         // 多个类型转换 + 紧跟真参数：豁免不得吞掉后面的合法 `:param`
-        let p = validate_select_template(
-            "SELECT a::int, b::text FROM t WHERE c::date = :c AND d = :d",
-        )
-        .unwrap();
+        let p =
+            validate_select_template("SELECT a::int, b::text FROM t WHERE c::date = :c AND d = :d")
+                .unwrap();
         assert_eq!(p, vec!["c".to_string(), "d".to_string()]);
         // 字面量里的 `::` 本就不参与（in_quote），豁免不能改变这一点
         let p = validate_select_template("SELECT 'a::int' AS s FROM t WHERE id = :id").unwrap();

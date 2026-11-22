@@ -90,7 +90,10 @@ pub async fn todo(
     Query(query): Query<FlowPageQuery>,
 ) -> Result<TableDataInfo<SysFlowTaskModel>, AppError> {
     let user_id = operator.user_id_i64()?;
-    let (rows, total) = state.flow_service.todo_page(user_id, query).await?;
+    let (rows, total) = state
+        .flow_service
+        .todo_page(user_id, operator.tenant_id(), query)
+        .await?;
     Ok(TableDataInfo::new(total, rows))
 }
 
@@ -112,7 +115,10 @@ pub async fn pending_count(
     operator: Operator,
 ) -> Result<axum::response::Response, AppError> {
     let user_id = operator.user_id_i64()?;
-    let count = state.flow_service.pending_count(user_id).await?;
+    let count = state
+        .flow_service
+        .pending_count(user_id, operator.tenant_id())
+        .await?;
     let body = AjaxResult::success(count);
     let mut resp = (StatusCode::OK, Json(body)).into_response();
     resp.headers_mut().insert(
@@ -163,7 +169,10 @@ pub async fn done(
     Query(query): Query<FlowPageQuery>,
 ) -> Result<TableDataInfo<FlowDoneVo>, AppError> {
     let user_id = operator.user_id_i64()?;
-    let (rows, total) = state.flow_service.done_page(user_id, query).await?;
+    let (rows, total) = state
+        .flow_service
+        .done_page(user_id, operator.tenant_id(), query)
+        .await?;
     Ok(TableDataInfo::new(total, rows))
 }
 
@@ -216,7 +225,7 @@ pub async fn task_detail(
     let is_manager = is_flow_manager(&state, user_id).await?;
     let detail = state
         .flow_service
-        .task_detail(user_id, is_manager, task_id)
+        .task_detail(user_id, operator.tenant_id(), is_manager, task_id)
         .await?;
     Ok(AjaxResult::success(detail))
 }
@@ -493,7 +502,13 @@ pub async fn countersign_add(
     crate::common::i18n::validate(&dto)?;
     let outcome = state
         .flow_service
-        .countersign_add(user_id, operator.is_pat(), task_id, dto.to_user_id)
+        .countersign_add(
+            user_id,
+            operator.tenant_id(),
+            operator.is_pat(),
+            task_id,
+            dto.to_user_id,
+        )
         .await?;
     for uid in &outcome.notify_assignees {
         let title = outcome.task.title.clone().unwrap_or_default();
@@ -529,7 +544,14 @@ pub async fn countersign_del(
     crate::common::i18n::validate(&dto)?;
     let outcome = state
         .flow_service
-        .countersign_del(user_id, operator.is_pat(), task_id, dto.to_user_id, None)
+        .countersign_del(
+            user_id,
+            operator.tenant_id(),
+            operator.is_pat(),
+            task_id,
+            dto.to_user_id,
+            None,
+        )
         .await?;
     Ok(AjaxResult::success(outcome.task))
 }
@@ -556,7 +578,13 @@ pub async fn act(
     let user_id = operator.user_id_i64()?;
     let outcome = state
         .flow_service
-        .act(user_id, operator.is_pat(), task_id, dto)
+        .act(
+            user_id,
+            operator.tenant_id(),
+            operator.is_pat(),
+            task_id,
+            dto,
+        )
         .await?;
     for uid in &outcome.notify_assignees {
         let title = outcome.task.title.clone().unwrap_or_default();

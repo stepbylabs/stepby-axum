@@ -897,6 +897,7 @@ impl SysRoleService {
         let role_repo = self.role_repo.clone();
         let role_menu_repo = self.role_menu_repo.clone();
         let role_field_perm_repo = self.role_field_perm_repo.clone();
+        let role_dept_repo = self.role_dept_repo.clone();
         let user_role_repo = self.user_role_repo.clone();
         // b131：审计操作人改为真实署名（原实现传 None/None，删除留痕无法归因到人）
         let operator_owned = operator.to_string();
@@ -949,6 +950,12 @@ impl SysRoleService {
                     role_field_perm_repo
                         .delete_by_role_ids_conn(txn, &[role_id])
                         .await?;
+
+                    // 2.6 物理删除 sys_role_dept 级联（b270）：自定义数据权限的部门关联
+                    //     与角色同生命周期。此前漏清 ⇒ 角色已软删、关联行仍在，
+                    //     部门删除被 `sys_role_dept` 计数永久拦住（界面上找不到占用者，
+                    //     用户无法自助解除）。清理范围 = 本角色全部行，与数据权限写入同源。
+                    role_dept_repo.delete_by_role_id_conn(txn, role_id).await?;
 
                     // 3. 物理删除 sys_user_role 关联（冗余保护，正常应已被上面校验拦截）
                     user_role_repo.delete_by_role_id_conn(txn, role_id).await?;
@@ -1017,6 +1024,7 @@ impl SysRoleService {
         let role_repo = self.role_repo.clone();
         let role_menu_repo = self.role_menu_repo.clone();
         let role_field_perm_repo = self.role_field_perm_repo.clone();
+        let role_dept_repo = self.role_dept_repo.clone();
         let user_role_repo = self.user_role_repo.clone();
         let db = self.db().clone();
         let operator_owned = operator.to_string();
@@ -1084,6 +1092,10 @@ impl SysRoleService {
                         role_field_perm_repo
                             .delete_by_role_ids_conn(txn, &[role_id])
                             .await?;
+
+                        // 5.6 物理删除 sys_role_dept 级联（b270，与单条删除同判据）：
+                        //     漏清会让"角色已删、部门删不掉"成为永久死路。
+                        role_dept_repo.delete_by_role_id_conn(txn, role_id).await?;
 
                         // 6. 物理删除 sys_user_role 关联（冗余保护）
                         user_role_repo.delete_by_role_id_conn(txn, role_id).await?;

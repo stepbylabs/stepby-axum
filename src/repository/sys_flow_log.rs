@@ -55,12 +55,19 @@ impl SysFlowLogRepository {
     pub async fn find_done_page(
         &self,
         operator_id: i64,
+        tenant_scope: Option<i64>,
         offset: u64,
         limit: u64,
     ) -> Result<(Vec<Model>, u64), DbErr> {
-        let query = SysFlowLog::find()
+        // 多租户（b270）：与"我的待办"同一条纪律——流水行归属**单据租户**，
+        // 只按 operator_id 过滤时，脏数据（跨租改派后他租用户审批过）会让本用户的
+        // 已办列表出现他租单据的动作与意见。读侧与写侧共用同一谓词。
+        let mut query = SysFlowLog::find()
             .filter(Column::OperatorId.eq(operator_id))
             .filter(Column::Action.is_in(vec!["approve", "reject"]));
+        if let Some(tid) = tenant_scope {
+            query = query.filter(Column::TenantId.eq(tid));
+        }
         let total = query.clone().count(self.base.db()).await?;
         let rows = query
             .order_by_desc(Column::ActedAt)

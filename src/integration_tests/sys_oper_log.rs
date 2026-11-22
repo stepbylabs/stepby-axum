@@ -23,10 +23,6 @@ use tower::ServiceExt;
 /// 轮询 /monitor/operlog/list 直到出现指定 operUrl 的日志，返回其 operId。
 ///
 /// oper_log 由中间件 tokio::spawn 异步写入，需轮询等待以免竞态。
-async fn wait_operlog_by_url(ctx: &TestContext, expected_url: &str) -> i64 {
-    wait_operlog_by_url_n(ctx, expected_url, 1).await
-}
-
 /// 轮询等待该 URL 的操作日志落库；`expected_count` 为该 URL 应至少出现的记录数。
 /// CI 慢机下异步 spawn 写入延迟高（run 38334107821 实证：同 URL 两次 create
 /// 在第二次日志落库前轮询会重复取到第一条 ⇒ id1==id2），按条数等待保证确定性，
@@ -55,9 +51,30 @@ async fn wait_operlog_by_url_n(
     panic!("oper_log 记录未在超时内出现（operUrl={expected_url}）");
 }
 
-/// 通过一次写操作（admin 新增通知）触发一条操作日志写入，并轮询等待其落库。
+/// 当前列表中该 URL 已有的操作日志条数（用于"等第 N+1 条"而不是"等到 ≥1 条"）。
+///
+/// 为什么必须按**增量**等：同一用例里连续触发两次同 URL 写操作时，第二次的轮询
+/// 会在新日志落库前读到第一次那一行 ⇒ `id1 == id2`（本文件 30 行注释已记录该
+/// 实证，但修复只落在 `wait_operlog_by_url_n`，调用方仍用 `expected_count = 1`，
+/// 等于修了判据没修入口）。b270 全量并行实测复现，故把增量口径收进唯一入口。
+async fn operlog_count_by_url(ctx: &TestContext, expected_url: &str) -> usize {
+    let v = ctx
+        .get_json("/monitor/operlog/list?pageNum=1&pageSize=50")
+        .await;
+    v["rows"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter(|r| r["operUrl"].as_str() == Some(expected_url))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// 通过一次写操作（admin 新增通知）触发一条操作日志写入，并轮询等待**新增那条**落库。
 /// 返回新落库的 operId。
 async fn create_oper_log(ctx: &TestContext) -> i64 {
+    let before = operlog_count_by_url(ctx, "/system/notice").await;
     let v = ctx
         .post_json(
             "/system/notice",
@@ -71,7 +88,7 @@ async fn create_oper_log(ctx: &TestContext) -> i64 {
         )
         .await;
     ctx.assert_ok(&v);
-    wait_operlog_by_url(ctx, "/system/notice").await
+    wait_operlog_by_url_n(ctx, "/system/notice", before + 1).await
 }
 
 /// 操作日志列表分页 + 审计大屏三个统计端点。
