@@ -169,6 +169,95 @@ async fn test_chunk_upload_full_chain() {
     );
 }
 
+/// b256 回归：真实客户端切片形状（固定片长、末片更小）。
+///
+/// 前端 `calcParts=ceil(total/片长)` + 固定 5MiB 切片 ⇒ 非整除文件的每片都**大于**
+/// `ceil(total/parts)`（9MiB/2 片 = 5MiB+4MiB，旧口径上限 4.5MiB 会误拒首片）。
+/// 本用例用 10B/2 片/声明 7B 的同形状：首片 7B 必须 200、chunkSize 回执必须等于真实上限 7，
+/// 超上限的 8B 片必须 400 且不落盘（received 不涨）——两个方向同时钉住。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_chunk_upload_accepts_real_client_slice_shape() {
+    let ctx = TestContext::new().await;
+    let boundary = "it-chunk-boundary";
+    let (st, v) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            "/common/upload/chunk/init",
+            Some(serde_json::json!({
+                "fileName": "it-real-shape.txt",
+                "totalParts": 2,
+                "totalSize": 10,
+                "partSize": 7
+            })),
+        ))
+        .await;
+    assert_eq!(st, StatusCode::OK, "真实切片形状 init 必须成功: {v}");
+    let sid = v["data"]["sessionId"].as_str().unwrap().to_string();
+    assert_eq!(
+        v["data"]["chunkSize"], 7,
+        "chunkSize 必须是 max(推导下界5, 声明片长7)=7，而不是推导下界: {v}"
+    );
+
+    // 超上限（8B > 7B）⇒ 400 且不落盘
+    let (st, v) = send_multipart(
+        &ctx,
+        Method::POST,
+        "/common/upload/chunk/part",
+        chunk_part_body(boundary, &sid, 0, b"12345678"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "超上限片必须 400: {v}");
+    let (_, sv) = ctx
+        .send_raw(ctx.request(
+            Method::GET,
+            &format!("/common/upload/chunk/session/{sid}"),
+            None,
+        ))
+        .await;
+    assert_eq!(
+        sv["data"]["received"].as_u64(),
+        Some(0),
+        "被拒的片不得写盘（磁盘是进度事实源）: {sv}"
+    );
+
+    // 首片 7B（旧口径必拒的形态）⇒ 200；末片 3B ⇒ 200
+    for (idx, data) in [(0u32, b"ABCDEFG".as_slice()), (1, b"XYZ")] {
+        let (st, v) = send_multipart(
+            &ctx,
+            Method::POST,
+            "/common/upload/chunk/part",
+            chunk_part_body(boundary, &sid, idx, data),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "真实形状 part {idx} 必须成功: {v}");
+    }
+
+    let (st, v) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            "/common/upload/chunk/complete",
+            Some(serde_json::json!({ "sessionId": sid })),
+        ))
+        .await;
+    assert_eq!(st, StatusCode::OK, "complete 应成功: {v}");
+    let new_file_name = v["data"]["newFileName"].as_str().unwrap().to_string();
+    let resp = ctx
+        .app
+        .clone()
+        .oneshot(ctx.request(
+            Method::GET,
+            &format!("/common/download?fileName={new_file_name}"),
+            None,
+        ))
+        .await
+        .expect("下载请求失败");
+    assert_eq!(resp.status(), StatusCode::OK, "下载应 200");
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("读取下载体失败");
+    assert_eq!(&bytes[..], b"ABCDEFGXYZ", "拼接内容应与分片顺序一致");
+}
+
 /// 错误分支：缺片 complete / 未知会话 / 危险扩展名 / 超总上限 / abort 清理
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_chunk_upload_error_branches() {
@@ -202,6 +291,22 @@ async fn test_chunk_upload_error_branches() {
         ))
         .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "超总上限应 400");
+
+    // 2b. b256 放大闸：总量 1MB 却声明 10000 片 × 10MB 片长（总容量 100GB）⇒ 400。
+    // 旧口径只看 expected=105B ≤ body 就放行，逐片按声明片长写盘可撑爆磁盘。
+    let (st, _) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            "/common/upload/chunk/init",
+            Some(serde_json::json!({
+                "fileName": "amp.zip",
+                "totalParts": 10000,
+                "totalSize": 1048576,
+                "partSize": 10485760
+            })),
+        ))
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "放大量级的分片声明必须 400");
 
     // 3. 快乐 init 后：缺片 complete → 400
     let (_, v) = ctx

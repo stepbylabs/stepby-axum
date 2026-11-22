@@ -56,6 +56,11 @@ pub struct ChunkSession {
     /// #[serde(default)] 兼容旧会话载荷（TTL 2h 内的升级窗口）
     #[serde(default)]
     pub total_size: u64,
+    /// 客户端声明的单片字节数（init 记录；b256：真实客户端固定 5MiB 切片，
+    /// `ceil(total/parts)` 只是**下界**，单片上限必须取两者较大值，否则 9MiB
+    /// 这类非整除文件的首片会被误拒。旧载荷 default 0 = 仅用推导下界，fail-closed）
+    #[serde(default)]
+    pub part_size: u64,
     /// 已收分片索引（0-based）
     pub received: BTreeSet<u32>,
     /// 上传者租户（分片目录隔离维度；init 冻结，complete 校验归属）
@@ -497,19 +502,43 @@ pub fn part_file_name(index: u32) -> String {
 /// 任何锁或原子原语；merge 本来就逐个读这些文件，故以它为权威与 merge 判定完全同源。
 ///
 /// 只认严格 `NNNNNNNN.part`（8 位数字 + 后缀）且索引 < total_parts，忽略其它文件（防残留/
-/// 伪造文件名混入 receivedIndexes）。目录读不出来时返回 None —— 调用方必须 fail-closed 报错，
-/// 不得读成"没收到任何分片"（空集与读不出来必须可区分，同 b129 三态纪律）。
+/// 伪造文件名混入 receivedIndexes）。三态（同 b129 纪律）：
+/// - **目录不存在** = 确定的空集（Some(vec![])）：init 后尚无分片落盘、或所有片都被拒时的
+///   正常状态。b256 实测：超上限片被 400 拒后查 session 进度，因目录从未创建而拿 500
+///   「共享态存储暂不可用」——把"没有分片"误报成"存储坏了"。调用方 merge 据此返回
+///   400 chunk_parts_missing、进度端点据此返回 received=0，均为正确业务响应。
+/// - **目录存在但读失败**（权限/损坏/路径是文件）= None：调用方必须 fail-closed 报错，
+///   不得读成"没收到任何分片"（空集与读不出来必须可区分）。
+/// - 目录可读 = Some(实际分片索引)。
 pub fn received_from_disk(dir: &std::path::Path, total_parts: u32) -> Option<Vec<u32>> {
-    let rd = std::fs::read_dir(dir).ok()?;
+    // b256：三态判定复用 list_dir 单源（与 cleanup 的目录扫描共用同一事实源）——它用
+    // symlink_metadata 精确区分"真不存在"(Absent) 与"存在但读不了"(Unreadable)，不依赖
+    // read_dir 错误的 kind（Windows 的 ERROR_DIRECTORY 解成 Uncategorized、Linux 的 ENOTDIR
+    // 解成 NotADirectory，按 kind 判会随平台漂移）。
+    let listing = list_dir(dir);
+    match listing.outcome {
+        DirRead::Absent => return Some(Vec::new()), // init 后无分片落盘 = 确定空集
+        DirRead::Unreadable => return None,         // 存在但读不出来 ⇒ fail-closed
+        DirRead::Listed => {}
+    }
+    // 枚举期间有条目读失败 ⇒ 索引可能不完整，宁可 fail-closed 也不读成"缺片"让客户端重传
+    // 覆盖/让 merge 误判完整性（list_dir 已对每个失败条目留 WARN）。
+    if listing.entry_errors > 0 {
+        return None;
+    }
     let mut out = Vec::new();
-    for entry in rd {
-        let entry = entry.ok()?;
-        // 只认普通文件：同名目录（哪怕索引在范围内）不是分片，merge 也读不出 ⇒ 不进索引，
+    for path in &listing.entries {
+        // 只认普通文件：同名目录（哪怕索引在范围内）不是分片，merge 也读不出 ⇒ 跳过，
         // 否则断点续传会以为收到了那片而不再补传，最后 merge 卡死。
-        if !entry.file_type().ok()?.is_file() {
-            continue;
+        // 元数据本身读不出来（竞态被删）⇒ 该文件不可判定，整批 fail-closed 返回 None。
+        match std::fs::symlink_metadata(path) {
+            Ok(md) if md.is_file() => {}
+            Ok(_) => continue, // 同名目录/特殊文件：不是分片，跳过（与原实现同语义）
+            Err(_) => return None,
         }
-        let name = entry.file_name();
+        let Some(name) = path.file_name() else {
+            continue;
+        };
         let name = name.to_string_lossy();
         let Some(stem) = name.strip_suffix(".part") else {
             continue;
@@ -530,12 +559,32 @@ pub fn received_from_disk(dir: &std::path::Path, total_parts: u32) -> Option<Vec
 
 /// 单片期望大小（服务端由 `total_size`/`total_parts` 推导，向上取整）。
 ///
-/// 单一事实源：init 的"单片 ≤ body limit"预检与 upload_part 落盘前的"实际字节数
-/// ≤ 期望"校验必须共用这一份推导，否则两处口径漂移会让超限分片写入暂存盘，
-/// 累计可达 `total_parts × body_limit`（远超 total_size）⇒ 磁盘/OOM DoS（b255）。
-/// 末片允许更小（余片），但**任何一片都不得超过 expected_part**。
+/// 这是**下界**而不是单片上限：真实客户端按固定片长切片（前端 5MiB），
+/// 非整除文件（9MiB/2 片）每片都大于 `ceil(total/parts)`。单片上限一律经
+/// [`part_size_limit`] 取，禁止直接拿本函数当判据（b256 回归：9MiB 文件首片必被拒）。
 pub fn expected_part_size(total_size: u64, total_parts: u32) -> u64 {
     total_size.div_ceil(total_parts as u64)
+}
+
+/// 单片字节上限 = max(推导下界, min(客户端声明片长, body_limit))。
+///
+/// 单一事实源：init 的"单片 ≤ body limit"预检、`chunk_size` 回执与 upload_part
+/// 落盘前的"实际字节数 ≤ 上限"校验必须共用这一份推导，否则两处口径漂移会让
+/// 超限分片写入暂存盘（累计可达 `total_parts × body_limit` ⇒ 磁盘/OOM DoS，b255）。
+///
+/// - `part_size_hint` = 客户端 init 声明值；旧会话载荷/未声明时为 0 ⇒ 只取推导下界；
+/// - 声明值封顶 `body_limit`（更大的单片根本过不了 body limit，按上限截断即可，
+///   真实超限会被逐片实际字节校验拒绝）；
+/// - 总落盘上界由 `validate_init` 的容量闸钳住：`hint × parts ≤ total + body_limit`，
+///   未声明 hint 时上界即 `expected × parts ≤ total + parts`（取整余量），两者都远小于
+///   `parts × body_limit`。
+pub fn part_size_limit(
+    total_size: u64,
+    total_parts: u32,
+    part_size_hint: u64,
+    body_limit: usize,
+) -> u64 {
+    expected_part_size(total_size, total_parts).max(part_size_hint.min(body_limit as u64))
 }
 
 /// init 校验：扩展名白名单 + 危险拒绝 + 总大小上限 + 分片大小与 body limit 相容
@@ -590,22 +639,39 @@ pub fn validate_init(
             "error.common_handler.chunk_parts_invalid"
         )));
     }
-    // 分片大小必须 ≤ 请求体上限（否则单个分片本身会被 body limit 拦截）
-    let expected_part = expected_part_size(total_size, total_parts);
-    if expected_part > body_limit as u64 {
+    // b256：单片上限取 max(推导下界, min(声明片长, body_limit))——前端固定 5MiB 切片，
+    // 9MiB/2 片的单片是 5MiB > ceil(9/2)=4.5MiB，旧口径（只判 expected ≤ body）会放行 init
+    // 却在 part 阶段按 4.5MiB 误拒首片。声明值超 body limit 同样直接拒（过不了 body 层）。
+    if part_size_hint > body_limit as u64 {
         return Err(AppError::bad_request(&crate::tr!(
             "error.common_handler.chunk_part_too_large",
             limit = body_limit / 1024 / 1024
         )));
     }
-    // part_size_hint 由客户端声明（辅助校验一致性），与服务端推导偏差 >1 片即拒绝
-    if part_size_hint > 0
-        && part_size_hint.saturating_mul(total_parts as u64)
-            < total_size.saturating_sub(part_size_hint)
-    {
+    let limit = part_size_limit(total_size, total_parts, part_size_hint, body_limit);
+    if limit > body_limit as u64 {
         return Err(AppError::bad_request(&crate::tr!(
-            "error.common_handler.chunk_parts_invalid"
+            "error.common_handler.chunk_part_too_large",
+            limit = body_limit / 1024 / 1024
         )));
+    }
+    if part_size_hint > 0 {
+        let claimed = part_size_hint.saturating_mul(total_parts as u64);
+        // 放大闸：声明片长 × 片数不得超过 总大小 + 一片的量化余量。
+        // 逐片实际上限 = limit ≤ max(expected, body_limit) ⇒ 总落盘
+        // ≤ parts×limit ≤ max(total+parts, parts×body_limit)，后者仅在不声明 hint 时出现，
+        // 且被 init 的 body 预检与逐片实际字节校验双重钳住（b255 的 DoS 面不复现）。
+        if claimed > total_size.saturating_add(body_limit as u64) {
+            return Err(AppError::bad_request(&crate::tr!(
+                "error.common_handler.chunk_parts_invalid"
+            )));
+        }
+        // 收缩闸：声明片数远超片长所需（其余片必为空/重复）同样拒绝
+        if claimed < total_size.saturating_sub(part_size_hint) {
+            return Err(AppError::bad_request(&crate::tr!(
+                "error.common_handler.chunk_parts_invalid"
+            )));
+        }
     }
     Ok(ext)
 }
@@ -696,6 +762,47 @@ mod tests {
         );
     }
 
+    /// b256 回归：真实客户端（前端固定 5MiB 切片、8MiB 分流）对非整除文件
+    /// 每片都大于 `ceil(total/parts)`。单片上限必须取 `max(下界, 声明片长)`，
+    /// 否则 9MiB/2 片的首片会被 4.5MiB 误拒——b255 只按 expected 判上限的缺陷形态。
+    #[test]
+    fn part_size_limit_accepts_real_client_shapes() {
+        const MIB: u64 = 1024 * 1024;
+        const BODY: usize = 10 * 1024 * 1024;
+        // 9MiB 文件：前端 parts=ceil(9/5)=2、每片 5MiB
+        assert_eq!(part_size_limit(9 * MIB, 2, 5 * MIB, BODY), 5 * MIB);
+        // 12MiB 文件：parts=3、每片 5MiB
+        assert_eq!(part_size_limit(12 * MIB, 3, 5 * MIB, BODY), 5 * MIB);
+        // 末片更小，不抬高上限
+        assert_eq!(part_size_limit(10_000_001, 2, 5 * MIB, BODY), 5 * MIB);
+        // 声明的片长小于推导下界 ⇒ 取下界（客户端声明不会让上限缩到判不了）
+        assert_eq!(part_size_limit(100, 2, 1, BODY), 50);
+        // 未声明（旧客户端/旧载荷）= 只取下界
+        assert_eq!(part_size_limit(9 * MIB, 2, 0, BODY), 9 * MIB / 2);
+        // 声明值超 body limit 被截断，不放大到 body 之外
+        assert_eq!(part_size_limit(100, 2, 100 * MIB, BODY), 10 * MIB);
+    }
+
+    /// b256：init 必须放行真实客户端形状（9MiB/2 片/5MiB 与 12MiB/3 片/5MiB），
+    /// 同时把"声大量小"的放大面钳在 total + body_limit 以内。
+    #[test]
+    fn validate_init_accepts_real_shapes_and_bounds_amplification() {
+        let cfg = base_cfg();
+        const MIB: u64 = 1024 * 1024;
+        const BODY: usize = 10 * 1024 * 1024;
+        // 真实客户端两种形状都必须通过
+        assert!(validate_init("a.zip", 2, 9 * MIB, 5 * MIB, BODY, &cfg).is_ok());
+        assert!(validate_init("a.zip", 3, 12 * MIB, 5 * MIB, BODY, &cfg).is_ok());
+        // 未声明 part_size 的旧客户端照常
+        assert!(validate_init("a.zip", 2, 9 * MIB, 0, BODY, &cfg).is_ok());
+        // 放大攻击：1MiB 总量声明 10000 片、片长 10MiB ⇒ 总容量闸拒绝
+        assert!(validate_init("a.zip", 10_000, MIB, 10 * MIB, BODY, &cfg).is_err());
+        // 声明片长超 body limit ⇒ 直接拒（单请求根本过不了 body 层）
+        assert!(validate_init("a.zip", 2, 9 * MIB, 20 * MIB, BODY, &cfg).is_err());
+        // 收缩面（片数远超片长所需）照旧拒绝
+        assert!(validate_init("a.zip", 100, 9 * MIB, 1024, BODY, &cfg).is_err());
+    }
+
     /// b194：磁盘是 received 的事实源。并发落 0/2/1 三片（乱序）后扫描必须全收且有序——
     /// 这正是 session JSON read-modify-write 会丢、而磁盘不会丢的形态（可证伪）。
     #[test]
@@ -723,11 +830,23 @@ mod tests {
         std::fs::remove_dir_all(&td).ok();
     }
 
-    /// fail-closed：目录读不出来必须返回 None（调用方报错），不得读成"没有分片"（空集）。
+    /// b256 三态：目录**不存在** = 确定空集（init 后无分片落盘的正常态），不是"读不出来"。
+    /// 调用方据此回 received=0 / 400 chunk_parts_missing，不再误报 500。
+    #[test]
+    fn received_from_disk_missing_dir_is_empty_not_none() {
+        let missing = std::env::temp_dir().join(format!("chunk_no_such_{}", uuid::Uuid::new_v4()));
+        assert_eq!(received_from_disk(&missing, 3), Some(Vec::new()));
+    }
+
+    /// fail-closed：目录**存在但读失败**（路径是普通文件 ⇒ read_dir 报 NotADirectory）
+    /// 必须返回 None（调用方报错），不得读成"没有分片"（空集）。与上面的 NotFound 分支
+    /// 合起来钉死三态：空集 / 读不出来 / 有分片互不混淆。
     #[test]
     fn received_from_disk_unreadable_is_none_not_empty() {
-        let missing = std::env::temp_dir().join(format!("chunk_no_such_{}", uuid::Uuid::new_v4()));
-        assert_eq!(received_from_disk(&missing, 3), None);
+        let file = std::env::temp_dir().join(format!("chunk_not_a_dir_{}", uuid::Uuid::new_v4()));
+        std::fs::write(&file, b"x").expect("造一个普通文件当目录路径");
+        assert_eq!(received_from_disk(&file, 3), None);
+        std::fs::remove_file(&file).ok();
     }
 
     #[test]
@@ -793,6 +912,8 @@ mod tests {
             total_parts: 3,
             // 批次十八：total_size 新字段——serde default 兼容旧载荷（下方 parse 验证）
             total_size: 11 * 1024 * 1024,
+            // b256：客户端声明片长，同样走 serde default（旧载荷 = 0）
+            part_size: 5 * 1024 * 1024,
             received: BTreeSet::from([2, 0]),
             tenant_id: 5,
         };
@@ -802,6 +923,7 @@ mod tests {
         assert_eq!(parsed.tenant_id, 5);
         // total_size 往返 + 预分配容量来源
         assert_eq!(parsed.total_size, 11 * 1024 * 1024);
+        assert_eq!(parsed.part_size, 5 * 1024 * 1024);
         // 键含租户维度
         assert_eq!(ChunkSession::store_key(5, "abc"), "upload_session:5:abc");
         // 损坏数据 parse 返回 Err（不 panic）
@@ -813,6 +935,10 @@ mod tests {
         });
         let parsed_legacy = ChunkSession::parse(&legacy.to_string()).unwrap();
         assert_eq!(parsed_legacy.total_size, 0);
+        assert_eq!(
+            parsed_legacy.part_size, 0,
+            "旧载荷缺 part_size 必须 default 0"
+        );
         s.received.insert(1);
         assert_eq!(s.received.len(), 3);
     }
@@ -855,6 +981,7 @@ mod tests {
             ext: "bin".to_string(),
             total_parts: 3,
             total_size: 8, // AAA+BBB+CC = 8 字节（预分配容量来源）
+            part_size: 0,
             received: BTreeSet::from([0, 1, 2]),
             tenant_id: 0,
         };

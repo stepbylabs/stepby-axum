@@ -17,8 +17,8 @@ use utoipa::ToSchema;
 
 use crate::common::upload::{read_field_limited, resolve_upload_dir};
 use crate::common::upload_chunk::{
-    ChunkSession, CompletedUpload, chunk_dir, cleanup_chunk_dir, complete_semaphore,
-    expected_part_size, merge_parts, part_file_name, validate_init, validate_session_id,
+    ChunkSession, CompletedUpload, chunk_dir, cleanup_chunk_dir, complete_semaphore, merge_parts,
+    part_file_name, part_size_limit, validate_init, validate_session_id,
 };
 use crate::common::{AjaxResult, AppError, ServiceError};
 use crate::handler::common_handler::CommonUploadResult;
@@ -93,6 +93,8 @@ pub async fn chunk_init(
         total_parts: dto.total_parts,
         // 批次十八：记录总大小——merge 预分配容量来源（防 1GB 级多次 realloc）
         total_size: dto.total_size,
+        // b256：记录客户端声明片长——逐片上限取 max(推导下界, 声明片长) 的依据
+        part_size: dto.part_size,
         received: Default::default(),
         tenant_id: operator.tenant_id(),
     };
@@ -109,7 +111,9 @@ pub async fn chunk_init(
             AppError::internal(&crate::tr!("error.common_handler.chunk_store_unavailable"))
         })?;
 
-    let chunk_size = dto.total_size.div_ceil(dto.total_parts as u64);
+    // b256：回执给客户端的是**真实单片上限**（max(推导下界, 声明片长)），
+    // 与 part 阶段校验同源；旧口径回 expected 会让客户端误以为 4.5MiB 片被接受。
+    let chunk_size = part_size_limit(dto.total_size, dto.total_parts, dto.part_size, body_limit);
     Ok(AjaxResult::success(ChunkInitVo {
         session_id,
         chunk_size,
@@ -211,12 +215,19 @@ pub async fn chunk_part(
         )));
     }
 
-    // b255：实际分片字节数必须 ≤ 服务端从 total_size/total_parts 推导的单片上限。
+    // b255/b256：实际分片字节数必须 ≤ 单片上限。
     // 只靠 body limit（单片 ≤ 全局上限）挡不住"声明 1MB/10000 片、每片写 body_limit"
     // 的放大：落盘累计可达 total_parts × body_limit（远超 total_size），merge 时再把
     // 所有片读进内存 ⇒ 磁盘耗尽 + OOM，且发生在 save_upload_bytes 的总大小校验之前。
-    // 与 validate_init 共用 expected_part_size 单一事实源，末片允许更小但不得超上限。
-    let part_limit = expected_part_size(session.total_size, session.total_parts);
+    // 上限与 init 共用 part_size_limit 单一事实源（= max(推导下界, min(声明片长, body))）：
+    // 旧口径直接拿 expected 当上限，会误拒真实客户端 9MiB/2 片的 5MiB 首片（b256 回归）；
+    // 放大面由 init 的"声明片长×片数 ≤ 总大小 + body"容量闸钳住，总落盘有界。
+    let part_limit = part_size_limit(
+        session.total_size,
+        session.total_parts,
+        session.part_size,
+        crate::router::DEFAULT_BODY_LIMIT_BYTES,
+    );
     if bytes.len() as u64 > part_limit {
         return Err(AppError::bad_request(&crate::tr!(
             "error.common_handler.chunk_parts_invalid"
@@ -537,8 +548,10 @@ mod tests {
         );
     }
 
-    /// b255 形状锁：chunk_part 落盘前必须有单片字节数校验（防磁盘/OOM 放大 DoS）。
-    /// 只测 expected_part_size 函数本身不够——有人从 handler 摘掉这道闸，函数仍在却不受用。
+    /// b255/b256 形状锁：chunk_part 落盘前必须有单片字节数校验，且上限必须经
+    /// `part_size_limit`（推导下界与声明片长取大）而非裸 `expected_part_size`。
+    /// 前者防磁盘/OOM 放大 DoS；后者防 b256 回归——只按 `ceil(total/parts)` 判，
+    /// 真实客户端 9MiB/2 片的 5MiB 首片必被误拒（集成用例覆盖行为面，本锁覆盖接线面）。
     #[test]
     fn chunk_part_checks_actual_bytes_before_writing() {
         let cfg = crate::common::prod_scan::Scan::default();
@@ -551,13 +564,24 @@ mod tests {
             .split("\npub async fn ")
             .next()
             .expect("函数体边界");
+        // 锚点只取函数名：rustfmt 会把长实参列表逐行折开，带实参的字面量必然失配（b153 教训）
         let check = body
-            .find("expected_part_size(session.total_size, session.total_parts)")
-            .expect("单片上限校验必须存在（服务端推导，非 body limit）");
+            .find("part_size_limit(")
+            .expect("单片上限校验必须存在且经 part_size_limit（max(下界, 声明片长)）");
         let write = body.find("tokio::fs::write").expect("落盘点必须存在");
         assert!(
             check < write,
             "单片字节数校验必须排在落盘之前，否则超限分片已写进暂存盘（DoS 窗口）"
+        );
+        // 上限必须真的把会话里的声明片长当输入（折叠成多行后仍可在两者之间取证）
+        assert!(
+            body[check..write].contains("session.part_size"),
+            "单片上限必须纳入 session.part_size（否则退回 b256 的误拒形态）"
+        );
+        // 反向：不得退回裸推导当上限（旧缺陷形状在 handler 生产体必须 0 处）
+        assert!(
+            !body.contains("expected_part_size("),
+            "chunk_part 不得再拿 expected_part_size 当上限（b256 回归形态）"
         );
     }
 }
