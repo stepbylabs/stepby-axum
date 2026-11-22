@@ -133,7 +133,8 @@ impl std::error::Error for ScimError {}
 /// SCIM 数据库错误的**唯一**对外文案构造点（b259）。
 ///
 /// SCIM 是面向外部 IdP（Okta / Entra ID / Google Workspace）的跨组织协议，`ScimError.detail`
-/// 会被 [`crate::handler::scim_handler::scim_error_response`] 原样序列化给外部。旧实现在 22 处
+/// 会被 `scim_handler::scim_error_response` 原样序列化给外部（该构造器为模块私有，
+/// 故此处按名字引用而非 intra-doc 链接）。旧实现在 22 处
 /// 直接把 `DbErr` 拼进 `ScimError::new(500, ...)` 的老写法，会把 Display 文本（含 SQL 语句、
 /// 表名、列名、约束名、连接串片段）泄露给外部集成方——与 [`crate::common::error`] 的脱敏口径相反。
 ///
@@ -933,7 +934,7 @@ mod tests {
     #[test]
     fn scim_sources_have_no_raw_internal_error_format() {
         let internal_ph = ["{e}", "{err}", "{error}"];
-        let five_hundred = concat!("ScimError::new(500, format!");
+        let five_hundred = concat!("ScimError::new(500, ", "format!");
         for src in [
             include_str!("scim_service.rs"),
             include_str!("scim_group_service.rs"),
