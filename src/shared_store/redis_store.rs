@@ -504,14 +504,12 @@ impl SharedStore for RedisStore {
 
         // AT 侧（对齐 sso_service.rs:2511-2544）
         let user_at_key = format!("{USER_AT_KEY_PREFIX}{uid}");
-        let at_hashes: Vec<String> = match self.set_members(&user_at_key).await {
-            Ok(v) => v,
-            Err(e) => {
-                // 原实现：读索引失败仅记日志、按空集继续（best-effort，不阻断登出）
-                tracing::warn!(user_id = %uid, error = %e, "读取用户 SSO AT 索引失败");
-                Vec::new()
-            }
-        };
+        // b251：读索引失败必须上抛（fail-closed），与 local 档 `self.set_members(…).await?`
+        // 同口径、与上层 revoke_user_sso_tokens 的 b104 契约（"登出成功但 RT/AT 仍有效
+        // 与没登出同义，失败必须上抛"）一致。旧实现按空集继续 ⇒ Redis 读故障时用户被告知
+        // "已登出"但令牌仍有效（fail-open）。索引键不存在时 set_members 返回 Ok(空集)，
+        // 与本支路的"读失败"是两态，不可折叠（全局铁律：Err 与 NULL 分三态）。
+        let at_hashes: Vec<String> = self.set_members(&user_at_key).await?;
         for h in &at_hashes {
             let at_key = format!("{AT_KEY_PREFIX}{h}");
             let exists: i64 = match crate::utils::redis::cmd_timeout(
@@ -560,14 +558,9 @@ impl SharedStore for RedisStore {
         }
 
         // RT 侧（对齐 sso_service.rs:2547-2571；RT 轮换链必须与 AT 同生命周期终止）
+        // b251：同 AT 侧，读索引失败上抛（fail-closed），与 local 档同构。
         let user_rt_key = format!("{USER_RT_KEY_PREFIX}{uid}");
-        let rt_hashes: Vec<String> = match self.set_members(&user_rt_key).await {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(user_id = %uid, error = %e, "读取用户 SSO RT 索引失败");
-                Vec::new()
-            }
-        };
+        let rt_hashes: Vec<String> = self.set_members(&user_rt_key).await?;
         for h in &rt_hashes {
             let rt_key = format!("{RT_KEY_PREFIX}{h}");
             let exists: i64 = match crate::utils::redis::cmd_timeout(
@@ -1022,5 +1015,33 @@ mod tests {
         let body = function_body("bootstrap_from_db");
         let with_comment = format!("// 历史实现曾是 unwrap_or(1)\n{body}");
         assert!(reports_bootstrap_failures(&with_comment));
+    }
+
+    /// b251：revoke_all_for_user 的两次索引读必须 fail-closed（`.await?` 上抛），
+    /// 不得"读失败按空集继续"——那会让 Redis 故障时用户被告知"已登出"但令牌仍有效，
+    /// 与 local 档 `set_members(...).await?` 及上层 b104 契约相反。
+    #[test]
+    fn revoke_all_for_user_index_read_is_fail_closed() {
+        let body = code_only(&function_body("revoke_all_for_user"));
+        // 两处索引读（AT/RT）都必须是 `?` 上抛形态
+        let read_calls = body.matches("self.set_members(").count();
+        assert_eq!(read_calls, 2, "AT/RT 两次索引读都应存在（改名/改结构后本锁必须同步）");
+        let propagated = body
+            .lines()
+            .filter(|l| l.contains("self.set_members("))
+            .filter(|l| l.contains(".await?"))
+            .count();
+        assert_eq!(
+            propagated, 2,
+            "索引读失败必须上抛：revoke_all_for_user 里出现 `set_members(…).await` 不带 `?` 即为 fail-open 回归\n{body}"
+        );
+        // 反例夹具：退化成"读失败按空集继续"必须被本判据判否
+        let regressed = "let hashes: Vec<String> = match self.set_members(&key).await {\n Ok(v) => v,\n Err(e) => { tracing::warn!(error = %e); Vec::new() }\n};";
+        let reg_propagated = regressed
+            .lines()
+            .filter(|l| l.contains("self.set_members("))
+            .filter(|l| l.contains(".await?"))
+            .count();
+        assert_eq!(reg_propagated, 0, "夹具必须打不中本判据（证明不是恒真锁）");
     }
 }
