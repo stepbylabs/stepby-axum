@@ -1233,7 +1233,13 @@ impl SysReportService {
                         match self.mailer.send_text(email, &title, &text_body).await {
                             Ok(()) => emails_sent += 1,
                             Err(e) => {
-                                tracing::warn!("报表订阅邮件发送失败 to={}: {}", email, e.message)
+                                // b261：邮箱属 PII，日志一律走 mask 单一事实源（与 mailer_service
+                                // 两处同口径）；此前失败分支把原始地址打进 WARN，绕过脱敏。
+                                tracing::warn!(
+                                    "报表订阅邮件发送失败 to={}: {}",
+                                    crate::utils::masking::log_mask_email(email),
+                                    e.message
+                                )
                             }
                         }
                     }
@@ -1962,6 +1968,33 @@ mod tests {
             head_shape.matches("newUsersThisWeek").count(),
             1,
             "夹具里的同名键只能有一次：两次的形状属于另一族缺陷，不该由本锁宣称覆盖"
+        );
+    }
+
+    /// b261：报表订阅日志不得把原始 email 地址写进去（PII 脱敏单一事实源）。
+    /// 判据取真源码：生产段任何含 `to=` 的 tracing 行，其参数必须是 log_mask_* 调用，
+    /// 不得是裸 email 变量。
+    #[test]
+    fn subscription_logs_mask_email_addresses() {
+        const FULL: &str = include_str!("../service/sys_report_service.rs");
+        let src = FULL
+            .split("#[cfg(test)]")
+            .next()
+            .expect("测试模块边界必须存在");
+        for (i, line) in src.lines().enumerate() {
+            if line.contains("tracing::") && line.contains("to={}") {
+                assert!(
+                    line.contains("log_mask_email"),
+                    "第 {} 行的 tracing 把 to 参数裸写进日志（邮箱属 PII，必须经 log_mask_email）：{}",
+                    i + 1,
+                    line.trim()
+                );
+            }
+        }
+        // 正向：脱敏调用确实存在（防止守卫因采集面为空而恒绿）
+        assert!(
+            src.contains("log_mask_email(email)"),
+            "邮件失败分支必须经 log_mask_email 脱敏"
         );
     }
 }
