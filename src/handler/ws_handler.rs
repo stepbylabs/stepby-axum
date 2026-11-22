@@ -103,20 +103,51 @@ fn extract_token_from_protocol(headers: &HeaderMap) -> Option<String> {
         })
 }
 
-/// 检查 token 是否在黑名单中（fail-closed：存储异常时拒绝连接）
+/// WebSocket 握手的安全闸门（fail-closed：存储异常时拒绝连接）。
 ///
-/// 复用 auth_middleware 的黑名单机制：登出时将 token_hash 加入 `blacklist:{token_hash}` key
-async fn is_token_blacklisted(
+/// b260：旧实现直接 `store.get("blacklist:{hash}")` 裸查一个 key，而登出/强退/改密在
+/// `SharedStore` 抽象下走的是**复合闸门** `auth_gate_check`（blacklisted / sso_at_bound /
+/// pwd_ver / 租户运行时，local 档由 `sys_token_revocation` + DB 聚合，根本不写裸键）。
+/// 结果：local 档下用户登出/被强退/改密后，旧 JWT 仍可连 WS 继续收 forceLogout/消息推送
+/// ——HTTP 路由已被中间件拒绝，WS 却活着，同一令牌两个入口口径相反。
+///
+/// 更优方案：取数复用与 HTTP 中间件**同一个** `auth_gate_check` 单一事实源（不是补裸键查询
+/// ——那会让两处判据必漂），并对其中三项做与中间件同口径判定：
+/// - `blacklisted`：登出/强退/租户停用拉黑；
+/// - `sso_at_bound`：历史 SSO JWT 访问凭证（v4-F1 过渡阻断）；
+/// - `pwd_ver`：改密后旧令牌（存储版本 > claim 版本）。
+///
+/// 租户运行时/域名归属属于 HTTP 请求维度（逐请求 host、读写方法），WS 握手无此上下文，
+/// 不纳入（与既有 WS 语义一致）。
+async fn ws_auth_gate_denies(
     state: &AppState,
     token: &str,
+    uid: &str,
+    tid: i64,
+    claims_pwd_ver: u64,
 ) -> Result<bool, axum::http::StatusCode> {
     let token_hash = crate::utils::crypto::token_hash(token);
-    let blacklist_key = format!("blacklist:{}", token_hash);
-    let is_blacklisted = state.store.get(&blacklist_key).await.map_err(|e| {
-        tracing::error!(error = %e, "WebSocket 黑名单查询失败（fail-closed 拒绝连接）");
+    // 与 middleware/auth.rs 同口径：超时/存储异常一律 fail-closed 拒绝连接。
+    let gate = tokio::time::timeout(
+        Duration::from_secs(crate::db::redis::redis_cmd_timeout_secs()),
+        state.store.auth_gate_check(&token_hash, uid, tid),
+    )
+    .await
+    .map_err(|_| {
+        tracing::error!("WebSocket auth 闸门查询超时（fail-closed 拒绝连接）");
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    })?
+    .map_err(|e| {
+        tracing::error!(error = %e, "WebSocket auth 闸门查询失败（fail-closed 拒绝连接）");
         axum::http::StatusCode::SERVICE_UNAVAILABLE
     })?;
-    Ok(is_blacklisted.is_some())
+    if gate.blacklisted || gate.sso_at_bound {
+        return Ok(true);
+    }
+    if gate.pwd_ver.is_some_and(|current| current > claims_pwd_ver) {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// 原子化增加用户 WS 连接计数，返回当前连接数
@@ -269,9 +300,10 @@ pub async fn ws_handler(
     let claims = JwtUtils::verify_token(&token, &state.config.jwt)
         .map_err(|_| axum::http::StatusCode::UNAUTHORIZED)?;
 
-    // C7-3：Redis 黑名单校验（fail-closed）
-    if is_token_blacklisted(&state, &token).await? {
-        warn!(user_id = %claims.sub, "WebSocket 拒绝连接：token 已登出（黑名单）");
+    // b260：共享安全闸门（登出黑名单 / SSO 历史令牌 / 改密旧令牌），与 HTTP 中间件同源。
+    // 注意顺序：claims 已验签过期，此处再查复合闸门；fail-closed 由函数内建。
+    if ws_auth_gate_denies(&state, &token, &claims.sub, claims.tid, claims.pwd_ver).await? {
+        warn!(user_id = %claims.sub, "WebSocket 拒绝连接：令牌已被吊销/改密/SSO 阻断");
         return Err(axum::http::StatusCode::UNAUTHORIZED);
     }
 
@@ -1420,6 +1452,63 @@ mod tests {
                 .iter()
                 .any(|t| t.contains("ws_queue::Scope::B156ScopeThatDoesNotExist")),
             "反控文本竟然在面里出现 ⇒ 采集面含了不该含的文件"
+        );
+    }
+
+    // ==================== b260：WS 握手必须走共享安全闸门（令牌吊销口径单一事实源） ====================
+
+    /// 形状锁：WS 握手必须经 `auth_gate_check` 取数，并对 blacklisted/sso_at_bound/pwd_ver
+    /// 三项判定；不得再裸查 `blacklist:` key（local 档根本不写裸键 ⇒ 登出/改密旧令牌仍可连 WS）。
+    /// 判据取真源码，注释声明不算。
+    #[test]
+    fn ws_handshake_uses_shared_auth_gate_not_raw_blacklist_key() {
+        const FULL: &str = include_str!("../handler/ws_handler.rs");
+        let src = FULL
+            .split("#[cfg(test)]")
+            .next()
+            .expect("测试模块边界必须存在");
+
+        // 取数单一事实源：必须调用 auth_gate_check
+        assert!(
+            src.contains("state.store.auth_gate_check("),
+            "WS 握手必须复用 auth_gate_check（与 HTTP 中间件同源），不得自建黑名单查询"
+        );
+        // 三项判定齐全（与中间件同口径）——gate 字段必须真用于判定，不是取了不用
+        assert!(
+            src.contains("gate.blacklisted"),
+            "必须判定 blacklisted（登出/强退）"
+        );
+        assert!(
+            src.contains("gate.sso_at_bound"),
+            "必须判定 sso_at_bound（SSO 历史令牌）"
+        );
+        assert!(
+            src.contains("gate.pwd_ver"),
+            "必须判定 pwd_ver（改密后旧令牌）"
+        );
+        // fail-closed：超时与存储异常都必须转 503——只在 ws_auth_gate_denies 函数体内计数
+        // （文件里还有连接计数超限那一路的 fail-closed，不属于闸门判据，不能混进来）
+        let gate_start = src
+            .find("async fn ws_auth_gate_denies(")
+            .expect("闸门函数必须存在");
+        let gate_end = src[gate_start..].find("\n}\n").expect("闸门函数必须有闭合") + gate_start;
+        let gate_fn = &src[gate_start..gate_end];
+        assert_eq!(
+            gate_fn
+                .matches("axum::http::StatusCode::SERVICE_UNAVAILABLE")
+                .count(),
+            2,
+            "auth 闸门的超时与存储异常两路都必须 fail-closed 拒绝连接"
+        );
+        // 反面：不得再有裸 blacklist key 查询（旧缺陷形态）
+        assert!(
+            !src.contains("blacklist:{}"),
+            "不得再裸查 blacklist key（local 档不写该键，登出旧令牌仍能连 WS）"
+        );
+        // 调用点必须传齐 claims 的三项（uid/tid/pwd_ver）
+        assert!(
+            src.contains("claims.tid, claims.pwd_ver"),
+            "握手调用必须把 tid/pwd_ver 传入闸门，否则改密/租户判定拿不到数据"
         );
     }
 }
