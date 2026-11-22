@@ -841,7 +841,10 @@ async fn resolve_policy(
 }
 
 /// 解析节点全部审批人（去重）；**提交人不在审批人之列**（V2 §6-4 / 自检 S3）：
-/// 若解析结果包含提交人，则剔除并回退 admin（user_id=1）；admin 自身提交且无其他审批人时保留 admin。
+/// 若解析结果包含提交人，则剔除；剔除后为空 → 全链自审 → 返回空（调用层 400）；
+/// 剔除后有他人且提交人**非超管** → 回退 admin（user_id=1）补位。
+/// b269：提交人本人就是超管时**不得**补位把它加回（否则自审），与同族离岗转办/升级提醒
+/// 的 `c == applicant_id → continue` 口径一致。
 ///
 /// `pub` 供业务适配层（代码生成器的 `flow` 模板）复用：自审剔除与 admin 回退是**引擎规则**，
 /// 复制到生成代码会随引擎演进而漂移。
@@ -921,8 +924,14 @@ fn dedupe_and_guard(pairs: Vec<(i64, i64)>, applicant_id: i64) -> Vec<(i64, i64)
         if seen.is_empty() {
             return Vec::new();
         }
-        if !seen.iter().any(|(uid, _)| *uid == 1) {
-            seen.push((1, 1));
+        // b269：admin 补位不得把**提交人本人**重新加回审批人。提交人就是超管(uid=1)时，
+        // 上面的 retain 已剔除它；此处若无条件 push((1,1)) 会重新制造自审（V2 §6-4），
+        // 与同族 resolve_reassign_target:2586 / resolve_escalation_target:2628 的
+        // `c == applicant_id → continue` 口径对齐：补位候选必须先排除提交人。
+        if applicant_id != crate::common::constants::SUPER_ADMIN_USER_ID
+            && !seen.iter().any(|(uid, _)| *uid == crate::common::constants::SUPER_ADMIN_USER_ID)
+        {
+            seen.push((crate::common::constants::SUPER_ADMIN_USER_ID, 1));
         }
     }
     seen
@@ -3192,6 +3201,38 @@ pub(super) fn tx_to_svc(e: TransactionError<ServiceError>) -> ServiceError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ==================== b269：dedupe_and_guard 超管提交自审漏洞 ====================
+    /// 提交人是超管(uid=1)时，剔除后补位不得把超管(即提交人)重新加回审批人。
+    /// 同族对照：`resolve_reassign_target:2586` / `resolve_escalation_target:2628`
+    /// 的 admin 补位都显式 `continue` 跳过 applicant，唯独本函数漏了（判据漂移）。
+    #[test]
+    fn test_dedupe_guard_super_admin_applicant_not_readded_by_fallback() {
+        // 超管提交，节点解析出 [超管本人, 他人]：剔除超管后剩他人，补位不得再把超管加回
+        let pairs = vec![(1_i64, 1_i64), (2_i64, 1_i64)];
+        let out = dedupe_and_guard(pairs, crate::common::constants::SUPER_ADMIN_USER_ID);
+        assert!(
+            !out.iter().any(|(uid, _)| *uid == crate::common::constants::SUPER_ADMIN_USER_ID),
+            "超管作为提交人不得被 admin 补位重新加回审批人（自审禁止 V2 §6-4）：{out:?}"
+        );
+        assert_eq!(out, vec![(2_i64, 1_i64)], "其他审批人应保留");
+
+        // 对照1（防过度修复）：普通用户提交，剔除后无 admin 仍须补位（原有语义不变）
+        let out2 = dedupe_and_guard(vec![(5_i64, 1_i64), (2_i64, 1_i64)], 5);
+        assert_eq!(
+            out2,
+            vec![(2_i64, 1_i64), (crate::common::constants::SUPER_ADMIN_USER_ID, 1)],
+            "普通用户提交时 admin 补位仍应生效"
+        );
+
+        // 对照2（全链自审）：超管提交且唯一审批人是超管 → 空（调用层 400）
+        let out3 = dedupe_and_guard(vec![(crate::common::constants::SUPER_ADMIN_USER_ID, 1)], 1);
+        assert!(out3.is_empty(), "全链自审仍须返回空交调用层拒绝");
+
+        // 对照3：权重取最高身份的原有语义不受影响
+        let out4 = dedupe_and_guard(vec![(7_i64, 3_i64), (7_i64, 5_i64)], 1);
+        assert_eq!(out4, vec![(7_i64, 5_i64)], "一人一票取最高权重不变");
+    }
 
     // ==================== b152 B1：两把接线形状锁 ====================
     //
