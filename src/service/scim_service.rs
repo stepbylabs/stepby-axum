@@ -153,6 +153,22 @@ pub(crate) fn scim_db_error(e: sea_orm::DbErr) -> ScimError {
     }
 }
 
+/// SCIM 非 DbErr 内部错误（StoreError / argon2 Error 等）的**唯一**对外文案构造点（b264）。
+///
+/// b259 收口了 DbErr，但同一「SCIM 对外错误体」入口还有两类内部错误把 Display 原文
+/// 拼进 `ScimError.detail`：会话撤权的 `StoreError::Backend(String)`（带 Redis 命令 / SQL 原文）
+/// 与口令哈希的 `argon2::password_hash::Error`。`detail` 会被 `scim_error_response` 原样序列化
+/// 给外部 IdP，泄露内部实现细节。本函数与 `scim_db_error` 同口径：原文只进日志，
+/// 对外一律返回调用方按场景选取的通用文案（复用既有 i18n key，中英双语在册）。
+pub(crate) fn scim_internal_error<E: std::fmt::Display>(
+    context: &str,
+    err: &E,
+    public_msg: &str,
+) -> ScimError {
+    tracing::error!(context, error = %err, "SCIM 内部错误（原文只进日志，不对外）");
+    ScimError::new(500, public_msg)
+}
+
 impl From<sea_orm::DbErr> for ScimError {
     fn from(e: sea_orm::DbErr) -> Self {
         scim_db_error(e)
@@ -202,8 +218,14 @@ impl ScimService {
             .revoke_credentials(&user_id.to_string())
             .await
             .map_err(|e| {
-                tracing::error!(user_id, error = %e, "SCIM 停用后会话吊销失败（fail-closed）");
-                ScimError::new(500, format!("会话吊销失败，请重试: {e}"))
+                // b264：StoreError::Backend(String) 的 Display 带 Redis 命令/SQL 原文，
+                // 与 b259 收口的 DbErr 同属"内部错误原文不得出 SCIM 对外体"一族。
+                // 原文只进日志，对外复用既有通用文案（中英双语在册），不另造口径。
+                scim_internal_error(
+                    "SCIM 停用后会话吊销失败（fail-closed）",
+                    &e,
+                    &crate::tr!("error.common.cache_failed"),
+                )
             })
     }
 
@@ -472,8 +494,15 @@ impl ScimService {
         }
         // 随机 32B 密码（base64url）——不可知，IdP provisioning 场景本地登录走找回
         let random_pwd = crate::service::sso_service::random_urlsafe_pub(24);
-        let hashed = crate::utils::password::encrypt_password(&random_pwd)
-            .map_err(|e| ScimError::new(500, format!("密码哈希失败: {e}")))?;
+        let hashed = crate::utils::password::encrypt_password(&random_pwd).map_err(|e| {
+            // b264：argon2 错误的 Display 含内部哈希库细节，与 b259 DbErr 同族——
+            // 原文只进日志，对外复用既有通用文案。
+            scim_internal_error(
+                "SCIM 口令哈希失败",
+                &e,
+                &crate::tr!("error.common.password_encrypt_failed"),
+            )
+        })?;
         let now = crate::common::datetime::now_naive();
         let am = sys_user::ActiveModel {
             user_name: Set(user_name.clone()),
@@ -762,7 +791,7 @@ impl ScimService {
 
 #[cfg(test)]
 mod tests {
-    use super::scim_db_error;
+    use super::{scim_db_error, scim_internal_error};
     use sea_orm::ConnectionTrait;
 
     /// b186：SCIM Users 的 startIndex 必须与 Groups 同口径钳到 i64::MAX。
@@ -881,19 +910,52 @@ mod tests {
         );
     }
 
-    // 形状锁：SCIM 两个服务源文件里不得再有把 DbErr 原文拼进 ScimError 的老写法。
-    // needle 由 concat! 拼出（不在源码里出现完整字面量，避免自指恒红）。退化一处即红。
+    // b264：非 DbErr 内部错误（StoreError/argon2）原文不得进 SCIM detail。
     #[test]
-    fn scim_sources_have_no_raw_db_error_format() {
+    fn scim_internal_error_never_publishes_raw_backend_text() {
+        let raw = "WRONGTYPE Operation against a key at db.internal:6379 / SELECT * FROM sys_user";
+        let out = scim_internal_error("ctx", &std::io::Error::other(raw), "通用脱敏文案");
+        assert_eq!(out.status, "500");
+        assert_eq!(
+            out.detail, "通用脱敏文案",
+            "detail 必须是通用文案，实际: {}",
+            out.detail
+        );
+        assert!(!out.detail.contains(raw), "detail 泄露了内部错误原文");
+    }
+
+    // 形状锁：SCIM 两个服务源文件里不得有把**内部错误对象原文**拼进 ScimError 的写法。
+    // b259 只钉死 DbErr 的一个精确字面量，b264 实证漏掉了 StoreError / argon2 Error 两类同族
+    // （line 206/476）。改为结构判据：500 错误体里凡 `format!(…{占位符}…)` 且占位符取自
+    // 错误对象（e/err/error），一律红——例外只允许「回显请求参数」（val/uid/t/list/other 等，
+    // 它们是 IdP 提交值，回显帮助定位，非后端原文），那些用 400/403/404，不进本判据。
+    // 退化一处即红；本测试断言里的字面量用 split 拼出，避免自指恒红。
+    #[test]
+    fn scim_sources_have_no_raw_internal_error_format() {
+        let internal_ph = ["{e}", "{err}", "{error}"];
+        let five_hundred = concat!("ScimError::new(500, format!");
         for src in [
             include_str!("scim_service.rs"),
             include_str!("scim_group_service.rs"),
         ] {
-            let needle = concat!("format!", "(\"数据库错误: ", "{e}", "\")");
-            assert!(
-                !src.contains(needle),
-                "SCIM 源文件仍有数据库错误原文外抛，必须统一走 scim_db_error"
-            );
+            for (i, line) in src.lines().enumerate() {
+                // 只看生产码行：测试模块（`#[cfg(test)]` 起）与注释里的示例不算。
+                let t = line.trim_start();
+                if t.starts_with("//") || t.starts_with("*") || t.starts_with("///") {
+                    continue;
+                }
+                if !line.contains(five_hundred) {
+                    continue;
+                }
+                // 500 + format! 的格式串含错误对象占位符 ⇒ 原文外泄
+                assert!(
+                    !internal_ph.iter().any(|ph| line.contains(ph)),
+                    "SCIM 第 {} 行把内部错误原文拼进 500 错误体：{} —— 必须走 \
+                     scim_internal_error / scim_db_error（原文只进日志）",
+                    i + 1,
+                    t
+                );
+            }
         }
     }
 
