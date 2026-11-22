@@ -90,6 +90,12 @@ pub fn validate_select_template(sql: &str) -> Result<Vec<String>, String> {
                 i += 1;
             }
             ':' if !in_quote => {
+                // b268：与 `mask_params_as_null`/`bind_named_params` 同一口径——`::`
+                // （PG 类型转换，如 `amount::numeric`）的第二个冒号不是参数起点，
+                // 否则 "numeric"/"int"/"date"/"text" 会被误提取成必填参数：
+                // 保存期要求为它声明 params_schema、试跑期要求客户端传它，
+                // PG 数据集写不起类型转换。三处判据必须同源（同类横查见台账）。
+                let prev_is_colon = i > 0 && bytes[i - 1] == b':';
                 let start = i + 1;
                 let mut end = start;
                 while end < bytes.len() {
@@ -100,7 +106,7 @@ pub fn validate_select_template(sql: &str) -> Result<Vec<String>, String> {
                         break;
                     }
                 }
-                if end > start {
+                if !prev_is_colon && end > start {
                     let name = sql[start..end].to_string();
                     if !params.contains(&name) {
                         params.push(name);
@@ -356,6 +362,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p, vec!["deptId".to_string()]);
+    }
+
+    /// b268：`::`（PG 类型转换）不是命名参数。同文件 `mask_params_as_null` 与
+    /// `bind_named_params` 都已豁免 `::`，本函数曾漏——`a::int` 被提取成参数 "int"，
+    /// 导致保存期要求为 "int" 声明 schema、试跑期要求传 "int"（PG 用户写不起类型转换）。
+    #[test]
+    fn test_pg_cast_double_colon_is_not_a_param() {
+        let p = validate_select_template(
+            "SELECT amount::numeric FROM sys_order WHERE tenant_id = :__scope_tid AND x = :x",
+        )
+        .unwrap();
+        assert_eq!(
+            p,
+            vec!["__scope_tid".to_string(), "x".to_string()],
+            "`::numeric` 是类型转换，不得被当成参数名 numeric"
+        );
+        // 多个类型转换 + 紧跟真参数：豁免不得吞掉后面的合法 `:param`
+        let p = validate_select_template(
+            "SELECT a::int, b::text FROM t WHERE c::date = :c AND d = :d",
+        )
+        .unwrap();
+        assert_eq!(p, vec!["c".to_string(), "d".to_string()]);
+        // 字面量里的 `::` 本就不参与（in_quote），豁免不能改变这一点
+        let p = validate_select_template("SELECT 'a::int' AS s FROM t WHERE id = :id").unwrap();
+        assert_eq!(p, vec!["id".to_string()]);
     }
 
     #[test]
