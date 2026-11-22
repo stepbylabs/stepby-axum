@@ -22,7 +22,7 @@
 //!
 //! 命名空间：租户 9030/9040、部门 9300、user_id/role_id 94xx（避开种子 tid=0 与其它模块）。
 
-use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
+use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set};
 
 use super::TestContext;
 use crate::entity::{sys_role, sys_user, sys_user_role};
@@ -374,5 +374,219 @@ async fn it_dirty_member_from_another_tenant_is_not_an_approver() {
         ok,
         vec![9424],
         "同租成员必须入列（否则「全员皆脏 ⇒ 拒绝」那条断言是假绿）"
+    );
+}
+
+// ---------- b272：离岗自动转办（W-4）与升级提醒（W-7）的候选同租校验 ----------
+
+/// 直插部门行（`resolve_reassign_target` / `resolve_escalation_target` 会 `find_by_id`
+/// 部门行 ⇒ 必须真实存在；`leader_user_id` 即"脏主管"注入点）。
+async fn insert_dept(db: &DatabaseConnection, id: i64, tid: i64, leader: Option<i64>) {
+    crate::entity::sys_dept::ActiveModel {
+        dept_id: Set(id),
+        dept_name: Set(format!("it_b272_dept_{id}")),
+        tenant_id: Set(tid),
+        leader_user_id: Set(leader),
+        status: Set(Some("0".to_string())),
+        del_flag: Set(Some("0".to_string())),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("插入 sys_dept 失败");
+}
+
+/// 直插一条 **pending** 审批待办（`handle_user_disabled` / `scan_timeouts_with_redis`
+/// 的输入面；biz_id 指定以便同用例多任务不撞 `uk_flow_task_tenant_biz`）。
+async fn insert_pending_task(
+    db: &DatabaseConnection,
+    tid: i64,
+    biz_id: i64,
+    assignee: i64,
+    applicant: i64,
+    overdue: bool,
+) -> i64 {
+    use crate::service::sys_flow_service::biz_type;
+    let now = crate::common::datetime::now_naive();
+    let am = crate::entity::sys_flow_task::ActiveModel {
+        biz_type: Set(biz_type::DEMO_DOC.to_string()),
+        biz_id: Set(biz_id),
+        round_no: Set(1),
+        node_seq: Set(1),
+        node_name: Set(Some("b272-跨租边界节点".to_string())),
+        assignee_id: Set(assignee),
+        task_type: Set("single".to_string()),
+        status: Set("pending".to_string()),
+        title: Set(Some("b272 跨租边界单据".to_string())),
+        applicant_id: Set(applicant),
+        applicant_name: Set(Some("IT-B272-申请人".to_string())),
+        tenant_id: Set(tid),
+        create_time: Set(Some(now)),
+        due_at: Set(if overdue {
+            Some(now - chrono::Duration::hours(1))
+        } else {
+            None
+        }),
+        ..Default::default()
+    };
+    am.insert(db)
+        .await
+        .expect("插入 sys_flow_task 失败")
+        .task_id
+}
+
+/// 按主键取待办行（断言 assignee 用）。
+async fn task_by_id(db: &DatabaseConnection, task_id: i64) -> crate::entity::sys_flow_task::Model {
+    use sea_orm::EntityTrait;
+    crate::entity::sys_flow_task::Entity::find_by_id(task_id)
+        .one(db)
+        .await
+        .expect("查询 sys_flow_task 失败")
+        .expect("任务应存在")
+}
+
+/// ⑥（b272）：**离岗自动转办**的候选必须按任务租户校验——脏部门主管（A 租部门的
+/// `leader_user_id` 指到 B 租用户，平台代管可造）不得成为改派目标；被跳过后必须落到
+/// W-4 §7.6 明文设计的 admin 回退（平台接手保底），而不是让待办转到"对方看不到"的
+/// 他租用户手上（跨租改派 ⇒ 审批链静默卡死，与 b270 修掉的手工转办/委派/加签逐字同形）。
+///
+/// 对照组（防"永远转 admin"假绿）：同一把刀换成**同租**主管后，转办目标必须是
+/// 那名主管本人——证明跨租分支走的是回退、同租分支走的是主管。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn it_dirty_dept_leader_is_not_an_auto_reassign_target() {
+    let ctx = TestContext::new().await;
+    let db = &ctx.state.db;
+
+    insert_dept(db, DEPT_A, TID_A, None).await;
+    // 场景 1：跨租脏主管
+    insert_user(db, 9441, TID_A, Some(DEPT_A)).await; // 离岗用户（A 租待办持有人）
+    insert_user(db, 9442, TID_B, Some(DEPT_A)).await; // ← 脏主管：B 租用户
+    insert_user(db, 9443, TID_A, Some(DEPT_A)).await; // 申请人
+    crate::entity::sys_dept::Entity::update(crate::entity::sys_dept::ActiveModel {
+        dept_id: Set(DEPT_A),
+        leader_user_id: Set(Some(9442)),
+        ..Default::default()
+    })
+    .exec(db)
+    .await
+    .expect("注入脏主管失败");
+
+    let task1 = insert_pending_task(db, TID_A, 1, 9441, 9443, false).await;
+    let done = ctx
+        .state
+        .flow_service
+        .handle_user_disabled(9441)
+        .await
+        .expect("离岗自动转办不应报错");
+    assert_eq!(done.len(), 1, "跨租主管被跳过后应转给 admin 回退：{done:?}");
+    assert_eq!(
+        done[0].to_user_id,
+        crate::common::constants::SUPER_ADMIN_USER_ID,
+        "改派目标必须是 admin（平台接手保底），不得是跨租主管：{done:?}"
+    );
+    let t1 = task_by_id(db, task1).await;
+    assert_eq!(
+        t1.assignee_id,
+        crate::common::constants::SUPER_ADMIN_USER_ID,
+        "待办持有人应已换到 admin"
+    );
+
+    // 场景 2（对照组）：同租主管 ⇒ 正常转给主管本人，不落 admin
+    insert_user(db, 9444, TID_A, Some(DEPT_A)).await; // 离岗用户 2
+    insert_user(db, 9445, TID_A, Some(DEPT_A)).await; // 同租主管
+    crate::entity::sys_dept::Entity::update(crate::entity::sys_dept::ActiveModel {
+        dept_id: Set(DEPT_A),
+        leader_user_id: Set(Some(9445)),
+        ..Default::default()
+    })
+    .exec(db)
+    .await
+    .expect("换成同租主管失败");
+    let task2 = insert_pending_task(db, TID_A, 2, 9444, 9443, false).await;
+    let done2 = ctx
+        .state
+        .flow_service
+        .handle_user_disabled(9444)
+        .await
+        .expect("离岗自动转办不应报错");
+    assert_eq!(done2.len(), 1, "同租主管可用时必须转给他：{done2:?}");
+    assert_eq!(
+        done2[0].to_user_id, 9445,
+        "同租主管必须优先于 admin 回退（证明场景 1 的 admin 来自跨租判据）"
+    );
+    let t2 = task_by_id(db, task2).await;
+    assert_eq!(t2.assignee_id, 9445, "待办应转给同租主管本人");
+}
+
+/// ⑦（b272）：**升级提醒（W-7）**的候选同样必须按任务租户校验——升级会把任务标题
+/// 推给目标，跨租申请人部门主管（脏数据可造）= 跨租泄漏任务信息；必须跳过并回退
+/// admin（与 ⑥ 同一豁免口径）。
+///
+/// 对照组：二轮升级的 `notify` 里 admin 必须出现（证明提醒链路活着、只是候选被换），
+/// 跨租主管不得出现在任何通知里。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn it_dirty_dept_leader_is_not_an_escalation_target() {
+    let ctx = TestContext::new().await;
+    let db = &ctx.state.db;
+
+    insert_dept(db, DEPT_A, TID_A, None).await;
+    insert_user(db, 9451, TID_A, Some(DEPT_A)).await; // 待办持有人
+    insert_user(db, 9452, TID_A, Some(DEPT_A)).await; // 申请人（主管取**他**的部门）
+    insert_user(db, 9453, TID_B, Some(DEPT_A)).await; // ← 跨租脏主管
+    crate::entity::sys_dept::Entity::update(crate::entity::sys_dept::ActiveModel {
+        dept_id: Set(DEPT_A),
+        leader_user_id: Set(Some(9453)),
+        ..Default::default()
+    })
+    .exec(db)
+    .await
+    .expect("注入跨租主管失败");
+
+    let task1 = insert_pending_task(db, TID_A, 3, 9451, 9452, true).await;
+
+    // 首轮：首次提醒待办持有人（due_at 已过期；escalate 因 last_reminded_at 为空不触发）
+    let first = ctx
+        .state
+        .flow_service
+        .scan_timeouts_with_redis(ctx.state.store.clone(), 200)
+        .await
+        .expect("扫描失败");
+    assert_eq!(first.reminded, 1, "首次应提醒待办持有人");
+    assert_eq!(first.escalated, 0, "未首提完成不应升级");
+
+    // 快进：把 last_reminded_at 拨回 4 天前（> 默认升级周期 3 天）
+    use sea_orm::{EntityTrait, Set};
+    let am = crate::entity::sys_flow_task::ActiveModel {
+        task_id: Set(task1),
+        last_reminded_at: Set(Some(
+            crate::common::datetime::now_naive() - chrono::Duration::days(4),
+        )),
+        ..Default::default()
+    };
+    crate::entity::sys_flow_task::Entity::update(am)
+        .exec(db)
+        .await
+        .expect("回拨 last_reminded_at 失败");
+
+    // 二轮：升级 → 跨租主管必须被跳过，通知落在 admin 回退上
+    let second = ctx
+        .state
+        .flow_service
+        .scan_timeouts_with_redis(ctx.state.store.clone(), 200)
+        .await
+        .expect("扫描失败");
+    assert_eq!(second.escalated, 1, "首提超 N 天应升级（链路活着）");
+    assert!(
+        second
+            .notify
+            .iter()
+            .any(|(uid, _)| *uid == crate::common::constants::SUPER_ADMIN_USER_ID),
+        "跨租主管被跳过后应通知 admin 回退，实际: {:?}",
+        second.notify
+    );
+    assert!(
+        second.notify.iter().all(|(uid, _)| *uid != 9453),
+        "跨租主管不得收到任何任务通知（泄漏任务标题），实际: {:?}",
+        second.notify
     );
 }

@@ -1881,9 +1881,13 @@ async fn test_sso_v4_legacy_at_rewrite() {
         .query_async(&mut redis)
         .await
         .expect("TTL 失败");
+    // b272：判据是"覆盖 JWT 最长剩余寿命"的量级下限，不是逐秒相等——转写入口在
+    // 读取 JWT exp 与 SETEX 之间会消耗真实墙钟（全量并行下 Redis 槽位排队可吃掉
+    // 数十秒），紧贴 86400 的断言在 TTL 回读时已流逝 1 秒而偶发 86399。放宽到
+    // 24h - 60s 仍能钉住"至少一整天量级"的语义（既有缺陷形状是 TTL 掉到分钟级）。
     assert!(
-        ttl >= 86_400,
-        "blacklist TTL 应 ≥ 24h（覆盖 JWT 最长剩余寿命），实际 {ttl}"
+        ttl >= 86_400 - 60,
+        "blacklist TTL 应 ≥ 24h（覆盖 JWT 最长剩余寿命，容差 60s 墙钟），实际 {ttl}"
     );
 
     // 活跃不透明 AT 绑定不受影响（精准识别，防误杀）

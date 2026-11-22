@@ -320,3 +320,211 @@ async fn test_oauth_authorize_and_bindings() {
     let data = v["data"].as_array().expect("data 应为数组");
     assert!(data.is_empty(), "初始应无任何第三方绑定，实际: {v}");
 }
+
+/// b272：租户的 provider 管理面必须对齐登录页生效视图——平台下发行（tid=0）在
+/// 租户列表/详情**只读可见**（此前列表只查本租户 ⇒ 平台 provider 在租户登录页真实
+/// 出现并有功能效果、租户管理端却查无此行）；写侧（编辑/启停/删除）保持收口
+/// （平台行对租户 403），`platformManaged` 标注来源供前端禁用写按钮。
+///
+/// service 层直测（与 `flow_approver_tenant.rs` 同形状）：租户操作者 tid=9030、
+/// 平台操作者 tid=0；种子行 provider_id 1..4 均为平台层（tid=0）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_oauth_provider_tenant_view_matches_login_page() {
+    use crate::service::sys_oauth_service::{ProviderQueryDto, ProviderUpsertDto};
+
+    let ctx = TestContext::new().await;
+    const TID_TENANT: i64 = 9030;
+    const TID_OTHER: i64 = 9040;
+    let svc = &ctx.state.oauth_service;
+    let query = || ProviderQueryDto {
+        page_num: 1,
+        page_size: 50,
+        order_by_column: None,
+        is_asc: None,
+        provider_name: None,
+        provider_code: None,
+        provider_type: None,
+        enabled: None,
+    };
+
+    // ① 租户列表包含平台种子行（tid=0 的 github/gitee/wecom/oidc）——改造前必缺；
+    //    全部行 platformManaged=true（种子里没有租户行）
+    let (rows, total) = svc
+        .get_provider_page(query(), Some(TID_TENANT))
+        .await
+        .expect("租户列表查询失败");
+    assert!(
+        total >= 4 && rows.iter().any(|r| r.provider_id == 1),
+        "租户列表必须包含平台下发行 provider_id=1（登录页生效面），实际 total={total}"
+    );
+    assert!(
+        rows.iter().all(|r| r.platform_managed),
+        "种子行均为平台下发，platformManaged 必须为 true，实际: {rows:?}"
+    );
+
+    // ② 租户可读平台行详情（排查登录页按钮来源）——改造前 ensure_provider_access 403
+    let detail = svc
+        .get_provider_by_id(1, TID_TENANT)
+        .await
+        .expect("租户应可读平台行详情（只读可见）");
+    assert!(
+        detail.platform_managed,
+        "平台行详情 platformManaged 应为 true"
+    );
+
+    // ③ 对照：其它租户的行对租户不可见（不得把"可见平台行"放宽成"可见一切"）——
+    //    直插 TID_OTHER 的一行 provider，租户 9030 的列表必须查无此行。
+    let other = svc
+        .add_provider(
+            ProviderUpsertDto {
+                provider_id: None,
+                provider_code: "it_oa_other_tenant".to_string(),
+                provider_name: "他租自建".to_string(),
+                provider_type: "github".to_string(),
+                client_id: "other-id".to_string(),
+                client_secret: "other-secret".to_string(),
+                authorize_url: "https://example.com/oauth/authorize".to_string(),
+                token_url: "https://example.com/oauth/token".to_string(),
+                user_info_url: "https://example.com/oauth/userinfo".to_string(),
+                scope: "read:user".to_string(),
+                redirect_uri: "https://example.com/callback".to_string(),
+                auto_create_user: Some("0".to_string()),
+                enabled: Some("0".to_string()),
+                display_order: Some(99),
+                remark: None,
+            },
+            "it_b272_other",
+            TID_OTHER,
+        )
+        .await
+        .expect("他租新增应成功");
+    assert!(
+        !other.platform_managed,
+        "他租自建行 platformManaged 应为 false"
+    );
+    let (rows_tenant, _) = svc
+        .get_provider_page(query(), Some(TID_TENANT))
+        .await
+        .expect("租户列表查询失败");
+    assert!(
+        rows_tenant
+            .iter()
+            .all(|r| r.provider_id != other.provider_id),
+        "租户列表不得出现他租自建行（可见面只有本租 + 平台），实际: {rows_tenant:?}"
+    );
+
+    // ④ 写侧保持收口：租户编辑/启停/删除平台行 → 403
+    let evil = ProviderUpsertDto {
+        provider_id: Some(1),
+        provider_code: "github".to_string(),
+        provider_name: "租户篡改".to_string(),
+        provider_type: "github".to_string(),
+        client_id: "evil".to_string(),
+        client_secret: String::new(),
+        authorize_url: "https://example.com/oauth/authorize".to_string(),
+        token_url: "https://example.com/oauth/token".to_string(),
+        user_info_url: "https://example.com/oauth/userinfo".to_string(),
+        scope: "read:user".to_string(),
+        redirect_uri: "https://example.com/callback".to_string(),
+        auto_create_user: Some("0".to_string()),
+        enabled: Some("0".to_string()),
+        display_order: None,
+        remark: None,
+    };
+    let err = svc
+        .edit_provider(evil, "it_b272_tenant", TID_TENANT)
+        .await
+        .expect_err("租户编辑平台行必须 403");
+    assert_eq!(err.code, 403, "编辑平台行错误码应为 403，实际: {err:?}");
+    let err = svc
+        .toggle_provider(1, "0".to_string(), TID_TENANT)
+        .await
+        .expect_err("租户启停平台行必须 403");
+    assert_eq!(err.code, 403, "启停平台行错误码应为 403，实际: {err:?}");
+    let err = svc
+        .delete_providers(vec![1], TID_TENANT)
+        .await
+        .expect_err("租户删除平台行必须 403");
+    assert_eq!(err.code, 403, "删除平台行错误码应为 403，实际: {err:?}");
+
+    // ⑤ 对照：租户自建行可编辑/启停/删除（写收口不得误伤属主）
+    let own = svc
+        .add_provider(
+            ProviderUpsertDto {
+                provider_id: None,
+                provider_code: "it_oa_tenant_view".to_string(),
+                provider_name: "租户自建对照".to_string(),
+                provider_type: "github".to_string(),
+                client_id: "tenant-view-id".to_string(),
+                client_secret: "tenant-view-secret".to_string(),
+                authorize_url: "https://example.com/oauth/authorize".to_string(),
+                token_url: "https://example.com/oauth/token".to_string(),
+                user_info_url: "https://example.com/oauth/userinfo".to_string(),
+                scope: "read:user".to_string(),
+                redirect_uri: "https://example.com/callback".to_string(),
+                auto_create_user: Some("0".to_string()),
+                enabled: Some("0".to_string()),
+                display_order: Some(99),
+                remark: None,
+            },
+            "it_b272_tenant",
+            TID_TENANT,
+        )
+        .await
+        .expect("租户新增应成功");
+    assert!(
+        !own.platform_managed,
+        "租户自建行 platformManaged 应为 false"
+    );
+    let (rows_tenant, _) = svc
+        .get_provider_page(query(), Some(TID_TENANT))
+        .await
+        .expect("租户列表查询失败");
+    assert!(
+        rows_tenant.iter().any(|r| r.provider_id == own.provider_id),
+        "租户列表必须包含本租自建行"
+    );
+    svc.edit_provider(
+        ProviderUpsertDto {
+            provider_id: Some(own.provider_id),
+            provider_code: "it_oa_tenant_view".to_string(),
+            provider_name: "租户自建对照改".to_string(),
+            provider_type: "github".to_string(),
+            client_id: "tenant-view-id-2".to_string(),
+            client_secret: String::new(),
+            authorize_url: "https://example.com/oauth/authorize".to_string(),
+            token_url: "https://example.com/oauth/token".to_string(),
+            user_info_url: "https://example.com/oauth/userinfo".to_string(),
+            scope: "read:user".to_string(),
+            redirect_uri: "https://example.com/callback".to_string(),
+            auto_create_user: Some("0".to_string()),
+            enabled: Some("0".to_string()),
+            display_order: None,
+            remark: None,
+        },
+        "it_b272_tenant",
+        TID_TENANT,
+    )
+    .await
+    .expect("租户编辑本租行必须放行（写收口不得误伤属主）");
+
+    // ⑥ 平台操作者（tid=0）视角不变：全量可见（含平台行与他租行）
+    let (rows_platform, _) = svc
+        .get_provider_page(query(), None)
+        .await
+        .expect("平台列表查询失败");
+    assert!(
+        rows_platform
+            .iter()
+            .any(|r| r.provider_id == other.provider_id),
+        "平台操作者必须能看到他租行（平台代管全量视角），实际: {rows_platform:?}"
+    );
+
+    // 清理自建行
+    svc.delete_providers(vec![own.provider_id], TID_TENANT)
+        .await
+        .expect("租户删除本租行应成功");
+    svc.delete_providers(vec![other.provider_id], TID_OTHER)
+        .await
+        .expect("他租删除本租行应成功");
+}

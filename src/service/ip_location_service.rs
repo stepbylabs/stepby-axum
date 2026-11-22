@@ -651,39 +651,36 @@ impl IpLocationService {
 
     // ==================== sys_config 表 CRUD 辅助方法 ====================
 
-    async fn read_config_value(&self, key: &str) -> anyhow::Result<String> {
-        use crate::entity::sys_config;
-        use sea_orm::ColumnTrait;
-        use sea_orm::EntityTrait;
-        use sea_orm::QueryFilter;
+    // b272：这四个键（见 IP_LOCATION_CONFIG_KEYS 一带）在 `governance` 里全部
+    // `Coverage::Locked`/platform_only——生效层恒为**平台默认层**（tenant_id=0），
+    // 租户经 `ensure_tenant_can_write` 无法写同键行。读取/回写必须显式锁在平台层：
+    // `uk_sys_config_tenant_key (tenant_id, config_key)` 是**复合**唯一键，裸按 key
+    // 查询在"租户同键行"出现时（锁降档/包备份导入旁路）会 LIMIT 1 取到不确定的层，
+    // 且 upsert 会把更新打到错误层——与 `sys_config.rs:68` 声明的
+    // "config 值的唯一生效读取入口是 `find_effective_by_key`（本方法族的平台层对应
+    // `find_platform_by_key`）"相违。调度链路无操作者租户上下文，平台层即唯一正确层。
 
-        let result = sys_config::Entity::find()
-            .filter(sys_config::Column::ConfigKey.eq(key))
-            .one(&self.db)
+    async fn read_config_value(&self, key: &str) -> anyhow::Result<String> {
+        let repo = crate::repository::sys_config::SysConfigRepository::new(self.db.clone());
+        let model = repo
+            .find_platform_by_key(key)
             .await
             .map_err(|e| anyhow::anyhow!("查询 sys_config 失败: {}", e))?;
-
-        Ok(result
+        Ok(model
             .map(|m| m.config_value.unwrap_or_default())
             .unwrap_or_default())
     }
 
     async fn upsert_config_value(&self, key: &str, value: &str, name: &str) -> anyhow::Result<()> {
-        use crate::entity::sys_config;
-        use sea_orm::ActiveModelTrait;
-        use sea_orm::ActiveValue::Set;
-        use sea_orm::ColumnTrait;
-        use sea_orm::EntityTrait;
-        use sea_orm::QueryFilter;
-
-        let existing = sys_config::Entity::find()
-            .filter(sys_config::Column::ConfigKey.eq(key))
-            .one(&self.db)
+        use sea_orm::{ActiveModelTrait, Set};
+        let repo = crate::repository::sys_config::SysConfigRepository::new(self.db.clone());
+        let existing = repo
+            .find_platform_by_key(key)
             .await
             .map_err(|e| anyhow::anyhow!("查询 sys_config 失败: {}", e))?;
 
         if let Some(model) = existing {
-            let mut active: sys_config::ActiveModel = model.into();
+            let mut active: crate::entity::sys_config::ActiveModel = model.into();
             active.config_value = Set(Some(value.to_string()));
             active.update_time = Set(Some(crate::common::datetime::now_naive()));
             active
@@ -691,11 +688,13 @@ impl IpLocationService {
                 .await
                 .map_err(|e| anyhow::anyhow!("更新 sys_config 失败: {}", e))?;
         } else {
-            let active = sys_config::ActiveModel {
+            let active = crate::entity::sys_config::ActiveModel {
                 config_name: Set(Some(name.to_string())),
                 config_key: Set(key.to_string()),
                 config_value: Set(Some(value.to_string())),
                 config_type: Set(Some("Y".to_string())),
+                // 显式落平台层（与读取谓词同层；依赖 Default 的 0 值不如写明语义）
+                tenant_id: Set(0),
                 create_by: Set(Some("admin".to_string())),
                 create_time: Set(Some(crate::common::datetime::now_naive())),
                 remark: Set(Some("IP 库管理配置".to_string())),

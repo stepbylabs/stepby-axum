@@ -478,6 +478,44 @@ impl JobScheduler {
             "内置定时任务注册成功: tokenRevocationCleanup (cron: '0 30 4 * * *', 每日清理过期吊销行)"
         );
 
+        // ==================== WebHook 卡死投递行收敛（每日 04:40，错峰吊销清理 04:30）====================
+        // b272：deliver_body 的出站请求发出后若 finish_log 回填失败（DB 抖动/进程中断），
+        // 该行永久卡 status='0'（进行中）——重试队列只认 status='1'，管理端永远显示
+        // "投递中"且无法重试（b191 只堵了 build() 失败路径）。比照 tokenRevocationCleanup
+        // 范式挂每日内置任务：把"进行中且超 1 小时"（出站上限 30s ⇒ 必然是回填丢失）
+        // 的行收敛为失败终态 + 明确 error_msg（出站事实可能已发生且结果未知），
+        // 让人工核对后可经重试队列重发。
+        let webhook_converge_db = db.clone();
+        let webhook_converge_store = store.clone();
+        add_builtin_job(
+            scheduler,
+            "webhook stale converge task",
+            "0 40 4 * * *",
+            move |_uuid, _l| {
+                let db = webhook_converge_db.clone();
+                let store = webhook_converge_store.clone();
+                Box::pin(async move {
+                    let svc = crate::service::sys_web_hook_service::SysWebHookService::new(db, store);
+                    match svc.converge_stale_in_flight().await {
+                        Ok(n) if n > 0 => {
+                            tracing::warn!(
+                                "内置任务 webhookStaleConverge: 收敛卡死投递行 {n} 行（回填丢失 → 失败终态，需人工核对）"
+                            )
+                        }
+                        Ok(_) => tracing::debug!("内置任务 webhookStaleConverge: 无卡死在途行"),
+                        Err(e) => {
+                            tracing::error!("内置任务 webhookStaleConverge: 收敛失败: {}", e)
+                        }
+                    }
+                })
+            },
+        )
+        .await?;
+
+        tracing::info!(
+            "内置定时任务注册成功: webhookStaleConverge (cron: '0 40 4 * * *', 每日收敛卡死投递行)"
+        );
+
         // 登录异常检测任务：每 5 分钟执行（cron: "0 */5 * * * *"）
         // 扫描最近 5 分钟 sys_logininfor 失败记录，按 IP 分组，count>=5 视为撞库攻击
         // 为每个异常 IP 创建 sys_notice 通知，同一 IP 30 分钟内不重复告警（Redis SETNX 去重）

@@ -2671,7 +2671,7 @@ impl SysFlowService {
         let mut done: Vec<FlowReassignItem> = Vec::new();
         for task in pending {
             let target = self
-                .resolve_reassign_target(user_id, task.applicant_id)
+                .resolve_reassign_target(user_id, task.applicant_id, task.tenant_id)
                 .await?;
             let now = crate::common::datetime::now_naive();
             // b102：改派与流水同事务；`false` = 并发下已被处理（撤回/审批/他人转办），
@@ -2700,11 +2700,19 @@ impl SysFlowService {
 
     /// 解析离岗转办的目标审批人：部门主管 → admin 回退
     ///
-    /// 过滤条件：可用（`status='0'` 且未软删除）、不等于离岗本人、不等于单据提交人（禁自审）。
+    /// 过滤条件：可用（`status='0'` 且未软删除）、不等于离岗本人、不等于单据提交人（禁自审）、
+    /// **与任务同租户**（b272：脏部门数据可造——平台代管可把 A 租部门的 `leader_user_id`
+    /// 指到 B 租用户，见 `resolve_node_assignee_pairs` 的 b270 注释；跨租改派后对方待办
+    /// 列表按操作者租户过滤看不到该待办 ⇒ 审批链静默卡死，与 b270 修掉的其余三道边界
+    /// 逐字同形）。
+    ///
+    /// admin（`SUPER_ADMIN_USER_ID`，平台用户）是 W-4 方案 §7.6 明文设计的回退终点
+    /// （平台接手保底，防待办悬空），豁免同租校验；同租主管可用时**永远优先于 admin**。
     async fn resolve_reassign_target(
         &self,
         disabled_user_id: i64,
         applicant_id: i64,
+        task_tenant_id: i64,
     ) -> Result<i64, ServiceError> {
         let mut candidates: Vec<i64> = Vec::new();
         if let Some(u) = sys_user::Entity::find_by_id(disabled_user_id)
@@ -2724,31 +2732,55 @@ impl SysFlowService {
             if c == disabled_user_id || c == applicant_id {
                 continue;
             }
-            if self.is_active_user(c).await? {
-                return Ok(c);
+            let Some(u) = self.active_user_model(c).await? else {
+                continue;
+            };
+            // b272：非 admin 候选必须与任务同租（判据与手工转办 :transfer 同源），
+            // 跨租主管跳过 → 落到 admin 回退；admin 自己是设计内的豁免分支。
+            if c != crate::common::constants::SUPER_ADMIN_USER_ID
+                && !crate::common::tenant::grant_ends_match(task_tenant_id, u.tenant_id)
+            {
+                tracing::warn!(
+                    candidate = c,
+                    task_tenant = task_tenant_id,
+                    user_tenant = u.tenant_id,
+                    "离岗转办跳过跨租部门主管候选（脏部门数据），回退 admin"
+                );
+                continue;
             }
+            return Ok(c);
         }
         Err(ServiceError::bad_request(&crate::tr!(
             "error.flow.no_assignee"
         )))
     }
 
-    /// 用户是否可用（启用且未软删除）
-    async fn is_active_user(&self, user_id: i64) -> Result<bool, ServiceError> {
+    /// 加载可用用户（启用且未软删除），返回完整行供候选解析做同租校验（b272）。
+    async fn active_user_model(
+        &self,
+        user_id: i64,
+    ) -> Result<Option<sys_user::Model>, ServiceError> {
         let Some(u) = sys_user::Entity::find_by_id(user_id).one(&self.db).await? else {
-            return Ok(false);
+            return Ok(None);
         };
-        Ok(u.status.as_deref() == Some("0") && u.del_flag.as_deref() != Some("2"))
+        if u.status.as_deref() == Some("0") && u.del_flag.as_deref() != Some("2") {
+            return Ok(Some(u));
+        }
+        Ok(None)
     }
 
     /// 解析升级提醒的目标（W-7）：申请人部门主管 → admin 回退
     ///
     /// 跳过"待办持有者本人"（升级给自己无意义）与"申请人本人"（申请人已由首次提醒覆盖）；
     /// 候选均不可用时返回 `None`（不打扰，交由人工/一致性巡检发现）。
+    /// b272：非 admin 候选还必须与任务同租——升级提醒会把**任务标题**推给目标，
+    /// 跨租主管（脏部门数据可造）= 跨租泄漏任务信息；跳过后走 admin 回退（豁免同租，
+    /// 与 `resolve_reassign_target` 同一 W-4 设计口径）。
     async fn resolve_escalation_target(
         &self,
         assignee_id: i64,
         applicant_id: i64,
+        task_tenant_id: i64,
     ) -> Result<Option<i64>, ServiceError> {
         let mut candidates: Vec<i64> = Vec::new();
         if let Some(applicant) = sys_user::Entity::find_by_id(applicant_id)
@@ -2766,9 +2798,21 @@ impl SysFlowService {
             if c == assignee_id || c == applicant_id {
                 continue;
             }
-            if self.is_active_user(c).await? {
-                return Ok(Some(c));
+            let Some(u) = self.active_user_model(c).await? else {
+                continue;
+            };
+            if c != crate::common::constants::SUPER_ADMIN_USER_ID
+                && !crate::common::tenant::grant_ends_match(task_tenant_id, u.tenant_id)
+            {
+                tracing::warn!(
+                    candidate = c,
+                    task_tenant = task_tenant_id,
+                    user_tenant = u.tenant_id,
+                    "升级提醒跳过跨租部门主管候选（脏部门数据），回退 admin"
+                );
+                continue;
             }
+            return Ok(Some(c));
         }
         Ok(None)
     }
@@ -2944,7 +2988,7 @@ impl SysFlowService {
             // 存储 故障/清空时最坏退化为本轮多实例各发一次，不会形成旧版"7 天一轮"的周期性重复。
             if should_escalate(task.last_reminded_at, now, escalate_days)
                 && let Some(target) = self
-                    .resolve_escalation_target(task.assignee_id, task.applicant_id)
+                    .resolve_escalation_target(task.assignee_id, task.applicant_id, task.tenant_id)
                     .await?
             {
                 // 升级提醒多实例互斥窗（三态，理由与首次提醒那一处完全相同：

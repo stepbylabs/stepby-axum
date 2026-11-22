@@ -92,8 +92,13 @@ impl SysOauthProviderRepository {
 
     /// 分页查询提供商（provider_name 模糊 + provider_code/provider_type/enabled 精确）
     ///
-    /// 多租户：tenant_scope 为 Some(tid) 时仅返回该租户（含平台 tid=0 由调用方
-    /// 传入 None 表示平台全量可见）。
+    /// 多租户（b272）：`tenant_scope = Some(tid)`（tid≠0）时可见面 = **本租户行 + 平台行
+    /// （tid=0）**，与 [`Self::find_all_enabled`]（登录页展示）/ [`Self::find_by_code`]
+    /// （授权 URL 生成）同一生效视图。此前租户列表只查本租户 ⇒ 平台下放的 provider 在
+    /// 租户登录页真实出现并有功能效果，租户管理端却查无此行（b271 `search_config` 同族：
+    /// 生效面在管理入口缺席）。平台行对租户**只读**——写侧收口在 service 层
+    /// （`ensure_provider_writable`），`ProviderVo.platform_managed` 标注来源供前端禁用写按钮。
+    /// `None` = 平台操作者全量可见。
     ///
     /// `sort`：动态排序（方案 B，白名单已在 service 层解析为 `SortOrder`）；
     /// `None` 时回退默认 `display_order ASC, provider_id ASC`。
@@ -111,7 +116,7 @@ impl SysOauthProviderRepository {
     ) -> Result<(Vec<Model>, u64), DbErr> {
         let mut query = SysOauthProvider::find();
         if let Some(tid) = tenant_scope {
-            query = query.filter(Column::TenantId.eq(tid));
+            query = query.filter(Column::TenantId.eq(0).or(Column::TenantId.eq(tid)));
         }
         if let Some(name) = provider_name {
             query = query.filter(Column::ProviderName.like(format!("%{}%", like_escape(name))));

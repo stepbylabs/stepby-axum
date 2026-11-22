@@ -239,6 +239,30 @@ impl SysWebHookLogRepository {
             .await
     }
 
+    /// 卡死投递行收敛（b272）：`status='0'`（进行中）**且** `status_code IS NULL`
+    /// （终态未回填）且创建时间早于 `cutoff` 的行。
+    ///
+    /// 出站 HTTP 有硬超时上限（MAX_TIMEOUT_SECS=30s）+ 回填毫秒级——"进行中"超过
+    /// cutoff 只能是回填丢失（`finish_log` 失败上抛 / 投递后进程中断）。重试队列只认
+    /// `status='1'`，这些行永远显示"投递中"且不可重试。收敛为失败终态 + 明确 error_msg
+    /// （出站事实**可能已发生且结果未知**，文案要求人工核对后重发，不冒充"确认失败"）。
+    /// `status_code IS NULL` 谓词把正常成功行（status='0' 且已回填 200）排除在外。
+    pub async fn converge_stale_in_flight(
+        &self,
+        cutoff: chrono::NaiveDateTime,
+        error_msg: &str,
+    ) -> Result<u64, DbErr> {
+        SysWebHookLog::update_many()
+            .col_expr(Column::Status, Expr::value("1".to_string()))
+            .col_expr(Column::ErrorMsg, Expr::value(Some(error_msg.to_string())))
+            .filter(Column::Status.eq("0"))
+            .filter(Column::StatusCode.is_null())
+            .filter(Column::CreateTime.lt(cutoff))
+            .exec(self.base.db())
+            .await
+            .map(|r| r.rows_affected)
+    }
+
     /// 插入记录
     pub async fn insert(&self, model: ActiveModel) -> Result<Model, DbErr> {
         self.base.insert(model).await

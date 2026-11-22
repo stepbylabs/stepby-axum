@@ -1410,8 +1410,10 @@ impl SysWebHookService {
         };
         let cost_ms = start.elapsed().as_millis() as i32;
 
-        // 回填结果
-        self.log_repo
+        // 回填结果。b272：回填失败先重试一次（DB 抖动多为瞬时）——重试仍失败才上抛。
+        // 卡死在"进行中"的数据面后果由 webhookStaleConverge 每日任务兜底收敛为失败终态。
+        let finish_result = match self
+            .log_repo
             .finish_log(
                 log_id,
                 &stored_status,
@@ -1420,7 +1422,38 @@ impl SysWebHookService {
                 error_msg.clone(),
                 cost_ms,
             )
-            .await?;
+            .await
+        {
+            Ok(r) => Ok(r),
+            Err(first) => {
+                tracing::warn!(
+                    log_id,
+                    error = %first,
+                    "WebHook 投递日志回填失败，立即重试一次"
+                );
+                self.log_repo
+                    .finish_log(
+                        log_id,
+                        &stored_status,
+                        status_code,
+                        // clone：response/error_msg 原值在下方 DeliveryResult 里还要用
+                        response.clone(),
+                        error_msg.clone(),
+                        cost_ms,
+                    )
+                    .await
+                    .map_err(|second| {
+                        tracing::error!(
+                            log_id,
+                            error = %second,
+                            "WebHook 投递日志回填重试仍失败：该行将停留「进行中」\
+                             （webhookStaleConverge 每日任务会把超时在途行收敛为失败终态）"
+                        );
+                        second
+                    })
+            }
+        };
+        finish_result?;
 
         // b72（AGENTS #4 组件级指标内建）：出站投递的请求数/耗时/结局在**唯一一处**记录。
         // 注意 `finish_log` 失败走 `?` 提前返回、不计入本指标——那是"审计写入故障"而非
@@ -1823,6 +1856,26 @@ impl SysWebHookService {
             .clean_retention_and_all(cutoff, scope)
             .await
             .map_err(ServiceError::from)
+    }
+
+    /// 卡死投递行收敛（b272，webhookStaleConverge 每日任务的入口）。
+    ///
+    /// 收敛阈值取 1 小时：出站投递超时上限 30 秒（MAX_TIMEOUT_SECS）+ 回填毫秒级，
+    /// "进行中"超过 1 小时的行必然是回填丢失（finish_log 失败上抛 / 投递后进程中断），
+    /// 不可能误伤真正在途的投递。收敛后行进入失败终态，管理端可见、可重试；
+    /// error_msg 明示"出站事实可能已发生且结果未知"，不冒充确认失败。
+    pub async fn converge_stale_in_flight(&self) -> Result<u64, ServiceError> {
+        const STALE_CUTOFF_HOURS: i64 = 1;
+        let cutoff =
+            crate::common::datetime::now_naive() - chrono::Duration::hours(STALE_CUTOFF_HOURS);
+        let msg = "投递结果回填丢失（进程中断或数据库故障）：出站请求可能已发出且结果未知，\
+                   请人工核对外部系统后决定是否重发";
+        let n = self
+            .log_repo
+            .converge_stale_in_flight(cutoff, msg)
+            .await
+            .map_err(ServiceError::from)?;
+        Ok(n)
     }
 
     /// 重试失败记录（按已保存的 payload 重新投递到原目标）

@@ -229,3 +229,122 @@ async fn test_webhook_unify_and_login_dispatched_once() {
     ctx.delete_json(&format!("/monitor/webHook/{hook_all}"))
         .await;
 }
+
+/// b272：卡死投递行收敛（webhookStaleConverge）。deliver_body 出站后 `finish_log`
+/// 回填失败（DB 抖动/进程中断）会让行永久卡 `status='0'`（进行中）——重试队列只认
+/// `status='1'`，管理端永远显示"投递中"且不可重试。收敛判据三条件**同时**成立：
+/// status='0' 且 status_code IS NULL（终态未回填）且 create_time 超 1 小时
+/// （出站超时上限 30s ⇒ 必然是回填丢失，不可能误伤真在途）。
+///
+/// 三行对照：卡死行收敛为失败终态；正常成功行（已回填 200）不被误伤；
+/// 1 小时内的在途行不被收敛。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_webhook_stale_in_flight_convergence() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+    let ctx = TestContext::new().await;
+    let now = crate::common::datetime::now_naive();
+    let stale = (now - chrono::Duration::hours(2)).to_string();
+    let fresh = now.to_string();
+
+    let insert_log = |status: &str, status_code: Option<i32>, create_time: &str| {
+        let code_sql = status_code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "NULL".to_string());
+        format!(
+            "INSERT INTO sys_web_hook_log \
+             (tenant_id, hook_id, event_type, target_url, status, status_code, cost_ms, create_time) \
+             VALUES (0, NULL, 'login.success', 'https://127.0.0.1:9/b272', '{status}', {code_sql}, 0, '{create_time}')"
+        )
+    };
+    async fn run(ctx: &TestContext, sql: String) -> Result<sea_orm::ExecResult, sea_orm::DbErr> {
+        ctx.state.db.execute_unprepared(&sql).await
+    }
+
+    // ① 卡死行：进行中 + 终态未回填 + 2 小时前（收敛目标）
+    run(&ctx, insert_log("0", None, &stale))
+        .await
+        .expect("插入卡死行失败");
+    // ② 正常成功行：进行中语义下已回填 200 + 2 小时前（**不得**被误伤）
+    run(&ctx, insert_log("0", Some(200), &stale))
+        .await
+        .expect("插入成功行失败");
+    // ③ 真在途行：进行中 + 未回填 + 刚创建（**不得**被收敛）
+    run(&ctx, insert_log("0", None, &fresh))
+        .await
+        .expect("插入在途行失败");
+    // ④ 已失败行：status='1'（收敛无关，验证不重复改写）
+    run(&ctx, insert_log("1", Some(500), &stale))
+        .await
+        .expect("插入失败行失败");
+
+    let converged = ctx
+        .state
+        .web_hook_service
+        .converge_stale_in_flight()
+        .await
+        .expect("收敛任务不应报错");
+    assert_eq!(
+        converged, 1,
+        "只有卡死行应被收敛（成功/在途/失败行均不动），实际收敛 {converged} 行"
+    );
+
+    let rows = ctx
+        .state
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT status, status_code, error_msg, create_time FROM sys_web_hook_log \
+             WHERE target_url = 'https://127.0.0.1:9/b272' ORDER BY id"
+                .to_string(),
+        ))
+        .await
+        .expect("查询收敛结果失败");
+
+    let get = |r: &sea_orm::QueryResult, col: &str| -> Option<String> {
+        r.try_get::<Option<String>>("", col).ok().flatten()
+    };
+    // ① 卡死行 → 失败终态 + 回填丢失文案（不冒充确认失败）
+    let r0 = rows.first().expect("应查到行");
+    assert_eq!(
+        get(r0, "status").as_deref(),
+        Some("1"),
+        "卡死行必须收敛为失败终态"
+    );
+    let msg0 = get(r0, "error_msg").unwrap_or_default();
+    assert!(
+        msg0.contains("回填丢失"),
+        "error_msg 必须明示回填丢失与人工核对语义，实际: {msg0}"
+    );
+    // ② 正常成功行不动（status_code 已回填 ⇒ 谓词排除）
+    let r1 = rows.get(1).expect("应查到成功行");
+    assert_eq!(
+        get(r1, "status").as_deref(),
+        Some("0"),
+        "已回填的成功行不得被误伤"
+    );
+    assert_eq!(get(r1, "error_msg"), None, "成功行不得被写入 error_msg");
+    // ③ 1 小时内在途行不动（未到收敛阈值）
+    let r2 = rows.get(2).expect("应查到在途行");
+    assert_eq!(
+        get(r2, "status").as_deref(),
+        Some("0"),
+        "未超阈值的在途行不得被收敛"
+    );
+    // ④ 已失败行不动
+    let r3 = rows.get(3).expect("应查到失败行");
+    assert_eq!(
+        get(r3, "status").as_deref(),
+        Some("1"),
+        "失败行不得被重复改写"
+    );
+
+    // 清理
+    ctx.state
+        .db
+        .execute_unprepared(
+            "DELETE FROM sys_web_hook_log WHERE target_url = 'https://127.0.0.1:9/b272'",
+        )
+        .await
+        .expect("清理测试行失败");
+}

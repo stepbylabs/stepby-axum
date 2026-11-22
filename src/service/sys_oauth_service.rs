@@ -70,9 +70,22 @@ fn validate_provider_type(provider_type: &str) -> Result<(), ServiceError> {
     }
 }
 
-/// 提供商归属校验：平台操作者（tid=0）放行任意资源；租户操作者仅能访问
-/// 本租户的提供商。用于详情/编辑/删除/启停前的越权防护。
-fn ensure_provider_access(operator_tid: i64, provider_tid: i64) -> Result<(), ServiceError> {
+/// 提供商**读侧**可见性（b272）：本租户行 + 平台行（`provider_tid == 0`），
+/// 与登录页生效视图（`find_all_enabled` / `find_by_code`）同口径。平台行对租户
+/// 是"平台下发、只读可见"——租户能看（排查登录页按钮来源），但不能改。
+fn ensure_provider_readable(operator_tid: i64, provider_tid: i64) -> Result<(), ServiceError> {
+    if operator_tid == provider_tid || provider_tid == 0 {
+        Ok(())
+    } else {
+        Err(ServiceError::forbidden(&crate::tr!(
+            "error.common.forbidden"
+        )))
+    }
+}
+
+/// 提供商**写侧**归属校验（编辑/启停/删除）：平台操作者（tid=0）放行任意资源；
+/// 租户操作者仅能写本租户的提供商——平台下发行对租户只读（b272）。
+fn ensure_provider_writable(operator_tid: i64, provider_tid: i64) -> Result<(), ServiceError> {
     if crate::common::tenant::tenant_allowed(operator_tid, provider_tid) {
         Ok(())
     } else {
@@ -147,6 +160,9 @@ pub struct ProviderVo {
     pub auto_create_user: String,
     pub enabled: String,
     pub display_order: i32,
+    /// b272：来源标注——`true` = 平台下发行（tenant_id=0），对租户操作者**只读**
+    /// （写侧 403）；前端据此禁用编辑/删除按钮并展示"平台下发"标记。
+    pub platform_managed: bool,
     pub remark: Option<String>,
     pub create_time: Option<String>,
     pub update_time: Option<String>,
@@ -169,6 +185,7 @@ impl ProviderVo {
             auto_create_user: m.auto_create_user.clone(),
             enabled: m.enabled.clone(),
             display_order: m.display_order,
+            platform_managed: m.tenant_id == 0,
             remark: m.remark.clone(),
             create_time: m.create_time.map(|t| t.to_string()),
             update_time: m.update_time.map(|t| t.to_string()),
@@ -458,7 +475,7 @@ impl SysOauthService {
             .ok_or_else(|| {
                 ServiceError::not_found(&crate::tr!("error.oauth.provider_not_found"))
             })?;
-        ensure_provider_access(operator_tid, model.tenant_id)?;
+        ensure_provider_readable(operator_tid, model.tenant_id)?;
         Ok(ProviderVo::from_model(&model))
     }
 
@@ -528,7 +545,7 @@ impl SysOauthService {
             .ok_or_else(|| {
                 ServiceError::not_found(&crate::tr!("error.oauth.provider_not_found"))
             })?;
-        ensure_provider_access(operator_tid, existing.tenant_id)?;
+        ensure_provider_writable(operator_tid, existing.tenant_id)?;
 
         // 唯一编码校验（排除自身）
         if existing.provider_code != dto.provider_code
@@ -597,7 +614,7 @@ impl SysOauthService {
             )));
         }
         for p in &existing {
-            ensure_provider_access(operator_tid, p.tenant_id)?;
+            ensure_provider_writable(operator_tid, p.tenant_id)?;
         }
         // 绑定记录的 provider 列存 provider_code（回调链路写入口径）
         let provider_codes: Vec<String> =
@@ -641,7 +658,7 @@ impl SysOauthService {
             .ok_or_else(|| {
                 ServiceError::not_found(&crate::tr!("error.oauth.provider_not_found"))
             })?;
-        ensure_provider_access(operator_tid, existing.tenant_id)?;
+        ensure_provider_writable(operator_tid, existing.tenant_id)?;
         let mut am: SysOauthProviderActiveModel = existing.into();
         am.enabled = Set(enabled);
         am.update_time = Set(Some(crate::common::datetime::now_naive()));
