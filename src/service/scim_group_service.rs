@@ -37,7 +37,7 @@ use crate::entity::sys_user_dept::{
 use crate::entity::sys_user_role::{
     ActiveModel as UserRoleAM, Column as UserRoleCol, Entity as SysUserRole,
 };
-use crate::service::scim_service::ScimError;
+use crate::service::scim_service::{ScimError, scim_db_error};
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
@@ -155,7 +155,7 @@ impl ScimGroupService {
             .filter(MemberCol::GroupId.eq(m.group_id))
             .all(self.db())
             .await
-            .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?;
+            .map_err(scim_db_error)?;
         // b71 N+1 治理：原实现循环逐个 find_by_id 取昵称，且 DB 错误被 `.ok()` 静默吞掉
         // （成员昵称静默缺失、故障不可观测）。改为一次 is_in 批查 + 错误显式上抛；
         // 用户行缺失（已删除）时 display=None，与 RFC 7644 的可选 display 语义一致。
@@ -173,7 +173,7 @@ impl ScimGroupService {
                 .into_tuple::<(i64, String)>()
                 .all(self.db())
                 .await
-                .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?
+                .map_err(scim_db_error)?
                 .into_iter()
                 .collect()
         };
@@ -215,7 +215,7 @@ impl ScimGroupService {
             .filter(GroupCol::GroupId.is_in(gids.to_vec()))
             .all(self.db())
             .await
-            .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?;
+            .map_err(scim_db_error)?;
         let by_gid: std::collections::HashMap<i64, GroupModel> =
             groups.into_iter().map(|g| (g.group_id, g)).collect();
 
@@ -224,7 +224,7 @@ impl ScimGroupService {
             .filter(MemberCol::GroupId.is_in(gids.to_vec()))
             .all(self.db())
             .await
-            .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?;
+            .map_err(scim_db_error)?;
         let user_ids: Vec<i64> = member_rows.iter().map(|mr| mr.user_id).collect();
         let users: Vec<(i64, String)> = if user_ids.is_empty() {
             Vec::new()
@@ -238,7 +238,7 @@ impl ScimGroupService {
                 .into_tuple::<(i64, String)>()
                 .all(self.db())
                 .await
-                .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?
+                .map_err(scim_db_error)?
         };
         let nick_by_uid: std::collections::HashMap<i64, String> = users.into_iter().collect();
         let mut members_by_gid: std::collections::HashMap<i64, Vec<ScimGroupMemberRef>> =
@@ -342,7 +342,7 @@ impl ScimGroupService {
                     values.clone(),
                 ))
                 .await
-                .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?,
+                .map_err(scim_db_error)?,
             "c",
         )
         .map_err(|e| ScimError::new(500, e))? as u64;
@@ -354,7 +354,7 @@ impl ScimGroupService {
             .db()
             .query_all_raw(Statement::from_sql_and_values(backend, list_sql, values))
             .await
-            .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?;
+            .map_err(scim_db_error)?;
         // 批量装配（消除 N+1）：1 次 IN 查组 → 1 次 IN 查成员 → 1 次 IN 查用户
         // 任一行的主键读不出来 ⇒ 整页 500：`unwrap_or(0)` + `filter(!= 0)` 会把"解码失败"
         // 变成"这个组不存在"，IdP 据此漏建且零留痕（见 common::raw_cell 的立案）。
@@ -434,7 +434,7 @@ impl ScimGroupService {
                 .into_tuple::<(i64, i64)>()
                 .all(self.db())
                 .await
-                .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?
+                .map_err(scim_db_error)?
                 .into_iter()
                 .collect();
             for uid in &ids {
@@ -491,7 +491,7 @@ impl ScimGroupService {
                 .filter(GroupCol::TenantId.eq(self.tenant_id))
                 .one(self.db())
                 .await
-                .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?
+                .map_err(scim_db_error)?
                 .is_some()
             {
                 return Err(ScimError::new(409, "externalId 已存在"));
@@ -1162,7 +1162,7 @@ pub struct ScimGroupAdminRow {
 // ==================== 事务内联动引擎（free fn，便于测试与复用） ====================
 
 fn db_err_500(e: sea_orm::DbErr) -> ScimError {
-    ScimError::new(500, format!("数据库错误: {e}"))
+    scim_db_error(e)
 }
 
 /// 把"按 group_id 分组计数"的查询收敛成 `group_id → 行数` 映射。

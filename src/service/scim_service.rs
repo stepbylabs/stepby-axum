@@ -130,9 +130,32 @@ impl std::fmt::Display for ScimError {
 
 impl std::error::Error for ScimError {}
 
+/// SCIM 数据库错误的**唯一**对外文案构造点（b259）。
+///
+/// SCIM 是面向外部 IdP（Okta / Entra ID / Google Workspace）的跨组织协议，`ScimError.detail`
+/// 会被 [`crate::handler::scim_handler::scim_error_response`] 原样序列化给外部。旧实现在 22 处
+/// 直接把 `DbErr` 拼进 `ScimError::new(500, ...)` 的老写法，会把 Display 文本（含 SQL 语句、
+/// 表名、列名、约束名、连接串片段）泄露给外部集成方——与 [`crate::common::error`] 的脱敏口径相反。
+///
+/// 本函数统一：唯一约束冲突（可由 `sql_err()` 按错误码判定）→ 409 + 通用文案；其余 → 500 +
+/// 通用文案；**原始错误只进日志**，不外抛。所有 SCIM 服务层的 DB 错误必须走这里。
+pub(crate) fn scim_db_error(e: sea_orm::DbErr) -> ScimError {
+    let unique = matches!(
+        e.sql_err(),
+        Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
+    );
+    if unique {
+        tracing::warn!("SCIM 唯一约束冲突: {}", e);
+        ScimError::new(409, crate::tr!("error.common.duplicate"))
+    } else {
+        tracing::error!("SCIM 数据库错误: {}", e);
+        ScimError::new(500, crate::tr!("error.common.db_failed"))
+    }
+}
+
 impl From<sea_orm::DbErr> for ScimError {
     fn from(e: sea_orm::DbErr) -> Self {
-        ScimError::new(500, format!("数据库错误: {e}"))
+        scim_db_error(e)
     }
 }
 
@@ -295,7 +318,7 @@ impl ScimService {
                     values.clone(),
                 ))
                 .await
-                .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?,
+                .map_err(scim_db_error)?,
             "c",
         )
         .map_err(|e| ScimError::new(500, e))? as u64;
@@ -307,7 +330,7 @@ impl ScimService {
             .db()
             .query_all_raw(Statement::from_sql_and_values(backend, list_sql, values))
             .await
-            .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?;
+            .map_err(scim_db_error)?;
         // B-3：原实现逐条 `find_by_id(uid).one(db)` 回查完整行 = N+1（每页 count 条 → count 次往返）。
         // 改为一次 `is_in(user_ids)` 批量查回，再按原始顺序重排（SQL 已 ORDER BY user_id，
         // 这里保持同一顺序以免资源顺序漂移——SCIM 客户端可能依赖稳定分页序号）。
@@ -343,7 +366,7 @@ impl ScimService {
                 )>()
                 .all(self.db())
                 .await
-                .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?;
+                .map_err(scim_db_error)?;
             for (user_id, external_id, user_name, display_name, email, status) in models {
                 by_id.insert(
                     user_id,
@@ -378,7 +401,7 @@ impl ScimService {
         let m = sys_user::Entity::find_by_id(id)
             .one(self.db())
             .await
-            .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?
+            .map_err(scim_db_error)?
             .filter(|u| {
                 u.del_flag.as_deref() != Some("2")
                     && crate::common::tenant::tenant_allowed(self.tenant_id, u.tenant_id)
@@ -413,7 +436,7 @@ impl ScimService {
             .filter(sys_user::Column::UserName.eq(&user_name))
             .one(self.db())
             .await
-            .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?
+            .map_err(scim_db_error)?
             .is_some()
         {
             return Err(ScimError::new(409, "userName 已存在"));
@@ -501,7 +524,7 @@ impl ScimService {
                             sea_orm::DbErr::RecordNotInserted => {
                                 ScimError::new(409, "userName 已存在")
                             }
-                            other => ScimError::new(500, format!("数据库错误: {other}")),
+                            other => scim_db_error(other),
                         })
                     })
                 })
@@ -566,7 +589,7 @@ impl ScimService {
             .into_tuple::<(i64,)>()
             .one(db)
             .await
-            .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?;
+            .map_err(scim_db_error)?;
         Ok(owner.map(|(id,)| id))
     }
 
@@ -610,10 +633,7 @@ impl ScimService {
         am.scim_external_id = Set(put_ext.map(str::to_string));
         am.update_time = Set(Some(crate::common::datetime::now_naive()));
         am.update_by = Set(Some("scim".to_string()));
-        let saved = am
-            .update(self.db())
-            .await
-            .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?;
+        let saved = am.update(self.db()).await.map_err(scim_db_error)?;
         // b104：PUT 把 active 置 false ⇒ 停用，必须立即撤权（见 revoke_after_deactivation）
         if saved.status.as_deref() == Some("1") {
             self.revoke_after_deactivation(id).await?;
@@ -702,10 +722,7 @@ impl ScimService {
         }
         am.update_time = Set(Some(crate::common::datetime::now_naive()));
         am.update_by = Set(Some("scim".to_string()));
-        let saved = am
-            .update(self.db())
-            .await
-            .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?;
+        let saved = am.update(self.db()).await.map_err(scim_db_error)?;
         // b104：PATCH 把 active 置 false ⇒ 停用，必须立即撤权。
         // 判据取**结果状态**而非"本次是否发生跃迁"：撤权失败时 status 已落库，
         // 若按跃迁判，IdP 重试同一 PATCH 会跳过撤权 ⇒ 永久不撤。
@@ -723,9 +740,7 @@ impl ScimService {
         am.status = Set(Some("1".to_string()));
         am.update_time = Set(Some(crate::common::datetime::now_naive()));
         am.update_by = Set(Some("scim".to_string()));
-        am.update(self.db())
-            .await
-            .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?;
+        am.update(self.db()).await.map_err(scim_db_error)?;
         // b104：deprovision 必须立即撤权——否则 IdP 那边"已停用"，而平台 JWT / SSO AT
         // 仍可用到各自 TTL 结束（auth 中间件不查 sys_user.status）
         self.revoke_after_deactivation(id).await?;
@@ -736,7 +751,7 @@ impl ScimService {
         sys_user::Entity::find_by_id(id)
             .one(self.db())
             .await
-            .map_err(|e| ScimError::new(500, format!("数据库错误: {e}")))?
+            .map_err(scim_db_error)?
             .filter(|u| {
                 u.del_flag.as_deref() != Some("2")
                     && crate::common::tenant::tenant_allowed(self.tenant_id, u.tenant_id)
@@ -747,6 +762,7 @@ impl ScimService {
 
 #[cfg(test)]
 mod tests {
+    use super::scim_db_error;
     use sea_orm::ConnectionTrait;
 
     /// b186：SCIM Users 的 startIndex 必须与 Groups 同口径钳到 i64::MAX。
@@ -844,6 +860,43 @@ mod tests {
 
     /// 正向可证伪：源码里 create_user 与 ensure 两处都必须走 `external_id_owner`
     /// 单一事实源；任何一处回退成裸 `ScimExternalId.eq` 内联查询即变红。
+    // b259：SCIM 错误体对外部 IdP 不得泄露 DbErr 原文（SQL/表名/约束/连接串）。
+    #[test]
+    fn scim_db_error_never_publishes_raw_backend_text() {
+        let raw = "SELECT * FROM sys_user WHERE tenant_id='x' at `db.internal:3306`";
+        let e = sea_orm::DbErr::Custom(raw.to_string());
+        let out = scim_db_error(e);
+        assert_eq!(out.status, "500", "非唯一约束的 DB 错误必须是 500");
+        assert!(
+            !out.detail.contains(raw)
+                && !out.detail.contains("sys_user")
+                && !out.detail.contains("db.internal"),
+            "detail 泄露了后端原文: {}",
+            out.detail
+        );
+        assert!(
+            out.detail == crate::tr!("error.common.db_failed"),
+            "detail 必须是通用脱敏文案，实际: {}",
+            out.detail
+        );
+    }
+
+    // 形状锁：SCIM 两个服务源文件里不得再有把 DbErr 原文拼进 ScimError 的老写法。
+    // needle 由 concat! 拼出（不在源码里出现完整字面量，避免自指恒红）。退化一处即红。
+    #[test]
+    fn scim_sources_have_no_raw_db_error_format() {
+        for src in [
+            include_str!("scim_service.rs"),
+            include_str!("scim_group_service.rs"),
+        ] {
+            let needle = concat!("format!", "(\"数据库错误: ", "{e}", "\")");
+            assert!(
+                !src.contains(needle),
+                "SCIM 源文件仍有数据库错误原文外抛，必须统一走 scim_db_error"
+            );
+        }
+    }
+
     #[test]
     fn external_id_checks_route_through_scoped_helper() {
         let src = include_str!("scim_service.rs");
