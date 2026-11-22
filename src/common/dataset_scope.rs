@@ -128,6 +128,12 @@ enum TokKind {
     Dot,
     Eq,
     Colon,
+    /// 非空白、非上述类别的单字符（运算符/标点）。b248 P0：`!`/`<`/`>`/`+`/`-` 等
+    /// 旧实现一律 `_ => i += 1` 吞掉，导致 `tenant_id != :__scope_tid` 被洗成与
+    /// `tenant_id = :__scope_tid` 同形的 token 序列、`analyze` 收为合法 scope 而放行
+    /// ——执行期 `!=` 会返回**除本租户外的所有租户行**（跨租越权）。显式产 token 后，
+    /// term 收集要求 `tenant_id` 后紧跟 `Eq`，遇 `Op` 即不匹配 ⇒ covered=false 拒绝。
+    Op,
 }
 
 #[derive(Debug, Clone)]
@@ -252,6 +258,17 @@ fn tokenize(text: &str) -> Vec<Token> {
                     end: i,
                     upper: text[start..i].to_ascii_uppercase(),
                 });
+            }
+            // b248 P0：空白跳过；其余单字符（! < > + - * / % | & 等）显式产 Op。
+            // 不产 Op 会让 `!=` 与 `=` 同形——见 TokKind::Op 的立案注释。
+            _ if depth == 0 && !c.is_ascii_whitespace() => {
+                out.push(Token {
+                    kind: TokKind::Op,
+                    start: i,
+                    end: i + 1,
+                    upper: String::new(),
+                });
+                i += 1;
             }
             _ => i += 1,
         }
@@ -716,6 +733,36 @@ mod tests {
             p.iter().any(|m| m.contains("只能出现在")),
             "错位使用保留参数必须点名: {p:?}"
         );
+    }
+
+    #[test]
+    fn b248_comparison_operators_never_pass_as_scope() {
+        // b248 P0：`!=` 旧实现被 tokenizer 吞掉 `!` 后与 `=` 同形 ⇒ analyze 收为合法
+        // scope、violations 为空 ⇒ 模板保存通过，执行期 `tenant_id != :__scope_tid`
+        // 返回除本租户外的所有行（跨租越权）。所有非等值比较运算符都必须被拒绝。
+        for (label, sql) in [
+            ("ne", "SELECT user_id FROM sys_user WHERE tenant_id != :__scope_tid"),
+            ("lt", "SELECT user_id FROM sys_user WHERE tenant_id < :__scope_tid"),
+            ("gt", "SELECT user_id FROM sys_user WHERE tenant_id > :__scope_tid"),
+            ("le", "SELECT user_id FROM sys_user WHERE tenant_id <= :__scope_tid"),
+            ("ge", "SELECT user_id FROM sys_user WHERE tenant_id >= :__scope_tid"),
+        ] {
+            let p = check(sql, &[("sys_user", RelationFacts::table(true))]);
+            assert!(
+                !p.is_empty(),
+                "{label} 比较运算符不得当作合法 scope 放行（跨租越权）: {p:?}"
+            );
+            assert!(
+                p.iter().any(|m| m.contains("sys_user") || m.contains("只能出现在")),
+                "{label} 必须点名缺过滤或参数错位: {p:?}"
+            );
+        }
+        // 对照正控：等值 `=` 仍必须合规（防止把合法形态一并误伤）
+        let p = check(
+            "SELECT user_id FROM sys_user WHERE tenant_id = :__scope_tid",
+            &[("sys_user", RelationFacts::table(true))],
+        );
+        assert!(p.is_empty(), "等值 scope 必须仍合规: {p:?}");
     }
 
     #[test]

@@ -374,4 +374,38 @@ async fn test_b223_tenant_dataset_row_scope() {
         format!("{err:?}").contains("不存在"),
         "错误文案应点名表不存在: {err:?}"
     );
+
+    // ---- 11d) b248 P0：!= 不得被 tokenizer 洗成 = 而通过作用域校验 ----
+    // tenant_id != :__scope_tid 若当成合法 scope，执行期会返回**除本租外的所有行**
+    // （跨租越权）。保存侧与执行侧都必须 fail-closed 400。
+    let ne_id = insert_tenant_dataset(
+        &ctx,
+        "it_b248_ne_scope",
+        "SELECT dataset_code, tenant_id FROM report_dataset WHERE tenant_id != :__scope_tid",
+    )
+    .await;
+    let err = preview(ne_id, serde_json::json!({}), 0)
+        .await
+        .expect_err("!= 作用域不得通过执行侧校验（跨租越权）");
+    assert_eq!(err.code, 400, "!= 必须是 400 fail-closed: {err:?}");
+
+    let err = svc
+        .edit_dataset(
+            DatasetUpsertDto {
+                dataset_id: Some(ne_id),
+                dataset_code: "it_b248_ne_scope".to_string(),
+                dataset_name: "b248-ne".to_string(),
+                sql_template:
+                    "SELECT dataset_code, tenant_id FROM report_dataset WHERE tenant_id != :__scope_tid"
+                        .to_string(),
+                params_schema: None,
+                status: None,
+                remark: None,
+            },
+            "tester",
+            0,
+        )
+        .await
+        .expect_err("!= 作用域不得通过保存侧校验");
+    assert_eq!(err.code, 400, "!= 保存侧必须是 400 fail-closed: {err:?}");
 }
