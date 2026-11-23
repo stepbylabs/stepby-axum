@@ -122,7 +122,9 @@ impl SysMsgChannelRepository {
         let total = query.clone().count(self.base.db()).await?;
         // 动态排序（白名单已解析）或默认 channel_id ASC
         let rows = match sort {
-            Some(s) => query.order_by(s.column, s.dir),
+            Some(s) => query
+                .order_by(s.column, s.dir)
+                .order_by_asc(Column::ChannelId),
             None => query.order_by_asc(Column::ChannelId),
         }
         .offset(offset)

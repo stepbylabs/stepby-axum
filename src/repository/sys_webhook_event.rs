@@ -47,7 +47,7 @@ impl SysWebhookEventRepository {
         }
         let total = query.clone().count(&self.db).await?;
         let query = match sort {
-            Some(s) => query.order_by(s.column, s.dir),
+            Some(s) => query.order_by(s.column, s.dir).order_by_asc(Column::Id),
             None => query.order_by_asc(Column::Id),
         };
         let rows = query.offset(offset).limit(limit).all(&self.db).await?;

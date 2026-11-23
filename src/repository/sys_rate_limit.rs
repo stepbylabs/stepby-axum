@@ -87,7 +87,7 @@ impl SysRateLimitRepository {
 
         let total = query.clone().count(self.base.db()).await?;
         let rows = match sort {
-            Some(s) => query.order_by(s.column, s.dir),
+            Some(s) => query.order_by(s.column, s.dir).order_by_desc(Column::Id),
             None => query.order_by_desc(Column::Id),
         }
         .offset(offset)
@@ -109,7 +109,7 @@ impl SysRateLimitRepository {
     ) -> Result<Vec<Model>, DbErr> {
         let query = Self::build_filter_query(route_pattern, enabled);
         match sort {
-            Some(s) => query.order_by(s.column, s.dir),
+            Some(s) => query.order_by(s.column, s.dir).order_by_desc(Column::Id),
             None => query.order_by_desc(Column::Id),
         }
         .limit(crate::common::page::EXPORT_MAX_ROWS)

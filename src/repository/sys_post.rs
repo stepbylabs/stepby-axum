@@ -156,7 +156,7 @@ impl SysPostRepository {
         }
         // P1：稳定排序，防翻页重复/漏行；动态排序（白名单已解析）优先，默认 post_id ASC
         query = match sort {
-            Some(s) => query.order_by(s.column, s.dir),
+            Some(s) => query.order_by(s.column, s.dir).order_by_asc(Column::PostId),
             None => query.order_by_asc(Column::PostId),
         };
 

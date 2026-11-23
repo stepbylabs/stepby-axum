@@ -99,8 +99,12 @@ impl OpRecordingRepository {
         }
         let total = query.clone().count(self.base.db()).await?;
         let rows = match sort {
-            Some(s) => query.order_by(s.column, s.dir),
-            None => query.order_by_desc(Column::CreateTime),
+            Some(s) => query
+                .order_by(s.column, s.dir)
+                .order_by_desc(Column::RecordingId),
+            None => query
+                .order_by_desc(Column::CreateTime)
+                .order_by_desc(Column::RecordingId),
         }
         .offset(offset)
         .limit(limit)

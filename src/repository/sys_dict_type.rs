@@ -174,7 +174,7 @@ impl SysDictTypeRepository {
         }
         // 稳定排序，防翻页重复/漏行；动态排序（白名单已解析）或默认 dict_id ASC
         match sort {
-            Some(s) => query = query.order_by(s.column, s.dir),
+            Some(s) => query = query.order_by(s.column, s.dir).order_by_asc(Column::DictId),
             None => query = query.order_by_asc(Column::DictId),
         }
 

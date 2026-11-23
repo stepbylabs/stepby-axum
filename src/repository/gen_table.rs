@@ -105,7 +105,9 @@ impl GenTableRepository {
 
         let total = query.clone().count(self.base.db()).await?;
         let rows = match sort {
-            Some(s) => query.order_by(s.column, s.dir),
+            Some(s) => query
+                .order_by(s.column, s.dir)
+                .order_by_desc(GenTableColumn::TableId),
             None => query.order_by_desc(GenTableColumn::TableId),
         }
         .offset(offset)

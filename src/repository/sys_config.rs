@@ -264,7 +264,9 @@ impl SysConfigRepository {
         let query =
             Self::build_filter_query(config_name, config_key, config_type, begin_time, end_time);
         let query = match sort {
-            Some(s) => query.order_by(s.column, s.dir),
+            Some(s) => query
+                .order_by(s.column, s.dir)
+                .order_by_asc(Column::ConfigId),
             None => query.order_by_asc(Column::ConfigId),
         };
 
@@ -294,7 +296,9 @@ impl SysConfigRepository {
         let query =
             Self::build_filter_query(config_name, config_key, config_type, begin_time, end_time);
         let query = match sort {
-            Some(s) => query.order_by(s.column, s.dir),
+            Some(s) => query
+                .order_by(s.column, s.dir)
+                .order_by_asc(Column::ConfigId),
             None => query.order_by_asc(Column::ConfigId),
         };
         query.limit(EXPORT_MAX_ROWS).all(self.base.db()).await

@@ -82,7 +82,7 @@ impl SysMsgSendLogRepository {
         let total = query.clone().count(self.base.db()).await?;
         // 动态排序（白名单已解析）或默认 log_id DESC
         let rows = match sort {
-            Some(s) => query.order_by(s.column, s.dir),
+            Some(s) => query.order_by(s.column, s.dir).order_by_desc(Column::LogId),
             None => query.order_by_desc(Column::LogId),
         }
         .offset(offset)

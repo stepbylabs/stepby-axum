@@ -419,7 +419,7 @@ impl SysUserRepository {
         } else {
             // OFFSET 分页路径：动态排序（白名单已解析）或默认 user_id ASC（稳定排序，防翻页重复/漏行）
             match sort {
-                Some(s) => query.order_by(s.column, s.dir),
+                Some(s) => query.order_by(s.column, s.dir).order_by_asc(Column::UserId),
                 None => query.order_by_asc(Column::UserId),
             }
             .offset(offset)

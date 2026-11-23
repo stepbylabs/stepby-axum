@@ -223,6 +223,84 @@ where
 mod tests {
     use super::*;
 
+    /// b286：动态排序（用户传 order_by_column 走 Some(s) 分支）必须带主键 tie-breaker。
+    /// 只按非唯一列排序 + offset/limit 分页时，同值行在相邻页重复/漏显（全序不唯一）。
+    /// b283 修了 sys_dict_data/sys_flow_task/sys_role/sys_user 四处，但仓库里另有 23 处
+    /// 同构分支长期漏网——本锁按**生产源码形状**扫全部 repository，新增分支忘记带
+    /// 主键兜底立刻红，结构上不允许再漏。
+    #[test]
+    fn dynamic_sort_arms_always_have_primary_key_tiebreaker() {
+        /// 判据：`.order_by(s.column, s.dir)` 这一动态排序调用之后，同一 arm 必须再有
+        /// 一个 `.order_by_asc/.order_by_desc(主键)`（本行链式或紧随其后的一行）。
+        /// 不依赖 `Some(s) =>` 与它在同一行——rustfmt 会把两行拆开。
+        /// 抽成函数是为了真扫描与合成对照走同一条判据（本仓反复自曝"锁与夹具不同源"）。
+        fn arm_has_tiebreaker(lines: &[&str], i: usize) -> bool {
+            let line = lines[i];
+            let tail = &line[line.find("order_by(s.column").unwrap_or(line.len())..];
+            if tail.matches("order_by").count() >= 2 {
+                return true;
+            }
+            let next = lines.get(i + 1).copied().unwrap_or("").trim();
+            next.starts_with(".order_by_") && !next.contains("s.column")
+        }
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = root.join("src/repository");
+        let files = crate::common::prod_scan::walk_rs(&dir);
+        assert!(
+            files.len() >= 20,
+            "repository 采集面塌了（{} 个文件），不是'没有违规'",
+            files.len()
+        );
+        let mut checked = 0usize;
+        let mut missing = Vec::new();
+        for file in files {
+            let raw = std::fs::read_to_string(&file)
+                .unwrap_or_else(|e| panic!("读取 {} 失败：{e}", file.display()));
+            // 剥注释与测试代码，避免文档里提到的形状把锁打红
+            let clean = crate::common::prod_scan::normalize(
+                &raw,
+                &crate::common::prod_scan::Scan {
+                    comments: crate::common::prod_scan::Comments::DropBlocks,
+                    ..Default::default()
+                },
+            )
+            .join("\n");
+            let lines: Vec<&str> = clean.split('\n').collect();
+            for (i, line) in lines.iter().enumerate() {
+                if line.contains(".order_by(s.column, s.dir)") {
+                    checked += 1;
+                    if !arm_has_tiebreaker(&lines, i) {
+                        missing.push(format!("{}:{}", file.display(), i + 1));
+                    }
+                }
+            }
+        }
+        assert!(
+            checked >= 20,
+            "动态排序采集面只有 {checked} 处（预期 ≥20），扫描器可能失效"
+        );
+        assert!(
+            missing.is_empty(),
+            "动态排序缺主键 tie-breaker（翻页会重复/漏行）：{missing:?}"
+        );
+
+        // 合成双向：缺 tie-breaker 的坏形状必须判红，带主键的合规形状不得误报
+        let good: Vec<&str> = vec![
+            "Some(s) => query",
+            "    .order_by(s.column, s.dir)",
+            "    .order_by_desc(Column::Id),",
+            "None => query.order_by_desc(Column::Id),",
+        ];
+        let bad: Vec<&str> = vec![
+            "Some(s) => query",
+            "    .order_by(s.column, s.dir),",
+            "None => query.order_by_desc(Column::Id),",
+        ];
+        assert!(arm_has_tiebreaker(&good, 1), "合规形状不得误报");
+        assert!(!arm_has_tiebreaker(&bad, 1), "缺主键的坏形状必须判红");
+    }
+
     #[test]
     fn page_cursor_defaults_are_sane() {
         let c = PageCursor::default();
