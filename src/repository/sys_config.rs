@@ -46,16 +46,39 @@ impl SysConfigRepository {
         tenant_id: i64,
         config_key: &str,
     ) -> Result<Option<Model>, DbErr> {
+        self.find_by_tenant_key_conn(self.base.db(), tenant_id, config_key)
+            .await
+    }
+
+    /// 按 (tenant_id, config_key) 查询单行（指定连接版，b284）
+    ///
+    /// IP 库多键配置的保存改成单事务后，"判存在 + 写"必须与写同连接：SQLite 池
+    /// `max_connections = 1`，事务内再取 `self.db` 会自锁。
+    pub async fn find_by_tenant_key_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        tenant_id: i64,
+        config_key: &str,
+    ) -> Result<Option<Model>, DbErr> {
         SysConfig::find()
             .filter(Column::TenantId.eq(tenant_id))
             .filter(Column::ConfigKey.eq(config_key))
-            .one(self.base.db())
+            .one(conn)
             .await
     }
 
     /// 按 config_key 查询平台行（`tenant_id = 0`）——平台默认层的唯一事实来源。
     pub async fn find_platform_by_key(&self, config_key: &str) -> Result<Option<Model>, DbErr> {
         self.find_by_tenant_key(0, config_key).await
+    }
+
+    /// 按 config_key 查询平台行（指定连接版，b284）
+    pub async fn find_platform_by_key_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        config_key: &str,
+    ) -> Result<Option<Model>, DbErr> {
+        self.find_by_tenant_key_conn(conn, 0, config_key).await
     }
 
     /// **生效行查询**（读时合并，§27.8）：租户覆盖行（`tenant_id = tid`）优先，

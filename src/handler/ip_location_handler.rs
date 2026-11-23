@@ -173,6 +173,22 @@ pub async fn save_config(
     let account_id = credential_write(&dto.maxmind_account_id, dto.clear_credentials);
     let license_key = credential_write(&dto.maxmind_license_key, dto.clear_credentials);
 
+    // b284：加密信封必须放得进 `sys_config.config_value`（VARCHAR(255)）。不在这里拦，
+    // PG/MySQL 会在第 3 条 upsert 上抛 22001/1406，而 SQLite 不校验列宽 ⇒ 开发看不见；
+    // 更关键的是返回 400 才能让人知道"要缩短密钥"，而不是面对一句通用 500。
+    if let Some(v) = &account_id {
+        state
+            .ip_location_service
+            .assert_credential_envelope_fits("MaxMind Account ID", v)
+            .map_err(|msg| AppError::bad_request(&msg))?;
+    }
+    if let Some(v) = &license_key {
+        state
+            .ip_location_service
+            .assert_credential_envelope_fits("MaxMind License Key", v)
+            .map_err(|msg| AppError::bad_request(&msg))?;
+    }
+
     // 切到 maxmind 时"凭据到底可用吗"：写新值看新值，不写则看库里的存量。
     // 存量分两种坏法——没存过（要"去填"）与存了但解不开（要"重填或清空"）——理由不同，
     // 文案必须不同：照着"请填写凭据"去重填一个库里本来就有的凭据，是把人支使去重复做一件事。

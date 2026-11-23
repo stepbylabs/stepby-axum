@@ -14,7 +14,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseConnection, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
@@ -193,6 +193,13 @@ impl Default for IpLocationConfig {
 }
 
 /// sys_config 表中的 key 常量
+/// `sys_config.config_value` 的列宽上限（迁移 `m20250711_000001_init.rs:1512`）。
+///
+/// 加密信封（`enc3:k1:` + base64(salt+nonce+ct+tag)）约为明文的 1.7 倍，200 字符的
+/// MaxMind License Key 会到 330+ 字符 ⇒ PG/MySQL 直接 22001/1406。保存前必须按加密后
+/// 长度判定（SQLite 不校验列宽，只有真实库才暴露）。
+pub const MAX_CONFIG_VALUE_LEN: usize = 255;
+
 pub const CONFIG_KEY_UPDATE_SOURCE: &str = "ip_location.update_source";
 pub const CONFIG_KEY_MAXMIND_ACCOUNT_ID: &str = "ip_location.maxmind_account_id";
 pub const CONFIG_KEY_MAXMIND_LICENSE_KEY: &str = "ip_location.maxmind_license_key";
@@ -329,10 +336,20 @@ impl IpLocationService {
             Some(v) => Some(encrypt_config_value(v, master_key)?),
         };
 
-        self.upsert_config_value(CONFIG_KEY_UPDATE_SOURCE, source, "IP 库更新源")
+        // b284：4 个键的 upsert 必须同事务。原实现各自独立提交，中途失败留下
+        // "update_source 已是 maxmind、account_id 已换新、license_key 还是旧值"
+        // 的半保存配置——界面两项都显示已配置，实际凭据不是一对，IP 库更新持续 401，
+        // 且重试保存会再次失败在同一处。事务让四项同生共死。
+        let txn = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| anyhow::anyhow!("开启配置保存事务失败: {e}"))?;
+        self.upsert_config_value_conn(&txn, CONFIG_KEY_UPDATE_SOURCE, source, "IP 库更新源")
             .await?;
         if let Some(stored) = &account_id_stored {
-            self.upsert_config_value(
+            self.upsert_config_value_conn(
+                &txn,
                 CONFIG_KEY_MAXMIND_ACCOUNT_ID,
                 stored,
                 "MaxMind Account ID（加密）",
@@ -340,21 +357,40 @@ impl IpLocationService {
             .await?;
         }
         if let Some(stored) = &license_key_stored {
-            self.upsert_config_value(
+            self.upsert_config_value_conn(
+                &txn,
                 CONFIG_KEY_MAXMIND_LICENSE_KEY,
                 stored,
                 "MaxMind License Key（加密）",
             )
             .await?;
         }
-        self.upsert_config_value(
+        self.upsert_config_value_conn(
+            &txn,
             CONFIG_KEY_AUTO_UPDATE_ENABLED,
             if auto_update { "true" } else { "false" },
             "是否启用自动更新",
         )
         .await?;
+        txn.commit()
+            .await
+            .map_err(|e| anyhow::anyhow!("提交配置保存事务失败: {e}"))?;
 
         Ok(())
+    }
+
+    /// 凭据加密信封是否放得进 `sys_config.config_value`（VARCHAR(255)）（b284）
+    ///
+    /// 必须在写库前判定：SQLite 不校验列宽，PG/MySQL 会在**第 3 条** upsert 上抛
+    /// 22001/1406；即使有事务，用户看到的也只是通用 500，说不清"密钥太长"。
+    /// 加密失败（如未配密钥）不在此拦截——交给 `save_config` 的 fail-closed 闸给出
+    /// 更准确的原因。
+    pub fn assert_credential_envelope_fits(
+        &self,
+        label: &str,
+        plaintext: &str,
+    ) -> Result<(), String> {
+        ensure_envelope_fits(label, plaintext, &self.config.config_enc_key)
     }
 
     /// 查询当前 IP 库状态
@@ -671,11 +707,18 @@ impl IpLocationService {
             .unwrap_or_default())
     }
 
-    async fn upsert_config_value(&self, key: &str, value: &str, name: &str) -> anyhow::Result<()> {
+    /// 写入单个配置项（b284）：判存在与写入同连接，供多键单事务复用
+    async fn upsert_config_value_conn<C: sea_orm::ConnectionTrait>(
+        &self,
+        conn: &C,
+        key: &str,
+        value: &str,
+        name: &str,
+    ) -> anyhow::Result<()> {
         use sea_orm::{ActiveModelTrait, Set};
         let repo = crate::repository::sys_config::SysConfigRepository::new(self.db.clone());
         let existing = repo
-            .find_platform_by_key(key)
+            .find_platform_by_key_conn(conn, key)
             .await
             .map_err(|e| anyhow::anyhow!("查询 sys_config 失败: {}", e))?;
 
@@ -684,7 +727,7 @@ impl IpLocationService {
             active.config_value = Set(Some(value.to_string()));
             active.update_time = Set(Some(crate::common::datetime::now_naive()));
             active
-                .update(&self.db)
+                .update(conn)
                 .await
                 .map_err(|e| anyhow::anyhow!("更新 sys_config 失败: {}", e))?;
         } else {
@@ -701,7 +744,7 @@ impl IpLocationService {
                 ..Default::default()
             };
             active
-                .insert(&self.db)
+                .insert(conn)
                 .await
                 .map_err(|e| anyhow::anyhow!("插入 sys_config 失败: {}", e))?;
         }
@@ -711,6 +754,32 @@ impl IpLocationService {
 }
 
 // ==================== 辅助函数 ====================
+
+/// 凭据加密信封是否放得进 `sys_config.config_value`（VARCHAR(255)）（b284）
+///
+/// 判据必须问"**加密后**多长"：明文 200 字符经 `enc3:k1:` + base64(salt+nonce+ct+tag)
+/// 变成 330+ 字符，而列宽是 255。SQLite 不校验列宽（开发环境看不见），PG/MySQL 在
+/// 第 3 条 upsert 上抛 22001/1406——即使有事务，用户也只能看到通用 500。
+///
+/// 加密失败（如 CONFIG_ENC_KEY 未配置）**不在此拦截**：那是 `save_config` 的
+/// fail-closed 闸该给出的更准确原因，这里越权只会把两个错误混成一个。
+pub fn ensure_envelope_fits(label: &str, plaintext: &str, master_key: &str) -> Result<(), String> {
+    // 未配密钥：不抢跑（`save_config` 的 fail-closed 闸会给出"未配置"这个准确原因；
+    // 空密钥在这里也能算出信封，若不短路就会把它误报成"密钥太长"）
+    if master_key.is_empty() {
+        return Ok(());
+    }
+    let Ok(envelope) = encrypt_config_value(plaintext, master_key) else {
+        return Ok(());
+    };
+    let len = envelope.chars().count();
+    if len > MAX_CONFIG_VALUE_LEN {
+        return Err(format!(
+            "{label} 加密后长度 {len} 超过配置表列宽上限 {MAX_CONFIG_VALUE_LEN}，请缩短该凭据后重试"
+        ));
+    }
+    Ok(())
+}
 
 /// 计算字节数组的 SHA256 哈希（hex 编码）
 fn calculate_sha256(bytes: &[u8]) -> String {
@@ -773,6 +842,68 @@ fn hex_encode_digest(digest: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// b284 形状锁：4 个配置键必须同一事务（`update_source` / account / license / 开关）
+    ///
+    /// 行为级注入"第 3 条 upsert 失败"要造 PG 列宽溢出，测试库（SQLite）不校验列宽；
+    /// 这里锁结构：一个 begin、四条 `_conn` 写入、一个 commit，且不得残留非事务版。
+    #[test]
+    fn save_config_writes_all_keys_in_one_transaction() {
+        let src = include_str!("ip_location_service.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = prod
+            .find("pub async fn save_config(")
+            .expect("save_config 必须存在");
+        let rest = &prod[start..];
+        let end = rest
+            .find("pub async fn get_status(")
+            .expect("save_config 结束锚点必须存在");
+        let body = &rest[..end];
+        assert!(
+            body.contains(
+                "
+            .begin()"
+            ),
+            "必须显式开事务"
+        );
+        assert_eq!(
+            body.matches("upsert_config_value_conn(").count(),
+            4,
+            "四个键（源/账号/密钥/开关）必须各走一次事务连接：{body}"
+        );
+        assert!(
+            body.contains("txn.commit()"),
+            "必须提交事务（否则四项全部丢失）"
+        );
+        assert!(
+            !body.contains("self.upsert_config_value("),
+            "非事务版调用不得残留（两套实现）"
+        );
+    }
+
+    /// b284：凭据长度按**加密后**判定，且未配密钥时不抢跑（交给 save_config 的闸）
+    #[test]
+    fn credential_envelope_length_is_checked_against_column_width() {
+        let key = "0123456789abcdef0123456789abcdef"; // 32 字符，满足 encrypt 的最小要求
+        // 短凭据：信封远小于 255
+        assert!(
+            ensure_envelope_fits("MaxMind Account ID", "123456", key).is_ok(),
+            "短凭据必须放行"
+        );
+        // 200 字符（DTO 上限）：信封 > 255 ⇒ 必须拦下并点名列宽
+        let err = ensure_envelope_fits("MaxMind License Key", &"k".repeat(200), key)
+            .expect_err("200 字符凭据加密后必然超过 255 列宽");
+        assert!(err.contains("255"), "错误文案必须点名列宽上限：{err}");
+        assert!(
+            err.contains("MaxMind License Key"),
+            "错误文案必须点名字段：{err}"
+        );
+        // 未配密钥：不在此拦截（否则把"没配密钥"报成"密钥太长"）
+        assert!(
+            ensure_envelope_fits("MaxMind License Key", &"k".repeat(200), "").is_ok(),
+            "未配密钥时长度闸不得抢先报错"
+        );
+    }
 
     #[test]
     fn test_calculate_sha256() {
