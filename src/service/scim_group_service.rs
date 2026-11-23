@@ -762,10 +762,14 @@ impl ScimGroupService {
             q = q.filter(GroupCol::MappingType.eq(t));
         }
         let total = q.clone().count(self.db()).await.map_err(db_err_500)?;
+        // b275 AB-1：service 入口自封顶——offset 由封顶后的 limit 派生，
+        // 防止内部编排/未来 handler 复用绕过 handler clamp 时 page_size=u64::MAX
+        // 退化成近全表读。与数据规则服务同口径走 page_args 单一事实源。
+        let (offset, limit) = crate::common::page::page_args(page, page_size);
         let rows = q
             .order_by_asc(GroupCol::GroupId)
-            .offset(crate::common::page::offset_of(page, page_size))
-            .limit(page_size)
+            .offset(offset)
+            .limit(limit)
             .all(self.db())
             .await
             .map_err(db_err_500)?;

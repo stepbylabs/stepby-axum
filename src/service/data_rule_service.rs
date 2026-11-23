@@ -163,10 +163,14 @@ impl DataRuleService {
             sel = sel.filter(sys_data_rule::Column::TenantId.eq(operator_tid));
         }
         let total = sel.clone().count(self.db.as_ref()).await?;
+        // b275 AB-1：service 入口同样要封顶——offset 由封顶后的 limit 派生，杜绝
+        // 绕过 handler clamp 直接调本方法时 size=u64::MAX 触发近全表读（ defense-in-depth）。
+        // 与其余 service 单源对齐：page_args = (offset_of(page, cap), cap)。
+        let (offset, limit) = crate::common::page::page_args(page, size);
         let items = sel
             .order_by_desc(sys_data_rule::Column::RuleId)
-            .offset(crate::common::page::offset_of(page, size))
-            .limit(size)
+            .offset(offset)
+            .limit(limit)
             .all(self.db.as_ref())
             .await?;
         // 批量取绑定（单次 IN 查询，避免逐行 N+1）；按规则聚合角色集

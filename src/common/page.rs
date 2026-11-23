@@ -595,4 +595,43 @@ mod tests {
             assert_eq!(off, offset_of(n, lim), "offset 与 limit 必须成对同源");
         }
     }
+
+    /// b275 AB-1：service 层分页入口必须自封顶——offset 由封顶后的 limit 派生，
+    /// 不能持有 `offset_of(page, raw_size)` + `.limit(raw_size)` 这种"offset 封顶了、
+    /// limit 没封顶"的错位形态（handler clamp 被绕过时退化为近全表读）。
+    ///
+    /// 刀口落在"成对推导函数"而非算术形状：`page_args(` 出现即视为 offset/limit 同源，
+    /// 因为 `page_args_pairs_offset_with_clamped_limit` 已钉死它的语义；这里只负责
+    /// 把两个 service 入口钉到该函数上（含真实源码采集面 + 反例活性夹具）。
+    #[test]
+    fn service_list_entries_derive_limit_from_page_args() {
+        // 用 include_str! 读真实源码而非抽象语法树：与 no_handrolled 守卫同口径，
+        // 文本形状改动（换成手算/裸 limit）立刻可见。
+        let data_rule = include_str!("../service/data_rule_service.rs");
+        let scim_group = include_str!("../service/scim_group_service.rs");
+        for (name, src, fn_mark) in [
+            ("data_rule_service::list", data_rule, "pub async fn list("),
+            ("scim_group_service::admin_list", scim_group, "pub async fn admin_list("),
+        ] {
+            let fn_pos = src.find(fn_mark).unwrap_or_else(|| panic!("{} 找不到入口 {}", name, fn_mark));
+            // 只看该函数体（到下一个 pub async fn 或文件末尾），避免同文件其它方法干扰
+            let tail = &src[fn_pos..];
+            let body_end = tail[fn_mark.len()..]
+                .find("\n    pub ")
+                .map(|p| fn_mark.len() + p)
+                .unwrap_or(tail.len());
+            let body = &tail[..body_end];
+            assert!(
+                body.contains("page_args("),
+                "{} 的分页必须由 page_args 成对推导（offset 封顶 + limit 封顶同源）",
+                name
+            );
+            // 反例活性：出现 `.limit(size)` / `.limit(page_size)` 裸形参即红
+            assert!(
+                !body.contains(".limit(size)") && !body.contains(".limit(page_size)"),
+                "{} 仍有未封顶的裸 limit 形参",
+                name
+            );
+        }
+    }
 }
