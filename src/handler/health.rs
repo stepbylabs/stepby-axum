@@ -81,22 +81,55 @@ pub async fn health(
     Ok(AjaxResult::success(status))
 }
 
-/// 核心探测（DB + 共享态存储），带 5 秒 TTL 缓存。
+/// GET /ready —— 就绪探针（readinessProbe 专用，b278 AI-2）。
 ///
-/// 缓存体**不含**外部探针字段（保持 `None`）：外部探针有自己的 30 秒 TTL，
-/// 两者命中/刷新彼此独立，否则外部档位的缓存到期会被核心 5 秒 TTL 反复"重置"。
-async fn core_status(state: &Arc<AppState>) -> HealthStatus {
-    // 先查缓存：未过期则直接返回
-    {
-        let cache = health_cache().read().await;
-        if let Some((ts, status)) = cache.as_ref()
-            && ts.elapsed() < HEALTH_CACHE_TTL
-        {
-            return status.clone();
-        }
-    }
+/// 与 `/health` 的语义分野：
+/// - `/health` 是 liveness + 诊断，**恒 200**（DB DOWN 也在 body 里报 DEGRADED），
+///   让 K8s/Consul 能看到细节而不误杀实例——DB 抖动时若 liveness 转 503 会重启全部
+///   副本并雪崩。
+/// - `/ready` 只回答"这个实例现在能不能服务请求"：DB 或共享态存储任一 DOWN ⇒ **503**，
+///   K8s readinessProbe 据此把坏实例从 Service Endpoint 摘除；全 UP ⇒ 200。
+///
+/// 刻意**实时探测、不读 `/health` 的 5 秒缓存**：缓存会让摘流延迟最多一个 TTL，且缓存中
+/// 上一轮的陈旧 UP 会让一个已经连不上 DB 的实例继续接流量。开销由探针周期（默认 10s）
+/// 自然限制，不存在 `/health` 那类高频打爆依赖的问题。
+///
+/// 不卷入外部探针（AI/邮件/WebHook）：它们不可达不该让业务正常的实例被摘流——这与
+/// `HealthStatus::external_status` 的既有取舍一致。
+pub async fn ready(State(state): State<Arc<AppState>>) -> impl axum::response::IntoResponse {
+    use axum::Json;
 
-    // 缓存过期或不存在，执行真实健康检查
+    let status = probe_core_status(&state).await;
+    let code = ready_status_code(&status.db, &status.redis);
+    // body 保持最小且无 PII（只含状态字符串），探针只看 HTTP code，运维 debug 可读 body
+    (
+        code,
+        Json(serde_json::json!({
+            "status": status.status,
+            "db": status.db,
+            "sharedStore": status.redis,
+        })),
+    )
+}
+
+/// `/ready` 的 HTTP 判据（纯函数，可真值表证伪）。
+///
+/// DB 或共享态存储任一非 `"UP"` ⇒ 503（K8s 摘流）；两者全 UP ⇒ 200。
+/// 抽成纯函数让"DB DOWN 必 503"无需构造 mock AppState 即可测试。
+fn ready_status_code(db: &str, shared_store: &str) -> axum::http::StatusCode {
+    if db == "UP" && shared_store == "UP" {
+        axum::http::StatusCode::OK
+    } else {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
+/// 探测核心依赖（DB + 共享态存储）的**实时**结果，无缓存。
+///
+/// b278 AI-2：`/health`（liveness/诊断，恒 200）与 `/ready`（readiness，必须反映
+/// 真实可用性）在此分叉——后者不能复用 `/health` 的 5 秒缓存：缓存会让摘流延迟最多
+/// 5 秒，且缓存里上一轮的陈旧 UP 会把一个 DB 已断的实例继续留在 Endpoint 里。
+async fn probe_core_status(state: &Arc<AppState>) -> HealthStatus {
     // 探测数据库连通性（ping 失败不 panic，记录 DOWN）
     let db_status = match state.db.ping().await {
         Ok(_) => "UP".to_string(),
@@ -118,23 +151,39 @@ async fn core_status(state: &Arc<AppState>) -> HealthStatus {
         }
     };
 
-    // 任一依赖 DOWN 则整体 DEGRADED（仍返回 200 便于探针观察细节，
-    // 生产环境如需 503 可根据 status 字段判断）
     let overall = if db_status == "UP" && redis_status == "UP" {
         "UP"
     } else {
         "DEGRADED"
     };
 
-    let status = HealthStatus {
+    HealthStatus {
         status: overall.to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         db: db_status,
         redis: redis_status,
-        // 核心缓存恒不带外部探针字段（外部档位有独立 TTL，见 health_probes）
         external_status: None,
         external: None,
-    };
+    }
+}
+
+/// 核心探测（DB + 共享态存储），带 5 秒 TTL 缓存（`/health` 专用）。
+///
+/// 缓存体**不含**外部探针字段（保持 `None`）：外部探针有自己的 30 秒 TTL，
+/// 两者命中/刷新彼此独立，否则外部档位的缓存到期会被核心 5 秒 TTL 反复"重置"。
+async fn core_status(state: &Arc<AppState>) -> HealthStatus {
+    // 先查缓存：未过期则直接返回
+    {
+        let cache = health_cache().read().await;
+        if let Some((ts, status)) = cache.as_ref()
+            && ts.elapsed() < HEALTH_CACHE_TTL
+        {
+            return status.clone();
+        }
+    }
+
+    // 缓存过期或不存在，执行真实健康检查
+    let status = probe_core_status(state).await;
 
     // 更新缓存（即使写入失败也不影响本次响应）
     {
@@ -515,5 +564,31 @@ fn process_memory() -> (u64, u64) {
         (proc.memory(), proc.virtual_memory())
     } else {
         (0, 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ready_status_code;
+    use axum::http::StatusCode;
+
+    /// b278 AI-2：就绪判据真值表——DB 或共享态任一 DOWN ⇒ 503（K8s 摘流），
+    /// 全 UP ⇒ 200。同时钉住"外部依赖不参与就绪判据"（该函数只接两个核心依赖参数）。
+    #[test]
+    fn ready_probe_returns_503_when_any_core_dependency_is_down() {
+        use StatusCode as S;
+        for (db, store, expected) in [
+            ("UP", "UP", S::OK),
+            ("DOWN", "UP", S::SERVICE_UNAVAILABLE),
+            ("UP", "DOWN", S::SERVICE_UNAVAILABLE),
+            ("DOWN", "DOWN", S::SERVICE_UNAVAILABLE),
+            ("DEGRADED", "UP", S::SERVICE_UNAVAILABLE),
+        ] {
+            assert_eq!(
+                ready_status_code(db, store),
+                expected,
+                "db={db} store={store} 的就绪码应为 {expected}"
+            );
+        }
     }
 }

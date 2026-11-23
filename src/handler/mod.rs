@@ -72,4 +72,4 @@ pub mod upload_config_handler;
 pub mod webauthn_handler;
 pub mod ws_handler;
 
-pub use health::{health, metrics};
+pub use health::{health, metrics, ready};

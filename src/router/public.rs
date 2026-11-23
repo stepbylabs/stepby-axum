@@ -9,10 +9,13 @@ use axum::routing::get;
 use std::sync::Arc;
 
 /// 构建公开路由（免鉴权）
-/// 含：/health、/metrics、/captchaImage、/login、/ws（WebSocket，query 参数鉴权）
+/// 含：/health、/ready、/metrics、/captchaImage、/login、/ws（WebSocket，query 参数鉴权）
 pub fn public_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/health", get(handler::health))
+        // b278 AI-2：就绪探针（DB/共享态 DOWN ⇒ 503，供 K8s readinessProbe 摘流）；
+        // 免鉴权（探针不带 token），实时探测不读 /health 的 5s 缓存
+        .route("/ready", get(handler::ready))
         .route("/metrics", get(handler::metrics))
         // WebSocket 升级握手：通过 query 参数 token 鉴权（WS 无法使用 layer 中间件）
         .route("/ws", get(ws_handler::ws_handler))
