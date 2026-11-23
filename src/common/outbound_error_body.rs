@@ -102,15 +102,32 @@ pub async fn read_error_body(resp: Response, label: &str) -> String {
 }
 
 /// 带上限地读完成体（`MAX_BODY_READ_BYTES` 之后不再取），解码走 lossy。
-async fn read_capped(mut resp: Response) -> Result<String, reqwest::Error> {
-    let mut buf: Vec<u8> = Vec::new();
-    while buf.len() < MAX_BODY_READ_BYTES {
-        let Some(chunk) = resp.chunk().await? else {
-            break;
-        };
-        buf.extend_from_slice(&chunk);
-    }
+async fn read_capped(resp: Response) -> Result<String, reqwest::Error> {
+    let (buf, _total) = read_capped_bytes(resp, MAX_BODY_READ_BYTES).await?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// b276：**出站响应体流式读取的单一事实源**——最多保留 `cap` 字节在内存，
+/// 超出部分继续 drain 只为累计真实长度（不落内存）。
+///
+/// 返回 `(保留的字节, 真实总字节数)`。为什么不让调用方用 `resp.bytes()`/`text()`：
+/// 那两个 API 先把**完整**响应体读进内存再交回，"读完再截断"挡不住大响应体打爆进程
+/// （http_debug 的 1MiB 展示上限、webhook 的 8KiB 存库上限都曾是这个假防）。
+/// 超时由调用方 client 的 timeout 兜底；drain 期间不分配内存。
+pub async fn read_capped_bytes(
+    mut resp: Response,
+    cap: usize,
+) -> Result<(Vec<u8>, u64), reqwest::Error> {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut total: u64 = 0;
+    while let Some(chunk) = resp.chunk().await? {
+        total = total.saturating_add(chunk.len() as u64);
+        if kept.len() < cap {
+            let room = cap - kept.len();
+            kept.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        }
+    }
+    Ok((kept, total))
 }
 
 #[cfg(test)]
@@ -370,5 +387,34 @@ mod tests {
             !banned.iter().any(|n| good.contains(n)),
             "合规形状被误判 ⇒ 每轮必红"
         );
+    }
+
+    /// b276：成功响应体也不能"先整段读入内存再截断"。http_debug（1MiB 展示上限）与
+    /// webhook（8KiB 存库上限）若改回 `.text()/.bytes().await`，展示/存库上限就成了
+    /// 假防——大响应体在截断前已经把进程内存打爆。两个文件必须走流式 cap 读取。
+    #[test]
+    fn success_body_readers_use_streaming_cap() {
+        const STREAM: &str = "read_capped_bytes(";
+        for rel in [
+            "src/service/sys_http_debug_service.rs",
+            "src/service/sys_web_hook_service.rs",
+        ] {
+            let text = crate::common::prod_scan::prod_file(
+                rel,
+                &crate::common::prod_scan::Scan::default(),
+            )
+            .text();
+            assert!(
+                text.contains(STREAM),
+                "{rel} 未接流式 cap 读取——展示/存库上限是「读完再截」的假防"
+            );
+            // 生产视图里不得残留裸读（注释里的说明文字不算代码，prod_file 已剥测试/注释视图）
+            for banned in [".text().await", ".bytes().await"] {
+                assert!(
+                    !text.contains(banned),
+                    "{rel} 仍有裸读 {banned} ⇒ 大响应体会整段进内存"
+                );
+            }
+        }
     }
 }

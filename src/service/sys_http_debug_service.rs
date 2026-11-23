@@ -325,15 +325,21 @@ impl SysHttpDebugService {
             })
             .collect();
 
-        let bytes = response.bytes().await.map_err(|e| {
-            ServiceError::bad_request(&format!(
-                "{} {e}",
-                pick("读取响应体失败：", "Failed to read response body: ")
-            ))
-        })?;
+        // b276：流式带上限读取——response.bytes() 会把整个响应体一次性读进内存，
+        // MAX_BODY_BYTES 此前只在 decode_body 里做"读完再截断"，对大响应体不设防
+        // （模块头承诺的"避免资源耗尽"没有兑现）。改为 chunk 逐段读：前 MAX_BODY_BYTES
+        // 存内存，超出部分只累计真实大小不落内存；超时由 reqwest client 的 30s 上限兜底。
+        let (bytes, size_bytes) =
+            crate::common::outbound_error_body::read_capped_bytes(response, MAX_BODY_BYTES)
+                .await
+                .map_err(|e| {
+                    ServiceError::bad_request(&format!(
+                        "{} {e}",
+                        pick("读取响应体失败：", "Failed to read response body: ")
+                    ))
+                })?;
         outbound.succeeded();
-        let size_bytes = bytes.len() as u64;
-        let body = decode_body(&bytes, MAX_BODY_BYTES);
+        let body = decode_body_with_total(&bytes, MAX_BODY_BYTES, size_bytes);
 
         let time_ms = start.elapsed().as_millis() as u64;
         Ok(HttpDebugVo {
@@ -400,17 +406,17 @@ impl HttpDebugVo {
 }
 
 /// 响应体解码（优先按 UTF-8；失败按字节源丢失文本展示，并截断到上限）
-fn decode_body(bytes: &[u8], cap: usize) -> String {
+/// 把（可能被流式 cap 截断的）响应体字节解码为展示文本。
+/// `total` 是真实响应体大小——流式 cap 读取时 `bytes` 只含前 `cap` 字节，
+/// 截断提示必须报真实值而非 cap。
+fn decode_body_with_total(bytes: &[u8], cap: usize, total: u64) -> String {
     let text = String::from_utf8_lossy(bytes).into_owned();
     let clipped: String = text
         .char_indices()
         .map_while(|(i, c)| (i < cap).then_some(c))
         .collect();
-    if bytes.len() > cap {
-        format!(
-            "{clipped}…\n[响应体超 {cap} 字节已截断，实际 {} 字节]",
-            bytes.len()
-        )
+    if total > cap as u64 {
+        format!("{clipped}…\n[响应体超 {cap} 字节已截断，实际 {total} 字节]")
     } else {
         text
     }
@@ -506,14 +512,14 @@ mod tests {
     #[test]
     fn decode_body_respects_cap() {
         let bytes = vec![b'a'; 100];
-        let out = decode_body(&bytes, 50);
+        let out = decode_body_with_total(&bytes, 50, bytes.len() as u64);
         assert!(out.contains("已截断"), "应标注截断: {out}");
         assert!(out.starts_with("aaaaaaaa"), "应保留前段");
     }
 
     #[test]
     fn decode_body_without_cap() {
-        let out = decode_body(b"hello", 100);
+        let out = decode_body_with_total(b"hello", 100, 5);
         assert_eq!(out, "hello");
     }
 
@@ -522,5 +528,70 @@ mod tests {
         let vo = HttpDebugVo::transport_error("boom".into(), Instant::now());
         assert_eq!(vo.status, 0);
         assert_eq!(vo.error.as_deref(), Some("boom"));
+    }
+
+    /// b276：截断提示必须报**真实总大小**，不是保留下来的 cap 字节数。
+    #[test]
+    fn decode_body_reports_real_total_not_kept_bytes() {
+        let kept = vec![b'a'; MAX_BODY_BYTES];
+        let total = 50u64 * 1024 * 1024; // 52428800
+        let out = decode_body_with_total(&kept, MAX_BODY_BYTES, total);
+        assert!(
+            out.contains(&total.to_string()),
+            "应报真实大小：末尾 60 字符"
+        );
+        assert!(out.contains("已截断"), "应标截断：{out}");
+        // 反证：未超限时保持原文，不误报
+        assert_eq!(decode_body_with_total(b"hello", MAX_BODY_BYTES, 5), "hello");
+    }
+
+    /// b276 活体：真起一个返回超大响应体的本地服务，验内存里只留 cap 字节、
+    /// 但 size_bytes 报真实长度（流式 cap 的核心不变式）。
+    #[test]
+    fn read_body_capped_keeps_only_cap_but_counts_full_length() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            // 造一个明显超过 1MiB 的响应体（2MiB），分块写出以模拟流式响应
+            const TOTAL: usize = 2 * 1024 * 1024;
+            let handle = std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader, Write};
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {TOTAL}\r\n\r\n"
+                );
+                sock.write_all(head.as_bytes()).unwrap();
+                let chunk = vec![b'x'; 64 * 1024];
+                let mut left = TOTAL;
+                while left > 0 {
+                    let n = left.min(chunk.len());
+                    sock.write_all(&chunk[..n]).unwrap();
+                    left -= n;
+                }
+            });
+            let resp = reqwest::Client::new()
+                .get(format!("http://{addr}/big"))
+                .send()
+                .await
+                .unwrap();
+            let (kept, total) = crate::common::outbound_error_body::read_capped_bytes(resp, MAX_BODY_BYTES)
+                .await
+                .unwrap();
+            let _ = handle.join();
+            assert_eq!(total, TOTAL as u64, "真实长度必须准确：{total}");
+            assert_eq!(kept.len(), MAX_BODY_BYTES, "内存里只应保留 cap 字节：{}", kept.len());
+        });
     }
 }

@@ -1390,8 +1390,18 @@ impl SysWebHookService {
         let (stored_status, status_code, response, error_msg) = match resp {
             Ok(r) => {
                 let code = r.status().as_u16() as i32;
-                let txt = match r.text().await {
-                    Ok(t) => truncate_utf8(&t, MAX_STORED_RESPONSE_BYTES),
+                // b276：只读前 MAX_STORED_RESPONSE_BYTES 字节进内存——原来的 r.text()
+                // 先把完整响应体读进内存再 truncate，8KiB 的存库上限是假防。
+                // 复用出站响应体流式读取单一事实源。
+                let txt = match crate::common::outbound_error_body::read_capped_bytes(
+                    r,
+                    MAX_STORED_RESPONSE_BYTES,
+                )
+                .await
+                {
+                    Ok((buf, _total)) => {
+                        truncate_utf8(&String::from_utf8_lossy(&buf), MAX_STORED_RESPONSE_BYTES)
+                    }
                     Err(e) => format!("(读取响应体失败: {e})"),
                 };
                 let ok = (200..300).contains(&code);
