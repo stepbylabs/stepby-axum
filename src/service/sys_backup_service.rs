@@ -1031,28 +1031,57 @@ impl SysBackupService {
             ServiceError::internal(&crate::tr!("error.backup.tenant_export_serialize_failed"))
         })?;
         let file_size = bytes.len() as i64;
-        let file_path_for_write = file_path.clone();
-        tokio::task::spawn_blocking(move || std::fs::write(&file_path_for_write, &bytes))
-            .await
-            .map_err(|_| {
-                ServiceError::internal(&crate::tr!("error.backup.write_task_join_failed"))
-            })?
-            .map_err(|_| ServiceError::internal(&crate::tr!("error.backup.write_failed")))?;
-
         let file_path_str = file_path.to_string_lossy().to_string();
+
+        // b284：**先登记 running 再落盘**（与 create_backup 同范式）。原实现先把
+        // 整租户包体（含 sys_user 全列，口令摘要在内）写到磁盘，再插备份日志：
+        // 登记失败时接口 500，但文件已存在——既没有审计行可查"这次导出发生过"，
+        // 也永远不会被 `cleanup_excess_backups` 轮转（它只删有日志行的文件），
+        // 成为永久孤儿。反过来多一条 running 行是**可收敛**的：
+        // `reconcile_interrupted_backups` 按 running 状态收尾。
         let am = SysBackupLogActiveModel {
             tenant_id: Set(tenant_id),
             file_name: Set(file_name.clone()),
             file_path: Set(file_path_str.clone()),
-            file_size: Set(file_size),
+            file_size: Set(0_i64),
             backup_type: Set(BACKUP_TYPE_TENANT_EXPORT.to_string()),
-            status: Set("success".to_string()),
+            status: Set("running".to_string()),
             error_msg: Set(None),
             create_by: Set(Some(operator.to_string())),
             create_time: Set(Some(crate::common::datetime::now_naive())),
             ..Default::default()
         };
         let log_model = self.backup_repo.insert(am).await?;
+
+        let file_path_for_write = file_path.clone();
+        let write_result =
+            tokio::task::spawn_blocking(move || std::fs::write(&file_path_for_write, &bytes)).await;
+        let write_err = match write_result {
+            Ok(Ok(())) => None,
+            Ok(Err(_)) => Some(ServiceError::internal(&crate::tr!(
+                "error.backup.write_failed"
+            ))),
+            Err(_) => Some(ServiceError::internal(&crate::tr!(
+                "error.backup.write_task_join_failed"
+            ))),
+        };
+        if let Some(e) = write_err {
+            // 半份产物按 create_backup 同口径清理（唯一出口不在本函数：这里只有一处写盘）
+            remove_partial_backup(&file_path).await;
+            let mut fail_am: SysBackupLogActiveModel = log_model.into();
+            fail_am.status = Set("failed".to_string());
+            fail_am.error_msg = Set(Some(truncate_restore_error(&e.to_string())));
+            // 回写失败只能留 running：巡检会收敛（比孤儿文件可接受）
+            if let Err(upd) = self.backup_repo.update(fail_am).await {
+                tracing::warn!(error = %upd, "租户导出失败登记回写失败，留 running 由巡检收敛");
+            }
+            return Err(e);
+        }
+
+        let mut ok_am: SysBackupLogActiveModel = log_model.into();
+        ok_am.status = Set("success".to_string());
+        ok_am.file_size = Set(file_size);
+        let log_model = self.backup_repo.update(ok_am).await?;
 
         Ok(BackupCreateVo {
             backup_id: log_model.backup_id,
@@ -1818,6 +1847,48 @@ mod backup_restore_contract_tests {
         assert!(sqlite_dot_arg(Path::new("D:/a'b\"c/db")).is_err());
     }
 
+    /// b284：租户数据包必须**先登记 running 再落盘**，失败路径要清理半份产物
+    ///
+    /// 判据顺序不能反：先写文件后登记，登记失败即留下含整租户数据（含口令摘要）
+    /// 且无审计行的孤儿文件，永不被轮转；反过来多一条 running 行可由
+    /// `reconcile_interrupted_backups` 收敛。
+    #[test]
+    fn tenant_export_registers_before_writing_file() {
+        let src = include_str!("sys_backup_service.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = prod
+            .find("pub async fn export_tenant_package(")
+            .expect("export_tenant_package 必须存在");
+        let rest = &prod[start..];
+        let end = rest
+            .find("/// 执行备份子进程")
+            .expect("export_tenant_package 结束锚点必须存在");
+        let body = &rest[..end];
+
+        let insert_at = body
+            .find("self.backup_repo.insert(am)")
+            .expect("必须先登记备份日志");
+        let write_at = body
+            .find("std::fs::write(&file_path_for_write")
+            .expect("必须落盘写文件");
+        assert!(
+            insert_at < write_at,
+            "登记必须先于落盘（顺序反了会留下无审计行的整租户数据文件）"
+        );
+        assert!(
+            body.contains("status: Set(\"running\".to_string())"),
+            "预登记行必须是 running（success 会让巡检以为已完成）"
+        );
+        assert!(
+            body.contains("remove_partial_backup(&file_path)"),
+            "写盘失败必须清理半份产物"
+        );
+        assert!(
+            body.contains("ok_am.status = Set(\"success\".to_string())"),
+            "成功后必须把登记行推进到 success（否则永远是 running）"
+        );
+    }
+
     /// 失败路径的半份产物清理必须是**上层唯一出口**（b263）：
     /// 子进程 spawn/timeout/wait 失败时 `?` 直接返回，文件已 create 却可能残留；
     /// 把清理收敛到 create_backup 的 `status == "failed"` 一处，新增任何 Err 路径
@@ -1831,8 +1902,10 @@ mod backup_restore_contract_tests {
         let create_start = prod
             .find("pub async fn create_backup(")
             .expect("create_backup 必须存在");
+        // 锚点必须是**下一个函数的签名**：b284 起 `export_tenant_package` 也有自己的
+        // 半份产物清理（写盘失败），用更远的锚点会把两处一起计数而误判"散落副本"。
         let create_end = prod
-            .find("/// 执行备份子进程")
+            .find("pub async fn export_tenant_package(")
             .expect("create_backup 结束锚点必须存在");
         let create_body = &prod[create_start..create_end];
         assert!(
