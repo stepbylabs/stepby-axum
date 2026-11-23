@@ -680,6 +680,15 @@ pub struct FlowReassignItem {
     pub title: String,
 }
 
+/// 离岗转办候选（b284）：预取一次，逐任务只做纯判定
+///
+/// `tenant_id` 必须随候选一起取回——同租校验依赖**任务**租户（不同待办可属不同租户），
+/// 不能在建候选时一锤定音。
+struct ReassignCandidate {
+    user_id: i64,
+    tenant_id: i64,
+}
+
 /// 引擎开轮入参（W-19）：一轮审批的完整**快照**上下文
 ///
 /// 关键点：**不含任何 `biz_type` 硬编码**——业务适配层传入自己的 `biz_type` 即可复用引擎；
@@ -2680,53 +2689,123 @@ impl SysFlowService {
         if pending.is_empty() {
             return Ok(Vec::new());
         }
+        // b284：候选只与离岗用户有关 ⇒ 一次预取（原实现每条待办各查 3~4 次同一批数据，
+        // N 条待办 = 3N+ 次查询）。逐任务只做纯判定（跳过申请人/跨租）。
+        let candidates = self.reassign_candidates(user_id).await?;
+        let now = crate::common::datetime::now_naive();
+
+        // b284：整批一个事务。原实现逐条自开事务且第一条失败即 `?` 中断：已转的
+        // 已提交、后面的不转，接口只回一条 WARN，残留待办归属已停用/已删除用户
+        // ⇒ 无法登录、他人又不是 assignee（act/transfer/countersign 全要本人）
+        // ⇒ 单据永久卡死，且没有管理员强制转办入口可救。
+        let txn = self.db.begin().await.map_err(db_to_svc)?;
         let mut done: Vec<FlowReassignItem> = Vec::new();
         for task in pending {
-            let target = self
-                .resolve_reassign_target(user_id, task.applicant_id, task.tenant_id)
-                .await?;
-            let now = crate::common::datetime::now_naive();
-            // b102：改派与流水同事务；`false` = 并发下已被处理（撤回/审批/他人转办），
-            // 跳过以保持幂等，不产生重复流水。
-            let transferred = self
-                .transfer_pending_atomic(
-                    &task,
+            let target =
+                Self::pick_reassign_target(&candidates, user_id, task.applicant_id, task.tenant_id)
+                    .ok_or_else(|| {
+                        ServiceError::bad_request(&crate::tr!("error.flow.no_assignee"))
+                    })?;
+
+            // 目标已是同节点审批人 ⇒ 改派会撞 `uk_flow_task_tenant_biz`，而"一个审批人
+            // 在同一节点占两行"无法表达。语义等同减签：取消本行并**重新聚合**
+            // （否则节点被一条已停用用户的 pending 行卡住，settle 永不触发）。
+            let occupied = self
+                .task_repo()
+                .exists_node_assignee_conn(
+                    &txn,
+                    &task.biz_type,
+                    task.biz_id,
+                    task.round_no,
+                    task.node_seq,
                     target,
-                    // 系统动作：无操作者（离岗转办由停用/删除用户触发，非人为审批动作）
+                    Some(task.tenant_id),
+                )
+                .await
+                .map_err(db_to_svc)?;
+            if occupied {
+                let affected = self
+                    .task_repo()
+                    .cancel_row_if_pending_conn(&txn, task.task_id)
+                    .await
+                    .map_err(db_to_svc)?;
+                if affected == 0 {
+                    // 并发下已被处理（撤回/审批/他人转办）：跳过保持幂等
+                    continue;
+                }
+                // 复用减签动作：这一行确实是"被取消"，语义与 countersign_del 一致。
+                // 注：注释不得写进实参表内——action 字典形状锁按实参位序取字面量。
+                self.write_log(
+                    &txn,
+                    &task.biz_type,
+                    task.biz_id,
+                    task.round_no,
+                    Some(task.node_seq),
+                    "countersign_del",
+                    Some("pending"),
+                    Some("cancelled"),
+                    // 系统动作：无操作者（离岗自动转办，非人为审批动作）
                     None,
-                    Some("用户离岗自动转办"),
+                    Some(target),
+                    Some("离岗自动转办：目标已是同节点审批人，按减签收敛"),
                     now,
+                    task.tenant_id,
                 )
                 .await?;
-            if !transferred {
+                let mut outcome = FlowActOutcome {
+                    task: task.clone(),
+                    notify_assignees: vec![],
+                    notify_finished: None,
+                };
+                self.settle_node(&txn, &task, now, &mut outcome).await?;
                 continue;
             }
+
+            // 改派与流水同事务（b102 口径）；`0` = 并发下已被处理，跳过以保持幂等。
+            let affected = self
+                .task_repo()
+                .transfer_if_pending_conn(&txn, task.task_id, target)
+                .await
+                .map_err(db_to_svc)?;
+            if affected == 0 {
+                continue;
+            }
+            self.write_log(
+                &txn,
+                &task.biz_type,
+                task.biz_id,
+                task.round_no,
+                Some(task.node_seq),
+                "transfer",
+                Some("pending"),
+                Some("pending"),
+                None,
+                Some(target),
+                Some("用户离岗自动转办"),
+                now,
+                task.tenant_id,
+            )
+            .await?;
             done.push(FlowReassignItem {
                 task_id: task.task_id,
                 to_user_id: target,
                 title: task.title.clone().unwrap_or_default(),
             });
         }
+        txn.commit().await.map_err(db_to_svc)?;
         Ok(done)
     }
 
-    /// 解析离岗转办的目标审批人：部门主管 → admin 回退
+    /// 预取离岗转办候选链（部门主管 → admin 回退），b284
     ///
-    /// 过滤条件：可用（`status='0'` 且未软删除）、不等于离岗本人、不等于单据提交人（禁自审）、
-    /// **与任务同租户**（b272：脏部门数据可造——平台代管可把 A 租部门的 `leader_user_id`
-    /// 指到 B 租用户，见 `resolve_node_assignee_pairs` 的 b270 注释；跨租改派后对方待办
-    /// 列表按操作者租户过滤看不到该待办 ⇒ 审批链静默卡死，与 b270 修掉的其余三道边界
-    /// 逐字同形）。
-    ///
-    /// admin（`SUPER_ADMIN_USER_ID`，平台用户）是 W-4 方案 §7.6 明文设计的回退终点
-    /// （平台接手保底，防待办悬空），豁免同租校验；同租主管可用时**永远优先于 admin**。
-    async fn resolve_reassign_target(
+    /// 只与**离岗用户**有关，与具体待办无关 ⇒ 一次算好供逐任务纯判定复用。
+    /// 可用性（`status='0'` 且未软删）在此过滤；同租校验依赖任务租户，留给
+    /// [`Self::pick_reassign_target`] 逐任务判定。
+    async fn reassign_candidates(
         &self,
         disabled_user_id: i64,
-        applicant_id: i64,
-        task_tenant_id: i64,
-    ) -> Result<i64, ServiceError> {
-        let mut candidates: Vec<i64> = Vec::new();
+    ) -> Result<Vec<ReassignCandidate>, ServiceError> {
+        let mut ids: Vec<i64> = Vec::new();
         if let Some(u) = sys_user::Entity::find_by_id(disabled_user_id)
             .one(&self.db)
             .await?
@@ -2735,36 +2814,59 @@ impl SysFlowService {
             && let Some(leader) = dept.leader_user_id
             && leader > 0
         {
-            candidates.push(leader);
+            ids.push(leader);
         }
         // 回退链终点：超管（部门主管缺失/不可用时保底，避免待办悬空）
-        candidates.push(crate::common::constants::SUPER_ADMIN_USER_ID);
+        ids.push(crate::common::constants::SUPER_ADMIN_USER_ID);
 
-        for c in candidates {
-            if c == disabled_user_id || c == applicant_id {
+        let mut out: Vec<ReassignCandidate> = Vec::new();
+        for c in ids {
+            if c == disabled_user_id {
                 continue;
             }
-            let Some(u) = self.active_user_model(c).await? else {
+            if let Some(u) = self.active_user_model(c).await? {
+                out.push(ReassignCandidate {
+                    user_id: c,
+                    tenant_id: u.tenant_id,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// 从预取候选里选出本任务的转办目标（纯函数，无 DB，b284）
+    ///
+    /// 过滤条件：不等于离岗本人、不等于单据提交人（禁自审）、**与任务同租户**
+    /// （b272：脏部门数据可造——平台代管可把 A 租部门的 `leader_user_id` 指到 B 租
+    /// 用户，见 `resolve_node_assignee_pairs` 的 b270 注释；跨租改派后对方待办列表按
+    /// 操作者租户过滤看不到该待办 ⇒ 审批链静默卡死，与 b270 修掉的其余三道边界同形）。
+    ///
+    /// admin（`SUPER_ADMIN_USER_ID`，平台用户）是 W-4 方案 §7.6 明文设计的回退终点
+    /// （平台接手保底，防待办悬空），豁免同租校验；同租主管可用时**永远优先于 admin**。
+    fn pick_reassign_target(
+        candidates: &[ReassignCandidate],
+        disabled_user_id: i64,
+        applicant_id: i64,
+        task_tenant_id: i64,
+    ) -> Option<i64> {
+        for c in candidates {
+            if c.user_id == disabled_user_id || c.user_id == applicant_id {
                 continue;
-            };
-            // b272：非 admin 候选必须与任务同租（判据与手工转办 :transfer 同源），
-            // 跨租主管跳过 → 落到 admin 回退；admin 自己是设计内的豁免分支。
-            if c != crate::common::constants::SUPER_ADMIN_USER_ID
-                && !crate::common::tenant::grant_ends_match(task_tenant_id, u.tenant_id)
+            }
+            if c.user_id != crate::common::constants::SUPER_ADMIN_USER_ID
+                && !crate::common::tenant::grant_ends_match(task_tenant_id, c.tenant_id)
             {
                 tracing::warn!(
-                    candidate = c,
+                    candidate = c.user_id,
                     task_tenant = task_tenant_id,
-                    user_tenant = u.tenant_id,
+                    user_tenant = c.tenant_id,
                     "离岗转办跳过跨租部门主管候选（脏部门数据），回退 admin"
                 );
                 continue;
             }
-            return Ok(c);
+            return Some(c.user_id);
         }
-        Err(ServiceError::bad_request(&crate::tr!(
-            "error.flow.no_assignee"
-        )))
+        None
     }
 
     /// 加载可用用户（启用且未软删除），返回完整行供候选解析做同租校验（b272）。

@@ -590,3 +590,94 @@ async fn it_dirty_dept_leader_is_not_an_escalation_target() {
         second.notify
     );
 }
+
+/// 直插一条指定节点/类型/状态的待办（b284：冲突收敛用例需要同节点第二行）。
+#[allow(clippy::too_many_arguments)]
+async fn insert_task_row(
+    db: &DatabaseConnection,
+    tid: i64,
+    biz_id: i64,
+    node_seq: i32,
+    assignee: i64,
+    applicant: i64,
+    task_type: &str,
+    status: &str,
+) -> i64 {
+    let now = crate::common::datetime::now_naive();
+    crate::entity::sys_flow_task::ActiveModel {
+        biz_type: Set(crate::service::sys_flow_service::biz_type::DEMO_DOC.to_string()),
+        biz_id: Set(biz_id),
+        round_no: Set(1),
+        node_seq: Set(node_seq),
+        node_name: Set(Some("b284-冲突收敛节点".to_string())),
+        assignee_id: Set(assignee),
+        task_type: Set(task_type.to_string()),
+        status: Set(status.to_string()),
+        title: Set(Some("b284 冲突收敛单据".to_string())),
+        applicant_id: Set(applicant),
+        applicant_name: Set(Some("IT-B284-申请人".to_string())),
+        tenant_id: Set(tid),
+        create_time: Set(Some(now)),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("插入 sys_flow_task 失败")
+    .task_id
+}
+
+/// W2 回归锁（b284）：离岗自动转办遇到"目标已是同节点审批人"不得整批报错
+///
+/// 原实现直接 UPDATE assignee，撞 `uk_flow_task_tenant_biz` 后 `?` 中断整批：
+/// 该行及之后所有待办都留在已停用用户名下（无法登录、他人又不是 assignee），
+/// 单据永久卡死。修复后：冲突行按减签语义取消并重聚合，其余待办照常转办，
+/// 整批仍是**一个事务**（要么全成、要么全回滚）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn it_auto_reassign_conflict_cancels_row_instead_of_aborting_batch() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+    let ctx = TestContext::new().await;
+    let db = &ctx.state.db;
+
+    insert_dept(db, DEPT_A, TID_A, Some(9555)).await; // 同租主管 = 转办目标
+    insert_user(db, 9551, TID_A, Some(DEPT_A)).await; // 离岗用户
+    insert_user(db, 9555, TID_A, Some(DEPT_A)).await; // 主管（目标）
+    insert_user(db, 9552, TID_A, Some(DEPT_A)).await; // 申请人
+
+    // 单据 9101：会签节点两行——离岗用户 pending，目标主管 pending（占位 ⇒ 改派必撞唯一键）
+    let conflict = insert_task_row(db, TID_A, 9101, 1, 9551, 9552, "countersign", "pending").await;
+    let _occupied = insert_task_row(db, TID_A, 9101, 1, 9555, 9552, "countersign", "pending").await;
+    // 单据 9102：普通可转办待办（证明批量里"可转的照转"，不是整批放弃）
+    let transferable = insert_task_row(db, TID_A, 9102, 1, 9551, 9552, "single", "pending").await;
+
+    let done = ctx
+        .state
+        .flow_service
+        .handle_user_disabled(9551)
+        .await
+        .expect("冲突行必须被收敛，不得让整批转办报错");
+    assert_eq!(done.len(), 1, "只有可转办的那条应计入结果：{done:?}");
+    assert_eq!(done[0].task_id, transferable);
+
+    // 冲突行：cancelled（不再挂在离岗用户名下阻塞节点），并有 countersign_del 流水
+    let row = task_by_id(db, conflict).await;
+    assert_eq!(
+        row.status, "cancelled",
+        "冲突行必须按减签语义取消，实际: {row:?}"
+    );
+    // 可转行：目标主管
+    assert_eq!(task_by_id(db, transferable).await.assignee_id, 9555);
+
+    let log = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT from_status, to_status FROM sys_flow_log \
+             WHERE biz_type = 'demo_doc' AND biz_id = 9101 AND action = 'countersign_del'",
+            vec![],
+        ))
+        .await
+        .expect("查流水失败")
+        .expect("冲突行必须留下减签流水（否则取消无审计）");
+    assert_eq!(log.try_get::<String>("", "from_status").unwrap(), "pending");
+    assert_eq!(log.try_get::<String>("", "to_status").unwrap(), "cancelled");
+}

@@ -263,6 +263,32 @@ impl SysFlowTaskRepository {
         assignee_id: i64,
         tenant_scope: Option<i64>,
     ) -> Result<bool, DbErr> {
+        self.exists_node_assignee_conn(
+            self.base.db(),
+            biz_type,
+            biz_id,
+            round_no,
+            node_seq,
+            assignee_id,
+            tenant_scope,
+        )
+        .await
+    }
+
+    /// 同轮同节点是否已存在指定审批人（指定连接版，b284）
+    ///
+    /// 离岗批量转办在同一事务内先判重再改派：撞唯一索引会让**整批**回滚
+    /// （PostgreSQL 下事务更会进入 aborted），冲突行必须显式走减签收敛。
+    pub async fn exists_node_assignee_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        biz_type: &str,
+        biz_id: i64,
+        round_no: i32,
+        node_seq: i32,
+        assignee_id: i64,
+        tenant_scope: Option<i64>,
+    ) -> Result<bool, DbErr> {
         let mut query = SysFlowTask::find()
             .filter(Column::BizType.eq(biz_type))
             .filter(Column::BizId.eq(biz_id))
@@ -272,7 +298,7 @@ impl SysFlowTaskRepository {
         if let Some(tid) = tenant_scope {
             query = query.filter(Column::TenantId.eq(tid));
         }
-        Ok(query.count(self.base.db()).await? > 0)
+        Ok(query.count(conn).await? > 0)
     }
 
     /// 将同轮同节点的全部 pending 行升级为会签（加签语义：节点由单审转会签，须全部通过）
