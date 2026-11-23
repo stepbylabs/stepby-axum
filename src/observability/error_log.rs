@@ -2,9 +2,11 @@
 //! 错误聚合总线（Error Bus）
 //!
 //! 通过一个自定义 `tracing_subscriber::Layer` 捕获 `ERROR` 级别日志事件，
-//! 聚合 `message` / `module`（target）/ `level`，并尽力提取日志事件内联的
-//! `request_id` / `path` 字段（由各处 `tracing::error!(request_id=..., path=...)`
-//! 等写法填充；span 内字段不作为事件字段透传时的关联可结合日志落盘实现）。
+//! 聚合 `message` / `module`（target）/ `level`，并按两级来源填 `request_id` / `path`：
+//! ① 事件内联字段（`tracing::error!(request_id=…, path=…)`）优先；
+//! ② b282：回退到请求 task-local（`middleware/request_id` 的 G-13a 通道 + 本批新增的
+//!    低基数 path）——项目里 request_id 是 **span 字段**，不作为事件字段透传，
+//!    旧实现只取 ① ⇒ 错误面板里这两个归因字段恒空，"按请求检索/按路径聚合"名存实亡。
 //!
 //! 存储为进程内 `RwLock<VecDeque>` 有界环形缓冲（默认 500 条），
 //! 通过全局静态 `OnceLock<Arc<ErrorLogBus>>` 共享。
@@ -245,8 +247,18 @@ where
         let message = event_fields
             .take("message")
             .unwrap_or_else(|| "<no message>".to_string());
-        let request_id = event_fields.take("request_id").unwrap_or_default();
-        let path = event_fields.take("path").unwrap_or_default();
+        // 事件内联字段优先；没有时用请求作用域的 task-local 兜底。后台任务（无作用域）
+        // 两支都取不到 ⇒ 留空，不编造归因（G-13a 口径）。
+        let request_id = event_fields
+            .take("request_id")
+            .filter(|s| !s.is_empty())
+            .or_else(crate::middleware::request_id::current_request_id)
+            .unwrap_or_default();
+        let path = event_fields
+            .take("path")
+            .filter(|s| !s.is_empty())
+            .or_else(crate::middleware::request_id::current_request_path)
+            .unwrap_or_default();
         let module = event.metadata().target().to_string();
         let level = event.metadata().level().to_string();
 
@@ -385,6 +397,33 @@ mod tests {
         bus.record(sample("a", "ERROR", "1", ""));
         assert_eq!(bus.clear(), 1);
         assert_eq!(bus.list(None, None, 0, 0).0, 0);
+    }
+
+    /// b282：错误事件归因必须由"事件内联字段 → 请求 task-local"两级组成，
+    /// 只取内联字段是假绿（项目里 request_id 是 span 字段，从不作为事件字段透传）。
+    #[test]
+    fn error_attribution_falls_back_to_request_task_local() {
+        const SOURCE: &str = include_str!("error_log.rs");
+        let start = SOURCE
+            .find("fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>)")
+            .expect("on_event 改名后本锁必须同步");
+        let tail = &SOURCE[start..];
+        let end = tail
+            .find("\n    }\n}")
+            .unwrap_or_else(|| tail.find("\n}\n").expect("on_event 花括号不配平"));
+        let body = &tail[..end];
+        let has_fallback = |text: &str| {
+            text.contains("current_request_id") && text.contains("current_request_path")
+        };
+        assert!(
+            has_fallback(body),
+            "错误总线只取事件内联字段 ⇒ request_id/path 恒空，按请求检索与按路径聚合作废"
+        );
+        let mutated = body.replacen("current_request_path", "not_a_path_api", 1);
+        assert!(
+            !has_fallback(&mutated),
+            "变异：摘掉 path 兜底后判据仍绿 ⇒ 锁失效"
+        );
     }
 
     #[test]

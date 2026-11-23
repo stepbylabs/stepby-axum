@@ -2452,7 +2452,58 @@ impl SysTenantService {
                 }
             }
         }
-        // ③ 一次批量回查同时覆盖 online 与 RT 的 legacy user_id 集合
+        // ②b（b282 T1）扫描该租户全部 SSO access_token 绑定，收集待判定的条目。
+        // 为什么不能只靠 ① 的 online 扫描：AT 签发确实写 `online:{hash}`（source=sso、
+        // TTL 与 AT 相同），但三支明确不撤——online 写入失败跳过、归属回查失败 Unproven、
+        // 绑定解不开；而 `/sso/userinfo` 是公开端点，只验绑定 + client.enabled，不查
+        // tenant_state ⇒ 这三支里的 AT 在 TTL 内仍可取身份声明。`sso:user_at:*` 索引
+        // 同样不可靠（b281 的并发丢成员），故按绑定归属全量扫描。
+        // 扫描必须在 ③ 的归属回查**之前**：旧绑定 tid=0 的 user_id 要并进同一次回查，
+        // 不能等回查做完再补（那会让这一批全部落成 Unproven 而"不踢"）。
+        let at_keys = match self.store.scan("sso:at:*", None).await {
+            Ok(k) => k,
+            Err(e) => {
+                token_binding::record_batch_read_failure(Site::TenantKickAt);
+                tracing::warn!(tenant_id, error = %e, "租户踢线：SCAN sso:at:* 失败");
+                Vec::new()
+            }
+        };
+        let at_values: Vec<Option<String>> = if at_keys.is_empty() {
+            Vec::new()
+        } else {
+            match self.store.get_many(&at_keys).await {
+                Ok(v) => v,
+                Err(e) => {
+                    token_binding::record_batch_read_failure(Site::TenantKickAt);
+                    tracing::warn!(tenant_id, error = %e, "租户踢线：MGET sso:at 失败");
+                    Vec::new()
+                }
+            }
+        };
+        let mut at_entries = Vec::new();
+        let mut at_unreadable = 0usize;
+        for (key, value) in at_keys.iter().zip(at_values.iter()) {
+            match token_binding::decode_binding::<crate::service::sso_service::AccessBinding>(
+                value.clone(),
+            ) {
+                token_binding::BindingRead::Absent => {
+                    token_binding::record(Site::TenantKickAt, Verdict::Absent);
+                }
+                token_binding::BindingRead::Unreadable => {
+                    token_binding::record(Site::TenantKickAt, Verdict::Unreadable);
+                    at_unreadable += 1;
+                }
+                token_binding::BindingRead::Binding(binding) => {
+                    let at_hash = key.strip_prefix("sso:at:").unwrap_or(key).to_string();
+                    if binding.tid == 0 {
+                        legacy_user_ids.push(binding.user_id);
+                    }
+                    at_entries.push((at_hash, binding));
+                }
+            }
+        }
+
+        // ③ 一次批量回查同时覆盖 online、RT 与 AT 的 legacy user_id 集合
         //
         // b152：改造前这里是本文件手搓的一次 `SysUser::find().select_only()…into_tuple()`
         // 再 `.all(db).await.unwrap_or_default()` —— 两个问题叠在一处：
@@ -2574,6 +2625,47 @@ impl SysTenantService {
             tracing::info!(tenant_id, rt_revoked, "租户踢线：SSO refresh_token 已吊销");
         }
 
+        // ④b（b282 T1）按 ③ 的同一归属判定处置 AT：命中者删绑定 + online 键。
+        // 与 `revoke_all_for_user` 同生共死口径：不透明 AT 的唯一失效路径是删绑定——
+        // 只删 online 不够，`/sso/userinfo` 既不查 online 也不查租户状态。
+        let mut at_hashes: Vec<String> = Vec::new();
+        let mut unproven_ats = 0usize;
+        for (at_hash, binding) in at_entries {
+            match kick_decision(&legacy_owner, binding.tid, binding.user_id, tenant_id) {
+                Kick::Revoke => {
+                    token_binding::record(Site::TenantKickAt, Verdict::Target);
+                    at_hashes.push(at_hash);
+                }
+                Kick::NotMine => {
+                    token_binding::record(Site::TenantKickAt, Verdict::NotTarget);
+                }
+                Kick::Unproven => {
+                    // 与 online/RT 同口径：归属证明不了就不动（跨租户动作不可逆），
+                    // 由 ⑥ 的 WARN 留痕，不能猜一个归属然后删。
+                    unproven_ats += 1;
+                }
+            }
+        }
+        let mut at_del_keys: Vec<String> = Vec::new();
+        for h in &at_hashes {
+            at_del_keys.push(format!("sso:at:{h}"));
+            at_del_keys.push(format!("online:{h}"));
+        }
+        let mut at_revoked = 0u64;
+        if !at_del_keys.is_empty() {
+            match self.store.del(&at_del_keys).await {
+                // 计数取 AT 命中数而非 DEL 返回值（一次命中删两键，返回数会翻倍）。
+                Ok(n) if n > 0 => at_revoked = at_hashes.len() as u64,
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(tenant_id, batch = at_hashes.len(), error = %e, "租户踢线：批量 DEL sso:at 失败")
+                }
+            }
+        }
+        if at_revoked > 0 {
+            tracing::info!(tenant_id, at_revoked, "租户踢线：SSO access_token 已吊销");
+        }
+
         // ⑤（P0-1-b / F-7）即时吊销该租户全部 PAT：status '0' → '1'
         //
         // 这里的库内写是**兜底重试**：停用/删除两条主路径（`change_status` / `remove`）
@@ -2596,15 +2688,16 @@ impl SysTenantService {
         // 后续每个请求都会在鉴权闸门处被拒，踢线只是让它**立刻**生效。
         // 所以正确的代价是"这次没踢全 + 让人知道没踢全"，而不是"猜一个归属然后动手"。
         if let Some(reason) = legacy_owner.failed()
-            && unproven_sessions + unproven_rts > 0
+            && unproven_sessions + unproven_rts + unproven_ats > 0
         {
             tracing::warn!(
                 tenant_id,
                 unproven_sessions,
                 unproven_rts,
+                unproven_ats,
                 detail = %crate::common::redact::fold_abs_paths(reason),
-                "租户踢线：这些存量会话/刷新令牌的租户归属无法证明 ⇒ 本轮未吊销\
-                （运行时键仍会拦后续请求；请重试踢线或检查数据库连通性）"
+                "租户踢线：这些存量会话/刷新令牌/访问令牌的租户归属无法证明 ⇒ 本轮未吊销\
+                （运行时键仍会拦后续业务请求；请重试踢线或检查数据库连通性）"
             );
         }
         // ⑦ 解不开的绑定：与"归属回查失败"是**两个相反的动作方向**，所以各留各的话。
@@ -2626,6 +2719,15 @@ impl SysTenantService {
                 &token_binding::unresolved_detail("刷新令牌", rt_unreadable, None),
             );
         }
+        if at_unreadable > 0 {
+            token_binding::warn_once(
+                Site::TenantKickAt,
+                &token_binding::unresolved_detail("访问令牌", at_unreadable, None),
+            );
+        }
+        // b282 T1：返回值契约保持"踢掉的在线会话数"——调用方（change_status/remove 的
+        // kicked 日志）与既有测试都依赖它。AT/RT 的撤销数由独立 metrics site
+        // （TenantKickAt / TenantKickRt）与各自 INFO 日志观测，不混进这个计数。
         revoked
     }
 
@@ -3662,5 +3764,52 @@ mod tests {
         assert!(silent_backfill(bad), "合成违规必须被抓");
         assert!(!silent_backfill(good), "合规形状不得误报");
         assert!(silent_backfill("fn unrelated() {}"), "采集面缺失必须判红");
+    }
+
+    /// b282 T1：租户停用必须把 `sso:at:*` 纳入全量踢线，且走独立观测站点。
+    /// 形状锁锚定"建立动作"（SCAN 调用 + 专属 Site + 权威结构解析），不用整段
+    /// 字面量 needle（b280 教训：fmt/合法追加不能把锁打碎）；变异实证摘掉扫描即红。
+    #[test]
+    fn tenant_kick_scans_access_token_bindings_with_dedicated_site() {
+        const SOURCE: &str = include_str!("sys_tenant_service.rs");
+
+        fn scans_at_bindings(body: &str) -> bool {
+            body.contains("scan(\"sso:at:*\", None)")
+                && body.contains("Site::TenantKickAt")
+                && body.contains("AccessBinding")
+        }
+
+        let start = SOURCE
+            .find("pub async fn revoke_tenant_sessions")
+            .expect("撤权函数改名后本锁必须同步");
+        let open = SOURCE[start..]
+            .find('{')
+            .map(|i| start + i)
+            .expect("函数体缺失");
+        let mut depth = 0usize;
+        let mut end = None;
+        for (i, ch) in SOURCE[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(open + i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let body = &SOURCE[open..=end.expect("函数体花括号不配平")];
+        assert!(
+            scans_at_bindings(body),
+            "revoke_tenant_sessions 缺少 sso:at:* 扫描兜底：无 online 键的 AT 在租户停用后仍可 userinfo"
+        );
+        let mutated = body.replacen("sso:at:*", "sso:at:typo", 1);
+        assert!(
+            !scans_at_bindings(&mutated),
+            "变异：摘掉 AT 扫描后判据仍绿 ⇒ 锁失效"
+        );
     }
 }

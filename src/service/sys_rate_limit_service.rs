@@ -90,7 +90,9 @@ pub struct RateLimitAddDto {
     pub route_pattern: String,
     #[garde(range(min = 1, max = 10000))]
     pub capacity: i32,
-    #[garde(range(min = 0.1, max = 1000.0))]
+    // b282：下限取初始化种子表的最小档 0.02（审计销毁面刻意每 50s 一个额度）。
+    // 原 0.1 会让管理员打开这些种子行保存即 400；改校验而非抬种子值，避免削弱防护。
+    #[garde(range(min = 0.02, max = 1000.0))]
     pub refill_per_second: f64,
     #[serde(default = "default_true")]
     #[garde(skip)]
@@ -109,7 +111,9 @@ pub struct RateLimitEditDto {
     pub route_pattern: String,
     #[garde(range(min = 1, max = 10000))]
     pub capacity: i32,
-    #[garde(range(min = 0.1, max = 1000.0))]
+    // b282：下限取初始化种子表的最小档 0.02（审计销毁面刻意每 50s 一个额度）。
+    // 原 0.1 会让管理员打开这些种子行保存即 400；改校验而非抬种子值，避免削弱防护。
+    #[garde(range(min = 0.02, max = 1000.0))]
     pub refill_per_second: f64,
     #[garde(skip)]
     pub enabled: bool,

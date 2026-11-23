@@ -233,9 +233,10 @@ struct CodeBinding {
 /// access_token 绑定（v4-P0-A：access_token 为**不透明令牌**，本结构是其唯一载体，
 /// 存于 `sso:at:{sha256(token)}`；平台业务路由对不透明串在 JWT 解码阶段即 401，天然隔离）
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct AccessBinding {
+pub(crate) struct AccessBinding {
     client_id: String,
-    user_id: i64,
+    /// 租户维度定向吊销需要读它（b282 T1：`revoke_tenant_sessions` 按 tid 扫描 AT 绑定）
+    pub(crate) user_id: i64,
     username: String,
     /// 昵称（v4 §6：name claim 用昵称而非登录名，避免向 RP 泄漏工号/内部登录名）
     #[serde(default)]
@@ -248,8 +249,9 @@ struct AccessBinding {
     #[serde(default)]
     auth_time: i64,
     /// v5-N2 Phase 1：租户 ID（随码继承；旧绑定 JSON 缺省 0）
+    /// b282 T1：`revoke_tenant_sessions` 按 tid 扫描 AT 绑定时需要读它
     #[serde(default)]
-    tid: i64,
+    pub(crate) tid: i64,
     /// 绝对过期时刻（UTC 秒；SharedStore trait 无 TTL 读取语义，内省/exp 判定改由
     /// 绑定值自带：issue_access_token 写入 now + at_ttl）。旧绑定 JSON 缺省 None——
     /// 内省按 fail-safe 返回 inactive（RFC 7662 允许保守不报告），RT 校验放行

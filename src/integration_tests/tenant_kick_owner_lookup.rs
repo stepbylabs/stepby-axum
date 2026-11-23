@@ -102,6 +102,35 @@ async fn seed_rt(ctx: &TestContext, seed: &str, user_id: i64, tid: i64) -> Strin
     hash
 }
 
+/// AT 绑定 JSON（字段名与 `sso_service::AccessBinding` 线上形状一致）。
+/// 刻意**不写** `online:{hash}`：这正是 b282 T1 的缺口——AT 已签发、绑定已落盘，
+/// 但 `to_json_text_opt` 失败时在线会话整支跳过 ⇒ ① 的 online 扫描无从发现它，
+/// 而 `/sso/userinfo` 公开端点只验绑定、不查租户状态 ⇒ 停用后仍可取身份声明。
+fn at_json(user_id: i64, tid: i64) -> String {
+    serde_json::json!({
+        "client_id": "app_it_kick",
+        "user_id": user_id,
+        "username": format!("it_kick_{user_id}"),
+        "nick_name": "",
+        "email": "",
+        "scope": ["openid"],
+        "auth_time": 0,
+        "tid": tid,
+    })
+    .to_string()
+}
+
+/// 只写 `sso:at:{hash}`（无 online 键），返回 hash
+async fn seed_at(ctx: &TestContext, seed: &str, user_id: i64, tid: i64) -> String {
+    let hash = crate::utils::crypto::token_hash(&format!("it-kick-at-{seed}"));
+    ctx.state
+        .store
+        .set_ex(&format!("sso:at:{hash}"), &at_json(user_id, tid), 3600)
+        .await
+        .expect("写 AT 绑定失败");
+    hash
+}
+
 async fn exists(ctx: &TestContext, key: &str) -> bool {
     ctx.state
         .store
@@ -166,6 +195,39 @@ async fn test_kick_resolves_legacy_owner_and_excludes_other_tenants() {
     assert!(
         exists(&ctx, &format!("sso:rt:{rt_other}")).await,
         "①-f 他租户的旧 RT 不得被误删"
+    );
+}
+
+/// b282 T1：`sso:at:*` 必须纳入租户停用踢线，且**不依赖 online 键**。
+///
+/// 可证伪性：若仍只靠 ① 的 online 扫描，本用例三枚 AT 一枚都扫不到 ⇒ 红；
+/// 若归属判定漏掉 tid=0 旧绑定，T1-b 红；若按 tid 过滤写反，T1-c 红（跨租户误撤）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_kick_revokes_access_tokens_without_online_key() {
+    let ctx = TestContext::new().await;
+    const U_MINE: i64 = 9081;
+    const U_OTHER: i64 = 9082;
+    insert_user(&ctx.state.db, U_MINE, TID, "0").await;
+    insert_user(&ctx.state.db, U_OTHER, OTHER_TID, "0").await;
+
+    let at_mine = seed_at(&ctx, "mine", U_MINE, TID).await;
+    let at_legacy = seed_at(&ctx, "legacy", U_MINE, 0).await;
+    let at_other = seed_at(&ctx, "other", U_OTHER, OTHER_TID).await;
+
+    // 返回值契约保持"在线会话数"（本用例没 seed online，故不断言它的具体值）；
+    // AT 撤销由键状态 + Site::TenantKickAt 指标作证。
+    ctx.state.tenant_service.revoke_tenant_sessions(TID).await;
+    assert!(
+        !exists(&ctx, &format!("sso:at:{at_mine}")).await,
+        "T1-a 无 online 键的本租 AT 必须被扫描兜底撤销"
+    );
+    assert!(
+        !exists(&ctx, &format!("sso:at:{at_legacy}")).await,
+        "T1-b tid=0 旧绑定按用户归属回查命中后必须撤销"
+    );
+    assert!(
+        exists(&ctx, &format!("sso:at:{at_other}")).await,
+        "T1-c 他租户 AT 不得被误撤（跨租户动作不可逆）"
     );
 }
 

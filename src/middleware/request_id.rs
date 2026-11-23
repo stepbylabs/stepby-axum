@@ -21,6 +21,38 @@ pub struct RequestId(pub String);
 //   调用方按"无 trace_id"处理（skip 序列化），不会误填。
 tokio::task_local! {
     pub static CURRENT_REQUEST_ID: String;
+    /// b282：当前请求路径的**低基数**形态（数字段/UUID 段折成占位符），供错误总线
+    /// 在 `tracing` 事件没有内联 `path` 字段时归因，避免按原始路径聚合时基数爆炸。
+    pub static CURRENT_REQUEST_PATH: String;
+}
+
+/// 把请求路径折成可聚合形态：纯数字段 → `{id}`、UUID 段 → `{uuid}`。
+/// 只处理路径段（调用方传 `uri().path()`，本函数不解析 query），
+/// 模板路径（`/system/user/{id}`）原样保留。
+pub fn normalize_path_for_telemetry(path: &str) -> String {
+    path.split('/')
+        .map(|seg| {
+            if seg.is_empty() {
+                return "";
+            }
+            if seg.chars().all(|c| c.is_ascii_digit()) {
+                return "{id}";
+            }
+            if seg.len() == 36 && seg.matches('-').count() == 4 {
+                return "{uuid}";
+            }
+            seg
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// 读取当前请求路径（低基数形态）；不在请求作用域内返回 None（后台任务不得编造归因）。
+pub fn current_request_path() -> Option<String> {
+    CURRENT_REQUEST_PATH
+        .try_with(|p| p.clone())
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
 /// 请求 ID 中间件：为每个请求生成 UUID 并写入响应头 X-Request-Id
@@ -49,8 +81,12 @@ pub async fn request_id_middleware(mut req: Request, next: Next) -> Response {
     let span = tracing::info_span!("request", request_id = %request_id);
     // G-13a：task-local scope 与 tracing instrument 同一 future 叠加，
     // handler 及其内部（含 AppError::into_response）均可读取当前 request_id
+    let telemetry_path = normalize_path_for_telemetry(req.uri().path());
     let mut response = CURRENT_REQUEST_ID
-        .scope(request_id.clone(), next.run(req).instrument(span))
+        .scope(
+            request_id.clone(),
+            CURRENT_REQUEST_PATH.scope(telemetry_path, next.run(req).instrument(span)),
+        )
         .await;
 
     if let Ok(val) = HeaderValue::from_str(&request_id) {
@@ -300,5 +336,46 @@ mod tests {
                 assert_eq!(current_request_id().as_deref(), Some("scoped-id"));
             })
             .await;
+    }
+
+    /// b282：路径归一化折叠数字/UUID 段，保留模板段与空段；不是把整个路径截断。
+    #[test]
+    fn test_normalize_path_for_telemetry() {
+        assert_eq!(
+            normalize_path_for_telemetry("/system/user/12345/detail"),
+            "/system/user/{id}/detail"
+        );
+        assert_eq!(
+            normalize_path_for_telemetry("/open/v1/550e8400-e29b-41d4-a716-446655440000"),
+            "/open/v1/{uuid}"
+        );
+        assert_eq!(
+            normalize_path_for_telemetry("/system/user/{id}/list"),
+            "/system/user/{id}/list",
+            "已是模板的路径不得二次改写"
+        );
+        assert_eq!(normalize_path_for_telemetry("/health"), "/health");
+    }
+
+    /// b282：错误总线的 path 归因通道必须在请求 scope 内可读、scope 外为空。
+    #[tokio::test]
+    async fn test_current_request_path_scope() {
+        assert!(current_request_path().is_none());
+        CURRENT_REQUEST_PATH
+            .scope("/monitor/operlog/clean".to_string(), async {
+                assert_eq!(
+                    current_request_path().as_deref(),
+                    Some("/monitor/operlog/clean")
+                );
+                // 与 request_id 双层 scope 共存（中间件的真实嵌套形态）
+                CURRENT_REQUEST_ID
+                    .scope("req-1".to_string(), async {
+                        assert_eq!(current_request_id().as_deref(), Some("req-1"));
+                        assert!(current_request_path().is_some());
+                    })
+                    .await;
+            })
+            .await;
+        assert!(current_request_path().is_none());
     }
 }

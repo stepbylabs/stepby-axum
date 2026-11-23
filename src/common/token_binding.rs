@@ -62,14 +62,21 @@ pub enum Site {
     TenantKickRt,
     /// 租户停用踢线时扫描 `online:*` 判定会话归属（与 RT 同一种塌缩：解不开 ⇒ `continue`）。
     TenantKickOnline,
+    /// b282 T1：租户停用踢线时扫描 `sso:at:*` 判定 AT 绑定归属。
+    /// 必须有独立站点——online 写入失败 / 归属回查失败 / 绑定解不开这三支都不撤，
+    /// 而 `/sso/userinfo` 公开端点只验绑定、不查租户状态，AT 仍能取身份声明。
+    TenantKickAt,
 }
 
 impl Site {
+    /// 新增站点一律**追加**到末尾：`index()` 是 `/metrics` 的稳定序号，
+    /// 插到中间会让历史采样的 site 标签与含义静默错位。
     pub const ALL: &'static [Site] = &[
         Site::SsoRevokeAt,
         Site::SsoRevokeRt,
         Site::TenantKickRt,
         Site::TenantKickOnline,
+        Site::TenantKickAt,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -78,6 +85,7 @@ impl Site {
             Self::SsoRevokeRt => "sso_revoke_rt",
             Self::TenantKickRt => "tenant_kick_rt",
             Self::TenantKickOnline => "tenant_kick_online",
+            Self::TenantKickAt => "tenant_kick_at",
         }
     }
 
@@ -94,6 +102,7 @@ impl Site {
             Self::SsoRevokeRt => "SsoRevokeRt",
             Self::TenantKickRt => "TenantKickRt",
             Self::TenantKickOnline => "TenantKickOnline",
+            Self::TenantKickAt => "TenantKickAt",
         }
     }
 
@@ -103,6 +112,7 @@ impl Site {
             Self::SsoRevokeRt => 1,
             Self::TenantKickRt => 2,
             Self::TenantKickOnline => 3,
+            Self::TenantKickAt => 4,
         }
     }
 }
@@ -232,8 +242,9 @@ where
 
 /// 把一次绑定读取折算成判定。
 ///
-/// 泛型 + 闭包而不是两个具体函数的原因不是复用：`AccessBinding` 是 `sso_service` 的私有
-/// 结构、`RefreshBinding` 是 `pub(crate)`，而**三处判定的形状必须逐字相同**——写成两份
+/// 泛型 + 闭包而不是两个具体函数的原因不是复用：`AccessBinding` 与 `RefreshBinding` 都是
+/// `pub(crate)`（前者 b282 T1 起供 `revoke_tenant_sessions` 按 tid 扫描），而**各处判定的
+/// 形状必须逐字相同**——写成两份
 /// 必然漂（㉘）。第二条返回值是**可归因的失败原因**，只有 `ReadFailed` 才有：
 /// `Unreadable` 刻意不带 serde 串（PII 面，同上）。
 pub fn classify<T, F>(
