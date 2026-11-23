@@ -247,6 +247,26 @@ fn default_tenant_management() -> bool {
     true
 }
 
+/// env 布尔开关的**单一解析口径**（b278 AI-1）。
+///
+/// 背景：`PERMISSION_DENY_BY_DEFAULT` 是 fail-closed 安全开关——注释承诺"缺省 true，
+/// 只有显式设 false/0 才降级为 fail-open"。但旧实现 `v == "true" || v == "1"` 对
+/// `TRUE`/`True`/` true ` 全判 false：运维在 K8s Secret / CI 里写大写 `TRUE`（合法且常见）
+/// 会把安全开关**静默降级成 fail-open**，而 `router/mod.rs` 的 fail-closed 告警只在 true
+/// 分支打印 ⇒ 降级后无任何信号。同文件 `DOCS_ENABLED` 早已用 `eq_ignore_ascii_case`，
+/// `s3.path_style` / `auth_service` / `pwd_policy` 也同口径——这里收敛为一处，结构上
+/// 不再允许某个 env 开关漏掉大小写/空白归一。
+///
+/// 语义：仅 `true` / `1`（忽略大小写与首尾空白）为真；其余（含 false/0/空/垃圾值）为假。
+/// 对安全开关而言，"拼错或写怪值"落到 false 会让 fail-closed 降级——这与
+/// `auth_service::force_change_pwd` 等既有口径一致（垃圾值=false），若要进一步 fail-closed
+/// 那是另一案的启动校验，不在 env 解析层偷偷改变语义。
+fn env_bool(name: &str) -> Option<bool> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1")
+}
+
 /// 定时任务调度器配置（`[scheduler]` 段）
 ///
 /// 治理的是**内置定时任务**（`flow_timeout_scan` / `mmdb_auto_update` /
@@ -3059,8 +3079,8 @@ impl Settings {
             }
         }
         // Swagger / 文档面开关：同上映射手动关闭的逃生舱（默认 fail-closed，见 default_docs_enabled）
-        if let Ok(v) = std::env::var("DOCS_ENABLED") {
-            self.server.docs_enabled = v.eq_ignore_ascii_case("true") || v == "1";
+        if let Some(v) = env_bool("DOCS_ENABLED") {
+            self.server.docs_enabled = v;
         }
         // 邮件 SMTP 密码通过环境变量注入（避免明文写入配置文件）
         if let Ok(v) = std::env::var("MAIL_PASSWORD") {
@@ -3083,8 +3103,8 @@ impl Settings {
         // PERMISSION_DENY_BY_DEFAULT=true 时，受保护路由中未登记权限映射且不在"仅登录白名单"的
         // 路径将被拒绝（403），实现 fail-closed，防止新增路由漏登记权限导致越权。
         // 缺省（不设置且配置文件未写）即 true（fail-closed）；显式设 false/0 才降级为 fail-open。
-        if let Ok(v) = std::env::var("PERMISSION_DENY_BY_DEFAULT") {
-            self.permission_deny_by_default = v == "true" || v == "1";
+        if let Some(v) = env_bool("PERMISSION_DENY_BY_DEFAULT") {
+            self.permission_deny_by_default = v;
         }
         // 存储后端类型（F1）：UPLOAD_BACKEND=local|s3
         if let Ok(v) = std::env::var("UPLOAD_BACKEND") {
@@ -3138,8 +3158,8 @@ impl Settings {
             self.sys_log.retention_days = days;
         }
         // 单点登录 / OIDC Provider（Tier B）：默认关闭，SSO_ENABLED=true 显式开启
-        if let Ok(v) = std::env::var("SSO_ENABLED") {
-            self.sso.enabled = v == "true" || v == "1";
+        if let Some(v) = env_bool("SSO_ENABLED") {
+            self.sso.enabled = v;
         }
         // OIDC issuer（发现文档 iss 与端点绝对前缀），enabled=true 时必须显式配置（v4-P1-2）
         if let Ok(v) = std::env::var("SSO_ISSUER") {
@@ -3165,8 +3185,8 @@ impl Settings {
             self.sso.access_token_ttl_secs = n;
         }
         // v5-D12：SCIM（SCIM_ENABLED=true 显式开启；SCIM_BEARER_TOKEN 为 IdP 调用凭据）
-        if let Ok(v) = std::env::var("SCIM_ENABLED") {
-            self.scim.enabled = v == "true" || v == "1";
+        if let Some(v) = env_bool("SCIM_ENABLED") {
+            self.scim.enabled = v;
         }
         if let Ok(v) = std::env::var("SCIM_BEARER_TOKEN") {
             self.scim.bearer_token = v;
@@ -4828,5 +4848,57 @@ mod tests {
             }
         }
         None
+    }
+
+    /// b278 AI-1：env 布尔开关必须大小写/空白不敏感；安全开关 `PERMISSION_DENY_BY_DEFAULT`
+    /// 写 `TRUE`/` True ` 不得静默降级成 fail-open（降级后连 fail-closed 告警都不会打印）。
+    /// 三处开关（PERMISSION/SSO/SCIM）共用 `env_bool` 单一口径，逐个用真值表钉死。
+    #[test]
+    fn env_bool_switches_are_case_and_whitespace_insensitive() {
+        let names = ["PERMISSION_DENY_BY_DEFAULT", "SSO_ENABLED", "SCIM_ENABLED"];
+        let old: Vec<Option<String>> = names.iter().map(|n| std::env::var(n).ok()).collect();
+        // 先清空，确保测的是 env 覆盖路径而非配置文件缺省
+        for n in names {
+            unsafe { std::env::remove_var(n) }
+        }
+
+        for raw in ["true", "TRUE", "True", " true ", "1", " 1 "] {
+            for n in names {
+                unsafe { std::env::set_var(n, raw) }
+            }
+            let mut s = make_test_settings();
+            s.permission_deny_by_default = false;
+            s.sso.enabled = false;
+            s.scim.enabled = false;
+            s.apply_env_overrides();
+            assert!(
+                s.permission_deny_by_default && s.sso.enabled && s.scim.enabled,
+                "{raw:?} 应被三个开关识别为真（大小写/空白不敏感）"
+            );
+        }
+
+        for raw in ["false", "FALSE", "0", " 0 ", "yes-please", ""] {
+            for n in names {
+                unsafe { std::env::set_var(n, raw) }
+            }
+            let mut s = make_test_settings();
+            s.permission_deny_by_default = true;
+            s.sso.enabled = true;
+            s.scim.enabled = true;
+            s.apply_env_overrides();
+            assert!(
+                !s.permission_deny_by_default && !s.sso.enabled && !s.scim.enabled,
+                "{raw:?} 应被三个开关识别为假（仅 true/1 为真）"
+            );
+        }
+
+        for (n, v) in names.iter().zip(old) {
+            unsafe {
+                match v {
+                    Some(val) => std::env::set_var(n, val),
+                    None => std::env::remove_var(n),
+                }
+            }
+        }
     }
 }
