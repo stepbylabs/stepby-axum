@@ -212,12 +212,16 @@ pub async fn oper_log_middleware(
     let oper_ip = extract_client_ip(&headers, peer_ip, &state.config.server.trusted_proxies);
 
     // P0-M2 修复：记录 path + query string，确保角色授权等通过 query 传参的操作可审计
-    // 原 `req.uri().path()` 丢弃 query，导致 cancelAll/selectAll 等接口的 oper_param 为空
-    let oper_url = req
-        .uri()
-        .path_and_query()
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| req.uri().path().to_string());
+    // 原 `req.uri().path()` 丢弃 query，导致 cancelAll/selectAll 等接口的 oper_param 为空。
+    // b280：query 里可能夹带凭据（token/password/code/secret/...），整段落 sys_oper_log
+    // 等于把凭据写进可导出的审计表。走 `sanitize_oper_url` 只删凭据键的参数对、保留
+    // 其它参数原值——审计面与脱敏两者兼得（与遥测 page_url 全遮蔽口径不同）。
+    let oper_url = crate::common::redact::sanitize_oper_url(
+        &req.uri()
+            .path_and_query()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| req.uri().path().to_string()),
+    );
     let title = infer_module_title(&matched_path);
     let business_type = infer_business_type(method.clone(), &matched_path);
     let start = Instant::now();
@@ -2107,6 +2111,37 @@ mod tests {
         assert!(
             broken.matches(sentinel).count() < sites,
             "合成：把哨兵分支改成空串后，哨兵调用点必须减少（判据不得恒绿）"
+        );
+    }
+
+    /// b280：oper_url 是唯一从 `path_and_query()` 直接落 sys_oper_log 的入口，
+    /// 必须经 sanitize_oper_url 脱敏凭据类 query 参数（否则 token/password/code 落审计表）。
+    /// needle 取"建立动作"的完整调用形态——只写 `sanitize_oper_url` 会被注释命中恒真
+    /// （b279 D2 教训），只写 `path_and_query()` 会被脱敏后的调用本身命中。
+    #[test]
+    fn oper_url_from_path_and_query_is_sanitized() {
+        const SOURCE: &str = include_str!("oper_log.rs");
+        // 用正则容忍 cargo fmt 的换行/缩进重排（b280 全量轮实证：逐字 needle 在
+        // `cargo fmt --all` 后失配造成单跑绿、全量红的假红）。判据仍取"建立动作"：
+        // let oper_url = …sanitize_oper_url( …path_and_query() …)；注释里的同名字样
+        // 没有 `let oper_url =`，打不中。
+        let sanitized = regex::Regex::new(
+            r"let\s+oper_url\s*=\s*crate::common::redact::sanitize_oper_url\s*\([\s\S]{0,200}?\.path_and_query\s*\(",
+        )
+        .expect("正则常量必须可编译");
+        assert!(
+            sanitized.is_match(SOURCE),
+            "oper_url 必须经 sanitize_oper_url 脱敏（needle 取建立动作，注释不得算数）"
+        );
+        // 变异实证：把脱敏调用摘掉后判据必须红（不是恒真锁）
+        let regressed = SOURCE.replacen(
+            "let oper_url = crate::common::redact::sanitize_oper_url(",
+            "let oper_url = String::from(",
+            1,
+        );
+        assert!(
+            !sanitized.is_match(&regressed),
+            "夹具：摘掉脱敏后本判据必须判否（证明非恒真）"
         );
     }
 }

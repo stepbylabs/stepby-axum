@@ -193,6 +193,34 @@ pub fn sanitize_telemetry_page_url(raw: &str) -> String {
     truncate_chars(&out, MAX_TELEMETRY_PAGE_URL_CHARS)
 }
 
+/// 操作日志 `oper_url` 专用脱敏：保留 path 与非敏感 query 参数**原值**（P0-M2 要求
+/// "通过 query 传参的操作可审计"，角色授权 cancelAll/selectAll 等靠参数值定位），
+/// 只**整对删除**凭据类 query 参数（键+值都不落库）。
+///
+/// 与 `sanitize_telemetry_page_url`（把所有值换 `***`）口径不同，不可复用：那会把
+/// 审计所需的参数值一并毁掉，等于用"看不见"冒充"安全"。与 `redact_query_values`
+/// 也不同：后者遮蔽所有值，同样毁审计面。这里只认 `SENSITIVE_QUERY_KEYS` 单一事实源，
+/// 键名大小写不敏感；无 query / 畸形输入原样返回（不做有损改写）。
+pub fn sanitize_oper_url(raw: &str) -> String {
+    let Some((path, query)) = raw.split_once('?') else {
+        return raw.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+            !SENSITIVE_QUERY_KEYS
+                .iter()
+                .any(|s| key.eq_ignore_ascii_case(s))
+        })
+        .filter(|pair| !pair.is_empty())
+        .collect();
+    if kept.is_empty() {
+        return path.to_string();
+    }
+    format!("{path}?{}", kept.join("&"))
+}
+
 /// 任意文本（错误 message / stack）里的查询值脱敏：`?k=v` / `&k=v` 的值换成 `***`。
 /// 无查询对时逐字符返回原串；对已遮蔽文本幂等。
 pub fn redact_query_values(text: &str) -> String {
@@ -393,6 +421,31 @@ mod tests {
         let out = sanitize_telemetry_page_url(&long);
         assert_eq!(out.chars().count(), MAX_TELEMETRY_PAGE_URL_CHARS);
         assert!(out.starts_with("http://h/p?k0=***"));
+    }
+
+    #[test]
+    fn oper_url_drops_only_credential_params_and_keeps_audit_values() {
+        // 正控：非敏感参数值必须原样保留（P0-M2 审计目的），凭据键整对删除
+        assert_eq!(
+            sanitize_oper_url("/system/user?userId=5&roleId=2&pageNum=1"),
+            "/system/user?userId=5&roleId=2&pageNum=1"
+        );
+        assert_eq!(
+            sanitize_oper_url("/system/user?userId=5&token=SECRET&pageNum=1&password=pw"),
+            "/system/user?userId=5&pageNum=1"
+        );
+        // 大小写不敏感（SENSITIVE_QUERY_KEYS 单一事实源）
+        assert_eq!(
+            sanitize_oper_url("/sso/cb?CODE=abc&state=xyz&ok=1"),
+            "/sso/cb?ok=1"
+        );
+        // 无 query / 全敏感 / 畸形：不 panic、不留空 ?
+        assert_eq!(sanitize_oper_url("/system/user"), "/system/user");
+        assert_eq!(sanitize_oper_url("/p?token=x"), "/p");
+        assert_eq!(sanitize_oper_url("/p?token=x&"), "/p");
+        // 幂等：已脱敏的 URL 再过一次不变
+        let once = sanitize_oper_url("/p?userId=5&token=x");
+        assert_eq!(sanitize_oper_url(&once), once);
     }
 
     #[test]
