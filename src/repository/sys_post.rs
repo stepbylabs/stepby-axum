@@ -179,19 +179,27 @@ impl SysPostRepository {
         self.base.update(model).await
     }
 
-    /// B-3：批量取给定岗位 ID 中**实际存在**行的 `tenant_id` 列表。
+    /// B-3 / b284：批量取给定岗位 ID 中**实际存在且未删除**行的 `(id, tenant_id)` 配对。
     ///
-    /// 供 `sys_user_service::ensure_posts_tenant_allowed` 的租户归属校验使用，
-    /// 替代逐条 `find_by_id` 的 N+1。不存在的 id 不出现在结果中（调用方跳过）。
-    pub async fn tenant_ids_by_ids(&self, ids: &[i64]) -> Result<Vec<i64>, DbErr> {
+    /// 供调用方的两道判据**共用一次查询**：① 存在性（`unresolved_ids` 比对 id 集合）；
+    /// ② 租户归属（`tenant_allowed` 比对 tenant_id）。只回 `tenant_id` 的旧形态让
+    /// ① 形同虚设——它拿资源 id 去比租户 id 集合，正常分配会被误判成"缺失"
+    /// （b284 实测：`role_id=2 / tenant_id=0` ⇒ 2 不在 {0} 里 ⇒ 全量 400）。
+    ///
+    /// 过滤 `del_flag='0'`：已删行的 tenant_id 仍然合法，不过滤会把"分配一个已删除
+    /// 岗位"放过去，绑定行照写、读侧不显示 ⇒ 管理员以为已分配、实际静默失效。
+    /// 不存在的 id 不出现在结果中，由调用方按需求点名 400。
+    pub async fn active_id_tenant_pairs(&self, ids: &[i64]) -> Result<Vec<(i64, i64)>, DbErr> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
         SysPost::find()
             .select_only()
+            .column(Column::PostId)
             .column(Column::TenantId)
+            .filter(Column::DelFlag.eq("0"))
             .filter(Column::PostId.is_in(ids.to_vec()))
-            .into_tuple::<i64>()
+            .into_tuple::<(i64, i64)>()
             .all(self.base.db())
             .await
     }

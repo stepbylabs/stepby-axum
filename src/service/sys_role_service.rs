@@ -303,6 +303,29 @@ impl SysRoleService {
     /// ② 命中 tier2 的 perms（表带 tenant_id 但集合读路径未接过滤）。
     ///
     /// `effective_tid == 0`（平台角色授权）不受限；目录 / 无 perms 的菜单天然通过。
+    /// 授权菜单必须**全部**解析到未删除的菜单行（b284）
+    ///
+    /// 为什么单列一步：`ensure_menus_in_package` / `ensure_menus_filter_coverage` 都是
+    /// "对**查到的那部分**判合规"，缺失/已软删的 id 在 `find_perms_by_ids`（`del_flag='0'`）
+    /// 里根本没有行 ⇒ 两条判据都不会点名它。而写入侧 `sys_role_menu` 照插原样，
+    /// 读侧菜单树按 `del_flag` 过滤后不显示 ⇒ 管理员以为已授权、实际没有
+    /// （与 b284 W6 的 `unresolved_ids` 同一判据，这是它在菜单维度的副本）。
+    ///
+    /// 顺序契约与 `sys_user_service` 的从属 id 校验一致：**先存在（400）再归属（403）**。
+    async fn ensure_menus_exist(&self, menu_ids: &[i64]) -> Result<(), ServiceError> {
+        let rows = self.menu_repo.find_perms_by_ids(menu_ids).await?;
+        let resolved: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+        let missing = crate::common::batch_ids::unresolved_ids(menu_ids, &resolved);
+        if !missing.is_empty() {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.common.menu_missing_or_deleted",
+                count = missing.len(),
+                ids = crate::common::batch_ids::format_ids_for_error(&missing)
+            )));
+        }
+        Ok(())
+    }
+
     async fn ensure_menus_filter_coverage(
         &self,
         menu_ids: &[i64],
@@ -601,6 +624,8 @@ impl SysRoleService {
         if let Some(ids) = dto.menu_ids.as_deref()
             && !ids.is_empty()
         {
+            // b284：先"存在且未删除"，再"套餐白名单"，最后"可授予"——缺失 id 不得静默跳过
+            self.ensure_menus_exist(ids).await?;
             self.tenant_service
                 .ensure_menus_in_package(operator_tid, ids)
                 .await?;
@@ -751,6 +776,8 @@ impl SysRoleService {
             } else {
                 operator_tid
             };
+            // b284：与 create 同一顺序契约（先存在再归属）
+            self.ensure_menus_exist(ids).await?;
             self.tenant_service
                 .ensure_menus_in_package(effective_tid, ids)
                 .await?;
@@ -1254,12 +1281,27 @@ impl SysRoleService {
         // JOIN 安全"的前提是**写入时校验父资源归属**（与 sys_user_service 的岗位同口径）。
         // 旧实现只校验了主角色的归属，dept_ids（#[garde(skip)]）原样落库 ⇒ 租户操作者可把
         // 他租/平台部门塞进本租角色的自定义数据范围，污染数据范围运算、形成跨租引用。
-        // 用与 ensure_depts_tenant_allowed 同源的批量查询：不存在的 id 不出现在结果中（跳过），
+        // 用与 ensure_depts_tenant_allowed 同源的批量查询：**不存在的 id 点名 400**
+        // （b284 从"跳过"收紧——数据范围是限制，缺失 id 等于把限制抹掉），
         // 任一异租即 403（fail-closed）；顺带去重（DEDUPE_USAGE_SITES 登记）。
         let dept_ids = if dto.data_scope == "2" {
             let raw = dto.dept_ids.clone();
             let raw = crate::common::batch_ids::dedupe_preserving_order(&raw);
-            let tids = self.dept_repo.tenant_ids_by_ids(&raw).await?;
+            let pairs = self.dept_repo.active_id_tenant_pairs(&raw).await?;
+            // 存在性判据必须比**部门 id**（比 tenant_id 会把正常部门误判成缺失）
+            let resolved: Vec<i64> = pairs.iter().map(|(id, _)| *id).collect();
+            let tids: Vec<i64> = pairs.iter().map(|(_, tid)| *tid).collect();
+            // b284：不存在的 id 不得静默跳过——数据范围是**限制**，一个不存在的部门
+            // 等于把这条限制抹掉（fail-open 方向）；且写进 sys_role_dept 的绑定
+            // 读侧同样看不见，管理员以为已限制、实际没有。
+            let missing = crate::common::batch_ids::unresolved_ids(&raw, &resolved);
+            if !missing.is_empty() {
+                return Err(ServiceError::bad_request(&crate::tr!(
+                    "error.common.dept_missing_or_deleted",
+                    count = missing.len(),
+                    ids = crate::common::batch_ids::format_ids_for_error(&missing)
+                )));
+            }
             for tid in &tids {
                 if !crate::common::tenant::tenant_allowed(operator_tid, *tid) {
                     return Err(ServiceError::forbidden(&crate::tr!(

@@ -235,9 +235,9 @@ impl S3Backend {
         )))
     }
 
-    /// ListObjectsV2 分页拉取指定前缀下全部对象
-    async fn list_all(&self, prefix: &str) -> Result<Vec<(String, u64)>, AppError> {
-        let mut objects: Vec<(String, u64)> = Vec::new();
+    /// ListObjectsV2 分页拉取指定前缀下全部对象（含 `LastModified` 解析结果，b284）
+    async fn list_all(&self, prefix: &str) -> Result<Vec<(String, u64, Option<i64>)>, AppError> {
+        let mut objects: Vec<(String, u64, Option<i64>)> = Vec::new();
         let mut continuation: Option<String> = None;
         loop {
             let mut params: Vec<(String, String)> = vec![
@@ -268,7 +268,9 @@ impl S3Backend {
             })?;
 
             for c in parsed.contents {
-                objects.push((c.key, c.size));
+                // 先借 `&self` 解析时间，再 move key/size（顺序反了是 E0382）
+                let modified = c.modified_secs();
+                objects.push((c.key, c.size, modified));
             }
 
             let truncated = parsed.is_truncated.map(|s| s == "true").unwrap_or(false);
@@ -301,6 +303,27 @@ struct Contents {
     key: String,
     #[serde(rename = "Size", default)]
     size: u64,
+    /// ISO-8601（`2026-01-02T03:04:05.000Z`）；部分兼容实现省略或给空串
+    #[serde(rename = "LastModified")]
+    last_modified: Option<String>,
+}
+
+impl Contents {
+    /// 解析 `LastModified` 为 UNIX 秒；缺失/格式不识别 ⇒ `None`（界面显示 `-`，不显示 1970）。
+    fn modified_secs(&self) -> Option<i64> {
+        let raw = self.last_modified.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        // S3 规范是 RFC3339；少数兼容实现给 `2026-01-02T03:04:05`（无时区）⇒ 按 UTC 兜底
+        chrono::DateTime::parse_from_rfc3339(raw)
+            .map(|t| t.timestamp())
+            .or_else(|_| {
+                chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f")
+                    .map(|t| t.and_utc().timestamp())
+            })
+            .ok()
+    }
 }
 
 /// 提取 URL 的 authority（`host[:port]`），带证书/端口容错
@@ -486,14 +509,14 @@ impl StorageBackend for S3Backend {
             format!("{dir_trim}/")
         };
         let mut out = Vec::new();
-        for (key, size) in self.list_all(&prefix).await? {
+        for (key, size, modified_secs) in self.list_all(&prefix).await? {
             // 文件名 = key 最后一段
             let name = key.rsplit('/').next().unwrap_or(&key).to_string();
             out.push(StorageObject {
                 url: self.object_url(&key),
                 name,
                 size,
-                modified_secs: 0, // S3 列表不返回该时间；如需请扩展解析 LastModified
+                modified_secs,
             });
         }
         Ok(out)
@@ -1188,5 +1211,56 @@ mod wire_tests {
             .await
             .expect("read 应成功");
         assert!(gone.is_none(), "删除后对象应不存在");
+    }
+
+    /// b284：`ListObjectsV2` 的 `LastModified` 必须解析成真实时间。
+    ///
+    /// 旧实现把 `modified_secs` 写死 0 ⇒ 文件管理页在 S3 档全部显示 `1970-01-01`、
+    /// 按时间排序毫无意义。这里钉住四种形态（规范 RFC3339 / 无时区兜底 / 缺失 / 空串）。
+    #[test]
+    fn contents_last_modified_parses_or_stays_none() {
+        let parse = |xml: &str| -> Option<i64> {
+            let c: Contents = quick_xml::de::from_str(xml).expect("夹具 XML 必须可解析");
+            c.modified_secs()
+        };
+
+        // ① 规范形态（带毫秒 + Z）：与 chrono 独立算出的时间戳一致
+        let expect = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05.000Z")
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            parse(
+                "<Contents><Key>a.png</Key><Size>12</Size><LastModified>2026-01-02T03:04:05.000Z</LastModified></Contents>"
+            ),
+            Some(expect),
+            "规范 RFC3339 必须解析成真实时间戳"
+        );
+
+        // ② 无时区的兼容实现：按 UTC 兜底（不是 None、也不是 0）
+        let expect_naive =
+            chrono::NaiveDateTime::parse_from_str("2026-01-02T03:04:05", "%Y-%m-%dT%H:%M:%S%.f")
+                .unwrap()
+                .and_utc()
+                .timestamp();
+        assert_eq!(
+            parse(
+                "<Contents><Key>a.png</Key><Size>12</Size><LastModified>2026-01-02T03:04:05</LastModified></Contents>"
+            ),
+            Some(expect_naive)
+        );
+
+        // ③ 字段缺失 / ④ 空串：None（界面显示 `-`，不得折成 1970）
+        assert_eq!(
+            parse("<Contents><Key>a.png</Key><Size>12</Size></Contents>"),
+            None,
+            "缺失 LastModified 必须 None"
+        );
+        assert_eq!(
+            parse(
+                "<Contents><Key>a.png</Key><Size>12</Size><LastModified>  </LastModified></Contents>"
+            ),
+            None,
+            "空串必须 None"
+        );
     }
 }

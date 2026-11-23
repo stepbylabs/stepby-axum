@@ -286,27 +286,36 @@ impl SysRoleRepository {
         Ok((rows, total))
     }
 
-    /// B-3：批量取给定角色 ID 中**实际存在**行的 `tenant_id` 列表。
+    /// B-3 / b284：批量取给定角色 ID 中**实际存在且未删除**行的 `(id, tenant_id)` 配对。
     ///
-    /// 供 `sys_user_service::ensure_roles_tenant_allowed` 的租户归属校验使用，
-    /// 替代逐条 `find_by_id` 的 N+1。不存在的 id 不出现在结果中（调用方跳过）。
-    pub async fn tenant_ids_by_ids(&self, ids: &[i64]) -> Result<Vec<i64>, DbErr> {
+    /// 供调用方的两道判据**共用一次查询**：① 存在性（`unresolved_ids` 比对 id 集合）；
+    /// ② 租户归属（`tenant_allowed` 比对 tenant_id）。只回 `tenant_id` 的旧形态让
+    /// ① 形同虚设——它拿资源 id 去比租户 id 集合，正常分配会被误判成"缺失"
+    /// （b284 实测：`role_id=2 / tenant_id=0` ⇒ 2 不在 {0} 里 ⇒ 全量 400）。
+    ///
+    /// 过滤 `del_flag='0'`：已删行的 tenant_id 仍然合法，不过滤会把"分配一个已删除
+    /// 角色"放过去，绑定行照写、读侧不显示 ⇒ 管理员以为已分配、实际静默失效。
+    /// 不存在的 id 不出现在结果中，由调用方按需求点名 400。
+    pub async fn active_id_tenant_pairs(&self, ids: &[i64]) -> Result<Vec<(i64, i64)>, DbErr> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
         SysRole::find()
             .select_only()
+            .column(Column::RoleId)
             .column(Column::TenantId)
+            .filter(Column::DelFlag.eq("0"))
             .filter(Column::RoleId.is_in(ids.to_vec()))
-            .into_tuple::<i64>()
+            .into_tuple::<(i64, i64)>()
             .all(self.base.db())
             .await
     }
 
     /// 批量取 `(role_id, tenant_id)` 配对，**含软删角色**、**不含不存在的 ID**。
     ///
-    /// 为什么不复用 [`Self::tenant_ids_by_ids`]：那条只回租户集合，配对关系丢失，
-    /// 「角色 12 属于 B 租、用户属于 A 租」这类逐条判定无从下手；为什么这里**不**过滤
+    /// 为什么不复用 [`Self::active_id_tenant_pairs`]：那条按 `del_flag='0'` 过滤后只回
+    /// **未删除**角色的配对，而这里要的正是"含软删"的全集——「角色 12 属于 B 租、用户属于 A 租」
+    /// 这类逐条判定无从下手；为什么这里**不**过滤
     /// `del_flag`：授权校验要区分「这个角色存在但已软删」与「这个 ID 从来不是角色」，
     /// 后者必须响亮拒绝（`upsert_admin_grants_conn` 会照原样插入关联行，不拦就是让
     /// **正规 API 自己**制造悬挂链接——读侧取不到角色而静默少授权，界面却写「授权成功」）。

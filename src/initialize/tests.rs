@@ -2888,3 +2888,122 @@ mod tenant_phase3_read_failure_tests {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+/// b284：全新库 / 半初始化库的迁移判据（三态，逐态可证伪）。
+///
+/// 立的案：旧判据只看 `seaql_migrations` 表是否存在。`Migrator::up` 的第一条动作就是
+/// 建这张表，因此**早期迁移失败后的下一次启动会被判成"存量库"而永久跳过**——服务带着
+/// 残缺 schema 起来，日志只剩一句 "检测到存量库，跳过 Migrator::up"，真实原因被埋掉。
+#[cfg(test)]
+mod migrator_state_tests {
+    use super::*;
+    use migration::MigratorTrait;
+    use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+
+    async fn mem_db() -> DatabaseConnection {
+        Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连")
+    }
+
+    async fn table_count(db: &DatabaseConnection, name: &str) -> i64 {
+        let sql =
+            format!("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='{name}'");
+        db.query_one_raw(Statement::from_string(DatabaseBackend::Sqlite, sql))
+            .await
+            .expect("探测表失败")
+            .map(|r| crate::common::raw_cell::required_i64(&r, "n").expect("读计数失败"))
+            .unwrap_or(0)
+    }
+
+    async fn applied_versions(db: &DatabaseConnection) -> std::collections::HashSet<String> {
+        let rows = db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT version FROM seaql_migrations".to_string(),
+            ))
+            .await
+            .expect("读迁移记录失败");
+        rows.iter()
+            .filter_map(|r| {
+                crate::common::raw_cell::optional_str(r, "version")
+                    .ok()
+                    .flatten()
+            })
+            .collect()
+    }
+
+    /// ① 全新库：必须建完全部表，且 applied 覆盖 `Migrator::migrations()` 的全部版本。
+    /// 紧接着再调一次必须走"存量库"分支（幂等：不能重放迁移）。
+    #[tokio::test]
+    async fn fresh_db_migrates_fully_then_skips_on_second_run() {
+        let db = mem_db().await;
+        run_migrator_if_fresh_db(&db)
+            .await
+            .expect("全新库必须迁移成功");
+        assert!(table_count(&db, "sys_user").await > 0, "核心表必须建出来");
+
+        let applied = applied_versions(&db).await;
+        let expected: Vec<String> = migration::Migrator::migrations()
+            .iter()
+            .map(|m| m.name().to_string())
+            .collect();
+        assert!(!expected.is_empty(), "迁移清单不得为空（判据输入坏了）");
+        for v in &expected {
+            assert!(applied.contains(v), "迁移 {v} 未应用 ⇒ 校验函数漏判");
+        }
+
+        run_migrator_if_fresh_db(&db)
+            .await
+            .expect("存量库必须跳过且不报错");
+    }
+
+    /// ② 半初始化库（迁移表在、核心表不在）：必须**补跑**而不是跳过。
+    ///
+    /// 变异点：把判据退回"只看 seaql_migrations"⇒ 本用例在 `sys_user` 断言处必红。
+    #[tokio::test]
+    async fn half_initialized_db_is_repaired_not_skipped() {
+        let db = mem_db().await;
+        // 与 sea-orm 建的同形（version 主键 + applied_at），此时一条记录都没有
+        db.execute_unprepared(
+            "CREATE TABLE seaql_migrations (\
+               version VARCHAR(255) NOT NULL PRIMARY KEY, applied_at INTEGER NOT NULL)",
+        )
+        .await
+        .expect("建迁移记录表");
+        assert_eq!(
+            table_count(&db, "sys_user").await,
+            0,
+            "前置：核心表确实不存在"
+        );
+
+        run_migrator_if_fresh_db(&db)
+            .await
+            .expect("半初始化库必须补跑迁移");
+        assert!(
+            table_count(&db, "sys_user").await > 0,
+            "补跑后核心表必须存在（否则就是旧判据的永久跳过）"
+        );
+    }
+
+    /// ③ 有业务表但迁移记录表缺失：拒绝启动（自动补跑会重放 ALTER 类迁移）。
+    #[tokio::test]
+    async fn business_tables_without_migration_log_refuse_to_start() {
+        let db = mem_db().await;
+        db.execute_unprepared("CREATE TABLE sys_user (user_id INTEGER PRIMARY KEY)")
+            .await
+            .expect("造业务表");
+        let err = run_migrator_if_fresh_db(&db)
+            .await
+            .expect_err("必须拒绝启动");
+        assert!(
+            err.to_string().contains("seaql_migrations"),
+            "错误必须点名缺失的迁移记录表：{err}"
+        );
+        assert_eq!(
+            table_count(&db, "seaql_migrations").await,
+            0,
+            "拒绝启动时不得写出迁移记录表（那会把库变成'看起来已初始化'）"
+        );
+    }
+}

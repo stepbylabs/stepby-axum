@@ -24,6 +24,10 @@ error:
     invalid_param: 请求参数无效
     id_invalid: 参数 ID 不合法
     duplicate: 数据重复，请检查唯一字段
+    dept_missing_or_deleted: "有 %{count} 个部门不存在或已删除（ID: %{ids}），请刷新后重试"
+    post_missing_or_deleted: "有 %{count} 个岗位不存在或已删除（ID: %{ids}），请刷新后重试"
+    role_missing_or_deleted: "有 %{count} 个角色不存在或已删除（ID: %{ids}），请刷新后重试"
+    menu_missing_or_deleted: "有 %{count} 个菜单不存在或已删除（ID: %{ids}），请刷新后重试"
     concurrent_conflict: 同一对象的另一次操作正在进行中，请稍后重试
     concurrent_guard_unavailable: 并发保护暂不可用，本次操作未执行，请稍后重试
     session_owner_unresolved: 会话归属暂时无法确认（用户信息读取失败），请稍后重试

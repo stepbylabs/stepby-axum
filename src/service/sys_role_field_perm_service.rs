@@ -31,7 +31,7 @@
 
 use std::collections::HashSet;
 
-use sea_orm::{DatabaseConnection, EntityTrait};
+use sea_orm::DatabaseConnection;
 
 use crate::common::constants::SUPER_ADMIN_USER_ID;
 use crate::common::error::ServiceError;
@@ -308,14 +308,23 @@ impl SysRoleFieldPermService {
     /// 校验目标角色存在且属当前操作者租户（安全审查轮 1 修复：矩阵读写此前未校验
     /// role_id 归属，租户管理员可枚举自增 role_id 跨租户读写他租户角色的字段配置）。
     /// 404 语义（不区分不存在/越权，防 role_id 探测）；平台操作者（tid=0）恒放行。
+    /// 角色必须存在、未软删，且归属操作者可见租户
+    ///
+    /// b284：原实现用 `find_by_id`（不过滤 `del_flag`）⇒ 给**已删除角色**保存字段权限矩阵
+    /// 照样成功：绑定写进 `sys_role_field_perm`，而角色在管理端已不可见（读侧按 del_flag
+    /// 过滤），配置成了一条"看不见也删不掉"的残留；角色行若被复活/主键复用，隐藏字段会
+    /// 意外生效。与 `SysRoleRepository::find_by_ids` 共用同一软删判据（单一事实源）。
     async fn ensure_role_tenant_allowed(
         &self,
         role_id: i64,
         operator_tid: i64,
     ) -> Result<(), ServiceError> {
-        let role = crate::entity::sys_role::Entity::find_by_id(role_id)
-            .one(&self.db)
+        let role = self
+            .role_repo
+            .find_by_ids(&[role_id])
             .await?
+            .into_iter()
+            .next()
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.common.not_found")))?;
         if !crate::common::tenant::tenant_allowed(operator_tid, role.tenant_id) {
             return Err(ServiceError::not_found(&crate::tr!(

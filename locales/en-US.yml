@@ -24,6 +24,10 @@ error:
     invalid_param: Invalid request parameter
     id_invalid: Invalid ID parameter
     duplicate: Duplicate data, please check unique fields
+    dept_missing_or_deleted: "%{count} department(s) do not exist or have been deleted (IDs: %{ids}); please refresh and retry"
+    post_missing_or_deleted: "%{count} position(s) do not exist or have been deleted (IDs: %{ids}); please refresh and retry"
+    role_missing_or_deleted: "%{count} role(s) do not exist or have been deleted (IDs: %{ids}); please refresh and retry"
+    menu_missing_or_deleted: "%{count} menu item(s) do not exist or have been deleted (IDs: %{ids}); please refresh and retry"
     concurrent_conflict: Another operation on the same object is in progress; please retry later
     concurrent_guard_unavailable: Concurrency protection is unavailable; this operation was not executed, please retry later
     session_owner_unresolved: Unable to confirm the session owner right now (user lookup failed); please retry later

@@ -455,13 +455,21 @@ async fn it_data_scope_rejects_cross_tenant_dept_ids() {
         .expect_err("跨租部门必须拒绝");
     assert_eq!(err.code, 403, "跨租部门必须是 forbidden，实际: {err:?}");
 
-    // ② 不存在的部门 id 不参与校验（跳过语义），不得因此报错——旧端口径一致
+    // ② 不存在的部门 id ⇒ 400 并**点名**（b284 从"跳过"收紧）。
+    //
+    // 旧口径是"缺失 id 不参与校验、整批照写"：绑定行落进 `sys_role_dept`，
+    // 而读侧按 `del_flag='0'` 取部门 ⇒ 这条限制看不见也删不掉，管理员以为已限制、
+    // 实际数据范围里少了一个部门（fail-open 方向）。现在与「先存在后归属」同一条链：
+    // 缺失 ⇒ 400（点名 id），跨租 ⇒ 403。
     let missing = service
         .update_data_scope(dto(vec![999999]), "it", TID_A)
-        .await;
+        .await
+        .expect_err("不存在的部门 id 必须拒绝");
+    assert_eq!(missing.code, 400, "应为 400，实际: {missing:?}");
     assert!(
-        missing.is_ok(),
-        "不存在的部门 id 应跳过而非报错: {missing:?}"
+        missing.message.contains("999999"),
+        "必须点名缺失的部门 id：{}",
+        missing.message
     );
 
     // ③ 平台操作者（tid=0）绑定他租部门 ⇒ 放行（平台代管能力不被误伤）

@@ -452,3 +452,175 @@ async fn test_b225_import_resolves_tenant_and_dept_scope() {
         "歧义行不得落库（否则就是静默写进某个租户）"
     );
 }
+
+/// W6 回归锁（b284）：分配的部门/岗位/角色必须**真实存在且未删除**
+///
+/// 原实现 `tenant_ids_by_ids` 不过滤 `del_flag`、且调用方拿"查回的租户集合"做校验：
+/// 已删行的 tenant_id 仍然合法 ⇒ 放行；完全不存在的 id 查不到租户 ⇒ 也被放行。
+/// 两种都会写出"读侧看不见"的绑定（详情 dept 为空、roleGroup 缺项、数据权限
+/// 按部门子树查不到该用户），管理员以为已分配、实际静默失效。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_user_and_role_assignments_reject_missing_or_deleted_ids() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+    let ctx = TestContext::new().await;
+    let db = &ctx.state.db;
+
+    // 三行软删资源（del_flag='2'）+ 一行从未存在
+    for sql in [
+        "INSERT OR IGNORE INTO sys_dept (dept_id, dept_name, tenant_id, del_flag) VALUES (9711, 'it_b284_deleted_dept', 0, '2')",
+        "INSERT OR IGNORE INTO sys_post (post_id, post_code, post_name, tenant_id, del_flag) VALUES (9712, 'it_b284_del_post', 'it_b284_del_post', 0, '2')",
+        "INSERT OR IGNORE INTO sys_role (role_id, role_name, role_key, role_sort, tenant_id, del_flag) VALUES (9713, 'it_b284_del_role', 'it_b284_del_role', 50, 0, '2')",
+    ] {
+        db.execute_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            sql.to_string(),
+        ))
+        .await
+        .expect("插入软删资源失败");
+    }
+
+    let post = |body: serde_json::Value| {
+        let ctx = &ctx;
+        async move {
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri("/system/user")
+                .header("authorization", format!("Bearer {}", ctx.token))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("构造请求失败");
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from((ctx.peer_ip, 4321))));
+            ctx.send_raw(req).await
+        }
+    };
+
+    let base = |dept: i64| {
+        serde_json::json!({
+            "deptId": dept,
+            "userName": "it_b284_missing",
+            "nickName": "缺失资源用例",
+            "password": "Stepby@12345",
+            "status": "0"
+        })
+    };
+
+    // ① 已软删部门 ⇒ 400 且点名部门
+    let (status, v) = post(base(9711)).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "已删部门必须 400，实际: {v}"
+    );
+    assert!(
+        v["msg"].as_str().unwrap_or_default().contains("部门"),
+        "错误必须点名部门：{v}"
+    );
+
+    // ② 从未存在的部门 ⇒ 同样 400（不是"跳过"）
+    let (status, v) = post(base(999_999)).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "不存在的部门必须 400，实际: {v}"
+    );
+
+    // ③ 已软删角色 / 岗位 ⇒ 400
+    let mut b = base(103);
+    b["roleIds"] = serde_json::json!([9713]);
+    let (status, v) = post(b).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "已删角色必须 400，实际: {v}"
+    );
+    assert!(
+        v["msg"].as_str().unwrap_or_default().contains("角色"),
+        "错误必须点名角色：{v}"
+    );
+
+    let mut b = base(103);
+    b["postIds"] = serde_json::json!([9712]);
+    let (status, v) = post(b).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "已删岗位必须 400，实际: {v}"
+    );
+    assert!(
+        v["msg"].as_str().unwrap_or_default().contains("岗位"),
+        "错误必须点名岗位：{v}"
+    );
+}
+
+/// W6 正例回归锁（b284）：**合法的**部门/角色/岗位分配必须成功
+///
+/// 为什么必须有这条：上面三条负例在「存在性判据拿资源 id 去比租户 id」的错误实现下
+/// **全部通过**——请求 `role_id=9713` 而租户 `0`，`unresolved_ids([9713],[0])` 恒非空
+/// ⇒ 一律 400，负例期望的正是 400，于是 P0 级"正常分配全量 400"被三条绿灯完美掩盖。
+/// 只有正例能把这种"判据方向反了"的缺陷暴露出来。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_user_assignment_with_valid_ids_succeeds() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+    let ctx = TestContext::new().await;
+    let db = &ctx.state.db;
+
+    // 从**真实种子**里取同租（平台 0）的部门/角色/岗位，不写死 id
+    let pick = |sql: &'static str| {
+        let db = db.clone();
+        async move {
+            db.query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                sql.to_string(),
+            ))
+            .await
+            .expect("查询种子资源失败")
+            .map(|row| row.try_get::<i64>("", "id").expect("取 id 失败"))
+        }
+    };
+    let dept = pick(
+        "SELECT dept_id AS id FROM sys_dept WHERE del_flag='0' AND tenant_id=0 ORDER BY dept_id LIMIT 1",
+    )
+    .await
+    .expect("种子库必须有平台部门");
+    let role = pick(
+        "SELECT role_id AS id FROM sys_role WHERE del_flag='0' AND tenant_id=0 ORDER BY role_id LIMIT 1",
+    )
+    .await
+    .expect("种子库必须有平台角色");
+    let post = pick(
+        "SELECT post_id AS id FROM sys_post WHERE del_flag='0' AND tenant_id=0 ORDER BY post_id LIMIT 1",
+    )
+    .await;
+
+    let mut body = serde_json::json!({
+        "deptId": dept,
+        "userName": "it_b284_valid",
+        "nickName": "合法分配用例",
+        "password": "Stepby@12345",
+        "status": "0",
+        "roleIds": [role]
+    });
+    if let Some(post) = post {
+        body["postIds"] = serde_json::json!([post]);
+    }
+
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri("/system/user")
+        .header("authorization", format!("Bearer {}", ctx.token))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("构造请求失败");
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from((ctx.peer_ip, 4321))));
+    let (status, v) = ctx.send_raw(req).await;
+
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "合法部门/角色/岗位必须建号成功（b284 的判据方向错误会让这里 400）：{v}"
+    );
+}

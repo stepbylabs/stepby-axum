@@ -1732,12 +1732,23 @@ impl SysUserService {
         let Some(dept_id) = dept_id else {
             return Ok(fallback_tid);
         };
+        // b284：必须过滤软删（复用 `find_by_ids` 的 del_flag 判据，不另写一份）。
+        // 旧实现走 `base().find_by_id`，已删部门的 tenant_id 仍合法 ⇒ 放行，
+        // 结果是用户的 dept_id 指向一行读侧查不到的部门（详情 dept 为空、
+        // 按部门子树的数据权限也查不到该用户）。
         let dept = self
             .dept_repo
-            .base()
-            .find_by_id(dept_id)
+            .find_by_ids(vec![dept_id])
             .await?
-            .ok_or_else(|| ServiceError::bad_request(&crate::tr!("error.dept.not_found")))?;
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                ServiceError::bad_request(&crate::tr!(
+                    "error.common.dept_missing_or_deleted",
+                    count = 1,
+                    ids = dept_id.to_string()
+                ))
+            })?;
         Ok(dept.tenant_id)
     }
 
@@ -1763,10 +1774,6 @@ impl SysUserService {
         Ok(rows.into_iter().collect())
     }
 
-    /// 越权防护（B-3）：`rows` 为「该批资源实际存在行的 tenant_id 列表」。
-    /// 逐条 `find_by_id` 的 N+1 已由各 repo 的批量方法消除，此处只做判定。
-    /// 语义与旧逐条版本一致：不存在的 ID 不在 `rows` 中（跳过不报错），
-    /// 只要存在**任一** 异租户行即 403（fail-closed）。
     fn assert_tenant_allowed(operator_tid: i64, tenant_ids: &[i64]) -> Result<(), ServiceError> {
         for tid in tenant_ids {
             if !crate::common::tenant::tenant_allowed(operator_tid, *tid) {
@@ -1787,8 +1794,21 @@ impl SysUserService {
         let Some(ids) = role_ids else {
             return Ok(());
         };
-        // B-3：一次批量查询取回租户集合，替代逐条 find_by_id
-        let tids = self.role_repo.tenant_ids_by_ids(ids).await?;
+        // B-3：一次批量查询取回 (id, tenant_id) 配对，替代逐条 find_by_id
+        let pairs = self.role_repo.active_id_tenant_pairs(ids).await?;
+        // 判据必须比**资源 id**：只比 tenant_id 会把"role_id=2 属租户 0"误判成缺失
+        let resolved: Vec<i64> = pairs.iter().map(|(id, _)| *id).collect();
+        let tids: Vec<i64> = pairs.iter().map(|(_, tid)| *tid).collect();
+        // b284：不存在的 / 已软删的 id 必须显式拒绝——静默接受 = 写一条读侧看不见的授权，
+        // 用户以为自己有该角色，实际没有；文案点名缺失 id，管理员可直接对照表单修正
+        let missing = crate::common::batch_ids::unresolved_ids(ids, &resolved);
+        if !missing.is_empty() {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.common.role_missing_or_deleted",
+                count = missing.len(),
+                ids = crate::common::batch_ids::format_ids_for_error(&missing)
+            )));
+        }
         Self::assert_tenant_allowed(operator_tid, &tids)
     }
 
@@ -1890,8 +1910,20 @@ impl SysUserService {
         let Some(ids) = dept_ids else {
             return Ok(());
         };
-        // B-3：一次批量查询取回租户集合，替代逐条 find_by_id
-        let tids = self.dept_repo.tenant_ids_by_ids(ids).await?;
+        // B-3：一次批量查询取回 (id, tenant_id) 配对，替代逐条 find_by_id
+        let pairs = self.dept_repo.active_id_tenant_pairs(ids).await?;
+        // 判据必须比**资源 id**：只比 tenant_id 会把"role_id=2 属租户 0"误判成缺失
+        let resolved: Vec<i64> = pairs.iter().map(|(id, _)| *id).collect();
+        let tids: Vec<i64> = pairs.iter().map(|(_, tid)| *tid).collect();
+        // b284：缺失/已软删 ⇒ 400（否则绑定行照写、读侧不显示，部门与数据权限静默失效）
+        let missing = crate::common::batch_ids::unresolved_ids(ids, &resolved);
+        if !missing.is_empty() {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.common.dept_missing_or_deleted",
+                count = missing.len(),
+                ids = crate::common::batch_ids::format_ids_for_error(&missing)
+            )));
+        }
         Self::assert_tenant_allowed(operator_tid, &tids)
     }
 
@@ -1911,8 +1943,20 @@ impl SysUserService {
         let Some(ids) = post_ids else {
             return Ok(());
         };
-        // B-3：一次批量查询取回租户集合，替代逐条 find_by_id
-        let tids = self.post_repo.tenant_ids_by_ids(ids).await?;
+        // B-3：一次批量查询取回 (id, tenant_id) 配对，替代逐条 find_by_id
+        let pairs = self.post_repo.active_id_tenant_pairs(ids).await?;
+        // 判据必须比**资源 id**：只比 tenant_id 会把"role_id=2 属租户 0"误判成缺失
+        let resolved: Vec<i64> = pairs.iter().map(|(id, _)| *id).collect();
+        let tids: Vec<i64> = pairs.iter().map(|(_, tid)| *tid).collect();
+        // b284：缺失/已软删 ⇒ 400（岗位绑定静默失效同部门）
+        let missing = crate::common::batch_ids::unresolved_ids(ids, &resolved);
+        if !missing.is_empty() {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.common.post_missing_or_deleted",
+                count = missing.len(),
+                ids = crate::common::batch_ids::format_ids_for_error(&missing)
+            )));
+        }
         Self::assert_tenant_allowed(operator_tid, &tids)
     }
 
@@ -2202,9 +2246,15 @@ impl SysUserService {
 
         // 多租户 Phase 2：主部门变更时 tenant_id 联动重算（dept 树根=租户）
         // 编辑：无主部门时维持用户现有归属（清空部门不得把用户搬去平台租户）
-        let new_tenant_id = self
-            .resolve_user_tenant(dto.dept_id, existing.tenant_id)
-            .await?;
+        //
+        // b284：主部门**没换**就不重解析。历史数据可能挂在已删部门上——重解析会让
+        // "改昵称/停用"这类与部门无关的编辑一起失败，而它并没有产生新的坏绑定。
+        let new_tenant_id = if dto.dept_id == existing.dept_id {
+            existing.tenant_id
+        } else {
+            self.resolve_user_tenant(dto.dept_id, existing.tenant_id)
+                .await?
+        };
         // 越权防护：主部门变更后的新归属必须与 operator 同租户
         if dto.dept_id.is_some()
             && !crate::common::tenant::tenant_allowed(operator_tid, new_tenant_id)

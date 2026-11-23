@@ -15,53 +15,143 @@ use std::sync::Arc;
 /// 初始化编排模块
 pub struct AppInitializer;
 
-/// 全新库检测 + 自动迁移：seaql_migrations 表不存在（空库）时执行 Migrator::up。
+/// 全新库 / **半初始化库**检测 + 自动迁移。
 ///
 /// 背景：此前全新库初始化无自动化路径（deployment.md 的 `cd migration && cargo run` 已过时——
 /// migration crate 无 bin target），空库直接启动会因缺基础表失败。本兜底使「拷贝配置 -> 启动后端」
-/// 即可完成全新部署；存量库（seaql_migrations 存在）维持「启动不跑 Migrator::up」的架构约定不变。
+/// 即可完成全新部署；存量库维持「启动不跑 Migrator::up」的架构约定不变。
+///
+/// ## 判据为什么从"迁移表存在"改成"核心业务表存在"（b284）
+///
+/// `Migrator::up` 的第一条动作就是建 `seaql_migrations`，然后逐条执行迁移。一旦它在
+/// **早期迁移**上失败（磁盘满 / 权限 / 方言差异），库就停在"迁移表在、业务表不在"的形状。
+/// 旧判据只看迁移表 ⇒ 下一次启动判定为存量库 ⇒ **永久跳过**，服务带着残缺 schema 起来：
+/// 第一个报错变成"表不存在"，与真正原因（迁移失败）无关，运维会去查 SQL 而不是查失败的那次启动。
+/// 实测形态：`docker compose up` 首次失败后重启，日志里只剩 `info 检测到存量库，跳过 Migrator::up`。
+///
+/// 三态判据（每一态都可证伪，不允许折叠）：
+/// - 迁移表在 + 核心表在 ⇒ 存量库，跳过（升级路径不变：新版本新增迁移仍由部署动作执行）
+/// - 迁移表在 + 核心表不在 ⇒ **半初始化**，补跑 `Migrator::up`（sea-orm 对已应用版本幂等）
+/// - 迁移表不在 + 核心表在 ⇒ **拒绝启动**：迁移记录被删而业务表还在，自动补跑会重放
+///   `ALTER TABLE ADD COLUMN` 一类无守卫迁移，比停下来更危险
+/// - 两者都不在 ⇒ 全新库，全量建表
 async fn run_migrator_if_fresh_db(db: &DatabaseConnection) -> anyhow::Result<()> {
+    let has_migrations = table_exists(db, "seaql_migrations").await?;
+    let has_core = table_exists(db, "sys_user").await?;
+
+    match (has_migrations, has_core) {
+        (true, true) => {
+            tracing::info!(
+                "检测到存量库（seaql_migrations + sys_user 均存在），跳过 Migrator::up（启动不跑迁移）"
+            );
+            Ok(())
+        }
+        (true, false) => {
+            tracing::warn!(
+                "检测到**半初始化库**（seaql_migrations 存在但 sys_user 缺失）——\
+                 上一次 Migrator::up 在早期迁移上失败过。本次补跑（已应用版本幂等跳过）"
+            );
+            run_up_and_verify(db).await
+        }
+        (false, true) => Err(anyhow::anyhow!(
+            "库内已有业务表（sys_user）但迁移记录表 seaql_migrations 缺失：\
+             自动补跑会重放 ALTER 类迁移，拒绝启动。请人工确认该库来源后，\
+             要么恢复迁移记录、要么用备份重建"
+        )),
+        (false, false) => {
+            tracing::info!(
+                "检测到全新库（无 seaql_migrations / sys_user），执行 Migrator::up 全量建表 + 基础种子..."
+            );
+            run_up_and_verify(db).await
+        }
+    }
+}
+
+/// 表是否存在（三方言统一）。
+async fn table_exists(db: &DatabaseConnection, table: &str) -> anyhow::Result<bool> {
     let backend = db.get_database_backend();
+    // 表名是编译期字面量（本函数只被上面的两个常量调用），不接受外部输入。
     let sql = match backend {
         DatabaseBackend::Sqlite => {
-            "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='seaql_migrations'"
+            format!("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='{table}'")
         }
-        DatabaseBackend::Postgres => {
-            "SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_name = 'seaql_migrations'"
-        }
-        DatabaseBackend::MySql => {
-            "SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'seaql_migrations'"
-        }
+        DatabaseBackend::Postgres => format!(
+            "SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_name = '{table}'"
+        ),
+        DatabaseBackend::MySql => format!(
+            "SELECT COUNT(*) AS n FROM information_schema.tables \
+             WHERE table_schema = DATABASE() AND table_name = '{table}'"
+        ),
         backend => unreachable!("unknown backend: {backend:?}"),
     };
     let row = db
-        .query_one_raw(Statement::from_string(backend, sql.to_string()))
+        .query_one_raw(Statement::from_string(backend, sql))
         .await
-        .map_err(|e| anyhow::anyhow!("探测 seaql_migrations 失败: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("探测表 {table} 失败: {}", e))?;
     // 这个计数决定"跑不跑 Migrator::up"，读不出来时**两个方向都不能默认**：
     // 折成 0 ⇒ 对存量库跑全量迁移（`ALTER TABLE ADD COLUMN` 无守卫的那几条会二次生效），
     // 折成"非 0" ⇒ 全新库永不建表。两侧都不可逆 ⇒ 一律中止启动，让运维看见这一条。
     let n = match row {
-        Some(r) => crate::common::raw_cell::required_i64(&r, "n").map_err(|e| {
-            anyhow::anyhow!("seaql_migrations 计数无法判定库新旧，跳过迁移判定: {e}")
-        })?,
+        Some(r) => crate::common::raw_cell::required_i64(&r, "n")
+            .map_err(|e| anyhow::anyhow!("表 {table} 存在性无法判定，跳过迁移判定: {e}"))?,
         None => {
             return Err(anyhow::anyhow!(
-                "探测 seaql_migrations 返回空结果集（COUNT(*) 恒有一行）⇒ 无法判定库新旧，\
+                "探测表 {table} 返回空结果集（COUNT(*) 恒有一行）⇒ 无法判定库新旧，\
                  不得据此决定 Migrator::up 跑或不跑"
             ));
         }
     };
-    if n > 0 {
-        tracing::info!("检测到存量库（seaql_migrations 存在），跳过 Migrator::up（启动不跑迁移）");
-        return Ok(());
-    }
-    tracing::info!("检测到全新库（无 seaql_migrations），执行 Migrator::up 全量建表 + 基础种子...");
+    Ok(n > 0)
+}
+
+/// 跑 `Migrator::up` 并**断言跑完**（b284）。
+///
+/// `up` 返回 `Ok` 只证明"它认为没有待应用的迁移了"，不证明"库里有全部版本"——
+/// 迁移记录被部分删除、或 `up` 内部按版本跳过时，两者会分叉。这里把不变式写成判据：
+/// **applied 集合必须覆盖 `Migrator::migrations()` 的全部版本名**，缺一个就点名拒绝启动。
+async fn run_up_and_verify(db: &DatabaseConnection) -> anyhow::Result<()> {
     use migration::MigratorTrait;
-    migration::Migrator::up(db, None)
+    migration::Migrator::up(db, None).await.map_err(|e| {
+        anyhow::anyhow!(
+            "Migrator::up 失败: {e}。若本次是首次部署，修好根因后可直接重启——\
+                 缺失核心表时启动会再次进入迁移分支（不会因为迁移表已建就永久跳过）"
+        )
+    })?;
+
+    let backend = db.get_database_backend();
+    let rows = db
+        .query_all_raw(Statement::from_string(
+            backend,
+            "SELECT version FROM seaql_migrations".to_string(),
+        ))
         .await
-        .map_err(|e| anyhow::anyhow!("全新库 Migrator::up 失败: {}", e))?;
-    tracing::info!("全新库自动迁移完成");
+        .map_err(|e| anyhow::anyhow!("读取 seaql_migrations 失败: {}", e))?;
+    let applied: std::collections::HashSet<String> = rows
+        .iter()
+        .filter_map(|r| {
+            crate::common::raw_cell::optional_str(r, "version")
+                .ok()
+                .flatten()
+        })
+        .collect();
+    let expected: Vec<String> = migration::Migrator::migrations()
+        .iter()
+        .map(|m| m.name().to_string())
+        .collect();
+    let missing: Vec<&String> = expected.iter().filter(|v| !applied.contains(*v)).collect();
+    if !missing.is_empty() {
+        return Err(anyhow::anyhow!(
+            "迁移未跑完：{} / {} 个版本已应用，缺 {:?}。拒绝带着残缺 schema 启动",
+            applied.len(),
+            expected.len(),
+            &missing[..missing.len().min(5)]
+        ));
+    }
+    tracing::info!(
+        "迁移完成并已校验：{}/{} 个版本全部应用",
+        applied.len(),
+        expected.len()
+    );
     Ok(())
 }
 

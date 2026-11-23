@@ -113,7 +113,9 @@ pub async fn list(
         )
         .await?;
 
-    let mut files: Vec<FileInfo> = Vec::new();
+    // 排序键与展示串一起收集：`None`（存储后端不提供时间）必须排在最后，
+    // 不能靠字符串 "-" 参与字典序比较（b284）
+    let mut files: Vec<(Option<i64>, FileInfo)> = Vec::new();
     for obj in objects {
         let ext = std::path::Path::new(&obj.name)
             .extension()
@@ -136,30 +138,45 @@ pub async fn list(
             continue;
         }
 
-        let modified = chrono::DateTime::<chrono::Local>::from(
-            std::time::UNIX_EPOCH + std::time::Duration::from_secs(obj.modified_secs as u64),
-        )
-        .format("%Y-%m-%d %H:%M:%S")
-        .to_string();
+        // b284：`modified_secs` 为 `None`（S3 兼容存储未给 LastModified）时显示 `-`，
+        // 旧实现写死 0 ⇒ 全部显示 `1970-01-01`，用户以为文件是 1970 年上传的
+        let modified = obj
+            .modified_secs
+            .map(|secs| {
+                chrono::DateTime::<chrono::Local>::from(
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs.max(0) as u64),
+                )
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+            })
+            .unwrap_or_else(|| "-".to_string());
 
-        files.push(FileInfo {
-            file_name: obj.name.clone(),
-            file_size: obj.size,
-            file_size_str: format_file_size(obj.size),
-            ext,
-            url: obj.url,
-            last_modified: modified,
-        });
+        files.push((
+            obj.modified_secs,
+            FileInfo {
+                file_name: obj.name.clone(),
+                file_size: obj.size,
+                file_size_str: format_file_size(obj.size),
+                ext,
+                url: obj.url,
+                last_modified: modified,
+            },
+        ));
     }
 
-    // 按修改时间倒序
-    files.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
+    // 按修改时间倒序；未知时间排最后（`None` 与任何 `Some` 比较都判为"更旧"）
+    files.sort_by(|a, b| match (a.0, b.0) {
+        (Some(x), Some(y)) => y.cmp(&x),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
     let total = files.len() as u64;
     // 内存切片：`offset` 已由单一事实源饱和到 `i64::MAX`，这里只需保证区间合法
     // （深到不存在的页 ⇒ start==end==len ⇒ drain 返回空集，与 DB 分页语义一致）
     let start = (offset as usize).min(files.len());
     let end = start.saturating_add(page_size as usize).min(files.len());
-    let rows = files.drain(start..end).collect();
+    let rows = files.drain(start..end).map(|(_, info)| info).collect();
 
     Ok(AjaxResult::success(FileListResponse { rows, total }))
 }

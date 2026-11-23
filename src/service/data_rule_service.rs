@@ -296,7 +296,20 @@ impl DataRuleService {
             return Ok(());
         }
         let repo = crate::repository::sys_role::SysRoleRepository::new((*self.db).clone());
-        let tids = repo.tenant_ids_by_ids(role_ids).await?;
+        let pairs = repo.active_id_tenant_pairs(role_ids).await?;
+        // 存在性判据必须比**角色 id**（比 tenant_id 会把正常角色误判成缺失）
+        let resolved: Vec<i64> = pairs.iter().map(|(id, _)| *id).collect();
+        let tids: Vec<i64> = pairs.iter().map(|(_, tid)| *tid).collect();
+        // b284：缺失/已软删的角色不得静默跳过——规则绑定是声明，写进去读侧看不见，
+        // 规则对所有人生效或完全不生效都说不清（数据面被悄悄改写）。
+        let missing = crate::common::batch_ids::unresolved_ids(role_ids, &resolved);
+        if !missing.is_empty() {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.common.role_missing_or_deleted",
+                count = missing.len(),
+                ids = crate::common::batch_ids::format_ids_for_error(&missing)
+            )));
+        }
         for tid in &tids {
             if !crate::common::tenant::tenant_allowed(operator_tid, *tid) {
                 return Err(ServiceError::forbidden(&crate::tr!(

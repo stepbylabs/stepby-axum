@@ -54,8 +54,12 @@ pub struct StorageObject {
     pub name: String,
     /// 字节数
     pub size: u64,
-    /// 修改时间（UNIX 秒）
-    pub modified_secs: i64,
+    /// 修改时间（UNIX 秒）；`None` = 该后端不提供（不得折成 0 —— 那是 1970）
+    ///
+    /// b284：#5 S3 的 `ListObjectsV2` 本来返回 `LastModified`，旧实现注释写着
+    /// "如需请扩展解析"却把值写死 0 ⇒ 文件管理页在 S3 档全部显示 `1970-01-01`、
+    /// 按时间排序毫无意义。现在解析出来，解析不到才是 `None`（界面显示 `-`）。
+    pub modified_secs: Option<i64>,
     /// 可访问 URL
     pub url: String,
 }

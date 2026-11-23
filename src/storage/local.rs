@@ -117,8 +117,8 @@ impl StorageBackend for LocalBackend {
         url_prefix: &str,
     ) -> Result<Vec<StorageObject>, AppError> {
         let dir = dir_path(dir, tenant_id).await;
-        let entries: Vec<(String, u64, i64)> =
-            tokio::task::spawn_blocking(move || -> std::io::Result<Vec<(String, u64, i64)>> {
+        let entries: Vec<(String, u64, Option<i64>)> = tokio::task::spawn_blocking(
+            move || -> std::io::Result<Vec<(String, u64, Option<i64>)>> {
                 if !dir.exists() {
                     return Ok(Vec::new());
                 }
@@ -135,15 +135,15 @@ impl StorageBackend for LocalBackend {
                         .modified()
                         .ok()
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-                        .unwrap_or(0);
+                        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
                     result.push((name, size, modified));
                 }
                 Ok(result)
-            })
-            .await
-            .map_err(|_| AppError::internal(&crate::tr!("error.file.list_task_failed")))?
-            .map_err(|_| AppError::internal(&crate::tr!("error.file.list_failed")))?;
+            },
+        )
+        .await
+        .map_err(|_| AppError::internal(&crate::tr!("error.file.list_task_failed")))?
+        .map_err(|_| AppError::internal(&crate::tr!("error.file.list_failed")))?;
 
         let prefix = crate::storage::tenant_scoped_path(url_prefix, tenant_id);
         let prefix = prefix.trim_end_matches('/');

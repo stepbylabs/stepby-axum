@@ -54,6 +54,45 @@ use std::collections::HashSet;
 /// 否则 SQLite 直接报 "too many SQL variables"、PG/MySQL 生成巨量参数列表。
 pub const IN_CHUNK: usize = 900;
 
+/// 请求集里**未解析到任何行**的 id（去重后升序，b284）
+///
+/// 用途：从属 id 归属校验（部门/岗位/角色/规则）在批量查询后必须知道"哪些 id 根本没
+/// 查到"。这些 id 有两种成因——从未存在、已软删——对调用方是同一件事：**不能静默接受**。
+/// 分配关系是声明（"这个用户属于部门 X"），静默接受一个不存在的 id，读侧过滤后关系
+/// 不生效，管理员以为已分配、实际没有；数据范围场景更糟：不存在的部门让"限制"变成
+/// 空约束，是 fail-open 方向。判据交给调用方（各资源自己的 400 文案）。
+///
+/// 去重是必须的：`{7,7}` 传入时"缺失数"不能算 2（与 b130 的"原始长度当分母"同族陷阱）。
+pub fn unresolved_ids(requested: &[i64], resolved: &[i64]) -> Vec<i64> {
+    let mut uniq = requested.to_vec();
+    uniq.sort_unstable();
+    uniq.dedup();
+    let resolved: HashSet<i64> = resolved.iter().copied().collect();
+    uniq.into_iter()
+        .filter(|id| !resolved.contains(id))
+        .collect()
+}
+
+/// 错误文案里点名缺失 id：最多列 [`MAX_LISTED_IDS`] 个，其余以 `…` 收尾（b284）。
+///
+/// 为什么要**点名**而不是只回数量：管理员看到"有 1 个角色不存在"却不知道是哪一个，
+/// 只能靠猜或重试；点名后可以直接对照表单修正（既有测试
+/// `test_missing_role_rejects_whole_batch_with_no_rows_written` 钉的就是这条契约）。
+/// 上限防止 500 个 id 拼成一条不可读的 400 响应体。
+pub const MAX_LISTED_IDS: usize = 10;
+
+pub fn format_ids_for_error(ids: &[i64]) -> String {
+    let mut shown: Vec<String> = ids
+        .iter()
+        .take(MAX_LISTED_IDS)
+        .map(|i| i.to_string())
+        .collect();
+    if ids.len() > MAX_LISTED_IDS {
+        shown.push("…".to_string());
+    }
+    shown.join(", ")
+}
+
 /// 去重并保留首次出现的顺序（O(n)）。
 pub fn dedupe_preserving_order(ids: &[i64]) -> Vec<i64> {
     let mut seen = HashSet::with_capacity(ids.len());
@@ -72,6 +111,48 @@ mod tests {
     use std::path::Path;
 
     use super::dedupe_preserving_order;
+    use super::format_ids_for_error;
+    use super::unresolved_ids;
+
+    /// b284：错误文案点名缺失 id——列表有上限，超出以 `…` 收尾（防止 500 个 id
+    /// 拼成一条不可读的 400 响应体），且空集不得渲染成空串加逗号。
+    #[test]
+    fn format_ids_for_error_caps_long_lists() {
+        assert_eq!(format_ids_for_error(&[]), "");
+        assert_eq!(format_ids_for_error(&[7]), "7");
+        assert_eq!(format_ids_for_error(&[7, 9, 11]), "7, 9, 11");
+        let many: Vec<i64> = (1..=25).collect();
+        let got = format_ids_for_error(&many);
+        assert!(got.starts_with("1, 2, 3, 4, 5, 6, 7, 8, 9, 10"), "{got}");
+        assert!(got.ends_with('…'), "超上限必须以省略号收尾：{got}");
+        assert!(!got.contains("11"), "第 11 个及以后不得出现：{got}");
+        // 恰好上限：不省略
+        let exact: Vec<i64> = (1..=10).collect();
+        assert_eq!(
+            format_ids_for_error(&exact),
+            "1, 2, 3, 4, 5, 6, 7, 8, 9, 10"
+        );
+    }
+
+    /// b284：缺失 id 的计算必须**去重**（`{7,7}` 传两次时缺失数是 1 不是 2）。
+    ///
+    /// 这条判据的反面是本轮实测到的一个真缺陷：调用方曾把「租户 id 集合」当
+    /// 「已解析的资源 id 集合」传进来（`role_id=2` 属 `tenant_id=0` ⇒ 2 不在 {0} 里），
+    /// 导致**正常分配全部被判缺失 400**。所以这里同时钉住"比的是 id 集合"这一语义。
+    #[test]
+    fn unresolved_ids_dedupes_and_compares_like_for_like() {
+        assert_eq!(unresolved_ids(&[], &[]), Vec::<i64>::new());
+        assert_eq!(unresolved_ids(&[1, 2, 3], &[1, 2, 3]), Vec::<i64>::new());
+        assert_eq!(unresolved_ids(&[3, 1, 2], &[1, 2, 3]), Vec::<i64>::new());
+        assert_eq!(unresolved_ids(&[1, 2, 3], &[1, 3]), vec![2]);
+        // 去重：同一 id 请求两次只算一个缺失
+        assert_eq!(unresolved_ids(&[7, 7], &[]), vec![7]);
+        assert_eq!(unresolved_ids(&[5, 9, 5, 9], &[5]), vec![9]);
+        // 升序输出（错误文案只回数量，但顺序稳定便于测试与日志比对）
+        assert_eq!(unresolved_ids(&[9, 3, 5], &[]), vec![3, 5, 9]);
+        // 空请求集恒为空（不得因"没有请求"被判缺失）
+        assert_eq!(unresolved_ids(&[], &[1, 2]), Vec::<i64>::new());
+    }
 
     #[test]
     fn dedupe_keeps_first_seen_order() {
@@ -476,5 +557,69 @@ mod tests {
                 .join("src/service")
                 .is_dir()
         );
+    }
+
+    /// b284 形状锁：从属 id 的**存在性判据必须比资源 id**，不得比 tenant_id。
+    ///
+    /// 立的案：`tenant_ids_by_ids` 只回 `tenant_id` 列表（丢配对），调用方若拿它当
+    /// "已解析 id 集合"去比 `unresolved_ids`，就是把资源 id 和租户 id 混为一谈——
+    /// `role_id=2 / tenant_id=0` ⇒ 2 不在 {0} 里 ⇒ **正常分配全量 400**
+    /// （本轮实测：三条负例集成测试全绿、正例根本不存在，假绿得毫无征兆）。
+    ///
+    /// 判据三条：
+    /// ① 生产码里不得再出现旧方法的**调用**（`.tenant_ids_by_ids(`）——它已被
+    ///    `active_id_tenant_pairs` 取代，留着就还能被下一个人误用；
+    /// ② 每处 `unresolved_ids(` 的调用文件必须同时出现 `resolved` 变量（存在性判定
+    ///    只用解析结果，不用租户集合）；
+    /// ③ 配对查询与存在性判定的文件集合必须重合（谁查谁判，不允许"查了却没人判"）。
+    #[test]
+    fn existence_checks_compare_resource_ids_not_tenant_ids() {
+        let all = prod_files(&Scan::default());
+        require_volume(&all, 350, 40_000, "从属 id 存在性形状锁");
+        let scoped: Vec<(String, String)> = all
+            .iter()
+            .filter(|f| f.rel.starts_with("src/service/") || f.rel.starts_with("src/repository/"))
+            .map(|f| (f.rel.clone(), f.text()))
+            .collect();
+
+        let stale: Vec<&str> = scoped
+            .iter()
+            .filter(|(_, text)| text.contains(".tenant_ids_by_ids("))
+            .map(|(rel, _)| rel.as_str())
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "仍在调用只回 tenant_id 的旧方法（无法支撑存在性判定）：{stale:?}"
+        );
+
+        let judges: Vec<&str> = scoped
+            .iter()
+            .filter(|(_, text)| text.contains("unresolved_ids("))
+            .map(|(rel, _)| rel.as_str())
+            .collect();
+        assert!(
+            !judges.is_empty(),
+            "采集面里一处存在性判定都没有 ⇒ 判据空转（不是通过）"
+        );
+        let fetchers: Vec<&str> = scoped
+            .iter()
+            .filter(|(_, text)| text.contains(".active_id_tenant_pairs("))
+            .map(|(rel, _)| rel.as_str())
+            .collect();
+        assert!(
+            !fetchers.is_empty(),
+            "采集面里一处配对查询都没有 ⇒ 判据空转（不是通过）"
+        );
+        for rel in &judges {
+            assert!(
+                fetchers.contains(rel),
+                "{rel} 判存在性却没有配对查询——第二个实参可能是租户集合（b284 实测过这个错）"
+            );
+            let text = &scoped.iter().find(|(r, _)| r == rel).expect("已筛过").1;
+            assert!(
+                text.contains("resolved"),
+                "{rel} 的 `unresolved_ids` 实参必须来自解析后的资源 id 集合（变量名含 resolved）"
+            );
+        }
     }
 }
