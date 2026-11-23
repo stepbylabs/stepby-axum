@@ -76,6 +76,9 @@ pub async fn security_headers(
     let is_static = is_hashed_static_asset(request.uri());
 
     let mut response = next.run(request).await;
+    // 状态先取快照：下方 headers_mut() 持有可变借用，不能再读 response.status()。
+    // 判据必须基于**实际响应状态**而非仅 URI——404 的静态路径不得吃 immutable 缓存。
+    let is_successful = response.status().is_success();
     let headers = response.headers_mut();
     // 仅在响应未设置该头时插入，避免覆盖业务层或 CORS 中间件已设置的同名头
     insert_if_absent(headers, "x-content-type-options", "nosniff");
@@ -133,10 +136,13 @@ pub async fn security_headers(
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'",
         );
     }
-    // Cache-Control：根据资源类型区分缓存策略
-    // - 带 hash 的静态资源（/static/js/xxx-[hash].js）：长期缓存（1年 immutable），因 hash 变化即新文件
+    // Cache-Control：根据资源类型**与响应状态**区分缓存策略
+    // - 带 hash 的静态资源（/static/js/xxx-[hash].js）**且响应成功**：长期缓存（1年 immutable），因 hash 变化即新文件
+    // - 非成功响应（404/410/5xx）：一律 no-store——旧页面引用的 hash 资源在重新部署后已不存在，
+    //   若把 404 也标成 immutable，浏览器/CDN 会把"资源不存在"钉死一年，用户无法自行刷新（b289）
     // - API 响应、HTML、uploads：禁止缓存，防止敏感数据（token/用户信息）通过缓存泄漏
-    if is_static {
+    // 判据必须同时看路径与状态码：只看 URI 会让路由 fallback 的 SPA/JSON 404 也吃到 immutable。
+    if is_static && is_successful {
         insert_if_absent(
             headers,
             "cache-control",
@@ -176,6 +182,7 @@ mod tests {
     use axum::Router;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use axum::response::IntoResponse;
     use axum::routing::get;
     use tower::ServiceExt;
 
@@ -183,10 +190,17 @@ mod tests {
         async fn handler() -> &'static str {
             "ok"
         }
+        async fn not_found() -> axum::response::Response {
+            (StatusCode::NOT_FOUND, "Not Found").into_response()
+        }
         Router::new()
             .route("/swagger-ui", get(handler))
             .route("/swagger-ui/index.html", get(handler))
             .route("/api", get(handler))
+            .route("/static/js/index-C4xhYXkT.js", get(handler))
+            // 模拟：请求一个 hash 静态资源但文件已不存在（部署新版后 hash 变化）——
+            // 路由 fallback / ServeDir 返回 404，中间件仍按 URI 判成 static。
+            .route("/static/js/index-OLDHASH.js", get(not_found))
             .layer(axum::middleware::from_fn(security_headers))
     }
 
@@ -378,6 +392,34 @@ mod tests {
         assert!(
             cc.contains("immutable"),
             "带 hash 静态资源应长期缓存，实际 cache-control: {cc}"
+        );
+    }
+
+    /// 404 的静态资源路径不得被标成 immutable（b289）：
+    /// 用户开着旧页面引用旧 hash 文件，部署新版后该文件已不存在；
+    /// 若 404 被缓存一年，用户无法自行刷新 ⇒ 页面永久缺 JS/CSS。
+    #[tokio::test]
+    async fn test_missing_hashed_static_asset_404_is_not_immutable() {
+        let app = test_router();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/static/js/index-OLDHASH.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let cc = res
+            .headers()
+            .get("cache-control")
+            .expect("404 也必须有 Cache-Control 决策")
+            .to_str()
+            .unwrap();
+        assert!(
+            !cc.contains("immutable") && cc.contains("no-store"),
+            "静态资源 404 不得长期缓存（否则旧 hash 引用被钉死一年），实际 cache-control: {cc}"
         );
     }
 
