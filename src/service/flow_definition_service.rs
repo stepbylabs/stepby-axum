@@ -53,8 +53,12 @@ impl FlowDefVo {
             is_latest: m.is_latest.clone(),
             status: m.status.clone(),
             remark: m.remark.clone(),
-            create_time: m.create_time.map(|t| t.to_string()),
-            update_time: m.update_time.map(|t| t.to_string()),
+            create_time: m
+                .create_time
+                .map(crate::common::datetime::format_utc_naive_local),
+            update_time: m
+                .update_time
+                .map(crate::common::datetime::format_utc_naive_local),
         }
     }
 }

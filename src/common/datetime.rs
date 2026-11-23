@@ -1484,4 +1484,54 @@ mod tests {
             offenders.join("\n")
         );
     }
+
+    /// b288：VO 显示型时间字段（create_time/update_time/last_login_time: Option<String>）
+    /// 必须经 `format_utc_naive_local` 把库里的 UTC naive 换成真本地墙钟。
+    /// 曾经 13 处用 `t.to_string()` 输出"UTC 裸串"，前端 `parseTime` 按空格=本地串解析
+    /// ⇒ +08 部署早 8 小时（sys_oper_log 早先已按本口径修过同类）。本锁扫全部 service，
+    /// 禁止任何 `.map(|t| t.to_string())` 时间字段再次出现，并要求新口径有实际命中
+    /// （采集面下限，防扫描器失效恒绿）。
+    #[test]
+    fn vo_display_time_fields_use_local_wallclock_not_raw_utc_string() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/service");
+        let files = crate::common::prod_scan::walk_rs(&dir);
+        assert!(
+            files.len() >= 20,
+            "service 采集面失效（只扫到 {} 个 .rs）",
+            files.len()
+        );
+
+        let raw_re = regex::Regex::new(
+            r#"(create_time|update_time|last_login_time):\s*[a-z_]+\.[a-z_]+\.map\(\|t\| t\.to_string\(\)\)"#,
+        )
+        .unwrap();
+        let fixed_re = regex::Regex::new(r#"format_utc_naive_local"#).unwrap();
+        let mut offenders = Vec::new();
+        let mut fixed_count = 0usize;
+        for f in &files {
+            let Ok(src) = std::fs::read_to_string(f) else {
+                continue;
+            };
+            for m in raw_re.find_iter(&src) {
+                offenders.push(format!("{}: {}", f.display(), m.as_str()));
+            }
+            fixed_count += fixed_re.find_iter(&src).count();
+        }
+        assert!(
+            offenders.is_empty(),
+            "VO 显示型时间字段用 UTC 裸串 t.to_string()（前端早 8 小时）：\n{}",
+            offenders.join("\n")
+        );
+        assert!(
+            fixed_count >= 13,
+            "format_utc_naive_local 命中有 {} < 13 ⇒ 采集面/修复失效，不得判绿",
+            fixed_count
+        );
+
+        // 合成双向：坏写法必须被 raw_re 抓、好写法不得误报
+        assert!(raw_re.is_match("create_time: m.create_time.map(|t| t.to_string()),"));
+        assert!(!raw_re.is_match(
+            "create_time: m.create_time.map(crate::common::datetime::format_utc_naive_local),"
+        ));
+    }
 }

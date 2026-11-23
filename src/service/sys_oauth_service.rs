@@ -187,8 +187,12 @@ impl ProviderVo {
             display_order: m.display_order,
             platform_managed: m.tenant_id == 0,
             remark: m.remark.clone(),
-            create_time: m.create_time.map(|t| t.to_string()),
-            update_time: m.update_time.map(|t| t.to_string()),
+            create_time: m
+                .create_time
+                .map(crate::common::datetime::format_utc_naive_local),
+            update_time: m
+                .update_time
+                .map(crate::common::datetime::format_utc_naive_local),
         }
     }
 }
@@ -215,7 +219,9 @@ impl OauthBindingVo {
             nickname: m.nickname.clone(),
             avatar: m.avatar.clone(),
             email: m.email.clone(),
-            last_login_time: m.last_login_time.map(|t| t.to_string()),
+            last_login_time: m
+                .last_login_time
+                .map(crate::common::datetime::format_utc_naive_local),
         }
     }
 }

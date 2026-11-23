@@ -276,9 +276,13 @@ impl ChannelVo {
             config_json: m.config_json.as_ref().map(|e| e.0.clone()),
             status: m.status.clone(),
             create_by: m.create_by.clone(),
-            create_time: m.create_time.map(|t| t.to_string()),
+            create_time: m
+                .create_time
+                .map(crate::common::datetime::format_utc_naive_local),
             update_by: m.update_by.clone(),
-            update_time: m.update_time.map(|t| t.to_string()),
+            update_time: m
+                .update_time
+                .map(crate::common::datetime::format_utc_naive_local),
             remark: m.remark.clone(),
             del_flag: m.del_flag.clone(),
         }

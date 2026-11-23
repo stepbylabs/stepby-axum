@@ -105,8 +105,12 @@ impl DatasetVo {
                 .and_then(|s| serde_json::from_str(s).ok()),
             status: m.status.clone(),
             remark: m.remark.clone(),
-            create_time: m.create_time.map(|t| t.to_string()),
-            update_time: m.update_time.map(|t| t.to_string()),
+            create_time: m
+                .create_time
+                .map(crate::common::datetime::format_utc_naive_local),
+            update_time: m
+                .update_time
+                .map(crate::common::datetime::format_utc_naive_local),
         }
     }
 }
@@ -178,8 +182,12 @@ impl DashboardVo {
             schema_version: m.schema_version,
             status: m.status.clone(),
             remark: m.remark.clone(),
-            create_time: m.create_time.map(|t| t.to_string()),
-            update_time: m.update_time.map(|t| t.to_string()),
+            create_time: m
+                .create_time
+                .map(crate::common::datetime::format_utc_naive_local),
+            update_time: m
+                .update_time
+                .map(crate::common::datetime::format_utc_naive_local),
         }
     }
 }

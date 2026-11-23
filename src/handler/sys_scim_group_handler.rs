@@ -19,13 +19,28 @@ use crate::state::AppState;
 use crate::utils::parse_id_list;
 
 /// ScimError → AppError（管理端走全局 AppError 体系）
+///
+/// b288：旧实现只映射 400/404/409，其余（尤其 `403` 跨租户越权）落进 `_ => internal`
+/// 被吞成 500——租户操作者绑跨租户角色/部门时拿到"内部错误"而非"禁止访问"，与
+/// 协议端 `scim_error_response_for_app` 尊重任意 status 的口径漂移。`AppError.code`
+/// 即 HTTP 状态码（`IntoResponse` 按 code 映射），故这里尊重 `ScimError.status` 的
+/// 任意合法 4xx/5xx；仅当状态串不可解析 / 越界时才 fail-closed 回落 500。
+/// 常见码走语义构造器（文案/重试语义一致），其余用通用 `AppError::new`。
 fn scim_to_app(e: ScimError) -> AppError {
-    let status = e.status.parse::<u16>().unwrap_or(500);
+    let status = e
+        .status
+        .parse::<u16>()
+        .ok()
+        .filter(|s| (400..=599).contains(s));
     match status {
-        400 => AppError::bad_request(&e.detail),
-        404 => AppError::not_found(&e.detail),
-        409 => AppError::new(409, &e.detail),
-        _ => AppError::internal(&e.detail),
+        None => AppError::internal(&e.detail),
+        Some(400) => AppError::bad_request(&e.detail),
+        Some(401) => AppError::unauthorized(&e.detail),
+        Some(403) => AppError::forbidden(&e.detail),
+        Some(404) => AppError::not_found(&e.detail),
+        Some(409) => AppError::conflict(&e.detail),
+        Some(429) => AppError::new(429, &e.detail),
+        Some(s) => AppError::new(s as i32, &e.detail),
     }
 }
 
@@ -180,4 +195,43 @@ pub async fn remove(
         .await
         .map_err(scim_to_app)?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.delete")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// b288：管理端 SCIM 组越权（403）不得被吞成 500。
+    /// 这组断言把 `scim_to_app` 的"尊重 ScimError.status"钉成可证伪事实：
+    /// 去掉任一 4xx 映射臂都会让对应用例红。
+    #[test]
+    fn scim_to_app_respects_client_error_status_without_collapsing_to_500() {
+        let cases = [
+            (400, 400),
+            (401, 401),
+            (403, 403), // 跨租户绑定越权——本轮核心
+            (404, 404),
+            (409, 409),
+            (429, 429),
+            (422, 422),
+            (503, 503),
+        ];
+        for (in_status, expect) in cases {
+            let app = scim_to_app(ScimError::new(in_status, "detail"));
+            assert_eq!(
+                app.code, expect as i32,
+                "ScimError {in_status} 必须映射为 AppError {expect}，不得吞成 500"
+            );
+        }
+    }
+
+    #[test]
+    fn scim_to_app_fails_closed_on_invalid_status() {
+        // 非数字 / 越界 status 回落 500（fail-closed，不放行）
+        for bad in ["garbage", "200", "700", ""] {
+            let mut e = ScimError::new(403, "detail");
+            e.status = bad.to_string();
+            assert_eq!(scim_to_app(e).code, 500, "非法 status `{bad}` 必须回落 500");
+        }
+    }
 }

@@ -815,7 +815,9 @@ impl ScimGroupService {
                 display_name: g.display_name,
                 external_id: g.external_id,
                 mapping_type: g.mapping_type,
-                create_time: g.create_time.map(|t| t.to_string()),
+                create_time: g
+                    .create_time
+                    .map(crate::common::datetime::format_utc_naive_local),
             })
             .collect();
         Ok((out, total))
@@ -879,7 +881,9 @@ impl ScimGroupService {
             mapping_type: m.mapping_type,
             members,
             binding_target_ids: bindings.iter().map(|b| b.target_id).collect(),
-            create_time: m.create_time.map(|t| t.to_string()),
+            create_time: m
+                .create_time
+                .map(crate::common::datetime::format_utc_naive_local),
         })
     }
 
