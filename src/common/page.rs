@@ -611,9 +611,15 @@ mod tests {
         let scim_group = include_str!("../service/scim_group_service.rs");
         for (name, src, fn_mark) in [
             ("data_rule_service::list", data_rule, "pub async fn list("),
-            ("scim_group_service::admin_list", scim_group, "pub async fn admin_list("),
+            (
+                "scim_group_service::admin_list",
+                scim_group,
+                "pub async fn admin_list(",
+            ),
         ] {
-            let fn_pos = src.find(fn_mark).unwrap_or_else(|| panic!("{} 找不到入口 {}", name, fn_mark));
+            let fn_pos = src
+                .find(fn_mark)
+                .unwrap_or_else(|| panic!("{} 找不到入口 {}", name, fn_mark));
             // 只看该函数体（到下一个 pub async fn 或文件末尾），避免同文件其它方法干扰
             let tail = &src[fn_pos..];
             let body_end = tail[fn_mark.len()..]
