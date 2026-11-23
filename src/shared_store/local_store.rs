@@ -783,7 +783,14 @@ impl SharedStore for LocalStore {
 
         // AT 侧（对齐 sso_service.rs:2511-2544）；索引损坏/读取失败按原语义上抛（Corrupted/Backend）
         let at_set_key = format!("sso:user_at:{uid}");
-        let at_hashes: Vec<String> = self.set_members(&at_set_key).await?;
+        let mut at_hashes: Vec<String> = self.set_members(&at_set_key).await?;
+        // b281：索引是加速结构而非权威事实源——并发 set_add 的读改写可丢成员，
+        // 按绑定 user_id 全量扫描找回（两档共用同一判据，避免漏吊销已停用用户）。
+        for hash in crate::shared_store::binding_hashes_for_user(self, "sso:at:", uid).await? {
+            if !at_hashes.contains(&hash) {
+                at_hashes.push(hash);
+            }
+        }
         for h in &at_hashes {
             let at_key = format!("sso:at:{h}");
             if self.get(&at_key).await?.is_some() {
@@ -800,7 +807,13 @@ impl SharedStore for LocalStore {
 
         // RT 侧（对齐 sso_service.rs:2547-2571；RT 轮换链必须与 AT 同生命周期终止）
         let rt_set_key = format!("sso:user_rt:{uid}");
-        let rt_hashes: Vec<String> = self.set_members(&rt_set_key).await?;
+        let mut rt_hashes: Vec<String> = self.set_members(&rt_set_key).await?;
+        // b281：同 AT 侧，索引丢成员时按绑定归属扫描兜底（RT 轮换链必须与 AT 同生命周期终止）
+        for hash in crate::shared_store::binding_hashes_for_user(self, "sso:rt:", uid).await? {
+            if !rt_hashes.contains(&hash) {
+                rt_hashes.push(hash);
+            }
+        }
         let mut rt_count: u64 = 0;
         for h in &rt_hashes {
             let rt_key = format!("sso:rt:{h}");
@@ -819,9 +832,10 @@ impl SharedStore for LocalStore {
     /// 集合添加成员：JSON 数组 get→append→set_ex 读改写（对齐 Redis SADD+EXPIRE）。
     ///
     /// ⚠ 非原子：同键并发 set_add 存在「后写覆盖前写」的丢成员窗口（同用户毫秒级并发
-    /// 双签发才会触发）。影响评估：集合仅作「用户 → 已签发令牌」吊销索引，丢成员的后果
-    /// = 漏吊销一条；而全量吊销/踢线的 SCAN 兜底路径（`sso:at:*` / `sso:rt:*` 模式扫描，
-    /// 各绑定是独立 kv 行、SCAN 必达）不受索引成员缺失影响 ⇒ 安全全量性有兜底，窗口可接受。
+    /// 双签发才会触发）。b281 前本注释声称"全量吊销有 SCAN 兜底"，但生产代码里那条
+    /// 兜底并不存在 ⇒ 丢成员等于漏吊销。现已由 `revoke_all_for_user` 调用共享的
+    /// `binding_hashes_for_user`（两档同口径）按绑定 `user_id` 全量扫描兜底，索引
+    /// 退化为加速结构，丢成员不再影响吊销全量性。
     async fn set_add(&self, key: &str, member: &str, ttl_secs: u64) -> Result<(), StoreError> {
         let mut members: Vec<String> = match self.get(key).await? {
             Some(json) => serde_json::from_str(&json)
@@ -1755,6 +1769,43 @@ mod tests {
         );
         // 无集合用户：0 且不报错
         assert_eq!(s.revoke_all_for_user("ghost").await.unwrap(), 0);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// b281：索引在并发 set_add 下丢成员后，按绑定 user_id 的扫描兜底必须补上漏吊销。
+    #[tokio::test]
+    async fn revoke_all_for_user_covers_index_members_lost_to_concurrent_set_add() {
+        let (s, _db, path) = new_store().await;
+        let binding = |uid: i64| {
+            format!(
+                r#"{{"client_id":"c","user_id":{uid},"username":"u","scope":[],"auth_time":0,"tid":0}}"#
+            )
+        };
+        // lost 的绑定真实存在，但索引只留 kept（模拟并发读改写的后写覆盖前写）
+        s.set_ex("sso:at:lost", &binding(3), 100).await.unwrap();
+        s.set_ex("sso:at:kept", &binding(3), 100).await.unwrap();
+        s.set_ex("online:lost", "1", 100).await.unwrap();
+        s.set_add("sso:user_at:3", "kept", 100).await.unwrap();
+        // 他用户绑定必须保留：扫描按 user_id 精确过滤，不做无差别删除
+        s.set_ex("sso:at:other", &binding(4), 100).await.unwrap();
+
+        let n = s.revoke_all_for_user("3").await.unwrap();
+        assert_eq!(n, 2, "索引外的同用户绑定也必须被全量吊销");
+        assert_eq!(
+            s.get("sso:at:lost").await.unwrap(),
+            None,
+            "丢成员的绑定必须被扫描兜底删掉"
+        );
+        assert_eq!(
+            s.get("online:lost").await.unwrap(),
+            None,
+            "踢线键与绑定同生共死"
+        );
+        assert_eq!(s.get("sso:at:kept").await.unwrap(), None);
+        assert!(
+            s.get("sso:at:other").await.unwrap().is_some(),
+            "不同 user_id 的绑定不得被误撤"
+        );
         let _ = std::fs::remove_file(path);
     }
 

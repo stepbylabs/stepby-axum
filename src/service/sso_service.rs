@@ -2696,7 +2696,7 @@ impl SsoService {
         // b102：索引读失败不再静默按空集继续——撤权会整段漏掉，必须留痕（fail-visible）。
         // b156：除了 ERROR 日志还进 `index_read_failed`：这一段**整条链**无从枚举，
         // 与"某一条判不了"是两种严重程度，并成一个数会让人查错方向（⑯(a)）。
-        let hashes: Vec<String> = match store.set_members(&user_at_key).await {
+        let mut hashes: Vec<String> = match store.set_members(&user_at_key).await {
             Ok(v) => v,
             Err(e) => {
                 tally.index_read_failed += 1;
@@ -2704,6 +2704,25 @@ impl SsoService {
                 Vec::new()
             }
         };
+        // b281 同类连带：索引是加速结构，local 档并发 set_add 会丢成员。按绑定 user_id
+        // 全量扫描补回，否则"撤掉某客户端授权"后那枚 AT/RT 仍可 userinfo（索引里没有它）。
+        // 读取失败仍按 b156 契约留痕不抛（与本函数其余索引读口径一致）。
+        let uid = user_id.to_string();
+        match crate::shared_store::binding_hashes_for_user(store.as_ref(), AT_KEY_PREFIX, &uid)
+            .await
+        {
+            Ok(extra) => {
+                for h in extra {
+                    if !hashes.contains(&h) {
+                        hashes.push(h);
+                    }
+                }
+            }
+            Err(e) => {
+                tally.index_read_failed += 1;
+                tracing::error!(user_id, client_id, error = %e, "扫描 SSO AT 绑定兜底失败（按客户端撤权不完整）");
+            }
+        }
         let mut at_unresolved = 0usize;
         let mut at_reason: Option<String> = None;
         for h in &hashes {
@@ -2749,7 +2768,7 @@ impl SsoService {
         // v5-D3 修正：按 client 粒度同步吊销 refresh_token（RT 轮换链终止）——
         // 否则撤权/删客户端/停用后 RT 仍可换出新 AT，级联吊销被架空
         let user_rt_key = format!("{}{}", USER_RT_KEY_PREFIX, user_id);
-        let rt_hashes: Vec<String> = match store.set_members(&user_rt_key).await {
+        let mut rt_hashes: Vec<String> = match store.set_members(&user_rt_key).await {
             Ok(v) => v,
             Err(e) => {
                 tally.index_read_failed += 1;
@@ -2757,6 +2776,22 @@ impl SsoService {
                 Vec::new()
             }
         };
+        // b281 同类连带：与 AT 侧同口径，索引丢成员时按绑定 user_id 扫描补回。
+        match crate::shared_store::binding_hashes_for_user(store.as_ref(), RT_KEY_PREFIX, &uid)
+            .await
+        {
+            Ok(extra) => {
+                for h in extra {
+                    if !rt_hashes.contains(&h) {
+                        rt_hashes.push(h);
+                    }
+                }
+            }
+            Err(e) => {
+                tally.index_read_failed += 1;
+                tracing::error!(user_id, client_id, error = %e, "扫描 SSO RT 绑定兜底失败（按客户端撤权不完整）");
+            }
+        }
         let mut rt_unresolved = 0usize;
         let mut rt_reason: Option<String> = None;
         for h in &rt_hashes {

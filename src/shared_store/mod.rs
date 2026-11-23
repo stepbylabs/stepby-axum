@@ -312,9 +312,98 @@ pub fn glob_match(pattern: &str, key: &str) -> bool {
     true
 }
 
+/// b281：按绑定 JSON 的 `user_id` 从 `sso:at:*` / `sso:rt:*` 全量扫描出归属 uid 的 hash。
+///
+/// 为什么必须有这条兜底：local 档 `set_add` 用 JSON 数组 get→append→set_ex 承载"用户→令牌"
+/// 索引，同用户毫秒级并发双签发会后写覆盖前写丢成员；原注释声称"全量吊销有 SCAN 兜底"，
+/// 但生产代码里从未实现 ⇒ 丢成员的令牌躲过撤权，`userinfo` 只认绑定仍放行已停用用户。
+/// 本函数把该前提做成两档共用的事实源（`user_id` 是全局主键，不涉及租户边界）；
+/// 索引退化为加速结构，残缺不再影响吊销全量性。
+///
+/// 三态不折叠：`scan`/`get` 的 `Err` 一律 `?` 上抛（fail-closed）；键已过期/悬空返回 None
+/// 视为不存在；JSON 解析失败跳过——解析不出的绑定同样无法给 `userinfo` 提供身份声明。
+pub(crate) async fn binding_hashes_for_user<S: SharedStore + ?Sized>(
+    store: &S,
+    prefix: &str,
+    uid: &str,
+) -> Result<Vec<String>, StoreError> {
+    let keys = store.scan(&format!("{prefix}*"), None).await?;
+    let mut out = Vec::new();
+    for key in keys {
+        let Some(hash) = key.strip_prefix(prefix).filter(|h| !h.is_empty()) else {
+            continue;
+        };
+        let Some(raw) = store.get(&key).await? else {
+            continue; // 悬空/已过期绑定：自愈跳过，与索引成员的 EXISTS 口径一致
+        };
+        let Ok(binding) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let owned = binding.get("user_id").is_some_and(|v| match v {
+            serde_json::Value::Number(n) => n.to_string() == uid,
+            serde_json::Value::String(s) => s == uid,
+            _ => false,
+        });
+        if owned {
+            out.push(hash.to_string());
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LOCAL_SRC: &str = include_str!("local_store.rs");
+    const REDIS_SRC: &str = include_str!("redis_store.rs");
+
+    /// 取 `async fn revoke_all_for_user` 的函数体（花括号配平；注释里的针不得决定判定）。
+    fn revoke_body(src: &str) -> String {
+        let marker = "async fn revoke_all_for_user";
+        let start = src
+            .find(marker)
+            .unwrap_or_else(|| panic!("撤权函数改名后本锁必须同步"));
+        let open = src[start..]
+            .find('{')
+            .map(|i| start + i)
+            .expect("函数体缺失");
+        let mut depth = 0usize;
+        for (i, ch) in src[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return src[open..=open + i].to_string();
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("撤权函数花括号不配平");
+    }
+
+    fn has_binding_scan_fallback(body: &str) -> bool {
+        body.matches("binding_hashes_for_user(").count() == 2
+    }
+
+    #[test]
+    fn both_stores_scan_bindings_when_revoking_all_user_tokens() {
+        for (name, src) in [("local", LOCAL_SRC), ("redis", REDIS_SRC)] {
+            let body = revoke_body(src);
+            assert!(
+                has_binding_scan_fallback(&body),
+                "{name} 档撤权缺少按绑定归属的扫描兜底：索引丢成员会让已停用用户的令牌存活"
+            );
+        }
+        // 活性实证：摘掉一支扫描必须判否（不是恒真的形状锁）。
+        let mutated = revoke_body(LOCAL_SRC).replacen("binding_hashes_for_user(", "", 1);
+        assert!(
+            !has_binding_scan_fallback(&mutated),
+            "变异：摘掉一支扫描后判据仍绿 ⇒ 锁失效"
+        );
+    }
 
     #[test]
     fn glob_match_covers_project_patterns() {

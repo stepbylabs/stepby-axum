@@ -497,10 +497,15 @@ impl SharedStore for RedisStore {
     ///   `online:{hash}` → DEL 索引键；
     /// - RT 侧：SMEMBERS `sso:user_rt:{uid}` → 逐 hash EXISTS → DEL `sso:rt:{hash}` → DEL 索引键；
     /// - 返回真实吊销数（悬空成员不计——原实现仅日志计数，本 trait 有消费方故取真实值）。
+    ///
+    /// b281：任一 EXISTS / DEL（含索引键删除）失败必须上抛。旧实现只累加 `failed` 并以
+    /// `Ok(count)` 收口：上层据此报"撤权成功"，而那枚 `sso:at:{hash}` 绑定仍留在 Redis；
+    /// `userinfo` 只认绑定、不查 `status`/`pwd_ver` ⇒ 已停用/删除用户的 SSO 令牌在 TTL 内
+    /// 仍可换取身份声明。失败时索引键保留，调用方重试可重放（吊销幂等），对齐 trait
+    /// b104「登出成功但令牌仍有效与没登出同义，失败必须上抛」契约与 local 档 `?` 口径。
     async fn revoke_all_for_user(&self, uid: &str) -> Result<u64, StoreError> {
         let mut redis = self.conn.clone();
         let mut count: u64 = 0;
-        let mut failed: u64 = 0;
 
         // AT 侧（对齐 sso_service.rs:2511-2544）
         let user_at_key = format!("{USER_AT_KEY_PREFIX}{uid}");
@@ -509,7 +514,14 @@ impl SharedStore for RedisStore {
         // 与没登出同义，失败必须上抛"）一致。旧实现按空集继续 ⇒ Redis 读故障时用户被告知
         // "已登出"但令牌仍有效（fail-open）。索引键不存在时 set_members 返回 Ok(空集)，
         // 与本支路的"读失败"是两态，不可折叠（全局铁律：Err 与 NULL 分三态）。
-        let at_hashes: Vec<String> = self.set_members(&user_at_key).await?;
+        let mut at_hashes: Vec<String> = self.set_members(&user_at_key).await?;
+        // b281：与 local 档同口径——索引只读不够，按绑定 user_id 扫描兜底。
+        // Redis 档 SADD 本身原子，但两档共用同一撤权判据，避免将来索引侧演进时漂移。
+        for hash in crate::shared_store::binding_hashes_for_user(self, AT_KEY_PREFIX, uid).await? {
+            if !at_hashes.contains(&hash) {
+                at_hashes.push(hash);
+            }
+        }
         for h in &at_hashes {
             let at_key = format!("{AT_KEY_PREFIX}{h}");
             let exists: i64 = match crate::utils::redis::cmd_timeout(
@@ -519,9 +531,8 @@ impl SharedStore for RedisStore {
             {
                 Ok(v) => v,
                 Err(e) => {
-                    failed += 1;
-                    tracing::error!(user_id = %uid, error = %e, "查询用户 SSO access_token 是否存在失败（跳过吊销）");
-                    continue;
+                    tracing::error!(user_id = %uid, error = %e, "查询用户 SSO access_token 是否存在失败（fail-closed 中止全量吊销）");
+                    return Err(StoreError::backend(&e));
                 }
             };
             if exists == 1 {
@@ -537,8 +548,8 @@ impl SharedStore for RedisStore {
                 {
                     Ok(_) => count += 1,
                     Err(e) => {
-                        failed += 1;
-                        tracing::error!(user_id = %uid, error = %e, "删除用户 SSO access_token 失败");
+                        tracing::error!(user_id = %uid, error = %e, "删除用户 SSO access_token 失败（fail-closed 中止全量吊销）");
+                        return Err(StoreError::backend(&e));
                     }
                 }
             }
@@ -552,15 +563,22 @@ impl SharedStore for RedisStore {
             )
             .await
             {
-                tracing::warn!(user_id = %uid, error = %e, "删除用户 SSO AT 索引失败（下次全量吊销会重试）");
+                tracing::error!(user_id = %uid, error = %e, "删除用户 SSO AT 索引失败（fail-closed 中止全量吊销，保留索引供重试）");
+                return Err(StoreError::backend(&e));
             }
-            tracing::info!(user_id = %uid, "已全量吊销用户 SSO access_token count={} failed={}", count, failed);
+            tracing::info!(user_id = %uid, "已全量吊销用户 SSO access_token count={}", count);
         }
 
         // RT 侧（对齐 sso_service.rs:2547-2571；RT 轮换链必须与 AT 同生命周期终止）
         // b251：同 AT 侧，读索引失败上抛（fail-closed），与 local 档同构。
         let user_rt_key = format!("{USER_RT_KEY_PREFIX}{uid}");
-        let rt_hashes: Vec<String> = self.set_members(&user_rt_key).await?;
+        let mut rt_hashes: Vec<String> = self.set_members(&user_rt_key).await?;
+        // b281：同 AT 侧，按绑定归属扫描兜底（两档共用 binding_hashes_for_user）
+        for hash in crate::shared_store::binding_hashes_for_user(self, RT_KEY_PREFIX, uid).await? {
+            if !rt_hashes.contains(&hash) {
+                rt_hashes.push(hash);
+            }
+        }
         for h in &rt_hashes {
             let rt_key = format!("{RT_KEY_PREFIX}{h}");
             let exists: i64 = match crate::utils::redis::cmd_timeout(
@@ -570,9 +588,8 @@ impl SharedStore for RedisStore {
             {
                 Ok(v) => v,
                 Err(e) => {
-                    failed += 1;
-                    tracing::error!(user_id = %uid, error = %e, "查询用户 SSO refresh_token 是否存在失败（跳过吊销）");
-                    continue;
+                    tracing::error!(user_id = %uid, error = %e, "查询用户 SSO refresh_token 是否存在失败（fail-closed 中止全量吊销）");
+                    return Err(StoreError::backend(&e));
                 }
             };
             if exists == 1 {
@@ -585,8 +602,8 @@ impl SharedStore for RedisStore {
                 {
                     Ok(_) => count += 1,
                     Err(e) => {
-                        failed += 1;
-                        tracing::error!(user_id = %uid, error = %e, "删除用户 SSO refresh_token 失败");
+                        tracing::error!(user_id = %uid, error = %e, "删除用户 SSO refresh_token 失败（fail-closed 中止全量吊销）");
+                        return Err(StoreError::backend(&e));
                     }
                 }
             }
@@ -599,10 +616,11 @@ impl SharedStore for RedisStore {
             )
             .await
             {
-                tracing::warn!(user_id = %uid, error = %e, "删除用户 SSO RT 索引失败（下次全量吊销会重试）");
+                tracing::error!(user_id = %uid, error = %e, "删除用户 SSO RT 索引失败（fail-closed 中止全量吊销，保留索引供重试）");
+                return Err(StoreError::backend(&e));
             }
             // b102：打印**实际吊销数**而非索引成员数（原实现失败也报满数）
-            tracing::info!(user_id = %uid, "已全量吊销用户 SSO refresh_token count={} failed={}", count, failed);
+            tracing::info!(user_id = %uid, "已全量吊销用户 SSO refresh_token count={}", count);
         }
         Ok(count)
     }
@@ -894,6 +912,43 @@ mod tests {
             .filter(|line| !line.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// b281：`revoke_all_for_user` 的六个错误出口（AT/RT 各自的 EXISTS、绑定 DEL、
+    /// 索引 DEL）都必须上抛，不得折成 `failed += 1` 后 `Ok(count)` 收口。
+    /// 只锚定各出口的建立动作首段（日志措辞可变，但出口位置与行为不可变）。
+    fn revocation_is_fail_closed(body: &str) -> bool {
+        let code = code_only(body);
+        let exits = [
+            "查询用户 SSO access_token 是否存在失败",
+            "删除用户 SSO access_token 失败",
+            "删除用户 SSO AT 索引失败",
+            "查询用户 SSO refresh_token 是否存在失败",
+            "删除用户 SSO refresh_token 失败",
+            "删除用户 SSO RT 索引失败",
+        ];
+        if exits.iter().any(|needle| !code.contains(needle)) {
+            return false;
+        }
+        if code.contains("failed += 1") || code.contains("continue;") {
+            return false;
+        }
+        code.matches("return Err(StoreError::backend(&e))").count() == exits.len()
+    }
+
+    #[test]
+    fn redis_revocation_failures_propagate_instead_of_returning_ok() {
+        let body = function_body("revoke_all_for_user");
+        assert!(
+            revocation_is_fail_closed(&body),
+            "revoke_all_for_user 吞掉了逐成员撤权失败：失败必须上抛，不得 Ok(count) 报成功（令牌仍活）"
+        );
+        // 活性实证：任一处上抛改回"计数后继续"必须判否（不是恒真的形状锁）。
+        let mutated = body.replacen("return Err(StoreError::backend(&e))", "failed += 1", 1);
+        assert!(
+            !revocation_is_fail_closed(&mutated),
+            "变异：把一处上抛改回计数后判据仍绿 ⇒ 锁失效"
+        );
     }
 
     /// 判据：每一处写失败都必须被计数并最终分档报出。

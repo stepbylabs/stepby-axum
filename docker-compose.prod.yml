@@ -73,6 +73,15 @@ services:
       PERMISSION_DENY_BY_DEFAULT: ${PERMISSION_DENY_BY_DEFAULT:-true}
       # 监控指标鉴权 token
       MONITOR_METRICS_TOKEN: ${MONITOR_METRICS_TOKEN:-}
+      # b281：与 Helm _helpers.tpl 同口径——容器内无 config.toml，这些键只能走 env。
+      # 多租户域名链路（必做）：可信反代网段（逗号分隔）；缺项时 X-Tenant-Code 静默回落平台租户。
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      # SSO：issuer 为 fail-closed——SSO_ENABLED=true 而 issuer 为空时后端启动即退出。
+      SSO_ENABLED: ${SSO_ENABLED:-false}
+      SSO_ISSUER: ${SSO_ISSUER:-}
+      SSO_ACCESS_TOKEN_TTL_SECS: ${SSO_ACCESS_TOKEN_TTL_SECS:-}
+      # 配置加密密钥轮换：旧密钥只用于解密，加密仍用 CONFIG_ENC_KEY
+      CONFIG_ENC_KEY_PREVIOUS: ${CONFIG_ENC_KEY_PREVIOUS:-}
       TZ: Asia/Shanghai
       RUST_LOG: info
     volumes:
