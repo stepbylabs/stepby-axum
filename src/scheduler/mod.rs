@@ -1870,9 +1870,12 @@ pub(crate) async fn run_cleanup_expired_logs(
     let cost_ms = started.elapsed().as_millis() as u64;
     match &outcome {
         Ok(summary) => {
+            // b285：status 必须与 sys_job_log.status 及 record_job_execution 白名单同口径
+            // （"0"=成功 / "1"=失败）。此前传 "success"/"failed" 被白名单静默丢弃，
+            // DB 故障时过期日志堆积而 /metrics 全程绿灯（b187 fail-open 的观测侧复辟）。
             crate::observability::metrics::MetricsRegistry::global().record_job_execution(
                 "cleanup_expired_logs",
-                "success",
+                "0",
                 cost_ms,
             );
             // 标记"本轮已完成"：供下次启动判断是否需要补跑。写失败不致命——
@@ -1893,7 +1896,7 @@ pub(crate) async fn run_cleanup_expired_logs(
             // 失败**不写标记** ⇒ 下次启动必然补跑（失败可见、可自愈）
             crate::observability::metrics::MetricsRegistry::global().record_job_execution(
                 "cleanup_expired_logs",
-                "failed",
+                "1",
                 cost_ms,
             );
             tracing::error!("cleanup_expired_logs 执行失败（未写标记，下次启动将补跑）: {e}");
@@ -1906,7 +1909,7 @@ pub(crate) async fn run_cleanup_expired_logs(
 /// 一项都不吞**）。纯函数便于双向证伪：失败不得静默消失、成功不得误报失败。
 ///
 /// 为什么必须有这一层：改造前内层每个子清理的 `Err` 臂只写日志、函数末尾恒 `Ok`，于是外层
-/// 「失败不写标记 ⇒ 下次启动补跑」与 `record_job_execution(..., "failed", ...)` 全是死代码——
+/// 「失败不写标记 ⇒ 下次启动补跑」与 `record_job_execution(..., "1", ...)` 全是死代码——
 /// DB 故障时过期日志无限堆积而 `/metrics` 全程绿灯（失败被洗成成功 = fail-open）。
 fn retention_outcome(failures: &[String]) -> Result<String, String> {
     if failures.is_empty() {
@@ -2335,11 +2338,27 @@ mod tests {
             body.contains("retention_outcome(&failures)"),
             "内层末尾必须经 retention_outcome 折叠结局（改回恒 Ok 会让补跑/metric 成死代码）"
         );
-        // 外层必须按 outcome 分派：Ok 写标记+success、Err 记 failed 且不写标记
+        // b285：外层两条结局必须传白名单接受的 status（"0"/"1"，与 sys_job_log 同口径）。
+        // 旧形状锁只查 `"failed"` 字面量存在——传 "failed"/"success" 时字面量在、但
+        // record_job_execution 的白名单会静默丢弃 ⇒ 结局指标恒缺、锁却绿（假绿）。
+        // 现在逐字钉住 "0"/"1"，并禁这两个调用点出现白名单外状态，退化即红。
         assert!(
-            pv.contains("record_job_execution(\n                \"cleanup_expired_logs\",\n                \"failed\""),
-            "外层必须有 failed 结局分支"
+            pv.contains("record_job_execution(\n                \"cleanup_expired_logs\",\n                \"0\","),
+            "Ok 结局必须传 status=\"0\"（sys_job_log 同口径），传 \"success\" 会被白名单丢弃"
         );
+        assert!(
+            pv.contains("record_job_execution(\n                \"cleanup_expired_logs\",\n                \"1\","),
+            "Err 结局必须传 status=\"1\"，传 \"failed\" 会被白名单丢弃（b187 fail-open 观测复辟）"
+        );
+        let cleanup_region = &pv[inner..];
+        let call_head =
+            "record_job_execution(\n                \"cleanup_expired_logs\",\n                \"";
+        for bad in ["success", "failed"] {
+            assert!(
+                !cleanup_region.contains(&format!("{call_head}{bad}\"")),
+                "cleanup 结局不得传白名单外状态 {bad:?}：会被 record_job_execution 静默丢弃"
+            );
+        }
     }
 
     /// 形状锁（P-1，b273）：login_anomaly 告警创建失败必须回收去重键。

@@ -52,8 +52,12 @@ const DOMAIN_TYPE_CUSTOM: &str = "1";
 /// 租户域名自助能力位键（注册表见 `common::features::KNOWN_FEATURES`）
 pub const FEATURE_DOMAIN_SELF_SERVICE: &str = "tenant.domain_self_service";
 
-/// `tenant:host:{domain}` 键名（域名 → tid）
-fn domain_host_key(domain: &str) -> String {
+/// `tenant:host:{domain}` 键名（域名 → tid）——单一事实源。
+///
+/// `pub(crate)`：b285 起 `SysTenantService::remove` 级联软删域名后也要按同一键名失效
+/// host 缓存（否则已删租户的域名在 300s TTL 内仍解析到旧 tid）。键构造只允许此一处，
+/// 复制 `"tenant:host:"` 前缀到第二处就是给未来漂移留口子。
+pub(crate) fn domain_host_key(domain: &str) -> String {
     format!("tenant:host:{}", domain)
 }
 

@@ -930,9 +930,17 @@ impl MetricsRegistry {
                 ));
             }
         }
-        // 聚合总数（无标签）
+        // 全局总数：必须用**独立的指标名**，不能与上面的带标签族 `stepby_http_requests_total`
+        // 同名。b285：此前这里输出 `stepby_http_requests_total {} N`，抓取后带上 job 标签与
+        // 带标签序列同名；`rules.yml` 的 SLO 分母 `sum(rate(stepby_http_requests_total[1h]))`
+        // 把两者相加 ⇒ 分母 2N、错误率减半、可用性告警永不触发（真实 /metrics 抓取坐实）。
+        // 独立命名保留"全局总数"这一能力（大而全定位），同时结构上不再污染同名 sum。
+        s.push_str(
+            "# HELP stepby_http_requests_all_total 累计 HTTP 请求总数（无标签，供总量查询）\n",
+        );
+        s.push_str("# TYPE stepby_http_requests_all_total counter\n");
         s.push_str(&format!(
-            "stepby_http_requests_total {{}} {}\n",
+            "stepby_http_requests_all_total {}\n",
             self.total_requests()
         ));
 
@@ -1051,6 +1059,32 @@ mod tests {
         assert!(text.contains("le=\"+Inf\""));
         assert!(text.contains("stepby_http_request_duration_seconds_sum"));
         assert_eq!(reg.total_requests(), 2);
+    }
+
+    #[test]
+    /// b285 SLO 分母守卫：带标签族不得混入无标签同名样本，否则 Prometheus 的
+    /// `sum(rate(stepby_http_requests_total[1h]))` 把聚合行与明细行相加、分母翻倍。
+    /// 全局总数保留能力，但必须走独立指标名 `stepby_http_requests_all_total`。
+    fn test_no_unlabeled_sample_in_labeled_http_counter_family() {
+        let reg = test_instance();
+        reg.record("GET", 200, "/health", 0.01);
+        reg.record("POST", 500, "/boom", 2.0);
+        let text = reg.render_prometheus();
+        // 逐行检查：以带标签族名开头的每一行都必须带 '{'（即 method/status/path 标签集）
+        for line in text.lines() {
+            if line.starts_with("stepby_http_requests_total") {
+                assert!(
+                    line.starts_with("stepby_http_requests_total{"),
+                    "同名族出现无标签/畸形样本会让 SLO 分母二次计入：{line:?}"
+                );
+            }
+        }
+        // 负控：全局总数能力仍在，但用独立指标名
+        assert!(
+            text.contains("stepby_http_requests_all_total 2"),
+            "全局总数能力不得丢失，且必须与带标签族异名"
+        );
+        assert!(text.contains("# TYPE stepby_http_requests_all_total counter"));
     }
 
     #[test]

@@ -1876,6 +1876,26 @@ impl SysTenantService {
                 count = user_count
             )));
         }
+        // b285：事务④会级联软删该租户全部域名，但 host 缓存 `tenant:host:{domain}` 是
+        // cache-aside（TTL 300s），软删行不会主动失效缓存——已删租户的域名在 TTL 内
+        // 仍解析到旧 tid。事务前先采集未删域名（与事务④同谓词），提交后逐键失效。
+        // 采集失败不阻断删除（缓存最坏是自然过期，比"删不掉租户"可接受）。
+        let bound_domains: Vec<String> = match SysTenantDomain::find()
+            .filter(TenantDomainColumn::TenantId.eq(tenant_id))
+            .filter(TenantDomainColumn::DelFlag.eq("0"))
+            .all(&self.db)
+            .await
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|m| m.domain)
+                .filter(|d| !d.trim().is_empty())
+                .collect(),
+            Err(e) => {
+                tracing::warn!(tenant_id, error = %e, "采集待删租户域名失败：host 缓存将等 TTL 自然过期");
+                Vec::new()
+            }
+        };
         if tenant.dept_id == Some(PLATFORM_ROOT_DEPT_ID) {
             // 平台组织种子不得作为租户被删除（dept 100 降级后仍有此保护，防误操作）
             return Err(ServiceError::bad_request(&crate::tr!(
@@ -1989,6 +2009,21 @@ impl SysTenantService {
 
         // 域名链路：旧短码让位（tenant_code 已改），失效 tenant:code 缓存（Redis，事务外）
         self.invalidate_code_cache(&tenant.tenant_code).await;
+        // b285：级联软删的域名同步失效 host 缓存（与 code 缓存对称、键构造单源）。
+        // 事务已提交后才删缓存——若事务回滚，域名行还在、缓存失效一次仅多回源一次，无害。
+        if !bound_domains.is_empty() {
+            let keys: Vec<String> = bound_domains
+                .iter()
+                .map(|d| {
+                    crate::service::sys_tenant_domain_service::domain_host_key(
+                        &crate::service::sys_tenant_domain_service::normalize_domain(d),
+                    )
+                })
+                .collect();
+            if let Err(e) = self.store.del(&keys).await {
+                tracing::warn!(tenant_id, error = %e, "失效已删租户的 host 缓存失败：将等 TTL 自然过期");
+            }
+        }
 
         self.sync_runtime_keys(tenant_id, Some(TENANT_STATUS_DISABLED), tenant.expire_time)
             .await;
@@ -3764,6 +3799,41 @@ mod tests {
         assert!(silent_backfill(bad), "合成违规必须被抓");
         assert!(!silent_backfill(good), "合规形状不得误报");
         assert!(silent_backfill("fn unrelated() {}"), "采集面缺失必须判红");
+    }
+
+    /// b285：租户级联删除软删了域名行，但 host 缓存 `tenant:host:{domain}` 是
+    /// cache-aside（TTL 300s）——不主动失效，已删租户的域名在 TTL 内仍解析到旧 tid。
+    /// 形状锁钉住 remove() 函数体三件事：① 事务前采集未删域名（与事务④同谓词）；
+    /// ② 事务后用 `domain_host_key` 单源构造键；③ `store.del` 批量失效。
+    /// 合成双向：缺任一件必判红，合规形状不得误报。
+    #[test]
+    fn tenant_remove_invalidates_cascaded_domain_host_cache() {
+        const SOURCE: &str = include_str!("sys_tenant_service.rs");
+        fn has_host_invalidation(body: &str) -> bool {
+            body.contains("SysTenantDomain::find()")
+                && body.contains("TenantDomainColumn::DelFlag.eq(\"0\")")
+                && body.contains("domain_host_key(")
+                && body.contains("self.store.del(")
+        }
+        let body = crate::common::prod_scan::fn_body(SOURCE, "pub async fn remove(")
+            .unwrap_or_else(|| panic!("remove 函数体采集失败：改名或抽取器失效"));
+        assert!(
+            has_host_invalidation(&body),
+            "remove 必须采集未删域名并按单源键失效 host 缓存，否则已删租户域名在 TTL 内仍解析到旧 tid"
+        );
+        // 合成双向：三要素缺一即红，全齐不误报
+        let good = "let d = SysTenantDomain::find().filter(TenantDomainColumn::DelFlag.eq(\"0\")).all(&self.db).await?;\nlet k = domain_host_key(&normalize_domain(&d[0]));\nself.store.del(&[k]).await?;";
+        assert!(has_host_invalidation(good), "合规形状不得误报");
+        for bad in [
+            "let d = SysTenantDomain::find().filter(TenantDomainColumn::DelFlag.eq(\"0\")).all(&self.db).await?;",
+            "let k = domain_host_key(d); self.store.del(&[k]).await?;",
+            "self.store.del(&keys).await?;",
+        ] {
+            assert!(
+                !has_host_invalidation(bad),
+                "缺要素的坏形状必须判红：{bad:?}"
+            );
+        }
     }
 
     /// b282 T1：租户停用必须把 `sso:at:*` 纳入全量踢线，且走独立观测站点。
