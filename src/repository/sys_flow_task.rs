@@ -104,6 +104,22 @@ impl SysFlowTaskRepository {
         round_no: i32,
         tenant_scope: Option<i64>,
     ) -> Result<Vec<Model>, DbErr> {
+        self.find_by_biz_round_conn(self.base.db(), biz_type, biz_id, round_no, tenant_scope)
+            .await
+    }
+
+    /// 同单同轮全部任务行（指定连接版，b284）
+    ///
+    /// 审批动作的 task 状态更新与节点聚合现在同一事务：聚合**必须**读事务连接，
+    /// 否则读不到本事务内刚写入的 approved 行，节点永远判不完成。
+    pub async fn find_by_biz_round_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        biz_type: &str,
+        biz_id: i64,
+        round_no: i32,
+        tenant_scope: Option<i64>,
+    ) -> Result<Vec<Model>, DbErr> {
         let mut query = SysFlowTask::find()
             .filter(Column::BizType.eq(biz_type))
             .filter(Column::BizId.eq(biz_id))
@@ -111,10 +127,7 @@ impl SysFlowTaskRepository {
         if let Some(t) = tenant_scope {
             query = query.filter(Column::TenantId.eq(t));
         }
-        query
-            .order_by_asc(Column::NodeSeq)
-            .all(self.base.db())
-            .await
+        query.order_by_asc(Column::NodeSeq).all(conn).await
     }
 
     /// 按 ID 查询
@@ -174,6 +187,20 @@ impl SysFlowTaskRepository {
         new_status: &str,
         comment: Option<&str>,
     ) -> Result<u64, DbErr> {
+        self.update_status_if_pending_conn(self.base.db(), task_id, new_status, comment)
+            .await
+    }
+
+    /// 条件更新（指定连接版，b284）：与流水/节点推进/单据投影同事务，
+    /// 避免"任务已 approved、单据仍 pending"的半应用。谓词与
+    /// [`Self::update_status_if_pending`] 共用本实现。
+    pub async fn update_status_if_pending_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        task_id: i64,
+        new_status: &str,
+        comment: Option<&str>,
+    ) -> Result<u64, DbErr> {
         let mut upd = SysFlowTask::update_many()
             .col_expr(Column::Status, Expr::value(new_status))
             .col_expr(Column::ActedAt, Expr::current_timestamp());
@@ -183,7 +210,7 @@ impl SysFlowTaskRepository {
         let res = upd
             .filter(Column::TaskId.eq(task_id))
             .filter(Column::Status.eq("pending"))
-            .exec(self.base.db())
+            .exec(conn)
             .await?;
         Ok(res.rows_affected)
     }
@@ -347,6 +374,28 @@ impl SysFlowTaskRepository {
         node_seq: i32,
         tenant_scope: Option<i64>,
     ) -> Result<u64, DbErr> {
+        self.cancel_pending_by_node_conn(
+            self.base.db(),
+            biz_type,
+            biz_id,
+            round_no,
+            node_seq,
+            tenant_scope,
+        )
+        .await
+    }
+
+    /// 取消同轮同节点 pending 行（指定连接版，b284）：或签/权重达标后的兄弟行收敛
+    /// 必须与本次审批同事务，否则"本行已通过、兄弟行仍 pending"会让节点卡死。
+    pub async fn cancel_pending_by_node_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        biz_type: &str,
+        biz_id: i64,
+        round_no: i32,
+        node_seq: i32,
+        tenant_scope: Option<i64>,
+    ) -> Result<u64, DbErr> {
         let mut upd = SysFlowTask::update_many()
             .col_expr(Column::Status, Expr::value("cancelled"))
             .col_expr(Column::ActedAt, Expr::current_timestamp())
@@ -358,7 +407,7 @@ impl SysFlowTaskRepository {
         if let Some(t) = tenant_scope {
             upd = upd.filter(Column::TenantId.eq(t));
         }
-        let res = upd.exec(self.base.db()).await?;
+        let res = upd.exec(conn).await?;
         Ok(res.rows_affected)
     }
 
@@ -366,6 +415,19 @@ impl SysFlowTaskRepository {
     /// 语义与转办同型——处理后回不到转出人；换持有人重置首次提醒（对齐 W-7）。
     pub async fn delegate_if_pending(
         &self,
+        task_id: i64,
+        new_assignee_id: i64,
+        delegate_from: i64,
+    ) -> Result<u64, DbErr> {
+        self.delegate_if_pending_conn(self.base.db(), task_id, new_assignee_id, delegate_from)
+            .await
+    }
+
+    /// 委派（指定连接版，b284）：改派与流水同事务（与 [`Self::transfer_if_pending_conn`]
+    /// 同口径）——原实现两步独立提交，流水失败会留下"受托人已改、审批凭证缺失"。
+    pub async fn delegate_if_pending_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
         task_id: i64,
         new_assignee_id: i64,
         delegate_from: i64,
@@ -379,19 +441,29 @@ impl SysFlowTaskRepository {
             )
             .filter(Column::TaskId.eq(task_id))
             .filter(Column::Status.eq("pending"))
-            .exec(self.base.db())
+            .exec(conn)
             .await?;
         Ok(res.rows_affected)
     }
 
     /// 减签·未投票：pending 行置 cancelled（G-02 M2，节点判定已兼容 cancelled 行）
     pub async fn cancel_row_if_pending(&self, task_id: i64) -> Result<u64, DbErr> {
+        self.cancel_row_if_pending_conn(self.base.db(), task_id)
+            .await
+    }
+
+    /// 减签·未投票（指定连接版，b284）：减签行状态、流水与节点重聚合同事务
+    pub async fn cancel_row_if_pending_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        task_id: i64,
+    ) -> Result<u64, DbErr> {
         let res = SysFlowTask::update_many()
             .col_expr(Column::Status, Expr::value("cancelled"))
             .col_expr(Column::ActedAt, Expr::current_timestamp())
             .filter(Column::TaskId.eq(task_id))
             .filter(Column::Status.eq("pending"))
-            .exec(self.base.db())
+            .exec(conn)
             .await?;
         Ok(res.rows_affected)
     }
@@ -399,11 +471,21 @@ impl SysFlowTaskRepository {
     /// 减签·已投票：approved 行置 discarded（投票事实保留在流水，行不再参与聚合——
     /// countersign 判定"无 pending 且有 approved"天然排除 discarded，G-02 M2）
     pub async fn discard_row_if_approved(&self, task_id: i64) -> Result<u64, DbErr> {
+        self.discard_row_if_approved_conn(self.base.db(), task_id)
+            .await
+    }
+
+    /// 减签·已投票（指定连接版，b284）：同 [`Self::cancel_row_if_pending_conn`]
+    pub async fn discard_row_if_approved_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        task_id: i64,
+    ) -> Result<u64, DbErr> {
         let res = SysFlowTask::update_many()
             .col_expr(Column::Status, Expr::value("discarded"))
             .filter(Column::TaskId.eq(task_id))
             .filter(Column::Status.eq("approved"))
-            .exec(self.base.db())
+            .exec(conn)
             .await?;
         Ok(res.rows_affected)
     }

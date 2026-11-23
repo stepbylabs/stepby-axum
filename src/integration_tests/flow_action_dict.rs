@@ -7,7 +7,7 @@
 //! 对应行，而**没有任何机械门禁能发现**——实体注释、前端类型联合、字典三处各自声明
 //! 动作集合，靠人肉对齐必然再漂。本文件把判据变成机械的：
 //!
-//! 1. 从 `sys_flow_service.rs` 源码穷举 `write_log(…)` 第 5 实参与
+//! 1. 从 `sys_flow_service.rs` 源码穷举 `write_log(…)` 第 6 实参（b284 起首参是连接）与
 //!    `action: Set("…")` 的字面量（不硬编码清单 ⇒ 新增动作忘了种字典会直接判红）；
 //! 2. 走 HTTP `/system/dict/data/type/sys_flow_action` 读**测试隔离库**（该库由
 //!    `Migrator::up` 全量迁移建立 ⇒ 校验的是迁移侧真实落库结果，不是源码字符串）；
@@ -233,10 +233,12 @@ fn engine_actions(service_src: &str) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut lits = BTreeSet::new();
     let mut non_lits = BTreeSet::new();
 
-    // 两种写入口：`write_log(..., action, …)`（自有连接）与
+    // 两种写入口：`write_log(conn, …, action, …)`（b284 起首参是连接）与
     // `flow_log_model(tenant, biz_type, biz_id, round, node_seq, action, …)`（事务内）。
     // 两者共用同一套"必须是字面量"判据，否则新加的事务写点会绕过本锁。
-    for (needle, action_idx) in [("write_log(", 4usize), ("flow_log_model(", 5usize)] {
+    // 形参位置一变，抽到的就会是别的实参（非字面量）⇒ 本锁立即红，这是**设计内**的
+    // 失效方式：务必同步下标而不是放宽判据（否则锁会静默变虚）。
+    for (needle, action_idx) in [("write_log(", 5usize), ("flow_log_model(", 5usize)] {
         for hit in find_all(&chars, needle) {
             if is_definition(&chars, hit) {
                 continue;
@@ -346,7 +348,7 @@ async fn test_flow_action_dict_covers_engine_actions() {
     let (actions, non_literal) = engine_actions(&service_src);
     assert!(
         non_literal.is_empty(),
-        "write_log 第 5 实参出现非字面量 {non_literal:?}：静态穷举不再等于引擎全集，\
+        "write_log 第 6 实参（action）出现非字面量 {non_literal:?}：静态穷举不再等于引擎全集，\
          本锁需改为运行期口径后重新启用（不得放着不管变成虚锁）"
     );
     assert!(
@@ -460,9 +462,10 @@ async fn test_flow_action_dict_covers_engine_actions() {
 /// 恒真防护：抽取器与比较器都要在合成样本上"抓得到问题"，否则上面的锁可能是虚锁。
 #[test]
 fn test_flow_action_lock_is_not_vacuous() {
-    // ① 抽取器只认第 5 实参；非常量的第 5 实参必须被单独登记（控制组真受约束）
+    // ① 抽取器只认第 6 实参（首参是连接）；非常量的第 6 实参必须被单独登记
     let synthetic = r#"
         self.write_log(
+            &self.db,
             &task.biz_type,
             task.biz_id,
             task.round_no,
@@ -471,8 +474,8 @@ fn test_flow_action_lock_is_not_vacuous() {
             Some("pending"),
         )
         .await;
-        self.write_log(&t.biz_type, t.biz_id, t.round_no, None, other_var, None).await;
-        async fn write_log(&self, biz_type: &str, biz_id: i64, round_no: i32,
+        self.write_log(&self.db, &t.biz_type, t.biz_id, t.round_no, None, other_var, None).await;
+        async fn write_log(&self, conn: &C, biz_type: &str, biz_id: i64, round_no: i32,
                            node_seq: Option<i32>, action: &str) {}
     "#;
     let (lits, non_lits) = engine_actions(synthetic);
@@ -482,12 +485,12 @@ fn test_flow_action_lock_is_not_vacuous() {
     );
     assert!(
         !lits.contains("pending"),
-        "抽取器把第 6 实参当成了动作 ⇒ 实参位序解析错误"
+        "抽取器把第 7 实参当成了动作 ⇒ 实参位序解析错误"
     );
     assert_eq!(
         non_lits.iter().cloned().collect::<Vec<_>>(),
         vec!["other_var".to_string()],
-        "非常量第 5 实参必须被登记（否则引擎全集不再可静态穷举时锁会静默变虚）"
+        "非常量第 6 实参必须被登记（否则引擎全集不再可静态穷举时锁会静默变虚）"
     );
     assert!(
         !lits.contains("biz_type") && !lits.contains("action"),
@@ -509,7 +512,7 @@ fn test_flow_action_lock_is_not_vacuous() {
     assert!(missing_from_dict(&actions, &dict).is_empty());
 
     // ③ 字符串内含括号/转义不得打乱切分（真实文件里中文密集，偏移错乱会静默漏报）
-    let tricky = r#"self.write_log("a(b", 1, 1, None, "ok_act", None);"#;
+    let tricky = r#"self.write_log(&db, "a(b", 1, 1, None, "ok_act", None);"#;
     let (lits, _) = engine_actions(tricky);
     assert!(
         lits.contains("ok_act"),

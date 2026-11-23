@@ -2198,3 +2198,129 @@ async fn test_flow_countersign_del_chain() {
 
     super::cleanup_flow_demo_docs(&ctx, &[doc_id, doc2, doc3]).await;
 }
+
+/// W1 回归锁（b284）：审批动作的多步写必须同一事务
+///
+/// 注入方式：预置一条与"下一节点待办"同唯一键的冲突行，使 `settle_node` 的插入撞
+/// `uk_flow_task_tenant_biz`。**修复前**：任务行已 approved 并提交，而节点未推进、
+/// 单据投影仍 pending（无 pending 待办、重试撞条件更新 0 行 ⇒ 永久卡死，W-9 巡检
+/// 只告警不回写）。**修复后**：整次审批回滚，任务/单据/流水全部保持原样。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_flow_approve_rolls_back_when_settle_fails() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+    let ctx = TestContext::new().await;
+    let stepby_token = super::login(&ctx.app, ctx.peer_ip, "stepby", "admin123").await;
+    let doc_id = submit_as_ry(&ctx, &stepby_token, "it_flow_atomic", "single").await;
+    let task1 = admin_todo_task_for(&ctx, doc_id, Some(1)).await;
+
+    let db = &ctx.state.db;
+    let backend = DatabaseBackend::Sqlite;
+
+    let task_row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            backend,
+            "SELECT tenant_id, round_no, applicant_id FROM sys_flow_task WHERE task_id = ?",
+            vec![sea_orm::Value::BigInt(Some(task1))],
+        ))
+        .await
+        .expect("读取任务行失败")
+        .expect("任务行应存在");
+    let tenant_id: i64 = task_row.try_get("", "tenant_id").expect("tenant_id 列");
+    let round_no: i32 = task_row.try_get("", "round_no").expect("round_no 列");
+    let applicant_id: i64 = task_row
+        .try_get("", "applicant_id")
+        .expect("applicant_id 列");
+
+    let admin_row = db
+        .query_one_raw(Statement::from_string(
+            backend,
+            "SELECT user_id FROM sys_user WHERE user_name = 'admin'".to_string(),
+        ))
+        .await
+        .expect("查 admin 失败")
+        .expect("admin 应存在");
+    let admin_uid: i64 = admin_row.try_get("", "user_id").expect("user_id 列");
+
+    // 下一节点（node_seq=2）同一审批人的冲突行：settle_node 插入必撞唯一索引
+    db.execute_raw(Statement::from_sql_and_values(
+        backend,
+        "INSERT INTO sys_flow_task (tenant_id, biz_type, biz_id, round_no, node_seq, node_name, \
+         assignee_id, task_type, status, title, applicant_id) \
+         VALUES (?, 'demo_doc', ?, ?, 2, '占位冲突', ?, 'single', 'pending', 'it_flow_atomic', ?)",
+        vec![
+            sea_orm::Value::BigInt(Some(tenant_id)),
+            sea_orm::Value::BigInt(Some(doc_id)),
+            sea_orm::Value::Int(Some(round_no)),
+            sea_orm::Value::BigInt(Some(admin_uid)),
+            sea_orm::Value::BigInt(Some(applicant_id)),
+        ],
+    ))
+    .await
+    .expect("预置冲突待办失败");
+
+    // 走 send_raw：这里预期非 200（推进阶段撞唯一键），post_json 会断言 200
+    let (status, v) = ctx
+        .send_raw(token_request(
+            &ctx,
+            &ctx.token,
+            Method::POST,
+            &format!("/system/flow/task/{task1}/action"),
+            Some(serde_json::json!({ "action": "approve", "comment": "should rollback" })),
+        ))
+        .await;
+    assert_ne!(
+        v["code"], 200,
+        "推进阶段失败时审批不得返回成功（HTTP {status}），实际: {v}"
+    );
+
+    // ① 本任务仍 pending（条件更新随事务回滚）
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            backend,
+            "SELECT status FROM sys_flow_task WHERE task_id = ?",
+            vec![sea_orm::Value::BigInt(Some(task1))],
+        ))
+        .await
+        .expect("复查任务行失败")
+        .expect("任务行应存在");
+    assert_eq!(
+        row.try_get::<String>("", "status").expect("status 列"),
+        "pending",
+        "推进失败后任务状态必须回滚为 pending（否则单据永久卡死）"
+    );
+
+    // ② 单据投影仍 pending
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            backend,
+            "SELECT status FROM flow_demo_doc WHERE doc_id = ?",
+            vec![sea_orm::Value::BigInt(Some(doc_id))],
+        ))
+        .await
+        .expect("复查单据失败")
+        .expect("单据应存在");
+    assert_eq!(
+        row.try_get::<String>("", "status").expect("status 列"),
+        "pending",
+        "推进失败后单据投影必须保持 pending"
+    );
+
+    // ③ 没有落下半条 approve 流水（流水与状态同生共死）
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            backend,
+            "SELECT COUNT(*) AS c FROM sys_flow_log WHERE biz_type = 'demo_doc' AND biz_id = ? AND action = 'approve'",
+            vec![sea_orm::Value::BigInt(Some(doc_id))],
+        ))
+        .await
+        .expect("复查流水失败")
+        .expect("COUNT 应有一行");
+    assert_eq!(
+        row.try_get::<i64>("", "c").expect("c 列"),
+        0,
+        "回滚后不应残留 approve 流水"
+    );
+
+    super::cleanup_flow_demo_docs(&ctx, &[doc_id]).await;
+}

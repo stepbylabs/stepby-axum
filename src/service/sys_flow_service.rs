@@ -7,12 +7,13 @@
 //! - **审批人提交时快照**写入 task 行（不运行时重算；V3-E1 崩塌点 1）；
 //! - **并发控制作用于 task 行**：条件更新 `WHERE status='pending'` + rows_affected 判定（V3-E1 崩塌点 2）；
 //! - 单据 `status` / `current_round` / `current_node_seq` 是**派生投影**，由写路径按
-//!   "条件更新 task → 流水 → 投影" 顺序同步。**当前不是同一事务**（b283 订正：原文写
-//!   "同一事务内同步"与代码不符）——中途 DB 失败会留下"task 已批、投影仍 pending"的漂移，
-//!   由 W-9 一致性巡检**告警**（不回写），需人工修复。收进单事务的改造（给
-//!   `update_status_if_pending` / `cancel_pending_by_biz` / `write_log` / `sync_projection`
-//!   加 `_conn` 变体并包住 `act` / `settle_node`）已登记为下一轮首项；在此之前不得在
-//!   任何文档里声称"原子"；
+//!   "条件更新 task → 流水 → 投影" 顺序同步，且**整链在同一事务内**（b284）：审批动作
+//!   （同意/驳回/撤回/减签/委派）的条件更新、兄弟行收敛、下一节点待办、流水与单据投影
+//!   要么全部提交、要么全部回滚。原实现四步各自提交会留下"task 已批、投影仍 pending
+//!   且无 pending 待办"的不可自愈漂移（W-9 巡检只告警不回写，重试撞 0 行 → 400）；
+//!   回归锁 `test_flow_approve_rolls_back_when_settle_fails` 注入推进阶段失败取证。
+//! - 事务内的一切读写必须走事务连接（`_conn` 变体）：SQLite 池 `max_connections = 1`，
+//!   事务内再取 `self.db` 会自锁，且只有事务连接能看到同事务内刚写入的行；
 //! - 撤回/驳回终止 → 同单据全部 pending task 转 cancelled（V4-E4 task 行状态机）；
 //! - 重新提交 → `round_no + 1`（V4-E1 唯一索引含轮次）；
 //! - **写动作仅限本人 JWT 会话**（禁 PAT，V7-E1 方案 S）+ **禁止提交人自审**（V2 §6-4）；
@@ -100,23 +101,30 @@ pub mod biz_type {
     ///
     /// - 内置示例：数据驱动 —— 链取自 `flow_demo_doc.flow_mode`（提交时快照进单据）；
     /// - 生成/自研单据：返回自己的常量链（gen_table flow 模板的 `flow_nodes()`）。
-    pub type ChainProvider = fn(
-        &DatabaseConnection,
+    ///
+    /// 签名用 `&DatabaseTransaction`（b284）：审批动作的多步写现在同一事务，链读取必须
+    /// 走事务连接——SQLite 池 `max_connections = 1`，事务内再取 `self.db` 会自锁；
+    /// 且只有事务连接能看到同事务内刚写入的行。
+    pub type ChainProvider = for<'a> fn(
+        &'a DatabaseTransaction,
         i64,
     ) -> Pin<
-        Box<dyn Future<Output = Result<RoundChain, ServiceError>> + Send + 'static>,
+        Box<dyn Future<Output = Result<RoundChain, ServiceError>> + Send + 'a>,
     >;
 
     /// 单据派生投影回写入口（由适配层实现，引擎在推进后调用）。
     ///
     /// 投影列契约（生成模板与示例单据一致）：`status` / `current_round` /
     /// `current_node_seq` / `finished_at` / `update_time` / `tenant_id`。
+    ///
+    /// 签名同样走事务（b284）：投影写失败必须让整次审批回滚，而不是留下
+    /// "task 已推进、单据仍 pending"的漂移。
     pub type ProjectionSync =
-        fn(
-            &DatabaseConnection,
+        for<'a> fn(
+            &'a DatabaseTransaction,
             i64,
             FlowProjection,
-        ) -> Pin<Box<dyn Future<Output = Result<(), ServiceError>> + Send + 'static>>;
+        ) -> Pin<Box<dyn Future<Output = Result<(), ServiceError>> + Send + 'a>>;
 
     /// 业务类型注册项：引擎推进路径的**唯一**事实源
     pub struct BizTypeRegistration {
@@ -129,14 +137,13 @@ pub mod biz_type {
     }
 
     /// 内置示例单据的链提供者（链取自单据 `flow_mode`；部门取提交时快照）
-    fn demo_chain(
-        db: &DatabaseConnection,
+    fn demo_chain<'a>(
+        txn: &'a DatabaseTransaction,
         biz_id: i64,
-    ) -> Pin<Box<dyn Future<Output = Result<RoundChain, ServiceError>> + Send + 'static>> {
-        let db = db.clone();
+    ) -> Pin<Box<dyn Future<Output = Result<RoundChain, ServiceError>> + Send + 'a>> {
         Box::pin(async move {
             let doc = FlowDemoDocEntity::find_by_id(biz_id)
-                .one(&db)
+                .one(txn)
                 .await
                 .map_err(db_to_svc)?
                 .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.flow.doc_not_found")))?;
@@ -149,12 +156,11 @@ pub mod biz_type {
     }
 
     /// 内置示例单据的投影回写（`flow_demo_doc` 派生列）
-    fn demo_projection_sync(
-        db: &DatabaseConnection,
+    fn demo_projection_sync<'a>(
+        txn: &'a DatabaseTransaction,
         biz_id: i64,
         p: FlowProjection,
-    ) -> Pin<Box<dyn Future<Output = Result<(), ServiceError>> + Send + 'static>> {
-        let db = db.clone();
+    ) -> Pin<Box<dyn Future<Output = Result<(), ServiceError>> + Send + 'a>> {
         Box::pin(async move {
             let am = FlowDemoDocActiveModel {
                 tenant_id: Set(p.tenant_id),
@@ -167,7 +173,7 @@ pub mod biz_type {
                 ..Default::default()
             };
             FlowDemoDocEntity::update(am)
-                .exec(&db)
+                .exec(txn)
                 .await
                 .map_err(db_to_svc)?;
             Ok(())
@@ -177,14 +183,13 @@ pub mod biz_type {
     /// 图驱动单据的链提供者（批次十六）：按提交时绑定的 flow_id 版本快照取图，
     /// 用**冻结在单据里的字段快照**重放静态路由（确定性——同单据重放同路径），
     /// 再把途经的 approve 节点转成线性 NodeSpec 链喂引擎。
-    fn graph_chain(
-        db: &DatabaseConnection,
+    fn graph_chain<'a>(
+        txn: &'a DatabaseTransaction,
         biz_id: i64,
-    ) -> Pin<Box<dyn Future<Output = Result<RoundChain, ServiceError>> + Send + 'static>> {
-        let db = db.clone();
+    ) -> Pin<Box<dyn Future<Output = Result<RoundChain, ServiceError>> + Send + 'a>> {
         Box::pin(async move {
             let doc = crate::entity::flow_graph_doc::Entity::find_by_id(biz_id)
-                .one(&db)
+                .one(txn)
                 .await
                 .map_err(db_to_svc)?
                 .ok_or_else(|| {
@@ -192,7 +197,7 @@ pub mod biz_type {
                 })?;
             // 版本快照：按 doc.flow_id 取图（提交时绑定，后续发版不影响在途单据）
             let def = crate::entity::prelude::FlowDefinition::find_by_id(doc.flow_id)
-                .one(&db)
+                .one(txn)
                 .await
                 .map_err(db_to_svc)?
                 .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.flow.def_not_found")))?;
@@ -213,12 +218,11 @@ pub mod biz_type {
     }
 
     /// 图驱动单据的投影回写（`flow_graph_doc` 派生列——契约与 demo 一致）
-    fn graph_projection_sync(
-        db: &DatabaseConnection,
+    fn graph_projection_sync<'a>(
+        txn: &'a DatabaseTransaction,
         biz_id: i64,
         p: FlowProjection,
-    ) -> Pin<Box<dyn Future<Output = Result<(), ServiceError>> + Send + 'static>> {
-        let db = db.clone();
+    ) -> Pin<Box<dyn Future<Output = Result<(), ServiceError>> + Send + 'a>> {
         Box::pin(async move {
             let am = crate::entity::prelude::FlowGraphDocActiveModel {
                 tenant_id: Set(p.tenant_id),
@@ -231,7 +235,7 @@ pub mod biz_type {
                 ..Default::default()
             };
             crate::entity::prelude::FlowGraphDocEntity::update(am)
-                .exec(&db)
+                .exec(txn)
                 .await
                 .map_err(db_to_svc)?;
             Ok(())
@@ -1364,18 +1368,10 @@ impl SysFlowService {
         })?;
         let _ = &reg;
 
-        // 条件更新（并发安全 + 幂等；V3-E1 崩塌点 2 修正后的正确落点）
-        let new_task_status = if approve { "approved" } else { "rejected" };
-        let affected = self
-            .task_repo()
-            .update_status_if_pending(task_id, new_task_status, dto.comment.as_deref())
-            .await?;
-        if affected == 0 {
-            return Err(ServiceError::bad_request(&crate::tr!(
-                "error.flow.task_not_pending"
-            )));
-        }
-
+        // b284：条件更新 / 兄弟行收敛 / 流水 / 节点推进（建下一节点待办）/ 单据投影
+        // 全部收进**同一事务**。原实现四步各自提交，任一步失败都会留下
+        // "task 已 approved、单据仍 pending 且无 pending 待办"的不可自愈漂移
+        // （W-9 巡检只告警不回写；重试撞条件更新 0 行 → 400，申请人也撤回不了）。
         let now = crate::common::datetime::now_naive();
         let mut outcome = FlowActOutcome {
             task: task.clone(),
@@ -1383,17 +1379,35 @@ impl SysFlowService {
             notify_finished: None,
         };
 
+        let txn = self.db.begin().await.map_err(db_to_svc)?;
+        // 条件更新（并发安全 + 幂等；V3-E1 崩塌点 2 修正后的正确落点）
+        let new_task_status = if approve { "approved" } else { "rejected" };
+        let affected = self
+            .task_repo()
+            .update_status_if_pending_conn(&txn, task_id, new_task_status, dto.comment.as_deref())
+            .await
+            .map_err(db_to_svc)?;
+        if affected == 0 {
+            // 未 commit 即 Drop ⇒ 整体回滚
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.flow.task_not_pending"
+            )));
+        }
+
         // 驳回：终止型（同单当前轮全部 pending → cancelled；V4-E4）
         if !approve {
             self.task_repo()
-                .cancel_pending_by_biz(
+                .cancel_pending_by_biz_conn(
+                    &txn,
                     &task.biz_type,
                     task.biz_id,
                     task.round_no,
                     Some(task.tenant_id),
                 )
-                .await?;
+                .await
+                .map_err(db_to_svc)?;
             self.write_log(
+                &txn,
                 &task.biz_type,
                 task.biz_id,
                 task.round_no,
@@ -1409,6 +1423,7 @@ impl SysFlowService {
             )
             .await?;
             self.sync_projection(
+                &txn,
                 &task.biz_type,
                 task.biz_id,
                 FlowProjection {
@@ -1421,14 +1436,16 @@ impl SysFlowService {
                 },
             )
             .await?;
+            txn.commit().await.map_err(db_to_svc)?;
             outcome.notify_finished = Some((task.applicant_id, "rejected"));
             return Ok(outcome);
         }
 
         // 同意：聚合判定 + 推进/办结（G-02 M2 抽为 settle_node，与减签收敛共用）
-        let to_status = self.settle_node(&task, now, &mut outcome).await?;
+        let to_status = self.settle_node(&txn, &task, now, &mut outcome).await?;
 
         self.write_log(
+            &txn,
             &task.biz_type,
             task.biz_id,
             task.round_no,
@@ -1444,6 +1461,7 @@ impl SysFlowService {
         )
         .await?;
 
+        txn.commit().await.map_err(db_to_svc)?;
         outcome.task = self.task_by_id(task_id).await?;
         Ok(outcome)
     }
@@ -1456,15 +1474,19 @@ impl SysFlowService {
     /// 推进/办结的一切写入均为条件安全（条件更新/幂等流水），重复调用无副作用。
     async fn settle_node(
         &self,
+        txn: &DatabaseTransaction,
         task: &sys_flow_task::Model,
         now: NaiveDateTime,
         outcome: &mut FlowActOutcome,
     ) -> Result<&'static str, ServiceError> {
         // 租户精确收敛（W-2 建议②）：同轮 task 行写入同一租户，带 `Some(tid)` 可杜绝
         // 把他租户同 (biz_type,biz_id,round_no) 的 approved 行计入本节点 ⇒ 防误判完成。
+        // b284：必须读**事务连接**——调用方刚在本事务内把本行改为 approved，
+        // 走 `self.db` 会读到旧快照（SQLite 单连接池下更会自锁）。
         let rows = self
             .task_repo()
-            .find_by_biz_round(
+            .find_by_biz_round_conn(
+                txn,
                 &task.biz_type,
                 task.biz_id,
                 task.round_no,
@@ -1509,7 +1531,8 @@ impl SysFlowService {
                 if reached {
                     // 达标 → 兄弟 pending 行取消（未投票者的待办随节点完成收敛）
                     self.task_repo()
-                        .cancel_pending_by_node(
+                        .cancel_pending_by_node_conn(
+                            txn,
                             &task.biz_type,
                             task.biz_id,
                             task.round_no,
@@ -1525,7 +1548,8 @@ impl SysFlowService {
                 if any {
                     // 或签：任一通过 → 兄弟 pending 行取消（剩余待办不再悬挂）
                     self.task_repo()
-                        .cancel_pending_by_node(
+                        .cancel_pending_by_node_conn(
+                            txn,
                             &task.biz_type,
                             task.biz_id,
                             task.round_no,
@@ -1549,14 +1573,14 @@ impl SysFlowService {
                 ServiceError::internal(&crate::tr!("error.flow.biz_type_unregistered"))
             })?;
             // 部门快照：适配层给出优先（demo = 单据 `dept_id`）；缺失时回退申请人当前部门
-            let chain = (reg.chain)(&self.db, task.biz_id).await?;
+            let chain = (reg.chain)(txn, task.biz_id).await?;
             // 部门 + 租户快照：适配层给出优先（demo / 图单据 = 单据列）；任一缺失时
             // **一次**回退读取申请人当前值——两条回退各查同一行就是第二份实现（AGENTS ㉘）。
             let (dept_id, tenant_id) = match (chain.dept_id, chain.tenant_id) {
                 (Some(d), Some(t)) => (Some(d), Some(t)),
                 _ => {
                     let applicant = sys_user::Entity::find_by_id(task.applicant_id)
-                        .one(&self.db)
+                        .one(txn)
                         .await
                         .map_err(db_to_svc)?;
                     (
@@ -1573,7 +1597,7 @@ impl SysFlowService {
                 Some(next_spec) => {
                     // 推进下一节点（按提交人部门/租户解析，快照；G-02 M2：weighted 行带权重/门槛）
                     let assignee_pairs = resolve_node_assignee_pairs(
-                        &self.db,
+                        txn,
                         next_spec,
                         task.applicant_id,
                         dept_id,
@@ -1588,7 +1612,6 @@ impl SysFlowService {
                         Quorum::Weighted { threshold } => Some(threshold),
                         _ => None,
                     };
-                    let db = &self.db;
                     let next_name = next_spec.node_name.clone();
                     let next_seq = next_spec.node_seq;
                     // 快照动作白名单：失败**不能**交出 NULL —— `ensure_action_allowed` 的
@@ -1601,53 +1624,37 @@ impl SysFlowService {
                         "flow_task_actions_snapshot",
                         "[]",
                     );
-                    let task_biz_type = task.biz_type.clone();
-                    let task_title = task.title.clone();
-                    let task_applicant_name = task.applicant_name.clone();
-                    // 事务闭包要求 'static：task 是引用参数，使用到的字段提前值化（避免借用逃逸）
-                    let task_tenant_id = task.tenant_id;
-                    let task_biz_id = task.biz_id;
-                    let task_round_no = task.round_no;
-                    let task_applicant_id = task.applicant_id;
-                    db.transaction::<_, (), ServiceError>(|txn| {
-                        let assignees = assignees.clone();
-                        let weights = weights.clone();
-                        let task_biz_type = task_biz_type.clone();
-                        let task_title = task_title.clone();
-                        let task_applicant_name = task_applicant_name.clone();
-                        Box::pin(async move {
-                            for (idx, uid) in assignees.iter().enumerate() {
-                                let am = sys_flow_task::ActiveModel {
-                                    tenant_id: Set(task_tenant_id),
-                                    biz_type: Set(task_biz_type.clone()),
-                                    biz_id: Set(task_biz_id),
-                                    round_no: Set(task_round_no),
-                                    node_seq: Set(next_seq),
-                                    node_name: Set(Some(next_name.clone())),
-                                    assignee_id: Set(*uid),
-                                    task_type: Set(next_task_type.to_string()),
-                                    status: Set("pending".to_string()),
-                                    weight: Set(weights.get(idx).copied().unwrap_or(1)),
-                                    threshold: Set(next_threshold),
-                                    actions_json: Set(Some(next_actions_json.clone())),
-                                    title: Set(task_title.clone()),
-                                    applicant_id: Set(task_applicant_id),
-                                    applicant_name: Set(task_applicant_name.clone()),
-                                    due_at: Set(Some(due_at)),
-                                    ..Default::default()
-                                };
-                                sys_flow_task::Entity::insert(am)
-                                    .exec(txn)
-                                    .await
-                                    .map_err(super::sys_flow_service::db_to_svc)?;
-                            }
-                            Ok(())
-                        })
-                    })
-                    .await
-                    .map_err(super::sys_flow_service::tx_to_svc)?;
+                    // b284：下一节点待办直接写**外层事务**（不再自开事务）。原实现
+                    // 单独提交，若随后的流水/投影失败，"本节点已通过、下一节点待办已
+                    // 生效、单据状态未回写"仍是半应用。
+                    for (idx, uid) in assignees.iter().enumerate() {
+                        let am = sys_flow_task::ActiveModel {
+                            tenant_id: Set(task.tenant_id),
+                            biz_type: Set(task.biz_type.clone()),
+                            biz_id: Set(task.biz_id),
+                            round_no: Set(task.round_no),
+                            node_seq: Set(next_seq),
+                            node_name: Set(Some(next_name.clone())),
+                            assignee_id: Set(*uid),
+                            task_type: Set(next_task_type.to_string()),
+                            status: Set("pending".to_string()),
+                            weight: Set(weights.get(idx).copied().unwrap_or(1)),
+                            threshold: Set(next_threshold),
+                            actions_json: Set(Some(next_actions_json.clone())),
+                            title: Set(task.title.clone()),
+                            applicant_id: Set(task.applicant_id),
+                            applicant_name: Set(task.applicant_name.clone()),
+                            due_at: Set(Some(due_at)),
+                            ..Default::default()
+                        };
+                        sys_flow_task::Entity::insert(am)
+                            .exec(txn)
+                            .await
+                            .map_err(db_to_svc)?;
+                    }
                     // 单据投影推进（展示列；事实源是 task 行，漂移由 W-9 巡检兜底）
                     self.sync_projection(
+                        txn,
                         &task.biz_type,
                         task.biz_id,
                         FlowProjection {
@@ -1666,14 +1673,17 @@ impl SysFlowService {
                     // 全部节点完成 → 办结（同单残余 pending 全部取消）
                     to_status = "approved";
                     self.task_repo()
-                        .cancel_pending_by_biz(
+                        .cancel_pending_by_biz_conn(
+                            txn,
                             &task.biz_type,
                             task.biz_id,
                             task.round_no,
                             Some(task.tenant_id),
                         )
-                        .await?;
+                        .await
+                        .map_err(db_to_svc)?;
                     self.sync_projection(
+                        txn,
                         &task.biz_type,
                         task.biz_id,
                         FlowProjection {
@@ -1746,19 +1756,31 @@ impl SysFlowService {
             )));
         }
         let now = crate::common::datetime::now_naive();
-        // b102：批量取消与流水必须同事务——原实现两步独立提交，流水写失败时
-        // 待办已全部 cancelled 而审批凭证缺失（撤回成了无审计的事实）。
-        let task_repo = self.task_repo();
-        let log_repo = self.log_repo();
-        let task_biz_type = task.biz_type.clone();
-        let task_biz_id = task.biz_id;
-        let task_round_no = task.round_no;
-        let task_tenant_id = task.tenant_id;
-        let log_am = flow_log_model(
-            task_tenant_id,
-            &task_biz_type,
-            task_biz_id,
-            task_round_no,
+        // b102 + b284：批量取消、流水、**单据投影**同一事务。原实现把投影留在
+        // 事务外，投影失败会留下"待办全 cancelled、单据仍 pending"——申请人重试
+        // 撤回撞条件更新 0 行 → 400，单据再也退不回来。
+        let txn = self.db.begin().await.map_err(db_to_svc)?;
+        let affected = self
+            .task_repo()
+            .cancel_pending_by_biz_conn(
+                &txn,
+                &task.biz_type,
+                task.biz_id,
+                task.round_no,
+                Some(task.tenant_id),
+            )
+            .await
+            .map_err(db_to_svc)?;
+        if affected == 0 {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.flow.task_not_pending"
+            )));
+        }
+        self.write_log(
+            &txn,
+            &task.biz_type,
+            task.biz_id,
+            task.round_no,
             None,
             "withdraw",
             Some("pending"),
@@ -1767,42 +1789,11 @@ impl SysFlowService {
             None,
             comment,
             now,
-        );
-        self.db
-            .transaction::<_, (), ServiceError>(|txn| {
-                let task_repo = task_repo.clone();
-                let log_repo = log_repo.clone();
-                let task_biz_type = task_biz_type.clone();
-                let log_am = log_am.clone();
-                Box::pin(async move {
-                    let affected = task_repo
-                        .cancel_pending_by_biz_conn(
-                            txn,
-                            &task_biz_type,
-                            task_biz_id,
-                            task_round_no,
-                            Some(task_tenant_id),
-                        )
-                        .await
-                        .map_err(db_to_svc)?;
-                    if affected == 0 {
-                        return Err(ServiceError::bad_request(&crate::tr!(
-                            "error.flow.task_not_pending"
-                        )));
-                    }
-                    log_repo
-                        .base()
-                        .insert_conn(txn, log_am)
-                        .await
-                        .map_err(db_to_svc)?;
-                    Ok(())
-                })
-            })
-            .await
-            .map_err(tx_to_svc)?;
-        // 投影是派生列（事实源 = task 行），W-9 巡检可自愈；保留在事务外，
-        // 与审批主链的既有口径一致（不让派生写入放大事务持锁时间）。
+            task.tenant_id,
+        )
+        .await?;
         self.sync_projection(
+            &txn,
             &task.biz_type,
             task.biz_id,
             FlowProjection {
@@ -1815,6 +1806,7 @@ impl SysFlowService {
             },
         )
         .await?;
+        txn.commit().await.map_err(db_to_svc)?;
         Ok(FlowActOutcome {
             task,
             notify_assignees: vec![],
@@ -1984,17 +1976,22 @@ impl SysFlowService {
                 "error.flow.target_tenant_mismatch"
             )));
         }
+        let now = crate::common::datetime::now_naive();
+        // b284：改派与流水同事务（与 b102 的 transfer 同口径）——原实现两步独立
+        // 提交，流水失败会留下"受托人已改、审批凭证缺失"。
+        let txn = self.db.begin().await.map_err(db_to_svc)?;
         let affected = self
             .task_repo()
-            .delegate_if_pending(task_id, to_user_id, operator_id)
-            .await?;
+            .delegate_if_pending_conn(&txn, task_id, to_user_id, operator_id)
+            .await
+            .map_err(db_to_svc)?;
         if affected == 0 {
             return Err(ServiceError::bad_request(&crate::tr!(
                 "error.flow.task_not_pending"
             )));
         }
-        let now = crate::common::datetime::now_naive();
         self.write_log(
+            &txn,
             &task.biz_type,
             task.biz_id,
             task.round_no,
@@ -2009,6 +2006,7 @@ impl SysFlowService {
             task.tenant_id,
         )
         .await?;
+        txn.commit().await.map_err(db_to_svc)?;
         Ok(FlowActOutcome {
             task: self.task_by_id(task_id).await?,
             notify_assignees: vec![to_user_id],
@@ -2074,12 +2072,18 @@ impl SysFlowService {
                 "error.flow.countersign_del_last_assignee"
             )));
         }
+        let now = crate::common::datetime::now_naive();
+        // b284：减签行状态 / 流水 / 节点重聚合同事务——原实现三段落独立提交，
+        // 任一步失败都会留下"行已 cancelled（或 discarded）但节点未重新收敛"
+        // ⇒ 单据卡死，再次减签撞条件更新 0 行 → 400。
+        let txn = self.db.begin().await.map_err(db_to_svc)?;
         let (from_status, to_status) = match target_row.status.as_str() {
             "pending" => {
                 let affected = self
                     .task_repo()
-                    .cancel_row_if_pending(target_row.task_id)
-                    .await?;
+                    .cancel_row_if_pending_conn(&txn, target_row.task_id)
+                    .await
+                    .map_err(db_to_svc)?;
                 if affected == 0 {
                     return Err(ServiceError::bad_request(&crate::tr!(
                         "error.flow.task_not_pending"
@@ -2090,8 +2094,9 @@ impl SysFlowService {
             "approved" => {
                 let affected = self
                     .task_repo()
-                    .discard_row_if_approved(target_row.task_id)
-                    .await?;
+                    .discard_row_if_approved_conn(&txn, target_row.task_id)
+                    .await
+                    .map_err(db_to_svc)?;
                 if affected == 0 {
                     return Err(ServiceError::bad_request(&crate::tr!(
                         "error.flow.task_not_pending"
@@ -2105,8 +2110,8 @@ impl SysFlowService {
                 )));
             }
         };
-        let now = crate::common::datetime::now_naive();
         self.write_log(
+            &txn,
             &task.biz_type,
             task.biz_id,
             task.round_no,
@@ -2129,7 +2134,8 @@ impl SysFlowService {
             notify_assignees: vec![],
             notify_finished: None,
         };
-        let _to_status = self.settle_node(&task, now, &mut outcome).await?;
+        let _to_status = self.settle_node(&txn, &task, now, &mut outcome).await?;
+        txn.commit().await.map_err(db_to_svc)?;
         outcome.task = self.task_by_id(task_id).await?;
         Ok(outcome)
     }
@@ -2951,6 +2957,7 @@ impl SysFlowService {
                 let now2 = crate::common::datetime::now_naive();
                 if let Err(e) = self
                     .write_log(
+                        &self.db,
                         &task.biz_type,
                         task.biz_id,
                         task.round_no,
@@ -3024,6 +3031,7 @@ impl SysFlowService {
                     // 升级提醒写流水（系统归因 operator_id=NULL）+ 重写 last_reminded_at 重置周期
                     if let Err(e) = self
                         .write_log(
+                            &self.db,
                             &task.biz_type,
                             task.biz_id,
                             task.round_no,
@@ -3243,6 +3251,7 @@ impl SysFlowService {
     #[allow(clippy::too_many_arguments)]
     async fn write_log(
         &self,
+        conn: &impl ConnectionTrait,
         biz_type: &str,
         biz_id: i64,
         round_no: i32,
@@ -3271,7 +3280,8 @@ impl SysFlowService {
             now,
         );
         self.log_repo()
-            .insert(am)
+            .base()
+            .insert_conn(conn, am)
             .await
             .map_err(super::sys_flow_service::db_to_svc)
     }
@@ -3282,6 +3292,7 @@ impl SysFlowService {
     /// 否则任务推进成功而单据状态永停 `pending`，成为最隐蔽的一致性破坏）。
     async fn sync_projection(
         &self,
+        txn: &DatabaseTransaction,
         biz_type: &str,
         biz_id: i64,
         p: FlowProjection,
@@ -3289,7 +3300,7 @@ impl SysFlowService {
         let reg = biz_type::find(biz_type).ok_or_else(|| {
             ServiceError::internal(&crate::tr!("error.flow.biz_type_unregistered"))
         })?;
-        (reg.sync_projection)(&self.db, biz_id, p).await
+        (reg.sync_projection)(txn, biz_id, p).await
     }
 }
 
