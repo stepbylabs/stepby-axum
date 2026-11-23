@@ -99,10 +99,21 @@ impl SysUserRoleRepository {
         self.base.insert(model).await
     }
 
-    /// 批量插入关联
+    /// 批量插入关联（**跨请求幂等**：`UNIQUE(user_id, role_id)` 冲突即忽略）
+    ///
+    /// b279 P1：原实现是裸 `insert_many`，唯一的调用方
+    /// `sys_role_service::select_all_auth_users` 是"先读 existing → 内存过滤 → 批量
+    /// INSERT"的 TOCTOU：两个管理员并发给同一角色勾选同一批用户，两边读到的
+    /// `existing` 都为空、都构造出相同 `(user_id, role_id)` ⇒ 后提交者撞复合主键 →
+    /// `DbErr` → HTTP 500（假失败：先提交者其实已写好，最终状态是对的）。
+    /// 用显式冲突目标列的 `on_conflict_do_nothing_on` 把"重复授权"变成幂等成功：
+    /// 目标列与复合主键严格对应，不会掩盖其它约束冲突；三方言由 ORM 各自生成
+    /// `INSERT OR IGNORE` / `ON CONFLICT DO NOTHING` / `INSERT IGNORE`（与
+    /// `sys_notice_read::mark_read_batch` 同口径，无目标列版在 SQLite 上不注入子句）。
     pub async fn insert_many(&self, models: Vec<ActiveModel>) -> Result<u64, DbErr> {
         let n = models.len() as u64;
         SysUserRole::insert_many(models)
+            .on_conflict_do_nothing_on([Column::UserId, Column::RoleId])
             .exec(self.base.db())
             .await?;
         Ok(n)
@@ -313,5 +324,42 @@ impl SysUserRoleRepository {
                 .await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{Database, Statement};
+
+    /// b279 P1：批量授权 insert_many 必须跨请求幂等——复合主键 (user_id, role_id)
+    /// 冲突时忽略而不是上抛 DbErr。这直接证伪 `select_all_auth_users` 的
+    /// "两管理员并发勾选同一用户 → 后提交者撞主键 → HTTP 500 假失败"缺陷：
+    /// 用真实 SQLite 复合主键表连续插入同一行两次，第二次必须成功、且表内只有一行。
+    #[tokio::test]
+    async fn insert_many_is_idempotent_on_composite_pk_conflict() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.execute_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "CREATE TABLE sys_user_role (user_id BIGINT, role_id BIGINT, source VARCHAR(32) DEFAULT 'admin', PRIMARY KEY (user_id, role_id))".to_owned(),
+        ))
+        .await
+        .unwrap();
+
+        let repo = SysUserRoleRepository::new(db.clone());
+        let row = || ActiveModel {
+            user_id: Set(7),
+            role_id: Set(3),
+            source: Set("admin".to_owned()),
+        };
+
+        // 第一次插入（模拟先提交的管理员）
+        repo.insert_many(vec![row()]).await.unwrap();
+        // 第二次插入同一 (user_id, role_id)（模拟后提交的并发管理员读到空 existing）
+        // —— 必须幂等成功，不得撞主键报错。
+        repo.insert_many(vec![row()]).await.unwrap();
+
+        let count = SysUserRole::find().count(&db).await.unwrap();
+        assert_eq!(count, 1, "幂等插入后复合主键行应恰好 1 行，实际 {count}");
     }
 }
