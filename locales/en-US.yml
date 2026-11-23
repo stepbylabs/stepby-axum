@@ -253,6 +253,8 @@ error:
     import_dept_not_found: "Department \"%{name}\" does not exist"
     import_dept_ambiguous: "Department \"%{name}\" exists under multiple tenants (tenant_id: %{tids}); cannot determine the owner — rename it uniquely or import inside that tenant"
     import_duplicate_in_file: Duplicate login name within the file
+    import_admin_forbidden: Modifying a super administrator through bulk import is not allowed
+    import_header_invalid: "Import template headers are incomplete: missing column(s) %{headers} (use the provided template; column order may change but names must not)"
     pwd_reset_token_invalidate_failed: Password was reset, but session revocation failed (old tokens may still be valid). Please retry.
     pwd_change_token_invalidate_failed: Password was changed, but session revocation failed. Please sign in again; contact an administrator immediately if access persists.
     status_change_revoke_failed: User status was updated, but session revocation failed (old tokens may still be valid). Please retry.

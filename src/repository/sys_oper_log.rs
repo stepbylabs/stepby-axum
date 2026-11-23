@@ -142,9 +142,14 @@ impl SysOperLogRepository {
                 .await?
         } else {
             // OFFSET 分页路径：动态排序（白名单已解析）或默认 oper_time DESC
+            // b283 稳定分页：oper_time 只到秒，批量操作同秒落库 ⇒ 主键兜底
             match sort {
-                Some(s) => query.order_by(s.column, s.dir),
-                None => query.order_by_desc(Column::OperTime),
+                Some(s) => query
+                    .order_by(s.column, s.dir)
+                    .order_by_desc(Column::OperId),
+                None => query
+                    .order_by_desc(Column::OperTime)
+                    .order_by_desc(Column::OperId),
             }
             .offset(offset)
             .limit(limit)

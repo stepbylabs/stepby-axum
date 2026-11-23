@@ -406,6 +406,7 @@ pub async fn import_data(
             bytes,
             query.update_support == 1,
             operator.username(),
+            operator.user_id_i64()?,
             operator.tenant_id(),
             &default_password,
         )

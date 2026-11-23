@@ -253,6 +253,8 @@ error:
     import_dept_not_found: "部门「%{name}」不存在"
     import_dept_ambiguous: "部门名称「%{name}」在多个租户下重名（tenant_id：%{tids}），无法确定归属；请改用唯一部门名，或在该租户内导入"
     import_duplicate_in_file: 与文件中其它行登录名称重复
+    import_admin_forbidden: 不允许通过批量导入修改超级管理员
+    import_header_invalid: "导入模板表头不完整：缺少「%{headers}」列（请使用系统提供的模板，可调整列顺序但不得改名）"
     pwd_reset_token_invalidate_failed: 密码已重置，但会话吊销失败（旧令牌可能仍在有效期内），请重试
     pwd_change_token_invalidate_failed: 密码已修改，但会话吊销失败；请重新登录，若仍可访问请立即联系管理员
     status_change_revoke_failed: 用户状态已更新，但会话吊销失败（旧令牌可能仍在有效期内），请重试

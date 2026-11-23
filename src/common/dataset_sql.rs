@@ -41,6 +41,23 @@ pub fn validate_select_template(sql: &str) -> Result<Vec<String>, String> {
             return Err(format!("SQL 模板包含禁止的关键字: {b}"));
         }
     }
+    // 3b. 危险函数与写出子句（b283）：AI 问数面早已按函数形状拒绝这一类
+    // （`ai::sql_guard` 的 DANGEROUS_FUNCS），数据集面此前只拦 DML/DDL ⇒
+    // `SELECT pg_read_file('/etc/passwd')` 保存与试跑**双通过**；默认部署
+    // （`deploy/docker-compose.db.yml` 的 `POSTGRES_USER=stepby`）该账号是超级用户，
+    // 数据库进程可读的宿主机文件（`/proc/self/environ` 里的 DB/JWT 凭据等）随即可被
+    // 租户报表作者读出。判据与 AI 面同源（`common::sql_funcs`），新增函数名只加一处。
+    if let Some(f) = crate::common::sql_funcs::dangerous_func_called(&stripped) {
+        return Err(format!("SQL 模板包含禁止的函数调用: {f}"));
+    }
+    for clause in crate::common::sql_funcs::DANGEROUS_CLAUSES {
+        if has_word(&upper, &clause.to_ascii_uppercase()) {
+            return Err(format!(
+                "SQL 模板包含禁止的子句关键字: {}（只读查询不得写出文件）",
+                clause.to_ascii_uppercase()
+            ));
+        }
+    }
     // 4. UNION / 括号策略 / 注释 / 多语句
     if has_word(&upper, "UNION") {
         return Err("不允许 UNION（复杂查询请拆为视图或数据集）".to_string());
@@ -682,6 +699,60 @@ mod tests {
             mask_params_as_null("SELECT '中文' AS s FROM t WHERE b = :b"),
             "SELECT '中文' AS s FROM t WHERE b = NULL"
         );
+    }
+
+    /// b283：文件/OS 函数与写出子句必须在**保存侧**就拒（执行侧同一校验器复验）
+    #[test]
+    fn rejects_file_and_os_functions() {
+        for sql in [
+            "SELECT pg_read_file('/etc/passwd') AS x",
+            "SELECT pg_read_binary_file('/x') AS x",
+            "SELECT PG_READ_FILE ('/x') AS x",
+            "SELECT pg_catalog.pg_read_file('/x') AS x",
+            "SELECT pg_ls_dir('/') AS x",
+            "SELECT lo_import('/etc/passwd') AS x",
+            "SELECT load_file('/etc/passwd') AS x",
+            "SELECT readfile('/etc/passwd') AS x",
+            "SELECT load_extension('evil') AS x",
+            "SELECT pg_sleep(60) AS x",
+            "SELECT benchmark(100000000, MD5('x')) AS x",
+        ] {
+            let err =
+                validate_select_template(sql).expect_err(&format!("必须拒绝危险函数调用: {sql}"));
+            assert!(
+                err.contains("禁止的函数调用"),
+                "错误信息要点名函数类别: {sql} -> {err}"
+            );
+        }
+    }
+
+    /// b283：`SELECT … INTO OUTFILE` 是 MySQL 的写文件原语，单条 SELECT 即可命中
+    #[test]
+    fn rejects_write_out_clauses() {
+        for sql in [
+            "SELECT user_id FROM sys_user INTO OUTFILE '/tmp/x'",
+            "SELECT user_id FROM sys_user INTO DUMPFILE '/tmp/x'",
+            "SELECT user_id INTO @v FROM sys_user",
+        ] {
+            let err = validate_select_template(sql).expect_err(&format!("必须拒绝写出子句: {sql}"));
+            assert!(
+                err.contains("禁止的子句关键字"),
+                "错误信息要点名子句: {sql} -> {err}"
+            );
+        }
+    }
+
+    /// 反例：普通列名/函数名与字面量里出现的危险函数名不得误伤
+    #[test]
+    fn normal_queries_are_not_caught_by_function_ban() {
+        for sql in [
+            "SELECT user_id, COUNT(*) AS c FROM sys_user GROUP BY user_id",
+            "SELECT COALESCE(nick_name, user_name) AS n FROM sys_user",
+            "SELECT 'pg_read_file(' AS note FROM sys_user",
+            "SELECT sleep_minutes FROM sys_job",
+        ] {
+            validate_select_template(sql).unwrap_or_else(|e| panic!("不得误伤: {sql} -> {e}"));
+        }
     }
 
     #[test]

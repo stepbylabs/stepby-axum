@@ -6,7 +6,13 @@
 //! 核心规则（与方案一一对应）：
 //! - **审批人提交时快照**写入 task 行（不运行时重算；V3-E1 崩塌点 1）；
 //! - **并发控制作用于 task 行**：条件更新 `WHERE status='pending'` + rows_affected 判定（V3-E1 崩塌点 2）；
-//! - 单据 `status` / `current_round` / `current_node_seq` 是**派生投影**，与 task/log 同一事务内同步；
+//! - 单据 `status` / `current_round` / `current_node_seq` 是**派生投影**，由写路径按
+//!   "条件更新 task → 流水 → 投影" 顺序同步。**当前不是同一事务**（b283 订正：原文写
+//!   "同一事务内同步"与代码不符）——中途 DB 失败会留下"task 已批、投影仍 pending"的漂移，
+//!   由 W-9 一致性巡检**告警**（不回写），需人工修复。收进单事务的改造（给
+//!   `update_status_if_pending` / `cancel_pending_by_biz` / `write_log` / `sync_projection`
+//!   加 `_conn` 变体并包住 `act` / `settle_node`）已登记为下一轮首项；在此之前不得在
+//!   任何文档里声称"原子"；
 //! - 撤回/驳回终止 → 同单据全部 pending task 转 cancelled（V4-E4 task 行状态机）；
 //! - 重新提交 → `round_no + 1`（V4-E1 唯一索引含轮次）；
 //! - **写动作仅限本人 JWT 会话**（禁 PAT，V7-E1 方案 S）+ **禁止提交人自审**（V2 §6-4）；

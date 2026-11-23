@@ -1342,11 +1342,22 @@ async fn grant_member_targets<C: ConnectionTrait>(
                     role_id: Set(*role_id),
                     source: Set(src.clone()),
                 };
-                if let Err(e) = SysUserRole::insert(am).exec(txn).await
-                    && !is_unique_violation(&e)
-                {
-                    return Err(db_err_500(e));
-                }
+                // b283：并发下唯一冲突若按普通错误返回，PostgreSQL 会把**整个事务**置为
+                // aborted，后续语句一律 `current transaction is aborted` ⇒ 一次成员并发
+                // 写让整批 SCIM 同步 500（其它库上则表现为静默回滚）。用显式冲突目标列的
+                // ON CONFLICT DO NOTHING 把"已存在"变成幂等成功，事务继续可用。
+                SysUserRole::insert(am)
+                    .on_conflict(
+                        sea_orm::sea_query::OnConflict::columns([
+                            UserRoleCol::UserId,
+                            UserRoleCol::RoleId,
+                        ])
+                        .do_nothing()
+                        .to_owned(),
+                    )
+                    .exec(txn)
+                    .await
+                    .map_err(db_err_500)?;
             }
         }
         MAPPING_DEPT => {
@@ -1367,11 +1378,19 @@ async fn grant_member_targets<C: ConnectionTrait>(
                     source: Set(src.clone()),
                     create_time: Set(Some(crate::common::datetime::now_naive())),
                 };
-                if let Err(e) = SysUserDept::insert(am).exec(txn).await
-                    && !is_unique_violation(&e)
-                {
-                    return Err(db_err_500(e));
-                }
+                // b283：同上——`uk_user_dept (user_id, dept_id)` 冲突走 ON CONFLICT DO NOTHING
+                SysUserDept::insert(am)
+                    .on_conflict(
+                        sea_orm::sea_query::OnConflict::columns([
+                            UserDeptCol::UserId,
+                            UserDeptCol::DeptId,
+                        ])
+                        .do_nothing()
+                        .to_owned(),
+                    )
+                    .exec(txn)
+                    .await
+                    .map_err(db_err_500)?;
             }
         }
         _ => {}

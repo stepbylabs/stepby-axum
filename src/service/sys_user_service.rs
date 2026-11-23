@@ -427,52 +427,117 @@ fn is_valid_phone(phone: &str, country: &str) -> bool {
 
 // ==================== 批量导入纯函数（B3，可独立单测） ====================
 
-/// 导入列位置（与模板列顺序一致）
-const COL_LOGIN: usize = 0;
-const COL_NICK: usize = 1;
-const COL_DEPT: usize = 2;
-const COL_PHONE: usize = 3;
-const COL_EMAIL: usize = 4;
-const COL_SEX: usize = 5;
-const COL_STATUS: usize = 6;
+/// 导入列语义（表头名 → 字段），**不绑定列位置**
+///
+/// b283：旧实现按固定下标取列（`COL_LOGIN=0`…`COL_STATUS=6`），用户在 Excel 里
+/// 拖动列顺序后数据会错位落库——手机号进邮箱列、姓名进登录名列。部分错位会被
+/// 单行格式校验挡住（报"格式不正确"但用户看不出是列顺序问题），而**同类型列**
+/// 互换（如姓名与部门名）能静默写错。改为按表头名映射：列顺序随意、列名必须匹配。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ImportCol {
+    Login,
+    Nick,
+    Dept,
+    Phone,
+    Email,
+    Sex,
+    Status,
+}
 
-fn cell_str(row: &[String], idx: usize) -> Option<String> {
-    row.get(idx)
+/// 表头名归一（中英文模板、常见别名；英文不区分大小写）
+fn import_col_of(header: &str) -> Option<ImportCol> {
+    let h = header.trim().trim_start_matches('\u{feff}');
+    match h {
+        "登录名称" | "登录名" => Some(ImportCol::Login),
+        "用户姓名" | "姓名" => Some(ImportCol::Nick),
+        "部门名称" | "部门" => Some(ImportCol::Dept),
+        "手机号码" | "手机号" | "手机" => Some(ImportCol::Phone),
+        "邮箱" | "电子邮箱" => Some(ImportCol::Email),
+        "性别" => Some(ImportCol::Sex),
+        "状态" => Some(ImportCol::Status),
+        _ => {
+            let low = h.to_ascii_lowercase();
+            match low.as_str() {
+                "login name" | "loginname" | "login" => Some(ImportCol::Login),
+                "nickname" | "nick name" | "name" => Some(ImportCol::Nick),
+                "department" | "dept" => Some(ImportCol::Dept),
+                "phone" | "phonenumber" | "mobile" => Some(ImportCol::Phone),
+                "email" | "e-mail" => Some(ImportCol::Email),
+                "gender" | "sex" => Some(ImportCol::Sex),
+                "status" => Some(ImportCol::Status),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn cell_str(row: &[String], idx: Option<usize>) -> Option<String> {
+    idx.and_then(|i| row.get(i))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
 
-/// 解析 xlsx 行矩阵为导入行对象（第 1 行为表头，跳过；空行跳过）
-pub fn parse_import_rows(rows: &[Vec<String>]) -> Vec<ImportUserRow> {
-    if rows.len() < 2 {
-        return Vec::new();
+/// 解析 xlsx 行矩阵为导入行对象（第 1 行为表头，**按表头名映射列**；空行跳过）
+///
+/// 必需列：登录名称、用户姓名。缺必需列 ⇒ `Err`（点名缺哪几列），不再"按位置硬读"。
+pub fn parse_import_rows(rows: &[Vec<String>]) -> Result<Vec<ImportUserRow>, String> {
+    if rows.is_empty() {
+        return Err(crate::tr!(
+            "error.user.import_header_invalid",
+            headers = "登录名称/用户姓名"
+        )
+        .to_string());
+    }
+    // 表头 → 列下标（重复表头取首个出现；未知列忽略）
+    let mut idx_of: std::collections::HashMap<ImportCol, usize> = std::collections::HashMap::new();
+    for (i, cell) in rows[0].iter().enumerate() {
+        if let Some(col) = import_col_of(cell) {
+            idx_of.entry(col).or_insert(i);
+        }
+    }
+    let missing: Vec<&str> = [ImportCol::Login, ImportCol::Nick]
+        .iter()
+        .filter(|c| !idx_of.contains_key(c))
+        .map(|c| match c {
+            ImportCol::Login => "登录名称",
+            ImportCol::Nick => "用户姓名",
+            _ => "",
+        })
+        .collect();
+    if !missing.is_empty() {
+        return Err(crate::tr!(
+            "error.user.import_header_invalid",
+            headers = missing.join("、")
+        )
+        .to_string());
     }
     let mut out = Vec::new();
     for (i, row) in rows.iter().enumerate().skip(1) {
         if row.iter().all(|c| c.trim().is_empty()) {
             continue;
         }
-        let sex = match cell_str(row, COL_SEX).as_deref() {
+        let sex = match cell_str(row, idx_of.get(&ImportCol::Sex).copied()).as_deref() {
             Some("男") | Some("0") => Some("0".to_string()),
             Some("女") | Some("1") => Some("1".to_string()),
             _ => Some("2".to_string()),
         };
-        let status = match cell_str(row, COL_STATUS).as_deref() {
+        let status = match cell_str(row, idx_of.get(&ImportCol::Status).copied()).as_deref() {
             Some("停用") | Some("1") => "1".to_string(),
             _ => "0".to_string(),
         };
         out.push(ImportUserRow {
             row_num: (i + 1) as u32,
-            login_name: cell_str(row, COL_LOGIN).unwrap_or_default(),
-            nick_name: cell_str(row, COL_NICK).unwrap_or_default(),
-            dept_name: cell_str(row, COL_DEPT),
-            phonenumber: cell_str(row, COL_PHONE).map(|e| e.trim().to_string().trim().to_string()),
-            email: cell_str(row, COL_EMAIL),
+            login_name: cell_str(row, idx_of.get(&ImportCol::Login).copied()).unwrap_or_default(),
+            nick_name: cell_str(row, idx_of.get(&ImportCol::Nick).copied()).unwrap_or_default(),
+            dept_name: cell_str(row, idx_of.get(&ImportCol::Dept).copied()),
+            phonenumber: cell_str(row, idx_of.get(&ImportCol::Phone).copied())
+                .map(|e| e.trim().to_string()),
+            email: cell_str(row, idx_of.get(&ImportCol::Email).copied()),
             sex,
             status,
         });
     }
-    out
+    Ok(out)
 }
 
 /// 导入行目标解析失败的两条结局（都只让**该行**失败，不中断整批）
@@ -482,6 +547,37 @@ pub enum ImportTargetError {
     DeptNotFound,
     /// 部门名在本操作者可见范围内重名（同名部门分属多个可见租户 / 同租户重名）
     DeptAmbiguous(Vec<i64>),
+}
+
+/// 批量导入更新分支的拒绝原因（纯函数判定，便于脱离 DB 单测）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportUpdateDeny {
+    Allow,
+    /// 目标含平台超管角色 / 就是超管账号本身（与 edit_user 的 admin_* 保护同口径）
+    SuperAdmin,
+    /// 目标角色的优先级高于操作者（role_sort 更小）
+    HigherRole,
+}
+
+/// 导入更新分支的垂直越权判定（b283）
+///
+/// 与 `check_vertical_auth_by_role_ids` 同一判据：超管豁免由调用方预先短路（平台操作者
+/// 不进入本函数）；操作者无任何角色 ⇒ 不得管理有角色的用户（safe-fail）；目标最小
+/// `role_sort` 小于操作者最小 `role_sort` ⇒ 拒绝。
+pub fn import_update_denied(
+    op_min_sort: Option<i32>,
+    target_role_sorts: &[i32],
+    target_is_super_admin: bool,
+) -> ImportUpdateDeny {
+    if target_is_super_admin {
+        return ImportUpdateDeny::SuperAdmin;
+    }
+    let target_min = target_role_sorts.iter().min().copied();
+    match (op_min_sort, target_min) {
+        (None, Some(_)) => ImportUpdateDeny::HigherRole,
+        (Some(op), Some(target)) if target < op => ImportUpdateDeny::HigherRole,
+        _ => ImportUpdateDeny::Allow,
+    }
 }
 
 /// 解析导入行的「目标部门 + 归属租户」。
@@ -1286,11 +1382,16 @@ impl SysUserService {
             .await?;
 
         // 2. 批量查询角色关联 + 部门信息（与 get_user_page 同款优化）
+        //
+        // b283：导出上限是 `EXPORT_MAX_ROWS`（50_000），行集的 id 直接进 `IN (...)` 会超过
+        // SQLite 的绑定参数上限（32766）⇒ 大导出整页 500。三处批量读统一按
+        // `batch_ids::IN_CHUNK` 分片后合并。
         let user_ids: Vec<i64> = rows.iter().map(|u| u.user_id).collect();
-        let role_ids_map = self
-            .user_role_repo
-            .find_role_ids_by_user_ids(&user_ids)
-            .await?;
+        let mut role_ids_map: std::collections::HashMap<i64, Vec<i64>> =
+            std::collections::HashMap::new();
+        for chunk in user_ids.chunks(crate::common::batch_ids::IN_CHUNK) {
+            role_ids_map.extend(self.user_role_repo.find_role_ids_by_user_ids(chunk).await?);
+        }
 
         let dept_ids: Vec<i64> = rows
             .iter()
@@ -1303,12 +1404,16 @@ impl SysUserService {
             depts.into_iter().map(|d| (d.dept_id, d)).collect();
 
         // 3. 组装 UserVo（v5-E4：绑定标记随导出/列表一致）
-        let oauth_bound_set = self.oauth_bound_user_ids(&user_ids).await;
+        let mut oauth_bound_set: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        for chunk in user_ids.chunks(crate::common::batch_ids::IN_CHUNK) {
+            oauth_bound_set.extend(self.oauth_bound_user_ids(chunk).await);
+        }
         // 多部门任职：批量查询兼职部门映射
-        let dept_ids_map = self
-            .user_dept_repo
-            .find_dept_ids_by_user_ids(&user_ids)
-            .await?;
+        let mut dept_ids_map: std::collections::HashMap<i64, Vec<i64>> =
+            std::collections::HashMap::new();
+        for chunk in user_ids.chunks(crate::common::batch_ids::IN_CHUNK) {
+            dept_ids_map.extend(self.user_dept_repo.find_dept_ids_by_user_ids(chunk).await?);
+        }
         // M1 字段级权限：导出与列表同口径（超管/本人 → 原值，其它 → 掩码）
         let op_is_super = match operator_user_id {
             Some(op) => self.viewer_is_super(op).await,
@@ -3135,6 +3240,7 @@ impl SysUserService {
         xlsx_bytes: Vec<u8>,
         update_support: bool,
         operator: &str,
+        operator_user_id: i64,
         operator_tid: i64,
         default_password: &str,
     ) -> Result<ImportResultVo, ServiceError> {
@@ -3147,7 +3253,8 @@ impl SysUserService {
             crate::common::excel::MAX_IMPORT_ROWS,
         )
         .map_err(|e| ServiceError::bad_request(&e.message))?;
-        let parsed = parse_import_rows(&raw_rows);
+        // b283：表头名不完整 ⇒ 400 点名缺哪几列（旧实现按固定下标硬读，列顺序一变就错位）
+        let parsed = parse_import_rows(&raw_rows).map_err(|msg| ServiceError::bad_request(&msg))?;
 
         let mut error_list: Vec<ImportErrorItem> = Vec::new();
         let mut valid_rows: Vec<ImportUserRow> = Vec::new();
@@ -3212,6 +3319,32 @@ impl SysUserService {
             .into_iter()
             .map(|u| (u.user_name.clone(), u))
             .collect();
+
+        // b283（P1）：批量导入的**更新分支**与单条 `edit_user` 的防护口径对齐。
+        // 旧实现只有"跨租户"一条判断，缺单条入口已有的两条：① 平台超管保护
+        // （admin_disable/admin_role/admin_post）；② 垂直越权（目标角色优先级高于
+        // 操作者 ⇒ 403）。后果：持 `system:user:import` 的租户操作者可用一份 xlsx
+        // 把比自己更高的用户（含平台超管）停用或搬走部门，绕开单条入口。
+        // 平台操作者（operator_tid == 0）按既有语义不受租户层级约束（与 ensure_* 的
+        // tid=0 放行同口径）；读取失败一律上抛（fail-closed，不得当成"无需校验"）。
+        // 目标用户角色集**始终**预取：超管保护对平台操作者也成立（与 edit_user 一致）。
+        // `op_min` 三态：None=平台操作者（不做层级比较）；Some(None)=租户操作者但无角色
+        // （safe-fail：不得管理任何有角色的用户）；Some(Some)=租户操作者的最高优先级 role_sort。
+        let target_user_ids: Vec<i64> = existing_users.values().map(|u| u.user_id).collect();
+        let user_roles = self
+            .user_role_repo
+            .find_role_ids_by_user_ids(&target_user_ids)
+            .await?;
+        let mut role_ids: Vec<i64> = user_roles.values().flatten().copied().collect();
+        role_ids.sort_unstable();
+        role_ids.dedup();
+        let roles = self.role_repo.find_by_ids(&role_ids).await?;
+        let op_min: Option<Option<i32>> = if operator_tid == 0 {
+            None
+        } else {
+            let op_roles = self.role_repo.find_by_user_id(operator_user_id).await?;
+            Some(op_roles.iter().map(|r| r.role_sort).min())
+        };
 
         // 阶段 3：逐行做唯一性/部门/状态解析，生成待插入 DTO 或累积错误
         // update_support=true 时，已存在的用户走更新（仅更新资料字段，不重置密码/角色）
@@ -3336,6 +3469,47 @@ impl SysUserService {
                             error: crate::tr!("error.user.name_duplicate"),
                         });
                         continue;
+                    }
+                    // b283：超管保护**始终**生效（平台操作者同样不得改超管）；
+                    // 角色层级比较只在租户操作者时进行（平台操作者是层级顶端）。
+                    {
+                        let target_role_ids: Vec<i64> = user_roles
+                            .get(&existing.user_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        let target_roles: Vec<&crate::entity::sys_role::Model> = roles
+                            .iter()
+                            .filter(|r| target_role_ids.contains(&r.role_id))
+                            .collect();
+                        let target_sorts: Vec<i32> =
+                            target_roles.iter().map(|r| r.role_sort).collect();
+                        let decision = if existing.user_id == SUPER_ADMIN_USER_ID
+                            || target_roles.iter().any(|r| r.is_platform_super_admin())
+                        {
+                            ImportUpdateDeny::SuperAdmin
+                        } else {
+                            match op_min {
+                                None => ImportUpdateDeny::Allow,
+                                Some(op) => import_update_denied(op, &target_sorts, false),
+                            }
+                        };
+                        match decision {
+                            ImportUpdateDeny::Allow => {}
+                            ImportUpdateDeny::SuperAdmin => {
+                                error_list.push(ImportErrorItem {
+                                    row_num: row.row_num,
+                                    error: crate::tr!("error.user.import_admin_forbidden"),
+                                });
+                                continue;
+                            }
+                            ImportUpdateDeny::HigherRole => {
+                                error_list.push(ImportErrorItem {
+                                    row_num: row.row_num,
+                                    error: crate::tr!("error.user.higher_role_forbidden"),
+                                });
+                                continue;
+                            }
+                        }
                     }
                     to_update.push((existing.user_id, pending));
                 } else {
@@ -3716,11 +3890,105 @@ mod tests {
             vec!["".to_string(), "".to_string()], // 空行应跳过
             vec!["lisi".to_string(), "李四".to_string()],
         ];
-        let parsed = parse_import_rows(&rows);
+        let parsed = parse_import_rows(&rows).expect("表头合法");
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].login_name, "zhangsan");
         // row_num 为物理行号（含表头行）：表头=1，张三=2，跳过空行，李四=4
         assert_eq!(parsed[1].row_num, 4);
+    }
+
+    /// b283：导入更新分支的垂直越权判定（与单条 edit_user 同判据）
+    #[test]
+    fn import_update_denied_matches_vertical_auth_rules() {
+        use ImportUpdateDeny::*;
+        // 平台超管目标：无论操作者层级一律拒绝
+        assert_eq!(import_update_denied(Some(1), &[1], true), SuperAdmin);
+        assert_eq!(import_update_denied(None, &[], true), SuperAdmin);
+        // 同级允许（role_sort 相等）
+        assert_eq!(import_update_denied(Some(5), &[5], false), Allow);
+        // 目标更高（sort 更小）拒绝
+        assert_eq!(import_update_denied(Some(5), &[3], false), HigherRole);
+        // 目标更低允许
+        assert_eq!(import_update_denied(Some(5), &[9], false), Allow);
+        // 操作者无角色：目标有角色 ⇒ 拒绝；目标无角色 ⇒ 允许
+        assert_eq!(import_update_denied(None, &[9], false), HigherRole);
+        assert_eq!(import_update_denied(None, &[], false), Allow);
+        // 多角色取最小（最高优先级）
+        assert_eq!(import_update_denied(Some(5), &[9, 2, 7], false), HigherRole);
+    }
+
+    /// b283 形状锁：导入更新分支必须**接线**到垂直越权判定
+    ///
+    /// 纯函数测试只证明"判定对"，不证明"调用点还在"——把 update 分支里的
+    /// `import_update_denied(...)` 整段删掉，纯函数测试照样全绿（本轮 P1 的形态正是
+    /// "单条入口有校验、批量入口没有"）。这里按生产视图反查调用与两条拒绝文案。
+    #[test]
+    fn import_update_branch_is_wired_to_vertical_guard() {
+        let src = include_str!("sys_user_service.rs");
+        let cut = src
+            .find("#[cfg(test)]")
+            .expect("本文件的测试模块边界必须存在");
+        let prod = &src[..cut];
+        // 采集面自证：抓不到入口说明刀口坏了，不是"接好了"
+        assert!(
+            prod.contains("pub async fn import_users"),
+            "采集面异常：生产视图里找不到 import_users"
+        );
+        // 生产视图里该符号恰好两处：定义一处 + 更新分支调用一处。
+        // 删掉调用 ⇒ 1；另起一套判据 ⇒ ≥3。
+        assert_eq!(
+            prod.matches("import_update_denied(").count(),
+            2,
+            "导入更新分支必须调用一次垂直越权判定（定义 1 + 调用 1；多一处=两套判据，少一处=绕过）"
+        );
+        assert!(
+            prod.contains("error.user.import_admin_forbidden"),
+            "超管目标拒绝文案必须出现在导入更新分支"
+        );
+        assert!(
+            prod.contains("error.user.higher_role_forbidden"),
+            "更高角色拒绝文案必须出现在导入更新分支"
+        );
+    }
+
+    /// b283：列顺序可变——按表头名映射，不得按位置硬读
+    #[test]
+    fn parse_import_rows_maps_by_header_name_not_position() {
+        let rows = vec![
+            vec![
+                "邮箱".to_string(),
+                "用户姓名".to_string(),
+                "登录名称".to_string(),
+                "手机".to_string(),
+            ],
+            vec![
+                "a@x.com".to_string(),
+                "张三".to_string(),
+                "zhangsan".to_string(),
+                "13800138000".to_string(),
+            ],
+        ];
+        let parsed = parse_import_rows(&rows).expect("表头合法");
+        assert_eq!(parsed[0].login_name, "zhangsan");
+        assert_eq!(parsed[0].nick_name, "张三");
+        assert_eq!(parsed[0].email.as_deref(), Some("a@x.com"));
+        assert_eq!(parsed[0].phonenumber.as_deref(), Some("13800138000"));
+    }
+
+    /// b283：缺必需列必须响亮失败，而不是按位置读出错位数据
+    #[test]
+    fn parse_import_rows_rejects_missing_required_header() {
+        let rows = vec![
+            vec!["邮箱".to_string(), "手机".to_string()],
+            vec!["a@x.com".to_string(), "13800138000".to_string()],
+        ];
+        let err = parse_import_rows(&rows).expect_err("缺登录名称/用户姓名必须报错");
+        assert!(
+            err.contains("登录名称") && err.contains("用户姓名"),
+            "错误信息要点名缺失列: {err}"
+        );
+        // 空表（连表头都没有）同样拒绝
+        assert!(parse_import_rows(&[]).is_err());
     }
 
     #[test]
@@ -3754,7 +4022,7 @@ mod tests {
                 "1".to_string(),
             ],
         ];
-        let parsed = parse_import_rows(&rows);
+        let parsed = parse_import_rows(&rows).expect("表头合法");
         assert_eq!(parsed[0].sex.as_deref(), Some("0"));
         assert_eq!(parsed[0].status, "1");
         assert_eq!(parsed[0].dept_name.as_deref(), Some("研发部"));

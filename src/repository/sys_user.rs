@@ -15,6 +15,7 @@ use crate::common::custom_scope::{self, CustomCondition, Op};
 use crate::common::like_escape;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_user::{ActiveModel, Column, Entity as SysUser, Model};
+use crate::entity::sys_user_role::{Column as UserRoleColumn, Entity as SysUserRole};
 use crate::repository::base::BaseRepository;
 
 /// 把自定义数据权限条件映射为 `sys_user` 行的参数化 `SimpleExpr`。
@@ -429,6 +430,19 @@ impl SysUserRepository {
         Ok((rows, total))
     }
 
+    /// 角色成员 `user_id` 子查询（b283）
+    ///
+    /// 为什么不再先把 `user_id` 全量取回再 `IN (...)`：角色成员数没有上限，SQLite 的
+    /// 绑定参数上限是 32766，超过即整页 500；PG/MySQL 也会生成一条巨量 IN。子查询把
+    /// 过滤留在数据库内，内存与 SQL 长度都与成员数无关。
+    fn role_user_subquery(role_id: i64) -> sea_orm::sea_query::SelectStatement {
+        SysUserRole::find()
+            .filter(UserRoleColumn::RoleId.eq(role_id))
+            .select_only()
+            .column(UserRoleColumn::UserId)
+            .into_query()
+    }
+
     /// 分页查询指定 user_id 集合内的用户（角色已授权用户列表，支持 user_name/phonenumber 模糊）
     ///
     /// P0-6：`scope_dept_ids` / `scope_user_id` 为操作人数据范围过滤（None=不过滤），
@@ -440,7 +454,7 @@ impl SysUserRepository {
         &self,
         offset: u64,
         limit: u64,
-        user_ids: Vec<i64>,
+        role_id: i64,
         user_name: Option<&str>,
         phonenumber: Option<&str>,
         scope_dept_ids: Option<&[i64]>,
@@ -450,7 +464,7 @@ impl SysUserRepository {
     ) -> Result<(Vec<Model>, u64), DbErr> {
         let mut query = SysUser::find()
             .filter(Column::DelFlag.eq("0"))
-            .filter(Column::UserId.is_in(user_ids));
+            .filter(Expr::col(Column::UserId).in_subquery(Self::role_user_subquery(role_id)));
         if let Some(t) = tenant_scope {
             query = query.filter(Column::TenantId.eq(t));
         }
@@ -474,8 +488,11 @@ impl SysUserRepository {
 
         let total = query.clone().count(self.base.db()).await?;
         // 动态排序（白名单已解析）或默认 user_id ASC（稳定排序，防翻页重复/漏行）
+        // b283：动态排序同样可能不唯一（如 status），主键兜底保证全序唯一
         let rows = match sort {
-            Some(s) => query.order_by(s.column, s.dir),
+            Some(s) => query
+                .order_by(s.column, s.dir)
+                .order_by_desc(Column::UserId),
             None => query.order_by_asc(Column::UserId),
         }
         .offset(offset)
@@ -496,7 +513,7 @@ impl SysUserRepository {
         &self,
         offset: u64,
         limit: u64,
-        exclude_ids: Vec<i64>,
+        role_id: i64,
         user_name: Option<&str>,
         phonenumber: Option<&str>,
         scope_dept_ids: Option<&[i64]>,
@@ -504,12 +521,11 @@ impl SysUserRepository {
         tenant_scope: Option<i64>,
         sort: Option<SortOrder<Column>>,
     ) -> Result<(Vec<Model>, u64), DbErr> {
-        let mut query = SysUser::find().filter(Column::DelFlag.eq("0"));
+        let mut query = SysUser::find()
+            .filter(Column::DelFlag.eq("0"))
+            .filter(Expr::col(Column::UserId).not_in_subquery(Self::role_user_subquery(role_id)));
         if let Some(t) = tenant_scope {
             query = query.filter(Column::TenantId.eq(t));
-        }
-        if !exclude_ids.is_empty() {
-            query = query.filter(Column::UserId.is_not_in(exclude_ids));
         }
         if let Some(name) = user_name {
             query = query.filter(Column::UserName.like(format!("%{}%", like_escape(name))));
@@ -531,8 +547,11 @@ impl SysUserRepository {
 
         let total = query.clone().count(self.base.db()).await?;
         // 动态排序（白名单已解析）或默认 user_id ASC（稳定排序，防翻页重复/漏行）
+        // b283：动态排序同样可能不唯一（如 status），主键兜底保证全序唯一
         let rows = match sort {
-            Some(s) => query.order_by(s.column, s.dir),
+            Some(s) => query
+                .order_by(s.column, s.dir)
+                .order_by_desc(Column::UserId),
             None => query.order_by_asc(Column::UserId),
         }
         .offset(offset)

@@ -267,9 +267,17 @@ impl SysRoleRepository {
 
         let total = query.clone().count(self.base.db()).await?;
         // 动态排序（白名单已解析）或默认 role_sort ASC（角色列表惯例，排序号小的在前）
+        //
+        // b283 稳定分页：role_sort 非唯一（新建角色默认 0、种子角色大量并列）⇒ 只按它排序时
+        // 数据库可返回任意顺序，翻页出现重复行/漏行。主键作为兜底 tiebreaker 保证全序唯一；
+        // 动态排序列同样可能不唯一（如 status），一并追加。
         let rows = match sort {
-            Some(s) => query.order_by(s.column, s.dir),
-            None => query.order_by_asc(Column::RoleSort),
+            Some(s) => query
+                .order_by(s.column, s.dir)
+                .order_by_desc(Column::RoleId),
+            None => query
+                .order_by_asc(Column::RoleSort)
+                .order_by_desc(Column::RoleId),
         }
         .offset(offset)
         .limit(limit)

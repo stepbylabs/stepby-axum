@@ -167,9 +167,15 @@ impl SysDictDataRepository {
         }
 
         let total = query.clone().count(self.base.db()).await?;
+        // b283 稳定分页：dict_sort 非唯一（同字典内并列很常见）⇒ 主键兜底保证全序唯一，
+        // 否则翻页会重复/漏行（同一 dict_type 下条目越多越明显）。
         let rows = match sort {
-            Some(s) => query.order_by(s.column, s.dir),
-            None => query.order_by_asc(Column::DictSort),
+            Some(s) => query
+                .order_by(s.column, s.dir)
+                .order_by_desc(Column::DictCode),
+            None => query
+                .order_by_asc(Column::DictSort)
+                .order_by_desc(Column::DictCode),
         }
         .offset(offset)
         .limit(limit)

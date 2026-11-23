@@ -362,7 +362,7 @@ async fn test_b225_import_resolves_tenant_and_dept_scope() {
     // ---- 1) 租户导入不填部门 ⇒ 落在本租户 ----
     let bytes = build_import_xlsx("it_b225_nodept", "无部门导入", "");
     let res = svc
-        .import_users(bytes, false, "tester", 9053, "Init@123456")
+        .import_users(bytes, false, "tester", 9053, 9053, "Init@123456")
         .await
         .expect("租户导入不应整体失败");
     assert_eq!(
@@ -406,7 +406,7 @@ async fn test_b225_import_resolves_tenant_and_dept_scope() {
     // "用户名已存在 + 租户不一致"挡住，b201 的"修正后重传"闭环对租户用户走不通。
     let bytes = build_import_xlsx("it_b225_nodept", "无部门导入（改）", "");
     let res = svc
-        .import_users(bytes, true, "tester", 0, "Init@123456")
+        .import_users(bytes, true, "tester", 0, 0, "Init@123456")
         .await
         .expect("重传不应整体失败");
     assert_eq!(
@@ -423,7 +423,7 @@ async fn test_b225_import_resolves_tenant_and_dept_scope() {
     // ---- 2) 租户导入同名部门 ⇒ 命中自己租户的那一个 ----
     let bytes = build_import_xlsx("it_b225_dept", "同名部门导入", "it_b225_同名部");
     let res = svc
-        .import_users(bytes, false, "tester", 9053, "Init@123456")
+        .import_users(bytes, false, "tester", 9053, 9053, "Init@123456")
         .await
         .expect("租户导入不应整体失败");
     assert_eq!(res.success, 1, "错误: {:?}", res.error_list);
@@ -436,7 +436,7 @@ async fn test_b225_import_resolves_tenant_and_dept_scope() {
     // ---- 3) 平台导入同名部门 ⇒ 显式歧义，且一行都不落库 ----
     let bytes = build_import_xlsx("it_b225_ambig", "歧义导入", "it_b225_同名部");
     let res = svc
-        .import_users(bytes, false, "tester", 0, "Init@123456")
+        .import_users(bytes, false, "tester", 0, 0, "Init@123456")
         .await
         .expect("歧义不是整体失败，而是逐行报错");
     assert_eq!(res.success, 0, "跨租同名部门不得静默选中一个");

@@ -557,6 +557,25 @@ pub fn received_from_disk(dir: &std::path::Path, total_parts: u32) -> Option<Vec
     Some(out)
 }
 
+/// [`received_from_disk`] 的**异步入口**——异步上下文（handler / merge）一律走这里。
+///
+/// 为什么需要它（b283）：`received_from_disk` 是同步阻塞 fs（`read_dir` + 逐条目
+/// `symlink_metadata`），成本与分片数成正比；`chunk_init` 允许 `total_parts ≤ 10_000`
+/// ⇒ 单次进度查询/每片上传都会在 Tokio worker 上做最多一万次 syscall。慢盘（或带实时
+/// 扫描的 Windows）下单次可达数十毫秒，多用户并发上传时直接表现为整机请求延迟抖动。
+/// 语义与同步版**逐条相同**（含三态：不存在=空集、读不出=None），只换执行线程：
+/// `spawn_blocking` 的 JoinError（线程池关闭/任务 panic）按"读不出来"fail-closed。
+pub async fn received_from_disk_async(dir: &std::path::Path, total_parts: u32) -> Option<Vec<u32>> {
+    let dir = dir.to_path_buf();
+    match tokio::task::spawn_blocking(move || received_from_disk(&dir, total_parts)).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(error = %e, "分片目录扫描任务失败（进度判据不可得）");
+            None
+        }
+    }
+}
+
 /// 单片期望大小（服务端由 `total_size`/`total_parts` 推导，向上取整）。
 ///
 /// 这是**下界**而不是单片上限：真实客户端按固定片长切片（前端 5MiB），
@@ -687,10 +706,12 @@ pub async fn merge_parts(
 ) -> Result<Vec<u8>, AppError> {
     // b194：完整性判据从 session.received（并发读改写会丢片）迁到磁盘事实源。
     // 目录读不出来 ⇒ fail-closed（空集与"读不出来"必须可区分，不得读成"没有分片"）。
-    let on_disk = received_from_disk(dir, session.total_parts).ok_or_else(|| {
-        tracing::error!("分片目录读取失败（merge 完整性判据不可得）");
-        AppError::internal(&crate::tr!("error.common_handler.chunk_store_unavailable"))
-    })?;
+    let on_disk = received_from_disk_async(dir, session.total_parts)
+        .await
+        .ok_or_else(|| {
+            tracing::error!("分片目录读取失败（merge 完整性判据不可得）");
+            AppError::internal(&crate::tr!("error.common_handler.chunk_store_unavailable"))
+        })?;
     if on_disk.len() != session.total_parts as usize {
         return Err(AppError::bad_request(&crate::tr!(
             "error.common_handler.chunk_parts_missing",
@@ -1718,4 +1739,45 @@ mod tests {
 
     /// 测试模块边界（拼出来而不是写全，免得判据读到自己那一行，㉔）。
     const CHUNKS_TEST_CUT: &str = "\n#[cfg(test)]";
+
+    /// b283 形状锁：异步上下文不得直接调用**同步**分片扫描
+    ///
+    /// `received_from_disk` 是 `read_dir` + 逐条目 `symlink_metadata` 的阻塞 fs，
+    /// 成本与 `total_parts` 成正比（上限 10_000）。异步侧唯一合法入口是
+    /// `received_from_disk_async`（`spawn_blocking`）。判据锚定"同步函数被调用"这一
+    /// 建立动作：定义模块自身（本文件，含异步包装的实现）豁免，其余生产文件出现
+    /// `received_from_disk(` 即红——注释与测试里的讨论不算（`prod_scan` 已把注释置空、
+    /// 测试模块截断）。变异实证：把任一 handler 改回同步调用，本用例当场点名文件。
+    #[test]
+    fn sync_chunk_scan_must_not_be_called_from_async_context() {
+        let cfg = crate::common::prod_scan::Scan::default();
+        let files = crate::common::prod_scan::prod_files(&cfg);
+        assert!(
+            files.len() > 200,
+            "采集面异常（只扫到 {} 个生产文件）⇒ 判据没在工作",
+            files.len()
+        );
+        let needle = ["received_from_disk", "("].concat();
+        let mut hits: Vec<String> = Vec::new();
+        for f in &files {
+            if f.rel == "src/common/upload_chunk.rs" {
+                continue; // 定义模块：同步实现 + 异步包装都在这里
+            }
+            let text = f.text();
+            let mut idx = 0usize;
+            while let Some(p) = text[idx..].find(&needle) {
+                let pos = idx + p;
+                // 异步入口的名字是 `received_from_disk_async(`，前缀以 `async` 结尾
+                if !text[..pos].ends_with("async") {
+                    hits.push(f.rel.clone());
+                    break;
+                }
+                idx = pos + needle.len();
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "同步分片扫描被异步上下文直接调用（必须走 received_from_disk_async）: {hits:?}"
+        );
+    }
 }

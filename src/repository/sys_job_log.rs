@@ -125,9 +125,14 @@ impl SysJobLogRepository {
 
         let total = query.clone().count(self.base.db()).await?;
         // 动态排序（白名单已解析）或默认 create_time 倒序
+        // b283 稳定分页：同一调度周期内多条任务同秒落库 ⇒ 主键兜底
         let rows = match sort {
-            Some(s) => query.order_by(s.column, s.dir),
-            None => query.order_by_desc(Column::CreateTime),
+            Some(s) => query
+                .order_by(s.column, s.dir)
+                .order_by_desc(Column::JobLogId),
+            None => query
+                .order_by_desc(Column::CreateTime)
+                .order_by_desc(Column::JobLogId),
         }
         .offset(offset)
         .limit(limit)

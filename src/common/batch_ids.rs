@@ -46,6 +46,14 @@
 
 use std::collections::HashSet;
 
+/// `IN (...)` 的参数分片大小（b283）
+///
+/// 为什么是 900：SQLite 在 3.32 之前 `SQLITE_MAX_VARIABLE_NUMBER` 默认 999，之后 32766；
+/// 取 900 同时兼容老版本，并让单条 SQL 的长度保持在可控范围。任何"把行集里的 id
+/// 原样塞进 IN"的批量读（导出后处理是典型：上限 50_000 行 > 32766）都必须按它分片，
+/// 否则 SQLite 直接报 "too many SQL variables"、PG/MySQL 生成巨量参数列表。
+pub const IN_CHUNK: usize = 900;
+
 /// 去重并保留首次出现的顺序（O(n)）。
 pub fn dedupe_preserving_order(ids: &[i64]) -> Vec<i64> {
     let mut seen = HashSet::with_capacity(ids.len());

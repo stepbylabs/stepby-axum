@@ -99,9 +99,14 @@ impl SysLogininforRepository {
                 .await?
         } else {
             // OFFSET 分页路径：动态排序（白名单已解析）或默认 login_time DESC
+            // b283 稳定分页：login_time 只到秒，同秒并发登录会让顺序不确定 ⇒ 主键兜底
             match sort {
-                Some(s) => query.order_by(s.column, s.dir),
-                None => query.order_by_desc(Column::LoginTime),
+                Some(s) => query
+                    .order_by(s.column, s.dir)
+                    .order_by_desc(Column::InfoId),
+                None => query
+                    .order_by_desc(Column::LoginTime)
+                    .order_by_desc(Column::InfoId),
             }
             .offset(offset)
             .limit(limit)

@@ -257,7 +257,8 @@ pub async fn chunk_part(
             tracing::error!("分片会话续期失败（共享态存储不可用）: {e}");
             AppError::internal(&crate::tr!("error.common_handler.chunk_store_unavailable"))
         })?;
-    let on_disk = crate::common::upload_chunk::received_from_disk(&dir, session.total_parts)
+    let on_disk = crate::common::upload_chunk::received_from_disk_async(&dir, session.total_parts)
+        .await
         .ok_or_else(|| {
             tracing::error!("分片目录读取失败（上传进度判据不可得）");
             AppError::internal(&crate::tr!("error.common_handler.chunk_store_unavailable"))
@@ -295,11 +296,13 @@ pub async fn chunk_session(
     // 并发读改写会丢片的 session.received。目录读不出来 fail-closed，不读成"没有分片"。
     let root = resolve_upload_dir("uploads").await;
     let dir = chunk_dir(&root, operator.tenant_id(), &session_id);
-    let received_idx = crate::common::upload_chunk::received_from_disk(&dir, session.total_parts)
-        .ok_or_else(|| {
-        tracing::error!("分片目录读取失败（断点续传判据不可得）");
-        AppError::internal(&crate::tr!("error.common_handler.chunk_store_unavailable"))
-    })?;
+    let received_idx =
+        crate::common::upload_chunk::received_from_disk_async(&dir, session.total_parts)
+            .await
+            .ok_or_else(|| {
+                tracing::error!("分片目录读取失败（断点续传判据不可得）");
+                AppError::internal(&crate::tr!("error.common_handler.chunk_store_unavailable"))
+            })?;
     Ok(AjaxResult::success(ChunkProgressVo {
         session_id,
         received: received_idx.len() as u32,

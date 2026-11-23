@@ -526,37 +526,9 @@ pub struct Guarded {
     pub tables: Vec<String>,
 }
 
-/// `SELECT` 里同样有副作用/放大器的函数名（按函数调用形状匹配）
-const DANGEROUS_FUNCS: &[&str] = &[
-    // 文件读写 / 目录枚举
-    "pg_read_file",
-    "pg_read_binary_file",
-    "pg_ls_dir",
-    "pg_stat_file",
-    "lo_import",
-    "lo_export",
-    "load_file",
-    "openrowset",
-    "opendatasource",
-    // 网络/扩展调用
-    "dblink",
-    "dblink_connect",
-    "dblink_exec",
-    // 进程/CPU 停顿
-    "pg_sleep",
-    "pg_sleep_for",
-    "pg_sleep_until",
-    "pg_terminate_backend",
-    "pg_cancel_backend",
-    // 内存放大器
-    "randomblob",
-    "zeroblob",
-    "benchmark",
-    "sleep",
-    "sys_eval",
-    "sys_exec",
-    "xp_cmdshell",
-];
+// 危险函数清单的**单一事实源**在 `common::sql_funcs`（b283）：AI 问数面与报表数据集面
+// 共用同一份，新增函数名只加一处；本模块仍按 token + `name(` 形状判定（见 step 4）。
+use crate::common::sql_funcs::DANGEROUS_FUNCS;
 
 const FORBIDDEN_KEYWORDS: &[&str] = &[
     "insert",

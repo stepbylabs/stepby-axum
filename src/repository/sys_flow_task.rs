@@ -52,7 +52,11 @@ impl SysFlowTaskRepository {
         }
         let total = query.clone().count(self.base.db()).await?;
         let rows = query
+            // b283 稳定分页：同一事务批量创建的多条审批任务 create_time 完全相同
+            // （`now` 只取一次）⇒ 仅按 create_time 排序时顺序由数据库决定，翻页会
+            // 重复/漏掉待办。主键兜底保证全序唯一。
             .order_by_desc(Column::CreateTime)
+            .order_by_desc(Column::TaskId)
             .offset(offset)
             .limit(limit)
             .all(self.base.db())

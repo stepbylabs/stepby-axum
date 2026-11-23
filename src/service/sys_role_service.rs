@@ -1351,26 +1351,15 @@ impl SysRoleService {
         let (scope_dept_ids, scope_user_id) =
             self.resolve_user_data_scope(operator_user_id).await?;
 
-        // 先查角色关联的 user_id 列表（通过 Repository）
-        let user_ids: Vec<i64> = self
-            .user_role_repo
-            .find_by_role_id(query.role_id)
-            .await?
-            .into_iter()
-            .map(|ur| ur.user_id)
-            .collect();
-
-        if user_ids.is_empty() {
-            return Ok((vec![], 0));
-        }
-
-        // 通过 Repository 分页查询 user_id 集合内的用户（P0-6：含数据范围过滤）
+        // b283：成员过滤下推为子查询（`user_id IN (SELECT user_id FROM sys_user_role
+        // WHERE role_id = ?)`）。旧实现先把全部成员 id 取回再 `IN (...)`，成员数超过
+        // SQLite 绑定参数上限（32766）时整页 500，PG/MySQL 也会生成巨量 IN。
         let (rows, total) = self
             .user_repo
             .find_page_in_ids(
                 offset,
                 limit,
-                user_ids,
+                query.role_id,
                 query.user_name.as_deref(),
                 query.phonenumber.as_deref(),
                 scope_dept_ids.as_deref(),
@@ -1410,22 +1399,13 @@ impl SysRoleService {
         let (scope_dept_ids, scope_user_id) =
             self.resolve_user_data_scope(operator_user_id).await?;
 
-        // 先查角色已关联的 user_id 列表（通过 Repository）
-        let allocated_ids: Vec<i64> = self
-            .user_role_repo
-            .find_by_role_id(query.role_id)
-            .await?
-            .into_iter()
-            .map(|ur| ur.user_id)
-            .collect();
-
-        // 通过 Repository 分页查询不在 user_id 集合内的用户（P0-6：含数据范围过滤）
+        // b283：排除集合同样下推为 `NOT IN (SELECT …)` 子查询（理由见已授权列表）
         let (rows, total) = self
             .user_repo
             .find_page_not_in_ids(
                 offset,
                 limit,
-                allocated_ids,
+                query.role_id,
                 query.user_name.as_deref(),
                 query.phonenumber.as_deref(),
                 scope_dept_ids.as_deref(),
