@@ -257,11 +257,16 @@ pub(crate) fn spawn_permission_denied_audit(
 
     // 构造审计日志记录（business_type=0 其他，status=1 失败）
     let title = infer_module_title(matched_path);
-    let oper_url = req
-        .uri()
-        .path_and_query()
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| req.uri().path().to_string());
+    // b292：权限拒绝（越权尝试）路径此前把 path_and_query() 原文直写 sys_oper_log.oper_url，
+    // 绕过 b280 建立的 sanitize_oper_url 单源——越权请求恰恰最可能带 token/password/code 等
+    // 凭据 query，落进可导出审计表即泄露。与正常操作日志同口径：只删凭据键参数对、保留其余
+    // 参数维系审计目的。这是同一 oper_url 落库入口的第二个副本，必须同源脱敏。
+    let oper_url = crate::common::redact::sanitize_oper_url(
+        &req.uri()
+            .path_and_query()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| req.uri().path().to_string()),
+    );
     let error_msg = crate::tr!("log.auth.permission_denied", perm = required_perm);
 
     let record = OperLogRecord {

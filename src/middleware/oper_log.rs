@@ -2114,34 +2114,60 @@ mod tests {
         );
     }
 
-    /// b280：oper_url 是唯一从 `path_and_query()` 直接落 sys_oper_log 的入口，
-    /// 必须经 sanitize_oper_url 脱敏凭据类 query 参数（否则 token/password/code 落审计表）。
-    /// needle 取"建立动作"的完整调用形态——只写 `sanitize_oper_url` 会被注释命中恒真
-    /// （b279 D2 教训），只写 `path_and_query()` 会被脱敏后的调用本身命中。
+    /// b280：oper_url 从 `path_and_query()` 落 sys_oper_log 时必须经 sanitize_oper_url
+    /// 脱敏凭据类 query 参数（否则 token/password/code 落审计表）。needle 取"建立动作"
+    /// 的完整调用形态——只写 `sanitize_oper_url` 会被注释命中恒真（b279 D2 教训），
+    /// 只写 `path_and_query()` 会被脱敏后的调用本身命中。
+    /// b292：原锁只扫 oper_log.rs 一个文件，而 `permission.rs` 的权限拒绝审计是第二个
+    /// 从 path_and_query 落 oper_url 的副本（且越权请求更可能带凭据 query）——漏网。
+    /// 改为全仓扫描：任何生产文件里"let oper_url = …path_and_query()"的建立动作都必须
+    /// 包在 sanitize_oper_url 内，新增第三个副本忘记脱敏即刻红。
     #[test]
     fn oper_url_from_path_and_query_is_sanitized() {
-        const SOURCE: &str = include_str!("oper_log.rs");
-        // 用正则容忍 cargo fmt 的换行/缩进重排（b280 全量轮实证：逐字 needle 在
-        // `cargo fmt --all` 后失配造成单跑绿、全量红的假红）。判据仍取"建立动作"：
-        // let oper_url = …sanitize_oper_url( …path_and_query() …)；注释里的同名字样
-        // 没有 `let oper_url =`，打不中。
         let sanitized = regex::Regex::new(
-            r"let\s+oper_url\s*=\s*crate::common::redact::sanitize_oper_url\s*\([\s\S]{0,200}?\.path_and_query\s*\(",
+            r"(?s)let\s+oper_url\s*=\s*crate::common::redact::sanitize_oper_url\s*\([\s\S]{0,300}?\.path_and_query\s*\(",
         )
         .expect("正则常量必须可编译");
+        // 建立动作：let oper_url = …path_and_query()…（脱敏与未脱敏都会有这段）
+        let establishes =
+            regex::Regex::new(r"(?s)let\s+oper_url\s*=[\s\S]{0,300}?\.path_and_query\s*\(")
+                .expect("正则常量必须可编译");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let files = crate::common::prod_scan::walk_rs(&root.join("src"));
         assert!(
-            sanitized.is_match(SOURCE),
-            "oper_url 必须经 sanitize_oper_url 脱敏（needle 取建立动作，注释不得算数）"
+            files.len() >= 250,
+            "采集面异常收缩：{} 个 Rust 文件",
+            files.len()
         );
-        // 变异实证：把脱敏调用摘掉后判据必须红（不是恒真锁）
-        let regressed = SOURCE.replacen(
-            "let oper_url = crate::common::redact::sanitize_oper_url(",
-            "let oper_url = String::from(",
-            1,
-        );
+
+        let mut checked = 0usize;
+        for path in &files {
+            let text = std::fs::read_to_string(path).expect("生产文件必须可读");
+            let code = crate::common::prod_scan::normalize(
+                &text,
+                &crate::common::prod_scan::Scan::default(),
+            )
+            .join("\n");
+            for m in establishes.find_iter(&code) {
+                checked += 1;
+                let frag = &code[m.start()..m.end()];
+                assert!(
+                    sanitized.is_match(frag),
+                    "oper_url 从 path_and_query() 落库必须经 sanitize_oper_url 脱敏：\n{}\n文件: {}",
+                    frag,
+                    path.display()
+                );
+            }
+        }
         assert!(
-            !sanitized.is_match(&regressed),
-            "夹具：摘掉脱敏后本判据必须判否（证明非恒真）"
+            checked >= 2,
+            "采集面反证：应至少有 oper_log 与 permission 两处 path_and_query 落 oper_url（实际 {checked}）"
+        );
+        // 变异实证：把脱敏形态摘掉后判据必须红（不是恒真锁）
+        let regressed = "let oper_url = req.uri().path_and_query().map(|s| s.to_string())";
+        assert!(
+            !sanitized.is_match(regressed),
+            "夹具：未脱敏的建立动作必须判否"
         );
     }
 }
