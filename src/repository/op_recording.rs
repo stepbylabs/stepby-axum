@@ -168,6 +168,17 @@ impl OpRecordingRepository {
         ids: &[i64],
         tenant_scope: Option<i64>,
     ) -> Result<u64, DbErr> {
+        self.delete_by_ids_conn(self.base.db(), ids, tenant_scope)
+            .await
+    }
+
+    /// 删除抬头（指定连接版，b284）：与子行清理同事务，谓词与本实现共用。
+    pub async fn delete_by_ids_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        ids: &[i64],
+        tenant_scope: Option<i64>,
+    ) -> Result<u64, DbErr> {
         if ids.is_empty() {
             return Ok(0);
         }
@@ -175,7 +186,7 @@ impl OpRecordingRepository {
         if let Some(t) = tenant_scope {
             q = q.filter(Column::TenantId.eq(t));
         }
-        let res = q.exec(self.base.db()).await?;
+        let res = q.exec(conn).await?;
         Ok(res.rows_affected)
     }
 
@@ -548,17 +559,31 @@ impl OpRecordingRepository {
 
     /// 删除若干录制时，连带清掉它们的步骤与运行记录。
     pub async fn purge_children(&self, recording_ids: &[i64]) -> Result<(), DbErr> {
+        self.purge_children_conn(self.base.db(), recording_ids)
+            .await
+    }
+
+    /// 清理步骤与运行记录（指定连接版，b284）
+    ///
+    /// 三条 DELETE（步骤 / 运行记录 / 抬头）必须同事务：原实现各自 autocommit，
+    /// 中途失败会留下"抬头还在、子行已删"的空心录制（列表显示 N 步、详情 0 步，
+    /// 导出与回放直接 400），且派生列 `step_count` 与新事实不符。
+    pub async fn purge_children_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        recording_ids: &[i64],
+    ) -> Result<(), DbErr> {
         if recording_ids.is_empty() {
             return Ok(());
         }
         let ids: Vec<i64> = recording_ids.to_vec();
         Step::delete_many()
             .filter(StepColumn::RecordingId.is_in(ids.clone()))
-            .exec(self.base.db())
+            .exec(conn)
             .await?;
         Run::delete_many()
             .filter(RunColumn::RecordingId.is_in(ids))
-            .exec(self.base.db())
+            .exec(conn)
             .await?;
         Ok(())
     }

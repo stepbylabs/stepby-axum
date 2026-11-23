@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use chrono::NaiveDateTime;
-use sea_orm::Set;
+use sea_orm::{Set, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -1092,8 +1092,17 @@ impl OpRecordingService {
             return Ok(0);
         }
         let authorized: Vec<i64> = authorized.into_iter().collect();
-        self.repo.purge_children(&authorized).await?;
-        Ok(self.repo.delete_by_ids(&authorized, tenant_scope).await?)
+        // b284：步骤 / 运行记录 / 抬头三条 DELETE 同一事务。原实现各自 autocommit，
+        // 中途失败留下"抬头还在、步骤与运行记录已删"的空心录制：列表显示 step_count
+        // 步、详情 0 步、导出与回放 400，派生列与新事实不一致；重试才能收敛。
+        let txn = self.repo.db().begin().await?;
+        self.repo.purge_children_conn(&txn, &authorized).await?;
+        let removed = self
+            .repo
+            .delete_by_ids_conn(&txn, &authorized, tenant_scope)
+            .await?;
+        txn.commit().await?;
+        Ok(removed)
     }
 
     // ---------- 步骤 ----------
@@ -1580,6 +1589,42 @@ mod tests {
     }
 
     /// 导入 DTO 同时接受「对象形态」（导出件）与「字符串形态」（手写/旧数据）。
+    /// b284 形状锁：删除录制必须是**单事务**（三条 DELETE 同生共死）
+    ///
+    /// 行为级注入"第二条删除失败"要造 DB 故障，成本高且不稳；这里锁结构本身：
+    /// 开事务 + 两个 `_conn` 变体各一次 + 提交，且**不得**残留非事务版调用
+    /// （两套实现 = 迟早有一处走回旧路径）。
+    #[test]
+    fn delete_recording_is_one_transaction() {
+        let src = include_str!("op_recording.rs");
+        let start = src
+            .find("pub async fn delete(")
+            .expect("delete 方法应存在（锁的定位点）");
+        let rest = &src[start..];
+        let end = rest.find("\n    }\n").expect("delete 方法应闭合") + 6;
+        let body = &rest[..end];
+        assert!(body.contains("begin()"), "删除必须显式开事务：{body}");
+        assert!(body.contains("commit()"), "删除必须提交事务：{body}");
+        assert_eq!(
+            body.matches("purge_children_conn(&txn").count(),
+            1,
+            "子行清理必须走事务连接（一次且仅一次）：{body}"
+        );
+        assert_eq!(
+            body.matches("delete_by_ids_conn(&txn").count(),
+            1,
+            "抬头删除必须走事务连接（一次且仅一次）：{body}"
+        );
+        assert!(
+            !body.contains("purge_children(&authorized)"),
+            "非事务版调用不得残留（两套实现）：{body}"
+        );
+        assert!(
+            !body.contains("delete_by_ids(&authorized"),
+            "非事务版调用不得残留（两套实现）：{body}"
+        );
+    }
+
     #[test]
     fn import_dto_accepts_both_extract_shapes() {
         let obj: RecordingImportDto = serde_json::from_str(
