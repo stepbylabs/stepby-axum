@@ -245,3 +245,95 @@ async fn test_tenant_nav_remount_after_unmount() {
         "收尾后不得留下活跃导航行，实际: {final_rows:?}"
     );
 }
+
+/// b310：卸载父节点必须与"查子节点"原子化
+///
+/// 立的案：`remove` 原来是「count_children 判空」+「soft_delete」两条独立语句。并发下
+/// （A 删父、B 同时在该父下挂子）两边各自通过判据 ⇒ 父被软删而子已落库，子节点从根
+/// **不可达**（导航永不显示，管理员以为没保存成功），只能改库清理。
+///
+/// 修法把"无存活子节点"做成 UPDATE 的 `NOT EXISTS` 谓词（判定与写同一条语句）。
+/// 本用例覆盖新谓词的两个分支：有子 ⇒ 400 且父仍在；子删掉 ⇒ 父可删。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_tenant_nav_delete_parent_with_child_is_rejected() {
+    let ctx = TestContext::new().await;
+    let tid = ensure_tenant(&ctx).await;
+
+    // 取两个尚未挂载的候选菜单：一个作父、一个作子
+    let opts = ctx
+        .get_json(&format!("/system/tenant/menu/options?tenantId={tid}"))
+        .await;
+    let free: Vec<i64> = opts["data"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c["selected"].as_bool() == Some(false))
+        .filter_map(|c| c["menuId"].as_i64())
+        .collect();
+    assert!(
+        free.len() >= 2,
+        "需要至少 2 个可挂载候选（父 + 子），实际 {} 个",
+        free.len()
+    );
+
+    let parent = ctx
+        .post_json(
+            "/system/tenant/menu",
+            serde_json::json!({ "tenantId": tid, "refMenuId": free[0], "parentId": 0 }),
+        )
+        .await;
+    ctx.assert_ok(&parent);
+    let parent_l3 = parent["data"]["l3Id"].as_i64().expect("父节点应回 l3Id");
+
+    let child = ctx
+        .post_json(
+            "/system/tenant/menu",
+            serde_json::json!({ "tenantId": tid, "refMenuId": free[1], "parentId": parent_l3 }),
+        )
+        .await;
+    ctx.assert_ok(&child);
+    let child_l3 = child["data"]["l3Id"].as_i64().expect("子节点应回 l3Id");
+
+    // ① 有子节点 ⇒ 删除父必须 400（新谓词 rows_affected==0 分支）
+    let (status, body) = ctx
+        .send_raw(ctx.request(
+            Method::DELETE,
+            &format!("/system/tenant/menu/{parent_l3}"),
+            None,
+        ))
+        .await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::BAD_REQUEST,
+        "有子节点时删除父必须 400，实际: {status} {body}"
+    );
+    let list = ctx
+        .get_json(&format!("/system/tenant/menu/list?tenantId={tid}"))
+        .await;
+    let alive = |l3: i64| {
+        list["data"]
+            .as_array()
+            .map(|a| a.iter().any(|r| r["l3Id"].as_i64() == Some(l3)))
+            .unwrap_or(false)
+    };
+    assert!(alive(parent_l3), "被拒后父节点必须仍然存在，实际: {list}");
+
+    // ② 子节点删掉后，父节点可正常删除（rows_affected==1 分支）
+    ctx.assert_ok(
+        &ctx.delete_json(&format!("/system/tenant/menu/{child_l3}"))
+            .await,
+    );
+    ctx.assert_ok(
+        &ctx.delete_json(&format!("/system/tenant/menu/{parent_l3}"))
+            .await,
+    );
+    let list = ctx
+        .get_json(&format!("/system/tenant/menu/list?tenantId={tid}"))
+        .await;
+    let gone = list["data"]
+        .as_array()
+        .map(|a| a.iter().all(|r| r["l3Id"].as_i64() != Some(parent_l3)))
+        .unwrap_or(true);
+    assert!(gone, "子节点删除后父节点应可删除，实际: {list}");
+}

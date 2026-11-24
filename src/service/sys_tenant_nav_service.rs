@@ -616,7 +616,19 @@ impl SysTenantNavService {
                 "error.tenant.nav_has_children"
             )));
         }
-        self.nav_repo.soft_delete(row.l3_id, operator).await?;
+        // b310：判定与写合成一条语句（理由见 `soft_delete_if_childless`）——
+        // 试读与删除之间的并发窗口会让"父已删、子已落"变成不可达的孤儿节点。
+        // 上面的 count_children 保留：它给出"确实有子节点"的确定性前置检查，
+        // 但**权威判据**是这里的 rows_affected（并发下只有它能拦住）。
+        let affected = self
+            .nav_repo
+            .soft_delete_if_childless(row.tenant_id, row.l3_id, operator)
+            .await?;
+        if affected == 0 {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.tenant.nav_has_children"
+            )));
+        }
         Ok(row.tenant_id)
     }
 

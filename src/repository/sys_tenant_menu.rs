@@ -194,4 +194,42 @@ impl SysTenantMenuRepository {
             .await?;
         Ok(res.rows_affected)
     }
+
+    /// 软删除——**仅当没有存活的子节点**（b310）
+    ///
+    /// 为什么要把"查子节点"合进 UPDATE：`remove` 原来是"先 count_children 判空，再
+    /// soft_delete"两条独立语句。并发下（A 删父、B 同时在该父下加子）两边都通过自己的
+    /// 判据：父被删而子已经落库 ⇒ 子节点**从根不可达**（导航里永远不显示，管理员以为
+    /// 没保存成功），且这批子节点再也点不到、只能直接改库清理。
+    ///
+    /// 把"无存活子节点"做成 UPDATE 的 `NOT EXISTS` 谓词后，"判定"与"写"是同一条语句：
+    /// 影响 0 行即说明此刻有子节点（或行已被别人删掉），调用方据此返回 400/404。
+    pub async fn soft_delete_if_childless(
+        &self,
+        tenant_id: i64,
+        l3_id: i64,
+        operator: &str,
+    ) -> Result<u64, DbErr> {
+        let child = SysTenantMenu::find()
+            .filter(Column::TenantId.eq(tenant_id))
+            .filter(Column::ParentId.eq(l3_id))
+            .filter(Column::DelFlag.eq("0"))
+            .select_only()
+            .column(Column::L3Id)
+            .into_query();
+        let res = SysTenantMenu::update_many()
+            .col_expr(Column::DelFlag, Expr::value("2"))
+            .col_expr(Column::UpdateBy, Expr::value(operator))
+            .col_expr(
+                Column::UpdateTime,
+                Expr::value(crate::common::datetime::now_naive()),
+            )
+            .filter(Column::L3Id.eq(l3_id))
+            .filter(Column::TenantId.eq(tenant_id))
+            .filter(Column::DelFlag.eq("0"))
+            .filter(Expr::not_exists(child))
+            .exec(self.base.db())
+            .await?;
+        Ok(res.rows_affected)
+    }
 }
