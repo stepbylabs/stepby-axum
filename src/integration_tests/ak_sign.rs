@@ -239,6 +239,30 @@ async fn test_ak_sign_chain() {
         "超窗 msg 应为 timestamp_out_of_window 文案: {body}"
     );
 
+    // ---- 5.1 query fail-closed（b303）：签名协议只覆盖 PATH，带 query 的请求即使
+    //         签名本身正确也必须被拒绝——否则 query 完全不受签名保护，只能靠
+    //         "当前端点恰好无参"的偶然兜着。契约沿用 ak_fail! 的统一 401（与
+    //         错签/超窗/重放同族：都是"该请求无法验证"），仅文案区分。
+    let (status, body) = send(
+        &app,
+        signed_request(
+            &ak,
+            &sk,
+            Method::GET,
+            "/open/v1/profile?steal=1",
+            "",
+            &uuid::Uuid::new_v4().to_string(),
+            unix_now(),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "带 query 应 401 fail-closed");
+    assert!(
+        body["msg"].as_str().unwrap_or_default().contains("查询串"),
+        "msg 应为 query_not_covered 文案: {body}"
+    );
+
     // ---- 6. SK 明文仅返回一次：列表响应无 accessKey/secretKey ----
     let v = ctx
         .get_json("/system/user/profile/tokens?pageSize=50")

@@ -702,6 +702,7 @@ error:
     not_enabled: 该令牌未开通 AK/SK，无法轮换
     rate_limited: 操作过于频繁，请稍后再试
     store_unavailable: 服务暂不可用，请稍后再试
+    query_not_covered: "开放 API 签名协议不覆盖查询串（query string）：请去掉 URL 中 ? 之后的内容后重新签名"
   role:
     not_found: 角色不存在
     perm_key_exists: 角色权限字符不能重复

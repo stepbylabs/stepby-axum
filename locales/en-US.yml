@@ -702,6 +702,7 @@ error:
     not_enabled: AK/SK is not enabled for this token; rotation unavailable
     rate_limited: Too many operations, please try again later
     store_unavailable: Service temporarily unavailable, please try again later
+    query_not_covered: "The open API signature scheme does not cover the query string: remove everything after '?' in the URL and sign again"
   role:
     not_found: Role does not exist
     perm_key_exists: Role permission key cannot be duplicated

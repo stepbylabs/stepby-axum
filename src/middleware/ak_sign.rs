@@ -14,6 +14,10 @@
 //! string_to_sign（各段以 "\n" 连接）：
 //! `METHOD + "\n" + PATH + "\n" + TIMESTAMP + "\n" + NONCE + "\n" + hex(SHA256(body))`
 //!
+//! **查询串不在签名覆盖范围内**（协议即 PATH，纳入会破坏外部客户端）：带 query 的
+//! 请求在中间件第 0 步被 fail-closed 拒绝（b303）——否则其 query 完全不受签名保护，
+//! 只能靠"当前端点恰好无参"的偶然兜着。
+//!
 //! # 安全设计
 //!
 //! - SK 存储：AES-256-GCM v2 信封加密（`seal_sensitive_value`，与 oauth client_secret
@@ -175,6 +179,15 @@ async fn verify_and_inject(
     parts: &mut axum::http::request::Parts,
     body: Body,
 ) -> VerifyOutcome {
+    // ---- 0. query fail-closed（b303）：string_to_sign 只含 path 不含 query（协议文档
+    //         明确写 PATH，纳入会破坏外部 AK 客户端），带 query 的请求其 query 完全
+    //         不受签名保护。与其靠"当前唯一端点无 query"的偶然，不如结构上拒绝：
+    //         客户端显式去掉 query 后重签，未来加带参端点前必须先扩签名协议——
+    //         缺口不可能在无人知晓的情况下被利用。放在最前，早于一切验签步骤。
+    if parts.uri.query().is_some() {
+        return Err(ak_fail!("error.ak.query_not_covered"));
+    }
+
     // ---- 1. 提取请求头（缺失/非法统一按对应失败归类）----
     let ak_header = parts
         .headers
@@ -407,5 +420,30 @@ mod tests {
         assert!(!e.message.is_empty());
         let resp = e.into_response();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// b303 形状锁：query fail-closed 必须位于验签主流程最前（第 0 步），
+    /// 先于请求头提取与任何签名运算——否则带 query 的请求会先烧 nonce / 走查库，
+    /// 且"拒绝 query"依赖后续步骤的偶然顺序。判据直接读生产码函数体视图。
+    #[test]
+    fn test_query_fail_closed_is_first_step_of_verify() {
+        let src = include_str!("ak_sign.rs");
+        let at_fn = src
+            .find("async fn verify_and_inject")
+            .expect("找不到 verify_and_inject ⇒ 判据输入已坏");
+        let body = &src[at_fn..];
+        let at_step0 = body.find("parts.uri.query().is_some()").expect("query 闸消失 ⇒ 修复被回退");
+        let at_step1 = body.find("---- 1. 提取请求头").expect("找不到第 1 步锚点");
+        let at_step5 = body.find("---- 5. 验签").expect("找不到验签步锚点");
+        let at_step6 = body.find("---- 6. nonce").expect("找不到 nonce 步锚点");
+        assert!(
+            at_step0 < at_step1 && at_step0 < at_step5 && at_step0 < at_step6,
+            "query fail-closed 必须先于头提取/验签/nonce 消耗（第 0 步）"
+        );
+        // 闸的响应必须是 query_not_covered 文案（防有人改错键导致用户看到兜底文案）
+        assert!(
+            body[at_step0..at_step0 + 200].contains("error.ak.query_not_covered"),
+            "query 闸必须使用 query_not_covered 文案键"
+        );
     }
 }
