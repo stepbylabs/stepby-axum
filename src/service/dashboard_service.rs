@@ -821,7 +821,7 @@ mod tests {
             (
                 "user",
                 QueryTrait::build(
-                    &mut sys_user::Entity::find().filter(user_alive_condition()),
+                    &sys_user::Entity::find().filter(user_alive_condition()),
                     backend,
                 )
                 .to_string(),
@@ -829,7 +829,7 @@ mod tests {
             (
                 "role",
                 QueryTrait::build(
-                    &mut sys_role::Entity::find().filter(role_alive_condition()),
+                    &sys_role::Entity::find().filter(role_alive_condition()),
                     backend,
                 )
                 .to_string(),
@@ -846,7 +846,7 @@ mod tests {
         }
         // 反例活性：裸 ne("2") 生成的 SQL 无 IS NULL —— 证明上面的判据不是恒真。
         let bad = QueryTrait::build(
-            &mut sys_user::Entity::find().filter(sys_user::Column::DelFlag.ne("2")),
+            &sys_user::Entity::find().filter(sys_user::Column::DelFlag.ne("2")),
             backend,
         )
         .to_string();

@@ -200,3 +200,48 @@ async fn test_global_search_config_matches_effective_view() {
     );
     let _ = tenant_row;
 }
+
+/// b320 PAT 读侧收口：超管属主的 PAT 不得借 global-search 检索 scope 之外的域。
+/// 旧实现 has_perm 只查用户权限串（超管 `*:*:*` 全域放行），本用例对旧实现可证伪：
+/// scope 为空 ⇒ 逐域判定全部拒绝 ⇒ 空结果（而非超管属主带来的全域命中）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_global_search_pat_scope_limits_domains() {
+    let ctx = TestContext::new().await;
+    let pat = super::pat_token_for(&ctx, "1", &[]);
+    let (status, v) = ctx
+        .send_raw_with_token(
+            axum::http::Method::GET,
+            "/common/global-search?q=admin",
+            &pat,
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "仅登录路径应 200: {v}");
+    let items = v["data"].as_array().expect("data 应为数组");
+    assert!(
+        items.is_empty(),
+        "空 scope 的 PAT 不得借超管属主检索任何域，实际: {v}"
+    );
+
+    // 正向对照：同查询、JWT 超管会话 → 非空（证明"空"来自 PAT scope 判定而非无数据）
+    let jwt = ctx.get_json("/common/global-search?q=admin").await;
+    assert!(
+        !jwt["data"].as_array().expect("data 数组").is_empty(),
+        "JWT 超管仍应命中 admin 用户，实际: {jwt}"
+    );
+
+    // 半开对照：scope 只含 user 域 ⇒ 命中项全部落在 user 域（域收敛而非全开）
+    let pat_user = super::pat_token_for(&ctx, "1", &["system:user:list"]);
+    let (status, v) = ctx
+        .send_raw_with_token(
+            axum::http::Method::GET,
+            "/common/global-search?q=admin",
+            &pat_user,
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{v}");
+    let items = v["data"].as_array().expect("data 应为数组");
+    assert!(
+        items.iter().all(|i| i["type"] == "user"),
+        "scope 仅 user 的 PAT 命中项必须全部是 user 域，实际: {v}"
+    );
+}

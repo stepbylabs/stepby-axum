@@ -22,6 +22,10 @@ fn token_for(ctx: &TestContext, uid: &str, tid: i64) -> String {
     token
 }
 
+/// 造一个带 PAT scopes 的令牌：属主超管但 scope 不含回放键——按 middleware
+/// 口径应被拒（PAT 不享超管短路）。实现已共享到 integration_tests::pat_token_for。
+use super::pat_token_for;
+
 /// 以指定令牌发请求并解析业务 JSON（不断言 code==200，便于断言越权失败）。
 async fn send_with_token(
     ctx: &TestContext,
@@ -320,4 +324,110 @@ async fn test_recording_command_execute_rejects_disabled() {
     )
     .await;
     assert_ne!(exec["code"], 200, "停用命令执行应被拒: {exec}");
+}
+
+/// b320 PAT 绕过修复：execute 走 PERM_ROUTE_TABLE（tool:recording:replay），
+/// 与直接回放同一套 middleware 判定。超管属主 + 不含 replay 的 PAT scope 必须 403——
+/// 若 execute 仍在仅登录白名单、靠 handler 内 may_replay（只查用户权限串），
+/// 此PAT会借 `*:*:*` 放行 ⇒ 本测试对旧实现可证伪。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_execute_denies_pat_without_replay_scope() {
+    let ctx = TestContext::new().await;
+    let rec_id = seed_recording(&ctx).await;
+    // 用 admin（uid=1，超管）建命令，owner=1
+    let created = ctx
+        .post_json(
+            "/tool/recording-command",
+            serde_json::json!({
+                "name": "PAT作用域测试", "recordingId": rec_id,
+                "placement": "both", "scope": "*", "enabled": true
+            }),
+        )
+        .await;
+    let cmd_id = created["data"]["commandId"].as_i64().expect("commandId");
+
+    // 属主同为 uid=1（超管用户权限含 *:*:*），但令牌是 PAT 且 scope 不含 replay
+    let pat = pat_token_for(&ctx, "1", &["system:user:list"]);
+    let (status, body) = {
+        let builder = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/tool/recording-command/{cmd_id}/execute"))
+            .header("authorization", format!("Bearer {pat}"))
+            .header("content-type", "application/json");
+        let mut req = builder
+            .body(Body::from(serde_json::json!({}).to_string()))
+            .expect("构造请求失败");
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((ctx.peer_ip, 4321))));
+        ctx.send_raw(req).await
+    };
+    assert_eq!(
+        status,
+        axum::http::StatusCode::FORBIDDEN,
+        "PAT 无 replay scope 应 403: {body}"
+    );
+}
+
+/// b320 深审 #2：options_json 无服务端上限 ⇒ 认证用户可写任意大 JSON 行。
+/// 超长 / 变量超量 / 键值越界一律 400，不写库（列是 TEXT，DDL 无防线）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_recording_command_rejects_oversized_options() {
+    let ctx = TestContext::new().await;
+    let rec_id = seed_recording(&ctx).await;
+    let token = token_for(&ctx, "1", 0);
+
+    // 总长 > 4096
+    let big_raw = format!(
+        "{{\"stopOnError\":true,\"vars\":{{\"k\":\"{pad}\"}}}}",
+        pad = "x".repeat(4200)
+    );
+    let v = send_with_token(
+        &ctx,
+        &token,
+        Method::POST,
+        "/tool/recording-command",
+        Some(serde_json::json!({
+            "name": "超长选项", "recordingId": rec_id,
+            "placement": "both", "scope": "*", "enabled": true,
+            "optionsJson": big_raw
+        })),
+    )
+    .await;
+    assert_ne!(v["code"], 200, "超长 optionsJson 应被拒: {v}");
+
+    // 变量 > 20 条
+    let many_vars: serde_json::Map<String, serde_json::Value> = (0..21)
+        .map(|i| (format!("k{i}"), serde_json::Value::String("v".into())))
+        .collect();
+    let v = send_with_token(
+        &ctx,
+        &token,
+        Method::POST,
+        "/tool/recording-command",
+        Some(serde_json::json!({
+            "name": "变量超量", "recordingId": rec_id,
+            "placement": "both", "scope": "*", "enabled": true,
+            "optionsJson": serde_json::json!({"stopOnError":true,"vars":many_vars}).to_string()
+        })),
+    )
+    .await;
+    assert_ne!(v["code"], 200, "变量超量应被拒: {v}");
+
+    // 正向对照：合法边界（20 条变量）必须通过——证明拒绝来自判据而非其它校验
+    let ok_vars: serde_json::Map<String, serde_json::Value> = (0..20)
+        .map(|i| (format!("k{i}"), serde_json::Value::String("v".into())))
+        .collect();
+    let v = send_with_token(
+        &ctx,
+        &token,
+        Method::POST,
+        "/tool/recording-command",
+        Some(serde_json::json!({
+            "name": "边界合法", "recordingId": rec_id,
+            "placement": "both", "scope": "*", "enabled": true,
+            "optionsJson": serde_json::json!({"stopOnError":true,"vars":ok_vars}).to_string()
+        })),
+    )
+    .await;
+    assert_eq!(v["code"], 200, "20 条变量的合法选项应通过: {v}");
 }

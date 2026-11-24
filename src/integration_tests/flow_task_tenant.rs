@@ -371,3 +371,61 @@ async fn role_dept_rows(db: &DatabaseConnection, role_id: i64) -> u64 {
         .await
         .expect("统计 sys_role_dept 失败")
 }
+
+/// b320 PAT 读侧收口（handler 级）：task_detail 的管理视图放宽（is_flow_manager）
+/// 经 `effective_perm_allows` 判定后，超管属主的 PAT 在 scope 不含
+/// `system:flow:list` 时不得再借 `*:*:*` 读到非本人任务详情。
+/// 旧实现（handler 内只查用户权限串）下本用例的 PAT 会拿到 200 —— 可证伪。
+/// 对照组：JWT 超管（同一属主）仍以管理视图 200 —— 证明收紧仅作用于 PAT。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn it_task_detail_manager_widening_denies_pat_without_scope() {
+    use axum::body::Body;
+    use axum::extract::connect_info::ConnectInfo;
+    use axum::http::{Method, Request};
+    use std::net::SocketAddr;
+
+    let ctx = TestContext::new().await;
+    let db = &ctx.state.db;
+
+    insert_user(db, 9723, TID_B, Some(DEPT_A)).await; // B 租任务属主（assignee=applicant）
+    insert_task(db, 9_700_031, TID_B, 9723, 9723, 9_700_131).await;
+
+    // 超管属主 PAT，scope 不含 flow 键：管理视图放宽必须失效 → 非归属人 → 403
+    let pat = super::pat_token_for(&ctx, "1", &["system:user:list"]);
+    let mut req = Request::builder()
+        .method(Method::GET)
+        .uri("/system/flow/task/9700031")
+        .header("authorization", format!("Bearer {pat}"))
+        .body(Body::empty())
+        .expect("构造请求失败");
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from((ctx.peer_ip, 4321))));
+    let (status, v) = ctx.send_raw(req).await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::FORBIDDEN,
+        "无 flow scope 的 PAT 不得借管理视图读他属主任务详情: {v}"
+    );
+
+    // 对照组：JWT 超管（真实登录的 admin，平台态）仍走管理视图 200
+    let jwt = ctx.token.clone();
+    let mut req2 = Request::builder()
+        .method(Method::GET)
+        .uri("/system/flow/task/9700031")
+        .header("authorization", format!("Bearer {jwt}"))
+        .body(Body::empty())
+        .expect("构造请求失败");
+    req2.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from((ctx.peer_ip, 4322))));
+    let (status2, v2) = ctx.send_raw(req2).await;
+    assert_eq!(
+        status2,
+        axum::http::StatusCode::OK,
+        "JWT 超管管理视图不得被本修复误伤: {v2}"
+    );
+    assert_eq!(
+        v2["data"]["task"]["taskId"].as_i64(),
+        Some(9_700_031),
+        "JWT 超管必须读到目标任务"
+    );
+}

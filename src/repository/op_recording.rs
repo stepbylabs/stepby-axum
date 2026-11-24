@@ -31,6 +31,7 @@ use crate::entity::sys_op_recording_run::{
 use crate::entity::sys_op_recording_step::{
     ActiveModel as StepActiveModel, Column as StepColumn, Entity as Step, Model as StepModel,
 };
+use crate::entity::sys_recording_command::{Column as CommandColumn, Entity as Command};
 use crate::repository::base::BaseRepository;
 
 /// 单个录制最多保留的步骤数——**写入侧的单一事实源**。
@@ -568,11 +569,14 @@ impl OpRecordingRepository {
             .await
     }
 
-    /// 清理步骤与运行记录（指定连接版，b284）
+    /// 清理步骤、运行记录与引用它的快捷命令（指定连接版，b284 / b320 扩员）
     ///
-    /// 三条 DELETE（步骤 / 运行记录 / 抬头）必须同事务：原实现各自 autocommit，
+    /// 四条 DELETE（步骤 / 运行记录 / 快捷命令 / 抬头）必须同事务：原实现各自 autocommit，
     /// 中途失败会留下"抬头还在、子行已删"的空心录制（列表显示 N 步、详情 0 步，
     /// 导出与回放直接 400），且派生列 `step_count` 与新事实不符。
+    /// b320：命令子行（sys_recording_command.recording_id 引用本表，不限属主——
+    /// 录制删除无恢复路径，任何用户的命令都成为必 404 的死配置）一并级联，
+    /// 与步骤/运行记录同为"抬头不存在则子行无意义"的派生事实。
     pub async fn purge_children_conn<C: ConnectionTrait>(
         &self,
         conn: &C,
@@ -587,7 +591,11 @@ impl OpRecordingRepository {
             .exec(conn)
             .await?;
         Run::delete_many()
-            .filter(RunColumn::RecordingId.is_in(ids))
+            .filter(RunColumn::RecordingId.is_in(ids.clone()))
+            .exec(conn)
+            .await?;
+        Command::delete_many()
+            .filter(CommandColumn::RecordingId.is_in(ids))
             .exec(conn)
             .await?;
         Ok(())
@@ -615,16 +623,17 @@ impl OpRecordingRepository {
     pub async fn names_by_ids(
         &self,
         ids: &[i64],
-        tenant_scope: i64,
+        tenant_scope: Option<i64>,
     ) -> Result<std::collections::BTreeMap<i64, String>, DbErr> {
         if ids.is_empty() {
             return Ok(std::collections::BTreeMap::new());
         }
-        let rows = Recording::find()
-            .filter(Column::RecordingId.is_in(ids.to_vec()))
-            .filter(Column::TenantId.eq(tenant_scope))
-            .all(self.base.db())
-            .await?;
+        let mut q = Recording::find().filter(Column::RecordingId.is_in(ids.to_vec()));
+        // 与 detail/existing_ids 同一租户口径：None=平台不过滤，Some(tid)=租户收窄
+        if let Some(tid) = tenant_scope {
+            q = q.filter(Column::TenantId.eq(tid));
+        }
+        let rows = q.all(self.base.db()).await?;
         Ok(rows.into_iter().map(|m| (m.recording_id, m.name)).collect())
     }
 }
@@ -710,6 +719,23 @@ mod tests {
                 operator TEXT,
                 started_at DATETIME,
                 finished_at DATETIME
+            )"#,
+            // b320：purge_children_conn 级联清理的子表（与迁移 m20261125_000001 同形，
+            // SQLite 档）；没有它命令级联分支在本层没有可证伪的夹具。
+            r#"CREATE TABLE sys_recording_command (
+                command_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id INTEGER NOT NULL DEFAULT 0,
+                owner_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                icon TEXT NOT NULL DEFAULT '',
+                recording_id INTEGER NOT NULL,
+                placement TEXT NOT NULL DEFAULT 'both',
+                scope TEXT NOT NULL DEFAULT '*',
+                options_json TEXT,
+                enabled TEXT NOT NULL DEFAULT '1',
+                sort INTEGER NOT NULL DEFAULT 0,
+                create_time DATETIME,
+                update_time DATETIME
             )"#,
             "CREATE UNIQUE INDEX uk_op_recording_step_seq ON sys_op_recording_step (recording_id, seq)",
             // 与 b175 迁移 `m20261110_000001_op_recording_run_active_unique` 同形（SQLite 支）：
@@ -864,6 +890,62 @@ mod tests {
             1,
             "清子表必须按录制 ID 收敛，不得整表清空"
         );
+    }
+
+    /// b320：删除录制必须同事务级联清理引用它的快捷命令（不限属主——
+    /// 录制删除无恢复路径，任何用户的命令都成为必 404 的死配置），
+    /// 且只清给定录制的命令，他录制的命令必须幸存。
+    #[tokio::test]
+    async fn purge_children_cascades_recording_commands_of_given_ids_only() {
+        use crate::entity::sys_recording_command::{
+            ActiveModel as CommandActive, Entity as CommandEntity,
+        };
+        use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _};
+
+        let db = mem_db().await;
+        let repo = OpRecordingRepository::new(db.clone());
+        let a = repo.insert(seed(0)).await.unwrap();
+        let b = repo.insert(seed(0)).await.unwrap();
+        for (rid, owner, name) in [
+            (a.recording_id, 7_i64, "A的命令"),
+            (a.recording_id, 9_i64, "B的命令（他属主也必须被级联）"),
+            (b.recording_id, 7_i64, "引用他录制的命令必须幸存"),
+        ] {
+            CommandEntity::insert(CommandActive {
+                tenant_id: Set(0),
+                owner_id: Set(owner),
+                name: Set(name.to_string()),
+                icon: Set(String::new()),
+                recording_id: Set(rid),
+                placement: Set("both".to_string()),
+                scope: Set("*".to_string()),
+                options_json: Set(None),
+                enabled: Set("1".to_string()),
+                sort: Set(0),
+                ..Default::default()
+            })
+            .exec(&db)
+            .await
+            .unwrap();
+        }
+
+        repo.purge_children(&[a.recording_id]).await.unwrap();
+
+        let left: Vec<_> = CommandEntity::find()
+            .filter(
+                crate::entity::sys_recording_command::Column::RecordingId
+                    .is_in([a.recording_id, b.recording_id]),
+            )
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            left.len(),
+            1,
+            "只允许引用 b 的命令幸存，实际: {:?}",
+            left.iter().map(|c| &c.name).collect::<Vec<_>>()
+        );
+        assert_eq!(left[0].recording_id, b.recording_id);
     }
 
     #[tokio::test]

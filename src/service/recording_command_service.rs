@@ -171,7 +171,11 @@ impl RecordingCommandService {
         if ids.is_empty() {
             return Ok(vos);
         }
-        let names = self.recording_repo.names_by_ids(&ids, tenant_id).await?;
+        // 与回放侧同口径：平台态 tid=0 不过滤（否则平台管理员看不到/回填不了他租录制名）
+        let names = self
+            .recording_repo
+            .names_by_ids(&ids, crate::common::tenant::tenant_scope(tenant_id))
+            .await?;
         for vo in &mut vos {
             vo.recording_name = names.get(&vo.recording_id).cloned();
         }
@@ -305,6 +309,11 @@ impl RecordingCommandService {
         if name.is_empty() || name.chars().count() > 60 {
             return Err(ServiceError::bad_request("命令名称长度必须在 1~60 之间"));
         }
+        // b320：icon 有 DDL 上限 VARCHAR(64)，SQLite 不强制但 PG/严格 MySQL 会 500；
+        // 在服务层拒绝，统一 400（与 name 同款边界校验）。
+        if dto.icon.as_ref().is_some_and(|s| s.chars().count() > 64) {
+            return Err(ServiceError::bad_request("图标名长度不能超过 64"));
+        }
         if !PLACEMENTS.contains(&dto.placement.as_str()) {
             return Err(ServiceError::bad_request(
                 "放置位置只能是 context / workbench / both",
@@ -314,13 +323,44 @@ impl RecordingCommandService {
             return Err(ServiceError::bad_request("作用域过长"));
         }
         if dto.recording_id <= 0 {
-            return Err(ServiceError::bad_request(" recordingId 非法"));
+            return Err(ServiceError::bad_request("recordingId 非法"));
         }
         if let Some(raw) = dto.options_json.as_deref()
             && !raw.is_empty()
         {
+            // b320 深审 #2：options_json 无长度上限 ⇒ 认证用户可写入任意大 JSON 行
+            // （列是 TEXT，无服务端防线）。限额：总长 4KB、变量 ≤20 条、键 ≤64、
+            // 值 ≤2048（容纳 token 类头部值）——超限一律 400。
+            if raw.chars().count() > 4096 {
+                return Err(ServiceError::bad_request(
+                    "回放选项 JSON 过长（上限 4096 字符）",
+                ));
+            }
             // 解析即校验：非法 JSON / 非法字段类型当场 400，不写入库
-            let _ = CommandReplayOptions::parse(Some(raw))?;
+            let opts = CommandReplayOptions::parse(Some(raw))?;
+            // b320：与直接回放口径一致——越界值拒绝（400），不静默 clamp 成 1 步。
+            // 静默改值会让用户以为配了 50 步、实际只跑 1 步（与 parseVars 的静默失败同族）。
+            if let Some(n) = opts.max_steps
+                && !(1..=200).contains(&n)
+            {
+                return Err(ServiceError::bad_request("最多步数必须在 1~200 之间"));
+            }
+            if let Some(t) = opts.timeout_secs
+                && !(1..=30).contains(&t)
+            {
+                return Err(ServiceError::bad_request("单步超时必须在 1~30 秒之间"));
+            }
+            if opts.vars.len() > 20 {
+                return Err(ServiceError::bad_request("变量数量不能超过 20 条"));
+            }
+            for (k, v) in &opts.vars {
+                if k.is_empty() || k.chars().count() > 64 {
+                    return Err(ServiceError::bad_request("变量名长度必须在 1~64 之间"));
+                }
+                if v.chars().count() > 2048 {
+                    return Err(ServiceError::bad_request("变量值长度不能超过 2048"));
+                }
+            }
         }
         Ok(())
     }
@@ -334,7 +374,10 @@ impl RecordingCommandService {
     ) -> Result<(), ServiceError> {
         let visible = self
             .recording_repo
-            .existing_ids(&[recording_id], Some(tenant_id))
+            .existing_ids(
+                &[recording_id],
+                crate::common::tenant::tenant_scope(tenant_id),
+            )
             .await?;
         if !visible.contains(&recording_id) {
             return Err(ServiceError::not_found("录制不存在或不属于当前租户"));

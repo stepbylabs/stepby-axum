@@ -328,8 +328,9 @@ pub async fn clear_steps(
 
 /// POST /tool/recording/{recordingId}/replay
 ///
-/// 重活入口：**取闸必须排在启动回放之前**（`try_enter` 在本函数第一句之后立刻调用），
-/// 否则闸满时后台回放已经开始，背压变成了"跑完再告诉你忙"。
+/// 重活入口：闸（RecordingReplay）由 `replay_service::start` 统一获取并**持至
+/// 后台执行结束**（b320：原实现取闸随 HTTP 响应释放，"整机最多 2 个在跑"的
+/// 契约从不成立；许可移入 spawn 闭包后闸满语义才真实）。dry_run 预检不占闸。
 #[utoipa::path(
     post,
     path = "/tool/recording/{recordingId}/replay",
@@ -366,11 +367,6 @@ pub async fn replay(
             preview: Some(preview),
         }));
     }
-
-    // 重活闸：回放会连续出网 N 次并可能写对端业务数据
-    let _permit = crate::common::resource_gate::try_enter(
-        crate::common::resource_gate::HeavyEntry::RecordingReplay,
-    )?;
 
     let token = crate::middleware::auth::extract_bearer_token(&headers)?;
     let vo = state

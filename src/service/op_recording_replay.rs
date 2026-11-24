@@ -349,9 +349,23 @@ impl OpRecordingReplayService {
         // 跨副本同一语义）。闸按 recording_id 分片；抢不到 ⇒ 429（另一个启动正在
         // 进行），运行行落库即释放——此后并发的启动由闸内的 running 判据接管。
         // 放在 dry_run 分支之后：预检只是字符串渲染，不占执行通道，不必拦。
-        // 全局重活闸（resource_gate，RecordingReplay 上限 2）管的是"整机最多几个在跑"，
-        // 这里管的是"同一条录制不被重复执行"：重复执行会让目标 API 收到两轮同样的
-        // 写操作，且两条运行记录交错推进，谁也说不清哪条结论算数。
+        //
+        // 全局重活闸（上限 2）：b320 深审发现取闸点原在两个 handler 里、随 HTTP
+        // 响应即释放——闸实际管的是"同时几个启动请求在处理"，而注释声称的
+        // "整机最多几个在跑"从不成立。回放的真实成本是**执行期**的连续出站写
+        // （每步 ≤30s、≤200 步、可写目标业务数据），必须把许可移进后台任务
+        // 持至执行结束，闸满语义才与注释一致：整机同时最多 2 个回放在跑，
+        // 第三个启动者拿到 429 + Retry-After（人类可重来 ⇒ 拒绝而非排队，A.2）。
+        // dry_run 在此之前已提前返回，预检不占闸。
+        // AppError→ServiceError 逐字段迁移（code/message/retry_after），429 契约不变。
+        let gate_permit = crate::common::resource_gate::try_enter(
+            crate::common::resource_gate::HeavyEntry::RecordingReplay,
+        )
+        .map_err(|e| ServiceError {
+            code: e.code,
+            message: e.message,
+            retry_after: e.retry_after,
+        })?;
         let key = crate::common::write_guard::recording_replay_key(recording_id);
         let total = steps.len() as i32;
         let (task, run) = crate::common::write_guard::with_write_guard(
@@ -384,6 +398,10 @@ impl OpRecordingReplayService {
             Duration::from_secs(REPLAY_BUDGET_SECS),
             Some(crate::observability::metrics::MetricsRegistry::global()),
             async move {
+                // 全局重活闸许可移入后台任务：持至执行结束（含逐步出站写），
+                // 释放时机 = 回放真正结束，而非 HTTP 响应返回。提前返回/panic
+                // 都随闭包 drop 释放，不会泄漏闸位。
+                let _replay_gate_permit = gate_permit;
                 let outcome = execute_steps(
                     repo.clone(),
                     state_bg.clone(),

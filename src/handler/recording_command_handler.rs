@@ -9,9 +9,10 @@
 //! - POST   /tool/recording-command/{id}/execute  执行命令（= 触发一次回放）
 //!
 //! 前四条是纯个人数据（仅本人可见/可管），走 is_login_only_path 白名单。
-//! **execute 是唯一带副作用的重活端点**：它虽也挂在白名单路径下，但 handler 内
-//! 强制重新校验 `tool:recording:replay` 权限（超管 `*:*:*` 放行，除此之外必须
-//! 显式持有该键）——配置命令不等于获得回放授权，权限始终按当前登录用户判定。
+//! **execute 是唯一带副作用的重活端点**：它已在 PERM_ROUTE_TABLE 登记
+//! `tool:recording:replay`，与直接回放共用同一套 middleware 判定（非 PAT 超管短路 +
+//! PAT scope 交集）。配置命令不授予任何权限——执行权始终按当前登录令牌判定，
+//! 避免 PAT 借"仅登录"白名单绕过自身 scope（b320）。
 
 use std::sync::Arc;
 
@@ -23,14 +24,6 @@ use crate::common::{AjaxResult, AppError};
 use crate::middleware::Operator;
 use crate::service::recording_command_service::{CommandVo, CommandWriteDto};
 use crate::state::AppState;
-
-/// 判定用户是否持有回放权限（纯函数，便于可证伪单测）。
-/// 口径与 middleware/permission.rs 一致：`*:*:*` 超管短路，否则命中精确键。
-pub(crate) fn may_replay(permissions: &[String]) -> bool {
-    permissions
-        .iter()
-        .any(|p| p == "*:*:*" || p == "tool:recording:replay")
-}
 
 /// GET /tool/recording-command/list
 #[utoipa::path(
@@ -145,27 +138,19 @@ pub async fn execute(
     let user_id = operator.user_id_i64()?;
     let tenant_id = operator.tenant_id();
 
+    // 回放权限由 middleware 统一判定（PERM_ROUTE_TABLE 的 tool:recording:replay）：
+    // execute 已移出仅登录白名单，与直接回放走同一套 PAT scope 交集 + 非 PAT 超管短路
+    // 口径（b320 PAT 绕过修复）。配置命令本身不授予任何权限。
+
     // 1) 命令归属 + 启用 + 选项解析（service 内再做一次 tenant+owner 双谓词）
     let (command, options) = state
         .recording_command_service
         .load_for_execute(command_id, tenant_id, user_id)
         .await?;
 
-    // 2) 回放权限：配置命令不授予回放权，按当前登录用户重新判定（fail-closed）
-    let permissions = state
-        .menu_service
-        .get_permissions_by_user_id(user_id)
-        .await?;
-    if !may_replay(&permissions) {
-        return Err(AppError::forbidden("缺少操作录制回放权限"));
-    }
-
-    // 3) 重活闸：与直接回放同一把闸，命令执行不另开后门
-    let _permit = crate::common::resource_gate::try_enter(
-        crate::common::resource_gate::HeavyEntry::RecordingReplay,
-    )?;
-
-    // 4) 委托回放（内部再校验录制可见性 + 逐步执行 + 任务进度推送）
+    // 2) 委托回放（内部再校验录制可见性 + 逐步执行 + 任务进度推送）。
+    //    重活闸由 replay_service::start 统一获取并持至执行结束（b320）：
+    //    命令执行与直接回放同一把闸、同一释放时机，不另开后门。
     let token = crate::middleware::auth::extract_bearer_token(&headers)?;
     let vo = state
         .op_recording_replay_service
@@ -187,26 +172,4 @@ pub async fn execute(
 /// 取本站 base url（与录制回放 handler 同源）
 fn self_base_url(state: &AppState) -> Result<String, AppError> {
     crate::handler::op_recording_handler::self_base_url(state)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn may_replay_accepts_exact_key() {
-        assert!(may_replay(&["tool:recording:replay".to_string()]));
-    }
-
-    #[test]
-    fn may_replay_accepts_superadmin_wildcard() {
-        assert!(may_replay(&["*:*:*".to_string()]));
-    }
-
-    #[test]
-    fn may_replay_rejects_other_perms() {
-        assert!(!may_replay(&["tool:recording:list".to_string()]));
-        assert!(!may_replay(&[]));
-        assert!(!may_replay(&["tool:recording:replay:extra".to_string()]));
-    }
 }

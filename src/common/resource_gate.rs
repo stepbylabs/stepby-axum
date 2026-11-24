@@ -729,12 +729,15 @@ mod tests {
             ),
             (
                 // b147：回放一次连续出网 N 次（N ≤ 200），且会把本租户的真实写请求
-                // 重放到目标服务上。取闸必须排在 `start(` 之前——回放一旦启动就再也
-                // 无法"因为闸满而拒绝"，那时背压已经变成"跑完再告诉你忙"。
+                // 重放到目标服务上。b320 深审：取闸点从两个 handler 移入
+                // `replay_service::start`（许可随 spawn 闭包持至执行结束）——原实现
+                // 随 HTTP 响应释放，"整机最多 2 个在跑"的契约从不成立；迁移后
+                // 闸满语义与 permits 注释一致，且两个用户入口（直接回放/命令
+                // execute）仍共用同一份 start ⇒ 单一接线点。
                 "tool:recording-replay",
                 "HeavyEntry::RecordingReplay",
-                "src/handler/op_recording_handler.rs",
-                ".start(",
+                "src/service/op_recording_replay.rs",
+                "with_write_guard(",
             ),
             (
                 // b240：`GET /monitor/operlog/verify-chain` 从链首**逐条重算
@@ -793,7 +796,9 @@ mod tests {
             21,
             "反查必须覆盖全部 21 个接线文件（少了就是有人把接线挪出了视野）。\
              这是**等式**而不是下限：b140 起接线文件数由 18 增至 20（新增看板取数与备份下载\
-             两条链），b147 增至 21（新增操作录制回放）；等式逼着每一个改接线的人重新数一遍——\
+             两条链），b147 增至 21（新增操作录制回放），b320 曾随命令 execute 增至 22、\
+             随后把取闸点移入 replay service（许可持至执行结束）又收敛回 21；\
+             等式逼着每一个改接线的人重新数一遍——\
              `>=` 会让\"删掉一行\"静默通过，而那正是本断言唯一防的事"
         );
     }

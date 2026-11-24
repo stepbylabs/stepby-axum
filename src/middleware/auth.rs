@@ -425,6 +425,14 @@ impl Operator {
         self.0.pat_scopes.is_some()
     }
 
+    /// PAT scope 列表（非 PAT 返回 None）。
+    /// b320：handler 层逐键/逐域权限判定必须经 `permission::effective_perm_allows`
+    /// 消费本访问器做 scope 交集——禁止只用用户权限串判定（超管属主的受限令牌
+    /// 会借"仅登录"路径绕过 scope 约束）。
+    pub fn pat_scopes(&self) -> Option<&[String]> {
+        self.0.pat_scopes.as_deref()
+    }
+
     /// v5-N2 Phase 1：获取租户 ID（当前恒 0 = 平台单租户；
     /// 多租户 Phase 2 立项后 Repository 过滤层据此注入 tid 条件）
     pub fn tenant_id(&self) -> i64 {

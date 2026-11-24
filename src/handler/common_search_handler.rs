@@ -7,9 +7,12 @@
 //! - 路由层：登记为"仅登录"（is_login_only_path 白名单），不绑定单一 RBAC 权限键——
 //!   因为本接口横跨 10 个域，任何单一权限键都会造成"缺某个列表权限的用户整个接口 403"
 //!   或"越权键聚合"的语义混乱；
-//! - 数据层：**在 handler 内逐域检查当前用户权限**（复用 permission_middleware 同源的
-//!   `menu_service.get_permissions_by_user_id`，超管 `*:*:*` 全域放行），仅检索用户
-//!   持有对应 `*:list` 权限的域；无任何域权限时返回空结果而非 403（搜索框不应报错）；
+//! - 数据层：**在 handler 内逐域检查当前用户权限**（经
+//!   `permission::effective_perm_allows` 单一事实源：复用 middleware 同源的
+//!   `menu_service.get_permissions_by_user_id`，超管 `*:*:*` 全域放行；
+//!   **PAT 额外要求 scope 覆盖对应域键**——b320 读侧收口，超管属主的受限令牌
+//!   不得借本接口检索 scope 之外的数据），仅检索用户持有对应 `*:list` 权限的域；
+//!   无任何域权限时返回空结果而非 403（搜索框不应报错）；
 //! - 租户隔离：按操作者 tid 注入各实体 tenant_id 过滤（沿用 dashboard_stats 范式），
 //!   域内数据遵循既有租户过滤范式，不放大可见范围。
 
@@ -75,9 +78,15 @@ pub async fn global_search(
         .menu_service
         .get_permissions_by_user_id(user_id)
         .await?;
-    let is_superadmin = permissions.iter().any(|p| p == "*:*:*");
-    // 逐域权限判定：超管全域；普通用户仅检索持有对应 *:list 权限的域
-    let has_perm = |perm: &str| is_superadmin || permissions.iter().any(|p| p == perm);
+    // 逐域权限判定（b320 单一事实源）：超管全域；普通用户仅检索持有对应 *:list
+    // 权限的域；PAT 额外要求令牌 scope 覆盖域键（不享超管短路）
+    let has_perm = |perm: &str| {
+        crate::middleware::permission::effective_perm_allows(
+            operator.pat_scopes(),
+            &permissions,
+            perm,
+        )
+    };
     let domain_perms: &[(SearchDomain, &str)] = &[
         (SearchDomain::User, "system:user:list"),
         (SearchDomain::Dept, "system:dept:list"),

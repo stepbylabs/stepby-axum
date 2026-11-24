@@ -682,6 +682,28 @@ fn login_request(peer_ip: IpAddr, body: &str) -> Request<Body> {
     req
 }
 
+/// 造一个带 PAT scopes 的令牌（b320 共享测试辅助：PAT 越权修复的可证伪夹具）。
+/// 属主为超管 uid=1（用户权限含 `*:*:*`），但令牌 scope 仅含给定列表——
+/// 按 middleware/handler 口径 PAT 不享超管短路，scope 之外一律拒绝。
+pub(crate) fn pat_token_for(ctx: &TestContext, uid: &str, scopes: &[&str]) -> String {
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+    let (_, claims) =
+        crate::jwt::JwtUtils::generate_token(uid, "pat-user", &ctx.state.config.jwt, 0, 0)
+            .expect("签发基础令牌失败");
+    let pat_claims = crate::jwt::Claims {
+        pat_scopes: Some(scopes.iter().map(|s| s.to_string()).collect()),
+        ..claims
+    };
+    let mut header = Header::new(Algorithm::HS256);
+    header.typ = Some("JWT".to_string());
+    encode(
+        &header,
+        &pat_claims,
+        &EncodingKey::from_secret(ctx.state.config.jwt.secret.as_bytes()),
+    )
+    .expect("签发 PAT 令牌失败")
+}
+
 /// 以指定账号登录并返回 token。登录失败会 panic（带响应体便于定位）。
 pub async fn login(app: &Router, peer_ip: IpAddr, username: &str, password: &str) -> String {
     let login_body = serde_json::json!({

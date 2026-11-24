@@ -190,17 +190,9 @@ pub async fn permission_middleware(
         return Ok(next.run(req).await);
     }
 
-    // 6. 权限匹配
-    //    - 用户维度：超管（*:*:*）或权限列表显式包含 required_perm；
-    //    - 令牌维度（仅 PAT）：required_perm 需被令牌 scope 按段通配覆盖。
-    //    两者取交集，即为 PAT 请求的有效权限（scope ∩ 用户当前权限）。
-    let user_has = is_superadmin || permissions.iter().any(|p| p == required_perm);
-    let scope_ok = match &claims.pat_scopes {
-        Some(scopes) => crate::service::sys_pat_service::scope_allows(scopes, required_perm),
-        None => true,
-    };
-
-    if user_has && scope_ok {
+    // 6. 权限匹配（b320：谓词收敛到 effective_perm_allows 单一事实源——
+    //    用户维度超管或显式命中；PAT 额外要求 scope 按段通配覆盖，取交集）
+    if effective_perm_allows(claims.pat_scopes.as_deref(), &permissions, required_perm) {
         Ok(next.run(req).await)
     } else {
         tracing::warn!(
@@ -971,6 +963,13 @@ const PERM_ROUTE_TABLE: &[(&str, &str, &str)] = &[
         "/tool/recording/{recordingId}/replay",
         "tool:recording:replay",
     ),
+    // 命令 execute = 触发一次回放，与直接回放同键；走 middleware 而非 handler 手动判定，
+    // 保证 PAT scope 交集 / 非 PAT 超管短路口径与直接回放逐字一致（b320 PAT 绕过修复）。
+    (
+        "POST",
+        "/tool/recording-command/{commandId}/execute",
+        "tool:recording:replay",
+    ),
     (
         "POST",
         "/tool/recording/{recordingId}/export",
@@ -992,6 +991,30 @@ fn get_required_perm(method: &str, path: &str) -> Option<&'static str> {
     PERM_ROUTE_TABLE
         .iter()
         .find_map(|(m, p, perm)| (*m == method && *p == path).then_some(*perm))
+}
+
+/// handler 层逐键权限判定的**单一事实源**（b320）。
+///
+/// middleware §5-6 与"仅登录白名单 + handler 内手动判权限"的读侧入口（global-search
+/// 逐域、flow task_detail 管理视图）共用同一谓词：
+/// - 非 PAT：超管 `*:*:*` 短路，否则精确命中；
+/// - PAT：**不享超管短路**——用户权限命中 **且** 令牌 scope 按段通配覆盖（两者取交集），
+///   否则超管属主的受限令牌可借 handler 手动判定绕过自身 scope（与 execute 入
+///   PERM_ROUTE_TABLE 同一修复判据，读侧副本在此一并收口）。
+///
+/// middleware 侧 `permission_middleware` 的最终闸直接调用本函数，保证两侧口径
+/// 不可能漂移（改判据只改这一处）。
+pub(crate) fn effective_perm_allows(
+    pat_scopes: Option<&[String]>,
+    permissions: &[String],
+    perm: &str,
+) -> bool {
+    let user_has = permissions.iter().any(|p| p == "*:*:*" || p == perm);
+    let scope_ok = match pat_scopes {
+        Some(scopes) => crate::service::sys_pat_service::scope_allows(scopes, perm),
+        None => true,
+    };
+    user_has && scope_ok
 }
 
 /// 返回路由权限映射表中出现的全部权限标识（去重、排序），供契约测试与 sys_menu.perms 比对。
@@ -1042,13 +1065,14 @@ pub(crate) fn is_login_only_path(method: &str, path: &str) -> bool {
         // ===== 个人消息偏好 / 免打扰（仅本人操作，仅需登录）=====
             | ("GET", "/system/profile/pref")
             | ("PUT", "/system/profile/pref")
-        // ===== 录制快捷命令（个人数据 CRUD 仅登录；execute 在 handler 内另校验
-        //        tool:recording:replay 权限，与 global-search 的逐域判定同范式）=====
+        // ===== 录制快捷命令（仅个人 CRUD 仅登录；execute 走 PERM_ROUTE_TABLE
+        //       的 tool:recording:replay——它触发真实回放写操作，必须与直接回放
+        //       同一套 middleware 判定：非 PAT 超管短路 + PAT scope 交集，避免
+        //       PAT 借"仅登录"白名单绕过 scope 约束）=====
             | ("GET", "/tool/recording-command/list")
             | ("POST", "/tool/recording-command")
             | ("PUT", "/tool/recording-command/{commandId}")
             | ("DELETE", "/tool/recording-command/{commandId}")
-            | ("POST", "/tool/recording-command/{commandId}/execute")
         // ===== 个人访问令牌自助管理（仅本人操作，仅需登录；PAT 本身被禁，见 is_pat_management_path）=====
             | ("GET", "/system/user/profile/tokens")
             | ("GET", "/system/user/profile/tokens/scopes")
@@ -1141,7 +1165,9 @@ fn is_tenant_management_path(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{get_required_perm, is_login_only_path, is_tenant_management_path};
+    use super::{
+        effective_perm_allows, get_required_perm, is_login_only_path, is_tenant_management_path,
+    };
 
     // ===== 租户管理开关路径判定（[tenant].management）=====
     #[test]
@@ -1177,6 +1203,69 @@ mod tests {
             get_required_perm("GET", "/system/user/list"),
             Some("system:user:list")
         );
+    }
+
+    // ===== effective_perm_allows（b320 单一事实源：middleware 与 handler 读侧共用的谓词）=====
+    #[test]
+    fn effective_perm_allows_non_pat_superadmin_short_circuits() {
+        let perms = vec!["*:*:*".to_string()];
+        assert!(effective_perm_allows(None, &perms, "anything:at:any"));
+        assert!(effective_perm_allows(None, &perms, "system:flow:list"));
+    }
+
+    #[test]
+    fn effective_perm_allows_non_pat_exact_key() {
+        let perms = vec!["system:flow:list".to_string()];
+        assert!(effective_perm_allows(None, &perms, "system:flow:list"));
+        assert!(!effective_perm_allows(None, &perms, "system:user:list"));
+    }
+
+    #[test]
+    fn effective_perm_allows_pat_needs_user_perm_and_scope() {
+        // 超管属主的 PAT：用户侧有 *:*:*，但 scope 不含目标键 ⇒ 必须拒绝
+        //（这正是 b320 修复的绕过形状：PAT 不享超管短路）
+        let perms = vec!["*:*:*".to_string()];
+        let scopes = vec!["system:user:list".to_string()];
+        assert!(!effective_perm_allows(
+            Some(&scopes),
+            &perms,
+            "system:flow:list"
+        ));
+        // scope 覆盖（精确或通配）⇒ 放行
+        assert!(effective_perm_allows(
+            Some(&scopes),
+            &perms,
+            "system:user:list"
+        ));
+        let wildcard = vec!["system:*:*".to_string()];
+        assert!(effective_perm_allows(
+            Some(&wildcard),
+            &perms,
+            "system:flow:list"
+        ));
+    }
+
+    #[test]
+    fn effective_perm_allows_pat_scope_cannot_replace_missing_user_perm() {
+        // scope 覆盖但用户权限没有该键（scope ∩ 用户权限取交集，scope 不能单独授权）
+        let perms = vec!["system:user:list".to_string()];
+        let scopes = vec!["*:*:*".to_string()];
+        assert!(!effective_perm_allows(
+            Some(&scopes),
+            &perms,
+            "system:flow:list"
+        ));
+    }
+
+    #[test]
+    fn effective_perm_allows_empty_scope_denies_everything_for_pat() {
+        let perms = vec!["*:*:*".to_string()];
+        let scopes: Vec<String> = Vec::new();
+        assert!(!effective_perm_allows(
+            Some(&scopes),
+            &perms,
+            "system:user:list"
+        ));
     }
 
     #[test]
@@ -1693,9 +1782,9 @@ mod tests {
     }
 
     #[test]
-    fn test_recording_command_routes_login_only() {
-        // 录制快捷命令：CRUD 为个人数据仅登录；execute 的回放权限由 handler 内
-        // may_replay 判定（fail-closed），不在此表授予——参数名与 router 逐字一致。
+    fn test_recording_command_routes_auth() {
+        // 录制快捷命令：CRUD 为个人数据仅登录；execute 触发真实回放，必须与直接
+        // replay 走同一 RBAC 键（b320 PAT 绕过修复）——参数名与 router 逐字一致。
         assert!(is_login_only_path("GET", "/tool/recording-command/list"));
         assert!(is_login_only_path("POST", "/tool/recording-command"));
         assert!(is_login_only_path(
@@ -1706,12 +1795,20 @@ mod tests {
             "DELETE",
             "/tool/recording-command/{commandId}"
         ));
-        assert!(is_login_only_path(
+        // execute 不得在仅登录白名单（否则 PAT 借超管属主绕过 scope）
+        assert!(!is_login_only_path(
             "POST",
             "/tool/recording-command/{commandId}/execute"
         ));
-        // 命令路由不得误入 RBAC 映射表（execute 权限在 handler 内单独判定）
-        assert!(get_required_perm("POST", "/tool/recording-command/{commandId}/execute").is_none());
+        // execute 与直接 replay 同键：口径单一事实源
+        assert_eq!(
+            get_required_perm("POST", "/tool/recording-command/{commandId}/execute"),
+            get_required_perm("POST", "/tool/recording/{recordingId}/replay"),
+        );
+        assert_eq!(
+            get_required_perm("POST", "/tool/recording-command/{commandId}/execute"),
+            Some("tool:recording:replay"),
+        );
     }
 
     #[test]
@@ -1997,6 +2094,7 @@ mod tests {
             ("DELETE", "/tool/recording/{recordingId}/steps"),
             ("DELETE", "/tool/recording/{recordingId}/steps/{stepId}"),
             ("POST", "/tool/recording/{recordingId}/replay"),
+            ("POST", "/tool/recording-command/{commandId}/execute"),
             ("POST", "/tool/recording/{recordingId}/export"),
             ("GET", "/tool/recording/{recordingId}/runs"),
             ("GET", "/tool/recording/{recordingId}/runs/{runId}"),

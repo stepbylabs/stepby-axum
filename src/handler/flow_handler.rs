@@ -63,14 +63,20 @@ fn ws_notify_finished(state: &AppState, applicant_id: i64, status: &str) {
 }
 
 /// 当前用户是否持有审批管理视图权限（system:flow:list 或超管）
-async fn is_flow_manager(state: &AppState, user_id: i64) -> Result<bool, AppError> {
+///
+/// b320：经 `effective_perm_allows` 单一事实源判定——PAT 不享超管短路，需令牌
+/// scope 覆盖 `system:flow:list`；否则超管属主的受限令牌可借管理视图读到
+/// scope 之外的任务详情。
+async fn is_flow_manager(state: &AppState, operator: &Operator) -> Result<bool, AppError> {
     let perms = state
         .menu_service
-        .get_permissions_by_user_id(user_id)
+        .get_permissions_by_user_id(operator.user_id_i64()?)
         .await?;
-    Ok(perms
-        .iter()
-        .any(|p| p == "*:*:*" || p == "system:flow:list"))
+    Ok(crate::middleware::permission::effective_perm_allows(
+        operator.pat_scopes(),
+        &perms,
+        "system:flow:list",
+    ))
 }
 
 /// GET /system/flow/todo — 我的待办
@@ -222,7 +228,7 @@ pub async fn task_detail(
     Path(task_id): Path<i64>,
 ) -> Result<AjaxResult<serde_json::Value>, AppError> {
     let user_id = operator.user_id_i64()?;
-    let is_manager = is_flow_manager(&state, user_id).await?;
+    let is_manager = is_flow_manager(&state, &operator).await?;
     let detail = state
         .flow_service
         .task_detail(user_id, operator.tenant_id(), is_manager, task_id)
