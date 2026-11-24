@@ -252,3 +252,87 @@ async fn test_dept_chain() {
     let data = v["data"].as_array().expect("data 应为数组");
     assert!(data.is_empty(), "删除后不应再查到该部门，实际: {v}");
 }
+
+/// b310：菜单编辑的防环校验必须与落库互斥（并发 A→B / B→A 不得成环）
+///
+/// 立此案：`edit_menu` 先 `is_descendant` 判"新父不是自己的后代"，再 UPDATE，两步之间
+/// 没有任何互斥。两个管理员并发把 A 挂到 B、B 挂到 A 时各自都读到旧树、都判无环，
+/// 提交后成环——菜单从根不可达（界面凭空少两个菜单），授权与面包屑跟着断。
+/// 读侧虽有深度上限不至于卡死，但用户无法自查"菜单去哪了"。
+///
+/// 判据（SQLite 上无法用行为复现并发，故用"锁被占 ⇒ 429"证明闸真的覆盖了写路径）：
+/// ① 闸被他人持有时 edit_menu 必须 429 而不是照常落库；② 释放后同一编辑成功。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_edit_menu_is_serialized_by_tree_guard() {
+    let ctx = TestContext::new().await;
+
+    // 造一个待编辑菜单（父 = 系统管理 1）
+    let v = ctx
+        .post_json(
+            "/system/menu",
+            serde_json::json!({
+                "parentId": 1,
+                "menuName": "b310-并发闸",
+                "orderNum": 99,
+                "path": "b310-guard",
+                "menuType": "C",
+                "perms": "b310:guard:list"
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    // 新增接口只回 AjaxResult 成功消息（不回实体）⇒ 按 perms 反查 id（与既有用例同法）
+    let v = ctx.get_json("/system/menu/list?menuName=b310-并发闸").await;
+    let data = v["data"].as_array().expect("data 应为数组");
+    assert_eq!(data.len(), 1, "应查到 1 条新菜单，实际: {v}");
+    let menu_id = data[0]["menuId"].as_i64().expect("menuId 应为数字");
+
+    let key = crate::common::write_guard::menu_tree_key();
+    let held = ctx
+        .state
+        .store
+        .set_nx_ex(&key, "other-admin", 60)
+        .await
+        .expect("占锁失败");
+    assert!(held, "首次占锁应成功");
+
+    let (status, body) = ctx
+        .send_raw(ctx.request(
+            Method::PUT,
+            &format!("/system/menu"),
+            Some(serde_json::json!({ "menuId": menu_id, "menuName": "b310-被闸挡住" })),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "闸被占时必须 429（提示重试），实际: {status} {body}"
+    );
+    // 名字未被改（说明连写都没开始）
+    let v = ctx.get_json(&format!("/system/menu/{menu_id}")).await;
+    assert_eq!(
+        v["data"]["menuName"].as_str(),
+        Some("b310-并发闸"),
+        "被闸挡住时不得落库，实际: {v}"
+    );
+
+    // 释放后同一编辑成功
+    ctx.state.store.del(&[key]).await.expect("释放锁失败");
+    let v = ctx
+        .put_json(
+            "/system/menu",
+            serde_json::json!({ "menuId": menu_id, "menuName": "b310-放行后" }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    let v = ctx.get_json(&format!("/system/menu/{menu_id}")).await;
+    assert_eq!(
+        v["data"]["menuName"].as_str(),
+        Some("b310-放行后"),
+        "释放后编辑应生效，实际: {v}"
+    );
+
+    // 清理：删掉本用例造的菜单
+    let v = ctx.delete_json(&format!("/system/menu/{menu_id}")).await;
+    ctx.assert_ok(&v);
+}

@@ -44,6 +44,16 @@ pub fn dept_tree_key(tenant_id: i64) -> String {
     format!("{LOCK_PREFIX}dept:tree:{tenant_id}")
 }
 
+/// 菜单树写闸（b310）：菜单树是**全局**一棵（无租户维度），键不需要分片。
+///
+/// 互斥的是「防环校验 → 落库」这个复合决定：`edit_menu` 先查"新父节点不是自己的后代"，
+/// 再 UPDATE。两个管理员并发把 A 挂到 B、B 挂到 A 时各自都判无环，提交后成环——
+/// 树从根不可达（两个菜单在界面消失），授权/面包屑/可见性全都少一环。
+/// 读侧虽有 `MAX_MENU_TREE_DEPTH` 兜底不至于卡死，但"菜单凭空消失"用户无法自查。
+pub fn menu_tree_key() -> String {
+    format!("{LOCK_PREFIX}menu:tree")
+}
+
 /// 录制回放启动闸：按**录制**分片（`recording_id` 是全局主键，平台代管与租户自管
 /// 天然落同一条键）。互斥的是「查 running → 建任务 → 落运行行」这个决定，不是执行段——
 /// 运行行落库即释放，后续请求由 `find_running_run_of` 的 409 接管（b174 / N-172-A）。
@@ -85,6 +95,17 @@ pub fn report_sub_push_key(sub_id: i64) -> String {
 /// 目标端点收到两份相同签名的重放。锁覆盖"读 → 原样重发 → 写新日志行"整窗。
 pub fn webhook_retry_key(log_id: i64) -> String {
     format!("{LOCK_PREFIX}webhook:retry:{log_id}")
+}
+
+/// 流程审批写闸的键：按**单据**分片（租户 + 业务键 + 轮次）。
+///
+/// 为什么按单据而不是按任务行：会签/或签/加权的聚合判定是「读同节点全部行 →
+/// 判节点是否完成 → 写单据投影」。两个审批人**各自的 task 行不同**，按行分片等于
+/// 没有互斥：两人同时通过时，各自都读不到对方刚写的那行 approved ⇒ 都判"节点未完成"
+/// ⇒ 节点永不收敛、单据停在 pending 且无待办（W-9 巡检只告警不回写，不可自愈）。
+/// 同一单据的所有审批动作（approve/reject/减签）必须互相串行，不同单据互不影响。
+pub fn flow_act_key(tenant_id: i64, biz_type: &str, biz_id: i64, round_no: i64) -> String {
+    format!("{LOCK_PREFIX}flow:act:{tenant_id}:{biz_type}:{biz_id}:{round_no}")
 }
 
 /// 抢闸 → 执行 → 释放。`on_busy` 在闸已被占用时构造错误（调用方决定 409/429 与文案）。
@@ -324,6 +345,30 @@ mod tests {
         assert!(
             !err.message.is_empty(),
             "必须带可读文案（error.common.concurrent_guard_unavailable）"
+        );
+    }
+
+    /// b309：审批闸的键必须按**单据**分片——同一单据的所有动作同键（互斥），
+    /// 不同租户/业务键/轮次必须不同键（否则会把无关单据串行掉，审批互相阻塞）。
+    #[test]
+    fn flow_act_key_is_scoped_by_document_not_by_task() {
+        let base = flow_act_key(7, "leave", 100, 1);
+        assert_eq!(
+            base,
+            flow_act_key(7, "leave", 100, 1),
+            "同一单据的任意两次审批必须落到同一个键"
+        );
+        for other in [
+            flow_act_key(8, "leave", 100, 1),
+            flow_act_key(7, "expense", 100, 1),
+            flow_act_key(7, "leave", 101, 1),
+            flow_act_key(7, "leave", 100, 2),
+        ] {
+            assert_ne!(base, other, "不同单据/租户/轮次不得共用一把闸");
+        }
+        assert!(
+            base.contains("leave") && base.contains("100"),
+            "键必须可读（排障时要能看出是哪张单据）：{base}"
         );
     }
 }

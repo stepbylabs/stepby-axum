@@ -21,7 +21,7 @@ use utoipa::{IntoParams, ToSchema};
 use crate::common::constants::menu_type as menu_kind;
 use crate::common::error::ServiceError;
 use crate::common::store_outcome::{self, CacheRead, Site};
-use crate::common::{TreeSelectVo, like_escape};
+use crate::common::{TreeSelectVo, like_contains};
 use crate::entity::sys_menu::{
     ActiveModel as SysMenuActiveModel, Column as MenuColumn, Entity as SysMenu,
     Model as SysMenuModel,
@@ -176,6 +176,10 @@ pub struct SysMenuService {
     inflight: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
+/// 菜单树写闸 TTL（秒）：edit_menu 只做一次树查询 + 一次 UPDATE，秒级足够；
+/// 进程崩溃时最多占用这么久（期间其它管理员的菜单编辑会得到 429 并提示重试）。
+const MENU_TREE_LOCK_TTL_SECS: u64 = 10;
+
 impl SysMenuService {
     pub fn new(db: DatabaseConnection, store: Arc<dyn SharedStore>) -> Self {
         Self {
@@ -219,7 +223,7 @@ impl SysMenuService {
     ) -> Result<Vec<SysMenuModel>, ServiceError> {
         let mut select = SysMenu::find().filter(MenuColumn::DelFlag.eq("0"));
         if let Some(ref name) = query.menu_name {
-            select = select.filter(MenuColumn::MenuName.like(format!("%{}%", like_escape(name))));
+            select = select.filter(MenuColumn::MenuName.like(like_contains(name)));
         }
         if let Some(ref status) = query.status {
             select = select.filter(MenuColumn::Status.eq(status));
@@ -466,8 +470,28 @@ impl SysMenuService {
         dto: MenuEditDto,
         operator: &str,
     ) -> Result<SysMenuModel, ServiceError> {
+        // 载荷校验留在公开入口（契约锁只认「本函数或转发目标」校验），且是纯函数：
+        // 放在抢锁之前，无效载荷不占用任何人的互斥窗口。
         crate::common::i18n::validate(&dto)?;
+        // b310 并发闸：防环校验在锁外做就会被并发双双击穿（A→B 与 B→A 同时提交成环）。
+        // 与部门树（`dept_tree_key`）同一纪律，只是菜单树全局一棵、键不分片。
+        let key = crate::common::write_guard::menu_tree_key();
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            MENU_TREE_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            self.edit_menu_locked(dto, operator),
+        )
+        .await
+    }
 
+    /// [`Self::edit_menu`] 的闸内实现。**只能**经 `edit_menu` 调用——直接调用会绕过防环互斥。
+    async fn edit_menu_locked(
+        &self,
+        dto: MenuEditDto,
+        operator: &str,
+    ) -> Result<SysMenuModel, ServiceError> {
         // 查询菜单是否存在
         let existing = self
             .menu_repo
