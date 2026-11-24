@@ -19,9 +19,19 @@
 //!   即 host 隔离能力退化为「无约束」；此场景下数据隔离仍由 JWT `tid` 经
 //!   `common::tenant::tenant_scope` 保证，不产生跨租户数据泄漏。
 //! - 解析过程 Redis/DB 异常：记录 warn 并降级为 `HostTenant(None)`（不阻断请求）。
+//!
+//! b321 深审 #3（降级可观测）：降级本身保持 fail-safe（不 503——域名一致性闸是
+//! 深度防御，可用性代价应显式决策而非顺手收紧），但"闸门当前处于关闭状态"必须
+//! 能被运维看见：每次降级计数进 `/metrics`
+//! （`stepby_outbound_requests_total{component="tenant_host",outcome="degraded"}`），
+//! WARN 限频到 60s/条（同一根因的请求风暴不刷屏，计数仍逐请求累进）。
+//! 未收紧为 503 的理由：`auth` 侧闸门（blacklist/pwd_ver）fail-closed 的对象是
+//! "凭据有效性"这一硬安全边界，而本闸是"域名归属"这一部署约束——共享态抖动把
+//! **全部租户流量**打成 503 的可用性代价大于闸门短窗失效的安全代价。
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
 use axum::http::request::Parts;
@@ -30,6 +40,29 @@ use axum::response::Response;
 
 use crate::state::AppState;
 use crate::utils::ip::is_trusted_proxy;
+
+/// 降级 WARN 限频窗口（秒）：同一根因的请求风暴只告一次，计数仍逐请求累进
+const DEGRADED_WARN_INTERVAL_SECS: i64 = 60;
+
+static LAST_DEGRADED_WARN: AtomicI64 = AtomicI64::new(0);
+
+/// 降级统一出口：计数逐请求累进（`/metrics` 可见），WARN 限频（不刷操作审计）
+fn note_degraded(site: &str, detail: &str) {
+    crate::observability::metrics::MetricsRegistry::global().record_outbound(
+        "tenant_host",
+        "degraded",
+        0.0,
+    );
+    let now = chrono::Utc::now().timestamp();
+    let last = LAST_DEGRADED_WARN.load(Ordering::Relaxed);
+    if now - last >= DEGRADED_WARN_INTERVAL_SECS
+        && LAST_DEGRADED_WARN
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::warn!(site, "{detail}");
+    }
+}
 
 /// host 归属租户上下文（request extensions 注入）
 ///
@@ -110,7 +143,10 @@ async fn resolve_host_tenant(
         match state.tenant_service.resolve_tenant_id_by_code(code).await {
             Ok(tid) => return tid,
             Err(e) => {
-                tracing::warn!(code, error = %e, "X-Tenant-Code 解析失败（降级无 host 上下文）");
+                note_degraded(
+                    "tenant_code",
+                    &format!("X-Tenant-Code 解析失败（降级无 host 上下文）: {e}"),
+                );
             }
         }
     }
@@ -128,7 +164,10 @@ async fn resolve_host_tenant(
     {
         Ok(tid) => tid,
         Err(e) => {
-            tracing::warn!(domain, error = %e, "Host 域名解析失败（降级无 host 上下文）");
+            note_degraded(
+                "tenant_domain",
+                &format!("Host 域名解析失败（降级无 host 上下文）: {e}"),
+            );
             None
         }
     }

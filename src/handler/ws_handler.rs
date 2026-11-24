@@ -37,11 +37,40 @@ use crate::state::AppState;
 /// - 配合 ws_conn:* 启动时重置（reset_ws_conn_counts），杜绝陈旧计数长期残留。
 const MAX_WS_CONN_PER_USER: u32 = 20;
 
+/// 连接计数的 TTL（秒）= 24h：进程崩溃后 key 无 TTL 永久驻留的防护。
+/// b321：由心跳续期跟随连接存活窗口（见 `expire` trait 契约）——否则常驻大屏类
+/// 长连接存活超过 24h 后计数 key 过期归零，每用户连接上限可被累积突破。
+const WS_CONN_TTL_SECS: u64 = 86400;
+
 /// 心跳间隔（秒）
 const HEARTBEAT_INTERVAL_SECS: u64 = 30;
 
 /// 心跳超时（秒）：连续 3 次心跳无 pong 响应则断开
 const HEARTBEAT_TIMEOUT_SECS: u64 = 90;
+
+/// 下行写超时（秒）（b321 深审 #1）。
+///
+/// 半开 TCP（WiFi→蜂窝切换、拔线不发 RST）会让发送缓冲填满后 `sender.send` **永久
+/// pending**——若无此超时，心跳超时臂自己的 Close 写也会卡在同一死 socket 上，
+/// "90 秒无响应断开"退化为 OS 级 TCP 重传超时（Linux tcp_retries2 ≈ 15~30 分钟），
+/// 期间连接计数/注册表条目全部滞留、该用户重连被逐次 429。所有下行写统一走
+/// [`send_with_deadline`]：写不出去 = 连接已死，立即终结走 RAII 清理（客户端重连即自愈）。
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 带写超时的下行发送（b321）。
+///
+/// `Ok(())` = 帧已写入（TCP 缓冲）；`Err(())` = **超时或对端已关闭**——调用方对两种
+/// 失败取同一裁决（终结连接），不做区分：半开 socket 上区分二者既不可能也无收益，
+/// 客户端重连是唯一恢复路径。
+async fn send_with_deadline(
+    sender: &mut futures::stream::SplitSink<axum::extract::ws::WebSocket, Message>,
+    msg: Message,
+) -> Result<(), ()> {
+    match tokio::time::timeout(WS_WRITE_TIMEOUT, sender.send(msg)).await {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct WsAuthQuery {
@@ -156,8 +185,6 @@ async fn ws_auth_gate_denies(
 /// 支持多实例部署；若返回值 > MAX_WS_CONN_PER_USER，调用方需 DECR 回滚并拒绝连接
 async fn incr_ws_conn_count(state: &AppState, user_id: i64) -> Result<u32, axum::http::StatusCode> {
     let key = format!("ws_conn:{}", user_id);
-    // TTL 24h：进程崩溃后 key 无 TTL 永久驻留的防护（与原 Lua INCR+首次 EXPIRE 等价）
-    const WS_CONN_TTL_SECS: u64 = 86400;
     let count = state
         .store
         .incr_with_ttl(&key, WS_CONN_TTL_SECS)
@@ -401,7 +428,7 @@ async fn handle_ws(
         }),
     );
     if let Some(text) = welcome.frame_text("ws_welcome_frame") {
-        let _ = sender.send(Message::Text(text.into())).await;
+        let _ = send_with_deadline(&mut sender, Message::Text(text.into())).await;
     }
 
     // C7-1：心跳定时器 + 超时检测
@@ -450,7 +477,9 @@ async fn handle_ws(
                 if let Some(msg) = step.frame {
                     // 帧文本序列化不了 ⇒ 不发这一帧（见 `frame_text` 的分界）
                     if let Some(text) = msg.frame_text("ws_broadcast_frame")
-                        && sender.send(Message::Text(text.into())).await.is_err()
+                        && send_with_deadline(&mut sender, Message::Text(text.into()))
+                            .await
+                            .is_err()
                     {
                         break;
                     }
@@ -467,10 +496,10 @@ async fn handle_ws(
                     }),
                 );
                 if let Some(text) = expired.frame_text("ws_session_expired_frame") {
-                    let _ = sender.send(Message::Text(text.into())).await;
+                    let _ = send_with_deadline(&mut sender, Message::Text(text.into())).await;
                 }
                 // 关闭帧本身不依赖上面的原因帧：原因送不出去也要终止会话
-                let _ = sender.send(Message::Close(None)).await;
+                let _ = send_with_deadline(&mut sender, Message::Close(None)).await;
                 break;
             }
             // 接收用户定向消息并转发给客户端（P0-2：forceLogout / taskProgress 等）
@@ -492,7 +521,9 @@ async fn handle_ws(
                     break;
                 };
                 if let Some(text) = msg.frame_text("ws_user_frame")
-                    && sender.send(Message::Text(text.into())).await.is_err()
+                    && send_with_deadline(&mut sender, Message::Text(text.into()))
+                        .await
+                        .is_err()
                 {
                     break;
                 }
@@ -514,7 +545,8 @@ async fn handle_ws(
                         if text.as_str() == "ping" {
                             let pong = WsMessage::new("pong", serde_json::json!({"time": chrono::Utc::now().timestamp_millis()}));
                             if let Some(text) = pong.frame_text("ws_pong_frame") {
-                                let _ = sender.send(Message::Text(text.into())).await;
+                                let _ =
+                                    send_with_deadline(&mut sender, Message::Text(text.into())).await;
                             }
                         }
                     }
@@ -530,16 +562,25 @@ async fn handle_ws(
                 let elapsed = last_msg_time.elapsed();
                 if elapsed >= heartbeat_timeout {
                     warn!(user_id = user_id, elapsed_secs = elapsed.as_secs(), "WebSocket 心跳超时，主动断开");
-                    // C7-4：发送 Close 帧后断开
-                    let _ = sender.send(Message::Close(None)).await;
+                    // C7-4：发送 Close 帧后断开。b321：Close 写也走写超时——半开 socket 上
+                    // 这一句曾是整个超时臂自己的死点（写阻塞 ⇒ break 永远到不了 ⇒ 90s 判活失效）。
+                    let _ = send_with_deadline(&mut sender, Message::Close(None)).await;
                     break;
                 }
             }
             // 心跳：每 30 秒发送一次 ping
             _ = heartbeat.tick() => {
+                // b321：心跳顺带续期连接计数的 TTL（best-effort）——计数 key 的生命周期
+                // 必须跟随连接存活窗口，否则长连接 24h 后 key 过期、计数归零、上限失效。
+                let _ = state
+                    .store
+                    .expire(&format!("ws_conn:{user_id}"), WS_CONN_TTL_SECS)
+                    .await;
                 let ping = WsMessage::new("ping", serde_json::json!({"time": chrono::Utc::now().timestamp_millis()}));
                 if let Some(text) = ping.frame_text("ws_ping_frame")
-                    && sender.send(Message::Text(text.into())).await.is_err()
+                    && send_with_deadline(&mut sender, Message::Text(text.into()))
+                        .await
+                        .is_err()
                 {
                     break;
                 }
@@ -548,8 +589,9 @@ async fn handle_ws(
     }
 
     // C7-4：连接关闭前发送 Close 帧（RFC 6455 规范）
-    // 注：sender 可能已关闭，忽略错误
-    let _ = sender.send(Message::Close(None)).await;
+    // 注：sender 可能已关闭，忽略错误。b321：同样走写超时——半开 socket 上这一句
+    // 曾会无限阻塞在 RAII 清理（DECR/注册表注销）之前，泄漏连接计数。
+    let _ = send_with_deadline(&mut sender, Message::Close(None)).await;
 
     // C7-2：减少连接计数（best-effort）
     // P2 修复: 先 disarm 守卫，再手动 DECR，避免 Drop 中重复 spawn
@@ -914,6 +956,41 @@ mod tests {
             "广播臂三态形状锁：真文件 {} 行 / 合规 + ① 静默禁用 + ② 第二份裁决 + ③ 丢包不留痕 + \
              ④ 臂被删 ⇒ 五个方向各判一次",
             view.lines().count()
+        );
+    }
+
+    /// b321 写超时形状锁：`handle_ws` 生产体里**禁止裸 `sender.send(`**——半开 TCP 上
+    /// 裸写会永久 pending，心跳超时臂自己的 Close 写也曾因此卡死（90s 判活失效 + 连接
+    /// 计数泄漏）。所有下行写必须经 `send_with_deadline`（超时/对端关闭统一裁决终结）。
+    /// 新增发送点照抄现有臂的写法；谁绕开封装，这条锁点名。
+    #[test]
+    fn handle_ws_never_sends_without_a_deadline() {
+        let f = prod_scan::prod_file("src/handler/ws_handler.rs", &Scan::default());
+        prod_scan::require_volume(std::slice::from_ref(&f), 1, 200, "下行写超时形状锁");
+        let body = match prod_scan::fn_body(f.text().as_str(), "async fn handle_ws(") {
+            Some(b) => b,
+            None => panic!("取不到 handle_ws 函数体 ⇒ 函数被改名，本锁没人钉住了"),
+        };
+        let bare: Vec<usize> = body
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| {
+                let squeezed = l.replace(' ', "");
+                squeezed.contains("sender.send(")
+                    && !squeezed.contains("send_with_deadline(&mutsender")
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            bare.is_empty(),
+            "handle_ws 第 {bare:?} 行出现裸 `sender.send(`：半开 TCP 上会永久阻塞（心跳超时臂 \
+             自己的 Close 写曾卡死在同一死 socket 上）。一律改走 `send_with_deadline(&mut sender, ..)`，\
+             超时/对端关闭由封装统一裁决"
+        );
+        // 反向对照：封装本身在文件里存在且真被使用（防止"锁还在、封装被删"的恒真绿）
+        assert!(
+            body.contains("send_with_deadline(&mut sender"),
+            "handle_ws 里没有 send_with_deadline 调用 ⇒ 写超时封装没接线"
         );
     }
 

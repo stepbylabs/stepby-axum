@@ -224,12 +224,12 @@ pub struct JobVo {
 }
 
 impl JobVo {
-    /// 从 Model 构造，自动计算 nextValidTime
-    pub fn from_model(job: SysJobModel) -> Self {
+    /// 从 Model 构造，自动计算 nextValidTime（b321：时区与调度器同源）
+    pub fn from_model(job: SysJobModel, tz: chrono_tz::Tz) -> Self {
         let next_valid_time = job
             .cron_expression
             .as_ref()
-            .and_then(|cron| calc_next_valid_time(cron));
+            .and_then(|cron| calc_next_valid_time(cron, tz));
         Self {
             job,
             next_valid_time,
@@ -242,12 +242,15 @@ impl JobVo {
 /// 使用 `croner::Cron::from_str` 解析（与 tokio-cron-scheduler 内部使用的 cron 解析库一致）
 /// 成功时返回 `Some("YYYY-MM-DD HH:MM:SS")`
 /// 失败时返回 None
-pub fn calc_next_valid_time(cron_str: &str) -> Option<String> {
+///
+/// b321：`tz` 与注册路径同源（`[scheduler].timezone`）——cron 字段按该时区墙钟解释，
+/// 展示仍是本地墙钟（b309）。两口径不同源会复现"页面显示 03:00、实际 11:00 触发"。
+pub fn calc_next_valid_time(cron_str: &str, tz: chrono_tz::Tz) -> Option<String> {
     // 与调度器装载同一解析入口（含 Quartz 归一 + `Seconds::Required`）：
     // 此前后者用默认 `Cron::from_str` 接受 5 字段，API 放行但调度器装载失败（b81 §10 N-23）。
     match crate::common::cron_compat::parse_cron(cron_str) {
         Ok(cron) => cron
-            .find_next_occurrence(&chrono::Utc::now(), false)
+            .find_next_occurrence(&chrono::Utc::now().with_timezone(&tz), false)
             .ok()
             // `find_next_occurrence` 给的是 UTC 瞬间，展示必须是本地墙钟（b309）
             .map(|dt| {
@@ -364,7 +367,8 @@ impl SysJobService {
             )
             .await?;
 
-        let vos = rows.into_iter().map(JobVo::from_model).collect();
+        let tz = self.scheduler.timezone();
+        let vos = rows.into_iter().map(|j| JobVo::from_model(j, tz)).collect();
         Ok((vos, total))
     }
 
@@ -377,7 +381,7 @@ impl SysJobService {
             .find_active_by_id(job_id, None)
             .await?
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.task.not_found")))?;
-        Ok(JobVo::from_model(job))
+        Ok(JobVo::from_model(job, self.scheduler.timezone()))
     }
 
     /// 查询任务详情（多租户过滤）
@@ -393,7 +397,7 @@ impl SysJobService {
             .find_active_by_id(job_id, tenant_scope)
             .await?
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.task.not_found")))?;
-        Ok(JobVo::from_model(job))
+        Ok(JobVo::from_model(job, self.scheduler.timezone()))
     }
 
     /// 新增任务
@@ -417,8 +421,8 @@ impl SysJobService {
             dto.status.as_deref(),
         )?;
 
-        // cron 合法性校验
-        if calc_next_valid_time(&dto.cron_expression).is_none() {
+        // cron 合法性校验（时区与调度器同源：字段语义 = [scheduler].timezone）
+        if calc_next_valid_time(&dto.cron_expression, self.scheduler.timezone()).is_none() {
             return Err(ServiceError::bad_request(&crate::tr!(
                 "error.job.cron_invalid"
             )));
@@ -532,8 +536,8 @@ impl SysJobService {
             )));
         }
 
-        // cron 合法性校验
-        if calc_next_valid_time(&dto.cron_expression).is_none() {
+        // cron 合法性校验（时区与调度器同源：字段语义 = [scheduler].timezone）
+        if calc_next_valid_time(&dto.cron_expression, self.scheduler.timezone()).is_none() {
             return Err(ServiceError::bad_request(&crate::tr!(
                 "error.job.cron_invalid"
             )));
@@ -968,7 +972,8 @@ impl SysJobService {
             )
             .await?;
 
-        let vos = rows.into_iter().map(JobVo::from_model).collect();
+        let tz = self.scheduler.timezone();
+        let vos = rows.into_iter().map(|j| JobVo::from_model(j, tz)).collect();
         Ok(vos)
     }
 
@@ -1343,7 +1348,7 @@ mod tests {
     #[test]
     fn test_calc_next_valid_time_valid() {
         // 标准 5 段 cron（cron crate 默认 5 段：分 时 日 月 周）
-        let result = calc_next_valid_time("0 * * * * *");
+        let result = calc_next_valid_time("0 * * * * *", chrono_tz::UTC);
         // 验证有效 cron 表达式应返回 Some（避免 if let 静默通过 None）
         assert!(
             result.is_some(),
@@ -1363,7 +1368,7 @@ mod tests {
 
     #[test]
     fn test_calc_next_valid_time_invalid() {
-        let result = calc_next_valid_time("invalid cron expression");
+        let result = calc_next_valid_time("invalid cron expression", chrono_tz::UTC);
         assert!(result.is_none());
     }
 
@@ -1371,10 +1376,10 @@ mod tests {
     fn test_calc_next_valid_time_matches_scheduler_contract() {
         // 种子 crons（Quartz 风格）在 API 侧也必须算得出下次时间，否则"启用任务"会先被
         // 本 service 的 `calc_next_valid_time(...).is_none()` 分支拒绝，与调度器能力不一致。
-        assert!(calc_next_valid_time("0/10 * * * * ?").is_some());
-        assert!(calc_next_valid_time("0 0 3 * * ?").is_some());
+        assert!(calc_next_valid_time("0/10 * * * * ?", chrono_tz::UTC).is_some());
+        assert!(calc_next_valid_time("0 0 3 * * ?", chrono_tz::UTC).is_some());
         // 5 字段在调度器装载侧必失败，API 侧不得再放行（口径单一事实源）。
-        assert!(calc_next_valid_time("0 3 * * *").is_none());
+        assert!(calc_next_valid_time("0 3 * * *", chrono_tz::UTC).is_none());
     }
 
     #[test]
@@ -1397,7 +1402,7 @@ mod tests {
             del_flag: Some("0".to_string()),
         };
 
-        let vo = JobVo::from_model(job);
+        let vo = JobVo::from_model(job, chrono_tz::UTC);
         assert_eq!(vo.job.job_id, 1);
         // 验证 from_model 正确传递 job 各字段
         assert_eq!(vo.job.job_name, "test");

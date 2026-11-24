@@ -79,6 +79,30 @@ pub fn parse_cron(raw: &str) -> Result<croner::Cron, String> {
         .map_err(|e| format!("{}", e))
 }
 
+/// 解析 `[scheduler].timezone` 为 chrono-tz 时区（b321）。
+///
+/// - `"utc"`（默认）= 历史行为（`Job::new_async` 恒按 UTC 求值字段）；
+/// - 其它取值按 **IANA 名**解析（`Asia/Shanghai` / `Europe/Berlin` …）；
+/// - 非法取值回落 `UTC` 并告警（fail-safe，与 `cluster_mode` 同款三态）。
+///
+/// 只在启动路径调用（配置只读一次），WARN 不限频。
+pub fn parse_timezone(raw: &str) -> chrono_tz::Tz {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("utc") {
+        return chrono_tz::UTC;
+    }
+    match trimmed.parse::<chrono_tz::Tz>() {
+        Ok(tz) => tz,
+        Err(_) => {
+            tracing::warn!(
+                timezone = trimmed,
+                "[scheduler].timezone 取值不是合法 IANA 时区名（示例：Asia/Shanghai），已回落 UTC——cron 字段将按 UTC 解释"
+            );
+            chrono_tz::UTC
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,5 +181,61 @@ mod tests {
     fn malformed_step_still_fails() {
         assert!(parse_cron("0/abc * * * * *").is_err());
         assert!(parse_cron("*/0 * * * * *").is_err());
+    }
+}
+
+#[cfg(test)]
+mod timezone_tests {
+    use super::*;
+
+    /// b321：`parse_timezone` 三态——默认 utc、合法 IANA 名解析、非法回落 UTC 并告警。
+    #[test]
+    fn parse_timezone_handles_default_iana_and_invalid() {
+        assert!(matches!(parse_timezone("utc"), chrono_tz::Tz::UTC));
+        assert!(matches!(parse_timezone(""), chrono_tz::Tz::UTC));
+        assert!(matches!(parse_timezone("  "), chrono_tz::Tz::UTC));
+        assert!(
+            matches!(
+                parse_timezone("Asia/Shanghai"),
+                chrono_tz::Tz::Asia__Shanghai
+            ),
+            "IANA 名必须原样解析（中国部署的墙钟语义入口）"
+        );
+        // 非法取值回落 UTC（fail-safe）而非 panic/拒绝启动
+        assert!(matches!(parse_timezone("Not/AZone"), chrono_tz::Tz::UTC));
+    }
+
+    /// 时区落地的端到端语义锁：同一表达式在 UTC 与 Asia/Shanghai 下的"下一次触发"
+    /// 必须按各自墙钟解释（"凌晨 3:00"= 各时区的 03:00，不再是恒 UTC 03:00）。
+    #[test]
+    fn next_occurrence_honors_configured_timezone() {
+        use chrono::TimeZone as _;
+        let cron = parse_cron("0 0 3 * * *").expect("parse");
+        // 固定参照时刻：2026-06-15 00:00 UTC
+        let base: chrono::DateTime<chrono::Utc> =
+            chrono::Utc.with_ymd_and_hms(2026, 6, 15, 0, 0, 0).unwrap();
+        let next_utc = cron.find_next_occurrence(&base, false).expect("utc next");
+        let next_cst = cron
+            .find_next_occurrence(&base.with_timezone(&chrono_tz::Asia::Shanghai), false)
+            .expect("cst next");
+        // UTC 解释：base 之后的下一个 03:00（UTC 墙钟）= 06-15 03:00 UTC；
+        // 上海解释：base（当地 08:00）之后的下一个 03:00（上海墙钟）= 06-16 03:00 CST
+        // = 06-15 19:00 UTC ⇒ 相差 16 小时。断言锁的是"字段按配置时区墙钟解释"，
+        // 而不是某个具体的 8 小时偏移（偏移量随参照时刻变化）。
+        let diff = next_cst.signed_duration_since(next_utc);
+        assert_eq!(
+            diff,
+            chrono::Duration::hours(16),
+            "上海解释的下一次触发应为当地 06-16 03:00（= UTC 06-15 19:00），比 UTC 解释晚 16h，实际 {diff}"
+        );
+        // 双向锚点：两个触发时刻各自的墙钟必须都是 03:00（字段语义随配置走）
+        assert_eq!(next_utc.format("%H").to_string(), "03");
+        assert_eq!(
+            next_cst
+                .with_timezone(&chrono_tz::Asia::Shanghai)
+                .format("%H")
+                .to_string(),
+            "03"
+        );
     }
 }

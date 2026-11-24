@@ -121,6 +121,10 @@ pub struct JobScheduler {
     executing_jobs: Arc<std::sync::Mutex<HashMap<i64, bool>>>,
     /// 是否注册了内置 cron（生产 true；测试 harness 走 `new_without_builtin_crons` 为 false）
     builtin_crons_registered: bool,
+    /// cron 字段求值时区（b321：`[scheduler].timezone`；默认 UTC = 历史行为）。
+    /// `Job::new_async` 内部恒按 UTC 解释 cron 字段——注释里的"凌晨 3:00"在中国部署
+    /// 实际是 11:00 触发；本字段让注册/校验/展示三口径钉到同一时区。
+    tz: chrono_tz::Tz,
 }
 
 /// 内置任务构造 + 注册样板收敛（B-4）
@@ -131,8 +135,13 @@ pub struct JobScheduler {
 ///
 /// 仅收敛「构造 + 注册」错误样板；任务闭包体原样保留（闭包内含大量业务理由注释，
 /// 表驱动化会丢失这些知识、收益为负——见 B-4 评审结论）。
+///
+/// b321：`tz` 显式传递——`Job::new_async` 内部恒按 UTC 解释 cron 字段（它就是
+/// `new_async_tz(schedule, Utc, ..)`），"凌晨 3:00"类注释的字段语义必须由
+/// `[scheduler].timezone` 决定而不是被库的缺省吞掉。
 async fn add_builtin_job<F>(
     scheduler: &TokioScheduler,
+    tz: chrono_tz::Tz,
     name: &str,
     cron: &str,
     callback: F,
@@ -146,8 +155,9 @@ where
         + Sync
         + 'static,
 {
-    let job = Job::new_async(
+    let job = Job::new_async_tz(
         crate::common::cron_compat::normalize_quartz_cron(cron).as_str(),
+        tz,
         callback,
     )
     .map_err(|e| SchedulerError::SchedulerInternal(format!("Failed to create {name}: {e}")))?;
@@ -262,10 +272,19 @@ impl JobScheduler {
         // b73：错过 03:00 窗口的补跑（发布/重启几乎总在凌晨之外，漏跑即整日无补偿）
         catch_up_retention_if_stale(db.clone(), config.clone(), store.clone()).await;
 
+        // b321：cron 字段求值时区（`[scheduler].timezone`，默认 utc = 历史行为零变更）。
+        // 解析一次贯穿全部注册点与校验/展示口径；非法值在 parse_timezone 内回落 UTC 并告警。
+        let tz = crate::common::cron_compat::parse_timezone(&config.scheduler.timezone);
+        tracing::info!(
+            timezone = %config.scheduler.timezone,
+            "调度器 cron 字段求值时区已解析（字段语义 = 该时区墙钟；默认 utc = 历史行为）"
+        );
+
         Ok(Self {
             scheduler: Arc::new(scheduler),
             db,
             store,
+            tz,
             running_jobs: RwLock::new(HashMap::new()),
             executing_jobs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             builtin_crons_registered: register_builtin_crons,
@@ -276,6 +295,13 @@ impl JobScheduler {
     /// `new_without_builtin_crons` 的文档；由 `build_isolated_state_with` 直接断言）
     pub fn builtin_crons_registered(&self) -> bool {
         self.builtin_crons_registered
+    }
+
+    /// cron 字段求值时区（b321：`[scheduler].timezone`）。
+    /// 下次执行时间展示（`calc_next_valid_time`）与注册/校验同源：三口径同一时区，
+    /// 否则"页面显示 03:00、实际 11:00 触发"的分裂复现。
+    pub fn timezone(&self) -> chrono_tz::Tz {
+        self.tz
     }
 
     /// 注册并调度内置 cron 任务（直接添加到 TokioScheduler，不依赖 sys_job 表）
@@ -318,6 +344,8 @@ impl JobScheduler {
         // 集群模式（`[scheduler].cluster_mode`，项目准则③：开关取「模式」而非裸 bool）。
         // `auto`（缺省）= 沿用各任务自身历史开关 ⇒ **对存量部署零行为变更**；
         // 非法取值回落 `auto` 并告警（fail-safe，不会意外开/关锁）。
+        // b321：cron 字段求值时区（注册点/校验/展示三口径同源）
+        let tz = crate::common::cron_compat::parse_timezone(&config.scheduler.timezone);
         let cluster_mode =
             crate::scheduler::cluster::ClusterMode::parse_or_auto(&config.scheduler.cluster_mode);
         if crate::scheduler::cluster::ClusterMode::parse(&config.scheduler.cluster_mode).is_none() {
@@ -388,6 +416,7 @@ impl JobScheduler {
         let cleanup_store = store.clone();
         add_builtin_job(
             scheduler,
+            tz,
             "log cleanup task",
             "0 0 3 * * *",
             move |_uuid, _l| {
@@ -426,6 +455,7 @@ impl JobScheduler {
         );
         add_builtin_job(
             scheduler,
+            tz,
             "alert eval task",
             "30 * * * * *",
             move |_uuid, _l| {
@@ -455,6 +485,7 @@ impl JobScheduler {
         // alertEvalTask 范式挂内置任务；redis 档键由 TTL 自过期，无需干预。
         add_builtin_job(
             scheduler,
+            tz,
             "token revocation cleanup task",
             "0 30 4 * * *",
             move |_uuid, _l| {
@@ -489,6 +520,7 @@ impl JobScheduler {
         let webhook_converge_store = store.clone();
         add_builtin_job(
             scheduler,
+            tz,
             "webhook stale converge task",
             "0 40 4 * * *",
             move |_uuid, _l| {
@@ -521,6 +553,7 @@ impl JobScheduler {
         // 为每个异常 IP 创建 sys_notice 通知，同一 IP 30 分钟内不重复告警（Redis SETNX 去重）
         add_builtin_job(
             scheduler,
+            tz,
             "login anomaly detection task",
             "0 */5 * * * *",
             move |_uuid, _l| {
@@ -594,6 +627,7 @@ impl JobScheduler {
         // 失败不阻断调度器和其他任务。
         add_builtin_job(
             scheduler,
+            tz,
             "message send retry task",
             "0 */1 * * * *",
             move |_uuid, _l| {
@@ -648,6 +682,7 @@ impl JobScheduler {
         // 失败仅日志告警，不阻断调度器和其他任务。
         add_builtin_job(
             scheduler,
+            tz,
             "report subscription push task",
             "0 */1 * * * *",
             move |_uuid, _l| {
@@ -702,6 +737,7 @@ impl JobScheduler {
         let chunk_cleanup_store = store.clone();
         add_builtin_job(
             scheduler,
+            tz,
             "chunk cleanup task",
             "0 */30 * * * *",
             move |_uuid, _l| {
@@ -795,7 +831,7 @@ impl JobScheduler {
             let flow_scan_config = config.clone();
             let flow_cron = config.flow.timeout_scan_cron.clone();
             // 提前 fail-fast 校验 cron（mmdb_auto_update 范式）
-            add_builtin_job(scheduler, "flow timeout scan task", flow_cron.as_str(), move |_uuid, _l| {
+            add_builtin_job(scheduler, tz, "flow timeout scan task", flow_cron.as_str(), move |_uuid, _l| {
                 let db = flow_scan_db.clone();
                 let config = flow_scan_config.clone();
                 let store = flow_scan_store.clone();
@@ -899,7 +935,7 @@ impl JobScheduler {
             );
         } else {
             // 验证 cron 表达式有效性（提前 fail-fast，避免运行时才发现错误）
-            match Job::new_async(mmdb_cron.as_str(), move |_uuid, _l| {
+            match Job::new_async_tz(mmdb_cron.as_str(), tz, move |_uuid, _l| {
                 let store = mmdb_store.clone();
                 let service = mmdb_service.clone();
                 Box::pin(async move {
@@ -1139,8 +1175,8 @@ impl JobScheduler {
         // 归一必须发生在**装载**这一侧，否则 validate 通过、new_async 仍失败（b81 §10 N-23）。
         let cron_str = crate::common::cron_compat::normalize_quartz_cron(raw_cron);
 
-        // 校验 cron 合法性
-        validate_cron(&cron_str)?;
+        // 校验 cron 合法性（与本实例注册同一时区口径：字段语义 = [scheduler].timezone）
+        validate_cron(&cron_str, self.tz)?;
 
         let job_id = job.job_id;
         let job_clone = job.clone();
@@ -1148,8 +1184,9 @@ impl JobScheduler {
         let store = self.store.clone();
         let executing_jobs = self.executing_jobs.clone();
 
-        // 创建调度任务
-        let sched_job = Job::new_async(cron_str.as_str(), move |_uuid, _l| {
+        // 创建调度任务（b321：显式时区——new_async 恒按 UTC 解释字段，"凌晨 3:00"类
+        // 用户配置的墙钟语义由 [scheduler].timezone 决定）
+        let sched_job = Job::new_async_tz(cron_str.as_str(), self.tz, move |_uuid, _l| {
             let job = job_clone.clone();
             let db = db.clone();
             let store = store.clone();
@@ -1326,16 +1363,18 @@ fn flow_scan_should_register(enabled: bool, timeout_scan_cron: &str) -> bool {
 /// `CronParser::builder().seconds(Seconds::Required)` 强制要求 6 字段（含秒）cron 表达式，
 /// 而默认的 `Cron::from_str` 接受 5 字段格式。为保持校验与实际调度行为一致，
 /// 这里也使用 `Seconds::Required` 构建解析器，提前拒绝 5 字段表达式。
-fn validate_cron(cron_str: &str) -> Result<(), SchedulerError> {
+fn validate_cron(cron_str: &str, tz: chrono_tz::Tz) -> Result<(), SchedulerError> {
     // 解析口径与装载完全同源：`common::cron_compat::parse_cron` 内含 Quartz 归一
     // 并使用 `Seconds::Required + dom_and_dow(true)`（b81 §10 N-23）。
     let cron =
         crate::common::cron_compat::parse_cron(cron_str).map_err(SchedulerError::InvalidCron)?;
-    // 触发一次 next_occurrence 计算以尽早暴露无效模式（如 2月30日）
-    use chrono::Utc;
-    cron.find_next_occurrence(&Utc::now(), false).map_err(|e| {
-        SchedulerError::InvalidCron(format!("Failed to calculate next execution time: {}", e))
-    })?;
+    // 触发一次 next_occurrence 计算以尽早暴露无效模式（如 2月30日）。
+    // b321：参照时刻带 [scheduler].timezone——字段语义与注册路径同一时区，
+    // 否则"校验按 UTC、执行按配置时区"的分裂会让非法模式漏检/误检。
+    cron.find_next_occurrence(&chrono::Utc::now().with_timezone(&tz), false)
+        .map_err(|e| {
+            SchedulerError::InvalidCron(format!("Failed to calculate next execution time: {}", e))
+        })?;
     Ok(())
 }
 
@@ -2923,19 +2962,19 @@ mod tests {
 
     #[test]
     fn test_validate_cron_valid_6_field() {
-        assert!(validate_cron("0 0 3 * * *").is_ok());
-        assert!(validate_cron("0 */5 * * * *").is_ok());
-        assert!(validate_cron("0 0 4 * * 2").is_ok());
+        assert!(validate_cron("0 0 3 * * *", chrono_tz::UTC).is_ok());
+        assert!(validate_cron("0 */5 * * * *", chrono_tz::UTC).is_ok());
+        assert!(validate_cron("0 0 4 * * 2", chrono_tz::UTC).is_ok());
     }
 
     #[test]
     fn test_validate_cron_rejects_garbage() {
         assert!(matches!(
-            validate_cron(""),
+            validate_cron("", chrono_tz::UTC),
             Err(SchedulerError::InvalidCron(_))
         ));
         assert!(matches!(
-            validate_cron("not-a-cron"),
+            validate_cron("not-a-cron", chrono_tz::UTC),
             Err(SchedulerError::InvalidCron(_))
         ));
     }
@@ -2944,7 +2983,7 @@ mod tests {
     fn test_validate_cron_rejects_5_field() {
         // tokio-cron-scheduler 0.15 强制要求 6 字段（含秒），5 字段应被提前拒绝
         assert!(matches!(
-            validate_cron("0 3 * * *"),
+            validate_cron("0 3 * * *", chrono_tz::UTC),
             Err(SchedulerError::InvalidCron(_))
         ));
     }
@@ -2954,9 +2993,9 @@ mod tests {
         // 种子任务 `sys_job` 的 `0/10 * * * * ?` 是 Quartz 风格：归一后必须能装载。
         // b81 实测：修复前 change_status 只改 DB，add_job 报 invalid step syntax，
         // 任务永远不会被调度（WARN "DB 已更新为运行，重启后生效" 是假承诺）。
-        assert!(validate_cron("0/10 * * * * ?").is_ok());
-        assert!(validate_cron("0/15 * * * * ?").is_ok());
-        assert!(validate_cron("0/20 * * * * ?").is_ok());
+        assert!(validate_cron("0/10 * * * * ?", chrono_tz::UTC).is_ok());
+        assert!(validate_cron("0/15 * * * * ?", chrono_tz::UTC).is_ok());
+        assert!(validate_cron("0/20 * * * * ?", chrono_tz::UTC).is_ok());
     }
 
     // ---------- SchedulerError ----------

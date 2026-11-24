@@ -275,6 +275,16 @@ pub(crate) fn build_app_with_embedded_mode(state: Arc<AppState>, embedded_mode: 
         );
     }
 
+    // b321 深审 #3：host→tid 一致性闸门（tenant_host + auth 的 host_mismatch 校验）
+    // 依赖可信反代来源注入/透传 host 头。trusted_proxies 为空 ⇒ 来源恒不可信 ⇒
+    // HostTenant 恒 None ⇒ 该闸门**常关**（数据隔离仍由 JWT tid 兜底，但域名一致性
+    // 约束整体失效）。多租户域名部署漏配这条会静默退化，启动期点名。
+    if state.config.tenant.management && state.config.server.trusted_proxies.is_empty() {
+        tracing::warn!(
+            "host→租户 一致性闸门处于关闭状态：[server].trusted_proxies 为空（来源不可信 ⇒ 不解析 host/租户码）。仅本机直连/单域名部署可忽略；多租户域名绑定部署必须配置可信反代网段，否则 tenant:host 与 X-Tenant-Code 解析不会发生。"
+        );
+    }
+
     // CORS 配置（从配置文件读取 Origin 白名单）
     let cors = build_cors_layer(&state.config.server);
 

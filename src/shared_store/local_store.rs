@@ -617,6 +617,26 @@ impl SharedStore for LocalStore {
         Ok(new)
     }
 
+    /// 续期既有键（连接计数专用，见 trait 契约）：UPDATE expire_at，行不存在或已过期
+    /// = no-op 返回 false（过期行留给惰性清理，与本文件 get/ttl 同一口径）。
+    async fn expire(&self, key: &str, ttl_secs: u64) -> Result<bool, StoreError> {
+        let now = now_secs();
+        let res = self
+            .db
+            .execute_raw(self.stmt(
+                "UPDATE sys_shared_kv SET expire_at = ? \
+                 WHERE kv_key = ? AND (expire_at IS NULL OR expire_at > ?)",
+                vec![
+                    (now + ttl_secs as i64).into(),
+                    key.to_owned().into(),
+                    now.into(),
+                ],
+            ))
+            .await
+            .map_err(|e| StoreError::backend(&e))?;
+        Ok(res.rows_affected() > 0)
+    }
+
     /// 分布式锁获取：事务内「抢占过期锁 → INSERT」，PK 冲突 = 仍被有效持有（返回 None）
     async fn lock_acquire(
         &self,
@@ -1475,6 +1495,37 @@ mod tests {
         // 过期行 decr = 空键语义
         s.set_ex("k:exp", "5", 0).await.unwrap();
         assert_eq!(s.decr("k:exp").await.unwrap(), -1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// `expire` 续期契约（b321 连接计数专用）：存活键续期可查、键不存在 no-op、
+    /// 已过期行 no-op（过期判定与 get 同口径）。禁用面（限流固定窗）由"只给
+    /// ws_conn 调用"的文档契约约束，trait 层不做运行时限制。
+    #[tokio::test]
+    async fn expire_renews_live_keys_and_ignores_missing_or_expired() {
+        let (s, _db, path) = new_store().await;
+        // 键不存在：no-op false
+        assert!(!s.expire("exp:nope", 100).await.unwrap());
+        // 存活键：续上，且 ttl() 读数被重置到新窗口附近
+        s.set_ex("exp:live", "1", 100).await.unwrap();
+        let before = s.ttl("exp:live").await.unwrap().unwrap_or(0);
+        assert!(
+            s.expire("exp:live", 10_000).await.unwrap(),
+            "存活键应续期成功"
+        );
+        let after = s.ttl("exp:live").await.unwrap().unwrap_or(0);
+        assert!(
+            after >= 9_000 && after > before,
+            "续期后 TTL 应落入新窗口（before={before}, after={after}）"
+        );
+        // 已过期行：no-op false（与 get 的"键不存在"同一判定口径）
+        s.set_ex("exp:dead", "1", 0).await.unwrap();
+        assert!(!s.expire("exp:dead", 100).await.unwrap());
+        assert_eq!(
+            s.get("exp:dead").await.unwrap(),
+            None,
+            "过期行仍按不存在处理"
+        );
         let _ = std::fs::remove_file(path);
     }
 

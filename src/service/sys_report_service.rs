@@ -319,13 +319,33 @@ fn parse_cron(cron: &str) -> Result<croner::Cron, String> {
 }
 
 /// 判断订阅是否到期：上次执行后至少已过一个 cron 触发点；首次执行为 true
-fn is_due(cron: &croner::Cron, last_run: Option<NaiveDateTime>, now: NaiveDateTime) -> bool {
+///
+/// b321：`tz` = `[scheduler].timezone`（last_run/now 均按该时区墙钟解释——缺省 utc
+/// 与历史 `and_utc()` 逐字节等价）。字段语义与调度器注册同源，否则"订阅配置
+/// 0 0 9 * * *（每天 9 点）"按 UTC 解释成 17:00 本地推送。
+fn is_due(
+    cron: &croner::Cron,
+    last_run: Option<NaiveDateTime>,
+    now: NaiveDateTime,
+    tz: chrono_tz::Tz,
+) -> bool {
+    use chrono::TimeZone as _;
     match last_run {
         None => true,
-        Some(lr) => match cron.find_next_occurrence(&lr.and_utc(), false) {
-            Ok(next) => next <= now.and_utc(),
-            Err(_) => false,
-        },
+        Some(lr) => {
+            let Some(lr) = tz.from_local_datetime(&lr).earliest() else {
+                return false;
+            };
+            match cron.find_next_occurrence(&lr, false) {
+                Ok(next) => {
+                    let Some(now) = tz.from_local_datetime(&now).earliest() else {
+                        return false;
+                    };
+                    next <= now
+                }
+                Err(_) => false,
+            }
+        }
     }
 }
 
@@ -435,6 +455,9 @@ pub struct SysReportService {
     /// b232：订阅推送跨实例互斥闸（手动 `sub_run` 与定时 `run_due_subscriptions` 共用）。
     /// 共享态走 SharedStore 统一抽象（auto/local/redis 三档），不硬编码 Redis。
     store: Arc<dyn crate::shared_store::SharedStore>,
+    /// b321：订阅 cron 字段求值时区（与调度器注册同源 `[scheduler].timezone`）。
+    /// 缺省 utc = 历史行为零变更；"每天 9 点推送"类墙钟语义由部署方钉时区。
+    tz: chrono_tz::Tz,
 }
 
 /// b232：单条订阅推送闸的租约时长（秒）。覆盖"读 sub → 快照 → 邮件/站内信投递 → 写
@@ -453,8 +476,9 @@ impl SysReportService {
             user_repo: crate::repository::sys_user::SysUserRepository::new(db.clone()),
             mailer: MailerService::new(config.clone()),
             logininfor_service: SysLogininforService::new(db.clone()),
-            msg_service: crate::service::sys_msg_service::SysMsgService::new(db, config),
+            msg_service: crate::service::sys_msg_service::SysMsgService::new(db, config.clone()),
             store,
+            tz: crate::common::cron_compat::parse_timezone(&config.scheduler.timezone),
         }
     }
 
@@ -1124,7 +1148,7 @@ impl SysReportService {
         for (_tid, subs) in groups {
             for sub in subs {
                 match parse_cron(&sub.cron) {
-                    Ok(cron) if is_due(&cron, sub.last_run_time, now) => {
+                    Ok(cron) if is_due(&cron, sub.last_run_time, now, self.tz) => {
                         match self.run_subscription(&sub).await {
                             Ok(_) => ran += 1,
                             Err(e) => {
@@ -1401,7 +1425,7 @@ mod tests {
     fn test_is_due_first_run_true() {
         let cron = parse_cron("0 0 9 * * *").unwrap();
         let now = now_naive();
-        assert!(is_due(&cron, None, now));
+        assert!(is_due(&cron, None, now, chrono_tz::UTC));
     }
 
     #[test]
@@ -1409,7 +1433,7 @@ mod tests {
         let cron = parse_cron("0 0 9 * * *").unwrap();
         // last_run 在 2 天前，每天 9 点触发，必然已过一个触发点
         let last = now_naive() - chrono::Duration::days(2);
-        assert!(is_due(&cron, Some(last), now_naive()));
+        assert!(is_due(&cron, Some(last), now_naive(), chrono_tz::UTC));
     }
 
     #[test]
@@ -1419,7 +1443,7 @@ mod tests {
         let now = now_naive();
         let just_ran = now - chrono::Duration::minutes(1);
         // 若距离下次 9 点还早（now 不在 9 点附近），则通常未到期；此测试仅验证逻辑不 panic
-        let _ = is_due(&cron, Some(just_ran), now);
+        let _ = is_due(&cron, Some(just_ran), now, chrono_tz::UTC);
     }
 
     #[test]

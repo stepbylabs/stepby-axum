@@ -103,6 +103,7 @@ pub const KNOWN_CONFIG_PATHS: &[&str] = &[
     "scheduler.cluster_mode",
     "scheduler.lock_ttl_secs",
     "scheduler.replicas",
+    "scheduler.timezone",
     "scim.bearer_token",
     "scim.enabled",
     "scim.tenant_id",

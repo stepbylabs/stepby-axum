@@ -135,6 +135,9 @@ ammonia = "4"
 # 避免引入额外的 cron crate 造成两个 cron 解析库共存
 tokio-cron-scheduler = "0.15"
 croner = "4"
+# b321：[scheduler].timezone 的 IANA 时区名解析（Asia/Shanghai 等）。已是
+# tokio-cron-scheduler 的直接依赖（零新增构建成本），提为直接依赖以显式声明用途。
+chrono-tz = "0.10"
 
 # HTTP 响应缓存层（P3-6）：进程内 TTL 缓存，仅缓存白名单幂等只读 GET 接口的响应体
 # future 特性启用 async API（Cache::get / Cache::insert），用于 axum 中间件异步读写

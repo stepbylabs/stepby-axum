@@ -224,6 +224,18 @@ pub trait SharedStore: Send + Sync {
     /// - 键不存在（或已过期）返回 -1（对齐 Redis DECR 空键语义，调用方照原逻辑忽略返回值）。
     async fn decr(&self, key: &str) -> Result<i64, StoreError>;
 
+    /// 续期既有键的 TTL（**连接计数专用**：`ws_conn:{uid}` 心跳续期，其它键族禁用）。
+    ///
+    /// 为什么不做成通用能力：限流/锁定窗口（`incr_with_ttl` 的全部其它调用方）是
+    /// **固定窗**语义——TTL 从首次 INCR 起算，"活跃就续期"会把固定窗变成滑动窗
+    /// （每小时失败一次的用户永远锁着）。`ws_conn:{uid}` 相反：计数 key 的生命周期
+    /// 必须跟随连接存活窗口，否则长连接（常驻大屏）存活超过 24h 后 key 过期、计数
+    /// 归零，每用户连接上限可被累积突破（b321 深审 #2）。
+    /// - redis 档 = `EXPIRE`（键不存在 = no-op）；
+    /// - local 档 = UPDATE `expire_at`（行不存在或已过期 = no-op）。
+    /// 返回 `Ok(false)` = 键不存在（没续上）；调用方 best-effort，失败不阻断心跳。
+    async fn expire(&self, key: &str, ttl_secs: u64) -> Result<bool, StoreError>;
+
     /// 分布式锁获取（SETNX + UUID fencing token）。
     /// - redis 档：`SET NX EX`（release/renew 走 Lua CAS，现状等价）
     /// - local 档：`sys_shared_lock` 单语句 CAS

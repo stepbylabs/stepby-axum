@@ -419,6 +419,20 @@ impl SharedStore for RedisStore {
         Ok(n)
     }
 
+    /// 续期既有键（连接计数专用，见 trait 契约）：`EXPIRE`，键不存在 = no-op 返回 false。
+    async fn expire(&self, key: &str, ttl_secs: u64) -> Result<bool, StoreError> {
+        let mut redis = self.conn.clone();
+        let renewed: i64 = crate::utils::redis::cmd_timeout(
+            redis::cmd("EXPIRE")
+                .arg(key)
+                .arg(ttl_secs)
+                .query_async(&mut redis),
+        )
+        .await
+        .map_err(|e| StoreError::backend(&e))?;
+        Ok(renewed == 1)
+    }
+
     /// 分布式锁获取：SET NX EX + UUID fencing token（`scheduler/cluster.rs:120-129` 同款）
     async fn lock_acquire(
         &self,
@@ -948,6 +962,22 @@ mod tests {
         assert!(
             !revocation_is_fail_closed(&mutated),
             "变异：把一处上抛改回计数后判据仍绿 ⇒ 锁失效"
+        );
+    }
+
+    /// b321：`expire` 续期的形状锁——必须走 `cmd_timeout` 包裹的 `EXPIRE` 且以 `== 1`
+    /// 判"续上了"。裸 `redis::cmd("EXPIRE")` 无超时（共享态故障拖死心跳路径）；
+    /// 返回值不判 1 会把"键已过期消失"读成续期成功（计数 key 死了还装活着）。
+    #[test]
+    fn expire_uses_timeout_wrapped_expire_and_checks_result() {
+        let body = code_only(&function_body("expire"));
+        assert!(
+            body.contains("cmd_timeout(") && body.contains("redis::cmd(\"EXPIRE\")"),
+            "expire 必须经 cmd_timeout 执行 EXPIRE（裸命令在共享态故障窗口会拖死调用方）"
+        );
+        assert!(
+            body.contains("Ok(renewed == 1)"),
+            "expire 必须以 EXPIRE 返回 1 判成功：键不存在的 no-op 不得谎报续期成功"
         );
     }
 

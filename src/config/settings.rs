@@ -298,6 +298,16 @@ pub struct SchedulerConfig {
     /// `[flow].scan_lock_ttl_secs`（该值需大于单轮扫描最坏耗时）。
     #[serde(default = "default_scheduler_lock_ttl")]
     pub lock_ttl_secs: u64,
+    /// 内置任务与 `sys_job` 的 cron **字段求值时区**（IANA 名，如 `Asia/Shanghai`；
+    /// 默认 `utc` = 历史行为）。
+    ///
+    /// 为什么必须显式化（b321 深审）：`Job::new_async` 内部恒为 `new_async_tz(schedule,
+    /// Utc, ..)`——cron 字段**从来都是按 UTC 解释的**，注释里的"每日凌晨 3:00 清理"
+    /// 在中国部署的实际触发时刻是北京时间 11:00（错峰设计被时区漂移抵消）。
+    /// 本键让部署方把字段语义钉到本地墙钟；非法取值启动时回落 `utc` 并告警
+    /// （fail-safe，与 `cluster_mode` 同款三态）。
+    #[serde(default = "default_scheduler_timezone")]
+    pub timezone: String,
 }
 
 impl Default for SchedulerConfig {
@@ -306,8 +316,13 @@ impl Default for SchedulerConfig {
             cluster_mode: default_cluster_mode(),
             replicas: default_scheduler_replicas(),
             lock_ttl_secs: default_scheduler_lock_ttl(),
+            timezone: default_scheduler_timezone(),
         }
     }
+}
+
+fn default_scheduler_timezone() -> String {
+    "utc".to_string()
 }
 
 fn default_scheduler_replicas() -> u32 {
