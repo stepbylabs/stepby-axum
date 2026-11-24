@@ -206,7 +206,9 @@ fn is_plain_number(field: &str) -> bool {
 /// 前缀单引号把单元格固定成文本；纯数字（含负数）保持原样——给 `-42` 加前缀会
 /// 把本来正确的数值列变成文本列，而 `-42` 本身不会被求值。
 fn neutralize_formula(field: &str) -> String {
-    let dangerous = field.starts_with(['=', '+', '-', '@', '\t', '\r']);
+    // b317 F1：补 `\n`——OWASP CSV 注入的危险前缀含 LF，与已列的 `\r`/`\t` 同族；
+    // 单元格以换行开头时表格软件同样会把它当控制字符前缀求值。与 `\r` 对称防护。
+    let dangerous = field.starts_with(['=', '+', '-', '@', '\t', '\r', '\n']);
     if dangerous && !is_plain_number(field) {
         format!("'{field}")
     } else {
@@ -287,6 +289,9 @@ mod tests {
         assert_eq!(csv_escape("@SUM(A1)"), "'@SUM(A1)");
         assert_eq!(csv_escape("\tcmd"), "'\tcmd");
         assert_eq!(csv_escape("\r=1"), "\"'\r=1\"");
+        // b317 F1：LF 前缀同族——修前 `starts_with` 漏 `\n` 会返回裸 `"\n=1+1"`（可求值），
+        // 且 csv_escape 因含换行而加引号——正是"引号内以危险字符开头"的绕过形态。
+        assert_eq!(csv_escape("\n=1+1"), "\"'\n=1+1\"");
         // 危险前缀 + 需要引号：前缀必须先于引号（结果整体是一个以 ' 开头的字段）
         assert_eq!(
             csv_escape("=HYPERLINK(\"http://evil\",\"x\")"),
