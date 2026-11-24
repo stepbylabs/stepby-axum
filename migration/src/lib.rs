@@ -539,6 +539,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261101_000001_op_recording::Migration),
             Box::new(m20261110_000001_op_recording_run_active_unique::Migration),
             Box::new(m20261125_000001_recording_command::Migration),
+            Box::new(m20261125_000002_msg_send_log_send_time_idx::Migration),
         ]
     }
 }

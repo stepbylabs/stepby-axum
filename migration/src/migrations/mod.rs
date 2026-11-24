@@ -133,3 +133,4 @@ pub mod m20261026_000003_platform_only_menu_manage;
 pub mod m20261101_000001_op_recording;
 pub mod m20261110_000001_op_recording_run_active_unique;
 pub mod m20261125_000001_recording_command;
+pub mod m20261125_000002_msg_send_log_send_time_idx;

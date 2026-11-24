@@ -1599,14 +1599,51 @@ impl SysRoleService {
         self.ensure_role_in_operator_tenant(operator_tid, dto.role_id)
             .await?;
 
-        // 垂直越权校验：批量检查每个目标用户
+        // 垂直越权校验（b323 批量化：原每用户 2 次点查——operator 侧还恒定重复；
+        // 现 1 条 operator 档位 + 1 条目标档位聚合，与 M 无关）。
+        // 语义与 check_vertical_auth_by_user_id 逐字同源：双方各有角色档位时
+        // target_min < op_min ⇒ 403；任一方无有效角色（不在映射中）不比较。
+        let op_min_sort = if operator_user_id == SUPER_ADMIN_USER_ID {
+            None // 超管短路（与单条版同一出口）
+        } else {
+            self.role_repo
+                .effective_roles_by_user_ids(std::slice::from_ref(&operator_user_id))
+                .await?
+                .remove(&operator_user_id)
+                .and_then(|roles| roles.iter().map(|(_, s)| *s).min())
+        };
+        let target_sorts = self
+            .role_repo
+            .effective_roles_by_user_ids(&user_ids)
+            .await?;
+        let user_tids: std::collections::HashMap<i64, i64> = self
+            .user_repo
+            .tenant_ids_by_user_ids(&user_ids)
+            .await?
+            .into_iter()
+            .collect();
         for target_user_id in &user_ids {
-            self.check_vertical_auth_by_user_id(operator_user_id, *target_user_id)
-                .await?;
             // §5.35（S-A-2）：横向越权校验——跨租户 user_ids 一律拒绝
             // （平台操作者 tid=0 经 tenant_allowed 放行全租户）
-            self.ensure_user_in_operator_tenant(operator_tid, *target_user_id)
-                .await?;
+            let target_tid = *user_tids
+                .get(target_user_id)
+                .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.user.not_found")))?;
+            if !crate::common::tenant::tenant_allowed(operator_tid, target_tid) {
+                return Err(ServiceError::forbidden(&crate::tr!(
+                    "error.common.forbidden"
+                )));
+            }
+            let target_min = target_sorts
+                .get(target_user_id)
+                .and_then(|roles| roles.iter().map(|(_, s)| *s).min());
+            if let (Some(target_min), Some(op_min)) = (target_min, op_min_sort)
+                && target_min < op_min
+            {
+                return Err(ServiceError::new(
+                    403,
+                    crate::tr!("error.user.higher_role_forbidden"),
+                ));
+            }
         }
 
         self.user_role_repo
@@ -1724,10 +1761,22 @@ impl SysRoleService {
             .into_iter()
             .collect();
 
-        // 垂直越权校验：批量检查每个目标用户
+        // 垂直越权校验（b323 批量化：与 cancel_all 同款——operator 档位 1 条 +
+        // 目标档位聚合 1 条，与 M 无关；语义与单条版逐字同源）
+        let op_min_sort = if operator_user_id == SUPER_ADMIN_USER_ID {
+            None
+        } else {
+            self.role_repo
+                .effective_roles_by_user_ids(std::slice::from_ref(&operator_user_id))
+                .await?
+                .remove(&operator_user_id)
+                .and_then(|roles| roles.iter().map(|(_, s)| *s).min())
+        };
+        let target_sorts = self
+            .role_repo
+            .effective_roles_by_user_ids(&user_ids)
+            .await?;
         for target_user_id in &user_ids {
-            self.check_vertical_auth_by_user_id(operator_user_id, *target_user_id)
-                .await?;
             let target_tid = *user_tids
                 .get(target_user_id)
                 .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.user.not_found")))?;
@@ -1742,6 +1791,17 @@ impl SysRoleService {
                 return Err(ServiceError::forbidden(&crate::tr!(
                     "error.user.role_tenant_mismatch"
                 )));
+            }
+            let target_min = target_sorts
+                .get(target_user_id)
+                .and_then(|roles| roles.iter().map(|(_, s)| *s).min());
+            if let (Some(target_min), Some(op_min)) = (target_min, op_min_sort)
+                && target_min < op_min
+            {
+                return Err(ServiceError::new(
+                    403,
+                    crate::tr!("error.user.higher_role_forbidden"),
+                ));
             }
         }
 

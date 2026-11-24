@@ -132,6 +132,61 @@ impl SysRoleRepository {
             .collect())
     }
 
+    /// 批量取多用户的**有效角色档位映射**（b323：cancel_all/selectAll 的垂直越权
+    /// 校验原为每用户 2 次点查（operator 侧还恒定重复），M 用户 2M 次往返收敛为
+    /// 3 条语句——与 M 无关）。
+    ///
+    /// 过滤口径与 [`Self::find_by_user_id`] 逐字同源：未删（del_flag='0'）、启用
+    /// （status='0'）、租户一致性（`role_grant_is_consistent(user_tid, role_tid)`）。
+    /// 返回 `user_id → 该用户全部有效角色的 (role_id, role_sort)`；无有效角色
+    /// 的用户不出现（调用方按 None 处理，与单条版语义一致）。
+    pub async fn effective_roles_by_user_ids(
+        &self,
+        user_ids: &[i64],
+    ) -> Result<std::collections::HashMap<i64, Vec<(i64, i32)>>, DbErr> {
+        if user_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let links: Vec<(i64, i64)> = SysUserRole::find()
+            .filter(UserRoleColumn::UserId.is_in(user_ids.to_vec()))
+            .into_tuple::<(i64, i64)>()
+            .all(self.base.db())
+            .await?;
+        if links.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let role_ids: Vec<i64> = links.iter().map(|(_, rid)| *rid).collect();
+        let user_tids: Vec<(i64, i64)> = sys_user::Entity::find()
+            .filter(sys_user::Column::UserId.is_in(user_ids.to_vec()))
+            .select_only()
+            .columns([sys_user::Column::UserId, sys_user::Column::TenantId])
+            .into_tuple::<(i64, i64)>()
+            .all(self.base.db())
+            .await?;
+        let tid_map: std::collections::HashMap<i64, i64> = user_tids.into_iter().collect();
+        let roles: Vec<Model> = SysRole::find()
+            .filter(Column::RoleId.is_in(role_ids))
+            .filter(Column::DelFlag.eq("0"))
+            .filter(Column::Status.eq("0"))
+            .all(self.base.db())
+            .await?;
+        let mut out: std::collections::HashMap<i64, Vec<(i64, i32)>> =
+            std::collections::HashMap::new();
+        for (uid, rid) in links {
+            let Some(user_tid) = tid_map.get(&uid) else {
+                continue;
+            };
+            if let Some(r) = roles
+                .iter()
+                .find(|r| r.role_id == rid)
+                .filter(|r| crate::common::tenant::role_grant_is_consistent(*user_tid, r.tenant_id))
+            {
+                out.entry(uid).or_default().push((rid, r.role_sort));
+            }
+        }
+        Ok(out)
+    }
+
     /// 角色下拉选项查询（启用 + 未删 + 租户行级过滤，按 role_sort 排序）
     ///
     /// 供 `GET /system/role/optionselect`（数据权限规则页角色下拉等场景）。

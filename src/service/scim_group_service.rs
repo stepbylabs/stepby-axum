@@ -519,9 +519,8 @@ impl ScimGroupService {
                         ..Default::default()
                     };
                     let group = am.insert(txn).await.map_err(db_err_500)?;
-                    for uid in &member_ids {
-                        insert_member(txn, group.group_id, *uid, now).await?;
-                    }
+                    // b323：M 成员一条 insert_many（存在性/租户校验已在 parse_member_ids 批量完成）
+                    insert_members_batch(txn, group.group_id, &member_ids, now).await?;
                     // role 组：按当前绑定（空）授权——新建组无绑定，仅落成员关系。
                     Ok(group)
                 })
@@ -641,8 +640,10 @@ impl ScimGroupService {
                             ("add", "members") => {
                                 // b71：绑定集合按组一次加载（原每个成员各重读一遍 GroupBinding）
                                 let targets = member_target_ids(txn, current.group_id).await?;
-                                for uid in parse_member_values(&value)? {
-                                    validate_member(txn, uid, current.tenant_id).await?;
+                                // b323：校验批量化（一次 is_in 取回，缺失/跨租明细全列）
+                                let add_ids = parse_member_values(&value)?;
+                                validate_members_batch(txn, &add_ids, current.tenant_id).await?;
+                                for uid in add_ids {
                                     insert_member(txn, current.group_id, uid, now).await?;
                                     grant_member(
                                         txn,
@@ -662,9 +663,7 @@ impl ScimGroupService {
                             }
                             ("replace", "members") => {
                                 let ids = parse_member_values(&value)?;
-                                for uid in &ids {
-                                    validate_member(txn, *uid, current.tenant_id).await?;
-                                }
+                                validate_members_batch(txn, &ids, current.tenant_id).await?;
                                 diff_members(
                                     txn,
                                     current.group_id,
@@ -701,9 +700,7 @@ impl ScimGroupService {
                                 }
                                 if let Some(mv) = value.get("members") {
                                     let ids = parse_member_values(mv)?;
-                                    for uid in &ids {
-                                        validate_member(txn, *uid, current.tenant_id).await?;
-                                    }
+                                    validate_members_batch(txn, &ids, current.tenant_id).await?;
                                     diff_members(
                                         txn,
                                         current.group_id,
@@ -1227,31 +1224,6 @@ fn parse_member_values(value: &serde_json::Value) -> Result<Vec<i64>, ScimError>
 /// 校验成员用户存在且未软删（fail-fast，IdP 重试语义），并校验其**与本组同租户**
 /// （b153 项 1 / N-152-C，判据与读侧共用 [`crate::common::tenant::grant_ends_match`]：
 /// 组成员会拿到本组绑定的角色/部门，跨租成员 ⇒ 落下的 `sys_user_role` 行写了也不生效）。
-async fn validate_member<C: ConnectionTrait>(
-    txn: &C,
-    user_id: i64,
-    group_tid: i64,
-) -> Result<(), ScimError> {
-    let user = sys_user::Entity::find_by_id(user_id)
-        .one(txn)
-        .await
-        .map_err(db_err_500)?
-        .filter(|u| u.del_flag.as_deref() != Some("2"));
-    let Some(user) = user else {
-        return Err(ScimError::new(
-            400,
-            format!("member user not found: {user_id}"),
-        ));
-    };
-    if !crate::common::tenant::grant_ends_match(group_tid, user.tenant_id) {
-        return Err(ScimError::new(
-            403,
-            format!("成员用户与本组不属于同一租户: {user_id}"),
-        ));
-    }
-    Ok(())
-}
-
 /// 插入成员记录（唯一约束兜底防重——重复插入视为幂等成功）
 async fn insert_member<C: ConnectionTrait>(
     txn: &C,
@@ -1269,6 +1241,86 @@ async fn insert_member<C: ConnectionTrait>(
         Err(e) if is_unique_violation(&e) => Ok(()),
         Err(e) => Err(db_err_500(e)),
     }
+}
+
+/// 批量插入成员（b323 性能：M 行一条 INSERT … ON CONFLICT DO NOTHING——IdP 全量
+/// 同步数百人组时，逐成员单行 INSERT 会把事务持锁时间线性放大）。
+/// 语义与 [`insert_member`] 逐字一致：唯一冲突 = 幂等成功。
+async fn insert_members_batch<C: ConnectionTrait>(
+    txn: &C,
+    group_id: i64,
+    user_ids: &[i64],
+    now: chrono::NaiveDateTime,
+) -> Result<(), ScimError> {
+    if user_ids.is_empty() {
+        return Ok(());
+    }
+    let ams: Vec<MemberAM> = user_ids
+        .iter()
+        .map(|uid| MemberAM {
+            group_id: Set(group_id),
+            user_id: Set(*uid),
+            create_time: Set(Some(now)),
+        })
+        .collect();
+    GroupMember::insert_many(ams)
+        .on_conflict(
+            sea_orm::sea_query::OnConflict::columns([MemberCol::GroupId, MemberCol::UserId])
+                .do_nothing()
+                .to_owned(),
+        )
+        .exec(txn)
+        .await
+        .map_err(db_err_500)?;
+    Ok(())
+}
+
+/// 批量成员校验（b323）：一次 `find_by_ids` 取回未删用户，缺失集 400、跨租集 403
+/// （与单条 [`validate_member`] 同码同语义，只是把"首个违规"扩展为"违规明细全列"）。
+async fn validate_members_batch<C: ConnectionTrait>(
+    txn: &C,
+    user_ids: &[i64],
+    group_tid: i64,
+) -> Result<(), ScimError> {
+    if user_ids.is_empty() {
+        return Ok(());
+    }
+    let found: std::collections::HashMap<i64, i64> = sys_user::Entity::find()
+        .filter(sys_user::Column::UserId.is_in(user_ids.to_vec()))
+        .filter(sys_user::Column::DelFlag.ne("2"))
+        .all(txn)
+        .await
+        .map_err(db_err_500)?
+        .into_iter()
+        .map(|u| (u.user_id, u.tenant_id))
+        .collect();
+    let missing: Vec<i64> = user_ids
+        .iter()
+        .filter(|uid| !found.contains_key(uid))
+        .copied()
+        .collect();
+    if !missing.is_empty() {
+        return Err(ScimError::new(
+            400,
+            format!("member user not found: {missing:?}"),
+        ));
+    }
+    let cross_tenant: Vec<i64> = user_ids
+        .iter()
+        .filter(|uid| {
+            found
+                .get(uid)
+                .is_some_and(|utid| !crate::common::tenant::grant_ends_match(group_tid, *utid))
+        })
+        .copied()
+        .collect();
+    if !cross_tenant.is_empty() {
+        return Err(ScimError::new(
+            403,
+            format!("成员用户与本组不属于同一租户: {cross_tenant:?}"),
+        ));
+    }
+    Ok(())
 }
 
 /// 删除成员记录
@@ -1340,17 +1392,21 @@ async fn grant_member_targets<C: ConnectionTrait>(
                 .into_iter()
                 .map(|r| r.role_id)
                 .collect();
-            for role_id in targets.iter().filter(|t| !held.contains(t)) {
-                let am = UserRoleAM {
+            // b323：per-target 循环 INSERT → 一条 insert_many（T 目标 = 1 条语句；
+            // IdP 全量同步数百成员 × 多绑定角色时事务持锁时间线性放大）。
+            // b283 的 ON CONFLICT DO NOTHING 语义逐字保留（"已存在"= 幂等成功，
+            // PG 事务不置 aborted）。
+            let new_roles: Vec<UserRoleAM> = targets
+                .iter()
+                .filter(|t| !held.contains(t))
+                .map(|role_id| UserRoleAM {
                     user_id: Set(user_id),
                     role_id: Set(*role_id),
                     source: Set(src.clone()),
-                };
-                // b283：并发下唯一冲突若按普通错误返回，PostgreSQL 会把**整个事务**置为
-                // aborted，后续语句一律 `current transaction is aborted` ⇒ 一次成员并发
-                // 写让整批 SCIM 同步 500（其它库上则表现为静默回滚）。用显式冲突目标列的
-                // ON CONFLICT DO NOTHING 把"已存在"变成幂等成功，事务继续可用。
-                SysUserRole::insert(am)
+                })
+                .collect();
+            if !new_roles.is_empty() {
+                SysUserRole::insert_many(new_roles)
                     .on_conflict(
                         sea_orm::sea_query::OnConflict::columns([
                             UserRoleCol::UserId,
@@ -1374,16 +1430,20 @@ async fn grant_member_targets<C: ConnectionTrait>(
                 .into_iter()
                 .map(|d| d.dept_id)
                 .collect();
-            for dept_id in targets.iter().filter(|t| !held.contains(t)) {
-                let am = UserDeptAM {
+            // b323：同 role 分支——per-target 循环 INSERT → 一条 insert_many
+            let new_depts: Vec<UserDeptAM> = targets
+                .iter()
+                .filter(|t| !held.contains(t))
+                .map(|dept_id| UserDeptAM {
                     id: sea_orm::NotSet,
                     user_id: Set(user_id),
                     dept_id: Set(*dept_id),
                     source: Set(src.clone()),
                     create_time: Set(Some(crate::common::datetime::now_naive())),
-                };
-                // b283：同上——`uk_user_dept (user_id, dept_id)` 冲突走 ON CONFLICT DO NOTHING
-                SysUserDept::insert(am)
+                })
+                .collect();
+            if !new_depts.is_empty() {
+                SysUserDept::insert_many(new_depts)
                     .on_conflict(
                         sea_orm::sea_query::OnConflict::columns([
                             UserDeptCol::UserId,
@@ -1465,9 +1525,16 @@ async fn diff_members<C: ConnectionTrait>(
     let current_ids: Vec<i64> = current.iter().map(|m| m.user_id).collect();
     // b71：绑定集合一次加载，供全部新增成员复用
     let targets = member_target_ids(txn, group_id).await?;
-    for uid in new_members {
-        if !current_ids.contains(uid) {
-            insert_member(txn, group_id, *uid, now).await?;
+    // b323：新增集批量插入（一条 insert_many）+ 每成员 grant 的内部已批量化；
+    // 删除路径保持逐条（revoke 带 source 谓词的单行 DELETE，量小且语义独立）
+    let to_add: Vec<i64> = new_members
+        .iter()
+        .filter(|uid| !current_ids.contains(uid))
+        .copied()
+        .collect();
+    if !to_add.is_empty() {
+        insert_members_batch(txn, group_id, &to_add, now).await?;
+        for uid in &to_add {
             grant_member(txn, group_id, mapping_type, *uid, &targets).await?;
         }
     }
