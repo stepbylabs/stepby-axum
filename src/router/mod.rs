@@ -111,7 +111,7 @@ use crate::middleware::permission_middleware;
 use crate::middleware::pwd_gate_middleware;
 use crate::middleware::rate_limit_middleware;
 use crate::middleware::request_id_middleware;
-use crate::middleware::response_cache::{ResponseCache, response_cache_middleware};
+use crate::middleware::response_cache::response_cache_middleware;
 use crate::middleware::security_headers;
 use crate::middleware::spa_fallback_middleware;
 use crate::middleware::tenant_host_middleware;
@@ -229,7 +229,9 @@ pub(crate) fn build_app_with_embedded_mode(state: Arc<AppState>, embedded_mode: 
         .route_layer(from_fn_with_state(state.clone(), op_recording_middleware))
         .route_layer(from_fn(export_gate_middleware))
         .route_layer(from_fn_with_state(
-            ResponseCache::default(),
+            // b304c：改用 AppState 里的同一实例——字典类型写路径与备份恢复收尾
+            // 要调 invalidate_all，独立实例（default）会让失效打在没人读的缓存上
+            state.response_cache.clone(),
             response_cache_middleware,
         ))
         .route_layer(from_fn_with_state(state.clone(), oper_log_middleware))

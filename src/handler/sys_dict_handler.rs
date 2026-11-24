@@ -243,6 +243,8 @@ pub async fn dict_type_add(
         .dict_service
         .add_dict_type(dto, operator.username(), operator.tenant_id())
         .await?;
+    // b304c：optionselect 下拉的进程内缓存随本次写入立即失效（此前最长 60s 旧值）
+    state.response_cache.invalidate_all();
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.add")))
 }
 
@@ -268,6 +270,8 @@ pub async fn dict_type_edit(
         .dict_service
         .edit_dict_type(dto, operator.username(), operator.tenant_id())
         .await?;
+    // b304c：optionselect 下拉的进程内缓存随本次写入立即失效（此前最长 60s 旧值）
+    state.response_cache.invalidate_all();
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.edit")))
 }
 
@@ -307,6 +311,8 @@ pub async fn dict_type_remove(
         .dict_service
         .delete_dict_types(ids, operator.username(), operator.tenant_id())
         .await?;
+    // b304c：optionselect 下拉的进程内缓存随本次写入立即失效（此前最长 60s 旧值）
+    state.response_cache.invalidate_all();
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.delete")))
 }
 

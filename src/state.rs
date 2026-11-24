@@ -95,6 +95,10 @@ pub struct AppState {
     pub frontend_error_service: SysFrontendErrorService,
     /// API 限流配置 Service
     pub rate_limit_service: SysRateLimitService,
+    /// HTTP 响应缓存句柄（b304c：从 route_layer 独立实例收编进 AppState——
+    /// 字典类型写路径与备份恢复收尾需要调用 `invalidate_all` 做本进程显式失效，
+    /// 独立实例状态下写路径拿不到它；路由挂载处与写路径共享同一实例）
+    pub response_cache: crate::middleware::ResponseCache,
     /// 告警规则引擎 Service（指标采集 / 评估 / 通知）
     pub alert_service: SysAlertService,
     /// 字段级权限 M2：角色字段权限矩阵服务（三层开关判定链单一入口）
@@ -444,6 +448,8 @@ impl AppState {
                 crate::service::sys_audit_change_service::SysAuditChangeService::new(db.clone()),
             frontend_error_service: SysFrontendErrorService::new(db.clone()),
             rate_limit_service: SysRateLimitService::new(db.clone(), store.clone()),
+            // b304c：响应缓存句柄与 route_layer 挂载处共享同一实例（写路径失效需要）
+            response_cache: crate::middleware::ResponseCache::default(),
             alert_service: SysAlertService::new(db.clone(), store.clone(), config.clone()),
             // 字段级权限 M2：矩阵服务（三层开关判定链单一入口）
             field_perm_service,

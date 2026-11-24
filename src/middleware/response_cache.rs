@@ -48,15 +48,14 @@ const MAX_CACHE_ENTRIES: u64 = 128;
 
 /// 响应缓存白名单（幂等只读 GET 的纯静态元数据接口）
 ///
-/// 设计约束：**只缓存"变化极慢、可容忍短暂过期、无需写操作失效"的纯静态下拉**。
-/// 禁止把任何会被 POST/PUT/DELETE 写操作修改的接口加入白名单——
-/// 该缓存层不做"写操作→主动失效"，若缓存可变资源会读到脏数据（曾在
-/// `dict/data/type/*`、`configKey/*` 上因集成测试"改删后再查命中旧缓存"而暴露）。
-/// 因此白名单仅保留字典类型下拉 `optionselect`（各页面下拉框共用，字典类型变更
-/// 属低频运维操作，TTL 60s 的短暂过期可接受），其余一律走原逻辑。
+/// 设计约束：白名单只放「内容会被写操作改变，但写路径已配对调用
+/// [`ResponseCache::invalidate_all`] 做本进程显式失效（b304c）+ 多实例其它节点按
+/// TTL 自愈」的接口。曾因"改删后再查命中旧缓存"暴露过脏读的 `dict/data/type/*`、
+/// `configKey/*` 一律不在白名单（它们的写路径没有本层失效，属可变资源）。
 const WHITELIST: &[&str] = &[
     // 字典类型下拉（全量静态下拉，登录后任意用户可见，内容与用户无关；
-    // 字典类型表变更极低频，短 TTL 过期可容忍）
+    // 字典类型变更低频：本进程写路径 add/edit/remove 成功后显式失效（b304c），
+    // 其它节点按 TTL 60s 自愈）
     "/system/dict/type/optionselect",
 ];
 
@@ -105,6 +104,22 @@ impl ResponseCache {
                 .zip(&segs)
                 .all(|(p, s)| p.starts_with('{') || p == s)
         })
+    }
+
+    /// 全量失效进程内响应缓存（b304c：写路径 → 主动失效）。
+    ///
+    /// 白名单端点（字典类型下拉 `optionselect`）的内容会被字典类型的增/改/删改变——
+    /// 此前该层"不做写操作失效"，管理页刚加的字典类型最长 60s 在下拉里看不见
+    /// （TTL 自愈），本进程内改用显式失效把这一窗口收敛到 0。
+    /// 多实例部署时**其它节点**仍按 TTL 自愈（进程内缓存不跨节点，属本层既有边界）。
+    ///
+    /// 消费方（同一事实源约束，改动须同步）：
+    /// - 字典类型写路径 `sys_dict_handler.rs` 的 add/edit/remove 三处成功分支；
+    /// - 备份恢复收尾 `sys_backup_handler.rs::restore`（恢复可能整体替换字典类型表，
+    ///   与限流 local_cache 的 P0-H2 同款形状）——由
+    ///   `the_restore_post_action_lock` 形状锁钉住，摘掉即红。
+    pub fn invalidate_all(&self) {
+        self.inner.invalidate_all();
     }
 }
 
@@ -296,29 +311,35 @@ mod tests {
 
     const SOURCE: &str = include_str!("response_cache.rs");
 
-    fn function_body(name: &str) -> String {
+    /// 花括号配平截取函数体（b304c 泛化： SOURCE 之外的文件也要能提取——
+    /// 写路径配对失效扫描锁需要读 sys_dict_handler.rs 的三个 handler 函数体）。
+    fn fn_body(src: &str, name: &str) -> String {
         let marker = format!("fn {name}");
-        let start = SOURCE
+        let start = src
             .find(&marker)
             .unwrap_or_else(|| panic!("找不到函数 {name}（改名后本锁必须同步）"));
-        let open = SOURCE[start..]
+        let open = src[start..]
             .find('{')
             .map(|i| start + i)
             .expect("函数签名后必须有花括号");
         let mut depth = 0usize;
-        for (i, ch) in SOURCE[open..].char_indices() {
+        for (i, ch) in src[open..].char_indices() {
             match ch {
                 '{' => depth += 1,
                 '}' => {
                     depth -= 1;
                     if depth == 0 {
-                        return SOURCE[open..=open + i].to_string();
+                        return src[open..=open + i].to_string();
                     }
                 }
                 _ => {}
             }
         }
         panic!("函数 {name} 花括号不配平");
+    }
+
+    fn function_body(name: &str) -> String {
+        fn_body(SOURCE, name)
     }
 
     /// 共用尺（b149 项 27 并轨）：本仓这一族此前有三份互不相等的私有谓词，
@@ -420,6 +441,52 @@ mod tests {
             pwd_ver: 0,
             pat_scopes: None,
             tid,
+        }
+    }
+
+    /// b304c：`invalidate_all` 必须真实清空缓存条目（行为锁）。
+    ///
+    /// 白名单写路径配对失效的前提是"失效调用真的有效"——往缓存里放一条再全量失效，
+    /// 条目必须读不到（否则写路径的失效调用就是打在空气上的安慰剂）。
+    #[tokio::test]
+    async fn invalidate_all_evicts_cached_entries() {
+        let cache = ResponseCache::default();
+        let key = "GET /system/dict/type/optionselect#tid=0".to_string();
+        cache
+            .inner
+            .insert(
+                key.clone(),
+                CachedResponse {
+                    body: b"{\"code\":200}".to_vec(),
+                    content_type: None,
+                },
+            )
+            .await;
+        assert!(
+            cache.inner.get(&key).await.is_some(),
+            "前置：条目必须真实在缓存中（否则本测试测的是空气）"
+        );
+        cache.invalidate_all();
+        assert!(
+            cache.inner.get(&key).await.is_none(),
+            "失效后条目必须读不到——写路径的失效调用不得是安慰剂"
+        );
+    }
+
+    /// b304c：字典类型三处写路径必须与失效**配对**（结构锁，跨文件扫描）。
+    ///
+    /// `invalidate_all` 是行为锁（上一条）；本锁钉的是**调用面**：add/edit/remove 三个
+    /// handler 的函数体必须各含一次失效调用——新增写入口（或漏掉其中一处）都会让
+    /// "刚改完下拉 60s 旧值"从个别页面复发为部分页面常态。
+    #[test]
+    fn dict_type_write_paths_invalidate_response_cache() {
+        const HANDLER: &str = include_str!("../handler/sys_dict_handler.rs");
+        for name in ["dict_type_add", "dict_type_edit", "dict_type_remove"] {
+            let body = fn_body(HANDLER, name);
+            assert!(
+                body.contains("response_cache.invalidate_all()"),
+                "{name} 成功分支缺少响应缓存失效调用——写后下拉最长 60s 旧值（b304c 回归）"
+            );
         }
     }
 

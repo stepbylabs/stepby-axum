@@ -288,6 +288,10 @@ pub async fn restore(
     // 还有进程内 local_cache，恢复后 ≤10s 内仍使用旧配置，多实例部署时影响面放大。
     state.rate_limit_service.invalidate_all_cache().await;
 
+    // b304c：响应缓存（optionselect 下拉）同款形状——进程内缓存不随 clear_business_caches
+    // 的 Redis 键族清理而失效；恢复可能整体替换字典类型表，本节点不下拉将最长 60s 旧值。
+    state.response_cache.invalidate_all();
+
     // b144：调度器按恢复后的库重同步。调度器持有的是**注册那一刻的任务行快照**
     // （`add_job` 把整行 clone 进 cron 闭包），恢复后不重同步就会出现三种"界面与事实分家"：
     // 备份里已删/已停的任务照跑、被改过的 cron 按旧值跑、备份里新增的启用任务永远不跑。
@@ -592,6 +596,11 @@ mod restore_post_action_lock {
         assert!(
             body.contains("invalidate_all_cache()"),
             "恢复后未失效限流服务的进程内 local_cache"
+        );
+        // b304c：响应缓存（optionselect）的进程内失效同形钉住（恢复可能整体替换字典类型表）
+        assert!(
+            body.contains("response_cache.invalidate_all()"),
+            "恢复后未失效 HTTP 响应缓存（optionselect 下拉最长 60s 旧值）"
         );
     }
 
