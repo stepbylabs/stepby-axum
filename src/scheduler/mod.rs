@@ -823,6 +823,7 @@ impl JobScheduler {
                         db.clone(),
                         config.clone(),
                         msg_service,
+                        store.clone(),
                     );
                     match flow_service
                         .scan_timeouts_with_redis(store.clone(), config.flow.scan_batch_limit)
@@ -1792,6 +1793,18 @@ const RETENTION_CATCHUP_CLAIM_TTL_SECS: u64 = 600;
 /// 启动补跑的预算上限：清理体内部各步已各自容错，这里只保证"卡死可观测"（AGENTS B.6）。
 const RETENTION_CATCHUP_BUDGET: Duration = Duration::from_secs(600);
 
+/// 保留期清理**整轮互斥**键（SharedStore）。
+///
+/// 为什么必须有（b310 立）：三条触发径（03:00 cron / 手动 invoke_target / 启动补跑）
+/// 都落到 `run_cleanup_expired_logs`，而它此前**没有任何互斥**。多副本共库且各副本都跑
+/// 调度器时，同一窗口会被并发处理：两个实例各导出一份**内容相同**的 JSONL（归档目录
+/// 出现重复对象）、各自给同一段 `(first_oper_id,last_oper_id)` 登记锚点（锚点重复 ⇒
+/// 链校验对同一段重复记账）、后到的 DELETE 影响 0 行但整轮仍报成功。
+/// 单副本看不出问题，正是它长期没被发现的原因。
+pub(crate) const RETENTION_RUN_LOCK_KEY: &str = "retention:cleanup:run_lock";
+/// 运行锁 TTL（秒）：整轮清理是"分钟级"任务，取 1 小时作为进程崩溃后的自愈上界。
+const RETENTION_RUN_LOCK_TTL_SECS: u64 = 3600;
+
 // 三个阈值之间的**结构不变式**用编译期断言钳住（比运行时测试更强：写错就编不过）。
 // ① 补跑阈值必须 < 24h，否则"今天 03:00 刚跑过"的清晨重启会再扫一轮全表；
 // ② 标记 TTL 必须 > 补跑阈值，否则标记先过期 ⇒ 每次启动都判定"很久没跑过"。
@@ -1892,7 +1905,52 @@ pub(crate) async fn run_cleanup_expired_logs(
     store: Arc<dyn crate::shared_store::SharedStore>,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let started = std::time::Instant::now();
+
+    // 整轮互斥（单点收敛：三条触发径共用本函数，闸放在这里即全部覆盖）
+    let owner = format!(
+        "{}:{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_millis()
+    );
+    match store
+        .set_nx_ex(RETENTION_RUN_LOCK_KEY, &owner, RETENTION_RUN_LOCK_TTL_SECS)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            // 另一个实例正在清同一窗口：跳过是**正确结局**，不是失败。
+            // 不写 `retention:last_success_at`（真实那一轮会写），不记失败指标。
+            tracing::info!("保留期清理已由其它实例执行中，本实例跳过本轮（运行锁被占用）");
+            return Ok("cleanup_expired_logs 跳过（另一实例持有运行锁）".to_string());
+        }
+        Err(e) => {
+            // fail-closed：共享态不可用时无法保证互斥 ⇒ 宁可不跑（数据保留），
+            // 也不能冒着"重复导出 + 重复锚点"的风险跑一轮。
+            crate::observability::metrics::MetricsRegistry::global().record_job_execution(
+                "cleanup_expired_logs",
+                "1",
+                0,
+            );
+            return Err(format!("保留期清理运行锁获取失败（fail-closed，本轮跳过）: {e}").into());
+        }
+    }
+
     let outcome = cleanup_expired_logs_inner(db, config, archive_storage).await;
+
+    // 释放：仅当仍是自己持有时才删（TTL 过期后可能已被别的实例接管，
+    // 无条件 del 会把对方的锁删掉，让第三个实例同时进来）
+    match store.get(RETENTION_RUN_LOCK_KEY).await {
+        Ok(Some(current)) if current == owner => {
+            if let Err(e) = store.del(&[RETENTION_RUN_LOCK_KEY.to_string()]).await {
+                tracing::warn!(
+                    "保留期清理运行锁释放失败（TTL {}s 后自动过期）: {e}",
+                    RETENTION_RUN_LOCK_TTL_SECS
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("保留期清理运行锁持有人校验失败（交由 TTL 过期）: {e}"),
+    }
     let cost_ms = started.elapsed().as_millis() as u64;
     match &outcome {
         Ok(summary) => {
@@ -2326,9 +2384,7 @@ mod tests {
     fn mmdb_update_lock_key_is_single_source_across_handler_and_scheduler() {
         let sched = production_view();
         assert!(
-            sched.contains(
-                "crate::common::constants::IP_LOCATION_UPDATE_LOCK_KEY"
-            ),
+            sched.contains("crate::common::constants::IP_LOCATION_UPDATE_LOCK_KEY"),
             "scheduler 必须抢跨入口 update 锁常量（无条件，与 cluster_mode 解耦）"
         );
         assert!(

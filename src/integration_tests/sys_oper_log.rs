@@ -1129,3 +1129,100 @@ async fn it_opl_archive_compensates_object_when_transaction_fails() {
         "事务失败后不得留下无主归档对象（无锚点指向、永不被清理）：{leaked:?}"
     );
 }
+
+/// b310：保留期清理必须有整轮互斥（多副本共库时同一窗口只能被处理一次）
+///
+/// 立的案：三条触发径（03:00 cron / 手动 invoke_target / 启动补跑）都落到
+/// `run_cleanup_expired_logs`，此前**无任何互斥**。多副本各跑调度器时同一窗口被并发处理：
+/// 两份内容相同的 JSONL（重复归档对象）+ 同一段重复锚点 + 后到者 DELETE 影响 0 行但报成功。
+///
+/// 判据：运行锁被别人持有时本轮必须**跳过且不删数据**；锁释放后同一窗口可正常清理。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn it_retention_cleanup_is_mutually_exclusive() {
+    use crate::scheduler::RETENTION_RUN_LOCK_KEY;
+
+    let ctx = TestContext::new().await;
+    let id1 = create_oper_log(&ctx).await;
+    let id2 = {
+        let _ = create_oper_log(&ctx).await;
+        wait_operlog_by_url_n(&ctx, "/system/notice", 2).await
+    };
+    let cutoff = {
+        use sea_orm::EntityTrait;
+        let rows = crate::entity::sys_oper_log::Entity::find()
+            .all(&ctx.state.db)
+            .await
+            .expect("直查 oper_log");
+        let t = |oid: i64| {
+            rows.iter()
+                .find(|r| r.oper_id == oid)
+                .and_then(|r| r.oper_time)
+                .expect("行应存在")
+        };
+        t(id1) + (t(id2) - t(id1)) / 2
+    };
+
+    // 模拟"另一实例正在跑"：自己先把运行锁占住
+    let held = ctx
+        .state
+        .store
+        .set_nx_ex(RETENTION_RUN_LOCK_KEY, "other-instance", 600)
+        .await
+        .expect("占锁失败");
+    assert!(held, "首次占锁应成功");
+
+    // 把保留期压到 0 天：窗口覆盖刚造的行。这样"跳过"与"真删"在数据上可区分
+    // （否则默认 90 天窗口里没有待删行，跳过断言会退化成恒真）。
+    let mut cfg = (*ctx.state.config).clone();
+    cfg.sys_log.retention_days = 0;
+    cfg.sys_log.retention_mode = "delete".to_string();
+    let skipped = crate::scheduler::run_cleanup_expired_logs(
+        ctx.state.db.clone(),
+        &cfg,
+        None,
+        ctx.state.store.clone(),
+    )
+    .await
+    .expect("锁被占时应正常返回（跳过不是失败）");
+    assert!(
+        skipped.contains("跳过"),
+        "锁被占时必须报告跳过，实际: {skipped}"
+    );
+
+    // 数据一行都不许少（跳过 ≠ 静默执行）
+    {
+        use sea_orm::EntityTrait;
+        let rows = crate::entity::sys_oper_log::Entity::find()
+            .all(&ctx.state.db)
+            .await
+            .expect("复查 oper_log");
+        assert!(
+            rows.iter().any(|r| r.oper_id == id1),
+            "跳过时不得删除任何行"
+        );
+        // 锚点也不得新增
+        let anchors = crate::entity::sys_log_archive_anchor::Entity::find()
+            .all(&ctx.state.db)
+            .await
+            .expect("复查锚点");
+        assert!(anchors.is_empty(), "跳过时不得登记锚点：{anchors:?}");
+    }
+
+    // 释放后再跑：本轮真正执行（默认 retention_days 决定窗口，这里用 service 直调保证窗口可命中）
+    ctx.state
+        .store
+        .del(&[RETENTION_RUN_LOCK_KEY.to_string()])
+        .await
+        .expect("释放锁失败");
+    let affected = ctx
+        .state
+        .oper_log_service
+        .cleanup_before(
+            cutoff,
+            crate::config::settings::LogRetentionMode::Delete,
+            None,
+        )
+        .await
+        .expect("释放锁后清理应成功");
+    assert!(affected >= 1, "释放锁后应真正删除过期行，实际: {affected}");
+}
