@@ -992,10 +992,17 @@ fn dedupe_and_guard(pairs: Vec<(i64, i64)>, applicant_id: i64) -> Vec<(i64, i64)
 }
 
 /// 审批工作流 Service
+/// 审批写闸的 TTL（秒）：审批是短事务（毫秒级），30s 足够覆盖 GC/慢库抖动；
+/// 闸由 `with_write_guard` 的 RAII 守卫在提交后立即释放，正常路径不会等满。
+const FLOW_ACT_LOCK_TTL_SECS: u64 = 30;
+
 pub struct SysFlowService {
     db: DatabaseConnection,
     config: Arc<crate::config::Settings>,
     msg_service: SysMsgService,
+    /// 共享态存储：审批聚合的写闸（b309）用它做跨实例互斥。
+    /// 不用 DB 行锁的原因见 `common::write_guard::flow_act_key` 的文档。
+    store: std::sync::Arc<dyn crate::shared_store::SharedStore>,
 }
 
 impl SysFlowService {
@@ -1003,11 +1010,13 @@ impl SysFlowService {
         db: DatabaseConnection,
         config: Arc<crate::config::Settings>,
         msg_service: SysMsgService,
+        store: std::sync::Arc<dyn crate::shared_store::SharedStore>,
     ) -> Self {
         Self {
             db,
             config,
             msg_service,
+            store,
         }
     }
 
@@ -1366,6 +1375,34 @@ impl SysFlowService {
         let task = self
             .load_task_for_act(task_id, operator_id, operator_tid)
             .await?;
+        // b309：整个「条件更新本行 → 读同节点全部行 → 判是否收敛 → 写单据投影」窗口
+        // 必须在同一把闸内。否则两个审批人同时通过时，各自都看不到对方刚写的 approved
+        // （MySQL RR 快照 / PG 语句快照），双双判"节点未完成" ⇒ 节点永不收敛，
+        // 单据停在 pending 且无待办（不可自愈）。
+        let key = crate::common::write_guard::flow_act_key(
+            task.tenant_id,
+            &task.biz_type,
+            task.biz_id,
+            i64::from(task.round_no),
+        );
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            FLOW_ACT_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            self.approve_or_reject_locked(task, operator_id, dto),
+        )
+        .await
+    }
+
+    /// [`Self::approve_or_reject`] 的闸内实现。**只能**经外壳调用——直接调用会绕过
+    /// 会签聚合的互斥（那正是节点卡死的成因）。
+    async fn approve_or_reject_locked(
+        &self,
+        task: sys_flow_task::Model,
+        operator_id: i64,
+        dto: &FlowActionDto,
+    ) -> Result<FlowActOutcome, ServiceError> {
         let approve = dto.action == "approve";
 
         // 业务类型必须已注册（W-19）：推进/终止都要用注册项的链与投影回写。
@@ -1393,7 +1430,12 @@ impl SysFlowService {
         let new_task_status = if approve { "approved" } else { "rejected" };
         let affected = self
             .task_repo()
-            .update_status_if_pending_conn(&txn, task_id, new_task_status, dto.comment.as_deref())
+            .update_status_if_pending_conn(
+                &txn,
+                task.task_id,
+                new_task_status,
+                dto.comment.as_deref(),
+            )
             .await
             .map_err(db_to_svc)?;
         if affected == 0 {
@@ -1471,7 +1513,7 @@ impl SysFlowService {
         .await?;
 
         txn.commit().await.map_err(db_to_svc)?;
-        outcome.task = self.task_by_id(task_id).await?;
+        outcome.task = self.task_by_id(task.task_id).await?;
         Ok(outcome)
     }
 
@@ -2049,6 +2091,32 @@ impl SysFlowService {
             .load_task_for_act(task_id, operator_id, operator_tid)
             .await?;
         ensure_action_allowed(task.actions_json.as_deref(), "countersign_del")?;
+        // b309：减签同样会重聚合节点，必须与 approve 共用同一把单据闸，
+        // 否则"这边减签、那边通过"两个动作各自读到旧快照，节点仍可能不收敛。
+        let key = crate::common::write_guard::flow_act_key(
+            task.tenant_id,
+            &task.biz_type,
+            task.biz_id,
+            i64::from(task.round_no),
+        );
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            FLOW_ACT_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            self.countersign_del_locked(task, operator_id, to_user_id, comment),
+        )
+        .await
+    }
+
+    /// [`Self::countersign_del`] 的闸内实现（理由同 `approve_or_reject_locked`）。
+    async fn countersign_del_locked(
+        &self,
+        task: sys_flow_task::Model,
+        operator_id: i64,
+        to_user_id: i64,
+        comment: Option<&str>,
+    ) -> Result<FlowActOutcome, ServiceError> {
         let rows = self
             .task_repo()
             .find_by_biz_round(
@@ -2145,7 +2213,7 @@ impl SysFlowService {
         };
         let _to_status = self.settle_node(&txn, &task, now, &mut outcome).await?;
         txn.commit().await.map_err(db_to_svc)?;
-        outcome.task = self.task_by_id(task_id).await?;
+        outcome.task = self.task_by_id(task.task_id).await?;
         Ok(outcome)
     }
 
@@ -2209,6 +2277,39 @@ impl SysFlowService {
                 "error.flow.target_tenant_mismatch"
             )));
         }
+        // b310：加签同样改变**节点的票型与票数**（把单人行升级成会签并追一行），
+        // 与 approve / 减签读的是同一份节点快照 ⇒ 必须共用同一把单据闸。
+        // 缺闸的后果：加签读到"待审"后、写入前对方把节点办结（同轮兄弟行已 cancelled、
+        // 投影已推进），加签仍会升级并插入一条 pending 行——节点早已结算，这条待办
+        // 永远没人处理，而单据看起来已经办完（内存里的脏待办无人可清）。
+        let key = crate::common::write_guard::flow_act_key(
+            task.tenant_id,
+            &task.biz_type,
+            task.biz_id,
+            i64::from(task.round_no),
+        );
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            FLOW_ACT_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            self.countersign_add_locked(task, operator_id, to_user_id),
+        )
+        .await
+    }
+
+    /// [`Self::countersign_add`] 的闸内实现
+    ///
+    /// 闸内才做"是否已存在该审批人"的判定：闸外判重（原实现）会被并发加签双双击穿，
+    /// 后一个请求靠 `uk_flow_task_tenant_biz` 兜底报 500 —— 用户看到"数据库错误"而不是
+    /// "该审批人已在会签名单中"。
+    async fn countersign_add_locked(
+        &self,
+        task: sys_flow_task::Model,
+        operator_id: i64,
+        to_user_id: i64,
+    ) -> Result<FlowActOutcome, ServiceError> {
+        let task_id = task.task_id;
         // 防重：同轮同节点已存在该审批人（含已处理行）→ 400，避免唯一索引报错暴露为 500
         if self
             .task_repo()
@@ -2239,7 +2340,12 @@ impl SysFlowService {
                 let task_repo = task_repo.clone();
                 Box::pin(async move {
                     // 1) 同轮同节点 pending 行升级为会签（带租户收敛：不得改到他租同号单据）
-                    task_repo
+                    //
+                    // b310：这条 UPDATE 同时是**新鲜度判据**——它只匹配 `status='pending'`，
+                    // 改到 0 行说明节点在本事务开始前已被办结（对方通过/驳回/减签收敛），
+                    // 此时再插一行待办就是"结算后新增的脏待办"。整体回滚并返回与
+                    // approve 同一条错误（前端语义一致：该任务已不在待审状态）。
+                    let marked = task_repo
                         .mark_node_countersign_conn(
                             txn,
                             &task_biz_type,
@@ -2250,6 +2356,11 @@ impl SysFlowService {
                         )
                         .await
                         .map_err(super::sys_flow_service::db_to_svc)?;
+                    if marked == 0 {
+                        return Err(ServiceError::bad_request(&crate::tr!(
+                            "error.flow.task_not_pending"
+                        )));
+                    }
 
                     // 2) 追加会签行（快照同节点上下文）
                     let am = sys_flow_task::ActiveModel {
@@ -4233,5 +4344,63 @@ mod tests {
                 }
         "#;
         assert!(windows_take_three_states(good).is_ok(), "合规夹具必须放行");
+    }
+
+    /// b309 结构锁：审批的两个聚合入口必须在**单据级写闸**内执行。
+    ///
+    /// 立的案：`approve_or_reject` / `countersign_del` 都是「改本行 → 读同节点全部行 →
+    /// 判节点是否完成 → 写单据投影」的复合决定。没有闸时，两个审批人**各自的行不同**，
+    /// 数据库不会让它们互斥：在 MySQL（RR 快照）/ PG（语句快照）下双方都读不到对方刚写的
+    /// approved ⇒ 双双判"节点未完成" ⇒ 节点永不收敛、单据停在 pending 且无待办。
+    /// 该竞态在 SQLite 上不可复现（单写者 + 单连接池会把两个事务串行化），
+    /// 所以只能钉结构：闸没了就必须红，不能靠"测试环境跑不出来"当无事。
+    #[test]
+    fn flow_act_entries_are_wrapped_by_document_write_guard() {
+        let src = include_str!("sys_flow_service.rs");
+        // 去掉测试模块，避免本用例自己的字面量把自己判绿
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+
+        let body_of = |marker: &str| -> String {
+            let start = prod
+                .find(marker)
+                .unwrap_or_else(|| panic!("找不到入口 {marker}（改名后必须同步本锁）"));
+            // 从签名行起的第一个 '{' 开始做括号配对
+            let open = prod[start..].find('{').expect("签名后应有函数体") + start;
+            let mut depth = 0i32;
+            for (off, ch) in prod[open..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return prod[start..open + off].to_string();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            panic!("{marker} 函数体括号未闭合（采集面坏了）")
+        };
+
+        for (entry, locked) in [
+            ("async fn approve_or_reject(", "approve_or_reject_locked("),
+            ("async fn countersign_del(", "countersign_del_locked("),
+            // b310：加签改变节点票型/票数，同属"读节点快照→判定→写"的复合决定
+            ("async fn countersign_add(", "countersign_add_locked("),
+        ] {
+            let body = body_of(entry);
+            assert!(
+                body.contains("flow_act_key("),
+                "{entry} 必须按单据构造写闸键（否则等于没闸）"
+            );
+            assert!(
+                body.contains("with_write_guard("),
+                "{entry} 必须包在 with_write_guard 内（b309：会签聚合的互斥）"
+            );
+            assert!(
+                body.contains(locked),
+                "{entry} 必须经 {locked} 在闸内执行；直接调用实现会绕过互斥"
+            );
+        }
     }
 }
