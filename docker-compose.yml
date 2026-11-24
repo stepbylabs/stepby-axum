@@ -86,8 +86,9 @@ services:
     volumes:
       - stepby_redis_data:/data
     healthcheck:
-      # 口令在容器运行时由 $$REDIS_PASSWORD 展开
-      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      # b316 D2：口令走 REDISCLI_AUTH 环境变量（同仓 backup.sh / helm 纪律），
+      # 不进 argv——-a "$PASS" 会被同机 ps / /proc/<pid>/cmdline 读到。
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli --no-auth-warning ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
