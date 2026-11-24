@@ -391,4 +391,105 @@ mod tests {
             "`!` 是合规形态，不得误报"
         );
     }
+
+    /// b311：对**转义过用户输入**的裸 SQL LIKE（同上下文出现 `like_escape(`），
+    /// 占位符与 ESCAPE 必须在同字面量成对。
+    ///
+    /// b309 的 fuzzy_violations 只认链式 `.like(`（LikeExpr 自带 escape），裸 SQL 整族
+    /// 从采集面逃逸：`sys_notice_read` 把 `like_escape(sv)` 生成的 pattern 拼进 `LIKE {}`，
+    /// 却没配对 ESCAPE —— SQLite（默认部署档） LIKE 没有默认转义符，`sys!_user` 匹配不到
+    /// `sys_user`，比不转义更糟。
+    ///
+    /// 判据刻意**不**覆盖"没转义输入"的 LIKE（如 `perms LIKE {}` 前缀匹配、审计关键词
+    /// 查询）——它们没有 `!` 转义符需要声明，强求 ESCAPE 是误报。故只对含 `like_escape(`
+    /// 调用的文件检查其裸 SQL LIKE 字面量；与转义符取值（LIKE_ESCAPE_CHAR 单源）解耦，
+    /// 不写死 `'!'`。
+    #[test]
+    fn raw_sql_like_placeholders_declare_escape() {
+        /// 返回缺失 ESCAPE 的裸 SQL LIKE 字面量。按每个 LIKE 分别判定：ESCAPE 必须出现在
+        /// 该 LIKE 之后、下一个 LIKE 之前（多谓词共用一个字符串时不能"一处声明替另一处"）。
+        fn missing<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
+            let mut out = Vec::new();
+            for line in lines {
+                let mut rest = line;
+                while let Some(a) = rest.find('"') {
+                    let after = &rest[a + 1..];
+                    let Some(b) = after.find('"') else {
+                        break;
+                    };
+                    let lit = &after[..b];
+                    let mut from = 0usize;
+                    while let Some(rel) = lit[from..].find("LIKE ") {
+                        let p = from + rel;
+                        let tail = lit[p + 5..].trim_start();
+                        let parameterized =
+                            tail.starts_with('?') || tail.starts_with('{') || tail.starts_with('$');
+                        let next_like = lit[p + 5..]
+                            .find("LIKE ")
+                            .map(|i| p + 5 + i)
+                            .unwrap_or(lit.len());
+                        let has_escape = lit[p + 5..next_like].contains("ESCAPE");
+                        if parameterized && !has_escape {
+                            out.push(lit.trim().to_string());
+                        }
+                        from = p + 5;
+                        if from >= lit.len() {
+                            break;
+                        }
+                    }
+                    rest = &after[b + 1..];
+                }
+            }
+            out
+        }
+
+        // 合成双向（变异实证）：去掉 ESCAPE 必须判红，保留不得误报；多谓词逐个判。
+        let bad = missing(std::iter::once(
+            r#"format!("AND (u.user_name LIKE {} OR u.nick_name LIKE {}) ", ph(a), ph(b))"#,
+        ));
+        assert!(!bad.is_empty(), "缺 ESCAPE 的裸 SQL LIKE 必须判红: {bad:?}");
+        let good = missing(std::iter::once(
+            r#"format!("AND (u.user_name LIKE {} ESCAPE '!' OR u.nick_name LIKE {} ESCAPE '!') ", ph(a), ph(b))"#,
+        ));
+        assert!(
+            good.is_empty(),
+            "声明 ESCAPE 的裸 SQL LIKE 不得误报: {good:?}"
+        );
+        // 一处声明替不了另一处（两个 LIKE 只有一个 ESCAPE ⇒ 仍报）
+        let half = missing(std::iter::once(
+            r#"format!("u LIKE {} ESCAPE '!' OR n LIKE {} ", ph(a), ph(b))"#,
+        ));
+        assert_eq!(half.len(), 1, "多谓词只有一个 ESCAPE 仍须判红: {half:?}");
+
+        // 真树：全仓生产码（剥注释）必须 0 违规；采集面下限防空扫描。
+        let cfg = Scan {
+            comments: Comments::Blank,
+            ..Scan::default()
+        };
+        let mut violations = Vec::new();
+        let mut face = 0usize;
+        let mut escaped_files = 0usize;
+        for f in prod_scan::prod_files(&cfg) {
+            let lines = prod_scan::normalize(&f.text(), &cfg);
+            face += lines.len();
+            // 只检查"转义过输入"的文件：没 like_escape 的 LIKE 无需 ESCAPE（前缀匹配等）。
+            let text = lines.join("\n");
+            if !text.contains("like_escape(") {
+                continue;
+            }
+            escaped_files += 1;
+            for lit in missing(lines.iter().map(|s| s.as_str())) {
+                violations.push(format!("{}: {lit}", f.rel));
+            }
+        }
+        assert!(face > 30_000, "生产码采集面塌了（{face} 行）");
+        assert!(
+            escaped_files >= 3,
+            "含 like_escape 的生产文件只有 {escaped_files} 个（应 ≥3：notice_read/gen_table/global_search），采集面坏了"
+        );
+        assert!(
+            violations.is_empty(),
+            "转义输入的裸 SQL LIKE 占位符必须配对 ESCAPE: {violations:?}"
+        );
+    }
 }

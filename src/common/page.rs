@@ -244,6 +244,22 @@ mod tests {
             next.starts_with(".order_by_") && !next.contains("s.column")
         }
 
+        /// b311：裸 SQL 动态排序（`format!("ORDER BY {expr} …")`）逃过了上面的链式判据
+        /// （它只认 `.order_by(s.column, s.dir)`）。同一 b286 症状：按非唯一列排序 +
+        /// 分页，同值行相邻页重复/漏显。判据取字符串字面量内的 ORDER BY 段，逗号后必须
+        /// 还有第二个排序键（主键兜底）。`format!` 的参数逗号在字面量结束引号之外，不计入。
+        fn raw_order_has_tiebreaker(line: &str) -> bool {
+            const MARKER: &str = "format!(\"ORDER BY ";
+            let Some(p) = line.find(MARKER) else {
+                return false;
+            };
+            let after = &line[p + MARKER.len()..];
+            let seg_end = after.find('"').unwrap_or(after.len());
+            let seg = &after[..seg_end];
+            // 字面量内出现逗号 ⇒ 逗号后还有排序列（tie-breaker）
+            seg.contains(',')
+        }
+
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let dir = root.join("src/repository");
         let files = crate::common::prod_scan::walk_rs(&dir);
@@ -254,8 +270,8 @@ mod tests {
         );
         let mut checked = 0usize;
         let mut missing = Vec::new();
-        for file in files {
-            let raw = std::fs::read_to_string(&file)
+        for file in &files {
+            let raw = std::fs::read_to_string(file)
                 .unwrap_or_else(|e| panic!("读取 {} 失败：{e}", file.display()));
             // 剥注释与测试代码，避免文档里提到的形状把锁打红
             let clean = crate::common::prod_scan::normalize(
@@ -285,6 +301,38 @@ mod tests {
             "动态排序缺主键 tie-breaker（翻页会重复/漏行）：{missing:?}"
         );
 
+        // b311：裸 SQL 形态另走一条判据（上面只认链式 `.order_by`）。全仓扫所有
+        // repository 文件，收集 `format!("ORDER BY {expr} …")` 且字面量内无逗号兜底者。
+        let mut raw_checked = 0usize;
+        let mut raw_missing = Vec::new();
+        for file in &files {
+            let raw = std::fs::read_to_string(file)
+                .unwrap_or_else(|e| panic!("读取 {} 失败：{e}", file.display()));
+            let clean = crate::common::prod_scan::normalize(
+                &raw,
+                &crate::common::prod_scan::Scan {
+                    comments: crate::common::prod_scan::Comments::DropBlocks,
+                    ..Default::default()
+                },
+            )
+            .join("\n");
+            for line in clean.lines() {
+                if line.contains("format!(\"ORDER BY ") {
+                    raw_checked += 1;
+                    if !raw_order_has_tiebreaker(line) {
+                        raw_missing.push(format!("{}: {}", file.display(), line.trim()));
+                    }
+                }
+            }
+        }
+        assert!(
+            raw_missing.is_empty(),
+            "裸 SQL 动态排序缺主键 tie-breaker（翻页会重复/漏行）：{raw_missing:?}"
+        );
+        // raw_checked 仅作采集计数：裸 SQL 排序随重构可归零（统一改走 order-builder），
+        // 故不钉真树下限（那会把"重构消除裸 SQL"误判为回归）；可证伪性由下方合成双向保证。
+        let _ = raw_checked;
+
         // 合成双向：缺 tie-breaker 的坏形状必须判红，带主键的合规形状不得误报
         let good: Vec<&str> = vec![
             "Some(s) => query",
@@ -299,6 +347,12 @@ mod tests {
         ];
         assert!(arm_has_tiebreaker(&good, 1), "合规形状不得误报");
         assert!(!arm_has_tiebreaker(&bad, 1), "缺主键的坏形状必须判红");
+
+        // b311 裸 SQL 判据的双向自证（变异实证：去掉 ", r.read_id" 必须判红）
+        let raw_good = "Some((expr, true)) => format!(\"ORDER BY {expr} ASC, r.read_id ASC \"),";
+        let raw_bad = "Some((expr, true)) => format!(\"ORDER BY {expr} ASC \"),";
+        assert!(raw_order_has_tiebreaker(raw_good), "裸 SQL 带主键不得误报");
+        assert!(!raw_order_has_tiebreaker(raw_bad), "裸 SQL 缺主键必须判红");
     }
 
     #[test]

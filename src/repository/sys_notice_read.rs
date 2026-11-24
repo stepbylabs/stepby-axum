@@ -184,8 +184,13 @@ impl SysNoticeReadRepository {
         if let Some(sv) = search_value
             && !sv.trim().is_empty()
         {
+            // b311：转义与 ESCAPE 必须成对。旧实现只调 like_escape 把 `sys_user` 转成
+            // `sys!_user`，却没声明 ESCAPE —— SQLite（默认部署档）的 LIKE 没有默认转义符，
+            // `!` 被当字面字符，搜 `sys_user` 命中 0 行（比不转义更糟，b309 同类）。
+            // 转义符取自 LIKE_ESCAPE_CHAR 单源，不在 SQL 文本里写死 `'!'`。
+            let esc = crate::common::LIKE_ESCAPE_CHAR;
             where_clause.push_str(&format!(
-                "AND (u.user_name LIKE {} OR u.nick_name LIKE {}) ",
+                "AND (u.user_name LIKE {} ESCAPE '{esc}' OR u.nick_name LIKE {} ESCAPE '{esc}') ",
                 ph(idx + 1),
                 ph(idx + 2)
             ));
@@ -219,11 +224,16 @@ impl SysNoticeReadRepository {
             .map(|count| if count < 0 { 0 } else { count as u64 })
             .map_err(|e| DbErr::Exec(RuntimeErr::Internal(e)))?;
 
-        // 动态排序（service 层白名单已解析）：expr 来自常量白名单，方向为受限 bool
+        // 动态排序（service 层白名单已解析）：expr 来自常量白名单，方向为受限 bool。
+        // b311：白名单列（nick_name/dept_name/phonenumber/read_time）全是非唯一列，
+        // 只按它们排序 + LIMIT/OFFSET 分页时同值行在相邻页重复/漏显（b286 同类症状）。
+        // 本文件是裸 SQL 排序（非 `.order_by(s.column, s.dir)` 链式），逃过了
+        // page.rs::dynamic_sort_arms_always_have_primary_key_tiebreaker 的采集面，故三个 arm
+        // 都补主键 r.read_id 兜底，保证全序唯一。
         let order_clause = match sort {
-            Some((expr, true)) => format!("ORDER BY {} ASC ", expr),
-            Some((expr, false)) => format!("ORDER BY {} DESC ", expr),
-            None => "ORDER BY r.read_time DESC ".to_string(),
+            Some((expr, true)) => format!("ORDER BY {expr} ASC, r.read_id ASC "),
+            Some((expr, false)) => format!("ORDER BY {expr} DESC, r.read_id DESC "),
+            None => "ORDER BY r.read_time DESC, r.read_id DESC ".to_string(),
         };
         // 分页查询（LIMIT/OFFSET 也参数化）
         let list_sql = format!(
