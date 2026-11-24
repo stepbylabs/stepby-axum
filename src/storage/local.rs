@@ -57,13 +57,15 @@ impl StorageBackend for LocalBackend {
             )));
         }
         let upload_dir = dir_path(dir, tenant_id).await;
-        let abs_dir = upload_dir.to_string_lossy().to_string();
+        // 目标目录由 `write_atomic` 按需创建（租户子目录首次上传时才存在）
         let abs_path = upload_dir.join(key);
         let bytes_vec = bytes.to_vec();
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            std::fs::create_dir_all(&abs_dir)?;
-            std::fs::write(&abs_path, &bytes_vec)?;
-            Ok(())
+            // b310：原子落盘（临时文件 + fsync + rename）。直接 `fs::write` 在进程
+            // 中途退出时会在最终 key 上留下半截文件——读者拿到的是"存在但打不开"，
+            // 且没有任何信号说明它残缺；覆盖同名 key 时窗口更宽（旧文件已截断、
+            // 新内容未写完）。
+            crate::common::atomic_write::write_atomic(&abs_path, &bytes_vec)
         })
         .await
         .map_err(|_| AppError::internal(&crate::tr!("error.upload.write_task_failed")))?

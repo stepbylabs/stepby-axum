@@ -254,17 +254,17 @@ pub async fn resolve_upload_dir(dir: &str) -> PathBuf {
 /// ```
 pub async fn write_upload_file(
     file_path: PathBuf,
-    upload_dir: &str,
+    _upload_dir: &str,
     bytes: &[u8],
 ) -> Result<u64, crate::common::error::AppError> {
     let file_path_clone = file_path.clone();
-    let upload_dir_clone = upload_dir.to_string();
     let bytes_vec = bytes.to_vec();
     let size = bytes_vec.len() as u64;
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        std::fs::create_dir_all(&upload_dir_clone)?;
-        std::fs::write(&file_path_clone, &bytes_vec)?;
-        Ok(())
+        // b310：与 storage/local.rs::save 同一条判据（原子落盘）。上传落的是**最终**
+        // 文件（浏览器随后就按 URL 取），半截文件对用户就是"图片损坏/附件打不开"。
+        // 父目录由 `write_atomic` 创建，`upload_dir` 参数保留是为兼容既有调用方签名。
+        crate::common::atomic_write::write_atomic(&file_path_clone, &bytes_vec)
     })
     .await
     .map_err(|_| {

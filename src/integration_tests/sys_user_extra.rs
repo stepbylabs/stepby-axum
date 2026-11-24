@@ -624,3 +624,94 @@ async fn test_user_assignment_with_valid_ids_succeeds() {
         "合法部门/角色/岗位必须建号成功（b284 的判据方向错误会让这里 400）：{v}"
     );
 }
+
+/// b310：`Model -> ActiveModel` 的写语义锁（跨依赖版本的隐式契约）
+///
+/// 全仓约 20 处写路径采用「加载 Model → `let mut am: AM = model.into()` → 改几个字段 →
+/// `am.update()`」。这种写法**只有**在 sea-orm 的这两条语义同时成立时才安全：
+///
+/// 1. `Model::into_active_model()` 把每一列置为 `ActiveValue::Unchanged`；
+/// 2. `UpdateOne` 只把 `ActiveValue::Set` 的列写进 `SET` 子句（`Unchanged`/`NotSet` 跳过）。
+///
+/// 若某次依赖升级把 1 改回 `Set`（sea-orm 1.x 的旧行为就是"整行回写"），这 20 处会**同时**
+/// 变成"读快照 → 覆盖整行"：在「读 → 提交」窗口里管理员重置的口令（password /
+/// pwd_update_time）会被下一次改昵称 / IdP 周期推送 / 软删整段回滚，旧口令重新可用。
+///
+/// 本用例把这个隐式契约**显式钉住**：窗口内改一列，再用快照整体 update，该列必须保持
+/// 窗口内的新值。依赖升级若破坏该语义，这里立刻红，而不是等生产上出现"改资料导致口令复活"。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_model_into_active_model_only_writes_set_columns() {
+    use sea_orm::{
+        ActiveModelTrait, ConnectionTrait, DatabaseBackend, EntityTrait, Set, Statement,
+    };
+
+    let ctx = TestContext::new().await;
+    let db = &ctx.state.db;
+
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        "INSERT OR IGNORE INTO sys_user          (user_id, user_name, nick_name, password, pwd_update_time, status, del_flag, tenant_id, create_time)          VALUES (9861, 'it_b310_partial', '原名', 'HASH_OLD', '2020-01-01 00:00:00', '0', '0', 0, datetime('now'))"
+            .to_string(),
+    ))
+    .await
+    .expect("造用户失败");
+
+    let read = |sql: &'static str| {
+        let db = db.clone();
+        async move {
+            db.query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                sql.to_string(),
+            ))
+            .await
+            .expect("查询失败")
+            .expect("行应存在")
+        }
+    };
+
+    // ① 加载快照（此刻 password = HASH_OLD）
+    let snapshot = crate::entity::sys_user::Entity::find_by_id(9861)
+        .one(db)
+        .await
+        .expect("加载用户失败")
+        .expect("用户应存在");
+
+    // ② 模拟"窗口内别处写入"：管理员重置口令 + 刷新口令变更时间
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        "UPDATE sys_user SET password = 'HASH_RESET_IN_WINDOW',          pwd_update_time = '2030-06-01 12:00:00' WHERE user_id = 9861"
+            .to_string(),
+    ))
+    .await
+    .expect("模拟窗口内写入失败");
+
+    // ③ 用**快照**转换出的 ActiveModel 只改昵称后提交（全仓 20 处的真实写法）
+    let mut am: crate::entity::sys_user::ActiveModel = snapshot.into();
+    am.nick_name = Set("只改昵称".to_string());
+    am.update(db).await.expect("更新应成功");
+
+    let row =
+        read("SELECT password, pwd_update_time, nick_name FROM sys_user WHERE user_id = 9861")
+            .await;
+    assert_eq!(
+        row.try_get::<Option<String>>("", "password")
+            .expect("password 列")
+            .as_deref(),
+        Some("HASH_RESET_IN_WINDOW"),
+        "`Model -> ActiveModel` 整体 update 覆盖了窗口内的口令写入 ⇒ 依赖的 Unchanged 语义已变，         全仓 20 处「改几个字段」的写路径会同时变成整行回写，必须改用局部 ActiveModel"
+    );
+    assert_eq!(
+        row.try_get::<Option<chrono::NaiveDateTime>>("", "pwd_update_time")
+            .expect("pwd_update_time 列")
+            .map(|t| t.to_string())
+            .as_deref(),
+        Some("2030-06-01 12:00:00"),
+        "口令变更时间同样不得被快照覆盖"
+    );
+    assert_eq!(
+        row.try_get::<String>("", "nick_name")
+            .expect("nick_name 列"),
+        "只改昵称",
+        "本次显式 Set 的列必须真的写进去（判据不能恒真）"
+    );
+}

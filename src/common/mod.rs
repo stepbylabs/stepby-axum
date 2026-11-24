@@ -2,6 +2,7 @@
 
 // 审计快照序列化的唯一出口：`to_value(..).unwrap_or(Value::Null)` 那 31 处的替代——
 // 序列化失败可以降级成 null，但必须留痕点名是哪个站点（立案理由见该模块文档）。
+pub mod atomic_write;
 pub mod audit_snapshot;
 pub mod background;
 // 批量操作入参归一（去重保序的唯一实现；重复 id 不得被判成"不存在"）
@@ -149,45 +150,76 @@ macro_rules! impl_into_response {
     };
 }
 
-/// 转义 SQL LIKE 模式中的特殊字符（%、\），防止用户输入被当作通配符
+/// LIKE 转义符的**单一取值**（`LIKE ... ESCAPE '!'` 的唯一来源）
 ///
-/// 所有 `.like(format!("%{}%", input))` 调用应使用 `like_escape(input)` 包裹 input，
-/// 避免 LIKE 注入风险（用户输入 `%` 匹配全部行）。
+/// 为什么不是反斜杠（那是 MySQL/PG 的默认转义符，看起来"不用声明"）：
+/// - **裸 SQL 里没法写出可移植的反斜杠**：MySQL 的 `ESCAPE '\'` 会把闭合引号吃掉
+///   （`\'` 是转义引号）⇒ 语句直接语法错误；SQLite/PG 下 `'\'` 才是单字符。
+///   同一段 SQL 文本在三种方言里必须写成三种形态，而写成 `'\\'` 又只在 MySQL 成立。
+/// - `!` 在三种方言里都是普通字符，`ESCAPE '!'` 到哪都是同一个字节，无引号转义问题。
+/// - sea-query 的 `escape(char)` 对反斜杠本身是安全的（PG 渲染成 `E'\\'`、MySQL `'\\'`，
+///   都表示单字符），但裸 SQL 路径无法复用那层处理 —— 保留两套转义符就是保留两套判据。
+pub const LIKE_ESCAPE_CHAR: char = '!';
+
+/// 把用户输入转成「字面量包含」语义的 LIKE 模式**片段**（不含两侧 `%`）
 ///
-/// SEC-002：转义 `%` 防止多字符通配符注入（最重要）。
-/// `_` 单字符通配符不转义，原因：
-/// - SeaORM `.like()` 不支持 ESCAPE 子句，而 SQLite 默认无转义字符
-/// - 若转义 `\_`，SQLite 下会匹配字面 `\_` 而非 `_`，导致含下划线的搜索失效
-/// - 单字符通配符安全风险远低于 `%`（仅匹配 1 个字符，不能枚举全表）
-/// - 生产环境（MySQL/PostgreSQL）`_` 通配符注入仅影响搜索精度，不影响数据安全
+/// 转义 `%` `_`（通配符）与 `!`（转义符自身）。`!` 必须**先**转，否则后面补的转义符
+/// 会被二次转义（顺序反了是 `a!!b` → `a!!!b` 这类静默错误，测试钉住）。
 ///
-/// 数据库兼容性说明：
-/// - PostgreSQL / MySQL：反斜杠 `\` 是 LIKE 默认转义字符，`\%` 正确匹配字面量
-/// - SQLite：默认无转义字符，`\%` 会匹配字面 `\%` 而非 `%`
-///   这是 SeaORM `.like()` 不支持 ESCAPE 子句的已知限制；
-///   生产环境使用 PostgreSQL/MySQL 不受影响，SQLite 仅用于本地开发
+/// 反斜杠**不转义**：`ESCAPE '!'` 下它是普通字符，所以搜 `C:\Users` 现在能按字面命中
+/// （旧实现把 `\` 转成 `\\` 却没声明 ESCAPE，SQLite 下搜的是一串带反斜杠的字面量）。
+///
+/// 所有 `.like(...)` 调用必须用 [`like_contains`]（它把 ESCAPE 一起声明）；
+/// 只有裸 SQL 路径（如 `gen_table` 的 `information_schema` 探测）才直接用本函数，
+/// 此时 SQL 文本必须写 `ESCAPE '!'` 并与 [`LIKE_ESCAPE_CHAR`] 同源。
 pub fn like_escape(input: &str) -> String {
     // W9（NL2SQL v4 升格项）：LIKE 模式长度上限 —— 全站单点防护。
     // 超长 LIKE 模式会让无索引的 LIKE 查询逐行回溯（CPU 消耗型 DoS；
     // MAX_PAGE_SIZE 只限制返回行数，不限制扫描行数）。正常搜索远低于此长度，
     // 截断对真实用户无感；这是除 sys_user_service 的业务级 50 字符约束之外的全站兜底。
+    // 截断在转义**之前**：转义后长度会膨胀，若先转义再截断可能切出半个转义对
+    // （末尾留一个孤立 `!` ⇒ PG/SQLite 报 "pattern must not end with escape character"）。
     const MAX_LIKE_PATTERN_LEN: usize = 100;
     let input = if input.len() > MAX_LIKE_PATTERN_LEN {
         &input[..input.floor_char_boundary(MAX_LIKE_PATTERN_LEN)]
     } else {
         input
     };
-    input.replace('\\', "\\\\").replace('%', "\\%")
+    input
+        .replace(LIKE_ESCAPE_CHAR, "!!")
+        .replace('%', "!%")
+        .replace('_', "!_")
+}
+
+/// 生成 `%word%` 的 LIKE 表达式，并**同时**声明 `ESCAPE '!'`
+///
+/// 这是生产码里唯一允许的模糊匹配构造方式（形状锁
+/// `fuzzy_search_must_go_through_like_contains_across_layers` 扫 `.like(` 实参）。
+///
+/// 为什么必须成对：SQLite 的 LIKE **没有**默认转义符，只转义不声明 ESCAPE 时
+/// `!%` 会被当成"字面 `!` + 任意串"——比不转义更糟（搜 `50%` 命中不到、搜 `!` 直接搜不到）。
+/// 三种方言的渲染由 `like_contains_renders_escape_in_all_dialects` 钉住。
+pub fn like_contains(input: &str) -> sea_orm::sea_query::LikeExpr {
+    sea_orm::sea_query::LikeExpr::new(format!("%{}%", like_escape(input))).escape(LIKE_ESCAPE_CHAR)
 }
 
 #[cfg(test)]
 mod like_escape_tests {
-    use super::like_escape;
+    use super::{LIKE_ESCAPE_CHAR, like_contains, like_escape};
 
     #[test]
-    fn escapes_percent_and_backslash() {
-        assert_eq!(like_escape("a%b"), "a\\%b");
-        assert_eq!(like_escape("a\\b"), "a\\\\b");
+    fn escapes_wildcards_and_escape_char() {
+        assert_eq!(like_escape("a%b"), "a!%b");
+        assert_eq!(like_escape("a_b"), "a!_b");
+        assert_eq!(like_escape("a!b"), "a!!b");
+        // 顺序陷阱：`!` 必须先转，否则 `%` 补出来的 `!` 会被二次转义
+        assert_eq!(like_escape("!%"), "!!!%");
+    }
+
+    #[test]
+    fn backslash_is_literal_under_bang_escape() {
+        // ESCAPE '!' 下反斜杠无特殊含义 ⇒ 按字面保留（旧实现会转义它，SQLite 下反而搜不到）
+        assert_eq!(like_escape("C:\\temp"), "C:\\temp");
     }
 
     #[test]
@@ -210,5 +242,133 @@ mod like_escape_tests {
         let escaped = like_escape(&long);
         assert!(escaped.len() <= 102); // ≤ 上限 + 一个多字节字符余量
         assert!(escaped.chars().all(|ch| ch == '汉'));
+    }
+
+    #[test]
+    fn truncation_never_leaves_dangling_escape_char() {
+        // 恰好在 100 字节处截断且末字符是 `!`：转义后必须是 `!!`（不是孤立 `!`）
+        let long = format!("{}!{}", "x".repeat(99), "y".repeat(50));
+        let escaped = like_escape(&long);
+        assert!(escaped.ends_with("!!"), "末位转义符必须成对：{escaped:?}");
+    }
+
+    /// 跨方言渲染锁：`ESCAPE` 必须出现，且转义符在三种方言里都是同一个单字符字面量。
+    ///
+    /// 立的案（b309）：全仓 62 处 `.like(like_contains(x))` 转义了模式却
+    /// **从不声明 ESCAPE**。MySQL/PG 恰好默认转义符就是 `\` 所以"看起来正常"，
+    /// 而默认部署档 SQLite **没有默认转义符** ⇒ `\%` 被当成"字面反斜杠 + 任意串"，
+    /// 搜 `50%` 一条都命中不到、搜 `sys_user` 命中 `sysXuser`（`_` 是单字符通配符）。
+    #[test]
+    fn like_contains_renders_escape_in_all_dialects() {
+        use sea_orm::sea_query::{
+            Alias, ExprTrait, IntoColumnRef, MysqlQueryBuilder, PostgresQueryBuilder, Query,
+            SqliteQueryBuilder,
+        };
+        let make = || {
+            Query::select()
+                .column((Alias::new("t"), Alias::new("c")))
+                .from(Alias::new("t"))
+                .and_where(
+                    (Alias::new("t"), Alias::new("c"))
+                        .into_column_ref()
+                        .like(like_contains("50%")),
+                )
+                .to_owned()
+        };
+        let sqlite = make().to_string(SqliteQueryBuilder);
+        let pg = make().to_string(PostgresQueryBuilder);
+        let mysql = make().to_string(MysqlQueryBuilder);
+
+        for (dialect, sql) in [("sqlite", &sqlite), ("postgres", &pg), ("mysql", &mysql)] {
+            assert!(
+                sql.contains("ESCAPE '"),
+                "{dialect} 渲染缺 ESCAPE 子句（这正是 b309 前的形态）：{sql}"
+            );
+            // 转义符必须是单字符 `!`，不得是反斜杠（裸 SQL 不可移植）或其它
+            assert!(
+                sql.contains(&format!("ESCAPE '{LIKE_ESCAPE_CHAR}'")),
+                "{dialect} 的 ESCAPE 不是单字符 `{LIKE_ESCAPE_CHAR}`：{sql}"
+            );
+            assert!(
+                !sql.contains("ESCAPE E'") && !sql.contains("ESCAPE '\\\\"),
+                "{dialect} 用了反斜杠转义（裸 SQL 路径无法复用）：{sql}"
+            );
+        }
+
+        // 模式本身：`%50!%%`（两侧通配 + 转义后的字面 %）
+        for sql in [&sqlite, &pg, &mysql] {
+            assert!(
+                sql.contains("%50!%%"),
+                "模式两侧 % 与字面转义必须同时正确：{sql}"
+            );
+        }
+    }
+
+    /// 运行态锁（SQLite，**默认部署档**）：字面 `%` / `_` 必须按字面命中。
+    ///
+    /// 这是"只转义不声明 ESCAPE"唯一能被证伪的地方——MySQL/PG 默认转义符恰好是 `\`，
+    /// 那两档上旧实现照样能过，所以旧测试全绿而缺陷真实存在。
+    #[tokio::test]
+    async fn literal_wildcards_match_only_themselves_on_sqlite() {
+        use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+
+        let db = Database::connect("sqlite::memory:").await.expect("内存库");
+        db.execute_unprepared("CREATE TABLE t (c TEXT NOT NULL)")
+            .await
+            .expect("建表");
+        db.execute_unprepared(
+            "INSERT INTO t (c) VALUES ('50%'), ('500'), ('sys_user'), ('sysXuser'), ('sys!user')",
+        )
+        .await
+        .expect("插种子");
+
+        let hits = |pattern: String| {
+            let db = &db;
+            async move {
+                let rows = db
+                    .query_all_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "SELECT c FROM t WHERE c LIKE ? ESCAPE '!' ORDER BY c",
+                        vec![pattern.into()],
+                    ))
+                    .await
+                    .expect("查询失败");
+                rows.iter()
+                    .map(|r| r.try_get::<String>("", "c").expect("取值"))
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        // `%` 是字面量：只命中 `50%`，不得命中 `500`
+        assert_eq!(
+            hits(format!("%{}%", like_escape("50%"))).await,
+            vec!["50%".to_string()],
+            "搜 `50%` 必须按字面命中，且不得把 `%` 当通配符吃成 `50*`"
+        );
+        // `_` 是字面量：只命中 `sys_user`，不得命中 `sysXuser`
+        assert_eq!(
+            hits(format!("%{}%", like_escape("sys_user"))).await,
+            vec!["sys_user".to_string()],
+            "下划线命名必须能搜到自己，且不得把 `_` 当单字符通配符"
+        );
+        // 转义符自身：`!` 必须能按字面搜到
+        assert_eq!(
+            hits(format!("%{}%", like_escape("sys!user"))).await,
+            vec!["sys!user".to_string()],
+            "转义符自身必须可被字面搜索"
+        );
+        // 反证：若去掉 ESCAPE 子句，上面第一条会命中 0 行（证明判据不是恒真）
+        let without_escape = db
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "SELECT c FROM t WHERE c LIKE ?",
+                vec![format!("%{}%", like_escape("50%")).into()],
+            ))
+            .await
+            .expect("查询失败");
+        assert!(
+            without_escape.is_empty(),
+            "反证失败：无 ESCAPE 子句竟然也命中了 ⇒ 本用例测不出缺陷"
+        );
     }
 }
