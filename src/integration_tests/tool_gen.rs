@@ -244,11 +244,18 @@ async fn test_gen_validation_errors() {
 }
 
 /// 读出 ZIP 的全部条目名（b139：ZIP 条目结构是这条链路的真实产物）。
+/// zip 9：`ZipFile::name` 改返回 `Result<Cow<str>>`（b308 依赖升级适配）。
 fn zip_entry_names(bytes: &[u8]) -> Vec<String> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .expect("响应体应是合法 ZIP（前端此前把字节丢进 JSON 解析）");
     (0..zip.len())
-        .map(|i| zip.by_index(i).expect("读条目失败").name().to_string())
+        .map(|i| {
+            zip.by_index(i)
+                .expect("读条目失败")
+                .name()
+                .expect("条目名解码失败")
+                .to_string()
+        })
         .collect()
 }
 

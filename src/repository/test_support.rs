@@ -163,11 +163,16 @@ pub fn sweep_stale_harness_dbs() {
 /// 创建一个跑完全部迁移（建表）的临时 SQLite，返回连接。
 ///
 /// 路径由 [`claim_harness_db_path_loop`] 向磁盘认领（0 字节新文件），再交给
-/// `sqlite://…?mode=rwc`——`rwc` 在这里只承担"文件已存在但我刚建的是空库"的正常语义，
+/// `sqlite:…?mode=rwc`——`rwc` 在这里只承担"文件已存在但我刚建的是空库"的正常语义，
 /// 不再有"打开上一轮同名旧库"这一支。
+///
+/// b308：**不带 `//`**（opaque 形态）。sea-orm 2.0.4 在 connect 入口先跑 `url::Url::parse`，
+/// url 2.5.9 起 `sqlite://C:\Users\…` 这类盘符+反斜杠路径被按 host:port 解析直接报
+/// invalid port（RUSTSEC-2026-0592 修复连带收紧）；opaque 形态路径原样保留，sqlx 侧
+/// `trim_start_matches("sqlite:")` 后按 PathBuf 打开，两端语义一致。
 pub async fn migrated_db() -> Result<DatabaseConnection, DbErr> {
     let p = claim_harness_db_path_loop(REPO_DB_PREFIX, &DB_SEQ);
-    let url = format!("sqlite://{}?mode=rwc", p.to_string_lossy());
+    let url = format!("sqlite:{}?mode=rwc", p.to_string_lossy());
     let db = Database::connect(&url).await?;
     migration::Migrator::up(&db, None).await?;
     Ok(db)

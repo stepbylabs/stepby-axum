@@ -413,7 +413,9 @@ async fn build_isolated_state_with(
 
     let slot = acquire_redis_slot().await;
     let db_path = unique_temp_db_path();
-    settings.database.url = format!("sqlite://{}?mode=rwc", db_path);
+    // b308：opaque 形态（无 `//`）——url 2.5.9 起 `sqlite://C:\…` 盘符+反斜杠被
+    // host:port 解析拒绝（见 repository/test_support.rs::migrated_db 注释）
+    settings.database.url = format!("sqlite:{}?mode=rwc", db_path);
     // （.env 已在 `TEST_ENV.call_once` 里装载完毕，见函数开头那条注释）
     // redis 密码从环境注入（.env 的 REDIS_PASSWORD；docker --requirepass 展开），
     // 无密码环境（REDIS_PASSWORD 未设）保持原行为

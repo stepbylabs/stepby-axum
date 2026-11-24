@@ -326,9 +326,12 @@ where
     }
 
     // constant_memory：行数超阈值时启用流式写盘，内存 O(1)（需 rust_xlsxwriter feature）
+    // rust_xlsxwriter 0.104：`_with_constant_memory` 改返回 Result，普通 `add_worksheet` 仍为 &mut（b308 适配）
     let mut workbook = Workbook::new();
     let worksheet = if rows.len() > CONSTANT_MEMORY_THRESHOLD {
-        workbook.add_worksheet_with_constant_memory()
+        workbook
+            .add_worksheet_with_constant_memory()
+            .map_err(|_| AppError::internal(&crate::tr!("error.excel.sheet_create_failed")))?
     } else {
         workbook.add_worksheet()
     };

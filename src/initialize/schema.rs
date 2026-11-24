@@ -2,13 +2,20 @@
 
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 
-/// 零配置/本地路径引导：`database.url` 为 `sqlite://` 时，解析出库文件父目录并幂等自建。
+/// 零配置/本地路径引导：`database.url` 为 `sqlite://` 或 `sqlite:`（opaque，b308）时，
+/// 解析出库文件父目录并幂等自建。
 ///
 /// 统一覆盖两类场景：① from_env_only 的零配置默认（`sqlite://./data/stepby.db?mode=rwc`）；
 /// ② 有 config.toml 但 SQLite 路径父目录尚未创建的存量/新部署。查询串（`?` 起）截除后取
 /// parent；非 sqlite 前缀 / 无 parent / 建目录失败一律静默跳过（后续真实 IO 会报确切错误）。
 pub(crate) fn ensure_sqlite_parent_dir(url: &str) {
-    let Some(path) = url.strip_prefix("sqlite://") else {
+    // 双前缀判定：`sqlite://` 与 opaque `sqlite:`（Windows 绝对路径只能走后者，
+    // 见 repository/test_support.rs::migrated_db 注释）——与 DbType::from_url 同形状。
+    // 非 sqlite 前缀保持早退（不得把 mysql:// 等整串误当路径建目录）。
+    let Some(path) = url
+        .strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("sqlite:"))
+    else {
         return;
     };
     let file_part = path.split('?').next().unwrap_or(path);

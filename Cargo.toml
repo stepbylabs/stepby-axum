@@ -141,10 +141,10 @@ croner = "4"
 moka = { version = "0.12", features = ["future"] }
 
 # Excel 导出（T-10：启用 constant_memory 流式模式，大数据量内存 O(1)）
-rust_xlsxwriter = { version = "0.99", features = ["constant_memory"] }
+rust_xlsxwriter = { version = "0.104", features = ["constant_memory"] }
 
 # Excel 导入解析（B3：用户批量导入，读取 xlsx 工作表）
-calamine = "0.36"
+calamine = "0.38"
 
 # 系统监控（CPU/内存/磁盘信息采集）
 sysinfo = "0.39"
@@ -206,7 +206,7 @@ hmac = "0.13"
 tera = "2"
 
 # ZIP 压缩（代码生成模块生成代码包下载）
-zip = "8"
+zip = "9"
 
 # TOTP 多因子认证
 # - qr：启用二维码生成（get_qr_png / get_qr）

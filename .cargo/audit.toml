@@ -3,4 +3,7 @@
 # cargo audit --no-fetch --stale 以本地库扫描，库上次同步 2026-08-24）。
 
 [advisories]
-ignore = ["RUSTSEC-2023-0071"]
+# b308：RUSTSEC-2026-0387 = crypto-bigint 0.5.5 时序可变性（修复仅在 >=0.7.6 线）。
+# 该 0.5.5 副本由 rsa 0.9 拉入（RUSTSEC-2023-0071 同一 RS256 签名路径），签名方向无解密
+# 时序攻击向量；0.5 线无补丁版本，0.7 副本已升 0.7.11。跟随 rsa 升级自然解除，届时删除本条。
+ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0387"]

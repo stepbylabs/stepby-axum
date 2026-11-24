@@ -818,7 +818,9 @@ mod schema_equivalence_lock_tests {
             .unwrap_or_default();
         let p =
             std::env::temp_dir().join(format!("stepby_schema_lock_{tag}_{pid}_{seq}_{nanos}.db"));
-        let url = format!("sqlite://{}?mode=rwc", p.to_string_lossy());
+        // b308：opaque 形态（无 `//`）——url 2.5.9 起 `sqlite://C:\…` 盘符+反斜杠被
+        // host:port 解析拒绝（见 repository/test_support.rs::migrated_db 注释）
+        let url = format!("sqlite:{}?mode=rwc", p.to_string_lossy());
         (Database::connect(&url).await.unwrap(), p)
     }
 

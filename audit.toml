@@ -6,5 +6,10 @@
 [advisories]
 ignore = [
     { id = "RUSTSEC-2023-0071", reason = "rsa 0.9.10 Marvin Attack（解密时序侧信道）：本项目全仓无 RSA 解密使用（grep .decrypt 仅 AES-GCM），唯一 RSA 用点为 SSO OIDC 的 RS256 私钥签名（sso_service.rs，from_pkcs8/PublicKeyParts——签名非 Marvin 攻击向量）。上游无 0.9.x 修复版（0.10 仍为 RC），升级需等 stable。触发条件（攻击者可高频精测私钥解密时序）在本系统不存在。" },
+    # b308：crypto-bigint 0.5.5 常量时间运算时序可变性（修复仅在 >=0.7.6 线）。
+    # 该 0.5.5 副本由 rsa 0.9 拉入（同上一条 RS256 签名路径）；签名方向无时序攻击向量
+    # （攻击者控制不了签名运算的中间值分支），与 RUSTSEC-2023-0071 同一风险面。
+    # 0.5.x 无补丁版本，跟随 rsa 升级自然解除。触发条件：rsa 升级时删除本条并复扫。
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5（经 rsa 0.9 引入）时序可变性：仅用于 RS256 私钥签名（见 RUSTSEC-2023-0071 条），签名方向无解密时序攻击向量；0.5 线无补丁，0.7 副本已升至 0.7.11。跟随 rsa 升级解除，届时删除本条。" },
 ]
 
