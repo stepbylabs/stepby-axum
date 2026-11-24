@@ -214,6 +214,61 @@ async fn test_non_whitelist_get_not_cached() {
     assert_ne!(b1, b2, "非白名单 GET 响应体应随数据变化而变化");
 }
 
+/// (e) b304c：白名单端点的**写后失效**——字典类型新增/删除后，optionselect 立即反映
+/// 新状态而非命中 60s 旧缓存。
+///
+/// B8 的核心行为：写路径（dict_type_add/remove）成功分支配对调用
+/// `state.response_cache.invalidate_all()`；若失效缺失，本进程 TTL 内的后续 GET
+/// 会命中写前缓存（body 与写前全等、看不到新类型）⇒ 本用例红。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_dict_type_write_invalidates_optionselect_cache() {
+    let ctx = TestContext::new().await;
+
+    // 1. 写前快照：先触发一次 GET 让缓存建立（含 b304c 前的旧形状语义）
+    let (_, before) = raw_get(&ctx, "/system/dict/type/optionselect").await;
+    assert_ok_bytes(&before);
+
+    // 2. 新增字典类型（写路径成功分支应已失效进程内缓存）
+    let marker = "it_cache_inv_type";
+    ctx.post_json(
+        "/system/dict/type",
+        serde_json::json!({
+            "dictName": "缓存失效验证",
+            "dictType": marker,
+            "status": "0",
+            "remark": "response_cache"
+        }),
+    )
+    .await;
+
+    // 3. 写后 GET：必须含新类型（命中写前旧缓存则不含 ⇒ 失效缺失，红）
+    let (_, after_add) = raw_get(&ctx, "/system/dict/type/optionselect").await;
+    assert_ok_bytes(&after_add);
+    let s = String::from_utf8(after_add.clone()).expect("响应体应为 UTF-8 JSON");
+    assert!(
+        s.contains(marker),
+        "新增字典类型后 optionselect 必须立即反映新类型（写后失效缺失 = 命中 60s 旧缓存），实际: {s}"
+    );
+
+    // 4. 删除该类型：optionselect 同样必须立即反映（remove 分支的失效配对）
+    let list = ctx.get_json("/system/dict/type/list?pageSize=100").await;
+    let rows = list["rows"].as_array().expect("rows 应为数组");
+    let target = rows
+        .iter()
+        .find(|r| r["dictType"].as_str() == Some(marker))
+        .expect("列表应含刚新增的类型");
+    let dict_id = target["dictId"].as_i64().expect("dictId 应为数字");
+    ctx.delete_json(&format!("/system/dict/type/{}", dict_id)).await;
+
+    let (_, after_del) = raw_get(&ctx, "/system/dict/type/optionselect").await;
+    assert_ok_bytes(&after_del);
+    let s2 = String::from_utf8(after_del).expect("响应体应为 UTF-8 JSON");
+    assert!(
+        !s2.contains(marker),
+        "删除字典类型后 optionselect 必须立即移除该项（remove 失效缺失 = 旧缓存命中），实际: {s2}"
+    );
+}
+
 /// (d) 幂等 POST：不被缓存（写操作真实落库、响应即时，走原逻辑）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_post_not_cached() {

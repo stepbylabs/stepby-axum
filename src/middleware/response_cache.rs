@@ -478,16 +478,27 @@ mod tests {
     /// `invalidate_all` 是行为锁（上一条）；本锁钉的是**调用面**：add/edit/remove 三个
     /// handler 的函数体必须各含一次失效调用——新增写入口（或漏掉其中一处）都会让
     /// "刚改完下拉 60s 旧值"从个别页面复发为部分页面常态。
+    /// 判据在 `masked_body_source`（注释/字符串掩码）之后提取：**注释里写这句话不算数**
+    ///（b304c 变异实证：注释掉调用行后裸 contains 仍绿，端到端用例才把它抓回来——
+    /// 形状锁自身必须先免疫这一型）。
     #[test]
     fn dict_type_write_paths_invalidate_response_cache() {
+        use crate::common::prod_scan::masked_body_source;
         const HANDLER: &str = include_str!("../handler/sys_dict_handler.rs");
         for name in ["dict_type_add", "dict_type_edit", "dict_type_remove"] {
-            let body = fn_body(HANDLER, name);
+            let body = masked_body_source(&fn_body(HANDLER, name));
             assert!(
                 body.contains("response_cache.invalidate_all()"),
-                "{name} 成功分支缺少响应缓存失效调用——写后下拉最长 60s 旧值（b304c 回归）"
+                "{name} 成功分支缺少响应缓存失效调用——写后下拉最长 60s 旧值（b304c 回归；注释不算数）"
             );
         }
+        // 反证（锁自身免疫性）：调用行被注释掉的形状不得骗过本锁——
+        // b304c 变异实证裸 contains 会被注释行骗绿，掩码是本锁承重的必要条件
+        let commented_shape = "async fn dict_type_add() {\n    // state.response_cache.invalidate_all();\n}";
+        assert!(
+            !masked_body_source(commented_shape).contains("response_cache.invalidate_all()"),
+            "掩码必须把注释行抹掉（否则注释能骗过本锁，结构锁退化为装饰）"
+        );
     }
 
     /// `Some(0)`（平台域）与 `None`（**证不了归属**）必须是两个事实。
