@@ -1,0 +1,344 @@
+//! 录制快捷命令 Service 层
+//!
+//! 职责：
+//! - 个人级命令的增删改查（tenant_id + owner_id 双隔离，service 不提供跨用户入口）
+//! - 配置校验：名称/icon/placement/scope 值域，options_json 形状与数值边界
+//! - 播放选项的反序列化（把 options_json 还原成 replay 的 ReplayOptions）
+//!
+//! **安全边界（关键）**：本服务只管「配置」，**永不执行**回放。执行统一走
+//! `op_recording_replay_service::start`——它内部已按 tenant_scope 校验目标录制可见，
+//! 且 handler 会在调用前重新校验 `tool:recording:replay` 权限。配置一条命令
+//! 不等于获得回放授权：命令被分享/被跨界面引用时，执行权限始终按当前登录用户判定。
+//!
+//! 分层约束：不依赖任何 Web 框架类型；数据访问委托 Repository；错误用 ServiceError。
+
+use sea_orm::DatabaseConnection;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::common::datetime;
+use crate::common::error::ServiceError;
+use crate::entity::sys_recording_command::{ActiveModel as CommandActive, Model as CommandModel};
+use crate::repository::op_recording::OpRecordingRepository;
+use crate::repository::recording_command::RecordingCommandRepository;
+
+/// 合法放置位置（单一事实源：前后端都以此为准）
+pub const PLACEMENTS: &[&str] = &["context", "workbench", "both"];
+
+/// 一条命令回显 VO
+#[derive(Debug, Clone, serde::Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandVo {
+    pub command_id: i64,
+    pub name: String,
+    pub icon: String,
+    pub recording_id: i64,
+    /// 录制名称（列表展示用，可能为空——录制被删后命令仍在）
+    pub recording_name: Option<String>,
+    pub placement: String,
+    pub scope: String,
+    pub options_json: Option<String>,
+    pub enabled: bool,
+    pub sort: i32,
+    pub create_time: Option<String>,
+    pub update_time: Option<String>,
+}
+
+impl From<CommandModel> for CommandVo {
+    fn from(m: CommandModel) -> Self {
+        Self {
+            command_id: m.command_id,
+            name: m.name,
+            icon: m.icon,
+            recording_id: m.recording_id,
+            recording_name: None,
+            placement: m.placement,
+            scope: m.scope,
+            options_json: m.options_json,
+            enabled: m.enabled == "1",
+            sort: m.sort,
+            create_time: datetime::format_utc_naive_local_opt(m.create_time),
+            update_time: datetime::format_utc_naive_local_opt(m.update_time),
+        }
+    }
+}
+
+/// 命令写入 DTO（新增与编辑共用）
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandWriteDto {
+    pub name: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    pub recording_id: i64,
+    #[serde(default = "default_placement")]
+    pub placement: String,
+    #[serde(default = "default_scope")]
+    pub scope: String,
+    #[serde(default)]
+    pub options_json: Option<String>,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub sort: i32,
+}
+
+fn default_placement() -> String {
+    "both".to_string()
+}
+fn default_scope() -> String {
+    "*".to_string()
+}
+fn default_enabled() -> bool {
+    true
+}
+
+/// options_json 的内部形状——只接受白名单字段，未知字段忽略（serde 默认行为），
+/// 并对数值做边界夹取，防止命令配置里塞进超大 maxSteps 造成回放风暴。
+#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandReplayOptions {
+    #[serde(default = "default_stop_on_error")]
+    pub stop_on_error: bool,
+    #[serde(default)]
+    pub vars: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub max_steps: Option<i32>,
+}
+
+fn default_stop_on_error() -> bool {
+    true
+}
+
+impl Default for CommandReplayOptions {
+    fn default() -> Self {
+        Self {
+            stop_on_error: true,
+            vars: std::collections::BTreeMap::new(),
+            timeout_secs: None,
+            max_steps: None,
+        }
+    }
+}
+
+impl CommandReplayOptions {
+    /// 从 options_json 解析；空/null → 默认值；非法 JSON → 400（不静默吞）
+    pub fn parse(raw: Option<&str>) -> Result<Self, ServiceError> {
+        match raw {
+            None | Some("") => Ok(Self::default()),
+            Some(s) => serde_json::from_str(s)
+                .map_err(|_| ServiceError::bad_request("命令回放选项不是合法 JSON")),
+        }
+    }
+
+    /// 转成回放服务需要的 ReplayOptions（dryRun 恒 false：命令执行是真跑）。
+    /// max_steps 夹取 1..=200，timeout_secs 夹取 1..=30，与回放服务自身边界一致。
+    pub fn into_replay_options(self) -> crate::service::op_recording_replay::ReplayOptions {
+        crate::service::op_recording_replay::ReplayOptions {
+            stop_on_error: self.stop_on_error,
+            vars: self.vars,
+            timeout_secs: self.timeout_secs.map(|v| v.clamp(1, 30)),
+            max_steps: self.max_steps.map(|v| v.clamp(1, 200)),
+            dry_run: false,
+        }
+    }
+}
+
+pub struct RecordingCommandService {
+    repo: RecordingCommandRepository,
+    recording_repo: OpRecordingRepository,
+}
+
+impl RecordingCommandService {
+    pub fn new(db: DatabaseConnection) -> Self {
+        Self {
+            repo: RecordingCommandRepository::new(db.clone()),
+            recording_repo: OpRecordingRepository::new(db),
+        }
+    }
+
+    /// 列出当前用户的命令，附录制名称（一次查询回填，避免 N+1）
+    pub async fn list(
+        &self,
+        tenant_id: i64,
+        owner_id: i64,
+    ) -> Result<Vec<CommandVo>, ServiceError> {
+        let models = self.repo.list_owned(tenant_id, owner_id).await?;
+        let mut vos: Vec<CommandVo> = models.into_iter().map(CommandVo::from).collect();
+        let ids: Vec<i64> = vos.iter().map(|v| v.recording_id).collect();
+        if ids.is_empty() {
+            return Ok(vos);
+        }
+        let names = self.recording_repo.names_by_ids(&ids, tenant_id).await?;
+        for vo in &mut vos {
+            vo.recording_name = names.get(&vo.recording_id).cloned();
+        }
+        Ok(vos)
+    }
+
+    /// 取一条命令（强制归属）；不存在返回 None，由 handler 决定 404
+    pub async fn get(
+        &self,
+        command_id: i64,
+        tenant_id: i64,
+        owner_id: i64,
+    ) -> Result<Option<CommandVo>, ServiceError> {
+        Ok(self
+            .repo
+            .find_owned(command_id, tenant_id, owner_id)
+            .await?
+            .map(CommandVo::from))
+    }
+
+    /// 新增命令：校验录制在本人租户可见（防止配置指向他租/不存在录制）
+    pub async fn create(
+        &self,
+        dto: CommandWriteDto,
+        tenant_id: i64,
+        owner_id: i64,
+    ) -> Result<CommandVo, ServiceError> {
+        Self::validate(&dto)?;
+        self.ensure_recording_visible(dto.recording_id, tenant_id)
+            .await?;
+        let now = datetime::now_naive();
+        let model = self
+            .repo
+            .insert(CommandActive {
+                tenant_id: sea_orm::Set(tenant_id),
+                owner_id: sea_orm::Set(owner_id),
+                name: sea_orm::Set(dto.name.trim().to_string()),
+                icon: sea_orm::Set(dto.icon.unwrap_or_default()),
+                recording_id: sea_orm::Set(dto.recording_id),
+                placement: sea_orm::Set(dto.placement),
+                scope: sea_orm::Set(dto.scope),
+                options_json: sea_orm::Set(dto.options_json),
+                enabled: sea_orm::Set(if dto.enabled { "1" } else { "0" }.to_string()),
+                sort: sea_orm::Set(dto.sort),
+                create_time: sea_orm::Set(Some(now)),
+                update_time: sea_orm::Set(Some(now)),
+                ..Default::default()
+            })
+            .await?;
+        Ok(CommandVo::from(model))
+    }
+
+    /// 编辑命令（强制归属）；录制改绑时同样校验可见性
+    pub async fn update(
+        &self,
+        command_id: i64,
+        dto: CommandWriteDto,
+        tenant_id: i64,
+        owner_id: i64,
+    ) -> Result<Option<CommandVo>, ServiceError> {
+        Self::validate(&dto)?;
+        let existing = match self
+            .repo
+            .find_owned(command_id, tenant_id, owner_id)
+            .await?
+        {
+            Some(m) => m,
+            None => return Ok(None),
+        };
+        if existing.recording_id != dto.recording_id {
+            self.ensure_recording_visible(dto.recording_id, tenant_id)
+                .await?;
+        }
+        let model = self
+            .repo
+            .update(CommandActive {
+                command_id: sea_orm::Set(existing.command_id),
+                name: sea_orm::Set(dto.name.trim().to_string()),
+                icon: sea_orm::Set(dto.icon.unwrap_or_default()),
+                recording_id: sea_orm::Set(dto.recording_id),
+                placement: sea_orm::Set(dto.placement),
+                scope: sea_orm::Set(dto.scope),
+                options_json: sea_orm::Set(dto.options_json),
+                enabled: sea_orm::Set(if dto.enabled { "1" } else { "0" }.to_string()),
+                sort: sea_orm::Set(dto.sort),
+                update_time: sea_orm::Set(Some(datetime::now_naive())),
+                ..Default::default()
+            })
+            .await?;
+        Ok(Some(CommandVo::from(model)))
+    }
+
+    /// 删除命令（强制归属）；返回是否删到行
+    pub async fn remove(
+        &self,
+        command_id: i64,
+        tenant_id: i64,
+        owner_id: i64,
+    ) -> Result<bool, ServiceError> {
+        Ok(self
+            .repo
+            .delete_owned(command_id, tenant_id, owner_id)
+            .await?
+            > 0)
+    }
+
+    /// 取一条命令 + 解析后的回放选项，供 execute handler 委托 replay 使用。
+    /// 这里再查一次归属，是 execute 的第一道闸：命令必须属于当前用户。
+    pub async fn load_for_execute(
+        &self,
+        command_id: i64,
+        tenant_id: i64,
+        owner_id: i64,
+    ) -> Result<(CommandModel, CommandReplayOptions), ServiceError> {
+        let model = self
+            .repo
+            .find_owned(command_id, tenant_id, owner_id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found("命令不存在"))?;
+        if model.enabled != "1" {
+            return Err(ServiceError::bad_request("命令已停用"));
+        }
+        let options = CommandReplayOptions::parse(model.options_json.as_deref())?;
+        Ok((model, options))
+    }
+
+    // ==================== 私有校验 ====================
+
+    fn validate(dto: &CommandWriteDto) -> Result<(), ServiceError> {
+        let name = dto.name.trim();
+        if name.is_empty() || name.chars().count() > 60 {
+            return Err(ServiceError::bad_request("命令名称长度必须在 1~60 之间"));
+        }
+        if !PLACEMENTS.contains(&dto.placement.as_str()) {
+            return Err(ServiceError::bad_request(
+                "放置位置只能是 context / workbench / both",
+            ));
+        }
+        if dto.scope.chars().count() > 512 {
+            return Err(ServiceError::bad_request("作用域过长"));
+        }
+        if dto.recording_id <= 0 {
+            return Err(ServiceError::bad_request(" recordingId 非法"));
+        }
+        if let Some(raw) = dto.options_json.as_deref()
+            && !raw.is_empty()
+        {
+            // 解析即校验：非法 JSON / 非法字段类型当场 400，不写入库
+            let _ = CommandReplayOptions::parse(Some(raw))?;
+        }
+        Ok(())
+    }
+
+    /// 校验录制在给定租户可见：复用录制仓库的租户口径查询（与 detail 同一谓词）。
+    /// 配置命令时就拒绝指向他租/不存在录制，避免留下"能配置但执行必失败"的死命令。
+    async fn ensure_recording_visible(
+        &self,
+        recording_id: i64,
+        tenant_id: i64,
+    ) -> Result<(), ServiceError> {
+        let visible = self
+            .recording_repo
+            .existing_ids(&[recording_id], Some(tenant_id))
+            .await?;
+        if !visible.contains(&recording_id) {
+            return Err(ServiceError::not_found("录制不存在或不属于当前租户"));
+        }
+        Ok(())
+    }
+}

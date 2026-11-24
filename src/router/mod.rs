@@ -63,6 +63,7 @@ pub mod monitor_online_router;
 pub mod monitor_server_router;
 pub mod op_recording_router;
 pub mod public;
+pub mod recording_command_router;
 pub mod report_dataset_router;
 pub mod scim_router;
 pub mod sso_router;
@@ -201,6 +202,7 @@ pub(crate) fn build_app_with_embedded_mode(state: Arc<AppState>, embedded_mode: 
         .merge(ip_location_router::ip_location_routes())
         .merge(sys_task_router::task_routes())
         .merge(op_recording_router::op_recording_routes())
+        .merge(recording_command_router::recording_command_routes())
         .merge(flow_router::flow_routes())
         .merge(tool_gen_router::gen_routes())
         .merge(common_router::common_routes())

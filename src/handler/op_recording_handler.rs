@@ -44,7 +44,7 @@ use crate::utils::parse_id_list;
 /// 而监听地址是什么（0.0.0.0 / 具体网卡）与"本机能不能连上自己"无关。
 /// `port = 0` 表示未配置监听端口（单测/嵌入式场景），此时不能回放——返回 400 而不是
 /// 猜一个端口去连（猜错会连到别的服务上）。
-fn self_base_url(state: &AppState) -> Result<String, AppError> {
+pub(crate) fn self_base_url(state: &AppState) -> Result<String, AppError> {
     let port = state.config.server.port;
     if port == 0 {
         return Err(AppError::bad_request(

@@ -47,6 +47,7 @@ pub mod sys_oper_log;
 pub mod sys_pat;
 pub mod sys_post;
 pub mod sys_rate_limit;
+pub mod sys_recording_command;
 pub mod sys_report;
 pub mod sys_report_board;
 pub mod sys_report_sub;

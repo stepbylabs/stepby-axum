@@ -87,6 +87,7 @@ fn main() {
         stepby_axum::entity::sys_oper_log::Model,
         stepby_axum::entity::sys_post::Model,
         stepby_axum::entity::sys_rate_limit::Model,
+        stepby_axum::entity::sys_recording_command::Model,
         stepby_axum::entity::sys_report::Model,
         stepby_axum::entity::sys_report_sub::Model,
         stepby_axum::entity::sys_role::Model,

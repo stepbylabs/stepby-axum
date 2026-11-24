@@ -1042,6 +1042,13 @@ pub(crate) fn is_login_only_path(method: &str, path: &str) -> bool {
         // ===== 个人消息偏好 / 免打扰（仅本人操作，仅需登录）=====
             | ("GET", "/system/profile/pref")
             | ("PUT", "/system/profile/pref")
+        // ===== 录制快捷命令（个人数据 CRUD 仅登录；execute 在 handler 内另校验
+        //        tool:recording:replay 权限，与 global-search 的逐域判定同范式）=====
+            | ("GET", "/tool/recording-command/list")
+            | ("POST", "/tool/recording-command")
+            | ("PUT", "/tool/recording-command/{commandId}")
+            | ("DELETE", "/tool/recording-command/{commandId}")
+            | ("POST", "/tool/recording-command/{commandId}/execute")
         // ===== 个人访问令牌自助管理（仅本人操作，仅需登录；PAT 本身被禁，见 is_pat_management_path）=====
             | ("GET", "/system/user/profile/tokens")
             | ("GET", "/system/user/profile/tokens/scopes")
@@ -1683,6 +1690,28 @@ mod tests {
         assert!(is_login_only_path("GET", "/system/profile/pref"));
         assert!(is_login_only_path("PUT", "/system/profile/pref"));
         assert!(!is_login_only_path("POST", "/system/profile/pref"));
+    }
+
+    #[test]
+    fn test_recording_command_routes_login_only() {
+        // 录制快捷命令：CRUD 为个人数据仅登录；execute 的回放权限由 handler 内
+        // may_replay 判定（fail-closed），不在此表授予——参数名与 router 逐字一致。
+        assert!(is_login_only_path("GET", "/tool/recording-command/list"));
+        assert!(is_login_only_path("POST", "/tool/recording-command"));
+        assert!(is_login_only_path(
+            "PUT",
+            "/tool/recording-command/{commandId}"
+        ));
+        assert!(is_login_only_path(
+            "DELETE",
+            "/tool/recording-command/{commandId}"
+        ));
+        assert!(is_login_only_path(
+            "POST",
+            "/tool/recording-command/{commandId}/execute"
+        ));
+        // 命令路由不得误入 RBAC 映射表（execute 权限在 handler 内单独判定）
+        assert!(get_required_perm("POST", "/tool/recording-command/{commandId}/execute").is_none());
     }
 
     #[test]

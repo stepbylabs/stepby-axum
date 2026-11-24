@@ -115,6 +115,9 @@ pub struct AppState {
     pub op_recording_service: crate::service::op_recording::OpRecordingService,
     /// 操作回放执行器（后台回环 HTTP 重放 + 逐步骤结论）
     pub op_recording_replay_service: crate::service::op_recording_replay::OpRecordingReplayService,
+    /// 录制快捷命令（个人级配置 + 委托回放执行）
+    pub recording_command_service:
+        crate::service::recording_command_service::RecordingCommandService,
     /// 消息渠道与模板管理 Service
     pub msg_service: SysMsgService,
     /// 审批工作流 Service（方案 B′）
@@ -460,6 +463,8 @@ impl AppState {
             op_recording_service: crate::service::op_recording::OpRecordingService::new(db.clone()),
             op_recording_replay_service:
                 crate::service::op_recording_replay::OpRecordingReplayService::new(db.clone()),
+            recording_command_service:
+                crate::service::recording_command_service::RecordingCommandService::new(db.clone()),
             msg_service: SysMsgService::new(db.clone(), config.clone()),
             flow_service: SysFlowService::new(
                 db.clone(),

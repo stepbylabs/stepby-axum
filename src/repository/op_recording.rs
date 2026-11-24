@@ -609,6 +609,24 @@ impl OpRecordingRepository {
         let rows = q.all(self.base.db()).await?;
         Ok(rows.into_iter().map(|m| m.recording_id).collect())
     }
+
+    /// 录制 ID → 名称（列表展示用，按 tenant_scope 收敛）。
+    /// 命令列表用一次查询回填名称，避免逐条 find_by_id 的 N+1。
+    pub async fn names_by_ids(
+        &self,
+        ids: &[i64],
+        tenant_scope: i64,
+    ) -> Result<std::collections::BTreeMap<i64, String>, DbErr> {
+        if ids.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        let rows = Recording::find()
+            .filter(Column::RecordingId.is_in(ids.to_vec()))
+            .filter(Column::TenantId.eq(tenant_scope))
+            .all(self.base.db())
+            .await?;
+        Ok(rows.into_iter().map(|m| (m.recording_id, m.name)).collect())
+    }
 }
 
 /// 追加步骤的入参（与实体解耦：调用方不必知道 `step_id` / `seq` / `tenant_id`）。

@@ -132,3 +132,4 @@ pub mod m20261026_000002_report_dashboard_write_perm;
 pub mod m20261026_000003_platform_only_menu_manage;
 pub mod m20261101_000001_op_recording;
 pub mod m20261110_000001_op_recording_run_active_unique;
+pub mod m20261125_000001_recording_command;

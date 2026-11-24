@@ -32,6 +32,7 @@ pub mod op_recording_handler;
 /// 出站组件指标覆盖总锁（批七十四）：每个 `reqwest::Client` 构造点必须有可验证的结局归属
 #[cfg(test)]
 pub mod outbound_metrics_guard;
+pub mod recording_command_handler;
 pub mod report_dataset_handler;
 pub mod scim_handler;
 pub mod sso_handler;
