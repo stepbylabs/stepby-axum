@@ -146,7 +146,7 @@ impl DashboardService {
             },
             // 角色总数（del_flag != '2'）
             async {
-                let mut query = sys_role::Entity::find().filter(RoleCol::DelFlag.ne("2"));
+                let mut query = sys_role::Entity::find().filter(role_alive_condition());
                 if let Some(tid) = tenant_scope {
                     query = query.filter(RoleCol::TenantId.eq(tid));
                 }
@@ -156,7 +156,7 @@ impl DashboardService {
             async {
                 let mut query = sys_role::Entity::find()
                     .filter(RoleCol::Status.eq("0"))
-                    .filter(RoleCol::DelFlag.ne("2"));
+                    .filter(role_alive_condition());
                 if let Some(tid) = tenant_scope {
                     query = query.filter(RoleCol::TenantId.eq(tid));
                 }
@@ -338,13 +338,35 @@ pub(crate) fn trend_begin() -> chrono::NaiveDateTime {
 /// **结局分流刻意不同**，这是两条链唯一允许的差别：看板走 `resolve_read` 逐点 `Option`
 /// （一格取不到不牵连其余五路），快照走 `?` 上抛（快照要落库并对外投递，
 /// 半张报表比一次失败更坏——AGENTS「唯一不可逆的一次性写入里读失败必须中止整轮」同源）。
+/// b318 SQL-NULL-1：`sys_user.del_flag` 是 `Option<String>`（migration 无 NOT NULL），
+/// SQL 三值逻辑下 `del_flag <> '2'` 对 NULL 求值为 NULL（**不**匹配），会把存量
+/// `del_flag IS NULL` 的存活用户整类漏掉。仓内权威口径见 scim_group_service.rs:421-432
+/// （内存判定 `as_deref() != Some("2")` 把 NULL 视为存活，SQL 侧显式补 `IS NULL`），
+/// sys_audit_change_service.rs:254 亦用同款。收敛为单一谓词，避免每个读点各写一份、
+/// 各漏一次（四维度横查：本文件 4 处 sys_user 读点）。
+fn user_alive_condition() -> sea_orm::Condition {
+    use sys_user::Column as UserCol;
+    sea_orm::Condition::any()
+        .add(UserCol::DelFlag.ne("2"))
+        .add(UserCol::DelFlag.is_null())
+}
+
+/// b318 SQL-NULL-1：sys_role.del_flag 同样可空（Option<String>），TotalRoles /
+/// ActiveRoles 两处裸 `.ne("2")` 同病，与用户侧同口径收敛。
+fn role_alive_condition() -> sea_orm::Condition {
+    use sys_role::Column as RoleCol;
+    sea_orm::Condition::any()
+        .add(RoleCol::DelFlag.ne("2"))
+        .add(RoleCol::DelFlag.is_null())
+}
+
 pub(crate) async fn count_users_total(
     db: &DatabaseConnection,
     tenant_scope: Option<i64>,
 ) -> Result<i64, sea_orm::DbErr> {
     use sys_user::Column as UserCol;
 
-    let mut query = sys_user::Entity::find().filter(UserCol::DelFlag.ne("2"));
+    let mut query = sys_user::Entity::find().filter(user_alive_condition());
     if let Some(tid) = tenant_scope {
         query = query.filter(UserCol::TenantId.eq(tid));
     }
@@ -368,7 +390,7 @@ async fn count_users_by_status(
     use sys_user::Column as UserCol;
 
     let mut query = sys_user::Entity::find()
-        .filter(UserCol::DelFlag.ne("2"))
+        .filter(user_alive_condition())
         .filter(UserCol::Status.eq(status));
     if let Some(tid) = tenant_scope {
         query = query.filter(UserCol::TenantId.eq(tid));
@@ -401,7 +423,7 @@ pub(crate) async fn count_users_created_since(
     use sys_user::Column as UserCol;
 
     let mut query = sys_user::Entity::find()
-        .filter(UserCol::DelFlag.ne("2"))
+        .filter(user_alive_condition())
         .filter(UserCol::CreateTime.gte(since));
     if let Some(tid) = tenant_scope {
         query = query.filter(UserCol::TenantId.eq(tid));
@@ -424,7 +446,7 @@ pub(crate) async fn list_create_times_since(
     let mut query = sys_user::Entity::find()
         .select_only()
         .column(UserCol::CreateTime)
-        .filter(UserCol::DelFlag.ne("2"))
+        .filter(user_alive_condition())
         .filter(UserCol::CreateTime.gte(since))
         .filter(UserCol::CreateTime.is_not_null());
     if let Some(tid) = tenant_scope {
@@ -782,6 +804,62 @@ mod tests {
                 ("2026-01-04", 0)
             ],
             "0 必须是「那天确实没有行」的事实，而不是读失败被折成 0"
+        );
+    }
+
+    /// b318 SQL-NULL-1：NULL del_flag 的存活用户/角色必须计入看板。
+    ///
+    /// 形状锁而非内存库：两个 helper 生成的 SQL 必须同时含 `<> '2'` **与** `IS NULL`
+    /// （缺后者 ⇒ NULL 行被 SQL 三值逻辑漏掉，这正是修复前 `.ne("2")` 的形状）。
+    /// 生产视图里 sys_user/sys_role 的读取点必须全部改走 helper，不得再有裸 `.ne("2")`。
+    /// 反例夹具（变异）钉死判据可证伪，避免"视图里没有字面串"的恒真绿。
+    #[test]
+    fn null_del_flag_rows_count_as_alive() {
+        use sea_orm::QueryTrait;
+        let backend = sea_orm::DatabaseBackend::Sqlite;
+        for (name, sql) in [
+            (
+                "user",
+                QueryTrait::build(
+                    &mut sys_user::Entity::find().filter(user_alive_condition()),
+                    backend,
+                )
+                .to_string(),
+            ),
+            (
+                "role",
+                QueryTrait::build(
+                    &mut sys_role::Entity::find().filter(role_alive_condition()),
+                    backend,
+                )
+                .to_string(),
+            ),
+        ] {
+            assert!(
+                sql.contains("IS NULL"),
+                "{name} 存活谓词缺 IS NULL 分支（NULL del_flag 行会被漏）：{sql}"
+            );
+            assert!(
+                sql.contains("<> '2'") || sql.contains("<>\"2\""),
+                "{name} 谓词丢了删除排除：{sql}"
+            );
+        }
+        // 反例活性：裸 ne("2") 生成的 SQL 无 IS NULL —— 证明上面的判据不是恒真。
+        let bad = QueryTrait::build(
+            &mut sys_user::Entity::find().filter(sys_user::Column::DelFlag.ne("2")),
+            backend,
+        )
+        .to_string();
+        assert!(
+            !bad.contains("IS NULL"),
+            "反例夹具：裸 .ne(\"2\") 不应含 IS NULL，否则判据恒真：{bad}"
+        );
+        // 生产视图：helper 定义处的两个 .ne 之外，不得再有 sys_user/sys_role 的裸 ne。
+        let code = view();
+        assert_eq!(
+            code.matches("DelFlag.ne(\"2\")").count(),
+            2,
+            "存活谓词应只在两个 helper 内各出现一次；多出来的是漏改的裸读点"
         );
     }
 
