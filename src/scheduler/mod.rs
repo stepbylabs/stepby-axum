@@ -936,6 +936,30 @@ impl JobScheduler {
                         return;
                     };
 
+                    // b297：跨入口互斥锁——与 handler 的手动 `update_now` 共用同一把锁键。
+                    // 这把锁与上面的 cluster 整轮锁语义不同、两者缺一不可：
+                    // - cluster 锁防"多实例重复调度同一任务"（single/all 模式下按设计不抢）；
+                    // - update 锁防"任何来源（手动点击 + 定时任务）并发写同一个
+                    //   {mmdb_path}.tmp / .bak"——即使单实例，手动与定时撞车同样损坏文件。
+                    // 因此这里**无条件**抢（不受 cluster_mode 开关影响），抢不到则跳过本轮，
+                    // 下一轮 cron 会重试（定时更新非不可重放动作）。
+                    let Some(update_handle) = store
+                        .lock_acquire(
+                            crate::common::constants::IP_LOCATION_UPDATE_LOCK_KEY,
+                            crate::common::constants::IP_LOCATION_UPDATE_LOCK_TTL_SECS,
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                    else {
+                        tracing::info!(
+                            "mmdb_auto_update: 手动更新正在进行（update 锁被持有），跳过本轮"
+                        );
+                        return;
+                    };
+                    let mut update_lock =
+                        crate::common::held_lock::HeldLock::new(store.clone(), update_handle);
+
                     // 执行更新（下载 + 校验 + 热加载）
                     match service.update_now(None).await {
                         Ok(result) => {
@@ -952,7 +976,9 @@ impl JobScheduler {
                         }
                     }
 
-                    // 释放锁（CAS：仅当 fencing token 匹配时删除，避免误删其他实例的锁）
+                    // 先释放 update 锁（保护文件写入窗口），再释放 cluster 整轮锁；
+                    // 两者都是 CAS 释放（仅 fencing token 匹配时删，避免误删他人的锁）。
+                    update_lock.release().await;
                     mmdb_lock.release().await;
                 })
             }) {
@@ -2289,6 +2315,40 @@ mod tests {
             .find("\n#[cfg(test)]\nmod tests {")
             .expect("测试模块边界必须存在");
         &src[..cut]
+    }
+
+    // ---- b297：手动更新与定时任务必须共用同一把 update 锁 ----
+
+    /// 形状锁（可证伪）：两条 `update_now` 调用路径必须共用
+    /// `IP_LOCATION_UPDATE_LOCK_KEY` 单一常量。任何一处退回裸字面量或改用不同键，
+    /// 都会让"手动+定时并发写同一 .tmp/.bak"重新失去互斥 ⇒ 本测试红。
+    #[test]
+    fn mmdb_update_lock_key_is_single_source_across_handler_and_scheduler() {
+        let sched = production_view();
+        assert!(
+            sched.contains(
+                "crate::common::constants::IP_LOCATION_UPDATE_LOCK_KEY"
+            ),
+            "scheduler 必须抢跨入口 update 锁常量（无条件，与 cluster_mode 解耦）"
+        );
+        assert!(
+            sched.contains("update_lock.release().await"),
+            "scheduler 必须在 update_now 完成后释放 update 锁（RAII 之外显式释放）"
+        );
+
+        let handler = crate::common::prod_scan::prod_file(
+            "src/handler/ip_location_handler.rs",
+            &crate::common::prod_scan::Scan::default(),
+        )
+        .text();
+        assert!(
+            handler.contains("crate::common::constants::IP_LOCATION_UPDATE_LOCK_KEY"),
+            "handler 必须用同一把 update 锁常量，不得用裸字面量（两处漂移即无互斥）"
+        );
+        assert!(
+            !handler.contains("\"ip_location:update:lock\""),
+            "handler 不得再出现裸锁键字面量（必须走单一常量）"
+        );
     }
 
     // ---- b187：保留期清理失败传播（消除"Err 洗成 Ok"fail-open）----

@@ -52,6 +52,16 @@ pub const CREDENTIAL_STUFFING_DEDUP_MINS: i64 = 30;
 /// mmdb 热加载分布式锁 TTL（秒）
 pub const MMDB_LOCK_TTL_SECS: u64 = 30 * 60;
 
+/// IP 库更新的**跨入口互斥锁键**（b297）。
+///
+/// `IpLocationService::update_now` 写的是固定路径 `{mmdb_path}.tmp` / `{mmdb_path}.bak`，
+/// 手动触发（handler）与定时触发（scheduler）是两条独立调用路径，必须共用**同一把锁**——
+/// 否则两把不同键的锁互不感知，并发时会踩踏同一临时文件导致 mmdb 损坏。
+/// 本锁与 `lock:scheduler:mmdb_auto_update`（防多实例重复调度）语义不同、两者都要持有。
+pub const IP_LOCATION_UPDATE_LOCK_KEY: &str = "ip_location:update:lock";
+/// 跨入口 update 锁 TTL（秒）：10 分钟，覆盖一次下载+解压+校验+热加载的最坏耗时。
+pub const IP_LOCATION_UPDATE_LOCK_TTL_SECS: u64 = 10 * 60;
+
 /// 下拉列表/批量查询的最大返回行数
 pub const DROPDOWN_MAX_ROWS: u64 = 500;
 
