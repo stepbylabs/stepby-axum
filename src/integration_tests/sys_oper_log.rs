@@ -1009,3 +1009,123 @@ async fn it_opl_delete_anchor_follows_tenant_scope() {
     want.sort_unstable();
     assert_eq!(segs, want, "锚点段应与被删链行逐条一致");
 }
+
+/// b310：归档事务失败必须补偿删除已写入的 JSONL 对象
+///
+/// 立的案：`register_anchor_and_delete` 先在事务外把整窗口导出成 JSONL 落盘，再开事务写
+/// 锚点 + 删行。事务失败回滚后，那份对象**没有任何锚点指向它**——下载端点按 anchor_id
+/// 取对象，所以它永远读不到、也不会被轮转清理，却实实在在占着磁盘并含完整操作日志。
+///
+/// 注入方式：临时给 `sys_oper_log` 挂一个 BEFORE DELETE 触发器 `RAISE(ABORT)`，
+/// 让事务内的删除必失败（真实世界对应"删除语句报错/提交冲突"），
+/// 断言 ① 清理返回 Err ② 没有新增锚点 ③ 归档目录里没有留下新对象 ④ 原始数据仍在。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn it_opl_archive_compensates_object_when_transaction_fails() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, EntityTrait, Statement};
+
+    let ctx = TestContext::new().await;
+    let id1 = create_oper_log(&ctx).await;
+    let id2 = {
+        let _ = create_oper_log(&ctx).await;
+        wait_operlog_by_url_n(&ctx, "/system/notice", 2).await
+    };
+    assert!(id1 < id2);
+
+    let rows = crate::entity::sys_oper_log::Entity::find()
+        .all(&ctx.state.db)
+        .await
+        .expect("直查 oper_log");
+    let t = |oid: i64| {
+        rows.iter()
+            .find(|r| r.oper_id == oid)
+            .and_then(|r| r.oper_time)
+            .expect("行应存在")
+    };
+    let cutoff = t(id1) + (t(id2) - t(id1)) / 2;
+
+    // 归档目录里此刻的对象数（基准）
+    let before: Vec<String> = ctx
+        .state
+        .storage
+        .list(
+            crate::service::sys_oper_log_service::ARCHIVE_STORAGE_DIR,
+            0,
+            "",
+        )
+        .await
+        .expect("列归档目录失败")
+        .into_iter()
+        .map(|o| o.name)
+        .collect();
+
+    // 注入：删除必失败（事务提交前即 Err）
+    ctx.state
+        .db
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "CREATE TRIGGER it_b310_block_delete BEFORE DELETE ON sys_oper_log \
+             BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END"
+                .to_string(),
+        ))
+        .await
+        .expect("建触发器失败");
+
+    let outcome = ctx
+        .state
+        .oper_log_service
+        .cleanup_before(
+            cutoff,
+            crate::config::settings::LogRetentionMode::Archive,
+            Some(ctx.state.storage.clone()),
+        )
+        .await;
+
+    // 清掉触发器，避免影响后续断言/同库其它用例
+    ctx.state
+        .db
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "DROP TRIGGER IF EXISTS it_b310_block_delete".to_string(),
+        ))
+        .await
+        .expect("删触发器失败");
+
+    assert!(outcome.is_err(), "删除被注入失败时清理必须整体失败");
+
+    // ① 锚点未登记（事务回滚）
+    let anchors = crate::entity::sys_log_archive_anchor::Entity::find()
+        .all(&ctx.state.db)
+        .await
+        .expect("直查锚点表");
+    assert!(anchors.is_empty(), "事务回滚后不得留下锚点：{anchors:?}");
+
+    // ② 原始数据仍在（fail-closed：宁可不删，不可丢）
+    let remaining = crate::entity::sys_oper_log::Entity::find()
+        .all(&ctx.state.db)
+        .await
+        .expect("复查 oper_log");
+    assert!(
+        remaining.iter().any(|r| r.oper_id == id1),
+        "清理失败时数据必须保留"
+    );
+
+    // ③ 关键断言：归档目录没有新增对象（补偿删除生效）
+    let after: Vec<String> = ctx
+        .state
+        .storage
+        .list(
+            crate::service::sys_oper_log_service::ARCHIVE_STORAGE_DIR,
+            0,
+            "",
+        )
+        .await
+        .expect("列归档目录失败")
+        .into_iter()
+        .map(|o| o.name)
+        .collect();
+    let leaked: Vec<&String> = after.iter().filter(|k| !before.contains(k)).collect();
+    assert!(
+        leaked.is_empty(),
+        "事务失败后不得留下无主归档对象（无锚点指向、永不被清理）：{leaked:?}"
+    );
+}

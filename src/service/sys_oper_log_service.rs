@@ -692,15 +692,23 @@ impl SysOperLogService {
         }
 
         // Archive 档导出（事务外）：需要存储后端；缺失即配置矛盾，拒绝删除
-        let mut archive_key: Option<String> = None;
+        //
+        // b310：保留 (存储句柄, key)，供事务失败时**补偿删除**已写入的对象。
+        // 原实现只留 key：锚点登记或删除在事务内失败（回滚）后，那份整窗口 JSONL
+        // 仍留在存储里，而没有任何锚点指向它——下载端点按 anchor_id 取对象，这份文件
+        // 永远读不到、也不会被任何轮转清理（孤儿），却实实在在占着磁盘并含完整操作日志。
+        let mut archive: Option<(std::sync::Arc<dyn crate::storage::StorageBackend>, String)> =
+            None;
         if mode == LogRetentionMode::Archive {
             let storage = archive_storage.ok_or_else(|| {
                 ServiceError::internal(
                     "retention_mode=archive 但清理任务未注入存储后端（配置矛盾，fail-closed）",
                 )
             })?;
-            archive_key = Some(self.export_archive_jsonl(&storage, &cond).await?);
+            let key = self.export_archive_jsonl(&storage, &cond).await?;
+            archive = Some((storage, key));
         }
+        let archive_key: Option<String> = archive.as_ref().map(|(_, key)| key.clone());
 
         // 锚点段计算：**段内不得含幸存链行**（批七十四 B5 同族修复，判据与批量删除
         // 路径同源 = `segment_chain_runs`）。
@@ -748,45 +756,73 @@ impl SysOperLogService {
         };
 
         let anchor_repo = BaseRepository::<SysLogArchiveAnchor>::new(db.clone());
-        let tx = db
-            .begin()
-            .await
-            .map_err(|e| ServiceError::internal(&format!("开启清理事务失败: {}", e)))?;
-
-        for (first, last, last_hash) in &segments {
-            let anchor = AnchorActiveModel {
-                anchor_id: NotSet,
-                first_oper_id: Set(*first),
-                last_oper_id: Set(*last),
-                last_chain_hash: Set(last_hash.clone()),
-                deleted_count: Set(stats.total_rows),
-                mode: Set(mode.as_str().to_string()),
-                archive_object_key: Set(archive_key.clone()),
-                deleted_at: Set(crate::common::datetime::now_naive()),
-            };
-            anchor_repo
-                .insert_conn(&tx, anchor)
+        // 事务段整体成为可失败的原子单元：失败时**先补偿删除已写对象**再上抛，
+        // 否则留下的孤儿对象既不可下载也不受轮转清理（见上方 archive 注释）。
+        let committed: Result<u64, ServiceError> = async {
+            let tx = db
+                .begin()
                 .await
-                .map_err(|e| ServiceError::internal(&format!("清理锚点登记失败: {}", e)))?;
-        }
+                .map_err(|e| ServiceError::internal(&format!("开启清理事务失败: {}", e)))?;
 
-        let result = self
-            .oper_log_repo
-            .delete_by_condition(&tx, cond)
-            .await
-            .map_err(|e| ServiceError::internal(&format!("过期日志删除失败: {}", e)))?;
-        tx.commit()
-            .await
-            .map_err(|e| ServiceError::internal(&format!("清理事务提交失败: {}", e)))?;
+            for (first, last, last_hash) in &segments {
+                let anchor = AnchorActiveModel {
+                    anchor_id: NotSet,
+                    first_oper_id: Set(*first),
+                    last_oper_id: Set(*last),
+                    last_chain_hash: Set(last_hash.clone()),
+                    deleted_count: Set(stats.total_rows),
+                    mode: Set(mode.as_str().to_string()),
+                    archive_object_key: Set(archive_key.clone()),
+                    deleted_at: Set(crate::common::datetime::now_naive()),
+                };
+                anchor_repo
+                    .insert_conn(&tx, anchor)
+                    .await
+                    .map_err(|e| ServiceError::internal(&format!("清理锚点登记失败: {}", e)))?;
+            }
+
+            let result = self
+                .oper_log_repo
+                .delete_by_condition(&tx, cond.clone())
+                .await
+                .map_err(|e| ServiceError::internal(&format!("过期日志删除失败: {}", e)))?;
+            tx.commit()
+                .await
+                .map_err(|e| ServiceError::internal(&format!("清理事务提交失败: {}", e)))?;
+            Ok(result.rows_affected)
+        }
+        .await;
+
+        let result_rows = match committed {
+            Ok(n) => n,
+            Err(e) => {
+                if let Some((storage, key)) = archive {
+                    // best-effort：补偿删除失败不掩盖原始错误（原始错误才是根因），
+                    // 但必须留痕——这条 WARN 是"存储里多了一份无主归档"的唯一线索
+                    match storage.delete(ARCHIVE_STORAGE_DIR, 0, &key).await {
+                        Ok(()) => tracing::warn!(
+                            archive_key = %key,
+                            "归档事务失败，已补偿删除本次写入的归档对象（数据保留，清理中止）"
+                        ),
+                        Err(del) => tracing::error!(
+                            archive_key = %key,
+                            error = %del,
+                            "归档事务失败且补偿删除失败——存储中留下无主归档对象，需人工清理"
+                        ),
+                    }
+                }
+                return Err(e);
+            }
+        };
 
         tracing::info!(
-            deleted = result.rows_affected,
+            deleted = result_rows,
             mode = mode.as_str(),
             segments = segments.len(),
             archive_key = archive_key.as_deref().unwrap_or("-"),
             "oper_log 清理完成（链感知锚点已登记）"
         );
-        Ok(result.rows_affected)
+        Ok(result_rows)
     }
 
     /// 导出被删窗口全行为 JSONL（逐行 serde 序列化，分批查询控制内存峰值）
