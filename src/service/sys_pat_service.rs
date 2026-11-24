@@ -712,8 +712,9 @@ fn page_args(page_num: u64, page_size: u64) -> (u64, u64) {
     crate::common::page::page_args(page_num, page_size)
 }
 
+/// 库值（UTC naive）→ 本地墙钟显示串（b309 收编到公共助手）
 fn fmt_dt(dt: Option<chrono::NaiveDateTime>) -> Option<String> {
-    dt.map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
+    crate::common::datetime::format_utc_naive_local_opt(dt)
 }
 
 fn vo_from_model(m: PatModel, user_name: String) -> PatVo {

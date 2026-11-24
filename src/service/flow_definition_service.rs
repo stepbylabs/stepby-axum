@@ -4,6 +4,7 @@
 //! 白名单校验器**复验**（防绕过前端直投 API）。
 //! M2 接入点：`FlowGraph` → `NodeSpec` 转换喂给 `sys_flow_service` 推进内核。
 
+use crate::common::like_contains;
 use std::collections::HashMap;
 
 use garde::Validate;
@@ -179,10 +180,8 @@ impl FlowDefinitionService {
             select = select.filter(crate::entity::flow_definition::Column::TenantId.eq(t));
         }
         if let Some(code) = flow_code.filter(|c| !c.is_empty()) {
-            select = select.filter(
-                crate::entity::flow_definition::Column::FlowCode
-                    .like(format!("%{}%", crate::common::like_escape(code))),
-            );
+            select = select
+                .filter(crate::entity::flow_definition::Column::FlowCode.like(like_contains(code)));
         }
         let total = select.clone().count(&self.db).await?;
         let rows = select

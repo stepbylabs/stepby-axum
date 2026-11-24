@@ -7,7 +7,7 @@
 
 use sea_orm::*;
 
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_job_log::{ActiveModel, Column, Entity as SysJobLog, Model};
 use crate::repository::base::BaseRepository;
@@ -106,7 +106,7 @@ impl SysJobLogRepository {
             query = query.filter(Column::TenantId.eq(t));
         }
         if let Some(name) = job_name {
-            query = query.filter(Column::JobName.like(format!("%{}%", like_escape(name))));
+            query = query.filter(Column::JobName.like(like_contains(name)));
         }
         if let Some(group) = job_group {
             query = query.filter(Column::JobGroup.eq(group));

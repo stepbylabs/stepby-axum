@@ -257,7 +257,11 @@ async fn test_ak_sign_chain() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "带 query 应 401 fail-closed");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "带 query 应 401 fail-closed"
+    );
     assert!(
         body["msg"].as_str().unwrap_or_default().contains("查询串"),
         "msg 应为 query_not_covered 文案: {body}"

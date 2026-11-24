@@ -8,7 +8,7 @@
 
 use sea_orm::*;
 
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_rate_limit::{ActiveModel, Column, Entity as SysRateLimit, Model};
 use crate::repository::base::BaseRepository;
@@ -124,7 +124,7 @@ impl SysRateLimitRepository {
     ) -> Select<SysRateLimit> {
         let mut query = SysRateLimit::find();
         if let Some(rp) = route_pattern {
-            query = query.filter(Column::RoutePattern.like(format!("%{}%", like_escape(rp))));
+            query = query.filter(Column::RoutePattern.like(like_contains(rp)));
         }
         if let Some(en) = enabled {
             query = query.filter(Column::Enabled.eq(en));

@@ -465,6 +465,7 @@ impl AppState {
                 db.clone(),
                 config.clone(),
                 SysMsgService::new(db.clone(), config.clone()),
+                store.clone(),
             ),
             oauth_service: SysOauthService::new(db.clone(), user_service.clone()),
             flow_definition_service:

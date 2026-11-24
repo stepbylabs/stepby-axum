@@ -9,7 +9,7 @@
 use chrono::NaiveDateTime;
 use sea_orm::*;
 
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_audit_change::{Column, Entity as SysAuditChange, Model};
 use crate::repository::base::BaseRepository;
@@ -189,7 +189,7 @@ impl SysAuditChangeRepository {
             query = query.filter(Column::Action.eq(a));
         }
         if let Some(name) = operator_name {
-            query = query.filter(Column::OperatorName.like(format!("%{}%", like_escape(name))));
+            query = query.filter(Column::OperatorName.like(like_contains(name)));
         }
         if let Some(begin) = begin_time {
             query = query.filter(Column::OperatedAt.gte(begin));

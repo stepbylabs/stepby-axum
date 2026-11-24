@@ -7,7 +7,7 @@
 use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_webhook_event::{Column, Entity as SysWebhookEvent, Model};
 
@@ -37,10 +37,10 @@ impl SysWebhookEventRepository {
         // 原 `.contains()` 把用户输入原样拼进 LIKE：搜一个 `%` 就命中整张表
         // （`%%%`），计数与分页跟着失真；这里统一转义（`_` 的取舍见 like_escape 文档）。
         if let Some(k) = event_key.filter(|s| !s.trim().is_empty()) {
-            query = query.filter(Column::EventKey.like(format!("%{}%", like_escape(k.trim()))));
+            query = query.filter(Column::EventKey.like(like_contains(k.trim())));
         }
         if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
-            query = query.filter(Column::Name.like(format!("%{}%", like_escape(n.trim()))));
+            query = query.filter(Column::Name.like(like_contains(n.trim())));
         }
         if let Some(e) = enabled.filter(|s| !s.trim().is_empty()) {
             query = query.filter(Column::Enabled.eq(e.trim()));
@@ -187,11 +187,17 @@ mod tests {
         assert_eq!(total, 1);
     }
 
-    /// 判据：一行归一化文本里有哪些「Repository 模糊搜索未走 like_escape」的违规
+    /// 判据：一行归一化文本里有哪些「Repository 模糊搜索未走 like_contains」的违规
     ///
-    /// 两条腿：① `Column::*.contains(`（SeaORM 自带 `%value%` 拼接，无法转义）；
-    /// ② `.like(...)` 的实参里出现 `format!` 却没有 `like_escape`。
+    /// 三条腿：① `Column::*.contains(`（SeaORM 自带 `%value%` 拼接，无法转义）；
+    /// ② `.like(...)` 的实参里出现 `format!` 却没有 `like_contains`；
+    /// ③ 裸 SQL 里用反斜杠当转义符（`ESCAPE '\'` 在 MySQL 下是语法错误）。
     /// `.like` 按**括号配对**取整段实参，所以 rustfmt 折行不会让它失效（行级判据会被排版骗过）。
+    ///
+    /// b309：判据从「用了 `like_escape`」升级为「用了 `like_contains`」。旧判据只要看见
+    /// `like_escape(` 就放行，于是全仓 62 处「转义了模式却从不声明 ESCAPE」全部通过——
+    /// 而 SQLite（默认部署档）的 LIKE 没有默认转义符，`!%` 会被当成"字面 `!` + 任意串"，
+    /// 比不转义更糟。**转义与 ESCAPE 必须成对，判据就该钉在成对的那个函数上**。
     fn fuzzy_violations(text: &str) -> Vec<String> {
         let mut out = Vec::new();
         // 第一版把 needle 写成 `Column::` 紧跟 `.contains(`（漏了列名本身）
@@ -231,9 +237,9 @@ mod tests {
                 break;
             };
             let arg = &text[open + 1..close];
-            if arg.contains("format!(") && !arg.contains("like_escape(") {
+            if arg.contains("format!(") && !arg.contains("like_contains(") {
                 out.push(format!(
-                    ".like(format! 未转义: {}",
+                    ".like(format! 未走 like_contains（转义与 ESCAPE 必须成对）: {}",
                     &text[pos..(close + 1).min(text.len())]
                 ));
             }
@@ -255,17 +261,25 @@ mod tests {
          且 like_escape 的 100 字符兜底会砍掉 500 字符规则能力（写入侧另有 RULE_VALUE_MAX 上限）",
     )];
 
-    /// 形状锁：模糊搜索必须走 `like_escape`
+    /// 裸 SQL 用反斜杠当 LIKE 转义符的形态：源码里 `ESCAPE '\\'`（普通字符串两个字面反斜杠）
+    /// 或 `ESCAPE '\'`（raw string）。两种都判违规——MySQL 把 `\'` 当转义引号，
+    /// 字面量未终止 ⇒ 语句语法错误；SQLite/PG 又各自不同。只有 `!` 三方言同字节。
+    fn has_backslash_escape(text: &str) -> bool {
+        text.contains(r"ESCAPE '\\'") || text.contains(r"ESCAPE '\'")
+    }
+
+    /// 形状锁：模糊搜索必须走 `like_contains`（转义 + ESCAPE 成对）
     ///
     /// 采集面 = `src` 生产码视图（剥 `#[cfg(test)]`、注释置空）里的 **`src/repository/*.rs`
     /// ∪ `src/service/*.rs`**。真实树必须 0 违规；`fuzzy_violation_detector_is_falsifiable`
     /// 钉住判据本身能转红。
     ///
     /// b239：此前只扫 repository，service 层 3 处 `Column::*.contains()`（报表数据集/看板
-    /// 的 name/code 搜索）从未进面——同一契约（`common::like_escape` 文档明写"所有
-    /// `.like(format!("%{}%", input))` 调用应使用 like_escape"）在另一层有 3 份副本却零守卫。
+    /// 的 name/code 搜索）从未进面——同一契约在另一层有 3 份副本却零守卫。
+    /// b309：判据从 `like_escape` 收紧到 `like_contains`（只转义不声明 ESCAPE 在 SQLite
+    /// 档下等于搜索失效），并新增裸 SQL 转义符判据（见下方 `raw_escape_sites`）。
     #[test]
-    fn fuzzy_search_must_go_through_like_escape_across_layers() {
+    fn fuzzy_search_must_go_through_like_contains_across_layers() {
         let cfg = Scan::default();
         let repos: Vec<prod_scan::ProdFile> = prod_scan::prod_files(&cfg)
             .into_iter()
@@ -302,9 +316,26 @@ mod tests {
         }
         assert!(
             violations.is_empty(),
-            "Repository/Service 模糊搜索必须走 like_escape（{} 处）:\n{}",
+            "Repository/Service 模糊搜索必须走 like_contains（{} 处）:\n{}",
             violations.len(),
             violations.join("\n")
+        );
+
+        // ④ 裸 SQL 的转义符：源码里出现 `ESCAPE '\\'`（Rust 字面量 ⇒ SQL 里是单反斜杠）
+        // 在 MySQL 档下是**语法错误**——`\'` 被当成转义引号，字面量未终止。
+        // 采集面故意扩到**全部生产文件**：裸 SQL 不只在 repository/service（迁移、备份、
+        // 报表 SQL 都可能有），只扫两层会留下同一判据的第三份副本。
+        let all = prod_scan::prod_files(&cfg);
+        let mut raw_escape: Vec<String> = Vec::new();
+        for f in &all {
+            let text = f.text();
+            if has_backslash_escape(&text) {
+                raw_escape.push(f.rel.clone());
+            }
+        }
+        assert!(
+            raw_escape.is_empty(),
+            "裸 SQL 的 LIKE 转义符必须用 '!'（反斜杠在 MySQL 下是语法错误）：{raw_escape:?}"
         );
     }
 
@@ -325,12 +356,12 @@ mod tests {
         let hits = fuzzy_violations(&prod_scan::normalize(bad, &cfg).join("\n"));
         assert_eq!(hits.len(), 2, "两类违规各一条，实测 {hits:?}");
         assert!(hits[0].contains("Column::*.contains"));
-        assert!(hits[1].contains(".like(format! 未转义"));
+        assert!(hits[1].contains(".like(format! 未走 like_contains"));
 
         // 合规反例：转义后 / 集合 contains / 注释里的字面量都不得报
         let good = r#"fn f() {
     // 历史写法 Column::Name.contains(k) 已废弃
-    let a = Column::Name.like(format!("%{}%", like_escape(k)));
+    let a = Column::Name.like(like_contains(k));
     let b = held.contains(&id);
     let c = format!("%{}%", like_escape(name));
     let d = Column::Name.eq(k);
@@ -344,6 +375,20 @@ mod tests {
         assert_eq!(
             fuzzy_violations(&prod_scan::normalize(same_line_as_code, &cfg).join("\n")).len(),
             1
+        );
+
+        // ④ 裸 SQL 转义符：两种源码写法都要被抓，`!` 必须放行（双向自证）
+        assert!(
+            has_backslash_escape(r#"q.push_str(" AND name LIKE ? ESCAPE '\\'");"#),
+            "普通字符串形态（两个字面反斜杠）必须被抓"
+        );
+        assert!(
+            has_backslash_escape(r#"q.push_str(r" AND name LIKE ? ESCAPE '\'");"#),
+            "raw string 形态（单反斜杠）必须被抓"
+        );
+        assert!(
+            !has_backslash_escape(r#"q.push_str(" AND name LIKE ? ESCAPE '!'");"#),
+            "`!` 是合规形态，不得误报"
         );
     }
 }

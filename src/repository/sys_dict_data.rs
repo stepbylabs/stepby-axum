@@ -9,7 +9,7 @@
 use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_dict_data::{ActiveModel, Column, Entity as SysDictData, Model};
 use crate::repository::base::BaseRepository;
@@ -160,7 +160,7 @@ impl SysDictDataRepository {
             query = query.filter(Column::DictType.eq(dt));
         }
         if let Some(label) = dict_label {
-            query = query.filter(Column::DictLabel.like(format!("%{}%", like_escape(label))));
+            query = query.filter(Column::DictLabel.like(like_contains(label)));
         }
         if let Some(st) = status {
             query = query.filter(Column::Status.eq(st));

@@ -11,7 +11,7 @@
 use chrono::NaiveDateTime;
 use sea_orm::*;
 
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_logininfor::{ActiveModel, Column, Entity as SysLogininfor, Model};
 use crate::repository::base::BaseRepository;
@@ -72,10 +72,10 @@ impl SysLogininforRepository {
             query = query.filter(Column::TenantId.eq(tid));
         }
         if let Some(ip) = ipaddr {
-            query = query.filter(Column::Ipaddr.like(format!("%{}%", like_escape(ip))));
+            query = query.filter(Column::Ipaddr.like(like_contains(ip)));
         }
         if let Some(name) = user_name {
-            query = query.filter(Column::UserName.like(format!("%{}%", like_escape(name))));
+            query = query.filter(Column::UserName.like(like_contains(name)));
         }
         if let Some(st) = status {
             query = query.filter(Column::Status.eq(st));
@@ -138,10 +138,10 @@ impl SysLogininforRepository {
             query = query.filter(Column::TenantId.eq(t));
         }
         if let Some(ip) = ipaddr {
-            query = query.filter(Column::Ipaddr.like(format!("%{}%", like_escape(ip))));
+            query = query.filter(Column::Ipaddr.like(like_contains(ip)));
         }
         if let Some(name) = user_name {
-            query = query.filter(Column::UserName.like(format!("%{}%", like_escape(name))));
+            query = query.filter(Column::UserName.like(like_contains(name)));
         }
         query
             .order_by_desc(Column::LoginTime)

@@ -429,7 +429,13 @@ async fn test_flow_transfer_back_to_applicant_rejected() {
     super::cleanup_flow_demo_docs(&ctx, &[doc_id]).await;
 }
 
-/// 链路 9：并发双审 —— 3 个并发审批同一 pending 任务，恰 1 个 200、其余 400（条件更新幂等，V4-E1/V3-E1）
+/// 链路 9：并发双审 —— 3 个并发审批同一 pending 任务，恰 1 个 200。
+///
+/// 落败者有两种合法结局（b309 起）：① 抢到闸时任务已被改（400 task_not_pending）；
+/// ② 没抢到闸（429 concurrent_conflict，写闸按单据串行）。此前只有 ①，
+/// 因为聚合判定没有互斥——同一单据的两个**不同**任务行同时通过时会双双判"节点未完成"，
+/// 节点永不收敛（见 `flow_act_key` 文档）。本用例断言"恰一个成功"这个真正的不变式，
+/// 不把落败码钉成单一值（钉死会逼着后续修复再改一次测试）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_flow_concurrent_approve_exactly_one_wins() {
     use futures::future::join_all;
@@ -461,15 +467,20 @@ async fn test_flow_concurrent_approve_exactly_one_wins() {
         .iter()
         .filter(|(status, _)| *status == axum::http::StatusCode::OK)
         .count();
-    let rejected = results
+    let losers: Vec<_> = results
         .iter()
-        .filter(|(status, _)| *status == axum::http::StatusCode::BAD_REQUEST)
-        .count();
+        .filter(|(status, _)| *status != axum::http::StatusCode::OK)
+        .map(|(status, body)| (*status, body.to_string()))
+        .collect();
     assert_eq!(ok, 1, "并发 3 审应恰有 1 个成功，实际 ok={ok}");
-    assert_eq!(
-        rejected, 2,
-        "其余应 400（task_not_pending），实际 rejected={rejected}"
-    );
+    assert_eq!(losers.len(), 2, "其余两个必须失败，实际 {losers:?}");
+    for (status, body) in &losers {
+        assert!(
+            *status == axum::http::StatusCode::BAD_REQUEST
+                || *status == axum::http::StatusCode::TOO_MANY_REQUESTS,
+            "落败者只能是 400（已被处理）或 429（写闸繁忙），实际 {status}: {body}"
+        );
+    }
 
     // 唯一赢家推进到第二级（node 2）
     let v = ctx

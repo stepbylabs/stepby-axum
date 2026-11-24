@@ -9,7 +9,7 @@
 use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::entity::sys_oauth_client::{ActiveModel, Column, Entity as SysOauthClient, Model};
 use crate::repository::base::BaseRepository;
 
@@ -92,7 +92,7 @@ impl SysOauthClientRepository {
             query = query.filter(Column::TenantId.eq(tid));
         }
         if let Some(name) = client_name {
-            query = query.filter(Column::ClientName.like(format!("%{}%", like_escape(name))));
+            query = query.filter(Column::ClientName.like(like_contains(name)));
         }
         if let Some(cid) = client_id {
             query = query.filter(Column::ClientId.eq(cid));

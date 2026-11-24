@@ -9,7 +9,7 @@
 use chrono::NaiveDateTime;
 use sea_orm::*;
 
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_oper_log::{ActiveModel, Column, Entity as SysOperLog, Model};
 use crate::repository::base::BaseRepository;
@@ -105,11 +105,11 @@ impl SysOperLogRepository {
             // 搜索时同时匹配中文原文（LIKE）与对应的 key（精确），保证新旧均可搜到。
             let keys = crate::common::i18n::module_keys_matching(t);
             if keys.is_empty() {
-                query = query.filter(Column::Title.like(format!("%{}%", like_escape(t))));
+                query = query.filter(Column::Title.like(like_contains(t)));
             } else {
                 query = query.filter(
                     Condition::any()
-                        .add(Column::Title.like(format!("%{}%", like_escape(t))))
+                        .add(Column::Title.like(like_contains(t)))
                         .add(Column::Title.is_in(keys)),
                 );
             }
@@ -118,7 +118,7 @@ impl SysOperLogRepository {
             query = query.filter(Column::BusinessType.eq(bt));
         }
         if let Some(name) = oper_name {
-            query = query.filter(Column::OperName.like(format!("%{}%", like_escape(name))));
+            query = query.filter(Column::OperName.like(like_contains(name)));
         }
         if let Some(st) = status {
             query = query.filter(Column::Status.eq(st));

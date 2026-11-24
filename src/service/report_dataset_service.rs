@@ -7,6 +7,7 @@
 //!
 //! 分层约束：不依赖 Web 框架类型；租户过滤走 `common::tenant::tenant_scope`。
 
+use crate::common::like_contains;
 use std::sync::Arc;
 
 use garde::Validate;
@@ -346,10 +347,7 @@ impl ReportDatasetService {
         {
             // b239：`.contains()` 是 `LIKE '%v%'` 的**无转义**形态（SeaORM 不支持 ESCAPE），
             // 搜索框输入 `%` 会命中全表。全站口径统一走 like_escape（见 common::like_escape）。
-            select = select.filter(
-                ReportDatasetColumn::DatasetName
-                    .like(format!("%{}%", crate::common::like_escape(name))),
-            );
+            select = select.filter(ReportDatasetColumn::DatasetName.like(like_contains(name)));
         }
         if let Some(code) = query
             .dataset_code
@@ -357,10 +355,7 @@ impl ReportDatasetService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            select = select.filter(
-                ReportDatasetColumn::DatasetCode
-                    .like(format!("%{}%", crate::common::like_escape(code))),
-            );
+            select = select.filter(ReportDatasetColumn::DatasetCode.like(like_contains(code)));
         }
         if let Some(status) = query
             .status
@@ -762,10 +757,7 @@ impl ReportDatasetService {
             .filter(|s| !s.is_empty())
         {
             // b239：同 DatasetName 的口径（`.contains()` 无转义 ⇒ `%` 命中全表）
-            select = select.filter(
-                ReportDashboardColumn::DashboardName
-                    .like(format!("%{}%", crate::common::like_escape(name))),
-            );
+            select = select.filter(ReportDashboardColumn::DashboardName.like(like_contains(name)));
         }
         let total = select.clone().count(&self.db).await?;
         let rows = select

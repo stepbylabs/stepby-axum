@@ -9,7 +9,7 @@
 
 use sea_orm::*;
 
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_msg_template::{ActiveModel, Column, Entity as SysMsgTemplate, Model};
 use crate::repository::base::BaseRepository;
@@ -122,7 +122,7 @@ impl SysMsgTemplateRepository {
             query = query.filter(Column::TenantId.eq(tid));
         }
         if let Some(name) = template_name {
-            query = query.filter(Column::TemplateName.like(format!("%{}%", like_escape(name))));
+            query = query.filter(Column::TemplateName.like(like_contains(name)));
         }
         if let Some(code) = template_code {
             query = query.filter(Column::TemplateCode.eq(code));

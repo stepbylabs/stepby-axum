@@ -9,7 +9,7 @@
 use chrono::NaiveDateTime;
 use sea_orm::*;
 
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_frontend_error::{ActiveModel, Column, Entity as SysFrontendError, Model};
 use crate::repository::base::BaseRepository;
@@ -95,7 +95,7 @@ impl SysFrontendErrorRepository {
             query = query.filter(Column::Source.is_not_in(ex.iter().cloned()));
         }
         if let Some(n) = name {
-            query = query.filter(Column::Name.like(format!("%{}%", like_escape(n))));
+            query = query.filter(Column::Name.like(like_contains(n)));
         }
         // 设备类型分桶筛选（FCP-011）：mobile / tablet / desktop
         if let Some(d) = device_type {

@@ -798,12 +798,8 @@ fn board_vo_from(
         name: m.name.clone(),
         config,
         enabled: m.enabled.clone(),
-        create_time: m
-            .create_time
-            .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string()),
-        update_time: m
-            .update_time
-            .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string()),
+        create_time: crate::common::datetime::format_utc_naive_local_opt(m.create_time),
+        update_time: crate::common::datetime::format_utc_naive_local_opt(m.update_time),
     }
 }
 

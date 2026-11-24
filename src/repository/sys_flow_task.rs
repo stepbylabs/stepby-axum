@@ -203,7 +203,10 @@ impl SysFlowTaskRepository {
     ) -> Result<u64, DbErr> {
         let mut upd = SysFlowTask::update_many()
             .col_expr(Column::Status, Expr::value(new_status))
-            .col_expr(Column::ActedAt, Expr::current_timestamp());
+            .col_expr(
+                Column::ActedAt,
+                Expr::value(crate::common::datetime::now_naive()),
+            );
         if let Some(c) = comment {
             upd = upd.col_expr(Column::Comment, Expr::value(c));
         }
@@ -378,7 +381,10 @@ impl SysFlowTaskRepository {
     ) -> Result<u64, DbErr> {
         let mut upd = SysFlowTask::update_many()
             .col_expr(Column::Status, Expr::value("cancelled"))
-            .col_expr(Column::ActedAt, Expr::current_timestamp())
+            .col_expr(
+                Column::ActedAt,
+                Expr::value(crate::common::datetime::now_naive()),
+            )
             .filter(Column::BizType.eq(biz_type))
             .filter(Column::BizId.eq(biz_id))
             .filter(Column::RoundNo.eq(round_no))
@@ -424,7 +430,10 @@ impl SysFlowTaskRepository {
     ) -> Result<u64, DbErr> {
         let mut upd = SysFlowTask::update_many()
             .col_expr(Column::Status, Expr::value("cancelled"))
-            .col_expr(Column::ActedAt, Expr::current_timestamp())
+            .col_expr(
+                Column::ActedAt,
+                Expr::value(crate::common::datetime::now_naive()),
+            )
             .filter(Column::BizType.eq(biz_type))
             .filter(Column::BizId.eq(biz_id))
             .filter(Column::RoundNo.eq(round_no))
@@ -486,7 +495,10 @@ impl SysFlowTaskRepository {
     ) -> Result<u64, DbErr> {
         let res = SysFlowTask::update_many()
             .col_expr(Column::Status, Expr::value("cancelled"))
-            .col_expr(Column::ActedAt, Expr::current_timestamp())
+            .col_expr(
+                Column::ActedAt,
+                Expr::value(crate::common::datetime::now_naive()),
+            )
             .filter(Column::TaskId.eq(task_id))
             .filter(Column::Status.eq("pending"))
             .exec(conn)

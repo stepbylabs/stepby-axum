@@ -12,7 +12,7 @@ use sea_orm::sea_query::{Expr, SimpleExpr};
 use sea_orm::*;
 
 use crate::common::custom_scope::{self, CustomCondition, Op};
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_user::{ActiveModel, Column, Entity as SysUser, Model};
 use crate::entity::sys_user_role::{Column as UserRoleColumn, Entity as SysUserRole};
@@ -318,10 +318,10 @@ impl SysUserRepository {
             query = query.filter(Column::TenantId.eq(tid));
         }
         if let Some(name) = user_name {
-            query = query.filter(Column::UserName.like(format!("%{}%", like_escape(name))));
+            query = query.filter(Column::UserName.like(like_contains(name)));
         }
         if let Some(phone) = phonenumber {
-            query = query.filter(Column::Phonenumber.like(format!("%{}%", like_escape(phone))));
+            query = query.filter(Column::Phonenumber.like(like_contains(phone)));
         }
         if let Some(st) = status {
             query = query.filter(Column::Status.eq(st));
@@ -469,10 +469,10 @@ impl SysUserRepository {
             query = query.filter(Column::TenantId.eq(t));
         }
         if let Some(name) = user_name {
-            query = query.filter(Column::UserName.like(format!("%{}%", like_escape(name))));
+            query = query.filter(Column::UserName.like(like_contains(name)));
         }
         if let Some(phone) = phonenumber {
-            query = query.filter(Column::Phonenumber.like(format!("%{}%", like_escape(phone))));
+            query = query.filter(Column::Phonenumber.like(like_contains(phone)));
         }
         // 数据范围过滤（P0-6）
         if let Some(scope_uid) = scope_user_id {
@@ -528,10 +528,10 @@ impl SysUserRepository {
             query = query.filter(Column::TenantId.eq(t));
         }
         if let Some(name) = user_name {
-            query = query.filter(Column::UserName.like(format!("%{}%", like_escape(name))));
+            query = query.filter(Column::UserName.like(like_contains(name)));
         }
         if let Some(phone) = phonenumber {
-            query = query.filter(Column::Phonenumber.like(format!("%{}%", like_escape(phone))));
+            query = query.filter(Column::Phonenumber.like(like_contains(phone)));
         }
         // 数据范围过滤（P0-6）
         if let Some(scope_uid) = scope_user_id {

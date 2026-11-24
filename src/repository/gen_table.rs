@@ -11,8 +11,8 @@ use sea_orm::*;
 use serde::Serialize;
 use utoipa::ToSchema;
 
-use crate::common::like_escape;
 use crate::common::sort::SortOrder;
+use crate::common::{like_contains, like_escape};
 use crate::entity::gen_table::{
     ActiveModel as GenTableActiveModel, Column as GenTableColumn, Entity as GenTable,
     Model as GenTableModel,
@@ -89,12 +89,10 @@ impl GenTableRepository {
     ) -> Result<(Vec<GenTableModel>, u64), DbErr> {
         let mut query = GenTable::find();
         if let Some(name) = table_name {
-            query =
-                query.filter(GenTableColumn::TableName.like(format!("%{}%", like_escape(name))));
+            query = query.filter(GenTableColumn::TableName.like(like_contains(name)));
         }
         if let Some(comment) = table_comment {
-            query = query
-                .filter(GenTableColumn::TableComment.like(format!("%{}%", like_escape(comment))));
+            query = query.filter(GenTableColumn::TableComment.like(like_contains(comment)));
         }
         if let Some(begin) = begin_time {
             query = query.filter(GenTableColumn::CreateTime.gte(begin));
@@ -235,7 +233,9 @@ impl GenTableRepository {
             .collect();
 
         // 构建参数化查询（P0: 防止 SQL 注入，原手动转义 replace('\'',"''") + format! 拼接存在风险）
-        // LIKE 模式通过参数值传入，使用 like_escape 转义 % 和 \，并附加 ESCAPE '\\' 子句确保跨库一致。
+        // LIKE 模式通过参数值传入，使用 like_escape 转义 `%` `_` 与转义符自身，并附加 ESCAPE '!' 子句。
+        // 转义符取 `!` 而非反斜杠：MySQL 会把 `ESCAPE '\'` 里的 `\'` 当成转义引号 ⇒ 语句语法错误
+        // （`\'` 吃掉闭合引号，字面量未终止）；三种方言里只有 `ESCAPE '!'` 是同一个字节（b309）。
         // P0-9 修复：排除已导入表的 NOT IN 条件下沉到 SQL（参数化），
         // 使 DB 层分页与 COUNT 均在过滤后执行，修复"先 DB 分页再内存过滤导致
         // total 恒 ≤ pageSize 且跨页漏表/重复"的缺陷。
@@ -247,7 +247,7 @@ impl GenTableRepository {
                     // 意图为字面前缀 `_cf_`，改用 ESCAPE 转义（P1）
                     base_where = base_where.replace(
                         "name NOT LIKE '_cf_%'",
-                        "name NOT LIKE '\\_cf\\_%' ESCAPE '\\'",
+                        "name NOT LIKE '!_cf!_%' ESCAPE '!'",
                     );
                     let mut where_clause = base_where;
                     let mut vals: Vec<Value> = Vec::new();
@@ -259,11 +259,11 @@ impl GenTableRepository {
                         vals.extend(imported.iter().cloned().map(Value::from));
                     }
                     if let Some(name) = table_name {
-                        where_clause.push_str(" AND name LIKE ? ESCAPE '\\'");
+                        where_clause.push_str(" AND name LIKE ? ESCAPE '!'");
                         vals.push(format!("%{}%", like_escape(name)).into());
                     }
                     if let Some(comment) = table_comment {
-                        where_clause.push_str(" AND sql LIKE ? ESCAPE '\\'");
+                        where_clause.push_str(" AND sql LIKE ? ESCAPE '!'");
                         vals.push(format!("%{}%", like_escape(comment)).into());
                     }
                     let mut data_vals = vals.clone();
@@ -303,14 +303,13 @@ impl GenTableRepository {
                         idx += imported.len();
                     }
                     if let Some(name) = table_name {
-                        where_clause
-                            .push_str(&format!(" AND table_name LIKE ${} ESCAPE '\\'", idx));
+                        where_clause.push_str(&format!(" AND table_name LIKE ${} ESCAPE '!'", idx));
                         vals.push(format!("%{}%", like_escape(name)).into());
                         idx += 1;
                     }
                     if let Some(comment) = table_comment {
                         where_clause.push_str(&format!(
-                        " AND obj_description((quote_ident(table_schema)||'.'||quote_ident(table_name))::regclass, 'pg_class') LIKE ${} ESCAPE '\\'",
+                        " AND obj_description((quote_ident(table_schema)||'.'||quote_ident(table_name))::regclass, 'pg_class') LIKE ${} ESCAPE '!'",
                         idx
                     ));
                         vals.push(format!("%{}%", like_escape(comment)).into());
@@ -343,11 +342,11 @@ impl GenTableRepository {
                         vals.extend(imported.iter().cloned().map(Value::from));
                     }
                     if let Some(name) = table_name {
-                        where_clause.push_str(" AND table_name LIKE ? ESCAPE '\\'");
+                        where_clause.push_str(" AND table_name LIKE ? ESCAPE '!'");
                         vals.push(format!("%{}%", like_escape(name)).into());
                     }
                     if let Some(comment) = table_comment {
-                        where_clause.push_str(" AND table_comment LIKE ? ESCAPE '\\'");
+                        where_clause.push_str(" AND table_comment LIKE ? ESCAPE '!'");
                         vals.push(format!("%{}%", like_escape(comment)).into());
                     }
                     let mut data_vals = vals.clone();

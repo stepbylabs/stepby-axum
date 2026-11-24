@@ -10,7 +10,7 @@ use chrono::NaiveDateTime;
 use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_dict_type::{ActiveModel, Column, Entity as SysDictType, Model};
 use crate::repository::base::BaseRepository;
@@ -158,10 +158,10 @@ impl SysDictTypeRepository {
             query = query.filter(Column::TenantId.is_in([0i64, tid]));
         }
         if let Some(name) = dict_name {
-            query = query.filter(Column::DictName.like(format!("%{}%", like_escape(name))));
+            query = query.filter(Column::DictName.like(like_contains(name)));
         }
         if let Some(dt) = dict_type {
-            query = query.filter(Column::DictType.like(format!("%{}%", like_escape(dt))));
+            query = query.filter(Column::DictType.like(like_contains(dt)));
         }
         if let Some(st) = status {
             query = query.filter(Column::Status.eq(st));

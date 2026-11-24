@@ -299,7 +299,7 @@ async fn test_edit_menu_is_serialized_by_tree_guard() {
     let (status, body) = ctx
         .send_raw(ctx.request(
             Method::PUT,
-            &format!("/system/menu"),
+            "/system/menu",
             Some(serde_json::json!({ "menuId": menu_id, "menuName": "b310-被闸挡住" })),
         ))
         .await;

@@ -258,7 +258,8 @@ async fn test_dict_type_write_invalidates_optionselect_cache() {
         .find(|r| r["dictType"].as_str() == Some(marker))
         .expect("列表应含刚新增的类型");
     let dict_id = target["dictId"].as_i64().expect("dictId 应为数字");
-    ctx.delete_json(&format!("/system/dict/type/{}", dict_id)).await;
+    ctx.delete_json(&format!("/system/dict/type/{}", dict_id))
+        .await;
 
     let (_, after_del) = raw_get(&ctx, "/system/dict/type/optionselect").await;
     assert_ok_bytes(&after_del);

@@ -7,6 +7,7 @@
 //! - 批量删除
 //! - 更新进度
 
+use crate::common::like_contains;
 use chrono::NaiveDateTime;
 use sea_orm::sea_query::Expr;
 use sea_orm::*;
@@ -66,8 +67,7 @@ impl SysTaskRepository {
         }
         if let Some(op) = operator {
             // 安全：调用 like_escape 转义 %/_ 通配符，防止用户输入 % 匹配全表
-            query = query
-                .filter(Column::Operator.like(format!("%{}%", crate::common::like_escape(op))));
+            query = query.filter(Column::Operator.like(like_contains(op)));
         }
         if let Some(begin) = begin_time {
             query = query.filter(Column::CreateTime.gte(begin));

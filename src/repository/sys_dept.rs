@@ -10,7 +10,7 @@ use chrono::NaiveDateTime;
 use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::entity::sys_dept::{ActiveModel, Column, Entity as SysDept, Model};
 use crate::repository::base::BaseRepository;
 
@@ -118,7 +118,7 @@ impl SysDeptRepository {
     pub async fn find_by_name_like(&self, name: &str) -> Result<Vec<Model>, DbErr> {
         SysDept::find()
             .filter(Column::DelFlag.eq("0"))
-            .filter(Column::DeptName.like(format!("%{}%", like_escape(name))))
+            .filter(Column::DeptName.like(like_contains(name)))
             .all(self.base.db())
             .await
     }

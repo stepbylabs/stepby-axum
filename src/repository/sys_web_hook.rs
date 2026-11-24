@@ -12,7 +12,7 @@
 use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_web_hook::{ActiveModel, Column, Entity as SysWebHook, Model};
 use crate::repository::base::BaseRepository;
@@ -91,10 +91,10 @@ impl SysWebHookRepository {
             query = query.filter(Column::TenantId.eq(tid));
         }
         if let Some(name) = hook_name {
-            query = query.filter(Column::HookName.like(format!("%{}%", like_escape(name))));
+            query = query.filter(Column::HookName.like(like_contains(name)));
         }
         if let Some(ev) = event_types {
-            query = query.filter(Column::EventTypes.like(format!("%{}%", like_escape(ev))));
+            query = query.filter(Column::EventTypes.like(like_contains(ev)));
         }
         if let Some(st) = status {
             query = query.filter(Column::Status.eq(st));
@@ -127,10 +127,10 @@ impl SysWebHookRepository {
             query = query.filter(Column::TenantId.eq(tid));
         }
         if let Some(name) = hook_name {
-            query = query.filter(Column::HookName.like(format!("%{}%", like_escape(name))));
+            query = query.filter(Column::HookName.like(like_contains(name)));
         }
         if let Some(ev) = event_types {
-            query = query.filter(Column::EventTypes.like(format!("%{}%", like_escape(ev))));
+            query = query.filter(Column::EventTypes.like(like_contains(ev)));
         }
         if let Some(st) = status {
             query = query.filter(Column::Status.eq(st));

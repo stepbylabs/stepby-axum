@@ -14,7 +14,7 @@ use chrono::NaiveDateTime;
 use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_msg_send_log::{ActiveModel, Column, Entity as SysMsgSendLog, Model};
 use crate::repository::base::BaseRepository;
@@ -61,7 +61,7 @@ impl SysMsgSendLogRepository {
             query = query.filter(Column::TenantId.eq(tid));
         }
         if let Some(addr) = to_addr {
-            query = query.filter(Column::ToAddr.like(format!("%{}%", like_escape(addr))));
+            query = query.filter(Column::ToAddr.like(like_contains(addr)));
         }
         if let Some(tc) = template_code {
             query = query.filter(Column::TemplateCode.eq(tc));

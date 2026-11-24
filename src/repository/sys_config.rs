@@ -10,7 +10,7 @@
 use chrono::NaiveDateTime;
 use sea_orm::*;
 
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::common::page::EXPORT_MAX_ROWS;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_config::{ActiveModel, Column, Entity as SysConfig, Model};
@@ -314,10 +314,10 @@ impl SysConfigRepository {
     ) -> Select<SysConfig> {
         let mut query = SysConfig::find();
         if let Some(name) = config_name {
-            query = query.filter(Column::ConfigName.like(format!("%{}%", like_escape(name))));
+            query = query.filter(Column::ConfigName.like(like_contains(name)));
         }
         if let Some(key) = config_key {
-            query = query.filter(Column::ConfigKey.like(format!("%{}%", like_escape(key))));
+            query = query.filter(Column::ConfigKey.like(like_contains(key)));
         }
         if let Some(ct) = config_type {
             query = query.filter(Column::ConfigType.eq(ct));

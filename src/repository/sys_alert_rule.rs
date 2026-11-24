@@ -10,7 +10,7 @@ use chrono::NaiveDateTime;
 use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_alert_rule::{ActiveModel, Column, Entity as SysAlertRule, Model};
 use crate::repository::base::BaseRepository;
@@ -97,7 +97,7 @@ impl SysAlertRuleRepository {
     ) -> Select<SysAlertRule> {
         let mut query = SysAlertRule::find();
         if let Some(n) = name {
-            query = query.filter(Column::Name.like(format!("%{}%", like_escape(n))));
+            query = query.filter(Column::Name.like(like_contains(n)));
         }
         if let Some(m) = metric {
             query = query.filter(Column::Metric.eq(m));

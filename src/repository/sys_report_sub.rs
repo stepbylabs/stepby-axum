@@ -13,7 +13,7 @@
 use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_report_sub::{ActiveModel, Column, Entity as SysReportSub, Model};
 use crate::repository::base::BaseRepository;
@@ -84,7 +84,7 @@ impl SysReportSubRepository {
             query = query.filter(Column::ReportId.eq(rid));
         }
         if let Some(name) = sub_name {
-            query = query.filter(Column::SubName.like(format!("%{}%", like_escape(name))));
+            query = query.filter(Column::SubName.like(like_contains(name)));
         }
         if let Some(st) = status {
             query = query.filter(Column::Status.eq(st));

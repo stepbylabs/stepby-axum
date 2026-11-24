@@ -18,7 +18,7 @@ use utoipa::{IntoParams, ToSchema};
 
 use crate::common::constants::SUPER_ADMIN_USER_ID;
 use crate::common::error::ServiceError;
-use crate::common::{TreeSelectVo, like_escape};
+use crate::common::{TreeSelectVo, like_contains};
 use crate::entity::sys_dept::{
     ActiveModel as SysDeptActiveModel, Column as DeptColumn, Entity as SysDept,
     Model as SysDeptModel,
@@ -166,7 +166,7 @@ impl SysDeptService {
             select = select.filter(DeptColumn::TenantId.eq(t));
         }
         if let Some(ref name) = query.dept_name {
-            select = select.filter(DeptColumn::DeptName.like(format!("%{}%", like_escape(name))));
+            select = select.filter(DeptColumn::DeptName.like(like_contains(name)));
         }
         if let Some(ref status) = query.status {
             select = select.filter(DeptColumn::Status.eq(status));

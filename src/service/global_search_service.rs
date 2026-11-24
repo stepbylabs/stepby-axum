@@ -80,9 +80,14 @@ pub const MIN_QUERY_CHARS: usize = 2;
 ///
 /// ## 正确形态
 ///
-/// 转义 `\` `%` `_` 三个字符，交由 `fuzzy_like` 生成带 `ESCAPE '\'` 的 LIKE：
-/// 用户输入的字面量按字面量匹配（能搜到自己），不再具有通配能力（不能放大扫描）。
-/// 长度判据仍打在**剔除通配符后的字符数**上——`%_`、`___` 这类纯通配输入不打 DB。
+/// 转义统一走 [`crate::common::like_escape`]（与全站 60+ 处模糊搜索同一份实现，
+/// 转义符取自 [`crate::common::LIKE_ESCAPE_CHAR`]）：用户输入按字面量匹配（能搜到自己），
+/// 不再具有通配能力（不能放大扫描）。长度判据仍打在**剔除通配符后的字符数**上——
+/// `%_`、`___` 这类纯通配输入不打 DB。
+///
+/// b309：此前本模块自带一份反斜杠转义副本，与 `common::like_escape` 是**两套判据**
+/// （转义符不同、是否转 `_` 不同、长度上限不同）。同一契约两份实现，改一处必漏另一处。
+/// ## 正确形态
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SanitizedQuery {
     /// 完整 LIKE 模式：两侧 `%` + 已转义的词，配合 `fuzzy_like` 使用
@@ -102,25 +107,21 @@ pub fn sanitized_query(q: &str) -> Option<SanitizedQuery> {
     if substantive < MIN_QUERY_CHARS {
         return None;
     }
-    // 转义顺序：反斜杠必须先转（否则会把后面补的转义符再转一遍）。
-    let escaped = raw
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
     Some(SanitizedQuery {
-        pattern: format!("%{escaped}%"),
+        pattern: format!("%{}%", crate::common::like_escape(raw)),
         raw: raw.to_string(),
     })
 }
 
 /// 转义感知的模糊匹配表达式——全模块唯一构造点。
 ///
-/// `pattern` 必须来自 [`SanitizedQuery::pattern`]（已转义）。`ESCAPE '\'` 子句不可省：
+/// `pattern` 必须来自 [`SanitizedQuery::pattern`]（已转义）。`ESCAPE` 子句不可省：
 /// SQLite 的 LIKE **没有**默认转义符（MySQL 有），只转义不加 ESCAPE 时
-/// `\%` 在 SQLite 下会被当成"字面反斜杠 + 任意串"，比不转义更糟——同一份代码在
-/// 两种方言下行为相反。SeaQuery 的三方言渲染都会输出 `ESCAPE`（`expr/trait.rs` 文档用例）。
+/// `!%` 会被当成"字面 `!` + 任意串"，比不转义更糟——同一份代码在两种方言下行为相反
+/// （b240 立的案）。转义符由 [`crate::common::LIKE_ESCAPE_CHAR`] 单点决定，
+/// 三方言渲染一致由 `common::like_escape_tests` 的渲染锁钉住（b309）。
 fn fuzzy_like<C: ColumnTrait>(col: C, pattern: &str) -> sea_orm::sea_query::SimpleExpr {
-    col.like(LikeExpr::new(pattern).escape('\\'))
+    col.like(LikeExpr::new(pattern).escape(crate::common::LIKE_ESCAPE_CHAR))
 }
 
 /// 域内排序：前缀命中（大小写不敏感）优先，其余保持原序
@@ -578,7 +579,7 @@ mod tests {
         assert_eq!(
             sanitized_query("sys_user"),
             Some(SanitizedQuery {
-                pattern: "%sys\\_user%".to_string(),
+                pattern: "%sys!_user%".to_string(),
                 raw: "sys_user".to_string()
             }),
             "字面下划线必须转义保留（否则搜不到 sys_user 自己）"
@@ -586,16 +587,22 @@ mod tests {
         assert_eq!(
             sanitized_query("50%"),
             Some(SanitizedQuery {
-                pattern: "%50\\%%".to_string(),
+                pattern: "%50!%%".to_string(),
                 raw: "50%".to_string()
             }),
             "字面百分号必须转义保留（否则 50% 变成 50 命中 500）"
         );
-        // 反斜杠必须最先转义：输入 `a\b` 只有一个字面反斜杠，转义后是 `a\\b`。
+        // 转义符自身必须能按字面搜索：b309 起转义符是 `!`（三方言都不用引号转义），
+        // 反斜杠在 `ESCAPE '!'` 下是普通字符，按字面原样保留（搜 Windows 路径）。
+        assert_eq!(
+            sanitized_query("a!b").map(|q| q.pattern),
+            Some("%a!!b%".to_string()),
+            "转义符自身必须成对转义，否则 `!` 会吃掉下一个字符"
+        );
         assert_eq!(
             sanitized_query("a\\b").map(|q| q.pattern),
-            Some("%a\\\\b%".to_string()),
-            "反斜杠先转义，不能被后面的补转义二次污染"
+            Some("%a\\b%".to_string()),
+            "反斜杠不再是转义符，必须按字面保留"
         );
         // 首尾空白归一，内部空白保留。
         assert_eq!(

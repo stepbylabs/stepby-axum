@@ -9,7 +9,7 @@
 use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_post::{ActiveModel, Column, Entity as SysPost, Model};
 use crate::repository::base::BaseRepository;
@@ -146,10 +146,10 @@ impl SysPostRepository {
             query = query.filter(Column::TenantId.eq(t));
         }
         if let Some(code) = post_code {
-            query = query.filter(Column::PostCode.like(format!("%{}%", like_escape(code))));
+            query = query.filter(Column::PostCode.like(like_contains(code)));
         }
         if let Some(name) = post_name {
-            query = query.filter(Column::PostName.like(format!("%{}%", like_escape(name))));
+            query = query.filter(Column::PostName.like(like_contains(name)));
         }
         if let Some(st) = status {
             query = query.filter(Column::Status.eq(st));

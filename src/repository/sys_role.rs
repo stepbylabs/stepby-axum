@@ -11,7 +11,7 @@ use chrono::NaiveDateTime;
 use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_role::{ActiveModel, Column, Entity as SysRole, Model};
 use crate::entity::sys_user;
@@ -185,10 +185,10 @@ impl SysRoleRepository {
             query = query.filter(Column::TenantId.eq(t));
         }
         if let Some(name) = role_name {
-            query = query.filter(Column::RoleName.like(format!("%{}%", like_escape(name))));
+            query = query.filter(Column::RoleName.like(like_contains(name)));
         }
         if let Some(key) = role_key {
-            query = query.filter(Column::RoleKey.like(format!("%{}%", like_escape(key))));
+            query = query.filter(Column::RoleKey.like(like_contains(key)));
         }
         if let Some(st) = status {
             query = query.filter(Column::Status.eq(st));
@@ -240,10 +240,10 @@ impl SysRoleRepository {
             query = query.filter(Column::TenantId.eq(t));
         }
         if let Some(name) = role_name {
-            query = query.filter(Column::RoleName.like(format!("%{}%", like_escape(name))));
+            query = query.filter(Column::RoleName.like(like_contains(name)));
         }
         if let Some(key) = role_key {
-            query = query.filter(Column::RoleKey.like(format!("%{}%", like_escape(key))));
+            query = query.filter(Column::RoleKey.like(like_contains(key)));
         }
         if let Some(st) = status {
             query = query.filter(Column::Status.eq(st));

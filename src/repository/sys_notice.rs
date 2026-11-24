@@ -11,7 +11,7 @@ use chrono::NaiveDateTime;
 use sea_orm::sea_query::{Expr, SelectStatement};
 use sea_orm::*;
 
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_notice::{Column, Entity as SysNotice, Model};
 use crate::entity::sys_notice_read::{Column as ReadColumn, Entity as SysNoticeRead};
@@ -118,7 +118,7 @@ impl SysNoticeRepository {
             query = query.filter(Column::TenantId.eq(tid));
         }
         if let Some(title) = f.title {
-            query = query.filter(Column::NoticeTitle.like(format!("%{}%", like_escape(title))));
+            query = query.filter(Column::NoticeTitle.like(like_contains(title)));
         }
         if let Some(nt) = f.notice_type {
             query = query.filter(Column::NoticeType.eq(nt));

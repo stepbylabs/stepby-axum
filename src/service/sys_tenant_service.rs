@@ -17,6 +17,7 @@
 //!   见 `common::tenant` 的三态求值）→ 存量 JWT 立即失效；
 //! ② 定向扫描 `online:*` 踢掉该租户全部在线会话（黑名单 + 清 online/sso 绑定）。
 
+use crate::common::like_contains;
 use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDateTime;
@@ -935,9 +936,7 @@ impl SysTenantService {
             query = query.filter(TenantColumn::TenantId.eq(tid));
         }
         if let Some(name) = q.tenant_name.as_deref().filter(|s| !s.is_empty()) {
-            query = query.filter(
-                TenantColumn::TenantName.like(format!("%{}%", crate::common::like_escape(name))),
-            );
+            query = query.filter(TenantColumn::TenantName.like(like_contains(name)));
         }
         if let Some(code) = q.tenant_code.as_deref().filter(|s| !s.is_empty()) {
             query = query.filter(TenantColumn::TenantCode.eq(code));

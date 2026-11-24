@@ -299,7 +299,10 @@ pub async fn update_now(
     let lock_key = crate::common::constants::IP_LOCATION_UPDATE_LOCK_KEY;
     let lock_handle = state
         .store
-        .lock_acquire(lock_key, crate::common::constants::IP_LOCATION_UPDATE_LOCK_TTL_SECS)
+        .lock_acquire(
+            lock_key,
+            crate::common::constants::IP_LOCATION_UPDATE_LOCK_TTL_SECS,
+        )
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "IP 库更新锁写入失败（fail-closed 拒绝）");

@@ -8,7 +8,7 @@
 
 use sea_orm::*;
 
-use crate::common::like_escape;
+use crate::common::like_contains;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_msg_channel::{ActiveModel, Column, Entity as SysMsgChannel, Model};
 use crate::repository::base::BaseRepository;
@@ -107,7 +107,7 @@ impl SysMsgChannelRepository {
             query = query.filter(Column::TenantId.eq(tid));
         }
         if let Some(name) = channel_name {
-            query = query.filter(Column::ChannelName.like(format!("%{}%", like_escape(name))));
+            query = query.filter(Column::ChannelName.like(like_contains(name)));
         }
         if let Some(code) = channel_code {
             query = query.filter(Column::ChannelCode.eq(code));

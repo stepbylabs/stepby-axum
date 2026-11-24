@@ -494,7 +494,8 @@ mod tests {
         }
         // 反证（锁自身免疫性）：调用行被注释掉的形状不得骗过本锁——
         // b304c 变异实证裸 contains 会被注释行骗绿，掩码是本锁承重的必要条件
-        let commented_shape = "async fn dict_type_add() {\n    // state.response_cache.invalidate_all();\n}";
+        let commented_shape =
+            "async fn dict_type_add() {\n    // state.response_cache.invalidate_all();\n}";
         assert!(
             !masked_body_source(commented_shape).contains("response_cache.invalidate_all()"),
             "掩码必须把注释行抹掉（否则注释能骗过本锁，结构锁退化为装饰）"

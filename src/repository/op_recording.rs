@@ -16,6 +16,7 @@
 //! 谁都能整行覆盖就必然出现"回放刚写完结论、另一处编辑把 last_run_status 洗成 NULL"。
 //! 对外只有 `touch_meta`（改名/说明/状态）与 `mark_run`（结论）两条窄通道。
 
+use crate::common::like_contains;
 use std::collections::BTreeSet;
 
 use chrono::NaiveDateTime;
@@ -89,7 +90,7 @@ impl OpRecordingRepository {
             query = query.filter(Column::TenantId.eq(t));
         }
         if let Some(n) = name {
-            query = query.filter(Column::Name.like(format!("%{}%", crate::common::like_escape(n))));
+            query = query.filter(Column::Name.like(like_contains(n)));
         }
         if let Some(s) = status {
             query = query.filter(Column::Status.eq(s));

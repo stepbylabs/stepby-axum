@@ -432,7 +432,9 @@ mod tests {
             .find("async fn verify_and_inject")
             .expect("找不到 verify_and_inject ⇒ 判据输入已坏");
         let body = &src[at_fn..];
-        let at_step0 = body.find("parts.uri.query().is_some()").expect("query 闸消失 ⇒ 修复被回退");
+        let at_step0 = body
+            .find("parts.uri.query().is_some()")
+            .expect("query 闸消失 ⇒ 修复被回退");
         let at_step1 = body.find("---- 1. 提取请求头").expect("找不到第 1 步锚点");
         let at_step5 = body.find("---- 5. 验签").expect("找不到验签步锚点");
         let at_step6 = body.find("---- 6. nonce").expect("找不到 nonce 步锚点");

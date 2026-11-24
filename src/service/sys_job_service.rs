@@ -249,7 +249,12 @@ pub fn calc_next_valid_time(cron_str: &str) -> Option<String> {
         Ok(cron) => cron
             .find_next_occurrence(&chrono::Utc::now(), false)
             .ok()
-            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string()),
+            // `find_next_occurrence` 给的是 UTC 瞬间，展示必须是本地墙钟（b309）
+            .map(|dt| {
+                dt.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            }),
         Err(_) => None,
     }
 }

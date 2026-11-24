@@ -2167,9 +2167,7 @@ impl SsoService {
                 client_id: m.client_id,
                 client_name: m.client_name_snapshot,
                 scopes: serde_json::from_str(&m.scopes).unwrap_or_default(),
-                consented_at: m
-                    .consented_at
-                    .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string()),
+                consented_at: crate::common::datetime::format_utc_naive_local_opt(m.consented_at),
             })
             .collect())
     }
@@ -3465,9 +3463,7 @@ fn client_to_vo(m: ClientModel) -> SsoClientVo {
         consent_required: m.consent_required,
         enabled: m.enabled,
         remark: m.remark,
-        create_time: m
-            .create_time
-            .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string()),
+        create_time: crate::common::datetime::format_utc_naive_local_opt(m.create_time),
     }
 }
 

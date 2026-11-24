@@ -340,6 +340,16 @@ pub fn format_utc_naive_local(dt: NaiveDateTime) -> String {
         .to_string()
 }
 
+/// `Option` 版本：[`format_utc_naive_local`] 的 `None` 透传。
+///
+/// VO 里可空时间字段（`consented_at` / `create_time` / `expires_at` …）的唯一出口。
+/// 存在的意义是让"空值分支"不必各写一遍 `.map(|t| t.format(..))`——那种写法正是
+/// b288 漏网的形状：`to_string()` 被锁住了，`format("%Y-%m-%d %H:%M:%S")` 却没有，
+/// 于是同一批 VO 里一半转本地、一半吐 UTC 裸串。
+pub fn format_utc_naive_local_opt(dt: Option<NaiveDateTime>) -> Option<String> {
+    dt.map(format_utc_naive_local)
+}
+
 /// 序列化 NaiveDateTime 为 RFC3339 `2026-01-01T00:00:00Z`（UTC 语义，补 Z 使所有 JSON 消费者按 UTC 解析）
 pub fn serialize<S>(dt: &NaiveDateTime, serializer: S) -> Result<S::Ok, S::Error>
 where
@@ -650,6 +660,12 @@ mod tests {
     /// `deploy/docker-compose.db.yml` 给 PG 容器设 `TZ: Asia/Shanghai`，本机实测同一条语句
     /// 差 8 小时（`CURRENT_TIMESTAMP` = 18:05+08，而 UTC 侧 10:05）。
     ///
+    /// **b309 补第二个入口**：`Expr::current_timestamp()`（sea-query 表达式）渲染出来的
+    /// 就是同一句 `CURRENT_TIMESTAMP`，危害完全相同，但旧判据要求"同一行有 DML 关键字"
+    /// 才认，于是 `sys_flow_task` 四张审批写（`acted_at`）长期漏网——审批时间在 +08 的
+    /// MySQL/PG 上会比真实时间早 8 小时（或被写成未来），与 SLA 截止时间比较直接失真。
+    /// 同一危害的两个入口必须同一把锁，否则"修了一处"只是把门换成窗。
+    ///
     /// 与 `seed_paths_never_use_local_clock` 的分工（两把都要，缺一不可）：那把吃的是
     /// `match` 分支自产方言时间的形态（`=> "NOW()"`），**看不见拼在 SQL 字面量里的**这一族。
     /// b83 实测该族有 7 处在册外长期存在：`ai/config_service.rs:174`、`ai/service.rs:372`、
@@ -670,6 +686,14 @@ mod tests {
             // DDL 默认值走另一条锁（见模块注释），这里必须放过，否则判据会因为
             // 迁移里的建表语句假红——而"假红的锁"很快就被放宽成没有锁。
             is_dml && has_db_clock && !line.contains("DEFAULT CURRENT_TIMESTAMP")
+        }
+
+        /// sea-query 的数据库时钟表达式：不写在 SQL 文本里，但渲染结果与上面同一句
+        fn expr_db_clock(line: &str) -> bool {
+            line.contains("Expr::current_timestamp(")
+                || line.contains("Expr::current_date(")
+                || line.contains("Expr::current_time(")
+                || line.contains("Expr::cust(\"CURRENT_TIMESTAMP\")")
         }
 
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -705,7 +729,7 @@ mod tests {
                 for (i, line) in lines
                     .iter()
                     .enumerate()
-                    .filter(|(_, l)| sql_time_literal(l))
+                    .filter(|(_, l)| sql_time_literal(l) || expr_db_clock(l))
                 {
                     hits.push(format!("{}:{} {}", rel, i + 1, line.trim()));
                 }
@@ -742,6 +766,21 @@ mod tests {
         assert!(
             !sql_time_literal("// 历史上这里曾写 CURRENT_TIMESTAMP，现已收敛"),
             "注释被 strip_comments 剥除后仍含被禁形态 ⇒ 剥注环节失效"
+        );
+        // b309 第二个入口：sea-query 表达式形态（不带 DML 关键字）也必须被抓
+        assert!(
+            expr_db_clock(".col_expr(Column::ActedAt, Expr::current_timestamp());"),
+            "Expr::current_timestamp() 未被抓到 ⇒ 第二个入口是窗不是门"
+        );
+        assert!(
+            expr_db_clock("    .col_expr(Column::CreateTime, Expr::current_date()),"),
+            "同族的 current_date/current_time 必须一并覆盖"
+        );
+        assert!(
+            !expr_db_clock(
+                ".col_expr(Column::ActedAt, Expr::value(crate::common::datetime::now_naive()));"
+            ),
+            "显式绑定 UTC 的正确修法被误判 ⇒ 判据会把修法本身报成违规"
         );
 
         assert!(
@@ -1505,6 +1544,13 @@ mod tests {
             r#"(create_time|update_time|last_login_time):\s*[a-z_]+\.[a-z_]+\.map\(\|t\| t\.to_string\(\)\)"#,
         )
         .unwrap();
+        // b309：同族的第二种形态——`.map(|t| t.format("%Y-%m-%d %H:%M:%S"))`。
+        // 它和 `.to_string()` 输出**同一个 UTC 裸串**（前者默认格式恰好就是它），
+        // 但 b288 的判据只认后者，于是 sso/pat/report_board/job 五处漏网。
+        // 判据抓"同一个变量名出现在 |x| 与 x.format 两处"，逐条比对避免无反向引用的误报。
+        let map_fmt_re =
+            regex::Regex::new(r#"\.map\(\|([a-z_]+)\|\s*([a-z_]+)\.format\("%Y-%m-%d %H:%M:%S"\)"#)
+                .unwrap();
         let fixed_re = regex::Regex::new(r#"format_utc_naive_local"#).unwrap();
         let mut offenders = Vec::new();
         let mut fixed_count = 0usize;
@@ -1514,6 +1560,17 @@ mod tests {
             };
             for m in raw_re.find_iter(&src) {
                 offenders.push(format!("{}: {}", f.display(), m.as_str()));
+            }
+            // 只扫生产段：测试夹具里的坏形状是判据的自证素材，不是待修缺陷
+            let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
+            for cap in map_fmt_re.captures_iter(prod) {
+                if cap[1] == cap[2] {
+                    offenders.push(format!(
+                        "{}: {}",
+                        f.display(),
+                        cap.get(0).map(|m| m.as_str()).unwrap_or("")
+                    ));
+                }
             }
             fixed_count += fixed_re.find_iter(&src).count();
         }
