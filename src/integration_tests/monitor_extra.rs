@@ -418,16 +418,21 @@ async fn it_mon_cache_chain() {
     );
 
     // 2. 名称列表：登录后应含 online: 前缀分组
+    //    b310：改为扫描型响应 { scanned, limit, truncated, rows }
     let v = ctx.get_json("/monitor/cache/getNames").await;
-    let names = v["data"].as_array().expect("data 应为数组，实际: {v}");
+    let names = v["data"]["rows"]
+        .as_array()
+        .expect("data.rows 应为数组，实际: {v}");
     assert!(
         names.iter().any(|n| n["cacheName"] == "online:"),
         "应包含 online: 前缀分组，实际: {v}"
     );
 
-    // 3. 键列表：online:* 至少含当前 admin 会话
+    // 3. 键列表：online:* 至少含当前 admin 会话（b310：同形状）
     let v = ctx.get_json("/monitor/cache/getKeys/online:").await;
-    let keys = v["data"].as_array().expect("data 应为数组，实际: {v}");
+    let keys = v["data"]["rows"]
+        .as_array()
+        .expect("data.rows 应为数组，实际: {v}");
     assert!(!keys.is_empty(), "online: 应至少 1 个键，实际: {v}");
     let first_key = keys[0].as_str().expect("键应为字符串").to_string();
 
@@ -450,9 +455,16 @@ async fn it_mon_cache_chain() {
         "cacheValue 应为非空 JSON，实际: {v}"
     );
 
-    // 5. 前缀内存统计：数组结构
+    // 5. 前缀内存统计：扫描型结构（b310：rows + truncated + limit）
     let v = ctx.get_json("/monitor/cache/prefixStats").await;
-    assert!(v["data"].is_array(), "prefixStats 应为数组，实际: {v}");
+    assert!(
+        v["data"]["rows"].is_array(),
+        "prefixStats 的 data.rows 应为数组，实际: {v}"
+    );
+    assert!(
+        v["data"]["truncated"].is_boolean(),
+        "必须回传 truncated（否则前端无法说明统计是否完整），实际: {v}"
+    );
 
     // 6. 清理：按前缀清空 online: 分组后键列表为空
     let v = ctx
@@ -460,7 +472,9 @@ async fn it_mon_cache_chain() {
         .await;
     ctx.assert_ok(&v);
     let v = ctx.get_json("/monitor/cache/getKeys/online:").await;
-    let keys = v["data"].as_array().expect("data 应为数组，实际: {v}");
+    let keys = v["data"]["rows"]
+        .as_array()
+        .expect("data.rows 应为数组，实际: {v}");
     assert!(keys.is_empty(), "清空后 online: 应无键，实际: {v}");
 }
 

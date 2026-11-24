@@ -39,16 +39,36 @@ async fn test_cache_monitoring_chain() {
     );
 
     // 2. 名称列表：登录后应存在 online: 前缀分组
+    // b310：三端点改为扫描型响应 { scanned, limit, truncated, rows }——
+    // `truncated` 必须显式返回，前端才能说明"这不是全部键"
     let v = ctx.get_json("/monitor/cache/getNames").await;
-    let names = v["data"].as_array().expect("data 应为数组，实际: {v}");
+    let names = v["data"]["rows"]
+        .as_array()
+        .expect("data.rows 应为数组，实际: {v}");
     assert!(
         names.iter().any(|n| n["cacheName"] == "online:"),
         "应包含 online: 前缀分组，实际: {v}"
     );
+    assert_eq!(
+        v["data"]["limit"].as_u64(),
+        Some(5000),
+        "扫描上限必须回传（与后端 CACHE_SCAN_LIMIT 同源），实际: {v}"
+    );
+    assert_eq!(
+        v["data"]["truncated"].as_bool(),
+        Some(false),
+        "测试库键数远小于上限，不得声称截断，实际: {v}"
+    );
+    assert!(
+        v["data"]["scanned"].is_number(),
+        "scanned 必须回传，实际: {v}"
+    );
 
     // 3. 键列表：online:* 至少包含当前 admin 会话
     let v = ctx.get_json("/monitor/cache/getKeys/online:").await;
-    let keys = v["data"].as_array().expect("data 应为数组，实际: {v}");
+    let keys = v["data"]["rows"]
+        .as_array()
+        .expect("data.rows 应为数组，实际: {v}");
     assert!(!keys.is_empty(), "online: 前缀应至少 1 个键，实际: {v}");
     let first_key = keys[0].as_str().expect("键应为字符串").to_string();
 
@@ -83,7 +103,9 @@ async fn test_cache_monitoring_chain() {
         .await;
     ctx.assert_ok(&v);
     let v = ctx.get_json("/monitor/cache/getKeys/online:").await;
-    let keys = v["data"].as_array().expect("data 应为数组，实际: {v}");
+    let keys = v["data"]["rows"]
+        .as_array()
+        .expect("data.rows 应为数组，实际: {v}");
     assert!(keys.is_empty(), "清空后 online: 应无键，实际: {v}");
 }
 

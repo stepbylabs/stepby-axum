@@ -153,6 +153,70 @@ pub struct CachePrefixStat {
     pub memory_bytes: i64,
 }
 
+// ==================== 扫描上限与截断契约 ====================
+
+/// 缓存只读展示的扫描上限（三个端点共用一份事实）
+///
+/// 为什么不全量扫：`SharedStore::scan(None)` 是**安全吊销**语义（扫到游标归零），而
+/// `online:*` / `user_sessions:*` 这类键在生产可以到百万级——一次页面打开就把 Redis
+/// 打满、把 local 档的 SQL 全表读进内存。展示型接口必须带上限。
+///
+/// 但**截断必须显式告知**：只返回 5000 条且不说"还有更多"，运维会把"扫到上限就停"
+/// 当成"只有这么多键"，据此判断内存占用与清理范围都会得出错误结论（b310 立项）。
+pub const CACHE_SCAN_LIMIT: usize = 5000;
+
+/// 扫描型列表响应（带截断标记）
+///
+/// `truncated = true` 表示实际键数**多于** `scanned`：所有由这批键推导出的指标
+/// （前缀计数、内存合计、热 key 排名）都只是**下界**，前端必须显式说明。
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheScanVo<T> {
+    /// 本次实际扫描到的键数（≤ limit）
+    pub scanned: u64,
+    /// 扫描上限（与 `CACHE_SCAN_LIMIT` 同源）
+    pub limit: u64,
+    /// 是否因上限截断（true 时统计不完整）
+    pub truncated: bool,
+    /// 结果行
+    pub rows: Vec<T>,
+}
+
+impl<T> CacheScanVo<T> {
+    fn new(scanned: usize, truncated: bool, rows: Vec<T>) -> Self {
+        Self {
+            scanned: scanned as u64,
+            limit: CACHE_SCAN_LIMIT as u64,
+            truncated,
+            rows,
+        }
+    }
+}
+
+/// 扫描缓存键并探测溢出
+///
+/// 扫 `LIMIT + 1` 条判定"是否还有更多"：`scan(Some(n))` 的语义是"达到 n 即停"，
+/// 恰好扫到 n 条时无法区分"正好 n 个键"与"多于 n 个键"；多扫一条是最便宜的判据
+/// （代价是 1 个额外键名，不是 1 次全量遍历）。
+async fn scan_keys_with_overflow(
+    state: &AppState,
+    pattern: &str,
+) -> Result<(Vec<String>, bool), AppError> {
+    let mut keys: Vec<String> = state
+        .store
+        .scan(pattern, Some(CACHE_SCAN_LIMIT + 1))
+        .await
+        .map_err(map_scan_error)?;
+    let truncated = detect_overflow(keys.len());
+    keys.truncate(CACHE_SCAN_LIMIT);
+    Ok((keys, truncated))
+}
+
+/// 溢出判定（纯函数：边界值必须可单测，别让"恰好 5000 / 5001"靠肉眼）
+fn detect_overflow(found: usize) -> bool {
+    found > CACHE_SCAN_LIMIT
+}
+
 // ==================== Handler 实现 ====================
 
 /// GET /monitor/cache
@@ -214,20 +278,17 @@ pub async fn get_cache(
     get,
     path = "/monitor/cache/getNames",
     responses(
-        (status = 200, description = "查询成功", body = AjaxResult<Vec<SysCache>>),
+        (status = 200, description = "查询成功", body = AjaxResult<CacheScanVo<SysCache>>),
         (status = 500, description = "服务器错误"),
     ),
     tag = "monitor-cache"
 )]
 pub async fn get_names(
     State(state): State<Arc<AppState>>,
-) -> Result<AjaxResult<Vec<SysCache>>, AppError> {
-    // 获取全部键（截断版，上限保持 5000），按前缀（冒号前的部分）分组
-    let keys: Vec<String> = state
-        .store
-        .scan("*", Some(5000))
-        .await
-        .map_err(map_scan_error)?;
+) -> Result<AjaxResult<CacheScanVo<SysCache>>, AppError> {
+    // 扫描键（上限 + 溢出探测），按前缀（冒号前的部分）分组
+    let (keys, truncated) = scan_keys_with_overflow(&state, "*").await?;
+    let scanned = keys.len();
 
     // 按前缀分组统计——分组口径与 prefixStats 共用 key_prefix（b235：对完整键做
     // 白名单最长匹配，sso:at:abc 归到 "sso:at:" 而非首冒号的 "sso:"）。
@@ -251,7 +312,9 @@ pub async fn get_names(
         })
         .collect();
 
-    Ok(AjaxResult::success(list))
+    Ok(AjaxResult::success(CacheScanVo::new(
+        scanned, truncated, list,
+    )))
 }
 
 /// GET /monitor/cache/hotKeys
@@ -264,19 +327,16 @@ pub async fn get_names(
     get,
     path = "/monitor/cache/hotKeys",
     responses(
-        (status = 200, description = "查询成功", body = AjaxResult<Vec<HotKey>>),
+        (status = 200, description = "查询成功", body = AjaxResult<CacheScanVo<HotKey>>),
         (status = 500, description = "服务器错误"),
     ),
     tag = "monitor-cache"
 )]
 pub async fn get_hot_keys(
     State(state): State<Arc<AppState>>,
-) -> Result<AjaxResult<Vec<HotKey>>, AppError> {
-    let keys: Vec<String> = state
-        .store
-        .scan("*", Some(5000))
-        .await
-        .map_err(map_scan_error)?;
+) -> Result<AjaxResult<CacheScanVo<HotKey>>, AppError> {
+    let (keys, truncated) = scan_keys_with_overflow(&state, "*").await?;
+    let scanned = keys.len();
     let stats = collect_value_sizes(&state, &keys).await?;
 
     // 过滤掉不存在/空值（None）的键，按占用字节降序排序，取 top 20
@@ -297,7 +357,9 @@ pub async fn get_hot_keys(
         })
         .collect();
 
-    Ok(AjaxResult::success(list))
+    Ok(AjaxResult::success(CacheScanVo::new(
+        scanned, truncated, list,
+    )))
 }
 
 /// GET /monitor/cache/prefixStats
@@ -306,19 +368,16 @@ pub async fn get_hot_keys(
     get,
     path = "/monitor/cache/prefixStats",
     responses(
-        (status = 200, description = "查询成功", body = AjaxResult<Vec<CachePrefixStat>>),
+        (status = 200, description = "查询成功", body = AjaxResult<CacheScanVo<CachePrefixStat>>),
         (status = 500, description = "服务器错误"),
     ),
     tag = "monitor-cache"
 )]
 pub async fn get_prefix_stats(
     State(state): State<Arc<AppState>>,
-) -> Result<AjaxResult<Vec<CachePrefixStat>>, AppError> {
-    let keys: Vec<String> = state
-        .store
-        .scan("*", Some(5000))
-        .await
-        .map_err(map_scan_error)?;
+) -> Result<AjaxResult<CacheScanVo<CachePrefixStat>>, AppError> {
+    let (keys, truncated) = scan_keys_with_overflow(&state, "*").await?;
+    let scanned = keys.len();
     let stats = collect_value_sizes(&state, &keys).await?;
 
     // 按前缀分组累加内存/计数
@@ -343,7 +402,9 @@ pub async fn get_prefix_stats(
     // 按内存占用降序，供前端展示各前缀内存占比
     list.sort_by_key(|a| std::cmp::Reverse(a.memory_bytes));
 
-    Ok(AjaxResult::success(list))
+    Ok(AjaxResult::success(CacheScanVo::new(
+        scanned, truncated, list,
+    )))
 }
 
 /// GET /monitor/cache/getKeys/{cacheName}
@@ -355,7 +416,7 @@ pub async fn get_prefix_stats(
         ("cacheName" = String, Path, description = "缓存名称（前缀）")
     ),
     responses(
-        (status = 200, description = "查询成功", body = AjaxResult<Vec<String>>),
+        (status = 200, description = "查询成功", body = AjaxResult<CacheScanVo<String>>),
         (status = 500, description = "服务器错误"),
     ),
     tag = "monitor-cache"
@@ -363,7 +424,7 @@ pub async fn get_prefix_stats(
 pub async fn get_keys(
     State(state): State<Arc<AppState>>,
     Path(cache_name): Path<String>,
-) -> Result<AjaxResult<Vec<String>>, AppError> {
+) -> Result<AjaxResult<CacheScanVo<String>>, AppError> {
     // 解码只做一次，且由框架做：`Path<String>` 已把 `%3A` 还原成 `:`（与 get_value /
     // clear_cache_name 同一口径）。这里再解一次会让"双重编码的手误"（`%253A`）被洗成
     // 合法前缀 ⇒ 管理员以为在查 `sys_config%3A`，实际清的是 `sys_config:`，静默打偏。
@@ -371,13 +432,14 @@ pub async fn get_keys(
     validate_cache_prefix(&cache_name)?;
     let pattern = format!("{}*", cache_name);
 
-    let keys: Vec<String> = state
-        .store
-        .scan(&pattern, Some(5000))
-        .await
-        .map_err(map_scan_error)?;
+    // 单前缀列表同样是"只读展示"：超过上限必须显式告知（否则运维以为该前缀只有
+    // 5000 个键，清理时按这个数评估影响面就是错的）
+    let (keys, truncated) = scan_keys_with_overflow(&state, &pattern).await?;
+    let scanned = keys.len();
 
-    Ok(AjaxResult::success(keys))
+    Ok(AjaxResult::success(CacheScanVo::new(
+        scanned, truncated, keys,
+    )))
 }
 
 /// GET /monitor/cache/getValue/{cacheName}/{cacheKey}
@@ -816,6 +878,46 @@ mod tests {
         assert_eq!(v["user_id"], 2);
         assert_eq!(v["jti"], "sso-at-app_x");
         assert_eq!(v["source"], "sso");
+    }
+
+    /// 溢出判定边界：恰好上限不算截断，多一条才算
+    #[test]
+    fn detect_overflow_boundaries() {
+        assert!(!detect_overflow(0));
+        assert!(!detect_overflow(CACHE_SCAN_LIMIT - 1));
+        assert!(
+            !detect_overflow(CACHE_SCAN_LIMIT),
+            "恰好扫描到上限时无法证明还有更多，不得声称截断（会误导运维去清理）"
+        );
+        assert!(
+            detect_overflow(CACHE_SCAN_LIMIT + 1),
+            "多扫到一条必须判截断"
+        );
+    }
+
+    /// 形状锁：三个只读展示端点必须共用同一份扫描助手（上限 + 溢出探测）
+    ///
+    /// 立此锁的理由：截断提示只有"数据"与"标记"同时返回才有意义。任何一个端点
+    /// 自己 `scan("*", Some(5000))` 都等于回到"静默截断"（b310 立项原形）。
+    #[test]
+    fn cache_scan_limit_is_single_sourced_across_endpoints() {
+        let src = include_str!("monitor_cache_handler.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+
+        assert_eq!(
+            prod.matches("scan_keys_with_overflow(&state,").count(),
+            4,
+            "四个只读展示端点（getNames / hotKeys / prefixStats / getKeys）必须都走扫描助手"
+        );
+        assert_eq!(
+            prod.matches("CACHE_SCAN_LIMIT + 1").count(),
+            1,
+            "溢出探测必须只有一处实现（多一处=两套上限，少一处=探测没了）"
+        );
+        assert!(
+            !prod.contains("Some(5000)"),
+            "不得再硬编码扫描上限字面量（上限只能来自 CACHE_SCAN_LIMIT）"
+        );
     }
 
     #[test]
