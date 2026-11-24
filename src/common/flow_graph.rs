@@ -92,10 +92,42 @@ impl EdgeCondition {
         })?;
         match (&self.value, field_val) {
             (serde_json::Value::Number(want), got) => {
+                // b294：整数走 i128 精确路径。serde_json 对 i64/u64 字面量是精确存储的，
+                // 但 `as_f64()` 在 |v| > 2^53 时会把相邻整数折叠成同一个 f64（雪花 ID /
+                // 外部订单 ID 常见量级），于是 `=` 误判相等、有序比较反向 ⇒ 审批错路由，
+                // 且快照已冻结、重放同路径，用户无法自行纠正。
+                // 只有任一侧是非整数 f64 时才回退 f64 比较；两侧都是整数时用 i128
+                // （u64 无损转 i128）比较，覆盖 =/!=/>/>=/</<= 全部比较符。
+                let want_int = want
+                    .as_i64()
+                    .map(|v| v as i128)
+                    .or_else(|| want.as_u64().map(|v| v as i128));
+                let got_int = got
+                    .as_i64()
+                    .map(|v| v as i128)
+                    .or_else(|| got.as_u64().map(|v| v as i128));
+                if let (Some(want), Some(got)) = (want_int, got_int) {
+                    return Ok(match self.op.as_str() {
+                        "=" => got == want,
+                        "!=" => got != want,
+                        ">" => got > want,
+                        ">=" => got >= want,
+                        "<" => got < want,
+                        "<=" => got <= want,
+                        other => return Err(format!("比较符不在白名单: {other}")),
+                    });
+                }
                 let got = got
                     .as_f64()
                     .ok_or_else(|| format!("字段 {} 的值不是数字: {got}", self.field))?;
                 let want = want.as_f64().unwrap_or(f64::NAN);
+                // f64 回退只对小数有意义；NaN/Infinite 一律 fail-closed（条件边不选）
+                if !got.is_finite() || !want.is_finite() {
+                    return Err(format!(
+                        "字段 {} 的数值非有限，条件求值 fail-closed",
+                        self.field
+                    ));
+                }
                 Ok(match self.op.as_str() {
                     "=" => got == want,
                     "!=" => got != want,
@@ -731,6 +763,27 @@ mod tests {
         assert!(cond(">=", 5).evaluate(&snap).unwrap());
         assert!(!cond("<", 5).evaluate(&snap).unwrap());
         assert!(cond("<=", 5).evaluate(&snap).unwrap());
+    }
+
+    /// b294：2^53 以上整数必须精确比较——雪花 ID / 外部订单 ID 常见量级，
+    /// 经 `as_f64()` 会把相邻两个整数折叠成同一个值 ⇒ 条件边误选、审批错路由。
+    #[test]
+    fn test_evaluate_condition_large_integer_exact() {
+        const A: i64 = 9_007_199_254_740_992; // 2^53
+        const B: i64 = 9_007_199_254_740_993; // 2^53+1，f64 下与 A 相等
+        let snap = serde_json::json!({ "externalOrderId": B });
+        let cond = |op: &str, v: i64| EdgeCondition {
+            field: "externalOrderId".into(),
+            op: op.into(),
+            value: serde_json::json!(v),
+        };
+        assert!(!cond("=", A).evaluate(&snap).unwrap(), "相邻整数不得判等");
+        assert!(cond("!=", A).evaluate(&snap).unwrap(), "相邻整数必须判不等");
+        assert!(cond(">", A).evaluate(&snap).unwrap(), "B>A 必须成立");
+        assert!(!cond("<", A).evaluate(&snap).unwrap(), "B<A 必须不成立");
+        // 等值仍需成立
+        let snap_eq = serde_json::json!({ "externalOrderId": A });
+        assert!(cond("=", A).evaluate(&snap_eq).unwrap());
     }
 
     /// 求值器：字符串仅等值；有序比较符 fail-closed；字段缺失 fail-closed

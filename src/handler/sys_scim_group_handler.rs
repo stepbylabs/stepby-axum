@@ -219,7 +219,7 @@ mod tests {
         for (in_status, expect) in cases {
             let app = scim_to_app(ScimError::new(in_status, "detail"));
             assert_eq!(
-                app.code, expect as i32,
+                app.code, expect,
                 "ScimError {in_status} 必须映射为 AppError {expect}，不得吞成 500"
             );
         }
