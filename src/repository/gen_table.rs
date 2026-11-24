@@ -206,21 +206,30 @@ impl GenTableRepository {
         let backend = db.get_database_backend();
 
         // 动态排序子句：列枚举 → SELECT 输出列别名（table_name / table_comment），
-        // 方向枚举 → ASC/DESC；None 回退各分支原默认（SQLite 按原生列 name，PG/MySQL 按 table_name）
+        // 方向枚举 → ASC/DESC；None 回退各分支原默认（SQLite 按原生列 name，PG/MySQL 按 table_name）。
+        // b312：白名单放开 table_comment —— SQLite 下它是 `'' AS table_comment` 恒空串、
+        // PG/MySQL 下多表可同备注（或都空），按它排序 + LIMIT/OFFSET 分页时同值行相邻页
+        // 重复/漏显（b286/b311 同类）。三分支一律追加主键兜底保证全序唯一：
+        // SQLite 原生列 name（SELECT 别名 table_name），PG/MySQL 输出列 table_name。
+        let pk = match backend {
+            DatabaseBackend::Sqlite => "name",
+            _ => "table_name",
+        };
         let order_by: String = match sort {
             Some(s) => {
                 let col = match s.column {
                     DbTableSortColumn::TableName => "table_name",
                     DbTableSortColumn::TableComment => "table_comment",
                 };
-                match s.dir {
-                    sea_orm::Order::Asc => format!("{col} ASC"),
-                    _ => format!("{col} DESC"),
-                }
+                let dir = match s.dir {
+                    sea_orm::Order::Asc => "ASC",
+                    _ => "DESC",
+                };
+                format!("{col} {dir}, {pk} {dir}")
             }
             None => match backend {
-                DatabaseBackend::Sqlite => "name".to_string(),
-                _ => "table_name".to_string(),
+                DatabaseBackend::Sqlite => format!("name, {pk}"),
+                _ => format!("table_name, {pk}"),
             },
         };
 

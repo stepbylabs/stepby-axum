@@ -353,6 +353,65 @@ mod tests {
         let raw_bad = "Some((expr, true)) => format!(\"ORDER BY {expr} ASC \"),";
         assert!(raw_order_has_tiebreaker(raw_good), "裸 SQL 带主键不得误报");
         assert!(!raw_order_has_tiebreaker(raw_bad), "裸 SQL 缺主键必须判红");
+
+        // b312：第三种逃逸形状——排序子句先在**变量构造**处拼好（`format!("{col} ASC")`），
+        // 再以 `{order_by}` 嵌进 SQL 中段。b311 的 SQL 字面量判据看不见变量构造处。
+        // 判据只认三种明确的"排序表达式前缀"（`{col}` / `name` / `table_name`），
+        // 字面量内必须有逗号（tie-breaker）；合成双向可证伪。
+        fn order_expr_has_tiebreaker(line: &str) -> bool {
+            for prefix in ["format!(\"{col}", "format!(\"name", "format!(\"table_name"] {
+                if let Some(p) = line.find(prefix) {
+                    let after = &line[p + prefix.len()..];
+                    let end = after.find('"').unwrap_or(after.len());
+                    return after[..end].contains(',');
+                }
+            }
+            true // 非排序表达式前缀不是本判据的面，不报
+        }
+        let mut expr_checked = 0usize;
+        let mut expr_missing = Vec::new();
+        for file in &files {
+            let raw = std::fs::read_to_string(file)
+                .unwrap_or_else(|e| panic!("读取 {} 失败：{e}", file.display()));
+            let clean = crate::common::prod_scan::normalize(
+                &raw,
+                &crate::common::prod_scan::Scan {
+                    comments: crate::common::prod_scan::Comments::DropBlocks,
+                    ..Default::default()
+                },
+            )
+            .join("\n");
+            for line in clean.lines() {
+                // 采集面 = 三种排序表达式前缀（见 helper），只对这些调用判
+                if ["format!(\"{col}", "format!(\"name", "format!(\"table_name"]
+                    .iter()
+                    .any(|p| line.contains(p))
+                {
+                    expr_checked += 1;
+                    if !order_expr_has_tiebreaker(line) {
+                        expr_missing.push(format!("{}: {}", file.display(), line.trim()));
+                    }
+                }
+            }
+        }
+        assert!(
+            expr_checked >= 3,
+            "排序表达式构造采集面只有 {expr_checked} 处（应 ≥3：gen_table 三分支），扫描器坏了"
+        );
+        assert!(
+            expr_missing.is_empty(),
+            "排序表达式变量构造缺主键 tie-breaker（翻页会重复/漏行）：{expr_missing:?}"
+        );
+        let expr_good = "format!(\"{col} {dir}, {pk} {dir}\")";
+        let expr_bad = "format!(\"{col} {dir}\")";
+        assert!(
+            order_expr_has_tiebreaker(expr_good),
+            "排序表达式带主键不得误报"
+        );
+        assert!(
+            !order_expr_has_tiebreaker(expr_bad),
+            "排序表达式缺主键必须判红"
+        );
     }
 
     #[test]
