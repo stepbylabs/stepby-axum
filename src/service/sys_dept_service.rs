@@ -938,14 +938,20 @@ fn ancestor_contains(ancestors: &str, id: i64) -> bool {
 /// DB-25：使用单条 SQL 批量更新后代部门的 ancestors，消除 N+1 查询。
 ///
 /// 原实现先 SELECT 后循环 UPDATE（N 个后代 = N+1 次 DB 交互），
-/// 现改为单条 UPDATE ... REPLACE() 完成，性能从 O(N) 降为 O(1)。
+/// 现改为单条 UPDATE 完成，性能从 O(N) 降为 O(1)。
 ///
-/// 多数据库兼容：
-/// - MySQL：使用 CONCAT 拼接前后逗号 + REPLACE 函数
-/// - PostgreSQL / SQLite：使用 `||` 字符串连接符 + REPLACE 函数
+/// b329 P0 修复：旧实现用 `REPLACE(ancestors, old, new)` 做**全局子串替换**——
+/// WHERE 的 `%,dept_id,%` 虽精确筛出了后代（避免 "1" 误匹配 "100"），但 SET 会把
+/// 后代 ancestors 里**每一处** old 子串都替换。移动顶层部门（old="0" → new="0,5"）时，
+/// 后代 "0,2,10" 变成 "0,5,2,1**0,5**"（"10" 里的 0 也被换）⇒ 祖先链损坏，
+/// 而 ancestors 是数据范围/树查询的事实源，损坏后子树归属错乱且已随事务提交。
 ///
-/// 通过在 ancestors 前后加逗号后 LIKE `%,dept_id,%`，确保精确匹配 ID
-/// （避免 "1" 误匹配 "100"、"11" 等）。
+/// 正确口径：祖先链是**有序前缀串**——所有后代的 ancestors 必以 old_ancestors
+/// 开头（子的 = old + "," + dept_id，孙 = 子 + "," + ...）。因此只需替换**前缀**：
+/// 用 `new_ancestors || SUBSTRING(ancestors, LENGTH(old)+1)` 拼出"新前缀 + 旧后缀"，
+/// 后缀原样保留，不会误伤中间的相同子串。
+///
+/// 多数据库兼容：MySQL `CONCAT` + `CHAR_LENGTH`，PG/SQLite `||` + `LENGTH`。
 async fn update_children_ancestors_conn<C: ConnectionTrait>(
     conn: &C,
     _dept_repo: &SysDeptRepository,
@@ -955,16 +961,17 @@ async fn update_children_ancestors_conn<C: ConnectionTrait>(
 ) -> Result<(), sea_orm::DbErr> {
     let backend = conn.get_database_backend();
     let pattern = format!("%,{},%", dept_id);
-    // 单条 UPDATE + REPLACE 批量替换 ancestors 中的 old → new
+    // SUBSTRING 从 LENGTH(old)+1 开始取剩余部分（即 old 前缀之后的内容），
+    // 与新前缀拼接 —— 只换前缀，不动中间任何同名子串。
     let sql = match backend {
         DatabaseBackend::MySql => {
             r#"UPDATE sys_dept
-            SET ancestors = REPLACE(ancestors, ?, ?)
+            SET ancestors = CONCAT(?, SUBSTRING(ancestors, CHAR_LENGTH(?) + 1))
             WHERE del_flag = '0' AND dept_id <> ? AND CONCAT(',', ancestors, ',') LIKE ?"#
         }
         _ => {
             r#"UPDATE sys_dept
-            SET ancestors = REPLACE(ancestors, $1, $2)
+            SET ancestors = $1 || SUBSTRING(ancestors, LENGTH($2) + 1)
             WHERE del_flag = '0' AND dept_id <> $3 AND (',' || ancestors || ',') LIKE $4"#
         }
     };
@@ -972,8 +979,8 @@ async fn update_children_ancestors_conn<C: ConnectionTrait>(
         backend,
         sql,
         [
-            old_ancestors.into(),
             new_ancestors.into(),
+            old_ancestors.into(),
             dept_id.into(),
             pattern.into(),
         ],
@@ -1036,6 +1043,99 @@ mod tests {
         assert!(
             body.contains("dept_tree_key(lock_tid)"),
             "锁键必须按目标部门所属租户分片"
+        );
+    }
+
+    /// b330 P0：祖先链改写必须**只换前缀**，不得用全局 REPLACE。
+    /// 旧形态 `REPLACE(ancestors, old, new)` 会把后代 ancestors 中间的相同子串
+    /// 也换掉（移动顶层部门 old="0"→new="0,5" 时，"0,2,10" 变 "0,5,2,1**0,5**"）。
+    #[test]
+    fn ancestors_rewrite_replaces_prefix_only_never_global_substring() {
+        let src = production_src();
+        // 生产段不得再有全局 REPLACE 的 **SQL 语句**（只查 SET 子句形态，
+        // 不查裸 "REPLACE(ancestors" ——后者会出现在本函数讲历史缺陷的注释里，
+        // 按字面匹配会自证成假红，AGENTS ㊴）。
+        assert!(
+            !src.contains("SET ancestors = REPLACE("),
+            "发现全局 REPLACE 的 SET 子句：会把后代祖先链里的同名子串一起换掉"
+        );
+        // 两种方言分支都必须用 SUBSTRING(ancestors, LENGTH/CHAR_LENGTH(old)+1) 保留后缀
+        // 下限断言（≥2）而非精确等于：SQL 两分支各一处，注释里复述该片段也会命中，
+        // 用 == 2 会被自己的文档喂饱；下限仍能拦住"某个分支漏改/扫描器失效"。
+        assert!(
+            src.matches("SUBSTRING(ancestors,").count() >= 2,
+            "MySQL / PG-SQLite 两分支都必须用 SUBSTRING 截取旧后缀"
+        );
+        assert!(
+            src.contains("LENGTH($2) + 1"),
+            "PG/SQLite 分支前缀长度判据缺失"
+        );
+        assert!(
+            src.contains("CHAR_LENGTH(?) + 1"),
+            "MySQL 分支前缀长度判据缺失"
+        );
+        // 合成双向：旧 SET 子句形态若被写回，本判据要能抓到
+        let bad = "SET ancestors = REPLACE(ancestors, $1, $2)";
+        assert!(
+            bad.contains("SET ancestors = REPLACE("),
+            "合成反例必须被识别"
+        );
+        assert!(!src.contains(bad), "真树不得含合成反例形态");
+    }
+
+    /// 真 SQLite 行为回归：移动顶层部门后，所有后代祖先链只换前缀、后缀逐字保留。
+    #[tokio::test(flavor = "current_thread")]
+    async fn moving_root_department_rewrites_descendant_ancestors_without_corruption() {
+        use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库可连");
+        db.execute_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "CREATE TABLE sys_dept (dept_id INTEGER PRIMARY KEY, ancestors TEXT, del_flag TEXT)"
+                .to_string(),
+        ))
+        .await
+        .expect("建表");
+        // 顶层 A(id=2, ancestors="0") 的后代：id=10(ancestors="0,2")、id=20(ancestors="0,2,10")。
+        // "10"/"20" 里都含字符 '0'——旧 REPLACE 形态会把这些 '0' 也替换成 "0,5"。
+        for (id, anc) in [(2, "0"), (10, "0,2"), (20, "0,2,10")] {
+            db.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "INSERT INTO sys_dept (dept_id, ancestors, del_flag) VALUES (?, ?, '0')",
+                [id.into(), anc.into()],
+            ))
+            .await
+            .expect("插入后代");
+        }
+        // 把顶层 A 移到 B(id=5) 下：old="0" → new="0,5"
+        super::update_children_ancestors_conn(
+            &db,
+            &super::SysDeptRepository::new(db.clone()),
+            2,
+            "0",
+            "0,5",
+        )
+        .await
+        .expect("祖先链改写成功");
+
+        let found = db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT dept_id, ancestors FROM sys_dept ORDER BY dept_id".to_string(),
+            ))
+            .await
+            .expect("回读后代祖先链");
+        let ancestors_of = |idx: usize| -> String {
+            found[idx]
+                .try_get::<String>("", "ancestors")
+                .expect("ancestors 列可读")
+        };
+        assert_eq!(ancestors_of(1), "0,5,2", "直接子部门的祖先链必须只换前缀");
+        assert_eq!(
+            ancestors_of(2),
+            "0,5,2,10",
+            "孙部门 id 含 '0' 时后缀必须逐字保留（旧 REPLACE 会变成 0,5,2,10,5）"
         );
     }
 }
