@@ -11,6 +11,13 @@ use tower::ServiceExt;
 
 use crate::integration_tests::TestContext;
 
+/// b336：`complete` 端点持**进程级**并发闸（`CHUNK_COMPLETE_PERMITS = 2`，生产侧内存保护，
+/// 刻意 try_acquire fail-closed 不排队）。cargo test 默认并行跑同文件用例 ⇒ 多个用例同时
+/// complete 会把某个用例挡成 429（实证：`error_branches` 的"缺片应 400"在全量 lib 跑批里
+/// 被闸门挡成 429，`libtest` 门禁红）。本锁只串行**测试临界区**，生产闸容量与语义不动；
+/// 并发幂等用例在自己的临界区里仍能同时发两枪（恰 2 张许可）。
+static COMPLETE_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// 构造 multipart 多字段请求体（sessionId / partIndex / file）
 fn chunk_part_body(boundary: &str, session_id: &str, index: u32, data: &[u8]) -> Vec<u8> {
     let mut body = Vec::new();
@@ -66,6 +73,7 @@ async fn send_multipart(
 /// 快乐路径全链路：init → part×3 → session 查询 → complete → 下载回读内容一致
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_chunk_upload_full_chain() {
+    let _serial = COMPLETE_SERIAL.lock().await;
     let ctx = TestContext::new().await;
 
     // 1. init：txt 白名单文件，3 片
@@ -177,6 +185,7 @@ async fn test_chunk_upload_full_chain() {
 /// 超上限的 8B 片必须 400 且不落盘（received 不涨）——两个方向同时钉住。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_chunk_upload_accepts_real_client_slice_shape() {
+    let _serial = COMPLETE_SERIAL.lock().await;
     let ctx = TestContext::new().await;
     let boundary = "it-chunk-boundary";
     let (st, v) = ctx
@@ -261,6 +270,7 @@ async fn test_chunk_upload_accepts_real_client_slice_shape() {
 /// 错误分支：缺片 complete / 未知会话 / 危险扩展名 / 超总上限 / abort 清理
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_chunk_upload_error_branches() {
+    let _serial = COMPLETE_SERIAL.lock().await;
     let ctx = TestContext::new().await;
     let boundary = "it-chunk-boundary";
 
@@ -567,6 +577,7 @@ async fn test_switch_backend_chain() {
 /// 双检命中结果键后回放同一 URL。两个响应必须 200 且 URL 相同——无二次落盘、无反馈分裂。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_chunk_upload_concurrent_complete_is_idempotent() {
+    let _serial = COMPLETE_SERIAL.lock().await;
     let ctx = TestContext::new().await;
 
     // init + 上传 3 片（与快乐路径同形状，且多片拼接放大并发窗口）

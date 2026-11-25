@@ -350,6 +350,22 @@ pub fn format_utc_naive_local_opt(dt: Option<NaiveDateTime>) -> Option<String> {
     dt.map(format_utc_naive_local)
 }
 
+/// **带时区时刻（`DateTime<Tz>`）→ 该时区的墙钟展示串**（b336）。
+///
+/// 与 [`format_utc_naive_local`] 是**两个来源，不得互换**：
+/// - 后者把库里的 UTC naive（`now_naive` 写入）换成本地墙钟；
+/// - 本函数用于"已经是某个具体时区墙钟"的时刻——croner 的
+///   `find_next_occurrence(&dt_in_tz)` 返回 `DateTime<Tz>`（源码用
+///   `timezone().from_local_datetime()` 落值），其 `.format()` 直接就是配置时区墙钟。
+///
+/// 为什么单独成函数而不是就地 `.format()`：`common::datetime` 的 VO 显示锁按
+/// `.map(|t| t.format("%Y-%m-%d %H:%M:%S"))` 字形抓"UTC 裸串"，而这一支是合法形状；
+/// 给它一个**带类型的名字**（参数只接受 `DateTime<Tz>`，DB naive 传不进来），
+/// 既让锁保持零豁免，也让"两种来源"在调用点一眼可辨（b335 的 job 下次执行时间即此支）。
+pub fn format_tz_wallclock(dt: &chrono::DateTime<chrono_tz::Tz>) -> String {
+    dt.format(DATETIME_FORMAT).to_string()
+}
+
 /// 序列化 NaiveDateTime 为 RFC3339 `2026-01-01T00:00:00Z`（UTC 语义，补 Z 使所有 JSON 消费者按 UTC 解析）
 pub fn serialize<S>(dt: &NaiveDateTime, serializer: S) -> Result<S::Ok, S::Error>
 where
@@ -1590,5 +1606,15 @@ mod tests {
         assert!(!raw_re.is_match(
             "create_time: m.create_time.map(crate::common::datetime::format_utc_naive_local),"
         ));
+        // b336：`map_fmt_re` 的双向 —— DB naive 的 `.format()` 必须抓，
+        // 而「配置时区墙钟」那支（`format_tz_wallclock`，参数类型是 DateTime<Tz>）不是
+        // UTC 裸串，不得误报（否则 b335 的 job 下次执行时间会被判成回归）。
+        assert!(
+            map_fmt_re
+                .is_match("create_time: m.create_time.map(|t| t.format(\"%Y-%m-%d %H:%M:%S\")),")
+        );
+        assert!(
+            !map_fmt_re.is_match(".map(|dt| crate::common::datetime::format_tz_wallclock(&dt)),")
+        );
     }
 }

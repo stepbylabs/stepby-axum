@@ -268,7 +268,10 @@ pub fn next_valid_time_with(
         Ok(cron) => cron
             .find_next_occurrence(&now.with_timezone(&tz), false)
             .ok()
-            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string()),
+            // `find_next_occurrence` 返回 `DateTime<Tz>`（配置时区墙钟，b335 源码核实）
+            // ⇒ 走 `format_tz_wallclock`（带类型名字，DB naive 传不进来的那支），
+            // 不再就地 `.format()`：后者与「VO 显示 UTC 裸串」的守卫字形重合。
+            .map(|dt| crate::common::datetime::format_tz_wallclock(&dt)),
         Err(_) => None,
     }
 }
