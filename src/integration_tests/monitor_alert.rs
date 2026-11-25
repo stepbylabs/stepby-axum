@@ -764,7 +764,11 @@ async fn test_alert_send_resolved_preflight_failure_leaves_retriable_log() {
     let ctx = TestContext::new().await;
     let db = ctx.state.db.clone();
     // 与生产同参构造（Settings 复用应用实例的，保证协作者口径一致）
-    let svc = SysMsgService::new(db.clone(), ctx.state.config.clone());
+    let svc = SysMsgService::new(
+        db.clone(),
+        ctx.state.config.clone(),
+        ctx.state.store.clone(),
+    );
 
     // site 渠道：to_addr 非数字时 dispatch 直接 Ok，零外部副作用
     let channel = ChannelModel {

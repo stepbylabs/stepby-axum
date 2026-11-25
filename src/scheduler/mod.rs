@@ -660,8 +660,11 @@ impl JobScheduler {
                         return;
                     };
 
-                    let msg_service =
-                        crate::service::sys_msg_service::SysMsgService::new(db, config);
+                    let msg_service = crate::service::sys_msg_service::SysMsgService::new(
+                        db,
+                        config,
+                        store.clone(),
+                    );
 
                     match msg_service.retry_pending(MESSAGE_RETRY_BATCH, 0).await {
                         Ok(n) => {
@@ -885,6 +888,7 @@ impl JobScheduler {
                     let msg_service = crate::service::sys_msg_service::SysMsgService::new(
                         db.clone(),
                         config.clone(),
+                        store.clone(),
                     );
                     let flow_service = crate::service::sys_flow_service::SysFlowService::new(
                         db.clone(),
@@ -2294,6 +2298,9 @@ async fn cleanup_expired_logs_inner(
     let msg_service = crate::service::sys_msg_service::SysMsgService::new(
         db.clone(),
         std::sync::Arc::new(config.clone()),
+        // 本函数只用 msg_service 做日志清理（不触重试写闸）；构造期给一个同库 LocalStore
+        // 即可，不引入生产共享态参数、不改函数签名与三处调用点。
+        std::sync::Arc::new(crate::shared_store::LocalStore::new(db.clone())),
     );
     let msl_retention = config.sys_log.msg_send_log_retention_days;
     match msg_service.clean_send_logs_expired(msl_retention).await {

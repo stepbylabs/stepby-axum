@@ -51,6 +51,7 @@ use crate::repository::sys_user_pref::SysUserPrefRepository;
 use crate::service::MailerService;
 use crate::service::sms_provider::SmsProvider;
 use crate::service::sys_user_pref_service::{PrefChannel, allows_delivery, now_hm_str};
+use crate::shared_store::SharedStore;
 use crate::utils::parse_id_list;
 
 /// 渠道类型白名单（与实体/迁移保持一致）
@@ -58,6 +59,11 @@ use crate::utils::parse_id_list;
 const CHANNEL_TYPES: &[&str] = &["email", "sms", "site", "wecom_robot", "dingtalk_robot"];
 /// 默认最大重试次数
 const DEFAULT_MAX_RETRY: i32 = 3;
+
+/// b331：消息重试写闸租约（秒）。正常路径在回写后由 `HeldLock` 显式释放（CAS），
+/// TTL 仅作持锁进程崩溃时的止损；取 120s 覆盖慢短信/邮件网关的 dispatch 窗口
+/// （正常释放不依赖 TTL，故取值不影响吞吐，只影响故障止损时长）。
+const MSG_RETRY_LOCK_TTL_SECS: u64 = 120;
 
 /// `sys_msg_channel` / `sys_msg_template` 的启用态取值（'0'=启用 / '1'=停用）。
 const MSG_STATUS_ENABLED: &str = "0";
@@ -497,6 +503,10 @@ pub struct SysMsgService {
     mailer: MailerService,
     /// 用户消息偏好 Repository（site 站内信需尊重用户的站内信开关与免打扰）
     pref_repo: SysUserPrefRepository,
+    /// b331：重试写闸的共享态后端。dispatch 是不可回滚的外部投递（短信/邮件），
+    /// CAS 认领只挡"同一快照并发"，挡不住"dispatch 在途 + 新快照二次认领"——
+    /// 必须按 log_id 加跨实例闸覆盖"认领 → 投递 → 回写"整窗。
+    store: Arc<dyn SharedStore>,
 }
 
 /// 云厂商模板制投递上下文（G-07 扩展）：云端模板 code + **已解析**的渲染参数。
@@ -516,13 +526,14 @@ struct SmsCloudCtx {
 }
 
 impl SysMsgService {
-    pub fn new(db: DatabaseConnection, config: Arc<Settings>) -> Self {
+    pub fn new(db: DatabaseConnection, config: Arc<Settings>, store: Arc<dyn SharedStore>) -> Self {
         Self {
             channel_repo: SysMsgChannelRepository::new(db.clone()),
             template_repo: SysMsgTemplateRepository::new(db.clone()),
             send_log_repo: SysMsgSendLogRepository::new(db.clone()),
             mailer: MailerService::new(config.clone()),
             pref_repo: SysUserPrefRepository::new(db),
+            store,
         }
     }
 
@@ -2043,59 +2054,82 @@ impl SysMsgService {
             let content = log.content.clone().unwrap_or_default();
             let now = crate::common::datetime::now_naive();
 
-            // 原子认领（b129）：`dispatch` 是**真实外部投递**，不可回滚。两个并发重试原先都
-            // 从同一份快照出发 ⇒ 各投一次（重复短信/邮件）、两次回写同一个 retry_count
-            // （丢一次计数）、成功与失败结局互相覆盖。`claim_retry` 以 retry_count 为版本号
-            // 做条件更新，只有抢到的那一次才允许投递；抢不到说明同一条记录已被另一次
-            // 同版本重试认领 ⇒ 跳过本行，继续处理批内其它记录。
+            // b331：按 log_id 抢跨实例写闸，覆盖「认领 → dispatch → 回写」整窗。
+            // 原实现只有 `claim_retry` 的 CAS 认领（挡同一快照并发），但 dispatch 是
+            // 不可回滚的外部投递且耗时秒级：认领后 status 仍为 '2'、retry_count 前移，
+            // 此时第二次重试（手动双点 / 与调度器并发）读到新快照仍能认领并再投一次 ⇒
+            // 收件人收到两条相同短信/邮件，成功/失败结局还会按主键互相覆盖。
+            // 闸内 claim_retry 保留（挡同快照），闸挡跨快照在途；抢不到闸 = 另一路
+            // 正在重试本行 ⇒ 跳过该行（与 webhook 重试同语义），继续处理批内其它行。
+            let log_id = log.log_id;
             let expected_retry_count = log.retry_count.unwrap_or(0);
-            if !self
-                .send_log_repo
-                .claim_retry(log.log_id, expected_retry_count)
-                .await?
-            {
-                tracing::info!(
-                    log_id = log.log_id,
-                    "重试已被其他请求认领（retry_count 版本号已前移），跳过以避免重复外部投递"
-                );
-                continue;
-            }
+            let key = crate::common::write_guard::msg_retry_key(log_id);
+            let outcome = crate::common::write_guard::with_write_guard(
+                &self.store,
+                &key,
+                MSG_RETRY_LOCK_TTL_SECS,
+                || ServiceError::new(409, crate::tr!("error.common.concurrent_conflict")),
+                async {
+                    // 原子认领（b129）：以 retry_count 为版本号 CAS，只有抢到的那次才投递。
+                    if !self
+                        .send_log_repo
+                        .claim_retry(log_id, expected_retry_count)
+                        .await?
+                    {
+                        tracing::info!(
+                            log_id,
+                            "重试已被其他请求认领（retry_count 版本号已前移），跳过以避免重复外部投递"
+                        );
+                        return Ok(false);
+                    }
 
-            let (status, last_error, send_time, retry_count) = match self
-                .dispatch(&channel, &log.to_addr, &subject, &content, sms_ctx)
-                .await
-            {
-                Ok(()) => (
-                    "0".to_string(),
-                    None,
-                    Some(now),
-                    // 认领时已把 retry_count 加到 expected+1，这里写回同一个值，
-                    // 避免「先加一又写回旧值」把认领记号冲掉。
-                    expected_retry_count + 1,
-                ),
-                Err(e) => {
-                    let retry_count = expected_retry_count + 1;
-                    let max = log.max_retry_count.unwrap_or(DEFAULT_MAX_RETRY);
-                    let status = if retry_count >= max { "1" } else { "2" };
-                    (
-                        status.to_string(),
-                        Some(e.message.clone()),
-                        None,
-                        retry_count,
-                    )
+                    let (status, last_error, send_time, retry_count) = match self
+                        .dispatch(&channel, &log.to_addr, &subject, &content, sms_ctx)
+                        .await
+                    {
+                        Ok(()) => (
+                            "0".to_string(),
+                            None,
+                            Some(now),
+                            // 认领时已把 retry_count 加到 expected+1，这里写回同一个值。
+                            expected_retry_count + 1,
+                        ),
+                        Err(e) => {
+                            let retry_count = expected_retry_count + 1;
+                            let max = log.max_retry_count.unwrap_or(DEFAULT_MAX_RETRY);
+                            let status = if retry_count >= max { "1" } else { "2" };
+                            (
+                                status.to_string(),
+                                Some(e.message.clone()),
+                                None,
+                                retry_count,
+                            )
+                        }
+                    };
+
+                    let am = SysMsgSendLogActiveModel {
+                        log_id: Set(log_id),
+                        status: Set(Some(status)),
+                        retry_count: Set(Some(retry_count)),
+                        last_error: Set(last_error),
+                        send_time: Set(send_time),
+                        ..Default::default()
+                    };
+                    self.send_log_repo.update(am).await?;
+                    Ok(true)
+                },
+            )
+            .await;
+
+            match outcome {
+                Ok(true) => processed += 1,
+                Ok(false) => continue, // 同快照已被认领
+                Err(e) if e.code == 409 => {
+                    tracing::info!(log_id, "另一路正在重试本行（写闸占用），跳过避免重复投递");
+                    continue;
                 }
-            };
-
-            let am = SysMsgSendLogActiveModel {
-                log_id: Set(log.log_id),
-                status: Set(Some(status)),
-                retry_count: Set(Some(retry_count)),
-                last_error: Set(last_error),
-                send_time: Set(send_time),
-                ..Default::default()
-            };
-            self.send_log_repo.update(am).await?;
-            processed += 1;
+                Err(e) => return Err(e), // DB 故障 / 闸不可用（fail-closed）照常上抛
+            }
         }
         Ok(processed + handled_orphans + handled_broken)
     }
@@ -3425,6 +3459,51 @@ mod tests {",
             ]),
             "正控失败：sys_user 的复合唯一索引 (tenant_id, scim_external_id) 没被读到/列集合解析错: {:?}",
             user_idx
+        );
+    }
+
+    /// b331：消息重试的「认领 → dispatch → 回写」必须整窗在 per-log 写闸内。
+    /// CAS 认领只挡同一快照并发；dispatch 在途期间 status 仍是 '2'、retry_count 已前移，
+    /// 第二次重试读到新快照仍可认领 ⇒ 重复外部投递。写闸抢不到 = 跳过该行。
+    #[test]
+    fn retry_dispatch_runs_inside_a_per_log_write_guard() {
+        let code = crate::common::prod_scan::masked_body_source(production_src());
+        let body = crate::common::prod_scan::fn_body(&code, "async fn retry_loaded_logs(")
+            .expect("retry_loaded_logs 必须存在且花括号闭合");
+        assert!(
+            body.contains("write_guard::msg_retry_key(log_id)"),
+            "重试体必须按 log_id 取写闸键（同日志两次重试落同一把锁）"
+        );
+        assert!(
+            body.contains("write_guard::with_write_guard("),
+            "重试体必须走 write_guard 唯一实现，不得自造锁"
+        );
+        // 顺序：先抢闸再把 claim/dispatch 包进闭包——闸必须在认领之前建立
+        let (Some(key_at), Some(guard_at), Some(claim_at), Some(dispatch_at)) = (
+            body.find("msg_retry_key("),
+            body.find("with_write_guard("),
+            body.find(".claim_retry("),
+            body.find(".dispatch("),
+        ) else {
+            panic!("重试体缺 key/guard/claim/dispatch 之一，写闸接线不完整");
+        };
+        assert!(
+            key_at < guard_at && guard_at < claim_at && claim_at < dispatch_at,
+            "写闸必须在认领与投递之前建立（key<guard<claim<dispatch）"
+        );
+        assert!(
+            body.contains("Err(e) if e.code == 409"),
+            "抢闸失败（另一路正在重试）必须跳过该行，不得上抛中断整批"
+        );
+        // 键空间独立：不得借用 webhook 的键（两族不可回滚投递互不阻塞）
+        let wg = include_str!("../common/write_guard.rs");
+        assert!(
+            wg.contains("pub fn msg_retry_key(log_id: i64)"),
+            "msg_retry_key 必须存在"
+        );
+        assert!(
+            wg.find("msg:retry:").unwrap() != wg.find("webhook:retry:").unwrap(),
+            "消息重试与 WebHook 重试必须分属不同键空间"
         );
     }
 }

@@ -110,6 +110,17 @@ pub fn webhook_retry_key(log_id: i64) -> String {
     format!("{LOCK_PREFIX}webhook:retry:{log_id}")
 }
 
+/// 消息发送日志重试闸：按**日志主键**分片（b331）。
+///
+/// `claim_retry` 只以 retry_count 做 CAS 认领，认领后 status 仍为 '2'、dispatch 在途
+/// 期间新快照（retry_count+1）可被第二次重试再次认领 ⇒ 同一条短信/邮件被投递两次
+/// （外部事实不可撤回）；成功/失败结局还会按主键覆盖互相冲掉。锁覆盖
+/// "认领 → dispatch → 回写"整窗：抢不到闸 = 另一路正在重试本行 ⇒ 跳过该行。
+/// 与 `webhook_retry_key` 同构（都是不可回滚出站事实），但键空间分开，互不阻塞。
+pub fn msg_retry_key(log_id: i64) -> String {
+    format!("{LOCK_PREFIX}msg:retry:{log_id}")
+}
+
 /// 流程审批写闸的键：按**单据**分片（租户 + 业务键 + 轮次）。
 ///
 /// 为什么按单据而不是按任务行：会签/或签/加权的聚合判定是「读同节点全部行 →
@@ -284,6 +295,24 @@ mod tests {
         assert_ne!(dept_tree_key(1), dept_tree_key(2));
         assert!(pat_create_key(9).starts_with(LOCK_PREFIX));
         assert!(dept_tree_key(9).starts_with(LOCK_PREFIX));
+    }
+
+    /// b331：消息重试闸按日志主键分片，且与 WebHook 重试分属不同键空间——
+    /// 同一 log 的两次重试必须互斥，不同 log 与另一族投递不得互相阻塞。
+    #[test]
+    fn msg_retry_key_is_per_log_and_separate_from_webhook() {
+        assert_eq!(
+            msg_retry_key(7),
+            msg_retry_key(7),
+            "同一 log 必须落同一把锁"
+        );
+        assert_ne!(msg_retry_key(7), msg_retry_key(8), "不同 log 不得互相阻塞");
+        assert_ne!(
+            msg_retry_key(7),
+            webhook_retry_key(7),
+            "消息与 WebHook 重试是两族不可回滚投递，键空间必须分开"
+        );
+        assert!(msg_retry_key(7).starts_with(LOCK_PREFIX));
     }
 
     /// b197：分片合并闸必须按会话分片——同一会话的重复 complete 落同一把锁（互斥成立），

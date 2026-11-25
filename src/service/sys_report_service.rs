@@ -476,7 +476,11 @@ impl SysReportService {
             user_repo: crate::repository::sys_user::SysUserRepository::new(db.clone()),
             mailer: MailerService::new(config.clone()),
             logininfor_service: SysLogininforService::new(db.clone()),
-            msg_service: crate::service::sys_msg_service::SysMsgService::new(db, config.clone()),
+            msg_service: crate::service::sys_msg_service::SysMsgService::new(
+                db,
+                config.clone(),
+                store.clone(),
+            ),
             store,
             tz: crate::common::cron_compat::parse_timezone(&config.scheduler.timezone),
         }

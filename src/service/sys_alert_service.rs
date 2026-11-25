@@ -252,7 +252,7 @@ impl SysAlertService {
     pub fn new(db: DatabaseConnection, store: Arc<dyn SharedStore>, config: Arc<Settings>) -> Self {
         Self {
             repo: SysAlertRuleRepository::new(db.clone()),
-            msg_service: SysMsgService::new(db.clone(), config),
+            msg_service: SysMsgService::new(db.clone(), config, store.clone()),
             channel_repo: SysMsgChannelRepository::new(db.clone()),
             template_repo: SysMsgTemplateRepository::new(db.clone()),
             db,

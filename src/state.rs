@@ -465,11 +465,11 @@ impl AppState {
                 crate::service::op_recording_replay::OpRecordingReplayService::new(db.clone()),
             recording_command_service:
                 crate::service::recording_command_service::RecordingCommandService::new(db.clone()),
-            msg_service: SysMsgService::new(db.clone(), config.clone()),
+            msg_service: SysMsgService::new(db.clone(), config.clone(), store.clone()),
             flow_service: SysFlowService::new(
                 db.clone(),
                 config.clone(),
-                SysMsgService::new(db.clone(), config.clone()),
+                SysMsgService::new(db.clone(), config.clone(), store.clone()),
                 store.clone(),
             ),
             oauth_service: SysOauthService::new(db.clone(), user_service.clone()),
@@ -488,6 +488,7 @@ impl AppState {
             scim_group_service: crate::service::scim_group_service::ScimGroupService::new(
                 db.clone(),
                 config.scim.tenant_id,
+                store.clone(),
             ),
             http_debug_service: SysHttpDebugService::default(),
             report_service: SysReportService::new(db.clone(), config.clone(), store.clone()),

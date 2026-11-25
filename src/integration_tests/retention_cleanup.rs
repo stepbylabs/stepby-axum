@@ -106,8 +106,11 @@ async fn it_ret_msg_send_log_clean_expired() {
     }
 
     // 与生产同参构造（Settings 复用应用实例的，保证 MailerService 等协作者一致）
-    let svc =
-        crate::service::sys_msg_service::SysMsgService::new(db.clone(), ctx.state.config.clone());
+    let svc = crate::service::sys_msg_service::SysMsgService::new(
+        db.clone(),
+        ctx.state.config.clone(),
+        ctx.state.store.clone(),
+    );
     let affected = svc
         .clean_send_logs_expired(90)
         .await

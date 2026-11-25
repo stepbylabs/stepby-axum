@@ -38,6 +38,7 @@ use crate::entity::sys_user_role::{
     ActiveModel as UserRoleAM, Column as UserRoleCol, Entity as SysUserRole,
 };
 use crate::service::scim_service::{ScimError, scim_db_error};
+use crate::shared_store::SharedStore;
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
@@ -45,6 +46,7 @@ use sea_orm::{
     Set, TransactionTrait, Value,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 
 const SCIM_GROUP_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
 pub const MAPPING_ROLE: &str = "role";
@@ -132,15 +134,32 @@ pub struct ScimGroupService {
     /// v5-N2 Phase 3：SCIM 凭据归属租户。该凭据 provisioning 出的组归属此租户，
     /// 读路径亦按此租户过滤（0 = 平台租户，读不过滤 + 写归属平台 0）。
     tenant_id: i64,
+    /// b331：`perm:user:*` 失效通道。SCIM 组的成员/绑定变更会改写 `sys_user_role` /
+    /// `sys_user_dept`（经 grant_member_targets / revoke_member / teardown_group），
+    /// 而权限缓存 `PermCacheValue` 内含 roles+permissions、TTL 300s——撤权后不失效
+    /// 会让被移出组的用户在最长 5 分钟内仍持旧权限。失效走 `common::perm_cache`
+    /// 的唯一实现（全量 SCAN+DEL、失败 WARN 不阻断），与菜单/角色/租户三条路径同源。
+    store: Arc<dyn SharedStore>,
 }
 
 impl ScimGroupService {
-    pub fn new(db: DatabaseConnection, tenant_id: i64) -> Self {
-        Self { db, tenant_id }
+    pub fn new(db: DatabaseConnection, tenant_id: i64, store: Arc<dyn SharedStore>) -> Self {
+        Self {
+            db,
+            tenant_id,
+            store,
+        }
     }
 
     fn db(&self) -> &DatabaseConnection {
         &self.db
+    }
+
+    /// b331：写事务**提交成功后**失效全部用户权限缓存（best-effort，与本仓
+    /// `common::perm_cache::invalidate_all_perm_cache` 唯一实现同源）。
+    /// 一旦放在事务闭包内部会被回滚吞掉，故所有调用点必须在 `.await?` 之后。
+    async fn invalidate_perms(&self) {
+        crate::common::perm_cache::invalidate_all_perm_cache(&self.store, "scim-group").await;
     }
 
     // ==================== SCIM 端（RFC 7644 §4.2） ====================
@@ -527,6 +546,7 @@ impl ScimGroupService {
             })
             .await;
         let group = saved?;
+        self.invalidate_perms().await;
         let resource = self.to_scim_group(&group, base_url).await?;
         Ok(resource)
     }
@@ -596,6 +616,7 @@ impl ScimGroupService {
             })
             .await;
         let group = updated?;
+        self.invalidate_perms().await;
         self.to_scim_group(&group, base_url).await
     }
 
@@ -727,6 +748,7 @@ impl ScimGroupService {
             })
             .await;
         let group = updated?;
+        self.invalidate_perms().await;
         self.to_scim_group(&group, base_url).await
     }
 
@@ -1016,6 +1038,7 @@ impl ScimGroupService {
                 })
             })
             .await?;
+        self.invalidate_perms().await;
         self.admin_detail(id, operator_tid).await
     }
 
@@ -1084,6 +1107,7 @@ impl ScimGroupService {
                 })
             })
             .await?;
+        self.invalidate_perms().await;
         Ok(())
     }
 
@@ -1097,6 +1121,7 @@ impl ScimGroupService {
                 })
             })
             .await?;
+        self.invalidate_perms().await;
         Ok(())
     }
 
@@ -1129,6 +1154,7 @@ impl ScimGroupService {
                 })
             })
             .await?;
+        self.invalidate_perms().await;
         Ok(())
     }
 
@@ -1684,6 +1710,41 @@ async fn teardown_group(txn: &DatabaseTransaction, group_id: i64) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    /// b331：SCIM 组的所有写事务（增/改成员、改绑定、删组、批量删、deprovision）
+    /// 都会改写 sys_user_role / sys_user_dept，而权限缓存 perm:user:* 内含 roles+
+    /// permissions、TTL 300s。任何一处写事务后漏失效 ⇒ 撤权后最长 5 分钟仍持旧权限。
+    /// 判据取"写事务数 == 失效数"等式（不是逐点 contains，漏一处即红），并把
+    /// 采集面下限钉到 7 防扫描塌缩；失效 helper 必须委托 common::perm_cache 唯一实现。
+    #[test]
+    fn every_group_write_invalidates_perm_cache_after_commit() {
+        let src = include_str!("scim_group_service.rs");
+        // 只扫生产段：测试模块的夹具若含相同字面量会污染计数
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let txns = prod.matches(".transaction::<").count();
+        let invalidations = prod.matches("self.invalidate_perms().await").count();
+        assert!(txns >= 7, "写事务采集面塌缩（实际 {txns}），守卫失去意义");
+        assert_eq!(
+            txns, invalidations,
+            "每个写事务提交后必须恰好失效一次权限缓存（写事务 {txns} / 失效 {invalidations}）——\
+             漏一处即撤权后 5 分钟仍持旧权限"
+        );
+        // 失效 helper 本体必须委托单一实现，不得自己 SCAN/DEL（同 perm_cache.rs 接线锁纪律）
+        let at = prod
+            .find("async fn invalidate_perms")
+            .expect("invalidate_perms helper 消失，站点清单需同步");
+        let tail = &prod[at..];
+        let body_end = tail.find("\n    }").expect("helper 体边界");
+        let body = &tail[..body_end];
+        assert!(
+            body.contains("invalidate_all_perm_cache(&self.store"),
+            "invalidate_perms 未委托 common::perm_cache 唯一实现"
+        );
+        assert!(
+            !body.contains(".scan("),
+            "invalidate_perms 自己 SCAN ⇒ 失效面会漂移"
+        );
+    }
+
     /// b202：组 externalId 查重的两处站点（create_user/create_group 与 put_user）
     /// 都必须带精确 tenant 谓词，与唯一索引 uk_scim_group_tenant_external
     /// (tenant_id, external_id) 的复合口径一致。修复前 create 站点缺该谓词 ⇒
