@@ -926,6 +926,6 @@ alert:
     silent: Rule is within the silence window (%{minutes} minutes), notification skipped this time
     no_channel: Threshold hit but no valid notification channel configured, only recorded
     notify_unavailable: Threshold hit but the notification route is unavailable (%{reason}); nothing was sent
-    notify_send_failed: Notification failed (%{reason}); handed over to the message retry mechanism
+    notify_send_failed: Notification failed (%{reason}); recorded for retry (retried by the message mechanism if persistence succeeded)
     notify_queued_for_retry: Delivery did not succeed (%{reason}); recorded for retry
     reason_unrecorded: no failure reason recorded

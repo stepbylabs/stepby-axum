@@ -22,12 +22,25 @@
 //!
 //! TTL 是租约：持锁进程崩溃时锁会自然过期，不会永久锁死该用户/租户的该操作。TTL 只是
 //! **止损**，不是互斥窗口的长度依据——正常路径靠显式释放。
+//!
+//! ## b325（C-1）：fencing token —— 陈旧持锁者不得删掉后继者的锁
+//!
+//! 旧实现用 `set_nx_ex(key, "1", ttl)` + `HeldKeyLease`（裸 `DEL`）。当持锁方的业务体
+//! 耗时**超过 TTL**（慢收件端的大报表订阅、外部 HTTP 重试、匿名化撤权出站等）时：
+//! A 的租约到期 → B 抢占同一键成功 → A 完成时裸 `DEL` 把 B 正在持有的锁删掉 →
+//! C 再抢占 ⇒ 不可回滚的外部副作用重复（收件人收到多份报表、WebHook 目标收到重放、
+//! 下游重复扣款/建单）。`HeldKeyLease` 的 Drop 兜底同样裸删，取消路径亦中招。
+//!
+//! 现改用共享态已有的 CAS 锁原语：`lock_acquire` 抢占时写入 UUID fencing token，
+//! `HeldLock` 的显式/Drop 释放都走 `lock_release(handle)`——**仅 token 匹配才删**。
+//! 陈旧持锁者 TTL 过期后释放时 token 已被后继者替换 ⇒ CAS 命不中 ⇒ 后继者的锁完好。
+//! 与 `scheduler/cluster.rs::ClusterLock`、`scheduler/mod.rs::JobLockGuard` 同一范式。
 
 use std::future::Future;
 use std::sync::Arc;
 
 use crate::common::error::ServiceError;
-use crate::common::idempotency_slot::HeldKeyLease;
+use crate::common::held_lock::HeldLock;
 use crate::shared_store::SharedStore;
 
 /// 锁键的统一前缀。与 Redis 其他键族（`pat:` / `tenant:` / `session:` 等）分开命名，
@@ -112,12 +125,10 @@ pub fn flow_act_key(tenant_id: i64, biz_type: &str, biz_id: i64, round_no: i64) 
 ///
 /// `fut` 是惰性的：抢闸失败时它**不会**被执行，所以不要在外面先做有副作用的准备动作。
 ///
-/// **释放的正确性（b184）**：闸用一个 RAII 守卫持有——显式 `release().await` 在业务
-/// await 返回后删除闸并 disarm；若 `fut` 的 future 被丢弃（客户端断开 / router 的 120s
-/// 止损层 / 进程收尾），Drop 兜底会 spawn 一次后台删除。旧写法在 `fut.await` **之后**才
-/// 手写 `store.del(...)`，future 在 await 点被丢弃时那行永不执行 ⇒ 闸挂满 TTL（PAT 30s /
-/// 部门树 / 回放启动），期间该用户/租户/录制的所有写操作一律收到假 409，而并没有并发。
-/// 这与 `held_lock.rs` / `idempotency_slot.rs` 修的是同一族缺陷（共用 `HeldKeyLease`）。
+/// **释放的正确性（b184 + b325）**：闸用 `HeldLock` RAII 守卫持有——显式 `release().await`
+/// 在业务 await 返回后 CAS 删除并 disarm；若 `fut` 被丢弃（客户端断开 / router 120s 止损 /
+/// 进程收尾），Drop 兜底 spawn 一次后台 CAS 删除。b325 把释放从裸 `DEL` 升级为 fencing CAS：
+/// 业务体超过 TTL 时，陈旧持锁者的释放因 token 不匹配删不掉后继者新抢到的锁。
 pub async fn with_write_guard<T, Fut, B>(
     store: &Arc<dyn SharedStore>,
     key: &str,
@@ -129,21 +140,22 @@ where
     B: FnOnce() -> ServiceError,
     Fut: Future<Output = Result<T, ServiceError>>,
 {
-    let acquired = store.set_nx_ex(key, "1", ttl_secs).await.map_err(|e| {
+    let handle = store.lock_acquire(key, ttl_secs).await.map_err(|e| {
         // fail-closed：存储不可用时拒绝，而不是放行。放行等于在故障期静默关闭保护，
         // 与 AGENTS A.2「限流/信号量不可用时拒绝而非放行」同口径。
         tracing::error!(lock = key, error = %e, "写路径互斥闸不可用（fail-closed 拒绝本次操作）");
         ServiceError::new(503, crate::tr!("error.common.concurrent_guard_unavailable"))
     })?;
-    if !acquired {
+    let Some(handle) = handle else {
         tracing::info!(lock = key, "写路径互斥闸已被占用，拒绝并发请求");
         return Err(on_busy());
-    }
+    };
 
-    // guard 持有 Arc 克隆：显式 release 与 Drop 兜底幂等共存，覆盖整个 await 窗口。
-    let mut guard = HeldKeyLease::new(store.clone(), key.to_string());
+    // HeldLock 持有 fencing token：显式 release 与 Drop 兜底都是 CAS（仅匹配才删），
+    // 覆盖整个 await 窗口且不会误删后继者的锁。
+    let mut guard = HeldLock::new(store.clone(), handle);
     let result = fut.await;
-    // 显式释放（best-effort：删除失败只告警、TTL 兜底）——disarm 后 Drop 不再重复删除。
+    // 显式释放（best-effort：CAS 删除失败只告警、TTL 兜底）——disarm 后 Drop 不再重复释放。
     // 写闸无论业务成功/失败都必须释放，因此这里无条件 release（不像幂等槽成功时 keep）。
     guard.release().await;
     result
@@ -201,7 +213,7 @@ mod tests {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         let mut reacquired = false;
         while tokio::time::Instant::now() < deadline {
-            if store.set_nx_ex(&key, "1", 30).await.unwrap() {
+            if store.lock_acquire(&key, 30).await.unwrap().is_some() {
                 reacquired = true;
                 break;
             }
@@ -229,7 +241,7 @@ mod tests {
         .expect("首次应抢到闸");
         assert_eq!(value, 41);
         assert!(
-            store.set_nx_ex(&key, "1", 30).await.unwrap(),
+            store.lock_acquire(&key, 30).await.unwrap().is_some(),
             "执行结束后闸必须已释放（否则下一次操作会被永久拒绝）"
         );
     }
@@ -240,7 +252,7 @@ mod tests {
         let store = test_store().await;
         let key = dept_tree_key(3);
         assert!(
-            store.set_nx_ex(&key, "1", 30).await.unwrap(),
+            store.lock_acquire(&key, 30).await.unwrap().is_some(),
             "预占必须成功"
         );
 
@@ -305,7 +317,7 @@ mod tests {
         .expect_err("闭包错误必须原样上抛");
         assert_eq!(err.code, 400, "上抛的必须是业务闭包自己的错误");
         assert!(
-            store.set_nx_ex(&key, "1", 30).await.unwrap(),
+            store.lock_acquire(&key, 30).await.unwrap().is_some(),
             "业务失败后闸必须已释放（否则失败一次要等 TTL 才能重试）"
         );
     }
@@ -345,6 +357,80 @@ mod tests {
         assert!(
             !err.message.is_empty(),
             "必须带可读文案（error.common.concurrent_guard_unavailable）"
+        );
+    }
+
+    /// b325（C-1）：fencing token —— 业务体超过 TTL 后，陈旧持锁者的显式释放
+    /// **不得删掉后继者已抢到的锁**。旧实现用裸 `DEL`，此断言必红；CAS 后必绿。
+    ///
+    /// 断面：A 以 ttl=1 抢锁 → 业务体内等到 TTL 过期 → B 抢同一键成功 →
+    /// A 的 fut 返回、显式 release → 断言 B 的锁仍在（B 自己 lock_renew 成功）。
+    #[tokio::test]
+    async fn stale_holder_release_does_not_delete_successor_lock() {
+        let store = test_store().await;
+        let key = dept_tree_key(4242);
+        let ttl = 1u64;
+
+        // A 抢锁（ttl=1），业务体内等到过期，再让 B 抢同键。
+        let (b_took_tx, b_took_rx) = tokio::sync::oneshot::channel::<()>();
+        let (a_done_tx, a_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let b_handle = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+
+        // spawn 要求 'static：把 store/key/ttl 的 owned 值 move 进外层 async 块，
+        // 在内层对它们取引用传给 with_write_guard。
+        let store_for_a = store.clone();
+        let key_for_a = key.clone();
+        let b_handle_for_a = b_handle.clone();
+        let a_future = async move {
+            let store = store_for_a;
+            let key = key_for_a;
+            let store_for_b = store.clone();
+            let key_for_b = key.clone();
+            let b_handle = b_handle_for_a;
+            with_write_guard(
+                &store,
+                &key,
+                ttl,
+                || ServiceError::new(429, "busy"),
+                async move {
+                    // 等租约真实过期（1.2s 略大于 1s TTL）——这是"业务体超过 TTL"的断面。
+                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                    // B 在 A 已过期期间抢同键，必须成功。
+                    let b = store_for_b
+                        .lock_acquire(&key_for_b, 30)
+                        .await
+                        .unwrap()
+                        .expect("TTL 过期后 B 必须能抢占");
+                    *b_handle.lock().await = Some(b);
+                    let _ = b_took_tx.send(());
+                    // A 等 B 抢占完成后结束业务体，随后 with_write_guard 会显式 release。
+                    let _ = a_done_rx.await;
+                    Ok::<_, ServiceError>(())
+                },
+            )
+            .await
+        };
+
+        // 驱动 A 到"B 已抢占"断面。
+        let a_task = tokio::spawn(a_future);
+        tokio::time::timeout(std::time::Duration::from_secs(5), b_took_rx)
+            .await
+            .expect("A 业务体必须在 TTL 过期后放行 B 抢占")
+            .expect("b_took channel 不该关闭");
+
+        // A 的业务体即将返回 ⇒ 随即触发 A 的显式 release（陈旧释放）。
+        let _ = a_done_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(5), a_task)
+            .await
+            .expect("A 必须结束")
+            .expect("A 任务不该 panic")
+            .expect("A 业务体返回 Ok");
+
+        // 关键断言：B 的锁必须仍在——用 B 的 handle 续期成功来证明它没被 A 误删。
+        let b = b_handle.lock().await.take().expect("B 必须已抢到锁");
+        assert!(
+            store.lock_renew(&b, 30).await.expect("lock_renew 不该报错"),
+            "陈旧持锁者 A 的 release 不得删掉后继者 B 的锁（fencing token 必须生效）"
         );
     }
 

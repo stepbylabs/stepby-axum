@@ -718,8 +718,11 @@ impl SysAlertService {
                 }
             }
             Err(e) => {
+                // C-2（b325）：这里不再靠一句"由消息重试机制兜底"的空承诺——
+                // send_resolved 保证前置校验/投递失败都先落 status='2' 待重试行才上抛，
+                // 重试链确实有行可认领（落库本身失败属存储故障，不伪装成已兜底）。
                 tracing::error!(
-                    "告警规则 id={} 通知发送失败: {}（last_fired_at 已更新，由消息重试机制兜底）",
+                    "告警规则 id={} 通知发送失败: {}（last_fired_at 已更新；失败已落 status='2' 待重试行）",
                     rule.id,
                     e.message
                 );

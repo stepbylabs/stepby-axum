@@ -71,9 +71,7 @@ pub fn signal_shutdown() {
 
 /// 当前是否已置位（测试与观测用）。
 pub fn is_shutting_down() -> bool {
-    SHUTDOWN_TX
-        .get()
-        .is_some_and(|tx| *tx.borrow())
+    SHUTDOWN_TX.get().is_some_and(|tx| *tx.borrow())
 }
 
 /// main.rs 的信号等待 future：Ctrl+C 或 SIGTERM 到达 ⇒ [`signal_shutdown`] 后返回。
@@ -169,12 +167,16 @@ mod tests {
         let f = prod_scan::prod_file("src/main.rs", &Scan::default());
         let text = f.text();
         assert!(
-            text.contains(".with_graceful_shutdown(stepby_axum::common::shutdown::shutdown_signal())"),
+            text.contains(
+                ".with_graceful_shutdown(stepby_axum::common::shutdown::shutdown_signal())"
+            ),
             "main.rs 的 serve 必须接 common::shutdown::shutdown_signal（应用层信号广播）——\
              本地 shutdown_signal 不会置位 watch，WS 臂永远收不到停机通知"
         );
         assert!(
-            text.contains("tokio::time::timeout(Duration::from_secs(SERVE_DRAIN_TIMEOUT_SECS), serve_fut)"),
+            text.contains(
+                "tokio::time::timeout(Duration::from_secs(SERVE_DRAIN_TIMEOUT_SECS), serve_fut)"
+            ),
             "main.rs 的 serve future 必须被 drain 超时兜底包裹——没有它，半开 socket 的 \
              顽固连接会让进程在 SIGTERM 后永久挂起"
         );

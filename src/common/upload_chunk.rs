@@ -1360,8 +1360,7 @@ mod tests {
         let sweep = sweep_stale_tmp_files(&tmp.0, stale_after, now);
         assert_eq!(sweep.root, DirRead::Listed, "根必须可读，实际 {sweep:?}");
         assert_eq!(
-            sweep.removed,
-            2,
+            sweep.removed, 2,
             "只应删根与子目录两枚超龄 .tmp，实际 {sweep:?}"
         );
         assert_eq!(sweep.remove_failed, 0, "{sweep:?}");
@@ -1410,10 +1409,18 @@ mod tests {
     fn tmp_sweep_treats_absent_root_as_quiet_normal() {
         let tmp = ScratchRoot::new("b324_tmpsweep_a3");
         let missing = tmp.0.join("no_such_dir");
-        let sweep = sweep_stale_tmp_files(&missing, std::time::Duration::from_secs(1), std::time::SystemTime::now());
+        let sweep = sweep_stale_tmp_files(
+            &missing,
+            std::time::Duration::from_secs(1),
+            std::time::SystemTime::now(),
+        );
         assert_eq!(sweep.root, DirRead::Absent, "{sweep:?}");
         assert_eq!(sweep.removed, 0, "{sweep:?}");
-        assert!(!sweep.needs_attention(), "Absent 是常态不是缺陷：{}", sweep.detail());
+        assert!(
+            !sweep.needs_attention(),
+            "Absent 是常态不是缺陷：{}",
+            sweep.detail()
+        );
     }
 
     /// A4：`mtime_unknown` 归因——形状是 `.tmp` 但元数据读不出的条目必须计数（不猜时刻）。
@@ -1424,10 +1431,8 @@ mod tests {
     #[test]
     fn tmp_candidate_counts_unknown_mtime_instead_of_guessing() {
         let mut out = TmpSweep::new();
-        let missing = std::env::temp_dir().join(format!(
-            "it_b324_no_such_{}.tmp",
-            uuid::Uuid::new_v4()
-        ));
+        let missing =
+            std::env::temp_dir().join(format!("it_b324_no_such_{}.tmp", uuid::Uuid::new_v4()));
         process_tmp_candidate(
             &missing,
             true,
@@ -1974,15 +1979,18 @@ mod tests {
     /// 递增点判据必须读全部三处的合并体，否则只有主扫里的写入算"接上"。
     fn tmp_sweep_body_source() -> String {
         let view = chunks_production_view();
-        ["pub fn sweep_stale_tmp_files(", "fn classify_entry(", "fn process_tmp_candidate("]
-            .iter()
-            .map(|mark| {
-                crate::common::prod_scan::fn_body(&view, mark).expect(
-                    "tmp 清扫实现的函数体必须取得到（改名或形状变了就同步改判据，不得放宽）",
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        [
+            "pub fn sweep_stale_tmp_files(",
+            "fn classify_entry(",
+            "fn process_tmp_candidate(",
+        ]
+        .iter()
+        .map(|mark| {
+            crate::common::prod_scan::fn_body(&view, mark)
+                .expect("tmp 清扫实现的函数体必须取得到（改名或形状变了就同步改判据，不得放宽）")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
     }
 
     /// b324 形状锁：TmpSweep 的每个计数字段都必须有递增点（与
@@ -2013,8 +2021,9 @@ mod tests {
         let start = view
             .find("impl TmpSweep")
             .expect("impl TmpSweep 必须取得到（改名或形状变了就同步改判据，不得放宽）");
-        let detail = crate::common::prod_scan::fn_body(&view[start..], "pub fn detail(&self) -> String")
-            .expect("TmpSweep 的 detail 函数体必须取得到");
+        let detail =
+            crate::common::prod_scan::fn_body(&view[start..], "pub fn detail(&self) -> String")
+                .expect("TmpSweep 的 detail 函数体必须取得到");
         let code = flattened_code(&detail);
         let gaps: Vec<&String> = counters
             .iter()

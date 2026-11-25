@@ -926,6 +926,6 @@ alert:
     silent: 规则处于静默期内（%{minutes} 分钟），跳过本次通知
     no_channel: 命中阈值但未配置有效通知渠道，仅记录触发
     notify_unavailable: 命中阈值但通知链路不可用（%{reason}），本次未发送
-    notify_send_failed: 通知发送失败（%{reason}），已交由消息重试机制兜底
+    notify_send_failed: 通知发送失败（%{reason}），已记为待重试（若落库成功则由消息重试机制投递）
     notify_queued_for_retry: 投递未成功（%{reason}），本次已记录待重试
     reason_unrecorded: 未记录失败原因

@@ -1485,7 +1485,8 @@ impl SysMsgService {
 
     /// 按模板 + 渠道 + 参数直接发送，并写入发送记录
     ///
-    /// 投递成功记录 status='0'；投递失败记录 status='2'（待重试）并由重试机制兜底。
+    /// 投递成功记录 status='0'；投递失败或前置校验失败都记录 status='2'（待重试）
+    /// 并由重试机制兜底——Err 返回前必先落行，告警等触发方才不会丢通知（C-2/b325）。
     pub async fn send(
         &self,
         dto: SendDto,
@@ -1522,7 +1523,19 @@ impl SysMsgService {
         channel: SysMsgChannelModel,
         operator: &str,
     ) -> Result<SysMsgSendLogModel, ServiceError> {
-        crate::common::i18n::validate(&dto)?;
+        // C-2（b325）：前置校验**不得**在零副作用处直接 `?` 上抛。告警触发期已经由
+        // `claim_fire` 推进 last_fired_at，若这里 Err 且零落库，下一轮评估在静默期内跳过，
+        // 而 retry_pending 又没有行可认领 ⇒ 那次通知永久丢失。把校验结果留到日志行落库
+        // **之后**才上抛：Err 路径也先写一条 status='2' 待重试行，兜底承诺才有载体。
+        // `send` 入口的 validate 仍在解析之前，对外 400 语义与原来完全一致。
+        let preflight: Result<Option<(String, serde_json::Value)>, ServiceError> = (|| {
+            crate::common::i18n::validate(&dto)?;
+            if channel.channel_type == "sms" {
+                Self::sms_params_pair(&dto.params).map(Some)
+            } else {
+                Ok(None)
+            }
+        })();
 
         let subject = render_template(&template.template_subject, &dto.params);
         let content = render_template(&template.template_content, &dto.params);
@@ -1535,40 +1548,61 @@ impl SysMsgService {
         // `sms_params_pair`）。改造前这里写 `to_string(..).ok()`（失败 ⇒ 整列 NULL），投递点
         // 再 `from_str(..).unwrap_or(json!({}))`——同一份参数被折叠两次，结局是一条**空参数短信
         // 真的发了出去**（模板里的 `{{code}}` 原样出现在用户手机上，不可撤回），而落库记成
-        // `status='0'` 成功。失败发生在任何副作用之前 ⇒ 这一行根本不存在，不是"发错了"。
-        let sms_pair = if channel.channel_type == "sms" {
-            Some(Self::sms_params_pair(&dto.params)?)
-        } else {
-            None
-        };
-        let sms_params_snapshot = sms_pair.as_ref().map(|(raw, _)| raw.clone());
-        // 判"这个模板配没配云端 code"与"投出去的那个 code 是什么"必须同形，且**同一条实现**：
-        // 写侧（add / edit）经 `normalized_cloud_code` 落库，读侧若再自己 `.filter(trim)` 一遍，
-        // 存量里的未归一值就会带着空白真的拿去签名（云端必然拒签 + 留下一条待重试记录），
-        // 而管理端看起来"已配置"。AGENTS ㉘：同一句纪律写两遍就有两个严格度。
-        let cloud_template_code = Self::normalized_cloud_code(template.sms_template_code.clone());
-        let sms_ctx = match (cloud_template_code, sms_pair) {
-            (Some(code), Some((_, params))) => Some(SmsCloudCtx {
-                template_code: code,
-                params,
-            }),
-            _ => None,
-        };
+        // `status='0'` 成功。失败现在落 status='2' 待重试行并保留可归因错误，不再凭空消失。
+        let (sms_params_snapshot, status, last_error, send_time, deferred_error) = match preflight {
+            Ok(sms_pair) => {
+                let sms_params_snapshot = sms_pair.as_ref().map(|(raw, _)| raw.clone());
+                // 判"这个模板配没配云端 code"与"投出去的那个 code 是什么"必须同形，且**同一条实现**：
+                // 写侧（add / edit）经 `normalized_cloud_code` 落库，读侧若再自己 `.filter(trim)` 一遍，
+                // 存量里的未归一值就会带着空白真的拿去签名（云端必然拒签 + 留下一条待重试记录），
+                // 而管理端看起来"已配置"。AGENTS ㉘：同一句纪律写两遍就有两个严格度。
+                let cloud_template_code =
+                    Self::normalized_cloud_code(template.sms_template_code.clone());
+                let sms_ctx = match (cloud_template_code, sms_pair) {
+                    (Some(code), Some((_, params))) => Some(SmsCloudCtx {
+                        template_code: code,
+                        params,
+                    }),
+                    _ => None,
+                };
 
-        let (status, last_error, send_time) = match self
-            .dispatch(&channel, &dto.to_addr, &subject, &content, sms_ctx)
-            .await
-        {
-            Ok(()) => ("0".to_string(), None, Some(now)),
+                match self
+                    .dispatch(&channel, &dto.to_addr, &subject, &content, sms_ctx)
+                    .await
+                {
+                    Ok(()) => (sms_params_snapshot, "0".to_string(), None, Some(now), None),
+                    Err(e) => {
+                        tracing::warn!(
+                            "消息发送失败 template={}, to={}: {}",
+                            dto.template_code,
+                            dto.to_addr,
+                            e.message
+                        );
+                        // 投递失败 → 待重试
+                        (
+                            sms_params_snapshot,
+                            "2".to_string(),
+                            Some(e.message.clone()),
+                            None,
+                            None,
+                        )
+                    }
+                }
+            }
             Err(e) => {
                 tracing::warn!(
-                    "消息发送失败 template={}, to={}: {}",
+                    "消息前置校验失败 template={}, to={}: {}（落 status='2' 待重试行后上抛）",
                     dto.template_code,
                     dto.to_addr,
                     e.message
                 );
-                // 投递失败 → 待重试
-                ("2".to_string(), Some(e.message.clone()), None)
+                (
+                    None,
+                    "2".to_string(),
+                    Some(e.message.clone()),
+                    None,
+                    Some(e),
+                )
             }
         };
 
@@ -1590,7 +1624,12 @@ impl SysMsgService {
             create_time: Set(Some(now)),
             ..Default::default()
         };
+        // 无论前置校验还是投递失败，日志行都在 Err 返回**之前**落库 ⇒ 重试链有行可认领。
+        // 唯一例外是 insert 自身失败（存储故障）：那条 Err 无法凭空造出一行，按原样上抛。
         let model = self.send_log_repo.insert(am).await?;
+        if let Some(e) = deferred_error {
+            return Err(e);
+        }
         Ok(model)
     }
 

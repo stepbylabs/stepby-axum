@@ -783,12 +783,11 @@ impl JobScheduler {
                     // 现在全部走 `common::upload_chunk::sweep_stale_chunk_dirs` 单一实现，
                     // 根目录路径也由同一模块的 `chunks_root` 给（不在这里重复一份字面量）。
                     let sweep = tokio::task::spawn_blocking(move || {
-                        let chunk =
-                            crate::common::upload_chunk::sweep_stale_chunk_dirs(
-                                &root,
-                                stale_after,
-                                std::time::SystemTime::now(),
-                            );
+                        let chunk = crate::common::upload_chunk::sweep_stale_chunk_dirs(
+                            &root,
+                            stale_after,
+                            std::time::SystemTime::now(),
+                        );
                         // b324（可靠性深审 P2）：同轮追加 `.tmp` 孤儿文件清扫——
                         // atomic_write 在进程硬杀（SIGKILL/OOM/断电）时残留在**最终对象
                         // 目录**的临时文件，分片区的目录级扫描碰不到它们（立案见 TmpSweep）。

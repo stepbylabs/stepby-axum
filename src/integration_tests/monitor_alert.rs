@@ -741,3 +741,134 @@ async fn test_alert_notify_targets_reference_integrity() {
         ctx.assert_ok(&ctx.delete_json(&format!("/monitor/alert/{id}")).await);
     }
 }
+
+/// C-2（b325）：告警触发期调 `send_resolved`，其前置校验（`i18n::validate` /
+/// `sms_params_pair`）一旦 `?` 直接上抛，**不会**创建任何发送记录，而 `claim_fire`
+/// 已经推进了 `last_fired_at` ⇒ 下一轮评估在静默期内跳过，通知永久丢失。
+///
+/// 本用例把这条"由消息重试机制兜底"的承诺证伪：非法模板编码让前置校验 Err，
+/// 要求 `send_resolved` **先落一条 `status='2'` 待重试行再返回 Err**（重试链才有行可认领）。
+/// 同时用合法 DTO 做正控，钉住正常投递仍写 `status='0'` 成功行。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_alert_send_resolved_preflight_failure_leaves_retriable_log() {
+    use std::collections::HashMap;
+
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    use crate::common::encrypted_value::EncryptedString;
+    use crate::entity::sys_msg_channel::Model as ChannelModel;
+    use crate::entity::sys_msg_send_log::{Column as LogColumn, Entity as LogEntity};
+    use crate::entity::sys_msg_template::Model as TemplateModel;
+    use crate::service::sys_msg_service::{SendDto, SysMsgService};
+
+    let ctx = TestContext::new().await;
+    let db = ctx.state.db.clone();
+    // 与生产同参构造（Settings 复用应用实例的，保证协作者口径一致）
+    let svc = SysMsgService::new(db.clone(), ctx.state.config.clone());
+
+    // site 渠道：to_addr 非数字时 dispatch 直接 Ok，零外部副作用
+    let channel = ChannelModel {
+        tenant_id: 0,
+        channel_id: 0,
+        channel_name: "c2-site".to_string(),
+        channel_code: "c2-site".to_string(),
+        channel_type: "site".to_string(),
+        config_json: Some(EncryptedString::plaintext("{}")),
+        status: Some("0".to_string()),
+        create_by: None,
+        create_time: None,
+        update_by: None,
+        update_time: None,
+        remark: None,
+        del_flag: Some("0".to_string()),
+    };
+    let template = TemplateModel {
+        tenant_id: 0,
+        template_id: 0,
+        template_name: "c2-tpl".to_string(),
+        template_code: "c2-tpl".to_string(),
+        channel_code: "c2-site".to_string(),
+        template_subject: "s".to_string(),
+        template_content: "c".to_string(),
+        sms_template_code: None,
+        status: Some("0".to_string()),
+        create_by: None,
+        create_time: None,
+        update_by: None,
+        update_time: None,
+        remark: None,
+        del_flag: Some("0".to_string()),
+    };
+
+    // 正控：合法 DTO 的正常投递语义不得改变（status='0' 成功行）
+    let ok_log = svc
+        .send_resolved(
+            SendDto {
+                template_code: "c2-tpl".to_string(),
+                channel_code: Some("c2-site".to_string()),
+                to_addr: "c2-ok-marker".to_string(),
+                params: HashMap::new(),
+            },
+            template.clone(),
+            channel.clone(),
+            "c2-test",
+        )
+        .await
+        .expect("合法 DTO 必须投递成功");
+    assert_eq!(
+        ok_log.status.as_deref(),
+        Some("0"),
+        "正常投递必须仍记 status='0' 成功行：{ok_log:?}"
+    );
+
+    // 断面：template_code 空串违反 garde length(min=1)，前置校验在 send_resolved 内 Err
+    let err = svc
+        .send_resolved(
+            SendDto {
+                template_code: String::new(),
+                channel_code: Some("c2-site".to_string()),
+                to_addr: "c2-bad-marker".to_string(),
+                params: HashMap::new(),
+            },
+            template,
+            channel,
+            "c2-test",
+        )
+        .await
+        .expect_err("非法模板编码必须在 send_resolved 返回 Err");
+    assert!(
+        err.message.contains("template_code"),
+        "错误必须可归因到失败字段，实际：{}",
+        err.message
+    );
+
+    // 取证：Err 路径必须在库里留下**且仅留下**一条待重试行（否则 retry_pending 无行可认领）
+    let rows = LogEntity::find()
+        .filter(LogColumn::ToAddr.eq("c2-bad-marker"))
+        .all(&db)
+        .await
+        .expect("查询发送记录失败");
+    assert_eq!(
+        rows.len(),
+        1,
+        "前置校验 Err 必须落且仅落一条可重试行，实际：{rows:?}"
+    );
+    let row = &rows[0];
+    assert_eq!(
+        row.status.as_deref(),
+        Some("2"),
+        "待重试行状态必须是 '2'：{row:?}"
+    );
+    assert!(row.send_time.is_none(), "未投递不得写 send_time：{row:?}");
+    assert_eq!(row.retry_count, Some(0), "待重试行 retry_count 必须为 0");
+    assert!(
+        row.last_error
+            .as_deref()
+            .is_some_and(|m| m.contains("template_code")),
+        "待重试行必须记下前置校验失败原因：{row:?}"
+    );
+    assert!(
+        row.max_retry_count.unwrap_or(0) > 0,
+        "待重试行必须带重试上限，否则 retry_pending 永不认领：{row:?}"
+    );
+}

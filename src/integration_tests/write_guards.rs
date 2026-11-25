@@ -102,14 +102,13 @@ async fn test_pat_create_rejected_while_quota_guard_held() {
     .await;
 
     // 抢住闸（等价于「另一个并发请求正在做配额判断」）
-    assert!(
-        ctx.state
-            .store
-            .set_nx_ex(&key, "1", 30)
-            .await
-            .expect("占用闸失败"),
-        "首次占用必须成功"
-    );
+    let held = ctx
+        .state
+        .store
+        .lock_acquire(&key, 30)
+        .await
+        .expect("占用闸失败")
+        .expect("首次占用必须成功");
 
     let (status, body) = ctx
         .send_raw(raw_req(
@@ -146,7 +145,7 @@ async fn test_pat_create_rejected_while_quota_guard_held() {
     // 对照组：释放闸之后，同一请求必须成功（否则「永远拒绝」也能过上面两条断言）
     ctx.state
         .store
-        .del(std::slice::from_ref(&key))
+        .lock_release(&held)
         .await
         .expect("释放闸失败");
     let v = ctx
@@ -193,14 +192,13 @@ async fn test_dept_edit_rejected_while_tree_guard_held() {
         )
     };
     let key = crate::common::write_guard::dept_tree_key(tid);
-    assert!(
-        ctx.state
-            .store
-            .set_nx_ex(&key, "1", 30)
-            .await
-            .expect("占用闸失败"),
-        "首次占用必须成功"
-    );
+    let held = ctx
+        .state
+        .store
+        .lock_acquire(&key, 30)
+        .await
+        .expect("占用闸失败")
+        .expect("首次占用必须成功");
 
     let new_name = format!("{original_name}-b129");
     let (status, body) = ctx
@@ -234,7 +232,7 @@ async fn test_dept_edit_rejected_while_tree_guard_held() {
     // 对照组：释放闸后同一请求必须生效
     ctx.state
         .store
-        .del(std::slice::from_ref(&key))
+        .lock_release(&held)
         .await
         .expect("释放闸失败");
     let v = ctx
@@ -369,14 +367,13 @@ async fn test_replay_start_rejected_while_guard_held() {
     .await;
 
     // 抢住闸（等价于「另一个并发请求正在做 running 判断 + 落库」）
-    assert!(
-        ctx.state
-            .store
-            .set_nx_ex(&key, "1", 30)
-            .await
-            .expect("占用闸失败"),
-        "首次占用必须成功"
-    );
+    let held = ctx
+        .state
+        .store
+        .lock_acquire(&key, 30)
+        .await
+        .expect("占用闸失败")
+        .expect("首次占用必须成功");
     let (status, body) = ctx
         .send_raw(raw_req(
             &ctx,
@@ -411,7 +408,7 @@ async fn test_replay_start_rejected_while_guard_held() {
     // 对照组：释放闸之后，同一请求必须照常启动（否则「永远拒绝」也能过上面断言）
     ctx.state
         .store
-        .del(std::slice::from_ref(&key))
+        .lock_release(&held)
         .await
         .expect("释放闸失败");
     let v = ctx
