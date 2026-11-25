@@ -3259,6 +3259,17 @@ impl SysUserService {
             return Err(ServiceError::not_found(&crate::tr!("error.user.not_found")));
         }
 
+        // b329（同 b328 get_user_form_data 的读侧租户边界）：上方
+        // `check_vertical_auth_by_user_id` 只判**角色优先级**（垂直越权），与租户
+        // 归属是两件事——租户 A 管理员优先级高于租户 B 用户时能通过，随后便能读到
+        // 他租用户的（掩码后）手机号/邮箱与真实 role_ids。`edit_user`/`delete_user`
+        // 与本文件 get_user_form_data 都已有这条判据，授权回显读侧是唯一漏网点。
+        // 平台操作者（tenant_scope=None）走 unwrap_or(0)，tenant_allowed(0, x) 恒真。
+        // 与"不存在"同形回 404，不泄漏"这个 id 属于别的租户"。
+        if !crate::common::tenant::tenant_allowed(tenant_scope.unwrap_or(0), user.tenant_id) {
+            return Err(ServiceError::not_found(&crate::tr!("error.user.not_found")));
+        }
+
         // 查询全部未删除角色（通过 Repository，按租户过滤），并按 sys_user_role
         // 关联行填充 flag（已授权标记）——前端 authRole 页按 row.flag 预勾选
         let all_roles: Vec<SysRoleModel> = self.role_repo.find_active_all(tenant_scope).await?;

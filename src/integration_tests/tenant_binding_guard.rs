@@ -185,6 +185,35 @@ async fn test_user_form_data_rejects_cross_tenant_user() {
         .expect("同租户用户的表单回显必须放行（对照）");
 }
 
+/// ⓪b b329：授权回显 `get_auth_role` 必须拒**跨租户目标**。
+///
+/// 与 ⓪ 同源的读侧漏网：`get_auth_role` 有 `check_vertical_auth_by_user_id`（角色优先级），
+/// 但缺 `tenant_allowed`——租户 A 管理员优先级高于租户 B 用户时能通过垂直校验，
+/// 随后读到他租用户的（掩码）手机号/邮箱与真实 role_ids。修后与 ⓪ 同形回 404。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_get_auth_role_rejects_cross_tenant_user() {
+    const OTHER_TENANT_USER: i64 = 9204;
+    let ctx = TestContext::new().await;
+    seed(&ctx).await;
+    insert_user(&ctx.state.db, OTHER_TENANT_USER, TID_B).await;
+    let svc = &ctx.state.user_service;
+
+    let err = svc
+        .get_auth_role(OTHER_TENANT_USER, OPERATOR_USER_ID, Some(TID_A))
+        .await
+        .expect_err("跨租户用户的授权回显必须拒绝");
+    assert_eq!(
+        err.code, 404,
+        "应与他租用户不存在同形（404），实际 {}：{}",
+        err.code, err.message
+    );
+
+    // 对照：同租户目标必须放行（精确归因租户维度，不是"一律拒绝"）
+    svc.get_auth_role(TARGET_USER_ID, OPERATOR_USER_ID, Some(TID_A))
+        .await
+        .expect("同租户用户的授权回显必须放行（对照）");
+}
+
 /// ① `assign_user_roles` 必须拒绝**他租户角色**与**平台角色**（跨租户提权口子）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_assign_user_roles_rejects_cross_tenant_role() {
