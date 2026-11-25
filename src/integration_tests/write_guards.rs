@@ -21,6 +21,16 @@ use std::net::SocketAddr;
 use super::TestContext;
 use crate::jwt::JwtUtils;
 
+/// b326：回放启动测试必须串行——`RecordingReplay` 全局重活闸（permits=2）是
+/// `static OnceLock` 单例，无法按 TestContext 注入。`test_replay_start_rejected_while_guard_held`
+/// 与 `test_replay_start_reclaims_stale_running_run` 的对照组都会真正启动后台回放并**持许可
+/// 至执行结束**（b320 语义）；四个测试并行时这两个对照组占满 2 个许可，另两个只测 409 判重
+/// 的请求在 handler 入口就被全局闸挡成 429（期望 409）⇒ flaky（b325 诚实登记：单跑/串行绿）。
+///
+/// 这是**测试夹具的共享资源竞争**，不是生产缺陷：生产"全局背压优先于业务判重"的顺序是
+/// 合理的（否则大量注定失败的请求能绕过背压）。修法只锁测试，不改生产闸容量、不放宽判据。
+static REPLAY_START_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// 构造带鉴权头 + ConnectInfo 的原始请求（用于断言非 200 状态码与响应体）。
 fn raw_req(
     ctx: &TestContext,
@@ -337,6 +347,7 @@ async fn test_msg_retry_claim_rejects_the_same_snapshot_twice() {
 /// 不触碰任何真实服务（启动段的成功与执行段的结局是两件事）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_replay_start_rejected_while_guard_held() {
+    let _replay_test_guard = REPLAY_START_TEST_LOCK.lock().await;
     let ctx = TestContext::new_with(&[], |s| s.server.port = 1).await;
     let v = ctx
         .post_json(
@@ -456,6 +467,7 @@ async fn test_replay_start_rejected_while_guard_held() {
 /// b174 把它搬进闸内后必须逐字保持（F158 ⑲ 的 e2e 判据同此形状）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_replay_start_conflicts_while_a_run_is_running() {
+    let _replay_test_guard = REPLAY_START_TEST_LOCK.lock().await;
     let ctx = TestContext::new_with(&[], |s| s.server.port = 1).await;
     let v = ctx
         .post_json(
@@ -543,6 +555,7 @@ async fn test_replay_start_conflicts_while_a_run_is_running() {
 /// **保留**崩溃前已落库的计数与逐步骤明细（证据不是回收动作的牺牲品）、本次启动照常成功。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_replay_start_reclaims_stale_running_run() {
+    let _replay_test_guard = REPLAY_START_TEST_LOCK.lock().await;
     let ctx = TestContext::new_with(&[], |s| s.server.port = 1).await;
     let v = ctx
         .post_json(
@@ -650,6 +663,7 @@ async fn test_replay_start_reclaims_stale_running_run() {
 /// 且零新任务行、零新运行行。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_replay_start_conflict_is_global_across_operator_tenants() {
+    let _replay_test_guard = REPLAY_START_TEST_LOCK.lock().await;
     let ctx = TestContext::new_with(&[], |s| s.server.port = 1).await;
     let tenant_token = token_with_tid(&ctx, 5);
     let (status, v) = ctx
