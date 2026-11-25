@@ -1923,8 +1923,24 @@ impl SysTenantService {
         let operator_name = operator.to_string();
         let roles = self
             .db()
-            .transaction::<_, sea_orm::UpdateResult, sea_orm::DbErr>(|txn| {
+            .transaction::<_, sea_orm::UpdateResult, ServiceError>(|txn| {
                 async move {
+                    // ⓪ b336：用户数复检**在事务内**（与 `delete_dept` 的 TOCTOU 修复同范式）。
+                    //    事务外那次预检查只为快速失败并带出人数文案，不能当权威判据：
+                    //    "预检 0 人"与"提交软删"之间并发建号会插进来，结果是租户被删而
+                    //    其用户仍是 del_flag='0' 的活跃行——租户停用态挡住登录，数据成孤儿，
+                    //    且事后没有任何记录能归因到这次竞态。
+                    let live_users = SysUser::find()
+                        .filter(UserColumn::TenantId.eq(tid))
+                        .filter(UserColumn::DelFlag.eq("0"))
+                        .count(txn)
+                        .await?;
+                    if live_users > 0 {
+                        return Err(ServiceError::bad_request(&crate::tr!(
+                            "error.tenant.has_users",
+                            count = live_users
+                        )));
+                    }
                     // ① 租户行软删（回收站语义）
                     tenant_repo.base().update_conn(txn, am).await?;
                     // 审计合规域：DELETE 变更留痕（同事务提交/回滚）
@@ -2004,7 +2020,13 @@ impl SysTenantService {
                 }
                 .boxed()
             })
-            .await?;
+            .await
+            // 事务错误两档：连接/提交失败是 DbErr，业务拒绝是 ServiceError（用户数复检的 400）。
+            // 不折叠成统一 500——否则"租户里还有人"会以内部错误的面目出现。
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Connection(db) => ServiceError::from(db),
+                sea_orm::TransactionError::Transaction(se) => se,
+            })?;
 
         // 域名链路：旧短码让位（tenant_code 已改），失效 tenant:code 缓存（Redis，事务外）
         self.invalidate_code_cache(&tenant.tenant_code).await;
@@ -3879,6 +3901,41 @@ mod tests {
         assert!(
             !scans_at_bindings(&mutated),
             "变异：摘掉 AT 扫描后判据仍绿 ⇒ 锁失效"
+        );
+    }
+
+    /// b336 形状锁：`remove` 的用户数复检必须在**事务闭包内**，且排在租户行软删之前。
+    ///
+    /// 事务外那次预检查（带人数文案的快速失败）不能当权威判据：并发建号会落在
+    /// "预检 0 人"与"提交软删"之间，租户被删而用户仍活跃（孤儿数据 + 无归因）。
+    /// 本锁钉三件事：① 事务错误类型是 `ServiceError`（业务 400 能从闭包出来）；
+    /// ② `live_users` 的 count 用 `txn` 连接；③ 复检在 `update_conn(txn, am)` 之前。
+    #[test]
+    fn tenant_remove_rechecks_users_inside_transaction_before_soft_delete() {
+        let src = include_str!("sys_tenant_service.rs");
+        let at = src.find("pub async fn remove(").expect("remove");
+        let body = &src[at..];
+        let end = body.find("\n    /// 恢复租户").expect("remove 尾部");
+        let body = &body[..end];
+        assert!(
+            body.contains(".transaction::<_, sea_orm::UpdateResult, ServiceError>("),
+            "事务错误类型必须是 ServiceError（否则业务 400 无法从闭包带出）"
+        );
+        let count_at = body
+            .find("let live_users = SysUser::find()")
+            .expect("事务内复检");
+        let txn_count_at = body[count_at..]
+            .find(".count(txn)")
+            .expect("复检必须用事务连接")
+            + count_at;
+        let del_at = body.find("update_conn(txn, am)").expect("租户行软删");
+        assert!(
+            count_at < txn_count_at && txn_count_at < del_at,
+            "复检（count(txn)）必须排在租户行软删之前"
+        );
+        assert!(
+            body.contains("\"error.tenant.has_users\""),
+            "复检失败必须复用 has_users 文案（与事务外预检同一错误码）"
         );
     }
 }

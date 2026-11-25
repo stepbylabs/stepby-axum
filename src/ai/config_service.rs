@@ -183,15 +183,6 @@ impl AiConfigService {
         })
     }
 
-    /// 六键 UPDATE（写后 refreshCache 热生效）。
-    ///
-    /// SQL 本体收敛到 `SysConfigService::set_platform_value`（b83）：本处原写死
-    /// `DatabaseBackend::Sqlite` 并把 `update_time` 交给 `CURRENT_TIMESTAMP`，
-    /// 前者在 PG 部署下语法失败、后者在 SQLite/MySQL/PG 三库落不同时区。
-    async fn write_key(&self, key: &str, value: &str) -> Result<(), ServiceError> {
-        self.config_service.set_platform_value(key, value).await
-    }
-
     /// 管理页更新：SSRF 校验 base_url + api_key seal + 六键写入 + 缓存失效
     pub async fn update(&self, dto: &AiConfigUpdateDto) -> Result<(), ServiceError> {
         // base_url 非空 → SSRF 校验（防 DNS rebinding/私网穿透；对齐既有出站防护）
@@ -203,8 +194,9 @@ impl AiConfigService {
                 .await
                 .map_err(|e| ServiceError::bad_request(&format!("base_url 主机不可用: {e}")))?;
         }
-        // 表名要拼进语句，保存时就把非法形状挡在门外——且必须排在任何 `write_key`
-        // **之前**：六键是逐条写的，校验放在写了一半之后就会留下半应用配置。
+        // 表名要拼进语句，保存时就把非法形状挡在门外——且必须排在任何写库动作
+        // **之前**：校验放在写了一半之后就会留下半应用配置（b336 起六键已收进单事务，
+        // 这条前置校验仍是第一道闸，报 400 时不触碰任何行）。
         if let Some(bad) = dto
             .allowed_tables
             .iter()
@@ -216,28 +208,36 @@ impl AiConfigService {
                 name = bad
             )));
         }
-        self.write_key(KEY_ENABLED, if dto.enabled { "true" } else { "false" })
-            .await?;
-        self.write_key(KEY_PROVIDER, dto.provider.trim()).await?;
-        self.write_key(KEY_BASE_URL, dto.base_url.trim()).await?;
+        // b336：六键收进**一个事务**（原为 6 次独立 UPDATE）。逐条写的两条实际后果：
+        // ① 中途失败留下半应用配置（`enabled=true` 而 `base_url` 空 = 页面显示开着、
+        //    推理必然失败）；② 缺行时单条 UPDATE 影响 0 行仍返回成功（假保存）。
+        let mut pairs: Vec<(&str, String)> = vec![
+            (
+                KEY_ENABLED,
+                if dto.enabled { "true" } else { "false" }.to_string(),
+            ),
+            (KEY_PROVIDER, dto.provider.trim().to_string()),
+            (KEY_BASE_URL, dto.base_url.trim().to_string()),
+        ];
         if let Some(k) = dto.api_key.as_deref()
             && !k.trim().is_empty()
         {
             let sealed = seal_sensitive_value(k.trim(), &self.enc_key)
                 .map_err(|e| ServiceError::internal(&format!("api_key 加密失败: {e}")))?;
-            self.write_key(KEY_API_KEY, &sealed).await?;
+            pairs.push((KEY_API_KEY, sealed));
         }
-        self.write_key(KEY_MODEL, dto.model.trim()).await?;
-        self.write_key(
+        pairs.push((KEY_MODEL, dto.model.trim().to_string()));
+        pairs.push((
             KEY_ALLOWED_TABLES,
-            &dto.allowed_tables
+            dto.allowed_tables
                 .iter()
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join(","),
-        )
-        .await?;
+        ));
+        let refs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        self.config_service.set_platform_values(&refs).await?;
         // 热生效：失效 sys_config 缓存（cache-aside 下次读新值）。
         // 旁路语义：六键已写库，刷新失败不把"保存成功"变成 5xx（b105 收口假成功时拆出的两档）。
         self.config_service

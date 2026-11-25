@@ -208,19 +208,6 @@ impl UploadConfigService {
         })
     }
 
-    /// 七键 UPDATE（直接 SQL——键固定且平台专属；写后 refreshCache 热生效）
-    ///
-    /// 方言注意：`Statement::from_sql_and_values` 的占位符风格随 backend 变化
-    /// （PG 为 `$n`），SQL 必须按 backend 分支——不能照抄 ai/config_service 的
-    /// Sqlite 固定标注（该处在 PG 下会因占位符风格错配而失败，本处一并修正口径）。
-    ///
-    /// b83 订正：本文件原按 backend 手写 `$1`/`?` 两支、`ai/config_service` 写死 Sqlite，
-    /// 两份还都把 `update_time` 交给 `CURRENT_TIMESTAMP`（三库落不同时区）。现已统一走
-    /// `SysConfigService::set_platform_value`——方言占位符与时间口径各只有一处事实源。
-    async fn write_key(&self, key: &str, value: &str) -> Result<(), ServiceError> {
-        self.config_service.set_platform_value(key, value).await
-    }
-
     /// 把管理页草稿叠到"当前有效配置"上，得到**保存之后会生效**的那份配置。
     ///
     /// 回落规则不再另写一遍：非空/空的判定与 `get_effective` 共用
@@ -268,7 +255,7 @@ impl UploadConfigService {
         }
     }
 
-    /// 管理页更新：SSRF 校验 endpoint + secret_key/access_key seal + 七键写入 +
+    /// 管理页更新：SSRF 校验 endpoint + secret_key/access_key seal + 七键单事务写入 +
     /// 缓存失效 + 后端缓存重置（下次 resolve 按新配置重建）
     pub async fn update(&self, dto: &UploadConfigUpdateDto) -> Result<(), ServiceError> {
         // endpoint 非空 → SSRF 校验（防 DNS rebinding/私网穿透；对齐既有出站防护）
@@ -282,32 +269,36 @@ impl UploadConfigService {
                 .await
                 .map_err(|e| ServiceError::bad_request(&format!("endpoint 主机不可用: {e}")))?;
         }
+        // b336：七键收进**一个事务**（原为逐条 UPDATE）：中途失败不再留下半应用配置，
+        // 缺行也不再"影响 0 行仍报成功"（批量入口按 `(tenant_id, config_key)` upsert）。
+        let mut pairs: Vec<(&str, String)> = Vec::new();
         if let Some(v) = dto.access_key.as_deref() {
-            self.write_key(KEY_ACCESS_KEY, v.trim()).await?;
+            pairs.push((KEY_ACCESS_KEY, v.trim().to_string()));
         }
         if let Some(k) = dto.secret_key.as_deref()
             && !k.trim().is_empty()
         {
             let sealed = encrypt_config_value(k.trim(), &self.enc_key)
                 .map_err(|e| ServiceError::internal(&format!("secret_key 加密失败: {e}")))?;
-            self.write_key(KEY_SECRET_KEY, &sealed).await?;
+            pairs.push((KEY_SECRET_KEY, sealed));
         }
         if let Some(v) = dto.endpoint.as_deref() {
-            self.write_key(KEY_ENDPOINT, v.trim()).await?;
+            pairs.push((KEY_ENDPOINT, v.trim().to_string()));
         }
         if let Some(v) = dto.region.as_deref() {
-            self.write_key(KEY_REGION, v.trim()).await?;
+            pairs.push((KEY_REGION, v.trim().to_string()));
         }
         if let Some(v) = dto.bucket.as_deref() {
-            self.write_key(KEY_BUCKET, v.trim()).await?;
+            pairs.push((KEY_BUCKET, v.trim().to_string()));
         }
         if let Some(v) = dto.path_style {
-            self.write_key(KEY_PATH_STYLE, if v { "true" } else { "false" })
-                .await?;
+            pairs.push((KEY_PATH_STYLE, if v { "true" } else { "false" }.to_string()));
         }
         if let Some(v) = dto.public_endpoint.as_deref() {
-            self.write_key(KEY_PUBLIC_ENDPOINT, v.trim()).await?;
+            pairs.push((KEY_PUBLIC_ENDPOINT, v.trim().to_string()));
         }
+        let refs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        self.config_service.set_platform_values(&refs).await?;
         // 热生效：失效 sys_config 缓存（cache-aside 下次读新值）+ 重置后端缓存
         // （下次 resolve_s3_backend 按新指纹重建，旧实例 Arc 存活至在途请求结束）。
         // 旁路语义：七键已写库，刷新失败不把"保存成功"变成 5xx。

@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use garde::Validate;
-use sea_orm::{DatabaseConnection, Set};
+use sea_orm::{DatabaseConnection, Set, TransactionTrait};
 use serde::Deserialize;
 use utoipa::{IntoParams, ToSchema};
 
@@ -707,6 +707,13 @@ impl SysMsgService {
         let existing = self
             .get_channel_model_by_id(dto.channel_id, operator_tid)
             .await?;
+        // b336：改名级联的判据必须在 `into()` 转移前取好——模板按 **channel_code** 引用
+        // 渠道（`sys_msg_template.channel_code`），改码不级联则模板指向一个不存在的编码，
+        // 发送时按码查渠道得到 `channel_not_found`（通知静默丢失、无归因）。
+        // 租户维度取**行的归属租户**（不是操作者）：模板与渠道同租户才可能互相引用。
+        let old_code = existing.channel_code.clone();
+        let new_code = dto.channel_code.clone();
+        let row_tenant_id = existing.tenant_id;
         let existing_status = existing.status.clone();
         let mut am: SysMsgChannelActiveModel = existing.into();
         am.channel_name = Set(dto.channel_name);
@@ -729,8 +736,72 @@ impl SysMsgService {
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(crate::common::datetime::now_naive()));
 
-        let model = self.channel_repo.update(am).await?;
+        // b336：渠道行更新与模板改码级联**同一事务**——要么渠道和引用它的模板一起换码，
+        // 要么都不动。分两次写会出现"渠道改了、模板还指旧码"的中间断面（正是本缺陷的成因）。
+        let channel_repo = self.channel_repo.clone();
+        let operator_owned = operator.to_string();
+        let model = self
+            .channel_repo
+            .base()
+            .db()
+            .transaction::<_, SysMsgChannelModel, sea_orm::DbErr>(|txn| {
+                let channel_repo = channel_repo.clone();
+                let operator_owned = operator_owned.clone();
+                let old_code = old_code.clone();
+                let new_code = new_code.clone();
+                Box::pin(async move {
+                    let model = channel_repo.base().update_conn(txn, am).await?;
+                    if old_code != new_code {
+                        Self::cascade_template_channel_code(
+                            txn,
+                            row_tenant_id,
+                            &old_code,
+                            &new_code,
+                            Some(operator_owned.as_str()),
+                        )
+                        .await?;
+                    }
+                    Ok(model)
+                })
+            })
+            .await
+            .map_err(ServiceError::from)?;
         Ok(ChannelVo::from_model(&model))
+    }
+
+    /// 渠道编码改名级联：把**同租户**下按旧编码引用该渠道的模板一并改到新编码。
+    ///
+    /// 为什么必须有：`sys_msg_template.channel_code` 是编码字符串（不是 channel_id），
+    /// `validate_channel_exists` / 发送链路都按编码查渠道。改名不级联 ⇒ 模板成了断链，
+    /// 发送时报 `error.msg.channel_not_found`，而管理端看不出任何异常。
+    ///
+    /// 租户谓词取 `tenant_id`（渠道行的归属租户）：模板与渠道必须同租户才可能互相引用，
+    /// 只改本租户行——跨租户行同名编码属于各自租户的数据，不得被一次改名波及。
+    /// 调用方**必须**把它与渠道行更新放在同一个事务里（本函数只借用外层连接，不自己开事务）。
+    pub(crate) async fn cascade_template_channel_code<C: sea_orm::ConnectionTrait>(
+        conn: &C,
+        tenant_id: i64,
+        old_code: &str,
+        new_code: &str,
+        operator: Option<&str>,
+    ) -> Result<u64, sea_orm::DbErr> {
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        let now = crate::common::datetime::now_naive();
+        let mut am = crate::entity::sys_msg_template::ActiveModel {
+            channel_code: Set(new_code.to_string()),
+            update_time: Set(Some(now)),
+            ..Default::default()
+        };
+        if let Some(op) = operator {
+            am.update_by = Set(Some(op.to_string()));
+        }
+        let res = crate::entity::sys_msg_template::Entity::update_many()
+            .set(am)
+            .filter(TemplateColumn::TenantId.eq(tenant_id))
+            .filter(TemplateColumn::ChannelCode.eq(old_code))
+            .exec(conn)
+            .await?;
+        Ok(res.rows_affected)
     }
 
     /// 批量删除消息渠道（物理删除；被模板引用的渠道拒绝删除）
@@ -3549,6 +3620,112 @@ mod tests {",
         assert!(
             wg.find("msg:retry:").unwrap() != wg.find("webhook:retry:").unwrap(),
             "消息重试与 WebHook 重试必须分属不同键空间"
+        );
+    }
+
+    /// b336：渠道改码必须级联同租户模板；跨租户同名编码与其它编码不得被波及。
+    /// 真库（migrated_db + 迁移种子）上验证，判据是三行模板的终态各就各位。
+    #[tokio::test]
+    async fn channel_code_rename_cascades_same_tenant_templates_only() {
+        use sea_orm::ConnectionTrait;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        // 三行模板：本租户旧码（应改）、他租户同码（不得改）、本租户其它码（不得改）
+        for (tid, code, name) in [
+            (0i64, "b336-old", "own"),
+            (5i64, "b336-old", "other-tenant"),
+            (0i64, "b336-keep", "other-code"),
+        ] {
+            let sql = format!(
+                "INSERT INTO sys_msg_template (tenant_id, template_id, template_name, template_code, \
+                 channel_code, template_subject, template_content, status, create_by, create_time, \
+                 del_flag) VALUES ({tid}, NULL, '{name}', 'b336-{name}', '{code}', 's', 'c', '0', \
+                 'seed', '2026-11-25 00:00:00', '0')"
+            );
+            db.execute_unprepared(&sql).await.expect("插入模板行");
+        }
+
+        let affected = SysMsgService::cascade_template_channel_code(
+            &db,
+            0,
+            "b336-old",
+            "b336-new",
+            Some("tester"),
+        )
+        .await
+        .expect("级联改码");
+        assert_eq!(affected, 1, "只应命中本租户旧码那一行，实际 {affected}");
+
+        let rows = db
+            .query_all_raw(sea_orm::Statement::from_string(
+                db.get_database_backend(),
+                "SELECT tenant_id, template_code, channel_code, update_by FROM sys_msg_template \
+                 WHERE template_code LIKE 'b336-%' ORDER BY template_code"
+                    .to_string(),
+            ))
+            .await
+            .expect("回查模板");
+        let got: Vec<(i64, String, String, Option<String>)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.try_get::<i64>("", "tenant_id").unwrap(),
+                    r.try_get::<String>("", "template_code").unwrap(),
+                    r.try_get::<String>("", "channel_code").unwrap(),
+                    r.try_get::<Option<String>>("", "update_by").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, "b336-other-code".into(), "b336-keep".into(), None),
+                (5, "b336-other-tenant".into(), "b336-old".into(), None),
+                (
+                    0,
+                    "b336-own".into(),
+                    "b336-new".into(),
+                    Some("tester".into())
+                ),
+            ],
+            "本租户旧码行必须改到新码并留改动人；他租户同码与其它编码必须原样"
+        );
+    }
+
+    /// b336 形状锁：`edit_channel` 的渠道行更新与改码级联必须在**同一个事务闭包**里，
+    /// 且级联判据用的是改名前快照 `old_code`（不是 dto 里已覆盖的新值）。
+    /// 分开写会重新引入"渠道已改、模板仍指旧码"的中间断面。
+    #[test]
+    fn edit_channel_cascades_code_inside_one_transaction() {
+        let src = include_str!("sys_msg_service.rs");
+        let at = src
+            .find("pub async fn edit_channel(")
+            .expect("edit_channel");
+        let rest = &src[at..];
+        let end = rest.find("\n    /// 渠道编码改名级联").expect("函数尾");
+        let body = &rest[..end];
+        assert!(
+            body.contains(".transaction::<_, SysMsgChannelModel, sea_orm::DbErr>("),
+            "渠道更新与级联必须包在同一事务里"
+        );
+        let txn_at = body.find(".transaction::<").unwrap();
+        let upd_at = body.find("update_conn(txn, am)").expect("事务内渠道更新");
+        let cas_at = body
+            .find("cascade_template_channel_code(")
+            .expect("级联调用");
+        assert!(
+            txn_at < upd_at && upd_at < cas_at,
+            "级联必须在同一事务闭包内、且排在渠道行更新之后（txn<update<cascade）"
+        );
+        assert!(
+            body.contains("let old_code = existing.channel_code.clone();"),
+            "级联判据必须取 `into()` 之前的改名前快照"
+        );
+        assert!(
+            body.contains("if old_code != new_code"),
+            "编码未变时不得触发级联写"
         );
     }
 }

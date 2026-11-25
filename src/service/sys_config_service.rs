@@ -25,7 +25,7 @@
 
 use futures::future::FutureExt;
 use garde::Validate;
-use sea_orm::{ConnectionTrait, DatabaseConnection, Set, TransactionTrait};
+use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, Set, TransactionTrait};
 use serde::Deserialize;
 use std::sync::Arc;
 use utoipa::{IntoParams, ToSchema};
@@ -220,7 +220,7 @@ impl SysConfigService {
         }
     }
 
-    /// 平台设置类**定点写**（AI 六键 / 上传七键 / 存储档位）——同一语义的 SQL 全仓只此一份。
+    /// 平台设置类**定点写**（AI 六键 / 上传八键 / 存储档位）——同一语义的 SQL 全仓只此一份。
     ///
     /// 为什么收敛到这里（b83 实测的两处并存缺陷）：
     /// 1. `ai/config_service.rs` 与 `upload_config_service.rs` 各抄一份 UPDATE，前者把后端
@@ -231,25 +231,93 @@ impl SysConfigService {
     ///    `TZ: Asia/Shanghai`，本机实测同一语句差 8 小时（18:05 对 10:05）。
     ///    同一列两种口径，正是 N-16 的机制性根源。
     ///
-    /// 现在：真实后端 + 方言占位符 + 显式 `now_naive()`（与全仓时间写入同一事实源）。
+    /// b83 用「方言占位符 + 显式 `now_naive()`」修掉上面两条；b336 进一步换成
+    /// SeaORM upsert（`(tenant_id, config_key)` 冲突即更新）——方言由 ORM 生成，
+    /// 时间仍取 `now_naive()` 单源，同时补上租户谓词与"缺行不再静默成功"。
     /// 缓存失效仍由调用方负责（这两个服务各自有自己的 refreshCache 口径，本函数不越权）。
     pub async fn set_platform_value(&self, key: &str, value: &str) -> Result<(), ServiceError> {
-        // 批八十六：内部写通道同样过值域/退役闸（此前只有 HTTP 两条写路径有校验，
-        // 编排型调用（AI / OSS 配置服务）绕过 service 的 add/edit 就等于绕过闸门）
-        Self::ensure_value_writable(key, Some(value))?;
-        let db = self.config_repo.base().db();
-        let backend = db.get_database_backend();
-        db.execute_raw(crate::common::sql_dialect::stmt(
-            backend,
-            "UPDATE sys_config SET config_value = ?, update_time = ? WHERE config_key = ?",
-            [
-                value.to_string().into(),
-                crate::common::datetime::now_naive().into(),
-                key.to_string().into(),
-            ],
-        ))
+        self.set_platform_values(&[(key, value)]).await
+    }
+
+    /// 批量写平台键（`tenant_id = 0`）：**一个事务 + 逐键 upsert**。
+    ///
+    /// b336 修复三处（都在原单键 UPDATE 上）：
+    /// 1. **缺租户谓词**：`WHERE config_key = ?` 会命中所有租户的同名覆盖行——平台改一次
+    ///    `sys_config` 默认值，把租户自己覆盖的值一起覆盖掉（复合唯一域是
+    ///    `(tenant_id, config_key)`，同名是合法形态）。平台行恒为 `tenant_id = 0`。
+    /// 2. **静默空写**：`UPDATE` 影响 0 行时旧实现返回 `Ok(())`——"保存成功"但一个字没落库
+    ///    （键没有种子行 / 行被管理员删过时就是这样）。改 upsert：缺行即按 fail-closed
+    ///    治理列（`platform_only` / '0' / '0'）补建。
+    /// 3. **多键非原子**：AI 六键、上传八键是逐条调用的，中途失败留下"半应用"配置
+    ///    （例如 `enabled=true` 而 `base_url` 还空）。批量入口把整组放进一个事务。
+    ///
+    /// 值域/退役闸在**任何写之前**对全部键先跑一遍：不允许写到第三个键才发现第二个非法。
+    pub async fn set_platform_values(&self, pairs: &[(&str, &str)]) -> Result<(), ServiceError> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        for (key, value) in pairs {
+            Self::ensure_value_writable(key, Some(value))?;
+        }
+        let db = self.config_repo.base().db().clone();
+        let owned: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let now = crate::common::datetime::now_naive();
+        db.transaction::<_, (), sea_orm::DbErr>(move |txn| {
+            let owned = owned.clone();
+            Box::pin(async move {
+                for (key, value) in owned {
+                    Self::upsert_platform_row(txn, &key, &value, now).await?;
+                }
+                Ok(())
+            })
+        })
         .await
-        .map_err(|e| ServiceError::internal(&format!("写入 {key} 失败: {e}")))?;
+        .map_err(|e| ServiceError::internal(&format!("写入平台配置失败: {e}")))?;
+        Ok(())
+    }
+
+    /// 平台键 upsert（`(tenant_id, config_key)` 冲突即更新值）。
+    ///
+    /// 新增行的治理列一律取 fail-closed 缺省：`platform_only` + `tenant_editable='0'` +
+    /// `visible_to_tenant='0'`——内部写通道服务的都是平台专属键，不得因为"补建一行"
+    /// 就让租户看见/可改。
+    async fn upsert_platform_row<C: ConnectionTrait>(
+        conn: &C,
+        key: &str,
+        value: &str,
+        now: chrono::NaiveDateTime,
+    ) -> Result<(), sea_orm::DbErr> {
+        use sea_orm::sea_query::OnConflict;
+        let am = SysConfigActiveModel {
+            tenant_id: Set(0),
+            config_name: Set(Some(key.to_string())),
+            config_key: Set(key.to_string()),
+            config_value: Set(Some(value.to_string())),
+            config_type: Set(Some("N".to_string())),
+            scope: Set(Some("platform_only".to_string())),
+            tenant_editable: Set(Some("0".to_string())),
+            visible_to_tenant: Set(Some("0".to_string())),
+            create_by: Set(Some("system".to_string())),
+            create_time: Set(Some(now)),
+            update_by: Set(Some("system".to_string())),
+            update_time: Set(Some(now)),
+            ..Default::default()
+        };
+        crate::entity::sys_config::Entity::insert(am)
+            .on_conflict(
+                OnConflict::columns([ConfigColumn::TenantId, ConfigColumn::ConfigKey])
+                    .update_columns([
+                        ConfigColumn::ConfigValue,
+                        ConfigColumn::UpdateTime,
+                        ConfigColumn::UpdateBy,
+                    ])
+                    .to_owned(),
+            )
+            .exec(conn)
+            .await?;
         Ok(())
     }
 
@@ -1321,5 +1389,136 @@ mod tests {
             vec!["b229-end-onday"],
             "纯日期 end=2026-10-04 必须含当天 10:00 的行；若 end 被截成当日零点则此处为空（D1 缺陷）"
         );
+    }
+
+    /// b336：内部写通道只改**平台行**（`tenant_id = 0`），不得命中租户同名覆盖行。
+    /// 原实现 `WHERE config_key = ?` 会把租户自己覆盖的值一起改掉——一次平台保存
+    /// 覆盖全部租户（复合唯一域是 `(tenant_id, config_key)`，同名是合法形态）。
+    #[tokio::test]
+    async fn platform_write_touches_only_tenant_zero_row() {
+        use crate::repository::test_support::migrated_db;
+        use crate::shared_store::{LocalStore, SharedStore};
+        use sea_orm::ConnectionTrait;
+        use std::sync::Arc;
+
+        let db = migrated_db().await.expect("迁移后的临时库");
+        // 平台行 + 租户覆盖行（同名键）
+        for (tid, val) in [(0i64, "platform-old"), (7i64, "tenant-own")] {
+            let sql = format!(
+                "INSERT INTO sys_config (tenant_id, config_id, config_name, config_key, config_value, \
+                 config_type, scope, tenant_editable, visible_to_tenant, create_by, create_time, \
+                 update_by, update_time, remark) VALUES ({tid}, NULL, 'b336', 'b336.cross', '{val}', \
+                 'N', 'platform_default', '1', '1', 'seed', '2026-11-25 00:00:00', 'seed', \
+                 '2026-11-25 00:00:00', '')"
+            );
+            db.execute_unprepared(&sql).await.expect("插入配置行");
+        }
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let svc = SysConfigService::new(db.clone(), store);
+
+        svc.set_platform_value("b336.cross", "platform-new")
+            .await
+            .expect("平台写入");
+
+        let rows = db
+            .query_all_raw(sea_orm::Statement::from_string(
+                db.get_database_backend(),
+                "SELECT tenant_id, config_value FROM sys_config WHERE config_key = 'b336.cross' \
+                 ORDER BY tenant_id"
+                    .to_string(),
+            ))
+            .await
+            .expect("回查");
+        let got: Vec<(i64, String)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.try_get::<i64>("", "tenant_id").unwrap(),
+                    r.try_get::<String>("", "config_value").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![(0, "platform-new".into()), (7, "tenant-own".into())],
+            "平台写只许改 tenant_id=0 的行；租户覆盖值必须原样"
+        );
+    }
+
+    /// b336：缺行时 upsert 补建平台行（原 UPDATE 影响 0 行仍返回成功 = 假保存），
+    /// 且新增行治理列取 fail-closed 缺省（platform_only / 不可编辑 / 不可见）。
+    #[tokio::test]
+    async fn platform_write_upserts_missing_row_with_fail_closed_scope() {
+        use crate::repository::test_support::migrated_db;
+        use crate::shared_store::{LocalStore, SharedStore};
+        use sea_orm::ConnectionTrait;
+        use std::sync::Arc;
+
+        let db = migrated_db().await.expect("迁移后的临时库");
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let svc = SysConfigService::new(db.clone(), store);
+
+        // 键在迁移种子里不存在（不在 governance 注册表 ⇒ 值域不设限）
+        svc.set_platform_value("b336.brand.new", "v1")
+            .await
+            .expect("首次写入应补建行");
+        // 二次写入走 ON CONFLICT 更新，不得产生第二行
+        svc.set_platform_value("b336.brand.new", "v2")
+            .await
+            .expect("二次写入");
+
+        let rows = db
+            .query_all_raw(sea_orm::Statement::from_string(
+                db.get_database_backend(),
+                "SELECT tenant_id, config_value, scope, tenant_editable, visible_to_tenant \
+                 FROM sys_config WHERE config_key = 'b336.brand.new'"
+                    .to_string(),
+            ))
+            .await
+            .expect("回查");
+        assert_eq!(rows.len(), 1, "upsert 不得产生重复行");
+        let r = &rows[0];
+        assert_eq!(r.try_get::<i64>("", "tenant_id").unwrap(), 0);
+        assert_eq!(r.try_get::<String>("", "config_value").unwrap(), "v2");
+        assert_eq!(r.try_get::<String>("", "scope").unwrap(), "platform_only");
+        assert_eq!(r.try_get::<String>("", "tenant_editable").unwrap(), "0");
+        assert_eq!(r.try_get::<String>("", "visible_to_tenant").unwrap(), "0");
+    }
+
+    /// b336：批量入口在任何写之前对**全部键**过值域闸——第二个键非法时第一个键
+    /// 一个字节都不许落库（原逐条写会留下半应用配置）。
+    #[tokio::test]
+    async fn platform_batch_rejects_before_any_write() {
+        use crate::repository::test_support::migrated_db;
+        use crate::shared_store::{LocalStore, SharedStore};
+        use sea_orm::ConnectionTrait;
+        use std::sync::Arc;
+
+        let db = migrated_db().await.expect("迁移后的临时库");
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let svc = SysConfigService::new(db.clone(), store);
+
+        let err = svc
+            .set_platform_values(&[
+                ("b336.atomic.a", "written"),
+                // 该键有值域（主题名枚举），`bogus` 非法 ⇒ 整批在写之前被拒
+                ("sys.index.sideTheme", "bogus"),
+            ])
+            .await
+            .expect_err("非法值必须整批拒绝");
+        assert_eq!(err.code, 400, "值域非法应报 400: {}", err.message);
+
+        let n = db
+            .query_one_raw(sea_orm::Statement::from_string(
+                db.get_database_backend(),
+                "SELECT COUNT(*) AS c FROM sys_config WHERE config_key = 'b336.atomic.a'"
+                    .to_string(),
+            ))
+            .await
+            .expect("回查")
+            .unwrap()
+            .try_get::<i64>("", "c")
+            .unwrap();
+        assert_eq!(n, 0, "整批被拒时第一个键不得落库（半应用配置）");
     }
 }
