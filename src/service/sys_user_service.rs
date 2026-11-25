@@ -1642,6 +1642,19 @@ impl SysUserService {
                 if user_model.del_flag.as_deref() == Some("2") {
                     return Err(ServiceError::not_found(&crate::tr!("error.user.not_found")));
                 }
+                // b328：**租户边界**（此前只有数据范围、没有租户谓词）。
+                // `resolve_data_scope` 回答的是"这个人我管不管得到"，它的"全部数据"分支
+                // 对**任何** uid 都放行；跨租户目标因此能读到（掩码后的）昵称/手机号
+                // 与真实 role_ids/post_ids/dept_id——同租户管理员据此可枚举他租用户归属。
+                // `edit_user`（2210）与 `delete_user` 都已有这条判据，读侧是唯一漏网点。
+                // 平台操作者（tenant_scope=None）走 `unwrap_or(0)`，tenant_allowed(0, x) 恒真。
+                if !crate::common::tenant::tenant_allowed(
+                    tenant_scope.unwrap_or(0),
+                    user_model.tenant_id,
+                ) {
+                    // 与"不存在"同形：不给出"这个 id 属于别的租户"这一信息
+                    return Err(ServiceError::not_found(&crate::tr!("error.user.not_found")));
+                }
                 // P0-6 数据范围校验（超管短路由 resolve_data_scope 处理）
                 if let Some(op_uid) = operator_user_id {
                     let (scope_dept_ids, scope_user_id, _custom) =

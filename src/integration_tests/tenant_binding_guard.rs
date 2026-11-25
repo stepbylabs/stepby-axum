@@ -156,6 +156,35 @@ fn edit_dto(post_ids: Option<Vec<i64>>) -> UserEditDto {
     }
 }
 
+/// ⓪ b328：详情/表单回显必须拒**跨租户目标**（此前只有数据范围、没有租户谓词）。
+///
+/// 立的案：`get_user_form_data` 的可见性判据是 `resolve_data_scope`，它的"全部数据"
+/// 分支对任何 uid 都放行；而 `edit_user`/`delete_user` 都有 `tenant_allowed`——
+/// 读侧是唯一漏网点，租户管理员可据此读到他租用户的（掩码）资料与真实角色/岗位归属。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_user_form_data_rejects_cross_tenant_user() {
+    const OTHER_TENANT_USER: i64 = 9203;
+    let ctx = TestContext::new().await;
+    seed(&ctx).await;
+    insert_user(&ctx.state.db, OTHER_TENANT_USER, TID_B).await;
+    let svc = &ctx.state.user_service;
+
+    let err = svc
+        .get_user_form_data(Some(OTHER_TENANT_USER), Some(OPERATOR_USER_ID), Some(TID_A))
+        .await
+        .expect_err("跨租户用户的表单回显必须拒绝");
+    assert_eq!(
+        err.code, 404,
+        "应与他租用户不存在同形（404），实际 {}：{}",
+        err.code, err.message
+    );
+
+    // 对照：同租户目标必须放行（证明不是"一律拒绝"，断言精确归因租户维度）
+    svc.get_user_form_data(Some(TARGET_USER_ID), Some(OPERATOR_USER_ID), Some(TID_A))
+        .await
+        .expect("同租户用户的表单回显必须放行（对照）");
+}
+
 /// ① `assign_user_roles` 必须拒绝**他租户角色**与**平台角色**（跨租户提权口子）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_assign_user_roles_rejects_cross_tenant_role() {

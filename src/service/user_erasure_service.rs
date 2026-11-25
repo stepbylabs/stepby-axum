@@ -70,6 +70,13 @@ pub const ERASURE_FIELDS: &[&str] = &[
     "avatar",
     "remark",
     "loginIp",
+    // b328：**外部身份标识**必须一并清空。`scim_external_id` 是 IdP 侧的稳定标识，
+    // 留着它等于给"已注销"的人留一把可重新关联的钥匙（SCIM 再同步时按 externalId
+    // 匹配到该行即恢复身份），也是 GDPR 意义上的可再识别信息。
+    "scimExternalId",
+    // 最后登录时间与归属地区同属个人数据（与保留的审计流水是两件事：审计在 oper_log）。
+    "loginDate",
+    "countryCode",
     "password",
     "status",
     "delFlag",
@@ -375,6 +382,10 @@ impl UserErasureService {
         am.avatar = Set(None);
         am.remark = Set(None);
         am.login_ip = Set(None);
+        // b328：外部身份标识 / 最后登录时间 / 归属地区——与 ERASURE_FIELDS 同步
+        am.scim_external_id = Set(None);
+        am.login_date = Set(None);
+        am.country_code = Set(None);
         am.password = Set(None);
         am.status = Set(Some("1".to_string()));
         am.del_flag = Set(Some("2".to_string()));

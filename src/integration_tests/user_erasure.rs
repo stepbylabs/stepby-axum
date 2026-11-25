@@ -41,6 +41,15 @@ async fn insert_tenant_user(db: &DatabaseConnection, user_name: &str) -> i64 {
         del_flag: Set(Some("0".to_string())),
         login_ip: Set(Some("10.0.0.9".to_string())),
         remark: Set(Some("PII".to_string())),
+        // b328：外部身份标识 / 最后登录时间 / 归属地区——匿名化必须一并清空
+        scim_external_id: Set(Some("idp-user-abc-123".to_string())),
+        login_date: Set(Some(
+            chrono::NaiveDate::from_ymd_opt(2026, 1, 2)
+                .unwrap()
+                .and_hms_opt(3, 4, 5)
+                .unwrap(),
+        )),
+        country_code: Set(Some("CN".to_string())),
         tenant_id: Set(TID),
         create_by: Set(Some("admin".to_string())),
         ..Default::default()
@@ -207,6 +216,13 @@ async fn test_erasure_full_executes_and_is_idempotent() {
     assert_eq!(row.avatar, None);
     assert_eq!(row.remark, None);
     assert_eq!(row.login_ip, None);
+    // b328：外部身份标识（可再识别 + SCIM 可重新关联）、最后登录时间、归属地区
+    assert_eq!(
+        row.scim_external_id, None,
+        "外部身份标识必须清空（否则 IdP 再同步可按 externalId 重新关联到该行）"
+    );
+    assert_eq!(row.login_date, None, "最后登录时间属个人数据，必须清空");
+    assert_eq!(row.country_code, None, "归属地区必须清空");
     assert_eq!(row.password, None, "密码应清空（不可再登录）");
     assert_eq!(row.status.as_deref(), Some("1"), "应停用");
     assert_eq!(row.del_flag.as_deref(), Some("2"), "应软删除");

@@ -200,6 +200,11 @@ pub const PLATFORM_ONLY_PERM_PREFIXES: &[&str] = &[
     "monitor:health:",
     "monitor:operlogArchive:",
     "monitor:alert:",
+    // b328：IP 归属地库管理暴露 `mmdb_path`（服务器文件路径）、可改下载源并触发服务端
+    // 出网抓取（`POST /system/ipLocation/update`）——与已在表内的 cache/health/slowSql 同类，
+    // 是**平台级运维能力**，不是租户能力。此前漏登记 ⇒ 租户管理员可读路径、可把下载源
+    // 指向内网地址（SSRF 面）并让服务端去取。
+    "monitor:iplocation:",
     "system:backup:",
     "system:rateLimit:",
     "system:aiConfig:",
@@ -1320,8 +1325,10 @@ mod tests {
         // `m20261017_000002_platform_only_alert`（13 项），`m000001` 随之降级为历史迁移。
         // 批九十五：新增 `system:menu:`（菜单定义是全局表）⇒ 最新全量迁移推进到
         // `m20261026_000003_platform_only_menu_manage`（14 项）。
+        // 批 328：新增 `monitor:iplocation:`（服务器文件路径 + 服务端出网抓取）⇒ 最新全量
+        // 迁移推进到 `m20261125_000001_platform_only_iplocation`（15 项）。
         const LATEST_SRC: &str = include_str!(
-            "../../migration/src/migrations/m20261026_000003_platform_only_menu_manage.rs"
+            "../../migration/src/migrations/m20261125_000001_platform_only_iplocation.rs"
         );
         // 历史迁移（其项必须仍在常量中，防"常量删了但迁移还留着"的漂移）
         const M000001_SRC: &str =
