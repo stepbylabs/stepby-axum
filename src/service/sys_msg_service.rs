@@ -1494,6 +1494,51 @@ impl SysMsgService {
         Ok((template, channel))
     }
 
+    /// 落一条"通知链路未能解析"的 status='2' 待重试行（b332）。
+    ///
+    /// 用于调用方已完成前置动作（如告警的 `claim_fire` 推进 `last_fired_at`）但
+    /// 模板/渠道在**此刻**被软删/停用、`resolve_send_targets` 解析失败的场景：
+    /// 此时拿不到解析好的 template/channel，无法走 `send_resolved`（它内部也要再解析一次）。
+    /// 若只打 WARN 就返回，下一次评估在静默期内跳过 ⇒ 那次通知**永久丢失且无痕**，
+    /// 与 b325 C-2 修的"前置校验 Err 零落库"同族。这里落一条可归因的待重试行：
+    /// 管理员在发送日志页可见失败原因，配置修好后可手动重试；自动重试会因渠道仍缺失
+    /// 而按 `RetryPreconditionPolicy::FailRow` 点名失败（这是正确的归因，不是静默丢）。
+    ///
+    /// 租户取 0（平台）：告警规则本身是平台级配置（sys_alert_rule 无 tenant_id 列），
+    /// 与 b325 site 渠道测试的 tenant=0 同口径。template_code/channel_code 保留规则上
+    /// 配置的 ID 串（解析失败时它们仍是有效线索），to_addr 空（未解析出收件人）。
+    pub async fn record_unresolved_failure(
+        &self,
+        template_code: Option<String>,
+        channel_code: Option<String>,
+        reason: &str,
+        operator: &str,
+    ) -> Result<SysMsgSendLogModel, ServiceError> {
+        let now = crate::common::datetime::now_naive();
+        let am = SysMsgSendLogActiveModel {
+            tenant_id: Set(0),
+            template_code: Set(template_code),
+            channel_code: Set(channel_code),
+            to_addr: Set(String::new()),
+            subject: Set(None),
+            content: Set(None),
+            sms_params: Set(None),
+            status: Set(Some("2".to_string())),
+            retry_count: Set(Some(0)),
+            max_retry_count: Set(Some(DEFAULT_MAX_RETRY)),
+            last_error: Set(Some(reason.to_string())),
+            send_time: Set(None),
+            remark: Set(Some(format!("operator={operator}; unresolved"))),
+            create_time: Set(Some(now)),
+            ..Default::default()
+        };
+        self.send_log_repo.insert(am).await.map_err(|e| {
+            // 原文只进日志；对外复用 From<DbErr> 的脱敏单源（b259/b264 口径）。
+            tracing::error!(error = %e, "通知失败待重试行落库失败");
+            ServiceError::from(e)
+        })
+    }
+
     /// 按模板 + 渠道 + 参数直接发送，并写入发送记录
     ///
     /// 投递成功记录 status='0'；投递失败或前置校验失败都记录 status='2'（待重试）

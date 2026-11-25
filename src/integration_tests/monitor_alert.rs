@@ -876,3 +876,54 @@ async fn test_alert_send_resolved_preflight_failure_leaves_retriable_log() {
         "待重试行必须带重试上限，否则 retry_pending 永不认领：{row:?}"
     );
 }
+
+/// b332（b325 C-2 同族）：告警规则命中阈值后，若渠道/模板在 resolve_notify_route 时
+/// 已被软删/停用，claim_fire 已推进 last_fired_at 而通知一次未发——Err 臂必须落一条
+/// status='2' 待重试行才返回，否则静默期内那次通知永久丢失且无任何记录可归因。
+/// 本用例直接验证该落行能力（形状守卫另钉 resolve Err 臂确实调用它）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_alert_unresolved_route_leaves_retriable_log() {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    use crate::entity::sys_msg_send_log::{Column as LogColumn, Entity as LogEntity};
+    use crate::service::sys_msg_service::SysMsgService;
+
+    let ctx = TestContext::new().await;
+    let db = ctx.state.db.clone();
+    let svc = SysMsgService::new(
+        db.clone(),
+        ctx.state.config.clone(),
+        ctx.state.store.clone(),
+    );
+
+    let log = svc
+        .record_unresolved_failure(
+            Some("id:41".to_string()),
+            Some("id:7".to_string()),
+            "渠道已被停用（解析失败）",
+            "alert-engine",
+        )
+        .await
+        .expect("未解析失败必须落一条待重试行");
+
+    assert_eq!(log.status.as_deref(), Some("2"), "必须是待重试状态");
+    assert!(log.send_time.is_none(), "未投递不得写 send_time");
+    assert_eq!(log.retry_count, Some(0), "retry_count 从 0 起");
+    assert!(log.max_retry_count.unwrap_or(0) > 0, "必须带重试上限");
+    assert!(
+        log.last_error
+            .as_deref()
+            .is_some_and(|m| m.contains("渠道已被停用")),
+        "必须记下可归因的失败原因：{log:?}"
+    );
+    assert_eq!(log.template_code.as_deref(), Some("id:41"));
+    assert_eq!(log.channel_code.as_deref(), Some("id:7"));
+
+    let rows = LogEntity::find()
+        .filter(LogColumn::TemplateCode.eq("id:41"))
+        .filter(LogColumn::Remark.contains("unresolved"))
+        .all(&db)
+        .await
+        .expect("查询发送记录失败");
+    assert_eq!(rows.len(), 1, "必须落且仅落一条未解析失败行");
+}

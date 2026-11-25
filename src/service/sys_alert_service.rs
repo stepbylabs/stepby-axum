@@ -665,6 +665,28 @@ impl SysAlertService {
                     rule.id,
                     e.message
                 );
+                // b332（b325 C-2 同族漏网）：这里也曾只打 WARN 就返回，而 claim_fire 已推进
+                // last_fired_at ⇒ 静默期内不再评估，那次通知永久丢失且无任何发送记录可归因。
+                // 与 send_resolved 的前置校验失败一样，故障必须先落一条 status='2' 待重试行
+                // 再返回：管理员可见、配置修好后可手动重试（渠道仍缺失时自动重试会点名失败）。
+                // 解析失败的 template/channel 拿不到 code，用规则上配置的 ID 串作线索。
+                if let Err(log_err) = self
+                    .msg_service
+                    .record_unresolved_failure(
+                        rule.notify_template_id.map(|id| format!("id:{id}")),
+                        rule.notify_channel_id.map(|id| format!("id:{id}")),
+                        &e.message,
+                        "alert-engine",
+                    )
+                    .await
+                {
+                    // 落库自身失败（存储故障）无法凭空造行，诚实留痕，不吞。
+                    tracing::error!(
+                        "告警规则 id={} 通知失败待重试行落库失败: {}",
+                        rule.id,
+                        log_err.message
+                    );
+                }
                 return Some(crate::tr!(
                     "alert.evaluate.notify_unavailable",
                     reason = e.message.clone()
@@ -1265,6 +1287,12 @@ mod tests {
         assert!(
             n.contains("send_resolved(dto, route.template, route.channel"),
             "触发期必须消费配置期返回的两行（缺它 ⇒ 投递会第二次按 code 取行）"
+        );
+        // b332（b325 C-2 同族）：resolve_notify_route 的 Err 臂在 claim_fire 已推进后
+        // 若只 WARN 不落库，静默期内通知永久丢失且无痕。必须落一条 status='2' 待重试行。
+        assert!(
+            n.contains("record_unresolved_failure("),
+            "通知链路解析失败必须先落待重试行再返回（否则静默期内永久漏通知，b325 C-2 同族）"
         );
         assert!(
             !n.contains(".send(dto"),

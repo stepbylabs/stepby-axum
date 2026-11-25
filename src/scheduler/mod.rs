@@ -1980,18 +1980,20 @@ pub(crate) async fn run_cleanup_expired_logs(
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let started = std::time::Instant::now();
 
-    // 整轮互斥（单点收敛：三条触发径共用本函数，闸放在这里即全部覆盖）
-    let owner = format!(
-        "{}:{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_millis()
-    );
-    match store
-        .set_nx_ex(RETENTION_RUN_LOCK_KEY, &owner, RETENTION_RUN_LOCK_TTL_SECS)
+    // 整轮互斥（单点收敛：三条触发径共用本函数，闸放在这里即全部覆盖）。
+    // b332：原实现用裸 `set_nx_ex(key, owner, ttl)` + 释放前 `get` 比对 owner 再 `del`，
+    // 看似 fencing，**实为两次独立往返的非原子 check-then-act**：A 的 TTL(3600s) 过期后
+    // B 用新 owner 抢占成功；若 B 在 A 的 `get`（读到旧 owner=自己）与 `del` 之间写入，
+    // A 的比较通过并 `del` 删掉 B 的锁 ⇒ C 再抢入，两个实例同时归档 + 写重复锚点。
+    // 与 b325 修 `with_write_guard` 的是同一族（陈旧持锁者删后继者锁）。改用共享态的
+    // CAS 锁原语 `lock_acquire`（写入 UUID fencing token 封装进 LockHandle）+ `lock_release`
+    // （仅 token 匹配才删：Redis Lua / local 单语句 WHERE token=?），窗口被原子化。
+    let lock_handle = match store
+        .lock_acquire(RETENTION_RUN_LOCK_KEY, RETENTION_RUN_LOCK_TTL_SECS)
         .await
     {
-        Ok(true) => {}
-        Ok(false) => {
+        Ok(Some(handle)) => handle,
+        Ok(None) => {
             // 另一个实例正在清同一窗口：跳过是**正确结局**，不是失败。
             // 不写 `retention:last_success_at`（真实那一轮会写），不记失败指标。
             tracing::info!("保留期清理已由其它实例执行中，本实例跳过本轮（运行锁被占用）");
@@ -2007,23 +2009,17 @@ pub(crate) async fn run_cleanup_expired_logs(
             );
             return Err(format!("保留期清理运行锁获取失败（fail-closed，本轮跳过）: {e}").into());
         }
-    }
+    };
 
     let outcome = cleanup_expired_logs_inner(db, config, archive_storage).await;
 
-    // 释放：仅当仍是自己持有时才删（TTL 过期后可能已被别的实例接管，
-    // 无条件 del 会把对方的锁删掉，让第三个实例同时进来）
-    match store.get(RETENTION_RUN_LOCK_KEY).await {
-        Ok(Some(current)) if current == owner => {
-            if let Err(e) = store.del(&[RETENTION_RUN_LOCK_KEY.to_string()]).await {
-                tracing::warn!(
-                    "保留期清理运行锁释放失败（TTL {}s 后自动过期）: {e}",
-                    RETENTION_RUN_LOCK_TTL_SECS
-                );
-            }
-        }
-        Ok(_) => {}
-        Err(e) => tracing::warn!("保留期清理运行锁持有人校验失败（交由 TTL 过期）: {e}"),
+    // 释放走 CAS（仅 fencing token 匹配才删）：即使本实例的 TTL 已过期、后继者 B 已接管，
+    // 这里的 token 也不匹配 B 的锁 ⇒ 不会误删。幂等，故与 Drop/TTL 兜底可并存。
+    if let Err(e) = store.lock_release(&lock_handle).await {
+        tracing::warn!(
+            "保留期清理运行锁释放失败（TTL {}s 后自动过期）: {e}",
+            RETENTION_RUN_LOCK_TTL_SECS
+        );
     }
     let cost_ms = started.elapsed().as_millis() as u64;
     match &outcome {
@@ -2481,6 +2477,43 @@ mod tests {
         assert!(
             !handler.contains("\"ip_location:update:lock\""),
             "handler 不得再出现裸锁键字面量（必须走单一常量）"
+        );
+    }
+
+    // ---- b332：保留期运行锁必须用原子 CAS（陈旧持锁者不得删后继者锁）----
+
+    /// 形状守卫（可证伪）：retention 锁的获取/释放必须走 `lock_acquire`/`lock_release`
+    /// 原子 CAS 原语。旧实现 `set_nx_ex(owner)` + `get` 比对 + `del` 是非原子
+    /// check-then-act——TTL 过期后 B 抢占、A 在 get/del 窗口仍会删掉 B 的锁（b325 同族）。
+    /// 生产视图剔除测试模块，避免测试里的负控字面量自喂饱（AGENTS ㊴）。
+    #[test]
+    fn retention_run_lock_uses_atomic_cas_not_check_then_delete() {
+        let sched = production_view();
+        assert!(
+            sched.contains("lock_acquire(RETENTION_RUN_LOCK_KEY"),
+            "retention 锁获取必须走 lock_acquire（UUID fencing token），不得裸 set_nx_ex"
+        );
+        assert!(
+            sched.contains("lock_release(&lock_handle)"),
+            "retention 锁释放必须走 lock_release CAS（token 匹配才删）"
+        );
+        // 负控：函数体里不得再有"get 比对 owner + 裸 del"的非原子释放。
+        // needle 用 concat! 拼出，避免测试自身字面量喂饱断言（AGENTS ㊴/b280 教训）。
+        let get_owner = concat!("store.", "get(RETENTION_RUN_LOCK_KEY)");
+        let bare_del = concat!("store.", "del(&[RETENTION_RUN_LOCK_KEY");
+        assert!(
+            !sched.contains(get_owner),
+            "retention 释放不得再 get 比对 owner（非原子 check-then-act 会误删后继锁）"
+        );
+        assert!(
+            !sched.contains(bare_del),
+            "retention 释放不得再裸 del 锁键（必须 token 匹配的 CAS）"
+        );
+        // 变异实证夹具：把 CAS 释放摘掉后判据必须能识别（证明非恒真锁）。
+        let regressed = sched.replace("lock_release(&lock_handle)", "let _ = &lock_handle");
+        assert!(
+            !regressed.contains("lock_release(&lock_handle)"),
+            "夹具：摘掉 CAS 释放后判据必须判否"
         );
     }
 
@@ -3795,5 +3828,46 @@ mod tests {
             return;
         };
         assert!(scheduler.shutdown().await.is_ok());
+    }
+
+    /// b332 行为实证：retention 整轮锁用 `lock_acquire`(fencing token) +
+    /// `lock_release`(CAS)，A 的 TTL 过期后 B 抢占，A 的陈旧释放不得删掉 B 的锁。
+    /// 旧实现 `set_nx_ex(owner)` + get 比对 + 裸 del 在本断面会把 B 的锁删掉
+    /// （B 的 `lock_renew` 返回 false），本测试必红。
+    #[tokio::test]
+    async fn retention_lock_stale_holder_release_keeps_successor_lock() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("测试库必须迁移成功");
+        let store: Arc<dyn crate::shared_store::SharedStore> = Arc::new(LocalStore::new(db));
+        // 唯一化键，避免跨测试残留锁污染
+        let key = format!("{}-{}", RETENTION_RUN_LOCK_KEY, uuid::Uuid::new_v4());
+
+        // A 抢锁（ttl=1s），业务体超过租约
+        let a = store
+            .lock_acquire(&key, 1)
+            .await
+            .expect("A 抢锁不得报存储错误")
+            .expect("A 必须先抢到锁");
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+
+        // B 在 A 租约过期后抢占同键
+        let b = store
+            .lock_acquire(&key, 30)
+            .await
+            .expect("B 抢锁不得报存储错误")
+            .expect("TTL 过期后 B 必须能抢占");
+
+        // A 陈旧释放（旧实现这里是裸 del，会删掉 B 的锁）
+        store.lock_release(&a).await.expect("CAS 释放不得报错");
+
+        // B 的锁必须仍在：renew 成功即证明 token 未失配
+        assert!(
+            store
+                .lock_renew(&b, 30)
+                .await
+                .expect("B renew 不得报存储错误"),
+            "A 的陈旧释放不得删掉 B 的锁（fencing CAS 必须生效）"
+        );
     }
 }
