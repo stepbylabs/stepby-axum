@@ -251,12 +251,15 @@ impl GenTableRepository {
         let (sql, count_sql, data_values, count_values): (String, String, Vec<Value>, Vec<Value>) =
             match backend {
                 DatabaseBackend::Sqlite => {
-                    let mut base_where = "type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name NOT LIKE 'AUTHS_%'".to_string();
-                    // SQLite _cf_ 通配符误用修复：`_cf_%` 中 `_` 是单字符通配符，会误排除 xcfX 等表；
-                    // 意图为字面前缀 `_cf_`，改用 ESCAPE 转义（P1）
-                    base_where = base_where.replace(
-                        "name NOT LIKE '_cf_%'",
-                        "name NOT LIKE '!_cf!_%' ESCAPE '!'",
+                    // b335：三个排除前缀同构——`_` 在 LIKE 里是单字符通配符，
+                    // `sqlite_%` / `_cf_%` / `AUTHS_%` 都会误排除"前缀 + 任一字符"的表
+                    // （如 `AUTHSXcfg`）。b309 只修了 `_cf_`，本轮把另两个一并转义，
+                    // 三处共用 LIKE_ESCAPE_CHAR 单源，杜绝只修一处的副本漂移。
+                    let esc = crate::common::LIKE_ESCAPE_CHAR;
+                    let base_where = format!(
+                        "type='table' AND name NOT LIKE 'sqlite{esc}_%' ESCAPE '{esc}' \
+                         AND name NOT LIKE '{esc}_cf{esc}_%' ESCAPE '{esc}' \
+                         AND name NOT LIKE 'AUTHS{esc}_%' ESCAPE '{esc}'"
                     );
                     let mut where_clause = base_where;
                     let mut vals: Vec<Value> = Vec::new();
@@ -629,4 +632,41 @@ fn is_valid_identifier(s: &str) -> bool {
         return false;
     }
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+#[cfg(test)]
+mod tests {
+    /// b335：SQLite 元数据查询的三个排除前缀（`sqlite_` / `_cf_` / `AUTHS_`）同构——
+    /// `_` 是 LIKE 单字符通配符，必须逐一用 ESCAPE 转义为字面前缀，不能只修一处
+    /// （b309 只修 `_cf_`，另两处漏网）。判据扫 `base_where` 的 format! 字面量，
+    /// 三个前缀每个都必须紧跟转义符 + `ESCAPE` 子句；合成双向可证伪。
+    #[test]
+    fn sqlite_excluded_prefixes_all_escape_wildcard() {
+        let raw = include_str!("gen_table.rs");
+        let at = raw.find("let base_where = format!(").unwrap();
+        let end = raw[at..].find(");").unwrap() + at;
+        let lit = &raw[at..end];
+        for prefix in ["sqlite", "AUTHS"] {
+            let needle = format!("{prefix}{{esc}}_%");
+            assert!(
+                lit.contains(&needle),
+                "排除前缀 {prefix}_ 必须用转义符转义 `_`（否则误排除 {prefix}Xfoo 表）：{lit}"
+            );
+        }
+        assert!(
+            lit.contains("{esc}_cf{esc}_%"),
+            "_cf_ 前缀必须保持转义形态（b309）：{lit}"
+        );
+        let escapes = lit.matches("ESCAPE '{esc}'").count();
+        assert_eq!(
+            escapes, 3,
+            "三个排除前缀必须各有 ESCAPE 子句（实测 {escapes} 个）：{lit}"
+        );
+        // 变异实证（判据可证伪）：退回 b309 旧形状必须判红
+        let bad = "type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '!_cf!_%' ESCAPE '!' AND name NOT LIKE 'AUTHS_%'";
+        assert!(
+            !bad.contains("sqlite{esc}_%"),
+            "旧形状不含转义前缀，须被判红"
+        );
+    }
 }

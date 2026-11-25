@@ -243,21 +243,32 @@ impl JobVo {
 /// 成功时返回 `Some("YYYY-MM-DD HH:MM:SS")`
 /// 失败时返回 None
 ///
-/// b321：`tz` 与注册路径同源（`[scheduler].timezone`）——cron 字段按该时区墙钟解释，
-/// 展示仍是本地墙钟（b309）。两口径不同源会复现"页面显示 03:00、实际 11:00 触发"。
+/// b321：`tz` 与注册路径同源（`[scheduler].timezone`）——cron 字段按该时区墙钟解释。
+/// b335（推翻 b309 的"find_next_occurrence 给 UTC 瞬间"前提）：croner 4.0.1 的
+/// `CronDateTime::resolve_civil` 契约明确返回**入参时区墙钟**（源码用
+/// `self.timezone().from_local_datetime(&naive)`）。因此 `find_next_occurrence` 返回的
+/// `dt` 已是 `tz` 墙钟，直接格式化即可；旧实现二次 `with_timezone(&Local)` 会把展示
+/// 拖到**进程本地时区**——容器默认 TZ=UTC 时，配 `Asia/Shanghai` 的 03:00 显示成前一天
+/// 19:00，而调度器实际按 03:00 触发（"页面显示 19:00、实际 03:00 触发"，与 b321 注释
+/// 声称的"展示与注册同源"直接矛盾）。
 pub fn calc_next_valid_time(cron_str: &str, tz: chrono_tz::Tz) -> Option<String> {
+    next_valid_time_with(cron_str, tz, chrono::Utc::now())
+}
+
+/// b335：纯函数化下次执行时间，`now` 由调用方注入以便固定 base 做时区可证伪测试。
+/// `dt` 已是 `tz` 墙钟（见上文 croner 契约），直接格式化，**不再转 Local**。
+pub fn next_valid_time_with(
+    cron_str: &str,
+    tz: chrono_tz::Tz,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
     // 与调度器装载同一解析入口（含 Quartz 归一 + `Seconds::Required`）：
     // 此前后者用默认 `Cron::from_str` 接受 5 字段，API 放行但调度器装载失败（b81 §10 N-23）。
     match crate::common::cron_compat::parse_cron(cron_str) {
         Ok(cron) => cron
-            .find_next_occurrence(&chrono::Utc::now().with_timezone(&tz), false)
+            .find_next_occurrence(&now.with_timezone(&tz), false)
             .ok()
-            // `find_next_occurrence` 给的是 UTC 瞬间，展示必须是本地墙钟（b309）
-            .map(|dt| {
-                dt.with_timezone(&chrono::Local)
-                    .format("%Y-%m-%d %H:%M:%S")
-                    .to_string()
-            }),
+            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string()),
         Err(_) => None,
     }
 }
@@ -1370,6 +1381,43 @@ mod tests {
     fn test_calc_next_valid_time_invalid() {
         let result = calc_next_valid_time("invalid cron expression", chrono_tz::UTC);
         assert!(result.is_none());
+    }
+
+    /// b335：cron 下次执行时间的展示必须是**配置时区墙钟**（与调度器 `find_next_occurrence`
+    /// 语义同源），不得二次转进程 Local。固定 base + 配置 `America/New_York`（与本机
+    /// Local=GMT+8 明确不同），当前实现若退回 `with_timezone(&Local)` 会显示 16:00 ⇒ 本测红。
+    #[test]
+    fn next_valid_time_is_configured_timezone_wall_clock_not_process_local() {
+        use chrono::TimeZone;
+        let now = chrono::Utc
+            .with_ymd_and_hms(2026, 11, 25, 12, 0, 0)
+            .unwrap();
+        let ny = chrono_tz::America::New_York;
+        // croner 返回入参时区墙钟：now 在 NY 是 07:00，下次 03:00 是次日 11-26 03:00 NY。
+        assert_eq!(
+            next_valid_time_with("0 0 3 * * *", ny, now).as_deref(),
+            Some("2026-11-26 03:00:00"),
+            "展示必须是 [scheduler].timezone 墙钟；若显示 16:00 说明二次转了进程 Local（TZ=UTC 部署会错）"
+        );
+        // 反证：同一 instant 转 GMT+8 是 16:00，与期望不同 ⇒ 断言不是恒真。
+        let as_local_naive = now
+            .with_timezone(&ny) // 07:00 NY
+            .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap());
+        assert_ne!(as_local_naive.format("%H").to_string(), "03");
+    }
+
+    /// b335 形状锁：`next_valid_time_with` 不得再用 `with_timezone(&Local)`——
+    /// croner 返回的是 tz 墙钟，二次转换会把展示拖到进程本地时区（容器 TZ=UTC 时错位 8h）。
+    #[test]
+    fn next_valid_time_never_converts_to_process_local() {
+        let raw = include_str!("sys_job_service.rs");
+        let at = raw.find("pub fn next_valid_time_with(").unwrap();
+        let end = raw[at..].find("\n}").unwrap() + at;
+        let body = &raw[at..end];
+        assert!(
+            !body.contains("with_timezone(&chrono::Local)"),
+            "展示路径不得二次 with_timezone(&Local)：croner 已返回配置时区墙钟"
+        );
     }
 
     #[test]
