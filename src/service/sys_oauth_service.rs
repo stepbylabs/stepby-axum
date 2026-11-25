@@ -392,6 +392,8 @@ pub struct SysOauthService {
     user_repo: SysUserRepository,
     user_role_repo: SysUserRoleRepository,
     user_service: SysUserService,
+    /// 共享态存储（b338：OAuth 自动建号要绑默认角色，与 `delete_role` 共用 RBAC 闸）
+    store: std::sync::Arc<dyn SharedStore>,
     /// 出站客户端可能在**宿主没有系统信任库**时构建失败（见 [`crate::common::outbound_client`]）。
     /// 原先这里是 `reqwest::Client` + `.expect(...)`，而本结构体挂在 AppState 构造里＝启动路径，
     /// 于是"零配置单文件"在 debian:*-slim 这类镜像上直接 panic 退出（v0.3.0 冒烟实测照出）。
@@ -400,13 +402,18 @@ pub struct SysOauthService {
 }
 
 impl SysOauthService {
-    pub fn new(db: DatabaseConnection, user_service: SysUserService) -> Self {
+    pub fn new(
+        db: DatabaseConnection,
+        user_service: SysUserService,
+        store: std::sync::Arc<dyn SharedStore>,
+    ) -> Self {
         Self {
             provider_repo: SysOauthProviderRepository::new(db.clone()),
             oauth_user_repo: SysOauthUserRepository::new(db.clone()),
             user_repo: SysUserRepository::new(db.clone()),
             user_role_repo: SysUserRoleRepository::new(db),
             user_service,
+            store,
             // §5.35（逐文件审计 S-B-1）：出站 Client 必须带超时——零超时会在
             // IdP/上游无响应时挂死 worker（AGENTS.md B.6 超时重试铁律）；
             // connect_timeout 5s 快速失败 + 总超时 30s 上限。
@@ -1231,6 +1238,9 @@ impl SysOauthService {
         // ① 消除跨租户角色引用；② 不越权（改绑租户管理员角色属过度授权，故按平台普通角色
         // 的菜单/数据范围语义派生）；③ `None`（租户不存在或创建失败）⇒ **不绑定**（fail-closed，
         // 绝不用平台角色兜底）。口径与租户初始化的角色菜单计算同源（`sys_tenant_service`）。
+        // b338：自动建号会绑默认角色（且可能幂等创建该角色），与 `delete_role` 共用 RBAC 闸。
+        // 抢闸必须早于 `resolve_default_role_for_tenant`——它读/建的正是父行。
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
         let default_role_id: Option<i64> =
             crate::service::sys_tenant_service::resolve_default_role_for_tenant(
                 self.user_repo.base().db(),

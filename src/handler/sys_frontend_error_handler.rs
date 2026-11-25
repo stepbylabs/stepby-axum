@@ -207,7 +207,12 @@ pub async fn clean(
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FrontendErrorStatsQuery {
+    /// 最近 N 天（未传 beginTime/endTime 时生效）
     pub days: Option<i64>,
+    /// 统计区间起点（与 endTime 成对出现；纯日期 → 当天 00:00）
+    pub begin_time: Option<String>,
+    /// 统计区间终点（含当天整天）
+    pub end_time: Option<String>,
 }
 
 /// GET /monitor/frontendError/stats
@@ -215,7 +220,9 @@ pub struct FrontendErrorStatsQuery {
     get,
     path = "/monitor/frontendError/stats",
     params(
-        ("days" = Option<i64>, Query, description = "每日趋势统计天数（默认 30）")
+        ("days" = Option<i64>, Query, description = "每日趋势统计天数（默认 30；与区间二选一）"),
+        ("beginTime" = Option<String>, Query, description = "统计区间起点（与 endTime 成对）"),
+        ("endTime" = Option<String>, Query, description = "统计区间终点（含当天整天）")
     ),
     responses(
         (status = 200, description = "查询成功", body = AjaxResult<FrontendErrorStatsVo>),
@@ -229,10 +236,33 @@ pub async fn stats(
     Query(params): Query<FrontendErrorStatsQuery>,
 ) -> Result<AjaxResult<FrontendErrorStatsVo>, AppError> {
     let days = params.days.unwrap_or(30).clamp(1, 365);
+    // b338：区间与天数二选一。只给一端属调用方拼错——静默按天数算会让前端以为
+    // "我筛了区间"，实际看的是另一个窗口（与"取不到数不得读成没有"同一条纪律）。
+    let non_empty = |v: Option<&String>| v.map(|s| !s.trim().is_empty()).unwrap_or(false);
+    let range = match (
+        non_empty(params.begin_time.as_ref()),
+        non_empty(params.end_time.as_ref()),
+    ) {
+        (true, true) => Some((
+            crate::common::datetime::parse_query_date(
+                params.begin_time.as_deref().unwrap_or_default(),
+            )?,
+            crate::common::datetime::parse_cleanup_end(
+                params.end_time.as_deref().unwrap_or_default(),
+            )?,
+        )),
+        (false, false) => None,
+        _ => {
+            return Err(crate::common::error::ServiceError::bad_request(&crate::tr!(
+                "error.frontend_error.range_partial"
+            ))
+            .into());
+        }
+    };
     let tenant_scope = crate::common::tenant::tenant_scope(operator.tenant_id());
     let vo = state
         .frontend_error_service
-        .get_stats(days, tenant_scope)
+        .get_stats(days, range, tenant_scope)
         .await?;
     Ok(AjaxResult::success(vo))
 }

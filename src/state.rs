@@ -358,6 +358,7 @@ impl AppState {
             crate::service::sys_role_field_perm_service::SysRoleFieldPermService::new(
                 db.clone(),
                 config_service.clone(),
+                store.clone(),
             );
 
         // 多租户 Phase 3：tenant_service 提前实例化（登录闸门 + 运行时状态键 + 定向踢线），
@@ -443,7 +444,7 @@ impl AppState {
             job_service: SysJobService::new(db.clone(), job_scheduler.clone()),
             dict_service: SysDictService::new(db.clone(), store.clone()),
             config_service,
-            post_service: SysPostService::new(db.clone()),
+            post_service: SysPostService::new(db.clone(), store.clone()),
             // 操作日志 Service：启用 HMAC 防篡改链（链密钥从 JWT secret 派生，不落盘）
             oper_log_service: SysOperLogService::with_chain(
                 db.clone(),
@@ -476,11 +477,14 @@ impl AppState {
                 SysMsgService::new(db.clone(), config.clone(), store.clone()),
                 store.clone(),
             ),
-            oauth_service: SysOauthService::new(db.clone(), user_service.clone()),
+            oauth_service: SysOauthService::new(db.clone(), user_service.clone(), store.clone()),
             flow_definition_service:
                 crate::service::flow_definition_service::FlowDefinitionService::new(db.clone()),
             report_dataset_service:
-                crate::service::report_dataset_service::ReportDatasetService::new(db.clone()),
+                crate::service::report_dataset_service::ReportDatasetService::new(
+                    db.clone(),
+                    store.clone(),
+                ),
             // v4 §1.3：动态保留字 = 平台 JWT 命名空间（audience/issuer），
             // 与静态 RESERVED_CLIENT_IDS 一并在 add_client 时比对（见上方创建处）
             sso_service,

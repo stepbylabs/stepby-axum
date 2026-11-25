@@ -59,7 +59,7 @@ fn chart(chart_id: &str, dataset_id: i64) -> serde_json::Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_b224_dashboard_dataset_reference_integrity() {
     let ctx = TestContext::new().await;
-    let svc = ReportDatasetService::new(ctx.state.db.clone());
+    let svc = ReportDatasetService::new(ctx.state.db.clone(), ctx.state.store.clone());
 
     let ds = svc
         .add_dataset(

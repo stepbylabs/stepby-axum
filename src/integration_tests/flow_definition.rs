@@ -363,7 +363,7 @@ async fn test_flow_designer_tenant_gating() {
 async fn test_report_designer_tenant_gating() {
     let ctx = TestContext::new().await;
     insert_off_package_tenant(&ctx).await;
-    let svc = ReportDatasetService::new(ctx.state.db.clone());
+    let svc = ReportDatasetService::new(ctx.state.db.clone(), ctx.state.store.clone());
 
     // 租户写面：off 档 fail-closed 403
     let dto = DatasetUpsertDto {

@@ -585,6 +585,8 @@ error:
     export_empty: 没有符合条件的变更留痕可导出
   frontend_error:
     not_found: 前端异常记录不存在
+    range_invalid: 统计区间无效：开始时间不得晚于结束时间，且跨度不超过 366 天
+    range_partial: 统计区间必须同时提供开始时间与结束时间
   login_log:
     id_invalid: 日志 ID 不合法
     admin_unlock_forbidden: 不允许解锁超级管理员账号

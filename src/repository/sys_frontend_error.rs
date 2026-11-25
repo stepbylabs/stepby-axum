@@ -245,13 +245,20 @@ impl SysFrontendErrorRepository {
     /// 多租户：`tenant_scope = Some(tid)` → 仅统计本租户；`None`（平台）→ 全量。
     pub async fn stats_by_source(
         &self,
+        begin: chrono::NaiveDateTime,
+        end: chrono::NaiveDateTime,
         tenant_scope: Option<i64>,
     ) -> Result<Vec<(String, i64)>, DbErr> {
         use sea_orm::sea_query::Expr;
+        // b338：来源分布与趋势线必须描述**同一个窗口**。原实现不带时间条件（全量），
+        // 于是"最近 7 天趋势"旁边的"来源分布"实际统计的是建库以来所有错误——两个数字
+        // 互相矛盾时，值班无法判断该信哪一个。
         let mut query = SysFrontendError::find()
             .select_only()
             .column(Column::Source)
-            .column_as(Expr::col(Column::Id).count(), "cnt");
+            .column_as(Expr::col(Column::Id).count(), "cnt")
+            .filter(Column::CreateTime.gte(begin))
+            .filter(Column::CreateTime.lte(end));
         if let Some(t) = tenant_scope {
             query = query.filter(Column::TenantId.eq(t));
         }
@@ -269,40 +276,40 @@ impl SysFrontendErrorRepository {
     /// 多租户：`tenant_scope = Some(tid)` → 仅统计本租户；`None`（平台）→ 全量。
     pub async fn stats_daily_errors(
         &self,
-        days: i64,
+        begin_time: chrono::NaiveDateTime,
+        end_time: chrono::NaiveDateTime,
         tenant_scope: Option<i64>,
     ) -> Result<Vec<(String, i64)>, DbErr> {
         use chrono::Duration;
         use std::collections::HashMap;
-        let today = crate::common::datetime::today_utc();
-        let start = today - Duration::days(days - 1);
-        let begin_time = start.and_time(chrono::NaiveTime::MIN);
+        let start = begin_time.date();
+        let days = (end_time.date() - start).num_days() + 1;
         let db = self.base.db();
         let backend = db.get_database_backend();
         // 租户过滤后缀（单占位符，便于三方言复用）
         let tenant_clause = match (backend, tenant_scope) {
-            (DatabaseBackend::Postgres, Some(_)) => " AND $2 = tenant_id",
+            (DatabaseBackend::Postgres, Some(_)) => " AND $3 = tenant_id",
             (_, Some(_)) => " AND ? = tenant_id",
             (_, None) => "",
         };
-        let mut values: Vec<sea_orm::Value> = vec![begin_time.into()];
+        let mut values: Vec<sea_orm::Value> = vec![begin_time.into(), end_time.into()];
         if let Some(t) = tenant_scope {
             values.push(t.into());
         }
         let sql = match backend {
             DatabaseBackend::Sqlite => format!(
                 "SELECT strftime('%Y-%m-%d', create_time) AS d, COUNT(*) AS c \
-                 FROM sys_frontend_error WHERE create_time >= ? AND level='error'{tenant_clause} \
+                 FROM sys_frontend_error WHERE create_time >= ? AND create_time <= ? AND level='error'{tenant_clause} \
                  GROUP BY d ORDER BY d ASC"
             ),
             DatabaseBackend::Postgres => format!(
                 "SELECT TO_CHAR(create_time, 'YYYY-MM-DD') AS d, COUNT(*) AS c \
-                 FROM sys_frontend_error WHERE create_time >= $1 AND level='error'{tenant_clause} \
+                 FROM sys_frontend_error WHERE create_time >= $1 AND create_time <= $2 AND level='error'{tenant_clause} \
                  GROUP BY d ORDER BY d ASC"
             ),
             DatabaseBackend::MySql => format!(
                 "SELECT DATE_FORMAT(create_time, '%Y-%m-%d') AS d, COUNT(*) AS c \
-                 FROM sys_frontend_error WHERE create_time >= ? AND level='error'{tenant_clause} \
+                 FROM sys_frontend_error WHERE create_time >= ? AND create_time <= ? AND level='error'{tenant_clause} \
                  GROUP BY d ORDER BY d ASC"
             ),
             backend => unreachable!("unknown backend: {backend:?}"),

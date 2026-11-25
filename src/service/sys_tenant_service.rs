@@ -1337,6 +1337,9 @@ impl SysTenantService {
                 value = status
             )));
         }
+        // b338：建租户会创建管理员角色并写 `sys_role_menu` / `sys_user_role`，
+        // 与 `delete_menu` / `delete_role` 共用 RBAC 闸（否则"新角色授已删菜单"可落库）。
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
         let init_password = generate_init_password();
         let password_hash =
             crate::utils::password::encrypt_password(&init_password).map_err(|e| {

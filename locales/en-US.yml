@@ -585,6 +585,8 @@ error:
     export_empty: No audit change records match the export criteria
   frontend_error:
     not_found: Frontend error record not found
+    range_invalid: 'Invalid stats range: start must not be after end, and the span must not exceed 366 days'
+    range_partial: Stats range requires both beginTime and endTime
   login_log:
     id_invalid: Invalid log ID
     admin_unlock_forbidden: Cannot unlock the super administrator account

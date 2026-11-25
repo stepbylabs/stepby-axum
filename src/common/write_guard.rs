@@ -82,6 +82,128 @@ pub fn nav_tree_key(tenant_id: i64) -> String {
     format!("{LOCK_PREFIX}nav:tree:{tenant_id}")
 }
 
+/// RBAC 父子关联写闸（b338）：全局一把，覆盖「父资源软删 ↔ 子关联写入」三类族：
+///
+/// - 角色 ↔ `sys_user_role` / `sys_role_menu` / `sys_role_field_perm`
+/// - 岗位 ↔ `sys_user_post`
+/// - 菜单 ↔ `sys_role_menu` / `sys_role_field_perm`
+///
+/// 立案：删除侧的子关联预检已经在事务内（M-1/R12/C-05 三次修复），但写入侧**不看**同一把
+/// 互斥 ⇒ 删除方"查计数=0 → 软删 → 提交"与写入方"插关联"可以交错，留下指向已删父行的
+/// 孤儿绑定。孤儿不会提权（父行已不可见），但它**静默改变**用户/角色的实际授权面，
+/// 且用户无法自查（界面只显示少了一个岗位/角色）。
+///
+/// 为什么**全局一把**而不是按租户或按父 id 分片：① 批量删除可跨租户（平台操作者），
+/// 按租户分片会让两批操作各持一把键互不互斥；② 写入方只知道"父 id 集合"，删除方也是
+/// 集合，按 id 分片要排序多锁才不死锁，管理面低频写换不到吞吐（与 b337 `JOB_SCHED_GATE`
+/// 同一取舍）。临界区是一次事务 + 几次内存失效，毫秒级。
+pub fn rbac_bind_key() -> String {
+    format!("{LOCK_PREFIX}rbac:bind")
+}
+
+/// 数据集引用写闸（b338）：`save_dashboard` 的「校验引用 → 写入」与 `remove_dataset` 的
+/// 「扫描引用 → 删除」必须互斥。
+///
+/// `layout_json` 是 JSON，数据库无法用外键表达"图表引用的 datasetId 必须存在"；删除侧虽然
+/// 在事务内扫描引用，但那是**非锁定读**：保存方读数据集存在 → 删除方扫不到未提交的看板 →
+/// 删除提交 → 保存方插入，终态就是一块"每张图都报数据集不存在"的看板。
+///
+/// 全局一把：数据集可被**平台看板**引用任意租户的数据行（`dataset_delete_blockers` 的
+/// `scan_all` 分支就是为此存在），按租户分片会漏掉跨租户引用。
+pub fn report_dataset_refs_key() -> String {
+    format!("{LOCK_PREFIX}report:dataset:refs")
+}
+
+/// RBAC 关联写闸的 TTL：临界区含一次事务 + 关联批量写，最大批次（100 角色）也在秒级；
+/// TTL 只是持锁方崩溃时的止损，正常路径靠 `HeldLock` 的显式/Drop 释放。
+pub const RBAC_BIND_LOCK_TTL_SECS: u64 = 60;
+
+/// 数据集引用闸 TTL：删除侧要扫描全部看板的 `layout_json`（平台看板数量级百），
+/// 仍属秒级；TTL 只兜崩溃。
+pub const REPORT_DATASET_REFS_TTL_SECS: u64 = 60;
+
+/// 抢 RBAC 关联写闸（b338）。**必须在任何子关联读写之前调用**，`HeldLock` 存活到函数结束。
+///
+/// 退避 3 × 200ms 再 429：`HeldLock` 的释放是 CAS 异步收尾，"删完立刻授"这种正常序列
+/// 会撞上一个还在收尾的键（b337 审计链实测同形）。生产语义仍是 429 可重试，不退让；
+/// 退避只是把"用户点得快"从失败里摘出去。
+///
+/// 约束：**被本闸覆盖的入口不得相互调用**（同一任务二次抢锁会退避后 429）。当前调用面
+/// 都是互不嵌套的独立管理入口；新增调用方前先确认调用链，或把内层改为直接调仓储。
+pub async fn acquire_rbac_bind(
+    store: &Arc<dyn SharedStore>,
+) -> Result<HeldLock<dyn SharedStore>, ServiceError> {
+    for attempt in 0..3u64 {
+        match store
+            .lock_acquire(&rbac_bind_key(), RBAC_BIND_LOCK_TTL_SECS)
+            .await
+        {
+            Ok(Some(handle)) => return Ok(HeldLock::new(store.clone(), handle)),
+            Ok(None) if attempt < 2 => {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            Ok(None) => {
+                tracing::info!(lock = %rbac_bind_key(), "RBAC 关联写闸被占用，拒绝并发请求");
+                return Err(ServiceError::new(
+                    429,
+                    crate::tr!("error.common.concurrent_conflict"),
+                ));
+            }
+            Err(e) => {
+                tracing::error!(lock = %rbac_bind_key(), error = %e, "RBAC 关联写闸不可用（fail-closed）");
+                return Err(ServiceError::new(
+                    503,
+                    crate::tr!("error.common.concurrent_guard_unavailable"),
+                ));
+            }
+        }
+    }
+    // 循环内三条分支都 return，走到这里只可能是常量被改成 0；不 panic（生产码禁裸兜底臂），
+    // 按"闸忙"拒绝，保持与 attempt 用尽同一语义。
+    Err(ServiceError::new(
+        429,
+        crate::tr!("error.common.concurrent_conflict"),
+    ))
+}
+
+/// 抢数据集引用闸（b338）：三档语义与 [`acquire_rbac_bind`] 同口径（占用 ⇒ 退避后 429，
+/// 存储不可用 ⇒ 503 fail-closed）。
+pub async fn acquire_report_dataset_refs(
+    store: &Arc<dyn SharedStore>,
+) -> Result<HeldLock<dyn SharedStore>, ServiceError> {
+    for attempt in 0..3u64 {
+        match store
+            .lock_acquire(&report_dataset_refs_key(), REPORT_DATASET_REFS_TTL_SECS)
+            .await
+        {
+            Ok(Some(handle)) => return Ok(HeldLock::new(store.clone(), handle)),
+            Ok(None) if attempt < 2 => {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            Ok(None) => {
+                tracing::info!(lock = %report_dataset_refs_key(), "数据集引用闸被占用，拒绝并发请求");
+                return Err(ServiceError::new(
+                    429,
+                    crate::tr!("error.common.concurrent_conflict"),
+                ));
+            }
+            Err(e) => {
+                tracing::error!(lock = %report_dataset_refs_key(), error = %e, "数据集引用闸不可用（fail-closed）");
+                return Err(ServiceError::new(
+                    503,
+                    crate::tr!("error.common.concurrent_guard_unavailable"),
+                ));
+            }
+        }
+    }
+    // 循环内三条分支都 return，走到这里只可能是常量被改成 0；不 panic（生产码禁裸兜底臂），
+    // 按"闸忙"拒绝，保持与 attempt 用尽同一语义。
+    Err(ServiceError::new(
+        429,
+        crate::tr!("error.common.concurrent_conflict"),
+    ))
+}
+
 /// 录制回放启动闸：按**录制**分片（`recording_id` 是全局主键，平台代管与租户自管
 /// 天然落同一条键）。互斥的是「查 running → 建任务 → 落运行行」这个决定，不是执行段——
 /// 运行行落库即释放，后续请求由 `find_running_run_of` 的 409 接管（b174 / N-172-A）。

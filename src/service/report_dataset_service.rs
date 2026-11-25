@@ -258,11 +258,16 @@ impl Default for DashboardQueryDto {
 #[derive(Clone)]
 pub struct ReportDatasetService {
     db: DatabaseConnection,
+    /// 共享态存储（b338：数据集引用闸 `report_dataset_refs_key`）
+    store: std::sync::Arc<dyn crate::shared_store::SharedStore>,
 }
 
 impl ReportDatasetService {
-    pub fn new(db: DatabaseConnection) -> Self {
-        Self { db }
+    pub fn new(
+        db: DatabaseConnection,
+        store: std::sync::Arc<dyn crate::shared_store::SharedStore>,
+    ) -> Self {
+        Self { db, store }
     }
 
     fn ensure_access(&self, tenant_id: i64, operator_tid: i64) -> Result<(), ServiceError> {
@@ -525,6 +530,10 @@ impl ReportDatasetService {
         if dataset_ids.is_empty() {
             return Ok(());
         }
+        // b338：引用扫描与删除必须与「大屏保存的校验 + 写入」互斥（见 write_guard 说明）。
+        // 闸在事务之前抢、函数结束时释放——覆盖「扫描引用 → 级联 → 提交」整窗。
+        let _refs_guard =
+            crate::common::write_guard::acquire_report_dataset_refs(&self.store).await?;
         // B-1：批量软删收敛进单事务——中途失败不得留下"部分已删部分未删"的半成品。
         // b71 N+1 治理：原循环逐条 find_by_id + update（2N 次往返），收敛为事务内
         // 一次 is_in 批查 + 按入参顺序逐条 ensure_access（报错顺序不变）+ 单条批量 UPDATE。
@@ -811,6 +820,11 @@ impl ReportDatasetService {
         }
         // 形态校验（与权限无关）：charts 必须是数组、每张图必须有正整数 datasetId
         let chart_refs = parse_chart_refs(&dto.layout_json)?;
+        // b338：引用校验与写入必须与数据集删除互斥。校验是普通 SELECT，写入是另一条
+        // 自动提交语句——中间没有事务，删除方可以在两者之间提交，让这块看板"生下来就
+        // 引用一个已删数据集"（`layout_json` 是 JSON，数据库无法用外键兜底）。
+        let _refs_guard =
+            crate::common::write_guard::acquire_report_dataset_refs(&self.store).await?;
         let now = crate::common::datetime::now_naive();
         if let Some(dashboard_id) = dto.dashboard_id {
             let m = ReportDashboardEntity::find_by_id(dashboard_id)
@@ -2015,7 +2029,9 @@ mod tests {
             .await
             .expect("插入数据集");
         }
-        let svc = ReportDatasetService::new(db);
+        let store: std::sync::Arc<dyn crate::shared_store::SharedStore> =
+            std::sync::Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = ReportDatasetService::new(db, store);
 
         let (rows, total) = svc
             .get_dataset_page(
@@ -2094,7 +2110,9 @@ mod tests {
             .await
             .expect("插入大屏");
         }
-        let svc = ReportDatasetService::new(db);
+        let store: std::sync::Arc<dyn crate::shared_store::SharedStore> =
+            std::sync::Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = ReportDatasetService::new(db, store);
         let (rows, total) = svc
             .get_dashboard_page(DashboardQueryDto::default(), 0)
             .await

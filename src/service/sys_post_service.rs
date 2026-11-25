@@ -119,13 +119,19 @@ const SORTABLE_COLUMNS: &[(&str, PostColumn)] = &[
 pub struct SysPostService {
     post_repo: SysPostRepository,
     user_post_repo: SysUserPostRepository,
+    /// 共享态存储（b338：RBAC 关联写闸 `rbac_bind_key`）
+    store: std::sync::Arc<dyn crate::shared_store::SharedStore>,
 }
 
 impl SysPostService {
-    pub fn new(db: DatabaseConnection) -> Self {
+    pub fn new(
+        db: DatabaseConnection,
+        store: std::sync::Arc<dyn crate::shared_store::SharedStore>,
+    ) -> Self {
         Self {
             post_repo: SysPostRepository::new(db.clone()),
             user_post_repo: SysUserPostRepository::new(db),
+            store,
         }
     }
 
@@ -378,6 +384,9 @@ impl SysPostService {
         // b131：重复 id 归一到循环之前——否则第二轮 `find_active_by_id_conn` 读到
         // 上一轮刚软删的行，整批 404 + 零删除（真机取证 `DELETE /system/post/974,974`）。
         let post_ids = crate::common::batch_ids::dedupe_preserving_order(&post_ids);
+        // b338：与 `add_user` / `edit_user` 写 `sys_user_post` 互斥（见 write_guard 说明）。
+        // 闸在事务之前抢、函数结束时释放，覆盖「预检关联 → 批量软删 → 提交」整窗。
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
         // 事务保证：预检 + 批量软删除原子化（预检移入事务内，消除 TOCTOU 竞态 C-05），审计留痕同事务
         let post_repo = self.post_repo.clone();
         let user_post_repo = self.user_post_repo.clone();
@@ -504,7 +513,9 @@ mod tests {
             );
             db.execute_unprepared(&sql).await.expect("插入岗位测试行");
         }
-        let svc = SysPostService::new(db.clone());
+        let store: std::sync::Arc<dyn crate::shared_store::SharedStore> =
+            std::sync::Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysPostService::new(db.clone(), store);
         let map = svc
             .tenant_ids_by_post_ids(&[9101, 9102, 9103, 9104, 9999])
             .await

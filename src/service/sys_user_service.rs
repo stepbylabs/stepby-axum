@@ -2016,6 +2016,10 @@ impl SysUserService {
                 "error.common.forbidden"
             )));
         }
+        // b338：**关联写闸必须早于所有"父行存在性/归属"校验**——校验读到的父行在
+        // 抢闸之前可能已被并发删除，那种"先校验后抢闸"等于把同一竞态又搬回闸外。
+        // 闸覆盖「角色/岗位/部门校验 → 插入主行 → 写三类关联 → 提交」。
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
         // 越权防护：不允许跨租户授角色 / 绑定兼职部门 / 绑定岗位
         self.ensure_roles_tenant_allowed(operator_tid, dto.role_ids.as_deref())
             .await?;
@@ -2276,6 +2280,10 @@ impl SysUserService {
                 "error.common.forbidden"
             )));
         }
+        // b338：**关联写闸必须早于所有"父行存在性/归属"校验**——校验读到的父行在
+        // 抢闸之前可能已被并发删除，那种"先校验后抢闸"等于把同一竞态又搬回闸外。
+        // 闸覆盖「角色/岗位/部门校验 → 插入主行 → 写三类关联 → 提交」。
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
         // 越权防护：不允许跨租户授角色 / 绑定兼职部门 / 绑定岗位
         self.ensure_roles_tenant_allowed(operator_tid, dto.role_ids.as_deref())
             .await?;
@@ -3047,6 +3055,11 @@ impl SysUserService {
                 "error.user.admin_role_forbidden"
             )));
         }
+
+        // b338：角色绑定写入与 `delete_role` 共用一把闸（否则"查无绑定 → 软删 → 提交"与
+        // 本入口的"删旧绑定 → 插新绑定"可交错，留下指向已删角色的孤儿行）。
+        // 抢闸必须早于下面所有"角色层级/归属"校验——那些校验读的正是父行。
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
 
         // 垂直越权校验（P0-R81-005 / REGRESS-002）：待分配角色不得高于 operator
         self.check_vertical_auth_by_role_ids(operator_user_id, &role_ids)

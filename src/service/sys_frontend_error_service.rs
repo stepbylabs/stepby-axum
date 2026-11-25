@@ -503,24 +503,49 @@ impl SysFrontendErrorService {
         Ok(result.rows_affected)
     }
 
-    /// 概览统计：来源分布 + 最近 days 天每日 error 数
+    /// 概览统计：来源分布 + 每日 error 数（**同一窗口**）
     ///
+    /// `range = Some((begin, end))`：跟随页面列表的时间筛选（b338，结束时间含当天整天）；
+    /// `None`：最近 `days` 天（从今天往前推，含今天）。
     /// `tenant_scope`：租户操作者 → `Some(tid)` 仅统计本租户；平台 → `None` 全量。
     pub async fn get_stats(
         &self,
         days: i64,
+        range: Option<(chrono::NaiveDateTime, chrono::NaiveDateTime)>,
         tenant_scope: Option<i64>,
     ) -> Result<FrontendErrorStatsVo, ServiceError> {
+        let (begin, end) = match range {
+            Some((begin, end)) => {
+                // 跨度上限 366 天：日报表按月/季看足够，再大就变成全量扫描（本端点无分页）
+                if begin > end || (end.date() - begin.date()).num_days() >= 366 {
+                    return Err(ServiceError::bad_request(&crate::tr!(
+                        "error.frontend_error.range_invalid"
+                    )));
+                }
+                (begin, end)
+            }
+            None => {
+                let today = crate::common::datetime::today_utc();
+                let start = today - chrono::Duration::days(days.clamp(1, 365) - 1);
+                (
+                    start.and_time(chrono::NaiveTime::MIN),
+                    today.and_time(
+                        chrono::NaiveTime::from_hms_opt(23, 59, 59)
+                            .expect("23:59:59 是合法时刻常量"),
+                    ),
+                )
+            }
+        };
         let by_source = self
             .repo
-            .stats_by_source(tenant_scope)
+            .stats_by_source(begin, end, tenant_scope)
             .await?
             .into_iter()
             .map(|(source, count)| SourceCount { source, count })
             .collect();
         let daily = self
             .repo
-            .stats_daily_errors(days, tenant_scope)
+            .stats_daily_errors(begin, end, tenant_scope)
             .await?
             .into_iter()
             .map(|(date, count)| DailyErrorCount { date, count })

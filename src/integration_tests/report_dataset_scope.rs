@@ -96,7 +96,7 @@ async fn insert_tenant_dataset(ctx: &TestContext, code: &str, sql: &str) -> i64 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_b223_tenant_dataset_row_scope() {
     let ctx = TestContext::new().await;
-    let svc = ReportDatasetService::new(ctx.state.db.clone());
+    let svc = ReportDatasetService::new(ctx.state.db.clone(), ctx.state.store.clone());
     let preview = |id: i64, params: serde_json::Value, tid: i64| {
         let svc = svc.clone();
         async move {

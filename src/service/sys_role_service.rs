@@ -620,6 +620,11 @@ impl SysRoleService {
             )));
         }
 
+        // b338：角色-菜单/字段权限写入与「菜单删除」、角色本身与「用户角色绑定」共用一把闸。
+        // 抢闸早于下面所有"菜单存在/套餐白名单/可授予"校验——校验读到的父行若在抢闸前
+        // 已被并发删除，闸就白加了（b337 的"闸只串行化写、不串行化读的时点"同形）。
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+
         // §27.6 生效点①：授权菜单必须 ⊆ 租户套餐白名单（无套餐/平台租户 → 不限制）
         if let Some(ids) = dto.menu_ids.as_deref()
             && !ids.is_empty()
@@ -765,6 +770,11 @@ impl SysRoleService {
                 )));
             }
         }
+
+        // b338：角色-菜单/字段权限写入与「菜单删除」、角色本身与「用户角色绑定」共用一把闸。
+        // 抢闸早于下面所有"菜单存在/套餐白名单/可授予"校验——校验读到的父行若在抢闸前
+        // 已被并发删除，闸就白加了（b337 的"闸只串行化写、不串行化读的时点"同形）。
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
 
         // §27.6 生效点①：授权菜单必须 ⊆ 角色所属租户的套餐白名单。
         // 平台操作者（tid=0）代管租户角色时，按**角色归属租户**校验（受影响的正是它）。
@@ -913,6 +923,11 @@ impl SysRoleService {
             )));
         }
 
+        // b338：角色-菜单/字段权限写入与「菜单删除」、角色本身与「用户角色绑定」共用一把闸。
+        // 抢闸早于下面所有"菜单存在/套餐白名单/可授予"校验——校验读到的父行若在抢闸前
+        // 已被并发删除，闸就白加了（b337 的"闸只串行化写、不串行化读的时点"同形）。
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+
         // 释放唯一字段值，避免软删除后唯一索引冲突（uk_sys_role_key）
         // 软删除记录仍占用 role_key 唯一索引，导致无法重新创建同 key 角色
         let deleted_role_key =
@@ -1046,6 +1061,11 @@ impl SysRoleService {
                 "error.common.forbidden"
             )));
         }
+
+        // b338：角色-菜单/字段权限写入与「菜单删除」、角色本身与「用户角色绑定」共用一把闸。
+        // 抢闸早于下面所有"菜单存在/套餐白名单/可授予"校验——校验读到的父行若在抢闸前
+        // 已被并发删除，闸就白加了（b337 的"闸只串行化写、不串行化读的时点"同形）。
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
 
         // 批量删除：单个事务包装所有操作
         // b273：关联清理已合并为批删（role_menu/role_dept 直接走实体 delete_many，

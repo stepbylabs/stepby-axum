@@ -151,6 +151,20 @@ impl ScimGroupService {
         }
     }
 
+    /// b338：SCIM 组同步会写 `sys_user_role`，必须与角色/菜单/岗位删除共用同一把 RBAC 闸。
+    /// 外部协议只认 SCIM 状态码，故把 ServiceError 折成 429（可重试）/ 503（fail-closed）。
+    async fn lock_rbac_bind(
+        &self,
+    ) -> Result<crate::common::held_lock::HeldLock<dyn crate::shared_store::SharedStore>, ScimError>
+    {
+        crate::common::write_guard::acquire_rbac_bind(&self.store)
+            .await
+            .map_err(|e| {
+                let status = if e.code == 429 { 429 } else { 503 };
+                ScimError::new(status, e.message)
+            })
+    }
+
     fn db(&self) -> &DatabaseConnection {
         &self.db
     }
@@ -481,6 +495,7 @@ impl ScimGroupService {
         body: &serde_json::Value,
         base_url: &str,
     ) -> Result<ScimGroupResource, ScimError> {
+        let _rbac_guard = self.lock_rbac_bind().await?;
         let display_name = body
             .get("displayName")
             .and_then(|v| v.as_str())
@@ -560,6 +575,7 @@ impl ScimGroupService {
         body: &serde_json::Value,
         base_url: &str,
     ) -> Result<ScimGroupResource, ScimError> {
+        let _rbac_guard = self.lock_rbac_bind().await?;
         let m = self.find_active(id).await?;
         let display_name = body
             .get("displayName")
@@ -631,6 +647,7 @@ impl ScimGroupService {
         body: &serde_json::Value,
         base_url: &str,
     ) -> Result<ScimGroupResource, ScimError> {
+        let _rbac_guard = self.lock_rbac_bind().await?;
         let m = self.find_active(id).await?;
         let ops = body
             .get("Operations")
@@ -917,6 +934,7 @@ impl ScimGroupService {
         mapping_type: Option<String>,
         binding_target_ids: Option<Vec<i64>>,
     ) -> Result<ScimGroupAdminDetail, ScimError> {
+        let _rbac_guard = self.lock_rbac_bind().await?;
         let m = self.find_active_scoped(id, operator_tid).await?;
         if let Some(mt) = &mapping_type {
             if mt != MAPPING_ROLE && mt != MAPPING_DEPT {
@@ -1065,6 +1083,7 @@ impl ScimGroupService {
         ids: Vec<i64>,
         operator_tid: i64,
     ) -> Result<(), ScimError> {
+        let _rbac_guard = self.lock_rbac_bind().await?;
         // 去重保序：`?ids=5,5` 只应拆一次，错误点名也不重复
         // b130：换成 `common::batch_ids` 的唯一实现（原手写 `Vec::contains` 是 O(n²)）
         let unique = crate::common::batch_ids::dedupe_preserving_order(&ids);
@@ -1130,6 +1149,7 @@ impl ScimGroupService {
     /// 用户 deprovision / 删除联动：清该用户全部组成员记录 + 撤全部 scim 来源
     /// 授权与兼职记录（admin 手授保留）。
     pub async fn cleanup_user_membership(&self, user_id: i64) -> Result<(), ScimError> {
+        let _rbac_guard = self.lock_rbac_bind().await?;
         self.db()
             .transaction::<_, (), ScimError>(|txn| {
                 Box::pin(async move {

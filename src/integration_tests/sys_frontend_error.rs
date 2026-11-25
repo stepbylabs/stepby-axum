@@ -396,3 +396,98 @@ async fn it_clean_split_vital_is_atomic() {
         0
     );
 }
+
+/// b338：统计窗口必须**显式跟随**列表的日期筛选，且来源分布与趋势线同窗。
+///
+/// 原实现的两个缺陷一起钉：① `days` 是前端常量 7，页面筛了 30 天统计还是 7 天；
+/// ② `by_source` 不带时间条件（建库以来全量），与旁边的"N 天趋势"讲的是两个窗口——
+/// 两个数字互相矛盾时，值班无法判断该信哪一个。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn it_stats_window_follows_explicit_range_and_by_source_uses_same_window() {
+    use sea_orm::ConnectionTrait;
+
+    let ctx = TestContext::new().await;
+    // 窗口内 3 条（vue×2 + global×1），窗口外 1 条（用于证明 by_source 不再是全量）
+    for (source, ts) in [
+        ("vue", "2026-11-01 10:00:00"),
+        ("vue", "2026-11-01 12:00:00"),
+        ("global", "2026-11-02 09:30:00"),
+        ("vue", "2026-10-01 08:00:00"),
+    ] {
+        ctx.state
+            .db
+            .execute_unprepared(&format!(
+                "INSERT INTO sys_frontend_error (tenant_id, level, source, create_time) \
+                 VALUES (0, 'error', '{source}', '{ts}')"
+            ))
+            .await
+            .expect("插入前端错误行");
+    }
+
+    let begin = chrono::NaiveDate::from_ymd_opt(2026, 11, 1)
+        .expect("日期")
+        .and_hms_opt(0, 0, 0)
+        .expect("时刻");
+    let end = chrono::NaiveDate::from_ymd_opt(2026, 11, 2)
+        .expect("日期")
+        .and_hms_opt(23, 59, 59)
+        .expect("时刻");
+
+    let vo = ctx
+        .state
+        .frontend_error_service
+        .get_stats(7, Some((begin, end)), None)
+        .await
+        .expect("区间统计");
+    let total: i64 = vo.by_source.iter().map(|s| s.count).sum();
+    assert_eq!(
+        total, 3,
+        "来源分布必须只统计区间内（窗口外那条不得计入）: {vo:?}"
+    );
+    assert_eq!(
+        vo.by_source
+            .iter()
+            .find(|s| s.source == "vue")
+            .map(|s| s.count),
+        Some(2),
+        "vue 来源计数: {vo:?}"
+    );
+    assert_eq!(vo.daily.len(), 2, "日期轴必须覆盖区间内每一天: {vo:?}");
+    assert_eq!(
+        vo.daily.first().map(|d| d.date.as_str()),
+        Some("2026-11-01"),
+        "{vo:?}"
+    );
+    assert_eq!(
+        vo.daily.last().map(|d| d.date.as_str()),
+        Some("2026-11-02"),
+        "{vo:?}"
+    );
+
+    // 非法区间（倒挂）⇒ 400，不得静默按天数算
+    let err = ctx
+        .state
+        .frontend_error_service
+        .get_stats(7, Some((end, begin)), None)
+        .await
+        .expect_err("倒挂区间必须拒");
+    assert_eq!(err.code, 400, "{err:?}");
+
+    // 未给区间 ⇒ 最近 7 天（含今天）
+    let vo7 = ctx
+        .state
+        .frontend_error_service
+        .get_stats(7, None, None)
+        .await
+        .expect("默认窗口");
+    assert_eq!(vo7.daily.len(), 7, "默认窗口必须是 7 天: {vo7:?}");
+    assert_eq!(
+        vo7.daily.last().map(|d| d.date.clone()),
+        Some(
+            crate::common::datetime::today_utc()
+                .format("%Y-%m-%d")
+                .to_string()
+        ),
+        "默认窗口必须包含今天"
+    );
+}

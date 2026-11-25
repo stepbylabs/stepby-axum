@@ -658,6 +658,9 @@ impl SysMenuService {
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&existing, "delete_menu");
 
+        // b338：与 `add_role` / `edit_role` 的菜单授予、字段权限矩阵写入共用一把闸。
+        // 覆盖「子菜单/角色分配校验 → 软删 → 清理 sys_role_menu → 提交」整窗。
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
         let menu_repo = self.menu_repo.clone();
         let role_menu_repo = self.role_menu_repo.clone();
         let operator_owned = operator.to_string();

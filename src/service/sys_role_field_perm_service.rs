@@ -118,14 +118,21 @@ pub struct SysRoleFieldPermService {
     perm_repo: SysRoleFieldPermRepository,
     role_repo: SysRoleRepository,
     config_service: SysConfigService,
+    /// 共享态存储（b338：RBAC 关联写闸 `rbac_bind_key`）
+    store: std::sync::Arc<dyn crate::shared_store::SharedStore>,
 }
 
 impl SysRoleFieldPermService {
-    pub fn new(db: DatabaseConnection, config_service: SysConfigService) -> Self {
+    pub fn new(
+        db: DatabaseConnection,
+        config_service: SysConfigService,
+        store: std::sync::Arc<dyn crate::shared_store::SharedStore>,
+    ) -> Self {
         Self {
             perm_repo: SysRoleFieldPermRepository::new(db.clone()),
             role_repo: SysRoleRepository::new(db.clone()),
             config_service,
+            store,
             db,
         }
     }
@@ -382,6 +389,9 @@ impl SysRoleFieldPermService {
     ) -> Result<(), ServiceError> {
         let fields = field_perm_whitelist(table_key)
             .ok_or_else(|| ServiceError::bad_request(&crate::tr!("error.common.invalid_param")))?;
+        // b338：字段权限属于「角色/菜单」的子关联，与 `delete_role` / `delete_menu` 共用一把闸。
+        // 抢闸早于角色归属校验——那是"父行还存在吗"的读，闸外读到已删角色等于没保护。
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
         // 顺序契约同 get_matrix：开关链 403 先行，角色归属 404 在后
         self.ensure_enabled(operator_tid).await?;
         self.ensure_role_tenant_allowed(role_id, operator_tid)
@@ -596,7 +606,11 @@ mod tests {
     fn make_service(db: &DatabaseConnection) -> SysRoleFieldPermService {
         let store: Arc<dyn crate::shared_store::SharedStore> =
             Arc::new(LocalStore::new(db.clone()));
-        SysRoleFieldPermService::new(db.clone(), SysConfigService::new(db.clone(), store))
+        SysRoleFieldPermService::new(
+            db.clone(),
+            SysConfigService::new(db.clone(), store.clone()),
+            store,
+        )
     }
 
     /// 修改第一层平台开关（测试专用：直接改 DB 行，新 service 实例读到新值）
