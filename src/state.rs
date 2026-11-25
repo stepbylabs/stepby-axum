@@ -370,8 +370,12 @@ impl AppState {
             SysTenantDomainService::new(db.clone(), store.clone(), config.clone());
 
         // 批次 3：L3 租户自建导航服务（能力位 nav.l3 门控；复用 menu_service 的菜单树口径）
-        let tenant_nav_service =
-            SysTenantNavService::new(db.clone(), menu_service.clone(), tenant_service.clone());
+        let tenant_nav_service = SysTenantNavService::new(
+            db.clone(),
+            menu_service.clone(),
+            tenant_service.clone(),
+            store.clone(),
+        );
 
         // L3 导航仓储（`get_routers` 的加载期重组数据源，与 AuthService 共享同一 db）
         let tenant_menu_repo =

@@ -30,6 +30,7 @@
 //! 加载期重组由 `service::auth_service::apply_l3_overrides` 承担（纯函数，同一语义）。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use chrono::NaiveDateTime;
 use sea_orm::{DatabaseConnection, IntoActiveModel, Set};
@@ -49,6 +50,7 @@ use crate::repository::sys_tenant_menu::SysTenantMenuRepository;
 use crate::service::auth_service::{L3_MAX_DEPTH, prune_menu_tree_by_whitelist};
 use crate::service::sys_menu_service::SysMenuService;
 use crate::service::sys_tenant_service::SysTenantService;
+use crate::shared_store::SharedStore;
 
 /// L3 租户自建导航能力位键（注册表见 `common::features::KNOWN_FEATURES`）
 pub const FEATURE_NAV_L3: &str = "nav.l3";
@@ -307,19 +309,26 @@ pub struct SysTenantNavService {
     menu_repo: SysMenuRepository,
     menu_service: SysMenuService,
     tenant_service: SysTenantService,
+    /// 共享态存储（b337：L3 导航树写闸 `nav_tree_key`）
+    store: Arc<dyn SharedStore>,
 }
+
+/// 导航树写闸 TTL（秒）：临界区含父级上溯（全表读）+ 一次写，大租户树也只有几十行。
+const NAV_TREE_LOCK_TTL_SECS: u64 = 30;
 
 impl SysTenantNavService {
     pub fn new(
         db: DatabaseConnection,
         menu_service: SysMenuService,
         tenant_service: SysTenantService,
+        store: Arc<dyn SharedStore>,
     ) -> Self {
         Self {
             nav_repo: SysTenantMenuRepository::new(db.clone()),
             menu_repo: SysMenuRepository::new(db.clone()),
             menu_service,
             tenant_service,
+            store,
             db,
         }
     }
@@ -470,6 +479,10 @@ impl SysTenantNavService {
     // ---------- 写操作 ----------
 
     /// 新增 L3 导航行
+    ///
+    /// b337：整个「父级校验 → 查重/复活 → 落库」窗口持**该租户的导航树写闸**。
+    /// 不加闸时 `ensure_parent_valid` 读到"父行存在且未停用"，父行可以在落库前被
+    /// `remove` 删掉 ⇒ 子行挂在已删父下（`count_children` 之后再用它判删除会永远说"有子节点"）。
     pub async fn add(
         &self,
         dto: TenantNavAddDto,
@@ -478,7 +491,24 @@ impl SysTenantNavService {
     ) -> Result<SysTenantMenuVo, ServiceError> {
         let scope = self.resolve_write_scope(operator_tid).await?;
         let target_tid = effective_write_tenant(scope, dto.tenant_id)?;
+        let key = crate::common::write_guard::nav_tree_key(target_tid);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            NAV_TREE_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            self.add_locked(dto, operator, target_tid),
+        )
+        .await
+    }
 
+    /// [`Self::add`] 的闸内实现。**只能**经 `add` 调用——直接调用会绕过树写互斥。
+    async fn add_locked(
+        &self,
+        dto: TenantNavAddDto,
+        operator: &str,
+        target_tid: i64,
+    ) -> Result<SysTenantMenuVo, ServiceError> {
         // 1) 引用菜单必须存在、类型合法、启用、且 perms 非平台专属
         let ref_menu = self.load_ref_menu(dto.ref_menu_id).await?;
         // 2) 引用菜单必须在该租户的 L2 套餐白名单内
@@ -560,7 +590,32 @@ impl SysTenantNavService {
     ) -> Result<SysTenantMenuVo, ServiceError> {
         let scope = self.resolve_write_scope(operator_tid).await?;
         let row = self.load_scoped_row(scope, dto.l3_id).await?;
+        // b337：防环校验与 UPDATE 必须同闸（`menu_tree_key` / `dept_tree_key` 的第三例）。
+        // 两个并发改父各自都能上溯到根 ⇒ 提交后成环，读侧钳制会静默回退这两行的
+        // L3 覆盖，写侧 `count_children` 又让它们互相挡住删除。
+        let key = crate::common::write_guard::nav_tree_key(row.tenant_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            NAV_TREE_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            self.edit_locked(scope, dto, operator),
+        )
+        .await
+    }
 
+    /// [`Self::edit`] 的闸内实现。**只能**经 `edit` 调用——直接调用会绕过防环互斥。
+    ///
+    /// 行快照必须在闸内重读：闸外那份只用来算分片键。若拿闸外快照当 UPDATE 的基线，
+    /// 闸只串行化了写入顺序、没串行化"读的时点"——A 改排序、B 改显隐并发时，
+    /// 后进闸者的 `into_active_model()` 会把先进闸者刚写的列**按旧值回写**（丢失更新）。
+    async fn edit_locked(
+        &self,
+        scope: NavScope,
+        dto: TenantNavEditDto,
+        operator: &str,
+    ) -> Result<SysTenantMenuVo, ServiceError> {
+        let row = self.load_scoped_row(scope, dto.l3_id).await?;
         if let Some(parent_id) = dto.parent_id
             && parent_id != 0
         {
@@ -605,6 +660,30 @@ impl SysTenantNavService {
         operator_tid: i64,
     ) -> Result<i64, ServiceError> {
         let scope = self.resolve_write_scope(operator_tid).await?;
+        let row = self.load_scoped_row(scope, l3_id).await?;
+        // b337：与 add/edit 同一把键——否则「判无子 → 并发挂上子 → 删父」留下不可达孤儿
+        let key = crate::common::write_guard::nav_tree_key(row.tenant_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            NAV_TREE_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            self.remove_locked(scope, l3_id, operator),
+        )
+        .await
+    }
+
+    /// [`Self::remove`] 的闸内实现。**只能**经 `remove` 调用。
+    ///
+    /// 与 `edit_locked` 同一条理由：闸外快照只用于算分片键，删除判据（行仍存在、
+    /// 仍属该租户）必须在闸内重新取——否则"读到行 → 等闸 → 行已被他处删掉"仍会
+    /// 走到 `count_children` 上，把"不存在"报成"有子节点"。
+    async fn remove_locked(
+        &self,
+        scope: NavScope,
+        l3_id: i64,
+        operator: &str,
+    ) -> Result<i64, ServiceError> {
         let row = self.load_scoped_row(scope, l3_id).await?;
         if self
             .nav_repo
@@ -931,6 +1010,84 @@ mod tests {
         assert!(
             body.matches("nav_repo.insert(").count() == 1,
             "插入必须只有一处（在重试闭包内）"
+        );
+    }
+
+    /// b337 形状锁：`add` / `edit` / `remove` 三个写入口都必须先抢 `nav_tree_key` 闸，
+    /// 再进各自的闸内实现（`*_locked`）。
+    ///
+    /// 判"接线"而不是"调用了锁"：只包住 `edit` 是 b203 的假绿形状——`add` 与 `remove`
+    /// 各自都能与删除/改父交错，留下"父已删、子还在"或"互相当子节点、谁都删不掉"。
+    #[test]
+    fn all_nav_writes_hold_the_tree_gate_before_touching_rows() {
+        // 刀口收窄到生产码：本测试自己的源码也在 include_str! 里，全文匹配会被测试喂饱
+        // （AGENTS ㊴，与本文件 `add_wires_the_retry_helper` 同一条纪律）。
+        let src = include_str!("sys_tenant_nav_service.rs");
+        let prod = &src[..src.find("mod tests {").expect("测试模块边界必须存在")];
+        assert_eq!(
+            prod.matches("nav_tree_key(").count(),
+            3,
+            "锁键必须由 nav_tree_key 单点派生，且三个写入口各一次"
+        );
+        assert_eq!(
+            prod.matches("with_write_guard(").count(),
+            3,
+            "add / edit / remove 各一次 with_write_guard"
+        );
+
+        let body_of = |sig: &str, next: &str| -> String {
+            let at = src.find(sig).unwrap_or_else(|| panic!("找不到入口 {sig}"));
+            let end = src[at..].find(next).map(|i| i + at).unwrap_or(src.len());
+            src[at..end].to_string()
+        };
+        for (sig, next, inner) in [
+            (
+                "pub async fn add(",
+                "async fn add_locked(",
+                "self.add_locked(",
+            ),
+            (
+                "pub async fn edit(",
+                "async fn edit_locked(",
+                "self.edit_locked(",
+            ),
+            (
+                "pub async fn remove(",
+                "async fn remove_locked(",
+                "self.remove_locked(",
+            ),
+        ] {
+            let body = body_of(sig, next);
+            let gate = body
+                .find("with_write_guard(")
+                .unwrap_or_else(|| panic!("{sig} 完全没持树写闸"));
+            let call = body
+                .find(inner)
+                .unwrap_or_else(|| panic!("{sig} 未调用闸内实现 {inner}"));
+            assert!(gate < call, "{sig} 必须先抢闸再进实现（否则等于无闸）");
+            assert!(body.contains("nav_tree_key("), "{sig} 必须按租户分片取键");
+            assert!(
+                body.contains("NAV_TREE_LOCK_TTL_SECS"),
+                "{sig} 的闸必须有 TTL 租约（持锁进程崩溃后自然过期）"
+            );
+        }
+
+        // 闸内实现只允许被带闸的入口调用一次（绕过闸 = 回到修复前；同样只看生产码）
+        for name in ["add_locked", "edit_locked", "remove_locked"] {
+            assert_eq!(
+                prod.matches(&format!("self.{name}(")).count(),
+                1,
+                "{name} 只允许被带闸的入口调用一次"
+            );
+        }
+
+        // 变异自检：键函数改名后计数判据必须变红（同样只看生产码）
+        let mutated = prod.replace("nav_tree_key(", "nav:tree:");
+        assert_ne!(mutated, prod, "变异未生效：键函数名已变，须同步更新本锁");
+        assert_eq!(
+            mutated.matches("nav_tree_key(").count(),
+            0,
+            "变异：拆掉 nav_tree_key 后计数必须归零 ⇒ 判据失效"
         );
     }
 }

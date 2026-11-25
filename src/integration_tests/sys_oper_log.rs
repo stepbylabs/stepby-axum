@@ -27,6 +27,12 @@ use tower::ServiceExt;
 /// CI 慢机下异步 spawn 写入延迟高（run 38334107821 实证：同 URL 两次 create
 /// 在第二次日志落库前轮询会重复取到第一条 ⇒ id1==id2），按条数等待保证确定性，
 /// 取**最大 operId**（list 按 operId 降序 ⇒ 首条即最新）。
+/// b337：`lock:oper_chain` 是**全局**键（集成测试固定 Redis 档，整个测试二进制共用一套
+/// 键空间）。本模块多个用例会走「段切分 → 登记锚点 → 删除」，它们并行时会互相把对方挡成
+/// 429——那是生产语义（管理员可重试），在测试里却是假失败。
+/// 与 b336 的分片合并闸同一条处置：**测试侧串行临界区，生产侧不放宽**。
+static OPER_CHAIN_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn wait_operlog_by_url_n(
     ctx: &TestContext,
     expected_url: &str,
@@ -330,6 +336,8 @@ async fn it_operlog_clean_partial_range_is_rejected_and_keeps_rows() {
 /// 操作日志批量删除（正常 + 非法 id）+ 清空 + 导出。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn it_opl_delete_clean_export() {
+    // b337：与同模块其它链锁用例串行（见文件顶部 OPER_CHAIN_SERIAL 注释）
+    let _chain_serial = OPER_CHAIN_SERIAL.lock().await;
     let ctx = TestContext::new().await;
     let oper_id = create_oper_log(&ctx).await;
 
@@ -409,6 +417,8 @@ async fn it_opl_delete_clean_export() {
 /// keep 模式空转 → stats 窗口排除窗口外数据。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn it_opl_chain_anchor_retention() {
+    // b337：与同模块其它链锁用例串行（见文件顶部 OPER_CHAIN_SERIAL 注释）
+    let _chain_serial = OPER_CHAIN_SERIAL.lock().await;
     use sea_orm::ColumnTrait;
     use sea_orm::EntityTrait;
     use sea_orm::QueryFilter;
@@ -522,6 +532,8 @@ async fn it_opl_chain_anchor_retention() {
 /// 批次十九 archive 档：导出 JSONL 到存储后端 + 锚点关联对象 key + 下载端点读回。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn it_opl_archive_mode_exports_and_downloads() {
+    // b337：与同模块其它链锁用例串行（见文件顶部 OPER_CHAIN_SERIAL 注释）
+    let _chain_serial = OPER_CHAIN_SERIAL.lock().await;
     use sea_orm::EntityTrait;
 
     let ctx = TestContext::new().await;
@@ -759,6 +771,8 @@ async fn it_opl_archive_mode_exports_and_downloads() {
 /// 恒选 R 的真实前驱（R 写链时刻的链尾）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn it_opl_chain_cross_batch_removal() {
+    // b337：与同模块其它链锁用例串行（见文件顶部 OPER_CHAIN_SERIAL 注释）
+    let _chain_serial = OPER_CHAIN_SERIAL.lock().await;
     use sea_orm::ColumnTrait;
     use sea_orm::EntityTrait;
     use sea_orm::QueryFilter;
@@ -890,6 +904,8 @@ async fn anchor_rows(ctx: &TestContext) -> Vec<crate::entity::sys_log_archive_an
 /// ④ 代管行（`tenant_id=0, target_tenant_id=A`）⇒ A 可删（谓词 OR 分支未被过度收紧）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn it_opl_delete_anchor_follows_tenant_scope() {
+    // b337：与同模块其它链锁用例串行（见文件顶部 OPER_CHAIN_SERIAL 注释）
+    let _chain_serial = OPER_CHAIN_SERIAL.lock().await;
     const TA: i64 = 7_770_001; // 用例专属租户 A
     const TB: i64 = 7_770_002; // 用例专属租户 B
 
@@ -1021,6 +1037,8 @@ async fn it_opl_delete_anchor_follows_tenant_scope() {
 /// 断言 ① 清理返回 Err ② 没有新增锚点 ③ 归档目录里没有留下新对象 ④ 原始数据仍在。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn it_opl_archive_compensates_object_when_transaction_fails() {
+    // b337：与同模块其它链锁用例串行（见文件顶部 OPER_CHAIN_SERIAL 注释）
+    let _chain_serial = OPER_CHAIN_SERIAL.lock().await;
     use sea_orm::{ConnectionTrait, DatabaseBackend, EntityTrait, Statement};
 
     let ctx = TestContext::new().await;
@@ -1139,6 +1157,8 @@ async fn it_opl_archive_compensates_object_when_transaction_fails() {
 /// 判据：运行锁被别人持有时本轮必须**跳过且不删数据**；锁释放后同一窗口可正常清理。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn it_retention_cleanup_is_mutually_exclusive() {
+    // b337：与同模块其它链锁用例串行（见文件顶部 OPER_CHAIN_SERIAL 注释）
+    let _chain_serial = OPER_CHAIN_SERIAL.lock().await;
     use crate::scheduler::RETENTION_RUN_LOCK_KEY;
 
     let ctx = TestContext::new().await;

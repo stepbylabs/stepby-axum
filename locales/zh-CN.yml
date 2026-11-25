@@ -206,6 +206,7 @@ error:
     access_denied: 您拒绝了本次授权请求
     logo_uri_invalid: logo_uri 必须为 http(s) 绝对地址且不超过 500 字符
     consent_ticket_invalid: 同意票据无效或已过期，请重新发起授权
+    secret_conflict: 客户端密钥已被其他操作轮换，请刷新后重试
   file:
     delete_failed: 删除文件失败
     delete_task_failed: 删除任务失败
@@ -494,6 +495,7 @@ error:
     id_invalid: 任务 ID 不合法
     stats_window_overflow: 报表窗口日期计算溢出
     stats_window_parse: 报表窗口日期解析失败
+    status_conflict: 任务状态已被其他操作修改，请刷新后重试
   scheduler:
     operation_failed: 调度器操作失败，请联系管理员
   report:
@@ -564,6 +566,7 @@ error:
     range_both_required: 按时间范围清理必须同时提供开始日期与结束日期
     range_invalid: 开始日期不得晚于结束日期
     chain_disabled: 操作日志防篡改链未启用
+    chain_busy: 审计链正在写入，请稍后重试（本次未删除任何日志）
     anchor_not_found: 清理锚点不存在
     verify_platform_only: 链完整性校验属平台合规能力，仅平台管理员可执行
     archive_not_ready: 该锚点未关联归档对象（delete 模式清理不产生归档）

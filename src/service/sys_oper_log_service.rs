@@ -72,6 +72,10 @@ const OPER_CHAIN_LOCK_ATTEMPTS: u64 = 3;
 /// 链锁 TTL（秒）：正常链计算毫秒级完成；TTL 兜底持有者崩溃后的死锁
 const OPER_CHAIN_LOCK_TTL_SECS: u64 = 5;
 
+/// 删除路径的链锁 TTL（秒）：临界区含"窗口统计 → 段切分 → 登记锚点 → 删除"，
+/// 大表清理可达数秒；TTL 仍只是崩溃兜底，正常路径靠 HeldLock 显式（CAS）释放。
+const OPER_CHAIN_DELETE_LOCK_TTL_SECS: u64 = 30;
+
 /// 链密钥派生盐（HMAC-SHA256(jwt_secret, 盐) → 32 字节链密钥，不落盘不入日志）
 const OPER_CHAIN_KEY_INFO: &[u8] = b"stepby-oper-chain";
 
@@ -508,7 +512,12 @@ impl SysOperLogService {
             return Ok(());
         };
 
-        // 待删链行与范围内全部链行（含幸存）——段切分基准
+        // 待删链行与范围内全部链行（含幸存）——段切分基准。
+        //
+        // b337：**先持链锁再读**。段切分读到的快照必须是"挂链方不会再改"的那一份，
+        // 否则会在锚点之外留下一个已挂链又已删除的 id（verify 误报 broken，见
+        // `lock_chain_for_delete` 的交错序）。锁覆盖到事务提交为止（HeldLock 出作用域释放）。
+        let _chain_lock = self.lock_chain_for_delete().await?;
         let all_chain = self
             .oper_log_repo
             .find_chain_rows_in_range(&db, min_id, max_id)
@@ -709,6 +718,35 @@ impl SysOperLogService {
             archive = Some((storage, key));
         }
         let archive_key: Option<String> = archive.as_ref().map(|(_, key)| key.clone());
+
+        // b337：段切分与删除必须与挂链互斥（见 `lock_chain_for_delete`），且窗口统计要在
+        // **持锁后重算**——首次统计发生在归档导出之前（大表可达数十秒），期间窗口内的
+        // NULL 行可能已被挂链；用旧统计切段会把一个真实的锚点边界当成"无链行"跳过。
+        // 锁覆盖到事务提交（HeldLock 出作用域时 CAS 释放）。
+        let _chain_lock = self.lock_chain_for_delete().await?;
+        let stats = self
+            .oper_log_repo
+            .delete_window_stats(db, cond.clone())
+            .await
+            .map_err(|e| ServiceError::internal(&format!("清理窗口统计（持锁重算）失败: {}", e)))?;
+        if stats.total_rows == 0 {
+            // 归档导出期间窗口已被别的清理方删空：本卷归档没有任何锚点会指向它，
+            // 按与事务失败**同一条**补偿路径删掉（b310：无主归档不可下载、不受轮转清理）
+            if let Some((storage, key)) = archive {
+                match storage.delete(ARCHIVE_STORAGE_DIR, 0, &key).await {
+                    Ok(()) => tracing::warn!(
+                        archive_key = %key,
+                        "清理窗口已被并发清空，已补偿删除本次归档（未删除任何行）"
+                    ),
+                    Err(del) => tracing::error!(
+                        archive_key = %key,
+                        error = %del,
+                        "清理窗口已被并发清空且补偿删除归档失败——存储中留下无主归档对象，需人工清理"
+                    ),
+                }
+            }
+            return Ok(0);
+        }
 
         // 锚点段计算：**段内不得含幸存链行**（批七十四 B5 同族修复，判据与批量删除
         // 路径同源 = `segment_chain_runs`）。
@@ -1362,6 +1400,64 @@ impl SysOperLogService {
                 );
             }
         }
+    }
+
+    /// 删除路径与链写入的互斥闸（b337）：与 `attach_chain_hash` 共用 `lock:oper_chain`。
+    ///
+    /// 立案：给行 X 挂链（`attach_chain_hash` 的 UPDATE）与「删掉 X 并登记锚点」是**同一行**
+    /// 的两个写者。交错序：删除方 SELECT 时 X 的 `chain_hash` 还是 NULL（判成无链行 ⇒
+    /// 不登记锚点）→ 挂链方 UPDATE 成功（H_X 落库）→ 删除方提交，X 消失且无人认领 →
+    /// 存活行 Y 的 `chain_hash` 是按 H_X 算的，verify 却从 X 的前驱 P 直接算到 Y ⇒
+    /// **误报 broken**。verify 遇错即短路，断点之后的真篡改从此永久不可见——
+    /// 审计链最贵的失效不是报错，而是"报了错以后再也发现不了真的"。
+    ///
+    /// 三档语义（与 `common::write_guard` 同口径）：
+    /// - 链未启用 ⇒ `None`，删除照旧（`chain_hash` 恒 NULL，不存在需要认领的锚点）；
+    /// - 存储不可用 ⇒ 503 fail-closed，不放行（故障期静默关掉保护是更坏的选择）；
+    /// - 锁被占用 ⇒ 429 + 明确文案（本次**一行都没删**，可安全重试）。
+    async fn lock_chain_for_delete(
+        &self,
+    ) -> Result<Option<crate::common::held_lock::HeldLock<dyn SharedStore>>, ServiceError> {
+        let Some(ctx) = self.chain.as_ref() else {
+            return Ok(None);
+        };
+        // 与 `attach_chain_hash` 同一套退避：链写入正常路径毫秒级完成，但**释放是 CAS 的
+        // 异步收尾**（HeldLock 显式/Drop 释放），刚写完日志就点删除会撞上一个"还在收尾"的
+        // 键。单次抢不到就 429 会让"记录 + 立即清理"这种正常操作假失败（集成链路实测），
+        // 所以先按 3 × 300ms 等一轮，仍占用才拒绝。
+        let mut handle = None;
+        for _ in 0..OPER_CHAIN_LOCK_ATTEMPTS {
+            match ctx
+                .store
+                .lock_acquire(OPER_CHAIN_LOCK_KEY, OPER_CHAIN_DELETE_LOCK_TTL_SECS)
+                .await
+            {
+                Ok(Some(h)) => {
+                    handle = Some(h);
+                    break;
+                }
+                Ok(None) => {
+                    tokio::time::sleep(Duration::from_millis(OPER_CHAIN_LOCK_WAIT_MS)).await;
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "审计链锁不可用（删除请求 fail-closed 拒绝）");
+                    return Err(ServiceError::new(
+                        503,
+                        crate::tr!("error.common.concurrent_guard_unavailable"),
+                    ));
+                }
+            }
+        }
+        let Some(handle) = handle else {
+            return Err(ServiceError::new(
+                429,
+                crate::tr!("error.oper_log.chain_busy"),
+            ));
+        };
+        Ok(Some(crate::common::held_lock::HeldLock::new(
+            ctx.store.clone(),
+            handle,
+        )))
     }
 
     /// 在互斥锁内计算并回写链哈希（锁：SharedStore SETNX `lock:oper_chain`）
@@ -2561,6 +2657,97 @@ mod tests {
         assert!(
             hits4.is_empty(),
             "注释里的被禁形态不得被当成代码（prod_scan 的 Blank 口径责任）"
+        );
+    }
+
+    /// b337：清理/删除与链写入共用 `lock:oper_chain`。
+    ///
+    /// 判据是**行为**而不是"代码里出现了 lock_acquire"：预先占住同一把键（模拟挂链方
+    /// 正在写），此时清理必须 429 且**一行不删**；释放后同一次调用必须正常完成并把锚点
+    /// 登记上。只断言"调用了锁"无法证明锁在段切分之前拿到——而那正是本缺陷的要点。
+    #[tokio::test]
+    async fn clean_oper_logs_refuses_while_chain_lock_is_held() {
+        use super::OPER_CHAIN_LOCK_KEY;
+        use crate::shared_store::SharedStore;
+        use sea_orm::ConnectionTrait;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let store: std::sync::Arc<dyn SharedStore> =
+            std::sync::Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysOperLogService::with_chain(db.clone(), store.clone(), "b337-chain-secret");
+
+        // 两条已挂链 + 一条 NULL，覆盖"段切分"的真实形状（NULL 行不参与锚点）
+        db.execute_unprepared(
+            "INSERT INTO sys_oper_log (title, tenant_id, oper_time, chain_hash) VALUES              ('b337-a', 0, '2020-01-01 00:00:00', 'h-b337-a'),              ('b337-b', 0, '2020-01-01 00:00:01', NULL),              ('b337-c', 0, '2020-01-01 00:00:02', 'h-b337-c')",
+        )
+        .await
+        .expect("插入过期日志");
+
+        let count_rows = |db: sea_orm::DatabaseConnection| async move {
+            db.query_one_raw(sea_orm::Statement::from_string(
+                db.get_database_backend(),
+                "SELECT COUNT(*) AS c FROM sys_oper_log WHERE title LIKE 'b337-%'".to_string(),
+            ))
+            .await
+            .expect("计数")
+            .expect("行存在")
+            .try_get::<i64>("", "c")
+            .expect("c")
+        };
+
+        // 模拟挂链方持锁：同一把键、同一套 lock_acquire 语义
+        let held = store
+            .lock_acquire(OPER_CHAIN_LOCK_KEY, 30)
+            .await
+            .expect("lock_acquire 不得报错")
+            .expect("首次抢占必成功（LocalStore 同库表唯一键）");
+
+        let err = svc
+            .clean_oper_logs(1, None)
+            .await
+            .expect_err("链锁被持有时清理必须拒绝，不得裸删");
+        assert_eq!(
+            err.code, 429,
+            "并发语义必须是 429（本次一行未删、可安全重试），实际 {err:?}"
+        );
+        assert_eq!(
+            count_rows(db.clone()).await,
+            3,
+            "被拒绝的清理不得留下任何删除副作用"
+        );
+
+        // 释放也走 HeldLock：本文件受 `high_risk_lock_sites_use_the_guard_and_never_release_directly`
+        // 钉住，裸 lock_release 会判红（该判据把测试源码也算在采集面内）
+        let mut lease = crate::common::held_lock::HeldLock::new(store.clone(), held);
+        lease.release().await;
+        let deleted = svc
+            .clean_oper_logs(1, None)
+            .await
+            .expect("锁释放后应正常清理");
+        assert_eq!(deleted, 3, "两条链行 + 一条 NULL 行应全部删除");
+        assert_eq!(count_rows(db.clone()).await, 0);
+
+        // 锚点：两条链行构成一段（NULL 行不改变边界），必须登记且尾哈希是 h-b337-c
+        let anchor = db
+            .query_one_raw(sea_orm::Statement::from_string(
+                db.get_database_backend(),
+                "SELECT first_oper_id, last_oper_id, last_chain_hash, mode FROM sys_log_archive_anchor                  ORDER BY anchor_id DESC LIMIT 1"
+                    .to_string(),
+            ))
+            .await
+            .expect("回查锚点")
+            .expect("锚点必须登记");
+        assert_eq!(
+            anchor.try_get::<String>("", "last_chain_hash").unwrap(),
+            "h-b337-c",
+            "锚点尾哈希必须是段内最后一个**已挂链**行的哈希"
+        );
+        assert_eq!(
+            anchor.try_get::<String>("", "mode").unwrap(),
+            "delete",
+            "清理模式应记为 delete（区别于 archive）"
         );
     }
 }

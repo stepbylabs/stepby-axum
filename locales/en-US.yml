@@ -206,6 +206,7 @@ error:
     access_denied: You denied the authorization request
     logo_uri_invalid: logo_uri must be an http(s) absolute URL of at most 500 characters
     consent_ticket_invalid: Consent ticket is invalid or expired, please restart the authorization
+    secret_conflict: The client secret was rotated by another action. Please refresh and retry.
   file:
     delete_failed: Failed to delete file
     delete_task_failed: Delete task failed
@@ -494,6 +495,7 @@ error:
     id_invalid: Invalid job ID
     stats_window_overflow: Report stats window date calculation overflowed
     stats_window_parse: Report stats window start date could not be resolved
+    status_conflict: The job status was changed by another action. Please refresh and retry.
   scheduler:
     operation_failed: Scheduler operation failed, please contact the administrator
   report:
@@ -564,6 +566,7 @@ error:
     range_both_required: Range cleanup requires both a start date and an end date
     range_invalid: Start date must not be later than end date
     chain_disabled: Operation log tamper-proof chain is not enabled
+    chain_busy: The audit chain is being written; please retry shortly (no logs were deleted)
     anchor_not_found: Cleanup anchor not found
     verify_platform_only: Chain verification is a platform compliance capability, platform admins only
     archive_not_ready: This anchor has no archive object (delete-mode cleanup produces none)

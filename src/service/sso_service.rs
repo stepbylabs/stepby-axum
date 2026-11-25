@@ -2613,16 +2613,59 @@ impl SsoService {
         let previous_hash = m.client_secret_hash.clone();
         let new_secret = random_urlsafe(32);
         let new_hash = crate::utils::crypto::token_hash(&new_secret);
-        let mut am: ClientActiveModel = m.into();
-        // 读取期最多保留"一把"旧密钥：用旧摘要覆盖（而非追加），避免无界堆积。
-        am.previous_client_secret_hash = Set(Some(previous_hash));
-        am.client_secret_hash = Set(new_hash);
-        am.update_by = Set(update_by.to_string());
-        self.client_repo.update(am).await?;
+        // b337：轮换用**期望旧摘要**做 CAS。原实现"读行 → 整行 update"在并发轮换时：
+        // A、B 都读到 H0 → A 写 (current=H1, previous=H0) 返回明文 S1 → B 写
+        // (current=H2, previous=H0) 返回明文 S2 ⇒ **S1 既不是当前密钥也不在双密钥
+        // 读取期**（previous 被覆盖成 H0），A 的调用方立刻鉴权失败，而两个请求都回 200。
+        // CAS 落败方拿 409 明确要求刷新，不会拿到一把"生下来就无效"的密钥。
+        let am = ClientActiveModel {
+            previous_client_secret_hash: Set(Some(previous_hash.clone())),
+            client_secret_hash: Set(new_hash),
+            update_by: Set(update_by.to_string()),
+            ..Default::default()
+        };
+        let res = Self::update_client_if_secret_unchanged(
+            self.client_repo.base().db(),
+            pk,
+            previous_hash,
+            am,
+        )
+        .await?;
+        if res == 0 {
+            return Err(ServiceError::new(
+                409,
+                crate::tr!("error.sso.secret_conflict"),
+            ));
+        }
         Ok(SsoClientRotateResult {
             client_id,
             client_secret: new_secret,
         })
+    }
+
+    /// 仅当 `client_secret_hash` 仍等于期望值时更新客户端行（CAS），返回影响行数。
+    ///
+    /// 为什么用条件更新而不是锁：这是**单行状态机**，`UPDATE … WHERE hash=?` 在三方言
+    /// 同形且原子；引 `write_guard` 还要把 SSO 客户端读写与共享态存储耦合，
+    /// 存储抖动会额外制造一类失败面（与任务启停 CAS 同一取舍，见 b337 台账）。
+    ///
+    /// 只会写 `ActiveValue::Set` 的列（SeaORM 2 `UpdateMany::set` 遍历列时跳过
+    /// `Unchanged`/`NotSet`）——`ClientActiveModel::default()` 的其余字段保持库内现值，
+    /// 不会把整行覆盖成默认值。
+    async fn update_client_if_secret_unchanged(
+        db: &sea_orm::DatabaseConnection,
+        pk: i64,
+        expected_hash: String,
+        am: ClientActiveModel,
+    ) -> Result<u64, ServiceError> {
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        let res = crate::entity::sys_oauth_client::Entity::update_many()
+            .set(am)
+            .filter(crate::entity::sys_oauth_client::Column::SsoClientId.eq(pk))
+            .filter(crate::entity::sys_oauth_client::Column::ClientSecretHash.eq(expected_hash))
+            .exec(db)
+            .await?;
+        Ok(res.rows_affected)
     }
 
     /// **SSO D9：结束双密钥读取期**（清空 `previous_client_secret_hash`）。
@@ -2643,10 +2686,25 @@ impl SsoService {
                 "error.sso.client_not_found"
             )));
         }
-        let mut am: ClientActiveModel = m.into();
+        let mut am: ClientActiveModel = m.clone().into();
         am.previous_client_secret_hash = Set(None);
         am.update_by = Set(update_by.to_string());
-        self.client_repo.update(am).await?;
+        // b337：与轮换同一把 CAS——清空"过渡期旧密钥"时若客户端已被并发轮换
+        // （`client_secret_hash` 已变），直接清空会把**新一轮刚写入的 previous** 抹掉
+        // （旧密钥立刻失效、RP 断服）。落败方 409 要求刷新，由用户确认当前状态再操作。
+        let cleared = Self::update_client_if_secret_unchanged(
+            self.client_repo.base().db(),
+            pk,
+            m.client_secret_hash.clone(),
+            am,
+        )
+        .await?;
+        if cleared == 0 {
+            return Err(ServiceError::new(
+                409,
+                crate::tr!("error.sso.secret_conflict"),
+            ));
+        }
         Ok(())
     }
 
@@ -3531,6 +3589,104 @@ fn random_urlsafe(bytes_len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// b337：并发轮换的 **CAS 落败判据**。
+    ///
+    /// 两个请求读到同一份旧摘要 H0（这就是并发时真实发生的"同一快照"）：A 先写
+    /// (current=H1, previous=H0) 并返回 S1，B 随后拿着同一份 H0 也必须落败——否则 B 会把
+    /// previous 覆盖成 H0，S1 变成"既不是当前密钥、也不在双密钥读取期"，配置了 S1 的 RP
+    /// 立即断服，而两个请求都回 200（缺陷原形）。
+    #[tokio::test]
+    async fn stale_rotation_loses_the_cas_and_keeps_the_winner_secret_valid() {
+        use sea_orm::ActiveModelTrait;
+        use sea_orm::ConnectionTrait;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let h0 = crate::utils::crypto::token_hash("S0");
+        let row = crate::entity::sys_oauth_client::ActiveModel {
+            client_id: Set("b337-cas-client".into()),
+            client_secret_hash: Set(h0.clone()),
+            id_token_secret: Set("b337-id-token-secret".into()),
+            id_token_alg: Set("HS256".into()),
+            subject_type: Set("public".into()),
+            client_name: Set("b337-cas".into()),
+            logo_uri: Set(String::new()),
+            redirect_uris: Set("https://rp.example/cb".into()),
+            scopes: Set("openid".into()),
+            grant_types: Set("authorization_code".into()),
+            consent_required: Set("0".into()),
+            enabled: Set("0".into()),
+            tenant_id: Set(0),
+            create_by: Set("seed".into()),
+            update_by: Set("seed".into()),
+            del_flag: Set("0".into()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("插入客户端");
+        let pk = row.sso_client_id;
+
+        let mk = |cur: &str, prev: &str, by: &str| ClientActiveModel {
+            previous_client_secret_hash: Set(Some(prev.to_string())),
+            client_secret_hash: Set(cur.to_string()),
+            update_by: Set(by.to_string()),
+            ..Default::default()
+        };
+        let h1 = crate::utils::crypto::token_hash("S1");
+        let h2 = crate::utils::crypto::token_hash("S2");
+
+        assert_eq!(
+            SsoService::update_client_if_secret_unchanged(
+                &db,
+                pk,
+                h0.clone(),
+                mk(&h1, &h0, "alice")
+            )
+            .await
+            .expect("CAS A"),
+            1,
+            "期望旧摘要匹配时应跃迁成功"
+        );
+        assert_eq!(
+            SsoService::update_client_if_secret_unchanged(&db, pk, h0.clone(), mk(&h2, &h0, "bob"))
+                .await
+                .expect("CAS B"),
+            0,
+            "陈旧快照必须落败（否则胜者的新密钥会被挤出双密钥期）"
+        );
+
+        let after = db
+            .query_one_raw(sea_orm::Statement::from_string(
+                db.get_database_backend(),
+                format!(
+                    "SELECT client_secret_hash, previous_client_secret_hash, update_by                      FROM sys_oauth_client WHERE sso_client_id = {pk}"
+                ),
+            ))
+            .await
+            .expect("回查")
+            .expect("行存在");
+        assert_eq!(
+            after.try_get::<String>("", "client_secret_hash").unwrap(),
+            h1,
+            "胜者写入的当前密钥必须保留"
+        );
+        assert_eq!(
+            after
+                .try_get::<Option<String>>("", "previous_client_secret_hash")
+                .unwrap()
+                .as_deref(),
+            Some(h0.as_str()),
+            "过渡期密钥必须是胜者读到的旧值（= S1 仍在双密钥读取期）"
+        );
+        assert_eq!(
+            after.try_get::<String>("", "update_by").unwrap(),
+            "alice",
+            "落败方不得留下任何写入痕迹"
+        );
+    }
 
     #[test]
     fn pkce_s256_matches_known_vector() {

@@ -67,6 +67,21 @@ pub fn menu_tree_key() -> String {
     format!("{LOCK_PREFIX}menu:tree")
 }
 
+/// L3 租户导航树写闸（b337）：按**目标租户**分片。
+///
+/// 立案：`ensure_parent_valid` 是「读全表 → 内存上溯」的 check-then-act，而 `edit` 的
+/// 校验与 `nav_repo.update` 之间没有任何互斥。两个管理员同时把 A 挂到 B、B 挂到 A 时
+/// 各自都判"无环"，提交后成环——读侧虽有钳制不至于卡死，但这两行的 L3 覆盖（换父/排序/
+/// 显隐）会被**静默回退为平台默认**，且 `remove` 的 `count_children` 会把双方都判成
+/// "有子节点"，用户再也删不掉。
+///
+/// 与 `menu_tree_key`（全局一棵）的差别只在分片键：导航树每租户各一棵。
+/// 同一把键还要覆盖 `add` / `remove`——否则「父级校验通过 → 父被删」与
+/// 「判无子 → 并发挂上子」各自留下不可达的孤儿行。
+pub fn nav_tree_key(tenant_id: i64) -> String {
+    format!("{LOCK_PREFIX}nav:tree:{tenant_id}")
+}
+
 /// 录制回放启动闸：按**录制**分片（`recording_id` 是全局主键，平台代管与租户自管
 /// 天然落同一条键）。互斥的是「查 running → 建任务 → 落运行行」这个决定，不是执行段——
 /// 运行行落库即释放，后续请求由 `find_running_run_of` 的 409 接管（b174 / N-172-A）。

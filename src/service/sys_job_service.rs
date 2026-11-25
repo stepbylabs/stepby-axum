@@ -23,6 +23,21 @@ use crate::repository::sys_job::SysJobRepository;
 use crate::repository::sys_job_log::SysJobLogRepository;
 use crate::scheduler::{JobReloadSummary, JobScheduler, SchedulerError};
 
+/// 「写 DB → 同步进程内调度器」的串行闸（b337）。
+///
+/// 调度器是**进程内**对象，DB 是跨进程唯一事实源，两者的一致性只能靠「同序」保证：
+/// 谁最后改 DB，谁就必须最后动调度器。原实现是「读旧态 → 写 DB → 按旧态分支动调度器」，
+/// 两个并发写（编辑/启停/删除）的 DB 写序与调度器动作序可以相反，终态出现
+/// 「界面显示运行、调度器里没有该任务」（任务自此不再触发，直到重启）或反向
+/// 「界面显示暂停、调度器仍在跑」。CAS（`WHERE status=?`）只解决**单行状态机**的原子性，
+/// 解决不了「DB 写 + 调度器动作」这个两阶段配对，所以两者都要。
+///
+/// 用**单把**而不是按 job_id 分片：任务表是管理面低频写（人工 CRUD），临界区只有
+/// 一次事务 + 一次内存调用；分片锁在 `delete_jobs` 这类多键场景还要排序加锁才不会死锁，
+/// 复杂度换不到实际吞吐。跨进程的调度器同步本就不存在（各实例各有一套调度器，
+/// 靠启动装载与备份恢复 resync 收敛），故不需要分布式锁。
+static JOB_SCHED_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// P3 修复: 定时任务枚举值白名单校验
 /// misfire_policy: "1"=立即执行, "2"=执行一次, "3"=放弃执行（可选，默认 "3"）
 /// concurrent: "0"=允许, "1"=禁止（可选，默认 "1"）
@@ -445,6 +460,11 @@ impl SysJobService {
         // 与执行侧（`scheduler::execute_inner`）共用 `registry::tenant_may_invoke` 一份判据。
         Self::guard_invoke_target(operator_tid, &dto.invoke_target)?;
 
+        // b337：查重（check-then-act）与「插入 → 注册调度器」同闸——两个并发同名新建
+        // 原本都能通过查重；新行 id 虽然后生成，但插入提交后到 add_job 之间若被并发删除，
+        // 仍会留下"已删任务还在调度器里"的错位。
+        let _gate = JOB_SCHED_GATE.lock().await;
+
         // 查重
         if let Some(_existing) = self
             .job_repo
@@ -536,6 +556,9 @@ impl SysJobService {
             dto.concurrent.as_deref(),
             dto.status.as_deref(),
         )?;
+
+        // b337：整个「读旧态 → 写库 → 同步调度器」窗口持闸（见 JOB_SCHED_GATE 注释）
+        let _gate = JOB_SCHED_GATE.lock().await;
 
         let existing = self
             .job_repo
@@ -660,6 +683,9 @@ impl SysJobService {
     ) -> Result<(), ServiceError> {
         let job_repo = self.job_repo.clone();
         let operator = operator.to_string();
+        // b337：删除与启停/编辑共用一把闸。否则「删除先提交、启停的 add_job 后执行」
+        // 会让一个已软删的任务留在调度器里持续触发（执行时按 id 捞不到行，只剩告警噪音）。
+        let _gate = JOB_SCHED_GATE.lock().await;
         // 事务保证：预查询 + 批量软删除原子化（预查询移入事务内，消除 TOCTOU 竞态 C-06）
         // 事务返回需要从调度器移除的 job_id 列表（status='0' 的任务）
         let to_remove_from_scheduler: Vec<i64> = self
@@ -745,6 +771,10 @@ impl SysJobService {
         // 这里是唯一漏网的写入口。
         validate_job_enum(None, None, Some(dto.status.as_str()))?;
 
+        // b337：同 `edit_job`——读旧态必须在闸内，否则两个并发启停各自基于旧快照决定
+        // 调度器动作，DB 写序与动作序可能相反（见 JOB_SCHED_GATE 注释）
+        let _gate = JOB_SCHED_GATE.lock().await;
+
         let existing = self
             .job_repo
             .find_active_by_id(dto.job_id, None)
@@ -760,18 +790,53 @@ impl SysJobService {
 
         let old_status = existing.status.as_deref().unwrap_or("1").to_string();
 
-        let model = sys_job::ActiveModel {
-            job_id: Set(dto.job_id),
-            status: Set(Some(dto.status.clone())),
-            ..Default::default()
-        };
+        // 幂等：已经是目标态 ⇒ 不写库、不动调度器（双击/重试不产生第二次副作用）
+        if old_status == dto.status {
+            return Ok(());
+        }
 
-        // DB 更新是主操作，必须成功
-        let updated = self.job_repo.update(model).await?;
+        // b337：状态跃迁用**期望旧态**做 CAS（`WHERE job_id=? AND status=?`）。
+        // 原实现是"读旧态 → 无条件写新态 → 按旧态分支动调度器"：两个并发启停各自
+        // 基于同一旧快照（A 暂停 0→1、B 恢复 1→0），DB 写序与调度器动作序可以相反，
+        // 终态出现"界面显示运行、调度器里没有该任务"（任务自此不再触发，直到重启）
+        // 或"界面显示暂停、调度器仍在跑"。CAS 让**只有真正完成跃迁的那一次**拥有
+        // 调度器动作权：落败方读到"已是目标态"就幂等返回，读到别的态则 409 让用户刷新。
+        if !Self::cas_job_status(self.db(), dto.job_id, &old_status, &dto.status).await? {
+            let now = self
+                .job_repo
+                .find_active_by_id(dto.job_id, None)
+                .await?
+                .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.task.not_found")))?;
+            if now.status.as_deref() == Some(dto.status.as_str()) {
+                // 并发方已完成同一跃迁（并已同步调度器）⇒ 幂等成功
+                return Ok(());
+            }
+            return Err(ServiceError::new(
+                409,
+                crate::tr!("error.job.status_conflict"),
+            ));
+        }
+
+        // CAS 只写 status 列；调度器装载需要完整字段，重读一次（与写同库同连接池，
+        // CAS 已提交 ⇒ 读到的就是本次跃迁后的行）
+        let updated = self
+            .job_repo
+            .find_active_by_id(dto.job_id, None)
+            .await?
+            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.task.not_found")))?;
 
         // 同步调度器（容错：失败仅 warn，不阻断 DB 已提交的状态变更）
         // 与 delete_jobs 保持一致：DB 为 source of truth，重启后调度器从 DB 恢复
-        if old_status == "0" && dto.status == "1" {
+        if dto.status == "0" {
+            // 暂停 → 运行（用跃迁后的完整行，确保 cron/并发策略等字段最新）
+            if let Err(e) = self.scheduler.add_job(&updated).await {
+                tracing::warn!(
+                    job_id = dto.job_id,
+                    error = %e,
+                    "change_status: 调度器 add_job 失败，DB 已更新为运行，重启后生效"
+                );
+            }
+        } else {
             // 运行 → 暂停
             if let Err(e) = self.scheduler.remove_job(dto.job_id).await {
                 tracing::warn!(
@@ -780,18 +845,39 @@ impl SysJobService {
                     "change_status: 调度器 remove_job 失败，DB 已更新为暂停，重启后生效"
                 );
             }
-        } else if old_status == "1" && dto.status == "0" {
-            // 暂停 → 运行（P1 修复: 使用更新后的 model 而非 existing，确保字段最新）
-            if let Err(e) = self.scheduler.add_job(&updated).await {
-                tracing::warn!(
-                    job_id = dto.job_id,
-                    error = %e,
-                    "change_status: 调度器 add_job 失败，DB 已更新为运行，重启后生效"
-                );
-            }
         }
 
         Ok(())
+    }
+
+    /// 任务状态 CAS：仅当行仍是 `from` 且未删除时改成 `to`，返回是否真正完成跃迁。
+    ///
+    /// 用条件更新而不是 `write_guard`：这里要保护的是**单行字段的状态机**，
+    /// 数据库本身就能提供原子性（`UPDATE … WHERE status=?`），三方言同形；
+    /// 抢锁方案还要引 SharedStore 依赖且把"状态机"与"分布式锁"绑在一起，
+    /// 锁过期/存储抖动会额外制造一类失败面（b129 的写闸用于"读-判断-写跨多表"）。
+    pub(crate) async fn cas_job_status(
+        db: &sea_orm::DatabaseConnection,
+        job_id: i64,
+        from: &str,
+        to: &str,
+    ) -> Result<bool, ServiceError> {
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        let res = sys_job::Entity::update_many()
+            .col_expr(
+                JobColumn::Status,
+                sea_orm::sea_query::Expr::value(to.to_string()),
+            )
+            .col_expr(
+                JobColumn::UpdateTime,
+                sea_orm::sea_query::Expr::value(crate::common::datetime::now_naive()),
+            )
+            .filter(JobColumn::JobId.eq(job_id))
+            .filter(JobColumn::Status.eq(from))
+            .filter(JobColumn::DelFlag.eq("0"))
+            .exec(db)
+            .await?;
+        Ok(res.rows_affected == 1)
     }
 
     /// 手动执行一次
@@ -1462,5 +1548,171 @@ mod tests {
         assert_eq!(vo.job.status, Some("0".to_string()));
         // next_valid_time 可能是 Some 或 None（取决于 cron 是否可解析）
         // 但 from_model 不应改变 job 原始字段
+    }
+
+    /// b337：状态 CAS 的真库语义——只有"期望旧态"匹配才跃迁；陈旧快照必须落败，
+    /// 已删除行不得被命中；同一跃迁重复执行第二次也落败（幂等判据由此成立）。
+    #[tokio::test]
+    async fn cas_job_status_only_wins_from_expected_state() {
+        use sea_orm::ConnectionTrait;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        for (id, status) in [(9101i64, "0"), (9102i64, "1")] {
+            let sql = format!(
+                "INSERT INTO sys_job (tenant_id, job_id, job_name, job_group, invoke_target, \
+                 cron_expression, misfire_policy, concurrent, status, create_by, create_time, \
+                 update_by, update_time, remark, del_flag) VALUES (0, {id}, 'b337-job-{id}', \
+                 'DEFAULT', 'demoTask.demoNoParams', '0 0 3 * * *', '3', '1', '{status}', 'seed', \
+                 '2026-11-26 00:00:00', 'seed', '2026-11-26 00:00:00', '', '0')"
+            );
+            db.execute_unprepared(&sql).await.expect("插入任务行");
+        }
+
+        // 期望态不符（陈旧快照）⇒ 不写
+        assert!(
+            !SysJobService::cas_job_status(&db, 9101, "1", "0")
+                .await
+                .expect("cas"),
+            "旧态为 0 时以 from=1 发起必须落败"
+        );
+        // 期望态相符 ⇒ 跃迁成功
+        assert!(
+            SysJobService::cas_job_status(&db, 9101, "0", "1")
+                .await
+                .expect("cas"),
+            "旧态匹配时 CAS 必须成功"
+        );
+        // 同一跃迁再来一次 ⇒ 落败（并发双方只有一方拿到调度器动作权）
+        assert!(
+            !SysJobService::cas_job_status(&db, 9101, "0", "1")
+                .await
+                .expect("cas"),
+            "同一 from→to 第二次必须落败（幂等由调用方的重读判据兜住）"
+        );
+        // 已删除行不得被 CAS 命中
+        db.execute_unprepared("UPDATE sys_job SET del_flag='2' WHERE job_id=9102")
+            .await
+            .expect("软删");
+        assert!(
+            !SysJobService::cas_job_status(&db, 9102, "1", "0")
+                .await
+                .expect("cas"),
+            "已软删的行不得被状态 CAS 改回"
+        );
+
+        let row = db
+            .query_one_raw(sea_orm::Statement::from_string(
+                db.get_database_backend(),
+                "SELECT status FROM sys_job WHERE job_id = 9101".to_string(),
+            ))
+            .await
+            .expect("回查")
+            .expect("行存在");
+        assert_eq!(
+            row.try_get::<String>("", "status").unwrap(),
+            "1",
+            "终态必须是 CAS 成功写下的值"
+        );
+    }
+
+    /// b337 形状锁：`change_status` 必须"同态幂等短路 → CAS → 仅胜者动调度器"，
+    /// 且冲突以 409 暴露（不得静默成功把并发吞掉）。
+    #[test]
+    fn change_status_uses_cas_before_touching_scheduler() {
+        let src = include_str!("sys_job_service.rs");
+        let at = src
+            .find("pub async fn change_status(")
+            .expect("change_status");
+        let end = src[at..].find("\n    /// 手动执行一次").expect("函数尾") + at;
+        let body = &src[at..end];
+        assert!(
+            body.contains("if old_status == dto.status"),
+            "已是目标态必须幂等短路（重复点击不得产生第二次调度器动作）"
+        );
+        let cas_at = body.find("Self::cas_job_status(").expect("CAS 调用");
+        let add_at = body.find("self.scheduler.add_job(").expect("add_job");
+        let rm_at = body.find("self.scheduler.remove_job(").expect("remove_job");
+        assert!(
+            cas_at < add_at && cas_at < rm_at,
+            "CAS 必须排在调度器动作之前（只有胜者拥有动作权）"
+        );
+        assert!(
+            body.contains("409") && body.contains("error.job.status_conflict"),
+            "并发冲突必须 409 + 明确文案，不得静默成功"
+        );
+        assert!(
+            !body.contains("self.job_repo.update(model)"),
+            "不得退回无条件 UPDATE（那正是并发启停失配的成因）"
+        );
+    }
+
+    /// b337 形状锁：**每一个**会动调度器的写入口都必须先持 `JOB_SCHED_GATE`，
+    /// 且持闸早于任何 DB 读写（否则读到的是闸外快照，闸就白加了）。
+    ///
+    /// 四入口同族（add / edit / delete / change_status）——只包住其中一个是 b203 的
+    /// 假绿形状：判据看着绿，漏掉的那条路径照样能把 DB 与调度器写成相反终态。
+    #[test]
+    fn every_job_write_holds_the_scheduler_gate_before_db_access() {
+        let src = include_str!("sys_job_service.rs");
+
+        fn body_of<'a>(src: &'a str, sig: &str) -> &'a str {
+            let at = src
+                .find(sig)
+                .unwrap_or_else(|| panic!("找不到入口 {sig}（改名后必须同步更新形状锁）"));
+            let rest = &src[at..];
+            let end = rest[2..]
+                .find("\n    /// ")
+                .map(|i| i + 2)
+                .unwrap_or(rest.len());
+            &rest[..end]
+        }
+
+        fn violations(src: &str) -> Vec<String> {
+            let mut out = Vec::new();
+            for sig in [
+                "pub async fn add_job(",
+                "pub async fn edit_job(",
+                "pub async fn delete_jobs(",
+                "pub async fn change_status(",
+            ] {
+                let body = body_of(src, sig);
+                let Some(gate) = body.find("JOB_SCHED_GATE.lock().await") else {
+                    out.push(format!("{sig} 完全没持调度器闸"));
+                    continue;
+                };
+                for call in [
+                    "self.scheduler.add_job(",
+                    "self.scheduler.remove_job(",
+                    "self.scheduler.update_job(",
+                ] {
+                    if let Some(idx) = body.find(call)
+                        && gate > idx
+                    {
+                        out.push(format!("{sig} 先动调度器（{call}）后持闸"));
+                    }
+                }
+                for db_op in ["find_active_by_id(", "transaction::<"] {
+                    if let Some(idx) = body.find(db_op)
+                        && gate > idx
+                    {
+                        out.push(format!("{sig} 的 {db_op} 排在持闸之前"));
+                    }
+                }
+            }
+            out
+        }
+
+        let real = violations(src);
+        assert!(real.is_empty(), "调度器闸接线缺陷：{real:?}");
+
+        // 变异自检：把闸拆掉后判据必须变红（否则这把锁只是装饰）
+        let mutated = src.replace("let _gate = JOB_SCHED_GATE.lock().await;", "");
+        assert_ne!(mutated, src, "变异未生效：闸语句文本已变，须同步更新形状锁");
+        assert!(
+            !violations(&mutated).is_empty(),
+            "变异：拆掉调度器闸后判据仍绿 ⇒ 锁失效"
+        );
     }
 }
