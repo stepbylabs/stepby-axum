@@ -29,4 +29,18 @@ impl MigrationTrait for Migration {
         )
         .await
     }
+
+    /// 逆操作：删索引（与同款 `m20260926_000008_flow_log_operator_index` 同形状——
+    /// MySQL 的 DROP INDEX 需要 ON <table>，PG/SQLite 不需要；IF EXISTS 幂等）。
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
+        let sql = match conn.get_database_backend() {
+            sea_orm::DatabaseBackend::MySql => {
+                "DROP INDEX idx_msg_send_log_send_time ON sys_msg_send_log"
+            }
+            _ => "DROP INDEX IF EXISTS idx_msg_send_log_send_time",
+        };
+        conn.execute_unprepared(sql).await?;
+        Ok(())
+    }
 }

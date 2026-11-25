@@ -1,5 +1,8 @@
 // stepby-axum/src/common/mod.rs
 
+// 进程级优雅停机信号（b324）：WS 升级连接不被 hyper 的 graceful_shutdown 收敛，
+// 必须由应用层广播信号让 WS 循环自行退出——机制与立案见该模块文档。
+pub mod shutdown;
 // 审计快照序列化的唯一出口：`to_value(..).unwrap_or(Value::Null)` 那 31 处的替代——
 // 序列化失败可以降级成 null，但必须留痕点名是哪个站点（立案理由见该模块文档）。
 pub mod atomic_write;

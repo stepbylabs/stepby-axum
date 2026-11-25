@@ -35,6 +35,13 @@ const LOCK_TTL_SECS: u64 = TASK_TIMEOUT_SECS * 3 / 2;
 const LOCK_RENEW_INTERVAL_SECS: u64 = TASK_TIMEOUT_SECS / 2;
 /// 消息发送失败单批次重试上限（防止单次重试耗时过长）
 const MESSAGE_RETRY_BATCH: u64 = 100;
+/// `.tmp` 孤儿文件的超龄线（秒，b324）：24h。
+///
+/// `atomic_write` 的临时文件生命周期 = 一次写盘（毫秒~秒级，重文件几十秒），24h 是
+/// **三个数量级**的余量——正常路径的 `.tmp` 在写完即被 rename 掉或失败路径被清掉，
+/// 只有"create 之后进程死掉"的孤儿才会活到超龄线。与分片区的 `TTL + 600` 同哲学：
+/// 宁可晚几轮清，绝不误删正在写的文件。
+const TMP_SWEEP_STALE_AFTER_SECS: u64 = 24 * 3600;
 /// 任务日志写入的有界重试策略（R5-IDEMP-35）：3 次尝试 / 100ms 间隔。
 ///
 /// 原实现单次 `insert` 失败即放弃（仅 `tracing::error!`），DB 短暂抖动会直接丢失审计。
@@ -734,6 +741,7 @@ impl JobScheduler {
         // G-10 孤儿分片清理任务：每 30 分钟扫一次分片暂存区，删除 mtime 超过
         // 会话 TTL + 10 分钟余量的分片目录（会话键 TTL 过期后的文件侧兜底——
         // 进程重启/清理失败等场景的孤儿文件不会无限堆积）。
+        // b324：同任务追加 `.tmp` 孤儿文件清扫（TMP_SWEEP_STALE_AFTER_SECS 立案见常量）。
         let chunk_cleanup_store = store.clone();
         add_builtin_job(
             scheduler,
@@ -775,15 +783,25 @@ impl JobScheduler {
                     // 现在全部走 `common::upload_chunk::sweep_stale_chunk_dirs` 单一实现，
                     // 根目录路径也由同一模块的 `chunks_root` 给（不在这里重复一份字面量）。
                     let sweep = tokio::task::spawn_blocking(move || {
-                        crate::common::upload_chunk::sweep_stale_chunk_dirs(
+                        let chunk =
+                            crate::common::upload_chunk::sweep_stale_chunk_dirs(
+                                &root,
+                                stale_after,
+                                std::time::SystemTime::now(),
+                            );
+                        // b324（可靠性深审 P2）：同轮追加 `.tmp` 孤儿文件清扫——
+                        // atomic_write 在进程硬杀（SIGKILL/OOM/断电）时残留在**最终对象
+                        // 目录**的临时文件，分片区的目录级扫描碰不到它们（立案见 TmpSweep）。
+                        let tmp = crate::common::upload_chunk::sweep_stale_tmp_files(
                             &root,
-                            stale_after,
+                            std::time::Duration::from_secs(TMP_SWEEP_STALE_AFTER_SECS),
                             std::time::SystemTime::now(),
-                        )
+                        );
+                        (chunk, tmp)
                     })
                     .await;
                     match sweep {
-                        Ok(sweep) => {
+                        Ok((sweep, tmp)) => {
                             if sweep.removed > 0 {
                                 tracing::info!(
                                     removed = sweep.removed,
@@ -799,6 +817,20 @@ impl JobScheduler {
                                     ttl,
                                     detail = %sweep.detail(),
                                     "chunk_cleanup: 暂存区未被完整检查或有目录未清成 ⇒ \
+                                    本轮残留数不可知，下一轮重试"
+                                );
+                            }
+                            if tmp.removed > 0 {
+                                tracing::info!(
+                                    removed = tmp.removed,
+                                    detail = %tmp.detail(),
+                                    "chunk_cleanup: 已清理 .tmp 孤儿文件"
+                                );
+                            }
+                            if tmp.needs_attention() {
+                                tracing::warn!(
+                                    detail = %tmp.detail(),
+                                    "chunk_cleanup: .tmp 清扫未被完整检查或有文件未清成 ⇒ \
                                     本轮残留数不可知，下一轮重试"
                                 );
                             }

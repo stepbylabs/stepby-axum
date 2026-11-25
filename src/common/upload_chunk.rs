@@ -747,6 +747,201 @@ pub async fn cleanup_chunk_dir(dir: &std::path::Path) {
     }
 }
 
+/// 一轮 `.tmp` 孤儿文件清扫的结局（b324）：每数各自可归因，不合并成"清了几个"。
+///
+/// 立案（可靠性深审 P2）：[`crate::common::atomic_write::write_atomic`] 的失败路径会
+/// 清理自己的临时文件，但**进程硬杀**（SIGKILL / OOM / 断电）发生在"create 与 rename
+/// 之间"时，`.tmp` 永久残留——失败路径的清理帮不上这种死法。这些文件落在**最终对象
+/// 目录**（avatar/file 等上传根树），不在分片暂存区 ⇒ [`sweep_stale_chunk_dirs`] 的
+/// 目录级扫描永远碰不到它们，堆积无人知晓。
+///
+/// 判据：文件名以 `.tmp` 结尾且 mtime 超过 `stale_after`（与分片区的
+/// `chunk_session_ttl_secs + 600` 余量同哲学——活跃写盘的窗口远小于它，绝不误删）。
+/// 分片暂存区（`__chunks`）被刻意跳过：它的兜底是目录级生命周期（会话 TTL），文件级
+/// 扫描与它职责重叠且会重复统计。
+///
+/// **同步阻塞 fs**——调用方必须包在 `spawn_blocking` 里（与 [`sweep_stale_chunk_dirs`]
+/// 同模式）。`now` 由调用方注入（判据可证伪，不必真等 24h）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TmpSweep {
+    /// 本轮删除的 `.tmp` 文件数
+    pub removed: usize,
+    /// 判定超龄但删除失败（下一轮重试）
+    pub remove_failed: usize,
+    /// `.tmp` 存在但 mtime 读不出来 ⇒ 本轮不删（不猜时刻）
+    pub mtime_unknown: usize,
+    /// 子目录列不出来 ⇒ 该子树下的 `.tmp` **一个都没检查**（不是"该子树干净"）
+    pub unreadable_dirs: usize,
+    /// 枚举目录条目时的瞬时失败条数（list_dir 的 entry_errors 汇总）
+    pub entry_errors: usize,
+    /// 根目录的三态结局
+    pub root: DirRead,
+}
+
+impl TmpSweep {
+    fn new() -> Self {
+        Self {
+            removed: 0,
+            remove_failed: 0,
+            mtime_unknown: 0,
+            unreadable_dirs: 0,
+            entry_errors: 0,
+            root: DirRead::Unreadable,
+        }
+    }
+
+    /// 与 [`StaleSweep::needs_attention`] 同哲学：该动手却没做成 / 没检查成，都要点名。
+    pub fn needs_attention(&self) -> bool {
+        self.remove_failed > 0
+            || self.mtime_unknown > 0
+            || self.unreadable_dirs > 0
+            || self.entry_errors > 0
+            || self.root == DirRead::Unreadable
+    }
+
+    /// 一句自足的结论（不含路径）：供 WARN/INFO 直接打出。
+    pub fn detail(&self) -> String {
+        let root = match self.root {
+            DirRead::Listed => "listed",
+            DirRead::Absent => "absent",
+            DirRead::Unreadable => "unreadable",
+        };
+        format!(
+            "root={root} removed={} remove_failed={} mtime_unknown={} unreadable_dirs={} entry_errors={}",
+            self.removed,
+            self.remove_failed,
+            self.mtime_unknown,
+            self.unreadable_dirs,
+            self.entry_errors,
+        )
+    }
+}
+
+/// 扫 `{upload_root}` 树（跳过 `__chunks`，见 [`TmpSweep`] 立案）并删除 mtime 超过
+/// `stale_after` 的 `.tmp` 文件。
+///
+/// · 深度优先但**显式栈**（不递归——恶意深目录树下栈溢出不可接受，目录深度无上界）；
+/// · 只删**文件**（符号链接/目录一律不碰，`file_type().is_file()` 判据）；
+/// · `.tmp` 后缀判据覆盖 atomic_write 的隐藏形状 `.{tag}.{pid}.{nano}.tmp`；
+/// · 根目录不存在 ⇒ `root=Absent` 正常安静返回（未使用上传的部署每轮都会走到这里）。
+pub fn sweep_stale_tmp_files(
+    upload_root: &std::path::Path,
+    stale_after: std::time::Duration,
+    now: std::time::SystemTime,
+) -> TmpSweep {
+    let mut out = TmpSweep::new();
+    let listing = list_dir(upload_root);
+    out.root = listing.outcome;
+    if listing.outcome != DirRead::Listed {
+        if let Some(reason) = listing.reason {
+            tracing::warn!(
+                root = %crate::common::redact::fold_abs_paths(&reason),
+                "tmp_sweep: 上传根目录读不出来 ⇒ 本轮一个 .tmp 残留都没检查"
+            );
+        }
+        return out;
+    }
+
+    // 显式栈的深度优先：list_dir 的 entries 是**混合条目**（目录+文件同列，见 DirListing 文档），
+    // 因此**入栈前必须分类**——只有 is_dir() 的条目进栈；文件直接进入候选判定。
+    // （否则文件路径被 pop 后送去 list_dir，"存在但不是目录"会被 not_found_outcome
+    // 判成 Unreadable，一次扫描就把根下的每个文件都错报成 unreadable_dirs。）
+    let mut stack: Vec<std::path::PathBuf> = Vec::new();
+    for path in listing.entries {
+        classify_entry(&path, &mut stack, stale_after, now, &mut out);
+    }
+    while let Some(dir) = stack.pop() {
+        // 跳过分片暂存区（职责分离，见 TmpSweep 文档）
+        if dir.file_name().is_some_and(|n| n == CHUNKS_DIR_NAME) {
+            continue;
+        }
+        let entries = list_dir(&dir);
+        out.entry_errors += entries.entry_errors;
+        match entries.outcome {
+            DirRead::Listed => {
+                for path in entries.entries {
+                    classify_entry(&path, &mut stack, stale_after, now, &mut out);
+                }
+            }
+            // 子目录在两次遍历之间被删掉 ⇒ 无事可做；真读不出来 ⇒ 计数点名
+            DirRead::Absent => {}
+            DirRead::Unreadable => {
+                out.unreadable_dirs += 1;
+                if let Some(reason) = entries.reason {
+                    tracing::warn!(
+                        detail = %reason,
+                        "tmp_sweep: 子目录读不出来 ⇒ 该子树的 .tmp 本轮未检查"
+                    );
+                }
+                continue;
+            }
+        }
+    }
+    out
+}
+
+/// 单个混合条目的分类（入栈前判定）：目录进栈、文件进候选判定、元数据读不出的
+/// `.tmp` 形状条目计 `mtime_unknown`（不猜时刻——与 [`process_tmp_candidate`] 同归因）。
+fn classify_entry(
+    path: &std::path::Path,
+    stack: &mut Vec<std::path::PathBuf>,
+    stale_after: std::time::Duration,
+    now: std::time::SystemTime,
+    out: &mut TmpSweep,
+) {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => stack.push(path.to_path_buf()),
+        Ok(m) => process_tmp_candidate(path, m.is_file(), stale_after, now, out),
+        Err(_) => {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".tmp"))
+            {
+                out.mtime_unknown += 1;
+            }
+        }
+    }
+}
+
+/// 单个条目的 `.tmp` 候选判定与删除（从主循环拆出的纯决策，便于按形状计数）。
+///
+/// 判龄复用 [`stale_verdict`] 单一事实源（与分片目录级判据同款：age 严格大于阈值才删、
+/// 时钟偏移一律按新鲜处理、时刻取不到计 `mtime_unknown` 不猜）。删除结局经
+/// [`RemoveOutcome`] 归类——`NotFound`（并发方已删）= 幂等成功。
+fn process_tmp_candidate(
+    path: &std::path::Path,
+    is_file: bool,
+    stale_after: std::time::Duration,
+    now: std::time::SystemTime,
+    out: &mut TmpSweep,
+) {
+    let is_tmp = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".tmp"));
+    if !is_tmp || !is_file {
+        return;
+    }
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => {
+            out.mtime_unknown += 1;
+            return;
+        }
+    };
+    if stale_verdict(meta.modified().ok(), now, stale_after) != StaleVerdict::Stale {
+        return;
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => out.removed += 1,
+        Err(e) => match classify_remove(&Err(e)) {
+            RemoveOutcome::Removed | RemoveOutcome::AlreadyGone => out.removed += 1,
+            RemoveOutcome::Failed => out.remove_failed += 1,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1114,6 +1309,137 @@ mod tests {
                     crate::common::redact::fold_abs_paths(&e.to_string())
                 )
             })
+    }
+
+    /// ---------- b324：`.tmp` 孤儿文件清扫（sweep_stale_tmp_files）的行为判据 ----------
+    ///
+    /// 文件级夹具用 `File::set_modified` 显式注入 mtime——与目录级夹具的轮询构造
+    /// （`session_after`）不同，文件的时间戳可以被**精确设置**，不受文件系统时间戳
+    /// 粒度困扰（混合态不再需要"观察到时间戳分开"的预算）。
+    ///
+    /// 把 `path` 的 mtime 显式设为 `t`（std 1.75+ 的 `File::set_modified`）。
+    fn set_file_mtime(path: &std::path::Path, t: std::time::SystemTime) {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("打开夹具文件以设置 mtime 失败");
+        f.set_modified(t).expect("设置 mtime 失败");
+    }
+
+    /// A：混合态——只有超龄 `.tmp` 被删；新鲜的 `.tmp`、最终对象、`__chunks` 区一律不碰。
+    #[test]
+    fn tmp_sweep_deletes_only_stale_tmp_files() {
+        let tmp = ScratchRoot::new("b324_tmpsweep_a");
+        let now = std::time::SystemTime::now();
+        let old_time = now - std::time::Duration::from_secs(3600);
+        let stale_after = std::time::Duration::from_secs(1800);
+
+        // ① 根下的老 .tmp（atomic_write 隐藏形状）：必删
+        let old_tmp = tmp.0.join(".avatar.123.456.tmp");
+        std::fs::write(&old_tmp, b"x").expect("写夹具失败");
+        set_file_mtime(&old_tmp, old_time);
+        // ② 根下的新鲜 .tmp（正在写的）：必留
+        let fresh_tmp = tmp.0.join(".avatar.999.1.tmp");
+        std::fs::write(&fresh_tmp, b"x").expect("写夹具失败");
+        // ③ 最终对象（重命名产物，永无 .tmp 后缀但形状相邻）：必留
+        let keep = tmp.0.join("final.png");
+        std::fs::write(&keep, b"img").expect("写夹具失败");
+        // ④ 嵌套子目录里的老 .tmp：必删（树扫必须下探）
+        let nested = tmp.0.join("file");
+        std::fs::create_dir_all(&nested).expect("建夹具子目录失败");
+        let nested_old = nested.join(".f.1.2.tmp");
+        std::fs::write(&nested_old, b"x").expect("写夹具失败");
+        set_file_mtime(&nested_old, old_time);
+        // ⑤ 分片暂存区里的老 .tmp：必留（职责分离——跳过 __chunks）
+        let chunks = chunks_root(&tmp.0);
+        std::fs::create_dir_all(&chunks).expect("建 __chunks 夹具失败");
+        let chunks_old = chunks.join(".z.1.2.tmp");
+        std::fs::write(&chunks_old, b"x").expect("写夹具失败");
+        set_file_mtime(&chunks_old, old_time);
+
+        let sweep = sweep_stale_tmp_files(&tmp.0, stale_after, now);
+        assert_eq!(sweep.root, DirRead::Listed, "根必须可读，实际 {sweep:?}");
+        assert_eq!(
+            sweep.removed,
+            2,
+            "只应删根与子目录两枚超龄 .tmp，实际 {sweep:?}"
+        );
+        assert_eq!(sweep.remove_failed, 0, "{sweep:?}");
+        assert_eq!(sweep.mtime_unknown, 0, "{sweep:?}");
+        assert_eq!(sweep.unreadable_dirs, 0, "{sweep:?}");
+        assert!(
+            !old_tmp.exists() && !nested_old.exists(),
+            "两枚超龄 .tmp 必须消失（old_root={} / old_nested={}）",
+            old_tmp.exists(),
+            nested_old.exists()
+        );
+        assert!(
+            fresh_tmp.exists() && keep.exists() && chunks_old.exists(),
+            "新鲜 .tmp / 最终对象 / __chunks 区文件必须原样在"
+        );
+        assert!(
+            !sweep.needs_attention(),
+            "干净的一轮不得报需要关注：{}",
+            sweep.detail()
+        );
+    }
+
+    /// A2：阈值方向对照——同一条 `.tmp` 在"age 恰等于阈值"时必须不删。
+    ///
+    /// 少了这一条，"永远不删"的实现也能通过 A。
+    #[test]
+    fn tmp_sweep_keeps_file_when_threshold_not_reached() {
+        let tmp = ScratchRoot::new("b324_tmpsweep_a2");
+        let path = tmp.0.join(".x.1.1.tmp");
+        std::fs::write(&path, b"x").expect("写夹具失败");
+        let m = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .expect("取夹具 mtime 失败");
+        let one_sec = std::time::Duration::from_secs(1);
+        let sweep = sweep_stale_tmp_files(&tmp.0, one_sec, m + one_sec);
+        assert_eq!(
+            (sweep.removed, sweep.remove_failed, path.exists()),
+            (0, 0, true),
+            "age 恰等于阈值（严格大于才过期）时必须不删，实际 {sweep:?}"
+        );
+        assert!(!sweep.needs_attention(), "{}", sweep.detail());
+    }
+
+    /// A3：根目录不存在 ⇒ `Absent` 安静返回（未使用上传的部署每轮都走到这里）。
+    #[test]
+    fn tmp_sweep_treats_absent_root_as_quiet_normal() {
+        let tmp = ScratchRoot::new("b324_tmpsweep_a3");
+        let missing = tmp.0.join("no_such_dir");
+        let sweep = sweep_stale_tmp_files(&missing, std::time::Duration::from_secs(1), std::time::SystemTime::now());
+        assert_eq!(sweep.root, DirRead::Absent, "{sweep:?}");
+        assert_eq!(sweep.removed, 0, "{sweep:?}");
+        assert!(!sweep.needs_attention(), "Absent 是常态不是缺陷：{}", sweep.detail());
+    }
+
+    /// A4：`mtime_unknown` 归因——形状是 `.tmp` 但元数据读不出的条目必须计数（不猜时刻）。
+    ///
+    /// 用"不存在的 .tmp 路径"直接驱动纯决策函数 `process_tmp_candidate`：
+    /// metadata Err ⇒ `mtime_unknown` 必须进数（盘上构造不出"在场却读不出"，与
+    /// not_found_outcome 的 ① 同哲学——判据由合成输入证伪）。
+    #[test]
+    fn tmp_candidate_counts_unknown_mtime_instead_of_guessing() {
+        let mut out = TmpSweep::new();
+        let missing = std::env::temp_dir().join(format!(
+            "it_b324_no_such_{}.tmp",
+            uuid::Uuid::new_v4()
+        ));
+        process_tmp_candidate(
+            &missing,
+            true,
+            std::time::Duration::from_secs(1),
+            std::time::SystemTime::now(),
+            &mut out,
+        );
+        assert_eq!(
+            (out.mtime_unknown, out.removed, out.remove_failed),
+            (1, 0, 0),
+            "元数据读不出的 .tmp 必须进 mtime_unknown，实际 {out:?}"
+        );
     }
 
     /// A：混合态——只有超过阈值的会话目录被删，新鲜的那个原样留着。
@@ -1628,6 +1954,76 @@ mod tests {
             })
             .cloned()
             .collect()
+    }
+
+    /// b324：`.tmp` 清扫（TmpSweep）的计数字段解析——与 [`sweep_counter_fields`] 同判据。
+    fn tmp_sweep_counter_fields() -> Vec<String> {
+        let body =
+            crate::common::prod_scan::fn_body(&chunks_production_view(), "pub struct TmpSweep")
+                .expect("TmpSweep 的定义体必须取得到");
+        body.lines()
+            .map(str::trim)
+            .filter_map(|line| line.strip_prefix("pub "))
+            .filter_map(|rest| rest.split_once(':'))
+            .filter(|(_, ty)| ty.trim().trim_end_matches(',') == "usize")
+            .map(|(name, _)| name.trim().to_string())
+            .collect()
+    }
+
+    /// `.tmp` 清扫的递增点分布在**三个函数**（主扫 + 分类 + 单文件决策）——
+    /// 递增点判据必须读全部三处的合并体，否则只有主扫里的写入算"接上"。
+    fn tmp_sweep_body_source() -> String {
+        let view = chunks_production_view();
+        ["pub fn sweep_stale_tmp_files(", "fn classify_entry(", "fn process_tmp_candidate("]
+            .iter()
+            .map(|mark| {
+                crate::common::prod_scan::fn_body(&view, mark).expect(
+                    "tmp 清扫实现的函数体必须取得到（改名或形状变了就同步改判据，不得放宽）",
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// b324 形状锁：TmpSweep 的每个计数字段都必须有递增点（与
+    /// `every_sweep_counter_has_an_increment_point` 同判据——同一判据必须覆盖同类结构，
+    /// 否则新清扫器的档位将来被重构时静默变恒 0）。
+    #[test]
+    fn every_tmp_sweep_counter_has_an_increment_point() {
+        let counters = tmp_sweep_counter_fields();
+        assert!(
+            counters.len() >= 5,
+            "从 TmpSweep 只派生出 {} 个计数字段 ⇒ 结构体解析空跑了（扫不到 ≠ 干净，⑥）：{counters:?}",
+            counters.len()
+        );
+        let gaps = missing_increments(&counters, &tmp_sweep_body_source());
+        assert!(
+            gaps.is_empty(),
+            "这些计数字段在 .tmp 清扫体里没有任何写入点 ⇒ 一条恒 0 的档：{gaps:?}"
+        );
+    }
+
+    /// b324 形状锁：TmpSweep 的每个计数档都必须到达运维看得见的 `detail()`。
+    #[test]
+    fn every_tmp_sweep_counter_reaches_the_operator_visible_detail() {
+        let counters = tmp_sweep_counter_fields();
+        // TmpSweep 与 StaleSweep 各有一个 detail——必须从 `impl TmpSweep` **切片后**取体
+        // （全视图的第一个 `pub fn detail` 是文件前部 StaleSweep 的，直取会钉错对象）。
+        let view = chunks_production_view();
+        let start = view
+            .find("impl TmpSweep")
+            .expect("impl TmpSweep 必须取得到（改名或形状变了就同步改判据，不得放宽）");
+        let detail = crate::common::prod_scan::fn_body(&view[start..], "pub fn detail(&self) -> String")
+            .expect("TmpSweep 的 detail 函数体必须取得到");
+        let code = flattened_code(&detail);
+        let gaps: Vec<&String> = counters
+            .iter()
+            .filter(|name| !code.contains(&format!("self.{name}")))
+            .collect();
+        assert!(
+            gaps.is_empty(),
+            "这些计数字段没进 detail() ⇒ 档位在涨但没人看得见（有观测、没出口 = 没观测）：{gaps:?}"
+        );
     }
 
     /// 每个计数字段都必须到达**运维看得见的那一句**：`detail()`。

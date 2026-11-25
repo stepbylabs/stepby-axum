@@ -403,6 +403,10 @@ async fn handle_ws(
     let (mut sender, mut receiver) = socket.split();
     // 全局广播订阅（公开消息：公告、通知等）
     let mut rx = state.ws_broadcast.subscribe();
+    // b324 优雅停机订阅：SIGTERM/Ctrl+C 置位全局 watch 后本臂发 GoingAway Close 并退出
+    // 循环——升级连接不被 hyper 的 graceful_shutdown 收敛（见 common::shutdown 模块文档），
+    // 没有这条臂，活跃连接会让 serve 的 graceful 等待永久挂起。
+    let mut shutdown_rx = crate::common::shutdown::subscribe();
     // 用户定向消息通道（P0-2 越权广播修复）：forceLogout / taskProgress 等
     // 含用户身份/会话信息的消息经此通道仅投递到目标用户，杜绝跨用户泄漏。
     // b156（收 N-155-E）：**有界**通道。此前是 unbounded ⇒ 慢客户端的排队长度只由内存
@@ -584,6 +588,20 @@ async fn handle_ws(
                 {
                     break;
                 }
+            }
+            // b324 优雅停机：SIGTERM/Ctrl+C 置位全局 watch（common::shutdown）⇒ 发
+            // GoingAway Close（1001，客户端可感知"服务端停机，稍后重连"）后退出循环。
+            // 这是升级连接在 graceful shutdown 下唯一的收敛路径——hyper 不再管理已
+            // 升级连接，活跃客户端的心跳 pong 会让读循环永不自然退出（模块文档立案）。
+            _ = shutdown_rx.changed() => {
+                warn!(user_id = user_id, "服务停机中，主动关闭 WebSocket 连接");
+                let _ = send_with_deadline(&mut sender, Message::Close(Some(
+                    axum::extract::ws::CloseFrame {
+                        code: axum::extract::ws::close_code::AWAY,
+                        reason: "server shutdown".into(),
+                    },
+                ))).await;
+                break;
             }
         }
     }

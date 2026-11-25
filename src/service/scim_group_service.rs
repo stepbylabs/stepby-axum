@@ -1285,14 +1285,19 @@ async fn validate_members_batch<C: ConnectionTrait>(
     if user_ids.is_empty() {
         return Ok(());
     }
+    // §一.16 投影读：本函数只消费 (user_id, tenant_id)——select_only 投影两列，
+    // 不把 password 摘要等整行读进内存（形状守卫 user_table_reads_must_project_columns）
     let found: std::collections::HashMap<i64, i64> = sys_user::Entity::find()
+        .select_only()
+        .column(sys_user::Column::UserId)
+        .column(sys_user::Column::TenantId)
         .filter(sys_user::Column::UserId.is_in(user_ids.to_vec()))
         .filter(sys_user::Column::DelFlag.ne("2"))
+        .into_tuple::<(i64, i64)>()
         .all(txn)
         .await
         .map_err(db_err_500)?
         .into_iter()
-        .map(|u| (u.user_id, u.tenant_id))
         .collect();
     let missing: Vec<i64> = user_ids
         .iter()

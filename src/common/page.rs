@@ -38,6 +38,17 @@ pub fn default_page_size() -> u64 {
 /// 每页条数上限（防止恶意大分页拖垮 DB）
 pub const MAX_PAGE_SIZE: u64 = 100;
 
+/// 页码上限（b323 深翻页保护：`OFFSET deep × limit` 的扫描代价必须有上界）。
+///
+/// 立案（性能面深审）：`limit` 已钳 100 但 `page_num` 不封顶——百级页码的合法浏览
+/// 与脚本式深翻（第 8000 页 = 扫过 80 万索引项再丢弃 + 一次同过滤 `COUNT(*)`）
+/// 在服务端无法区分。管理端"浏览"需求由分页器承接（可达深度有限），"看全量"
+/// 需求由导出承接（[`EXPORT_MAX_ROWS`]）；超过本页码的请求语义为**钳到边界页**
+/// （返回该页内容而非空集：与"深到不存在的页返回空集"不同——钳制点是扫描代价
+/// 上界，不是数据边界）。oper_log / logininfor / user 三表已 keyset 化（b286/b311）
+/// 不受影响；其余 offset 点位经 [`offset_of`] 单一事实源自动受保护。
+pub const MAX_PAGE_NUM: u64 = 1_000;
+
 /// 导出接口单次返回行数上限（防止 OOM 与长事务拖垮 DB）
 ///
 /// 各 service 的 `export_*` 方法在调用 repository 全量/大分页查询时，
@@ -61,6 +72,10 @@ pub const EXPORT_MAX_ROWS: u64 = 50000;
 ///   以免出现"offset 按封顶值算、LIMIT 按原值算"的错位跳行。
 pub fn offset_of(page_num: u64, limit: u64) -> u64 {
     let page_num = if page_num == 0 { 1 } else { page_num };
+    // b323 深翻页保护：页码钳到 [`MAX_PAGE_NUM`]（见常量立案）。
+    // 钳制在 saturating_mul 之前——保证 offset 上界恒为 (MAX_PAGE_NUM-1)×limit，
+    // 与 i64 转换安全（后者仍保留：防御 limit 侧的极端值）。
+    let page_num = page_num.min(MAX_PAGE_NUM);
     page_num
         .saturating_sub(1)
         .saturating_mul(limit)
@@ -534,17 +549,25 @@ mod tests {
         assert_eq!(d.offset(), 20);
     }
 
+    /// b71 单一事实源治理 + b323 深翻页保护：页码钳制**先于**溢出饱和发生——
+    /// 下游 raw SQL 分页边界存在 `offset as i64` 转换（repository::sys_notice_read），
+    /// u64 饱和值会翻成负数让数据库报错。新语义下超大页码先钳到 [`MAX_PAGE_NUM`]
+    /// （扫描代价上界，返回边界页而非空集），limit 侧的极端溢出仍由 saturating 链
+    /// + i64 上界兜底——两层防护各自保留活性。
     #[test]
-    fn page_domain_offset_clamps_to_i64_max_on_overflow() {
-        // b71 单一事实源治理：上界钳到 `i64::MAX` 而非饱和到 `u64::MAX`——
-        // 下游 raw SQL 分页边界存在 `offset as i64` 转换（repository::sys_notice_read），
-        // u64 饱和值会翻成负数让数据库报错，而"深到不存在的页"正确语义是返回空集。
+    fn page_domain_offset_clamps_page_num_before_overflow_saturation() {
+        // 页码钳制：u64::MAX 页与第 MAX_PAGE_NUM 页同 offset（边界页语义）
         let d = PageDomain {
             page_num: u64::MAX,
-            page_size: u64::MAX,
+            page_size: 100,
             ..PageDomain::default()
         };
-        assert_eq!(d.offset(), i64::MAX as u64);
+        assert_eq!(d.offset(), (MAX_PAGE_NUM - 1) * 100);
+
+        // 溢出防护活性：页码钳制后 limit 侧极端值仍饱和到 i64 上界
+        assert_eq!(offset_of(MAX_PAGE_NUM, u64::MAX), i64::MAX as u64);
+
+        // 闭环：offset 必须可无损转 i64（否则拼进 SQL 会变负数）
         assert!(
             i64::try_from(d.offset()).is_ok(),
             "offset 必须可无损转 i64（否则拼进 SQL 会变负数）"
@@ -558,8 +581,20 @@ mod tests {
         assert_eq!(offset_of(4, 25), 75);
         assert_eq!(offset_of(0, 10), 0, "page_num=0 应归一到第 1 页");
         assert_eq!(offset_of(3, 0), 0, "limit=0 不得产生非零 offset");
-        assert_eq!(offset_of(u64::MAX, 100), i64::MAX as u64);
-        assert_eq!(offset_of(u64::MAX, u64::MAX), i64::MAX as u64);
+        // b323 深翻页保护：页码钳到 MAX_PAGE_NUM——u64::MAX 页与第 1000 页同 offset，
+        // "扫描代价有上界"取代"溢出安全"成为 u64::MAX 形态的新语义（溢出防护仍由
+        // saturating 链兜底，测试只是不再能从结果区分两者）
+        assert_eq!(
+            offset_of(u64::MAX, 100),
+            offset_of(MAX_PAGE_NUM, 100),
+            "超界页码必须钳到边界页"
+        );
+        assert_eq!(offset_of(u64::MAX, 100), (MAX_PAGE_NUM - 1) * 100);
+        assert_eq!(
+            offset_of(MAX_PAGE_NUM + 1, 100),
+            offset_of(MAX_PAGE_NUM, 100),
+            "边界外一页同界"
+        );
         // 手写点位与 PageDomain 必须给出同一个 offset
         for (num, size) in [(1u64, 10u64), (7, 20), (0, 10), (999, 3), (u64::MAX, 100)] {
             let d = PageDomain {
@@ -771,8 +806,13 @@ mod tests {
         assert_eq!(page_args(4, 999_999), (3 * MAX_PAGE_SIZE, MAX_PAGE_SIZE));
         // pageNum=0：归一到第 1 页，且不得下溢
         assert_eq!(page_args(0, 10), (0, 10));
-        // 超大页码：饱和到 i64::MAX（深页的正确语义是空集，而不是让 DB 报错）
-        assert_eq!(page_args(u64::MAX, 10), (i64::MAX as u64, 10));
+        // 超大页码：钳到 MAX_PAGE_NUM 边界页（b323 深翻页保护：扫描代价上界，
+        // 返回边界页而非空集/饱和值——与 offset_of 单一事实源自动同源）
+        assert_eq!(
+            page_args(u64::MAX, 10),
+            (offset_of(MAX_PAGE_NUM, 10), 10),
+            "超大页码必须钳到边界页且与 offset_of 同源"
+        );
         // 业务自有上限档位
         assert_eq!(page_args_capped(3, 150, 200), (300, 150));
         assert_eq!(page_args_capped(3, 1500, 200), (2 * 200, 200));

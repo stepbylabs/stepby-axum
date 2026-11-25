@@ -124,14 +124,29 @@ async fn async_main() -> anyhow::Result<()> {
     // 改为在 router 层通过 tower_http::timeout::TimeoutLayer 设置请求级超时（见 build_app），
     // 防止慢速请求耗尽连接池。生产环境建议同时在反向代理（Nginx）层配置
     // client_header_timeout / client_body_timeout 实现纵深防御。
-    axum::serve(
+    //
+    // b324 优雅停机（P1）：升级（WebSocket）连接不被 hyper 的 graceful_shutdown 收敛
+    // （活跃客户端持续回 pong ⇒ 业务读循环永不退出 ⇒ serve 永不返回）。修复双层：
+    // ① 应用层信号广播——`shutdown_signal()`（common::shutdown）收到信号时置位全局
+    //    watch，每条 WS 连接的 shutdown 臂发 GoingAway Close 后退出，serve 的 graceful
+    //    等待随之收敛（优雅优先：客户端可感知"服务端停机"）；
+    // ② 本层超时兜底——若有顽固连接（写卡死在半开 socket 等）仍未退出，超时后强制
+    //    收敛保证进程必然退出。兜底值 = WS 写超时 10s + Close 应答余量 20s（正常路径
+    //    WS 臂在信号后秒级退出，超时只在异常路径生效）。
+    let serve_fut = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    .with_graceful_shutdown(stepby_axum::common::shutdown::shutdown_signal());
 
-    tracing::info!("HTTP 服务已停止，正在关闭调度器...");
+    const SERVE_DRAIN_TIMEOUT_SECS: u64 = 30;
+    match tokio::time::timeout(Duration::from_secs(SERVE_DRAIN_TIMEOUT_SECS), serve_fut).await {
+        Ok(Ok(())) => tracing::info!("HTTP 服务已停止（连接全部优雅收敛）"),
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => tracing::warn!(
+            "HTTP 服务 drain 超时（>{SERVE_DRAIN_TIMEOUT_SECS}s，存在未收敛的连接），强制退出"
+        ),
+    }
 
     // 优雅关闭调度器（P0-R81-020）
     // 使用 GRACEFUL_SHUTDOWN_TIMEOUT_SECS 超时保护，避免 shutdown 流程卡死导致进程无法退出
@@ -178,33 +193,4 @@ fn init_panic_hook() {
         );
         default_hook(info);
     }));
-}
-
-/// 监听 Ctrl+C 信号实现优雅关闭
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        if tokio::signal::ctrl_c().await.is_err() {
-            tracing::warn!("Ctrl+C 信号处理器安装失败");
-        }
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sig) => {
-                if sig.recv().await.is_none() {
-                    tracing::warn!("SIGTERM 信号处理器异常");
-                }
-            }
-            Err(_) => tracing::warn!("SIGTERM 信号处理器安装失败"),
-        }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
-    }
 }
