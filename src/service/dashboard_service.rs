@@ -351,7 +351,7 @@ fn user_alive_condition() -> sea_orm::Condition {
         .add(UserCol::DelFlag.is_null())
 }
 
-/// b318 SQL-NULL-1：sys_role.del_flag 同样可空（Option<String>），TotalRoles /
+/// b318 SQL-NULL-1：sys_role.del_flag 同样可空（`Option<String>`），TotalRoles /
 /// ActiveRoles 两处裸 `.ne("2")` 同病，与用户侧同口径收敛。
 fn role_alive_condition() -> sea_orm::Condition {
     use sys_role::Column as RoleCol;

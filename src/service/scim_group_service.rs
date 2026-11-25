@@ -1276,7 +1276,7 @@ async fn insert_members_batch<C: ConnectionTrait>(
 }
 
 /// 批量成员校验（b323）：一次 `find_by_ids` 取回未删用户，缺失集 400、跨租集 403
-/// （与单条 [`validate_member`] 同码同语义，只是把"首个违规"扩展为"违规明细全列"）。
+/// （与单条成员校验同码同语义，只是把"首个违规"扩展为"违规明细全列"）。
 async fn validate_members_batch<C: ConnectionTrait>(
     txn: &C,
     user_ids: &[i64],

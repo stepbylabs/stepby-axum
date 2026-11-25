@@ -295,7 +295,8 @@ pub async fn oper_log_middleware(
 
     // 捕获变更前数据快照 Value（仅 PUT/DELETE 请求）
     // 同时用于：① oper_before 字段；② PUT 成功后与变更后快照比对得到字段级 diff
-    let before_value = capture_before_snapshot(&state, &method, &oper_url, record_id).await;
+    let before_value =
+        capture_before_snapshot(&state, &method, &oper_url, record_id, operator_tid).await;
     let oper_before = match &before_value {
         Some(v) => safe_truncate(&audit_value_json("oper_before", v), MAX_LOG_FIELD_LEN),
         None => String::new(),
@@ -413,7 +414,7 @@ pub async fn oper_log_middleware(
     let oper_diff = if business_type == 2 && status == "0" {
         match (record_id, &before_value) {
             (Some(id), Some(before_val)) => {
-                match read_snapshot_for_audit(&state, &oper_url, id).await {
+                match read_snapshot_for_audit(&state, &oper_url, id, operator_tid).await {
                     Some(after_val) => compute_field_diff(before_val, &after_val),
                     None => String::new(),
                 }
@@ -600,10 +601,38 @@ enum SnapshotRead {
 /// `oper_before` 落库成字符串 `"null"`（界面上显示 null），而 diff 侧
 /// `Null.as_object()` = None ⇒ 空串 ⇒ 又回退启发式——**读到了**这件事被折成
 /// 两种相反的坏结局，比"没读到"更难归因。
-fn snapshot_outcome<T: serde::Serialize>(read: Result<T, ServiceError>) -> SnapshotRead {
+/// `operator_tid`：操作者租户归属，用于审计快照的**读侧租户谓词**。
+///
+/// b327（P1）：快照在 `next.run`（鉴权/判权）**之前**按平台视角读取——
+/// `get_user_by_id(id)` 只按主键查、不过滤 tenant。租户 A 操作者 PUT/DELETE 他租 uid
+/// 时请求会被 handler 403/404，但中间件已把目标用户的完整 PII（UserVo flatten
+/// SysUserModel，含 phone/email）写进 `oper_before`——租户管理员可读审计日志 ⇒ 跨租户
+/// PII 泄漏。根因是"先读后派生写"的读侧与写侧谓词不一致（AGENTS 全局铁律第 1 条）。
+///
+/// 修法不在各 service 加 scoped 重载（13 处调用点、签名各异），而是在**唯一出口**
+/// `snapshot_outcome` 按实体自带的 `tenantId` 校验归属：读到了他租数据也按 `Absent`
+/// 处理（无快照 = 无可泄漏字段）。无 `tenantId` 的实体（sys_menu 平台共享）放行。
+/// `Absent` 与"这一行确实不在"同形——两者对审计而言都意味着"没有可记录的目标资源"，
+/// 不需要新枚举分支，也不破坏既有 ③ 三态语义。
+fn snapshot_outcome<T: serde::Serialize>(
+    read: Result<T, ServiceError>,
+    operator_tid: i64,
+) -> SnapshotRead {
     match read {
         Ok(vo) => match serde_json::to_value(&vo) {
-            Ok(value) => SnapshotRead::Found(value),
+            Ok(value) => {
+                let resource_tid = value
+                    .get("tenantId")
+                    .or_else(|| value.get("tenant_id"))
+                    .and_then(|v| v.as_i64());
+                match resource_tid {
+                    Some(tid) if !crate::common::tenant::tenant_allowed(operator_tid, tid) => {
+                        // 他租资源：按"看不到"处理，绝不把内容写进审计日志
+                        SnapshotRead::Absent
+                    }
+                    _ => SnapshotRead::Found(value),
+                }
+            }
             Err(e) => SnapshotRead::Unreadable(format!("序列化失败: {e}")),
         },
         Err(e) if e.code == SNAPSHOT_NOT_FOUND_CODE => SnapshotRead::Absent,
@@ -660,11 +689,13 @@ async fn fetch_snapshot_value(
     state: &Arc<AppState>,
     oper_url: &str,
     id: i64,
+    operator_tid: i64,
 ) -> Option<SnapshotRead> {
     // 根据路径前缀分派到对应 service
     if oper_url.starts_with("/system/user") {
         Some(snapshot_outcome(
             state.user_service.get_user_by_id(id).await,
+            operator_tid,
         ))
     } else if oper_url.starts_with("/system/role") {
         Some(snapshot_outcome(
@@ -672,10 +703,12 @@ async fn fetch_snapshot_value(
                 .role_service
                 .get_role_by_id(id, None) // 内部快照提取：无操作人上下文，不过滤
                 .await,
+            operator_tid,
         ))
     } else if oper_url.starts_with("/system/menu") {
         Some(snapshot_outcome(
             state.menu_service.get_menu_by_id(id).await,
+            operator_tid,
         ))
     } else if oper_url.starts_with("/system/dept") {
         Some(snapshot_outcome(
@@ -683,6 +716,7 @@ async fn fetch_snapshot_value(
                 .dept_service
                 .get_dept_by_id(id, None, None) // 内部快照提取：无操作人上下文，不过滤
                 .await,
+            operator_tid,
         ))
     } else if oper_url.starts_with("/system/post") {
         Some(snapshot_outcome(
@@ -690,6 +724,7 @@ async fn fetch_snapshot_value(
                 .post_service
                 .get_post_by_id(id, 0) // 内部快照提取：0=平台视角，不做租户越权过滤
                 .await,
+            operator_tid,
         ))
     } else if oper_url.starts_with("/system/config") {
         Some(snapshot_outcome(
@@ -697,6 +732,7 @@ async fn fetch_snapshot_value(
                 .config_service
                 .get_config_by_id(id, None) // 内部快照提取：无操作人上下文，不过滤（平台视角）
                 .await,
+            operator_tid,
         ))
     } else if oper_url.starts_with("/system/notice") {
         Some(snapshot_outcome(
@@ -704,6 +740,7 @@ async fn fetch_snapshot_value(
                 .notice_service
                 .get_notice_by_id(id, 0) // 内部快照提取：0=平台视角，不做租户越权过滤
                 .await,
+            operator_tid,
         ))
     } else if oper_url.starts_with("/system/dict/type") {
         Some(snapshot_outcome(
@@ -711,6 +748,7 @@ async fn fetch_snapshot_value(
                 .dict_service
                 .get_dict_type_by_id(id, None) // 内部快照提取：无操作人上下文，不过滤（平台视角）
                 .await,
+            operator_tid,
         ))
     } else if oper_url.starts_with("/system/dict/data") {
         Some(snapshot_outcome(
@@ -718,9 +756,13 @@ async fn fetch_snapshot_value(
                 .dict_service
                 .get_dict_data_by_id(id, None) // 内部快照提取：无操作人上下文，不过滤（平台视角）
                 .await,
+            operator_tid,
         ))
     } else if oper_url.starts_with("/monitor/job") {
-        Some(snapshot_outcome(state.job_service.get_job_by_id(id).await))
+        Some(snapshot_outcome(
+            state.job_service.get_job_by_id(id).await,
+            operator_tid,
+        ))
     } else {
         None
     }
@@ -734,8 +776,9 @@ async fn read_snapshot_for_audit(
     state: &Arc<AppState>,
     oper_url: &str,
     id: i64,
+    operator_tid: i64,
 ) -> Option<serde_json::Value> {
-    match fetch_snapshot_value(state, oper_url, id).await {
+    match fetch_snapshot_value(state, oper_url, id, operator_tid).await {
         Some(SnapshotRead::Found(value)) => Some(value),
         // 这一行确实不在：before 快照语义下是正常结局（DELETE 幂等路径），不留痕
         Some(SnapshotRead::Absent) => None,
@@ -762,13 +805,14 @@ async fn capture_before_snapshot(
     method: &Method,
     oper_url: &str,
     id: Option<i64>,
+    operator_tid: i64,
 ) -> Option<serde_json::Value> {
     // 仅对 PUT/DELETE 捕获
     if !matches!(method, &Method::PUT | &Method::DELETE) {
         return None;
     }
     let id = id?; // 无 ID，跳过
-    read_snapshot_for_audit(state, oper_url, id).await
+    read_snapshot_for_audit(state, oper_url, id, operator_tid).await
 }
 
 /// 计算字段级 before→after 差异（Tier-S #2）
@@ -1820,27 +1864,70 @@ mod tests {
         }
     }
 
+    /// b327（P1）：审计快照在鉴权前按平台视角读，读到的他租实体不得进 `oper_before`。
+    /// 唯一出口 `snapshot_outcome` 按实体自带 tenantId + 操作者 tid 做读侧谓词校验：
+    /// 他租 ⇒ Absent（与"这一行不在"同形、无可泄漏内容）；平台管理员(tid=0) ⇒ Found；
+    /// 无 tenantId 的平台共享实体（sys_menu）⇒ Found（无租户归属，不作判据）。
+    #[test]
+    fn snapshot_outcome_drops_cross_tenant_entity_before_audit_log() {
+        let foreign = serde_json::json!({
+            "userId": 9,
+            "userName": "victim",
+            "phonenumber": "13800138000",
+            "email": "victim@example.com",
+            "tenantId": 7
+        });
+        // 租户 3 的操作者读到了租户 7 的用户 ⇒ 必须丢弃（否则 PII 进 oper_before）
+        assert!(matches!(
+            snapshot_outcome(Ok::<_, ServiceError>(foreign.clone()), 3),
+            SnapshotRead::Absent
+        ));
+        // 同一资源，本人租户 7 ⇒ 正常留快照
+        assert!(matches!(
+            snapshot_outcome(Ok::<_, ServiceError>(foreign.clone()), 7),
+            SnapshotRead::Found(_)
+        ));
+        // 平台管理员（tid=0）代管任意租户 ⇒ 正常留快照
+        assert!(matches!(
+            snapshot_outcome(Ok::<_, ServiceError>(foreign), 0),
+            SnapshotRead::Found(_)
+        ));
+        // 无 tenantId 的平台共享实体（menu）⇒ 放行，不把"缺字段"误判成越权
+        let platform = serde_json::json!({ "menuId": 1, "menuName": "系统管理" });
+        assert!(matches!(
+            snapshot_outcome(Ok::<_, ServiceError>(platform), 3),
+            SnapshotRead::Found(_)
+        ));
+        // snake_case 兼容（部分内部快照未 rename camelCase）
+        let snake = serde_json::json!({ "userId": 8, "tenant_id": 9 });
+        assert!(matches!(
+            snapshot_outcome(Ok::<_, ServiceError>(snake), 3),
+            SnapshotRead::Absent
+        ));
+    }
+
     /// 快照读取的三条臂必须是**三种可区分的结局**（b155 项 3⑥ 立案的那一折）。
     #[test]
     fn snapshot_outcome_keeps_the_three_outcomes_distinct() {
         // ① 读到 ⇒ Found，且实体原样交出去
         let vo = serde_json::json!({ "userId": 7, "userName": "e2e" });
-        match snapshot_outcome(Ok::<_, ServiceError>(vo.clone())) {
+        match snapshot_outcome(Ok::<_, ServiceError>(vo.clone()), 0) {
             SnapshotRead::Found(value) => assert_eq!(value, vo, "Found 必须原样携带读到的实体"),
             other => panic!("读到实体却落进 {other:?} ⇒ 快照值在归一层被丢掉"),
         }
         // ② 这一行确实不在 ⇒ Absent，且不带故障文案（否则 DELETE 的幂等路径每轮刷 WARN）
-        match snapshot_outcome(Err::<serde_json::Value, _>(ServiceError::not_found(
-            "不存在",
-        ))) {
+        match snapshot_outcome(
+            Err::<serde_json::Value, _>(ServiceError::not_found("不存在")),
+            0,
+        ) {
             SnapshotRead::Absent => {}
             other => panic!("「没有这一行」落进 {other:?} ⇒ 正常结局被当成故障留痕"),
         }
         // ③ 读不出来 ⇒ Unreadable，且原因里必须看得见码值与文案（可归因，不是一个「失败」）
-        match snapshot_outcome(Err::<serde_json::Value, _>(ServiceError::new(
-            503,
-            "连接池耗尽",
-        ))) {
+        match snapshot_outcome(
+            Err::<serde_json::Value, _>(ServiceError::new(503, "连接池耗尽")),
+            0,
+        ) {
             SnapshotRead::Unreadable(why) => {
                 assert!(why.contains("503"), "留痕里看不见码值 ⇒ 无法归因：{why}");
                 assert!(why.contains("连接池耗尽"), "留痕里看不见原因：{why}");
@@ -1849,7 +1936,7 @@ mod tests {
         }
         // ④ 序列化失败同样算 Unreadable，**绝不**产出 `Some(Value::Null)`
         //（旧写法的 `unwrap_or_default()` 会落库成字符串 "null"，界面显示 null）
-        match snapshot_outcome(Ok::<_, ServiceError>(AlwaysFails)) {
+        match snapshot_outcome(Ok::<_, ServiceError>(AlwaysFails), 0) {
             SnapshotRead::Unreadable(why) => {
                 assert!(why.contains("序列化失败"), "留痕没说是哪一腿坏了：{why}")
             }
@@ -1885,7 +1972,7 @@ mod tests {
         // 真到了也只能算「读不出来」——方向取「向留痕倾斜」（69(a)），不为其单开一档。
         assert!(
             matches!(
-                snapshot_outcome(Err::<serde_json::Value, _>(ServiceError::forbidden("x"))),
+                snapshot_outcome(Err::<serde_json::Value, _>(ServiceError::forbidden("x")), 0),
                 SnapshotRead::Unreadable(_)
             ),
             "非 404 的错误必须算读不出来"
