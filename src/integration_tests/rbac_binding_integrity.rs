@@ -273,7 +273,7 @@ fn violations(src: &str, sig: &str, gate_token: &str, write_anchor: &str) -> Vec
 fn every_binding_writer_holds_the_gate_before_db_access() {
     let root = env!("CARGO_MANIFEST_DIR");
     // (文件, 入口签名, 抢闸写法, 写锚点)
-    let cases: [(&str, &str, &str, &str); 18] = [
+    let cases: [(&str, &str, &str, &str); 21] = [
         (
             "src/service/sys_user_service.rs",
             "pub async fn add_user(",
@@ -383,6 +383,27 @@ fn every_binding_writer_holds_the_gate_before_db_access() {
         (
             "src/service/sys_oauth_service.rs",
             "async fn auto_create_and_bind(",
+            "acquire_rbac_bind",
+            "transaction::<",
+        ),
+        // b340：批量授权/取消/数据范围三个入口都写 RBAC 关联行，但此前不在登记表里——
+        // 闸门本体已覆盖单条绑定与角色删除，批量版漏网会让"授权返回 200 但从未生效"
+        // （写侧造行、读侧 role_grant_is_consistent 丢弃），正是 b338 立闸时要堵的形状。
+        (
+            "src/service/sys_role_service.rs",
+            "pub async fn select_all_auth_users(",
+            "acquire_rbac_bind",
+            "transaction::<",
+        ),
+        (
+            "src/service/sys_role_service.rs",
+            "pub async fn cancel_all_auth_users(",
+            "acquire_rbac_bind",
+            "transaction::<",
+        ),
+        (
+            "src/service/sys_role_service.rs",
+            "pub async fn update_data_scope(",
             "acquire_rbac_bind",
             "transaction::<",
         ),

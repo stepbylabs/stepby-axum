@@ -1297,6 +1297,11 @@ impl SysRoleService {
             )));
         }
 
+        // b340：角色数据范围写 sys_role_dept，与「角色本身删除」「菜单删除」共用同一把
+        // RBAC 关联闸。抢闸早于下面所有 dept 归属/存在性校验读——校验读到的部门若在抢闸前
+        // 已被并发删除，闸就白加了（b337「闸只串行化写、不串行化读的时点」同形）。
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+
         // b188：从属 id 列表归属校验——`sys_role_dept` 是无 tenant_id 的关联表，其"依赖父表
         // JOIN 安全"的前提是**写入时校验父资源归属**（与 sys_user_service 的岗位同口径）。
         // 旧实现只校验了主角色的归属，dept_ids（#[garde(skip)]）原样落库 ⇒ 租户操作者可把
@@ -1619,6 +1624,10 @@ impl SysRoleService {
         self.ensure_role_in_operator_tenant(operator_tid, dto.role_id)
             .await?;
 
+        // b340：批量取消授权写 sys_user_role，与批量授予/角色删除共用同一把 RBAC 关联闸。
+        // 抢闸早于下面的用户归属/档位校验读（b337/b338 同形）。
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+
         // 垂直越权校验（b323 批量化：原每用户 2 次点查——operator 侧还恒定重复；
         // 现 1 条 operator 档位 + 1 条目标档位聚合，与 M 无关）。
         // 语义与 check_vertical_auth_by_user_id 逐字同源：双方各有角色档位时
@@ -1763,6 +1772,11 @@ impl SysRoleService {
         let role_tid = self
             .ensure_role_in_operator_tenant(operator_tid, dto.role_id)
             .await?;
+
+        // b340：批量授予写 sys_user_role，与「用户角色绑定」单条入口及「角色删除」
+        // 共用同一把 RBAC 关联闸。抢闸早于下面所有用户归属/档位校验读——并发删除角色时
+        // 这些读到的父行可能已失效，闸必须在读之前落下（b337/b338 同形）。
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
 
         // b153 项 1（N-152-C）：归属一致性还差第二条腿——**角色租户必须等于用户租户**。
         // 上一段那条判据对平台操作者（tid=0）恒放行（`tenant_allowed(0, x) == true`），
