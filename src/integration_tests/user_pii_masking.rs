@@ -202,7 +202,12 @@ async fn it_form_data_three_ways() {
     let vo = ctx
         .state
         .user_service
-        .get_user_form_data(Some(9312), Some(9311), None)
+        .get_user_form_data(
+            Some(9312),
+            Some(9311),
+            None,
+            &std::collections::HashSet::new(),
+        )
         .await
         .expect("get_user_form_data（他人）失败");
     let data = vo.data.expect("详情应含 data");
@@ -213,7 +218,12 @@ async fn it_form_data_three_ways() {
     let vo = ctx
         .state
         .user_service
-        .get_user_form_data(Some(9311), Some(9311), None)
+        .get_user_form_data(
+            Some(9311),
+            Some(9311),
+            None,
+            &std::collections::HashSet::new(),
+        )
         .await
         .expect("get_user_form_data（本人）失败");
     let data = vo.data.expect("详情应含 data");
@@ -224,10 +234,62 @@ async fn it_form_data_three_ways() {
     let vo = ctx
         .state
         .user_service
-        .get_user_form_data(Some(9312), Some(9313), None)
+        .get_user_form_data(
+            Some(9312),
+            Some(9313),
+            None,
+            &std::collections::HashSet::new(),
+        )
         .await
         .expect("get_user_form_data（超管）失败");
     let data = vo.data.expect("详情应含 data");
     assert_eq!(data.phonenumber.as_deref(), Some(PHONE));
     assert_eq!(data.email.as_deref(), Some(EMAIL));
+}
+
+/// b348：M2 隐藏列在**详情面**同样生效（此前只裁列表——GET /system/user/{id} 兼任
+/// 详情查看与编辑回显，列表被隐藏的手机号点开详情仍返回掩码形态，违反 M2
+/// "隐藏连形态都不给"）。隐藏字段的 None 回显与 edit_user 的"None = 不修改"
+/// 语义天然兼容，编辑流不受影响。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn it_form_data_honours_hidden_fields() {
+    let ctx = TestContext::new().await;
+    let db = &ctx.state.db;
+
+    insert_user_with_pii(db, 9321, Some(9400)).await;
+    insert_user_with_pii(db, 9322, Some(9400)).await;
+    insert_role(db, 9321, "1", false).await;
+    bind_role(db, 9321, 9321).await;
+
+    // 隐藏 phone：详情面应整体不可见（None，而非掩码形态）
+    let mut hidden = std::collections::HashSet::new();
+    hidden.insert("phonenumber".to_string());
+    let vo = ctx
+        .state
+        .user_service
+        .get_user_form_data(Some(9322), Some(9321), None, &hidden)
+        .await
+        .expect("get_user_form_data（M2 隐藏）失败");
+    let data = vo.data.expect("详情应含 data");
+    assert_eq!(
+        data.phonenumber, None,
+        "M2 隐藏的手机号在详情面必须整体不可见（None），不得返回掩码形态"
+    );
+    // 未隐藏字段照常走掩码口径
+    assert_eq!(data.email.as_deref(), Some(EMAIL_MASKED));
+
+    // 空集合（关闭态）零变化：原值照常按掩码口径下发
+    let vo = ctx
+        .state
+        .user_service
+        .get_user_form_data(
+            Some(9322),
+            Some(9321),
+            None,
+            &std::collections::HashSet::new(),
+        )
+        .await
+        .expect("get_user_form_data（关闭态）失败");
+    let data = vo.data.expect("详情应含 data");
+    assert_eq!(data.phonenumber.as_deref(), Some(PHONE_MASKED));
 }

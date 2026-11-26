@@ -729,13 +729,44 @@ impl ReportDatasetService {
 
         // 列元数据采样回写（columns_meta 缓存，供设计器）
         let meta = serde_json::json!({ "columns": columns });
-        let mut am: ReportDatasetActiveModel = ReportDatasetEntity::find_by_id(m.dataset_id)
+        // b348：回写前复核模板未变 + update_time CAS。进入时加载数据集快照（本函数开头），
+        // 慢查询期间另一设计者 edit_dataset 换了模板 ⇒ 旧模板采样出的列清单无条件覆盖
+        // 新模板行的 columns_meta（此前按主键无条件整行覆盖）：设计器字段选择器按旧列
+        // 展示，图表字段映射与真实结果集静默错位。模板已变或行被并发更新 ⇒ 放弃回写
+        // （本次试跑结果照常返回；缓存由下一次对新模板的试跑刷新）。
+        let reloaded = ReportDatasetEntity::find_by_id(m.dataset_id)
             .one(&self.db)
             .await?
-            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.report.dataset_not_found")))?
-            .into();
+            .ok_or_else(|| {
+                ServiceError::not_found(&crate::tr!("error.report.dataset_not_found"))
+            })?;
+        let template_unchanged = reloaded.sql_template == m.sql_template;
+        let snapshot_update_time = reloaded.update_time;
+        let mut am: ReportDatasetActiveModel = reloaded.into();
         am.columns_meta = Set(Some(meta.to_string()));
-        am.update(&self.db).await?;
+        am.update_time = Set(Some(crate::common::datetime::now_naive()));
+        if template_unchanged {
+            let mut upd = ReportDatasetEntity::update_many()
+                .set(am)
+                .filter(ReportDatasetColumn::DatasetId.eq(m.dataset_id));
+            upd = match snapshot_update_time {
+                Some(t) => upd.filter(ReportDatasetColumn::UpdateTime.eq(t)),
+                // 存量行 update_time 为 NULL：`= NULL` 恒假，必须用 IS NULL 保持可比对
+                None => upd.filter(ReportDatasetColumn::UpdateTime.is_null()),
+            };
+            let res = upd.exec(&self.db).await?;
+            if res.rows_affected == 0 {
+                tracing::info!(
+                    dataset_id = m.dataset_id,
+                    "columns_meta 回写 CAS 落空：模板已被并发更新（旧采样结果不覆盖）"
+                );
+            }
+        } else {
+            tracing::info!(
+                dataset_id = m.dataset_id,
+                "columns_meta 回写放弃：模板在试跑期间被并发更新（旧采样结果不覆盖新模板行）"
+            );
+        }
 
         let truncated = out_rows.len() as u64 >= PREVIEW_ROW_LIMIT;
         Ok(DatasetPreviewVo {
@@ -840,6 +871,10 @@ impl ReportDatasetService {
             // 引用完整性（b224）：先确认"这块看板归你"，再校验图表引用的数据集——
             // 顺序不能反，否则无权碰这块看板的人能借错误文案逐个探测数据集 id 是否存在
             self.validate_chart_refs(operator_tid, &chart_refs).await?;
+            // b348：update_time 快照 CAS——此前主键无条件整行覆盖，设计者 A 基于 v1
+            // 布局的后写会静默抹掉设计者 B 已提交的 v2（双方都收到 200，布局是纯 JSON
+            // 无外键无 diff，事后无法发现）。0 行受影响 ⇒ 并发更新过 ⇒ 409 提示刷新。
+            let snapshot_update_time = m.update_time;
             let mut am: ReportDashboardActiveModel = m.into();
             am.dashboard_name = Set(dto.dashboard_name);
             am.layout_json = Set(dto.layout_json.to_string());
@@ -848,7 +883,30 @@ impl ReportDatasetService {
             am.remark = Set(dto.remark);
             am.update_by = Set(Some(operator.to_string()));
             am.update_time = Set(Some(now));
-            let updated = am.update(&self.db).await?;
+            let mut upd = ReportDashboardEntity::update_many()
+                .set(am)
+                .filter(ReportDashboardColumn::DashboardId.eq(dashboard_id));
+            upd = match snapshot_update_time {
+                Some(t) => upd.filter(ReportDashboardColumn::UpdateTime.eq(t)),
+                // 存量行 update_time 为 NULL：`= NULL` 恒假，必须用 IS NULL 保持可比对
+                None => upd.filter(ReportDashboardColumn::UpdateTime.is_null()),
+            };
+            let res = upd.exec(&self.db).await?;
+            if res.rows_affected == 0 {
+                tracing::warn!(
+                    dashboard_id,
+                    "看板保存 CAS 落空：并发更新过（后写覆盖已拦截）"
+                );
+                return Err(ServiceError::conflict(&crate::tr!(
+                    "error.report.dashboard_conflict"
+                )));
+            }
+            let updated = ReportDashboardEntity::find_by_id(dashboard_id)
+                .one(&self.db)
+                .await?
+                .ok_or_else(|| {
+                    ServiceError::not_found(&crate::tr!("error.report.dashboard_not_found"))
+                })?;
             Ok(DashboardVo::from_model(&updated))
         } else {
             let dup = ReportDashboardEntity::find()

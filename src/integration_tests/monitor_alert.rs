@@ -804,13 +804,15 @@ async fn test_alert_send_resolved_preflight_failure_leaves_retriable_log() {
         del_flag: Some("0".to_string()),
     };
 
-    // 正控：合法 DTO 的正常投递语义不得改变（status='0' 成功行）
+    // 正控：合法 DTO 的正常投递语义不得改变（status='0' 成功行）。
+    // b348：site 渠道 to_addr 必须是**存活的数字用户 id**（非法值此前静默假成功已反转
+    // 为可归因失败）——对照行的收件人从 marker 串改为种子用户 1。
     let ok_log = svc
         .send_resolved(
             SendDto {
                 template_code: "c2-tpl".to_string(),
                 channel_code: Some("c2-site".to_string()),
-                to_addr: "c2-ok-marker".to_string(),
+                to_addr: "1".to_string(),
                 params: HashMap::new(),
             },
             template.clone(),

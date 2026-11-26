@@ -510,6 +510,7 @@ error:
     busy: 报表查询并发已达上限，请稍后重试
     dashboard_code_duplicate: 大屏编码已存在
     dashboard_not_found: 大屏不存在
+    dashboard_conflict: 大屏已被他人更新（当前保存基于旧版本），请刷新后重编辑
     dataset_code_duplicate: 数据集编码已存在
     dataset_disabled: 数据集已停用，不可试跑
     dataset_id_required: 缺少数据集 ID
@@ -615,6 +616,7 @@ error:
     sms_config_invalid: '短信渠道配置无效'
     sms_send_failed: '短信投递失败，已转入待重试'
     robot_config_invalid: 'IM 机器人渠道配置无效（config_json 需含 webhookUrl，钉钉可加 secret）'
+    site_addr_invalid: '站内信收件人无效（to_addr 必须为存活的用户 ID）'
     robot_send_failed: 'IM 机器人投递失败，已转入待重试'
     sms_template_code_required: '云厂商短信渠道必须由配置了云端模板 code（sms_template_code）的模板投递'
     channel_in_use: "消息渠道「%{channel_name}」已被消息模板引用，无法删除"

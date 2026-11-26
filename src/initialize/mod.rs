@@ -823,6 +823,10 @@ impl AppInitializer {
             )
             .await?,
         );
+        // b348：自引用弱句柄——cron 失配自愈（其他实例到点检测 cron 已改并重注册）。
+        // 必须先于 load_from_db：add_job 闭包捕获 Weak 克隆，晚 set 会让启动期注册的
+        // 任务在失配时拿不到调度器句柄。
+        let _ = job_scheduler.self_weak.set(Arc::downgrade(&job_scheduler));
         // 创建临时 Service 用于 load_from_db（需要 Repository）
         let temp_job_service =
             crate::service::SysJobService::new(db.clone(), job_scheduler.clone());

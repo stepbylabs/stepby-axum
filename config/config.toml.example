@@ -92,6 +92,17 @@ external_probes = "off"
 probe_timeout_ms = 1500       # 单探针超时（毫秒，夹在 200..=10000）
 probe_cache_ttl_secs = 30     # 外部探针结果缓存 TTL（秒，夹在 5..=3600）
 
+# ==================== 自助注册（[register]） ====================
+# 注册开关与验证码开关是运行时 sys_config 键（sys.account.registerUser / captchaEnabled，
+# 管理员改了即时生效），本段只承载账号归属档位。
+#
+# tenant_from = "platform"（**默认**）：注册账号一律归属平台租户 0（现状等价）。
+# tenant_from = "host"：经租户专属域名（HostTenant 上下文）发起的注册归属该租户，
+#   租户账号配额随之生效；平台域名/IP 直访（无 host 上下文）仍归平台租户。
+# 非法取值回落 platform 并打 WARN（fail-safe）。
+[register]
+tenant_from = "platform"
+
 [server]
 host = "0.0.0.0"
 port = 8080

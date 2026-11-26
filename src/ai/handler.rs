@@ -82,13 +82,16 @@ pub async fn chat(
     let started = std::time::Instant::now();
     let uid = operator.user_id_i64()?;
     // AI-02：成功/失败都留痕（spawn 不阻塞响应；写入失败仅日志）
+    // b348：失败分支携带 LLM 已消耗的 token 用量（守卫拒绝时计费已发生，
+    // 此前 usage 随 Err 丢弃 ⇒ 失败留痕三列 NULL，失败流量成本观测整体失真）
     let outcome = match service.chat(&dto.question, tid).await {
         Ok(o) => o,
-        Err(e) => {
+        Err(failure) => {
             let db = state.db.clone();
             let eff = effective.clone();
             let q = dto.question.clone();
-            let emsg = e.to_string();
+            let emsg = failure.error.to_string();
+            let usage = failure.token_usage;
             crate::common::background::spawn_tracked(
                 "ai_save_history",
                 crate::common::background::LIGHT_DB_BUDGET,
@@ -106,12 +109,15 @@ pub async fn chat(
                         started.elapsed().as_millis(),
                         false,
                         Some(&emsg),
-                        None,
+                        usage,
                     )
                     .await;
                 },
             );
-            return Err(AppError::bad_request(&format!("AI 查询失败: {e}")));
+            return Err(AppError::bad_request(&format!(
+                "AI 查询失败: {}",
+                failure.error
+            )));
         }
     };
     {

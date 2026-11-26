@@ -2438,12 +2438,55 @@ impl SysFlowService {
                 "error.flow.pat_forbidden"
             )));
         }
+        // 快照预检（提前失败）：权威判定在闸内重读（resubmit_locked 开头）。
+        let pre = self.doc_by_id(doc_id).await?;
+        if pre.applicant_id != operator_id {
+            return Err(ServiceError::forbidden(&crate::tr!(
+                "error.flow.withdraw_only_applicant"
+            )));
+        }
+        if pre.status == "pending" {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.flow.task_not_pending"
+            )));
+        }
+        // b348：resubmit 与 approve/countersign 同族进 `flow_act_key` 单据闸。此前全程无闸：
+        // doc 快照判断 + 主键无条件覆盖 ⇒ 申请人双击"重新提交"时两个请求都读到
+        // rejected/round=R、都开 R+1 轮——assignee 解析相同则第二个事务撞
+        // `uk_flow_task_biz` 折 500（应为幂等失败语义），解析结果漂移（主管换人）则
+        // 两批插入各不相同都成功 ⇒ 同轮同节点两行 pending（幽灵待办），settle 通过后
+        // 不清兄弟行，另一人去批时重复插下一节点任务撞唯一键、单据卡中间态。
+        // 闸键取被重提交轮次（与该轮 approve/驳回共享互斥窗口），闸内重读 doc 权威判定。
+        let key = crate::common::write_guard::flow_act_key(
+            pre.tenant_id,
+            BIZ_TYPE_DEMO,
+            doc_id,
+            i64::from(pre.current_round),
+        );
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            FLOW_ACT_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            self.resubmit_demo_locked(doc_id, operator_id, comment),
+        )
+        .await
+    }
+
+    /// resubmit 的闸内实现（`flow_act_key` 持有中调用；doc 状态以闸内重读为准）。
+    async fn resubmit_demo_locked(
+        &self,
+        doc_id: i64,
+        operator_id: i64,
+        comment: Option<&str>,
+    ) -> Result<FlowSubmitOutcome, ServiceError> {
         let doc = self.doc_by_id(doc_id).await?;
         if doc.applicant_id != operator_id {
             return Err(ServiceError::forbidden(&crate::tr!(
                 "error.flow.withdraw_only_applicant"
             )));
         }
+        // 并发对手刚完成重提交 ⇒ status 已回 pending：幂等失败语义（400）而非撞唯一键 500
         if doc.status == "pending" {
             return Err(ServiceError::bad_request(&crate::tr!(
                 "error.flow.task_not_pending"

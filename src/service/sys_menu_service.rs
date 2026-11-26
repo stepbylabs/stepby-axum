@@ -357,6 +357,13 @@ impl SysMenuService {
     }
 
     /// 新增菜单
+    ///
+    /// b348：与 edit 同走 `menu_tree_key` 闸（此前全程无闸）。立案：父菜单存在性/
+    /// 软删校验（闸外）与事务内插入之间，并发的 `delete_menu` 可提交软删——新菜单
+    /// 的 parent_id 指向已删父 ⇒ 从树中永久不可达（幽灵节点），其 perms 若被角色
+    /// 持有仍参与鉴权。闸覆盖「父行校验 → perms 查重 → 插入 → 审计」；载荷纯函数
+    /// 校验（apply_menu_type_rules/ensure_menu_perm_format）与 i18n validate 留在
+    /// 抢闸之前（无效载荷不占用互斥窗口，同 edit 纪律）。
     pub async fn add_menu(
         &self,
         dto: MenuAddDto,
@@ -364,7 +371,47 @@ impl SysMenuService {
     ) -> Result<SysMenuModel, ServiceError> {
         crate::common::i18n::validate(&dto)?;
 
-        // parent_id 校验：若非 0，查询父菜单是否存在
+        // 按 menu_type 分支处理字段（纯函数，闸外）
+        let menu_type = dto.menu_type.clone();
+        let (perms_val, component_val, path_val) = apply_menu_type_rules(
+            &menu_type,
+            dto.perms.clone(),
+            dto.component.clone(),
+            dto.path.clone(),
+        );
+        ensure_menu_perm_format(perms_val.as_deref())?;
+
+        let key = crate::common::write_guard::menu_tree_key();
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            MENU_TREE_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            self.add_menu_locked(
+                dto,
+                operator,
+                menu_type.to_string(),
+                perms_val,
+                component_val,
+                path_val,
+            ),
+        )
+        .await
+    }
+
+    /// [`Self::add_menu`] 的闸内实现。**只能**经 `add_menu` 调用——直接调用会绕过
+    /// 父行校验与插入的互斥（b348 TOCTOU）。
+    #[allow(clippy::too_many_arguments)]
+    async fn add_menu_locked(
+        &self,
+        dto: MenuAddDto,
+        operator: &str,
+        menu_type: String,
+        perms_val: Option<String>,
+        component_val: Option<String>,
+        path_val: Option<String>,
+    ) -> Result<SysMenuModel, ServiceError> {
+        // parent_id 校验：若非 0，查询父菜单是否存在（闸内权威判定）
         let parent_id = dto.parent_id.unwrap_or(0);
         if parent_id != 0 {
             let parent = self
@@ -382,8 +429,7 @@ impl SysMenuService {
             }
         }
 
-        // perms 查重（仅 menu_type='C' 或 'F' 时，通过 Repository）
-        let menu_type = dto.menu_type.as_str();
+        // perms 查重（仅 menu_type='C' 或 'F' 时，通过 Repository；闸内权威判定）
         if (menu_type == menu_kind::MENU || menu_type == menu_kind::BUTTON)
             && let Some(ref perms) = dto.perms
             && !perms.is_empty()
@@ -399,15 +445,6 @@ impl SysMenuService {
             }
         }
 
-        // 按 menu_type 分支处理字段
-        let (perms_val, component_val, path_val) = apply_menu_type_rules(
-            menu_type,
-            dto.perms.clone(),
-            dto.component.clone(),
-            dto.path.clone(),
-        );
-        ensure_menu_perm_format(perms_val.as_deref())?;
-
         let now = crate::common::datetime::now_naive();
         let mut am = SysMenuActiveModel {
             ..Default::default()
@@ -421,7 +458,7 @@ impl SysMenuService {
         am.route_name = Set(dto.route_name.clone());
         am.is_frame = Set(dto.is_frame.clone());
         am.is_cache = Set(dto.is_cache.clone());
-        am.menu_type = Set(Some(menu_type.to_string()));
+        am.menu_type = Set(Some(menu_type));
         am.visible = Set(dto.visible.clone());
         am.status = Set(dto.status.clone().or_else(|| Some("0".to_string())));
         am.perms = Set(perms_val);
@@ -660,6 +697,20 @@ impl SysMenuService {
 
         // b338：与 `add_role` / `edit_role` 的菜单授予、字段权限矩阵写入共用一把闸。
         // 覆盖「子菜单/角色分配校验 → 软删 → 清理 sys_role_menu → 提交」整窗。
+        //
+        // b348：追加 `menu_tree_key`（与 edit_menu/add_menu 同键）——此前 delete 走
+        // rbac_bind、edit 走 tree_key，两把键互不互斥 ⇒ "edit 校验新父存在 → 并发
+        // delete 软删该父 → edit 提交"留下挂在已删父下的幽灵节点。树键覆盖
+        // 「读行 → 软删 → 清理关联 → 提交」整窗；rbac 闸保留（清理 sys_role_menu
+        // 与授权写入方仍需互斥；两闸无嵌套调用方，无锁序环）。
+        let tree_key = crate::common::write_guard::menu_tree_key();
+        let _tree_guard = crate::common::write_guard::acquire_named_lock(
+            &self.store,
+            &tree_key,
+            MENU_TREE_LOCK_TTL_SECS,
+            "菜单树",
+        )
+        .await?;
         let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
         let menu_repo = self.menu_repo.clone();
         let role_menu_repo = self.role_menu_repo.clone();

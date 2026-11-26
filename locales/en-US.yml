@@ -510,6 +510,7 @@ error:
     busy: Report query concurrency limit reached, please retry later
     dashboard_code_duplicate: Dashboard code already exists
     dashboard_not_found: Dashboard does not exist
+    dashboard_conflict: Dashboard was updated by someone else (this save is based on an older version); please refresh and re-edit
     dataset_code_duplicate: Dataset code already exists
     dataset_disabled: Dataset is disabled and cannot be previewed
     dataset_id_required: Missing dataset ID
@@ -615,6 +616,7 @@ error:
     sms_config_invalid: 'Invalid SMS channel config'
     sms_send_failed: 'SMS delivery failed, moved to retry'
     robot_config_invalid: 'Invalid IM robot channel config (config_json requires webhookUrl; dingtalk may add secret)'
+    site_addr_invalid: 'Invalid site-message recipient (to_addr must be the ID of an existing user)'
     robot_send_failed: 'IM robot delivery failed, moved to retry'
     sms_template_code_required: 'Cloud SMS channels require a template with a cloud provider code (sms_template_code)'
     channel_in_use: "Message channel \"%{channel_name}\" is referenced by message templates and cannot be deleted"

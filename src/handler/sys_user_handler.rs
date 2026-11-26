@@ -449,12 +449,19 @@ pub async fn get_info_by_id(
 ) -> Result<UserFormResult, AppError> {
     // P0-6：传入 operator_user_id 校验目标用户在数据范围内（此前可越权读取他人 PII）
     let operator_user_id = Some(operator.user_id_i64()?);
+    // b348：M2 隐藏集合与 list/export 同一判定入口——详情面此前只做 M1 掩码，
+    // 列表被隐藏的手机号点开详情仍返回掩码形态（违反"隐藏连形态都不给"）
+    let hidden_user_fields = state
+        .field_perm_service
+        .hidden_fields(operator_user_id, operator.tenant_id(), "sys_user")
+        .await?;
     let vo = state
         .user_service
         .get_user_form_data(
             Some(user_id),
             operator_user_id,
             crate::common::tenant::tenant_scope(operator.tenant_id()),
+            &hidden_user_fields,
         )
         .await?;
     Ok(UserFormResult {
@@ -1090,13 +1097,15 @@ pub async fn get_roles_for_user_form(
     State(state): State<Arc<AppState>>,
     operator: Operator,
 ) -> Result<UserFormResult, AppError> {
-    // 新增表单场景（None）：不校验目标用户（无目标），roles/posts 下拉按操作者租户过滤
+    // 新增表单场景（None）：不校验目标用户（无目标），roles/posts 下拉按操作者租户过滤。
+    // b348：None 分支不触碰目标用户行，M2 隐藏集合不参与判定（空集合 = 零查询零变化）。
     let vo = state
         .user_service
         .get_user_form_data(
             None,
             None,
             crate::common::tenant::tenant_scope(operator.tenant_id()),
+            &std::collections::HashSet::new(),
         )
         .await?;
     Ok(UserFormResult {

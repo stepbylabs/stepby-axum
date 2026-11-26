@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use garde::Validate;
-use sea_orm::{DatabaseConnection, Set, TransactionTrait};
+use sea_orm::{DatabaseConnection, EntityTrait, Set, TransactionTrait};
 use serde::Deserialize;
 use utoipa::{IntoParams, ToSchema};
 
@@ -1420,9 +1420,42 @@ impl SysMsgService {
             "site" => {
                 // 站内信投递尊重目标用户消息偏好（站内信开关 sysmsg_notify + 免打扰窗口）：
                 // 用户 opt-out 或处于免打扰时间窗内则跳过投递（to_addr 约定为目标用户 id）。
-                let Ok(user_id) = to_addr.trim().parse::<i64>() else {
-                    return Ok(());
-                };
+                //
+                // b348：to_addr 必须是**存活用户**的 id。此前 `parse` 失败被折成
+                // `return Ok(())` ⇒ 上层 `send_resolved` 落 status='0'（已发送 + send_time），
+                // 实际零投递且与真实成功完全同形（email 渠道格式错误至少投递失败落 '2'
+                // 可归因）。非数字/非正数/目标用户不存在一律 Err ⇒ 上层落 '2'、进重试链。
+                let user_id = to_addr.trim().parse::<i64>().map_err(|_| {
+                    tracing::warn!(
+                        to_addr = %to_addr,
+                        channel = %channel.channel_code,
+                        "site 渠道 to_addr 非数字用户 id（此前被静默折成投递成功）"
+                    );
+                    ServiceError::bad_request(&crate::tr!("error.msg.site_addr_invalid"))
+                })?;
+                if user_id <= 0 {
+                    return Err(ServiceError::bad_request(&crate::tr!(
+                        "error.msg.site_addr_invalid"
+                    )));
+                }
+                let recipient_exists = crate::entity::sys_user::Entity::find_by_id(user_id)
+                    .one(self.pref_repo.base().db())
+                    .await
+                    .map_err(|e| {
+                        tracing::error!(user_id, error = %e, "site 站内信目标用户查询失败");
+                        ServiceError::internal(&crate::tr!("error.msg.site_addr_invalid"))
+                    })?
+                    .filter(|u| u.del_flag.as_deref() != Some("2"))
+                    .is_some();
+                if !recipient_exists {
+                    tracing::warn!(
+                        user_id,
+                        "site 站内信目标用户不存在或已删除（此前被静默折成投递成功）"
+                    );
+                    return Err(ServiceError::bad_request(&crate::tr!(
+                        "error.msg.site_addr_invalid"
+                    )));
+                }
                 // b71 吞错治理：原 `if let Ok(Some(pref)) = …await` 把**数据库故障**折叠成
                 // "无偏好 ⇒ 允许投递"。保留"读不到偏好就按默认口径投递"的可用性取舍
                 // （站内信是系统内记录，静默丢弃同样失真），但故障必须 WARN 留痕，
@@ -1563,6 +1596,53 @@ impl SysMsgService {
             )));
         }
         Ok((template, channel))
+    }
+
+    /// b348：公告邮件群发的**批次级留痕**（唯一载体）。
+    ///
+    /// 立案：公告邮件群发是 fire-and-forget（收件人/偏好查询 Err 整批放弃、
+    /// `send_batch` Err 仅 WARN）——接口照常"发布成功"，全部收件人一封未收时库里
+    /// 没有任何行能回答"发了没有/发给谁/失败原因"，也无补发入口。本方法按批次落
+    /// **一条汇总行**（to_addr 空、max_retry_count=0 ⇒ `retry_count < max_retry_count`
+    /// 的重试查询永不认领它——汇总行不可逐行重发，补发由管理员重发公告承担），
+    /// 发送日志页可见 total/success/failed 与失败原因。对照 `record_unresolved_failure`
+    /// 同族语义：留痕 ≠ 可自动重试，是"可归因、可人工介入"的最低承诺。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_notice_batch_outcome(
+        &self,
+        tenant_id: i64,
+        subject: &str,
+        recipient_count: usize,
+        success_count: usize,
+        failed_count: usize,
+        status: &str,
+        last_error: Option<&str>,
+    ) -> Result<(), ServiceError> {
+        let now = crate::common::datetime::now_naive();
+        let am = SysMsgSendLogActiveModel {
+            tenant_id: Set(tenant_id),
+            template_code: Set(None),
+            channel_code: Set(Some("email".to_string())),
+            to_addr: Set(String::new()),
+            subject: Set(Some(subject.to_string())),
+            content: Set(None),
+            sms_params: Set(None),
+            status: Set(Some(status.to_string())),
+            retry_count: Set(Some(0)),
+            max_retry_count: Set(Some(0)),
+            last_error: Set(last_error.map(|e| e.to_string())),
+            send_time: Set(if status == "0" { Some(now) } else { None }),
+            remark: Set(Some(format!(
+                "notice_email_batch; total={recipient_count}; success={success_count}; failed={failed_count}"
+            ))),
+            create_time: Set(Some(now)),
+            ..Default::default()
+        };
+        self.send_log_repo.insert(am).await.map_err(|e| {
+            tracing::error!(error = %e, "公告邮件批次留痕行落库失败");
+            ServiceError::from(e)
+        })?;
+        Ok(())
     }
 
     /// 落一条"通知链路未能解析"的 status='2' 待重试行（b332）。

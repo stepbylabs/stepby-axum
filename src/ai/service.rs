@@ -30,6 +30,15 @@ pub struct AiChatOutcome {
     pub token_usage: Option<crate::ai::provider::TokenUsage>,
 }
 
+/// `chat` 失败的携带体（b348）：LLM 已成功调用时，已消耗的 token 用量必须随失败
+/// 一起返回（供应商已计费）。handler 把它写进失败留痕行，失败流量的成本观测才不失真。
+#[derive(Debug)]
+pub struct AiChatFailure {
+    pub error: anyhow::Error,
+    /// LLM 已返回（计费已发生）时的用量；LLM 未调用/调用失败为 None
+    pub token_usage: Option<crate::ai::provider::TokenUsage>,
+}
+
 pub struct AiService {
     pub db: DatabaseConnection,
     pub config: AiConfig,
@@ -215,41 +224,62 @@ impl AiService {
     }
 
     /// 主编排：question → LLM → 守卫 → 受控执行
-    pub async fn chat(&self, question: &str, caller_tid: i64) -> Result<AiChatOutcome> {
-        let q = question.trim();
-        if q.is_empty() {
-            anyhow::bail!("问题不能为空");
-        }
-        if q.chars().count() > 500 {
-            anyhow::bail!("问题过长（≤500 字）");
-        }
-        let schema = self.build_schema().await?;
-        if schema.is_empty() {
-            anyhow::bail!("白名单表 schema 为空（请检查 [ai].allowed_tables）");
-        }
-        let system_prompt = Self::system_prompt(&schema, caller_tid);
-        // §5.57 token 观测：complete_detailed 返回文本 + provider 上报的用量（None=未上报）
-        let completion = self.provider().complete_detailed(&system_prompt, q).await?;
-        let answer = completion.text;
-        let token_usage = completion.usage;
-        let raw_sql =
-            Self::extract_sql(&answer).context("未能从 AI 回复中提取 SQL，请换个问法或稍后再试")?;
-        let guarded = sql_guard::guard(
-            &raw_sql,
-            caller_tid,
-            &self.config.allowed_tables,
-            self.config.max_rows,
-        )
-        .map_err(|v| anyhow::anyhow!("AI 生成的 SQL 未通过安全校验: {v}"))?;
-        let (columns, rows) = self.execute_rows(&guarded.sql).await?;
-        Ok(AiChatOutcome {
-            sql: guarded.sql,
-            tables: guarded.tables,
-            columns,
-            rows,
-            answer,
-            token_usage,
-        })
+    ///
+    /// b348：失败以 [`AiChatFailure`] 携带已消耗的 token 用量——LLM 调用成功但
+    /// `extract_sql`/`sql_guard`/执行失败时，供应商计费已经发生，usage 随 Err 整体丢弃
+    /// 会让 handler 的失败留痕行三列落 NULL，失败流量的 token 成本在账面上凭空消失
+    /// （提示词调优期间守卫拒绝恰是高频结局，§5.57 观测对失败流量整体失真）。
+    pub async fn chat(
+        &self,
+        question: &str,
+        caller_tid: i64,
+    ) -> Result<AiChatOutcome, AiChatFailure> {
+        let pre_llm = async {
+            let q = question.trim();
+            if q.is_empty() {
+                anyhow::bail!("问题不能为空");
+            }
+            if q.chars().count() > 500 {
+                anyhow::bail!("问题过长（≤500 字）");
+            }
+            let schema = self.build_schema().await?;
+            if schema.is_empty() {
+                anyhow::bail!("白名单表 schema 为空（请检查 [ai].allowed_tables）");
+            }
+            let system_prompt = Self::system_prompt(&schema, caller_tid);
+            // §5.57 token 观测：complete_detailed 返回文本 + provider 上报的用量（None=未上报）
+            let completion = self.provider().complete_detailed(&system_prompt, q).await?;
+            Ok::<_, anyhow::Error>((completion.text, completion.usage))
+        };
+        // LLM 之前/调用本身的失败：无用量可带（None 即如实）
+        let (answer, token_usage) = pre_llm.await.map_err(|error| AiChatFailure {
+            error,
+            token_usage: None,
+        })?;
+        // LLM 已成功（计费已发生）：此后的失败把 usage 带出去（见 AiChatFailure 文档）
+        let post_llm = async {
+            let raw_sql = Self::extract_sql(&answer)
+                .context("未能从 AI 回复中提取 SQL，请换个问法或稍后再试")?;
+            let guarded = sql_guard::guard(
+                &raw_sql,
+                caller_tid,
+                &self.config.allowed_tables,
+                self.config.max_rows,
+            )
+            .map_err(|v| anyhow::anyhow!("AI 生成的 SQL 未通过安全校验: {v}"))?;
+            let (columns, rows) = self.execute_rows(&guarded.sql).await?;
+            Ok(AiChatOutcome {
+                sql: guarded.sql,
+                tables: guarded.tables,
+                columns,
+                rows,
+                answer: answer.clone(),
+                token_usage,
+            })
+        };
+        post_llm
+            .await
+            .map_err(|error| AiChatFailure { error, token_usage })
     }
 
     // ==================== AI-02：查询历史持久化（§5.39/§5.41） ====================

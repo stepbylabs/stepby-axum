@@ -1198,6 +1198,19 @@ async fn deliver_notice_emails(state: Arc<AppState>, tenant_id: i64, mail: Notic
         }
         Err(e) => {
             tracing::warn!("查询用户邮箱失败，跳过邮件发送: {}", e);
+            // b348：批次留痕（收件人未知 ⇒ total=0；status='2' 可归因，发送日志页可见）
+            let _ = state
+                .msg_service
+                .record_notice_batch_outcome(
+                    tenant_id,
+                    &title,
+                    0,
+                    0,
+                    0,
+                    "2",
+                    Some(&format!("query recipient emails failed: {e}")),
+                )
+                .await;
             return;
         }
     };
@@ -1214,6 +1227,19 @@ async fn deliver_notice_emails(state: Arc<AppState>, tenant_id: i64, mail: Notic
         Ok(p) => p,
         Err(e) => {
             tracing::warn!("查询用户消息偏好失败，本次不投递: {}", e);
+            // b348：批次留痕（偏好故障 ⇒ 本次不投递；status='2' 可归因）
+            let _ = state
+                .msg_service
+                .record_notice_batch_outcome(
+                    tenant_id,
+                    &title,
+                    pairs.len(),
+                    0,
+                    pairs.len(),
+                    "2",
+                    Some(&format!("query user prefs failed: {e}")),
+                )
+                .await;
             return;
         }
     };
@@ -1253,6 +1279,19 @@ async fn deliver_notice_emails(state: Arc<AppState>, tenant_id: i64, mail: Notic
                 result.success,
                 result.failed
             );
+            // b348：批次汇总留痕（status='0'；total/success/failed 进发送日志页）
+            let _ = state
+                .msg_service
+                .record_notice_batch_outcome(
+                    tenant_id,
+                    &mail.subject,
+                    result.total as usize,
+                    result.success as usize,
+                    result.failed as usize,
+                    "0",
+                    None,
+                )
+                .await;
         }
         Err(e) => {
             tracing::warn!(
@@ -1260,6 +1299,19 @@ async fn deliver_notice_emails(state: Arc<AppState>, tenant_id: i64, mail: Notic
                 mail.subject,
                 e
             );
+            // b348：批次失败留痕（status='2' 可归因；补发由管理员重发公告承担）
+            let _ = state
+                .msg_service
+                .record_notice_batch_outcome(
+                    tenant_id,
+                    &mail.subject,
+                    emails.len(),
+                    0,
+                    emails.len(),
+                    "2",
+                    Some(&e.to_string()),
+                )
+                .await;
         }
     }
 }

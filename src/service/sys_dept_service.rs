@@ -415,6 +415,11 @@ impl SysDeptService {
     /// ancestors 计算：
     /// - parent_id = 0 → ancestors = "0"
     /// - parent_id != 0 → ancestors = "{parent.ancestors},{parent_id}"
+    ///
+    /// b348：与 edit/delete 同走 `dept_tree_key` 闸（此前 add 全程无闸）。立案：父行
+    /// 存在性/软删校验与事务内插入之间，并发的 delete_dept 可提交软删——新部门的
+    /// `ancestors` 引用已删父 ⇒ 从树中不可达，`find_descendant_ids` 等 data_scope
+    /// 判定随之污染。闸外读父行**只算分片键**（b337 纪律），闸内重读父行做权威判定。
     pub async fn add_dept(
         &self,
         dto: DeptAddDto,
@@ -424,7 +429,39 @@ impl SysDeptService {
         crate::common::i18n::validate(&dto)?;
 
         let parent_id = dto.parent_id.unwrap_or(0);
-        // 计算祖先链 + 确定归属租户（多租户 Phase 2）
+        let shard_tid = if parent_id == 0 {
+            operator_tid
+        } else {
+            self.dept_repo
+                .base()
+                .find_by_id(parent_id)
+                .await?
+                .ok_or_else(|| {
+                    ServiceError::bad_request(&crate::tr!("error.dept.parent_not_found"))
+                })?
+                .tenant_id
+        };
+        let key = crate::common::write_guard::dept_tree_key(shard_tid);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            DEPT_TREE_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            self.add_dept_locked(dto, operator, operator_tid),
+        )
+        .await
+    }
+
+    /// [`Self::add_dept`] 的闸内实现。**只能**经 `add_dept` 调用——直接调用会绕过
+    /// 父行校验与插入的互斥（b348 TOCTOU）。
+    async fn add_dept_locked(
+        &self,
+        dto: DeptAddDto,
+        operator: &str,
+        operator_tid: i64,
+    ) -> Result<SysDeptModel, ServiceError> {
+        let parent_id = dto.parent_id.unwrap_or(0);
+        // 计算祖先链 + 确定归属租户（多租户 Phase 2）；父行以**闸内重读**为权威
         let (ancestors, tenant_id) = if parent_id == 0 {
             // 顶层组织：平台操作者 → 平台根（tid=0）；租户操作者 → 本租户根
             ("0".to_string(), operator_tid)
@@ -742,6 +779,19 @@ impl SysDeptService {
             )));
         }
 
+        // b348：与 edit_dept/add_dept 的 `dept_tree_key` 同闸（此前 delete 无任何树闸）。
+        // 立案：edit 换父"闸内校验新父存在"与 delete"软删该父"可交错——X 挂上已删的 P
+        // ⇒ 树不可达、`data_scope` 子树判定漏掉 X 下全部用户。树键覆盖「读行 → 关联
+        // 校验 → 软删 → 提交」整窗（事务内复核仍在，闸补的是与 edit 的互斥窗口）。
+        let tree_key = crate::common::write_guard::dept_tree_key(existing.tenant_id);
+        let _tree_guard = crate::common::write_guard::acquire_named_lock(
+            &self.store,
+            &tree_key,
+            DEPT_TREE_LOCK_TTL_SECS,
+            "部门树",
+        )
+        .await?;
+
         // 审计合规域：变更前快照（existing 被 move 进事务闭包前计算）
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&existing, "delete_dept");
@@ -1034,27 +1084,38 @@ mod tests {
         assert!(!prod.contains(&bad), "真树不得含合成反例");
     }
 
-    /// 接线反查：`edit_dept` 必须是唯一进入防环互斥闸的入口。
+    /// 接线反查：部门树**三写口同闸**（b348 扩展原"edit 唯一入口"口径）。
     ///
-    /// 判据两侧都要：闸内实现只允许「定义 1 处 + `edit_dept` 调用 1 处」，
-    /// 且抢锁调用落在 `edit_dept` 的函数体里（不是别处顺手加的）。
+    /// add（防环/父行校验与插入互斥）与 edit（防环）走 `with_write_guard` 同键；
+    /// delete 经 `acquire_named_lock` 持同一把树键（长函数中途持锁形态）；
+    /// 键必须由 `dept_tree_key` 单点派生（分片：按目标部门所属租户）。
     #[test]
-    fn edit_dept_is_the_only_entry_into_the_tree_guard() {
+    fn dept_tree_three_writers_share_one_guard_key() {
         let src = production_src();
         assert_eq!(
             src.matches("edit_dept_locked(").count(),
             2,
-            "闸内实现只允许定义 + edit_dept 一处调用"
+            "edit 闸内实现只允许定义 + edit_dept 一处调用"
+        );
+        assert_eq!(
+            src.matches("add_dept_locked(").count(),
+            2,
+            "b348：add 闸内实现只允许定义 + add_dept 一处调用"
         );
         assert_eq!(
             src.matches("with_write_guard(").count(),
-            1,
-            "防环闸只允许在 edit_dept 里抢一次"
+            2,
+            "with_write_guard 只允许在 add_dept/edit_dept 里各抢一次"
         );
         assert_eq!(
             src.matches("dept_tree_key(").count(),
+            3,
+            "b348：树键三写口（add/edit/delete）必须由 dept_tree_key 单点派生"
+        );
+        assert_eq!(
+            src.matches("acquire_named_lock(").count(),
             1,
-            "锁键必须由 dept_tree_key 单点派生"
+            "b348：delete 经 acquire_named_lock 持树键（与 edit 的 with_write_guard 同键互斥）"
         );
 
         let start = src
@@ -1077,6 +1138,19 @@ mod tests {
         assert!(
             body.contains("dept_tree_key(lock_tid)"),
             "锁键必须按目标部门所属租户分片"
+        );
+        // b348：delete 的树键必须按**被删部门**所属租户分片（与 edit 同一分片域）
+        let del_start = src
+            .find("pub async fn delete_dept(")
+            .expect("delete_dept 必须存在");
+        let del_body = &src[del_start..];
+        assert!(
+            del_body.contains("dept_tree_key(existing.tenant_id)"),
+            "delete 的树键必须按被删部门所属租户分片（与 edit 同域互斥）"
+        );
+        assert!(
+            del_body.contains("acquire_named_lock("),
+            "delete 必须持树键（此前无任何树闸 ⇒ 换父校验与删父交错留幽灵节点）"
         );
     }
 

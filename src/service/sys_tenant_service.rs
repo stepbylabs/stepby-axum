@@ -468,6 +468,16 @@ pub(crate) async fn resolve_default_role_for_tenant(
 /// 运行时键 TTL（覆盖 JWT 有效期上界，续期靠每次登录重写）
 const TENANT_RUNTIME_KEY_TTL_SECS: i64 = 30 * 24 * 3600;
 
+/// b348：非 Active 态（宽限/停用）键的持久化 TTL（10 年，同 TOTP enabled 键口径）。
+///
+/// 中间件求值语义是"键缺失 ⇒ Active"：30 天 TTL 过期 = 停用/宽限租户**原地复活**——
+/// `jwt.expire_hours` 配置超过 720（30 天）+ 停用后无人再触发任何登录/租户管理动作
+/// 时，存量长寿命 JWT 在键自然过期后整体复活（PAT/SSO RT 已被 change_status 吊销，
+/// 缺口只剩 JWT）。改回 Active（启用/恢复/续期）走既有 `sync_runtime_keys` 全量重写
+/// 两条键（edit/change_status/remove/登录闸五处调用点均已在状态变更提交后调用），
+/// Active 态保持原 TTL（键缺失 ⇒ Active 本就是 Active 的等价表达，TTL 只是缓存）。
+const TENANT_NONACTIVE_KEY_TTL_SECS: i64 = 10 * 365 * 24 * 3600;
+
 /// 一行 `sys_tenant` 的投影输入列：`Read` 包含"库里就是 NULL"，`Unreadable` 是
 /// **解码失败**。两者必须分开——把后者读成 NULL，已停用租户会被写成 `Active`
 /// 且永不过期（`tenant:exp = 0`），即"重建兜底"反过来制造了一个 TTL 内无人纠正的
@@ -2255,20 +2265,25 @@ impl SysTenantService {
 
     /// 落两个投影键（值已求好）。写失败只 warn：DB 仍是事实源，登录闸门每次查库。
     async fn sync_runtime_keys_values(&self, tenant_id: i64, state: &str, expire_epoch: i64) {
-        let ttl = std::cmp::max(TENANT_RUNTIME_KEY_TTL_SECS, 0) as u64;
+        // b348：非 Active 态键持久化（见 TENANT_NONACTIVE_KEY_TTL_SECS 立案），Active 态保持 TTL
+        let ttl_secs = if state == crate::common::tenant::TENANT_STATE_ACTIVE {
+            std::cmp::max(TENANT_RUNTIME_KEY_TTL_SECS, 0) as u64
+        } else {
+            std::cmp::max(TENANT_NONACTIVE_KEY_TTL_SECS, 0) as u64
+        };
         // 原实现为一条 pipe 双 SETEX（tenant:state / tenant:exp）→ 拆为两次 SharedStore 写入，
         // 值与 TTL 逐字节等价：state 取 TENANT_STATE_* 常量（'0' 正常 / '1' 宽限 / '2' 停用）；
         // expire 为 NULL → 写 "0"（永不过期），非 NULL → UTC 秒时间戳
         // 类型注解：async block 内 `?` 产出 StoreError，编译器无法推断 Ok(()) 的整体类型（E0282）
         let result: Result<(), crate::shared_store::StoreError> = async {
             self.store
-                .set_ex(&tenant_state_key(tenant_id), state, ttl)
+                .set_ex(&tenant_state_key(tenant_id), state, ttl_secs)
                 .await?;
             self.store
                 .set_ex(
                     &tenant_expire_key(tenant_id),
                     &expire_epoch.to_string(),
-                    ttl,
+                    ttl_secs,
                 )
                 .await?;
             Ok(())

@@ -170,7 +170,12 @@ async fn test_user_form_data_rejects_cross_tenant_user() {
     let svc = &ctx.state.user_service;
 
     let err = svc
-        .get_user_form_data(Some(OTHER_TENANT_USER), Some(OPERATOR_USER_ID), Some(TID_A))
+        .get_user_form_data(
+            Some(OTHER_TENANT_USER),
+            Some(OPERATOR_USER_ID),
+            Some(TID_A),
+            &std::collections::HashSet::new(),
+        )
         .await
         .expect_err("跨租户用户的表单回显必须拒绝");
     assert_eq!(
@@ -180,9 +185,14 @@ async fn test_user_form_data_rejects_cross_tenant_user() {
     );
 
     // 对照：同租户目标必须放行（证明不是"一律拒绝"，断言精确归因租户维度）
-    svc.get_user_form_data(Some(TARGET_USER_ID), Some(OPERATOR_USER_ID), Some(TID_A))
-        .await
-        .expect("同租户用户的表单回显必须放行（对照）");
+    svc.get_user_form_data(
+        Some(TARGET_USER_ID),
+        Some(OPERATOR_USER_ID),
+        Some(TID_A),
+        &std::collections::HashSet::new(),
+    )
+    .await
+    .expect("同租户用户的表单回显必须放行（对照）");
 }
 
 /// ⓪b b329：授权回显 `get_auth_role` 必须拒**跨租户目标**。

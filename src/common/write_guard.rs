@@ -166,6 +166,44 @@ pub async fn acquire_rbac_bind(
     ))
 }
 
+/// b348：通用形态按键抢 HeldLock——树闸 add/delete 与 edit 的 `with_write_guard`
+/// 用同一把键但入口形态不同（edit 整函数在 Fut 里、delete 需要在长函数中途持锁），
+/// 按键/TTL 显式传参，三档语义与 [`acquire_rbac_bind`] 完全同口径
+/// （占用 ⇒ 退避后 429，存储不可用 ⇒ 503 fail-closed）。
+pub async fn acquire_named_lock(
+    store: &Arc<dyn SharedStore>,
+    key: &str,
+    ttl_secs: u64,
+    label: &str,
+) -> Result<HeldLock<dyn SharedStore>, ServiceError> {
+    for attempt in 0..3u64 {
+        match store.lock_acquire(key, ttl_secs).await {
+            Ok(Some(handle)) => return Ok(HeldLock::new(store.clone(), handle)),
+            Ok(None) if attempt < 2 => {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            Ok(None) => {
+                tracing::info!(lock = %key, "{label}写闸被占用，拒绝并发请求");
+                return Err(ServiceError::new(
+                    429,
+                    crate::tr!("error.common.concurrent_conflict"),
+                ));
+            }
+            Err(e) => {
+                tracing::error!(lock = %key, error = %e, "{label}写闸不可用（fail-closed）");
+                return Err(ServiceError::new(
+                    503,
+                    crate::tr!("error.common.concurrent_guard_unavailable"),
+                ));
+            }
+        }
+    }
+    Err(ServiceError::new(
+        429,
+        crate::tr!("error.common.concurrent_conflict"),
+    ))
+}
+
 /// 抢数据集引用闸（b338）：三档语义与 [`acquire_rbac_bind`] 同口径（占用 ⇒ 退避后 429，
 /// 存储不可用 ⇒ 503 fail-closed）。
 pub async fn acquire_report_dataset_refs(

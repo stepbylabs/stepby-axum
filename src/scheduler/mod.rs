@@ -141,6 +141,17 @@ pub struct JobScheduler {
     /// `Job::new_async` 内部恒按 UTC 解释 cron 字段——注释里的"凌晨 3:00"在中国部署
     /// 实际是 11:00 触发；本字段让注册/校验/展示三口径钉到同一时区。
     tz: chrono_tz::Tz,
+    /// b348：自引用弱句柄（构造点 `Arc::new` 后立即 `set(Arc::downgrade(..))`）。
+    ///
+    /// 用途：cron 失配自愈。多实例部署下 `edit_job` 只热更**编辑实例**的调度器
+    /// （`update_job` = 本实例 remove+add），其他实例的注册仍是旧 cron——b342 的
+    /// 执行前重读只校验 status/del_flag 并刷新执行参数，**触发时刻仍由旧注册决定**：
+    /// 管理员把 03:00 改成 04:00 后，其他实例在 03:00 照常触发（任务在用户已废弃的
+    /// 时刻真实执行）。闭包在失配时跳过执行并经本句柄 remove+add 重注册新 cron
+    /// （弱句柄避免 JobScheduler ↔ 闭包的强引用环；upgrade 失败 = 正在关停，跳过即可）。
+    /// 测试 harness 未 set 时 upgrade 恒 None ⇒ 行为与改造前一致（仅跳过不重注册）。
+    /// `pub(crate)`：构造点（initialize）在 `Arc::new` 后立即 set 弱句柄。
+    pub(crate) self_weak: std::sync::OnceLock<std::sync::Weak<JobScheduler>>,
 }
 
 /// 内置任务构造 + 注册样板收敛（B-4）
@@ -304,6 +315,7 @@ impl JobScheduler {
             running_jobs: RwLock::new(HashMap::new()),
             executing_jobs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             builtin_crons_registered: register_builtin_crons,
+            self_weak: std::sync::OnceLock::new(),
         })
     }
 
@@ -1230,11 +1242,21 @@ impl JobScheduler {
 
         // 创建调度任务（b321：显式时区——new_async 恒按 UTC 解释字段，"凌晨 3:00"类
         // 用户配置的墙钟语义由 [scheduler].timezone 决定）
+        // b348：注册时快照（归一化后的 cron + 自引用弱句柄），供触发时失配检测。
+        // 克隆必须在闭包外：move 闭包体内再引用 cron_str 会与 `cron_str.as_str()`
+        // 的借用冲突（借用与 move 同时发生）。
+        let reg_cron = cron_str.clone();
+        let self_weak: Option<std::sync::Weak<JobScheduler>> = self.self_weak.get().cloned();
+
         let sched_job = Job::new_async_tz(cron_str.as_str(), self.tz, move |_uuid, _l| {
             let job = job_clone.clone();
             let db = db.clone();
             let store = store.clone();
             let executing_jobs = executing_jobs.clone();
+            // FnMut 闭包可被多次调用：快照值逐次克隆进本次执行的 async 块
+            //（async move 直接 move 会把 FnMut 捕获状态搬空，E0507）
+            let reg_cron = reg_cron.clone();
+            let self_weak = self_weak.clone();
 
             Box::pin(async move {
                 // b342：cron 闭包捕获的是**注册时快照**——多实例部署下，另一实例暂停
@@ -1265,6 +1287,38 @@ impl JobScheduler {
                     tracing::debug!(job_id = job_id, "任务已停用/删除（快照过期），跳过本次执行");
                     return;
                 };
+
+                // b348：cron 失配检测——DB 当前 cron 与本注册快照不同 ⇒ 本注册已过期
+                //（edit 只热更编辑实例的调度器；本实例若仍按旧时刻执行，任务在用户
+                // 已废弃的时刻真实运行）。跳过本次执行，并经弱句柄 remove+add 重注册
+                // 新 cron（下次触发即按新时刻；upgrade 失败 = 关停中，只跳过）。
+                let fresh_raw_cron = job.cron_expression.as_deref().unwrap_or("");
+                if crate::common::cron_compat::normalize_quartz_cron(fresh_raw_cron) != reg_cron {
+                    tracing::info!(
+                        job_id,
+                        registered = %reg_cron,
+                        current = %fresh_raw_cron,
+                        "cron 已被编辑（本实例注册过期），跳过本次执行并重注册"
+                    );
+                    if let Some(sched) = self_weak.and_then(|w| w.upgrade()) {
+                        crate::common::background::spawn_tracked(
+                            "job_cron_resync",
+                            crate::common::background::LIGHT_DB_BUDGET,
+                            Some(crate::observability::metrics::MetricsRegistry::global()),
+                            async move {
+                                let _ = sched.remove_job(job_id).await;
+                                if let Err(e) = sched.add_job_erased(&job).await {
+                                    tracing::warn!(
+                                        job_id,
+                                        error = %e,
+                                        "cron 失配自愈重注册失败（重启后调度器从 DB 恢复）"
+                                    );
+                                }
+                            },
+                        );
+                    }
+                    return;
+                }
 
                 // catch_unwind 捕获 async fn 内部的 panic，防止 panic 影响调度器运行时
                 // 注意：std::panic::catch_unwind 无法捕获 async fn poll 时的 panic，
@@ -1320,6 +1374,21 @@ impl JobScheduler {
         }
 
         Ok(())
+    }
+
+    /// b348：类型擦除版 `add_job`（cron 失配自愈的唯一递归边）。
+    ///
+    /// 自愈 spawn 里直接 await `add_job` 会让其 future 类型经由
+    /// "add_job 的 future ∋ Job ∋ 触发闭包 ∋ spawn 块 ∋ add_job 的 future"自嵌套
+    /// （递归类型，编译器无法证明 Send，报 "cannot satisfy impl Future: Send"）。
+    /// 在这条边上返回 `dyn Future + Send` 抹平类型，Send 证明在擦除点终止、闭环断开。
+    pub fn add_job_erased<'a>(
+        &'a self,
+        job: &'a SysJobModel,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<uuid::Uuid, SchedulerError>> + Send + 'a>,
+    > {
+        Box::pin(self.add_job(job))
     }
 
     /// 更新任务（P1 修复：先添加新任务成功后再移除旧任务，避免 add 失败时任务静默丢失）
@@ -2484,6 +2553,33 @@ mod tests {
             .find("\n#[cfg(test)]\nmod tests {")
             .expect("测试模块边界必须存在");
         &src[..cut]
+    }
+
+    // ---- b348：cron 失配检测必须留在触发闭包里（多实例下 edit 只热更编辑实例）----
+
+    /// 形状锁（可证伪）：add_job 的触发闭包必须包含「重读 cron 失配 ⇒ 跳过 + 经
+    /// self_weak 重注册」三段。任何一段被拆掉（比如 b342 式重读后不再比对 cron），
+    /// 多实例部署下 edit_job 只热更编辑实例，其他实例到点仍按**旧 cron 真实执行**
+    /// （任务在用户已废弃的时刻跑、产生外部副作用）⇒ 本测试红。
+    #[test]
+    fn cron_mismatch_check_stays_in_fire_closure() {
+        let sched = production_view();
+        assert!(
+            sched.contains("let reg_cron = cron_str.clone();"),
+            "add_job 必须捕获注册时归一化 cron 快照（失配判定的基准）"
+        );
+        assert!(
+            sched.contains("normalize_quartz_cron(fresh_raw_cron) != reg_cron"),
+            "触发闭包必须在 b342 重读后比对 DB 当前 cron 与注册快照（失配即本注册过期）"
+        );
+        assert!(
+            sched.contains("cron 失配自愈重注册失败"),
+            "失配分支必须经 self_weak remove+add 重注册新 cron（自愈；仅跳过不重注册会让非编辑实例停在旧 cron 到重启）"
+        );
+        assert!(
+            sched.contains("pub fn add_job_erased"),
+            "自愈重注册必须走类型擦除边 add_job_erased（直接 await add_job 构成递归 future，Send 无法证明）"
+        );
     }
 
     // ---- b297：手动更新与定时任务必须共用同一把 update 锁 ----

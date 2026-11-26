@@ -50,13 +50,22 @@ pub fn init() -> watch::Receiver<bool> {
 
 /// 订阅停机信号（每条 WS 连接握手后调用一次）。
 ///
-/// 若 [`init`] 尚未被调用（理论上不可能——main 先于 router 构建），退化为全新通道：
-/// 该连接收不到信号但 behave 与普通连接一致（由 serve 超时兜底收敛），不 panic。
+/// 若 [`init`] 尚未被调用（main 先于 router 构建调用它；**测试进程无人调用**），
+/// b348 起在这里自建**共享**通道并收纳 sender——此前退化为裸 `watch::channel(false).1`，
+/// 其 sender 即刻被丢弃 ⇒ `changed()` 立即返回 `Err(Dropped)` ⇒ select 的 shutdown 臂
+/// **瞬间触发**，与首帧到达形成竞态：全量轮（先跑的测试恰好建过共享通道）帧赢、
+/// 过滤跑/重载时段 shutdown 臂赢，WS 全族测试按机器负载随机全红。
+/// 建共享通道后 sender 常驻（main 的 `signal_shutdown` 语义不变；测试进程无人置位，
+/// `changed()` 如实等待）。
 pub fn subscribe() -> watch::Receiver<bool> {
-    SHUTDOWN_TX
-        .get()
-        .map(|tx| tx.subscribe())
-        .unwrap_or_else(|| watch::channel(false).1)
+    match SHUTDOWN_TX.get() {
+        Some(tx) => tx.subscribe(),
+        None => {
+            let (tx, rx) = watch::channel(false);
+            let _ = SHUTDOWN_TX.set(tx);
+            rx
+        }
+    }
 }
 
 /// 置位停机信号并唤醒所有订阅者。

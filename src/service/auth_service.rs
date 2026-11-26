@@ -57,6 +57,19 @@ const MAX_LOGIN_IP_COUNT: i64 = 20;
 /// IP 限流计数 TTL（秒，1 分钟）
 const LOGIN_IP_TTL: i64 = 60;
 
+/// b348：登录/TOTP 失败计数键的用户名归一化（trim + 大小写折叠）——**单一事实源**。
+///
+/// `find_active_by_user_name` 的大小写折叠交由 DB collation：MySQL 部署（config
+/// 模板默认 `mysql://`）默认 `*_ci` 下 `Admin`/`ADMIN` 与 `admin` 命中同一行；
+/// 失败计数键若用原始字符串分键，每个大小写变体各自享有独立的 5 次配额 ⇒ 账号
+/// 锁定（登录密码与 TOTP 验证码同族）被变体爆破完全绕过。计数键是内部键，折叠
+/// 无用户可见影响；SQLite（BINARY，大小写敏感）下变体本就查不到行，归一化无害。
+/// 登录校验（check_fail_count）、INCR（record_login_failure）、TOTP 计数与成功后
+/// 的 DEL 四处**必须**共用本函数——少一处即留下一个独立配额的分键面。
+fn login_fail_key(prefix: &str, username: &str) -> String {
+    format!("{}:{}", prefix, username.trim().to_lowercase())
+}
+
 /// 读取失败计数（SharedStore 里以十进制字符串存）的**fail-closed**语义。
 ///
 /// 三种结局各自有理由：
@@ -774,7 +787,7 @@ impl AuthService {
         // 已启用 TOTP：先做失败限流检查（防暴力枚举验证码）
         const MAX_TOTP_FAIL: i64 = 5;
         const TOTP_FAIL_TTL: i64 = 600;
-        let fail_key = format!("totp:login_fail:{}", ctx.username);
+        let fail_key = login_fail_key("totp:login_fail", ctx.username);
         let (fail_count, malformed) = fail_count_from_store(
             store.get(&fail_key).await.map_err(|e| {
                 tracing::error!(error = %e, "TOTP 失败计数查询失败（fail-closed 503）");
@@ -923,7 +936,7 @@ impl AuthService {
         store: &Arc<dyn SharedStore>,
         ctx: &LoginContext<'_>,
     ) -> Result<(), ServiceError> {
-        let fail_key = format!("login_fail:{}", ctx.username);
+        let fail_key = login_fail_key("login_fail", ctx.username);
         // R11：命令级超时由 store 内部统一管理（fail-closed 503）
         let (fail_count, malformed) = fail_count_from_store(
             store.get(&fail_key).await.map_err(|e| {
@@ -1411,8 +1424,8 @@ impl AuthService {
                 e
             );
         }
-        // (d) DEL login_fail:{username}（清除失败计数）
-        let fail_key = format!("login_fail:{}", ctx.username);
+        // (d) DEL login_fail:{username}（清除失败计数；b348：与计数同源归一化键）
+        let fail_key = login_fail_key("login_fail", ctx.username);
         if let Err(e) = store.del(&[fail_key]).await {
             tracing::warn!("登录失败计数清除失败（不阻断登录）: {}", e);
         }
@@ -1895,7 +1908,19 @@ impl AuthService {
             dept_ids: None,
             remark: None,
         };
-        self.user_service.add_user(add_dto, "register", 0).await?;
+        //
+        // b348：账号归属档位 `[register].tenant_from`（默认 platform = 现状等价）。
+        // 此前 operator_tid 硬编码 0：HostTenant 上下文只用于开关/验证码读取，
+        // 租户专属域名开放注册时新账号仍落平台租户（不在租户配额与用户列表内）。
+        // `host` 档让 handler 解析出的 host 租户成为归属（配额随之生效）；
+        // 无 host 上下文（平台域名/IP 直访）归平台租户，两档语义一致。
+        let operator_tid = match self.config.register.tenant_from_mode() {
+            crate::config::settings::RegisterTenantFrom::Host => tenant_id.unwrap_or(0),
+            crate::config::settings::RegisterTenantFrom::Platform => 0,
+        };
+        self.user_service
+            .add_user(add_dto, "register", operator_tid)
+            .await?;
 
         Ok(())
     }
@@ -1995,7 +2020,7 @@ impl AuthService {
         username: &str,
         store: &Arc<dyn SharedStore>,
     ) -> Result<(), ServiceError> {
-        let fail_key = format!("login_fail:{}", username);
+        let fail_key = login_fail_key("login_fail", username);
         // R11：命令级超时由 store 内部统一管理（fail-closed 503）
         let _: i64 = store
             .incr_with_ttl(&fail_key, u64::try_from(LOGIN_FAIL_TTL).unwrap_or(0))
@@ -2661,6 +2686,24 @@ fn wrap_top_level_page_router(router: RouterVo) -> RouterVo {
 mod tests {
     use super::*;
     use crate::entity::sys_menu::Model as SysMenuModel;
+
+    /// b348：失败计数键归一化——大小写/空白变体必须落到同一把键，
+    /// 否则 MySQL `*_ci` collation 下变体爆破各自享有独立配额（锁定失效）。
+    #[test]
+    fn login_fail_key_folds_case_and_whitespace() {
+        let base = login_fail_key("login_fail", "admin");
+        assert_eq!(login_fail_key("login_fail", "Admin"), base);
+        assert_eq!(login_fail_key("login_fail", "ADMIN"), base);
+        assert_eq!(login_fail_key("login_fail", "aDmIn "), base);
+        assert_eq!(login_fail_key("login_fail", " admin"), base);
+        // TOTP 前缀同函数单源（三处计数 + 成功 DEL 共用）
+        assert_eq!(
+            login_fail_key("totp:login_fail", "Admin"),
+            login_fail_key("totp:login_fail", "admin")
+        );
+        // 不同用户名不得互相污染
+        assert_ne!(base, login_fail_key("login_fail", "root"));
+    }
 
     /// 构造测试用菜单模型
     #[allow(clippy::too_many_arguments)]

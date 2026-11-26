@@ -924,18 +924,19 @@ async fn test_msg_mark_pending_requeues_failed_log() {
     );
 }
 
-/// S-2 契约锁定：`site` 渠道的**非法 `to_addr`** 仍然静默成功（`status='0'`）
+/// b348 契约反转（原 S-2 契约锁定用例，2026-09-26 拍板「维持关闭」的静默成功就此撤销）：
+/// `site` 渠道的**非法 `to_addr`** 现在落 `status='2'` 可归因失败并 400 上抛。
 ///
-/// 决策依据（方案 §7.6 定案，2026-09-26 拍板「维持关闭」）：dispatch 静默成功是
-/// **全系统既有契约**（`sms`/`site` 均无外部网关，投递即"记录成功"），单改 flow 的
-/// fail-fast 会造成同一系统内语义分裂；因此不改行为，而是用本用例把**既有行为焊死**：
-/// 若将来有人把非法 to_addr 改成失败（status='2'）或抛错，本用例会立即变红，
-/// 迫使改动者显式评估对全系统（邮件/短信/站内）的影响面。
-///
-/// flow 侧的正确性由 `sys_flow_service::tests::site_to_addr_is_numeric_string_of_user_id`
-/// 保证（flow 只会传字符串化 user_id，不会产生非法 to_addr）。
+/// 反转评估（绊线用例的职责就是迫使改动者做这一步）：
+/// - 旧契约的失败序列：管理员手填 to_addr 误填用户名/手机号 ⇒ 200 成功、发送日志
+///   `status='0'` 带 send_time，**实际零投递且与真实成功完全同形**（email 渠道格式
+///   错误至少投递失败落 '2'）——b325/b331/b332/C-2 的留痕与重试体系成熟后，这条
+///   "site 无外部网关所以投递即成功"的决策前提不再成立（投递有明确的可归因失败面）。
+/// - 影响面：flow 侧只传字符串化 user_id（`site_to_addr_is_numeric_string_of_user_id`
+///   保证）不受影响；管理端 UI 从选择器取 id 不受影响；手工 API 误填正是本修复的目标场景。
+/// - 语义对齐：site 与 email（格式错误 → '2'）同口径，假成功形态结构性消失。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_msg_site_illegal_to_addr_silently_succeeds() {
+async fn test_msg_site_illegal_to_addr_is_attributable_failure() {
     let ctx = TestContext::new().await;
 
     // 前置：site 渠道 + 模板（site 无外部网关，与 flow 站内审计同款）
@@ -966,7 +967,9 @@ async fn test_msg_site_illegal_to_addr_silently_succeeds() {
         .await;
     ctx.assert_ok(&v);
 
-    // 非法 to_addr（不可解析为 user_id）：dispatch 直接 Ok(()) → 发送记录 status='0'
+    // 非法 to_addr（不可解析为 user_id）⇒ dispatch Err：send_resolved 先落 status='2'
+    // 可归因行（last_error 非空）并**返回 Ok(model)**（HTTP 200 + 行数据——"投递失败也
+    // 记录 status='2'" 的既有语义；Err 仅限前置校验/insert 自身失败）
     let v = ctx
         .post_json(
             "/system/msg/send",
@@ -974,36 +977,35 @@ async fn test_msg_site_illegal_to_addr_silently_succeeds() {
                 "templateCode": "it_msg_site_tpl",
                 "channelCode": "it_msg_site_ch",
                 "toAddr": "not-a-user-id",
-                "params": { "title": "S-2 契约" }
+                "params": { "title": "b348 契约反转" }
             }),
         )
         .await;
     ctx.assert_ok(&v);
     assert_eq!(
         v["data"]["status"].as_str(),
-        Some("0"),
-        "site 渠道非法 to_addr 必须**静默成功**（既有契约，S-2 决策关闭 fail-fast），实际: {v}"
+        Some("2"),
+        "site 渠道非法 to_addr 必须**可归因失败** status='2'（b348 反转静默成功），实际: {v}"
     );
-    let log_id = v["data"]["logId"].as_i64().expect("send 应返回 logId");
     assert!(
-        v["data"]["lastError"].is_null(),
-        "静默成功不得写入 lastError（否则重试机制会被误触发），实际: {v}"
+        v["data"]["lastError"].is_string(),
+        "可归因失败必须写 lastError（重试链有归因），实际: {v}"
     );
 
-    // 落库核对：记录确实以 status='0' 持久化，且 to_addr 原样保留（便于审计定位）
+    // 落库核对：记录以 status='2' 持久化，to_addr 原样保留（便于审计定位）
     let v = ctx
         .get_json("/system/msg/log/list?toAddr=not-a-user-id&channelCode=it_msg_site_ch")
         .await;
     let rows = v["rows"].as_array().expect("rows 应为数组");
     assert_eq!(rows.len(), 1, "应恰有 1 条记录，实际: {v}");
-    assert_eq!(rows[0]["status"].as_str(), Some("0"), "落库状态应为 '0'");
-    assert_eq!(
-        rows[0]["logId"].as_i64(),
-        Some(log_id),
-        "落库记录应与 send 返回为同一条"
+    assert_eq!(rows[0]["status"].as_str(), Some("2"), "落库状态应为 '2'");
+    assert!(
+        rows[0]["lastError"].is_string(),
+        "可归因失败必须写 lastError，实际: {v}"
     );
 
     // 清理（保持隔离用例不污染其它用例的日志断言）
+    let log_id = rows[0]["logId"].as_i64().expect("应含 logId");
     let v = ctx
         .delete_json(&format!("/system/msg/log/{}", log_id))
         .await;

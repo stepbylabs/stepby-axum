@@ -94,6 +94,7 @@ pub const KNOWN_CONFIG_PATHS: &[&str] = &[
     "rate_limit.mode",
     "redis.cmd_timeout_secs",
     "redis.url",
+    "register.tenant_from",
     "resilience.cooldown_secs",
     "resilience.failure_threshold",
     "resilience.outbound_breaker",

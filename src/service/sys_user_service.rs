@@ -1003,8 +1003,10 @@ impl SysUserService {
     /// - repository 层按集合做列裁剪（隐藏字段不参与 SELECT，数据在查询层即不外泄）；
     /// - VO 组装层「隐藏列优先」叠加 M1 掩码（隐藏字段直接 None，掩码只对未隐藏字段生效）。
     ///
-    /// 关闭态（空集合）时两者均零行为变化。编辑回显 `get_user_form_data` **不裁剪**
-    /// （登记口径：字段级权限只作用于列表/展示，编辑走独立数据范围校验）。
+    /// 关闭态（空集合）时两者均零行为变化。详情/编辑回显 `get_user_form_data` 同口径
+    /// 接入同一隐藏集合（b348：GET /system/user/{id} 兼任详情查看与编辑回显两个面，
+    /// 只裁列表会让 M2"隐藏连形态都不给"被详情页穿透；隐藏字段回 None 与
+    /// edit_user 的"None = 不修改"语义天然兼容）。
     pub async fn get_user_page(
         &self,
         mut query: UserQueryDto,
@@ -1643,11 +1645,19 @@ impl SysUserService {
     /// P0-6：`operator_user_id` 传入且目标用户存在时，校验目标用户是否在操作人数据范围内，
     /// 不在则返回 404（防止低权限管理员越权读取他人 PII；此前与 list 的数据范围不一致）。
     /// 多租户：`tenant_scope` 透传至角色/岗位下拉查询，避免跨租户枚举。
+    ///
+    /// b348：`hidden_user_fields`（M2 隐藏集合，与 list/export 同一判定入口）接入详情面。
+    /// 立案：GET /system/user/{id} 同时服务**详情查看**与编辑回显，此前只做 M1 掩码
+    /// ——列表里被 M2 隐藏的手机号，点开详情仍返回 `138****5678`（掩码形态，前 3 后 4
+    /// 泄漏），违反 M2 自己写明的"隐藏连形态都不给"。原登记口径"编辑回显不裁剪"与此
+    /// 冲突，按契约更强的一侧收敛：隐藏字段在详情/回显直接 None——**编辑流不受影响**
+    /// （edit_user 的 None 字段语义就是"不修改"，且掩码值本就经 `is_masked` 剥离）。
     pub async fn get_user_form_data(
         &self,
         user_id: Option<i64>,
         operator_user_id: Option<i64>,
         tenant_scope: Option<i64>,
+        hidden_user_fields: &std::collections::HashSet<String>,
     ) -> Result<UserFormVo, ServiceError> {
         // 查询全部可用角色（通过 Repository，按租户过滤）
         let all_roles: Vec<SysRoleModel> = self.role_repo.find_active_all(tenant_scope).await?;
@@ -1703,13 +1713,11 @@ impl SysUserService {
                         return Err(ServiceError::not_found(&crate::tr!("error.user.not_found")));
                     }
                 }
-                // M1 三口径：本人查自己（编辑回显自己资料）/ 超管 → 原值；
-                // 其它 operator 查他人 → 掩码（掩码值含 `****`，edit_user
-                // 会识别未改动的掩码值并跳过写库）
+                // M2 隐藏列优先 + M1 三口径掩码叠加（b348：详情面与列表同口径——
+                // 隐藏字段直接 None，掩码只对未隐藏字段生效）
                 let mut user_model = user_model;
-                if should_mask_pii(operator_user_id, uid, op_is_super) {
-                    mask_user_pii_in_place(&mut user_model);
-                }
+                let should_mask = should_mask_pii(operator_user_id, uid, op_is_super);
+                apply_field_perm_and_mask(&mut user_model, hidden_user_fields, should_mask);
                 let rids = self.get_role_ids_by_user_id(uid).await?;
                 let pids = self.get_post_ids_by_user_id(uid).await?;
                 // 编辑回显语义：dept_ids 仅 admin 来源（可改）；scim 来源单独只读标记

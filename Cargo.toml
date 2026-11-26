@@ -3,6 +3,10 @@ name = "stepby-axum"
 version = "0.3.0"
 license = "MIT"
 edition = "2024"
+# b348：MSRV 机械强制点（与 rust-toolchain.toml 注释 / Dockerfile rust:1.96 三处同源）。
+# cargo 原生 fail-fast：本地 stable 低于 1.96 时在解析阶段就报 MSRV 错，而不是在
+# edition 2024 / let-chains 语法深处报不相关错误。
+rust-version = "1.96"
 # 新增 export_ts 二进制后，`cargo run` 面临 stepby-axum / export_ts 两个 bin 歧义。
 # 显式指定默认运行主服务二进制，避免回归。导出类型请用 `cargo ts`（见 .cargo/config.toml alias）。
 default-run = "stepby-axum"

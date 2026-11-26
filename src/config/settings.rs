@@ -153,6 +153,12 @@ pub struct Settings {
     /// （AGENTS #5「外部依赖健康检查接入 /health」）。
     #[serde(default)]
     pub health: HealthConfig,
+    /// 自助注册配置（`[register]` 段）：注册账号归属档位。
+    ///
+    /// 默认 `platform` ⇒ 与改造前**逐字节等价**（注册账号恒归平台租户 0）；
+    /// `host` 才让租户专属域名发起的注册归属该租户（b348 立案）。
+    #[serde(default)]
+    pub register: RegisterConfig,
     /// 配置文件里**没有被任何已知字段消费**的点分路径（由 `config_paths::unknown_config_paths`
     /// 在 `from_toml_text` 里算出，见该模块文档头）。
     ///
@@ -1140,6 +1146,83 @@ impl HealthConfig {
     /// 外部探针缓存 TTL：夹在 `5s..=1h`
     pub fn probe_ttl(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.probe_cache_ttl_secs.clamp(5, 3600))
+    }
+}
+
+// ==================== 自助注册（[register]） ====================
+
+/// 注册账号归属档位字面量（默认项在前 ⇒ 缺省即现状）
+pub const REGISTER_TENANT_FROM_MODES: &[&str] = &["platform", "host"];
+
+/// 注册账号归属档位（`[register].tenant_from`；项目准则③：取「模式」而非裸 bool）。
+///
+/// 立案（b348）：`auth_service::register` 此前把 `add_user` 的 `operator_tid` 硬编码 0，
+/// handler 已解析的 HostTenant 上下文只用于注册开关/验证码读取，**账号归属恒为平台租户**
+/// ——租户专属域名开放注册时，新用户落平台、不在该租户配额与用户列表内，租户语义错位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RegisterTenantFrom {
+    /// **默认 = 现状**：注册账号一律归属平台租户 0（无部门、无角色，管理员后续分配）。
+    #[default]
+    Platform,
+    /// 经租户专属域名（HostTenant 上下文解析出 tenant_id）发起的注册，账号归属**该租户**；
+    /// 直接经平台域名/IP 访问（无 host 上下文）仍归平台租户。租户账号配额随之生效。
+    Host,
+}
+
+impl RegisterTenantFrom {
+    /// 解析配置串（大小写无关、两端 trim）；未登记取值一律回落 [`Self::Platform`] 并打 WARN。
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "host" => Self::Host,
+            "platform" => Self::Platform,
+            other => {
+                tracing::warn!(
+                    value = %other,
+                    fallback = "platform",
+                    allowed = ?REGISTER_TENANT_FROM_MODES,
+                    "配置 [register].tenant_from 取值非法，已回落 platform（注册账号归平台租户）"
+                );
+                Self::Platform
+            }
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Platform => "platform",
+            Self::Host => "host",
+        }
+    }
+}
+
+/// 自助注册配置（`[register]` 段）。
+///
+/// 注册开关与验证码开关仍是运行时 `sys_config` 键（`sys.account.registerUser` /
+/// `sys.account.captchaEnabled`，管理员改了即时生效不走重启），本段只承载需要
+/// 进程级语义的归属档位。
+#[derive(Debug, Clone, Deserialize)]
+pub struct RegisterConfig {
+    /// `platform`（**默认**，现状等价）| `host`；非法值回落 platform 并 WARN（fail-safe）
+    #[serde(default = "default_register_tenant_from")]
+    pub tenant_from: String,
+}
+
+impl Default for RegisterConfig {
+    fn default() -> Self {
+        Self {
+            tenant_from: default_register_tenant_from(),
+        }
+    }
+}
+
+fn default_register_tenant_from() -> String {
+    RegisterTenantFrom::default().as_str().to_string()
+}
+
+impl RegisterConfig {
+    /// 解析后的归属档位（非法值已由 [`RegisterTenantFrom::parse`] 打 WARN 并回落 `platform`）
+    pub fn tenant_from_mode(&self) -> RegisterTenantFrom {
+        RegisterTenantFrom::parse(&self.tenant_from)
     }
 }
 
@@ -3287,6 +3370,7 @@ impl Settings {
             scim: ScimConfig::default(),
             ai: AiConfig::default(),
             tenant: TenantConfig::default(),
+            register: RegisterConfig::default(),
             server: ServerConfig {
                 host: server_host,
                 port: server_port,
@@ -3595,6 +3679,7 @@ mod tests {
             scim: ScimConfig::default(),
             ai: AiConfig::default(),
             tenant: TenantConfig::default(),
+            register: RegisterConfig::default(),
             server: ServerConfig {
                 host: "0.0.0.0".to_string(),
                 port: 8080,
@@ -4272,6 +4357,7 @@ mod tests {
             scim: ScimConfig::default(),
             ai: AiConfig::default(),
             tenant: TenantConfig::default(),
+            register: RegisterConfig::default(),
             server: ServerConfig {
                 host: "0.0.0.0".to_string(),
                 port: 8080,
