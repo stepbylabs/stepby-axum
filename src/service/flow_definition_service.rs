@@ -377,6 +377,10 @@ impl FlowDefinitionService {
         if flow_ids.is_empty() {
             return Ok(());
         }
+        // b342：去重保序（`?ids=3,3` 是合法幂等入参）+ 整体存在性判定（下面事务内判）。
+        // 原形状逐条 `by_id.remove` 只处理存在的 ⇒ 缺失 id 静默跳过（"勾 3 条删 3 条"
+        // 实际只删 2 条），而流程定义是**配置**，缺行必须点名。
+        let flow_ids = crate::common::batch_ids::dedupe_preserving_order(&flow_ids);
         // B-1：批量软删收敛进单事务——逐条 update 无事务时，中途失败会留下
         // "部分流程已软删、部分未删"的不一致（调用方无法感知已生效的条目）。
         // b71 N+1 治理（与 `report_dataset_service::remove_dataset` 同族收散点，原为该批遗漏项）：
@@ -392,6 +396,13 @@ impl FlowDefinitionService {
             .filter(FlowDefColumn::DelFlag.eq("0"))
             .all(&txn)
             .await?;
+        // b342：整体存在性判定（`del_flag='0'` 过滤 ⇒ 已软删也视为不存在）。
+        // 必须在 `rows` 被 move 进 `by_id` 之前判，也必须在任何写之前。
+        if rows.len() != flow_ids.len() {
+            return Err(ServiceError::not_found(&crate::tr!(
+                "error.flow.def_not_found"
+            )));
+        }
         let mut by_id: HashMap<i64, FlowDefinitionModel> =
             rows.into_iter().map(|m| (m.flow_id, m)).collect();
         // 软删行的 `flow_code` 必须改名释放 `uq_flow_def_code_ver (tenant_id, flow_code, version)`：

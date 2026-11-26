@@ -22,6 +22,7 @@ mod ai_config;
 mod ai_history_http;
 mod ak_sign;
 mod auth;
+mod batch_delete_semantics;
 mod capability_features;
 mod clear_fields;
 mod cluster_lock;

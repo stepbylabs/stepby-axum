@@ -515,6 +515,16 @@ impl SysAlertService {
                 "error.common.id_invalid"
             )));
         }
+        // b342：整体存在性判定。原先直接 `delete_by_ids`，缺失 id 静默成功（"勾 3 条
+        // 删 3 条"实际只删 2 条）；告警规则是**配置**（不是日志/记录），缺行必须点名，
+        // 与 `delete_posts` / `delete_dict_types` 同口径。去重保序防 `?ids=7,7` 误判。
+        let ids = crate::common::batch_ids::dedupe_preserving_order(&ids);
+        let existing = self.repo.find_by_ids(&ids).await?;
+        if existing.len() != ids.len() {
+            return Err(ServiceError::not_found(&crate::tr!(
+                "error.alert.rule_not_found"
+            )));
+        }
         self.repo.delete_by_ids(ids).await?;
         Ok(())
     }

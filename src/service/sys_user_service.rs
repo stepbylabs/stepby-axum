@@ -2311,6 +2311,13 @@ impl SysUserService {
         // 审计合规域：变更前快照（必须在 existing 被 move 进事务闭包之前计算）
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_user");
+        // b342：status 与独立入口 `update_user_status` 共享，只有"真的改了"才写。
+        // 编辑表单是全量提交（读到的 status 原样回传），无条件 `Set` 会把并发停用静默
+        // 撤销：A 打开编辑框（status='0'）→ B 停用（status='1' 且已撤权）→ A 保存昵称
+        // → status 被写回 '0'，停用失效（经典 lost update，且是安全操作被普通编辑覆盖）。
+        let status_edited = normalized_status
+            .as_deref()
+            .is_some_and(|s| Some(s) != existing.status.as_deref());
         let user_repo = self.user_repo.clone();
         let user_role_repo = self.user_role_repo.clone();
         let user_post_repo = self.user_post_repo.clone();
@@ -2339,7 +2346,9 @@ impl SysUserService {
                 if let Some(sex) = normalized_sex.clone() {
                     am.sex = Set(Some(sex));
                 }
-                if let Some(status) = normalized_status.clone() {
+                if let Some(status) = normalized_status.clone()
+                    && status_edited
+                {
                     am.status = Set(Some(status));
                 }
                 if let Some(ref remark) = dto.remark {

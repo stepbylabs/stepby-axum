@@ -35,6 +35,15 @@ const LOCK_TTL_SECS: u64 = TASK_TIMEOUT_SECS * 3 / 2;
 const LOCK_RENEW_INTERVAL_SECS: u64 = TASK_TIMEOUT_SECS / 2;
 /// 消息发送失败单批次重试上限（防止单次重试耗时过长）
 const MESSAGE_RETRY_BATCH: u64 = 100;
+/// 内置"整轮"任务锁 TTL（秒）——`ClusterLock` **没有续期任务**（只有用户任务
+/// `JobLockGuard` 有 `lock_renew`），所以 TTL 的语义是"崩溃兜底"，不是"周期 + 余量"。
+///
+/// b342：原取值 `55`（周期 60s - 5s）对 `msg_send_retry` / `report_sub_due` 是**短于
+/// 真实执行时间**的：一批最多 100 条消息重试，单条外部投递超时就是秒级，整批轻易
+/// 越过 55s；锁一过期另一实例立刻拿到并并发执行 ⇒ **同一批通知/报表被重复投递**
+/// （用户收到两封邮件、两条站内信）。同族的 `chunk_cleanup` 早就用 1500s 就是这个道理。
+/// 取 10 分钟：崩溃后最多延迟 10 分钟恢复轮询（可接受，非错误），远大于正常执行时间。
+const BUILTIN_ROUND_LOCK_TTL_SECS: u64 = 600;
 /// `.tmp` 孤儿文件的超龄线（秒，b324）：24h。
 ///
 /// `atomic_write` 的临时文件生命周期 = 一次写盘（毫秒~秒级，重文件几十秒），24h 是
@@ -652,7 +661,7 @@ impl JobScheduler {
                         store.clone(),
                         MSG_RETRY_LOCK_KEY,
                         msg_retry_round_lock_needed,
-                        55,
+                        BUILTIN_ROUND_LOCK_TTL_SECS,
                         "msg_send_retry",
                     )
                     .await
@@ -710,7 +719,7 @@ impl JobScheduler {
                         store.clone(),
                         REPORT_SUB_LOCK_KEY,
                         report_sub_round_lock_needed,
-                        55,
+                        BUILTIN_ROUND_LOCK_TTL_SECS,
                         "report_sub_due",
                     )
                     .await
@@ -1228,6 +1237,35 @@ impl JobScheduler {
             let executing_jobs = executing_jobs.clone();
 
             Box::pin(async move {
+                // b342：cron 闭包捕获的是**注册时快照**——多实例部署下，另一实例暂停
+                // （status='1'）或删除（del_flag='2'）该任务后，本实例到点仍会按旧快照
+                // 执行一次：用户看到"已暂停却还在跑"，已删任务又写一条 job_log（状态与
+                // 事实不符）。执行前用主键重读一行，只有"仍启用且未删"才继续——
+                // 顺带把**最新配置**（invoke_target/concurrent/tenant_id）用作本次执行的口径，
+                // 否则暂停期间改过的参数要到下个注册周期才生效。
+                let fresh = match crate::repository::sys_job::SysJobRepository::new(db.clone())
+                    .base()
+                    .find_by_id(job.job_id)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // 读不到就不执行：宁可漏跑一轮（下轮会恢复），不按过期快照跑。
+                        tracing::error!(
+                            job_id = job.job_id,
+                            error = %e,
+                            "定时任务执行前重读状态失败，跳过本次执行"
+                        );
+                        return;
+                    }
+                };
+                let Some(job) = fresh.filter(|m| {
+                    m.del_flag.as_deref() != Some("2") && m.status.as_deref() == Some("0")
+                }) else {
+                    tracing::debug!(job_id = job_id, "任务已停用/删除（快照过期），跳过本次执行");
+                    return;
+                };
+
                 // catch_unwind 捕获 async fn 内部的 panic，防止 panic 影响调度器运行时
                 // 注意：std::panic::catch_unwind 无法捕获 async fn poll 时的 panic，
                 // 必须使用 futures::FutureExt::catch_unwind 对 Future 本身进行捕获

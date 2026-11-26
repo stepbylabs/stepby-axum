@@ -72,9 +72,14 @@ const OPER_CHAIN_LOCK_ATTEMPTS: u64 = 3;
 /// 链锁 TTL（秒）：正常链计算毫秒级完成；TTL 兜底持有者崩溃后的死锁
 const OPER_CHAIN_LOCK_TTL_SECS: u64 = 5;
 
-/// 删除路径的链锁 TTL（秒）：临界区含"窗口统计 → 段切分 → 登记锚点 → 删除"，
-/// 大表清理可达数秒；TTL 仍只是崩溃兜底，正常路径靠 HeldLock 显式（CAS）释放。
-const OPER_CHAIN_DELETE_LOCK_TTL_SECS: u64 = 30;
+/// 删除路径的链锁 TTL（秒）：临界区含"窗口统计 → 段切分 → 登记锚点 → 删除"。
+///
+/// b342：**本闸没有续期任务**（`HeldLock` 只在正常路径 CAS 释放，崩溃靠 TTL），
+/// 所以 TTL 必须覆盖 p99 执行时间而不是"几秒"——原取值 30s 在"大表批量清理"（按时间
+/// 区间删几十万行）上会被超过：锁一过期，并发的链写入立刻拿到闸 ⇒ 删除与链计算交错，
+/// 链哈希按已删行/新增行算出前后不连续的值，`verify` 从此报 broken（真篡改被噪声淹没）。
+/// 取 5 分钟：崩溃后最多 5 分钟不可写链（可接受的降级），远大于实测清理耗时。
+const OPER_CHAIN_DELETE_LOCK_TTL_SECS: u64 = 300;
 
 /// 链密钥派生盐（HMAC-SHA256(jwt_secret, 盐) → 32 字节链密钥，不落盘不入日志）
 const OPER_CHAIN_KEY_INFO: &[u8] = b"stepby-oper-chain";

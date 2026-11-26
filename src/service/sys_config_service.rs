@@ -1003,6 +1003,14 @@ impl SysConfigService {
                         let models = config_repo
                             .find_by_ids_conn(txn, config_ids.clone())
                             .await?;
+                        // b342：整体存在性判定（与 `delete_dict_types`/`delete_posts` 同口径）。
+                        // 原形状对不存在/已删的 id 静默跳过 ⇒ "勾 3 条删 3 条"实际只删 2 条，
+                        // 而参数配置是**治理面**（含平台专属行），缺行必须点名而不是静默成功。
+                        if models.len() != config_ids.len() {
+                            return Err(ServiceError::not_found(&crate::tr!(
+                                "error.config.not_found"
+                            )));
+                        }
                         // 写治理：租户不得删除平台行（fail-closed 403，先于通用越权检查给出明确语义）
                         if operator_tid != 0 && models.iter().any(|m| m.tenant_id == 0) {
                             return Err(ServiceError::forbidden(&crate::tr!(

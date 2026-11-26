@@ -37,6 +37,17 @@ impl SysAlertRuleRepository {
         SysAlertRule::find_by_id(id).one(self.base.db()).await
     }
 
+    /// 按 id 集合批量查询（b342：批量删除的存在性判定用；单次 IN 替代 N 次点查）
+    pub async fn find_by_ids(&self, ids: &[i64]) -> Result<Vec<Model>, DbErr> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        SysAlertRule::find()
+            .filter(Column::Id.is_in(ids.to_vec()))
+            .all(self.base.db())
+            .await
+    }
+
     /// 查询所有启用规则（评估轮询用，按 id 升序保证多实例评估顺序一致）
     pub async fn find_enabled(&self) -> Result<Vec<Model>, DbErr> {
         SysAlertRule::find()

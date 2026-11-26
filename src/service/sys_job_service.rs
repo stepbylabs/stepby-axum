@@ -681,6 +681,12 @@ impl SysJobService {
         operator: &str,
         operator_tid: i64,
     ) -> Result<(), ServiceError> {
+        if job_ids.is_empty() {
+            return Ok(());
+        }
+        // b342：去重保序——`?ids=5,5` 是合法幂等入参，原形状会对同一任务软删两次并写两条
+        // 审计（第二次 freed_key 基于已改名的行，读起来像"删了两个任务"）。
+        let job_ids = crate::common::batch_ids::dedupe_preserving_order(&job_ids);
         let job_repo = self.job_repo.clone();
         let operator = operator.to_string();
         // b337：删除与启停/编辑共用一把闸。否则「删除先提交、启停的 add_job 后执行」
@@ -696,7 +702,11 @@ impl SysJobService {
                 let mut running_jobs: Vec<i64> = Vec::new();
                 async move {
                     // b339：批删预查询从逐 id 点查收敛成一条 `IN (...)`（同 sys_post 批删）。
-                    // 事务持锁时间不再随 id 数线性放大；不存在的 id 仍被静默跳过（原语义）。
+                    // 事务持锁时间不再随 id 数线性放大。
+                    // b342：不再"静默跳过不存在的 id"——原语会让"勾 3 条、其中 1 条已被
+                    // 别人删掉"返回成功而实际只删了 2 条（静默部分成功，与
+                    // `delete_dict_types`/`delete_posts`/`delete_users` 的整体拒绝语义相反）。
+                    // 入参已在函数入口去重保序，故一次 `get` 失败即"不存在/已删"。
                     let existing_by_id: std::collections::HashMap<i64, _> = job_repo
                         .find_active_by_ids_conn(txn, &job_ids_inner)
                         .await?
@@ -705,7 +715,14 @@ impl SysJobService {
                         .collect();
                     for job_id in &job_ids_inner {
                         // 预查询任务存在性及状态（事务内批量结果，消除 TOCTOU 竞态 C-06）
-                        if let Some(job) = existing_by_id.get(job_id) {
+                        let Some(job) = existing_by_id.get(job_id) else {
+                            return Err(ServiceError::not_found(&format!(
+                                "{}: {}",
+                                crate::tr!("error.common.not_found"),
+                                job_id
+                            )));
+                        };
+                        {
                             // 多租户越权防护：任一所选任务跨越操作者租户即整体拒绝（平台操作者放行）
                             if !crate::common::tenant::tenant_allowed(operator_tid, job.tenant_id) {
                                 return Err(ServiceError::forbidden(&crate::tr!(

@@ -1185,8 +1185,26 @@ impl SysWebHookService {
         if ids.is_empty() {
             return Ok(());
         }
+        // b342：去重保序（`?ids=5,5` 是合法幂等入参）+ **整体存在性判定**。
+        // 原形状对不存在/已软删的 id 静默成功 ⇒ "勾 3 条删 3 条"实际只删 2 条，
+        // 用户以为已删、刷新后才发现（静默部分成功）。与 `delete_posts` /
+        // `delete_dict_types` / `delete_users` 的整体拒绝语义对齐。
+        let ids = crate::common::batch_ids::dedupe_preserving_order(&ids);
         // 越权防护：租户管理员不得跨租户删除 WebHook 配置
         let existing = self.hook_repo.find_by_ids(&ids).await?;
+        if existing.len() != ids.len() {
+            let present: std::collections::HashSet<i64> = existing.iter().map(|h| h.id).collect();
+            let missing = ids
+                .iter()
+                .find(|id| !present.contains(id))
+                .copied()
+                .unwrap_or_default();
+            return Err(ServiceError::not_found(&format!(
+                "{}: {}",
+                crate::tr!("error.common.not_found"),
+                missing
+            )));
+        }
         if existing
             .iter()
             .any(|h| !crate::common::tenant::tenant_allowed(operator_tid, h.tenant_id))

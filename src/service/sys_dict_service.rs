@@ -1192,8 +1192,19 @@ impl SysDictService {
         if dict_codes.is_empty() {
             return Ok(());
         }
+        // b342：先去重保序（`?ids=3,3` 是合法幂等入参，用原始长度当分母会误判缺失），
+        // 再判**整体存在性**。原形状对"已被删除/不存在"的 id 静默忽略、只删剩下的 ⇒
+        // 用户看到"删除成功"而少了行（静默部分成功，比整批拒绝或整批成功都坏），
+        // 与同文件 `delete_dict_types` 的"任一不存在即整体拒绝"两套语义。
+        // `error.dict.data_not_found` 文案早已就该条目备好，此前没有任何调用点。
+        let dict_codes = crate::common::batch_ids::dedupe_preserving_order(&dict_codes);
         // 批量查询所有记录的 dict_type，用于删除后失效缓存（单次 SELECT 替代 N 次）
         let models = self.dict_data_repo.find_active_by_ids(&dict_codes).await?;
+        if models.len() != dict_codes.len() {
+            return Err(ServiceError::not_found(&crate::tr!(
+                "error.dict.data_not_found"
+            )));
+        }
         // 租户不得删除平台类型数据（fail-closed 403，先给出明确语义）
         if operator_tid != 0 && models.iter().any(|m| m.tenant_id == 0) {
             return Err(ServiceError::forbidden(&crate::tr!(

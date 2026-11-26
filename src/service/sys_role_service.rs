@@ -1053,6 +1053,20 @@ impl SysRoleService {
 
         // 多租户越权防护（批量）：任一所选角色跨越操作者租户即整体拒绝（平台操作者放行）
         let targets = self.role_repo.find_by_ids(&role_ids).await?;
+        // b342：存在性/存活判定前移到抢闸与事务之前。原形状要先进事务（且先抢全局
+        // RBAC 闸）才在事务内以 `DbErr::Custom` 发现"选了一个已被删除的角色"，
+        // 而那个通道只能折成 **400**——"角色不存在"是 404 语义（单条 `delete_role`
+        // 就是 404），同一个业务事实两条路径两个码。与 `delete_users`（b341）同口径：
+        // `find_by_ids` 已过滤 `del_flag='2'`（`role_alive_condition`），缺失即不存在或已删。
+        if let Some(missing) = role_ids
+            .iter()
+            .find(|id| !targets.iter().any(|r| r.role_id == **id))
+        {
+            return Err(ServiceError::not_found(&crate::tr!(
+                "error.role.not_found_by_id",
+                id = *missing
+            )));
+        }
         if targets
             .iter()
             .any(|r| !crate::common::tenant::tenant_allowed(operator_tid, r.tenant_id))

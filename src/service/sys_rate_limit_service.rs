@@ -364,16 +364,26 @@ impl SysRateLimitService {
         if ids.is_empty() {
             return Ok(());
         }
+        // b342：去重保序（`?ids=7,7` 是合法幂等入参）+ **整体存在性判定**。
+        // 原形状对不存在/已删的 id 静默成功 ⇒ "勾 3 条删 3 条"实际只删 2 条，
+        // 用户刷新后才发现（静默部分成功）。与 `delete_posts`/`delete_dict_types`
+        // 同口径；限流规则是**配置**（不是日志），缺行必须点名。
+        let ids = crate::common::batch_ids::dedupe_preserving_order(&ids);
         // 批量查询要删除的记录（单次查询替代 N 次 find_by_id）
         let models = self.rate_limit_repo.find_by_ids(ids.clone()).await?;
+        if models.len() != ids.len() {
+            return Err(ServiceError::not_found(&crate::tr!(
+                "error.rate_limit.not_found"
+            )));
+        }
 
         self.rate_limit_repo.delete_by_ids(ids).await?;
 
         // 失效缓存：invalidate_cache 实际调用 invalidate_all_cache（扫描全量 key），
         // 原实现按 pattern 循环调用会触发 N 次 SCAN，这里降为单次全量失效。
-        if !models.is_empty() {
-            self.invalidate_all_cache().await;
-        }
+        // （判定后 models 必然非空，无条件失效——原 `if !models.is_empty()` 只因
+        //  "可能一条都没选中"才需要，现在那条路径已在上面 404 掉）
+        self.invalidate_all_cache().await;
         Ok(())
     }
 

@@ -589,21 +589,47 @@ impl SysTenantDomainService {
         let matched = txt_values.iter().any(|v| v.trim() == token);
         let now = now_naive();
         let new_status = if matched { "1" } else { "2" };
-        let mut am: DomainActiveModel = model.clone().into();
-        am.verify_status = Set(Some(new_status.to_string()));
-        am.verified_at = Set(if matched { Some(now) } else { None });
-        am.update_by = Set(Some(operator.to_string()));
-        am.update_time = Set(Some(now));
-        self.domain_repo.update(am).await?;
+        // b342：CAS——**失败分支不得回退"并发的验证成功"**。
+        // 场景：用户连点两次"验证"，第一次 DNS 通过（置 '1' + 签发证书），第二次 DNS
+        // 超时/未命中时读到的还是 '0'，无条件回写会把已验证域名打回 '2'（证书已签发、
+        // 域名却不可用）。成功分支无条件推进；失败分支加 `verify_status <> '1'` 条件，
+        // 影响 0 行说明并发已置成功 ⇒ 不打"验证失败"日志（避免误导排障方向）。
+        let mut upd = SysTenantDomain::update_many()
+            .col_expr(
+                DomainColumn::VerifyStatus,
+                Expr::value(new_status.to_string()),
+            )
+            .col_expr(
+                DomainColumn::VerifiedAt,
+                if matched {
+                    Expr::value(Some(now))
+                } else {
+                    Expr::value(Option::<NaiveDateTime>::None)
+                },
+            )
+            .col_expr(DomainColumn::UpdateBy, Expr::value(operator.to_string()))
+            .col_expr(DomainColumn::UpdateTime, Expr::value(now))
+            .filter(DomainColumn::DomainId.eq(domain_id));
+        if !matched {
+            upd = upd.filter(DomainColumn::VerifyStatus.ne("1"));
+        }
+        let affected = upd.exec(self.domain_repo.base().db()).await?.rows_affected;
 
         // 验证通过后该域名才可被解析 → 失效 host 缓存
         self.invalidate_domain_cache(&model.domain).await;
 
         if !matched {
-            tracing::info!(
-                domain = %model.domain,
-                "DNS TXT 记录未匹配，域名验证失败（记录已置为验证失败）"
-            );
+            if affected == 0 {
+                tracing::info!(
+                    domain = %model.domain,
+                    "DNS TXT 未匹配，但该域名已被并发验证通过（不回退已验证状态）"
+                );
+            } else {
+                tracing::info!(
+                    domain = %model.domain,
+                    "DNS TXT 记录未匹配，域名验证失败（记录已置为验证失败）"
+                );
+            }
         } else {
             // 状态迁移 `0/2 → '1'`（上方已早退拦截"本就已验证"的情形）⇒ 需要签发证书
             let mut verified = model.clone();
