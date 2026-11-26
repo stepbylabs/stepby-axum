@@ -1971,17 +1971,13 @@ impl SysMsgService {
         &self,
         log: &SysMsgSendLogModel,
         reason: &str,
-    ) -> Result<(), ServiceError> {
-        self.send_log_repo
-            .update(SysMsgSendLogActiveModel {
-                log_id: Set(log.log_id),
-                status: Set(Some("1".to_string())),
-                retry_count: Set(Some(log.retry_count.unwrap_or(0) + 1)),
-                last_error: Set(Some(reason.to_string())),
-                ..Default::default()
-            })
-            .await?;
-        Ok(())
+    ) -> Result<bool, ServiceError> {
+        // b345：用加载时的 retry_count 做 CAS，只有仍是该版本的待重试行才落终态；
+        // 返回 false = 另一路已经推进过（投递成功/失败写回），本路不得覆盖它的结局。
+        Ok(self
+            .send_log_repo
+            .terminate_unrecoverable(log.log_id, log.retry_count.unwrap_or(0), reason)
+            .await?)
     }
 
     /// 对**已加载的行**逐条重试，认领版本号取行加载时的 `retry_count`。
@@ -2035,6 +2031,7 @@ impl SysMsgService {
             channel_by_code.insert(row.channel_code.clone(), row);
         }
         let (resolved, orphans) = Self::split_retry_targets(logs, &channel_by_code);
+        let mut handled_orphans = 0u64;
 
         match precondition_policy {
             RetryPreconditionPolicy::AbortBatch => {
@@ -2052,6 +2049,7 @@ impl SysMsgService {
                 // b157 项 3：文案取 `_row` 那一支而不是复用整批拒绝的那一条——同一条判据
                 // 在两个入口方向相反，"整批未投递"这句话写进**行级** `last_error`
                 // 就是界面在撒谎（这一批的其它行确实投出去了）。
+                let mut handled = 0u64;
                 for orphan in &orphans {
                     let reason = crate::tr!(
                         "error.msg.retry_channel_missing_row",
@@ -2062,12 +2060,14 @@ impl SysMsgService {
                         channel_code = orphan.channel_code.as_deref().unwrap_or(""),
                         "重试批次的投递渠道已不存在：该行落终态失败，批内其它行照常重试"
                     );
-                    self.terminate_unrecoverable_row(orphan, &reason).await?;
+                    // b345：只有 CAS 赢家才计入本轮处理数；被并发推进过的行由另一路负责。
+                    if self.terminate_unrecoverable_row(orphan, &reason).await? {
+                        handled += 1;
+                    }
                 }
+                handled_orphans = handled;
             }
         }
-
-        let handled_orphans = orphans.len() as u64;
 
         // G-07 扩展：sms 渠道重试时还原云厂商投递上下文——云端模板 code 从原模板行取
         // （log.template_code 是本系统模板编码），原始参数从 sms_params 快照还原。
@@ -2139,6 +2139,7 @@ impl SysMsgService {
             }
         }
 
+        let mut handled_broken = 0u64;
         match precondition_policy {
             RetryPreconditionPolicy::AbortBatch => {
                 if let Some(broken) = broken_snapshots.first() {
@@ -2158,11 +2159,13 @@ impl SysMsgService {
                         log_id = broken.log_id,
                         "短信参数快照读不出来：该行落终态失败，批内其它记录照常重试"
                     );
-                    self.terminate_unrecoverable_row(broken, &reason).await?;
+                    // b345：与孤儿行同口径，CAS 输家不计入本轮处理数。
+                    if self.terminate_unrecoverable_row(broken, &reason).await? {
+                        handled_broken += 1;
+                    }
                 }
             }
         }
-        let handled_broken = broken_snapshots.len() as u64;
 
         let mut processed = 0u64;
         for (log, channel, sms_ctx) in targets {
@@ -3727,5 +3730,33 @@ mod tests {",
             body.contains("if old_code != new_code"),
             "编码未变时不得触发级联写"
         );
+    }
+
+    /// b345：不可恢复行落终态必须走仓储 CAS，不能再回退成"拿旧快照全行 update"。
+    #[test]
+    fn terminate_unrecoverable_uses_the_repository_cas() {
+        let src = production_src();
+        let start = src
+            .find("async fn terminate_unrecoverable_row(")
+            .expect("helper 必须存在");
+        let end = src[start..]
+            .find("\n    /// 对**已加载的行**")
+            .expect("helper 尾注释锚点");
+        let body = &src[start..start + end];
+        assert!(
+            body.contains(".terminate_unrecoverable("),
+            "终态写入必须走仓储 CAS 方法"
+        );
+        assert!(
+            !body.contains(".update("),
+            "旧快照全行 update 会覆盖并发投递写回的真实结局（status/retry_count 同时丢）"
+        );
+        assert!(
+            body.contains("retry_count.unwrap_or(0)"),
+            "CAS 的 expected 必须取加载时快照，不能在写前二次读库"
+        );
+        // 两个调用方都只数 CAS 赢家（被并发推进的行由另一路负责）
+        let count = src.matches("if self.terminate_unrecoverable_row(").count();
+        assert_eq!(count, 2, "孤儿行与坏快照行两条链都必须按 CAS 结果计数");
     }
 }

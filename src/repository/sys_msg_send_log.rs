@@ -224,6 +224,41 @@ impl SysMsgSendLogRepository {
         Ok(res.rows_affected == 1)
     }
 
+    /// 原子把"永远投不出去"的行落终态失败：仅当它**仍停在被加载时的待重试版本**才写。
+    ///
+    /// b345：此前 service 层用加载快照全行 `update`，两个调度实例各自读到 `retry_count=N`
+    /// 后会互相覆盖，最后写入者的 `status='1'` 还会盖掉另一路已经成功投递写回的 `status='0'`
+    /// （收件人确实收到了，管理端却显示永久失败）。与 `claim_retry` 同构的版本号 CAS
+    /// 让"落终态"与"投递"只能有一个赢家；`status='2'` 谓词把手动显式重发成功行的
+    /// 语义隔在门外（那条路径走 `AbortBatch`，不调本方法）。
+    pub async fn terminate_unrecoverable(
+        &self,
+        log_id: i64,
+        expected: i32,
+        reason: &str,
+    ) -> Result<bool, DbErr> {
+        let retry_cond = if expected == 0 {
+            sea_orm::Condition::any()
+                .add(Column::RetryCount.is_null())
+                .add(Column::RetryCount.eq(0))
+        } else {
+            sea_orm::Condition::all().add(Column::RetryCount.eq(expected))
+        };
+        let res = SysMsgSendLog::update_many()
+            .col_expr(Column::Status, Expr::value("1"))
+            .col_expr(
+                Column::RetryCount,
+                Expr::col(Column::RetryCount).if_null(0).add(1),
+            )
+            .col_expr(Column::LastError, Expr::value(reason.to_string()))
+            .filter(Column::LogId.eq(log_id))
+            .filter(Column::Status.eq("2"))
+            .filter(retry_cond)
+            .exec(self.base.db())
+            .await?;
+        Ok(res.rows_affected == 1)
+    }
+
     /// 按 ID 列表批量查询记录（单次 SELECT，用于 retry 前校验）
     pub async fn find_by_ids(&self, log_ids: &[i64]) -> Result<Vec<Model>, DbErr> {
         if log_ids.is_empty() {

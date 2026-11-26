@@ -1340,6 +1340,21 @@ impl SysWebHookService {
         body: &str,
         source: Option<&str>,
     ) -> Result<DeliveryResult, ServiceError> {
+        // b345：把 16 permits 的出站闸收敛到**唯一出站构造点**。此前 dispatch_event /
+        // 事件目录两处各自取闸，而手动测试发送、事件样例发送、失败重试三条链路直接调
+        // 本函数绕闸——AGENTS A.2 承诺的"WebHook 投递 16 permits（排队）"对那三条
+        // 从来不成立，两个管理员同时重试两批即可各自并发打爆接收方。
+        // 必须在**落日志行之前**取闸：闸关闭时若先插 status='0' 行再跳过投递，
+        // 那行会永久停在"进行中"（b272 同型死信）。关门只返回 Err、不留半截行。
+        let gate = webhook_delivery_gate();
+        let Ok(_permit) = gate.acquire_owned().await else {
+            tracing::warn!(
+                hook_id = hook.id,
+                event = %event_type,
+                "WebHook 投递闸已关闭，跳过本次出站投递"
+            );
+            return Err(ServiceError::internal(&crate::tr!("error.common.internal")));
+        };
         let start = Instant::now();
         let timeout =
             Duration::from_secs(hook.timeout_secs.clamp(1, MAX_TIMEOUT_SECS as i32) as u64);
@@ -1591,22 +1606,14 @@ impl SysWebHookService {
                     // 投递事件名统一目录口径（方案 C）；映射表外事件 mapped == 原样，scim 等无损
                     let event_type = mapped.clone();
                     let payload = payload.clone();
-                    let gate = webhook_delivery_gate();
                     // 投递任务**有意不走** `background::spawn_tracked`：其超时由每条回调自身的
                     // `timeout_secs`（clamp `MAX_TIMEOUT_SECS`）负责，套固定预算会误杀慢回调；
-                    // panic 时 `Permit` 随任务栈展开自动归还（不泄漏闸门）；结局已落 `web_hook_log`
-                    // 审计 + `deliver()` 内记录 `stepby_outbound_requests_total{component="webhook"}`。
+                    // 结局已落 `web_hook_log` 审计 + `deliver_body()` 内记录
+                    // `stepby_outbound_requests_total{component="webhook"}`；16 permits 的
+                    // 出站闸已收敛到 `deliver_body()` 唯一构造点（b345），panic 时许可随
+                    // 任务栈展开自动归还（不泄漏闸门）。
                     // （豁免登记见 `handler/fail_closed_guard.rs::background_tasks_use_shared_helper`）
                     tokio::spawn(async move {
-                        // 出站并发闸：许可用尽即排队（背压），不丢弃事件
-                        let Ok(_permit) = gate.acquire_owned().await else {
-                            tracing::warn!(
-                                hook_id = hook.id,
-                                event = %event_type,
-                                "WebHook 投递闸已关闭，跳过本次出站投递"
-                            );
-                            return;
-                        };
                         // 新建一个与 Service 等价的投递器（复用同一 http 客户端与 DB）
                         let svc = SysWebHookService::with_shared(db2, hc);
                         if let Err(e) = svc
@@ -1679,18 +1686,10 @@ impl SysWebHookService {
                     let db2 = db.clone();
                     let event_key = event_key.clone();
                     let payload = payload.clone();
-                    let gate = webhook_delivery_gate();
-                    // 同 dispatch_event 内层投递的豁免理由（per-hook 超时 / permit 自动归还 / web_hook_log 留痕）
+                    // 同 dispatch_event 内层投递的豁免理由；出站闸已收敛到
+                    // `deliver_body()` 唯一构造点（b345），两条派发轨道与手动发送/重试
+                    // 现在共用同一份上限，不再各取一次。
                     tokio::spawn(async move {
-                        // 与 dispatch_event 共用同一全局投递闸（两条派发轨道不得各有上限）
-                        let Ok(_permit) = gate.acquire_owned().await else {
-                            tracing::warn!(
-                                hook_id = hook.id,
-                                event = %event_key,
-                                "WebHook 投递闸已关闭，跳过本次目录事件投递"
-                            );
-                            return;
-                        };
                         let svc = SysWebHookService::with_shared(db2, hc);
                         if let Err(e) = svc
                             .deliver(&hook, &event_key, &payload, Some(LOG_SOURCE_DISPATCH))
@@ -3152,6 +3151,58 @@ mod tests {
         assert!(
             body.contains("Err(e) => return Err(e)"),
             "存储不可用必须 fail-closed 上抛，不得吞成跳过"
+        );
+    }
+
+    /// b345：16 permits 的出站闸必须在**唯一出站构造点** `deliver_body()` 取一次。
+    /// 此前事件派发两处各取一次，而测试发送/样例发送/失败重试直接绕闸 ⇒
+    /// AGENTS A.2 的"WebHook 投递 16 permits（排队）"对那三条链不成立。
+    #[test]
+    fn every_webhook_outbound_takes_the_shared_delivery_gate() {
+        const FULL: &str = include_str!("../service/sys_web_hook_service.rs");
+        let src = FULL
+            .split("#[cfg(test)]")
+            .next()
+            .expect("测试模块边界必须存在");
+        let take = "let gate = webhook_delivery_gate();";
+        assert_eq!(
+            src.matches(take).count(),
+            1,
+            "取闸点必须唯一；派发/测试/重试各自取闸等于没有任何一条能约束全局并发"
+        );
+        assert_eq!(
+            src.matches("acquire_owned().await").count(),
+            1,
+            "许可获取点必须唯一（b345 收口后派发侧不再重复取）"
+        );
+        // 花括号配对取体（b324 取体陷阱：不能用下一个 fn 名粗切，函数体内可能同名）
+        let start = src
+            .find("async fn deliver_body(")
+            .expect("deliver_body 必须存在");
+        let open = start + src[start..].find('{').expect("函数体必须存在");
+        let mut depth = 0usize;
+        let mut end = None;
+        for (i, ch) in src[open..].char_indices() {
+            if ch == '{' {
+                depth += 1;
+            } else if ch == '}' {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(open + i + 1);
+                    break;
+                }
+            }
+        }
+        let body = &src[start..end.expect("deliver_body 花括号必须闭合")];
+        let at = body
+            .find(take)
+            .expect("取闸必须落在 deliver_body 体内（不是外面包一层）");
+        let insert = body
+            .find("let saved = self.log_repo.insert(log_am)")
+            .expect("落日志行的语句必须存在（顺序判据的锚点）");
+        assert!(
+            at < insert,
+            "闸必须在落 status='0' 日志行之前：先落行再发现闸关闭会留下永久'进行中'死信"
         );
     }
 

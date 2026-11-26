@@ -604,8 +604,8 @@ async fn test_webhook_event_enabled_chain() {
         ctx.delete_json(&format!("/monitor/webHook/{}", row["id"]))
             .await;
     }
-    ctx.delete_json(&format!("/monitor/webHook/{}", carrier_id))
-        .await;
+    // b345：载体 hook 已在上方按 hookName 的清理循环里删掉，这里再按 carrier_id 删一次
+    // 必然 404（且会掩盖"清理循环漏删"的真问题）。清理只走按名循环这一条路径。
 }
 
 /// 重试推送必须回报**真实投递结果**（b71 谎报成功 + 吞错回归锁）。
