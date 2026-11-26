@@ -619,7 +619,8 @@ impl SysNoticeService {
             .column(UserColumn::UserId)
             .column(UserColumn::Email)
             .filter(UserColumn::Status.eq("0"))
-            .filter(UserColumn::DelFlag.eq("0"))
+            // b326 末轮：sys_user.del_flag 可空，NULL 存活用户必须收到通知
+            .filter(crate::common::alive::user_alive_condition())
             .filter(UserColumn::Email.is_not_null())
             .filter(UserColumn::Email.ne(""));
         if let Some(tid) = crate::common::tenant::tenant_scope(tenant_id) {
@@ -1266,6 +1267,39 @@ async fn deliver_notice_emails(state: Arc<AppState>, tenant_id: i64, mail: Notic
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// b326 末轮铁律3/4 形状锁：本 service 的生产码不得再用
+    /// `UserColumn::DelFlag.eq("0")` 判活跃收件人——`sys_user.del_flag` 可空，
+    /// NULL 存活用户会被整类漏掉通知（select_only 投影后的 filter 同族）。
+    /// 反例夹具喂旧字面串必须判红。
+    #[test]
+    fn no_legacy_user_del_flag_eq_zero_in_production() {
+        const NEEDLE: &str = "UserColumn::DelFlag.eq(\"0\")";
+        let prod = crate::common::prod_scan::prod_file(
+            "src/service/sys_notice_service.rs",
+            &crate::common::prod_scan::Scan::default(),
+        )
+        .text();
+        assert_eq!(
+            prod.matches(NEEDLE).count(),
+            0,
+            "生产码不得再用 {NEEDLE} 判存活（NULL del_flag 用户会漏收通知）"
+        );
+        assert!(
+            prod.matches("crate::common::alive::user_alive_condition()")
+                .count()
+                >= 1,
+            "选通知收件人必须接共享构造器"
+        );
+        // 反例夹具：判据必须能抓到旧字面串
+        let bad = format!(".filter(UserColumn::Status.eq(\"0\")).filter({NEEDLE});");
+        assert_eq!(
+            bad.matches(NEEDLE).count(),
+            1,
+            "反例夹具必须恰好含一处旧判据"
+        );
+        assert!(!prod.contains(&bad), "真树不得含合成反例");
+    }
 
     /// 从两份 yml 里取某个 `error.notice.*` 文案（用于"运行期消息必须逐字命中真实文案"，
     /// 否则 `assert_eq!(err.message, tr!(同一个键))` 在键缺失时两边都等于键名 ⇒ 恒真虚锁，

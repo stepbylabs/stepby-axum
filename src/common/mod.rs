@@ -10,6 +10,8 @@ pub mod audit_snapshot;
 pub mod background;
 // 批量操作入参归一（去重保序的唯一实现；重复 id 不得被判成"不存在"）
 pub mod batch_ids;
+// 「存活行」判据的单一事实源（b326）：ORM 谓词与 SCIM 裸 SQL 片段由同一个宏派生
+pub mod alive;
 pub mod clear_fields;
 // 策略类配置键（强改密闸门 / 口令有效期 / 登录 IP 名单 / 告警阈值）读取结局的单一通道：
 // 「读出来了有值 / 读出来了没这行 / 读不出来」三态不得折叠，抖动时沿用最后一次成功读取的

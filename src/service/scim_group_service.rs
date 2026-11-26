@@ -345,7 +345,10 @@ impl ScimGroupService {
                 "?".to_string()
             }
         };
-        let mut where_clause = String::from("del_flag <> '2'");
+        // b326 铁律3同族：sys_scim_group.del_flag 是 Option<String>，裸 `<> '2'`
+        // 在三值逻辑下漏掉 NULL 存活组（与 get_group 的内存判定矛盾，IdP 据此
+        // 把 NULL 组当已删除）。统一走 alive.rs 的 NULL-safe 裸 SQL（自带括号）。
+        let mut where_clause = String::from(crate::common::alive::USER_ALIVE_SQL);
         let mut values: Vec<Value> = Vec::new();
         // v5-N2 Phase 3：按 SCIM 凭据归属租户过滤（0 = 平台租户，全量可见）
         if let Some(tid) = crate::common::tenant::tenant_scope(self.tenant_id) {
@@ -787,7 +790,9 @@ impl ScimGroupService {
         display_name: Option<&str>,
         mapping_type: Option<&str>,
     ) -> Result<(Vec<ScimGroupAdminRow>, u64), ScimError> {
-        let mut q = ScimGroup::find().filter(GroupCol::DelFlag.ne("2"));
+        let mut q = ScimGroup::find().filter(crate::common::alive::del_flag_alive_condition(
+            GroupCol::DelFlag,
+        ));
         if let Some(tid) = crate::common::tenant::tenant_scope(operator_tid) {
             q = q.filter(GroupCol::TenantId.eq(tid));
         }
@@ -1352,7 +1357,7 @@ async fn validate_members_batch<C: ConnectionTrait>(
         .column(sys_user::Column::UserId)
         .column(sys_user::Column::TenantId)
         .filter(sys_user::Column::UserId.is_in(user_ids.to_vec()))
-        .filter(sys_user::Column::DelFlag.ne("2"))
+        .filter(crate::common::alive::user_alive_condition())
         .into_tuple::<(i64, i64)>()
         .all(txn)
         .await
@@ -1815,5 +1820,68 @@ mod tests {
                 n + 1
             );
         }
+    }
+
+    /// b326 铁律3同族形状锁：SCIM list 裸 SQL、管理端 list、成员批量投影校验
+    /// 三处读点必须统一走 `common::alive` 的共享判据，不得再出现裸
+    /// `DelFlag.ne("2")` 或 `del_flag <> '2'`。
+    ///
+    /// 唯一保留的 `.ne("2")` 是 `parse_member_ids` 里内联的
+    /// `Condition::any().add(ne).add(is_null)`（不在 11 处候选内，且 NULL-safe），
+    /// 故判据按「裸 filter 形态 OR 出现数 > 1」判定，并要求它必须伴随 `is_null`。
+    /// 反例夹具把修复前的两种裸形态喂给同一判据，必须判红——证明锁可证伪。
+    #[test]
+    fn no_bare_del_flag_predicate_survives_in_production_code() {
+        fn forbidden(text: &str) -> bool {
+            text.contains("del_flag <> '2'")
+                || text.contains(".filter(GroupCol::DelFlag.ne(\"2\"))")
+                || text.contains(".filter(sys_user::Column::DelFlag.ne(\"2\"))")
+                || text.matches("DelFlag.ne(\"2\")").count() > 1
+        }
+        let view = crate::common::prod_scan::prod_file(
+            "src/service/scim_group_service.rs",
+            &crate::common::prod_scan::Scan::default(),
+        )
+        .text();
+        assert!(
+            !forbidden(&view),
+            "SCIM 组三处读点不得再留裸删除判据（NULL 存活组会被漏）"
+        );
+        assert!(
+            view.contains(".add(sys_user::Column::DelFlag.is_null())"),
+            "唯一保留的内联 .ne(\"2\") 必须伴随 IS NULL 分支"
+        );
+        assert!(
+            view.contains("USER_ALIVE_SQL"),
+            "SCIM list/count 必须拼共享裸 SQL 常量"
+        );
+        // 注意：cargo fmt 会把 `crate::common::alive::del_flag_alive_condition(\n
+        // GroupCol::DelFlag,\n)` 折成多行，断言必须对空白不敏感（b280 needle 陈旧教训），
+        // 否则一次合法格式化就打碎形状锁。
+        let squeezed: String = view.split_whitespace().collect();
+        assert!(
+            squeezed.contains("del_flag_alive_condition(GroupCol::DelFlag,)"),
+            "管理端 list 必须走共享泛型构造器"
+        );
+        assert!(
+            view.contains("user_alive_condition()"),
+            "成员批量投影校验必须走 sys_user 具名构造器"
+        );
+
+        // 反例夹具：修复前的裸形态必须被判据抓住。
+        assert!(
+            forbidden("let mut where_clause = String::from(\"del_flag <> '2'\");"),
+            "反例夹具失效：判据抓不到裸 SQL"
+        );
+        assert!(
+            forbidden("let mut q = ScimGroup::find().filter(GroupCol::DelFlag.ne(\"2\"));"),
+            "反例夹具失效：判据抓不到裸 GroupCol.ne"
+        );
+        assert!(
+            forbidden(
+                "let found = sys_user::Entity::find().filter(sys_user::Column::DelFlag.ne(\"2\"));"
+            ),
+            "反例夹具失效：判据抓不到裸 sys_user.ne"
+        );
     }
 }

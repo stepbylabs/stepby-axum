@@ -611,7 +611,7 @@ impl SysReportBoardService {
         let mut query = SysUser::find()
             .select_only()
             .column(UserColumn::CreateTime)
-            .filter(UserColumn::DelFlag.ne("2"))
+            .filter(crate::common::alive::user_alive_condition())
             .filter(UserColumn::CreateTime.gte(begin));
         if let Some(tid) = tenant {
             query = query.filter(UserColumn::TenantId.eq(tid));
@@ -989,5 +989,38 @@ mod tests {
         assert!(validate_enabled("1").is_ok());
         assert!(validate_enabled("2").is_err());
         assert!(validate_enabled("").is_err());
+    }
+
+    /// b326 铁律3同族形状锁：`src_user_growth` 的今日新增用户统计必须走
+    /// `user_alive_condition()`，不得再写裸 `DelFlag.ne("2")`（NULL 存活用户漏计）。
+    /// 反例夹具证明判据可证伪，不是恒真绿。
+    #[test]
+    fn no_bare_del_flag_predicate_survives_in_production_code() {
+        fn forbidden(text: &str) -> bool {
+            text.contains("DelFlag.ne(\"2\")") || text.contains("del_flag <> '2'")
+        }
+        let view = crate::common::prod_scan::prod_file(
+            "src/service/sys_report_board_service.rs",
+            &crate::common::prod_scan::Scan::default(),
+        )
+        .text();
+        assert!(
+            !forbidden(&view),
+            "报表看板生产码不得再留裸删除判据（NULL 存活用户会被漏计）"
+        );
+        assert!(
+            view.contains("user_alive_condition()"),
+            "今日新增用户统计必须走 sys_user 共享构造器"
+        );
+
+        // 反例夹具（可证伪）
+        assert!(
+            forbidden(".filter(UserColumn::DelFlag.ne(\"2\"))"),
+            "反例夹具失效：判据抓不到裸 ne"
+        );
+        assert!(
+            forbidden("String::from(\"del_flag <> '2'\")"),
+            "反例夹具失效：判据抓不到裸 SQL"
+        );
     }
 }

@@ -131,6 +131,12 @@ fn compute_chain_hash(key: &[u8; 32], prev: &str, oper_id: i64, payload_hash: &s
 
 /// 参与操作日志链哈希计算的最小负载（写入端与校验端共用，字段与顺序必须完全一致）
 ///
+/// 两端**共用同一个构造器 [`Self::from_model`]、同一份数据源（库内模型）**：写入端 insert
+/// 后查回 model 构造，校验端从库内读回构造。b326 B2 前写入端用的是内存 `now` 字符串，
+/// MySQL `DATETIME` fsp=0 落库截断微秒 ⇒ 两端 oper_time 逐字节不同 ⇒ verify 首节点即误报
+/// broken，且"遇错短路"会把断点之后的真篡改一并掩盖。现在"内存 now vs DB 往返"这条分叉
+/// 在结构上不存在。
+///
 /// 两端构造口径统一执行「空串 → None」归一化（对齐 record_oper_log 写库时的
 /// empty→None 行为），保证同一行日志经任一端构造出的序列化结果逐字节相同。
 #[derive(Debug, Clone, serde::Serialize)]
@@ -152,7 +158,8 @@ pub struct ChainPayload {
     json_result: Option<String>,
     status: Option<String>,
     error_msg: Option<String>,
-    /// 固定 `%Y-%m-%d %H:%M:%S%.6f` 格式（chrono 序列化格式有歧义，链哈希要求确定性）
+    /// 固定 `%Y-%m-%d %H:%M:%S%.6f` 格式（chrono 序列化格式有歧义，链哈希要求确定性）。
+    /// 只由 [`Self::from_model`] 从**库内** `NaiveDateTime` 生成，绝不接收内存时钟串。
     oper_time: Option<String>,
     cost_time: Option<i64>,
     tenant_id: i64,
@@ -165,35 +172,12 @@ impl ChainPayload {
         if s.is_empty() { None } else { Some(s) }
     }
 
-    /// 写入端构造：来自中间件的 [`OperLogRecord`] + 本条 oper_time 字符串
+    /// 唯一构造器：从 DB 读回的 [`SysOperLogModel`] 构造载荷。
     ///
-    /// 必须在 record 被 move 进 ActiveModel 之前调用。
-    fn from_parts(record: &OperLogRecord, oper_time: &str) -> Self {
-        Self {
-            title: Self::normalize(record.title.clone()),
-            business_type: Some(record.business_type),
-            method: Self::normalize(record.method.clone()),
-            request_method: Self::normalize(record.request_method.clone()),
-            operator_type: Some(record.operator_type),
-            oper_name: Self::normalize(record.oper_name.clone()),
-            dept_name: Self::normalize(record.dept_name.clone()),
-            oper_url: Self::normalize(record.oper_url.clone()),
-            oper_ip: Self::normalize(record.oper_ip.clone()),
-            oper_location: Self::normalize(record.oper_location.clone()),
-            oper_param: Self::normalize(record.oper_param.clone()),
-            oper_before: Self::normalize(record.oper_before.clone()),
-            oper_diff: Self::normalize(record.oper_diff.clone()),
-            json_result: Self::normalize(record.json_result.clone()),
-            status: Self::normalize(record.status.clone()),
-            error_msg: Self::normalize(record.error_msg.clone()),
-            oper_time: Some(oper_time.to_string()),
-            cost_time: Some(record.cost_time),
-            tenant_id: record.tenant_id,
-            target_tenant_id: record.target_tenant_id,
-        }
-    }
-
-    /// 校验端构造：从 DB 读回的 [`SysOperLogModel`]（与写入端逐字段对齐）
+    /// 写入端（insert 后查回的 model）与校验端（verify 读回的 model）都走这里，
+    /// 因此"内存时钟串 vs DB 往返值"不再有两套口径（b326 B2）。
+    /// `oper_time` 只以库内值为准：MySQL `DATETIME` fsp=0 截断的微秒在这里与 verify
+    /// 端看到的是同一个值，链哈希才能闭合。
     fn from_model(m: &SysOperLogModel) -> Self {
         let oper_time = m
             .oper_time
@@ -1315,18 +1299,23 @@ impl SysOperLogService {
     /// 锁抢占重试耗尽或共享态后端异常时降级——本条 chain_hash 留 NULL，
     /// 后续日志在前一条非 NULL 节点上续链，校验端对称跳过 NULL 行。
     pub async fn record_oper_log(&self, record: OperLogRecord) {
+        self.record_oper_log_at(record, crate::common::datetime::now_naive())
+            .await;
+    }
+
+    /// [`Self::record_oper_log`] 的真实实现：`now` 由调用方注入，生产入口只传 `now_naive()`，
+    /// 测试借此确定性地模拟"DB 落库时微秒被截断"（不改生产行为，也不靠手写字符串绕过）。
+    ///
+    /// b326 B2：链负载**不在 insert 前用内存 now 构造**，而是 insert 成功后按主键查回库内
+    /// 模型，再走 [`ChainPayload::from_model`]——与 verify 端同一构造器、同一数据源，
+    /// "内存时钟串 vs DB 往返值"的分叉在结构上消失。查回失败只降级 NULL，不丢已落库的日志。
+    async fn record_oper_log_at(&self, record: OperLogRecord, now: chrono::NaiveDateTime) {
         // 重试耗尽后的 error 日志需要能定位到具体请求，故在字段被 move 进 ActiveModel 前留副本
         let oper_url = record.oper_url.clone();
         let request_method = record.request_method.clone();
         let oper_name = record.oper_name.clone();
 
-        let now = crate::common::datetime::now_naive();
-        // 链负载必须在 record 被 move 进 ActiveModel 之前构造
-        // （oper_time 用与写库完全相同的 now 值格式化，保证校验端重算一致）
         let chain_ctx = self.chain.clone();
-        let chain_payload = chain_ctx.as_ref().map(|_| {
-            ChainPayload::from_parts(&record, &now.format("%Y-%m-%d %H:%M:%S%.6f").to_string())
-        });
 
         let am = SysOperLogActiveModel {
             title: Set(Some(record.title)),
@@ -1376,16 +1365,39 @@ impl SysOperLogService {
         .await;
 
         match inserted {
-            Ok(model) => {
+            Ok(inserted_model) => {
                 // 防篡改链：写入成功后计算并回写链哈希（失败仅告警降级，不阻断日志已落库的事实）
-                if let (Some(ctx), Some(payload)) = (&chain_ctx, chain_payload)
-                    && let Err(e) = self.attach_chain_hash(ctx, model.oper_id, &payload).await
-                {
-                    tracing::warn!(
-                        oper_id = model.oper_id,
-                        "操作日志链哈希计算失败（本条降级为 NULL，链将在后续非 NULL 节点续写）: {}",
-                        e
-                    );
+                if let Some(ctx) = &chain_ctx {
+                    // 查回库内终态：MySQL DATETIME fsp=0 在落库时已把微秒截断，取回的模型
+                    // 才是 verify 端也会看到的同一份数据。用 insert 返回的 Model 不够：
+                    // MySQL 走 find_by_id 尚可，但 PG/SQLite 的 RETURNING 在 AFTER 触发器
+                    // 之前取值（DB 往返截断的测试载体正是这种形状）。
+                    match crate::entity::sys_oper_log::Entity::find_by_id(inserted_model.oper_id)
+                        .one(&db)
+                        .await
+                    {
+                        Ok(Some(model)) => {
+                            let payload = ChainPayload::from_model(&model);
+                            if let Err(e) =
+                                self.attach_chain_hash(ctx, model.oper_id, &payload).await
+                            {
+                                tracing::warn!(
+                                    oper_id = model.oper_id,
+                                    "操作日志链哈希计算失败（本条降级为 NULL，链将在后续非 NULL 节点续写）: {}",
+                                    e
+                                );
+                            }
+                        }
+                        Ok(None) => tracing::warn!(
+                            oper_id = inserted_model.oper_id,
+                            "操作日志写入后按主键查回不到（链负载无法构造，降级 NULL）"
+                        ),
+                        Err(e) => tracing::warn!(
+                            oper_id = inserted_model.oper_id,
+                            "操作日志写入后查回失败（链负载无法构造，降级 NULL）: {}",
+                            e
+                        ),
+                    }
                 }
             }
             Err(e) => {
@@ -1893,6 +1905,35 @@ mod tests {
         }
     }
 
+    /// 测试对照构造器（**仅测试存在**，生产码已无此路径）：模拟 b326 B2 前用内存时钟串
+    /// 构造写端 payload 的旧口径。它与 [`ChainPayload::from_model`] 的差异正是本轮要消除的
+    /// 分叉，保留它以便"旧口径在 DB 往返截断下必红"可证伪；不会被生产代码调用。
+    fn payload_from_parts(record: &OperLogRecord, oper_time: &str) -> ChainPayload {
+        let norm = |s: String| if s.is_empty() { None } else { Some(s) };
+        ChainPayload {
+            title: norm(record.title.clone()),
+            business_type: Some(record.business_type),
+            method: norm(record.method.clone()),
+            request_method: norm(record.request_method.clone()),
+            operator_type: Some(record.operator_type),
+            oper_name: norm(record.oper_name.clone()),
+            dept_name: norm(record.dept_name.clone()),
+            oper_url: norm(record.oper_url.clone()),
+            oper_ip: norm(record.oper_ip.clone()),
+            oper_location: norm(record.oper_location.clone()),
+            oper_param: norm(record.oper_param.clone()),
+            oper_before: norm(record.oper_before.clone()),
+            oper_diff: norm(record.oper_diff.clone()),
+            json_result: norm(record.json_result.clone()),
+            status: norm(record.status.clone()),
+            error_msg: norm(record.error_msg.clone()),
+            oper_time: Some(oper_time.to_string()),
+            cost_time: Some(record.cost_time),
+            tenant_id: record.tenant_id,
+            target_tenant_id: record.target_tenant_id,
+        }
+    }
+
     #[test]
     fn derive_chain_key_is_deterministic_and_secret_dependent() {
         let a = derive_chain_key("secret-A");
@@ -1906,8 +1947,8 @@ mod tests {
     fn chain_hash_changes_with_prev_and_payload() {
         let key = derive_chain_key("test-secret");
         let rec = sample_record();
-        let p1 = ChainPayload::from_parts(&rec, "2026-10-03 10:00:00.000000");
-        let p2 = ChainPayload::from_parts(&rec, "2026-10-03 10:00:01.000000");
+        let p1 = payload_from_parts(&rec, "2026-10-03 10:00:00.000000");
+        let p2 = payload_from_parts(&rec, "2026-10-03 10:00:01.000000");
         let h1 = payload_hex_digest(&p1).expect("合法载荷必须算得出指纹（None 即降级/判 broken）");
         let h1b = payload_hex_digest(&p1).expect("同上");
         assert_eq!(h1, h1b, "同一负载指纹必须确定");
@@ -1935,7 +1976,7 @@ mod tests {
         let mut rec = sample_record();
         rec.dept_name = "研发部".into();
         rec.oper_param = r#"{"id":1}"#.into();
-        let write_side = ChainPayload::from_parts(&rec, "2026-10-03 10:00:00.123456");
+        let write_side = payload_from_parts(&rec, "2026-10-03 10:00:00.123456");
 
         // 手工构造"读回 Model"等价负载：None 字段与归一化后一致
         let mut m = crate::entity::sys_oper_log::Model {
@@ -1989,7 +2030,7 @@ mod tests {
         );
         let mut rec2 = rec.clone();
         rec2.oper_param = String::new();
-        let write_side2 = ChainPayload::from_parts(&rec2, "2026-10-03 10:00:00.123456");
+        let write_side2 = payload_from_parts(&rec2, "2026-10-03 10:00:00.123456");
         assert_eq!(
             serde_json::to_string(&write_side2).unwrap(),
             serde_json::to_string(&read_side2).unwrap(),
@@ -2000,7 +2041,7 @@ mod tests {
     #[test]
     fn record_normalizes_empty_to_none() {
         let rec = sample_record();
-        let p = ChainPayload::from_parts(&rec, "2026-10-03 10:00:00.000000");
+        let p = payload_from_parts(&rec, "2026-10-03 10:00:00.000000");
         assert_eq!(p.dept_name, None, "空串 dept_name 必须归一化为 None");
         assert_eq!(p.oper_param, None);
         assert_eq!(p.title, Some("module.user".into()));
@@ -2071,7 +2112,7 @@ mod tests {
     use super::SysOperLogService;
     use crate::repository::test_support::migrated_db;
     use crate::shared_store::LocalStore;
-    use sea_orm::{DatabaseConnection, EntityTrait};
+    use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait};
 
     /// 隔离测试库 + 带链上下文的 Service（真实 LocalStore 共享态，密钥固定测试值）
     async fn chain_fixture() -> (DatabaseConnection, SysOperLogService) {
@@ -2165,6 +2206,125 @@ mod tests {
         assert!(vo.valid, "顺序写链后全链校验必须通过");
         assert_eq!(vo.checked, 2, "两条非 NULL 节点都参与校验");
         assert_eq!(vo.broken_at_oper_id, None);
+    }
+
+    /// b326 B2 可证伪测试：模拟 MySQL `DATETIME` fsp=0 —— 落库时写端 now 的微秒被截成整秒。
+    ///
+    /// 旧实现（写端 payload 用内存 now 的 `%.6f` 串）在此必红：verify 从库内读回的是
+    /// `.000000`，与写端 `.123456` 逐字节不同，首节点即报 broken，且遇错短路会把后面
+    /// 的真篡改一并掩盖。现实现写端 insert 后查回 model 走 `from_model`，两端同源 ⇒ 有效。
+    ///
+    /// 必须经 `record_oper_log_at`（`record_oper_log` 的真实实现，仅注入确定性 now）真实
+    /// 走 insert → 查回 → attach → verify 全链路；没有手写 payload 字符串绕过。
+    #[tokio::test]
+    async fn chain_write_survives_db_microsecond_truncation() {
+        let (db, svc) = chain_fixture().await;
+        // AFTER INSERT 触发器 = MySQL fsp=0 的落库截断。RETURNING 在 AFTER 触发器之前
+        // 取值，所以写端必须显式查回 model 才看得到截断后的终态（正是修复要点）。
+        db.execute_unprepared(
+            "CREATE TRIGGER b326_trunc_oper_time AFTER INSERT ON sys_oper_log \
+             BEGIN \
+               UPDATE sys_oper_log \
+                  SET oper_time = strftime('%Y-%m-%d %H:%M:%S', oper_time) \
+                WHERE oper_id = NEW.oper_id; \
+             END",
+        )
+        .await
+        .unwrap();
+
+        let fixed_now = chrono::NaiveDate::from_ymd_opt(2026, 10, 4)
+            .unwrap()
+            .and_hms_micro_opt(9, 0, 0, 123_456)
+            .unwrap();
+        svc.record_oper_log_at(sample_record(), fixed_now).await;
+
+        // 断言截断真的生效（否则本测试对 B2 无鉴别力，是"怎么改都绿"的假测试）
+        let stored = crate::entity::sys_oper_log::Entity::find()
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored
+                .oper_time
+                .unwrap()
+                .and_utc()
+                .timestamp_subsec_micros(),
+            0,
+            "触发器必须把微秒截掉，否则无法证伪旧实现"
+        );
+
+        let vo = svc.verify_chain().await.unwrap();
+        assert!(
+            vo.valid,
+            "DB 往返截断后链必须有效，实际断点: {:?}",
+            vo.broken_at_oper_id
+        );
+        assert_eq!(vo.checked, 1, "唯一一条非 NULL 链节点参与校验");
+
+        // 反向对照：测试专用旧口径（内存 now 串）算出的指纹必须与库内口径不同 ——
+        // 再次确认"旧实现必红"这一命题在这里可证伪，而不是两端碰巧相等。
+        let old_payload = payload_from_parts(
+            &sample_record(),
+            &fixed_now.format("%Y-%m-%d %H:%M:%S%.6f").to_string(),
+        );
+        let db_model = crate::entity::sys_oper_log::Entity::find()
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            payload_hex_digest(&old_payload).unwrap(),
+            payload_hex_digest(&ChainPayload::from_model(&db_model)).unwrap(),
+            "旧口径与库内口径必须逐字节不同（否则本测试鉴别不出 B2）"
+        );
+    }
+
+    /// 形状锁：写端 payload 只能由库内模型经 `from_model` 构造，绝不再用内存 now 串。
+    /// 与物理删除锁同款——从生产源码抽出 `record_oper_log_at` 函数体（花括号配平），
+    /// 同时查必需形态、禁用形态与正探针（防止抽取失效让上面的断言空转）。
+    #[test]
+    fn chain_write_payload_comes_from_reloaded_model() {
+        fn fn_body(src: &str, name: &str) -> Option<String> {
+            let start = src.find(&format!("fn {name}("))?;
+            let open = start + src[start..].find('{')?;
+            let mut depth = 0usize;
+            for (i, c) in src[open..].char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '}' if depth == 1 => return Some(src[open..open + i + 1].to_string()),
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        let src = crate::common::prod_scan::prod_file(
+            "src/service/sys_oper_log_service.rs",
+            &crate::common::prod_scan::Scan::default(),
+        )
+        .text();
+        let body = fn_body(&src, "record_oper_log_at")
+            .expect("写端函数体必须定位到（改名/移动即红，不是通过）");
+        assert!(
+            body.contains("attach_chain_hash"),
+            "抽取到的函数体必须含链写入动作（正探针，抽取失效会让下面全部空转）"
+        );
+        assert!(
+            body.contains("ChainPayload::from_model"),
+            "写端 payload 必须由 ChainPayload::from_model 构造"
+        );
+        assert!(
+            body.contains("find_by_id"),
+            "写端必须按主键查回库内 model（DB 往返后的值），不得直接用内存 now/insert 返回值"
+        );
+        for banned in ["from_parts", "%.6f", "now_naive"] {
+            assert!(
+                !body.contains(banned),
+                "写端函数体不得再出现 `{banned}`（内存时钟串会与 verify 的库内口径分叉）"
+            );
+        }
     }
 
     #[tokio::test]

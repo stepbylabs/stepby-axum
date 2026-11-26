@@ -279,7 +279,7 @@ async fn find_role_id_by_key(
     Ok(SysRole::find()
         .filter(RoleColumn::TenantId.eq(tenant_id))
         .filter(RoleColumn::RoleKey.eq(role_key))
-        .filter(RoleColumn::DelFlag.eq("0"))
+        .filter(crate::common::alive::role_alive_condition())
         .one(conn)
         .await?
         .map(|r| r.role_id))
@@ -1233,7 +1233,8 @@ impl SysTenantService {
                 "cnt",
             )
             .filter(UserColumn::TenantId.is_in(tenant_ids.to_vec()))
-            .filter(UserColumn::DelFlag.eq("0"))
+            // b326 末轮：NULL del_flag 的存活用户必须计入容量/配额依据
+            .filter(crate::common::alive::user_alive_condition())
             .group_by(UserColumn::TenantId)
             .into_model::<CountRow>()
             .all(self.db())
@@ -1935,7 +1936,8 @@ impl SysTenantService {
                     //    且事后没有任何记录能归因到这次竞态。
                     let live_users = SysUser::find()
                         .filter(UserColumn::TenantId.eq(tid))
-                        .filter(UserColumn::DelFlag.eq("0"))
+                        // b326 末轮：NULL del_flag 存活用户必须阻止租户破坏性操作
+                        .filter(crate::common::alive::user_alive_condition())
                         .count(txn)
                         .await?;
                     if live_users > 0 {
@@ -1981,7 +1983,7 @@ impl SysTenantService {
                     let roles = SysRole::update_many()
                         .set(ram)
                         .filter(RoleColumn::TenantId.eq(tid))
-                        .filter(RoleColumn::DelFlag.eq("0"))
+                        .filter(crate::common::alive::role_alive_condition())
                         .exec(txn)
                         .await?;
 
@@ -2894,7 +2896,8 @@ impl SysTenantService {
         }
         let current = SysUser::find()
             .filter(UserColumn::TenantId.eq(tenant_id))
-            .filter(UserColumn::DelFlag.eq("0"))
+            // b326 末轮：配额可用性必须计入 NULL del_flag 存活用户
+            .filter(crate::common::alive::user_alive_condition())
             .count(txn)
             .await?;
         Ok(TenantQuotaAvailability::Limited {
@@ -3083,7 +3086,8 @@ impl SysTenantService {
     async fn count_users_for_tenant(&self, tenant_id: i64) -> Result<u64, ServiceError> {
         let count = SysUser::find()
             .filter(UserColumn::TenantId.eq(tenant_id))
-            .filter(UserColumn::DelFlag.eq("0"))
+            // b326 末轮：租户用户计数必须计入 NULL del_flag 存活用户
+            .filter(crate::common::alive::user_alive_condition())
             .count(self.db())
             .await?;
         Ok(count)
@@ -3270,7 +3274,7 @@ pub(crate) async fn converge_tenant_role_menus_conn(
         .select_only()
         .column(RoleColumn::RoleId)
         .filter(RoleColumn::TenantId.eq(tenant_id))
-        .filter(RoleColumn::DelFlag.eq("0"))
+        .filter(crate::common::alive::role_alive_condition())
         .into_tuple::<i64>()
         .all(conn)
         .await?;
@@ -3303,6 +3307,39 @@ mod tests {
     use super::*;
     // 只有用例需要它：生产码的到期判定已全部收进 `project_runtime_state` 唯一出口
     use crate::common::tenant::TENANT_EXPIRE_GRACE_DAYS;
+
+    /// b326 末轮铁律3/4 形状锁：本 service 的生产码不得再用
+    /// `UserColumn::DelFlag.eq("0")` 判租户用户数——`sys_user.del_flag` 可空，
+    /// NULL 存活用户漏计会让容量/配额失真、并把"仍有用户"的租户误判为空而允许破坏性操作。
+    /// 四处读点（:1236/:1938/:2897/:3086）已全接共享构造器；反例夹具必须判红。
+    #[test]
+    fn no_legacy_user_del_flag_eq_zero_in_production() {
+        const NEEDLE: &str = "UserColumn::DelFlag.eq(\"0\")";
+        let prod = crate::common::prod_scan::prod_file(
+            "src/service/sys_tenant_service.rs",
+            &crate::common::prod_scan::Scan::default(),
+        )
+        .text();
+        assert_eq!(
+            prod.matches(NEEDLE).count(),
+            0,
+            "生产码不得再用 {NEEDLE} 判存活（NULL del_flag 用户会让配额/容量失真）"
+        );
+        assert!(
+            prod.matches("crate::common::alive::user_alive_condition()")
+                .count()
+                >= 4,
+            "四处租户用户读点必须全接共享构造器"
+        );
+        // 反例夹具：判据必须能抓到旧字面串
+        let bad = format!(".filter(UserColumn::TenantId.eq(tid)).filter({NEEDLE});");
+        assert_eq!(
+            bad.matches(NEEDLE).count(),
+            1,
+            "反例夹具必须恰好含一处旧判据"
+        );
+        assert!(!prod.contains(&bad), "真树不得含合成反例");
+    }
 
     #[test]
     fn test_platform_root_constant() {

@@ -3,7 +3,7 @@
 //!
 //! 继承 BaseRepository 通用 CRUD，扩展用户特有查询：
 //! - 按用户名查询（登录认证）
-//! - 软删除过滤（del_flag = '0'）
+//! - 存活过滤（`del_flag IS NULL OR del_flag <> '2'`，见 `common::alive`）
 //! - 软删除操作（del_flag = '2'）
 //! - 按部门查询
 
@@ -11,6 +11,7 @@ use chrono::NaiveDateTime;
 use sea_orm::sea_query::{Expr, SimpleExpr};
 use sea_orm::*;
 
+use crate::common::alive::user_alive_condition;
 use crate::common::custom_scope::{self, CustomCondition, Op};
 use crate::common::like_contains;
 use crate::common::sort::SortOrder;
@@ -138,7 +139,7 @@ impl SysUserRepository {
             .column(Column::UserId)
             .column(Column::TenantId)
             .filter(Column::UserId.is_in(user_ids.to_vec()))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(user_alive_condition())
             .into_tuple::<(i64, i64)>()
             .all(self.base.db())
             .await
@@ -176,13 +177,17 @@ impl SysUserRepository {
             .column(Column::UserName)
             .column(Column::TenantId)
             .filter(Column::UserName.is_in(user_names.to_vec()))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(user_alive_condition())
             .into_tuple::<(String, i64)>()
             .all(self.base.db())
             .await
     }
 
-    /// 按用户名查询未删除用户（del_flag = '0'），登录认证用
+    /// 按用户名查询存活用户（`common::alive::user_alive_condition`），登录认证用
+    ///
+    /// b326：存活 = `del_flag <> '2' OR del_flag IS NULL`。旧的 `eq("0")` 把存量
+    /// NULL 行判成不存在，NULL 存活用户登录会报"用户名或密码错误"，与 dashboard
+    /// 总数及 SCIM `get_user` 的口径矛盾。
     ///
     /// H-2：登录认证场景需在 Repository 层过滤 del_flag，与 find_active_all 保持一致。
     /// 调用方（AuthService::verify_user_credentials）不再需要在 Service 层重复判断
@@ -190,12 +195,12 @@ impl SysUserRepository {
     pub async fn find_active_by_user_name(&self, user_name: &str) -> Result<Option<Model>, DbErr> {
         SysUser::find()
             .filter(Column::UserName.eq(user_name))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(user_alive_condition())
             .one(self.base.db())
             .await
     }
 
-    /// 按登录名**批查**未删除用户（del_flag = '0'，与 [`Self::find_active_by_user_name`] 同口径）。
+    /// 按登录名**批查**存活用户（与 [`Self::find_active_by_user_name`] 同走 `common::alive`）。
     ///
     /// b71 N+1 治理：xlsx 导入的阶段 2 原为"每个登录名一次点查"（千行导入 = 千次往返）。
     pub async fn find_active_by_user_names(
@@ -207,16 +212,16 @@ impl SysUserRepository {
         }
         SysUser::find()
             .filter(Column::UserName.is_in(user_names))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(user_alive_condition())
             .all(self.base.db())
             .await
     }
 
-    /// 按用户 ID 查询未删除用户（del_flag = '0'），OAuth 绑定校验用
+    /// 按用户 ID 查询存活用户（`common::alive`），OAuth 绑定校验用
     pub async fn find_active_by_user_id(&self, user_id: i64) -> Result<Option<Model>, DbErr> {
         SysUser::find()
             .filter(Column::UserId.eq(user_id))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(user_alive_condition())
             .one(self.base.db())
             .await
     }
@@ -308,7 +313,7 @@ impl SysUserRepository {
         omit_columns: &[UserOmitColumn],
         rule_cond: Option<sea_orm::Condition>,
     ) -> Result<(Vec<Model>, u64), DbErr> {
-        let mut query = SysUser::find().filter(Column::DelFlag.eq("0"));
+        let mut query = SysUser::find().filter(user_alive_condition());
         // 多租户 Phase 2：租户用户仅见本租户（tenant_scope(tid)=Some(t)）；平台 0 不过滤
         if let Some(t) = tenant_scope {
             query = query.filter(Column::TenantId.eq(t));
@@ -463,7 +468,7 @@ impl SysUserRepository {
         sort: Option<SortOrder<Column>>,
     ) -> Result<(Vec<Model>, u64), DbErr> {
         let mut query = SysUser::find()
-            .filter(Column::DelFlag.eq("0"))
+            .filter(user_alive_condition())
             .filter(Expr::col(Column::UserId).in_subquery(Self::role_user_subquery(role_id)));
         if let Some(t) = tenant_scope {
             query = query.filter(Column::TenantId.eq(t));
@@ -522,7 +527,7 @@ impl SysUserRepository {
         sort: Option<SortOrder<Column>>,
     ) -> Result<(Vec<Model>, u64), DbErr> {
         let mut query = SysUser::find()
-            .filter(Column::DelFlag.eq("0"))
+            .filter(user_alive_condition())
             .filter(Expr::col(Column::UserId).not_in_subquery(Self::role_user_subquery(role_id)));
         if let Some(t) = tenant_scope {
             query = query.filter(Column::TenantId.eq(t));
@@ -809,6 +814,135 @@ mod tests {
         assert_eq!(
             offset_ids, keyset_ids,
             "keyset 与 OFFSET 对小数据集应覆盖相同行集合"
+        );
+    }
+
+    /// b326 A-2：`del_flag IS NULL` 的存活用户必须被登录点查、批查、ID 查与用户列表
+    /// 全部命中，`del_flag='2'` 必须全部排除。
+    ///
+    /// 真实迁移库夹具（`migrated_db`），零 mock：三行仅 `del_flag` 不同，其余同构。
+    /// 可证伪：把共享构造器退回 `.eq("0")` ⇒ NULL 行的每一条断言立即变红。
+    #[tokio::test]
+    async fn null_del_flag_rows_are_alive_on_every_active_read() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移库");
+        let repo = SysUserRepository::new(db.clone());
+
+        for (id, name, flag) in [
+            (201_i64, "b326_flag_zero", Some("0")),
+            (202_i64, "b326_flag_null", None),
+            (203_i64, "b326_flag_deleted", Some("2")),
+        ] {
+            repo.base()
+                .insert(ActiveModel {
+                    user_id: Set(id),
+                    tenant_id: Set(0),
+                    user_name: Set(name.to_string()),
+                    nick_name: Set(name.to_string()),
+                    status: Set(Some("0".to_string())),
+                    del_flag: Set(flag.map(str::to_string)),
+                    ..Default::default()
+                })
+                .await
+                .expect("插入用户");
+        }
+
+        // ① 登录链路点查（auth_service → sys_user_service → 本方法）
+        let null_user = repo
+            .find_active_by_user_name("b326_flag_null")
+            .await
+            .expect("查 NULL 存活用户")
+            .expect("NULL del_flag 必须视为存活，否则登录误报「用户名或密码错误」");
+        assert_eq!(null_user.user_id, 202);
+        assert!(null_user.del_flag.is_none());
+        assert!(
+            repo.find_active_by_user_name("b326_flag_deleted")
+                .await
+                .expect("查已删除用户")
+                .is_none(),
+            "del_flag='2' 必须仍被排除"
+        );
+
+        // ② 批查 + ID 点查（xlsx 导入 / OAuth 绑定校验走的两条）
+        let names = [
+            "b326_flag_zero".to_string(),
+            "b326_flag_null".to_string(),
+            "b326_flag_deleted".to_string(),
+        ];
+        let batch = repo
+            .find_active_by_user_names(&names)
+            .await
+            .expect("批查用户");
+        let batch_ids: Vec<i64> = batch.iter().map(|m| m.user_id).collect();
+        assert!(
+            batch_ids.contains(&201) && batch_ids.contains(&202),
+            "已标记在册与 NULL 行都必须被批查命中：{batch_ids:?}"
+        );
+        assert!(!batch_ids.contains(&203), "已软删行不得被批查命中");
+        assert!(
+            repo.find_active_by_user_id(202)
+                .await
+                .expect("ID 查")
+                .is_some(),
+            "NULL 存活用户必须能被 OAuth 绑定校验命中"
+        );
+        assert!(
+            repo.find_active_by_user_id(203)
+                .await
+                .expect("ID 查")
+                .is_none()
+        );
+
+        // ③ 用户列表：`total` 与 `rows` 都必须包含 NULL 行（与 dashboard 总数对账）
+        let (rows, total) = repo
+            .find_page_with_data_scope(
+                0,
+                1000,
+                Some("b326_flag_null"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                None,
+            )
+            .await
+            .expect("分页查询");
+        assert_eq!(total, 1, "NULL 存活用户必须计入用户列表 total");
+        assert_eq!(rows.len(), 1, "NULL 存活用户必须出现在用户列表 rows");
+        assert_eq!(rows[0].user_id, 202);
+    }
+
+    /// 形状锁 / 对账锁：所有 `find_active_*` 读点不得再用 `DelFlag.eq("0")`
+    /// （那是「仅已标记在册」，不是「存活」）。
+    #[test]
+    fn active_reads_never_use_registered_only_filter() {
+        let src = include_str!("sys_user.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert_eq!(
+            prod.matches("DelFlag.eq(\"0\")").count(),
+            0,
+            "eq(\"0\") 会把存量 NULL 存活用户整类漏掉（登录/列表/批查全部受灾）"
+        );
+        let calls = prod.matches("user_alive_condition()").count();
+        assert!(
+            calls >= 8,
+            "原本 8 处 eq(\"0\") 读点必须全部走 common::alive 共享构造器（实际 {calls} 处）"
+        );
+        // 反例活性：合成旧判据必须被本判据抓到，否则上面的 0 是恒真绿
+        let defective = "SysUser::find().filter(Column::DelFlag.eq(\"0\"))";
+        assert!(
+            defective.contains("DelFlag.eq(\"0\")"),
+            "反例夹具失效：本测测不出 eq(\"0\") 判据"
         );
     }
 }

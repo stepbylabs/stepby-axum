@@ -786,7 +786,8 @@ impl SysDeptService {
                     // 原先经 `find_many_conn` 把整行——含 `password` 摘要——读进内存再数长度）
                     let user_select = SysUser::find()
                         .filter(UserColumn::DeptId.eq(dept_id))
-                        .filter(UserColumn::DelFlag.eq("0"));
+                        // b326 末轮：sys_user.del_flag 可空，NULL 存活用户必须计入
+                        .filter(crate::common::alive::user_alive_condition());
                     let user_count = user_repo.base().count_conn(txn, user_select).await?;
                     if user_count > 0 {
                         return Err(sea_orm::DbErr::Custom(crate::tr!("error.dept.has_users")));
@@ -998,6 +999,39 @@ mod tests {
             .find("\n#[cfg(test)]\nmod tests {")
             .expect("测试模块边界必须存在");
         &src[..cut]
+    }
+
+    /// b326 末轮铁律3/4 形状锁：本 service 的生产码不得再用
+    /// `UserColumn::DelFlag.eq("0")` 判存活——`sys_user.del_flag` 可空，
+    /// SQL 三值逻辑下 NULL 存活用户被整类漏掉（删部门前数用户 ⇒ dept_id 成孤儿）。
+    /// 反例夹具喂旧字面串必须判红，证明判据可证伪而非恒真绿。
+    #[test]
+    fn no_legacy_user_del_flag_eq_zero_in_production() {
+        const NEEDLE: &str = "UserColumn::DelFlag.eq(\"0\")";
+        let prod = crate::common::prod_scan::prod_file(
+            "src/service/sys_dept_service.rs",
+            &crate::common::prod_scan::Scan::default(),
+        )
+        .text();
+        assert_eq!(
+            prod.matches(NEEDLE).count(),
+            0,
+            "生产码不得再用 {NEEDLE} 判存活（NULL del_flag 用户会被漏）"
+        );
+        assert!(
+            prod.matches("crate::common::alive::user_alive_condition()")
+                .count()
+                >= 1,
+            "删部门前数用户必须接共享构造器"
+        );
+        // 反例夹具：判据必须能抓到旧字面串（否则本锁测不出缺陷）
+        let bad = format!("let user_select = SysUser::find().filter({NEEDLE});");
+        assert_eq!(
+            bad.matches(NEEDLE).count(),
+            1,
+            "反例夹具必须恰好含一处旧判据"
+        );
+        assert!(!prod.contains(&bad), "真树不得含合成反例");
     }
 
     /// 接线反查：`edit_dept` 必须是唯一进入防环互斥闸的入口。

@@ -180,7 +180,8 @@ async fn search_user(
         .column(Col::UserId)
         .column(Col::UserName)
         .column(Col::NickName)
-        .filter(Col::DelFlag.ne("2"))
+        // sys_user.del_flag: Option<String> —— user 域必须 NULL-safe（b326 铁律3同族）
+        .filter(crate::common::alive::user_alive_condition())
         .filter(
             sea_orm::Condition::any()
                 .add(fuzzy_like(Col::UserName, pattern))
@@ -217,7 +218,8 @@ async fn search_dept(
 ) -> Result<Vec<GlobalSearchItem>, sea_orm::DbErr> {
     use sys_dept::Column as Col;
     let mut query = sys_dept::Entity::find()
-        .filter(Col::DelFlag.ne("2"))
+        // sys_dept.del_flag: Option<String>（entity/sys_dept.rs:37）—— NULL 存活行不得漏
+        .filter(crate::common::alive::del_flag_alive_condition(Col::DelFlag))
         .filter(fuzzy_like(Col::DeptName, pattern));
     if let Some(tid) = tenant_scope {
         query = query.filter(Col::TenantId.eq(tid));
@@ -247,7 +249,8 @@ async fn search_tenant(
 ) -> Result<Vec<GlobalSearchItem>, sea_orm::DbErr> {
     use sys_tenant::Column as Col;
     let mut query = sys_tenant::Entity::find()
-        .filter(Col::DelFlag.ne("2"))
+        // sys_tenant.del_flag: Option<String>（entity/sys_tenant.rs:56）—— NULL 存活行不得漏
+        .filter(crate::common::alive::del_flag_alive_condition(Col::DelFlag))
         .filter(fuzzy_like(Col::TenantName, pattern));
     if let Some(tid) = tenant_scope {
         query = query.filter(Col::TenantId.eq(tid));
@@ -277,7 +280,8 @@ async fn search_role(
 ) -> Result<Vec<GlobalSearchItem>, sea_orm::DbErr> {
     use sys_role::Column as Col;
     let mut query = sys_role::Entity::find()
-        .filter(Col::DelFlag.ne("2"))
+        // sys_role.del_flag: Option<String>（entity/sys_role.rs:48）—— 具名 role 构造器
+        .filter(crate::common::alive::role_alive_condition())
         .filter(fuzzy_like(Col::RoleName, pattern));
     if let Some(tid) = tenant_scope {
         query = query.filter(Col::TenantId.eq(tid));
@@ -308,7 +312,8 @@ async fn search_menu(
 ) -> Result<Vec<GlobalSearchItem>, sea_orm::DbErr> {
     use sys_menu::Column as Col;
     let rows = sys_menu::Entity::find()
-        .filter(Col::DelFlag.ne("2"))
+        // sys_menu.del_flag: Option<String>（entity/sys_menu.rs:62）—— NULL 存活行不得漏
+        .filter(crate::common::alive::del_flag_alive_condition(Col::DelFlag))
         .filter(fuzzy_like(Col::MenuName, pattern))
         .order_by_asc(Col::MenuId)
         .limit(PER_DOMAIN_CAP)
@@ -334,7 +339,8 @@ async fn search_job(
 ) -> Result<Vec<GlobalSearchItem>, sea_orm::DbErr> {
     use sys_job::Column as Col;
     let mut query = sys_job::Entity::find()
-        .filter(Col::DelFlag.ne("2"))
+        // sys_job.del_flag: Option<String>（entity/sys_job.rs:49）—— NULL 存活行不得漏
+        .filter(crate::common::alive::del_flag_alive_condition(Col::DelFlag))
         .filter(fuzzy_like(Col::JobName, pattern));
     if let Some(tid) = tenant_scope {
         query = query.filter(Col::TenantId.eq(tid));
@@ -494,7 +500,8 @@ async fn search_template(
 ) -> Result<Vec<GlobalSearchItem>, sea_orm::DbErr> {
     use sys_msg_template::Column as Col;
     let mut query = sys_msg_template::Entity::find()
-        .filter(Col::DelFlag.ne("2"))
+        // sys_msg_template.del_flag: Option<String>（entity/sys_msg_template.rs:61）—— NULL 存活行不得漏
+        .filter(crate::common::alive::del_flag_alive_condition(Col::DelFlag))
         .filter(fuzzy_like(Col::TemplateName, pattern));
     if let Some(tid) = tenant_scope {
         query = query.filter(Col::TenantId.eq(tid));
@@ -695,5 +702,110 @@ mod tests {
         let mut empty: Vec<GlobalSearchItem> = Vec::new();
         sort_prefix_first(&mut empty, "abc");
         assert!(empty.is_empty());
+    }
+
+    /// b326 可证伪夹具（真实 SQLite，零 mock）：同一张可空 del_flag 表上，
+    /// 裸 `.ne("2")` 在 SQL 三值逻辑下**漏掉** NULL 存活行，共享构造器则命中。
+    /// 这正是一体化测试 `global_search_hits_null_del_flag_alive_user` 在修复前必红的根因。
+    #[tokio::test]
+    async fn bare_ne_drops_null_alive_user_but_shared_condition_keeps_it() {
+        use sea_orm::{
+            ColumnTrait, ConnectionTrait, Database, EntityTrait, QueryFilter, QuerySelect,
+        };
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连");
+        db.execute_unprepared(
+            "CREATE TABLE sys_user (\
+               user_id INTEGER PRIMARY KEY, user_name TEXT NOT NULL, \
+               nick_name TEXT NOT NULL, del_flag TEXT, tenant_id INTEGER NOT NULL DEFAULT 0)",
+        )
+        .await
+        .expect("建表（del_flag 可空）");
+        db.execute_unprepared(
+            "INSERT INTO sys_user (user_id, user_name, nick_name, del_flag) \
+             VALUES (1, 'nullalive', 'NULL存活', NULL)",
+        )
+        .await
+        .expect("插 NULL 存活行");
+
+        let query = |filter: sea_orm::Condition| {
+            sys_user::Entity::find()
+                .select_only()
+                .column(sys_user::Column::UserId)
+                .filter(filter)
+                .into_tuple::<(i64,)>()
+        };
+        // 反例：裸 ne 在当前实现语义下必须漏掉 NULL 行（夹具若命中则说明判据失效）。
+        let legacy: Vec<(i64,)> = query(sys_user::Column::DelFlag.ne("2").into())
+            .all(&db)
+            .await
+            .expect("裸 ne 查询");
+        assert!(
+            legacy.is_empty(),
+            "反例夹具失效：裸 .ne(\"2\") 竟命中 NULL 行，本族缺陷无法复现"
+        );
+        // 对照：共享构造器必须命中该行。
+        let fixed: Vec<(i64,)> = query(crate::common::alive::user_alive_condition())
+            .all(&db)
+            .await
+            .expect("共享判据查询");
+        assert_eq!(fixed.len(), 1, "NULL-safe 判据必须把 NULL 存活行纳入");
+    }
+
+    /// b326 铁律3形状锁：三个同族 service 的生产码里不得再出现旧判据字面串。
+    /// 11 处修复点必须全部接到 `common::alive` 的共享构造器/常量（锚点计数下限）。
+    /// 反例夹具证明本扫描可证伪，不是恒真绿。
+    #[test]
+    fn no_legacy_alive_literals_in_three_service_files() {
+        /// 只数"裸"判据：裸 SQL + `.filter(...DelFlag.ne("2"))`。
+        /// SCIM `parse_member_ids` 内联的 `Condition::any().add(ne).add(is_null)`
+        /// 是 NULL-safe 判据而非裸漏读（由 scim_group 自己的锁守着 is_null 伴随），
+        /// 本锁不把它算作违规；注释由 prod_scan 置空。
+        fn legacy_count(text: &str) -> usize {
+            text.matches("del_flag <> '2'").count()
+                + text
+                    .lines()
+                    .filter(|ln| ln.contains(".filter(") && ln.contains("DelFlag.ne(\"2\")"))
+                    .count()
+        }
+        fn production_view(rel: &str) -> String {
+            crate::common::prod_scan::prod_file(rel, &crate::common::prod_scan::Scan::default())
+                .text()
+        }
+
+        let files = [
+            "src/service/scim_group_service.rs",
+            "src/service/global_search_service.rs",
+            "src/service/sys_report_board_service.rs",
+        ];
+        let mut anchors = 0usize;
+        for rel in files {
+            let view = production_view(rel);
+            assert_eq!(
+                legacy_count(&view),
+                0,
+                "{rel} 的生产码不得再出现裸 DelFlag.ne(\"2\") / del_flag <> '2'（NULL 存活行会被漏）"
+            );
+            assert!(
+                view.contains("alive::"),
+                "{rel} 必须经 common::alive 共享构造器取判据"
+            );
+            anchors += view.matches("alive_condition").count();
+            anchors += view.matches("USER_ALIVE_SQL").count();
+        }
+        assert!(
+            anchors >= 11,
+            "共享判据调用点不足（实际 {anchors}）——11 处修复点必须全部接线"
+        );
+
+        // 反例夹具：旧判据一旦回潮，同一扫描必须抓到，证明判据可证伪。
+        let fixture = "Entity::find().filter(Col::DelFlag.ne(\"2\")); \
+                       let sql = \"del_flag <> '2'\";";
+        assert_eq!(
+            legacy_count(fixture),
+            2,
+            "反例夹具失效：扫描抓不到旧判据，本形状锁是恒真绿"
+        );
     }
 }

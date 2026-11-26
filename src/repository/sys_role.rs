@@ -40,7 +40,7 @@ impl SysRoleRepository {
     /// 多租户：`tenant_scope = Some(tid)` → 仅本租户角色（`tenant_id = tid`）；
     /// `None`（平台操作者）→ 全量不过滤。
     pub async fn find_active_all(&self, tenant_scope: Option<i64>) -> Result<Vec<Model>, DbErr> {
-        let mut query = SysRole::find().filter(Column::DelFlag.eq("0"));
+        let mut query = SysRole::find().filter(crate::common::alive::role_alive_condition());
         if let Some(tid) = tenant_scope {
             query = query.filter(Column::TenantId.eq(tid));
         }
@@ -54,7 +54,7 @@ impl SysRoleRepository {
         }
         SysRole::find()
             .filter(Column::RoleId.is_in(role_ids.to_vec()))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::role_alive_condition())
             .all(self.base.db())
             .await
     }
@@ -72,7 +72,7 @@ impl SysRoleRepository {
         SysRole::find()
             .filter(Column::RoleKey.eq(role_key))
             .filter(Column::TenantId.eq(tenant_id))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::role_alive_condition())
             .one(self.base.db())
             .await
     }
@@ -123,7 +123,7 @@ impl SysRoleRepository {
         // 再查角色表，过滤已删除和已停用的角色
         Ok(SysRole::find()
             .filter(Column::RoleId.is_in(user_roles))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::role_alive_condition())
             .filter(Column::Status.eq("0"))
             .all(self.base.db())
             .await?
@@ -166,7 +166,7 @@ impl SysRoleRepository {
         let tid_map: std::collections::HashMap<i64, i64> = user_tids.into_iter().collect();
         let roles: Vec<Model> = SysRole::find()
             .filter(Column::RoleId.is_in(role_ids))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::role_alive_condition())
             .filter(Column::Status.eq("0"))
             .all(self.base.db())
             .await?;
@@ -192,7 +192,7 @@ impl SysRoleRepository {
     /// 供 `GET /system/role/optionselect`（数据权限规则页角色下拉等场景）。
     pub async fn find_all_enabled(&self, tenant_scope: Option<i64>) -> Result<Vec<Model>, DbErr> {
         let mut query = SysRole::find()
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::role_alive_condition())
             .filter(Column::Status.eq("0"));
         if let Some(t) = tenant_scope {
             query = query.filter(Column::TenantId.eq(t));
@@ -246,7 +246,7 @@ impl SysRoleRepository {
         tenant_scope: Option<i64>,
         sort: Option<SortOrder<Column>>,
     ) -> Result<(Vec<Model>, u64), DbErr> {
-        let mut query = SysRole::find().filter(Column::DelFlag.eq("0"));
+        let mut query = SysRole::find().filter(crate::common::alive::role_alive_condition());
         // 多租户 Phase 2：租户用户仅见本租户角色；平台 0 不过滤
         if let Some(t) = tenant_scope {
             query = query.filter(Column::TenantId.eq(t));
@@ -316,7 +316,7 @@ impl SysRoleRepository {
             .select_only()
             .column(Column::RoleId)
             .column(Column::TenantId)
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::role_alive_condition())
             .filter(Column::RoleId.is_in(ids.to_vec()))
             .into_tuple::<(i64, i64)>()
             .all(self.base.db())
@@ -343,5 +343,81 @@ impl SysRoleRepository {
             .into_tuple::<(i64, i64)>()
             .all(self.base.db())
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// b326：`sys_role.del_flag` 可空（init 迁移 `.char().default("0")` 无 `NOT NULL`），
+    /// b318 权威口径把「NULL 存活角色」与 NULL 存活用户同等对待（dashboard 的
+    /// `role_alive_condition()` 即为此而设）。Repository 全部存活读点必须走共享构造器，
+    /// 不得再出现裸 `DelFlag.eq("0")`（会把存量 NULL 存活角色整类漏掉——授权/分页/
+    /// 投影都因此少角色，与 dashboard 总数口径分裂）。
+    #[test]
+    fn no_bare_del_flag_eq_zero_in_production_code() {
+        let view = crate::common::prod_scan::prod_file(
+            "src/repository/sys_role.rs",
+            &crate::common::prod_scan::Scan::default(),
+        )
+        .text();
+        assert_eq!(
+            view.matches(r#"DelFlag.eq("0")"#).count(),
+            0,
+            "存活读点不得再留裸 eq(\"0\")——NULL 存活角色会被漏（b318 权威口径）"
+        );
+        assert!(
+            view.matches("role_alive_condition()").count() >= 8,
+            "8 处存活读点必须全部走共享构造器"
+        );
+        // 反例夹具：旧字面串必须能被本判据抓住（否则锁恒绿）。
+        assert!(view.contains("role_alive_condition()"));
+        let old_shape = r#".filter(Column::DelFlag.eq("0"))"#;
+        assert!(
+            !view.contains(old_shape),
+            "生产码不得保留旧形状；反例：{old_shape}"
+        );
+    }
+
+    /// b326：NULL 存活角色必须能被登录/授权链的存活读点命中（修复前 `eq("0")` 漏）。
+    #[tokio::test]
+    async fn null_del_flag_role_is_alive_on_active_reads() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("测试库必须迁移成功");
+        let repo = SysRoleRepository::new(db.clone());
+        // 造一个 del_flag = NULL 的存活角色（真实迁移库上直接 UPDATE 注入存量形态）。
+        db.execute_unprepared(
+            "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, tenant_id, status, del_flag) \
+             VALUES (900001, 'it_null_role', 'it_null_role', 0, 1, '0', '0')",
+        )
+        .await
+        .expect("种子角色失败");
+        db.execute_unprepared("UPDATE sys_role SET del_flag = NULL WHERE role_id = 900001")
+            .await
+            .expect("置 NULL 失败");
+
+        // ① find_active_all（角色列表）：NULL 存活角色必须出现。
+        let all = repo.find_active_all(Some(1)).await.expect("查存活角色失败");
+        assert!(
+            all.iter().any(|r| r.role_id == 900001),
+            "NULL 存活角色必须进角色列表（eq(\"0\") 会漏）"
+        );
+        // ② 按 ID 批查：NULL 存活角色必须命中。
+        let got = repo.find_by_ids(&[900001]).await.expect("按 ID 批查失败");
+        assert!(
+            got.iter().any(|r| r.role_id == 900001),
+            "NULL 存活角色必须被批查命中"
+        );
+        // 软删后差异法：不再命中（判据确实在过滤删除，不是恒真）。
+        db.execute_unprepared("UPDATE sys_role SET del_flag = '2' WHERE role_id = 900001")
+            .await
+            .expect("软删失败");
+        let after = repo.find_by_ids(&[900001]).await.expect("复查失败");
+        assert!(
+            !after.iter().any(|r| r.role_id == 900001),
+            "软删角色不得再被存活读点命中（判据活性）"
+        );
     }
 }

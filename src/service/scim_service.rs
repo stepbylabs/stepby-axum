@@ -310,7 +310,12 @@ impl ScimService {
                 "?".to_string()
             }
         };
-        let mut where_clause = String::from("del_flag <> '2'");
+        // b326 A-1：用与 ORM 同源的 NULL-safe 片段。裸 `del_flag <> '2'` 在 SQL
+        // 三值逻辑下对 NULL 求值为 NULL（不匹配）⇒ NULL 存活用户既不进 totalResults
+        // 也不在 resources，而下方 get_user 的内存判定 `as_deref() != Some("2")`
+        // 把 NULL 视为存活 ⇒ list/get 自相矛盾，IdP 全量同步会据此触发不可逆
+        // deprovisioning。判据本体住在 `common::alive`，本处不得再写第三版。
+        let mut where_clause = String::from(crate::common::alive::USER_ALIVE_SQL);
         let mut values: Vec<Value> = Vec::new();
         // v5-N2 Phase 3：按 SCIM 凭据归属租户过滤（0 = 平台租户，全量可见）
         if let Some(tid) = crate::common::tenant::tenant_scope(self.tenant_id) {
@@ -977,6 +982,82 @@ mod tests {
         assert!(
             src.contains("Column::TenantId.eq(tenant_id)"),
             "external_id_owner 必须用精确租户谓词"
+        );
+    }
+
+    /// b326 A-1：SCIM `list_users` 的 `totalResults` / `resources` 必须与 `get_user`
+    /// 对同一 `del_flag IS NULL` 行一致。
+    ///
+    /// 真实迁移库 + LocalStore（零 mock）：三行仅 `del_flag` 不同。差异法可证伪——
+    /// 把 NULL 行改成软删后 total 必须恰好减 1；修复前裸 `<> '2'` 从不计入 NULL 行，
+    /// 该断言必然失败。
+    #[tokio::test]
+    async fn list_and_get_agree_on_null_del_flag_user() {
+        use crate::entity::sys_user::ActiveModel;
+        use crate::repository::test_support::migrated_db;
+        use crate::shared_store::{LocalStore, SharedStore};
+        use sea_orm::{ActiveModelTrait, Set};
+
+        let db = migrated_db().await.expect("迁移库");
+        for (id, name, flag) in [
+            (301_i64, "b326_scim_zero", Some("0")),
+            (302_i64, "b326_scim_null", None),
+            (303_i64, "b326_scim_deleted", Some("2")),
+        ] {
+            ActiveModel {
+                user_id: Set(id),
+                tenant_id: Set(0),
+                user_name: Set(name.to_string()),
+                nick_name: Set(name.to_string()),
+                status: Set(Some("0".to_string())),
+                del_flag: Set(flag.map(str::to_string)),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .expect("插入用户");
+        }
+        let store: std::sync::Arc<dyn SharedStore> =
+            std::sync::Arc::new(LocalStore::new(db.clone()));
+        let svc = super::ScimService::new(db.clone(), 0, store);
+        let base = "https://scim.example.test/v2";
+
+        let before = svc.list_users(1, 200, None, base).await.expect("list");
+        let before_ids: Vec<i64> = before
+            .resources
+            .iter()
+            .map(|u| u.id.parse::<i64>().expect("SCIM id 应为数字"))
+            .collect();
+        assert!(
+            before_ids.contains(&302),
+            "NULL del_flag 存活用户必须进 resources：{before_ids:?}"
+        );
+        assert!(!before_ids.contains(&303), "已软删用户不得进 resources");
+        let got = svc.get_user(302, base).await.expect("get NULL 存活用户");
+        assert_eq!(got.id, "302", "get 与 list 必须对同一 NULL 行一致");
+
+        // 差异法：NULL 行改为软删后 total 必须恰好 -1、get 必须 404。
+        db.execute_unprepared("UPDATE sys_user SET del_flag = '2' WHERE user_id = 302")
+            .await
+            .expect("改软删");
+        let after = svc
+            .list_users(1, 200, None, base)
+            .await
+            .expect("list after");
+        assert_eq!(
+            after.total_results,
+            before.total_results - 1,
+            "NULL 行必须在 totalResults 中恰好计 1 次（修复前裸 <>'2' 从不计它）"
+        );
+        let after_ids: Vec<i64> = after
+            .resources
+            .iter()
+            .map(|u| u.id.parse::<i64>().expect("SCIM id 应为数字"))
+            .collect();
+        assert!(!after_ids.contains(&302), "软删后不得再进 resources");
+        assert!(
+            svc.get_user(302, base).await.is_err(),
+            "软删后 get 必须 404"
         );
     }
 }

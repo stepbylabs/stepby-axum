@@ -32,6 +32,7 @@ use sea_orm::{
 use serde::Serialize;
 use utoipa::ToSchema;
 
+use crate::common::alive::{role_alive_condition, user_alive_condition};
 use crate::common::dashboard_outcome::{Item, resolve_read};
 use crate::entity::{sys_oper_log, sys_role, sys_user};
 use crate::state::AppState;
@@ -338,28 +339,17 @@ pub(crate) fn trend_begin() -> chrono::NaiveDateTime {
 /// **结局分流刻意不同**，这是两条链唯一允许的差别：看板走 `resolve_read` 逐点 `Option`
 /// （一格取不到不牵连其余五路），快照走 `?` 上抛（快照要落库并对外投递，
 /// 半张报表比一次失败更坏——AGENTS「唯一不可逆的一次性写入里读失败必须中止整轮」同源）。
-/// b318 SQL-NULL-1：`sys_user.del_flag` 是 `Option<String>`（migration 无 NOT NULL），
-/// SQL 三值逻辑下 `del_flag <> '2'` 对 NULL 求值为 NULL（**不**匹配），会把存量
-/// `del_flag IS NULL` 的存活用户整类漏掉。仓内权威口径见 scim_group_service.rs:421-432
-/// （内存判定 `as_deref() != Some("2")` 把 NULL 视为存活，SQL 侧显式补 `IS NULL`），
-/// sys_audit_change_service.rs:254 亦用同款。收敛为单一谓词，避免每个读点各写一份、
-/// 各漏一次（四维度横查：本文件 4 处 sys_user 读点）。
-fn user_alive_condition() -> sea_orm::Condition {
-    use sys_user::Column as UserCol;
-    sea_orm::Condition::any()
-        .add(UserCol::DelFlag.ne("2"))
-        .add(UserCol::DelFlag.is_null())
-}
-
-/// b318 SQL-NULL-1：sys_role.del_flag 同样可空（`Option<String>`），TotalRoles /
-/// ActiveRoles 两处裸 `.ne("2")` 同病，与用户侧同口径收敛。
-fn role_alive_condition() -> sea_orm::Condition {
-    use sys_role::Column as RoleCol;
-    sea_orm::Condition::any()
-        .add(RoleCol::DelFlag.ne("2"))
-        .add(RoleCol::DelFlag.is_null())
-}
-
+/// b318 SQL-NULL-1 / b326 A 组：`sys_user.del_flag` 是 `Option<String>`（migration
+/// 无 NOT NULL），SQL 三值逻辑下 `del_flag <> '2'` 对 NULL 求值为 NULL（**不**匹配），
+/// 会把存量 `del_flag IS NULL` 的存活用户整类漏掉。仓内权威口径见
+/// scim_group_service.rs:421-432（内存判定 `as_deref() != Some("2")` 把 NULL 视为
+/// 存活，SQL 侧显式补 `IS NULL`），sys_audit_change_service.rs:254 亦用同款。
+///
+/// b326：两个私有 helper 已提升为 [`crate::common::alive`] 的
+/// `user_alive_condition()` / `role_alive_condition()`，与 SCIM 裸 SQL 片段由同一个
+/// 删除标记字面量派生。本文件 6 处生产读点（用户 4 + 角色 2）全部改走共享构造器，
+/// 不再保留私有副本——本文件再出现裸 `DelFlag.ne("2")` 即判红（`common::alive`
+/// 的形状锁与下方 `null_del_flag_rows_count_as_alive` 双向钉住）。
 pub(crate) async fn count_users_total(
     db: &DatabaseConnection,
     tenant_scope: Option<i64>,
@@ -854,12 +844,23 @@ mod tests {
             !bad.contains("IS NULL"),
             "反例夹具：裸 .ne(\"2\") 不应含 IS NULL，否则判据恒真：{bad}"
         );
-        // 生产视图：helper 定义处的两个 .ne 之外，不得再有 sys_user/sys_role 的裸 ne。
+        // 生产视图：helper 已提升到 common::alive，本文件内 0 个裸 ne；
+        // 6 处生产读点必须全部走共享构造器（用户 4 + 角色 2）。
         let code = view();
         assert_eq!(
             code.matches("DelFlag.ne(\"2\")").count(),
+            0,
+            "存活谓词已提升到 common::alive；本文件不得再留私有副本"
+        );
+        assert_eq!(
+            code.matches("user_alive_condition()").count(),
+            4,
+            "sys_user 4 处生产读点必须全走共享构造器"
+        );
+        assert_eq!(
+            code.matches("role_alive_condition()").count(),
             2,
-            "存活谓词应只在两个 helper 内各出现一次；多出来的是漏改的裸读点"
+            "sys_role 2 处生产读点必须全走共享构造器"
         );
     }
 

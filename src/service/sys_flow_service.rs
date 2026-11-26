@@ -812,7 +812,7 @@ async fn resolve_policy(
             let role = sys_role::Entity::find()
                 .filter(sys_role::Column::RoleKey.eq(role_key))
                 .filter(sys_role::Column::TenantId.eq(tid))
-                .filter(sys_role::Column::DelFlag.eq("0"))
+                .filter(crate::common::alive::role_alive_condition())
                 .filter(sys_role::Column::Status.eq("0"))
                 .one(conn)
                 .await?
@@ -3769,10 +3769,16 @@ mod tests {
     ///
     /// 取不到任何一道都算不合格：缺租户 = 本批缺陷；形状改名（`Column::TenantId` 换成
     /// 别名）= 判据看不见，不得把"看不见"读成"合规"（AGENTS ⑧）。
+    /// b326：DelFlag 过滤接受两种合格形状——老 `Column::DelFlag.eq("0")` 或共享的
+    /// NULL-safe `role_alive_condition()`（b318 权威口径：NULL 存活角色也算存活，
+    /// 且由 `common::alive` 单一事实源派生）。后者语义**强于**前者（结构上排除软删
+    /// '2'、纳入存量 NULL 存活行），不得把"换了形状"读成"丢了未删过滤"。
     fn role_lookup_is_scoped(masked_body: &str, raw_body: &str) -> bool {
+        let del_flag_ok = filter_equals_zero(masked_body, raw_body, "DelFlag")
+            || masked_body.contains("role_alive_condition()");
         masked_body.contains("Column::RoleKey.eq(")
             && masked_body.contains("Column::TenantId.eq(")
-            && filter_equals_zero(masked_body, raw_body, "DelFlag")
+            && del_flag_ok
             && filter_equals_zero(masked_body, raw_body, "Status")
     }
 
@@ -3832,7 +3838,7 @@ mod tests {
             let role = sys_role::Entity::find()
                 .filter(sys_role::Column::RoleKey.eq(role_key))
                 .filter(sys_role::Column::TenantId.eq(tid))
-                .filter(sys_role::Column::DelFlag.eq("0"))
+                .filter(crate::common::alive::role_alive_condition())
                 .filter(sys_role::Column::Status.eq("0"))
                 .one(conn)
                 .await?;
