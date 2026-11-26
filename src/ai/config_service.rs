@@ -253,7 +253,46 @@ impl AiConfigService {
     /// 连通性测试：最小 completions 请求（独立 10s 超时，不消耗业务超时预算）
     pub async fn test_connectivity(&self) -> Result<String, ServiceError> {
         let effective = self.get_effective().await?;
-        if effective.base_url.is_empty() || effective.api_key.is_empty() {
+        Self::probe(&effective.base_url, &effective.api_key, &effective.model).await
+    }
+
+    /// **草稿**连通性测试（b341）：以屏上这份表单为准，空字段回落已存/出厂值后再探活。
+    ///
+    /// 立项原因（与 `upload_config_service::test_connectivity_draft` 同一判据）：AI 面板的
+    /// 「测试」按钮此前只测**已保存**配置——管理员改了 base_url/model 点测试，拿到的是旧值的
+    /// 结果，于是"测通了、保存后推理全挂"与"测失败了、但改的其实是对的"两种误导都无解
+    /// （AGENTS 67(a)：屏上那句话必须有判据支撑）。
+    ///
+    /// 叠加口径与 `update` 逐字一致：**空串/缺省 = 沿用原值**（api_key 尤其——掩码回显的
+    /// 输入框提交时是空的，把空串当真值就是"测试必然失败"的假信号）。
+    /// SSRF 只判**草稿里填的** base_url（与 `update` 同一条件），不给已存配置新增拒绝理由。
+    pub async fn test_connectivity_draft(
+        &self,
+        draft: &AiConfigUpdateDto,
+    ) -> Result<String, ServiceError> {
+        if !draft.base_url.trim().is_empty() {
+            let url = crate::common::ssrf::validate_url(draft.base_url.trim())
+                .map_err(|e| ServiceError::bad_request(&format!("base_url 不被允许: {e}")))?;
+            let port = url.port_or_known_default().unwrap_or(443);
+            crate::common::ssrf::validate_host_resolution(url.host_str().unwrap_or_default(), port)
+                .await
+                .map_err(|e| ServiceError::bad_request(&format!("base_url 主机不可用: {e}")))?;
+        }
+        let effective = self.get_effective().await?;
+        let base_url = draft_or_stored(&effective.base_url, &draft.base_url);
+        let model = draft_or_stored(&effective.model, &draft.model);
+        let api_key = draft
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(effective.api_key.as_str());
+        Self::probe(&base_url, api_key, &model).await
+    }
+
+    /// 最小 completions 探活——已存配置与草稿两条入口共用（禁止两处各写一份请求构造）
+    async fn probe(base_url: &str, api_key: &str, model: &str) -> Result<String, ServiceError> {
+        if base_url.is_empty() || api_key.is_empty() {
             return Err(ServiceError::bad_request(&crate::tr!(
                 "error.ai.config_missing"
             )));
@@ -265,10 +304,7 @@ impl AiConfigService {
             b.timeout(std::time::Duration::from_secs(10))
         })
         .map_err(|e| ServiceError::internal(&format!("client 构建失败: {e}")))?;
-        let url = format!(
-            "{}/chat/completions",
-            effective.base_url.trim_end_matches('/')
-        );
+        let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
         // b74（AGENTS B.4）：管理端"测试连接"是**独立故障面**（显式动作、会产生 token 费用），
         // 与业务推理（component="ai"）、探针（component="probe:ai"）分开计数，
         // 否则"探针慢/推理拒签"会被这个低频动作平均掉。
@@ -276,9 +312,9 @@ impl AiConfigService {
         let started = std::time::Instant::now();
         let resp = client
             .post(&url)
-            .bearer_auth(&effective.api_key)
+            .bearer_auth(api_key)
             .json(&serde_json::json!({
-                "model": effective.model,
+                "model": model,
                 "messages": [{"role": "user", "content": "ping"}],
                 "max_tokens": 1
             }))
@@ -289,7 +325,7 @@ impl AiConfigService {
         let status = resp.status().as_u16();
         if status == 200 {
             outbound.succeeded();
-            Ok(format!("连通正常（模型 {}，{ms}ms）", effective.model))
+            Ok(format!("连通正常（模型 {model}，{ms}ms）"))
         } else {
             // b145：上游给的理由（配额 / 无效凭据 / 地区限制）就在响应体里。
             // 旧写法 `text().unwrap_or_default()` 把"读不到"折成空串，消息只剩 `status=403: `。
@@ -341,5 +377,35 @@ impl AiConfigService {
                 "AI provider 返回 HTTP {code}（{ms}ms）"
             )))
         }
+    }
+}
+
+/// 草稿字段非空则取草稿、否则沿用已存值（b341：与 `update` 的"空串 = 保留原值"逐字一致，
+/// 也与 `upload_config_service::merge_draft` 同口径——两处各写一遍会漂）。
+fn draft_or_stored(stored: &str, draft: &str) -> String {
+    let d = draft.trim();
+    if d.is_empty() {
+        stored.to_string()
+    } else {
+        d.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::draft_or_stored;
+
+    #[test]
+    fn draft_overrides_only_when_non_empty() {
+        // 填了 ⇒ 用草稿（测试的是屏上这份配置）
+        assert_eq!(
+            draft_or_stored("https://old/v1", " https://new/v1 "),
+            "https://new/v1"
+        );
+        // 空串 / 纯空白 ⇒ 沿用已存（掩码回显的 api_key、未改的 model 都是这种形状）
+        assert_eq!(draft_or_stored("gpt-4o-mini", ""), "gpt-4o-mini");
+        assert_eq!(draft_or_stored("gpt-4o-mini", "   "), "gpt-4o-mini");
+        // 已存为空 + 草稿为空 ⇒ 仍为空（上层 probe 会报 config_missing，不在这里伪造缺省）
+        assert_eq!(draft_or_stored("", ""), "");
     }
 }

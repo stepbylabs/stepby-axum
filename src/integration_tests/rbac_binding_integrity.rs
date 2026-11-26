@@ -273,7 +273,7 @@ fn violations(src: &str, sig: &str, gate_token: &str, write_anchor: &str) -> Vec
 fn every_binding_writer_holds_the_gate_before_db_access() {
     let root = env!("CARGO_MANIFEST_DIR");
     // (文件, 入口签名, 抢闸写法, 写锚点)
-    let cases: [(&str, &str, &str, &str); 21] = [
+    let cases: [(&str, &str, &str, &str); 22] = [
         (
             "src/service/sys_user_service.rs",
             "pub async fn add_user(",
@@ -405,6 +405,16 @@ fn every_binding_writer_holds_the_gate_before_db_access() {
             "src/service/sys_role_service.rs",
             "pub async fn update_data_scope(",
             "acquire_rbac_bind",
+            "transaction::<",
+        ),
+        // b341：SCIM 单条删组（SCIM DELETE / 管理端删除）此前是唯一不抢闸的写入口——
+        // 批量版抢了、create/put/patch 也抢了。teardown 会撤 `source='scim:{gid}'` 的
+        // user_role/user_dept，与并发授权写入同域 ⇒ 闸必须跟着这个公共写入口走
+        // （两个调用方 delete_group / admin_delete 因此一并覆盖）。
+        (
+            "src/service/scim_group_service.rs",
+            "async fn teardown(",
+            "lock_rbac_bind",
             "transaction::<",
         ),
     ];

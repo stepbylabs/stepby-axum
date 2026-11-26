@@ -19,7 +19,7 @@
 
 use futures::FutureExt;
 use garde::Validate;
-use sea_orm::{DatabaseConnection, Set, TransactionTrait};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait};
 use serde::Deserialize;
 use std::sync::Arc;
 use utoipa::{IntoParams, ToSchema};
@@ -576,6 +576,9 @@ impl SysOauthService {
         let default_auto_create = existing.auto_create_user.clone();
         let default_enabled = existing.enabled.clone();
         let default_order = existing.display_order;
+        // b341：级联要用到的旧码/新码必须在 `into()` 与 `Set()` 之前取走
+        let old_code = existing.provider_code.clone();
+        let new_code = dto.provider_code.clone();
 
         let mut am: SysOauthProviderActiveModel = existing.into();
         am.provider_code = Set(dto.provider_code);
@@ -599,7 +602,44 @@ impl SysOauthService {
         am.update_time = Set(Some(crate::common::datetime::now_naive()));
         let _ = operator;
 
-        let model = self.provider_repo.update(am).await?;
+        // b341：`provider_code` 是 `sys_oauth_user.provider` 的**值引用**——回调登录时按它
+        // 查绑定（`find_by_provider_identity(provider_code, sub)`）。改码不级联 = 既有绑定
+        // 全部失联：老用户下次登录找不到绑定 ⇒ 走 `auto_create_and_bind` 建一个**新账号**，
+        // 权限/数据留在旧号上而旧号仍能登录（账号分裂，且用户无从理解）。
+        // 与 b336「按编码引用实体的改名必须级联」同一条铁律：级联与主体更新**同一事务**，
+        // 只改一半就是"主体新码 + 绑定旧码"，每次登录都新建账号。
+        // 注意级联**不能**按租户收窄：provider 可以是平台级（tenant_id=0）被多租户共用，
+        // 绑定行分布在引用它的每个租户里（历史留痕类的 `sys_oper_log` 等不改）。
+        let db = self.provider_repo.base().db().clone();
+        let provider_repo = self.provider_repo.clone();
+        let model = db
+            .transaction::<_, SysOauthProviderModel, ServiceError>(|txn| {
+                Box::pin(async move {
+                    if old_code != new_code {
+                        crate::entity::sys_oauth_user::Entity::update_many()
+                            .col_expr(
+                                crate::entity::sys_oauth_user::Column::Provider,
+                                sea_orm::sea_query::Expr::value(new_code.clone()),
+                            )
+                            .filter(crate::entity::sys_oauth_user::Column::Provider.eq(&old_code))
+                            .exec(txn)
+                            .await?;
+                    }
+                    provider_repo
+                        .base()
+                        .update_conn(txn, am)
+                        .await
+                        .map_err(ServiceError::from)
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!(error = %db_err, "编辑 OAuth 提供商事务连接错误");
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })?;
         Ok(ProviderVo::from_model(&model))
     }
 
@@ -1705,5 +1745,43 @@ mod tests {
     fn test_resolve_redirect_uri_logic() {
         // 交给 resolve 方法；此处验证无配置时拼接
         let _ = HashMap::<String, String>::new();
+    }
+
+    /// b341 形状锁：`provider_code` 改名必须级联 `sys_oauth_user.provider`，且与主体更新同事务。
+    ///
+    /// 缺陷形状：改码不级联 ⇒ 回调登录按新码查绑定查不到 ⇒ `auto_create_and_bind` 建新账号，
+    /// 权限/数据留在旧号（账号分裂）。三条断言各守一面：级联块在、事务在、级联早于主体更新。
+    /// 变异实证：删掉级联块 ⇒ 第一条红；把级联移到事务外的另一处 ⇒ 第二条红（同函数内无事务）。
+    #[test]
+    fn edit_provider_cascades_code_rename_inside_transaction() {
+        let src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/service/sys_oauth_service.rs"
+        ))
+        .expect("读不到 sys_oauth_service.rs");
+        let start = src
+            .find("pub async fn edit_provider(")
+            .expect("edit_provider 必须存在");
+        // 切到下一个 `pub async fn`（`rest[1..]` 防匹配自身开头）——只看这个函数体
+        let rest = &src[start..];
+        let end = rest[1..]
+            .find("pub async fn ")
+            .map_or(src.len(), |i| start + 1 + i);
+        let body = &src[start..end];
+
+        assert!(
+            body.contains("sys_oauth_user::Entity::update_many()"),
+            "改 provider_code 必须级联更新 sys_oauth_user.provider（否则既有绑定失联、登录分裂账号）"
+        );
+        assert!(
+            body.contains("transaction::<"),
+            "级联与主体更新必须在同一事务（只改一半 = 每次登录都新建账号）"
+        );
+        let cascade = body.find("update_many()").expect("级联块");
+        let commit = body.find("update_conn(txn, am)").expect("主体更新");
+        assert!(
+            cascade < commit,
+            "级联必须排在主体 update 之前（同一事务内先改引用再改主体）"
+        );
     }
 }

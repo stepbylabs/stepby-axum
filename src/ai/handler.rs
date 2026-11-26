@@ -223,12 +223,23 @@ pub async fn update_config(
 }
 
 /// POST /system/aiConfig/test —— 连通性测试（独立 10s 超时，返回延迟或错误摘要）
+///
+/// **入参 = 屏上那份草稿**（与 PUT 同一个 DTO，字段集合因此不可能与保存路径漂开）：
+/// - 空对象 `{}` ⇒ 所有字段缺省 ⇒ 叠加后等于**当前有效配置**，即"测已存的配置"；
+/// - 填了哪个字段 ⇒ 用该字段探活（未填的沿用有效值，`apiKey` 传空 = 保留原凭据）。
+///
+/// b341 立项：改造前该端点没有 body，只能测已存配置——管理员改完 base_url/model 点"测试"
+/// 拿到的是旧值结果（与 `upload_config` 的同类坑同一判据，那边已有 draft 通道）。
 pub async fn test_config(
     State(state): State<Arc<AppState>>,
     operator: Operator,
+    ValidatedJson(dto): ValidatedJson<config_service::AiConfigUpdateDto>,
 ) -> Result<AjaxResult<serde_json::Value>, AppError> {
     ensure_platform(&operator)?;
-    let msg = state.ai_config_service.test_connectivity().await?;
+    let msg = state
+        .ai_config_service
+        .test_connectivity_draft(&dto)
+        .await?;
     Ok(AjaxResult::success_msg(&msg))
 }
 

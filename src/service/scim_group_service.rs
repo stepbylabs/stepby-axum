@@ -1137,6 +1137,12 @@ impl ScimGroupService {
 
     /// 组 teardown 公共实现（软删 + 清成员/绑定 + 撤仅本组 source 的授权与兼职）
     async fn teardown(&self, group_id: i64) -> Result<(), ScimError> {
+        // b341：删组会撤 `sys_user_role` / `sys_user_dept` 中 `source='scim:{gid}'` 的行，
+        // 与组同步、授权写入同属 RBAC 关联域。此前**单条删除是唯一不抢闸的写入口**
+        // （批量版 `admin_batch_delete` 抢了、`create/put/patch` 也抢了）⇒ 删组事务提交后，
+        // 并发中的授权写入仍可能落一条"属于已删组"的 `scim:` 授权，而该行引用有效
+        // role_id/user_id，读侧一致性检查不会丢弃它 ⇒ 已删组的权限仍在生效。
+        let _rbac_guard = self.lock_rbac_bind().await?;
         self.db()
             .transaction::<_, (), ScimError>(|txn| {
                 Box::pin(async move {

@@ -2636,15 +2636,28 @@ impl SysUserService {
                 .find_role_ids_by_user_ids(&user_ids)
                 .await?;
         }
-        // 一次 IN 查回所有目标用户（user_id → tenant_id，用于租户归属校验；
-        // 不过滤软删，与旧逐条 find_by_id 语义一致）
+        // 一次 IN 查回所有目标用户（user_id → tenant_id，用于存在性与租户归属校验）。
+        // b341：改用**存活版**批查（`find_tenant_ids_by_user_ids` 过滤 `del_flag='2'`），
+        // 并把"查无此人"从静默跳过改成 404。原实现用不过滤软删的 `tenant_ids_by_user_ids`
+        // 且 `if let Some(tid)` 对缺失静默放行 ⇒ 已被删除/不存在的 id 一路通过预校验，
+        // handler 随即逐个 `revoke_credentials`（**强制下线**），最后事务内才发现不存在、
+        // 以 `DbErr::Custom` 冒成 500「系统内部错误」：人被踢了，管理员看到的是系统故障。
+        // 事务内 `delete_users` 对 `del_flag='2'` 的判定同样是 not_found（口径一致），
+        // 这里把它提前到撤权之前——b104「被拒绝的删除不得顺带把目标踢下线」的同一面。
         let target_tids: std::collections::HashMap<i64, i64> = self
             .user_repo
-            .tenant_ids_by_user_ids(&user_ids)
+            .find_tenant_ids_by_user_ids(&user_ids)
             .await?
             .into_iter()
             .collect();
         for target_user_id in &user_ids {
+            let Some(target_tid) = target_tids.get(target_user_id).copied() else {
+                return Err(ServiceError::not_found(&format!(
+                    "{}: {}",
+                    crate::tr!("error.user.not_found"),
+                    target_user_id
+                )));
+            };
             // 垂直越权：复用 role_ids 版本的判定（超管已在上面短路）
             if operator_user_id != SUPER_ADMIN_USER_ID {
                 let role_ids = target_roles_by_uid
@@ -2655,9 +2668,7 @@ impl SysUserService {
                     .await?;
             }
             // 越权防护：租户管理员不得跨租户删除用户（按 id 列表删除必须逐个收敛归属）
-            if let Some(tid) = target_tids.get(target_user_id)
-                && !crate::common::tenant::tenant_allowed(operator_tid, *tid)
-            {
+            if !crate::common::tenant::tenant_allowed(operator_tid, target_tid) {
                 return Err(ServiceError::forbidden(&crate::tr!(
                     "error.common.forbidden"
                 )));
@@ -2703,7 +2714,12 @@ impl SysUserService {
         let user_repo = self.user_repo.clone();
         let db = self.db().clone();
 
-        db.transaction::<_, (), sea_orm::DbErr>(|txn| {
+        // b341：事务错误通道改为 `ServiceError`（b336 已确立的范式）。原先把「用户不存在」
+        // 塞进 `DbErr::Custom` 再 `?` 出去，`From<DbErr> for ServiceError` 的兜底分支会把它
+        // 折成 500「系统内部错误」——与单条 `delete_user` 的 404 不一致，管理员也无法区分
+        // "选错了行"和"服务坏了"。改成业务错误原样带出（Transaction 档），只有连接/提交
+        // 失败才折成 500（Connection 档）。
+        db.transaction::<_, (), ServiceError>(|txn| {
             async move {
                 // b273（N+1 合并）：原逐 id 点查存在性（批量上限 100 ⇒ 最多 100 次事务内
                 // 往返）改为一次 IN 批查建 map；关联清理从"每用户 8 条 DELETE"（800 条）
@@ -2726,14 +2742,14 @@ impl SysUserService {
                     // 1. 查询用户存在性（事务内批查结果，防 TOCTOU 语义与原逐条点查一致：
                     //    本事务内先批读后写，同一事务可见自己的写 ⇒ 与逐条点查等价）
                     let existing = found.remove(&user_id).ok_or_else(|| {
-                        sea_orm::DbErr::Custom(format!(
+                        ServiceError::not_found(&format!(
                             "{}: {}",
                             crate::tr!("error.user.not_found"),
                             user_id
                         ))
                     })?;
                     if existing.del_flag.as_deref() == Some("2") {
-                        return Err(sea_orm::DbErr::Custom(format!(
+                        return Err(ServiceError::not_found(&format!(
                             "{}: {}",
                             crate::tr!("error.user.not_found"),
                             user_id
@@ -2818,7 +2834,14 @@ impl SysUserService {
             }
             .boxed()
         })
-        .await?;
+        .await
+        .map_err(|e| match e {
+            sea_orm::TransactionError::Transaction(se) => se,
+            sea_orm::TransactionError::Connection(db_err) => {
+                tracing::error!(error = %db_err, "批量删除用户事务连接错误");
+                ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+            }
+        })?;
 
         Ok(())
     }

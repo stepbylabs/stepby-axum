@@ -713,6 +713,23 @@ impl SysMenuService {
 
                     // 4. 物理删除 sys_role_menu 关联（冗余保护，正常应已被校验拦截）
                     role_menu_repo.delete_by_menu_id_conn(txn, menu_id).await?;
+                    // 5. b341：清 L3 租户导航对该菜单的引用。`sys_tenant_menu.ref_menu_id`
+                    // 指向 `sys_menu.menu_id`，而 `apply_l3_overrides` 对
+                    // `!present.contains(ref_menu_id)` 是**静默跳过**——删菜单后不会白屏，
+                    // 但租户的排序/分组/显隐配置成了悬空死数据；将来手工导入复用同一
+                    // menu_id 时这些旧配置会意外复活。平台菜单是全租户共用的（无
+                    // tenant_id），故这里是**平台级联**：任何租户对已删菜单的 L3 引用
+                    // 都失去意义，一次性软删（`del_flag='2'` 保留可被
+                    // `find_revivable_ref` 复用的语义）。
+                    crate::entity::sys_tenant_menu::Entity::update_many()
+                        .col_expr(
+                            crate::entity::sys_tenant_menu::Column::DelFlag,
+                            sea_orm::sea_query::Expr::value("2"),
+                        )
+                        .filter(crate::entity::sys_tenant_menu::Column::RefMenuId.eq(menu_id))
+                        .filter(crate::entity::sys_tenant_menu::Column::DelFlag.ne("2"))
+                        .exec(txn)
+                        .await?;
                     Ok(())
                 }
                 .boxed()
@@ -1254,6 +1271,41 @@ mod tests {
         assert!(
             err_arm.contains("None"),
             "失败结局必须返回 None（回退查 DB），不得折成 `Some(空列表)`（那是把故障签成事实）"
+        );
+    }
+
+    /// b341 形状锁：删平台菜单必须级联软删 `sys_tenant_menu` 中引用它的 L3 行。
+    ///
+    /// 缺陷形状：`apply_l3_overrides` 对 `!present.contains(ref_menu_id)` 静默跳过 ⇒ 删菜单
+    /// 不白屏，但租户的排序/分组/显隐配置成了悬空死数据；将来手工导入复用同一 `menu_id`
+    /// 时旧配置会意外复活。级联必须在**同一事务**里（与软删、审计一起提交/回滚）。
+    /// 变异实证：删掉 `sys_tenant_menu` 级联块 ⇒ 本锁红。
+    #[test]
+    fn delete_menu_cascades_tenant_nav_refs_in_same_transaction() {
+        let src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/service/sys_menu_service.rs"
+        ))
+        .expect("读不到 sys_menu_service.rs");
+        let start = src
+            .find("pub async fn delete_menu(")
+            .expect("delete_menu 必须存在");
+        let rest = &src[start..];
+        let end = rest[1..]
+            .find("pub async fn ")
+            .map_or(src.len(), |i| start + 1 + i);
+        let body = &src[start..end];
+        assert!(
+            body.contains("sys_tenant_menu::Entity::update_many()"),
+            "删菜单必须级联软删 sys_tenant_menu（ref_menu_id 悬空会让租户导航配置成为死数据）"
+        );
+        assert!(
+            body.contains("RefMenuId.eq(menu_id)"),
+            "级联必须按 ref_menu_id 精确命中（不许全表清）"
+        );
+        assert!(
+            body.contains("transaction::<"),
+            "级联必须与菜单软删同事务（只删一半 = 菜单还在但导航已失效，或反之）"
         );
     }
 }
