@@ -94,6 +94,27 @@ impl DataRuleService {
                 "error.dataRule.name_invalid"
             )));
         }
+        // b339：`role_ids` 是无上限 JSON 数组（本 DTO 无 garde）。不设界时一个请求可在
+        // 事务内做 N 次 INSERT，把连接池占满（管理面低频接口，正常业务远小于 100）。
+        if let Some(role_ids) = &dto.role_ids {
+            if role_ids.len() > crate::common::constants::MAX_BATCH_DELETE_SIZE {
+                return Err(ServiceError::bad_request(&crate::tr!(
+                    "error.dataRule.too_many_roles",
+                    max = crate::common::constants::MAX_BATCH_DELETE_SIZE
+                )));
+            }
+            if role_ids.iter().any(|id| *id <= 0) {
+                return Err(ServiceError::bad_request(&crate::tr!(
+                    "error.dataRule.identifier_invalid",
+                    label = "role_id",
+                    value = role_ids
+                        .iter()
+                        .find(|id| **id <= 0)
+                        .map(|id| id.to_string())
+                        .unwrap_or_default()
+                )));
+            }
+        }
         for (label, v) in [("表名", &dto.table_name), ("列名", &dto.field_name)] {
             if !is_valid_identifier(v) {
                 return Err(ServiceError::bad_request(&crate::tr!(

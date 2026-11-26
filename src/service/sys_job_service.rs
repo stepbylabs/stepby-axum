@@ -695,9 +695,17 @@ impl SysJobService {
                 let operator = operator.clone();
                 let mut running_jobs: Vec<i64> = Vec::new();
                 async move {
+                    // b339：批删预查询从逐 id 点查收敛成一条 `IN (...)`（同 sys_post 批删）。
+                    // 事务持锁时间不再随 id 数线性放大；不存在的 id 仍被静默跳过（原语义）。
+                    let existing_by_id: std::collections::HashMap<i64, _> = job_repo
+                        .find_active_by_ids_conn(txn, &job_ids_inner)
+                        .await?
+                        .into_iter()
+                        .map(|m| (m.job_id, m))
+                        .collect();
                     for job_id in &job_ids_inner {
-                        // 预查询任务存在性及状态（事务内查询，消除 TOCTOU 竞态 C-06）
-                        if let Some(job) = job_repo.find_active_by_id_conn(txn, *job_id).await? {
+                        // 预查询任务存在性及状态（事务内批量结果，消除 TOCTOU 竞态 C-06）
+                        if let Some(job) = existing_by_id.get(job_id) {
                             // 多租户越权防护：任一所选任务跨越操作者租户即整体拒绝（平台操作者放行）
                             if !crate::common::tenant::tenant_allowed(operator_tid, job.tenant_id) {
                                 return Err(ServiceError::forbidden(&crate::tr!(
@@ -721,7 +729,7 @@ impl SysJobService {
                                 txn,
                                 "sys_job",
                                 &job_id.to_string(),
-                                &job,
+                                job,
                                 None, // delete_jobs 签名仅携带操作人用户名，ID 由回查补齐
                                 Some(operator.as_str()),
                             )

@@ -446,31 +446,45 @@ impl OpRecordingRepository {
     ///
     /// 回放按 `seq` 排序，**不要求**连续；但"第 3 步被删了"之后 UI 上出现 `1,2,4`
     /// 会让人以为丢了数据。这里做一次收敛，且只在同一事务内改本录制的行。
-    pub async fn compact_seq(&self, recording_id: i64, now: NaiveDateTime) -> Result<(), DbErr> {
+    ///
+    /// b339：抬头 `step_count` 的重算**必须与 seq 前移同一个事务**。旧实现 commit 之后
+    /// 再调 `recount_steps`（它自己开一条 UPDATE）：commit 成功后若该 UPDATE 遇到连接
+    /// 抖动/锁等待超时，`sys_op_recording_step` 已改、抬头仍是旧值，列表"N 步"与详情
+    /// "实际 n 步"永久不一致，且没有补偿点（重试删步不会命中已删行）。
+    /// 返回值即本次事务内 COUNT 到的真实步数，调用方不再重复 recount。
+    pub async fn compact_seq(&self, recording_id: i64, now: NaiveDateTime) -> Result<i32, DbErr> {
         let steps = self.steps_of(recording_id).await?;
-        if steps.is_empty() {
-            self.recount_steps(recording_id, now).await?;
-            return Ok(());
-        }
-        // 先把所有序号挪到负区间，避免 UPDATE 过程中撞唯一索引（1→1 之外的瞬时重复）
         let txn = self.base.db().begin().await?;
-        for (idx, s) in steps.iter().enumerate() {
-            Step::update_many()
-                .col_expr(StepColumn::Seq, Expr::value(-(idx as i32) - 1))
-                .filter(StepColumn::StepId.eq(s.step_id))
-                .exec(&txn)
-                .await?;
+        if !steps.is_empty() {
+            // 先把所有序号挪到负区间，避免 UPDATE 过程中撞唯一索引（1→1 之外的瞬时重复）
+            for (idx, s) in steps.iter().enumerate() {
+                Step::update_many()
+                    .col_expr(StepColumn::Seq, Expr::value(-(idx as i32) - 1))
+                    .filter(StepColumn::StepId.eq(s.step_id))
+                    .exec(&txn)
+                    .await?;
+            }
+            for (idx, s) in steps.iter().enumerate() {
+                Step::update_many()
+                    .col_expr(StepColumn::Seq, Expr::value(idx as i32 + 1))
+                    .filter(StepColumn::StepId.eq(s.step_id))
+                    .exec(&txn)
+                    .await?;
+            }
         }
-        for (idx, s) in steps.iter().enumerate() {
-            Step::update_many()
-                .col_expr(StepColumn::Seq, Expr::value(idx as i32 + 1))
-                .filter(StepColumn::StepId.eq(s.step_id))
-                .exec(&txn)
-                .await?;
-        }
+        // 事务内 COUNT：与 seq 的最终态同一快照，提交后不会与行数漂移
+        let actual = Step::find()
+            .filter(StepColumn::RecordingId.eq(recording_id))
+            .count(&txn)
+            .await? as i32;
+        Recording::update_many()
+            .col_expr(Column::StepCount, Expr::value(actual))
+            .col_expr(Column::UpdateTime, Expr::value(now))
+            .filter(Column::RecordingId.eq(recording_id))
+            .exec(&txn)
+            .await?;
         txn.commit().await?;
-        self.recount_steps(recording_id, now).await?;
-        Ok(())
+        Ok(actual)
     }
 
     // ==================== 运行记录 ====================

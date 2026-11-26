@@ -559,14 +559,22 @@ fn validate_flow_mode(value: &str, _ctx: &()) -> garde::Result {
 }
 
 /// 审批动作 DTO
-#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
+///
+/// b339：`act` handler 此前用裸 `Json<FlowActionDto>`，本 DTO 又没有任何 garde 规则 ⇒
+/// `comment` 原样写进 `sys_flow_log.comment VARCHAR(500)`。同一份 600 字意见在
+/// PG/MySQL 严格模式是 22001/1406（500），在 SQLite 却静默落库 —— 同一输入三种结局。
+#[derive(Debug, serde::Deserialize, garde::Validate, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct FlowActionDto {
     /// 动作（approve/reject/withdraw/transfer/delegate）
+    #[garde(ascii, length(chars, min = 1, max = 24))]
     pub action: String,
-    /// 审批意见
+    /// 审批意见（对齐 `sys_flow_log.comment` VARCHAR(500)）
+    #[serde(default)]
+    #[garde(length(chars, max = 500))]
     pub comment: Option<String>,
     /// 转办/委派目标 user_id（仅 transfer/delegate 必填）
+    #[garde(skip)]
     pub to_user_id: Option<i64>,
 }
 
@@ -3580,7 +3588,7 @@ pub async fn engine_open_round(
         from_status: Set(spec.from_status.map(|s| s.to_string())),
         to_status: Set(Some("pending".to_string())),
         operator_id: Set(Some(spec.applicant_id)),
-        comment: Set(spec.comment.map(|s| s.to_string())),
+        comment: Set(spec.comment.map(clip_flow_comment)),
         acted_at: Set(Some(spec.now)),
         ..Default::default()
     };
@@ -3608,6 +3616,20 @@ fn ensure_action_allowed(actions_json: Option<&str>, action: &str) -> Result<(),
                 )))
             }
         }
+    }
+}
+
+/// 审批意见按字符截断到 `sys_flow_log.comment` 的列宽（VARCHAR(500)）。
+///
+/// 入口处由 `FlowActionDto` 的 garde 规则拦（`ValidatedJson`），本函数是**服务层兜底**：
+/// 内部调用（离岗转办、系统动作、测试）不经过 HTTP 提取器，仍可能交出超长意见。
+/// 截断而不是报错：这些内部路径的语义是"系统落痕"，不该因为一句附言把整个动作打回。
+fn clip_flow_comment(comment: &str) -> String {
+    const MAX: usize = 500;
+    if comment.chars().count() <= MAX {
+        comment.to_string()
+    } else {
+        comment.chars().take(MAX).collect()
     }
 }
 
@@ -3640,7 +3662,7 @@ pub(super) fn flow_log_model(
         to_status: Set(to_status.map(|s| s.to_string())),
         operator_id: Set(operator_id),
         to_user_id: Set(to_user_id),
-        comment: Set(comment.map(|c| c.to_string())),
+        comment: Set(comment.map(clip_flow_comment)),
         acted_at: Set(Some(now)),
         ..Default::default()
     }

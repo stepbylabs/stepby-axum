@@ -222,49 +222,6 @@ impl SysRoleRepository {
         self.base.update(model).await
     }
 
-    /// 多条件分页查询（role_name 模糊，role_key 模糊，status 精确，时间范围）
-    #[allow(clippy::too_many_arguments)]
-    pub async fn find_page_filtered(
-        &self,
-        offset: u64,
-        limit: u64,
-        role_name: Option<&str>,
-        role_key: Option<&str>,
-        status: Option<&str>,
-        begin_time: Option<NaiveDateTime>,
-        end_time: Option<NaiveDateTime>,
-        tenant_scope: Option<i64>,
-    ) -> Result<(Vec<Model>, u64), DbErr> {
-        let mut query = SysRole::find().filter(Column::DelFlag.eq("0"));
-        if let Some(t) = tenant_scope {
-            query = query.filter(Column::TenantId.eq(t));
-        }
-        if let Some(name) = role_name {
-            query = query.filter(Column::RoleName.like(like_contains(name)));
-        }
-        if let Some(key) = role_key {
-            query = query.filter(Column::RoleKey.like(like_contains(key)));
-        }
-        if let Some(st) = status {
-            query = query.filter(Column::Status.eq(st));
-        }
-        if let Some(begin) = begin_time {
-            query = query.filter(Column::CreateTime.gte(begin));
-        }
-        if let Some(end) = end_time {
-            query = query.filter(Column::CreateTime.lte(end));
-        }
-
-        let total = query.clone().count(self.base.db()).await?;
-        let rows = query
-            .order_by_asc(Column::RoleSort)
-            .offset(offset)
-            .limit(limit)
-            .all(self.base.db())
-            .await?;
-        Ok((rows, total))
-    }
-
     /// 多条件分页查询 + data_scope 数据权限过滤（P0-R81-004）
     ///
     /// 在 find_page_filtered 基础上追加：

@@ -135,3 +135,4 @@ pub mod m20261110_000001_op_recording_run_active_unique;
 pub mod m20261125_000001_platform_only_iplocation;
 pub mod m20261125_000001_recording_command;
 pub mod m20261125_000002_msg_send_log_send_time_idx;
+pub mod m20261126_000001_op_recording_run_query_idx;

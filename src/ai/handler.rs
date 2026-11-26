@@ -256,7 +256,11 @@ pub async fn list_my_history(
     let (items, total) = service
         .list_my_history(tid, uid, q.page.unwrap_or(1), q.size.unwrap_or(20))
         .await
-        .map_err(|e| AppError::internal(&format!("查询历史失败: {e}")))?;
+        .map_err(|e| {
+            // b339：`{e}` 是 anyhow 链，可能带 SQL/表列名；500 只回稳定文案，原文进日志
+            tracing::error!(error = %e, "查询 AI 历史失败");
+            AppError::internal(&crate::tr!("error.common.internal"))
+        })?;
     Ok(Json(
         json!({ "code": 200, "msg": "ok", "data": { "items": items, "total": total } }),
     ))
@@ -279,7 +283,11 @@ pub async fn list_admin_history(
             q.size.unwrap_or(20),
         )
         .await
-        .map_err(|e| AppError::internal(&format!("查询历史失败: {e}")))?;
+        .map_err(|e| {
+            // b339：`{e}` 是 anyhow 链，可能带 SQL/表列名；500 只回稳定文案，原文进日志
+            tracing::error!(error = %e, "查询 AI 历史失败");
+            AppError::internal(&crate::tr!("error.common.internal"))
+        })?;
     Ok(Json(
         json!({ "code": 200, "msg": "ok", "data": { "items": items, "total": total } }),
     ))
@@ -300,7 +308,11 @@ pub async fn export_admin_history(
     let items = service
         .export_admin_history(tid, tenant_filter, crate::common::page::EXPORT_MAX_ROWS)
         .await
-        .map_err(|e| AppError::internal(&format!("导出历史失败: {e}")))?;
+        .map_err(|e| {
+            // b339：`{e}` 是 anyhow 链，可能带 SQL/表列名；500 只回稳定文案，原文进日志
+            tracing::error!(error = %e, "导出 AI 历史失败");
+            AppError::internal(&crate::tr!("error.common.internal"))
+        })?;
 
     use crate::common::excel::{CellValue, ExcelColumn, export_to_excel_with_fields};
     let columns = [
@@ -424,10 +436,11 @@ pub async fn remove_my_history(
     let uid = operator.user_id_i64()?;
     let effective = state.ai_config_service.get_effective().await?;
     let service = AiService::new(state.db.clone(), effective);
-    let deleted = service
-        .delete_my_history(tid, uid, id)
-        .await
-        .map_err(|e| AppError::internal(&format!("删除历史失败: {e}")))?;
+    let deleted = service.delete_my_history(tid, uid, id).await.map_err(|e| {
+        // b339：`{e}` 是 anyhow 链，可能带 SQL/表列名；500 只回稳定文案，原文进日志
+        tracing::error!(error = %e, "删除 AI 历史失败");
+        AppError::internal(&crate::tr!("error.common.internal"))
+    })?;
     Ok(Json(
         json!({ "code": 200, "msg": "ok", "data": { "deleted": deleted } }),
     ))

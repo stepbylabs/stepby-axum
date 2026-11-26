@@ -91,45 +91,52 @@ pub struct DbTableQueryDto {
 }
 
 /// 修改代码生成业务表 DTO
+///
+/// b339：本 DTO 此前**全部字段 `garde(skip)`** 且 handler 用裸 `Json`，而 `update_table`
+/// 把这些值原样写进 `gen_table`。任一字段超列宽时，PG/MySQL 严格模式直接 22001/1406（500），
+/// SQLite 却静默落库——同一输入三种结局。长度上限逐字段对齐建表列宽
+/// （`m20250716_000001_gen_and_notice_read`）。
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct GenTableEditDto {
     #[garde(skip)]
     pub table_id: i64,
-    #[garde(skip)]
+    #[garde(length(chars, min = 1, max = 200))]
     pub table_name: String,
-    #[garde(skip)]
+    #[garde(length(chars, max = 500))]
     pub table_comment: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 100))]
     pub class_name: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 50))]
     pub function_name: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 50))]
     pub function_author: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 200))]
     pub tpl_category: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 30))]
     pub tpl_web_type: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 100))]
     pub package_name: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 30))]
     pub module_name: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 30))]
     pub business_name: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 1))]
     pub gen_type: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 200))]
     pub gen_path: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 1000))]
     pub options: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 64))]
     pub sub_table_name: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 64))]
     pub sub_table_fk_name: Option<String>,
     /// 列信息（修改时一起提交）
-    #[garde(skip)]
+    ///
+    /// b339：容器上限 + 逐列校验（`dive`）。此前 `garde(skip)` 让所有列的字段校验形同注释。
+    #[garde(dive, length(max = 500))]
     pub columns: Option<Vec<GenTableColumnEditDto>>,
 }
 
@@ -139,35 +146,35 @@ pub struct GenTableEditDto {
 pub struct GenTableColumnEditDto {
     #[garde(skip)]
     pub column_id: Option<i64>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 200))]
     pub column_name: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 500))]
     pub column_comment: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 100))]
     pub column_type: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 500))]
     pub rust_type: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 200))]
     pub rust_field: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 1))]
     pub is_pk: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 1))]
     pub is_increment: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 1))]
     pub is_required: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 1))]
     pub is_insert: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 1))]
     pub is_edit: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 1))]
     pub is_list: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 1))]
     pub is_query: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 200))]
     pub query_type: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 200))]
     pub html_type: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 200))]
     pub dict_type: Option<String>,
     #[garde(skip)]
     pub sort: Option<i32>,

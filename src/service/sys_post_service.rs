@@ -396,22 +396,31 @@ impl SysPostService {
                 let post_ids_inner = post_ids.clone();
                 let operator = operator_owned.clone();
                 async move {
+                    // b339：逐 id 的两次点查收敛成两条 `IN (...)`。原实现 100 个 id 在
+                    // 一个写事务内做 200 次读往返（+200 次写），事务持锁时间按 id 数线性
+                    // 放大，连接池被长事务占满时并发请求排队超时。批量结果按原 id 顺序
+                    // 逐个判定，报错仍点名第一个冲突/缺失的岗位，语义不变。
+                    let occupied = user_post_repo
+                        .find_occupied_post_ids_conn(txn, &post_ids_inner)
+                        .await?;
+                    let existing_by_id: std::collections::HashMap<i64, _> = post_repo
+                        .find_active_by_ids_conn(txn, &post_ids_inner)
+                        .await?
+                        .into_iter()
+                        .map(|m| (m.post_id, m))
+                        .collect();
                     for post_id in &post_ids_inner {
-                        // 预检：岗位是否已分配给用户（事务内查询，消除 TOCTOU 竞态）
-                        let relations = user_post_repo.find_by_post_id_conn(txn, *post_id).await?;
-                        if !relations.is_empty() {
+                        // 预检：岗位是否已分配给用户（事务内批量结果，消除 TOCTOU 竞态）
+                        if occupied.contains(post_id) {
                             return Err(ServiceError::bad_request(&crate::tr!(
                                 "error.post.assigned_to_user",
                                 id = post_id
                             )));
                         }
                         // 校验岗位存在且未删除，并记录 post_code 用于重命名（事务内预查询）
-                        let existing = post_repo
-                            .find_active_by_id_conn(txn, *post_id)
-                            .await?
-                            .ok_or_else(|| {
-                                ServiceError::not_found(&crate::tr!("error.post.not_found"))
-                            })?;
+                        let existing = existing_by_id.get(post_id).ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.post.not_found"))
+                        })?;
                         if existing.del_flag.as_deref() == Some("2") {
                             return Err(ServiceError::not_found(&crate::tr!(
                                 "error.post.not_found"
@@ -437,7 +446,7 @@ impl SysPostService {
                             txn,
                             "sys_post",
                             &post_id.to_string(),
-                            &existing,
+                            existing,
                             None, // delete_posts 签名仅携带操作人用户名，ID 由回查补齐
                             Some(operator.as_str()),
                         )

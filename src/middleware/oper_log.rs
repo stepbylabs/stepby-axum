@@ -172,8 +172,11 @@ pub async fn oper_log_middleware(
         .map(|p| crate::middleware::normalize_api_prefix(p.as_str()).to_string())
         .unwrap_or_default();
 
-    // 仅记录写操作
-    if !is_write_method(method.clone()) {
+    // 仅记录写操作；例外：**带 `delete=true` 的 GET** 是有副作用的下载后删除
+    // （`/common/download`）。method 判据看不见 query，旧实现让这条删除在审计面
+    // 零记录（b339）：内部人员逐个下载删除即可清掉证据文件而无任何 oper_log 行。
+    let destructive_get = is_destructive_get(&method, req.uri().query());
+    if !is_write_method(method.clone()) && !destructive_get {
         return next.run(req).await;
     }
 
@@ -223,7 +226,12 @@ pub async fn oper_log_middleware(
             .unwrap_or_else(|| req.uri().path().to_string()),
     );
     let title = infer_module_title(&matched_path);
-    let business_type = infer_business_type(method.clone(), &matched_path);
+    let business_type = if destructive_get {
+        // DELETE 语义：审计页按"删除"归类检索
+        3
+    } else {
+        infer_business_type(method.clone(), &matched_path)
+    };
     let start = Instant::now();
 
     // 查询 IP 归属地（mmdb 文件不存在或查询失败时返回空字符串）
@@ -500,6 +508,18 @@ pub async fn oper_log_middleware(
 /// 判断是否为写操作（需记录日志）
 fn is_write_method(method: Method) -> bool {
     matches!(method, Method::POST | Method::PUT | Method::DELETE)
+}
+
+/// 带 `delete=true` 的 GET 是否为破坏性操作（b339）。
+///
+/// 只认精确的 `delete=true` 键值对（大小写不敏感），不做子串匹配：
+/// `delete=false` / `nodelete=true` 不得被误判成删除审计。
+fn is_destructive_get(method: &Method, query: Option<&str>) -> bool {
+    *method == Method::GET
+        && query.is_some_and(|q| {
+            q.split('&')
+                .any(|kv| kv.eq_ignore_ascii_case("delete=true"))
+        })
 }
 
 /// 从 URL 路径或请求体 JSON 提取记录 ID
@@ -1785,6 +1805,23 @@ mod tests {
         assert!(!is_write_method(Method::GET));
         assert!(!is_write_method(Method::HEAD));
         assert!(!is_write_method(Method::OPTIONS));
+    }
+
+    /// b339：有副作用的 GET 必须进审计面，且只认精确的 `delete=true`。
+    #[test]
+    fn test_is_destructive_get() {
+        assert!(is_destructive_get(
+            &Method::GET,
+            Some("fileName=a.pdf&delete=true")
+        ));
+        assert!(is_destructive_get(&Method::GET, Some("DELETE=TRUE")));
+        // 非删除参数不得误判（子串匹配会在这里翻车）
+        assert!(!is_destructive_get(&Method::GET, Some("delete=false")));
+        assert!(!is_destructive_get(&Method::GET, Some("nodelete=true")));
+        assert!(!is_destructive_get(&Method::GET, Some("fileName=a.pdf")));
+        assert!(!is_destructive_get(&Method::GET, None));
+        // 方法不是 GET 时由 is_write_method 负责，不走本判据
+        assert!(!is_destructive_get(&Method::POST, Some("delete=true")));
     }
 
     /// 哨兵必须在值域**之外**：`0` 是平台租户号，拿它当"没记录"会把平台代管操作

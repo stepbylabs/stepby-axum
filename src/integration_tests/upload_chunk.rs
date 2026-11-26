@@ -493,7 +493,7 @@ async fn test_switch_backend_chain() {
         // 档位读的是 config 缓存 ⇒ 必须让缓存失效，否则测的是缓存而不是库
         ctx.state
             .config_service
-            .refresh_cache()
+            .refresh_cache(None)
             .await
             .expect("刷新配置缓存失败");
     }
@@ -521,7 +521,7 @@ async fn test_switch_backend_chain() {
                 .expect("清理测试写入失败");
             ctx.state
                 .config_service
-                .refresh_cache()
+                .refresh_cache(None)
                 .await
                 .expect("刷新缓存失败");
         }

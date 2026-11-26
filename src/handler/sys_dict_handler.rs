@@ -101,6 +101,7 @@ pub async fn dict_type_optionselect(
 )]
 pub async fn dict_type_refresh_cache(
     State(state): State<Arc<AppState>>,
+    operator: Operator,
 ) -> Result<AjaxResult<()>, AppError> {
     // b140：与参数侧 `refresh_cache` 同一条闸（`cache:maintenance`）。这条链同样是**无上限
     // SCAN**（`refresh_all_dict_cache` 扫 `dict:*` 后整批 DEL），此前只有参数侧接了闸——
@@ -109,7 +110,11 @@ pub async fn dict_type_refresh_cache(
     let _gate = crate::common::resource_gate::try_enter(
         crate::common::resource_gate::HeavyEntry::CacheMaintenance,
     )?;
-    state.dict_service.refresh_all_dict_cache().await?;
+    // b339：租户操作者只清本租户命名空间（`dict:{tid}:*`）；平台保留全量刷新。
+    state
+        .dict_service
+        .refresh_all_dict_cache(crate::common::tenant::tenant_scope(operator.tenant_id()))
+        .await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.refresh")))
 }
 

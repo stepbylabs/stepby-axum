@@ -1148,24 +1148,38 @@ impl ScimGroupService {
 
     /// 用户 deprovision / 删除联动：清该用户全部组成员记录 + 撤全部 scim 来源
     /// 授权与兼职记录（admin 手授保留）。
+    /// 用户删除/注销后的 SCIM 关联清理（单个）：委托批量实现，保持一条判据。
     pub async fn cleanup_user_membership(&self, user_id: i64) -> Result<(), ScimError> {
+        self.cleanup_users_membership(&[user_id]).await
+    }
+
+    /// 批量清理多个用户的 SCIM 关联（b339）。
+    ///
+    /// 旧实现由调用方逐 id 调单条版：100 个用户 ⇒ 100 个独立事务 + 100 次全量权限缓存
+    /// 失效，全部串行，且每个用户各抢一次 `lock:rbac:bind`。这里收敛成**一个事务**
+    /// 三条 `user_id IN (...)` DELETE + 一次 `invalidate_perms`。
+    pub async fn cleanup_users_membership(&self, user_ids: &[i64]) -> Result<(), ScimError> {
+        if user_ids.is_empty() {
+            return Ok(());
+        }
         let _rbac_guard = self.lock_rbac_bind().await?;
+        let ids: Vec<i64> = user_ids.to_vec();
         self.db()
             .transaction::<_, (), ScimError>(|txn| {
                 Box::pin(async move {
                     GroupMember::delete_many()
-                        .filter(MemberCol::UserId.eq(user_id))
+                        .filter(MemberCol::UserId.is_in(ids.clone()))
                         .exec(txn)
                         .await
                         .map_err(db_err_500)?;
                     SysUserRole::delete_many()
-                        .filter(UserRoleCol::UserId.eq(user_id))
+                        .filter(UserRoleCol::UserId.is_in(ids.clone()))
                         .filter(UserRoleCol::Source.starts_with("scim:"))
                         .exec(txn)
                         .await
                         .map_err(db_err_500)?;
                     SysUserDept::delete_many()
-                        .filter(UserDeptCol::UserId.eq(user_id))
+                        .filter(UserDeptCol::UserId.is_in(ids))
                         .filter(UserDeptCol::Source.starts_with("scim:"))
                         .exec(txn)
                         .await

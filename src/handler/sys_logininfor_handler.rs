@@ -91,6 +91,19 @@ pub async fn remove(
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.delete")))
 }
 
+/// 解锁目标是否在操作者可见范围内（b339）。
+///
+/// - 平台操作者（`tid = 0`）恒放行；
+/// - 租户操作者只能解锁**本租户**用户；
+/// - `None`（用户名不存在）保持既有幂等语义：放行（DB 删 0 行，store 清理一个不存在的
+///   用户名对应的计数不会影响任何真实用户）。
+///
+/// 入参取 `Option<tenant_id>` 而不是整行 Model：判定只依赖归属这一个事实，
+/// 单测也不需要构造完整用户行。判定本身复用 `common::tenant::tenant_allowed`。
+fn unlock_target_allowed(operator_tid: i64, target_tenant_id: Option<i64>) -> bool {
+    target_tenant_id.is_none_or(|tid| crate::common::tenant::tenant_allowed(operator_tid, tid))
+}
+
 /// POST /monitor/logininfor/unlock/{userName}
 /// 解锁用户（删除该用户的登录失败日志）
 #[utoipa::path(
@@ -123,6 +136,14 @@ pub async fn unlock(
             403,
             crate::tr!("error.login_log.admin_unlock_forbidden"),
         ));
+    }
+
+    // b339：跨租户清零修复。登录失败计数键是 `login_fail:{user_name}`，**没有租户维度**；
+    // 旧实现无条件 `del`：A 租管理员对 B 租用户调用时，DB 侧 `unlock_user` 按 tenant_scope
+    // 删 0 行仍返回 Ok，随后把 B 租的爆破锁定计数清掉 ⇒ 5 次/5 分钟锁定被静默重置。
+    // 归属判定必须先于 DB 删除与 store 清理（否则"删 0 行"看起来像成功）。
+    if !unlock_target_allowed(operator.tenant_id(), target.as_ref().map(|u| u.tenant_id)) {
+        return Err(AppError::new(403, crate::tr!("error.common.forbidden")));
     }
 
     // 多租户：租户操作者仅能解锁本租户用户（不跨租户清除登录失败日志）
@@ -352,4 +373,29 @@ pub async fn stats(
 #[derive(Debug, Clone, serde::Deserialize, utoipa::IntoParams)]
 pub struct StatsQuery {
     pub days: Option<i64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unlock_target_allowed;
+
+    /// b339：解锁的归属判定必须"平台放行、同租放行、异租拒绝、不存在放行"。
+    /// 第三档是本次修复的缺陷：旧实现直接清 `login_fail:{user_name}`，
+    /// 异租用户的爆破锁定会被一条 200 响应静默重置。
+    #[test]
+    fn unlock_target_scope_is_tenant_aware() {
+        assert!(
+            unlock_target_allowed(0, Some(7)),
+            "平台操作者（tid=0）必须能解锁任意租户用户"
+        );
+        assert!(unlock_target_allowed(7, Some(7)), "同租户必须放行");
+        assert!(
+            !unlock_target_allowed(7, Some(8)),
+            "跨租户必须拒绝（否则全局失败计数被清零）"
+        );
+        assert!(
+            unlock_target_allowed(7, None),
+            "用户名不存在时保持幂等语义（删 0 行，无真实计数可清）"
+        );
+    }
 }

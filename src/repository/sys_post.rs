@@ -113,16 +113,22 @@ impl SysPostRepository {
             .await
     }
 
-    /// 按 post_id 查询未删除岗位（使用指定连接，用于事务内调用）
-    pub async fn find_active_by_id_conn<C: ConnectionTrait>(
+    /// 按 post_id 批量查询未删除岗位（事务内调用）
+    ///
+    /// b339：过滤口径与批删前的单条点查逐字同源（`del_flag = '0'`），
+    /// 供批删把 N 次点查收敛成 1 次 `IN (...)`，保持"缺失即 404"的逐 id 判定顺序。
+    pub async fn find_active_by_ids_conn<C: ConnectionTrait>(
         &self,
         conn: &C,
-        post_id: i64,
-    ) -> Result<Option<Model>, DbErr> {
+        post_ids: &[i64],
+    ) -> Result<Vec<Model>, DbErr> {
+        if post_ids.is_empty() {
+            return Ok(Vec::new());
+        }
         SysPost::find()
-            .filter(Column::PostId.eq(post_id))
+            .filter(Column::PostId.is_in(post_ids.iter().copied()))
             .filter(Column::DelFlag.eq("0"))
-            .one(conn)
+            .all(conn)
             .await
     }
 

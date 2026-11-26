@@ -19,7 +19,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 
-use crate::common::{AjaxResult, AppError, TableDataInfo};
+use crate::common::{AjaxResult, AppError, TableDataInfo, ValidatedJson};
 use crate::middleware::Operator;
 use crate::repository::gen_table::DbTableInfo;
 use crate::service::gen_table_service::{
@@ -191,7 +191,7 @@ pub async fn create_table(
 pub async fn update_table(
     State(state): State<Arc<AppState>>,
     operator: Operator,
-    Json(dto): Json<GenTableEditDto>,
+    ValidatedJson(dto): ValidatedJson<GenTableEditDto>,
 ) -> Result<AjaxResult<()>, AppError> {
     state
         .gen_table_service

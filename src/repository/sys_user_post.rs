@@ -36,24 +36,27 @@ impl SysUserPostRepository {
             .await
     }
 
-    /// 按岗位 ID 查询所有用户关联
-    pub async fn find_by_post_id(&self, post_id: i64) -> Result<Vec<Model>, DbErr> {
-        SysUserPost::find()
-            .filter(Column::PostId.eq(post_id))
-            .all(self.base.db())
-            .await
-    }
-
-    /// 按岗位 ID 查询所有用户关联（使用指定连接，用于事务内调用）
-    pub async fn find_by_post_id_conn<C: ConnectionTrait>(
+    /// 批量查询「哪些岗位已有用户关联」（事务内调用）
+    ///
+    /// b339：批删预检原来是逐 id `find_by_post_id_conn`（100 个 id ⇒ 100 次往返，
+    /// 全程持有写事务）。这里一次 `IN (...)` 只投影 `post_id`；调用方按原 id 顺序
+    /// 逐个判定，报错语义（点名第一个被占用的岗位）不变。
+    pub async fn find_occupied_post_ids_conn<C: ConnectionTrait>(
         &self,
         conn: &C,
-        post_id: i64,
-    ) -> Result<Vec<Model>, DbErr> {
-        SysUserPost::find()
-            .filter(Column::PostId.eq(post_id))
+        post_ids: &[i64],
+    ) -> Result<std::collections::HashSet<i64>, DbErr> {
+        if post_ids.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let rows: Vec<i64> = SysUserPost::find()
+            .select_only()
+            .column(Column::PostId)
+            .filter(Column::PostId.is_in(post_ids.iter().copied()))
+            .into_tuple::<i64>()
             .all(conn)
-            .await
+            .await?;
+        Ok(rows.into_iter().collect())
     }
 
     /// 删除某用户的所有岗位关联

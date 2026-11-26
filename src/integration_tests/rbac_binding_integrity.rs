@@ -364,9 +364,11 @@ fn every_binding_writer_holds_the_gate_before_db_access() {
             "lock_rbac_bind",
             "transaction::<",
         ),
+        // b339：单用户清理改为委托批量实现，真正的写事务在批量入口；锁跟着写入口走。
+        // 单条版若去掉委托，jit 会因"没有 transaction"被上面的同名族判据抓到。
         (
             "src/service/scim_group_service.rs",
-            "pub async fn cleanup_user_membership(",
+            "pub async fn cleanup_users_membership(",
             "lock_rbac_bind",
             "transaction::<",
         ),

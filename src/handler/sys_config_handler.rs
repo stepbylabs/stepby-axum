@@ -245,11 +245,17 @@ pub async fn remove(
     ),
     tag = "system-config"
 )]
-pub async fn refresh_cache(State(state): State<Arc<AppState>>) -> Result<AjaxResult<()>, AppError> {
+pub async fn refresh_cache(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+) -> Result<AjaxResult<()>, AppError> {
     let _gate = crate::common::resource_gate::try_enter(
         crate::common::resource_gate::HeavyEntry::CacheMaintenance,
     )?;
-    let deleted = state.config_service.refresh_cache().await?;
+    // b339：租户操作者只清本租户命名空间；平台保留全量刷新。
+    // 调用保持单行：`resource_gate` 的接线形状锁按 `config_service.refresh_cache(` 采集。
+    let scope = crate::common::tenant::tenant_scope(operator.tenant_id());
+    let deleted = state.config_service.refresh_cache(scope).await?;
     tracing::debug!(deleted, "参数缓存已刷新（显式请求）");
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.refresh")))
 }

@@ -1257,11 +1257,22 @@ impl SysDictService {
     /// 刷新全部字典缓存（删除所有 dict:* 的键）
     ///
     /// 使用 SCAN 遍历所有 dict:* 键并批量删除，避免 KEYS 命令阻塞 Redis。
-    pub async fn refresh_all_dict_cache(&self) -> Result<(), ServiceError> {
-        // 全量扫描（原 cursor 循环至游标归零的语义 = scan_keys_all ⇒ scan(pattern, None)）
+    ///
+    /// b339：键空间是 `dict:{tid}:{type}`，但旧实现无条件删 `dict:*` ⇒ 任一租户管理员
+    /// （持 `system:dict:remove`）点一次「刷新缓存」就会清掉**所有租户**的字典缓存，
+    /// 全站回源。租户操作者只清自己的命名空间；平台（`None`）保留全量语义。
+    pub async fn refresh_all_dict_cache(
+        &self,
+        tenant_scope: Option<i64>,
+    ) -> Result<(), ServiceError> {
+        let pattern = match tenant_scope {
+            Some(tid) => format!("{DICT_CACHE_PREFIX}{tid}:*"),
+            None => format!("{DICT_CACHE_PREFIX}*"),
+        };
+        // 前缀扫描（原 cursor 循环至游标归零的语义 = scan_keys_all ⇒ scan(pattern, None)）
         let keys_to_delete = self
             .store
-            .scan(&format!("{}*", DICT_CACHE_PREFIX), None)
+            .scan(&pattern, None)
             .await
             .map_err(|e| ServiceError::internal(&format!("扫描字典缓存键失败: {}", e)))?;
 
@@ -1279,5 +1290,67 @@ impl SysDictService {
         // 原 info 级会在多实例/批量导入场景刷屏；降为 debug，保留排障能力而不淹没告警。
         tracing::debug!("刷新字典缓存：删除 {} 个键", count);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod b339_tests {
+    use super::*;
+    use crate::repository::test_support::migrated_db;
+    use crate::shared_store::{LocalStore, SharedStore};
+
+    /// b339：字典缓存刷新必须按租户命名空间收敛。
+    ///
+    /// 键空间是 `dict:{tid}:{type}`；旧实现无条件 `dict:*` ⇒ 任一持
+    /// `system:dict:remove` 的租户管理员点一次「刷新缓存」就会清掉**所有租户**的
+    /// 字典缓存（全站回源）。本用例同时钉住三档：本租户被删、平台层保留、
+    /// 其它租户保留；平台全量刷新仍删全部。
+    #[tokio::test]
+    async fn dict_cache_refresh_is_tenant_scoped() {
+        let db = migrated_db().await.expect("迁移后的临时库");
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let svc = SysDictService::new(db.clone(), store.clone());
+
+        for (k, v) in [
+            ("dict:0:sys_normal_disable", "platform"),
+            ("dict:7:sys_normal_disable", "tenant-7"),
+            ("dict:8:sys_normal_disable", "tenant-8"),
+            ("perm:user:1", "keep"),
+        ] {
+            store.set_ex(k, v, 300).await.expect("预置缓存键");
+        }
+
+        svc.refresh_all_dict_cache(Some(7))
+            .await
+            .expect("租户作用域刷新必须成功");
+        assert_eq!(
+            store.get("dict:7:sys_normal_disable").await.expect("读取"),
+            None,
+            "本租户键必须被删"
+        );
+        for (k, want) in [
+            ("dict:0:sys_normal_disable", "platform"),
+            ("dict:8:sys_normal_disable", "tenant-8"),
+            ("perm:user:1", "keep"),
+        ] {
+            assert_eq!(
+                store.get(k).await.expect("读取").as_deref(),
+                Some(want),
+                "{k} 不属于本租户字典命名空间，不得被波及"
+            );
+        }
+
+        // 平台（None）保留全量语义
+        svc.refresh_all_dict_cache(None)
+            .await
+            .expect("平台全量刷新必须成功");
+        for k in ["dict:0:sys_normal_disable", "dict:8:sys_normal_disable"] {
+            assert_eq!(store.get(k).await.expect("读取"), None, "{k} 必须被清");
+        }
+        assert_eq!(
+            store.get("perm:user:1").await.expect("读取").as_deref(),
+            Some("keep"),
+            "非 dict 前缀不得被波及"
+        );
     }
 }

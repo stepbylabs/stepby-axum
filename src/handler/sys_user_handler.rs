@@ -680,10 +680,17 @@ pub async fn remove(
     // v5-D12 Group：用户删除联动清理 SCIM 组成员记录与 scim 来源授权/兼职
     // （失败不阻断删除主流程——成员记录悬挂仅影响组详情展示，grant 引擎对
     // 软删用户天然拒绝）
-    for uid in &deleted_user_ids {
-        if let Err(e) = state.scim_group_service.cleanup_user_membership(*uid).await {
-            tracing::warn!("用户删除 SCIM 成员清理失败 user_id={uid}: {}", e.detail);
-        }
+    // b339：批删从逐 id 独立事务收敛成一次批量清理（一个事务 + 一次缓存失效）
+    if let Err(e) = state
+        .scim_group_service
+        .cleanup_users_membership(&deleted_user_ids)
+        .await
+    {
+        tracing::warn!(
+            count = deleted_user_ids.len(),
+            "用户删除 SCIM 成员批量清理失败: {}",
+            e.detail
+        );
     }
 
     // W-4：用户离岗（删除）→ 其 pending 审批待办自动转办（部门主管 → admin 回退）

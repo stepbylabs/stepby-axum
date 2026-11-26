@@ -134,9 +134,13 @@ impl SysConfigRepository {
         sort: Option<SortOrder<Column>>,
     ) -> Result<Vec<Model>, DbErr> {
         // 1. 本租户自己的行（全量可见，含 tenant_private）
+        // b339：显式 `ORDER BY config_id` —— 合并前的"输入序"必须是确定的，否则
+        // `sort_models_by` 的比较器在同值行上保留的是 DB 任意序（PG heap 重排即变），
+        // 翻页会出现同值行重复/漏显。
         let mut own =
             Self::build_filter_query(config_name, config_key, config_type, begin_time, end_time)
                 .filter(Column::TenantId.eq(tid))
+                .order_by_asc(Column::ConfigId)
                 .all(self.base.db())
                 .await?;
 
@@ -145,6 +149,7 @@ impl SysConfigRepository {
             Self::build_filter_query(config_name, config_key, config_type, begin_time, end_time)
                 .filter(Column::TenantId.eq(0))
                 .filter(Column::VisibleToTenant.eq("1"))
+                .order_by_asc(Column::ConfigId)
                 .all(self.base.db())
                 .await?;
 
@@ -167,17 +172,37 @@ impl SysConfigRepository {
     ///
     /// 列覆盖与 service 层 `SORTABLE_COLUMNS` 白名单一致（白名单外的列不会传进来，
     /// 通配分支仅防御性保持原序）；`Order::Desc` 时反转比较结果（`Equal` 反转仍为 `Equal`）。
+    ///
+    /// b339：**每个分支都必须以 `config_id` 作为第二排序键**。`config_type` /
+    /// `config_name` / `create_time` 都不是唯一列，单列比较在同值行上返回 `Equal`，
+    /// 内存排序保持原序 —— 原序来自 DB（合并前）且不保证跨请求稳定 ⇒ 同一租户在
+    /// 第 1 页与第 2 页之间会看到同一行两次、另一行缺失。主键兜底把比较器补成全序。
     fn sort_models_by(rows: &mut [Model], sort: SortOrder<Column>) {
         use std::cmp::Ordering;
         let asc = matches!(sort.dir, Order::Asc);
         rows.sort_by(|a, b| {
             let ord = match sort.column {
                 Column::ConfigId => a.config_id.cmp(&b.config_id),
-                Column::ConfigName => a.config_name.cmp(&b.config_name),
-                Column::ConfigKey => a.config_key.cmp(&b.config_key),
-                Column::ConfigType => a.config_type.cmp(&b.config_type),
-                Column::CreateTime => a.create_time.cmp(&b.create_time),
-                Column::UpdateTime => a.update_time.cmp(&b.update_time),
+                Column::ConfigName => a
+                    .config_name
+                    .cmp(&b.config_name)
+                    .then_with(|| a.config_id.cmp(&b.config_id)),
+                Column::ConfigKey => a
+                    .config_key
+                    .cmp(&b.config_key)
+                    .then_with(|| a.config_id.cmp(&b.config_id)),
+                Column::ConfigType => a
+                    .config_type
+                    .cmp(&b.config_type)
+                    .then_with(|| a.config_id.cmp(&b.config_id)),
+                Column::CreateTime => a
+                    .create_time
+                    .cmp(&b.create_time)
+                    .then_with(|| a.config_id.cmp(&b.config_id)),
+                Column::UpdateTime => a
+                    .update_time
+                    .cmp(&b.update_time)
+                    .then_with(|| a.config_id.cmp(&b.config_id)),
                 _ => Ordering::Equal,
             };
             if asc { ord } else { ord.reverse() }

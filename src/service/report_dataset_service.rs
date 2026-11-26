@@ -60,8 +60,9 @@ pub struct DatasetUpsertDto {
     pub dataset_code: String,
     #[garde(length(min = 1, max = 128))]
     pub dataset_name: String,
-    // SQL 白名单由 common/dataset_sql.rs 校验器 fail-closed 承担（结构化错误带原因）
-    #[garde(skip)]
+    // SQL 白名单由 common/dataset_sql.rs 校验器 fail-closed 承担（结构化错误带原因）；
+    // b339：长度上限在此补 —— `sql_template` 是 TEXT，无上限时 10MB body 可整段落库。
+    #[garde(length(chars, min = 1, max = 65536))]
     pub sql_template: String,
     #[serde(default)]
     #[garde(skip)]
@@ -69,8 +70,9 @@ pub struct DatasetUpsertDto {
     #[serde(default)]
     #[garde(skip)]
     pub status: Option<String>,
+    /// 备注（对齐列宽 VARCHAR(500)；原 `garde(skip)` ⇒ 501 字在 PG/MySQL 直接 500）
     #[serde(default)]
-    #[garde(skip)]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 

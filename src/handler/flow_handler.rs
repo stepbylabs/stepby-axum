@@ -579,7 +579,7 @@ pub async fn act(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(task_id): Path<i64>,
-    Json(dto): Json<FlowActionDto>,
+    ValidatedJson(dto): ValidatedJson<FlowActionDto>,
 ) -> Result<AjaxResult<SysFlowTaskModel>, AppError> {
     let user_id = operator.user_id_i64()?;
     let outcome = state

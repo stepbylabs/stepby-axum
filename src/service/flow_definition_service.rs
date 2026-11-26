@@ -75,10 +75,12 @@ pub struct FlowDefUpsertDto {
     pub flow_code: String,
     #[garde(length(min = 1, max = 128))]
     pub flow_name: String,
-    #[garde(skip)]
+    /// 流程图 JSON（白名单校验器另行 fail-closed；这里只拦"整段无上限"）
+    #[garde(length(chars, min = 1, max = 262144))]
     pub graph_json: String,
+    /// 备注（对齐列宽 VARCHAR(500)；原 `garde(skip)` ⇒ 超长在 PG/MySQL 直接 500）
     #[serde(default)]
-    #[garde(skip)]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 

@@ -429,6 +429,150 @@ mod tests {
         );
     }
 
+    /// b339：**静态排序 + OFFSET 分页**也必须带主键 tie-breaker。
+    ///
+    /// b286/b311/b312 三把锁只认"动态排序"（`Some(s) => .order_by(s.column, s.dir)`、
+    /// 裸 SQL `ORDER BY`、排序表达式变量），静态 `.order_by_desc(Column::CreateTime)`
+    /// 整类在采集面之外。实证：`sys_pat` 两处按 `create_time`（MySQL DATETIME 秒精度）
+    /// 单列排序 + OFFSET，同一秒创建的多枚令牌翻页会重复/漏显；另有三个未被调用的
+    /// 分页函数（sys_job / sys_job_log / sys_role）分别是"无排序键"与"按 role_sort
+    /// 单列排序"，一旦接线立刻变成真缺陷 —— 本轮删除死代码并补锁，防止下一份复制品出现。
+    ///
+    /// 判据：每个 `.offset(` 所在查询链上
+    /// - ≥2 个排序键 ⇒ 合规（有 tie-breaker）；
+    /// - 恰 1 个 ⇒ 该列必须是**某个实体的主键**（从 `src/entity/*.rs` 的
+    ///   `#[sea_orm(primary_key…)]` 字段推出，如 `pat_id` ⇒ `PatId`）；
+    /// - 0 个 ⇒ 不合规（DB 返回序不确定，翻页必然不稳定）。
+    #[test]
+    fn static_order_pages_always_have_primary_key_tiebreaker() {
+        use std::collections::HashSet;
+
+        /// `pat_id` → `PatId`（SeaORM `DeriveEntityModel` 的 Column 变体命名）。
+        fn pascal(snake: &str) -> String {
+            snake
+                .split('_')
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let mut c = s.chars();
+                    match c.next() {
+                        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                        None => String::new(),
+                    }
+                })
+                .collect()
+        }
+
+        /// 从 `order_by_asc(Column::X)` / `order_by_desc(GenTableColumn::X)` 取列变体名。
+        fn order_column(line: &str) -> Option<String> {
+            let p = line
+                .find("order_by_asc(")
+                .or_else(|| line.find("order_by_desc("))?;
+            let after = line.get(p..)?.split_once('(')?.1;
+            let inner = after.split_once(')')?.0;
+            let (_, col) = inner.rsplit_once("::")?;
+            Some(col.trim().to_string())
+        }
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+
+        // 1. 全实体主键变体集合（`#[sea_orm(primary_key…)]` 之后第一个 `pub <field>:`）
+        let entity_dir = root.join("src/entity");
+        let mut pk_variants: HashSet<String> = HashSet::new();
+        let entity_files = crate::common::prod_scan::walk_rs(&entity_dir);
+        assert!(
+            entity_files.len() >= 30,
+            "entity 采集面塌了（{} 个文件）",
+            entity_files.len()
+        );
+        for file in &entity_files {
+            let raw = std::fs::read_to_string(file)
+                .unwrap_or_else(|e| panic!("读取 {} 失败：{e}", file.display()));
+            let mut lines = raw.lines();
+            while let Some(line) = lines.next() {
+                if !line.contains("#[sea_orm(primary_key") {
+                    continue;
+                }
+                for next in lines.by_ref().take(5) {
+                    let t = next.trim();
+                    if let Some(rest) = t.strip_prefix("pub ") {
+                        if let Some((field, _)) = rest.split_once(':') {
+                            pk_variants.insert(pascal(field.trim()));
+                        }
+                        break;
+                    }
+                    if t.starts_with("#[") || t.is_empty() {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        assert!(
+            pk_variants.len() >= 20,
+            "主键集合只有 {} 个变体（应 ≥20），实体解析器坏了",
+            pk_variants.len()
+        );
+
+        // 2. 逐仓库文件检查每个 OFFSET 分页的排序链
+        let repo_dir = root.join("src/repository");
+        let files = crate::common::prod_scan::walk_rs(&repo_dir);
+        assert!(
+            files.len() >= 20,
+            "repository 采集面塌了（{}）",
+            files.len()
+        );
+        let mut checked = 0usize;
+        let mut missing = Vec::new();
+        for file in &files {
+            let raw = std::fs::read_to_string(file)
+                .unwrap_or_else(|e| panic!("读取 {} 失败：{e}", file.display()));
+            let lines = crate::common::prod_scan::normalize(
+                &raw,
+                &crate::common::prod_scan::Scan {
+                    comments: crate::common::prod_scan::Comments::DropBlocks,
+                    ..Default::default()
+                },
+            );
+            for (i, line) in lines.iter().enumerate() {
+                if !line.contains(".offset(") {
+                    continue;
+                }
+                checked += 1;
+                // 回看同一查询链：遇函数边界即停（避免把上一个函数的排序算进来）
+                let mut cols: Vec<String> = Vec::new();
+                let mut has_dynamic = false;
+                for prev in lines[i.saturating_sub(16)..i].iter().rev() {
+                    if prev.contains("pub async fn ")
+                        || prev.contains("pub fn ")
+                        || prev.contains(" async fn ")
+                    {
+                        break;
+                    }
+                    if prev.contains(".order_by(s.column") {
+                        has_dynamic = true;
+                    }
+                    if let Some(c) = order_column(prev) {
+                        cols.push(c);
+                    }
+                }
+                let ok = has_dynamic
+                    || cols.len() >= 2
+                    || (cols.len() == 1 && pk_variants.contains(&cols[0]));
+                if !ok {
+                    missing.push(format!("{}:{}（排序键={:?}）", file.display(), i + 1, cols));
+                }
+            }
+        }
+        assert!(
+            checked >= 20,
+            "OFFSET 分页采集面只有 {checked} 处（预期 ≥20），扫描器可能失效"
+        );
+        assert!(
+            missing.is_empty(),
+            "静态排序 + OFFSET 缺主键 tie-breaker（翻页会重复/漏行）：{missing:?}"
+        );
+    }
+
     #[test]
     fn page_cursor_defaults_are_sane() {
         let c = PageCursor::default();

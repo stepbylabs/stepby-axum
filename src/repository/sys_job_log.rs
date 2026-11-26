@@ -59,29 +59,6 @@ impl SysJobLogRepository {
         query.all(self.base.db()).await
     }
 
-    /// 分页查询任务日志（按创建时间倒序）
-    ///
-    /// 多租户 Phase 2：tenant_scope=Some(tid) 仅返回本租户日志；None（平台 0）不过滤。
-    pub async fn find_page_desc(
-        &self,
-        offset: u64,
-        limit: u64,
-        tenant_scope: Option<i64>,
-    ) -> Result<(Vec<Model>, u64), DbErr> {
-        let mut query = SysJobLog::find();
-        if let Some(t) = tenant_scope {
-            query = query.filter(Column::TenantId.eq(t));
-        }
-        let total = query.clone().count(self.base.db()).await?;
-        let rows = query
-            .order_by_desc(Column::CreateTime)
-            .offset(offset)
-            .limit(limit)
-            .all(self.base.db())
-            .await?;
-        Ok((rows, total))
-    }
-
     /// 多条件分页查询（job_name 模糊，job_group/status 精确，时间范围，按 create_time 倒序）
     ///
     /// 多租户 Phase 2：tenant_scope=Some(tid) 仅返回本租户日志；None（平台 0）不过滤。

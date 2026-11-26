@@ -1376,9 +1376,9 @@ impl OpRecordingService {
             )));
         }
         let now = crate::common::datetime::now_naive();
-        self.repo.compact_seq(recording_id, now).await?;
-        let count = self.repo.recount_steps(recording_id, now).await?;
-        Ok(count)
+        // compact_seq 在**同一事务内**完成 seq 前移 + 抬头 step_count 重算并返回真实步数，
+        // 不再 commit 后补一次 recount（那一步失败会留下步数与行数永久不一致）
+        Ok(self.repo.compact_seq(recording_id, now).await?)
     }
 
     pub async fn clear_steps(

@@ -62,8 +62,11 @@ impl SysPatRepository {
     ) -> Result<(Vec<Model>, u64), DbErr> {
         let query = SysPat::find().filter(Column::UserId.eq(user_id));
         let total = query.clone().count(self.base.db()).await?;
+        // b339：`create_time` 非唯一（MySQL DATETIME 秒精度，同一秒可建多枚令牌），
+        // 单列排序 + OFFSET 无法构成全序 ⇒ 同值行会在相邻页重复/漏显。主键兜底。
         let rows = query
             .order_by_desc(Column::CreateTime)
+            .order_by_desc(Column::PatId)
             .offset(offset)
             .limit(limit)
             .all(self.base.db())
@@ -89,8 +92,10 @@ impl SysPatRepository {
             query = query.filter(Column::UserId.eq(uid));
         }
         let total = query.clone().count(self.base.db()).await?;
+        // b339：同 `find_page_by_user`，非唯一列排序必须带主键 tie-breaker。
         let rows = query
             .order_by_desc(Column::CreateTime)
+            .order_by_desc(Column::PatId)
             .offset(offset)
             .limit(limit)
             .all(self.base.db())

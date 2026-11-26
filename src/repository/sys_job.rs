@@ -42,28 +42,6 @@ impl SysJobRepository {
         query.all(self.base.db()).await
     }
 
-    /// 分页查询未删除定时任务
-    ///
-    /// 多租户 Phase 2：tenant_scope=Some(tid) 仅返回本租户任务；None（平台 0）不过滤。
-    pub async fn find_active_page(
-        &self,
-        offset: u64,
-        limit: u64,
-        tenant_scope: Option<i64>,
-    ) -> Result<(Vec<Model>, u64), DbErr> {
-        let mut query = SysJob::find().filter(Column::DelFlag.eq("0"));
-        if let Some(t) = tenant_scope {
-            query = query.filter(Column::TenantId.eq(t));
-        }
-        let total = query.clone().count(self.base.db()).await?;
-        let rows = query
-            .offset(offset)
-            .limit(limit)
-            .all(self.base.db())
-            .await?;
-        Ok((rows, total))
-    }
-
     /// 按任务名称查询（任务名 + 任务组唯一）
     ///
     /// 注意：唯一索引 `uk_sys_job_name_group(job_name, job_group)` 当前为**全局**唯一
@@ -119,16 +97,22 @@ impl SysJobRepository {
         query.one(self.base.db()).await
     }
 
-    /// 按 ID 查询未删除任务（使用指定连接，用于事务内调用）
-    pub async fn find_active_by_id_conn<C: ConnectionTrait>(
+    /// 按 job_id 批量查询未删除任务（事务内调用）
+    ///
+    /// b339：过滤口径与批删前的单条点查同源（`del_flag = '0'`），
+    /// 供批删把 N 次点查收敛成 1 次 `IN (...)`；调用方按原 id 顺序判定，语义不变。
+    pub async fn find_active_by_ids_conn<C: ConnectionTrait>(
         &self,
         conn: &C,
-        job_id: i64,
-    ) -> Result<Option<Model>, DbErr> {
+        job_ids: &[i64],
+    ) -> Result<Vec<Model>, DbErr> {
+        if job_ids.is_empty() {
+            return Ok(Vec::new());
+        }
         SysJob::find()
-            .filter(Column::JobId.eq(job_id))
+            .filter(Column::JobId.is_in(job_ids.iter().copied()))
             .filter(Column::DelFlag.eq("0"))
-            .one(conn)
+            .all(conn)
             .await
     }
 

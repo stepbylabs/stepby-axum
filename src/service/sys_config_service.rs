@@ -1077,8 +1077,14 @@ impl SysConfigService {
     /// 由 `CONFIG_DEFAULT_CACHE_PREFIX` 构造），故一次 `config:*` 扫描即覆盖两层。
     ///
     /// 返回实际删除的键数（0 是正常结局：本来就没有缓存键）。
-    pub async fn refresh_cache(&self) -> Result<u64, ServiceError> {
-        let pattern = format!("{}*", CONFIG_CACHE_PREFIX);
+    pub async fn refresh_cache(&self, tenant_scope: Option<i64>) -> Result<u64, ServiceError> {
+        // b339：键空间是 `config:{tid}:{key}`（+ 平台默认层 `config:def:{key}`）。
+        // 租户操作者只清自己的命名空间（`config:{tid}:*`），不得把其它租户的缓存一起清掉；
+        // 平台（None）保留全量语义（含默认层）。写路径的旁路失效仍走全量（见 best_effort）。
+        let pattern = match tenant_scope {
+            Some(tid) => format!("{CONFIG_CACHE_PREFIX}{tid}:*"),
+            None => format!("{CONFIG_CACHE_PREFIX}*"),
+        };
         // 第九批：改用 **不截断** 扫描。本函数语义是"清除**所有** config 缓存键"，
         // 原 `scan_keys(.., 5000)` 超限即静默截断 ⇒ 超 5000 键时残留陈旧缓存，
         // 配置更新后部分键仍返回旧值（与"刷新缓存"的意图直接冲突）。
@@ -1105,7 +1111,7 @@ impl SysConfigService {
     ///
     /// `who` 只做日志归因，不分叉行为——两条调用路径的失效面必须同源（`config:*` 全量）。
     pub async fn refresh_cache_best_effort(&self, who: &str) {
-        if let Err(e) = self.refresh_cache().await {
+        if let Err(e) = self.refresh_cache(None).await {
             tracing::warn!(
                 who,
                 error = %e,
@@ -1300,7 +1306,7 @@ mod tests {
         ] {
             store.set_ex(k, v, 300).await.expect("预置缓存键");
         }
-        let deleted = svc.refresh_cache().await.expect("正常路径必须成功");
+        let deleted = svc.refresh_cache(None).await.expect("正常路径必须成功");
         assert_eq!(deleted, 2, "只应删除两层 config 前缀键");
         for k in [
             "config:def:sys.index.sideTheme",
@@ -1317,10 +1323,47 @@ mod tests {
             );
         }
 
+        // b339：租户作用域刷新只清 `config:{tid}:*`，不得波及平台默认层与其它租户。
+        // 旧实现只有全量一条路径 ⇒ 任一租户管理员点「刷新缓存」就是全站回源。
+        for (k, v) in [
+            ("config:def:sys.index.sideTheme", "theme-dark"),
+            ("config:7:sys.index.sideTheme", "theme-light"),
+            ("config:8:sys.index.sideTheme", "other-tenant"),
+        ] {
+            store.set_ex(k, v, 300).await.expect("预置租户作用域键");
+        }
+        let scoped = svc
+            .refresh_cache(Some(7))
+            .await
+            .expect("租户作用域刷新必须成功");
+        assert_eq!(scoped, 1, "只应删除 config:7:* 一个键");
+        assert_eq!(
+            store
+                .get("config:7:sys.index.sideTheme")
+                .await
+                .expect("读取"),
+            None,
+            "本租户键必须被删"
+        );
+        for k in [
+            "config:def:sys.index.sideTheme",
+            "config:8:sys.index.sideTheme",
+        ] {
+            assert_eq!(
+                store.get(k).await.expect("读取").as_deref(),
+                Some(if k.starts_with("config:def") {
+                    "theme-dark"
+                } else {
+                    "other-tenant"
+                }),
+                "{k} 不属于本租户命名空间，不得被波及"
+            );
+        }
+
         // 故障注入：连接池关闭后 scan 必然报错
         db.close().await.expect("关闭连接池");
         let err = svc
-            .refresh_cache()
+            .refresh_cache(None)
             .await
             .expect_err("存储不可用时严格入口必须如实报错，不得回复'刷新成功'");
         assert_eq!(err.code, 500, "应映射为 5xx: {}", err.message);
