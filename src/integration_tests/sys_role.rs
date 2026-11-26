@@ -271,7 +271,7 @@ async fn test_role_auth_user_chain() {
                 "deptId": 103,
                 "userName": "it_auth_user",
                 "nickName": "授权测试用户",
-                "email": "stepby@tzkj.net",
+                "email": "it_auth_user@stepby.test",
                 "phonenumber": "13800003333",
                 "password": "Stepby@12345",
                 "status": "0"
@@ -633,7 +633,7 @@ async fn test_role_batch_and_auth_user_dedupe_repeated_ids() {
                 "deptId": 103,
                 "userName": "it_selall_user",
                 "nickName": "批量授权去重用户",
-                "email": "stepby@tzkj.net",
+                "email": "it_selall_user@stepby.test",
                 "phonenumber": "13800004444",
                 "password": "Stepby@12345",
                 "status": "0"

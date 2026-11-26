@@ -114,6 +114,7 @@ error:
     no_binding: This third-party account is not bound to any local account
     auto_create_disabled: Local account auto-creation is not enabled, please log in and bind
     auto_create_failed: Failed to auto-create local account, contact administrator
+    auto_create_conflict: This third-party identity was just bound, please restart the login flow
     bind_taken: This third-party account is already bound to another local account
     email_conflict: Third-party email already exists as local account, please log in with local account to bind
     username_occupied: "Generated local username %{name} is taken, cannot auto-create"
@@ -248,6 +249,7 @@ error:
     operator_id_parse_failed: Operator user ID parse failed
     id_empty: User ID cannot be empty
     email_invalid: Invalid email format
+    email_occupied: Email is already taken by another account
     sex_invalid: Invalid sex value (only 0=male / 1=female / 2=unknown are allowed)
     status_invalid: Invalid user status (only 0=normal / 1=disabled are allowed)
     import_init_password_unavailable: Failed to read the initial-password setting; the import was not executed, please retry later

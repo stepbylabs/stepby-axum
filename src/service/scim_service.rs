@@ -469,6 +469,9 @@ impl ScimService {
         {
             return Err(ScimError::new(409, "userName 已存在"));
         }
+        // b347：email 占用校验（create 无自身 id，除名侧传 0——无 user_id=0 的行）
+        self.ensure_email_available(body.pointer("/emails/0/value").and_then(|v| v.as_str()), 0)
+            .await?;
         let display = body
             .pointer("/name/displayName")
             .and_then(|v| v.as_str())
@@ -596,6 +599,30 @@ impl ScimService {
         Ok(())
     }
 
+    /// b347：邮箱占用统一校验——与 `sys_user_service::ensure_email_available` 共用同一
+    /// 谓词（`sys_user::email` 全局、含软删行，即 OAuth 自动建号判 `email_conflict` 的
+    /// 受害读侧谓词）。SCIM 侧绕过它写 email，会制造"该邮箱从此无法 OAuth 自动建号"
+    /// 且 IdP 同步不可自修复的状态；create/PUT/PATCH 三处写口同查。
+    async fn ensure_email_available(
+        &self,
+        email: Option<&str>,
+        self_id: i64,
+    ) -> Result<(), ScimError> {
+        let Some(email) = email.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        if sys_user::Entity::find()
+            .filter(sys_user::Column::Email.eq(email))
+            .one(self.db())
+            .await
+            .map_err(scim_db_error)?
+            .is_some_and(|u| u.user_id != self_id)
+        {
+            return Err(ScimError::new(409, "email 已存在"));
+        }
+        Ok(())
+    }
+
     /// externalId 占用查询的**唯一事实源**：读侧必须与写侧共用同一租户谓词。
     ///
     /// b202 根因：create_user（原 :443）与 ensure_external_id_available（原 :535）的
@@ -648,6 +675,8 @@ impl ScimService {
             .unwrap_or_default()
             .to_string());
         let email = body.pointer("/emails/0/value").and_then(|v| v.as_str());
+        // b347：PUT 全量语义写 email 前同样校验占用（与 PATCH / create 同口径）
+        self.ensure_email_available(email, id).await?;
         am.email = Set(email.map(str::to_string).filter(|s| !s.is_empty()));
         am.status = Set(Some(
             if body.get("active").and_then(|v| v.as_bool()).unwrap_or(true) {
@@ -716,6 +745,8 @@ impl ScimService {
                         .and_then(|v| v.as_str())
                         .unwrap_or_default()
                         .to_string();
+                    // b347：email 占用校验（空串=清除，helper 内放行）
+                    self.ensure_email_available(Some(ev.as_str()), id).await?;
                     am.email = Set(if ev.is_empty() { None } else { Some(ev) });
                 }
                 "externalId" => {
@@ -733,6 +764,8 @@ impl ScimService {
                         am.nick_name = Set(dn.to_string());
                     }
                     if let Some(ev) = value.pointer("/emails/0/value").and_then(|v| v.as_str()) {
+                        // b347：email 占用校验（空串=清除，helper 内放行）
+                        self.ensure_email_available(Some(ev), id).await?;
                         am.email = Set(if ev.is_empty() {
                             None
                         } else {

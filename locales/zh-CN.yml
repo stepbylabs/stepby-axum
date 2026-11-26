@@ -114,6 +114,7 @@ error:
     no_binding: 该第三方账号尚未绑定本地账号
     auto_create_disabled: 未配置自动创建账号，请先用本地账号登录后绑定
     auto_create_failed: 自动创建本地账号失败，请联系管理员
+    auto_create_conflict: 该第三方账号刚完成绑定，请重新发起登录
     bind_taken: 该第三方账号已绑定其他本地账号
     email_conflict: 第三方邮箱已存在本地账号，请改用本地账号登录后绑定
     username_occupied: "生成本地用户名 %{name} 已被占用，无法自动创建"
@@ -248,6 +249,7 @@ error:
     operator_id_parse_failed: 操作人用户 ID 解析失败
     id_empty: 用户 ID 不能为空
     email_invalid: 邮箱格式不正确
+    email_occupied: 邮箱已被其他账号占用
     sex_invalid: 性别取值非法（仅允许 0=男 / 1=女 / 2=未知）
     status_invalid: 用户状态取值非法（仅允许 0=正常 / 1=停用）
     import_init_password_unavailable: 初始密码配置读取失败，导入未执行，请稍后重试

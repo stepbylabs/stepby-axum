@@ -85,7 +85,7 @@ fn build_valid_import_xlsx() -> Vec<u8> {
         },
         ImportColumn {
             header: ("邮箱", "Email"),
-            sample: "stepby@tzkj.net",
+            sample: "it_user_xlsx@stepby.test",
             width: 26.0,
         },
         ImportColumn {

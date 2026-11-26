@@ -247,7 +247,7 @@ async fn test_report_board_owner_isolation() {
                 "deptId": 103,
                 "userName": uname,
                 "nickName": "看板他人",
-                "email": "stepby@tzkj.net",
+                "email": format!("{uname}@stepby.test"),
                 "phonenumber": "13800008888",
                 "sex": "0",
                 "password": "Stepby@12345",

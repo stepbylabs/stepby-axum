@@ -504,7 +504,7 @@ async fn test_scim_deprovision_revokes_existing_sessions() {
                 "deptId": 103,
                 "userName": "it_scim_revoke_user",
                 "nickName": "SCIM 撤权目标",
-                "email": "stepby@tzkj.net",
+                "email": "it_scim_revoke_user@stepby.test",
                 "phonenumber": "13800006666",
                 "password": "Stepby@12345",
                 "status": "0",
@@ -677,4 +677,85 @@ async fn test_b128_user_can_be_recreated_with_same_name_and_external_id() {
         .parse()
         .expect("用户 id 应为数字");
     assert_ne!(uid, new_uid, "重建必须是一行新记录");
+}
+
+/// b347：SCIM create / PUT 写 email 前占用校验——与
+/// `sys_user_service::ensure_email_available` 共用同一全局谓词（`sys_user::email`
+/// 含软删行，即 OAuth 自动建号判 email_conflict 的受害读侧谓词）。
+/// SCIM 侧绕过会制造"该邮箱从此无法 OAuth 自动建号"且 IdP 同步不可自修复的状态。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_scim_email_occupancy_rejected() {
+    let ctx = scim_ctx().await;
+
+    // ① create：带种子 admin（user_id=1）的邮箱 → 409（与 userName 已存在同族语义）
+    let create_body = serde_json::json!({
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+        "userName": "scim.email.occ01",
+        "emails": [{"value": "stepby@tzkj.net", "primary": true}],
+        "active": true
+    });
+    let (status, _, body) = raw_post(
+        &ctx.app,
+        ctx.peer_ip,
+        "/scim/v2/Users",
+        "application/json",
+        &create_body.to_string(),
+        &scim_headers(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "占用他人邮箱的 SCIM create 应 409: {}",
+        String::from_utf8_lossy(&body)
+    );
+
+    // ② 独立夹具建号（唯一邮箱）→ 201，随后 PUT 改成他人邮箱 → 409
+    let create_body2 = serde_json::json!({
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+        "userName": "scim.email.occ02",
+        "emails": [{"value": "scim.email.occ02@example.com", "primary": true}],
+        "active": true
+    });
+    let (status, _, body) = raw_post(
+        &ctx.app,
+        ctx.peer_ip,
+        "/scim/v2/Users",
+        "application/json",
+        &create_body2.to_string(),
+        &scim_headers(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "独立夹具建号应 201: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let uid: String = {
+        let v: serde_json::Value =
+            serde_json::from_slice(&body).expect("SCIM create 响应应为 JSON");
+        v["id"].as_str().expect("应回 SCIM id").to_string()
+    };
+
+    let put_other = serde_json::json!({
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+        "userName": "scim.email.occ02",
+        "emails": [{"value": "stepby@tzkj.net", "primary": true}],
+        "active": true
+    });
+    let (status, _, body) = raw_put(
+        &ctx.app,
+        ctx.peer_ip,
+        &format!("/scim/v2/Users/{uid}"),
+        &put_other.to_string(),
+        &scim_headers(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "PUT 改成他人邮箱应 409: {}",
+        String::from_utf8_lossy(&body)
+    );
 }

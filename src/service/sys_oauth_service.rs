@@ -1241,7 +1241,8 @@ impl SysOauthService {
             )));
         }
 
-        // 邮箱冲突检查：若第三方邮箱已存在于本地账号，则不应自动创建，引导人工绑定
+        // 邮箱冲突检查（闸外预检，提前失败）：若第三方邮箱已存在于本地账号，则不应自动创建，
+        // 引导人工绑定。b347：**权威判定移入下方闸内**（并发回调可双双通过此预检）。
         if let Some(email) = identity.email.as_deref()
             && !email.is_empty()
             && self.user_repo.find_by_email(email).await?.is_some()
@@ -1250,12 +1251,6 @@ impl SysOauthService {
                 "error.oauth.email_conflict"
             )));
         }
-
-        // 生成可用用户名
-        let base = sanitize_username_fragment(provider_user_id);
-        let username = self
-            .find_available_username(&provider.provider_code, &base)
-            .await?;
 
         // 生成随机初始密码（满足复杂度校验）+ Argon2 加密
         let raw_pwd = random_password(AUTH_PWD_LEN);
@@ -1280,7 +1275,41 @@ impl SysOauthService {
         // 绝不用平台角色兜底）。口径与租户初始化的角色菜单计算同源（`sys_tenant_service`）。
         // b338：自动建号会绑默认角色（且可能幂等创建该角色），与 `delete_role` 共用 RBAC 闸。
         // 抢闸必须早于 `resolve_default_role_for_tenant`——它读/建的正是父行。
+        //
+        // b347：闸覆盖范围扩为「绑定重查 → 邮箱占用 → 用户名生成 → 解析默认角色 →
+        // 插入用户 → 写绑定 → 提交」。此前 `find_available_username` 在闸外跑，两个并发回调
+        // 各自拿到同一候选用户名，后到者在事务里撞 `uk_sys_user_name` 折成 500；且
+        // `sys_oauth_user (provider, provider_user_id)` 无唯一索引，闸外"绑定不存在"检查
+        // （caller :918）对并发同样放行——两路都会建号，**重复账号**比 500 更糟。
+        // Argon2 留在闸外（同 add_user b346 取舍：不让全局闸串行化 CPU 密集活）。
         let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+        // b347 权威判定①：绑定重查。并发对手刚建完号时，本回调不再重复建号（重试即走
+        // 正常登录路径，与 caller 的闸外预检构成 b346 同款"提前失败 + 闸内权威"双检）。
+        if self
+            .oauth_user_repo
+            .find_by_provider_identity(&provider.provider_code, provider_user_id)
+            .await?
+            .is_some()
+        {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.oauth.auto_create_conflict"
+            )));
+        }
+        // b347 权威判定②：邮箱占用重查（谓词与预检同源：find_by_email 全局含软删行）。
+        if let Some(email) = identity.email.as_deref()
+            && !email.is_empty()
+            && self.user_repo.find_by_email(email).await?.is_some()
+        {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.oauth.email_conflict"
+            )));
+        }
+        // b347 权威判定③：用户名生成进闸（此前在闸外：并发双回调拿到同一候选，
+        // 后者撞唯一索引 500；现在闸内重查会自动挑新后缀）。
+        let base = sanitize_username_fragment(provider_user_id);
+        let username = self
+            .find_available_username(&provider.provider_code, &base)
+            .await?;
         let default_role_id: Option<i64> =
             crate::service::sys_tenant_service::resolve_default_role_for_tenant(
                 self.user_repo.base().db(),

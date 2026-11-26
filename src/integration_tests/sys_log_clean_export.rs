@@ -29,7 +29,7 @@ async fn create_noperm_user_and_token(ctx: &TestContext) -> String {
                 "deptId": 103,
                 "userName": uname,
                 "nickName": "无权限测试",
-                "email": "stepby@tzkj.net",
+                "email": format!("{uname}@stepby.test"),
                 "phonenumber": "13800009999",
                 "sex": "0",
                 "password": "Stepby@12345",

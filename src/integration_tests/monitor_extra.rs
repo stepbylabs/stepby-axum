@@ -248,7 +248,7 @@ async fn it_mon_observability_clear_requires_write_perm() {
                 "deptId": 103,
                 "userName": uname,
                 "nickName": "可观测只读用户",
-                "email": "stepby@tzkj.net",
+                "email": format!("{uname}@stepby.test"),
                 "phonenumber": "13800009997",
                 "sex": "0",
                 "password": "Stepby@12345",

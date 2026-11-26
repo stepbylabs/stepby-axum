@@ -264,7 +264,7 @@ async fn test_my_session_list_is_owner_exact() {
                     "deptId": 103,
                     "userName": uname,
                     "nickName": format!("属主隔离夹具{}", idx),
-                    "email": "stepby@tzkj.net",
+                    "email": format!("{uname}@stepby.test"),
                     "phonenumber": format!("1380000611{}", idx),
                     "sex": "0",
                     "password": "Stepby@12345",

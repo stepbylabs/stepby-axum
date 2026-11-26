@@ -2,12 +2,13 @@
 """后端 detached 启动器（脱离 PowerShell 后台任务的 10 分钟 timeout 生命周期）。
 
 用法:
-  python _start_server.py [log文件名]        # 默认 server.log
-  python _start_server.py server8.log
+  python scripts/start_server.py [log文件名]        # 默认 server.log
+  python scripts/start_server.py server8.log
 
-路径全部按脚本所在目录（仓库根）推导，可用环境变量覆盖:
-  STEPBY_BACKEND_EXE  可执行文件路径（默认 <仓库根>/target/debug/stepby-axum.exe）
-  STEPBY_BACKEND_CWD  工作目录（默认 <仓库根>，config 相对路径依赖此目录）
+路径按脚本位置推导（在 scripts/ 内则取其父目录 = 后端仓根；兼容放回仓根的旧用法），
+可用环境变量覆盖:
+  STEPBY_BACKEND_EXE  可执行文件路径（默认 <仓根>/target/debug/stepby-axum.exe）
+  STEPBY_BACKEND_CWD  工作目录（默认 <仓根>，config 相对路径依赖此目录）
 
 前置: cargo build 已产出 debug exe；redis 等依赖已就绪。
 完成后用 netstat -ano | findstr :8080 核对 PID 与日志确认就绪。
@@ -22,7 +23,9 @@ if hasattr(sys.stdout, "reconfigure"):
 
 DETACHED = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.abspath(__file__))
+# b347：正名移入 scripts/ 后根目录取父级；保留"放回仓根也能跑"的兼容（按目录名判断）。
+ROOT = os.path.dirname(HERE) if os.path.basename(HERE).lower() == "scripts" else HERE
 EXE = os.environ.get('STEPBY_BACKEND_EXE', os.path.join(ROOT, 'target', 'debug', 'stepby-axum.exe'))
 CWD = os.environ.get('STEPBY_BACKEND_CWD', ROOT)
 LOG = os.path.join(ROOT, sys.argv[1] if len(sys.argv) > 1 else 'server.log')

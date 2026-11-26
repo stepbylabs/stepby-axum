@@ -119,3 +119,69 @@ async fn test_http_debug_external_transport_failure_returns_200_with_error() {
         "传输层失败应携带 error 字符串字段，实际: {data}"
     );
 }
+
+/// b347：入参硬上限——headers 条数 / 单头长度 / 请求体大小。该 DTO 不落库不走 garde，
+/// 校验单点在 [`precheck`]（b145 抽取的初衷就是"校验只有一份实现"），且全部在占闸
+/// 与出网之前跑（超大输入根本不该消耗 permits=2 的调试并发）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_http_debug_rejects_oversized_input() {
+    let ctx = TestContext::new().await;
+
+    // ① 33 条 header（上限 32）→ 400
+    let headers: Vec<serde_json::Value> = (0..33)
+        .map(|i| serde_json::json!({"name": format!("x-h{i}"), "value": "v"}))
+        .collect();
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            "/tool/http-debug/execute",
+            Some(serde_json::json!({
+                "method": "GET",
+                "url": "https://example.com/",
+                "headers": headers
+            })),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "33 条 header 应 400，实际: HTTP {status} {v}"
+    );
+
+    // ② 单个 header value 超长（4097 字节 > 上限 4096）→ 400
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            "/tool/http-debug/execute",
+            Some(serde_json::json!({
+                "method": "GET",
+                "url": "https://example.com/",
+                "headers": [{"name": "x-big", "value": "v".repeat(4097)}]
+            })),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "4097 字节 header value 应 400，实际: HTTP {status} {v}"
+    );
+
+    // ③ 请求体 > 1 MiB → 400（与出站响应 MAX_BODY_BYTES 同源）
+    let big_body = "x".repeat(1024 * 1024 + 1);
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            "/tool/http-debug/execute",
+            Some(serde_json::json!({
+                "method": "POST",
+                "url": "https://example.com/",
+                "body": big_body
+            })),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "1MiB+1 请求体应 400，实际: HTTP {status} {v}"
+    );
+}

@@ -1212,6 +1212,12 @@ async fn set_auto_increment(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
 
 /// 插入 sys_user 初始数据（admin + stepby）
 /// 密码均为 admin123，盐值 stepby_admin，MD5(明文+盐值)
+///
+/// b347：两账号 email 必须互异（stepby2@tzkj.net）。email 无唯一索引、占用判定走
+/// `find_by_email`（OAuth 自动建号判冲突 / 写侧 ensure_email_available 同谓词）——
+/// 种子里同邮箱会让 admin 的自助资料页改邮箱撞"被其他账号占用"（.one() 命中谁不确定），
+/// 且该邮箱从此对 OAuth 自动建号是双重占用。 Fresh 库（测试/演示）即生效；
+/// 既有库不回改（一次性迁移不可重放，存量重复属数据治理问题不属本迁移）。
 async fn insert_sys_user(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
     let now = now_expr(manager);
     let sqls = [
@@ -1219,7 +1225,7 @@ async fn insert_sys_user(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
             "sys_user (user_id, dept_id, user_name, nick_name, user_type, email, phonenumber, sex, avatar, password, status, del_flag, login_ip, login_date, create_by, create_time, remark) VALUES (1, 103, 'admin', 'Stepby管理员', '00', 'stepby@tzkj.net', '15888888888', '0', '', 'ba976d23f6d1012cfe81ceb960a1058c', '0', '0', '127.0.0.1', {now}, 'admin', {now}, '管理员')"
         ),
         format!(
-            "sys_user (user_id, dept_id, user_name, nick_name, user_type, email, phonenumber, sex, avatar, password, status, del_flag, login_ip, login_date, create_by, create_time, remark) VALUES (2, 105, 'stepby', 'Stepby', '00', 'stepby@tzkj.net', '15666666666', '1', '', 'ba976d23f6d1012cfe81ceb960a1058c', '0', '0', '127.0.0.1', {now}, 'admin', {now}, '测试员')"
+            "sys_user (user_id, dept_id, user_name, nick_name, user_type, email, phonenumber, sex, avatar, password, status, del_flag, login_ip, login_date, create_by, create_time, remark) VALUES (2, 105, 'stepby', 'Stepby', '00', 'stepby2@tzkj.net', '15666666666', '1', '', 'ba976d23f6d1012cfe81ceb960a1058c', '0', '0', '127.0.0.1', {now}, 'admin', {now}, '测试员')"
         ),
     ];
     for sql in sqls {

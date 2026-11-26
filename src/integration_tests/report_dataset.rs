@@ -533,7 +533,7 @@ async fn test_report_dashboard_write_perm_and_strict_id_list() {
                 "deptId": 103,
                 "userName": uname,
                 "nickName": "大屏只读用户",
-                "email": "stepby@tzkj.net",
+                "email": format!("{uname}@stepby.test"),
                 "phonenumber": "13800009996",
                 "sex": "0",
                 "password": "Stepby@12345",

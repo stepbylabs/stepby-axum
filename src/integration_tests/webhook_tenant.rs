@@ -101,7 +101,7 @@ async fn test_webhook_emit_is_tenant_isolated() {
                 "deptId": 103,
                 "userName": "it_tenant_user",
                 "nickName": "租户隔离测试用户",
-                "email": "stepby@tzkj.net",
+                "email": "it_tenant_user@stepby.test",
                 "phonenumber": "13800009999",
                 "sex": "0",
                 "password": "Stepby@12345",

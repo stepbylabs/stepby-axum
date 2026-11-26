@@ -32,6 +32,21 @@ const MAX_TIMEOUT_SECS: u64 = 30;
 /// 默认出站请求时长（秒）
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
 
+// b347：入参硬上限。该 DTO 不落库（transient 调试请求），不走 garde/ValidatedJson；
+// 校验单点在 [`precheck`]（b145 抽取的初衷就是"校验只有一份实现"），处理器与 service
+// 的所有调用方自动继承。与全局 body 10MB / 出站响应 `MAX_BODY_BYTES`（1 MiB）对齐，
+// 收敛"反序列化 10MB body + 数万条 header 再整段转发"的请求面放大（闸 permits=2 挡不住单请求自重）。
+/// 目标 URL 长度上限（字节；对齐常见网关/浏览器上限）
+const MAX_URL_LEN: usize = 2048;
+/// 出站请求体上限（字节；与响应体上限同源）
+const MAX_REQUEST_BODY_BYTES: usize = MAX_BODY_BYTES;
+/// 请求头条数上限
+const MAX_HEADERS: usize = 32;
+/// 单个请求头 name 上限（字节）
+const MAX_HEADER_NAME_BYTES: usize = 256;
+/// 单个请求头 value 上限（字节）
+const MAX_HEADER_VALUE_BYTES: usize = 4096;
+
 /// 允许的 HTTP method
 const ALLOWED_METHODS: [&str; 7] = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"];
 
@@ -104,6 +119,39 @@ pub fn precheck(dto: &HttpDebugDto) -> Result<Prepared, ServiceError> {
         return Err(ServiceError::bad_request(pick(
             "不支持的 HTTP 方法",
             "Unsupported HTTP method",
+        )));
+    }
+    // b347：入参硬上限（长度按字节计——出站转发按字节走，与请求体上限口径一致）
+    if dto.url.trim().len() > MAX_URL_LEN {
+        return Err(ServiceError::bad_request(pick(
+            "目标 URL 长度超过上限（2048 字节）",
+            "Target URL exceeds the maximum length of 2048 bytes",
+        )));
+    }
+    if dto.headers.len() > MAX_HEADERS {
+        return Err(ServiceError::bad_request(pick(
+            "请求头条数超过上限（32 条）",
+            "Header count exceeds the maximum of 32",
+        )));
+    }
+    if dto
+        .headers
+        .iter()
+        .any(|h| h.name.len() > MAX_HEADER_NAME_BYTES || h.value.len() > MAX_HEADER_VALUE_BYTES)
+    {
+        return Err(ServiceError::bad_request(pick(
+            "请求头 name/value 长度超过上限（256 / 4096 字节）",
+            "Header name/value exceeds the maximum length of 256 / 4096 bytes",
+        )));
+    }
+    if dto
+        .body
+        .as_deref()
+        .is_some_and(|b| b.len() > MAX_REQUEST_BODY_BYTES)
+    {
+        return Err(ServiceError::bad_request(pick(
+            "请求体超过上限（1 MiB）",
+            "Request body exceeds the maximum of 1 MiB",
         )));
     }
     let timeout = Duration::from_secs(

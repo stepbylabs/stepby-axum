@@ -6,6 +6,10 @@
 //! - 个人中心：profile 查询/修改 → 改密 → 旧 token 失效 → 新密码重新登录
 
 use super::TestContext;
+use axum::body::Body;
+use axum::extract::connect_info::ConnectInfo;
+use axum::http::{Method, Request, StatusCode};
+use std::net::SocketAddr;
 use tower::ServiceExt;
 
 /// 用户列表分页查询 + 详情 + 下拉树 + 角色下拉。
@@ -79,7 +83,7 @@ async fn test_user_crud_chain() {
                 "deptId": 103,
                 "userName": "it_crud_user",
                 "nickName": "集成测试用户",
-                "email": "stepby@tzkj.net",
+                "email": "it_crud_user@stepby.test",
                 "phonenumber": "13800001111",
                 "sex": "0",
                 "password": "Stepby@12345",
@@ -164,7 +168,7 @@ async fn test_user_role_assign_chain() {
                 "deptId": 103,
                 "userName": "it_role_user",
                 "nickName": "角色分配测试",
-                "email": "stepby@tzkj.net",
+                "email": "it_role_user@stepby.test",
                 "phonenumber": "13800002222",
                 "password": "Stepby@12345",
                 "status": "0"
@@ -302,7 +306,7 @@ async fn test_admin_reset_pwd_invalidates_token() {
                 "deptId": 103,
                 "userName": "it_reset_pwd_user",
                 "nickName": "重置密码目标",
-                "email": "stepby@tzkj.net",
+                "email": "it_reset_pwd_user@stepby.test",
                 "phonenumber": "13800003333",
                 "password": "Stepby@12345",
                 "status": "0",
@@ -402,7 +406,7 @@ async fn test_disable_enable_invalidates_token() {
                 "deptId": 103,
                 "userName": "it_disable_user",
                 "nickName": "停用目标",
-                "email": "stepby@tzkj.net",
+                "email": "it_disable_user@stepby.test",
                 "phonenumber": "13800004444",
                 "password": "Stepby@12345",
                 "status": "0",
@@ -506,7 +510,7 @@ async fn create_loginable_user(ctx: &TestContext, user_name: &str) -> i64 {
                 "deptId": 103,
                 "userName": user_name,
                 "nickName": "凭据撤权目标",
-                "email": "stepby@tzkj.net",
+                "email": format!("{user_name}@stepby.test"),
                 "phonenumber": "13800005555",
                 "password": "Stepby@12345",
                 "status": "0",
@@ -700,7 +704,7 @@ async fn test_user_bindings_and_batch_delete_dedupe_repeated_ids() {
                 "deptId": 103,
                 "userName": "it_dup_bind_user",
                 "nickName": "重复关联用户",
-                "email": "stepby@tzkj.net",
+                "email": "it_dup_bind_user@stepby.test",
                 "phonenumber": "13800005555",
                 "password": "Stepby@12345",
                 "status": "0",
@@ -747,7 +751,7 @@ async fn test_user_bindings_and_batch_delete_dedupe_repeated_ids() {
                 "deptId": 103,
                 "userName": "it_dup_bind_user_b",
                 "nickName": "重复关联用户B",
-                "email": "stepby@tzkj.net",
+                "email": "it_dup_bind_user_b@stepby.test",
                 "phonenumber": "13800006666",
                 "password": "Stepby@12345",
                 "status": "0"
@@ -793,4 +797,80 @@ async fn test_user_bindings_and_batch_delete_dedupe_repeated_ids() {
             "用户删除留痕必须能归因到操作人，实际: {v}"
         );
     }
+}
+
+/// b347：email 写前占用统一校验——add_user / update_profile 两面同判据。
+///
+/// 立案：update_profile 原实现无条件 Set email，自助资料页即可把邮箱改成
+/// admin/他人账号的邮箱；`sys_user.email` 无唯一索引，OAuth 自动建号以
+/// `find_by_email` 判 email_conflict——被蹲占的邮箱从此无法 OAuth 建号且
+/// **用户不可自修复**。写侧判定与 OAuth 受害读侧共用同一谓词
+/// （find_by_email：全局、含软删行），闸内判定见 `ensure_email_available`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_email_occupancy_rejected_on_add_and_profile() {
+    let ctx = TestContext::new().await;
+
+    // ① add_user 带种子账号（admin）的邮箱 → 400（闸内占用判定）
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            "/system/user",
+            Some(serde_json::json!({
+                "deptId": 103,
+                "userName": "it_email_occ_user",
+                "nickName": "邮箱占用夹具",
+                "email": "stepby@tzkj.net",
+                "phonenumber": "13800007001",
+                "password": "Stepby@12345",
+                "status": "0"
+            })),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "占用 admin 种子邮箱的建号应 400，实际: HTTP {status} {v}"
+    );
+    assert_eq!(v["code"], 400);
+
+    // ② stepby（种子 user 2，email=stepby2@tzkj.net）登录后改资料：
+    //    改成 admin 的邮箱 → 400；改回自己的 → 200（except_user_id=自身 放行）
+    let user_peer = super::next_peer_ip();
+    let token = super::login(&ctx.app, user_peer, "stepby", "admin123").await;
+
+    let put_profile = |email: &'static str| {
+        let mut req = Request::builder()
+            .method(Method::PUT)
+            .uri("/system/user/profile")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "nickName": "Stepby测试员改",
+                    "email": email,
+                    "sex": "1"
+                })
+                .to_string(),
+            ))
+            .expect("构造请求失败");
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((user_peer, 4321))));
+        req
+    };
+
+    let (status, v) = ctx.send_raw(put_profile("stepby@tzkj.net")).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "改成 admin 的邮箱应 400（占用判定），实际: HTTP {status} {v}"
+    );
+    assert_eq!(v["code"], 400);
+
+    let (status, v) = ctx.send_raw(put_profile("stepby2@tzkj.net")).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "改回自己的邮箱应 200，实际: HTTP {status} {v}"
+    );
+    assert_eq!(v["code"], 200);
 }

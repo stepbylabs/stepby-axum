@@ -38,7 +38,7 @@ async fn test_pat_invalid_after_owner_deleted() {
                 "deptId": 103,
                 "userName": uname,
                 "nickName": "PAT属主守护",
-                "email": "stepby@tzkj.net",
+                "email": format!("{uname}@stepby.test"),
                 "phonenumber": "13800007777",
                 "sex": "0",
                 "password": "Stepby@12345",

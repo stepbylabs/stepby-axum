@@ -254,8 +254,11 @@ pub async fn verify(
         );
     }
 
-    // 2. 已启用检查：已启用用户必须走 disable 后再重新绑定，防止 MFA 被接管
+    // 2. 已启用检查（提前失败）：已启用用户必须走 disable 后再重新绑定，防止 MFA 被接管
     //    （原 EXISTS → get().is_some()，共享态存储均为 string KV，语义等价）
+    //    b347：这只是"提前失败"——权威判定是下方第 5 步的 set_nx_ex 原子认领，
+    //    否则两个并发 verify 都能通过本检查、都以 set_ex 覆写 enabled，
+    //    "已启用不可重复绑定"的承诺在并发窗口内失效。
     let enabled_key = format!("totp:enabled:{}", user_id);
     let enabled =
         map_enabled_lookup(state.store.get(&enabled_key).await, user_id, "verify")?.is_some();
@@ -312,17 +315,28 @@ pub async fn verify(
         )));
     }
 
-    // 5. 删除 pending，加密写入 enabled（启用 TOTP）
+    // 5. 删除 pending，加密原子认领写入 enabled（启用 TOTP）
+    //    b347：set_ex → set_nx_ex。同一用户两个标签页各自 setup（pending 被第二次
+    //    setup 覆盖）后几乎同时 verify：两个请求都读到 enabled=None、都通过
+    //    check_current，若用 set_ex 则双写皆"成功"，最终生效的 secret 取决于写序，
+    //    用户自认为绑定的是自己扫码验证的那个。set_nx_ex 让"未启用才允许写入"成为
+    //    同一个原子决定：认领失败 ⇒ 对手已启用 ⇒ 与第 2 步同口径返回 already_enabled
+    //    （重试走 status 查询确认，不存在双写歧义）。
     if let Err(err) = state.store.del(std::slice::from_ref(&pending_key)).await {
         tracing::debug!(error = ?err, "TOTP pending 键删除失败（键会随 TTL 过期，不阻断启用）");
     }
     let encrypted_enabled = crate::utils::crypto::encrypt_config_value(&secret_str, master_key)
         .map_err(|_| AppError::internal(&crate::tr!("error.totp.encrypt_failed")))?;
-    state
+    let claimed = state
         .store
-        .set_ex(&enabled_key, &encrypted_enabled, TOTP_ENABLED_TTL_SECS)
+        .set_nx_ex(&enabled_key, &encrypted_enabled, TOTP_ENABLED_TTL_SECS)
         .await
         .map_err(|_| AppError::internal(&crate::tr!("error.totp.redis_write_failed")))?;
+    if !claimed {
+        return Err(AppError::bad_request(&crate::tr!(
+            "error.totp.already_enabled"
+        )));
+    }
 
     tracing::info!(user_id = user_id, "用户启用 TOTP 多因子认证");
 

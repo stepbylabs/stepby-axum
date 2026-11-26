@@ -1527,6 +1527,32 @@ impl SysUserService {
         })
     }
 
+    /// b347：邮箱占用统一校验（写侧与 OAuth 受害读侧共用同一谓词 `find_by_email`）。
+    ///
+    /// `sys_user.email` 无唯一索引，占用判定只能靠这条**全局、含软删行**的谓词；
+    /// OAuth 自动建号（`sys_oauth_service::auto_create_and_bind`）以同一谓词判
+    /// `email_conflict`。任何写侧绕过它写 email，都会把"该邮箱从此无法 OAuth 自动建号"
+    /// 的状态留给用户且**不可自修复**（自助资料页即可触达：把 email 改成他人或第三方
+    /// 账号的邮箱，此后携带该邮箱的第三方身份登录永远 400）。
+    /// `except_user_id`：编辑/自助修改自身时放行（占用者就是自己不算冲突）。
+    pub async fn ensure_email_available(
+        &self,
+        email: Option<&str>,
+        except_user_id: Option<i64>,
+    ) -> Result<(), ServiceError> {
+        let Some(email) = email.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        if let Some(owner) = self.user_repo.find_by_email(email).await?
+            && Some(owner.user_id) != except_user_id
+        {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.user.email_occupied"
+            )));
+        }
+        Ok(())
+    }
+
     /// 修改个人信息（对齐前端 PUT /system/user/profile）
     ///
     /// 仅更新提供的字段（nick_name / email / phonenumber / sex），
@@ -1553,6 +1579,11 @@ impl SysUserService {
         if existing.del_flag.as_deref() == Some("2") {
             return Err(ServiceError::not_found(&crate::tr!("error.user.not_found")));
         }
+
+        // b347：email 写前占用校验（见 ensure_email_available 文档；此前无条件 Set，
+        // 自助资料页即可把邮箱改成他人/第三方账号的邮箱并永久阻断其 OAuth 自动建号）。
+        self.ensure_email_available(dto.email.as_deref(), Some(user_id))
+            .await?;
 
         // L-5：若所有提交值与现有值完全相同，跳过无意义的 UPDATE（减少 DB 写入与 binlog 噪声）
         //      None 字段视为"不修改"，不参与比较；仅当所有提交字段都等于现值时短路返回。
@@ -2032,6 +2063,10 @@ impl SysUserService {
                 "error.user.name_duplicate"
             )));
         }
+        // b347：email 占用进闸（与用户名查重同位——email 无唯一索引，闸内判定是
+        // 唯一防线；占用谓词与 OAuth 受害读侧共用 `find_by_email`，见 ensure_email_available）。
+        self.ensure_email_available(dto.email.as_deref(), None)
+            .await?;
         // 越权防护：不允许跨租户授角色 / 绑定兼职部门 / 绑定岗位
         self.ensure_roles_tenant_allowed(operator_tid, dto.role_ids.as_deref())
             .await?;
@@ -2296,6 +2331,9 @@ impl SysUserService {
         // 抢闸之前可能已被并发删除，那种"先校验后抢闸"等于把同一竞态又搬回闸外。
         // 闸覆盖「角色/岗位/部门校验 → 插入主行 → 写三类关联 → 提交」。
         let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+        // b347：email 占用进闸（except = 目标用户自身；掩码回传已在上方剥离为 None）。
+        self.ensure_email_available(dto.email.as_deref(), Some(dto.user_id))
+            .await?;
         // 越权防护：不允许跨租户授角色 / 绑定兼职部门 / 绑定岗位
         self.ensure_roles_tenant_allowed(operator_tid, dto.role_ids.as_deref())
             .await?;
