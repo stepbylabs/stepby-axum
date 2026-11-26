@@ -592,9 +592,14 @@ impl SysTenantDomainService {
         // b342：CAS——**失败分支不得回退"并发的验证成功"**。
         // 场景：用户连点两次"验证"，第一次 DNS 通过（置 '1' + 签发证书），第二次 DNS
         // 超时/未命中时读到的还是 '0'，无条件回写会把已验证域名打回 '2'（证书已签发、
-        // 域名却不可用）。成功分支无条件推进；失败分支加 `verify_status <> '1'` 条件，
-        // 影响 0 行说明并发已置成功 ⇒ 不打"验证失败"日志（避免误导排障方向）。
-        let mut upd = SysTenantDomain::update_many()
+        // 域名却不可用）。失败分支加 `verify_status <> '1'` 条件，影响 0 行说明并发已置
+        // 成功 ⇒ 不打"验证失败"日志（避免误导排障方向）。
+        //
+        // b343：成功分支同样 CAS——acme_service 的幂等性**完全依赖"只在状态迁移时推送"**：
+        // 两个并发成功请求都读到 `0/2 → '1'` 迁移、都推 `cert.issue` ⇒ 用户脚本收到两次
+        // 签发请求（外部事实重复，与该模块文档承诺的幂等相悖）。两分支都带
+        // `verify_status <> '1'`，用 affected 判定谁真正完成了迁移，只有迁移者发事件。
+        let upd = SysTenantDomain::update_many()
             .col_expr(
                 DomainColumn::VerifyStatus,
                 Expr::value(new_status.to_string()),
@@ -609,10 +614,10 @@ impl SysTenantDomainService {
             )
             .col_expr(DomainColumn::UpdateBy, Expr::value(operator.to_string()))
             .col_expr(DomainColumn::UpdateTime, Expr::value(now))
-            .filter(DomainColumn::DomainId.eq(domain_id));
-        if !matched {
-            upd = upd.filter(DomainColumn::VerifyStatus.ne("1"));
-        }
+            // b343：两分支都带 CAS——只有真正完成 `0/2 → '1'`（或 `0/2 → '2'`）迁移的
+            // 那一次才写状态与发事件；并发后来者 affected=0 ⇒ 视为"已被别人处理"，跳过。
+            .filter(DomainColumn::DomainId.eq(domain_id))
+            .filter(DomainColumn::VerifyStatus.ne("1"));
         let affected = upd.exec(self.domain_repo.base().db()).await?.rows_affected;
 
         // 验证通过后该域名才可被解析 → 失效 host 缓存
@@ -630,12 +635,19 @@ impl SysTenantDomainService {
                     "DNS TXT 记录未匹配，域名验证失败（记录已置为验证失败）"
                 );
             }
-        } else {
-            // 状态迁移 `0/2 → '1'`（上方已早退拦截"本就已验证"的情形）⇒ 需要签发证书
+        } else if affected > 0 {
+            // b343：只有 CAS 抢到迁移（affected>0）才发 cert.issue——并发的第二个成功请求
+            // affected=0，不能重复推外部事件（acme 幂等性只建立在"每次迁移推一次"上）。
             let mut verified = model.clone();
             verified.verify_status = Some(new_status.to_string());
             self.emit_cert_event(crate::service::acme_service::EVENT_CERT_ISSUE, &verified)
                 .await;
+        } else if matched {
+            // CAS 未命中但 DNS 通过：并发者已完成验证，只留痕不发事件
+            tracing::info!(
+                domain = %model.domain,
+                "DNS TXT 已匹配，但该域名已被并发验证通过（不重复签发证书）"
+            );
         }
         Ok(TenantDomainVerifyVo {
             domain_id,
@@ -1047,5 +1059,44 @@ mod tests {
         assert!(validate_domain("acme-.com").is_err());
         // 空标签拒绝
         assert!(validate_domain("acme..com").is_err());
+    }
+
+    /// b343：cert.issue 是外部事实（用户脚本调 certbot/acme.sh），ACME 幂等性只建立在
+    /// "每次 0/2→'1' 状态迁移推一次"上。并发两次成功验证都读到迁移 ⇒ 都发事件 ⇒
+    /// 重复签发。守卫钉住：CAS 谓词无条件挂在 UPDATE 上、事件发射受 affected>0 约束。
+    #[test]
+    fn cert_issue_is_emitted_only_by_the_cas_migration_winner() {
+        let src = include_str!("sys_tenant_domain_service.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let at = prod.find("pub async fn verify(").expect("verify 必须存在");
+        let body = &prod[at..];
+        // 花括号配对取函数体（不按下一个 fn 猜边界——b324 形状锁取体陷阱）
+        let open = body.find('{').expect("verify 函数体起点");
+        let mut depth = 0usize;
+        let mut end = open;
+        for (i, ch) in body[open..].char_indices() {
+            if ch == '{' {
+                depth += 1;
+            } else if ch == '}' {
+                depth -= 1;
+                if depth == 0 {
+                    end = open + i + 1;
+                    break;
+                }
+            }
+        }
+        let body = &body[..end];
+        assert!(
+            body.contains("DomainColumn::VerifyStatus.ne(\"1\")"),
+            "验证 UPDATE 必须带 CAS 谓词（否则并发成功请求都推 cert.issue）"
+        );
+        let event_at = body
+            .find("EVENT_CERT_ISSUE")
+            .expect("verify_domain 必须在验证通过时推 cert.issue");
+        let before = &body[..event_at];
+        assert!(
+            before.rfind("affected > 0").is_some(),
+            "cert.issue 发射必须受 affected>0 约束（只有 CAS 迁移赢家发事件）"
+        );
     }
 }

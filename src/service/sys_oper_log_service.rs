@@ -136,7 +136,7 @@ fn compute_chain_hash(key: &[u8; 32], prev: &str, oper_id: i64, payload_hash: &s
 
 /// 参与操作日志链哈希计算的最小负载（写入端与校验端共用，字段与顺序必须完全一致）
 ///
-/// 两端**共用同一个构造器 [`Self::from_model`]、同一份数据源（库内模型）**：写入端 insert
+/// 两端**共用同一个构造器 `Self::from_model`、同一份数据源（库内模型）**：写入端 insert
 /// 后查回 model 构造，校验端从库内读回构造。b326 B2 前写入端用的是内存 `now` 字符串，
 /// MySQL `DATETIME` fsp=0 落库截断微秒 ⇒ 两端 oper_time 逐字节不同 ⇒ verify 首节点即误报
 /// broken，且"遇错短路"会把断点之后的真篡改一并掩盖。现在"内存 now vs DB 往返"这条分叉

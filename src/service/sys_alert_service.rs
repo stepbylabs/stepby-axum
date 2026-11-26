@@ -679,12 +679,62 @@ impl SysAlertService {
                 // last_fired_at ⇒ 静默期内不再评估，那次通知永久丢失且无任何发送记录可归因。
                 // 与 send_resolved 的前置校验失败一样，故障必须先落一条 status='2' 待重试行
                 // 再返回：管理员可见、配置修好后可手动重试（渠道仍缺失时自动重试会点名失败）。
-                // 解析失败的 template/channel 拿不到 code，用规则上配置的 ID 串作线索。
+                // b343：待重试行必须落**真实 code**，否则配置修好后重试也永远失败——
+                // 旧实现把 ID 编成 `id:{id}` 当 code 落库，重试的 resolve_send_targets
+                // 按 code 查不到 ⇒ 落终态失败，上一段注释承诺的"配置修好后可手动重试"从未成立。
+                // 用 find_by_ids 按 ID 取真实 code（不过滤 active/软删——停用的也要拿到 code，
+                // 否则修好启用态后仍无法重试）；只有行已物理删除才退回 `id:{id}` 作诊断线索。
+                let template_code = match rule.notify_template_id {
+                    Some(id) => match self.template_repo.find_by_ids(&[id]).await {
+                        Ok(rows) => rows
+                            .into_iter()
+                            .next()
+                            .map(|m| m.template_code)
+                            .unwrap_or_else(|| format!("id:{id}")),
+                        Err(db_err) => {
+                            // 读失败不得静默折叠成"没有 code"——与 b146 不同族（这里不是授权边界），
+                            // 但排障时必须能区分"物理删除"与"DB 故障"。
+                            tracing::warn!(
+                                template_id = id,
+                                error = %db_err,
+                                "告警待重试取模板 code 失败，退化为 id 形态（该行重试将失败）"
+                            );
+                            format!("id:{id}")
+                        }
+                    },
+                    None => String::new(),
+                };
+                let channel_code = match rule.notify_channel_id {
+                    Some(id) => match self.channel_repo.find_by_ids(&[id]).await {
+                        Ok(rows) => rows
+                            .into_iter()
+                            .next()
+                            .map(|m| m.channel_code)
+                            .unwrap_or_else(|| format!("id:{id}")),
+                        Err(db_err) => {
+                            tracing::warn!(
+                                channel_id = id,
+                                error = %db_err,
+                                "告警待重试取渠道 code 失败，退化为 id 形态（该行重试将失败）"
+                            );
+                            format!("id:{id}")
+                        }
+                    },
+                    None => String::new(),
+                };
                 if let Err(log_err) = self
                     .msg_service
                     .record_unresolved_failure(
-                        rule.notify_template_id.map(|id| format!("id:{id}")),
-                        rule.notify_channel_id.map(|id| format!("id:{id}")),
+                        if template_code.is_empty() {
+                            None
+                        } else {
+                            Some(template_code)
+                        },
+                        if channel_code.is_empty() {
+                            None
+                        } else {
+                            Some(channel_code)
+                        },
                         &e.message,
                         "alert-engine",
                     )
@@ -1326,6 +1376,48 @@ mod tests {
         assert!(
             n.contains("MSG_SEND_LOG_DELIVERED"),
             "只有发送日志记'投递成功'才允许返回 None（无补充说明）"
+        );
+    }
+
+    /// b343：告警通知失败待重试行必须落真实 channel/template code，才能"配置修好后重试"。
+    /// 旧实现落 `id:{id}` 当 code，重试按 code 查不到 ⇒ 永远失败。守卫钉住两处 code
+    /// 由 find_by_ids 取真实值（id: 只作物理删除时的诊断兜底）。
+    #[test]
+    fn unresolved_failure_logs_use_real_codes() {
+        // 用原文而非 masked 文本：本判据按"立案注释 → 调用点"的相对位置取窗，
+        // 原文上调用点(727) 早于测试段(1346+)，字符串字面量不会抢先命中。
+        let src = include_str!("sys_alert_service.rs");
+        let at = src
+            .find("record_unresolved_failure(")
+            .expect("必须有待重试行落库调用");
+        // 调用点之前的窗口：应包含两次 find_by_ids 取真实 code
+        // （窗口从立案注释起，覆盖 WARN 分支后仍 ≥800 字符）
+        let win_start = src[..at]
+            .rfind("// b343：待重试行必须落")
+            .expect("取 code 段的立案注释必须在调用点之前");
+        let window = &src[win_start..at];
+        assert!(
+            window.len() >= 800,
+            "采集面塌缩（窗口 {} 字符）",
+            window.len()
+        );
+        assert!(
+            window.contains("template_repo") && window.contains("find_by_ids"),
+            "template code 必须由 find_by_ids 取真实值"
+        );
+        assert!(
+            window.contains("channel_repo") && window.matches("find_by_ids").count() >= 2,
+            "channel code 必须由 find_by_ids 取真实值"
+        );
+        // 绑定形态计数：真实 code 缺失（物理删除）时的 id: 兜底必须恰好挂在两处
+        // find_by_ids 链的 unwrap_or_else 上——少于 2 说明有人把兜底换成了静默空串
+        //（该行重试将永远失败且无诊断线索），多于 2 说明出现了第二份伪 code 写入点。
+        assert_eq!(
+            window
+                .matches(".unwrap_or_else(|| format!(\"id:{id}\")),")
+                .count(),
+            2,
+            "id: 兜底必须恰好挂在两处 find_by_ids 链上（少=静默丢 code，多=第二份伪 code 写入点）"
         );
     }
 }

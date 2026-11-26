@@ -1401,14 +1401,28 @@ fn bind_named_params(
 ///
 /// 为何安全：探针 SQL 只由**已过白名单校验的模板**拼成（运行时可信代码路径），
 /// 临时视图会话结束自动清理（且显式 DROP）；`database_id` 仅用于日志。
+///
+/// b343（成立前提的代码保证）：TEMP VIEW 是**会话级对象**，而 `db.execute_raw` /
+/// `db.query_all_raw` 每次都从连接池独立取连接——旧实现三条语句可能落在三条不同连接上：
+/// CREATE 的连接 A 有视图、读列的连接 B 没有 ⇒ 0 行 ⇒ 静默回退词法推断（`SELECT *` 只推出
+/// `col1`），MySQL 更甚（information_schema 根本不列 TEMP 对象）。SQLite 单连接恰好掩盖了
+/// 这个前提（测试全绿），生产 MySQL/PG 多连接下必然失效。修法：开一个事务把三条语句绑在
+/// **同一连接**上；视图名加 UUID 后缀避免并发试跑撞固定名；0 列时 WARN 留痕（诊断与
+/// "合法空列"分开）。
 async fn probe_columns_via_temp_view(
     db: &DatabaseConnection,
     sql_template: &str,
 ) -> Option<Vec<String>> {
     let backend = db.get_database_backend();
-    let probe_name = "__rs_probe";
+    // UUID simple 形式（无连字符）拼前缀 ⇒ 合法 SQL 标识符，且每次调用唯一（并发安全）
+    let probe_name = format!(
+        "__rs_probe_{}",
+        uuid::Uuid::new_v4().to_string().replace('-', "")
+    );
     let create = format!("CREATE TEMPORARY VIEW {probe_name} AS {sql_template}");
-    if db
+    // 三条语句必须同一连接：事务把连接钉住（TEMP VIEW 会话级语义的成立前提）。
+    let txn = db.begin().await.ok()?;
+    if txn
         .execute_raw(sea_orm::Statement::from_string(backend, create))
         .await
         .is_err()
@@ -1424,20 +1438,22 @@ async fn probe_columns_via_temp_view(
              ORDER BY ordinal_position"
         ),
     };
-    let rows = db
+    let rows = txn
         .query_all_raw(sea_orm::Statement::from_string(backend, read_sql))
         .await
         .ok()?;
-    // 显式清理（TEMP 视图随连接关闭自动消失，但连接是池化的——必须主动 DROP）。
+    // 显式清理（TEMP 视图随连接归还自动消失，但池化连接复用——必须主动 DROP）。
     // ⚠️ 必须 `.await`（clippy::let_underscore_future 实证）：裸 `let _ =` 创建 future 后
     // 立即丢弃 ⇒ DROP 语句**从未发往数据库**，池化连接携带残留临时视图归还——
     // "池化连接必须主动清"的意图此前从未真正生效。清理失败不阻断探针（列已取到）。
-    let _drop_result = db
+    let _drop_result = txn
         .execute_raw(sea_orm::Statement::from_string(
             backend,
             format!("DROP VIEW IF EXISTS {probe_name}"),
         ))
         .await;
+    // 事务提交：TEMP VIEW 是会话级对象、DDL 不写用户表，提交只为归还连接并结束事务上下文。
+    let _ = txn.commit().await;
     let mut cols = Vec::with_capacity(rows.len());
     // 列标签由上面那条 SQL 决定，不是由"挨个试到成功"决定：SQLite 的 `PRAGMA table_info`
     // 把列名放在 `name`，而 `SELECT column_name …` 的结果标签就是写下去的 `column_name`
@@ -1468,7 +1484,19 @@ async fn probe_columns_via_temp_view(
             }
         }
     }
-    if cols.is_empty() { None } else { Some(cols) }
+    if cols.is_empty() {
+        // b343：0 列 = 探针没有取到任何列名，与"模板本来就没有列"不是一回事。
+        // 静默回退会让 `SELECT *` 的预览整列变空（`infer_columns` 只推出 col1），
+        // 且错误列清单还会被写进 columns_meta 缓存——必须留下可归因信号。
+        tracing::warn!(
+            probe = probe_name.as_str(),
+            backend = ?backend,
+            "列元数据探针取到 0 列，回退词法推断；若为 MySQL/PG 请检查 TEMP VIEW 是否在同连接会话内"
+        );
+        None
+    } else {
+        Some(cols)
+    }
 }
 
 async fn infer_columns(
@@ -2134,5 +2162,42 @@ mod tests {
             .expect("名称过滤");
         assert_eq!(filtered_total, 1);
         assert_eq!(filtered[0].dashboard_name, "ops-board");
+    }
+
+    /// b343：TEMP VIEW 是会话级对象——列探针的 CREATE / 读列 / DROP 必须绑在
+    /// **同一连接**（事务），否则池化连接下 MySQL/PG 读列取不到视图、静默回退成
+    /// `col1` 占位列。守卫钉住三条语句都走事务对象、视图名每次唯一、0 列留痕。
+    #[test]
+    fn temp_view_probe_binds_all_statements_to_one_connection() {
+        let text = prod_scan::prod_file(FILE, &Scan::default()).text();
+        let body = prod_scan::fn_body(&text, "async fn probe_columns_via_temp_view(")
+            .expect("列探针必须存在且花括号闭合");
+        assert!(
+            body.contains("let txn = db.begin().await"),
+            "探针必须开事务把 TEMP VIEW 的三条语句绑到同一连接"
+        );
+        for stmt in ["CREATE TEMPORARY VIEW", "table_info", "DROP VIEW IF EXISTS"] {
+            assert!(body.contains(stmt), "探针缺语句：{stmt}");
+        }
+        // 三条语句必须全部走 txn（不是裸 db）：数调用点而非逐条窗口——
+        // 函数体内 `txn.execute_raw/query_all_raw` 出现 3 次，`db.` 直接调用 0 次。
+        let txn_calls = body.matches("txn\n        .execute_raw(").count()
+            + body.matches("txn\n        .query_all_raw(").count();
+        assert_eq!(
+            txn_calls, 3,
+            "三条探针语句必须都在事务连接上（实际 {txn_calls}）"
+        );
+        assert!(
+            !body.contains("db.execute_raw(") && !body.contains("db.query_all_raw("),
+            "探针不得有裸 db 调用（TEMP VIEW 跨连接会静默失效）"
+        );
+        assert!(
+            body.contains("Uuid::new_v4()"),
+            "探针视图名必须每次唯一，否则并发试跑撞固定名"
+        );
+        assert!(
+            body.contains("取到 0 列") && body.contains("tracing::warn"),
+            "0 列必须与合法空列分开留痕"
+        );
     }
 }
