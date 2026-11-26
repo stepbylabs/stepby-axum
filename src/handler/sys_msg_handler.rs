@@ -468,6 +468,13 @@ pub async fn retry_logs(
             max = MAX_BATCH_DELETE_SIZE
         )));
     }
+    // b344：手动点名批次最多 100 条真实出站投递，与 `retry_pending` 共用同一条
+    // 不可回滚通道，必须进同一把 `msg:outbound` 单闸（permits=1）。此前只有
+    // `retry_pending` 接了闸，两个管理员同时对两批点重试即可各自并发投递，
+    // "整机同时只有一批出站重投"的契约从来不成立。许可由 `_gate` 持至服务调用结束。
+    let _gate = crate::common::resource_gate::try_enter(
+        crate::common::resource_gate::HeavyEntry::MsgOutbound,
+    )?;
     let count = state
         .msg_service
         .retry_logs(ids, operator.tenant_id())

@@ -19,10 +19,11 @@ use std::net::SocketAddr;
 
 use super::TestContext;
 
-/// `retryPending` 挂 `HeavyEntry::MsgOutbound`（`permits=1`：防两个管理员同时触发批量出站重投）。
-/// 本文件有两个用例都会打这条入口，并行跑时后到者会收到 429（b93 全量实测：
-/// `test_msg_send_log_lifecycle` 的 retryPending 被闸满拒成业务失败）。闸是产品护栏，
-/// 不因测试放宽；用例侧用同一把锁把这条入口串起来（与既有 `CONVENTION_TEST_MUTEX` 同取向）。
+/// `retryPending` 与手动 `retry/{ids}` 共用 `HeavyEntry::MsgOutbound`（`permits=1`：
+/// 防两个管理员同时触发批量出站重投，b344 起两条入口都接线）。本文件有四个用例
+/// 都会打这条闸，并行跑时后到者会收到 429（b93 全量实测过 retryPending 的假失败）。
+/// 闸是产品护栏，不因测试放宽；用例侧用同一把锁把这条入口串起来（与既有
+/// `CONVENTION_TEST_MUTEX` 同取向）。
 static MSG_OUTBOUND_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 构造带鉴权头 + ConnectInfo 的原始请求（用于 send_raw 断言非 200 状态码）。
@@ -1083,6 +1084,9 @@ async fn test_msg_channel_batch_delete_dedupes_repeated_ids() {
 /// 这个记号在认领发生时确实会动——否则"retry_count=0"也能被"这个字段根本没人写"满足。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_msg_retry_batch_preflights_channels_before_any_delivery() {
+    // b344：手动 retry 与 retryPending 现共用 msg:outbound 单闸（permits=1），
+    // 并行用例互挡会拿到 429；闸是产品护栏不为测试放宽，用例侧串行这条入口。
+    let _outbound = MSG_OUTBOUND_TEST_LOCK.lock().await;
     let ctx = TestContext::new().await;
     let suffix = unique_suffix();
 
@@ -1533,6 +1537,8 @@ async fn test_msg_retry_pending_fails_unreadable_snapshot_without_blocking_batch
 /// 而不是"这个字段没人写"。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_msg_retry_batch_aborts_before_any_claim_on_unreadable_snapshot() {
+    // b344：同上——本用例也会打手动 retry，并行时必须让出同一把出站闸。
+    let _outbound = MSG_OUTBOUND_TEST_LOCK.lock().await;
     let ctx = TestContext::new().await;
     let suffix = unique_suffix();
     let (log_a, log_b, to_a, to_b) = two_cloud_sms_logs(&ctx, &suffix).await;

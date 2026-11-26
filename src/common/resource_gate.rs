@@ -704,6 +704,15 @@ mod tests {
                 ".batch_gen_code(&table_names)",
             ),
             (
+                // b344：手动点名重试（≤100 条真实投递）与下方调度/手动批次走的是
+                // 同一条不可回滚出站通道，必须共用同一把闸；此前只有后者接线，
+                // 两个管理员同时对不同批次点重试可各自并发投递。
+                "msg:outbound",
+                "HeavyEntry::MsgOutbound",
+                "src/handler/sys_msg_handler.rs",
+                ".retry_logs(ids,",
+            ),
+            (
                 "msg:outbound",
                 "HeavyEntry::MsgOutbound",
                 "src/handler/sys_msg_handler.rs",
@@ -772,23 +781,29 @@ mod tests {
             "去重后的接线入口数必须等于成员数（同一入口多行接线在去重后只算一个）"
         );
         let mut files = std::collections::BTreeSet::new();
+        // b344：同一文件里同一把闸有多条接线（如 sys_msg_handler 的手动重试与
+        // retryPending）时，旧版 `text.find(gate_needle)` 每次都拿到**第一处**取闸，
+        // 删掉第二处仍会在第一处"借"到闸而假绿。这里按重活点取它前面**最近**的一处
+        // 闸，并要求同一 (文件, 闸) 的每次消费位置严格递增 ⇒ 每个重活点必须有自己的闸。
+        // 登记表顺序必须与源码顺序一致（msg:outbound 两行已按源码先后排）。
+        let mut consumed: std::collections::HashMap<(&str, &str), usize> =
+            std::collections::HashMap::new();
         for (_label, gate_needle, file, work_needle) in registry {
             let text = crate::common::prod_scan::prod_file(file, &Scan::default()).text();
-            let gates = text.matches(gate_needle).count();
-            assert!(
-                gates >= 1,
-                "{file} 的生产码视图里没有任何 `{gate_needle}` 取闸点 ⇒ 该入口仍无并发上限"
-            );
-            let at = text
-                .find(gate_needle)
-                .unwrap_or_else(|| panic!("夹具坏了: {gate_needle}"));
             let work = text.find(work_needle).unwrap_or_else(|| {
                 panic!("{file} 里找不到重活调用点 `{work_needle}` ⇒ 本锁的对照失效（改名没人管）")
             });
-            assert!(
-                at < work,
-                "{file}：取闸必须排在 `{work_needle}` **之前**，否则拒绝发生在干完活之后"
-            );
+            let at = text[..work].rfind(gate_needle).unwrap_or_else(|| {
+                panic!("{file}：`{work_needle}` 之前没有任何 `{gate_needle}` 取闸点 ⇒ 该入口仍无并发上限")
+            });
+            if let Some(previous) = consumed.get(&(*file, *gate_needle)) {
+                assert!(
+                    at > *previous,
+                    "{file}：`{work_needle}` 借用了前一接线点已消费的 `{gate_needle}` \
+                     （位置 {at} ≤ {previous}）⇒ 删掉本入口的取闸仍会假绿"
+                );
+            }
+            consumed.insert((*file, *gate_needle), at);
             files.insert(*file);
         }
         assert_eq!(
