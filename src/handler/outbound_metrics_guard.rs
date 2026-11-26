@@ -50,9 +50,13 @@ mod outbound_metrics_guard_lock {
     /// 登记表：`(相对路径, 所在函数, 结局)`。**同一文件同名函数可重复**（多个 provider 的
     /// `new()`），比对按重数（multiset）进行，因此这里重复登记是有意义的。
     const REGISTRY: &[(&str, &str, Disposition)] = &[
+        // b346：b341 把 AI「测试连接」改成草稿通道后，构造点的宿主函数由
+        // `test_connectivity` 拆成 `probe`（真正建 client 并记录结局的地方）——
+        // 登记表没跟着改，全量轮双向对账两边同时红（"未登记 probe / 登记已不存在
+        // test_connectivity"）。按当前代码是 `probe`。
         (
             "src/ai/config_service.rs",
-            "test_connectivity",
+            "probe",
             Disposition::ThisFn(r#"OutboundGuard::start("ai_config_test")"#),
         ),
         (

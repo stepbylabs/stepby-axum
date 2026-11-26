@@ -525,15 +525,23 @@ impl SysFrontendErrorService {
                 (begin, end)
             }
             None => {
-                let today = crate::common::datetime::today_utc();
+                // b346：窗口两端都按**本地**自然日（与列表日期筛选同源）。改造前用 UTC 日界，
+                // +08 部署下窗口是「北京 08:00 … 次日 08:00」，与用户按"最近 N 天"筛出的
+                // 行数差一段；终点也从 `today 23:59:59`（UTC 解释）改成"本地明天零点前 1 秒"。
+                let today = crate::common::datetime::today_local();
                 let start = today - chrono::Duration::days(days.clamp(1, 365) - 1);
-                (
-                    start.and_time(chrono::NaiveTime::MIN),
-                    today.and_time(
-                        chrono::NaiveTime::from_hms_opt(23, 59, 59)
-                            .expect("23:59:59 是合法时刻常量"),
-                    ),
-                )
+                let begin = crate::common::datetime::local_day_start_utc(start)
+                    .unwrap_or_else(|| start.and_time(chrono::NaiveTime::MIN));
+                let end =
+                    crate::common::datetime::local_day_start_utc(today + chrono::Duration::days(1))
+                        .map(|d| d - chrono::Duration::seconds(1))
+                        .unwrap_or_else(|| {
+                            today.and_time(
+                                chrono::NaiveTime::from_hms_opt(23, 59, 59)
+                                    .expect("23:59:59 是合法时刻常量"),
+                            )
+                        });
+                (begin, end)
             }
         };
         let by_source = self

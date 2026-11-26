@@ -282,10 +282,17 @@ impl SysFrontendErrorRepository {
     ) -> Result<Vec<(String, i64)>, DbErr> {
         use chrono::Duration;
         use std::collections::HashMap;
-        let start = begin_time.date();
-        let days = (end_time.date() - start).num_days() + 1;
+        // b346：窗口两端是**本地**日界对应的 UTC 瞬时（见 service 的默认窗口），
+        // 所以"哪一天"必须按本地日折算，不能拿 UTC 的 `.date()`——+08 部署下 begin 的
+        // UTC 日期是本地日期的前一天，序列会多出一天（实测 8 桶 vs 期望 7 桶）。
+        let start = crate::common::datetime::local_day_date(begin_time);
+        let days = (crate::common::datetime::local_day_date(end_time) - start).num_days() + 1;
         let db = self.base.db();
         let backend = db.get_database_backend();
+        let bucket = crate::common::datetime::day_bucket_sql(
+            crate::common::datetime::SqlDialect::of(backend),
+            "create_time",
+        );
         // 租户过滤后缀（单占位符，便于三方言复用）
         let tenant_clause = match (backend, tenant_scope) {
             (DatabaseBackend::Postgres, Some(_)) => " AND $3 = tenant_id",
@@ -296,24 +303,20 @@ impl SysFrontendErrorRepository {
         if let Some(t) = tenant_scope {
             values.push(t.into());
         }
-        let sql = match backend {
-            DatabaseBackend::Sqlite => format!(
-                "SELECT strftime('%Y-%m-%d', create_time) AS d, COUNT(*) AS c \
-                 FROM sys_frontend_error WHERE create_time >= ? AND create_time <= ? AND level='error'{tenant_clause} \
-                 GROUP BY d ORDER BY d ASC"
-            ),
-            DatabaseBackend::Postgres => format!(
-                "SELECT TO_CHAR(create_time, 'YYYY-MM-DD') AS d, COUNT(*) AS c \
-                 FROM sys_frontend_error WHERE create_time >= $1 AND create_time <= $2 AND level='error'{tenant_clause} \
-                 GROUP BY d ORDER BY d ASC"
-            ),
-            DatabaseBackend::MySql => format!(
-                "SELECT DATE_FORMAT(create_time, '%Y-%m-%d') AS d, COUNT(*) AS c \
-                 FROM sys_frontend_error WHERE create_time >= ? AND create_time <= ? AND level='error'{tenant_clause} \
-                 GROUP BY d ORDER BY d ASC"
-            ),
-            backend => unreachable!("unknown backend: {backend:?}"),
+        let ph = |i: usize| -> String {
+            if backend == DatabaseBackend::Postgres {
+                format!("${i}")
+            } else {
+                "?".to_string()
+            }
         };
+        let sql = format!(
+            "SELECT {bucket} AS d, COUNT(*) AS c \
+             FROM sys_frontend_error WHERE create_time >= {} AND create_time <= {} AND level='error'{tenant_clause} \
+             GROUP BY {bucket} ORDER BY d ASC",
+            ph(1),
+            ph(2)
+        );
         let rows = db
             .query_all_raw(Statement::from_sql_and_values(backend, sql, values))
             .await?;

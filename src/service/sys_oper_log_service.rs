@@ -1167,10 +1167,14 @@ impl SysOperLogService {
     }
 
     /// 统计窗口起点（与 repository stats_daily 的公式严格一致）：
-    /// today - (days-1) 的 0 点，保证 summary/分布/Top 与 daily 覆盖同一日期区间
+    /// today - (days-1) 的**本地** 0 点，保证 summary/分布/Top 与 daily 覆盖同一日期区间
+    ///
+    /// b346：日界从 UTC 改本地——三类产物（summary / 分布 / 趋势）必须同窗口，
+    /// 而趋势的桶已按本地日切（`datetime::day_bucket_sql`）。
     fn stats_window_start(days: i64) -> chrono::NaiveDateTime {
-        let today = crate::common::datetime::today_utc();
-        (today - chrono::Duration::days(days - 1)).and_time(chrono::NaiveTime::MIN)
+        let start = crate::common::datetime::today_local() - chrono::Duration::days(days - 1);
+        crate::common::datetime::local_day_start_utc(start)
+            .unwrap_or_else(|| start.and_time(chrono::NaiveTime::MIN))
     }
 
     /// 综合审计统计（一次性返回所有大屏数据）
@@ -1265,11 +1269,11 @@ impl SysOperLogService {
             })
             .collect();
 
-        // b273（Q-1）：周期元数据与查询窗口同源（today_utc 公式，与 `stats_window_start` /
-        // `stats_daily` 严格一致）——原 Local 墙钟造的日期与 UTC 日界窗口差一个时区偏移
-        // （+08 部署下报告头声称的周期比实际窗口晚一天起止），且原 period_from 还比窗口
-        // 多覆盖一天（now-days vs today-(days-1)）。
-        let today = crate::common::datetime::today_utc();
+        // b273（Q-1）立的"周期元数据与查询窗口同源"仍然成立，b346 把两侧的基准一起换成
+        // **本地日**：原先两侧都用 today_utc（自洽但错位——窗口是「北京 08:00 … 次日 08:00」，
+        // 报告头却按 UTC 日期声称周期）。现在 `stats_window_start` / `stats_daily` 的分桶
+        // 与这里的 period 全部来自 `today_local`，三者同源。
+        let today = crate::common::datetime::today_local();
         let period_to = today.format("%Y-%m-%d 23:59:59").to_string();
         let period_from = (today - chrono::Duration::days(days - 1))
             .format("%Y-%m-%d 00:00:00")

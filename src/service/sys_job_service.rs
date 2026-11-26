@@ -1045,7 +1045,8 @@ impl SysJobService {
             .unwrap_or(Self::JOB_STATS_DEFAULT_DAYS)
             .clamp(1, Self::JOB_STATS_MAX_DAYS);
         // 窗口起点 = 本地今天往前推 (days-1) 天的本地 00:00 对应 UTC 瞬间
-        let today_local = chrono::Local::now().date_naive();
+        // （b346：today 走 `datetime::today_local` 单源，与全仓其它"今日/近 N 天"同一入口）
+        let today_local = crate::common::datetime::today_local();
         let window_start_local = today_local
             .checked_sub_signed(chrono::Duration::days((days - 1) as i64))
             .ok_or_else(|| {
@@ -1259,11 +1260,10 @@ fn aggregate_job_stats(
         } else if is_failed {
             failed += 1;
         }
-        // 本地日期归桶（UTC 存储时间 → 服务器本地日）
-        let local_date = row.create_time.map(|utc_naive| {
-            use chrono::TimeZone;
-            chrono::Local.from_utc_datetime(&utc_naive).date_naive()
-        });
+        // 本地日期归桶（UTC 存储时间 → 服务器本地日）；实现收在 `datetime::local_day_date`
+        // 单源（b346：本文件此前自己写了一遍 `Local.from_utc_datetime`，与 dashboard /
+        // 报表看板的日界口径各写各的，改一处不会连带另一处）。
+        let local_date = row.create_time.map(crate::common::datetime::local_day_date);
         if let Some(d) = local_date {
             let bucket = daily_map.entry(d).or_insert(Bucket {
                 total: 0,

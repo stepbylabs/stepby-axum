@@ -45,6 +45,27 @@ pub const RECORD_HEADER: &str = "x-record-into";
 /// 采集所需权限（与迁移里 `BTN_RECORD_ID` 的 perms 一致）
 pub const RECORD_PERM: &str = "tool:recording:record";
 
+/// 采集授权判定——与 middleware §6 最终闸**同源**的单一事实源（b346）。
+///
+/// 为什么必须抽这一层：本中间件是**旁路**，它既不走 `PERM_ROUTE_TABLE` 的路由级判定，
+/// 也不经过任何 handler 的权限检查，于是改造前自己写了一遍
+/// `perms.iter().any(|p| p == "*:*:*") || perms.iter().any(|p| p == RECORD_PERM)`——
+/// **PAT（个人访问令牌）的 scope 完全没有参与判定**。管理员把令牌缩到
+/// `["system:user:list"]` 之后，持有人仍可带 `X-Record-Into` 采集任意受保护接口的
+/// 请求体（含改密、授权、批量删除等写操作的明文载荷），令牌的 scope 上限在这条旁路上
+/// 形同不存在。
+///
+/// b320 已把"仅登录路径 + 查权限串"的判定收敛到 `permission::effective_perm_allows`
+/// （middleware §6 / global-search / flow 三处同调），本处是当时漏掉的第四个入口。
+/// 抽出纯函数是为了让"超管 + 受限 PAT"这一支能直接单测——不抽的话只能靠起整套
+/// 集成测试才能证伪，而那种用例最容易写成"跑了但没断言到点子上"。
+pub(crate) fn capture_permission_allows(
+    pat_scopes: Option<&[String]>,
+    permissions: &[String],
+) -> bool {
+    crate::middleware::permission::effective_perm_allows(pat_scopes, permissions, RECORD_PERM)
+}
+
 /// 需要读取 body 的方法（其余方法即便带了开关也不采集，见 `decide_capture`）
 fn method_has_body(method: &str) -> bool {
     matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
@@ -100,10 +121,12 @@ pub async fn op_recording_middleware(
     };
 
     // 授权：与路由权限表同源（工作台读取的是同一份权限集合）
+    //
+    // b346：判定走 `capture_permission_allows`（内部即 `permission::effective_perm_allows`），
+    // PAT 的 scope 与用户权限串一起参与——此前只比权限串，缩权令牌仍可通过这条旁路采集。
     match state.menu_service.get_permissions_by_user_id(user_id).await {
         Ok(perms) => {
-            let is_super = perms.iter().any(|p| p == "*:*:*");
-            if !is_super && !perms.iter().any(|p| p == RECORD_PERM) {
+            if !capture_permission_allows(claims.pat_scopes.as_deref(), &perms) {
                 metrics().record_recording("capture", "forbidden");
                 return AppError::forbidden("缺少操作录制采集权限（tool:recording:record）")
                     .into_response();
@@ -312,5 +335,88 @@ mod tests {
         for m in ["GET", "HEAD", "OPTIONS"] {
             assert!(!method_has_body(m), "{m} 不得进入 body 读取路径");
         }
+    }
+
+    // ===== b346：采集授权的 PAT 维度 + 「不得自造超管判定」的形状锁 =====
+
+    /// 四象限：PAT 的 scope 必须真正参与判定，超管不再有"裸短路"。
+    ///
+    /// 关键一支是"超管 + 受限 PAT"——改造前 `is_super` 直接为真、scope 被整体忽略，
+    /// 于是管理员以为缩权已经生效，实际上令牌仍能采集任意接口的明文请求体。
+    #[test]
+    fn capture_permission_allows_honours_pat_scope() {
+        let super_perms = vec!["*:*:*".to_string()];
+        let record_perms = vec![RECORD_PERM.to_string()];
+        let limited = vec!["system:user:list".to_string()];
+        let with_record = vec![RECORD_PERM.to_string()];
+
+        // ① 普通登录态（无 PAT）：权限串命中即可（超管同样命中）
+        assert!(capture_permission_allows(None, &record_perms));
+        assert!(capture_permission_allows(None, &super_perms));
+        assert!(
+            !capture_permission_allows(None, &limited),
+            "没有采集权限的普通用户必须被拒"
+        );
+
+        // ② 超管 + 受限 PAT：必须拒（改造前恒放行——本轮修的就是这一支）
+        assert!(
+            !capture_permission_allows(Some(&limited), &super_perms),
+            "受限 PAT 不得因为属主是超管就绕过 scope"
+        );
+
+        // ③ PAT 的 scope 明确含采集权限：放行（防"修过头"把所有 PAT 都拒掉）
+        assert!(capture_permission_allows(Some(&with_record), &super_perms));
+        // ④ 通配 scope 同样放行（`tool:*` 与 `*:*:*` 都是既有签发口径）
+        let tool_wild = vec!["tool:*".to_string()];
+        assert!(capture_permission_allows(Some(&tool_wild), &super_perms));
+    }
+
+    /// 形状锁：生产码里不得再出现"自造超管判定"。
+    ///
+    /// 判据是**行为**（`any(|p| p == "*:*:*")` 这种把超管当万能钥匙的写法），不是文案：
+    /// 新增的旁路入口只要自己比一遍权限串，就会再次绕过 PAT scope。唯一合法处是
+    /// `sys_pat_service` 的**签发侧**（超管可用 scope 候选列表，不是授权判定），登记后
+    /// 仍需真命中一次（活性），否则登记本身就是悬空豁免（b341 G1 口径）。
+    #[test]
+    fn production_code_never_hand_rolls_superadmin_permission_checks() {
+        // 判据取"把超管当万能钥匙的 any 比较"这一**行为形态**，而不是某个变量名：
+        //   `perms.iter().any(|p| p == "*:*:*")`      ← 命中
+        //   `permissions.iter().any(|p| p == "*:*:*" || p == perm)` ← 不命中（它是事实源本体）
+        const SHAPES: [&str; 2] = [r#"== "*:*:*")"#, r#"matches!(p, "*:*:*")"#];
+        // 签发侧：超管可用 scope 候选的构造（`sys_pat_service`），与"能否采集/能否调用"的
+        // 授权判定无关。仅此一处。
+        const ALLOWED: [&str; 1] = ["src/service/sys_pat_service.rs"];
+
+        let scan = crate::common::prod_scan::Scan::default();
+        let files = crate::common::prod_scan::prod_files(&scan);
+        crate::common::prod_scan::require_volume(&files, 100, 10_000, "采集授权的超管判定锁");
+
+        let mut hits: Vec<String> = Vec::new();
+        for file in &files {
+            let text = file.text();
+            if SHAPES.iter().any(|s| text.contains(s)) {
+                hits.push(file.rel.clone());
+            }
+        }
+        hits.sort();
+        assert_eq!(
+            hits, ALLOWED,
+            "生产码里出现了自造的超管权限判定（会绕过 PAT scope）。\
+             请改走 permission::effective_perm_allows；确属签发侧构造的，登记到 ALLOWED 并写理由"
+        );
+
+        // 活性：登记项必须真的还在用该形状（被删/被重构后登记就成了永久豁免后门）
+        let allowed_active = files
+            .iter()
+            .find(|f| f.rel == ALLOWED[0])
+            .map(|f| {
+                let text = f.text();
+                SHAPES.iter().any(|s| text.contains(s))
+            })
+            .unwrap_or(false);
+        assert!(
+            allowed_active,
+            "ALLOWED 登记已失效（该文件不再有该形状），请复核后移除"
+        );
     }
 }

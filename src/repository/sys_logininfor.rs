@@ -18,10 +18,6 @@ use crate::repository::base::BaseRepository;
 
 /// 一天的起始时刻（00:00:00）常量
 ///
-/// 用于按日聚合统计时构造 `NaiveDateTime` 边界，避免重复 `and_hms_opt(0, 0, 0).unwrap()`。
-/// NaiveTime::MIN 等价于 00:00:00，是 const 上下文可用的常量。
-const MIDNIGHT: chrono::NaiveTime = chrono::NaiveTime::MIN;
-
 /// 登录日志 Repository
 #[derive(Clone)]
 pub struct SysLogininforRepository {
@@ -288,8 +284,23 @@ impl SysLogininforRepository {
         let backend = self.base.db().get_database_backend();
         // P1 修复：增加时间下界过滤，避免登录日志无界增长导致全表 GROUP BY 线性劣化
         // （与 sys_oper_log::stats_daily 的带时间过滤实现保持一致）
-        let today = crate::common::datetime::today_utc();
+        //
+        // b346：用户可见的"今日/近 N 天"一律用**本地日界**，与列表日期筛选（
+        // `parse_local_date_to_utc_naive_with_bias`）同源。改造前用 `today_utc()`：
+        // +08 部署下窗口是「北京 08:00 … 次日 08:00」，与按"今日"筛出的列表行数永远差一段。
+        let today = crate::common::datetime::today_local();
         let start_date = today - Duration::days(days - 1);
+        let begin = crate::common::datetime::local_day_start_utc(start_date).ok_or_else(|| {
+            DbErr::Exec(RuntimeErr::Internal(
+                "本地日界换算失败（时区数据缺失）".to_string(),
+            ))
+        })?;
+        // 分桶同样按本地日：只改下界不改分桶时，第一天的数据会挂到 UTC 日键上，
+        // Rust 侧按本地日期键回填 ⇒ 图表少一天而接口照常 200。
+        let bucket = crate::common::datetime::day_bucket_sql(
+            crate::common::datetime::SqlDialect::of(backend),
+            "login_time",
+        );
         // tenant_scope=Some(t) 时按租户维度统计（报表快照/login 统计多租户隔离）
         // Postgres 需 $n 占位符，Sqlite/MySQL 用 ?（from_sql_and_values 不改写占位符）
         let ph = |i: usize| -> String {
@@ -302,28 +313,28 @@ impl SysLogininforRepository {
         let (sql, values): (String, Vec<Value>) = match tenant_scope {
             Some(t) => (
                 format!(
-                    "SELECT DATE(login_time) AS d, \
+                    "SELECT {bucket} AS d, \
                  COUNT(CASE WHEN status = '0' THEN 1 END) AS success, \
                  COUNT(CASE WHEN status = '1' THEN 1 END) AS fail \
                  FROM sys_logininfor WHERE login_time >= {} AND tenant_id = {} \
-                 GROUP BY DATE(login_time) \
+                 GROUP BY {bucket} \
                  ORDER BY d ASC",
                     ph(1),
                     ph(2)
                 ),
-                vec![start_date.into(), t.into()],
+                vec![begin.into(), t.into()],
             ),
             None => (
                 format!(
-                    "SELECT DATE(login_time) AS d, \
+                    "SELECT {bucket} AS d, \
                  COUNT(CASE WHEN status = '0' THEN 1 END) AS success, \
                  COUNT(CASE WHEN status = '1' THEN 1 END) AS fail \
                  FROM sys_logininfor WHERE login_time >= {} \
-                 GROUP BY DATE(login_time) \
+                 GROUP BY {bucket} \
                  ORDER BY d ASC",
                     ph(1)
                 ),
-                vec![start_date.into()],
+                vec![begin.into()],
             ),
         };
         let stmt = Statement::from_sql_and_values(backend, sql, values);
@@ -382,14 +393,22 @@ impl SysLogininforRepository {
         Ok(rows)
     }
 
-    /// 统计今日（自当天 00:00 起）登录失败的不重复 IP 数
+    /// 统计今日（自**本地**当天 00:00 起）登录失败的不重复 IP 数
     ///
     /// 用于 dashboard stats 接口的 todayAnomalyIps 字段。
+    ///
+    /// b346：日界从 UTC 改为本地（与列表按"今日"筛选同源）。改造前 +08 部署下这个窗口是
+    /// 「北京 08:00 … 次日 08:00」，卡片数字与用户按"今日"筛出的列表恒差一段，凌晨的爆破
+    /// 完全不计入——值班看到的是"今天很安静"。
     pub async fn count_today_failed_ips(&self, tenant_scope: Option<i64>) -> Result<i64, DbErr> {
         use sea_orm::sea_query::Expr;
 
-        let today = crate::common::datetime::today_utc();
-        let begin = today.and_time(MIDNIGHT);
+        let today = crate::common::datetime::today_local();
+        let begin = crate::common::datetime::local_day_start_utc(today).ok_or_else(|| {
+            DbErr::Exec(RuntimeErr::Internal(
+                "本地日界换算失败（时区数据缺失）".to_string(),
+            ))
+        })?;
         // C6（批次3）：原实现用 `.all()` 拉全量 IP 再 `.len()` 计数（N 次传输）。
         // 改为单条 `COUNT(DISTINCT ipaddr)` 聚合，直接返回不重复 IP 数，避免拉全表。
         let mut q = SysLogininfor::find();

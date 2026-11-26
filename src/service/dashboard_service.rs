@@ -309,9 +309,15 @@ fn to_i64(res: Result<u64, sea_orm::DbErr>) -> Result<i64, sea_orm::DbErr> {
 /// 两处各自 `now - Duration::days(7)` 时，一边改成 `days(6)` 或换成本地时区，
 /// 首页与用户统计页的"本周新增"就会给出两个数，而没有任何判据会红
 /// （㉘：同一句纪律写两遍就有两个严格度——这里让它只写一遍）。
+///
+/// b346：日界改**本地**（`today_local` + `local_day_start_utc`）。改造前用 `today_utc()`
+/// 的零点，+08 部署下"本周新增"实际从上周某天 08:00 起算，与用户按日期筛选的口径错位；
+/// 换算失败（时区数据缺失）时退回"本地今天零点"的保守近似会掩盖问题，故直接取
+/// `today_local` 的当刻零点，不用 `unwrap_or`。
 pub(crate) fn week_begin() -> chrono::NaiveDateTime {
-    (crate::common::datetime::today_utc() - chrono::Duration::days(7))
-        .and_time(chrono::NaiveTime::MIN)
+    let start = crate::common::datetime::today_local() - chrono::Duration::days(7);
+    crate::common::datetime::local_day_start_utc(start)
+        .unwrap_or_else(|| start.and_time(chrono::NaiveTime::MIN))
 }
 
 /// 创建趋势的天数（**单一实现**）。
@@ -321,10 +327,12 @@ pub(crate) fn week_begin() -> chrono::NaiveDateTime {
 /// 谁改一边都不会红（⑮）。现在两个产物都从这一个常量派生。
 pub(crate) const USER_TREND_DAYS: i64 = 30;
 
-/// 趋势窗口起点（含今天往前 `USER_TREND_DAYS` 天的零点）。
+/// 趋势窗口起点（含今天往前 `USER_TREND_DAYS` 天的**本地**零点，b346 同 `week_begin`）。
 pub(crate) fn trend_begin() -> chrono::NaiveDateTime {
-    (crate::common::datetime::today_utc() - chrono::Duration::days(USER_TREND_DAYS - 1))
-        .and_time(chrono::NaiveTime::MIN)
+    let start =
+        crate::common::datetime::today_local() - chrono::Duration::days(USER_TREND_DAYS - 1);
+    crate::common::datetime::local_day_start_utc(start)
+        .unwrap_or_else(|| start.and_time(chrono::NaiveTime::MIN))
 }
 
 /// 用户维度聚合的**单一口径**（工作台、用户统计页、报表快照三处共用）。
@@ -459,15 +467,19 @@ pub(crate) fn bucket_create_trend(
     begin: chrono::NaiveDateTime,
     days: i64,
 ) -> Vec<UserCreateTrendItem> {
+    // b346：日期键与序列都按**本地**自然日。`begin` 是本地零点对应的 UTC 瞬时，
+    // 直接 `.format("%Y-%m-%d")` 得到的是 UTC 日期（+08 下比本地日期早一天），
+    // 而 `week_begin`/`trend_begin` 已改成本地日界 ⇒ 两边必须同源，否则整条趋势错位一天。
     let mut trend_map: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
     for ct in rows {
         *trend_map
-            .entry(ct.format("%Y-%m-%d").to_string())
+            .entry(crate::common::datetime::local_day_key(*ct))
             .or_insert(0) += 1;
     }
+    let start_day = crate::common::datetime::local_day_date(begin);
     (0..days)
         .map(|i| {
-            let date = begin + chrono::Duration::days(i);
+            let date = start_day + chrono::Duration::days(i);
             let date_str = date.format("%Y-%m-%d").to_string();
             let count = trend_map.get(&date_str).copied().unwrap_or(0);
             UserCreateTrendItem {

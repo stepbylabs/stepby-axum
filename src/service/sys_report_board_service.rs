@@ -603,9 +603,13 @@ impl SysReportBoardService {
         days: i64,
         tenant: Option<i64>,
     ) -> Result<Vec<SourcePoint>, ServiceError> {
-        let today = crate::common::datetime::today_utc();
+        // b346：日界与分桶都按**本地**自然日（与列表筛选、dashboard 趋势同源）。
+        // 改造前 today_utc 的窗口 + UTC 日期键 ⇒ +08 部署下每天的桶从 08:00 起，
+        // 且与 `start_date`（UTC 日期序列）配对时第一天的数据会漏。
+        let today = crate::common::datetime::today_local();
         let start_date = today - Duration::days(days - 1);
-        let begin = start_date.and_time(NaiveTime::MIN);
+        let begin = crate::common::datetime::local_day_start_utc(start_date)
+            .unwrap_or_else(|| start_date.and_time(NaiveTime::MIN));
 
         // 只取投影列：(create_time) 的元组，而不是 Model
         let mut query = SysUser::find()
@@ -626,7 +630,10 @@ impl SysReportBoardService {
 
         let mut map: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
         for ct in &create_times {
-            *map.entry(ct.format("%Y-%m-%d").to_string()).or_insert(0) += 1;
+            // b346：日期键按本地日（`local_day_key` 与 SQL 侧 `day_bucket_sql` 同偏移），
+            // 不能直接 `ct.format("%Y-%m-%d")`——那是 UTC 日，与上面的本地日期序列错位。
+            *map.entry(crate::common::datetime::local_day_key(*ct))
+                .or_insert(0) += 1;
         }
         Ok((0..days)
             .map(|i| {

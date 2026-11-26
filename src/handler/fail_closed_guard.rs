@@ -235,9 +235,21 @@ mod fail_closed_mod {
             ),
             (
                 "src/service/sys_web_hook_service.rs",
-                "let Ok(_permit) = gate.acquire_owned().await",
-                "出站投递：per-hook `timeout_secs`（clamp MAX_TIMEOUT_SECS）负责超时；panic 时 SemaphorePermit \
-                 随任务栈展开归还（不泄漏闸门）；结局落 web_hook_log 审计 + deliver() 记录组件指标",
+                // b346：b345 把 16 permits 的出站闸从"派发点取"下沉到 `deliver_body()` 唯一
+                // 构造点后，派发点里那行 `let Ok(_permit) = gate.acquire_owned().await` 不存在了
+                // ——旧 needle 因此再也匹配不到，两处派发被当成"未登记裸 spawn"。
+                // 按当前代码用投递调用本身作锚点（两条派发轨道各登记一条，严格对应）。
+                ".deliver(&hook, &event_type, &payload, Some(LOG_SOURCE_DISPATCH))",
+                "出站投递（`dispatch_event` 轨道）：超时由每条回调自身的 `timeout_secs`\
+                 （clamp `MAX_TIMEOUT_SECS`）负责，套固定预算会误杀慢回调；panic 时 16 permits 的\
+                 许可随任务栈展开归还（闸已收敛到 `deliver_body()` 构造点，不泄漏）；\
+                 结局落 `web_hook_log` 审计 + `deliver()` 记录组件指标",
+            ),
+            (
+                "src/service/sys_web_hook_service.rs",
+                ".deliver(&hook, &event_key, &payload, Some(LOG_SOURCE_DISPATCH))",
+                "出站投递（事件目录 `emit` 轨道）：理由同 `dispatch_event` 轨道——\
+                 超时由 per-hook `timeout_secs` 负责、许可随栈归还、结局有审计与指标",
             ),
             (
                 "src/scheduler/mod.rs",

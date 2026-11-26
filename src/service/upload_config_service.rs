@@ -744,18 +744,23 @@ mod tests {
         stored_sites.sort();
         assert_eq!(
             draft_sites,
-            vec!["src/handler/upload_config_handler.rs".to_string()],
-            "草稿入口的唯一消费者必须是管理页 handler（没有消费者=功能没接上；多一个=两份实现必漂）"
+            vec![
+                "src/ai/handler.rs".to_string(),
+                "src/handler/upload_config_handler.rs".to_string()
+            ],
+            "草稿入口的消费者必须逐条在册（没有消费者=功能没接上；多一个=两份实现必漂）。\
+             b346：b341 把 AI「测试连接」也改成走草稿通道，`src/ai/handler.rs` 消费的是\
+             `ai/config_service.rs::test_connectivity_draft`（与上传配置的同名方法不同服务），\
+             当时这把锁没跟着更新 ⇒ 全量轮必红。两条草稿入口各一个消费者，是设计不是漂移。"
         );
         assert_eq!(
             stored_sites,
-            vec![
-                "src/ai/handler.rs".to_string(),
-                "src/handler/health_probes.rs".to_string()
-            ],
-            "已存配置入口：`src/handler/health_probes.rs` 是 /health 存储探针（探针测部署态，\
-             给它喂草稿等于让一次表单输入改变 /health 的结论）；`src/ai/handler.rs` 是\
-             **同名不同服务**的 `ai_config_service::test_connectivity`。两者都必须在册"
+            vec!["src/handler/health_probes.rs".to_string()],
+            "已存配置入口的唯一消费者是 `src/handler/health_probes.rs` 的 /health 存储探针\
+             （探针测部署态，给它喂草稿等于让一次表单输入改变 /health 的结论）。\
+             b346：b341 把 AI「测试连接」从已存入口改到了草稿入口，`src/ai/handler.rs`\
+             因此从本集合移到上面的草稿集合——同一把锁的两个集合都是「逐字相等」判据，\
+             代码换了通道就必须两边同时改，否则一侧必红（这次正是它抓到的）。"
         );
     }
 

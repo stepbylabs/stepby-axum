@@ -154,9 +154,12 @@ async fn test_frontend_error_chain() {
         "daily 长度应为 7，实际: {v}"
     );
     // 今天已上报 1 条 error，每日趋势中今天应 >=1（校验 create_time 与按天聚合链路真正打通）。
-    // 时钟口径：后端 now_naive()/today_utc() 统一以 UTC 为准（create_time 落 UTC、按天聚合按 UTC），
-    // 故此处必须用 Utc 而非 Local，否则本地跨零点（UTC+8 的凌晨）会让「今日」桶漂移到昨天。
-    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    // 时钟口径（b346）：库内 create_time 落 UTC，但**用户可见的日界是本地日**——
+    // 趋势分桶与窗口都按本地（`datetime::day_bucket_sql` / `today_local`），
+    // 故此处必须用本地日期，否则 +08 部署的凌晨会让「今日」桶漂移到昨天。
+    let today = crate::common::datetime::today_local()
+        .format("%Y-%m-%d")
+        .to_string();
     let today_count = v["data"]["daily"]
         .as_array()
         .and_then(|a| {
@@ -424,14 +427,18 @@ async fn it_stats_window_follows_explicit_range_and_by_source_uses_same_window()
             .expect("插入前端错误行");
     }
 
-    let begin = chrono::NaiveDate::from_ymd_opt(2026, 11, 1)
-        .expect("日期")
-        .and_hms_opt(0, 0, 0)
-        .expect("时刻");
-    let end = chrono::NaiveDate::from_ymd_opt(2026, 11, 2)
-        .expect("日期")
-        .and_hms_opt(23, 59, 59)
-        .expect("时刻");
+    // b346：区间端点由**本地自然日**换算成 UTC 瞬时（与页面日期筛选的真实链路一致）——
+    // 原先直接塞 UTC 字面量 00:00 / 23:59:59，在 +08 部署下它们的本地日分别是 11-01 与 11-03，
+    // 按本地日折算会得到 3 天的日期轴（这正是"只改窗口不改折算"的另一半）。
+    let begin = crate::common::datetime::local_day_start_utc(
+        chrono::NaiveDate::from_ymd_opt(2026, 11, 1).expect("日期"),
+    )
+    .expect("本地日界");
+    let end = crate::common::datetime::local_day_start_utc(
+        chrono::NaiveDate::from_ymd_opt(2026, 11, 3).expect("日期"),
+    )
+    .expect("本地日界")
+        - chrono::Duration::seconds(1);
 
     let vo = ctx
         .state
@@ -484,7 +491,7 @@ async fn it_stats_window_follows_explicit_range_and_by_source_uses_same_window()
     assert_eq!(
         vo7.daily.last().map(|d| d.date.clone()),
         Some(
-            crate::common::datetime::today_utc()
+            crate::common::datetime::today_local()
                 .format("%Y-%m-%d")
                 .to_string()
         ),

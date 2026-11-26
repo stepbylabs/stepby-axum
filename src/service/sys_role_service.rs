@@ -610,20 +610,26 @@ impl SysRoleService {
         // role_key 查重（**租户内唯一**，与唯一索引 uk_sys_role_tenant_key 语义对齐，台账 P0-3）：
         // 查重范围 = 角色归属租户（新角色归属操作者租户，见下方 am.tenant_id），
         // 而非全局——否则不同租户无法使用同名 role_key。
-        let exists = self
-            .role_repo
-            .find_by_role_key_in_tenant(&dto.role_key, operator_tid)
-            .await?;
-        if exists.is_some() {
-            return Err(ServiceError::bad_request(&crate::tr!(
-                "error.role.perm_key_exists"
-            )));
-        }
+        //
+        // b346：查重本身挪到闸内（见下），这里只保留"提前失败"的位置说明——原实现在
+        // `acquire_rbac_bind` 之前，两个并发同名创建都能通过预检、后到者靠唯一索引兜底。
+        // 角色创建没有 CPU 重活，闸内双检的成本可以忽略。
 
         // b338：角色-菜单/字段权限写入与「菜单删除」、角色本身与「用户角色绑定」共用一把闸。
         // 抢闸早于下面所有"菜单存在/套餐白名单/可授予"校验——校验读到的父行若在抢闸前
         // 已被并发删除，闸就白加了（b337 的"闸只串行化写、不串行化读的时点"同形）。
         let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+        // b346：闸内双检——唯一性最终由这里决定（与 add_user 同一修法，见其注释）
+        if self
+            .role_repo
+            .find_by_role_key_in_tenant(&dto.role_key, operator_tid)
+            .await?
+            .is_some()
+        {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.role.perm_key_exists"
+            )));
+        }
 
         // §27.6 生效点①：授权菜单必须 ⊆ 租户套餐白名单（无套餐/平台租户 → 不限制）
         if let Some(ids) = dto.menu_ids.as_deref()

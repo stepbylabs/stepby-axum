@@ -50,8 +50,109 @@ pub use migration::seed_now_expr;
 /// 当前 UTC 日期（按"天"边界使用：清理截止、今日统计、注册周期等）。
 ///
 /// 与 [`now_naive`] 同为 UTC 语义，确保"天"边界与 UTC 存储数据一致。
+///
+/// ⚠️ **面向用户的"今日/近 N 天"统计不得用它**（b346）：UTC 日界在 +08 部署下等于
+/// 北京时间 08:00，dashboard 的"今日异常 IP"与登录日志按"今日"筛出的行数会永远差一段。
+/// 用户可见的日界一律用 [`today_local`] + [`local_day_start_utc`]。
+/// 本函数只留给**纯 UTC 语义**的场景（保留期截止、按 UTC 归桶的清理窗口）。
 pub fn today_utc() -> NaiveDate {
     Utc::now().date_naive()
+}
+
+/// 用户日历意义上的"今天"（本地日界）——**所有用户可见的"今日/近 N 天"统计的唯一来源**。
+///
+/// 为什么必须与 [`today_utc`] 分开：
+/// - 库内时间戳是 UTC（正确，跨时区一致），但"今天"是**日历概念**；
+/// - +08 部署下 `today_utc()` 的窗口是「北京 08:00 … 次日 08:00」，而列表筛选
+///   （`parse_local_date_to_utc_naive_with_bias`，按服务器本地时区解释）是「北京 00:00 … 24:00」。
+///   两套口径并存 ⇒ 同一屏上"今日异常 IP 12"与按今日筛选的列表 30 行对不上（b346 立案）。
+///
+/// 时区取服务器本地（`TZ`）：本仓 Dockerfile / compose / helm 均置 `Asia/Shanghai`，
+/// 与既有日期范围筛选单一入口同源；有 DST 的部署由 [`local_day_start_utc`] 的探测兜住。
+pub fn today_local() -> NaiveDate {
+    Local::now().date_naive()
+}
+
+/// 本地自然日 00:00 对应的 UTC 时刻（库内存储口径）。
+///
+/// 与 [`today_local`] 配对：`local_day_start_utc(today_local())` 即"今天零点"在库里的值。
+/// DST 空档（前拨跳过午夜，如 America/Santiago）走逐分钟探测，与所有日期筛选同一实现。
+pub fn local_day_start_utc(date: NaiveDate) -> Option<NaiveDateTime> {
+    resolve_local_naive(date.and_time(NaiveTime::MIN), LocalBias::Earliest)
+}
+
+/// 当前本地时区相对 UTC 的偏移（分钟），供 SQL 侧"按本地日分桶"用。
+///
+/// 为什么需要它：趋势图的分桶此前是 `DATE(oper_time)`——库内是 UTC，于是每天 08:00 切日，
+/// 与"今日"下界（本地 00:00）错位。三方言只能各自把时间戳先平移再格式化，平移量就是本函数。
+///
+/// 取"此刻"的偏移：无 DST 的部署（本仓默认 `Asia/Shanghai`）恒定正确；有 DST 的部署在
+/// 切换当天的分桶可能偏 1 小时——已知近似，远好过"整表按 UTC 分桶、每天错一位"。
+pub fn local_utc_offset_minutes() -> i32 {
+    use chrono::Offset;
+    Local::now().offset().fix().local_minus_utc() / 60
+}
+
+/// 把库内的 UTC 时间戳折算成"本地自然日"键（`YYYY-MM-DD`）。
+///
+/// Rust 侧按日分桶的**唯一实现**（不在 SQL 里的那些趋势统计走它）。与 [`today_local`]
+/// 同一天界：一边按 UTC 日期、一边按本地日期时，图表会"少一天"且没有任何判据会红。
+///
+/// 走 `Local.from_utc_datetime` 而不是固定偏移，DST 切换日也正确；
+/// SQL 侧（[`day_bucket_sql`]）拿不到逐时刻的时区规则，只能按当前偏移近似——
+/// 中国部署（`Asia/Shanghai`，无 DST）两边完全一致。
+pub fn local_day_key(utc: NaiveDateTime) -> String {
+    local_day_date(utc).format("%Y-%m-%d").to_string()
+}
+
+/// 同 [`local_day_key`]，但返回 `NaiveDate`（按日分桶时直接当 map 键用）。
+pub fn local_day_date(utc: NaiveDateTime) -> NaiveDate {
+    use chrono::TimeZone;
+    chrono::Local.from_utc_datetime(&utc).date_naive()
+}
+
+/// SQL 方言（只用于 [`day_bucket_sql`]，避免 `common/datetime` 依赖 sea-orm 的具体类型）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlDialect {
+    Sqlite,
+    Postgres,
+    MySql,
+}
+
+impl SqlDialect {
+    /// sea-orm 方言 → 本枚举（**唯一映射点**，仓储层不各写一套 match）
+    pub fn of(backend: sea_orm::DatabaseBackend) -> Self {
+        match backend {
+            sea_orm::DatabaseBackend::Sqlite => Self::Sqlite,
+            sea_orm::DatabaseBackend::MySql => Self::MySql,
+            // DatabaseBackend 是 #[non_exhaustive]：Postgres 走兜底（未知方言按 PG 语法，
+            // 与既有 SQL 分支的 `unreachable!` 相反——宁可生成一条可能报错的语句，也不 panic）
+            _ => Self::Postgres,
+        }
+    }
+}
+
+/// "按本地自然日分桶"的 SQL 表达式——趋势图每日一个桶的**唯一构造点**。
+///
+/// 为什么不能直接 `DATE(col)` / `strftime('%Y-%m-%d', col)`：库内时间戳是 UTC，
+/// 那样切出来的"天"是 UTC 日（+08 部署下 08:00 换日），与"今日"下界
+/// （[`local_day_start_utc`] 给的本地 00:00）错位，且 Rust 侧回填日期键时按本地日匹配，
+/// 第一天的数据会挂到一个不存在的键上（图表少一天，而接口照常 200）。
+///
+/// 三方言的"给时间戳加偏移再格式化"写法各不相同，故集中在这里；新增趋势口径只允许走本函数
+/// （`day_bucket_has_a_single_construction_site` 形状锁）。
+pub fn day_bucket_sql(dialect: SqlDialect, column: &str) -> String {
+    let off = local_utc_offset_minutes();
+    match dialect {
+        // SQLite 的 strftime 支持 `'+480 minutes'` 修饰符（负偏移写成 '-480 minutes'）
+        SqlDialect::Sqlite => format!("strftime('%Y-%m-%d', {column}, '{off:+} minutes')"),
+        SqlDialect::Postgres => {
+            format!("TO_CHAR({column} + make_interval(mins => {off}), 'YYYY-MM-DD')")
+        }
+        SqlDialect::MySql => {
+            format!("DATE_FORMAT(DATE_ADD({column}, INTERVAL {off} MINUTE), '%Y-%m-%d')")
+        }
+    }
 }
 
 /// 本地墙钟时刻落在歧义/空档时取哪一侧（b239）。
@@ -1615,6 +1716,102 @@ mod tests {
         );
         assert!(
             !map_fmt_re.is_match(".map(|dt| crate::common::datetime::format_tz_wallclock(&dt)),")
+        );
+    }
+
+    // ==================== b346：用户可见日界的单一入口锁 ====================
+
+    /// 本地日界换算的自洽性：`local_day_start_utc(today_local())` 换回本地必须是当天 00:00。
+    ///
+    /// 为什么这条不能在 UTC 环境下失活：断言的是"往返一致"，任何时区都成立；
+    /// 另外在非零偏移的时区额外断言"不等于 UTC 日界"——那正是本次修复要分开的两件事
+    /// （CI 常跑在 UTC，仅靠"插一条凌晨数据"的行为断言会在那里假绿）。
+    #[test]
+    fn local_day_start_round_trips_to_local_midnight() {
+        use chrono::TimeZone;
+        let today = today_local();
+        let start = local_day_start_utc(today).expect("本地日界换算必须有解");
+        let back = chrono::Local.from_utc_datetime(&start);
+        assert_eq!(back.date_naive(), today, "换回本地后必须还是同一天");
+        assert_eq!(back.time(), NaiveTime::MIN, "换回本地后必须是 00:00:00");
+
+        if local_utc_offset_minutes() != 0 {
+            assert_ne!(
+                start,
+                today.and_time(NaiveTime::MIN),
+                "非 UTC 时区下本地日界与 UTC 日界必须是两个不同的时刻（这就是本轮的缺陷面）"
+            );
+        }
+        // `local_day_key` 与日界同源：起点那条记录必须落在今天的键上
+        assert_eq!(local_day_key(start), today.format("%Y-%m-%d").to_string());
+        assert_eq!(local_day_date(start), today);
+    }
+
+    /// 三方言的分桶表达式都必须带同一个偏移，且列名被原样嵌入（防 SQL 注入式的拼接失控）。
+    #[test]
+    fn day_bucket_sql_embeds_the_same_offset_in_all_dialects() {
+        let off = local_utc_offset_minutes();
+        for d in [SqlDialect::Sqlite, SqlDialect::Postgres, SqlDialect::MySql] {
+            let sql = day_bucket_sql(d, "create_time");
+            assert!(sql.contains("create_time"), "{d:?} 丢失了列名: {sql}");
+            assert!(
+                sql.contains(&format!("{off:+}"))
+                    || sql.contains(&format!("mins => {off}"))
+                    || sql.contains(&format!("INTERVAL {off} MINUTE")),
+                "{d:?} 的分桶表达式没有带上本地偏移 {off}: {sql}"
+            );
+        }
+        // 方言间必须真的不同（同一串返回三遍 = 其中两个方言语法必错）
+        assert_ne!(
+            day_bucket_sql(SqlDialect::Sqlite, "c"),
+            day_bucket_sql(SqlDialect::Postgres, "c")
+        );
+        assert_ne!(
+            day_bucket_sql(SqlDialect::Postgres, "c"),
+            day_bucket_sql(SqlDialect::MySql, "c")
+        );
+    }
+
+    /// 生产码里**不得**再用 `today_utc()` 做"今日/近 N 天"的窗口起点。
+    ///
+    /// 立的案：同一屏上三个数字用了两套日界——dashboard 的「今日异常 IP」「今日登录」
+    /// 走 `today_utc()`（+08 部署下 = 北京 08:00…次日 08:00），而登录日志列表按"今日"
+    /// 筛选、任务统计分桶走本地日（北京 00:00…24:00）。管理员把卡片数字与列表行数对账，
+    /// 永远差一段，且凌晨的爆破完全不计入"今日"。
+    ///
+    /// 判据是**调用形态**而非某个变量名：`::today_utc()` 出现即违规（定义处 `fn today_utc()`
+    /// 不含 `::`，天然不误伤）。用户可见口径只有两个入口：
+    /// [`today_local`]（日界）与 [`local_day_key`] / [`day_bucket_sql`]（分桶）。
+    ///
+    /// 反方向的自检也在里面：本函数必须真实扫到足量文件，否则目录改名后锁会空转。
+    #[test]
+    fn user_visible_day_windows_never_use_the_utc_boundary() {
+        let scan = crate::common::prod_scan::Scan::default();
+        let files = crate::common::prod_scan::prod_files(&scan);
+        crate::common::prod_scan::require_volume(&files, 200, 50_000, "用户可见日界锁");
+
+        let mut hits: Vec<String> = Vec::new();
+        for file in &files {
+            for (i, line) in file.lines.iter().enumerate() {
+                if line.contains("::today_utc()") {
+                    hits.push(format!("{}:{} {}", file.rel, i + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "以下位置仍在用 UTC 日界（用户可见的\"今日/近 N 天\"必须走 today_local + \
+             local_day_start_utc，分桶走 day_bucket_sql / local_day_key）：\n{}",
+            hits.join("\n")
+        );
+
+        // 正向自证：口径函数确实存在且被判据覆盖面内（防止"锁扫的是空集而没人发现"）
+        assert!(
+            files
+                .iter()
+                .any(|f| f.rel == "src/common/datetime.rs"
+                    && f.text().contains("pub fn today_local(")),
+            "扫描面里看不到 today_local 的定义 ⇒ 采集口径失效"
         );
     }
 }

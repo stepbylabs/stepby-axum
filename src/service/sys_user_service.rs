@@ -1993,12 +1993,12 @@ impl SysUserService {
         validate_password_complexity(&dto.password).map_err(|e| ServiceError::bad_request(&e))?;
 
         // 用户名查重（含已软删除的，避免恢复后冲突）
-        let exists = self.user_repo.find_by_user_name(&dto.user_name).await?;
-        if exists.is_some() {
-            return Err(ServiceError::bad_request(&crate::tr!(
-                "error.user.name_duplicate"
-            )));
-        }
+        //
+        // b346：查重必须与"插入主行"在同一把闸内（原实现位置在 `acquire_rbac_bind` **之前**，
+        // 两个并发同名创建都能通过预检，后者靠 `uk_sys_user_name` 兜底——结果正确，但白付了
+        // 一次 Argon2（spawn_blocking，约百毫秒 CPU）与一次租户配额事务后才回滚）。
+        // 这里只搬位置、不搬 Argon2：hash 留在闸外是为了不让"创建用户"整体串行化
+        // （批量导入会逐条走本函数），同名并发极罕见，多算一次 hash 的代价远小于锁内做 CPU 密集活。
 
         // Argon2 hash 是 CPU 密集型同步操作，用 spawn_blocking 包裹避免阻塞 Tokio runtime（P0-31）
         let password_for_hash = dto.password.clone();
@@ -2020,6 +2020,18 @@ impl SysUserService {
         // 抢闸之前可能已被并发删除，那种"先校验后抢闸"等于把同一竞态又搬回闸外。
         // 闸覆盖「角色/岗位/部门校验 → 插入主行 → 写三类关联 → 提交」。
         let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+        // b346：查重进闸（双检）。闸外的预检只是"提前失败"，真正决定唯一性的是这里——
+        // 否则两个并发同名创建会各自通过预检、各自算完 hash、各自进事务，后到者才撞唯一索引。
+        if self
+            .user_repo
+            .find_by_user_name(&dto.user_name)
+            .await?
+            .is_some()
+        {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.user.name_duplicate"
+            )));
+        }
         // 越权防护：不允许跨租户授角色 / 绑定兼职部门 / 绑定岗位
         self.ensure_roles_tenant_allowed(operator_tid, dto.role_ids.as_deref())
             .await?;

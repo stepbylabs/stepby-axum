@@ -16,10 +16,6 @@ use crate::repository::base::BaseRepository;
 
 /// 一天的起始时刻（00:00:00）常量
 ///
-/// 用于按日聚合统计时构造 `NaiveDateTime` 边界，避免重复 `and_hms_opt(0, 0, 0).unwrap()`。
-/// NaiveTime::MIN 等价于 00:00:00，是 const 上下文可用的常量。
-const MIDNIGHT: chrono::NaiveTime = chrono::NaiveTime::MIN;
-
 /// 被删窗口统计（锚点登记前置查询结果，批次十九）
 #[derive(Debug, Clone)]
 pub struct DeleteWindowStats {
@@ -585,13 +581,25 @@ impl SysOperLogRepository {
         use chrono::Duration;
         use std::collections::HashMap;
 
-        let today = crate::common::datetime::today_utc();
+        // b346：日界与分桶都改按**本地**自然日（与列表日期筛选同源）。
+        // 改造前下界用 today_utc()、分桶用 UTC 的 oper_time ⇒ 窗口是「北京 08:00 … 次日 08:00」，
+        // 且每天 08:00 换日，趋势图与"今日"卡片、与列表筛选三者互不相同。
+        let today = crate::common::datetime::today_local();
         let start_date = today - Duration::days(days - 1);
-        let begin_time = start_date.and_time(MIDNIGHT);
+        let begin_time =
+            crate::common::datetime::local_day_start_utc(start_date).ok_or_else(|| {
+                DbErr::Exec(RuntimeErr::Internal(
+                    "本地日界换算失败（时区数据缺失）".to_string(),
+                ))
+            })?;
 
-        // 单次聚合查询：按日期分组统计成功/失败数
+        // 单次聚合查询：按本地日期分组统计成功/失败数
         let db = self.base.db();
         let backend = db.get_database_backend();
+        let bucket = crate::common::datetime::day_bucket_sql(
+            crate::common::datetime::SqlDialect::of(backend),
+            "oper_time",
+        );
 
         // 租户过滤后缀（`t IN (tenant_id, target_tenant_id)` 单占位符，便于三方言复用）
         let tenant_clause = match (backend, tenant_scope) {
@@ -604,30 +612,17 @@ impl SysOperLogRepository {
             values.push(t.into());
         }
 
-        let sql = match backend {
-            DatabaseBackend::Sqlite => format!(
-                "SELECT strftime('%Y-%m-%d', oper_time) AS d, \
-                 SUM(CASE WHEN status='0' THEN 1 ELSE 0 END) AS success, \
-                 SUM(CASE WHEN status='1' THEN 1 ELSE 0 END) AS fail \
-                 FROM sys_oper_log WHERE oper_time >= ?{tenant_clause} \
-                 GROUP BY d ORDER BY d ASC"
-            ),
-            DatabaseBackend::Postgres => format!(
-                "SELECT TO_CHAR(oper_time, 'YYYY-MM-DD') AS d, \
-                 SUM(CASE WHEN status='0' THEN 1 ELSE 0 END) AS success, \
-                 SUM(CASE WHEN status='1' THEN 1 ELSE 0 END) AS fail \
-                 FROM sys_oper_log WHERE oper_time >= $1{tenant_clause} \
-                 GROUP BY d ORDER BY d ASC"
-            ),
-            DatabaseBackend::MySql => format!(
-                "SELECT DATE_FORMAT(oper_time, '%Y-%m-%d') AS d, \
-                 SUM(CASE WHEN status='0' THEN 1 ELSE 0 END) AS success, \
-                 SUM(CASE WHEN status='1' THEN 1 ELSE 0 END) AS fail \
-                 FROM sys_oper_log WHERE oper_time >= ?{tenant_clause} \
-                 GROUP BY d ORDER BY d ASC"
-            ),
-            backend => unreachable!("unknown backend: {backend:?}"),
+        let placeholder = match backend {
+            DatabaseBackend::Postgres => "$1",
+            _ => "?",
         };
+        let sql = format!(
+            "SELECT {bucket} AS d, \
+             SUM(CASE WHEN status='0' THEN 1 ELSE 0 END) AS success, \
+             SUM(CASE WHEN status='1' THEN 1 ELSE 0 END) AS fail \
+             FROM sys_oper_log WHERE oper_time >= {placeholder}{tenant_clause} \
+             GROUP BY {bucket} ORDER BY d ASC"
+        );
 
         let rows = db
             .query_all_raw(Statement::from_sql_and_values(backend, sql, values))

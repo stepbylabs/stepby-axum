@@ -175,20 +175,19 @@ pub async fn permission_middleware(
         .get_permissions_by_user_id(user_id)
         .await?;
 
-    // 5. 超管短路：权限列表含 `*:*:*` 时放行
-    //    Tier-S #3：仅对非 PAT 生效——PAT 即使属主为超管，也必须受自身 scope 约束，
-    //    否则细粒度 scope 形同虚设。
+    // 5. 超管语义（b346 收口）：**不再有独立的短路分支，也不在这里判断"是不是超管"**。
+    //
+    // 改造前这里有一条 `if !is_pat && is_superadmin { return Ok(next.run(req).await) }`——
+    // 与第 6 步的谓词当时等价（`*:*:*` 在 `effective_perm_allows` 内部已命中），所以行为
+    // 上看不出问题；但它留下了一条**绕过单一事实源的路径**：任何人把第 6 步的谓词改严
+    // （例如给 PAT 增加维度约束、给超管加租户边界），第 5 步的早退就会原样放行，
+    // 成为无人复审的后门。这正是 b320 "谓词收敛到单一事实源"要消灭的形状，
+    // 只是当时只改了第 6 步、把这条早退留了下来。
+    //
+    // 连"本请求是不是超管"这个判断本身也一并交出：留着它（哪怕只喂日志）就会成为
+    // 下一轮形状锁要抓的裸判定，而"超管"这个概念只应在 `effective_perm_allows` 内存在。
+    // 超管语义由该函数的单测钉住（`effective_perm_allows_non_pat_superadmin_*`）。
     let is_pat = claims.pat_scopes.is_some();
-    let is_superadmin = permissions.iter().any(|p| p == "*:*:*");
-    if !is_pat && is_superadmin {
-        tracing::debug!(
-            user_id,
-            method = %method,
-            path = ?matched_path,
-            "超管访问放行"
-        );
-        return Ok(next.run(req).await);
-    }
 
     // 6. 权限匹配（b320：谓词收敛到 effective_perm_allows 单一事实源——
     //    用户维度超管或显式命中；PAT 额外要求 scope 按段通配覆盖，取交集）
