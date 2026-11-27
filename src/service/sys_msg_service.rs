@@ -131,7 +131,10 @@ fn render_template(template: &str, params: &HashMap<String, String>) -> String {
     render_template_with_missing(template, params).0
 }
 
-/// [`render_template`] 的**可归因**版本：同时返回模板里出现、但 `params` 没提供的占位符。
+/// `render_template` 的**可归因**版本：同时返回模板里出现、但 `params` 没提供的占位符。
+///
+/// 注意文档里不写 intra-doc 链接：同名的旧包装是 `#[cfg(test)]`，非测试构建的 rustdoc
+/// 看不到它，写 `[`render_template`]` 会变成破链（docgate 判红）。
 ///
 /// 为什么需要：缺参时旧实现把占位符替换成空串（"验证码：{{code}}" → "验证码："），
 /// 消息**照常发出**且落 `status='0'` 成功——短信/邮件不可撤回，管理端却在日志里
