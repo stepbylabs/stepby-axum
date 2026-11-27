@@ -1507,52 +1507,64 @@ async fn probe_columns_via_temp_view(
         "__rs_probe_{}",
         uuid::Uuid::new_v4().to_string().replace('-', "")
     );
-    let create = format!("CREATE TEMPORARY VIEW {probe_name} AS {sql_template}");
+    // b355：MySQL 没有 `CREATE TEMPORARY VIEW`（语法错误 ⇒ 探针在 MySQL 上必然 None，
+    // `SELECT *` 永远落到词法推断只推出 `col1`）。MySQL 分支改用 **TEMPORARY TABLE**：
+    // 会话级对象（事务内不隐式提交，b343 的同连接前提照样成立）、`SHOW COLUMNS` 可读；
+    // `AS {模板} LIMIT 0` 建 0 行表——LIMIT 0 由优化器短路，不执行全查询。
+    // 读列/清理语句随对象类型分派（TEMPORARY TABLE 必须 DROP TABLE）。
+    let (create_sql, read_sql, drop_sql, label) = match backend {
+        sea_orm::DatabaseBackend::Sqlite => (
+            format!("CREATE TEMPORARY VIEW {probe_name} AS {sql_template}"),
+            format!("PRAGMA table_info({probe_name})"),
+            format!("DROP VIEW IF EXISTS {probe_name}"),
+            "name",
+        ),
+        sea_orm::DatabaseBackend::MySql => (
+            format!(
+                "CREATE TEMPORARY TABLE {probe_name} AS {} LIMIT 0",
+                crate::common::dataset_sql::strip_trailing_semicolon(sql_template)
+            ),
+            format!("SHOW COLUMNS FROM {probe_name}"),
+            format!("DROP TABLE IF EXISTS {probe_name}"),
+            "Field",
+        ),
+        _ => (
+            format!("CREATE TEMPORARY VIEW {probe_name} AS {sql_template}"),
+            format!(
+                "SELECT column_name FROM information_schema.columns WHERE table_name = '{probe_name}' \
+                 ORDER BY ordinal_position"
+            ),
+            format!("DROP VIEW IF EXISTS {probe_name}"),
+            "column_name",
+        ),
+    };
     // 三条语句必须同一连接：事务把连接钉住（TEMP VIEW 会话级语义的成立前提）。
     let txn = db.begin().await.ok()?;
     if txn
-        .execute_raw(sea_orm::Statement::from_string(backend, create))
+        .execute_raw(sea_orm::Statement::from_string(backend, create_sql))
         .await
         .is_err()
     {
         return None;
     }
-    let read_sql = match backend {
-        sea_orm::DatabaseBackend::Sqlite => {
-            format!("PRAGMA table_info({probe_name})")
-        }
-        _ => format!(
-            "SELECT column_name FROM information_schema.columns WHERE table_name = '{probe_name}' \
-             ORDER BY ordinal_position"
-        ),
-    };
     let rows = txn
         .query_all_raw(sea_orm::Statement::from_string(backend, read_sql))
         .await
         .ok()?;
-    // 显式清理（TEMP 视图随连接归还自动消失，但池化连接复用——必须主动 DROP）。
+    // 显式清理（TEMP 对象随连接归还自动消失，但池化连接复用——必须主动 DROP）。
     // ⚠️ 必须 `.await`（clippy::let_underscore_future 实证）：裸 `let _ =` 创建 future 后
-    // 立即丢弃 ⇒ DROP 语句**从未发往数据库**，池化连接携带残留临时视图归还——
+    // 立即丢弃 ⇒ DROP 语句**从未发往数据库**，池化连接携带残留临时对象归还——
     // "池化连接必须主动清"的意图此前从未真正生效。清理失败不阻断探针（列已取到）。
     let _drop_result = txn
-        .execute_raw(sea_orm::Statement::from_string(
-            backend,
-            format!("DROP VIEW IF EXISTS {probe_name}"),
-        ))
+        .execute_raw(sea_orm::Statement::from_string(backend, drop_sql))
         .await;
     // 事务提交：TEMP VIEW 是会话级对象、DDL 不写用户表，提交只为归还连接并结束事务上下文。
     let _ = txn.commit().await;
     let mut cols = Vec::with_capacity(rows.len());
-    // 列标签由上面那条 SQL 决定，不是由"挨个试到成功"决定：SQLite 的 `PRAGMA table_info`
-    // 把列名放在 `name`，而 `SELECT column_name …` 的结果标签就是写下去的 `column_name`
-    // （MySQL 用表达式文本作标签，PG 折叠成小写）。此前这里还兜底试了一次 `COLUMN_NAME`
-    // ——那条别名在本函数产出的 SQL 上**结构上不可能出现**，它唯一的作用是给三次 `.ok()`
-    // 提供借口：把"这一列根本不存在"与"驱动解不出这一列"折成同一个 `None`，于是
-    // **少掉几列**这件事既不进界面也不进日志，报表设计器显示的字段清单与真表不符而零信号。
-    let label = match backend {
-        sea_orm::DatabaseBackend::Sqlite => "name",
-        _ => "column_name",
-    };
+    // 列标签由分派出的读列 SQL 决定（SQLite=PRAGMA 的 `name` / MySQL=SHOW COLUMNS 的
+    // `Field` / PG=information_schema 的 `column_name`）。此前这里还兜底试了一次
+    // `COLUMN_NAME`——那条别名在本函数产出的 SQL 上结构上不可能出现，把"这一列根本
+    // 不存在"与"驱动解不出"折成同一个 None ⇒ 少掉几列零信号（b343 已立案删除）。
     for (index, row) in rows.iter().enumerate() {
         match crate::common::raw_cell::optional_str(row, label) {
             Ok(Some(name)) if !name.is_empty() => cols.push(name),
@@ -2286,6 +2298,23 @@ mod tests {
         assert!(
             body.contains("取到 0 列") && body.contains("tracing::warn"),
             "0 列必须与合法空列分开留痕"
+        );
+        // b355：MySQL 分支——`CREATE TEMPORARY VIEW` 在 MySQL 是语法错误（探针必然
+        // None ⇒ `SELECT *` 只推出 col1），必须走 TEMPORARY TABLE + SHOW COLUMNS。
+        // 变异实证：删掉 MySql 臂 ⇒ 以下断言红。
+        for stmt in [
+            "CREATE TEMPORARY TABLE",
+            "SHOW COLUMNS FROM",
+            "DROP TABLE IF EXISTS",
+            "\"Field\"",
+        ] {
+            assert!(body.contains(stmt), "MySQL 探针分支缺语句：{stmt}");
+        }
+        // MySQL 的 LIMIT 0 追加必须先剥尾分号（校验器放行 `SELECT …;`，直接拼接
+        // 会让 CREATE 语句变成两条 ⇒ MySQL 报语法错）。
+        assert!(
+            body.contains("strip_trailing_semicolon(sql_template)"),
+            "MySQL TEMPORARY TABLE 追加 LIMIT 0 前必须剥尾分号"
         );
     }
 

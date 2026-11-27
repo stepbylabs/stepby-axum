@@ -433,22 +433,24 @@ pub(crate) fn build_app_with_embedded_mode(state: Arc<AppState>, embedded_mode: 
             crate::middleware::request_timeout::request_timeout_guard,
         ))
         // 可观测性监控中间件（metrics + 慢请求）：
-        // 置于 request_id 之内、Timeout 之外，既能在 request span 作用域内测量，
-        // 又能覆盖到真实处理耗时（含 Timeout 以内的全部中间件 + handler）。
+        // b355 层序调整后位于 request_id **之外**、locale **之内**：既能在 request span
+        // 作用域外统计全部流量（含 uri_length_guard 的 414/431 短路），
+        // 又覆盖到真实处理耗时（Timeout 以内的全部中间件 + handler）。
         // 注意：位于全局 layer，故 /health、/metrics 等公开端点同样被统计。
-        .layer(axum::middleware::from_fn(monitoring_middleware))
         .layer(axum::middleware::from_fn(request_id_middleware))
         // 请求行 / 请求头长度上限（批七十四 B2 起，批七十五 B7 扩到请求头）：挂在 locale
-        // **之内**（写在 locale 之前 ⇒ locale 已协商完，414/431 的 msg 是本地化的——这一条
+        // **之内**（locale 在更外层 ⇒ 414/431 的 msg 是本地化的——这一条
         // 由 `integration_tests::i18n_keys::middleware_rejection_messages_follow_negotiated_locale`
-        // 在真机上取证，不再只是注释），挂在 request_id **之外**（写在其后 ⇒ 被拒请求
+        // 在真机上取证，不再只是注释），挂在 request_id **之外**（在其内层 ⇒ 被拒请求
         // 不生成 trace_id）。后者是刻意取舍：这类请求本就是异常流量，且超长 URL 不应
-        // 被复制进任何链路标识；拒绝本身以 414/431 计入全局 HTTP 指标，可观测性不缺席。
+        // 被复制进任何链路标识；拒绝本身经 monitoring 以 414/431 计入全局 HTTP 指标
+        //（b355 层序修正后成立）。
         // `DefaultBodyLimit` 只管请求体，管不到查询串，也管不到请求头。
         .layer(axum::middleware::from_fn_with_state(
             uri_state,
             crate::middleware::uri_limit::uri_length_guard,
         ))
+        .layer(axum::middleware::from_fn(monitoring_middleware))
         // locale 中间件（T-05）：Accept-Language → 协商 → task-local 注入（包裹全部内层，handler/AppError 均可读）
         .layer(axum::middleware::from_fn(locale_middleware))
         // 安全响应头中间件（最外层，确保所有响应都带安全头）

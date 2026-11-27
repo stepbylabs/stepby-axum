@@ -57,11 +57,13 @@ pub async fn monitoring_middleware(req: Request, next: Next) -> Response {
     let method = req.method().clone();
     // 优先路由模板，避免查询参数/动态 ID 导致高基数标签；
     // 归一化 nest 前缀（/prod-api|/dev-api|/stage-api），避免同一路由产生两套指标标签。
-    let path = req
-        .extensions()
-        .get::<MatchedPath>()
-        .map(|m| crate::middleware::normalize_api_prefix(m.as_str()).to_string())
-        .unwrap_or_else(|| req.uri().path().to_string());
+    // b355：fallback/未匹配请求**没有** MatchedPath（axum 只对命中路由注入）——此前
+    // 回落成 raw path 直接做标签 ⇒ 扫描器对任意随机路径的每次探测都会创建一个新
+    // 指标序列（无界基数）。折叠成常量标签：总量/状态码口径保留，路径维度不再膨胀。
+    let path = match req.extensions().get::<MatchedPath>() {
+        Some(m) => crate::middleware::normalize_api_prefix(m.as_str()).to_string(),
+        None => "unmatched".to_string(),
+    };
 
     let resp = next.run(req).await;
 
@@ -77,4 +79,30 @@ pub async fn monitoring_middleware(req: Request, next: Next) -> Response {
         .record(method.as_str(), &path, status, duration.as_millis() as u64);
 
     resp
+}
+
+#[cfg(test)]
+mod layer_shape_locks {
+    /// b355：metrics 路径标签的无界基数防线——`MatchedPath` 缺失（fallback/未匹配，
+    /// axum 不对 fallback 注入）必须折叠成 `"unmatched"` 常量，不得回落 raw path
+    ///（扫描器对任意随机路径的每次探测都会创建一个新指标序列）。
+    /// 变异实证：把 None 臂改回 `req.uri().path()` ⇒ 两断言红。
+    #[test]
+    fn monitoring_path_label_collapses_unmatched_requests() {
+        let text = crate::common::prod_scan::prod_file(
+            "src/observability/mod.rs",
+            &crate::common::prod_scan::Scan::default(),
+        )
+        .text();
+        let body = crate::common::prod_scan::fn_body(&text, "pub async fn monitoring_middleware(")
+            .expect("monitoring_middleware 必须存在且花括号闭合");
+        assert!(
+            body.contains(r#""unmatched".to_string()"#),
+            "MatchedPath 缺失必须折叠成 unmatched 常量标签"
+        );
+        assert!(
+            !body.contains("req.uri().path()"),
+            "不得回落 raw path 做 metrics 标签（无界基数）"
+        );
+    }
 }
