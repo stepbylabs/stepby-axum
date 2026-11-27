@@ -886,6 +886,44 @@ impl AuthService {
             ));
         }
 
+        // b354：防重放。30s 步长 × skew 1 ⇒ 一个 code 在 ±90s 窗口内持续有效，此前校验
+        // 通过后不消耗——窃得密码 + 嗅探到验证码的攻击者可在窗口内反复登录。原子认领
+        //（`set_nx_ex`，b129 既有原子原语）：抢不到 = 该 code 已被消费，按验证码错误
+        // 同分支处理（计数 + 1003），让嗅探重放在第一次复用即失效。
+        let used_key = format!("totp:used:{}:{}", user.user_id, code);
+        let claimed = store
+            .set_nx_ex(&used_key, "1", 90)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, user_id = user.user_id, "TOTP 重放认领写入失败（fail-closed 503）");
+                ServiceError::new(503, crate::tr!("error.auth.auth_unavailable"))
+            })?;
+        if !claimed {
+            store
+                .incr_with_ttl(&fail_key, u64::try_from(TOTP_FAIL_TTL).unwrap_or(0))
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "TOTP 重放失败计数写入失败");
+                    ServiceError::new(503, crate::tr!("error.auth.auth_unavailable"))
+                })?;
+            self.write_login_log_best_effort(
+                ctx,
+                "1",
+                &crate::tr!("log.auth.totp_failed"),
+                user.tenant_id,
+                user.user_id,
+            )
+            .await;
+            tracing::warn!(
+                user_id = user.user_id,
+                "TOTP 验证码命中重放（窗口内已被消费）"
+            );
+            return Err(ServiceError::new(
+                1003,
+                crate::tr!("error.totp.code_invalid"),
+            ));
+        }
+
         // 验证通过：清除失败计数（best-effort，失败不阻断登录）
         // 清除失败会使下次失败累计在旧计数上，更早触发锁定 → 需可观测
         if let Err(e) = store.del(&[fail_key]).await {

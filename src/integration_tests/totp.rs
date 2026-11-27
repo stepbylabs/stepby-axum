@@ -15,6 +15,7 @@
 use super::TestContext;
 use axum::http::Method;
 use totp_rs::{Algorithm, Builder, Secret};
+use tower::ServiceExt;
 
 // `CONFIG_ENC_KEY` 由 harness 在 `TEST_ENV.call_once` 里统一注入（见 `mod.rs`）。
 // 这里原先还有一次 `ensure_config_enc_key()` 写**另一个**值——环境是进程共享的，
@@ -403,4 +404,103 @@ async fn test_totp_verify_lockout_is_429_with_retry_after() {
         !keys.is_empty(),
         "清理面扫到 0 个键 ⇒ 失败计数键族命名变了，本用例的复原形同虚设"
     );
+}
+
+/// b354：登录 TOTP 验证码防重放——同一验证码在 ±90s 窗口内只能成功登录一次。
+/// 此前 `check_current` 通过后不消耗验证码，窃得密码 + 嗅探到验证码的攻击者
+/// 可在窗口内反复登录。复现面走 /login（auth_service 的校验点）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_totp_login_code_is_single_use() {
+    let ctx = TestContext::new().await;
+
+    // 1. 为 admin 启用 TOTP（自助面全链路：setup → verify）
+    let v = ctx
+        .post_json("/system/user/totp/setup", serde_json::json!({}))
+        .await;
+    let secret = v["data"]["secret"]
+        .as_str()
+        .expect("setup 应返回 secret")
+        .to_string();
+    let correct = generate_totp_code(&secret);
+    let v = ctx
+        .post_json(
+            "/system/user/totp/verify",
+            serde_json::json!({ "code": correct, "secret": secret }),
+        )
+        .await;
+    assert_eq!(v["code"], 200, "verify 应成功启用 TOTP，实际: {v}");
+
+    // 2. 取 admin 的 userId（登录侧 used 键按 uid 分片）
+    let v = ctx.get_json("/getInfo").await;
+    let uid = v["user"]["userId"].as_i64().expect("getInfo 应下发 userId");
+
+    // 3. 裸登录（无 TOTP 验证码）→ 业务码 1003（需要 TOTP 验证码）
+    let raw_login = |code: &str| {
+        let body = serde_json::json!({
+            "username": "admin",
+            "password": "admin123",
+            "code": "",
+            "uuid": "",
+            "totpCode": code
+        })
+        .to_string();
+        super::login_request(std::net::IpAddr::from([127, 0, 0, 1]), &body)
+    };
+    let resp = ctx
+        .app
+        .clone()
+        .oneshot(raw_login(""))
+        .await
+        .expect("裸登录请求执行失败");
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("读取裸登录响应失败");
+    let v: serde_json::Value = serde_json::from_slice(&body).expect("裸登录响应 JSON 解析失败");
+    assert_eq!(
+        v["code"], 1003,
+        "未提供 TOTP 验证码应返回业务码 1003，实际: {v}"
+    );
+
+    // 4. 带正确验证码登录 → 成功签发 token
+    let resp = ctx
+        .app
+        .clone()
+        .oneshot(raw_login(&correct))
+        .await
+        .expect("TOTP 登录请求执行失败");
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("读取 TOTP 登录响应失败");
+    let v: serde_json::Value = serde_json::from_slice(&body).expect("TOTP 登录响应解析失败");
+    assert_eq!(v["code"], 200, "正确验证码登录应成功，实际: {v}");
+    assert!(v["token"].as_str().is_some(), "登录成功应签发 token");
+
+    // 5. 同一验证码再次登录 → 1003（重放被拒——修复前窗口内可无限复用）
+    let resp = ctx
+        .app
+        .clone()
+        .oneshot(raw_login(&correct))
+        .await
+        .expect("TOTP 重放登录请求执行失败");
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("读取 TOTP 重放响应失败");
+    let v: serde_json::Value = serde_json::from_slice(&body).expect("重放响应解析失败");
+    assert_eq!(
+        v["code"], 1003,
+        "同一验证码第二次登录必须被拒（防重放），实际: {v}"
+    );
+
+    // 6. 复原：关闭 TOTP，避免同 Redis 槽位后续用例被 enabled 键影响
+    let v = ctx
+        .post_json(
+            "/system/user/totp/disable",
+            serde_json::json!({ "password": "admin123", "code": generate_totp_code(&secret) }),
+        )
+        .await;
+    assert_eq!(
+        v["code"], 200,
+        "disable 应成功（TTL 收敛前的显式复原），实际: {v}"
+    );
+    let _ = uid;
 }
