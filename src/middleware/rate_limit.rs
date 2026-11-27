@@ -166,6 +166,18 @@ impl RateLimiter {
             let idle_threshold = Duration::from_secs(MAX_IDLE_SECS);
             buckets.retain(|_, bucket| now.duration_since(bucket.last_refill) <= idle_threshold);
         }
+        // b349：绝对硬顶——`trusted_proxies` 配置下限流身份取自 XFF（客户端可控），
+        // 伪造 XFF 每请求一个新键 ⇒ local 档 HashMap 以请求速率线性增长
+        //（惰性清理只回收 30 分钟未访问的桶，稳态规模 = 最近 30 分钟新键数，
+        // 千 rps × 1800s ≈ 180 万条目）。超 10 万桶即异常信号：fail-closed 拒绝
+        // **新键**（存量为既有用户保留），宁可误伤此刻的新客户端也不让内存攻击
+        // 得逞——正常部署远达不到该量级。Redis 档键自带 TTL 不受此害，
+        // 配额绕过面由部署语义收口（trusted_proxies 仅当反代重写 XFF 时可启用，
+        // 见 config.toml.example 与 deploy/README.md §7）。
+        const ABSOLUTE_MAX_BUCKETS: usize = 100_000;
+        if buckets.len() >= ABSOLUTE_MAX_BUCKETS && !buckets.contains_key(key) {
+            return (false, 60);
+        }
 
         let bucket = buckets.entry(key.to_string()).or_insert(TokenBucket {
             tokens: config.capacity as f64,
@@ -662,5 +674,33 @@ mod tests {
         };
         assert_eq!(redis_bucket_ttl_ms(cfg, 120), 120_000);
         assert_eq!(redis_bucket_ttl_ms(cfg, 0), 1_000);
+    }
+}
+#[cfg(test)]
+mod hard_cap_tests {
+    use super::*;
+
+    /// b349：local 档桶绝对硬顶——伪造 XFF 每请求一个新键的内存攻击在
+    /// 10 万桶处 fail-closed（新键拒绝、存量桶保留）。可证伪：删掉硬顶分支
+    /// 本用例必红（超限后的新键会成功建桶放行）。
+    #[test]
+    fn local_buckets_reject_new_keys_beyond_absolute_cap() {
+        let limiter = RateLimiter::new();
+        let cfg = RateLimitConfig {
+            capacity: 10,
+            refill_per_second: 1.0,
+        };
+        for i in 0..100_000u32 {
+            let key = format!("cap:{i}");
+            let (allowed, _) = limiter.try_acquire_with_retry_after(&key, cfg);
+            assert!(allowed, "常规量级新键必须放行（cap:{i}）");
+        }
+        // 超硬顶后的**新键**一律拒绝（fail-closed，Retry-After 提示 60s）
+        let (allowed, retry_after) = limiter.try_acquire_with_retry_after("cap:new-overflow", cfg);
+        assert!(!allowed, "超 10 万桶的新键必须 fail-closed 拒绝");
+        assert!(retry_after > 0);
+        // **存量桶**不受硬顶影响（老用户继续可用）
+        let (allowed, _) = limiter.try_acquire_with_retry_after("cap:0", cfg);
+        assert!(allowed, "既有桶必须保留可用（硬顶只拒新键）");
     }
 }

@@ -125,7 +125,17 @@ impl StorageBackend for LocalBackend {
                     return Ok(Vec::new());
                 }
                 let mut result = Vec::new();
+                // b349：列举硬顶——文件管理页每次分页请求都触发**全目录枚举**，
+                // 分片上传长期积累数万文件后 O(n) 退化（每开一页都全量读 + 排序）。
+                // 超 1 万条截断并 WARN（fail-safe：返回前 1 万条保证页面可用，
+                // 完整清单指引走运维清理；不静默——运维需要知道列举被截断）。
+                const MAX_LIST_ENTRIES: usize = 10_000;
+                let mut truncated = false;
                 for entry in std::fs::read_dir(&dir)? {
+                    if result.len() >= MAX_LIST_ENTRIES {
+                        truncated = true;
+                        break;
+                    }
                     let Ok(entry) = entry else { continue };
                     let Ok(meta) = entry.metadata() else { continue };
                     if !meta.is_file() {
@@ -139,6 +149,13 @@ impl StorageBackend for LocalBackend {
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
                     result.push((name, size, modified));
+                }
+                if truncated {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        limit = MAX_LIST_ENTRIES,
+                        "文件列举达到硬顶被截断（目录长期未清理或分片上传堆积），文件管理页仅展示前 {MAX_LIST_ENTRIES} 条"
+                    );
                 }
                 Ok(result)
             },

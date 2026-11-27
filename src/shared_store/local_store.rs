@@ -560,61 +560,83 @@ impl SharedStore for LocalStore {
     /// - 键不存在（或已过期）返回 -1 且不落行（对齐 Redis DECR 空键返回 -1、随后被 DEL 消失的语义）；
     /// - 串行化说明：同 set_nx_ex/consume 范式，SQLite 串行写天然安全；
     ///   MySQL/PG 下同键并发 DECR 由单条 UPDATE/DELETE 的行锁保证原子。
+    /// 连接计数递减（b349 CAS 化：与 `try_incr_once` 同族——原 SELECT→Rust 算→
+    /// UPDATE 字面量回写在并发下互相覆盖，连接断开事件被吞 ⇒ 计数虚高泄漏槽位）。
+    /// 旧值比对 CAS 失败即回滚重读；decr 是"必须收敛"的计数语义（connect/disconnect
+    /// 一一配对），重试上限放宽到 8 轮，耗尽 fail-closed 报错（调用方按存储故障处置）。
     async fn decr(&self, key: &str) -> Result<i64, StoreError> {
-        let txn = self.db.begin().await.map_err(|e| StoreError::backend(&e))?;
-        let row = txn
-            .query_one_raw(self.stmt(
-                "SELECT kv_value, expire_at FROM sys_shared_kv WHERE kv_key = ?",
-                vec![key.to_owned().into()],
-            ))
-            .await
-            .map_err(|e| StoreError::backend(&e))?;
-        let cur: i64 = match row {
-            None => {
-                txn.commit().await.map_err(|e| StoreError::backend(&e))?;
-                return Ok(-1);
-            }
-            Some(r) => {
-                let exp: Option<i64> = r
-                    .try_get::<Option<i64>>("", "expire_at")
-                    .map_err(|e| StoreError::backend(&e))?;
-                if is_expired(exp) {
-                    // 过期行 = 键已消失（Redis 键自然过期语义）：按空键 -1 返回并顺带删行
-                    txn.execute_raw(self.stmt(
-                        "DELETE FROM sys_shared_kv WHERE kv_key = ?",
-                        vec![key.to_owned().into()],
-                    ))
-                    .await
-                    .map_err(|e| StoreError::backend(&e))?;
+        const MAX_CAS_RETRY: usize = 8;
+        // b349 形状锁约束：事务内删除/更新的错误必须以内联 `map_err(|e| StoreError::backend(&e))?`
+        // 直上抛（expired_purge 锁的文本判据钉住该形态——事务结局与删除结局不得脱钩），
+        // 不得提取共享闭包变量改变形状。
+        for _ in 0..MAX_CAS_RETRY {
+            let txn = self.db.begin().await.map_err(|e| StoreError::backend(&e))?;
+            let row = txn
+                .query_one_raw(self.stmt(
+                    "SELECT kv_value, expire_at FROM sys_shared_kv WHERE kv_key = ?",
+                    vec![key.to_owned().into()],
+                ))
+                .await
+                .map_err(|e| StoreError::backend(&e))?;
+            let cur: i64 = match row {
+                None => {
                     txn.commit().await.map_err(|e| StoreError::backend(&e))?;
                     return Ok(-1);
                 }
-                let val: String = r
-                    .try_get::<String>("", "kv_value")
-                    .map_err(|e| StoreError::backend(&e))?;
-                val.parse::<i64>().map_err(|_| {
-                    StoreError::Corrupted(format!("decr：键 {key} 的值非整数: {val}"))
-                })?
+                Some(r) => {
+                    let exp: Option<i64> = r
+                        .try_get::<Option<i64>>("", "expire_at")
+                        .map_err(|e| StoreError::backend(&e))?;
+                    if is_expired(exp) {
+                        // 过期行 = 键已消失（Redis 键自然过期语义）：按空键 -1 返回并顺带删行
+                        txn.execute_raw(self.stmt(
+                            "DELETE FROM sys_shared_kv WHERE kv_key = ?",
+                            vec![key.to_owned().into()],
+                        ))
+                        .await
+                        .map_err(|e| StoreError::backend(&e))?;
+                        txn.commit().await.map_err(|e| StoreError::backend(&e))?;
+                        return Ok(-1);
+                    }
+                    let val: String = r
+                        .try_get::<String>("", "kv_value")
+                        .map_err(|e| StoreError::backend(&e))?;
+                    val.parse::<i64>().map_err(|_| {
+                        StoreError::Corrupted(format!("decr：键 {key} 的值非整数: {val}"))
+                    })?
+                }
+            };
+            let new = cur.saturating_sub(1);
+            let cas = if new <= 0 {
+                // 归零即删行：CAS 条件同样要带旧值（并发 in/decr 交错时只有赢家删除）
+                txn.execute_raw(self.stmt(
+                    "DELETE FROM sys_shared_kv WHERE kv_key = ? AND kv_value = ?",
+                    vec![key.to_owned().into(), cur.to_string().into()],
+                ))
+                .await
+                .map_err(|e| StoreError::backend(&e))?
+            } else {
+                txn.execute_raw(self.stmt(
+                    "UPDATE sys_shared_kv SET kv_value = ? WHERE kv_key = ? AND kv_value = ?",
+                    vec![
+                        new.to_string().into(),
+                        key.to_owned().into(),
+                        cur.to_string().into(),
+                    ],
+                ))
+                .await
+                .map_err(|e| StoreError::backend(&e))?
+            };
+            if cas.rows_affected() == 1 {
+                txn.commit().await.map_err(|e| StoreError::backend(&e))?;
+                return Ok(new);
             }
-        };
-        let new = cur - 1;
-        if new <= 0 {
-            txn.execute_raw(self.stmt(
-                "DELETE FROM sys_shared_kv WHERE kv_key = ?",
-                vec![key.to_owned().into()],
-            ))
-            .await
-            .map_err(|e| StoreError::backend(&e))?;
-        } else {
-            txn.execute_raw(self.stmt(
-                "UPDATE sys_shared_kv SET kv_value = ? WHERE kv_key = ?",
-                vec![new.to_string().into(), key.to_owned().into()],
-            ))
-            .await
-            .map_err(|e| StoreError::backend(&e))?;
+            // CAS 落空：并发改写，回滚重读重试
+            let _ = txn.rollback().await;
         }
-        txn.commit().await.map_err(|e| StoreError::backend(&e))?;
-        Ok(new)
+        Err(StoreError::Backend(format!(
+            "decr：键 {key} 连续 CAS 竞争未收敛"
+        )))
     }
 
     /// 续期既有键（连接计数专用，见 trait 契约）：UPDATE expire_at，行不存在或已过期
@@ -1024,66 +1046,96 @@ impl LocalStore {
         }
     }
 
-    /// incr_with_ttl 单次尝试（返回 UniqueConflict 供上层重试）
+    /// incr_with_ttl 单次尝试（返回 UniqueConflict 供上层重试）。
+    ///
+    /// b349：原实现是 SELECT → Rust 计算 → UPDATE 字面量回写——两个并发事务
+    /// 在 REPEATABLE READ / READ COMMITTED 下都读到 `cur=0`，各自回写 `1`
+    /// （丢失更新），计数被稀释：登录失败锁定（≤5 次）与 `login_ip` 限流在
+    /// local 档（默认零配置档，生产载体 MySQL/PG 池化连接）下被并发坏密码
+    /// 请求绕过。Redis 档是原子 Lua 不受影响，唯独 local 档的 UPDATE 路径
+    /// 漏了并发防护。修复为**旧值比对 CAS**：`UPDATE ... WHERE kv_value =
+    /// <读到的旧值>`，`rows_affected == 0` 即并发改写，回滚重读重试；连续
+    /// 竞争则 fail-closed 报错（消费方对 `Failed` 的处置是 503，绝不静默
+    /// 放行）。所有 SQL 方言语义一致，不依赖 `kv_value + 1` 的隐式类型转换。
     async fn try_incr_once(&self, key: &str, ttl_secs: u64) -> Result<i64, IncrErr> {
         // 无捕获闭包为 Copy，可反复作为 map_err 的 FnOnce 消费
         let failed = |e: DbErr| IncrErr::Failed(StoreError::backend(&e));
         let now = now_secs();
-        let txn = self.db.begin().await.map_err(failed)?;
-        let row = txn
-            .query_one_raw(self.stmt(
-                "SELECT kv_value, expire_at FROM sys_shared_kv WHERE kv_key = ?",
-                vec![key.to_owned().into()],
-            ))
-            .await
-            .map_err(failed)?;
-        if let Some(r) = row {
-            let val: String = r.try_get::<String>("", "kv_value").map_err(failed)?;
-            let exp: Option<i64> = r.try_get::<Option<i64>>("", "expire_at").map_err(failed)?;
-            if !is_expired(exp) {
-                // 未过期：cur + 1，保留原 expire_at（对齐 Redis INCR 不重置 TTL）
-                let cur = val.parse::<i64>().map_err(|_| {
-                    IncrErr::Failed(StoreError::Corrupted(format!(
-                        "incr_with_ttl：键 {key} 的值非整数: {val}"
-                    )))
-                })?;
-                let new = cur + 1;
-                txn.execute_raw(self.stmt(
-                    "UPDATE sys_shared_kv SET kv_value = ? WHERE kv_key = ?",
-                    vec![new.to_string().into(), key.to_owned().into()],
+        for _ in 0..4u32 {
+            let txn = self.db.begin().await.map_err(failed)?;
+            let row = txn
+                .query_one_raw(self.stmt(
+                    "SELECT kv_value, expire_at FROM sys_shared_kv WHERE kv_key = ?",
+                    vec![key.to_owned().into()],
                 ))
                 .await
                 .map_err(failed)?;
-                txn.commit().await.map_err(failed)?;
-                return Ok(new);
+            if let Some(r) = row {
+                let val: String = r.try_get::<String>("", "kv_value").map_err(failed)?;
+                let exp: Option<i64> = r.try_get::<Option<i64>>("", "expire_at").map_err(failed)?;
+                if !is_expired(exp) {
+                    // 未过期：cur + 1，保留原 expire_at（对齐 Redis INCR 不重置 TTL）
+                    let cur = val.parse::<i64>().map_err(|_| {
+                        IncrErr::Failed(StoreError::Corrupted(format!(
+                            "incr_with_ttl：键 {key} 的值非整数: {val}"
+                        )))
+                    })?;
+                    // saturating：计数器溢出不应 panic（b348 TTL 口径同族）
+                    let new = cur.saturating_add(1);
+                    let cas = txn
+                        .execute_raw(self.stmt(
+                            "UPDATE sys_shared_kv SET kv_value = ? WHERE kv_key = ? AND kv_value = ?",
+                            vec![
+                                new.to_string().into(),
+                                key.to_owned().into(),
+                                val.clone().into(),
+                            ],
+                        ))
+                        .await;
+                    match cas {
+                        Ok(res) if res.rows_affected() == 1 => {
+                            txn.commit().await.map_err(failed)?;
+                            return Ok(new);
+                        }
+                        // 旧值比对落空：并发改写，回滚重读重试
+                        Ok(_) => {
+                            let _ = txn.rollback().await;
+                            continue;
+                        }
+                        Err(e) => return Err(failed(e)),
+                    }
+                }
+                // 已过期：等价键已消失 → 删除后按首次自增处理
+                txn.execute_raw(self.stmt(
+                    "DELETE FROM sys_shared_kv WHERE kv_key = ?",
+                    vec![key.to_owned().into()],
+                ))
+                .await
+                .map_err(failed)?;
             }
-            // 已过期：等价键已消失 → 删除后按首次自增处理
-            txn.execute_raw(self.stmt(
-                "DELETE FROM sys_shared_kv WHERE kv_key = ?",
-                vec![key.to_owned().into()],
-            ))
-            .await
-            .map_err(failed)?;
+            // 首次自增：new = 1 且设置 TTL（RATE_LIMIT_SCRIPT 的 INCR==1 → EXPIRE 分支）
+            let exp = now + ttl_secs as i64;
+            match txn
+                .execute_raw(self.stmt(
+                    "INSERT INTO sys_shared_kv (kv_key, kv_value, expire_at) VALUES (?, ?, ?)",
+                    vec![key.to_owned().into(), "1".to_owned().into(), exp.into()],
+                ))
+                .await
+            {
+                Ok(_) => {
+                    txn.commit().await.map_err(failed)?;
+                    return Ok(1);
+                }
+                Err(e) if is_unique_conflict(&e) => {
+                    let _ = txn.rollback().await;
+                    return Err(IncrErr::UniqueConflict);
+                }
+                Err(e) => return Err(failed(e)),
+            }
         }
-        // 首次自增：new = 1 且设置 TTL（RATE_LIMIT_SCRIPT 的 INCR==1 → EXPIRE 分支）
-        let exp = now + ttl_secs as i64;
-        match txn
-            .execute_raw(self.stmt(
-                "INSERT INTO sys_shared_kv (kv_key, kv_value, expire_at) VALUES (?, ?, ?)",
-                vec![key.to_owned().into(), "1".to_owned().into(), exp.into()],
-            ))
-            .await
-        {
-            Ok(_) => {
-                txn.commit().await.map_err(failed)?;
-                Ok(1)
-            }
-            Err(e) if is_unique_conflict(&e) => {
-                let _ = txn.rollback().await;
-                Err(IncrErr::UniqueConflict)
-            }
-            Err(e) => Err(failed(e)),
-        }
+        Err(IncrErr::Failed(StoreError::Backend(format!(
+            "incr_with_ttl：键 {key} 连续 CAS 竞争未收敛（并发改写过热）"
+        ))))
     }
 }
 
@@ -1496,6 +1548,49 @@ mod tests {
         s.set_ex("k:exp", "5", 0).await.unwrap();
         assert_eq!(s.decr("k:exp").await.unwrap(), -1);
         let _ = std::fs::remove_file(path);
+    }
+
+    /// b349：自增精确计数回归——CAS 在串行下与原实现等价（旧值比对恒命中），
+    /// 20 次自增必须精确收敛到 20（CAS 重试路径误判会少计）。
+    /// 注：SQLite 多连接并发下 sea-orm 强制单连接池（2.0.4 sqlx_sqlite.rs:91），
+    /// 竞态本身无法在 SQLite 测试环境重现（生产载体是 MySQL/PG 池化连接）；
+    /// 活性防线 = `try_incr_once_cas_shape` 形状锁（钉住 CAS 条件与判定的存在），
+    /// 变异实证（本轮）：撤 CAS 条件即形状锁精确转红（生产 MySQL 无 busy 语义，
+    /// 丢失更新是 REPEATABLE READ 快照读 + 当前读 UPDATE 的确定性竞态）。
+    #[tokio::test]
+    async fn incr_with_ttl_survives_repeated_increments_with_exact_count() {
+        let (s, _db, path) = new_store().await;
+        for expected in 1..=20i64 {
+            assert_eq!(s.incr_with_ttl("cas:seq", 100).await.unwrap(), expected);
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// b349：CAS 形态锁——`try_incr_once` 的 UPDATE 必须带旧值比对条件，
+    /// 且判定 rows_affected==1 才提交（落空回滚重试）。防止未来"简化"回
+    /// 无条件 UPDATE（字面量回写）——那是登录锁定/IP 限流被并发稀释绕过的
+    /// 根源（MySQL 池化连接 + REPEATABLE READ 快照读下确定性丢失更新）。
+    #[test]
+    fn try_incr_once_cas_shape() {
+        let src = include_str!("local_store.rs");
+        // 生产体在测试模块之前（AGENTS ㊴：needle 不能被测试源码自己喂饱）
+        let prod = src.split("#[cfg(test)]").next().expect("测试边界必须存在");
+        assert!(
+            prod.contains(
+                "UPDATE sys_shared_kv SET kv_value = ? WHERE kv_key = ? AND kv_value = ?"
+            ),
+            "incr 的 UPDATE 必须带旧值比对 CAS 条件（丢失更新防线）"
+        );
+        assert!(
+            prod.contains("Ok(res) if res.rows_affected() == 1"),
+            "CAS 必须以 rows_affected==1 判定赢家（落空回滚重试）"
+        );
+        // decr 同族：递减更新与归零删除都必须带旧值条件
+        assert_eq!(
+            prod.matches("WHERE kv_key = ? AND kv_value = ?").count(),
+            3,
+            "incr/decr(更新)/decr(归零删) 三处 CAS 条件必须齐备（少了=同族回退）"
+        );
     }
 
     /// `expire` 续期契约（b321 连接计数专用）：存活键续期可查、键不存在 no-op、

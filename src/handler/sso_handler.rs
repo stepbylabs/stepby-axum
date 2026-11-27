@@ -217,6 +217,12 @@ pub async fn authorize(
             &state.config.server.trusted_proxies,
         );
         use crate::service::sys_oper_log_service::OperLogRecord;
+        // b349：UA 随 SSO 授权审计落库（512B 截断，同中间件口径）
+        let user_agent = headers
+            .get("user-agent")
+            .and_then(|v| v.to_str().ok())
+            .map(|ua| crate::middleware::oper_log::safe_truncate(ua, 512))
+            .unwrap_or_default();
         state
             .oper_log_service
             .record_oper_log(OperLogRecord {
@@ -229,6 +235,7 @@ pub async fn authorize(
                 dept_name: String::new(),
                 oper_url: "/sso/authorize".to_string(),
                 oper_ip: ip,
+                user_agent,
                 oper_location: String::new(),
                 oper_param: snapshot,
                 oper_before: String::new(),

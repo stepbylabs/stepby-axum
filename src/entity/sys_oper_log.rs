@@ -38,6 +38,9 @@ pub struct Model {
     pub dept_name: Option<String>,
     pub oper_url: Option<String>,
     pub oper_ip: Option<String>,
+    /// b349：审计完整性——与登录日志/前端错误的 UA 字段同口径（512B 截断），
+    /// 会话被盗用时按终端指纹区分"同 IP 脚本操作"与真实终端
+    pub user_agent: Option<String>,
     pub oper_location: Option<String>,
     pub oper_param: Option<String>,
     /// 变更前数据快照（JSON，仅 PUT/DELETE 记录）

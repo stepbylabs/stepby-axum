@@ -7,7 +7,7 @@
 #
 # 说明：
 # - 所有命令默认在 stepby-axum 目录下执行（由 justfile 文件位置决定）
-# - 工具链版本由 rust-toolchain.toml 固定为 stable 1.96.0
+# - 工具链政策：rust-toolchain.toml 跟随 stable（不钉 patch），最低 1.96 由 Cargo.toml rust-version 钉底
 # - 依赖服务（PostgreSQL/MySQL/Redis）通过 docker compose 启动
 
 # 默认命令：显示帮助

@@ -2444,6 +2444,25 @@ pub struct JwtConfig {
 }
 
 impl JwtConfig {
+    /// b349：TTL 推导单源——`expire_hours * 3600` 带 1..=8760 钳制。
+    /// 原两处消费点各自手算：auth_service 用 `i64 裸乘 + try_from(..).unwrap_or(0)`
+    /// （负值/溢出折叠为 0 ⇒ `set_ex(.., 0)` 登录成功但 online 键 TTL=0 立即死，
+    /// 在线监控/强退/自助会话三屏全空且只有 warn）；monitor 侧用 saturating_mul，
+    /// 口径分裂。钳制后恒为正且无溢出（8760h=31,536,000s ≪ u64::MAX）。
+    pub fn effective_expire_secs(&self) -> u64 {
+        const MIN_HOURS: i64 = 1;
+        const MAX_HOURS: i64 = 24 * 365; // 一年
+        let hours = self.expire_hours.clamp(MIN_HOURS, MAX_HOURS);
+        if hours != self.expire_hours {
+            tracing::warn!(
+                configured = self.expire_hours,
+                effective = hours,
+                "jwt.expire_hours 超出 [1, 8760] 已钳制（负值/0/天文数字会让 online 键 TTL=0 立即过期或 debug 下 panic）"
+            );
+        }
+        u64::try_from(hours).unwrap_or(1) * 3600
+    }
+
     /// 验签候选密钥：**当前密钥优先**，其后依次为 `previous_secrets`
     /// （去首尾空白、忽略空串、按值去重）。顺序即优先级。
     pub fn verification_secrets(&self) -> Vec<&str> {
@@ -5001,5 +5020,37 @@ mod tests {
                 }
             }
         }
+    }
+}
+#[cfg(test)]
+mod jwt_expire_secs_tests {
+    use super::*;
+
+    /// b349：TTL 推导单源钳制——负值/0/天文数字都不再让 online 键 TTL=0
+    /// 立即过期（旧 auth 侧 `try_from(..).unwrap_or(0)` 的折叠）或 debug panic。
+    #[test]
+    fn effective_expire_secs_clamps_abnormal_values() {
+        let mk = |h: i64| JwtConfig {
+            secret: "x".repeat(40),
+            expire_hours: h,
+            issuer: "it".into(),
+            audience: "stepby".into(),
+            previous_secrets: vec![],
+        };
+        assert_eq!(mk(6).effective_expire_secs(), 6 * 3600);
+        assert_eq!(mk(8760).effective_expire_secs(), 8760 * 3600, "上界内不钳");
+        // 负值 → 钳到下界 1h（旧实现折叠为 0 ⇒ set_ex 0 立即死）
+        assert_eq!(
+            mk(-5).effective_expire_secs(),
+            3600,
+            "负值必须钳到 1h（不得折叠 0）"
+        );
+        assert_eq!(mk(0).effective_expire_secs(), 3600, "0 钳到 1h");
+        // 天文数字 → 钳到上界（旧实现 debug panic / release 回绕）
+        assert_eq!(
+            mk(i64::MAX).effective_expire_secs(),
+            8760 * 3600,
+            "上溢钳到一年"
+        );
     }
 }

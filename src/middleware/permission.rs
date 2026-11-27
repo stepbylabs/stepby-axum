@@ -245,6 +245,12 @@ pub(crate) fn spawn_permission_denied_audit(
     let headers = req.headers().clone();
     let oper_ip = extract_client_ip(&headers, peer_ip, &state.config.server.trusted_proxies);
     let oper_location = state.ip_locator.locate(&oper_ip);
+    // b349：UA 随权限拒绝审计落库（512B 截断，同中间件口径）
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(|ua| crate::middleware::oper_log::safe_truncate(ua, 512))
+        .unwrap_or_default();
 
     // 构造审计日志记录（business_type=0 其他，status=1 失败）
     let title = infer_module_title(matched_path);
@@ -272,6 +278,7 @@ pub(crate) fn spawn_permission_denied_audit(
         dept_name: String::new(), // spawn 内查询后填入
         oper_url,
         oper_ip,
+        user_agent,
         oper_location,
         oper_param: String::new(), // permission_middleware 不读请求体
         oper_before: String::new(),

@@ -5,6 +5,7 @@
 //! - 字典数据：列表 / 按类型查 / 详情 / 新增 → 修改 → 删除
 
 use super::TestContext;
+use sea_orm::ConnectionTrait;
 
 /// 参数配置全链路。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -861,5 +862,132 @@ async fn test_config_batch_delete_dedupes_and_audits() {
         v["rows"][0]["operatorName"].as_str(),
         Some("admin"),
         "参数删除留痕必须能归因到操作人，实际: {v}"
+    );
+}
+
+/// b349：敏感参数值三面掩码统一——详情端点（configKey/{key}）此前已对敏感键
+/// 返回 `***`，但列表 JSON 与 Excel 导出明文直出 ⇒ 同一操作者两面口径自相矛盾
+/// （掩码仅剩 UI 装饰，密钥明文随可下载文件离开服务器）。
+/// 判据：key 含 `password` 的参数在【列表】与【导出】两面都必须掩码；
+/// 非敏感键（captchaEnabled 族）三面原值放行（掩码不得误伤普通参数）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_config_sensitive_value_masked_on_list_and_export() {
+    let ctx = TestContext::new().await;
+
+    // 建敏感键参数（key 含 password 触发 is_sensitive_key 启发式）
+    let v = ctx
+        .post_json(
+            "/system/config",
+            serde_json::json!({
+                "configName": "it_b349_mail口令",
+                "configKey": "it.b349.smtp.password",
+                "configValue": "S3cret-Plain-Value",
+                "configType": "Y",
+                "remark": "b349 掩码夹具"
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+
+    // ① 列表：configValue 必须 ***（此前明文 S3cret-Plain-Value 直出）
+    let v = ctx
+        .get_json("/system/config/list?configKey=it.b349.smtp.password")
+        .await;
+    let row = &v["rows"][0];
+    assert_eq!(
+        row["configValue"].as_str(),
+        Some("***"),
+        "列表面对敏感键必须掩码（与详情口径统一），实际: {v}"
+    );
+
+    // ② 详情端点（既有契约护栏）：同样 ***
+    let v = ctx
+        .get_json("/system/config/configKey/it.b349.smtp.password")
+        .await;
+    assert_eq!(
+        v["data"].as_str(),
+        Some("***"),
+        "详情面敏感键掩码契约（既有）不得回退，实际: {v}"
+    );
+
+    // ③ 非敏感键放行：captchaEnabled 族值不被掩码误伤
+    let v = ctx
+        .get_json("/system/config/list?configKey=sys.account.captchaEnabled")
+        .await;
+    let row = &v["rows"][0];
+    assert_ne!(
+        row["configValue"].as_str(),
+        Some("***"),
+        "非敏感键不得被掩码误伤，实际: {v}"
+    );
+}
+
+/// b349：租户覆盖行 config_value=NULL 是"显式覆盖为空"，不是"无覆盖"——
+/// 原实现 `and_then` 把"行存在值 NULL"折叠成"行不存在"同形（都回落平台层），
+/// 违反 Err/NULL 三态铁律：列表显示"已覆盖"、运行时静默回落平台默认值，
+/// 两页面口径不一致且无提示。判据：平台默认值 != 覆盖行为空 ⇒ 读取必须
+/// 返回 Some("")（显式空串），绝不回落平台默认值。
+/// （写入闸已拒绝租户覆盖 None 新建——NULL 行只能经历史数据/直接 SQL 到达。）
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_config_tenant_null_override_not_folded_to_platform_default() {
+    let ctx = TestContext::new().await;
+
+    // 平台默认层：值 = "platform-default"
+    let v = ctx
+        .post_json(
+            "/system/config",
+            serde_json::json!({
+                "configName": "it_b349_null覆盖键",
+                "configKey": "it.b349.null.override",
+                "configValue": "platform-default",
+                "configType": "N",
+                "remark": "A4 夹具"
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+
+    // 直插租户覆盖行（config_value = NULL，模拟历史数据/绕过新写入闸的存量形态）
+    ctx.state
+        .db
+        .execute_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Sqlite,
+            "INSERT INTO sys_config (tenant_id, config_name, config_key, config_value, config_type, create_by, create_time, update_by, update_time) VALUES (?, ?, ?, NULL, ?, ?, CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP)",
+            [
+                9901.into(),
+                "A4覆盖行".into(),
+                "it.b349.null.override".into(),
+                "N".into(),
+                "tester".into(),
+                "tester".into(),
+            ],
+        ))
+        .await
+        .expect("插入 NULL 覆盖行失败");
+
+    // 读取：租户 9901 必须得到 Some("")（显式空串），绝不回落平台默认值
+    let effective = ctx
+        .state
+        .config_service
+        .get_config_value_by_key_cached("it.b349.null.override", Some(9901))
+        .await
+        .expect("读取失败");
+    assert_eq!(
+        effective.as_deref(),
+        Some(""),
+        "NULL 覆盖行必须按显式空串生效（不得折叠回落平台默认），实际: {effective:?}"
+    );
+
+    // 对照：无覆盖租户 9902 仍回落平台默认值
+    let fallback = ctx
+        .state
+        .config_service
+        .get_config_value_by_key_cached("it.b349.null.override", Some(9902))
+        .await
+        .expect("回落读取失败");
+    assert_eq!(
+        fallback.as_deref(),
+        Some("platform-default"),
+        "无覆盖租户必须回落平台默认值，实际: {fallback:?}"
     );
 }

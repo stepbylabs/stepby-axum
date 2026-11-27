@@ -24,7 +24,6 @@ use totp_rs::{Algorithm, Builder, Secret};
 use utoipa::ToSchema;
 
 use crate::common::config_policy::{self, PolicySlot};
-use crate::common::constants::SECS_PER_HOUR;
 use crate::common::error::ServiceError;
 use crate::config::{JwtConfig, Settings, TenantColumnMode, TenantFilterMode};
 use crate::entity::sys_logininfor;
@@ -646,11 +645,14 @@ impl AuthService {
         .await
         .value;
         let Some(list) = list else { return Ok(()) };
-        let blocked = list
-            .split([',', ';', '\n', '\r', ' '])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .any(|ip| ip.eq_ignore_ascii_case(ctx.login_ip));
+        // b349：精确 + CIDR 双匹配（`ip_matches_entry`）——此前只做精确字符串
+        // 比对，运维按网段拉黑（203.0.113.0/24）时该网段每个 IP 照常登录
+        let blocked = list.split([',', ';', '\n', '\r', ' ']).any(|entry| {
+            ctx.login_ip
+                .parse::<std::net::IpAddr>()
+                .map(|ip| crate::utils::ip::ip_matches_entry(&ip, entry))
+                .unwrap_or_else(|_| entry.trim().eq_ignore_ascii_case(ctx.login_ip))
+        });
         if !blocked {
             return Ok(());
         }
@@ -1307,7 +1309,9 @@ impl AuthService {
         let token_hash = crate::utils::crypto::token_hash(&token);
         let online_key = format!("online:{}", token_hash);
         // TTL = jwt_config.expire_hours * SECS_PER_HOUR（与 JWT 过期时间对齐，避免硬编码 7200）
-        let online_ttl = u64::try_from(jwt_config.expire_hours * SECS_PER_HOUR).unwrap_or(0);
+        // b349：改走 `effective_expire_secs` 单源（裸乘 + unwrap_or(0) 会把负值/溢出
+        // 折叠成 TTL=0 ⇒ online 键立即过期，在线监控/强退/自助会话三屏全空）
+        let online_ttl = jwt_config.effective_expire_secs();
         // M-7：claims 已由 generate_token 返回，无需 verify_token 重新解码
         // 查询用户部门名称（失败时填空字符串，不阻断登录）
         // 复用 user_service 的 dept 查询能力，避免 AuthService 直接依赖 SysDeptRepository

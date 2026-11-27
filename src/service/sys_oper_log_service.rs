@@ -283,6 +283,8 @@ pub struct OperLogRecord {
     pub dept_name: String,
     pub oper_url: String,
     pub oper_ip: String,
+    /// b349：审计完整性——终端指纹（512B 截断），与登录日志 UA 对账用
+    pub user_agent: String,
     pub oper_location: String,
     pub oper_param: String,
     /// 变更前数据快照（JSON 字符串，仅 PUT/DELETE 记录）
@@ -1336,6 +1338,7 @@ impl SysOperLogService {
             dept_name: Set(Some(record.dept_name)),
             oper_url: Set(Some(record.oper_url)),
             oper_ip: Set(Some(record.oper_ip)),
+            user_agent: Set(Some(record.user_agent).filter(|s| !s.is_empty())),
             oper_location: Set(Some(record.oper_location)),
             oper_param: Set(Some(record.oper_param)),
             oper_before: Set(if record.oper_before.is_empty() {
@@ -1901,6 +1904,7 @@ mod tests {
             dept_name: String::new(),
             oper_url: "/system/user".into(),
             oper_ip: "127.0.0.1".into(),
+            user_agent: "it-b349-ua/1.0".into(),
             oper_location: String::new(),
             oper_param: String::new(),
             oper_before: String::new(),
@@ -2001,6 +2005,7 @@ mod tests {
             dept_name: Some(rec.dept_name.clone()),
             oper_url: Some(rec.oper_url.clone()),
             oper_ip: Some(rec.oper_ip.clone()),
+            user_agent: Some(rec.user_agent.clone()),
             oper_location: Some(rec.oper_location.clone()),
             oper_param: Some(rec.oper_param.clone()),
             oper_before: None,

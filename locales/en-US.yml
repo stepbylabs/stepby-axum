@@ -260,6 +260,8 @@ error:
     import_dept_not_found: "Department \"%{name}\" does not exist"
     import_dept_ambiguous: "Department \"%{name}\" exists under multiple tenants (tenant_id: %{tids}); cannot determine the owner — rename it uniquely or import inside that tenant"
     import_duplicate_in_file: Duplicate login name within the file
+    import_email_duplicate_in_file: Duplicate email within the file
+    import_email_occupied: Email is already taken by another account (including deleted ones); use a different email or clear the occupancy first
     import_admin_forbidden: Modifying a super administrator through bulk import is not allowed
     import_header_invalid: "Import template headers are incomplete: missing column(s) %{headers} (use the provided template; column order may change but names must not)"
     pwd_reset_token_invalidate_failed: Password was reset, but session revocation failed (old tokens may still be valid). Please retry.
@@ -285,6 +287,7 @@ error:
     flag_invalid: "Invalid configuration governance flag for parameter %{field} (only 0 or 1 accepted)"
     value_domain_invalid: 'Invalid configuration value, only %{allowed} are accepted'
     key_retired: This configuration key has been retired (no runtime consumer) and cannot be created or modified
+    tenant_value_required: Tenant override config requires a value (submit an empty string to override as empty)
     governance_platform_only: Config governance view is platform-only
   dept:
     not_found: Department does not exist

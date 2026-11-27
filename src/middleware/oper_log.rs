@@ -130,16 +130,29 @@ const OPER_LOG_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// `String::truncate(new_len)` 在 `new_len` 不在 UTF-8 字符边界时会 panic；
 /// 此函数回退到最近的字符边界，并附加 `...(truncated)` 标记。
+///
+/// b349：**标记预算必须在截断额内预留**——原实现先截满 `max_bytes` 再追加
+/// 14 字节标记 ⇒ 结果最长 `max_bytes + 14`；`MAX_LOG_FIELD_LEN = 2000` 恰是
+/// `sys_oper_log` 的 `oper_param`/`json_result` 列宽（VARCHAR(2000)），MySQL
+/// STRICT 模式下 1406 Data too long ⇒ **整行审计插入失败**，重试 3 次同错
+/// 后丢弃——恰恰是内容最"有料"的超长请求在审计面上系统性缺行，且防御代码
+/// 本身是诱因。预留后结果恒 ≤ max_bytes，一处改全 callers（6 个调用点）继承。
 pub(crate) fn safe_truncate(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let mut end = max_bytes;
+    const MARKER: &str = "...(truncated)";
+    // 标记占掉的预算从截断额内预留；极端小 max_bytes（< 标记长）时宁缺标记不超预算
+    let budget = max_bytes.saturating_sub(MARKER.len());
+    let mut end = budget.min(s.len());
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
     let mut result = s[..end].to_string();
-    result.push_str("...(truncated)");
+    if s.len() > end && MARKER.len() <= max_bytes {
+        result.push_str(MARKER);
+    }
+    debug_assert!(result.len() <= max_bytes, "safe_truncate 超预算");
     result
 }
 
@@ -213,6 +226,14 @@ pub async fn oper_log_middleware(
         .unwrap_or_else(|| std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
     let headers: HeaderMap = req.headers().clone();
     let oper_ip = extract_client_ip(&headers, peer_ip, &state.config.server.trusted_proxies);
+    // b349：终端指纹（512B 截断，与 sys_frontend_error MAX_USER_AGENT_LEN 同口径）——
+    // 会话被盗用时区分"同 IP 脚本操作"与真实终端（此前操作审计只有 IP 无 UA，
+    // 与登录日志对账缺关联键）
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(|ua| safe_truncate(ua, 512))
+        .unwrap_or_default();
 
     // P0-M2 修复：记录 path + query string，确保角色授权等通过 query 传参的操作可审计
     // 原 `req.uri().path()` 丢弃 query，导致 cancelAll/selectAll 等接口的 oper_param 为空。
@@ -446,6 +467,7 @@ pub async fn oper_log_middleware(
         dept_name: String::new(), // 占位，spawn 任务中查询后填入
         oper_url,
         oper_ip,
+        user_agent,
         oper_location,
         oper_param,
         oper_before,
@@ -1689,9 +1711,20 @@ mod tests {
 
     #[test]
     fn test_safe_truncate_ascii_exact_boundary() {
-        // ASCII 字符串在字节边界截断（每个字符 1 字节）
+        // ASCII 字符串在字节边界截断（每个字符 1 字节）。
+        // b349：标记 14 字节必须从预算内预留——原实现 5+14=19 字节超预算，
+        // 在 MAX_LOG_FIELD_LEN=列宽（VARCHAR(2000)）场景下 MySQL STRICT 1406
+        // ⇒ 整行审计丢失。新契约：结果恒 ≤ max_bytes（预算硬顶优先于标记展示）。
         let s = "abcdefghij";
-        assert_eq!(safe_truncate(s, 5), "abcde...(truncated)");
+        let result = safe_truncate(s, 5);
+        assert!(result.len() <= 5, "结果 {result:?} 必须恒 ≤ max_bytes=5");
+        // 2000（=列宽）场景：截断结果必须 ≤ 2000 且含标记
+        let big = "x".repeat(5000);
+        let result = safe_truncate(&big, 2000);
+        assert_eq!(result.len(), 2000, "2000 场景应恰好吃满预算");
+        assert!(result.ends_with("...(truncated)"));
+        // 变异对照（旧实现形状）：截满 2000 再加标记 = 2014 > 列宽 → 1406
+        assert_ne!(result.len(), 2014);
     }
 
     #[test]
@@ -1699,19 +1732,30 @@ mod tests {
         // 多字节 UTF-8 字符串：3 字节中文字符
         // 模拟 MAX_LOG_FIELD_LEN=2000 落在中文中间的场景（使用更小的阈值）
         let s = "中".repeat(10); // 30 字节
-        // 不应在字符中间 panic，结果应是 3 个完整中文 + 截断标记
+        // 不应在字符中间 panic，结果应是完整中文字符 + 截断标记，且恒 ≤ max_bytes
         let result = safe_truncate(&s, 10);
-        assert!(result.ends_with("...(truncated)"));
-        // 截断后的字符主体应是合法 UTF-8（前面是完整中文字符）
-        let body = result.trim_end_matches("...(truncated)");
+        assert!(
+            result.len() <= 10,
+            "结果必须恒 ≤ max_bytes=10（b349 预算硬顶）"
+        );
+        // 10 < 标记长 14 ⇒ 极小上限下宁缺标记不超预算
+        assert!(!result.ends_with("...(truncated)"), "10 字节预算装不下标记");
+        // 截断后的字符主体应是合法 UTF-8（完整中文字符）
+        assert!(result.chars().all(|c| c == '中'));
+        // 大阈值（≥ 标记长）场景：中文 + 标记齐备
+        let result2 = safe_truncate(&s, 20);
+        assert!(result2.len() <= 20);
+        assert!(result2.ends_with("...(truncated)"));
+        let body = result2.trim_end_matches("...(truncated)");
         assert!(body.chars().all(|c| c == '中'));
     }
 
     #[test]
     fn test_safe_truncate_empty_max_bytes() {
-        // max_bytes=0 时应返回空字符串 + 截断标记
+        // max_bytes=0 时应返回空字符串（b349：预算硬顶——旧实现返回 14 字节标记
+        // 超预算；0 预算装不下任何字节，宁缺标记）
         let result = safe_truncate("abc", 0);
-        assert_eq!(result, "...(truncated)");
+        assert_eq!(result, "");
     }
 
     // ==================== G6 审计增强：WebHook 留痕 + 敏感操作分类 ====================

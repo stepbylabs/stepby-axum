@@ -237,6 +237,33 @@ impl SysUserRepository {
             .await
     }
 
+    /// 批量按邮箱查询（含软删除）——b349 导入预检用，谓词与
+    /// [`Self::find_by_email`] 严格同源（含软删行），一次 IN 往返替代逐行 N 次。
+    /// 返回 (email -> user_id) 映射（占用者身份），空入参返回空映射。
+    pub async fn find_email_owners(
+        &self,
+        emails: &[String],
+    ) -> Result<std::collections::HashMap<String, i64>, DbErr> {
+        if emails.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        // b349（api_contract_guard 锁）：投影必须显式——`SysUser::find().all()` 会把
+        // password 摘要读进内存（§一.16 契约：sys_user 整行读取必须投影）。
+        // 本查询只需要 (user_id, email) 两列，select_only + into_tuple 下推。
+        let rows: Vec<(i64, Option<String>)> = SysUser::find()
+            .select_only()
+            .column(Column::UserId)
+            .column(Column::Email)
+            .filter(Column::Email.is_in(emails.iter().map(String::as_str)))
+            .into_tuple()
+            .all(self.base.db())
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(user_id, email)| email.map(|e| (e, user_id)))
+            .collect())
+    }
+
     /// 软删除（设置 del_flag = '2'）
     pub async fn soft_delete(&self, user_id: i64) -> Result<UpdateResult, DbErr> {
         SysUser::update_many()

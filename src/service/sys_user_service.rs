@@ -3497,6 +3497,25 @@ impl SysUserService {
             .map(|u| (u.user_name.clone(), u))
             .collect();
 
+        // b349：邮箱占用预检——与 [`Self::ensure_email_available`] 同一谓词
+        // （`find_email_owners` 含软删行，即 OAuth 自动建号判 email_conflict 的
+        // 受害读侧谓词）。原实现只批内查重 login_name，email 无批内去重、无占用
+        // 预检：持 `system:user:import` 即可把他人/第三方身份的邮箱写进新账号，
+        // 此后该邮箱的 OAuth 自动建号被 `email_conflict` 永久阻断且不可自修复
+        // （b347 五面收口的漏网第六面）。命中行走 error_list 回显，不中断整批。
+        let import_emails: Vec<String> = valid_rows
+            .iter()
+            .filter_map(|r| {
+                r.email
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty())
+                    .map(str::to_string)
+            })
+            .collect();
+        let email_owners: HashMap<String, i64> =
+            self.user_repo.find_email_owners(&import_emails).await?;
+
         // b283（P1）：批量导入的**更新分支**与单条 `edit_user` 的防护口径对齐。
         // 旧实现只有"跨租户"一条判断，缺单条入口已有的两条：① 平台超管保护
         // （admin_disable/admin_role/admin_post）；② 垂直越权（目标角色优先级高于
@@ -3540,6 +3559,7 @@ impl SysUserService {
         let mut to_insert: Vec<PendingInsert> = Vec::new();
         let mut to_update: Vec<(i64, PendingInsert)> = Vec::new();
         let mut seen_login: HashSet<String> = HashSet::new();
+        let mut seen_email: HashSet<String> = HashSet::new();
 
         for row in valid_rows {
             let login = row.login_name.trim().to_string();
@@ -3548,6 +3568,23 @@ impl SysUserService {
                 error_list.push(ImportErrorItem {
                     row_num: row.row_num,
                     error: crate::tr!("error.user.import_duplicate_in_file"),
+                });
+                continue;
+            }
+            let row_email = row
+                .email
+                .as_deref()
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+                .map(str::to_string);
+            // 批内重复 email：同文件两行填同一邮箱会让两个账号同邮箱落库
+            //（sys_user.email 无唯一索引），第二行起报错（与 seen_login 同构）
+            if let Some(e) = row_email.as_ref()
+                && !seen_email.insert(e.clone())
+            {
+                error_list.push(ImportErrorItem {
+                    row_num: row.row_num,
+                    error: crate::tr!("error.user.import_email_duplicate_in_file"),
                 });
                 continue;
             }
@@ -3612,6 +3649,22 @@ impl SysUserService {
                 error_list.push(ImportErrorItem {
                     row_num: row.row_num,
                     error: crate::tr!("error.common.forbidden"),
+                });
+                continue;
+            }
+            // b349：邮箱占用判定（谓词同 ensure_email_available）。更新分支放行
+            // "owner 就是本行用户"的行（= 改回自己现有邮箱，与 edit_user 的
+            // except_user_id 同语义），其余命中一律回显报错不中断整批。
+            if let Some(e) = row_email.as_ref()
+                && let Some(&owner_id) = email_owners.get(e)
+                && existing_users
+                    .get(&login)
+                    .map(|u| u.user_id)
+                    .is_none_or(|own| own != owner_id)
+            {
+                error_list.push(ImportErrorItem {
+                    row_num: row.row_num,
+                    error: crate::tr!("error.user.import_email_occupied"),
                 });
                 continue;
             }

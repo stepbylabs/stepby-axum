@@ -115,6 +115,13 @@ cors_origins = [
 # 仅当直连客户端 IP 在此列表内时，才信任 X-Forwarded-For / X-Real-IP
 # 空列表表示不信任任何代理头，直接使用 TCP 对端 IP
 # 生产环境配置为反向代理的真实 IP，如 ["127.0.0.1", "10.0.0.0/8"]
+#
+# ⚠️ b349 部署语义：仅当反向代理**重写**（而非追加）X-Forwarded-For 时才可启用——
+# 追加式反代会把客户端自带的伪造 XFF 段保留在链中，经本表信任解析出的"客户端 IP"
+# 是攻击者可控值 ⇒ 限流/登录锁定/IP 黑名单按伪造身份分键（每请求换一个伪造 IP
+# 即全额重置配额），且 local 档令牌桶以伪造键速率增长。默认反代（nginx
+# `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for` 是追加式）必须
+# 配合清洗：`proxy_set_header X-Forwarded-For $remote_addr`（重写）或确认上游可信。
 trusted_proxies = []
 # 是否启用 API 文档（Swagger UI / OpenAPI JSON）
 # 默认 false（生产 fail-closed）。模板与 serde 默认值一致取 false——

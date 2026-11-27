@@ -94,6 +94,30 @@ pub(crate) fn is_trusted_proxy(ip: &std::net::IpAddr, trusted: &[String]) -> boo
     false
 }
 
+/// b349：单条 IP/CIDR 混合匹配——`is_trusted_proxy` 的逐条内联判定提炼为
+/// 通用助手。登录黑名单（`sys.login.blackIPList`）此前只做**精确字符串比对**，
+/// 运维按网段拉黑（`203.0.113.0/24`）时每个 IP 照常登录（字面量不等），
+/// 黑名单页显示"已生效"实则零拦截；本仓 CIDR 能力现成，复用即可。
+pub(crate) fn ip_matches_entry(ip: &std::net::IpAddr, entry: &str) -> bool {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return false;
+    }
+    if let Ok(exact) = entry.parse::<std::net::IpAddr>() {
+        return ip == &exact;
+    }
+    if let Some((cidr_ip_str, prefix_len_str)) = entry.split_once('/')
+        && let (Ok(cidr_ip), Ok(prefix_len)) = (
+            cidr_ip_str.parse::<std::net::IpAddr>(),
+            prefix_len_str.parse::<u32>(),
+        )
+        && ip_in_cidr(ip, &cidr_ip, prefix_len)
+    {
+        return true;
+    }
+    false
+}
+
 /// 判断 IP 是否在 CIDR 范围内
 fn ip_in_cidr(ip: &std::net::IpAddr, cidr_ip: &std::net::IpAddr, prefix_len: u32) -> bool {
     match (ip, cidr_ip) {
@@ -181,5 +205,40 @@ mod tests {
         let ip = "10.0.5.100".parse().unwrap();
         assert!(is_trusted_proxy(&ip, &["10.0.0.0/8".to_string()]));
         assert!(!is_trusted_proxy(&ip, &["192.168.0.0/16".to_string()]));
+    }
+}
+#[cfg(test)]
+mod ip_matches_entry_tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    /// b349：黑名单 CIDR 双匹配——原实现只做精确字符串比对，运维按网段拉黑
+    /// （203.0.113.0/24）时该网段每个 IP 照常登录（字面量不等），黑名单页
+    /// 显示"已生效"实则零拦截。判据：精确 IP 命中、CIDR 网段命中、跨族不命中、
+    /// 非法条目不命中（fail-open 只对无法解析的条目，合法 CIDR 必须生效）。
+    #[test]
+    fn ip_matches_entry_covers_exact_cidr_and_cross_family() {
+        let v4: IpAddr = "203.0.113.5".parse().unwrap();
+        // 精确 IP
+        assert!(ip_matches_entry(&v4, "203.0.113.5"));
+        assert!(ip_matches_entry(&v4, " 203.0.113.5 ")); // trim 容忍
+        assert!(!ip_matches_entry(&v4, "203.0.113.6"));
+        // CIDR 网段（修复前恒 false —— 字面量 "203.0.113.5" != "203.0.113.0/24"）
+        assert!(
+            ip_matches_entry(&v4, "203.0.113.0/24"),
+            "网段条目必须命中网段内 IP（黑名单 CIDR 修复判据）"
+        );
+        assert!(!ip_matches_entry(&v4, "203.0.114.0/24"));
+        // 短前缀
+        assert!(ip_matches_entry(&v4, "203.0.0.0/16"));
+        // 跨族（V4 IP vs V6 CIDR）不命中
+        assert!(!ip_matches_entry(&v4, "2001:db8::/32"));
+        // 非法条目不命中（fail-open 但不会 panic）
+        assert!(!ip_matches_entry(&v4, "not-an-ip"));
+        assert!(!ip_matches_entry(&v4, ""));
+        // IPv6 精确
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        assert!(ip_matches_entry(&v6, "2001:db8::1"));
+        assert!(ip_matches_entry(&v6, "2001:db8::/32"));
     }
 }

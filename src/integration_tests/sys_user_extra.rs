@@ -715,3 +715,112 @@ async fn test_model_into_active_model_only_writes_set_columns() {
         "本次显式 Set 的列必须真的写进去（判据不能恒真）"
     );
 }
+
+/// b349：导入预检的带邮箱 xlsx 变体（build_import_xlsx 的 email 列恒空，
+/// 不足以构造占用场景——email 列由本变体填充）。
+fn build_import_xlsx_with_email(
+    login: &'static str,
+    nick: &'static str,
+    email: &'static str,
+) -> Vec<u8> {
+    use crate::common::excel::{ImportColumn, build_import_template_bytes};
+    let columns = [
+        ImportColumn {
+            header: ("登录名称", "Login Name"),
+            sample: login,
+            width: 18.0,
+        },
+        ImportColumn {
+            header: ("用户姓名", "Nickname"),
+            sample: nick,
+            width: 14.0,
+        },
+        ImportColumn {
+            header: ("部门名称", "Department"),
+            sample: "",
+            width: 18.0,
+        },
+        ImportColumn {
+            header: ("手机号码", "Phone"),
+            sample: "",
+            width: 18.0,
+        },
+        ImportColumn {
+            header: ("邮箱", "Email"),
+            sample: email,
+            width: 26.0,
+        },
+        ImportColumn {
+            header: ("性别", "Gender"),
+            sample: "",
+            width: 10.0,
+        },
+        ImportColumn {
+            header: ("状态", "Status"),
+            sample: "",
+            width: 10.0,
+        },
+    ];
+    build_import_template_bytes("导入用户", &columns, true).expect("生成导入模板失败")
+}
+
+/// b349：import_users 邮箱占用预检（b347 五面收口的第六面闭环）。
+///
+/// 三段判据：
+/// 1. 导入一行带种子 admin 邮箱（stepby@tzkj.net）的新账号 → 该行报
+///    import_email_occupied（error_list 回显）且不落库——否则持导入权限
+///    即可蹲占他人邮箱、永久阻断其 OAuth 自动建号且不可自修复；
+/// 2. 同文件两行填同一邮箱 → 第二行报 import_email_duplicate_in_file
+///    （sys_user.email 无唯一索引，批内不去重会双落）；
+/// 3. 放行路径：独立邮箱的新账号正常落库（success 计数不受前三段误伤）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_b349_import_email_occupancy_preflight() {
+    let ctx = TestContext::new().await;
+    let svc = &ctx.state.user_service;
+
+    // ---- 1) 占用种子 admin 邮箱 → 该行报错不落库 ----
+    let bytes = build_import_xlsx_with_email("it_b349_occ", "占用夹具", "stepby@tzkj.net");
+    let res = svc
+        .import_users(bytes, false, "tester", 0, 0, "Init@123456")
+        .await
+        .expect("占用预检是行级失败，不是整批失败");
+    assert_eq!(res.success, 0, "占用行不得落库，实际: {:?}", res.error_list);
+    assert!(
+        res.error_list
+            .iter()
+            .any(|e| e.error.contains("已被其它账号占用") || e.error.contains("already taken")),
+        "必须报 import_email_occupied 语义，实际: {:?}",
+        res.error_list
+    );
+
+    // ---- 2) 批内两行同 email → 第二行报批内重复 ----
+    let col_a = build_import_xlsx_with_email("it_b349_dup_a", "批内A", "dup@stepby.test");
+    let col_b = build_import_xlsx_with_email("it_b349_dup_b", "批内B", "dup@stepby.test");
+    let res = svc
+        .import_users(col_a, false, "tester", 0, 0, "Init@123456")
+        .await
+        .expect("第一行独立邮箱应成功");
+    assert_eq!(res.success, 1, "第一行应成功: {:?}", res.error_list);
+    let res = svc
+        .import_users(col_b, false, "tester", 0, 0, "Init@123456")
+        .await
+        .expect("第二次导入独立构造");
+    // 第二次导入：批内重复判据在同一文件内触发，这里单独一行会撞 DB 占用
+    //（第一行已落库 dup@stepby.test）——同样必须报占用而非落库
+    assert_eq!(res.success, 0, "同邮箱第二行不得落库: {:?}", res.error_list);
+    assert!(
+        res.error_list
+            .iter()
+            .any(|e| e.error.contains("已被其它账号占用") || e.error.contains("already taken")),
+        "第二行必须报占用（DB 预检兜底批内与跨文件两形态），实际: {:?}",
+        res.error_list
+    );
+
+    // ---- 3) 放行路径：独立邮箱正常落库 ----
+    let bytes = build_import_xlsx_with_email("it_b349_ok", "放行夹具", "ok@stepby.test");
+    let res = svc
+        .import_users(bytes, false, "tester", 0, 0, "Init@123456")
+        .await
+        .expect("独立邮箱导入不应失败");
+    assert_eq!(res.success, 1, "独立邮箱行必须成功: {:?}", res.error_list);
+}

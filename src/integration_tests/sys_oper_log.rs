@@ -838,6 +838,7 @@ async fn insert_chained_log(
         tenant_id: Set(tenant_id),
         target_tenant_id: Set(target_tenant_id),
         oper_id: NotSet,
+        user_agent: Set(Some("it-b349-ua/1.0".to_string())),
         title: Set(Some(format!("it_opl_anchor_scope_{seq}"))),
         business_type: Set(Some(3)),
         method: Set(Some("integration_test".to_string())),

@@ -135,6 +135,10 @@ pub(crate) fn compose_record(actor: EgressActor<'_>, event: EgressEvent) -> Oper
         dept_name: String::new(),
         oper_url: event.oper_url,
         oper_ip: actor.client_ip.to_string(),
+        // b349：`EgressActor` 签名不含 headers（导出端点调用面），UA 空缺如实 NULL——
+        // 终端指纹对账主战场在中间件/登录/SSO 三链（已接）；外带记录若需 UA
+        // 应扩 EgressActor 携带，不在此伪造。
+        user_agent: String::new(),
         oper_location: actor.location.to_string(),
         oper_param,
         oper_before: String::new(),

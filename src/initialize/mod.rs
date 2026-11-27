@@ -300,6 +300,11 @@ impl AppInitializer {
             .await
             .map_err(|e| anyhow::anyhow!("初始化 sys_oper_log.oper_diff 列失败: {}", e))?;
 
+        // 3.3b b349：sys_oper_log.user_agent（审计完整性，等价 m20261126_000002）
+        ensure_oper_log_user_agent_column(&db)
+            .await
+            .map_err(|e| anyhow::anyhow!("初始化 sys_oper_log.user_agent 列失败: {}", e))?;
+
         // 3.4 Tier-S #3：幂等确保 sys_pat 表存在（存量库向后兼容）
         // 背景：m20260823_000001_sys_pat 迁移负责全新库建表，但 AppInitializer 启动不跑
         // Migrator::up（避免对已有种子数据的存量库重跑 seed 导致主键冲突），故存量库需在此
@@ -826,7 +831,17 @@ impl AppInitializer {
         // b348：自引用弱句柄——cron 失配自愈（其他实例到点检测 cron 已改并重注册）。
         // 必须先于 load_from_db：add_job 闭包捕获 Weak 克隆，晚 set 会让启动期注册的
         // 任务在失配时拿不到调度器句柄。
-        let _ = job_scheduler.self_weak.set(Arc::downgrade(&job_scheduler));
+        // b349（fold_scan 锁）：写结局不得 `let _ =` 丢弃——set 落空（理论不可达的
+        // 启动期并发）时失配自愈将静默失效，必须留痕让运维看得见。
+        if job_scheduler
+            .self_weak
+            .set(Arc::downgrade(&job_scheduler))
+            .is_err()
+        {
+            tracing::warn!(
+                "job 调度器 self_weak 句柄注册落空（并发初始化？）——cron 失配自愈将不生效，需排查启动并发"
+            );
+        }
         // 创建临时 Service 用于 load_from_db（需要 Repository）
         let temp_job_service =
             crate::service::SysJobService::new(db.clone(), job_scheduler.clone());

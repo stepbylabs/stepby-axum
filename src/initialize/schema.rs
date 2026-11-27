@@ -585,6 +585,93 @@ pub(crate) async fn ensure_oper_log_diff_column(db: &DatabaseConnection) -> anyh
     Ok(())
 }
 
+/// b349：幂等确保 `sys_oper_log` 含 `user_agent` 列（等价迁移
+/// `m20261126_000002_oper_log_user_agent`；存量库 AppInitializer 不跑 Migrator::up，
+/// 缺列会让实体新增的 user_agent 字段在查询/写入时报错）。与
+/// [`ensure_oper_log_diff_column`] 同源方案，VARCHAR(512) 与前端错误表 UA 口径一致。
+pub(crate) async fn ensure_oper_log_user_agent_column(
+    db: &DatabaseConnection,
+) -> anyhow::Result<()> {
+    let backend = db.get_database_backend();
+    let table_exists = match backend {
+        DatabaseBackend::Sqlite => {
+            let rows = db
+                .query_all_raw(Statement::from_string(
+                    backend,
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='sys_oper_log'",
+                ))
+                .await?;
+            !rows.is_empty()
+        }
+        DatabaseBackend::Postgres => {
+            let rows = db
+                .query_all_raw(Statement::from_string(
+                    backend,
+                    "SELECT 1 FROM information_schema.tables WHERE table_name='sys_oper_log' AND table_schema=current_schema()",
+                ))
+                .await?;
+            !rows.is_empty()
+        }
+        DatabaseBackend::MySql => {
+            let rows = db
+                .query_all_raw(Statement::from_string(
+                    backend,
+                    "SELECT 1 FROM information_schema.tables WHERE table_name='sys_oper_log' AND table_schema=DATABASE()",
+                ))
+                .await?;
+            !rows.is_empty()
+        }
+        backend => unreachable!("unknown backend: {backend:?}"),
+    };
+    if !table_exists {
+        tracing::info!("sys_oper_log 表尚未创建，跳过 user_agent 列检查（由 migration 负责建表）");
+        return Ok(());
+    }
+    let has_column = match backend {
+        DatabaseBackend::Sqlite => {
+            let rows = db
+                .query_all_raw(Statement::from_string(
+                    backend,
+                    "PRAGMA table_info(sys_oper_log)",
+                ))
+                .await?;
+            rows.iter().any(|row| {
+                crate::common::raw_cell::cell_text(row, "name").eq_ignore_ascii_case("user_agent")
+            })
+        }
+        DatabaseBackend::Postgres => {
+            let rows = db
+                .query_all_raw(Statement::from_string(
+                    backend,
+                    "SELECT 1 FROM information_schema.columns WHERE table_name='sys_oper_log' AND column_name='user_agent' AND table_schema=current_schema() LIMIT 1",
+                ))
+                .await?;
+            !rows.is_empty()
+        }
+        DatabaseBackend::MySql => {
+            let rows = db
+                .query_all_raw(Statement::from_string(
+                    backend,
+                    "SELECT 1 FROM information_schema.columns WHERE table_name='sys_oper_log' AND column_name='user_agent' AND table_schema=DATABASE() LIMIT 1",
+                ))
+                .await?;
+            !rows.is_empty()
+        }
+        backend => unreachable!("unknown backend: {backend:?}"),
+    };
+    if !has_column {
+        tracing::info!("sys_oper_log 缺少 user_agent 列，执行幂等 ALTER 添加");
+        db.execute_raw(Statement::from_string(
+            backend,
+            "ALTER TABLE sys_oper_log ADD COLUMN user_agent VARCHAR(512) DEFAULT NULL",
+        ))
+        .await?;
+    } else {
+        tracing::info!("sys_oper_log.user_agent 列已存在，无需 ALTER");
+    }
+    Ok(())
+}
+
 /// 幂等确保 DP-01 数据权限规则两表存在（§5.53，等价迁移 `m20261006_000002`）
 ///
 /// 为何必须有本兜底：embedded/存量库按架构约定**不跑 `Migrator::up`**，而规则引擎

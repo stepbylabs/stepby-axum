@@ -20,6 +20,7 @@ use crate::common::excel::{CellValue, ExcelColumn, export_to_excel};
 use crate::common::{AjaxResult, AppError, TableDataInfo};
 use crate::entity::sys_config::Model as SysConfigModel;
 use crate::middleware::Operator;
+use crate::service::sys_config_service::SysConfigService;
 use crate::service::sys_config_service::{ConfigAddDto, ConfigEditDto, ConfigQueryDto};
 use crate::state::AppState;
 use crate::utils::parse_id_list;
@@ -46,6 +47,17 @@ pub async fn list(
         .config_service
         .get_config_page(query, Some(operator.tenant_id()))
         .await?;
+    // b349：敏感值掩码（与详情端点 `configKey/{key}` 同一 `is_sensitive_key` 判定）——
+    // 此前列表 JSON 明文直出，详情 *** 而列表明文 = 同一操作者两面口径自相矛盾
+    let rows: Vec<SysConfigModel> = rows
+        .into_iter()
+        .map(|mut r| {
+            if SysConfigService::is_sensitive_key(&r.config_key) {
+                r.config_value = Some("***".to_string());
+            }
+            r
+        })
+        .collect();
     Ok(TableDataInfo::new(total, rows))
 }
 
@@ -306,8 +318,14 @@ pub async fn export(
         ExcelColumn {
             key: "configValue",
             header: ("参数键值", "Config Value"),
+            // b349：敏感键掩码（与详情/列表同一 `is_sensitive_key` 判定）——
+            // 此前详情 *** 而导出 Excel 明文，密钥明文随可下载文件离开服务器
             getter: |r: &SysConfigModel| {
-                CellValue::Text(r.config_value.clone().unwrap_or_default().into())
+                if SysConfigService::is_sensitive_key(&r.config_key) {
+                    CellValue::Text("***".into())
+                } else {
+                    CellValue::Text(r.config_value.clone().unwrap_or_default().into())
+                }
             },
         },
         ExcelColumn {

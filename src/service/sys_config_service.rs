@@ -364,6 +364,26 @@ impl SysConfigService {
         if let Err(e) = self.store.del(&[cache_key.to_string()]).await {
             tracing::warn!(cache_key = %cache_key, error = %e, "配置缓存 DEL 失败，可能产生脏读直至 TTL 过期")
         }
+        // b349：延迟二次删除——cache-aside 回填竞态兜底。
+        // 竞态窗口：读请求 miss → 查 DB 得**旧值** → 写事务提交 + 本 DEL →
+        // 读请求把旧值回填缓存 ⇒ 脏读直至 TTL（config 300s）。立即 DEL 覆盖
+        // "回填早于本 DEL"的窗口；1s 延迟 DEL 覆盖"提交前查 DB、提交后回填"的
+        // 慢回填窗口。失效全部收口本函数（add/edit/delete/租户刷新单一构造点），
+        // 新写入口默认继承。spawn 失败静默（兜底删除，主流程不依赖）。
+        let store = self.store.clone();
+        let key = cache_key.to_string();
+        // b349（fail_closed_guard 锁）：裸 spawn 必须 guard——延迟兜底走 spawn_tracked
+        crate::common::background::spawn_tracked(
+            "config_cache_delayed_del",
+            crate::common::background::LIGHT_DB_BUDGET,
+            None,
+            async move {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if let Err(e) = store.del(&[key]).await {
+                    tracing::debug!(error = %e, "配置缓存延迟二次 DEL 失败（回填窗口兜底落空，TTL 内或脏）");
+                }
+            },
+        );
     }
 
     /// 失效**平台默认层**：只删 `config:def:{key}`。
@@ -418,13 +438,23 @@ impl SysConfigService {
                 Some(None) => {}                     // 命中 sentinel：无覆盖 → 回落平台层
                 None => {
                     // 未命中 → 查本租户覆盖行
+                    // b349：行存在但 config_value=NULL 是"租户显式覆盖为空"，不是
+                    // "无覆盖"——原实现 `and_then(|m| m.config_value)` 把两者折叠成
+                    // 同形（都回落平台层），违反 Err/NULL 三态铁律：覆盖行在列表可见
+                    // "已覆盖"，运行时却静默回落平台默认值，两页面口径不一致且无提示。
+                    // 改为：行存在且值为 NULL ⇒ Some("")（显式空串），只有**行不存在**
+                    // 才回落平台默认层。
                     let row = self.config_repo.find_by_tenant_key(tid, config_key).await?;
-                    let val = row.and_then(|m| m.config_value);
-                    self.write_cache_layer(&tkey, val.as_deref()).await;
-                    if let Some(v) = val {
-                        return Ok(Some(v));
+                    match row {
+                        Some(m) => {
+                            let val = m.config_value.unwrap_or_default();
+                            self.write_cache_layer(&tkey, Some(&val)).await;
+                            return Ok(Some(val));
+                        }
+                        None => {
+                            self.write_cache_layer(&tkey, None).await;
+                        }
                     }
-                    // 无覆盖 → 继续回落平台默认层
                 }
             }
         }
@@ -704,7 +734,10 @@ impl SysConfigService {
     /// 主判据已改为治理列 `visible_to_tenant='0'` 的显式声明（见 `get_config_by_key`）；
     /// 本函数仅在治理列缺省（历史数据 / 非平台行）时兜底，
     /// 避免通过 `/system/config/configKey/{key}` 泄露密钥类明文（SEC-信息泄露面）。
-    fn is_sensitive_key(key: &str) -> bool {
+    ///
+    /// b349 升为 `pub(crate)`：列表与导出面复用同一判定——此前详情 `***` 而列表
+    /// JSON / Excel 导出明文直出，同一操作者两面口径自相矛盾（掩码仅剩 UI 装饰）。
+    pub(crate) fn is_sensitive_key(key: &str) -> bool {
         let lower = key.to_ascii_lowercase();
         lower.contains("secret")
             || lower.contains("password")
@@ -738,6 +771,17 @@ impl SysConfigService {
 
         // 批八十六 N-1/N-2：退役键不得新建、带值域键的取值必须命中集合
         Self::ensure_value_writable(&dto.config_key, dto.config_value.as_deref())?;
+
+        // b349：租户覆盖行必须带值——config_value=None 落库的覆盖行在读取侧
+        // 是"行存在但值 NULL"，若不拒绝会把"显式覆盖为空"与"未覆盖"两类状态
+        // 混进同一行（A4 修复前读取侧折叠回落平台层，列表却显示"已覆盖"）。
+        // 读取侧已按 Some("") 如实处理 NULL，但写入闸仍然要求显式——
+        // "覆盖为空"的正确表达是提交空串，让管理员的选择在两页面都可见。
+        if operator_tid != 0 && dto.config_value.is_none() {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.config.tenant_value_required"
+            )));
+        }
 
         // 唯一性校验：复合唯一域 (tenant_id, config_key)，同租户内键名唯一
         let existing = self

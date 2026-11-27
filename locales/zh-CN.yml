@@ -260,6 +260,8 @@ error:
     import_dept_not_found: "部门「%{name}」不存在"
     import_dept_ambiguous: "部门名称「%{name}」在多个租户下重名（tenant_id：%{tids}），无法确定归属；请改用唯一部门名，或在该租户内导入"
     import_duplicate_in_file: 与文件中其它行登录名称重复
+    import_email_duplicate_in_file: 与文件中其它行邮箱重复
+    import_email_occupied: 该邮箱已被其它账号占用（含已删除账号），请换邮箱或先清理占用
     import_admin_forbidden: 不允许通过批量导入修改超级管理员
     import_header_invalid: "导入模板表头不完整：缺少「%{headers}」列（请使用系统提供的模板，可调整列顺序但不得改名）"
     pwd_reset_token_invalidate_failed: 密码已重置，但会话吊销失败（旧令牌可能仍在有效期内），请重试
@@ -285,6 +287,7 @@ error:
     flag_invalid: 参数治理标志不合法（%{field} 仅接受 0 或 1）
     value_domain_invalid: '参数值不合法，仅允许：%{allowed}'
     key_retired: 该参数键已退役（无任何运行时消费者），不再支持新建或修改
+    tenant_value_required: 租户覆盖参数必须填写参数键值（覆盖为空请提交空串）
     governance_platform_only: 参数治理视图属平台专属，仅平台管理员可查看
   dept:
     not_found: 部门不存在

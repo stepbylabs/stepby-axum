@@ -283,11 +283,29 @@ impl SysDictService {
     }
 
     /// 失效指定层 + dict_type 的缓存（best-effort，失败仅记日志不阻断业务）
+    ///
+    /// b349：延迟二次删除（与 config 侧同族）——cache-aside 回填竞态：读请求在
+    /// 写提交前查 DB 得旧值、提交后回填旧值 ⇒ 字典标签脏读最长 TTL 1800s（30 分钟
+    /// 展示旧标签）。立即 DEL 覆盖早回填窗口，1s 延迟 DEL 覆盖慢回填窗口。
     async fn invalidate_cache(&self, tid: i64, dict_type: &str) {
         let key = Self::cache_key(tid, dict_type);
         if let Err(e) = self.store.del(std::slice::from_ref(&key)).await {
             tracing::warn!("失效字典缓存 {} 失败: {}", key, e);
         }
+        let store = self.store.clone();
+        let delayed = key.clone();
+        // b349（fail_closed_guard 锁）：裸 spawn 必须 guard——延迟兜底走 spawn_tracked
+        crate::common::background::spawn_tracked(
+            "dict_cache_delayed_del",
+            crate::common::background::LIGHT_DB_BUDGET,
+            None,
+            async move {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if let Err(e) = store.del(&[delayed]).await {
+                    tracing::debug!(error = %e, "字典缓存延迟二次 DEL 失败（回填窗口兜底落空，TTL 内或脏）");
+                }
+            },
+        );
     }
 
     /// 失效指定层多个 dict_type 的缓存（P2-6：批量 DEL，一次往返）
@@ -295,6 +313,7 @@ impl SysDictService {
     /// 原 Redis pipeline 语义保持：非事务，允许部分成功
     /// （local 档逐键 DELETE 天然部分成功；redis 档单条 DEL 多键等价）。
     /// 保持 best-effort 语义：失败仅 warn 不阻断业务。
+    /// b349：延迟二次删除同 [`Self::invalidate_cache`]（回填竞态兜底）。
     async fn invalidate_caches(&self, tid: i64, dict_types: &[String]) {
         if dict_types.is_empty() {
             return;
@@ -310,6 +329,20 @@ impl SysDictService {
                 e
             );
         }
+        let store = self.store.clone();
+        let delayed = keys;
+        // b349（fail_closed_guard 锁）：裸 spawn 必须 guard——延迟兜底走 spawn_tracked
+        crate::common::background::spawn_tracked(
+            "dict_cache_delayed_del_batch",
+            crate::common::background::LIGHT_DB_BUDGET,
+            None,
+            async move {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if let Err(e) = store.del(&delayed).await {
+                    tracing::debug!(error = %e, "字典缓存批量延迟二次 DEL 失败（回填窗口兜底落空）");
+                }
+            },
+        );
     }
 
     // ==================== 字典类型 ====================

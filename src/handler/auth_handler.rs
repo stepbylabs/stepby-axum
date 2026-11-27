@@ -274,6 +274,12 @@ pub async fn register(
         &state.config.server.trusted_proxies,
     );
     let oper_location = state.ip_locator.locate(&ip);
+    // b349：UA 随注册审计落库（512B 截断，同中间件口径）
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(|ua| crate::middleware::oper_log::safe_truncate(ua, 512))
+        .unwrap_or_default();
 
     // 执行注册，捕获结果用于审计日志（成功/失败均记录）
     let username = dto.username.clone();
@@ -313,6 +319,7 @@ pub async fn register(
             dept_name: String::new(),
             oper_url: "/register".to_string(),
             oper_ip: ip.to_string(),
+            user_agent: user_agent.clone(),
             oper_location,
             // 不记录密码等敏感字段，仅记录用户名（脱敏）
             // P1-5 修复：改用 serde_json::json! 避免手拼 JSON 导致的注入风险

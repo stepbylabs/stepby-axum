@@ -24,7 +24,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
-use crate::common::constants::{MAX_BATCH_DELETE_SIZE, SECS_PER_HOUR, SUPER_ADMIN_USER_ID};
+use crate::common::constants::{MAX_BATCH_DELETE_SIZE, SUPER_ADMIN_USER_ID};
 use crate::common::session_owner::{LegacyOwnerLookup, OwnerVerdict, tenant_scope_is_safe};
 use crate::common::{AjaxResult, AppError, TableDataInfo};
 use crate::middleware::auth::Operator;
@@ -184,6 +184,35 @@ async fn list_sessions(
         // 从 key 提取 token_hash: "online:{token_hash}" → token_hash
         let token_hash = key.strip_prefix("online:").unwrap_or(key).to_string();
         sessions.push((token_hash, session));
+    }
+
+    // b349：幽灵会话过滤（展示一致性）——同设备并发登录的 GET→SETEX 竞态
+    //（finalize_login 四步无原子性：A/B 都读到旧哈希、各写各的 online:{newA/newB}、
+    // user_sessions 最终指向 newB ⇒ online:newA 无人清理，以 JWT 有效期寿命留在
+    // 在线列表虚增"在线人数"，管理员据此误判在线规模）。交叉过滤：SCAN
+    // user_sessions:* 取全部"最新会话指针"，只保留被指针引用的 online 行——
+    // 真实会话必在某一设备的指针里，孤儿 online 行（幽灵）被静默剔除。
+    // 登出场景不受影响（logout 会删 online 行，其指针残留无害）。
+    let session_ptr_keys = state
+        .store
+        .scan("user_sessions:*", Some(5000))
+        .await
+        .unwrap_or_default();
+    let latest_hashes: std::collections::HashSet<String> = if session_ptr_keys.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        match state.store.get_many(&session_ptr_keys).await {
+            Ok(vals) => vals.into_iter().flatten().collect(),
+            Err(e) => {
+                // 指针读取失败 ⇒ 不过滤（保持旧行为），WARN 留痕——
+                // 展示侧兜底不因辅助读取失败而清空整个列表
+                tracing::warn!("读取 user_sessions 指针失败，跳过幽灵会话过滤: {}", e);
+                std::collections::HashSet::new()
+            }
+        }
+    };
+    if !latest_hashes.is_empty() {
+        sessions.retain(|(hash, _)| latest_hashes.contains(hash));
     }
 
     // 3.1 旧会话兜底：v2.13 前的 online JSON 无 tenant_id（serde default=0），
@@ -592,15 +621,10 @@ async fn revoke_one_session(
     //    M-3：精确 TTL 计算（使用 OnlineSession.exp 实际剩余有效期）
     let now_secs = chrono::Utc::now().timestamp();
     let precise_ttl = session.exp.checked_sub(now_secs).unwrap_or(0).max(0);
-    let fallback_ttl = state
-        .config
-        .jwt
-        .expire_hours
-        .saturating_mul(SECS_PER_HOUR)
-        .max(1);
+    let fallback_ttl = state.config.jwt.effective_expire_secs().max(1);
     // exp == 0 表示旧 JSON（无 exp 字段），用 fallback；否则用精确值（至少 1 秒保证写入）
     let blacklist_ttl = if session.exp > 0 {
-        precise_ttl.max(1)
+        precise_ttl.max(1) as u64
     } else {
         fallback_ttl
     };
@@ -815,14 +839,9 @@ pub async fn my_session_logout(
     // 2. 与 force_logout 同款原子吊销（blacklist + online + sso:at，经 store.revoke_session）
     let now_secs = chrono::Utc::now().timestamp();
     let precise_ttl = session.exp.saturating_sub(now_secs).max(0);
-    let fallback_ttl = state
-        .config
-        .jwt
-        .expire_hours
-        .saturating_mul(SECS_PER_HOUR)
-        .max(1);
+    let fallback_ttl = state.config.jwt.effective_expire_secs().max(1);
     let blacklist_ttl = if session.exp > 0 {
-        precise_ttl.max(1)
+        precise_ttl.max(1) as u64
     } else {
         fallback_ttl
     };

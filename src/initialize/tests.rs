@@ -872,6 +872,8 @@ mod schema_equivalence_lock_tests {
         ensure_task_operator_id_column(db).await?;
         // 3.3 Tier-S #2：sys_oper_log.oper_diff
         ensure_oper_log_diff_column(db).await?;
+        // 3.3b b349：sys_oper_log.user_agent
+        ensure_oper_log_user_agent_column(db).await?;
         // 3.4 Tier-S #3：data_rule 两表 + sys_pat
         ensure_data_rule_tables(db).await?;
         ensure_sys_pat_table(db).await?;
@@ -1946,6 +1948,7 @@ mod schema_equivalence_lock_tests {
             "ensure_platform_dept_leaders",
             "ensure_task_operator_id_column",
             "ensure_oper_log_diff_column",
+            "ensure_oper_log_user_agent_column",
             "ensure_data_rule_tables",
             "ensure_sys_pat_table",
             "ensure_sys_pat_menu",

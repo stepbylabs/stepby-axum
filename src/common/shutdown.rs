@@ -62,7 +62,18 @@ pub fn subscribe() -> watch::Receiver<bool> {
         Some(tx) => tx.subscribe(),
         None => {
             let (tx, rx) = watch::channel(false);
-            let _ = SHUTDOWN_TX.set(tx);
+            if SHUTDOWN_TX.set(tx).is_err() {
+                // 并发初始化竞态：另一线程先 set——**权威通道才是置位信号源**。
+                // 本调用方刚建的备用通道已孤儿化（置位只会发生在权威通道上），
+                // 若仍返回它的 rx，这条连接永远收不到停机信号（b348 修复要堵的
+                // 正是"changed() 永不返回"形态）。改订阅权威通道；结局可见性由
+                // fold_scan 锁约束（b349：不得 `let _ =` 丢弃写结局）。
+                let authoritative = SHUTDOWN_TX
+                    .get()
+                    .expect("set 落空 ⇒ 另一线程必然已 set，此处必有值");
+                tracing::debug!("shutdown::subscribe 并发初始化：备用通道孤儿化，改订阅权威通道");
+                return authoritative.subscribe();
+            }
             rx
         }
     }
