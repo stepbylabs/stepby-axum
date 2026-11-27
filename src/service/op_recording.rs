@@ -757,12 +757,16 @@ pub fn build_script(
             s.push_str("# 由 Stepby 操作录制导出——按录制顺序重放这段业务流程\n");
             s.push_str(&format!(
                 "# 录制：{}（{} 步）\n",
-                recording.name,
+                strip_control(&recording.name),
                 steps.len()
             ));
             s.push_str("# 用法：STEPBY_TOKEN=<你的令牌> [STEPBY_BASE=...] sh this.sh\n");
             s.push_str("set -euo pipefail\n");
-            s.push_str(&format!("BASE=\"${{STEPBY_BASE:-{base}}}\"\n"));
+            // 默认值用单引号包裹：环境变量仍可覆盖，但 base 本身不再参与展开
+            // （配置里的地址带 `$`/`"` 时旧写法会把脚本拼坏）。
+            s.push_str("BASE=${STEPBY_BASE:-");
+            s.push_str(&shell_single_quote(base));
+            s.push_str("}\n");
             s.push_str("TOKEN=\"${STEPBY_TOKEN:?请先设置 STEPBY_TOKEN}\"\n");
             s.push_str("AUTH=(-H \"Authorization: Bearer $TOKEN\")\n\n");
             for st in steps {
@@ -772,16 +776,28 @@ pub fn build_script(
                     st.seq,
                     st.note
                         .as_ref()
-                        .map(|n| format!("：{n}"))
+                        .map(|n| format!("：{}", strip_control(n)))
                         .unwrap_or_default()
                 ));
                 s.push_str("curl -sS -X ");
                 s.push_str(&st.method);
-                s.push_str(" \"$BASE");
-                s.push_str(url.trim_start_matches(base));
-                s.push_str("\" \"${AUTH[@]}\"");
+                // 路径与查询串是**数据**，必须整段落在单引号里。
+                //
+                // 旧实现写成 `"$BASE{path}?{query}"`：双引号内 `$(...)` 与反引号会被展开，
+                // 而 `validate_step_path` 并不拒绝 `$` / 反引号 / `"`（它只管空、超长、`..`、
+                // 反斜杠、协议相对 URL），查询串更是原样入库的红脱敏结果。于是一份导入的
+                // 快照（或采集到的一条带 `$(...)` 的 URL）就能让运维执行导出脚本时跑任意命令。
+                // 改成 `"$BASE"'<literal>'`：BASE 仍然展开变量，路径部分是纯字面量。
+                s.push_str(" \"$BASE\"");
+                s.push_str(&shell_single_quote(url.trim_start_matches(base)));
+                s.push_str(" \"${AUTH[@]}\"");
                 if let Some(ct) = st.content_type.as_deref().filter(|c| !c.is_empty()) {
-                    s.push_str(&format!(" -H 'Content-Type: {ct}'"));
+                    // 头值同样走单引号：旧实现把它塞进手写的 `'...'` 里，值里一个 `'` 就击穿。
+                    s.push_str(" -H ");
+                    s.push_str(&shell_single_quote(&format!(
+                        "Content-Type: {}",
+                        strip_control(ct)
+                    )));
                 }
                 s.push_str(&expect_suffix(st));
                 if let Some(body) = st.body.as_deref().filter(|b| !b.is_empty()) {
@@ -793,7 +809,7 @@ pub fn build_script(
         }
         ScriptFormat::Http => {
             let mut s = String::new();
-            s.push_str(&format!("# 录制：{}\n", recording.name));
+            s.push_str(&format!("# 录制：{}\n", strip_control(&recording.name)));
             // .http 变量引用语法是 {{name}}，定义语法是 @name = value
             // （JetBrains HTTP Client 与 VS Code REST Client 一致）；写成 {name} 不会被解析。
             s.push_str("# 变量：把 @token 换成你自己的访问令牌，脚本不内联任何真实凭据\n");
@@ -806,7 +822,7 @@ pub fn build_script(
                     st.seq,
                     st.note
                         .as_ref()
-                        .map(|n| format!("：{n}"))
+                        .map(|n| format!("：{}", strip_control(n)))
                         .unwrap_or_default()
                 ));
                 s.push_str(&format!(
@@ -816,7 +832,7 @@ pub fn build_script(
                 ));
                 s.push_str("Authorization: Bearer {{token}}\n");
                 if let Some(ct) = st.content_type.as_deref().filter(|c| !c.is_empty()) {
-                    s.push_str(&format!("Content-Type: {ct}\n"));
+                    s.push_str(&format!("Content-Type: {}\n", strip_control(ct)));
                 }
                 if let Some(body) = st.body.as_deref().filter(|b| !b.is_empty()) {
                     s.push('\n');
@@ -901,6 +917,17 @@ fn expect_suffix(st: &StepModel) -> String {
 /// POSIX shell 单引号转义（`'` → `'\''`）。
 fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+/// 把控制字符（尤其 `\r` / `\n`）折成空格，供**注释行**与单行头值使用。
+///
+/// 为什么必须有：导出件是给运维 `sh this.sh` 直接跑的。`# 录制：{name}` 里若 name 带换行，
+/// 注释到换行处就结束了，**后面那段用户输入变成一条真的 shell 语句**；同理 step.note。
+/// 这不是假设——录制名与备注都是自由文本，导入的快照更是外部文件。
+fn strip_control(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 // ==================== Service ====================
@@ -1495,6 +1522,117 @@ mod tests {
             expect_status: None,
             note: None,
         }
+    }
+
+    fn recording(name: &str) -> RecordingModel {
+        RecordingModel {
+            tenant_id: 0,
+            recording_id: 1,
+            name: name.to_string(),
+            description: None,
+            source: "api".to_string(),
+            status: "ready".to_string(),
+            step_count: 1,
+            last_run_status: None,
+            last_run_time: None,
+            owner_id: None,
+            owner_name: None,
+            create_time: None,
+            update_time: None,
+        }
+    }
+
+    fn step(seq: i32, method: &str, path: &str) -> StepModel {
+        StepModel {
+            tenant_id: 0,
+            step_id: i64::from(seq),
+            recording_id: 1,
+            seq,
+            method: method.to_string(),
+            path: path.to_string(),
+            query_string: None,
+            content_type: None,
+            body: None,
+            headers_json: None,
+            extract_json: None,
+            expect_status: None,
+            note: None,
+            create_time: None,
+        }
+    }
+
+    /// 导出的 curl 脚本是**给运维直接 `sh` 执行的**，所以路径 / 查询串 / 内容类型 /
+    /// 备注都不得成为可执行的 shell 片段。
+    ///
+    /// 旧实现有三个真实注入面（三处都不需要伪造请求，只要一段导入的快照）：
+    /// ① 路径与查询串写在 `"$BASE{path}?{q}"` 双引号里 ⇒ `$(...)`、反引号会被展开；
+    /// ② Content-Type 手写单引号包裹 ⇒ 值里一个 `'` 就击穿引号；
+    /// ③ 录制名 / 备注原样进注释行 ⇒ 换行让注释提前结束，后续文本变成真语句。
+    #[test]
+    fn curl_export_never_emits_executable_injection_from_step_data() {
+        let mut st = step(1, "POST", "/a/$(touch /tmp/pwned)");
+        st.query_string = Some("q=`id`".to_string());
+        st.content_type = Some("x'; rm -rf / #".to_string());
+        st.note = Some("正常备注\nrm -rf /".to_string());
+
+        let script = build_script(
+            ScriptFormat::Curl,
+            &recording("demo\nrm -rf /"),
+            &[st],
+            "http://127.0.0.1:8080",
+        )
+        .expect("脚本生成不得失败");
+
+        // ① 路径/查询串整段落在单引号字面量里（紧跟在 "$BASE" 之后）
+        assert!(
+            script.contains("\"$BASE\"'/a/$(touch /tmp/pwned)?q=`id`'"),
+            "路径与查询串必须作为单引号字面量拼接，实际：\n{script}"
+        );
+        // ② 内容类型经 POSIX 单引号转义（`'` → `'\''`）
+        assert!(
+            script.contains("'Content-Type: x'\\''; rm -rf / #'"),
+            "Content-Type 必须整体走 shell_single_quote，实际：\n{script}"
+        );
+        // ③ 注释行不得被换行截断出独立可执行语句
+        assert!(
+            !script.lines().any(|line| line.trim() == "rm -rf /"),
+            "备注/录制名的换行不得把后续文本变成可执行语句，实际：\n{script}"
+        );
+        // 变量默认值本身也不参与展开
+        assert!(
+            script.contains("BASE=${STEPBY_BASE:-'http://127.0.0.1:8080'}"),
+            "base 必须作为单引号字面量出现在默认值位，实际：\n{script}"
+        );
+    }
+
+    /// 正常数据不得被上面那套引号规则改坏（防"为了安全把脚本拼成跑不通的样子"）。
+    #[test]
+    fn curl_export_keeps_plain_steps_verbatim() {
+        let mut st = step(1, "GET", "/system/user/list");
+        st.query_string = Some("pageNum=1&pageSize=10".to_string());
+        st.content_type = Some("application/json".to_string());
+        st.body = Some(r#"{"a":1}"#.to_string());
+        st.note = Some("查询用户".to_string());
+
+        let script = build_script(
+            ScriptFormat::Curl,
+            &recording("正常录制"),
+            &[st],
+            "http://127.0.0.1:8080/",
+        )
+        .expect("脚本生成不得失败");
+
+        assert!(script.starts_with("#!/usr/bin/env bash\n"));
+        assert!(script.contains("set -euo pipefail"));
+        assert!(
+            script.contains("\"$BASE\"'/system/user/list?pageNum=1&pageSize=10'"),
+            "正常路径必须逐字保留，实际：\n{script}"
+        );
+        assert!(script.contains("-H 'Content-Type: application/json'"));
+        assert!(script.contains(r#"--data-binary '{"a":1}'"#));
+        assert!(script.contains("# ---- 第 1 步：查询用户 ----"));
+        // 尾部斜杠归一：不得出现 `//system/...`
+        assert!(!script.contains("//system/user/list"));
     }
 
     /// 三条写入路径（追加 / 就地改 / 导入）共用同一份校验：方法白名单与站内相对路径。

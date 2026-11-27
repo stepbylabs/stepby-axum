@@ -88,6 +88,23 @@ impl std::fmt::Display for SchedulerError {
 
 impl std::error::Error for SchedulerError {}
 
+/// 手动执行一次（`run_once`）的**受理结果**。
+///
+/// 为什么需要区分：手动执行是"受理后异步跑"，处理器不能等任务跑完再回响应；但
+/// 旧实现无论派发与否都返回 `Ok(())`，于是 `concurrent='1'`（禁止并发，默认）的任务
+/// 正在跑时再点一次「执行一次」，后台 `ExecutingFlagGuard::try_acquire` 直接跳过，
+/// 接口却仍回 200 —— 前端弹「执行成功」。用户据此认为"又跑了一遍"，
+/// 实际一次都没有：这是 AGENTS ㊺"不可观测的成功"在任务管理页的形态。
+///
+/// 判据落在这里而不是前端：`executing_jobs` 只有调度器知道，前端无从判断。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOnceOutcome {
+    /// 已取到执行权，任务已派发到后台
+    Started,
+    /// 本实例已有同一任务在执行（`concurrent='1'`），本次**未派发**
+    Busy,
+}
+
 /// SchedulerError → ServiceError 转换（Service 层 ? 自动使用）
 impl From<SchedulerError> for crate::common::error::ServiceError {
     fn from(err: SchedulerError) -> Self {
@@ -1323,10 +1340,15 @@ impl JobScheduler {
                 // catch_unwind 捕获 async fn 内部的 panic，防止 panic 影响调度器运行时
                 // 注意：std::panic::catch_unwind 无法捕获 async fn poll 时的 panic，
                 // 必须使用 futures::FutureExt::catch_unwind 对 Future 本身进行捕获
-                let result =
-                    AssertUnwindSafe(execute_with_logging(&db, store, &executing_jobs, &job))
-                        .catch_unwind()
-                        .await;
+                let result = AssertUnwindSafe(execute_with_logging(
+                    &db,
+                    store,
+                    &executing_jobs,
+                    &job,
+                    None,
+                ))
+                .catch_unwind()
+                .await;
 
                 if let Err(panic_err) = result {
                     tracing::error!(
@@ -1427,11 +1449,29 @@ impl JobScheduler {
     ///
     /// 使用 AssertUnwindSafe + catch_unwind 捕获任务函数 panic，
     /// 确保 panic 被记录日志且不影响调度器运行时
-    pub async fn run_once(&self, job: &SysJobModel) -> Result<(), SchedulerError> {
+    pub async fn run_once(&self, job: &SysJobModel) -> Result<RunOnceOutcome, SchedulerError> {
         let db = self.db.clone();
         let store = self.store.clone();
         let executing_jobs = self.executing_jobs.clone();
         let job_clone = job.clone();
+
+        // 先在本实例的原子闸上**占位**，占不到就如实回报 Busy（见 `RunOnceOutcome` 文档）。
+        // 占到的 guard 交给后台任务持有到执行结束——不能在这里 drop，否则闸一松，
+        // 401ms 后另一次点击又能派发第二条并发执行。
+        let enforce_concurrent = job.concurrent.as_deref().unwrap_or("1") == "1";
+        let preacquired = ExecutingFlagGuard::try_acquire(
+            self.executing_jobs.clone(),
+            job.job_id,
+            enforce_concurrent,
+        );
+        if preacquired.is_none() {
+            tracing::info!(
+                job_id = job.job_id,
+                job_name = %job.job_name,
+                "手动执行被跳过：同一任务在本实例执行中（concurrent 禁止并发），如实回报 Busy"
+            );
+            return Ok(RunOnceOutcome::Busy);
+        }
 
         tokio::spawn(async move {
             // catch_unwind 捕获 async fn 内部的 panic，防止 panic 跨 spawn 边界传播
@@ -1442,6 +1482,7 @@ impl JobScheduler {
                 store,
                 &executing_jobs,
                 &job_clone,
+                preacquired,
             ))
             .catch_unwind()
             .await;
@@ -1457,7 +1498,7 @@ impl JobScheduler {
             }
         });
 
-        Ok(())
+        Ok(RunOnceOutcome::Started)
     }
 
     /// 关闭调度器，停止所有定时任务（P0-R81-020）
@@ -1684,6 +1725,7 @@ async fn execute_with_logging(
     store: Arc<dyn crate::shared_store::SharedStore>,
     executing_jobs: &Arc<std::sync::Mutex<HashMap<i64, bool>>>,
     job: &SysJobModel,
+    preacquired: Option<ExecutingFlagGuard>,
 ) {
     // 分布式锁：TTL 90 秒（REGRESS-008：原 30s < 任务 60s 超时，锁过期后可重复执行）
     // 多实例部署时，其他实例获取锁失败则跳过本次执行
@@ -1722,29 +1764,37 @@ async fn execute_with_logging(
     let concurrent = job.concurrent.as_deref().unwrap_or("1");
     let enforce_concurrent = concurrent == "1";
 
-    // 原子化 check-and-set 获取执行权（防止 TOCTOU 竞态导致重复执行）
-    let mut guard = match ExecutingFlagGuard::try_acquire(
-        executing_jobs.clone(),
-        job.job_id,
-        enforce_concurrent,
-    ) {
+    // 原子化 check-and-set 获取执行权（防止 TOCTOU 竞态导致重复执行）。
+    //
+    // 手动执行（`run_once`）在上游**先占闸**再 spawn —— 它需要"占不到"这个结论来如实
+    // 回报 `RunOnceOutcome::Busy`，而占到的 guard 必须一路持有到执行结束（在这里重新
+    // try_acquire 会因为闸已被自己占住而必然失败 ⇒ 任务被静默跳过）。因此本函数接受
+    // 预占的 guard：`Some` 直接接管，`None` 走与定时触发完全相同的原子 check-and-set。
+    let mut guard = match preacquired {
         Some(g) => g,
-        None => {
-            tracing::debug!("任务 {} 禁止并发，跳过本次执行", job.job_name);
-            // 释放分布式锁（本实例并发跳过，允许其他实例或其他周期执行）
-            // P0-6/30 改进：使用 CAS 释放，避免误删其他实例持有的锁
-            // b71 吞错治理：释放失败必须留痕——未释放的锁要等 TTL 才自动过期，
-            // 期间该任务在所有实例上都被跳过；原 `let _ =` 让这种"任务静默停摆 N 分钟"
-            // 在日志里完全没有信号。
-            if let Err(e) = store.lock_release(&lock_handle).await {
-                tracing::warn!(
-                    job = %job.job_name,
-                    error = %e,
-                    "并发跳过后的分布式锁释放失败：该任务将冻结到锁 TTL 自然过期"
-                );
+        None => match ExecutingFlagGuard::try_acquire(
+            executing_jobs.clone(),
+            job.job_id,
+            enforce_concurrent,
+        ) {
+            Some(g) => g,
+            None => {
+                tracing::debug!("任务 {} 禁止并发，跳过本次执行", job.job_name);
+                // 释放分布式锁（本实例并发跳过，允许其他实例或其他周期执行）
+                // P0-6/30 改进：使用 CAS 释放，避免误删其他实例持有的锁
+                // b71 吞错治理：释放失败必须留痕——未释放的锁要等 TTL 才自动过期，
+                // 期间该任务在所有实例上都被跳过；原 `let _ =` 让这种"任务静默停摆 N 分钟"
+                // 在日志里完全没有信号。
+                if let Err(e) = store.lock_release(&lock_handle).await {
+                    tracing::warn!(
+                        job = %job.job_name,
+                        error = %e,
+                        "并发跳过后的分布式锁释放失败：该任务将冻结到锁 TTL 自然过期"
+                    );
+                }
+                return;
             }
-            return;
-        }
+        },
     };
 
     let start = std::time::Instant::now();
@@ -3698,7 +3748,7 @@ mod tests {
             Arc::new(|| Box::pin(async { Ok("all-good".to_string()) })),
         );
         let job = job(9001, "unit-success", "0 0 3 * * *", target);
-        execute_with_logging(&db, store, &executing_jobs, &job).await;
+        execute_with_logging(&db, store, &executing_jobs, &job, None).await;
         let log_repo = SysJobLogRepository::new(db.clone());
         let logs = log_repo
             .find_by_job_name("unit-success", None)
@@ -3734,7 +3784,7 @@ mod tests {
             }),
         );
         let job = job(9002, "unit-fail", "0 0 3 * * *", target);
-        execute_with_logging(&db, store, &executing_jobs, &job).await;
+        execute_with_logging(&db, store, &executing_jobs, &job, None).await;
         let log_repo = SysJobLogRepository::new(db.clone());
         let logs = log_repo.find_by_job_name("unit-fail", None).await.unwrap();
         assert_eq!(logs.len(), 1);
@@ -3758,7 +3808,7 @@ mod tests {
         });
         registry::register_task(target, f);
         let job = job(9003, "unit-panic", "0 0 3 * * *", target);
-        execute_with_logging(&db, store, &executing_jobs, &job).await;
+        execute_with_logging(&db, store, &executing_jobs, &job, None).await;
         let log_repo = SysJobLogRepository::new(db.clone());
         let logs = log_repo.find_by_job_name("unit-panic", None).await.unwrap();
         assert_eq!(logs.len(), 1);
@@ -3789,7 +3839,7 @@ mod tests {
             "0 0 3 * * *",
             "unitTest.scheduler.never",
         );
-        execute_with_logging(&db, store, &executing_jobs, &job).await;
+        execute_with_logging(&db, store, &executing_jobs, &job, None).await;
         let log_repo = SysJobLogRepository::new(db.clone());
         let logs = log_repo
             .find_by_job_name("unit-skiplock", None)
@@ -3814,7 +3864,7 @@ mod tests {
             "0 0 3 * * *",
             "unitTest.scheduler.never",
         );
-        execute_with_logging(&db, store.clone(), &executing_jobs, &job).await;
+        execute_with_logging(&db, store.clone(), &executing_jobs, &job, None).await;
         let log_repo = SysJobLogRepository::new(db.clone());
         let logs = log_repo
             .find_by_job_name("unit-skipconcurrent", None)
@@ -3911,6 +3961,41 @@ mod tests {
         let log_repo = SysJobLogRepository::new(db.clone());
         let logs = log_repo.find_by_job_name("unit-once", None).await.unwrap();
         assert_eq!(logs.len(), 1);
+    }
+
+    /// 手动执行的受理结果必须如实：同一任务在本实例执行中（`concurrent='1'`）时，
+    /// `run_once` 必须回 `Busy` 而不是"派发成功"。
+    ///
+    /// 旧实现无论闸有没有占上都 `Ok(())`，前端据此弹「执行成功」——用户以为又跑了一遍，
+    /// 实际 `execute_with_logging` 里的 `try_acquire` 直接跳过本次（㊺ 不可观测的成功）。
+    /// 判据只能落在调度器：`executing_jobs` 是进程内私有状态，前端与服务层都看不到。
+    #[tokio::test]
+    async fn run_once_reports_busy_when_same_job_is_executing() {
+        let Some(scheduler) = build_scheduler().await else {
+            return;
+        };
+        registry::register_task(
+            "unitTest.scheduler.busy",
+            Arc::new(|| Box::pin(async { Ok("busy-probe".to_string()) })),
+        );
+        let j = job(1006, "unit-busy", "0 0 3 * * *", "unitTest.scheduler.busy");
+
+        // 模拟"同一任务正在执行"：与 execute_with_logging 用同一个原子闸。
+        let held = ExecutingFlagGuard::try_acquire(scheduler.executing_jobs.clone(), 1006, true)
+            .expect("首次占闸必须成功（否则这条用例的输入已经不成立）");
+        assert_eq!(
+            scheduler.run_once(&j).await.unwrap(),
+            RunOnceOutcome::Busy,
+            "闸被占住时必须如实回报 Busy，不得假报 Started"
+        );
+
+        // 闸释放后同一调用必须真的派发 —— 否则上面那条断言对"永远返回 Busy"也成立。
+        drop(held);
+        assert_eq!(
+            scheduler.run_once(&j).await.unwrap(),
+            RunOnceOutcome::Started,
+            "闸空闲时必须真的派发"
+        );
     }
 
     #[tokio::test]

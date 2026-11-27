@@ -938,8 +938,14 @@ impl SysJobService {
             )));
         }
 
-        self.scheduler.run_once(&job).await?;
-        Ok(())
+        // 受理结果必须如实回报：`concurrent='1'` 的任务正在跑时，调度器不会派发第二次，
+        // 旧实现无论派发与否都回 200，前端弹「执行成功」而实际一次都没跑（㊺ 不可观测的成功）。
+        match self.scheduler.run_once(&job).await? {
+            crate::scheduler::RunOnceOutcome::Started => Ok(()),
+            crate::scheduler::RunOnceOutcome::Busy => {
+                Err(ServiceError::conflict(&crate::tr!("error.job.busy")))
+            }
+        }
     }
 
     /// 分页查询任务日志
