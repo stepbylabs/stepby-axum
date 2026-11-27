@@ -353,10 +353,10 @@ async fn probe_mail(state: &Arc<AppState>) -> Result<(ProbeStatus, Option<String
             let host = state.config.mail.host.clone();
             let port = state.config.mail.port;
             state.mailer_service.probe().await?;
-            Ok((
-                ProbeStatus::Up,
-                Some(format!("SMTP 握手成功（{host}:{port}）")),
-            ))
+            // b351：公开探针不带内网拓扑——host:port（内网 SMTP 网关地址）只进日志，
+            // detail 用固定文案（与其它探针"可观测但不泄内网"同口径）。
+            tracing::info!("SMTP 探针成功（host={host} port={port}）");
+            Ok((ProbeStatus::Up, Some("SMTP 握手成功".to_string())))
         }
     }
 }
@@ -385,7 +385,7 @@ async fn probe_storage(
     // 同步 fs 写删整体放进阻塞线程池（异步上下文内不做裸 fs IO，目录判定也在其中）
     let detail = tokio::task::spawn_blocking(move || writable_probe(&base))
         .await
-        .map_err(|e| ServiceError::internal(&format!("存储探测任务丢失: {e}")))??;
+        .map_err(|e| ServiceError::internal("存储探测任务丢失").with_source(e))??;
     Ok((ProbeStatus::Up, Some(detail)))
 }
 
@@ -415,7 +415,7 @@ fn writable_probe(base: &Path) -> Result<String, ServiceError> {
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "<配置目录>".to_string());
     std::fs::write(&path, b"probe")
-        .map_err(|e| ServiceError::internal(&format!("上传目录不可写（{hint}）: {e}")))?;
+        .map_err(|e| ServiceError::internal(&format!("上传目录不可写（{hint}）")).with_source(e))?;
     if let Err(e) = std::fs::remove_file(&path) {
         // 写成功但删不掉：目录可用，只是探针残留（WARN 留痕，不判故障）
         tracing::warn!(error = %e, path = %path.display(), "健康探针临时文件清理失败");
@@ -439,7 +439,7 @@ async fn probe_webhook(
         .web_hook_service
         .count_enabled_hooks()
         .await
-        .map_err(|e| ServiceError::internal(&format!("读取启用回调失败: {e}")))?;
+        .map_err(|e| ServiceError::internal("读取启用回调失败").with_source(e))?;
     if enabled == 0 {
         return Ok((
             ProbeStatus::Skipped,
@@ -451,7 +451,7 @@ async fn probe_webhook(
         .web_hook_service
         .count_failed_deliveries_since(since)
         .await
-        .map_err(|e| ServiceError::internal(&format!("读取投递留痕失败: {e}")))?;
+        .map_err(|e| ServiceError::internal("读取投递留痕失败").with_source(e))?;
     if failed == 0 {
         Ok((
             ProbeStatus::Up,

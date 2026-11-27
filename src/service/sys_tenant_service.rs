@@ -2178,7 +2178,7 @@ impl SysTenantService {
                 })
             })
             .await
-            .map_err(|e| ServiceError::internal(&format!("租户恢复事务失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("租户恢复事务失败").with_source(e))?;
 
         // 域名链路：短码变化，失效 tenant:code 缓存（旧码 / 恢复码 / 最终码）
         self.invalidate_code_cache(&tenant.tenant_code).await;

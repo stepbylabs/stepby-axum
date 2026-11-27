@@ -1318,7 +1318,7 @@ impl SysDictService {
             .store
             .scan(&pattern, None)
             .await
-            .map_err(|e| ServiceError::internal(&format!("扫描字典缓存键失败: {}", e)))?;
+            .map_err(|e| ServiceError::internal("扫描字典缓存键失败").with_source(e))?;
 
         if keys_to_delete.is_empty() {
             return Ok(());
@@ -1329,7 +1329,7 @@ impl SysDictService {
             .store
             .del(&keys_to_delete)
             .await
-            .map_err(|e| ServiceError::internal(&format!("删除字典缓存键失败: {}", e)))?;
+            .map_err(|e| ServiceError::internal("删除字典缓存键失败").with_source(e))?;
         // R5-TRACE-17：字典缓存刷新属**高频常规**操作（每次字典变更都会触发），
         // 原 info 级会在多实例/批量导入场景刷屏；降为 debug，保留排障能力而不淹没告警。
         tracing::debug!("刷新字典缓存：删除 {} 个键", count);

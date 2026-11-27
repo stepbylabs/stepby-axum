@@ -757,7 +757,7 @@ impl SysBackupService {
             .backup_repo
             .find_stale_running(stale_before)
             .await
-            .map_err(|e| ServiceError::internal(&format!("查询中断备份日志失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("查询中断备份日志失败").with_source(e))?;
         let total = rows.len() as u64;
         for row in rows {
             let backup_id = row.backup_id;
@@ -769,9 +769,8 @@ impl SysBackupService {
                 (BACKUP_TIMEOUT_SECS * 2 + 60) / 60
             )));
             self.backup_repo.update(am).await.map_err(|e| {
-                ServiceError::internal(&format!(
-                    "收敛中断备份日志失败 (backup_id={backup_id}): {e}"
-                ))
+                ServiceError::internal(&format!("收敛中断备份日志失败 (backup_id={backup_id})"))
+                    .with_source(e)
             })?;
         }
         if total > 0 {
@@ -968,9 +967,9 @@ impl SysBackupService {
         // 与 `sys_audit_change_service::resolve_operator` 的分工只看一件事——缺省值会不会
         // 成为不可逆动作的输入；会 ⇒ 上抛，不会 ⇒ 缺省 + 留痕。
         let tenant_code = crate::common::raw_cell::required_str(&tenant_row, "tenant_code")
-            .map_err(|e| ServiceError::internal(&format!("租户编码读取失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("租户编码读取失败").with_source(e))?;
         let tenant_name = crate::common::raw_cell::required_str(&tenant_row, "tenant_name")
-            .map_err(|e| ServiceError::internal(&format!("租户名称读取失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("租户名称读取失败").with_source(e))?;
 
         // 2. 逐表导出（表 / 列缺失则跳过并登记，兼容历史库）
         let mut tables = serde_json::Map::new();
@@ -1269,6 +1268,7 @@ impl SysBackupService {
                     code: e.code,
                     message: message.clone(),
                     retry_after: e.retry_after,
+                    source: e.source,
                 };
                 ("failed".to_string(), Some(message), Some(returned))
             }

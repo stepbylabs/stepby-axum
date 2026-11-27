@@ -275,7 +275,7 @@ impl SysConfigService {
             })
         })
         .await
-        .map_err(|e| ServiceError::internal(&format!("写入平台配置失败: {e}")))?;
+        .map_err(|e| ServiceError::internal("写入平台配置失败").with_source(e))?;
         Ok(())
     }
 
@@ -1145,7 +1145,7 @@ impl SysConfigService {
             .store
             .scan(&pattern, None)
             .await
-            .map_err(|e| ServiceError::internal(&format!("扫描配置缓存键失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("扫描配置缓存键失败").with_source(e))?;
         if keys.is_empty() {
             return Ok(0);
         }
@@ -1154,7 +1154,7 @@ impl SysConfigService {
             .store
             .del(&keys)
             .await
-            .map_err(|e| ServiceError::internal(&format!("删除配置缓存键失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("删除配置缓存键失败").with_source(e))?;
         tracing::debug!(count, "配置缓存已刷新");
         Ok(count)
     }

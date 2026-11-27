@@ -357,7 +357,7 @@ impl OpRecordingReplayService {
         // 持至执行结束，闸满语义才与注释一致：整机同时最多 2 个回放在跑，
         // 第三个启动者拿到 429 + Retry-After（人类可重来 ⇒ 拒绝而非排队，A.2）。
         // dry_run 在此之前已提前返回，预检不占闸。
-        // AppError→ServiceError 逐字段迁移（code/message/retry_after），429 契约不变。
+        // AppError→ServiceError 逐字段迁移（code/message/retry_after/source），429 契约不变。
         let gate_permit = crate::common::resource_gate::try_enter(
             crate::common::resource_gate::HeavyEntry::RecordingReplay,
         )
@@ -365,6 +365,7 @@ impl OpRecordingReplayService {
             code: e.code,
             message: e.message,
             retry_after: e.retry_after,
+            source: e.source,
         })?;
         let key = crate::common::write_guard::recording_replay_key(recording_id);
         let total = steps.len() as i32;

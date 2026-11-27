@@ -1000,6 +1000,7 @@ impl OpRecordingService {
                 "Recording name length must be 1..=120",
             )));
         }
+        validate_description(dto.description.as_ref())?;
         let source = match dto.source.as_deref().unwrap_or("ui") {
             s @ ("ui" | "api" | "import") => s.to_string(),
             other => {
@@ -1046,6 +1047,7 @@ impl OpRecordingService {
                 "Recording name length must be 1..=120",
             )));
         }
+        validate_description(dto.description.as_ref())?;
         let status = match dto.status.as_deref().unwrap_or("ready") {
             s @ ("draft" | "ready" | "archived") => s.to_string(),
             other => {
@@ -1253,6 +1255,7 @@ impl OpRecordingService {
                 "Recording name length must be 1..=120",
             )));
         }
+        validate_description(dto.description.as_ref())?;
 
         let mut seeds = Vec::with_capacity(dto.steps.len());
         for (idx, st) in dto.steps.iter().enumerate() {
@@ -1453,6 +1456,20 @@ pub async fn authorized_ids(
     tenant_scope: Option<i64>,
 ) -> Result<BTreeSet<i64>, ServiceError> {
     Ok(repo.existing_ids(ids, tenant_scope).await?)
+}
+
+/// b351：录制说明列宽护栏（description VARCHAR(500)，三表同宽）。
+/// 超长此前直达 MySQL STRICT → 500；入库前折成 400 可归因。
+fn validate_description(description: Option<&String>) -> Result<(), ServiceError> {
+    if let Some(d) = description.map(|s| s.trim()).filter(|s| !s.is_empty())
+        && d.chars().count() > 500
+    {
+        return Err(ServiceError::bad_request(pick(
+            "录制说明长度不能超过 500 字符",
+            "Recording description length must be <=500",
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

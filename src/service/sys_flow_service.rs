@@ -204,7 +204,7 @@ pub mod biz_type {
             let graph = crate::common::flow_graph::FlowGraph::parse_and_validate(&def.graph_json)
                 .map_err(|e| ServiceError::bad_request(&e))?;
             let snapshot: serde_json::Value = serde_json::from_str(&doc.fields_json)
-                .map_err(|e| ServiceError::internal(&format!("字段快照损坏: {e}")))?;
+                .map_err(|e| ServiceError::internal("字段快照损坏").with_source(e))?;
             let route = graph
                 .route_graph(&snapshot)
                 .map_err(|e| ServiceError::bad_request(&e))?;

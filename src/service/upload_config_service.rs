@@ -279,7 +279,7 @@ impl UploadConfigService {
             && !k.trim().is_empty()
         {
             let sealed = encrypt_config_value(k.trim(), &self.enc_key)
-                .map_err(|e| ServiceError::internal(&format!("secret_key 加密失败: {e}")))?;
+                .map_err(|e| ServiceError::internal("secret_key 加密失败").with_source(e))?;
             pairs.push((KEY_SECRET_KEY, sealed));
         }
         if let Some(v) = dto.endpoint.as_deref() {

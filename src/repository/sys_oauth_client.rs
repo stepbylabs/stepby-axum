@@ -145,4 +145,19 @@ impl SysOauthClientRepository {
             .await?;
         Ok(())
     }
+
+    /// b351：按主键集合批查（批量吊销用——替代循环逐主键往返）。
+    pub async fn find_by_pks_conn<C: sea_orm::ConnectionTrait>(
+        &self,
+        conn: &C,
+        ids: &[i64],
+    ) -> Result<Vec<Model>, DbErr> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        SysOauthClient::find()
+            .filter(Column::SsoClientId.is_in(ids.iter().copied()))
+            .all(conn)
+            .await
+    }
 }

@@ -90,6 +90,40 @@ impl SysOauthConsentRepository {
         Ok(rows.into_iter().map(|m| m.user_id).collect())
     }
 
+    /// b351：批量版——一次 IN 查询取回多个 client 的 (client_id, user_id) 对，
+    /// 替代批量吊销循环里的逐客户端往返（事务持锁时长随批规模线性放大）。
+    pub async fn pairs_by_clients_conn<C: sea_orm::ConnectionTrait>(
+        &self,
+        conn: &C,
+        client_ids: &[String],
+    ) -> Result<Vec<(String, i64)>, DbErr> {
+        if client_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = Entity::find()
+            .filter(Column::ClientId.is_in(client_ids.iter().cloned()))
+            .filter(Column::DelFlag.ne("2"))
+            .all(conn)
+            .await?;
+        Ok(rows.into_iter().map(|m| (m.client_id, m.user_id)).collect())
+    }
+
+    /// b351：批量版删除（一次 DELETE ... IN）。
+    pub async fn delete_by_clients_conn<C: sea_orm::ConnectionTrait>(
+        &self,
+        conn: &C,
+        client_ids: &[String],
+    ) -> Result<(), DbErr> {
+        if client_ids.is_empty() {
+            return Ok(());
+        }
+        Entity::delete_many()
+            .filter(Column::ClientId.is_in(client_ids.iter().cloned()))
+            .exec(conn)
+            .await?;
+        Ok(())
+    }
+
     /// 删除某 client 的全部授权记录（管理员删除客户端时级联清理，v2-K4）
     pub async fn delete_by_client(&self, client_id: &str) -> Result<(), DbErr> {
         self.delete_by_client_conn(self.base.db(), client_id).await

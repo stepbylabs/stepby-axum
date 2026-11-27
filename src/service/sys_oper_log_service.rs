@@ -487,7 +487,7 @@ impl SysOperLogService {
             .oper_log_repo
             .filter_ids_in_scope(&db, &oper_ids, tenant_scope)
             .await
-            .map_err(|e| ServiceError::internal(&format!("可删集合筛选失败: {}", e)))?;
+            .map_err(|e| ServiceError::internal("可删集合筛选失败").with_source(e))?;
         if oper_ids.is_empty() {
             // 请求的 id 全不在本租户范围内：既不删、也**不登记任何锚点**
             return Ok(());
@@ -513,7 +513,7 @@ impl SysOperLogService {
             .oper_log_repo
             .find_chain_rows_in_range(&db, min_id, max_id)
             .await
-            .map_err(|e| ServiceError::internal(&format!("链行范围查询失败: {}", e)))?;
+            .map_err(|e| ServiceError::internal("链行范围查询失败").with_source(e))?;
         // 散段切分：与按时间范围清理路径**同一纯函数**（判据不得两处各写一遍）
         let id_set: std::collections::HashSet<i64> = oper_ids.iter().copied().collect();
         let segments = segment_chain_runs(&all_chain, &id_set);
@@ -524,7 +524,7 @@ impl SysOperLogService {
         let tx = db
             .begin()
             .await
-            .map_err(|e| ServiceError::internal(&format!("开启删除事务失败: {}", e)))?;
+            .map_err(|e| ServiceError::internal("开启删除事务失败").with_source(e))?;
         for (first, last, last_hash) in &segments {
             let anchor = AnchorActiveModel {
                 anchor_id: NotSet,
@@ -539,15 +539,15 @@ impl SysOperLogService {
             anchor_repo
                 .insert_conn(&tx, anchor)
                 .await
-                .map_err(|e| ServiceError::internal(&format!("删除锚点登记失败: {}", e)))?;
+                .map_err(|e| ServiceError::internal("删除锚点登记失败").with_source(e))?;
         }
         self.oper_log_repo
             .delete_by_ids_conn(&tx, &oper_ids, tenant_scope)
             .await
-            .map_err(|e| ServiceError::internal(&format!("批量删除失败: {}", e)))?;
+            .map_err(|e| ServiceError::internal("批量删除失败").with_source(e))?;
         tx.commit()
             .await
-            .map_err(|e| ServiceError::internal(&format!("删除事务提交失败: {}", e)))?;
+            .map_err(|e| ServiceError::internal("删除事务提交失败").with_source(e))?;
         if !segments.is_empty() {
             tracing::info!(
                 segments = segments.len(),
@@ -686,7 +686,7 @@ impl SysOperLogService {
             .oper_log_repo
             .delete_window_stats(db, cond.clone())
             .await
-            .map_err(|e| ServiceError::internal(&format!("清理窗口统计失败: {}", e)))?;
+            .map_err(|e| ServiceError::internal("清理窗口统计失败").with_source(e))?;
         if stats.total_rows == 0 {
             return Ok(0);
         }
@@ -719,7 +719,7 @@ impl SysOperLogService {
             .oper_log_repo
             .delete_window_stats(db, cond.clone())
             .await
-            .map_err(|e| ServiceError::internal(&format!("清理窗口统计（持锁重算）失败: {}", e)))?;
+            .map_err(|e| ServiceError::internal("清理窗口统计（持锁重算）失败").with_source(e))?;
         if stats.total_rows == 0 {
             // 归档导出期间窗口已被别的清理方删空：本卷归档没有任何锚点会指向它，
             // 按与事务失败**同一条**补偿路径删掉（b310：无主归档不可下载、不受轮转清理）
@@ -761,7 +761,7 @@ impl SysOperLogService {
                     .oper_log_repo
                     .count_chain_rows_in_range(db, first, last)
                     .await
-                    .map_err(|e| ServiceError::internal(&format!("区间链行计数失败: {}", e)))?;
+                    .map_err(|e| ServiceError::internal("区间链行计数失败").with_source(e))?;
                 if in_range == stats.chained_rows {
                     vec![(first, last, hash)]
                 } else {
@@ -769,12 +769,12 @@ impl SysOperLogService {
                         .oper_log_repo
                         .find_chained_rows_in_window(db, cond.clone())
                         .await
-                        .map_err(|e| ServiceError::internal(&format!("待删链行读取失败: {}", e)))?;
+                        .map_err(|e| ServiceError::internal("待删链行读取失败").with_source(e))?;
                     let all = self
                         .oper_log_repo
                         .find_chain_rows_in_range(db, first, last)
                         .await
-                        .map_err(|e| ServiceError::internal(&format!("链行范围查询失败: {}", e)))?;
+                        .map_err(|e| ServiceError::internal("链行范围查询失败").with_source(e))?;
                     let ids: std::collections::HashSet<i64> =
                         deleted.iter().map(|(id, _)| *id).collect();
                     segment_chain_runs(&all, &ids)
@@ -791,7 +791,7 @@ impl SysOperLogService {
             let tx = db
                 .begin()
                 .await
-                .map_err(|e| ServiceError::internal(&format!("开启清理事务失败: {}", e)))?;
+                .map_err(|e| ServiceError::internal("开启清理事务失败").with_source(e))?;
 
             for (first, last, last_hash) in &segments {
                 let anchor = AnchorActiveModel {
@@ -807,17 +807,17 @@ impl SysOperLogService {
                 anchor_repo
                     .insert_conn(&tx, anchor)
                     .await
-                    .map_err(|e| ServiceError::internal(&format!("清理锚点登记失败: {}", e)))?;
+                    .map_err(|e| ServiceError::internal("清理锚点登记失败").with_source(e))?;
             }
 
             let result = self
                 .oper_log_repo
                 .delete_by_condition(&tx, cond.clone())
                 .await
-                .map_err(|e| ServiceError::internal(&format!("过期日志删除失败: {}", e)))?;
+                .map_err(|e| ServiceError::internal("过期日志删除失败").with_source(e))?;
             tx.commit()
                 .await
-                .map_err(|e| ServiceError::internal(&format!("清理事务提交失败: {}", e)))?;
+                .map_err(|e| ServiceError::internal("清理事务提交失败").with_source(e))?;
             Ok(result.rows_affected)
         }
         .await;
@@ -877,7 +877,7 @@ impl SysOperLogService {
                     ARCHIVE_BATCH_ROWS,
                 )
                 .await
-                .map_err(|e| ServiceError::internal(&format!("归档导出读取失败: {}", e)))?;
+                .map_err(|e| ServiceError::internal("归档导出读取失败").with_source(e))?;
             if rows.is_empty() {
                 break;
             }
@@ -887,7 +887,7 @@ impl SysOperLogService {
                 }
                 last_oper_id = Some(row.oper_id);
                 serde_json::to_writer(&mut buf, row)
-                    .map_err(|e| ServiceError::internal(&format!("归档序列化失败: {}", e)))?;
+                    .map_err(|e| ServiceError::internal("归档序列化失败").with_source(e))?;
                 buf.push(b'\n');
             }
             offset += rows.len() as u64;
@@ -911,7 +911,7 @@ impl SysOperLogService {
         storage
             .save(ARCHIVE_STORAGE_DIR, 0, &key, "", &buf)
             .await
-            .map_err(|e| ServiceError::internal(&format!("归档对象写入失败: {}", e)))?;
+            .map_err(|e| ServiceError::internal("归档对象写入失败").with_source(e))?;
         Ok(key)
     }
 
@@ -931,13 +931,13 @@ impl SysOperLogService {
             .clone()
             .count(self.base_db())
             .await
-            .map_err(|e| ServiceError::internal(&format!("锚点计数失败: {}", e)))?;
+            .map_err(|e| ServiceError::internal("锚点计数失败").with_source(e))?;
         let rows = selector
             .offset(crate::common::page::offset_of(page_num, page_size))
             .limit(page_size)
             .all(self.base_db())
             .await
-            .map_err(|e| ServiceError::internal(&format!("锚点查询失败: {}", e)))?;
+            .map_err(|e| ServiceError::internal("锚点查询失败").with_source(e))?;
         Ok((rows, total))
     }
 
@@ -951,7 +951,7 @@ impl SysOperLogService {
         let anchor = anchor_repo
             .find_by_id(anchor_id)
             .await
-            .map_err(|e| ServiceError::internal(&format!("锚点查询失败: {}", e)))?
+            .map_err(|e| ServiceError::internal("锚点查询失败").with_source(e))?
             .ok_or_else(|| {
                 ServiceError::not_found(&crate::tr!("error.oper_log.anchor_not_found"))
             })?;
@@ -961,7 +961,7 @@ impl SysOperLogService {
         let bytes = storage
             .read(ARCHIVE_STORAGE_DIR, 0, &key)
             .await
-            .map_err(|e| ServiceError::internal(&format!("归档对象读取失败: {}", e)))?
+            .map_err(|e| ServiceError::internal("归档对象读取失败").with_source(e))?
             .ok_or_else(|| {
                 ServiceError::not_found(&crate::tr!("error.oper_log.archive_object_missing"))
             })?;
@@ -1600,7 +1600,7 @@ impl SysOperLogService {
             .oper_log_repo
             .count_chained()
             .await
-            .map_err(|e| ServiceError::internal(&format!("统计操作日志链失败: {}", e)))?;
+            .map_err(|e| ServiceError::internal("统计操作日志链失败").with_source(e))?;
 
         // 批次十九：锚点快照（链感知保留）——verify 从"链首起验"升级为
         // "锚点链 + 幸存链整体重算"。被物理删除的区间（cleanup / 手动 clean）
@@ -1612,7 +1612,7 @@ impl SysOperLogService {
                     .order_by_asc(crate::entity::sys_log_archive_anchor::Column::AnchorId),
             )
             .await
-            .map_err(|e| ServiceError::internal(&format!("读取清理锚点失败: {}", e)))?;
+            .map_err(|e| ServiceError::internal("读取清理锚点失败").with_source(e))?;
         let anchors: Vec<ChainAnchorSnapshot> = anchor_rows
             .into_iter()
             .map(|a| ChainAnchorSnapshot {
@@ -1635,7 +1635,7 @@ impl SysOperLogService {
                 .oper_log_repo
                 .find_chained_batch(cursor, CHAIN_VERIFY_BATCH)
                 .await
-                .map_err(|e| ServiceError::internal(&format!("读取操作日志链失败: {}", e)))?;
+                .map_err(|e| ServiceError::internal("读取操作日志链失败").with_source(e))?;
             if rows.is_empty() {
                 break;
             }

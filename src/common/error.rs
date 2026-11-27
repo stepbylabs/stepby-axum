@@ -38,6 +38,9 @@ pub struct ServiceError {
     /// 为什么住在 Service 层：锁定窗口由服务层判定（失败计数 + 键 TTL 都在这里），
     /// Handler 层拿不到"还剩多少秒"。放在 Handler 层等于让每个出口自己猜一个数。
     pub retry_after: Option<u64>,
+    /// b351：错误链根因（可选）。经 `with_source` 附加，`From<ServiceError> for
+    /// AppError` 原样携带，IntoResponse 记 tracing 不进响应体（同 AppError 语义）。
+    pub source: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
 
 impl ServiceError {
@@ -46,12 +49,28 @@ impl ServiceError {
             code,
             message: message.into(),
             retry_after: None,
+            source: None,
         }
     }
 
     /// 附加 `Retry-After`（经 `From<ServiceError>` 原样传到 AppError 出口）。
     pub fn with_retry_after(mut self, secs: u64) -> Self {
         self.retry_after = Some(secs);
+        self
+    }
+
+    /// b351：链式附加根因（与 `AppError::with_source` 同款语义）。
+    ///
+    /// 用于收敛 `internal(&format!("...: {e}"))` 族——此前把 DbErr/io::Error 的
+    /// Display 原文（SQL 片段、表名、文件路径）拼进响应体；改后 context 进响应、
+    /// 根因经 `From<ServiceError>` 携带到 AppError，由 IntoResponse 记 tracing
+    /// 且不暴露给客户端。`Into<Box<dyn Error + Send + Sync>>` 同时覆盖 std 错误
+    /// 与 `anyhow::Error`（后者未实现 StdError）。
+    pub fn with_source<E>(mut self, source: E) -> Self
+    where
+        E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        self.source = Some(source.into());
         self
     }
 
@@ -94,6 +113,13 @@ impl From<sea_orm::DbErr> for ServiceError {
             sea_orm::DbErr::RecordNotFound(_) | sea_orm::DbErr::RecordNotUpdated => {
                 ServiceError::not_found(&crate::tr!("error.common.not_found"))
             }
+            // b351：`DbErr::Custom` 是本仓的业务错误消息约定（事务闭包内
+            // `DbErr::Custom(tr!("error.xxx"))` 携带可归因的业务文案）。此前缺显式
+            // 分支落入 `_` 兜底 → 500：任何事务闭包抛 Custom 且结果走 `?`/通用
+            // From 消费时，400 业务错误静默折成 500（b349 教训的残余面——role/menu/
+            // dept 三处显式 match 正是为此手工补的）。单一映射后新事务默认安全；
+            // 配额标记等专用判据在 From 之前先 match，不受影响。
+            sea_orm::DbErr::Custom(msg) => ServiceError::bad_request(msg),
             sea_orm::DbErr::ConnectionAcquire(_) => {
                 tracing::error!("数据库连接获取失败: {}", err);
                 ServiceError::new(503, crate::tr!("error.common.db_acquire"))
@@ -336,7 +362,7 @@ impl From<ServiceError> for AppError {
         AppError {
             code: err.code,
             message: err.message,
-            source: None,
+            source: err.source,
             retry_after: err.retry_after,
         }
     }
@@ -529,12 +555,40 @@ mod tests {
             sea_orm::TransactionError::Transaction(sea_orm::DbErr::RecordNotFound("id".into()))
                 .into();
         assert_eq!(e.code, 404);
+        // b351：事务闭包内 `DbErr::Custom(业务消息)` → 400 且消息可归因。
+        // 此前缺显式分支落入 `_` 兜底 → 500（b349 教训的残余面）——本锁钉住单一映射，
+        // 新事务闭包经 `?`/通用 From 消费时业务错误不再折成 500。
+        let e: ServiceError =
+            sea_orm::TransactionError::Transaction(sea_orm::DbErr::Custom("角色已分配用户".into()))
+                .into();
+        assert_eq!(e.code, 400);
+        assert!(e.message.contains("角色已分配用户"));
+        let e: ServiceError = sea_orm::DbErr::Custom("子菜单存在".into()).into();
+        assert_eq!(e.code, 400);
         // 其它（Connection）→ 500 tx_failed
         let e: ServiceError = sea_orm::TransactionError::Connection(sea_orm::DbErr::Exec(
             sea_orm::RuntimeErr::Internal("conn".into()),
         ))
         .into();
         assert_eq!(e.code, 500);
+    }
+
+    #[test]
+    fn service_error_source_carries_through_app_error() {
+        // b351：with_source 的根因必须经 From<ServiceError> 原样携带到 AppError，
+        // 由 IntoResponse 记 tracing（不进响应体）——断链则根因只留在临时值里丢失。
+        let se =
+            ServiceError::internal("开启事务失败").with_source(std::io::Error::other("disk full"));
+        assert!(se.source.is_some());
+        let ae: AppError = se.into();
+        assert!(
+            ae.source.is_some(),
+            "source 必须跨层携带（断链 = 排障线索丢失）"
+        );
+        // anyhow 错误同样可附（anyhow::Error 未实现 StdError，走 Into<Box<dyn Error>>）
+        let se2 = ServiceError::internal("RSA 密钥生成失败")
+            .with_source(anyhow::anyhow!("join task panicked"));
+        assert!(se2.source.is_some());
     }
 
     #[test]

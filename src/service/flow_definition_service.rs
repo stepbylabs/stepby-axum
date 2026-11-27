@@ -129,7 +129,7 @@ impl FlowDefinitionService {
         let features =
             crate::service::sys_tenant_service::tenant_features_conn(&self.db, operator_tid)
                 .await
-                .map_err(|e| ServiceError::internal(&format!("tenant features: {e}")))?;
+                .map_err(|e| ServiceError::internal("tenant features").with_source(e))?;
         if crate::common::features::designer_write_allowed(
             operator_tid,
             features.mode(DESIGNER_FEATURE_KEY),
@@ -154,7 +154,7 @@ impl FlowDefinitionService {
         let features =
             crate::service::sys_tenant_service::tenant_features_conn(&self.db, operator_tid)
                 .await
-                .map_err(|e| ServiceError::internal(&format!("tenant features: {e}")))?;
+                .map_err(|e| ServiceError::internal("tenant features").with_source(e))?;
         if crate::common::features::designer_read_allowed(
             operator_tid,
             features.mode(DESIGNER_FEATURE_KEY),
@@ -354,7 +354,7 @@ impl FlowDefinitionService {
             .db
             .begin()
             .await
-            .map_err(|e| ServiceError::internal(&format!("开启事务失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("开启事务失败").with_source(e))?;
         // 同 code 历史 is_latest 全部归 '0'
         if let Some(old) = FlowDefEntity::find()
             .filter(crate::entity::flow_definition::Column::TenantId.eq(m.tenant_id))
@@ -388,7 +388,7 @@ impl FlowDefinitionService {
         let inserted = FlowDefEntity::insert(am).exec_with_returning(&txn).await?;
         txn.commit()
             .await
-            .map_err(|e| ServiceError::internal(&format!("提交事务失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("提交事务失败").with_source(e))?;
         Ok(FlowDefPublishVo {
             flow_id: inserted.flow_id,
             version: inserted.version,
@@ -419,7 +419,7 @@ impl FlowDefinitionService {
             .db
             .begin()
             .await
-            .map_err(|e| ServiceError::internal(&format!("开启事务失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("开启事务失败").with_source(e))?;
         let rows = FlowDefEntity::find()
             .filter(FlowDefColumn::FlowId.is_in(flow_ids.clone()))
             .filter(FlowDefColumn::DelFlag.eq("0"))
@@ -473,7 +473,7 @@ impl FlowDefinitionService {
         }
         txn.commit()
             .await
-            .map_err(|e| ServiceError::internal(&format!("提交事务失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("提交事务失败").with_source(e))?;
         Ok(())
     }
 }

@@ -100,6 +100,29 @@ impl SysMsgTemplateRepository {
         q.count(self.base.db()).await
     }
 
+    /// b351：批量占用检测——返回在 `channel_codes` 中被启用模板引用的编码集合，
+    /// 替代批量删渠道循环里的逐渠道 count 往返（语义与逐个版一致：同 tenant_scope）。
+    pub async fn find_referenced_channel_codes(
+        &self,
+        channel_codes: &[String],
+        tenant_scope: Option<i64>,
+    ) -> Result<Vec<String>, DbErr> {
+        if channel_codes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut q = SysMsgTemplate::find()
+            .filter(Column::ChannelCode.is_in(channel_codes.iter().cloned()))
+            .filter(Column::DelFlag.eq("0"));
+        if let Some(tid) = tenant_scope {
+            q = q.filter(Column::TenantId.eq(tid));
+        }
+        let rows = q.all(self.base.db()).await?;
+        let mut out: Vec<String> = rows.into_iter().map(|m| m.channel_code).collect();
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
     /// 多条件分页查询（template_name 模糊 + template_code/channel_code/status 精确）
     ///
     /// `sort`：动态排序（方案 B，白名单已在 service 层解析为 `SortOrder`）；

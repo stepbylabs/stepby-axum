@@ -294,7 +294,7 @@ impl ReportDatasetService {
         let features =
             crate::service::sys_tenant_service::tenant_features_conn(&self.db, operator_tid)
                 .await
-                .map_err(|e| ServiceError::internal(&format!("tenant features: {e}")))?;
+                .map_err(|e| ServiceError::internal("tenant features").with_source(e))?;
         if crate::common::features::designer_write_allowed(
             operator_tid,
             features.mode(DESIGNER_FEATURE_KEY),
@@ -319,7 +319,7 @@ impl ReportDatasetService {
         let features =
             crate::service::sys_tenant_service::tenant_features_conn(&self.db, operator_tid)
                 .await
-                .map_err(|e| ServiceError::internal(&format!("tenant features: {e}")))?;
+                .map_err(|e| ServiceError::internal("tenant features").with_source(e))?;
         if crate::common::features::designer_read_allowed(
             operator_tid,
             features.mode(DESIGNER_FEATURE_KEY),
@@ -572,7 +572,7 @@ impl ReportDatasetService {
             .db
             .begin()
             .await
-            .map_err(|e| ServiceError::internal(&format!("开启事务失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("开启事务失败").with_source(e))?;
         let rows = ReportDatasetEntity::find()
             .filter(ReportDatasetColumn::DatasetId.is_in(dataset_ids.clone()))
             .all(&txn)
@@ -624,7 +624,7 @@ impl ReportDatasetService {
         }
         txn.commit()
             .await
-            .map_err(|e| ServiceError::internal(&format!("提交事务失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("提交事务失败").with_source(e))?;
         Ok(())
     }
 
@@ -1037,7 +1037,7 @@ impl ReportDatasetService {
             .db
             .begin()
             .await
-            .map_err(|e| ServiceError::internal(&format!("开启事务失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("开启事务失败").with_source(e))?;
         let rows = ReportDashboardEntity::find()
             .filter(ReportDashboardColumn::DashboardId.is_in(dashboard_ids.clone()))
             .filter(ReportDashboardColumn::DelFlag.eq("0"))
@@ -1078,7 +1078,7 @@ impl ReportDatasetService {
         }
         txn.commit()
             .await
-            .map_err(|e| ServiceError::internal(&format!("提交事务失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("提交事务失败").with_source(e))?;
         Ok(())
     }
 }

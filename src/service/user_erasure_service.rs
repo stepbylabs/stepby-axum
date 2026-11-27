@@ -371,7 +371,7 @@ impl UserErasureService {
             .db
             .begin()
             .await
-            .map_err(|e| ServiceError::internal(&format!("开启事务失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("开启事务失败").with_source(e))?;
         let now = crate::common::datetime::now_naive();
         let mut am: SysUserActiveModel = target.clone().into();
         am.user_name = Set(Self::anonymized_user_name(user_id));
@@ -405,7 +405,7 @@ impl UserErasureService {
             .rows_affected;
         txn.commit()
             .await
-            .map_err(|e| ServiceError::internal(&format!("提交事务失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("提交事务失败").with_source(e))?;
         if pat_revoked > 0 {
             tracing::info!(user_id, pat_revoked, "匿名化：PAT 已吊销");
         }

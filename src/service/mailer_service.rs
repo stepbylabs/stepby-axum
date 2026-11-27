@@ -251,7 +251,7 @@ impl MailerService {
         transport
             .test_connection()
             .await
-            .map_err(|e| ServiceError::internal(&format!("SMTP 握手失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("SMTP 握手失败").with_source(e))?;
         Ok(())
     }
 

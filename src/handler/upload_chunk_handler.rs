@@ -241,11 +241,11 @@ pub async fn chunk_part(
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent)
             .await
-            .map_err(|e| AppError::internal(&format!("分片暂存目录创建失败: {e}")))?;
+            .map_err(|e| AppError::internal("分片暂存目录创建失败").with_source(e))?;
     }
     tokio::fs::write(&path, &bytes)
         .await
-        .map_err(|e| AppError::internal(&format!("分片写入失败: {e}")))?;
+        .map_err(|e| AppError::internal("分片写入失败").with_source(e))?;
 
     // b194：不再读改写 session.received（3 路并发会互相覆盖 ⇒ 永久少片）。分片落盘本身就是
     // 事实源；这里只滑动续期会话键（TTL 防长期上传中途过期），进度从磁盘实际分片扫描得出。

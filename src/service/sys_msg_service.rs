@@ -831,21 +831,25 @@ impl SysMsgService {
                 "error.common.forbidden"
             )));
         }
-        // 引用校验：任一渠道被启用模板引用则拒绝删除
-        for channel in &existing {
-            let refs = self
-                .template_repo
-                .count_by_channel_code(
-                    &channel.channel_code,
-                    crate::common::tenant::tenant_scope(operator_tid),
-                )
-                .await?;
-            if refs > 0 {
-                return Err(ServiceError::bad_request(&crate::tr!(
-                    "error.msg.channel_in_use",
-                    channel_name = channel.channel_name
-                )));
-            }
+        // 引用校验：任一渠道被启用模板引用则拒绝删除（b351：一次 IN 查替代逐渠道 count）
+        let referenced = self
+            .template_repo
+            .find_referenced_channel_codes(
+                &existing
+                    .iter()
+                    .map(|c| c.channel_code.clone())
+                    .collect::<Vec<_>>(),
+                crate::common::tenant::tenant_scope(operator_tid),
+            )
+            .await?;
+        if let Some(channel) = existing
+            .iter()
+            .find(|c| referenced.contains(&c.channel_code))
+        {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.msg.channel_in_use",
+                channel_name = channel.channel_name
+            )));
         }
         self.channel_repo.delete_by_ids(channel_ids).await?;
         Ok(())

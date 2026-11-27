@@ -223,7 +223,7 @@ impl AiConfigService {
             && !k.trim().is_empty()
         {
             let sealed = seal_sensitive_value(k.trim(), &self.enc_key)
-                .map_err(|e| ServiceError::internal(&format!("api_key 加密失败: {e}")))?;
+                .map_err(|e| ServiceError::internal("api_key 加密失败").with_source(e))?;
             pairs.push((KEY_API_KEY, sealed));
         }
         pairs.push((KEY_MODEL, dto.model.trim().to_string()));
@@ -303,7 +303,7 @@ impl AiConfigService {
         let client = crate::common::outbound_client::build_with("ai_config_test", |b| {
             b.timeout(std::time::Duration::from_secs(10))
         })
-        .map_err(|e| ServiceError::internal(&format!("client 构建失败: {e}")))?;
+        .map_err(|e| ServiceError::internal("client 构建失败").with_source(e))?;
         let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
         // b74（AGENTS B.4）：管理端"测试连接"是**独立故障面**（显式动作、会产生 token 费用），
         // 与业务推理（component="ai"）、探针（component="probe:ai"）分开计数，
@@ -360,7 +360,7 @@ impl AiConfigService {
         let client = crate::common::outbound_client::build_with("ai_config_models", |b| {
             b.timeout(std::time::Duration::from_secs(10))
         })
-        .map_err(|e| ServiceError::internal(&format!("client 构建失败: {e}")))?;
+        .map_err(|e| ServiceError::internal("client 构建失败").with_source(e))?;
         let started = std::time::Instant::now();
         let resp = client
             .get(&url)

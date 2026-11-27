@@ -2302,11 +2302,11 @@ impl SsoService {
         //（v5-D2 修正：真实运行发现 tokio 栈上 keygen stack overflow 硬崩）
         let rsa_private_pem = tokio::task::spawn_blocking(generate_rsa_private_pem)
             .await
-            .map_err(|e| ServiceError::internal(&format!("RSA keygen 任务失败: {e}")))?
-            .map_err(|e| ServiceError::internal(&format!("RSA 密钥生成失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("RSA keygen 任务失败").with_source(e))?
+            .map_err(|e| ServiceError::internal("RSA 密钥生成失败").with_source(e))?;
         // D9：登记密钥指纹（kid）——必须在私钥被信封加密/移出前由明文 PEM 计算
         let key_id = rsa_key_thumbprint(&rsa_private_pem)
-            .map_err(|e| ServiceError::internal(&format!("RSA thumbprint 计算失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("RSA thumbprint 计算失败").with_source(e))?;
         let rsa_private_stored = if self.enc_key.is_empty() {
             tracing::warn!("CONFIG_ENC_KEY 未配置：rsa_private_key 以明文落库（迁移期 fail-open）");
             rsa_private_pem
@@ -2403,12 +2403,12 @@ impl SsoService {
         if id_token_alg == "RS256" && dto.id_token_alg.is_some() && m.rsa_private_key.is_none() {
             let pem = tokio::task::spawn_blocking(generate_rsa_private_pem)
                 .await
-                .map_err(|e| ServiceError::internal(&format!("RSA keygen 任务失败: {e}")))?
-                .map_err(|e| ServiceError::internal(&format!("RSA 密钥生成失败: {e}")))?;
+                .map_err(|e| ServiceError::internal("RSA keygen 任务失败").with_source(e))?
+                .map_err(|e| ServiceError::internal("RSA 密钥生成失败").with_source(e))?;
             // D9：同步登记新密钥指纹（kid），保证 JWKS 与库内私钥重新对齐
             new_key_id =
                 Some(rsa_key_thumbprint(&pem).map_err(|e| {
-                    ServiceError::internal(&format!("RSA thumbprint 计算失败: {e}"))
+                    ServiceError::internal("RSA thumbprint 计算失败").with_source(e)
                 })?);
             let sealed = if self.enc_key.is_empty() {
                 tracing::warn!(
@@ -2492,13 +2492,13 @@ impl SsoService {
                 .db()
                 .begin()
                 .await
-                .map_err(|e| ServiceError::internal(&format!("开启事务失败: {e}")))?;
+                .map_err(|e| ServiceError::internal("开启事务失败").with_source(e))?;
 
-            for id in &ids {
-                let Some(m) = client_repo.find_by_pk_conn(&txn, *id).await? else {
-                    // 不存在按幂等跳过（与批量删除语义一致：不存在的 id 不报错）
-                    continue;
-                };
+            // b351：N+1 收敛——批查存在性/归属 → 一次 IN 取回 (client_id, user_id) 对
+            // → 一次 IN 删除。语义与逐行版逐字段一致：不存在的 id 幂等跳过、
+            // 跨租户 404（事务未提交即回滚），删除集与吊销集严格一致。
+            let found = client_repo.find_by_pks_conn(&txn, &ids).await?;
+            for m in &found {
                 // v5-N2 Phase 2：写归属校验（跨租户资源按 404 语义拒绝）
                 if !crate::common::tenant::tenant_allowed(operator_tid, m.tenant_id) {
                     // txn 未提交，Drop 时自动回滚
@@ -2506,20 +2506,17 @@ impl SsoService {
                         "error.sso.client_not_found"
                     )));
                 }
-                // 2. 事务内取该客户端全部已授权用户（与随后删除的记录集严格一致，
-                //    避免原实现"先读后删"跨调用竞态导致的错位）
-                let user_ids = consent_repo
-                    .user_ids_by_client_conn(&txn, &m.client_id)
-                    .await?;
-                // 3. 事务内物理删同意记录（历史审计可走操作日志）
-                consent_repo
-                    .delete_by_client_conn(&txn, &m.client_id)
-                    .await?;
-                // 记录待吊销项（提交后执行）
-                for uid in user_ids {
-                    pending_revocations.push((uid, m.client_id.clone()));
-                }
             }
+            let client_ids: Vec<String> = found.iter().map(|m| m.client_id.clone()).collect();
+            let pairs = consent_repo
+                .pairs_by_clients_conn(&txn, &client_ids)
+                .await?;
+            // 事务内物理删同意记录（历史审计可走操作日志）
+            consent_repo
+                .delete_by_clients_conn(&txn, &client_ids)
+                .await?;
+            // 记录待吊销项（提交后执行）
+            pending_revocations.extend(pairs.into_iter().map(|(cid, uid)| (uid, cid)));
 
             // 4. 事务内软删（del_flag='2'，client_id 唯一约束不释放，防重建撞名，v2-K4）
             client_repo
@@ -2528,7 +2525,7 @@ impl SsoService {
 
             txn.commit()
                 .await
-                .map_err(|e| ServiceError::internal(&format!("提交事务失败: {e}")))?;
+                .map_err(|e| ServiceError::internal("提交事务失败").with_source(e))?;
         }
 
         // ===== 事务已提交，以下为不可回滚的 store 侧级联吊销（best-effort 由实现内部保证）=====
