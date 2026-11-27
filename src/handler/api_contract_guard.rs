@@ -1952,6 +1952,10 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
     ///    逐行清点后才改准（16 = 101/103/211/376/427/505…546；14 = 481…1598，1925 行在测试段内）。
     const RAW_CELL_WIRING: &[(&str, usize)] = &[
         ("src/ai/service.rs", 16),
+        // b365：dataset_scope.rs 的 61/70 行原本有 item 级 `#[cfg(test)]`，扫描器旧截断语义
+        // 把 566 行的真消费点从生产视图里删掉 ⇒ 本表漏登、对账腿长期假绿；扫描器截断
+        // 语义修复（B365-3）后实测消费面恢复，本条即诚实对账的补登记。
+        ("src/common/dataset_scope.rs", 1),
         ("src/handler/health.rs", 1),
         ("src/initialize/mod.rs", 1),
         ("src/initialize/menu.rs", 3),
@@ -1971,7 +1975,7 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
 
     /// 消费者表的条数与 SCIM 两份加起来必须覆盖"当前所有引用了通道的生产文件"——
     /// 新增消费者而不登记，就是给下一批留一个"接线没人判"的空洞（⑬：采集面自证）。
-    const _: () = assert!(RAW_CELL_WIRING.len() == 16);
+    const _: () = assert!(RAW_CELL_WIRING.len() == 17);
 
     /// 只看代码行的 `raw_cell::` 调用点数：`//`/`///`/`//!` 开头的行不参与。
     ///

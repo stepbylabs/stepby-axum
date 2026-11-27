@@ -24,6 +24,7 @@
 //! 本文件只负责"采集与归一"。各锁的判据（匹配什么形态、怎么裁决）留在原模块里，
 //! 迁移只换采集管道——这样任何一把锁的行为变化都只能来自判据本身，不会来自采集面。
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 /// 注释行的处理方式。
@@ -231,10 +232,10 @@ pub fn route_blocks(text: &str) -> Vec<(String, String)> {
 
 /// 把源码文本按 [`Scan`] 口径归一成行集（纯函数，便于控制组直接喂合成源码）。
 pub fn normalize(text: &str, cfg: &Scan<'_>) -> Vec<String> {
-    let body = if cfg.strip_test_code {
+    let body: std::borrow::Cow<'_, str> = if cfg.strip_test_code {
         cut_at_test_attr(text)
     } else {
-        text
+        std::borrow::Cow::Borrowed(text)
     };
     match cfg.comments {
         Comments::Blank => body
@@ -276,19 +277,114 @@ fn is_line_comment(l: &str) -> bool {
 /// 而全仓 11 个文件在注释里写着这个字面量——`src/common/mod.rs` 的第 25 行注释
 /// 让**每一把**用默认口径的锁只看得到它的 24 行，且历来如此、无人报错。
 /// 这正是本文件自己立项的理由（第 13 行那张表："同一形态在两把锁里一边可见一边不可见"）。
-fn cut_at_test_attr(text: &str) -> &str {
-    let mut offset = 0usize;
-    // `split_inclusive` 保留分隔符 ⇒ 偏移量逐字节精确（CRLF 也不会让截点漂移一行里的一个字节）
-    for line in text.split_inclusive('\n') {
+fn cut_at_test_attr(text: &str) -> Cow<'_, str> {
+    // 掩码视图（逐字节等长，换行保留）：剥 item 时花括号计数必须数的是**代码**，
+    // 字符串语料（测试判据里大量 `"Client::builder("` 形态）不能造深度。
+    let masked = masked_body_source(text);
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut offsets = Vec::with_capacity(lines.len());
+    let mut acc = 0usize;
+    for l in &lines {
+        offsets.push(acc);
+        acc += l.len();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
         let bare = line.trim_end_matches(['\n', '\r']);
         let t = bare.trim_start();
         let in_comment = t.starts_with("//") || t.starts_with("/*") || t.starts_with('*');
         if !in_comment && let Some(off) = bare.find("#[cfg(test)]") {
-            return &text[..offset + off];
+            // b365：截断点只认"**测试模块**的开始"；item 级标注（fn/use/static/…）**剥掉
+            // item 本身**、其后的生产码照常保留——旧实现把首个 `#[cfg(test)]` 当文件级
+            // 截断点，b362 在 sys_msg_service.rs:129 加函数级 cfg(test) 包装后，该行之后
+            // 约 3400 行生产码（6 处 record_outbound、ChannelAddDto 定义）从生产视图
+            // 静默删除，出站指标锁与 DTO 线上名锁双双假红（侥幸报警；落在无锁文件里
+            // 就是采集面静默缩小、锁假绿）。全仓另有 18 处同类 item 级标注
+            // （error.rs:17 的 use 曾让整份 ServiceError 只剩 16 行视图）。
+            let attr_end = off + "#[cfg(test)]".len();
+            let rest_of_line = bare[attr_end..].trim();
+            if starts_with_mod_decl(rest_of_line) || lines[i + 1..].is_test_mod_ahead() {
+                out.push_str(&text[offsets[i]..offsets[i] + off]);
+                return Cow::Owned(out);
+            }
+            // item 级：剥掉属性行 + item 本体。本体终点：
+            //  - fn ⇒ 花括号平衡归零（在掩码视图上数；`fn f() {}` 单行也覆盖）；
+            //  - use/static/const/type ⇒ 含 `;` 的行为止（掩码视图，字符串里的分号不算）。
+            //  同行形态 `#[cfg(test)] fn f() {}` / `#[cfg(test)] use x;` 同样覆盖。
+            //  500 行硬上限是失控保险：平衡计数被未登记形态击穿时宁可由形状锁立刻
+            //  报红（可见），也不静默吞掉其后生产码。
+            //  终点判据不需要区分 item 种类：fn 体一旦开了 `{`，语句分号不会触发
+            //  分号分支（`opened` 守卫），只有闭 `}` 归零才结束；use/static/const
+            //  没有花括号，`;'` 即终点。`fn f();`（无体声明）两种判据都命中，同样安全。
+            let mut depth: i64 = 0;
+            let mut opened = false;
+            let mut done = false;
+            let mut j = i;
+            while j < lines.len() && j - i < 500 {
+                let s = offsets[j];
+                let m = &masked[s..s + lines[j].len()];
+                for c in m.chars() {
+                    match c {
+                        '{' => {
+                            depth += 1;
+                            opened = true;
+                        }
+                        '}' => {
+                            depth -= 1;
+                            if opened && depth <= 0 {
+                                done = true;
+                            }
+                        }
+                        ';' if !opened => done = true,
+                        _ => {}
+                    }
+                }
+                j += 1;
+                if done {
+                    break;
+                }
+            }
+            i = j;
+            continue;
         }
-        offset += line.len();
+        out.push_str(line);
+        i += 1;
     }
-    text
+    Cow::Owned(out)
+}
+
+/// 行剩余部分是否直接以 `mod` 声明开头（`#[cfg(test)] mod t {}` 同行形态）。
+fn starts_with_mod_decl(t: &str) -> bool {
+    let t = t.trim_start();
+    let t = t.strip_prefix("pub(crate) ").unwrap_or(t);
+    let t = t.strip_prefix("pub ").unwrap_or(t);
+    t.starts_with("mod ")
+}
+
+trait TestModAhead {
+    /// 向前看第一个非空非注释行：是 `mod` 声明 ⇒ 测试模块边界；是其它 item（fn/use/…）
+    /// 或属性 ⇒ item 级标注，剥 item 而不截断文件。
+    fn is_test_mod_ahead(&self) -> bool;
+}
+
+impl TestModAhead for [&str] {
+    fn is_test_mod_ahead(&self) -> bool {
+        for l in self {
+            let t = l.trim_end_matches(['\n', '\r']).trim_start();
+            if t.is_empty()
+                || t.starts_with("//")
+                || t.starts_with("/*")
+                || t.starts_with('*')
+                || t.starts_with("#[")
+            {
+                continue;
+            }
+            return starts_with_mod_decl(t);
+        }
+        false
+    }
 }
 
 /// 由**声明侧**派生"整个文件只在测试构建里编译"的模块相对路径集合（`/` 分隔）。
@@ -661,6 +757,45 @@ mod selftests {
                 .join("\n")
                 .contains("fn a() {}"),
             "生产函数必须在视图里"
+        );
+    }
+
+    /// b365 立案（活性双向）：**item 级** `#[cfg(test)]`（fn/use/static，文件中部）不截断
+    /// 文件——b362 在 sys_msg_service.rs:129 加函数级 cfg(test) 包装后，旧实现把该行之后
+    /// 约 3400 行生产码从视图静默删除（两把锁假红方向侥幸报警；落在无锁文件里就是采集面
+    /// 静默缩小、锁假绿）。item 本体本身必须**剥除**（它是测试码，混进生产视图会让
+    /// "测试辅助语料冒充生产形态"——outbound_client.rs 的判据字符串曾被当真算过构造点）；
+    /// 其后的生产码照常保留，真正的 mod 边界照常截断。
+    #[test]
+    fn item_level_cfg_test_does_not_cut_the_file() {
+        let src = "fn prod() {}\n#[cfg(test)]\nfn render_only_for_tests() {\n    let s = \"{}\";\n}\nfn prod2() { build_client(); }\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n";
+        let body = cut_at_test_attr(src);
+        assert!(
+            body.contains("fn prod2() { build_client(); }"),
+            "函数级 cfg(test) 后面的生产码必须留在视图里（item 级标注不是文件边界）"
+        );
+        assert!(
+            !body.contains("render_only_for_tests"),
+            "item 本体必须剥除——测试辅助 fn 混进生产视图等于让测试码冒充生产形态"
+        );
+        assert!(
+            !body.contains("mod tests"),
+            "真正的测试模块边界仍必须截断——修 item 级不能把刀钝掉"
+        );
+        // 字符串语料里的括号不造深度：fn 体带 `"{}"` 的剥除终点照样精确（上面主断言已验）。
+        // 同行形态 `#[cfg(test)] mod t {}` 照常截；`#[cfg(test)] use …;` 剥除；
+        // 属性后接另一属性再接 mod（`#[cfg(test)]\n#[cfg(feature)]\nmod`）照常截。
+        assert_eq!(
+            cut_at_test_attr("fn a(){}\n#[cfg(test)] mod t {}\n"),
+            "fn a(){}\n"
+        );
+        assert_eq!(
+            cut_at_test_attr("fn a(){}\n#[cfg(test)]\nuse serde_json;\nfn b(){}\n"),
+            "fn a(){}\nfn b(){}\n"
+        );
+        assert_eq!(
+            cut_at_test_attr("fn a(){}\n#[cfg(test)]\n#[allow(dead_code)]\nmod t {}\n"),
+            "fn a(){}\n"
         );
     }
 

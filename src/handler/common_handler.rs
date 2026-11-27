@@ -459,29 +459,14 @@ fn build_download_response(bytes: &[u8], file_name: &str) -> Response {
     if let Ok(val) = HeaderValue::from_str(&bytes.len().to_string()) {
         headers.insert(axum::http::header::CONTENT_LENGTH, val);
     }
-    // download-filename 头：URL 编码（前端通过 decodeURIComponent 解码获取保存名）
-    let encoded = url_encode(file_name);
-    if let Ok(val) = HeaderValue::from_str(&encoded) {
-        headers.insert(HeaderName::from_static("download-filename"), val);
-    }
+    // download-filename 头：URL 编码（前端通过 decodeURIComponent 解码获取保存名）。
+    // b365：编码收编到 http_download::url_encode 单一实现（此前两份"保留字符集"会漂）。
+    headers.insert(
+        HeaderName::from_static("download-filename"),
+        crate::common::http_download::download_filename_header(file_name, "download"),
+    );
 
     (axum::http::StatusCode::OK, headers, bytes.to_vec()).into_response()
-}
-
-/// URL 编码（百分号编码），用于 download-filename 响应头
-///
-/// 简化实现：保留 ASCII 字母数字和少数安全字符，其他全部百分号编码。
-/// 对齐前端 `decodeURIComponent(res.headers['download-filename'])` 解码逻辑。
-fn url_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 3);
-    for byte in s.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{:02X}", byte));
-        }
-    }
-    out
 }
 
 // detect_image_ext / normalize_ext 已抽到 crate::common::image（C13），此处不再重复定义。

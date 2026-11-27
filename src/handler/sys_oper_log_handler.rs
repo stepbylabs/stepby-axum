@@ -906,17 +906,18 @@ pub async fn archive_download(
 
     // b139：走单一实现。`key` 是对象存储键（可能含非 ASCII 前缀），此前失败会静默
     // 回落到固定名 `oper-log-archive.jsonl`。
-    let content_disposition =
-        crate::common::http_download::content_disposition_header(&key, "oper-log-archive.jsonl");
     let mut response = Response::new(bytes.into());
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
-    response
-        .headers_mut()
-        .insert(header::CONTENT_DISPOSITION, content_disposition);
+    // b365：下载响应头对（归档 JSONL 的保存名此前只有 Content-Disposition，SPA 读不到）
+    crate::common::http_download::apply_download_headers(
+        response.headers_mut(),
+        &key,
+        "oper-log-archive.jsonl",
+    );
     Ok(response)
 }
 

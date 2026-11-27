@@ -495,9 +495,64 @@ async fn run_sqlite_step(
     .map_err(|_| ServiceError::internal(&crate::tr!("error.backup.restore_process_exec_failed")))
 }
 
-/// 删除临时库三件套（主文件 + `-wal` + `-shm`），NotFound 视为已清理。
+/// dump 里由新版 sqlite3 CLI 写出的**保留表建表行**（还原时被 `-safe` 拒绝）。
+///
+/// sqlite3 ≥3.44 的 `.dump` 在 `sqlite_sequence` 非空时会写出
+/// `CREATE TABLE IF NOT EXISTS sqlite_sequence(name,seq);`——而 `sqlite_sequence` 是
+/// SQLite 的内部保留表名，`-safe`（b99 的反 RCE 防线）拒绝手工创建它 ⇒ 还原必然
+/// 400 "无法解析"。实测（本机 sqlite3 3.53.4）：只剥掉这一行，`-safe` 恢复即可通过，
+/// 且 `DELETE FROM sqlite_sequence` / `INSERT INTO sqlite_sequence` 会保留**自动递增值**。
+///
+/// 判据刻意用前缀而不是全字面：不同 CLI 版本的列清单措辞可能变，只要对象是保留表就该剥。
+fn is_reserved_table_create_line(line: &str) -> bool {
+    let t = line.trim_start().to_ascii_lowercase();
+    t.starts_with("create table if not exists sqlite_sequence")
+        || t.starts_with("create table sqlite_sequence")
+}
+
+/// 写出**过滤保留表建表行**的还原输入（流式，行缓冲，不把整个 dump 读进内存）。
+///
+/// 还原输入生成：把 dump 流式拷贝到 `out`，**剥离保留表 `sqlite_sequence` 的建表行**
+/// （sqlite3 ≥3.44 的 `.dump` 会写出它，而 `-safe` 拒绝手工创建保留名 ⇒ 不过滤时
+/// 任何真实库的还原必然 400，b365 实测）。行拆分用 `read_until(b'\n')`：对含非 UTF-8
+/// 字节的"dump" 文件二进制安全（`lines()` 遇非法 UTF-8 会整体失败）。
+/// `DELETE FROM` / `INSERT INTO sqlite_sequence` 保留——自动递增值不丢。
+async fn write_filtered_dump(dump: PathBuf, out: PathBuf) -> Result<(), ServiceError> {
+    tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
+        use std::io::BufRead as _;
+        let src = std::fs::File::open(dump)?;
+        let mut reader = std::io::BufReader::new(src);
+        let dst = std::fs::File::create(out)?;
+        let mut writer = std::io::BufWriter::new(dst);
+        let mut buf = Vec::with_capacity(64 * 1024);
+        loop {
+            buf.clear();
+            let n = reader.read_until(b'\n', &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let line = String::from_utf8_lossy(&buf);
+            if is_reserved_table_create_line(&line) {
+                continue;
+            }
+            std::io::Write::write_all(&mut writer, &buf)?;
+        }
+        std::io::Write::flush(&mut writer)?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| ServiceError::internal(&crate::tr!("error.backup.read_backup_file_failed")))?
+    .map_err(|e| {
+        ServiceError::internal(&crate::tr!("error.backup.read_backup_file_failed")).with_source(e)
+    })?;
+
+    Ok(())
+}
+
+/// 删除临时库三件套 + 过滤还原输入（主文件 + `-wal` + `-shm` + `.filtered.sql`），
+/// NotFound 视为已清理。
 async fn cleanup_sqlite_temp(temp: &Path) {
-    for suffix in ["", "-wal", "-shm"] {
+    for suffix in ["", "-wal", "-shm", ".filtered.sql"] {
         let mut os = temp.as_os_str().to_os_string();
         os.push(suffix);
         let path = PathBuf::from(os);
@@ -547,7 +602,10 @@ async fn sweep_stale_restore_temps(dir: &Path) {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if !name.starts_with(SQLITE_RESTORE_TEMP_PREFIX)
-            || !(name.ends_with(".db") || name.ends_with(".db-wal") || name.ends_with(".db-shm"))
+            || !(name.ends_with(".db")
+                || name.ends_with(".db-wal")
+                || name.ends_with(".db-shm")
+                || name.ends_with(".filtered.sql"))
         {
             continue;
         }
@@ -594,8 +652,18 @@ async fn restore_sqlite_from_dump(live_db: &Path, dump: &Path) -> Result<(), Ser
     ));
 
     let outcome: Result<(), ServiceError> = async {
-        // 1) 重建临时库。stdin 直接接文件句柄：dump 多大都不进内存。
-        let dump_file = std::fs::File::open(dump).map_err(|_| {
+        // 1) 重建临时库。stdin 接**过滤后的 dump**（流式行拷贝，不把整个 dump 读进内存）：
+        //    sqlite3 ≥3.44 的 `.dump` 会写出保留表 `sqlite_sequence` 的建表行，而
+        //    `-safe`（b99 反 RCE 防线）拒绝手工创建保留名 ⇒ 不过滤时任何真实库的
+        //    还原必然 400（b365 实测，见 is_reserved_table_create_line 文档）。
+        // 过滤输入挂在临时库同名前缀下（`temp` + ".filtered.sql"），
+        // `cleanup_sqlite_temp` 的后缀清理才能覆盖到它（b365 修正：独立 uuid 命名会漏删）。
+        let mut filtered_os = temp.as_os_str().to_os_string();
+        filtered_os.push(".filtered.sql");
+        let filtered = PathBuf::from(filtered_os);
+        write_filtered_dump(dump.to_path_buf(), filtered.clone()).await?;
+        tracing::info!("SQLite 恢复：已写出过滤还原输入（保留表建表行已剥离）");
+        let dump_file = std::fs::File::open(&filtered).map_err(|_| {
             ServiceError::internal(&crate::tr!("error.backup.read_backup_file_failed"))
         })?;
         let build = run_sqlite_step(

@@ -110,12 +110,114 @@ pub fn content_disposition_header(filename: &str, fallback: &str) -> HeaderValue
         .unwrap_or_else(|_| HeaderValue::from_static(LAST_RESORT))
 }
 
+/// `download-filename` 响应头的值：`filename` 经**百分号编码**（前端
+/// `decodeURIComponent` 解码后即原始文件名）。
+///
+/// 立案（b365）：SPA 的下载通道（`plugins/download.ts` / `utils/request.download()`）
+/// 只读这个自定义头决定保存名，`Content-Disposition` 它**不解析**。而 b363 已把它列入
+/// CORS `expose_headers`（跨域部署下浏览器才肯给 JS 看）——后端却只有 `/common/download`
+/// 一处设置它，其余 8 个下载构造点（16 条 xlsx 导出 / CSV / 归档 JSONL / 备份 / 代码包 /
+/// 录制脚本）都没有 ⇒ 前端永远落到 `${url末段}_${Date.now()}` 兜底名：服务端精心构造的
+/// 本地化文件名（`用户列表_2026…xlsx`）从未到达用户，**静默降级**。
+///
+/// 与 `content_disposition_header` 同一口径：清洗在前、必有头（百分号编码输出恒为
+/// ASCII，`HeaderValue::from_str` 不会失败）。
+pub fn download_filename_header(filename: &str, fallback: &str) -> HeaderValue {
+    let safe = sanitize_filename(filename);
+    let value = if safe.is_empty() {
+        // 文件名清洗后为空 ⇒ 用 ASCII 兜底名编码，保证前端至少拿到可读的固定名
+        url_encode(fallback)
+    } else {
+        url_encode(&safe)
+    };
+    HeaderValue::from_str(&value).unwrap_or_else(|_| HeaderValue::from_static("download"))
+}
+
+/// 把"下载响应头对"（`Content-Disposition` + `download-filename`）写入响应头。
+///
+/// 8 个下载构造点的**单一接线**（b365 立案）：此前只有 `/common/download` 设置
+/// `download-filename`，其余站点只写 `Content-Disposition`——SPA 不解析它，
+/// 保存名全部落到前端兜底。新增下载端点一律走本函数，不得只插一半。
+pub fn apply_download_headers(headers: &mut axum::http::HeaderMap, filename: &str, fallback: &str) {
+    headers.insert(
+        axum::http::header::CONTENT_DISPOSITION,
+        content_disposition_header(filename, fallback),
+    );
+    headers.insert(
+        axum::http::HeaderName::from_static("download-filename"),
+        download_filename_header(filename, fallback),
+    );
+}
+
+/// 百分号编码（对齐 `handler/common_handler.rs` 的同名实现——b365 收编为单一实现：
+/// 两份"保留字符集"必然漂移，漂了前端解码就出乱码）。
+///
+/// 保留 ASCII 字母数字与 `-_.~` 等安全字符，其余字节 `%XX`。
+pub fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     //! 覆盖意图：清洗（注入面）、RFC 5987 编码（非 ASCII 可传输）、
     //! 兜底名的三条降级（空 / 非 ASCII / 正常），以及"任何输入都必有一个头"。
 
     use super::*;
+
+    /// b365：`download_filename_header` 必须给出前端 `decodeURIComponent` 后可还原的
+    /// 百分号编码名——中文文件名此前从未到达用户（保存名恒为 `${url末段}_${时间戳}`）。
+    #[test]
+    fn download_filename_header_is_percent_encoded_and_ascii_safe() {
+        let v = download_filename_header("用户列表_2026.xlsx", "export.xlsx");
+        let v = v
+            .to_str()
+            .expect("download-filename 必须是合法 HeaderValue（纯 ASCII）");
+        assert_eq!(v, "%E7%94%A8%E6%88%B7%E5%88%97%E8%A1%A8_2026.xlsx");
+        // ASCII 原样保留（安全字符集内）
+        assert_eq!(
+            download_filename_header("report-2026.xlsx", "export.xlsx")
+                .to_str()
+                .unwrap(),
+            "report-2026.xlsx"
+        );
+        // 清洗后为空 ⇒ 兜底名编码，必有头
+        assert_eq!(
+            download_filename_header("\"\r\n", "export.xlsx")
+                .to_str()
+                .unwrap(),
+            "export.xlsx"
+        );
+    }
+
+    /// b365：`apply_download_headers` 是 8 个下载构造点的单一接线——
+    /// Content-Disposition 与 download-filename 必须成对出现，缺一即"静默降级"复现。
+    #[test]
+    fn apply_download_headers_sets_both_headers() {
+        use axum::http::HeaderMap;
+        let mut headers = HeaderMap::new();
+        apply_download_headers(&mut headers, "用户列表.xlsx", "export.xlsx");
+        let cd = headers
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok())
+            .expect("Content-Disposition 必须存在");
+        assert!(cd.contains("filename*=UTF-8''"), "实际: {cd}");
+        let name = headers
+            .get("download-filename")
+            .and_then(|v| v.to_str().ok())
+            .expect("download-filename 必须存在（SPA 据此决定保存名）");
+        assert_eq!(name, "%E7%94%A8%E6%88%B7%E5%88%97%E8%A1%A8.xlsx");
+        // 与既有实现的双向闭环：url_encode ↔ 前端 decodeURIComponent
+        assert_eq!(url_encode("a b/c"), "a%20b%2Fc");
+    }
 
     #[test]
     fn sanitize_filename_removes_crlf_quotes_and_controls() {
@@ -238,8 +340,7 @@ mod tests {
                 .find(|f| f.rel == rel)
                 .unwrap_or_else(|| panic!("采集面缺 {rel}（不是通过）"));
             assert!(
-                f.text()
-                    .contains("http_download::content_disposition_header"),
+                f.text().contains("http_download::"),
                 "{rel} 未接线到 common::http_download"
             );
         }

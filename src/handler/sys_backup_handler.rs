@@ -419,8 +419,8 @@ pub async fn download(
 
     // b139：走单一实现。此前 `HeaderValue::from_str` 失败会静默回落到固定名 `backup`，
     // 用户从"文件名叫 xxx.sql"变成"backup"，而服务端没有任何信号。
-    let content_disposition =
-        crate::common::http_download::content_disposition_header(&file_name, "backup.sql");
+    // b365：改走"响应头对"接线——备份文件的保存名此前只有 Content-Disposition，
+    // SPA 下载通道读不到 ⇒ 兜底名。
 
     let stream = futures::stream::try_unfold(file, |mut file| async move {
         let mut buf = vec![0u8; 64 * 1024];
@@ -441,9 +441,11 @@ pub async fn download(
         header::CONTENT_LENGTH,
         HeaderValue::from_str(&size.to_string()).unwrap_or_else(|_| HeaderValue::from_static("0")),
     );
-    response
-        .headers_mut()
-        .insert(header::CONTENT_DISPOSITION, content_disposition);
+    crate::common::http_download::apply_download_headers(
+        response.headers_mut(),
+        &file_name,
+        "backup.sql",
+    );
 
     Ok(response)
 }

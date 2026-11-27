@@ -298,12 +298,11 @@ pub async fn import_template(State(state): State<Arc<AppState>>) -> Result<Respo
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         ),
     );
-    response.headers_mut().insert(
-        header::CONTENT_DISPOSITION,
-        crate::common::http_download::content_disposition_header(
-            "user_import_template.xlsx",
-            "user_import_template.xlsx",
-        ),
+    // b365：下载响应头对（导入模板的保存名此前只有 Content-Disposition，SPA 读不到）
+    crate::common::http_download::apply_download_headers(
+        response.headers_mut(),
+        "user_import_template.xlsx",
+        "user_import_template.xlsx",
     );
     Ok(response)
 }

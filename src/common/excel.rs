@@ -222,8 +222,8 @@ where
     // 构建响应
     // P1 修复：文件名经 CRLF/控制字符清洗并按 RFC 5987 编码非 ASCII 文件名，
     // 防止响应头注入与中文文件名下载乱码（原实现未清洗，且非 ASCII 文件名经 HeaderValue::from_str 静默降级）。
-    let content_disposition =
-        crate::common::http_download::content_disposition_header(&filename, "export.xlsx");
+    // b365：改走"响应头对"单一接线——16 条导出端点的 SPA 下载通道只认 `download-filename`，
+    // 旧实现只写 Content-Disposition ⇒ 本地化文件名从未到达用户（保存名恒为 `${url末段}_${时间戳}`）。
     let mut response = Response::new(xlsx_data.into());
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
@@ -232,9 +232,11 @@ where
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         ),
     );
-    response
-        .headers_mut()
-        .insert(header::CONTENT_DISPOSITION, content_disposition);
+    crate::common::http_download::apply_download_headers(
+        response.headers_mut(),
+        &filename,
+        "export.xlsx",
+    );
     // N5：截断标记（前端 download 工具读取并提示）
     if final_truncated {
         response
@@ -774,6 +776,14 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .expect("应存在 Content-Disposition");
         assert!(cd.contains("filename*=UTF-8''"), "实际: {cd}");
+        // b365：SPA 的保存名来源是 download-filename（不是 Content-Disposition）——
+        // 必须与 Content-Disposition 同源且可被前端 decodeURIComponent 还原
+        let df = resp
+            .headers()
+            .get("download-filename")
+            .and_then(|v| v.to_str().ok())
+            .expect("xlsx 导出必须带 download-filename（否则前端保存名恒为兜底）");
+        assert_eq!(df, crate::common::http_download::url_encode("报告.xlsx"));
         // 未截断 → 无 X-Export-Truncated
         assert!(resp.headers().get("X-Export-Truncated").is_none());
 

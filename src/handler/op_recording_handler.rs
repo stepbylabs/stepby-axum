@@ -429,10 +429,8 @@ pub async fn export(
         .await?;
 
     let mut headers = HeaderMap::new();
-    headers.insert(
-        axum::http::header::CONTENT_DISPOSITION,
-        crate::common::http_download::content_disposition_header(&filename, "recording.txt"),
-    );
+    // b365：下载响应头对（SPA 按 download-filename 决定保存名）
+    crate::common::http_download::apply_download_headers(&mut headers, &filename, "recording.txt");
     if let Ok(val) = axum::http::HeaderValue::from_str(&content_type) {
         headers.insert(axum::http::header::CONTENT_TYPE, val);
     }

@@ -315,10 +315,8 @@ pub async fn gen_code(
     // 返回 ZIP 文件响应
     let mut headers = axum::http::HeaderMap::new();
     let filename = format!("{}.zip", table_name);
-    headers.insert(
-        axum::http::header::CONTENT_DISPOSITION,
-        crate::common::http_download::content_disposition_header(&filename, "code.zip"),
-    );
+    // b365：下载响应头对（代码包保存名此前只有 Content-Disposition，SPA 读不到）
+    crate::common::http_download::apply_download_headers(&mut headers, &filename, "code.zip");
     headers.insert(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static("application/zip"),
@@ -423,10 +421,8 @@ pub async fn batch_gen_code(
 
     // 返回 ZIP 文件响应
     let mut headers = axum::http::HeaderMap::new();
-    headers.insert(
-        axum::http::header::CONTENT_DISPOSITION,
-        crate::common::http_download::content_disposition_header("batch.zip", "code.zip"),
-    );
+    // b365：下载响应头对（批量代码包保存名此前只有 Content-Disposition，SPA 读不到）
+    crate::common::http_download::apply_download_headers(&mut headers, "batch.zip", "code.zip");
     headers.insert(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static("application/zip"),
