@@ -465,12 +465,12 @@ pub struct SysReportService {
 /// b232：单条订阅推送闸的**兜底**租约时长（秒）。覆盖"读 sub → 快照 → 邮件/站内信投递 →
 /// 写 last_run_time"整窗；崩溃由 TTL 止损。
 /// b353：投递随收件人数线性增长而固定 120s 不够——receive_email 上限 2000 字符
-/// 可装 ~134 个地址，串行逐封最坏 134×[`MAIL_SEND_TIMEOUT`]（10s）= 1340s > 120s：
+/// 可装 ~134 个地址，串行逐封最坏 134×[`crate::common::constants::MAIL_SEND_TIMEOUT`]（10s）= 1340s > 120s：
 /// 第二实例在投递中段抢到闸 ⇒ 同一轮订阅重复推送（外部副作用不可撤回）。
 /// 实际租约按收件人数量级放大的[`report_sub_push_ttl`]，120s 保留作下限兜底。
 const REPORT_SUB_PUSH_LOCK_TTL_SECS: u64 = 120;
 
-/// b353：按订阅收件人数量级定租约——邮件按单封最坏 [`MAIL_SEND_TIMEOUT`] ×2 估算，
+/// b353：按订阅收件人数量级定租约——邮件按单封最坏 [`crate::common::constants::MAIL_SEND_TIMEOUT`] ×2 估算，
 /// 站内信（统一投递内核，本地写库为主）按每封 1s ×2 估算，另加 30s 快照/IO 余量；
 /// 3600s 封顶防"巨型订阅把崩溃恢复窗口拖到天级"。串行投递正常完成即释放，租约
 /// 只在实例崩溃时生效，放大的窗口只是延后止损、不改变互斥语义。
