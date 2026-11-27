@@ -123,8 +123,30 @@ fn validate_channel_type(channel_type: &str) -> Result<(), ServiceError> {
 /// 不需要控制流（if/for）；引入 minijinja/tera 是为用不到的能力付费（tera 已在
 /// 依赖树但仅用于代码生成器脚手架）。若未来确需循环渲染（列表类消息），届时
 /// 再评估复用 tera——在此之前请勿重复立项引引擎。
+/// 渲染结果视图（**仅测试**用）：生产路径一律走 [`render_template_with_missing`]，
+/// 因为它必须拿到"缺了哪些参数"才能留痕。保留本函数是为了让既有渲染语义用例
+/// （缺参→空串、不闭合括号→字面量）继续以最简形态表达。
+#[cfg(test)]
 fn render_template(template: &str, params: &HashMap<String, String>) -> String {
+    render_template_with_missing(template, params).0
+}
+
+/// [`render_template`] 的**可归因**版本：同时返回模板里出现、但 `params` 没提供的占位符。
+///
+/// 为什么需要：缺参时旧实现把占位符替换成空串（"验证码：{{code}}" → "验证码："），
+/// 消息**照常发出**且落 `status='0'` 成功——短信/邮件不可撤回，管理端却在日志里
+/// 看不到任何异常。模板与调用方参数名对不上（`{{username}}` vs `userName`）是最常见的
+/// 配置错误，必须留痕。
+///
+/// 返回值保持"渲染结果 + 缺失键名（去重、按首次出现顺序）"两段，调用方自行决定
+/// 是记录告警还是拒绝——**不改既有渲染语义**（仍以空串替换），避免把"可选变量省略"
+/// 这种合法用法误判成失败。
+fn render_template_with_missing(
+    template: &str,
+    params: &HashMap<String, String>,
+) -> (String, Vec<String>) {
     let mut result = String::new();
+    let mut missing: Vec<String> = Vec::new();
     let mut rest = template;
     while let Some(start) = rest.find("{{") {
         result.push_str(&rest[..start]);
@@ -132,19 +154,45 @@ fn render_template(template: &str, params: &HashMap<String, String>) -> String {
         match tail.find("}}") {
             Some(end_rel) => {
                 let key = tail[..end_rel].trim();
-                let value = params.get(key).map(String::as_str).unwrap_or("");
-                result.push_str(value);
+                match params.get(key).map(String::as_str) {
+                    Some(value) => result.push_str(value),
+                    None => {
+                        // 空 key（`{{}}`）不当作缺参：它本身就是无意义的字面量
+                        if !key.is_empty() && !missing.iter().any(|k| k == key) {
+                            missing.push(key.to_string());
+                        }
+                    }
+                }
                 rest = &tail[end_rel + 2..];
             }
             None => {
                 // 无闭合括号：视为字面量原样追加
                 result.push_str(&rest[start..]);
-                return result;
+                return (result, missing);
             }
         }
     }
     result.push_str(rest);
-    result
+    (result, missing)
+}
+
+/// 模板缺参留痕（单点）：短信/邮件发出去就不可撤回，"发之前看得到"是唯一补救时机。
+fn warn_if_template_params_missing(
+    template_code: &str,
+    scene: &str,
+    subject_missing: &[String],
+    content_missing: &[String],
+) {
+    if subject_missing.is_empty() && content_missing.is_empty() {
+        return;
+    }
+    tracing::warn!(
+        template_code,
+        scene,
+        subject_missing = ?subject_missing,
+        content_missing = ?content_missing,
+        "消息模板缺少参数：缺失占位符已按空串渲染，投递内容可能与预期不符（检查模板占位符与调用方参数名）"
+    );
 }
 
 // ==================== DTO ====================
@@ -554,10 +602,12 @@ impl SysMsgService {
         if !msg_enabled(&template.status) {
             return Ok(None);
         }
-        Ok(Some((
-            render_template(&template.template_subject, params),
-            render_template(&template.template_content, params),
-        )))
+        let (subject, subject_missing) =
+            render_template_with_missing(&template.template_subject, params);
+        let (content, content_missing) =
+            render_template_with_missing(&template.template_content, params);
+        warn_if_template_params_missing(template_code, "渲染", &subject_missing, &content_missing);
+        Ok(Some((subject, content)))
     }
 
     /// 校验 config_json 为合法 JSON（存在时）
@@ -1748,8 +1798,16 @@ impl SysMsgService {
             }
         })();
 
-        let subject = render_template(&template.template_subject, &dto.params);
-        let content = render_template(&template.template_content, &dto.params);
+        let (subject, subject_missing) =
+            render_template_with_missing(&template.template_subject, &dto.params);
+        let (content, content_missing) =
+            render_template_with_missing(&template.template_content, &dto.params);
+        warn_if_template_params_missing(
+            &template.template_code,
+            "发送",
+            &subject_missing,
+            &content_missing,
+        );
         let now = crate::common::datetime::now_naive();
 
         // G-07 扩展：sms 渠道记录原始参数快照（云厂商重试还原用）；云端模板 code 存在时
@@ -2414,6 +2472,32 @@ mod tests {
         let params = HashMap::new();
         let out = render_template("你好 {{name}} 先生", &params);
         assert_eq!(out, "你好  先生");
+    }
+
+    /// b362：缺参不止渲染成空串，还要**报出缺了哪些键**（短信/邮件不可撤回，
+    /// "发之前看得到"是唯一补救时机）。
+    #[test]
+    fn render_template_reports_missing_keys_without_duplicates() {
+        let mut params = HashMap::new();
+        params.insert("name".to_string(), "Alice".to_string());
+
+        let (out, missing) =
+            render_template_with_missing("Hi {{name}}，验证码 {{code}}（再次：{{code}}）", &params);
+        assert_eq!(out, "Hi Alice，验证码 （再次：）");
+        assert_eq!(missing, vec!["code".to_string()], "缺失键名必须去重且保序");
+
+        // 全部命中 ⇒ 不报缺失
+        let (_, missing) = render_template_with_missing("Hi {{name}}", &params);
+        assert!(missing.is_empty());
+
+        // 空键名不当作缺参（`{{}}` 是无意义字面量，不是调用方漏传）
+        let (_, missing) = render_template_with_missing("值：{{}}", &params);
+        assert!(missing.is_empty());
+
+        // 未闭合括号：保持既有语义（字面量原样），且不误报缺参
+        let (out, missing) = render_template_with_missing("开头的 {{name", &params);
+        assert_eq!(out, "开头的 {{name");
+        assert!(missing.is_empty());
     }
 
     #[test]
@@ -3528,7 +3612,10 @@ mod tests {",
 
         // 纯判据：委托必须发生在"自己干活"之前——先渲染再委托等于把后半段抄了两遍
         fn delegates_before_doing_work(body: &str) -> bool {
-            match (body.find("send_resolved("), body.find("render_template(")) {
+            // 注意用**前缀**而不是 `render_template(`：投递段的真实调用已升级为
+            // `render_template_with_missing(...)`（b362，缺参留痕），写死后缀会让
+            // "先渲染再委托"这支反例从判据里漏掉。
+            match (body.find("send_resolved("), body.find("render_template")) {
                 (Some(call), Some(work)) => call < work,
                 // 没有 render 是合规形状（send 只解析后委托）；取不到委托则一律不合规
                 (Some(_), None) => true,
@@ -3544,7 +3631,7 @@ mod tests {",
             "投递与留痕只能在 send_resolved 里发生（send 体内出现即第二份实现）"
         );
         for needle in [
-            "render_template(&template.template_subject",
+            "render_template_with_missing(&template.template_subject",
             "dispatch(&channel",
             "SysMsgSendLogActiveModel",
         ] {
