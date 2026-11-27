@@ -283,7 +283,10 @@ async fn guarded_probe(state: Arc<AppState>, name: &'static str) -> ExternalProb
     let (status, detail) = match outcome {
         Err(_) => (
             ProbeStatus::Down,
-            Some(format!("探测超时（预算 {}ms）", budget.as_millis())),
+            Some(pick_owned(
+                format!("探测超时（预算 {}ms）", budget.as_millis()),
+                format!("Probe timed out (budget {}ms)", budget.as_millis()),
+            )),
         ),
         Ok(Err(_)) => {
             tracing::warn!(
@@ -292,7 +295,13 @@ async fn guarded_probe(state: Arc<AppState>, name: &'static str) -> ExternalProb
             );
             (
                 ProbeStatus::Down,
-                Some("探测内部 panic（已隔离）".to_string()),
+                Some(
+                    pick(
+                        "探测内部 panic（已隔离）",
+                        "Probe panicked internally (isolated)",
+                    )
+                    .to_string(),
+                ),
             )
         }
         Ok(Ok(Err(e))) => (ProbeStatus::Down, Some(e.message)),
@@ -341,14 +350,19 @@ async fn probe_mail(state: &Arc<AppState>) -> Result<(ProbeStatus, Option<String
     match state.mailer_service.availability() {
         MailAvailability::Off => Ok((
             ProbeStatus::Skipped,
-            Some("邮件未启用（mail.enabled=false）".to_string()),
+            Some(pick(
+                "邮件未启用（mail.enabled=false）",
+                "Mail is disabled (mail.enabled=false)",
+            )
+            .to_string()),
         )),
         MailAvailability::Broken => Ok((
             ProbeStatus::Down,
-            Some(
-                "邮件已启用但 SMTP 客户端不可用（host/from_email 缺失或构建失败），发信按失败返回"
-                    .to_string(),
-            ),
+            Some(pick(
+                "邮件已启用但 SMTP 客户端不可用（host/from_email 缺失或构建失败），发信按失败返回",
+                "Mail is enabled but the SMTP client is unavailable (missing host/from_email or build failure); sends will fail",
+            )
+            .to_string()),
         )),
         MailAvailability::Ready => {
             let host = state.config.mail.host.clone();
@@ -357,7 +371,10 @@ async fn probe_mail(state: &Arc<AppState>) -> Result<(ProbeStatus, Option<String
             // b351：公开探针不带内网拓扑——host:port（内网 SMTP 网关地址）只进日志，
             // detail 用固定文案（与其它探针"可观测但不泄内网"同口径）。
             tracing::info!("SMTP 探针成功（host={host} port={port}）");
-            Ok((ProbeStatus::Up, Some("SMTP 握手成功".to_string())))
+            Ok((
+                ProbeStatus::Up,
+                Some(pick("SMTP 握手成功", "SMTP handshake OK").to_string()),
+            ))
         }
     }
 }
@@ -366,7 +383,13 @@ async fn probe_ai(state: &Arc<AppState>) -> Result<(ProbeStatus, Option<String>)
     match state.ai_config_service.probe_reachability().await? {
         None => Ok((
             ProbeStatus::Skipped,
-            Some("AI 助手未启用或未配置（base_url/api_key 缺失）".to_string()),
+            Some(
+                pick(
+                    "AI 助手未启用或未配置（base_url/api_key 缺失）",
+                    "AI assistant is disabled or unconfigured (missing base_url/api_key)",
+                )
+                .to_string(),
+            ),
         )),
         Some(detail) => Ok((ProbeStatus::Up, Some(detail))),
     }
@@ -452,7 +475,13 @@ async fn probe_webhook(
     if enabled == 0 {
         return Ok((
             ProbeStatus::Skipped,
-            Some("未配置任何启用的 WebHook 回调".to_string()),
+            Some(
+                pick(
+                    "未配置任何启用的 WebHook 回调",
+                    "No enabled WebHook callback is configured",
+                )
+                .to_string(),
+            ),
         ));
     }
     let since = crate::common::datetime::now_naive() - chrono::Duration::hours(24);
@@ -464,12 +493,22 @@ async fn probe_webhook(
     if failed == 0 {
         Ok((
             ProbeStatus::Up,
-            Some("启用回调存在，近 24h 出站投递零失败".to_string()),
+            Some(
+                pick(
+                    "启用回调存在，近 24h 出站投递零失败",
+                    "Enabled callback exists with zero delivery failures in the last 24h",
+                )
+                .to_string(),
+            ),
         ))
     } else {
         Ok((
             ProbeStatus::Degraded,
-            Some("启用回调近 24h 存在投递失败，详见 WebHook 推送记录".to_string()),
+            Some(pick(
+            "启用回调近 24h 存在投递失败，详见 WebHook 推送记录",
+            "Enabled callback had delivery failures in the last 24h; see WebHook delivery logs",
+        )
+        .to_string()),
         ))
     }
 }
@@ -482,13 +521,20 @@ async fn probe_ip_geo(
     if mmdb || xdb {
         Ok((
             ProbeStatus::Up,
-            Some(format!("归属地库已加载（mmdb={mmdb}, xdb={xdb}）")),
+            Some(pick_owned(
+                format!("归属地库已加载（mmdb={mmdb}, xdb={xdb}）"),
+                format!("GeoIP databases loaded (mmdb={mmdb}, xdb={xdb})"),
+            )),
         ))
     } else {
         // 登录地域展示降级但主流程不受影响 ⇒ SKIPPED（不是故障）
         Ok((
             ProbeStatus::Skipped,
-            Some("未加载 IP 归属地库（不影响主流程，仅登录地域展示降级）".to_string()),
+            Some(pick(
+                "未加载 IP 归属地库（不影响主流程，仅登录地域展示降级）",
+                "GeoIP databases are not loaded (main flow unaffected; only login-region display degrades)",
+            )
+            .to_string()),
         ))
     }
 }
