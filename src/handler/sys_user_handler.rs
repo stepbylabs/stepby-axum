@@ -248,6 +248,8 @@ pub struct ImportQuery {
 )]
 pub async fn import_template(State(state): State<Arc<AppState>>) -> Result<Response, AppError> {
     let locale_zh = crate::common::i18n::is_zh();
+    // 示例值随界面语言变化（b361）：英文界面下给 "Male"/"Enabled"，否则用户会照抄中文示例、
+    // 或在英文语境下填 "Male" 却被旧解析落成"未知性别 + 启用"（静默错值）。
     let columns = [
         ImportColumn {
             header: ("登录名称", "Login Name"),
@@ -256,12 +258,12 @@ pub async fn import_template(State(state): State<Arc<AppState>>) -> Result<Respo
         },
         ImportColumn {
             header: ("用户姓名", "Nickname"),
-            sample: "张三",
+            sample: if locale_zh { "张三" } else { "Zhang San" },
             width: 14.0,
         },
         ImportColumn {
             header: ("部门名称", "Department"),
-            sample: "研发部",
+            sample: if locale_zh { "研发部" } else { "R&D" },
             width: 16.0,
         },
         ImportColumn {
@@ -276,12 +278,12 @@ pub async fn import_template(State(state): State<Arc<AppState>>) -> Result<Respo
         },
         ImportColumn {
             header: ("性别", "Gender"),
-            sample: "男",
+            sample: if locale_zh { "男" } else { "Male" },
             width: 10.0,
         },
         ImportColumn {
             header: ("状态", "Status"),
-            sample: "正常",
+            sample: if locale_zh { "正常" } else { "Enabled" },
             width: 10.0,
         },
     ];

@@ -260,6 +260,8 @@ error:
     import_login_length: Login name must be 2-30 characters long
     import_login_format: Login name only allows letters, digits, and underscores
     import_nick_required: Nickname is required
+    import_sex_invalid: 'Invalid gender value: %{value} (allowed: Male/Female/Unknown, 0/1/2, or 男/女/未知)'
+    import_status_invalid: 'Invalid status value: %{value} (allowed: Enabled/Disabled, 0/1, or 正常/停用)'
     import_dept_not_found: "Department \"%{name}\" does not exist"
     import_dept_ambiguous: "Department \"%{name}\" exists under multiple tenants (tenant_id: %{tids}); cannot determine the owner — rename it uniquely or import inside that tenant"
     import_duplicate_in_file: Duplicate login name within the file

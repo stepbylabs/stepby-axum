@@ -260,6 +260,8 @@ error:
     import_login_length: 登录名称长度需为 2-30 个字符
     import_login_format: 登录名称仅允许字母、数字、下划线
     import_nick_required: 用户姓名不能为空
+    import_sex_invalid: 性别取值非法：%{value}（可选：男/女/未知，或 0/1/2，或 Male/Female/Unknown）
+    import_status_invalid: 状态取值非法：%{value}（可选：正常/停用，或 0/1，或 Enabled/Disabled）
     import_dept_not_found: "部门「%{name}」不存在"
     import_dept_ambiguous: "部门名称「%{name}」在多个租户下重名（tenant_id：%{tids}），无法确定归属；请改用唯一部门名，或在该租户内导入"
     import_duplicate_in_file: 与文件中其它行登录名称重复

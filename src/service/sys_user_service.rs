@@ -284,10 +284,42 @@ pub struct ImportUserRow {
     pub dept_name: Option<String>,
     pub phonenumber: Option<String>,
     pub email: Option<String>,
-    /// 性别：男→0 / 女→1 / 空→2（未知）
+    /// 性别：规范化后的 `"0"`(男) / `"1"`(女) / `"2"`(未知)
     pub sex: Option<String>,
-    /// 状态：正常→0 / 停用→1，默认 0
+    /// 状态：规范化后的 `"0"`(正常) / `"1"`(停用)
     pub status: String,
+    /// 性别单元格**非空但无法识别**时的原文（逐行报错用；`None` = 合法或留空）
+    pub invalid_sex_value: Option<String>,
+    /// 状态单元格**非空但无法识别**时的原文（逐行报错用；`None` = 合法或留空）
+    pub invalid_status_value: Option<String>,
+}
+
+/// 性别取值归一（模板可能来自中文或英文界面，两种写法都必须认）。
+///
+/// 为什么必须双语：导入模板的表头与示例值随界面语言变化（`import_template` 按
+/// `is_zh()` 出中/英两套）。旧解析只认 `男/女/0/1`，英文用户按模板填 `Male`/`Female`
+/// 会落进 `_ => "2"`（未知），而且**不报错**——静默错值比报错更难发现。
+///
+/// 无法识别返回 `None`，由 [`validate_import_row`] 变成该行的显式错误。
+pub fn normalize_import_sex(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "男" | "male" | "m" | "0" => Some("0"),
+        "女" | "female" | "f" | "1" => Some("1"),
+        "未知" | "unknown" | "2" => Some("2"),
+        _ => None,
+    }
+}
+
+/// 状态取值归一（同 [`normalize_import_sex`]：中/英/数字三种写法都认）。
+///
+/// 旧解析的 `_ => "0"` 把"看不懂的值"落成**启用**——把本该停用的账号静默放行，
+/// 是这条链路上危害最大的一支。现在无法识别即该行失败，空单元格才默认启用。
+pub fn normalize_import_status(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "正常" | "启用" | "enabled" | "active" | "0" => Some("0"),
+        "停用" | "禁用" | "disabled" | "inactive" | "1" => Some("1"),
+        _ => None,
+    }
 }
 
 /// 导入结果项（回显前端：行号 + 错误信息）
@@ -517,14 +549,27 @@ pub fn parse_import_rows(rows: &[Vec<String>]) -> Result<Vec<ImportUserRow>, Str
         if row.iter().all(|c| c.trim().is_empty()) {
             continue;
         }
-        let sex = match cell_str(row, idx_of.get(&ImportCol::Sex).copied()).as_deref() {
-            Some("男") | Some("0") => Some("0".to_string()),
-            Some("女") | Some("1") => Some("1".to_string()),
-            _ => Some("2".to_string()),
+        // 性别/状态：双语归一。空单元格取默认（sex=None、status="0"），
+        // **非空但看不懂**则记下原文交给逐行校验报错——不得静默落默认值。
+        let sex_cell = cell_str(row, idx_of.get(&ImportCol::Sex).copied())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let (sex, invalid_sex_value) = match sex_cell.as_deref() {
+            None => (None, None),
+            Some(v) => match normalize_import_sex(v) {
+                Some(code) => (Some(code.to_string()), None),
+                None => (None, Some(v.to_string())),
+            },
         };
-        let status = match cell_str(row, idx_of.get(&ImportCol::Status).copied()).as_deref() {
-            Some("停用") | Some("1") => "1".to_string(),
-            _ => "0".to_string(),
+        let status_cell = cell_str(row, idx_of.get(&ImportCol::Status).copied())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let (status, invalid_status_value) = match status_cell.as_deref() {
+            None => ("0".to_string(), None),
+            Some(v) => match normalize_import_status(v) {
+                Some(code) => (code.to_string(), None),
+                None => ("0".to_string(), Some(v.to_string())),
+            },
         };
         out.push(ImportUserRow {
             row_num: (i + 1) as u32,
@@ -536,6 +581,8 @@ pub fn parse_import_rows(rows: &[Vec<String>]) -> Result<Vec<ImportUserRow>, Str
             email: cell_str(row, idx_of.get(&ImportCol::Email).copied()),
             sex,
             status,
+            invalid_sex_value,
+            invalid_status_value,
         });
     }
     Ok(out)
@@ -649,6 +696,14 @@ pub fn validate_import_row(row: &ImportUserRow) -> Result<(), String> {
         && !is_valid_email(e.trim())
     {
         return Err(crate::tr!("error.user.email_invalid").to_string());
+    }
+    // 性别/状态：解析阶段只做了归一，看不懂的值必须在这里变成**该行的显式错误**
+    //（旧实现把未知状态落成"启用"、未知性别落成"未知"，整批静默错值）。
+    if let Some(raw) = row.invalid_sex_value.as_deref() {
+        return Err(crate::tr!("error.user.import_sex_invalid", value = raw).to_string());
+    }
+    if let Some(raw) = row.invalid_status_value.as_deref() {
+        return Err(crate::tr!("error.user.import_status_invalid", value = raw).to_string());
     }
     Ok(())
 }
@@ -4110,6 +4165,8 @@ mod tests {
             email: (!email.is_empty()).then(|| email.to_string()),
             sex: Some(sex.to_string()),
             status: status.to_string(),
+            invalid_sex_value: None,
+            invalid_status_value: None,
         }
     }
 
@@ -4261,6 +4318,90 @@ mod tests {
         assert_eq!(parsed[1].sex.as_deref(), Some("0"));
         assert_eq!(parsed[1].status, "1");
         assert_eq!(parsed[1].dept_name, None);
+    }
+
+    /// b361：性别/状态取值必须双语归一——英文模板（示例值 Male/Enabled）回导不能错值。
+    #[test]
+    fn normalize_import_sex_and_status_accept_both_languages() {
+        for raw in ["男", "male", "M", "0", " Male "] {
+            assert_eq!(normalize_import_sex(raw), Some("0"), "{raw} 应归为男");
+        }
+        for raw in ["女", "female", "F", "1"] {
+            assert_eq!(normalize_import_sex(raw), Some("1"), "{raw} 应归为女");
+        }
+        for raw in ["未知", "unknown", "2"] {
+            assert_eq!(normalize_import_sex(raw), Some("2"), "{raw} 应归为未知");
+        }
+        assert_eq!(normalize_import_sex("gibberish"), None);
+
+        for raw in ["正常", "启用", "enabled", "ACTIVE", "0"] {
+            assert_eq!(normalize_import_status(raw), Some("0"), "{raw} 应归为正常");
+        }
+        for raw in ["停用", "禁用", "disabled", "inactive", "1"] {
+            assert_eq!(normalize_import_status(raw), Some("1"), "{raw} 应归为停用");
+        }
+        assert_eq!(normalize_import_status("gibberish"), None);
+    }
+
+    /// 英文模板回导：表头英文 + 取值英文必须与中文模板等价。
+    #[test]
+    fn parse_import_rows_accepts_english_template_values() {
+        let rows = vec![
+            vec![
+                "Login Name".to_string(),
+                "Nickname".to_string(),
+                "Department".to_string(),
+                "Phone".to_string(),
+                "Email".to_string(),
+                "Gender".to_string(),
+                "Status".to_string(),
+            ],
+            vec![
+                "zhangsan".to_string(),
+                "Zhang San".to_string(),
+                "R&D".to_string(),
+                "13800138000".to_string(),
+                "z@x.com".to_string(),
+                "Male".to_string(),
+                "Disabled".to_string(),
+            ],
+        ];
+        let parsed = parse_import_rows(&rows).expect("英文表头必须可解析");
+        assert_eq!(parsed[0].sex.as_deref(), Some("0"), "Male 必须归为男");
+        assert_eq!(parsed[0].status, "1", "Disabled 必须归为停用");
+        assert!(parsed[0].invalid_sex_value.is_none());
+        assert!(parsed[0].invalid_status_value.is_none());
+        assert!(validate_import_row(&parsed[0]).is_ok());
+    }
+
+    /// 看不懂的取值必须变成**该行显式错误**，不得静默落默认（未知性别/启用）。
+    #[test]
+    fn validate_import_row_rejects_unrecognized_sex_and_status() {
+        let rows = vec![
+            vec![
+                "登录名称".to_string(),
+                "用户姓名".to_string(),
+                "性别".to_string(),
+                "状态".to_string(),
+            ],
+            vec![
+                "lisi".to_string(),
+                "李四".to_string(),
+                "gibberish-sex".to_string(),
+                "正常".to_string(),
+            ],
+            vec![
+                "wangwu".to_string(),
+                "王五".to_string(),
+                "男".to_string(),
+                "gibberish-status".to_string(),
+            ],
+        ];
+        let parsed = parse_import_rows(&rows).expect("表头合法");
+        let e1 = validate_import_row(&parsed[0]).expect_err("非法性别必须报错");
+        assert!(e1.contains("gibberish-sex"), "错误要点名原文: {e1}");
+        let e2 = validate_import_row(&parsed[1]).expect_err("非法状态必须报错");
+        assert!(e2.contains("gibberish-status"), "错误要点名原文: {e2}");
     }
 
     #[test]
