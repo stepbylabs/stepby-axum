@@ -15,6 +15,7 @@ use ts_rs::TS;
 use utoipa::{IntoParams, ToSchema};
 
 use crate::common::error::ServiceError;
+use crate::common::i18n::pick_owned;
 use crate::common::page::{PageDomain, default_page_num, default_page_size};
 use crate::common::sort::{self, SortOrder};
 use crate::entity::sys_job::{self, Column as JobColumn, Model as SysJobModel};
@@ -52,27 +53,27 @@ fn validate_job_enum(
         && m != "2"
         && m != "3"
     {
-        return Err(ServiceError::bad_request(&format!(
-            "misfire_policy 必须为 1/2/3，当前值: {}",
-            m
+        return Err(ServiceError::bad_request(&pick_owned(
+            format!("misfire_policy 必须为 1/2/3，当前值: {}", m),
+            format!("misfire_policy must be 1/2/3, got: {}", m),
         )));
     }
     if let Some(c) = concurrent
         && c != "0"
         && c != "1"
     {
-        return Err(ServiceError::bad_request(&format!(
-            "concurrent 必须为 0(允许) 或 1(禁止)，当前值: {}",
-            c
+        return Err(ServiceError::bad_request(&pick_owned(
+            format!("concurrent 必须为 0(允许) 或 1(禁止)，当前值: {}", c),
+            format!("concurrent must be 0 (allow) or 1 (forbid), got: {}", c),
         )));
     }
     if let Some(s) = status
         && s != "0"
         && s != "1"
     {
-        return Err(ServiceError::bad_request(&format!(
-            "status 必须为 0(正常) 或 1(暂停)，当前值: {}",
-            s
+        return Err(ServiceError::bad_request(&pick_owned(
+            format!("status 必须为 0(正常) 或 1(暂停)，当前值: {}", s),
+            format!("status must be 0 (normal) or 1 (paused), got: {}", s),
         )));
     }
     Ok(())

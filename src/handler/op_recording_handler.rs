@@ -28,6 +28,8 @@ use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
 
 use crate::common::constants::MAX_BATCH_DELETE_SIZE;
+use crate::common::i18n::pick;
+use crate::common::i18n::pick_owned;
 use crate::common::{AjaxResult, AppError, TableDataInfo};
 use crate::middleware::Operator;
 use crate::service::op_recording::{
@@ -47,9 +49,10 @@ use crate::utils::parse_id_list;
 pub(crate) fn self_base_url(state: &AppState) -> Result<String, AppError> {
     let port = state.config.server.port;
     if port == 0 {
-        return Err(AppError::bad_request(
+        return Err(AppError::bad_request(pick(
             "回放需要服务端监听端口（[server].port）已配置；当前为 0，无法确定回放目标",
-        ));
+            "Replay requires [server].port to be configured; it is 0, so the replay target cannot be determined",
+        )));
     }
     Ok(format!("http://127.0.0.1:{port}"))
 }
@@ -196,8 +199,9 @@ pub async fn remove(
 ) -> Result<AjaxResult<u64>, AppError> {
     let ids = parse_id_list::<i64>(&ids)?;
     if ids.len() > MAX_BATCH_DELETE_SIZE {
-        return Err(AppError::bad_request(&format!(
-            "单次最多删除 {MAX_BATCH_DELETE_SIZE} 条录制"
+        return Err(AppError::bad_request(&pick_owned(
+            format!("单次最多删除 {MAX_BATCH_DELETE_SIZE} 条录制"),
+            format!("At most {MAX_BATCH_DELETE_SIZE} recordings can be deleted at once"),
         )));
     }
     let removed = state
@@ -407,8 +411,13 @@ pub async fn export(
     Path(recording_id): Path<i64>,
     Query(query): Query<ExportQuery>,
 ) -> Result<Response, AppError> {
-    let format = ScriptFormat::parse(query.format.as_deref().unwrap_or("curl"))
-        .ok_or_else(|| AppError::bad_request("format 只能是 curl / http / json"))?;
+    let format =
+        ScriptFormat::parse(query.format.as_deref().unwrap_or("curl")).ok_or_else(|| {
+            AppError::bad_request(pick(
+                "format 只能是 curl / http / json",
+                "format must be one of curl / http / json",
+            ))
+        })?;
     let (filename, content_type, content) = state
         .op_recording_service
         .export_script(
@@ -505,7 +514,10 @@ pub async fn run_detail(
         .run_detail(run_id, scope)
         .await?;
     if detail.run.recording_id != recording_id {
-        return Err(AppError::not_found("回放记录不存在"));
+        return Err(AppError::not_found(pick(
+            "回放记录不存在",
+            "Replay run not found",
+        )));
     }
     Ok(AjaxResult::success(detail))
 }

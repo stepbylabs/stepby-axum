@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::common::error::ServiceError;
+use crate::common::i18n::pick_owned;
 use crate::common::page::{PageDomain, default_page_num, default_page_size};
 use crate::common::sort::{self, SortOrder};
 use crate::config::Settings;
@@ -1055,9 +1056,15 @@ pub async fn alert_eval_once(
     let service = SysAlertService::new(db, store, config);
     let (evaluated, fired) = service.evaluate_all().await?;
     if evaluated == 0 {
-        return Ok("无启用告警规则，本轮评估跳过".to_string());
+        return Ok(pick_owned(
+            "无启用告警规则，本轮评估跳过".to_string(),
+            "No enabled alert rules; evaluation skipped".to_string(),
+        ));
     }
-    Ok(format!("评估告警规则 {evaluated} 条，触发 {fired} 条"))
+    Ok(pick_owned(
+        format!("评估告警规则 {evaluated} 条，触发 {fired} 条"),
+        format!("Evaluated {evaluated} alert rules, triggered {fired}"),
+    ))
 }
 
 /// 闸满时的可行动文案（单测钉住：必须点名入口、说明会重试、并保证规则不丢）。

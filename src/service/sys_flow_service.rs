@@ -30,6 +30,7 @@ use chrono::NaiveDateTime;
 use sea_orm::*;
 
 use crate::common::error::ServiceError;
+use crate::common::i18n::pick_owned;
 use crate::entity::flow_demo_doc::{
     ActiveModel as FlowDemoDocActiveModel, Entity as FlowDemoDocEntity,
 };
@@ -482,9 +483,12 @@ fn graph_to_specs(
                     role_key: key.to_string(),
                 });
             } else {
-                return Err(ServiceError::bad_request(&format!(
-                    "节点 {} 审批人形态非法: {}（校验器回归）",
-                    node.id, a.0
+                return Err(ServiceError::bad_request(&pick_owned(
+                    format!("节点 {} 审批人形态非法: {}（校验器回归）", node.id, a.0),
+                    format!(
+                        "Invalid approver form on node {}: {} (validator regression)",
+                        node.id, a.0
+                    ),
                 )));
             }
         }

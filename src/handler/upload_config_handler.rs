@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use axum::extract::State;
 
+use crate::common::i18n::pick_owned;
 use crate::common::{AjaxResult, AppError, ValidatedJson};
 use crate::middleware::auth::Operator;
 use crate::service::upload_config_service::{UploadConfigMaskedVo, UploadConfigUpdateDto};
@@ -74,8 +75,9 @@ pub async fn switch_backend(
     ensure_platform(&operator)?;
     let mode = dto.mode.trim().to_lowercase();
     if mode != "local" && mode != "s3" {
-        return Err(AppError::bad_request(&format!(
-            "不支持的存储档位: {mode}（可选 local / s3）"
+        return Err(AppError::bad_request(&pick_owned(
+            format!("不支持的存储档位: {mode}（可选 local / s3）"),
+            format!("Unsupported storage mode: {mode} (expected local / s3)"),
         )));
     }
     let backend = state

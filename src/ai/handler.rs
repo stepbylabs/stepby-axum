@@ -16,6 +16,7 @@ use std::sync::Arc;
 use crate::ai::FEATURE_AI_COPILOT;
 use crate::ai::config_service;
 use crate::ai::service::AiService;
+use crate::common::i18n::pick_owned;
 use crate::common::{AjaxResult, AppError, ValidatedJson};
 use crate::middleware::auth::Operator;
 use crate::state::AppState;
@@ -114,9 +115,9 @@ pub async fn chat(
                     .await;
                 },
             );
-            return Err(AppError::bad_request(&format!(
-                "AI 查询失败: {}",
-                failure.error
+            return Err(AppError::bad_request(&pick_owned(
+                format!("AI 查询失败: {}", failure.error),
+                format!("AI query failed: {}", failure.error),
             )));
         }
     };
@@ -534,7 +535,10 @@ pub async fn replay(
                     .await;
                 },
             );
-            return Err(AppError::bad_request(&format!("重放失败: {e}")));
+            return Err(AppError::bad_request(&pick_owned(
+                format!("重放失败: {e}"),
+                format!("Replay failed: {e}"),
+            )));
         }
     };
     {

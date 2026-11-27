@@ -15,6 +15,7 @@ use std::sync::Arc;
 use ts_rs::TS;
 
 use crate::common::ServiceError;
+use crate::common::i18n::pick_owned;
 use crate::config::settings::AiConfig;
 use crate::service::sys_config_service::SysConfigService;
 use crate::utils::crypto::{seal_sensitive_value, unseal_sensitive_value};
@@ -187,12 +188,21 @@ impl AiConfigService {
     pub async fn update(&self, dto: &AiConfigUpdateDto) -> Result<(), ServiceError> {
         // base_url 非空 → SSRF 校验（防 DNS rebinding/私网穿透；对齐既有出站防护）
         if !dto.base_url.trim().is_empty() {
-            let url = crate::common::ssrf::validate_url(dto.base_url.trim())
-                .map_err(|e| ServiceError::bad_request(&format!("base_url 不被允许: {e}")))?;
+            let url = crate::common::ssrf::validate_url(dto.base_url.trim()).map_err(|e| {
+                ServiceError::bad_request(&pick_owned(
+                    format!("base_url 不被允许: {e}"),
+                    format!("base_url is not allowed: {e}"),
+                ))
+            })?;
             let port = url.port_or_known_default().unwrap_or(443);
             crate::common::ssrf::validate_host_resolution(url.host_str().unwrap_or_default(), port)
                 .await
-                .map_err(|e| ServiceError::bad_request(&format!("base_url 主机不可用: {e}")))?;
+                .map_err(|e| {
+                    ServiceError::bad_request(&pick_owned(
+                        format!("base_url 主机不可用: {e}"),
+                        format!("base_url host is unreachable: {e}"),
+                    ))
+                })?;
         }
         // 表名要拼进语句，保存时就把非法形状挡在门外——且必须排在任何写库动作
         // **之前**：校验放在写了一半之后就会留下半应用配置（b336 起六键已收进单事务，
@@ -271,12 +281,21 @@ impl AiConfigService {
         draft: &AiConfigUpdateDto,
     ) -> Result<String, ServiceError> {
         if !draft.base_url.trim().is_empty() {
-            let url = crate::common::ssrf::validate_url(draft.base_url.trim())
-                .map_err(|e| ServiceError::bad_request(&format!("base_url 不被允许: {e}")))?;
+            let url = crate::common::ssrf::validate_url(draft.base_url.trim()).map_err(|e| {
+                ServiceError::bad_request(&pick_owned(
+                    format!("base_url 不被允许: {e}"),
+                    format!("base_url is not allowed: {e}"),
+                ))
+            })?;
             let port = url.port_or_known_default().unwrap_or(443);
             crate::common::ssrf::validate_host_resolution(url.host_str().unwrap_or_default(), port)
                 .await
-                .map_err(|e| ServiceError::bad_request(&format!("base_url 主机不可用: {e}")))?;
+                .map_err(|e| {
+                    ServiceError::bad_request(&pick_owned(
+                        format!("base_url 主机不可用: {e}"),
+                        format!("base_url host is unreachable: {e}"),
+                    ))
+                })?;
         }
         let effective = self.get_effective().await?;
         let base_url = draft_or_stored(&effective.base_url, &draft.base_url);
@@ -320,19 +339,28 @@ impl AiConfigService {
             }))
             .send()
             .await
-            .map_err(|e| ServiceError::bad_request(&format!("连通失败: {e}")))?;
+            .map_err(|e| {
+                ServiceError::bad_request(&pick_owned(
+                    format!("连通失败: {e}"),
+                    format!("Connectivity check failed: {e}"),
+                ))
+            })?;
         let ms = started.elapsed().as_millis();
         let status = resp.status().as_u16();
         if status == 200 {
             outbound.succeeded();
-            Ok(format!("连通正常（模型 {model}，{ms}ms）"))
+            Ok(pick_owned(
+                format!("连通正常（模型 {model}，{ms}ms）"),
+                format!("Connectivity OK (model {model}, {ms}ms)"),
+            ))
         } else {
             // b145：上游给的理由（配额 / 无效凭据 / 地区限制）就在响应体里。
             // 旧写法 `text().unwrap_or_default()` 把"读不到"折成空串，消息只剩 `status=403: `。
             let body =
                 crate::common::outbound_error_body::read_error_body(resp, "ai:config_test").await;
-            Err(ServiceError::bad_request(&format!(
-                "连通异常 status={status}: {body}"
+            Err(ServiceError::bad_request(&pick_owned(
+                format!("连通异常 status={status}: {body}"),
+                format!("Connectivity check failed: status={status}: {body}"),
             )))
         }
     }
@@ -367,14 +395,23 @@ impl AiConfigService {
             .bearer_auth(&effective.api_key)
             .send()
             .await
-            .map_err(|e| ServiceError::bad_request(&format!("AI provider 不可达: {e}")))?;
+            .map_err(|e| {
+                ServiceError::bad_request(&pick_owned(
+                    format!("AI provider 不可达: {e}"),
+                    format!("AI provider is unreachable: {e}"),
+                ))
+            })?;
         let ms = started.elapsed().as_millis();
         let code = resp.status().as_u16();
         if resp.status().is_success() {
-            Ok(Some(format!("连通正常（HTTP {code}，{ms}ms）")))
+            Ok(Some(pick_owned(
+                format!("连通正常（HTTP {code}，{ms}ms）"),
+                format!("Connectivity OK (HTTP {code}, {ms}ms)"),
+            )))
         } else {
-            Err(ServiceError::bad_request(&format!(
-                "AI provider 返回 HTTP {code}（{ms}ms）"
+            Err(ServiceError::bad_request(&pick_owned(
+                format!("AI provider 返回 HTTP {code}（{ms}ms）"),
+                format!("AI provider returned HTTP {code} ({ms}ms)"),
             )))
         }
     }

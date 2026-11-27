@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use crate::common::error::AppError;
+use crate::common::i18n::pick_owned;
 use crate::config::UploadConfig;
 
 /// 分片上传并发许可数（complete 拼接/校验/扫描阶段的内存保护，A2 硬上限）
@@ -75,8 +76,12 @@ impl ChunkSession {
 
     /// 反序列化校验（存储值损坏/被篡改时返回 Err 而非 panic）
     pub fn parse(raw: &str) -> Result<Self, AppError> {
-        serde_json::from_str(raw)
-            .map_err(|e| AppError::bad_request(&format!("分片会话数据损坏: {e}")))
+        serde_json::from_str(raw).map_err(|e| {
+            AppError::bad_request(&pick_owned(
+                format!("分片会话数据损坏: {e}"),
+                format!("Chunk session data is corrupted: {e}"),
+            ))
+        })
     }
 
     /// 序列化（SharedStore 写入载荷）
@@ -113,8 +118,12 @@ impl CompletedUpload {
     }
 
     pub fn parse(raw: &str) -> Result<Self, AppError> {
-        serde_json::from_str(raw)
-            .map_err(|e| AppError::bad_request(&format!("分片完成结果数据损坏: {e}")))
+        serde_json::from_str(raw).map_err(|e| {
+            AppError::bad_request(&pick_owned(
+                format!("分片完成结果数据损坏: {e}"),
+                format!("Chunk completion result is corrupted: {e}"),
+            ))
+        })
     }
 
     pub fn serialize(&self) -> String {

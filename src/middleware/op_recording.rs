@@ -33,6 +33,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use crate::common::error::AppError;
+use crate::common::i18n::pick;
 use crate::service::op_recording::{
     CaptureDecision, MAX_CAPTURED_BODY_BYTES, MAX_CAPTURED_QUERY_BYTES, decide_capture,
     filter_headers, redact_json_like, redact_query, truncate_body, truncate_bytes,
@@ -102,21 +103,30 @@ pub async fn op_recording_middleware(
         Ok(v) if v > 0 => v,
         _ => {
             metrics().record_recording("capture", "bad_recording_id");
-            return AppError::bad_request("X-Record-Into 必须是正整数录制 ID").into_response();
+            return AppError::bad_request(pick(
+                "X-Record-Into 必须是正整数录制 ID",
+                "X-Record-Into must be a positive integer recording ID",
+            ))
+            .into_response();
         }
     };
 
     let Some(claims) = req.extensions().get::<crate::jwt::Claims>().cloned() else {
         // 理论上不可达（auth 在更外层）；按 401 处理而不是放行
         metrics().record_recording("capture", "unauthenticated");
-        return AppError::unauthorized("未认证的录制请求").into_response();
+        return AppError::unauthorized(pick("未认证的录制请求", "Unauthenticated capture request"))
+            .into_response();
     };
     let tenant_id = claims.tid;
     let user_id = match claims.sub.parse::<i64>() {
         Ok(v) => v,
         Err(_) => {
             metrics().record_recording("capture", "malformed_subject");
-            return AppError::unauthorized("令牌用户标识非法").into_response();
+            return AppError::unauthorized(pick(
+                "令牌用户标识非法",
+                "Malformed user identity in token",
+            ))
+            .into_response();
         }
     };
 
@@ -128,8 +138,11 @@ pub async fn op_recording_middleware(
         Ok(perms) => {
             if !capture_permission_allows(claims.pat_scopes.as_deref(), &perms) {
                 metrics().record_recording("capture", "forbidden");
-                return AppError::forbidden("缺少操作录制采集权限（tool:recording:record）")
-                    .into_response();
+                return AppError::forbidden(pick(
+                    "缺少操作录制采集权限（tool:recording:record）",
+                    "Missing permission to capture operations (tool:recording:record)",
+                ))
+                .into_response();
             }
         }
         Err(e) => {
@@ -157,7 +170,7 @@ pub async fn op_recording_middleware(
         Ok(Some(r)) => r,
         Ok(None) => {
             metrics().record_recording("capture", "recording_not_found");
-            return AppError::not_found("录制不存在").into_response();
+            return AppError::not_found(pick("录制不存在", "Recording not found")).into_response();
         }
         Err(e) => {
             tracing::warn!(error = %e, recording_id, "录制采集：读取录制失败");
@@ -168,7 +181,11 @@ pub async fn op_recording_middleware(
     if recording.tenant_id != tenant_id {
         // 跨租户写入必须显式拒绝（不是"静默不录"——那会让攻击者以为成功）
         metrics().record_recording("capture", "cross_tenant");
-        return AppError::forbidden("不能把操作录进其它租户的录制").into_response();
+        return AppError::forbidden(pick(
+            "不能把操作录进其它租户的录制",
+            "Cannot capture operations into another tenant's recording",
+        ))
+        .into_response();
     }
 
     let decision = decide_capture(&method, &path, recording.step_count);
@@ -178,7 +195,11 @@ pub async fn op_recording_middleware(
     }
     if recording.status == "archived" {
         metrics().record_recording("capture", "archived");
-        return AppError::bad_request("已归档的录制不再接收新步骤").into_response();
+        return AppError::bad_request(pick(
+            "已归档的录制不再接收新步骤",
+            "Archived recordings no longer accept new steps",
+        ))
+        .into_response();
     }
 
     // 只有需要 body 的方法才去读（GET 已经被 decide_capture 判掉，这里是双保险）

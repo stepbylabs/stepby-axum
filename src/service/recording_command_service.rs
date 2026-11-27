@@ -18,6 +18,7 @@ use utoipa::ToSchema;
 
 use crate::common::datetime;
 use crate::common::error::ServiceError;
+use crate::common::i18n::pick;
 use crate::entity::sys_recording_command::{ActiveModel as CommandActive, Model as CommandModel};
 use crate::repository::op_recording::OpRecordingRepository;
 use crate::repository::recording_command::RecordingCommandRepository;
@@ -128,8 +129,12 @@ impl CommandReplayOptions {
     pub fn parse(raw: Option<&str>) -> Result<Self, ServiceError> {
         match raw {
             None | Some("") => Ok(Self::default()),
-            Some(s) => serde_json::from_str(s)
-                .map_err(|_| ServiceError::bad_request("命令回放选项不是合法 JSON")),
+            Some(s) => serde_json::from_str(s).map_err(|_| {
+                ServiceError::bad_request(pick(
+                    "命令回放选项不是合法 JSON",
+                    "Command replay options are not valid JSON",
+                ))
+            }),
         }
     }
 
@@ -294,9 +299,12 @@ impl RecordingCommandService {
             .repo
             .find_owned(command_id, tenant_id, owner_id)
             .await?
-            .ok_or_else(|| ServiceError::not_found("命令不存在"))?;
+            .ok_or_else(|| ServiceError::not_found(pick("命令不存在", "Command not found")))?;
         if model.enabled != "1" {
-            return Err(ServiceError::bad_request("命令已停用"));
+            return Err(ServiceError::bad_request(pick(
+                "命令已停用",
+                "Command is disabled",
+            )));
         }
         let options = CommandReplayOptions::parse(model.options_json.as_deref())?;
         Ok((model, options))
@@ -307,23 +315,36 @@ impl RecordingCommandService {
     fn validate(dto: &CommandWriteDto) -> Result<(), ServiceError> {
         let name = dto.name.trim();
         if name.is_empty() || name.chars().count() > 60 {
-            return Err(ServiceError::bad_request("命令名称长度必须在 1~60 之间"));
+            return Err(ServiceError::bad_request(pick(
+                "命令名称长度必须在 1~60 之间",
+                "Command name length must be within 1-60",
+            )));
         }
         // b320：icon 有 DDL 上限 VARCHAR(64)，SQLite 不强制但 PG/严格 MySQL 会 500；
         // 在服务层拒绝，统一 400（与 name 同款边界校验）。
         if dto.icon.as_ref().is_some_and(|s| s.chars().count() > 64) {
-            return Err(ServiceError::bad_request("图标名长度不能超过 64"));
+            return Err(ServiceError::bad_request(pick(
+                "图标名长度不能超过 64",
+                "Icon name must not exceed 64 characters",
+            )));
         }
         if !PLACEMENTS.contains(&dto.placement.as_str()) {
-            return Err(ServiceError::bad_request(
+            return Err(ServiceError::bad_request(pick(
                 "放置位置只能是 context / workbench / both",
-            ));
+                "Placement must be one of context / workbench / both",
+            )));
         }
         if dto.scope.chars().count() > 512 {
-            return Err(ServiceError::bad_request("作用域过长"));
+            return Err(ServiceError::bad_request(pick(
+                "作用域过长",
+                "Scope is too long",
+            )));
         }
         if dto.recording_id <= 0 {
-            return Err(ServiceError::bad_request("recordingId 非法"));
+            return Err(ServiceError::bad_request(pick(
+                "recordingId 非法",
+                "Invalid recordingId",
+            )));
         }
         if let Some(raw) = dto.options_json.as_deref()
             && !raw.is_empty()
@@ -332,9 +353,10 @@ impl RecordingCommandService {
             // （列是 TEXT，无服务端防线）。限额：总长 4KB、变量 ≤20 条、键 ≤64、
             // 值 ≤2048（容纳 token 类头部值）——超限一律 400。
             if raw.chars().count() > 4096 {
-                return Err(ServiceError::bad_request(
+                return Err(ServiceError::bad_request(pick(
                     "回放选项 JSON 过长（上限 4096 字符）",
-                ));
+                    "Replay options JSON is too long (limit 4096 characters)",
+                )));
             }
             // 解析即校验：非法 JSON / 非法字段类型当场 400，不写入库
             let opts = CommandReplayOptions::parse(Some(raw))?;
@@ -343,22 +365,37 @@ impl RecordingCommandService {
             if let Some(n) = opts.max_steps
                 && !(1..=200).contains(&n)
             {
-                return Err(ServiceError::bad_request("最多步数必须在 1~200 之间"));
+                return Err(ServiceError::bad_request(pick(
+                    "最多步数必须在 1~200 之间",
+                    "Max steps must be within 1-200",
+                )));
             }
             if let Some(t) = opts.timeout_secs
                 && !(1..=30).contains(&t)
             {
-                return Err(ServiceError::bad_request("单步超时必须在 1~30 秒之间"));
+                return Err(ServiceError::bad_request(pick(
+                    "单步超时必须在 1~30 秒之间",
+                    "Per-step timeout must be within 1-30 seconds",
+                )));
             }
             if opts.vars.len() > 20 {
-                return Err(ServiceError::bad_request("变量数量不能超过 20 条"));
+                return Err(ServiceError::bad_request(pick(
+                    "变量数量不能超过 20 条",
+                    "Variables must not exceed 20 entries",
+                )));
             }
             for (k, v) in &opts.vars {
                 if k.is_empty() || k.chars().count() > 64 {
-                    return Err(ServiceError::bad_request("变量名长度必须在 1~64 之间"));
+                    return Err(ServiceError::bad_request(pick(
+                        "变量名长度必须在 1~64 之间",
+                        "Variable name length must be within 1-64",
+                    )));
                 }
                 if v.chars().count() > 2048 {
-                    return Err(ServiceError::bad_request("变量值长度不能超过 2048"));
+                    return Err(ServiceError::bad_request(pick(
+                        "变量值长度不能超过 2048",
+                        "Variable value must not exceed 2048 characters",
+                    )));
                 }
             }
         }
@@ -380,7 +417,10 @@ impl RecordingCommandService {
             )
             .await?;
         if !visible.contains(&recording_id) {
-            return Err(ServiceError::not_found("录制不存在或不属于当前租户"));
+            return Err(ServiceError::not_found(pick(
+                "录制不存在或不属于当前租户",
+                "Recording not found or not in the current tenant",
+            )));
         }
         Ok(())
     }

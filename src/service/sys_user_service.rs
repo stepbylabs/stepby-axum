@@ -22,6 +22,7 @@ use utoipa::{IntoParams, ToSchema};
 use crate::common::constants::SUPER_ADMIN_USER_ID;
 use crate::common::custom_scope::{self, CustomCondition};
 use crate::common::error::ServiceError;
+use crate::common::i18n::pick_owned;
 use crate::common::page::{PageDomain, default_page_num, default_page_size};
 use crate::common::sort::{self, SortOrder};
 use crate::entity::sys_dept::Model as SysDeptModel;
@@ -1240,9 +1241,9 @@ impl SysUserService {
                             // 解析失败 → 拒绝本次请求（fail-closed，5-1 修复）
                             custom_conds = custom_scope::derive_user_custom_conditions(&op_roles)
                                 .map_err(|e| {
-                                ServiceError::bad_request(&format!(
-                                    "custom_sql 解析失败，已拒绝本次请求: {}",
-                                    e
+                                ServiceError::bad_request(&pick_owned(
+                                    format!("custom_sql 解析失败，已拒绝本次请求: {}", e),
+                                    format!("Failed to parse custom_sql; request rejected: {}", e),
                                 ))
                             })?;
                         }

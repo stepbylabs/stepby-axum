@@ -106,6 +106,19 @@ pub fn pick<'a>(zh: &'a str, en: &'a str) -> &'a str {
     if is_zh() { zh } else { en }
 }
 
+/// [`pick`] 的 owned 版本：文案里需要插入运行时值（`format!`）时用。
+///
+/// 为什么需要单独一个：`pick` 收 `&'a str`，而 `&format!(...)` 是临时值——写成
+/// `pick(&format!("zh {e}"), &format!("en {e}"))` 借不到临时量的生命周期。这里直接吃
+/// `String`，调用形态是 `pick_owned(format!(...), format!(...))`。
+///
+/// 典型用法是"本地化前缀 + 运行时原因"：`pick_owned(format!("base_url 不被允许: {e}"),
+/// format!("base_url is not allowed: {e}"))`——前提是 `e` 自己也已本地化（当前 locale
+/// 的文案），否则英文界面会出现"英文前缀 + 中文原因"的混排。
+pub fn pick_owned(zh: String, en: String) -> String {
+    if is_zh() { zh } else { en }
+}
+
 /// 业务文案翻译：rust-i18n 按**当前 locale** 查找固定 key（T-07）
 ///
 /// 用法：`tr!("error.common.not_found")` —— 返回 String。

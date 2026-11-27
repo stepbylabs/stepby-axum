@@ -34,6 +34,7 @@ use utoipa::{IntoParams, ToSchema};
 
 use crate::common::datetime;
 use crate::common::error::ServiceError;
+use crate::common::i18n::pick;
 // 令牌绑定归属判定的结局通道（五档不得互相同形；计数 + 首告 + `/metrics` 同源）
 use crate::common::token_binding::{self, RevokeTally, Site, Verdict};
 use crate::config::settings::SsoConsentTicketMode;
@@ -3484,14 +3485,16 @@ fn validate_sector_identifier(input: Option<&str>) -> Result<Option<String>, Ser
         None => Ok(None),
         Some(s) => {
             if s.len() > 255 {
-                return Err(ServiceError::bad_request(
+                return Err(ServiceError::bad_request(pick(
                     "sector_identifier_uri 长度须 ≤255",
-                ));
+                    "sector_identifier_uri must be at most 255 characters",
+                )));
             }
             if !s.starts_with("https://") {
-                return Err(ServiceError::bad_request(
+                return Err(ServiceError::bad_request(pick(
                     "sector_identifier_uri 必须为 https URL（OIDC 规范要求）",
-                ));
+                    "sector_identifier_uri must be an https URL (required by the OIDC spec)",
+                )));
             }
             Ok(Some(s.to_string()))
         }

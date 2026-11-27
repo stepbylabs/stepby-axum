@@ -20,6 +20,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 
+use crate::common::i18n::pick;
 use crate::common::{AjaxResult, AppError};
 use crate::middleware::Operator;
 use crate::service::recording_command_service::{CommandVo, CommandWriteDto};
@@ -87,7 +88,7 @@ pub async fn update(
             operator.user_id_i64()?,
         )
         .await?
-        .ok_or_else(|| AppError::not_found("命令不存在"))?;
+        .ok_or_else(|| AppError::not_found(pick("命令不存在", "Command not found")))?;
     Ok(AjaxResult::success(vo))
 }
 
@@ -109,7 +110,7 @@ pub async fn remove(
         .remove(command_id, operator.tenant_id(), operator.user_id_i64()?)
         .await?;
     if !removed {
-        return Err(AppError::not_found("命令不存在"));
+        return Err(AppError::not_found(pick("命令不存在", "Command not found")));
     }
     Ok(AjaxResult::success(serde_json::json!({})))
 }

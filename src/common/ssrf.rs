@@ -34,6 +34,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crate::common::i18n::pick_owned;
+
 /// 允许的出站请求 scheme
 pub const ALLOWED_SCHEMES: [&str; 2] = ["http", "https"];
 
@@ -141,10 +143,14 @@ fn is_blocked_hostname(host: &str) -> bool {
 ///
 /// 返回 Ok(url) 表示通过静态层；调用方随后应再执行 `validate_host_resolution` 做动态层校验。
 pub fn validate_url(url: &str) -> Result<url::Url, String> {
-    let parsed = url::Url::parse(url).map_err(|e| format!("URL 格式非法：{e}"))?;
+    let parsed = url::Url::parse(url)
+        .map_err(|e| pick_owned(format!("URL 格式非法：{e}"), format!("Malformed URL: {e}")))?;
 
     if !ALLOWED_SCHEMES.contains(&parsed.scheme()) {
-        return Err(format!("仅允许 http/https 协议，收到 {}", parsed.scheme()));
+        return Err(pick_owned(
+            format!("仅允许 http/https 协议，收到 {}", parsed.scheme()),
+            format!("Only http/https are allowed, got {}", parsed.scheme()),
+        ));
     }
 
     // 主机名判定：优先使用 Host 枚举（IPv6 字面量不含方括号），
@@ -152,20 +158,34 @@ pub fn validate_url(url: &str) -> Result<url::Url, String> {
     match parsed.host() {
         Some(url::Host::Ipv4(v4)) => {
             if is_blocked_ipv4(v4) {
-                return Err(format!("禁止访问内网/保留地址 {v4}"));
+                return Err(pick_owned(
+                    format!("禁止访问内网/保留地址 {v4}"),
+                    format!("Blocked internal/reserved address {v4}"),
+                ));
             }
         }
         Some(url::Host::Ipv6(v6)) => {
             if is_blocked_ipv6(v6) {
-                return Err(format!("禁止访问内网/保留地址 {v6}"));
+                return Err(pick_owned(
+                    format!("禁止访问内网/保留地址 {v6}"),
+                    format!("Blocked internal/reserved address {v6}"),
+                ));
             }
         }
         Some(url::Host::Domain(domain)) => {
             if is_blocked_hostname(domain) {
-                return Err(format!("禁止访问保留域名后缀 {domain}"));
+                return Err(pick_owned(
+                    format!("禁止访问保留域名后缀 {domain}"),
+                    format!("Blocked reserved domain suffix {domain}"),
+                ));
             }
         }
-        None => return Err("URL 缺少主机名".to_string()),
+        None => {
+            return Err(pick_owned(
+                "URL 缺少主机名".to_string(),
+                "URL is missing a host".to_string(),
+            ));
+        }
     }
 
     Ok(parsed)
@@ -207,29 +227,41 @@ pub fn is_never_gateway_ip(ip: IpAddr) -> bool {
 /// 域名形态的主机要到 [`guard_gateway_url`] 里解析后才能判，所以调用方必须用
 /// `guard_gateway_url`（它会先跑本函数再跑 DNS 层）。
 pub fn validate_gateway_url_static(url_str: &str) -> Result<url::Url, String> {
-    let parsed = url::Url::parse(url_str).map_err(|e| format!("URL 格式非法：{e}"))?;
+    let parsed = url::Url::parse(url_str)
+        .map_err(|e| pick_owned(format!("URL 格式非法：{e}"), format!("Malformed URL: {e}")))?;
     if !ALLOWED_SCHEMES.contains(&parsed.scheme()) {
-        return Err(format!(
-            "网关地址仅允许 http/https 协议，收到 {}",
-            parsed.scheme()
+        return Err(pick_owned(
+            format!("网关地址仅允许 http/https 协议，收到 {}", parsed.scheme()),
+            format!(
+                "Gateway URL only allows http/https, got {}",
+                parsed.scheme()
+            ),
         ));
     }
     match parsed.host() {
-        Some(url::Host::Ipv4(v4)) if is_never_gateway_ip(IpAddr::V4(v4)) => {
-            Err(format!("网关地址不得指向链路本地/元数据段 {v4}"))
-        }
-        Some(url::Host::Ipv6(v6)) if is_never_gateway_ip(IpAddr::V6(v6)) => {
-            Err(format!("网关地址不得指向链路本地/未指定段 {v6}"))
-        }
+        Some(url::Host::Ipv4(v4)) if is_never_gateway_ip(IpAddr::V4(v4)) => Err(pick_owned(
+            format!("网关地址不得指向链路本地/元数据段 {v4}"),
+            format!("Gateway URL must not target link-local/metadata address {v4}"),
+        )),
+        Some(url::Host::Ipv6(v6)) if is_never_gateway_ip(IpAddr::V6(v6)) => Err(pick_owned(
+            format!("网关地址不得指向链路本地/未指定段 {v6}"),
+            format!("Gateway URL must not target link-local/unspecified address {v6}"),
+        )),
         Some(url::Host::Domain(domain)) => {
             if is_blocked_hostname(domain) {
-                return Err(format!("禁止访问保留域名后缀 {domain}"));
+                return Err(pick_owned(
+                    format!("禁止访问保留域名后缀 {domain}"),
+                    format!("Blocked reserved domain suffix {domain}"),
+                ));
             }
             Ok(parsed)
         }
         // IP 字面量且不属"永不可用"段 ⇒ 放行（内网网关是本项目的合法部署形态）
         Some(_) => Ok(parsed),
-        None => Err("网关地址缺少主机名".to_string()),
+        None => Err(pick_owned(
+            "网关地址缺少主机名".to_string(),
+            "Gateway URL is missing a host".to_string(),
+        )),
     }
 }
 
@@ -249,7 +281,10 @@ pub fn first_never_gateway_ip(addrs: impl IntoIterator<Item = IpAddr>) -> Option
 pub async fn guard_gateway_url(url_str: &str) -> Result<(), String> {
     let parsed = validate_gateway_url_static(url_str)?;
     let Some(host) = parsed.host_str() else {
-        return Err("网关地址缺少主机名".to_string());
+        return Err(pick_owned(
+            "网关地址缺少主机名".to_string(),
+            "Gateway URL is missing a host".to_string(),
+        ));
     };
     // IP 字面量已在静态层判完，无需解析
     if host.parse::<IpAddr>().is_ok() {
@@ -258,16 +293,25 @@ pub async fn guard_gateway_url(url_str: &str) -> Result<(), String> {
     let port = parsed.port_or_known_default().unwrap_or(443);
     let addrs: Vec<IpAddr> = tokio::net::lookup_host((host, port))
         .await
-        .map_err(|e| format!("网关主机 DNS 解析失败：{host}（{e}）"))?
+        .map_err(|e| {
+            pick_owned(
+                format!("网关主机 DNS 解析失败：{host}（{e}）"),
+                format!("Gateway host DNS resolution failed: {host} ({e})"),
+            )
+        })?
         .map(|sa| sa.ip())
         .collect();
     if addrs.is_empty() {
         // 解析"成功"但一条地址都没有：连不上是既定事实，早报比让 HTTP 层挂到超时好
-        return Err(format!("网关主机未解析到任何地址：{host}"));
+        return Err(pick_owned(
+            format!("网关主机未解析到任何地址：{host}"),
+            format!("Gateway host resolved to no address: {host}"),
+        ));
     }
     match first_never_gateway_ip(addrs) {
-        Some(ip) => Err(format!(
-            "网关 {host} 解析到链路本地/元数据地址 {ip}，已拦截"
+        Some(ip) => Err(pick_owned(
+            format!("网关 {host} 解析到链路本地/元数据地址 {ip}，已拦截"),
+            format!("Gateway {host} resolved to link-local/metadata address {ip}; blocked"),
         )),
         None => Ok(()),
     }
@@ -314,15 +358,21 @@ pub fn may_follow_redirect(base: &url::Url, target: &url::Url) -> bool {
 ///
 /// 解析失败同样视为不通过（返回 Err），避免「解析失败却继续直连」绕过。
 pub async fn validate_host_resolution(host: &str, port: u16) -> Result<(), String> {
-    let addrs = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| format!("DNS 解析失败：{host}（{e}）"))?;
+    let addrs = tokio::net::lookup_host((host, port)).await.map_err(|e| {
+        pick_owned(
+            format!("DNS 解析失败：{host}（{e}）"),
+            format!("DNS resolution failed: {host} ({e})"),
+        )
+    })?;
 
     for sa in addrs {
         if is_blocked_ip(sa.ip()) {
-            return Err(format!(
-                "目标 {host} 解析到内网/保留地址 {}，已拦截",
-                sa.ip()
+            return Err(pick_owned(
+                format!("目标 {host} 解析到内网/保留地址 {}，已拦截", sa.ip()),
+                format!(
+                    "Target {host} resolved to internal/reserved address {}; blocked",
+                    sa.ip()
+                ),
             ));
         }
     }

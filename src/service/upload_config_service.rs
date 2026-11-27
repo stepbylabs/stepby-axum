@@ -26,6 +26,7 @@ use ts_rs::TS;
 use utoipa::ToSchema;
 
 use crate::common::ServiceError;
+use crate::common::i18n::pick_owned;
 use crate::config::settings::S3StorageConfig;
 use crate::service::sys_config_service::SysConfigService;
 use crate::storage::{S3Backend, StorageBackend};
@@ -262,12 +263,21 @@ impl UploadConfigService {
         if let Some(ep) = dto.endpoint.as_deref()
             && !ep.trim().is_empty()
         {
-            let url = crate::common::ssrf::validate_url(ep.trim())
-                .map_err(|e| ServiceError::bad_request(&format!("endpoint 不被允许: {e}")))?;
+            let url = crate::common::ssrf::validate_url(ep.trim()).map_err(|e| {
+                ServiceError::bad_request(&pick_owned(
+                    format!("endpoint 不被允许: {e}"),
+                    format!("endpoint is not allowed: {e}"),
+                ))
+            })?;
             let port = url.port_or_known_default().unwrap_or(443);
             crate::common::ssrf::validate_host_resolution(url.host_str().unwrap_or_default(), port)
                 .await
-                .map_err(|e| ServiceError::bad_request(&format!("endpoint 主机不可用: {e}")))?;
+                .map_err(|e| {
+                    ServiceError::bad_request(&pick_owned(
+                        format!("endpoint 主机不可用: {e}"),
+                        format!("endpoint host is unreachable: {e}"),
+                    ))
+                })?;
         }
         // b336：七键收进**一个事务**（原为逐条 UPDATE）：中途失败不再留下半应用配置，
         // 缺行也不再"影响 0 行仍报成功"（批量入口按 `(tenant_id, config_key)` upsert）。
@@ -346,12 +356,21 @@ impl UploadConfigService {
 
     /// endpoint 的 SSRF 校验（`update` 与草稿测试共用同一把尺，禁止两处各写一遍）
     async fn guard_endpoint(ep: &str) -> Result<(), ServiceError> {
-        let url = crate::common::ssrf::validate_url(ep.trim())
-            .map_err(|e| ServiceError::bad_request(&format!("endpoint 不被允许: {e}")))?;
+        let url = crate::common::ssrf::validate_url(ep.trim()).map_err(|e| {
+            ServiceError::bad_request(&pick_owned(
+                format!("endpoint 不被允许: {e}"),
+                format!("endpoint is not allowed: {e}"),
+            ))
+        })?;
         let port = url.port_or_known_default().unwrap_or(443);
         crate::common::ssrf::validate_host_resolution(url.host_str().unwrap_or_default(), port)
             .await
-            .map_err(|e| ServiceError::bad_request(&format!("endpoint 主机不可用: {e}")))?;
+            .map_err(|e| {
+                ServiceError::bad_request(&pick_owned(
+                    format!("endpoint 主机不可用: {e}"),
+                    format!("endpoint host is unreachable: {e}"),
+                ))
+            })?;
         Ok(())
     }
 
@@ -363,7 +382,12 @@ impl UploadConfigService {
         let _ = backend
             .list("", 0, &cfg.public_endpoint)
             .await
-            .map_err(|e| ServiceError::bad_request(&format!("连通失败: {}", e.message)))?;
+            .map_err(|e| {
+                ServiceError::bad_request(&pick_owned(
+                    format!("连通失败: {}", e.message),
+                    format!("Connectivity check failed: {}", e.message),
+                ))
+            })?;
         Ok(format!(
             "连通正常（bucket {}，{}ms）",
             cfg.bucket,
@@ -399,12 +423,16 @@ impl UploadConfigService {
             "s3" => {
                 let cfg = self.get_effective().await?;
                 let backend = crate::storage::S3Backend::try_new(&cfg).map_err(|e| {
-                    ServiceError::bad_request(&format!("s3 档配置不可用: {}", e.message))
+                    ServiceError::bad_request(&pick_owned(
+                        format!("s3 档配置不可用: {}", e.message),
+                        format!("s3 mode configuration is unavailable: {}", e.message),
+                    ))
                 })?;
                 Ok(Arc::new(backend) as Arc<dyn crate::storage::StorageBackend>)
             }
-            other => Err(ServiceError::bad_request(&format!(
-                "不支持的存储档位: {other}（可选 local / s3）"
+            other => Err(ServiceError::bad_request(&pick_owned(
+                format!("不支持的存储档位: {other}（可选 local / s3）"),
+                format!("Unsupported storage mode: {other} (expected local / s3)"),
             ))),
         }
     }
@@ -503,10 +531,12 @@ impl UploadConfigService {
         {
             return Ok(startup_storage.clone());
         }
-        let backend =
-            Arc::new(S3Backend::try_new(&effective).map_err(|e| {
-                ServiceError::bad_request(&format!("OSS 配置不可用: {}", e.message))
-            })?);
+        let backend = Arc::new(S3Backend::try_new(&effective).map_err(|e| {
+            ServiceError::bad_request(&pick_owned(
+                format!("OSS 配置不可用: {}", e.message),
+                format!("OSS configuration is unavailable: {}", e.message),
+            ))
+        })?);
         *self.cached_backend.write().await = Some((fingerprint, backend.clone()));
         Ok(backend as Arc<dyn StorageBackend>)
     }

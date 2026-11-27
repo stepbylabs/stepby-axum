@@ -32,6 +32,7 @@
 //! 请求（SSRF 面 + 骚扰接收端），而投递健康已由 `web_hook_log` 留痕完整覆盖。
 
 use crate::common::error::ServiceError;
+use crate::common::i18n::{pick, pick_owned};
 use crate::config::settings::ExternalProbeMode;
 use crate::state::AppState;
 use serde::Serialize;
@@ -413,7 +414,7 @@ fn writable_probe(base: &Path) -> Result<String, ServiceError> {
     let hint = base
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "<配置目录>".to_string());
+        .unwrap_or_else(|| pick("<配置目录>", "<configured dir>").to_string());
     std::fs::write(&path, b"probe")
         .map_err(|e| ServiceError::internal(&format!("上传目录不可写（{hint}）")).with_source(e))?;
     if let Err(e) = std::fs::remove_file(&path) {
@@ -425,7 +426,15 @@ fn writable_probe(base: &Path) -> Result<String, ServiceError> {
     } else {
         "，目录将在首次上传时创建"
     };
-    Ok(format!("本地上传目录可写（{hint}）{note}"))
+    let note_en = if exists {
+        ""
+    } else {
+        "; the directory will be created on the first upload"
+    };
+    Ok(pick_owned(
+        format!("本地上传目录可写（{hint}）{note}"),
+        format!("Local upload directory is writable ({hint}){note_en}"),
+    ))
 }
 
 /// WebHook：**被动**探活。绝不用公开端点驱动"对使用者回调地址发起 POST"的出站请求
