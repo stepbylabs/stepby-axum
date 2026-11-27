@@ -267,11 +267,15 @@ pub async fn write_upload_file(
         crate::common::atomic_write::write_atomic(&file_path_clone, &bytes_vec)
     })
     .await
-    .map_err(|_| {
+    // b353：io 根因（磁盘满/权限/路径过长）此前整族丢弃——通用文案进响应、
+    // 根因经 with_source 进 tracing（AppError::with_source，R8-CONC-016 既有机制）
+    .map_err(|e| {
         crate::common::error::AppError::internal(&crate::tr!("error.upload.write_task_failed"))
+            .with_source(e)
     })?
-    .map_err(|_| {
+    .map_err(|e| {
         crate::common::error::AppError::internal(&crate::tr!("error.upload.write_failed"))
+            .with_source(e)
     })?;
     Ok(size)
 }
@@ -341,11 +345,14 @@ pub async fn delete_upload_file(
         Ok(())
     })
     .await
-    .map_err(|_| {
+    // b353：io 根因进 tracing（与 write 同口径）
+    .map_err(|e| {
         crate::common::error::AppError::internal(&crate::tr!("error.upload.delete_task_failed"))
+            .with_source(e)
     })?
-    .map_err(|_| {
+    .map_err(|e| {
         crate::common::error::AppError::internal(&crate::tr!("error.upload.delete_failed"))
+            .with_source(e)
     })?;
     Ok(())
 }
@@ -432,7 +439,9 @@ pub async fn read_field_limited(
     while let Some(chunk) = field
         .chunk()
         .await
-        .map_err(|e| AppError::bad_request(&crate::tr!("error.file.read_failed", e = e)))?
+        // b353：multipart 解析器错误原文此前直进响应体（b351 bad_request 形态漏网的最后
+        // 一处 io 家族）——通用文案进响应、根因进 tracing（与 storage/local 同口径）。
+        .map_err(|e| AppError::bad_request(&crate::tr!("error.file.read_failed")).with_source(e))?
     {
         let chunk_len = chunk.len() as u64;
         if chunk_len > remaining {

@@ -462,9 +462,28 @@ pub struct SysReportService {
     tz: chrono_tz::Tz,
 }
 
-/// b232：单条订阅推送闸的租约时长（秒）。覆盖"读 sub → 快照 → 邮件/站内信投递 → 写
-/// last_run_time"整窗；投递随收件人数线性增长，取 120s  Enough 容纳大订阅，崩溃由 TTL 止损。
+/// b232：单条订阅推送闸的**兜底**租约时长（秒）。覆盖"读 sub → 快照 → 邮件/站内信投递 →
+/// 写 last_run_time"整窗；崩溃由 TTL 止损。
+/// b353：投递随收件人数线性增长而固定 120s 不够——receive_email 上限 2000 字符
+/// 可装 ~134 个地址，串行逐封最坏 134×[`MAIL_SEND_TIMEOUT`]（10s）= 1340s > 120s：
+/// 第二实例在投递中段抢到闸 ⇒ 同一轮订阅重复推送（外部副作用不可撤回）。
+/// 实际租约按收件人数量级放大的[`report_sub_push_ttl`]，120s 保留作下限兜底。
 const REPORT_SUB_PUSH_LOCK_TTL_SECS: u64 = 120;
+
+/// b353：按订阅收件人数量级定租约——邮件按单封最坏 [`MAIL_SEND_TIMEOUT`] ×2 估算，
+/// 站内信（统一投递内核，本地写库为主）按每封 1s ×2 估算，另加 30s 快照/IO 余量；
+/// 3600s 封顶防"巨型订阅把崩溃恢复窗口拖到天级"。串行投递正常完成即释放，租约
+/// 只在实例崩溃时生效，放大的窗口只是延后止损、不改变互斥语义。
+fn report_sub_push_ttl(sub: &SysReportSubModel) -> u64 {
+    let emails = split_emails(&sub.receive_email).len() as u64;
+    let users = sub
+        .receive_user_ids
+        .as_deref()
+        .map(|s| s.split(',').filter(|v| !v.trim().is_empty()).count() as u64)
+        .unwrap_or(0);
+    let est = emails * crate::common::constants::MAIL_SEND_TIMEOUT.as_secs() * 2 + users * 2 + 30;
+    est.clamp(REPORT_SUB_PUSH_LOCK_TTL_SECS, 3600)
+}
 
 impl SysReportService {
     pub fn new(
@@ -1196,7 +1215,7 @@ impl SysReportService {
         crate::common::write_guard::with_write_guard(
             &self.store,
             &key,
-            REPORT_SUB_PUSH_LOCK_TTL_SECS,
+            report_sub_push_ttl(sub),
             || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
             self.run_subscription_locked(sub),
         )
@@ -1417,6 +1436,62 @@ mod tests {
         assert!(validate_report_type("custom").is_ok());
         assert!(validate_report_type("foo").is_err());
         assert!(validate_report_type("").is_err());
+    }
+
+    fn sample_sub(
+        receive_email: Option<&str>,
+        receive_user_ids: Option<&str>,
+    ) -> SysReportSubModel {
+        SysReportSubModel {
+            tenant_id: 0,
+            sub_id: 1,
+            report_id: 1,
+            sub_name: "订阅".to_string(),
+            cron: "0 0 9 * * *".to_string(),
+            push_email: "1".to_string(),
+            receive_email: receive_email.map(str::to_string),
+            push_sys_msg: "1".to_string(),
+            receive_user_ids: receive_user_ids.map(str::to_string),
+            status: "0".to_string(),
+            last_run_time: None,
+            remark: None,
+            create_by: None,
+            create_time: None,
+            update_by: None,
+            update_time: None,
+            del_flag: "0".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_report_sub_push_ttl_scales_with_recipients() {
+        // b353 变异判据：小订阅 ≥ 120s 兜底；大订阅（~134 封邮件最坏 134×10s）
+        // 租约必须放大到能覆盖整窗——固定 120s 会在投递中段被第二实例抢闸重复推送。
+        let small = sample_sub(Some("a@x.com"), Some("1"));
+        assert!(report_sub_push_ttl(&small) >= REPORT_SUB_PUSH_LOCK_TTL_SECS);
+
+        let big: String = (0..134)
+            .map(|i| format!("u{i}@mail.com"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let big_sub = sample_sub(Some(&big), None);
+        let ttl = report_sub_push_ttl(&big_sub);
+        assert!(
+            ttl > REPORT_SUB_PUSH_LOCK_TTL_SECS,
+            "大订阅租约必须随收件人数放大（got {ttl}）"
+        );
+        // 每封最坏 10s×2 + 30 余量：134 封 ⇒ ≥ 134*20 = 2680
+        assert!(
+            ttl >= 134 * 20,
+            "134 封邮件租约不得低于估算下限（got {ttl}）"
+        );
+        // 封顶 3600s：崩溃恢复窗口不得被巨型订阅拖到天级
+        let huge_emails: String = vec!["a@x.com"; 500].join(",");
+        let huge = sample_sub(Some(&huge_emails), Some("1,2,3"));
+        assert_eq!(report_sub_push_ttl(&huge), 3600);
+        // 空收件人 = 一次已完成推送，回落 120s 兜底
+        let empty = sample_sub(None, None);
+        assert_eq!(report_sub_push_ttl(&empty), REPORT_SUB_PUSH_LOCK_TTL_SECS);
     }
 
     #[test]

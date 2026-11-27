@@ -68,8 +68,11 @@ impl StorageBackend for LocalBackend {
             crate::common::atomic_write::write_atomic(&abs_path, &bytes_vec)
         })
         .await
-        .map_err(|_| AppError::internal(&crate::tr!("error.upload.write_task_failed")))?
-        .map_err(|_| AppError::internal(&crate::tr!("error.upload.write_failed")))?;
+        // b353：io 根因（磁盘满/权限/路径过长）经 with_source 进 tracing（b352 同口径）
+        .map_err(|e| {
+            AppError::internal(&crate::tr!("error.upload.write_task_failed")).with_source(e)
+        })?
+        .map_err(|e| AppError::internal(&crate::tr!("error.upload.write_failed")).with_source(e))?;
 
         // URL 与落盘路径同为租户维度：`{url_prefix}/{tid}/{key}`
         let prefix = crate::storage::tenant_scoped_path(url_prefix, tenant_id);
@@ -95,8 +98,12 @@ impl StorageBackend for LocalBackend {
             std::fs::read(&path).map(Some)
         })
         .await
-        .map_err(|_| AppError::internal(&crate::tr!("error.upload.file_read_task_failed")))?
-        .map_err(|_| AppError::internal(&crate::tr!("error.upload.file_read_failed")))
+        .map_err(|e| {
+            AppError::internal(&crate::tr!("error.upload.file_read_task_failed")).with_source(e)
+        })?
+        .map_err(|e| {
+            AppError::internal(&crate::tr!("error.upload.file_read_failed")).with_source(e)
+        })
     }
 
     async fn delete(&self, dir: &str, tenant_id: i64, key: &str) -> Result<(), AppError> {
@@ -161,8 +168,10 @@ impl StorageBackend for LocalBackend {
             },
         )
         .await
-        .map_err(|_| AppError::internal(&crate::tr!("error.file.list_task_failed")))?
-        .map_err(|_| AppError::internal(&crate::tr!("error.file.list_failed")))?;
+        .map_err(|e| {
+            AppError::internal(&crate::tr!("error.file.list_task_failed")).with_source(e)
+        })?
+        .map_err(|e| AppError::internal(&crate::tr!("error.file.list_failed")).with_source(e))?;
 
         let prefix = crate::storage::tenant_scoped_path(url_prefix, tenant_id);
         let prefix = prefix.trim_end_matches('/');

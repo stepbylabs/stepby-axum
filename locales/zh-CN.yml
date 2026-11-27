@@ -220,7 +220,7 @@ error:
     list_failed: 读取目录失败
     list_task_failed: 读取目录任务失败
     multipart_parse_failed: "解析 multipart 失败: %{e}"
-    read_failed: "读取文件内容失败: %{e}"
+    read_failed: 读取文件内容失败
     too_large: "文件大小不能超过 %{max}MB"
     unknown_ext: 无法识别文件扩展名
     unsupported_type: "不支持的文件类型: %{ext}"

@@ -220,7 +220,7 @@ error:
     list_failed: Failed to read directory
     list_task_failed: Read directory task failed
     multipart_parse_failed: "Failed to parse multipart: %{e}"
-    read_failed: "Failed to read file content: %{e}"
+    read_failed: Failed to read file content
     too_large: "File size cannot exceed %{max}MB"
     unknown_ext: Cannot recognize file extension
     unsupported_type: "Unsupported file type: %{ext}"

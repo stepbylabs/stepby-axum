@@ -149,10 +149,14 @@ pub async fn list_users(
         return resp;
     }
     let base = base_url_of(&headers);
+    // b353：startIndex 钳到 [`MAX_PAGE_NUM`]（b323 深翻页保护同判据——1-based 入参
+    // 经 `(start-1)*count` 折 OFFSET，u64 原样透传让恶意 IdP 可触发十亿行扫描；
+    // SCIM 客户端正常翻页远达不到 1000 页）。
     let start_index = q
         .get("startIndex")
         .and_then(|v| v.parse().ok())
-        .unwrap_or(1);
+        .unwrap_or(1)
+        .min(crate::common::page::MAX_PAGE_NUM);
     let count = q.get("count").and_then(|v| v.parse().ok()).unwrap_or(100);
     let filter = q.get("filter").map(String::as_str);
     match state
@@ -371,10 +375,12 @@ pub async fn list_groups(
         return resp;
     }
     let base = base_url_of(&headers);
+    // b353：startIndex 钳到 [`MAX_PAGE_NUM`]（与 Users 列表同判据，b323 深翻页保护）。
     let start_index = q
         .get("startIndex")
         .and_then(|v| v.parse().ok())
-        .unwrap_or(1);
+        .unwrap_or(1)
+        .min(crate::common::page::MAX_PAGE_NUM);
     let count = q.get("count").and_then(|v| v.parse().ok()).unwrap_or(100);
     let filter = q.get("filter").map(String::as_str);
     match state
