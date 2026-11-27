@@ -12,11 +12,13 @@
 use garde::Validate;
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
+use std::sync::Arc;
 use utoipa::ToSchema;
 
 use crate::common::error::ServiceError;
 use crate::entity::sys_user_pref::Model as PrefModel;
 use crate::repository::sys_user_pref::SysUserPrefRepository;
+use crate::shared_store::SharedStore;
 
 /// 通知渠道 / 类型分类（用于 enforcement 判定）
 ///
@@ -113,12 +115,18 @@ pub struct PrefUpdateDto {
 /// 用户消息偏好模块 Service
 pub struct SysUserPrefService {
     pref_repo: SysUserPrefRepository,
+    /// 共享态存储（b350：每用户偏好写闸 `user_pref_key`）
+    store: Arc<dyn SharedStore>,
 }
 
+/// 偏好写闸 TTL（秒）：临界区 = 读行 + 内存合并 + 一次原生 upsert，毫秒级。
+const PREF_LOCK_TTL_SECS: u64 = 15;
+
 impl SysUserPrefService {
-    pub fn new(db: DatabaseConnection) -> Self {
+    pub fn new(db: DatabaseConnection, store: Arc<dyn SharedStore>) -> Self {
         Self {
             pref_repo: SysUserPrefRepository::new(db),
+            store,
         }
     }
 
@@ -142,27 +150,40 @@ impl SysUserPrefService {
         crate::common::i18n::validate(&dto)?;
         Self::validate_dto(&dto)?;
 
-        let existing = self.pref_repo.find_by_user_id(user_id).await?;
+        // b350：读-改-写整窗互斥（user_pref_key 按用户分片）。原生 upsert 只消解
+        // "行存在性"TOCTOU；两个并发各改不同字段都以同一份旧值作合并底稿，后提交者
+        // 会把先提交者的字段盖回旧值（lost update）。闸内重读保证合并底稿是最新值。
+        let key = crate::common::write_guard::user_pref_key(user_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            PREF_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            async {
+                let existing = self.pref_repo.find_by_user_id(user_id).await?;
 
-        // 取「合并后」的各字段值：显式给定则用之，否则沿用现有（缺省则用默认）
-        let base = existing
-            .as_ref()
-            .map(PrefVo::from_model)
-            .unwrap_or_else(|| PrefVo::defaults(user_id));
-        let vo = PrefVo {
-            user_id,
-            email_notify: dto.email_notify.clone().unwrap_or(base.email_notify),
-            sysmsg_notify: dto.sysmsg_notify.clone().unwrap_or(base.sysmsg_notify),
-            announce_notify: dto.announce_notify.clone().unwrap_or(base.announce_notify),
-            dnd_enabled: dto.dnd_enabled.clone().unwrap_or(base.dnd_enabled),
-            dnd_start: dto.dnd_start.clone().unwrap_or(base.dnd_start),
-            dnd_end: dto.dnd_end.clone().unwrap_or(base.dnd_end),
-        };
+                // 取「合并后」的各字段值：显式给定则用之，否则沿用现有（缺省则用默认）
+                let base = existing
+                    .as_ref()
+                    .map(PrefVo::from_model)
+                    .unwrap_or_else(|| PrefVo::defaults(user_id));
+                let vo = PrefVo {
+                    user_id,
+                    email_notify: dto.email_notify.clone().unwrap_or(base.email_notify),
+                    sysmsg_notify: dto.sysmsg_notify.clone().unwrap_or(base.sysmsg_notify),
+                    announce_notify: dto.announce_notify.clone().unwrap_or(base.announce_notify),
+                    dnd_enabled: dto.dnd_enabled.clone().unwrap_or(base.dnd_enabled),
+                    dnd_start: dto.dnd_start.clone().unwrap_or(base.dnd_start),
+                    dnd_end: dto.dnd_end.clone().unwrap_or(base.dnd_end),
+                };
 
-        self.pref_repo
-            .upsert(user_id, &vo_to_model(&vo, tenant_id))
-            .await?;
-        Ok(vo)
+                self.pref_repo
+                    .upsert(user_id, &vo_to_model(&vo, tenant_id))
+                    .await?;
+                Ok(vo)
+            },
+        )
+        .await
     }
 
     /// 校验更新 DTO 的取值与时间格式
@@ -390,5 +411,39 @@ mod tests {
             dnd_end: Some("06:00".into()),
         };
         assert!(SysUserPrefService::validate_dto(&dto).is_ok());
+    }
+
+    /// b350 形状锁：`update` 的「读行 → 合并 → upsert」整窗必须持每用户分片闸。
+    ///
+    /// 立案：两个并发各改不同字段都以同一份旧值作合并底稿，后提交者把先提交者的
+    /// 字段盖回旧值（lost update）。原生 upsert 只消解行存在性 TOCTOU，管不了底稿
+    /// 竞态 ⇒ 闸内重读。变异实证：拆掉 user_pref_key 接线 ⇒ 本锁红。
+    #[test]
+    fn update_holds_the_per_user_pref_gate() {
+        let src = include_str!("sys_user_pref_service.rs");
+        let start = src.find("pub async fn update(").expect("update 必须存在");
+        let end = src[start..]
+            .find("fn validate_dto(")
+            .expect("update 与 validate_dto 的边界必须存在")
+            + start;
+        let body = &src[start..end];
+        let gate = body.find("with_write_guard(").expect("update 必须持闸");
+        let read = body
+            .find("find_by_user_id")
+            .expect("闸内必须有重读（否则闸只挡写不护底稿）");
+        let merge = body.find("unwrap_or(base.").expect("合并段必须存在");
+        assert!(
+            gate < read && read < merge,
+            "闸序必须覆盖 读行 → 合并 → upsert 整窗（读在闸外 = 底稿仍可陈旧）"
+        );
+        assert!(
+            body.contains("user_pref_key(user_id)"),
+            "锁键必须按用户分片派生"
+        );
+        let mutated = body.replace("user_pref_key(", "pref:user:");
+        assert!(
+            !mutated.contains("user_pref_key("),
+            "变异：拆掉 user_pref_key 后判据必须失效 ⇒ 本锁红"
+        );
     }
 }

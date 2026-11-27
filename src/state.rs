@@ -430,7 +430,7 @@ impl AppState {
             user_service: user_service.clone(),
             user_erasure_service,
             webauthn_service,
-            user_pref_service: SysUserPrefService::new(db.clone()),
+            user_pref_service: SysUserPrefService::new(db.clone(), store.clone()),
             pat_service: SysPatService::new(db.clone(), menu_service.clone(), store.clone()),
             role_service,
             menu_service,

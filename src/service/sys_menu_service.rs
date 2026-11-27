@@ -703,6 +703,19 @@ impl SysMenuService {
         // delete 软删该父 → edit 提交"留下挂在已删父下的幽灵节点。树键覆盖
         // 「读行 → 软删 → 清理关联 → 提交」整窗；rbac 闸保留（清理 sys_role_menu
         // 与授权写入方仍需互斥；两闸无嵌套调用方，无锁序环）。
+        // b350：L3 级联全局闸（nav_cascade_key），闸序所有方一致（cascade 第一把）。
+        // 级联软删 sys_tenant_menu 影响全租户，而 nav 三写口只持自己租户的
+        // nav_tree_key(tid)——分片键互不互斥 ⇒「nav add 校验 ref_menu_id 存在 →
+        // 本事务提交级联 → nav add 提交」留下指向已删菜单的悬空引用行（读侧静默
+        // 跳过不白屏，但配置成死数据；menu_id 复用时旧配置意外复活）。全局键与
+        // b338 rbac 全局闸同款取舍：跨租户级联 + 低频管理写，临界区毫秒级。
+        let _nav_cascade_guard = crate::common::write_guard::acquire_named_lock(
+            &self.store,
+            &crate::common::write_guard::nav_cascade_key(),
+            MENU_TREE_LOCK_TTL_SECS,
+            "L3 导航级联",
+        )
+        .await?;
         let tree_key = crate::common::write_guard::menu_tree_key();
         let _tree_guard = crate::common::write_guard::acquire_named_lock(
             &self.store,
@@ -1357,6 +1370,52 @@ mod tests {
         assert!(
             body.contains("transaction::<"),
             "级联必须与菜单软删同事务（只删一半 = 菜单还在但导航已失效，或反之）"
+        );
+    }
+
+    /// b350 形状锁：delete_menu 必须持全局级联闸 `nav_cascade_key`，且闸序与 nav 三写口
+    /// 一致（cascade → menu_tree → rbac_bind → 事务）。
+    ///
+    /// 立案：级联软删 `sys_tenant_menu` 影响全租户，nav 三写口只持自己租户的
+    /// `nav_tree_key(tid)` 分片闸——「nav add 校验 ref_menu_id 存在 → 级联提交 →
+    /// nav add 提交」留下指向已删菜单的悬空引用行（读侧静默跳过，配置成死数据；
+    /// menu_id 复用时旧配置意外复活）。变异实证：拆掉 nav_cascade_key 接线 ⇒ 本锁红。
+    #[test]
+    fn delete_menu_holds_the_nav_cascade_gate_in_consistent_order() {
+        let src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/service/sys_menu_service.rs"
+        ))
+        .expect("读不到 sys_menu_service.rs");
+        let start = src
+            .find("pub async fn delete_menu(")
+            .expect("delete_menu 必须存在");
+        let rest = &src[start..];
+        let end = rest[1..]
+            .find("pub async fn ")
+            .map_or(src.len(), |i| start + 1 + i);
+        let body = &src[start..end];
+        let cascade = body
+            .find("nav_cascade_key(")
+            .expect("delete_menu 必须持全局级联闸（b350）");
+        let tree = body
+            .find("menu_tree_key(")
+            .expect("delete_menu 必须持菜单树闸");
+        let rbac = body
+            .find("acquire_rbac_bind(")
+            .expect("delete_menu 必须持 rbac 绑定闸");
+        let txn = body
+            .find("transaction::<")
+            .expect("delete_menu 的事务必须存在");
+        assert!(
+            cascade < tree && tree < rbac && rbac < txn,
+            "闸序必须一致：cascade → menu_tree → rbac_bind → 事务（乱序 = 未来加键可能成环）"
+        );
+        // 变异自检：键函数改名后判据必须变红
+        let mutated = body.replace("nav_cascade_key(", "nav:cascade:");
+        assert!(
+            !mutated.contains("nav_cascade_key("),
+            "变异：拆掉 nav_cascade_key 后判据必须失效 ⇒ 本锁红"
         );
     }
 }

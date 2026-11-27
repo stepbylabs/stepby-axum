@@ -11,7 +11,6 @@
 //!
 //! 依赖：reqwest（HTTP 下载）、flate2 + tar（解压）、sha2（校验）、aes-gcm（License Key 加解密）
 
-use std::path::Path;
 use std::sync::Arc;
 
 use sea_orm::{DatabaseConnection, TransactionTrait};
@@ -514,9 +513,9 @@ impl IpLocationService {
             anyhow::bail!("downloaded mmdb file is invalid (cannot open): {}", e);
         }
 
-        // 备份旧文件（如果存在）
+        // 备份旧文件（如果存在）（b350：异步 try_exists——async fn 内不做同步 stat）
         let backup_path = format!("{}.bak", mmdb_path);
-        if Path::new(&mmdb_path).exists() {
+        if tokio::fs::try_exists(&mmdb_path).await.unwrap_or(false) {
             tokio::fs::rename(&mmdb_path, &backup_path)
                 .await
                 .map_err(|e| anyhow::anyhow!("failed to backup old mmdb file: {}", e))?;
@@ -525,7 +524,7 @@ impl IpLocationService {
         // 原子替换：rename 临时文件 → 正式文件
         if let Err(e) = tokio::fs::rename(&temp_path, &mmdb_path).await {
             // 替换失败，尝试恢复备份
-            if Path::new(&backup_path).exists()
+            if tokio::fs::try_exists(&backup_path).await.unwrap_or(false)
                 && let Err(restore_err) = tokio::fs::rename(&backup_path, &mmdb_path).await
             {
                 tracing::error!(backup = %backup_path, target = %mmdb_path, error = %restore_err, "恢复 mmdb 备份失败（原文件可能已丢失）");
@@ -534,7 +533,8 @@ impl IpLocationService {
         }
 
         // 删除备份（更新成功）
-        if Path::new(&backup_path).exists()
+        // 删除备份（更新成功）
+        if tokio::fs::try_exists(&backup_path).await.unwrap_or(false)
             && let Err(e) = tokio::fs::remove_file(&backup_path).await
         {
             tracing::warn!(path = %backup_path, error = %e, "清理 mmdb 备份文件失败（不影响主流程）");

@@ -13,8 +13,8 @@ use std::sync::Arc;
 use garde::Validate;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -508,6 +508,11 @@ impl ReportDatasetService {
                 ))
             })?;
         ensure_params_declared(&dto.sql_template, dto.params_schema.as_ref())?;
+        // b350：编辑口 CAS（与 save_dashboard b348 同款）。读行到落库之间没有互斥：
+        // ① 双编辑并发 = 后写胜，先写者的修改静默丢失；② 编辑置 columns_meta=None
+        // 与 preview 回写 CAS（本文件 744 行段）竞态——旧采样回写会把刚改的模板
+        // 元数据又盖回去。CAS 判据 = 快照 update_time，落空 → 409 可归因。
+        let snapshot_update_time = m.update_time;
         let mut am: ReportDatasetActiveModel = m.into();
         am.dataset_name = Set(dto.dataset_name);
         am.sql_template = Set(dto.sql_template);
@@ -518,7 +523,31 @@ impl ReportDatasetService {
         am.update_time = Set(Some(crate::common::datetime::now_naive()));
         // SQL 变更 → 列元数据失效（下次 preview 重采样）
         am.columns_meta = Set(None);
-        let updated = am.update(&self.db).await?;
+        let mut upd = ReportDatasetEntity::update_many()
+            .set(am)
+            .filter(ReportDatasetColumn::DatasetId.eq(dataset_id))
+            .filter(ReportDatasetColumn::DelFlag.eq("0"));
+        upd = match snapshot_update_time {
+            Some(t) => upd.filter(ReportDatasetColumn::UpdateTime.eq(t)),
+            // 存量行 update_time 为 NULL：`= NULL` 恒假，必须用 IS NULL 保持可比对
+            None => upd.filter(ReportDatasetColumn::UpdateTime.is_null()),
+        };
+        let res = upd.exec(&self.db).await?;
+        if res.rows_affected == 0 {
+            tracing::warn!(
+                dataset_id,
+                "数据集编辑 CAS 落空：并发更新过（后写覆盖已拦截）"
+            );
+            return Err(ServiceError::conflict(&crate::tr!(
+                "error.report.dataset_conflict"
+            )));
+        }
+        let updated = ReportDatasetEntity::find_by_id(dataset_id)
+            .one(&self.db)
+            .await?
+            .ok_or_else(|| {
+                ServiceError::not_found(&crate::tr!("error.report.dataset_not_found"))
+            })?;
         Ok(DatasetVo::from_model(&updated))
     }
 
@@ -2256,6 +2285,42 @@ mod tests {
         assert!(
             body.contains("取到 0 列") && body.contains("tracing::warn"),
             "0 列必须与合法空列分开留痕"
+        );
+    }
+
+    /// b350 形状锁：本文件全部「读-写」写口必须带 update_time 快照 CAS（或明确豁免）。
+    ///
+    /// 覆盖三个 CAS 点：`save_dashboard`（b348）、`preview` 的 columns_meta 回写
+    /// （落空只记日志不报错——试跑结果照常返回）、`edit_dataset`（b350，409）。
+    /// 变异实证：拆掉任一处的快照比对 ⇒ 计数判据红。
+    #[test]
+    fn all_read_write_sites_carry_update_time_snapshot() {
+        let src = include_str!("report_dataset_service.rs");
+        let prod = &src[..src.find("mod tests {").expect("测试模块边界必须存在")];
+        assert_eq!(
+            prod.matches("let snapshot_update_time =").count(),
+            3,
+            "快照绑定必须恰好三处（save_dashboard / preview 回写 / edit_dataset）"
+        );
+        assert_eq!(
+            prod.matches("UpdateTime.eq(t)").count(),
+            3,
+            "三处都必须有 eq(t) 分支（`= NULL` 恒假，NULL 行走 is_null 分支）"
+        );
+        assert_eq!(
+            prod.matches("UpdateTime.is_null()").count(),
+            3,
+            "三处都必须有 is_null 分支（存量行 update_time 可为 NULL）"
+        );
+        assert_eq!(
+            prod.matches("rows_affected == 0").count(),
+            3,
+            "三处都必须检查 rows_affected（落空必须可观测：409 或日志）"
+        );
+        // 禁回退：无条件单行写 = 读-写窗口内并发更新被静默覆盖
+        assert!(
+            !prod.contains(".update(&self.db)"),
+            "禁回退：本文件不得出现无条件单行写（am.update(&self.db)）"
         );
     }
 }

@@ -287,13 +287,42 @@ impl FlowDefinitionService {
                 ))
             })?;
         }
+        // b350：编辑口 CAS。编辑是「读行 → 校验 → 无条件整行覆盖」，与 publish（事务内
+        // 置旧行 is_latest='0' + update_time=now，再插新版本行）竞态时：编辑拿到的
+        // published-immutable 检查基于陈旧快照，落库会把**已下线的历史行**的图定义改掉
+        // （历史行被并发改写，回放/实例按 version 快照推进时读到的不再是发布时点的内容）。
+        // CAS 判据 = 快照 update_time：publish 置旧行时必然改写 update_time ⇒ 编辑落库
+        // 落空 → 409；纯双编辑并发同样由后写者落空拦截（与 save_dashboard b348 同款）。
+        let snapshot_update_time = m.update_time;
         let mut am: FlowDefActiveModel = m.clone().into();
         am.flow_name = Set(dto.flow_name);
         am.graph_json = Set(dto.graph_json);
         am.remark = Set(dto.remark);
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(crate::common::datetime::now_naive()));
-        let updated = am.update(&self.db).await?;
+        let mut upd = FlowDefEntity::update_many()
+            .set(am)
+            .filter(crate::entity::flow_definition::Column::FlowId.eq(flow_id))
+            .filter(crate::entity::flow_definition::Column::DelFlag.eq("0"));
+        upd = match snapshot_update_time {
+            Some(t) => upd.filter(crate::entity::flow_definition::Column::UpdateTime.eq(t)),
+            // 存量行 update_time 为 NULL：`= NULL` 恒假，必须用 IS NULL 保持可比对
+            None => upd.filter(crate::entity::flow_definition::Column::UpdateTime.is_null()),
+        };
+        let res = upd.exec(&self.db).await?;
+        if res.rows_affected == 0 {
+            tracing::warn!(
+                flow_id,
+                "流程定义编辑 CAS 落空：并发更新过（后写覆盖已拦截）"
+            );
+            return Err(ServiceError::conflict(&crate::tr!(
+                "error.flow.def_conflict"
+            )));
+        }
+        let updated = FlowDefEntity::find_by_id(flow_id)
+            .one(&self.db)
+            .await?
+            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.flow.def_not_found")))?;
         Ok(FlowDefVo::from_model(&updated))
     }
 
@@ -446,5 +475,50 @@ impl FlowDefinitionService {
             .await
             .map_err(|e| ServiceError::internal(&format!("提交事务失败: {e}")))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// b350 形状锁：`edit` 编辑口必须走 update_time CAS。
+    ///
+    /// 立案：编辑是「读行 → published-immutable 校验 → 落库」，与 `publish`（事务内置
+    /// 旧行 is_latest='0' + update_time=now 再插新版本行）竞态时，校验基于陈旧快照、
+    /// 落库会改写**已下线历史行**的图定义（实例按 version 快照推进读到的不再是发布时点
+    /// 内容）。CAS 判据 = 快照 update_time；publish 必然改写旧行 update_time ⇒ 编辑落库
+    /// 落空 → 409。变异实证：改回无条件单行写（`am.update(&self.db)`）⇒ 本锁红。
+    #[test]
+    fn edit_uses_update_time_cas_against_publish_race() {
+        let src = include_str!("flow_definition_service.rs");
+        let start = src.find("pub async fn edit(").expect("edit 必须存在");
+        let end = src[start..]
+            .find("pub async fn publish(")
+            .expect("edit 与 publish 的边界必须存在")
+            + start;
+        let body = &src[start..end];
+        assert!(
+            body.contains("let snapshot_update_time = m.update_time;"),
+            "编辑必须先留 update_time 快照（CAS 判据）"
+        );
+        assert!(
+            body.contains("FlowDefEntity::update_many()") && body.contains(".set(am)"),
+            "落库必须走 update_many + 快照比对（无条件单行写挡不住发布竞态）"
+        );
+        assert!(
+            body.contains("UpdateTime.eq(t)") && body.contains("UpdateTime.is_null()"),
+            "快照比对必须双形态：有值 eq、存量 NULL 用 IS NULL（`= NULL` 恒假）"
+        );
+        assert!(
+            body.contains("DelFlag.eq(\"0\")"),
+            "WHERE 必须带 del_flag='0'（软删后的行不可被编辑复活/改写）"
+        );
+        assert!(
+            body.contains("rows_affected == 0") && body.contains("ServiceError::conflict"),
+            "落库落空必须 409 conflict（可归因的并发冲突，不是静默成功）"
+        );
+        assert!(
+            !body.contains("am.update(&self.db)"),
+            "禁回退：无条件单行写（am.update）在发布竞态下改写历史行"
+        );
     }
 }

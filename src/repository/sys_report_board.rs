@@ -4,6 +4,7 @@
 //! v1 语义：仅本人可读写（所有查询/写入按 user_id 过滤），租户隔离由服务层在
 //! 写入时归 operator 租户、读取时按属主行收敛（属主行天然带本人租户）。
 
+use chrono::NaiveDateTime;
 use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
@@ -78,6 +79,10 @@ impl SysReportBoardRepository {
     /// 更新看板（按属主过滤，仅更新给定的列；update_time 同步刷新）
     ///
     /// 返回影响行数，0 = 看板不存在或非本人（404 语义）。
+    /// b350：带 update_time CAS 的属主更新（与 save_dashboard b348 同款）。
+    /// `snapshot_update_time` 是**读行时的 update_time 快照**：有值 → `= 快照`，
+    /// NULL → `IS NULL`（`= NULL` 恒假，必须显式分支）。0 行受影响时调用方需区分
+    /// "不存在"与"并发冲突"（服务层重读判定）。
     pub async fn update_by_id_and_user(
         &self,
         id: i64,
@@ -85,6 +90,7 @@ impl SysReportBoardRepository {
         name: Option<String>,
         config: Option<String>,
         enabled: Option<String>,
+        snapshot_update_time: Option<NaiveDateTime>,
     ) -> Result<u64, DbErr> {
         let mut upd = SysReportBoard::update_many()
             .col_expr(
@@ -93,6 +99,10 @@ impl SysReportBoardRepository {
             )
             .filter(Column::Id.eq(id))
             .filter(Column::UserId.eq(user_id));
+        upd = match snapshot_update_time {
+            Some(t) => upd.filter(Column::UpdateTime.eq(t)),
+            None => upd.filter(Column::UpdateTime.is_null()),
+        };
         if let Some(n) = name {
             upd = upd.col_expr(Column::Name, Expr::value(n));
         }

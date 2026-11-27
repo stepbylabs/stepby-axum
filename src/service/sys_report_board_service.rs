@@ -462,6 +462,8 @@ impl SysReportBoardService {
             )));
         }
 
+        // b350：update_time CAS（与 save_dashboard 同款）。读行到落库之间的并发更新
+        // （双编辑后写胜）由快照比对拦截；0 行时重读区分"不存在"与"并发冲突"。
         let rows = self
             .repo
             .update_by_id_and_user(
@@ -470,12 +472,18 @@ impl SysReportBoardService {
                 dto.name.map(|_| name.clone()),
                 config_column,
                 dto.enabled.map(|_| enabled.clone()),
+                existing.update_time,
             )
             .await?;
         if rows == 0 {
-            return Err(ServiceError::not_found(&crate::tr!(
-                "error.report_board.not_found"
-            )));
+            return match self.repo.find_by_id_and_user(id, user_id).await? {
+                Some(_) => Err(ServiceError::conflict(&crate::tr!(
+                    "error.report_board.board_conflict"
+                ))),
+                None => Err(ServiceError::not_found(&crate::tr!(
+                    "error.report_board.not_found"
+                ))),
+            };
         }
         Ok(BoardVo {
             id,

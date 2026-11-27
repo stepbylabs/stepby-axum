@@ -82,6 +82,34 @@ pub fn nav_tree_key(tenant_id: i64) -> String {
     format!("{LOCK_PREFIX}nav:tree:{tenant_id}")
 }
 
+/// L3 平台级联全局闸（b350）：与**所有租户**的 `nav_tree_key` 写口互斥的单一键。
+///
+/// 立案：`delete_menu` 的 L3 级联（b341）在事务内按 `ref_menu_id` 软删**任意租户**的
+/// `sys_tenant_menu` 行，而导航三写口只持自己租户的 `nav_tree_key(tid)`——分片键
+/// 互不互斥 ⇒「add 校验 ref_menu_id 存在 → 级联提交 → add 提交」留下指向已删菜单的
+/// 悬空引用行：读侧静默跳过不白屏，但租户的排序/分组/显隐配置成了死数据；将来
+/// menu_id 复用时旧配置意外复活（b341 注释已点名）。edit/remove 同窗（换父引用、
+/// 判无子后级联删父）。
+///
+/// 为什么**全局一把**而不是 delete_menu 枚举租户分片：级联影响面是全租户，枚举
+/// 分片要先查全租户集合再排序多锁，换来的只是低频管理写的吞吐——与 `rbac_bind_key`
+/// 同一取舍。闸序所有方一致：cascade 第一把、tree 第二把（menu_tree / nav_tree
+/// 互不嵌套反序），无锁序环。
+pub fn nav_cascade_key() -> String {
+    format!("{LOCK_PREFIX}nav:cascade")
+}
+
+/// 用户偏好读-改-写闸（b350）：按**目标用户**分片。
+///
+/// 立案：`update` 是「读现有行 → 合并显式字段 → 整行 upsert」，两并发各改不同字段
+/// （A 改 email_notify、B 改 dnd_enabled）时都以同一份读到的旧值作合并底稿——后提交者
+/// 把先提交者的字段盖回旧值（lost update），用户看到的生效偏好与两次请求的并集不符。
+/// 原生 upsert 只消解"行存在性"TOCTOU，管不了合并底稿的竞态 ⇒ 用每用户分片闸把
+/// 「读 → 合并 → 写」整窗互斥（与 `nav_tree_key` 同款分片取舍：用户级低频写）。
+pub fn user_pref_key(user_id: i64) -> String {
+    format!("{LOCK_PREFIX}pref:user:{user_id}")
+}
+
 /// RBAC 父子关联写闸（b338）：全局一把，覆盖「父资源软删 ↔ 子关联写入」三类族：
 ///
 /// - 角色 ↔ `sys_user_role` / `sys_role_menu` / `sys_role_field_perm`

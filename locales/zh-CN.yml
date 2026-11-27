@@ -164,6 +164,7 @@ error:
     def_code_duplicate: 流程编码已存在
     def_id_required: 缺少流程定义 ID
     def_published_immutable: 已发布版本不可修改图定义，请发布新版本
+    def_conflict: 流程定义已被他人更新（当前编辑基于旧版本），请刷新后重编辑
     graph_invalid: 流程图校验失败
     graph_doc_not_found: 图驱动单据不存在
     graph_not_published: 流程不存在或未发布（需已发布版本）
@@ -514,6 +515,7 @@ error:
     dashboard_code_duplicate: 大屏编码已存在
     dashboard_not_found: 大屏不存在
     dashboard_conflict: 大屏已被他人更新（当前保存基于旧版本），请刷新后重编辑
+    dataset_conflict: 数据集已被他人更新（当前编辑基于旧版本），请刷新后重编辑
     dataset_code_duplicate: 数据集编码已存在
     dataset_disabled: 数据集已停用，不可试跑
     dataset_id_required: 缺少数据集 ID
@@ -581,6 +583,7 @@ error:
   report_board:
     not_found: 看板不存在
     name_exists: 同名看板已存在
+    board_conflict: 看板已被他人更新（当前编辑基于旧版本），请刷新后重编辑
     name_invalid: 看板名称长度必须在1-64之间
     enabled_invalid: 启用状态不合法（仅允许 0/1）
     config_invalid: 看板配置不合法：%{reason}

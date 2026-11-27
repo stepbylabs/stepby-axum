@@ -463,6 +463,10 @@ impl SysAlertService {
             .await?;
 
         let existed = self.get_by_id(dto.id).await?;
+        // b350：部分列写。此前编辑面显式把评估引擎列按读行旧值回写（last_fired_at /
+        // created_at 两列都在编辑 ActiveModel 里 Set），读行与落库之间评估引擎可能刚写
+        // last_fired_at——被盖回旧值 ⇒ 静默期窗口失效，同一告警在静默期内重复投递。
+        // 这两列归评估引擎与首次创建所有，编辑面不再触碰；未 Set 列不进 UPDATE。
         let am = AlertRuleActiveModel {
             id: Set(existed.id),
             name: Set(dto.name),
@@ -473,10 +477,8 @@ impl SysAlertService {
             notify_channel_id: Set(dto.notify_channel_id),
             notify_template_id: Set(dto.notify_template_id),
             enabled: Set(Some(dto.enabled)),
-            // last_fired_at 不在编辑面（评估引擎维护）；updated_at 由 before_save 刷新
-            last_fired_at: Set(existed.last_fired_at),
-            created_at: Set(existed.created_at),
             updated_at: Set(Some(crate::common::datetime::now_naive())),
+            ..Default::default()
         };
         tracing::info!("修改告警规则 id={} operator={}", existed.id, operator);
         Ok(self.repo.update(am).await?)
@@ -1418,6 +1420,30 @@ mod tests {
                 .count(),
             2,
             "id: 兜底必须恰好挂在两处 find_by_ids 链上（少=静默丢 code，多=第二份伪 code 写入点）"
+        );
+    }
+
+    /// b350 形状锁：告警规则编辑不得回写评估引擎列（last_fired_at / created_at）。
+    ///
+    /// 立案：`last_fired_at: Set(existed.last_fired_at)` 把"读行之后"评估引擎刚写的
+    /// 时间戳盖回读行旧值 ⇒ 静默期窗口失效，同一告警在静默期内重复投递。编辑面只
+    /// Set 自己拥有的列；引擎列归评估引擎所有。
+    #[test]
+    fn edit_does_not_write_back_engine_owned_columns() {
+        let src = include_str!("sys_alert_service.rs");
+        let start = src.find("pub async fn edit(").expect("edit 必须存在");
+        let end = src[start..]
+            .find("pub async fn change_enabled(")
+            .expect("edit 与 change_enabled 的边界必须存在")
+            + start;
+        let body = &src[start..end];
+        assert!(
+            !body.contains("last_fired_at: Set("),
+            "编辑不得显式回写 last_fired_at（静默期窗口失效 → 重复投递）"
+        );
+        assert!(
+            !body.contains("created_at: Set("),
+            "编辑不得回写 created_at（首建时点归创建路径所有）"
         );
     }
 }

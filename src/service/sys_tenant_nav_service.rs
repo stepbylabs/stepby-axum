@@ -492,12 +492,23 @@ impl SysTenantNavService {
         let scope = self.resolve_write_scope(operator_tid).await?;
         let target_tid = effective_write_tenant(scope, dto.tenant_id)?;
         let key = crate::common::write_guard::nav_tree_key(target_tid);
+        // b350：外层全局级联闸（nav_cascade_key）与 delete_menu 的 L3 级联事务互斥，
+        // 内层保留按租户分片的树闸。闸序所有方一致：cascade 第一把、tree 第二把。
         crate::common::write_guard::with_write_guard(
             &self.store,
-            &key,
+            &crate::common::write_guard::nav_cascade_key(),
             NAV_TREE_LOCK_TTL_SECS,
             || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
-            self.add_locked(dto, operator, target_tid),
+            async {
+                crate::common::write_guard::with_write_guard(
+                    &self.store,
+                    &key,
+                    NAV_TREE_LOCK_TTL_SECS,
+                    || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+                    self.add_locked(dto, operator, target_tid),
+                )
+                .await
+            },
         )
         .await
     }
@@ -594,12 +605,22 @@ impl SysTenantNavService {
         // 两个并发改父各自都能上溯到根 ⇒ 提交后成环，读侧钳制会静默回退这两行的
         // L3 覆盖，写侧 `count_children` 又让它们互相挡住删除。
         let key = crate::common::write_guard::nav_tree_key(row.tenant_id);
+        // b350：外层全局级联闸与 delete_menu 的 L3 级联事务互斥（同 add 的闸序）。
         crate::common::write_guard::with_write_guard(
             &self.store,
-            &key,
+            &crate::common::write_guard::nav_cascade_key(),
             NAV_TREE_LOCK_TTL_SECS,
             || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
-            self.edit_locked(scope, dto, operator),
+            async {
+                crate::common::write_guard::with_write_guard(
+                    &self.store,
+                    &key,
+                    NAV_TREE_LOCK_TTL_SECS,
+                    || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+                    self.edit_locked(scope, dto, operator),
+                )
+                .await
+            },
         )
         .await
     }
@@ -663,12 +684,22 @@ impl SysTenantNavService {
         let row = self.load_scoped_row(scope, l3_id).await?;
         // b337：与 add/edit 同一把键——否则「判无子 → 并发挂上子 → 删父」留下不可达孤儿
         let key = crate::common::write_guard::nav_tree_key(row.tenant_id);
+        // b350：外层全局级联闸与 delete_menu 的 L3 级联事务互斥（同 add 的闸序）。
         crate::common::write_guard::with_write_guard(
             &self.store,
-            &key,
+            &crate::common::write_guard::nav_cascade_key(),
             NAV_TREE_LOCK_TTL_SECS,
             || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
-            self.remove_locked(scope, l3_id, operator),
+            async {
+                crate::common::write_guard::with_write_guard(
+                    &self.store,
+                    &key,
+                    NAV_TREE_LOCK_TTL_SECS,
+                    || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+                    self.remove_locked(scope, l3_id, operator),
+                )
+                .await
+            },
         )
         .await
     }
@@ -1013,11 +1044,14 @@ mod tests {
         );
     }
 
-    /// b337 形状锁：`add` / `edit` / `remove` 三个写入口都必须先抢 `nav_tree_key` 闸，
-    /// 再进各自的闸内实现（`*_locked`）。
+    /// b337/b350 形状锁：`add` / `edit` / `remove` 三个写入口都必须**先抢全局级联闸
+    /// `nav_cascade_key`（b350，与 delete_menu 的 L3 级联事务互斥）、再抢按租户分片的
+    /// `nav_tree_key` 树闸**，最后才进各自的闸内实现（`*_locked`）。
     ///
     /// 判"接线"而不是"调用了锁"：只包住 `edit` 是 b203 的假绿形状——`add` 与 `remove`
     /// 各自都能与删除/改父交错，留下"父已删、子还在"或"互相当子节点、谁都删不掉"。
+    /// b350 追加外层级联闸的判据：只持树闸时，「add 校验 ref_menu_id 存在 → delete_menu
+    /// 提交级联 → add 提交」留下指向已删菜单的悬空引用行。
     #[test]
     fn all_nav_writes_hold_the_tree_gate_before_touching_rows() {
         // 刀口收窄到生产码：本测试自己的源码也在 include_str! 里，全文匹配会被测试喂饱
@@ -1030,9 +1064,14 @@ mod tests {
             "锁键必须由 nav_tree_key 单点派生，且三个写入口各一次"
         );
         assert_eq!(
-            prod.matches("with_write_guard(").count(),
+            prod.matches("nav_cascade_key(").count(),
             3,
-            "add / edit / remove 各一次 with_write_guard"
+            "b350：三个写入口必须各抢一次全局级联闸（与 delete_menu L3 级联互斥）"
+        );
+        assert_eq!(
+            prod.matches("with_write_guard(").count(),
+            6,
+            "add / edit / remove 各两次 with_write_guard（外层级联闸 + 内层树闸）"
         );
 
         let body_of = |sig: &str, next: &str| -> String {
@@ -1058,14 +1097,26 @@ mod tests {
             ),
         ] {
             let body = body_of(sig, next);
-            let gate = body
+            let cascade_gate = body
                 .find("with_write_guard(")
-                .unwrap_or_else(|| panic!("{sig} 完全没持树写闸"));
+                .unwrap_or_else(|| panic!("{sig} 完全没持级联/树写闸"));
+            // 从命中点 +1 起搜：`find` 的起点包含自身，会把级联闸匹配当树闸
+            let tree_gate = body[cascade_gate + 1..]
+                .find("with_write_guard(")
+                .map(|i| i + cascade_gate + 1)
+                .unwrap_or_else(|| panic!("{sig} 缺内层树闸（只有级联闸）"));
             let call = body
                 .find(inner)
                 .unwrap_or_else(|| panic!("{sig} 未调用闸内实现 {inner}"));
-            assert!(gate < call, "{sig} 必须先抢闸再进实现（否则等于无闸）");
+            assert!(
+                cascade_gate < tree_gate && tree_gate < call,
+                "{sig} 闸序必须是 级联闸 → 树闸 → 闸内实现（否则等于无闸或锁序不一致）"
+            );
             assert!(body.contains("nav_tree_key("), "{sig} 必须按租户分片取键");
+            assert!(
+                body.contains("nav_cascade_key("),
+                "{sig} 必须持全局级联闸（b350）"
+            );
             assert!(
                 body.contains("NAV_TREE_LOCK_TTL_SECS"),
                 "{sig} 的闸必须有 TTL 租约（持锁进程崩溃后自然过期）"
@@ -1088,6 +1139,16 @@ mod tests {
             mutated.matches("nav_tree_key(").count(),
             0,
             "变异：拆掉 nav_tree_key 后计数必须归零 ⇒ 判据失效"
+        );
+        let mutated_cascade = prod.replace("nav_cascade_key(", "nav:cascade:");
+        assert_ne!(
+            mutated_cascade, prod,
+            "变异未生效：级联键函数名已变，须同步更新本锁"
+        );
+        assert_eq!(
+            mutated_cascade.matches("nav_cascade_key(").count(),
+            0,
+            "变异：拆掉 nav_cascade_key 后计数必须归零 ⇒ 判据失效"
         );
     }
 }

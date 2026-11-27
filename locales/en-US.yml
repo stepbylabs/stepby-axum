@@ -164,6 +164,7 @@ error:
     def_code_duplicate: Flow code already exists
     def_id_required: Missing flow definition ID
     def_published_immutable: Published version is immutable; publish a new version instead
+    def_conflict: Flow definition was updated by someone else (this edit is based on an older version); please refresh and re-edit
     graph_invalid: Flow graph validation failed
     graph_doc_not_found: Graph-driven document not found
     graph_not_published: Flow does not exist or is not published (published version required)
@@ -514,6 +515,7 @@ error:
     dashboard_code_duplicate: Dashboard code already exists
     dashboard_not_found: Dashboard does not exist
     dashboard_conflict: Dashboard was updated by someone else (this save is based on an older version); please refresh and re-edit
+    dataset_conflict: Dataset was updated by someone else (this edit is based on an older version); please refresh and re-edit
     dataset_code_duplicate: Dataset code already exists
     dataset_disabled: Dataset is disabled and cannot be previewed
     dataset_id_required: Missing dataset ID
@@ -581,6 +583,7 @@ error:
   report_board:
     not_found: Report board not found
     name_exists: A board with the same name already exists
+    board_conflict: Board was updated by someone else (this edit is based on an older version); please refresh and re-edit
     name_invalid: Board name must be 1-64 characters
     enabled_invalid: Enabled value invalid (only 0/1 allowed)
     config_invalid: "Invalid board config: %{reason}"

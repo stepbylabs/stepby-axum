@@ -364,7 +364,16 @@ impl WebauthnService {
         .await
         .map_err(map_passkey_error)?;
         // 证明校验通过后抢"本断言包已消费"闸：并发双成功只有首个放行。
-        self.claim_assertion_consumed(&digest).await?;
+        // b350：败者幂等完成——create_passkey 已把"同 user + 同 credential_id + 同公钥"
+        // 判为幂等成功（凭据由断言负载唯一决定），此处闸被胜者占用即胜者已完整建成，
+        // 按成功返回，避免"客户端收到报错但凭据已建成"的错位。串行重放到不了这里
+        // （lib 的 delete_state 已删会话状态，重放先撞 RegistrationSessionExpired）。
+        if self.claim_assertion_consumed(&digest).await.is_err() {
+            tracing::info!(
+                user_id = user.user_id,
+                "passkey 注册断言已被并发提交消费（幂等完成）"
+            );
+        }
         Ok(())
     }
 
@@ -480,14 +489,24 @@ impl PasskeyStore for WebauthnService {
             .map_err(db_err)?
             .ok_or_else(|| PasskeyError::DatabaseError("user not found".into()))?;
 
-        // 重复注册拒绝（凭据唯一索引为最终防线；此处先给出明确业务原因）
-        if self
+        // b350：幂等完成判据。同 user + 同 credential_id + 同公钥 = 同一次注册的并发
+        // 双提交（胜者已落库）——按成功返回，避免"客户端收到报错但凭据已建成"的
+        // 错位（lib 的 delete_state 在落库之后执行，同窗败者必然走到这里）。跨用户
+        // 或公钥不一致仍按重复注册拒绝（DUP_CREDENTIAL_MARKER）。
+        let is_idempotent_same_registration =
+            |found: &crate::entity::sys_user_credential::Model| -> bool {
+                found.user_id == uid && found.public_key == public_key
+            };
+        if let Some(found) = self
             .cred_repo
             .find_by_credential_id(cred_id)
             .await
             .map_err(db_err)?
-            .is_some()
         {
+            if is_idempotent_same_registration(&found) {
+                tracing::info!(user_id = uid, "同断言并发注册的胜者已落库（幂等完成）");
+                return Ok(());
+            }
             return Err(PasskeyError::DatabaseError(DUP_CREDENTIAL_MARKER.into()));
         }
         if self
@@ -511,7 +530,16 @@ impl PasskeyStore for WebauthnService {
             create_time: Set(Some(ms_to_naive(created_at))),
             del_flag: Set(Some("0".to_string())),
         };
-        self.cred_repo.insert(am).await.map_err(db_err)?;
+        if let Err(insert_err) = self.cred_repo.insert(am).await {
+            // find-then-insert 与唯一索引兜底之间存在毫秒级窗口：并发胜者刚插入时本方
+            // 插入撞唯一索引 ⇒ 复核后按幂等完成返回；其余错误原样传播。
+            match self.cred_repo.find_by_credential_id(cred_id).await {
+                Ok(Some(found)) if is_idempotent_same_registration(&found) => {
+                    tracing::info!(user_id = uid, "唯一索引拦截的并发同注册（幂等完成）");
+                }
+                _ => return Err(db_err(insert_err)),
+            }
+        }
         Ok(())
     }
 
@@ -837,6 +865,47 @@ mod tests {
         assert_eq!(
             map_passkey_error(PasskeyError::InternalError("x".to_string())).code,
             500
+        );
+    }
+
+    /// b350 形状锁：register_finish 的并发败者必须幂等完成，而不是"报错但凭据已建成"。
+    ///
+    /// 立案：并发同断言双注册，胜者完整落库并消费闸；败者要么撞 create_passkey 的
+    /// 重复预检/唯一索引、要么撞消费闸——两条路都必须按幂等成功返回（凭据由断言负载
+    /// 唯一决定）。变异实证：把两处幂等处理改回 `?` 直传 ⇒ 本锁红。
+    #[test]
+    fn register_finish_treats_concurrent_loser_as_idempotent_success() {
+        let src = include_str!("webauthn_service.rs");
+        let start = src
+            .find("pub async fn register_finish(")
+            .expect("register_finish 必须存在");
+        let end = src[start..]
+            .find("/// 列出本人全部凭据")
+            .expect("register_finish 的边界必须存在")
+            + start;
+        let body = &src[start..end];
+        let claim = body
+            .find("claim_assertion_consumed")
+            .expect("必须保留消费闸调用");
+        let idem = body
+            .find(".is_err()")
+            .expect("闸失败必须走幂等完成分支（不得 `?` 直传）");
+        assert!(
+            claim < idem,
+            "消费闸失败必须是幂等完成（is_err 分支），不得让败者收到报错但凭据已建成"
+        );
+        // create_passkey 的幂等判据：同 user + 同 credential_id + 同公钥
+        let cp_start = src
+            .find("async fn create_passkey(")
+            .expect("create_passkey 必须存在");
+        let cp_body = &src[cp_start..];
+        assert!(
+            cp_body.contains("is_idempotent_same_registration"),
+            "create_passkey 必须有幂等判据（同 user + 同 credential_id + 同公钥）"
+        );
+        assert!(
+            cp_body.contains("唯一索引拦截的并发同注册"),
+            "唯一索引冲突路径必须复核后幂等完成"
         );
     }
 }
