@@ -602,9 +602,24 @@ fn build_cors_layer(server_config: &ServerConfig) -> CorsLayer {
             // R5-IDEMP-33：幂等性中间件依赖的自定义请求头（CORS 预检必须放行，
             // 否则跨域写操作的 Idempotency-Key 头会被浏览器拦截）
             HeaderName::from_static("idempotency-key"),
+            // b363：前端 `request.ts` 给**每个请求**都注入 X-Request-Id（前后端日志关联），
+            // 录制采集另注入 X-Record-Into。两者都不在 CORS 安全清单里，预检不放行时
+            // 浏览器会拦下**整条请求**（跨域部署下所有 API 调用失败，同源部署无感）。
+            // `accept-language` 不用列：它属 CORS-safelisted 请求头，浏览器不需要预检许可。
+            HeaderName::from_static("x-request-id"),
+            HeaderName::from_static("x-record-into"),
         ])
         .allow_credentials(true)
         .allow_origin(AllowOrigin::list(origins))
+        // b363：浏览器只把 CORS-safelisted 响应头暴露给 JS，前端读的这四个必须显式 expose，
+        // 否则跨域部署下：导出截断提示静默消失（用户以为拿到全量）、下载文件名回退成通用名、
+        // 429 的 Retry-After 倒计时丢失、报障用的 X-Request-Id 读不到。
+        .expose_headers([
+            HeaderName::from_static("x-request-id"),
+            HeaderName::from_static("x-export-truncated"),
+            HeaderName::from_static("download-filename"),
+            HeaderName::from_static("retry-after"),
+        ])
 }
 
 #[cfg(test)]

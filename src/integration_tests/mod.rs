@@ -28,6 +28,7 @@ mod clear_fields;
 mod cluster_lock;
 mod common_handler;
 mod common_search;
+mod cors_headers;
 mod data_rule;
 mod data_scope_tenant;
 mod ddl_dialect_discipline;

@@ -1,0 +1,105 @@
+//! CORS 契约（b363）：浏览器**实际发送**与**实际读取**的自定义头必须在两份清单里。
+//!
+//! 为什么要有这条真机用例：`[server].cors_origins` 是受支持的分离部署形态，而 CORS 的
+//! `allow_headers` / `expose_headers` 与前端代码是**两份各自演进的字面量**——
+//!
+//! - 前端 `utils/request.ts` 给每个请求注入 `X-Request-Id`，录制采集再注入 `X-Record-Into`；
+//!   两者都不在 CORS-safelisted 请求头里，预检不放行时浏览器会拦下**整条请求**
+//!   （同源部署完全无感，跨域部署下所有 API 调用失败）。
+//! - 前端读取 `x-export-truncated`（导出截断提示）、`download-filename`（保存名）、
+//!   `retry-after`（429 倒计时）、`x-request-id`（报障追踪号）；不 `expose` 时浏览器
+//!   把它们藏起来，表现为"静默降级"而不是报错——最难发现的一类。
+//!
+//! 本用例直接在完整 app 上打预检与普通请求，任何一边漏配都会红。
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use tower::ServiceExt;
+
+use super::TestContext;
+
+/// 取得配置里被允许的来源（预检必须命中 `AllowOrigin::list` 才算数）。
+fn allowed_origin(ctx: &TestContext) -> String {
+    ctx.state
+        .config
+        .server
+        .cors_origins
+        .first()
+        .cloned()
+        .expect("config.toml 的 [server].cors_origins 至少配置一个来源（集成测试前提）")
+}
+
+/// 预检：前端发送的自定义请求头必须全部在 `access-control-allow-headers` 里。
+#[tokio::test]
+async fn preflight_allows_every_custom_request_header_the_spa_sends() {
+    let ctx = TestContext::new().await;
+    let origin = allowed_origin(&ctx);
+
+    let req = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/health")
+        .header("origin", &origin)
+        .header("access-control-request-method", "GET")
+        .header(
+            "access-control-request-headers",
+            "x-request-id,x-record-into",
+        )
+        .body(Body::empty())
+        .expect("构造预检请求失败");
+    let resp = ctx.app.clone().oneshot(req).await.expect("预检执行失败");
+    assert!(
+        resp.status().is_success(),
+        "预检应成功，实际 {}",
+        resp.status()
+    );
+    let allow = resp
+        .headers()
+        .get("access-control-allow-headers")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    for header in [
+        "x-request-id",
+        "x-record-into",
+        "idempotency-key",
+        "authorization",
+    ] {
+        assert!(
+            allow.contains(header),
+            "预检未放行 {header} ⇒ 跨域下浏览器会拦下带该头的请求：{allow:?}"
+        );
+    }
+}
+
+/// 普通请求：前端读取的自定义响应头必须全部出现在 `access-control-expose-headers`。
+#[tokio::test]
+async fn responses_expose_every_custom_header_the_spa_reads() {
+    let ctx = TestContext::new().await;
+    let origin = allowed_origin(&ctx);
+
+    let req = Request::builder()
+        .uri("/health")
+        .header("origin", &origin)
+        .body(Body::empty())
+        .expect("构造请求失败");
+    let resp = ctx.app.clone().oneshot(req).await.expect("请求执行失败");
+    assert_eq!(resp.status(), StatusCode::OK, "/health 应可用");
+
+    let expose = resp
+        .headers()
+        .get("access-control-expose-headers")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    for header in [
+        "x-request-id",
+        "x-export-truncated",
+        "download-filename",
+        "retry-after",
+    ] {
+        assert!(
+            expose.contains(header),
+            "响应头 {header} 未 expose ⇒ 跨域下前端读不到（表现为静默降级）：{expose:?}"
+        );
+    }
+}
