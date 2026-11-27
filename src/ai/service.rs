@@ -79,7 +79,10 @@ impl AiService {
                 DbBackend::Sqlite => {
                     let stmt =
                         Statement::from_string(backend, format!("PRAGMA table_info({table})"));
-                    self.db.query_all_raw(stmt).await?
+                    self.db
+                        .query_all_raw(stmt)
+                        .await
+                        .context("AI 白名单表 schema 探测失败，请稍后重试")?
                 }
                 DbBackend::Postgres => {
                     // `table_schema = current_schema()` 不可省：information_schema.columns 是
@@ -90,7 +93,10 @@ impl AiService {
                         "SELECT column_name AS name, data_type AS type FROM information_schema.columns WHERE table_name = $1 AND table_schema = current_schema() ORDER BY ordinal_position",
                         [table.as_str().into()],
                     );
-                    self.db.query_all_raw(stmt).await?
+                    self.db
+                        .query_all_raw(stmt)
+                        .await
+                        .context("AI 白名单表 schema 探测失败，请稍后重试")?
                 }
                 DbBackend::MySql => {
                     let stmt = Statement::from_sql_and_values(
@@ -98,7 +104,10 @@ impl AiService {
                         "SELECT column_name AS name, data_type AS type FROM information_schema.columns WHERE table_name = ? AND table_schema = DATABASE() ORDER BY ordinal_position",
                         [table.as_str().into()],
                     );
-                    self.db.query_all_raw(stmt).await?
+                    self.db
+                        .query_all_raw(stmt)
+                        .await
+                        .context("AI 白名单表 schema 探测失败，请稍后重试")?
                 }
                 backend => unreachable!("unknown backend: {backend:?}"),
             };
@@ -203,9 +212,12 @@ impl AiService {
         // 丢弃，驱动会关闭该连接（PG/MySQL 服务端随之取消），请求侧不再等待。
         let budget = std::time::Duration::from_secs(self.config.timeout_secs.max(1));
         let stmt = Statement::from_string(backend, sql.to_string());
+        // b352：裸 DbErr 的 Display 携带 SQL/表名原文（经 handler 的 bad_request 进响应体），
+        // 折成用户可读的 context——根因留在 anyhow 链的 source 上。
         let rows = tokio::time::timeout(budget, self.db.query_all_raw(stmt))
             .await
-            .map_err(|_| anyhow::anyhow!("查询超时（已等待 {} 秒）", budget.as_secs()))??;
+            .map_err(|_| anyhow::anyhow!("查询超时（已等待 {} 秒）", budget.as_secs()))?
+            .context("SQL 执行失败，请调整问题表述后重试")?;
         let columns = rows
             .first()
             .map(sea_orm::QueryResult::column_names)
@@ -301,7 +313,8 @@ impl AiService {
                 "SELECT question, sql_text FROM ai_chat_history WHERE id = ? AND tenant_id = ? AND user_id = ?",
                 [history_id.into(), tenant_id.into(), user_id.into()],
             ))
-            .await?
+            .await
+            .context("历史记录读取失败，请稍后重试")?
             .context("历史记录不存在或无权重放")?;
         let question: String = row.try_get("", "question")?;
         let sql: String = row.try_get("", "sql_text")?;

@@ -2243,6 +2243,7 @@ impl SsoService {
         let grant_types = normalize_grant_types(dto.grant_types.as_deref());
         // v3 P1'-3：logo_uri 同意页渲染前必须服务端校验
         let logo_uri = validate_logo_uri(&dto.logo_uri)?;
+        validate_client_remark(&dto.remark)?;
 
         // client_id：留空自动生成，否则校验格式 + 唯一
         let client_id = match dto.client_id.as_deref().map(str::trim) {
@@ -2372,6 +2373,7 @@ impl SsoService {
         let grant_types = normalize_grant_types(dto.grant_types.as_deref());
         // v3 P1'-3：logo_uri 同意页渲染前必须服务端校验
         let logo_uri = validate_logo_uri(&dto.logo_uri)?;
+        validate_client_remark(&dto.remark)?;
 
         let m = self
             .client_repo
@@ -3420,6 +3422,24 @@ fn validate_logo_uri(logo_uri: &Option<String>) -> Result<String, ServiceError> 
         )));
     }
     Ok(raw.to_string())
+}
+
+/// b352：客户端备注列宽守卫（`sys_oauth_client.remark` VARCHAR(500)，migration
+/// m20260922 三方言一致）。`SsoClientUpsertDto` 无 garde derive（整 DTO 走服务侧
+/// 校验），此前 remark 裸放行——501 字在 MySQL STRICT 直接 500。字符数口径与
+/// `validate_logo_uri` 一致。
+fn validate_client_remark(remark: &Option<String>) -> Result<(), ServiceError> {
+    let over = remark
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|s| s.chars().count() > 500);
+    if over {
+        return Err(ServiceError::bad_request(&crate::tr!(
+            "error.sso.client_remark_too_long"
+        )));
+    }
+    Ok(())
 }
 
 fn normalize_grant_types(input: Option<&[String]>) -> Vec<String> {

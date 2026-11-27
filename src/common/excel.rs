@@ -379,7 +379,11 @@ where
                         })?;
                 }
                 CellValue::DateTime(dt) => {
-                    let s = dt.format("%Y-%m-%d %H:%M:%S").to_string();
+                    // b352：库里的 naive 是 UTC 语义（now_naive 单源），直接 format 会把
+                    // UTC 裸串写进 xlsx（东八区用户导出的时间列整体早 8 小时）。
+                    // 经 format_utc_naive_local 单源换算成真本地墙钟——16 条导出端点
+                    // 共用本构造点，一处修全部生效。
+                    let s = crate::common::datetime::format_utc_naive_local(dt);
                     worksheet
                         .write_string_with_format(target_row, target_col, &s, &datetime_format)
                         .map_err(|_| {
@@ -513,6 +517,8 @@ mod tests {
 
     #[test]
     fn build_xlsx_inner_number_and_datetime_cells() {
+        // getter 是 fn 指针（非捕获闭包），日期用测试helper 在闭包内重建；
+        // 期望值另取同一 helper 的产物走同一换算。
         let cols = vec![
             ExcelColumn {
                 key: "n",
@@ -532,9 +538,15 @@ mod tests {
         }];
         let bytes = build_xlsx_inner("data", &cols, &rows, None).expect("构建 xlsx 失败");
         let matrix = read_xlsx_rows(&bytes).expect("回读失败");
-        // 数字按整数形式读回（无小数），日期时间为字符串格式
+        // 数字按整数形式读回（无小数），日期时间为字符串格式。
+        // b352：单元格值经 format_utc_naive_local 由 UTC naive 换算成本地墙钟，
+        // 期望值必须走同一换算（测试环境的时区不再钉死断言）。
+        let dt_val = dt(2026, 1, 2, 3, 4, 5);
+        let expected = chrono::TimeZone::from_utc_datetime(&chrono::Local, &dt_val)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
         assert_eq!(matrix[1][0], "42.5");
-        assert_eq!(matrix[1][1], "2026-01-02 03:04:05");
+        assert_eq!(matrix[1][1], expected);
     }
 
     #[test]
@@ -563,7 +575,12 @@ mod tests {
         }];
         let bytes = build_xlsx_inner("data", &cols, &rows, None).expect("构建 xlsx 失败");
         let matrix = read_xlsx_rows(&bytes).expect("回读失败");
-        assert_eq!(matrix[1][0], "2026-03-04 05:06:07");
+        // b352：期望值与写入侧同走 UTC→本地墙钟换算（时区不再钉死断言）
+        let expected =
+            chrono::TimeZone::from_utc_datetime(&chrono::Local, &dt(2026, 3, 4, 5, 6, 7))
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string();
+        assert_eq!(matrix[1][0], expected);
         assert_eq!(matrix[1][1], "", "None → Empty 应输出空白，而非误导默认值");
     }
 

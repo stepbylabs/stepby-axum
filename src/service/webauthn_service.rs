@@ -752,7 +752,8 @@ fn naive_to_ms(dt: Option<NaiveDateTime>) -> Option<i64> {
 }
 
 fn fmt_dt(dt: NaiveDateTime) -> String {
-    dt.format("%Y-%m-%d %H:%M:%S").to_string()
+    // b352：库值 UTC naive（now_naive 单源），VO 展示串走本地墙钟单源换算。
+    crate::common::datetime::format_utc_naive_local(dt)
 }
 
 fn db_err(e: sea_orm::DbErr) -> PasskeyError {

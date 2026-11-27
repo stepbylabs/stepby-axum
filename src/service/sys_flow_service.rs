@@ -464,7 +464,12 @@ fn graph_to_specs(
             .nodes
             .iter()
             .find(|n| &n.id == nid)
-            .ok_or_else(|| ServiceError::internal(&format!("路由节点缺失: {nid}")))?;
+            // b352：route 是前端提交的用户输入，节点对不上图是**请求校验失败**（400），
+            // 不是服务端内部错误——旧写法 500 + 把 nid 原文回显进响应体（internal 的
+            // detail 本该只装服务端侧事实，用户输入回显归 bad_request）。
+            .ok_or_else(|| {
+                ServiceError::bad_request(&crate::tr!("error.flow.route_node_missing"))
+            })?;
         if node.node_type != "approve" {
             continue;
         }

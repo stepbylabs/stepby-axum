@@ -282,7 +282,11 @@ pub fn cell_json(row: &QueryResult, column: &str) -> serde_json::Value {
             |v| serde_json::json!(v.to_rfc3339()),
         ),
         probe(row.try_get::<Option<NaiveDateTime>>("", column), |v| {
-            serde_json::json!(v.format("%Y-%m-%d %H:%M:%S").to_string())
+            // b352：库里的 naive 是 UTC 语义（now_naive 单源写入），此前裸 format 把 UTC
+            // 裸串当"本地时间"交付给展示端（AI 问数表格 / 数据集预览，前端按本地解析
+            // ⇒ 东八区整体早 8 小时）。经 format_utc_naive_local 换算成真本地墙钟；
+            // NaiveDate/NaiveTime 无时区语义，保持原样。
+            serde_json::json!(crate::common::datetime::format_utc_naive_local(v))
         }),
         probe(row.try_get::<Option<NaiveDate>>("", column), |v| {
             serde_json::json!(v.format("%Y-%m-%d").to_string())

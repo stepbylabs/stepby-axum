@@ -248,7 +248,9 @@ fn build_csv(rows: &[AuditChangeExportRow]) -> String {
             r.row_pk.clone(),
             r.action.clone(),
             changed,
-            r.operated_at.format("%Y-%m-%d %H:%M:%S").to_string(),
+            // b352：库值 UTC naive（now_naive 单源），CSV 里直出会整体早 8 小时；
+            // 经 format_utc_naive_local 单源换算成真本地墙钟（与界面同一出口）。
+            crate::common::datetime::format_utc_naive_local(r.operated_at),
         ]
         .iter()
         .map(|f| csv_escape(f))

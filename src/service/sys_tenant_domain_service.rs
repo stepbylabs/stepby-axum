@@ -413,6 +413,21 @@ impl SysTenantDomainService {
         let domain = normalize_domain(&dto.domain);
         validate_domain(&domain)?;
 
+        // b352：remark 列宽 VARCHAR(500)，零长度已滤（b351 B3），上限此前裸放行——
+        // 超长经 MySQL STRICT 折成 500，租户侧只剩一句笼统报错（对齐 sso validate_logo_uri
+        // 的 chars().count() 口径，字符数而非字节数）。
+        if dto
+            .remark
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|s| s.chars().count() > 500)
+        {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.tenant.domain_remark_too_long"
+            )));
+        }
+
         // 同域名的既有行（唯一索引 `uk_sys_tenant_domain_domain` **不含 del_flag**，
         // 软删行同样占着键值）——三种情形三种结局，不能合并成一句"已占用"：
         //   ① 活跃行 ⇒ 400 冲突（真的被占着）；

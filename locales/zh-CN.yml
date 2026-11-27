@@ -140,6 +140,7 @@ error:
     target_tenant_mismatch: 目标用户不属于本单据所属租户，无法转办/委派/加签
     assignee_tenant_mismatch: 解析出的审批人均不属于单据所属租户，已拒绝发起（避免单据永久卡死）
     mode_invalid: 审批模式不合法（single/countersign/or_sign/weighted）
+    route_node_missing: 审批路由中存在流程图里不存在的节点，请刷新流程设计器后重新提交
     delegate_self_forbidden: 不能把任务委派给自己
     countersign_del_not_found: 被减签人不在当前审批节点
     countersign_del_last_assignee: 移除后将导致节点无有效审批人，已拦截
@@ -207,6 +208,7 @@ error:
     secret_encrypt_failed: 客户端密钥加密失败，请检查服务端主密钥配置
     access_denied: 您拒绝了本次授权请求
     logo_uri_invalid: logo_uri 必须为 http(s) 绝对地址且不超过 500 字符
+    client_remark_too_long: 客户端备注过长（≤500 字符），请精简后重试
     consent_ticket_invalid: 同意票据无效或已过期，请重新发起授权
     secret_conflict: 客户端密钥已被其他操作轮换，请刷新后重试
   file:
@@ -679,6 +681,7 @@ error:
     domain_subdomain_platform_only: 子域名由平台统一分配，租户自助仅可绑定自定义域名（需 DNS TXT 验证）
     domain_invalid: 域名格式非法（小写字母/数字/连字符，至少两级且每级 1-63 位）
     domain_conflict: 该域名已被占用（含历史绑定），请更换
+    domain_remark_too_long: 备注过长（≤500 字符），请精简后重试
     domain_taken_by_other_tenant: 该域名曾被其他租户绑定并已删除，不可重新绑定；请联系管理员处理
     domain_not_found: 域名绑定不存在
     domain_not_verified: 域名尚未通过 DNS TXT 验证，不能设为主域名

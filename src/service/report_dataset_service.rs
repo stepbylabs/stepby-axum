@@ -154,8 +154,9 @@ pub struct DashboardUpsertDto {
     #[serde(default)]
     #[garde(skip)]
     pub status: Option<String>,
+    /// 备注（对齐列宽 VARCHAR(500)；原 `garde(skip)` ⇒ 501 字在 PG/MySQL STRICT 直接 500）
     #[serde(default)]
-    #[garde(skip)]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 

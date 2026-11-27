@@ -279,7 +279,7 @@ pub struct ReportSnapshotVo {
     pub report_name: String,
     /// 报表类型
     pub report_type: String,
-    /// 生成时间（UTC 语义）
+    /// 生成时间（展示串，已按本地墙钟换算——b352 前是 UTC 裸串）
     pub generated_at: String,
     /// 快照数据（按报表类型结构不同）
     pub data: Value,
@@ -289,7 +289,7 @@ pub struct ReportSnapshotVo {
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PushSummaryVo {
-    /// 生成时间（UTC 语义）
+    /// 生成时间（展示串，已按本地墙钟换算——b352 前是 UTC 裸串）
     pub generated_at: String,
     /// 报表名称
     pub report_name: String,
@@ -371,7 +371,9 @@ fn is_valid_email(email: &str) -> bool {
 
 /// 渲染文本快照正文（邮件纯文本 / 站内信共用）
 fn render_report_text(report: &SysReportModel, snapshot: &Value) -> String {
-    let generated = now_naive().format("%Y-%m-%d %H:%M:%S").to_string();
+    // b352：生成时间是给收件人看的展示串——库口径 UTC naive 直转会让邮件/站内信
+    // 的生成时间比真实墙钟早 8 小时，经 format_utc_naive_local 换算成真本地墙钟。
+    let generated = crate::common::datetime::format_utc_naive_local(now_naive());
     // 走唯一通道而不是就地折叠：就地 `unwrap_or_else` 会**静默**把一份真实快照换成 `{}`
     // 并发给所有收件人（正文看着像"报表就是空的"，而库里快照完好、无人知道发过这一封）。
     // 说明这一支的可达性：入参是 `serde_json::Value`，而 `Value` 里装不下 NaN
@@ -387,7 +389,7 @@ fn render_report_text(report: &SysReportModel, snapshot: &Value) -> String {
 
 /// 渲染 HTML 快照正文（邮件用）
 fn render_report_html(report: &SysReportModel, snapshot: &Value) -> String {
-    let generated = now_naive().format("%Y-%m-%d %H:%M:%S").to_string();
+    let generated = crate::common::datetime::format_utc_naive_local(now_naive());
     // 同 `render_report_text`：文本档与 HTML 档共用同一条通道，
     // 两处的空载荷刻意同值（`{}`），否则两份正文会给出互相矛盾的"空"形状。
     let pretty =
@@ -1125,7 +1127,7 @@ impl SysReportService {
             report_code: report.report_code.clone(),
             report_name: report.report_name.clone(),
             report_type: report.report_type.clone(),
-            generated_at: now_naive().format("%Y-%m-%d %H:%M:%S").to_string(),
+            generated_at: crate::common::datetime::format_utc_naive_local(now_naive()),
             data,
         })
     }
@@ -1375,7 +1377,8 @@ impl SysReportService {
         self.sub_repo.update_last_run_time(sub.sub_id, now).await?;
 
         Ok(PushSummaryVo {
-            generated_at: now.format("%Y-%m-%d %H:%M:%S").to_string(),
+            // b352：VO 的 generated_at 是展示串（前端原样渲染），经本地墙钟换算。
+            generated_at: crate::common::datetime::format_utc_naive_local(now),
             report_name: report.report_name,
             emails_sent,
             site_msgs,
