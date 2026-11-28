@@ -2070,10 +2070,17 @@ impl SysUserService {
 
     pub async fn add_user(
         &self,
-        dto: UserAddDto,
+        mut dto: UserAddDto,
         operator: &str,
         operator_tid: i64,
     ) -> Result<SysUserModel, ServiceError> {
+        // b370：身份字段先归一化（去首尾空白/零宽），**再**进 garde——顺序反了等于按
+        // 未归一化值判长度：`"  "` 长度 2 会通过 `min = 2`，建出列表里看不见的账号；
+        // `"admin "` 会与 `"admin"` 并存成两个肉眼不可分的账号（仿冒面）。
+        crate::utils::text_norm::trim_in_place(&mut dto.user_name);
+        crate::utils::text_norm::trim_in_place(&mut dto.nick_name);
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.email);
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.phonenumber);
         crate::common::i18n::validate(&dto)?;
         // b366：`role_ids/post_ids/dept_ids` 是 JSON 数组，绕过 `parse_id_list` 的解析期上限。
         // 不设界时超量 id 会一路进 `is_in(...)`（SQLite 超绑定变量上限 ⇒ 500），
@@ -2313,6 +2320,11 @@ impl SysUserService {
         // "不修改该字段"，否则掩码串会覆盖真实值；且手机号掩码含 `*` 无法通过
         // 号码格式校验，故必须在校验之前剥离（掩码识别见 `utils::masking::is_masked`）。
         let mut dto = dto;
+        // b370：先归一化再判掩码——两者互不影响（掩码串本身无首尾空白），
+        // 但归一化必须早于 garde，否则 `"   "` 会以 min = 2 通过（同 add_user）。
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.nick_name);
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.email);
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.phonenumber);
         if dto.phonenumber.as_deref().is_some_and(masking::is_masked) {
             dto.phonenumber = None;
         }

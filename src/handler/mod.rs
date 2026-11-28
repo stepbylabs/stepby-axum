@@ -21,6 +21,9 @@ pub mod flow_definition_handler;
 pub mod flow_handler;
 pub mod health;
 pub mod health_probes;
+/// 身份字段归一化的接线锁（b370）：写入/登录入口必须接 `utils::text_norm`
+#[cfg(test)]
+pub mod identity_trim_guard;
 pub mod ip_location_handler;
 /// JSON 数组 id 入口的上限对等锁（b366）：请求体里的 id 数组必须与逗号列表同界
 #[cfg(test)]

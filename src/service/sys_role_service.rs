@@ -600,10 +600,15 @@ impl SysRoleService {
 
     pub async fn add_role(
         &self,
-        dto: RoleAddDto,
+        mut dto: RoleAddDto,
         operator: &str,
         operator_tid: i64,
     ) -> Result<SysRoleModel, ServiceError> {
+        // b370：标识字段先归一化（去首尾空白与零宽字符），再进 garde 与唯一性判定——
+        // 顺序反了等于按未归一化值判 `min`：`" "` 长度 1 会通过 `min = 1`
+        // 建出"看起来空白"的键；带尾随空格的键会与同名键并存（肉眼不可分）。
+        crate::utils::text_norm::trim_in_place(&mut dto.role_name);
+        crate::utils::text_norm::trim_in_place(&mut dto.role_key);
         crate::common::i18n::validate(&dto)?;
         Self::ensure_data_scope(dto.data_scope.as_ref())?;
         // b366：`menu_ids` 是 JSON 数组，绕过 `parse_id_list` 的解析期上限——超量时会一路进
@@ -727,10 +732,15 @@ impl SysRoleService {
     /// 修改角色（事务：更新角色 + 重分配菜单）
     pub async fn edit_role(
         &self,
-        dto: RoleEditDto,
+        mut dto: RoleEditDto,
         operator: &str,
         operator_tid: i64,
     ) -> Result<SysRoleModel, ServiceError> {
+        // b370：标识字段先归一化（去首尾空白与零宽字符），再进 garde 与唯一性判定——
+        // 顺序反了等于按未归一化值判 `min`：`" "` 长度 1 会通过 `min = 1`
+        // 建出"看起来空白"的键；带尾随空格的键会与同名键并存（肉眼不可分）。
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.role_name);
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.role_key);
         crate::common::i18n::validate(&dto)?;
         Self::ensure_data_scope(dto.data_scope.as_ref())?;
         // b366：与 add_role 同一上限（JSON 数组入口，见其注释）

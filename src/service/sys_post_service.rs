@@ -233,10 +233,15 @@ impl SysPostService {
     /// 业务校验：post_code 唯一性（未删除范围内）
     pub async fn add_post(
         &self,
-        dto: PostAddDto,
+        mut dto: PostAddDto,
         operator: &str,
         operator_tid: i64,
     ) -> Result<SysPostModel, ServiceError> {
+        // b370：标识字段先归一化（去首尾空白与零宽字符），再进 garde 与唯一性判定——
+        // 顺序反了等于按未归一化值判 `min`：`" "` 长度 1 会通过 `min = 1`
+        // 建出"看起来空白"的键；带尾随空格的键会与同名键并存（肉眼不可分）。
+        crate::utils::text_norm::trim_in_place(&mut dto.post_code);
+        crate::utils::text_norm::trim_in_place(&mut dto.post_name);
         crate::common::i18n::validate(&dto)?;
 
         // post_code 唯一性校验
@@ -299,10 +304,15 @@ impl SysPostService {
     /// - post_code 若变更，校验新值唯一性（排除自身）
     pub async fn edit_post(
         &self,
-        dto: PostEditDto,
+        mut dto: PostEditDto,
         operator: &str,
         operator_tid: i64,
     ) -> Result<SysPostModel, ServiceError> {
+        // b370：标识字段先归一化（去首尾空白与零宽字符），再进 garde 与唯一性判定——
+        // 顺序反了等于按未归一化值判 `min`：`" "` 长度 1 会通过 `min = 1`
+        // 建出"看起来空白"的键；带尾随空格的键会与同名键并存（肉眼不可分）。
+        crate::utils::text_norm::trim_in_place(&mut dto.post_code);
+        crate::utils::text_norm::trim_in_place(&mut dto.post_name);
         crate::common::i18n::validate(&dto)?;
 
         // 多租户越权防护：只能修改本租户岗位（平台操作者放行，由 get_post_by_id 统一校验）

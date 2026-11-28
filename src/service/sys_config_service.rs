@@ -763,10 +763,15 @@ impl SysConfigService {
     ///   唯一性限于本租户层。
     pub async fn add_config(
         &self,
-        dto: ConfigAddDto,
+        mut dto: ConfigAddDto,
         operator: &str,
         operator_tid: i64,
     ) -> Result<SysConfigModel, ServiceError> {
+        // b370：标识字段先归一化（去首尾空白与零宽字符），再进 garde 与唯一性判定——
+        // 顺序反了等于按未归一化值判 `min`：`" "` 长度 1 会通过 `min = 1`
+        // 建出"看起来空白"的键；带尾随空格的键会与同名键并存（肉眼不可分）。
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.config_name);
+        crate::utils::text_norm::trim_in_place(&mut dto.config_key);
         crate::common::i18n::validate(&dto)?;
 
         // 批八十六 N-1/N-2：退役键不得新建、带值域键的取值必须命中集合
@@ -845,10 +850,15 @@ impl SysConfigService {
     /// 治理列：平台操作者可管理；租户操作者保持 `tenant_private` 且不得篡改。
     pub async fn edit_config(
         &self,
-        dto: ConfigEditDto,
+        mut dto: ConfigEditDto,
         operator: &str,
         operator_tid: i64,
     ) -> Result<SysConfigModel, ServiceError> {
+        // b370：标识字段先归一化（去首尾空白与零宽字符），再进 garde 与唯一性判定——
+        // 顺序反了等于按未归一化值判 `min`：`" "` 长度 1 会通过 `min = 1`
+        // 建出"看起来空白"的键；带尾随空格的键会与同名键并存（肉眼不可分）。
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.config_name);
+        crate::utils::text_norm::trim_in_place(&mut dto.config_key);
         crate::common::i18n::validate(&dto)?;
 
         // 批八十六 N-1/N-2：按**提交后的键与值**判定（改名到退役键同样要拦）

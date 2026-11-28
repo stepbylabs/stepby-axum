@@ -44,6 +44,7 @@ mod flow_graph_doc;
 mod flow_task_tenant;
 mod http_contract;
 mod i18n_keys;
+mod identity_trim;
 mod ip_location;
 mod it_hygiene;
 mod live_db_smoke;

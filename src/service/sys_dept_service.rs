@@ -422,10 +422,17 @@ impl SysDeptService {
     /// 判定随之污染。闸外读父行**只算分片键**（b337 纪律），闸内重读父行做权威判定。
     pub async fn add_dept(
         &self,
-        dto: DeptAddDto,
+        mut dto: DeptAddDto,
         operator: &str,
         operator_tid: i64,
     ) -> Result<SysDeptModel, ServiceError> {
+        // b370：标识字段先归一化（去首尾空白与零宽字符），再进 garde 与唯一性判定——
+        // 顺序反了等于按未归一化值判 `min`：`" "` 长度 1 会通过 `min = 1`
+        // 建出"看起来空白"的键；带尾随空格的键会与同名键并存（肉眼不可分）。
+        crate::utils::text_norm::trim_in_place(&mut dto.dept_name);
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.leader);
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.email);
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.phone);
         crate::common::i18n::validate(&dto)?;
 
         let parent_id = dto.parent_id.unwrap_or(0);
@@ -552,13 +559,20 @@ impl SysDeptService {
     /// 同一棵树必须落同一条锁，否则两条路径互不互斥。
     pub async fn edit_dept(
         &self,
-        dto: DeptEditDto,
+        mut dto: DeptEditDto,
         operator: &str,
         operator_tid: i64,
     ) -> Result<SysDeptModel, ServiceError> {
         // 载荷校验留在公开入口（契约锁 `api_contract_guard` 只认「本函数或转发目标」校验；
         // 搬进闸内实现会让它判成"带活 garde 规则却从未被校验"）。且校验是纯函数，
         // 放在抢锁之前：无效载荷不占用任何人的互斥窗口。
+        // b370：标识字段先归一化（去首尾空白与零宽字符），再进 garde 与唯一性判定——
+        // 顺序反了等于按未归一化值判 `min`：`" "` 长度 1 会通过 `min = 1`
+        // 建出"看起来空白"的键；带尾随空格的键会与同名键并存（肉眼不可分）。
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.dept_name);
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.leader);
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.email);
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.phone);
         crate::common::i18n::validate(&dto)?;
         // 这次读只用于确定锁键。`tenant_id` 不可变（跨租户移动在锁内被拒绝），
         // 真正的存在性与防环校验仍在锁内重做——不依赖这里的快照。

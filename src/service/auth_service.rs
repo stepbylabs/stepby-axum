@@ -545,7 +545,7 @@ impl AuthService {
     /// 登录业务错误统一返回 code=500（对齐前端调用约定）。
     pub async fn login(
         &self,
-        dto: LoginDto,
+        mut dto: LoginDto,
         login_ip: &str,
         user_agent: &str,
         store: &Arc<dyn SharedStore>,
@@ -553,6 +553,13 @@ impl AuthService {
         ip_locator: &IpLocator,
         tenant_id: Option<i64>,
     ) -> Result<LoginVo, ServiceError> {
+        // b370：用户名归一化（去首尾空白与零宽字符）必须早于 `i18n::validate` 与所有
+        // 以用户名为键的判定（限流计数 / 失败次数 / 查库）——否则从网页复制带出的
+        // 尾随空格或 U+200B 会让用户拿到"用户名或密码错误"，而库里根本没有那个字符串。
+        // 原串保留给 `verify_user_credentials` 做一次历史数据回退（修复前可能已存在
+        // 带首尾空白的账号，不回退会把它们永久锁在门外）。
+        let raw_username = dto.username.clone();
+        crate::utils::text_norm::trim_in_place(&mut dto.username);
         crate::common::i18n::validate(&dto)?;
 
         let browser = parse_browser(user_agent);
@@ -596,7 +603,7 @@ impl AuthService {
 
         // 4. 用户查询 + 状态校验 + 密码校验（返回 verify_result 以避免重复 Argon2 verify）
         let (user, verify_result) = self
-            .verify_user_credentials(&ctx, &dto.password, store)
+            .verify_user_credentials(&ctx, &raw_username, &dto.password, store)
             .await?;
 
         // 5. 密码升级（MD5 → Argon2，best-effort）
@@ -1103,15 +1110,28 @@ impl AuthService {
     async fn verify_user_credentials(
         &self,
         ctx: &LoginContext<'_>,
+        raw_username: &str,
         password: &str,
         store: &Arc<dyn SharedStore>,
     ) -> Result<(SysUserModel, PasswordVerifyResult), ServiceError> {
         // 1. 用户查询（H-2：Repository 已过滤 del_flag='0'，已删除用户以 None 返回）
-        let user = match self
+        //
+        // b370：`ctx.username` 已归一化（去首尾空白/零宽）。未命中且原串与归一化串不同时，
+        // 再按**原串**查一次——修复前可能已存在带首尾空白的账号（如 `"admin "`），
+        // 只有归一化一刀切会把它们永久锁在门外。
+        // 额外这次查询只发生在"归一化名查不到"的分支，且与紧随其后的失败分支同一出口，
+        // 不存在"存在性可被探测"的额外信号（两条路径最终都返回同一句 login_failed）。
+        let mut found = self
             .user_service
             .get_active_user_by_username(ctx.username)
-            .await?
-        {
+            .await?;
+        if found.is_none() && raw_username != ctx.username {
+            found = self
+                .user_service
+                .get_active_user_by_username(raw_username)
+                .await?;
+        }
+        let user = match found {
             Some(u) => u,
             None => {
                 // L-1：用户不存在时不计数（避免无效用户名污染失败计数导致真实用户被锁）
@@ -1866,11 +1886,13 @@ impl AuthService {
     /// 安全说明：注册成功后不自动登录，前端引导用户去登录页。
     pub async fn register(
         &self,
-        dto: RegisterDto,
+        mut dto: RegisterDto,
         ip: &str,
         store: &Arc<dyn SharedStore>,
         tenant_id: Option<i64>,
     ) -> Result<(), ServiceError> {
+        // b370：用户名归一化早于 garde（`"  "` 会以 min = 2 通过，见 utils::text_norm）
+        crate::utils::text_norm::trim_in_place(&mut dto.username);
         crate::common::i18n::validate(&dto)?;
 
         // R19-1.3：密码复杂度校验（注册入口拦截弱口令）

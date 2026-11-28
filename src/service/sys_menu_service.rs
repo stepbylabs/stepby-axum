@@ -366,9 +366,17 @@ impl SysMenuService {
     /// 抢闸之前（无效载荷不占用互斥窗口，同 edit 纪律）。
     pub async fn add_menu(
         &self,
-        dto: MenuAddDto,
+        mut dto: MenuAddDto,
         operator: &str,
     ) -> Result<SysMenuModel, ServiceError> {
+        // b370：标识字段先归一化（去首尾空白与零宽字符），再进 garde 与唯一性判定——
+        // 顺序反了等于按未归一化值判 `min`：`" "` 长度 1 会通过 `min = 1`
+        // 建出"看起来空白"的键；带尾随空格的键会与同名键并存（肉眼不可分）。
+        crate::utils::text_norm::trim_in_place(&mut dto.menu_name);
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.path);
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.component);
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.perms);
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.route_name);
         crate::common::i18n::validate(&dto)?;
 
         // 按 menu_type 分支处理字段（纯函数，闸外）
@@ -504,11 +512,19 @@ impl SysMenuService {
     /// 修改菜单（含防环校验）
     pub async fn edit_menu(
         &self,
-        dto: MenuEditDto,
+        mut dto: MenuEditDto,
         operator: &str,
     ) -> Result<SysMenuModel, ServiceError> {
         // 载荷校验留在公开入口（契约锁只认「本函数或转发目标」校验），且是纯函数：
         // 放在抢锁之前，无效载荷不占用任何人的互斥窗口。
+        // b370：标识字段先归一化（去首尾空白与零宽字符），再进 garde 与唯一性判定——
+        // 顺序反了等于按未归一化值判 `min`：`" "` 长度 1 会通过 `min = 1`
+        // 建出"看起来空白"的键；带尾随空格的键会与同名键并存（肉眼不可分）。
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.menu_name);
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.path);
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.component);
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.perms);
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.route_name);
         crate::common::i18n::validate(&dto)?;
         // b310 并发闸：防环校验在锁外做就会被并发双双击穿（A→B 与 B→A 同时提交成环）。
         // 与部门树（`dept_tree_key`）同一纪律，只是菜单树全局一棵、键不分片。

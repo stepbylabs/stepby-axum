@@ -493,10 +493,15 @@ impl SysDictService {
     ///   不依赖唯一索引报错，避免 500/400 语义混淆）；与本租户既有类型同名 → 400。
     pub async fn add_dict_type(
         &self,
-        dto: DictTypeAddDto,
+        mut dto: DictTypeAddDto,
         operator: &str,
         operator_tid: i64,
     ) -> Result<SysDictTypeModel, ServiceError> {
+        // b370：标识字段先归一化（去首尾空白与零宽字符），再进 garde 与唯一性判定——
+        // 顺序反了等于按未归一化值判 `min`：`" "` 长度 1 会通过 `min = 1`
+        // 建出"看起来空白"的键；带尾随空格的键会与同名键并存（肉眼不可分）。
+        crate::utils::text_norm::trim_in_place(&mut dto.dict_name);
+        crate::utils::text_norm::trim_in_place(&mut dto.dict_type);
         crate::common::i18n::validate(&dto)?;
 
         // 平台层同名校验（复合唯一域 (tenant_id, dict_type)）
@@ -585,10 +590,15 @@ impl SysDictService {
     /// - 若 dict_type 变更，事务内同步更新 sys_dict_data.dict_type
     pub async fn edit_dict_type(
         &self,
-        dto: DictTypeEditDto,
+        mut dto: DictTypeEditDto,
         operator: &str,
         operator_tid: i64,
     ) -> Result<SysDictTypeModel, ServiceError> {
+        // b370：标识字段先归一化（去首尾空白与零宽字符），再进 garde 与唯一性判定——
+        // 顺序反了等于按未归一化值判 `min`：`" "` 长度 1 会通过 `min = 1`
+        // 建出"看起来空白"的键；带尾随空格的键会与同名键并存（肉眼不可分）。
+        crate::utils::text_norm::trim_in_place(&mut dto.dict_name);
+        crate::utils::text_norm::trim_in_place(&mut dto.dict_type);
         crate::common::i18n::validate(&dto)?;
 
         let existing = self
@@ -1038,10 +1048,17 @@ impl SysDictService {
     /// - **租户不得给平台类型新增数据** → **403**（fail-closed）。
     pub async fn add_dict_data(
         &self,
-        dto: DictDataAddDto,
+        mut dto: DictDataAddDto,
         operator: &str,
         operator_tid: i64,
     ) -> Result<SysDictDataModel, ServiceError> {
+        // b370：标识字段先归一化（去首尾空白与零宽字符），再进 garde 与唯一性判定——
+        // 顺序反了等于按未归一化值判 `min`：`" "` 长度 1 会通过 `min = 1`
+        // 建出"看起来空白"的键；带尾随空格的键会与同名键并存（肉眼不可分）。
+        crate::utils::text_norm::trim_in_place(&mut dto.dict_label);
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.dict_label_en);
+        crate::utils::text_norm::trim_in_place(&mut dto.dict_value);
+        crate::utils::text_norm::trim_in_place(&mut dto.dict_type);
         crate::common::i18n::validate(&dto)?;
 
         // 校验 dict_type 存在（限操作者可见域：本租户自建类型优先，否则平台类型）
@@ -1119,10 +1136,17 @@ impl SysDictService {
     /// - dict_type 变更时，新类型必须与数据行**同归属层**（不得跨层搬迁）。
     pub async fn edit_dict_data(
         &self,
-        dto: DictDataEditDto,
+        mut dto: DictDataEditDto,
         operator: &str,
         operator_tid: i64,
     ) -> Result<SysDictDataModel, ServiceError> {
+        // b370：标识字段先归一化（去首尾空白与零宽字符），再进 garde 与唯一性判定——
+        // 顺序反了等于按未归一化值判 `min`：`" "` 长度 1 会通过 `min = 1`
+        // 建出"看起来空白"的键；带尾随空格的键会与同名键并存（肉眼不可分）。
+        crate::utils::text_norm::trim_in_place(&mut dto.dict_label);
+        crate::utils::text_norm::trim_opt_in_place(&mut dto.dict_label_en);
+        crate::utils::text_norm::trim_in_place(&mut dto.dict_value);
+        crate::utils::text_norm::trim_in_place(&mut dto.dict_type);
         crate::common::i18n::validate(&dto)?;
 
         let existing = self
