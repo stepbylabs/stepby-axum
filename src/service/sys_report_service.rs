@@ -360,8 +360,16 @@ fn split_emails(value: &Option<String>) -> Vec<String> {
         .collect()
 }
 
-/// 简单邮箱格式校验（含 @，且 @ 两侧非空）
-fn is_valid_email(email: &str) -> bool {
+/// 通知**收件邮箱**格式校验（宽松版，b375 改名消歧）。
+///
+/// 判据只要求 `@` 存在且两侧非空、无空白——`ops@mail` / `root@localhost` / `a@123`
+/// 是自托管 SMTP 与内网域的**正常形态**，必须放行。**跨仓契约**：与前端
+/// `emailRecipients.ts` 共用同一张用例表，由 `emailMirror.guard.test.ts` 双向钉住
+/// （两侧都不得单方面加严/放宽）。
+///
+/// 与账号/联系邮箱（`common::contact::is_valid_email`，严版：domain 必须含点）是
+/// **两条语义**，勿收口合一——收口严版会砍掉自托管合法能力，同时破坏镜像契约。
+fn is_valid_recipient_email(email: &str) -> bool {
     let at = match email.find('@') {
         Some(i) => i,
         None => return false,
@@ -987,7 +995,7 @@ impl SysReportService {
 
         if push_email == "1" {
             let emails = split_emails(receive_email);
-            if emails.is_empty() || emails.iter().any(|e| !is_valid_email(e)) {
+            if emails.is_empty() || emails.iter().any(|e| !is_valid_recipient_email(e)) {
                 return Err(ServiceError::bad_request(&crate::tr!(
                     "error.report_sub.email_invalid"
                 )));
@@ -1540,12 +1548,12 @@ mod tests {
     }
 
     #[test]
-    fn test_is_valid_email() {
-        assert!(is_valid_email("a@example.com"));
-        assert!(!is_valid_email("a b@example.com"));
-        assert!(!is_valid_email("@example.com"));
-        assert!(!is_valid_email("a@"));
-        assert!(!is_valid_email("no-at-sign"));
+    fn test_is_valid_recipient_email() {
+        assert!(is_valid_recipient_email("a@example.com"));
+        assert!(!is_valid_recipient_email("a b@example.com"));
+        assert!(!is_valid_recipient_email("@example.com"));
+        assert!(!is_valid_recipient_email("a@"));
+        assert!(!is_valid_recipient_email("no-at-sign"));
     }
 
     /// 与前端 `src/utils/emailRecipients.ts` **共用同一张用例表**（b144）。
@@ -1581,13 +1589,13 @@ mod tests {
         ];
         for email in valid {
             assert!(
-                is_valid_email(email),
+                is_valid_recipient_email(email),
                 "服务端必须接受 {email}（前端镜像也必须接受）"
             );
         }
         for email in invalid {
             assert!(
-                !is_valid_email(email),
+                !is_valid_recipient_email(email),
                 "服务端必须拒绝 {email}（前端镜像也必须拒绝）"
             );
         }

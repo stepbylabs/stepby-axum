@@ -6,6 +6,9 @@ pub mod api_contract_guard;
 pub mod auth_handler;
 pub mod common_handler;
 pub mod common_search_handler;
+/// 联系方式判据接线锁（b375）：邮箱/手机号判据定义单源 + 写入口接线计数
+#[cfg(test)]
+pub mod contact_format_guard;
 pub mod data_rule_handler;
 /// 死面与假跳板总锁（批七十四）：零调用者符号必须删除或接线，不得挂抑制静默
 #[cfg(test)]

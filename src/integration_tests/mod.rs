@@ -28,6 +28,7 @@ mod clear_fields;
 mod cluster_lock;
 mod common_handler;
 mod common_search;
+mod contact_format_b375;
 mod cors_headers;
 mod data_rule;
 mod data_scope_tenant;

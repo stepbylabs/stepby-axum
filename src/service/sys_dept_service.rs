@@ -437,6 +437,9 @@ impl SysDeptService {
         crate::utils::text_norm::trim_opt_in_place(&mut dto.email);
         crate::utils::text_norm::trim_opt_in_place(&mut dto.phone);
         crate::common::i18n::validate(&dto)?;
+        // 负责人电话按地区校验（b375）：与前端 pattern `1[3-9]\d{9}` 同一口径
+        // （部门无地区字段 => 回退 CN；None = 留空放行）。判据单源 common::contact。
+        crate::common::contact::validate_phone_by_region(&dto.phone, &None)?;
 
         let parent_id = dto.parent_id.unwrap_or(0);
         let shard_tid = if parent_id == 0 {
@@ -577,6 +580,9 @@ impl SysDeptService {
         crate::utils::text_norm::trim_opt_in_place(&mut dto.email);
         crate::utils::text_norm::trim_opt_in_place(&mut dto.phone);
         crate::common::i18n::validate(&dto)?;
+        // 负责人电话按地区校验（b375）：与前端 pattern `1[3-9]\d{9}` 同一口径
+        // （部门无地区字段 => 回退 CN；None = 留空放行）。判据单源 common::contact。
+        crate::common::contact::validate_phone_by_region(&dto.phone, &None)?;
         // 这次读只用于确定锁键。`tenant_id` 不可变（跨租户移动在锁内被拒绝），
         // 真正的存在性与防环校验仍在锁内重做——不依赖这里的快照。
         let lock_tid = self

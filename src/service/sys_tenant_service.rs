@@ -1270,6 +1270,10 @@ impl SysTenantService {
         // 排序号边界与全仓口径一致（b374）：TenantAddDto 未接 garde derive，
         // 服务层手动校验（常量单源 `common::order_num`）
         crate::common::order_num::ensure_order_num_in_range(dto.order_num)?;
+        // 联系方式判据（b375）：contact_email 严版格式 + 列宽 64；contact_phone 只钳长度 20
+        // （自由联系文本可座机——语义与账号手机号不同，见 common::contact 模块文档）。
+        crate::common::contact::ensure_contact_email(dto.contact_email.as_ref(), 64)?;
+        crate::common::contact::ensure_contact_phone_len(dto.contact_phone.as_ref(), 20)?;
         let name = dto.tenant_name.trim();
         if name.is_empty() {
             return Err(ServiceError::bad_request(&crate::tr!(
@@ -1604,6 +1608,9 @@ impl SysTenantService {
         // 排序号边界与全仓口径一致（b374）：TenantEditDto 未接 garde derive，
         // 服务层手动校验（常量单源 `common::order_num`）
         crate::common::order_num::ensure_order_num_in_range(dto.order_num)?;
+        // 联系方式判据（b375）：None = 不修改/显式清空声明 => 放行；Some 逐条校验
+        crate::common::contact::ensure_contact_email(dto.contact_email.as_ref(), 64)?;
+        crate::common::contact::ensure_contact_phone_len(dto.contact_phone.as_ref(), 20)?;
         // 显式清空声明（批次 4）：白名单校验 + 与提交值冲突检测（400），缺省为空集
         let clears = crate::common::clear_fields::resolve(&dto)?;
         let tenant = self.load_tenant(dto.tenant_id).await?;

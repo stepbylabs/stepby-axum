@@ -18,6 +18,7 @@ pub mod clear_fields;
 // 策略而不是悄悄落回默认档（立案理由见该模块文档）。
 pub mod config_policy;
 pub mod constants;
+pub mod contact;
 pub mod cron_compat;
 pub mod custom_scope;
 // 看板/用户统计各读点的结局通道（`Err` 不得折成 0 / 空集合；逐点 Option + 计数 + 首告 +
