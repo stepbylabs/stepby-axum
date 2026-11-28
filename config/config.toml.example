@@ -275,6 +275,13 @@ file_path = "logs"
 # 仅影响 stdout，文件日志恒为纯文本）
 json_stdout = false
 
+# 按日轮转日志文件的保留天数（b384；默认 30）——tracing_appender 只新建不删除，
+# 不配置此项时 logs/ 下 app.log.YYYY-MM-DD 会无限堆积。清理由内置任务
+# cleanup_expired_logs（每日 03:00 + 启动补跑 + 管理端手动触发）第六类承担；
+# 0 = 显式禁用（保留全部历史文件）。只删「文件名严格匹配 app.log.YYYY-MM-DD
+# 且日期早于保留期」的文件，目录内其它任何文件/子目录一律不动。
+file_retention_days = 30
+
 [sys_log]
 # 日志保留策略（批次十九，启动时只读配置；整段缺省 = retention_days=90 / retention_mode=delete，
 # 与存量部署零行为差异——兼容口径：新增可选段，无需迁移）

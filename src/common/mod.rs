@@ -55,6 +55,7 @@ pub mod outbound_client;
 // 出站错误响应体的读取/遮蔽/截断单一通道（"读不到"不得折成空串）
 pub mod outbound_error_body;
 // 排序号边界的单一事实源（单条编辑 garde 与批量排序入口共用同一上限，见模块文档）
+pub mod log_file;
 pub mod order_num;
 pub mod page;
 // 权限键格式的单一事实源（菜单写面与种子契约测试共用）

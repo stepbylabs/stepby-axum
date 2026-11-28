@@ -2470,14 +2470,58 @@ async fn cleanup_expired_logs_inner(
         }
     }
 
+    // 按日轮转日志**文件**（app.log.YYYY-MM-DD）按保留期清理（b384 第六类）。
+    //
+    // 背景：tracing_appender::rolling::daily 只新建不删除，logs/ 目录此前
+    // 无限堆积（同族先例：整库备份曾堆积 130+ 份/15GB+ 后才补轮转清理）。
+    // 判据与防穿越白名单单源在 common::log_file（与 monitor_log_handler
+    // 共用同一份格式判据）；retention_days=0 = 管理员显式禁用（不记失败）。
+    // 日期口径：文件名日期是 UTC（tracing_appender 内部用 UTC），today 取
+    // Utc::now().date_naive() 同源。
+    match crate::common::log_file::cleanup_expired_log_files(
+        &config.log.file_path,
+        config.log.file_retention_days,
+        chrono::Utc::now().date_naive(),
+    ) {
+        Ok(None) => {
+            tracing::info!(
+                "cleanup_expired_logs: 日志文件清理已禁用（[log].file_retention_days = 0）"
+            );
+        }
+        Ok(Some(stats)) => {
+            tracing::info!(
+                "cleanup_expired_logs: 清理轮转日志文件 {} 个（保留期内 {} 个，白名单外跳过 {} 个，删除失败 {} 个；保留 {} 天）",
+                stats.removed,
+                stats.kept,
+                stats.skipped,
+                stats.failed,
+                config.log.file_retention_days
+            );
+            // 单文件删除失败（权限/占用）不整轮置败：文件清理可下轮重试，
+            // 且与五类 DB 清理的"Err 臂必须登记"语义不同——这里 Err 只留给
+            // 目录级 I/O 失败。
+            if stats.failed > 0 {
+                failures.push(format!(
+                    "日志文件: {} 个文件删除失败（下轮重试）",
+                    stats.failed
+                ));
+            }
+        }
+        Err(e) => {
+            tracing::error!("cleanup_expired_logs: 清理日志文件失败: {}", e);
+            failures.push(format!("日志文件: {e}"));
+        }
+    }
+
     // sys_shared_kv：过期键清扫不在此任务内（b191 收口 N-189-A）。
     //
     // 批五十四曾在此计算 `let _now_ms = ...` 打算物理清扫，但该语句从未接线——
     // 一个计算后即丢弃的死变量，却让本任务Doc声称覆盖"过期共享键"。真正的清扫
     // 自批八十五起由 `shared_store::gc::spawn_shared_store_gc`（main.rs 常驻任务，
     // 每间隔执行 `cleanup_expired_shared_rows`，三方言 DELETE + 与读路径同口径）承担；
-    // redis 档 TTL 由 Redis 天然过期、本表零写入。故此处删去死代码与虚假能力声明，
-    // 本任务只折叠上面五类（oper_log/logininfor/frontend_error/audit_change/msg_send_log）的 failures。
+    // redis 档 TTL 由 Redis 天然过期、本表零写入。故此处删去死代码与虚假能力声明。
+    // b384 增补第六类（轮转日志文件）后，本任务折叠六类 failures：
+    // oper_log/logininfor/frontend_error/audit_change/msg_send_log/日志文件。
 
     retention_outcome(&failures).map_err(std::convert::Into::into)
 }
@@ -2727,8 +2771,10 @@ mod tests {
         }
     }
 
-    /// 形状锁：内层五类清理的 Err 臂必须各自 push 到 failures，且末尾走 retention_outcome；
+    /// 形状锁：内层六类清理的 Err/失败臂必须各自 push 到 failures，且末尾走 retention_outcome；
     /// 少一处 push（改回只打日志）或缺 outcome 调用 ⇒ 本测试红（防回归成恒 Ok）。
+    /// 第六类（b384 日志文件）有两条臂：目录级 I/O 失败 + 单文件删除失败计数——
+    /// 两臂语义不同（整类失败 vs 可重试的部分失败），都必须登记。
     #[test]
     fn cleanup_inner_every_err_arm_records_failure_and_folds_outcome() {
         let pv = production_view();
@@ -2741,8 +2787,8 @@ mod tests {
         let body = &pv[inner..tail];
         let push_count = body.matches("failures.push(").count();
         assert_eq!(
-            push_count, 5,
-            "五类子清理（oper_log/logininfor/frontend_error/audit_change/msg_send）的 Err 臂都必须登记失败，实际 {push_count} 处"
+            push_count, 7,
+            "七臂登记：五类 DB 清理（oper_log/logininfor/frontend_error/audit_change/msg_send）各 1 处 + 日志文件 2 处（目录级 + 文件级），实际 {push_count} 处"
         );
         assert!(
             body.contains("retention_outcome(&failures)"),

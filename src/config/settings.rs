@@ -2505,6 +2505,18 @@ pub struct LogConfig {
     /// 文件层始终使用纯文本（grep 友好）
     #[serde(default)]
     pub json_stdout: bool,
+    /// 按日轮转日志文件的保留天数（b384）。
+    ///
+    /// 背景：tracing_appender::rolling::daily 只新建不删除，`logs/` 下
+    /// `app.log.YYYY-MM-DD` 会无限堆积（同族先例：整库备份曾堆积 130+ 份
+    /// /15GB+ 后才补轮转）。清理接线在内置任务 cleanup_expired_logs 第六类。
+    /// `0 = 显式禁用`（保留全部历史文件）；默认 30 天。
+    #[serde(default = "default_log_file_retention_days")]
+    pub file_retention_days: u32,
+}
+
+fn default_log_file_retention_days() -> u32 {
+    30
 }
 
 /// 文件上传配置
@@ -3431,6 +3443,8 @@ impl Settings {
                 // 安全项，缺省 = 纯文本 = 现状；此前 from_env_only 为 true 与
                 // serde 缺省漂移（违背本文件头注释的"无环境漂移"自设原则，§5.23）。
                 json_stdout: false,
+                // b384：与 serde 缺省同源（default_log_file_retention_days = 30）
+                file_retention_days: default_log_file_retention_days(),
             },
             upload: UploadConfig::default(),
             ip_location: IpLocationConfig::default(),
@@ -3738,6 +3752,7 @@ mod tests {
                 sql_logging: false,
                 file_path: "logs".to_string(),
                 json_stdout: false,
+                file_retention_days: 30,
             },
             upload: UploadConfig::default(),
             ip_location: IpLocationConfig::default(),
@@ -4416,6 +4431,7 @@ mod tests {
                 sql_logging: false,
                 file_path: "logs".to_string(),
                 json_stdout: false,
+                file_retention_days: 30,
             },
             upload: UploadConfig::default(),
             ip_location: IpLocationConfig::default(),

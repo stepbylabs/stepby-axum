@@ -231,6 +231,7 @@ mod tests {
             level: "info".to_string(),
             sql_logging: false,
             file_path: "logs".to_string(),
+            file_retention_days: 30,
             json_stdout,
         }
     }

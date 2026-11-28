@@ -19,6 +19,7 @@ use axum::extract::{Query, State};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
+use crate::common::log_file::{is_valid_log_file_name, resolve_log_root};
 use crate::common::{AjaxResult, AppError};
 use crate::state::AppState;
 
@@ -27,44 +28,6 @@ const TAIL_READ_LIMIT_BYTES: u64 = 4 * 1024 * 1024;
 /// 返回的最大行数（默认 500，上限 2000）
 const DEFAULT_TAIL_LINES: u64 = 500;
 const MAX_TAIL_LINES: u64 = 2000;
-
-/// 日志文件名白名单（tracing_appender::rolling::daily("app.log") 按日轮转格式：app.log.YYYY-MM-DD）
-fn is_valid_log_file_name(name: &str) -> bool {
-    let trimmed = name.trim();
-    if trimmed.len() != name.len()
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains("..")
-    {
-        return false;
-    }
-    // 固定前缀 "app.log."，其后必须恰好是 YYYY-MM-DD（三段、长度 4-2-2、纯数字）
-    let prefix = "app.log.";
-    if !name.starts_with(prefix) {
-        return false;
-    }
-    let mid = &name[prefix.len()..];
-    let parts: Vec<&str> = mid.split('-').collect();
-    parts.len() == 3
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
-        && parts[0].len() == 4
-        && parts[1].len() == 2
-        && parts[2].len() == 2
-}
-
-/// 解析日志根目录为绝对路径（与日志写入使用同一 `log.file_path` 配置）
-fn resolve_log_root(log_dir: &str) -> std::path::PathBuf {
-    let dir = std::path::PathBuf::from(log_dir);
-    if dir.is_absolute() {
-        return dir;
-    }
-    // 相对路径：与 tracing_appender::rolling::daily 相同地基于进程 CWD 写入/读取
-    std::env::current_dir()
-        .map(|cwd| cwd.join(&dir))
-        .unwrap_or_else(|_| dir)
-}
 
 /// 从一行 tracing 纯文本日志中提取日志级别（找不到视为 INFO）
 fn extract_level(line: &str) -> String {
