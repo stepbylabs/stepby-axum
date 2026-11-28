@@ -2131,7 +2131,7 @@ pub struct ScimConfig {
     #[serde(default = "default_scim_disabled")]
     pub enabled: bool,
     /// SCIM Bearer Token（IdP 服务器对服务器调用的专用凭据，与用户 JWT 无关）。
-    /// enabled=true 时必须非空且 ≥32 字符（SCIM_BEARER_TOKEN 环境变量注入）。
+    /// enabled=true 时必须非空且 ≥32 字节（SCIM_BEARER_TOKEN 环境变量注入；判据按字节）。
     #[serde(default)]
     pub bearer_token: String,
     /// SCIM 凭据归属租户（v5-N2 Phase 3 收口）：该凭据 provisioning 出的用户/组
@@ -3534,7 +3534,7 @@ impl Settings {
         // 避免"只给 jwt.secret 装了闸、config_enc_key 却在长度上放行 .env.example 占位串"的不对称。
         if is_weak_secret(&self.jwt.secret) {
             anyhow::bail!(
-                "jwt.secret 不能使用弱/占位密钥（命中禁止模式），请通过环境变量 JWT_SECRET 设置真实强密钥（至少 32 字符）"
+                "jwt.secret 不能使用弱/占位密钥（命中禁止模式），请通过环境变量 JWT_SECRET 设置真实强密钥（至少 32 字节）"
             );
         }
         let db_lower = self.database.url.to_lowercase();
@@ -3545,7 +3545,7 @@ impl Settings {
         }
         if self.jwt.secret.len() < 32 {
             anyhow::bail!(
-                "jwt.secret 长度不足 32 字符，当前 {} 字符，请设置更强的密钥",
+                "jwt.secret 长度不足 32 字节，当前 {} 字节，请设置更强的密钥",
                 self.jwt.secret.len()
             );
         }
@@ -3559,7 +3559,7 @@ impl Settings {
             }
             if prev.trim().len() < 32 {
                 anyhow::bail!(
-                    "jwt.previous_secrets[{idx}] 长度不足 32 字符（当前 {} 字符），旧密钥同样需要满足强度下限",
+                    "jwt.previous_secrets[{idx}] 长度不足 32 字节（当前 {} 字节），旧密钥同样需要满足强度下限",
                     prev.trim().len()
                 );
             }
@@ -3572,7 +3572,8 @@ impl Settings {
             );
         }
         // B8：CONFIG_ENC_KEY 用于派生 AES-256-GCM 密钥（crypto.rs 以 PBKDF2/SHA256(master_key) 作 KDF）。
-        // 若显式配置但熵不足（<32 字符），派生出的密钥可被离线暴力枚举，故强制长度下限。
+        // 若显式配置但熵不足（<32 字节；判据是 `str::len()`，不是字符数），派生出的密钥
+        // 可被离线暴力枚举，故强制长度下限。
         // b183：长度之外还要走与 jwt.secret 同一份 is_weak_secret deny-list——`.env.example` 的
         // 占位串 `please-set-a-strong-random-key-at-least-32-chars-long` 长度 53 但公开可查，
         // 旧逻辑只看长度 ⇒ 占位值被当真密钥启用 AES 加密（假安全 + 离线可破）。必须先拒占位再验长度。
@@ -3586,7 +3587,7 @@ impl Settings {
             }
             if self.config_enc_key.len() < 32 {
                 anyhow::bail!(
-                    "CONFIG_ENC_KEY 长度不足 32 字符（当前 {} 字符），低熵密钥无法保证 AES-256-GCM 安全，请使用 ≥32 随机字符",
+                    "CONFIG_ENC_KEY 长度不足 32 字节（当前 {} 字节），低熵密钥无法保证 AES-256-GCM 安全，请使用 ≥32 随机字符",
                     self.config_enc_key.len()
                 );
             }
@@ -3601,7 +3602,7 @@ impl Settings {
             }
             if self.config_enc_key_previous.len() < 32 {
                 anyhow::bail!(
-                    "CONFIG_ENC_KEY_PREVIOUS 长度不足 32 字符（当前 {} 字符），轮换过渡期旧密钥同样需要满足强度下限",
+                    "CONFIG_ENC_KEY_PREVIOUS 长度不足 32 字节（当前 {} 字节），轮换过渡期旧密钥同样需要满足强度下限",
                     self.config_enc_key_previous.len()
                 );
             }
@@ -3631,7 +3632,7 @@ impl Settings {
             }
             if bt.len() < 32 {
                 anyhow::bail!(
-                    "SCIM_BEARER_TOKEN 长度不足 32 字符（当前 {} 字符），低熵令牌无法抵御枚举攻击",
+                    "SCIM_BEARER_TOKEN 长度不足 32 字节（当前 {} 字节），低熵令牌无法抵御枚举攻击",
                     bt.len()
                 );
             }

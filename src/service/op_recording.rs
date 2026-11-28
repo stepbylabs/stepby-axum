@@ -332,7 +332,7 @@ pub fn validate_step_path(path: &str) -> Result<(), &'static str> {
     if p.is_empty() {
         return Err("路径不能为空");
     }
-    if p.len() > 512 {
+    if p.chars().count() > 512 {
         return Err("路径过长（上限 512 字符）");
     }
     if !p.starts_with('/') {
@@ -1805,5 +1805,29 @@ mod tests {
         let legacy: RecordingImportDto =
             serde_json::from_str(r#"{"steps":[{"method":"GET","path":"/a"}]}"#).expect("历史件");
         assert!(legacy.steps[0].extract_json.is_none());
+    }
+
+    /// b369：步骤路径上限 512 是**字符**（文案就这么写的）。
+    ///
+    /// 修前 `p.len() > 512` 按字节判：含中文的站内路径（`/部门/报表`）170 个字就被拒，
+    /// 而文案说的是 512 字——用户怎么数都对不上。
+    #[test]
+    fn step_path_bound_counts_characters_not_bytes() {
+        let ok = format!("/{}", "华".repeat(511));
+        assert!(
+            validate_step_path(&ok).is_ok(),
+            "512 个字符（含前导 /）必须通过：{} 字节",
+            ok.len()
+        );
+        let too_long = format!("/{}", "华".repeat(512));
+        assert!(
+            validate_step_path(&too_long).is_err(),
+            "513 个字符必须超限（修前 171 个汉字就红）"
+        );
+        // 对照组：纯 ASCII 的边界行为不变（字节 == 字符）
+        let ascii = format!("/{}", "a".repeat(511));
+        assert!(validate_step_path(&ascii).is_ok());
+        let ascii_over = format!("/{}", "a".repeat(512));
+        assert!(validate_step_path(&ascii_over).is_err());
     }
 }

@@ -233,7 +233,7 @@ impl FlowGraph {
         let mut starts: Vec<&GraphNode> = Vec::new();
         let mut ends: Vec<&GraphNode> = Vec::new();
         for n in &self.nodes {
-            if n.id.is_empty() || n.id.len() > NODE_ID_MAX {
+            if n.id.is_empty() || n.id.chars().count() > NODE_ID_MAX {
                 return Err(format!("节点 id 非法（1-{NODE_ID_MAX} 字符）: {}", n.id));
             }
             if !ids.insert(n.id.as_str()) {
@@ -857,5 +857,32 @@ mod tests {
             .route_graph(&serde_json::json!({ "days": 1 }))
             .unwrap_err();
         assert!(err.contains("无可达路径"), "err={err}");
+    }
+
+    /// b369：节点 id 的上限是**字符**（文案写的就是「1-64 字符」，设计器里是人填的）。
+    ///
+    /// 修前 `n.id.len() > 64` 按字节判 ⇒ 22 个汉字（66 字节）被拒，而文案说 64 字。
+    #[test]
+    fn node_id_bound_counts_characters_not_bytes() {
+        // start 节点 id 用长中文名；end 节点与边都引用它
+        let mk = |id: &str| {
+            graph(
+                serde_json::json!([
+                    {"id": id, "type": "start"},
+                    {"id": "e", "type": "end"}
+                ]),
+                serde_json::json!([{ "from": id, "to": "e" }]),
+            )
+        };
+        // 64 个汉字 = 192 字节：修前必拒
+        let id64 = "华".repeat(64);
+        assert!(
+            FlowGraph::parse_and_validate(&mk(&id64)).is_ok(),
+            "64 个汉字必须通过（上限按字符）"
+        );
+        // 65 个汉字：必须拒，且文案点名 64
+        let id65 = "华".repeat(65);
+        let err = FlowGraph::parse_and_validate(&mk(&id65)).expect_err("65 个汉字必须超限");
+        assert!(err.contains("64"), "err={err}");
     }
 }

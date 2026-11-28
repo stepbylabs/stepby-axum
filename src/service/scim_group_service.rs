@@ -506,7 +506,7 @@ impl ScimGroupService {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ScimError::new(400, "displayName is required"))?
             .to_string();
-        if display_name.len() > 255 {
+        if display_name.chars().count() > 255 {
             return Err(ScimError::new(400, "displayName 长度须 ≤255"));
         }
         let external_id = body
@@ -516,7 +516,7 @@ impl ScimGroupService {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         if let Some(ext) = &external_id {
-            if ext.len() > 255 {
+            if ext.chars().count() > 255 {
                 return Err(ScimError::new(400, "externalId 长度须 ≤255"));
             }
             // b202：唯一索引为 uk_scim_group_tenant_external (tenant_id, external_id)
@@ -587,7 +587,7 @@ impl ScimGroupService {
             .filter(|s| !s.is_empty())
             .unwrap_or(&m.display_name)
             .to_string();
-        if display_name.len() > 255 {
+        if display_name.chars().count() > 255 {
             return Err(ScimError::new(400, "displayName 长度须 ≤255"));
         }
         let external_id = match body
@@ -596,7 +596,7 @@ impl ScimGroupService {
             .map(str::trim)
         {
             Some(ext) if !ext.is_empty() => {
-                if ext.len() > 255 {
+                if ext.chars().count() > 255 {
                     return Err(ScimError::new(400, "externalId 长度须 ≤255"));
                 }
                 if ScimGroup::find()
@@ -722,7 +722,7 @@ impl ScimGroupService {
                                     .ok_or_else(|| {
                                         ScimError::new(400, "displayName 值必须为非空字符串")
                                     })?;
-                                if dn.len() > 255 {
+                                if dn.chars().count() > 255 {
                                     return Err(ScimError::new(400, "displayName 长度须 ≤255"));
                                 }
                                 current.display_name = dn.to_string();
@@ -731,7 +731,7 @@ impl ScimGroupService {
                                 if let Some(dn) = value.get("displayName").and_then(|v| v.as_str())
                                 {
                                     let dn = dn.trim();
-                                    if dn.is_empty() || dn.len() > 255 {
+                                    if dn.is_empty() || dn.chars().count() > 255 {
                                         return Err(ScimError::new(
                                             400,
                                             "displayName 长度须 1-255",

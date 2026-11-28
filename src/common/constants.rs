@@ -68,7 +68,11 @@ pub const DROPDOWN_MAX_ROWS: u64 = 500;
 /// mmdb 文件最小合法大小（字节，1MB），小于此值视为损坏
 pub const MMDB_MIN_FILE_SIZE: usize = 1024 * 1024;
 
-/// 密码长度阈值（字符数）
+/// 密码长度阈值（**字节**，`utils::password::password_strength_score` 用 `str::len()` 判）。
+///
+/// 对 ASCII 口令字节数 == 字符数；含 CJK 的口令字节数更大、评分偏宽松（安全侧不收紧——
+/// 收紧会让存量口令的强度评分变低）。口令的强制门槛是与本常量无关的
+/// `validate_password_complexity`（必须同时含字母与数字）。
 pub const PASSWORD_LEN_MIN: usize = 8;
 pub const PASSWORD_LEN_STRONG: usize = 12;
 

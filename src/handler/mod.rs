@@ -72,6 +72,9 @@ pub mod sys_user_handler;
 pub mod sys_user_pref_handler;
 pub mod sys_web_hook_handler;
 pub mod sys_webhook_event_handler;
+/// 手写长度校验的单位锁（b369）：文本按字符、字节预算须登记
+#[cfg(test)]
+pub mod text_length_unit_guard;
 pub mod tool_gen_handler;
 pub mod totp_handler;
 pub mod upload_chunk_handler;

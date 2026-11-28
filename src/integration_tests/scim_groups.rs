@@ -826,3 +826,57 @@ async fn test_b128_group_can_be_recreated_with_same_external_id() {
         "删除是软删（审计保留）"
     );
 }
+
+/// b369：`displayName` 的上限是**字符**（`sys_scim_group.display_name VARCHAR(255)`）。
+///
+/// 修前 create / put / patch 三处都是 `display_name.len() > 255`（字节）：86 个汉字就被拒，
+/// 而列宽、管理端提示说的都是 255。本用例走真实 SCIM 端点双向钉：255 个汉字必须 201 且回读
+/// 完整，256 个必须 400（不是 500、也不是静默截断）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scim_group_display_name_bound_counts_characters() {
+    let ctx = scim_ctx().await;
+
+    // ① 边界内：255 个汉字 = 765 字节，列按字符收得下
+    let at_limit = "华".repeat(255);
+    let gid = create_group_via_api(&ctx, &at_limit, &[]).await;
+    let (status, _, body) = raw_get(
+        &ctx.app,
+        ctx.peer_ip,
+        &format!("/scim/v2/Groups/{gid}"),
+        &scim_headers(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let got = json_of(&body)["displayName"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        got.chars().count(),
+        255,
+        "回读的 displayName 必须是完整 255 个字符（不能被按字节截断）"
+    );
+    assert_eq!(got, at_limit, "回读内容必须与提交逐字相同");
+
+    // ② 越界 1 个字符：必须可判定的 400
+    let over = "华".repeat(256);
+    let body = serde_json::json!({
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+        "displayName": over,
+        "members": [],
+    });
+    let (status, _, resp) = raw_post(
+        &ctx.app,
+        ctx.peer_ip,
+        "/scim/v2/Groups",
+        &body.to_string(),
+        &scim_headers(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "256 个汉字必须 400（修前 86 个汉字就 400）：{}",
+        String::from_utf8_lossy(&resp)
+    );
+}

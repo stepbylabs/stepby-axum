@@ -456,7 +456,7 @@ impl ScimService {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ScimError::new(400, "userName is required"))?
             .to_string();
-        if user_name.len() < 2 || user_name.len() > 30 {
+        if user_name.chars().count() < 2 || user_name.chars().count() > 30 {
             return Err(ScimError::new(400, "userName 长度须在 2-30 之间"));
         }
         // 唯一性（含软删占用，client_id 同款语义 v2-K4）
@@ -491,7 +491,7 @@ impl ScimService {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         if let Some(ext) = &external_id {
-            if ext.len() > 255 {
+            if ext.chars().count() > 255 {
                 return Err(ScimError::new(400, "externalId 长度须 ≤255"));
             }
             if Self::external_id_owner(self.db(), self.tenant_id, ext)
@@ -587,7 +587,7 @@ impl ScimService {
         self_id: i64,
     ) -> Result<(), ScimError> {
         let Some(ext) = ext else { return Ok(()) };
-        if ext.len() > 255 {
+        if ext.chars().count() > 255 {
             return Err(ScimError::new(400, "externalId 长度须 ≤255"));
         }
         if Self::external_id_owner(self.db(), self.tenant_id, ext)
