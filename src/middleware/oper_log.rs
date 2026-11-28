@@ -920,47 +920,92 @@ fn compute_field_diff(before: &serde_json::Value, after: &serde_json::Value) -> 
     safe_truncate(&s, MAX_LOG_FIELD_LEN)
 }
 
-/// 判断字段名是否为敏感字段（与 sanitize_value 的脱敏类别保持一致）
-fn is_sensitive_key(key: &str) -> bool {
+/// 敏感键的**分类**：脱敏方式的单一判据来源（b371）
+///
+/// 为什么必须是分类而不是布尔：脱敏有三种"力度"（整值 `***` / 保留首尾的掩码 / 不动），
+/// 一个键同时像两类时（`secretPhone`）只有**一处**能回答该用哪种。b144 立过案：
+/// `is_sensitive_key`（布尔）与 `sanitize_value`（内联四组布尔）是同一判据的两份副本，
+/// 两份名单没同批扩，于是 `oldPassword` 在兜底名单里、主路径反而不脱敏。
+/// b371 把两份合成本函数，`sanitize_value` 只做"按类别派发"，不再自己写判据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SensitiveKind {
+    /// 整值替换 `***`：凭据材料，以及无法"部分保留"却又能反查到人的 PII（昵称/头像）
+    Token,
+    Phone,
+    IdCard,
+    Email,
+    BankCard,
+}
+
+/// 名字像凭据、但**值不是秘密**的字段：精确名豁免（先于子串判据）
+///
+/// `idTokenAlg` 的值是 JWT 签名算法名（`RS256`）。审计里正是靠它排障"算法被悄悄改弱"，
+/// 而 `contains("token")` 会把它整值抹成 `***`——把排障信息毁掉同样是缺陷（C.9 的另一半）。
+/// 豁免必须是**精确名**：`idToken` 本身是凭据，要继续被抹。
+const NON_SECRET_EXACT_NAMES: &[&str] = &["idtokenalg"];
+
+/// 判断字段名是否为敏感字段，并给出脱敏类别
+///
+/// 优先序固定为 Token → Phone → IdCard → Email → BankCard：凭据材料一个字符都不能留，
+/// 所以"同时命中两类"时整值抹掉永远优先（旧实现里 `sanitize_value` 用的是同一顺序，
+/// 但写在四组内联布尔里，任何一处调整都会与 `is_sensitive_key` 分叉）。
+fn classify_sensitive_key(key: &str) -> Option<SensitiveKind> {
     let lower = key.to_lowercase();
-    lower.contains("phone")
-        || lower.contains("mobile")
-        || lower.contains("idcard")
-        // b144：本函数上方的注释一直声称覆盖 `id_card`，但 `contains("idcard")`
-        // 对 `id_card`（多一个下划线）**结构上不成立**——蛇形列名是 sea-orm 实体侧的
-        // 线上形状，于是 `{"id_card":"110101199001011234"}` 原样进审计。
-        // 这是"注释与事实相反"的又一例，见台账 b144 取证段。
-        || lower.contains("id_card")
-        || lower.contains("idno")
-        || lower.contains("email")
-        || lower.contains("bankcard")
-        || lower.contains("cardnumber")
-        || lower.contains("bank_card")
-        || lower.contains("card_number")
-        // PII 补漏：昵称与头像 URL 同样是个人标识（详见 `sanitize_value` 同名分支注释）
-        || lower.contains("nickname")
-        || lower.contains("nick_name")
-        || lower.contains("avatar")
-        || lower.contains("token")
-        // b144：此前是 `lower == "password"` 精确匹配，而改密请求体的键是
-        // `oldPassword` / `newPassword` / `confirmPassword` —— 三个都不是 `password`，
-        // 于是**明文旧密码与新密码原样落进 `sys_oper_log.oper_param`**（实测取证见台账）。
-        // 判据取"名字里带 password/passwd 的就是口令材料"，而不是"恰好叫 password"。
-        // 刻意不放宽 `pwd`：本仓 `pwd_update_time` / `must_change_pwd` 是排障要用的
-        // 时间与标志位，精确匹配即可（C.9"不得误伤排障必需信息"）。
+    if NON_SECRET_EXACT_NAMES.contains(&lower.as_str()) {
+        return None;
+    }
+    if lower.contains("token")
+        // b144：口令类键是 `oldPassword` / `newPassword` 这类带前后缀的形状，
+        // 精确匹配等于没匹配。刻意不放宽 `pwd`：`pwd_update_time` / `must_change_pwd`
+        // 是排障要用的时间与标志位，精确匹配即可（C.9"不得误伤排障必需信息"）。
         || lower.contains("password")
         || lower.contains("passwd")
         || lower == "pwd"
         || lower == "salt"
-        // 同样从精确放宽到包含：`access_key_secret` / `app_secret` / `client_secret`
-        // 都是凭据材料，名字里带 secret 就不是排障字段。
         || lower.contains("secret")
+        // b371：第三方许可密钥（MaxMind）与对象存储访问键同属凭据材料。
+        // 修前 `maxmindLicenseKey` 三份名单**全不命中** ⇒ 明文落 `sys_oper_log.oper_param`，
+        // 而 `sys_oper_log` 是跨租户可读面，等于把付费密钥交给所有能看日志的人。
+        || lower.contains("license_key")
+        || lower.contains("licensekey")
+        || lower.contains("access_key")
+        || lower.contains("accesskey")
         // 短信通用网关的鉴权头值就叫 `auth_value`（`SmsChannelConfig`），
-        // 它既不含 token 也不含 secret，此前完全在名单外。
+        // 它既不含 token 也不含 secret，早前完全在名单外。
         || lower.contains("auth_value")
         || lower.contains("authvalue")
         || lower.contains("apikey")
         || lower.contains("api_key")
+        // 昵称与头像 URL 同为个人标识：改昵称的审计 `oper_diff` 会留下明文昵称，
+        // 主体身份可从审计反查，使"匿名化 / 被遗忘权"形同虚设。
+        || lower.contains("nickname")
+        || lower.contains("nick_name")
+        || lower.contains("avatar")
+    {
+        return Some(SensitiveKind::Token);
+    }
+    if lower.contains("phone") || lower.contains("mobile") {
+        return Some(SensitiveKind::Phone);
+    }
+    if lower.contains("idcard") || lower.contains("id_card") || lower.contains("idno") {
+        return Some(SensitiveKind::IdCard);
+    }
+    if lower.contains("email") {
+        return Some(SensitiveKind::Email);
+    }
+    if lower.contains("bankcard")
+        || lower.contains("cardnumber")
+        || lower.contains("bank_card")
+        || lower.contains("card_number")
+    {
+        return Some(SensitiveKind::BankCard);
+    }
+    None
+}
+
+/// 布尔视图（`classify_sensitive_key` 的派生物，不是第二份判据）
+fn is_sensitive_key(key: &str) -> bool {
+    classify_sensitive_key(key).is_some()
 }
 
 /// 字符串模式（整体不是合法 JSON 时的兜底通道）使用的**精确键名**名单。
@@ -1015,6 +1060,25 @@ const SENSITIVE_FLAT_KEYS: &[&str] = &[
     "secret",
     "apiKey",
     "api_key",
+    // b371：补齐"判据认、名单没认"的键。兜底路径是**精确拼写匹配**，所以判断据改对了
+    // 并不能覆盖非 JSON 体——两份必须同时有。下面的闭合测试（DTO 敏感字段 ⊆ 本表）
+    // 就是为了让这条纪律不再靠人记。
+    "contactPhone",
+    "contactEmail",
+    "emailNotify",
+    "notifyEmail",
+    "pushEmail",
+    "receiveEmail",
+    "tokenUrl",
+    "tokenHashes",
+    // 第三方许可密钥与对象存储访问键：修前**三份名单全不命中**，
+    // `PUT /monitor/ip-location/config` 的请求体让 MaxMind 付费密钥明文进审计。
+    "licenseKey",
+    "license_key",
+    "maxmindLicenseKey",
+    "maxmind_license_key",
+    "accessKey",
+    "access_key",
 ];
 
 /// 请求参数脱敏失败（已改写却序列化不回来）时使用的占位串。
@@ -1076,6 +1140,13 @@ pub(crate) fn sanitize_param(s: String) -> String {
             while let Some(rel) = result[from..].find(pat) {
                 let value_start = from + rel + pat.len();
                 let Some(end) = result[value_start..].find('"') else {
+                    // b371：截断恰好落在**值的中间**（末字段没有闭合引号）。旧实现
+                    // `break` 掉，把这一段没闭合的值原样留在审计里——而"超长被截断"
+                    // 正是本兜底路径存在的原因，等于最该抹的那一格反而最常漏。
+                    // 值没有闭合引号 ⇒ 去掉尾部（从 value_start 到末尾全是这个值）
+                    // 再补 `***`，方向与 fail-closed 一致：宁可多抹，不留半截。
+                    result.truncate(value_start);
+                    result.push_str("***");
                     break;
                 };
                 result = format!(
@@ -1258,69 +1329,44 @@ fn sanitize_value(v: &mut serde_json::Value) {
             // 收集需要脱敏的 key（避免在迭代中修改）
             let keys: Vec<String> = map.keys().cloned().collect();
             for k in keys {
-                let lower = k.to_lowercase();
-                let need_mask_phone = lower.contains("phone") || lower.contains("mobile");
-                // P0-33 改进：idNo 也走身份证掩码
-                // b144：蛇形 `id_card` 与 `is_sensitive_key` 同步补入（同一漏项两侧都缺）。
-                let need_mask_idcard =
-                    lower.contains("idcard") || lower.contains("id_card") || lower.contains("idno");
-                // P0-33 改进：新增 email 掩码
-                let need_mask_email = lower.contains("email");
-                // P0-33 改进：新增银行卡号掩码
-                let need_mask_bankcard = lower.contains("bankcard")
-                    || lower.contains("cardnumber")
-                    || lower.contains("bank_card")
-                    || lower.contains("card_number");
-                // P0-33 改进：salt/secret/apiKey 等同 token 处理（全替换 ***）
-                let need_mask_token = lower.contains("token")
-                    // b144：与 `is_sensitive_key` 同步放宽——口令类键是
-                    // `oldPassword` / `newPassword` 这类带前后缀的形状，精确匹配等于没匹配。
-                    || lower.contains("password")
-                    || lower.contains("passwd")
-                    || lower == "pwd"
-                    || lower == "salt"
-                    || lower.contains("secret")
-                    || lower.contains("auth_value")
-                    || lower.contains("authvalue")
-                    || lower.contains("apikey")
-                    || lower.contains("api_key")
-                    // PII 补漏（本轮）：昵称与头像 URL 同为个人标识，此前遗漏 ⇒ 改昵称的审计
-                    // `oper_diff` 会留下明文昵称、响应体也会回显，主体身份可从审计反查，
-                    // 使"匿名化 / 被遗忘权"形同虚设。整字段替换 `***`（昵称保留部分字符
-                    // 无意义，不像手机号可保留前 3 后 4）。
-                    || lower.contains("nickname")
-                    || lower.contains("nick_name")
-                    || lower.contains("avatar");
-                if need_mask_token {
+                // b371：判据只有 `classify_sensitive_key` 一处，本函数只做"按类别派发"。
+                // 改造前这里有四组内联布尔（need_mask_phone/idcard/email/bankcard/token），
+                // 与 `is_sensitive_key` 是同一判据的两份副本——任何一处改了另一处不动，
+                // 就是 b144 的 `oldPassword` 漏网形态。
+                let Some(kind) = classify_sensitive_key(&k) else {
+                    // 非敏感键继续下降：字段名不在名单 ≠ 值里没有秘密（见下方 String 分支）
                     if let Some(val) = map.get_mut(&k) {
-                        *val = serde_json::Value::String("***".to_string());
+                        sanitize_value(val);
                     }
-                } else if need_mask_phone {
-                    if let Some(val) = map.get_mut(&k)
-                        && let Some(s) = val.as_str()
-                    {
-                        *val = serde_json::Value::String(mask_phone(s));
+                    continue;
+                };
+                let Some(val) = map.get_mut(&k) else {
+                    continue;
+                };
+                match kind {
+                    // 整值抹掉：对任何 JSON 类型都成立（连对象/数组的结构也不留）
+                    SensitiveKind::Token => *val = serde_json::Value::String("***".to_string()),
+                    // 掩码类只对字符串生效：数字/布尔/对象保持原样（与改造前同口径）
+                    SensitiveKind::Phone => {
+                        if let Some(s) = val.as_str() {
+                            *val = serde_json::Value::String(mask_phone(s));
+                        }
                     }
-                } else if need_mask_idcard {
-                    if let Some(val) = map.get_mut(&k)
-                        && let Some(s) = val.as_str()
-                    {
-                        *val = serde_json::Value::String(mask_idcard(s));
+                    SensitiveKind::IdCard => {
+                        if let Some(s) = val.as_str() {
+                            *val = serde_json::Value::String(mask_idcard(s));
+                        }
                     }
-                } else if need_mask_email {
-                    if let Some(val) = map.get_mut(&k)
-                        && let Some(s) = val.as_str()
-                    {
-                        *val = serde_json::Value::String(mask_email(s));
+                    SensitiveKind::Email => {
+                        if let Some(s) = val.as_str() {
+                            *val = serde_json::Value::String(mask_email(s));
+                        }
                     }
-                } else if need_mask_bankcard {
-                    if let Some(val) = map.get_mut(&k)
-                        && let Some(s) = val.as_str()
-                    {
-                        *val = serde_json::Value::String(mask_bankcard(s));
+                    SensitiveKind::BankCard => {
+                        if let Some(s) = val.as_str() {
+                            *val = serde_json::Value::String(mask_bankcard(s));
+                        }
                     }
-                } else if let Some(val) = map.get_mut(&k) {
-                    sanitize_value(val);
                 }
             }
         }
@@ -1608,6 +1654,211 @@ mod tests {
             "扁平名单条数异常少（{}），对账可能已空跑",
             SENSITIVE_FLAT_KEYS.len()
         );
+    }
+
+    /// 把 DTO 字段名转成线上（serde）拼写：`rename_all = "camelCase"` 时下划线转驼峰。
+    fn to_camel(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut upper = false;
+        for c in s.chars() {
+            if c == '_' {
+                upper = true;
+                continue;
+            }
+            if upper {
+                out.extend(c.to_uppercase());
+                upper = false;
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// 从一个生产文件里抽出「DTO 中会被判敏感的字段名（线上拼写）」
+    ///
+    /// 采集面刻意只认请求体形态的结构体（`*Dto` / `*Body` / `*Payload` / `*Request` / `*Form`）：
+    /// 实体的 `pub` 字段不是"用户提交的键"，把它们算进来会让登记表膨胀到不可维护。
+    fn dto_sensitive_fields(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let bytes = text.as_bytes();
+        for (idx, _) in text.match_indices("pub struct ") {
+            let rest = &text[idx + "pub struct ".len()..];
+            let Some(name_end) = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')) else {
+                continue;
+            };
+            let name = &rest[..name_end];
+            let is_body = ["Dto", "Body", "Payload", "Request", "Form"]
+                .iter()
+                .any(|s| name.ends_with(s));
+            if !is_body {
+                continue;
+            }
+            let Some(open_rel) = text[idx..].find('{') else {
+                continue;
+            };
+            let open = idx + open_rel;
+            let mut depth = 0usize;
+            let mut end = None;
+            for (i, ch) in text[open..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(open + i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(end) = end else { continue };
+            let body = &text[open..end];
+            // 属性块在结构体声明之前：`#[serde(rename_all = "camelCase")]`
+            let attr_start = idx.saturating_sub(400);
+            let attrs = &text[attr_start..idx];
+            let camel = attrs.contains("rename_all = \"camelCase\"");
+            for line in body.lines() {
+                let t = line.trim();
+                let Some(rest) = t.strip_prefix("pub ") else {
+                    continue;
+                };
+                let Some(colon) = rest.find(':') else {
+                    continue;
+                };
+                let fname = rest[..colon].trim();
+                if fname.is_empty() || !fname.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    continue;
+                }
+                let wire = if camel {
+                    to_camel(fname)
+                } else {
+                    fname.to_string()
+                };
+                if classify_sensitive_key(&wire).is_some() {
+                    out.push(wire);
+                }
+            }
+            let _ = bytes;
+        }
+        out
+    }
+
+    /// b371（闭合腿）：**DTO 里被判敏感的字段名，必须出现在兜底名单里**。
+    ///
+    /// 兜底路径（JSON 解不开的截断体 / form-encoded）是**精确拼写匹配**——判据认了而名单
+    /// 没补，那条路照样明文落库。已有的 `flat_list_keys_are_recognized_by_the_other_two`
+    /// 只钉了「名单 ⊆ 判据」，漏的正是「判据 ⊋ 名单」这另一半（b371 立项时实测：
+    /// `contactEmail` / `notifyEmail` / `maxmindLicenseKey` 等 9 个键正是这么漏的）。
+    #[test]
+    fn every_sensitive_dto_field_is_in_the_flat_list() {
+        use crate::common::prod_scan::{self, Comments, Scan};
+        let cfg = Scan {
+            strip_test_code: true,
+            comments: Comments::Blank,
+            exclude: &[],
+            ..Default::default()
+        };
+        let mut missing: Vec<String> = Vec::new();
+        let mut scanned = 0usize;
+        for rel in prod_scan::rel_paths("src") {
+            if rel.contains("integration_tests") {
+                continue;
+            }
+            let f = prod_scan::prod_file(&rel, &cfg);
+            if f.lines.is_empty() {
+                continue;
+            }
+            for wire in dto_sensitive_fields(&f.text()) {
+                scanned += 1;
+                if !SENSITIVE_FLAT_KEYS.contains(&wire.as_str()) {
+                    missing.push(format!("{rel}: {wire}"));
+                }
+            }
+        }
+        // 采集面自证：扫不到东西时上面的断言会恒真
+        assert!(
+            scanned >= 15,
+            "采集面塌了：只扫到 {scanned} 个敏感 DTO 字段（阈值 15）"
+        );
+        assert!(
+            missing.is_empty(),
+            "这些 DTO 字段被判敏感却没进兜底名单——截断体/form-encoded 路径会明文落审计：\n{}",
+            missing.join("\n")
+        );
+    }
+
+    /// b371：`sanitize_value` 不得重新长出内联键判据（判据的第三份副本）。
+    ///
+    /// 改造前它是四组 `lower.contains(…)` 布尔，与 `is_sensitive_key` 是同一判据的两份
+    /// 实现；b144 的 `oldPassword` 漏网正是"改了一处、另一处不动"。判据取窄：
+    /// 函数体里出现 `lower.contains(` 或 `lower ==` 即红——只能调 `classify_sensitive_key`。
+    #[test]
+    fn sanitize_value_must_delegate_instead_of_re_deciding() {
+        let body = crate::common::prod_scan::fn_body(
+            include_str!("oper_log.rs"),
+            "fn sanitize_value(v: &mut serde_json::Value)",
+        )
+        .expect("sanitize_value 必须存在（签名改了要同步本锁）");
+        for banned in ["lower.contains(", "lower =="] {
+            assert!(
+                !body.contains(banned),
+                "sanitize_value 里出现内联判据 `{banned}`——判据必须只在 classify_sensitive_key"
+            );
+        }
+        assert!(
+            body.contains("classify_sensitive_key(&k)"),
+            "sanitize_value 必须按 classify_sensitive_key 派发"
+        );
+        // 控制组：把内联判据塞回合成文本，判据必须能抓到
+        let regressed = "fn sanitize_value(v: &mut serde_json::Value) {\n    let lower = k.to_lowercase();\n    if lower.contains(\"token\") {}\n}\n";
+        let body2 = crate::common::prod_scan::fn_body(regressed, "fn sanitize_value").unwrap();
+        assert!(
+            body2.contains("lower.contains("),
+            "夹具失效：合成文本里没有内联判据"
+        );
+    }
+
+    /// b371 行为面：MaxMind 许可密钥与联系人邮箱不得进审计；排障用的算法名不得被误伤。
+    ///
+    /// 立案时的实测反例：`PUT /monitor/ip-location/config` 的请求体键是
+    /// `maxmindLicenseKey`——`phone/mobile/idcard/email/bankcard/token/password/secret/…`
+    /// **一条都不命中**，于是付费许可密钥明文写进 `sys_oper_log.oper_param`
+    /// （该表是跨租户可读面）。
+    #[test]
+    fn license_key_and_contact_email_never_reach_the_audit_row() {
+        let param = r#"{"updateSource":"maxmind","maxmindAccountId":"123456","maxmindLicenseKey":"MmLicKey-PLAINTEXT","contactEmail":"owner@example.com","idTokenAlg":"RS256","autoUpdateEnabled":true}"#;
+        let out = sanitize_param(param.to_string());
+        assert!(
+            !out.contains("MmLicKey-PLAINTEXT"),
+            "许可密钥不得进审计，实际: {out}"
+        );
+        assert!(
+            !out.contains("owner@example.com"),
+            "联系人邮箱必须按邮箱掩码，实际: {out}"
+        );
+        // 对照组：设备号与算法名是排障必需信息，不得被抹（C.9 的另一半）
+        assert!(out.contains("123456"), "账号 ID 不是秘密，不得误伤: {out}");
+        assert!(
+            out.contains("RS256"),
+            "`idTokenAlg` 的值是算法名不是凭据，不得误伤: {out}"
+        );
+    }
+
+    /// b371 行为面：截断恰好落在值的中间时，**尾部半截值也必须抹掉**。
+    ///
+    /// 旧实现在"值没有闭合引号"时直接 `break`，把这一段没闭合的值原样留在审计里；
+    /// 而"超长被截断"正是这条兜底路径存在的理由——最该抹的那一格反而最常漏。
+    #[test]
+    fn truncated_tail_value_is_masked_instead_of_leaked() {
+        let cut = r#"{"maxmindLicenseKey":"MmLicKey-PLAINTEXT-TAIL"#;
+        let out = sanitize_param(cut.to_string());
+        assert!(
+            !out.contains("MmLicKey-PLAINTEXT-TAIL"),
+            "截断体里没闭合的密钥值不得残留，实际: {out}"
+        );
+        assert!(out.contains("***"), "必须替换为 ***，实际: {out}");
     }
 
     /// 真实改密载荷：口令三键必须全部消失，而非口令字段不得被连带抹掉。

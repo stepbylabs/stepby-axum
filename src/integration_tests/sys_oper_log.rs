@@ -1247,3 +1247,57 @@ async fn it_retention_cleanup_is_mutually_exclusive() {
         .expect("释放锁后清理应成功");
     assert!(affected >= 1, "释放锁后应真正删除过期行，实际: {affected}");
 }
+
+/// b371：IP 库配置端点的 MaxMind 许可密钥**全链路**不得进审计。
+///
+/// 单测（`middleware::oper_log`）只能证明 `sanitize_param` 这个函数认识 `license_key`；
+/// 「真实请求 → 中间件采集 body → 脱敏 → 落库」整条链上任何一环自作主张（例如快照
+/// 通道直接放原文、或列表序列化另走一路）只有真实 app 栈才看得见。
+/// 立案时实测修前形态：`PUT /system/ipLocation/config` 的请求体键是
+/// `maxmindLicenseKey`——三份敏感名单一条都不命中，付费密钥明文进
+/// `sys_oper_log.oper_param`（该表跨租户可读）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn it_ip_location_license_key_never_reaches_oper_param() {
+    let ctx = TestContext::new().await;
+    let before = operlog_count_by_url(&ctx, "/system/ipLocation/config").await;
+
+    let v = ctx
+        .put_json(
+            "/system/ipLocation/config",
+            serde_json::json!({
+                "updateSource": "maxmind",
+                "maxmindAccountId": "it-acct-123456",
+                "maxmindLicenseKey": "MmLicKey-PLAINTEXT-IT",
+                "autoUpdateEnabled": false,
+                "clearCredentials": false
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+
+    let oper_id = wait_operlog_by_url_n(&ctx, "/system/ipLocation/config", before + 1).await;
+    let v = ctx
+        .get_json("/monitor/operlog/list?pageNum=1&pageSize=50")
+        .await;
+    let row = v["rows"]
+        .as_array()
+        .expect("rows 应为数组")
+        .iter()
+        .find(|r| r["operId"].as_i64() == Some(oper_id))
+        .expect("刚落库的审计行必须可读");
+    let param = row["operParam"].as_str().unwrap_or_default();
+
+    assert!(
+        !param.contains("MmLicKey-PLAINTEXT-IT"),
+        "许可密钥明文不得进 oper_param，实际: {param}"
+    );
+    assert!(
+        param.contains("***"),
+        "密钥位必须替换为 ***（而不是整段丢弃），实际: {param}"
+    );
+    // 对照组：非秘密字段必须留存——排障时仍能看出保存的是哪个源、哪个账号
+    assert!(
+        param.contains("maxmind"),
+        "updateSource 是排障必需信息，不得被连带抹掉: {param}"
+    );
+}
