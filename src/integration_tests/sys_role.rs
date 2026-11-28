@@ -6,6 +6,7 @@
 //! - 角色部门树
 
 use super::TestContext;
+use crate::service::sys_role_service::RoleQueryDto;
 use axum::http::Method;
 
 /// 角色列表分页查询 + 详情。
@@ -792,5 +793,39 @@ async fn test_role_list_create_time_filter() {
         v["code"].as_i64(),
         Some(400),
         "非法日期应业务码 400，实际: {v}"
+    );
+
+    // ④ 导出链路与列表同源：导出走 xlsx 二进制（测试里不解析 zip），
+    // 直接断言服务层结果——同一 2000 年窗口必须 0 行，无窗口时必须命中 1 行。
+    // 这是"筛完导出拿到全量"那个缺陷的**导出侧**判据，不能只靠列表覆盖。
+    let export_dto = |window: bool| -> RoleQueryDto {
+        let mut v = serde_json::json!({ "roleKey": "it_role_window" });
+        if window {
+            v["params[beginTime]"] = serde_json::json!("2000-01-01");
+            v["params[endTime]"] = serde_json::json!("2000-01-02");
+        }
+        serde_json::from_value(v).expect("导出查询 DTO 应可构造")
+    };
+    let rows = ctx
+        .state
+        .role_service
+        .export_roles(export_dto(true), Some(1), None)
+        .await
+        .expect("导出查询应成功");
+    assert!(
+        rows.is_empty(),
+        "导出也必须应用 2000 年窗口（旧实现丢参数 ⇒ 这里会拿到全量行）"
+    );
+    let rows = ctx
+        .state
+        .role_service
+        .export_roles(export_dto(false), Some(1), None)
+        .await
+        .expect("导出查询应成功");
+    assert_eq!(
+        rows.len(),
+        1,
+        "无窗口时导出应命中新建角色，实际 {} 行",
+        rows.len()
     );
 }
