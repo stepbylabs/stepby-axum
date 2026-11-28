@@ -106,6 +106,7 @@ error:
     provider_type_invalid: 登录提供商类型无效：%{provider_type}
     enabled_invalid: "enabled 必须为 0(停用) 或 1(启用)"
     client_id_required: client_id 不能为空
+    provider_url_invalid: "%{field} 必须是合法的 http(s) 绝对地址"
     provider_code_exists: 提供商编码已存在
     provider_disabled: 该登录方式已停用
     code_missing: 缺少授权码 (code)

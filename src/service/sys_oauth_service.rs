@@ -494,15 +494,70 @@ impl SysOauthService {
         Ok(ProviderVo::from_model(&model))
     }
 
+    /// b376：provider 四个 URL 字段的写侧格式闸（add/edit 共用唯一接线点）。
+    ///
+    /// 缺陷形状（同语义不同判据，b374 模式）：全仓其它 URL 出口全部有闸——
+    /// webhook/im/sms/http_debug 走 [`crate::common::ssrf`] 双层校验（写侧+外呼侧），
+    /// SSO 客户端走 scheme+host 校验——唯独本字段族只有 garde 长度 ⇒
+    /// `javascript:alert(1)`、`ftp://x`、纯文本都能存，直到登录时才炸（配置期无法发现）。
+    /// 消费链路：`authorize_url` 在 `begin_oauth` 被**原样拼进浏览器重定向**；
+    /// `token_url`/`user_info_url` 是登录时的服务端出站请求；`redirect_uri` 非空时
+    /// 原样发给 IdP 并参与回调匹配。
+    ///
+    /// 刻意**不做 SSRF 主机限制**（与 webhook 不同档）：自托管内网 IdP
+    /// （`http://192.168.1.10:8080/realms/...`）是合法能力——b375 教训「校验收口
+    /// 不得砍掉自托管路径」；本闸只保证「存得下的就是能解析的 http(s) 绝对地址」。
+    ///
+    /// 语义细节：
+    /// - 归一化：四个字段 trim 后**回写 dto**（`begin_oauth` 拼 `authorize_url`
+    ///   取原值无 trim，带首尾空白的存储值会产出垃圾重定向地址）；
+    /// - `authorize_url`/`token_url`/`user_info_url`：必填（与前端 required 同承诺）；
+    /// - `redirect_uri`：可空（空 = 按请求 host 自动解析，见 `resolve_redirect_uri`）；
+    ///   非空必须同样合法；
+    /// - 内嵌空白一律拒（`https://exa mple.com` 在 `Url::parse` 即失败，错误点名字段）。
+    fn validate_provider_urls(dto: &mut ProviderUpsertDto) -> Result<(), ServiceError> {
+        for (field, required, value) in [
+            ("authorize_url", true, &mut dto.authorize_url),
+            ("token_url", true, &mut dto.token_url),
+            ("user_info_url", true, &mut dto.user_info_url),
+            ("redirect_uri", false, &mut dto.redirect_uri),
+        ] {
+            *value = value.trim().to_string();
+            if value.is_empty() {
+                if required {
+                    return Err(ServiceError::bad_request(&crate::tr!(
+                        "error.oauth.provider_url_invalid",
+                        field = field
+                    )));
+                }
+                continue;
+            }
+            let ok = (value.starts_with("http://") || value.starts_with("https://"))
+                && !value.chars().any(char::is_whitespace)
+                && url::Url::parse(value)
+                    .ok()
+                    .is_some_and(|u| !u.host_str().unwrap_or_default().is_empty());
+            if !ok {
+                return Err(ServiceError::bad_request(&crate::tr!(
+                    "error.oauth.provider_url_invalid",
+                    field = field
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// 新增提供商（tenant_id 取操作者租户：平台建平台级，租户建租户专属）
     pub async fn add_provider(
         &self,
-        dto: ProviderUpsertDto,
+        mut dto: ProviderUpsertDto,
         operator: &str,
         operator_tid: i64,
     ) -> Result<ProviderVo, ServiceError> {
         crate::common::i18n::validate(&dto)?;
         validate_provider_type(&dto.provider_type)?;
+        // b376：URL 格式闸（归一化 trim + scheme/host 校验），add/edit 唯一判据
+        Self::validate_provider_urls(&mut dto)?;
         if self
             .provider_repo
             .exists_by_code(&dto.provider_code)
@@ -544,12 +599,14 @@ impl SysOauthService {
     /// 修改提供商（operator_tid≠0 时校验归属）
     pub async fn edit_provider(
         &self,
-        dto: ProviderUpsertDto,
+        mut dto: ProviderUpsertDto,
         operator: &str,
         operator_tid: i64,
     ) -> Result<ProviderVo, ServiceError> {
         crate::common::i18n::validate(&dto)?;
         validate_provider_type(&dto.provider_type)?;
+        // b376：URL 格式闸（与 add 同一判据，编辑存量行也不放行坏地址）
+        Self::validate_provider_urls(&mut dto)?;
         let provider_id = dto.provider_id.ok_or_else(|| {
             ServiceError::bad_request(&crate::tr!("error.oauth.provider_id_invalid"))
         })?;
@@ -1710,6 +1767,156 @@ mod tests {
         assert!(validate_provider_type("github").is_ok());
         assert!(validate_provider_type("oidc").is_ok());
         assert!(validate_provider_type("wechat").is_err());
+    }
+
+    /// b376 用例表：URL 格式闸的边界（先表后码——严版判据的历史漏判全靠用例先红抓出）
+    fn url_dto(authorize: &str, token: &str, userinfo: &str, redirect: &str) -> ProviderUpsertDto {
+        ProviderUpsertDto {
+            provider_id: None,
+            provider_code: "c".into(),
+            provider_name: "n".into(),
+            provider_type: "oidc".into(),
+            client_id: "cid".into(),
+            client_secret: "sec".into(),
+            authorize_url: authorize.into(),
+            token_url: token.into(),
+            user_info_url: userinfo.into(),
+            scope: "openid".into(),
+            redirect_uri: redirect.into(),
+            auto_create_user: None,
+            enabled: None,
+            display_order: None,
+            remark: None,
+        }
+    }
+
+    #[test]
+    fn test_provider_urls_accept_https_http_and_trim() {
+        // https 公网 IdP + trim 归一化（首尾空白不落库）
+        let mut dto = url_dto(
+            "  https://sso.example.com/authorize  ",
+            "https://sso.example.com/token",
+            "https://sso.example.com/userinfo",
+            " http://localhost:80/oauth-login ",
+        );
+        assert!(SysOauthService::validate_provider_urls(&mut dto).is_ok());
+        assert_eq!(dto.authorize_url, "https://sso.example.com/authorize");
+        assert_eq!(dto.redirect_uri, "http://localhost:80/oauth-login");
+
+        // http 自托管内网 IdP 是合法能力（刻意不做 SSRF 主机限制——b375 教训）
+        let mut dto = url_dto(
+            "http://192.168.1.10:8080/realms/master",
+            "http://keycloak.internal:8080/token",
+            "http://keycloak.internal:8080/userinfo",
+            "",
+        );
+        assert!(SysOauthService::validate_provider_urls(&mut dto).is_ok());
+
+        // redirect_uri 仅空白 = 归一化为空串（自动解析路径）
+        let mut dto = url_dto(
+            "https://a.example.com/a",
+            "https://a.example.com/t",
+            "https://a.example.com/u",
+            "   ",
+        );
+        assert!(SysOauthService::validate_provider_urls(&mut dto).is_ok());
+        assert_eq!(dto.redirect_uri, "");
+
+        // `https:///only-path` 被 url crate 按标准归一化为 `https://only-path/`
+        // （裸主机名，与自托管 `http://intranet` 同族合法）——判据与 SSO logo_uri
+        // 同口径（scheme + parse + host 非空），不额外拒绝无点主机名
+        let mut dto = url_dto("https:///only-path", "https://a/t", "https://a/u", "");
+        assert!(
+            SysOauthService::validate_provider_urls(&mut dto).is_ok(),
+            "裸主机名 URL 合法（自托管 /etc/hosts 场景）"
+        );
+    }
+
+    #[test]
+    fn test_provider_urls_reject_bad_scheme_and_garbage_with_field_name() {
+        for (authorize, token, userinfo, redirect, field) in [
+            (
+                "javascript:alert(1)",
+                "https://a/t",
+                "https://a/u",
+                "",
+                "authorize_url",
+            ),
+            (
+                "https://a/a",
+                "ftp://x/token",
+                "https://a/u",
+                "",
+                "token_url",
+            ),
+            ("https://a/a", "https://a/t", "", "", "user_info_url"),
+            // 纯文本无 scheme
+            (
+                "sso.example.com/authorize",
+                "https://a/t",
+                "https://a/u",
+                "",
+                "authorize_url",
+            ),
+            // 内嵌空白（Url::parse 失败）
+            (
+                "https://exa mple.com/a",
+                "https://a/t",
+                "https://a/u",
+                "",
+                "authorize_url",
+            ),
+            // scheme 合法但 host 为空（`https://` + 权威段缺失）
+            (
+                "https://",
+                "https://a/t",
+                "https://a/u",
+                "",
+                "authorize_url",
+            ),
+            // redirect_uri 非空也必须合法
+            (
+                "https://a/a",
+                "https://a/t",
+                "https://a/u",
+                "ftp://y/cb",
+                "redirect_uri",
+            ),
+            (
+                "https://a/a",
+                "https://a/t",
+                "https://a/u",
+                "javascript:x",
+                "redirect_uri",
+            ),
+        ] {
+            let mut dto = url_dto(authorize, token, userinfo, redirect);
+            let err = SysOauthService::validate_provider_urls(&mut dto)
+                .expect_err(&format!("({authorize:?} …) 必须 400"));
+            assert!(
+                err.to_string().contains(field),
+                "错误必须点名字段 {field}，实际: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_provider_urls_empty_required_fields_all_named() {
+        // 三个必填字段逐个留空，错误逐个点名（一次只报首个违规）
+        for field in ["authorize_url", "token_url", "user_info_url"] {
+            let mut dto = url_dto("https://a/a", "https://a/t", "https://a/u", "");
+            match field {
+                "authorize_url" => dto.authorize_url = String::new(),
+                "token_url" => dto.token_url = String::new(),
+                _ => dto.user_info_url = String::new(),
+            }
+            let err = SysOauthService::validate_provider_urls(&mut dto)
+                .expect_err("必填 URL 留空必须 400");
+            assert!(
+                err.to_string().contains(field),
+                "要点名 {field}，实际: {err}"
+            );
+        }
     }
 
     #[test]

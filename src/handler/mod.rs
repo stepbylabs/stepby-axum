@@ -90,6 +90,7 @@ pub mod upload_chunk_handler;
 pub mod upload_config_handler;
 /// 用户可见 4xx 文案必须本地化（b359）：裸中文字面量不得进 bad_request/not_found/… 的 message
 #[cfg(test)]
+pub mod url_format_guard;
 pub mod user_facing_error_i18n_guard;
 pub mod webauthn_handler;
 pub mod ws_handler;
