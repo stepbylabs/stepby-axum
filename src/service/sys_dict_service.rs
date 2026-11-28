@@ -540,6 +540,7 @@ impl SysDictService {
         let dict_type_for_cache = dto.dict_type.clone();
 
         let now = crate::common::datetime::now_naive();
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         let am = SysDictTypeActiveModel {
             // 多租户：字典类型归属操作者租户（平台管理员=0），租户自建类型打租户 ID
             tenant_id: Set(operator_tid),
@@ -653,6 +654,7 @@ impl SysDictService {
         let mut am: SysDictTypeActiveModel = existing.into();
         am.dict_name = Set(Some(dto.dict_name));
         am.dict_type = Set(Some(dto.dict_type.clone()));
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         am.status = Set(dto.status.or(existing_status));
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(now));
@@ -1083,6 +1085,7 @@ impl SysDictService {
         let dict_type_for_cache = dto.dict_type.clone();
 
         let now = crate::common::datetime::now_naive();
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         let am = SysDictDataActiveModel {
             // 多租户：字典数据归属与其类型相同（平台类型=0 / 租户自建类型=租户 ID）
             tenant_id: Set(row_tid),
@@ -1200,6 +1203,7 @@ impl SysDictService {
         am.css_class = Set(dto.css_class.or(existing_css));
         am.list_class = Set(dto.list_class.or(existing_list));
         am.is_default = Set(dto.is_default.or(existing_default));
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         am.status = Set(dto.status.or(existing_status));
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(now));

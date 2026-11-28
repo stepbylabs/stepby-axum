@@ -520,6 +520,7 @@ impl SysDeptService {
         am.leader = Set(dto.leader.clone());
         am.phone = Set(dto.phone.clone());
         am.email = Set(dto.email.clone());
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         am.status = Set(dto.status.clone().or_else(|| Some("0".to_string())));
         am.create_by = Set(Some(operator.to_string()));
         am.create_time = Set(Some(now));
@@ -690,6 +691,7 @@ impl SysDeptService {
         let leader = dto.leader.clone();
         let phone = dto.phone.clone();
         let email = dto.email.clone();
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         let status = dto.status.clone();
         let operator_owned = operator.to_string();
 

@@ -587,6 +587,7 @@ impl SysReportService {
         }
 
         let now = now_naive();
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         let am = SysReportActiveModel {
             tenant_id: Set(operator_tid),
             report_code: Set(dto.report_code),
@@ -631,6 +632,7 @@ impl SysReportService {
         am.report_name = Set(dto.report_name);
         am.report_type = Set(dto.report_type);
         am.config = Set(dto.config);
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         if let Some(s) = dto.status {
             am.status = Set(s);
         }
@@ -729,6 +731,8 @@ impl SysReportService {
         dto: ReportStatusDto,
         operator_tid: i64,
     ) -> Result<(), ServiceError> {
+        // yn 状态闸（b377）：DTO 只有 length(1,1)，任意单字节字符（"a"）都能过
+        crate::common::yn_status::ensure_yn_status("status", Some(&dto.status))?;
         let existing = self.get_report_by_id(dto.report_id, operator_tid).await?;
         if existing.status == dto.status {
             return Ok(());
@@ -821,6 +825,7 @@ impl SysReportService {
         .await?;
 
         let now = now_naive();
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         let am = SysReportSubActiveModel {
             tenant_id: Set(operator_tid),
             report_id: Set(dto.report_id),
@@ -872,6 +877,7 @@ impl SysReportService {
         am.receive_email = Set(dto.receive_email);
         am.push_sys_msg = Set(dto.push_sys_msg);
         am.receive_user_ids = Set(dto.receive_user_ids);
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         if let Some(s) = dto.status {
             am.status = Set(s);
         }
@@ -924,6 +930,8 @@ impl SysReportService {
         if existing.status == dto.status {
             return Ok(());
         }
+        // yn 状态闸（b377）：SubStatusDto 只有 length(1,1)，任意单字符都能过
+        crate::common::yn_status::ensure_yn_status("status", Some(&dto.status))?;
         let mut am: SysReportSubActiveModel = existing.into();
         am.status = Set(dto.status);
         am.update_time = Set(Some(now_naive()));

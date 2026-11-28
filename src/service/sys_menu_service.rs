@@ -470,6 +470,7 @@ impl SysMenuService {
         am.is_cache = Set(dto.is_cache.clone());
         am.menu_type = Set(Some(menu_type));
         am.visible = Set(dto.visible.clone());
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         am.status = Set(dto.status.clone().or_else(|| Some("0".to_string())));
         am.perms = Set(perms_val);
         am.icon = Set(dto.icon.clone());
@@ -650,6 +651,7 @@ impl SysMenuService {
         if let Some(ref vis) = dto.visible {
             am.visible = Set(Some(vis.clone()));
         }
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         if let Some(ref status) = dto.status {
             am.status = Set(Some(status.clone()));
         }

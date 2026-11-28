@@ -51,6 +51,9 @@ pub mod scim_handler;
 #[cfg(test)]
 pub mod sort_range_guard;
 pub mod sso_handler;
+/// 手写长度校验的单位锁（b369）：文本按字符、字节预算须登记
+#[cfg(test)]
+pub mod status_enum_guard;
 pub mod sys_backup_handler;
 pub mod sys_config_handler;
 pub mod sys_dept_handler;
@@ -81,8 +84,6 @@ pub mod sys_user_handler;
 pub mod sys_user_pref_handler;
 pub mod sys_web_hook_handler;
 pub mod sys_webhook_event_handler;
-/// 手写长度校验的单位锁（b369）：文本按字符、字节预算须登记
-#[cfg(test)]
 pub mod text_length_unit_guard;
 pub mod tool_gen_handler;
 pub mod totp_handler;

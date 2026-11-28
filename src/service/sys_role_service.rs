@@ -647,6 +647,8 @@ impl SysRoleService {
         crate::utils::text_norm::trim_in_place(&mut dto.role_name);
         crate::utils::text_norm::trim_in_place(&mut dto.role_key);
         crate::common::i18n::validate(&dto)?;
+        // yn 状态闸（b377）：闭包内不能落（? 类型不符），置于公开入口校验链
+        crate::common::yn_status::ensure_yn_status("status", Some(&dto.status))?;
         Self::ensure_data_scope(dto.data_scope.as_ref())?;
         // b366：`menu_ids` 是 JSON 数组，绕过 `parse_id_list` 的解析期上限——超量时会一路进
         // `is_in(...)` 与逐条授权写入（SQLite 超绑定变量上限 ⇒ 500）。与逗号列表共用上限。
@@ -779,6 +781,8 @@ impl SysRoleService {
         crate::utils::text_norm::trim_opt_in_place(&mut dto.role_name);
         crate::utils::text_norm::trim_opt_in_place(&mut dto.role_key);
         crate::common::i18n::validate(&dto)?;
+        // yn 状态闸（b377）：闭包内不能落（? 类型不符），置于公开入口校验链
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         Self::ensure_data_scope(dto.data_scope.as_ref())?;
         // b366：与 add_role 同一上限（JSON 数组入口，见其注释）
         crate::utils::ensure_id_list_len(dto.menu_ids.as_ref().map_or(0, Vec::len))?;
@@ -1276,6 +1280,7 @@ impl SysRoleService {
         operator: &str,
         operator_tid: i64,
     ) -> Result<(), ServiceError> {
+        crate::common::yn_status::ensure_yn_status("status", Some(&status.to_string()))?;
         // 超管保护：SUPER_ADMIN_ROLE_ID 不允许停用
         if role_id == SUPER_ADMIN_ROLE_ID && status == "1" {
             return Err(ServiceError::bad_request(&crate::tr!(

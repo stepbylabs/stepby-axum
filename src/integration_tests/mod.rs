@@ -120,6 +120,7 @@ mod webhook_tenant;
 mod webhook_unify;
 mod write_guards;
 mod ws;
+mod yn_status_b377;
 
 use std::fs::OpenOptions;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

@@ -21,6 +21,7 @@ pub mod constants;
 pub mod contact;
 pub mod cron_compat;
 pub mod custom_scope;
+pub mod yn_status;
 // 看板/用户统计各读点的结局通道（`Err` 不得折成 0 / 空集合；逐点 Option + 计数 + 首告 +
 // `/metrics` 同源，见该模块文档的立案理由）。
 pub mod dashboard_outcome;

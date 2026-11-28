@@ -714,6 +714,7 @@ impl SysMsgService {
         let now = crate::common::datetime::now_naive();
         // G-14：config_json（含 SMTP 等凭据）走 EncryptedString 列类型，
         // Set 转换时自动加密（enc3 信封；密钥未配置时迁移期 fail-open 明文）
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         let am = SysMsgChannelActiveModel {
             tenant_id: Set(operator_tid),
             channel_name: Set(dto.channel_name),
@@ -784,6 +785,7 @@ impl SysMsgService {
             am.config_json = Set(None);
         }
         // status 未传时保持现值，避免渠道被静默置 NULL 失效
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         am.status = Set(dto.status.or(existing_status));
         am.remark = Set(dto.remark);
         am.update_by = Set(Some(operator.to_string()));
@@ -1110,6 +1112,7 @@ impl SysMsgService {
         }
 
         let now = crate::common::datetime::now_naive();
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         let am = SysMsgTemplateActiveModel {
             tenant_id: Set(operator_tid),
             template_name: Set(dto.template_name),
@@ -1178,6 +1181,7 @@ impl SysMsgService {
         am.template_subject = Set(dto.template_subject);
         am.template_content = Set(dto.template_content);
         am.sms_template_code = Set(cloud_code_patch);
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         am.status = Set(dto.status.or(existing_status));
         am.remark = Set(dto.remark);
         am.update_by = Set(Some(operator.to_string()));

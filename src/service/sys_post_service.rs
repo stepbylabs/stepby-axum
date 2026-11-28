@@ -255,6 +255,7 @@ impl SysPostService {
         }
 
         let now = crate::common::datetime::now_naive();
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         let am = SysPostActiveModel {
             // 多租户 Phase 2：岗位归属操作者租户（平台管理员=0）
             tenant_id: Set(operator_tid),
@@ -343,6 +344,7 @@ impl SysPostService {
         am.post_code = Set(dto.post_code);
         am.post_name = Set(dto.post_name);
         am.post_sort = Set(dto.post_sort.unwrap_or(existing_sort));
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         am.status = Set(dto.status.or(existing_status));
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(now));

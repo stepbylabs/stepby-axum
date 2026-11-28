@@ -30,6 +30,7 @@ error:
     menu_missing_or_deleted: "%{count} menu item(s) do not exist or have been deleted (IDs: %{ids}); please refresh and retry"
     contact_phone_too_long: Contact phone must be at most %{max} characters
     email_too_long: Email must be at most %{max} characters
+    yn_status_invalid: "%{field} must be 0 (enabled) or 1 (disabled)"
     order_num_out_of_range: "Sort order %{value} is out of the allowed range (0-%{max})"
     concurrent_conflict: Another operation on the same object is in progress; please retry later
     concurrent_guard_unavailable: Concurrency protection is unavailable; this operation was not executed, please retry later

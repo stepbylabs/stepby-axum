@@ -428,6 +428,9 @@ impl ReportDatasetService {
         operator_tid: i64,
     ) -> Result<DatasetVo, ServiceError> {
         self.ensure_designer_write(operator_tid).await?;
+        // yn 状态闸（b377）：前端 radio 只发 0/1；任意串会让 eq("0") 过滤与
+        // "!= \"0\"" 运行闸全部静默失真（行隐身/永远报已停用）
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         // 白名单校验器（fail-closed）
         crate::common::dataset_sql::validate_select_template(&dto.sql_template).map_err(|e| {
             ServiceError::bad_request(&format!("{}: {e}", crate::tr!("error.report.sql_invalid")))
@@ -486,6 +489,8 @@ impl ReportDatasetService {
         let dataset_id = dto.dataset_id.ok_or_else(|| {
             ServiceError::bad_request(&crate::tr!("error.report.dataset_id_required"))
         })?;
+        // yn 状态闸（b377）：与 add 同判据（编辑存量行同样不放行越界值）
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         self.ensure_designer_write(operator_tid).await?;
         let m = ReportDatasetEntity::find_by_id(dataset_id)
             .filter(ReportDatasetColumn::DelFlag.eq("0"))
@@ -865,6 +870,8 @@ impl ReportDatasetService {
         operator_tid: i64,
     ) -> Result<DashboardVo, ServiceError> {
         self.ensure_designer_write(operator_tid).await?;
+        // yn 状态闸（b377）：dashboard 与 dataset 同族（"!= \"0\"" 预览闸 1261 消费）
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         // layout_json 校验：对象 + schemaVersion ∈ 1..=10
         if !dto.layout_json.is_object() {
             return Err(ServiceError::bad_request(&crate::tr!(

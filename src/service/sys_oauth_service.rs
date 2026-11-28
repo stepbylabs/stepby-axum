@@ -569,6 +569,7 @@ impl SysOauthService {
         }
 
         let now = crate::common::datetime::now_naive();
+        crate::common::yn_status::ensure_yn_status("enabled", dto.enabled.as_ref())?;
         let am = SysOauthProviderActiveModel {
             provider_code: Set(dto.provider_code),
             provider_name: Set(dto.provider_name),
@@ -655,6 +656,7 @@ impl SysOauthService {
         am.scope = Set(dto.scope);
         am.redirect_uri = Set(dto.redirect_uri);
         am.auto_create_user = Set(dto.auto_create_user.unwrap_or(default_auto_create));
+        crate::common::yn_status::ensure_yn_status("enabled", dto.enabled.as_ref())?;
         am.enabled = Set(dto.enabled.unwrap_or(default_enabled));
         am.display_order = Set(dto.display_order.unwrap_or(default_order));
         am.remark = Set(dto.remark);

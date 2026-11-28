@@ -225,6 +225,8 @@ impl DataRuleService {
         operator: &str,
     ) -> Result<i64, ServiceError> {
         Self::validate_dto(&dto)?;
+        // yn 状态闸（b377）：前端只发 radio 0/1，API 任意串会让精确匹配消费点失真
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         // b188：从属角色归属校验必须**在任何写之前**完成。旧实现把它放在 set_role_bindings
         // 内部（规则主体已 insert/update 落库之后），跨租角色触发 403 时规则主体已提交 ⇒
         // 留下一条无绑定的孤儿规则，调用方重试又再建一条（写侧事故 + 数据污染）。此处前置
