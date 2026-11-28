@@ -48,7 +48,9 @@ mod status_enum_guard_lock {
         ("src/service/report_dataset_service.rs", "pub async fn save_dashboard(", "ensure_yn_status", 1),
         // menu：add + edit（edit_menu 委派 edit_menu_locked，闸在后者）
         ("src/service/sys_menu_service.rs", "async fn add_menu_locked(", "ensure_yn", 2),
+        ("src/service/sys_menu_service.rs", "async fn add_menu_locked(", "menu_type_invalid", 1),
         ("src/service/sys_menu_service.rs", "async fn edit_menu_locked(", "ensure_yn", 2),
+        ("src/service/sys_menu_service.rs", "async fn edit_menu_locked(", "menu_type_invalid", 1),
         // msg：channel/template 各 add/edit
         ("src/service/sys_msg_service.rs", "pub async fn add_channel(", "ensure_yn_status", 1),
         ("src/service/sys_msg_service.rs", "pub async fn edit_channel(", "ensure_yn_status", 1),

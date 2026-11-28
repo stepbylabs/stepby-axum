@@ -315,6 +315,7 @@ error:
     not_found: 菜单不存在
     parent_not_found: 父菜单不存在
     parent_deleted: 父菜单已删除
+    menu_type_invalid: "菜单类型非法：%{value}（仅允许 M=目录 / C=菜单 / F=按钮）"
     perm_exists: 权限标识已存在
     parent_self_forbidden: 上级菜单不能选择自己
     has_children: 存在子菜单，不允许删除

@@ -421,6 +421,19 @@ impl SysMenuService {
         component_val: Option<String>,
         path_val: Option<String>,
     ) -> Result<SysMenuModel, ServiceError> {
+        // 菜单类型白名单闸（b379）：menu_type 是持久化契约枚举（menu_type 模块
+        // 常量有单测锁死），length(1,1) 只限长度——"X" 能落库；auth 路由装配按
+        // `unwrap_or(MENU)`（2602）与 `!= MENU`（2647）混合分支消费 ⇒ 同一行
+        // 两种判定互相矛盾（树形装配时而按 C 时而按非 C）。
+        if !matches!(
+            menu_type.as_str(),
+            menu_kind::DIR | menu_kind::MENU | menu_kind::BUTTON
+        ) {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.menu.menu_type_invalid",
+                value = menu_type
+            )));
+        }
         // parent_id 校验：若非 0，查询父菜单是否存在（闸内权威判定）
         let parent_id = dto.parent_id.unwrap_or(0);
         if parent_id != 0 {
@@ -621,6 +634,19 @@ impl SysMenuService {
             .clone()
             .or_else(|| existing.menu_type.clone())
             .unwrap_or_default();
+        // 菜单类型白名单闸（b379）：menu_type 是持久化契约枚举（menu_type 模块
+        // 常量有单测锁死），length(1,1) 只限长度——"X" 能落库；auth 路由装配按
+        // `unwrap_or(MENU)`（2602）与 `!= MENU`（2647）混合分支消费 ⇒ 同一行
+        // 两种判定互相矛盾（树形装配时而按 C 时而按非 C）。
+        if !matches!(
+            menu_type.as_str(),
+            menu_kind::DIR | menu_kind::MENU | menu_kind::BUTTON
+        ) {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.menu.menu_type_invalid",
+                value = menu_type
+            )));
+        }
         let (perms_val, component_val, path_val) = apply_menu_type_rules(
             &menu_type,
             new_perms,

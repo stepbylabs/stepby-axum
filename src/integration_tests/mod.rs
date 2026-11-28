@@ -50,6 +50,7 @@ mod ip_location;
 mod it_hygiene;
 mod live_db_smoke;
 mod menu_perm_contract;
+mod menu_type_b379;
 mod migration_registry;
 mod monitor;
 mod monitor_alert;

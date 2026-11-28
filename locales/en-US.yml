@@ -314,6 +314,7 @@ error:
   menu:
     not_found: Menu does not exist
     parent_not_found: Parent menu does not exist
+    menu_type_invalid: "Invalid menu type: %{value} (must be M=directory / C=menu / F=button)"
     parent_deleted: Parent menu has been deleted
     perm_exists: Permission key already exists
     parent_self_forbidden: Parent menu cannot be itself
