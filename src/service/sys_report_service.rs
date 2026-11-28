@@ -10,7 +10,7 @@
 //! - login_stats：复用 SysLogininforService::daily_stats + count_today_failed_ips
 //! - user_stats：复用 `dashboard_service` 的用户维度聚合原语（`count_users_total` /
 //!   `count_active_users` / `count_disabled_users` / `count_users_created_since` /
-//!   `list_create_times_since` / `bucket_create_trend`）。
+//!   `count_created_by_local_day` / `fill_create_trend`）。
 //!   ⚠ 本句在 b156 之前是**假的**：这里曾自建一份 `sys_user` 过滤（私有 `count_of`），
 //!   且"本周新增"多带一个 `status='0'`，与工作台/用户统计页的 `newUsersThisWeek`
 //!   同名不同值（㉘）。并轨由本批落到位，`snapshot_user_reads_the_shared_user_aggregates`
@@ -1095,10 +1095,11 @@ impl SysReportService {
             dashboard_service::week_begin(),
         )
         .await?;
-        let create_times =
-            dashboard_service::list_create_times_since(db, tenant, trend_begin).await?;
-        let trend = dashboard_service::bucket_create_trend(
-            &create_times,
+        // b367：按本地日分桶下推 SQL（窗口内不再逐行回传），补齐语义仍走同一纯函数
+        let day_counts =
+            dashboard_service::count_created_by_local_day(db, tenant, trend_begin).await?;
+        let trend = dashboard_service::fill_create_trend(
+            &day_counts,
             trend_begin,
             dashboard_service::USER_TREND_DAYS,
         );
@@ -2010,8 +2011,8 @@ mod tests {
             "dashboard_service::count_active_users(",
             "dashboard_service::count_disabled_users(",
             "dashboard_service::count_users_created_since(",
-            "dashboard_service::list_create_times_since(",
-            "dashboard_service::bucket_create_trend(",
+            "dashboard_service::count_created_by_local_day(",
+            "dashboard_service::fill_create_trend(",
             "dashboard_service::week_begin()",
             "dashboard_service::trend_begin()",
             "dashboard_service::USER_TREND_DAYS",

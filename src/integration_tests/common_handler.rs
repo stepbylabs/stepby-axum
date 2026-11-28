@@ -353,3 +353,73 @@ async fn it_com_dashboard_stats_structure() {
         "recentOperLogs 应为数组，实际: {v}"
     );
 }
+
+/// b367：用户创建趋势必须与「窗口内创建数」逐行对得上（SQL 分桶等价性）。
+///
+/// 立案背景：分桶从"逐行读进内存"改成了 SQL `GROUP BY`（与登录/操作日志/前端错误三处
+/// 兄弟实现同源）。这类改造最容易出的不是崩溃，而是**少算或多算**——`GROUP BY` 的日期键
+/// 与窗口下界只要有一个不按本地日对齐，图上就会少一天/多一天，而接口照常 200。
+///
+/// 判据选"两条独立读点必须相等"：`count_created_by_local_day` 的计数总和 vs
+/// `count_users_created_since` 的同一窗口计数（后者是 `COUNT(*)`，完全不经过分桶）。
+/// 丢行、重复计、租户谓词写错任一发生，两个数就会分叉。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn it_user_create_trend_matches_window_count() {
+    let ctx = TestContext::new().await;
+    let db = &ctx.state.db;
+    let begin = crate::service::dashboard_service::trend_begin();
+    let days = crate::service::dashboard_service::USER_TREND_DAYS;
+
+    // 造一个"今天"的新用户，确保窗口内至少有一行（种子用户的 create_time 也落在窗口内）
+    let v = ctx
+        .post_json(
+            "/system/user",
+            serde_json::json!({
+                "deptId": 103,
+                "userName": "it_trend_user",
+                "nickName": "趋势口径测试",
+                "email": "it_trend_user@stepby.test",
+                "phonenumber": "13800005555",
+                "password": "Stepby@12345",
+                "status": "0"
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+
+    let pairs = crate::service::dashboard_service::count_created_by_local_day(db, None, begin)
+        .await
+        .expect("本地日分桶必须可读");
+    let windowed = crate::service::dashboard_service::count_users_created_since(db, None, begin)
+        .await
+        .expect("窗口内创建数必须可读");
+
+    let summed: i64 = pairs.iter().map(|(_, c)| *c).sum();
+    assert_eq!(
+        summed, windowed,
+        "分桶总和必须等于同一窗口的 COUNT(*)（丢行/重复计/租户谓词写错都会在这里分叉）：pairs={pairs:?}"
+    );
+    assert!(
+        !pairs.is_empty(),
+        "窗口内至少有一个新用户，分桶结果不得为空：{pairs:?}"
+    );
+
+    // 补齐后的序列必须正好 days 个点，且最后一天是**本地今天**（分桶与窗口同偏移）
+    let trend = crate::service::dashboard_service::fill_create_trend(&pairs, begin, days);
+    assert_eq!(trend.len() as i64, days, "趋势必须补齐成连续 {days} 天");
+    let today_key = crate::common::datetime::today_local()
+        .format("%Y-%m-%d")
+        .to_string();
+    assert_eq!(
+        trend.last().map(|t| t.date.as_str()),
+        Some(today_key.as_str()),
+        "最后一天必须是本地今天（UTC 分桶会早一天）"
+    );
+
+    // 端点级：接口真的把这条趋势吐出来（而不是只有服务层能读到）
+    let v = ctx.get_json("/dashboard/user-stats").await;
+    let arr = v["data"]["createTrend"]
+        .as_array()
+        .unwrap_or_else(|| panic!("createTrend 应为数组，实际: {v}"));
+    assert_eq!(arr.len() as i64, days, "接口返回的趋势点数必须等于窗口天数");
+}

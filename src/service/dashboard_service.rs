@@ -240,14 +240,14 @@ impl DashboardService {
 
     /// 用户统计：总数 / 周新增 / 启用 / 停用 + 近 30 天创建趋势
     ///
-    /// 五个数全部取自 `count_users_*` / `list_create_times_since` 这一组**单一口径**
+    /// 五个数全部取自 `count_users_*` / `count_created_by_local_day` 这一组**单一口径**
     /// 的原语（报表快照 `snapshot_user` 走同一组），本页只决定**结局**：逐点 `Option`。
     pub async fn user_stats(state: &Arc<AppState>, tenant_scope: Option<i64>) -> UserStatsVo {
         let db = &state.db;
         let new_user_floor = week_begin();
         let trend_floor = trend_begin();
 
-        // 并发执行：总数 / 周新增 / 启用数 / 停用数 / 窗口内创建时刻（用于趋势聚合）
+        // 并发执行：总数 / 周新增 / 启用数 / 停用数 / 窗口内按本地日分组的创建数
         let (total_users, new_users_this_week, active_users, disabled_users, recent_users) = tokio::join!(
             async {
                 resolve_read(
@@ -276,7 +276,7 @@ impl DashboardService {
             async {
                 resolve_read(
                     Item::UserStatsCreateTrend,
-                    list_create_times_since(db, tenant_scope, trend_floor).await,
+                    count_created_by_local_day(db, tenant_scope, trend_floor).await,
                 )
             }
         );
@@ -284,7 +284,7 @@ impl DashboardService {
         // 按天聚合近 30 天的用户创建数：原始行集读不出来时整条趋势**缺席**，
         // 不得画一条全 0 的线（那等于把"取不到"说成"这三十天没人注册"）。
         let create_trend =
-            recent_users.map(|rows| bucket_create_trend(&rows, trend_floor, USER_TREND_DAYS));
+            recent_users.map(|pairs| fill_create_trend(&pairs, trend_floor, USER_TREND_DAYS));
 
         UserStatsVo {
             total_users,
@@ -429,59 +429,97 @@ pub(crate) async fn count_users_created_since(
     to_i64(query.count(db).await)
 }
 
-/// 指定时刻之后的创建时刻（趋势聚合的原始行集）。
+/// 近 N 天每日新增用户数（**SQL 侧按本地日分桶**）。
 ///
-/// 列投影（b74 §一.16 同族）：这条链只要"每一天新增几个"，`password`（argon2 摘要）
-/// 出现在这里没有任何功能理由；NULL 分支显式下推 SQL（原 dashboard 侧是内存 `flatten`，
-/// 报表侧是 `is_not_null`——两种写法语义等价，并轨取 SQL 侧，少一趟无用的行传输）。
-pub(crate) async fn list_create_times_since(
+/// 立的案（b367）：同一条"近 N 天按日分桶"在仓里已有三处 SQL 实现
+/// （`sys_logininfor::daily_counts` / `sys_oper_log::daily_counts` / `sys_frontend_error::daily_counts`），
+/// 只有用户创建趋势还在把窗口内**每一条** `create_time` 读进内存再分桶——缓冲量 = 窗口内
+/// 注册量（开放注册期无界），而消费方只要 `USER_TREND_DAYS` 个点。
+///
+/// 口径与三兄弟同源：窗口起点由调用方传（`trend_begin()` = 本地零点对应的 UTC 瞬时），
+/// 分桶走 [`crate::common::datetime::day_bucket_sql`]（同一偏移，b346），
+/// 存活谓词走 [`crate::common::alive::USER_ALIVE_SQL`]（NULL 也算存活——与 ORM 侧
+/// `user_alive_condition()` 是同一个 `$deleted` 字面量派生，不存在第二版判据）。
+///
+/// 日期键的读取**上抛**而不是折成空串（与两个兄弟实现同口径）：折掉会把那一天挂到
+/// 永不匹配的键上 ⇒ 接口 200、图上少一天、日志零线索。
+pub(crate) async fn count_created_by_local_day(
     db: &DatabaseConnection,
     tenant_scope: Option<i64>,
-    since: chrono::NaiveDateTime,
-) -> Result<Vec<chrono::NaiveDateTime>, sea_orm::DbErr> {
-    use sys_user::Column as UserCol;
+    begin: chrono::NaiveDateTime,
+) -> Result<Vec<(String, i64)>, sea_orm::DbErr> {
+    use sea_orm::sea_query::Value;
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
-    let mut query = sys_user::Entity::find()
-        .select_only()
-        .column(UserCol::CreateTime)
-        .filter(user_alive_condition())
-        .filter(UserCol::CreateTime.gte(since))
-        .filter(UserCol::CreateTime.is_not_null());
-    if let Some(tid) = tenant_scope {
-        query = query.filter(UserCol::TenantId.eq(tid));
+    let backend = db.get_database_backend();
+    let bucket = crate::common::datetime::day_bucket_sql(
+        crate::common::datetime::SqlDialect::of(backend),
+        "create_time",
+    );
+    // Postgres 需 $n 占位符，Sqlite/MySQL 用 ?（from_sql_and_values 不改写占位符）
+    let ph = |i: usize| -> String {
+        if backend == DatabaseBackend::Postgres {
+            format!("${i}")
+        } else {
+            "?".to_string()
+        }
+    };
+    let alive = crate::common::alive::USER_ALIVE_SQL;
+    let (sql, values): (String, Vec<Value>) = match tenant_scope {
+        Some(t) => (
+            format!(
+                "SELECT {bucket} AS d, COUNT(*) AS cnt FROM sys_user WHERE {alive} AND create_time IS NOT NULL AND create_time >= {} AND tenant_id = {} GROUP BY {bucket} ORDER BY d ASC",
+                ph(1),
+                ph(2)
+            ),
+            vec![begin.into(), t.into()],
+        ),
+        None => (
+            format!(
+                "SELECT {bucket} AS d, COUNT(*) AS cnt FROM sys_user WHERE {alive} AND create_time IS NOT NULL AND create_time >= {} GROUP BY {bucket} ORDER BY d ASC",
+                ph(1)
+            ),
+            vec![begin.into()],
+        ),
+    };
+    let stmt = Statement::from_sql_and_values(backend, sql, values);
+    let rows = db.query_all_raw(stmt).await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let d = crate::common::raw_cell::required_str(&row, "d")
+            .map_err(|e| sea_orm::DbErr::Exec(sea_orm::RuntimeErr::Internal(e)))?;
+        // 计数喂的是趋势图 ⇒ 走通道缺省档（0 + WARN + 计数），与兄弟实现一致
+        out.push((d, crate::common::raw_cell::cell_i64(&row, "cnt")));
     }
-    query
-        .order_by_asc(UserCol::CreateTime)
-        .into_tuple::<chrono::NaiveDateTime>()
-        .all(db)
-        .await
+    Ok(out)
 }
 
-/// 把创建时刻按天聚合成连续 `days` 天（自 `begin` 起）的趋势。
+/// 把「日键 → 计数」补成连续 `days` 天（自 `begin` 的本地日期起）的趋势。
 ///
 /// **纯函数**：真实的库不会配合造一个"某几天有行、中间空一天"的断面，而这个补齐语义
 /// （缺席的那天是 `0` 而不是缺席）正是本模块判据本体的一部分，所以它必须能被单测真喂到。
-/// 这里的 `0` 是补齐——行集已经读到了，那一天确实没有行；与"读失败折成 0"是两件事。
-pub(crate) fn bucket_create_trend(
-    rows: &[chrono::NaiveDateTime],
+/// 这里的 `0` 是补齐——计数已经读到了，那一天确实没有行；与"读失败折成 0"是两件事。
+///
+/// b346：日期键与序列都按**本地**自然日——`begin` 是本地零点对应的 UTC 瞬时，
+/// 直接 `.format("%Y-%m-%d")` 得到的是 UTC 日期（+08 下比本地日期早一天），
+/// 与 `trend_begin()` 的日界错位 ⇒ 整条趋势会错一天。
+pub(crate) fn fill_create_trend(
+    day_counts: &[(String, i64)],
     begin: chrono::NaiveDateTime,
     days: i64,
 ) -> Vec<UserCreateTrendItem> {
-    // b346：日期键与序列都按**本地**自然日。`begin` 是本地零点对应的 UTC 瞬时，
-    // 直接 `.format("%Y-%m-%d")` 得到的是 UTC 日期（+08 下比本地日期早一天），
-    // 而 `week_begin`/`trend_begin` 已改成本地日界 ⇒ 两边必须同源，否则整条趋势错位一天。
-    let mut trend_map: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-    for ct in rows {
-        *trend_map
-            .entry(crate::common::datetime::local_day_key(*ct))
-            .or_insert(0) += 1;
+    let mut trend_map: std::collections::HashMap<&str, i64> =
+        std::collections::HashMap::with_capacity(day_counts.len());
+    for (date, count) in day_counts {
+        trend_map.insert(date.as_str(), *count);
     }
     let start_day = crate::common::datetime::local_day_date(begin);
     (0..days)
         .map(|i| {
             let date = start_day + chrono::Duration::days(i);
             let date_str = date.format("%Y-%m-%d").to_string();
-            let count = trend_map.get(&date_str).copied().unwrap_or(0);
+            let count = trend_map.get(date_str.as_str()).copied().unwrap_or(0);
             UserCreateTrendItem {
                 date: date_str,
                 count,
@@ -782,13 +820,9 @@ mod tests {
             .unwrap()
             .and_hms_opt(0, 0, 0)
             .unwrap();
-        let row = |day: u32| {
-            chrono::NaiveDate::from_ymd_opt(2026, 1, day)
-                .unwrap()
-                .and_hms_opt(9, 0, 0)
-                .unwrap()
-        };
-        let trend = bucket_create_trend(&[row(1), row(1), row(3)], begin, 4);
+        // b367：分桶已下推 SQL，纯函数只负责"补齐缺席的天"——输入是「日键 → 计数」
+        let day_counts = vec![("2026-01-01".to_string(), 2), ("2026-01-03".to_string(), 1)];
+        let trend = fill_create_trend(&day_counts, begin, 4);
         assert_eq!(
             trend.len(),
             4,
@@ -857,7 +891,11 @@ mod tests {
             "反例夹具：裸 .ne(\"2\") 不应含 IS NULL，否则判据恒真：{bad}"
         );
         // 生产视图：helper 已提升到 common::alive，本文件内 0 个裸 ne；
-        // 6 处生产读点必须全部走共享构造器（用户 4 + 角色 2）。
+        // 6 处生产读点必须全部走共享判据（用户 4 + 角色 2）。
+        //
+        // b367：用户的 4 处里 3 处是 ORM 形态（`user_alive_condition()`），日分桶那一处
+        // 只能写成裸 SQL（`GROUP BY` 需要方言表达式）——它走 `USER_ALIVE_SQL`，与 ORM 形态
+        // 由同一个 `define_del_flag_alive!` 的 `$deleted` 字面量派生，仍是单源而不是第二判据。
         let code = view();
         assert_eq!(
             code.matches("DelFlag.ne(\"2\")").count(),
@@ -866,14 +904,44 @@ mod tests {
         );
         assert_eq!(
             code.matches("user_alive_condition()").count(),
-            4,
-            "sys_user 4 处生产读点必须全走共享构造器"
+            3,
+            "sys_user 的 ORM 读点必须全走共享构造器"
+        );
+        assert_eq!(
+            code.matches("USER_ALIVE_SQL").count(),
+            1,
+            "裸 SQL 读点（日分桶）必须走 NULL-safe 常量，不得手写 del_flag 判据"
+        );
+        assert!(
+            !code.contains("del_flag >=") && !code.contains("del_flag <"),
+            "本文件不得手写 del_flag 比较（共享判据之外一律视为第二版）"
         );
         assert_eq!(
             code.matches("role_alive_condition()").count(),
             2,
             "sys_role 2 处生产读点必须全走共享构造器"
         );
+    }
+
+    /// b367：日分桶必须走 `day_bucket_sql` 单源，不得在 SQL 字面量里手写方言日期函数。
+    ///
+    /// 手写 `strftime` / `DATE_FORMAT` / `date_trunc` 等于给三方言各留一份实现，
+    /// 而"只改一处偏移/格式"正是 b346 立案的形状（图上少一天而接口照常 200）。
+    /// 同样的判据适用于其余三个兄弟实现——它们各自也只用 `day_bucket_sql`，
+    /// 本文件新增读点时不得成为第一份例外。
+    #[test]
+    fn day_bucket_is_not_hand_rolled() {
+        let code = view();
+        assert!(
+            code.contains("day_bucket_sql("),
+            "近 N 天分桶必须走 common::datetime 的方言单源"
+        );
+        for hand in ["strftime", "DATE_FORMAT", "date_trunc", "to_char("] {
+            assert!(
+                !code.contains(hand),
+                "不得手写方言日期函数（{hand}）——改偏移就会与 local_day_key 分叉"
+            );
+        }
     }
 
     /// `u64 → i64` 的夹取必须集中在 `to_i64` 一处。
