@@ -336,3 +336,129 @@ async fn test_edit_menu_is_serialized_by_tree_guard() {
     let v = ctx.delete_json(&format!("/system/menu/{menu_id}")).await;
     ctx.assert_ok(&v);
 }
+
+/// b373：排序号边界在**两条写入口**上必须一致。
+///
+/// 立案：单条编辑 `order_num` 受 `garde(range(0..=999))` 约束，而批量排序
+/// （`updateSort` 的逗号串）只校验"非空 / 个数一致"，解析后的 `i32` 原样写库。
+/// 于是同一行：内联排序填 5000 保存成功 ⇒ 再点「修改」保存被 400 拒绝。
+/// 本用例把"999 通过 / 1000 与 -1 拒绝"在**单条与批量两条入口**上都钉住。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_sort_order_num_boundary_is_consistent_across_write_paths() {
+    let ctx = TestContext::new().await;
+
+    // ① 单条新增：orderNum=1000 必须 400（garde 上限）
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            "/system/dept",
+            Some(serde_json::json!({
+                "parentId": 103,
+                "deptName": "边界部门超限",
+                "orderNum": 1000,
+                "status": "0"
+            })),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "单条入口 orderNum=1000 应 400，实际: {v}"
+    );
+
+    // ② 单条新增：orderNum=999 通过（上界本身合法）
+    let v = ctx
+        .post_json(
+            "/system/dept",
+            serde_json::json!({
+                "parentId": 103,
+                "deptName": "边界部门上界",
+                "orderNum": 999,
+                "status": "0"
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    let v = ctx
+        .get_json("/system/dept/list?deptName=边界部门上界")
+        .await;
+    let dept_id = v["data"]
+        .as_array()
+        .and_then(|rows| rows.first())
+        .and_then(|d| d["deptId"].as_i64())
+        .unwrap_or_else(|| panic!("应能查到边界部门，实际: {v}"));
+
+    // ③ 批量排序：1000 必须 400（修前会 200 并写库）
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::PUT,
+            "/system/dept/updateSort",
+            Some(serde_json::json!({
+                "deptIds": dept_id.to_string(),
+                "orderNums": "1000"
+            })),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "批量入口 orderNums=1000 应 400（与单条入口同一上界），实际: {v}"
+    );
+
+    // ④ 批量排序：负数必须 400（排序号没有负语义）
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::PUT,
+            "/system/dept/updateSort",
+            Some(serde_json::json!({
+                "deptIds": dept_id.to_string(),
+                "orderNums": "-1"
+            })),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "批量入口 orderNums=-1 应 400，实际: {v}"
+    );
+
+    // ⑤ 批量排序：999 通过，并且真的落库（否则"拒绝"可能只是另一种静默）
+    let v = ctx
+        .put_json(
+            "/system/dept/updateSort",
+            serde_json::json!({ "deptIds": dept_id.to_string(), "orderNums": "999" }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    let v = ctx.get_json(&format!("/system/dept/{dept_id}")).await;
+    assert_eq!(
+        v["data"]["orderNum"].as_i64(),
+        Some(999),
+        "上界 999 应落库，实际: {v}"
+    );
+
+    // ⑥ 菜单批量入口同判据（同一条 `orderNums` 语义、不同服务，不能只修一处）
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::PUT,
+            "/system/menu/updateSort",
+            Some(serde_json::json!({ "menuIds": "100", "orderNums": "1000" })),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "菜单批量排序也必须用同一上界，实际: {v}"
+    );
+    let v = ctx
+        .put_json(
+            "/system/menu/updateSort",
+            serde_json::json!({ "menuIds": "100", "orderNums": "5" }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+
+    // 清理（999 那条部门）
+    let v = ctx.delete_json(&format!("/system/dept/{dept_id}")).await;
+    ctx.assert_ok(&v);
+}

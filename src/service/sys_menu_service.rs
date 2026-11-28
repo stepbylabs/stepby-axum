@@ -315,6 +315,8 @@ impl SysMenuService {
                 "error.menu.ids_count_mismatch"
             )));
         }
+        // b373：与单条编辑共用同一排序号上限（见 `common::order_num` 的立案）
+        crate::common::order_num::ensure_order_nums_in_range(&order_nums)?;
 
         let now = crate::common::datetime::now_naive();
         let operator = operator.to_string();

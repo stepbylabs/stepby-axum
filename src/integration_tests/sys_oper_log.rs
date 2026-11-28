@@ -1073,6 +1073,7 @@ async fn it_opl_archive_compensates_object_when_transaction_fails() {
         )
         .await
         .expect("列归档目录失败")
+        .objects
         .into_iter()
         .map(|o| o.name)
         .collect();
@@ -1139,6 +1140,7 @@ async fn it_opl_archive_compensates_object_when_transaction_fails() {
         )
         .await
         .expect("列归档目录失败")
+        .objects
         .into_iter()
         .map(|o| o.name)
         .collect();

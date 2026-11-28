@@ -64,6 +64,20 @@ pub struct StorageObject {
     pub url: String,
 }
 
+/// 列举结果：对象清单 + **是否被存储层硬上限截断**（b373）
+///
+/// 立的案：本地后端为避免"每开一页都全量枚举目录"，对列举设了 1 万条硬顶；
+/// 但截断事实只写在服务端 WARN 里，HTTP 响应只有一个 `total`——文件管理页
+/// 把"扫描到的前 1 万条"当成全量展示，用户既看不到剩余文件，也**搜索不到**
+/// 它们（筛选发生在截断之后），而界面上没有任何一句提示。
+/// 把 `truncated` 带进响应，前端才能如实说"列表与搜索只覆盖前 N 个文件"。
+#[derive(Debug, Clone, Default)]
+pub struct StorageListing {
+    pub objects: Vec<StorageObject>,
+    /// true = 后端在返回前触达硬上限；`objects` 与其后的筛选都不是全量
+    pub truncated: bool,
+}
+
 /// 存储后端抽象（经 `async_trait` 编译为 boxed future，dyn-compatible，可存于 `Arc<dyn StorageBackend>`）
 #[async_trait]
 pub trait StorageBackend: Send + Sync {
@@ -94,13 +108,13 @@ pub trait StorageBackend: Send + Sync {
     /// 删除对象（不存在视为成功，幂等）。
     async fn delete(&self, dir: &str, tenant_id: i64, key: &str) -> Result<(), AppError>;
 
-    /// 列出指定租户目录下全部对象。
+    /// 列出指定租户目录下全部对象（后端若有硬上限，必须如实置 `truncated`）。
     async fn list(
         &self,
         dir: &str,
         tenant_id: i64,
         url_prefix: &str,
-    ) -> Result<Vec<StorageObject>, AppError>;
+    ) -> Result<StorageListing, AppError>;
 }
 
 /// 构建存储后端（依据 `UploadConfig.backend`）
@@ -200,7 +214,7 @@ impl StorageBackend for TracedBackend {
         dir: &str,
         tenant_id: i64,
         url_prefix: &str,
-    ) -> Result<Vec<StorageObject>, AppError> {
+    ) -> Result<StorageListing, AppError> {
         self.observed("list", self.inner.list(dir, tenant_id, url_prefix))
             .await
     }

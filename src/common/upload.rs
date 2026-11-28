@@ -940,8 +940,8 @@ mod tests {
             _dir: &str,
             _tenant_id: i64,
             _url_prefix: &str,
-        ) -> Result<Vec<crate::storage::StorageObject>, AppError> {
-            Ok(Vec::new())
+        ) -> Result<crate::storage::StorageListing, AppError> {
+            Ok(crate::storage::StorageListing::default())
         }
     }
 

@@ -312,6 +312,12 @@ async fn test_file_upload_delete_validation_errors() {
         .as_array()
         .expect("rows 应为数组，实际: {v}");
     assert!(v["data"]["total"].is_number(), "total 应为数字，实际: {v}");
+    // b373：截断标记必须在响应里（字段缺失 = 页面无法如实提示"列表不是全量"；
+    // 这里判"是布尔"而不是"等于 false"，两个方向都要能被看见）
+    assert!(
+        v["data"]["truncated"].is_boolean(),
+        "文件列表必须返回 truncated 布尔字段，实际: {v}"
+    );
 
     // 2. 危险扩展名（.exe 不在白名单）→ 400
     let body = multipart_body(

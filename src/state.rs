@@ -606,7 +606,7 @@ impl crate::storage::StorageBackend for HotStorageBackend {
         dir: &str,
         tenant_id: i64,
         url_prefix: &str,
-    ) -> Result<Vec<crate::storage::StorageObject>, crate::common::AppError> {
+    ) -> Result<crate::storage::StorageListing, crate::common::AppError> {
         self.0.list(dir, tenant_id, url_prefix).await
     }
 }

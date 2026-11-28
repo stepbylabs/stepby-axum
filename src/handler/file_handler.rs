@@ -59,6 +59,8 @@ pub struct FileInfo {
 pub struct FileListResponse {
     pub rows: Vec<FileInfo>,
     pub total: u64,
+    /// 存储层枚举是否触达硬上限（true ⇒ `rows`/`total` 与其后的筛选都不是全量；b373）
+    pub truncated: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -102,8 +104,10 @@ pub async fn list(
     let (offset, page_size) = crate::common::page::page_args(params.page_num, params.page_size);
 
     // 统一走存储后端列举（local 读目录 / s3 ListObjectsV2），URL 由后端生成；
-    // 目录带操作者租户维度，仅可见本租户文件
-    let objects = state
+    // 目录带操作者租户维度，仅可见本租户文件。
+    // b373：`truncated` 必须随响应回传——本地后端有 1 万条枚举硬顶，而筛选发生在
+    // 截断之后；页面若把"前 1 万条"当全量，用户既看不到也搜不到剩余文件且无从得知。
+    let listing = state
         .resolve_storage()
         .await?
         .list(
@@ -112,11 +116,12 @@ pub async fn list(
             &upload_cfg.common_url_prefix,
         )
         .await?;
+    let truncated = listing.truncated;
 
     // 排序键与展示串一起收集：`None`（存储后端不提供时间）必须排在最后，
     // 不能靠字符串 "-" 参与字典序比较（b284）
     let mut files: Vec<(Option<i64>, FileInfo)> = Vec::new();
-    for obj in objects {
+    for obj in listing.objects {
         let ext = std::path::Path::new(&obj.name)
             .extension()
             .and_then(|e| e.to_str())
@@ -178,7 +183,11 @@ pub async fn list(
     let end = start.saturating_add(page_size as usize).min(files.len());
     let rows = files.drain(start..end).map(|(_, info)| info).collect();
 
-    Ok(AjaxResult::success(FileListResponse { rows, total }))
+    Ok(AjaxResult::success(FileListResponse {
+        rows,
+        total,
+        truncated,
+    }))
 }
 
 /// POST /system/file/upload

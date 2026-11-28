@@ -284,6 +284,9 @@ impl SysDeptService {
                 "error.dept.ids_count_mismatch"
             )));
         }
+        // b373：批量入口与单条编辑共用同一排序号上限（此前只校验"非空/个数一致"，
+        // 1000 或 -1 会原样写库，而同一行在编辑对话框里再保存会被 garde 拒绝）
+        crate::common::order_num::ensure_order_nums_in_range(&order_nums)?;
 
         // 多租户越权防护：排序涉及的部门必须属于操作者租户（平台操作者放行）
         let targets = self

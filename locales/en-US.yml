@@ -28,6 +28,7 @@ error:
     post_missing_or_deleted: "%{count} position(s) do not exist or have been deleted (IDs: %{ids}); please refresh and retry"
     role_missing_or_deleted: "%{count} role(s) do not exist or have been deleted (IDs: %{ids}); please refresh and retry"
     menu_missing_or_deleted: "%{count} menu item(s) do not exist or have been deleted (IDs: %{ids}); please refresh and retry"
+    order_num_out_of_range: "Sort order %{value} is out of the allowed range (0-%{max})"
     concurrent_conflict: Another operation on the same object is in progress; please retry later
     concurrent_guard_unavailable: Concurrency protection is unavailable; this operation was not executed, please retry later
     session_owner_unresolved: Unable to confirm the session owner right now (user lookup failed); please retry later

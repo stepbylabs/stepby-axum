@@ -124,67 +124,88 @@ impl StorageBackend for LocalBackend {
         dir: &str,
         tenant_id: i64,
         url_prefix: &str,
-    ) -> Result<Vec<StorageObject>, AppError> {
+    ) -> Result<crate::storage::StorageListing, AppError> {
         let dir = dir_path(dir, tenant_id).await;
-        let entries: Vec<(String, u64, Option<i64>)> = tokio::task::spawn_blocking(
-            move || -> std::io::Result<Vec<(String, u64, Option<i64>)>> {
-                if !dir.exists() {
-                    return Ok(Vec::new());
-                }
-                let mut result = Vec::new();
-                // b349：列举硬顶——文件管理页每次分页请求都触发**全目录枚举**，
-                // 分片上传长期积累数万文件后 O(n) 退化（每开一页都全量读 + 排序）。
-                // 超 1 万条截断并 WARN（fail-safe：返回前 1 万条保证页面可用，
-                // 完整清单指引走运维清理；不静默——运维需要知道列举被截断）。
-                const MAX_LIST_ENTRIES: usize = 10_000;
-                let mut truncated = false;
-                for entry in std::fs::read_dir(&dir)? {
-                    if result.len() >= MAX_LIST_ENTRIES {
-                        truncated = true;
-                        break;
-                    }
-                    let Ok(entry) = entry else { continue };
-                    let Ok(meta) = entry.metadata() else { continue };
-                    if !meta.is_file() {
-                        continue;
-                    }
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    let size = meta.len();
-                    let modified = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-                    result.push((name, size, modified));
-                }
-                if truncated {
+        let (entries, truncated) = tokio::task::spawn_blocking(move || {
+            collect_top_level_files(&dir, MAX_LIST_ENTRIES).inspect(|(_, truncated)| {
+                if *truncated {
                     tracing::warn!(
                         dir = %dir.display(),
                         limit = MAX_LIST_ENTRIES,
-                        "文件列举达到硬顶被截断（目录长期未清理或分片上传堆积），文件管理页仅展示前 {MAX_LIST_ENTRIES} 条"
+                        "文件列举达到硬顶被截断（目录长期未清理或分片上传堆积），\
+                         文件管理页仅展示前 {MAX_LIST_ENTRIES} 条；截断标记随响应返回给页面"
                     );
                 }
-                Ok(result)
-            },
-        )
+            })
+        })
         .await
-        .map_err(|e| {
-            AppError::internal(&crate::tr!("error.file.list_task_failed")).with_source(e)
-        })?
+        .map_err(|e| AppError::internal(&crate::tr!("error.file.list_task_failed")).with_source(e))?
         .map_err(|e| AppError::internal(&crate::tr!("error.file.list_failed")).with_source(e))?;
 
         let prefix = crate::storage::tenant_scoped_path(url_prefix, tenant_id);
         let prefix = prefix.trim_end_matches('/');
-        Ok(entries
-            .into_iter()
-            .map(|(name, size, modified_secs)| StorageObject {
-                url: format!("{prefix}/{name}"),
-                name,
-                size,
-                modified_secs,
-            })
-            .collect())
+        Ok(crate::storage::StorageListing {
+            objects: entries
+                .into_iter()
+                .map(|(name, size, modified_secs)| StorageObject {
+                    url: format!("{prefix}/{name}"),
+                    name,
+                    size,
+                    modified_secs,
+                })
+                .collect(),
+            truncated,
+        })
     }
+}
+
+/// 文件列举硬顶（b349）：文件管理页每次分页请求都会触发**全目录枚举**，
+/// 分片上传长期积累数万文件后 O(n) 退化（每开一页都全量读 + 排序）。
+/// 这里只枚举到上限为止；是否真的被截断由 [`collect_top_level_files`] 判定并
+/// 由 `StorageListing.truncated` 如实回传给页面（b373）。
+const MAX_LIST_ENTRIES: usize = 10_000;
+
+/// 枚举目录下的直接子文件（按文件系统顺序），最多 `cap` 条。
+///
+/// 返回 `(条目, 是否截断)`：**只有确实还有下一条时**才置 `truncated`——
+/// 恰好 `cap` 个文件不算截断（"等于上限"与"超过上限"是两件事，
+/// 与导出截断标记同一条口径）。
+/// 目录条目元信息：文件名 / 字节数 / 修改时间（UNIX 秒；None = 后端不提供）
+type FileEntryMeta = (String, u64, Option<i64>);
+
+fn collect_top_level_files(
+    dir: &std::path::Path,
+    cap: usize,
+) -> std::io::Result<(Vec<FileEntryMeta>, bool)> {
+    let mut result = Vec::new();
+    if !dir.exists() {
+        return Ok((result, false));
+    }
+    let mut truncated = false;
+    for entry in std::fs::read_dir(dir)? {
+        let Ok(entry) = entry else { continue };
+        let Ok(meta) = entry.metadata() else { continue };
+        // 只统计文件；**判定截断必须在"确认这一条是文件"之后**——
+        // 旧实现把上限检查放在循环顶部，于是"恰好 cap 个文件 + 后面跟一个子目录"
+        // 会被误报为截断（测试 `collect_top_level_files_reports_truncation_without_off_by_one`
+        // 正是这样红的）。截断的含义是"还有文件没返回"，不是"目录里还有条目"。
+        if !meta.is_file() {
+            continue;
+        }
+        if result.len() >= cap {
+            truncated = true;
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let size = meta.len();
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        result.push((name, size, modified));
+    }
+    Ok((result, truncated))
 }
 
 #[cfg(test)]
@@ -235,10 +256,11 @@ mod tests {
             .list(&dir_str, 5, "/uploads/file")
             .await
             .expect("list 失败");
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].name, "hello.txt");
-        assert_eq!(list[0].size, 11);
-        assert_eq!(list[0].url, "/uploads/5/file/hello.txt");
+        assert!(!list.truncated, "单文件目录不得报截断");
+        assert_eq!(list.objects.len(), 1);
+        assert_eq!(list.objects[0].name, "hello.txt");
+        assert_eq!(list.objects[0].size, 11);
+        assert_eq!(list.objects[0].url, "/uploads/5/file/hello.txt");
 
         // 重复 save 覆盖
         backend
@@ -261,6 +283,36 @@ mod tests {
             .delete(&dir_str, 5, "hello.txt")
             .await
             .expect("重复删除应幂等");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// b373：枚举硬顶的"截断"语义必须精确——恰好等于上限不算截断，
+    /// 超过上限才算，且子目录不计入（页面只展示文件）。
+    /// 这条判据同时是 `StorageListing.truncated` 的唯一来源，红即"页面又在撒谎"。
+    #[test]
+    fn collect_top_level_files_reports_truncation_without_off_by_one() {
+        let root = temp_root();
+        let dir = root.join("file");
+        std::fs::create_dir_all(&dir).expect("创建目录失败");
+        for i in 0..3 {
+            std::fs::write(dir.join(format!("f{i}.txt")), b"x").expect("写文件失败");
+        }
+        // 子目录不参与文件列举
+        std::fs::create_dir_all(dir.join("sub")).expect("创建子目录失败");
+
+        let (entries, truncated) = collect_top_level_files(&dir, 2).expect("枚举失败");
+        assert_eq!(entries.len(), 2);
+        assert!(truncated, "3 个文件、上限 2 ⇒ 必须标记截断");
+
+        let (entries, truncated) = collect_top_level_files(&dir, 3).expect("枚举失败");
+        assert_eq!(entries.len(), 3, "子目录不得计入文件数");
+        assert!(!truncated, "恰好等于上限不算截断");
+
+        let (entries, truncated) =
+            collect_top_level_files(&root.join("missing"), 2).expect("缺失目录应返回空集");
+        assert!(entries.is_empty());
+        assert!(!truncated);
 
         std::fs::remove_dir_all(&root).ok();
     }
@@ -299,6 +351,7 @@ mod tests {
                 .list(&dir_str, 0, "/uploads/file")
                 .await
                 .unwrap()
+                .objects
                 .is_empty()
         );
         std::fs::remove_dir_all(&root).ok();

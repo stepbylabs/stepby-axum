@@ -499,7 +499,7 @@ impl StorageBackend for S3Backend {
         dir: &str,
         tenant_id: i64,
         _url_prefix: &str,
-    ) -> Result<Vec<StorageObject>, AppError> {
+    ) -> Result<crate::storage::StorageListing, AppError> {
         // 前缀对象 key：`uploads/{tid}/{dir}/`
         let dir_trim = crate::storage::tenant_scoped_path(dir, tenant_id);
         let dir_trim = dir_trim.trim_matches('/');
@@ -519,7 +519,12 @@ impl StorageBackend for S3Backend {
                 modified_secs,
             });
         }
-        Ok(out)
+        // S3 的 ListObjectsV2 会按 continuation-token 翻完全部页（`list_all`），
+        // 这里没有本地后端的枚举硬顶 ⇒ 结果即全量，截断标记恒 false。
+        Ok(crate::storage::StorageListing {
+            objects: out,
+            truncated: false,
+        })
     }
 }
 
@@ -1028,10 +1033,14 @@ mod wire_tests {
             .list(dir, tenant_id, "/uploads/file")
             .await
             .expect("list 失败");
-        assert_eq!(list.len(), 1, "应恰好列举一个对象");
-        assert_eq!(list[0].name, filename);
-        assert_eq!(list[0].size, payload.len() as u64);
-        assert_eq!(list[0].url, format!("{endpoint}/{BUCKET}/{expected_key}"));
+        assert!(!list.truncated, "S3 列举分页到底 ⇒ 不报截断");
+        assert_eq!(list.objects.len(), 1, "应恰好列举一个对象");
+        assert_eq!(list.objects[0].name, filename);
+        assert_eq!(list.objects[0].size, payload.len() as u64);
+        assert_eq!(
+            list.objects[0].url,
+            format!("{endpoint}/{BUCKET}/{expected_key}")
+        );
 
         // delete → DELETE，随后 read 为 None，重复 delete 幂等
         backend
@@ -1186,13 +1195,13 @@ mod wire_tests {
         assert_eq!(body, b"stepby s3 roundtrip");
 
         // 3. list：对象可见
-        let objects = backend
+        let listing = backend
             .list("uploads/file", 5, "")
             .await
             .expect("list 应成功");
         assert!(
-            objects.iter().any(|o| o.name == "it-roundtrip.txt"),
-            "list 应包含刚保存的对象，实际: {objects:?}"
+            listing.objects.iter().any(|o| o.name == "it-roundtrip.txt"),
+            "list 应包含刚保存的对象，实际: {listing:?}"
         );
 
         // 4. delete：幂等删除 + 复删成功
