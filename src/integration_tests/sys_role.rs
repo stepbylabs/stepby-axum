@@ -736,7 +736,16 @@ async fn test_role_list_create_time_filter() {
     ctx.assert_ok(&v);
 
     // 先不带日期取一次：既证明数据存在，也拿到服务端写入的 createTime（UTC 带 Z）
-    // ——窗口用它派生，避免「本地日 vs UTC 日」在凌晨时段把用例跑成偶然红。
+    // ——窗口用它派生。
+    //
+    // b380（凌晨时段实证）：窗口的「日」必须取 **本地日**（UTC 转 Local 后的日期段），
+    // 不是 createTime 的 UTC 日期段。`parse_query_end` 的纯日期上界按 **本地日历日**
+    // 换 UTC（b238 设计：用户筛"某天"= 本地日，与前端 parseTime 本地渲染自洽）；
+    // 而 createTime 是 UTC 墙钟——北京时间 00:00–08:00（UTC 前一日 16:00 之后）创建的
+    // 记录，UTC 日 ≠ 本地日，拿 UTC 日段当窗口会查到空集。原注释声称"避免本地日 vs
+    // UTC 日把用例跑成偶然红"，实际派生恰恰用了 UTC 日——白天跑必绿、凌晨跑必红
+    // （b380 门禁在 UTC 20:30 实测抓出）。界面显示与用户语义都是本地日，测试口径
+    // 必须与之对齐。
     let v = ctx
         .get_json("/system/role/list?roleKey=it_role_window")
         .await;
@@ -745,9 +754,11 @@ async fn test_role_list_create_time_filter() {
     let create_time = rows[0]["createTime"]
         .as_str()
         .expect("createTime 应为字符串");
-    let day = create_time
-        .get(0..10)
-        .expect("createTime 应为 RFC3339，前 10 位是日期");
+    let day = chrono::DateTime::parse_from_rfc3339(create_time)
+        .expect("createTime 应为 RFC3339")
+        .with_timezone(&chrono::Local)
+        .format("%Y-%m-%d")
+        .to_string();
     assert!(
         day.as_bytes()[4] == b'-' && day.as_bytes()[7] == b'-',
         "createTime 日期段格式异常: {create_time}"
