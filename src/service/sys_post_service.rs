@@ -71,7 +71,8 @@ pub struct PostAddDto {
     pub post_code: String,
     #[garde(length(chars, min = 1, max = 50))]
     pub post_name: String,
-    #[garde(range(min = 0))]
+    // 排序号边界与 `common::order_num::ORDER_NUM_MAX` 同一口径（b374）
+    #[garde(range(min = 0, max = 999))]
     pub post_sort: Option<i32>,
     #[garde(skip)]
     pub status: Option<String>,
@@ -89,7 +90,8 @@ pub struct PostEditDto {
     pub post_code: String,
     #[garde(length(chars, min = 1, max = 50))]
     pub post_name: String,
-    #[garde(range(min = 0))]
+    // 排序号边界与 `common::order_num::ORDER_NUM_MAX` 同一口径（b374）
+    #[garde(range(min = 0, max = 999))]
     pub post_sort: Option<i32>,
     #[garde(skip)]
     pub status: Option<String>,

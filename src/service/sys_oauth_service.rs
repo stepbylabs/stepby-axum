@@ -293,7 +293,9 @@ pub struct ProviderUpsertDto {
     pub auto_create_user: Option<String>,
     #[garde(skip)]
     pub enabled: Option<String>,
-    #[garde(skip)]
+    // 排序号边界与 `common::order_num::ORDER_NUM_MAX` 同一口径（b374；
+    // 前端输入原为 :max="9999"，与其它排序号口径不一，同批收窄）
+    #[garde(range(min = 0, max = 999))]
     pub display_order: Option<i32>,
     #[garde(length(chars, max = 500))]
     pub remark: Option<String>,

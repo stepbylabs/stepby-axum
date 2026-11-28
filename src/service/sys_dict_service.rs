@@ -154,7 +154,9 @@ impl From<&DictDataQueryDto> for PageDomain {
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DictDataAddDto {
-    #[garde(range(min = 0))]
+    // 排序号边界与 `common::order_num::ORDER_NUM_MAX` 同一口径（b374；
+    // 行为测试把字面量与常量钉在同一数上，改动必须同批）
+    #[garde(range(min = 0, max = 999))]
     pub dict_sort: Option<i32>,
     #[garde(length(chars, min = 1, max = 100))]
     pub dict_label: String,
@@ -183,7 +185,8 @@ pub struct DictDataAddDto {
 pub struct DictDataEditDto {
     #[garde(skip)]
     pub dict_code: i64,
-    #[garde(range(min = 0))]
+    // 排序号边界与 `common::order_num::ORDER_NUM_MAX` 同一口径（b374）
+    #[garde(range(min = 0, max = 999))]
     pub dict_sort: Option<i32>,
     #[garde(length(chars, min = 1, max = 100))]
     pub dict_label: String,

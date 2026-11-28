@@ -489,6 +489,9 @@ impl SysTenantNavService {
         operator: &str,
         operator_tid: i64,
     ) -> Result<SysTenantMenuVo, ServiceError> {
+        // 排序号边界与全仓口径一致（b374）：TenantNavAddDto 未接 garde derive，
+        // 服务层手动校验（常量单源 `common::order_num`）
+        crate::common::order_num::ensure_order_num_in_range(dto.order_num)?;
         let scope = self.resolve_write_scope(operator_tid).await?;
         let target_tid = effective_write_tenant(scope, dto.tenant_id)?;
         let key = crate::common::write_guard::nav_tree_key(target_tid);
@@ -599,6 +602,9 @@ impl SysTenantNavService {
         operator: &str,
         operator_tid: i64,
     ) -> Result<SysTenantMenuVo, ServiceError> {
+        // 排序号边界与全仓口径一致（b374）：TenantNavEditDto 未接 garde derive，
+        // 服务层手动校验（常量单源 `common::order_num`）
+        crate::common::order_num::ensure_order_num_in_range(dto.order_num)?;
         let scope = self.resolve_write_scope(operator_tid).await?;
         let row = self.load_scoped_row(scope, dto.l3_id).await?;
         // b337：防环校验与 UPDATE 必须同闸（`menu_tree_key` / `dept_tree_key` 的第三例）。

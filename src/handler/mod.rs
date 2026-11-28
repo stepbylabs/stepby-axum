@@ -44,6 +44,9 @@ pub mod outbound_metrics_guard;
 pub mod recording_command_handler;
 pub mod report_dataset_handler;
 pub mod scim_handler;
+/// 排序号边界单源锁（b374）：排序号家族字段的判据盘点闭合 + 手动校验接线
+#[cfg(test)]
+pub mod sort_range_guard;
 pub mod sso_handler;
 pub mod sys_backup_handler;
 pub mod sys_config_handler;

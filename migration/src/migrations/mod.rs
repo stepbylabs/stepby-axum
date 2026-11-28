@@ -137,3 +137,4 @@ pub mod m20261125_000001_recording_command;
 pub mod m20261125_000002_msg_send_log_send_time_idx;
 pub mod m20261126_000001_op_recording_run_query_idx;
 pub mod m20261126_000002_oper_log_user_agent;
+pub mod m20261129_000001_order_num_clamp;

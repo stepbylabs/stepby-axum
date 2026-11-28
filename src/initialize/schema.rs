@@ -672,6 +672,23 @@ pub(crate) async fn ensure_oper_log_user_agent_column(
     Ok(())
 }
 
+/// b374：排序号存量值钳回产品口径 0..=999（等价迁移
+/// `m20261129_000001_order_num_clamp`；存量库 AppInitializer 不跑 Migrator::up）。
+///
+/// 为何必须有本兜底：排序号入口的**写侧**收紧到 999 之后（b373/b374），存量库历史
+/// 写入的超界值（旧接口能存任意 i32；租户的 order_num 落根部门 sys_dept）会让
+/// "编辑存量行"变成死局——表单回显 5000 → 原样提交 → 被新判据 400 拒绝。SQL 与
+/// 迁移共用同一份 [`CLAMP_STATEMENTS`]（单一事实源），只 UPDATE 越界行 ⇒ 天然幂等，
+/// 每次启动执行零伤害。
+///
+/// 与 [`ensure_oper_log_user_agent_column`] 的"先探测再 ALTER"不同：这里是数据
+/// 归一而非建列，越界行不存在时 UPDATE 命中 0 行即 Ok；缺表探测在
+/// `clamp_order_nums` 内部完成（最小 harness 库没有后纪元表时逐表跳过）。
+pub(crate) async fn ensure_order_num_clamped(db: &DatabaseConnection) -> anyhow::Result<()> {
+    migration::migrations::m20261129_000001_order_num_clamp::clamp_order_nums(db).await?;
+    Ok(())
+}
+
 /// 幂等确保 DP-01 数据权限规则两表存在（§5.53，等价迁移 `m20261006_000002`）
 ///
 /// 为何必须有本兜底：embedded/存量库按架构约定**不跑 `Migrator::up`**，而规则引擎

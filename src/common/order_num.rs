@@ -28,7 +28,9 @@
 
 use crate::common::error::ServiceError;
 
-/// 排序号上限（与 `garde(range(min = 0, max = 999))` 的字面量一致；改动必须同批改三处 DTO 与前端）
+/// 排序号上限（与各 DTO 的 `garde(range(min = 0, max = 999))` 字面量一致；改动必须同批：
+/// canonical 判据以 `handler::sort_range_guard` 登记表为准（b374 起 11 处 DTO 字面量 +
+/// 4 处服务层手动接线），前端 `sortOrderInput.guard.test.ts` 的 SORT_FIELDS 同步）
 pub const ORDER_NUM_MAX: i32 = 999;
 
 /// 批量排序号逐项校验：必须落在 `0..=ORDER_NUM_MAX`。
@@ -37,6 +39,22 @@ pub const ORDER_NUM_MAX: i32 = 999;
 /// "参数不合法"——批量串里哪个数越界是用户唯一能自查的信息。
 pub fn ensure_order_nums_in_range(order_nums: &[i32]) -> Result<(), ServiceError> {
     if let Some(bad) = order_nums.iter().find(|n| !(0..=ORDER_NUM_MAX).contains(n)) {
+        return Err(ServiceError::bad_request(&crate::tr!(
+            "error.common.order_num_out_of_range",
+            max = ORDER_NUM_MAX,
+            value = bad
+        )));
+    }
+    Ok(())
+}
+
+/// 单值排序号校验（b374）：给**整个 DTO 未接 garde** 的入口用（如租户的
+/// `order_num`——`TenantAddDto/TenantEditDto` 没有 `Validate` derive，服务层
+/// 也不调 `i18n::validate`，那里的 garde 属性写了也是死装饰）。
+///
+/// 与批量版同一消息键（点名越界值），`None` = 未提供 = 合法（走缺省 0）。
+pub fn ensure_order_num_in_range(order_num: Option<i32>) -> Result<(), ServiceError> {
+    if let Some(bad) = order_num.filter(|n| !(0..=ORDER_NUM_MAX).contains(n)) {
         return Err(ServiceError::bad_request(&crate::tr!(
             "error.common.order_num_out_of_range",
             max = ORDER_NUM_MAX,
@@ -57,9 +75,22 @@ mod tests {
     }
 
     #[test]
+    fn single_value_boundaries() {
+        assert!(ensure_order_num_in_range(None).is_ok(), "未提供 = 合法");
+        assert!(ensure_order_num_in_range(Some(0)).is_ok());
+        assert!(ensure_order_num_in_range(Some(ORDER_NUM_MAX)).is_ok());
+    }
+
+    #[test]
     fn out_of_range_is_rejected_with_the_offending_value() {
         for bad in [ORDER_NUM_MAX + 1, -1, i32::MAX, i32::MIN] {
             let err = ensure_order_nums_in_range(&[1, bad, 2]).expect_err("越界排序号必须被拒");
+            assert_eq!(err.code, 400, "应 400，实际 {err:?}");
+            assert!(
+                err.to_string().contains(&bad.to_string()),
+                "错误信息必须点名越界值 {bad}，实际: {err}"
+            );
+            let err = ensure_order_num_in_range(Some(bad)).expect_err("越界排序号必须被拒");
             assert_eq!(err.code, 400, "应 400，实际 {err:?}");
             assert!(
                 err.to_string().contains(&bad.to_string()),

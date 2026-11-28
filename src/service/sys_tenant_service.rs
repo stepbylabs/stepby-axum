@@ -1267,6 +1267,9 @@ impl SysTenantService {
         operator_tid: i64,
     ) -> Result<TenantVo, ServiceError> {
         Self::ensure_platform_operator(operator_tid)?;
+        // 排序号边界与全仓口径一致（b374）：TenantAddDto 未接 garde derive，
+        // 服务层手动校验（常量单源 `common::order_num`）
+        crate::common::order_num::ensure_order_num_in_range(dto.order_num)?;
         let name = dto.tenant_name.trim();
         if name.is_empty() {
             return Err(ServiceError::bad_request(&crate::tr!(
@@ -1598,6 +1601,9 @@ impl SysTenantService {
         operator_tid: i64,
     ) -> Result<TenantVo, ServiceError> {
         Self::ensure_tenant_access(operator_tid, dto.tenant_id)?;
+        // 排序号边界与全仓口径一致（b374）：TenantEditDto 未接 garde derive，
+        // 服务层手动校验（常量单源 `common::order_num`）
+        crate::common::order_num::ensure_order_num_in_range(dto.order_num)?;
         // 显式清空声明（批次 4）：白名单校验 + 与提交值冲突检测（400），缺省为空集
         let clears = crate::common::clear_fields::resolve(&dto)?;
         let tenant = self.load_tenant(dto.tenant_id).await?;

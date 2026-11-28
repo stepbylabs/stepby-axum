@@ -305,6 +305,13 @@ impl AppInitializer {
             .await
             .map_err(|e| anyhow::anyhow!("初始化 sys_oper_log.user_agent 列失败: {}", e))?;
 
+        // 3.3c b374：排序号存量值钳回 0..=999（等价 m20261129_000001_order_num_clamp）。
+        // 必须在种子/业务启动前执行：写侧判据已收紧，存量超界值不先钳会让
+        // "编辑存量行"变成死局（回显 5000 → 提交 → 400）。
+        ensure_order_num_clamped(&db)
+            .await
+            .map_err(|e| anyhow::anyhow!("排序号存量钳制失败: {}", e))?;
+
         // 3.4 Tier-S #3：幂等确保 sys_pat 表存在（存量库向后兼容）
         // 背景：m20260823_000001_sys_pat 迁移负责全新库建表，但 AppInitializer 启动不跑
         // Migrator::up（避免对已有种子数据的存量库重跑 seed 导致主键冲突），故存量库需在此

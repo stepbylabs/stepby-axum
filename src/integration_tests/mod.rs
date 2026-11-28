@@ -73,6 +73,7 @@ mod scim;
 mod scim_groups;
 mod shared_store_bootstrap;
 mod shared_store_gc;
+mod sort_order_num_b374;
 mod sso;
 mod switch_modes;
 mod switch_states;
