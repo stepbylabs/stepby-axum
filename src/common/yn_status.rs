@@ -49,6 +49,16 @@ pub fn ensure_yn_status(field: &str, status: Option<&String>) -> Result<(), Serv
     )))
 }
 
+/// 组合闸（b378）：一次校验同函数内的多个 yn 字段，逐个点名。
+/// 用于 menu 的 visible/is_frame/is_cache 这类"同一 DTO 多枚 yn 旗标"——
+/// 各自调用 [`ensure_yn_status`] 与组合版判据完全等价，只是少几行样板。
+pub fn ensure_yn_flags(fields: &[(&str, Option<&String>)]) -> Result<(), ServiceError> {
+    for (field, value) in fields {
+        ensure_yn_status(field, *value)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::ensure_yn_status;
@@ -81,5 +91,28 @@ mod tests {
         let err =
             ensure_yn_status("dashboardStatus", Some(&"x".to_string())).expect_err("越界必须拒");
         assert!(err.to_string().contains("dashboardStatus"));
+    }
+
+    /// b378 用例：组合闸逐字段点名、全部合法放行、None 放行
+    #[test]
+    fn yn_flags_combo_table() {
+        use super::ensure_yn_flags;
+        let vis = "0".to_string();
+        let frame = "1".to_string();
+        assert!(
+            ensure_yn_flags(&[
+                ("visible", Some(&vis)),
+                ("is_frame", Some(&frame)),
+                ("is_cache", None)
+            ])
+            .is_ok()
+        );
+        let bad = "yes".to_string();
+        let err = ensure_yn_flags(&[("visible", Some(&vis)), ("is_frame", Some(&bad))])
+            .expect_err("越界必须拒");
+        assert!(
+            err.to_string().contains("is_frame"),
+            "要点名 is_frame，实际: {err}"
+        );
     }
 }

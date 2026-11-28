@@ -558,6 +558,12 @@ impl SysOauthService {
         validate_provider_type(&dto.provider_type)?;
         // b376：URL 格式闸（归一化 trim + scheme/host 校验），add/edit 唯一判据
         Self::validate_provider_urls(&mut dto)?;
+        // yn 旗标闸（b378）：auto_create_user 是登录自动建号的安全开关，
+        // 消费点精确匹配 == "1"（sys_oauth_service 1017），任意串=开关静默失效
+        crate::common::yn_status::ensure_yn_status(
+            "auto_create_user",
+            dto.auto_create_user.as_ref(),
+        )?;
         if self
             .provider_repo
             .exists_by_code(&dto.provider_code)
@@ -608,6 +614,12 @@ impl SysOauthService {
         validate_provider_type(&dto.provider_type)?;
         // b376：URL 格式闸（与 add 同一判据，编辑存量行也不放行坏地址）
         Self::validate_provider_urls(&mut dto)?;
+        // yn 旗标闸（b378）：auto_create_user 是登录自动建号的安全开关，
+        // 消费点精确匹配 == "1"（sys_oauth_service 1017），任意串=开关静默失效
+        crate::common::yn_status::ensure_yn_status(
+            "auto_create_user",
+            dto.auto_create_user.as_ref(),
+        )?;
         let provider_id = dto.provider_id.ok_or_else(|| {
             ServiceError::bad_request(&crate::tr!("error.oauth.provider_id_invalid"))
         })?;

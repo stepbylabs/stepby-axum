@@ -47,8 +47,8 @@ mod status_enum_guard_lock {
         ("src/service/report_dataset_service.rs", "pub async fn edit_dataset(", "ensure_yn_status", 1),
         ("src/service/report_dataset_service.rs", "pub async fn save_dashboard(", "ensure_yn_status", 1),
         // menu：add + edit（edit_menu 委派 edit_menu_locked，闸在后者）
-        ("src/service/sys_menu_service.rs", "async fn add_menu_locked(", "ensure_yn_status", 1),
-        ("src/service/sys_menu_service.rs", "async fn edit_menu_locked(", "ensure_yn_status", 1),
+        ("src/service/sys_menu_service.rs", "async fn add_menu_locked(", "ensure_yn", 2),
+        ("src/service/sys_menu_service.rs", "async fn edit_menu_locked(", "ensure_yn", 2),
         // msg：channel/template 各 add/edit
         ("src/service/sys_msg_service.rs", "pub async fn add_channel(", "ensure_yn_status", 1),
         ("src/service/sys_msg_service.rs", "pub async fn edit_channel(", "ensure_yn_status", 1),
@@ -66,8 +66,8 @@ mod status_enum_guard_lock {
         ("src/service/sys_report_service.rs", "pub async fn change_sub_status(", "ensure_yn_status", 1),
         // role：add/edit + 专用状态端点（&str 形参）
         // oauth provider：enabled add/edit（toggle 端点自有校验）
-        ("src/service/sys_oauth_service.rs", "pub async fn add_provider(", "ensure_yn_status", 1),
-        ("src/service/sys_oauth_service.rs", "pub async fn edit_provider(", "ensure_yn_status", 1),
+        ("src/service/sys_oauth_service.rs", "pub async fn add_provider(", "ensure_yn", 2),
+        ("src/service/sys_oauth_service.rs", "pub async fn edit_provider(", "ensure_yn", 2),
         ("src/service/sys_role_service.rs", "pub async fn add_role(", "ensure_yn_status", 1),
         ("src/service/sys_role_service.rs", "pub async fn edit_role(", "ensure_yn_status", 1),
         ("src/service/sys_role_service.rs", "pub async fn update_role_status(", "ensure_yn_status", 1),
@@ -127,9 +127,10 @@ mod status_enum_guard_lock {
             if f.lines.is_empty() {
                 continue;
             }
-            let n = f.text().matches("fn ensure_yn_status").count();
+            let n = f.text().matches("fn ensure_yn_status").count()
+                + f.text().matches("fn ensure_yn_flags").count();
             if rel == "src/common/yn_status.rs" {
-                assert_eq!(n, 1, "判据本体应恰一份定义，实际 {n}");
+                assert_eq!(n, 2, "判据本体（单值+组合）应各恰一份定义，实际 {n}");
             } else {
                 assert_eq!(
                     n, 0,
@@ -184,6 +185,13 @@ mod status_enum_guard_lock {
                 "ensure_yn_status 函数体丢失判据 `{marker}`——闸被改弱"
             );
         }
+        // 组合闸（b378）：委托到单值判据 + 遍历点名（独立函数体，单独验活）
+        let flags_body =
+            prod_scan::fn_body(&text, "pub fn ensure_yn_flags").expect("ensure_yn_flags 必须存在");
+        assert!(
+            flags_body.contains("ensure_yn_status("),
+            "ensure_yn_flags 必须委托 ensure_yn_status（复制判据=第二份实现）"
+        );
     }
 
     // ==================== 判据③：闭合腿 ====================
@@ -192,6 +200,11 @@ mod status_enum_guard_lock {
     fn every_dto_write_shape_file_is_inventoried() {
         let needle_a = "Set(dto.status";
         let needle_b = "Set(dto.enabled";
+        // b378：yn 旗标族（visible/is_frame/is_cache/auto_create_user）——同一直写形态
+        let needle_c = "Set(dto.visible";
+        let needle_d = "Set(dto.is_frame";
+        let needle_e = "Set(dto.is_cache";
+        let needle_f = "Set(dto.auto_create_user";
         let mut hit = 0usize;
         let mut problems = Vec::new();
         for rel in prod_scan::rel_paths("src/service") {
@@ -200,7 +213,12 @@ mod status_enum_guard_lock {
                 continue;
             }
             let text = f.text();
-            let n = text.matches(needle_a).count() + text.matches(needle_b).count();
+            let n = text.matches(needle_a).count()
+                + text.matches(needle_b).count()
+                + text.matches(needle_c).count()
+                + text.matches(needle_d).count()
+                + text.matches(needle_e).count()
+                + text.matches(needle_f).count();
             if n == 0 {
                 continue;
             }

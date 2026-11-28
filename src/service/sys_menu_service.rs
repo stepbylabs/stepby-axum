@@ -470,6 +470,14 @@ impl SysMenuService {
         am.is_cache = Set(dto.is_cache.clone());
         am.menu_type = Set(Some(menu_type));
         am.visible = Set(dto.visible.clone());
+        // yn 旗标闸（b378）：visible/is_frame/is_cache 前端 radio 只发 0/1；
+        // 任意串让 auth 路由装配的精确匹配（visible=="1"/is_frame!="0"/is_cache=="1"）
+        // 全部静默失真（菜单恒显/外链判定漂移/缓存开关失效）
+        crate::common::yn_status::ensure_yn_flags(&[
+            ("visible", dto.visible.as_ref()),
+            ("is_frame", dto.is_frame.as_ref()),
+            ("is_cache", dto.is_cache.as_ref()),
+        ])?;
         crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         am.status = Set(dto.status.clone().or_else(|| Some("0".to_string())));
         am.perms = Set(perms_val);
@@ -651,6 +659,14 @@ impl SysMenuService {
         if let Some(ref vis) = dto.visible {
             am.visible = Set(Some(vis.clone()));
         }
+        // yn 旗标闸（b378）：visible/is_frame/is_cache 前端 radio 只发 0/1；
+        // 任意串让 auth 路由装配的精确匹配（visible=="1"/is_frame!="0"/is_cache=="1"）
+        // 全部静默失真（菜单恒显/外链判定漂移/缓存开关失效）
+        crate::common::yn_status::ensure_yn_flags(&[
+            ("visible", dto.visible.as_ref()),
+            ("is_frame", dto.is_frame.as_ref()),
+            ("is_cache", dto.is_cache.as_ref()),
+        ])?;
         crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         if let Some(ref status) = dto.status {
             am.status = Set(Some(status.clone()));
