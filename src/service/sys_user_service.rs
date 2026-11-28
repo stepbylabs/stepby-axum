@@ -2075,6 +2075,12 @@ impl SysUserService {
         operator_tid: i64,
     ) -> Result<SysUserModel, ServiceError> {
         crate::common::i18n::validate(&dto)?;
+        // b366：`role_ids/post_ids/dept_ids` 是 JSON 数组，绕过 `parse_id_list` 的解析期上限。
+        // 不设界时超量 id 会一路进 `is_in(...)`（SQLite 超绑定变量上限 ⇒ 500），
+        // 且批量读未分片；这里与逗号列表共用 `MAX_ID_LIST_LEN` 与同一句 400 文案。
+        crate::utils::ensure_id_list_len(dto.role_ids.as_ref().map_or(0, Vec::len))?;
+        crate::utils::ensure_id_list_len(dto.post_ids.as_ref().map_or(0, Vec::len))?;
+        crate::utils::ensure_id_list_len(dto.dept_ids.as_ref().map_or(0, Vec::len))?;
 
         // G18：按国家/地区校验手机号（方案 D 多地区化）
         validate_phone_by_region(&dto.phonenumber, &dto.country_code)?;
@@ -2315,6 +2321,10 @@ impl SysUserService {
         }
 
         crate::common::i18n::validate(&dto)?;
+        // b366：与 add_user 同一上限（JSON 数组入口，见其注释）
+        crate::utils::ensure_id_list_len(dto.role_ids.as_ref().map_or(0, Vec::len))?;
+        crate::utils::ensure_id_list_len(dto.post_ids.as_ref().map_or(0, Vec::len))?;
+        crate::utils::ensure_id_list_len(dto.dept_ids.as_ref().map_or(0, Vec::len))?;
 
         // G18：按国家/地区校验手机号（方案 D 多地区化）
         validate_phone_by_region(&dto.phonenumber, &dto.country_code)?;

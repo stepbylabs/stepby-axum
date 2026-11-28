@@ -874,3 +874,115 @@ async fn test_email_occupancy_rejected_on_add_and_profile() {
     );
     assert_eq!(v["code"], 200);
 }
+
+/// b366：JSON 数组的 id 列表必须与逗号列表同一上限。
+///
+/// 逗号列表（`parse_id_list`）在解析期就拒绝超过 `MAX_ID_LIST_LEN` 项，而 JSON body 里的
+/// `Vec<i64>` 绕过解析器——修前 1001 个 roleIds 会一路进 `Column::is_in(...)`（SQLite 直接
+/// 报 "too many SQL variables" ⇒ 500），修后与逗号列表给出**同一句** 400。
+///
+/// 双向钉住：同一份 payload 去掉 `roleIds` 必须 200（证明拒绝来自数组长度，
+/// 不是请求其它字段写错）；且被拒时库里不得留下半成品用户。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_add_user_rejects_oversized_id_array_like_comma_list() {
+    let ctx = TestContext::new().await;
+    let over: Vec<i64> = (1..=crate::utils::MAX_ID_LIST_LEN as i64 + 1).collect();
+
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            "/system/user",
+            Some(serde_json::json!({
+                "deptId": 103,
+                "userName": "it_oversized_ids",
+                "nickName": "超量 id 数组",
+                "email": "it_oversized_ids@stepby.test",
+                "phonenumber": "13800003333",
+                "password": "Stepby@12345",
+                "status": "0",
+                "roleIds": over
+            })),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "超量 id 数组必须是可判定的 400（不是 500、不是静默成功），实际: HTTP {status} {v}"
+    );
+    assert_eq!(v["code"], 400);
+    assert!(
+        v["msg"]
+            .as_str()
+            .is_some_and(|m| m.contains(&crate::utils::MAX_ID_LIST_LEN.to_string())),
+        "文案必须点名上限（与逗号列表同句），实际: {v}"
+    );
+
+    // 零写：被拒的请求不得留下用户行
+    let v = ctx
+        .get_json("/system/user/list?userName=it_oversized_ids")
+        .await;
+    assert!(
+        v["rows"].as_array().is_some_and(|r| r.is_empty()),
+        "被拒请求不得落库，实际: {v}"
+    );
+
+    // 对照组：同一份 payload 去掉 roleIds ⇒ 200（拒绝确实来自数组长度）
+    let v = ctx
+        .post_json(
+            "/system/user",
+            serde_json::json!({
+                "deptId": 103,
+                "userName": "it_oversized_ids",
+                "nickName": "超量 id 数组",
+                "email": "it_oversized_ids@stepby.test",
+                "phonenumber": "13800003333",
+                "password": "Stepby@12345",
+                "status": "0"
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+}
+
+/// b366（结构面）：**远高于方言绑定变量上限**的 id 数组不得变成 500。
+///
+/// 上一条用例钉的是"与逗号列表同一句文案"；这一条钉的是失败的**种类**：
+/// 修前 40000 个 `roleIds` 会一路进 `Column::is_in(vec)`，SQLite 超过
+/// `SQLITE_MAX_VARIABLE_NUMBER` 直接报 "too many SQL variables" ⇒ 客户端看到 500
+/// （"服务器错误"而不是"你的请求不合法"），且 SQL 构造成本已经付掉。
+/// 上限判据在**服务入口第一步**就拒绝，数据库连接与绑定参数都不再被这份输入放大。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_huge_id_array_is_rejected_before_sql() {
+    let ctx = TestContext::new().await;
+    // 40000 > 32766（SQLite 3.32+ 的默认上限），刻意留足余量
+    let huge: Vec<i64> = (1..=40_000).collect();
+
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            "/system/user",
+            Some(serde_json::json!({
+                "deptId": 103,
+                "userName": "it_huge_ids",
+                "nickName": "超大 id 数组",
+                "email": "it_huge_ids@stepby.test",
+                "phonenumber": "13800004444",
+                "password": "Stepby@12345",
+                "status": "0",
+                "roleIds": huge
+            })),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "超大 id 数组必须是 400（不是方言 SQL 错误折成的 500），实际: HTTP {status} {v}"
+    );
+    assert_eq!(v["code"], 400);
+    assert!(
+        v["msg"]
+            .as_str()
+            .is_some_and(|m| m.contains(&crate::utils::MAX_ID_LIST_LEN.to_string())),
+        "必须是上限文案而不是数据库错误，实际: {v}"
+    );
+}

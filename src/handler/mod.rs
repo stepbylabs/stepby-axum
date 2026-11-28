@@ -19,6 +19,9 @@ pub mod flow_handler;
 pub mod health;
 pub mod health_probes;
 pub mod ip_location_handler;
+/// JSON 数组 id 入口的上限对等锁（b366）：请求体里的 id 数组必须与逗号列表同界
+#[cfg(test)]
+pub mod json_id_list_cap_guard;
 pub mod monitor_alert_handler;
 pub mod monitor_cache_handler;
 pub mod monitor_log_handler;

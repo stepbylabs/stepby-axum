@@ -939,6 +939,20 @@ impl ScimGroupService {
         mapping_type: Option<String>,
         binding_target_ids: Option<Vec<i64>>,
     ) -> Result<ScimGroupAdminDetail, ScimError> {
+        // b366：`bindingTargetIds` 是 JSON 数组，绕过逗号列表的解析期上限——超量时下面的
+        // `is_in(targets.clone())` 会撞方言绑定变量上限（500 而非 400），并放大后续 diff 写入。
+        // 先判长度再抢闸：非法输入不该占着 RBAC 闸。
+        if let Some(targets) = &binding_target_ids {
+            crate::utils::ensure_id_list_len(targets.len()).map_err(|_| {
+                ScimError::new(
+                    400,
+                    crate::tr!(
+                        "error.common.id_list_too_many",
+                        max = crate::utils::MAX_ID_LIST_LEN
+                    ),
+                )
+            })?;
+        }
         let _rbac_guard = self.lock_rbac_bind().await?;
         let m = self.find_active_scoped(id, operator_tid).await?;
         if let Some(mt) = &mapping_type {

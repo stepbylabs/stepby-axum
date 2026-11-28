@@ -606,6 +606,9 @@ impl SysRoleService {
     ) -> Result<SysRoleModel, ServiceError> {
         crate::common::i18n::validate(&dto)?;
         Self::ensure_data_scope(dto.data_scope.as_ref())?;
+        // b366：`menu_ids` 是 JSON 数组，绕过 `parse_id_list` 的解析期上限——超量时会一路进
+        // `is_in(...)` 与逐条授权写入（SQLite 超绑定变量上限 ⇒ 500）。与逗号列表共用上限。
+        crate::utils::ensure_id_list_len(dto.menu_ids.as_ref().map_or(0, Vec::len))?;
 
         // role_key 查重（**租户内唯一**，与唯一索引 uk_sys_role_tenant_key 语义对齐，台账 P0-3）：
         // 查重范围 = 角色归属租户（新角色归属操作者租户，见下方 am.tenant_id），
@@ -730,6 +733,8 @@ impl SysRoleService {
     ) -> Result<SysRoleModel, ServiceError> {
         crate::common::i18n::validate(&dto)?;
         Self::ensure_data_scope(dto.data_scope.as_ref())?;
+        // b366：与 add_role 同一上限（JSON 数组入口，见其注释）
+        crate::utils::ensure_id_list_len(dto.menu_ids.as_ref().map_or(0, Vec::len))?;
 
         // 查询角色是否存在
         let existing = self
@@ -1293,6 +1298,9 @@ impl SysRoleService {
     ) -> Result<(), ServiceError> {
         crate::common::i18n::validate(&dto)?;
         Self::ensure_data_scope(Some(&dto.data_scope))?;
+        // b366：`dept_ids`（自定义数据权限）同样是 JSON 数组——超量时既会撑爆 `is_in(...)`，
+        // 又会在 `sys_role_dept` 里插满行；与逗号列表共用上限。
+        crate::utils::ensure_id_list_len(dto.dept_ids.len())?;
 
         // 超管保护
         if dto.role_id == SUPER_ADMIN_ROLE_ID {

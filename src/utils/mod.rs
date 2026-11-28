@@ -48,6 +48,25 @@ impl fmt::Display for ParseIdListError {
 
 impl std::error::Error for ParseIdListError {}
 
+/// JSON 数组入口的同一上限判据（与逗号列表共用 [`MAX_ID_LIST_LEN`] 与错误类型）。
+///
+/// 为什么需要它（b366）：[`parse_id_list`] 在**解析阶段**就拒绝超长列表，而 JSON body 里的
+/// `Vec<i64>` 绕过了这个解析器——同一个"绑定 id 列表"语义在两个入口有两条边界：
+/// 逗号列表 1001 项返回 400 `id_list_too_many`，JSON 数组却能一路走到 `Column::is_in(vec)`。
+/// 超量时的失败形态是**方言相关的 500**（SQLite 超过 `SQLITE_MAX_VARIABLE_NUMBER` 即报
+/// "too many SQL variables"），调用方拿到的是"服务器错误"而不是"你的请求不合法"，
+/// 且构造成千上万个绑定参数本身就是一次可被放大的资源消耗。
+///
+/// 复用 [`ParseIdListError::TooMany`]（而非新造错误）是刻意的：两个入口对"列表太长"
+/// 必须给出**同一句**用户可见文案，否则同一件事在两处有不同的可判定性。
+pub fn ensure_id_list_len(len: usize) -> Result<(), ParseIdListError> {
+    if len > MAX_ID_LIST_LEN {
+        Err(ParseIdListError::TooMany)
+    } else {
+        Ok(())
+    }
+}
+
 /// 解析逗号分隔的 ID 列表（严格版）。
 ///
 /// 与旧实现的关键差异：**任何一项不合法都返回错误，不再静默丢弃**。
@@ -138,6 +157,32 @@ mod tests {
         assert_eq!(
             parse_id_list::<i64>(&over_limit),
             Err(ParseIdListError::TooMany)
+        );
+    }
+
+    /// b366：JSON 数组入口的上限与逗号列表同一常量、同一错误类型。
+    ///
+    /// 双向钉住：1000 项（上限本身）必须放行，1001 项必须拒绝——只钉拒绝方向的话，
+    /// 把常量误改成 0 也会绿。
+    #[test]
+    fn ensure_id_list_len_matches_the_comma_list_boundary() {
+        assert_eq!(ensure_id_list_len(0), Ok(()));
+        assert_eq!(ensure_id_list_len(MAX_ID_LIST_LEN), Ok(()));
+        assert_eq!(
+            ensure_id_list_len(MAX_ID_LIST_LEN + 1),
+            Err(ParseIdListError::TooMany)
+        );
+        // 两个入口对"太长"必须给同一句用户可见文案（`From<ParseIdListError>` 单源）
+        let via_comma = parse_id_list::<i64>(
+            &(1..=MAX_ID_LIST_LEN + 1)
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+        )
+        .expect_err("超长逗号列表必须拒绝");
+        assert_eq!(
+            ensure_id_list_len(MAX_ID_LIST_LEN + 1).expect_err("超长 JSON 数组必须拒绝"),
+            via_comma
         );
     }
 }
