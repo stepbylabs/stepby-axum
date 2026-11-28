@@ -7,6 +7,7 @@
 //! - 参数校验使用 garde crate（经 common::i18n::validate 统一入口）
 //! - 数据访问通过 Repository 层委托
 
+use chrono::NaiveDateTime;
 use futures::future::FutureExt;
 use garde::Validate;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait};
@@ -114,6 +115,18 @@ pub struct RoleQueryDto {
     pub role_name: Option<String>,
     pub role_key: Option<String>,
     pub status: Option<String>,
+    /// 开始时间（兼容前端 addDateRange 嵌套格式 `params[beginTime]`）
+    ///
+    /// b372：角色页的「创建时间」区间筛选此前是**装饰性控件**——前端照常发送
+    /// `params[beginTime]`/`params[endTime]`（`addDateRange`），而本 DTO 没有这两个字段，
+    /// serde 默认忽略未知键 ⇒ 列表与导出都按全量返回，用户看到"筛了日期但结果没变"。
+    /// 仓储 `find_page_with_data_scope` 早已支持 `begin_time`/`end_time`（此前调用点
+    /// 硬编码 `None, None`），补齐 DTO 与调用点即可，口径与 config/dict 完全一致。
+    #[serde(alias = "params[beginTime]", default)]
+    pub begin_time: Option<String>,
+    /// 结束时间（兼容前端 addDateRange 嵌套格式 `params[endTime]`）
+    #[serde(alias = "params[endTime]", default)]
+    pub end_time: Option<String>,
 }
 
 impl From<&RoleQueryDto> for PageDomain {
@@ -128,6 +141,25 @@ impl From<&RoleQueryDto> for PageDomain {
         page.sanitize_order_fields();
         page
     }
+}
+
+/// 角色查询的时间窗口解析（b372）。
+///
+/// 列表与导出两处调用点共用这一份：区间语义（纯日期 → 当天末尾、完整时刻 → 该秒末）
+/// 由 [`crate::common::datetime`] 统一裁决，这里只做"空白 = 不限"的归一。
+/// 两份副本会立刻漂移（b371 的教训：同一语义两条通道靠注释纪律必然对不齐）。
+fn parse_role_window(
+    query: &RoleQueryDto,
+) -> Result<(Option<NaiveDateTime>, Option<NaiveDateTime>), ServiceError> {
+    let begin = match query.begin_time.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
+        _ => None,
+    };
+    let end = match query.end_time.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_end(s)?),
+        _ => None,
+    };
+    Ok((begin, end))
 }
 
 /// 角色视图对象（含已绑定菜单 ID 列表）
@@ -414,6 +446,8 @@ impl SysRoleService {
         operator_user_id: Option<i64>,
         tenant_scope: Option<i64>,
     ) -> Result<(Vec<SysRoleModel>, u64), ServiceError> {
+        // b372：创建时间窗口（列表与导出共用 `parse_role_window`，禁止各写一份）
+        let (begin, end) = parse_role_window(&query)?;
         let page = PageDomain::from(&query);
         let offset = page.offset();
         let limit = page.limit();
@@ -441,8 +475,8 @@ impl SysRoleService {
                 query.role_key.as_deref(),
                 query.status.as_deref(),
                 scope_ref,
-                None,
-                None,
+                begin,
+                end,
                 tenant_scope,
                 sort,
             )
@@ -465,6 +499,9 @@ impl SysRoleService {
 
         // 导出与页面列表同序：动态排序白名单解析口径一致
         let page = PageDomain::from(&query);
+        // b372：导出的时间窗口与列表同源（此前列表/导出都丢参数，导出侧尤其危险——
+        // 用户以为"筛选后导出"，拿到的却是全量行）
+        let (begin, end) = parse_role_window(&query)?;
         let sort = page.order_by_column.as_deref().and_then(|prop| {
             sort::resolve_column::<crate::entity::sys_role::Entity>(prop, SORTABLE_COLUMNS)
                 .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
@@ -480,8 +517,8 @@ impl SysRoleService {
                 query.role_key.as_deref(),
                 query.status.as_deref(),
                 scope_role_ids.as_deref(),
-                None,
-                None,
+                begin,
+                end,
                 tenant_scope,
                 sort,
             )
@@ -2013,4 +2050,91 @@ pub struct RoleOptionVo {
     pub role_id: i64,
     pub role_name: String,
     pub role_key: String,
+}
+
+#[cfg(test)]
+mod role_window_tests {
+    //! b372：角色「创建时间」筛选的判据自证。
+    //!
+    //! 立的案：前端角色页有 `role.search.createTime` 区间控件并照常发送
+    //! `params[beginTime]`/`params[endTime]`，而 `RoleQueryDto` 没有这两个字段
+    //! （serde 默认忽略未知键）⇒ 列表与导出都按全量返回。
+    //! 这里钉住三件事：线上键名能被 DTO 接住、纯日期按"当天末尾"解释、空串 = 不限。
+
+    use super::*;
+
+    fn dto(begin: Option<&str>, end: Option<&str>) -> RoleQueryDto {
+        RoleQueryDto {
+            page_num: 1,
+            page_size: 10,
+            order_by_column: None,
+            is_asc: None,
+            role_name: None,
+            role_key: None,
+            status: None,
+            begin_time: begin.map(str::to_string),
+            end_time: end.map(str::to_string),
+        }
+    }
+
+    /// 线上口径：axios 把 `addDateRange` 的嵌套键序列化成 `params[beginTime]`。
+    /// 若把 alias 写错（或删掉字段），本断言立即红。
+    #[test]
+    fn wire_keys_are_accepted_by_the_dto() {
+        let parsed: RoleQueryDto = serde_json::from_value(serde_json::json!({
+            "pageNum": 2,
+            "pageSize": 20,
+            "params[beginTime]": "2026-11-01",
+            "params[endTime]": "2026-11-02"
+        }))
+        .expect("嵌套日期键必须能被 DTO 反序列化");
+        assert_eq!(parsed.page_num, 2);
+        assert_eq!(parsed.page_size, 20);
+        assert_eq!(parsed.begin_time.as_deref(), Some("2026-11-01"));
+        assert_eq!(parsed.end_time.as_deref(), Some("2026-11-02"));
+    }
+
+    /// 纯日期上界必须扩到"当天末尾"：`2026-11-02` 不能把 11-02 当天创建的行排除掉。
+    ///
+    /// 断言只比较**同一解析入口**产出的三个瞬间（当天最后一秒 / 次日零点），
+    /// 不硬编码 UTC 字面量——`parse_query_date` 按部署本地时区换算，写死
+    /// `2026-11-02 23:59:59` 在非 +08 的 CI 上会红，而那是测试的错不是代码的错。
+    #[test]
+    fn pure_date_end_covers_the_whole_day() {
+        let (begin, end) = parse_role_window(&dto(Some("2026-11-01"), Some("2026-11-02"))).unwrap();
+        let begin = begin.expect("开始时间应解析成功");
+        let end = end.expect("结束时间应解析成功");
+        assert!(begin < end, "开始必须早于结束（实际 {begin} / {end}）");
+        let last_second = crate::common::datetime::parse_query_date("2026-11-02 23:59:59").unwrap();
+        let next_day_zero = crate::common::datetime::parse_query_date("2026-11-03").unwrap();
+        assert!(
+            end > last_second,
+            "结束上界必须越过当天 23:59:59（实际 {end} vs {last_second}）"
+        );
+        assert!(
+            end < next_day_zero,
+            "结束上界不得跨到次日零点（实际 {end} vs {next_day_zero}）"
+        );
+    }
+
+    /// 缺省/空串 = 不限（不把空区间解释成"排除了所有行"）。
+    #[test]
+    fn blank_window_means_unbounded() {
+        for (b, e) in [
+            (None, None),
+            (Some(""), Some("")),
+            (Some("   "), Some(" \t")),
+        ] {
+            let (begin, end) = parse_role_window(&dto(b, e)).unwrap();
+            assert!(begin.is_none(), "开始时间 {b:?} 应视为不限");
+            assert!(end.is_none(), "结束时间 {e:?} 应视为不限");
+        }
+    }
+
+    /// 非法日期必须 400（与 config/dict 同口径），不得静默当成不限。
+    #[test]
+    fn invalid_date_is_rejected() {
+        let err = parse_role_window(&dto(Some("2026-13-99"), None)).expect_err("非法日期必须拒绝");
+        assert_eq!(err.code, 400, "应 400，实际 {err:?}");
+    }
 }

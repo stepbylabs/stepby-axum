@@ -709,3 +709,88 @@ fn ctx_request_put(
         .insert(ConnectInfo(SocketAddr::from((ctx.peer_ip, 4321))));
     req
 }
+
+/// b372：角色列表的「创建时间」区间筛选必须生效。
+///
+/// 立案：前端角色页有该区间控件并以 `params[beginTime]` / `params[endTime]` 发送
+/// （axios 对 `addDateRange` 的嵌套键默认编码为 `params%5B...%5D`），后端 DTO 缺字段
+/// ⇒ serde 忽略未知键，列表与导出都按全量返回。本用例走真实 HTTP 链路取证：
+/// 窗口覆盖创建日 ⇒ 能查到；窗口落在过去 ⇒ 查不到（同一条 `roleKey`，只改日期）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_role_list_create_time_filter() {
+    let ctx = TestContext::new().await;
+
+    let v = ctx
+        .post_json(
+            "/system/role",
+            serde_json::json!({
+                "roleName": "时间窗角色",
+                "roleKey": "it_role_window",
+                "roleSort": 98,
+                "status": "0",
+                "menuIds": []
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+
+    // 先不带日期取一次：既证明数据存在，也拿到服务端写入的 createTime（UTC 带 Z）
+    // ——窗口用它派生，避免「本地日 vs UTC 日」在凌晨时段把用例跑成偶然红。
+    let v = ctx
+        .get_json("/system/role/list?roleKey=it_role_window")
+        .await;
+    let rows = v["rows"].as_array().expect("rows 应为数组");
+    assert_eq!(rows.len(), 1, "未加日期条件时应查到新建角色，实际: {v}");
+    let create_time = rows[0]["createTime"]
+        .as_str()
+        .expect("createTime 应为字符串");
+    let day = create_time
+        .get(0..10)
+        .expect("createTime 应为 RFC3339，前 10 位是日期");
+    assert!(
+        day.as_bytes()[4] == b'-' && day.as_bytes()[7] == b'-',
+        "createTime 日期段格式异常: {create_time}"
+    );
+
+    // ① 窗口 = 创建日 ⇒ 命中
+    let v = ctx
+        .get_json(&format!(
+            "/system/role/list?roleKey=it_role_window&params%5BbeginTime%5D={day}&params%5BendTime%5D={day}"
+        ))
+        .await;
+    let rows = v["rows"].as_array().expect("rows 应为数组");
+    assert_eq!(
+        rows.len(),
+        1,
+        "创建日窗口应命中新角色（纯日期上界须含当天全天），实际: {v}"
+    );
+
+    // ② 窗口 = 2000 年 ⇒ 同一 roleKey 必须查不到（证明条件真的进了 SQL，而不是被忽略）
+    let v = ctx
+        .get_json(
+            "/system/role/list?roleKey=it_role_window&params%5BbeginTime%5D=2000-01-01&params%5BendTime%5D=2000-01-02",
+        )
+        .await;
+    let rows = v["rows"].as_array().expect("rows 应为数组");
+    assert_eq!(
+        rows.len(),
+        0,
+        "2000 年窗口不得命中 2026 年创建的角色（旧实现静默丢参数 ⇒ 这里会回 1 行），实际: {v}"
+    );
+
+    // ③ 非法日期 ⇒ 400（与 config/dict 同口径，不得静默按不限处理）
+    // 走 send_raw：非快乐路径不能经过 get_json（后者内部断言业务码 200）。
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::GET,
+            "/system/role/list?params%5BbeginTime%5D=2026-13-99",
+            None,
+        ))
+        .await;
+    assert_eq!(status, 400, "非法日期应 HTTP 400，实际: {v}");
+    assert_eq!(
+        v["code"].as_i64(),
+        Some(400),
+        "非法日期应业务码 400，实际: {v}"
+    );
+}
