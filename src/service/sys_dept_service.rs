@@ -50,18 +50,18 @@ pub struct DeptQueryDto {
 pub struct DeptAddDto {
     #[garde(range(min = 0))]
     pub parent_id: Option<i64>,
-    #[garde(length(min = 2, max = 30))]
+    #[garde(length(chars, min = 2, max = 30))]
     pub dept_name: String,
     #[garde(range(min = 0, max = 999))]
     pub order_num: Option<i32>,
-    #[garde(length(min = 1, max = 20))]
+    #[garde(length(chars, min = 1, max = 20))]
     pub leader: Option<String>,
-    #[garde(length(min = 1, max = 11))]
+    #[garde(length(chars, min = 1, max = 11))]
     pub phone: Option<String>,
-    #[garde(length(max = 50))]
+    #[garde(length(chars, max = 50))]
     #[garde(email)]
     pub email: Option<String>,
-    #[garde(length(min = 1, max = 1))]
+    #[garde(length(chars, min = 1, max = 1))]
     pub status: Option<String>,
 }
 
@@ -73,18 +73,18 @@ pub struct DeptEditDto {
     pub dept_id: i64,
     #[garde(range(min = 0))]
     pub parent_id: Option<i64>,
-    #[garde(length(min = 2, max = 30))]
+    #[garde(length(chars, min = 2, max = 30))]
     pub dept_name: Option<String>,
     #[garde(range(min = 0, max = 999))]
     pub order_num: Option<i32>,
-    #[garde(length(min = 1, max = 20))]
+    #[garde(length(chars, min = 1, max = 20))]
     pub leader: Option<String>,
-    #[garde(length(min = 1, max = 11))]
+    #[garde(length(chars, min = 1, max = 11))]
     pub phone: Option<String>,
-    #[garde(length(max = 50))]
+    #[garde(length(chars, max = 50))]
     #[garde(email)]
     pub email: Option<String>,
-    #[garde(length(min = 1, max = 1))]
+    #[garde(length(chars, min = 1, max = 1))]
     pub status: Option<String>,
 }
 

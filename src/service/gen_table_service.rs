@@ -250,7 +250,7 @@ impl ColumnDataType {
 #[serde(rename_all = "camelCase")]
 pub struct CreateTableColumnDto {
     /// 列名（必填，白名单：字母/数字/下划线，长度 1-64）
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub column_name: String,
     /// 列类型（必填）
     #[garde(skip)]
@@ -293,7 +293,7 @@ pub struct CreateTableColumnDto {
 #[serde(rename_all = "camelCase")]
 pub struct CreateTableDto {
     /// 表名（必填，白名单：字母/数字/下划线，长度 1-64，必须以字母开头）
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub table_name: String,
     /// 表注释
     #[garde(skip)]

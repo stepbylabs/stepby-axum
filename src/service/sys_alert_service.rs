@@ -145,11 +145,11 @@ impl From<&AlertRuleQueryDto> for PageDomain {
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AlertRuleAddDto {
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub name: String,
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub metric: String,
-    #[garde(length(min = 1, max = 2))]
+    #[garde(length(chars, min = 1, max = 2))]
     pub comparator: String,
     #[garde(skip)]
     pub threshold: f64,
@@ -171,11 +171,11 @@ pub struct AlertRuleAddDto {
 pub struct AlertRuleEditDto {
     #[garde(skip)]
     pub id: i64,
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub name: String,
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub metric: String,
-    #[garde(length(min = 1, max = 2))]
+    #[garde(length(chars, min = 1, max = 2))]
     pub comparator: String,
     #[garde(skip)]
     pub threshold: f64,
@@ -198,7 +198,7 @@ pub struct AlertRuleEnabledDto {
     #[garde(skip)]
     pub id: i64,
     /// 目标状态（'1' 启用 / '0' 停用）
-    #[garde(length(min = 1, max = 1))]
+    #[garde(length(chars, min = 1, max = 1))]
     pub enabled: String,
 }
 

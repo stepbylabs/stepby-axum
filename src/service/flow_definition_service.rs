@@ -71,9 +71,9 @@ pub struct FlowDefUpsertDto {
     #[serde(default)]
     #[garde(skip)]
     pub flow_id: Option<i64>,
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub flow_code: String,
-    #[garde(length(min = 1, max = 128))]
+    #[garde(length(chars, min = 1, max = 128))]
     pub flow_name: String,
     /// 流程图 JSON（白名单校验器另行 fail-closed；这里只拦"整段无上限"）
     #[garde(length(chars, min = 1, max = 262144))]

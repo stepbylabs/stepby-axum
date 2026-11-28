@@ -112,9 +112,9 @@ fn validate_captcha_uuid_format(uuid: &str, _ctx: &()) -> garde::Result {
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginDto {
-    #[garde(length(min = 2, max = 30))]
+    #[garde(length(chars, max = 30), length(min = 2))]
     pub username: String,
-    #[garde(length(min = 5, max = 20))]
+    #[garde(length(chars, max = 20), length(min = 5))]
     pub password: String,
     /// 验证码（captchaEnabled=false 时前端/API 调用方可省略；serde default 兼容）
     #[serde(default)]
@@ -134,9 +134,9 @@ pub struct LoginDto {
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RegisterDto {
-    #[garde(length(min = 2, max = 30))]
+    #[garde(length(chars, max = 30), length(min = 2))]
     pub username: String,
-    #[garde(length(min = 5, max = 20))]
+    #[garde(length(chars, max = 20), length(min = 5))]
     pub password: String,
     /// 验证码（captchaEnabled=false 时可省略；serde default 兼容）
     #[serde(default)]
@@ -152,7 +152,7 @@ pub struct RegisterDto {
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UnlockScreenDto {
-    #[garde(length(min = 5, max = 20))]
+    #[garde(length(chars, max = 20), length(min = 5))]
     pub password: String,
 }
 

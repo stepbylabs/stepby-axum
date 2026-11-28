@@ -86,7 +86,7 @@ impl From<&RateLimitQueryDto> for PageDomain {
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RateLimitAddDto {
-    #[garde(length(min = 1, max = 200))]
+    #[garde(length(chars, min = 1, max = 200))]
     pub route_pattern: String,
     #[garde(range(min = 1, max = 10000))]
     pub capacity: i32,
@@ -97,7 +97,7 @@ pub struct RateLimitAddDto {
     #[serde(default = "default_true")]
     #[garde(skip)]
     pub enabled: bool,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub description: Option<String>,
 }
 
@@ -107,7 +107,7 @@ pub struct RateLimitAddDto {
 pub struct RateLimitEditDto {
     #[garde(skip)]
     pub id: i64,
-    #[garde(length(min = 1, max = 200))]
+    #[garde(length(chars, min = 1, max = 200))]
     pub route_pattern: String,
     #[garde(range(min = 1, max = 10000))]
     pub capacity: i32,
@@ -117,7 +117,7 @@ pub struct RateLimitEditDto {
     pub refill_per_second: f64,
     #[garde(skip)]
     pub enabled: bool,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub description: Option<String>,
 }
 

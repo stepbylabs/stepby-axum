@@ -57,7 +57,7 @@ const MAX_IMPORT_SIZE: usize = 5 * 1024 * 1024;
 pub struct ChangeStatusDto {
     #[garde(skip)]
     pub user_id: i64,
-    #[garde(length(min = 1, max = 1))]
+    #[garde(length(chars, min = 1, max = 1))]
     pub status: String,
 }
 
@@ -77,9 +77,9 @@ pub struct AssignAuthRoleDto {
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfilePwdDto {
-    #[garde(length(min = 5, max = 20))]
+    #[garde(length(chars, max = 20), length(min = 5))]
     pub old_password: String,
-    #[garde(length(min = 5, max = 20))]
+    #[garde(length(chars, max = 20), length(min = 5))]
     pub new_password: String,
 }
 

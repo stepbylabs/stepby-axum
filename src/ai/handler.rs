@@ -25,7 +25,7 @@ use crate::tr;
 #[derive(Debug, Deserialize, garde::Validate)]
 pub struct AiChatDto {
     /// 自然语言问题（≤500 字）
-    #[garde(length(min = 1, max = 500))]
+    #[garde(length(chars, min = 1, max = 500))]
     pub question: String,
 }
 

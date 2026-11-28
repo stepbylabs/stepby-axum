@@ -85,10 +85,10 @@ pub struct TotpSetupResponse {
 #[serde(rename_all = "camelCase")]
 pub struct TotpVerifyRequest {
     /// 用户输入的 6 位 TOTP 验证码
-    #[garde(length(min = 6, max = 6))]
+    #[garde(length(chars, min = 6, max = 6))]
     pub code: String,
     /// setup 阶段返回的 secret
-    #[garde(length(min = 1, max = 128))]
+    #[garde(length(chars, min = 1, max = 128))]
     pub secret: String,
 }
 
@@ -96,10 +96,10 @@ pub struct TotpVerifyRequest {
 #[serde(rename_all = "camelCase")]
 pub struct TotpDisableRequest {
     /// 用户密码（确认身份）
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, max = 64), length(min = 1))]
     pub password: String,
     /// 6 位 TOTP 验证码（防止会话被劫后关闭 TOTP）
-    #[garde(length(min = 6, max = 6))]
+    #[garde(length(chars, min = 6, max = 6))]
     pub code: String,
 }
 

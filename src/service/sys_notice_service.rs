@@ -193,16 +193,16 @@ impl From<&NoticeQueryDto> for PageDomain {
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct NoticeAddDto {
-    #[garde(length(min = 1, max = 50))]
+    #[garde(length(chars, min = 1, max = 50))]
     pub notice_title: String,
     /// 公告类型（1=通知 2=公告）
-    #[garde(length(min = 1, max = 1))]
+    #[garde(length(chars, min = 1, max = 1))]
     pub notice_type: String,
     #[garde(skip)]
     pub notice_content: Option<String>,
     #[garde(skip)]
     pub status: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
     /// 是否同时通过邮件通知所有启用状态的用户（true 时调用 MailerService 批量发送）
     #[serde(default)]
@@ -216,16 +216,16 @@ pub struct NoticeAddDto {
 pub struct NoticeEditDto {
     #[garde(skip)]
     pub notice_id: i64,
-    #[garde(length(min = 1, max = 50))]
+    #[garde(length(chars, min = 1, max = 50))]
     pub notice_title: String,
     /// 公告类型（1=通知 2=公告）
-    #[garde(length(min = 1, max = 1))]
+    #[garde(length(chars, min = 1, max = 1))]
     pub notice_type: String,
     #[garde(skip)]
     pub notice_content: Option<String>,
     #[garde(skip)]
     pub status: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 

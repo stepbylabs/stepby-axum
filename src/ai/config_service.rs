@@ -55,15 +55,15 @@ pub struct AiConfigMaskedVo {
 pub struct AiConfigUpdateDto {
     #[garde(skip)]
     pub enabled: bool,
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub provider: String,
-    #[garde(length(max = 300))]
+    #[garde(length(chars, max = 300))]
     pub base_url: String,
     /// None/空串 = 保留原值；有值 = 更新（服务端 seal 后落库，请求体由
     /// oper_log is_sensitive_key 自动脱敏）
-    #[garde(length(max = 200))]
+    #[garde(length(chars, max = 200))]
     pub api_key: Option<String>,
-    #[garde(length(min = 1, max = 100))]
+    #[garde(length(chars, min = 1, max = 100))]
     pub model: String,
     #[garde(length(max = 2000))]
     pub allowed_tables: Vec<String>,

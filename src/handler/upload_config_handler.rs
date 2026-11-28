@@ -63,7 +63,7 @@ pub async fn update_config(
 #[serde(rename_all = "camelCase")]
 pub struct SwitchBackendDto {
     /// 目标档位（local / s3）
-    #[garde(length(min = 4, max = 8))]
+    #[garde(length(chars, min = 4, max = 8))]
     pub mode: String,
 }
 

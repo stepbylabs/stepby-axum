@@ -152,10 +152,16 @@ mod tests {
             0,
             "dashboard 私有 helper 已提升，本文件不得再留裸 ne 判据"
         );
+        // b368：用户的 4 处读点分两种形态——ORM 用 `user_alive_condition()`，
+        // 日分桶那处只能写裸 SQL（`GROUP BY` 需要方言表达式）用 `USER_ALIVE_SQL`，
+        // 两者由同一个 `$deleted` 字面量派生，仍是单源。**按合计判**而不是分别写死条数：
+        // 精确条数由 dashboard_service 自己的锁钉（那里能同时盯住"新增读点必须选共享判据"），
+        // 这里只负责"没有第二套判据"，两把锁各管一个维度、不重复维护同一组数字。
+        let user_sites = dashboard.matches("user_alive_condition()").count()
+            + dashboard.matches("USER_ALIVE_SQL").count();
         assert!(
-            dashboard.matches("user_alive_condition()").count() >= 4
-                && dashboard.matches("role_alive_condition()").count() >= 2,
-            "dashboard 的 6 处读点必须全接共享构造器"
+            user_sites >= 4 && dashboard.matches("role_alive_condition()").count() >= 2,
+            "dashboard 的 6 处读点必须全接共享判据（ORM 构造器或共享裸 SQL 常量，两种形态同源）"
         );
     }
 }

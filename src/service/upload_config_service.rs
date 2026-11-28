@@ -97,21 +97,21 @@ pub struct UploadConfigMaskedVo {
 #[derive(Debug, Clone, serde::Deserialize, garde::Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UploadConfigUpdateDto {
-    #[garde(length(max = 200))]
+    #[garde(length(chars, max = 200))]
     pub access_key: Option<String>,
     /// None/空串 = 保留原值；有值 = 更新（服务端 seal 后落库，请求体由
     /// oper_log is_sensitive_key 自动脱敏）
-    #[garde(length(max = 200))]
+    #[garde(length(chars, max = 200))]
     pub secret_key: Option<String>,
-    #[garde(length(max = 300))]
+    #[garde(length(chars, max = 300))]
     pub endpoint: Option<String>,
-    #[garde(length(max = 64))]
+    #[garde(length(chars, max = 64))]
     pub region: Option<String>,
-    #[garde(length(max = 200))]
+    #[garde(length(chars, max = 200))]
     pub bucket: Option<String>,
     #[garde(skip)]
     pub path_style: Option<bool>,
-    #[garde(length(max = 300))]
+    #[garde(length(chars, max = 300))]
     pub public_endpoint: Option<String>,
 }
 

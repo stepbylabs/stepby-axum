@@ -48,7 +48,7 @@ use crate::utils::parse_id_list;
 pub struct RoleStatusDto {
     #[garde(skip)]
     pub role_id: i64,
-    #[garde(length(min = 1, max = 1))]
+    #[garde(length(chars, min = 1, max = 1))]
     pub status: String,
 }
 

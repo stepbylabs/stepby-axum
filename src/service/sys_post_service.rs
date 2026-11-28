@@ -67,15 +67,15 @@ impl From<&PostQueryDto> for PageDomain {
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PostAddDto {
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub post_code: String,
-    #[garde(length(min = 1, max = 50))]
+    #[garde(length(chars, min = 1, max = 50))]
     pub post_name: String,
     #[garde(range(min = 0))]
     pub post_sort: Option<i32>,
     #[garde(skip)]
     pub status: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 
@@ -85,15 +85,15 @@ pub struct PostAddDto {
 pub struct PostEditDto {
     #[garde(skip)]
     pub post_id: i64,
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub post_code: String,
-    #[garde(length(min = 1, max = 50))]
+    #[garde(length(chars, min = 1, max = 50))]
     pub post_name: String,
     #[garde(range(min = 0))]
     pub post_sort: Option<i32>,
     #[garde(skip)]
     pub status: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 

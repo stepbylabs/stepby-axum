@@ -104,9 +104,9 @@ pub struct PrefUpdateDto {
     pub announce_notify: Option<String>,
     #[garde(skip)]
     pub dnd_enabled: Option<String>,
-    #[garde(length(max = 5))]
+    #[garde(length(chars, max = 5))]
     pub dnd_start: Option<String>,
-    #[garde(length(max = 5))]
+    #[garde(length(chars, max = 5))]
     pub dnd_end: Option<String>,
 }
 

@@ -134,9 +134,9 @@ impl From<&ConfigQueryDto> for PageDomain {
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigAddDto {
-    #[garde(length(min = 1, max = 100))]
+    #[garde(length(chars, min = 1, max = 100))]
     pub config_name: Option<String>,
-    #[garde(length(min = 1, max = 100))]
+    #[garde(length(chars, min = 1, max = 100))]
     pub config_key: String,
     #[garde(skip)]
     pub config_value: Option<String>,
@@ -152,7 +152,7 @@ pub struct ConfigAddDto {
     /// 租户是否可见（仅平台操作者可设置，'0'/'1'）。
     #[garde(skip)]
     pub visible_to_tenant: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 
@@ -162,9 +162,9 @@ pub struct ConfigAddDto {
 pub struct ConfigEditDto {
     #[garde(skip)]
     pub config_id: i64,
-    #[garde(length(min = 1, max = 100))]
+    #[garde(length(chars, min = 1, max = 100))]
     pub config_name: Option<String>,
-    #[garde(length(min = 1, max = 100))]
+    #[garde(length(chars, min = 1, max = 100))]
     pub config_key: String,
     #[garde(skip)]
     pub config_value: Option<String>,
@@ -179,7 +179,7 @@ pub struct ConfigEditDto {
     /// 租户是否可见（仅平台操作者可设置，'0'/'1'）。
     #[garde(skip)]
     pub visible_to_tenant: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 

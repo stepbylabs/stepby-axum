@@ -269,25 +269,25 @@ impl From<&ProviderQueryDto> for PageDomain {
 pub struct ProviderUpsertDto {
     #[garde(skip)]
     pub provider_id: Option<i64>,
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub provider_code: String,
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub provider_name: String,
-    #[garde(length(min = 1, max = 32))]
+    #[garde(length(chars, min = 1, max = 32))]
     pub provider_type: String,
-    #[garde(length(max = 200))]
+    #[garde(length(chars, max = 200))]
     pub client_id: String,
-    #[garde(length(max = 400))]
+    #[garde(length(chars, max = 400))]
     pub client_secret: String,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub authorize_url: String,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub token_url: String,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub user_info_url: String,
-    #[garde(length(max = 200))]
+    #[garde(length(chars, max = 200))]
     pub scope: String,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub redirect_uri: String,
     #[garde(skip)]
     pub auto_create_user: Option<String>,
@@ -295,7 +295,7 @@ pub struct ProviderUpsertDto {
     pub enabled: Option<String>,
     #[garde(skip)]
     pub display_order: Option<i32>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 
@@ -320,10 +320,10 @@ pub struct EnabledProviderVo {
 #[derive(Debug, Clone, Deserialize, Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BeginOauthDto {
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub provider_code: String,
     /// 前端回调落地来源（用于动态生成 redirect_uri；为空时后端按请求 Host 生成）
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub redirect: Option<String>,
 }
 
@@ -342,7 +342,7 @@ pub struct OauthCallbackDto {
 #[serde(rename_all = "camelCase")]
 pub struct BindOauthDto {
     /// 承载体（授权回调返回的 handoff 凭据）
-    #[garde(length(min = 1, max = 128))]
+    #[garde(length(chars, min = 1, max = 128))]
     pub handoff: String,
 }
 

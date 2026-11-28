@@ -207,9 +207,9 @@ fn normalize_user_status(value: Option<String>) -> Result<Option<String>, Servic
 pub struct UserAddDto {
     #[garde(skip)]
     pub dept_id: Option<i64>,
-    #[garde(length(min = 2, max = 30))]
+    #[garde(length(chars, max = 30), length(min = 2))]
     pub user_name: String,
-    #[garde(length(min = 2, max = 30))]
+    #[garde(length(chars, min = 2, max = 30))]
     pub nick_name: String,
     #[garde(email)]
     pub email: Option<String>,
@@ -221,7 +221,7 @@ pub struct UserAddDto {
     pub country_code: Option<String>,
     #[garde(skip)]
     pub sex: Option<String>,
-    #[garde(length(min = 5, max = 20))]
+    #[garde(length(chars, max = 20), length(min = 5))]
     pub password: String,
     #[garde(skip)]
     pub status: Option<String>,
@@ -234,7 +234,7 @@ pub struct UserAddDto {
     /// None 不绑定，Some(vec![]) 清空兼职；服务层自动排除与 dept_id 重复项）
     #[garde(skip)]
     pub dept_ids: Option<Vec<i64>>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 
@@ -246,7 +246,7 @@ pub struct UserEditDto {
     pub user_id: i64,
     #[garde(skip)]
     pub dept_id: Option<i64>,
-    #[garde(length(min = 2, max = 30))]
+    #[garde(length(chars, min = 2, max = 30))]
     pub nick_name: Option<String>,
     #[garde(email)]
     pub email: Option<String>,
@@ -269,7 +269,7 @@ pub struct UserEditDto {
     /// SCIM 同步的兼职记录（source='scim:{gid}'）不受影响）
     #[garde(skip)]
     pub dept_ids: Option<Vec<i64>>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 
@@ -346,7 +346,7 @@ pub struct ImportResultVo {
 pub struct UserPwdResetDto {
     #[garde(skip)]
     pub user_id: i64,
-    #[garde(length(min = 5, max = 20))]
+    #[garde(length(chars, max = 20), length(min = 5))]
     pub password: String,
 }
 
@@ -354,9 +354,9 @@ pub struct UserPwdResetDto {
 #[derive(Debug, Deserialize, Validate)]
 #[serde(rename_all = "camelCase")]
 pub struct UserPwdUpdateDto {
-    #[garde(length(min = 5, max = 20))]
+    #[garde(length(chars, max = 20), length(min = 5))]
     pub old_password: String,
-    #[garde(length(min = 5, max = 20))]
+    #[garde(length(chars, max = 20), length(min = 5))]
     pub new_password: String,
 }
 
@@ -367,7 +367,7 @@ pub struct UserPwdUpdateDto {
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileUpdateDto {
-    #[garde(length(min = 2, max = 30))]
+    #[garde(length(chars, min = 2, max = 30))]
     pub nick_name: Option<String>,
     #[garde(email)]
     pub email: Option<String>,

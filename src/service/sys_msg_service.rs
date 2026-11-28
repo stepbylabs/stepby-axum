@@ -239,18 +239,18 @@ impl From<&ChannelQueryDto> for PageDomain {
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelAddDto {
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub channel_name: String,
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub channel_code: String,
     /// 渠道类型（email/sms/site）
-    #[garde(length(min = 1, max = 32))]
+    #[garde(length(chars, min = 1, max = 32))]
     pub channel_type: String,
     #[garde(skip)]
     pub config_json: Option<String>,
     #[garde(skip)]
     pub status: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 
@@ -260,18 +260,18 @@ pub struct ChannelAddDto {
 pub struct ChannelEditDto {
     #[garde(skip)]
     pub channel_id: i64,
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub channel_name: String,
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub channel_code: String,
     /// 渠道类型（email/sms/site）
-    #[garde(length(min = 1, max = 32))]
+    #[garde(length(chars, min = 1, max = 32))]
     pub channel_type: String,
     #[garde(skip)]
     pub config_json: Option<String>,
     #[garde(skip)]
     pub status: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
     /// 显式清空声明（批次 4）：列出的字段写 NULL；缺省 = 保持现值（见 `common::clear_fields`）
     #[serde(default)]
@@ -385,15 +385,15 @@ impl From<&TemplateQueryDto> for PageDomain {
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TemplateAddDto {
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub template_name: String,
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub template_code: String,
     /// 渠道编码（默认 email）
-    #[garde(length(max = 64))]
+    #[garde(length(chars, max = 64))]
     pub channel_code: Option<String>,
     /// 模板主题（支持 {{var}} 变量）
-    #[garde(length(min = 1, max = 200))]
+    #[garde(length(chars, min = 1, max = 200))]
     pub template_subject: String,
     /// 模板内容（支持 {{var}} 变量）
     #[garde(length(min = 1))]
@@ -406,11 +406,11 @@ pub struct TemplateAddDto {
     /// 整条云厂商模板制投递链路在唯一一处缺口上永久不可跑通（AGENTS 项目定位：能力必须可配置）。
     /// 空白一律按"没有"落库（见 `normalized_cloud_code`），不做跨渠道校验：渠道可以从
     /// generic 改成云厂商形态，那时这个 code 就生效，拒绝保存只会逼人删了模板重建。
-    #[garde(length(max = 64))]
+    #[garde(length(chars, max = 64))]
     pub sms_template_code: Option<String>,
     #[garde(skip)]
     pub status: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 
@@ -420,26 +420,26 @@ pub struct TemplateAddDto {
 pub struct TemplateEditDto {
     #[garde(skip)]
     pub template_id: i64,
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub template_name: String,
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub template_code: String,
     /// 渠道编码（默认 email）
-    #[garde(length(max = 64))]
+    #[garde(length(chars, max = 64))]
     pub channel_code: Option<String>,
     /// 模板主题（支持 {{var}} 变量）
-    #[garde(length(min = 1, max = 200))]
+    #[garde(length(chars, min = 1, max = 200))]
     pub template_subject: String,
     /// 模板内容（支持 {{var}} 变量）
     #[garde(length(min = 1))]
     pub template_content: String,
     /// 云厂商短信模板 code：**未传 = 保持现值**，**传空白 = 显式清除**（与 `status`
     /// 同一套部分更新语义，见 `edit_template` 的注释）。
-    #[garde(length(max = 64))]
+    #[garde(length(chars, max = 64))]
     pub sms_template_code: Option<String>,
     #[garde(skip)]
     pub status: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 
@@ -489,13 +489,13 @@ impl From<&SendLogQueryDto> for PageDomain {
 #[serde(rename_all = "camelCase")]
 pub struct SendDto {
     /// 模板编码
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub template_code: String,
     /// 渠道编码（缺省使用模板默认渠道）
-    #[garde(length(max = 64))]
+    #[garde(length(chars, max = 64))]
     pub channel_code: Option<String>,
     /// 收件地址（邮箱/手机号/站内用户）
-    #[garde(length(min = 1, max = 200))]
+    #[garde(length(chars, min = 1, max = 200))]
     pub to_addr: String,
     /// 模板变量参数（key → value）
     #[garde(skip)]

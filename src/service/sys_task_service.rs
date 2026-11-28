@@ -71,10 +71,10 @@ impl From<&TaskQueryDto> for PageDomain {
 #[serde(rename_all = "camelCase")]
 pub struct TaskCreateDto {
     /// 任务类型（export/import/backup/other）
-    #[garde(length(min = 1, max = 20))]
+    #[garde(length(chars, min = 1, max = 20))]
     pub task_type: String,
     /// 任务名称
-    #[garde(length(min = 1, max = 200))]
+    #[garde(length(chars, min = 1, max = 200))]
     pub task_name: String,
     /// 任务总量（默认 0）
     #[serde(default)]

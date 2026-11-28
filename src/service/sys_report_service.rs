@@ -100,21 +100,21 @@ impl From<&ReportQueryDto> for PageDomain {
 #[serde(rename_all = "camelCase")]
 pub struct ReportAddDto {
     /// 报表编码（唯一）
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub report_code: String,
     /// 报表名称
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub report_name: String,
     /// 报表类型（login_stats/user_stats/msg_stats/custom）
-    #[garde(length(min = 1, max = 32))]
+    #[garde(length(chars, min = 1, max = 32))]
     pub report_type: String,
     /// 报表配置 JSON
-    #[garde(length(max = 4000))]
+    #[garde(length(chars, max = 4000))]
     pub config: String,
     /// 状态（0=启用 1=停用，缺省启用）
     #[garde(skip)]
     pub status: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 
@@ -124,20 +124,20 @@ pub struct ReportAddDto {
 pub struct ReportEditDto {
     #[garde(skip)]
     pub report_id: i64,
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub report_code: String,
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub report_name: String,
     /// 报表类型（login_stats/user_stats/msg_stats/custom）
-    #[garde(length(min = 1, max = 32))]
+    #[garde(length(chars, min = 1, max = 32))]
     pub report_type: String,
     /// 报表配置 JSON
-    #[garde(length(max = 4000))]
+    #[garde(length(chars, max = 4000))]
     pub config: String,
     /// 状态（0=启用 1=停用）
     #[garde(skip)]
     pub status: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 
@@ -150,7 +150,7 @@ pub struct ReportStatusDto {
     #[garde(skip)]
     pub report_id: i64,
     /// 状态（0=启用 1=停用）
-    #[garde(length(min = 1, max = 1))]
+    #[garde(length(chars, min = 1, max = 1))]
     pub status: String,
 }
 
@@ -196,27 +196,27 @@ pub struct SubAddDto {
     #[garde(skip)]
     pub report_id: i64,
     /// 订阅名称
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub sub_name: String,
     /// 周期 cron 表达式（6 字段）
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub cron: String,
     /// 是否邮件推送（1=是 0=否）
-    #[garde(length(min = 1, max = 1))]
+    #[garde(length(chars, min = 1, max = 1))]
     pub push_email: String,
     /// 收件邮箱（逗号分隔）
-    #[garde(length(max = 2000))]
+    #[garde(length(chars, max = 2000))]
     pub receive_email: Option<String>,
     /// 是否站内信推送（1=是 0=否）
-    #[garde(length(min = 1, max = 1))]
+    #[garde(length(chars, min = 1, max = 1))]
     pub push_sys_msg: String,
     /// 目标用户 id（逗号分隔）
-    #[garde(length(max = 4000))]
+    #[garde(length(chars, max = 4000))]
     pub receive_user_ids: Option<String>,
     /// 状态（0=启用 1=停用，缺省启用）
     #[garde(skip)]
     pub status: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 
@@ -230,27 +230,27 @@ pub struct SubEditDto {
     #[garde(skip)]
     pub report_id: i64,
     /// 订阅名称
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub sub_name: String,
     /// 周期 cron 表达式（6 字段）
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub cron: String,
     /// 是否邮件推送（1=是 0=否）
-    #[garde(length(min = 1, max = 1))]
+    #[garde(length(chars, min = 1, max = 1))]
     pub push_email: String,
     /// 收件邮箱（逗号分隔）
-    #[garde(length(max = 2000))]
+    #[garde(length(chars, max = 2000))]
     pub receive_email: Option<String>,
     /// 是否站内信推送（1=是 0=否）
-    #[garde(length(min = 1, max = 1))]
+    #[garde(length(chars, min = 1, max = 1))]
     pub push_sys_msg: String,
     /// 目标用户 id（逗号分隔）
-    #[garde(length(max = 4000))]
+    #[garde(length(chars, max = 4000))]
     pub receive_user_ids: Option<String>,
     /// 状态（0=启用 1=停用）
     #[garde(skip)]
     pub status: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 
@@ -263,7 +263,7 @@ pub struct SubStatusDto {
     #[garde(skip)]
     pub sub_id: i64,
     /// 状态（0=启用 1=停用）
-    #[garde(length(min = 1, max = 1))]
+    #[garde(length(chars, min = 1, max = 1))]
     pub status: String,
 }
 

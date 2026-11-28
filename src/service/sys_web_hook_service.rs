@@ -209,11 +209,11 @@ impl From<&WebHookQueryDto> for PageDomain {
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WebHookAddDto {
-    #[garde(length(min = 1, max = 100))]
+    #[garde(length(chars, min = 1, max = 100))]
     pub hook_name: String,
     /// 订阅的事件类型（逗号分隔；空串匹配全部）。**deprecated（方案 C）**：仍接受，
     /// 内部经 `convert_legacy_event_types` 转换写入 `subscribed_events`（存量前端兼容）
-    #[garde(length(max = 2000))]
+    #[garde(length(chars, max = 2000))]
     pub event_types: Option<String>,
     /// 订阅的事件目录键。接受三种形态（`SubscribedEventsInput`）：
     /// JSON 数组（新前端）、JSON 数组字符串、逗号分隔串（存量前端）；
@@ -221,19 +221,19 @@ pub struct WebHookAddDto {
     /// （`validate_subscribed_events` 的 extra_allowed，保护存量自定义事件名）
     #[garde(skip)]
     pub subscribed_events: Option<SubscribedEventsInput>,
-    #[garde(length(min = 1, max = 1000))]
+    #[garde(length(chars, min = 1, max = 1000))]
     pub target_url: String,
-    #[garde(length(max = 255))]
+    #[garde(length(chars, max = 255))]
     pub secret: Option<String>,
     /// json / form-urlencoded
-    #[garde(length(max = 16))]
+    #[garde(length(chars, max = 16))]
     pub content_type: Option<String>,
     #[garde(skip)]
     pub timeout_secs: Option<i32>,
     /// 0=启用 1=停用
-    #[garde(length(max = 2))]
+    #[garde(length(chars, max = 2))]
     pub status: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 
@@ -243,25 +243,25 @@ pub struct WebHookAddDto {
 pub struct WebHookEditDto {
     #[garde(skip)]
     pub id: i64,
-    #[garde(length(min = 1, max = 100))]
+    #[garde(length(chars, min = 1, max = 100))]
     pub hook_name: String,
     /// 语义同新增（deprecated；传入且与现值不同时重新转换覆盖 subscribed_events）
-    #[garde(length(max = 2000))]
+    #[garde(length(chars, max = 2000))]
     pub event_types: Option<String>,
     /// 订阅的事件目录键（语义同新增；未传保持现值）
     #[garde(skip)]
     pub subscribed_events: Option<SubscribedEventsInput>,
-    #[garde(length(min = 1, max = 1000))]
+    #[garde(length(chars, min = 1, max = 1000))]
     pub target_url: String,
-    #[garde(length(max = 255))]
+    #[garde(length(chars, max = 255))]
     pub secret: Option<String>,
-    #[garde(length(max = 16))]
+    #[garde(length(chars, max = 16))]
     pub content_type: Option<String>,
     #[garde(skip)]
     pub timeout_secs: Option<i32>,
-    #[garde(length(max = 2))]
+    #[garde(length(chars, max = 2))]
     pub status: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 
@@ -307,7 +307,7 @@ impl SubscribedEventsInput {
 #[serde(rename_all = "camelCase")]
 pub struct WebHookTestDto {
     /// 要模拟投递的事件类型；为空则默认 login_success
-    #[garde(length(max = 128))]
+    #[garde(length(chars, max = 128))]
     pub event_type: Option<String>,
     /// 测试负载；为空则使用占位负载
     #[garde(skip)]
@@ -447,7 +447,7 @@ impl WebhookEventVo {
 #[serde(rename_all = "camelCase")]
 pub struct WebhookTestSendDto {
     /// 事件目录键（必须存在于 sys_webhook_event；以该事件的 payload_example 构造真实投递）
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub event_key: String,
 }
 
@@ -456,7 +456,7 @@ pub struct WebhookTestSendDto {
 #[serde(rename_all = "camelCase")]
 pub struct WebhookEventEnabledDto {
     /// 目标状态：'1' 启用 / '0' 停用（停用 = 目录下架展示并拒绝新订阅与测试发送）
-    #[garde(length(min = 1, max = 1))]
+    #[garde(length(chars, min = 1, max = 1))]
     pub enabled: String,
 }
 

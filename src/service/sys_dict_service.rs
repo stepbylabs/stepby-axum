@@ -88,13 +88,13 @@ impl From<&DictTypeQueryDto> for PageDomain {
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DictTypeAddDto {
-    #[garde(length(min = 1, max = 100))]
+    #[garde(length(chars, min = 1, max = 100))]
     pub dict_name: String,
-    #[garde(length(min = 1, max = 100))]
+    #[garde(length(chars, min = 1, max = 100))]
     pub dict_type: String,
     #[garde(skip)]
     pub status: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 
@@ -104,13 +104,13 @@ pub struct DictTypeAddDto {
 pub struct DictTypeEditDto {
     #[garde(skip)]
     pub dict_id: i64,
-    #[garde(length(min = 1, max = 100))]
+    #[garde(length(chars, min = 1, max = 100))]
     pub dict_name: String,
-    #[garde(length(min = 1, max = 100))]
+    #[garde(length(chars, min = 1, max = 100))]
     pub dict_type: String,
     #[garde(skip)]
     pub status: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 
@@ -156,14 +156,14 @@ impl From<&DictDataQueryDto> for PageDomain {
 pub struct DictDataAddDto {
     #[garde(range(min = 0))]
     pub dict_sort: Option<i32>,
-    #[garde(length(min = 1, max = 100))]
+    #[garde(length(chars, min = 1, max = 100))]
     pub dict_label: String,
     /// 英文标签（国际化）
     #[garde(skip)]
     pub dict_label_en: Option<String>,
-    #[garde(length(min = 1, max = 100))]
+    #[garde(length(chars, min = 1, max = 100))]
     pub dict_value: String,
-    #[garde(length(min = 1, max = 100))]
+    #[garde(length(chars, min = 1, max = 100))]
     pub dict_type: String,
     #[garde(skip)]
     pub css_class: Option<String>,
@@ -173,7 +173,7 @@ pub struct DictDataAddDto {
     pub is_default: Option<String>,
     #[garde(skip)]
     pub status: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 
@@ -185,14 +185,14 @@ pub struct DictDataEditDto {
     pub dict_code: i64,
     #[garde(range(min = 0))]
     pub dict_sort: Option<i32>,
-    #[garde(length(min = 1, max = 100))]
+    #[garde(length(chars, min = 1, max = 100))]
     pub dict_label: String,
     /// 英文标签（国际化）
     #[garde(skip)]
     pub dict_label_en: Option<String>,
-    #[garde(length(min = 1, max = 100))]
+    #[garde(length(chars, min = 1, max = 100))]
     pub dict_value: String,
-    #[garde(length(min = 1, max = 100))]
+    #[garde(length(chars, min = 1, max = 100))]
     pub dict_type: String,
     #[garde(skip)]
     pub css_class: Option<String>,
@@ -202,7 +202,7 @@ pub struct DictDataEditDto {
     pub is_default: Option<String>,
     #[garde(skip)]
     pub status: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 

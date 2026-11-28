@@ -48,9 +48,9 @@ use super::build_dept_tree_select;
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RoleAddDto {
-    #[garde(length(min = 2, max = 30))]
+    #[garde(length(chars, min = 2, max = 30))]
     pub role_name: String,
-    #[garde(length(min = 2, max = 100))]
+    #[garde(length(chars, min = 2, max = 100))]
     pub role_key: String,
     #[garde(range(min = 0, max = 999))]
     pub role_sort: i32,
@@ -60,12 +60,12 @@ pub struct RoleAddDto {
     pub menu_check_strictly: Option<bool>,
     #[garde(skip)]
     pub dept_check_strictly: Option<bool>,
-    #[garde(length(min = 1, max = 1))]
+    #[garde(length(chars, min = 1, max = 1))]
     pub status: String,
     /// 菜单 ID 列表（None 不绑定，Some(vec![]) 清空）
     #[garde(skip)]
     pub menu_ids: Option<Vec<i64>>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 
@@ -75,9 +75,9 @@ pub struct RoleAddDto {
 pub struct RoleEditDto {
     #[garde(skip)]
     pub role_id: i64,
-    #[garde(length(min = 2, max = 30))]
+    #[garde(length(chars, min = 2, max = 30))]
     pub role_name: Option<String>,
-    #[garde(length(min = 2, max = 100))]
+    #[garde(length(chars, min = 2, max = 100))]
     pub role_key: Option<String>,
     #[garde(range(min = 0, max = 999))]
     pub role_sort: Option<i32>,
@@ -92,7 +92,7 @@ pub struct RoleEditDto {
     /// None 不修改菜单绑定，Some(vec![]) 清空
     #[garde(skip)]
     pub menu_ids: Option<Vec<i64>>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 
@@ -148,7 +148,7 @@ pub struct DataScopeDto {
     #[garde(skip)]
     pub role_id: i64,
     /// 数据范围（1全部 2自定义 3本部门 4本部门及以下 5仅本人）
-    #[garde(length(min = 1, max = 1))]
+    #[garde(length(chars, min = 1, max = 1))]
     pub data_scope: String,
     /// 自定义数据权限时勾选的部门 ID 列表（data_scope=2 时使用）
     #[serde(default)]

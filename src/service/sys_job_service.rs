@@ -119,15 +119,15 @@ impl From<&JobQueryDto> for PageDomain {
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct JobAddDto {
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub job_name: String,
-    #[garde(length(max = 64))]
+    #[garde(length(chars, max = 64))]
     pub job_group: String,
-    #[garde(length(min = 1, max = 500))]
+    #[garde(length(chars, min = 1, max = 500))]
     pub invoke_target: String,
     /// 校验上限与**列宽**对齐（64）：`m20260719_000001` 已对全部安装形态把该列收窄到 64，
     /// 若此处仍按 255 放行，65~255 字符的表达式会通过校验后落库报错（500）
-    #[garde(length(min = 1, max = crate::common::constants::CRON_EXPRESSION_MAX_LEN))]
+    #[garde(length(chars, min = 1, max = crate::common::constants::CRON_EXPRESSION_MAX_LEN))]
     pub cron_expression: String,
     #[garde(skip)]
     pub misfire_policy: Option<String>,
@@ -135,7 +135,7 @@ pub struct JobAddDto {
     pub concurrent: Option<String>,
     #[garde(skip)]
     pub status: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 
@@ -145,14 +145,14 @@ pub struct JobAddDto {
 pub struct JobEditDto {
     #[garde(skip)]
     pub job_id: i64,
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub job_name: String,
-    #[garde(length(max = 64))]
+    #[garde(length(chars, max = 64))]
     pub job_group: String,
-    #[garde(length(min = 1, max = 500))]
+    #[garde(length(chars, min = 1, max = 500))]
     pub invoke_target: String,
     /// 校验上限与**列宽**对齐（64）——理由同 [`JobAddDto::cron_expression`]
-    #[garde(length(min = 1, max = crate::common::constants::CRON_EXPRESSION_MAX_LEN))]
+    #[garde(length(chars, min = 1, max = crate::common::constants::CRON_EXPRESSION_MAX_LEN))]
     pub cron_expression: String,
     #[garde(skip)]
     pub misfire_policy: Option<String>,
@@ -160,7 +160,7 @@ pub struct JobEditDto {
     pub concurrent: Option<String>,
     #[garde(skip)]
     pub status: Option<String>,
-    #[garde(length(max = 500))]
+    #[garde(length(chars, max = 500))]
     pub remark: Option<String>,
 }
 
@@ -170,7 +170,7 @@ pub struct JobEditDto {
 pub struct JobStatusDto {
     #[garde(skip)]
     pub job_id: i64,
-    #[garde(length(min = 1, max = 1))]
+    #[garde(length(chars, min = 1, max = 1))]
     pub status: String,
 }
 
@@ -180,7 +180,7 @@ pub struct JobStatusDto {
 pub struct JobRunDto {
     #[garde(skip)]
     pub job_id: i64,
-    #[garde(length(max = 64))]
+    #[garde(length(chars, max = 64))]
     pub job_group: String,
 }
 

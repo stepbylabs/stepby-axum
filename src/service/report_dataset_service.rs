@@ -56,9 +56,9 @@ pub struct DatasetUpsertDto {
     #[serde(default)]
     #[garde(skip)]
     pub dataset_id: Option<i64>,
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub dataset_code: String,
-    #[garde(length(min = 1, max = 128))]
+    #[garde(length(chars, min = 1, max = 128))]
     pub dataset_name: String,
     // SQL 白名单由 common/dataset_sql.rs 校验器 fail-closed 承担（结构化错误带原因）；
     // b339：长度上限在此补 —— `sql_template` 是 TEXT，无上限时 10MB body 可整段落库。
@@ -144,9 +144,9 @@ pub struct DashboardUpsertDto {
     #[serde(default)]
     #[garde(skip)]
     pub dashboard_id: Option<i64>,
-    #[garde(length(min = 1, max = 64))]
+    #[garde(length(chars, min = 1, max = 64))]
     pub dashboard_code: String,
-    #[garde(length(min = 1, max = 128))]
+    #[garde(length(chars, min = 1, max = 128))]
     pub dashboard_name: String,
     /// 画布布局 JSON（前端生成；schemaVersion 校验 1..=10）
     #[garde(skip)]

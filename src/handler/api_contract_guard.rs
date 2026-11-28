@@ -1971,11 +1971,15 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
         ("src/service/sys_audit_change_service.rs", 2),
         ("src/service/sys_backup_service.rs", 2),
         ("src/service/sys_user_service.rs", 1),
+        // b368：b367 把用户创建趋势下推 SQL 分桶后，`dashboard_service` 新增 2 个消费者
+        // （日期键 `required_str` + 计数 `cell_i64`）。b367 只跑了变化面、没跑全量电池，
+        // 这条对账腿当场红——本表是"新增消费者必须登记"的强制评审点，不是可选项。
+        ("src/service/dashboard_service.rs", 2),
     ];
 
     /// 消费者表的条数与 SCIM 两份加起来必须覆盖"当前所有引用了通道的生产文件"——
     /// 新增消费者而不登记，就是给下一批留一个"接线没人判"的空洞（⑬：采集面自证）。
-    const _: () = assert!(RAW_CELL_WIRING.len() == 17);
+    const _: () = assert!(RAW_CELL_WIRING.len() == 18);
 
     /// 只看代码行的 `raw_cell::` 调用点数：`//`/`///`/`//!` 开头的行不参与。
     ///

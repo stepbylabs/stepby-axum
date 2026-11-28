@@ -34,17 +34,17 @@ use crate::state::AppState;
 #[serde(rename_all = "camelCase")]
 pub struct SaveConfigDto {
     /// 更新源：maxmind / p3terx
-    #[garde(length(max = 20))]
+    #[garde(length(chars, max = 20))]
     pub update_source: String,
     /// MaxMind Account ID（空字符串表示清空 / 不配置）
     ///
     /// 注：前端不展示已存储的原值，仅在用户输入新值时提交。
     /// 若用户希望保留原值，应先 GET /config 获取（但 GET 仅返回是否已配置），
     /// 故前端实际策略：表单显示空输入框，提交时若为空则保留原值（由 service 层实现）。
-    #[garde(length(max = 100))]
+    #[garde(length(chars, max = 100))]
     pub maxmind_account_id: String,
     /// MaxMind License Key（同上）
-    #[garde(length(max = 200))]
+    #[garde(length(chars, max = 200))]
     pub maxmind_license_key: String,
     /// 是否启用定时自动更新
     #[garde(skip)]
