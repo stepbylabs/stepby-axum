@@ -107,6 +107,7 @@ mod sys_user_pref;
 mod sys_web_hook;
 mod tenant_binding_guard;
 mod tenant_domain_self_service;
+mod tenant_index_guard;
 mod tenant_index_plan;
 mod tenant_kick_owner_lookup;
 mod tenant_nav_mount;

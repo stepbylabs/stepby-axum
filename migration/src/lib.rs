@@ -544,6 +544,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261126_000001_op_recording_run_query_idx::Migration),
             Box::new(m20261126_000002_oper_log_user_agent::Migration),
             Box::new(m20261129_000001_order_num_clamp::Migration),
+            Box::new(m20261129_000002_tenant_index_backfill::Migration),
         ]
     }
 }
