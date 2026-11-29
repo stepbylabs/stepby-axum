@@ -265,6 +265,11 @@ impl SysUserRepository {
     }
 
     /// 软删除（设置 del_flag = '2'）
+    ///
+    /// **只改 `del_flag`，不碰任何私有数据**（凭据 / 偏好 / AI 历史 / 组成员…）。
+    /// 用户删除必须走 `SysUserService::delete_user` / `delete_users`——它们在同一事务里
+    /// 调用 `service::user_private_data::purge`（b400 单一事实源）。直接调本方法会留下
+    /// "人已删、凭据还在"的中间态，仓库层刻意不提供这一层语义。
     pub async fn soft_delete(&self, user_id: i64) -> Result<UpdateResult, DbErr> {
         SysUser::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))

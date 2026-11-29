@@ -63,6 +63,7 @@ pub mod sys_user_service;
 pub mod sys_web_hook_service;
 pub mod upload_config_service;
 pub mod user_erasure_service;
+pub mod user_private_data;
 pub mod webauthn_service;
 
 pub use auth_service::AuthService;

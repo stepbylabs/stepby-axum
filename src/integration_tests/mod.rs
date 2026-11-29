@@ -117,6 +117,7 @@ mod totp;
 mod upload_chunk;
 mod user_erasure;
 mod user_pii_masking;
+mod user_private_data;
 mod webauthn;
 mod webhook_tenant;
 mod webhook_unify;

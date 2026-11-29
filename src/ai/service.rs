@@ -548,6 +548,45 @@ impl AiService {
     }
 }
 
+/// 用户删除/擦除时清理其 AI 查询历史（b400）。
+///
+/// ## 为什么收敛在这里
+///
+/// `ai_chat_history` 是本仓唯一由 AI 模块**裸 SQL** 维护的表（无 SeaORM 实体），
+/// 建表/写入/查询/单条删除的 DDL 知识都在本文件。用户删除的通用清理点
+/// （`service::user_private_data::purge`）只调用本函数，不复制表结构知识——
+/// 与 b375「同名判据双实现必漂移」同一处置哲学。
+///
+/// ## 判据
+///
+/// `question` 是用户自由输入（可能含人名/订单号等 PII），`sql_text` 是按其提问生成的
+/// 查询；`user_id` 在删除后永不复用（自增主键），残留行既无读者（列表按 user_id 查）
+/// 也不再受任何保留期任务约束。擦除（anonymize）同理：字段已匿名化，而提问原文
+/// 仍会把被遗忘权要抹掉的信息留在库里。
+///
+/// 返回删除行数（调用方用于日志/测试断言；0 行不是错误）。
+pub async fn purge_user_history<C>(conn: &C, user_ids: &[i64]) -> Result<u64, sea_orm::DbErr>
+where
+    C: sea_orm::ConnectionTrait,
+{
+    if user_ids.is_empty() {
+        return Ok(0);
+    }
+    let backend = conn.get_database_backend();
+    let sql = format!(
+        "DELETE FROM ai_chat_history WHERE user_id IN ({})",
+        crate::common::sql_dialect::in_placeholders(user_ids.len())
+    );
+    let res = conn
+        .execute_raw(crate::common::sql_dialect::stmt_vec(
+            backend,
+            &sql,
+            crate::common::sql_dialect::bigint_values(user_ids),
+        ))
+        .await?;
+    Ok(res.rows_affected())
+}
+
 /// 历史行 → 前端 JSON：本人视图与管理视图**共用一份实现**（AGENTS ㉘——同一句纪律写两遍，
 /// 就有两个严格度，两批之后它们已经各自漂过）。
 ///

@@ -99,6 +99,26 @@ pub fn stmt_vec(backend: DatabaseBackend, sql: &str, values: Vec<Value>) -> Stat
     stmt(backend, sql, values)
 }
 
+/// `IN (?, ?, …)` 的占位符串（b400：无实体表的批量删除与实体表 `is_in` 同语义）。
+///
+/// 参数个数与占位符个数**必须由同一个 `n` 派生**，否则会出现"少一个 = 绑定错位 /
+/// 多一个 = 语法错"的静默错误；调用方按同序绑定 [`bigint_values`] 的产物。
+pub fn in_placeholders(n: usize) -> String {
+    let mut s = String::with_capacity(n * 2);
+    for i in 0..n {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push('?');
+    }
+    s
+}
+
+/// `i64` 列表 → 绑定值（与 [`in_placeholders`] 的输出同序）。
+pub fn bigint_values(ids: &[i64]) -> Vec<Value> {
+    ids.iter().map(|id| (*id).into()).collect()
+}
+
 /// SQL 标识符形态：`[A-Za-z_][A-Za-z0-9_]*`。
 ///
 /// 只用于**无法参数化**的位置（SQLite `PRAGMA table_info(...)`）以及"名字必须拼进

@@ -13,7 +13,10 @@
 
 use std::net::SocketAddr;
 
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    Set,
+};
 
 use super::TestContext;
 use crate::entity::sys_oauth_user::ActiveModel as OAuthUserActiveModel;
@@ -186,6 +189,17 @@ async fn test_erasure_full_executes_and_is_idempotent() {
     .await
     .expect("插入第三方绑定失败");
 
+    // b400：AI 查询历史（提问原文属可识别内容）——擦除后必须清空
+    ctx.state
+        .db
+        .execute_unprepared(&format!(
+            "INSERT INTO ai_chat_history \
+             (tenant_id, user_id, question, sql_text, tables_used, rows_count, duration_ms, success, create_time) \
+             VALUES ({TID}, {uid}, '查一下被遗忘者的订单', 'SELECT 1', 'sys_user', 1, 3, '1', '2026-11-29 09:00:00')"
+        ))
+        .await
+        .expect("种 ai_chat_history 失败");
+
     // 执行
     let v = ctx
         .post_json(&execute_uri(uid), serde_json::json!({}))
@@ -236,6 +250,22 @@ async fn test_erasure_full_executes_and_is_idempotent() {
         .expect("查询 PAT 失败")
         .expect("PAT 应存在");
     assert_eq!(pat.status, "1", "匿名化应即时吊销该用户全部 PAT");
+
+    // b400：AI 查询历史（提问原文 + 生成的 SQL）必须已清空——身份字段匿名化了，
+    // 而提问里常含人名/订单号等被遗忘权要抹掉的信息；PAT 仍**保留停用行**（审计契约）。
+    let ai_rows = ctx
+        .state
+        .db
+        .query_one_raw(crate::common::sql_dialect::stmt(
+            ctx.state.db.get_database_backend(),
+            "SELECT COUNT(*) AS c FROM ai_chat_history WHERE user_id = ?",
+            [uid.into()],
+        ))
+        .await
+        .expect("统计 ai_chat_history 失败");
+    let ai_count = crate::common::raw_cell::aggregate_count(ai_rows, "c")
+        .expect("解析 ai_chat_history 计数失败");
+    assert_eq!(ai_count, 0, "擦除必须清理该用户的 AI 查询历史");
 
     // 会话失效标记已写入（pwd_ver）
     let mut redis = ctx.redis();

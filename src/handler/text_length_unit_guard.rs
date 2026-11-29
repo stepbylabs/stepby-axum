@@ -158,6 +158,13 @@ mod text_length_unit_guard_lock {
             "SCIM bearer token（随机 ASCII 令牌），熵按字节",
         ),
         (
+            "src/config/settings.rs",
+            "key",
+            1,
+            Unit::Bytes,
+            "备份 at-rest 加密主密钥（b395；b400 补登记）：密钥强度下限按字节才反映熵，与 secret / config_enc_key / bt 同档",
+        ),
+        (
             "src/handler/tool_gen_handler.rs",
             "table_name",
             1,

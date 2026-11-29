@@ -27,19 +27,12 @@ use crate::common::i18n::pick_owned;
 use crate::common::page::{PageDomain, default_page_num, default_page_size};
 use crate::common::sort::{self, SortOrder};
 use crate::entity::sys_dept::Model as SysDeptModel;
-use crate::entity::sys_notice_read::{Column as NoticeReadColumn, Entity as SysNoticeRead};
-use crate::entity::sys_oauth_user::{Column as OauthUserColumn, Entity as SysOauthUser};
-use crate::entity::sys_pat::{Column as PatColumn, Entity as SysPat};
 use crate::entity::sys_post::Model as SysPostModel;
 use crate::entity::sys_role::Model as SysRoleModel;
 use crate::entity::sys_user::{
     ActiveModel as SysUserActiveModel, Column as UserColumn, Model as SysUserModel,
 };
-use crate::entity::sys_user_credential::{
-    Column as UserCredentialColumn, Entity as SysUserCredential,
-};
 use crate::entity::sys_user_post::ActiveModel as SysUserPostActiveModel;
-use crate::entity::sys_user_pref::{Column as UserPrefColumn, Entity as SysUserPref};
 use crate::repository::sys_dept::SysDeptRepository;
 use crate::repository::sys_post::SysPostRepository;
 use crate::repository::sys_role::SysRoleRepository;
@@ -2574,9 +2567,6 @@ impl SysUserService {
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&existing, "delete_user");
         let user_repo = self.user_repo.clone();
-        let user_role_repo = self.user_role_repo.clone();
-        let user_post_repo = self.user_post_repo.clone();
-        let user_dept_repo = self.user_dept_repo.clone();
         self.db()
             .transaction::<_, (), sea_orm::DbErr>(|txn| {
                 async move {
@@ -2609,44 +2599,15 @@ impl SysUserService {
                     )
                     .await?;
 
-                    // 2. 物理删除 sys_user_role 关联（通过 Repository）
-                    user_role_repo.delete_by_user_id_conn(txn, user_id).await?;
-
-                    // 3. 物理删除 sys_user_post 关联（SEC-005：补全孤儿记录清理）
-                    user_post_repo.delete_by_user_id_conn(txn, user_id).await?;
-
-                    // 3.5 多部门任职：物理删除兼职部门关联（孤儿记录清理）
-                    user_dept_repo.delete_by_user_id_conn(txn, user_id).await?;
-
-                    // 4. 物理删除 sys_notice_read 关联（清理已读记录，避免已读列表显示已删除用户）
-                    SysNoticeRead::delete_many()
-                        .filter(NoticeReadColumn::UserId.eq(user_id))
-                        .exec(txn)
-                        .await?;
-
-                    // 5. E1-a：物理删除该用户全部 PAT（sys_pat 无 del_flag，硬删与同事务
-                    //    既有清理风格一致；配合 verify_token 属主回查构成纵深防御，
-                    //    杜绝被删用户的 PAT 仍可作为长期凭据访问 API）
-                    SysPat::delete_many()
-                        .filter(PatColumn::UserId.eq(user_id))
-                        .exec(txn)
-                        .await?;
-
-                    // 6. E1-b：清理软删遗留——登录凭据（sys_user_credential，该表删除
-                    //    惯例为物理删除）、消息偏好（sys_user_pref 无 del_flag）、
-                    //    第三方身份绑定（sys_oauth_user 为硬删表）
-                    SysUserCredential::delete_many()
-                        .filter(UserCredentialColumn::UserId.eq(user_id))
-                        .exec(txn)
-                        .await?;
-                    SysUserPref::delete_many()
-                        .filter(UserPrefColumn::UserId.eq(user_id))
-                        .exec(txn)
-                        .await?;
-                    SysOauthUser::delete_many()
-                        .filter(OauthUserColumn::UserId.eq(user_id))
-                        .exec(txn)
-                        .await?;
+                    // 2. 私有数据清理（b400：唯一事实源 `service::user_private_data`）
+                    //
+                    //    改造前这里是 6 段各自写死的 delete_many，批量删除路径另有一份
+                    //    同样的清单——两份清单没有任何判据钉住"同一集合"，于是
+                    //    ai_chat_history / sys_oauth_consent / sys_scim_group_member /
+                    //    sys_report_board 四张用户私属表两条路径都漏了（前两张是隐私与
+                    //    存储残留，SCIM 组成员漏删会让 IdP 看到幽灵成员）。
+                    //    现在清单只住在 purge()，新增私有表由形状锁逼作者登记。
+                    crate::service::user_private_data::purge(txn, &[user_id]).await?;
                     Ok(())
                 }
                 .boxed()
@@ -2848,46 +2809,11 @@ impl SysUserService {
                     user_repo.base().update_conn(txn, am).await?;
                 }
 
-                // 5-8. 关联清理批量化：与逐用户删除完全同语义（按 user_id 物理删除），
-                // 差异只在往返次数（8N → 8）。
-                crate::entity::sys_user_role::Entity::delete_many()
-                    .filter(
-                        crate::entity::sys_user_role::Column::UserId.is_in(all_ids.iter().copied()),
-                    )
-                    .exec(txn)
-                    .await?;
-                crate::entity::sys_user_post::Entity::delete_many()
-                    .filter(
-                        crate::entity::sys_user_post::Column::UserId.is_in(all_ids.iter().copied()),
-                    )
-                    .exec(txn)
-                    .await?;
-                crate::entity::sys_user_dept::Entity::delete_many()
-                    .filter(
-                        crate::entity::sys_user_dept::Column::UserId.is_in(all_ids.iter().copied()),
-                    )
-                    .exec(txn)
-                    .await?;
-                SysPat::delete_many()
-                    .filter(PatColumn::UserId.is_in(all_ids.iter().copied()))
-                    .exec(txn)
-                    .await?;
-                SysUserCredential::delete_many()
-                    .filter(UserCredentialColumn::UserId.is_in(all_ids.iter().copied()))
-                    .exec(txn)
-                    .await?;
-                SysUserPref::delete_many()
-                    .filter(UserPrefColumn::UserId.is_in(all_ids.iter().copied()))
-                    .exec(txn)
-                    .await?;
-                SysOauthUser::delete_many()
-                    .filter(OauthUserColumn::UserId.is_in(all_ids.iter().copied()))
-                    .exec(txn)
-                    .await?;
-                SysNoticeRead::delete_many()
-                    .filter(NoticeReadColumn::UserId.is_in(all_ids.iter().copied()))
-                    .exec(txn)
-                    .await?;
+                // 6. 私有数据清理（b400：与单条删除共用 `user_private_data::purge`
+                //    这一个事实源；改造前此处与单条路径各维护一份 8 条 delete_many 清单，
+                //    两张清单无人对账 ⇒ 四张用户私属表两条路径都漏）。
+                //    批量语义：一条 `IN (…)` 语句覆盖全部目标（原 8N → 8，现在仍是每条表 1 条）。
+                crate::service::user_private_data::purge(txn, &all_ids).await?;
                 Ok(())
             }
             .boxed()

@@ -403,11 +403,20 @@ impl UserErasureService {
             .exec(&txn)
             .await?
             .rows_affected;
+        // ②.5 b400：提问原文与按其生成的 SQL 属**可识别内容**（常含人名/订单号/手机号），
+        //      被遗忘权要求清掉。刻意**不**调 `user_private_data::purge`：擦除的既有契约是
+        //      "身份匿名化 + 停用 + 审计留痕保留"，其中 PAT 的停用态（status='1' 且行仍在）
+        //      由 `user_erasure.rs:238` 的可证伪断言钉住，purge 会物理删行、把契约改成
+        //      "凭据消失"。所以这里只清内容，不动关联与凭据。
+        let ai_history_purged = crate::ai::service::purge_user_history(&txn, &[user_id]).await?;
         txn.commit()
             .await
             .map_err(|e| ServiceError::internal("提交事务失败").with_source(e))?;
         if pat_revoked > 0 {
             tracing::info!(user_id, pat_revoked, "匿名化：PAT 已吊销");
+        }
+        if ai_history_purged > 0 {
+            tracing::info!(user_id, ai_history_purged, "匿名化：AI 查询历史已清理");
         }
 
         tracing::warn!(
