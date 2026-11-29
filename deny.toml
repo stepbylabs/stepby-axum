@@ -27,6 +27,23 @@ ignore = [
     # 仅构建期数据序列化使用、无运行时安全面；上游无替代升级路径（heapless 0.7 锁定），
     # heapless/postcard 大版本升级时复核。
     { id = "RUSTSEC-2023-0089", reason = "atomic-polyfill unmaintained（phonenumber 构建期传递引入），随 heapless 升级复核" },
+    # chrono 0.4.45 unmaintained：维护状态声明（chronotope#1768），无漏洞内容、
+    # 仓库实际仍活跃发版（0.4.45 为最新 stable）。全仓时间面深度耦合 chrono
+    # （sea-orm/chrono-tz/tokio-cron-scheduler/全部时间字段），替换 time/jiff
+    # 属高风险重构非缺陷修复；等 sea-orm 生态官方支持 time/jiff 或 chrono
+    # 重新声明维护后复核（b380/b389 两轮独立定性一致）。
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained 系维护状态声明无漏洞（chronotope#1768，仓库实际活跃）；全仓时间面耦合，随 sea-orm 生态迁移复核" },
+    # chrono-tz 0.10.4 unmaintained：与 chrono 同源公告（同一 issue），时区数据
+    # 经 tzfile 静态编译无运行时拉取；跟随 chrono 决策统一复核。
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained 与 chrono 同源公告（chronotope#1768），tzfile 静态编译无运行时面，随 chrono 决策复核" },
+    # crypto-bigint 0.5.5 时序可变性（RUSTSEC-2026-0387）：经 jsonwebtoken→
+    # elliptic-curve→ecdsa/p256/p384 传递引入。批六十二攻击面定性模式：本仓 JWT
+    # 仅 RS256/HS256（sso_service id_token_signing_alg_values_supported 白名单
+    # 实证，grep 零 ES256/ECDSA 调用）——公告针对 ECDSA/Montgomery 常时运算
+    # 侧信道，本仓零 ECDSA 签名/验证路径，攻击面不适用。补丁需椭圆曲线族跨
+    # major 升级（elliptic-curve 0.13 锁定 crypto-bigint 0.5.x），随 RustCrypto
+    # 族升级复核。
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 时序侧信道经 jsonwebtoken 传递引入；本仓 JWT 仅 RS256/HS256 零 ECDSA 路径（攻击面不适用），随 RustCrypto 族升级复核" },
 ]
 
 [licenses]
