@@ -195,7 +195,7 @@ impl SysWebHookLogRepository {
 
     /// b398：删除早于 cutoff 的推送记录行（保留期清理，tenant_scope=None = 平台视角全量）。
     ///
-    /// 谓词**直接复用** [`delete_older_than_conn`]（与 `clean_retention_and_all` 的保留段
+    /// 谓词**直接复用** `delete_older_than_conn`（与 `clean_retention_and_all` 的保留段
     /// 同一自由函数——同一判据不得出现第二份查询构造）。后台清理任务无操作人上下文，
     /// 走平台视角（与 logininfor/oper_log/job_log 的保留期清理同口径）；
     /// 与 [`Self::clean_retention_and_all`] 的区别：后者是管理端"清空"的原子组合
@@ -318,9 +318,7 @@ pub(crate) async fn delete_all_conn<C: ConnectionTrait>(
 mod delete_older_than_tests {
     use super::*;
     use chrono::Timelike;
-    use sea_orm::{
-        ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait, Statement,
-    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait, Statement};
 
     /// 构造一行推送记录（create_time 显式给——被测函数按它过滤）。
     ///
@@ -352,7 +350,9 @@ mod delete_older_than_tests {
     /// delete_older_than 同谓词口径）。
     #[tokio::test]
     async fn deletes_only_rows_older_than_cutoff() {
-        let db = crate::repository::test_support::migrated_db().await.unwrap();
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .unwrap();
         let repo = SysWebHookLogRepository::new(db.clone());
 
         // 亚秒清零（整秒基准）：原始 SQL 种行走 `%.6f` 文本化（微秒截断），DELETE
@@ -385,7 +385,9 @@ mod delete_older_than_tests {
     /// 但谓词本身的多租户面必须被钉住——TENANT_FILTER 矩阵的调用方自查面）。
     #[tokio::test]
     async fn tenant_scope_filters_the_delete() {
-        let db = crate::repository::test_support::migrated_db().await.unwrap();
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .unwrap();
         let repo = SysWebHookLogRepository::new(db.clone());
 
         // 同上：整秒基准（分数秒格式解耦）

@@ -1404,10 +1404,7 @@ impl SysWebHookService {
                 // IPv6 字面量在 host_str() 里带方括号，`"[::1]".parse::<IpAddr>()` 会失败
                 // ⇒ 必须用 host() 枚举判字面量（ssrf::may_follow_redirect 同源教训），
                 // 否则 IPv6 字面量误入解析分支被 fail-closed 拒绝。
-                let ip_literal = matches!(
-                    u.host(),
-                    Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))
-                );
+                let ip_literal = matches!(u.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)));
                 if ip_literal {
                     None
                 } else {
@@ -1921,8 +1918,7 @@ impl SysWebHookService {
         retention_days: i64,
     ) -> Result<(u64, u64), ServiceError> {
         let scope = crate::common::tenant::tenant_scope(operator_tid);
-        let cutoff =
-            crate::common::datetime::now_naive() - chrono::Duration::days(retention_days);
+        let cutoff = crate::common::datetime::now_naive() - chrono::Duration::days(retention_days);
         // 两条 DELETE 同事务：任一失败整体回滚（旧实现各自提交，第二条失败时
         // 管理端看到"清理失败"而过期行已被删掉）
         self.log_repo
@@ -3107,7 +3103,10 @@ mod tests {
             .unwrap();
         assert!(!res.ok, "解析不可判的域名必须在发送前拦截: {res:?}");
         assert!(
-            res.error.as_deref().unwrap_or_default().contains("SSRF 守卫"),
+            res.error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("SSRF 守卫"),
             "拦截原因必须点名守卫: {res:?}"
         );
         // 可见失败：日志行失败终态 + 拦截原因（被拦的尝试是安全审计事实，不得静默吞掉）

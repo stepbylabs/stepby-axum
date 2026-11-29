@@ -836,9 +836,9 @@ impl SysBackupService {
     ) -> Result<i64, ServiceError> {
         if self.config.backup.encryption != "aes256gcm" {
             // off：不动文件，返回当前大小
-            let meta = tokio::fs::metadata(file_path).await.map_err(|_| {
-                ServiceError::internal(&crate::tr!("error.backup.file_not_found"))
-            })?;
+            let meta = tokio::fs::metadata(file_path)
+                .await
+                .map_err(|_| ServiceError::internal(&crate::tr!("error.backup.file_not_found")))?;
             return Ok(meta.len() as i64);
         }
 
@@ -892,7 +892,13 @@ impl SysBackupService {
         })
         .await
         .map_err(|e| ServiceError::internal(&e.to_string()))?
-        .map_err(|e| ServiceError::bad_request(&format!("{}: {}", crate::tr!("error.backup.decrypt_failed"), e)))?;
+        .map_err(|e| {
+            ServiceError::bad_request(&format!(
+                "{}: {}",
+                crate::tr!("error.backup.decrypt_failed"),
+                e
+            ))
+        })?;
 
         let tmp_name = format!(".enc_tmp_{}.plain", uuid::Uuid::new_v4().simple());
         let dir = encrypted_path
@@ -1439,9 +1445,9 @@ impl SysBackupService {
         // b395：加密备份的恢复——密文文件先解密到**同目录临时明文文件**，恢复子进程
         // 消费临时文件；明文文件（无 SBEN1 魔数）直通零变化。临时文件在成功与失败
         // 两条路都删除（明文 dump 不得残留——at-rest 加密的整个意义就在此）。
-        let encrypted_head = is_encrypted_backup_file(&file_path)
-            .await
-            .map_err(|_| ServiceError::internal(&crate::tr!("error.backup.read_backup_file_failed")))?;
+        let encrypted_head = is_encrypted_backup_file(&file_path).await.map_err(|_| {
+            ServiceError::internal(&crate::tr!("error.backup.read_backup_file_failed"))
+        })?;
         let (restore_source_path, _enc_tmp_guard) = if encrypted_head {
             let tmp = self.decrypt_backup_to_temp(&file_path).await?;
             (tmp.clone(), Some(tmp))
@@ -1450,14 +1456,21 @@ impl SysBackupService {
         };
 
         let result = match validate_backup_file_size(log.file_size, actual_size) {
-            Ok(()) => self.run_restore_process(kind, &db_url, &restore_source_path).await,
+            Ok(()) => {
+                self.run_restore_process(kind, &db_url, &restore_source_path)
+                    .await
+            }
             Err(key) => Err(backup_size_error(key, log.file_size, actual_size)),
         };
         // 临时明文清理：成功/失败一律删（restore 子进程已结束，文件不再被引用）
         if let Some(tmp) = _enc_tmp_guard
             && let Err(e) = tokio::fs::remove_file(&tmp).await
         {
-            tracing::warn!("加密备份的临时明文清理失败 ({}): {}——请手工删除", tmp.display(), e);
+            tracing::warn!(
+                "加密备份的临时明文清理失败 ({}): {}——请手工删除",
+                tmp.display(),
+                e
+            );
         }
 
         let now = crate::common::datetime::now_naive();
@@ -1878,13 +1891,13 @@ impl SysBackupService {
         // b395：加密备份的下载走解密通道（管理员拿到的是**可用明文 dump**，与既有
         // 下载语义一致——"下载备份 = 拿到数据"）；密文本体在服务器盘上保持加密
         // （at-rest 目标由磁盘侧达成）。未加密备份直通流式（零行为变化）。
-        let encrypted_head = is_encrypted_backup_file(&file_path)
-            .await
-            .map_err(|_| ServiceError::internal(&crate::tr!("error.backup.read_backup_file_failed")))?;
+        let encrypted_head = is_encrypted_backup_file(&file_path).await.map_err(|_| {
+            ServiceError::internal(&crate::tr!("error.backup.read_backup_file_failed"))
+        })?;
         let plaintext = if encrypted_head {
-            let blob = tokio::fs::read(&file_path).await.map_err(|_| {
-                ServiceError::not_found(&crate::tr!("error.backup.file_not_found"))
-            })?;
+            let blob = tokio::fs::read(&file_path)
+                .await
+                .map_err(|_| ServiceError::not_found(&crate::tr!("error.backup.file_not_found")))?;
             let key = self.config.backup.encryption_key.clone();
             let key_prev = self.config.backup.encryption_key_previous.clone();
             Some(
@@ -1893,7 +1906,13 @@ impl SysBackupService {
                 })
                 .await
                 .map_err(|e| ServiceError::internal(&e.to_string()))?
-                .map_err(|e| ServiceError::bad_request(&format!("{}: {}", crate::tr!("error.backup.decrypt_failed"), e)))?,
+                .map_err(|e| {
+                    ServiceError::bad_request(&format!(
+                        "{}: {}",
+                        crate::tr!("error.backup.decrypt_failed"),
+                        e
+                    ))
+                })?,
             )
         } else {
             None
@@ -2246,7 +2265,10 @@ mod backup_restore_contract_tests {
 
         // ④ 配置契约：settings.rs 的 validate_secrets 必须校验密钥强度（fail-closed）
         let settings_src = include_str!("../config/settings.rs");
-        let settings_prod = settings_src.split("#[cfg(test)]").next().unwrap_or(settings_src);
+        let settings_prod = settings_src
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(settings_src);
         assert!(
             settings_prod.contains("backup.encryption == \"aes256gcm\""),
             "备份加密模式判据必须在 validate_secrets（开启态必须真加密：弱密钥启动期拒绝）"

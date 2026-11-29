@@ -427,9 +427,7 @@ pub async fn download(
     // 加密备份走解密后的内存单帧（service 已整块解密，bytes 移入响应）。
     let stream: futures::stream::BoxStream<'static, Result<Bytes, std::io::Error>> =
         if let Some(bytes) = plaintext {
-            futures::StreamExt::boxed(futures::stream::once(async move {
-                Ok(Bytes::from(bytes))
-            }))
+            futures::StreamExt::boxed(futures::stream::once(async move { Ok(Bytes::from(bytes)) }))
         } else {
             // 上一分支已消费 file（Option 全覆盖），此处 file 必为 Some
             let file = file.expect("plaintext=None 时 file 必为 Some（service 侧契约）");

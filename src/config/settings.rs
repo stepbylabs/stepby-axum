@@ -1871,11 +1871,19 @@ impl fmt::Debug for BackupConfig {
             .field("encryption", &self.encryption)
             .field(
                 "encryption_key",
-                &self.encryption_key.is_empty().then_some("<empty>").or(Some("<redacted>")),
+                &self
+                    .encryption_key
+                    .is_empty()
+                    .then_some("<empty>")
+                    .or(Some("<redacted>")),
             )
             .field(
                 "encryption_key_previous",
-                &self.encryption_key_previous.is_empty().then_some("<empty>").or(Some("<redacted>")),
+                &self
+                    .encryption_key_previous
+                    .is_empty()
+                    .then_some("<empty>")
+                    .or(Some("<redacted>")),
             )
             .finish()
     }

@@ -576,7 +576,10 @@ pub fn decrypt_bytes_with_previous(
     let key = derive_aes_key_v2(chosen, salt);
     let cipher = Aes256Gcm::new(&key.into());
     cipher.decrypt(nonce, ciphertext).map_err(|e| {
-        anyhow::anyhow!("AES-GCM 解密失败（密钥不匹配或文件损坏，GCM 认证标签校验未通过）: {}", e)
+        anyhow::anyhow!(
+            "AES-GCM 解密失败（密钥不匹配或文件损坏，GCM 认证标签校验未通过）: {}",
+            e
+        )
     })
 }
 
@@ -1166,20 +1169,30 @@ mod crypto_tests {
         // 双密钥期：旧密钥不在文件里（新写入恒 k1），k0 只服务"k0 加密的存量"
         assert!(decrypt_bytes_with_previous(&blob, "new-key-32-chars-long-aaaaaaaaaa", "").is_ok());
         // 伪造 k0 标记的文件（模拟旧密钥产物）需要 previous_key 才能解
-        let k0_blob = encrypt_bytes_with_key_id(b"old", "old-key-32-chars-long-bbbbbbbbbb", PREVIOUS_KEY_ID).unwrap();
-        assert!(decrypt_bytes(&k0_blob, "x").is_err(), "单密钥形态不得解 k0 文件");
-        assert!(decrypt_bytes_with_previous(
-            &k0_blob,
-            "unused-current",
-            "old-key-32-chars-long-bbbbbbbbbb"
-        )
-        .is_ok());
+        let k0_blob =
+            encrypt_bytes_with_key_id(b"old", "old-key-32-chars-long-bbbbbbbbbb", PREVIOUS_KEY_ID)
+                .unwrap();
+        assert!(
+            decrypt_bytes(&k0_blob, "x").is_err(),
+            "单密钥形态不得解 k0 文件"
+        );
+        assert!(
+            decrypt_bytes_with_previous(
+                &k0_blob,
+                "unused-current",
+                "old-key-32-chars-long-bbbbbbbbbb"
+            )
+            .is_ok()
+        );
         // k0 文件 + previous 未配置 ⇒ 明确报错（不是含糊的解密失败）
         let err = decrypt_bytes_with_previous(&k0_blob, "unused-current", "").unwrap_err();
         assert!(err.to_string().contains("轮换旧密钥未配置"));
         // 未知 key_id 一律拒绝（格式被篡改不得伪装成密钥不匹配）
-        let forged = encrypt_bytes_with_key_id(b"x", "k-32-chars-long-cccccccccccccc", "kX").unwrap();
-        assert!(decrypt_bytes_with_previous(&forged, "k-32-chars-long-cccccccccccccc", "").is_err());
+        let forged =
+            encrypt_bytes_with_key_id(b"x", "k-32-chars-long-cccccccccccccc", "kX").unwrap();
+        assert!(
+            decrypt_bytes_with_previous(&forged, "k-32-chars-long-cccccccccccccc", "").is_err()
+        );
     }
 
     /// 截断/伪造文件必须以明确错误失败（边界先校验，不得 panic、不得产出部分明文）。

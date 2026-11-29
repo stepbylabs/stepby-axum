@@ -218,7 +218,6 @@ mod delete_older_than_tests {
             exception_info: Set(None),
             duration_ms: Set(None),
             create_time: Set(Some(create_time)),
-            ..Default::default()
         };
         am.insert(db).await.unwrap();
     }
@@ -228,7 +227,9 @@ mod delete_older_than_tests {
     /// delete_older_than 同谓词口径）。
     #[tokio::test]
     async fn deletes_only_rows_older_than_cutoff() {
-        let db = crate::repository::test_support::migrated_db().await.unwrap();
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .unwrap();
         let repo = SysJobLogRepository::new(db.clone());
 
         let now = chrono::Utc::now().naive_utc();
@@ -254,7 +255,9 @@ mod delete_older_than_tests {
     /// 但谓词本身的多租户面必须被钉住——TENANT_FILTER 矩阵的调用方自查面）。
     #[tokio::test]
     async fn tenant_scope_filters_the_delete() {
-        let db = crate::repository::test_support::migrated_db().await.unwrap();
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .unwrap();
         let repo = SysJobLogRepository::new(db.clone());
 
         let old = chrono::Utc::now().naive_utc() - chrono::Duration::days(100);

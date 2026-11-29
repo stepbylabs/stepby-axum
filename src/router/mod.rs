@@ -161,7 +161,9 @@ pub fn build_app(state: Arc<AppState>) -> Router {
 /// - msg 复用 `error.common.internal`（panic 与 AppError::internal 对调用方是同一
 ///   语义：服务端内部错误，联系管理员并给 trace_id）；locale 在 unwind 后仍可读
 ///   （catch_unwind 边界内 task 未销毁，`current_locale` 另有 zh-CN 兜底）。
-pub(crate) fn b393_panic_to_response(_panic_payload: Box<dyn std::any::Any + Send>) -> axum::response::Response {
+pub(crate) fn b393_panic_to_response(
+    _panic_payload: Box<dyn std::any::Any + Send>,
+) -> axum::response::Response {
     crate::common::response::transport_error(
         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
         crate::tr!("error.common.internal"),
@@ -447,53 +449,53 @@ pub(crate) fn build_app_with_embedded_mode(state: Arc<AppState>, embedded_mode: 
         b393_panic_to_response,
     ))
     .layer(CompressionLayer::new().compress_when(compression_predicate))
-        // b143：提取器拒绝（Query/Path/Json/Form/Multipart/413/415）统一成 JSON 契约。
-        // 位置：在 request_id **之内**（写在其之前 ⇒ 改写时 `current_request_id()` 可读到，
-        // 错误体带 trace_id）、在全部路由与 handler **之外**（任何提取器拒绝都经过它）。
-        // 只认 400/413/415/422 的 `text/plain`，200 的 /metrics 与静态资源 404 不受影响。
-        .layer(axum::middleware::from_fn(
-            crate::middleware::extractor_contract::extractor_contract_middleware,
-        ))
-        .layer(DefaultBodyLimit::max(DEFAULT_BODY_LIMIT_BYTES))
-        .layer(cors)
-        .layer(TraceLayer::new_for_http())
-        // Slowloris / 慢速攻击防护 + 长任务放行：**按路由分档**的超时中间件（b140）。
-        //
-        // 改造前这里是固定 120s 的 `tower::timeout`，把备份 dump/restore（子进程预算 300s）
-        // 与 IP 库热更新（下载预算 300s）**砍在半截**：`kill_on_drop(true)` 的外部进程在灌
-        // 了一半 SQL 时被杀，而 handler 里紧随其后的 `lock_release` 永不执行。
-        // 档位、派生关系与不登记会怎样，全部写在 `middleware::request_timeout` 模块文档里。
-        //
-        // §5.55 收散点：408 补 JSON body 的形状不变——仍由 `common::response::transport_error`
-        // 产出（与 414/431 同源，HTTP 状态 == body.code，刻意不经 map_status）。
-        // 层级可行性：locale 中间件写在本层**之外**（`.layer` 后添加的先执行），
-        // 故超时时 `crate::tr!` 已能吃到协商好的 locale。
-        .layer(axum::middleware::from_fn(
-            crate::middleware::request_timeout::request_timeout_guard,
-        ))
-        // 可观测性监控中间件（metrics + 慢请求）：
-        // b355 层序调整后位于 request_id **之外**、locale **之内**：既能在 request span
-        // 作用域外统计全部流量（含 uri_length_guard 的 414/431 短路），
-        // 又覆盖到真实处理耗时（Timeout 以内的全部中间件 + handler）。
-        // 注意：位于全局 layer，故 /health、/metrics 等公开端点同样被统计。
-        .layer(axum::middleware::from_fn(request_id_middleware))
-        // 请求行 / 请求头长度上限（批七十四 B2 起，批七十五 B7 扩到请求头）：挂在 locale
-        // **之内**（locale 在更外层 ⇒ 414/431 的 msg 是本地化的——这一条
-        // 由 `integration_tests::i18n_keys::middleware_rejection_messages_follow_negotiated_locale`
-        // 在真机上取证，不再只是注释），挂在 request_id **之外**（在其内层 ⇒ 被拒请求
-        // 不生成 trace_id）。后者是刻意取舍：这类请求本就是异常流量，且超长 URL 不应
-        // 被复制进任何链路标识；拒绝本身经 monitoring 以 414/431 计入全局 HTTP 指标
-        //（b355 层序修正后成立）。
-        // `DefaultBodyLimit` 只管请求体，管不到查询串，也管不到请求头。
-        .layer(axum::middleware::from_fn_with_state(
-            uri_state,
-            crate::middleware::uri_limit::uri_length_guard,
-        ))
-        .layer(axum::middleware::from_fn(monitoring_middleware))
-        // locale 中间件（T-05）：Accept-Language → 协商 → task-local 注入（包裹全部内层，handler/AppError 均可读）
-        .layer(axum::middleware::from_fn(locale_middleware))
-        // 安全响应头中间件（最外层，确保所有响应都带安全头）
-        .layer(axum::middleware::from_fn(security_headers))
+    // b143：提取器拒绝（Query/Path/Json/Form/Multipart/413/415）统一成 JSON 契约。
+    // 位置：在 request_id **之内**（写在其之前 ⇒ 改写时 `current_request_id()` 可读到，
+    // 错误体带 trace_id）、在全部路由与 handler **之外**（任何提取器拒绝都经过它）。
+    // 只认 400/413/415/422 的 `text/plain`，200 的 /metrics 与静态资源 404 不受影响。
+    .layer(axum::middleware::from_fn(
+        crate::middleware::extractor_contract::extractor_contract_middleware,
+    ))
+    .layer(DefaultBodyLimit::max(DEFAULT_BODY_LIMIT_BYTES))
+    .layer(cors)
+    .layer(TraceLayer::new_for_http())
+    // Slowloris / 慢速攻击防护 + 长任务放行：**按路由分档**的超时中间件（b140）。
+    //
+    // 改造前这里是固定 120s 的 `tower::timeout`，把备份 dump/restore（子进程预算 300s）
+    // 与 IP 库热更新（下载预算 300s）**砍在半截**：`kill_on_drop(true)` 的外部进程在灌
+    // 了一半 SQL 时被杀，而 handler 里紧随其后的 `lock_release` 永不执行。
+    // 档位、派生关系与不登记会怎样，全部写在 `middleware::request_timeout` 模块文档里。
+    //
+    // §5.55 收散点：408 补 JSON body 的形状不变——仍由 `common::response::transport_error`
+    // 产出（与 414/431 同源，HTTP 状态 == body.code，刻意不经 map_status）。
+    // 层级可行性：locale 中间件写在本层**之外**（`.layer` 后添加的先执行），
+    // 故超时时 `crate::tr!` 已能吃到协商好的 locale。
+    .layer(axum::middleware::from_fn(
+        crate::middleware::request_timeout::request_timeout_guard,
+    ))
+    // 可观测性监控中间件（metrics + 慢请求）：
+    // b355 层序调整后位于 request_id **之外**、locale **之内**：既能在 request span
+    // 作用域外统计全部流量（含 uri_length_guard 的 414/431 短路），
+    // 又覆盖到真实处理耗时（Timeout 以内的全部中间件 + handler）。
+    // 注意：位于全局 layer，故 /health、/metrics 等公开端点同样被统计。
+    .layer(axum::middleware::from_fn(request_id_middleware))
+    // 请求行 / 请求头长度上限（批七十四 B2 起，批七十五 B7 扩到请求头）：挂在 locale
+    // **之内**（locale 在更外层 ⇒ 414/431 的 msg 是本地化的——这一条
+    // 由 `integration_tests::i18n_keys::middleware_rejection_messages_follow_negotiated_locale`
+    // 在真机上取证，不再只是注释），挂在 request_id **之外**（在其内层 ⇒ 被拒请求
+    // 不生成 trace_id）。后者是刻意取舍：这类请求本就是异常流量，且超长 URL 不应
+    // 被复制进任何链路标识；拒绝本身经 monitoring 以 414/431 计入全局 HTTP 指标
+    //（b355 层序修正后成立）。
+    // `DefaultBodyLimit` 只管请求体，管不到查询串，也管不到请求头。
+    .layer(axum::middleware::from_fn_with_state(
+        uri_state,
+        crate::middleware::uri_limit::uri_length_guard,
+    ))
+    .layer(axum::middleware::from_fn(monitoring_middleware))
+    // locale 中间件（T-05）：Accept-Language → 协商 → task-local 注入（包裹全部内层，handler/AppError 均可读）
+    .layer(axum::middleware::from_fn(locale_middleware))
+    // 安全响应头中间件（最外层，确保所有响应都带安全头）
+    .layer(axum::middleware::from_fn(security_headers))
 }
 
 /// 上传文件预览路由（`GET /uploads/{tid}/{kind}/{filename}`）
@@ -718,7 +720,11 @@ mod tests {
             .block_on(async { axum::body::to_bytes(body, 4096).await })
             .expect("body read");
         let json: serde_json::Value = serde_json::from_slice(&bytes).expect("body must be JSON");
-        assert_eq!(json["code"], serde_json::json!(500), "code 必须等于 HTTP 状态（错误契约统一性）");
+        assert_eq!(
+            json["code"],
+            serde_json::json!(500),
+            "code 必须等于 HTTP 状态（错误契约统一性）"
+        );
         let msg = json["msg"].as_str().expect("msg must be a string");
         assert!(
             msg.contains("内部错误"),
