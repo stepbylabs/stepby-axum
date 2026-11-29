@@ -893,10 +893,11 @@ impl SysBackupService {
         .await
         .map_err(|e| ServiceError::internal(&e.to_string()))?
         .map_err(|e| {
-            ServiceError::bad_request(&format!(
-                "{}: {}",
-                crate::tr!("error.backup.decrypt_failed"),
-                e
+            // b400：文案里是 `%{err}`，必须经 `tr!` 的命名参数传值——改造前的
+            // `format!("{}: {}", tr!(...), e)` 把占位符原样留给用户看（i18n 占位符锁抓到）。
+            ServiceError::bad_request(&crate::tr!(
+                "error.backup.decrypt_failed",
+                err = e.to_string()
             ))
         })?;
 
@@ -1907,10 +1908,10 @@ impl SysBackupService {
                 .await
                 .map_err(|e| ServiceError::internal(&e.to_string()))?
                 .map_err(|e| {
-                    ServiceError::bad_request(&format!(
-                        "{}: {}",
-                        crate::tr!("error.backup.decrypt_failed"),
-                        e
+                    // b400：同上——占位符必须由命名参数填充（两处同修，禁改一处）
+                    ServiceError::bad_request(&crate::tr!(
+                        "error.backup.decrypt_failed",
+                        err = e.to_string()
                     ))
                 })?,
             )

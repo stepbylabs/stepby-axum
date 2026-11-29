@@ -2825,10 +2825,15 @@ mod tests {
         }
     }
 
-    /// 形状锁：内层六类清理的 Err/失败臂必须各自 push 到 failures，且末尾走 retention_outcome；
+    /// 形状锁：内层每类清理的 Err/失败臂都必须各自 push 到 failures，且末尾走 retention_outcome；
     /// 少一处 push（改回只打日志）或缺 outcome 调用 ⇒ 本测试红（防回归成恒 Ok）。
-    /// 第六类（b384 日志文件）有两条臂：目录级 I/O 失败 + 单文件删除失败计数——
-    /// 两臂语义不同（整类失败 vs 可重试的部分失败），都必须登记。
+    /// 当前九臂 = 七类 DB 清理（操作/登录/调度/前端埋点/变更留痕/消息发送/推送记录）
+    /// 加上日志文件两条臂（目录级 I/O 失败 + 单文件删除失败计数）：后两臂语义不同
+    /// （整类失败 vs 可重试的部分失败），都必须登记。
+    ///
+    /// **b400 修正**：b397（调度日志）/ b398（推送记录）各加了一类子清理，本锁的计数与
+    /// 文案没跟着改 ⇒ 自那两批起本测试恒红。这正是"新增一类清理必须同批改计数锁"的
+    /// 反例，计数与清单同批维护。
     #[test]
     fn cleanup_inner_every_err_arm_records_failure_and_folds_outcome() {
         let pv = production_view();
@@ -2841,8 +2846,8 @@ mod tests {
         let body = &pv[inner..tail];
         let push_count = body.matches("failures.push(").count();
         assert_eq!(
-            push_count, 7,
-            "七臂登记：五类 DB 清理（oper_log/logininfor/frontend_error/audit_change/msg_send）各 1 处 + 日志文件 2 处（目录级 + 文件级），实际 {push_count} 处"
+            push_count, 9,
+            "九臂登记：七类 DB 清理（oper_log/logininfor/job_log/frontend_error/audit_change/msg_send/web_hook_log）各 1 处 + 日志文件 2 处（目录级 + 文件级），实际 {push_count} 处"
         );
         assert!(
             body.contains("retention_outcome(&failures)"),
