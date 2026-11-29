@@ -653,6 +653,16 @@ impl AppInitializer {
             tracing::warn!("启动期收敛中断备份日志失败（不阻断启动，下次启动重试）: {e}");
         }
 
+        // 4.2c' b403：启动期清扫备份目录孤儿临时文件（幂等；**失败不阻断启动**）。
+        //      加密中间件（*.enc_tmp）/ 恢复明文 dump（.enc_tmp_*.plain）/ atomic_write
+        //      隐藏中间件（*.tmp）在「进程被杀」死法下永久残留——b324 上传区清扫只扫
+        //      上传根目录、判据只认 .tmp，对备份目录三类形状全盲；其中明文 dump 残留
+        //      即 at-rest 加密破防。语言内失败由 TempPlainFileGuard（Drop）承担，这里
+        //      只管进程被杀；阈值与 running 收敛同口径，不误删另一副本的合法在途文件。
+        if let Err(e) = crate::service::sys_backup_service::sweep_stale_backup_tmp_files().await {
+            tracing::warn!("启动期清扫备份目录孤儿临时文件失败（不阻断启动，下次启动重试）: {e}");
+        }
+
         // 4.3 v5-E6：运行期敏感凭据存量明文回填（幂等；CONFIG_ENC_KEY 未配置时跳过，
         //     与 id_token_secret 迁移期 fail-open 策略一致）
         ensure_runtime_secrets_encrypted(&db, &settings.config_enc_key).await;

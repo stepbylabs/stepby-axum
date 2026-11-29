@@ -469,6 +469,158 @@ async fn is_encrypted_backup_file(path: &std::path::Path) -> std::io::Result<boo
     Ok(crate::utils::crypto::is_encrypted_file(&head[..n]))
 }
 
+/// 加密备份恢复窗口的**明文临时文件守卫**（b403）。
+///
+/// b395 初版是裸 `Option<PathBuf>` + restore 结束后显式 `remove_file`：只覆盖
+/// 「语言内顺序失败路径」——`run_restore_process` 中途 panic（CatchPanicLayer
+/// 接住后清理代码永不执行）或任务被 abort 时，明文 dump 照样残留。Drop 型
+/// 守卫把清理挂到栈展开上，语言内所有死法（提前 return / panic unwind）都
+/// 被覆盖；**进程被杀**（发布重启 / OOM / 断电——任何语言层机制都无效）则由
+/// 启动期 [`sweep_stale_backup_tmp_files`] 形状清扫兜底。两层防线各管一种
+/// 死法，缺一不可。
+struct TempPlainFileGuard(PathBuf);
+
+impl TempPlainFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+}
+
+impl Drop for TempPlainFileGuard {
+    fn drop(&mut self) {
+        match std::fs::remove_file(&self.0) {
+            Ok(()) => {}
+            // 已被并发清理/不存在：目标状态已达成，不算失败
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                "加密备份的临时明文清理失败 ({}): {}——启动期形状清扫将兜底",
+                self.0.display(),
+                e
+            ),
+        }
+    }
+}
+
+/// 一轮备份目录孤儿临时文件清扫的结局（b403）：每数各自可归因，不合并成"清了几个"。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct BackupTmpSweep {
+    /// 形状命中的条目总数（三种形状合计；删除与否见下）
+    pub candidates: u32,
+    /// 本轮删除的文件数
+    pub deleted: u32,
+    /// 形状命中且超龄、但删除失败（权限/占用）⇒ 下次启动重试
+    pub delete_failed: u32,
+    /// 形状命中但 mtime 读不出来 ⇒ 本轮不删（不猜时刻）
+    pub mtime_unknown: u32,
+    /// 形状命中但在存活窗口内 ⇒ 必留（可能是另一副本的合法在途文件）
+    pub kept_fresh: u32,
+}
+
+/// 备份目录孤儿形状判定（b403）——与三个生成点的命名**一一对应**：
+///
+/// 1. `*.enc_tmp`：加密中间件（`encrypt_backup_file_if_enabled` 的
+///    `with_extension("enc_tmp")`），rename 前进程被杀即残留（密文，占盘）；
+/// 2. `.enc_tmp_*.plain`：恢复用**明文 dump**（`decrypt_backup_to_temp` 的
+///    UUID 命名），restore 窗口进程被杀即残留——**at-rest 加密直接破防**，
+///    是本清扫存在的第一理由；
+/// 3. `*.tmp`：`atomic_write` 私有档助手的隐藏中间件（`.{tag}.{pid}.{nano}.tmp`），
+///    b324 只扫上传区，备份目录的同形状残留此前无人捡。
+///
+/// 正常备份文件名恒为 `{timestamp}_{uuid}.{sql|db}`（租户包为 JSON），与三种
+/// 孤儿形状零重叠，绝无误删面。判据只认这三个内部生成形状，禁止扩宽。
+fn is_backup_tmp_orphan_shape(file_name: &str) -> bool {
+    file_name.ends_with(".enc_tmp")
+        || (file_name.starts_with(".enc_tmp_") && file_name.ends_with(".plain"))
+        || file_name.ends_with(".tmp")
+}
+
+/// 单个孤儿候选的去留决策（从主循环拆出的纯决策，便于按形状计数与测试直驱）。
+fn process_backup_tmp_candidate(
+    path: &std::path::Path,
+    stale_after_secs: i64,
+    now: std::time::SystemTime,
+) -> BackupTmpCandidateOutcome {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return BackupTmpCandidateOutcome::MtimeUnknown;
+    };
+    let Ok(mtime) = meta.modified() else {
+        return BackupTmpCandidateOutcome::MtimeUnknown;
+    };
+    let Ok(age) = now.duration_since(mtime) else {
+        return BackupTmpCandidateOutcome::MtimeUnknown;
+    };
+    // 方向判据：age **恰等于**阈值不删（与 b324 上传区清扫同口径——"到了"不算"超了"）
+    if age.as_secs() as i64 > stale_after_secs {
+        BackupTmpCandidateOutcome::Delete
+    } else {
+        BackupTmpCandidateOutcome::KeepFresh
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BackupTmpCandidateOutcome {
+    /// 超龄，删
+    Delete,
+    /// 存活窗口内，必留（可能是另一副本的合法在途文件）
+    KeepFresh,
+    /// 元数据读不出来，不删（不猜时刻）
+    MtimeUnknown,
+}
+
+/// 孤儿清扫的存活窗口（秒）：与 impl 块内 `reconcile_interrupted_backups` 的
+/// running 收敛同口径（`2 × 子进程超时 + 60`）——多副本共库时另一实例的
+/// 合法在途文件 mtime 必新于该窗口，不会误删。
+fn backup_tmp_orphan_stale_after_secs() -> i64 {
+    (BACKUP_TIMEOUT_SECS * 2 + 60) as i64
+}
+
+/// 启动期清扫备份目录的孤儿临时文件（b403，与 b324 上传区 `.tmp` 清扫同族）。
+///
+/// 三个生成点的共同死法是「进程在 rename/消费前被杀」（发布重启 / OOM / 断电），
+/// 语言层清理对此全部无效；`TempPlainFileGuard` 只管语言内失败路径，本函数
+/// 只管进程被杀。幂等：清完再跑 `candidates == 0`。
+pub async fn sweep_stale_backup_tmp_files() -> Result<BackupTmpSweep, ServiceError> {
+    let dir = ensure_backup_dir_async().await?;
+    let stale_after = backup_tmp_orphan_stale_after_secs();
+    tokio::task::spawn_blocking(move || sweep_stale_backup_tmp_files_blocking(&dir, stale_after))
+        .await
+        .map_err(|_| {
+            ServiceError::internal(&crate::tr!("error.backup.file_exist_check_join_failed"))
+        })?
+}
+
+/// 阻塞版清扫（`spawn_blocking` 内执行；测试直驱）。
+///
+/// 目录读不出来 ⇒ Err 上抛（挂点 warn 不阻断启动，本轮一个残留都没检查）。
+fn sweep_stale_backup_tmp_files_blocking(
+    dir: &Path,
+    stale_after_secs: i64,
+) -> Result<BackupTmpSweep, ServiceError> {
+    let mut out = BackupTmpSweep::default();
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| ServiceError::internal(&format!("备份目录读取失败: {e}")))?;
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue; // 非 UTF-8 文件名：不在本仓生成形状内，不碰
+        };
+        if !is_backup_tmp_orphan_shape(name) {
+            continue;
+        }
+        out.candidates += 1;
+        match process_backup_tmp_candidate(&entry.path(), stale_after_secs, now) {
+            BackupTmpCandidateOutcome::Delete => match std::fs::remove_file(entry.path()) {
+                Ok(()) => out.deleted += 1,
+                Err(_) => out.delete_failed += 1,
+            },
+            BackupTmpCandidateOutcome::KeepFresh => out.kept_fresh += 1,
+            BackupTmpCandidateOutcome::MtimeUnknown => out.mtime_unknown += 1,
+        }
+    }
+    Ok(out)
+}
+
 // ==================== SQLite 恢复：临时库重建 + 校验 + 原子替换 ====================
 
 /// 运行一次 sqlite3 子进程（stdout/stderr 捕获，5 分钟超时，kill_on_drop）。
@@ -877,8 +1029,10 @@ impl SysBackupService {
 
     /// 把密文备份解密成同目录临时明文文件（供 restore 子进程消费）。
     ///
-    /// 返回临时文件路径；调用方负责在恢复结束（成功与失败两条路）后删除——
-    /// **明文 dump 不得残留在磁盘上**（at-rest 加密的整个意义就在此）。
+    /// 返回临时文件路径；调用方必须用 [`TempPlainFileGuard`] 包住消费窗口
+    /// （b403）——Drop 型守卫保证成功、失败、panic 展开三条路都删；
+    /// **明文 dump 不得残留在磁盘上**（at-rest 加密的整个意义就在此），
+    /// 进程被杀的死法由启动期 `sweep_stale_backup_tmp_files` 兜底。
     /// 解密失败（密钥不匹配/文件损坏/轮换旧密钥未配置）以 400 返回——
     /// 这是调用方可修正的配置问题，不是服务器内部错误。
     async fn decrypt_backup_to_temp(
@@ -1455,14 +1609,15 @@ impl SysBackupService {
         // 文件大小校验也走"记录恢复日志"的统一出口：恢复失败必须留痕，
         // 否则运维只能从 oper_log 猜这次点的是哪份备份、为什么被拒。
         // b395：加密备份的恢复——密文文件先解密到**同目录临时明文文件**，恢复子进程
-        // 消费临时文件；明文文件（无 SBEN1 魔数）直通零变化。临时文件在成功与失败
-        // 两条路都删除（明文 dump 不得残留——at-rest 加密的整个意义就在此）。
+        // 消费临时文件；明文文件（无 SBEN1 魔数）直通零变化。b403：清理改由
+        // TempPlainFileGuard 的 Drop 承担——成功 / 失败 / panic 展开一律删
+        // （明文 dump 不得残留——at-rest 加密的整个意义就在此）。
         let encrypted_head = is_encrypted_backup_file(&file_path).await.map_err(|_| {
             ServiceError::internal(&crate::tr!("error.backup.read_backup_file_failed"))
         })?;
         let (restore_source_path, _enc_tmp_guard) = if encrypted_head {
             let tmp = self.decrypt_backup_to_temp(&file_path).await?;
-            (tmp.clone(), Some(tmp))
+            (tmp.clone(), Some(TempPlainFileGuard::new(tmp)))
         } else {
             (file_path.clone(), None)
         };
@@ -1474,16 +1629,9 @@ impl SysBackupService {
             }
             Err(key) => Err(backup_size_error(key, log.file_size, actual_size)),
         };
-        // 临时明文清理：成功/失败一律删（restore 子进程已结束，文件不再被引用）
-        if let Some(tmp) = _enc_tmp_guard
-            && let Err(e) = tokio::fs::remove_file(&tmp).await
-        {
-            tracing::warn!(
-                "加密备份的临时明文清理失败 ({}): {}——请手工删除",
-                tmp.display(),
-                e
-            );
-        }
+        // 临时明文清理（b403）：restore 结束即显式 drop（保持既有删除时机，不等函数尾）；
+        // 即使本行之前的代码 panic 展开，Drop 也会兜住
+        drop(_enc_tmp_guard);
 
         let now = crate::common::datetime::now_naive();
         // 失败时保留**原始错误码**回给客户端：早前这里统一包成 internal(500)，
@@ -2257,9 +2405,15 @@ mod backup_restore_contract_tests {
         let restore_at = restore
             .find("run_restore_process(kind, &db_url, &restore_source_path)")
             .expect("restore 必须消费解密产物路径");
+        // b403：清理腿由 TempPlainFileGuard 承担（Drop 兜 panic 展开），
+        // restore 结束处显式 drop 保持既有删除时机
         let cleanup_at = restore
-            .find("remove_file(&tmp)")
-            .expect("临时明文必须在恢复后删除");
+            .find("drop(_enc_tmp_guard)")
+            .expect("临时明文必须在恢复后经 TempPlainFileGuard 删除");
+        assert!(
+            restore.contains("TempPlainFileGuard::new(tmp)"),
+            "解密产物必须包进 TempPlainFileGuard（裸 Option<PathBuf> 兜不住 panic 展开）"
+        );
         assert!(
             dec_at < restore_at && restore_at < cleanup_at,
             "restore 链序必须为：魔数判定 → 解密 → 恢复 → 临时明文清理（明文残留 = at-rest 加密失效）"
@@ -2329,5 +2483,240 @@ mod backup_restore_contract_tests {
         ] {
             assert!(view.contains(needle), "私有档接线缺失：{needle}");
         }
+    }
+
+    // ==================== b403：孤儿临时文件双防线 ====================
+
+    /// 把 `path` 的 mtime 显式设为 `t`（std 1.75+ 的 `File::set_modified`，
+    /// 与 upload_chunk 的 b324 夹具同法）。
+    fn set_mtime_b403(path: &std::path::Path, t: std::time::SystemTime) {
+        let f = std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("打开夹具文件失败");
+        f.set_modified(t).expect("设置 mtime 失败");
+    }
+
+    /// Drop 守卫的两条行为判据：作用域结束必删；文件已不存在不 panic。
+    #[test]
+    fn temp_plain_guard_deletes_file_on_drop_and_tolerates_missing() {
+        let dir =
+            std::env::temp_dir().join(format!("b403_guard_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("建夹具目录失败");
+        let p = dir.join("plain_dump.txt");
+        std::fs::write(&p, b"plaintext-dump").expect("建夹具文件失败");
+        {
+            let _g = TempPlainFileGuard::new(p.clone());
+            assert!(p.exists(), "守卫存续期内文件必须在");
+        }
+        assert!(!p.exists(), "Drop 必须删除明文临时文件");
+        // NotFound 臂：目标状态已达成，不得 panic
+        drop(TempPlainFileGuard::new(dir.join("no_such_file")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 形状判定与三个生成点一一对应：命中三孤儿形状；正常备份名零命中。
+    #[test]
+    fn backup_tmp_orphan_shape_judgement_matches_generation_points() {
+        // 命中面：三孤儿形状
+        assert!(is_backup_tmp_orphan_shape("20261130_abcd1234.enc_tmp"));
+        assert!(is_backup_tmp_orphan_shape(".enc_tmp_9f8e7d6c5b4a.plain"));
+        assert!(is_backup_tmp_orphan_shape(".avatar.123.456.tmp"));
+        // 误删面：正常备份 / 租户包 / 加密备份（加密是原地替换，文件名不带 .enc）
+        assert!(!is_backup_tmp_orphan_shape("20261130_abcd1234.sql"));
+        assert!(!is_backup_tmp_orphan_shape("20261130_abcd1234.db"));
+        assert!(!is_backup_tmp_orphan_shape("20261130_abcd1234.json"));
+        // 名字里含片段但形状不合：不命中
+        assert!(!is_backup_tmp_orphan_shape("20261130_enc_tmp_abcd.sql"));
+        assert!(!is_backup_tmp_orphan_shape(".enc_tmp_not_plain.txt"));
+        assert!(!is_backup_tmp_orphan_shape("backup_20261130.tmp.bak"));
+    }
+
+    /// 清扫行为：超龄三形状必删；正常备份文件（即便 mtime 更老）零误删；幂等。
+    #[test]
+    fn backup_tmp_sweep_deletes_stale_orphans_and_never_touches_real_backups() {
+        let dir =
+            std::env::temp_dir().join(format!("b403_sweep_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("建夹具目录失败");
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+
+        let mk = |name: &str| -> std::path::PathBuf {
+            let p = dir.join(name);
+            std::fs::write(&p, b"x").expect("建夹具文件失败");
+            p
+        };
+        // 超龄孤儿：三种形状
+        let orphans = [
+            mk("20261130_deadbeef.enc_tmp"),
+            mk(".enc_tmp_0123456789abcdef.plain"),
+            mk(".sql.1.2.tmp"),
+        ];
+        for p in &orphans {
+            set_mtime_b403(p, two_hours_ago);
+        }
+        // 真实备份：更老也不会被碰（形状不符）
+        let real = [
+            mk("20250101_1111.sql"),
+            mk("20250101_2222.db"),
+            mk("20250101_3333.json"),
+        ];
+        for p in &real {
+            set_mtime_b403(
+                p,
+                two_hours_ago - std::time::Duration::from_secs(86400 * 365),
+            );
+        }
+
+        let first =
+            sweep_stale_backup_tmp_files_blocking(&dir, backup_tmp_orphan_stale_after_secs())
+                .expect("清扫失败");
+        assert_eq!(first.candidates, 3, "只有三孤儿形状命中");
+        assert_eq!(first.deleted, 3, "超龄孤儿必须全删");
+        assert_eq!(first.kept_fresh, 0);
+        assert_eq!(first.mtime_unknown, 0);
+        assert_eq!(first.delete_failed, 0);
+        for p in &orphans {
+            assert!(!p.exists(), "超龄孤儿必须消失: {}", p.display());
+        }
+        for p in &real {
+            assert!(p.exists(), "真实备份零误删: {}", p.display());
+        }
+
+        // 幂等：清完再跑零命中
+        let second =
+            sweep_stale_backup_tmp_files_blocking(&dir, backup_tmp_orphan_stale_after_secs())
+                .expect("二次清扫失败");
+        assert_eq!(second.candidates, 0, "清扫必须幂等");
+        assert_eq!(second.deleted, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 阈值方向判据：age 恰等于窗口不删（"到了"不算"超了"，与 b324 上传区同口径）；
+    /// 窗口内的新鲜孤儿必留（可能是另一副本的合法在途文件）。
+    ///
+    /// 方向判据直驱纯决策函数（mtime 与判定共用同一 `now`，无时钟流逝竞态）；
+    /// 集成路径只验"窗口内必留"（30s ≪ 660s，时钟差无法翻转）。
+    #[test]
+    fn backup_tmp_sweep_keeps_fresh_orphans_and_respects_threshold_direction() {
+        let dir =
+            std::env::temp_dir().join(format!("b403_fresh_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("建夹具目录失败");
+        let stale_after = backup_tmp_orphan_stale_after_secs(); // 660s
+        let now = std::time::SystemTime::now();
+
+        // 窗口内（新鲜）：走真实 sweep，必留
+        let fresh = dir.join(".enc_tmp_freshwindow.plain");
+        std::fs::write(&fresh, b"x").expect("建夹具文件失败");
+        set_mtime_b403(&fresh, now - std::time::Duration::from_secs(30));
+
+        let out = sweep_stale_backup_tmp_files_blocking(&dir, stale_after).expect("清扫失败");
+        assert_eq!(out.candidates, 1);
+        assert_eq!(out.kept_fresh, 1, "窗口内的孤儿必须留");
+        assert_eq!(out.deleted, 0);
+        assert!(fresh.exists(), "必留文件必须原样在");
+
+        // 方向判据：直驱纯决策函数，mtime 与 now 同源 ⇒ age 恰等于阈值
+        let boundary = dir.join("boundary.enc_tmp");
+        std::fs::write(&boundary, b"x").expect("建夹具文件失败");
+        set_mtime_b403(
+            &boundary,
+            now - std::time::Duration::from_secs(stale_after as u64),
+        );
+        assert_eq!(
+            process_backup_tmp_candidate(&boundary, stale_after, now),
+            BackupTmpCandidateOutcome::KeepFresh,
+            "age 恰等于阈值必须不删（方向判据：到了不算超了）"
+        );
+        // 超阈 1 秒即翻转为删
+        let over = dir.join("over.enc_tmp");
+        std::fs::write(&over, b"x").expect("建夹具文件失败");
+        set_mtime_b403(
+            &over,
+            now - std::time::Duration::from_secs(stale_after as u64 + 1),
+        );
+        assert_eq!(
+            process_backup_tmp_candidate(&over, stale_after, now),
+            BackupTmpCandidateOutcome::Delete,
+            "age 超阈 1 秒必须判删"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// mtime_unknown 归因：元数据读不出的候选不删、不猜时刻（b324 同判据）。
+    #[test]
+    fn backup_tmp_sweep_counts_mtime_unknown_for_unreadable_candidate() {
+        let missing = std::env::temp_dir().join(format!(
+            "b403_no_such_{}.enc_tmp",
+            uuid::Uuid::new_v4().simple()
+        ));
+        assert_eq!(
+            process_backup_tmp_candidate(
+                &missing,
+                backup_tmp_orphan_stale_after_secs(),
+                std::time::SystemTime::now()
+            ),
+            BackupTmpCandidateOutcome::MtimeUnknown,
+            "元数据读不出的候选必须归因 mtime_unknown"
+        );
+    }
+
+    /// b403 形状锁：孤儿形状的生成点与清扫判据一一对应；restore 清理腿必须由
+    /// Drop 守卫承担（裸 async 清理腿绝迹）；启动挂点必须在 initialize。
+    ///
+    /// 判据面是整份 `include_str!` 的生产视图：任何一腿被删（新孤儿形状不进
+    /// 判据 / restore 退回裸清理 / 启动挂点被摘）都立即红。
+    #[test]
+    fn backup_tmp_orphan_shapes_cover_all_generation_points() {
+        let src = include_str!("sys_backup_service.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+
+        // 三个生成点在位（判据与生成点一一对应的左边）
+        assert!(
+            prod.contains("with_extension(\"enc_tmp\")"),
+            "加密中间件生成点（with_extension）缺失"
+        );
+        assert!(
+            prod.contains("format!(\".enc_tmp_"),
+            "恢复明文生成点（UUID 命名）缺失"
+        );
+        assert!(
+            prod.contains("write_atomic_private_async(&tmp_path"),
+            "私有档写点缺失（其隐藏 .tmp 中间件也是清扫对象）"
+        );
+
+        // 清扫判据三腿并存（删腿即红：新形状残留无人捡）
+        for needle in [
+            "file_name.ends_with(\".enc_tmp\")",
+            "file_name.starts_with(\".enc_tmp_\") && file_name.ends_with(\".plain\")",
+            "file_name.ends_with(\".tmp\")",
+        ] {
+            assert!(prod.contains(needle), "清扫判据缺腿：{needle}");
+        }
+
+        // restore 清理腿：Drop 守卫承担 + 显式 drop；裸 async 清理腿绝迹
+        assert!(
+            prod.contains("TempPlainFileGuard::new(tmp)"),
+            "restore 必须用 TempPlainFileGuard 包住明文窗口"
+        );
+        assert!(
+            prod.contains("drop(_enc_tmp_guard)"),
+            "restore 结束处必须显式 drop 保持既有删除时机"
+        );
+        assert!(
+            !prod.contains("remove_file(&tmp).await"),
+            "裸 async 清理腿必须绝迹（与 Drop 守卫并存 = 双份清理语义）"
+        );
+
+        // 启动挂点在 initialize（清扫不挂启动 = 进程被杀死法仍无人管）
+        let init_src = include_str!("../initialize/mod.rs");
+        let init_prod = init_src.split("#[cfg(test)]").next().unwrap_or(init_src);
+        assert!(
+            init_prod.contains("sweep_stale_backup_tmp_files()"),
+            "启动期清扫挂点缺失（initialize 必须与 running 收敛并列调用）"
+        );
+        assert!(
+            init_prod.contains("TempPlainFileGuard"),
+            "initialize 文档锚点引用缺失——挂点注释必须声明与 Drop 守卫的分工"
+        );
     }
 }
