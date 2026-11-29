@@ -264,7 +264,8 @@ pub async fn write_upload_file(
         // b310：与 storage/local.rs::save 同一条判据（原子落盘）。上传落的是**最终**
         // 文件（浏览器随后就按 URL 取），半截文件对用户就是"图片损坏/附件打不开"。
         // 父目录由 `write_atomic` 创建，`upload_dir` 参数保留是为兼容既有调用方签名。
-        crate::common::atomic_write::write_atomic(&file_path_clone, &bytes_vec)
+        // b402：私有档（Unix 0600）——上传件是鉴权路由背后的用户数据
+        crate::common::atomic_write::write_atomic_private(&file_path_clone, &bytes_vec)
     })
     .await
     // b353：io 根因（磁盘满/权限/路径过长）此前整族丢弃——通用文案进响应、
@@ -1168,5 +1169,26 @@ mod tests {
             std::env::temp_dir().join(format!("stepby_upload_test_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).expect("创建临时目录失败");
         root
+    }
+    /// b402：通用上传只许走私有档写入（0600，同 storage/local.rs 的部署面证据）
+    #[test]
+    fn common_upload_writes_go_through_private_writer() {
+        use crate::common::prod_scan::{self, Comments, Scan};
+        let cfg = Scan {
+            strip_test_code: true,
+            comments: Comments::Blank,
+            exclude: &[],
+            ..Default::default()
+        };
+        let view = prod_scan::prod_file("src/common/upload.rs", &cfg).text();
+        assert!(!view.is_empty(), "采集面塌了：upload.rs 一行都没扫到");
+        assert!(
+            !view.contains("atomic_write::write_atomic("),
+            "通用上传出现公有档写入——必须走 write_atomic_private"
+        );
+        assert!(
+            view.contains("atomic_write::write_atomic_private(&file_path_clone"),
+            "私有档接线缺失"
+        );
     }
 }

@@ -423,7 +423,8 @@ async fn sqlite_set_user_version(db: &Path, value: i64) -> Result<(), ServiceErr
 fn ensure_backup_dir() -> Result<PathBuf, ServiceError> {
     let dir = PathBuf::from(BACKUP_DIR);
     if !dir.exists() {
-        std::fs::create_dir_all(&dir)
+        // b402：备份目录含全库 dump，Unix 下收紧为 0700（仅属主可列目录）
+        crate::common::atomic_write::ensure_private_dir(&dir)
             .map_err(|_| ServiceError::internal(&crate::tr!("error.backup.mkdir_failed")))?;
     }
     Ok(dir)
@@ -537,7 +538,8 @@ async fn write_filtered_dump(dump: PathBuf, out: PathBuf) -> Result<(), ServiceE
         use std::io::BufRead as _;
         let src = std::fs::File::open(dump)?;
         let mut reader = std::io::BufReader::new(src);
-        let dst = std::fs::File::create(out)?;
+        // b402：还原输入同样是全库内容（只剥保留表建表行），流式写也走私有档
+        let dst = crate::common::atomic_write::create_private_file(&out)?;
         let mut writer = std::io::BufWriter::new(dst);
         let mut buf = Vec::with_capacity(64 * 1024);
         loop {
@@ -856,7 +858,8 @@ impl SysBackupService {
 
         // 原子替换：写临时文件 + rename（同目录 rename 保证原子性）
         let tmp_path = file_path.with_extension("enc_tmp");
-        tokio::fs::write(&tmp_path, &encrypted)
+        // b402：私有档落盘（Unix 0600）——密文同样是全库数据
+        crate::common::atomic_write::write_atomic_private_async(&tmp_path, &encrypted)
             .await
             .map_err(|e| ServiceError::internal(&format!("加密产物写入失败: {}", e)))?;
         tokio::fs::rename(&tmp_path, file_path)
@@ -907,9 +910,13 @@ impl SysBackupService {
             .map(|p| p.to_path_buf())
             .unwrap_or_default();
         let tmp_path = dir.join(tmp_name);
-        tokio::fs::write(&tmp_path, &plaintext).await.map_err(|_| {
-            ServiceError::internal(&crate::tr!("error.backup.read_backup_file_failed"))
-        })?;
+        // b402：私有档落盘（Unix 0600）——**明文 dump** 是全量数据的最高敏形态，
+        // 恢复窗口内它在盘上存在的时间也要是"仅属主可读"
+        crate::common::atomic_write::write_atomic_private_async(&tmp_path, &plaintext)
+            .await
+            .map_err(|_| {
+                ServiceError::internal(&crate::tr!("error.backup.read_backup_file_failed"))
+            })?;
         Ok(tmp_path)
     }
 
@@ -1246,8 +1253,11 @@ impl SysBackupService {
         let log_model = self.backup_repo.insert(am).await?;
 
         let file_path_for_write = file_path.clone();
-        let write_result =
-            tokio::task::spawn_blocking(move || std::fs::write(&file_path_for_write, &bytes)).await;
+        // b402：私有档落盘（Unix 0600）——整租户数据不进"其他本地用户可读"档
+        let write_result = tokio::task::spawn_blocking(move || {
+            crate::common::atomic_write::write_atomic_private(&file_path_for_write, &bytes)
+        })
+        .await;
         let write_err = match write_result {
             Ok(Ok(())) => None,
             Ok(Err(_)) => Some(ServiceError::internal(&crate::tr!(
@@ -1297,7 +1307,8 @@ impl SysBackupService {
         // 每次备份都要先占一份等量内存。
         if kind == DbKind::Sqlite {
             let db_file = parse_sqlite_file_path(db_url)?;
-            let stdout_file = std::fs::File::create(file_path)
+            // b402：主 dump 目标是全库数据，stdout 直灌也要私有档（Unix 0600）
+            let stdout_file = crate::common::atomic_write::create_private_file(file_path)
                 .map_err(|_| ServiceError::internal(&crate::tr!("error.backup.write_failed")))?;
             let child = tokio::process::Command::new("sqlite3")
                 .arg(db_file)
@@ -2125,8 +2136,8 @@ mod backup_restore_contract_tests {
             .find("self.backup_repo.insert(am)")
             .expect("必须先登记备份日志");
         let write_at = body
-            .find("std::fs::write(&file_path_for_write")
-            .expect("必须落盘写文件");
+            .find("write_atomic_private(&file_path_for_write")
+            .expect("必须经私有档写文件（b402：0600）");
         assert!(
             insert_at < write_at,
             "登记必须先于落盘（顺序反了会留下无审计行的整租户数据文件）"
@@ -2278,5 +2289,45 @@ mod backup_restore_contract_tests {
             settings_prod.contains("pub backup: BackupConfig"),
             "Settings 必须挂 backup 配置段"
         );
+    }
+    /// b402：备份产物的落盘必须**全部**走私有档助手（Unix 0600 / 目录 0700）。
+    ///
+    /// 判据：本文件生产段内不得再出现裸 `std::fs::write(` / `tokio::fs::write(` /
+    /// `File::create(`——新增写点必须进 `atomic_write::write_atomic_private(_async)`，
+    /// 否则 umask 022 默认 0644 会把全库 dump 交给所有本地用户。
+    /// 采集面是整份 `include_str!` 的生产视图（剥注释 + 字符串保留）：
+    /// 字面量计数在夹具与真实文件上同源，`mod tests` 内的引用不算（剥除）。
+    #[test]
+    fn backup_writes_all_go_through_private_file_writer() {
+        use crate::common::prod_scan::{self, Comments, Scan};
+        let cfg = Scan {
+            strip_test_code: true,
+            comments: Comments::Blank,
+            exclude: &[],
+            ..Default::default()
+        };
+        let file = prod_scan::prod_file("src/service/sys_backup_service.rs", &cfg);
+        assert!(
+            !file.lines.is_empty(),
+            "采集面塌了：sys_backup_service.rs 一行都没扫到"
+        );
+        let view = file.text();
+        for banned in ["std::fs::write(", "tokio::fs::write(", "File::create("] {
+            let n = view.matches(banned).count();
+            assert_eq!(
+                n, 0,
+                "备份服务生产段出现裸写盘 `{banned}`（{n} 处）——必须走 atomic_write 私有档助手"
+            );
+        }
+        // 助手必须在场（三个写点 + 目录），采集面塌成"全删光"时这里先红
+        for needle in [
+            "write_atomic_private_async(&tmp_path",
+            "write_atomic_private(&file_path_for_write",
+            "create_private_file(&out)",
+            "create_private_file(file_path)",
+            "ensure_private_dir(&dir)",
+        ] {
+            assert!(view.contains(needle), "私有档接线缺失：{needle}");
+        }
     }
 }

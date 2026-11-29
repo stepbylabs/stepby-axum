@@ -64,8 +64,13 @@ impl StorageBackend for LocalBackend {
             // b310：原子落盘（临时文件 + fsync + rename）。直接 `fs::write` 在进程
             // 中途退出时会在最终 key 上留下半截文件——读者拿到的是"存在但打不开"，
             // 且没有任何信号说明它残缺；覆盖同名 key 时窗口更宽（旧文件已截断、
+            //
+            // b402：**私有档**（Unix 0600）——本地存储档承载用户上传（头像/附件）与
+            // 审计归档 JSONL，都是鉴权路由背后的用户数据；部署面已核（helm nginx
+            // `proxy_pass` 到后端、uploads 卷仅挂 backend 容器），没有旁路读取者，
+            // 收紧不破坏读取而消除"同机其他账号可读"面。
             // 新内容未写完）。
-            crate::common::atomic_write::write_atomic(&abs_path, &bytes_vec)
+            crate::common::atomic_write::write_atomic_private(&abs_path, &bytes_vec)
         })
         .await
         // b353：io 根因（磁盘满/权限/路径过长）经 with_source 进 tracing（b352 同口径）
@@ -382,5 +387,28 @@ mod tests {
         let backend = LocalBackend;
         assert_eq!(backend.kind(), "local");
         assert!(backend.supports_static());
+    }
+    /// b402：本地存储档只许走私有档写入（0600）——上传件与审计归档 JSONL 都是
+    /// 鉴权路由背后的用户数据；部署面（helm nginx proxy_pass / compose 卷）已核，
+    /// 无旁路读取者。公有档 `write_atomic` 在本文件生产段必须绝迹。
+    #[test]
+    fn storage_saves_go_through_private_writer() {
+        use crate::common::prod_scan::{self, Comments, Scan};
+        let cfg = Scan {
+            strip_test_code: true,
+            comments: Comments::Blank,
+            exclude: &[],
+            ..Default::default()
+        };
+        let view = prod_scan::prod_file("src/storage/local.rs", &cfg).text();
+        assert!(!view.is_empty(), "采集面塌了：local.rs 一行都没扫到");
+        assert!(
+            !view.contains("atomic_write::write_atomic("),
+            "本地存储出现公有档写入——上传件/归档 JSONL 必须走 write_atomic_private"
+        );
+        assert!(
+            view.contains("atomic_write::write_atomic_private(&abs_path"),
+            "私有档接线缺失（save 必须经 write_atomic_private）"
+        );
     }
 }
