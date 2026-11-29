@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, AeadInOut, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,10 @@ pub const PREVIOUS_KEY_ID: &str = "k0";
 
 /// AES-256-GCM nonce 长度（12 字节，标准推荐值）
 const NONCE_LEN: usize = 12;
+
+/// AES-256-GCM 认证标签长度（16 字节，GCM 标准；`encrypt` 的 Standard 输出 =
+/// ciphertext || tag 组合，`decrypt_in_place` 按同一约定从尾部剥离）
+const TAG_LEN: usize = 16;
 
 /// v2 KDF 盐长度（16 字节）
 const SALT_LEN: usize = 16;
@@ -524,12 +528,17 @@ pub fn is_encrypted_file(head: &[u8]) -> bool {
 ///
 /// 解析按格式逐字段读取，**所有长度字段在切片前先校验边界**——被截断/伪造的文件
 /// 必须以明确的错误失败（fail-closed），不得 panic 也不得产出部分明文。
+///
+/// **b404：签名取 `Vec<u8>` 所有权，解密原地（`decrypt_in_place`）**——旧实现
+/// `cipher.decrypt` 产出第二份明文 `Vec`，GB 级备份的解密窗口内存峰值 = 密文 + 明文
+/// ≈ 2×文件大小；原地解密后峰值 = 1×文件大小（同一 buffer 由密文变明文）。
+/// 调用方（备份解密落盘）把 `tokio::fs::read` 的产物直接 move 进来即可。
 pub fn decrypt_bytes_with_previous(
-    blob: &[u8],
+    mut blob: Vec<u8>,
     master_key: &str,
     previous_key: &str,
 ) -> anyhow::Result<Vec<u8>> {
-    if !is_encrypted_file(blob) {
+    if !is_encrypted_file(&blob) {
         anyhow::bail!("文件头不是 SBEN1 加密格式");
     }
     let mut off = BINARY_MAGIC.len();
@@ -562,29 +571,46 @@ pub fn decrypt_bytes_with_previous(
         );
     }
 
-    // salt[16] + nonce[12]
+    // salt[16] + nonce[12]：**复制成栈上拥有值**——b404 的原地解密要 `&mut blob`，
+    // 对 blob 的只读借用（salt/nonce）必须先结束
     if blob.len() < off + SALT_LEN + NONCE_LEN {
         anyhow::bail!("加密文件被截断（salt/nonce 段不完整）");
     }
-    let salt = &blob[off..off + SALT_LEN];
+    let salt: [u8; SALT_LEN] = blob[off..off + SALT_LEN]
+        .try_into()
+        .expect("盐段长度已校验");
     off += SALT_LEN;
-    #[allow(deprecated)]
-    let nonce = Nonce::from_slice(&blob[off..off + NONCE_LEN]);
+    let nonce_bytes: [u8; NONCE_LEN] = blob[off..off + NONCE_LEN]
+        .try_into()
+        .expect("nonce 段长度已校验");
     off += NONCE_LEN;
-    let ciphertext = &blob[off..];
 
-    let key = derive_aes_key_v2(chosen, salt);
+    let key = derive_aes_key_v2(chosen, &salt);
     let cipher = Aes256Gcm::new(&key.into());
-    cipher.decrypt(nonce, ciphertext).map_err(|e| {
-        anyhow::anyhow!(
-            "AES-GCM 解密失败（密钥不匹配或文件损坏，GCM 认证标签校验未通过）: {}",
-            e
-        )
-    })
+    // 密文段 = blob[off..]（尾部 16B 是 tag）。新版 aes-gcm 的 `decrypt_in_place`
+    // 只做「原地解密 + 尾部 tag 校验」、**不截短 buffer**——明文长度 = 段长 - tag，
+    // 截短必须显式做（roundtrip 测试钉住）。契约与旧实现一致：**返回纯明文**
+    //（头段随之丢弃，体量只有几十字节）。
+    let ct_and_tag = blob.len() - off;
+    if ct_and_tag < TAG_LEN {
+        anyhow::bail!("加密文件被截断（密文段不完整）");
+    }
+    let pt_len = ct_and_tag - TAG_LEN;
+    let mut plaintext = blob.split_off(off);
+    cipher
+        .decrypt_in_place(&Nonce::from(nonce_bytes), &[], &mut plaintext)
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "AES-GCM 解密失败（密钥不匹配或文件损坏，GCM 认证标签校验未通过）: {}",
+                e
+            )
+        })?;
+    plaintext.truncate(pt_len);
+    Ok(plaintext)
 }
 
 /// 单密钥形态的解密（无轮换部署的直通入口）
-pub fn decrypt_bytes(blob: &[u8], master_key: &str) -> anyhow::Result<Vec<u8>> {
+pub fn decrypt_bytes(blob: Vec<u8>, master_key: &str) -> anyhow::Result<Vec<u8>> {
     decrypt_bytes_with_previous(blob, master_key, "")
 }
 
@@ -1130,7 +1156,7 @@ mod crypto_tests {
         let encrypted = encrypt_bytes(&plaintext, master_key).unwrap();
         assert!(is_encrypted_file(&encrypted), "密文头必须是 SBEN1 魔数");
         assert_ne!(encrypted, plaintext);
-        let decrypted = decrypt_bytes(&encrypted, master_key).unwrap();
+        let decrypted = decrypt_bytes(encrypted, master_key).unwrap();
         assert_eq!(decrypted, plaintext, "roundtrip 必须逐字节还原");
     }
 
@@ -1141,7 +1167,7 @@ mod crypto_tests {
         let key = "backup-encryption-key-0123456789ab";
         for pt in [vec![], vec![7u8]] {
             let enc = encrypt_bytes(&pt, key).unwrap();
-            assert_eq!(decrypt_bytes(&enc, key).unwrap(), pt);
+            assert_eq!(decrypt_bytes(enc, key).unwrap(), pt);
         }
     }
 
@@ -1150,7 +1176,7 @@ mod crypto_tests {
     #[test]
     fn binary_file_wrong_key_fails_closed() {
         let enc = encrypt_bytes(b"secret", "correct-key-32-chars-long-abcdef!").unwrap();
-        assert!(decrypt_bytes(&enc, "wrong-key-32-chars-long-ghijkl!").is_err());
+        assert!(decrypt_bytes(enc, "wrong-key-32-chars-long-ghijkl!").is_err());
     }
 
     /// 明文直通判定：SBEN1 魔数只认文件头——明文 dump（SQL/SQLite 文件）不会被误判。
@@ -1167,32 +1193,30 @@ mod crypto_tests {
     fn binary_file_rotation_previous_key_semantics() {
         let blob = encrypt_bytes(b"data", "new-key-32-chars-long-aaaaaaaaaa").unwrap();
         // 双密钥期：旧密钥不在文件里（新写入恒 k1），k0 只服务"k0 加密的存量"
-        assert!(decrypt_bytes_with_previous(&blob, "new-key-32-chars-long-aaaaaaaaaa", "").is_ok());
+        assert!(decrypt_bytes_with_previous(blob, "new-key-32-chars-long-aaaaaaaaaa", "").is_ok());
         // 伪造 k0 标记的文件（模拟旧密钥产物）需要 previous_key 才能解
         let k0_blob =
             encrypt_bytes_with_key_id(b"old", "old-key-32-chars-long-bbbbbbbbbb", PREVIOUS_KEY_ID)
                 .unwrap();
         assert!(
-            decrypt_bytes(&k0_blob, "x").is_err(),
+            decrypt_bytes(k0_blob.clone(), "x").is_err(),
             "单密钥形态不得解 k0 文件"
         );
         assert!(
             decrypt_bytes_with_previous(
-                &k0_blob,
+                k0_blob.clone(),
                 "unused-current",
                 "old-key-32-chars-long-bbbbbbbbbb"
             )
             .is_ok()
         );
         // k0 文件 + previous 未配置 ⇒ 明确报错（不是含糊的解密失败）
-        let err = decrypt_bytes_with_previous(&k0_blob, "unused-current", "").unwrap_err();
+        let err = decrypt_bytes_with_previous(k0_blob, "unused-current", "").unwrap_err();
         assert!(err.to_string().contains("轮换旧密钥未配置"));
         // 未知 key_id 一律拒绝（格式被篡改不得伪装成密钥不匹配）
         let forged =
             encrypt_bytes_with_key_id(b"x", "k-32-chars-long-cccccccccccccc", "kX").unwrap();
-        assert!(
-            decrypt_bytes_with_previous(&forged, "k-32-chars-long-cccccccccccccc", "").is_err()
-        );
+        assert!(decrypt_bytes_with_previous(forged, "k-32-chars-long-cccccccccccccc", "").is_err());
     }
 
     /// 截断/伪造文件必须以明确错误失败（边界先校验，不得 panic、不得产出部分明文）。
@@ -1202,7 +1226,7 @@ mod crypto_tests {
         let blob = encrypt_bytes(b"some dump content here", key).unwrap();
         // 逐级截断：每个截断点都必须 Err 而非 panic
         for cut in BINARY_MAGIC.len()..blob.len() {
-            let r = std::panic::catch_unwind(|| decrypt_bytes(&blob[..cut], key));
+            let r = std::panic::catch_unwind(|| decrypt_bytes(blob[..cut].to_vec(), key));
             if let Ok(res) = r {
                 assert!(res.is_err(), "截断到 {cut} 字节时必须失败");
             }
@@ -1211,7 +1235,7 @@ mod crypto_tests {
         let mut tampered = blob.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 0xFF;
-        assert!(decrypt_bytes(&tampered, key).is_err());
+        assert!(decrypt_bytes(tampered, key).is_err());
         // 空密钥加密必须拒绝（encrypt 侧 fail-closed）
         assert!(encrypt_bytes(b"x", "").is_err());
     }

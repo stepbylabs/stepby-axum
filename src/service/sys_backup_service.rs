@@ -139,13 +139,17 @@ pub struct BackupCreateVo {
 /// 下载要在 `sys_oper_log` 留痕，平台代管他租户数据包时必须记下目标租户——
 /// 只返回 `(File, size, name)` 会让处理器拿不到这条归属，再查一次库等于同一事实读两遍。
 pub struct OpenedBackupFile {
-    /// 明文文件句柄：未加密备份**直通流式**（64KB 分块，RSS 峰值 = 分块大小）。
-    /// 加密备份时为 `None`，改走 [`Self::plaintext`] 内存通道。
+    /// 明文文件句柄：未加密备份**直通流式**（64KB 分块，RSS 峰值 = 分块大小）；
+    /// 加密备份 = 解密产物临时明文文件的句柄（b404：整块解密进内存的旧通道已废弃——
+    /// 3.3GB dump 的内存峰值是 3×文件大小，把 b99 的流式修复整块绕过）。
+    /// **两条路都必为 `Some`**（契约由 b404 形状锁钉住）。
     pub file: Option<tokio::fs::File>,
-    /// 加密备份解密后的**全量明文**（单帧流）；未加密备份为 `None`。
-    /// 内存峰值 = 文件大小：加密备份通常几十 MB 量级，且备份下载入口已有
-    /// resource_gate 并发钳制（2 permits），整块一次性解密换取实现最简。
-    pub plaintext: Option<Vec<u8>>,
+    /// 加密备份的临时明文守卫（b404）：`decrypt_backup_to_temp` 产物的 Drop 守卫，
+    /// 处理器必须把它 move 进响应流 state——流结束（EOF）或客户端中断（body 被
+    /// drop）都会触发守卫删除临时明文；未加密备份为 `None`。
+    pub plain_tmp: Option<TempPlainFileGuard>,
+    /// 响应体大小（= `file` 的实际大小：未加密为密文即原文；加密为**明文**大小，
+    /// Content-Length 与 egress 审计的"带走了多少数据"都用它）。
     pub size: u64,
     pub file_name: String,
     pub tenant_id: i64,
@@ -478,7 +482,11 @@ async fn is_encrypted_backup_file(path: &std::path::Path) -> std::io::Result<boo
 /// 被覆盖；**进程被杀**（发布重启 / OOM / 断电——任何语言层机制都无效）则由
 /// 启动期 [`sweep_stale_backup_tmp_files`] 形状清扫兜底。两层防线各管一种
 /// 死法，缺一不可。
-struct TempPlainFileGuard(PathBuf);
+///
+/// `pub`（b404）：下载处理器也要持有它——guard 必须随响应流 state 活到
+/// body 消费完/客户端中断，提前 drop 会把还没流完的临时明文删掉；
+/// `OpenedBackupFile::plain_tmp` 是 pub 字段，类型可见性必须对齐。
+pub struct TempPlainFileGuard(PathBuf);
 
 impl TempPlainFileGuard {
     fn new(path: PathBuf) -> Self {
@@ -1045,7 +1053,9 @@ impl SysBackupService {
         let key = self.config.backup.encryption_key.clone();
         let key_prev = self.config.backup.encryption_key_previous.clone();
         let plaintext = tokio::task::spawn_blocking(move || {
-            crate::utils::crypto::decrypt_bytes_with_previous(&blob, &key, &key_prev)
+            // b404：blob move 进去原地解密（峰值 = 1×文件大小；旧签名 &blob 产出
+            // 第二份明文 Vec，GB 级备份的解密窗口峰值 ≈ 2×）
+            crate::utils::crypto::decrypt_bytes_with_previous(blob, &key, &key_prev)
         })
         .await
         .map_err(|e| ServiceError::internal(&e.to_string()))?
@@ -2051,45 +2061,37 @@ impl SysBackupService {
         // b395：加密备份的下载走解密通道（管理员拿到的是**可用明文 dump**，与既有
         // 下载语义一致——"下载备份 = 拿到数据"）；密文本体在服务器盘上保持加密
         // （at-rest 目标由磁盘侧达成）。未加密备份直通流式（零行为变化）。
+        // b404：解密产物**落同目录临时明文文件再流式**——旧通道整读密文 + 整块解密
+        // + 响应体三份拷贝，3.3GB dump 的 RSS 峰值 ≈ 3×文件大小（resource_gate 2
+        // permits 下并发两路就是 20GB），把 b99 的流式修复整块绕过。临时明文的
+        // 生命周期与 restore 同语义（消费完即删；进程被杀由启动期清扫兜底），
+        // guard 随 OpenedBackupFile 返回、处理器 move 进响应流 state。
         let encrypted_head = is_encrypted_backup_file(&file_path).await.map_err(|_| {
             ServiceError::internal(&crate::tr!("error.backup.read_backup_file_failed"))
         })?;
-        let plaintext = if encrypted_head {
-            let blob = tokio::fs::read(&file_path)
-                .await
-                .map_err(|_| ServiceError::not_found(&crate::tr!("error.backup.file_not_found")))?;
-            let key = self.config.backup.encryption_key.clone();
-            let key_prev = self.config.backup.encryption_key_previous.clone();
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    crate::utils::crypto::decrypt_bytes_with_previous(&blob, &key, &key_prev)
-                })
-                .await
-                .map_err(|e| ServiceError::internal(&e.to_string()))?
-                .map_err(|e| {
-                    // b400：同上——占位符必须由命名参数填充（两处同修，禁改一处）
-                    ServiceError::bad_request(&crate::tr!(
-                        "error.backup.decrypt_failed",
-                        err = e.to_string()
-                    ))
-                })?,
-            )
-        } else {
-            None
-        };
-
-        let file = if plaintext.is_some() {
-            // 加密通道：句柄不使用（流走内存单帧）
-            None
-        } else {
-            Some(tokio::fs::File::open(&file_path).await.map_err(|_| {
+        let (file, plain_tmp, size) = if encrypted_head {
+            let tmp = self.decrypt_backup_to_temp(&file_path).await?;
+            let plain_meta = tokio::fs::metadata(&tmp).await.map_err(|_| {
                 ServiceError::internal(&crate::tr!("error.backup.read_backup_file_failed"))
-            })?)
+            })?;
+            let plain_size = plain_meta.len();
+            let fh = tokio::fs::File::open(&tmp).await.map_err(|_| {
+                ServiceError::internal(&crate::tr!("error.backup.read_backup_file_failed"))
+            })?;
+            (Some(fh), Some(TempPlainFileGuard::new(tmp)), plain_size)
+        } else {
+            (
+                Some(tokio::fs::File::open(&file_path).await.map_err(|_| {
+                    ServiceError::internal(&crate::tr!("error.backup.read_backup_file_failed"))
+                })?),
+                None,
+                actual_size,
+            )
         };
         Ok(OpenedBackupFile {
             file,
-            plaintext,
-            size: actual_size,
+            plain_tmp,
+            size,
             file_name: log.file_name,
             tenant_id: log.tenant_id,
             backup_type: log.backup_type,
@@ -2419,14 +2421,19 @@ mod backup_restore_contract_tests {
             "restore 链序必须为：魔数判定 → 解密 → 恢复 → 临时明文清理（明文残留 = at-rest 加密失效）"
         );
 
-        // ③ download 侧：OpenedBackupFile 必须带 plaintext 通道（解密单帧流）
+        // ③ download 侧：b404 起解密产物落临时明文文件再流式（内存单帧通道废弃）——
+        //    旧 `plaintext: Option<Vec<u8>>` 复活即红
         assert!(
-            prod.contains("pub plaintext: Option<Vec<u8>>"),
-            "OpenedBackupFile 必须带 plaintext 解密通道（加密备份下载语义 = 拿到可用明文）"
+            !prod.contains("pub plaintext: Option<Vec<u8>>"),
+            "加密下载的整块内存解密通道必须绝迹（3.3GB dump 的 RSS 峰值 ≈ 3×文件大小）"
         );
         assert!(
-            prod.contains("decrypt_bytes_with_previous(&blob, &key, &key_prev)"),
-            "download 侧必须复用 k0/k1 双密钥解密入口"
+            prod.contains("pub plain_tmp: Option<TempPlainFileGuard>"),
+            "OpenedBackupFile 必须带临时明文守卫通道（guard 随响应流 state 活到 body 终结）"
+        );
+        assert!(
+            prod.contains("decrypt_bytes_with_previous(blob, &key, &key_prev)"),
+            "解密必须复用 k0/k1 双密钥解密入口（restore 与 download 同源），且 blob 必须 move 进去（b404 原地解密 = 峰值 1×）"
         );
 
         // ④ 配置契约：settings.rs 的 validate_secrets 必须校验密钥强度（fail-closed）
@@ -2717,6 +2724,61 @@ mod backup_restore_contract_tests {
         assert!(
             init_prod.contains("TempPlainFileGuard"),
             "initialize 文档锚点引用缺失——挂点注释必须声明与 Drop 守卫的分工"
+        );
+    }
+
+    /// b404 形状锁：加密备份下载必须**解密到同目录临时明文文件再流式**，
+    /// 整块内存解密通道（`plaintext: Option<Vec<u8>>` 单帧流）绝迹。
+    ///
+    /// 判据面 = service + handler 双文件生产视图：下载接线（decrypt → 临时句柄
+    /// → guard 随流）被拆或旧通道复活都立即红。
+    #[test]
+    fn backup_download_streams_decrypted_tmp_file() {
+        let src = include_str!("sys_backup_service.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+
+        // ① service：restore 与 download 两条路都必须走 decrypt_backup_to_temp
+        let n_dec = prod.matches("decrypt_backup_to_temp(&file_path)").count();
+        assert_eq!(
+            n_dec, 2,
+            "restore 与 download 必须各有一个解密接线点，实际 {n_dec} 处"
+        );
+        // guard 构造恰好两处（restore + download open）——少了是接线被拆，
+        // 多了说明有第三条解密通道没走守卫
+        let n_guard = prod.matches("TempPlainFileGuard::new(").count();
+        assert_eq!(
+            n_guard, 2,
+            "TempPlainFileGuard 必须恰两处接线（restore/download），实际 {n_guard} 处"
+        );
+        // 整块内存解密在 service 内绝迹（decrypt_bytes_with_previous 只允许
+        // 存在于 decrypt_backup_to_temp 单点——新调用方默认不绕闸）
+        let n_crypto_direct = prod.matches("decrypt_bytes_with_previous(").count();
+        assert_eq!(
+            n_crypto_direct, 1,
+            "decrypt_bytes_with_previous 必须单点收口在 decrypt_backup_to_temp，实际 {n_crypto_direct} 处"
+        );
+
+        // ② handler：单帧流绝迹 + guard move 进 unfold state
+        let hsrc = include_str!("../handler/sys_backup_handler.rs");
+        let hprod = hsrc.split("#[cfg(test)]").next().unwrap_or(hsrc);
+        assert!(
+            !hprod.contains("plaintext"),
+            "下载处理器不得再出现 plaintext 通道（内存单帧已废弃）"
+        );
+        assert!(
+            !hprod.contains("stream::once"),
+            "下载流不得用 stream::once 单帧形态（整块进内存）"
+        );
+        assert!(
+            hprod.contains("(file, plain_tmp)"),
+            "guard 必须 move 进 unfold state（流终结/客户端中断都触发 Drop 删临时明文）"
+        );
+        // 变异实录（b404）：`let _held = plain_tmp` + state 塞 `None::<Guard>` 的形态
+        // 能骗过上面的 contains（闭包参数名恒为 `(file, plain_tmp)`）——它把 guard
+        // 留在 handler 局部、state 空。锁补一条禁字面（类型标注形态即红）。
+        assert!(
+            !hprod.contains("None::<"),
+            "unfold state 不得塞 None 占位（guard 必须真实进 state）"
         );
     }
 }

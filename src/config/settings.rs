@@ -2985,6 +2985,16 @@ pub struct AiConfig {
     /// 允许查询的表白名单（AI 生成 SQL 只能触及这些表；超出即拒绝）
     #[serde(default = "default_ai_allowed_tables")]
     pub allowed_tables: Vec<String>,
+    /// 每用户 AI 历史滑动窗口上限（b404，条数）。
+    ///
+    /// `ai_chat_history` 此前**无任何运行期清理**（只有用户自删与删除用户 purge）——
+    /// 提问原文含人名/订单号等业务语义，高频使用一年数万行无限增长，与 b397 调度日志、
+    /// b398 推送记录同族。取**写入后裁剪**（每用户保留最近 N 条）而非日期保留期：
+    /// 历史是"个人查询记录"语义，窗口封顶对任何用户都够用且预算可估
+    /// （500 条 × ~2KB = 1MB/用户）；裁剪在写入路径幂等收敛（并发写最终一致），
+    /// 不需要 write_guard。`0` = 不裁剪（保留现状无限行为，逃生口）。
+    #[serde(default = "default_ai_history_max_per_user")]
+    pub history_max_per_user: usize,
 }
 
 fn default_ai_provider() -> String {
@@ -3021,6 +3031,12 @@ fn default_ai_allowed_tables() -> Vec<String> {
     ]
 }
 
+/// 每用户 AI 历史窗口缺省值——单一事实源在 [`crate::ai::service::DEFAULT_HISTORY_MAX_PER_USER`]，
+/// 避免 serde 缺省与裁剪实现两处各写一个数字而漂移（max_concurrency 同法）
+fn default_ai_history_max_per_user() -> usize {
+    crate::ai::service::DEFAULT_HISTORY_MAX_PER_USER
+}
+
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
@@ -3033,6 +3049,7 @@ impl Default for AiConfig {
             timeout_secs: default_ai_timeout_secs(),
             max_concurrency: crate::ai::gate::DEFAULT_MAX_CONCURRENCY,
             allowed_tables: default_ai_allowed_tables(),
+            history_max_per_user: default_ai_history_max_per_user(),
         }
     }
 }

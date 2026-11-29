@@ -464,3 +464,111 @@ async fn test_backup_restore_rolls_back_and_rejects_broken_dump() {
         "恢复结束不得留下临时库，实际: {leftovers:?}"
     );
 }
+
+/// b404：加密备份的下载必须**解密到同目录临时明文文件再流式**，不得整块进内存。
+///
+/// 历史缺陷（b404 立案）：b395 的下载通道整读密文 + 整块解密 + 响应体三份拷贝，
+/// 3.3GB dump 的 RSS 峰值 ≈ 3×文件大小（resource_gate 2 permits 下并发两路 ≈ 20GB），
+/// 把 b99 的流式修复整块绕过。本用例钉四条：
+/// 1. 加密备份下载 ⇒ 200 且 body == **明文**（"下载备份 = 拿到可用明文"语义不变）；
+/// 2. Content-Length == 明文大小（新口径；旧实现回的是密文大小，与 body 不一致）；
+/// 3. 下载结束后备份目录**不得残留** `.enc_tmp_*.plain` 临时明文（守卫随流终结）；
+/// 4. 未加密备份不受影响（走直通流式）——由既有 test_backup_chain 覆盖，此处不再重复。
+///
+/// 密文文件手工构造（encrypt_bytes 与生产加密钩子同源），DB 记录 raw SQL 插行——
+/// 与 reconcile 用例同一夹具形态，不依赖真实备份子进程。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_encrypted_backup_download_streams_tmp_plain_file() {
+    use sea_orm::{
+        ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter, Statement,
+    };
+
+    let key = "b404-test-key-32-chars-minimum-ok!".to_string();
+    let ctx = TestContext::new_with(&[], |s| {
+        s.backup.encryption = "aes256gcm".to_string();
+        s.backup.encryption_key = key.clone();
+    })
+    .await;
+
+    struct CipherFileGuard(std::path::PathBuf);
+    impl Drop for CipherFileGuard {
+        fn drop(&mut self) {
+            if let Err(e) = std::fs::remove_file(&self.0)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(error = %e, "b404 测试清理密文备份失败");
+            }
+        }
+    }
+
+    // 造密文备份文件：与生产加密钩子同源（encrypt_bytes + SBEN1 魔数）。
+    // BACKUP_DIR 是相对工作目录的既有常量（test_backup_chain 的真实备份同写这里，
+    // 根仓 .gitignore 已忽略 /backups/）。
+    let backup_dir = std::path::Path::new("backups");
+    std::fs::create_dir_all(backup_dir).expect("建备份目录失败");
+    let plain_dump: Vec<u8> = b"-- stepby dump\nINSERT INTO sys_config VALUES (1);\n".repeat(64);
+    let cipher = crate::utils::crypto::encrypt_bytes(&plain_dump, &key).expect("加密失败");
+    let name = format!("b404_enc_{}.sql", uuid::Uuid::new_v4().simple());
+    let cipher_path = backup_dir.join(&name);
+    std::fs::write(&cipher_path, &cipher).expect("写密文备份失败");
+    let _guard = CipherFileGuard(cipher_path.clone());
+
+    // 插 DB 记录：file_size 必须等于**密文**大小（validate_backup_file_size 按盘上文件比对）
+    let db = &ctx.state.db;
+    let now = chrono::Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        format!(
+            "INSERT INTO sys_backup_log \
+             (file_name, file_path, file_size, backup_type, status, create_time, tenant_id) \
+             VALUES ('{name}', 'backups/{name}', {}, 'manual', 'success', '{now}', 0)",
+            cipher.len()
+        ),
+    ))
+    .await
+    .unwrap();
+    let log = crate::entity::sys_backup_log::Entity::find()
+        .filter(crate::entity::sys_backup_log::Column::FileName.eq(&name))
+        .one(db)
+        .await
+        .unwrap()
+        .expect("夹具行必须插入成功");
+    let backup_id = log.backup_id;
+
+    // 下载：200 + body == 明文 + Content-Length == 明文大小
+    let (status, headers, body) = ctx
+        .send_binary(ctx.request(
+            Method::GET,
+            &format!("/system/backup/download/{backup_id}"),
+            None,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "加密备份必须可下载: {status}");
+    assert_eq!(
+        body.as_ref(),
+        plain_dump.as_slice(),
+        "下载得到的必须是**可用明文**（解密通道语义）"
+    );
+    let cl = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .expect("Content-Length 必须存在且可解析");
+    assert_eq!(
+        cl,
+        plain_dump.len() as u64,
+        "Content-Length 必须是**明文**大小（旧实现回密文大小与 body 不一致）"
+    );
+
+    // 临时明文不得残留（守卫随流终结删除）
+    let leftovers: Vec<String> = std::fs::read_dir(backup_dir)
+        .expect("读备份目录")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with(".enc_tmp_") && n.ends_with(".plain"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "加密下载结束不得留下临时明文（at-rest 语义），实际: {leftovers:?}"
+    );
+}

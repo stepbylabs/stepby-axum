@@ -160,6 +160,9 @@ impl AiConfigService {
             // 与 `ai::gate` 的"闸门上限启动只读"口径保持一致，避免管理端出现改不动的假入口
             max_concurrency: self.startup.max_concurrency,
             allowed_tables,
+            // b404：历史窗口上限同 max_concurrency 口径——无对应热键，恒为启动配置
+            //（裁剪发生在写入路径，改热键不影响已部署实例的行为一致性）
+            history_max_per_user: self.startup.history_max_per_user,
         })
     }
 

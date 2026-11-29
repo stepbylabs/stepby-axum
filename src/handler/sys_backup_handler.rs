@@ -383,7 +383,7 @@ pub async fn download(
         .await?;
     let OpenedBackupFile {
         file,
-        plaintext,
+        plain_tmp,
         size,
         file_name,
         tenant_id: backup_tenant_id,
@@ -423,24 +423,25 @@ pub async fn download(
     // b365：改走"响应头对"接线——备份文件的保存名此前只有 Content-Disposition，
     // SPA 下载通道读不到 ⇒ 兜底名。
 
-    // b395：两种流形态——未加密备份沿用 64KB 分块文件流（RSS 峰值 = 分块大小）；
-    // 加密备份走解密后的内存单帧（service 已整块解密，bytes 移入响应）。
+    // b404：统一 64KB 分块文件流（RSS 峰值 = 分块大小）。加密备份的临时明文守卫
+    // move 进 unfold state——流正常走完（EOF 返回 None ⇒ state drop）与客户端中断
+    // （axum drop body ⇒ stream drop ⇒ state drop）都会触发守卫删除临时明文；
+    // 旧"整块解密进内存单帧"通道已废弃（3.3GB dump 的 RSS 峰值 ≈ 3×文件大小）。
+    let file = file.expect("b404 契约：两条通道（直通/临时明文）都返回句柄（形状锁钉住）");
     let stream: futures::stream::BoxStream<'static, Result<Bytes, std::io::Error>> =
-        if let Some(bytes) = plaintext {
-            futures::StreamExt::boxed(futures::stream::once(async move { Ok(Bytes::from(bytes)) }))
-        } else {
-            // 上一分支已消费 file（Option 全覆盖），此处 file 必为 Some
-            let file = file.expect("plaintext=None 时 file 必为 Some（service 侧契约）");
-            futures::StreamExt::boxed(futures::stream::try_unfold(file, |mut file| async move {
+        futures::StreamExt::boxed(futures::stream::try_unfold(
+            (file, plain_tmp),
+            |(mut file, plain_tmp)| async move {
                 let mut buf = vec![0u8; 64 * 1024];
                 let n = file.read(&mut buf).await?;
                 if n == 0 {
+                    // EOF：state（含临时明文守卫）在此随返回 None 被 drop ⇒ 临时明文删除
                     return Ok(None);
                 }
                 buf.truncate(n);
-                Ok::<_, std::io::Error>(Some((Bytes::from(buf), file)))
-            }))
-        };
+                Ok::<_, std::io::Error>(Some((Bytes::from(buf), (file, plain_tmp))))
+            },
+        ));
     let mut response = Response::new(Body::from_stream(stream));
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(

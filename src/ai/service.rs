@@ -8,6 +8,12 @@ use crate::ai::provider::{AiProvider, OpenAiCompatibleProvider};
 use crate::ai::sql_guard;
 use crate::config::settings::AiConfig;
 
+/// 每用户 AI 历史滑动窗口缺省值（条数）。
+///
+/// serde 缺省（`default_ai_history_max_per_user`）与 `Default` 都取这一份——
+/// 单一事实源，防止两处数字漂移。`0` = 不裁剪（保留无限历史，逃生口）。
+pub const DEFAULT_HISTORY_MAX_PER_USER: usize = 500;
+
 /// 表/列的轻量 schema 描述（喂给 LLM 的知识面 = 白名单表结构，别无其它）
 pub struct TableSchema {
     pub name: String,
@@ -387,6 +393,32 @@ impl AiService {
         );
         if let Err(e) = self.db.execute_raw(stmt).await {
             tracing::error!("AI 历史写入失败: {e}");
+            return;
+        }
+        // b404：写入后裁剪——每用户滑动窗口保留最近 N 条。`ai_chat_history` 此前
+        // 无任何运行期清理（只有用户自删与删除用户 purge），提问原文含人名/订单号
+        // 等业务语义，高频使用一年数万行无限增长（b397/b398 同族）。裁剪失败只记
+        // 日志不阻塞响应（与写入同一语义）；并发写下的裁剪幂等收敛（下一次写入
+        // 再裁），无用户不可修复的副作用 ⇒ 不需要 write_guard。
+        // 派生表包装：SQLite 不允许 DELETE 的子查询直接引用同表，包一层 `t` 三方言通用。
+        let max = self.config.history_max_per_user;
+        if max > 0 {
+            let trim = crate::common::sql_dialect::stmt(
+                backend,
+                "DELETE FROM ai_chat_history WHERE tenant_id = ? AND user_id = ? \
+                 AND id NOT IN (SELECT id FROM (SELECT id FROM ai_chat_history \
+                 WHERE tenant_id = ? AND user_id = ? ORDER BY id DESC LIMIT ?) t)",
+                [
+                    tenant_id.into(),
+                    user_id.into(),
+                    tenant_id.into(),
+                    user_id.into(),
+                    (max as i64).into(),
+                ],
+            );
+            if let Err(e) = self.db.execute_raw(trim).await {
+                tracing::error!("AI 历史窗口裁剪失败 (user_id={user_id}, max={max}): {e}");
+            }
         }
     }
 
@@ -928,5 +960,197 @@ mod tests {
         ] {
             assert!(!truthy(&v), "{v} 必须读成失败");
         }
+    }
+
+    /// b404 夹具：按生产列全集建 `ai_chat_history`（save_history 的 INSERT 涉及
+    /// prompt/completion/total_tokens 三列——列表页夹具没有它们，裁剪用例必须全建）。
+    async fn create_full_history_table(db: &sea_orm::DatabaseConnection) {
+        db.execute_unprepared(
+            "CREATE TABLE ai_chat_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                question TEXT NOT NULL DEFAULT '',
+                sql_text TEXT NOT NULL DEFAULT '',
+                tables_used TEXT NOT NULL DEFAULT '',
+                columns_json TEXT NOT NULL DEFAULT '[]',
+                rows_count INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                success TEXT NOT NULL DEFAULT '1',
+                error_msg TEXT NOT NULL DEFAULT '',
+                prompt_tokens INTEGER,
+                completion_tokens INTEGER,
+                total_tokens INTEGER,
+                create_time TEXT NOT NULL DEFAULT ''
+            )",
+        )
+        .await
+        .expect("建全列夹具表");
+    }
+
+    /// b404：写入后裁剪——每用户滑动窗口保留最近 N 条，且**互不串扰**。
+    ///
+    /// 可证伪性：裁剪 SQL 漏 user/tenant 条件 ⇒ 他用户的行被误删（跨用户断言红）；
+    /// 保留方向写反（`ORDER BY id ASC`）⇒ 留下的是最旧的（"最近 3 条"断言红）；
+    /// 派生表包装缺失 ⇒ SQLite 编译期报错（用例直接红）。
+    #[tokio::test]
+    async fn save_history_trims_window_per_user_without_cross_user_leak() {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连");
+        create_full_history_table(&db).await;
+        let svc = AiService::new(
+            db,
+            AiConfig {
+                history_max_per_user: 3,
+                ..AiConfig::default()
+            },
+        );
+
+        for i in 1..=5 {
+            svc.save_history(
+                7,
+                9,
+                &format!("q{i}"),
+                "SELECT 1",
+                &[],
+                &[],
+                0,
+                1,
+                true,
+                None,
+                None,
+            )
+            .await;
+        }
+        // 另一用户同租户 + 同用户另一租户：裁剪必须按 (tenant_id, user_id) 分片
+        svc.save_history(
+            7,
+            8,
+            "other-user",
+            "SELECT 2",
+            &[],
+            &[],
+            0,
+            1,
+            true,
+            None,
+            None,
+        )
+        .await;
+        svc.save_history(
+            8,
+            9,
+            "other-tenant",
+            "SELECT 3",
+            &[],
+            &[],
+            0,
+            1,
+            true,
+            None,
+            None,
+        )
+        .await;
+
+        let (items, total) = svc.list_my_history(7, 9, 1, 10).await.expect("查询");
+        assert_eq!(total, 3, "user 9 必须被裁到窗口上限 3 条");
+        let qs: Vec<&str> = items
+            .iter()
+            .map(|it| it["question"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            qs,
+            ["q5", "q4", "q3"],
+            "必须保留**最近** 3 条（列表按 id DESC，q1/q2 应被裁掉）: {qs:?}"
+        );
+
+        let (_, other_user_total) = svc.list_my_history(7, 8, 1, 10).await.expect("查询");
+        assert_eq!(other_user_total, 1, "user 8 的一行不得被 user 9 的裁剪误删");
+        let (_, other_tenant_total) = svc.list_my_history(8, 9, 1, 10).await.expect("查询");
+        assert_eq!(
+            other_tenant_total, 1,
+            "租户 8 的一行不得被租户 7 的裁剪误删"
+        );
+    }
+
+    /// b404：`history_max_per_user = 0` 是逃生口——不裁剪（保留无限历史现状行为）。
+    #[tokio::test]
+    async fn save_history_skips_trim_when_disabled() {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连");
+        create_full_history_table(&db).await;
+        let svc = AiService::new(
+            db,
+            AiConfig {
+                history_max_per_user: 0,
+                ..AiConfig::default()
+            },
+        );
+
+        for i in 1..=5 {
+            svc.save_history(
+                7,
+                9,
+                &format!("q{i}"),
+                "SELECT 1",
+                &[],
+                &[],
+                0,
+                1,
+                true,
+                None,
+                None,
+            )
+            .await;
+        }
+        let (_, total) = svc.list_my_history(7, 9, 1, 10).await.expect("查询");
+        assert_eq!(total, 5, "0 = 不裁剪，5 条必须全在");
+    }
+
+    /// b404 形状锁：AI 历史窗口裁剪的接线与配置单源。
+    ///
+    /// 判据面 = service + settings 双文件生产视图：裁剪 SQL 三要素（分片条件 /
+    /// 保留方向 / 派生表包装）、逃生口、配置读点、缺省单一事实源——任何一腿
+    /// 被拆（裁剪退回无限增长 / 方向写反 / 缺省两处漂移）都立即红。
+    #[test]
+    fn ai_history_window_trim_is_wired() {
+        let src = include_str!("service.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        // save_history 体内裁剪 SQL 三要素
+        assert!(
+            prod.contains("DELETE FROM ai_chat_history WHERE tenant_id = ? AND user_id = ?"),
+            "裁剪 SQL 缺失（窗口退回无限增长）"
+        );
+        assert!(
+            prod.contains("ORDER BY id DESC LIMIT ?"),
+            "保留方向必须 id DESC（保留最近 N 条，ASC = 留最旧）"
+        );
+        assert!(
+            prod.contains("SELECT id FROM (SELECT id FROM ai_chat_history"),
+            "派生表包装缺失（SQLite 禁 DELETE 子查询直引同表）"
+        );
+        // 逃生口 + 配置读点 + 缺省单一事实源
+        assert!(
+            prod.contains("if max > 0"),
+            "逃生口缺失（0 必须等于不裁剪）"
+        );
+        assert!(
+            prod.contains("self.config.history_max_per_user"),
+            "窗口值必须读配置（写死 = 配置面失效）"
+        );
+        assert!(
+            prod.contains("pub const DEFAULT_HISTORY_MAX_PER_USER"),
+            "缺省单一事实源缺失"
+        );
+
+        // settings 侧：serde 缺省必须回落同一常量（两处数字漂移即红）
+        let ssrc = include_str!("../config/settings.rs");
+        let sprod = ssrc.split("#[cfg(test)]").next().unwrap_or(ssrc);
+        assert!(
+            sprod.contains("crate::ai::service::DEFAULT_HISTORY_MAX_PER_USER"),
+            "settings 的 serde 缺省必须取 service 常量（不得另写一个数字）"
+        );
     }
 }
