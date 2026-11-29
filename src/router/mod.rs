@@ -139,10 +139,33 @@ pub(crate) const DEFAULT_BODY_LIMIT_BYTES: usize = 10 * 1024 * 1024;
 /// - 上传文件预览：`GET /uploads/{tid}/{kind}/{filename}`（受鉴权，替代此前的无鉴权静态直出）
 /// - 全局中间件（由外到内执行顺序，与下方 app.layer 链一致）：
 ///   security_headers → locale → request_id → monitoring → Timeout → Trace → Cors
-///   → DefaultBodyLimit → Compression（最内层），其后进入 api 路由的 tenant_host →
+///   → DefaultBodyLimit → Compression → CatchPanic（最内层），其后进入 api 路由的
+///   tenant_host →
 ///   （protected 的 spa_fallback → auth → rate_limit → idempotency → permission → oper_log → response_cache）
 pub fn build_app(state: Arc<AppState>) -> Router {
     build_app_with_embedded_mode(state, embedded_assets::is_embedded_mode())
+}
+
+/// b393：handler/service panic 的统一响应出口——`CatchPanicLayer::custom` 的回调。
+///
+/// 为什么提成具名函数而不是内联闭包：这条 500 的**形状**（状态码、body 契约、
+/// i18n 键）是可测判据；闭包内联在 layer 链上时测试只能靠文本形状锁，函数化后
+/// 行为测试直接调用同一份实现（layer 与测试共享，不存在"锁住 A、跑的是 B"）。
+///
+/// 契约细节：
+/// - 状态码固定 500（panic 是程序性错误，客户端无从区分"哪种 panic"，不给细分）；
+/// - body 走 [`crate::common::response::transport_error`]——与提取器拒绝/超时同源
+///   的 JSON 错误契约（code == HTTP 状态、带 trace_id——catch_unwind 边界内
+///   request_id 的 task-local 仍存活），回程穿过外层 security_headers/monitoring，
+///   于是 panic 计入 5xx 指标且响应带安全头（改造前两者全无）；
+/// - msg 复用 `error.common.internal`（panic 与 AppError::internal 对调用方是同一
+///   语义：服务端内部错误，联系管理员并给 trace_id）；locale 在 unwind 后仍可读
+///   （catch_unwind 边界内 task 未销毁，`current_locale` 另有 zh-CN 兜底）。
+pub(crate) fn b393_panic_to_response(_panic_payload: Box<dyn std::any::Any + Send>) -> axum::response::Response {
+    crate::common::response::transport_error(
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        crate::tr!("error.common.internal"),
+    )
 }
 
 /// 与 [`build_app`] **同一实现**，仅把"是否嵌入前端"作为显式输入。
@@ -407,7 +430,23 @@ pub(crate) fn build_app_with_embedded_mode(state: Arc<AppState>, embedded_mode: 
                 "application/octet-stream",
             ),
         );
-    app.layer(CompressionLayer::new().compress_when(compression_predicate))
+    // b393：panic 响应面收口（CatchPanicLayer，栈内**最内层**——第一个 .layer() 离
+    // handler 最近）。为什么必须存在：handler/service 的 panic（unwrap/unreachable/
+    // 上游库防御性炸断）在此前会沿 tokio 任务炸穿整条中间件链，客户端拿到的是
+    // **连接重置**而非结构化响应，且 observability 的 record 永不执行 ⇒ 5xx 指标
+    // 对 panic 频发**完全失明**（只能翻 panic hook 的日志，无指标可告警）。
+    // 现在的语义：panic → catch_unwind → transport_error(INTERNAL_SERVER_ERROR)，
+    // 与 b355 监控中间件的口径对齐（回程穿过 request_id/monitoring/locale/
+    // security_headers，500 计入指标、带 trace_id 与安全头）。
+    // 取舍：只覆盖业务层 panic（占绝对多数）；中间件自身的 panic 不在本层射程内
+    // （它们的代码路径极简且无业务状态，炸断连接与 500 对调用方都可辨认为服务端故障）。
+    // i18n：panic unwind 到 catch_unwind 边界时 task-local locale 仍存活（同一 task
+    // 未销毁），tr! 可用；即便极端情况下读失败，current_locale 自带 zh-CN 兜底。
+    // 复用既有键 error.common.internal（与 AppError::internal 同源），不新造文案。
+    app.layer(tower_http::catch_panic::CatchPanicLayer::custom(
+        b393_panic_to_response,
+    ))
+    .layer(CompressionLayer::new().compress_when(compression_predicate))
         // b143：提取器拒绝（Query/Path/Json/Form/Multipart/413/415）统一成 JSON 契约。
         // 位置：在 request_id **之内**（写在其之前 ⇒ 改写时 `current_request_id()` 可读到，
         // 错误体带 trace_id）、在全部路由与 handler **之外**（任何提取器拒绝都经过它）。
@@ -624,7 +663,7 @@ fn build_cors_layer(server_config: &ServerConfig) -> CorsLayer {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_cookie_token;
+    use super::{b393_panic_to_response, extract_cookie_token};
     use axum::http::{HeaderMap, HeaderValue};
 
     /// Cookie 提取：命中 / 缺失 / 多 cookie / 空值 / 无 Cookie 头
@@ -650,5 +689,79 @@ mod tests {
         assert_eq!(extract_cookie_token(&empty, "Admin-Token"), None);
         // 无 Cookie 头
         assert_eq!(extract_cookie_token(&HeaderMap::new(), "Admin-Token"), None);
+    }
+
+    // ---------- b393：panic 响应面收口 ----------
+
+    /// 行为判据：panic → 500 JSON 契约（与 AppError/transport_error 同源形状）。
+    /// code == HTTP 状态 == 500、msg 复用 error.common.internal 的中文文案、
+    /// content-type 是 application/json——客户端拿到的是结构化响应而非连接重置。
+    #[test]
+    fn b393_panic_to_response_returns_structured_500() {
+        let resp = b393_panic_to_response(Box::new("synthetic panic payload"));
+        assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+
+        let (parts, body) = resp.into_parts();
+        let ct = parts
+            .headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            ct.starts_with("application/json"),
+            "panic 响应必须是 JSON（实测: {ct}）"
+        );
+
+        let bytes = tokio::runtime::Runtime::new()
+            .expect("test runtime")
+            .block_on(async { axum::body::to_bytes(body, 4096).await })
+            .expect("body read");
+        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("body must be JSON");
+        assert_eq!(json["code"], serde_json::json!(500), "code 必须等于 HTTP 状态（错误契约统一性）");
+        let msg = json["msg"].as_str().expect("msg must be a string");
+        assert!(
+            msg.contains("内部错误"),
+            "msg 必须复用 error.common.internal 文案（实测: {msg}）"
+        );
+    }
+
+    /// 形状锁：接线存在 + 层序正确（CatchPanic 是 layer 链**第一个** = 离 handler
+    /// 最近的最内层；且必须在 request_timeout 之前添加 ⇒ panic 转出的 500 会穿过
+    /// monitoring 回程计入指标）。删接线/挪层序都会在这里红。
+    #[test]
+    fn b393_catch_panic_wiring_is_innermost_before_monitoring() {
+        let src = include_str!("mod.rs");
+        // 1. 接线存在，且引用的是具名函数（layer 与行为测试共享同一份实现）
+        assert!(
+            src.contains("CatchPanicLayer::custom(\n        b393_panic_to_response,\n    )"),
+            "CatchPanicLayer 接线缺失或不再引用 b393_panic_to_response"
+        );
+        // 2. 层序：CatchPanic 行号必须早于（更内层于）Compression 与 request_timeout。
+        //    axum 的 .layer() 后加的在外层，所以**源码顺序在前 = 更内层**。
+        let panic_pos = src
+            .find("CatchPanicLayer::custom(")
+            .expect("CatchPanic wiring");
+        let compression_pos = src
+            .find(".layer(CompressionLayer::new()")
+            .expect("Compression wiring");
+        let timeout_pos = src
+            .find("request_timeout::request_timeout_guard")
+            .expect("timeout wiring");
+        assert!(
+            panic_pos < compression_pos,
+            "CatchPanic 必须在 Compression 之前添加（更内层）——被挪到外层意味着 panic 转出的 500 会再被压缩层处理，层序契约破坏"
+        );
+        assert!(
+            panic_pos < timeout_pos,
+            "CatchPanic 必须在 request_timeout 之前添加（更内层）——否则 panic 500 无法穿过 monitoring 回程，5xx 指标对 panic 重新失明"
+        );
+        // 3. 依赖特性：catch-panic feature 必须登记（删 feature = 编译失败，此断言
+        //    是给"有人改回默认响应形态"留的显式红点）
+        let cargo = include_str!("../../Cargo.toml");
+        assert!(
+            cargo.contains("\"catch-panic\""),
+            "tower-http 的 catch-panic 特性必须登记在 Cargo.toml"
+        );
     }
 }

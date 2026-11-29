@@ -67,7 +67,7 @@ rsa = "0.9"
 
 # 中间件
 tower = "0.5"
-tower-http = { version = "0.7", features = ["cors", "trace", "compression-gzip", "fs", "timeout"] }
+tower-http = { version = "0.7", features = ["cors", "trace", "compression-gzip", "fs", "timeout", "catch-panic"] }
 
 # 序列化
 serde = { version = "1", features = ["derive"] }
