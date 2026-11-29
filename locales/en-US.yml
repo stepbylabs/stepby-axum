@@ -486,6 +486,7 @@ error:
     mysql_restore_branch_unreachable: MySQL restore should go through run_mysql_restore branch (please check code logic)
     dump_empty: Backup file is empty (the backup process may have been interrupted or the disk was full); operation refused
     dump_size_mismatch: "Backup file size does not match the recorded size (%{expected} bytes recorded, %{actual} bytes actual); the file may be truncated or replaced, operation refused"
+    decrypt_failed: "Failed to decrypt the encrypted backup: %{err} (check backup.encryption_key and the rotation previous key)"
     sqlite_dump_invalid: "Backup content is not a valid SQLite script: %{err}"
     sqlite_dump_corrupt: "Integrity check failed on the rebuilt backup database: %{detail}"
     sqlite_dump_incomplete: "Backup is missing core tables (%{tables}); it is not a complete backup of this system, restore refused"

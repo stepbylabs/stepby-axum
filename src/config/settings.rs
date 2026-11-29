@@ -67,6 +67,9 @@ pub struct Settings {
     /// 系统日志保留策略配置（操作日志 / 登录日志的定期归档清理）
     #[serde(default)]
     pub sys_log: SysLogConfig,
+    /// 备份配置（b395：at-rest 加密能力位，默认关）
+    #[serde(default)]
+    pub backup: BackupConfig,
     /// 个人访问令牌（PAT）配置（Tier-S #3）
     #[serde(default)]
     pub pat: PatConfig,
@@ -1810,6 +1813,59 @@ impl Default for SysLogConfig {
     }
 }
 
+/// 备份配置（b395：at-rest 加密能力位）。
+///
+/// 三层开关哲学的落位：`encryption = off`（默认）= 现状行为逐字节等价（dump 明文落盘）；
+/// `aes256gcm` = dump 子进程完成后整块加密（SBEN1 自描述格式，恢复/下载侧按魔数就地
+/// 识别，新旧文件共存无需迁移）。**开启态必须真加密**：加密失败按备份失败处理（fail-closed）
+/// 并清理明文产物——"要求了加密却静默交付明文"违反期望契约。
+#[derive(Clone, Deserialize)]
+pub struct BackupConfig {
+    /// 加密模式：`off`（默认，明文 dump）| `aes256gcm`（AES-256-GCM 整块加密）
+    #[serde(default = "default_backup_encryption_mode")]
+    pub encryption: String,
+    /// 备份加密主密钥（≥32 字符，与 CONFIG_ENC_KEY 同强度标准；加密开启时必填）
+    ///
+    /// 轮换：与 CONFIG_ENC_KEY/PREVIOUS 同一套 k1/k0 双密钥读取期方法论——
+    /// 备份文件头内嵌 key_id，恢复侧按 key_id 选密钥（见 `utils::crypto::BINARY_MAGIC`）。
+    #[serde(default)]
+    pub encryption_key: String,
+    /// 轮换过渡期旧密钥（可选，k0；仅用于解密旧密钥加密的存量备份）
+    #[serde(default)]
+    pub encryption_key_previous: String,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            encryption: default_backup_encryption_mode(),
+            encryption_key: String::new(),
+            encryption_key_previous: String::new(),
+        }
+    }
+}
+
+fn default_backup_encryption_mode() -> String {
+    "off".to_string()
+}
+
+/// 手动实现 Debug 以**脱敏**加密密钥（避免备份加密密钥进日志——AcmeConfig 同款惯例）
+impl fmt::Debug for BackupConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackupConfig")
+            .field("encryption", &self.encryption)
+            .field(
+                "encryption_key",
+                &self.encryption_key.is_empty().then_some("<empty>").or(Some("<redacted>")),
+            )
+            .field(
+                "encryption_key_previous",
+                &self.encryption_key_previous.is_empty().then_some("<empty>").or(Some("<redacted>")),
+            )
+            .finish()
+    }
+}
+
 /// 启动期补跑保留期清理的缺省值（b73）：`true` = 修复默认生效。
 ///
 /// 不构成新增删除风险——补跑调用的就是每日那一轮，删除口径完全由 `retention_mode`
@@ -3454,6 +3510,7 @@ impl Settings {
             monitor: MonitorConfig::default(),
             permission_deny_by_default: true,
             sys_log: SysLogConfig::default(),
+            backup: BackupConfig::default(),
             features: FeaturesConfig::default(),
             scheduler: SchedulerConfig::default(),
             ui: UiConfig::default(),
@@ -3651,6 +3708,26 @@ impl Settings {
                 );
             }
         }
+        // b395：备份加密开启时密钥强度校验（与 CONFIG_ENC_KEY 同一标准：≥32 字符 + deny-list）。
+        // 开启态必须真加密：弱密钥等于把"加密备份"做成假安全（AES-256-GCM 对低熵密钥的
+        // PBKDF2 防御有限），启动期拒绝优于首次恢复时才发现解不开。
+        if self.backup.encryption == "aes256gcm" {
+            let key = self.backup.encryption_key.trim();
+            if key.is_empty() {
+                anyhow::bail!(
+                    "备份加密 encryption=aes256gcm 时必须配置 encryption_key（≥32 随机字符）"
+                );
+            }
+            if is_weak_secret(key) {
+                anyhow::bail!("备份加密密钥命中弱/占位密钥 deny-list，请更换为强随机密钥");
+            }
+            if key.len() < 32 {
+                anyhow::bail!(
+                    "备份加密密钥长度不足 32 字节（当前 {} 字节），低熵密钥无法提供有效防御",
+                    key.len()
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -3763,6 +3840,7 @@ mod tests {
             permission_deny_by_default: true,
             flow: FlowConfig::default(),
             sys_log: SysLogConfig::default(),
+            backup: BackupConfig::default(),
             features: FeaturesConfig::default(),
             scheduler: SchedulerConfig::default(),
             ui: UiConfig::default(),
@@ -4451,6 +4529,7 @@ mod tests {
             permission_deny_by_default: true,
             flow: FlowConfig::default(),
             sys_log: SysLogConfig::default(),
+            backup: BackupConfig::default(),
             features: FeaturesConfig::default(),
             scheduler: SchedulerConfig::default(),
             ui: UiConfig::default(),

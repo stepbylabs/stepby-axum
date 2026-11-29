@@ -139,7 +139,13 @@ pub struct BackupCreateVo {
 /// 下载要在 `sys_oper_log` 留痕，平台代管他租户数据包时必须记下目标租户——
 /// 只返回 `(File, size, name)` 会让处理器拿不到这条归属，再查一次库等于同一事实读两遍。
 pub struct OpenedBackupFile {
-    pub file: tokio::fs::File,
+    /// 明文文件句柄：未加密备份**直通流式**（64KB 分块，RSS 峰值 = 分块大小）。
+    /// 加密备份时为 `None`，改走 [`Self::plaintext`] 内存通道。
+    pub file: Option<tokio::fs::File>,
+    /// 加密备份解密后的**全量明文**（单帧流）；未加密备份为 `None`。
+    /// 内存峰值 = 文件大小：加密备份通常几十 MB 量级，且备份下载入口已有
+    /// resource_gate 并发钳制（2 permits），整块一次性解密换取实现最简。
+    pub plaintext: Option<Vec<u8>>,
     pub size: u64,
     pub file_name: String,
     pub tenant_id: i64,
@@ -451,6 +457,15 @@ async fn validate_backup_path(file_name: &str) -> Result<PathBuf, ServiceError> 
         .map_err(|_| ServiceError::bad_request(&crate::tr!("error.backup.filename_invalid")))?;
     let file_path = canonical_dir.join(file_name);
     Ok(file_path)
+}
+
+/// 读文件头判定是否加密格式（只读前 5 字节，大文件不整读）。
+async fn is_encrypted_backup_file(path: &std::path::Path) -> std::io::Result<bool> {
+    use tokio::io::AsyncReadExt;
+    let mut f = tokio::fs::File::open(path).await?;
+    let mut head = [0u8; 5];
+    let n = f.read(&mut head).await.unwrap_or(0);
+    Ok(crate::utils::crypto::is_encrypted_file(&head[..n]))
 }
 
 // ==================== SQLite 恢复：临时库重建 + 校验 + 原子替换 ====================
@@ -806,6 +821,91 @@ impl SysBackupService {
         }
     }
 
+    // ==================== b395：备份 at-rest 加密（能力位，默认关） ====================
+
+    /// 备份产物加密钩子（create 侧，fail-closed）。
+    ///
+    /// `encryption = off` 时原样返回当前大小（现状行为，逐字节等价）；`aes256gcm` 时整块
+    /// 加密并**原子替换**（先写 `.enc_tmp` 再 rename——加密中途崩溃不得留下半密文，
+    /// 那比明文更糟：恢复侧既解不开又看似可用）。**任何加密失败按备份失败处理**：
+    /// 用户要求了加密而产物没加密 = 静默降级，违反期望契约；调用方把 Err 归入既有的
+    /// "失败清理唯一出口"，明文产物随之一并清理。
+    async fn encrypt_backup_file_if_enabled(
+        &self,
+        file_path: &std::path::Path,
+    ) -> Result<i64, ServiceError> {
+        if self.config.backup.encryption != "aes256gcm" {
+            // off：不动文件，返回当前大小
+            let meta = tokio::fs::metadata(file_path).await.map_err(|_| {
+                ServiceError::internal(&crate::tr!("error.backup.file_not_found"))
+            })?;
+            return Ok(meta.len() as i64);
+        }
+
+        let plaintext = tokio::fs::read(file_path)
+            .await
+            .map_err(|_| ServiceError::internal(&crate::tr!("error.backup.file_not_found")))?;
+        let plaintext_len = plaintext.len() as i64;
+        let key = self.config.backup.encryption_key.clone();
+        let encrypted = tokio::task::spawn_blocking(move || {
+            crate::utils::crypto::encrypt_bytes(&plaintext, &key)
+        })
+        .await
+        .map_err(|e| ServiceError::internal(&e.to_string()))?
+        .map_err(|e| ServiceError::internal(&format!("备份加密失败: {}", e)))?;
+
+        // 原子替换：写临时文件 + rename（同目录 rename 保证原子性）
+        let tmp_path = file_path.with_extension("enc_tmp");
+        tokio::fs::write(&tmp_path, &encrypted)
+            .await
+            .map_err(|e| ServiceError::internal(&format!("加密产物写入失败: {}", e)))?;
+        tokio::fs::rename(&tmp_path, file_path)
+            .await
+            .map_err(|e| ServiceError::internal(&format!("加密产物替换失败: {}", e)))?;
+
+        tracing::info!(
+            "备份产物已加密 (file={}, plaintext_bytes={}, cipher_bytes={})",
+            file_path.display(),
+            plaintext_len,
+            encrypted.len()
+        );
+        Ok(encrypted.len() as i64)
+    }
+
+    /// 把密文备份解密成同目录临时明文文件（供 restore 子进程消费）。
+    ///
+    /// 返回临时文件路径；调用方负责在恢复结束（成功与失败两条路）后删除——
+    /// **明文 dump 不得残留在磁盘上**（at-rest 加密的整个意义就在此）。
+    /// 解密失败（密钥不匹配/文件损坏/轮换旧密钥未配置）以 400 返回——
+    /// 这是调用方可修正的配置问题，不是服务器内部错误。
+    async fn decrypt_backup_to_temp(
+        &self,
+        encrypted_path: &std::path::Path,
+    ) -> Result<std::path::PathBuf, ServiceError> {
+        let blob = tokio::fs::read(encrypted_path)
+            .await
+            .map_err(|_| ServiceError::not_found(&crate::tr!("error.backup.file_not_found")))?;
+        let key = self.config.backup.encryption_key.clone();
+        let key_prev = self.config.backup.encryption_key_previous.clone();
+        let plaintext = tokio::task::spawn_blocking(move || {
+            crate::utils::crypto::decrypt_bytes_with_previous(&blob, &key, &key_prev)
+        })
+        .await
+        .map_err(|e| ServiceError::internal(&e.to_string()))?
+        .map_err(|e| ServiceError::bad_request(&format!("{}: {}", crate::tr!("error.backup.decrypt_failed"), e)))?;
+
+        let tmp_name = format!(".enc_tmp_{}.plain", uuid::Uuid::new_v4().simple());
+        let dir = encrypted_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+        let tmp_path = dir.join(tmp_name);
+        tokio::fs::write(&tmp_path, &plaintext).await.map_err(|_| {
+            ServiceError::internal(&crate::tr!("error.backup.read_backup_file_failed"))
+        })?;
+        Ok(tmp_path)
+    }
+
     /// 启动期收敛「卡在 running」的备份日志（b73，AGENTS B.6「失败审计」的数据面收口）。
     ///
     /// 形态：`create_backup` / 租户自导出先插 `status='running'` 占位行，子进程结束后写终态。
@@ -891,7 +991,7 @@ impl SysBackupService {
         let backup_id = log_model.backup_id;
 
         // 执行备份子进程
-        let result = self.run_backup_process(kind, &db_url, &file_path).await;
+        let mut result = self.run_backup_process(kind, &db_url, &file_path).await;
 
         // 异步获取文件大小，避免阻塞 worker
         let file_size = {
@@ -900,6 +1000,24 @@ impl SysBackupService {
                 Ok(Ok(m)) => m.len() as i64,
                 _ => 0,
             }
+        };
+
+        // b395：加密钩子在"产物非空判定"之后、状态落库之前——off 模式逐字节等价
+        // （只是多一次 metadata 读取）；aes256gcm 模式把产物整块加密（原子替换），
+        // file_size 记**密文**大小（与磁盘事实一致，下载/恢复的体积校验都以它为基准）。
+        // 加密失败（Err）归入下方 failed 分支：状态记 failed + 明文产物走唯一清理出口。
+        let encrypt_result = match &result {
+            Ok(()) if file_size > 0 => Some(self.encrypt_backup_file_if_enabled(&file_path).await),
+            _ => None,
+        };
+        let file_size = match encrypt_result {
+            Some(Ok(new_size)) => new_size,
+            Some(Err(e)) => {
+                tracing::error!("备份加密失败 (backup_id={})，按失败处理: {}", backup_id, e);
+                result = Err(ServiceError::internal(&e.to_string()));
+                file_size
+            }
+            None => file_size,
         };
 
         let (status, error_msg) = match result {
@@ -1318,10 +1436,29 @@ impl SysBackupService {
         let kind = parse_db_kind(&db_url)?;
         // 文件大小校验也走"记录恢复日志"的统一出口：恢复失败必须留痕，
         // 否则运维只能从 oper_log 猜这次点的是哪份备份、为什么被拒。
+        // b395：加密备份的恢复——密文文件先解密到**同目录临时明文文件**，恢复子进程
+        // 消费临时文件；明文文件（无 SBEN1 魔数）直通零变化。临时文件在成功与失败
+        // 两条路都删除（明文 dump 不得残留——at-rest 加密的整个意义就在此）。
+        let encrypted_head = is_encrypted_backup_file(&file_path)
+            .await
+            .map_err(|_| ServiceError::internal(&crate::tr!("error.backup.read_backup_file_failed")))?;
+        let (restore_source_path, _enc_tmp_guard) = if encrypted_head {
+            let tmp = self.decrypt_backup_to_temp(&file_path).await?;
+            (tmp.clone(), Some(tmp))
+        } else {
+            (file_path.clone(), None)
+        };
+
         let result = match validate_backup_file_size(log.file_size, actual_size) {
-            Ok(()) => self.run_restore_process(kind, &db_url, &file_path).await,
+            Ok(()) => self.run_restore_process(kind, &db_url, &restore_source_path).await,
             Err(key) => Err(backup_size_error(key, log.file_size, actual_size)),
         };
+        // 临时明文清理：成功/失败一律删（restore 子进程已结束，文件不再被引用）
+        if let Some(tmp) = _enc_tmp_guard
+            && let Err(e) = tokio::fs::remove_file(&tmp).await
+        {
+            tracing::warn!("加密备份的临时明文清理失败 ({}): {}——请手工删除", tmp.display(), e);
+        }
 
         let now = crate::common::datetime::now_naive();
         // 失败时保留**原始错误码**回给客户端：早前这里统一包成 internal(500)，
@@ -1737,11 +1874,42 @@ impl SysBackupService {
         if let Err(key) = validate_backup_file_size(log.file_size, actual_size) {
             return Err(backup_size_error(key, log.file_size, actual_size));
         }
-        let file = tokio::fs::File::open(&file_path).await.map_err(|_| {
-            ServiceError::internal(&crate::tr!("error.backup.read_backup_file_failed"))
-        })?;
+
+        // b395：加密备份的下载走解密通道（管理员拿到的是**可用明文 dump**，与既有
+        // 下载语义一致——"下载备份 = 拿到数据"）；密文本体在服务器盘上保持加密
+        // （at-rest 目标由磁盘侧达成）。未加密备份直通流式（零行为变化）。
+        let encrypted_head = is_encrypted_backup_file(&file_path)
+            .await
+            .map_err(|_| ServiceError::internal(&crate::tr!("error.backup.read_backup_file_failed")))?;
+        let plaintext = if encrypted_head {
+            let blob = tokio::fs::read(&file_path).await.map_err(|_| {
+                ServiceError::not_found(&crate::tr!("error.backup.file_not_found"))
+            })?;
+            let key = self.config.backup.encryption_key.clone();
+            let key_prev = self.config.backup.encryption_key_previous.clone();
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    crate::utils::crypto::decrypt_bytes_with_previous(&blob, &key, &key_prev)
+                })
+                .await
+                .map_err(|e| ServiceError::internal(&e.to_string()))?
+                .map_err(|e| ServiceError::bad_request(&format!("{}: {}", crate::tr!("error.backup.decrypt_failed"), e)))?,
+            )
+        } else {
+            None
+        };
+
+        let file = if plaintext.is_some() {
+            // 加密通道：句柄不使用（流走内存单帧）
+            None
+        } else {
+            Some(tokio::fs::File::open(&file_path).await.map_err(|_| {
+                ServiceError::internal(&crate::tr!("error.backup.read_backup_file_failed"))
+            })?)
+        };
         Ok(OpenedBackupFile {
             file,
+            plaintext,
             size: actual_size,
             file_name: log.file_name,
             tenant_id: log.tenant_id,
@@ -2007,6 +2175,85 @@ mod backup_restore_contract_tests {
         assert!(
             proc_body.contains(".spawn()") && proc_body.contains(".await"),
             "子进程执行链必须仍在"
+        );
+    }
+
+    /// b395 形状锁：备份 at-rest 加密的三处接线 + 配置契约。
+    ///
+    /// 判的是**结构面**（函数存在、调用点在位、顺序正确），行为面由 crypto_tests 的
+    /// 二进制 roundtrip 族 + 本锁共同覆盖。任何一处被拆（加密钩子挪到产物校验之前、
+    /// 解密通道从 restore/download 消失、密钥强度校验被删）都立即红。
+    #[test]
+    fn b395_backup_encryption_wiring_is_complete() {
+        let src = include_str!("sys_backup_service.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+
+        // ① create 侧：加密钩子必须在"产物非空判定"分支内（只对成功的 dump 加密），
+        //    且失败必须转成 result 的 Err（归入 failed 清理唯一出口）
+        let create_start = prod
+            .find("pub async fn create_backup(")
+            .expect("create_backup 必须存在");
+        let create_body_start = &prod[create_start..];
+        let create_end = create_body_start
+            .find("成功备份后自动轮转")
+            .expect("create_backup 结束锚点必须存在");
+        let create_body = &create_body_start[..create_end];
+        assert!(
+            create_body.contains("encrypt_backup_file_if_enabled(&file_path)"),
+            "create_backup 必须调用加密钩子（能力位实现点）"
+        );
+        assert!(
+            create_body.contains("Some(self.encrypt_backup_file_if_enabled"),
+            "加密钩子必须在 Ok 且产物非空的分支内（空产物/失败产物不得加密）"
+        );
+        assert!(
+            create_body.contains("ServiceError::internal(&e.to_string())"),
+            "加密失败必须转成 result 的 Err（fail-closed：要求加密而产物未加密 = 静默降级）"
+        );
+
+        // ② restore 侧：魔数判定 → 解密临时文件 → 恢复 → 双路清理
+        let restore_start = prod
+            .find("pub async fn restore_backup(")
+            .expect("restore_backup 必须存在");
+        let restore_body = &prod[restore_start..];
+        let restore_end = restore_body
+            .find("pub async fn get_backup_log_page(")
+            .expect("restore_backup 结束锚点必须存在");
+        let restore = &restore_body[..restore_end];
+        let dec_at = restore
+            .find("is_encrypted_backup_file(&file_path)")
+            .expect("restore 必须先判定加密魔数");
+        let restore_at = restore
+            .find("run_restore_process(kind, &db_url, &restore_source_path)")
+            .expect("restore 必须消费解密产物路径");
+        let cleanup_at = restore
+            .find("remove_file(&tmp)")
+            .expect("临时明文必须在恢复后删除");
+        assert!(
+            dec_at < restore_at && restore_at < cleanup_at,
+            "restore 链序必须为：魔数判定 → 解密 → 恢复 → 临时明文清理（明文残留 = at-rest 加密失效）"
+        );
+
+        // ③ download 侧：OpenedBackupFile 必须带 plaintext 通道（解密单帧流）
+        assert!(
+            prod.contains("pub plaintext: Option<Vec<u8>>"),
+            "OpenedBackupFile 必须带 plaintext 解密通道（加密备份下载语义 = 拿到可用明文）"
+        );
+        assert!(
+            prod.contains("decrypt_bytes_with_previous(&blob, &key, &key_prev)"),
+            "download 侧必须复用 k0/k1 双密钥解密入口"
+        );
+
+        // ④ 配置契约：settings.rs 的 validate_secrets 必须校验密钥强度（fail-closed）
+        let settings_src = include_str!("../config/settings.rs");
+        let settings_prod = settings_src.split("#[cfg(test)]").next().unwrap_or(settings_src);
+        assert!(
+            settings_prod.contains("backup.encryption == \"aes256gcm\""),
+            "备份加密模式判据必须在 validate_secrets（开启态必须真加密：弱密钥启动期拒绝）"
+        );
+        assert!(
+            settings_prod.contains("pub backup: BackupConfig"),
+            "Settings 必须挂 backup 配置段"
         );
     }
 }

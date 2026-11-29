@@ -383,6 +383,7 @@ pub async fn download(
         .await?;
     let OpenedBackupFile {
         file,
+        plaintext,
         size,
         file_name,
         tenant_id: backup_tenant_id,
@@ -422,15 +423,26 @@ pub async fn download(
     // b365：改走"响应头对"接线——备份文件的保存名此前只有 Content-Disposition，
     // SPA 下载通道读不到 ⇒ 兜底名。
 
-    let stream = futures::stream::try_unfold(file, |mut file| async move {
-        let mut buf = vec![0u8; 64 * 1024];
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            return Ok(None);
-        }
-        buf.truncate(n);
-        Ok::<_, std::io::Error>(Some((Bytes::from(buf), file)))
-    });
+    // b395：两种流形态——未加密备份沿用 64KB 分块文件流（RSS 峰值 = 分块大小）；
+    // 加密备份走解密后的内存单帧（service 已整块解密，bytes 移入响应）。
+    let stream: futures::stream::BoxStream<'static, Result<Bytes, std::io::Error>> =
+        if let Some(bytes) = plaintext {
+            futures::StreamExt::boxed(futures::stream::once(async move {
+                Ok(Bytes::from(bytes))
+            }))
+        } else {
+            // 上一分支已消费 file（Option 全覆盖），此处 file 必为 Some
+            let file = file.expect("plaintext=None 时 file 必为 Some（service 侧契约）");
+            futures::StreamExt::boxed(futures::stream::try_unfold(file, |mut file| async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                let n = file.read(&mut buf).await?;
+                if n == 0 {
+                    return Ok(None);
+                }
+                buf.truncate(n);
+                Ok::<_, std::io::Error>(Some((Bytes::from(buf), file)))
+            }))
+        };
     let mut response = Response::new(Body::from_stream(stream));
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(

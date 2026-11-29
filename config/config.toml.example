@@ -282,6 +282,12 @@ json_stdout = false
 # 且日期早于保留期」的文件，目录内其它任何文件/子目录一律不动。
 file_retention_days = 30
 
+[backup]
+# 备份 at-rest 加密（b395 能力位；整段缺省 = off，与存量部署零行为差异）
+# encryption = "off"    # off（默认，dump 明文落盘）| aes256gcm（AES-256-GCM 整块加密）
+# encryption_key = ""   # 加密开启时必填：≥32 随机字符（与 CONFIG_ENC_KEY 同强度标准，弱/占位密钥启动期拒绝）
+# encryption_key_previous = ""  # 轮换过渡期旧密钥（可选）：换 key 后配置旧值，存量旧密钥备份仍可恢复；迁移完成后清空
+
 [sys_log]
 # 日志保留策略（批次十九，启动时只读配置；整段缺省 = retention_days=90 / retention_mode=delete，
 # 与存量部署零行为差异——兼容口径：新增可选段，无需迁移）
