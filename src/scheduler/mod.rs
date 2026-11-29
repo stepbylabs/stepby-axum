@@ -2491,6 +2491,31 @@ async fn cleanup_expired_logs_inner(
         }
     }
 
+    // b398：web_hook_log——推送记录此前无自动保留期清理（只有管理端手动"清空"），
+    // 每次出站投递一行 + 失败重试再一行，活跃租户长期运行无限增长（b397 横向检索
+    // 漏判的同类缺口：当时只枚举了 oper/logininfor/frontendError/audit_change/
+    // msg_send_log/job_log 六面）。与 msg_send_log 同族（投递结果日志，价值半衰期
+    // 短）独立一档默认 30 天（[sys_log].web_hook_log_retention_days = 改造前服务内
+    // 遮蔽常量的语义等价；该常量已删，手动"清空"保留段同读本键）。无防篡改链，
+    // 直调 repository（谓词与 clean_retention_and_all 的保留段共用同一自由函数）。
+    let web_hook_log_repo =
+        crate::repository::sys_web_hook_log::SysWebHookLogRepository::new(db.clone());
+    let whl_retention = config.sys_log.web_hook_log_retention_days;
+    let cutoff = crate::common::datetime::now_naive() - chrono::Duration::days(whl_retention);
+    match web_hook_log_repo.delete_older_than(cutoff, None).await {
+        Ok(affected) => {
+            tracing::info!(
+                "cleanup_expired_logs: 清理推送记录 {} 条（保留 {} 天）",
+                affected,
+                whl_retention
+            );
+        }
+        Err(e) => {
+            tracing::error!("cleanup_expired_logs: 清理推送记录失败: {}", e);
+            failures.push(format!("推送记录: {e}"));
+        }
+    }
+
     // 按日轮转日志**文件**（app.log.YYYY-MM-DD）按保留期清理（b384 第六类）。
     //
     // 背景：tracing_appender::rolling::daily 只新建不删除，logs/ 目录此前

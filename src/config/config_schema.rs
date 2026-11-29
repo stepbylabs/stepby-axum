@@ -139,6 +139,7 @@ pub const KNOWN_CONFIG_PATHS: &[&str] = &[
     "sys_log.retention_catchup_on_start",
     "sys_log.retention_days",
     "sys_log.retention_mode",
+    "sys_log.web_hook_log_retention_days",
     "tenant.management",
     "ui.show_tenant_column",
     "ui.tenant_filter",

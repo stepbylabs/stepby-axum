@@ -1699,6 +1699,16 @@ pub struct SysLogConfig {
     /// 消息发送记录（sys_msg_send_log）保留天数（默认 90，投递日志）
     #[serde(default = "default_msg_send_log_retention_days")]
     pub msg_send_log_retention_days: i64,
+    /// WebHook 推送记录（sys_web_hook_log）保留天数（默认 30，出站投递日志；b398）
+    ///
+    /// 为什么独立一档：与 msg_send_log 同族（投递结果日志，价值半衰期短），但改造前
+    /// sys_web_hook_service 内遮蔽常量给的是 30 天（管理端"清空"入口同一档）——
+    /// 默认值取现状等价。唯一事实源：每日清理轮与管理端"清空"入口的保留段都读本键
+    /// （服务内遮蔽常量已删，防口径分裂）。
+    ///
+    /// 归类（AGENTS C.7）：**启动时只读**，与其余 `*_retention_days` 同档。
+    #[serde(default = "default_web_hook_log_retention_days")]
+    pub web_hook_log_retention_days: i64,
     /// 启动期是否补跑"错过的"保留期清理（默认 `true`；b73）
     ///
     /// 清理 cron 固定在 03:00，而发布/重启窗口几乎总在凌晨之外 ⇒ 错过即**整日无补偿**
@@ -1795,6 +1805,10 @@ impl fmt::Debug for SysLogConfig {
                 "msg_send_log_retention_days",
                 &self.msg_send_log_retention_days,
             )
+            .field(
+                "web_hook_log_retention_days",
+                &self.web_hook_log_retention_days,
+            )
             .finish()
     }
 }
@@ -1808,6 +1822,7 @@ impl Default for SysLogConfig {
             frontend_vital_retention_days: None,
             audit_change_retention_days: default_audit_change_retention_days(),
             msg_send_log_retention_days: default_msg_send_log_retention_days(),
+            web_hook_log_retention_days: default_web_hook_log_retention_days(),
             retention_catchup_on_start: default_retention_catchup_on_start(),
         }
     }
@@ -1888,6 +1903,10 @@ fn default_audit_change_retention_days() -> i64 {
 
 fn default_msg_send_log_retention_days() -> i64 {
     crate::common::constants::MSG_SEND_LOG_RETENTION_DAYS
+}
+
+fn default_web_hook_log_retention_days() -> i64 {
+    crate::common::constants::WEB_HOOK_LOG_RETENTION_DAYS
 }
 
 fn default_sys_log_retention_mode() -> String {
@@ -3780,6 +3799,25 @@ mod tests {
                 "非法值 {invalid} 必须回落单档，绝不能按 0/负数条件清表"
             );
         }
+    }
+
+    /// b398：`[sys_log].web_hook_log_retention_days` 缺省必须可用（serde default 接线）。
+    ///
+    /// 存量部署的 config.toml 没有这个键——若 `#[serde(default)]` 属性漏挂，
+    /// 反序列化直接报错、存量配置起不来（"默认值=现状"不成立）。同时钉默认值
+    /// 取自 constants 单一事实源（30 = 改造前 sys_web_hook_service 遮蔽常量语义等价）。
+    #[test]
+    fn sys_log_web_hook_log_retention_defaults_when_key_absent() {
+        let cfg: SysLogConfig = toml::from_str("").expect("空配置必须能反序列化");
+        assert_eq!(
+            cfg.web_hook_log_retention_days,
+            crate::common::constants::WEB_HOOK_LOG_RETENTION_DAYS,
+            "缺省值必须取自 constants 单一事实源（30 = 改造前语义等价）"
+        );
+        // 显式覆盖仍然生效（配置键不是摆设）
+        let cfg2: SysLogConfig =
+            toml::from_str("web_hook_log_retention_days = 7").expect("显式键必须能反序列化");
+        assert_eq!(cfg2.web_hook_log_retention_days, 7);
     }
 
     /// 构造一个通过校验的基准 Settings（jwt.secret 为合法强密钥），供测试复用

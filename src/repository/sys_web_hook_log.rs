@@ -193,6 +193,21 @@ impl SysWebHookLogRepository {
             })
     }
 
+    /// b398：删除早于 cutoff 的推送记录行（保留期清理，tenant_scope=None = 平台视角全量）。
+    ///
+    /// 谓词**直接复用** [`delete_older_than_conn`]（与 `clean_retention_and_all` 的保留段
+    /// 同一自由函数——同一判据不得出现第二份查询构造）。后台清理任务无操作人上下文，
+    /// 走平台视角（与 logininfor/oper_log/job_log 的保留期清理同口径）；
+    /// 与 [`Self::clean_retention_and_all`] 的区别：后者是管理端"清空"的原子组合
+    /// （保留段 + 全量清空两阶段），本方法只做按期删除。
+    pub async fn delete_older_than(
+        &self,
+        cutoff: chrono::NaiveDateTime,
+        tenant_scope: Option<i64>,
+    ) -> Result<u64, DbErr> {
+        delete_older_than_conn(self.base.db(), cutoff, tenant_scope).await
+    }
+
     /// 按指定 hook_id 物理删除（删除回调配置时级联清理记录）
     pub async fn delete_by_hook_id(&self, hook_id: i64) -> Result<DeleteResult, DbErr> {
         SysWebHookLog::delete_many()
@@ -297,4 +312,127 @@ pub(crate) async fn delete_all_conn<C: ConnectionTrait>(
         q = q.filter(Column::TenantId.eq(tid));
     }
     Ok(q.exec(txn).await?.rows_affected)
+}
+
+#[cfg(test)]
+mod delete_older_than_tests {
+    use super::*;
+    use chrono::Timelike;
+    use sea_orm::{
+        ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait, Statement,
+    };
+
+    /// 构造一行推送记录（create_time 显式给——被测函数按它过滤）。
+    ///
+    /// 必须走原始 SQL：`before_save` 在 insert 时会把 create_time 覆盖成"现在"
+    /// （只追加日志的既有语义），ActiveModel 种不出"过期行"（集成测试
+    /// `test_web_hook_log_clean_*` 同款踩坑，实测记录在案）。
+    async fn seed(
+        db: &DatabaseConnection,
+        id: i64,
+        tenant_id: i64,
+        create_time: chrono::NaiveDateTime,
+    ) {
+        db.execute_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            format!(
+                "INSERT INTO sys_web_hook_log (tenant_id, id, hook_id, hook_name, event_type, \
+                 target_url, payload, status, status_code, response, error_msg, cost_ms, source, \
+                 create_time) VALUES ({tenant_id}, {id}, NULL, 'ut-clean', 'ut.clean', \
+                 'http://127.0.0.1:9/ut', NULL, '1', NULL, NULL, 'ut', 0, NULL, '{}')",
+                create_time.format("%Y-%m-%d %H:%M:%S%.6f")
+            ),
+        ))
+        .await
+        .expect("插入推送记录失败");
+    }
+
+    /// b398 行为判据（真实迁移 schema + 真实 DB）：只删严格早于 cutoff 的行，
+    /// 边界行（恰好等于 cutoff）保留（`lt` 严格小于——与 logininfor/job_log 的
+    /// delete_older_than 同谓词口径）。
+    #[tokio::test]
+    async fn deletes_only_rows_older_than_cutoff() {
+        let db = crate::repository::test_support::migrated_db().await.unwrap();
+        let repo = SysWebHookLogRepository::new(db.clone());
+
+        // 亚秒清零（整秒基准）：原始 SQL 种行走 `%.6f` 文本化（微秒截断），DELETE
+        // 绑定参数走 sea-query 自己的文本化（Display 变长裁剪）——SQLite 按字符串
+        // 比较，两条路径的分数秒表示不保证逐字节一致（实测：非零纳秒时边界行被
+        // 误判"早于 cutoff"）。整秒基准下日期部分先分出胜负，边界幸存判定与
+        // 分数秒格式解耦（全保真边界的判别力由 b397 job_log 的 ActiveModel 路径
+        // 测试钉住——两侧同一绑定路径，同一 `.lt` 谓词）。
+        let now = chrono::Utc::now().naive_utc();
+        let now = now - chrono::Duration::nanoseconds(now.nanosecond() as i64);
+        let old = now - chrono::Duration::days(60);
+        let edge = now - chrono::Duration::days(30); // 恰好等于 cutoff（retention=30）
+        let fresh = now - chrono::Duration::days(1);
+        seed(&db, 1, 1, old).await;
+        seed(&db, 2, 1, edge).await;
+        seed(&db, 3, 1, fresh).await;
+
+        let cutoff = now - chrono::Duration::days(30);
+        let affected = repo.delete_older_than(cutoff, None).await.unwrap();
+        assert_eq!(affected, 1, "只删严格早于 cutoff 的 1 行");
+
+        // 幸存集合 = {edge, fresh}（严格 lt 语义：边界行保留）
+        let survivors = SysWebHookLog::find().all(&db).await.unwrap();
+        let mut ids: Vec<i64> = survivors.iter().map(|m| m.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![2, 3], "边界行与新鲜行必须幸存");
+    }
+
+    /// 租户过滤分支：Some(tid) 只删本租户的过期行（平台清理任务用 None，
+    /// 但谓词本身的多租户面必须被钉住——TENANT_FILTER 矩阵的调用方自查面）。
+    #[tokio::test]
+    async fn tenant_scope_filters_the_delete() {
+        let db = crate::repository::test_support::migrated_db().await.unwrap();
+        let repo = SysWebHookLogRepository::new(db.clone());
+
+        // 同上：整秒基准（分数秒格式解耦）
+        let base = chrono::Utc::now().naive_utc();
+        let base = base - chrono::Duration::nanoseconds(base.nanosecond() as i64);
+        let old = base - chrono::Duration::days(100);
+        seed(&db, 10, 1, old).await;
+        seed(&db, 11, 2, old).await;
+
+        let cutoff = base;
+        let affected = repo.delete_older_than(cutoff, Some(1)).await.unwrap();
+        assert_eq!(affected, 1, "只删租户 1 的过期行");
+
+        let survivors = SysWebHookLog::find().all(&db).await.unwrap();
+        assert_eq!(survivors.len(), 1);
+        assert_eq!(survivors[0].tenant_id, 2, "租户 2 的行必须幸存");
+    }
+
+    /// b398 形状锁：清理轮必须包含推送记录分支且复用同一配置键；
+    /// 服务内遮蔽常量必须保持不存在（口径唯一事实源回归锁）。
+    ///
+    /// 立案事实：b397 横向检索曾判"sys_job_log 是唯一缺口"，漏了本表——
+    /// sys_web_hook_log 同为 insert 高频运维日志（每次出站投递一行，重试再一行），
+    /// 此前只有管理端手动"清空"（clean_retention_and_all），无调度保留期清理。
+    /// 本锁钉住"清理轮的推送记录子清理"与"配置键单一事实源"不被后续重构悄悄拆掉。
+    #[test]
+    fn b398_cleanup_round_includes_web_hook_log_branch() {
+        let sched = include_str!("../scheduler/mod.rs");
+        let sched_prod = sched.split("#[cfg(test)]").next().unwrap_or(sched);
+        assert!(
+            sched_prod.contains("web_hook_log_repo.delete_older_than(cutoff, None)"),
+            "保留期清理轮必须包含推送记录分支（无限增长表回归）"
+        );
+        assert!(
+            sched_prod.contains("web_hook_log_retention_days"),
+            "推送记录清理必须读 [sys_log].web_hook_log_retention_days（同一保留语义）"
+        );
+        assert!(
+            sched_prod.contains("清理推送记录失败"),
+            "推送记录清理失败必须进 failures 折叠（整轮结局按失败处理）"
+        );
+        // 口径收敛锁：管理端"清空"保留段与清理轮同源（配置键），遮蔽常量不得复活
+        let svc = include_str!("../service/sys_web_hook_service.rs");
+        assert!(
+            !svc.contains("const LOG_RETENTION_DAYS: i64 = 30"),
+            "sys_web_hook_service 的遮蔽常量必须保持删除（保留期唯一事实源是 \
+             [sys_log].web_hook_log_retention_days，同名双源 = 口径分裂）"
+        );
+    }
 }

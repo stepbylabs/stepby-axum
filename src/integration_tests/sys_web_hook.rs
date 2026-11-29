@@ -826,7 +826,9 @@ async fn test_web_hook_log_clean_is_tenant_scoped_and_reports_both_counts() {
     let (expired, all) = ctx
         .state
         .web_hook_service
-        .clean_logs(TID)
+        // b398：保留段天数改为入参（生产由 [sys_log].web_hook_log_retention_days 传入，
+        // 默认 30）——60 天前的种子行落在保留段之外
+        .clean_logs(TID, 30)
         .await
         .expect("清空推送记录应成功");
     assert_eq!(expired, 1, "过期清理计数应为 1（只有本租户那条老记录）");

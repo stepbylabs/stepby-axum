@@ -160,8 +160,6 @@ const MAX_STORED_RESPONSE_BYTES: usize = 8 * 1024;
 const MAX_TIMEOUT_SECS: u64 = 30;
 /// 订阅事件键数量上限（SubscribedEventsInput 归一后手动校验，防异常膨胀）
 const MAX_SUBSCRIBED_EVENT_KEYS: usize = 100;
-/// 投递失败记录保留天数（审计保留期，clean 清理）
-const LOG_RETENTION_DAYS: i64 = 30;
 /// 投递来源：手动测试发送（sys_web_hook_log.source；NULL/其他 = 业务事件派发）
 pub const LOG_SOURCE_TEST: &str = "test";
 /// 投递来源：事件派发（emit_event / dispatch_event）
@@ -1873,10 +1871,19 @@ impl SysWebHookService {
     }
 
     /// 清空推送记录（按保留期：先清理超期，再清剩余；operator_tid 决定租户范围）
-    pub async fn clean_logs(&self, operator_tid: i64) -> Result<(u64, u64), ServiceError> {
+    ///
+    /// b398：保留段天数改由调用方传入（`[sys_log].web_hook_log_retention_days`）——
+    /// 与每日清理轮共用同一配置键（唯一事实源）。此前本方法读服务内遮蔽常量
+    /// `LOG_RETENTION_DAYS = 30`，与 constants 同名常量（90）形成口径分裂隐患，
+    /// 且管理员改配置后"每日清理"与"手动清空保留段"会按不同天数计算。
+    pub async fn clean_logs(
+        &self,
+        operator_tid: i64,
+        retention_days: i64,
+    ) -> Result<(u64, u64), ServiceError> {
         let scope = crate::common::tenant::tenant_scope(operator_tid);
         let cutoff =
-            crate::common::datetime::now_naive() - chrono::Duration::days(LOG_RETENTION_DAYS);
+            crate::common::datetime::now_naive() - chrono::Duration::days(retention_days);
         // 两条 DELETE 同事务：任一失败整体回滚（旧实现各自提交，第二条失败时
         // 管理端看到"清理失败"而过期行已被删掉）
         self.log_repo

@@ -39,6 +39,10 @@ pub const FRONTEND_ERROR_RETENTION_DAYS: i64 = 7;
 pub const AUDIT_CHANGE_RETENTION_DAYS: i64 = 180;
 /// 消息发送记录保留天数（投递日志；批五十七）
 pub const MSG_SEND_LOG_RETENTION_DAYS: i64 = 90;
+/// WebHook 推送记录保留天数（出站投递日志；b398：接入 cleanup_expired_logs。
+/// 默认 30 = 改造前 sys_web_hook_service 内遮蔽常量的语义等价——投递结果价值半衰期
+/// 短于操作日志，且与管理端"清空"入口此前用的同一档）
+pub const WEB_HOOK_LOG_RETENTION_DAYS: i64 = 30;
 
 /// 登录异常检测窗口（分钟）：扫描最近 N 分钟的登录失败记录
 pub const LOGIN_ANOMALY_WINDOW_MINS: i64 = 5;
