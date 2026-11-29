@@ -1385,35 +1385,74 @@ impl SysWebHookService {
         // 那是数据面上真实的卡死态（db_state_audit 会报，且与"投递失败"混在一起更难查）。
         // 也不 panic：宿主没有系统信任库是运维事实，不是编程错误
         // （构造与内嵌根证书回落见 [`crate::common::outbound_client`]）。
+        //
+        // b399：**投递期 DNS 守卫**（与 SMS/IM provider、ACME/events 推送同族的"发送时判"，
+        // 判据取 webhook 自己的严格档 [`ssrf::validate_host_resolution`]——与配置时
+        // `validate_target_url` 同一函数，口径单一）。配置时只判一次，而本表是**租户可配**
+        // 出站面：租户管理员可在配置通过后把域名重新指向回环/内网/元数据地址（DNS
+        // rebinding TOCTOU），投递期的响应体还会截断存库、推送记录页租户可见 ⇒ 完整
+        // SSRF 读原语。IP 字面量跳过解析检查：配置时静态层已按 `is_blocked_ip` 拒绝，
+        // 字面量不存在"重新解析"，rebinding 只能经域名发生（与 `guard_gateway_url` 对
+        // IP 字面量的既有口径一致，本机回环 listener 测试也因此照常可用）。拦截落
+        // "传输失败"终态（与构建失败同桶，b191：不得提前 return 卡"进行中"）；**被拦的
+        // 尝试本身是安全审计事实**，必须留痕可见而非静默跳过，error_msg 明示拦截原因。
+        let preflight_err: Option<String> = match url::Url::parse(&hook.target_url) {
+            // 解析不了的 URL 交给既有构建失败路径报"构建失败"（b191 终态，语义更准确）：
+            // 守卫只管 DNS 层——发不出去的 URL 本就没有 rebinding 面。
+            Err(_) => None,
+            Ok(u) => {
+                // IPv6 字面量在 host_str() 里带方括号，`"[::1]".parse::<IpAddr>()` 会失败
+                // ⇒ 必须用 host() 枚举判字面量（ssrf::may_follow_redirect 同源教训），
+                // 否则 IPv6 字面量误入解析分支被 fail-closed 拒绝。
+                let ip_literal = matches!(
+                    u.host(),
+                    Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))
+                );
+                if ip_literal {
+                    None
+                } else {
+                    let host = u.host_str().unwrap_or_default();
+                    let port = u.port_or_known_default().unwrap_or(80);
+                    ssrf::validate_host_resolution(host, port)
+                        .await
+                        .err()
+                        .map(|e| format!("WebHook 投递期 SSRF 守卫拦截：{e}"))
+                }
+            }
+        };
         let resp: Result<reqwest::Response, String> = match self.http.as_ref() {
             None => Err("WebHook 出站不可用：宿主缺少系统信任库且内嵌根证书不可用".to_string()),
             Some(http) => {
-                let mut builder = http
-                    .post(&hook.target_url)
-                    .timeout(timeout)
-                    .header("content-type", content_type_header(&hook.content_type))
-                    .header("user-agent", "stepby-webhook/1.0")
-                    .header("X-Webhook-Event", event_type);
-                // G-14：EncryptedString 读取已自动 unseal，直接取明文签名
-                let signature = sign_payload(
-                    hook.secret
-                        .as_ref()
-                        .map(|e| e.0.as_str())
-                        .unwrap_or_default(),
-                    body,
-                );
-                if !signature.is_empty() {
-                    builder =
-                        builder.header("X-Webhook-Signature", format!("sha256={}", signature));
-                }
-                // b191：`.build()?` 曾在日志行 insert（1270）之后把 ServiceError 直接上抛，
-                // 跳过 finish_log + record_outbound ⇒ 该行永久卡 status="0"（进行中）、重试队列
-                // 每轮跳过、管理端永远显示"投递中"，且出站指标漏记一次失败。构建失败（多为
-                // target_url 非法）与 execute 失败同属"传输失败"终态：映射成 Err(String) 融入
-                // resp，照常走下面统一的 finish_log + 指标，绝不提前 return（见 1273 注释）。
-                match builder.body(body.to_string()).build() {
-                    Ok(req) => http.execute(req).await.map_err(|e| e.to_string()),
-                    Err(e) => Err(format!("WebHook 出站请求构建失败: {e}")),
+                if let Some(pe) = &preflight_err {
+                    Err(pe.clone())
+                } else {
+                    let mut builder = http
+                        .post(&hook.target_url)
+                        .timeout(timeout)
+                        .header("content-type", content_type_header(&hook.content_type))
+                        .header("user-agent", "stepby-webhook/1.0")
+                        .header("X-Webhook-Event", event_type);
+                    // G-14：EncryptedString 读取已自动 unseal，直接取明文签名
+                    let signature = sign_payload(
+                        hook.secret
+                            .as_ref()
+                            .map(|e| e.0.as_str())
+                            .unwrap_or_default(),
+                        body,
+                    );
+                    if !signature.is_empty() {
+                        builder =
+                            builder.header("X-Webhook-Signature", format!("sha256={}", signature));
+                    }
+                    // b191：`.build()?` 曾在日志行 insert（1270）之后把 ServiceError 直接上抛，
+                    // 跳过 finish_log + record_outbound ⇒ 该行永久卡 status="0"（进行中）、重试队列
+                    // 每轮跳过、管理端永远显示"投递中"，且出站指标漏记一次失败。构建失败（多为
+                    // target_url 非法）与 execute 失败同属"传输失败"终态：映射成 Err(String) 融入
+                    // resp，照常走下面统一的 finish_log + 指标，绝不提前 return（见 1273 注释）。
+                    match builder.body(body.to_string()).build() {
+                        Ok(req) => http.execute(req).await.map_err(|e| e.to_string()),
+                        Err(e) => Err(format!("WebHook 出站请求构建失败: {e}")),
+                    }
                 }
             }
         };
@@ -3022,6 +3061,102 @@ mod tests {
         let log = svc.get_log_by_id(res.log_id, 0).await.unwrap();
         assert_eq!(log.status, "1");
         assert!(log.error_msg.is_some());
+    }
+
+    /// b399：投递期 DNS 守卫——解析不可判的域名必须在**发送前**拦截，且拦截以
+    /// **可见失败**留痕（status=1 + 点名守卫的原因进 error_msg），不是静默跳过。
+    ///
+    /// 判据环境解耦：用 `.invalid` 保留 TLD（RFC 2606）——标准解析器对它必然
+    /// NXDOMAIN；离线环境下解析同样 Err ⇒ 同一 fail-closed 判据，测试不依赖外网，
+    /// 也不依赖"解析到内网"这种环境耦合的断言（真实"解析到内网段的判别"由
+    /// `ssrf::validate_host_resolution` 与其纯函数侧单测承担，本用例钉的是
+    /// deliver_body 的**接线**：守卫真的在发送前跑、真的把结局落库）。
+    #[tokio::test]
+    async fn deliver_to_unresolvable_domain_is_blocked_by_ssrf_guard_and_audited() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .unwrap();
+        let svc = SysWebHookService::new(
+            db.clone(),
+            std::sync::Arc::new(crate::shared_store::local_store::LocalStore::new(
+                db.clone(),
+            )),
+        );
+        let hook = SysWebHookModel {
+            tenant_id: 0,
+            id: 3,
+            hook_name: "rebinding".to_string(),
+            event_types: "login_success".to_string(),
+            subscribed_events: None,
+            // 域名（非 IP 字面量）⇒ 守卫必须走解析检查；.invalid 保证解析必然失败
+            target_url: "http://rebind-b399.invalid/hook".to_string(),
+            secret: None,
+            content_type: "json".to_string(),
+            timeout_secs: 5,
+            status: "0".to_string(),
+            remark: None,
+            create_by: None,
+            create_time: None,
+            update_by: None,
+            update_time: None,
+            del_flag: "0".to_string(),
+        };
+        let res = svc
+            .deliver(&hook, "login_success", &serde_json::json!({}), None)
+            .await
+            .unwrap();
+        assert!(!res.ok, "解析不可判的域名必须在发送前拦截: {res:?}");
+        assert!(
+            res.error.as_deref().unwrap_or_default().contains("SSRF 守卫"),
+            "拦截原因必须点名守卫: {res:?}"
+        );
+        // 可见失败：日志行失败终态 + 拦截原因（被拦的尝试是安全审计事实，不得静默吞掉）
+        let log = svc.get_log_by_id(res.log_id, 0).await.unwrap();
+        assert_eq!(log.status, "1");
+        assert!(
+            log.error_msg
+                .as_deref()
+                .unwrap_or_default()
+                .contains("SSRF 守卫"),
+            "拦截原因必须落库可见: {:?}",
+            log.error_msg
+        );
+    }
+
+    /// b399 形状锁：投递期 DNS 守卫必须留在 `deliver_body` 的发送路径上——守卫调用
+    /// 在构造请求之前、IP 字面量跳过分支在位、拦截原因点名守卫。
+    ///
+    /// 为什么不并入 `outbound_client::every_gateway_send_path_guarded_its_url`：那把锁
+    /// 按 `build_delivery_client(` 派生采集面、按 `.send()` 找发送点——webhook 用
+    /// `build_with`（Policy::none）与 `execute(req)`，两把刀口都扫不到它（b144 的
+    /// "派生采集面"教训的镜像：派生判据定义了族，没进族的面不受锁约束）。本锁用
+    /// 本文件生产段的行序断言钉住：删守卫、把守卫挪到发送之后都会红。
+    #[test]
+    fn b399_delivery_dns_guard_stays_on_the_send_path() {
+        let src = include_str!("sys_web_hook_service.rs");
+        // 生产段切到首个 `#[cfg(test)]`（本文件唯一一处，tests 模块头）
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = prod
+            .find("async fn deliver_body(")
+            .expect("deliver_body 函数头找不到（形状锁采集口径失效）");
+        let send_at = prod[start..]
+            .find(".post(&hook.target_url)")
+            .expect("发送点找不到（形状锁采集口径失效）");
+        let seg = &prod[start..start + send_at];
+        assert!(
+            seg.contains("validate_host_resolution("),
+            "deliver_body 的发送路径必须先过投递期 DNS 守卫（配置时只判一次，\
+             域名 rebinding TOCTOU 必须在发送时拦截）"
+        );
+        assert!(
+            seg.contains("Host::Ipv4"),
+            "IP 字面量跳过分支必须在位（字面量已在配置时判过、不存在重新解析；\
+             本机回环测试与自托管内网部署依赖跳过语义）"
+        );
+        assert!(
+            seg.contains("SSRF 守卫拦截"),
+            "拦截必须以点名守卫的原因落库（可见失败，安全审计事实不得静默）"
+        );
     }
 
     /// b191：请求构建失败（target_url 非法）必须与 execute 失败走同一条"传输失败"终态。
