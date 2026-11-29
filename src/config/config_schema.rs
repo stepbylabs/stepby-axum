@@ -69,6 +69,7 @@ pub const KNOWN_CONFIG_PATHS: &[&str] = &[
     "jwt.previous_secrets",
     "jwt.secret",
     "log.file_path",
+    "log.file_retention_days",
     "log.json_stdout",
     "log.level",
     "log.sql_logging",
@@ -170,4 +171,6 @@ pub const KNOWN_CONFIG_PATHS: &[&str] = &[
 // 键集**开放**的前缀：这些位置接受任意子键（map 形字段 / serde(transparent) 新类型，
 // 如 `[features]` 的能力位）。运行时判据整支跳过，否则每个能力位都会被报成拼错的键
 // ——那会把真信号淹成噪声（同 b69 oper_log 的教训）。
-pub const OPEN_CONFIG_PREFIXES: &[&str] = &["features"];
+pub const OPEN_CONFIG_PREFIXES: &[&str] = &[
+    "features",
+];
