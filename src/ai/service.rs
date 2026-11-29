@@ -14,6 +14,70 @@ use crate::config::settings::AiConfig;
 /// 单一事实源，防止两处数字漂移。`0` = 不裁剪（保留无限历史，逃生口）。
 pub const DEFAULT_HISTORY_MAX_PER_USER: usize = 500;
 
+/// 单个 `(tenant_id, user_id)` 的历史窗口裁剪（b404/b405）。
+///
+/// **唯一实现**：写入路径（`save_history`）与存量收敛（`trim_all_history_windows`）
+/// 共用同一份 SQL——两份复制是漂移温床。派生表包装：SQLite 不允许 DELETE 的
+/// 子查询直接引用同表，包一层 `t` 三方言通用。返回删除行数。
+pub async fn trim_history_window_for(
+    db: &DatabaseConnection,
+    tenant_id: i64,
+    user_id: i64,
+    max: usize,
+) -> Result<u64, anyhow::Error> {
+    let backend = db.get_database_backend();
+    let trim = crate::common::sql_dialect::stmt(
+        backend,
+        "DELETE FROM ai_chat_history WHERE tenant_id = ? AND user_id = ? \
+         AND id NOT IN (SELECT id FROM (SELECT id FROM ai_chat_history \
+         WHERE tenant_id = ? AND user_id = ? ORDER BY id DESC LIMIT ?) t)",
+        [
+            tenant_id.into(),
+            user_id.into(),
+            tenant_id.into(),
+            user_id.into(),
+            (max as i64).into(),
+        ],
+    );
+    db.execute_raw(trim)
+        .await
+        .map(|r| r.rows_affected())
+        .map_err(Into::into)
+}
+
+/// AI 历史窗口的**全量存量收敛**（b405）。
+///
+/// 立案事实：b404 的写入路径裁剪只在该用户**下次写入**时生效——不再写入的用户
+/// （离职/停用）存量永不清理，窗口上限对它们是空头支票。本函数由每日清理轮调用，
+/// 补齐存量通道：GROUP BY 找出超窗组，逐组复用 [`trim_history_window_for`]。
+///
+/// `group_cap` 是单轮处理组数上限（超出的组下轮继续，渐进收敛）——防一次清理轮
+/// 被海量组拖爆（清理轮整体有 600s 超时）。返回 `(收敛组数, 删除行数)`。
+pub async fn trim_all_history_windows(
+    db: &DatabaseConnection,
+    max: usize,
+    group_cap: usize,
+) -> Result<(u32, u64), anyhow::Error> {
+    let backend = db.get_database_backend();
+    let rows = db
+        .query_all_raw(crate::common::sql_dialect::stmt(
+            backend,
+            "SELECT tenant_id, user_id FROM ai_chat_history \
+             GROUP BY tenant_id, user_id HAVING COUNT(*) > ? LIMIT ?",
+            [(max as i64).into(), (group_cap as i64).into()],
+        ))
+        .await?;
+    let mut groups = 0u32;
+    let mut deleted = 0u64;
+    for row in rows {
+        let tid = crate::common::raw_cell::cell_i64(&row, "tenant_id");
+        let uid = crate::common::raw_cell::cell_i64(&row, "user_id");
+        deleted += trim_history_window_for(db, tid, uid, max).await?;
+        groups += 1;
+    }
+    Ok((groups, deleted))
+}
+
 /// 表/列的轻量 schema 描述（喂给 LLM 的知识面 = 白名单表结构，别无其它）
 pub struct TableSchema {
     pub name: String,
@@ -400,25 +464,13 @@ impl AiService {
         // 等业务语义，高频使用一年数万行无限增长（b397/b398 同族）。裁剪失败只记
         // 日志不阻塞响应（与写入同一语义）；并发写下的裁剪幂等收敛（下一次写入
         // 再裁），无用户不可修复的副作用 ⇒ 不需要 write_guard。
-        // 派生表包装：SQLite 不允许 DELETE 的子查询直接引用同表，包一层 `t` 三方言通用。
+        // b405：裁剪 SQL 抽成自由函数——写入路径与存量收敛（每日清理轮）共用
+        // 同一实现（两份 SQL 是漂移温床）。
         let max = self.config.history_max_per_user;
-        if max > 0 {
-            let trim = crate::common::sql_dialect::stmt(
-                backend,
-                "DELETE FROM ai_chat_history WHERE tenant_id = ? AND user_id = ? \
-                 AND id NOT IN (SELECT id FROM (SELECT id FROM ai_chat_history \
-                 WHERE tenant_id = ? AND user_id = ? ORDER BY id DESC LIMIT ?) t)",
-                [
-                    tenant_id.into(),
-                    user_id.into(),
-                    tenant_id.into(),
-                    user_id.into(),
-                    (max as i64).into(),
-                ],
-            );
-            if let Err(e) = self.db.execute_raw(trim).await {
-                tracing::error!("AI 历史窗口裁剪失败 (user_id={user_id}, max={max}): {e}");
-            }
+        if max > 0
+            && let Err(e) = trim_history_window_for(&self.db, tenant_id, user_id, max).await
+        {
+            tracing::error!("AI 历史窗口裁剪失败 (user_id={user_id}, max={max}): {e}");
         }
     }
 
@@ -1109,6 +1161,118 @@ mod tests {
         assert_eq!(total, 5, "0 = 不裁剪，5 条必须全在");
     }
 
+    /// b405：存量窗口收敛——超窗组全量收敛、未超窗组不碰、删除行数可归因。
+    ///
+    /// 立案事实：写入路径裁剪只在该用户下次写入时生效，不再写入的用户存量
+    /// 永不清理。本用例钉：两个超窗组（不同租户）各自收敛到窗口、未超窗组
+    /// 原样在、返回值 (组数, 删除行数) 与真实删除一致。
+    ///
+    /// **夹具必须直插 SQL**：走 `save_history` 的话写入路径裁剪（b404）会在每条
+    /// INSERT 后把数据收敛到窗口内 ⇒ GROUP BY 查不到超窗组（首版夹具踩过，
+    /// groups=0 意外绿——行为正确、夹具错）。
+    #[tokio::test]
+    async fn trim_all_history_windows_converges_over_window_groups() {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连");
+        create_full_history_table(&db).await;
+        // 组 1（租户 7 / 用户 9）：5 条超窗 → 应删 2
+        for i in 1..=5 {
+            db.execute_unprepared(&format!(
+                "INSERT INTO ai_chat_history (tenant_id, user_id, question) \
+                 VALUES (7, 9, 'q{i}')"
+            ))
+            .await
+            .expect("直插夹具");
+        }
+        // 组 2（租户 7 / 用户 8）：2 条未超窗 → 不碰
+        for q in ["u8-a", "u8-b"] {
+            db.execute_unprepared(&format!(
+                "INSERT INTO ai_chat_history (tenant_id, user_id, question) \
+                 VALUES (7, 8, '{q}')"
+            ))
+            .await
+            .expect("直插夹具");
+        }
+        // 组 3（租户 8 / 用户 9）：4 条超窗 → 应删 1
+        for i in 1..=4 {
+            db.execute_unprepared(&format!(
+                "INSERT INTO ai_chat_history (tenant_id, user_id, question) \
+                 VALUES (8, 9, 't8-q{i}')"
+            ))
+            .await
+            .expect("直插夹具");
+        }
+
+        let (groups, deleted) = trim_all_history_windows(&db, 3, 500).await.expect("收敛");
+        assert_eq!(groups, 2, "只有两个超窗组");
+        assert_eq!(deleted, 3, "删除行数 = 2（组1）+ 1（组3）");
+
+        let db2 = db.clone();
+        let svc = AiService::new(
+            db2,
+            AiConfig {
+                history_max_per_user: 3,
+                ..AiConfig::default()
+            },
+        );
+        let (_, g1) = svc.list_my_history(7, 9, 1, 10).await.expect("查询");
+        assert_eq!(g1, 3, "组 1 收敛到窗口");
+        let (_, g2) = svc.list_my_history(7, 8, 1, 10).await.expect("查询");
+        assert_eq!(g2, 2, "未超窗组零触碰");
+        let (_, g3) = svc.list_my_history(8, 9, 1, 10).await.expect("查询");
+        assert_eq!(g3, 3, "组 3 收敛到窗口");
+    }
+
+    /// b405：`group_cap` 渐进收敛——单轮只处理 cap 组，其余组留给下一轮
+    /// （清理轮整体有 600s 超时，单轮不得被海量组拖爆）。夹具直插 SQL（同上）。
+    #[tokio::test]
+    async fn trim_all_history_windows_respects_group_cap() {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连");
+        create_full_history_table(&db).await;
+        // 两个超窗组（各 4 条，窗口 2 ⇒ 各删 2）
+        for i in 1..=4 {
+            for (tid, uid, tag) in [(7, 9, "a"), (7, 8, "b")] {
+                db.execute_unprepared(&format!(
+                    "INSERT INTO ai_chat_history (tenant_id, user_id, question) \
+                     VALUES ({tid}, {uid}, '{tag}{i}')"
+                ))
+                .await
+                .expect("直插夹具");
+            }
+        }
+
+        // 第一轮 cap=1：只收敛 1 组
+        let (groups, deleted) = trim_all_history_windows(&db, 2, 1).await.expect("第一轮");
+        assert_eq!(groups, 1, "单轮受 cap 钳制");
+        assert_eq!(deleted, 2, "只删了被处理那一组的 2 条");
+        // 两轮之后全量收敛
+        let (groups2, deleted2) = trim_all_history_windows(&db, 2, 1).await.expect("第二轮");
+        assert_eq!(groups2, 1);
+        assert_eq!(deleted2, 2);
+        let cnt = |db: &sea_orm::DatabaseConnection, tid: i64, uid: i64| {
+            let db = db.clone();
+            async move {
+                let row = db
+                    .query_one_raw(crate::common::sql_dialect::stmt(
+                        db.get_database_backend(),
+                        "SELECT COUNT(*) AS c FROM ai_chat_history WHERE tenant_id = ? AND user_id = ?",
+                        [tid.into(), uid.into()],
+                    ))
+                    .await
+                    .expect("计数");
+                crate::common::raw_cell::aggregate_count(row, "c").expect("计数值")
+            }
+        };
+        assert_eq!(cnt(&db, 7, 9).await, 2, "两轮后组 1 收敛");
+        assert_eq!(cnt(&db, 7, 8).await, 2, "两轮后组 2 收敛");
+        // 第三轮零命中（幂等）
+        let (groups3, _) = trim_all_history_windows(&db, 2, 500).await.expect("第三轮");
+        assert_eq!(groups3, 0, "全收敛后零超窗组");
+    }
+
     /// b404 形状锁：AI 历史窗口裁剪的接线与配置单源。
     ///
     /// 判据面 = service + settings 双文件生产视图：裁剪 SQL 三要素（分片条件 /
@@ -1151,6 +1315,26 @@ mod tests {
         assert!(
             sprod.contains("crate::ai::service::DEFAULT_HISTORY_MAX_PER_USER"),
             "settings 的 serde 缺省必须取 service 常量（不得另写一个数字）"
+        );
+
+        // b405：单源——裁剪 SQL 只允许存在于 trim_history_window_for 一处，
+        // save_history 与 trim_all_history_windows 都必须是函数调用（内联复制 = 漂移）
+        assert!(
+            prod.contains("pub async fn trim_history_window_for("),
+            "单源裁剪函数缺失"
+        );
+        let n_trim_sql = prod.matches("ORDER BY id DESC LIMIT ?) t)").count();
+        assert_eq!(
+            n_trim_sql, 1,
+            "裁剪 SQL 必须单源在 trim_history_window_for（实际 {n_trim_sql} 处——save_history / trim_all_history_windows 内联复制 = 漂移温床）"
+        );
+        assert!(
+            prod.contains("trim_history_window_for(db, tid, uid, max)"),
+            "存量收敛必须复用单源裁剪函数"
+        );
+        assert!(
+            prod.contains("pub async fn trim_all_history_windows("),
+            "存量收敛入口缺失（写入路径裁剪对不再写入的用户是空头支票）"
         );
     }
 }

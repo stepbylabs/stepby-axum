@@ -1009,8 +1009,10 @@ impl SysBackupService {
             .map_err(|_| ServiceError::internal(&crate::tr!("error.backup.file_not_found")))?;
         let plaintext_len = plaintext.len() as i64;
         let key = self.config.backup.encryption_key.clone();
+        // b405：明文 buffer move 进去原地加密（加密窗口峰值 1×；旧 encrypt_bytes
+        // 产出第二份密文 Vec，GB 级备份的加密窗口 ≈ 2×——与 b404-3 解密侧对称）
         let encrypted = tokio::task::spawn_blocking(move || {
-            crate::utils::crypto::encrypt_bytes(&plaintext, &key)
+            crate::utils::crypto::encrypt_bytes_in_place(plaintext, &key)
         })
         .await
         .map_err(|e| ServiceError::internal(&e.to_string()))?

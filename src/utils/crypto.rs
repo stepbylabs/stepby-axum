@@ -475,11 +475,31 @@ pub const BINARY_MAGIC: &[u8] = b"SBEN1";
 /// - KDF 与 enc3 信封同一套（PBKDF2-HMAC-SHA256 5 万次 + 每文件独立随机盐），
 ///   key_id 复用 k1/k0 双密钥轮换方法论（密钥轮换的零停机流程见 [`ENCRYPTED_PREFIX_V3`]）。
 pub fn encrypt_bytes(plaintext: &[u8], master_key: &str) -> anyhow::Result<Vec<u8>> {
-    encrypt_bytes_with_key_id(plaintext, master_key, CURRENT_KEY_ID)
+    encrypt_bytes_in_place(plaintext.to_vec(), master_key)
 }
 
+/// b405：原地加密版——`encrypt_bytes` 的所有权形态，供大文件调用方把
+/// `tokio::fs::read` 产物直接 move 进来：明文 buffer **原地变密文**（尾部追加 tag
+/// 得到组合格式），消除「明文 Vec + 密文 Vec 共存」的 2× 峰值（b404-3 解密侧同法）。
+pub fn encrypt_bytes_in_place(plaintext: Vec<u8>, master_key: &str) -> anyhow::Result<Vec<u8>> {
+    encrypt_bytes_with_key_id_in_place(plaintext, master_key, CURRENT_KEY_ID)
+}
+
+/// copy 形态的 key_id 变体（轮换测试用 k0 构造存量文件）——in-place 实现的薄包装；
+/// 生产代码无调用点（新写入恒用 CURRENT_KEY_ID），仅测试用
+#[cfg(test)]
 fn encrypt_bytes_with_key_id(
     plaintext: &[u8],
+    master_key: &str,
+    key_id: &str,
+) -> anyhow::Result<Vec<u8>> {
+    encrypt_bytes_with_key_id_in_place(plaintext.to_vec(), master_key, key_id)
+}
+
+/// 唯一实现：头部格式 / 空密钥 fail-closed / KDF 与 copy 版单源（b405 重构——
+/// 此前 copy 版独立实现整段头部拼接，两份实现是漂移温床）。
+fn encrypt_bytes_with_key_id_in_place(
+    mut plaintext: Vec<u8>,
     master_key: &str,
     key_id: &str,
 ) -> anyhow::Result<Vec<u8>> {
@@ -502,19 +522,22 @@ fn encrypt_bytes_with_key_id(
 
     let key = derive_aes_key_v2(master_key, &salt);
     let cipher = Aes256Gcm::new(&key.into());
-    let ciphertext = cipher
-        .encrypt(nonce, plaintext)
+    // 原地加密：buffer 前 pt_len 字节变密文，**tag 由 API 自动追加到尾部**（Postfix
+    // 组合格式，与 `encrypt` 的 Standard 输出一致）。加密失败时 buffer 处于半加密态——
+    // 直接丢弃（调用方拿到 Err 不再使用）。
+    cipher
+        .encrypt_in_place(nonce, &[], &mut plaintext)
         .map_err(|e| anyhow::anyhow!("AES-GCM 加密失败: {}", e))?;
 
     let mut out = Vec::with_capacity(
-        BINARY_MAGIC.len() + 1 + key_id_bytes.len() + SALT_LEN + NONCE_LEN + ciphertext.len(),
+        BINARY_MAGIC.len() + 1 + key_id_bytes.len() + SALT_LEN + NONCE_LEN + plaintext.len(),
     );
     out.extend_from_slice(BINARY_MAGIC);
     out.push(key_id_bytes.len() as u8);
     out.extend_from_slice(key_id_bytes);
     out.extend_from_slice(&salt);
     out.extend_from_slice(&nonce_bytes);
-    out.extend_from_slice(&ciphertext);
+    out.append(&mut plaintext);
     Ok(out)
 }
 
@@ -1158,6 +1181,90 @@ mod crypto_tests {
         assert_ne!(encrypted, plaintext);
         let decrypted = decrypt_bytes(encrypted, master_key).unwrap();
         assert_eq!(decrypted, plaintext, "roundtrip 必须逐字节还原");
+    }
+
+    /// b405：in-place 版与 copy 版**同格式同解密入口**（互通）——in-place 产物必须能
+    /// 被 `decrypt_bytes` 解开、字节语义与 copy 版一致。随机 salt/nonce ⇒ 两次密文不同，
+    /// 若相同说明 nonce 被固定（Nonce 重用 = GCM 灾难性失败），一并钉住。
+    #[test]
+    fn binary_file_in_place_encrypt_roundtrips_and_interops_with_copy_version() {
+        let key = "backup-encryption-key-0123456789ab";
+        let plaintext: Vec<u8> = (0..=255u8).cycle().take(1024).collect();
+        let in_place = encrypt_bytes_in_place(plaintext.clone(), key).unwrap();
+        let copy = encrypt_bytes(&plaintext, key).unwrap();
+        assert!(
+            is_encrypted_file(&in_place),
+            "in-place 产物头必须是 SBEN1 魔数"
+        );
+        assert_ne!(
+            in_place, copy,
+            "随机 salt/nonce ⇒ 两次密文必不同（相同 = nonce 固定，GCM 重用灾难）"
+        );
+        assert_eq!(
+            decrypt_bytes(in_place, key).unwrap(),
+            plaintext,
+            "in-place 产物必须可解且逐字节还原"
+        );
+        assert_eq!(decrypt_bytes(copy, key).unwrap(), plaintext);
+        // copy 版 = in-place 的薄包装：同输入两次调用长度一致（格式无漂移）
+        assert_eq!(
+            encrypt_bytes(&plaintext, key).unwrap().len(),
+            encrypt_bytes_in_place(plaintext.clone(), key)
+                .unwrap()
+                .len()
+        );
+    }
+
+    /// b405 形状锁：加密实现单源 in-place（copy 版必须是薄包装）+ 备份钩子必须
+    /// move 明文（2× 峰值形态绝迹）。
+    ///
+    /// 判据面 = crypto + 备份服务双文件生产视图：旧 `cipher.encrypt`（copy 版独立
+    /// 实现）复活、copy 版体内出现头部拼接（双份格式实现）、钩子退回 `&plaintext`
+    /// 引用形态，都立即红。
+    #[test]
+    fn crypto_encrypt_is_single_sourced_in_place_and_backup_moves_plaintext() {
+        // 采集面用 prod_scan（item 级 #[cfg(test)]——如 encrypt_bytes_with_key_id
+        // 的测试专用标记——会把 split(".next()") 之后的全部生产码切掉，b368 同款
+        // 盲区，本轮自踩被本锁当场抓出）
+        use crate::common::prod_scan::{self, Comments, Scan};
+        let cfg = Scan {
+            strip_test_code: true,
+            comments: Comments::Blank,
+            exclude: &[],
+            ..Default::default()
+        };
+        let file = prod_scan::prod_file("src/utils/crypto.rs", &cfg);
+        assert!(!file.lines.is_empty(), "采集面塌了：crypto.rs 一行都没扫到");
+        let prod = file.text();
+        // 唯一实现：encrypt_in_place_detached 旧名绝迹、encrypt_in_place 在位
+        //（判据用调用名 + 明文参数，不含缩进/换行——fmt 重排不误伤）
+        assert!(
+            prod.contains(".encrypt_in_place(nonce, &[], &mut plaintext)"),
+            "加密实现必须走 encrypt_in_place（原地 + tag 自动追加）"
+        );
+        assert!(
+            !prod.contains("encrypt_in_place_detached"),
+            "deprecated 的 encrypt_in_place_detached 不得复活（AeadInOut::encrypt_in_place 单源）"
+        );
+        // copy 版 = 薄包装（体内只有 to_vec 转发，不得重现头部拼接）
+        assert!(
+            prod.contains("encrypt_bytes_in_place(plaintext.to_vec(), master_key)"),
+            "copy 版 encrypt_bytes 必须是 in-place 版的薄包装（双份头部拼接 = 格式漂移温床）"
+        );
+        let n_header = prod.matches("out.extend_from_slice(BINARY_MAGIC)").count();
+        assert_eq!(n_header, 1, "SBEN1 头部拼接必须单源（实际 {n_header} 处）");
+
+        // 备份钩子：明文必须 move 进去（&plaintext 引用形态 = 2× 峰值复辟）
+        let bsrc = include_str!("../service/sys_backup_service.rs");
+        let bprod = bsrc.split("#[cfg(test)]").next().unwrap_or(bsrc);
+        assert!(
+            bprod.contains("encrypt_bytes_in_place(plaintext, &key)"),
+            "备份加密钩子必须 move 明文进 in-place 版（峰值 1×）"
+        );
+        assert!(
+            !bprod.contains("encrypt_bytes(&plaintext"),
+            "加密钩子不得退回 copy 版引用形态（2× 峰值）"
+        );
     }
 
     /// 空文件与单字节文件的边界（dump_empty 挡在 create 层，但加密函数自身必须

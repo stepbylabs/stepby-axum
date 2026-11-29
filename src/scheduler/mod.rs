@@ -2516,6 +2516,36 @@ async fn cleanup_expired_logs_inner(
         }
     }
 
+    // b405：AI 历史窗口的存量收敛（b404 写入路径裁剪的补充通道）。
+    //
+    // 写入后裁剪（save_history）只在该用户下次写入时生效——不再写入的用户
+    // （离职/停用）存量永不清理，窗口上限对它们是空头支票。每日清理轮按
+    // GROUP BY 找超窗组、逐组复用同一裁剪实现（ai::service 单源）。组数帽
+    // 500 防单轮拖爆（清理轮整体有 600s 超时），超出的组下轮继续渐进收敛；
+    // `[ai].history_max_per_user = 0`（窗口禁用）时整类跳过——与管理端"保留
+    // 无限历史"的意图一致，不记失败。
+    let ai_max = config.ai.history_max_per_user;
+    if ai_max > 0 {
+        match crate::ai::service::trim_all_history_windows(&db, ai_max, 500).await {
+            Ok((groups, deleted)) => {
+                tracing::info!(
+                    "cleanup_expired_logs: AI 历史窗口收敛 {} 组、删除 {} 条（每用户保留 {} 条）",
+                    groups,
+                    deleted,
+                    ai_max
+                );
+            }
+            Err(e) => {
+                tracing::error!("cleanup_expired_logs: AI 历史窗口收敛失败: {}", e);
+                failures.push(format!("AI 历史: {e}"));
+            }
+        }
+    } else {
+        tracing::info!(
+            "cleanup_expired_logs: AI 历史窗口收敛已禁用（[ai].history_max_per_user = 0，窗口关闭）"
+        );
+    }
+
     // 按日轮转日志**文件**（app.log.YYYY-MM-DD）按保留期清理（b384 第六类）。
     //
     // 背景：tracing_appender::rolling::daily 只新建不删除，logs/ 目录此前
@@ -2827,13 +2857,13 @@ mod tests {
 
     /// 形状锁：内层每类清理的 Err/失败臂都必须各自 push 到 failures，且末尾走 retention_outcome；
     /// 少一处 push（改回只打日志）或缺 outcome 调用 ⇒ 本测试红（防回归成恒 Ok）。
-    /// 当前九臂 = 七类 DB 清理（操作/登录/调度/前端埋点/变更留痕/消息发送/推送记录）
+    /// 当前十臂 = 八类 DB 清理（操作/登录/调度/前端埋点/变更留痕/消息发送/推送记录/AI 历史）
     /// 加上日志文件两条臂（目录级 I/O 失败 + 单文件删除失败计数）：后两臂语义不同
     /// （整类失败 vs 可重试的部分失败），都必须登记。
     ///
     /// **b400 修正**：b397（调度日志）/ b398（推送记录）各加了一类子清理，本锁的计数与
     /// 文案没跟着改 ⇒ 自那两批起本测试恒红。这正是"新增一类清理必须同批改计数锁"的
-    /// 反例，计数与清单同批维护。
+    /// 反例，计数与清单同批维护。**b405 延续**：AI 历史窗口收敛（第十臂）同批改 10。
     #[test]
     fn cleanup_inner_every_err_arm_records_failure_and_folds_outcome() {
         let pv = production_view();
@@ -2846,8 +2876,17 @@ mod tests {
         let body = &pv[inner..tail];
         let push_count = body.matches("failures.push(").count();
         assert_eq!(
-            push_count, 9,
-            "九臂登记：七类 DB 清理（oper_log/logininfor/job_log/frontend_error/audit_change/msg_send/web_hook_log）各 1 处 + 日志文件 2 处（目录级 + 文件级），实际 {push_count} 处"
+            push_count, 10,
+            "十臂登记：八类 DB 清理（oper_log/logininfor/job_log/frontend_error/audit_change/msg_send/web_hook_log/ai_history）各 1 处 + 日志文件 2 处（目录级 + 文件级），实际 {push_count} 处"
+        );
+        // b405：AI 历史收敛必须在清理轮内且读同一个配置键（挪走/换键 = 窗口口径分裂）
+        assert!(
+            body.contains("trim_all_history_windows(&db, ai_max, 500)"),
+            "AI 历史窗口收敛必须经 ai::service 单源函数（内联 SQL = 双份漂移）"
+        );
+        assert!(
+            body.contains("config.ai.history_max_per_user"),
+            "AI 历史收敛必须读 [ai].history_max_per_user（窗口口径与写入路径同源）"
         );
         assert!(
             body.contains("retention_outcome(&failures)"),
