@@ -2478,11 +2478,19 @@ async fn cleanup_expired_logs_inner(
     // 共用同一份格式判据）；retention_days=0 = 管理员显式禁用（不记失败）。
     // 日期口径：文件名日期是 UTC（tracing_appender 内部用 UTC），today 取
     // Utc::now().date_naive() 同源。
-    match crate::common::log_file::cleanup_expired_log_files(
-        &config.log.file_path,
-        config.log.file_retention_days,
-        chrono::Utc::now().date_naive(),
-    ) {
+    // b387：同步 FS（read_dir/remove_file 遍历目录）**必须丢进 blocking 池**
+    // ——清理体每天最多跑一次看似无害，但目录条目多时（外置日志目录混入
+    // 其它文件）read_dir 会阻塞 Tokio worker（rust_hygiene_scan
+    // fs_outside_blocking 判据点名；与 :826 chunk_cleanup 同模式）。
+    let log_dir = config.log.file_path.clone();
+    let retention = config.log.file_retention_days;
+    let today = chrono::Utc::now().date_naive();
+    let cleanup_result = tokio::task::spawn_blocking(move || {
+        crate::common::log_file::cleanup_expired_log_files(&log_dir, retention, today)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("日志文件清理任务 panic: {e}")));
+    match cleanup_result {
         Ok(None) => {
             tracing::info!(
                 "cleanup_expired_logs: 日志文件清理已禁用（[log].file_retention_days = 0）"
@@ -2793,6 +2801,15 @@ mod tests {
         assert!(
             body.contains("retention_outcome(&failures)"),
             "内层末尾必须经 retention_outcome 折叠结局（改回恒 Ok 会让补跑/metric 成死代码）"
+        );
+        // b387：第六类（日志文件）的同步 FS 清理体必须经 spawn_blocking 调用
+        // （rust_hygiene_scan 的 fs_outside_blocking 判据是**定义级**——同步 fn
+        // 内的 read_dir/remove_file 恒命中，调用方是否包 blocking 池它看不见，
+        // 由本断言钉住；移除包装 = Tokio worker 被目录遍历阻塞 = 豁免理由失真）。
+        assert!(
+            body.contains("tokio::task::spawn_blocking")
+                && body.contains("cleanup_expired_log_files"),
+            "第六类日志文件清理必须经 blocking 池调用（调用方契约由豁免表理由声明，本断言钉实现——判据字面量必须比本函数任何生产注释更具体，防自吞）"
         );
         // b285：外层两条结局必须传白名单接受的 status（"0"/"1"，与 sys_job_log 同口径）。
         // 旧形状锁只查 `"failed"` 字面量存在——传 "failed"/"success" 时字面量在、但
