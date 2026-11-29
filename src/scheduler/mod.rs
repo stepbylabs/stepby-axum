@@ -2378,6 +2378,27 @@ async fn cleanup_expired_logs_inner(
         }
     }
 
+    // b397：job_log——调度日志此前无自动保留期清理（只有管理端手动删/清空），
+    // 高频任务（每分钟）一年约 52 万行无限增长。与登录日志同族（运维观测数据，
+    // 价值半衰期一致）复用同一 retention_days；无防篡改链，直接按期删除。
+    // 直调 repository 而非 SysJobService：后者的构造签名依赖 Arc<JobScheduler>
+    // （调度器本体），清理轮在调度器内部，拉进来是循环依赖。
+    let job_log_repo = crate::repository::sys_job_log::SysJobLogRepository::new(db.clone());
+    let cutoff = crate::common::datetime::now_naive() - chrono::Duration::days(retention_days);
+    match job_log_repo.delete_older_than(cutoff, None).await {
+        Ok(affected) => {
+            tracing::info!(
+                "cleanup_expired_logs: 清理调度日志 {} 条（保留 {} 天）",
+                affected.rows_affected,
+                retention_days
+            );
+        }
+        Err(e) => {
+            tracing::error!("cleanup_expired_logs: 清理调度日志失败: {}", e);
+            failures.push(format!("调度日志: {e}"));
+        }
+    }
+
     // frontend_error：前端错误/性能埋点按独立短保留期清理（批五十四）
     //
     // 背景：service 层 clean() 此前为死方法（零调用点）——e2e 实测 10 天堆积

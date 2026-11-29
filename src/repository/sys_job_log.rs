@@ -151,6 +151,23 @@ impl SysJobLogRepository {
         query.exec(self.base.db()).await
     }
 
+    /// b397：删除早于 cutoff 的调度日志行（保留期清理，tenant_scope=None = 平台视角全量）
+    ///
+    /// 与 [`Self::clean_all`] 的区别：保留期清理按 create_time 截断（运维观测数据的价值
+    /// 半衰期），清空按钮按全表。后台清理任务无操作人上下文，走平台视角（与
+    /// logininfor/oper_log 的保留期清理同口径）。
+    pub async fn delete_older_than(
+        &self,
+        cutoff: chrono::NaiveDateTime,
+        tenant_scope: Option<i64>,
+    ) -> Result<DeleteResult, DbErr> {
+        let mut query = SysJobLog::delete_many().filter(Column::CreateTime.lt(cutoff));
+        if let Some(tid) = tenant_scope {
+            query = query.filter(Column::TenantId.eq(tid));
+        }
+        query.exec(self.base.db()).await
+    }
+
     /// G-09 运行报表：窗口内调度日志行（应用层聚合的数据源）
     ///
     /// 只取报表聚合所需列的完整 Model（ORM Select 语义），窗口过滤在 DB 侧完成
@@ -175,5 +192,106 @@ impl SysJobLogRepository {
             .limit(max_rows)
             .all(self.base.db())
             .await
+    }
+}
+
+#[cfg(test)]
+mod delete_older_than_tests {
+    use super::*;
+    use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
+
+    /// 构造一行调度日志（create_time 显式给——被测函数按它过滤）
+    async fn seed(
+        db: &DatabaseConnection,
+        job_log_id: i64,
+        tenant_id: i64,
+        create_time: NaiveDateTime,
+    ) {
+        let am = ActiveModel {
+            job_log_id: Set(job_log_id),
+            tenant_id: Set(tenant_id),
+            job_name: Set(format!("job-{job_log_id}")),
+            job_group: Set("DEFAULT".to_string()),
+            invoke_target: Set("test.target".to_string()),
+            job_message: Set(None),
+            status: Set(Some("1".to_string())),
+            exception_info: Set(None),
+            duration_ms: Set(None),
+            create_time: Set(Some(create_time)),
+            ..Default::default()
+        };
+        am.insert(db).await.unwrap();
+    }
+
+    /// b397 行为判据（真实迁移 schema + 真实 DB）：只删早于 cutoff 的行，
+    /// 边界行（恰好等于 cutoff）保留（`lt` 严格小于——与 logininfor 的
+    /// delete_older_than 同谓词口径）。
+    #[tokio::test]
+    async fn deletes_only_rows_older_than_cutoff() {
+        let db = crate::repository::test_support::migrated_db().await.unwrap();
+        let repo = SysJobLogRepository::new(db.clone());
+
+        let now = chrono::Utc::now().naive_utc();
+        let old = now - chrono::Duration::days(100);
+        let edge = now - chrono::Duration::days(90); // 恰好等于 cutoff（retention=90）
+        let fresh = now - chrono::Duration::days(1);
+        seed(&db, 1, 1, old).await;
+        seed(&db, 2, 1, edge).await;
+        seed(&db, 3, 1, fresh).await;
+
+        let cutoff = now - chrono::Duration::days(90);
+        let result = repo.delete_older_than(cutoff, None).await.unwrap();
+        assert_eq!(result.rows_affected, 1, "只删严格早于 cutoff 的 1 行");
+
+        // 幸存集合 = {edge, fresh}（严格 lt 语义：边界行保留）
+        let survivors = SysJobLog::find().all(&db).await.unwrap();
+        let mut ids: Vec<i64> = survivors.iter().map(|m| m.job_log_id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![2, 3], "边界行与新鲜行必须幸存");
+    }
+
+    /// 租户过滤分支：Some(tid) 只删本租户的过期行（平台清理任务用 None，
+    /// 但谓词本身的多租户面必须被钉住——TENANT_FILTER 矩阵的调用方自查面）。
+    #[tokio::test]
+    async fn tenant_scope_filters_the_delete() {
+        let db = crate::repository::test_support::migrated_db().await.unwrap();
+        let repo = SysJobLogRepository::new(db.clone());
+
+        let old = chrono::Utc::now().naive_utc() - chrono::Duration::days(100);
+        seed(&db, 10, 1, old).await;
+        seed(&db, 11, 2, old).await;
+
+        let cutoff = chrono::Utc::now().naive_utc();
+        let result = repo.delete_older_than(cutoff, Some(1)).await.unwrap();
+        assert_eq!(result.rows_affected, 1, "只删租户 1 的过期行");
+
+        let survivors = SysJobLog::find().all(&db).await.unwrap();
+        assert_eq!(survivors.len(), 1);
+        assert_eq!(survivors[0].tenant_id, 2, "租户 2 的行必须幸存");
+    }
+
+    /// b397 形状锁：清理轮必须包含 job_log 分支且复用同一 retention_days。
+    ///
+    /// 立案事实：调度日志此前只有管理端手动删/清空，无自动保留期清理（对比
+    /// oper/logininfor/frontendError 三类都有每日清理）——高频任务一年 52 万行
+    /// 无限增长。本锁钉住"清理轮的第五类子清理"不被后续重构悄悄删掉。
+    #[test]
+    fn b397_cleanup_round_includes_job_log_branch() {
+        let src = include_str!("../scheduler/mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            prod.contains("job_log_repo.delete_older_than(cutoff, None)"),
+            "保留期清理轮必须包含调度日志分支（无限增长表回归）"
+        );
+        // 复用同一 retention_days（不得另开独立键造成口径分裂）
+        assert!(
+            prod.contains("chrono::Duration::days(retention_days)"),
+            "调度日志清理必须复用 sys_log.retention_days（同一保留语义）"
+        );
+        // 失败必须进 failures 折叠（b187：子清理失败不得静默吞掉）
+        assert!(
+            prod.contains("清理调度日志失败"),
+            "调度日志清理失败必须进 failures 折叠（整轮结局按失败处理）"
+        );
     }
 }
