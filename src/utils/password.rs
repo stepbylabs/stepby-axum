@@ -332,6 +332,31 @@ fn verify_legacy_md5(password: &str, hashed: &str) -> bool {
     constant_time_eq(computed.as_bytes(), hashed.as_bytes())
 }
 
+/// 初始管理员（user_id=1）种子密码的旧式 MD5 哈希字面量（明文即弱口令
+/// 黑名单里的 `admin123`，见 migration m20250711_000001 的 insert_sys_user）。
+///
+/// 用途（b386）：启动期判定 admin 是否**仍在使用初始凭据**——判定为真才在
+/// 启动日志打印默认账号密码（真实风险提示）；管理员已改密（Argon2 PHC 串
+/// 或其它任意非种子哈希）后**不得**再打印任何凭据——旧实现无条件打印
+/// "admin / admin123"，已改密部署的启动日志长期留存一条与事实相反的
+/// 凭据提示（拿到日志只读权限的人会去试这个过期提示，未改密的部署则
+/// 直接泄露生产超管口令）。
+///
+/// **单一事实源问题**：该字面量的"出生地"在 migration crate 的种子 SQL 里，
+/// 本常量是使用方副本——两份由
+/// `tests::initial_admin_hash_matches_migration_seed`（读 migration 源码抽
+/// 字面量对比）钉住，漂移即红。
+pub const INITIAL_ADMIN_PASSWORD_HASH: &str = "ba976d23f6d1012cfe81ceb960a1058c";
+
+/// 判定某密码哈希是否等于初始管理员种子哈希（启动期提示用）。
+///
+/// 用精确等值而非"MD5 形态"判定：管理员改密后的新哈希是 Argon2 PHC 串，
+/// 与 32-hex 完全不同形；旧 MD5 主动升级链路改的也是新哈希。唯一等值
+/// 情形 = 密码从未修改。
+pub fn is_initial_admin_hash(hashed: &str) -> bool {
+    hashed == INITIAL_ADMIN_PASSWORD_HASH
+}
+
 /// 恒定时间字节比较
 ///
 /// 无论内容是否相同，比较耗时仅取决于较短字符串的长度，
@@ -357,6 +382,45 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// b386：常量与 migration 种子字面量的一致性锁——INITIAL_ADMIN_PASSWORD_HASH
+    /// 是使用方副本（出生地在 migration crate 的种子 SQL），两份漂移会让启动期
+    /// "是否仍在用初始凭据"判定失真（改种子不改编译期常量 ⇒ 已改密部署被误报
+    /// "未改密"或反之）。本测试读 migration 源码断言包含该字面量。
+    #[test]
+    fn initial_admin_hash_matches_migration_seed() {
+        let manifest = std::path::PathBuf::from(
+            std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string()),
+        );
+        let seed_rs = manifest
+            .join("migration")
+            .join("src")
+            .join("migrations")
+            .join("m20250711_000001_init.rs");
+        let text = std::fs::read_to_string(&seed_rs)
+            .unwrap_or_else(|e| panic!("读种子迁移源码失败 {}: {e}", seed_rs.display()));
+        assert!(
+            text.contains(INITIAL_ADMIN_PASSWORD_HASH),
+            "种子迁移源码必须包含 INITIAL_ADMIN_PASSWORD_HASH 字面量 {INITIAL_ADMIN_PASSWORD_HASH}——若种子哈希已更新，必须同步修改 utils/password.rs 常量与本测试"
+        );
+        assert!(
+            is_initial_admin_hash(INITIAL_ADMIN_PASSWORD_HASH),
+            "常量自反性失效"
+        );
+    }
+
+    /// 判定语义：精确等值（改密后的 Argon2 PHC 串 / 任意其它串都不算初始凭据）
+    #[test]
+    fn is_initial_admin_hash_is_exact_equality() {
+        assert!(is_initial_admin_hash(INITIAL_ADMIN_PASSWORD_HASH));
+        assert!(!is_initial_admin_hash(""));
+        let argon2_like = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$rest";
+        assert!(!is_initial_admin_hash(argon2_like));
+        // 大小写敏感（精确等值语义必须钉住：库里不会出现大写变形，等值判定不宽容）
+        assert!(!is_initial_admin_hash(
+            &INITIAL_ADMIN_PASSWORD_HASH.to_uppercase()
+        ));
+    }
 
     #[test]
     fn test_encrypt_and_verify_argon2() {

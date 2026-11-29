@@ -9,7 +9,10 @@ use crate::service::IpLocationService;
 use crate::shared_store::SharedStore;
 use crate::state::AppState;
 use crate::utils::ip_location::IpLocator;
-use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait, QueryFilter,
+    Statement,
+};
 use std::sync::Arc;
 
 /// 初始化编排模块
@@ -102,6 +105,36 @@ async fn table_exists(db: &DatabaseConnection, table: &str) -> anyhow::Result<bo
         }
     };
     Ok(n > 0)
+}
+
+/// b386：启动访问提示**条件化**——仅当 admin（user_id=1，未软删）仍在使用
+/// 初始种子凭据时才打印默认账号密码（带强改密提示）；管理员已改密后
+/// 不得再打印任何凭据（旧实现无条件打印 "admin / admin123"：已改密部署
+/// 的启动日志长期留存与事实相反的凭据提示，未改密部署则直接把生产超管
+/// 口令写进长期留存的日志文件——b384 之后该文件还有保留期清理，泄露窗口
+/// 是整个保留期而非进程生命周期）。查询失败按无信息处理（宁可不提示
+/// 也不凭空印出一个可能与事实不符的口令）。
+async fn log_startup_access_hint(db: &DatabaseConnection, host: &str, port: u16) {
+    let queried = crate::entity::sys_user::Entity::find_by_id(1i64)
+        .filter(crate::entity::sys_user::Column::DelFlag.eq("0"))
+        .one(db)
+        .await;
+    let state = match queried {
+        Ok(Some(user)) => user
+            .password
+            .as_deref()
+            .map(crate::utils::password::is_initial_admin_hash),
+        _ => None,
+    };
+    match state {
+        Some(true) => tracing::info!(
+            "访问地址 http://{}:{} ｜ 默认账号 admin / admin123（初始凭据尚未修改：公网部署必须先登录改密）",
+            host,
+            port
+        ),
+        Some(false) => tracing::info!("访问地址 http://{}:{} ｜ 管理员凭据已自定义", host, port),
+        None => tracing::info!("访问地址 http://{}:{}", host, port),
+    }
 }
 
 /// 跑 `Migrator::up` 并**断言跑完**（b284）。
@@ -880,11 +913,7 @@ impl AppInitializer {
         ));
 
         tracing::info!("=== stepby-axum 初始化完成 ===");
-        tracing::info!(
-            "访问地址 http://{}:{} ｜ 默认账号 admin / admin123，请尽快登录后台修改密码",
-            server_host,
-            server_port
-        );
+        log_startup_access_hint(&state.db, &server_host, server_port).await;
         // G-11 第二档启动恢复：sys.upload.backend 持久化档位与出厂档不同时，
         // 重新装载热切换运行档（失败回落出厂档，不阻断启动）
         if let Some(hot) = state
