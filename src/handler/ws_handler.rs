@@ -372,10 +372,19 @@ pub async fn ws_handler(
             s.split(',').next().map(|p| p.trim().to_string())
         });
 
+    // b388：入站帧/消息大小上限。axum（tokio-tungstenite）默认 max_message_size
+    // = 64MiB、max_frame_size = 16MiB——服务端收到大帧会把整帧读进缓冲再交给
+    // 处理循环，而本端点入站语义只有 4 字节心跳 "ping"（其余消息一律忽略），
+    // 64MiB 默认值等于允许认证用户以 20 连接（MAX_WS_CONN_PER_USER）× 64MiB
+    // 的量级做内存放大。钉 4KiB：合法客户端心跳余量 1000+ 倍，异常大帧在
+    // tungstenite 层直接断连（不进处理循环）。
+    const WS_INBOUND_MAX_FRAME_BYTES: usize = 4 * 1024;
     let upgrade = match protocols {
         Some(p) => ws.protocols([p]),
         None => ws,
-    };
+    }
+    .max_frame_size(WS_INBOUND_MAX_FRAME_BYTES)
+    .max_message_size(WS_INBOUND_MAX_FRAME_BYTES);
 
     Ok(upgrade.on_upgrade(move |socket| {
         handle_ws(socket, state, user_id, user_name, tenant_id, token_exp)
@@ -883,6 +892,29 @@ mod tests {
             }
         }
         gaps
+    }
+
+    /// b388：WS 升级链必须显式钉入站帧/消息上限——axum（tokio-tungstenite）默认
+    /// 64MiB/16MiB，而本端点入站语义只有 4 字节心跳；上限被拆除（重构时链式调用
+    /// 重排丢方法）= 认证用户可按 20 连接 × 64MiB 做内存放大。判据只允许住在
+    /// 升级构造段（ 之后的链上），两方法缺一即红。
+    #[test]
+    fn ws_upgrade_pins_inbound_frame_limits() {
+        let f = prod_scan::prod_file("src/handler/ws_handler.rs", &Scan::default());
+        let view = f.text();
+        let anchor_idx = view
+            .find("ws.protocols([p])")
+            .unwrap_or_else(|| panic!("升级构造段锚点丢失（protocols 回显被改名/搬走）"));
+        // 锚点之后的 600 字符窗口必须覆盖两条上限配置（链式方法紧随其后）
+        let window = &view[anchor_idx..(anchor_idx + 600).min(view.len())];
+        assert!(
+            window.contains(".max_frame_size("),
+            "WS 升级链必须保留 .max_frame_size( 上限配置（防认证用户大帧内存放大，b388）"
+        );
+        assert!(
+            window.contains(".max_message_size("),
+            "WS 升级链必须保留 .max_message_size( 上限配置（防认证用户大帧内存放大，b388）"
+        );
     }
 
     /// 真文件必须干净，三种缺陷形状必须各自被抓（合成双向，⑥）。
