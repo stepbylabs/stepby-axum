@@ -292,4 +292,29 @@ async fn it_clean_partial_or_blank_range_never_wipes_table() {
         Some(total_before),
         "拒绝/空范围路径之后记录数必须不变，实际: {after}"
     );
+
+    // 3. 前端真实线格式：axios 把 `addDateRange` 的嵌套对象序列化成
+    //    `params[beginTime]=…&params[endTime]=…`（方括号经 %5B/%5D 编码）。
+    //    只测扁平键会漏掉 alias 断裂——那样前端"按范围清理"永远走保留期分支。
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::DELETE,
+            "/monitor/frontendError/clean?params%5BbeginTime%5D=2000-01-01&params%5BendTime%5D=2000-01-02",
+            None,
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "嵌套 params[beginTime]/params[endTime] 必须被识别为区间: {v}"
+    );
+    assert_eq!(
+        v["code"], 200,
+        "嵌套区间参数业务码必须 200（alias 断裂会退化成保留期清理）: {v}"
+    );
+    assert_eq!(
+        v["data"]["affected"].as_i64(),
+        Some(0),
+        "过去范围应删 0 条: {v}"
+    );
 }
