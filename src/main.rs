@@ -133,19 +133,38 @@ async fn async_main() -> anyhow::Result<()> {
     // ② 本层超时兜底——若有顽固连接（写卡死在半开 socket 等）仍未退出，超时后强制
     //    收敛保证进程必然退出。兜底值 = WS 写超时 10s + Close 应答余量 20s（正常路径
     //    WS 臂在信号后秒级退出，超时只在异常路径生效）。
-    let serve_fut = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(stepby_axum::common::shutdown::shutdown_signal());
+    //
+    // b411 修正：这个预算**只能从"信号到达"起算**。此前写成
+    // `tokio::time::timeout(30s, serve_fut)`，而 `tokio::time::timeout` 从**创建**起计时
+    // ⇒ 进程启动满 30 秒必然走进"drain 超时"分支被强制退出（服务每 30s 自杀一次，
+    // 且日志写"服务已优雅关闭"，看起来完全正常；只有长于 30 秒的链路能看见）。
+    // 现在两阶段由 `common::shutdown::serve_with_drain_timeout` 承担，并配真实 socket 判据。
+    // `WithGracefulShutdown` 只实现 `IntoFuture`（不是 `Future`），先 await 成 future
+    // 再交给收敛器——收敛器需要**同一个** future 在两个阶段里各 poll 一次。
+    let serve_fut = async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(stepby_axum::common::shutdown::shutdown_signal())
+        .await
+    };
 
     const SERVE_DRAIN_TIMEOUT_SECS: u64 = 30;
-    match tokio::time::timeout(Duration::from_secs(SERVE_DRAIN_TIMEOUT_SECS), serve_fut).await {
-        Ok(Ok(())) => tracing::info!("HTTP 服务已停止（连接全部优雅收敛）"),
-        Ok(Err(e)) => return Err(e.into()),
-        Err(_) => tracing::warn!(
-            "HTTP 服务 drain 超时（>{SERVE_DRAIN_TIMEOUT_SECS}s，存在未收敛的连接），强制退出"
+    match stepby_axum::common::shutdown::serve_with_drain_timeout(
+        serve_fut,
+        stepby_axum::common::shutdown::subscribe(),
+        Duration::from_secs(SERVE_DRAIN_TIMEOUT_SECS),
+    )
+    .await
+    {
+        Ok(stepby_axum::common::shutdown::DrainOutcome::Converged) => {
+            tracing::info!("HTTP 服务已停止（连接全部优雅收敛）")
+        }
+        Ok(stepby_axum::common::shutdown::DrainOutcome::ForcedAfterTimeout) => tracing::warn!(
+            "HTTP 服务 drain 超时（信号后 >{SERVE_DRAIN_TIMEOUT_SECS}s，存在未收敛的连接），强制退出"
         ),
+        Err(e) => return Err(e.into()),
     }
 
     // 优雅关闭调度器（P0-R81-020）

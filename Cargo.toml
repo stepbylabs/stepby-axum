@@ -272,6 +272,9 @@ name = "hot_paths"
 harness = false
 
 [dev-dependencies]
+# b411：停机 drain 预算的**确定性**判据需要暂停时钟（`tokio::time::advance`）——
+# "预算从信号起算而非从启动起算"这条只能靠虚拟时间证伪：真实等待 30s 的用例没人会在门禁里跑。
+tokio = { version = "1", features = ["test-util"] }
 # 用于引入 MigratorTrait（测试直接调用 Migrator::up），仅测试使用
 sea-orm-migration = { version = "2.0", features = ["runtime-tokio-rustls", "sqlx-sqlite"] }
 # WebSocket 实时通知链路集成测试：真实 TCP + WS 客户端握手/收包（补 M7 0% 覆盖）
