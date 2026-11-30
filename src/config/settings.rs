@@ -1923,6 +1923,21 @@ pub struct BackupConfig {
     /// 轮换过渡期旧密钥（可选，k0；仅用于解密旧密钥加密的存量备份）
     #[serde(default)]
     pub encryption_key_previous: String,
+    /// 租户数据包（`backup_type = 'tenant_export'`）自动保留份数。
+    ///
+    /// `0`（默认）= **不自动清理**，与改造前逐字节等价——租户数据包是合规留档，
+    /// 删不删必须由部署方显式决定（AGENTS："关闭态即安全态"，默认值 = 现状）。
+    ///
+    /// 为什么需要这个开关（b420 立案）：整库备份有 `RETAIN_SUCCESS_BACKUPS` 份数轮转，
+    /// 而 `tenant_export` **被明确排除在轮转之外**（留档语义），于是它是全仓唯一
+    /// "只增不减"的备份产物：每次导出一个租户几十~几百 MB 的 JSON，一年几十次就是
+    /// GB 级占用，且清理路径只有"管理端逐条手删"。能力缺口在"没有任何自动收敛手段"，
+    /// 不在"默认删得太凶"——所以给配置而不是改默认。
+    ///
+    /// 与 `RETAIN_SUCCESS_BACKUPS` 的区别：那个是常量（整库备份必须留底，数量固定），
+    /// 这个是部署方对自己留档策略的决定（不同行业合规周期不同），必须可配。
+    #[serde(default)]
+    pub tenant_export_retain_count: usize,
 }
 
 impl Default for BackupConfig {
@@ -1931,6 +1946,7 @@ impl Default for BackupConfig {
             encryption: default_backup_encryption_mode(),
             encryption_key: String::new(),
             encryption_key_previous: String::new(),
+            tenant_export_retain_count: 0,
         }
     }
 }

@@ -33,6 +33,7 @@ pub const KNOWN_CONFIG_PATHS: &[&str] = &[
     "backup.encryption",
     "backup.encryption_key",
     "backup.encryption_key_previous",
+    "backup.tenant_export_retain_count",
     "cache.gc_interval_secs",
     "cache.mode",
     "config_enc_key",

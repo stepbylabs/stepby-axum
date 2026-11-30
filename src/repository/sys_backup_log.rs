@@ -129,6 +129,28 @@ impl SysBackupLogRepository {
         Ok(rows.into_iter().skip(keep).map(|r| r.backup_id).collect())
     }
 
+    /// 查询超出保留数量的 `success` **租户数据包** ID 列表（倒序，跳过最新 keep 条）。
+    ///
+    /// b420：`tenant_export` 被 `find_excess_success_ids` 明确排除（留档语义），于是它
+    /// 成了全仓唯一只增不减的备份产物——每次导出几十~几百 MB，清理只有"逐条手删"。
+    /// 本方法给配置化的收敛手段（`[backup].tenant_export_retain_count`，默认 0 = 不清理）。
+    ///
+    /// 与整库备份**分池计数**而不是混在一起：两者的保留语义不同（整库要留底若干代，
+    /// 数据包要按合规周期留档），混池会让"导一次数据包挤掉一份整库备份"——那是最坏的
+    /// 交叉影响：留档动作导致可恢复性下降。
+    ///
+    /// 仍只收 `success`：`running` 正在写、`failed` 无落盘文件（`export_tenant_package`
+    /// 失败时同样走唯一的半份产物清理出口），都不该进删除清单。
+    pub async fn find_excess_tenant_export_ids(&self, keep: usize) -> Result<Vec<i64>, DbErr> {
+        let rows = SysBackupLog::find()
+            .filter(Column::BackupType.eq("tenant_export"))
+            .filter(Column::Status.eq("success"))
+            .order_by_desc(Column::BackupId)
+            .all(self.base.db())
+            .await?;
+        Ok(rows.into_iter().skip(keep).map(|r| r.backup_id).collect())
+    }
+
     /// 查出「卡在 running」且创建时间早于 `before` 的备份日志（b73 启动期收敛用）。
     ///
     /// 为什么需要：`create_backup` 先插一条 `status='running'` 的占位行，再由子进程写终态。

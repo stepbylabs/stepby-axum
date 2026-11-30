@@ -287,6 +287,12 @@ file_retention_days = 30
 # encryption = "off"    # off（默认，dump 明文落盘）| aes256gcm（AES-256-GCM 整块加密）
 # encryption_key = ""   # 加密开启时必填：≥32 随机字符（与 CONFIG_ENC_KEY 同强度标准，弱/占位密钥启动期拒绝）
 # encryption_key_previous = ""  # 轮换过渡期旧密钥（可选）：换 key 后配置旧值，存量旧密钥备份仍可恢复；迁移完成后清空
+# 租户数据包（backup_type = tenant_export）自动保留份数（b420）。
+#   0 = 不自动清理（默认，与改造前完全一致）；>0 = 每次导出成功后 + 每日 03:00 清理任务
+#   各保留最近 N 份成功数据包（文件 + 日志行一起删，走与手动删除相同的路径校验）。
+#   整库备份的份数轮转（manual/auto，固定保留最近 10 份）是**另一个池**，不受本项影响。
+#   数据包是合规留档，删不删由部署方决定——所以给配置而不改默认。
+# tenant_export_retain_count = 0
 
 [sys_log]
 # 日志保留策略（批次十九，启动时只读配置；整段缺省 = retention_days=90 / retention_mode=delete，

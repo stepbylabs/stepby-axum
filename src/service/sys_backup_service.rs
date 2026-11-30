@@ -133,6 +133,9 @@ impl From<&BackupLogQueryDto> for PageDomain {
 pub struct BackupCreateVo {
     pub backup_id: i64,
     pub file_name: String,
+    /// b420：**对外只回传文件名**——与 `entity::sys_backup_log::Model.file_path` 同一口径。
+    /// 创建响应曾直接回传 `\\?\D:\…\backups\2026….db`，把部署目录交给客户端。
+    #[serde(serialize_with = "crate::common::redact::serialize_file_name_only")]
     pub file_path: String,
     pub file_size: i64,
 }
@@ -1453,12 +1456,60 @@ impl SysBackupService {
         ok_am.file_size = Set(file_size);
         let log_model = self.backup_repo.update(ok_am).await?;
 
+        // 与整库备份对称：导出成功后按配置收敛旧数据包（fail-open，不影响本次导出）。
+        // 默认 `tenant_export_retain_count = 0` ⇒ 本方法立即返回，行为与改造前一致。
+        if let Err(e) = self.cleanup_excess_tenant_exports().await {
+            tracing::warn!(
+                "租户数据包保留清理失败（不影响本次导出 backup_id={}）: {}",
+                log_model.backup_id,
+                e
+            );
+        }
+
         Ok(BackupCreateVo {
             backup_id: log_model.backup_id,
             file_name,
             file_path: file_path_str,
             file_size,
         })
+    }
+
+    /// 自动收敛超量的租户数据包（`tenant_export`）：保留最近 `tenant_export_retain_count` 份。
+    ///
+    /// 返回删除条数（0 = 未配置 / 未超量）。
+    ///
+    /// 三条安全边界（与整库轮转同源，不另立一套）：
+    /// - 配置为 0 ⇒ **不清理**（默认；租户数据包是留档，删不删由部署方决定）；
+    /// - 只收 `status = 'success'`（`running` 正在写、`failed` 无落盘文件）；
+    /// - 删除走 [`Self::delete_backups`]：复用 canonicalize 路径二次校验 + spawn_blocking，
+    ///   与手动删除同级别的安全语义（不新写一份删除实现）。
+    pub async fn cleanup_excess_tenant_exports(&self) -> Result<usize, ServiceError> {
+        self.prune_tenant_exports_to(self.config.backup.tenant_export_retain_count)
+            .await
+    }
+
+    /// [`Self::cleanup_excess_tenant_exports`] 的可显式传参版本。
+    ///
+    /// 拆出来的唯一理由：配置读取（`self.config.backup.…`）与"选谁删"这两件事必须能分别
+    /// 证伪——配置项默认值由 `BackupConfig::default()` 的单测钉住，本函数的取舍语义由
+    /// `find_excess_tenant_export_ids` 的库级单测钉住，接线由调度器形状锁钉住。
+    pub async fn prune_tenant_exports_to(&self, keep: usize) -> Result<usize, ServiceError> {
+        if keep == 0 {
+            return Ok(0);
+        }
+        let excess_ids = self.backup_repo.find_excess_tenant_export_ids(keep).await?;
+        if excess_ids.is_empty() {
+            return Ok(0);
+        }
+        tracing::info!(
+            "租户数据包保留：保留最近 {} 份，清理 {} 份过期数据包（ids 前缀 {:?}...）",
+            keep,
+            excess_ids.len(),
+            &excess_ids[..excess_ids.len().min(3)]
+        );
+        let n = excess_ids.len();
+        self.delete_backups(excess_ids).await?;
+        Ok(n)
     }
 
     /// 执行备份子进程
@@ -2790,5 +2841,220 @@ mod backup_restore_contract_tests {
             !hprod.contains("None::<"),
             "unfold state 不得塞 None 占位（guard 必须真实进 state）"
         );
+    }
+}
+
+/// 备份路径脱敏契约（b420）
+///
+/// 立案（真机取证）：`POST /system/backup` 与 `GET /system/backup/list` 的响应里
+/// `filePath` 是 `\\?\D:\Projects\stepby\stepby-axum\backups\20261201_….db`——盘符、
+/// 部署目录、Windows 扩展长度前缀全部交给客户端。而前端的下载/恢复只按 `backupId`
+/// 走（`filePath` 在 `.vue` 视图层零引用），这条字段对外价值为零、侦察价值为全部。
+///
+/// 两条出口（entity Model 的 list/info + `BackupCreateVo` 的 create）各自独立声明了
+/// `serialize_with`，任何一条漏掉都会让"另一条修好了"变成假象，所以判据必须**两条都测**。
+#[cfg(test)]
+mod path_redaction_tests {
+    use super::*;
+
+    const WIN_PATH: &str = r"\\?\D:\Projects\stepby\stepby-axum\backups\20261201_025951_d509fbc85f0f49a58942601c793b722b.db";
+    const WIN_FILE: &str = "20261201_025951_d509fbc85f0f49a58942601c793b722b.db";
+    const POSIX_PATH: &str = "/srv/stepby/backups/20261201_x.db";
+
+    /// entity Model（list/info 两条出口的载荷）
+    #[test]
+    fn backup_log_model_serializes_only_file_name() {
+        let m = SysBackupLogModel {
+            tenant_id: 0,
+            backup_id: 7,
+            file_name: WIN_FILE.to_string(),
+            file_path: WIN_PATH.to_string(),
+            file_size: 1,
+            backup_type: "manual".to_string(),
+            status: "success".to_string(),
+            error_msg: None,
+            create_by: None,
+            create_time: None,
+        };
+        let v = serde_json::to_value(&m).expect("Model 必须可序列化");
+        let fp = v["filePath"]
+            .as_str()
+            .expect("filePath 字段必须仍在（前端类型有声明）");
+        assert_eq!(fp, WIN_FILE, "Windows 绝对路径必须折叠成文件名");
+        assert!(
+            !crate::common::redact::contains_abs_path(fp),
+            "回传值不得命中绝对路径形态：{fp}"
+        );
+        // 反序列化面不受影响（serialize_with 只改出口；若有导入/回放链路仍能读原值）
+        let back: SysBackupLogModel = serde_json::from_value(v).expect("Model 必须仍可反序列化");
+        assert_eq!(back.backup_id, 7);
+    }
+
+    /// 创建响应 VO（create 出口）
+    #[test]
+    fn backup_create_vo_serializes_only_file_name() {
+        let vo = BackupCreateVo {
+            backup_id: 8,
+            file_name: "x.db".to_string(),
+            file_path: POSIX_PATH.to_string(),
+            file_size: 2,
+        };
+        let v = serde_json::to_value(&vo).expect("VO 必须可序列化");
+        assert_eq!(
+            v["filePath"].as_str(),
+            Some("20261201_x.db"),
+            "POSIX 路径同样只留末段文件名"
+        );
+    }
+
+    /// 形状锁：两条出口的 `file_path` 字段都必须声明 `serialize_with`
+    ///
+    /// 只测"当前值对不对"抓不到"有人后来删掉属性"——删掉后值又变回绝对路径，
+    /// 而只有跑真机才会发现。这里直接钉住声明形态。
+    #[test]
+    fn both_backup_path_exits_declare_serialize_with() {
+        for (label, src) in [
+            (
+                "entity/sys_backup_log.rs",
+                include_str!("../entity/sys_backup_log.rs"),
+            ),
+            (
+                "service/sys_backup_service.rs",
+                include_str!("sys_backup_service.rs"),
+            ),
+        ] {
+            let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+            assert!(
+                prod.contains(
+                    r#"serialize_with = "crate::common::redact::serialize_file_name_only""#
+                ),
+                "{label} 的 file_path 出口没挂脱敏属性 ⇒ 服务器部署目录会重新泄露给客户端"
+            );
+        }
+    }
+
+    /// `file_name_only` 的边界（无分隔符 / 尾部分隔符 / 空串）
+    #[test]
+    fn file_name_only_handles_edges() {
+        use crate::common::redact::file_name_only;
+        assert_eq!(file_name_only("x.db"), "x.db");
+        assert_eq!(file_name_only("/a/b/x.db"), "x.db");
+        assert_eq!(file_name_only(r"C:\a\b\x.db"), "x.db");
+        assert_eq!(
+            file_name_only("/a/b/"),
+            "b",
+            "尾部分隔符必须被跳过，不能返回空串"
+        );
+        assert_eq!(file_name_only(""), "<unknown>");
+    }
+}
+
+/// 租户数据包保留（b420）
+///
+/// 立案：整库备份有 `RETAIN_SUCCESS_BACKUPS` 份数轮转，而 `tenant_export` 被明确排除
+/// （留档语义）⇒ 它是全仓唯一"只增不减"的备份产物，清理手段只有"逐条手删"。
+///
+/// 判据分工（三面各自可证伪，避免"一个绿灯盖三件事"）：
+/// - **默认值面**：`BackupConfig::default().tenant_export_retain_count == 0`（现状等价）；
+/// - **取舍面**：`find_excess_tenant_export_ids` 在真实库上只挑 `tenant_export + success`，
+///   跳过最新 keep 条，`manual`/`running` 一律不进清单；
+/// - **接线面**：清理轮必须调用它，且**排在 `retention_mode=keep` 早退之前**
+///   （只判"有没有调用"抓不到顺序——b74 实证：判集合不判顺序，两种语义会静默互换）。
+#[cfg(test)]
+mod tenant_export_retention_tests {
+    use super::*;
+    use crate::repository::sys_backup_log::SysBackupLogRepository;
+    use crate::repository::test_support::migrated_db;
+
+    async fn seed_row(db: &sea_orm::DatabaseConnection, id: i64, btype: &str, status: &str) {
+        let sql = format!(
+            "INSERT INTO sys_backup_log (tenant_id, backup_id, file_name, file_path, file_size, \
+             backup_type, status, error_msg, create_by, create_time) VALUES \
+             (0, {id}, 'b420-{id}.json', '/nonexistent/b420-{id}.json', 1, '{btype}', '{status}', \
+             NULL, 'probe', '2026-12-01 00:00:00')"
+        );
+        db.execute_unprepared(&sql).await.expect("插入备份行");
+    }
+
+    #[test]
+    fn default_retain_count_is_zero_so_behaviour_is_unchanged() {
+        assert_eq!(
+            crate::config::settings::BackupConfig::default().tenant_export_retain_count,
+            0,
+            "默认必须为 0（不清理）：租户数据包是留档，自动删除必须由部署方显式开启"
+        );
+    }
+
+    #[tokio::test]
+    async fn excess_ids_only_cover_tenant_export_success() {
+        let db = migrated_db().await.expect("迁移后的临时库");
+        // 5 条成功的 tenant_export（旧→新 9101..9105）
+        for id in 9101..=9105 {
+            seed_row(&db, id, "tenant_export", "success").await;
+        }
+        // 3 条成功的整库备份：分池计数，绝不能出现在数据包清单里
+        for id in 9201..=9203 {
+            seed_row(&db, id, "manual", "success").await;
+        }
+        // 正在写的数据包：不得被收敛（否则会把另一个实例正在写的产物删掉）
+        seed_row(&db, 9106, "tenant_export", "running").await;
+        // 失败的数据包：没有落盘文件，不该进清单
+        seed_row(&db, 9107, "tenant_export", "failed").await;
+
+        let repo = SysBackupLogRepository::new(db.clone());
+        let excess = repo.find_excess_tenant_export_ids(2).await.expect("查询");
+        let mut got = excess.clone();
+        got.sort_unstable();
+        assert_eq!(
+            got,
+            vec![9101, 9102, 9103],
+            "keep=2 必须只留最新两份成功数据包（9104/9105），其余按 id 升序进清单"
+        );
+        assert!(
+            !excess.contains(&9201) && !excess.contains(&9106) && !excess.contains(&9107),
+            "manual / running / failed 一律不得进收敛清单：{excess:?}"
+        );
+
+        // 未超量 ⇒ 空清单（幂等零删除是常态，不该触发删除链路）
+        assert!(
+            repo.find_excess_tenant_export_ids(10)
+                .await
+                .expect("查询")
+                .is_empty(),
+            "keep=10 时只有 5 条成功数据包，不得产出任何删除项"
+        );
+
+        // 分池的对照：整库备份的轮转口径不受数据包影响（同库同表，两条判据互不串味）
+        let manual_excess = repo.find_excess_success_ids(2).await.expect("查询");
+        assert_eq!(
+            manual_excess.len(),
+            1,
+            "3 条 manual 保留 2 条 ⇒ 恰 1 条进轮转（若与数据包混池这里会多出 3 条）"
+        );
+    }
+
+    /// 接线 + 顺序：调度器清理轮必须调用数据包收敛，且调用点必须在 keep 早退**之前**
+    #[test]
+    fn cleanup_round_prunes_tenant_exports_before_keep_early_return() {
+        let src = include_str!("../scheduler/mod.rs");
+        let at = src
+            .find("async fn cleanup_expired_logs_inner")
+            .expect("清理轮函数必须存在（改名/搬移必须同步本锁）");
+        let body_end = src[at..].find("\n}\n").map(|i| at + i).unwrap_or(src.len());
+        let body = &src[at..body_end];
+
+        let prune_at = body
+            .find("cleanup_excess_tenant_exports")
+            .expect("清理轮必须调用租户数据包收敛 ⇒ 否则配置项是死开关");
+        let keep_at = body
+            .find("LogRetentionMode::Keep")
+            .expect("清理轮必须保留 keep 档早退（本锁需要它作为顺序基准）");
+        assert!(
+            prune_at < keep_at,
+            "数据包收敛必须排在 retention_mode=keep 早退之前：\
+             keep 是\"日志不清理\"，不该连带关掉备份产物收敛（当前顺序相反）"
+        );
+        // 正控：本锁的字符串确实分别命中两件事，不是同一个位置自比
+        assert_ne!(prune_at, keep_at, "两个判据命中了同一位置 ⇒ 锁已失效");
     }
 }

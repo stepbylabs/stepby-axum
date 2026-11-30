@@ -92,6 +92,36 @@ pub fn file_name_of(path: &std::path::Path) -> String {
         .unwrap_or_else(|| "<unknown>".to_string())
 }
 
+/// 把**文件系统路径字符串**折叠成只有文件名（`D:\a\b\x.db` → `x.db`；`/srv/db/x.db` → `x.db`）。
+///
+/// 与 [`fold_abs_paths`] 的分工：后者面向**自由文本**（错误文案/日志），把路径替换成
+/// `<path>` 占位；本函数面向**结构化响应字段**，字段语义（"是哪个文件"）必须保留，
+/// 只需要去掉目录结构。两者共用同一份"什么算绝对路径"的认知，不各写一套正则。
+///
+/// 立案（b420，真机取证）：`sys_backup_log.file_path` 原样回传
+/// `\\?\D:\Projects\stepby\stepby-axum\backups\2026….db` —— 盘符、部署目录、Windows
+/// 扩展长度前缀全部交给客户端，而前端的下载/恢复都只按 `backupId` 走
+/// （`filePath` 在 `.vue` 视图层零引用），这条字段的对外价值是零、侦察价值是全部。
+///
+/// 口径：只取最后一个分隔符之后的部分；无分隔符（已经是文件名）原样返回。
+pub fn file_name_only(path: &str) -> String {
+    path.rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or("<unknown>")
+        .to_string()
+}
+
+/// serde `serialize_with` 入口：响应体里的路径字段一律只回传文件名。
+///
+/// 挂在 entity 字段上而不是逐个 handler 手工改值，是为了让**新增出口自动继承**
+/// 脱敏（list / info / create 三条出口共用同一份 Model，手改必然漏一条）。
+pub fn serialize_file_name_only<S>(path: &str, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(&file_name_only(path))
+}
+
 // ==================== 遥测文本：查询值脱敏（b132） ====================
 //
 // 缺陷形态（开发库实测）：`sys_frontend_error.page_url` 直接存 `location.href`，

@@ -2423,18 +2423,48 @@ async fn cleanup_expired_logs_inner(
     config: &Settings,
     archive_storage: Option<Arc<dyn crate::storage::StorageBackend>>,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let mode = config.sys_log.retention_mode();
-    if mode == crate::config::settings::LogRetentionMode::Keep {
-        tracing::info!(
-            "内置任务 cleanup_expired_logs：retention_mode=keep（显式保留档），本轮跳过"
-        );
-        return Ok("retention_mode=keep（显式保留档），本轮跳过".to_string());
-    }
-    tracing::info!("内置任务 cleanup_expired_logs 开始执行：清理过期日志");
-
     // b187：收集各类清理的失败标签（各表仍独立清理、互不中断）；末尾统一折叠成结局，
     // 让外层的"失败不写标记 + metric failed + 下次补跑"重新成为活代码。
     let mut failures: Vec<String> = Vec::new();
+
+    // b420：备份产物保留收敛（租户数据包），**必须排在 `retention_mode=keep` 早退之前**。
+    //
+    // 两者的保留档位是两件事：`retention_mode=keep` 说的是"日志不清理"，而租户数据包
+    // 是导出产物（每次几十~几百 MB，此前是全仓唯一只增不减的备份产物）。把收敛写在
+    // keep 早退之后，会让"为了留日志而关掉清理"的部署顺手也关掉数据包收敛——两个开关
+    // 被一个无关字段绑架。默认 `tenant_export_retain_count = 0` ⇒ 本段是零行为变化的空转。
+    //
+    // 复用 `SysBackupService::cleanup_excess_tenant_exports`（删除走 `delete_backups`
+    // 的 canonicalize 路径校验），不另写一份删除实现。
+    {
+        let backup_service = crate::service::sys_backup_service::SysBackupService::new(
+            db.clone(),
+            std::sync::Arc::new(config.clone()),
+        );
+        match backup_service.cleanup_excess_tenant_exports().await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("cleanup_expired_logs: 清理过期租户数据包 {} 份", n),
+            Err(e) => {
+                tracing::error!("cleanup_expired_logs: 清理租户数据包失败: {}", e);
+                failures.push(format!("租户数据包保留: {e}"));
+            }
+        }
+    }
+
+    let mode = config.sys_log.retention_mode();
+    if mode == crate::config::settings::LogRetentionMode::Keep {
+        tracing::info!(
+            "内置任务 cleanup_expired_logs：retention_mode=keep（显式保留档），日志清理跳过"
+        );
+        // 数据包收敛已经跑过：若它失败，结局必须如实上报（不得被 keep 档洗成"跳过"）
+        return match retention_outcome(&failures) {
+            Ok(_) => Ok(
+                "retention_mode=keep（显式保留档），日志清理跳过（备份产物收敛已执行）".to_string(),
+            ),
+            Err(e) => Err(e.into()),
+        };
+    }
+    tracing::info!("内置任务 cleanup_expired_logs 开始执行：清理过期日志");
 
     // 清理操作日志
     let oper_log_service = crate::service::sys_oper_log_service::SysOperLogService::new(db.clone());
@@ -3001,6 +3031,9 @@ mod tests {
     /// 文案没跟着改 ⇒ 自那两批起本测试恒红。这正是"新增一类清理必须同批改计数锁"的
     /// 反例，计数与清单同批维护。**b405 延续**：AI 历史窗口收敛同批改 10。
     /// **b407 延续**：录制回放执行记录（run + 终态 task）同批改 12。
+    /// **b420 延续**：备份产物保留（租户数据包超量收敛）同批改 13。它与其它臂有一个
+    /// 结构区别——**排在 `retention_mode=keep` 早退之前**（keep 只管日志，不该连带关掉
+    /// 备份产物收敛），所以它的 push 在"日志清理"那一段之外；数量锁仍按同一函数体计数。
     #[test]
     fn cleanup_inner_every_err_arm_records_failure_and_folds_outcome() {
         let pv = production_view();
@@ -3013,8 +3046,13 @@ mod tests {
         let body = &pv[inner..tail];
         let push_count = body.matches("failures.push(").count();
         assert_eq!(
-            push_count, 12,
-            "十二臂登记：九类 DB 清理（oper_log/logininfor/job_log/frontend_error/audit_change/msg_send/web_hook_log/ai_history/replay_run_task）各 1-2 处（replay 臂 run 与 task 可独立失败故 2 处）+ 日志文件 2 处（目录级 + 文件级），实际 {push_count} 处"
+            push_count, 13,
+            "十三臂登记：九类 DB 清理（oper_log/logininfor/job_log/frontend_error/audit_change/msg_send/web_hook_log/ai_history/replay_run_task）各 1-2 处（replay 臂 run 与 task 可独立失败故 2 处）+ 日志文件 2 处（目录级 + 文件级）+ 备份产物保留 1 处（b420，排在 keep 早退之前），实际 {push_count} 处"
+        );
+        // b420：第 13 臂必须真的是"备份产物保留"，不能被换成别的臂来凑数
+        assert!(
+            body.contains("租户数据包保留"),
+            "备份产物保留臂必须登记失败标签（否则收敛失败会被洗成'本轮全成功'）"
         );
         // b407：录制回放执行记录清理必须在清理轮内复用 [sys_log].retention_days（同族口径，
         // 挪走/换键 = 保留期口径分裂），且 run 与 task 两个删除器都被接线（少一个 = 无限增长漏网）

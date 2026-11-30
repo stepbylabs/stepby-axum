@@ -22,6 +22,12 @@ pub struct Model {
     /// 备份文件名
     pub file_name: String,
     /// 备份文件绝对/相对路径
+    ///
+    /// b420：**对外只回传文件名**。此前 Model 直接序列化，list/info/create 三条出口
+    /// 都把服务器部署目录（`\\?\D:\…\backups\…`）交给客户端；前端下载/恢复只按
+    /// `backupId` 走，视图层对该字段零引用 ⇒ 对外价值为零、侦察价值为全部。
+    /// 脱敏挂在字段上（而不是逐个 handler 改值），新增出口自动继承。
+    #[serde(serialize_with = "crate::common::redact::serialize_file_name_only")]
     pub file_path: String,
     /// 备份文件大小（字节）
     pub file_size: i64,
