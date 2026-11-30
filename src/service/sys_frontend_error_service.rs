@@ -487,7 +487,7 @@ impl SysFrontendErrorService {
     ) -> Result<u64, ServiceError> {
         // b419：与 logininfor/operlog 共用 `common::cleanup_range` 判据。
         // 旧实现把空白串解析成 None 后调 `delete_by_time_range(None, None)`：
-        // 接口文档承诺"删除保留期之外"（默认 7 天），`params[beginTime]=&params[endTime]=`
+        // 接口文档承诺"删除保留期之外"（无参分支保留最近 30 天），`params[beginTime]=&params[endTime]=`
         // 却会清空本租户**全部**前端异常记录。`*_by_range` 拿不到区间一律 400。
         let Some(range) = crate::common::cleanup_range::parse_cleanup_range(
             begin_time.as_deref(),

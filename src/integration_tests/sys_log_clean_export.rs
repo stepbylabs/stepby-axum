@@ -219,12 +219,12 @@ async fn it_logininfor_export_xlsx_and_403() {
 /// 立案（HTTP 级）：`frontendError` 与 `logininfor` 的 handler 用 `begin_time.is_some()`
 /// 判区间模式，`params[beginTime]=&params[endTime]=` 会被当成区间；service 又把空白解析成
 /// `None`，最终 `delete_by_time_range(None, None)` ⇒ 删除该租户全部行。frontendError 的
-/// 文档契约是"删除保留期之外"（默认 7 天），空串却清空全部记录。单侧传值在两处的行为
+/// 文档契约是"删除保留期之外"（无参分支保留最近 30 天），空串却清空全部记录。单侧传值在两处的行为
 /// 也与 operlog 不一致（operlog 400，另外两处按开区间删）。
 ///
 /// 判据：
 /// 1. 单侧（只 begin / 只 end）⇒ 400，且一行不删；
-/// 2. 两侧空白 ⇒ frontendError 回落 7 天保留期（刚写入的行必须幸存）；
+/// 2. 两侧空白 ⇒ frontendError 回落 30 天保留期（刚写入的行必须幸存）；
 /// 3. logininfor 单侧同样 400（其"无参清空全部"是既有契约，不在此测）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn it_clean_partial_or_blank_range_never_wipes_table() {
@@ -266,7 +266,7 @@ async fn it_clean_partial_or_blank_range_never_wipes_table() {
         );
     }
 
-    // 2. 两侧空白 ⇒ 未提供区间 ⇒ frontendError 走 7 天保留期，刚写入的行必须幸存
+    // 2. 两侧空白 ⇒ 未提供区间 ⇒ frontendError 走 30 天保留期，刚写入的行必须幸存
     let (status, v) = ctx
         .send_raw(ctx.request(
             Method::DELETE,
