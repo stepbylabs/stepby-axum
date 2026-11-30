@@ -152,58 +152,40 @@ pub const REPORT_DATASET_REFS_TTL_SECS: u64 = 60;
 
 /// 抢 RBAC 关联写闸（b338）。**必须在任何子关联读写之前调用**，`HeldLock` 存活到函数结束。
 ///
-/// 退避 3 × 200ms 再 429：`HeldLock` 的释放是 CAS 异步收尾，"删完立刻授"这种正常序列
-/// 会撞上一个还在收尾的键（b337 审计链实测同形）。生产语义仍是 429 可重试，不退让；
-/// 退避只是把"用户点得快"从失败里摘出去。
-///
-/// 约束：**被本闸覆盖的入口不得相互调用**（同一任务二次抢锁会退避后 429）。当前调用面
-/// 都是互不嵌套的独立管理入口；新增调用方前先确认调用链，或把内层改为直接调仓储。
+/// b410：本函数与 [`acquire_report_dataset_refs`] 原先各自内联了一份与
+/// [`acquire_named_lock`] 逐行同款的「抢锁 → 退避 3×200ms → 429 / 503」循环。
+/// 三份副本意味着退避次数、退避间隔、fail-closed 状态码各有三个严格度——改一处就得记得改三处
+/// （AGENTS「同一句规则写两遍就有两个严格度」）。现在只保留 `acquire_named_lock` 一份实现，
+/// 另外两个按各自的键/TTL/文案委派过去；三条对外契约（占用 ⇒ 退避后 429、存储不可用 ⇒ 503
+/// fail-closed、抢到 ⇒ RAII 持有到作用域结束）由**同一段代码**保证，结构上不可能漂移。
 pub async fn acquire_rbac_bind(
     store: &Arc<dyn SharedStore>,
 ) -> Result<HeldLock<dyn SharedStore>, ServiceError> {
-    for attempt in 0..3u64 {
-        match store
-            .lock_acquire(&rbac_bind_key(), RBAC_BIND_LOCK_TTL_SECS)
-            .await
-        {
-            Ok(Some(handle)) => return Ok(HeldLock::new(store.clone(), handle)),
-            Ok(None) if attempt < 2 => {
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            }
-            Ok(None) => {
-                tracing::info!(lock = %rbac_bind_key(), "RBAC 关联写闸被占用，拒绝并发请求");
-                return Err(ServiceError::new(
-                    429,
-                    crate::tr!("error.common.concurrent_conflict"),
-                ));
-            }
-            Err(e) => {
-                tracing::error!(lock = %rbac_bind_key(), error = %e, "RBAC 关联写闸不可用（fail-closed）");
-                return Err(ServiceError::new(
-                    503,
-                    crate::tr!("error.common.concurrent_guard_unavailable"),
-                ));
-            }
-        }
-    }
-    // 循环内三条分支都 return，走到这里只可能是常量被改成 0；不 panic（生产码禁裸兜底臂），
-    // 按"闸忙"拒绝，保持与 attempt 用尽同一语义。
-    Err(ServiceError::new(
-        429,
-        crate::tr!("error.common.concurrent_conflict"),
-    ))
+    acquire_named_lock(
+        store,
+        &rbac_bind_key(),
+        RBAC_BIND_LOCK_TTL_SECS,
+        "RBAC 关联",
+    )
+    .await
 }
 
 /// b348：通用形态按键抢 HeldLock——树闸 add/delete 与 edit 的 `with_write_guard`
 /// 用同一把键但入口形态不同（edit 整函数在 Fut 里、delete 需要在长函数中途持锁），
-/// 按键/TTL 显式传参，三档语义与 [`acquire_rbac_bind`] 完全同口径
-/// （占用 ⇒ 退避后 429，存储不可用 ⇒ 503 fail-closed）。
+/// 按键/TTL 显式传参，三档语义（占用 ⇒ 退避后 429，存储不可用 ⇒ 503 fail-closed，
+/// 抢到 ⇒ RAII）是**全仓唯一**一份实现。
 pub async fn acquire_named_lock(
     store: &Arc<dyn SharedStore>,
     key: &str,
     ttl_secs: u64,
     label: &str,
 ) -> Result<HeldLock<dyn SharedStore>, ServiceError> {
+    // 退避 3 × 200ms 再 429：`HeldLock` 的释放是 CAS 异步收尾，"删完立刻授"这种正常序列
+    // 会撞上一个还在收尾的键（b337 审计链实测同形）。生产语义仍是 429 可重试，不退让；
+    // 退避只是把"用户点得快"从失败里摘出去。
+    //
+    // 约束：**被本闸覆盖的入口不得相互调用**（同一任务二次抢锁会退避后 429）。当前调用面
+    // 都是互不嵌套的独立管理入口；新增调用方前先确认调用链，或把内层改为直接调仓储。
     for attempt in 0..3u64 {
         match store.lock_acquire(key, ttl_secs).await {
             Ok(Some(handle)) => return Ok(HeldLock::new(store.clone(), handle)),
@@ -226,48 +208,26 @@ pub async fn acquire_named_lock(
             }
         }
     }
-    Err(ServiceError::new(
-        429,
-        crate::tr!("error.common.concurrent_conflict"),
-    ))
-}
-
-/// 抢数据集引用闸（b338）：三档语义与 [`acquire_rbac_bind`] 同口径（占用 ⇒ 退避后 429，
-/// 存储不可用 ⇒ 503 fail-closed）。
-pub async fn acquire_report_dataset_refs(
-    store: &Arc<dyn SharedStore>,
-) -> Result<HeldLock<dyn SharedStore>, ServiceError> {
-    for attempt in 0..3u64 {
-        match store
-            .lock_acquire(&report_dataset_refs_key(), REPORT_DATASET_REFS_TTL_SECS)
-            .await
-        {
-            Ok(Some(handle)) => return Ok(HeldLock::new(store.clone(), handle)),
-            Ok(None) if attempt < 2 => {
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            }
-            Ok(None) => {
-                tracing::info!(lock = %report_dataset_refs_key(), "数据集引用闸被占用，拒绝并发请求");
-                return Err(ServiceError::new(
-                    429,
-                    crate::tr!("error.common.concurrent_conflict"),
-                ));
-            }
-            Err(e) => {
-                tracing::error!(lock = %report_dataset_refs_key(), error = %e, "数据集引用闸不可用（fail-closed）");
-                return Err(ServiceError::new(
-                    503,
-                    crate::tr!("error.common.concurrent_guard_unavailable"),
-                ));
-            }
-        }
-    }
     // 循环内三条分支都 return，走到这里只可能是常量被改成 0；不 panic（生产码禁裸兜底臂），
     // 按"闸忙"拒绝，保持与 attempt 用尽同一语义。
     Err(ServiceError::new(
         429,
         crate::tr!("error.common.concurrent_conflict"),
     ))
+}
+
+/// 抢数据集引用闸（b338）：三档语义与 [`acquire_named_lock`] 同口径
+/// （占用 ⇒ 退避后 429，存储不可用 ⇒ 503 fail-closed）。
+pub async fn acquire_report_dataset_refs(
+    store: &Arc<dyn SharedStore>,
+) -> Result<HeldLock<dyn SharedStore>, ServiceError> {
+    acquire_named_lock(
+        store,
+        &report_dataset_refs_key(),
+        REPORT_DATASET_REFS_TTL_SECS,
+        "数据集引用",
+    )
+    .await
 }
 
 /// 录制回放启动闸：按**录制**分片（`recording_id` 是全局主键，平台代管与租户自管
@@ -688,5 +648,39 @@ mod tests {
             base.contains("leave") && base.contains("100"),
             "键必须可读（排障时要能看出是哪张单据）：{base}"
         );
+    }
+
+    /// b410：抢锁三档语义（退避次数 / 退避间隔 / 429 与 503 的取舍）**全仓只能有一份实现**。
+    ///
+    /// 立案：`acquire_rbac_bind` 与 `acquire_report_dataset_refs` 原先各自内联了一份与
+    /// `acquire_named_lock` 逐行同款的循环 —— 三份副本三个严格度，改一处必漏两处。
+    /// 判据取"文件里 `for attempt in 0..3u64` 恰出现 1 次"，并逐个点名三个入口**不得**
+    /// 自带该循环；只断言"函数存在"会让副本重新长回来时照样绿。
+    ///
+    /// 变异实证：把任一入口改回内联循环 ⇒ 计数变 2 / 点名命中，双红。
+    #[test]
+    fn lock_acquire_semantics_have_a_single_implementation() {
+        let text = crate::common::prod_scan::prod_file(
+            "src/common/write_guard.rs",
+            &crate::common::prod_scan::Scan::default(),
+        )
+        .text();
+        assert_eq!(
+            text.matches("for attempt in 0..3u64").count(),
+            1,
+            "退避/429/503 三档语义只允许一份实现（副本 = 两个严格度）"
+        );
+        for fname in ["acquire_rbac_bind", "acquire_report_dataset_refs"] {
+            let body = crate::common::prod_scan::fn_body(&text, &format!("pub async fn {fname}("))
+                .unwrap_or_else(|| panic!("{fname} 必须存在且花括号闭合"));
+            assert!(
+                !body.contains("for attempt in"),
+                "{fname} 不得自带抢锁循环——它必须委派给 acquire_named_lock"
+            );
+            assert!(
+                body.contains("acquire_named_lock("),
+                "{fname} 必须委派给 acquire_named_lock"
+            );
+        }
     }
 }
