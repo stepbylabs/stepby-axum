@@ -1136,6 +1136,47 @@ impl SysBackupService {
         Ok(total)
     }
 
+    /// 最近一次成功整库备份的体积（磁盘余量估计的输入）。
+    ///
+    /// 取不到（无历史备份 / 查询失败）一律 `None`：调用方随即退化为保底余量判定，
+    /// 不会因为"这是第一次备份"就跳过检查。
+    async fn latest_backup_size_hint(&self) -> Option<u64> {
+        // `find_excess_success_ids(0)` = 全部成功整库备份 id（倒序，skip 0）
+        let ids = self.backup_repo.find_excess_success_ids(0).await.ok()?;
+        let latest = *ids.first()?;
+        let model = self.backup_repo.find_by_id(latest).await.ok().flatten()?;
+        u64::try_from(model.file_size).ok()
+    }
+
+    /// 备份产物落盘前的磁盘余量闸（b420，fail-open）。
+    ///
+    /// 判定口径全部在 `common::disk_space`（纯函数 [`headroom_is_sufficient`] + 取数
+    /// [`free_bytes_for`]），本方法只负责两件事：**取不到就放行 + 留痕**，
+    /// **不够就 400 点名可用/需要**。
+    ///
+    /// 为什么不能让"量不出来"变成拒绝：容器化部署的挂载点（bind mount / overlayfs）
+    /// 与路径前缀匹配常常对不上，那会让这台机器**永远**备份不了——比写满盘更确定的事故。
+    async fn ensure_disk_headroom(&self, hint: Option<u64>) -> Result<(), ServiceError> {
+        use crate::common::disk_space;
+        let dir = std::path::PathBuf::from(BACKUP_DIR);
+        let Some(free) = disk_space::free_bytes_for(&dir) else {
+            tracing::warn!(
+                dir = %dir.display(),
+                "备份磁盘余量不可测（取不到该挂载点）⇒ 跳过检查，按原流程写入"
+            );
+            return Ok(());
+        };
+        let needed_hint = hint.unwrap_or(0);
+        if disk_space::headroom_is_sufficient(free, needed_hint) {
+            return Ok(());
+        }
+        Err(ServiceError::bad_request(&crate::tr!(
+            "error.backup.insufficient_disk",
+            free = disk_space::human_bytes(free),
+            need = disk_space::human_bytes(disk_space::required_bytes(needed_hint)),
+        )))
+    }
+
     /// 创建数据库备份
     ///
     /// 流程：
@@ -1147,6 +1188,12 @@ impl SysBackupService {
     pub async fn create_backup(&self, operator: &str) -> Result<BackupCreateVo, ServiceError> {
         let db_url = self.config.database.url.clone();
         let kind = parse_db_kind(&db_url)?;
+
+        // b420：落盘前的磁盘余量闸。必须排在插入 `running` 占位行之前——否则被拒的那次
+        // 会留下一条永不终结的任务行（也正是 b418 要收敛的那类孤儿）。
+        // 需要的空间按"最近一次成功整库备份的体积"估计（备份只会变大，125% 系数兜住增量）。
+        self.ensure_disk_headroom(self.latest_backup_size_hint().await)
+            .await?;
 
         let ts = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
         let uuid_str = uuid::Uuid::new_v4().simple().to_string();
@@ -1310,6 +1357,10 @@ impl SysBackupService {
         tenant_id: i64,
         operator: &str,
     ) -> Result<BackupCreateVo, ServiceError> {
+        // b420：同族落盘入口也要过余量闸（数据包体积与租户数据量成正比，拿不出估计值
+        // ⇒ 传 None 走保底余量）。与整库备份共用同一判据，不另立一套阈值。
+        self.ensure_disk_headroom(None).await?;
+
         let db = self.backup_repo.base().db();
         let backend = db.get_database_backend();
         // PG 用 $n 占位符，SQLite/MySQL 用 ?
@@ -2841,6 +2892,54 @@ mod backup_restore_contract_tests {
             !hprod.contains("None::<"),
             "unfold state 不得塞 None 占位（guard 必须真实进 state）"
         );
+    }
+}
+
+/// 备份落盘的磁盘余量闸（b420）
+///
+/// 立案：备份轮转解决"历史文件太多"，但**这一次**写盘仍可能写满盘——3 GB dump 落到
+/// 只剩 500 MB 的盘上是 ENOSPC：备份失败、数据库写失败、全站 500，而人们看到的第一条
+/// 错误是"备份失败"。既有防抖只有"同一人 60s 一次" + 全局许可 1，与剩余空间无关。
+///
+/// 判定口径在 `common::disk_space`（纯函数可双测），本模块只钉**接线与顺序**：
+/// 闸必须在插入 `running` 占位行之前——否则被拒的那次会留一条永不终结的任务行，
+/// 正是 b418 花整轮去收敛的孤儿形态。
+#[cfg(test)]
+mod disk_headroom_wiring_tests {
+    use crate::common::prod_scan;
+
+    /// 两个落盘入口（整库备份 + 租户数据包导出）都必须过闸，且早于建任务行
+    #[test]
+    fn backup_writes_check_headroom_before_creating_task_rows() {
+        let src = include_str!("sys_backup_service.rs");
+        for sig in [
+            "pub async fn create_backup(",
+            "pub async fn export_tenant_package(",
+        ] {
+            let body = prod_scan::fn_body(src, sig)
+                .unwrap_or_else(|| panic!("{sig} 必须存在（改名/搬移必须同步本锁）"));
+            let gate = body.find("ensure_disk_headroom(").unwrap_or_else(|| {
+                panic!("{sig} 没接磁盘余量闸 ⇒ 该入口仍可能把盘写满（全站 500）")
+            });
+            let insert = body
+                .find("self.backup_repo.insert(")
+                .unwrap_or_else(|| panic!("{sig} 里找不到 insert 调用 ⇒ 本锁的对照点要同步更新"));
+            assert!(
+                gate < insert,
+                "{sig} 的余量闸必须排在插入 running 占位行**之前**：\
+                 否则被拒的那次会留下一条永不终结的任务行（b418 的孤儿形态），\
+                 当前顺序相反（gate={gate} insert={insert}）"
+            );
+        }
+    }
+
+    /// 正控：两条入口各自独立命中，不是"同一次 find 走了两遍"
+    #[test]
+    fn the_two_entries_are_really_different_bodies() {
+        let src = include_str!("sys_backup_service.rs");
+        let a = prod_scan::fn_body(src, "pub async fn create_backup(").expect("create");
+        let b = prod_scan::fn_body(src, "pub async fn export_tenant_package(").expect("export");
+        assert_ne!(a, b, "两个入口取到了同一段函数体 ⇒ 判据已退化成一条");
     }
 }
 
