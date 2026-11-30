@@ -200,6 +200,31 @@ impl SysTaskRepository {
             .exec(self.base.db())
             .await
     }
+
+    /// 保留期清理：删除早于 `cutoff` 的**终态**任务行（b407）。
+    ///
+    /// `sys_task` 是任务进度中心（replay / operlog_export / other），每次任务一行，
+    /// 此前**没有任何运行期清理通道**——与 `sys_op_recording_run`（同轮立案，run 与
+    /// task 一一关联、价值半衰期一致）构成同一族"执行记录无限增长"。只清终态
+    /// （success/failed，即 `OPEN_STATUSES` 的补集）：pending/running 可能还在跑，
+    /// 清理轮无权断言它们的结局——在跑任务的存活由业务链路自己的回收器保证
+    /// （replay 域是 b177 周期回收；其它任务类型若有孤儿 running 由各自链路负责）。
+    ///
+    /// `create_time` 是可空列：`lt` 对 NULL 恒不匹配 ⇒ 无时间的行保守不删（fail-safe）。
+    /// 多租户：tenant_scope=Some(tid) 仅本租户；None（平台 0）不过滤。
+    pub async fn delete_finished_older_than(
+        &self,
+        cutoff: chrono::NaiveDateTime,
+        tenant_scope: Option<i64>,
+    ) -> Result<DeleteResult, DbErr> {
+        let mut query = SysTask::delete_many()
+            .filter(Column::Status.is_not_in(Self::OPEN_STATUSES.iter().copied()))
+            .filter(Column::CreateTime.lt(cutoff));
+        if let Some(tid) = tenant_scope {
+            query = query.filter(Column::TenantId.eq(tid));
+        }
+        query.exec(self.base.db()).await
+    }
 }
 
 #[cfg(test)]
@@ -629,5 +654,96 @@ mod tests {
             status_or_groups(multiline).is_empty(),
             "跨行链不在本口径视野内（已知局限：取不到即由上限兜住，不得猜成合规）"
         );
+    }
+
+    // ==================== b407 保留期清理行为判据 ====================
+
+    mod retention {
+        use super::*;
+        use crate::repository::test_support::migrated_db;
+        use chrono::NaiveDateTime;
+        use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
+
+        /// 构造一行任务（create_time / status 显式给——被测函数按两者过滤）
+        async fn seed(
+            db: &DatabaseConnection,
+            task_id: i64,
+            tenant_id: i64,
+            status: &str,
+            create_time: NaiveDateTime,
+        ) {
+            let am = ActiveModel {
+                task_id: Set(task_id),
+                tenant_id: Set(tenant_id),
+                task_type: Set("replay".to_string()),
+                task_name: Set(format!("任务-{task_id}")),
+                status: Set(status.to_string()),
+                progress: Set(0),
+                total: Set(0),
+                current: Set(0),
+                result_msg: Set(None),
+                operator: Set(None),
+                operator_id: Set(None),
+                create_time: Set(Some(create_time)),
+                update_time: Set(None),
+            };
+            am.insert(db).await.unwrap();
+        }
+
+        /// b407 行为判据（真实迁移 schema）：只删**终态**且早于 cutoff 的行——
+        /// 在跑（running/pending）不得被清（清理轮无权断言在跑任务的结局），
+        /// 边界行（恰好等于 cutoff）保留（`lt` 严格小于，与 job_log 同口径）。
+        #[tokio::test]
+        async fn deletes_only_finished_rows_older_than_cutoff() {
+            let db = migrated_db().await.unwrap();
+            let repo = SysTaskRepository::new(db.clone());
+
+            let now = chrono::Utc::now().naive_utc();
+            let old = now - chrono::Duration::days(100);
+            let edge = now - chrono::Duration::days(90); // 恰好等于 cutoff（retention=90）
+            let fresh = now - chrono::Duration::days(1);
+            seed(&db, 1, 0, "success", old).await;
+            seed(&db, 2, 0, "failed", old).await;
+            seed(&db, 3, 0, "running", old).await; // 在跑：终态过滤必须保住
+            seed(&db, 4, 0, "pending", old).await;
+            seed(&db, 5, 0, "success", edge).await; // 边界行：保留
+            seed(&db, 6, 0, "success", fresh).await;
+
+            let cutoff = now - chrono::Duration::days(90);
+            let out = repo.delete_finished_older_than(cutoff, None).await.unwrap();
+            assert_eq!(
+                out.rows_affected, 2,
+                "只删两行终态过期行（task 1 + task 2）"
+            );
+            for keep in [3, 4, 5, 6] {
+                assert!(
+                    repo.find_by_id(keep).await.unwrap().is_some(),
+                    "task#{keep}（在跑/边界/新鲜）必须保留"
+                );
+            }
+        }
+
+        /// b407 租户过滤判据：tenant_scope=Some(tid) 只删该租户的终态过期行。
+        #[tokio::test]
+        async fn tenant_scope_filters_the_delete() {
+            let db = migrated_db().await.unwrap();
+            let repo = SysTaskRepository::new(db.clone());
+
+            let now = chrono::Utc::now().naive_utc();
+            let old = now - chrono::Duration::days(100);
+            seed(&db, 1, 1, "success", old).await;
+            seed(&db, 2, 2, "success", old).await;
+            seed(&db, 3, 0, "success", old).await; // 平台行
+
+            let cutoff = now - chrono::Duration::days(90);
+            let out = repo
+                .delete_finished_older_than(cutoff, Some(1))
+                .await
+                .unwrap();
+            assert_eq!(out.rows_affected, 1, "只删租户 1 的行");
+            assert!(repo.find_by_id(1).await.unwrap().is_none());
+            assert!(repo.find_by_id(2).await.unwrap().is_some());
+            assert!(repo.find_by_id(3).await.unwrap().is_some());
+        }
     }
 }

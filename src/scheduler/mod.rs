@@ -2546,6 +2546,40 @@ async fn cleanup_expired_logs_inner(
         );
     }
 
+    // b407：录制回放执行记录保留期清理（run + 关联任务行，第十一类子清理）。
+    //
+    // `sys_op_recording_run` 每次回放一行（含逐步骤 detail_json，单行上界数百 KB）、
+    // `sys_task` 每次任务一行——两者此前**都没有任何运行期清理通道**（只有管理端
+    // 逐条删除），高频回放一年数十万行无限增长（b397 调度日志 / b398 推送记录 /
+    // b404 AI 历史 / b405 存量收敛的同族延续）。口径跟随 job_log 先例：运维观测
+    // 数据价值半衰期一致，复用 `[sys_log].retention_days`；无防篡改链直接删。
+    // task 侧只清终态行（pending/running 可能还在跑，清理轮无权断言其结局——
+    // replay 域孤儿 running 由 b177 周期回收器先落成 failed，下一轮自然可清）。
+    // run 按 started_at、task 按 create_time（可空列，NULL 恒不匹配 lt = 保守不删）。
+    let rec_run_repo = crate::repository::op_recording::OpRecordingRepository::new(db.clone());
+    let task_repo = crate::repository::sys_task::SysTaskRepository::new(db.clone());
+    let cutoff = crate::common::datetime::now_naive() - chrono::Duration::days(retention_days);
+    let run_del = rec_run_repo.delete_runs_older_than(cutoff, None).await;
+    let task_del = task_repo.delete_finished_older_than(cutoff, None).await;
+    match (run_del, task_del) {
+        (Ok(runs), Ok(tasks)) => {
+            tracing::info!(
+                "cleanup_expired_logs: 清理录制回放记录 {} 条 + 终态任务行 {} 条（保留 {} 天）",
+                runs.rows_affected,
+                tasks.rows_affected,
+                retention_days
+            );
+        }
+        (Err(e), _) => {
+            tracing::error!("cleanup_expired_logs: 清理录制回放记录失败: {}", e);
+            failures.push(format!("录制回放记录: {e}"));
+        }
+        (_, Err(e)) => {
+            tracing::error!("cleanup_expired_logs: 清理终态任务行失败: {}", e);
+            failures.push(format!("终态任务行: {e}"));
+        }
+    }
+
     // 按日轮转日志**文件**（app.log.YYYY-MM-DD）按保留期清理（b384 第六类）。
     //
     // 背景：tracing_appender::rolling::daily 只新建不删除，logs/ 目录此前
@@ -2857,13 +2891,15 @@ mod tests {
 
     /// 形状锁：内层每类清理的 Err/失败臂都必须各自 push 到 failures，且末尾走 retention_outcome；
     /// 少一处 push（改回只打日志）或缺 outcome 调用 ⇒ 本测试红（防回归成恒 Ok）。
-    /// 当前十臂 = 八类 DB 清理（操作/登录/调度/前端埋点/变更留痕/消息发送/推送记录/AI 历史）
-    /// 加上日志文件两条臂（目录级 I/O 失败 + 单文件删除失败计数）：后两臂语义不同
-    /// （整类失败 vs 可重试的部分失败），都必须登记。
+    /// 当前十二臂 = 九类 DB 清理（操作/登录/调度/前端埋点/变更留痕/消息发送/推送记录/
+    /// AI 历史/录制回放 run+task）加上日志文件两条臂（目录级 I/O 失败 + 单文件删除失败
+    /// 计数）：后两臂语义不同（整类失败 vs 可重试的部分失败），都必须登记。
+    /// 录制回放臂占 2 处 push：run 与 task 是两个独立删除器，可各自失败、各自登记。
     ///
     /// **b400 修正**：b397（调度日志）/ b398（推送记录）各加了一类子清理，本锁的计数与
     /// 文案没跟着改 ⇒ 自那两批起本测试恒红。这正是"新增一类清理必须同批改计数锁"的
-    /// 反例，计数与清单同批维护。**b405 延续**：AI 历史窗口收敛（第十臂）同批改 10。
+    /// 反例，计数与清单同批维护。**b405 延续**：AI 历史窗口收敛同批改 10。
+    /// **b407 延续**：录制回放执行记录（run + 终态 task）同批改 12。
     #[test]
     fn cleanup_inner_every_err_arm_records_failure_and_folds_outcome() {
         let pv = production_view();
@@ -2876,8 +2912,19 @@ mod tests {
         let body = &pv[inner..tail];
         let push_count = body.matches("failures.push(").count();
         assert_eq!(
-            push_count, 10,
-            "十臂登记：八类 DB 清理（oper_log/logininfor/job_log/frontend_error/audit_change/msg_send/web_hook_log/ai_history）各 1 处 + 日志文件 2 处（目录级 + 文件级），实际 {push_count} 处"
+            push_count, 12,
+            "十二臂登记：九类 DB 清理（oper_log/logininfor/job_log/frontend_error/audit_change/msg_send/web_hook_log/ai_history/replay_run_task）各 1-2 处（replay 臂 run 与 task 可独立失败故 2 处）+ 日志文件 2 处（目录级 + 文件级），实际 {push_count} 处"
+        );
+        // b407：录制回放执行记录清理必须在清理轮内复用 [sys_log].retention_days（同族口径，
+        // 挪走/换键 = 保留期口径分裂），且 run 与 task 两个删除器都被接线（少一个 = 无限增长漏网）
+        assert!(
+            body.contains("delete_runs_older_than(cutoff, None)")
+                && body.contains("delete_finished_older_than(cutoff, None)"),
+            "录制回放 run 与终态 task 两个删除器都必须接线（只删一个 = 另一张表继续无限增长）"
+        );
+        assert!(
+            body.contains("chrono::Duration::days(retention_days)"),
+            "回放记录保留期必须读 [sys_log].retention_days（同族口径与 job_log 一致）"
         );
         // b405：AI 历史收敛必须在清理轮内且读同一个配置键（挪走/换键 = 窗口口径分裂）
         assert!(

@@ -501,6 +501,34 @@ impl OpRecordingRepository {
         Run::find_by_id(run_id).one(self.base.db()).await
     }
 
+    /// 保留期清理：删除早于 `cutoff` 的回放运行行（b407）。
+    ///
+    /// 立案事实：`sys_op_recording_run` 每次回放一行（含逐步骤 `detail_json`，
+    /// 单行上界 ≈ 200 步 × excerpt 截断 = 数百 KB），此前**没有任何运行期清理通道**
+    /// （只有管理端逐条删除）——高频回放一年数十万行无限增长，与 b397 调度日志 /
+    /// b398 推送记录 / b404 AI 历史同族。口径跟随 job_log 先例：运维观测数据复用
+    /// `sys_log.retention_days`，无防篡改链直接删。
+    ///
+    /// 按 `started_at` 过滤：`finished_at` 可空（被 b177 回收器补上的行也有值，但
+    /// 语义上"这次运行何时发生"的锚点是 started_at），且它非空、索引友好。
+    /// running 行也会被本删除器清掉——b177 回收器每 5 分钟把陈旧 running 落成
+    /// failed，能活到保留期截止还在 running 的行只可能是 DB 写失能的异常态，
+    /// 删除等价于回收（下一轮重试）。
+    ///
+    /// 多租户：tenant_scope=Some(tid) 仅本租户；None（平台 0）不过滤——与
+    /// `names_by_ids` / `existing_ids` 同一口径。
+    pub async fn delete_runs_older_than(
+        &self,
+        cutoff: chrono::NaiveDateTime,
+        tenant_scope: Option<i64>,
+    ) -> Result<sea_orm::DeleteResult, DbErr> {
+        let mut query = Run::delete_many().filter(RunColumn::StartedAt.lt(cutoff));
+        if let Some(tid) = tenant_scope {
+            query = query.filter(RunColumn::TenantId.eq(tid));
+        }
+        query.exec(self.base.db()).await
+    }
+
     /// 该录制当前 `running` 的回放（b172 并发守卫的取数）。
     ///
     /// **不按 `tenant_id` 过滤**：运行行的租户是「发起者租户」，而"同一录制不被重复执行"
@@ -1436,5 +1464,90 @@ mod tests {
             .await
             .expect("正常录制必须能追加");
         assert_eq!(repo.steps_of(ok_head.recording_id).await.unwrap().len(), 1);
+    }
+
+    /// b407 行为判据（保留期清理器）：只删早于 cutoff 的运行行，边界行保留
+    /// （`lt` 严格小于——与 job_log/logininfor 的保留段同口径），running 行也可清
+    /// （b177 回收器每 5 分钟先落终态，能活到保留期的 running 只可能是 DB 异常态）。
+    #[tokio::test]
+    async fn delete_runs_older_than_keeps_boundary_and_fresh_rows() {
+        let db = mem_db().await;
+        let repo = OpRecordingRepository::new(db);
+        let now = now_naive();
+        let old = now - chrono::Duration::days(100);
+        let edge = now - chrono::Duration::days(90); // 恰好等于 cutoff（retention=90）
+        let fresh = now - chrono::Duration::days(1);
+
+        let mut seeded = Vec::new();
+        for (started_at, status) in [
+            (Some(old), "failed"),
+            (Some(edge), "success"),  // 边界行：必须保留
+            (Some(fresh), "running"), // 新鲜 running：必须保留
+            (Some(old), "running"),   // 过期 running：可清（等价于回收）
+        ] {
+            let rec = repo.insert(seed(0)).await.unwrap();
+            let run = repo
+                .insert_run(RunActiveModel {
+                    tenant_id: Set(0),
+                    recording_id: Set(rec.recording_id),
+                    status: Set(status.to_string()),
+                    started_at: Set(started_at),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            seeded.push(run.run_id);
+        }
+
+        let cutoff = now - chrono::Duration::days(90);
+        let out = repo.delete_runs_older_than(cutoff, None).await.unwrap();
+        assert_eq!(
+            out.rows_affected, 2,
+            "只删两行过期行（old failed + old running）"
+        );
+        for keep in [seeded[1], seeded[2]] {
+            assert!(
+                repo.find_run(keep).await.unwrap().is_some(),
+                "边界行/新鲜 running 行 run#{keep} 必须保留"
+            );
+        }
+        for gone in [seeded[0], seeded[3]] {
+            assert!(
+                repo.find_run(gone).await.unwrap().is_none(),
+                "过期行 run#{gone} 必须被删"
+            );
+        }
+    }
+
+    /// b407 租户过滤判据：tenant_scope=Some(tid) 只删该租户的过期行，他租/平台行不动。
+    #[tokio::test]
+    async fn delete_runs_older_than_respects_tenant_scope() {
+        let db = mem_db().await;
+        let repo = OpRecordingRepository::new(db);
+        let now = now_naive();
+        let old = now - chrono::Duration::days(100);
+
+        let mut ids = Vec::new();
+        for tenant_id in [1i64, 2, 0] {
+            let rec = repo.insert(seed(tenant_id)).await.unwrap();
+            let run = repo
+                .insert_run(RunActiveModel {
+                    tenant_id: Set(tenant_id),
+                    recording_id: Set(rec.recording_id),
+                    status: Set("failed".to_string()),
+                    started_at: Set(Some(old)),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            ids.push(run.run_id);
+        }
+
+        let cutoff = now - chrono::Duration::days(90);
+        let out = repo.delete_runs_older_than(cutoff, Some(1)).await.unwrap();
+        assert_eq!(out.rows_affected, 1, "只删租户 1 的行");
+        assert!(repo.find_run(ids[0]).await.unwrap().is_none());
+        assert!(repo.find_run(ids[1]).await.unwrap().is_some());
+        assert!(repo.find_run(ids[2]).await.unwrap().is_some());
     }
 }
