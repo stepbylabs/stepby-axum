@@ -1875,8 +1875,17 @@ impl SysFlowService {
         )
         .await?;
         txn.commit().await.map_err(db_to_svc)?;
+        // b421：返回**动作后**的任务行（提交后重载），与 `transfer` / `delegate` /
+        // `countersign_del` 同一形态。
+        //
+        // 原实现把事务前 `task_by_id` 取到的 `task` 原样拼进 `FlowActOutcome`，而
+        // handler 直接把 `outcome.task` 当 `data` 回给客户端 ⇒ 撤回成功的响应体里
+        // `status` 仍是 `"pending"`（库里该轮 pending 行已是 `cancelled`、单据已是
+        // `withdrawn`）。前端按返回值刷新行会显示"待审批"，再点审批必然 400——
+        // 用户看到的是"系统状态自相矛盾"。同一件事在 transfer/delegate 上是对的，
+        // 说明缺陷是这一支漏了重载，不是设计取舍。
         Ok(FlowActOutcome {
-            task,
+            task: self.task_by_id(task_id).await?,
             notify_assignees: vec![],
             notify_finished: None,
         })
@@ -4482,5 +4491,54 @@ mod tests {
                 "{entry} 必须经 {locked} 在闸内执行；直接调用实现会绕过互斥"
             );
         }
+    }
+
+    /// b421 形状锁：审批动作的**响应体**必须是动作后状态，不得回传事务前快照。
+    ///
+    /// 立案（真机取证 + 集成测试红证）：`withdraw()` 把事务前 `task_by_id` 取到的
+    /// `task` 原样拼进 `FlowActOutcome`，handler 又把它当 `data` 回给客户端 ⇒
+    /// 撤回成功的响应体里 `status` 仍是 `"pending"`，而库里该轮 pending 行已是
+    /// `cancelled`、单据已是 `withdrawn`（`test_flow_withdraw` 打印过整段响应体）。
+    /// 同族的 `transfer` / `delegate` / `countersign_del` 都是提交后
+    /// `task: self.task_by_id(...)` 重载，`approve` / `countersign_add` 走
+    /// `outcome.task = self.task_by_id(...)` —— 只有撤回这一支漏了，属"同一件事
+    /// 五处实现、四处对一处错"的判据漂移。
+    ///
+    /// 为什么锁"直接返回构造点"而不是锁字符串 `withdraw`：后者只挡这一次，新加一个
+    /// 动作（比如未来的"退回拟稿"）照样能返回快照。锁构造形态则对**所有**新动作生效：
+    /// `Ok(FlowActOutcome { … })` 的下一句必须是重载，别无可绕。
+    #[test]
+    fn act_outcomes_return_post_action_task_not_pre_action_snapshot() {
+        let pv = crate::common::prod_scan::squeezed_prod_view("src/service/sys_flow_service.rs");
+        let mut sites = Vec::new();
+        let mut from = 0usize;
+        while let Some(pos) = pv[from..].find("Ok(FlowActOutcome {") {
+            let at = from + pos;
+            sites.push(at);
+            from = at + 1;
+        }
+        assert!(
+            sites.len() >= 4,
+            "采集面异常：生产视图里只有 {} 个 `Ok(FlowActOutcome {{` 构造点（预期 >=4：\
+             转办/委派/撤回/减签）——锚点失配时本锁会恒真，必须先修采集面",
+            sites.len()
+        );
+        for at in &sites {
+            let tail = &pv[*at..(*at + 160).min(pv.len())];
+            assert!(
+                tail.contains("task: self.task_by_id("),
+                "位于字节 {at} 的 `Ok(FlowActOutcome {{ … }})` 没有重载动作后的任务行：\n  {tail}\n\
+                 直接回传事务前快照会让客户端在动作成功后仍看到动作前的 status（b421：撤回成功\
+                 却回 `pending`，前端刷新出\"待审批\"而再点审批必 400）"
+            );
+        }
+        // 另一半：先建 outcome、动作后再赋值的分支（approve/reject、加签）必须显式回载。
+        // 离岗自动转办那处 outcome 不出口（只喂 `settle_node`），故不计入分母。
+        let reload = pv.matches("outcome.task = self.task_by_id(").count();
+        assert!(
+            reload >= 2,
+            "审批/加签分支必须在提交后回载任务行（`outcome.task = self.task_by_id(...)`），\
+             实际 {reload} 处"
+        );
     }
 }

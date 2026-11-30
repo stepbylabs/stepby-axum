@@ -211,6 +211,21 @@ async fn test_flow_withdraw() {
     .await;
     ctx.assert_ok(&v);
 
+    // b421：撤回的**响应体**必须是动作后的状态，不得回显动作前快照。
+    //
+    // 立案（真机取证）：`withdraw()` 用 `task_by_id` 在动作**之前**取的 `task` 拼
+    // `FlowActOutcome` 并直接回给 HTTP 层（handler 把 `outcome.task` 当 `data` 返回），
+    // 于是撤回成功时响应体里 `status` 仍是 `"pending"`，而库里该轮 pending 行已全部
+    // 转 `cancelled`、单据已转 `withdrawn`。同族的 `transfer` / `delegate` /
+    // `countersign-del` 都在提交后 `task_by_id` 重载，只有撤回这一支漏了。
+    //
+    // 为什么它不是"无害的旧值"：前端撤回后按返回值刷新行时会显示"待审批"，
+    // 而再点审批必然 400——用户看到的是"系统状态自相矛盾"。
+    assert_eq!(
+        v["data"]["status"], "cancelled",
+        "撤回响应体必须是动作后状态（pending → cancelled），实际回显动作前快照: {v}"
+    );
+
     let v = ry_get_json(
         &ctx,
         &stepby_token,

@@ -139,14 +139,47 @@ pub fn download_filename_header(filename: &str, fallback: &str) -> HeaderValue {
 /// `download-filename`，其余站点只写 `Content-Disposition`——SPA 不解析它，
 /// 保存名全部落到前端兜底。新增下载端点一律走本函数，不得只插一半。
 pub fn apply_download_headers(headers: &mut axum::http::HeaderMap, filename: &str, fallback: &str) {
+    // b421：两个头必须用**同一个**最终名。补扩展名若只补在一处，就会出现
+    // "Content-Disposition 说 `x.xlsx`、download-filename 说 `x`"的自我矛盾。
+    let name = ensure_extension(filename, fallback);
     headers.insert(
         axum::http::header::CONTENT_DISPOSITION,
-        content_disposition_header(filename, fallback),
+        content_disposition_header(&name, fallback),
     );
     headers.insert(
         axum::http::HeaderName::from_static("download-filename"),
-        download_filename_header(filename, fallback),
+        download_filename_header(&name, fallback),
     );
+}
+
+/// 只给了"基名"时，从 `fallback` 继承扩展名。
+///
+/// 立案（b421 真机）：`POST /system/flow/export` 回
+/// `Content-Disposition: attachment; filename="flow_doc"` —— **没有 `.xlsx`**。
+/// 16 条 xlsx 导出全部走 `common::excel::export_to_excel_with_fields`，而调用方传的是
+/// 基名（`oper_log` / `flow_doc` / `ai_chat_history`），扩展名从来没人补：SPA 侧因
+/// `useCrudTable` 自己拼了 `_时间戳.xlsx` 而看不出问题，但任何按 `Content-Disposition`
+/// 落盘或只读 `download-filename` 的客户端（curl、第三方集成、fork 出去的后台）拿到的都是
+/// **无扩展名文件**——Windows 上双击打不开、Excel 不认。
+///
+/// 口径刻意取窄：仅当 `filename` **确实没有扩展名**（`Path::extension()` 为 `None`）
+/// 且 `fallback` 带扩展名时才补。因此已带扩展名的调用点（备份 `.sql`、代码包 `.zip`、
+/// 变更留痕 `.csv`、导入模板 `.xlsx`）**零行为变化**。
+fn ensure_extension(filename: &str, fallback: &str) -> String {
+    let has_ext = std::path::Path::new(filename)
+        .extension()
+        .is_some_and(|e| !e.is_empty());
+    if has_ext {
+        return filename.to_string();
+    }
+    match std::path::Path::new(fallback).extension() {
+        Some(ext) if !ext.is_empty() => format!(
+            "{}.{}",
+            filename.trim_end_matches('.'),
+            ext.to_string_lossy()
+        ),
+        _ => filename.to_string(),
+    }
 }
 
 /// 百分号编码（对齐 `handler/common_handler.rs` 的同名实现——b365 收编为单一实现：
@@ -217,6 +250,43 @@ mod tests {
         assert_eq!(name, "%E7%94%A8%E6%88%B7%E5%88%97%E8%A1%A8.xlsx");
         // 与既有实现的双向闭环：url_encode ↔ 前端 decodeURIComponent
         assert_eq!(url_encode("a b/c"), "a%20b%2Fc");
+    }
+
+    /// b421：基名必须从兜底名继承扩展名（且两个头用同一个最终名）。
+    ///
+    /// 立案：`/system/flow/export` 回 `filename="flow_doc"`——无 `.xlsx`。16 条 xlsx
+    /// 导出的调用方传的都是基名，扩展名从来没人补；SPA 因自己拼了 `.xlsx` 看不出问题，
+    /// 但按 `Content-Disposition` 落盘的客户端会得到无扩展名文件。
+    #[test]
+    fn apply_download_headers_inherits_extension_from_fallback() {
+        use axum::http::HeaderMap;
+        // ① 基名 → 补 .xlsx，且两个头一致
+        let mut h = HeaderMap::new();
+        apply_download_headers(&mut h, "flow_doc", "export.xlsx");
+        let cd = h.get("content-disposition").unwrap().to_str().unwrap();
+        assert!(
+            cd.contains("filename=\"flow_doc.xlsx\""),
+            "基名必须补扩展名（否则 Windows 双击打不开）：{cd}"
+        );
+        assert_eq!(
+            h.get("download-filename").unwrap().to_str().unwrap(),
+            "flow_doc.xlsx",
+            "两个头必须用同一个最终名，否则 SPA 保存名与 Content-Disposition 自相矛盾"
+        );
+        // ② 幂等：已带扩展名不得变成 x.xlsx.xlsx
+        assert_eq!(
+            ensure_extension("flow_doc.xlsx", "export.xlsx"),
+            "flow_doc.xlsx"
+        );
+        assert_eq!(ensure_extension("backup.sql", "backup.sql"), "backup.sql");
+        // ③ 多段基名（真实文件名里带点）不被误判成"已有扩展名"以外的形态：
+        //    `Path::extension` 取最后一段，故 `2026.12` 视作已有扩展名（不补），
+        //    这与"调用方明确给了后缀"的意图一致，且不会拼出双后缀。
+        assert_eq!(ensure_extension("2026.12", "export.xlsx"), "2026.12");
+        // ④ 兜底名没有扩展名 ⇒ 不动（没有可继承的东西，不臆造）
+        assert_eq!(ensure_extension("plain", "download"), "plain");
+        // ⑤ 尾部点号的基名不拼出 `x..xlsx`
+        assert_eq!(ensure_extension("x.", "export.xlsx"), "x.xlsx");
     }
 
     #[test]
