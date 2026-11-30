@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Multipart, Path, Query, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue};
+use axum::http::{HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -449,7 +449,19 @@ fn parse_tenant_resource(
     Ok((dir, tenant_id, segments[3].to_string()))
 }
 
-/// 构造文件下载响应（Content-Type: application/octet-stream，带 download-filename 头）
+/// 构造文件下载响应（Content-Type: application/octet-stream + 下载响应头对）
+///
+/// b423：**两个下载端点共用的唯一构造点**，此前只写 `download-filename`、不写
+/// `Content-Disposition`——b365 立的规矩是"下载响应头必须成对、一律走
+/// `http_download::apply_download_headers`，不得只插一半"，而本点正好是那条规矩
+/// 漏掉的最后一处（b365 只把 `download-filename` 收编到单一编码实现，没把**响应头对**
+/// 收编到单一构造点）。
+///
+/// 后果不是"少一个头"：`Content-Disposition` 是下载文件名的**标准**载体，
+/// `download-filename` 是本仓 SPA 的自定义头。只发自定义头 ⇒
+/// `wget -OJ` / `curl -OJ` / `requests.get(...).headers` 拿不到文件名，
+/// 第三方集成只能从 URL 猜（`/common/download?fileName=报价单.xlsx` 猜不出来，
+/// 且 `?delete=true` 这条还会**边下边删**，猜错就再也取不回来）。
 fn build_download_response(bytes: &[u8], file_name: &str) -> Response {
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -459,14 +471,80 @@ fn build_download_response(bytes: &[u8], file_name: &str) -> Response {
     if let Ok(val) = HeaderValue::from_str(&bytes.len().to_string()) {
         headers.insert(axum::http::header::CONTENT_LENGTH, val);
     }
-    // download-filename 头：URL 编码（前端通过 decodeURIComponent 解码获取保存名）。
-    // b365：编码收编到 http_download::url_encode 单一实现（此前两份"保留字符集"会漂）。
-    headers.insert(
-        HeaderName::from_static("download-filename"),
-        crate::common::http_download::download_filename_header(file_name, "download"),
-    );
+    // 两个头同源（`apply_download_headers` 内部先补扩展名再生成两处，见 b421）：
+    // `Content-Disposition` 给标准客户端、`download-filename` 给 SPA。
+    crate::common::http_download::apply_download_headers(&mut headers, file_name, "download");
 
     (axum::http::StatusCode::OK, headers, bytes.to_vec()).into_response()
 }
 
 // detect_image_ext / normalize_ext 已抽到 crate::common::image（C13），此处不再重复定义。
+
+/// `build_download_response` 的响应头对契约（b423）
+///
+/// 立案（真机）：`GET /common/download?fileName=…` 与 `/common/download/resource`
+/// 共用这个构造点，而它此前**只写自定义头 `download-filename`、不写标准头
+/// `Content-Disposition`**。SPA 读自定义头，所以界面上完全看不出来；标准客户端
+/// （`wget -OJ` / `curl -OJ` / 第三方集成读 `headers`）拿不到文件名，只能从 URL 猜——
+/// 而这条链带 `delete=true` 时是**边下边删**，猜错就再也取不回来。
+///
+/// 判据刻意钉**两个头都在**且**指向同一个名字**：只断言其中一个存在时，
+/// "补了标准头、自定义头却退化成兜底名"这种半修照样绿。
+#[cfg(test)]
+mod download_header_tests {
+    use super::build_download_response;
+
+    fn headers_of(name: &str) -> axum::http::HeaderMap {
+        let resp = build_download_response(b"abc", name);
+        let (parts, _body) = resp.into_parts();
+        parts.headers
+    }
+
+    #[test]
+    fn pairs_standard_and_custom_filename_headers() {
+        let h = headers_of("报价单.xlsx");
+        assert_eq!(
+            h.get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream")
+        );
+        assert_eq!(
+            h.get(axum::http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("3")
+        );
+
+        let cd = h
+            .get(axum::http::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .expect("标准头 Content-Disposition 必须存在（b423 修复点）");
+        assert!(cd.starts_with("attachment;"), "实际: {cd}");
+        assert!(
+            cd.contains("filename*=UTF-8''"),
+            "非 ASCII 名必须走 RFC5987 变体，实际: {cd}"
+        );
+
+        let dfn = h
+            .get("download-filename")
+            .and_then(|v| v.to_str().ok())
+            .expect("SPA 自定义头必须仍在");
+        assert_eq!(
+            dfn,
+            crate::common::http_download::url_encode("报价单.xlsx"),
+            "两个头必须指向同一个名字（百分号编码后）"
+        );
+    }
+
+    #[test]
+    fn ascii_name_keeps_its_own_extension() {
+        // 兜底名 `download` 没有扩展名 ⇒ 不得给调用方凭空补一个
+        // （`ensure_extension` 的窄口径：只有兜底名带扩展名时才继承）
+        let h = headers_of("report.csv");
+        let cd = h
+            .get(axum::http::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .expect("标准头必须存在");
+        assert!(cd.contains("report.csv"), "实际: {cd}");
+        assert!(!cd.contains("report.csv."), "不得重复补点号，实际: {cd}");
+    }
+}

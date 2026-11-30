@@ -395,11 +395,17 @@ mod tests {
             hits.join("\n")
         );
 
-        // 采集面活性正控：六处已知下载站点必须仍在面里，且都走单一实现
+        // 采集面活性正控：已知下载站点必须仍在面里，且都走单一实现
         // （只判"违规 0 处"时，采集面塌成空集也是绿的）
+        //
+        // b423 增补 `handler/common_handler.rs`：它是 `GET /common/download` 与
+        // `/common/download/resource` 的**唯一**响应构造点，此前因为只写
+        // `download-filename`（没有裸拼 `attachment; filename=`）而从这把锁的视野里漏过，
+        // 也正是它漏掉 `Content-Disposition` 长期无人发现的原因。
         for rel in [
             "src/common/excel.rs",
             "src/audit/handler.rs",
+            "src/handler/common_handler.rs",
             "src/handler/sys_backup_handler.rs",
             "src/handler/sys_oper_log_handler.rs",
             "src/handler/tool_gen_handler.rs",
@@ -434,6 +440,91 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("attachment;") && l.contains("filename=")),
             "合规写法不得误报"
+        );
+    }
+
+    /// 形状锁：`download-filename` 必须与 `Content-Disposition` **成对**、且只经
+    /// [`apply_download_headers`] 构造。
+    ///
+    /// ## 立案（b423 真机）
+    ///
+    /// `handler::common_handler::build_download_response` 是 `GET /common/download` 与
+    /// `GET /common/download/resource` 的**唯一**响应构造点，它只插 `download-filename`、
+    /// 从来不插 `Content-Disposition`。b365 立的规矩是"下载响应头必须成对、一律走
+    /// `apply_download_headers`"，但 b365 当时只把**编码**收编到单一实现（`url_encode`），
+    /// 没把**响应头对**收编到单一构造点 ⇒ 这条规矩漏了它自己点名的第一个站点。
+    ///
+    /// 后果不是"少一个头"：`Content-Disposition` 是文件名的标准载体，`download-filename`
+    /// 是本仓 SPA 的自定义头。只发自定义头 ⇒ `wget -OJ` / `curl -OJ` / 任何
+    /// `requests.get(...).headers` 的集成拿不到文件名，只能从 URL 猜；而
+    /// `/common/download?delete=true` 是**边下边删**，猜错就再也取不回来。
+    ///
+    /// ## 判据（两条都跑生产面）
+    ///
+    /// 1. **裸插点**：任何生产文件出现 `from_static("download-filename")` 时必须同时出现
+    ///    `apply_download_headers(`（成对构造）**或** `.expose_headers(`（CORS 暴露清单：
+    ///    `router/mod.rs` 必须列出该头，否则跨域部署下 SPA 读不到它——那是相反方向的
+    ///    必需项，不是响应写入）。两者都不是 ⇒ 红并点名文件。
+    /// 2. **活性正控**：生产面里出现该头的文件集合必须**恰好**是 `src/router/mod.rs`
+    ///    （本文件已豁免）。集合塌成空集（扫描面坏了）或冒出第二处（新站点手插）都判红——
+    ///    只判"违规 0 处"时，采集面塌陷也是绿的。
+    #[test]
+    fn download_filename_header_is_paired_with_content_disposition() {
+        use crate::common::prod_scan::{Scan, prod_files, require_volume};
+
+        const SELF: &str = "src/common/http_download.rs";
+        const HEADER: &str = r#"from_static("download-filename")"#;
+        let files = prod_files(&Scan {
+            exclude: &[SELF],
+            ..Scan::default()
+        });
+        require_volume(&files, 300, 20_000, "download-filename 成对形状锁");
+
+        let mut holders: Vec<String> = Vec::new();
+        let mut naked: Vec<String> = Vec::new();
+        for f in &files {
+            let text = f.text();
+            if !text.contains(HEADER) {
+                continue;
+            }
+            holders.push(f.rel.clone());
+            let paired = text.contains("apply_download_headers(");
+            let exposed = text.contains(".expose_headers(");
+            if !paired && !exposed {
+                naked.push(f.rel.clone());
+            }
+        }
+
+        assert!(
+            naked.is_empty(),
+            "download-filename 必须经 common::http_download::apply_download_headers 与 \
+             Content-Disposition 成对构造（裸插点）:\n{}",
+            naked.join("\n")
+        );
+        // 活性正控：集合必须恰好是 CORS 暴露清单那一处
+        assert_eq!(
+            holders,
+            vec!["src/router/mod.rs".to_string()],
+            "采集面异常：生产面里手写该头的文件应只有 CORS 暴露清单（本文件已豁免），实际 {holders:?}"
+        );
+
+        // 合成双向：裸插必须被抓、合规写法不得误报（防止判据退化成恒绿/恒红）
+        let check = |text: &str| -> bool {
+            text.contains(HEADER)
+                && !text.contains("apply_download_headers(")
+                && !text.contains(".expose_headers(")
+        };
+        assert!(
+            check("headers.insert(HeaderName::from_static(\"download-filename\"), v);"),
+            "合成违规（裸插）必须被抓"
+        );
+        assert!(
+            !check("apply_download_headers(&mut headers, name, \"download\");"),
+            "合规写法（走单一构造点）不得误报"
+        );
+        assert!(
+            !check(".expose_headers([HeaderName::from_static(\"download-filename\")])"),
+            "CORS 暴露清单不得误报"
         );
     }
 }
