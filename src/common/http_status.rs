@@ -15,7 +15,7 @@
 //!
 //! ## 两档语义（默认值 = 现状）
 //!
-//! | 档位 | 已知码（400/401/403/404/409/422/429/500/503） | 其它业务码（含 2xx / 601 / 1003 / 0） |
+//! | 档位 | 已知码（400/401/403/404/409/413/415/422/429/500/503） | 其它业务码（含 2xx / 601 / 1003 / 0） |
 //! |---|---|---|
 //! | `legacy`（**默认 = 现状**） | 映射为同名真实 HTTP 状态 | `200 OK`（保持原行为，不破坏非标准业务码） |
 //! | `restful` | 同上 | **绝不 200**：标准 HTTP 域（400..=599）取该状态；2xx 取 `200`；其余取 `400` |
@@ -122,6 +122,13 @@ fn legacy_status(code: i32) -> StatusCode {
         403 => StatusCode::FORBIDDEN,
         404 => StatusCode::NOT_FOUND,
         409 => StatusCode::CONFLICT,
+        // b408：413/415 此前不在已知码里 ⇒ `AppError::new(413, …)` 在 legacy（默认档）
+        // 回落 **200 OK**，出现「HTTP 200 + body.code=413」的状态/载荷矛盾（真机取证：
+        // 11MB 请求体打 ValidatedJson 接口，body 说 413、状态行说 200，监控按 200 计数、
+        // 代理/SDK 按成功处理）。二者都是标准 HTTP 语义，与「未归类业务码回落 200」的
+        // 兼容口径无关，必须映射为真实状态。
+        413 => StatusCode::PAYLOAD_TOO_LARGE,
+        415 => StatusCode::UNSUPPORTED_MEDIA_TYPE,
         422 => StatusCode::UNPROCESSABLE_ENTITY,
         429 => StatusCode::TOO_MANY_REQUESTS,
         500 => StatusCode::INTERNAL_SERVER_ERROR,
@@ -193,6 +200,8 @@ mod tests {
             (403, StatusCode::FORBIDDEN),
             (404, StatusCode::NOT_FOUND),
             (409, StatusCode::CONFLICT),
+            (413, StatusCode::PAYLOAD_TOO_LARGE),
+            (415, StatusCode::UNSUPPORTED_MEDIA_TYPE),
             (422, StatusCode::UNPROCESSABLE_ENTITY),
             (429, StatusCode::TOO_MANY_REQUESTS),
             (500, StatusCode::INTERNAL_SERVER_ERROR),
@@ -295,6 +304,50 @@ mod tests {
                 *raw,
                 "{raw} 必须能被 parse 且原样回写（字面量表与枚举漂移）"
             );
+        }
+    }
+
+    /// b408：生产码里以字面量构造的 `AppError::new(4xx/5xx, …)` 必须在 legacy（默认档）
+    /// 映射为**同名真实状态**，不得回落 200。
+    ///
+    /// 立案：`AppError::new(413, …)` 在改造前不在已知码里 ⇒ 响应出现「HTTP 200 +
+    /// body.code=413」的状态/载荷矛盾（监控按 200 计数、代理/SDK 按成功处理），
+    /// 而这条矛盾不会被任何"body.code 正确"的断言发现。本锁把"新增一个标准 4xx/5xx
+    /// 业务码"与"把它加进已知码表"绑成同一件事。
+    #[test]
+    fn test_every_literal_error_code_maps_to_itself_in_legacy() {
+        use crate::common::prod_scan::{self, Scan};
+        let files = prod_scan::prod_files(&Scan::default());
+        prod_scan::require_volume(&files, 100, 10_000, "http_status.literal_codes");
+        let mut codes = std::collections::BTreeSet::new();
+        for f in &files {
+            let text = f.text();
+            let mut rest = text.as_str();
+            let needle = "AppError::new(";
+            while let Some(i) = rest.find(needle) {
+                let after = &rest[i + needle.len()..];
+                let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(n) = digits.parse::<i32>() {
+                    codes.insert(n);
+                }
+                rest = after;
+            }
+        }
+        // 采集面自证：仓内至少有 400/401/403/404/429/500/503 量级的字面量
+        assert!(
+            codes.len() >= 5,
+            "采集面异常：只扫到 {codes:?} 这几个字面量状态码"
+        );
+        for code in codes {
+            if (400..=599).contains(&code) {
+                let mapped = map_status(code, HttpStatusConvention::Legacy);
+                assert_eq!(
+                    mapped.as_u16() as i32,
+                    code,
+                    "AppError::new({code}, …) 在 legacy 下回落成了 {mapped}——\
+                     状态与 body.code 矛盾（新增标准错误码必须同时进已知码表）"
+                );
+            }
         }
     }
 }

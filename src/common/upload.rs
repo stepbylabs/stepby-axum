@@ -446,11 +446,12 @@ pub async fn read_field_limited(
     {
         let chunk_len = chunk.len() as u64;
         if chunk_len > remaining {
-            // 超限：丢弃本次 chunk，返回 413 语义的 400（避免整读内存）
-            return Err(AppError::bad_request(&crate::tr!(
-                "error.file.too_large",
-                max = max_size / 1024 / 1024
-            )));
+            // 超限：丢弃本次 chunk，返回 **413**（b408：413 已进 `map_status` 已知码，
+            // 不再需要"413 语义的 400"这种状态与语义不符的降级）
+            return Err(AppError::new(
+                413,
+                crate::tr!("error.file.too_large", max = max_size / 1024 / 1024),
+            ));
         }
         remaining -= chunk_len;
         bytes.extend_from_slice(&chunk);
@@ -502,12 +503,12 @@ pub async fn save_upload_bytes(
     }
     let (allowed_exts, max_size, dir, url_prefix) = kind.config(upload_cfg);
 
-    // 大小双保险（调用方流式限长后此处再校验一次，防配置差异）
+    // 大小双保险（调用方流式限长后此处再校验一次，防配置差异）——b408：同样返回 413
     if bytes.len() > max_size {
-        return Err(AppError::bad_request(&crate::tr!(
-            "error.file.too_large",
-            max = max_size / 1024 / 1024
-        )));
+        return Err(AppError::new(
+            413,
+            crate::tr!("error.file.too_large", max = max_size / 1024 / 1024),
+        ));
     }
 
     // 扩展名白名单 + 危险类型强制拒绝
@@ -888,7 +889,9 @@ mod tests {
         let err = read_first_field(&body, boundary, 10)
             .await
             .expect_err("超限应失败");
-        assert_eq!(err.code, 400);
+        // b408：超限的语义是 413 Payload Too Large（此前是"413 语义的 400"，
+        // 而 413 未进 map_status 已知码时还会出现 HTTP 200 + body 413 的矛盾）
+        assert_eq!(err.code, 413);
         assert!(err.message.contains("MB"), "实际: {}", err.message);
     }
 
@@ -981,7 +984,10 @@ mod tests {
         )
         .await
         .expect_err("超限应失败");
-        assert_eq!(err.code, 400);
+        assert_eq!(
+            err.code, 413,
+            "超限必须是 413（与 read_field_limited 同口径）"
+        );
         assert!(err.message.contains("MB"));
     }
 

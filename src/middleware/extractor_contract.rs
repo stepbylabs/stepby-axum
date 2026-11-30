@@ -46,11 +46,9 @@ pub async fn extractor_contract_middleware(req: Request, next: Next) -> Response
     if !is_plain {
         return res;
     }
-    let msg = match status {
-        StatusCode::PAYLOAD_TOO_LARGE => crate::tr!("error.common.payload_too_large"),
-        StatusCode::UNSUPPORTED_MEDIA_TYPE => crate::tr!("error.common.unsupported_media_type"),
-        _ => crate::tr!("error.common.parse_failed"),
-    };
+    // b408：文案映射与 `ValidatedJson`/`ValidatedQuery` 共用同一函数——同一个判据
+    // 写两份实现时必然漂移（本轮实测的分裂正是"提取器内一次、中间件一次"）。
+    let msg = crate::common::extract::rejection_message(status);
     tracing::debug!(status = %status, "提取器拒绝已改写为统一 JSON 契约");
     // 原体是提取器内部措辞（含字段名与解析位置），不对外、也不进日志；
     // 有界读完丢弃，避免留下未消费的响应流。读失败只影响"丢弃"这个动作本身，

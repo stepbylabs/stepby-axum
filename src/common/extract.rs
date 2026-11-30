@@ -5,14 +5,48 @@
 //!
 //! T-01：校验框架由 validator 迁移为 garde，
 //! 校验经 `common::i18n::validate` 按请求 locale 生成错误消息。
+//!
+//! ## b408：提取器拒绝必须保留 HTTP 状态语义
+//!
+//! 立案事实（真机取证）：同一份 11MB JSON 打 `/system/config`（`ValidatedJson`）回
+//! **400 请求参数解析失败**，打 `/login`（裸 `Json`，经 `middleware::extractor_contract`
+//! 改写）回 **413 请求体过大**。同一个失败原因在两条提取路径上给出两种结论：客户端
+//! 无法区分"内容畸形"与"体积超限"，代理/SDK 对 400（可修正后重试）与 413（不要重试）
+//! 的处理也不同；而 `ValidatedJson` 覆盖了绝大多数写接口，等于**主流路径一直是错的**。
+//!
+//! 根因是同一个判据写了两份实现（`ValidatedJson` 内一次、全局中间件一次），且前者把
+//! 一切拒绝折叠成 400。现在 `rejection_message` / [`rejection_to_app_error`] 是唯一
+//! 映射，中间件与两个提取器都调用它——新增拒绝档位只需改这一处。
 
 use axum::Json;
 use axum::extract::FromRequest;
 use axum::extract::Request;
+use axum::http::StatusCode;
 use serde::de::DeserializeOwned;
 
 use crate::common::AppError;
 use crate::common::i18n;
+
+/// 提取器拒绝的本地化文案（**单一事实源**：中间件与 `ValidatedJson`/`ValidatedQuery` 共用）。
+///
+/// 状态码决定语义档位：413 = 体积超限（提示压缩/拆分）、415 = 内容类型不支持、
+/// 其余解析类拒绝统一"参数解析失败"。刻意不把提取器内部英文措辞（含字段路径与
+/// 解析位置）交给客户端（C.8/C.9）。
+pub fn rejection_message(status: StatusCode) -> String {
+    match status {
+        StatusCode::PAYLOAD_TOO_LARGE => crate::tr!("error.common.payload_too_large"),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => crate::tr!("error.common.unsupported_media_type"),
+        _ => crate::tr!("error.common.parse_failed"),
+    }
+}
+
+/// 提取器拒绝 → `AppError`：**状态码原样保留**（413/415 不得被洗成 400）。
+///
+/// 形状锁 `extractor_rejections_keep_status_semantics` 钉住两个提取器与中间件都走本函数，
+/// 且 `ValidatedJson` 里不再出现"无条件 bad_request"的旧形态。
+pub fn rejection_to_app_error(status: StatusCode) -> AppError {
+    AppError::new(i32::from(status.as_u16()), rejection_message(status))
+}
 
 /// 自动校验的 JSON 提取器（P1-24）
 ///
@@ -42,9 +76,12 @@ where
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
         let Json(value) = Json::<T>::from_request(req, state).await.map_err(|e| {
-            // P3 修复: JSON 解析错误可能包含字段路径/类型等内部细节，仅写日志
-            tracing::warn!(error = %e, "JSON 请求体解析失败");
-            AppError::bad_request(&crate::tr!("error.common.parse_failed"))
+            // P3 修复: JSON 解析错误可能包含字段路径/类型等内部细节，仅写日志。
+            // b408：拒绝的 **HTTP 语义原样保留**（413 体积超限 / 415 内容类型不支持），
+            // 不得再折叠成 400——那会让"太大"与"畸形"在客户端与代理层同形。
+            let status = e.status();
+            tracing::warn!(status = %status, error = %e, "JSON 请求体解析失败");
+            rejection_to_app_error(status)
         })?;
         i18n::validate(&value).map_err(AppError::from)?;
         Ok(ValidatedJson(value))
@@ -76,9 +113,11 @@ where
         let value = axum::extract::Query::<T>::from_request(req, state)
             .await
             .map_err(|e| {
-                // 与 JSON 侧同口径：解析细节只进日志，对外统一文案（C.8/C.9）
-                tracing::warn!(error = %e, "查询串解析失败");
-                AppError::bad_request(&crate::tr!("error.common.parse_failed"))
+                // 与 JSON 侧同口径：解析细节只进日志，对外统一文案（C.8/C.9）；
+                // 状态码同样取自拒绝本身（查询串拒绝恒 400，但映射不在这里另写一份）
+                let status = e.status();
+                tracing::warn!(status = %status, error = %e, "查询串解析失败");
+                rejection_to_app_error(status)
             })?;
         i18n::validate(&value.0).map_err(AppError::from)?;
         Ok(ValidatedQuery(value.0))
@@ -133,14 +172,21 @@ mod tests {
 
     #[tokio::test]
     async fn missing_content_type_is_rejected() {
-        // 无 Content-Type → axum Json 拒绝 → 400 parse_failed
+        // 无 Content-Type → axum Json 拒绝（`MissingJsonContentType`）→ **415**
+        // b408 修正：改造前这里断言 400，等于把"提取器折叠一切拒绝"的缺陷固化成契约；
+        // 而裸 `Json` 经中间件对同一拒绝回 415（`error.common.unsupported_media_type`）。
         let req = Request::builder()
             .body(Body::from(r#"{"name":"Alice","age":30}"#))
             .expect("构造请求失败");
         let err = ValidatedJson::<TestDto>::from_request(req, &())
             .await
             .expect_err("缺少 Content-Type 应失败");
-        assert_eq!(err.code, 400);
+        assert_eq!(err.code, 415);
+        assert_eq!(
+            err.message,
+            crate::tr!("error.common.unsupported_media_type"),
+            "415 必须给内容类型文案（不得复用'参数解析失败'）"
+        );
     }
 
     #[tokio::test]
@@ -203,5 +249,67 @@ mod tests {
             .await
             .expect_err("缺字段应失败");
         assert_eq!(err.code, 400);
+    }
+
+    // ---------- b408：拒绝的 HTTP 状态语义 ----------
+
+    /// 映射本体：413/415 必须保留，其余解析类拒绝才是 400。
+    ///
+    /// 可证伪性：改造前两个提取器一律 `AppError::bad_request(...)`，
+    /// 无论传入什么拒绝都只有 400——本用例对 413/415 的断言在旧实现下不可能通过。
+    #[test]
+    fn rejection_mapping_preserves_status_code() {
+        let too_large = rejection_to_app_error(StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(too_large.code, 413, "体积超限必须保留 413（不得洗成 400）");
+        assert_eq!(
+            too_large.message,
+            crate::tr!("error.common.payload_too_large"),
+            "413 必须是体积超限文案，而不是笼统的解析失败"
+        );
+
+        let media = rejection_to_app_error(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(media.code, 415);
+        assert_eq!(
+            media.message,
+            crate::tr!("error.common.unsupported_media_type")
+        );
+
+        for parse_status in [StatusCode::BAD_REQUEST, StatusCode::UNPROCESSABLE_ENTITY] {
+            let e = rejection_to_app_error(parse_status);
+            assert_eq!(e.code, i32::from(parse_status.as_u16()));
+            assert_eq!(e.message, crate::tr!("error.common.parse_failed"));
+        }
+    }
+
+    /// 形状锁：两个提取器与全局中间件必须共用同一映射（禁再写第二份 match）。
+    ///
+    /// 为什么需要：本轮的缺陷就是"同一判据两份实现"——提取器把一切折叠成 400，中间件
+    /// 按状态码分档，于是同一份超大请求在两条路径上得到两种结论。只修行为不锁形状，
+    /// 下一个人"顺手"在提取器里再写一个 match 就复发。
+    #[test]
+    fn extractor_rejections_keep_status_semantics() {
+        use crate::common::prod_scan;
+        let extract = prod_scan::squeezed_prod_view("src/common/extract.rs");
+        assert_eq!(
+            extract.matches("rejection_to_app_error(status)").count(),
+            2,
+            "ValidatedJson 与 ValidatedQuery 都必须经同一映射（各 1 处）"
+        );
+        assert!(
+            !extract.contains(r#"AppError::bad_request(&crate::tr!("error.common.parse_failed"))"#),
+            "提取器不得再无条件折叠成 400（这就是被修掉的缺陷形态）"
+        );
+
+        let mw = prod_scan::squeezed_prod_view("src/middleware/extractor_contract.rs");
+        assert_eq!(
+            mw.matches("crate::common::extract::rejection_message(status)")
+                .count(),
+            1,
+            "中间件必须调用共享映射，而不是自己再写一份状态码分档"
+        );
+        assert!(
+            !mw.contains(r#"StatusCode::PAYLOAD_TOO_LARGE => crate::tr!"#),
+            "中间件里不得出现第二份 413 文案映射（单一事实源在 common::extract）"
+        );
     }
 }

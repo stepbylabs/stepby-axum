@@ -348,3 +348,107 @@ async fn it_embedded_fallback_separates_navigation_from_api() {
     );
     assert!(!b.is_empty(), "favicon 应有内容");
 }
+
+/// b408：`ValidatedJson` 的拒绝必须与裸 `Json` 走**同一状态语义**。
+///
+/// 立案（真机取证）：同一份 11MB JSON 打 `/system/config`（ValidatedJson）回 400
+/// "请求参数解析失败"，打 `/login`（裸 Json，经 extractor_contract 中间件）回 413
+/// "请求体过大"。同一失败原因两种结论：客户端无法区分"畸形"与"太大"，代理/SDK 对
+/// 400（修正后可重试）与 413（不要重试）的处理也不同——而 ValidatedJson 覆盖绝大多数
+/// 写接口，主流路径一直是错的。
+///
+/// 本用例三条腿：
+/// 1. 体积超限（真实 11MB 体，触发全局 10MB DefaultBodyLimit）→ **413** + 体积文案；
+/// 2. 内容类型不符 → **415** + 内容类型文案（改造前被折叠成 400）；
+/// 3. 畸形 JSON → 400 解析文案（证明映射没有把真解析错误也升级成 413/415）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn it_validated_json_rejections_keep_http_status_semantics() {
+    let ctx = TestContext::new().await;
+    let app = ctx.app.clone();
+    let too_large = crate::tr!("error.common.payload_too_large");
+    let media_type = crate::tr!("error.common.unsupported_media_type");
+    let parse_failed = crate::tr!("error.common.parse_failed");
+
+    // ① 11MB 体（全局 DefaultBodyLimit = 10MB）→ 413，而不是 400
+    let mut big = Vec::with_capacity(11 * 1024 * 1024);
+    big.extend_from_slice(br#"{"configName":""#);
+    big.extend(std::iter::repeat_n(b'x', 11 * 1024 * 1024));
+    big.extend_from_slice(br#""}"#);
+
+    // ①a 带 Content-Length：审计中间件按 SEC-006 透传（不缓冲），由 Json 的 10MB 上限拒绝
+    let len = big.len().to_string();
+    let (s, h, b) = call(
+        &app,
+        build(
+            &ctx,
+            Method::POST,
+            "/system/config",
+            &[
+                ("content-type", "application/json"),
+                ("content-length", len.as_str()),
+            ],
+            &big,
+        ),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "ValidatedJson 的体积超限必须回 413（不得洗成 400）"
+    );
+    assert_contract(s, &h, &b, &too_large);
+
+    // ①b 无 Content-Length（chunked 形态）：审计中间件读不出体时必须 fail-closed 413，
+    //    不得转发空体让下游判成"畸形 JSON"（b408：改造前此形态回 400 解析失败）
+    let (s, h, b) = call(
+        &app,
+        build(
+            &ctx,
+            Method::POST,
+            "/system/config",
+            &[("content-type", "application/json")],
+            &big,
+        ),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "无 Content-Length 的超限请求同样必须 413（fail-closed，不得转发空体）"
+    );
+    assert_contract(s, &h, &b, &too_large);
+
+    // ② 内容类型不符 → 415（改造前 ValidatedJson 折叠成 400）
+    let (s, h, b) = call(
+        &app,
+        build(
+            &ctx,
+            Method::POST,
+            "/system/config",
+            &[("content-type", "text/plain")],
+            b"x",
+        ),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "ValidatedJson 的内容类型不符必须回 415"
+    );
+    assert_contract(s, &h, &b, &media_type);
+
+    // ③ 畸形 JSON 仍是 400（映射不得把真解析错误升级）
+    let (s, h, b) = call(
+        &app,
+        build(
+            &ctx,
+            Method::POST,
+            "/system/config",
+            &[("content-type", "application/json")],
+            br#"{"configName":"#,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "畸形 JSON 必须仍是 400");
+    assert_contract(s, &h, &b, &parse_failed);
+}

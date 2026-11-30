@@ -283,16 +283,31 @@ pub async fn oper_log_middleware(
         (oper_param, None, req)
     } else {
         // 正常请求体：读取并脱敏
-        let (body_bytes, read_err) = match to_bytes(body, BODY_READ_LIMIT).await {
-            Ok(bytes) => (bytes, None),
+        let body_bytes = match to_bytes(body, BODY_READ_LIMIT).await {
+            Ok(bytes) => bytes,
             Err(e) => {
+                // b408：请求体读不出来时**不得把空体转发给下游**。
+                //
+                // 改造前这里转发空字节并注一句"不改 HTTP 契约"，实际结果恰好相反：
+                // 下游 `Json`/`ValidatedJson` 收到 EOF，按"畸形 JSON"回 400
+                // 「请求参数解析失败」；而同一份超限请求若带 Content-Length
+                // （走上面的透传分支）会得到 413「请求体过大」。同一失败原因两种结论，
+                // 客户端无法区分"内容坏了"与"太大"，代理/SDK 的重试策略也按 400 处理。
+                //
+                // 语义上此刻已经确定的事实是"体超过我们允许审计缓冲的上限"，
+                // 正确的结局是 fail-closed 返回 413（与提取器契约同一文案单一事实源），
+                // 而不是让一个被清空的请求继续往下走。审计行不落：没有任何业务操作发生。
                 tracing::warn!(
                     error = %e,
                     limit = BODY_READ_LIMIT,
-                    "读取请求体失败（超过读取上限），oper_param 记为读取失败哨兵，请求体转发为空"
+                    "读取请求体失败（超过读取上限），按 413 拒绝（fail-closed，不转发空体）"
                 );
-                // 转发体仍是空（不改 HTTP 契约）；失败原因单独带出，供日志字段落成可区分的非空哨兵。
-                (Default::default(), Some(e.to_string()))
+                return crate::common::response::status_error(
+                    axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                    crate::common::extract::rejection_message(
+                        axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                    ),
+                );
             }
         };
         if body_bytes.len() > MAX_BODY_BYTES {
@@ -302,12 +317,9 @@ pub async fn oper_log_middleware(
                 "请求体超过日志阈值，oper_param 字段将截断记录"
             );
         }
-        // b181：读取失败落成可区分的非空哨兵（带失败原因），不与"读成功但为空"同形。
-        // 转发体仍是空字节，HTTP 契约不变；只有日志字段变。
-        let oper_param = match &read_err {
-            Some(err) => crate::common::outbound_error_body::unreadable_sentinel(err),
-            None => sanitize_param(String::from_utf8_lossy(&body_bytes).to_string()),
-        };
+        // 读失败分支已在上面 fail-closed 返回（b408），此处只有"读成功"一种结局：
+        // 空体与读失败不再需要在本字段上区分（失败不再产生日志行）。
+        let oper_param = sanitize_param(String::from_utf8_lossy(&body_bytes).to_string());
         // 保留 body_bytes 副本用于提取 ID（审计快照），仅 PUT 请求需要
         let body_for_snapshot = if method == Method::PUT {
             Some(body_bytes.clone())
@@ -2465,11 +2477,16 @@ mod tests {
         assert_eq!(wired("NeverWiredArm"), 0, "消费点计数器坏了 ⇒ ⑥ 这一条恒真");
     }
 
-    /// b181：请求体/响应体读取失败不得静默折成空日志字段（空体与读失败必须可区分）。
-    /// 两处 `to_bytes` 的 Err 分支必须把原因带出（Some(e.to_string())），
-    /// 两个日志字段（oper_param / json_result）必须落 `unreadable_sentinel`。
+    /// b181 + b408：读失败的两种结局必须各自正确，且都不得静默折成空日志字段。
+    ///
+    /// - **响应体**读失败：仍是"可区分的非空哨兵"（`json_result` 落 `unreadable_sentinel`），
+    ///   因为响应已经生成、审计行要落；
+    /// - **请求体**读失败（b408 修正）：不再"转发空体 + 落哨兵"——转发空体会让下游
+    ///   `Json`/`ValidatedJson` 按 EOF 判成"畸形 JSON"回 400，而同一份超限请求若带
+    ///   Content-Length（透传分支）会得到 413，同一原因两种结论。现在请求侧读失败一律
+    ///   **fail-closed 返回 413**（文案与提取器契约同源），审计行不落（没有业务操作发生）。
     #[test]
-    fn body_read_failure_is_a_distinct_sentinel_not_empty_log_field() {
+    fn body_read_failure_is_distinct_sentinel_or_fail_closed() {
         let cfg = crate::common::prod_scan::Scan {
             strip_test_code: true,
             comments: crate::common::prod_scan::Comments::Blank,
@@ -2484,52 +2501,57 @@ mod tests {
             to_bytes_sites, 2,
             "生产码应有请求体/响应体两处 to_bytes，实测 {to_bytes_sites}"
         );
-        // 失败原因必须被带出：两处 Some(e.to_string())
-        let carried = text.matches("Some(e.to_string())").count();
+
+        // ① 请求侧：读失败必须是 413 fail-closed（窗口 = `let body_bytes = match to_bytes(`
+        //    到下一个 `if body_bytes.len()`）
+        let at = text
+            .find("let body_bytes = match to_bytes(")
+            .expect("请求体读取处消失");
+        let rest = &text[at..];
+        let end = rest
+            .find("if body_bytes.len()")
+            .expect("请求体超阈值分支消失");
+        let request_window = &rest[..end];
         assert!(
-            carried >= 2,
-            "两处 to_bytes 读失败都必须把原因带进 read_err（实测 {carried}），否则日志落空串无从归因"
+            request_window.contains("StatusCode::PAYLOAD_TOO_LARGE"),
+            "请求体读失败必须 fail-closed 返回 413（实际窗口：{request_window}）"
         );
-        // 两个日志字段都必须落哨兵（下限 2，且必须在 oper_param / json_result 的赋值窗口内）
-        let sentinel = "unreadable_sentinel(";
-        let sites = text.matches(sentinel).count();
         assert!(
-            sites >= 2,
-            "oper_param 与 json_result 都必须落读取失败哨兵，实测 {sites}"
+            request_window.contains("rejection_message("),
+            "413 文案必须复用提取器契约的单一事实源（common::extract::rejection_message）"
+        );
+        assert!(
+            !request_window.contains("Default::default()"),
+            "请求体读失败不得再\"转发空体\"（那会让下游把超限误判成畸形 JSON）"
         );
 
-        // 逐处校验：`let <field> = match &..._err { Some(err) => unreadable_sentinel ... }`。
-        // 必须锚到 `= match`（oper_param 在"超大请求体"分支还有一个 format! 赋值，是合法旁路）。
-        for (field, matcher) in [
-            ("oper_param", "let oper_param = match &read_err"),
-            (
-                "json_result_raw",
-                "let json_result_raw = match &resp_read_err",
-            ),
-        ] {
-            let at = text
-                .find(matcher)
-                .unwrap_or_else(|| panic!("日志字段 {field} 的 match 赋值处消失"));
-            let rest = &text[at..];
-            let end = rest.find(";\n").unwrap_or(rest.len());
-            let stmt = &rest[..end];
-            assert!(
-                stmt.contains(sentinel),
-                "{field} 的赋值窗口必须含读取失败哨兵分支，实际：{stmt}"
-            );
-        }
-        // 合成双向：把一处的哨兵分支换成空串必须被点名（判据不得恒绿）
-        let broken = text.replacen(
-            concat!(
-                "Some(err) => crate::common::outbound_error_body::",
-                "unreadable_sentinel(err)"
-            ),
-            "Some(_err) => String::new()",
+        // ② 响应侧：仍必须落哨兵（带失败原因）
+        let sentinel = "unreadable_sentinel(";
+        let at = text
+            .find("let json_result_raw = match &resp_read_err")
+            .expect("响应体读失败的哨兵赋值处消失");
+        let rest = &text[at..];
+        let end = rest.find(";\n").unwrap_or(rest.len());
+        let stmt = &rest[..end];
+        assert!(
+            stmt.contains(sentinel),
+            "json_result 的赋值窗口必须含读取失败哨兵分支，实际：{stmt}"
+        );
+        assert!(
+            text.matches("Some(e.to_string())").count() >= 1,
+            "响应体读失败必须把原因带出（否则日志落空串无从归因）"
+        );
+
+        // 合成双向：把 413 返回换成"转发空体"必须被 ① 的三条断言判红（判据不得恒绿）
+        let broken = request_window.replacen(
+            "return crate::common::response::status_error(",
+            "let _fallback = (Default::default(),",
             1,
         );
         assert!(
-            broken.matches(sentinel).count() < sites,
-            "合成：把哨兵分支改成空串后，哨兵调用点必须减少（判据不得恒绿）"
+            !broken.contains("StatusCode::PAYLOAD_TOO_LARGE")
+                || broken.contains("Default::default()"),
+            "合成：改回转发空体后判据必须命中（否则本锁恒绿）"
         );
     }
 
