@@ -1030,11 +1030,54 @@ fn collect_system_metric(metric: &str) -> Result<f64, ServiceError> {
 /// 错误类型为 `Box<dyn Error + Send + Sync>`，与 `registry::TaskFn` 签名对齐
 /// （R5-TYPE-19）；评估内部已逐规则容错，此处仅整体不可恢复错误（如启用规则
 /// 列表查询失败）上抛，由调度器写入 job_log。
+/// 一轮告警评估的**结局类型**（b412）。
+///
+/// 为什么不是 `String`：调度器要按"这一轮有没有真干活"决定日志级别。默认部署（无启用规则）
+/// 每分钟一轮，照旧打 INFO 就是 **1440 行/天纯噪音**（同一文件里 `tokenRevocationCleanup`
+/// 与 `webhookStaleConverge` 都已按"有工作才 info"处理，只有本任务例外）。
+/// 若改用 `summary.contains("跳过")` 判断，就是把文案当判据——改一句文案判据即失效。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertEvalOutcome {
+    /// 无启用规则（默认状态）：本轮无事可做
+    NoEnabledRules,
+    /// `alert:evaluate` 闸满，本轮跳过（服务内已 WARN + 决策指标留痕，这里不重复刷屏）
+    GateBusy,
+    /// 实际评估 `rules` 条，触发 `fired` 条
+    Evaluated { rules: usize, fired: usize },
+}
+
+impl AlertEvalOutcome {
+    /// 本轮是否产生了实际工作（调度器据此选日志级别：true ⇒ info，false ⇒ debug）
+    pub fn did_work(self) -> bool {
+        matches!(self, Self::Evaluated { .. })
+    }
+
+    /// 面向人的摘要（registry 手动执行页/日志共用，保持既有文案不变）
+    pub fn message(self) -> String {
+        match self {
+            Self::NoEnabledRules => pick_owned(
+                "无启用告警规则，本轮评估跳过".to_string(),
+                "No enabled alert rules; evaluation skipped".to_string(),
+            ),
+            Self::GateBusy => pick_owned(
+                alert_eval_busy_summary().to_string(),
+                "alert:evaluate gate is full; this round is skipped and will retry next round \
+                 (no rule is lost)"
+                    .to_string(),
+            ),
+            Self::Evaluated { rules, fired } => pick_owned(
+                format!("评估告警规则 {rules} 条，触发 {fired} 条"),
+                format!("Evaluated {rules} alert rules, triggered {fired}"),
+            ),
+        }
+    }
+}
+
 pub async fn alert_eval_once(
     db: DatabaseConnection,
     store: Arc<dyn SharedStore>,
     config: Arc<Settings>,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<AlertEvalOutcome, Box<dyn std::error::Error + Send + Sync>> {
     // b92 N-90-2：调度器与 registry 手动执行都走这里，必须与单条手动评估共用同一把闸。
     // 闸满 ⇒ 本轮跳过（下一分钟重试，规则不丢），但 WARN + 决策指标都要留痕——
     // 静默跳过会让"告警为什么没触发"永远查不到成因。
@@ -1050,21 +1093,18 @@ pub async fn alert_eval_once(
                 error = %err.message,
                 "告警评估闸已满：本轮跳过，下一轮重试（规则不丢）"
             );
-            return Ok(alert_eval_busy_summary().to_string());
+            return Ok(AlertEvalOutcome::GateBusy);
         }
     };
     let service = SysAlertService::new(db, store, config);
     let (evaluated, fired) = service.evaluate_all().await?;
     if evaluated == 0 {
-        return Ok(pick_owned(
-            "无启用告警规则，本轮评估跳过".to_string(),
-            "No enabled alert rules; evaluation skipped".to_string(),
-        ));
+        return Ok(AlertEvalOutcome::NoEnabledRules);
     }
-    Ok(pick_owned(
-        format!("评估告警规则 {evaluated} 条，触发 {fired} 条"),
-        format!("Evaluated {evaluated} alert rules, triggered {fired}"),
-    ))
+    Ok(AlertEvalOutcome::Evaluated {
+        rules: evaluated,
+        fired,
+    })
 }
 
 /// 闸满时的可行动文案（单测钉住：必须点名入口、说明会重试、并保证规则不丢）。
@@ -1088,7 +1128,14 @@ pub fn register_alert_eval_task(
             let db = db.clone();
             let store = store.clone();
             let config = config.clone();
-            Box::pin(async move { alert_eval_once(db, store, config).await })
+            // 手动执行页展示的是人话摘要：结局类型 → `message()`（与自动调度同一份文案，
+            // 避免两处各写一份）。b412 起结局是类型而非字符串，日志级别由调度器按
+            // `did_work()` 判定。
+            Box::pin(async move {
+                alert_eval_once(db, store, config)
+                    .await
+                    .map(|outcome| outcome.message())
+            })
         }),
     );
     tracing::info!("任务函数已注册: alertEvalTask.run（告警规则评估）");
@@ -1098,7 +1145,50 @@ pub fn register_alert_eval_task(
 
 #[cfg(test)]
 mod tests {
-    use super::{alert_eval_busy_summary, compare};
+    use super::{AlertEvalOutcome, alert_eval_busy_summary, compare};
+
+    /// b412：评估结局必须能区分「有工作」与「空转」。
+    ///
+    /// 判据取类型语义而不是文案：`did_work()` 是调度器选日志级别的唯一依据，
+    /// 若它恒 true ⇒ 默认部署继续每分钟刷 INFO（1440 行/天）；恒 false ⇒ 真触发时反而静默。
+    /// 两个方向都断言，才是可证伪的判据。
+    #[test]
+    fn alert_eval_outcome_distinguishes_idle_from_work() {
+        assert!(
+            !AlertEvalOutcome::NoEnabledRules.did_work(),
+            "无启用规则是空转（默认部署的常态，不得按 INFO 播报）"
+        );
+        assert!(
+            !AlertEvalOutcome::GateBusy.did_work(),
+            "闸满跳过是空转——服务内已 WARN + 决策指标留痕，调度器不必再刷一行"
+        );
+        assert!(
+            AlertEvalOutcome::Evaluated { rules: 1, fired: 0 }.did_work(),
+            "评估过即有工作（本轮触发 0 条也算，否则规则长期不命中就永远看不到心跳）"
+        );
+
+        // 文案不得因改类型而漂移：闸满文案仍是可行动那条（点名入口 + 重试时机 + 不丢规则）
+        let busy = AlertEvalOutcome::GateBusy.message();
+        assert_eq!(
+            busy,
+            alert_eval_busy_summary(),
+            "闸满摘要必须与单一事实源同源"
+        );
+        assert!(
+            busy.contains("alert:evaluate") && busy.contains("下一轮") && busy.contains("规则不丢"),
+            "闸满文案必须可行动，实际: {busy}"
+        );
+        // Evaluated / NoEnabledRules 走 i18n（zh/en 两档都可能），只断言与语言无关的事实
+        let evaluated = AlertEvalOutcome::Evaluated { rules: 3, fired: 2 }.message();
+        assert!(
+            evaluated.contains('3') && evaluated.contains('2'),
+            "评估摘要必须带上条数（否则日志看不出规模），实际: {evaluated}"
+        );
+        assert!(
+            !AlertEvalOutcome::NoEnabledRules.message().is_empty(),
+            "空转摘要不得为空——手动执行页要靠它说明为什么没动静"
+        );
+    }
 
     #[test]
     fn comparator_gt_lt() {

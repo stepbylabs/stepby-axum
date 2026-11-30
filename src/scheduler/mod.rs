@@ -511,7 +511,17 @@ impl JobScheduler {
                     match crate::service::sys_alert_service::alert_eval_once(db, store, config)
                         .await
                     {
-                        Ok(summary) => tracing::info!("内置任务 alertEvalTask: {}", summary),
+                        // b412：只有**真评估过**才 info。默认部署（无启用告警规则）每分钟一轮，
+                        // 无条件 info 等于 1440 行/天纯噪音，把真正的信号埋掉；同文件的
+                        // `tokenRevocationCleanup` / `webhookStaleConverge` 都已是"有工作才 info"。
+                        // 结局是类型（`AlertEvalOutcome`）不是字符串——级别按 `did_work()` 判定，
+                        // 而不是 `message().contains("跳过")` 这种"文案即判据"的写法。
+                        Ok(outcome) if outcome.did_work() => {
+                            tracing::info!("内置任务 alertEvalTask: {}", outcome.message())
+                        }
+                        Ok(outcome) => {
+                            tracing::debug!("内置任务 alertEvalTask: {}", outcome.message())
+                        }
                         Err(e) => tracing::error!("内置任务 alertEvalTask: 评估失败: {}", e),
                     }
                 })
@@ -3718,6 +3728,39 @@ mod tests {
         assert!(
             defective.contains("registry::register_tenant_neutral_task(\"cleanup_expired_logs\""),
             "正控自身失效"
+        );
+    }
+
+    /// b412：内置任务的**空转轮次不得按 INFO 播报**（默认部署每分钟一轮 ⇒ 1440 行/天噪音）。
+    ///
+    /// 判据取「结局类型 + 级别分派」而不是文案：`AlertEvalOutcome::did_work()` 是级别唯一依据；
+    /// `message().contains("跳过")` 这类写法改一句文案即失效（"文案即判据"）。
+    /// 反向断言锁住旧形态（`Ok(summary) => tracing::info!`）——只改正向会让旧写法同时通过，
+    /// 两者语义相反。变异实证：把分派改回无条件 info ⇒ 正向与反向同时红。
+    #[test]
+    fn builtin_alert_task_logs_idle_rounds_at_debug_only() {
+        // 折叠空白但**保留一个空格**：断言里含中文文案（内部本来就有空格），
+        // 用 join("") 会把它粘成 `内置任务alertEvalTask` 而永远匹配不上。
+        let flat = |s: &str| -> String { s.split_whitespace().collect::<Vec<_>>().join(" ") };
+        let sched = flat(
+            &crate::common::prod_scan::prod_file(
+                "src/scheduler/mod.rs",
+                &crate::common::prod_scan::Scan::default(),
+            )
+            .text(),
+        );
+        assert!(
+            sched.contains("outcome.did_work()"),
+            "alertEvalTask 的日志级别必须按 AlertEvalOutcome::did_work() 分派——\
+             无条件 info 会让默认部署每分钟刷一行"
+        );
+        assert!(
+            sched.contains("tracing::debug!(\"内置任务 alertEvalTask:"),
+            "空转轮次必须降到 debug（与 tokenRevocationCleanup / webhookStaleConverge 同口径）"
+        );
+        assert!(
+            !sched.contains("Ok(summary) => tracing::info!(\"内置任务 alertEvalTask"),
+            "禁止回到「结局是字符串、无条件 info」的旧形态"
         );
     }
 
