@@ -120,6 +120,19 @@ pub fn get_task(invoke_target: &str) -> Option<TaskFn> {
     registry.get(invoke_target).cloned()
 }
 
+/// 仅查询该 invoke_target 是否已注册（不取任务函数）
+///
+/// 存在性校验（如创建/编辑定时任务时的 `guard_invoke_target_exists`）应该用本函数
+/// 而不是 `get_task`：`get_task` 返回可调用函数体，语义上是"分派点"，形状锁
+/// `every_task_dispatch_site_is_behind_the_scope_gate` 要求每个分派点都过档位闸；
+/// 查名字不执行任务体，不是分派路径，不该也无须持有调度闸。
+///
+/// 容错：与 `get_task` 同——锁中毒时恢复守卫。
+pub fn has(invoke_target: &str) -> bool {
+    let registry = TASK_REGISTRY.read().unwrap_or_else(|e| e.into_inner());
+    registry.contains_key(invoke_target)
+}
+
 /// 列出所有已注册的 invoke_target
 ///
 /// 用于调试和启动日志

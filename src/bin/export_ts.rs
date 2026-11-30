@@ -148,6 +148,7 @@ fn main() {
         stepby_axum::handler::sys_scim_group_handler::ScimGroupAdminUpsertDto,
         // ---- service：其它 VO / DTO ----
         stepby_axum::service::sys_job_service::JobVo,
+        stepby_axum::service::sys_job_service::JobRunReportVo,
         stepby_axum::service::sys_logininfor_service::LoginDailyStat,
         stepby_axum::service::sys_pat_service::PatVo,
         stepby_axum::service::sys_pat_service::CreatePatDto,

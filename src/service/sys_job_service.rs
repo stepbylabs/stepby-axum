@@ -226,6 +226,29 @@ impl From<&JobLogQueryDto> for PageDomain {
 
 // ==================== VO ====================
 
+/// 手动执行的结局 VO（b415）。
+///
+/// 存在理由：`POST /monitor/job/run` 过去只回「已受理」，任务失败（目标未注册、任务体报错、
+/// 超时）时界面照样弹绿色「执行成功」——用户点一次什么也没验证到。现在把真实结局带回：
+/// - `completed=false`：任务体在等待窗口内没跑完（仍以 `sys_job_log` 为准）
+/// - 失败结局直接以 4xx + 原因返回（前端 request 层统一弹错，页面不得再报成功）
+#[derive(Debug, Clone, Serialize, TS, ToSchema)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct JobRunReportVo {
+    /// 任务是否已在等待窗口内跑完
+    pub completed: bool,
+    /// 与 `sys_job_log.job_message` 同源的说明（成功为任务返回消息 + 耗时）
+    pub message: String,
+}
+
+/// 手动执行等待结局的窗口（秒）。
+///
+/// 取值依据：调度器任务体上限 `TASK_TIMEOUT_SECS = 60`，加 10s 给日志落库与锁释放收尾；
+/// 必须**显著小于**路由层 120s 止损（b140），否则请求会先被路由超时掐断，
+/// 用户看到 504 而任务其实跑完了——那是把"结局已知"又变回"结局未知"。
+const MANUAL_RUN_WAIT_SECS: u64 = 70;
+
 /// 任务响应 VO（在 SysJobModel 基础上增加 nextValidTime 计算字段）
 #[derive(Debug, Clone, Serialize, TS, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -353,6 +376,27 @@ impl SysJobService {
     ///
     /// 判据本身住在 `scheduler::registry::tenant_may_invoke`（纯函数），两处共用，
     /// 不得在此重写一份档位表（两份实现必漂）。
+    /// **invoke_target 存在性闸**（b415）：创建/编辑时就拒绝一个注册表里根本没有的目标。
+    ///
+    /// 立案：`execute_inner` 的文档写着"创建侧给早拒（不让任务建成一条永远失败的行）"，
+    /// 但创建侧只判了**档位**（`guard_invoke_target`），没判**存在性**——
+    /// `invoke_target=noSuchTask.run` 能建成功（200「新增成功」，列表里状态正常），
+    /// 之后每一轮触发都在 `sys_job_log` 里失败，用户毫无察觉。
+    /// 注册表是编译期静态注册的（启动时建表），"现在不存在"等价于"永远不存在"，
+    /// 因此这里可以安全早拒；执行侧的 `invoke_target_not_found` 仍是最后防线
+    /// （防"存量行指向后来被移除的目标"这种版本演进场景）。
+    ///
+    /// 顺序：先档位（403，不泄露目标是否存在）再存在性（400 点名）——与执行侧同序。
+    fn guard_invoke_target_exists(invoke_target: &str) -> Result<(), ServiceError> {
+        if crate::scheduler::registry::has(invoke_target) {
+            return Ok(());
+        }
+        Err(ServiceError::bad_request(&crate::tr!(
+            "error.job.invoke_target_not_found",
+            target = invoke_target
+        )))
+    }
+
     fn guard_invoke_target(job_tid: i64, invoke_target: &str) -> Result<(), ServiceError> {
         if crate::scheduler::registry::tenant_may_invoke(job_tid, invoke_target) {
             return Ok(());
@@ -460,6 +504,7 @@ impl SysJobService {
         // b144：档位闸。新建行的归属租户就是操作者，故用 operator_tid；
         // 与执行侧（`scheduler::execute_inner`）共用 `registry::tenant_may_invoke` 一份判据。
         Self::guard_invoke_target(operator_tid, &dto.invoke_target)?;
+        Self::guard_invoke_target_exists(&dto.invoke_target)?;
 
         // b337：查重（check-then-act）与「插入 → 注册调度器」同闸——两个并发同名新建
         // 原本都能通过查重；新行 id 虽然后生成，但插入提交后到 add_job 之间若被并发删除，
@@ -585,6 +630,7 @@ impl SysJobService {
         // 否则会出现"平台代管时允许改、租户自己执行时被拒"的错位（AGENTS 铁律：
         // 读侧与写侧共用同一租户谓词）。
         Self::guard_invoke_target(existing.tenant_id, &dto.invoke_target)?;
+        Self::guard_invoke_target_exists(&dto.invoke_target)?;
 
         let old_status = existing.status.as_deref().unwrap_or("0").to_string();
         let new_status = dto.status.unwrap_or_else(|| old_status.clone());
@@ -916,7 +962,7 @@ impl SysJobService {
         &self,
         dto: JobRunDto,
         operator_tid: i64,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<JobRunReportVo, ServiceError> {
         crate::common::i18n::validate(&dto)?;
 
         let job = self
@@ -941,11 +987,41 @@ impl SysJobService {
 
         // 受理结果必须如实回报：`concurrent='1'` 的任务正在跑时，调度器不会派发第二次，
         // 旧实现无论派发与否都回 200，前端弹「执行成功」而实际一次都没跑（㊺ 不可观测的成功）。
-        match self.scheduler.run_once(&job).await? {
-            crate::scheduler::RunOnceOutcome::Started => Ok(()),
-            crate::scheduler::RunOnceOutcome::Busy => {
-                Err(ServiceError::conflict(&crate::tr!("error.job.busy")))
-            }
+        let Some(report_rx) = self.scheduler.run_once_observed(&job).await? else {
+            return Err(ServiceError::conflict(&crate::tr!("error.job.busy")));
+        };
+
+        // b415：连**执行结局**一起如实回报。任务体本身有 60s 上限（`TASK_TIMEOUT_SECS`），
+        // 等待窗口取 70s（= 上限 + 落库/释放锁余量），仍远小于路由层 120s 止损；
+        // 因此"任务没跑成"在绝大多数情况下能当场告诉用户，而不是塞进日志里等他自己翻。
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(MANUAL_RUN_WAIT_SECS),
+            report_rx,
+        )
+        .await
+        {
+            Ok(Ok(report)) if !report.failed => Ok(JobRunReportVo {
+                completed: true,
+                message: report.message,
+            }),
+            Ok(Ok(report)) => Err(ServiceError::bad_request(&crate::tr!(
+                "error.job.run_failed",
+                reason = report.message
+            ))),
+            // 发送端随 panic 一起 drop：任务执行被中断（panic 已被 execute_with_logging 拦住
+            // 并落了 job_log，这里只负责把"中断"这个结局告知调用方）
+            Ok(Err(_)) => Err(ServiceError::internal(&crate::tr!(
+                "error.job.run_interrupted"
+            ))),
+            // 理论上不可达（任务体 60s 上限 < 70s 窗口）：超时按"仍在执行"如实回报，
+            // 不假装成功，也不把已经派发出去的任务说成失败。
+            Err(_) => Ok(JobRunReportVo {
+                completed: false,
+                message: crate::tr!(
+                    "msg.scheduler.run_still_running",
+                    secs = MANUAL_RUN_WAIT_SECS
+                ),
+            }),
         }
     }
 
@@ -1745,6 +1821,58 @@ mod tests {
         assert!(
             !violations(&mutated).is_empty(),
             "变异：拆掉调度器闸后判据仍绿 ⇒ 锁失效"
+        );
+    }
+
+    /// b415：手动执行的结局必须回到调用方，且**创建侧就拒绝不存在的调用目标**。
+    ///
+    /// 两处形状各自可证伪：
+    /// ① `run_job_once` 必须 `run_once_observed` + 等通道；只有 `run_once`（只知派发）
+    ///    ⇒ 又回到"任务失败但界面报成功"。失败分支必须走 `bad_request`（前端弹错并带原因），
+    ///    不得静默折叠成 `Ok`。
+    /// ② 创建/编辑都必须过 `guard_invoke_target_exists`（3 处出现：定义 1 + add 1 + edit 1），
+    ///    少一处就会有一半入口能存下"永远失败的任务行"（b415 实测：创建侧确实漏了）。
+    #[test]
+    fn manual_run_reports_outcome_and_create_rejects_unknown_target() {
+        // 采集面用 `prod_scan`（自动剥掉 `#[cfg(test)]` 段）：本判据的字面量本身就含
+        // `Self::guard_invoke_target_exists(`，直接数 `include_str!` 会把**本行自己**数进去
+        // ——「判据自吞」这个坑在本仓已经踩过（b368），这里用生产码采集面从结构上避开。
+        let prod = crate::common::prod_scan::prod_file(
+            "src/service/sys_job_service.rs",
+            &crate::common::prod_scan::Scan::default(),
+        )
+        .text();
+        let src = prod.as_str();
+
+        let body = crate::common::prod_scan::fn_body(src, "pub async fn run_job_once(")
+            .expect("run_job_once 必须存在");
+        assert!(
+            body.contains("run_once_observed("),
+            "必须用 run_once_observed 取结局通道（run_once 只知派发）"
+        );
+        assert!(
+            body.contains("report_rx") && body.contains("timeout("),
+            "必须带超时地等待结局通道（否则长任务会拖到路由层 124/504）"
+        );
+        assert!(
+            body.contains("error.job.run_failed"),
+            "失败结局必须以 4xx + 原因返回，不得静默 Ok"
+        );
+        assert!(
+            body.contains("error.job.busy"),
+            "闸被占用时仍要如实回报 Busy（㊺ 那条判据不能丢）"
+        );
+
+        // 计数口径：**只数调用点**（`Self::` 前缀）。判据字面本身含 `guard_invoke_target_exists(`，
+        // 直接数字符串会把本行自己也数进去（4 处）；而且定义与注释都不该被算作接线点。
+        assert_eq!(
+            src.matches("Self::guard_invoke_target_exists(").count(),
+            2,
+            "add 与 edit 必须各接一次存在性闸（少一处那个入口就能存下永远失败的行）"
+        );
+        assert!(
+            src.contains("fn guard_invoke_target_exists("),
+            "存在性闸本体必须存在（防两处调用指向已删除的函数）"
         );
     }
 }

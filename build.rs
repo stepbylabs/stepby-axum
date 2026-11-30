@@ -100,4 +100,11 @@ fn main() {
     // 仅在 build.rs 自身变更时重新运行，避免每次构建都更新时间戳
     // 导致增量编译失效
     println!("cargo:rerun-if-changed=build.rs");
+
+    // b415：locales 由 rust_i18n 在编译期内嵌进二进制，若不声明重编触发，
+    // 改了 YAML 但没改任何 .rs 时增量构建会复用旧二进制 ⇒ 运行时仍是旧文案
+    //（实测：界面出现原始 key 或旧翻译，且本地无法复现，因为全量构建总是重编）。
+    println!("cargo:rerun-if-changed=locales");
+    println!("cargo:rerun-if-changed=locales/zh-CN.yml");
+    println!("cargo:rerun-if-changed=locales/en-US.yml");
 }

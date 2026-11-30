@@ -105,6 +105,59 @@ pub enum RunOnceOutcome {
     Busy,
 }
 
+/// 一次任务执行的**真实结局**（b415）。
+///
+/// 立案：`run_once` 只回「已派发」，而手动执行接口据此回 `200 执行成功`。任务目标未注册、
+/// 任务函数报错、任务超时——三种结局都只在 `sys_job_log` 里，用户在界面上看到的是绿色
+/// 「执行成功」。实测：`invoke_target=noSuchTask.run` 的任务点「执行一次」→
+/// `200 {"msg":"执行成功"}`，而同一次执行的 job_log 是 `status=1 未找到调用目标: noSuchTask.run`。
+/// 这与 `run_once` 里已经自省过的「㊺ 不可观测的成功」是同一个类，只修了「闸被占用」那一半。
+///
+/// 因为任务体本身有 `TASK_TIMEOUT_SECS` 上限，把结局回传给请求方是**有界**的等待
+/// （远小于路由层 120s 止损），不需要轮询也不需要长连接。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRunReport {
+    /// 任务是否失败（`sys_job_log.status == '1'`）
+    pub failed: bool,
+    /// 耗时（毫秒，与 job_log 的 `duration_ms` 同源同一个计时点）
+    pub elapsed_ms: u64,
+    /// 与 job_log `job_message` 逐字同源的说明（成功为任务返回消息 + 耗时；
+    /// 失败为 `Job execution failed: …`）
+    pub message: String,
+}
+
+impl TaskRunReport {
+    /// 任务体跑完了但失败（job_log status='1' 的同源结局）
+    fn failed(elapsed_ms: u64, message: String) -> Self {
+        Self {
+            failed: true,
+            elapsed_ms,
+            message,
+        }
+    }
+
+    /// 任务体跑完了且成功
+    fn succeeded(elapsed_ms: u64, message: String) -> Self {
+        Self {
+            failed: false,
+            elapsed_ms,
+            message,
+        }
+    }
+
+    /// **没跑**（共享态存储不可用 / 分布式锁被其他实例持有 / 本实例禁止并发跳过）。
+    ///
+    /// 这一档与「跑失败」在 job_log 里都没有行（跳过路径不写日志），但对**手动执行**的
+    /// 用户必须如实回报——否则"点了执行一次，什么都没发生"又会退回不可观测的成功。
+    fn not_run(reason: &str) -> Self {
+        Self {
+            failed: true,
+            elapsed_ms: 0,
+            message: format!("任务未执行：{reason}"),
+        }
+    }
+}
+
 /// SchedulerError → ServiceError 转换（Service 层 ? 自动使用）
 impl From<SchedulerError> for crate::common::error::ServiceError {
     fn from(err: SchedulerError) -> Self {
@@ -1460,6 +1513,26 @@ impl JobScheduler {
     /// 使用 AssertUnwindSafe + catch_unwind 捕获任务函数 panic，
     /// 确保 panic 被记录日志且不影响调度器运行时
     pub async fn run_once(&self, job: &SysJobModel) -> Result<RunOnceOutcome, SchedulerError> {
+        // b415：只关心「有没有派发出去」的调用方走这里；派发与结局上报是**同一段代码**
+        // （委派给 `run_once_observed`），两条入口不可能再出现两个严格度。
+        Ok(match self.run_once_observed(job).await? {
+            Some(_) => RunOnceOutcome::Started,
+            None => RunOnceOutcome::Busy,
+        })
+    }
+
+    /// 手动派发并**取得结局通道**（b415）。
+    ///
+    /// 返回 `None` = 本实例已有同任务在执行（`concurrent='1'`），本次未派发；
+    /// 返回 `Some(rx)` = 已派发，`rx` 在任务结束时给出 [`TaskRunReport`]。
+    ///
+    /// 为什么用 channel 而不是让调用方 inline await：inline await 会让任务**可被取消**
+    /// （HTTP 客户端断开 ⇒ future 被 drop ⇒ 任务半途而废，备份/清理这类任务会留下半成品）。
+    /// 保持 `tokio::spawn` 的不可取消性，只把结局回传，两者兼得。
+    pub async fn run_once_observed(
+        &self,
+        job: &SysJobModel,
+    ) -> Result<Option<tokio::sync::oneshot::Receiver<TaskRunReport>>, SchedulerError> {
         let db = self.db.clone();
         let store = self.store.clone();
         let executing_jobs = self.executing_jobs.clone();
@@ -1480,9 +1553,10 @@ impl JobScheduler {
                 job_name = %job.job_name,
                 "手动执行被跳过：同一任务在本实例执行中（concurrent 禁止并发），如实回报 Busy"
             );
-            return Ok(RunOnceOutcome::Busy);
+            return Ok(None);
         }
 
+        let (report_tx, report_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             // catch_unwind 捕获 async fn 内部的 panic，防止 panic 跨 spawn 边界传播
             // 注意：std::panic::catch_unwind 无法捕获 async fn poll 时的 panic，
@@ -1497,18 +1571,25 @@ impl JobScheduler {
             .catch_unwind()
             .await;
 
-            if let Err(panic_err) = result {
-                tracing::error!(
-                    "任务执行 panic: job_id={}, job_name={}, panic={:?}",
-                    job_clone.job_id,
-                    job_clone.job_name,
-                    panic_err
-                );
-                // ExecutingFlagGuard 的 Drop 已在 unwind 过程中清除标记
+            match result {
+                Ok(report) => {
+                    // 接收方可能已放弃等待（请求超时/断开）：发送失败不是错误，忽略即可。
+                    let _ = report_tx.send(report);
+                }
+                Err(panic_err) => {
+                    tracing::error!(
+                        "任务执行 panic: job_id={}, job_name={}, panic={:?}",
+                        job_clone.job_id,
+                        job_clone.job_name,
+                        panic_err
+                    );
+                    // ExecutingFlagGuard 的 Drop 已在 unwind 过程中清除标记；
+                    // sender 随 panic 一并 drop ⇒ 等待方收到 RecvError，按"执行中断"回报。
+                }
             }
         });
 
-        Ok(RunOnceOutcome::Started)
+        Ok(Some(report_rx))
     }
 
     /// 关闭调度器，停止所有定时任务（P0-R81-020）
@@ -1736,7 +1817,7 @@ async fn execute_with_logging(
     executing_jobs: &Arc<std::sync::Mutex<HashMap<i64, bool>>>,
     job: &SysJobModel,
     preacquired: Option<ExecutingFlagGuard>,
-) {
+) -> TaskRunReport {
     // 分布式锁：TTL 90 秒（REGRESS-008：原 30s < 任务 60s 超时，锁过期后可重复执行）
     // 多实例部署时，其他实例获取锁失败则跳过本次执行
     // P0-6/30 改进：fencing token（UUID）由 store 实现层生成并封装进 LockHandle，
@@ -1762,13 +1843,13 @@ async fn execute_with_logging(
                 job.job_name,
                 e
             );
-            return;
+            return TaskRunReport::not_run("共享态存储不可用（fail-closed，避免多实例重复执行）");
         }
     };
 
     let Some(lock_handle) = lock_handle else {
         tracing::debug!("任务 {} 被其他实例持有分布式锁，跳过本次执行", job.job_name);
-        return;
+        return TaskRunReport::not_run("另一实例正在执行该任务（分布式锁被占用）");
     };
 
     let concurrent = job.concurrent.as_deref().unwrap_or("1");
@@ -1802,7 +1883,7 @@ async fn execute_with_logging(
                         "并发跳过后的分布式锁释放失败：该任务将冻结到锁 TTL 自然过期"
                     );
                 }
-                return;
+                return TaskRunReport::not_run("同一任务正在执行（concurrent 禁止并发）");
             }
         },
     };
@@ -1967,6 +2048,15 @@ async fn execute_with_logging(
             JOB_LOG_WRITE_RETRY.max_attempts,
             e
         );
+    }
+
+    // b415：结局回传给派发方（job_log 的 message 与这里**同源同串**，用户看到的提示
+    // 与日志里的记录不可能不一致）。
+    let report_message = format!("{} (elapsed {}ms)", message, elapsed);
+    if status == "0" {
+        TaskRunReport::succeeded(elapsed as u64, report_message)
+    } else {
+        TaskRunReport::failed(elapsed as u64, report_message)
     }
 }
 
@@ -4204,6 +4294,85 @@ mod tests {
         let log_repo = SysJobLogRepository::new(db.clone());
         let logs = log_repo.find_by_job_name("unit-once", None).await.unwrap();
         assert_eq!(logs.len(), 1);
+    }
+
+    /// b415：手动派发必须能拿到**真实结局**（`run_once_observed`）。
+    ///
+    /// 立案：`run_once` 只回「已派发」，而 `PUT /monitor/job/run` 据此回 `200 执行成功`——
+    /// `invoke_target=noSuchTask.run` 的任务实测同一次执行给出
+    /// `200 {"msg":"执行成功"}` 与 `job_log status=1 未找到调用目标`，用户在界面上看到的是成功。
+    ///
+    /// 判据双向：失败任务必须回 `failed=true` 且消息带原始原因（否则"永远 true"也能绿）；
+    /// 成功任务必须回 `failed=false`（否则"永远失败"也算绿）。
+    #[tokio::test]
+    async fn run_once_observed_reports_the_real_outcome() {
+        let Some(scheduler) = build_scheduler().await else {
+            return;
+        };
+        let db = scheduler.db.clone();
+
+        // 失败目标：注册一个必定返回 Err 的任务函数
+        registry::register_task(
+            "unitTest.scheduler.fails",
+            Arc::new(|| Box::pin(async { Err::<String, _>("boom-from-unit-test".into()) })),
+        );
+        let bad = job(
+            1007,
+            "unit-run-report-fail",
+            "0 0 3 * * *",
+            "unitTest.scheduler.fails",
+        );
+        let rx = scheduler
+            .run_once_observed(&bad)
+            .await
+            .unwrap()
+            .expect("闸空闲时必须派发");
+        let report = tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .expect("结局必须在 10s 内回传")
+            .expect("sender 必须存活（panic 之外的路径都要发结局）");
+        assert!(report.failed, "任务返回 Err ⇒ 结局必须标记失败");
+        assert!(
+            report.message.contains("boom-from-unit-test"),
+            "结局消息必须带原始原因（否则用户看到「失败」却不知道败在哪）：{}",
+            report.message
+        );
+
+        // 成功目标
+        registry::register_task(
+            "unitTest.scheduler.succeeds",
+            Arc::new(|| Box::pin(async { Ok("ok-from-unit-test".to_string()) })),
+        );
+        let good = job(
+            1008,
+            "unit-run-report-ok",
+            "0 0 3 * * *",
+            "unitTest.scheduler.succeeds",
+        );
+        let rx = scheduler
+            .run_once_observed(&good)
+            .await
+            .unwrap()
+            .expect("闸空闲");
+        let report = tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .expect("结局必须在 10s 内回传")
+            .expect("sender 必须存活");
+        assert!(!report.failed, "任务返回 Ok ⇒ 结局不得标记失败");
+        assert!(
+            report.message.contains("ok-from-unit-test") && report.message.contains("elapsed"),
+            "成功消息必须与 job_log 同源（任务消息 + 耗时）：{}",
+            report.message
+        );
+
+        // 结局必须真的落进 job_log（通道与日志两处同源，不能只回给调用方）
+        let log_repo = SysJobLogRepository::new(db.clone());
+        let logs = log_repo
+            .find_by_job_name("unit-run-report-fail", None)
+            .await
+            .unwrap();
+        assert_eq!(logs.len(), 1, "失败任务必须留下一条 job_log（供事后审计）");
+        assert_eq!(logs[0].status.as_deref(), Some("1"));
     }
 
     /// 手动执行的受理结果必须如实：同一任务在本实例执行中（`concurrent='1'`）时，

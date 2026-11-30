@@ -212,12 +212,14 @@ pub async fn run(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<JobRunDto>,
-) -> Result<AjaxResult<()>, AppError> {
-    state
+) -> Result<AjaxResult<crate::service::sys_job_service::JobRunReportVo>, AppError> {
+    // b415：返回**执行结局**而不是"已派发"。失败结局由 service 以 4xx + 原因返回
+    // （request 层统一弹错），成功时带上与 job_log 同源的说明（含耗时）。
+    let report = state
         .job_service
         .run_job_once(dto, operator.tenant_id())
         .await?;
-    Ok(AjaxResult::success_msg(&crate::tr!("msg.success.execute")))
+    Ok(AjaxResult::success(report))
 }
 
 /// POST /monitor/job/export

@@ -507,6 +507,9 @@ error:
   job:
     cron_invalid: cron 表达式非法
     invoke_target_platform_only: 该调用目标属平台专属任务（%{target}），租户的定时任务不得触发，请改用平台管理端执行
+    invoke_target_not_found: 调用目标不存在：%{target}（请检查拼写，或该任务函数是否已在本版本注册）
+    run_failed: 任务执行失败：%{reason}
+    run_interrupted: 任务执行被中断（进程 panic），详情见任务日志
     name_exists: 任务名称已存在
     group_mismatch: 任务组名不匹配
     id_invalid: 任务 ID 不合法
@@ -859,6 +862,7 @@ msg:
     demoNoParams_success: demoNoParams 示例任务执行成功（无业务逻辑，仅演示调度器调用）
     demoParams_success: "demoParams 示例任务执行成功，参数: %{param}（无业务逻辑，仅演示参数传递）"
     demoMultipleParams_success: demoMultipleParams 示例任务执行成功（无业务逻辑，仅演示多参数传递）
+    run_still_running: "任务已派发，但 %{secs}s 等待窗口内未跑完；结果以任务日志为准"
     cleanup_oper_log: "清理操作日志 %{count} 条"
     cleanup_oper_log_failed: "清理操作日志失败: %{err}"
     cleanup_login_log: "清理登录日志 %{count} 条"

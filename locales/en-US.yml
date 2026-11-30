@@ -507,6 +507,9 @@ error:
   job:
     cron_invalid: Invalid cron expression
     invoke_target_platform_only: 'This invoke target is a platform-only task (%{target}); tenant scheduled jobs must not trigger it. Please run it from the platform console.'
+    invoke_target_not_found: 'Invoke target not found: %{target} (check the spelling, or whether that task function is registered in this build)'
+    run_failed: 'Job execution failed: %{reason}'
+    run_interrupted: 'Job execution was interrupted (panic); see the job log for details'
     name_exists: Job name already exists
     group_mismatch: Job group name mismatch
     id_invalid: Invalid job ID
@@ -859,6 +862,7 @@ msg:
     demoNoParams_success: demoNoParams sample task executed successfully (no business logic, demo only)
     demoParams_success: "demoParams sample task executed successfully, param: %{param} (no business logic, param demo)"
     demoMultipleParams_success: demoMultipleParams sample task executed successfully (no business logic, multi-param demo)
+    run_still_running: "Job dispatched but not finished within %{secs}s; check the job log for the final result"
     cleanup_oper_log: "Cleaned %{count} operation log(s)"
     cleanup_oper_log_failed: "Failed to clean operation logs: %{err}"
     cleanup_login_log: "Cleaned %{count} login log(s)"
