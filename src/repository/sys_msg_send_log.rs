@@ -188,8 +188,10 @@ impl SysMsgSendLogRepository {
     }
 
     /// 按 log_id 更新记录（重试后更新状态/retry_count/last_error/send_time）
+    ///
+    /// b417：与 `insert` 同源钳制——重试失败时写回的 `last_error` 同样可能超列宽。
     pub async fn update(&self, model: ActiveModel) -> Result<Model, DbErr> {
-        self.base.update(model).await
+        self.base.update(clamp_last_error(model)).await
     }
 
     /// 原子认领一次重试：`retry_count` 从 `expected` 加到 `expected + 1`，只有真正加上的
@@ -250,7 +252,14 @@ impl SysMsgSendLogRepository {
                 Column::RetryCount,
                 Expr::col(Column::RetryCount).if_null(0).add(1),
             )
-            .col_expr(Column::LastError, Expr::value(reason.to_string()))
+            // b417：与 insert/update 同源钳制——`reason` 由调用方拼错误链，可能超列宽。
+            .col_expr(
+                Column::LastError,
+                Expr::value(crate::common::text_limit::clamp_chars(
+                    reason,
+                    crate::common::text_limit::LOG_TEXT_COLUMN_MAX_CHARS,
+                )),
+            )
             .filter(Column::LogId.eq(log_id))
             .filter(Column::Status.eq("2"))
             .filter(retry_cond)
@@ -271,7 +280,95 @@ impl SysMsgSendLogRepository {
     }
 
     /// 插入发送记录
+    ///
+    /// b417：`last_error` 是 `VARCHAR(1000)`，内容来自 SMTP/网关错误链（`format!("{e}")`）
+    /// —— 长度不受控。SQLite 不校验列宽 ⇒ 本仓测试看不见；MySQL 严格模式/PG 会拒绝整条
+    /// 插入，失败留痕与重试队列同时少一行（用户只看到"发送失败"却没有任何原因）。
+    /// 钳制收在本仓库的插入/更新两个单点（service 有 5 个写入调用方）。
     pub async fn insert(&self, model: ActiveModel) -> Result<Model, DbErr> {
-        self.base.insert(model).await
+        self.base.insert(clamp_last_error(model)).await
+    }
+}
+
+/// `last_error` 列宽钳制（按字符，见 `common::text_limit`）。
+fn clamp_last_error(mut model: ActiveModel) -> ActiveModel {
+    if let sea_orm::ActiveValue::Set(Some(msg)) = &model.last_error {
+        model.last_error = sea_orm::ActiveValue::Set(Some(crate::common::text_limit::clamp_chars(
+            msg,
+            crate::common::text_limit::LOG_TEXT_COLUMN_MAX_CHARS,
+        )));
+    }
+    model
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repository::test_support::migrated_db;
+    use sea_orm::Set;
+
+    /// 5000 字符的 SMTP 错误链 ⇒ `last_error` 落库必须钳到列宽（1000）+ 省略号。
+    ///
+    /// 可证伪：把 `insert` 里的 `clamp_last_error` 去掉后，SQLite 不校验列宽
+    /// （本仓测试库），读回就是 5000 字符 ⇒ 当场红。MySQL 严格模式/PG 上这条
+    /// **失败留痕**插入会直接报错——用户只看到"发送失败"，没有任何原因可查。
+    #[tokio::test]
+    async fn insert_clamps_overlong_last_error() {
+        let db = migrated_db().await.unwrap();
+        let repo = SysMsgSendLogRepository::new(db.clone());
+        let am = ActiveModel {
+            tenant_id: Set(0),
+            to_addr: Set("probe@example.test".to_string()),
+            status: Set(Some("1".to_string())),
+            last_error: Set(Some("smtp: ".to_string() + &"x".repeat(5000))),
+            ..Default::default()
+        };
+        let row = repo.insert(am).await.unwrap();
+        let stored = row.last_error.clone().expect("失败行必须带原因");
+        assert_eq!(
+            stored.chars().count(),
+            crate::common::text_limit::LOG_TEXT_COLUMN_MAX_CHARS,
+            "超长失败原因必须钳到列宽"
+        );
+        assert!(stored.ends_with('…'));
+
+        // update 与 insert 同源：重试失败写回的长原因同样被钳
+        let mut am: ActiveModel = row.into();
+        am.last_error = Set(Some("y".repeat(3000)));
+        let updated = repo.update(am).await.unwrap();
+        assert_eq!(
+            updated.last_error.unwrap().chars().count(),
+            crate::common::text_limit::LOG_TEXT_COLUMN_MAX_CHARS
+        );
+    }
+
+    /// 短错误原样落库（钳制不得改写正常内容）；`None` 保持 `None`。
+    #[tokio::test]
+    async fn short_last_error_is_verbatim_and_none_stays_none() {
+        let db = migrated_db().await.unwrap();
+        let repo = SysMsgSendLogRepository::new(db.clone());
+        let row = repo
+            .insert(ActiveModel {
+                tenant_id: Set(0),
+                to_addr: Set("probe@example.test".to_string()),
+                status: Set(Some("1".to_string())),
+                last_error: Set(Some("smtp timeout".to_string())),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(row.last_error.as_deref(), Some("smtp timeout"));
+
+        let row2 = repo
+            .insert(ActiveModel {
+                tenant_id: Set(0),
+                to_addr: Set("probe2@example.test".to_string()),
+                status: Set(Some("0".to_string())),
+                last_error: Set(None),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(row2.last_error, None, "None 与空串是两件事");
     }
 }

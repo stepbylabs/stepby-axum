@@ -254,7 +254,12 @@ pub async fn export(
         // 不落操作人/筛选条件（可能含 PII）。
         match state
             .task_service
-            .create_task(dto, "system", operator.tenant_id(), &state)
+            // b417：操作人必须写**真实用户名**（此前硬编码 "system"）。任务中心的
+            // "操作人"列与筛选框都读这一列：写成 "system" 后，用户按自己的用户名
+            // 筛不到自己发起的导出，列表里还会把用户动作显示成系统任务（归因错误）。
+            // 回放路径（`op_recording_replay::start`）一直传的是真实 operator，两条
+            // 任务创建链路此前因此不一致。
+            .create_task(dto, operator.username(), operator.tenant_id(), &state)
             .await
         {
             Ok(task) => Some(task.task_id),
@@ -974,6 +979,30 @@ mod tests {
         assert!(
             silent_state_drop_lines("if let Err(err) = state\n    .task_service").is_empty(),
             "合规写法不得误报"
+        );
+    }
+
+    /// b417：导出任务的**操作人**必须是真实用户，不得再写死 `"system"`。
+    ///
+    /// 立案证据（真机）：`POST /monitor/operlog/export`（带 fields）后
+    /// `GET /system/task/list?taskType=operlog_export` 返回
+    /// `operator="system"` + `operatorId=1`——同一行里"操作人是系统"与"操作人 id 是
+    /// 当前用户"自相矛盾。后果：任务中心的"操作人"列把用户动作显示成系统任务，
+    /// 按操作人筛选（`TaskQueryDto.operator` 走 like）永远搜不到自己的导出；
+    /// 回放路径（`op_recording_replay::start`）一直传真实 operator，两条链路不一致。
+    ///
+    /// 本锁读生产视图并**双向**断言：合规写法必须在、缺陷写法必须不在
+    /// （只判前者时，把两种写法都留着也照样绿）。
+    #[test]
+    fn export_task_operator_is_the_real_username() {
+        let text = prod_file("src/handler/sys_oper_log_handler.rs", &Scan::default()).text();
+        assert!(
+            text.contains(".create_task(dto, operator.username(), operator.tenant_id(), &state)"),
+            "导出任务必须把真实用户名写进 sys_task.operator"
+        );
+        assert!(
+            !text.contains(".create_task(dto, \"system\""),
+            "任务操作人不得硬编码 system（任务中心按该列筛选/展示）"
         );
     }
 

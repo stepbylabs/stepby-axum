@@ -64,8 +64,13 @@ async fn test_task_chain() {
         "任务详情 taskId 应匹配，实际: {v}"
     );
     assert_eq!(
-        v["data"]["operator"], "system",
-        "系统任务 operator 应为 system，实际: {v}"
+        v["data"]["operator"], "admin",
+        "b417：导出任务的操作人必须是**发起导出的真实用户**（此前硬编码 \"system\"，\
+         导致任务中心的\"操作人\"列与筛选框对用户动作失效），实际: {v}"
+    );
+    assert_eq!(
+        v["data"]["operatorId"], 1,
+        "operatorId 与 operator 必须指向同一个人（一列两义是 b417 立案的缺陷形状），实际: {v}"
     );
 
     // 5. 批量删除该任务

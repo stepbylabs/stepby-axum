@@ -146,12 +146,17 @@ impl SysBackupLogRepository {
 
     /// 插入一条记录
     pub async fn insert(&self, model: ActiveModel) -> Result<Model, DbErr> {
-        self.base.insert(model).await
+        self.base.insert(clamp_error_msg(model)).await
     }
 
     /// 更新一条记录
+    ///
+    /// b417：`error_msg` 是 `VARCHAR(1000)`；内容来自 pg_dump/mysql stderr（"每条失败语句
+    /// 一行"，大库可达几十 KB）与 `format!("{e}")`。SQLite 不校验列宽 ⇒ 本仓测试看不见；
+    /// MySQL 严格模式/PG 会拒绝这条**失败留痕**，恢复记录丢掉失败结论。
+    /// 钳制收在本仓库的两个写入单点（启动期收敛 / 备份 / 恢复三条调用方）。
     pub async fn update(&self, model: ActiveModel) -> Result<Model, DbErr> {
-        model.update(self.base.db()).await
+        clamp_error_msg(model).update(self.base.db()).await
     }
 
     /// 批量删除（物理删除）
@@ -161,4 +166,15 @@ impl SysBackupLogRepository {
             .exec(self.base.db())
             .await
     }
+}
+
+/// `error_msg` 列宽钳制（按字符，见 `common::text_limit`）。
+fn clamp_error_msg(mut model: ActiveModel) -> ActiveModel {
+    if let sea_orm::ActiveValue::Set(Some(msg)) = &model.error_msg {
+        model.error_msg = sea_orm::ActiveValue::Set(Some(crate::common::text_limit::clamp_chars(
+            msg,
+            crate::common::text_limit::LOG_TEXT_COLUMN_MAX_CHARS,
+        )));
+    }
+    model
 }

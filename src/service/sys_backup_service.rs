@@ -59,12 +59,16 @@ pub const BACKUP_TYPE_TENANT_EXPORT: &str = "tenant_export";
 /// `restore` 恢复记录（无落盘文件）不参与轮转；手动删除接口不受影响。
 const RETAIN_SUCCESS_BACKUPS: usize = 10;
 
-/// 恢复失败原因的落库上限（字符）。
+/// 恢复/备份失败原因的落库上限（字符）。
 ///
 /// psql/mysql 的 stderr 是"每条失败语句一行"，大库恢复失败时可达几十 KB；
-/// 无上限会把 `error_msg` 撑大并随列表接口回显。按字符截断（不是字节）以免
-/// 在 UTF-8 中间切断。
-const RESTORE_ERROR_MAX_CHARS: usize = 4000;
+/// 无上限会把 `error_msg` 撑大并随列表接口回显。
+///
+/// b417：改造前这里是 **4000**，而列定义是 `VARCHAR(1000)`——钳制线比列宽大 4 倍，
+/// 在 MySQL 严格模式/PG 上等于没钳（SQLite 不校验列宽，所以本仓测试一直看不见）。
+/// 现改为引用 `common::text_limit` 的单一常量与实现（按**字符**截断，不在 UTF-8
+/// 中间切断），仓库层 `SysBackupLogRepository::update` 还有第二道同源钳制。
+const RESTORE_ERROR_MAX_CHARS: usize = crate::common::text_limit::LOG_TEXT_COLUMN_MAX_CHARS;
 
 /// SQLite 恢复临时库文件名前缀（与业务文件隔离；陈旧清理只认这个前缀）。
 const SQLITE_RESTORE_TEMP_PREFIX: &str = ".stepby-restore-";
@@ -348,11 +352,9 @@ fn backup_size_error(key: &str, recorded: i64, actual: u64) -> ServiceError {
 
 /// 按字符截断恢复错误信息（保留可读性，避免 UTF-8 中间截断）。
 fn truncate_restore_error(msg: &str) -> String {
-    let mut out: String = msg.chars().take(RESTORE_ERROR_MAX_CHARS).collect();
-    if msg.chars().count() > RESTORE_ERROR_MAX_CHARS {
-        out.push('…');
-    }
-    out
+    // b417：实现收口到 `common::text_limit`——此前本文件有一份私有 `chars().take()`
+    // 实现，而它用的上限（4000）大于列宽（1000）。同一判据两份副本，必然两个严格度。
+    crate::common::text_limit::clamp_chars(msg, RESTORE_ERROR_MAX_CHARS)
 }
 
 /// sqlite3 **点命令**的路径引用。
@@ -2229,10 +2231,16 @@ mod backup_restore_contract_tests {
     fn restore_error_truncation_is_char_safe() {
         let long: String = "错".repeat(RESTORE_ERROR_MAX_CHARS + 10);
         let out = truncate_restore_error(&long);
-        assert_eq!(out.chars().count(), RESTORE_ERROR_MAX_CHARS + 1);
+        // b417：上限是**列宽**（`VARCHAR(1000)`），省略号必须计入——改造前这里断言
+        // `MAX + 1`，于是"钳制"自身就比列宽多一个字符，在 MySQL 严格模式/PG 上照样
+        // 1406 / value too long。判据从"截到上限再补省略号"改成"结果恒 ≤ 上限"。
+        assert_eq!(out.chars().count(), RESTORE_ERROR_MAX_CHARS);
         assert!(out.ends_with('…'));
+        assert_eq!(RESTORE_ERROR_MAX_CHARS, 1000, "必须等于列宽");
         let short = "普通错误";
         assert_eq!(truncate_restore_error(short), short);
+        // 多字节安全：不得在 UTF-8 中间切断（截断结果必须可正常转回字符串）
+        assert!(out.chars().all(|c| c == '错' || c == '…'));
     }
 
     #[test]

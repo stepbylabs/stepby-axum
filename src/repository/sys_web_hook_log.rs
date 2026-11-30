@@ -247,7 +247,17 @@ impl SysWebHookLogRepository {
             .col_expr(Column::Status, Expr::value(status.to_string()))
             .col_expr(Column::StatusCode, Expr::value(status_code))
             .col_expr(Column::Response, Expr::value(response))
-            .col_expr(Column::ErrorMsg, Expr::value(error_msg))
+            // b417：`error_msg` 是 `VARCHAR(1000)`，内容来自 `reqwest` 错误链
+            // （`e.to_string()` 含 URL 与 source 展开）——长度不受控。SQLite 不校验列宽
+            // ⇒ 本仓测试看不见；MySQL 严格模式/PG 会拒绝这条**回填**，行永远停在
+            // "投递中"（只靠每日收敛兜底），且重试队列认领不到它。
+            .col_expr(
+                Column::ErrorMsg,
+                Expr::value(crate::common::text_limit::clamp_opt_chars(
+                    error_msg,
+                    crate::common::text_limit::LOG_TEXT_COLUMN_MAX_CHARS,
+                )),
+            )
             .col_expr(Column::CostMs, Expr::value(cost_ms))
             .filter(Column::Id.eq(id))
             .exec(self.base.db())
@@ -269,7 +279,15 @@ impl SysWebHookLogRepository {
     ) -> Result<u64, DbErr> {
         SysWebHookLog::update_many()
             .col_expr(Column::Status, Expr::value("1".to_string()))
-            .col_expr(Column::ErrorMsg, Expr::value(Some(error_msg.to_string())))
+            // b417：与 `finish_log` 同源钳制（`error_msg` 是 `VARCHAR(1000)`；当前调用方
+            // 传的是常量文案，但参数是 `&str`——钳制放在仓库层才不依赖"调用方都很短"）。
+            .col_expr(
+                Column::ErrorMsg,
+                Expr::value(Some(crate::common::text_limit::clamp_chars(
+                    error_msg,
+                    crate::common::text_limit::LOG_TEXT_COLUMN_MAX_CHARS,
+                ))),
+            )
             .filter(Column::Status.eq("0"))
             .filter(Column::StatusCode.is_null())
             .filter(Column::CreateTime.lt(cutoff))

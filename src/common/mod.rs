@@ -79,6 +79,13 @@ pub mod store_outcome;
 // ⚠ 与 `store_outcome` / `ws_queue` 同侧（排在下面那批 `#[cfg(test)]` 声明**之前**）：
 // 本文件的生产视图刀口取第一个 `#[cfg(test)]` 行，落到它之后 = 这条声明从读
 // `common/mod.rs` 的接线反查里消失（㉓「锁的输入非空且形状对」与「写了没接线＝没写」同源）。
+// 有界文本列（`VARCHAR(n)`）写入的**唯一钳制实现**：按字符截断 + 省略号计入上限。
+//
+// b417 立案：四张日志表的失败原因列宽 1000，而写入的是 `format!("{e}")` / SMTP 错误链 /
+// CLI stderr（长度不受控）。SQLite 不校验 `VARCHAR(n)` ⇒ 本仓测试环境看不见；MySQL 严格
+// 模式与 PG 会拒绝写入，后果是任务永久 running / 失败留痕丢失。同族第二层缺陷见
+// `sys_backup_service`：钳制常量 4000 **大于**列宽 1000 —— 钳制存在但越界。
+pub mod text_limit;
 pub mod token_binding;
 // WebSocket 每连接定向队列的背压与结局观测（有界容量 + 三档计数 + 首告 + `/metrics` 三条量，
 // 见该模块文档的立案理由）。

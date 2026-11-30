@@ -180,7 +180,18 @@ impl SysTaskRepository {
             .col_expr(Column::Current, Expr::value(current))
             .col_expr(Column::UpdateTime, Expr::value(Some(now)));
         if let Some(msg) = result_msg {
-            upd = upd.col_expr(Column::ResultMsg, Expr::value(Some(msg)));
+            // b417：`result_msg` 是 `VARCHAR(1000)`，而调用方传的是 `format!("{e}")`
+            // （回放步骤错误含选择器/URL，运维错误含 SQL 片段）——长度不受控。
+            // SQLite 不校验列宽 ⇒ 本仓测试看不见；MySQL 严格模式/PG 会拒绝这条 **终态**
+            // 写入，行永远停在 `running`（正是本文件注释说"不许发生"的状态）。
+            // 钳制放在本仓库的单点：两个终态入口（complete/fail）都经这里。
+            upd = upd.col_expr(
+                Column::ResultMsg,
+                Expr::value(Some(crate::common::text_limit::clamp_chars(
+                    &msg,
+                    crate::common::text_limit::LOG_TEXT_COLUMN_MAX_CHARS,
+                ))),
+            );
         }
         let res = upd
             .filter(Column::TaskId.eq(task_id))
@@ -744,6 +755,126 @@ mod tests {
             assert!(repo.find_by_id(1).await.unwrap().is_none());
             assert!(repo.find_by_id(2).await.unwrap().is_some());
             assert!(repo.find_by_id(3).await.unwrap().is_some());
+        }
+    }
+
+    // ==================== b417 有界文本列：终态消息钳制 ====================
+
+    mod result_msg_clamp {
+        use super::*;
+        use crate::repository::test_support::migrated_db;
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, Set};
+
+        /// 构造一行**未结束态**任务（钳制只发生在 settle/advance 的未结束态窗口里）
+        async fn seed_running(db: &DatabaseConnection, task_id: i64) {
+            let am = ActiveModel {
+                task_id: Set(task_id),
+                tenant_id: Set(0),
+                task_type: Set("replay".to_string()),
+                task_name: Set("b417".to_string()),
+                status: Set("running".to_string()),
+                progress: Set(0),
+                total: Set(10),
+                current: Set(0),
+                result_msg: Set(None),
+                operator: Set(Some("probe".to_string())),
+                operator_id: Set(Some(1)),
+                create_time: Set(Some(chrono::Utc::now().naive_utc())),
+                update_time: Set(None),
+            };
+            am.insert(db).await.unwrap();
+        }
+
+        /// 5000 字符的失败原因 ⇒ 落库必须是 **1000 字符 + 末尾省略号**。
+        ///
+        /// 可证伪：去掉 `settle_if_open` 里的 `clamp_chars` 后，SQLite 不校验列宽
+        /// （本仓测试库），断言拿到的就是 5000 字符 ⇒ 当场红。MySQL 严格模式/PG 上
+        /// 这条写入会直接报错，任务永远停在 `running`。
+        #[tokio::test]
+        async fn settle_clamps_overlong_result_msg() {
+            let db = migrated_db().await.unwrap();
+            let repo = SysTaskRepository::new(db.clone());
+            seed_running(&db, 1).await;
+
+            let huge = "错".repeat(5000);
+            let row = repo
+                .settle_if_open(
+                    1,
+                    "failed",
+                    0,
+                    0,
+                    Some(huge),
+                    chrono::Utc::now().naive_utc(),
+                )
+                .await
+                .unwrap()
+                .expect("未结束态行必须被写入");
+            let stored = row.result_msg.expect("失败终态必须带原因");
+            assert_eq!(
+                stored.chars().count(),
+                crate::common::text_limit::LOG_TEXT_COLUMN_MAX_CHARS,
+                "超过列宽的失败原因必须被钳到列宽（不是 4000，也不是原样）"
+            );
+            assert!(stored.ends_with('…'), "截断必须留可见标记");
+
+            // 落库值（不是只改了返回值）
+            let again = repo.find_by_id(1).await.unwrap().unwrap();
+            assert_eq!(
+                again.result_msg.unwrap().chars().count(),
+                crate::common::text_limit::LOG_TEXT_COLUMN_MAX_CHARS
+            );
+        }
+
+        /// 短消息原样落库（钳制不得改写正常内容），且长度恰好等于列宽时也不加省略号。
+        #[tokio::test]
+        async fn short_result_msg_is_verbatim() {
+            let db = migrated_db().await.unwrap();
+            let repo = SysTaskRepository::new(db.clone());
+            seed_running(&db, 2).await;
+
+            let exact = "x".repeat(crate::common::text_limit::LOG_TEXT_COLUMN_MAX_CHARS);
+            let row = repo
+                .settle_if_open(
+                    2,
+                    "failed",
+                    0,
+                    0,
+                    Some(exact.clone()),
+                    chrono::Utc::now().naive_utc(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.result_msg.unwrap(), exact, "恰好等于列宽不得加省略号");
+
+            seed_running(&db, 3).await;
+            let row = repo
+                .settle_if_open(
+                    3,
+                    "failed",
+                    0,
+                    0,
+                    Some("short".into()),
+                    chrono::Utc::now().naive_utc(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.result_msg.unwrap(), "short");
+
+            // 顺带确认这张表的列定义确实是 1000（钳制常量与 DDL 同源的运行期对照）
+            let ddl: Option<String> = db
+                .query_one_raw(sea_orm::Statement::from_string(
+                    db.get_database_backend(),
+                    "SELECT sql FROM sqlite_master WHERE name='sys_task'".to_string(),
+                ))
+                .await
+                .unwrap()
+                .map(|r| r.try_get::<String>("", "sql").unwrap_or_default());
+            assert!(
+                ddl.unwrap_or_default().contains("VARCHAR(1000)"),
+                "sys_task.result_msg 的列宽变了：必须同步 text_limit::LOG_TEXT_COLUMN_MAX_CHARS"
+            );
         }
     }
 }
