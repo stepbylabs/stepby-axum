@@ -36,6 +36,8 @@ pub struct CommandVo {
     pub recording_id: i64,
     /// 录制名称（列表展示用，可能为空——录制被删后命令仍在）
     pub recording_name: Option<String>,
+    /// 录制状态（b406：ready/draft/archived——archived 时前端禁点、execute 400）
+    pub recording_status: Option<String>,
     pub placement: String,
     pub scope: String,
     pub options_json: Option<String>,
@@ -53,6 +55,7 @@ impl From<CommandModel> for CommandVo {
             icon: m.icon,
             recording_id: m.recording_id,
             recording_name: None,
+            recording_status: None,
             placement: m.placement,
             scope: m.scope,
             options_json: m.options_json,
@@ -164,7 +167,9 @@ impl RecordingCommandService {
         }
     }
 
-    /// 列出当前用户的命令，附录制名称（一次查询回填，避免 N+1）
+    /// 列出当前用户的命令，附录制名称与状态（一次查询回填，避免 N+1）。
+    /// b406：status 一并带出——前端据此对 archived 命令禁点（菜单/工作台），
+    /// 不再"点了才 400"。
     pub async fn list(
         &self,
         tenant_id: i64,
@@ -177,12 +182,15 @@ impl RecordingCommandService {
             return Ok(vos);
         }
         // 与回放侧同口径：平台态 tid=0 不过滤（否则平台管理员看不到/回填不了他租录制名）
-        let names = self
+        let briefs = self
             .recording_repo
             .names_by_ids(&ids, crate::common::tenant::tenant_scope(tenant_id))
             .await?;
         for vo in &mut vos {
-            vo.recording_name = names.get(&vo.recording_id).cloned();
+            if let Some((name, status)) = briefs.get(&vo.recording_id) {
+                vo.recording_name = Some(name.clone());
+                vo.recording_status = Some(status.clone());
+            }
         }
         Ok(vos)
     }
@@ -409,17 +417,26 @@ impl RecordingCommandService {
         recording_id: i64,
         tenant_id: i64,
     ) -> Result<(), ServiceError> {
-        let visible = self
+        let briefs = self
             .recording_repo
-            .existing_ids(
+            .names_by_ids(
                 &[recording_id],
                 crate::common::tenant::tenant_scope(tenant_id),
             )
             .await?;
-        if !visible.contains(&recording_id) {
+        let Some((_, status)) = briefs.get(&recording_id) else {
             return Err(ServiceError::not_found(pick(
                 "录制不存在或不属于当前租户",
                 "Recording not found or not in the current tenant",
+            )));
+        };
+        // b406：archived = 退役（编辑面早已拒绝它的步骤修改，1153/1213 同口径）——
+        // 绑定面同步拒绝，不给用户"绑了才发现在归档里"的配置；执行面（replay::start）
+        // 另有一道兜底（写入侧可能被历史数据绕过，回放侧是真正出网的那一刻）。
+        if status == "archived" {
+            return Err(ServiceError::bad_request(pick(
+                "录制已归档，无法绑定为命令；请先在录制列表中恢复为就绪状态",
+                "Recording is archived and cannot be bound as a command; restore it to ready first",
             )));
         }
         Ok(())

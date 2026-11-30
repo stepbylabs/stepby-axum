@@ -431,3 +431,99 @@ async fn test_recording_command_rejects_oversized_options() {
     .await;
     assert_eq!(v["code"], 200, "20 条变量的合法选项应通过: {v}");
 }
+
+/// b406：绑定面拒绝归档录制——archived = 退役（编辑面早已拒绝它的步骤修改），
+/// 命令绑定同步拒绝，不给用户"绑了才发现在归档里"的配置。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_recording_command_rejects_archived_recording_binding() {
+    let ctx = TestContext::new().await;
+    let rec_id = seed_recording(&ctx).await;
+    // 置为归档（PUT /tool/recording 的 status 字段）
+    let v = ctx
+        .put_json(
+            "/tool/recording",
+            serde_json::json!({
+                "recordingId": rec_id,
+                "name": "命令绑定用录制",
+                "status": "archived"
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+
+    // 负路径必须走 send_with_token（post_json 内部经 send_json 对非 200 直接 panic——
+    // 取证断言拿不到响应体）
+    let v = send_with_token(
+        &ctx,
+        &ctx.token.clone(),
+        Method::POST,
+        "/tool/recording-command",
+        Some(serde_json::json!({
+            "name": "归档绑定命令", "recordingId": rec_id,
+            "placement": "both", "scope": "*", "enabled": true
+        })),
+    )
+    .await;
+    assert_ne!(v["code"], 200, "绑定归档录制必须 400: {v}");
+    let msg = v["msg"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("归档") || msg.to_lowercase().contains("archived"),
+        "错误文案必须点名归档语义: {v}"
+    );
+}
+
+/// b406：执行面兜底——命令在录制 ready 时绑定，之后录制被归档（历史绑定数据），
+/// execute 必须拒绝（回放是真正出网的那一刻，写入侧可能被历史数据绕过）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_recording_command_execute_rejects_archived_recording() {
+    let ctx = TestContext::new_with(&[], |s| s.server.port = 1).await;
+    let rec_id = seed_recording(&ctx).await;
+    let v = ctx
+        .post_json(
+            &format!("/tool/recording/{rec_id}/steps"),
+            serde_json::json!({ "method": "GET", "path": "/system/notice/list" }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+
+    // ready 状态先成功绑定
+    let created = ctx
+        .post_json(
+            "/tool/recording-command",
+            serde_json::json!({
+                "name": "后归档命令", "recordingId": rec_id,
+                "placement": "both", "scope": "*", "enabled": true
+            }),
+        )
+        .await;
+    let cmd_id = created["data"]["commandId"].as_i64().expect("commandId");
+
+    // 归档录制（历史绑定数据现在指向退役录制）
+    let v = ctx
+        .put_json(
+            "/tool/recording",
+            serde_json::json!({
+                "recordingId": rec_id,
+                "name": "命令绑定用录制",
+                "status": "archived"
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+
+    // 负路径必须走 send_with_token（post_json 对非 200 直接 panic，取证拿不到响应体）
+    let exec = send_with_token(
+        &ctx,
+        &ctx.token.clone(),
+        Method::POST,
+        &format!("/tool/recording-command/{cmd_id}/execute"),
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_ne!(exec["code"], 200, "归档录制的 execute 必须 400: {exec}");
+    let msg = exec["msg"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("归档") || msg.to_lowercase().contains("archived"),
+        "错误文案必须点名归档语义: {exec}"
+    );
+}

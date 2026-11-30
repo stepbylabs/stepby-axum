@@ -632,13 +632,14 @@ impl OpRecordingRepository {
         Ok(rows.into_iter().map(|m| m.recording_id).collect())
     }
 
-    /// 录制 ID → 名称（列表展示用，按 tenant_scope 收敛）。
-    /// 命令列表用一次查询回填名称，避免逐条 find_by_id 的 N+1。
+    /// 录制 ID → (名称, 状态)（命令列表回填 + 命令绑定校验共用，b406 起 status 一并
+    /// 带出：前端对 archived 命令禁点、后端绑定校验拒归档——一次查询回填，避免 N+1）。
+    /// 按 tenant_scope 收敛；与 detail/existing_ids 同一租户口径。
     pub async fn names_by_ids(
         &self,
         ids: &[i64],
         tenant_scope: Option<i64>,
-    ) -> Result<std::collections::BTreeMap<i64, String>, DbErr> {
+    ) -> Result<std::collections::BTreeMap<i64, (String, String)>, DbErr> {
         if ids.is_empty() {
             return Ok(std::collections::BTreeMap::new());
         }
@@ -648,7 +649,10 @@ impl OpRecordingRepository {
             q = q.filter(Column::TenantId.eq(tid));
         }
         let rows = q.all(self.base.db()).await?;
-        Ok(rows.into_iter().map(|m| (m.recording_id, m.name)).collect())
+        Ok(rows
+            .into_iter()
+            .map(|m| (m.recording_id, (m.name, m.status)))
+            .collect())
     }
 }
 

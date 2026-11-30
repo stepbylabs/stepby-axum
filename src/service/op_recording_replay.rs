@@ -315,6 +315,16 @@ impl OpRecordingReplayService {
         options: ReplayOptions,
     ) -> Result<ReplayStartVo, ServiceError> {
         let detail = self.recorder.detail(recording_id, tenant_scope).await?;
+        // b406：archived = 退役——编辑面早已拒绝它的步骤修改，执行面（真正出网的
+        // 这一刻）必须同口径拒绝；写入侧可能被历史数据或直接改库绕过，回放侧是
+        // 第二道校验（AGENTS「判据要问这一刻谁在做那件事」）。draft/ready 可跑
+        // （试跑草稿是正常工作流）。
+        if detail.recording.status == "archived" {
+            return Err(ServiceError::bad_request(pick(
+                "录制已归档，无法回放；请先在录制列表中恢复为就绪状态",
+                "Recording is archived and cannot be replayed; restore it to ready first",
+            )));
+        }
         if detail.steps.is_empty() {
             return Err(ServiceError::bad_request(pick(
                 "该录制还没有任何步骤，无法回放",
