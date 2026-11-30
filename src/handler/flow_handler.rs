@@ -467,7 +467,7 @@ pub async fn export(
 
     export_to_excel_with_fields(
         &crate::tr!("excel.sheet.flow_doc"),
-        "flow_doc",
+        &crate::tr!("excel.sheet.flow_doc"),
         &columns,
         &rows,
         fields.as_deref(),

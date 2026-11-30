@@ -428,7 +428,7 @@ pub async fn export(
 
     let resp = match export_to_excel_with_fields(
         &crate::tr!("excel.sheet.oper_log"),
-        "oper_log",
+        &crate::tr!("excel.sheet.oper_log"),
         &columns,
         &rows,
         fields.as_deref(),

@@ -263,7 +263,7 @@ pub async fn export(
     ];
     export_to_excel(
         &crate::tr!("excel.sheet.web_hook"),
-        "web_hook",
+        &crate::tr!("excel.sheet.web_hook"),
         &columns,
         &rows,
     )
@@ -540,7 +540,7 @@ pub async fn log_export(
     ];
     export_to_excel(
         &crate::tr!("excel.sheet.web_hook_log"),
-        "web_hook_log",
+        &crate::tr!("excel.sheet.web_hook_log"),
         &columns,
         &rows,
     )

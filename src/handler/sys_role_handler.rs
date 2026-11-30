@@ -163,7 +163,13 @@ pub async fn export(
         },
     ];
 
-    export_to_excel(&crate::tr!("excel.sheet.role"), "role", &columns, &rows).await
+    export_to_excel(
+        &crate::tr!("excel.sheet.role"),
+        &crate::tr!("excel.sheet.role"),
+        &columns,
+        &rows,
+    )
+    .await
 }
 
 /// GET /system/role/{id}

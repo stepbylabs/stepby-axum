@@ -222,7 +222,7 @@ pub async fn export(
 
     export_to_excel(
         &crate::tr!("excel.sheet.rate_limit"),
-        "rate_limit",
+        &crate::tr!("excel.sheet.rate_limit"),
         &columns,
         &rows,
     )

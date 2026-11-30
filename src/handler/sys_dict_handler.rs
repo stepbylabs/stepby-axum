@@ -193,7 +193,7 @@ pub async fn dict_type_export(
 
     export_to_excel(
         &crate::tr!("excel.sheet.dict_type"),
-        "dict_type",
+        &crate::tr!("excel.sheet.dict_type"),
         &columns,
         &rows,
     )
@@ -570,7 +570,7 @@ pub async fn dict_data_export(
 
     export_to_excel(
         &crate::tr!("excel.sheet.dict_data"),
-        "dict_data",
+        &crate::tr!("excel.sheet.dict_data"),
         &columns,
         &rows,
     )

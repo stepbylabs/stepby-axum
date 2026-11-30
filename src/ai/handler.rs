@@ -413,7 +413,7 @@ pub async fn export_admin_history(
 
     let response = export_to_excel_with_fields(
         &crate::tr!("excel.sheet.ai_history"),
-        "ai_chat_history",
+        &crate::tr!("excel.sheet.ai_history"),
         &columns,
         &items,
         None,

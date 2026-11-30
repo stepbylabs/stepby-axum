@@ -221,7 +221,13 @@ pub async fn export(
         },
     ];
 
-    export_to_excel(&crate::tr!("excel.sheet.user"), "user", &columns, &rows).await
+    export_to_excel(
+        &crate::tr!("excel.sheet.user"),
+        &crate::tr!("excel.sheet.user"),
+        &columns,
+        &rows,
+    )
+    .await
 }
 
 /// 导入查询参数（对齐前端 ElUpload ?updateSupport=0|1）

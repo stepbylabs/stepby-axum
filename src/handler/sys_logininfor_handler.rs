@@ -374,7 +374,7 @@ pub async fn export(
 
     export_to_excel(
         &crate::tr!("excel.sheet.logininfor"),
-        "logininfor",
+        &crate::tr!("excel.sheet.logininfor"),
         &columns,
         &rows,
     )

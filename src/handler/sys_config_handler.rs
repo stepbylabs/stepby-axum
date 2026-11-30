@@ -356,5 +356,11 @@ pub async fn export(
         },
     ];
 
-    export_to_excel(&crate::tr!("excel.sheet.config"), "config", &columns, &rows).await
+    export_to_excel(
+        &crate::tr!("excel.sheet.config"),
+        &crate::tr!("excel.sheet.config"),
+        &columns,
+        &rows,
+    )
+    .await
 }

@@ -284,7 +284,7 @@ pub async fn export(
 
     export_to_excel(
         &crate::tr!("excel.sheet.alert_rule"),
-        "alert_rule",
+        &crate::tr!("excel.sheet.alert_rule"),
         &columns,
         &rows,
     )

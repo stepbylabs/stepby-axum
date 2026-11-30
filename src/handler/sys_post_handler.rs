@@ -307,5 +307,11 @@ pub async fn export(
         },
     ];
 
-    export_to_excel(&crate::tr!("excel.sheet.post"), "post", &columns, &rows).await
+    export_to_excel(
+        &crate::tr!("excel.sheet.post"),
+        &crate::tr!("excel.sheet.post"),
+        &columns,
+        &rows,
+    )
+    .await
 }

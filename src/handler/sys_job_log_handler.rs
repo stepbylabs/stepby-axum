@@ -233,7 +233,7 @@ pub async fn export(
 
     export_to_excel(
         &crate::tr!("excel.sheet.job_log"),
-        "job_log",
+        &crate::tr!("excel.sheet.job_log"),
         &columns,
         &rows,
     )

@@ -931,4 +931,84 @@ mod tests {
             CONSTANT_MEMORY_THRESHOLD > 0 && EXPORT_MAX_ROWS as usize > CONSTANT_MEMORY_THRESHOLD
         );
     }
+
+    /// b422 形状锁：导出的**下载文件名**必须与**工作表名**是同一份本地化文案。
+    ///
+    /// 立案（真机取证）：16 条导出都写 `export_to_excel(sheet, "<ascii_basename>", …)`，
+    /// 于是中文用户下载到 `oper_log.xlsx`，打开后工作表却叫「操作日志」；b421 补了缺失的
+    /// `.xlsx` 后缀，但"两个名字不同源"这件事还在。修法是把第二实参改成与第一实参
+    /// **同一个** `crate::tr!("excel.sheet.*")` 表达式（复用既有键，不新增 i18n 键）。
+    ///
+    /// 锁的形态刻意是"逐调用点比对两个实参"，而不是"数某个字符串出现 32 次"：
+    /// 前者对新增导出端点自动生效（第 17 条若又写 ASCII 基名会当场红），
+    /// 后者只是把今天的数字钉住，明天加一条就变成要人工重数。
+    #[test]
+    fn export_filename_is_the_same_localized_text_as_sheet_name() {
+        use crate::common::prod_scan::{Scan, prod_file, rel_paths};
+
+        /// 取调用括号内的顶层实参（括号配平；`crate::tr!("…")` 自带右括号，
+        /// 按 `),` 截断会把第一个实参切掉半截 ⇒ 锁恒真）。
+        fn top_level_args(s: &str) -> Vec<String> {
+            let mut out = Vec::new();
+            let mut depth = 0i32;
+            let mut cur = String::new();
+            for ch in s.chars() {
+                match ch {
+                    '(' | '[' | '{' => {
+                        depth += 1;
+                        cur.push(ch);
+                    }
+                    ')' | ']' | '}' => {
+                        if depth == 0 {
+                            break; // 最外层右括号 ⇒ 实参列表结束
+                        }
+                        depth -= 1;
+                        cur.push(ch);
+                    }
+                    ',' if depth == 0 => out.push(std::mem::take(&mut cur)),
+                    _ => cur.push(ch),
+                }
+            }
+            if !cur.trim().is_empty() {
+                out.push(cur);
+            }
+            out
+        }
+
+        let cfg = Scan::default();
+        let mut rels = rel_paths("src/handler");
+        rels.extend(rel_paths("src/ai"));
+
+        let mut checked = 0usize;
+        for rel in &rels {
+            let text = prod_file(rel, &cfg).lines.join("\n");
+            for fname in ["export_to_excel_with_fields(", "export_to_excel("] {
+                let mut from = 0usize;
+                while let Some(pos) = text[from..].find(fname) {
+                    let at = from + pos + fname.len();
+                    from = at;
+                    let parts = top_level_args(&text[at..]);
+                    if parts.len() < 2 {
+                        continue;
+                    }
+                    let sheet = parts[0].trim().to_string();
+                    let file = parts[1].trim().to_string();
+                    assert!(
+                        sheet.starts_with("&crate::tr!(\"excel.sheet."),
+                        "{rel}: 第一个实参应是 crate::tr!(\"excel.sheet.*\")，实际 {sheet:?}"
+                    );
+                    assert_eq!(
+                        file, sheet,
+                        "{rel}: 下载文件名必须与工作表名同源（同一个 tr! 表达式）。\
+                         写成 ASCII 基名会让中文用户拿到 `oper_log.xlsx` 而工作表叫「操作日志」"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(
+            checked >= 16,
+            "采集面异常：只找到 {checked} 个导出调用点（预期 >=16）——锚点失配时本锁会恒真"
+        );
+    }
 }
