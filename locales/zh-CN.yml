@@ -432,6 +432,7 @@ error:
     duration_format: "%{days}天%{hours}小时%{minutes}分钟"
   excel:
     fields_empty: 导出字段列表为空或无匹配字段
+    fields_unknown: "导出字段无匹配：%{fields}（可用字段见导出对话框；请求含未知字段时不再静默少列）"
     build_task_failed: Excel 构建任务失败
     sheet_create_failed: 创建工作表失败
     header_write_failed: 写入表头失败

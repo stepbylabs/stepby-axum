@@ -308,15 +308,36 @@ where
     T: Clone + Send + Sync + 'static,
 {
     // 按 fields 输入顺序匹配列（兼容旧中文名过渡期），保持导出列序与前端选择一致
+    //
+    // b424：**部分未命中也要拒**。原实现只对"全部未命中"报 `fields_empty`，部分未命中
+    // 直接 `filter_map` 丢掉——于是"前端列清单与后端列 key 漂移一项"的表现是：
+    // 用户勾了 3 列、文件里只有 2 列，没有任何提示（导出是异步落盘的，用户很难对比出
+    // 少了哪一列）。同一条契约在"全错"和"错一个"上取两个严格度，正是本仓反复记过的
+    // "两份判据必漂"形态。现在既然全错已 400，部分错也必须 400 并点名未知 key。
     let selected_indices: Vec<usize> = match fields {
         Some(list) if !list.is_empty() => {
             let mut seen = std::collections::HashSet::new();
-            list.iter()
+            let mut unknown: Vec<&str> = Vec::new();
+            let picked: Vec<usize> = list
+                .iter()
                 .filter_map(|f| {
-                    let idx = columns.iter().position(|c| c.key == f || c.header.0 == f)?;
-                    seen.insert(idx).then_some(idx)
+                    let idx = columns.iter().position(|c| c.key == f || c.header.0 == f);
+                    match idx {
+                        Some(i) => seen.insert(i).then_some(i),
+                        None => {
+                            unknown.push(f.as_str());
+                            None
+                        }
+                    }
                 })
-                .collect()
+                .collect();
+            if !unknown.is_empty() {
+                return Err(AppError::bad_request(&crate::tr!(
+                    "error.excel.fields_unknown",
+                    fields = unknown.join(", ")
+                )));
+            }
+            picked
         }
         _ => (0..columns.len()).collect(),
     };
@@ -631,10 +652,31 @@ mod tests {
         let matrix = read_xlsx_rows(&bytes).expect("回读失败");
         assert_eq!(matrix[0].len(), 2);
 
-        // 全部未命中 → fields_empty 错误
+        // 全部未命中 → 400（b424 起文案换 `fields_unknown` 并点名未知 key）
         let miss = vec!["nope".to_string()];
         let err = build_xlsx_inner("data", &cols, &rows, Some(&miss)).unwrap_err();
         assert_eq!(err.code, 400);
+        assert!(
+            err.message.contains("nope"),
+            "错误必须点名未知字段，实际: {}",
+            err.message
+        );
+
+        // b424：**部分未命中同样 400**——原实现静默丢掉未知列（勾 3 列只得 2 列、
+        // 无任何提示），与"全错就 400"是两个严格度。这里同时钉住"已知列不得丢"：
+        // 错误信息里只出现未知项，命中项照旧可用（用另一条成功用例证明）。
+        let partial = vec!["userName".to_string(), "driftedKey".to_string()];
+        let err = build_xlsx_inner("data", &cols, &rows, Some(&partial)).unwrap_err();
+        assert_eq!(err.code, 400, "部分未命中必须拒绝而非静默少列");
+        assert!(
+            err.message.contains("driftedKey") && !err.message.contains("userName"),
+            "只点名未知项，实际: {}",
+            err.message
+        );
+        let ok = build_xlsx_inner("data", &cols, &rows, Some(&["userName".to_string()]))
+            .expect("已知列必须可用");
+        let m = read_xlsx_rows(&ok).expect("回读失败");
+        assert_eq!(m[0], vec!["用户名称"]);
     }
 
     // ---------- 文件名清洗 / RFC5987 / Content-Disposition ----------
