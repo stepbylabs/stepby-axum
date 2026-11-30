@@ -17,6 +17,7 @@ use crate::common::{AjaxResult, AppError, TableDataInfo};
 use crate::entity::sys_logininfor::Model as SysLogininforModel;
 use crate::middleware::Operator;
 use crate::service::sys_logininfor_service::{LoginDailyStat, LogininforQueryDto};
+use crate::shared_store::lockout;
 use crate::state::AppState;
 use crate::utils::parse_id_list;
 
@@ -146,18 +147,53 @@ pub async fn unlock(
         return Err(AppError::new(403, crate::tr!("error.common.forbidden")));
     }
 
-    // 多租户：租户操作者仅能解锁本租户用户（不跨租户清除登录失败日志）
+    // 多租户：租户操作者仅能解锁本租户用户（不跨租户清除登录失败日志）。
+    //
+    // b416：目标存在时以**账号本名**为准，而不是管理员传进来的那串字符。SQLite 的
+    // 用户名比较是 BINARY（大小写敏感）：路径参数 `Admin` 与账号 `admin` 不是同一串，
+    // 按原始参数删日志会留下该账号的失败行（解锁"生效"但日志没清干净）；账号不存在时
+    // 退回原始参数，保持"删 0 行也算成功"的幂等语义。
+    let target_name = target
+        .as_ref()
+        .map(|u| u.user_name.clone())
+        .unwrap_or_else(|| user_name.clone());
     state
         .logininfor_service
         .unlock_user(
-            &user_name,
+            &target_name,
             crate::common::tenant::tenant_scope(operator.tenant_id()),
         )
         .await?;
-    // 同步重置共享态存储中的登录失败计数，否则用户仍会被锁定（auth_service 使用 login_fail:{username}）
-    let fail_key = format!("login_fail:{}", user_name);
-    if let Err(e) = state.store.del(std::slice::from_ref(&fail_key)).await {
-        tracing::warn!("重置共享态存储登录失败计数失败 (user={}): {}", user_name, e);
+    // 同步重置共享态存储中的登录失败计数，否则用户仍会被锁定。
+    //
+    // b416：键**必须**走 `shared_store::lockout` 的同一派生（trim + 小写折叠）。
+    // 改造前这里是拿原始路径参数直接拼 `login_fail:` 键：
+    // MySQL 默认 `*_ci` 排序规则下 `Admin` 与 `admin` 解析到同一账号、日志行保留
+    // 用户输入的原始大小写 ⇒ 管理员对着日志行点「解锁」，删的是
+    // `login_fail:Admin`（不存在），计数实际在 `login_fail:admin`：
+    // 接口 200「解锁成功」、DB 失败日志被删、**账号仍然锁定**（真机复现见 b416 台账）。
+    //
+    // 同时清 `totp:login_fail`：界面承诺是"解锁用户"，而被 TOTP 验证码锁定
+    // （连续错 5 次 / 10 分钟）的账号在只清密码一族时**解锁后依然登不进去**。
+    match lockout::clear_account_lockouts(state.store.as_ref(), &target_name).await {
+        Ok(0) => {
+            // 两个键都不存在：账号本来就没被锁定（或锁定窗口已过）。
+            // 不是错误，但要能与"清掉了"区分开——否则"没锁"和"解锁成功"同形。
+            tracing::debug!(user_name = %target_name, "解锁：该账号当前无锁定计数可清");
+        }
+        Ok(n) => {
+            tracing::info!(user_name = %target_name, cleared = n, "解锁：已清零账号锁定计数");
+        }
+        Err(e) => {
+            // best-effort：DB 侧失败日志已删，计数清零失败只影响"立即生效"，
+            // 不能因此把整个请求判失败（管理员可重试）。但必须留痕——
+            // 静默失败会让界面继续显示"解锁成功"而账号仍被锁。
+            tracing::warn!(
+                user_name = %target_name,
+                error = %e,
+                "解锁：账号锁定计数清零失败（接口仍返回成功，账号可能在 TTL 内继续被锁定）"
+            );
+        }
     }
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.unlock")))
 }
@@ -396,6 +432,26 @@ mod tests {
         assert!(
             unlock_target_allowed(7, None),
             "用户名不存在时保持幂等语义（删 0 行，无真实计数可清）"
+        );
+    }
+
+    /// b416：解锁口的计数键必须走 `shared_store::lockout` 的同一派生，且两族一次清。
+    ///
+    /// 反证（双向）：把清零改回"原始路径参数直接拼 `login_fail:` 键"的形态后，第一条
+    /// 断言变红——那正是"接口 200 但账号仍锁定"的根因；只清密码一族、漏掉
+    /// `totp:login_fail` 时，第二条断言仍绿但 `account_lockout_keys` 的用例会红，
+    /// 两者合起来钉住"解锁 = 真的解锁"。
+    #[test]
+    fn unlock_clears_lockouts_via_single_source() {
+        use crate::common::prod_scan::{Scan, prod_file};
+        let text = prod_file("src/handler/sys_logininfor_handler.rs", &Scan::default()).text();
+        assert!(
+            !text.contains(r#"format!("login_fail:"#),
+            "解锁口不得自行拼 login_fail 键（必须走 shared_store::lockout，否则变体名解锁无效）"
+        );
+        assert!(
+            text.contains("lockout::clear_account_lockouts"),
+            "解锁必须调用 clear_account_lockouts（密码 + 登录 TOTP 两族一次清零）"
         );
     }
 }

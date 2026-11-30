@@ -56,38 +56,15 @@ const MAX_LOGIN_IP_COUNT: i64 = 20;
 /// IP 限流计数 TTL（秒，1 分钟）
 const LOGIN_IP_TTL: i64 = 60;
 
-/// b348：登录/TOTP 失败计数键的用户名归一化（trim + 大小写折叠）——**单一事实源**。
+/// b416：失败计数键的派生与读取口径已迁入 [`crate::shared_store::lockout`]（单一事实源）。
 ///
-/// `find_active_by_user_name` 的大小写折叠交由 DB collation：MySQL 部署（config
-/// 模板默认 `mysql://`）默认 `*_ci` 下 `Admin`/`ADMIN` 与 `admin` 命中同一行；
-/// 失败计数键若用原始字符串分键，每个大小写变体各自享有独立的 5 次配额 ⇒ 账号
-/// 锁定（登录密码与 TOTP 验证码同族）被变体爆破完全绕过。计数键是内部键，折叠
-/// 无用户可见影响；SQLite（BINARY，大小写敏感）下变体本就查不到行，归一化无害。
-/// 登录校验（check_fail_count）、INCR（record_login_failure）、TOTP 计数与成功后
-/// 的 DEL 四处**必须**共用本函数——少一处即留下一个独立配额的分键面。
-fn login_fail_key(prefix: &str, username: &str) -> String {
-    format!("{}:{}", prefix, username.trim().to_lowercase())
-}
-
-/// 读取失败计数（SharedStore 里以十进制字符串存）的**fail-closed**语义。
-///
-/// 三种结局各自有理由：
-/// - 键不存在 ⇒ 0（首次失败，正常起点）；
-/// - 可解析的非负数值 ⇒ 原值；
-/// - **不可解析或为负 ⇒ 上限**：这两种值本服务从不写入，`0`/`None` 在这里恰是 fail-open
-///   方向（等于"从未失败过"，只要把计数改成非数字就能重置锁定窗口），
-///   所以一律按"已锁定"处理；键自身的 TTL 会让异常态自行收敛，不需要人工介入。
-///
-/// 返回 `(计数, 是否为异常值)`：第二个分量只用于让调用方留 WARN，不参与控制流。
-fn fail_count_from_store(raw: Option<String>, max: i64) -> (i64, bool) {
-    match raw {
-        None => (0, false),
-        Some(s) => match s.trim().parse::<i64>() {
-            Ok(n) if n >= 0 => (n, false),
-            _ => (max, true),
-        },
-    }
-}
+/// b348 曾在登录链内部把归一化收敛成"四处共用"，但「解锁用户」handler 是第五处、
+/// 当时没有检索到：它用原始路径参数拼键，于是变体写法（MySQL `*_ci` 下 `Admin`
+/// 与 `admin` 同账号）解锁返回成功而账号仍然锁定。迁移后调用点只剩导入，结构上
+/// 不再有第二份 `format!` 的机会。
+use crate::shared_store::lockout::{
+    LOGIN_FAIL_PREFIX, TOTP_LOGIN_FAIL_PREFIX, fail_count_from_store, login_fail_key,
+};
 
 // ==================== DTO / Vo 定义 ====================
 
@@ -796,7 +773,7 @@ impl AuthService {
         // 已启用 TOTP：先做失败限流检查（防暴力枚举验证码）
         const MAX_TOTP_FAIL: i64 = 5;
         const TOTP_FAIL_TTL: i64 = 600;
-        let fail_key = login_fail_key("totp:login_fail", ctx.username);
+        let fail_key = login_fail_key(TOTP_LOGIN_FAIL_PREFIX, ctx.username);
         let (fail_count, malformed) = fail_count_from_store(
             store.get(&fail_key).await.map_err(|e| {
                 tracing::error!(error = %e, "TOTP 失败计数查询失败（fail-closed 503）");
@@ -983,7 +960,7 @@ impl AuthService {
         store: &Arc<dyn SharedStore>,
         ctx: &LoginContext<'_>,
     ) -> Result<(), ServiceError> {
-        let fail_key = login_fail_key("login_fail", ctx.username);
+        let fail_key = login_fail_key(LOGIN_FAIL_PREFIX, ctx.username);
         // R11：命令级超时由 store 内部统一管理（fail-closed 503）
         let (fail_count, malformed) = fail_count_from_store(
             store.get(&fail_key).await.map_err(|e| {
@@ -1487,7 +1464,7 @@ impl AuthService {
             );
         }
         // (d) DEL login_fail:{username}（清除失败计数；b348：与计数同源归一化键）
-        let fail_key = login_fail_key("login_fail", ctx.username);
+        let fail_key = login_fail_key(LOGIN_FAIL_PREFIX, ctx.username);
         if let Err(e) = store.del(&[fail_key]).await {
             tracing::warn!("登录失败计数清除失败（不阻断登录）: {}", e);
         }
@@ -2084,7 +2061,7 @@ impl AuthService {
         username: &str,
         store: &Arc<dyn SharedStore>,
     ) -> Result<(), ServiceError> {
-        let fail_key = login_fail_key("login_fail", username);
+        let fail_key = login_fail_key(LOGIN_FAIL_PREFIX, username);
         // R11：命令级超时由 store 内部统一管理（fail-closed 503）
         let _: i64 = store
             .incr_with_ttl(&fail_key, u64::try_from(LOGIN_FAIL_TTL).unwrap_or(0))
@@ -2750,24 +2727,6 @@ fn wrap_top_level_page_router(router: RouterVo) -> RouterVo {
 mod tests {
     use super::*;
     use crate::entity::sys_menu::Model as SysMenuModel;
-
-    /// b348：失败计数键归一化——大小写/空白变体必须落到同一把键，
-    /// 否则 MySQL `*_ci` collation 下变体爆破各自享有独立配额（锁定失效）。
-    #[test]
-    fn login_fail_key_folds_case_and_whitespace() {
-        let base = login_fail_key("login_fail", "admin");
-        assert_eq!(login_fail_key("login_fail", "Admin"), base);
-        assert_eq!(login_fail_key("login_fail", "ADMIN"), base);
-        assert_eq!(login_fail_key("login_fail", "aDmIn "), base);
-        assert_eq!(login_fail_key("login_fail", " admin"), base);
-        // TOTP 前缀同函数单源（三处计数 + 成功 DEL 共用）
-        assert_eq!(
-            login_fail_key("totp:login_fail", "Admin"),
-            login_fail_key("totp:login_fail", "admin")
-        );
-        // 不同用户名不得互相污染
-        assert_ne!(base, login_fail_key("login_fail", "root"));
-    }
 
     /// 构造测试用菜单模型
     #[allow(clippy::too_many_arguments)]
@@ -3698,42 +3657,8 @@ mod tests {
         );
     }
 
-    /// 失败计数读取：缺失/正常值照常，异常值必须 fail-closed（按已锁定处理）。
-    ///
-    /// 可证伪：把实现改回 `.and_then(|s| s.parse().ok())` 后，"非数字"与"负数"两条
-    /// 会拿到 0 而变红——那正是 b97 之前的状态（畸形计数 = 重置锁定窗口）。
-    #[test]
-    fn fail_counter_parse_is_fail_closed_on_garbage() {
-        let max = MAX_LOGIN_FAIL_COUNT;
-        assert_eq!(
-            fail_count_from_store(None, max),
-            (0, false),
-            "键缺失 = 首次"
-        );
-        assert_eq!(fail_count_from_store(Some("3".into()), max), (3, false));
-        assert_eq!(
-            fail_count_from_store(Some(" 4\n".into()), max),
-            (4, false),
-            "写入侧可能有空白包裹，trim 后必须照常解析"
-        );
-        assert_eq!(
-            fail_count_from_store(Some("not-a-number".into()), max),
-            (max, true),
-            "非数字必须按已锁定处理（fail-closed），不得读成 0"
-        );
-        assert_eq!(
-            fail_count_from_store(Some("-100".into()), max),
-            (max, true),
-            "负数本服务从不写入，必须按已锁定处理"
-        );
-        assert_eq!(
-            fail_count_from_store(Some("9".into()), max),
-            (9, false),
-            "超上限的合法数值由比较式判定，读取层不得夹取"
-        );
-        // 对照：空串既不是 None 也不是数值 ⇒ 同一 fail-closed 分支
-        assert_eq!(fail_count_from_store(Some(String::new()), max), (max, true));
-    }
+    /// 失败计数读取的 fail-closed 用例已随实现迁入 `shared_store::lockout` 的测试模块
+    /// （b416：同一判据只能有一份测试，否则两份会各自漂移）。
     /// b157 项 1：两个布尔开关的解析口径**各自保留**——验证码是"非 `false` 即开"，
     /// 注册是"非 `true` 即关"。这两条方向相反且都不该被"统一"掉：统一成显式 true 会让
     /// 存量部署的验证码在一次抖动后自己关掉（等于把安全态关掉），统一成非 false 会把

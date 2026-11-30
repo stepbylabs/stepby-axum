@@ -1728,7 +1728,16 @@ mod tests {
             let Some(end) = end else { continue };
             let body = &text[open..end];
             // 属性块在结构体声明之前：`#[serde(rename_all = "camelCase")]`
-            let attr_start = idx.saturating_sub(400);
+            //
+            // b416：回退 400 必须落在**字符边界**上。旧实现直接 `idx.saturating_sub(400)`
+            // 当切片起点，只要该 DTO 之前的注释里有中文（3 字节/字），回退点就可能落进
+            // 一个字的中间 ⇒ 判据自己 panic（`start byte index 1516 is not a char boundary`），
+            // 真缺陷被"判据崩了"掩盖；而它是否触发取决于**同文件其它内容的长短**——
+            // 本轮只是改了相邻 DTO 的注释就让全量 libtest 红了一条。
+            let mut attr_start = idx.saturating_sub(400);
+            while attr_start < idx && !text.is_char_boundary(attr_start) {
+                attr_start += 1;
+            }
             let attrs = &text[attr_start..idx];
             let camel = attrs.contains("rename_all = \"camelCase\"");
             for line in body.lines() {
@@ -1798,6 +1807,25 @@ mod tests {
             missing.is_empty(),
             "这些 DTO 字段被判敏感却没进兜底名单——截断体/form-encoded 路径会明文落审计：\n{}",
             missing.join("\n")
+        );
+    }
+
+    /// b416：属性块回退必须落在字符边界上（否则判据自己 panic，真缺陷被掩盖）。
+    ///
+    /// 反证：把实现退回 `let attr_start = idx.saturating_sub(400);` 直接切片，本用例
+    /// 在第一个 DTO 前有 134 个"败"字（402 字节）时立即 panic
+    /// （`start byte index 2 is not a char boundary`）——与全量 libtest 实测的
+    /// `index 1516 … inside '败'` 同一形态；它是否触发取决于**同文件其它内容的长短**。
+    #[test]
+    fn dto_sensitive_fields_survives_multibyte_prefix_at_slice_edge() {
+        // 402 字节前缀 ⇒ idx-400 = 2，正好落在第一个 3 字节字符内部
+        let prefix = "败".repeat(134);
+        // 字段必须独立成行（`dto_sensitive_fields` 按行识别 `pub ` 开头）
+        let src = format!("{prefix}pub struct FooDto {{\n    pub password: String,\n}}\n");
+        let fields = dto_sensitive_fields(&src);
+        assert!(
+            fields.iter().any(|f| f == "password"),
+            "多字节前缀下的切片必须仍能识别敏感字段，实际 {fields:?}"
         );
     }
 

@@ -18,6 +18,9 @@ use utoipa::ToSchema;
 
 use crate::common::{AjaxResult, AppError};
 use crate::middleware::Operator;
+use crate::shared_store::lockout::{
+    TOTP_DISABLE_FAIL_PREFIX, TOTP_VERIFY_FAIL_PREFIX, fail_count_from_store, user_fail_key,
+};
 use crate::state::AppState;
 
 const TOTP_ISSUER: &str = "Stepby";
@@ -66,6 +69,28 @@ fn map_enabled_lookup(
         );
         AppError::new(503, crate::tr!("error.totp.status_check_failed"))
     })
+}
+
+// ==================== 失败计数生命周期（b416） ====================
+
+/// 自助操作**成功后**清零该操作的失败计数（best-effort，失败必须留痕）。
+///
+/// 为什么必须清（b416）：计数是"连续失败"的度量。改造前 verify / disable 成功路径
+/// 都不清零，于是"错 4 次 → 成功"之后计数仍停在 4，用户在 10 分钟窗口内再错 **1 次**
+/// 就被锁 10 分钟——锁定语义从"连续失败"漂移成"窗口内累计失败"，而登录链
+/// （`finalize_login` / TOTP 登录成功后 DEL）一直是成功后清零。同一类计数两个口径。
+///
+/// 清零失败不阻断成功响应（凭据操作已经完成），但残留计数会让下一次失败提前触发锁定，
+/// 因此必须能被运维看到。
+async fn clear_fail_counter(state: &AppState, fail_key: &str, user_id: i64, operation: &str) {
+    if let Err(e) = state.store.del(&[fail_key.to_string()]).await {
+        tracing::warn!(
+            error = %e,
+            user_id = user_id,
+            operation = operation,
+            "TOTP 失败计数清零失败：残留计数会让下一次失败提前触发锁定（成功后清零是锁定语义的一部分）"
+        );
+    }
 }
 
 // ==================== DTO ====================
@@ -227,19 +252,26 @@ pub async fn verify(
         .map_err(|_| AppError::internal(&crate::tr!("error.totp.user_id_parse_failed")))?;
 
     // 1. 失败限流检查（防暴力枚举）
-    let fail_key = format!("totp:verify_fail:{}", user_id);
-    let fail_count = state
-        .store
-        .get(&fail_key)
-        .await
-        .map_err(|e| {
+    //
+    // b416：读取口径与登录链同源（`lockout::fail_count_from_store`）。改造前这里是
+    // `.and_then(|v| v.parse::<i64>().ok())`——畸形值退化成 `None` ⇒ 当作"从未失败"，
+    // 而同一类键在登录链里是 fail-closed（畸形 ⇒ 按已锁定）。同一威胁模型下两处
+    // 严格度相反，等于留了一个"把计数改成非数字即解锁"的口子。
+    let fail_key = user_fail_key(TOTP_VERIFY_FAIL_PREFIX, user_id);
+    let (fail_count, malformed) = fail_count_from_store(
+        state.store.get(&fail_key).await.map_err(|e| {
             tracing::error!(error = %e, user_id = user_id, "TOTP verify 失败计数查询失败（fail-closed）");
             AppError::new(503, crate::tr!("error.totp.status_check_failed"))
-        })?
-        .and_then(|v| v.parse::<i64>().ok());
-    if let Some(count) = fail_count
-        && count >= MAX_TOTP_VERIFY_FAIL
-    {
+        })?,
+        MAX_TOTP_VERIFY_FAIL,
+    );
+    if malformed {
+        tracing::warn!(
+            user_id = user_id,
+            "TOTP verify 失败计数存储值不可解析（或为负），按已锁定处理（fail-closed，TTL 后自动收敛）"
+        );
+    }
+    if fail_count >= MAX_TOTP_VERIFY_FAIL {
         // b83（AGENTS C.8/C.10）：文案本身就是"请 10 分钟后再试"⇒ 这是"稍后再试"，
         // 不是"你的请求有问题"。此前用 400 呈现，客户端与监控都无法区分
         // "参数错"与"被锁定"，只能靠猜来退避。剩余秒数取键的真实 TTL（读不到回落窗口上限）。
@@ -339,6 +371,8 @@ pub async fn verify(
     }
 
     tracing::info!(user_id = user_id, "用户启用 TOTP 多因子认证");
+    // b416：成功后清零失败计数（"连续失败"语义，与登录链同口径）
+    clear_fail_counter(&state, &fail_key, user_id, "verify").await;
 
     Ok(AjaxResult::success(()))
 }
@@ -399,19 +433,24 @@ pub async fn disable(
         .map_err(|_| AppError::internal(&crate::tr!("error.totp.user_id_parse_failed")))?;
 
     // P0-4：失败限流检查（密码/TOTP 码错误均计数，10 分钟 ≥5 次锁定）
-    let fail_key = format!("totp:disable_fail:{}", user_id);
-    let fail_count = state
-        .store
-        .get(&fail_key)
-        .await
-        .map_err(|e| {
+    //
+    // b416：读取与清零口径同 verify（同源 helper）；改造前同样是 `.parse().ok()` 的
+    // fail-open 形态。
+    let fail_key = user_fail_key(TOTP_DISABLE_FAIL_PREFIX, user_id);
+    let (fail_count, malformed) = fail_count_from_store(
+        state.store.get(&fail_key).await.map_err(|e| {
             tracing::error!(error = %e, user_id = user_id, "TOTP disable 失败计数查询失败（fail-closed）");
             AppError::new(503, crate::tr!("error.totp.status_check_failed"))
-        })?
-        .and_then(|v| v.parse::<i64>().ok());
-    if let Some(count) = fail_count
-        && count >= MAX_TOTP_VERIFY_FAIL
-    {
+        })?,
+        MAX_TOTP_VERIFY_FAIL,
+    );
+    if malformed {
+        tracing::warn!(
+            user_id = user_id,
+            "TOTP disable 失败计数存储值不可解析（或为负），按已锁定处理（fail-closed，TTL 后自动收敛）"
+        );
+    }
+    if fail_count >= MAX_TOTP_VERIFY_FAIL {
         // 与 verify 分支同口径（同一计数键、同一窗口）：429 + Retry-After，不再以 400 呈现。
         let retry = crate::shared_store::lockout_retry_after_secs(
             state.store.as_ref(),
@@ -514,6 +553,8 @@ pub async fn disable(
         .map_err(|_| AppError::internal(&crate::tr!("error.totp.redis_delete_failed")))?;
 
     tracing::info!(user_id = user_id, "用户关闭 TOTP 多因子认证");
+    // b416：成功后清零失败计数（旧密码/旧验证码的失败不再与后续操作相关）
+    clear_fail_counter(&state, &fail_key, user_id, "disable").await;
 
     Ok(AjaxResult::success(()))
 }
@@ -563,6 +604,47 @@ mod tests {
             vec![1]
         );
         assert!(silent_state_drop_lines("if let Err(err) = state\n    .store").is_empty());
+    }
+
+    /// b416：两个自助操作的失败计数必须（a）键派生走 `shared_store::lockout` 单源、
+    /// （b）成功后清零。
+    ///
+    /// 反证（双向）：键退回 `format!("totp:verify_fail:{user_id}")` 时前两条红；
+    /// 删掉任一 `clear_fail_counter(...)` 调用时后两条红——那正是"错 4 次 → 成功 →
+    /// 再错 1 次即被锁 10 分钟"的根因（锁定语义从"连续失败"漂移成"窗口累计"）。
+    #[test]
+    fn totp_fail_counters_are_single_sourced_and_cleared_on_success() {
+        let text = prod_file("src/handler/totp_handler.rs", &Scan::default()).text();
+        assert!(
+            !text.contains(r#"format!("totp:verify_fail:"#),
+            "verify 失败计数键不得自行拼（走 lockout::user_fail_key）"
+        );
+        assert!(
+            !text.contains(r#"format!("totp:disable_fail:"#),
+            "disable 失败计数键不得自行拼（走 lockout::user_fail_key）"
+        );
+        assert_eq!(
+            text.matches("user_fail_key(TOTP_VERIFY_FAIL_PREFIX, user_id)")
+                .count(),
+            1
+        );
+        assert_eq!(
+            text.matches("user_fail_key(TOTP_DISABLE_FAIL_PREFIX, user_id)")
+                .count(),
+            1
+        );
+        assert_eq!(
+            text.matches("clear_fail_counter(&state, &fail_key, user_id, \"verify\")")
+                .count(),
+            1,
+            "verify 成功后必须清零"
+        );
+        assert_eq!(
+            text.matches("clear_fail_counter(&state, &fail_key, user_id, \"disable\")")
+                .count(),
+            1,
+            "disable 成功后必须清零"
+        );
     }
 
     /// 「存储故障 → 404 未启用」这一形状必须全仓不存在（b144 A1）。

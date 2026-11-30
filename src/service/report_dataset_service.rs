@@ -1546,7 +1546,20 @@ async fn probe_columns_via_temp_view(
         ),
     };
     // 三条语句必须同一连接：事务把连接钉住（TEMP VIEW 会话级语义的成立前提）。
-    let txn = db.begin().await.ok()?;
+    //
+    // b416：开启失败**必须留痕**。改造前是 `db.begin().await.ok()?`——回池失败／连接
+    // 不可用会静默退化成"探针没结果"，调用方随即回退词法推断（`SELECT *` 只推出 col1），
+    // 而整条链路上没有任何一条日志能区分"数据库坏了"与"模板确实没有列"。同函数其它
+    // 失败臂（读列失败、0 列）都留 WARN，只有最可能代表基础设施故障的这一条没有。
+    let txn = match db.begin().await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(
+                "列元数据探针开启事务失败（回退词法推断，`SELECT *` 可能只推出 col1）: {e}"
+            );
+            return None;
+        }
+    };
     if txn
         .execute_raw(sea_orm::Statement::from_string(backend, create_sql))
         .await
@@ -2280,8 +2293,14 @@ mod tests {
         let body = prod_scan::fn_body(&text, "async fn probe_columns_via_temp_view(")
             .expect("列探针必须存在且花括号闭合");
         assert!(
-            body.contains("let txn = db.begin().await"),
+            body.contains("let txn = ") && body.contains("db.begin().await"),
             "探针必须开事务把 TEMP VIEW 的三条语句绑到同一连接"
+        );
+        // b416：开启事务失败必须留痕。改造前是 `db.begin().await.ok()?`——连接池故障会
+        // 静默退化成"探针没结果"，调用方回退词法推断，日志里与"模板确实没有列"同形。
+        assert!(
+            body.contains("开启事务失败"),
+            "事务开启失败必须留 WARN（否则基础设施故障与\"模板无列\"在日志里同形）"
         );
         for stmt in ["CREATE TEMPORARY VIEW", "table_info", "DROP VIEW IF EXISTS"] {
             assert!(body.contains(stmt), "探针缺语句：{stmt}");

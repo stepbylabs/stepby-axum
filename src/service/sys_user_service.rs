@@ -2883,6 +2883,8 @@ impl SysUserService {
                 tracing::error!("密码加密 spawn_blocking 失败: {}", e);
                 ServiceError::internal(&crate::tr!("error.common.password_encrypt_failed"))
             })??;
+        // b416：清零锁定计数需要用户名；`existing` 随后要整体转成 ActiveModel（不可再借用）。
+        let target_user_name = existing.user_name.clone();
         let mut am: SysUserActiveModel = existing.into();
         am.password = Set(Some(hashed));
         // 批八十四 项 A：管理员重置 = 新口令交付给"下一个知道它的人"，口令年龄归零重算
@@ -2891,6 +2893,24 @@ impl SysUserService {
         // 标志置回 '1'（用户下次登录被强制改密——开关开启时）
         am.must_change_pwd = Set(Some("1".to_string()));
         self.user_repo.update(am).await?;
+
+        // b416：管理员重置口令 = 该账号已换新凭据，针对**旧口令**的失败锁定不再有任何
+        // 意义。此前这条路径不清计数：管理员把新口令交给用户，用户登录仍被
+        // 429「密码错误次数过多，请 5 分钟后再试」——而这 5 分钟内旧口令已经不存在，
+        // 锁定挡住的只有合法用户。best-effort（清零失败不推翻已落库的重置，记 WARN 留痕，
+        // 管理员仍可在登录日志页点「解锁」补救）。
+        if let Err(e) = crate::shared_store::lockout::clear_account_lockouts(
+            self.store.as_ref(),
+            &target_user_name,
+        )
+        .await
+        {
+            tracing::warn!(
+                user = %target_user_name,
+                error = %e,
+                "重置密码后清零账号锁定计数失败（口令已落库；账号可能在 TTL 内仍被锁定）"
+            );
+        }
 
         Ok(())
     }
@@ -3016,6 +3036,8 @@ impl SysUserService {
             .await?;
 
         let now = crate::common::datetime::now_naive();
+        // b416：停用分支要在 `existing` 被移走前留下用户名（锁定计数按用户名分键）。
+        let target_user_name = existing.user_name.clone();
         let mut am: SysUserActiveModel = existing.into();
         am.status = Set(Some(status.to_string()));
         am.update_by = Set(Some(operator.to_string()));
@@ -3038,6 +3060,25 @@ impl SysUserService {
                     );
                     ServiceError::internal(&crate::tr!("error.user.status_change_revoke_failed"))
                 })?;
+            // b416：停用即撤权，顺带清零该账号的登录失败计数。
+            //
+            // 场景：管理员用"停用再启用"踢掉某人的全部会话（本系统没有单独的"踢全部会话"，
+            // 这是常见替代操作）。计数若不清，重新启用后用户只剩 1 次尝试就再次被锁 5 分钟
+            // ——而他在停用期间根本不可能失败。窗口本来就短（5 分钟 / TOTP 10 分钟），
+            // 清零不构成安全放宽：攻击者等待同窗口即可获得同样的配额。
+            // best-effort：状态与撤权都已生效，清零失败只影响"立即重新登录"，记 WARN 留痕。
+            if let Err(e) = crate::shared_store::lockout::clear_account_lockouts(
+                self.store.as_ref(),
+                &target_user_name,
+            )
+            .await
+            {
+                tracing::warn!(
+                    user = %target_user_name,
+                    error = %e,
+                    "停用后清零账号锁定计数失败（状态与撤权已生效；重新启用后可能仍被计数锁定）"
+                );
+            }
         }
 
         Ok(())

@@ -24,9 +24,12 @@
 //!   把 Set 索引、SCAN 兜底、Lua CAS 等**实现细节封进实现**，调用点不感知档位；
 //! - `consume`（GETDEL）与 `set_nx_ex`（SETNX）是两种不可合并的原子语义；
 //! - 新增任何共享态用途必须先归入本 trait 方法集，**禁止直接 `redis.clone()` 裸调用**。
+//! - 账号锁定计数（`login_fail:*` / `totp:*_fail:*`）的键派生、读取口径与账号维度清零
+//!   统一走 [`lockout`] 模块（b416：解锁口曾自己 `format!` 键，导致「解锁成功但仍锁定」）。
 
 pub mod gc;
 pub mod local_store;
+pub mod lockout;
 pub mod redis_store;
 
 use sea_orm::ConnectionTrait;
