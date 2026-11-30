@@ -306,6 +306,10 @@ file_retention_days = 30
 #   msg_send_log_retention_days = 90      消息发送记录（sys_msg_send_log；send_time 为空的行永不清）
 #   web_hook_log_retention_days = 30      WebHook 推送记录（sys_web_hook_log，出站投递日志；b398）
 #                                         每日清理轮与管理端"清空"入口的保留段共用本键（唯一事实源）
+# ⚠ 以上所有 *_retention_days 必须是**正整数天**（b419）。≤0 视为非法配置：读取时 WARN
+#   点名键名并回落到该键默认值。0 不是"禁用"，而是 cutoff=now ⇒ 每日 03:00 清空整表；
+#   禁用清理请用 retention_mode = "keep"。注意与 [log].file_retention_days = 0（文件轮
+#   显式禁用）语义不同，别互套。
 # 性能采样独立一档（批七十九，**可选**：整段不写 = 沿用 frontend_error_retention_days，
 # 与改造前走同一条无条件删除，存量部署零行为变化）
 #   sys_frontend_error 是统一埋点表，实测 99.93% 是 Web Vitals 采样（101 272 / 101 342）。

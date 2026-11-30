@@ -409,7 +409,7 @@ pub async fn log_clean(
         // b398：保留段天数与每日清理轮同源（[sys_log].web_hook_log_retention_days）
         .clean_logs(
             operator.tenant_id(),
-            state.config.sys_log.web_hook_log_retention_days,
+            state.config.sys_log.web_hook_log_retention_days(),
         )
         .await?;
     Ok(AjaxResult::success(serde_json::json!({

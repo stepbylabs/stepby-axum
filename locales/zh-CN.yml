@@ -34,6 +34,8 @@ error:
     order_num_out_of_range: "排序号 %{value} 超出允许范围（0-%{max}）"
     concurrent_conflict: 同一对象的另一次操作正在进行中，请稍后重试
     concurrent_guard_unavailable: 并发保护暂不可用，本次操作未执行，请稍后重试
+    cleanup_range_both_required: 按时间范围清理必须同时提供开始时间与结束时间
+    cleanup_range_invalid: 开始时间不得晚于结束时间
     session_owner_unresolved: 会话归属暂时无法确认（用户信息读取失败），请稍后重试
     db_failed: 数据库操作失败，请联系管理员
     tx_failed: 数据库事务失败，请联系管理员

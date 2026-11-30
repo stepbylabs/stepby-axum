@@ -640,25 +640,20 @@ impl SysOperLogService {
         end_time: Option<String>,
         tenant_scope: Option<i64>,
     ) -> Result<u64, ServiceError> {
-        let (Some(begin_raw), Some(end_raw)) = (
-            begin_time.as_deref().filter(|s| !s.trim().is_empty()),
-            end_time.as_deref().filter(|s| !s.trim().is_empty()),
-        ) else {
+        // b419：判据收敛到 `common::cleanup_range`（与 logininfor/frontendError 同一份）。
+        // 本函数原有实现已要求"两侧齐备 + 空白串不算提供"，但另两处没有——三份判据
+        // 迟早漂；现在只有一份，单侧/空白/倒置的 400 语义在全仓一致。
+        let Some(range) = crate::common::cleanup_range::parse_cleanup_range(
+            begin_time.as_deref(),
+            end_time.as_deref(),
+        )?
+        else {
             return Err(ServiceError::bad_request(&crate::tr!(
-                "error.oper_log.range_both_required"
+                "error.common.cleanup_range_both_required"
             )));
         };
-        let begin = crate::common::datetime::parse_query_date(begin_raw)?;
-        // b221：end 上界口径（纯日期→含全天、完整时刻→含该秒）收敛到
-        // parse_cleanup_end 单一事实源，与 frontendError/logininfor 两个同类清理入口共用；
-        // 旧的无条件 +1day 在 b218 放宽入参后会把完整时刻多延一整天（物理删除不可逆）。
-        let end = crate::common::datetime::parse_cleanup_end(end_raw)?;
-        if begin > end {
-            return Err(ServiceError::bad_request(&crate::tr!(
-                "error.oper_log.range_invalid"
-            )));
-        }
-        let cond = SysOperLogRepository::range_condition(Some(begin), Some(end), tenant_scope);
+        let cond =
+            SysOperLogRepository::range_condition(Some(range.begin), Some(range.end), tenant_scope);
         self.register_anchor_and_delete(cond, LogRetentionMode::Delete, None)
             .await
     }

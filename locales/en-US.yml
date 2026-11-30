@@ -34,6 +34,8 @@ error:
     order_num_out_of_range: "Sort order %{value} is out of the allowed range (0-%{max})"
     concurrent_conflict: Another operation on the same object is in progress; please retry later
     concurrent_guard_unavailable: Concurrency protection is unavailable; this operation was not executed, please retry later
+    cleanup_range_both_required: Range cleanup requires both a start time and an end time
+    cleanup_range_invalid: Start time must not be later than end time
     session_owner_unresolved: Unable to confirm the session owner right now (user lookup failed); please retry later
     db_failed: Database operation failed, please contact the administrator
     tx_failed: Database transaction failed, please contact the administrator

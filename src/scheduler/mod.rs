@@ -538,7 +538,7 @@ impl JobScheduler {
 
         tracing::info!(
             "内置定时任务注册成功: cleanup_expired_logs (cron: '0 0 3 * * *', 保留 {} 天)",
-            config.sys_log.retention_days
+            config.sys_log.retention_days()
         );
 
         // ==================== 告警规则评估任务（每分钟第 30 秒，错峰其它整分任务）====================
@@ -2441,7 +2441,7 @@ async fn cleanup_expired_logs_inner(
     let logininfor_service =
         crate::service::sys_logininfor_service::SysLogininforService::new(db.clone());
 
-    let retention_days = config.sys_log.retention_days;
+    let retention_days = config.sys_log.retention_days();
 
     // oper_log：链感知删除（锚点登记 + Archive 档导出），物理删除由
     // service 内部事务编排保证"锚点先行"
@@ -2512,7 +2512,7 @@ async fn cleanup_expired_logs_inner(
     // 只有真分档才拆成两条互斥删除（IN / NOT IN 并集覆盖全表，不漏清也不重复清）。
     let frontend_error_service =
         crate::service::sys_frontend_error_service::SysFrontendErrorService::new(db.clone());
-    let fe_retention = config.sys_log.frontend_error_retention_days;
+    let fe_retention = config.sys_log.frontend_error_retention_days();
     let vital_retention = config.sys_log.frontend_vital_retention_days();
     let frontend_cleanup = match vital_retention {
         None => frontend_error_service.clean(fe_retention, None).await,
@@ -2551,7 +2551,7 @@ async fn cleanup_expired_logs_inner(
     // （[sys_log].audit_change_retention_days）。
     let audit_change_service =
         crate::service::sys_audit_change_service::SysAuditChangeService::new(db.clone());
-    let ac_retention = config.sys_log.audit_change_retention_days;
+    let ac_retention = config.sys_log.audit_change_retention_days();
     match audit_change_service.clean_expired(ac_retention).await {
         Ok(affected) => {
             tracing::info!(
@@ -2576,7 +2576,7 @@ async fn cleanup_expired_logs_inner(
         // 即可，不引入生产共享态参数、不改函数签名与三处调用点。
         std::sync::Arc::new(crate::shared_store::LocalStore::new(db.clone())),
     );
-    let msl_retention = config.sys_log.msg_send_log_retention_days;
+    let msl_retention = config.sys_log.msg_send_log_retention_days();
     match msg_service.clean_send_logs_expired(msl_retention).await {
         Ok(affected) => {
             tracing::info!(
@@ -2600,7 +2600,7 @@ async fn cleanup_expired_logs_inner(
     // 直调 repository（谓词与 clean_retention_and_all 的保留段共用同一自由函数）。
     let web_hook_log_repo =
         crate::repository::sys_web_hook_log::SysWebHookLogRepository::new(db.clone());
-    let whl_retention = config.sys_log.web_hook_log_retention_days;
+    let whl_retention = config.sys_log.web_hook_log_retention_days();
     let cutoff = crate::common::datetime::now_naive() - chrono::Duration::days(whl_retention);
     match web_hook_log_repo.delete_older_than(cutoff, None).await {
         Ok(affected) => {

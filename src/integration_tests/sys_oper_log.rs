@@ -1170,6 +1170,23 @@ async fn it_retention_cleanup_is_mutually_exclusive() {
         let _ = create_oper_log(&ctx).await;
         wait_operlog_by_url_n(&ctx, "/system/notice", 2).await
     };
+    // b419：保留期不再接受 0（0 会归一到默认 90 天，见 `SysLogConfig::retention_days()`）。
+    // 要让"跳过"与"真删"在数据上可区分，把两行**造旧**而不是把窗口压到 0：
+    // id1 = 3 天前、id2 = 2 天前，保留 1 天 ⇒ 两者都在待删窗口内，中点仍在它们之间。
+    {
+        use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+        let now = crate::common::datetime::now_naive();
+        for (oid, days) in [(id1, 3i64), (id2, 2i64)] {
+            let row = crate::entity::sys_oper_log::Entity::find_by_id(oid)
+                .one(&ctx.state.db)
+                .await
+                .expect("直查 oper_log")
+                .expect("造数行必须存在");
+            let mut am: crate::entity::sys_oper_log::ActiveModel = row.into();
+            am.oper_time = Set(Some(now - chrono::Duration::days(days)));
+            am.update(&ctx.state.db).await.expect("回填 oper_time 失败");
+        }
+    }
     let cutoff = {
         use sea_orm::EntityTrait;
         let rows = crate::entity::sys_oper_log::Entity::find()
@@ -1194,10 +1211,10 @@ async fn it_retention_cleanup_is_mutually_exclusive() {
         .expect("占锁失败");
     assert!(held, "首次占锁应成功");
 
-    // 把保留期压到 0 天：窗口覆盖刚造的行。这样"跳过"与"真删"在数据上可区分
-    // （否则默认 90 天窗口里没有待删行，跳过断言会退化成恒真）。
+    // 保留 1 天：两行造数时间（3 天前 / 2 天前）都在窗口内，"跳过"与"真删"可区分
+    // （b419：保留期 0 会被归一到默认 90 天，不能再拿 0 当"覆盖刚造的行"的开关）。
     let mut cfg = (*ctx.state.config).clone();
-    cfg.sys_log.retention_days = 0;
+    cfg.sys_log.retention_days = 1;
     cfg.sys_log.retention_mode = "delete".to_string();
     let skipped = crate::scheduler::run_cleanup_expired_logs(
         ctx.state.db.clone(),

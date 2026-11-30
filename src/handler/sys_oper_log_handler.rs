@@ -149,12 +149,13 @@ pub async fn clean(
     )?;
     // 多租户：租户操作者仅清理本租户日志；平台（tenant_id=0）全量
     let tenant_scope = crate::common::tenant::tenant_scope(operator.tenant_id());
-    // 参数判定与 service 侧同一口径：空白串不算"提供"，否则
-    // `params[beginTime]=&params[endTime]=` 会被当成区间模式（旧实现会走到
-    // range_condition(None, None) ⇒ 清空全部本租户日志）。
-    let has_range = [&query.begin_time, &query.end_time]
-        .iter()
-        .any(|v| v.as_deref().is_some_and(|s| !s.trim().is_empty()));
+    // 参数判定与 service 侧同一口径（b419 收敛到 `common::cleanup_range` 单一事实源）：
+    // 空白串不算"提供"；恰好一侧提供 ⇒ 400（旧实现会按单侧开区间删，物理删除不可逆）。
+    let has_range = crate::common::cleanup_range::parse_cleanup_range(
+        query.begin_time.as_deref(),
+        query.end_time.as_deref(),
+    )?
+    .is_some();
     // 传入时间范围时执行按时间清理，否则回退保留期清理（保留最近 30 天）
     let affected = if has_range {
         tracing::warn!(

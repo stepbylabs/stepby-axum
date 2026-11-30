@@ -213,3 +213,83 @@ async fn it_logininfor_export_xlsx_and_403() {
         "无权限用户导出登录日志应 403，实际: {status} {v}"
     );
 }
+
+/// b419：清理入口的区间判据必须"两侧齐备、空白即未提供"，且空白**不得**变成全表删除。
+///
+/// 立案（HTTP 级）：`frontendError` 与 `logininfor` 的 handler 用 `begin_time.is_some()`
+/// 判区间模式，`params[beginTime]=&params[endTime]=` 会被当成区间；service 又把空白解析成
+/// `None`，最终 `delete_by_time_range(None, None)` ⇒ 删除该租户全部行。frontendError 的
+/// 文档契约是"删除保留期之外"（默认 7 天），空串却清空全部记录。单侧传值在两处的行为
+/// 也与 operlog 不一致（operlog 400，另外两处按开区间删）。
+///
+/// 判据：
+/// 1. 单侧（只 begin / 只 end）⇒ 400，且一行不删；
+/// 2. 两侧空白 ⇒ frontendError 回落 7 天保留期（刚写入的行必须幸存）；
+/// 3. logininfor 单侧同样 400（其"无参清空全部"是既有契约，不在此测）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn it_clean_partial_or_blank_range_never_wipes_table() {
+    let ctx = TestContext::new().await;
+
+    // 造一条前端异常（走真实上报端点，避免直写库绕过校验）
+    let v = ctx
+        .post_json(
+            "/monitor/frontendError/report",
+            serde_json::json!({
+                "items": [{
+                    "level": "error",
+                    "source": "vue",
+                    "message": "b419 cleanup range probe",
+                    "pageUrl": "/b419-probe"
+                }]
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    let before = ctx
+        .get_json("/monitor/frontendError/list?pageNum=1&pageSize=50")
+        .await;
+    let total_before = before["total"].as_i64().unwrap_or(0);
+    assert!(total_before >= 1, "上报后必须能查到记录，实际: {before}");
+
+    // 1. 单侧区间 ⇒ 400（旧实现会按开区间删除）
+    for uri in [
+        "/monitor/frontendError/clean?beginTime=2020-01-01",
+        "/monitor/frontendError/clean?endTime=2030-12-31",
+        "/monitor/logininfor/clean?beginTime=2020-01-01",
+        "/monitor/logininfor/clean?endTime=2030-12-31",
+    ] {
+        let (status, body) = ctx.send_raw(ctx.request(Method::DELETE, uri, None)).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "单侧区间必须 400（{uri}），实际: {status} {body}"
+        );
+    }
+
+    // 2. 两侧空白 ⇒ 未提供区间 ⇒ frontendError 走 7 天保留期，刚写入的行必须幸存
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::DELETE,
+            "/monitor/frontendError/clean?beginTime=&endTime=",
+            None,
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "两侧空白应回落保留期清理而不是 400: {v}"
+    );
+    assert_eq!(
+        v["data"]["affected"].as_i64(),
+        Some(0),
+        "刚写入的记录不得被保留期清理删掉（空串被当成区间 = 全表删除）: {v}"
+    );
+    let after = ctx
+        .get_json("/monitor/frontendError/list?pageNum=1&pageSize=50")
+        .await;
+    assert_eq!(
+        after["total"].as_i64(),
+        Some(total_before),
+        "拒绝/空范围路径之后记录数必须不变，实际: {after}"
+    );
+}

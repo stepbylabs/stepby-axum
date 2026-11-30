@@ -485,20 +485,22 @@ impl SysFrontendErrorService {
         end_time: Option<String>,
         tenant_scope: Option<i64>,
     ) -> Result<u64, ServiceError> {
-        let begin = match begin_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
-            _ => None,
-        };
-        // b221：清理区间 end 上界口径收敛到 parse_cleanup_end（纯日期→含全天、
-        // 完整时刻→含该秒），与 operlog/logininfor 共用。旧实现直接 parse_query_date，
-        // 纯日期 end 只删零点一瞬、漏掉当天其余行却返回"成功清理"。
-        let end = match end_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_cleanup_end(s)?),
-            _ => None,
+        // b419：与 logininfor/operlog 共用 `common::cleanup_range` 判据。
+        // 旧实现把空白串解析成 None 后调 `delete_by_time_range(None, None)`：
+        // 接口文档承诺"删除保留期之外"（默认 7 天），`params[beginTime]=&params[endTime]=`
+        // 却会清空本租户**全部**前端异常记录。`*_by_range` 拿不到区间一律 400。
+        let Some(range) = crate::common::cleanup_range::parse_cleanup_range(
+            begin_time.as_deref(),
+            end_time.as_deref(),
+        )?
+        else {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.common.cleanup_range_both_required"
+            )));
         };
         let result = self
             .repo
-            .delete_by_time_range(begin, end, tenant_scope)
+            .delete_by_time_range(Some(range.begin), Some(range.end), tenant_scope)
             .await?;
         Ok(result.rows_affected)
     }

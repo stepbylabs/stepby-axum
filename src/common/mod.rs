@@ -10,6 +10,9 @@ pub mod audit_snapshot;
 pub mod background;
 // 批量操作入参归一（去重保序的唯一实现；重复 id 不得被判成"不存在"）
 pub mod batch_ids;
+// 「按时间区间清理」判据的单一事实源（b419）：空白串不得被当成区间模式，
+// 单侧/倒置一律 400——否则 `delete_by_time_range(None, None)` 会清空整表。
+pub mod cleanup_range;
 // 「存活行」判据的单一事实源（b326）：ORM 谓词与 SCIM 裸 SQL 片段由同一个宏派生
 pub mod alive;
 pub mod clear_fields;

@@ -1763,14 +1763,89 @@ impl SysLogConfig {
         }
     }
 
+    /// 保留天数的**生效值**（b419）：`<= 0` 视为非法配置，WARN 后回落到该键文档默认值。
+    ///
+    /// 为什么必须收敛：这些值直接进 `now - Duration::days(n)` 作为物理删除的 cutoff。
+    /// `n = 0` ⇒ cutoff = 现在 ⇒ **清空全表**（`sys_oper_log` / `sys_logininfor` /
+    /// `sys_job_log` / `sys_frontend_error` / `sys_audit_change` / `sys_msg_send_log` /
+    /// `sys_web_hook_log` / `sys_op_recording_run` / `sys_task` 终态行）。而
+    /// `[log].file_retention_days = 0` 在**同一个每日清理轮**里是"显式禁用"——
+    /// 同名族两个相反语义，运维按后者理解就会删库。禁用清理的唯一开关是
+    /// `[sys_log].retention_mode = "keep"`（模式而非裸 bool，AGENTS 准则③）。
+    ///
+    /// 归零不是"尽力而为"的静默兜底：每次清理轮读一次、非法即 WARN 点名键名与生效值，
+    /// 运维能在日志里看到自己的配置没被采纳。
+    fn effective_retention_days(field: &'static str, value: i64, default: i64) -> i64 {
+        if value > 0 {
+            value
+        } else {
+            tracing::warn!(
+                field,
+                value,
+                fallback = default,
+                "[sys_log] 保留天数必须为正整数（天）；非法值已回落到默认值。\
+                 如需永久保留日志请设 retention_mode = \"keep\""
+            );
+            default
+        }
+    }
+
+    /// 操作日志/登录日志/调度日志/回放记录/终态任务行的保留天数（生效值）。
+    pub fn retention_days(&self) -> i64 {
+        Self::effective_retention_days(
+            "retention_days",
+            self.retention_days,
+            default_sys_log_retention_days(),
+        )
+    }
+
+    /// 前端异常/性能埋点的保留天数（生效值）。
+    pub fn frontend_error_retention_days(&self) -> i64 {
+        Self::effective_retention_days(
+            "frontend_error_retention_days",
+            self.frontend_error_retention_days,
+            default_frontend_error_retention_days(),
+        )
+    }
+
+    /// 变更留痕的保留天数（生效值）。
+    pub fn audit_change_retention_days(&self) -> i64 {
+        Self::effective_retention_days(
+            "audit_change_retention_days",
+            self.audit_change_retention_days,
+            default_audit_change_retention_days(),
+        )
+    }
+
+    /// 消息发送记录的保留天数（生效值）。
+    pub fn msg_send_log_retention_days(&self) -> i64 {
+        Self::effective_retention_days(
+            "msg_send_log_retention_days",
+            self.msg_send_log_retention_days,
+            default_msg_send_log_retention_days(),
+        )
+    }
+
+    /// WebHook 推送记录的保留天数（生效值）。
+    pub fn web_hook_log_retention_days(&self) -> i64 {
+        Self::effective_retention_days(
+            "web_hook_log_retention_days",
+            self.web_hook_log_retention_days,
+            default_web_hook_log_retention_days(),
+        )
+    }
+
     /// 性能采样档：未配置即沿用错误档（= 改造前行为），非法值 WARN 后同样回落。
     ///
     /// 返回 `None` 表示"两档相同"——调度层据此走**一次删除**（与改造前完全同一条件），
     /// 只有真分档才拆成两次按 source 的删除。
     pub fn frontend_vital_retention_days(&self) -> Option<i64> {
+        // 比较与回落都用**生效值**：错误档配 0 时它的生效值是默认 7，
+        // 若这里拿原始 0 去比，`vital = 7` 会被误判成"真分档"而拆成两条阈值相同的删除。
+        let other = self.frontend_error_retention_days();
         match self.frontend_vital_retention_days {
             None => None,
-            Some(d) if d > 0 && d != self.frontend_error_retention_days => Some(d),
+            Some(d) if d > 0 && d != other => Some(d),
             Some(d) if d > 0 => None,
             Some(invalid) => {
                 tracing::warn!(
@@ -3843,6 +3918,149 @@ mod tests {
         let cfg2: SysLogConfig =
             toml::from_str("web_hook_log_retention_days = 7").expect("显式键必须能反序列化");
         assert_eq!(cfg2.web_hook_log_retention_days, 7);
+    }
+
+    /// b419：五个 `*_retention_days` 的**生效值**必须恒为正。
+    ///
+    /// 缺陷形状：这些值直接进 `now - Duration::days(n)`。`n = 0` ⇒ 条件变成"早于此刻"
+    /// ⇒ 每日 03:00 的清理轮把整表日志物理删光（审计日志/登录日志/变更留痕/消息记录/
+    /// 推送记录/回放记录/终态任务行）。负数的条件更宽（早于未来），后果相同。
+    /// 而 `[log].file_retention_days = 0` 在同一清理轮里是"显式禁用"——同族相反语义。
+    ///
+    /// 可证伪：把任一访问器改回裸字段（或去掉 `effective_retention_days` 的 `> 0` 判定），
+    /// 本测立刻红。禁用清理的唯一开关是 `retention_mode = "keep"`。
+    #[test]
+    fn sys_log_retention_days_never_resolve_to_non_positive() {
+        let default = SysLogConfig::default();
+        assert!(default.retention_days() > 0);
+        assert!(default.frontend_error_retention_days() > 0);
+        assert!(default.audit_change_retention_days() > 0);
+        assert!(default.msg_send_log_retention_days() > 0);
+        assert!(default.web_hook_log_retention_days() > 0);
+        assert_eq!(default.retention_days(), default_sys_log_retention_days());
+
+        for bad in [0i64, -1, -365] {
+            let cfg = SysLogConfig {
+                retention_days: bad,
+                frontend_error_retention_days: bad,
+                audit_change_retention_days: bad,
+                msg_send_log_retention_days: bad,
+                web_hook_log_retention_days: bad,
+                ..Default::default()
+            };
+            assert_eq!(
+                cfg.retention_days(),
+                default_sys_log_retention_days(),
+                "retention_days={bad} 必须回落到默认值，绝不能按'早于此刻'清表"
+            );
+            assert_eq!(
+                cfg.frontend_error_retention_days(),
+                default_frontend_error_retention_days()
+            );
+            assert_eq!(
+                cfg.audit_change_retention_days(),
+                default_audit_change_retention_days()
+            );
+            assert_eq!(
+                cfg.msg_send_log_retention_days(),
+                default_msg_send_log_retention_days()
+            );
+            assert_eq!(
+                cfg.web_hook_log_retention_days(),
+                default_web_hook_log_retention_days()
+            );
+            // 错误档非法 + vital=默认错误档 ⇒ 回落单档（比较用生效值，不是原始 0）
+            let vit = SysLogConfig {
+                frontend_error_retention_days: bad,
+                frontend_vital_retention_days: Some(default_frontend_error_retention_days()),
+                ..Default::default()
+            };
+            assert_eq!(
+                vit.frontend_vital_retention_days(),
+                None,
+                "错误档非法时其生效值等于默认，vital 与它相同应回落单档"
+            );
+        }
+
+        // 合法值原样生效（归一化不是"一律改默认"）
+        let ok = SysLogConfig {
+            retention_days: 7,
+            frontend_error_retention_days: 3,
+            audit_change_retention_days: 30,
+            msg_send_log_retention_days: 14,
+            web_hook_log_retention_days: 5,
+            ..Default::default()
+        };
+        assert_eq!(ok.retention_days(), 7);
+        assert_eq!(ok.frontend_error_retention_days(), 3);
+        assert_eq!(ok.audit_change_retention_days(), 30);
+        assert_eq!(ok.msg_send_log_retention_days(), 14);
+        assert_eq!(ok.web_hook_log_retention_days(), 5);
+    }
+
+    /// b419 形状锁：生产代码不得裸读 `[sys_log].*_retention_days` 字段。
+    ///
+    /// 字段与访问器同名（`retention_days` / `retention_days()`），编译器不会拦住裸读——
+    /// 而裸读绕过的正是"≤0 回落默认值"这道唯一防线。配置模块内部（定义与 Debug/默认构造）
+    /// 豁免；集成测试与 `#[cfg(test)]` 段由采集口径剔除。
+    #[test]
+    fn production_reads_retention_days_through_accessors() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let files = crate::common::prod_scan::walk_rs(&root);
+        assert!(files.len() > 100, "采集面塌了（{} 个文件）", files.len());
+
+        // 每个字段的裸读判据：出现 `.字段名` 且其后不是 `(`（方法调用）。
+        let fields = [
+            "retention_days",
+            "frontend_error_retention_days",
+            "audit_change_retention_days",
+            "msg_send_log_retention_days",
+            "web_hook_log_retention_days",
+        ];
+        let mut violations = Vec::new();
+        let mut scanned = 0usize;
+        for file in &files {
+            let rel = file
+                .strip_prefix(&root)
+                .unwrap_or(file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            // 配置定义处（字段本身与 Debug/构造）豁免；集成测试不在生产面。
+            if rel.starts_with("config/") || rel.starts_with("integration_tests/") {
+                continue;
+            }
+            let raw = std::fs::read_to_string(file)
+                .unwrap_or_else(|e| panic!("读取 {} 失败：{e}", file.display()));
+            let clean = crate::common::prod_scan::normalize(
+                &raw,
+                &crate::common::prod_scan::Scan {
+                    comments: crate::common::prod_scan::Comments::DropBlocks,
+                    ..Default::default()
+                },
+            );
+            for (lineno, line) in clean.iter().enumerate() {
+                for field in fields {
+                    // 只认 `…sys_log.<字段>` 形态：文档/字符串里的 `[sys_log].retention_days`
+                    // 不是代码读取（本仓有多处这样的说明文字）。
+                    let needle = format!(".sys_log.{field}");
+                    let mut from = 0usize;
+                    while let Some(pos) = line[from..].find(&needle) {
+                        let after = pos + needle.len();
+                        let ch = line[from + after..].chars().next();
+                        if ch != Some('(') {
+                            violations.push(format!("{rel}:{} {}", lineno + 1, line.trim()));
+                        }
+                        from += after;
+                    }
+                }
+            }
+            scanned += 1;
+        }
+        assert!(scanned > 100, "生产面只扫到 {scanned} 个文件，采集面可疑");
+        assert!(
+            violations.is_empty(),
+            "以下位置裸读 [sys_log] 保留期字段（绕过 ≤0 回落默认值的防线）：{violations:#?}"
+        );
     }
 
     /// 构造一个通过校验的基准 Settings（jwt.secret 为合法强密钥），供测试复用
