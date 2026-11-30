@@ -1042,6 +1042,12 @@ impl SysReportService {
     /// 冒充。预览与订阅推送共用本函数，失败时订阅不投递、`last_run_time` 不前进
     /// （否则一封“0 用户 0 消息”的报表会被当成成功投递出去）。
     pub async fn generate_snapshot(&self, report: &SysReportModel) -> Result<Value, ServiceError> {
+        // b418：类型必须在白名单内。写入侧（add/edit）已用同一个 `validate_report_type`
+        // 校验，能走到这里的不合法值只可能来自**外部改库**（与下面 custom 分支"配置坏掉"
+        // 是同一前提）。此前这一支落到"其它 ⇒ JSON null"兜底：订阅会推送一张 **null 报表**、
+        // 打印"推送成功"并推进 `last_run_time` ⇒ 管理员再也看不到这次失败，且下一个周期
+        // 之前不会重试。与 b414「未知值 ⇒ 静默」同一族，方向还更坏（静默 + 丢推送）。
+        validate_report_type(&report.report_type)?;
         let data = match report.report_type.as_str() {
             "login_stats" => self.snapshot_login(report).await?,
             "user_stats" => self.snapshot_user(report.tenant_id).await?,
@@ -1057,7 +1063,20 @@ impl SysReportService {
                 );
                 ServiceError::bad_request(&crate::tr!("error.report.config_json_invalid"))
             })?,
-            _ => Value::Null,
+            // 上面已过白名单；这一支只在**白名单扩员而 match 忘记同步**时命中。
+            // 得到的是"类型不合法"的明确失败（与写入侧同一文案），而不是一张空报表：
+            // 静默推空比报错更坏，因为它把"功能没做"伪装成"报表就是这样"。
+            other => {
+                tracing::error!(
+                    report_type = other,
+                    report_id = report.report_id,
+                    "报表类型已过白名单但快照分支未实现（白名单与 dispatch 漂移）"
+                );
+                return Err(ServiceError::bad_request(&crate::tr!(
+                    "error.report.type_invalid",
+                    value = other
+                )));
+            }
         };
         Ok(data)
     }
@@ -2119,5 +2138,52 @@ mod tests {
             src.contains("log_mask_email(email)"),
             "邮件失败分支必须经 log_mask_email 脱敏"
         );
+    }
+
+    // ==================== b418：未知 report_type 不得折成空报表 ====================
+
+    /// 形状锁：`generate_snapshot` 必须先过白名单再分发，且分发里**没有**空报表兜底。
+    ///
+    /// 立的案：`custom` 配置解析失败明确报 400（"配置坏掉不能折成空报表"），而未知
+    /// `report_type` 却落 `_ => Value::Null` ⇒ 订阅推送一张 null 报表、打印"推送成功"
+    /// 并推进 `last_run_time`（下一个 cron 点前不重试）。同一条纪律只覆盖了 `custom`
+    /// 一半，与 b414「未知值 ⇒ 静默」是同一族。
+    ///
+    /// 判据（可证伪）：把开头那行 `validate_report_type(&report.report_type)?` 删掉、
+    /// 或把最后一支改回 `_ => Value::Null`，两个断言各红一条。
+    #[test]
+    fn unknown_report_type_is_never_folded_into_an_empty_snapshot() {
+        const FULL: &str = include_str!("sys_report_service.rs");
+        let src = FULL
+            .split("#[cfg(test)]")
+            .next()
+            .expect("测试模块边界必须存在");
+        let start = src
+            .find("pub async fn generate_snapshot(")
+            .expect("快照生成入口必须存在");
+        let end = src[start..]
+            .find("/// 登录统计快照")
+            .expect("generate_snapshot 与 snapshot_login 的边界注释必须存在")
+            + start;
+        let body = &src[start..end];
+        assert!(
+            body.contains("validate_report_type(&report.report_type)?"),
+            "快照生成必须先过白名单校验（否则未知类型会继续走到分发）"
+        );
+        let guard_at = body.find("validate_report_type").unwrap();
+        let match_at = body
+            .find("match report.report_type.as_str()")
+            .expect("分发表必须存在");
+        assert!(
+            guard_at < match_at,
+            "白名单校验必须早于分发表（写在 match 之后等于没拦）"
+        );
+        assert!(
+            !body.contains("Value::Null"),
+            "未知类型又落回空报表兜底：订阅会推送一张 null 报表并推进 last_run_time"
+        );
+        // 双向：白名单校验对未知值本身必须报错（判据不是只靠文本）
+        assert!(validate_report_type("bogus").is_err());
+        assert!(validate_report_type("custom").is_ok());
     }
 }

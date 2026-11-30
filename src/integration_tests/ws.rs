@@ -9,6 +9,7 @@
 //! - 文本 ping → 服务端回 pong
 //! - 子协议承载鉴权（`Sec-WebSocket-Protocol: bearer.<jwt>`）+ 回显
 //! - 未授权（无 token / 无效 token）→ HTTP 401 拒绝
+//! - **query 参数 token 必须被拒**（b418：旧兼容面已移除，token 不得出现在 URL）
 //! - 黑名单 token（已登出）→ HTTP 401 拒绝（C7-3）
 //! - 每用户连接数上限 → 第 21 个返回 HTTP 429，且计数归零（C7-2 / 启动重置）
 //!
@@ -84,10 +85,30 @@ async fn setup() -> WsEnv {
     }
 }
 
-/// 用 query 参数 token 建立 WS 连接（走 fallback 鉴权路径）。
+/// 构造握手请求：token 走 `Sec-WebSocket-Protocol: bearer.<jwt>`（**生产唯一路径**）。
+///
+/// b418 起 query 参数鉴权已移除（未上线项目不留旧前端兼容面），因此测试也必须走
+/// 真实路径——否则"测试绿"只证明了一条已被删除的分支还能跑。token 为空时不带该头，
+/// 用于"无凭据必须 401"的用例。
+fn ws_request(
+    addr: SocketAddr,
+    token: &str,
+) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+    let mut request = format!("ws://{addr}/ws")
+        .into_client_request()
+        .expect("构造握手请求失败");
+    if !token.is_empty() {
+        request.headers_mut().insert(
+            "sec-websocket-protocol",
+            HeaderValue::from_str(&format!("bearer.{token}")).expect("token 可作为合法头部值"),
+        );
+    }
+    request
+}
+
+/// 建立 WS 连接（子协议鉴权）。
 async fn connect(addr: SocketAddr, token: &str) -> WsStream {
-    let url = format!("ws://{addr}/ws?token={token}");
-    let (ws, _resp) = tokio_tungstenite::connect_async(&url)
+    let (ws, _resp) = tokio_tungstenite::connect_async(ws_request(addr, token))
         .await
         .expect("WS 握手应成功");
     ws
@@ -95,8 +116,7 @@ async fn connect(addr: SocketAddr, token: &str) -> WsStream {
 
 /// 期望握手失败并返回 HTTP 状态码（401/429 等非升级响应）。
 async fn connect_expect_status(addr: SocketAddr, token: &str) -> u16 {
-    let url = format!("ws://{addr}/ws?token={token}");
-    match tokio_tungstenite::connect_async(&url).await {
+    match tokio_tungstenite::connect_async(ws_request(addr, token)).await {
         Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => resp.status().as_u16(),
         Err(e) => panic!("期望收到 HTTP 拒绝，实际为其他错误: {e}"),
         Ok(_) => panic!("期望连接被拒绝，实际握手成功"),
@@ -218,6 +238,19 @@ async fn ws_reject_unauthenticated_and_blacklisted() {
     // 2. 无效（伪造）token → 401
     let status = connect_expect_status(env.addr, "invalid.jwt.token").await;
     assert_eq!(status, 401, "无效 token 应被拒绝");
+
+    // 2b. b418：**合法** token 但只放在 query 参数（旧兼容面）也必须 401 ——
+    //     否则"已移除"只是注释里的一句话，泄露进访问日志的那条路仍然通。
+    let query_url = format!("ws://{}/ws?token={}", env.addr, env.token);
+    match tokio_tungstenite::connect_async(query_url).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => assert_eq!(
+            resp.status().as_u16(),
+            401,
+            "query 参数鉴权已移除（token 不得出现在 URL），必须 401"
+        ),
+        Ok(_) => panic!("query 参数 token 握手不得成功：旧兼容面仍在生效"),
+        Err(e) => panic!("期望收到 HTTP 401，实际为其他错误: {e}"),
+    }
 
     // 3. 合法 token 但已登出（加入黑名单）→ 401（C7-3）
     let hash = crate::utils::crypto::token_hash(&env.token);

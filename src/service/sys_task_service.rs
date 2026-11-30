@@ -7,6 +7,8 @@
 //! - 任务分页查询 / 详情 / 批量删除
 //! - 通过 WS 广播 taskProgress 事件，前端浮层组件实时显示
 
+use std::sync::Arc;
+
 use garde::Validate;
 use sea_orm::{DatabaseConnection, Set};
 use serde::Deserialize;
@@ -116,6 +118,45 @@ const TASK_SORTABLE_COLUMNS: &[(&str, TaskColumn)] = &[
 ///
 /// 新增类型要同时改三处：本常量、前端 `task.form.taskType*` 的筛选项、实体注释。
 pub const TASK_TYPES: &[&str] = &["operlog_export", "replay", "other"];
+
+/// 由**域内回收器**负责孤儿收敛的任务类型（b418）。
+///
+/// 通用回收器（[`SysTaskService::reconcile_stale_open_tasks`]）不碰这些类型：它们有自己的
+/// 陈旧线与副作用顺序（replay 的回收要同时释放录制通道，`op_recording_replay::reclaim_stale_run`），
+/// 两套阈值各说各话会出现"任务已 failed 而运行仍 running"的分裂态。
+///
+/// **新增任务类型时必须在这里或通用面之一表态**——由
+/// `tests::every_task_type_declares_an_orphan_policy` 钉住，防止再出现 b418 立案时
+/// 那种"注释说各自链路负责、实际上没有任何链路"的假声明。
+pub const DOMAIN_SETTLED_TASK_TYPES: &[&str] = &["replay"];
+
+/// 孤儿未终态行的**陈旧线**（秒）。
+///
+/// 取值 = 30 分钟，与 `scripts/db_state_audit.py` 的"非终态滞留超 30 分钟"判据同源：
+/// 同一件事（这行还有没有活的执行者）只允许一个口径，否则清理器刚收完、审计器又报 WARN。
+///
+/// 为什么不是更短：导出类任务在**请求内**同步收尾（读库 + 构建 xlsx，50k 行上限），
+/// 合法耗时是秒到分钟级；30 分钟已远超任何合法路径，且远大于 Excel 构建的
+/// `spawn_blocking` 排队时间。宁可在极慢机器上少收一轮（下一轮还会再来），也不能把
+/// 另一副本正在跑的任务误判成孤儿。
+pub const STALE_TASK_AFTER_SECS: u64 = 1800;
+
+/// 周期回收的间隔（秒）：与回放孤儿回收同档（5 分钟）。
+///
+/// 为什么不是"只在启动时扫一次"：进程可能连续运行数周，期间的 panic（例如导出构建里
+/// 的 `unwrap`）同样会让行停在 `running`——只在下次启动才收敛的话，界面会长期显示一条
+/// 永不结束的假进度，任务页还会为它每 5 秒轮询一次。
+pub const STALE_TASK_RECLAIM_INTERVAL_SECS: u64 = 300;
+
+/// 回收器在后台任务族里的标签（`bg:<label>` 结局族）。
+pub const STALE_TASK_RECLAIM_LABEL: &str = "sysTaskStaleReclaim";
+
+/// 关系由编译期钳住：扫描周期必须小于陈旧线，否则孤儿跨线后仍要等一整个周期。
+const _: () = assert!(STALE_TASK_RECLAIM_INTERVAL_SECS < STALE_TASK_AFTER_SECS);
+
+/// 收敛时写入 `result_msg` 的结论文案（用户可见，必须说清"不是任务失败，是结局无人认领"）。
+pub const STALE_TASK_RESULT_MSG: &str =
+    "任务执行方已消失（进程重启/中断），结局无法确认，已由系统判定为失败；请重新发起";
 
 /// 任务进度 Service
 pub struct SysTaskService {
@@ -474,5 +515,188 @@ impl SysTaskService {
         }
         self.task_repo.delete_by_ids(ids).await?;
         Ok(())
+    }
+
+    /// 收敛**孤儿未终态行**（b418）：创建方已消失的 `pending`/`running` 一律落 `failed`。
+    ///
+    /// ## 立的面
+    ///
+    /// 本表写入契约是"创建方负责落终态"。进程在创建与收尾之间被杀（发布重启 / OOM /
+    /// panic 打断 handler）后，**没有第二个执行者**知道这行还开着，于是：
+    /// ① 任务中心永久显示"进行中"，任务页为它每 5 秒轮询一次（`hasRunningTask`）；
+    /// ② `delete_finished_older_than` 只删终态 ⇒ 行既不会收口也永不被清理；
+    /// ③ 管理端连"删除"都点不动（[`Self::delete_tasks`] 拒绝删未结束任务）。
+    ///
+    /// b407 的清理注释称"其它任务类型由各自链路负责"，回码实测只有 replay 域真有回收器，
+    /// `operlog_export` 没有——那句话是假声明。本方法 + [`Self::spawn_stale_task_reclaimer`]
+    /// + 启动期兜底把它变成事实，`DOMAIN_SETTLED_TASK_TYPES` 显式声明由域内负责的类型。
+    ///
+    /// ## 判据（可证伪）
+    ///
+    /// 陈旧线与写判定在**同一条 UPDATE** 里（`status IN (pending,running) AND create_time < 线`），
+    /// 与创建方的 `settle_if_open` 并发时只有一方赢；单元测试
+    /// `repository::sys_task::tests::settle_stale_open_tasks_only_touches_orphans`
+    /// 逐类造行（陈旧 open / 新鲜 open / 陈旧终态 / 陈旧 replay / create_time 为 NULL）。
+    pub async fn reconcile_stale_open_tasks(&self) -> Result<u64, ServiceError> {
+        let now = crate::common::datetime::now_naive();
+        let stale_before =
+            now - chrono::Duration::seconds(STALE_TASK_AFTER_SECS.min(i64::MAX as u64) as i64);
+        let settled = self
+            .task_repo
+            .settle_stale_open_tasks(
+                stale_before,
+                DOMAIN_SETTLED_TASK_TYPES,
+                STALE_TASK_RESULT_MSG,
+                now,
+            )
+            .await?;
+        if settled > 0 {
+            tracing::warn!(
+                settled,
+                stale_after_secs = STALE_TASK_AFTER_SECS,
+                "孤儿任务行收敛：超时未收口的 pending/running 已判为 failed\
+                 （创建方进程已消失，结局无法确认）"
+            );
+        }
+        Ok(settled)
+    }
+
+    /// 启动孤儿任务行的**周期**回收器（b418）：首轮立即执行，此后每
+    /// [`STALE_TASK_RECLAIM_INTERVAL_SECS`] 一轮。
+    ///
+    /// 超时 + panic 隔离 + 失败留痕 + `bg:sysTaskStaleReclaim` 指标齐备（`run_tracked`）。
+    /// 周期取启动只读常量，不引入热改配置（改了就分裂成"部分实例在扫、部分不在"）。
+    pub fn spawn_stale_task_reclaimer(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(
+                STALE_TASK_RECLAIM_INTERVAL_SECS,
+            ));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let round_state = state.clone();
+                let metrics = Some(state.observability.metrics.clone());
+                crate::common::background::run_tracked(
+                    STALE_TASK_RECLAIM_LABEL,
+                    crate::common::background::LIGHT_DB_BUDGET,
+                    metrics,
+                    async move {
+                        match round_state.task_service.reconcile_stale_open_tasks().await {
+                            Ok(0) => tracing::debug!("孤儿任务行周期回收：本轮无陈旧行"),
+                            Ok(_) => {}
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e.message,
+                                    "孤儿任务行周期回收失败（下一轮重试）"
+                                )
+                            }
+                        }
+                    },
+                )
+                .await;
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// b418：每个任务类型都必须有**孤儿归属**——要么由域内回收器负责，要么被通用收敛覆盖。
+    ///
+    /// 立的案：b407 的清理注释声称"其它任务类型若有孤儿 running 由各自链路负责"，
+    /// 而回码实测只有 replay 有回收器，`operlog_export` 是请求内同步收尾、没有任何链路。
+    /// 注释里的"各自负责"没有任何判据，于是新增任务类型时也没人需要表态。
+    ///
+    /// 判据（双向）：
+    /// 1. `DOMAIN_SETTLED_TASK_TYPES` 的每一项必须真的在 `TASK_TYPES` 里（防悬空豁免）；
+    /// 2. 通用收敛**必须按该常量排除**，不得在 SQL 里硬编码类型名（否则改常量不生效）；
+    /// 3. 通用收敛覆盖的类型必须非空（全是域内类型 ⇒ 本回收器空转，等价于没做）。
+    #[test]
+    fn every_task_type_declares_an_orphan_policy() {
+        for t in DOMAIN_SETTLED_TASK_TYPES {
+            assert!(
+                TASK_TYPES.contains(t),
+                "DOMAIN_SETTLED_TASK_TYPES 里的 `{t}` 不在 TASK_TYPES 中（悬空豁免：改名的类型仍在豁免，\
+                 实际孤儿无人收敛）"
+            );
+        }
+        let generic: Vec<&str> = TASK_TYPES
+            .iter()
+            .copied()
+            .filter(|t| !DOMAIN_SETTLED_TASK_TYPES.contains(t))
+            .collect();
+        assert!(
+            !generic.is_empty(),
+            "所有任务类型都挂在域内回收器上 ⇒ 通用收敛器空转，operlog_export 这类请求内任务又回到无人收敛"
+        );
+        // 单一事实源：收敛入口必须把常量交给仓储做排除；仓储不得硬编码类型名
+        let svc = include_str!("sys_task_service.rs");
+        let prod = svc
+            .split("#[cfg(test)]")
+            .next()
+            .expect("测试模块边界必须存在");
+        let sweep = prod
+            .find("pub async fn reconcile_stale_open_tasks(")
+            .expect("收敛入口必须存在");
+        let tail = &prod[sweep..];
+        let body_end = tail
+            .find("\n    /// 启动孤儿任务行的")
+            .expect("两个方法之间的边界注释必须存在");
+        assert!(
+            tail[..body_end].contains("DOMAIN_SETTLED_TASK_TYPES"),
+            "收敛入口没有把 DOMAIN_SETTLED_TASK_TYPES 传给仓储 ⇒ 域内类型的阈值会被通用线覆盖"
+        );
+        let repo = include_str!("../repository/sys_task.rs");
+        let repo_prod = repo
+            .split("#[cfg(test)]")
+            .next()
+            .expect("仓储测试模块边界必须存在");
+        let fn_at = repo_prod
+            .find("pub async fn settle_stale_open_tasks(")
+            .expect("仓储收敛方法必须存在");
+        let repo_tail = &repo_prod[fn_at..];
+        let repo_body_end = repo_tail
+            .find("\n    /// 保留期清理")
+            .unwrap_or(repo_tail.len());
+        let repo_body = &repo_tail[..repo_body_end];
+        assert!(
+            !repo_body.contains("\"replay\""),
+            "仓储里硬编码了任务类型名 ⇒ 改 DOMAIN_SETTLED_TASK_TYPES 不生效（豁免面会漂移）"
+        );
+        assert!(
+            repo_body.contains("is_not_in("),
+            "排除类型必须落进 SQL 谓词（只注释不排除 = 域内回收器的阈值被通用线覆盖）"
+        );
+    }
+
+    /// 陈旧线必须与观测判据（`db_state_audit` 的 30 分钟）同源，且周期小于陈旧线。
+    /// 这两个数字写错的方向都很隐蔽：线太短 ⇒ 误杀另一副本的在跑任务；周期 ≥ 线 ⇒ 孤儿跨线后
+    /// 还要再等一整个周期才被收敛（循环里看着像"已经收敛过了"）。
+    #[test]
+    fn stale_line_matches_the_audit_horizon() {
+        // 与观测判据**同源**：读真实的审计脚本，而不是把 30 分钟再抄一份常量——
+        // 抄一份就等于没有判据（b414 的"注释声称对齐 = 没有判据"同一课）。
+        let script = std::fs::read_to_string("../scripts/db_state_audit.py")
+            .expect("db_state_audit.py 必须可读：本判据与它的非终态窗口同源");
+        let minutes: u64 = script
+            .lines()
+            .find(|l| l.contains("horizon = now_naive_utc()"))
+            .and_then(|l| l.split("dt.timedelta(minutes=").nth(1))
+            .and_then(|t| t.trim_end_matches(')').trim().parse::<u64>().ok())
+            .expect("审计脚本的非终态窗口必须形如 dt.timedelta(minutes=N)");
+        assert_eq!(
+            STALE_TASK_AFTER_SECS,
+            minutes * 60,
+            "任务陈旧线必须等于 db_state_audit.py 的非终态窗口（同一件事只允许一个口径）"
+        );
+        // 编译期已由 `const _: () = assert!(...)` 钉住"周期 < 陈旧线"；这里再验文案
+        // 是否给出下一步（把常量先落到局部变量，避免 clippy 把它折成常量断言）。
+        let msg = STALE_TASK_RESULT_MSG.to_string();
+        assert!(
+            msg.contains("重新发起"),
+            "结论文案必须告诉用户下一步（不是任务失败，是结局无人认领）"
+        );
     }
 }

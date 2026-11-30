@@ -212,6 +212,61 @@ impl SysTaskRepository {
             .await
     }
 
+    /// 收敛**孤儿未终态行**（b418）：把创建方已经消失的 `pending`/`running` 行落成终态。
+    ///
+    /// ## 为什么必须有这条线
+    ///
+    /// 本表的写入契约是"创建方负责落终态"（`create_task` → 工作 → `complete/fail`）。
+    /// 进程在两者之间被杀（发布重启 / OOM / panic 打断 handler）时，**没有第二个执行者**
+    /// 知道这行还开着：任务中心永久显示"进行中"、进度条永远停在最后上报的那一格，
+    /// 任务页还会为它每 5 秒轮询一次（`hasRunningTask`），而 [`Self::delete_finished_older_than`]
+    /// 只删终态 ⇒ 这行既不会收口也不会被清理，只会无限累积。
+    ///
+    /// b407 的清理注释当时写的是"其它任务类型若有孤儿 running 由各自链路负责"——回码实测
+    /// 只有 replay 域真有周期回收器（`op_recording_replay::spawn_stale_run_reclaimer`），
+    /// `operlog_export` 是请求内同步收尾、**没有任何链路**。本方法与
+    /// `SysTaskService::reconcile_stale_open_tasks` + `spawn_stale_task_reclaimer` 一起
+    /// 把这句话变成事实；`DOMAIN_SETTLED_TASK_TYPES` 显式列出由域内回收器负责的类型
+    /// （避免两套阈值互相打脸），其余类型一律归本方法兜底。
+    ///
+    /// ## 为什么是单条 UPDATE（不是读出来逐行判断）
+    ///
+    /// 判定与写必须是**同一个原子决定**（AGENTS A.1 第一条的正解）：陈旧判定进 `WHERE`，
+    /// 与 `advance_progress_if_open` / `settle_if_open` 共用 `Status.is_in(OPEN_STATUSES)`
+    /// 谓词 ⇒ 与正在收尾的创建方并发时只有一方赢；读-判断-写 的形态会让「刚被创建方
+    /// 落成 success 的行」被回收器改回 failed（终态被倒着走回去）。
+    ///
+    /// ## 边界
+    ///
+    /// - `create_time` 可空 ⇒ `lt` 对 NULL 恒不匹配，无时间的行保守不动（fail-safe，
+    ///   与 `delete_finished_older_than` 同口径）；
+    /// - `progress/current` **保持原值**：那是最后一次可信的上报，比抹成 0 更有诊断价值；
+    /// - `result_msg` 经 `text_limit::clamp_chars` 钳制（`VARCHAR(1000)`，b417 同族）。
+    pub async fn settle_stale_open_tasks(
+        &self,
+        stale_before: NaiveDateTime,
+        exclude_types: &[&str],
+        result_msg: &str,
+        now: NaiveDateTime,
+    ) -> Result<u64, DbErr> {
+        let mut upd = SysTask::update_many()
+            .col_expr(Column::Status, Expr::value("failed".to_string()))
+            .col_expr(
+                Column::ResultMsg,
+                Expr::value(Some(crate::common::text_limit::clamp_chars(
+                    result_msg,
+                    crate::common::text_limit::LOG_TEXT_COLUMN_MAX_CHARS,
+                ))),
+            )
+            .col_expr(Column::UpdateTime, Expr::value(Some(now)))
+            .filter(Column::Status.is_in(Self::OPEN_STATUSES.iter().copied()))
+            .filter(Column::CreateTime.lt(stale_before));
+        if !exclude_types.is_empty() {
+            upd = upd.filter(Column::TaskType.is_not_in(exclude_types.iter().copied()));
+        }
+        Ok(upd.exec(self.base.db()).await?.rows_affected)
+    }
+
     /// 保留期清理：删除早于 `cutoff` 的**终态**任务行（b407）。
     ///
     /// `sys_task` 是任务进度中心（replay / operlog_export / other），每次任务一行，
@@ -219,7 +274,8 @@ impl SysTaskRepository {
     /// task 一一关联、价值半衰期一致）构成同一族"执行记录无限增长"。只清终态
     /// （success/failed，即 `OPEN_STATUSES` 的补集）：pending/running 可能还在跑，
     /// 清理轮无权断言它们的结局——在跑任务的存活由业务链路自己的回收器保证
-    /// （replay 域是 b177 周期回收；其它任务类型若有孤儿 running 由各自链路负责）。
+    /// （replay 域是 b177 周期回收；其余类型的孤儿由 b418 的
+    /// [`Self::settle_stale_open_tasks`] 统一落成 failed，下一轮自然可清）。
     ///
     /// `create_time` 是可空列：`lt` 对 NULL 恒不匹配 ⇒ 无时间的行保守不删（fail-safe）。
     /// 多租户：tenant_scope=Some(tid) 仅本租户；None（平台 0）不过滤。
@@ -365,9 +421,11 @@ mod tests {
             .collect()
     }
 
-    /// 生产码里对 sys_task 的批量更新**只有两条咽喉**：`advance_progress_if_open` 与
-    /// `settle_if_open`。新增第三条不带未结束态谓词的写路径 ⇒ "读出来判断再写回"复活，
-    /// 进度会从"已完成"倒着走回 `running` 且没有任何错误（b144 A5 立案的原形状）。
+    /// 生产码里对 sys_task 的批量更新**只有三条咽喉**：`advance_progress_if_open` /
+    /// `settle_if_open`（创建方的两条）与 `settle_stale_open_tasks`（b418：创建方消失后
+    /// 的唯一收敛通道）。三者必须共用 `Status.is_in(` 未结束态谓词。新增第四条不带谓词的
+    /// 写路径 ⇒ "读出来判断再写回"复活，进度会从"已完成"倒着走回 `running` 且没有任何
+    /// 错误（b144 A5 立案的原形状），或终态被回收器改写。
     #[test]
     fn every_task_bulk_update_carries_the_open_status_predicate() {
         let scan = crate::common::prod_scan::Scan {
@@ -874,6 +932,144 @@ mod tests {
             assert!(
                 ddl.unwrap_or_default().contains("VARCHAR(1000)"),
                 "sys_task.result_msg 的列宽变了：必须同步 text_limit::LOG_TEXT_COLUMN_MAX_CHARS"
+            );
+        }
+    }
+
+    // ==================== b418 孤儿未终态行收敛 ====================
+
+    mod stale_open_settle {
+        use super::*;
+        use crate::repository::test_support::migrated_db;
+        use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
+
+        async fn seed(
+            db: &DatabaseConnection,
+            task_id: i64,
+            ty: &str,
+            status: &str,
+            create_time: Option<NaiveDateTime>,
+        ) {
+            let am = ActiveModel {
+                task_id: Set(task_id),
+                tenant_id: Set(0),
+                task_type: Set(ty.to_string()),
+                task_name: Set(format!("b418-{task_id}")),
+                status: Set(status.to_string()),
+                progress: Set(40),
+                total: Set(100),
+                current: Set(40),
+                result_msg: Set(None),
+                operator: Set(Some("probe".to_string())),
+                operator_id: Set(Some(1)),
+                create_time: Set(create_time),
+                update_time: Set(None),
+            };
+            am.insert(db).await.unwrap();
+        }
+
+        /// 只收敛"陈旧的、未终态的、非域内豁免的"行；四条边界逐类钉住。
+        ///
+        /// 可证伪：把 `settle_stale_open_tasks` 的两条谓词任意去掉一条都会红——
+        /// 去掉 `status IN` ⇒ 已成功的行被改成 failed（终态被倒着走回去）；
+        /// 去掉 `create_time <` ⇒ 刚创建的 pending 行被误判成孤儿。
+        #[tokio::test]
+        async fn settle_stale_open_tasks_only_touches_orphans() {
+            let db = migrated_db().await.unwrap();
+            let repo = SysTaskRepository::new(db.clone());
+            let now = crate::common::datetime::now_naive();
+            let old = now - chrono::Duration::hours(2);
+            let fresh = now - chrono::Duration::minutes(1);
+
+            seed(&db, 1, "operlog_export", "running", Some(old)).await; // 收
+            seed(&db, 2, "other", "pending", Some(old)).await; // 收
+            seed(&db, 3, "replay", "running", Some(old)).await; // 域内负责：不动
+            seed(&db, 4, "operlog_export", "running", Some(fresh)).await; // 新鲜：不动
+            seed(&db, 5, "operlog_export", "success", Some(old)).await; // 终态：不动
+            seed(&db, 6, "other", "running", None).await; // 无 create_time：保守不动
+
+            let stale_before = now - chrono::Duration::seconds(1800);
+            let settled = repo
+                .settle_stale_open_tasks(stale_before, &["replay"], "已被系统判为失败", now)
+                .await
+                .unwrap();
+            assert_eq!(settled, 2, "只收两行（陈旧且未终态且非域内豁免）");
+
+            let one = repo.find_by_id(1).await.unwrap().unwrap();
+            assert_eq!(one.status, "failed");
+            assert_eq!(one.result_msg.as_deref(), Some("已被系统判为失败"));
+            assert_eq!(one.progress, 40, "最后上报的进度必须保留（诊断价值）");
+            assert_eq!(repo.find_by_id(2).await.unwrap().unwrap().status, "failed");
+
+            for keep in [3, 4, 5, 6] {
+                let row = repo.find_by_id(keep).await.unwrap().unwrap();
+                assert_ne!(
+                    row.update_time,
+                    Some(now),
+                    "task#{keep} 不在本方法的收敛面（域内豁免/新鲜/终态/无时间），却被写过"
+                );
+            }
+            assert_eq!(repo.find_by_id(3).await.unwrap().unwrap().status, "running");
+            assert_eq!(repo.find_by_id(4).await.unwrap().unwrap().status, "running");
+            assert_eq!(repo.find_by_id(5).await.unwrap().unwrap().status, "success");
+            assert_eq!(repo.find_by_id(6).await.unwrap().unwrap().status, "running");
+        }
+
+        /// 收敛后这些行变成**可清理**的终态行：`delete_finished_older_than` 才删得掉。
+        /// b418 立案的第三重后果就是"孤儿行永远不在清理面里"——这条把两段接起来。
+        #[tokio::test]
+        async fn settled_rows_become_eligible_for_retention_cleanup() {
+            let db = migrated_db().await.unwrap();
+            let repo = SysTaskRepository::new(db.clone());
+            let now = crate::common::datetime::now_naive();
+            let old = now - chrono::Duration::days(100);
+            seed(&db, 11, "operlog_export", "running", Some(old)).await;
+
+            // 收敛前：保留期清理看不见它（只删终态）
+            let before = repo
+                .delete_finished_older_than(now - chrono::Duration::days(90), None)
+                .await
+                .unwrap();
+            assert_eq!(before.rows_affected, 0, "未终态行不在保留期清理面里");
+
+            repo.settle_stale_open_tasks(
+                now - chrono::Duration::seconds(1800),
+                &["replay"],
+                "孤儿",
+                now,
+            )
+            .await
+            .unwrap();
+
+            let after = repo
+                .delete_finished_older_than(now - chrono::Duration::days(90), None)
+                .await
+                .unwrap();
+            assert_eq!(after.rows_affected, 1, "收敛成终态后才能被保留期清掉");
+        }
+
+        /// 结论文案过长时同样受列宽钳制（复用 b417 的单一实现，不另起一套上限）。
+        #[tokio::test]
+        async fn settled_reason_is_clamped_to_column_width() {
+            let db = migrated_db().await.unwrap();
+            let repo = SysTaskRepository::new(db.clone());
+            let now = crate::common::datetime::now_naive();
+            seed(
+                &db,
+                21,
+                "operlog_export",
+                "running",
+                Some(now - chrono::Duration::hours(2)),
+            )
+            .await;
+            let huge = "坏".repeat(5000);
+            repo.settle_stale_open_tasks(now - chrono::Duration::minutes(30), &[], &huge, now)
+                .await
+                .unwrap();
+            let row = repo.find_by_id(21).await.unwrap().unwrap();
+            assert_eq!(
+                row.result_msg.unwrap().chars().count(),
+                crate::common::text_limit::LOG_TEXT_COLUMN_MAX_CHARS
             );
         }
     }

@@ -81,6 +81,14 @@ async fn async_main() -> anyhow::Result<()> {
     stepby_axum::service::op_recording_replay::OpRecordingReplayService::spawn_stale_run_reclaimer(
         state.clone(),
     );
+    // b418：任务中心孤儿 `pending/running` 行的周期回收（首轮立即执行，此后每 5 分钟一轮）。
+    // 启动期兜底（initialize 4.2c-b）只覆盖"进程被杀后重启"这一种死法；进程连续运行数周时，
+    // 中途 panic 打断的任务（例如导出构建）同样会留下一条永不结束的假进度——任务页还会为它
+    // 每 5 秒轮询一次。回收只按陈旧线（30 分钟，与 db_state_audit 同源）落 `failed`，
+    // 由域内回收器负责的类型（replay）不在本回收器的收敛面内。
+    stepby_axum::service::sys_task_service::SysTaskService::spawn_stale_task_reclaimer(
+        state.clone(),
+    );
     // b274（Y'-1）：`/metrics` 匿名开放警示。metrics_token 为空时鉴权分支整段跳过
     // （health.rs"向后兼容"缺省），未认证者可拉取版本号/DB 连通性/连接池/全量 HTTP
     // 指标/资源闸余量——与 DOCS_ENABLED、PERMISSION_DENY_BY_DEFAULT 两个同族开关

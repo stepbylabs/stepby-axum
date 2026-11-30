@@ -43,16 +43,17 @@ const BATCH_LOGOUT_CONCURRENCY: usize = 8;
 // ==================== DTO / Vo ====================
 
 /// 在线用户查询参数（对齐前端 OnlineQueParams）
+///
+/// b418：`userName` / `tenantId` 的 `serde(alias)` 已删除——`rename_all = "camelCase"`
+/// 产出的就是这两个名字，别名与主名逐字相同 ⇒ 纯死代码（不改变任何可接受输入）。
 #[derive(Debug, Clone, Deserialize, IntoParams)]
 #[serde(rename_all = "camelCase")]
 pub struct OnlineQueryDto {
     /// 登录 IP 地址（模糊查询）
     pub ipaddr: Option<String>,
     /// 用户名称（模糊查询）
-    #[serde(alias = "userName")]
     pub user_name: Option<String>,
     /// 租户筛选（仅平台操作者有效；租户操作者恒为本租户，见 §27.13.2 分层视图）
-    #[serde(alias = "tenantId")]
     pub tenant_id: Option<i64>,
 }
 

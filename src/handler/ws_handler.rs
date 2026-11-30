@@ -1,8 +1,10 @@
 //! WebSocket 实时通知 Handler
 //!
 //! 设计要点：
-//! - 鉴权 token 优先通过 `Sec-WebSocket-Protocol` 子协议头传递（避免出现在 URL/日志中）
-//! - 兼容旧前端：仍支持 `?token=xxx` query 参数（fallback）
+//! - 鉴权 token **只**通过 `Sec-WebSocket-Protocol` 子协议头传递（`bearer.<jwt>`），
+//!   不再接受 `?token=xxx`：token 出现在 URL 里会被写进访问日志 / 浏览器历史 / Referer，
+//!   而本仓前端（`utils/websocket.ts`）与 E2E 一直走子协议，query 分支是无客户端的死面
+//!   （b418：项目未上线，旧前端不存在，按"不留向后兼容"移除）。
 //! - 全局广播通道：AppState 中的 `ws_broadcast` 维护所有活跃连接
 //! - 消息类型：notice(通知公告)、operLog(操作日志)、system(系统消息)
 //! - 心跳机制：服务端每 30s 发送 ping，客户端回复 pong；90s 无响应则断开（C7-1）
@@ -14,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{Query, State, WebSocketUpgrade};
+use axum::extract::{State, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use futures::{SinkExt, StreamExt};
@@ -70,15 +72,6 @@ async fn send_with_deadline(
         Ok(Ok(())) => Ok(()),
         _ => Err(()),
     }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct WsAuthQuery {
-    /// JWT token（query 参数鉴权，兼容旧前端，不推荐）
-    ///
-    /// 安全提示：token 出现在 URL 中会被记录到访问日志、浏览器历史、Referer 头。
-    /// 推荐前端改用 `Sec-WebSocket-Protocol` 子协议头传递 token（见下方 headers 参数）。
-    pub token: Option<String>,
 }
 
 /// WebSocket 推送消息体
@@ -310,16 +303,15 @@ impl Drop for WsConnGuard {
     }
 }
 
-/// GET /ws 或 /ws?token=xxx
+/// GET /ws
 /// WebSocket 升级握手
 ///
-/// 鉴权流程（优先级从高到低）：
-/// 1. 从 `Sec-WebSocket-Protocol` 头提取 `bearer.<jwt>` 形式的 token（推荐）
-/// 2. 从 query 参数提取 token（兼容旧前端）
-/// 3. JwtUtils::verify_token 验证签名和过期时间
-/// 4. Redis 黑名单校验（C7-3：已登出 token 拒绝连接）
-/// 5. 连接数限制校验（C7-2：每用户最多 5 个并发连接）
-/// 6. 验证通过则升级为 WebSocket，订阅全局广播
+/// 鉴权流程：
+/// 1. 从 `Sec-WebSocket-Protocol` 头提取 `bearer.<jwt>` 形式的 token（唯一入口）
+/// 2. JwtUtils::verify_token 验证签名和过期时间
+/// 3. 共享安全闸门校验（登出黑名单 / SSO 历史令牌 / 改密旧令牌 / 租户停用）
+/// 4. 连接数限制校验（C7-2：每用户最多 20 个并发连接）
+/// 5. 验证通过则升级为 WebSocket，订阅全局广播
 #[utoipa::path(
     get,
     path = "/ws",
@@ -336,12 +328,10 @@ pub async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(query): Query<WsAuthQuery>,
 ) -> Result<Response, axum::http::StatusCode> {
-    // 优先从 Sec-WebSocket-Protocol 头提取 token
-    let token = extract_token_from_protocol(&headers)
-        .or(query.token)
-        .ok_or(axum::http::StatusCode::UNAUTHORIZED)?;
+    // 唯一入口：`Sec-WebSocket-Protocol: bearer.<jwt>`（b418 移除 query 参数兼容面）
+    let token =
+        extract_token_from_protocol(&headers).ok_or(axum::http::StatusCode::UNAUTHORIZED)?;
 
     // 鉴权：验证 JWT 签名 + 过期时间
     let claims = JwtUtils::verify_token(&token, &state.config.jwt)
@@ -1785,5 +1775,29 @@ mod tests {
             src.contains("WebSocket 会话已被撤权"),
             "命中分支必须有可归因日志（排障要能区分“被撤权”与“网络问题”）"
         );
+    }
+
+    /// b418：token **只**从 `Sec-WebSocket-Protocol` 读，query 参数兼容面不得回潮。
+    ///
+    /// 为什么需要这条锁：删除一个"能用但不安全"的入口后，最容易被后来的调试顺手加回来
+    /// （"本地压测方便"），而它一旦存在，token 就会被写进访问日志 / 浏览器历史 / Referer。
+    /// 判据取生产段源码，双向：合法调用必须在、旧形态字面必须不在。
+    #[test]
+    fn ws_token_is_never_read_from_the_query_string() {
+        const FULL: &str = include_str!("ws_handler.rs");
+        let prod = FULL
+            .split("#[cfg(test)]")
+            .next()
+            .expect("测试模块边界必须存在");
+        assert!(
+            prod.contains("extract_token_from_protocol(&headers)"),
+            "子协议提取必须是鉴权入口（否则 WS 无法建立）"
+        );
+        for banned in ["WsAuthQuery", "query.token", "Query(query)"] {
+            assert!(
+                !prod.contains(banned),
+                "生产段出现 `{banned}`：query 参数鉴权兼容面回潮（token 会进 URL/日志）"
+            );
+        }
     }
 }

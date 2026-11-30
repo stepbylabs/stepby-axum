@@ -2654,7 +2654,8 @@ async fn cleanup_expired_logs_inner(
     // b404 AI 历史 / b405 存量收敛的同族延续）。口径跟随 job_log 先例：运维观测
     // 数据价值半衰期一致，复用 `[sys_log].retention_days`；无防篡改链直接删。
     // task 侧只清终态行（pending/running 可能还在跑，清理轮无权断言其结局——
-    // replay 域孤儿 running 由 b177 周期回收器先落成 failed，下一轮自然可清）。
+    // replay 域孤儿 running 由 b177 周期回收器先落成 failed；其余类型的孤儿由 b418 的
+    // 通用回收器 `SysTaskService::reconcile_stale_open_tasks` 落成 failed，下一轮自然可清）。
     // run 按 started_at、task 按 create_time（可空列，NULL 恒不匹配 lt = 保守不删）。
     let rec_run_repo = crate::repository::op_recording::OpRecordingRepository::new(db.clone());
     let task_repo = crate::repository::sys_task::SysTaskRepository::new(db.clone());
