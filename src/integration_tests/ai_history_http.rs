@@ -319,12 +319,15 @@ async fn test_ai_replay_http_accepts_the_frontend_key() {
             Some(serde_json::json!({ "history_id": OWN_OK })),
         ))
         .await;
+    // b408：未知字段属 `JsonDataError`（JSON 合法、语义不符）⇒ 提取器保留拒绝自身的
+    // 422 状态，与裸 `Json` 路径（经边界中间件）**同一结论**。改造前 `ValidatedJson`
+    // 把一切拒绝折叠成 400，两条提取路径对同一失败给出两种状态码——那正是被修掉的缺陷。
     assert_eq!(
         status,
-        axum::http::StatusCode::BAD_REQUEST,
-        "snake 键必须被拒，实际 {status}"
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+        "snake 键（未知字段）必须被拒且保留 422 语义，实际 {status}"
     );
-    assert_eq!(body["code"], 400, "业务码 400，实际 {body}");
+    assert_eq!(body["code"], 422, "业务码 422，实际 {body}");
     // C.9：拒绝理由不得把请求体/字段路径原样吐回去（`parse_failed` 是刻意含糊的那一版）
     let msg = body["msg"].as_str().unwrap_or_default();
     assert!(
