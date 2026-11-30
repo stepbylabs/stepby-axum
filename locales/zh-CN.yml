@@ -574,7 +574,7 @@ error:
     rule_not_found: 告警规则不存在
     metric_invalid: 指标标识不合法
     metric_fetch_failed: 指标采集失败，请稍后重试
-    comparator_invalid: 比较器不合法（仅允许 gt/lt/ge/le）
+    comparator_invalid: 比较器不合法（仅允许 %{allowed}）
     enabled_invalid: 启用状态不合法（仅允许 0/1）
     channel_unsupported: 通知渠道类型暂不支持自动发送（当前支持站内信/邮件/企业微信群机器人/钉钉群机器人）
     no_recipient: 管理员邮箱未配置，无法发送邮件通知

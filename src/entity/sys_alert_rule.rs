@@ -6,7 +6,7 @@
 //!
 //! 字段语义：
 //! - `metric`：指标标识，白名单见 `service/sys_alert_service.rs::VALID_METRICS`
-//! - `comparator`：比较器 gt/lt/ge/le，白名单见 `VALID_COMPARATORS`
+//! - `comparator`：比较器 gt/lt/ge/le，白名单见 `AlertComparator::ALL`（枚举即唯一事实源，b414）
 //! - `enabled`：'1' 启用 / '0' 停用（CHAR(1)，对齐 sys_menu.visible 风格）
 //! - `last_fired_at`：上次触发时间（NULL = 从未触发；静默期判定的基准）
 //! - 时间列为 created_at / updated_at（与 sys_msg_* 等 2026 新表命名对齐），

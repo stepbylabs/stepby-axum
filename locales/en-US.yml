@@ -574,7 +574,7 @@ error:
     rule_not_found: Alert rule does not exist
     metric_invalid: Invalid metric identifier
     metric_fetch_failed: Failed to collect metric, please retry later
-    comparator_invalid: Invalid comparator (only gt/lt/ge/le allowed)
+    comparator_invalid: Invalid comparator (only %{allowed} allowed)
     enabled_invalid: Invalid enabled status (only 0/1 allowed)
     channel_unsupported: Notification channel type cannot auto-send (site / email / WeCom robot / DingTalk robot are supported)
     no_recipient: Admin email not configured, unable to send email notification

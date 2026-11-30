@@ -75,21 +75,121 @@ const MSG_SEND_LOG_DELIVERED: &str = "0";
 /// 就是"校验通过但发不出"。
 const ALERT_OPERATOR_TID: i64 = 0;
 
-// ==================== 白名单 ====================
+/// 一轮聚合 WARN 里最多点名的失败规则数（b414）。
+///
+/// 汇总行必须**有界**：坏规则可能有上百条，逐条点名等于把"每人每轮一行 error"
+/// 换成"每人每轮一行超长 WARN"，噪音没消失只是换了形状。
+const ALERT_EVAL_FAILURE_SAMPLES: usize = 5;
 
-/// 支持的指标清单（白名单，创建/更新时校验）
-pub const VALID_METRICS: &[&str] = &[
-    "login_failed_5m",
-    "http_5xx_5m",
-    "job_failed_24h",
-    "online_users",
-    "cpu_usage",
-    "mem_usage",
-    "disk_usage",
-];
+// ==================== 白名单：枚举即唯一事实源（b414） ====================
 
-/// 支持的比较器清单（白名单，创建/更新时校验）
-pub const VALID_COMPARATORS: &[&str] = &["gt", "lt", "ge", "le"];
+/// 告警指标。**枚举即白名单**：`ALL` 派生"支持清单"，`as_str` 派生持久化值。
+///
+/// 立案（b414）：同一份清单此前散在**四处**且互无判据——`VALID_METRICS` 数组（校验）、
+/// `metric_value` 的 `match &str` 分支（实现）、`collect_system_metric` 的第二个
+/// `match &str`（cpu/mem/disk 子集）、前端 `views/monitor/alert/index.vue` 的
+/// `metricOptions`（选项；注释写着"与后端 VALID_METRICS 白名单对齐"——一句没有任何
+/// 判据支撑的承诺）。两种真实后果都无声：
+/// - 白名单加、实现没加 ⇒ 规则创建成功（200），评估期落 `_ => Err`，**永不触发**；
+/// - 实现加、白名单没加 ⇒ 前端根本选不到（能力静默消失）。
+///
+/// 改成枚举后 `metric_value` 对枚举做**穷尽匹配**：新增变体不处理即编译失败，
+/// 前端选项由契约测试对齐 [`AlertMetric::ALL`]（`frontend_options_match_backend_allowlist`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertMetric {
+    LoginFailed5m,
+    Http5xx5m,
+    JobFailed24h,
+    OnlineUsers,
+    CpuUsage,
+    MemUsage,
+    DiskUsage,
+}
+
+impl AlertMetric {
+    /// 全部受支持指标（顺序即前端下拉顺序）
+    pub const ALL: [Self; 7] = [
+        Self::LoginFailed5m,
+        Self::Http5xx5m,
+        Self::JobFailed24h,
+        Self::OnlineUsers,
+        Self::CpuUsage,
+        Self::MemUsage,
+        Self::DiskUsage,
+    ];
+
+    /// 持久化值（`sys_alert_rule.metric`）
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LoginFailed5m => "login_failed_5m",
+            Self::Http5xx5m => "http_5xx_5m",
+            Self::JobFailed24h => "job_failed_24h",
+            Self::OnlineUsers => "online_users",
+            Self::CpuUsage => "cpu_usage",
+            Self::MemUsage => "mem_usage",
+            Self::DiskUsage => "disk_usage",
+        }
+    }
+
+    /// 解析持久化值。未知值一律 `None`（**不得**退化成某个默认指标——那会把
+    /// "配置坏了"变成"按另一个指标在监控"）。
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.as_str() == raw)
+    }
+
+    /// 受支持清单（错误文案与前端契约测试共用，避免再写一遍字面量）
+    pub fn names() -> Vec<&'static str> {
+        Self::ALL.iter().map(|m| m.as_str()).collect()
+    }
+}
+
+/// 告警比较器。与 [`AlertMetric`] 同族：枚举穷尽 ⇒ 不存在"未知比较器返回 false"的分支。
+///
+/// 立案（b414）：`compare()` 此前对白名单外比较器 `_ => false`——**静默永不命中**，
+/// 既不触发也不报错；而同一条坏行里的指标走 `_ => Err`，每分钟至少留一行 error。
+/// 同一份数据两条路径两个严格度，后者（比较器）才是本模块唯一"配好了却永远不响"的形态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertComparator {
+    Gt,
+    Lt,
+    Ge,
+    Le,
+}
+
+impl AlertComparator {
+    /// 全部受支持比较器（顺序即前端下拉顺序）
+    pub const ALL: [Self; 4] = [Self::Gt, Self::Lt, Self::Ge, Self::Le];
+
+    /// 持久化值（`sys_alert_rule.comparator`）
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gt => "gt",
+            Self::Lt => "lt",
+            Self::Ge => "ge",
+            Self::Le => "le",
+        }
+    }
+
+    /// 解析持久化值。未知值一律 `None`（调用方必须在评估期显式失败，不得静默 false）。
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.as_str() == raw)
+    }
+
+    /// 受支持清单（错误文案与前端契约测试共用）
+    pub fn names() -> Vec<&'static str> {
+        Self::ALL.iter().map(|c| c.as_str()).collect()
+    }
+
+    /// 比较器求值（穷尽匹配：新增变体不处理即编译失败）
+    pub fn holds(self, value: f64, threshold: f64) -> bool {
+        match self {
+            Self::Gt => value > threshold,
+            Self::Lt => value < threshold,
+            Self::Ge => value >= threshold,
+            Self::Le => value <= threshold,
+        }
+    }
+}
 
 /// 允许排序的列白名单（数据库列名 snake_case；前端 prop 经 camel_to_snake 归一后匹配）。
 ///
@@ -536,27 +636,53 @@ impl SysAlertService {
 
     /// 评估全部启用规则（定时任务每 60s 调用一次；幂等可重入）
     ///
-    /// 单条规则评估失败（指标采集/DB 错误）只记日志并继续，不影响其余规则——
-    /// 评估循环整体不向上传播错误（调度器语义：任务失败写 job_log 即可）。
-    /// 返回 (评估规则数, 触发规则数)。
-    pub async fn evaluate_all(&self) -> Result<(usize, usize), ServiceError> {
+    /// 单条规则评估失败只记账并继续，不影响其余规则（调度器语义：任务失败写 job_log 即可）。
+    ///
+    /// b414：失败从"每规则一行 error"改为**逐条 debug + 每轮一行聚合 WARN**，并把
+    /// `failed` 交给上层（[`AlertEvalStats`]）。旧实现在坏规则上每分钟打一行 error，
+    /// 而"这一轮有几条规则根本没评估成"这件事没有任何结构化出口——运维只能靠翻日志。
+    /// 反向危害同样存在：一个坏规则每分钟一行 error 会把正常运维噪音化（b412 同族）。
+    pub async fn evaluate_all(&self) -> Result<AlertEvalStats, ServiceError> {
         let rules = self.repo.find_enabled().await?;
-        let mut fired_count = 0usize;
+        let mut fired = 0usize;
+        let mut failed = 0usize;
+        let mut samples: Vec<String> = Vec::new();
         for rule in &rules {
             match self.evaluate_rule(rule).await {
-                Ok(EvaluateOutcome::Fired) => fired_count += 1,
+                Ok(EvaluateOutcome::Fired) => fired += 1,
                 Ok(_) => {}
                 Err(e) => {
-                    tracing::error!(
-                        "告警规则评估失败 id={} metric={}: {}",
-                        rule.id,
-                        rule.metric,
-                        e.message
+                    failed += 1;
+                    tracing::debug!(
+                        rule_id = rule.id,
+                        metric = %rule.metric,
+                        comparator = %rule.comparator,
+                        error = %e.message,
+                        "告警规则评估失败（明细；本轮汇总见后续 WARN）"
                     );
+                    if samples.len() < ALERT_EVAL_FAILURE_SAMPLES {
+                        samples.push(format!(
+                            "#{} {}/{} {}",
+                            rule.id, rule.metric, rule.comparator, e.message
+                        ));
+                    }
                 }
             }
         }
-        Ok((rules.len(), fired_count))
+        if failed > 0 {
+            tracing::warn!(
+                total = rules.len(),
+                fired,
+                failed,
+                samples = %samples.join("; "),
+                "告警评估存在失败规则：这些规则本轮不会触发（指标/比较器已不在支持清单，或数据源不可用）"
+            );
+        }
+        Ok(AlertEvalStats {
+            evaluated: rules.len(),
+            fired,
+            failed,
+        })
     }
 
     /// 评估单条规则并返回结果明细（手动评估端点用）
@@ -586,8 +712,33 @@ impl SysAlertService {
         &self,
         rule: &AlertRuleModel,
     ) -> Result<AlertEvaluateResult, ServiceError> {
-        let value = self.metric_value(&rule.metric).await?;
-        let hit = compare(rule.comparator.as_str(), value, rule.threshold);
+        // b414：指标与比较器**在采集之前先解析**。改造前只有创建/更新入口校验，
+        // 评估期直接拿库里的字符串用：未知指标落到 `_ => Err`（每分钟一行 error 可见），
+        // 未知比较器落到 `_ => false`（**静默永不触发**，连日志都没有）——同一条坏行
+        // 两条路径两个严格度。现在两者都在这里显式失败，且失败带归因（规则 id + 原始值）。
+        let metric = AlertMetric::parse(rule.metric.as_str()).ok_or_else(|| {
+            tracing::warn!(
+                rule_id = rule.id,
+                raw = %rule.metric,
+                allowed = %AlertMetric::names().join("/"),
+                "告警规则引用了不受支持的指标（可能由直接改库、导入或旧版本数据产生）"
+            );
+            ServiceError::bad_request(&crate::tr!("error.alert.metric_invalid"))
+        })?;
+        let comparator = AlertComparator::parse(rule.comparator.as_str()).ok_or_else(|| {
+            tracing::warn!(
+                rule_id = rule.id,
+                raw = %rule.comparator,
+                allowed = %AlertComparator::names().join("/"),
+                "告警规则引用了不受支持的比较器（旧实现在此静默判定为不命中，规则永不触发）"
+            );
+            ServiceError::bad_request(&crate::tr!(
+                "error.alert.comparator_invalid",
+                allowed = AlertComparator::names().join("/")
+            ))
+        })?;
+        let value = self.metric_value(metric).await?;
+        let hit = comparator.holds(value, rule.threshold);
 
         if !hit {
             return Ok(AlertEvaluateResult {
@@ -831,9 +982,11 @@ impl SysAlertService {
     /// - `online_users`：共享态存储 `online:*` 键计数（登录会话真实登记）
     /// - `cpu_usage` / `mem_usage` / `disk_usage`：sysinfo 采集（0-100，百分比；
     ///   disk_usage 取全部挂载点中的最大已用百分比）
-    pub async fn metric_value(&self, metric: &str) -> Result<f64, ServiceError> {
+    pub async fn metric_value(&self, metric: AlertMetric) -> Result<f64, ServiceError> {
+        // b414：`match` 对枚举穷尽——新增指标变体不实现采集就编译失败，
+        // 不再依赖"记得同步改白名单/实现/前端"这三处人肉纪律。
         match metric {
-            "login_failed_5m" => {
+            AlertMetric::LoginFailed5m => {
                 let since = crate::common::datetime::now_naive() - chrono::Duration::minutes(5);
                 let count = sys_logininfor::Entity::find()
                     .filter(sys_logininfor::Column::Status.eq("1"))
@@ -842,13 +995,13 @@ impl SysAlertService {
                     .await?;
                 Ok(count as f64)
             }
-            "http_5xx_5m" => {
+            AlertMetric::Http5xx5m => {
                 // 进程内 5xx 窗口计数（metrics.rs：monitoring_middleware 真实记录）
                 Ok(crate::observability::metrics::MetricsRegistry::global()
                     .count_recent_5xx(std::time::Duration::from_secs(300))
                     as f64)
             }
-            "job_failed_24h" => {
+            AlertMetric::JobFailed24h => {
                 let since = crate::common::datetime::now_naive() - chrono::Duration::hours(24);
                 let count = sys_job_log::Entity::find()
                     .filter(sys_job_log::Column::Status.eq("1"))
@@ -857,7 +1010,7 @@ impl SysAlertService {
                     .await?;
                 Ok(count as f64)
             }
-            "online_users" => {
+            AlertMetric::OnlineUsers => {
                 // 复用在线会话统计口径（monitor_online_handler 同款 SCAN 上限 5000）
                 let keys = self.store.scan("online:*", Some(5000)).await.map_err(|e| {
                     tracing::error!("online_users 指标采集失败（scan online:*）: {e}");
@@ -865,26 +1018,23 @@ impl SysAlertService {
                 })?;
                 Ok(keys.len() as f64)
             }
-            "cpu_usage" | "mem_usage" | "disk_usage" => {
+            AlertMetric::CpuUsage | AlertMetric::MemUsage | AlertMetric::DiskUsage => {
                 // sysinfo 采集为同步阻塞操作，spawn_blocking 包裹（monitor_server_handler 同款）
-                let metric = metric.to_string();
-                tokio::task::spawn_blocking(move || collect_system_metric(&metric))
+                tokio::task::spawn_blocking(move || collect_system_metric(metric))
                     .await
                     .map_err(|e| {
                         tracing::error!("系统资源指标采集失败（sysinfo）: {e}");
                         ServiceError::internal(&crate::tr!("error.alert.metric_fetch_failed"))
                     })?
             }
-            _ => Err(ServiceError::bad_request(&crate::tr!(
-                "error.alert.metric_invalid"
-            ))),
         }
     }
 
     // ==================== 校验助手 ====================
 
     fn validate_metric(metric: &str) -> Result<(), ServiceError> {
-        if VALID_METRICS.contains(&metric) {
+        // b414：判据来自枚举（唯一事实源），不再与数组字面量比对。
+        if AlertMetric::parse(metric).is_some() {
             Ok(())
         } else {
             Err(ServiceError::bad_request(&crate::tr!(
@@ -894,11 +1044,14 @@ impl SysAlertService {
     }
 
     fn validate_comparator(comparator: &str) -> Result<(), ServiceError> {
-        if VALID_COMPARATORS.contains(&comparator) {
+        // b414：判据来自枚举；文案里的允许清单同样由枚举派生——把 `gt/lt/ge/le`
+        // 再抄一遍进 YAML 就是第 N 份副本（加一个比较器就得记得改文案）。
+        if AlertComparator::parse(comparator).is_some() {
             Ok(())
         } else {
             Err(ServiceError::bad_request(&crate::tr!(
-                "error.alert.comparator_invalid"
+                "error.alert.comparator_invalid",
+                allowed = AlertComparator::names().join("/")
             )))
         }
     }
@@ -954,17 +1107,6 @@ enum EvaluateOutcome {
     Skipped,
 }
 
-/// 比较器求值：gt/lt/ge/le（白名单外的比较器视为不命中，防御式处理）
-fn compare(comparator: &str, value: f64, threshold: f64) -> bool {
-    match comparator {
-        "gt" => value > threshold,
-        "lt" => value < threshold,
-        "ge" => value >= threshold,
-        "le" => value <= threshold,
-        _ => false,
-    }
-}
-
 /// 数值展示：整数省小数位，其余保留两位
 fn format_value(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e9 {
@@ -979,18 +1121,20 @@ fn format_value(v: f64) -> String {
 /// - cpu_usage：全局 CPU 使用率（两次采样取间隔均值，间隔 200ms）
 /// - mem_usage：物理内存使用率
 /// - disk_usage：全部挂载点中最大已用百分比
-fn collect_system_metric(metric: &str) -> Result<f64, ServiceError> {
+fn collect_system_metric(metric: AlertMetric) -> Result<f64, ServiceError> {
     use sysinfo::{Disks, System};
 
+    // b414：此处的 `match &str` 曾是同一份清单的第二个副本（cpu/mem/disk 子集），
+    // 现在按枚举穷尽匹配，未知值在类型层面不可能到达（调用方已 `parse`）。
     match metric {
-        "cpu_usage" => {
+        AlertMetric::CpuUsage => {
             let mut sys = System::new();
             sys.refresh_cpu_usage();
             std::thread::sleep(std::time::Duration::from_millis(200));
             sys.refresh_cpu_usage();
             Ok(sys.global_cpu_usage() as f64)
         }
-        "mem_usage" => {
+        AlertMetric::MemUsage => {
             let mut sys = System::new();
             sys.refresh_memory();
             let total = sys.total_memory();
@@ -999,7 +1143,7 @@ fn collect_system_metric(metric: &str) -> Result<f64, ServiceError> {
             }
             Ok(sys.used_memory() as f64 / total as f64 * 100.0)
         }
-        "disk_usage" => {
+        AlertMetric::DiskUsage => {
             let disks = Disks::new_with_refreshed_list();
             let mut max_usage = 0.0f64;
             for disk in disks.list() {
@@ -1015,6 +1159,7 @@ fn collect_system_metric(metric: &str) -> Result<f64, ServiceError> {
             }
             Ok(max_usage)
         }
+        // 其余指标走 DB/共享态采集，不进本函数（调用方按枚举分派）。
         _ => Err(ServiceError::bad_request(&crate::tr!(
             "error.alert.metric_invalid"
         ))),
@@ -1036,14 +1181,37 @@ fn collect_system_metric(metric: &str) -> Result<f64, ServiceError> {
 /// 每分钟一轮，照旧打 INFO 就是 **1440 行/天纯噪音**（同一文件里 `tokenRevocationCleanup`
 /// 与 `webhookStaleConverge` 都已按"有工作才 info"处理，只有本任务例外）。
 /// 若改用 `summary.contains("跳过")` 判断，就是把文案当判据——改一句文案判据即失效。
+/// 一轮评估的统计（b414）。
+///
+/// 存在的理由：`failed` 必须能被上层看见。改造前失败只写日志、返回值只有
+/// `(评估数, 触发数)` ⇒ 一行坏规则让"评估 3 条触发 0 条"与"评估 3 条失败 3 条"
+/// 在摘要里**完全同形**（旧形态的静默正是靠这一点活下来的）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlertEvalStats {
+    pub evaluated: usize,
+    pub fired: usize,
+    pub failed: usize,
+}
+
+impl AlertEvalStats {
+    /// 本轮是否存在评估失败（有 ⇒ 摘要必须如实点名，不得只报"触发 0 条"）
+    pub fn has_failure(self) -> bool {
+        self.failed > 0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlertEvalOutcome {
     /// 无启用规则（默认状态）：本轮无事可做
     NoEnabledRules,
     /// `alert:evaluate` 闸满，本轮跳过（服务内已 WARN + 决策指标留痕，这里不重复刷屏）
     GateBusy,
-    /// 实际评估 `rules` 条，触发 `fired` 条
-    Evaluated { rules: usize, fired: usize },
+    /// 实际评估 `rules` 条：触发 `fired` 条、失败 `failed` 条
+    Evaluated {
+        rules: usize,
+        fired: usize,
+        failed: usize,
+    },
 }
 
 impl AlertEvalOutcome {
@@ -1065,10 +1233,29 @@ impl AlertEvalOutcome {
                  (no rule is lost)"
                     .to_string(),
             ),
-            Self::Evaluated { rules, fired } => pick_owned(
-                format!("评估告警规则 {rules} 条，触发 {fired} 条"),
-                format!("Evaluated {rules} alert rules, triggered {fired}"),
-            ),
+            Self::Evaluated {
+                rules,
+                fired,
+                failed,
+            } => {
+                if failed == 0 {
+                    pick_owned(
+                        format!("评估告警规则 {rules} 条，触发 {fired} 条"),
+                        format!("Evaluated {rules} alert rules, triggered {fired}"),
+                    )
+                } else {
+                    // 失败必须进摘要：只报"触发 0 条"会让"全都评估失败"与"全都未命中"同形。
+                    pick_owned(
+                        format!(
+                            "评估告警规则 {rules} 条，触发 {fired} 条，失败 {failed} 条（失败规则本轮不会触发，详见 WARN）"
+                        ),
+                        format!(
+                            "Evaluated {rules} alert rules, triggered {fired}, {failed} failed \
+                             (failed rules cannot fire this round; see WARN)"
+                        ),
+                    )
+                }
+            }
         }
     }
 }
@@ -1097,13 +1284,14 @@ pub async fn alert_eval_once(
         }
     };
     let service = SysAlertService::new(db, store, config);
-    let (evaluated, fired) = service.evaluate_all().await?;
-    if evaluated == 0 {
+    let stats = service.evaluate_all().await?;
+    if stats.evaluated == 0 {
         return Ok(AlertEvalOutcome::NoEnabledRules);
     }
     Ok(AlertEvalOutcome::Evaluated {
-        rules: evaluated,
-        fired,
+        rules: stats.evaluated,
+        fired: stats.fired,
+        failed: stats.failed,
     })
 }
 
@@ -1145,7 +1333,9 @@ pub fn register_alert_eval_task(
 
 #[cfg(test)]
 mod tests {
-    use super::{AlertEvalOutcome, alert_eval_busy_summary, compare};
+    use super::{
+        AlertComparator, AlertEvalOutcome, AlertEvalStats, AlertMetric, alert_eval_busy_summary,
+    };
 
     /// b412：评估结局必须能区分「有工作」与「空转」。
     ///
@@ -1163,7 +1353,12 @@ mod tests {
             "闸满跳过是空转——服务内已 WARN + 决策指标留痕，调度器不必再刷一行"
         );
         assert!(
-            AlertEvalOutcome::Evaluated { rules: 1, fired: 0 }.did_work(),
+            AlertEvalOutcome::Evaluated {
+                rules: 1,
+                fired: 0,
+                failed: 0
+            }
+            .did_work(),
             "评估过即有工作（本轮触发 0 条也算，否则规则长期不命中就永远看不到心跳）"
         );
 
@@ -1179,7 +1374,12 @@ mod tests {
             "闸满文案必须可行动，实际: {busy}"
         );
         // Evaluated / NoEnabledRules 走 i18n（zh/en 两档都可能），只断言与语言无关的事实
-        let evaluated = AlertEvalOutcome::Evaluated { rules: 3, fired: 2 }.message();
+        let evaluated = AlertEvalOutcome::Evaluated {
+            rules: 3,
+            fired: 2,
+            failed: 0,
+        }
+        .message();
         assert!(
             evaluated.contains('3') && evaluated.contains('2'),
             "评估摘要必须带上条数（否则日志看不出规模），实际: {evaluated}"
@@ -1192,25 +1392,214 @@ mod tests {
 
     #[test]
     fn comparator_gt_lt() {
-        assert!(compare("gt", 5.0, 4.0));
-        assert!(!compare("gt", 4.0, 4.0), "gt 为严格大于");
-        assert!(compare("lt", 3.0, 4.0));
-        assert!(!compare("lt", 4.0, 4.0));
+        assert!(AlertComparator::Gt.holds(5.0, 4.0));
+        assert!(!AlertComparator::Gt.holds(4.0, 4.0), "gt 为严格大于");
+        assert!(AlertComparator::Lt.holds(3.0, 4.0));
+        assert!(!AlertComparator::Lt.holds(4.0, 4.0));
     }
 
     #[test]
     fn comparator_ge_le() {
-        assert!(compare("ge", 4.0, 4.0), "ge 含等号边界");
-        assert!(compare("le", 4.0, 4.0), "le 含等号边界");
-        assert!(!compare("ge", 3.9, 4.0));
-        assert!(!compare("le", 4.1, 4.0));
+        assert!(AlertComparator::Ge.holds(4.0, 4.0), "ge 含等号边界");
+        assert!(AlertComparator::Le.holds(4.0, 4.0), "le 含等号边界");
+        assert!(!AlertComparator::Ge.holds(3.9, 4.0));
+        assert!(!AlertComparator::Le.holds(4.1, 4.0));
     }
 
+    /// b414：未知比较器**不得**再被静默判为不命中。
+    ///
+    /// 改造前 `compare("==", 5.0, 4.0) == false` 是"防御式处理"，实际后果是：一条
+    /// 绕过 API 写入的坏规则（直接改库 / 导入 / 旧版本数据）**永久不触发且无任何信号**。
+    /// 现在类型层面无法表达未知比较器，未知值只能停在 `parse → None`，由评估入口显式报错。
+    /// 判据双向：四个合法值必须解析成功（否则 `[]` 空清单也能让"拒绝"恒绿），
+    /// 未知值必须 None（否则静默 false 会以另一种形态回来）。
     #[test]
-    fn comparator_unknown_is_fail_closed() {
-        // 非法比较器一律不命中（创建/更新入口另有白名单校验，此处为纵深防御）
-        assert!(!compare("==", 5.0, 4.0));
-        assert!(!compare("", 5.0, 4.0));
+    fn unknown_comparator_and_metric_are_rejected_not_silently_false() {
+        for c in AlertComparator::ALL {
+            assert_eq!(
+                AlertComparator::parse(c.as_str()),
+                Some(c),
+                "合法比较器必须能解析回来（否则白名单形同空表）"
+            );
+        }
+        for m in AlertMetric::ALL {
+            assert_eq!(
+                AlertMetric::parse(m.as_str()),
+                Some(m),
+                "合法指标必须能解析回来"
+            );
+        }
+        for bad in ["==", "", "EQ", "eq", " gt", "gt "] {
+            assert_eq!(
+                AlertComparator::parse(bad),
+                None,
+                "非法比较器必须解析失败（大小写与空白都不放过）：{bad:?}"
+            );
+        }
+        for bad in ["", "bogus_metric", "CPU_USAGE", "cpu_usage "] {
+            assert_eq!(
+                AlertMetric::parse(bad),
+                None,
+                "非法指标必须解析失败：{bad:?}"
+            );
+        }
+        // 清单长度与枚举变体数一致：`ALL` 漏一项会让"校验通过但实现没有"
+        assert_eq!(AlertComparator::names(), vec!["gt", "lt", "ge", "le"]);
+        assert_eq!(
+            AlertMetric::names().len(),
+            AlertMetric::ALL.len(),
+            "names() 必须与 ALL 同源"
+        );
+    }
+
+    /// b414：失败规则必须在摘要里被点名，否则"评估 3 条失败 3 条"与"评估 3 条均未命中"
+    /// 在日志与手动执行页上**完全同形**（旧形态的静默正是靠这一点活下来的）。
+    #[test]
+    fn evaluated_summary_reports_failures_distinctly() {
+        let ok = AlertEvalOutcome::Evaluated {
+            rules: 3,
+            fired: 2,
+            failed: 0,
+        };
+        let bad = AlertEvalOutcome::Evaluated {
+            rules: 3,
+            fired: 0,
+            failed: 3,
+        };
+        assert_ne!(
+            ok.message(),
+            bad.message(),
+            "存在失败时必须与全部成功不同形（否则静默失败无法被发现）"
+        );
+        assert!(
+            bad.message().contains('3'),
+            "失败条数必须出现在摘要里，实际: {}",
+            bad.message()
+        );
+        // did_work 语义：有失败也算"这一轮有工作"，调度器据此用 info 播报（可视）
+        assert!(bad.did_work(), "失败轮次必须被播报，不得降级成 debug");
+        assert!(
+            AlertEvalStats {
+                evaluated: 3,
+                fired: 0,
+                failed: 3
+            }
+            .has_failure(),
+            "失败轮次必须能被上层识别（否则摘要无法点名）"
+        );
+        assert!(
+            !AlertEvalStats {
+                evaluated: 3,
+                fired: 1,
+                failed: 0
+            }
+            .has_failure()
+        );
+    }
+
+    /// b414 契约锁：前端下拉选项 / i18n 标签必须与后端枚举**集合相等**。
+    ///
+    /// 立案：`alert/index.vue` 的 `metricOptions` 注释写着"与后端 VALID_METRICS 白名单对齐"——
+    /// 一句没有任何判据支撑的承诺。三份清单（白名单 / 实现 / 前端选项）任意两处漂移都无声：
+    /// 前端多一项 ⇒ 用户选得到、保存 400；前端少一项 ⇒ 能力静默消失；标签缺失 ⇒ 下拉显示原始键。
+    ///
+    /// 独立仓构建（只 fork `stepby-axum`）时前端目录不存在——此时**跳过并说明**，
+    /// 不把"没检查"伪装成"检查通过"。
+    #[test]
+    fn frontend_options_match_backend_allowlist() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let vue = manifest.join("../stepby-vue/src/views/monitor/alert/index.vue");
+        if !vue.exists() {
+            eprintln!(
+                "跳过：未找到 {}（独立仓构建），前端契约由 monorepo 校验",
+                vue.display()
+            );
+            return;
+        }
+        let src = std::fs::read_to_string(&vue).expect("读取 alert/index.vue 失败");
+        let metric_vals = collect_option_values(&src, "metricOptions");
+        let cmp_vals = collect_option_values(&src, "comparatorOptions");
+        assert_eq!(
+            metric_vals,
+            AlertMetric::names(),
+            "前端指标下拉必须与 AlertMetric::ALL 集合相等（顺序也一致）"
+        );
+        assert_eq!(
+            cmp_vals,
+            AlertComparator::names(),
+            "前端比较器下拉必须与 AlertComparator::ALL 集合相等"
+        );
+
+        // i18n：每个指标/比较器都要有中文与英文标签，否则下拉里显示的是原始键
+        for (lang, dir) in [("zh-CN", "zh-CN"), ("en-US", "en-US")] {
+            let path = manifest.join(format!("../stepby-vue/src/i18n/locales/{dir}/monitor.ts"));
+            if !path.exists() {
+                eprintln!("跳过 {} 标签校验：未找到 {}", lang, path.display());
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("读取 monitor.ts 失败");
+            for name in AlertMetric::names() {
+                assert!(
+                    text.contains(&format!("{name}:")),
+                    "{lang} 缺少指标标签 alert.metric.{name}（下拉会显示原始键）"
+                );
+            }
+            for name in AlertComparator::names() {
+                assert!(
+                    text.contains(&format!("{name}:")),
+                    "{lang} 缺少比较器标签 alert.comparator.{name}"
+                );
+            }
+        }
+    }
+
+    /// b414 形状锁：评估失败必须"逐条 debug + 每轮一行聚合 WARN"，且失败计数不可丢。
+    ///
+    /// 三个可证伪方向：
+    /// ① 失败计数必须真的自增（删掉 `failed += 1` ⇒ 摘要永远报"失败 0 条"，回到静默）；
+    /// ② 逐条明细不得再走 `error!`（坏规则 N 条 = N 行/分钟，把运维噪音化后真故障被淹）；
+    /// ③ 聚合行必须有点名上界（`ALERT_EVAL_FAILURE_SAMPLES`），否则换汤不换药。
+    #[test]
+    fn evaluate_all_aggregates_failures_and_keeps_detail_at_debug() {
+        let src = include_str!("sys_alert_service.rs");
+        let body = crate::common::prod_scan::fn_body(src, "pub async fn evaluate_all(")
+            .expect("evaluate_all 必须存在且花括号闭合");
+        assert_eq!(
+            body.matches("failed += 1").count(),
+            1,
+            "失败计数必须恰好一处自增（删掉它 ⇒ 摘要恒报 0 条失败，静默失败回归）"
+        );
+        assert!(
+            body.contains("AlertEvalStats") && body.contains("failed,"),
+            "统计结构必须把 failed 交给上层，不得只留在日志里"
+        );
+        assert!(
+            !body.contains("tracing::error!"),
+            "逐条失败不得再用 error!（按规则数刷屏会把真故障淹没）"
+        );
+        assert!(
+            body.contains("tracing::warn!") && body.contains("ALERT_EVAL_FAILURE_SAMPLES"),
+            "必须有每轮一行聚合 WARN，且点名条数有上界"
+        );
+    }
+
+    /// 从 `const xxxOptions = computed(() => [ { value: 'a' }, ... ])` 里按顺序抽 `value` 字面量。
+    fn collect_option_values(src: &str, name: &str) -> Vec<String> {
+        let start = src
+            .find(&format!("const {name}"))
+            .unwrap_or_else(|| panic!("找不到 {name} 定义（前端改名后契约锁必须同步）"));
+        let tail = &src[start..];
+        let end = tail.find("])").unwrap_or(tail.len());
+        let block = &tail[..end];
+        let mut out = Vec::new();
+        let mut rest = block;
+        while let Some(i) = rest.find("{ value: '") {
+            let after = &rest[i + "{ value: '".len()..];
+            let Some(j) = after.find('\'') else { break };
+            out.push(after[..j].to_string());
+            rest = &after[j..];
+        }
+        out
     }
 
     /// b92 N-90-2：定时/registry 评估必须与手动评估共用 `alert:evaluate` 闸，
