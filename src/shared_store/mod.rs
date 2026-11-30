@@ -112,6 +112,42 @@ pub struct AuthGate {
     pub tenant_expire: Option<i64>,
 }
 
+/// 令牌级撤权原因（`None` = 令牌仍然有效）。
+///
+/// 为什么是类型而不是三个 bool：HTTP 中间件要对三种原因给**不同文案**（已登出 /
+/// 历史 SSO 令牌 / 密码已变更），WS 握手与心跳只需要一个布尔。**判定本身只能有一份**——
+/// b413 实测：WS 与 HTTP 各写一份内联判定，租户闸门就只加进了 HTTP，WS 漏了半年
+/// （停用用户/停用租户的连接继续收推送）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenRevokeReason {
+    /// 登出 / 踢线 / 停用撤权后写入的黑名单
+    Blacklisted,
+    /// 历史 JWT 型 SSO 访问令牌（v4-F1 过渡阻断）
+    SsoHistoricalToken,
+    /// 改密后旧令牌（版本号机制，P0-R81-007）
+    PasswordChanged,
+}
+
+impl AuthGate {
+    /// **令牌级撤权的单一事实源**：HTTP 中间件与 WS 握手/心跳都必须调这里，
+    /// 不得各自比对 `blacklisted` / `sso_at_bound` / `pwd_ver` 字段。
+    ///
+    /// 判定顺序固定（黑名单 → SSO 历史令牌 → 改密版本）：先命中的原因决定文案，
+    /// 与改造前 `middleware/auth.rs` 的 if 顺序逐行等价。
+    pub fn token_revoked(&self, claims_pwd_ver: u64) -> Option<TokenRevokeReason> {
+        if self.blacklisted {
+            return Some(TokenRevokeReason::Blacklisted);
+        }
+        if self.sso_at_bound {
+            return Some(TokenRevokeReason::SsoHistoricalToken);
+        }
+        if self.pwd_ver.is_some_and(|current| current > claims_pwd_ver) {
+            return Some(TokenRevokeReason::PasswordChanged);
+        }
+        None
+    }
+}
+
 /// 锁句柄（数据 only；释放/续期经 [`SharedStore`] 方法，供 RAII 守卫在 Drop 中
 /// spawn 异步执行——与 `scheduler/mod.rs` 既有守卫范式一致）
 #[derive(Debug, Clone)]
@@ -366,6 +402,70 @@ pub(crate) async fn binding_hashes_for_user<S: SharedStore + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// b413：令牌级撤权判据的**单一事实源**——三种原因必须能区分，且判定顺序固定。
+    ///
+    /// 判据取产出而不是文案：HTTP 侧据 `reason` 选三条不同文案，WS 侧只看 `is_some()`。
+    /// 若把任一分支漏掉（例如只判 blacklist），HTTP 与 WS 会同时放过改密旧令牌；
+    /// 若顺序反了，"黑名单 + 已改密"的令牌会拿到"密码已变更"的错误指纹。
+    #[test]
+    fn token_revoke_reasons_are_distinct_and_ordered() {
+        let base = AuthGate {
+            blacklisted: false,
+            sso_at_bound: false,
+            pwd_ver: None,
+            tenant_state: None,
+            tenant_expire: None,
+        };
+        assert_eq!(base.token_revoked(7), None, "干净闸门必须放行");
+
+        let bl = AuthGate {
+            blacklisted: true,
+            ..base.clone()
+        };
+        assert_eq!(
+            bl.token_revoked(7),
+            Some(TokenRevokeReason::Blacklisted),
+            "黑名单必须最先命中"
+        );
+
+        let sso = AuthGate {
+            sso_at_bound: true,
+            ..base.clone()
+        };
+        assert_eq!(
+            sso.token_revoked(7),
+            Some(TokenRevokeReason::SsoHistoricalToken)
+        );
+
+        let older = AuthGate {
+            pwd_ver: Some(9),
+            ..base.clone()
+        };
+        assert_eq!(
+            older.token_revoked(8),
+            Some(TokenRevokeReason::PasswordChanged),
+            "存储版本高于令牌 ⇒ 改密后旧令牌"
+        );
+        assert_eq!(
+            older.token_revoked(9),
+            None,
+            "同版本必须放行（新签发的令牌 pwd_ver 已是最新）"
+        );
+        assert_eq!(older.token_revoked(10), None, "更大版本视为更新，放行");
+
+        // 顺序：同时命中黑名单与改密 ⇒ 结论仍是黑名单（与改造前 if 顺序逐行等价）
+        let both = AuthGate {
+            blacklisted: true,
+            pwd_ver: Some(99),
+            ..base
+        };
+        assert_eq!(
+            both.token_revoked(1),
+            Some(TokenRevokeReason::Blacklisted),
+            "多因同时命中时顺序必须稳定（文案随之稳定）"
+        );
+    }
 
     const LOCAL_SRC: &str = include_str!("local_store.rs");
     const REDIS_SRC: &str = include_str!("redis_store.rs");

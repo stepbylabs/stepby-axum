@@ -119,35 +119,33 @@ pub async fn auth_middleware(
         );
         AppError::new(503, crate::tr!("error.auth.auth_unavailable"))
     })?;
-    if gate.blacklisted {
-        return Err(AppError::unauthorized(&crate::tr!(
-            "error.auth.token_revoked"
-        )));
-    }
-
-    // v4-F1 过渡阻断（历史越权止血，落地裁决记录见
-    // docs/optimization/all-topics-open-items-2026-09-26.md 的 §13-F1 条目）：该 JWT 的哈希命中 `sso:at:{hash}` 绑定 → 是历史阶段由 SSO token 端点签发的平台
-    // 同构 JWT → 其持有者本应只被允许调 /sso/userinfo，必须拒绝进入业务路由。
-    // SSO 令牌只应被 /sso/userinfo 消费（该端点自行校验绑定，不经过本中间件）。
-    // 【移除条件】A 形态（不透明 access_token）上线且历史令牌全部过期（一个 JWT TTL 周期）后，
-    // 此分支成为死代码（不透明串在 verify_token 即失败），可安全删除。
-    if gate.sso_at_bound {
-        tracing::warn!(user_id = %claims.sub, "SSO 历史访问令牌尝试访问业务路由（过渡阻断拒绝）");
-        return Err(AppError::unauthorized(&crate::tr!(
-            "error.auth.token_revoked"
-        )));
-    }
-
-    // 改密后旧 token 失效校验（P0-R81-007 版本号机制）
-    // 版本号单调递增，无秒级时间戳同秒竞态：即使登录与改密发生在同一秒，版本号也已 +1，
-    // 旧 token（版本较低）立即失效；改密后新登录的 token 携带最新版本号，不受影响。
-    // pwd_ver None = 键未设置 = 不拒绝（与原"键缺失不拒绝"语义等价）。
-    if let Some(current_ver) = gate.pwd_ver
-        && current_ver > claims.pwd_ver
-    {
-        return Err(AppError::unauthorized(&crate::tr!(
-            "error.auth.password_changed"
-        )));
+    // 令牌级撤权：判据的**唯一来源**是 `AuthGate::token_revoked`（b413 收敛）——
+    // WS 握手与心跳复核调的是同一个函数。文案差异留在本层（HTTP 要区分原因），
+    // 判定本身不得再各写一份：此前 HTTP 与 WS 各自比对字段，租户闸门只加进了 HTTP，
+    // WS 连接因此可以带着已撤权的令牌继续收推送。
+    if let Some(reason) = gate.token_revoked(claims.pwd_ver) {
+        use crate::shared_store::TokenRevokeReason as Rev;
+        return Err(match reason {
+            Rev::Blacklisted => AppError::unauthorized(&crate::tr!("error.auth.token_revoked")),
+            // v4-F1 过渡阻断（历史越权止血，落地裁决记录见
+            // docs/optimization/all-topics-open-items-2026-09-26.md 的 §13-F1 条目）：
+            // 该 JWT 的哈希命中 `sso:at:{hash}` 绑定 → 是历史阶段由 SSO token 端点签发的
+            // 平台同构 JWT → 其持有者本应只被允许调 /sso/userinfo，必须拒绝进入业务路由。
+            // SSO 令牌只应被 /sso/userinfo 消费（该端点自行校验绑定，不经过本中间件）。
+            // 【移除条件】A 形态（不透明 access_token）上线且历史令牌全部过期
+            // （一个 JWT TTL 周期）后，此分支成为死代码，可安全删除。
+            Rev::SsoHistoricalToken => {
+                tracing::warn!(user_id = %claims.sub, "SSO 历史访问令牌尝试访问业务路由（过渡阻断拒绝）");
+                AppError::unauthorized(&crate::tr!("error.auth.token_revoked"))
+            }
+            // 改密后旧 token 失效校验（P0-R81-007 版本号机制）：
+            // 版本号单调递增，无秒级时间戳同秒竞态——即使登录与改密发生在同一秒，
+            // 版本号也已 +1，旧 token 立即失效；改密后新登录的 token 携带最新版本号。
+            // pwd_ver None = 键未设置 = 不拒绝（与改造前"键缺失不拒绝"语义等价）。
+            Rev::PasswordChanged => {
+                AppError::unauthorized(&crate::tr!("error.auth.password_changed"))
+            }
+        });
     }
 
     // 6. 多租户 Phase 3：租户生命周期闸门（逐请求判定，存量 JWT 同样受控）

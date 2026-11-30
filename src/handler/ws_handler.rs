@@ -148,6 +148,18 @@ fn extract_token_from_protocol(headers: &HeaderMap) -> Option<String> {
 ///
 /// 租户运行时/域名归属属于 HTTP 请求维度（逐请求 host、读写方法），WS 握手无此上下文，
 /// 不纳入（与既有 WS 语义一致）。
+/// 推送面（只读）的租户闸门裁决：**宽限期放行、停用/超期拒绝**。
+///
+/// 为什么不复用 `enforce_tenant_runtime`：那个函数按 HTTP 方法区分读写，WS 推送没有方法，
+/// 语义上等价于"读"。但状态机本身**不得重写**——这里只调同一求值器
+/// [`crate::common::tenant::eval_tenant_runtime_state`]，判定口径与 HTTP 逐字同源。
+fn tenant_blocks_push(state_raw: Option<&str>, expire_epoch: i64, now_epoch: i64) -> bool {
+    matches!(
+        crate::common::tenant::eval_tenant_runtime_state(state_raw, expire_epoch, now_epoch),
+        crate::common::tenant::TenantRuntimeState::Disabled
+    )
+}
+
 async fn ws_auth_gate_denies(
     state: &AppState,
     token: &str,
@@ -170,10 +182,18 @@ async fn ws_auth_gate_denies(
         tracing::error!(error = %e, "WebSocket auth 闸门查询失败（fail-closed 拒绝连接）");
         axum::http::StatusCode::SERVICE_UNAVAILABLE
     })?;
-    if gate.blacklisted || gate.sso_at_bound {
+    // 令牌级撤权：与 HTTP 中间件调**同一个函数**（`AuthGate::token_revoked`）。
+    // 不得在这里再比对 blacklisted / sso_at_bound / pwd_ver 字段——两份判定就是两个严格度。
+    if gate.token_revoked(claims_pwd_ver).is_some() {
         return Ok(true);
     }
-    if gate.pwd_ver.is_some_and(|current| current > claims_pwd_ver) {
+    // b413：租户生命周期闸门。此前握手与心跳都**完全不看租户状态**——租户被停用后，
+    // 其用户仍能建立 WS 并继续收公告/待办推送（与"停用用户仍收推送"同一类泄漏面）。
+    if tenant_blocks_push(
+        gate.tenant_state.as_deref(),
+        gate.tenant_expire.unwrap_or(0),
+        chrono::Utc::now().timestamp(),
+    ) {
         return Ok(true);
     }
     Ok(false)
@@ -387,7 +407,16 @@ pub async fn ws_handler(
     .max_message_size(WS_INBOUND_MAX_FRAME_BYTES);
 
     Ok(upgrade.on_upgrade(move |socket| {
-        handle_ws(socket, state, user_id, user_name, tenant_id, token_exp)
+        handle_ws(
+            socket,
+            state,
+            user_id,
+            user_name,
+            tenant_id,
+            token_exp,
+            token,
+            claims.pwd_ver,
+        )
     }))
 }
 
@@ -405,6 +434,10 @@ async fn handle_ws(
     user_name: String,
     tenant_id: i64,
     token_exp: i64,
+    // b413：撤权复核需要**与握手同一枚 token** 的哈希（闸门键与黑名单键同一哈希），
+    // 以及改密判定基准 `pwd_ver`。缺这两个参数就只能"建连时查一次"，而 HTTP 是每请求查。
+    token: String,
+    pwd_ver: u64,
 ) {
     // P2 修复: RAII 守卫确保连接计数在任何退出路径（包括 Future 被 drop）都能 DECR
     let mut conn_guard = WsConnGuard::new(state.clone(), user_id);
@@ -583,6 +616,51 @@ async fn handle_ws(
             }
             // 心跳：每 30 秒发送一次 ping
             _ = heartbeat.tick() => {
+                // b413：撤权复核。HTTP 每请求都过 auth 闸门，WS 建连后不再经过它——
+                // 停用/删除/改密/强退/租户停用之后，旧连接会继续收推送直到 JWT 到期。
+                // 实测（b413 真机）：停用用户后 1 秒，该用户的 WS 仍收到新公告推送，
+                // 而同一 token 的 HTTP 已经 401。这里每拍用**与握手同一判据**复核，
+                // 命中即告知原因并断开；存储不可用一律 fail-closed 断开（与 HTTP 503 同向，
+                // 绝不因为"查不出来"就把一个可能已被撤权的连接继续留在推送面里）。
+                match ws_auth_gate_denies(
+                    &state,
+                    &token,
+                    &user_id.to_string(),
+                    tenant_id,
+                    pwd_ver,
+                )
+                .await
+                {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        info!(
+                            user_id = user_id,
+                            "WebSocket 会话已被撤权（登出/停用/改密/强退/租户停用），主动断开"
+                        );
+                        let revoked = WsMessage::new(
+                            "system",
+                            serde_json::json!({
+                                "kind": "sessionExpired",
+                                "message": crate::tr!("websocket.sessionExpired")
+                            }),
+                        );
+                        if let Some(text) = revoked.frame_text("ws_revoked_frame") {
+                            let _ =
+                                send_with_deadline(&mut sender, Message::Text(text.into())).await;
+                        }
+                        let _ = send_with_deadline(&mut sender, Message::Close(None)).await;
+                        break;
+                    }
+                    Err(code) => {
+                        warn!(
+                            user_id = user_id,
+                            status = %code,
+                            "WebSocket 撤权复核不可用（fail-closed 断开）"
+                        );
+                        let _ = send_with_deadline(&mut sender, Message::Close(None)).await;
+                        break;
+                    }
+                }
                 // b321：心跳顺带续期连接计数的 TTL（best-effort）——计数 key 的生命周期
                 // 必须跟随连接存活窗口，否则长连接 24h 后 key 过期、计数归零、上限失效。
                 let _ = state
@@ -1600,19 +1678,20 @@ mod tests {
             src.contains("state.store.auth_gate_check("),
             "WS 握手必须复用 auth_gate_check（与 HTTP 中间件同源），不得自建黑名单查询"
         );
-        // 三项判定齐全（与中间件同口径）——gate 字段必须真用于判定，不是取了不用
+        // 三项判定**不得**再各自比对字段——判定只有一份（`AuthGate::token_revoked`），
+        // WS 与 HTTP 中间件调同一个函数。b413 收敛前这里各写一份，租户闸门只加进了 HTTP，
+        // WS 因此漏了半年（停用用户继续收推送）。
         assert!(
-            src.contains("gate.blacklisted"),
-            "必须判定 blacklisted（登出/强退）"
+            src.contains("gate.token_revoked("),
+            "WS 令牌撤权判定必须走 AuthGate::token_revoked（单一事实源），不得内联比对字段"
         );
-        assert!(
-            src.contains("gate.sso_at_bound"),
-            "必须判定 sso_at_bound（SSO 历史令牌）"
-        );
-        assert!(
-            src.contains("gate.pwd_ver"),
-            "必须判定 pwd_ver（改密后旧令牌）"
-        );
+        for field in ["gate.blacklisted", "gate.sso_at_bound", "gate.pwd_ver"] {
+            assert!(
+                !src.contains(field),
+                "禁止在 WS 侧内联判定 {field}——一份判定两个副本就是两个严格度\
+                 （该收敛由 b413 完成，判据反向钉住旧形态）"
+            );
+        }
         // fail-closed：超时与存储异常都必须转 503——只在 ws_auth_gate_denies 函数体内计数
         // （文件里还有连接计数超限那一路的 fail-closed，不属于闸门判据，不能混进来）
         let gate_start = src
@@ -1636,6 +1715,75 @@ mod tests {
         assert!(
             src.contains("claims.tid, claims.pwd_ver"),
             "握手调用必须把 tid/pwd_ver 传入闸门，否则改密/租户判定拿不到数据"
+        );
+    }
+
+    /// b413：租户运行时对**推送面**的裁决——宽限期放行（推送属读），停用/超期拒绝。
+    ///
+    /// 判据取纯函数每一个档位：把 Grace 判成拒绝会让"到期宽限"变成"立即断推"，
+    /// 把 Disabled 判成放行则等于租户停用后仍能收推送（本轮立案的另一半）。
+    #[test]
+    fn tenant_runtime_blocks_push_only_after_grace() {
+        use crate::common::tenant::{
+            TENANT_EXPIRE_GRACE_DAYS, TENANT_STATE_ACTIVE, TENANT_STATE_DISABLED,
+            TENANT_STATE_GRACE,
+        };
+        let now = 1_700_000_000i64;
+        assert!(!super::tenant_blocks_push(None, 0, now), "键缺失按 Active");
+        assert!(!super::tenant_blocks_push(
+            Some(TENANT_STATE_ACTIVE),
+            0,
+            now
+        ));
+        assert!(
+            !super::tenant_blocks_push(Some(TENANT_STATE_GRACE), 0, now),
+            "宽限期是只读模式，推送属于读，必须放行"
+        );
+        assert!(
+            super::tenant_blocks_push(Some(TENANT_STATE_DISABLED), 0, now),
+            "租户停用后其用户不得再收推送"
+        );
+        let grace = TENANT_EXPIRE_GRACE_DAYS * 24 * 3600;
+        assert!(!super::tenant_blocks_push(None, now + 60, now), "未到期");
+        assert!(
+            !super::tenant_blocks_push(None, now - 60, now),
+            "到期后的宽限期仍是只读，不得断推"
+        );
+        assert!(
+            super::tenant_blocks_push(None, now - grace - 60, now),
+            "宽限期结束 = 停用，必须断推"
+        );
+    }
+
+    /// b413：撤权复核必须挂在**心跳拍**上——HTTP 每请求都过 auth 闸门，WS 建连后
+    /// 只有这一处机会。立案：停用用户后同一 token 的 HTTP 已 401，但已建立的 WS
+    /// 仍在收公告推送（真机实测停用后 1 秒就收到）。
+    ///
+    /// 判据取"生产码里闸门函数被调用 ≥2 次（握手 + 心跳）**且**心跳臂之后确实出现过它"。
+    /// 只断言"函数存在"会让复核臂被删掉时照样绿（b411 的同族教训：判据钉错形状）。
+    #[test]
+    fn ws_revalidates_the_auth_gate_on_heartbeat() {
+        let src = prod_scan::prod_file("src/handler/ws_handler.rs", &Scan::default()).text();
+        let calls = src.matches("ws_auth_gate_denies(").count();
+        assert!(
+            calls >= 3,
+            "闸门函数必须被调用两次（握手 + 心跳复核），加上定义共 3 处；实际 {calls} 处 ⇒ \
+             复核臂可能被删（停用用户会继续收推送）"
+        );
+        let hb = src
+            .find("_ = heartbeat.tick() =>")
+            .expect("心跳臂必须存在（它同时承担 ping、计数续期与撤权复核）");
+        assert!(
+            src[hb..].contains("ws_auth_gate_denies("),
+            "心跳臂之后必须出现撤权复核调用"
+        );
+        assert!(
+            src.contains("ws_revoked_frame"),
+            "命中时必须先发原因帧（sessionExpired）再断开，否则客户端只会看到“连接意外断开”"
+        );
+        assert!(
+            src.contains("WebSocket 会话已被撤权"),
+            "命中分支必须有可归因日志（排障要能区分“被撤权”与“网络问题”）"
         );
     }
 }
