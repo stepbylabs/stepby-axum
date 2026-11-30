@@ -24,6 +24,7 @@ pub const KNOWN_CONFIG_PATHS: &[&str] = &[
     "ai.api_key",
     "ai.base_url",
     "ai.enabled",
+    "ai.history_max_per_user",
     "ai.max_concurrency",
     "ai.max_rows",
     "ai.model",

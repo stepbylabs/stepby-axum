@@ -834,6 +834,12 @@ timeout_secs = 30
 #   由 OnceLock 固化，若允许管理端热改就会出现"界面改了、闸门还是老值"的行为分裂（AGENTS C.7）。
 #   改后需重启生效。闸满直接 429（error.ai.busy，可重来的用户请求），不做排队。
 max_concurrency = 4
+# 每用户 AI 历史滑动窗口（b404，单位：条）。缺省 500；`0` = 不裁剪（保留无限历史，逃生口）。
+# `ai_chat_history` 在 b404 之前**没有任何运行期清理**（只有用户自删与删除用户 purge）——
+# 提问原文常含人名/订单号等业务语义，高频使用一年数万行无限增长。取"写入后按 (tenant,user)
+# 窗口裁剪 + 每日存量收敛"而非日期保留期：历史是个人查询记录语义，条数封顶对任何用户都够
+# 用且预算可估（500 × 约 2KB ≈ 1MB/用户）。裁剪幂等收敛，并发写最终一致。
+history_max_per_user = 500
 allowed_tables = ["sys_user", "sys_dept", "sys_role", "sys_post", "sys_config", "sys_dict_type", "sys_dict_data", "sys_notice", "sys_job", "sys_logininfor", "sys_oper_log", "sys_tenant"]
 # ⚠ 表名必须是合法 SQL 标识符（字母/下划线开头，只含字母、数字、下划线）：
 #   它们会进入 `PRAGMA table_info(...)` 等无法参数化的位置。非法条目在读取时被忽略
