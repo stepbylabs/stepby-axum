@@ -382,6 +382,60 @@ pub fn parse_cleanup_end(s: &str) -> Result<NaiveDateTime, ServiceError> {
     parse_query_end(s)
 }
 
+/// 查询时间区间的解析结果（[`parse_query_range`] 的返回值）。
+///
+/// 两端都是 `Option`：只给一侧是合法请求（"从某天起" / "到某天止"），
+/// 与清理区间（必须成对，见 [`crate::common::cleanup_range`]）是**两条不同契约**。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryTimeRange {
+    /// 下界（`gte` 用；纯日期 = 该本地日 00:00 的 UTC 瞬间）
+    pub begin: Option<NaiveDateTime>,
+    /// 上界（`lte` 用；纯日期 = **次日**零点前 1ns，完整时刻 = 该秒末）
+    pub end: Option<NaiveDateTime>,
+}
+
+/// 列表/导出筛选的**时间区间唯一入口**（b431）。
+///
+/// ## 立的案
+///
+/// 同一段 8 行代码（"空串当缺省 + 分别解析 begin/end"）在仓里被手抄了 **31 份**
+/// （user / role / config / dict / backup / task / job / msg / notice / operlog /
+/// logininfor / frontendError / auditChange / gen / webHook 的列表与导出）。
+/// 32 份副本必然漂移，而漂移已经发生：
+///
+/// - 判据是 `!s.is_empty()` 而**不是** `!s.trim().is_empty()` ⇒ `?beginTime=%20`
+///   会把一个空格送进解析器，得到 `400 时间格式不正确:  `（用户看到一条只有空白的报错）；
+/// - **没有任何一份**校验两侧顺序 ⇒ `beginTime=2026-12-01&endTime=2026-01-01`
+///   实测 `200 {"total":0,"rows":[]}`。用户把日期选反了，界面显示"没有数据"，
+///   而真正原因（区间为空）没有任何一处说出来——这类"静默空结果"是本仓
+///   反复立过案的同一族（b228 的 `status=''` 恒空、b418 的未知枚举推空报表）。
+///
+/// ## 口径（本函数即契约）
+///
+/// - 两端各自 `trim` 后为空 ⇒ 该端视为**未提供**（不报错、不参与过滤）；
+/// - 格式非法 ⇒ 400 `error.common.time_format_invalid`（带原值，便于用户对照）；
+/// - 两端齐备且 `begin > end` ⇒ 400 `error.common.time_range_inverted`（点名两端）；
+/// - `begin == end` 的纯日期区间**合法**：`end` 是次日零点前 1ns，天然大于 `begin`。
+pub fn parse_query_range(
+    begin: Option<&str>,
+    end: Option<&str>,
+) -> Result<QueryTimeRange, ServiceError> {
+    let begin_raw = begin.map(str::trim).filter(|s| !s.is_empty());
+    let end_raw = end.map(str::trim).filter(|s| !s.is_empty());
+    let begin = begin_raw.map(parse_query_date).transpose()?;
+    let end = end_raw.map(parse_query_end).transpose()?;
+    if let (Some(b), Some(e)) = (begin, end)
+        && b > e
+    {
+        return Err(ServiceError::bad_request(&crate::tr!(
+            "error.common.time_range_inverted",
+            begin = begin_raw.unwrap_or_default(),
+            end = end_raw.unwrap_or_default()
+        )));
+    }
+    Ok(QueryTimeRange { begin, end })
+}
+
 /// epoch 秒 → 本地可读时间（`%Y-%m-%d %H:%M:%S`）。
 ///
 /// b239（与 `resolve_local_naive_with` 同一判据的另一份副本；该助手是私有项，此处用行内代码
@@ -1453,6 +1507,115 @@ mod tests {
     #[test]
     fn test_parse_local_date_to_utc_naive_invalid_none() {
         assert!(parse_local_date_to_utc_naive("not-a-date").is_none());
+    }
+
+    // ---------- b431：查询时间区间唯一入口 ----------
+
+    /// 空白端必须等同"未提供"：旧实现用 `!s.is_empty()` 判空白，`%20` 会进解析器 ⇒ 400。
+    #[test]
+    fn query_range_treats_blank_ends_as_absent() {
+        for (b, e) in [
+            (None, None),
+            (Some(""), Some("")),
+            (Some("   "), Some("\t")),
+            (Some(" "), None),
+            (None, Some("  ")),
+        ] {
+            let r = parse_query_range(b, e).expect("空白端不得报错");
+            assert_eq!((r.begin, r.end), (None, None), "{b:?}/{e:?} 应视为未提供");
+        }
+    }
+
+    #[test]
+    fn query_range_allows_single_sided() {
+        let r = parse_query_range(Some("2026-10-01"), None).unwrap();
+        assert!(r.begin.is_some() && r.end.is_none());
+        let r = parse_query_range(None, Some("2026-10-01")).unwrap();
+        assert!(r.begin.is_none() && r.end.is_some());
+        // 单侧 + 另一侧空白 = 单侧（空白不是"给了值"）
+        let r = parse_query_range(Some("2026-10-01"), Some("  ")).unwrap();
+        assert!(r.begin.is_some() && r.end.is_none());
+    }
+
+    /// 倒置区间必须 400 且点名两端——改造前是 `200 {"total":0,"rows":[]}`。
+    #[test]
+    fn query_range_rejects_inverted_bounds() {
+        let err = parse_query_range(Some("2026-12-01"), Some("2026-01-01"))
+            .expect_err("倒置区间必须报错，不得静默返回空集");
+        assert_eq!(err.code, 400);
+        assert!(
+            err.message.contains("2026-12-01") && err.message.contains("2026-01-01"),
+            "错误消息必须点名两端（用户才知道自己选反了），实际: {}",
+            err.message
+        );
+        // 完整时刻同样适用
+        let err = parse_query_range(Some("2026-12-01 10:00:00"), Some("2026-12-01 09:00:00"))
+            .expect_err("时刻倒置必须报错");
+        assert_eq!(err.code, 400);
+    }
+
+    /// 同一天（闭区间）必须合法，且 end 覆盖到当天最后一刻。
+    #[test]
+    fn query_range_same_day_is_valid_and_covers_the_day() {
+        let r = parse_query_range(Some("2026-10-04"), Some("2026-10-04")).unwrap();
+        let (b, e) = (r.begin.unwrap(), r.end.unwrap());
+        assert!(b < e, "同日闭区间必须非空");
+        let next_midnight = parse_query_date("2026-10-05").unwrap();
+        assert!(e < next_midnight, "纯日期 end 不得越过次日零点");
+        assert!(
+            next_midnight - e <= chrono::Duration::seconds(1),
+            "纯日期 end 必须覆盖到当天最后一刻"
+        );
+    }
+
+    /// 非法格式沿用既有 400（不得折成"未提供"——那会让筛选条件静默失效）。
+    #[test]
+    fn query_range_malformed_stays_400() {
+        let err = parse_query_range(Some("2026-13-40"), Some("2026-12-01")).expect_err("非法日期");
+        assert_eq!(err.code, 400);
+        assert!(err.message.contains("2026-13-40"));
+    }
+
+    /// 形状锁：查询区间解析不得再出现"手抄 8 行"的副本。
+    ///
+    /// 判据：生产码里 `parse_query_date(` / `parse_query_end(` 只允许出现在
+    /// `common/datetime.rs`（本函数与 cleanup_range 的委托链）与 `common/cleanup_range.rs`；
+    /// 其余位置必须走 [`parse_query_range`]。同时钉 `parse_query_range` 的调用点数量下限——
+    /// 只锁"旧形态消失"会让"把解析整段删掉"也通过。
+    #[test]
+    fn range_parsing_has_no_hand_rolled_copies() {
+        use crate::common::prod_scan;
+        const ALLOW: &[&str] = &["src/common/datetime.rs", "src/common/cleanup_range.rs"];
+        let files = prod_scan::prod_files(&prod_scan::Scan::default());
+        prod_scan::require_volume(&files, 80, 20_000, "时间区间形状锁");
+        let mut hits = Vec::new();
+        let mut callers = 0usize;
+        for f in &files {
+            callers += f.text().matches("parse_query_range(").count();
+            if ALLOW.contains(&f.rel.as_str()) {
+                continue;
+            }
+            for (i, line) in f.lines.iter().enumerate() {
+                if line.contains("parse_query_date(") || line.contains("parse_query_end(") {
+                    hits.push(format!("{}:{} {}", f.rel, i + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "查询时间区间必须走 datetime::parse_query_range（trim/空白/倒置三条判据只此一份）；\
+             直连 parse_query_date/parse_query_end 会各自漂移：\n{}",
+            hits.join("\n")
+        );
+        assert!(
+            callers >= 24,
+            "parse_query_range 调用点只有 {callers} 处（预期 ≥24：15 个 service 的列表+导出\
+             共 25 处），扫描器或改造被回退了"
+        );
+    }
+
+    #[test]
+    fn test_parse_local_date_to_utc_naive_invalid_none_kept() {
         assert!(parse_local_date_to_utc_naive("2026-02-30").is_none());
     }
 

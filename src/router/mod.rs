@@ -448,6 +448,17 @@ pub(crate) fn build_app_with_embedded_mode(state: Arc<AppState>, embedded_mode: 
     app.layer(tower_http::catch_panic::CatchPanicLayer::custom(
         b393_panic_to_response,
     ))
+    // b431：查询串空值归一（`?a=` / `?a=%20` ⇒ 等同未提交）。
+    //
+    // 位置的两条不变式：
+    // - **在 `uri_length_guard` 之后**（源码位置在其后 ⇒ 它在外层）：长度闸量的是
+    //   原始请求行，不能先归一后量——否则一长串 `?a=&a=&…` 会在被丢弃后才计数；
+    // - **在全部 `route_layer` 之外**：handler 的 `Query<T>` 提取全部发生在其内层，
+    //   故任何提取器看到的都已是归一后的查询串（新增接口默认继承，不需要逐个接线）。
+    // 细节与 AK 签名请求的豁免理由见 `middleware::query_normalize` 模块文档。
+    .layer(axum::middleware::from_fn(
+        crate::middleware::query_normalize_middleware,
+    ))
     .layer(CompressionLayer::new().compress_when(compression_predicate))
     // b143：提取器拒绝（Query/Path/Json/Form/Multipart/413/415）统一成 JSON 契约。
     // 位置：在 request_id **之内**（写在其之前 ⇒ 改写时 `current_request_id()` 可读到，

@@ -1240,14 +1240,12 @@ impl SysMsgService {
             .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
         });
         // P1：时间解析统一走 parse_query_date（本地日→UTC），与全项目一致
-        let begin_time = match query.begin_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
-            _ => None,
-        };
-        let end_time = match query.end_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_end(s)?),
-            _ => None,
-        };
+        let __time_range = crate::common::datetime::parse_query_range(
+            query.begin_time.as_deref(),
+            query.end_time.as_deref(),
+        )?;
+        let begin_time = __time_range.begin;
+        let end_time = __time_range.end;
         let (rows, total) = self
             .send_log_repo
             .find_page_filtered(

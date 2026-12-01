@@ -383,14 +383,12 @@ impl SysDictService {
             .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
         });
 
-        let begin = match query.begin_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
-            _ => None,
-        };
-        let end = match query.end_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_end(s)?),
-            _ => None,
-        };
+        let __time_range = crate::common::datetime::parse_query_range(
+            query.begin_time.as_deref(),
+            query.end_time.as_deref(),
+        )?;
+        let begin = __time_range.begin;
+        let end = __time_range.end;
 
         let (rows, total) = self
             .dict_type_repo
@@ -429,14 +427,12 @@ impl SysDictService {
             .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
         });
 
-        let begin = match query.begin_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
-            _ => None,
-        };
-        let end = match query.end_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_end(s)?),
-            _ => None,
-        };
+        let __time_range = crate::common::datetime::parse_query_range(
+            query.begin_time.as_deref(),
+            query.end_time.as_deref(),
+        )?;
+        let begin = __time_range.begin;
+        let end = __time_range.end;
 
         let (rows, _) = self
             .dict_type_repo

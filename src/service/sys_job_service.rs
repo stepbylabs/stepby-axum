@@ -1044,6 +1044,10 @@ impl SysJobService {
             )
             .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
         });
+        let time_range = crate::common::datetime::parse_query_range(
+            query.begin_time.as_deref(),
+            query.end_time.as_deref(),
+        )?;
         let (rows, total) = self
             .job_log_repo
             .find_page_filtered(
@@ -1052,15 +1056,10 @@ impl SysJobService {
                 query.job_name.as_deref(),
                 query.job_group.as_deref(),
                 query.status.as_deref(),
-                // P1：时间解析统一走 parse_query_date（本地日→UTC），与全项目一致
-                match query.begin_time.as_deref() {
-                    Some(v) if !v.is_empty() => Some(crate::common::datetime::parse_query_date(v)?),
-                    _ => None,
-                },
-                match query.end_time.as_deref() {
-                    Some(v) if !v.is_empty() => Some(crate::common::datetime::parse_query_end(v)?),
-                    _ => None,
-                },
+                // b431：区间两端口径统一走 parse_query_range（本地日→UTC、空白即不限、
+                // 倒置 400），与列表/导出其余 24 处同源
+                time_range.begin,
+                time_range.end,
                 tenant_scope,
                 sort,
             )
@@ -1203,6 +1202,10 @@ impl SysJobService {
             )
             .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
         });
+        let range = crate::common::datetime::parse_query_range(
+            query.begin_time.as_deref(),
+            query.end_time.as_deref(),
+        )?;
         let (rows, _) = self
             .job_log_repo
             .find_page_filtered(
@@ -1211,15 +1214,9 @@ impl SysJobService {
                 query.job_name.as_deref(),
                 query.job_group.as_deref(),
                 query.status.as_deref(),
-                // P1：时间解析统一走 parse_query_date（本地日→UTC）
-                match query.begin_time.as_deref() {
-                    Some(v) if !v.is_empty() => Some(crate::common::datetime::parse_query_date(v)?),
-                    _ => None,
-                },
-                match query.end_time.as_deref() {
-                    Some(v) if !v.is_empty() => Some(crate::common::datetime::parse_query_end(v)?),
-                    _ => None,
-                },
+                // b431：与列表同源（空白即不限、倒置 400），导出不得自成一套口径
+                range.begin,
+                range.end,
                 tenant_scope,
                 sort,
             )

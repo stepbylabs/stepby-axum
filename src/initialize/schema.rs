@@ -388,7 +388,9 @@ pub(crate) async fn ensure_user_country_code_column(db: &DatabaseConnection) -> 
 ///
 /// ## 单一事实源
 ///
-/// 语句只在迁移文件的 [`backfill_statements`] 里定义，本函数逐条执行同一份——
+/// 语句只在迁移文件的
+/// [`migration::migrations::m20261201_000001_user_phone_canonicalize::backfill_statements`]
+/// 里定义，本函数逐条执行同一份——
 /// 与 `initialize/ledger.rs` 的纪律一致（"漂移物理不可能"）。
 ///
 /// ## 幂等与成本

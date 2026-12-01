@@ -11,8 +11,8 @@
 //!    只 WARN 一次。把"量不出来"当成"不够"会让容器化部署（bind mount / overlayfs
 //!    的挂载点与 `Path::starts_with` 对不上）永远备份不了——那是比写满盘更确定的事故。
 //! 2. **需要的空间取上界估计**：调用方给"最近一次成功备份的体积"，本模块乘安全系数
-//!    并加保底余量；给不出估计时用 [`MIN_HEADROOM_BYTES`] 兜底（不因为估不出来就跳过检查）。
-//! 3. **判据是纯函数**（[`headroom_is_sufficient`]），挂载点解析只是取数的实现细节——
+//!    并加保底余量；给不出估计时用 [`crate::common::disk_space::MIN_HEADROOM_BYTES`] 兜底（不因为估不出来就跳过检查）。
+//! 3. **判据是纯函数**（[`crate::common::disk_space::headroom_is_sufficient`]），挂载点解析只是取数的实现细节——
 //!    否则这条判据只能在"恰好磁盘快满"的机器上被验证，等于没有判据。
 
 use std::path::{Path, PathBuf};

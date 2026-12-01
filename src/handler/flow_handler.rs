@@ -22,8 +22,9 @@
 
 use std::sync::Arc;
 
+use crate::common::extract::LenientForm;
 use axum::Json;
-use axum::extract::{Form, Path, Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 
@@ -382,7 +383,7 @@ pub async fn withdraw_demo(
 pub async fn export(
     State(state): State<Arc<AppState>>,
     operator: Operator,
-    Form(dto): Form<FlowExportDto>,
+    LenientForm(dto): LenientForm<FlowExportDto>,
 ) -> Result<axum::response::Response, AppError> {
     use crate::common::excel::{CellValue, ExcelColumn, export_to_excel_with_fields};
 

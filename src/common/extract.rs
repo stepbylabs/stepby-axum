@@ -124,6 +124,84 @@ where
     }
 }
 
+/// 归一空值后的**表单体**提取器（b431）。
+///
+/// ## 为什么需要它
+///
+/// `Query<T>` 的空值问题已经由全局中间件 [`crate::middleware::query_normalize`] 解决，
+/// 但 **POST + `application/x-www-form-urlencoded`** 的导出/清理入口走的是 `Form<T>`：
+/// 真机实测 `POST /system/user/export` 带 `deptId=`（`Option<i64>` 收到 `""`）回
+/// **422 请求参数解析失败**，带 `status=` 回 **200 但导出恒空**（`eq("")`）。
+/// 同一条契约（"值为空 ⇒ 未提交"）在两种载体上必须同源，所以两者共用
+/// [`crate::common::query_norm::normalize_query_pairs`]，本提取器只负责搬运字节。
+///
+/// ## 为什么不是"再写一遍解析"
+///
+/// 归一后**仍委托 `axum::Form`**：内容类型检查（415）、体积上限（413）、
+/// 畸形编码（422）这些拒绝语义必须与仓内其它表单入口逐条一致，自己解析会造出
+/// 第二套拒绝映射——正是 b408 在 JSON 侧刚修过的同类缺陷（同一失败原因两种结论）。
+///
+/// ## 不改变的部分
+///
+/// - 非 `x-www-form-urlencoded` 的请求体**逐字节原样**交给 `axum::Form`（由其决定 415）；
+/// - 非法 UTF-8 的请求体**逐字节原样**交给 `axum::Form`（不得用 `from_utf8_lossy`
+///   替换字节后送进去——那会把"畸形"变成"另一个合法串"）；
+/// - 归一前后文本相同 ⇒ 直接复用原字节（零拷贝路径，导出体虽小但不必多一次分配）。
+#[derive(Debug)]
+pub struct LenientForm<T>(pub T);
+
+impl<T, S> FromRequest<S> for LenientForm<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = AppError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let (parts, body) = req.into_parts();
+        // 与全局 `DefaultBodyLimit` 同值：`to_bytes` 自己也必须带上限，
+        // 否则 form 体在提取器里可以无界读入（全局 layer 只管 axum 的提取器）。
+        let bytes = axum::body::to_bytes(body, crate::router::DEFAULT_BODY_LIMIT_BYTES)
+            .await
+            .map_err(|e| {
+                // 体积超限必须仍是 413（b408 的教训：把"太大"折成"畸形"会让客户端与
+                // 代理对"能否重试"给出相反判断）。判据取自错误链里的 `LengthLimitError`，
+                // 与 axum 文档给出的标准检测方式一致；其余读取失败归 400。
+                let source = std::error::Error::source(&e);
+                let too_large = source
+                    .as_ref()
+                    .is_some_and(|s| s.is::<http_body_util::LengthLimitError>());
+                let status = if too_large {
+                    axum::http::StatusCode::PAYLOAD_TOO_LARGE
+                } else {
+                    axum::http::StatusCode::BAD_REQUEST
+                };
+                tracing::warn!(status = %status, error = %e, "表单体读取失败");
+                rejection_to_app_error(status)
+            })?;
+        let rewritten = match std::str::from_utf8(&bytes) {
+            Ok(text) => {
+                let normalized = crate::common::query_norm::normalize_query_pairs(text);
+                if normalized == text {
+                    bytes
+                } else {
+                    axum::body::Bytes::from(normalized)
+                }
+            }
+            Err(_) => bytes,
+        };
+        let rebuilt = Request::from_parts(parts, axum::body::Body::from(rewritten));
+        let axum::Form(value) = axum::Form::<T>::from_request(rebuilt, state)
+            .await
+            .map_err(|e| {
+                let status = e.status();
+                tracing::warn!(status = %status, error = %e, "表单体解析失败");
+                rejection_to_app_error(status)
+            })?;
+        Ok(LenientForm(value))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! 覆盖意图：`ValidatedJson` 提取器三条路径——合法 JSON 且校验通过（Ok）、
@@ -292,8 +370,9 @@ mod tests {
         let extract = prod_scan::squeezed_prod_view("src/common/extract.rs");
         assert_eq!(
             extract.matches("rejection_to_app_error(status)").count(),
-            2,
-            "ValidatedJson 与 ValidatedQuery 都必须经同一映射（各 1 处）"
+            4,
+            "四个拒绝出口都必须经同一映射：ValidatedJson 1 + ValidatedQuery 1 + \
+             LenientForm 2（读体失败 / 表单解析失败）——每新增一个提取器就要在这里加一"
         );
         assert!(
             !extract.contains(r#"AppError::bad_request(&crate::tr!("error.common.parse_failed"))"#),
@@ -311,5 +390,169 @@ mod tests {
             !mw.contains(r#"StatusCode::PAYLOAD_TOO_LARGE => crate::tr!"#),
             "中间件里不得出现第二份 413 文案映射（单一事实源在 common::extract）"
         );
+    }
+
+    /// b431 形状锁：**查询型表单体**的提取点必须走 `LenientForm`。
+    ///
+    /// 判据：`src/handler/*.rs` 生产码里每个"裸 `Form<`"提取点都必须落在白名单内；
+    /// 白名单只允许 OAuth token 端点（理由见下）。同时钉 `LenientForm` 的接线数量下限，
+    /// 防止"把 `Form<` 全删了"这种退化让判据恒绿。
+    ///
+    /// 为什么盯"提取点"而不是"某几个 handler"：b431 立案的两条真机缺陷
+    /// （`deptId=` ⇒ 422、`status=` ⇒ 200 恒空）分别来自 `Option<i64>` 与 `Option<String>`，
+    /// 任何新增的导出/清理入口都会继承——只有**默认必须走 LenientForm**才能止住新副本。
+    #[test]
+    fn query_form_points_must_go_through_lenient_form() {
+        use crate::common::prod_scan;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = root.join("src/handler");
+        let files = prod_scan::walk_rs(&dir);
+        assert!(
+            files.len() >= 50,
+            "handler 采集面塌了（{} 个文件）",
+            files.len()
+        );
+
+        // 白名单：文件 ⇒ (期望命中数, 理由)
+        const ALLOW: &[(&str, usize, &str)] = &[(
+            "sso_handler.rs",
+            3,
+            "OAuth2 token 端点：client_id/client_secret/code 的空值语义由 RFC 6749 与第三方\
+             客户端决定，服务端改写凭据载体等于替协议做假设",
+        )];
+
+        let mut lenient = 0usize;
+        let mut violations: Vec<(String, String)> = Vec::new();
+        for file in &files {
+            let name = file
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let raw = std::fs::read_to_string(file)
+                .unwrap_or_else(|e| panic!("读取 {} 失败：{e}", file.display()));
+            let lines = prod_scan::normalize(
+                &raw,
+                &prod_scan::Scan {
+                    comments: prod_scan::Comments::DropBlocks,
+                    ..Default::default()
+                },
+            );
+            let mut hits = 0usize;
+            for (i, line) in lines.iter().enumerate() {
+                lenient += line.matches("LenientForm<").count();
+                // 裸 Form：排除 LenientForm（`LenientForm<` 内含 `Form<`）
+                let mut rest: &str = line;
+                let mut bare = 0usize;
+                while let Some(p) = rest.find("Form<") {
+                    if !rest[..p].ends_with("Lenient") {
+                        bare += 1;
+                    }
+                    rest = &rest[p + 5..];
+                }
+                if bare > 0 {
+                    hits += bare;
+                    violations.push((name.clone(), format!("{name}:{} {}", i + 1, line.trim())));
+                }
+            }
+            if let Some((_, expected, _)) = ALLOW.iter().find(|(f, _, _)| *f == name) {
+                assert_eq!(
+                    hits, *expected,
+                    "{name} 的白名单期望 {expected} 处裸 Form，实际 {hits} 处——白名单本身要跟着改"
+                );
+            }
+        }
+        let bad: Vec<&String> = violations
+            .iter()
+            .filter(|(f, _)| !ALLOW.iter().any(|(a, _, _)| a == f))
+            .map(|(_, msg)| msg)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "查询型表单体必须用 LenientForm（空值参数等同未提交）：\n{}",
+            bad.iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert!(
+            lenient >= 15,
+            "LenientForm 接线只有 {lenient} 处（预期 ≥15：14 个导出/清理入口 + monitor_alert），\
+             扫描器或改造被回退了"
+        );
+    }
+
+    // ---------- b431：LenientForm 的行为判据 ----------
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct QueryDto {
+        #[serde(default)]
+        dept_id: Option<i64>,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default = "default_size")]
+        page_size: u64,
+    }
+    fn default_size() -> u64 {
+        10
+    }
+
+    /// 构造 form 请求。**必须是 POST**：`axum::Form` 走 `RawForm`，而 `RawForm` 在
+    /// `GET` 分支里读的是 `uri.query()` 而非请求体（axum 0.8 `extract/raw_form.rs:39`）。
+    /// 首版夹具没写方法 ⇒ 默认 GET ⇒ 体被完全忽略、断言"全默认值"却看着像通过——
+    /// 正是"夹具与生产不同源"的典型假绿。
+    fn form_request(body: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/probe")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body.to_string()))
+            .expect("构造请求失败")
+    }
+
+    /// 空值/空白值参数必须表现为"未提交"：`deptId=` 不再让 `Option<i64>` 解析失败，
+    /// `status=` 不再变成 `Some("")`（后者会让仓储追加 `status = ''` ⇒ 恒空）。
+    #[tokio::test]
+    async fn lenient_form_treats_blank_values_as_absent() {
+        for body in [
+            "deptId=&status=&pageSize=",
+            "deptId=%20&status=+&pageSize=%20",
+        ] {
+            let LenientForm(dto) = LenientForm::<QueryDto>::from_request(form_request(body), &())
+                .await
+                .unwrap_or_else(|e| panic!("{body} 应解析成功，实际拒绝: {e:?}"));
+            assert_eq!(dto.dept_id, None, "{body}：空 deptId 必须等同未提交");
+            assert_eq!(dto.status, None, "{body}：空白 status 必须等同未提交");
+            assert_eq!(dto.page_size, 10, "{body}：空 pageSize 必须回退默认值");
+        }
+    }
+
+    /// 非空值必须逐字节保留（归一不得吞掉真实筛选条件）。
+    #[tokio::test]
+    async fn lenient_form_keeps_real_values() {
+        let LenientForm(dto) = LenientForm::<QueryDto>::from_request(
+            form_request("deptId=103&status=0&pageSize=50"),
+            &(),
+        )
+        .await
+        .expect("合法表单应解析成功");
+        assert_eq!(dto.dept_id, Some(103));
+        assert_eq!(dto.status.as_deref(), Some("0"));
+        assert_eq!(dto.page_size, 50);
+    }
+
+    /// 拒绝语义不得被归一化改写：缺内容类型仍是 **415**，与 `axum::Form` 同档。
+    #[tokio::test]
+    async fn lenient_form_preserves_unsupported_media_type() {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/probe")
+            .body(Body::from("deptId=1".to_string()))
+            .expect("构造请求失败");
+        let err = LenientForm::<QueryDto>::from_request(req, &())
+            .await
+            .expect_err("缺 Content-Type 应拒绝");
+        assert_eq!(err.code, 415, "缺内容类型必须仍是 415（不得折成 400）");
     }
 }

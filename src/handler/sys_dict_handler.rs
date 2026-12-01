@@ -14,7 +14,8 @@
 //! - PUT    /system/dict/data                 修改字典数据
 //! - DELETE /system/dict/data/{dictCodes}     批量删除字典数据
 
-use axum::extract::{Form, Path, Query, State};
+use crate::common::extract::LenientForm;
+use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use std::sync::Arc;
 
@@ -135,7 +136,7 @@ pub async fn dict_type_refresh_cache(
 pub async fn dict_type_export(
     State(state): State<Arc<AppState>>,
     operator: Operator,
-    Form(query): Form<DictTypeQueryDto>,
+    LenientForm(query): LenientForm<DictTypeQueryDto>,
 ) -> Result<Response, AppError> {
     // 多租户（§27.8）：平台操作者全量导出；租户导出生效视图
     let rows = state
@@ -507,7 +508,7 @@ pub async fn dict_data_remove(
 pub async fn dict_data_export(
     State(state): State<Arc<AppState>>,
     operator: Operator,
-    Form(query): Form<DictDataQueryDto>,
+    LenientForm(query): LenientForm<DictDataQueryDto>,
 ) -> Result<Response, AppError> {
     // 多租户（§27.8）：平台操作者全量导出；租户导出生效视图
     let rows = state

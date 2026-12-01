@@ -58,6 +58,7 @@ error:
     header_too_long: "请求头过大，不能超过 %{limit} 字节，请精简 Cookie 或请求头"
     request_timeout: "请求处理超时，请稍后重试"
     time_format_invalid: "时间格式不正确: %{s}"
+    time_range_inverted: "时间范围不合法：开始时间（%{begin}）不能晚于结束时间（%{end}）"
     batch_size_exceeded: "批量操作数量不能超过%{max}"
     id_list_invalid: "ID 列表格式不正确（须为逗号分隔的整数，且不得含空项）"
     id_list_too_many: "ID 列表超过上限（最多 %{max} 项）"

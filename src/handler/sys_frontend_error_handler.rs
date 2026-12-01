@@ -252,14 +252,26 @@ pub async fn stats(
         non_empty(params.begin_time.as_ref()),
         non_empty(params.end_time.as_ref()),
     ) {
-        (true, true) => Some((
-            crate::common::datetime::parse_query_date(
-                params.begin_time.as_deref().unwrap_or_default(),
-            )?,
-            crate::common::datetime::parse_cleanup_end(
-                params.end_time.as_deref().unwrap_or_default(),
-            )?,
-        )),
+        // b431：解析交给 `parse_query_range` 单一事实源（与其余 25 处同源）——
+        // 它自带"空白即不限"，故 `non_empty` 只负责判"是否成对提供"这一件事。
+        // 倒置区间在此路径上同样 400（改造前会静默落到"该窗口无数据"）。
+        (true, true) => match crate::common::datetime::parse_query_range(
+            params.begin_time.as_deref(),
+            params.end_time.as_deref(),
+        )? {
+            crate::common::datetime::QueryTimeRange {
+                begin: Some(begin),
+                end: Some(end),
+            } => Some((begin, end)),
+            // 已由 `non_empty` 保证两端有值：走到这里说明"空白判定"与"解析判定"
+            // 出现分歧（例如两端都是只有空白的串）。按单侧缺参处理，不静默按天数算。
+            _ => {
+                return Err(crate::common::error::ServiceError::bad_request(&crate::tr!(
+                    "error.frontend_error.range_partial"
+                ))
+                .into());
+            }
+        },
         (false, false) => None,
         _ => {
             return Err(crate::common::error::ServiceError::bad_request(&crate::tr!(

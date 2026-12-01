@@ -10,7 +10,8 @@
 //! - DELETE /system/config/refreshCache         刷新缓存
 //! - POST   /system/config/export               导出参数配置
 
-use axum::extract::{Form, Path, Query, State};
+use crate::common::extract::LenientForm;
+use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use std::sync::Arc;
 
@@ -289,7 +290,7 @@ pub async fn refresh_cache(
 pub async fn export(
     State(state): State<Arc<AppState>>,
     operator: Operator,
-    Form(query): Form<ConfigQueryDto>,
+    LenientForm(query): LenientForm<ConfigQueryDto>,
 ) -> Result<Response, AppError> {
     // 治理视图（§27.8）：平台操作者全量导出；租户导出生效视图（绝不导出 platform_only）
     let rows = state

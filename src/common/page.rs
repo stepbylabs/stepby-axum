@@ -110,9 +110,19 @@ impl PageDomain {
         offset_of(self.page_num, self.limit())
     }
 
-    /// 获取 limit（即 page_size，已限制上限）
+    /// 获取 limit（即 page_size，已限制到 `1..=MAX_PAGE_SIZE`）
+    ///
+    /// **下限 1 不是形式主义**（b431 真机取证）：改造前 `page_size = 0` 会让
+    /// `limit()` 返回 0 ⇒ SQL `LIMIT 0` ⇒ `rows: []`，而同一个请求里的 `total`
+    /// 仍按"过滤后总数"返回非零——`{"total":2,"rows":[]}` 是一个**自相矛盾**的响应，
+    /// 前端会渲染"共 2 条 / 本页无数据"。同仓的 [`page_args_capped`] 早就把下限钳到 1，
+    /// 两条分页通道口径不一致正是本条立案的事实。
+    ///
+    /// 语义选择：`page_size = 0` 不是合法的"要 0 条"请求（真要计数走 `total`），
+    /// 故按**最小值 1** 解释——与 `page_args_capped` 完全同源，调用方无论走哪条
+    /// 通道都拿到同一个 `(offset, limit)`。
     pub fn limit(&self) -> u64 {
-        self.page_size.min(MAX_PAGE_SIZE)
+        self.page_size.clamp(1, MAX_PAGE_SIZE)
     }
 
     /// 校验排序字段名是否为合法 SQL 标识符（ERR-30 防注入）
@@ -762,11 +772,22 @@ mod tests {
             ..PageDomain::default()
         };
         assert_eq!(d.limit(), MAX_PAGE_SIZE);
+        // b431：`page_size = 0` 的下限是 **1**（改造前这里断言 0，等于把
+        // `LIMIT 0` + `total > 0` 的自相矛盾响应固化成契约）。与 page_args 同源。
         let d = PageDomain {
             page_size: 0,
             ..PageDomain::default()
         };
-        assert_eq!(d.limit(), 0);
+        assert_eq!(
+            d.limit(),
+            1,
+            "page_size=0 必须钳到下限 1（否则 rows=[] 而 total>0）"
+        );
+        assert_eq!(
+            (d.offset(), d.limit()),
+            page_args(d.page_num, 0),
+            "两条分页通道在 page_size=0 上必须给出同一对 (offset, limit)"
+        );
     }
 
     #[test]

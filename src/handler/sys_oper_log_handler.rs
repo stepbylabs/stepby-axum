@@ -6,7 +6,8 @@
 //! - DELETE /monitor/operlog/clean         清空操作日志
 //! - POST   /monitor/operlog/export        导出操作日志列表
 
-use axum::extract::{ConnectInfo, Form, Path, Query, State};
+use crate::common::extract::LenientForm;
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use std::net::SocketAddr;
@@ -208,7 +209,7 @@ pub async fn export(
     State(state): State<Arc<AppState>>,
     // P0-2：提取操作人，用于 taskProgress 定向推送（此前 operator 写死 "system" 且广播全局）
     operator: Operator,
-    Form(dto): Form<OperLogExportDto>,
+    LenientForm(dto): LenientForm<OperLogExportDto>,
 ) -> Result<Response, AppError> {
     // 解析可选 fields（逗号分隔）
     let fields: Option<Vec<String>> =

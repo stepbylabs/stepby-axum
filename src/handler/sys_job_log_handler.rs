@@ -7,7 +7,8 @@
 //! - DELETE /monitor/jobLog/clean          清空任务日志
 //! - POST   /monitor/jobLog/export         导出任务日志列表
 
-use axum::extract::{Form, Path, Query, State};
+use crate::common::extract::LenientForm;
+use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use std::sync::Arc;
 
@@ -165,7 +166,7 @@ pub async fn clean(
 pub async fn export(
     State(state): State<Arc<AppState>>,
     operator: Operator,
-    Form(query): Form<JobLogQueryDto>,
+    LenientForm(query): LenientForm<JobLogQueryDto>,
 ) -> Result<Response, AppError> {
     let rows = state
         .job_service

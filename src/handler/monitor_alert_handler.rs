@@ -220,7 +220,9 @@ pub async fn evaluate(
 )]
 pub async fn export(
     State(state): State<Arc<AppState>>,
-    axum::extract::Form(query): axum::extract::Form<AlertRuleQueryDto>,
+    crate::common::extract::LenientForm(query): crate::common::extract::LenientForm<
+        AlertRuleQueryDto,
+    >,
 ) -> Result<Response, AppError> {
     // 导出走全量口径（EXPORT_MAX_ROWS 上限），不再复用 list 分页逻辑
     let rows = state.alert_service.export_rules(query).await?;

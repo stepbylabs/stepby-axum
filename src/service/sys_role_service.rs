@@ -151,15 +151,14 @@ impl From<&RoleQueryDto> for PageDomain {
 fn parse_role_window(
     query: &RoleQueryDto,
 ) -> Result<(Option<NaiveDateTime>, Option<NaiveDateTime>), ServiceError> {
-    let begin = match query.begin_time.as_deref().map(str::trim) {
-        Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
-        _ => None,
-    };
-    let end = match query.end_time.as_deref().map(str::trim) {
-        Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_end(s)?),
-        _ => None,
-    };
-    Ok((begin, end))
+    // b431：本函数的"trim + 空白即不限 + 两端口径"三条判据已收进
+    // `datetime::parse_query_range`（全仓 25+ 个同类点位共用），这里只保留角色域
+    // 的返回形状（元组），不再自带一份解析逻辑。
+    let range = crate::common::datetime::parse_query_range(
+        query.begin_time.as_deref(),
+        query.end_time.as_deref(),
+    )?;
+    Ok((range.begin, range.end))
 }
 
 /// 角色视图对象（含已绑定菜单 ID 列表）

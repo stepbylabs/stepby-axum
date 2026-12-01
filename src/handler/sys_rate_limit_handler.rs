@@ -8,7 +8,8 @@
 //! - DELETE /system/rateLimit/{ids}        批量删除限流配置（ids 为逗号分隔）
 //! - POST   /system/rateLimit/export       导出限流配置
 
-use axum::extract::{Form, Path, Query, State};
+use crate::common::extract::LenientForm;
+use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use std::sync::Arc;
 
@@ -167,7 +168,7 @@ pub async fn remove(
 )]
 pub async fn export(
     State(state): State<Arc<AppState>>,
-    Form(query): Form<RateLimitQueryDto>,
+    LenientForm(query): LenientForm<RateLimitQueryDto>,
 ) -> Result<Response, AppError> {
     let rows = state.rate_limit_service.export(query).await?;
 

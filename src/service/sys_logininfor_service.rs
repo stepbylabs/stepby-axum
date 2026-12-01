@@ -148,14 +148,12 @@ impl SysLogininforService {
                 .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
         });
 
-        let begin_time = match query.begin_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
-            _ => None,
-        };
-        let end_time = match query.end_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_end(s)?),
-            _ => None,
-        };
+        let __time_range = crate::common::datetime::parse_query_range(
+            query.begin_time.as_deref(),
+            query.end_time.as_deref(),
+        )?;
+        let begin_time = __time_range.begin;
+        let end_time = __time_range.end;
 
         let (rows, total) = self
             .logininfor_repo
@@ -200,14 +198,12 @@ impl SysLogininforService {
                 .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
         });
 
-        let begin_time = match query.begin_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
-            _ => None,
-        };
-        let end_time = match query.end_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_end(s)?),
-            _ => None,
-        };
+        let __time_range = crate::common::datetime::parse_query_range(
+            query.begin_time.as_deref(),
+            query.end_time.as_deref(),
+        )?;
+        let begin_time = __time_range.begin;
+        let end_time = __time_range.end;
 
         let (owner_user_id, owner_user_name) = owner;
         // 属主为空（不该发生：Operator 保证已登录）⇒ fail-closed 返回空集，
@@ -253,14 +249,12 @@ impl SysLogininforService {
             sort::resolve_column::<crate::entity::sys_logininfor::Entity>(prop, SORTABLE_COLUMNS)
                 .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
         });
-        let begin_time = match query.begin_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
-            _ => None,
-        };
-        let end_time = match query.end_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_end(s)?),
-            _ => None,
-        };
+        let __time_range = crate::common::datetime::parse_query_range(
+            query.begin_time.as_deref(),
+            query.end_time.as_deref(),
+        )?;
+        let begin_time = __time_range.begin;
+        let end_time = __time_range.end;
 
         let (rows, _) = self
             .logininfor_repo

@@ -11,7 +11,8 @@
 //! - PUT    /monitor/job/run            手动执行一次
 //! - POST   /monitor/job/export         导出任务列表
 
-use axum::extract::{Form, Path, Query, State};
+use crate::common::extract::LenientForm;
+use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use std::sync::Arc;
 
@@ -239,7 +240,7 @@ pub async fn run(
 pub async fn export(
     State(state): State<Arc<AppState>>,
     operator: Operator,
-    Form(query): Form<JobQueryDto>,
+    LenientForm(query): LenientForm<JobQueryDto>,
 ) -> Result<Response, AppError> {
     let rows = state
         .job_service

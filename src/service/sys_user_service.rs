@@ -1036,14 +1036,12 @@ impl SysUserService {
                 .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
         });
 
-        let begin = match query.begin_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
-            _ => None,
-        };
-        let end = match query.end_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_end(s)?),
-            _ => None,
-        };
+        let __time_range = crate::common::datetime::parse_query_range(
+            query.begin_time.as_deref(),
+            query.end_time.as_deref(),
+        )?;
+        let begin = __time_range.begin;
+        let end = __time_range.end;
 
         // 数据权限过滤参数（C10：抽取到 resolve_data_scope，保持行为一致）
         let (scope_dept_ids, scope_user_id, custom_conds) =
@@ -1322,14 +1320,12 @@ impl SysUserService {
                 .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
         });
 
-        let begin = match query.begin_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
-            _ => None,
-        };
-        let end = match query.end_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_end(s)?),
-            _ => None,
-        };
+        let __time_range = crate::common::datetime::parse_query_range(
+            query.begin_time.as_deref(),
+            query.end_time.as_deref(),
+        )?;
+        let begin = __time_range.begin;
+        let end = __time_range.end;
 
         // P0-1 修复：导出接口需应用与 list 相同的数据权限过滤，防止越权导出
         //（C10：抽取到 resolve_data_scope，保持行为一致）

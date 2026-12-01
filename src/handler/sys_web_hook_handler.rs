@@ -15,7 +15,8 @@
 //! - POST   /monitor/webHook/log/{ids}/retry    失败记录重试
 //! - POST   /monitor/webHook/log/export         导出推送记录
 
-use axum::extract::{Form, Path, Query, State};
+use crate::common::extract::LenientForm;
+use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use std::sync::Arc;
 
@@ -197,7 +198,7 @@ pub async fn test_hook(
 pub async fn export(
     State(state): State<Arc<AppState>>,
     operator: Operator,
-    Form(query): Form<WebHookQueryDto>,
+    LenientForm(query): LenientForm<WebHookQueryDto>,
 ) -> Result<Response, AppError> {
     // b228：走 export_hooks 全量口径（EXPORT_MAX_ROWS），不再复用 list 分页逻辑
     // ——PageDomain::limit() 会把 50000 钳回 100，静默只导出前 100 条。
@@ -467,7 +468,7 @@ pub async fn log_retry(
 pub async fn log_export(
     State(state): State<Arc<AppState>>,
     operator: Operator,
-    Form(query): Form<WebHookLogQueryDto>,
+    LenientForm(query): LenientForm<WebHookLogQueryDto>,
 ) -> Result<Response, AppError> {
     // b228：走 export_logs 全量口径（EXPORT_MAX_ROWS），与 list_logs 同过滤/时间/租户口径，
     // 但绕过 PageDomain::limit() 的 100 行钳制。

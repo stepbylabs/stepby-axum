@@ -9,7 +9,8 @@
 //! - DELETE /system/post/{postIds}       批量删除岗位
 //! - POST   /system/post/export          导出岗位列表
 
-use axum::extract::{Form, Path, Query, State};
+use crate::common::extract::LenientForm;
+use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use std::sync::Arc;
 
@@ -245,7 +246,7 @@ pub async fn remove(
 pub async fn export(
     State(state): State<Arc<AppState>>,
     operator: Operator,
-    Form(query): Form<PostQueryDto>,
+    LenientForm(query): LenientForm<PostQueryDto>,
 ) -> Result<Response, AppError> {
     let rows = state
         .post_service

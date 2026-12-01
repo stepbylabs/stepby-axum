@@ -18,8 +18,9 @@
 //! - GET    /system/user/authRole/{userId}          查询授权角色（user/roles 在顶层）
 //! - GET    /system/user/deptTree                   部门下拉树
 
+use crate::common::extract::LenientForm;
 use axum::Json;
-use axum::extract::{Form, Multipart, Path, Query, State};
+use axum::extract::{Multipart, Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use garde::Validate;
@@ -140,7 +141,7 @@ pub async fn list(
 pub async fn export(
     State(state): State<Arc<AppState>>,
     operator: Operator,
-    Form(query): Form<UserQueryDto>,
+    LenientForm(query): LenientForm<UserQueryDto>,
 ) -> Result<Response, AppError> {
     // P1 修复: fail-closed — JWT sub 解析失败时拒绝访问
     let operator_user_id = operator.user_id_i64()?;

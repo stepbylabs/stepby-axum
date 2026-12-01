@@ -7,7 +7,8 @@
 //! - DELETE /monitor/logininfor/clean           清空登录日志
 //! - POST   /monitor/logininfor/export          导出登录日志列表
 
-use axum::extract::{Form, Path, Query, State};
+use crate::common::extract::LenientForm;
+use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use std::sync::Arc;
 
@@ -330,7 +331,7 @@ pub async fn clean(
 pub async fn export(
     State(state): State<Arc<AppState>>,
     operator: Operator,
-    Form(query): Form<LogininforQueryDto>,
+    LenientForm(query): LenientForm<LogininforQueryDto>,
 ) -> Result<Response, AppError> {
     let rows = state
         .logininfor_service

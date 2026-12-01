@@ -583,10 +583,16 @@ mod api_contract_mod {
 
     // ==================== 判据 5（批八十五）：DTO 的线上字段名必须显式声明 ====================
 
-    /// 被 `ValidatedJson<T>` / `ValidatedQuery<T>` / `ValidatedForm<T>` 消费的 DTO 名。
+    /// 被 `ValidatedJson<T>` / `ValidatedQuery<T>` / `ValidatedForm<T>` / `LenientForm<T>`
+    /// 消费的 DTO 名。
     ///
-    /// 取"提取点实际消费到的"而不是"所有 derive(Deserialize) 的结构"：只有走这三个提取器的
+    /// 取"提取点实际消费到的"而不是"所有 derive(Deserialize) 的结构"：只有走这些提取器的
     /// DTO 才与本仓前端的 camelCase 约定直接相遇（其余结构要么是响应体、要么是内部类型）。
+    ///
+    /// b431：`LenientForm` 的加入理由——导出/清理族的 15 个查询 DTO 全部由它提取
+    /// （改造前是裸 `Form`，同样不在采集面内），它们**照样**与前端 `download()` 的
+    /// 表单体直接相遇。改造前 `ValidatedForm<` 这个名字在仓里**根本不存在**
+    /// （判据 5 的采集面里有一条恒不命中的空标记），本次一并订正为真实类型。
     ///
     /// **路径必须取最后一段**：`ValidatedJson<config_service::AiConfigUpdateDto>` 是全仓唯一
     /// 的限定名写法（`ai/handler.rs:214`）。按"标识符字符"截会截出模块名 `config_service`
@@ -594,7 +600,12 @@ mod api_contract_mod {
     fn validated_extractor_dtos(
         files: &[(String, Vec<String>)],
     ) -> std::collections::BTreeSet<String> {
-        const MARKS: [&str; 3] = ["ValidatedJson<", "ValidatedQuery<", "ValidatedForm<"];
+        const MARKS: [&str; 4] = [
+            "ValidatedJson<",
+            "ValidatedQuery<",
+            "ValidatedForm<",
+            "LenientForm<",
+        ];
         let mut out = std::collections::BTreeSet::new();
         for (_, lines) in files {
             for l in lines {

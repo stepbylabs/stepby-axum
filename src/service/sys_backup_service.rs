@@ -1150,8 +1150,9 @@ impl SysBackupService {
 
     /// 备份产物落盘前的磁盘余量闸（b420，fail-open）。
     ///
-    /// 判定口径全部在 `common::disk_space`（纯函数 [`headroom_is_sufficient`] + 取数
-    /// [`free_bytes_for`]），本方法只负责两件事：**取不到就放行 + 留痕**，
+    /// 判定口径全部在 `common::disk_space`（纯函数
+    /// [`crate::common::disk_space::headroom_is_sufficient`] + 取数
+    /// [`crate::common::disk_space::free_bytes_for`]），本方法只负责两件事：**取不到就放行 + 留痕**，
     /// **不够就 400 点名可用/需要**。
     ///
     /// 为什么不能让"量不出来"变成拒绝：容器化部署的挂载点（bind mount / overlayfs）
@@ -1982,14 +1983,12 @@ impl SysBackupService {
             .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
         });
 
-        let begin = match query.begin_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
-            _ => None,
-        };
-        let end = match query.end_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_end(s)?),
-            _ => None,
-        };
+        let __time_range = crate::common::datetime::parse_query_range(
+            query.begin_time.as_deref(),
+            query.end_time.as_deref(),
+        )?;
+        let begin = __time_range.begin;
+        let end = __time_range.end;
 
         let is_tenant = crate::common::tenant::tenant_scope(operator_tid).is_some();
         let (rows, total) = self

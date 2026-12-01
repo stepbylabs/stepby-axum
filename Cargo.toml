@@ -31,6 +31,10 @@ migration = { path = "migration" }
 
 # Web 框架
 axum = { version = "0.8", features = ["macros", "multipart", "ws"] }
+# b431：`axum::body::to_bytes` 的拒绝原因（体积超限 vs 读取失败）只能从错误源的
+# `LengthLimitError` 区分——该类型是 axum 公开错误契约的一部分，且早已在依赖树中
+# （`cargo tree` 显示由 axum 传递引入），此处只是把它提升为直接依赖以便命名。
+http-body-util = "0.1"
 
 # ORM（§5.52 DP-02：1.1 → 2.0 升级——2.0 的 SeaQuery/raw 分层使全局 SQL 拦截
 # 在 AST 层安全可行，为 DP-01 结构化数据权限规则引擎的结构性前置）

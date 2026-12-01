@@ -367,14 +367,12 @@ impl SysNoticeService {
                 .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
         });
 
-        let begin = match query.begin_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
-            _ => None,
-        };
-        let end = match query.end_time.as_deref() {
-            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_end(s)?),
-            _ => None,
-        };
+        let __time_range = crate::common::datetime::parse_query_range(
+            query.begin_time.as_deref(),
+            query.end_time.as_deref(),
+        )?;
+        let begin = __time_range.begin;
+        let end = __time_range.end;
         // 枚举位先过白名单：非法值 400（不得静默当成"未填"，否则前端的筛选又变成一个
         // "选了值、发了请求、列表一条没少"的假控件——status 原本的处境正是如此）
         let status = parse_status_query(query.status.as_deref())?;

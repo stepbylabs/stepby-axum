@@ -16,8 +16,9 @@
 //! - PUT    /system/role/authUser/selectAll         批量授权用户选择
 //! - GET    /system/role/deptTree/{roleId}          查询角色部门树
 
+use crate::common::extract::LenientForm;
 use axum::Json;
-use axum::extract::{Form, Path, Query, State};
+use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use garde::Validate;
 use serde::{Deserialize, Serialize};
@@ -102,7 +103,7 @@ pub async fn list(
 pub async fn export(
     State(state): State<Arc<AppState>>,
     operator: Operator,
-    Form(query): Form<RoleQueryDto>,
+    LenientForm(query): LenientForm<RoleQueryDto>,
 ) -> Result<Response, AppError> {
     // 数据权限（P0-R81-004）：导出需应用与 list 相同的 data_scope 过滤，防止越权导出
     // P1 修复: fail-closed — JWT sub 解析失败时拒绝访问

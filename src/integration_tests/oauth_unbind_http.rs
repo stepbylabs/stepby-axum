@@ -183,14 +183,21 @@ async fn test_oauth_unbind_requires_a_provider_value() {
         "缺参数不得删除任何绑定（另一支）"
     );
 
-    // 空 provider ⇒ 无此行 ⇒ 404，同样不得误删
+    // 空 provider ⇒ **与"不带 provider"同一分支**（400），同样不得误删。
+    //
+    // b431 起 `?provider=` 在进入提取器之前就被归一成"参数未提交"（`query_norm`，
+    // 全仓统一口径：值为空/纯空白 ⇒ 视同缺省），于是它走的是上面那条 `Query`
+    // 反序列化失败路径。改造前这里是"空串作为真实值参与查询 ⇒ 查无此行 ⇒ 404"：
+    // 同一个"用户没填 provider"的动作在两条 URL 上给出两种状态码（`DELETE /oauth2/unbind`
+    // 400、`DELETE /oauth2/unbind?provider=` 404），而这正是本轮要消除的分裂。
+    // **安全不变量不变**：无论 400 还是 404，都不得删除任何绑定（下面两条断言继续钉住）。
     let (status, body) = ctx
         .send_raw(ctx.request(Method::DELETE, "/oauth2/unbind?provider=", None))
         .await;
     assert_eq!(
         status,
-        axum::http::StatusCode::NOT_FOUND,
-        "空 provider 应 404，实际 {body}"
+        axum::http::StatusCode::BAD_REQUEST,
+        "空 provider 等同未提交 ⇒ 必须 400（不再是 404），实际 {body}"
     );
     assert_eq!(
         binding_rows(&ctx, 1, MINE).await,

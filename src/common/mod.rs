@@ -68,6 +68,8 @@ pub mod perm_format;
 // `perm:user:*` 缓存失效的唯一实现（四条触发路径同源，见该模块文档的"四份实现"立案）
 pub mod perm_cache;
 pub mod pwd_policy;
+// 查询串/表单体「空值归一」的单一事实源（b431：值为空 ⇒ 视同未提交，见模块文档）
+pub mod query_norm;
 // 裸 SQL 单元格解码口径（`Err` 不得折成 0 / NULL；SCIM 分页契约与租户投影都靠它）
 pub mod raw_cell;
 // 共享态读写的结局三态通道（`Err` 不得读成「未命中 / 未抢占」；计数 + 首告 + `/metrics` 同源）

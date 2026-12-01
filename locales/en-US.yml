@@ -58,6 +58,7 @@ error:
     header_too_long: "Request headers are too large; they must not exceed %{limit} bytes, please trim cookies or headers"
     request_timeout: "Request timed out, please retry later"
     time_format_invalid: "Invalid time format: %{s}"
+    time_range_inverted: "Invalid time range: start (%{begin}) is later than end (%{end})"
     batch_size_exceeded: "Batch operation size cannot exceed %{max}"
     id_list_invalid: "Invalid ID list (comma-separated integers with no empty items)"
     id_list_too_many: "ID list exceeds the limit (maximum %{max} items)"

@@ -12,6 +12,8 @@ pub mod oper_log;
 pub mod permission;
 pub mod platform_guard;
 pub mod pwd_gate;
+/// 查询串空值归一（b431：值为空的参数等同未提交，见模块文档）
+pub mod query_normalize;
 pub mod rate_limit;
 pub mod request_id;
 /// 请求层超时：**按路由分档**（b140，见模块文档的立案事实）
@@ -31,6 +33,7 @@ pub use locale::{locale_middleware, negotiate};
 pub use oper_log::{TargetTenant, oper_log_middleware};
 pub use permission::permission_middleware;
 pub use pwd_gate::pwd_gate_middleware;
+pub use query_normalize::query_normalize_middleware;
 pub use rate_limit::{
     RateLimitConfig, RateLimiter, rate_limit_bucket_key, rate_limit_middleware,
     rate_limit_route_bucket_key,
