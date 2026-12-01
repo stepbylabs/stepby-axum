@@ -452,6 +452,13 @@ impl FlowDefinitionService {
                 FlowDefEntity::update_many()
                     .col_expr(
                         FlowDefColumn::DelFlag,
+                        // b428 核实：本表软删写 `"1"`，与 `sys_*` 表的 `"2"` **不同**，
+                        // 且是**既有事实**不是笔误——全仓读侧一律 `DelFlag.eq("0")`
+                        // （非 `"0"` 即已删），两种写法功能等价；`residue-cleanup.mjs`
+                        // 的 flow 步骤也按 `del_flag=1` 写。
+                        // 不要"统一"成 `"2"`：存量已删行（`'1'`）会在"按 `'2'` 判删"的
+                        // 新读法下复活。细节与三处联动清单见 `entity/flow_definition.rs`
+                        // 的 `del_flag` 文档注释。
                         sea_orm::sea_query::Expr::value(Some("1".to_string())),
                     )
                     .col_expr(

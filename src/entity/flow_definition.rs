@@ -54,6 +54,18 @@ pub struct Model {
     #[ts(as = "Option<String>")]
     pub update_time: Option<NaiveDateTime>,
     pub remark: Option<String>,
+    /// 软删标记。**注意本表的"已删除"值是 `"1"`，与 `sys_*` 表的 `"2"` 不同**（b428 核实）。
+    ///
+    /// 全仓的读侧一律写 `Column::DelFlag.eq("0")`（非 `"0"` 即已删），所以两种写法**功能等价**；
+    /// 差异只在写入侧：`flow_definition_service::remove` 落 `"1"`，而 `sys_tenant_service` 等
+    /// 落 `"2"`。`tests/e2e/residue-cleanup.mjs` 的两条 flow 清理步骤也按 `del_flag=1` 写。
+    ///
+    /// **不要"统一"它**：把这里改成 `"2"` 会让存量已删行（`'1'`）在"按 `'2'` 判删"的新读法下
+    /// 复活；反过来把读侧改成 `eq("2")` 更糟——本表所有已删行都会出现在列表里。
+    /// 要动之前先确认三处同时改：本注释、`flow_definition_service::remove` 的写入值、
+    /// `residue-cleanup.mjs` 的 flow 清理谓词（AGENTS 已记过同形教训：
+    /// `[sys_log].*_retention_days = 0` 是删光而 `[log].file_retention_days = 0` 是禁用，
+    /// 同名族的"0"语义可能相反）。
     pub del_flag: Option<String>,
 }
 
