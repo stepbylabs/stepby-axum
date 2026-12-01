@@ -544,10 +544,7 @@ pub async fn edit(
     target_tenant: TargetTenant,
     Json(dto): Json<UserEditDto>,
 ) -> Result<AjaxResult<serde_json::Value>, AppError> {
-    let operator_user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.user.operator_id_parse_failed")))?;
+    let operator_user_id: i64 = operator.user_id_i64()?;
     // 多租户 Phase 3：记录被操作用户所属租户，供审计 target_tenant_id（平台代管场景）
     // 安全审查轮修复：user.updated 事件的租户口径 = **事件主体租户**（目标用户所属租户）
     // 而非操作者租户——平台管理员（tid=0）代管编辑租户用户时，事件应投递给该租户的回调组。
@@ -613,10 +610,7 @@ pub async fn remove(
     target_tenant: TargetTenant,
     Path(ids): Path<String>,
 ) -> Result<AjaxResult<serde_json::Value>, AppError> {
-    let operator_user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.user.operator_id_parse_failed")))?;
+    let operator_user_id: i64 = operator.user_id_i64()?;
 
     // R8-API-002：解析逗号分隔的 ID 列表
     let user_ids: Vec<i64> = parse_id_list::<i64>(&ids)?;
@@ -865,10 +859,7 @@ pub async fn change_status(
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<ChangeStatusDto>,
 ) -> Result<AjaxResult<serde_json::Value>, AppError> {
-    let operator_user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.user.operator_id_parse_failed")))?;
+    let operator_user_id: i64 = operator.user_id_i64()?;
 
     // P0-C1 / P0-R81-007：停用后旧 token 立即失效（版本号机制），
     // 用户重新启用后需重新登录（安全行为）；启用时不需要递增。
@@ -925,10 +916,7 @@ pub async fn reset_pwd(
 ) -> Result<AjaxResult<serde_json::Value>, AppError> {
     // P0-R81-007：捕获 user_id 用于改密后递增 pwd_ver 标记
     let user_id = dto.user_id;
-    let operator_user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.user.operator_id_parse_failed")))?;
+    let operator_user_id: i64 = operator.user_id_i64()?;
 
     // P0-C1 / P0-R81-007：版本号单调递增，无需 TTL（auth 中间件据此使旧 token 立即失效）。
     //
@@ -986,10 +974,7 @@ pub async fn update_profile_pwd(
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<ProfilePwdDto>,
 ) -> Result<AjaxResult<serde_json::Value>, AppError> {
-    let user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.user.operator_id_parse_failed")))?;
+    let user_id: i64 = operator.user_id_i64()?;
     let pwd_dto = UserPwdUpdateDto {
         old_password: dto.old_password,
         new_password: dto.new_password,
@@ -1045,10 +1030,7 @@ pub async fn get_profile(
     State(state): State<Arc<AppState>>,
     operator: Operator,
 ) -> Result<ProfileResult, AppError> {
-    let user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.user.operator_id_parse_failed")))?;
+    let user_id: i64 = operator.user_id_i64()?;
     let vo = state.user_service.get_profile(user_id).await?;
     Ok(ProfileResult {
         code: 200,
@@ -1078,10 +1060,7 @@ pub async fn update_profile(
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<ProfileUpdateDto>,
 ) -> Result<AjaxResult<serde_json::Value>, AppError> {
-    let user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.user.operator_id_parse_failed")))?;
+    let user_id: i64 = operator.user_id_i64()?;
     state.user_service.update_profile(user_id, dto).await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.edit")))
 }
@@ -1145,10 +1124,7 @@ pub async fn auth_role(
 ) -> Result<AjaxResult<serde_json::Value>, AppError> {
     crate::common::i18n::validate(&dto)?;
     // 垂直越权校验（P0-R81-005）：传入 operator_user_id 进行角色层级校验
-    let operator_user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.user.operator_id_parse_failed")))?;
+    let operator_user_id: i64 = operator.user_id_i64()?;
     // role_ids 是逗号分隔字符串，解析为 Vec<i64>
     let role_ids: Vec<i64> = if dto.role_ids.is_empty() {
         vec![]
@@ -1217,10 +1193,7 @@ pub async fn auth_role_get(
     operator: Operator,
     Path(user_id): Path<i64>,
 ) -> Result<AuthRoleResult, AppError> {
-    let operator_user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.user.operator_id_parse_failed")))?;
+    let operator_user_id: i64 = operator.user_id_i64()?;
     let vo: UserAuthRoleVo = state
         .user_service
         .get_auth_role(
@@ -1259,10 +1232,7 @@ pub async fn avatar_upload(
     operator: Operator,
     mut multipart: Multipart,
 ) -> Result<AvatarUploadResult, AppError> {
-    let user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.user.operator_id_parse_failed")))?;
+    let user_id: i64 = operator.user_id_i64()?;
 
     // 从 multipart 中提取 avatarfile 字段（P0-3：流式限长读取，不再整读内存）
     let upload_cfg = &state.config.upload;

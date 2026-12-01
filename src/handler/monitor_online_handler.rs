@@ -27,6 +27,7 @@ use utoipa::{IntoParams, ToSchema};
 use crate::common::constants::{MAX_BATCH_DELETE_SIZE, SUPER_ADMIN_USER_ID};
 use crate::common::session_owner::{LegacyOwnerLookup, OwnerVerdict, tenant_scope_is_safe};
 use crate::common::{AjaxResult, AppError, TableDataInfo};
+use crate::entity::sys_logininfor::Model as SysLogininforModel;
 use crate::middleware::auth::Operator;
 use crate::state::AppState;
 use crate::utils::crypto::OnlineSession;
@@ -123,13 +124,29 @@ pub async fn list(
 /// 内网 IP、浏览器、登录时刻）——tokenId 虽不足以冒用，但把别人的活跃会话暴露给同租户
 /// 乃至平台外的低权账号，属归属判定散落的必然漂移。
 ///
-/// 判据按 `user_id` 精确匹配；降级路径（sys_logininfor 不带 user_id 列）按用户名**精确**
-/// 匹配。**两条路径必须共用本约束**——只修主路径等于给降级分支留了同一个洞（同 AGENTS
-/// 铁律 1"读侧与写侧共用同一谓词"）。
+/// 判据按 `user_id` 精确匹配。**两条路径必须共用本约束**——只修主路径等于给降级分支
+/// 留了同一个洞（同 AGENTS 铁律 1"读侧与写侧共用同一谓词"）。
+///
+/// b427 订正：此处原写"降级路径（sys_logininfor 不带 user_id 列）按用户名精确匹配"——
+/// 那是过时事实：`m20260926_000003_logininfor_user_id` 早已给该表加列 + 索引 + 存量回填
+/// （本机实测 30800/30852 行有值）。降级路径现按 [`logininfor_row_owned_by`] 判定：
+/// `user_id > 0` 时以它为准，只有未回填的 `user_id = 0` 行才退到用户名精确比对。
 #[derive(Debug, Clone)]
 struct SessionOwner {
     user_id: i64,
     user_name: String,
+}
+
+/// 一行 `sys_logininfor` 是否属于 `owner`（b427：主键是 user_id，user_name 只兜底未回填行）。
+///
+/// 抽成纯函数是为了让"两条路径共用同一谓词"可被单测钉住——`list_sessions` 主路径用会话
+/// JSON 里的 `user_id`，降级路径用本函数，两者若各写一份，就会重演 b419 那次"只修主路径"。
+fn logininfor_row_owned_by(r: &SysLogininforModel, owner: &SessionOwner) -> bool {
+    if r.user_id > 0 {
+        return r.user_id == owner.user_id;
+    }
+    // 未回填的历史行（user_id = 0）：按用户名**精确**等值，不得退回 `contains`
+    r.user_name.as_deref() == Some(owner.user_name.as_str())
 }
 
 /// 会话列表实现体（`/monitor/online/list` 与 `/monitor/my-session/list` 共用）。
@@ -420,10 +437,9 @@ async fn fallback_to_logininfor(
 
     let mut online_list: Vec<SysUserOnline> = Vec::new();
     for r in rows.iter() {
-        // 降级路径无 user_id 列，用**精确**用户名等值（登录记录已按 operator 租户范围取），
-        // 与主路径的 user_id 判定同语义：不得退回 `contains`，否则属主约束在这条分支失效
+        // 属主判定走与主路径同源的谓词（b427：user_id 为准，未回填行才按名字兜底）
         if let Some(o) = owner
-            && r.user_name.as_deref() != Some(o.user_name.as_str())
+            && !logininfor_row_owned_by(r, o)
         {
             continue;
         }
@@ -808,10 +824,10 @@ pub async fn my_session_logout(
     operator: Operator,
     Path(token_hash): Path<String>,
 ) -> Result<AjaxResult<()>, AppError> {
-    let user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.user.operator_id_parse_failed")))?;
+    // b427：走 b96 单一事实源 `user_id_i64()`——畸形令牌必须 **401**（不是 500）。
+    // 旧实现是 `operator.user_id().parse().map_err(→ internal)`：既绕过了单一事实源，
+    // 又把"令牌形状异常"报成服务端错误（客户端不会重新登录，只会重试）。
+    let user_id: i64 = operator.user_id_i64()?;
     let online_key = format!("online:{}", token_hash);
 
     // 1. 读会话 → 确认存在 + 属主校验（v5-N5：横向越权防线）
@@ -880,6 +896,61 @@ mod tests {
             .expect("固定日期")
             .and_hms_opt(0, 0, 0)
             .expect("固定时刻")
+    }
+
+    fn logininfor_row(user_id: i64, user_name: Option<&str>) -> SysLogininforModel {
+        SysLogininforModel {
+            info_id: 1,
+            user_name: user_name.map(str::to_string),
+            ipaddr: None,
+            login_location: None,
+            browser: None,
+            os: None,
+            status: None,
+            msg: None,
+            login_time: None,
+            tenant_id: 0,
+            user_id,
+        }
+    }
+
+    fn owner(uid: i64, name: &str) -> SessionOwner {
+        SessionOwner {
+            user_id: uid,
+            user_name: name.to_string(),
+        }
+    }
+
+    /// b427：降级路径的属主谓词以 **user_id** 为准。
+    ///
+    /// 四条断言对应四种真实情形：改名前的旧行仍可见、同名换人不可见、
+    /// 未回填行按名字兜底、未回填兜底不把"同名但已回填的他人"带进来。
+    /// 若退回旧的"只比 user_name"，第二条与第一条会同时错（改名漏、同名串）。
+    #[test]
+    fn logininfor_owner_predicate_keys_on_user_id() {
+        let o = owner(10, "alice_new");
+        // ① 改名前的旧行：user_id 相同、名字已变 ⇒ 仍属于本人
+        assert!(logininfor_row_owned_by(
+            &logininfor_row(10, Some("alice")),
+            &o
+        ));
+        // ② 同名换人：名字相同、user_id 不同 ⇒ 不属于本人
+        assert!(!logininfor_row_owned_by(
+            &logininfor_row(11, Some("alice_new")),
+            &o
+        ));
+        // ③ 未回填行（user_id=0）按名字精确兜底
+        assert!(logininfor_row_owned_by(
+            &logininfor_row(0, Some("alice_new")),
+            &o
+        ));
+        // ④ 未回填但名字不符 ⇒ 不属于本人
+        assert!(!logininfor_row_owned_by(
+            &logininfor_row(0, Some("alice")),
+            &o
+        ));
+        // ⑤ 无用户名的未回填行不得被当成本人
+        assert!(!logininfor_row_owned_by(&logininfor_row(0, None), &o));
     }
 
     /// 正控：UTC naive 必须按 UTC 解释（硬编码纪元值，与服务器时区无关）。

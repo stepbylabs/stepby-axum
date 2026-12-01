@@ -404,10 +404,7 @@ pub async fn get_info(
     State(state): State<Arc<AppState>>,
     operator: Operator,
 ) -> Result<GetInfoResult, AppError> {
-    let user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.auth.user_id_parse_failed")))?;
+    let user_id: i64 = operator.user_id_i64()?;
 
     let vo: GetInfoVo = state
         .auth_service
@@ -453,10 +450,7 @@ pub async fn get_routers(
     State(state): State<Arc<AppState>>,
     operator: Operator,
 ) -> Result<AjaxResult<Vec<RouterVo>>, AppError> {
-    let user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.auth.user_id_parse_failed")))?;
+    let user_id: i64 = operator.user_id_i64()?;
 
     // §27.6 生效点②：调用者租户用于 `套餐 ∩ 角色授权` 求交（平台操作者 tid=0 不裁剪）
     let routers: Vec<RouterVo> = state
@@ -484,10 +478,7 @@ pub async fn unlock_screen(
     operator: Operator,
     Json(dto): Json<UnlockScreenDto>,
 ) -> Result<AjaxResult<()>, AppError> {
-    let user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.auth.user_id_parse_failed")))?;
+    let user_id: i64 = operator.user_id_i64()?;
     state.auth_service.unlock_screen(user_id, dto).await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.unlock")))
 }

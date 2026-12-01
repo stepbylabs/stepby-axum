@@ -256,7 +256,6 @@ error:
     same_password: 新密码不能与旧密码相同
     password_missing: 用户密码字段缺失
     higher_role_forbidden: 不允许操作比自己更高优先级的角色
-    operator_id_parse_failed: 操作人用户 ID 解析失败
     id_empty: 用户 ID 不能为空
     email_invalid: 邮箱格式不正确
     email_occupied: 邮箱已被其他账号占用

@@ -190,7 +190,7 @@ impl SysLogininforService {
         &self,
         query: LogininforQueryDto,
         tenant_scope: Option<i64>,
-        owner_user_name: &str,
+        owner: (i64, &str),
     ) -> Result<(Vec<SysLogininforModel>, u64), ServiceError> {
         let page = PageDomain::from(&query);
         let offset = page.offset();
@@ -209,9 +209,10 @@ impl SysLogininforService {
             _ => None,
         };
 
+        let (owner_user_id, owner_user_name) = owner;
         // 属主为空（不该发生：Operator 保证已登录）⇒ fail-closed 返回空集，
         // 绝不放宽成"不过滤"（那会把自助入口变成全租户读取面）。
-        if owner_user_name.trim().is_empty() {
+        if owner_user_name.trim().is_empty() || owner_user_id <= 0 {
             return Ok((Vec::new(), 0));
         }
 
@@ -223,7 +224,7 @@ impl SysLogininforService {
                 query.ipaddr.as_deref(),
                 // 管理员侧的 LIKE 条件**不传入**：自助入口的筛选面只有属主 + 时间/状态/IP
                 None,
-                Some(owner_user_name),
+                Some((owner_user_id, owner_user_name)),
                 query.status.as_deref(),
                 begin_time,
                 end_time,

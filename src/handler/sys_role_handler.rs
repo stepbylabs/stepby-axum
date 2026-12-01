@@ -503,10 +503,7 @@ pub async fn auth_user_cancel(
     operator: Operator,
     Json(dto): Json<CancelAuthUserDto>,
 ) -> Result<AjaxResult<serde_json::Value>, AppError> {
-    let operator_user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.user.operator_id_parse_failed")))?;
+    let operator_user_id: i64 = operator.user_id_i64()?;
     state
         .role_service
         .cancel_auth_user(dto, operator_user_id, operator.tenant_id())
@@ -533,10 +530,7 @@ pub async fn auth_user_cancel_all(
     operator: Operator,
     Query(dto): Query<AuthUserSelectDto>,
 ) -> Result<AjaxResult<serde_json::Value>, AppError> {
-    let operator_user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.user.operator_id_parse_failed")))?;
+    let operator_user_id: i64 = operator.user_id_i64()?;
     state
         .role_service
         .cancel_all_auth_users(dto, operator_user_id, operator.tenant_id())
@@ -563,10 +557,7 @@ pub async fn auth_user_select_all(
     operator: Operator,
     Query(dto): Query<AuthUserSelectDto>,
 ) -> Result<AjaxResult<serde_json::Value>, AppError> {
-    let operator_user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.user.operator_id_parse_failed")))?;
+    let operator_user_id: i64 = operator.user_id_i64()?;
     state
         .role_service
         .select_all_auth_users(dto, operator_user_id, operator.tenant_id())

@@ -70,10 +70,7 @@ pub async fn global_search(
     let limit = params.limit.unwrap_or(LIMIT_DEFAULT).clamp(1, LIMIT_MAX);
 
     // 2. 解析操作者，取权限列表（与 permission_middleware 同一数据源，含缓存）
-    let user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.auth.user_id_parse_failed")))?;
+    let user_id: i64 = operator.user_id_i64()?;
     let permissions = state
         .menu_service
         .get_permissions_by_user_id(user_id)

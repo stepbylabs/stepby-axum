@@ -368,9 +368,9 @@ pub async fn list_read_users(
 ///
 /// P1 修复：解析失败返回错误而非静默回退 0，
 /// 避免 user_id 解析异常时以 0 身份误标记/查询他人已读记录。
+///
+/// b427：本体委托给 b96 单一事实源 `Operator::user_id_i64()`——此前这里与另外 24 处
+/// 各写一份跨行解析（错误码与 HTTP 语义各不相同），形状锁因"按行匹配"看不见跨行形态。
 fn parse_operator_id(operator: &Operator) -> Result<i64, AppError> {
-    operator
-        .user_id()
-        .parse::<i64>()
-        .map_err(|_| AppError::internal(&crate::tr!("error.auth.user_id_parse_failed")))
+    operator.user_id_i64()
 }

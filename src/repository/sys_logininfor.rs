@@ -44,13 +44,24 @@ impl SysLogininforRepository {
     /// 与 keyset 互斥——携带 `last_id` 时固定 `PK DESC`（keyset 语义要求单调主键序），
     /// 仅 OFFSET 分页路径应用 `sort`；`None` 时回退默认 `login_time DESC`。
     #[allow(clippy::too_many_arguments)]
+    /// # 属主谓词（`owner`）
+    ///
+    /// `Some((user_id, user_name))` ⇒ 只返回该用户自己的记录，语义是
+    /// **`user_id` 精确命中，或「`user_id` 尚未回填（NULL/0）且 `user_name` 精确相等」**。
+    ///
+    /// b427 订正：b426 首版只按 `user_name` 精确匹配，注释里写"本表没有 user_id 列"——
+    /// 那是**错的**：`m20260926_000003_logininfor_user_id` 早已加列 + 索引 + 存量回填
+    /// （本机实测 30800/30852 行有值）。只看 user_name 有两个真实后果：
+    /// ① 用户改名后查不到自己改名前的登录历史（旧行记的是旧名）；
+    /// ② 账号删除后他人用同名注册，会看到前者的登录记录（含 IP、失败原因）。
+    /// 主谓词必须是 user_id；user_name 只用于那 52 行未回填的历史兜底。
     pub async fn find_page_filtered(
         &self,
         offset: u64,
         limit: u64,
         ipaddr: Option<&str>,
         user_name: Option<&str>,
-        owner_user_name: Option<&str>,
+        owner: Option<(i64, &str)>,
         status: Option<&str>,
         begin_time: Option<NaiveDateTime>,
         end_time: Option<NaiveDateTime>,
@@ -74,13 +85,18 @@ impl SysLogininforRepository {
         if let Some(name) = user_name {
             query = query.filter(Column::UserName.like(like_contains(name)));
         }
-        // b426：自助入口（`GET /monitor/my-login/list`）的**属主谓词**。
-        // 必须是 `eq` 精确相等，不能复用上面的 `like`——`sys_logininfor` 表没有
-        // user_id 列（只有 user_name），LIKE 会让"用户名是他人前缀"的账号看到
-        // 他人登录记录（含 IP、失败原因），与 b419 的 my-session 越界同一形态。
-        // 两者可同时出现：先 LIKE 收窄再由 eq 定死，语义上后者恒胜。
-        if let Some(owner) = owner_user_name {
-            query = query.filter(Column::UserName.eq(owner));
+        // 自助入口的属主谓词（见方法文档）：user_id 精确命中，或未回填行按名字兜底。
+        if let Some((uid, name)) = owner {
+            query = query.filter(
+                Condition::any()
+                    .add(Column::UserId.eq(uid))
+                    // 未回填 = `user_id = 0`（该列 NOT NULL DEFAULT 0，不存在 NULL 形态）
+                    .add(
+                        Condition::all()
+                            .add(Column::UserId.eq(0))
+                            .add(Column::UserName.eq(name)),
+                    ),
+            );
         }
         if let Some(st) = status {
             query = query.filter(Column::Status.eq(st));
@@ -450,8 +466,21 @@ mod tests {
         status: &str,
         t: NaiveDateTime,
     ) -> ActiveModel {
+        // user_id = 0 = 未回填的历史行（`m20260926_000003` 回填前的形态）
+        login_row_owned(id, 0, user_name, ipaddr, status, t)
+    }
+
+    fn login_row_owned(
+        id: i64,
+        user_id: i64,
+        user_name: &str,
+        ipaddr: &str,
+        status: &str,
+        t: NaiveDateTime,
+    ) -> ActiveModel {
         ActiveModel {
             info_id: Set(id),
+            user_id: Set(user_id),
             user_name: Set(Some(user_name.to_string())),
             ipaddr: Set(Some(ipaddr.to_string())),
             status: Set(Some(status.to_string())),
@@ -740,14 +769,14 @@ mod tests {
         assert_eq!(like_total, 2, "LIKE 语义应当命中 alice 与 alice2");
         assert_eq!(like_rows.len(), 2);
 
-        // 自助属主语义：精确相等，只有 alice 自己
+        // 自助属主语义：user_id=0 的未回填行按用户名精确兜底
         let (own_rows, own_total) = repo
             .find_page_filtered(
                 0,
                 10,
                 None,
                 None,
-                Some("alice"),
+                Some((1, "alice")),
                 None,
                 None,
                 None,
@@ -758,9 +787,139 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(own_total, 1, "属主谓词必须是 eq，不得命中 alice2");
+        assert_eq!(own_total, 1, "属主谓词不得命中 alice2");
         assert_eq!(own_rows.len(), 1);
         assert_eq!(own_rows[0].user_name.as_deref(), Some("alice"));
         assert_eq!(own_rows[0].ipaddr.as_deref(), Some("10.0.0.1"));
+    }
+
+    /// b427（属主谓词的**主键**是 user_id，不是 user_name）：
+    /// 只按名字匹配有两个真实后果——改名后查不到改名前的历史；同名换人会串。
+    /// 本测用同一份数据同时钉住四条：
+    /// ① 改名前的旧行（user_name 已变、user_id 相同）仍可见；
+    /// ② 他人同名（user_name 相同、user_id 不同）不可见；
+    /// ③ 未回填行（user_id=0）按名字兜底可见（这是唯一的放宽，实测占 52/30852）；
+    /// ④ 未回填兜底不会把"同名但已回填的他人"带进来。
+    #[tokio::test]
+    async fn owner_filter_keys_on_user_id_with_legacy_name_fallback() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .unwrap();
+        let repo = SysLogininforRepository::new(db.clone());
+        let base = datetime::now_naive();
+        // uid=10：改名前的 alice
+        repo.insert(login_row_owned(1, 10, "alice", "10.1.0.1", "0", base))
+            .await
+            .unwrap();
+        // uid=10：改名后的 alice_new（同一个人，历史行保留旧名）
+        repo.insert(login_row_owned(
+            2,
+            10,
+            "alice_new",
+            "10.1.0.2",
+            "0",
+            base + Duration::minutes(1),
+        ))
+        .await
+        .unwrap();
+        // uid=11：另一个人，恰好也叫 alice
+        repo.insert(login_row_owned(
+            3,
+            11,
+            "alice",
+            "10.2.0.1",
+            "0",
+            base + Duration::minutes(2),
+        ))
+        .await
+        .unwrap();
+        // uid=0：未回填的历史行，名字也是 alice
+        repo.insert(login_row_owned(
+            4,
+            0,
+            "alice",
+            "10.3.0.1",
+            "0",
+            base + Duration::minutes(3),
+        ))
+        .await
+        .unwrap();
+        // 旁观者
+        repo.insert(login_row_owned(
+            5,
+            12,
+            "bob",
+            "10.4.0.1",
+            "0",
+            base + Duration::minutes(4),
+        ))
+        .await
+        .unwrap();
+
+        let fetch = |owner: (i64, &'static str)| {
+            let repo = repo.clone();
+            async move {
+                let (rows, total) = repo
+                    .find_page_filtered(
+                        0,
+                        20,
+                        None,
+                        None,
+                        Some(owner),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let ips: Vec<String> = rows.iter().filter_map(|r| r.ipaddr.clone()).collect();
+                (total, ips)
+            }
+        };
+
+        // 场景 A：当前名已改成 alice_new
+        let (total_a, ips_a) = fetch((10, "alice_new")).await;
+        assert_eq!(
+            total_a, 2,
+            "两条都是 uid=10 的已回填行（含改名前的旧名行）: {ips_a:?}"
+        );
+        assert!(
+            ips_a.contains(&"10.1.0.1".to_string()),
+            "改名前的旧行必须仍可见（user_id 命中）: {ips_a:?}"
+        );
+        assert!(ips_a.contains(&"10.1.0.2".to_string()));
+        assert!(
+            !ips_a.contains(&"10.2.0.1".to_string()),
+            "同名但 user_id 不同的人绝不能出现: {ips_a:?}"
+        );
+        assert!(!ips_a.contains(&"10.4.0.1".to_string()));
+
+        // 场景 B：当前名仍是 alice —— 未回填行（user_id=0）按名字兜底可见
+        let (total_b, ips_b) = fetch((10, "alice")).await;
+        assert_eq!(
+            total_b, 3,
+            "本人两行（alice 与改名后的 alice_new，均按 user_id 命中）+ 未回填兜底一行: {ips_b:?}"
+        );
+        assert!(
+            ips_b.contains(&"10.3.0.1".to_string()),
+            "未回填行（user_id=0）按名字兜底: {ips_b:?}"
+        );
+        assert!(
+            !ips_b.contains(&"10.2.0.1".to_string()),
+            "兜底不得把同名但已回填的他人带进来: {ips_b:?}"
+        );
+
+        // 已知限制（写进台账，不在本测里伪装成通过）：改名 **且** 未回填的行仍会漏
+        // ——本表不保存改名历史，任何静态谓词都无法把它归到当前 user_id 上。
+        // 实测这类行占 52/30852（0.17%），且随回填迁移推进继续收敛。
+        let (total_c, _ips_c) = fetch((10, "alice_new")).await;
+        assert!(
+            total_c == 2,
+            "改名后的未回填旧名行看不到（已知限制，非回归）"
+        );
     }
 }

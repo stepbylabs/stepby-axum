@@ -1031,6 +1031,53 @@ mod tests {
         );
     }
 
+    /// b427：**完整路径**必须是真实叶子——上一条只校验首段，而 rust-i18n 在键不存在时
+    /// 回退成**键名本身**：`error.excel.fields_unknown` 会原样出现在用户界面上（提示条里
+    /// 一串 ASCII 点号，比任何文案错误都更显眼）。首段存在、叶子不存在是这类缺陷的
+    /// **全部形态**，而它此前的可见性为零（判据绿、界面烂）。
+    ///
+    /// 两条判据分工：上一条报"连 section 都不是"（拼错大类），本条报"section 对、key 不存在"
+    /// （改名/删文案没同步）。保留两条而不是合并，是因为错误提示指向不同的人为动作。
+    #[test]
+    fn every_tr_call_key_resolves_to_a_real_localized_text() {
+        let texts: Vec<(String, std::collections::BTreeMap<String, String>)> = locale_files()
+            .into_iter()
+            .map(|(loc, t)| (loc, yml_leaf_texts(&t)))
+            .collect();
+        assert!(
+            texts.len() >= 2,
+            "只找到 {} 个语言包（至少 zh-CN / en-US）——文件定位失效，本判据不得据此判通过",
+            texts.len()
+        );
+        for (loc, map) in &texts {
+            assert!(
+                map.len() >= 500,
+                "{loc} 只解析出 {} 个叶子键（下限 500）——缩进栈解析器走偏，本轮不作数",
+                map.len()
+            );
+        }
+        let sites = tr_call_sites(&src_prod_files());
+        assert!(
+            sites.len() >= 500,
+            "只采到 {} 个 tr! 调用点（下限 500）——采集面走偏，本轮不作数",
+            sites.len()
+        );
+        let mut missing: Vec<String> = Vec::new();
+        for (rel, line, key, _) in &sites {
+            for (loc, map) in &texts {
+                if !map.contains_key(key) {
+                    missing.push(format!("{rel}:{line} [{loc}] tr!(\"{key}\")"));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "存在语言包里不存在的 tr! 键（rust-i18n 会把键名原样返回，用户界面直接显示 \
+             `error.xxx.yyy`）:\n{}",
+            missing.join("\n")
+        );
+    }
+
     /// 判据（纯函数，真实数据与控制组共用）：`tr!` 实参与文案占位符必须**双向**对得上。
     ///
     /// 四条方向各对应一种"用户看得见的坏"：

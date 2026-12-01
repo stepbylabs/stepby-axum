@@ -158,10 +158,7 @@ pub async fn setup(
     State(state): State<Arc<AppState>>,
     operator: Operator,
 ) -> Result<AjaxResult<TotpSetupResponse>, AppError> {
-    let user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.totp.user_id_parse_failed")))?;
+    let user_id: i64 = operator.user_id_i64()?;
 
     // 生成随机 secret（totp-rs 6 新 API：Secret::generate + Builder）
     let secret = Secret::generate();
@@ -246,10 +243,7 @@ pub async fn verify(
     Json(req): Json<TotpVerifyRequest>,
 ) -> Result<AjaxResult<()>, AppError> {
     crate::common::i18n::validate(&req)?;
-    let user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.totp.user_id_parse_failed")))?;
+    let user_id: i64 = operator.user_id_i64()?;
 
     // 1. 失败限流检查（防暴力枚举）
     //
@@ -392,10 +386,7 @@ pub async fn status(
     State(state): State<Arc<AppState>>,
     operator: Operator,
 ) -> Result<AjaxResult<TotpStatusResponse>, AppError> {
-    let user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.totp.user_id_parse_failed")))?;
+    let user_id: i64 = operator.user_id_i64()?;
 
     let redis_key = format!("totp:enabled:{}", user_id);
     // P2 修复: 原 unwrap_or(false) 为 fail-open，存储故障时误报 TOTP 未启用，
@@ -427,10 +418,7 @@ pub async fn disable(
     Json(req): Json<TotpDisableRequest>,
 ) -> Result<AjaxResult<()>, AppError> {
     crate::common::i18n::validate(&req)?;
-    let user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.totp.user_id_parse_failed")))?;
+    let user_id: i64 = operator.user_id_i64()?;
 
     // P0-4：失败限流检查（密码/TOTP 码错误均计数，10 分钟 ≥5 次锁定）
     //

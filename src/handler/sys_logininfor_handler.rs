@@ -75,12 +75,16 @@ pub async fn my_login_list(
     operator: Operator,
     Query(query): Query<LogininforQueryDto>,
 ) -> Result<TableDataInfo<SysLogininforModel>, AppError> {
+    // b427：属主身份必须带 **user_id**（`user_id_i64()` 严格解析，畸形令牌 fail-closed）。
+    // 只按用户名匹配有两个真实后果：改名后查不到改名前的历史、同名换人会看到前者的记录
+    // （`sys_logininfor` 的 user_id 列由 m20260926_000003 加了并已回填）。
+    let owner_id = operator.user_id_i64()?;
     let (rows, total) = state
         .logininfor_service
         .get_my_logininfor_page(
             query,
             crate::common::tenant::tenant_scope(operator.tenant_id()),
-            operator.username(),
+            (owner_id, operator.username()),
         )
         .await?;
     Ok(TableDataInfo::new(total, rows))

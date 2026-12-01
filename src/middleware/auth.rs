@@ -560,19 +560,58 @@ mod tests {
 
     /// 形状锁的检测器（正反两向都要能判）：只认**代码**里的两种裸解析形状。
     fn direct_sub_parse_hits(text: &str) -> Vec<(usize, String)> {
+        // b427：判据必须在**折叠空白**的视图上做。旧实现按行 `code.contains("user_id().parse")`，
+        // 而 rustfmt 完全可能把链式调用折成
+        //     operator
+        //         .user_id()
+        //         .parse()
+        // 三行——`my_session_logout` 正是这种写法（b427 实测），于是"生产码里唯一一处
+        // 绕过 `user_id_i64()` 的地方"从来没被这把锁看见。**判据假设了排版，就等于只覆盖
+        // 一种排版**（与 b426 的 `\.route\(\s*"` 漏夹注释同一族）。
+        //
+        // 折叠时保留 `compact[i]` → 原文字节偏移的映射，命中后仍能回报行号与原文。
+        let mut compact = String::new();
+        let mut origin: Vec<usize> = Vec::new();
+        // 行注释先剥掉（采集面 `Scan::default()` 已抹注释，这里是为直接喂原文的自检用例
+        // 保持自足；块注释由上游 `prod_scan` 处理）。
+        let stripped: String = text
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for (byte_idx, ch) in stripped.char_indices() {
+            if ch.is_whitespace() {
+                continue;
+            }
+            // `compact` 的每个**字节**都要有映射（`match_indices` 返回字节偏移，
+            // 中文等多字节字符会让"按字符计数"的映射错位——b427 首版实测越界 panic）。
+            for _ in 0..ch.len_utf8() {
+                origin.push(byte_idx);
+            }
+            compact.push(ch);
+        }
         let needle_parse = concat!("user_id().", "parse");
-        let needle_fn = concat!("fn parse_", "user_id");
-        text.lines()
-            .enumerate()
-            .filter_map(|(i, line)| {
-                let code = line.split("//").next().unwrap_or("");
-                if code.contains(needle_parse) || code.contains(needle_fn) {
-                    Some((i + 1, line.trim().to_string()))
-                } else {
-                    None
+        let needle_fn = concat!("fnparse_", "user_id");
+        let mut out: Vec<(usize, String)> = Vec::new();
+        for needle in [needle_parse, needle_fn] {
+            for (idx, _) in compact.match_indices(needle) {
+                let orig = origin[idx];
+                // 行号在 stripped 上算（剥离注释后字节偏移已变，但**行数不变**），
+                // snippet 回原文取同号行，报错时给人看的是真实代码。
+                let line = stripped[..orig].matches('\n').count() + 1;
+                let snippet = text
+                    .lines()
+                    .nth(line.saturating_sub(1))
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !out.iter().any(|(l, _)| *l == line) {
+                    out.push((line, snippet));
                 }
-            })
-            .collect()
+            }
+        }
+        out.sort_by_key(|(line, _)| *line);
+        out
     }
 
     #[test]
@@ -587,6 +626,32 @@ mod tests {
         assert!(
             direct_sub_parse_hits("let ok = operator.user_id_i64()?;").is_empty(),
             "合规写法不得误报"
+        );
+
+        // b427：**跨行链式**形态必须同样被抓。rustfmt 会把
+        //     operator
+        //         .user_id()
+        //         .parse()
+        // 折成三行，旧实现按行 `contains("user_id().parse")` 完全看不见——
+        // 实测因此漏掉 25 处生产码（含 `my_session_logout` 那唯一的运行时裸解析）。
+        let multiline = "fn f(operator: &Operator) -> Result<i64, AppError> {\n    let id: i64 = operator\n        .user_id()\n        .parse::<i64>()\n        .map_err(|_| AppError::internal(\"x\"))?;\n    Ok(id)\n}";
+        let ml_hits = direct_sub_parse_hits(multiline);
+        assert_eq!(
+            ml_hits.len(),
+            1,
+            "跨行链式裸解析必须被抓（判据不得假设排版）: {ml_hits:?}"
+        );
+        assert_eq!(
+            ml_hits[0].0, 3,
+            "行号必须指向违规的 `.user_id()` 那一行: {ml_hits:?}"
+        );
+
+        // 折叠视图不得把中文多字节字符算错位（首版按字符计数映射字节偏移 ⇒ 越界 panic）
+        let cn = "// 中文注释占位\nfn f(operator: &Operator) -> Result<i64, AppError> {\n    operator\n        .user_id()\n        .parse::<i64>()\n        .map_err(|_| AppError::internal(\"x\"))\n}";
+        assert_eq!(
+            direct_sub_parse_hits(cn).len(),
+            1,
+            "多字节前缀下的跨行形态仍须命中"
         );
     }
 

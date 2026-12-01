@@ -61,10 +61,7 @@ pub async fn options(
     operator: Operator,
     Query(query): Query<TenantNavQueryDto>,
 ) -> Result<AjaxResult<Vec<TenantNavMenuOptionVo>>, AppError> {
-    let user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::internal(&crate::tr!("error.auth.user_id_parse_failed")))?;
+    let user_id: i64 = operator.user_id_i64()?;
     let list = state
         .tenant_nav_service
         .options(query.tenant_id, user_id, operator.tenant_id())

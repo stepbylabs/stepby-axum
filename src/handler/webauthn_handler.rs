@@ -46,10 +46,13 @@ impl FromRequestParts<Arc<AppState>> for WebauthnEnabled {
 }
 
 /// 解析当前登录用户 ID（Operator.user_id 为字符串）
+///
+/// b427：解析逻辑委托 b96 单一事实源 `Operator::user_id_i64()`（畸形令牌统一 401），
+/// 但**保留本模块的专属文案**——"用户身份无效"比通用的"ID 解析失败"更贴切，
+/// 单一事实源要统一的是**判定与 HTTP 语义**，不是把界面用语抹平。
 fn operator_user_id(operator: &Operator) -> Result<i64, AppError> {
     operator
-        .user_id()
-        .parse::<i64>()
+        .user_id_i64()
         .map_err(|_| AppError::unauthorized(&crate::tr!("error.webauthn.user_id_invalid")))
 }
 

@@ -897,10 +897,7 @@ pub async fn consent(
     operator: Operator,
     Json(dto): Json<ConsentDto>,
 ) -> Result<AjaxResult<serde_json::Value>, AppError> {
-    let user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::unauthorized(&crate::tr!("error.auth.login_info_missing")))?;
+    let user_id: i64 = operator.user_id_i64()?;
     // auth_time 权威来源：服务端登录 JWT 的 iat（v3 P1'-1）。
     // 前端不传或传错均以服务端为准，避免"认证时刻"被客户端伪造。
     let mut dto = dto;
@@ -1147,10 +1144,7 @@ pub async fn grant_list(
     State(state): State<Arc<AppState>>,
     operator: Operator,
 ) -> Result<AjaxResult<Vec<crate::service::sso_service::SsoGrantVo>>, AppError> {
-    let user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::unauthorized(&crate::tr!("error.auth.login_info_missing")))?;
+    let user_id: i64 = operator.user_id_i64()?;
     let grants = state.sso_service.list_user_grants(user_id).await?;
     Ok(AjaxResult::success(grants))
 }
@@ -1172,10 +1166,7 @@ pub async fn grant_revoke(
     operator: Operator,
     Path(client_id): Path<String>,
 ) -> Result<AjaxResult<()>, AppError> {
-    let user_id: i64 = operator
-        .user_id()
-        .parse()
-        .map_err(|_| AppError::unauthorized(&crate::tr!("error.auth.login_info_missing")))?;
+    let user_id: i64 = operator.user_id_i64()?;
     let client_id = client_id.trim().to_string();
     if client_id.is_empty() {
         return Err(AppError::bad_request(&crate::tr!(

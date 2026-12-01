@@ -256,7 +256,6 @@ error:
     same_password: The new password cannot be the same as the old one
     password_missing: User password field is missing
     higher_role_forbidden: Cannot operate on users with higher priority roles
-    operator_id_parse_failed: Operator user ID parse failed
     id_empty: User ID cannot be empty
     email_invalid: Invalid email format
     email_occupied: Email is already taken by another account
