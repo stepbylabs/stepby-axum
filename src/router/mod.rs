@@ -448,6 +448,21 @@ pub(crate) fn build_app_with_embedded_mode(state: Arc<AppState>, embedded_mode: 
     app.layer(tower_http::catch_panic::CatchPanicLayer::custom(
         b393_panic_to_response,
     ))
+    // b432：深翻页钳制**可见化**——页码越过 `MAX_PAGE_NUM` 时回 `x-page-num-clamped`，
+    // 让调用方知道"你拿到的是第 1000 页，不是你请求的那一页"。
+    //
+    // 为什么必须有这一条：`offset_of` 的钳制是**扫描代价上界**，语义上刻意返回边界页
+    // 而不是空集；但真机上 `pageNum=1000/2000/999999` 三个请求的 `first3` 逐字相同，
+    // 响应既无回显也无头，前端 `el-pagination` 仍按 `total` 显示 3093 页 ⇒ 界面写
+    // "第 3093 页"、表格是第 1000 页的数据。做数据核对的人会据此得出错误结论。
+    //
+    // 位置：写在 `query_normalize` 的 `.layer()` **之前**（后添加者在外层 ⇒ 它在其内层），
+    // 即先归一空值再判页码——`?pageNum=` 归一后该键消失，本层不必自己再实现一遍
+    // 空值判定（判据单一事实源仍在 `common::query_norm`）。
+    // 只对 2xx 设置：4xx/5xx 根本没走到分页查询，挂"页码被钳"只会误导。
+    .layer(axum::middleware::from_fn(
+        crate::middleware::page_num_notice_middleware,
+    ))
     // b431：查询串空值归一（`?a=` / `?a=%20` ⇒ 等同未提交）。
     //
     // 位置的两条不变式：

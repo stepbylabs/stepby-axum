@@ -183,43 +183,21 @@ impl Default for PageDomain {
     }
 }
 
-/// 游标（keyset / 深分页）参数。
-///
-/// 深分页用于避免高基数列表（操作日志 / 登录日志 / 用户）在深 OFFSET 下的线性扫描。
-/// 当携带 `last_id`（上一页最后一条主键）时，服务端改为 `PK < last_id` 过滤 +
-/// `PK DESC` 排序 + `LIMIT page_size`，返回严格递减、无重复的下一页；不携带 `last_id`
-/// 时完全走原有 `page_num/page_size` OFFSET 路径，与前端既有契约保持向后兼容。
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct PageCursor {
-    /// 上一页最后一条主键。存在即启用 keyset 深分页。
-    pub last_id: Option<i64>,
-
-    /// 每页条数（默认 10，上限 [`MAX_PAGE_SIZE`]）。
-    #[serde(default = "default_page_size")]
-    pub page_size: u64,
-}
-
-impl Default for PageCursor {
-    fn default() -> Self {
-        Self {
-            last_id: None,
-            page_size: default_page_size(),
-        }
-    }
-}
-
-impl PageCursor {
-    /// 是否启用 keyset 深分页（携带 last_id）。
-    pub fn enabled(&self) -> bool {
-        self.last_id.is_some()
-    }
-
-    /// 每页条数（已封顶）。
-    pub fn limit(&self) -> u64 {
-        self.page_size.min(MAX_PAGE_SIZE)
-    }
-}
+// b432：此处原有 `PageCursor { last_id, page_size }`（含 `enabled()`/`limit()`），
+// 但**零生产使用**——三处 keyset 列表（oper_log / logininfor / user）各自在自己的
+// 查询 DTO 里声明 `last_id: Option<i64>` 并走 `PageDomain` 取 limit，没有任何一条
+// 链路构造过它。它有两个后果：
+//
+// ① 它是"假功能"：定义了完整契约与 3 条单测，却没有任何调用方能到达（`ToSchema`
+//    也从未注册进 `docs.rs` 的 schemas），阅读者会以为"深分页有统一入口"；
+// ② 它的 `limit()` 是 `page_size.min(MAX_PAGE_SIZE)`——**下限 0**。b431 刚把
+//    [`PageDomain::limit`] 从同样的 `min` 改成 `clamp(1, ·)`（`pageSize=0` 会让
+//    `rows: []` 与 `total > 0` 同时出现，响应自相矛盾）。同一个文件里两份页大小
+//    判据，只修了有使用者的那一份，正是"修一处不是修一类"。
+//
+// 因此直接删除而不是"修好留着"：留着就得同时维护两条口径，且无人使用的那条
+// 永远得不到真机回归。真正被复用的是下面的 [`apply_keyset_filter`]（3 个调用方），
+// 它只接收 `Option<i64>`，不需要 DTO 包装。
 
 /// 将 keyset（游标）过滤应用到列表查询的共享辅助。
 ///
@@ -584,30 +562,6 @@ mod tests {
     }
 
     #[test]
-    fn page_cursor_defaults_are_sane() {
-        let c = PageCursor::default();
-        assert_eq!(c.page_size, default_page_size());
-        assert!(!c.enabled());
-        assert_eq!(c.limit(), default_page_size());
-    }
-
-    #[test]
-    fn page_cursor_clamps_page_size() {
-        let c = PageCursor {
-            page_size: MAX_PAGE_SIZE + 1,
-            ..PageCursor::default()
-        };
-        assert_eq!(c.limit(), MAX_PAGE_SIZE);
-
-        let c = PageCursor {
-            last_id: Some(42),
-            ..PageCursor::default()
-        };
-        assert!(c.enabled());
-        assert_eq!(c.limit(), default_page_size());
-    }
-
-    #[test]
     fn keyset_filter_appends_pk_lt_condition() {
         use sea_orm::ColumnTrait;
         use sea_orm::DatabaseBackend;
@@ -958,6 +912,84 @@ mod tests {
                 .any(|l| raw_page_offset_hit(l) && !l.trim_start().starts_with("//")),
             "prod_scan 的 Blank 口径必须已把注释行清空"
         );
+    }
+
+    /// b432：页大小钳制的**下限**全仓只有一个形态。
+    ///
+    /// ## 立案
+    ///
+    /// 同文件里曾有两份"页大小上限"判据：
+    /// - `PageDomain::limit`：`clamp(1, MAX_PAGE_SIZE)`（b431 真机取证后修的）；
+    /// - `PageCursor::limit`：`page_size.min(MAX_PAGE_SIZE)`——**下限 0**。
+    ///
+    /// 后者因为零生产使用而永远不会被真机回归，于是"修一处不是修一类"再一次成立：
+    /// b431 的真机证据（`pageSize=0` ⇒ 响应里 `total > 0` 而 `rows: []`，前端渲染
+    /// "共 N 条 / 本页无数据"）对它同样适用，只是没人会踩到。
+    ///
+    /// 本轮删掉了 `PageCursor`（假功能），本条把**形状**钉死：任何页大小上限都必须写成
+    /// `clamp(1, …)`。`min(…)` 形态在 `page_size == 0` 时原样返回 0，语义上等于
+    /// "允许要 0 条"，而分页响应的 `total` 与之矛盾——这不是风格问题。
+    #[test]
+    fn page_limit_clamp_always_has_lower_bound() {
+        use crate::common::prod_scan::{Scan, prod_files};
+        let files = prod_files(&Scan::default());
+        crate::common::prod_scan::require_volume(&files, 80, 20_000, "页大小钳制形状锁");
+
+        let mut hits = Vec::new();
+        let mut clamped = 0usize;
+        for f in &files {
+            for (i, line) in f.lines.iter().enumerate() {
+                if page_limit_min_shape_hit(line) {
+                    hits.push(format!("{}:{} {}", f.rel, i + 1, line.trim()));
+                }
+                if line.contains("clamp(1,") {
+                    clamped += 1;
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "页大小上限必须写成 clamp(1, …)——min(…) 在 page_size=0 时返回 0，\
+             会让响应出现 total>0 而 rows=[] 的自相矛盾（b431 真机取证）：\n{}",
+            hits.join("\n")
+        );
+        assert!(
+            clamped >= 3,
+            "全仓只数到 {clamped} 处 clamp(1, …)（预期 ≥3：PageDomain::limit / \
+             page_args_capped / 带业务上限的调用方）——扫描器或实现被回退了"
+        );
+    }
+
+    /// 判据本体：抽成函数是为了让真扫描与控制组走**同一条判据**
+    /// （本仓反复自曝"锁与夹具不同源"）。
+    fn page_limit_min_shape_hit(line: &str) -> bool {
+        line.contains(".min(MAX_PAGE_SIZE)") || line.contains("page_size.min(")
+    }
+
+    /// 控制组：判据必须能失败，且不得误伤"与页大小无关的 min"。
+    #[test]
+    fn page_limit_guard_catches_synthetic_violations_and_spares_legit_math() {
+        // 必须被抓到：两条真实历史形态 + 泛化形态
+        for src in [
+            "        self.page_size.min(MAX_PAGE_SIZE)",
+            "        let limit = page_size.min(MAX_PAGE_SIZE);",
+            "    let n = page_size.min(cap);",
+        ] {
+            assert!(
+                page_limit_min_shape_hit(src),
+                "下限 0 的钳制形态必须被抓到: {src}"
+            );
+        }
+        // 不得误伤：真正的 min 用法（与页大小无关）
+        for src in [
+            "        let limit = page_size.clamp(1, MAX_PAGE_SIZE);",
+            "        let limit = page_size.clamp(1, max_page_size.max(1));",
+            "        let used = tokens.min(capacity);",
+            "        let n = remaining.min(512);",
+            "        let x = self.page_size.max(1);",
+        ] {
+            assert!(!page_limit_min_shape_hit(src), "不得误伤合法写法: {src}");
+        }
     }
 
     /// `page_args` 与 `offset_of` 必须**同源**：limit 先封顶、offset 再按封顶值算。
