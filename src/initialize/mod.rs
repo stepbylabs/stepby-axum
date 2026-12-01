@@ -264,6 +264,13 @@ impl AppInitializer {
             .await
             .map_err(|e| anyhow::anyhow!("初始化 sys_user.country_code 列失败: {}", e))?;
 
+        // 3.1.2 b430：账号手机号存量归一（国内号码 + ISO 地区码）。
+        // 存量库不跑 Migrator::up，脏数据只能靠启动兜底修；漏这一步
+        // `country_code='86'` 的账号会一直"带手机号保存必 400"。
+        ensure_user_phone_canonicalized(&db)
+            .await
+            .map_err(|e| anyhow::anyhow!("归一 sys_user 手机号存量失败: {}", e))?;
+
         // 3.1.1 v5-N2 Phase 2：幂等确保 sys_user 含 tenant_id 列（登录 JWT tid 数据源；
         // 存量库启动不跑 Migrator::up，m20260924_000005 由 migration 负责全新库）
         ensure_user_tenant_id_column(&db)

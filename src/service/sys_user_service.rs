@@ -20,7 +20,9 @@ use ts_rs::TS;
 use utoipa::{IntoParams, ToSchema};
 
 use crate::common::constants::SUPER_ADMIN_USER_ID;
-use crate::common::contact::{is_valid_email, validate_phone_by_region};
+use crate::common::contact::{
+    DEFAULT_PHONE_REGION, PhoneUpdate, is_valid_email, normalize_phone_update,
+};
 use crate::common::custom_scope::{self, CustomCondition};
 use crate::common::error::ServiceError;
 use crate::common::i18n::pick_owned;
@@ -596,7 +598,13 @@ pub fn resolve_import_target(
 }
 
 /// 结构级校验（纯函数，不触库）；返回 Err(错误文案) 表示该行不通过
-pub fn validate_import_row(row: &ImportUserRow) -> Result<(), String> {
+///
+/// b430：参数从 `&ImportUserRow` 改为 `&mut`——手机号要在这里**就归一成写库形态**
+/// 写回该行，而不是到写入段再算一遍（两次算法一定会漂移）。
+/// 同时补上**列宽**判据：旧实现对 `nick_name` 只判非空、对 `email` 只判格式，
+/// 而两列列宽是 30 / 50——真机导入 68 字邮箱与 40 字姓名时
+/// **200 通过并完整落库**（SQLite 不拦，MySQL 1406 / PG 22001 会 500）。
+pub fn validate_import_row(row: &mut ImportUserRow) -> Result<(), String> {
     let login = row.login_name.trim();
     if login.is_empty() {
         return Err(crate::tr!("error.user.import_login_required").to_string());
@@ -613,15 +621,36 @@ pub fn validate_import_row(row: &ImportUserRow) -> Result<(), String> {
     if row.nick_name.trim().is_empty() {
         return Err(crate::tr!("error.user.import_nick_required").to_string());
     }
-    if let Some(p) = row.phonenumber.as_deref().filter(|p| !p.trim().is_empty())
-        && let Err(e) = validate_phone_by_region(&Some(p.to_string()), &None)
-    {
-        return Err(e.message);
+    // 列宽 30（`sys_user.nick_name` varchar(30)）：按**字符**数判，不是字节数
+    let nick_len = row.nick_name.trim().chars().count();
+    if nick_len > USER_NICK_MAX_CHARS {
+        return Err(crate::tr!(
+            "error.user.import_nick_length",
+            max = USER_NICK_MAX_CHARS,
+            len = nick_len
+        )
+        .to_string());
     }
-    if let Some(e) = row.email.as_deref().filter(|e| !e.trim().is_empty())
-        && !is_valid_email(e.trim())
-    {
-        return Err(crate::tr!("error.user.email_invalid").to_string());
+    // 手机号：归一化（校验 + 抽国内号码 + 按列宽拒收）并**写回该行**。
+    // 导入表格没有「国家/地区」列，因此按缺省地区判（与手动新增时不选区域同一语义）。
+    match normalize_phone_update(row.phonenumber.as_deref(), Some(DEFAULT_PHONE_REGION)) {
+        Ok(PhoneUpdate::Set { national, .. }) => row.phonenumber = Some(national),
+        Ok(_) => row.phonenumber = None,
+        Err(e) => return Err(e.message),
+    }
+    if let Some(e) = row.email.as_deref().filter(|e| !e.trim().is_empty()) {
+        if !is_valid_email(e.trim()) {
+            return Err(crate::tr!("error.user.email_invalid").to_string());
+        }
+        let len = e.trim().chars().count();
+        if len > USER_EMAIL_MAX_CHARS {
+            return Err(crate::tr!(
+                "error.user.import_email_length",
+                max = USER_EMAIL_MAX_CHARS,
+                len = len
+            )
+            .to_string());
+        }
     }
     // 性别/状态：解析阶段只做了归一，看不懂的值必须在这里变成**该行的显式错误**
     //（旧实现把未知状态落成"启用"、未知性别落成"未知"，整批静默错值）。
@@ -643,6 +672,15 @@ pub fn validate_import_row(row: &ImportUserRow) -> Result<(), String> {
 fn clamp_like_param(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().chars().take(50).collect())
 }
+
+/// `sys_user.nick_name` 的声明列宽（varchar(30)）。
+///
+/// 由 `tests::user_columns_width_match_constants` 与迁移 DDL 对账——
+/// 改列宽必须同时改这里，否则导入校验会放行超宽值。
+pub const USER_NICK_MAX_CHARS: usize = 30;
+
+/// `sys_user.email` 的声明列宽（varchar(50)），同 `USER_NICK_MAX_CHARS`。
+pub const USER_EMAIL_MAX_CHARS: usize = 50;
 
 /// 用户分页查询 DTO
 #[derive(Debug, Clone, Deserialize, ToSchema, IntoParams)]
@@ -1537,8 +1575,9 @@ impl SysUserService {
     ) -> Result<(), ServiceError> {
         crate::common::i18n::validate(&dto)?;
 
-        // G18：按国家/地区校验手机号（方案 D 多地区化）
-        validate_phone_by_region(&dto.phonenumber, &dto.country_code)?;
+        // G18 + b430：手机号写入边界归一化（三态语义同 `edit_user`）。
+        let phone_update =
+            normalize_phone_update(dto.phonenumber.as_deref(), dto.country_code.as_deref())?;
 
         // R6-VAL-16：性别归一化 + 枚举校验（空串/空白 ⇒ 视为未提供，不修改）
         let normalized_sex = normalize_sex(dto.sex.clone())?;
@@ -1568,14 +1607,23 @@ impl SysUserService {
             .email
             .as_deref()
             .is_none_or(|v| existing.email.as_deref() == Some(v));
-        let phone_same = dto
-            .phonenumber
-            .as_deref()
-            .is_none_or(|v| existing.phonenumber.as_deref() == Some(v));
-        let country_same = dto
-            .country_code
-            .as_deref()
-            .is_none_or(|v| existing.country_code.as_deref() == Some(v));
+        // b430：短路比对必须看**归一化后的目标值**——拿原始入参比会把
+        // `+8613800138000` 与库里的 `13800138000` 判成"有变化"（每次保存都写一次无用 UPDATE），
+        // 反过来清空（目标 NULL）在旧比对里恒为"有变化"，也无法识别"本来就是空"。
+        let (phone_target, region_target): (Option<Option<String>>, Option<Option<String>>) =
+            match &phone_update {
+                PhoneUpdate::Absent => (None, None),
+                PhoneUpdate::Clear => (Some(None), Some(None)),
+                PhoneUpdate::Set { national, region } => {
+                    (Some(Some(national.clone())), Some(Some(region.clone())))
+                }
+            };
+        let phone_same = phone_target
+            .as_ref()
+            .is_none_or(|v| existing.phonenumber.as_deref() == v.as_deref());
+        let country_same = region_target
+            .as_ref()
+            .is_none_or(|v| existing.country_code.as_deref() == v.as_deref());
         let sex_same = normalized_sex
             .as_deref()
             .is_none_or(|v| existing.sex.as_deref() == Some(v));
@@ -1591,11 +1639,11 @@ impl SysUserService {
         if let Some(ref email) = dto.email {
             am.email = Set(Some(email.clone()));
         }
-        if let Some(ref phone) = dto.phonenumber {
-            am.phonenumber = Set(Some(phone.clone()));
+        if let Some(v) = &phone_target {
+            am.phonenumber = Set(v.clone());
         }
-        if let Some(ref cc) = dto.country_code {
-            am.country_code = Set(Some(cc.clone()));
+        if let Some(v) = &region_target {
+            am.country_code = Set(v.clone());
         }
         if let Some(sex) = normalized_sex {
             am.sex = Set(Some(sex));
@@ -2004,8 +2052,17 @@ impl SysUserService {
         crate::utils::ensure_id_list_len(dto.post_ids.as_ref().map_or(0, Vec::len))?;
         crate::utils::ensure_id_list_len(dto.dept_ids.as_ref().map_or(0, Vec::len))?;
 
-        // G18：按国家/地区校验手机号（方案 D 多地区化）
-        validate_phone_by_region(&dto.phonenumber, &dto.country_code)?;
+        // G18 + b430：手机号在**写入边界**归一化（校验 + 抽国内号码 + 按列宽拒收）。
+        // 只调 `validate_phone_by_region` 是「校验通过就地写原值」，而原值可以是
+        // `+8613800138000`（14 字）⇒ 落进 `varchar(11)`。见 `contact::normalize_phone_update`。
+        let (phone_value, region_value) = match normalize_phone_update(
+            dto.phonenumber.as_deref(),
+            dto.country_code.as_deref(),
+        )? {
+            PhoneUpdate::Set { national, region } => (Some(national), Some(region)),
+            // 新建时「没填」与「显式清空」等价：两列都留空
+            PhoneUpdate::Absent | PhoneUpdate::Clear => (None, None),
+        };
 
         // R6-VAL-16/17：性别 / 状态（DTO 上为 garde(skip) 自由字符串）必须归一化 + 枚举校验，
         // 否则 `"9"` / `""` 会直接落库（空串与 NULL 混用、非法枚举破坏后续口径）。
@@ -2093,8 +2150,8 @@ impl SysUserService {
                 user_am.user_name = Set(dto.user_name.clone());
                 user_am.nick_name = Set(dto.nick_name.clone());
                 user_am.email = Set(dto.email.clone());
-                user_am.phonenumber = Set(dto.phonenumber.clone());
-                user_am.country_code = Set(dto.country_code.clone());
+                user_am.phonenumber = Set(phone_value.clone());
+                user_am.country_code = Set(region_value.clone());
                 // R6-VAL-16/17：已归一化 + 枚举校验（见函数头部 helper）
                 user_am.sex = Set(normalized_sex.clone());
                 user_am.password = Set(Some(hashed.clone()));
@@ -2253,8 +2310,11 @@ impl SysUserService {
         crate::utils::ensure_id_list_len(dto.post_ids.as_ref().map_or(0, Vec::len))?;
         crate::utils::ensure_id_list_len(dto.dept_ids.as_ref().map_or(0, Vec::len))?;
 
-        // G18：按国家/地区校验手机号（方案 D 多地区化）
-        validate_phone_by_region(&dto.phonenumber, &dto.country_code)?;
+        // G18 + b430：手机号写入边界归一化（三态：未提交 / 显式清空 / 设值）。
+        // 旧实现把 `Some("")`（用户清空输入框）当非法号码 400 ⇒ **填过一次就再也删不掉**；
+        // 且 `+8613800138000` 会原样写进 `varchar(11)`。
+        let phone_update =
+            normalize_phone_update(dto.phonenumber.as_deref(), dto.country_code.as_deref())?;
 
         // R6-VAL-16/17：性别 / 状态归一化 + 枚举校验（`None` = 不修改，空串视为未提供）
         let normalized_sex = normalize_sex(dto.sex.clone())?;
@@ -2388,11 +2448,17 @@ impl SysUserService {
                 if let Some(ref email) = dto.email {
                     am.email = Set(Some(email.clone()));
                 }
-                if let Some(ref phone) = dto.phonenumber {
-                    am.phonenumber = Set(Some(phone.clone()));
-                }
-                if let Some(ref cc) = dto.country_code {
-                    am.country_code = Set(Some(cc.clone()));
+                // b430：三态显式落地。`Clear` 必须**真的写 NULL**，否则「清空号码」在库里没有任何痕迹
+                match &phone_update {
+                    PhoneUpdate::Absent => {}
+                    PhoneUpdate::Clear => {
+                        am.phonenumber = Set(None);
+                        am.country_code = Set(None);
+                    }
+                    PhoneUpdate::Set { national, region } => {
+                        am.phonenumber = Set(Some(national.clone()));
+                        am.country_code = Set(Some(region.clone()));
+                    }
                 }
                 if let Some(sex) = normalized_sex.clone() {
                     am.sex = Set(Some(sex));
@@ -3404,8 +3470,8 @@ impl SysUserService {
         let mut valid_rows: Vec<ImportUserRow> = Vec::new();
 
         // 阶段 1：结构校验（纯函数，不触库）
-        for row in parsed {
-            if let Err(e) = validate_import_row(&row) {
+        for mut row in parsed {
+            if let Err(e) = validate_import_row(&mut row) {
                 error_list.push(ImportErrorItem {
                     row_num: row.row_num,
                     error: e,
@@ -3800,7 +3866,14 @@ impl SysUserService {
                                     tenant_id: Set(p.tenant_id),
                                     user_name: Set(p.user_name),
                                     nick_name: Set(p.nick_name),
-                                    phonenumber: Set(p.phonenumber),
+                                    phonenumber: Set(p.phonenumber.clone()),
+                                    // b430：导入表没有地区列，手机号按缺省地区（CN）解释
+                                    // ⇒ 地区一并落库，否则这行是「有号码没区码」的半截状态
+                                    country_code: Set(
+                                        p.phonenumber
+                                            .as_ref()
+                                            .map(|_| DEFAULT_PHONE_REGION.to_string()),
+                                    ),
                                     email: Set(p.email),
                                     sex: Set(p.sex),
                                     password: Set(Some(hashed.clone())),
@@ -3828,7 +3901,12 @@ impl SysUserService {
                                 dept_id: Set(p.dept_id),
                                 tenant_id: Set(p.tenant_id),
                                 nick_name: Set(p.nick_name),
-                                phonenumber: Set(p.phonenumber),
+                                phonenumber: Set(p.phonenumber.clone()),
+                                country_code: Set(
+                                    p.phonenumber
+                                        .as_ref()
+                                        .map(|_| DEFAULT_PHONE_REGION.to_string()),
+                                ),
                                 email: Set(p.email),
                                 sex: Set(p.sex),
                                 status: Set(Some(p.status)),
@@ -4282,7 +4360,7 @@ mod tests {
         assert_eq!(parsed[0].status, "1", "Disabled 必须归为停用");
         assert!(parsed[0].invalid_sex_value.is_none());
         assert!(parsed[0].invalid_status_value.is_none());
-        assert!(validate_import_row(&parsed[0]).is_ok());
+        assert!(validate_import_row(&mut parsed.clone()[0]).is_ok());
     }
 
     /// 看不懂的取值必须变成**该行显式错误**，不得静默落默认（未知性别/启用）。
@@ -4309,9 +4387,10 @@ mod tests {
             ],
         ];
         let parsed = parse_import_rows(&rows).expect("表头合法");
-        let e1 = validate_import_row(&parsed[0]).expect_err("非法性别必须报错");
+        let e1 = validate_import_row(&mut parsed.clone()[0]).expect_err("非法性别必须报错");
         assert!(e1.contains("gibberish-sex"), "错误要点名原文: {e1}");
-        let e2 = validate_import_row(&parsed[1]).expect_err("非法状态必须报错");
+        let mut p1 = parsed[1].clone();
+        let e2 = validate_import_row(&mut p1).expect_err("非法状态必须报错");
         assert!(e2.contains("gibberish-status"), "错误要点名原文: {e2}");
     }
 
@@ -4323,17 +4402,17 @@ mod tests {
             ("合法_名", "张三"), // 含非法字符（中文/点）
         ];
         for (login, nick) in cases {
-            let r = row(login, nick, "", "", "", "", "");
-            assert!(validate_import_row(&r).is_err(), "应拒绝 login={login}");
+            let mut r = row(login, nick, "", "", "", "", "");
+            assert!(validate_import_row(&mut r).is_err(), "应拒绝 login={login}");
         }
         // 缺昵称
-        let r = row("zhangsan", "", "", "", "", "", "");
-        assert!(validate_import_row(&r).is_err());
+        let mut r = row("zhangsan", "", "", "", "", "", "");
+        assert!(validate_import_row(&mut r).is_err());
     }
 
     #[test]
     fn validate_import_row_accepts_valid_and_rejects_bad_phone_email() {
-        let ok = row(
+        let mut ok = row(
             "zhangsan",
             "张三",
             "研发部",
@@ -4342,13 +4421,95 @@ mod tests {
             "男",
             "0",
         );
-        assert!(validate_import_row(&ok).is_ok());
+        assert!(validate_import_row(&mut ok).is_ok());
+        // b430：合法号码在这里就被归一成**国内号码**（写库形态），
+        // 而不是保留 `+86…` 之类会撑破 varchar(11) 的原值。
+        assert_eq!(ok.phonenumber.as_deref(), Some("13800138000"));
 
-        let bad_phone = row("lisi", "李四", "", "not-a-phone", "", "", "0");
-        assert!(validate_import_row(&bad_phone).is_err());
+        let mut bad_phone = row("lisi", "李四", "", "not-a-phone", "", "", "0");
+        assert!(validate_import_row(&mut bad_phone).is_err());
 
-        let bad_email = row("wangwu", "王五", "", "", "not-an-email", "", "0");
-        assert!(validate_import_row(&bad_email).is_err());
+        let mut bad_email = row("wangwu", "王五", "", "", "not-an-email", "", "0");
+        assert!(validate_import_row(&mut bad_email).is_err());
+    }
+
+    /// b430：三个列宽常量必须等于迁移里的 DDL 字面量。
+    ///
+    /// 为什么需要这把锁：`varchar(N)` 在 SQLite 上只是**类型亲和性**，写超长一声不吭
+    /// ⇒ "常量与 schema 脱钩"在任何本地测试里都看不出来（b429 的教训在列宽腿里已记）。
+    /// 本锁把三个常量钉在迁移源码的 `string_len(N)` 上：改列宽必须同时改常量，
+    /// 否则校验按旧上限放行、写入侧按新上限拒收（或反之）——两处各自"正确"却互相矛盾。
+    #[test]
+    fn user_column_widths_match_migration_ddl() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("migration/src/migrations/m20250711_000001_init.rs");
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("读不到 {}：{e}", path.display()));
+        // 逐列：`ColumnDef::new(Alias::new("<col>"))` 紧跟 `.string_len(<N>)`
+        for (col, want) in [
+            ("nick_name", USER_NICK_MAX_CHARS),
+            ("email", USER_EMAIL_MAX_CHARS),
+            ("phonenumber", crate::common::contact::USER_PHONE_MAX_CHARS),
+        ] {
+            let needle = format!(
+                "ColumnDef::new(Alias::new(\"{col}\"))\n                        .string_len({want})"
+            );
+            assert!(
+                src.contains(&needle),
+                "迁移里 `{col}` 的列宽与常量不符（期望 string_len({want})）——\
+                 列宽变了就必须同步常量，否则校验放行、写入被严格方言拒收"
+            );
+        }
+    }
+
+    /// b430（导入链的**列宽**判据）：`nick_name` 30 / `email` 50 是列宽，
+    /// 旧实现只判"非空"与"格式" ⇒ 真机 40 字姓名 + 68 字邮箱 **200 通过并完整落库**。
+    /// 这里逐列钉住上限与
+    /// "按字符数不是字节数"（中文姓名 30 个汉字 = 90 字节，按字节判会误拒）。
+    #[test]
+    fn import_row_enforces_column_widths_by_chars() {
+        let mut at_limit = row(
+            "zhangsan",
+            &"名".repeat(USER_NICK_MAX_CHARS),
+            "",
+            "",
+            &format!("{}@e.com", "a".repeat(USER_EMAIL_MAX_CHARS - 6)),
+            "",
+            "0",
+        );
+        // 邮箱恰好 50 字符（44 + 6）
+        assert_eq!(
+            at_limit.email.as_deref().map(|e| e.chars().count()),
+            Some(USER_EMAIL_MAX_CHARS)
+        );
+        assert!(
+            validate_import_row(&mut at_limit).is_ok(),
+            "恰好等于列宽必须放行（上限是闭区间）"
+        );
+
+        let mut long_nick = row(
+            "zhangsan",
+            &"名".repeat(USER_NICK_MAX_CHARS + 1),
+            "",
+            "",
+            "",
+            "",
+            "0",
+        );
+        let e = validate_import_row(&mut long_nick).expect_err("超宽姓名必须报错");
+        assert!(e.contains("31"), "错误要点名实长: {e}");
+
+        let mut long_email = row(
+            "zhangsan",
+            "张三",
+            "",
+            "",
+            &format!("{}@e.com", "a".repeat(USER_EMAIL_MAX_CHARS - 5)),
+            "",
+            "0",
+        );
+        let e = validate_import_row(&mut long_email).expect_err("超宽邮箱必须报错");
+        assert!(e.contains("51"), "错误要点名实长: {e}");
     }
 
     // ---------- 字段级权限 M1：PII 掩码三口径（纯函数单测） ----------

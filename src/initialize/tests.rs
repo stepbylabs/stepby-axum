@@ -717,6 +717,148 @@ mod scim_group_backfill_tests {
 }
 
 #[cfg(test)]
+mod data_migration_fallback_lock_tests {
+    //! 「数据迁移 ↔ 启动兜底」棘轮锁（b430）。
+    //!
+    //! ## 立案
+    //!
+    //! 本仓架构约定：**存量库启动不跑 `Migrator::up`**（见 `run_migrator_if_fresh_db` 的三态判据）。
+    //! 于是存在一个只能靠"人记得"来保证的缺口：
+    //!
+    //! - **DDL 迁移**漏兜底 ⇒ `schema_equivalence_lock_tests` 会红（库 A/库 B 指纹不一致）。
+    //! - **数据迁移**（`UPDATE` / `DELETE FROM` 已有行）漏兜底 ⇒ **没有任何判据会红**：
+    //!   全新库跑迁移、结果正确；老部署静默不执行，脏数据永远留着。
+    //!
+    //! b430 就是这样撞上的：`m20261201_000001_user_phone_canonicalize` 写完、编译通过、
+    //! 单测绿——真机启动却打印"跳过 Migrator::up"，那条归一在**运行的库上根本没跑**。
+    //! 若不查这一步，修复等于只对"今天新装的库"生效。
+    //!
+    //! ## 判据（棘轮，不是全量重跑）
+    //!
+    //! 只约束 `CUTOFF` 之后新增的迁移：含 `UPDATE` / `DELETE FROM` 的迁移必须在本表登记，
+    //! 并二选一：
+    //! - 给出启动兜底函数名 ⇒ 断言 `mod.rs` 的 `run()` 里**确实调用了它**（写错名字即红）；
+    //! - 显式声明为"纯迁移"（`""`）⇒ 作者必须回答"为什么老部署不需要这条变更"。
+    //!
+    //! 为什么是棘轮而不是全量：138 个迁移里有 40 个含数据变更，多数是菜单种子，
+    //! 其兜底由 `ensure_*_menu` 一族承担且已被上面的 schema 等价性锁覆盖。
+    //! 一次性为它们补登记只会制造一张 40 行、没人读的清单。
+    const CUTOFF: &str = "m20261201_000001";
+
+    /// `(迁移名, 启动兜底函数名；`""` = 显式判定为纯迁移)`
+    const REGISTER: &[(&str, &str)] = &[(
+        // 手机号存量归一：`country_code='86'` 与 `+86…` 撑破 varchar(11)。
+        // 兜底函数与迁移共用 `mig::backfill_statements()`（单一事实源）。
+        "m20261201_000001_user_phone_canonicalize",
+        "ensure_user_phone_canonicalized",
+    )];
+
+    /// 取"非 `down()` 部分"：到 `async fn down(` 为止（找不到就整篇）。
+    ///
+    /// **为什么不从 `fn up(` 起算**：本仓允许把 SQL 抽成 `pub fn xxx_statements()`
+    /// 供迁移与启动兜底共用（b430 的 `backfill_statements` 就是），此时 `up()` 体里
+    /// 只有一个 `for sql in ...`，按"从 up 起算"采集会把它看成"不改数据" ⇒
+    /// 采集面塌陷、判据恒绿（b427 的同一教训：判据假设了某一种排版）。
+    fn data_sql_scope(src: &str) -> &str {
+        match src.find("async fn down(") {
+            Some(i) => &src[..i],
+            None => src,
+        }
+    }
+
+    fn mutates_rows(body: &str) -> bool {
+        body.contains("UPDATE ") || body.contains("DELETE FROM ")
+    }
+
+    #[test]
+    fn data_migrations_must_declare_a_startup_fallback() {
+        let run_src = include_str!(concat!("mod.rs"));
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migration/src/migrations");
+
+        let mut unregistered = Vec::new();
+        let mut checked = 0usize;
+        for entry in std::fs::read_dir(&dir).expect("读不到 migration 目录（路径变了？锁要同步）")
+        {
+            let path = entry.expect("目录项读取失败").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            // 棘轮：只约束 CUTOFF（含）之后新增的迁移
+            if !name.starts_with('m') || name.as_str() < CUTOFF {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).expect("迁移源读取失败");
+            if !mutates_rows(data_sql_scope(&src)) {
+                continue;
+            }
+            checked += 1;
+            match REGISTER.iter().find(|(m, _)| *m == name) {
+                Some((_, fallback)) if !fallback.is_empty() => {
+                    let call = format!("{fallback}(&db)");
+                    assert!(
+                        run_src.contains(&call),
+                        "{name} 登记了启动兜底 `{fallback}`，但 `initialize::mod.rs` 的 run() 里找不到 `{call}`\n\
+                         —— 要么把兜底接进 run()，要么改登记（写错函数名与\"没接\"是同一后果）"
+                    );
+                }
+                // 显式判定为纯迁移：作者已回答"老部署为什么不需要它"
+                Some(_) => {}
+                None => unregistered.push(name),
+            }
+        }
+
+        assert!(
+            unregistered.is_empty(),
+            "以下**数据迁移**没有在 REGISTER 里登记启动兜底：{unregistered:?}\n\
+             存量库不跑 Migrator::up，数据迁移在老部署上永远不会执行——\n\
+             请二选一：① 写一个 `ensure_*` 幂等兜底并登记；② 显式填 \"\" 并在注释里说明理由"
+        );
+        assert!(
+            checked >= 1,
+            "采集面塌了：CUTOFF 之后一个含数据变更的迁移都没扫到（路径/判据与源码形态失配）"
+        );
+    }
+
+    /// 判据自身的正反控制：`mutates_rows` 必须能分辨"改数据"与"只建表"。
+    #[test]
+    fn mutates_rows_detects_only_data_changes() {
+        assert!(mutates_rows("UPDATE sys_user SET a = 1"));
+        assert!(mutates_rows("DELETE FROM sys_log WHERE id = 1"));
+        assert!(!mutates_rows(
+            "ALTER TABLE sys_user ADD COLUMN x VARCHAR(8)"
+        ));
+        assert!(!mutates_rows("INSERT INTO sys_menu VALUES (1)"));
+    }
+
+    /// `data_sql_scope` 不得把 `down()` 里的数据变更算进来。
+    #[test]
+    fn data_sql_scope_stops_before_down() {
+        let src = "async fn up(&self) { let _ = 1; }\nasync fn down(&self) { DELETE FROM t }";
+        assert!(
+            !mutates_rows(data_sql_scope(src)),
+            "down 里的 DELETE 不算本次迁移的数据变更"
+        );
+    }
+
+    /// 控制组：SQL 抽成独立函数（b430 的真实形态）也必须被采集到。
+    #[test]
+    fn data_sql_outside_up_is_still_detected() {
+        let src = "pub fn stmts() -> Vec<String> { vec![\"UPDATE t SET a = 1\".into()] }\n\
+                   async fn up(&self) { for s in stmts() { let _ = s; } }\n\
+                   async fn down(&self) {}";
+        assert!(
+            mutates_rows(data_sql_scope(src)),
+            "把 SQL 抽到 helper 里是最容易被漏采的形态"
+        );
+    }
+}
+
+#[cfg(test)]
 mod schema_equivalence_lock_tests {
     //! 「迁移 ↔ initialize 兜底」schema 等价性总锁。
     //!
@@ -835,6 +977,8 @@ mod schema_equivalence_lock_tests {
         let upload_cfg = UploadConfig::default();
         // 3.1 G18：sys_user.country_code
         ensure_user_country_code_column(db).await?;
+        // 3.1.2 b430：手机号存量归一（数据兜底，与 mod.rs 逐字同口径同顺序）
+        ensure_user_phone_canonicalized(db).await?;
         // 3.1.1 v5-N2 Phase 2：sys_user.tenant_id
         ensure_user_tenant_id_column(db).await?;
         // 3.1.3 v5-D12：sys_user.scim_external_id（mod.rs 内联兜底，逐字同口径）
@@ -1946,6 +2090,9 @@ mod schema_equivalence_lock_tests {
         const NON_SCHEMA_EXEMPT: &[&str] = &["ensure_sqlite_parent_dir"];
         let harness_covers: &[&str] = &[
             "ensure_user_country_code_column",
+            // b430：手机号存量归一（数据兜底；空库上是 no-op，因此不改变 schema 指纹，
+            // 但仍须在此登记——否则"生产编排多了个兜底"这件事在等价性总锁里不可见）
+            "ensure_user_phone_canonicalized",
             "ensure_user_tenant_id_column",
             "ensure_platform_dept_leaders",
             "ensure_task_operator_id_column",

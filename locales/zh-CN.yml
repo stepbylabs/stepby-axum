@@ -248,6 +248,7 @@ error:
     not_found_by_id: "用户 ID=%{id} 不存在"
     name_duplicate: 用户名不能重复
     phone_invalid: 手机号格式不正确（请检查国家/地区代码）
+    phone_too_long: "手机号过长：去掉国家码后为 %{len} 位，上限 %{max} 位"
     admin_disable_forbidden: 不允许停用超级管理员
     admin_role_forbidden: 不允许修改超级管理员的角色绑定
     admin_post_forbidden: 不允许修改超级管理员的岗位绑定
@@ -266,6 +267,8 @@ error:
     import_login_length: 登录名称长度需为 2-30 个字符
     import_login_format: 登录名称仅允许字母、数字、下划线
     import_nick_required: 用户姓名不能为空
+    import_nick_length: "用户姓名过长：%{len} 个字符，上限 %{max} 个字符"
+    import_email_length: "邮箱过长：%{len} 个字符，上限 %{max} 个字符"
     import_sex_invalid: 性别取值非法：%{value}（可选：男/女/未知，或 0/1/2，或 Male/Female/Unknown）
     import_status_invalid: 状态取值非法：%{value}（可选：正常/停用，或 0/1，或 Enabled/Disabled）
     import_dept_not_found: "部门「%{name}」不存在"

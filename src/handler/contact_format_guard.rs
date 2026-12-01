@@ -27,8 +27,14 @@
 //!    （收件邮箱宽松语义 + 跨仓契约的家）。同名定义出现在别处即红。
 //! ② **写入口接线按次数**：dept add/edit 接 `validate_phone_by_region`、
 //!    tenant add/edit 接 `ensure_contact_email` + `ensure_contact_phone_len`、
-//!    user profile/add/edit/import 四处接 `validate_phone_by_region`（import 同一
+//!    user profile/add/edit/import 四处接 `normalize_phone_update`（import 同一
 //!    函数内接 `is_valid_email`）——少则有人删了校验，多则新入口没回来登记。
+//!
+//!    **b430 为什么从 `validate_phone_by_region` 换成 `normalize_phone_update`**：
+//!    前者只答"这个号码合法吗"，不答"写进 `varchar(11)` 会不会破契约"——
+//!    真机 `+8613800138000`（14 字）通过校验并被原样写库。归一化里**包含**校验
+//!    （内部走同一个 `is_valid_phone`），因此换成它对判据是加强而不是放宽；
+//!    同时它承担"清空 = 落 NULL"的三态语义，这是旧入口完全没有的边界。
 //! ③ **闭合腿**：全仓生产码调用这三个共享入口而未登记 ⇒ 新写入口没回答
 //!    "联系方式边界是哪条语义"。
 
@@ -102,29 +108,42 @@ mod contact_format_guard_lock {
             "ensure_contact_phone_len",
             1,
         ),
+        // b430：租户初始化**同时**写 `sys_user` 的管理员账号手机号
+        // （账号手机号语义 ≠ 上面的自由联系文本 contact_phone），
+        // 因此也要走归一化入口——否则它会绕过"国内号码 + 地区码"的写入口径，
+        // 正是它曾把 `country_code` 写成拨号前缀 `"86"`。
+        (
+            "src/service/sys_tenant_service.rs",
+            "pub async fn add(",
+            "normalize_phone_update",
+            1,
+        ),
         // user：账号手机号/邮箱四入口（profile/add/edit/Excel 导入）
+        // b430：手机号在写入口**归一成写库形态**（国内号码 + 地区码），
+        // 因此 needle 是 `normalize_phone_update` 而不是只做校验的
+        // `validate_phone_by_region`（后者通过不等于存得下，见模块文档）。
         (
             "src/service/sys_user_service.rs",
             "pub async fn update_profile(",
-            "validate_phone_by_region",
+            "normalize_phone_update",
             1,
         ),
         (
             "src/service/sys_user_service.rs",
             "pub async fn add_user(",
-            "validate_phone_by_region",
+            "normalize_phone_update",
             1,
         ),
         (
             "src/service/sys_user_service.rs",
             "pub async fn edit_user(",
-            "validate_phone_by_region",
+            "normalize_phone_update",
             1,
         ),
         (
             "src/service/sys_user_service.rs",
             "pub fn validate_import_row(",
-            "validate_phone_by_region",
+            "normalize_phone_update",
             1,
         ),
         (
@@ -219,6 +238,7 @@ mod contact_format_guard_lock {
     fn shared_entry_calls_are_all_registered() {
         for needle in [
             "::validate_phone_by_region(",
+            "normalize_phone_update(",
             "::ensure_contact_email(",
             "::ensure_contact_phone_len(",
         ] {

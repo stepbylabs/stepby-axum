@@ -377,6 +377,56 @@ pub(crate) async fn ensure_user_country_code_column(db: &DatabaseConnection) -> 
     Ok(())
 }
 
+/// 幂等归一账号手机号的存量形态（等价迁移 `m20261201_000001_user_phone_canonicalize`）。
+///
+/// ## 为什么必须有这个兜底（而不是只写迁移）
+///
+/// 本仓架构约定：**存量库启动不跑 `Migrator::up`**（见 `run_migrator_if_fresh_db` 的三态判据）。
+/// 迁移只服务全新库与部署动作；老部署里的脏数据只能靠启动期幂等兜底修。
+/// 漏了这一步，`+8613800138000` 会永远躺在 `varchar(11)` 里，而
+/// `country_code='86'` 的租户管理员**带手机号保存个人资料永远 400**。
+///
+/// ## 单一事实源
+///
+/// 语句只在迁移文件的 [`backfill_statements`] 里定义，本函数逐条执行同一份——
+/// 与 `initialize/ledger.rs` 的纪律一致（"漂移物理不可能"）。
+///
+/// ## 幂等与成本
+///
+/// 先跑一条廉价探针 `NEEDS_FIX_PROBE`：没有"显然该归一"的行就整段跳过。
+/// 不能省这一步去无条件跑 19 条 UPDATE —— `sys_user` 的 `country_code`/`phonenumber`
+/// 都没有索引，无条件跑就是每次启动 19 次全表扫。
+pub(crate) async fn ensure_user_phone_canonicalized(db: &DatabaseConnection) -> anyhow::Result<()> {
+    // 未建表（全新库由 migration 负责）⇒ 没事可做
+    if !sso_table_exists(db, "sys_user").await? {
+        return Ok(());
+    }
+    // `country_code` 列可能还不存在（它自己的兜底在本函数之前跑，但顺序不能假设）
+    if !sso_has_column(db, "sys_user", "country_code").await? {
+        return Ok(());
+    }
+
+    use migration::m20261201_000001_user_phone_canonicalize as mig;
+    let backend = db.get_database_backend();
+
+    // 探针走迁移侧的唯一实现（内部 `crate::probe_count`）：读不出来就上抛，
+    // **不得折成 0**——那会把一次探测故障读成"没有要修的行"，修复静默跳过。
+    if !mig::needs_backfill(db).await? {
+        return Ok(());
+    }
+
+    let statements = mig::backfill_statements();
+    for sql in &statements {
+        db.execute_raw(Statement::from_string(backend, sql.clone()))
+            .await?;
+    }
+    tracing::info!(
+        statements = statements.len(),
+        "账号手机号存量已归一（国内号码 + ISO 地区码，等价 m20261201_000001）"
+    );
+    Ok(())
+}
+
 /// 幂等确保 `sys_role` 含 `custom_sql` 列（等价迁移 m20260819_000005_add_role_custom_sql，
 /// 自定义数据权限的白名单列条件片段）。
 /// 缺此兜底时：极老存量库（该迁移之前）实体 SELECT 带 custom_sql ⇒ 角色

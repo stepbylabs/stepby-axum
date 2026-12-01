@@ -139,3 +139,4 @@ pub mod m20261126_000001_op_recording_run_query_idx;
 pub mod m20261126_000002_oper_log_user_agent;
 pub mod m20261129_000001_order_num_clamp;
 pub mod m20261129_000002_tenant_index_backfill;
+pub mod m20261201_000001_user_phone_canonicalize;

@@ -1274,6 +1274,24 @@ impl SysTenantService {
         // （自由联系文本可座机——语义与账号手机号不同，见 common::contact 模块文档）。
         crate::common::contact::ensure_contact_email(dto.contact_email.as_ref(), 64)?;
         crate::common::contact::ensure_contact_phone_len(dto.contact_phone.as_ref(), 20)?;
+        // b430：租户管理员账号的**手机号**是账号手机号语义（不是上面的自由联系文本），
+        // 归一成「国内号码 + 地区码」再写库——旧实现两处都错：
+        // ① `phonenumber` 原样写入（`+86…` 会撑破 varchar(11)）；
+        // ② `country_code` 写死 `"86"`（**国际拨号前缀**，而该列是 ISO alpha-2）
+        //    ⇒ `"86".parse::<country::Id>()` 失败、正则表也无此键 ⇒ 该管理员
+        //    **此后带手机号保存个人资料必 400**（回归见 contact::tests）。
+        let (admin_phone, admin_region) = match crate::common::contact::normalize_phone_update(
+            dto.phone.as_deref(),
+            Some(crate::common::contact::DEFAULT_PHONE_REGION),
+        )? {
+            crate::common::contact::PhoneUpdate::Set { national, region } => {
+                (Some(national), Some(region))
+            }
+            _ => (
+                None,
+                Some(crate::common::contact::DEFAULT_PHONE_REGION.to_string()),
+            ),
+        };
         let name = dto.tenant_name.trim();
         if name.is_empty() {
             return Err(ServiceError::bad_request(&crate::tr!(
@@ -1379,7 +1397,8 @@ impl SysTenantService {
         let admin_name_owned = admin_user_name.clone();
         let operator_owned = operator.to_string();
         let dto_leader = dto.leader.clone();
-        let dto_phone = dto.phone.clone();
+        let dto_phone = admin_phone.clone();
+        let dto_phone_region = admin_region.clone();
         let dto_email = dto.email.clone();
         let dto_order = dto.order_num;
         let dto_remark = dto.remark.clone();
@@ -1505,7 +1524,8 @@ impl SysTenantService {
                         user_type: Set(Some("0".to_string())),
                         email: Set(dto_email.clone()),
                         phonenumber: Set(dto_phone.clone()),
-                        country_code: Set(Some("86".to_string())),
+                        // b430：ISO alpha-2（旧值 `"86"` 是拨号前缀，非法区码）
+                        country_code: Set(dto_phone_region.clone()),
                         sex: Set(Some("2".to_string())),
                         avatar: Set(None),
                         password: Set(Some(password_hash.clone())),

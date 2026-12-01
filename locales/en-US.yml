@@ -248,6 +248,7 @@ error:
     not_found_by_id: "User ID=%{id} does not exist"
     name_duplicate: Username cannot be duplicated
     phone_invalid: Invalid phone number format (please check the country/region code)
+    phone_too_long: "Phone number too long: %{len} digits after the country code, limit is %{max}"
     admin_disable_forbidden: Cannot disable the super administrator
     admin_role_forbidden: Cannot modify the super administrator's role bindings
     admin_post_forbidden: Cannot modify the super administrator's post bindings
@@ -266,6 +267,8 @@ error:
     import_login_length: Login name must be 2-30 characters long
     import_login_format: Login name only allows letters, digits, and underscores
     import_nick_required: Nickname is required
+    import_nick_length: "Nickname too long: %{len} characters, limit is %{max}"
+    import_email_length: "Email too long: %{len} characters, limit is %{max}"
     import_sex_invalid: 'Invalid gender value: %{value} (allowed: Male/Female/Unknown, 0/1/2, or 男/女/未知)'
     import_status_invalid: 'Invalid status value: %{value} (allowed: Enabled/Disabled, 0/1, or 正常/停用)'
     import_dept_not_found: "Department \"%{name}\" does not exist"
