@@ -43,6 +43,50 @@ impl PrefChannel {
     }
 }
 
+/// `extra` 扩展列里承载引导版本用的键名。
+///
+/// 为什么复用 `extra` 而不是加一列：这是**每用户一次性**的引导状态，与消息偏好
+/// 同生命周期、同读取方（登录后布局层读一次），单独开表/加列要为它付一份迁移与
+/// 一份实体，收益不成比例。`extra` 本就是"预留扩展"，这里给它第一个明确契约。
+const EXTRA_TOUR_KEY: &str = "tourSeenVersion";
+
+/// 从 `extra` 里取引导版本。脏 JSON / 非字符串 / 缺失一律当作"没看过"。
+fn extra_tour_version(extra: Option<&str>) -> Option<String> {
+    let raw = extra?;
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    v.get(EXTRA_TOUR_KEY)?
+        .as_str()
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 把引导版本写进 `extra`，**保留原有未知键**。
+///
+/// 扩展列将来可能被别的功能复用；直接 `{"tourSeenVersion":...}` 整体覆盖会把
+/// 别人写的键抹掉（那种丢数据在读取侧完全看不出来）。全空时回 `None`，不留 `{}`。
+fn extra_with_tour_version(extra: Option<&str>, version: Option<&str>) -> Option<String> {
+    let mut obj = extra
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    match version.filter(|v| !v.is_empty()) {
+        Some(v) => {
+            obj.insert(
+                EXTRA_TOUR_KEY.to_string(),
+                serde_json::Value::String(v.to_string()),
+            );
+        }
+        None => {
+            obj.remove(EXTRA_TOUR_KEY);
+        }
+    }
+    if obj.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(obj).to_string())
+    }
+}
+
 /// 消息偏好出参 VO
 #[derive(Debug, Clone, serde::Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -60,6 +104,9 @@ pub struct PrefVo {
     pub dnd_start: String,
     /// 免打扰结束时间（HH:MM）
     pub dnd_end: String,
+    /// 已看过的新手引导版本（`None` = 没看过）。前端据此决定"是否首次登录"：
+    /// 只有"没看过"或"版本变了"（新增功能/位置调整）才展示一次。
+    pub tour_seen_version: Option<String>,
 }
 
 impl PrefVo {
@@ -73,6 +120,7 @@ impl PrefVo {
             dnd_enabled: "0".to_string(),
             dnd_start: String::new(),
             dnd_end: String::new(),
+            tour_seen_version: None,
         }
     }
 
@@ -85,6 +133,7 @@ impl PrefVo {
             dnd_enabled: m.dnd_enabled.clone(),
             dnd_start: m.dnd_start.clone(),
             dnd_end: m.dnd_end.clone(),
+            tour_seen_version: extra_tour_version(m.extra.as_deref()),
         }
     }
 }
@@ -108,6 +157,9 @@ pub struct PrefUpdateDto {
     pub dnd_start: Option<String>,
     #[garde(length(chars, max = 5))]
     pub dnd_end: Option<String>,
+    /// 引导版本（前端在**成功展示之后**回写；空串视为清除）
+    #[garde(length(chars, max = 32))]
+    pub tour_seen_version: Option<String>,
 }
 
 // ==================== Service ====================
@@ -161,6 +213,9 @@ impl SysUserPrefService {
             || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
             async {
                 let existing = self.pref_repo.find_by_user_id(user_id).await?;
+                // 原始 extra 要单独留一份：合并底稿是"库里已有 + 本次改动"，
+                // 不能从 VO 反推（VO 只认识引导这一个键，别的键会被丢掉）。
+                let base_extra = existing.as_ref().and_then(|m| m.extra.clone());
 
                 // 取「合并后」的各字段值：显式给定则用之，否则沿用现有（缺省则用默认）
                 let base = existing
@@ -175,10 +230,22 @@ impl SysUserPrefService {
                     dnd_enabled: dto.dnd_enabled.clone().unwrap_or(base.dnd_enabled),
                     dnd_start: dto.dnd_start.clone().unwrap_or(base.dnd_start),
                     dnd_end: dto.dnd_end.clone().unwrap_or(base.dnd_end),
+                    // 三态（同 b430 手机号 `PhoneUpdate` 的口径）：**未提供**=沿用、
+                    // **空串**=清除、有值=设置。
+                    // 用 `.filter(!is_empty).or(base)` 会把"空串"折叠成"未提供"，
+                    // 于是"清除"变成"保持原值"——真机取证：PUT {"tourSeenVersion":""}
+                    // 回读到仍是 "1"，界面上"重置引导"永远不生效。
+                    tour_seen_version: match dto.tour_seen_version.as_deref() {
+                        None => base.tour_seen_version,
+                        Some("") => None,
+                        Some(v) => Some(v.to_string()),
+                    },
                 };
 
+                let extra =
+                    extra_with_tour_version(base_extra.as_deref(), vo.tour_seen_version.as_deref());
                 self.pref_repo
-                    .upsert(user_id, &vo_to_model(&vo, tenant_id))
+                    .upsert(user_id, &vo_to_model(&vo, tenant_id, extra))
                     .await?;
                 Ok(vo)
             },
@@ -284,7 +351,7 @@ pub fn is_in_dnd_window(start: &str, end: &str, now: &str) -> bool {
 }
 
 /// 将 PrefVo 转换为可写入库的 Model（tenant_id 随 operator 带出，归 operator 租户）
-fn vo_to_model(vo: &PrefVo, tenant_id: i64) -> PrefModel {
+fn vo_to_model(vo: &PrefVo, tenant_id: i64, extra: Option<String>) -> PrefModel {
     PrefModel {
         tenant_id,
         user_id: vo.user_id,
@@ -294,7 +361,7 @@ fn vo_to_model(vo: &PrefVo, tenant_id: i64) -> PrefModel {
         dnd_enabled: vo.dnd_enabled.clone(),
         dnd_start: vo.dnd_start.clone(),
         dnd_end: vo.dnd_end.clone(),
-        extra: None,
+        extra,
         update_time: None,
     }
 }
@@ -302,6 +369,45 @@ fn vo_to_model(vo: &PrefVo, tenant_id: i64) -> PrefModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `extra` 承载引导版本：往返、脏值、**保留未知键**、清除不留空对象。
+    ///
+    /// 这条判据盯的是"顺手把扩展列整体覆盖"那种丢数据：`extra` 是预留扩展，
+    /// 将来可能被别的功能写入别的键；只认识 `tourSeenVersion` 的实现会把它们抹掉，
+    /// 而读取侧完全看不出（读到的就是"没配过"）。
+    #[test]
+    fn extra_tour_version_roundtrip_and_keeps_unknown_keys() {
+        assert_eq!(extra_tour_version(None), None);
+        assert_eq!(
+            extra_tour_version(Some("not-json")),
+            None,
+            "脏 JSON 当作没看过"
+        );
+        assert_eq!(extra_tour_version(Some("{}")), None);
+        assert_eq!(
+            extra_tour_version(Some(r#"{"tourSeenVersion":""}"#)),
+            None,
+            "空串＝没看过"
+        );
+
+        let written = extra_with_tour_version(None, Some("1")).expect("写出版本");
+        assert_eq!(extra_tour_version(Some(&written)).as_deref(), Some("1"));
+
+        // 未知键必须原样保留
+        let mixed = extra_with_tour_version(Some(r#"{"other":123}"#), Some("2")).expect("合并");
+        assert!(mixed.contains("\"other\""), "未知键被抹掉了: {mixed}");
+        assert_eq!(extra_tour_version(Some(&mixed)).as_deref(), Some("2"));
+
+        // 清除版本：未知键仍在，且不留 "{}" 这种空壳
+        let cleared = extra_with_tour_version(Some(&mixed), None);
+        assert_eq!(extra_tour_version(cleared.as_deref()), None);
+        assert!(cleared.as_deref().unwrap_or("").contains("\"other\""));
+
+        // 只写过版本 ⇒ 清除后整列为 None
+        assert_eq!(extra_with_tour_version(Some(&written), None), None);
+        // 空串等价于清除
+        assert_eq!(extra_with_tour_version(Some(&written), Some("")), None);
+    }
 
     #[test]
     fn test_parse_hm() {
@@ -381,6 +487,7 @@ mod tests {
             dnd_enabled: None,
             dnd_start: None,
             dnd_end: None,
+            tour_seen_version: None,
         };
         let err = SysUserPrefService::validate_dto(&dto).unwrap_err();
         assert_eq!(err.code, 400);
@@ -395,6 +502,7 @@ mod tests {
             dnd_enabled: Some("1".into()),
             dnd_start: Some("25:00".into()),
             dnd_end: None,
+            tour_seen_version: None,
         };
         let err = SysUserPrefService::validate_dto(&dto).unwrap_err();
         assert_eq!(err.code, 400);
@@ -409,6 +517,7 @@ mod tests {
             dnd_enabled: Some("1".into()),
             dnd_start: Some("22:00".into()),
             dnd_end: Some("06:00".into()),
+            tour_seen_version: None,
         };
         assert!(SysUserPrefService::validate_dto(&dto).is_ok());
     }

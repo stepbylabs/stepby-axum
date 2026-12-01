@@ -130,3 +130,66 @@ async fn test_user_pref_chain() {
         "非法偏好取值应返回 400，实际: {status} {v}"
     );
 }
+
+/// 引导版本（`extra.tourSeenVersion`）必须**真的落库**并能回读（b436）。
+///
+/// 这条判据是被真机打出来的：第一版只把版本放进了 `PrefVo`，而仓储的 upsert SQL
+/// 里根本没有 `extra` 这一列 —— `PUT` 返回 200、返回体里也带着 `tourSeenVersion: "1"`，
+/// 可**回读就是空**。症状会表现为"用户看完引导、换台设备又弹一遍"，而接口看起来一切正常。
+/// 所以判据必须是 `PUT` → `GET` 的回读，不能只断言 `PUT` 的返回体。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_user_pref_tour_version_persists() {
+    let ctx = TestContext::new().await;
+
+    // 1. 初值：从没看过
+    let v = ctx.get_json("/system/profile/pref").await;
+    assert!(
+        v["data"]["tourSeenVersion"].is_null(),
+        "初始应为 null（没看过），实际: {v}"
+    );
+
+    // 2. 写入版本
+    let v = ctx
+        .put_json(
+            "/system/profile/pref",
+            serde_json::json!({ "tourSeenVersion": "1" }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+
+    // 3. 回读：这条才是关键（写成功 ≠ 落库成功）
+    let v = ctx.get_json("/system/profile/pref").await;
+    assert_eq!(
+        v["data"]["tourSeenVersion"].as_str(),
+        Some("1"),
+        "版本必须回读得到（仓储 upsert 的 SET 里漏了 extra 就是这里红），实际: {v}"
+    );
+
+    // 4. 局部更新不该把版本冲掉（合并底稿必须含 extra）
+    let v = ctx
+        .put_json(
+            "/system/profile/pref",
+            serde_json::json!({ "sysmsgNotify": "0" }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    assert_eq!(
+        v["data"]["tourSeenVersion"].as_str(),
+        Some("1"),
+        "只改通知开关不得清掉引导版本，实际: {v}"
+    );
+
+    // 5. 空串 = 清除
+    let v = ctx
+        .put_json(
+            "/system/profile/pref",
+            serde_json::json!({ "tourSeenVersion": "" }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    let v = ctx.get_json("/system/profile/pref").await;
+    assert!(
+        v["data"]["tourSeenVersion"].is_null(),
+        "空串应清除版本（不是回一个空字符串），实际: {v}"
+    );
+}

@@ -54,30 +54,30 @@ impl SysUserPrefRepository {
         let sql = match backend {
             DatabaseBackend::Sqlite => {
                 "INSERT INTO sys_user_pref \
-                 (user_id, tenant_id, email_notify, sysmsg_notify, announce_notify, dnd_enabled, dnd_start, dnd_end, update_time) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 (user_id, tenant_id, email_notify, sysmsg_notify, announce_notify, dnd_enabled, dnd_start, dnd_end, extra, update_time) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT(user_id) DO UPDATE SET \
                     email_notify=excluded.email_notify, sysmsg_notify=excluded.sysmsg_notify, \
                     announce_notify=excluded.announce_notify, dnd_enabled=excluded.dnd_enabled, \
-                    dnd_start=excluded.dnd_start, dnd_end=excluded.dnd_end, update_time=excluded.update_time"
+                    dnd_start=excluded.dnd_start, dnd_end=excluded.dnd_end, extra=excluded.extra, update_time=excluded.update_time"
             }
             DatabaseBackend::Postgres => {
                 "INSERT INTO sys_user_pref \
-                 (user_id, tenant_id, email_notify, sysmsg_notify, announce_notify, dnd_enabled, dnd_start, dnd_end, update_time) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+                 (user_id, tenant_id, email_notify, sysmsg_notify, announce_notify, dnd_enabled, dnd_start, dnd_end, extra, update_time) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
                  ON CONFLICT(user_id) DO UPDATE SET \
                     email_notify=excluded.email_notify, sysmsg_notify=excluded.sysmsg_notify, \
                     announce_notify=excluded.announce_notify, dnd_enabled=excluded.dnd_enabled, \
-                    dnd_start=excluded.dnd_start, dnd_end=excluded.dnd_end, update_time=excluded.update_time"
+                    dnd_start=excluded.dnd_start, dnd_end=excluded.dnd_end, extra=excluded.extra, update_time=excluded.update_time"
             }
             DatabaseBackend::MySql => {
                 "INSERT INTO sys_user_pref \
-                 (user_id, tenant_id, email_notify, sysmsg_notify, announce_notify, dnd_enabled, dnd_start, dnd_end, update_time) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 (user_id, tenant_id, email_notify, sysmsg_notify, announce_notify, dnd_enabled, dnd_start, dnd_end, extra, update_time) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON DUPLICATE KEY UPDATE \
                     email_notify=VALUES(email_notify), sysmsg_notify=VALUES(sysmsg_notify), \
                     announce_notify=VALUES(announce_notify), dnd_enabled=VALUES(dnd_enabled), \
-                    dnd_start=VALUES(dnd_start), dnd_end=VALUES(dnd_end), update_time=VALUES(update_time)"
+                    dnd_start=VALUES(dnd_start), dnd_end=VALUES(dnd_end), extra=VALUES(extra), update_time=VALUES(update_time)"
             }
             backend => unreachable!("unknown backend: {backend:?}"),
         };
@@ -90,6 +90,10 @@ impl SysUserPrefRepository {
             model.dnd_enabled.clone().into(),
             model.dnd_start.clone().into(),
             model.dnd_end.clone().into(),
+            // `extra` 是扩展列：本仓唯一已知用途是引导版本（`tourSeenVersion`），
+            // 但也必须**照常写回**——不写的话调用方算好的合并结果永远落不了库
+            // （真机：写版本返回 200、复读仍是空，因为这条 SQL 的 SET 里压根没有它）。
+            model.extra.clone().into(),
             now.into(),
         ];
         let stmt = Statement::from_sql_and_values(backend, sql, values);
