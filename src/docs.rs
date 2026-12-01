@@ -103,6 +103,7 @@ struct SwaggerAssets;
         crate::handler::sys_post_handler::export,
         // ==================== 回收站（软删恢复，b433） ====================
         crate::handler::recycle_handler::tables,
+        crate::handler::recycle_handler::policy,
         crate::handler::recycle_handler::list,
         crate::handler::recycle_handler::restore,
         crate::handler::recycle_handler::purge,
@@ -442,6 +443,7 @@ struct SwaggerAssets;
             // 回收站（b433）：四个端点的出入参结构，缺一个就是"文档里有接口、schema 里没形状"
             crate::service::recycle_service::RecycleRow,
             crate::service::recycle_service::RecycleCategory,
+            crate::service::recycle_service::RecyclePolicy,
             crate::service::recycle_service::RestoreReport,
             crate::service::recycle_service::SkippedRow,
             crate::service::recycle_service::RenamedCell,

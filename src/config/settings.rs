@@ -67,6 +67,9 @@ pub struct Settings {
     /// 系统日志保留策略配置（操作日志 / 登录日志的定期归档清理）
     #[serde(default)]
     pub sys_log: SysLogConfig,
+    /// 回收站与软删行保留策略（`[recycle]` 段，b434：软删行到期自动彻底删除）
+    #[serde(default)]
+    pub recycle: RecycleConfig,
     /// 备份配置（b395：at-rest 加密能力位，默认关）
     #[serde(default)]
     pub backup: BackupConfig,
@@ -200,6 +203,7 @@ impl fmt::Debug for Settings {
             )
             .field("monitor", &self.monitor)
             .field("sys_log", &self.sys_log)
+            .field("recycle", &self.recycle)
             .field("pat", &self.pat)
             .field("sso", &self.sso)
             .field("flow", &self.flow)
@@ -1901,6 +1905,151 @@ impl Default for SysLogConfig {
             retention_catchup_on_start: default_retention_catchup_on_start(),
         }
     }
+}
+
+/// 回收站与软删行保留策略（`[recycle]` 段，b434）。
+///
+/// **为什么需要**：b433 的回收站只给**手动**彻底删除——软删行一旦产生就永久占着磁盘、
+/// 永久留在列表里。绝大多数部署真正要的是"删掉的东西留 N 天，之后自动清"，缺这一段
+/// 等于把"业务表无限增长"换了个位置（挪进回收站），容量问题一天没解决。
+///
+/// **三层开关落位**：平台 `[recycle].auto_purge_mode` 决定"能不能自动清"；**租户与角色
+/// 不参与**——这是**存储治理**动作，与 `[sys_log].retention_days` 同族（跨租户的平台级
+/// 保留期），租户侧观察到的只是"回收站里超过 N 天的行被清走了"，既不需要也无法配置。
+/// 若将来要按租户分档，须走套餐能力位而不是在这里加裸 bool。
+///
+/// **开关取模式而非裸 bool**（AGENTS 准则③）：
+/// - `off`（**默认** = 现状零行为变化）：一行都不删；
+/// - `dry_run`：用**同一判据**统计"本会删多少行"，只落日志、不动数据（评估容量用）；
+/// - `on`：真删。
+///
+/// 非法取值回落 `off`（fail-safe 方向与 `[sys_log].retention_mode` **相反**：那里的现状是
+/// "删"，所以非法值回落 delete；这里的现状是"不删"，非法值必须回落 off——写错一个字母
+/// 就悄悄开始物理删除用户数据，是本仓绝不能接受的失败面）。
+#[derive(Clone, Deserialize)]
+pub struct RecycleConfig {
+    /// 自动彻底删除档位：`off`（默认）| `dry_run` | `on`
+    #[serde(default = "default_recycle_auto_purge_mode")]
+    pub auto_purge_mode: String,
+    /// 软删行保留天数（默认 30）。**必须为正整数**（b419 口径）：`<= 0` 视为非法配置，
+    /// WARN 点名键名后回落到默认值——0 在这里的语义是"cutoff = 现在 = 清空全部软删行"，
+    /// 没有任何部署想要它，而"禁用"的正确写法是 `auto_purge_mode = "off"`。
+    #[serde(default = "default_recycle_auto_purge_retention_days")]
+    pub auto_purge_retention_days: i64,
+    /// 单表单轮最多删多少行（默认 200）。夹取到 `1 ..= MAX_ID_LIST_LEN`。
+    ///
+    /// 为什么要有：自动清理由每日 cron 驱动、逐表串行。某张表积压几十万行时，一轮删光
+    /// 会长时间持有长事务并打满 I/O（它跑在凌晨 3 点，但可能跑到早高峰）。分批后
+    /// "积压大 = 多跑几天"，而不是"某天凌晨把库拖死"。
+    #[serde(default = "default_recycle_auto_purge_batch_limit")]
+    pub auto_purge_batch_limit: u64,
+}
+
+impl Default for RecycleConfig {
+    fn default() -> Self {
+        Self {
+            auto_purge_mode: default_recycle_auto_purge_mode(),
+            auto_purge_retention_days: default_recycle_auto_purge_retention_days(),
+            auto_purge_batch_limit: default_recycle_auto_purge_batch_limit(),
+        }
+    }
+}
+
+/// 自动彻底删除档位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecyclePurgeMode {
+    /// 关闭（默认；= 现状，一行都不删）
+    Off,
+    /// 演练：只统计不删
+    DryRun,
+    /// 真删
+    On,
+}
+
+impl RecyclePurgeMode {
+    pub const ALL: [RecyclePurgeMode; 3] = [Self::Off, Self::DryRun, Self::On];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::DryRun => "dry_run",
+            Self::On => "on",
+        }
+    }
+
+    /// 是否真的动数据（`dry_run` 与 `off` 都不删，但前者要统计）
+    pub fn deletes(&self) -> bool {
+        matches!(self, Self::On)
+    }
+}
+
+impl RecycleConfig {
+    /// 解析档位；非法取值回落 `Off`（**默认 = 现状 = 不删**，失败方向必须朝"少删"）。
+    pub fn auto_purge_mode(&self) -> RecyclePurgeMode {
+        match self.auto_purge_mode.trim() {
+            "off" => RecyclePurgeMode::Off,
+            "dry_run" => RecyclePurgeMode::DryRun,
+            "on" => RecyclePurgeMode::On,
+            other => {
+                tracing::warn!(
+                    value = other,
+                    "[recycle].auto_purge_mode 取值非法（允许 off|dry_run|on），已回落 off（= 不自动删除）"
+                );
+                RecyclePurgeMode::Off
+            }
+        }
+    }
+
+    /// 保留天数的**生效值**（b419 口径：`<= 0` 非法 ⇒ WARN + 回落默认）。
+    pub fn retention_days(&self) -> i64 {
+        if self.auto_purge_retention_days > 0 {
+            self.auto_purge_retention_days
+        } else {
+            let fallback = default_recycle_auto_purge_retention_days();
+            tracing::warn!(
+                field = "auto_purge_retention_days",
+                value = self.auto_purge_retention_days,
+                fallback,
+                "[recycle] 软删行保留天数必须为正整数（天）；非法值已回落到默认值。\
+                 禁用自动清理请设 auto_purge_mode = \"off\"（0 不是禁用，而是 cutoff=now ⇒ 清空全部软删行）"
+            );
+            fallback
+        }
+    }
+
+    /// 单表单轮批量上限的**生效值**：夹取到 `1 ..= MAX_ID_LIST_LEN`。
+    ///
+    /// 下限 1 而不是 0：0 会让自动清理"永远删不掉任何东西"却仍显示为已开启（与
+    /// `page_limit_clamp_always_has_lower_bound` 同形的陷阱）。
+    pub fn batch_limit(&self) -> usize {
+        let max = crate::utils::MAX_ID_LIST_LEN;
+        let n = self.auto_purge_batch_limit as usize;
+        n.clamp(1, max)
+    }
+}
+
+impl fmt::Debug for RecycleConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 无敏感字段，但仍手写（与其余段一致：`Settings` 的 Debug 逐段展开，
+        // 靠 derive 会让"某段哪天加了密钥字段"直接泄漏进日志）。
+        f.debug_struct("RecycleConfig")
+            .field("auto_purge_mode", &self.auto_purge_mode)
+            .field("auto_purge_retention_days", &self.auto_purge_retention_days)
+            .field("auto_purge_batch_limit", &self.auto_purge_batch_limit)
+            .finish()
+    }
+}
+
+fn default_recycle_auto_purge_mode() -> String {
+    "off".to_string()
+}
+
+fn default_recycle_auto_purge_retention_days() -> i64 {
+    30
+}
+
+fn default_recycle_auto_purge_batch_limit() -> u64 {
+    200
 }
 
 /// 备份配置（b395：at-rest 加密能力位）。
@@ -3645,6 +3794,7 @@ impl Settings {
             monitor: MonitorConfig::default(),
             permission_deny_by_default: true,
             sys_log: SysLogConfig::default(),
+            recycle: RecycleConfig::default(),
             backup: BackupConfig::default(),
             features: FeaturesConfig::default(),
             scheduler: SchedulerConfig::default(),
@@ -3870,6 +4020,139 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// b434：`[recycle]` 自动彻底删除的默认值必须是「关」。
+    ///
+    /// 这是本仓唯一**自动物理删除用户数据**的开关，默认值即安全态在这里的含义比其他
+    /// 段更硬：整段缺省的存量部署升级上来必须一行都不删（与 b433 增量发布前等价）。
+    #[test]
+    fn recycle_auto_purge_defaults_are_off() {
+        let c = RecycleConfig::default();
+        assert_eq!(
+            c.auto_purge_mode(),
+            RecyclePurgeMode::Off,
+            "缺省必须是 off（不自动删除），否则升级即开始物理删数据"
+        );
+        assert_eq!(c.retention_days(), 30);
+        assert_eq!(c.batch_limit(), 200);
+        // 档位与"是否删数据"的映射：dry_run 只统计不删（否则演练会变成真删）
+        assert!(!RecyclePurgeMode::Off.deletes());
+        assert!(!RecyclePurgeMode::DryRun.deletes());
+        assert!(RecyclePurgeMode::On.deletes());
+        // 三档各自一个互不相同的模式串（拼错/复用会让 parse 回落 off 而配置看着"生效了"）
+        assert_eq!(RecyclePurgeMode::ALL.len(), 3);
+        assert_eq!(RecyclePurgeMode::Off.as_str(), "off");
+        assert_eq!(RecyclePurgeMode::DryRun.as_str(), "dry_run");
+        assert_eq!(RecyclePurgeMode::On.as_str(), "on");
+        assert_eq!(
+            RecyclePurgeMode::ALL
+                .iter()
+                .map(|m| m.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            3,
+            "三档模式串必须两两不同"
+        );
+    }
+
+    /// b434：非法取值必须回落到**安全侧**，两个键各自的安全侧不同。
+    ///
+    /// 档位：非法 ⇒ `off`（不是 on）。保留天数：`<= 0` ⇒ 回落默认 30（不是"清空全表"）。
+    /// 两条都是"一个字母的笔误 = 数据销毁"的形状，必须双向断言（合法值仍要被接受，
+    /// 否则回落逻辑会把整个开关吃掉）。
+    #[test]
+    fn recycle_auto_purge_illegal_values_fall_back_to_safe_side() {
+        for bad in ["", "true", "yes", "1", "full", "dryrun", "ENABLED"] {
+            let c = RecycleConfig {
+                auto_purge_mode: bad.to_string(),
+                ..RecycleConfig::default()
+            };
+            assert_eq!(
+                c.auto_purge_mode(),
+                RecyclePurgeMode::Off,
+                "{bad:?} 非法档位必须回落 off（不得静默开启物理删除）"
+            );
+        }
+        // 合法值（含首尾空白）必须真的生效——否则上面的回落断言对"永远返回 off"的实现也绿
+        for (raw, want) in [
+            ("off", RecyclePurgeMode::Off),
+            ("dry_run", RecyclePurgeMode::DryRun),
+            ("on", RecyclePurgeMode::On),
+            (" on ", RecyclePurgeMode::On),
+            ("dry_run\n", RecyclePurgeMode::DryRun),
+        ] {
+            let c = RecycleConfig {
+                auto_purge_mode: raw.to_string(),
+                ..RecycleConfig::default()
+            };
+            assert_eq!(c.auto_purge_mode(), want, "{raw:?} 必须被接受");
+        }
+        // 保留天数：0 与负数都是非法（0 = cutoff 现在 = 清空全部软删行）
+        for bad in [0i64, -1, -3650] {
+            let c = RecycleConfig {
+                auto_purge_retention_days: bad,
+                ..RecycleConfig::default()
+            };
+            assert_eq!(
+                c.retention_days(),
+                30,
+                "{bad} 天必须回落默认值（0 不是禁用，禁用请用 auto_purge_mode = off）"
+            );
+        }
+        let c = RecycleConfig {
+            auto_purge_retention_days: 7,
+            ..RecycleConfig::default()
+        };
+        assert_eq!(c.retention_days(), 7);
+        // 批量上限：0 ⇒ 1（否则"已开启但永远删不掉"），超大 ⇒ MAX_ID_LIST_LEN
+        for (raw, want) in [
+            (0u64, 1usize),
+            (1, 1),
+            (200, 200),
+            (u64::MAX, crate::utils::MAX_ID_LIST_LEN),
+        ] {
+            let c = RecycleConfig {
+                auto_purge_batch_limit: raw,
+                ..RecycleConfig::default()
+            };
+            assert_eq!(c.batch_limit(), want, "batch_limit={raw} 必须夹到 {want}");
+        }
+    }
+
+    /// b434：TOML 段级缺省 + 显式配置两条路等价于上面两个断言（结构体与文件解析不得分叉）。
+    #[test]
+    fn recycle_section_parses_from_toml_and_defaults_when_absent() {
+        let empty: RecycleConfig = toml::from_str("").expect("空段必须能解析（整段可选）");
+        assert_eq!(empty.auto_purge_mode(), RecyclePurgeMode::Off);
+        assert_eq!(empty.retention_days(), 30);
+
+        let full: RecycleConfig = toml::from_str(
+            "auto_purge_mode = \"on\"\nauto_purge_retention_days = 7\nauto_purge_batch_limit = 50\n",
+        )
+        .expect("合法段必须能解析");
+        assert_eq!(full.auto_purge_mode(), RecyclePurgeMode::On);
+        assert_eq!(full.retention_days(), 7);
+        assert_eq!(full.batch_limit(), 50);
+    }
+
+    /// b434：入库模板必须把自动物理删除钉在 `off`（或干脆不写 ⇒ 缺省 off）。
+    ///
+    /// 与 `test_shipped_config_template_pins_external_probes_off` 同一条纪律：模板是使用者
+    /// 抄的起点，抄下去就自动开始删数据是本仓最不能接受的默认值。
+    #[test]
+    fn test_shipped_config_template_pins_auto_purge_off() {
+        let content = std::fs::read_to_string("config/config.toml.example").expect("读取模板失败");
+        let value: toml::Value =
+            toml::from_str(&content).unwrap_or_else(|e| panic!("模板 TOML 解析失败: {e}"));
+        let mode = value
+            .get("recycle")
+            .and_then(|r| r.get("auto_purge_mode"))
+            .and_then(|v| v.as_str());
+        assert!(
+            matches!(mode, None | Some("off")),
+            "模板里 [recycle].auto_purge_mode 只能是 off 或不写；实际 {mode:?}"
+        );
+    }
 
     /// `[sys_log].frontend_vital_retention_days` 的档位解析（批七十九）。
     ///
@@ -4137,6 +4420,7 @@ mod tests {
             permission_deny_by_default: true,
             flow: FlowConfig::default(),
             sys_log: SysLogConfig::default(),
+            recycle: RecycleConfig::default(),
             backup: BackupConfig::default(),
             features: FeaturesConfig::default(),
             scheduler: SchedulerConfig::default(),
@@ -4826,6 +5110,7 @@ mod tests {
             permission_deny_by_default: true,
             flow: FlowConfig::default(),
             sys_log: SysLogConfig::default(),
+            recycle: RecycleConfig::default(),
             backup: BackupConfig::default(),
             features: FeaturesConfig::default(),
             scheduler: SchedulerConfig::default(),

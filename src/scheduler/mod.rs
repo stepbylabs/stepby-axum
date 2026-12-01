@@ -2451,6 +2451,57 @@ async fn cleanup_expired_logs_inner(
         }
     }
 
+    // b434：回收站软删行的**到期自动彻底删除**，同样**必须排在 `retention_mode=keep`
+    // 早退之前**。理由与 b420 数据包收敛同构、后果更硬：`retention_mode` 管的是"日志留不留"，
+    // 回收站留多久是另一件事。写在 keep 早退之后 ⇒ 为合规留日志的部署会连带把回收站永久冻结
+    // （软删行只增不减、磁盘只涨），而管理端开关显示"已开启"——配置与实际行为静默分裂。
+    //
+    // 整段复用 `recycle_service::auto_purge`（判据/级联/删除语句与手动彻底删除同一实现），
+    // 这里只负责档位解析、结局留痕与失败登记。档位 `off` 时**一次 SQL 都不发**（现状等价）。
+    {
+        let purge_mode = config.recycle.auto_purge_mode();
+        if purge_mode != crate::config::settings::RecyclePurgeMode::Off {
+            let retention_days = config.recycle.retention_days();
+            let report = crate::service::recycle_service::auto_purge(
+                &db,
+                retention_days,
+                config.recycle.batch_limit(),
+                !purge_mode.deletes(),
+            )
+            .await;
+            if report.failures.is_empty() {
+                if report.dry_run {
+                    tracing::info!(
+                        "cleanup_expired_logs: 回收站演练档（dry_run）——本会彻底删除 {} 行（保留 {} 天），未动数据",
+                        report.total,
+                        report.retention_days
+                    );
+                } else if report.total > 0 {
+                    tracing::info!(
+                        "cleanup_expired_logs: 回收站自动彻底删除 {} 行（保留 {} 天）: {:?}",
+                        report.total,
+                        report.retention_days,
+                        report
+                            .tables
+                            .iter()
+                            .map(|t| (t.table.as_str(), t.rows))
+                            .collect::<Vec<_>>()
+                    );
+                }
+            } else {
+                // 失败标签与其它清理臂同族：折叠进 outcome ⇒ 本轮不写成功标记 ⇒ 下次启动补跑。
+                // 部分表成功、部分失败时也走这里（成功的行已提交，失败的下一轮继续）。
+                tracing::error!(
+                    "cleanup_expired_logs: 回收站自动清理有 {} 张表失败（成功 {} 行）: {}",
+                    report.failures.len(),
+                    report.total,
+                    report.failures.join("; ")
+                );
+                failures.push(format!("回收站软删行保留: {}", report.failures.join("; ")));
+            }
+        }
+    }
+
     let mode = config.sys_log.retention_mode();
     if mode == crate::config::settings::LogRetentionMode::Keep {
         tracing::info!(
@@ -3046,13 +3097,37 @@ mod tests {
         let body = &pv[inner..tail];
         let push_count = body.matches("failures.push(").count();
         assert_eq!(
-            push_count, 13,
-            "十三臂登记：九类 DB 清理（oper_log/logininfor/job_log/frontend_error/audit_change/msg_send/web_hook_log/ai_history/replay_run_task）各 1-2 处（replay 臂 run 与 task 可独立失败故 2 处）+ 日志文件 2 处（目录级 + 文件级）+ 备份产物保留 1 处（b420，排在 keep 早退之前），实际 {push_count} 处"
+            push_count, 14,
+            "十四臂登记：九类 DB 清理（oper_log/logininfor/job_log/frontend_error/audit_change/msg_send/web_hook_log/ai_history/replay_run_task）各 1-2 处（replay 臂 run 与 task 可独立失败故 2 处）+ 日志文件 2 处（目录级 + 文件级）+ 备份产物保留 1 处（b420，排在 keep 早退之前）+ 回收站软删行保留 1 处（b434，同样排在 keep 早退之前），实际 {push_count} 处"
         );
         // b420：第 13 臂必须真的是"备份产物保留"，不能被换成别的臂来凑数
         assert!(
             body.contains("租户数据包保留"),
             "备份产物保留臂必须登记失败标签（否则收敛失败会被洗成'本轮全成功'）"
+        );
+        // b434：第 14 臂（回收站软删行到期彻底删除）的三条硬约束：
+        // ① 必须真的接线（判据字面量比本函数任何生产注释更具体，防自吞）；
+        // ② 必须调单源实现 `recycle_service::auto_purge`（内联一份 DELETE = 与手动彻底删除
+        //    漂移成两套判据，级联/租户/时间条件三处都会分叉）；
+        // ③ 必须排在 `retention_mode=keep` 早退**之前**（keep 只管日志；写在它之后等于
+        //    为合规留日志的部署把回收站永久冻结，而开关仍显示已开启）。
+        assert!(
+            body.contains("crate::service::recycle_service::auto_purge("),
+            "回收站自动清理必须复用 recycle_service::auto_purge 单源实现"
+        );
+        assert!(
+            body.contains("回收站软删行保留: "),
+            "回收站自动清理失败必须登记失败标签（否则部分表删不掉会被洗成'本轮全成功'）"
+        );
+        let purge_at = body
+            .find("crate::service::recycle_service::auto_purge(")
+            .expect("回收站自动清理臂必须存在");
+        let keep_at = body
+            .find("if mode == crate::config::settings::LogRetentionMode::Keep {")
+            .expect("keep 早退分支必须存在");
+        assert!(
+            purge_at < keep_at,
+            "回收站自动清理必须排在 retention_mode=keep 早退之前（否则 keep 档会把回收站保留期一起冻结）"
         );
         // b407：录制回放执行记录清理必须在清理轮内复用 [sys_log].retention_days（同族口径，
         // 挪走/换键 = 保留期口径分裂），且 run 与 task 两个删除器都被接线（少一个 = 无限增长漏网）

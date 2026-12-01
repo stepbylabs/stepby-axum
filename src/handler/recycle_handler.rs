@@ -21,7 +21,9 @@ use crate::common::constants::MAX_BATCH_DELETE_SIZE;
 use crate::common::error::ServiceError;
 use crate::common::{AjaxResult, AppError, TableDataInfo};
 use crate::middleware::Operator;
-use crate::service::recycle_service::{self, RecycleCategory, RecycleRow, RestoreReport};
+use crate::service::recycle_service::{
+    self, RecycleCategory, RecyclePolicy, RecycleRow, RestoreReport,
+};
 use crate::state::AppState;
 
 /// `GET /system/recycle/list` 的查询参数。
@@ -168,6 +170,27 @@ pub async fn purge(
     let scope = crate::common::tenant::tenant_scope(operator.tenant_id());
     let removed = recycle_service::purge(&state.db, &body.table, scope, &body.ids).await?;
     Ok(AjaxResult::success(removed))
+}
+
+/// GET /system/recycle/policy
+#[utoipa::path(
+    get,
+    path = "/system/recycle/policy",
+    responses(
+        (status = 200, description = "查询成功", body = AjaxResult<RecyclePolicy>),
+        (status = 401, description = "未登录"),
+    ),
+    tag = "system-recycle"
+)]
+pub async fn policy(
+    State(state): State<Arc<AppState>>,
+) -> Result<AjaxResult<RecyclePolicy>, AppError> {
+    // 读的是**启动时快照**（`AppState.config` 里那份 Settings）：与清理轮读同一份配置，
+    // 界面上写着"保留 30 天"就必须真的是 30 天。这里若去读 `sys_config` 热键，就会造出
+    // "界面显示 7 天、凌晨按 30 天删"的分裂（AGENTS C.7：上限/保留期类配置启动只读）。
+    Ok(AjaxResult::success(recycle_service::policy(
+        &state.config.recycle,
+    )))
 }
 
 #[cfg(test)]

@@ -396,6 +396,14 @@ impl Binder {
         placeholder(self.backend, self.values.len())
     }
 
+    /// 绑定时间值。**必须绑 `NaiveDateTime` 而不是格式化字符串**：SQLite/MySQL 能比字符串，
+    /// 但 Postgres 的 `timestamp` 与 `text` 之间没有隐式转换，格式化后会直接类型错误——
+    /// 而本仓的清理器只在 PG 部署上会 500（"只在某种后端炸"的经典形状）。
+    fn bind_datetime(&mut self, t: chrono::NaiveDateTime) -> String {
+        self.values.push(Value::from(t));
+        placeholder(self.backend, self.values.len())
+    }
+
     fn finish(self) -> Statement {
         Statement::from_sql_and_values(self.backend, self.sql, self.values)
     }
@@ -545,10 +553,10 @@ pub async fn list(
     let mut binder = Binder::new(
         backend,
         format!(
-            // `COALESCE(update_time, create_time)`：软删一定写 update_time，但经迁移/
-            // 手工改库留下的软删行可能只有 create_time；回退到它总比"删除时间空白"好，
-            // 两个都空才回 None（前端显示为"-"）。
-            "SELECT {} AS rid, {} AS rlabel, COALESCE(update_time, create_time) AS rdeleted FROM {}",
+            // 删除时间走 `DELETED_AT_EXPR` 单源（与到期自动清理同一判据）：软删一定写
+            // update_time，但经迁移/手工改库留下的软删行可能只有 create_time；回退到它
+            // 总比"删除时间空白"好，两个都空才回 None（前端显示为"-"，自动清理也不会碰它）。
+            "SELECT {} AS rid, {} AS rlabel, {DELETED_AT_EXPR} AS rdeleted FROM {}",
             meta.pk, meta.label, meta.table
         ),
     );
@@ -974,6 +982,85 @@ async fn value_in_use<C: ConnectionTrait>(
     Ok(!rows.is_empty())
 }
 
+/// 「删除时间」的**唯一** SQL 表达式（b434）。
+///
+/// 回收站列表（`list`）与到期自动清理（`auto_purge`）必须用**同一个**判据：两处各写一份
+/// 表达式，改一处忘另一处就会出现"列表里显示已删 31 天、自动清理却认它只有 1 天"（或反之）
+/// 的分裂，而这种分裂在界面与日志上都看不出来——只有用户发现"刚删的东西半夜被清掉了"。
+///
+/// `COALESCE(update_time, create_time)`：软删一定写 `update_time`；经迁移/手工改库留下的
+/// 历史软删行可能只有 `create_time`。**两列都为空 ⇒ 表达式为 NULL ⇒ 任何比较都不成立**，
+/// 这类行永远不会被自动删除——宁可留一条僵尸行，不可误删（判据见
+/// `auto_purge_skips_rows_without_any_time`）。
+pub const DELETED_AT_EXPR: &str = "COALESCE(update_time, create_time)";
+
+/// 逐条物理删除的附加谓词。
+///
+/// **为什么不是"先批量删再按 ids 清关联"**：批量 `DELETE ... IN (ids)` 的 `rows_affected`
+/// 只能说"删了几行"，无法回答"删的是哪几行"。同一批里可能混着"刚被别人恢复的行"
+/// （`del_flag <> '0'` 把它们排除在外）——旧实现只要 `removed > 0` 就按**全部** ids 删关联行，
+/// 于是被恢复的用户/角色会丢掉自己的岗位/菜单绑定：数据还在、授权没了、且无从归因。
+/// 逐条删把"判断 + 写 + 级联"收成同一个原子决定（b434 修正）。
+enum PurgePredicate<'a> {
+    /// 手动彻底删除：主键（+ 租户）即全部条件
+    Ids,
+    /// 到期自动清理：主键 + 删除时间早于 cutoff。
+    /// 时间条件必须与删除写在**同一条语句**里：选中之后被"恢复又删除"的行 `update_time`
+    /// 已经变新，只按主键删会把它当成旧行清掉。
+    DeletedBefore(&'a chrono::NaiveDateTime),
+}
+
+/// 删除一行（父行 + 关联行），返回**父行是否真的被删掉**。
+///
+/// 调用方负责事务；本函数内所有语句都在调用方事务里，失败即回滚。
+async fn purge_one(
+    txn: &sea_orm::DatabaseTransaction,
+    backend: DatabaseBackend,
+    meta: &RecycleTable,
+    id: i64,
+    tenant_col: &str,
+    tid: Option<i64>,
+    pred: &PurgePredicate<'_>,
+) -> Result<bool, ServiceError> {
+    let mut binder = Binder::new(backend, format!("DELETE FROM {}", meta.table));
+    let id_ph = binder.bind_i64(id);
+    // 写入条件自带 `del_flag <> '0'`：并发下"刚被别人恢复的行"不会被物理删掉
+    // （判断与写是同一个原子决定，同 `common::write_guard` 的口径）。
+    let mut where_sql = format!(" WHERE {} = {id_ph} AND del_flag <> '0'", meta.pk);
+    if !tenant_col.is_empty() {
+        where_sql.push_str(&format!(
+            " AND {tenant_col} = {}",
+            binder.bind_i64(tid.unwrap_or(0))
+        ));
+    }
+    if let PurgePredicate::DeletedBefore(cutoff) = pred {
+        let ph = binder.bind_datetime(**cutoff);
+        where_sql.push_str(&format!(" AND {DELETED_AT_EXPR} < {ph}"));
+    }
+    binder.push(&where_sql);
+    let res = txn
+        .execute_raw(binder.finish())
+        .await
+        .map_err(|e| ServiceError::internal(&format!("彻底删除失败: {e}")))?;
+    if res.rows_affected() == 0 {
+        // 父行没删掉（被恢复 / 不属于本租户 / 已不满足时间条件）⇒ **不得**动关联行：
+        // 保留关联才有意义，删了就是"数据还在但授权没了"。
+        return Ok(false);
+    }
+    for (child_table, child_col) in meta.purge_children {
+        if !identifier_is_safe(child_table) || !identifier_is_safe(child_col) {
+            return Err(ServiceError::internal("级联登记含非法标识符"));
+        }
+        let mut cb = Binder::new(backend, format!("DELETE FROM {child_table}"));
+        let ph = cb.bind_i64(id);
+        cb.push(&format!(" WHERE {child_col} = {ph}"));
+        txn.execute_raw(cb.finish())
+            .await
+            .map_err(|e| ServiceError::internal(&format!("清理关联表 {child_table} 失败: {e}")))?;
+    }
+    Ok(true)
+}
+
 /// 彻底删除（物理删除）。**只作用于软删行**。
 pub async fn purge(
     db: &DatabaseConnection,
@@ -999,47 +1086,22 @@ pub async fn purge(
         .await
         .map_err(|e| ServiceError::internal(&format!("开启彻底删除事务失败: {e}")))?;
 
-    let mut binder = Binder::new(backend, format!("DELETE FROM {}", meta.table));
-    let mut id_phs = Vec::with_capacity(ids.len());
+    // 逐条删（最多 `MAX_BATCH_DELETE_SIZE` = 100 条，语句开销可忽略）：只有这样才能
+    // "只给真的被删掉的行清关联"。重复 id 不会重复计数——第二次删影响行数为 0。
+    let mut removed = 0u64;
     for id in ids {
-        id_phs.push(binder.bind_i64(*id));
-    }
-    // 写入条件自带 `del_flag <> '0'`：并发下"刚被别人恢复的行"不会被物理删掉
-    // （判断与写是同一个原子决定，同 `common::write_guard` 的口径）。
-    let mut where_sql = format!(
-        " WHERE del_flag <> '0' AND {} IN ({})",
-        meta.pk,
-        id_phs.join(", ")
-    );
-    if !tenant_col.is_empty() {
-        where_sql.push_str(&format!(
-            " AND {tenant_col} = {}",
-            binder.bind_i64(tid.unwrap_or(0))
-        ));
-    }
-    binder.push(&where_sql);
-    let res = txn
-        .execute_raw(binder.finish())
-        .await
-        .map_err(|e| ServiceError::internal(&format!("彻底删除失败: {e}")))?;
-    let removed = res.rows_affected();
-
-    // 关联行清理**只在真的删掉了父行时**执行：父行没删掉（被恢复/不属于本租户）时
-    // 保留关联才有意义。顺序放在父行之后、同一事务内，失败一起回滚。
-    if removed > 0 {
-        for (child_table, child_col) in meta.purge_children {
-            if !identifier_is_safe(child_table) || !identifier_is_safe(child_col) {
-                return Err(ServiceError::internal("级联登记含非法标识符"));
-            }
-            let mut cb = Binder::new(backend, format!("DELETE FROM {child_table}"));
-            let mut phs = Vec::with_capacity(ids.len());
-            for id in ids {
-                phs.push(cb.bind_i64(*id));
-            }
-            cb.push(&format!(" WHERE {child_col} IN ({})", phs.join(", ")));
-            txn.execute_raw(cb.finish()).await.map_err(|e| {
-                ServiceError::internal(&format!("清理关联表 {child_table} 失败: {e}"))
-            })?;
+        if purge_one(
+            &txn,
+            backend,
+            meta,
+            *id,
+            tenant_col,
+            tid,
+            &PurgePredicate::Ids,
+        )
+        .await?
+        {
+            removed += 1;
         }
     }
 
@@ -1047,6 +1109,176 @@ pub async fn purge(
         .await
         .map_err(|e| ServiceError::internal(&format!("提交彻底删除事务失败: {e}")))?;
     Ok(removed)
+}
+
+/// 自动清理的单表结果。
+#[derive(Debug, Clone, Default, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoPurgeTableResult {
+    pub table: String,
+    /// 命中并处理的行数（`dry_run` 下是"本会删多少"）
+    pub rows: u64,
+    /// 本表本轮是否失败（失败标签见 [`AutoPurgeReport::failures`]）
+    pub failed: bool,
+}
+
+/// 自动清理的整轮结果。
+#[derive(Debug, Clone, Default, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoPurgeReport {
+    /// 是否演练档（`true` 时 `rows` 是统计值，**没有**删任何数据）
+    pub dry_run: bool,
+    /// 生效的保留天数
+    pub retention_days: i64,
+    /// 逐表计数（只登记 `rows > 0` 或失败的表，避免 22 行噪音）
+    pub tables: Vec<AutoPurgeTableResult>,
+    /// 失败标签（`"sys_user: ..."`）。**不中断整轮**：一张表失败不该让其余表继续堆积。
+    pub failures: Vec<String>,
+    /// 总处理行数
+    pub total: u64,
+}
+
+/// 到期软删行的自动彻底删除（b434）。
+///
+/// 判据与手动 `purge` **共用**同一套实现（`purge_one` + `DELETED_AT_EXPR` + `RECYCLE_TABLES`），
+/// 差别只有两点：① 谓词是"删除时间早于 cutoff"而不是主键列表；② 跨租户（平台级存储治理，
+/// 与 `[sys_log]` 保留期同族，理由见 `RecycleConfig` 的文档）。
+///
+/// 分期与隔离：**逐表独立事务**（一张表 SQL 失败不拖垮其余表，也不留半张表的中间态），
+/// 每张表最多 `batch_limit` 行（积压大 ⇒ 多跑几天，而不是一轮长事务把库拖死）。
+pub async fn auto_purge(
+    db: &DatabaseConnection,
+    retention_days: i64,
+    batch_limit: usize,
+    dry_run: bool,
+) -> AutoPurgeReport {
+    let cutoff = crate::common::datetime::now_naive() - chrono::Duration::days(retention_days);
+    let mut report = AutoPurgeReport {
+        dry_run,
+        retention_days,
+        ..AutoPurgeReport::default()
+    };
+    for meta in RECYCLE_TABLES {
+        match auto_purge_table(db, meta, &cutoff, batch_limit, dry_run).await {
+            Ok(0) => {}
+            Ok(n) => {
+                report.total += n;
+                report.tables.push(AutoPurgeTableResult {
+                    table: meta.table.to_string(),
+                    rows: n,
+                    failed: false,
+                });
+            }
+            Err(e) => {
+                report.failures.push(format!("{}: {e}", meta.table));
+                report.tables.push(AutoPurgeTableResult {
+                    table: meta.table.to_string(),
+                    rows: 0,
+                    failed: true,
+                });
+            }
+        }
+    }
+    report
+}
+
+/// 单表一轮：先在同一事务里选出候选主键，再逐条 `purge_one`。
+///
+/// **为什么候选要在事务内选**：选取与删除之间若被别的写插入（刚恢复又删除），
+/// 事务外的候选集就是过期快照。`purge_one` 的 SQL 仍带时间条件作第二道保险。
+async fn auto_purge_table(
+    db: &DatabaseConnection,
+    meta: &RecycleTable,
+    cutoff: &chrono::NaiveDateTime,
+    batch_limit: usize,
+    dry_run: bool,
+) -> Result<u64, ServiceError> {
+    if !identifier_is_safe(meta.table) || !identifier_is_safe(meta.pk) {
+        return Err(ServiceError::internal("回收站登记含非法标识符"));
+    }
+    let backend = db.get_database_backend();
+    let limit = batch_limit.max(1);
+    let txn = db
+        .begin()
+        .await
+        .map_err(|e| ServiceError::internal(&format!("开启自动清理事务失败: {e}")))?;
+
+    let mut binder = Binder::new(
+        backend,
+        format!("SELECT {} AS p FROM {}", meta.pk, meta.table),
+    );
+    let cutoff_ph = binder.bind_datetime(*cutoff);
+    binder.push(&format!(
+        // 排序把"最老的先删"钉住：分批时总是先清最久远的那批（若无序，某些行可能
+        // 因为总被随机排到后面而永远轮不到）。
+        " WHERE del_flag <> '0' AND {DELETED_AT_EXPR} < {cutoff_ph} ORDER BY {DELETED_AT_EXPR} ASC, {} ASC LIMIT {limit}",
+        meta.pk
+    ));
+    let rows = txn
+        .query_all_raw(binder.finish())
+        .await
+        .map_err(|e| ServiceError::internal(&format!("读取待清理行失败: {e}")))?;
+    let ids: Vec<i64> = rows
+        .iter()
+        .filter_map(|r| raw_cell::optional_i64(r, "p").ok().flatten())
+        .collect();
+
+    if dry_run {
+        // 演练档：**只统计**。回滚而不是提交，连"事务里删了又回滚"的锁放大都要避免
+        // （凌晨跑在业务库上，宁可什么都不做）。
+        let _ = txn.rollback().await;
+        return Ok(ids.len() as u64);
+    }
+
+    let mut removed = 0u64;
+    for id in ids {
+        if purge_one(
+            &txn,
+            backend,
+            meta,
+            id,
+            "",
+            None,
+            &PurgePredicate::DeletedBefore(cutoff),
+        )
+        .await?
+        {
+            removed += 1;
+        }
+    }
+    txn.commit()
+        .await
+        .map_err(|e| ServiceError::internal(&format!("提交自动清理事务失败: {e}")))?;
+    Ok(removed)
+}
+
+/// 自动清理的**策略快照**（给前端展示"回收站里的东西会留多久"）。
+///
+/// 前端此前只有"彻底删除"按钮，用户没有任何渠道知道"放着不管会不会自己消失"——
+/// 结果是两种都很坏的行为：要么以为会永远留着（其实半夜被清了），要么不敢删。
+/// 把档位与保留天数**从服务端下发**，不写死在前端（否则改配置后界面开始说谎）。
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RecyclePolicy {
+    /// `off` | `dry_run` | `on`
+    pub auto_purge_mode: String,
+    /// 生效保留天数（`off` 下也返回：前端用来显示"开启后留 N 天"）
+    pub retention_days: i64,
+    /// 单表单轮上限（生效值）
+    pub batch_limit: usize,
+}
+
+/// 组装策略快照。
+///
+/// **刻意不含 `can_purge`**：权限由 `PERM_ROUTE_TABLE` + 前端 `checkPermi` 单一判据承担，
+/// 服务端在这里再算一次"这个人能不能删"就是第二份判据（还容易被写成裸
+/// `permissions.includes()`）——前端按钮显隐读的就是 `checkPermi`，两处必然漂移。
+pub fn policy(config: &crate::config::settings::RecycleConfig) -> RecyclePolicy {
+    RecyclePolicy {
+        auto_purge_mode: config.auto_purge_mode().as_str().to_string(),
+        retention_days: config.retention_days(),
+        batch_limit: config.batch_limit(),
+    }
 }
 
 #[cfg(test)]
@@ -1066,6 +1298,20 @@ mod tests {
         db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite, sql))
             .await
             .unwrap_or_else(|e| panic!("执行失败: {e}\nSQL: {echo}"));
+    }
+
+    /// SQL 字符串字面量（测试夹具用）。夹具里全是常量，转义只为让单引号不炸。
+    fn q(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "''"))
+    }
+
+    /// 某角色行是否还在（1/0）。抽出来是为了让断言一眼看出「这行该不该在」。
+    async fn role_left(db: &DatabaseConnection, id: i64) -> i64 {
+        scalar(
+            db,
+            format!("SELECT COUNT(*) AS c FROM sys_role WHERE role_id = {id}"),
+        )
+        .await
     }
 
     async fn scalar(db: &DatabaseConnection, sql: String) -> i64 {
@@ -1358,7 +1604,262 @@ mod tests {
         assert_eq!(kept, 1, "父行没删掉时关联必须保留");
     }
 
-    /// 删除时间归一：两种存法（空格/带纳秒/已带 T）都必须出成 `…Z`。
+    /// b434：到期自动清理只动「删除时间早于保留期」的软删行。
+    ///
+    /// 五个样本各自钉住一种退化，缺一个就会出现"真的删了不该删的东西"：
+    /// - A 早已删除 ⇒ 必须删掉（否则开关等于空转）；
+    /// - B 昨天才删 ⇒ 必须留着（保留期的意义）；
+    /// - C 在用行（`del_flag='0'`）但 create_time 很老 ⇒ 必须留着（判据是删除时间不是创建时间）；
+    /// - D `update_time` 为 NULL、`create_time` 很老 ⇒ 必须删掉（COALESCE 回退真的在起作用）；
+    /// - E 两列都 NULL ⇒ 必须留着（时间不可知 ⇒ 永不自动删，宁可留僵尸行）。
+    #[tokio::test]
+    async fn auto_purge_only_deletes_rows_past_retention() {
+        let db = migrated().await;
+        let old = "2020-01-01 00:00:00";
+        let fresh = (crate::common::datetime::now_naive() - chrono::Duration::days(1))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let role = |id: i64, name: &str, flag: &str, ct: &str, ut: &str| {
+            format!(
+                "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, status, del_flag, \
+                 tenant_id, create_time, update_time) \
+                 VALUES ({id}, '{name}', '{name}_deleted_{id}', 1, '0', '{flag}', 0, {ct}, {ut})"
+            )
+        };
+        exec(&db, role(93101, "b434old", "2", &q(old), &q(old))).await;
+        exec(&db, role(93102, "b434fresh", "2", &q(&fresh), &q(&fresh))).await;
+        exec(&db, role(93103, "b434inuse", "0", &q(old), &q(old))).await;
+        exec(&db, role(93104, "b434nullut", "2", &q(old), "NULL")).await;
+        exec(&db, role(93105, "b434nullboth", "2", "NULL", "NULL")).await;
+
+        let report = auto_purge(&db, 30, 200, false).await;
+        assert!(
+            report.failures.is_empty(),
+            "干净库上不应有失败: {:?}",
+            report.failures
+        );
+        assert_eq!(
+            role_left(&db, 93101).await,
+            0,
+            "超过保留期的软删行必须被彻底删除"
+        );
+        assert_eq!(
+            role_left(&db, 93102).await,
+            1,
+            "保留期内的软删行必须留着（否则保留期形同虚设）"
+        );
+        assert_eq!(role_left(&db, 93103).await, 1, "在用行永远不在清理范围内");
+        assert_eq!(
+            role_left(&db, 93104).await,
+            0,
+            "update_time 为空必须回退到 create_time 判断，否则历史行永远清不掉"
+        );
+        assert_eq!(
+            role_left(&db, 93105).await,
+            1,
+            "两列都为空 ⇒ 时间不可知 ⇒ 永不自动删除（宁可留僵尸行，不可误删）"
+        );
+        let sys_role = report
+            .tables
+            .iter()
+            .find(|t| t.table == "sys_role")
+            .expect("sys_role 必须有计数");
+        assert_eq!(sys_role.rows, 2, "A 与 D 两条被删，其余三条留着");
+        assert!(!report.dry_run);
+    }
+
+    /// b434：演练档（`dry_run`）用同一判据统计，但**一行都不删**。
+    ///
+    /// 判据必须双向：只断言"没删"会放过一个恒返回 0 的空转实现（那样演练毫无意义），
+    /// 所以要同时断言"计数等于真删档会删的条数"。
+    #[tokio::test]
+    async fn auto_purge_dry_run_counts_but_deletes_nothing() {
+        let db = migrated().await;
+        let old = "2020-01-01 00:00:00";
+        exec(
+            &db,
+            format!(
+                "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, status, del_flag, \
+                 tenant_id, create_time, update_time) \
+                 VALUES (93201, 'b434dry', 'b434dry_deleted_93201', 1, '0', '2', 0, {0}, {0})",
+                q(old)
+            ),
+        )
+        .await;
+
+        let report = auto_purge(&db, 30, 200, true).await;
+        assert!(report.dry_run);
+        assert_eq!(report.total, 1, "演练档必须统计出「本会删 1 行」");
+        let left = scalar(
+            &db,
+            "SELECT COUNT(*) AS c FROM sys_role WHERE role_id = 93201".to_string(),
+        )
+        .await;
+        assert_eq!(left, 1, "演练档不得删任何数据");
+
+        // 同一判据下真删档删掉它 ⇒ 证明演练统计的确实是"真删会处理的那批"
+        let real = auto_purge(&db, 30, 200, false).await;
+        assert_eq!(real.total, 1);
+        let gone = scalar(
+            &db,
+            "SELECT COUNT(*) AS c FROM sys_role WHERE role_id = 93201".to_string(),
+        )
+        .await;
+        assert_eq!(gone, 0);
+    }
+
+    /// b434：单表单轮受 `batch_limit` 约束，且**最老的先删**。
+    ///
+    /// 无序分批会让"总被排到后面的行"永远轮不到（保留期大于 N 天的行永久滞留），
+    /// 所以排序也是判据的一部分，不只是性能考虑。
+    #[tokio::test]
+    async fn auto_purge_respects_batch_limit_and_removes_oldest_first() {
+        let db = migrated().await;
+        // 5 条软删行，删除时间从 100 天前到 60 天前（id 越大越新）
+        for (i, id) in [93301i64, 93302, 93303, 93304, 93305]
+            .into_iter()
+            .enumerate()
+        {
+            let ts = (crate::common::datetime::now_naive()
+                - chrono::Duration::days(100 - i as i64 * 10))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+            exec(
+                &db,
+                format!(
+                    "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, status, del_flag, \
+                     tenant_id, create_time, update_time) \
+                     VALUES ({id}, 'b434b{id}', 'b434b{id}_deleted_{id}', 1, '0', '2', 0, {0}, {0})",
+                    q(&ts)
+                ),
+            )
+            .await;
+        }
+        let first = auto_purge(&db, 30, 2, false).await;
+        assert_eq!(first.total, 2, "一轮最多删 batch_limit 条");
+        assert_eq!(role_left(&db, 93301).await, 0, "最老的两条先删（93301）");
+        assert_eq!(role_left(&db, 93302).await, 0, "最老的两条先删（93302）");
+        assert_eq!(role_left(&db, 93303).await, 1, "限额之后的行本轮不动");
+        // 第二轮继续往下删 ⇒ 积压靠"多跑几轮"消化，而不是一轮清空
+        let second = auto_purge(&db, 30, 2, false).await;
+        assert_eq!(second.total, 2);
+        assert_eq!(role_left(&db, 93303).await, 0);
+        assert_eq!(role_left(&db, 93304).await, 0);
+        assert_eq!(
+            role_left(&db, 93305).await,
+            1,
+            "最新的一条仍未到批（下一轮才轮到）"
+        );
+    }
+
+    /// b434 回归：级联清理**只对真的被删掉的行**生效（旧实现按整批 ids 清关联）。
+    ///
+    /// 旧实现在"同一批里一条能删、一条被恢复"时，会对整批 ids 删关联行 ⇒ 被恢复的角色
+    /// 丢掉自己的菜单/用户绑定：数据还在、授权没了，且没有任何日志能归因。本用例是它的
+    /// 回归钉（把 `purge_one` 改回批量删即红）。
+    #[tokio::test]
+    async fn purge_cascade_only_touches_rows_it_actually_deleted() {
+        let db = migrated().await;
+        for (id, name, flag) in [
+            (93401i64, "b434cascadeDel", "2"),
+            (93402, "b434cascadeKeep", "0"),
+        ] {
+            exec(
+                &db,
+                format!(
+                    "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, status, del_flag, tenant_id) \
+                     VALUES ({id}, '{name}', '{name}_deleted_{id}', 1, '0', '{flag}', 0)"
+                ),
+            )
+            .await;
+            exec(
+                &db,
+                format!("INSERT INTO sys_role_menu (role_id, menu_id) VALUES ({id}, 1)")
+                    .to_string(),
+            )
+            .await;
+            exec(
+                &db,
+                format!(
+                    "INSERT INTO sys_user_role (user_id, role_id, source) VALUES (1, {id}, 'manual')"
+                ),
+            )
+            .await;
+        }
+        // 一批里混着"能删"和"不能删"（被恢复/在用）
+        let removed = purge(&db, "sys_role", None, &[93401, 93402])
+            .await
+            .expect("彻底删除失败");
+        assert_eq!(removed, 1, "只删掉软删那条");
+        for (t, col) in [("sys_role_menu", "role_id"), ("sys_user_role", "role_id")] {
+            let del_children = scalar(
+                &db,
+                format!("SELECT COUNT(*) AS c FROM {t} WHERE {col} = 93401"),
+            )
+            .await;
+            assert_eq!(del_children, 0, "{t}: 被删父行的关联必须一起清掉");
+            let kept_children = scalar(
+                &db,
+                format!("SELECT COUNT(*) AS c FROM {t} WHERE {col} = 93402"),
+            )
+            .await;
+            assert_eq!(
+                kept_children, 1,
+                "{t}: 未删父行的关联必须保留（旧实现会把它们一起删掉 = 授权静默丢失）"
+            );
+        }
+    }
+
+    /// b434 形状锁：`DELETED_AT_EXPR` 引用的两列在**真实 schema** 里必须存在。
+    ///
+    /// 自动清理与回收站列表都靠这个表达式判断"什么时候删的"。若将来某张登记表的
+    /// 时间列改名/去掉，SQL 会在**运行期**才报错（而且只在凌晨的清理轮里），
+    /// 界面上只会看到"回收站列表空/自动清理一直失败"。
+    #[tokio::test]
+    async fn every_recycle_table_has_soft_delete_time_columns() {
+        let db = migrated().await;
+        for meta in RECYCLE_TABLES {
+            let rows = db
+                .query_all_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    format!("PRAGMA table_info('{}')", meta.table),
+                ))
+                .await
+                .unwrap_or_else(|e| panic!("读取 {} 表结构失败: {e}", meta.table));
+            let cols: Vec<String> = rows
+                .iter()
+                .filter_map(|r| r.try_get::<String>("", "name").ok())
+                .collect();
+            for need in ["update_time", "create_time"] {
+                assert!(
+                    cols.iter().any(|c| c == need),
+                    "{} 缺少 {need} 列：`DELETED_AT_EXPR` 会引用不存在的列，\
+                     回收站列表与到期自动清理都会在运行期失败（登记表与真实 schema 漂移）",
+                    meta.table
+                );
+            }
+        }
+    }
+
+    /// b434：策略快照必须与配置同源（前端据此告诉使用者"留多久"）。
+    #[test]
+    fn policy_mirrors_config() {
+        use crate::config::settings::RecycleConfig;
+        let off = policy(&RecycleConfig::default());
+        assert_eq!(off.auto_purge_mode, "off");
+        assert_eq!(off.retention_days, 30);
+        assert_eq!(off.batch_limit, 200);
+
+        let on = policy(&RecycleConfig {
+            auto_purge_mode: "on".to_string(),
+            auto_purge_retention_days: 7,
+            auto_purge_batch_limit: 50,
+        });
+        assert_eq!(on.auto_purge_mode, "on");
+        assert_eq!(on.retention_days, 7);
+        assert_eq!(on.batch_limit, 50);
+    }
+
     ///
     /// 这条不是"格式偏好"：前端 `parseTime` 只在看到 `T` 时按 UTC 解析，空格分隔的串
     /// 会被当**本地时间**——UTC 12:00 在东八区显示成 12:00 而不是 20:00，差 8 小时。
