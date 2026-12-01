@@ -281,7 +281,12 @@ pub struct CreateTableColumnDto {
     #[garde(skip)]
     pub default_value: Option<String>,
     /// 列注释
-    #[garde(skip)]
+    ///
+    /// b429：`gen_table_column.column_comment` 是 `varchar(500)`，此前 `#[garde(skip)]`
+    /// 不校验。表/列注释是**用户在建表表单里直接输入的文本**，超过列宽在 SQLite 上照存、
+    /// 在严格方言上 INSERT 报 1406/22001 变 500——而这类输入恰恰是"用户会写很长"的字段。
+    /// 按列宽拒收（400 点名字段与上限）比静默截断更可用：截断会悄悄改掉用户写的注释。
+    #[garde(length(chars, max = 500))]
     pub column_comment: Option<String>,
 }
 
@@ -295,8 +300,8 @@ pub struct CreateTableDto {
     /// 表名（必填，白名单：字母/数字/下划线，长度 1-64，必须以字母开头）
     #[garde(length(chars, min = 1, max = 64))]
     pub table_name: String,
-    /// 表注释
-    #[garde(skip)]
+    /// 表注释（长度上限同 `gen_table.table_comment` 列宽 500，理由见 `column_comment`）
+    #[garde(length(chars, max = 500))]
     pub table_comment: Option<String>,
     /// 列定义列表（至少 1 列）
     #[garde(length(min = 1))]
@@ -577,6 +582,14 @@ fn infer_html_type(column_type: &str, column_name: &str) -> String {
 
 // ==================== Service 实现 ====================
 
+/// `gen_table.table_comment` / `gen_table_column.column_comment` 的 DDL 宽度（都是 `VARCHAR(500)`）。
+///
+/// b429：这两个列的内容来源是**数据库自己的 COMMENT**（MySQL 表注释上限 2048 字符），
+/// 不受任何 DTO 的 garde 约束 ⇒ 直接写会在严格方言上 1406/22001 变 500，后果是
+/// "这张表永远导不进来"。写入前一律 `common::text_limit::clamp_opt_chars` 到这个宽度。
+/// 改这个数字必须同时改两处 migration（`gen_table` / `gen_table_column`）。
+pub const GEN_COMMENT_MAX_CHARS: usize = 500;
+
 /// 允许排序的列白名单（数据库列名 snake_case；前端 prop 经 camel_to_snake 归一后匹配）。
 ///
 /// 覆盖 gen_table 业务展示列；`options` / `gen_path` / `create_by` 等配置或内部列不开放动态排序。
@@ -835,11 +848,18 @@ impl GenTableService {
         let now = crate::common::datetime::now_naive();
         let table_am = GenTableActiveModel {
             table_name: Set(table_name.to_string()),
-            table_comment: Set(if table_comment.is_empty() {
-                None
-            } else {
-                Some(table_comment)
-            }),
+            // b429：注释来源是**数据库自己的 COMMENT**（MySQL 表注释上限 2048 字符），
+            // 不受 DTO 约束 ⇒ 直接写 `varchar(500)` 在严格方言上 1406/22001 变 500，
+            // 后果是"这张表永远导不进来"。这里按列宽钳制（`common::text_limit` 是本仓
+            // 有界文本列写入的唯一实现）；注释是展示性元数据，截断优于导入失败。
+            table_comment: Set(crate::common::text_limit::clamp_opt_chars(
+                if table_comment.is_empty() {
+                    None
+                } else {
+                    Some(table_comment)
+                },
+                GEN_COMMENT_MAX_CHARS,
+            )),
             class_name: Set(Some(class_name.clone())),
             tpl_category: Set(Some("crud".to_string())),
             tpl_web_type: Set(Some("element-plus".to_string())),
@@ -894,7 +914,11 @@ impl GenTableService {
                     GenTableColumnActiveModel {
                         table_id: Set(table_id),
                         column_name: Set(Some(col.column_name)),
-                        column_comment: Set(Some(col.column_comment)),
+                        // 同 table_comment：列注释同样来自 DB COMMENT，按列宽钳制
+                        column_comment: Set(crate::common::text_limit::clamp_opt_chars(
+                            Some(col.column_comment),
+                            GEN_COMMENT_MAX_CHARS,
+                        )),
                         column_type: Set(Some(col.column_type)),
                         rust_type: Set(Some(rust_type)),
                         rust_field: Set(Some(rust_field)),

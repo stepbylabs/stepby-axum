@@ -205,6 +205,11 @@ pub struct UserAddDto {
     pub user_name: String,
     #[garde(length(chars, min = 2, max = 30))]
     pub nick_name: String,
+    // b429：`sys_user.email` 是 `varchar(50)`，此前只有 `#[garde(email)]`（只校格式、不校长度）
+    // ⇒ 63 字邮箱真机 200 通过并完整落库。SQLite 的动态类型不拦，于是 dev/test 全绿；
+    // 任何严格方言（MySQL 1406 / PG 22001）会在 INSERT 时 500，用户拿不到"邮箱太长"这种
+    // 可据此修改的 400。与前端 `maxlength="50"`、与 `sys_dept` 侧同款写法对齐。
+    #[garde(length(chars, max = 50))]
     #[garde(email)]
     pub email: Option<String>,
     // 手机号校验改为按地区（方案 D，G18）：移除固定中国号段正则，改由 validate_phone_by_region 统一校验
@@ -242,6 +247,8 @@ pub struct UserEditDto {
     pub dept_id: Option<i64>,
     #[garde(length(chars, min = 2, max = 30))]
     pub nick_name: Option<String>,
+    /// b429：长度上限与列宽 50、前端 `maxlength="50"` 对齐（理由见 `UserAddDto::email`）。
+    #[garde(length(chars, max = 50))]
     #[garde(email)]
     pub email: Option<String>,
     #[garde(skip)]
@@ -363,6 +370,8 @@ pub struct UserPwdUpdateDto {
 pub struct ProfileUpdateDto {
     #[garde(length(chars, min = 2, max = 30))]
     pub nick_name: Option<String>,
+    /// b429：长度上限与列宽 50、前端 `maxlength="50"` 对齐（理由见 `UserAddDto::email`）。
+    #[garde(length(chars, max = 50))]
     #[garde(email)]
     pub email: Option<String>,
     // 手机号校验改为按地区（方案 D，G18）

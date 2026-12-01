@@ -138,7 +138,16 @@ pub struct ConfigAddDto {
     pub config_name: Option<String>,
     #[garde(length(chars, min = 1, max = 100))]
     pub config_key: String,
-    #[garde(skip)]
+    // b429：`sys_config.config_value` 是 `varchar(255)`，此前 `#[garde(skip)]` 完全不校验
+    // ⇒ 真机 300 字配置值 200 通过并完整落库（SQLite 动态类型不拦）。而前端 `maxlength`
+    // 写的是 **500**（照抄 RuoYi 的 `varchar(500)`），于是三处口径互不一致：
+    // 前端说 500 / schema 说 255 / 后端什么都不说。
+    // 收紧到 255 而不是放宽 schema：SQLite 无 `ALTER COLUMN`，放宽要走整表重建，
+    // 不在变化面轮的风险预算内；而 255 是当前唯一被写进 schema 的数字。
+    // 若确需更长，三处必须同时改：本上限 + `sys_config` 列宽（迁移/rebuild）+ 前端 maxlength。
+    // `min = 0` 是显式的空下界（garde 的 min 可省，但前端的 `FIELD_LIMITS` 守卫按
+    // "min/max 成对"对账后端源码，省掉 min 会让那条判据读成"后端无约束"⇒ 误报）。
+    #[garde(length(chars, min = 0, max = 255))]
     pub config_value: Option<String>,
     #[garde(skip)]
     pub config_type: Option<String>,
@@ -166,7 +175,16 @@ pub struct ConfigEditDto {
     pub config_name: Option<String>,
     #[garde(length(chars, min = 1, max = 100))]
     pub config_key: String,
-    #[garde(skip)]
+    // b429：`sys_config.config_value` 是 `varchar(255)`，此前 `#[garde(skip)]` 完全不校验
+    // ⇒ 真机 300 字配置值 200 通过并完整落库（SQLite 动态类型不拦）。而前端 `maxlength`
+    // 写的是 **500**（照抄 RuoYi 的 `varchar(500)`），于是三处口径互不一致：
+    // 前端说 500 / schema 说 255 / 后端什么都不说。
+    // 收紧到 255 而不是放宽 schema：SQLite 无 `ALTER COLUMN`，放宽要走整表重建，
+    // 不在变化面轮的风险预算内；而 255 是当前唯一被写进 schema 的数字。
+    // 若确需更长，三处必须同时改：本上限 + `sys_config` 列宽（迁移/rebuild）+ 前端 maxlength。
+    // `min = 0` 是显式的空下界（garde 的 min 可省，但前端的 `FIELD_LIMITS` 守卫按
+    // "min/max 成对"对账后端源码，省掉 min 会让那条判据读成"后端无约束"⇒ 误报）。
+    #[garde(length(chars, min = 0, max = 255))]
     pub config_value: Option<String>,
     #[garde(skip)]
     pub config_type: Option<String>,

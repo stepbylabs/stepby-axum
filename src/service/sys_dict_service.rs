@@ -167,9 +167,12 @@ pub struct DictDataAddDto {
     pub dict_value: String,
     #[garde(length(chars, min = 1, max = 100))]
     pub dict_type: String,
-    #[garde(skip)]
+    // b429：`sys_dict_data.css_class` / `list_class` 都是 `varchar(100)`，此前 `#[garde(skip)]`
+    // 完全不校验 ⇒ 超 100 字的类名在 SQLite 上照存，在严格方言上 INSERT 报 1406/22001 变 500。
+    // 这两个字段最终只渲染进 `class` 属性（注入面为零），所以按列宽拒收比截断更直接。
+    #[garde(length(chars, max = 100))]
     pub css_class: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 100))]
     pub list_class: Option<String>,
     #[garde(skip)]
     pub is_default: Option<String>,
@@ -197,9 +200,12 @@ pub struct DictDataEditDto {
     pub dict_value: String,
     #[garde(length(chars, min = 1, max = 100))]
     pub dict_type: String,
-    #[garde(skip)]
+    // b429：`sys_dict_data.css_class` / `list_class` 都是 `varchar(100)`，此前 `#[garde(skip)]`
+    // 完全不校验 ⇒ 超 100 字的类名在 SQLite 上照存，在严格方言上 INSERT 报 1406/22001 变 500。
+    // 这两个字段最终只渲染进 `class` 属性（注入面为零），所以按列宽拒收比截断更直接。
+    #[garde(length(chars, max = 100))]
     pub css_class: Option<String>,
-    #[garde(skip)]
+    #[garde(length(chars, max = 100))]
     pub list_class: Option<String>,
     #[garde(skip)]
     pub is_default: Option<String>,

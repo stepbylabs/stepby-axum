@@ -204,5 +204,32 @@ mod tests {
                 "{rel} 里找不到列定义 `{needle}`——列宽变了就必须同步 LOG_TEXT_COLUMN_MAX_CHARS"
             );
         }
+
+        // b429：注释列（`gen_table.task_comment` / `gen_table_column.column_comment`）的
+        // 钳制常量同样不得与 DDL 脱钩。它与上面四条不同源（不是日志列，500 而非 1000），
+        // 但同样只有常量与迁移两侧，缺一边就静默越界——所以同一把尺一起量。
+        const GEN_COMMENT_MIGRATION: &str =
+            "migration/src/migrations/m20250716_000001_gen_and_notice_read.rs";
+        let gen_src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(GEN_COMMENT_MIGRATION),
+        )
+        .unwrap_or_else(|e| panic!("读不到 {GEN_COMMENT_MIGRATION}：{e}（迁移改名后本锁需同步）"));
+        // 迁移里三张表都有这两列（初始建表 + 两次重建），出现次数不足说明结构变了
+        let want_500 = format!(
+            "VARCHAR({})",
+            crate::service::gen_table_service::GEN_COMMENT_MAX_CHARS
+        );
+        let table_hits = gen_src
+            .matches(&format!("table_comment     {want_500}"))
+            .count();
+        let column_hits = gen_src
+            .matches(&format!("column_comment {want_500}"))
+            .count();
+        assert!(
+            table_hits >= 1 && column_hits >= 1,
+            "gen 表注释列的 DDL 宽度与 GEN_COMMENT_MAX_CHARS 脱钩：\
+             期望 `table_comment     {want_500}` 与 `column_comment {want_500}` 各至少 1 处，\
+             实际 {table_hits} / {column_hits}"
+        );
     }
 }
