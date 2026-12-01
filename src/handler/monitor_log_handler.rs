@@ -76,9 +76,19 @@ pub struct LogFilesResponse {
     pub rows: Vec<LogFileInfo>,
 }
 
+/// tail 的查询参数。
+///
+/// b425：补 `rename_all = "camelCase"` + 逐字段 `alias`（旧 snake_case 保持可用）。
+/// 立案：全平台 300+ 查询参数都是 camelCase（`pageNum` / `userName` / `beginTime` …），
+/// 只有本 DTO 还叫 `file_name`——按平台约定拼 `?fileName=…` 的调用方拿到的是
+/// **400「请求参数解析失败」**（axum 的 Query 拒绝不点名缺哪个字段），排查成本远高于
+/// 一个字段名。真机取证：`?fileName=app.log.2026-11-30` ⇒ 400，`?file_name=…` ⇒ 200。
+/// `alias` 保留旧名 ⇒ 现有前端（`views/monitor/logtail` 发的就是 `file_name`）零改动。
 #[derive(Debug, Deserialize, IntoParams)]
+#[serde(rename_all = "camelCase")]
 pub struct LogTailQuery {
     /// 日志文件名，如 app.log.2026-08-18
+    #[serde(alias = "file_name")]
     pub file_name: String,
     /// 级别过滤（TRACE/DEBUG/INFO/WARN/ERROR，空=全部）
     pub level: Option<String>,

@@ -3637,4 +3637,190 @@ mod tests;
             all.len()
         );
     }
+
+    // ==================== 判据 6：查询参数命名一致性（b425） ====================
+
+    /// **协议强制**用 snake_case 的查询 DTO（RFC 6749 / 7636 / 7592 的字面参数名）。
+    /// 这两个 DTO 必须留在白名单里——`client_id` / `redirect_uri` / `id_token_hint`
+    /// 改名即不合规；同时白名单**自己也要做活性校验**，否则代码删了白名单照绿。
+    const SPEC_SNAKE_QUERY_DTOS: &[(&str, &str)] = &[
+        ("AuthorizeQuery", "client_id"),
+        ("LogoutQuery", "id_token_hint"),
+    ];
+
+    /// 从 `pub struct` 位置向前取**紧邻的属性段**（只折以 `#[` 开头的行）。
+    ///
+    /// 找不到 `#[derive` 就返回空串：那说明前面不是属性块（可能是上一个结构体的字段），
+    /// 直接拼 15 行会读到别人的 `rename_all` ⇒ 假绿。
+    fn attrs_before(text: &str, struct_pos: usize) -> String {
+        let head = &text[..struct_pos];
+        let mut lines: Vec<&str> = head.lines().rev().take(15).collect();
+        lines.reverse();
+        let mut acc: Vec<&str> = Vec::new();
+        let mut depth = 0i32;
+        for l in lines.iter().rev() {
+            let t = l.trim_start();
+            if depth > 0 {
+                acc.push(l);
+                depth += t.matches('[').count() as i32 - t.matches(']').count() as i32;
+                continue;
+            }
+            if t.starts_with("#[") {
+                acc.push(l);
+                depth += t.matches('[').count() as i32 - t.matches(']').count() as i32;
+                continue;
+            }
+            if t.is_empty() || t.starts_with("//") || t.starts_with("///") {
+                continue;
+            }
+            break;
+        }
+        acc.reverse();
+        let joined = acc.join("\n");
+        if joined.contains("#[derive") {
+            joined
+        } else {
+            String::new()
+        }
+    }
+
+    /// 查询 DTO 命名扫描（真实码与控制组合成码共用）
+    fn snake_query_dtos(rel: &str, text: &str) -> Vec<(String, Vec<String>, String)> {
+        let mut used: Vec<String> = Vec::new();
+        for cap in regex_lite_find_all(text, "Query<") {
+            let rest = &text[cap..];
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() && name.chars().next().is_some_and(|c| c.is_uppercase()) {
+                used.push(name);
+            }
+        }
+        let mut out = Vec::new();
+        for name in used {
+            let needle = format!("pub struct {name}");
+            let Some(pos) = text.find(&needle) else {
+                continue;
+            };
+            let Some(open) = text[pos..].find('{').map(|i| pos + i) else {
+                continue;
+            };
+            let Some(close) = text[open..].find('}').map(|i| open + i) else {
+                continue;
+            };
+            let body = &text[open + 1..close];
+            let mut fields: Vec<String> = Vec::new();
+            for line in body.lines() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("pub ")
+                    && let Some(colon) = rest.find(':')
+                {
+                    let f = rest[..colon].trim().to_string();
+                    if f.chars().all(|c| c.is_alphanumeric() || c == '_') && !f.is_empty() {
+                        fields.push(f);
+                    }
+                }
+            }
+            let snake: Vec<String> = fields.into_iter().filter(|f| f.contains('_')).collect();
+            if snake.is_empty() {
+                continue;
+            }
+            let attrs = attrs_before(text, pos);
+            out.push((format!("{rel}::{name}"), snake, attrs));
+        }
+        out
+    }
+
+    /// 极简“找所有出现位置”：只为取名用，不做正则（避免依赖正则的转义细节）
+    fn regex_lite_find_all(text: &str, needle: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut from = 0usize;
+        while let Some(i) = text[from..].find(needle) {
+            let pos = from + i;
+            out.push(pos + needle.len());
+            from = pos + needle.len();
+        }
+        out
+    }
+
+    /// 形状锁：被 `Query<T>` 消费的 DTO 若含下划线字段，必须 `rename_all = "camelCase"`。
+    ///
+    /// ## 立案（真机 b425）
+    ///
+    /// `GET /monitor/log/tail?fileName=app.log.2026-11-30` ⇒ **400「请求参数解析失败」**，
+    /// 而 `?file_name=…` ⇒ 200。axum 的 Query 拒绝**不点名缺哪个字段**，按平台约定
+    /// （全仓 300+ 查询参数都是 camelCase）拼参数的人只能靠猜。同族还有
+    /// `AnchorListQuery`（归档锚点）与 `ScimGroupQueryDto`（SCIM 组列表）。
+    ///
+    /// 现在三个 DTO 都是 `rename_all = "camelCase"` + 逐字段 `alias`（旧 snake_case 仍可用），
+    /// 本锁防回潮：新写的查询 DTO 若只认 snake_case，前端/第三方按约定拼参数就是 400。
+    #[test]
+    fn query_dtos_use_camel_case_params() {
+        use crate::common::prod_scan::{prod_files, require_volume};
+
+        let files = prod_files(&Scan {
+            exclude: SELF_EXCLUDE,
+            ..Scan::default()
+        });
+        require_volume(&files, 300, 20_000, "查询参数命名一致性锁");
+
+        let mut hits: Vec<String> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for f in &files {
+            for (who, snake, attrs) in snake_query_dtos(&f.rel, &f.text()) {
+                seen.push(who.clone());
+                let is_spec = SPEC_SNAKE_QUERY_DTOS
+                    .iter()
+                    .any(|(n, _)| who.ends_with(&format!("::{n}")));
+                if is_spec {
+                    continue;
+                }
+                if !attrs.contains("rename_all = \"camelCase\"") {
+                    hits.push(format!("{who}  下划线字段={snake:?}"));
+                }
+            }
+        }
+        let distinct: std::collections::BTreeSet<&String> = seen.iter().collect();
+        assert!(
+            distinct.len() >= 20,
+            "采集面异常：含下划线字段的查询 DTO 去重后应远多于 20 个（实际 {}）: {seen:?}",
+            distinct.len()
+        );
+        assert!(
+            hits.is_empty(),
+            "查询 DTO 必须 rename_all = \"camelCase\"（可加 alias 兼容旧名），\
+             否则按平台约定拼参数的调用方只会拿到不点名字段的 400:\n{}",
+            hits.join("\n")
+        );
+
+        // 白名单活性：协议强制的两个 DTO 必须仍在生产面、且仍带各自的规定字段
+        let all: Vec<String> = files.iter().map(|f| f.text()).collect();
+        for (name, field) in SPEC_SNAKE_QUERY_DTOS {
+            let found = all.iter().any(|t| {
+                t.contains(&format!("pub struct {name}")) && t.contains(&format!("pub {field}:"))
+            });
+            assert!(
+                found,
+                "白名单里的 {name}/{field} 已不存在——白名单必须随代码一起收敛，不得空转"
+            );
+        }
+
+        // 合成双向：坏形状必须被抓、好形状不得误报
+        let bad = "fn h() {}\n#[derive(Debug, serde::Deserialize)]\npub struct Q1 {\n    pub a_b: Option<u64>,\n}\nfn g(q: axum::extract::Query<Q1>) {}\n";
+        let got = snake_query_dtos("synth.rs", bad);
+        assert_eq!(got.len(), 1, "合成违规必须进采集面");
+        assert!(
+            !got[0].2.contains("rename_all"),
+            "合成违规的属性段不得被误判成已重命名"
+        );
+        let good = "fn h() {}\n#[derive(Debug, serde::Deserialize)]\n#[serde(rename_all = \"camelCase\")]\npub struct Q2 {\n    pub a_b: Option<u64>,\n}\nfn g(q: axum::extract::Query<Q2>) {}\n";
+        let got = snake_query_dtos("synth.rs", good);
+        assert_eq!(got.len(), 1, "合规写法也必须进采集面（否则活性无从判定）");
+        assert!(
+            got[0].2.contains("rename_all = \"camelCase\""),
+            "合规写法的属性段必须被取到，实际: {:?}",
+            got[0].2
+        );
+    }
 }

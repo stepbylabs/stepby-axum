@@ -837,11 +837,18 @@ pub async fn archive_anchors(
 }
 
 /// 归档锚点列表查询参数
+///
+/// b425：平台查询参数统一 camelCase（`pageNum` / `pageSize`），本 DTO 此前只认
+/// `page_num` / `page_size`——按约定拼参数的调用方会被 axum 的 Query 拒绝成
+/// **400「请求参数解析失败」（不点名缺哪个字段）**。`alias` 保留旧名 ⇒ 现有调用零改动。
 #[derive(Debug, Clone, serde::Deserialize, IntoParams)]
+#[serde(rename_all = "camelCase")]
 pub struct AnchorListQuery {
     /// 页码（默认 1）
+    #[serde(alias = "page_num")]
     pub page_num: Option<u64>,
     /// 页大小（默认 20，上限 100）
+    #[serde(alias = "page_size")]
     pub page_size: Option<u64>,
 }
 

@@ -45,11 +45,20 @@ fn scim_to_app(e: ScimError) -> AppError {
 }
 
 /// 列表查询参数
+///
+/// b425：平台查询参数统一 camelCase；本 DTO 此前只认 snake_case，按约定拼
+/// `pageNum` 的调用方会被 axum 的 Query 拒绝成 400「请求参数解析失败」（不点名字段）。
+/// `alias` 保留旧名 ⇒ 现有调用零改动。
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
 pub struct ScimGroupQueryDto {
+    #[serde(alias = "page_num")]
     pub page_num: Option<u64>,
+    #[serde(alias = "page_size")]
     pub page_size: Option<u64>,
+    #[serde(alias = "display_name")]
     pub display_name: Option<String>,
+    #[serde(alias = "mapping_type")]
     pub mapping_type: Option<String>,
 }
 
