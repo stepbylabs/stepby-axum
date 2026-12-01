@@ -1991,7 +1991,8 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
         // `aggregate_count`）。登记在这里是硬要求：漏登记＝这批解码点没有任何判据盯着，
         // 而下一条"把 Err 折成默认值"就会静默通过。
         // b434：到期自动清理多一处 `optional_i64`（选出的候选主键），10 → 11。
-        ("src/service/recycle_service.rs", 11),
+        // b435：文本外键守卫多两处（`optional_str` 读被引用值 + `aggregate_count` 数子行），11 → 13。
+        ("src/service/recycle_service.rs", 13),
     ];
 
     /// 消费者表的条数与 SCIM 两份加起来必须覆盖"当前所有引用了通道的生产文件"——

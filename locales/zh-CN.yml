@@ -73,6 +73,7 @@ error:
     skip_missing: "记录已不在回收站（可能已被恢复或彻底删除）"
     skip_conflict: "唯一键 %{value} 已被在用记录占用，需先改名或彻底删除占用者"
     skip_parent_deleted: "上级记录（表 %{table}）仍在回收站，请先恢复上级"
+    blocked_by_references: "该记录仍被 %{count} 条数据引用（表 %{table}），彻底删除会留下指向不存在父级的孤儿数据；请先处理这些关联数据"
 
   upload_scan:
     rejected: 上传文件未通过安全扫描，已拒绝

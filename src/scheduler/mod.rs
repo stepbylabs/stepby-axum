@@ -2476,15 +2476,16 @@ async fn cleanup_expired_logs_inner(
                         report.total,
                         report.retention_days
                     );
-                } else if report.total > 0 {
+                } else if report.total > 0 || report.skipped > 0 {
                     tracing::info!(
-                        "cleanup_expired_logs: 回收站自动彻底删除 {} 行（保留 {} 天）: {:?}",
+                        "cleanup_expired_logs: 回收站自动彻底删除 {} 行（跳过 {} 行，保留 {} 天）: {:?}",
                         report.total,
+                        report.skipped,
                         report.retention_days,
                         report
                             .tables
                             .iter()
-                            .map(|t| (t.table.as_str(), t.rows))
+                            .map(|t| (t.table.as_str(), t.rows, t.skipped))
                             .collect::<Vec<_>>()
                     );
                 }

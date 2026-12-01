@@ -83,6 +83,15 @@ pub struct RecycleTable {
     pub parent: Option<(&'static str, &'static str, &'static str, bool)>,
     /// 仅平台管理员：表上没有租户归属，或数据本身就是"平台级配置"
     pub platform_only: bool,
+    /// **文本外键**子表：(子表, 子表列, 本表被引用的列)。指向本表的"值"而不是主键。
+    ///
+    /// 为什么不能像 `purge_children` 那样按值级联删：同名父行可能已被重建
+    /// （`sys_dict_type.dict_type` 就是典型——删掉 `sys_dict_data` 里同值的行，
+    /// 会连带毁掉**新类型**的数据，b433 已写明）。所以这里的语义是**阻止**：
+    /// 只要还有子行引用这个值，父行就不允许被物理删除（否则那些子行会变成
+    /// "类型不存在却仍然存在"的孤儿——真机取证：`sys_dict_data` 里有一条
+    /// `dict_type='b432deldt'`，而 `sys_dict_type` 里已经没有任何行）。
+    pub text_children: &'static [(&'static str, &'static str, &'static str)],
 }
 
 /// 可回收表登记（22 张）。新增带 `del_flag` 的表时，本表与 [`EXEMPT`] 必须二选一，
@@ -96,6 +105,7 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
         unrename: &[("user_name", 30), ("scim_external_id", 255)],
         parent: None,
         purge_children: &[("sys_user_role", "user_id"), ("sys_user_post", "user_id")],
+        text_children: &[],
         platform_only: false,
     },
     RecycleTable {
@@ -106,6 +116,7 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
         unrename: &[("role_key", 100)],
         parent: None,
         purge_children: &[("sys_role_menu", "role_id"), ("sys_user_role", "role_id")],
+        text_children: &[],
         platform_only: false,
     },
     RecycleTable {
@@ -116,6 +127,7 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
         unrename: &[],
         parent: Some(("parent_id", "sys_dept", "dept_id", true)),
         purge_children: &[],
+        text_children: &[],
         platform_only: false,
     },
     RecycleTable {
@@ -129,6 +141,7 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
             ("sys_role_menu", "menu_id"),
             ("sys_tenant_menu", "ref_menu_id"),
         ],
+        text_children: &[],
         // 菜单是**全平台**权限面：租户管理员能恢复菜单等于能给自己发入口，
         // 与 `PLATFORM_ONLY_PERM_PREFIXES` 的口径一致。
         platform_only: true,
@@ -141,6 +154,7 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
         unrename: &[("post_code", 64)],
         parent: None,
         purge_children: &[],
+        text_children: &[],
         platform_only: false,
     },
     RecycleTable {
@@ -151,6 +165,9 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
         unrename: &[("dict_type", 100)],
         parent: None,
         purge_children: &[],
+        // 字典数据按 `dict_type`（**文本**）挂在类型上：类型被物理删掉而数据还在，
+        // 那批数据就成了"选不到父类型"的孤儿（真机已出现一条 `b432deldt`）。
+        text_children: &[("sys_dict_data", "dict_type", "dict_type")],
         platform_only: false,
     },
     RecycleTable {
@@ -161,6 +178,7 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
         unrename: &[],
         parent: Some(("dict_type", "sys_dict_type", "dict_type", false)),
         purge_children: &[],
+        text_children: &[],
         platform_only: false,
     },
     RecycleTable {
@@ -171,6 +189,7 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
         unrename: &[("job_name", 64)],
         parent: None,
         purge_children: &[],
+        text_children: &[],
         platform_only: false,
     },
     RecycleTable {
@@ -181,6 +200,7 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
         unrename: &[],
         parent: None,
         purge_children: &[],
+        text_children: &[],
         platform_only: false,
     },
     RecycleTable {
@@ -191,6 +211,7 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
         unrename: &[("report_code", 64)],
         parent: None,
         purge_children: &[],
+        text_children: &[],
         platform_only: false,
     },
     RecycleTable {
@@ -201,6 +222,7 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
         unrename: &[],
         parent: Some(("report_id", "sys_report", "report_id", true)),
         purge_children: &[],
+        text_children: &[],
         platform_only: false,
     },
     RecycleTable {
@@ -211,6 +233,7 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
         unrename: &[("dataset_code", 64)],
         parent: None,
         purge_children: &[],
+        text_children: &[],
         platform_only: false,
     },
     RecycleTable {
@@ -221,6 +244,7 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
         unrename: &[("dashboard_code", 64)],
         parent: None,
         purge_children: &[],
+        text_children: &[],
         platform_only: false,
     },
     RecycleTable {
@@ -231,6 +255,7 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
         unrename: &[("flow_code", 64)],
         parent: None,
         purge_children: &[],
+        text_children: &[],
         platform_only: false,
     },
     RecycleTable {
@@ -241,6 +266,7 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
         unrename: &[],
         parent: Some(("flow_id", "flow_definition", "flow_id", true)),
         purge_children: &[],
+        text_children: &[],
         platform_only: false,
     },
     RecycleTable {
@@ -251,6 +277,7 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
         unrename: &[],
         parent: None,
         purge_children: &[],
+        text_children: &[],
         platform_only: false,
     },
     RecycleTable {
@@ -261,6 +288,7 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
         unrename: &[],
         parent: None,
         purge_children: &[],
+        text_children: &[],
         platform_only: false,
     },
     RecycleTable {
@@ -271,6 +299,7 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
         unrename: &[],
         parent: None,
         purge_children: &[],
+        text_children: &[],
         platform_only: false,
     },
     RecycleTable {
@@ -281,6 +310,7 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
         unrename: &[],
         parent: None,
         purge_children: &[],
+        text_children: &[],
         platform_only: false,
     },
     RecycleTable {
@@ -291,6 +321,7 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
         unrename: &[("external_id", 255)],
         parent: None,
         purge_children: &[],
+        text_children: &[],
         platform_only: false,
     },
     RecycleTable {
@@ -301,6 +332,7 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
         unrename: &[("domain", 255)],
         parent: None,
         purge_children: &[],
+        text_children: &[],
         platform_only: false,
     },
     RecycleTable {
@@ -311,9 +343,36 @@ pub const RECYCLE_TABLES: &[RecycleTable] = &[
         unrename: &[],
         parent: None,
         purge_children: &[],
+        text_children: &[],
         platform_only: true,
     },
 ];
+
+/// **只清理、不可恢复**的软删表（b435）。
+///
+/// 它们不进回收站（恢复语义另有归属：`sys_tenant_menu` 走 **Revive**——删除保留原名，
+/// 重建同一 `ref_menu_id` 时复活软删行），但**软删行会一直积累**：每次租户管理员删掉一个
+/// 自建导航节点就多一行，永远不会被任何路径回收。
+///
+/// b434 把"到期自动彻底删除"建在 `RECYCLE_TABLES` 上 ⇒ 这张表落在清理面之外；
+/// 这正是本仓反复出现的"采集面缺一张表，于是'计数为 0'被读成事实"（b428 的教训）。
+/// 所以单列一张表：**恢复面**与**清理面**是两个维度，不能因为不进回收站就不清理。
+///
+/// 判据 `purge_only_tables_are_exempt_and_cleanable` 钉三件事：① 它们必须同时出现在
+/// `EXEMPT` 里（说明"为什么不给恢复入口"有理由）；② 真实 schema 必须有 `del_flag` 与
+/// 两个时间列（否则自动清理的运行期 SQL 会失败）；③ 不得与 `RECYCLE_TABLES` 重复
+/// （重复会让同一行被两条路径各删一次，`removed` 计数虚高）。
+pub const PURGE_ONLY: &[RecycleTable] = &[RecycleTable {
+    table: "sys_tenant_menu",
+    pk: "l3_id",
+    label: "ref_menu_id",
+    tenant_col: Some("tenant_id"),
+    unrename: &[],
+    parent: None,
+    purge_children: &[],
+    text_children: &[],
+    platform_only: false,
+}];
 
 /// **不**进回收站的表 + 逐条理由（不得写"同上"类跨条目指代）。
 ///
@@ -1010,6 +1069,21 @@ enum PurgePredicate<'a> {
     DeletedBefore(&'a chrono::NaiveDateTime),
 }
 
+/// 单行物理删除的结局。
+///
+/// **为什么需要区分"没删掉"的三种原因**：`bool` 只能表达删没删，调用方于是无法区分
+/// "这行已经不在回收站了"（正常跳过）与"还有子行引用它"（必须告诉使用者去处理子行，
+/// 否则他只会看到"点了没反应"）。手动静默返回 0 是最容易被当成"功能坏了"的形态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PurgeOutcome {
+    /// 父行真的被删掉（含级联子行清理）
+    Deleted,
+    /// 不满足删除条件（已恢复 / 不属于本租户 / 不早于保留期）
+    NotMatched,
+    /// 有文本外键子行仍引用它 ⇒ 拒绝删除。参数 = (子表, 引用行数)
+    BlockedByTextChildren(&'static str, u64),
+}
+
 /// 删除一行（父行 + 关联行），返回**父行是否真的被删掉**。
 ///
 /// 调用方负责事务；本函数内所有语句都在调用方事务里，失败即回滚。
@@ -1021,7 +1095,69 @@ async fn purge_one(
     tenant_col: &str,
     tid: Option<i64>,
     pred: &PurgePredicate<'_>,
-) -> Result<bool, ServiceError> {
+) -> Result<PurgeOutcome, ServiceError> {
+    // 文本外键：先看还有没有子行引用本行（引用的是"值"不是主键，因此必须先读出本行的值）。
+    // 有引用 ⇒ **拒绝**（否则子行会变成"父级不存在却仍在用"的孤儿，且以后同名父行重建时
+    // 会静默继承这批旧数据 —— 真机已出现一条 `dict_type='b432deldt'` 的孤儿字典数据）。
+    if !meta.text_children.is_empty() {
+        // 必须先读出**被引用的列**的值（不是主键）：子表按值引用，用主键去比对
+        // 永远找不到子行 ⇒ 守卫恒放行（本轮首版就是这么写的，判据当场抓了出来）。
+        let ref_col = meta.text_children[0].2;
+        if !identifier_is_safe(ref_col) {
+            return Err(ServiceError::internal("文本外键登记含非法父列"));
+        }
+        let mut sb = Binder::new(
+            backend,
+            format!("SELECT {ref_col} AS v FROM {}", meta.table),
+        );
+        let id_ph = sb.bind_i64(id);
+        sb.push(&format!(" WHERE del_flag <> '0' AND {} = {id_ph}", meta.pk));
+        let rows = txn
+            .query_all_raw(sb.finish())
+            .await
+            .map_err(|e| ServiceError::internal(&format!("读取待删行的引用值失败: {e}")))?;
+        if let Some(value) = rows
+            .first()
+            .and_then(|r| raw_cell::optional_str(r, "v").ok().flatten())
+        {
+            // **软删会改名**（`unrename` 里的列被写成 `原名_deleted_<主键>`），而子行引用的是
+            // **改名之前**的原值 —— 只看当前存储值会让守卫恒放行。真机取证（b435）：
+            // 字典类型 `b435probedict` 软删后列值变成 `b435probedict_deleted_1045`，
+            // 而 `sys_dict_data.dict_type` 仍是 `b435probedict` ⇒ 首版守卫放行、父行被删、
+            // 子行成孤儿。所以候选值 = {当前值, 反解原名}，任一命中即阻断。
+            let mut candidates: Vec<String> = vec![value.clone()];
+            if meta.unrename.iter().any(|(c, _)| *c == ref_col)
+                && let Some((base, original_id)) =
+                    crate::common::soft_delete_key::split_freed_key(&value)
+                && original_id == id
+                && !base.is_empty()
+                && base != value
+            {
+                candidates.push(base.to_string());
+            }
+            for (child_table, child_col, _parent_col) in meta.text_children {
+                if !identifier_is_safe(child_table) || !identifier_is_safe(child_col) {
+                    return Err(ServiceError::internal("文本外键登记含非法标识符"));
+                }
+                for cand in &candidates {
+                    let mut cb =
+                        Binder::new(backend, format!("SELECT COUNT(*) AS c FROM {child_table}"));
+                    let vp = cb.bind_str(cand);
+                    cb.push(&format!(" WHERE {child_col} = {vp}"));
+                    let count_rows = txn
+                        .query_all_raw(cb.finish())
+                        .await
+                        .map_err(|e| ServiceError::internal(&format!("检查子表引用失败: {e}")))?;
+                    let n =
+                        raw_cell::aggregate_count(count_rows.into_iter().next(), "c").unwrap_or(0);
+                    if n > 0 {
+                        return Ok(PurgeOutcome::BlockedByTextChildren(child_table, n as u64));
+                    }
+                }
+            }
+        }
+    }
+
     let mut binder = Binder::new(backend, format!("DELETE FROM {}", meta.table));
     let id_ph = binder.bind_i64(id);
     // 写入条件自带 `del_flag <> '0'`：并发下"刚被别人恢复的行"不会被物理删掉
@@ -1045,7 +1181,7 @@ async fn purge_one(
     if res.rows_affected() == 0 {
         // 父行没删掉（被恢复 / 不属于本租户 / 已不满足时间条件）⇒ **不得**动关联行：
         // 保留关联才有意义，删了就是"数据还在但授权没了"。
-        return Ok(false);
+        return Ok(PurgeOutcome::NotMatched);
     }
     for (child_table, child_col) in meta.purge_children {
         if !identifier_is_safe(child_table) || !identifier_is_safe(child_col) {
@@ -1058,7 +1194,7 @@ async fn purge_one(
             .await
             .map_err(|e| ServiceError::internal(&format!("清理关联表 {child_table} 失败: {e}")))?;
     }
-    Ok(true)
+    Ok(PurgeOutcome::Deleted)
 }
 
 /// 彻底删除（物理删除）。**只作用于软删行**。
@@ -1090,7 +1226,7 @@ pub async fn purge(
     // "只给真的被删掉的行清关联"。重复 id 不会重复计数——第二次删影响行数为 0。
     let mut removed = 0u64;
     for id in ids {
-        if purge_one(
+        match purge_one(
             &txn,
             backend,
             meta,
@@ -1101,7 +1237,18 @@ pub async fn purge(
         )
         .await?
         {
-            removed += 1;
+            PurgeOutcome::Deleted => removed += 1,
+            PurgeOutcome::NotMatched => {}
+            PurgeOutcome::BlockedByTextChildren(child_table, n) => {
+                // 手动彻底删除是**显式意图**：不能静默返回 0（使用者只会看到"点了没反应"），
+                // 也不能替他删子行（同值父行可能已重建，按值删会毁掉新数据）。整批回滚并点名。
+                let _ = txn.rollback().await;
+                return Err(ServiceError::bad_request(&crate::tr!(
+                    "error.recycle.blocked_by_references",
+                    table = child_table,
+                    count = n
+                )));
+            }
         }
     }
 
@@ -1116,8 +1263,11 @@ pub async fn purge(
 #[serde(rename_all = "camelCase")]
 pub struct AutoPurgeTableResult {
     pub table: String,
-    /// 命中并处理的行数（`dry_run` 下是"本会删多少"）
+    /// 命中并**真的删掉**的行数（`dry_run` 下是"本会删多少"）
     pub rows: u64,
+    /// 命中但**跳过**的行数：有文本外键子行仍引用它（删了会留可见孤儿）。
+    /// 逐表登记是为了让运维看得出"这类行没人清"——静默跳过等于把缺口藏起来。
+    pub skipped: u64,
     /// 本表本轮是否失败（失败标签见 [`AutoPurgeReport::failures`]）
     pub failed: bool,
 }
@@ -1134,8 +1284,10 @@ pub struct AutoPurgeReport {
     pub tables: Vec<AutoPurgeTableResult>,
     /// 失败标签（`"sys_user: ..."`）。**不中断整轮**：一张表失败不该让其余表继续堆积。
     pub failures: Vec<String>,
-    /// 总处理行数
+    /// 总处理（真删）行数
     pub total: u64,
+    /// 总跳过行数（被文本外键引用，见 [`AutoPurgeTableResult::skipped`]）
+    pub skipped: u64,
 }
 
 /// 到期软删行的自动彻底删除（b434）。
@@ -1158,14 +1310,17 @@ pub async fn auto_purge(
         retention_days,
         ..AutoPurgeReport::default()
     };
-    for meta in RECYCLE_TABLES {
+    // b435：清理面 = 回收站面 ∪ 只清不可恢复面（后者此前完全没有回收路径）
+    for meta in RECYCLE_TABLES.iter().chain(PURGE_ONLY.iter()) {
         match auto_purge_table(db, meta, &cutoff, batch_limit, dry_run).await {
-            Ok(0) => {}
-            Ok(n) => {
+            Ok((0, 0)) => {}
+            Ok((n, skipped)) => {
                 report.total += n;
+                report.skipped += skipped;
                 report.tables.push(AutoPurgeTableResult {
                     table: meta.table.to_string(),
                     rows: n,
+                    skipped,
                     failed: false,
                 });
             }
@@ -1174,6 +1329,7 @@ pub async fn auto_purge(
                 report.tables.push(AutoPurgeTableResult {
                     table: meta.table.to_string(),
                     rows: 0,
+                    skipped: 0,
                     failed: true,
                 });
             }
@@ -1192,7 +1348,7 @@ async fn auto_purge_table(
     cutoff: &chrono::NaiveDateTime,
     batch_limit: usize,
     dry_run: bool,
-) -> Result<u64, ServiceError> {
+) -> Result<(u64, u64), ServiceError> {
     if !identifier_is_safe(meta.table) || !identifier_is_safe(meta.pk) {
         return Err(ServiceError::internal("回收站登记含非法标识符"));
     }
@@ -1227,12 +1383,13 @@ async fn auto_purge_table(
         // 演练档：**只统计**。回滚而不是提交，连"事务里删了又回滚"的锁放大都要避免
         // （凌晨跑在业务库上，宁可什么都不做）。
         let _ = txn.rollback().await;
-        return Ok(ids.len() as u64);
+        return Ok((ids.len() as u64, 0));
     }
 
     let mut removed = 0u64;
+    let mut skipped = 0u64;
     for id in ids {
-        if purge_one(
+        match purge_one(
             &txn,
             backend,
             meta,
@@ -1243,13 +1400,17 @@ async fn auto_purge_table(
         )
         .await?
         {
-            removed += 1;
+            PurgeOutcome::Deleted => removed += 1,
+            // 自动清理**跳过**而不是报错：一条被引用的父行不该让整张表的积压停摆，
+            // 也不该把清理轮打成"失败"（它下一轮还会遇到同样的一行 ⇒ 永远失败）。
+            // 跳过数逐表登记进 report，让运维能看出"这类行没人清"。
+            PurgeOutcome::BlockedByTextChildren(_, _) | PurgeOutcome::NotMatched => skipped += 1,
         }
     }
     txn.commit()
         .await
         .map_err(|e| ServiceError::internal(&format!("提交自动清理事务失败: {e}")))?;
-    Ok(removed)
+    Ok((removed, skipped))
 }
 
 /// 自动清理的**策略快照**（给前端展示"回收站里的东西会留多久"）。
@@ -1858,6 +2019,183 @@ mod tests {
         assert_eq!(on.auto_purge_mode, "on");
         assert_eq!(on.retention_days, 7);
         assert_eq!(on.batch_limit, 50);
+    }
+
+    /// b435：有文本外键子行引用时，**手动彻底删除必须被拒并点名**。
+    ///
+    /// 失效形态（真机已出现）：`sys_dict_type` 被清掉、`sys_dict_data` 里
+    /// `dict_type='b432deldt'` 那行还在 ⇒ 字典数据页选不到父类型、删不掉、也没人知道它为什么在。
+    /// 判据必须双向：有引用 ⇒ 拒 + 父行**仍在**；引用清掉 ⇒ 能删。
+    #[tokio::test]
+    async fn purge_is_blocked_while_text_children_reference_the_parent() {
+        let db = migrated().await;
+        for (id, ty) in [(93501i64, "b435refty"), (93502, "b435noref")] {
+            exec(
+                &db,
+                format!(
+                    "INSERT INTO sys_dict_type (dict_id, dict_name, dict_type, status, del_flag, \
+                     tenant_id, create_time, update_time) \
+                     VALUES ({id}, '{ty}', '{ty}_deleted_{id}', '0', '2', 0, \
+                     '2020-01-01 00:00:00', '2020-01-01 00:00:00')"
+                ),
+            )
+            .await;
+        }
+        exec(
+            &db,
+            "INSERT INTO sys_dict_data (dict_code, dict_sort, dict_label, dict_value, dict_type, \
+             is_default, status, del_flag, tenant_id) \
+             VALUES (93511, 1, 'b435ref', '1', 'b435refty', 'N', '0', '0', 0)"
+                .to_string(),
+        )
+        .await;
+
+        let err = purge(&db, "sys_dict_type", None, &[93501])
+            .await
+            .expect_err("有子行引用时必须拒绝，而不是留下孤儿");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("sys_dict_data"),
+            "拒绝理由必须点名子表（否则使用者不知道该去处理什么）: {msg}"
+        );
+        assert_eq!(
+            dict_type_left(&db, 93501).await,
+            1,
+            "被拒时父行必须完好（拒绝不能是'删了再报错'）"
+        );
+
+        // 对照：没有引用的那条必须能删（否则"拒绝"就变成一律不删）
+        let removed = purge(&db, "sys_dict_type", None, &[93502])
+            .await
+            .expect("无引用必须允许删除");
+        assert_eq!(removed, 1);
+        assert_eq!(dict_type_left(&db, 93502).await, 0);
+
+        // 引用行清掉之后，第一条也必须能删（拒绝是"暂时"的，不是永久的）
+        exec(
+            &db,
+            "DELETE FROM sys_dict_data WHERE dict_code = 93511".to_string(),
+        )
+        .await;
+        let removed2 = purge(&db, "sys_dict_type", None, &[93501])
+            .await
+            .expect("引用清掉后必须允许删除");
+        assert_eq!(removed2, 1);
+    }
+
+    /// b435：自动清理遇到被引用的父行 ⇒ **跳过并计数**（不是失败、也不是硬删）。
+    ///
+    /// 判成失败会让清理轮每轮都红（下一轮还是同一行）；硬删就是孤儿。
+    #[tokio::test]
+    async fn auto_purge_skips_parent_still_referenced_and_reports_it() {
+        let db = migrated().await;
+        exec(
+            &db,
+            "INSERT INTO sys_dict_type (dict_id, dict_name, dict_type, status, del_flag, tenant_id, \
+             create_time, update_time) \
+             VALUES (93601, 'b435skip', 'b435skip_deleted_93601', '0', '2', 0, \
+             '2000-01-01 00:00:00', '2000-01-01 00:00:00')"
+                .to_string(),
+        )
+        .await;
+        exec(
+            &db,
+            "INSERT INTO sys_dict_data (dict_code, dict_sort, dict_label, dict_value, dict_type, \
+             is_default, status, del_flag, tenant_id) \
+             VALUES (93611, 1, 'b435skip', '1', 'b435skip', 'N', '0', '0', 0)"
+                .to_string(),
+        )
+        .await;
+
+        let report = auto_purge(&db, 30, 200, false).await;
+        assert!(
+            report.failures.is_empty(),
+            "被引用是**预期内**的跳过，不得记成失败: {:?}",
+            report.failures
+        );
+        let row = report
+            .tables
+            .iter()
+            .find(|t| t.table == "sys_dict_type")
+            .expect("sys_dict_type 必须有计数（跳过也要逐表登记）");
+        assert_eq!(row.rows, 0, "被引用的父行不得被删");
+        assert_eq!(row.skipped, 1, "跳过数必须可观测");
+        assert_eq!(report.skipped, 1);
+        assert_eq!(
+            dict_type_left(&db, 93601).await,
+            1,
+            "父行必须还在（跳过 ≠ 删了再回滚）"
+        );
+
+        // 引用清掉后再跑 ⇒ 它就该被删（跳过是暂时的，不是把行拉黑）
+        exec(
+            &db,
+            "DELETE FROM sys_dict_data WHERE dict_code = 93611".to_string(),
+        )
+        .await;
+        let again = auto_purge(&db, 30, 200, false).await;
+        assert_eq!(again.total, 1, "引用消失后必须被清掉");
+        assert_eq!(dict_type_left(&db, 93601).await, 0);
+    }
+
+    /// 某字典类型行是否还在（1/0）。
+    async fn dict_type_left(db: &DatabaseConnection, id: i64) -> i64 {
+        scalar(
+            db,
+            format!("SELECT COUNT(*) AS c FROM sys_dict_type WHERE dict_id = {id}"),
+        )
+        .await
+    }
+
+    /// b435 形状锁：`PURGE_ONLY` 三件事同时成立。
+    ///
+    /// ① 每张都必须**同时**出现在 `EXEMPT`（"为什么不给恢复入口"要有理由，不能偷偷加表）；
+    /// ② 真实 schema 必须有 `del_flag` 与两个时间列（自动清理的运行期 SQL 依赖它们）；
+    /// ③ 不得与 `RECYCLE_TABLES` 重复（同一行被两条路径各删一次 ⇒ `removed` 计数虚高，
+    ///    而"删了几行"正是本轮的对外契约）。
+    #[tokio::test]
+    async fn purge_only_tables_are_exempt_and_cleanable() {
+        let db = migrated().await;
+        assert!(
+            !PURGE_ONLY.is_empty(),
+            "采集面自证：PURGE_ONLY 空了说明锁在空转"
+        );
+        for meta in PURGE_ONLY {
+            assert!(
+                EXEMPT.iter().any(|(t, _)| *t == meta.table),
+                "{} 在 PURGE_ONLY 里却没有 EXEMPT 理由：不清理可以，不给恢复也可以，\
+                 但必须写清楚为什么（否则下一个人只能猜）",
+                meta.table
+            );
+            assert!(
+                !RECYCLE_TABLES.iter().any(|t| t.table == meta.table),
+                "{} 同时出现在清理面与回收站面：同一行会被两条路径各删一次",
+                meta.table
+            );
+            assert!(
+                identifier_is_safe(meta.table) && identifier_is_safe(meta.pk),
+                "{} 含非法标识符",
+                meta.table
+            );
+            let rows = db
+                .query_all_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    format!("PRAGMA table_info('{}')", meta.table),
+                ))
+                .await
+                .unwrap_or_else(|e| panic!("读取 {} 表结构失败: {e}", meta.table));
+            let cols: Vec<String> = rows
+                .iter()
+                .filter_map(|r| r.try_get::<String>("", "name").ok())
+                .collect();
+            for need in ["del_flag", "update_time", "create_time", meta.pk] {
+                assert!(
+                    cols.iter().any(|c| c == need),
+                    "{} 缺少 {need} 列：到期自动清理的运行期 SQL 会失败（登记与真实 schema 漂移）",
+                    meta.table
+                );
+            }
+        }
     }
 
     ///

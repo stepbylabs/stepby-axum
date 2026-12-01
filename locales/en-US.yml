@@ -74,6 +74,7 @@ error:
     skip_missing: "Record is no longer in the recycle bin (already restored or purged)"
     skip_conflict: "Unique key %{value} is taken by a live record; rename it or purge the holder first"
     skip_parent_deleted: "Parent row (table %{table}) is still in the recycle bin; restore it first"
+    blocked_by_references: "Still referenced by %{count} row(s) in %{table}; purging it would leave orphan data pointing at a missing parent — handle those rows first"
 
   upload_scan:
     rejected: The uploaded file did not pass the security scan and was rejected
