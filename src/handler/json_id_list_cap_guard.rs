@@ -77,6 +77,10 @@ mod json_id_list_cap_guard_lock {
         ("src/service/sys_user_service.rs", "UserEditDto", "role_ids"),
         ("src/service/sys_user_service.rs", "UserEditDto", "post_ids"),
         ("src/service/sys_user_service.rs", "UserEditDto", "dept_ids"),
+        // b433：回收站批量恢复/彻底删除。**必须**登记——否则这条 `Vec<i64>` 是唯一没有
+        // 上限判据盯着的 id 数组入口（PG 参数上限 65535 / SQLite 默认 999，超了是驱动层
+        // 报错，用户只会看到一句看不懂的 500）。
+        ("src/handler/recycle_handler.rs", "RecycleIdBody", "ids"),
     ];
 
     /// 登记表②：消费入口必须自带上限判据 = `(文件, 函数签名片段, 判据字面, 期望次数)`
@@ -126,6 +130,35 @@ mod json_id_list_cap_guard_lock {
         (
             "src/service/data_rule_service.rs",
             "fn validate_dto(",
+            "MAX_BATCH_DELETE_SIZE",
+            2,
+        ),
+        // b433：回收站的两个写入口各自在**进入服务层之前**过单源上限判据。
+        // 次数 1 = 每个 handler 函数体里恰好一处（写成 2 会掩盖"某处被删掉"）。
+        (
+            "src/handler/recycle_handler.rs",
+            "pub async fn restore(",
+            "ensure_ids_within_limit(",
+            1,
+        ),
+        (
+            "src/handler/recycle_handler.rs",
+            "pub async fn purge(",
+            "ensure_ids_within_limit(",
+            1,
+        ),
+        // 上限判据本身的单源落点（`ensure_id_list_len` 只在 utils 定义一次）。
+        (
+            "src/handler/recycle_handler.rs",
+            "fn ensure_ids_within_limit(",
+            "ensure_id_list_len(",
+            1,
+        ),
+        // 同一个 helper 的**第二层**上限（业务口径 `MAX_BATCH_DELETE_SIZE`）：
+        // 比较处一处 + 错误文案 `max = …` 一处 ⇒ 次数 2，少一处就是口径漂移。
+        (
+            "src/handler/recycle_handler.rs",
+            "fn ensure_ids_within_limit(",
             "MAX_BATCH_DELETE_SIZE",
             2,
         ),

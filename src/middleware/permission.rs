@@ -567,6 +567,14 @@ const PERM_ROUTE_TABLE: &[(&str, &str, &str)] = &[
     ("PUT", "/system/post", "system:post:edit"),
     ("DELETE", "/system/post/{postId}", "system:post:remove"),
     ("POST", "/system/post/export", "system:post:export"),
+    // ===== 回收站（b433）：软删恢复。===
+    // 三个写/读入口各一键；**purge（物理删除）刻意独立成键**——它与 restore 的风险
+    // 不同量级（restore 可被再次删除撤销，purge 不可逆），合成一个 `system:recycle:edit`
+    // 会让"只该恢复"的角色顺手具备彻底删除能力。`common` 角色默认只拿 list。
+    ("GET", "/system/recycle/tables", "system:recycle:list"),
+    ("GET", "/system/recycle/list", "system:recycle:list"),
+    ("POST", "/system/recycle/restore", "system:recycle:restore"),
+    ("POST", "/system/recycle/purge", "system:recycle:purge"),
     // optionselect：仅需登录，不在此表
 
     // ===== 操作日志 =====

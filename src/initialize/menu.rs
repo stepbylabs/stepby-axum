@@ -701,6 +701,90 @@ pub(crate) async fn ensure_sys_pat_menu(db: &DatabaseConnection) -> anyhow::Resu
     Ok(())
 }
 
+/// 回收站页面菜单（b433，存量库兜底）。
+///
+/// menu_id：**4210 页面 + 4211/4212 按钮**（4210 之前的 4200-4207 属操作录制，
+/// 4210 起为本模块保留）。
+///
+/// - 4210 页面「回收站」`system/recycle/index`，perms `system:recycle:list`
+/// - 4211 按钮「恢复」`system:recycle:restore`
+/// - 4212 按钮「彻底删除」`system:recycle:purge`
+///
+/// 为什么必须有本兜底：存量库按架构约定**不跑 `Migrator::up`**，只在迁移里发菜单会让
+/// 已部署实例出现「后端 4 个端点、前端零入口」的分裂（同 `ensure_sys_pat_menu` 的立案；
+/// b431 的 `docgate` 与 b432 的 `testdata` 都是这条"存量库看不到新东西"的变体）。
+///
+/// 授权：**只把页面（4210）发给 `common` 角色**——`system:recycle:list` 是只读面。
+/// `restore` 与 `purge` 都是写权限，按 `governance::COMMON_ROLE_*` 的单一判据不得默认
+/// 发放；`purge` 还不可逆，连"写例外"都不申请（`COMMON_ROLE_WRITE_EXCEPTIONS` 不加项）。
+/// 回收站页面菜单 id 与组件路径（与迁移里的常量**同源**，改一处即改两处）。
+const PAGE_MENU_ID: i64 = migration::migrations::m20261201_000002_recycle_menu::PAGE_MENU_ID;
+const RECYCLE_PAGE_COMPONENT: &str = "system/recycle/index";
+
+pub(crate) async fn ensure_recycle_menu(db: &DatabaseConnection) -> anyhow::Result<()> {
+    if !sso_table_exists(db, "sys_menu").await? {
+        return Ok(());
+    }
+    let backend = db.get_database_backend();
+    // 占用检查（同 G-14 加固口径）：4210 若被别的菜单占着，`INSERT OR IGNORE` 会静默失效
+    // 且不留任何痕迹 —— 必须显性告警，否则"菜单没建上"要靠人眼发现。
+    let occupied = db
+        .query_all_raw(Statement::from_string(
+            backend,
+            format!("SELECT component FROM sys_menu WHERE menu_id = {PAGE_MENU_ID}"),
+        ))
+        .await?;
+    let already_ours = if occupied.is_empty() {
+        false
+    } else {
+        let existing = occupied
+            .first()
+            .map(|r| crate::common::raw_cell::required_str(r, "component"))
+            .transpose();
+        let ours = matches!(&existing, Ok(Some(c)) if c == RECYCLE_PAGE_COMPONENT);
+        if !ours {
+            tracing::warn!(
+                "menu_id=4210 已被其它菜单占用（component={:?}）——回收站菜单补建跳过；\
+                 请清理占位菜单后重启，或把 b433 菜单迁到其它 menu_id",
+                existing
+            );
+            return Ok(());
+        }
+        true
+    };
+
+    if !already_ours {
+        // SQL 体只在迁移里定义（`m20261201_000002_recycle_menu::menu_seed_bodies`），
+        // 本处只补方言幂等外壳——两处各写一份 SQL 必然漂移（b430 的教训）。
+        for body in
+            migration::migrations::m20261201_000002_recycle_menu::menu_seed_bodies(&flow_now(db))
+        {
+            flow_insert(db, &body).await?;
+        }
+        tracing::info!("回收站菜单已补建（4210-4212，b433 存量库兜底）");
+    }
+
+    // 授权**不能**跟着"已存在就 return"一起跳过：全新库先跑迁移建菜单、再跑本兜底，
+    // 若这里提前返回，`common` 永远拿不到只读入口（页面对它不可见，而超管照旧可用，
+    // 属"部分角色静默缺入口"）。故授权单独判存在性，幂等。
+    let granted = count_scalar(
+        db,
+        format!(
+            "SELECT COUNT(*) AS c FROM sys_role_menu WHERE role_id = 2 AND menu_id = {PAGE_MENU_ID}"
+        ),
+    )
+    .await?;
+    if granted == 0 {
+        // 只把页面发给 common（只读面）；两个写按钮不发放。
+        flow_insert(
+            db,
+            &governance::common_role_grant_select_body(&[PAGE_MENU_ID]),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// G-11（存量库兜底，等价迁移 `m20261007_000002`）：OSS 存储配置管理页菜单
 /// （menu_id 4103，platform-only，perms `system:uploadConfig:edit`）。
 ///

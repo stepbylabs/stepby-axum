@@ -1986,11 +1986,16 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
         // （日期键 `required_str` + 计数 `cell_i64`）。b367 只跑了变化面、没跑全量电池，
         // 这条对账腿当场红——本表是"新增消费者必须登记"的强制评审点，不是可选项。
         ("src/service/dashboard_service.rs", 2),
+        // b433：回收站服务是**纯原生 SQL** 的读取方（归一化行只有 id/label/deletedAt 三列），
+        // 10 处消费点全部走 `raw_cell`（`required_i64` / `optional_str` / `optional_i64` /
+        // `aggregate_count`）。登记在这里是硬要求：漏登记＝这批解码点没有任何判据盯着，
+        // 而下一条"把 Err 折成默认值"就会静默通过。
+        ("src/service/recycle_service.rs", 10),
     ];
 
     /// 消费者表的条数与 SCIM 两份加起来必须覆盖"当前所有引用了通道的生产文件"——
     /// 新增消费者而不登记，就是给下一批留一个"接线没人判"的空洞（⑬：采集面自证）。
-    const _: () = assert!(RAW_CELL_WIRING.len() == 18);
+    const _: () = assert!(RAW_CELL_WIRING.len() == 19);
 
     /// 只看代码行的 `raw_cell::` 调用点数：`//`/`///`/`//!` 开头的行不参与。
     ///

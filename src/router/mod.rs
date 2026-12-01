@@ -64,6 +64,7 @@ pub mod monitor_server_router;
 pub mod op_recording_router;
 pub mod public;
 pub mod recording_command_router;
+pub mod recycle_router;
 pub mod report_dataset_router;
 pub mod scim_router;
 pub mod sso_router;
@@ -211,6 +212,7 @@ pub(crate) fn build_app_with_embedded_mode(state: Arc<AppState>, embedded_mode: 
         .merge(sys_config_router::config_routes())
         .merge(ai_router::ai_routes())
         .merge(sys_post_router::post_routes())
+        .merge(recycle_router::recycle_routes())
         .merge(data_rule_router::data_rule_routes())
         .merge(sys_rate_limit_router::rate_limit_routes())
         .merge(sys_oper_log_router::oper_log_routes())

@@ -1,0 +1,1654 @@
+// stepby-axum/src/service/recycle_service.rs
+//! 回收站（软删恢复）——b433 立项。
+//!
+//! ## 立的案
+//!
+//! 全仓有 **26 张带 `del_flag` 的表**（`sys_user` / `sys_role` / `sys_dept` / `sys_menu` /
+//! `sys_dict_type` / `sys_dict_data` / `sys_post` / `sys_job` / `sys_report` …），删除路径
+//! 一律是"置 `del_flag` + 改名释放唯一键"，而**没有任何恢复入口**。真机取证（本轮）：
+//!
+//! ```text
+//! POST   /system/role  {roleKey:"b433rk", roleName:"b433角色"}   → 200
+//! DELETE /system/role/2050                                        → 200
+//! GET    /system/role/list?roleKey=b433rk                         → 0 条   ← 界面上"没了"
+//! 直查库：role_id=2050, del_flag='2', role_key='b433rk_deleted_2050'        ← 数据还在
+//! ```
+//!
+//! 使用者手里**没有任何通道**把这条记录拿回来：管理端看不见它（列表一律 `del_flag='0'`）、
+//! 重建同名会撞唯一索引（`role_key` 已改名为 `_deleted_2050`，所以不撞；但新行是**新主键**，
+//! 角色上原有的 `sys_role_menu` 授权、用户绑定全部落在旧主键上，重建等于重建一遍配置）、
+//! 唯一"修复"手段是登服务器改库。这是本仓"开源大而全"定位下最显眼的**能力缺口**：
+//! 删除是不可逆的，而删除按钮就在每一行右侧。
+//!
+//! ## 设计要点（每条都有对应判据）
+//!
+//! 1. **表名与列名只来自本文件的常量登记表**。路径参数 `table` 只用于**精确等值查找**
+//!    （[`crate::service::recycle_service::lookup`]），查不到即 404；任何 SQL 文本里的标识符都不含用户输入。另外
+//!    [`crate::service::recycle_service::identifier_is_safe`] 在构造期再拦一次（防御性，双保险，有控制组用例）。
+//! 2. **读侧与写侧共用同一租户谓词**（AGENTS 铁律 1）：`scope_predicate` 是唯一
+//!    生成处，list / restore / purge 三处都调用它；`scope = Some(t)` 而表上**没有**
+//!    `tenant_id` 列时一律 [`crate::common::error::ServiceError::forbidden`]（不得"没列就不过滤"）。
+//! 3. **恢复要反解删除时改的名字**：`freed_key` 把唯一键改成 `{原名}_deleted_{主键}`，
+//!    恢复必须用 [`crate::common::soft_delete_key::split_freed_key`] 反解，并且：
+//!    - 反解出的主键必须等于本行主键（否则这个值不是本次删除写的，不得猜）；
+//!    - 目标值在**在用行**里已存在 ⇒ 本条跳过并说明原因（唯一索引会拒，映射成 500
+//!      等于把数据问题变成故障）；
+//!    - 同批次内两条要恢复到同一个值 ⇒ 后一条跳过（库里可能真有两条同名被删行）；
+//!    - `freed_key` 会**按列宽截断原值**（`varchar(30)` 删 30 字符的名字 ⇒ 原名只剩 20
+//!      字符），故 [`crate::service::recycle_service::RestoreReport::renamed`] 把实际写入值回给前端——静默改名比恢复失败更坏。
+//! 4. **上级仍在回收站时不恢复**：`sys_dept` / `sys_menu` 是自引用树，`sys_dict_data`
+//!    参照 `sys_dict_type`，`sys_report_sub` 参照 `sys_report`，`flow_graph_doc` 参照
+//!    `flow_definition`。父行未恢复就恢复子行 ⇒ 产生**看不见的孤儿**（父级列表里查不到它，
+//!    而它又占着唯一键）。判据见 `restore_refuses_orphan_when_parent_still_deleted`。
+//! 5. **purge（彻底删除）只作用于软删行**：`WHERE del_flag <> '0'` 是写入条件的一部分，
+//!    不是读取后的判断——并发下"刚被别人恢复"的行不会被物理删掉。
+//!
+//! 删除态的取值**按 `del_flag <> '0'` 判定**而不是 `= '2'`：本仓 `sys_*` 用 `'2'`、
+//! `flow_*` / `report_dataset` 用 `'1'`（实测），写死任一个都会让一半表在回收站里"永远为空"。
+
+use sea_orm::{
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, TransactionTrait, Value,
+};
+
+use crate::common::error::ServiceError;
+use crate::common::raw_cell;
+
+/// 一张可回收表的登记项。**所有标识符都是编译期常量**，运行期不接受任何拼接。
+pub struct RecycleTable {
+    /// 物理表名
+    pub table: &'static str,
+    /// 主键列
+    pub pk: &'static str,
+    /// 展示列（回收站列表里"名字"那一列）
+    pub label: &'static str,
+    /// 租户列；`None` = 该表没有租户归属（只有平台管理员能动）
+    pub tenant_col: Option<&'static str>,
+    /// 删除时被改名释放的唯一键：(列名, 列宽)
+    pub unrename: &'static [(&'static str, usize)],
+    /// 彻底删除时要一并物理清掉的**子表关联**：(子表, 子表列)。
+    ///
+    /// 为什么必须有：软删时关联行是**故意保留**的（恢复后授权/绑定要跟着回来），
+    /// 于是"彻底删除父行"之后它们会变成指向不存在主键的孤儿。这类行不影响鉴权
+    /// （perms 来自 `sys_menu` join，孤儿 join 不到），但它是**静默的数据债**：
+    /// 下一任维护者看到 `sys_role_menu.role_id = 90001` 却查不到角色，只能靠猜。
+    /// 只登记**数值外键**且"删除父行即等于删除关联"的表——字符串外键（`dict_data.dict_type`）
+    /// 不在此列：同名类型可能已被重建，按值删会连带毁掉新类型的数据。
+    pub purge_children: &'static [(&'static str, &'static str)],
+    /// 上级引用：(本表列, 上级表, 上级列, 上级列是否数值型)。
+    ///
+    /// 数值型用于自引用树（`parent_id = 0` 表示树根）；非数值型用于字符串外键
+    /// （`sys_dict_data.dict_type` → `sys_dict_type.dict_type`）。**必须区分**：Postgres
+    /// 下把文本绑到 `bigint` 列是类型错误，而 SQLite/MySQL 会静默隐式转换——不区分就
+    /// 只有 PG 部署会 500（本仓"只在某种后端炸"的经典形状）。
+    pub parent: Option<(&'static str, &'static str, &'static str, bool)>,
+    /// 仅平台管理员：表上没有租户归属，或数据本身就是"平台级配置"
+    pub platform_only: bool,
+}
+
+/// 可回收表登记（22 张）。新增带 `del_flag` 的表时，本表与 [`EXEMPT`] 必须二选一，
+/// 否则 `every_soft_delete_table_is_recyclable_or_exempt` 判红。
+pub const RECYCLE_TABLES: &[RecycleTable] = &[
+    RecycleTable {
+        table: "sys_user",
+        pk: "user_id",
+        label: "user_name",
+        tenant_col: Some("tenant_id"),
+        unrename: &[("user_name", 30), ("scim_external_id", 255)],
+        parent: None,
+        purge_children: &[("sys_user_role", "user_id"), ("sys_user_post", "user_id")],
+        platform_only: false,
+    },
+    RecycleTable {
+        table: "sys_role",
+        pk: "role_id",
+        label: "role_name",
+        tenant_col: Some("tenant_id"),
+        unrename: &[("role_key", 100)],
+        parent: None,
+        purge_children: &[("sys_role_menu", "role_id"), ("sys_user_role", "role_id")],
+        platform_only: false,
+    },
+    RecycleTable {
+        table: "sys_dept",
+        pk: "dept_id",
+        label: "dept_name",
+        tenant_col: Some("tenant_id"),
+        unrename: &[],
+        parent: Some(("parent_id", "sys_dept", "dept_id", true)),
+        purge_children: &[],
+        platform_only: false,
+    },
+    RecycleTable {
+        table: "sys_menu",
+        pk: "menu_id",
+        label: "menu_name",
+        tenant_col: None,
+        unrename: &[],
+        parent: Some(("parent_id", "sys_menu", "menu_id", true)),
+        purge_children: &[
+            ("sys_role_menu", "menu_id"),
+            ("sys_tenant_menu", "ref_menu_id"),
+        ],
+        // 菜单是**全平台**权限面：租户管理员能恢复菜单等于能给自己发入口，
+        // 与 `PLATFORM_ONLY_PERM_PREFIXES` 的口径一致。
+        platform_only: true,
+    },
+    RecycleTable {
+        table: "sys_post",
+        pk: "post_id",
+        label: "post_name",
+        tenant_col: Some("tenant_id"),
+        unrename: &[("post_code", 64)],
+        parent: None,
+        purge_children: &[],
+        platform_only: false,
+    },
+    RecycleTable {
+        table: "sys_dict_type",
+        pk: "dict_id",
+        label: "dict_name",
+        tenant_col: Some("tenant_id"),
+        unrename: &[("dict_type", 100)],
+        parent: None,
+        purge_children: &[],
+        platform_only: false,
+    },
+    RecycleTable {
+        table: "sys_dict_data",
+        pk: "dict_code",
+        label: "dict_label",
+        tenant_col: Some("tenant_id"),
+        unrename: &[],
+        parent: Some(("dict_type", "sys_dict_type", "dict_type", false)),
+        purge_children: &[],
+        platform_only: false,
+    },
+    RecycleTable {
+        table: "sys_job",
+        pk: "job_id",
+        label: "job_name",
+        tenant_col: Some("tenant_id"),
+        unrename: &[("job_name", 64)],
+        parent: None,
+        purge_children: &[],
+        platform_only: false,
+    },
+    RecycleTable {
+        table: "sys_data_rule",
+        pk: "rule_id",
+        label: "rule_name",
+        tenant_col: Some("tenant_id"),
+        unrename: &[],
+        parent: None,
+        purge_children: &[],
+        platform_only: false,
+    },
+    RecycleTable {
+        table: "sys_report",
+        pk: "report_id",
+        label: "report_name",
+        tenant_col: Some("tenant_id"),
+        unrename: &[("report_code", 64)],
+        parent: None,
+        purge_children: &[],
+        platform_only: false,
+    },
+    RecycleTable {
+        table: "sys_report_sub",
+        pk: "sub_id",
+        label: "sub_name",
+        tenant_col: Some("tenant_id"),
+        unrename: &[],
+        parent: Some(("report_id", "sys_report", "report_id", true)),
+        purge_children: &[],
+        platform_only: false,
+    },
+    RecycleTable {
+        table: "report_dataset",
+        pk: "dataset_id",
+        label: "dataset_name",
+        tenant_col: Some("tenant_id"),
+        unrename: &[("dataset_code", 64)],
+        parent: None,
+        purge_children: &[],
+        platform_only: false,
+    },
+    RecycleTable {
+        table: "report_dashboard",
+        pk: "dashboard_id",
+        label: "dashboard_name",
+        tenant_col: Some("tenant_id"),
+        unrename: &[("dashboard_code", 64)],
+        parent: None,
+        purge_children: &[],
+        platform_only: false,
+    },
+    RecycleTable {
+        table: "flow_definition",
+        pk: "flow_id",
+        label: "flow_name",
+        tenant_col: Some("tenant_id"),
+        unrename: &[("flow_code", 64)],
+        parent: None,
+        purge_children: &[],
+        platform_only: false,
+    },
+    RecycleTable {
+        table: "flow_graph_doc",
+        pk: "doc_id",
+        label: "title",
+        tenant_col: Some("tenant_id"),
+        unrename: &[],
+        parent: Some(("flow_id", "flow_definition", "flow_id", true)),
+        purge_children: &[],
+        platform_only: false,
+    },
+    RecycleTable {
+        table: "sys_msg_channel",
+        pk: "channel_id",
+        label: "channel_name",
+        tenant_col: Some("tenant_id"),
+        unrename: &[],
+        parent: None,
+        purge_children: &[],
+        platform_only: false,
+    },
+    RecycleTable {
+        table: "sys_msg_template",
+        pk: "template_id",
+        label: "template_name",
+        tenant_col: Some("tenant_id"),
+        unrename: &[],
+        parent: None,
+        purge_children: &[],
+        platform_only: false,
+    },
+    RecycleTable {
+        table: "sys_web_hook",
+        pk: "id",
+        label: "hook_name",
+        tenant_col: Some("tenant_id"),
+        unrename: &[],
+        parent: None,
+        purge_children: &[],
+        platform_only: false,
+    },
+    RecycleTable {
+        table: "sys_oauth_client",
+        pk: "sso_client_id",
+        label: "client_name",
+        tenant_col: Some("tenant_id"),
+        unrename: &[],
+        parent: None,
+        purge_children: &[],
+        platform_only: false,
+    },
+    RecycleTable {
+        table: "sys_scim_group",
+        pk: "group_id",
+        label: "display_name",
+        tenant_col: Some("tenant_id"),
+        unrename: &[("external_id", 255)],
+        parent: None,
+        purge_children: &[],
+        platform_only: false,
+    },
+    RecycleTable {
+        table: "sys_tenant_domain",
+        pk: "domain_id",
+        label: "domain",
+        tenant_col: Some("tenant_id"),
+        unrename: &[("domain", 255)],
+        parent: None,
+        purge_children: &[],
+        platform_only: false,
+    },
+    RecycleTable {
+        table: "sys_tenant_package",
+        pk: "package_id",
+        label: "package_name",
+        tenant_col: None,
+        unrename: &[],
+        parent: None,
+        purge_children: &[],
+        platform_only: true,
+    },
+];
+
+/// **不**进回收站的表 + 逐条理由（不得写"同上"类跨条目指代）。
+///
+/// 判据 `every_soft_delete_table_is_recyclable_or_exempt` 按真实 schema 里带 `del_flag`
+/// 的表逐张核对，缺登记即红——防止"新增一张软删表，回收站悄悄看不见它"。
+pub const EXEMPT: &[(&str, &str)] = &[
+    (
+        "sys_tenant",
+        "租户删除已有**专用恢复链路**（`sys_tenant_service` 的 restore/revive，连动 status 停用态、到期时间、租户管理员目录与域名），通用恢复只置回 del_flag 会造出「能登录但目录/域名残缺」的半恢复租户；回收站把这张表列进只读清单也等于给使用者一个点了会更坏的按钮。",
+    ),
+    (
+        "sys_tenant_menu",
+        "租户自建导航节点走 **Revive 语义**（删除保留原名，重建同一 ref_menu_id 时由 `find_revivable_ref` 复活），没有独立的「已删列表」需求；恢复它必须与租户套餐能力位 `nav.l3` 联判，属租户导航页的职责。",
+    ),
+    (
+        "sys_oauth_consent",
+        "用户的第三方授权记录：管理员能「恢复」它等于替用户重新授予一次 OAuth 权限，绕过用户本人的撤销动作；按安全语义只能由用户自己重新授权产生新行。",
+    ),
+    (
+        "sys_user_credential",
+        "软删策略登记为 `Mode::Physical`（凭据删除即物理删除，不留行），表里不会出现回收站语义的行；列进回收站会让使用者以为「删除的 Passkey 还能救回来」。",
+    ),
+];
+
+/// 精确等值查表。**唯一**的"表名 → 登记项"入口；调用方不得再做前缀/模糊匹配。
+pub fn lookup(table: &str) -> Option<&'static RecycleTable> {
+    RECYCLE_TABLES.iter().find(|t| t.table == table)
+}
+
+/// 防御性标识符校验：只允许 `[a-z_][a-z0-9_]*`。
+///
+/// 登记表里的一切都满足它（有用例逐条核对），所以本函数在正常情况下恒真；它的意义是
+/// **一旦有人往登记表里写了怪东西**（手滑粘了反引号、带了空格，或将来把某处改成读配置），
+/// 构造 SQL 前就会失败而不是把注入面打开。
+pub fn identifier_is_safe(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_lowercase() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// 方言占位符：SQLite / MySQL 用 `?`，Postgres 用 `$n`。
+fn placeholder(backend: DatabaseBackend, idx: usize) -> String {
+    match backend {
+        DatabaseBackend::Postgres => format!("${idx}"),
+        _ => "?".to_string(),
+    }
+}
+
+/// 拼 SQL 的小工具：自动维护占位符序号与绑定值顺序（顺序错位是这类手写 SQL 最常见的
+/// 静默 bug——参数个数对了但位置错，语义完全变而测试可能仍绿）。
+struct Binder {
+    backend: DatabaseBackend,
+    sql: String,
+    values: Vec<Value>,
+}
+
+impl Binder {
+    fn new(backend: DatabaseBackend, sql: String) -> Self {
+        Self {
+            backend,
+            sql,
+            values: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, sql_fragment: &str) {
+        self.sql.push_str(sql_fragment);
+    }
+
+    fn bind_str(&mut self, s: &str) -> String {
+        self.values.push(Value::from(s.to_string()));
+        placeholder(self.backend, self.values.len())
+    }
+
+    fn bind_i64(&mut self, n: i64) -> String {
+        self.values.push(Value::from(n));
+        placeholder(self.backend, self.values.len())
+    }
+
+    fn finish(self) -> Statement {
+        Statement::from_sql_and_values(self.backend, self.sql, self.values)
+    }
+}
+
+/// 租户谓词——**唯一**生成处。
+///
+/// `Ok("")` = 平台视角（不过滤）；`Ok(" AND tenant_id = ?")` = 租户视角；
+/// `Err(forbidden)` = 租户视角但表上没有租户列 ⇒ 拒绝（**不得**退化成不过滤）。
+fn scope_predicate(
+    table: &RecycleTable,
+    scope: Option<i64>,
+) -> Result<(&'static str, Option<i64>), ServiceError> {
+    match (scope, table.tenant_col) {
+        (None, _) => Ok(("", None)),
+        (Some(tid), Some(col)) => {
+            if table.platform_only {
+                // 表上有租户列但业务上属平台面（当前无此组合，留作显式失败）
+                return Err(ServiceError::forbidden(&crate::tr!(
+                    "error.recycle.platform_only"
+                )));
+            }
+            Ok((col, Some(tid)))
+        }
+        (Some(_), None) => Err(ServiceError::forbidden(&crate::tr!(
+            "error.recycle.platform_only"
+        ))),
+    }
+}
+
+/// 回收站列表行（前端只渲染这三列，故后端把各表差异**归一**掉）。
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RecycleRow {
+    pub id: i64,
+    pub label: String,
+    pub deleted_at: Option<String>,
+}
+
+/// 恢复结果里"被跳过"的一条。
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedRow {
+    pub id: i64,
+    pub label: String,
+    pub reason: String,
+}
+
+/// 恢复结果里"名字被改写"的一条（删除时截断的原值回不来，必须让使用者看见）。
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RenamedCell {
+    pub id: i64,
+    pub column: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreReport {
+    pub restored: usize,
+    pub skipped: Vec<SkippedRow>,
+    pub renamed: Vec<RenamedCell>,
+}
+
+/// 平台可操作的分类清单（前端"表选择器"的数据源）。
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RecycleCategory {
+    pub table: String,
+    pub label_column: String,
+    pub platform_only: bool,
+}
+
+/// 当前视角可用的分类。租户视角下把 `platform_only` 的表整个剔掉——留着会让选择器里
+/// 出现一个点了就 403 的"假入口"（AGENTS 三层开关的假入口纪律）。
+pub fn categories(scope: Option<i64>) -> Vec<RecycleCategory> {
+    RECYCLE_TABLES
+        .iter()
+        .filter(|t| scope.is_none() || (!t.platform_only && t.tenant_col.is_some()))
+        .map(|t| RecycleCategory {
+            table: t.table.to_string(),
+            label_column: t.label.to_string(),
+            platform_only: t.platform_only,
+        })
+        .collect()
+}
+
+/// 分页列出某张表的软删行。
+/// 朴素 UTC 文本 → `YYYY-MM-DDTHH:MM:SSZ`。
+///
+/// 库里的 `datetime_text` 可能是 `2026-12-01 12:04:59`、`…59.761996300`、或已带 `T`；
+/// 前端 `parseTime` 只在**看到 `T`** 时按 UTC 解析（否则按本地），所以这个归一不是
+/// 美化而是正确性：不归一就会把 UTC 当本地时间显示，东八区差 8 小时。
+/// 解析不出来时**原样返回**（宁可显示得难看，也不要把无法识别的时间伪造成某个时刻）。
+fn to_utc_iso(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    const PATTERNS: [&str; 4] = [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+    ];
+    for p in PATTERNS {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(trimmed, p) {
+            return Some(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        }
+    }
+    // 纯日期（`2026-12-01`）当成当天 00:00:00Z
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        return Some(format!("{}T00:00:00Z", d.format("%Y-%m-%d")));
+    }
+    Some(trimmed.to_string())
+}
+
+pub async fn list(
+    db: &DatabaseConnection,
+    table: &str,
+    scope: Option<i64>,
+    keyword: Option<&str>,
+    page_num: u64,
+    page_size: u64,
+) -> Result<(Vec<RecycleRow>, u64), ServiceError> {
+    let meta = lookup(table).ok_or_else(|| {
+        ServiceError::not_found(&crate::tr!(
+            "error.recycle.table_not_allowed",
+            table = table
+        ))
+    })?;
+    if !identifier_is_safe(meta.table)
+        || !identifier_is_safe(meta.pk)
+        || !identifier_is_safe(meta.label)
+    {
+        return Err(ServiceError::bad_request(&crate::tr!(
+            "error.recycle.table_not_allowed",
+            table = table
+        )));
+    }
+    let (tenant_col, tid) = scope_predicate(meta, scope)?;
+    let backend = db.get_database_backend();
+    let (offset, limit) = crate::common::page::page_args(page_num, page_size);
+
+    let mut where_sql = String::from(" WHERE del_flag <> '0'");
+    let mut binder = Binder::new(
+        backend,
+        format!(
+            // `COALESCE(update_time, create_time)`：软删一定写 update_time，但经迁移/
+            // 手工改库留下的软删行可能只有 create_time；回退到它总比"删除时间空白"好，
+            // 两个都空才回 None（前端显示为"-"）。
+            "SELECT {} AS rid, {} AS rlabel, COALESCE(update_time, create_time) AS rdeleted FROM {}",
+            meta.pk, meta.label, meta.table
+        ),
+    );
+    if !tenant_col.is_empty() {
+        where_sql.push_str(&format!(
+            " AND {tenant_col} = {}",
+            binder.bind_i64(tid.unwrap_or(0))
+        ));
+    }
+    let trimmed = keyword.map(str::trim).filter(|k| !k.is_empty());
+    if let Some(kw) = trimmed {
+        // LIKE 模式必须转义 + 显式 ESCAPE（同 `common::like_escape` 的口径，
+        // 不声明 ESCAPE 时 `!%` 在 SQLite 下会被当成"字面 ! 加任意串"，比不转义更糟）。
+        let pattern = format!("%{}%", crate::common::like_escape(kw));
+        let ph = binder.bind_str(&pattern);
+        where_sql.push_str(&format!(" AND {} LIKE {ph} ESCAPE '!'", meta.label));
+    }
+    binder.push(&where_sql);
+    binder.push(&format!(" ORDER BY {0} DESC, {1} DESC", meta.pk, meta.pk));
+    let limit_ph = binder.bind_i64(limit as i64);
+    let offset_ph = binder.bind_i64(offset as i64);
+    binder.push(&format!(" LIMIT {limit_ph} OFFSET {offset_ph}"));
+    let rows = db
+        .query_all_raw(binder.finish())
+        .await
+        .map_err(|e| ServiceError::internal(&format!("回收站列表查询失败: {e}")))?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let id = raw_cell::required_i64(row, "rid")
+            .map_err(|e| ServiceError::internal(&format!("回收站主键读取失败: {e}")))?;
+        let mut label = raw_cell::optional_str(row, "rlabel")
+            .map_err(|e| ServiceError::internal(&format!("回收站展示列读取失败: {e}")))?
+            .unwrap_or_default();
+        // 展示列本身可能就是被改名释放的唯一键（`sys_user.user_name` / `sys_role.role_key` /
+        // `sys_dept.dept_name` 之外的多数表都是）。不反解的话回收站里显示的是
+        // `b999probeuser_deleted_5428` 这种**删除时造出来的内部值**——真机实测过：
+        // 使用者在列表里认不出自己删的是哪条（b433 截图取证）。
+        // 只在"展示列 ∈ 改名列表"且"反解出的主键 == 本行主键"时还原：
+        // 后者保证这个值确实是本次删除写的，而不是某个本来就叫 `x_deleted_7` 的真名字。
+        if meta.unrename.iter().any(|(c, _)| *c == meta.label)
+            && let Some((base, original_id)) =
+                crate::common::soft_delete_key::split_freed_key(&label)
+            && original_id == id
+            && !base.is_empty()
+        {
+            label = base.to_string();
+        }
+        // 库里是**朴素 UTC** 文本（`datetime_text`，可能带纳秒小数），必须归一成
+        // ISO-8601 + `Z` 再出网：前端 `parseTime` 对"空格分隔"的串按**本地时间**解释，
+        // 直接透传会把 UTC 当本地显示（东八区整整差 8 小时——删除时间看着像未来/过去）。
+        let deleted_at = raw_cell::optional_str(row, "rdeleted")
+            .unwrap_or_default()
+            .and_then(|s| to_utc_iso(&s));
+        out.push(RecycleRow {
+            id,
+            label,
+            deleted_at,
+        });
+    }
+
+    // 计数用同一段 WHERE（唯一差别是不带 LIMIT/OFFSET）——两段各写一遍就会"条件漂移"。
+    let mut counter = Binder::new(backend, format!("SELECT COUNT(*) AS c FROM {}", meta.table));
+    if !tenant_col.is_empty() {
+        let ph = counter.bind_i64(tid.unwrap_or(0));
+        counter.push(&format!(" WHERE del_flag <> '0' AND {tenant_col} = {ph}"));
+    } else {
+        counter.push(" WHERE del_flag <> '0'");
+    }
+    if let Some(kw) = trimmed {
+        let pattern = format!("%{}%", crate::common::like_escape(kw));
+        let ph = counter.bind_str(&pattern);
+        counter.push(&format!(" AND {} LIKE {ph} ESCAPE '!'", meta.label));
+    }
+    let count_rows = db
+        .query_all_raw(counter.finish())
+        .await
+        .map_err(|e| ServiceError::internal(&format!("回收站计数失败: {e}")))?;
+    let total = raw_cell::aggregate_count(count_rows.into_iter().next(), "c")
+        .map_err(|e| ServiceError::internal(&format!("回收站计数读取失败: {e}")))?;
+    Ok((out, total.max(0) as u64))
+}
+
+/// 上级键值：数值型（自引用树）或文本型（字符串外键）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParentKey {
+    Num(i64),
+    Text(String),
+}
+
+/// 上级键是否代表"树根/无上级"：数值型的 `0`、文本型的空串。
+fn parent_key_is_root(key: &ParentKey) -> bool {
+    match key {
+        ParentKey::Num(n) => *n == 0,
+        ParentKey::Text(s) => s.trim().is_empty(),
+    }
+}
+
+/// 单行读取用的快照（恢复前的判定输入）。
+struct PendingRow {
+    id: i64,
+    label: String,
+    /// 改名释放的唯一键：列名 → 当前值
+    renamed: Vec<(&'static str, String)>,
+    /// 上级键值（有上级表时）
+    parent_key: Option<ParentKey>,
+}
+
+/// 恢复一批软删行。
+///
+/// 全程一个事务：`SELECT ... FOR UPDATE` 在各方言行为不一（SQLite 不生成），故判定与
+/// 写入靠 **`WHERE del_flag <> '0'` 的原子 UPDATE** 兜底——并发下两个管理员同时点恢复，
+/// 第二个的 UPDATE 命中 0 行，如实计入 `skipped` 而不是假装成功（同 `common::write_guard`
+/// 的"让判断与写成为同一个原子决定"口径，此处用条件更新即可，无需额外闸）。
+pub async fn restore(
+    db: &DatabaseConnection,
+    table: &str,
+    scope: Option<i64>,
+    ids: &[i64],
+    operator: &str,
+) -> Result<RestoreReport, ServiceError> {
+    let meta = lookup(table).ok_or_else(|| {
+        ServiceError::not_found(&crate::tr!(
+            "error.recycle.table_not_allowed",
+            table = table
+        ))
+    })?;
+    if ids.is_empty() {
+        return Err(ServiceError::bad_request(&crate::tr!(
+            "error.recycle.ids_required"
+        )));
+    }
+    let (tenant_col, tid) = scope_predicate(meta, scope)?;
+    let backend = db.get_database_backend();
+    let txn = db
+        .begin()
+        .await
+        .map_err(|e| ServiceError::internal(&format!("开启恢复事务失败: {e}")))?;
+
+    // ① 读候选（含要反解的列与上级键）
+    let mut select_cols = vec![meta.pk.to_string(), meta.label.to_string()];
+    for (col, _) in meta.unrename {
+        if !select_cols.iter().any(|c| c == col) {
+            select_cols.push((*col).to_string());
+        }
+    }
+    if let Some((self_col, _, _, _)) = meta.parent
+        && !select_cols.iter().any(|c| c == self_col)
+    {
+        select_cols.push(self_col.to_string());
+    }
+    let mut binder = Binder::new(
+        backend,
+        format!("SELECT {} FROM {}", select_cols.join(", "), meta.table),
+    );
+    let mut where_sql = String::from(" WHERE del_flag <> '0'");
+    let mut id_phs = Vec::with_capacity(ids.len());
+    for id in ids {
+        id_phs.push(binder.bind_i64(*id));
+    }
+    where_sql.push_str(&format!(" AND {} IN ({})", meta.pk, id_phs.join(", ")));
+    if !tenant_col.is_empty() {
+        where_sql.push_str(&format!(
+            " AND {tenant_col} = {}",
+            binder.bind_i64(tid.unwrap_or(0))
+        ));
+    }
+    binder.push(&where_sql);
+    let raw_rows = txn
+        .query_all_raw(binder.finish())
+        .await
+        .map_err(|e| ServiceError::internal(&format!("读取回收站记录失败: {e}")))?;
+
+    let mut queue: Vec<PendingRow> = Vec::with_capacity(raw_rows.len());
+    for row in &raw_rows {
+        let id = raw_cell::required_i64(row, meta.pk)
+            .map_err(|e| ServiceError::internal(&format!("读取主键失败: {e}")))?;
+        let label = raw_cell::optional_str(row, meta.label)
+            .map_err(|e| ServiceError::internal(&format!("读取展示列失败: {e}")))?
+            .unwrap_or_default();
+        let mut renamed = Vec::new();
+        for (col, _) in meta.unrename {
+            if let Ok(Some(v)) = raw_cell::optional_str(row, col) {
+                renamed.push((*col, v));
+            }
+        }
+        // 数值列按 i64 读、文本列按 String 读：PG 下把文本绑到 bigint 列直接类型错误，
+        // 而 SQLite/MySQL 会静默隐式转换 ⇒ 不区分就只有 PG 部署炸。
+        let parent_key = match meta.parent {
+            Some((self_col, _, _, true)) => raw_cell::optional_i64(row, self_col)
+                .map_err(|e| ServiceError::internal(&format!("读取上级键失败: {e}")))?
+                .map(ParentKey::Num),
+            Some((self_col, _, _, false)) => raw_cell::optional_str(row, self_col)
+                .map_err(|e| ServiceError::internal(&format!("读取上级键失败: {e}")))?
+                .map(ParentKey::Text),
+            None => None,
+        };
+        queue.push(PendingRow {
+            id,
+            label,
+            renamed,
+            parent_key,
+        });
+    }
+
+    let requested = ids.len();
+    let mut skipped: Vec<SkippedRow> = Vec::new();
+    let mut renamed_out: Vec<RenamedCell> = Vec::new();
+    let mut taken: Vec<(&'static str, String)> = Vec::new();
+    let mut restored = 0usize;
+    let mut restored_ids: Vec<i64> = Vec::new();
+    let now = crate::common::datetime::now_naive()
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+
+    // ② 逐轮判定 + **立即写入**
+    //
+    // 为什么不是"先判完全部再统一写"：树形数据（部门/菜单）常被整枝选中恢复，父行的
+    // 恢复结果必须在子行判定时**已经落库**，否则 `restore([父, 子])` 会稳定地只成功一半。
+    // 轮次上限 = 初始行数 + 1：最坏情况是一条链上 N 层的树，每轮至少推进一层；某个轮次
+    // 没有任何推进 ⇒ 剩下全是"上级不在本批且仍在回收站"的真孤儿，据实记录后退出。
+    let max_rounds = requested + 1;
+    for _round in 0..max_rounds {
+        if queue.is_empty() {
+            break;
+        }
+        let mut deferred: Vec<(PendingRow, &'static str)> = Vec::new();
+        let mut progressed = false;
+        for mut row in queue.drain(..) {
+            // 上级仍在回收站 ⇒ 本轮先跳过（可能在下一轮被同批的父行救回来）
+            if let (Some((_, parent_table, parent_col, _)), Some(key)) =
+                (meta.parent, row.parent_key.take())
+                && !parent_key_is_root(&key)
+                && parent_still_deleted(&txn, parent_table, parent_col, &key, tenant_col, tid)
+                    .await?
+            {
+                row.parent_key = Some(key);
+                deferred.push((row, parent_table));
+                continue;
+            }
+            // 反解被改名的唯一键，并检查目标值是否已被占用
+            let mut assign: Vec<(&'static str, String)> = Vec::new();
+            let mut conflict: Option<String> = None;
+            for (col, current) in &row.renamed {
+                let Some((base, original_id)) =
+                    crate::common::soft_delete_key::split_freed_key(current)
+                else {
+                    // 不是本函数写的形态（Revive 语义保留原名 / 历史手工改库）：原样不动
+                    continue;
+                };
+                if original_id != row.id || base.is_empty() {
+                    // 反解出的主键不是本行 ⇒ 这个值不是本次删除写的，猜错会把别人的键值搬过来
+                    continue;
+                }
+                if taken.iter().any(|(c, v)| c == col && v == base)
+                    || value_in_use(&txn, meta, col, base, tenant_col, tid).await?
+                {
+                    conflict = Some((*col).to_string());
+                    skipped.push(SkippedRow {
+                        id: row.id,
+                        label: row.label.clone(),
+                        reason: crate::tr!("error.recycle.skip_conflict", value = base),
+                    });
+                    break;
+                }
+                assign.push((*col, base.to_string()));
+            }
+            if conflict.is_some() {
+                continue;
+            }
+
+            let mut upd = Binder::new(backend, format!("UPDATE {} SET del_flag = '0'", meta.table));
+            let op_ph = upd.bind_str(operator);
+            let now_ph = upd.bind_str(&now);
+            upd.push(&format!(", update_by = {op_ph}, update_time = {now_ph}"));
+            for (col, value) in &assign {
+                let ph = upd.bind_str(value);
+                upd.push(&format!(", {col} = {ph}"));
+            }
+            let id_ph = upd.bind_i64(row.id);
+            let mut upd_where = format!(" WHERE {0} = {id_ph} AND del_flag <> '0'", meta.pk);
+            if !tenant_col.is_empty() {
+                upd_where.push_str(&format!(
+                    " AND {tenant_col} = {}",
+                    upd.bind_i64(tid.unwrap_or(0))
+                ));
+            }
+            upd.push(&upd_where);
+            let res = txn
+                .execute_raw(upd.finish())
+                .await
+                .map_err(|e| ServiceError::internal(&format!("恢复写入失败: {e}")))?;
+            if res.rows_affected() == 1 {
+                restored += 1;
+                restored_ids.push(row.id);
+                progressed = true;
+                for (col, value) in assign {
+                    taken.push((col, value.clone()));
+                    renamed_out.push(RenamedCell {
+                        id: row.id,
+                        column: col.to_string(),
+                        value,
+                    });
+                }
+            } else {
+                // 进事务后被别人抢先恢复 / 彻底删除
+                skipped.push(SkippedRow {
+                    id: row.id,
+                    label: row.label.clone(),
+                    reason: crate::tr!("error.recycle.skip_missing"),
+                });
+            }
+        }
+        if deferred.is_empty() {
+            break;
+        }
+        if !progressed {
+            // 剩下全是真孤儿（上级不在本批且仍在回收站）：据实报告，不再空转
+            for (row, parent_table) in deferred {
+                skipped.push(SkippedRow {
+                    id: row.id,
+                    label: row.label,
+                    reason: crate::tr!("error.recycle.skip_parent_deleted", table = parent_table),
+                });
+            }
+            break;
+        }
+        queue = deferred.into_iter().map(|(row, _)| row).collect();
+    }
+
+    // 请求里根本不在回收站（已被恢复/彻底删除/不属于本租户）的那部分
+    for id in ids {
+        if !skipped.iter().any(|s| s.id == *id) && !restored_ids.contains(id) {
+            // 走到这里说明该 id 从未进入候选集（读侧谓词已排除它）
+            skipped.push(SkippedRow {
+                id: *id,
+                label: String::new(),
+                reason: crate::tr!("error.recycle.skip_missing"),
+            });
+        }
+    }
+
+    txn.commit()
+        .await
+        .map_err(|e| ServiceError::internal(&format!("提交恢复事务失败: {e}")))?;
+    Ok(RestoreReport {
+        restored,
+        skipped,
+        renamed: renamed_out,
+    })
+}
+
+async fn parent_still_deleted<C: ConnectionTrait>(
+    conn: &C,
+    parent_table: &str,
+    parent_col: &str,
+    key: &ParentKey,
+    tenant_col: &str,
+    tid: Option<i64>,
+) -> Result<bool, ServiceError> {
+    if !identifier_is_safe(parent_table) || !identifier_is_safe(parent_col) {
+        return Err(ServiceError::internal("回收站上级表登记含非法标识符"));
+    }
+    let backend = conn.get_database_backend();
+    let mut binder = Binder::new(backend, format!("SELECT del_flag AS d FROM {parent_table}"));
+    let pk_ph = match key {
+        ParentKey::Num(n) => binder.bind_i64(*n),
+        ParentKey::Text(s) => binder.bind_str(s),
+    };
+    let mut where_sql = format!(" WHERE {parent_col} = {pk_ph}");
+    if !tenant_col.is_empty() {
+        where_sql.push_str(&format!(
+            " AND {tenant_col} = {}",
+            binder.bind_i64(tid.unwrap_or(0))
+        ));
+    }
+    binder.push(&where_sql);
+    let rows = conn
+        .query_all_raw(binder.finish())
+        .await
+        .map_err(|e| ServiceError::internal(&format!("读取上级记录失败: {e}")))?;
+    match rows.first() {
+        // 上级行不存在 ⇒ 同样不能恢复（父级被彻底删了，恢复出孤儿）
+        None => Ok(true),
+        Some(row) => {
+            let flag = raw_cell::optional_str(row, "d")
+                .map_err(|e| ServiceError::internal(&format!("读取上级删除态失败: {e}")))?
+                .unwrap_or_default();
+            Ok(flag != "0")
+        }
+    }
+}
+
+async fn value_in_use<C: ConnectionTrait>(
+    conn: &C,
+    meta: &RecycleTable,
+    col: &str,
+    value: &str,
+    tenant_col: &str,
+    tid: Option<i64>,
+) -> Result<bool, ServiceError> {
+    if !identifier_is_safe(col) {
+        return Err(ServiceError::internal("回收站唯一键登记含非法标识符"));
+    }
+    let backend = conn.get_database_backend();
+    let mut binder = Binder::new(
+        backend,
+        format!("SELECT {} AS p FROM {}", meta.pk, meta.table),
+    );
+    let col_ph = binder.bind_str(value);
+    let mut where_sql = format!(" WHERE {col} = {col_ph} AND del_flag = '0'");
+    if !tenant_col.is_empty() {
+        where_sql.push_str(&format!(
+            " AND {tenant_col} = {}",
+            binder.bind_i64(tid.unwrap_or(0))
+        ));
+    }
+    binder.push(&where_sql);
+    let rows = conn
+        .query_all_raw(binder.finish())
+        .await
+        .map_err(|e| ServiceError::internal(&format!("读取唯一键占用情况失败: {e}")))?;
+    Ok(!rows.is_empty())
+}
+
+/// 彻底删除（物理删除）。**只作用于软删行**。
+pub async fn purge(
+    db: &DatabaseConnection,
+    table: &str,
+    scope: Option<i64>,
+    ids: &[i64],
+) -> Result<u64, ServiceError> {
+    let meta = lookup(table).ok_or_else(|| {
+        ServiceError::not_found(&crate::tr!(
+            "error.recycle.table_not_allowed",
+            table = table
+        ))
+    })?;
+    if ids.is_empty() {
+        return Err(ServiceError::bad_request(&crate::tr!(
+            "error.recycle.ids_required"
+        )));
+    }
+    let (tenant_col, tid) = scope_predicate(meta, scope)?;
+    let backend = db.get_database_backend();
+    let txn = db
+        .begin()
+        .await
+        .map_err(|e| ServiceError::internal(&format!("开启彻底删除事务失败: {e}")))?;
+
+    let mut binder = Binder::new(backend, format!("DELETE FROM {}", meta.table));
+    let mut id_phs = Vec::with_capacity(ids.len());
+    for id in ids {
+        id_phs.push(binder.bind_i64(*id));
+    }
+    // 写入条件自带 `del_flag <> '0'`：并发下"刚被别人恢复的行"不会被物理删掉
+    // （判断与写是同一个原子决定，同 `common::write_guard` 的口径）。
+    let mut where_sql = format!(
+        " WHERE del_flag <> '0' AND {} IN ({})",
+        meta.pk,
+        id_phs.join(", ")
+    );
+    if !tenant_col.is_empty() {
+        where_sql.push_str(&format!(
+            " AND {tenant_col} = {}",
+            binder.bind_i64(tid.unwrap_or(0))
+        ));
+    }
+    binder.push(&where_sql);
+    let res = txn
+        .execute_raw(binder.finish())
+        .await
+        .map_err(|e| ServiceError::internal(&format!("彻底删除失败: {e}")))?;
+    let removed = res.rows_affected();
+
+    // 关联行清理**只在真的删掉了父行时**执行：父行没删掉（被恢复/不属于本租户）时
+    // 保留关联才有意义。顺序放在父行之后、同一事务内，失败一起回滚。
+    if removed > 0 {
+        for (child_table, child_col) in meta.purge_children {
+            if !identifier_is_safe(child_table) || !identifier_is_safe(child_col) {
+                return Err(ServiceError::internal("级联登记含非法标识符"));
+            }
+            let mut cb = Binder::new(backend, format!("DELETE FROM {child_table}"));
+            let mut phs = Vec::with_capacity(ids.len());
+            for id in ids {
+                phs.push(cb.bind_i64(*id));
+            }
+            cb.push(&format!(" WHERE {child_col} IN ({})", phs.join(", ")));
+            txn.execute_raw(cb.finish()).await.map_err(|e| {
+                ServiceError::internal(&format!("清理关联表 {child_table} 失败: {e}"))
+            })?;
+        }
+    }
+
+    txn.commit()
+        .await
+        .map_err(|e| ServiceError::internal(&format!("提交彻底删除事务失败: {e}")))?;
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use std::collections::BTreeSet;
+
+    async fn migrated() -> DatabaseConnection {
+        crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移库创建失败")
+    }
+
+    async fn exec(db: &DatabaseConnection, sql: String) {
+        let echo = sql.clone();
+        db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite, sql))
+            .await
+            .unwrap_or_else(|e| panic!("执行失败: {e}\nSQL: {echo}"));
+    }
+
+    async fn scalar(db: &DatabaseConnection, sql: String) -> i64 {
+        let rows = db
+            .query_all_raw(Statement::from_string(DatabaseBackend::Sqlite, sql.clone()))
+            .await
+            .unwrap_or_else(|e| panic!("查询失败: {e}\nSQL: {sql}"));
+        raw_cell::aggregate_count(rows.into_iter().next(), "c")
+            .unwrap_or_else(|e| panic!("计数读取失败: {e}\nSQL: {sql}"))
+    }
+
+    /// 采集面自证 + 双向对账：**真实 schema** 里每一张带 `del_flag` 的表都必须
+    /// 出现在 `RECYCLE_TABLES` 或 `EXEMPT` 里，反过来登记表也不得包含不存在的表。
+    ///
+    /// 单向判据是不合格的：只查"实际 ⊆ 登记"会放过"登记了已删除的表"（历史垃圾），
+    /// 只查"登记 ⊆ 实际"会放过"新增软删表但没人登记它"——后者正是本仓 b428 的教训
+    /// （`sys_job` / `sys_scim_group` 不在清理判据面内，于是"残留行确实是 0"这句
+    /// 一直被读成事实）。故两个方向都钉。
+    #[tokio::test]
+    async fn every_soft_delete_table_is_recyclable_or_exempt() {
+        let db = migrated().await;
+        let tables = db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT name FROM sqlite_master WHERE type='table' \
+                 AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'seaql_%'",
+            ))
+            .await
+            .expect("枚举表失败");
+        let mut actual: Vec<String> = Vec::new();
+        for row in &tables {
+            let t: String = row.try_get("", "name").expect("表名");
+            let cols = db
+                .query_all_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    format!("PRAGMA table_info(\"{t}\")"),
+                ))
+                .await
+                .expect("PRAGMA table_info 失败");
+            let has_del_flag = cols.iter().any(|c| {
+                c.try_get::<String>("", "name")
+                    .is_ok_and(|n| n == "del_flag")
+            });
+            if has_del_flag {
+                actual.push(t);
+            }
+        }
+        assert!(
+            actual.len() >= 24,
+            "迁移库里只扫到 {} 张带 del_flag 的表（地板 24）——枚举逻辑腐化，\
+             不得当作「登记表全对」",
+            actual.len()
+        );
+
+        let registered: BTreeSet<&str> = RECYCLE_TABLES.iter().map(|t| t.table).collect();
+        let exempt: BTreeSet<&str> = EXEMPT.iter().map(|(t, _)| *t).collect();
+        assert!(
+            registered.is_disjoint(&exempt),
+            "同一张表不得既登记又可回收：{:?}",
+            registered.intersection(&exempt).collect::<Vec<_>>()
+        );
+
+        let actual_set: BTreeSet<&str> = actual.iter().map(|s| s.as_str()).collect();
+        let missing: Vec<&str> = actual_set
+            .iter()
+            .filter(|t| !registered.contains(**t) && !exempt.contains(**t))
+            .copied()
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "这些软删表既不在回收站、也没有豁免理由（新增 del_flag 表必须二选一）：{missing:?}"
+        );
+        let phantom: Vec<&str> = registered
+            .iter()
+            .chain(exempt.iter())
+            .filter(|t| !actual_set.contains(**t))
+            .copied()
+            .collect();
+        assert!(
+            phantom.is_empty(),
+            "登记/豁免了 schema 里不存在的表（登记表已腐化）：{phantom:?}"
+        );
+        assert!(
+            RECYCLE_TABLES.len() >= 20,
+            "可回收表只剩 {} 张，登记表被回退了？",
+            RECYCLE_TABLES.len()
+        );
+    }
+
+    /// 登记表自身的形状：标识符合法、列宽不是荒谬值、豁免理由自足。
+    #[test]
+    fn registry_shape_is_well_formed() {
+        for (table, why) in EXEMPT {
+            assert!(
+                why.chars().count() >= 24,
+                "{table} 的豁免理由过短（{} 字符）：{why}",
+                why.chars().count()
+            );
+            assert!(
+                !why.contains("同上") && !why.contains("见上"),
+                "{table} 的豁免理由不得跨条目指代"
+            );
+        }
+        for t in RECYCLE_TABLES {
+            assert!(identifier_is_safe(t.table), "非法表名 {}", t.table);
+            assert!(identifier_is_safe(t.pk), "非法主键列 {}", t.pk);
+            assert!(identifier_is_safe(t.label), "非法展示列 {}", t.label);
+            if let Some(col) = t.tenant_col {
+                assert!(identifier_is_safe(col), "非法租户列 {col}");
+            }
+            if t.platform_only {
+                assert!(
+                    t.tenant_col.is_none(),
+                    "{} 声明 platform_only 却带租户列——两种裁剪方式会互相矛盾",
+                    t.table
+                );
+            }
+            for (col, width) in t.unrename {
+                assert!(identifier_is_safe(col), "非法唯一键列 {col}");
+                assert!(*width >= 16, "{} 的 {} 列宽 {width} 可疑", t.table, col);
+            }
+            if let Some((c, pt, pc, _)) = t.parent {
+                assert!(identifier_is_safe(c) && identifier_is_safe(pt) && identifier_is_safe(pc));
+            }
+        }
+    }
+
+    /// 判据本体可以失败：注入形状必须被识别（控制组）。
+    #[test]
+    fn identifier_guard_rejects_injection_shapes() {
+        for bad in [
+            "sys_user; DROP TABLE sys_user",
+            "sys_user--",
+            "sys_user ",
+            "SYS_USER",
+            "sys-user",
+            "sys.user",
+            "1sys_user",
+            "sys_user`",
+            "",
+        ] {
+            assert!(!identifier_is_safe(bad), "必须拒绝：{bad:?}");
+        }
+        for ok in ["sys_user", "sys_dict_type", "report_dataset", "a", "_x9"] {
+            assert!(identifier_is_safe(ok), "不得误伤：{ok:?}");
+        }
+    }
+
+    /// 租户谓词三态：平台不过滤 / 租户过滤 / 表无租户列 ⇒ 拒绝（不得退化成不过滤）。
+    #[test]
+    fn tenant_predicate_never_degrades_to_no_filter() {
+        let with_tenant = lookup("sys_user").expect("sys_user 必须登记");
+        assert_eq!(scope_predicate(with_tenant, None).unwrap(), ("", None));
+        assert_eq!(
+            scope_predicate(with_tenant, Some(7)).unwrap(),
+            ("tenant_id", Some(7))
+        );
+
+        let platform_only = lookup("sys_menu").expect("sys_menu 必须登记");
+        let err = scope_predicate(platform_only, Some(7)).expect_err("租户视角必须被拒");
+        assert!(
+            format!("{err:?}").contains("平台")
+                || format!("{err:?}").to_lowercase().contains("admin"),
+            "拒绝理由必须说明是平台专属：{err:?}"
+        );
+        assert!(scope_predicate(platform_only, None).is_ok());
+    }
+
+    /// 分类清单按视角裁剪：租户看不到平台专属表（否则是点了就 403 的假入口）。
+    #[test]
+    fn categories_hide_platform_only_tables_from_tenants() {
+        let platform = categories(None);
+        let tenant = categories(Some(3));
+        assert!(platform.len() >= 20);
+        assert!(
+            platform.iter().any(|c| c.table == "sys_menu"),
+            "平台视角必须能看见菜单回收站"
+        );
+        assert!(
+            !tenant.iter().any(|c| c.table == "sys_menu"),
+            "租户视角不得看见平台专属表"
+        );
+        assert!(
+            tenant.iter().all(|c| c.table != "sys_tenant_package"),
+            "租户视角不得看见套餐回收站"
+        );
+        for t in ["sys_user", "sys_role", "sys_dept", "sys_dict_data"] {
+            assert!(
+                tenant.iter().any(|c| c.table == t),
+                "租户视角丢失常用表 {t}"
+            );
+        }
+    }
+
+    /// 列表里的"名字"必须是**原名**，不是删除时造出来的 `_deleted_<id>`。
+    ///
+    /// 真机取证（b433 首次上线后打开页面）：用户分类里显示 `b999probeuser_deleted_5428`，
+    /// 使用者认不出自己删的是哪条——展示列恰好是被改名释放的唯一键时尤其明显
+    /// （`sys_user.user_name` / `sys_role.role_key` / `sys_post.post_code` 等）。
+    #[tokio::test]
+    async fn list_shows_original_name_not_the_renamed_key() {
+        let db = migrated().await;
+        exec(&db, "INSERT INTO sys_user (user_id, dept_id, user_name, nick_name, user_type, status, del_flag, tenant_id) \
+                   VALUES (95001, 100, 'b433user_deleted_95001', 'b433昵称', '00', '0', '2', 0)"
+            .to_string())
+        .await;
+
+        let (rows, total) = list(&db, "sys_user", None, Some("b433user"), 1, 10)
+            .await
+            .expect("列表失败");
+        assert_eq!(total, 1);
+        assert_eq!(
+            rows[0].label, "b433user",
+            "展示列必须反解回原名，而不是 `_deleted_95001` 形态"
+        );
+        // 反向：真名字里自带 `_deleted_` 但不属于本行主键时**不得**被改写（不猜）
+        exec(&db, "INSERT INTO sys_user (user_id, dept_id, user_name, nick_name, user_type, status, del_flag, tenant_id) \
+                   VALUES (95002, 100, 'weird_deleted_999', '真名字', '00', '0', '2', 0)"
+            .to_string())
+        .await;
+        let (rows2, _t) = list(&db, "sys_user", None, Some("weird"), 1, 10)
+            .await
+            .expect("列表失败");
+        assert_eq!(
+            rows2[0].label, "weird_deleted_999",
+            "反解出的主键与本行不符时不得改写（否则会把别人的名字搬过来）"
+        );
+    }
+
+    /// 彻底删除必须连带清掉**数值外键关联行**（否则留下指向不存在主键的孤儿）。
+    ///
+    /// 立案思路：软删时刻意保留 `sys_role_menu`/`sys_user_role`/`sys_user_post`，是为了
+    /// 恢复后授权与绑定能跟着回来；但"彻底删除"之后它们就没有主了。这类行不参与鉴权
+    /// （perms 来自 `sys_menu` join），所以不会造成越权，却是**静默数据债**——
+    /// 下一任维护者看到 `sys_role_menu.role_id = 90001` 却查不到角色，只能靠猜。
+    #[tokio::test]
+    async fn purge_cascades_numeric_foreign_keys() {
+        let db = migrated().await;
+        exec(&db, "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, status, del_flag, tenant_id) \
+                   VALUES (93011, 'b433级联', 'b433cascade_deleted_93011', 1, '0', '2', 0)"
+            .to_string())
+        .await;
+        exec(
+            &db,
+            "INSERT INTO sys_role_menu (role_id, menu_id) VALUES (93011, 1)".to_string(),
+        )
+        .await;
+        exec(
+            &db,
+            "INSERT INTO sys_user_role (user_id, role_id, source) VALUES (1, 93011, 'manual')"
+                .to_string(),
+        )
+        .await;
+
+        let removed = purge(&db, "sys_role", None, &[93011])
+            .await
+            .expect("彻底删除失败");
+        assert_eq!(removed, 1);
+        for (t, col, why) in [
+            ("sys_role_menu", "role_id", "角色-菜单授权"),
+            ("sys_user_role", "role_id", "用户-角色绑定"),
+        ] {
+            let left = scalar(
+                &db,
+                format!("SELECT COUNT(*) AS c FROM {t} WHERE {col} = 93011"),
+            )
+            .await;
+            assert_eq!(left, 0, "{why}必须随角色一起物理删除（孤儿行是静默数据债）");
+        }
+
+        // 反向：父行**没删掉**时不得动关联（被恢复/不属于本租户 ⇒ 关联仍然有效）
+        exec(&db, "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, status, del_flag, tenant_id) \
+                   VALUES (93012, 'b433在用', 'b433inuse', 2, '0', '0', 0)"
+            .to_string())
+        .await;
+        exec(
+            &db,
+            "INSERT INTO sys_role_menu (role_id, menu_id) VALUES (93012, 1)".to_string(),
+        )
+        .await;
+        let removed2 = purge(&db, "sys_role", None, &[93012])
+            .await
+            .expect("彻底删除失败");
+        assert_eq!(removed2, 0, "在用行不得被彻底删除");
+        let kept = scalar(
+            &db,
+            "SELECT COUNT(*) AS c FROM sys_role_menu WHERE role_id = 93012".to_string(),
+        )
+        .await;
+        assert_eq!(kept, 1, "父行没删掉时关联必须保留");
+    }
+
+    /// 删除时间归一：两种存法（空格/带纳秒/已带 T）都必须出成 `…Z`。
+    ///
+    /// 这条不是"格式偏好"：前端 `parseTime` 只在看到 `T` 时按 UTC 解析，空格分隔的串
+    /// 会被当**本地时间**——UTC 12:00 在东八区显示成 12:00 而不是 20:00，差 8 小时。
+    #[test]
+    fn delete_time_is_emitted_as_utc_iso() {
+        for raw in [
+            "2026-12-01 12:04:59",
+            "2026-12-01 12:04:59.761996300",
+            "2026-12-01T12:04:59",
+            "2026-12-01T12:04:59.761",
+        ] {
+            assert_eq!(
+                to_utc_iso(raw).as_deref(),
+                Some("2026-12-01T12:04:59Z"),
+                "{raw} 未归一成 UTC ISO"
+            );
+        }
+        assert_eq!(
+            to_utc_iso("2026-12-01").as_deref(),
+            Some("2026-12-01T00:00:00Z")
+        );
+        // 认不出来的原样返回（不伪造时刻），空白与非空边界各钉一次
+        assert_eq!(to_utc_iso("not-a-time").as_deref(), Some("not-a-time"));
+        assert_eq!(to_utc_iso("   "), None);
+    }
+
+    /// 反解链路：`freed_key` → `split_freed_key` 必须能还原，且还原值不超列宽
+    /// （这一条直接决定 restore 会不会写入超宽值；截断丢失的部分由 `renamed` 回给前端）。
+    #[test]
+    fn unrename_round_trip_respects_column_width() {
+        for t in RECYCLE_TABLES {
+            for (col, width) in t.unrename {
+                let long = "n".repeat(*width + 5);
+                let freed = crate::common::soft_delete_key::freed_key(&long, 42, *width);
+                let (base, id) = crate::common::soft_delete_key::split_freed_key(&freed)
+                    .unwrap_or_else(|| panic!("{} 的 {col} 反解失败：{freed}", t.table));
+                assert_eq!(id, 42);
+                assert!(
+                    base.chars().count() <= *width,
+                    "{} 的 {col} 反解值超列宽：{} > {width}",
+                    t.table,
+                    base.chars().count()
+                );
+                assert_eq!(
+                    crate::common::soft_delete_key::freed_key(base, 42, *width),
+                    freed,
+                    "{} 的 {col} 反解不唯一",
+                    t.table
+                );
+            }
+        }
+    }
+
+    /// 未登记的表明文拒绝（404），且不得从前缀/fuzzy 命中。
+    #[test]
+    fn unknown_tables_are_rejected_by_exact_match_only() {
+        assert!(lookup("sys_user").is_some());
+        for bad in [
+            "sys_use",
+            "sys_user_x",
+            "sys_user ",
+            "sys_user;",
+            "sys_%",
+            "",
+        ] {
+            assert!(lookup(bad).is_none(), "不得命中：{bad:?}");
+        }
+    }
+
+    /// 端到端：列表能看到软删行 → 恢复后 `del_flag='0'` 且唯一键反解回原名。
+    #[tokio::test]
+    async fn list_then_restore_round_trip() {
+        let db = migrated().await;
+        exec(&db, "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, status, del_flag, tenant_id, update_time) \
+                   VALUES (90001, 'b433角色', 'b433rk_deleted_90001', 99, '0', '2', 0, '2026-12-01 10:00:00')"
+            .to_string())
+        .await;
+
+        let (rows, total) = list(&db, "sys_role", None, Some("b433"), 1, 10)
+            .await
+            .expect("列表失败");
+        assert_eq!(total, 1, "软删行必须能被回收站列出来");
+        assert_eq!(rows[0].id, 90001);
+        assert_eq!(rows[0].label, "b433角色");
+        assert!(rows[0].deleted_at.is_some(), "删除时间必须回给前端");
+
+        let report = restore(&db, "sys_role", None, &[90001], "tester")
+            .await
+            .expect("恢复失败");
+        assert_eq!(report.restored, 1);
+        assert!(
+            report.skipped.is_empty(),
+            "不该有跳过项：{:?}",
+            report.skipped
+        );
+        assert_eq!(report.renamed.len(), 1, "role_key 必须报告已反解");
+        assert_eq!(report.renamed[0].value, "b433rk");
+
+        let active = scalar(
+            &db,
+            "SELECT COUNT(*) AS c FROM sys_role WHERE role_id = 90001 \
+                                   AND del_flag = '0' AND role_key = 'b433rk'"
+                .to_string(),
+        )
+        .await;
+        assert_eq!(active, 1, "恢复必须同时把 del_flag 与唯一键写回");
+        // 再恢复一次：已经不在回收站 ⇒ 逐条说明而不是假装成功
+        let again = restore(&db, "sys_role", None, &[90001], "tester")
+            .await
+            .expect("二次恢复不该报错");
+        assert_eq!(again.restored, 0);
+        assert_eq!(again.skipped.len(), 1);
+    }
+
+    /// 唯一键冲突：在用行占着目标值时必须跳过并点名该值，**不得**让唯一索引抛 500。
+    #[tokio::test]
+    async fn restore_detects_unique_key_conflict() {
+        let db = migrated().await;
+        exec(&db, "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, status, del_flag, tenant_id) \
+                   VALUES (90011, '在用角色', 'b433dup', 1, '0', '0', 0)".to_string()).await;
+        exec(&db, "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, status, del_flag, tenant_id) \
+                   VALUES (90012, '被删角色', 'b433dup_deleted_90012', 2, '0', '2', 0)".to_string()).await;
+
+        let report = restore(&db, "sys_role", None, &[90012], "tester")
+            .await
+            .expect("恢复失败");
+        assert_eq!(report.restored, 0, "冲突时不得写入");
+        assert_eq!(report.skipped.len(), 1);
+        assert!(
+            report.skipped[0].reason.contains("b433dup"),
+            "跳过原因必须点名冲突值：{}",
+            report.skipped[0].reason
+        );
+        let still_deleted = scalar(
+            &db,
+            "SELECT COUNT(*) AS c FROM sys_role WHERE role_id = 90012 \
+                                        AND del_flag = '2'"
+                .to_string(),
+        )
+        .await;
+        assert_eq!(still_deleted, 1, "被跳过的行必须保持软删态");
+    }
+
+    /// 整枝恢复：同一次调用里同时选中父与子，必须两个都成功（判据顺序不能要求两次调用）。
+    #[tokio::test]
+    async fn restore_handles_whole_branch_in_one_call() {
+        let db = migrated().await;
+        exec(
+            &db,
+            "INSERT INTO sys_dept (dept_id, parent_id, dept_name, del_flag, tenant_id) \
+                   VALUES (91001, 0, 'b433父部门', '2', 0)"
+                .to_string(),
+        )
+        .await;
+        exec(
+            &db,
+            "INSERT INTO sys_dept (dept_id, parent_id, dept_name, del_flag, tenant_id) \
+                   VALUES (91002, 91001, 'b433子部门', '2', 0)"
+                .to_string(),
+        )
+        .await;
+
+        let report = restore(&db, "sys_dept", None, &[91001, 91002], "tester")
+            .await
+            .expect("整枝恢复失败");
+        assert_eq!(
+            report.restored, 2,
+            "父+子同批必须都恢复：{:?}",
+            report.skipped
+        );
+        let restored = scalar(
+            &db,
+            "SELECT COUNT(*) AS c FROM sys_dept WHERE dept_id IN (91001, 91002) \
+                                    AND del_flag = '0'"
+                .to_string(),
+        )
+        .await;
+        assert_eq!(restored, 2);
+    }
+
+    /// 真孤儿：上级**不在本批**且仍在回收站 ⇒ 拒绝并说明，避免造出看不见的子行。
+    #[tokio::test]
+    async fn restore_refuses_orphan_when_parent_still_deleted() {
+        let db = migrated().await;
+        exec(
+            &db,
+            "INSERT INTO sys_dept (dept_id, parent_id, dept_name, del_flag, tenant_id) \
+                   VALUES (91011, 0, 'b433父2', '2', 0)"
+                .to_string(),
+        )
+        .await;
+        exec(
+            &db,
+            "INSERT INTO sys_dept (dept_id, parent_id, dept_name, del_flag, tenant_id) \
+                   VALUES (91012, 91011, 'b433子2', '2', 0)"
+                .to_string(),
+        )
+        .await;
+
+        let report = restore(&db, "sys_dept", None, &[91012], "tester")
+            .await
+            .expect("恢复失败");
+        assert_eq!(report.restored, 0, "上级仍在回收站时不得恢复子行");
+        assert_eq!(report.skipped.len(), 1);
+        assert!(
+            report.skipped[0].reason.contains("sys_dept"),
+            "跳过原因必须点名上级表：{}",
+            report.skipped[0].reason
+        );
+        // 上级被彻底删掉后，子行同样不得恢复（否则父键指向不存在的行）
+        exec(
+            &db,
+            "DELETE FROM sys_dept WHERE dept_id = 91011".to_string(),
+        )
+        .await;
+        let report2 = restore(&db, "sys_dept", None, &[91012], "tester")
+            .await
+            .expect("恢复失败");
+        assert_eq!(report2.restored, 0, "上级行不存在时同样不得恢复");
+    }
+
+    /// 租户隔离：`scope=Some(t)` 读不到他租行，也写不动他租行（读侧与写侧同一谓词）。
+    #[tokio::test]
+    async fn tenant_scope_isolates_list_restore_and_purge() {
+        let db = migrated().await;
+        exec(&db, "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, status, del_flag, tenant_id) \
+                   VALUES (94001, 't5角色', 'b433t5_deleted_94001', 1, '0', '2', 5)".to_string()).await;
+        exec(&db, "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, status, del_flag, tenant_id) \
+                   VALUES (94002, 't6角色', 'b433t6_deleted_94002', 1, '0', '2', 6)".to_string()).await;
+
+        let (rows, total) = list(&db, "sys_role", Some(5), None, 1, 10)
+            .await
+            .expect("列表失败");
+        let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        assert_eq!(total, 1, "租户 5 只能看到自己的软删行");
+        assert!(
+            ids.contains(&94001) && !ids.contains(&94002),
+            "越权可见：{ids:?}"
+        );
+
+        let report = restore(&db, "sys_role", Some(5), &[94002], "tester")
+            .await
+            .expect("恢复失败");
+        assert_eq!(report.restored, 0, "不得恢复他租行");
+        assert_eq!(report.skipped.len(), 1);
+        let still = scalar(
+            &db,
+            "SELECT COUNT(*) AS c FROM sys_role WHERE role_id = 94002 \
+                                 AND del_flag = '2'"
+                .to_string(),
+        )
+        .await;
+        assert_eq!(still, 1, "他租行必须原封不动");
+
+        let removed = purge(&db, "sys_role", Some(5), &[94002])
+            .await
+            .expect("彻底删除失败");
+        assert_eq!(removed, 0, "不得彻底删除他租行");
+        let exists = scalar(
+            &db,
+            "SELECT COUNT(*) AS c FROM sys_role WHERE role_id = 94002".to_string(),
+        )
+        .await;
+        assert_eq!(exists, 1);
+    }
+
+    /// `purge` 只作用于软删行：在用行即使被显式点名也删不掉（写入条件里带 del_flag）。
+    #[tokio::test]
+    async fn purge_only_touches_soft_deleted_rows() {
+        let db = migrated().await;
+        exec(&db, "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, status, del_flag, tenant_id) \
+                   VALUES (93001, '在用', 'b433keep', 1, '0', '0', 0)".to_string()).await;
+        exec(&db, "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, status, del_flag, tenant_id) \
+                   VALUES (93002, '已删', 'b433gone_deleted_93002', 2, '0', '2', 0)".to_string()).await;
+
+        let removed = purge(&db, "sys_role", None, &[93001, 93002])
+            .await
+            .expect("彻底删除失败");
+        assert_eq!(removed, 1, "只应删掉那条软删行");
+        let keep = scalar(
+            &db,
+            "SELECT COUNT(*) AS c FROM sys_role WHERE role_id = 93001".to_string(),
+        )
+        .await;
+        assert_eq!(keep, 1, "在用行不得被物理删除");
+        let gone = scalar(
+            &db,
+            "SELECT COUNT(*) AS c FROM sys_role WHERE role_id = 93002".to_string(),
+        )
+        .await;
+        assert_eq!(gone, 0);
+    }
+}

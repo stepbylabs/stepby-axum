@@ -65,6 +65,15 @@ error:
     clear_field_unknown: "清空声明包含不可清空的字段: %{field}"
     clear_field_conflict: "字段 %{field} 同时提交了值与清空声明，请择一"
     forbidden: 无权限访问该资源
+  # 回收站（b433）：软删恢复。理由一律点名"哪张表/哪个值"，使用者才能自己判断下一步。
+  recycle:
+    table_not_allowed: "该表不支持回收站操作: %{table}"
+    ids_required: "请先选择要操作的记录"
+    platform_only: "该回收站分类仅平台管理员可操作"
+    skip_missing: "记录已不在回收站（可能已被恢复或彻底删除）"
+    skip_conflict: "唯一键 %{value} 已被在用记录占用，需先改名或彻底删除占用者"
+    skip_parent_deleted: "上级记录（表 %{table}）仍在回收站，请先恢复上级"
+
   upload_scan:
     rejected: 上传文件未通过安全扫描，已拒绝
     unavailable: 文件安全扫描服务不可用，请稍后再试
@@ -968,3 +977,5 @@ alert:
     notify_send_failed: 通知发送失败（%{reason}），已记为待重试（若落库成功则由消息重试机制投递）
     notify_queued_for_retry: 投递未成功（%{reason}），本次已记录待重试
     reason_unrecorded: 未记录失败原因
+
+

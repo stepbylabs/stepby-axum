@@ -546,6 +546,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261129_000001_order_num_clamp::Migration),
             Box::new(m20261129_000002_tenant_index_backfill::Migration),
             Box::new(m20261201_000001_user_phone_canonicalize::Migration),
+            Box::new(m20261201_000002_recycle_menu::Migration),
         ]
     }
 }

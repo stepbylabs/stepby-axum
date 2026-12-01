@@ -1134,6 +1134,8 @@ mod schema_equivalence_lock_tests {
         ensure_role_field_perm_tables(db).await?;
         // 4.5j 报表看板（等价 m20261003_000006）
         ensure_report_board_tables(db).await?;
+        // 4.5zz-b433 回收站菜单（与 mod.rs 同序：发放类兜底必须排在治理之前）
+        ensure_recycle_menu(db).await?;
         // 4.5z 租户角色菜单治理（与 mod.rs 同序：收回必须晚于全部发放类兜底）
         ensure_tenant_role_menu_governance(db).await?;
         Ok(())
@@ -2161,6 +2163,7 @@ mod schema_equivalence_lock_tests {
             "ensure_webhook_subscription_unify",
             "ensure_role_field_perm_tables",
             "ensure_report_board_tables",
+            "ensure_recycle_menu",
         ];
         let missing: Vec<_> = called
             .iter()

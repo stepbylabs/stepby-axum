@@ -870,6 +870,13 @@ impl AppInitializer {
         // 实证：登记 `monitor:alert:` 后按原序跑完整 initialize，4110 仍在 role 2。
         // 收回类治理必须拥有**最终决定权**——这是顺序不变式，由
         // `initialize::tests::governance_runs_after_all_menu_granting_fallbacks` 钉住。
+        // 4.5zz-b433：回收站页面菜单（4210-4212）。**必须排在治理调用之前**——
+        // 治理 ① 会按能力位剔除平台专属面并把 common 的自助按钮收口到策略子句，
+        // 排在它之后发放等于"先删后补"（AGENTS 铁律 2 的顺序不变式，
+        // 由 `governance_runs_after_all_menu_granting_fallbacks` 钉住）。
+        ensure_recycle_menu(&db)
+            .await
+            .map_err(|e| anyhow::anyhow!("初始化回收站菜单失败: {}", e))?;
         ensure_tenant_role_menu_governance(&db)
             .await
             .map_err(|e| anyhow::anyhow!("初始化多租户 Phase 3.5h 租户角色菜单治理失败: {}", e))?;
