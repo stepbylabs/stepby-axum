@@ -147,6 +147,8 @@ struct SwaggerAssets;
         crate::handler::sys_job_log_handler::export,
         // ==================== 登录日志 ====================
         crate::handler::sys_logininfor_handler::list,
+        // b426：自助入口（本人登录记录，仅登录）——与 my-session/list 对称
+        crate::handler::sys_logininfor_handler::my_login_list,
         crate::handler::sys_logininfor_handler::remove,
         crate::handler::sys_logininfor_handler::unlock,
         crate::handler::sys_logininfor_handler::clean,
@@ -179,10 +181,18 @@ struct SwaggerAssets;
         crate::handler::monitor_cache_handler::get_value,
         crate::handler::monitor_cache_handler::clear_cache_name,
         crate::handler::monitor_cache_handler::clear_cache_key,
-        crate::handler::monitor_cache_handler::clear_cache_all,
+        // b426：`clear_cache_all` 不再注册——端点已按 FLUSHDB 风险从路由移除（见
+        // `router/monitor_cache_router.rs` 与 `middleware/permission.rs`），本清单却是
+        // 独立的第二处出口，残留声明会让 OpenAPI 给出一个必 404 的 DELETE 端点。
+        // 已在 `openapi_route_audit`（scripts/）里按「文档 path 必须存在于运行路由表」钉住。
         // ==================== 在线用户 ====================
         crate::handler::monitor_online_handler::list,
         crate::handler::monitor_online_handler::force_logout,
+        // b426：自助入口（本人会话，仅登录）。此前只有声明注解、没有文档出口 ⇒
+        // `/monitor/my-session/list` 在运行面存在但 OpenAPI 里看不到，
+        // 与新增的 `/monitor/my-login/list` 不对称。
+        crate::handler::monitor_online_handler::my_session_list,
+        crate::handler::monitor_online_handler::my_session_logout,
         // ==================== 服务器监控 ====================
         crate::handler::monitor_server_handler::get_server,
         crate::handler::monitor_server_handler::get_db_pool,

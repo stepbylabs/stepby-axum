@@ -588,29 +588,17 @@ pub async fn clear_cache_key(
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.clear")))
 }
 
-/// DELETE /monitor/cache/clearCacheAll
-/// 清除所有缓存（已禁用 FLUSHDB，防止误清 blacklist/online/login_fail 等业务键）
-///
-/// 安全说明：FLUSHDB 会清空整个 Redis 数据库，包括 blacklist、online_tokens、
-/// login_fail、captcha 等业务关键键，导致已注销 token 失效、在线用户管理失效、
-/// 登录限流失效等严重问题。此端点已改为返回 403 禁止访问。
-/// 如需批量清理，请使用 clearCacheName 按白名单前缀逐类清理。
-#[utoipa::path(
-    delete,
-    path = "/monitor/cache/clearCacheAll",
-    responses(
-        (status = 403, description = "该端点已禁用，FLUSHDB 会误清业务键"),
-    ),
-    tag = "monitor-cache"
-)]
-pub async fn clear_cache_all(
-    State(_state): State<Arc<AppState>>,
-) -> Result<AjaxResult<()>, AppError> {
-    Err(AppError::new(
-        403,
-        crate::tr!("error.cache.flushdb_disabled"),
-    ))
-}
+// b426：`clear_cache_all`（DELETE /monitor/cache/clearCacheAll）已**整段删除**。
+//
+// 该端点此前被"禁用"为恒 403 的实现，但从未注册到路由（`router/monitor_cache_router.rs`
+// 已移除注册、`middleware/permission.rs` 已删权限映射）——于是它既是**死代码**，又是
+// **文档假象**：`#[utoipa::path]` 让 OpenAPI 继续声明一个实际必 404 的端点，而函数注释
+// 却写着"已改为返回 403"。三处口径（路由 404 / 注释 403 / 文档 200-可达）互不一致。
+//
+// 判定：这是"能力已按安全决策移除"的终局，不是待恢复的能力——`clearCacheName` 提供了
+// 按白名单前缀逐类清理的替代路径（FLUSHDB 会误清 blacklist/online/login_fail 等业务键，
+// 事故面远大于便利）。保留一个永不注册的 handler 只会继续产出一条假文档。
+// 判据由 `scripts/openapi_route_audit.py` 钉住：任何 utoipa path 必须存在于运行路由表。
 
 // ==================== 辅助函数 ====================
 

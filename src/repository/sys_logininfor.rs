@@ -50,6 +50,7 @@ impl SysLogininforRepository {
         limit: u64,
         ipaddr: Option<&str>,
         user_name: Option<&str>,
+        owner_user_name: Option<&str>,
         status: Option<&str>,
         begin_time: Option<NaiveDateTime>,
         end_time: Option<NaiveDateTime>,
@@ -72,6 +73,14 @@ impl SysLogininforRepository {
         }
         if let Some(name) = user_name {
             query = query.filter(Column::UserName.like(like_contains(name)));
+        }
+        // b426：自助入口（`GET /monitor/my-login/list`）的**属主谓词**。
+        // 必须是 `eq` 精确相等，不能复用上面的 `like`——`sys_logininfor` 表没有
+        // user_id 列（只有 user_name），LIKE 会让"用户名是他人前缀"的账号看到
+        // 他人登录记录（含 IP、失败原因），与 b419 的 my-session 越界同一形态。
+        // 两者可同时出现：先 LIKE 收窄再由 eq 定死，语义上后者恒胜。
+        if let Some(owner) = owner_user_name {
+            query = query.filter(Column::UserName.eq(owner));
         }
         if let Some(st) = status {
             query = query.filter(Column::Status.eq(st));
@@ -473,7 +482,7 @@ mod tests {
 
         let (p0, _) = repo
             .find_page_filtered(
-                0, size, None, None, None, None, None, None, None, None, None,
+                0, size, None, None, None, None, None, None, None, None, None, None,
             )
             .await
             .unwrap();
@@ -489,6 +498,7 @@ mod tests {
             .find_page_filtered(
                 0,
                 size,
+                None,
                 None,
                 None,
                 None,
@@ -523,6 +533,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Some(cursor),
                 None,
                 None,
@@ -535,6 +546,7 @@ mod tests {
             .find_page_filtered(
                 0,
                 size,
+                None,
                 None,
                 None,
                 None,
@@ -563,6 +575,7 @@ mod tests {
                 10,
                 None,
                 None,
+                None,
                 Some("0"),
                 None,
                 None,
@@ -579,6 +592,7 @@ mod tests {
             .find_page_filtered(
                 0,
                 10,
+                None,
                 None,
                 None,
                 Some("0"),
@@ -604,26 +618,26 @@ mod tests {
 
         let (o0, _) = repo
             .find_page_filtered(
-                0, size, None, None, None, None, None, None, None, None, None,
+                0, size, None, None, None, None, None, None, None, None, None, None,
             )
             .await
             .unwrap();
         let (o1, _) = repo
             .find_page_filtered(
-                3, size, None, None, None, None, None, None, None, None, None,
+                3, size, None, None, None, None, None, None, None, None, None, None,
             )
             .await
             .unwrap();
         let (o2, _) = repo
             .find_page_filtered(
-                6, size, None, None, None, None, None, None, None, None, None,
+                6, size, None, None, None, None, None, None, None, None, None, None,
             )
             .await
             .unwrap();
 
         let (k0, _) = repo
             .find_page_filtered(
-                0, size, None, None, None, None, None, None, None, None, None,
+                0, size, None, None, None, None, None, None, None, None, None, None,
             )
             .await
             .unwrap();
@@ -631,6 +645,7 @@ mod tests {
             .find_page_filtered(
                 0,
                 size,
+                None,
                 None,
                 None,
                 None,
@@ -652,6 +667,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Some(k1.last().unwrap().info_id),
                 None,
                 None,
@@ -663,5 +679,88 @@ mod tests {
         assert_eq!(o0, k0);
         assert_eq!(o1, k1);
         assert_eq!(o2, k2);
+    }
+
+    /// b426（自助入口的属主谓词）：`owner_user_name` 必须**精确相等**，不能退化成
+    /// `user_name` 的 LIKE —— `sys_logininfor` 没有 user_id 列，模糊匹配会让"用户名是
+    /// 他人前缀"的账号看到他人登录记录（IP / 失败原因 / 登录时刻），与 b419 的
+    /// my-session 越界同一形态。
+    ///
+    /// 判据用**对照**：同一份数据下 `user_name`（管理员 LIKE 语义）会同时命中
+    /// `alice` 与 `alice2`，而 `owner_user_name` 只命中 `alice`。两条断言缺一不可——
+    /// 只断言"owner 返回 alice"在 LIKE 实现下也会通过（因为 alice 本来也在结果里），
+    /// 那样等于没测到差别。
+    #[tokio::test]
+    async fn owner_filter_is_exact_not_prefix_like() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .unwrap();
+        let repo = SysLogininforRepository::new(db.clone());
+        let base = datetime::now_naive();
+        repo.insert(login_row(1, "alice", "10.0.0.1", "0", base))
+            .await
+            .unwrap();
+        repo.insert(login_row(
+            2,
+            "alice2",
+            "10.0.0.2",
+            "0",
+            base + Duration::minutes(1),
+        ))
+        .await
+        .unwrap();
+        repo.insert(login_row(
+            3,
+            "bob",
+            "10.0.0.3",
+            "1",
+            base + Duration::minutes(2),
+        ))
+        .await
+        .unwrap();
+
+        // 管理员 LIKE 语义：前缀同名会串（这正是不能复用到自助入口的原因）
+        let (like_rows, like_total) = repo
+            .find_page_filtered(
+                0,
+                10,
+                None,
+                Some("alice"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(like_total, 2, "LIKE 语义应当命中 alice 与 alice2");
+        assert_eq!(like_rows.len(), 2);
+
+        // 自助属主语义：精确相等，只有 alice 自己
+        let (own_rows, own_total) = repo
+            .find_page_filtered(
+                0,
+                10,
+                None,
+                None,
+                Some("alice"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(own_total, 1, "属主谓词必须是 eq，不得命中 alice2");
+        assert_eq!(own_rows.len(), 1);
+        assert_eq!(own_rows[0].user_name.as_deref(), Some("alice"));
+        assert_eq!(own_rows[0].ipaddr.as_deref(), Some("10.0.0.1"));
     }
 }

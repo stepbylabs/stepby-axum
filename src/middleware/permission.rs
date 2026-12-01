@@ -1139,6 +1139,11 @@ pub(crate) fn is_login_only_path(method: &str, path: &str) -> bool {
         // ===== 个人会话管理（v5-N5：自助查看/注销本人会话，属主校验在 handler；仅登录）=====
             | ("GET", "/monitor/my-session/list")
             | ("DELETE", "/monitor/my-session/{tokenHash}")
+        // ===== 个人登录记录（b426：自助查看本人登录历史，属主校验在 service；
+        //       仅登录。与 my-session 对称——管理员面 `/monitor/logininfor/list`
+        //       要求 monitor:logininfor:list 且按租户全量返回，低权用户既看不到自己的
+        //       记录，复用又会把全租户日志下发到浏览器）=====
+            | ("GET", "/monitor/my-login/list")
     )
 }
 
@@ -1209,6 +1214,31 @@ mod tests {
             get_required_perm("GET", "/system/user/list"),
             Some("system:user:list")
         );
+    }
+
+    /// b426：两条自助入口必须在"仅登录"白名单里，且**不得**同时出现在
+    /// `PERM_ROUTE_TABLE`（前者会让无 RBAC 的用户被 403，后者会让所有人被要求
+    /// 一个不存在的权限键）。两者是互斥的两种归属，写错一条就有一条功能不可达。
+    #[test]
+    fn self_service_monitor_entries_are_login_only_and_not_in_rbac_table() {
+        for path in ["/monitor/my-session/list", "/monitor/my-login/list"] {
+            assert!(
+                is_login_only_path("GET", path),
+                "{path} 必须在仅登录白名单里（否则 deny_by_default 下自助入口 403）"
+            );
+            assert_eq!(
+                get_required_perm("GET", path),
+                None,
+                "{path} 不得进 PERM_ROUTE_TABLE（自助入口无 RBAC 键，登记了就等于要求一个不存在的权限）"
+            );
+        }
+        // 管理员面仍要求 RBAC，不得被"仅登录"吞掉
+        assert!(!is_login_only_path("GET", "/monitor/logininfor/list"));
+        assert_eq!(
+            get_required_perm("GET", "/monitor/logininfor/list"),
+            Some("monitor:logininfor:list")
+        );
+        assert!(!is_login_only_path("GET", "/monitor/online/list"));
     }
 
     // ===== effective_perm_allows（b320 单一事实源：middleware 与 handler 读侧共用的谓词）=====

@@ -422,7 +422,6 @@ error:
     key_clear_failed: 清除缓存键失败
     key_scan_failed: 扫描缓存键失败
     key_batch_delete_failed: 批量删除缓存键失败
-    flushdb_disabled: 该端点已禁用：FLUSHDB 会误清 blacklist/online/login_fail 等业务键，请使用 clearCacheName 按前缀清理
     prefix_not_allowed: "不允许操作缓存前缀: %{prefix}，仅支持: %{allowed}"
     key_prefix_required: "缓存键必须以 %{name} 开头"
     key_count_remark: "%{count} 个键"

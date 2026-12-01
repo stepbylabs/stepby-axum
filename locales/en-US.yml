@@ -440,7 +440,6 @@ error:
     key_clear_failed: Failed to clear cache key
     key_scan_failed: Failed to scan cache keys
     key_batch_delete_failed: Failed to batch delete cache keys
-    flushdb_disabled: "This endpoint is disabled: FLUSHDB would clear business keys such as blacklist/online/login_fail. Use clearCacheName to clear by prefix"
     prefix_not_allowed: "Cache prefix not allowed: %{prefix}, supported: %{allowed}"
     key_prefix_required: "Cache key must start with %{name}"
     key_count_remark: "%{count} keys"

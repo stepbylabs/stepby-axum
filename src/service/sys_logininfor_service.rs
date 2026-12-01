@@ -164,12 +164,73 @@ impl SysLogininforService {
                 limit,
                 query.ipaddr.as_deref(),
                 query.user_name.as_deref(),
+                None,
                 query.status.as_deref(),
                 begin_time,
                 end_time,
                 query.last_id,
                 tenant_scope,
                 query.tenant_id,
+                sort,
+            )
+            .await?;
+        Ok((rows, total))
+    }
+
+    /// 自助入口（`GET /monitor/my-login/list`）：**强制只返回本人**的登录记录。
+    ///
+    /// 与 [`Self::get_logininfor_page`] 的区别只有一条：属主谓词。
+    /// `sys_logininfor` 表没有 `user_id` 列，故属主用 `user_name` **精确相等**
+    /// （`eq`，不是 `like`）——模糊匹配会让"用户名是他人前缀"的账号看到他人记录
+    /// （IP、失败原因、登录时刻），与 b419 的 my-session 越界同一形态。
+    ///
+    /// 调用方传进来的 `user_name` 查询条件被**忽略**（前端不得指定他人），
+    /// 属主恒由登录态决定；`tenant_scope` 继续与属主谓词相与（双保险）。
+    pub async fn get_my_logininfor_page(
+        &self,
+        query: LogininforQueryDto,
+        tenant_scope: Option<i64>,
+        owner_user_name: &str,
+    ) -> Result<(Vec<SysLogininforModel>, u64), ServiceError> {
+        let page = PageDomain::from(&query);
+        let offset = page.offset();
+        let limit = page.limit();
+        let sort = page.order_by_column.as_deref().and_then(|prop| {
+            sort::resolve_column::<crate::entity::sys_logininfor::Entity>(prop, SORTABLE_COLUMNS)
+                .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
+        });
+
+        let begin_time = match query.begin_time.as_deref() {
+            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_date(s)?),
+            _ => None,
+        };
+        let end_time = match query.end_time.as_deref() {
+            Some(s) if !s.is_empty() => Some(crate::common::datetime::parse_query_end(s)?),
+            _ => None,
+        };
+
+        // 属主为空（不该发生：Operator 保证已登录）⇒ fail-closed 返回空集，
+        // 绝不放宽成"不过滤"（那会把自助入口变成全租户读取面）。
+        if owner_user_name.trim().is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+
+        let (rows, total) = self
+            .logininfor_repo
+            .find_page_filtered(
+                offset,
+                limit,
+                query.ipaddr.as_deref(),
+                // 管理员侧的 LIKE 条件**不传入**：自助入口的筛选面只有属主 + 时间/状态/IP
+                None,
+                Some(owner_user_name),
+                query.status.as_deref(),
+                begin_time,
+                end_time,
+                query.last_id,
+                tenant_scope,
+                // 平台代管筛选对自助入口无意义（属主已定死），不传
+                None,
                 sort,
             )
             .await?;
@@ -207,6 +268,7 @@ impl SysLogininforService {
                 crate::common::page::EXPORT_MAX_ROWS,
                 query.ipaddr.as_deref(),
                 query.user_name.as_deref(),
+                None,
                 query.status.as_deref(),
                 begin_time,
                 end_time,

@@ -48,6 +48,44 @@ pub async fn list(
     Ok(TableDataInfo::new(total, rows))
 }
 
+/// GET /monitor/my-login/list
+/// 分页查询**本人**登录记录（自助入口，仅登录，无需 RBAC）
+///
+/// 与 [`list`] 的差别只有数据范围：属主谓词恒由登录态给出（`user_name` 精确相等），
+/// 调用方传入的 `userName` 一律忽略——前端「我的登录」面板不得指定他人。
+///
+/// 为什么必须有独立端点（而不是复用 `list` + 前端筛选）：`sys_logininfor` 没有 user_id 列，
+/// 复用管理员接口意味着**全租户日志先下发到浏览器**再在前端筛，低权用户拿到的响应里
+/// 就带着他人的 IP、失败原因与登录时刻；且 `list` 要求 `monitor:logininfor:list`，
+/// 无该键的用户连自己的记录都看不到（前端 tab 的权限键 `monitor:mylogin:list` 已随
+/// `m20260802_000003_merge_session_login_menus` 删除 ⇒ 恒不可见）。这与 v5-N5 为
+/// 「我的会话」新增 `/monitor/my-session/list` 是同一形状，两条自助入口必须对称。
+#[utoipa::path(
+    get,
+    path = "/monitor/my-login/list",
+    params(LogininforQueryDto),
+    responses(
+        (status = 200, description = "查询成功", body = TableDataInfo<SysLogininforModel>),
+        (status = 500, description = "服务器错误"),
+    ),
+    tag = "monitor-logininfor"
+)]
+pub async fn my_login_list(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    Query(query): Query<LogininforQueryDto>,
+) -> Result<TableDataInfo<SysLogininforModel>, AppError> {
+    let (rows, total) = state
+        .logininfor_service
+        .get_my_logininfor_page(
+            query,
+            crate::common::tenant::tenant_scope(operator.tenant_id()),
+            operator.username(),
+        )
+        .await?;
+    Ok(TableDataInfo::new(total, rows))
+}
+
 /// DELETE /monitor/logininfor/{infoIds}
 /// 批量删除登录日志（infoIds 为逗号分隔的 ID 字符串）
 #[utoipa::path(
