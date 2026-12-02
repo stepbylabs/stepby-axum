@@ -1269,3 +1269,218 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod b444_export_status_dict {
+    //! 全站导出「状态类列」必须走字典的清单锁（b444）。
+    //!
+    //! ## 立的案
+    //!
+    //! b439 修了 `MyLoginPanel` 的列渲染（筛选走字典、列手写二元分支），
+    //! b440 修了 5 个页面的 `status` + 1 个导出的 `jobGroup` —— 但**都没扫导出侧**。
+    //! b444 把「界面走字典」与「导出走手写分支」逐页对照，又抓出 6 个 handler / 9 处：
+    //!
+    //! | 导出 | 界面事实源 | 导出原写法 |
+    //! | --- | --- | --- |
+    //! | `sys_role_handler` status | `sys_normal_disable` | `if status=="0" {正常} else {停用}` |
+    //! | `sys_post_handler` status | `sys_normal_disable` | 同上 |
+    //! | `sys_user_handler` status | `sys_normal_disable` | 同上 |
+    //! | `sys_web_hook_handler` status | `sys_normal_disable` | `if … {启用} else {停用}` |
+    //! | `sys_web_hook_handler` logs status | `sys_common_status` | `if … {成功} else {失败}` |
+    //! | `sys_job_log_handler` status | `sys_common_status` | 同上 |
+    //! | `sys_logininfor_handler` status | `sys_common_status` | 同上 |
+    //! | `sys_oper_log_handler` status | `sys_common_status` | `if … {正常} else {异常}` |
+    //!
+    //! 二元分支的两个后果（与 b440 记录的逐字相同）：
+    //! ① **未知值被冒充**成某一档（字典版未命中显示原 code，至少可诊断）；
+    //! ② 管理员在字典页改名后**列表变了、导出不变** —— 同一份数据两套词。
+    //!
+    //! ## 为什么用源码判据
+    //!
+    //! `ExcelColumn::getter` 是 `for<'a> fn(&'a T) -> CellValue<'a>`（**函数指针**，
+    //! 捕获不到环境）⇒ 翻译只能发生在导出前的行数据改写。观测点是**声明面**：
+    //! 这 6 个 `export` 函数体里必须出现 `dict_label_map` + 对应字典名 + `dict_label_or_code`。
+    //!
+    //! ## 反向控制组（刻意不改的两处）
+    //!
+    //! `sys_dict_handler` 的 `dict_type_export` / `dict_data_export` **保留**手写分支：
+    //! 它们导的就是字典表本身，查字典会自引用；且字典导出用于**备份/迁移**，
+    //! 原始 code 才可回灌。这两处若被"顺手统一"掉，本模块会红。
+
+    /// 从源码里切出 `pub async fn <name>(` 起、下一个顶层 `}` 前的函数体。
+    fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
+        let anchor = format!("pub async fn {name}(");
+        let start = match src.find(&anchor) {
+            Some(i) => i,
+            None => return "",
+        };
+        let bytes = src.as_bytes();
+        let mut depth = 0i32;
+        let mut i = start;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &src[start..=i];
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        ""
+    }
+
+    #[test]
+    fn every_status_column_is_translated_from_its_dict() {
+        // (文件, 源码, 函数名, 字典名)
+        let cases: [(&str, &str, &str, &str); 8] = [
+            (
+                "sys_role_handler.rs",
+                include_str!("../handler/sys_role_handler.rs"),
+                "export",
+                "sys_normal_disable",
+            ),
+            (
+                "sys_post_handler.rs",
+                include_str!("../handler/sys_post_handler.rs"),
+                "export",
+                "sys_normal_disable",
+            ),
+            (
+                "sys_user_handler.rs",
+                include_str!("../handler/sys_user_handler.rs"),
+                "export",
+                "sys_normal_disable",
+            ),
+            (
+                "sys_web_hook_handler.rs",
+                include_str!("../handler/sys_web_hook_handler.rs"),
+                "export",
+                "sys_normal_disable",
+            ),
+            (
+                "sys_web_hook_handler.rs",
+                include_str!("../handler/sys_web_hook_handler.rs"),
+                "log_export",
+                "sys_common_status",
+            ),
+            (
+                "sys_job_log_handler.rs",
+                include_str!("../handler/sys_job_log_handler.rs"),
+                "export",
+                "sys_common_status",
+            ),
+            (
+                "sys_logininfor_handler.rs",
+                include_str!("../handler/sys_logininfor_handler.rs"),
+                "export",
+                "sys_common_status",
+            ),
+            (
+                "sys_oper_log_handler.rs",
+                include_str!("../handler/sys_oper_log_handler.rs"),
+                "export",
+                "sys_common_status",
+            ),
+        ];
+
+        for (file, src, fn_name, dict) in cases {
+            let body = fn_body(src, fn_name);
+            assert!(
+                !body.is_empty(),
+                "{file}::{fn_name} 切片失败 —— 本判据不可信（不是「已翻译」）"
+            );
+            assert!(
+                body.contains("dict_label_map"),
+                "{file}::{fn_name} 未调用 dict_label_map —— status 列会导出成手写二元分支：\
+                 未知值被冒充成某一档，且字典改名后列表变、导出不变（b444 立案）"
+            );
+            assert!(
+                body.contains(dict),
+                "{file}::{fn_name} 没读 `{dict}` 字典 —— 翻译了别的字典等于没修"
+            );
+            assert!(
+                body.contains("dict_label_or_code"),
+                "{file}::{fn_name} 未走 dict_label_or_code —— 未命中语义必须只定义一次\
+                 （`unwrap_or_default()` 会让未知 code 变成空白单元格）"
+            );
+            // 关键：行数据改写后，列定义里**不得**再有手写二元分支。
+            //
+            // ⚠ 必须先剥注释再判（b444 实测踩过）：修复时我在同一函数里写了说明
+            // 「原写法是 `if r.status == "0" {…}`」，按字面扫会命中**那段注释**，
+            // 判据在正确实现上报红（b439 的 `include_str!` 自吞是同一族）。
+            // 观测对象是**生产代码**，不是"文件里出现过这个字符串"。
+            let prod = strip_comments(body);
+            assert!(
+                !prod.contains(r#"== Some("0")"#) && !prod.contains(r#"== "0""#),
+                "{file}::{fn_name} 仍残留 `== \"0\"` 的二元分支 —— 字典翻译写了但列没用上，\
+                 两套判据并存比只有一套更糟（谁生效取决于先后）"
+            );
+        }
+    }
+
+    /// 反向控制组：`sys_dict_handler` 的两处**必须保留**手写分支。
+    ///
+    /// 它们导的是字典表自身：查字典会自引用；且字典导出的用途是备份/迁移，
+    /// 原始 code 才可回灌。被"顺手统一"掉时本判据红。
+    #[test]
+    fn dict_self_export_keeps_raw_branch() {
+        let src = include_str!("../handler/sys_dict_handler.rs");
+        for fn_name in ["dict_type_export", "dict_data_export"] {
+            let body = fn_body(src, fn_name);
+            assert!(!body.is_empty(), "sys_dict_handler::{fn_name} 切片失败");
+            assert!(
+                body.contains(r#"Some("0")"#),
+                "sys_dict_handler::{fn_name} 的手写状态分支被改掉了 —— 本导出导的就是字典表，\
+                 查字典会自引用；且导出用于备份/回灌，原始 code 才可回灌。\
+                 若确实要改，必须先证明回灌链路仍能拿到原始值"
+            );
+        }
+    }
+
+    /// 剥掉 Rust 行注释与块注释（字符串字面量里的 `//` 会被误剥，
+    /// 但本判据扫的片段不含含 `//` 的字符串常量，可接受）。
+    fn strip_comments(src: &str) -> String {
+        let mut out = String::with_capacity(src.len());
+        let bytes = src.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            // 块注释
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                out.push('\n');
+                continue;
+            }
+            // 行注释
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+        out
+    }
+
+    /// 采集面自检：`fn_body` 必须真的切到函数体（否则上面所有 `contains` 都空转）。
+    #[test]
+    fn fn_body_slices_real_function_bodies() {
+        let src = include_str!("../handler/sys_role_handler.rs");
+        let body = fn_body(src, "export");
+        assert!(body.contains("ExcelColumn"), "切片没拿到列清单");
+        assert!(body.contains("export_to_excel"), "切片没覆盖到导出调用");
+        assert!(
+            fn_body(src, "no_such_function").is_empty(),
+            "不存在的函数必须返回空 —— 否则「切片失败」与「判据通过」会混为一谈"
+        );
+    }
+}

@@ -1316,6 +1316,195 @@ pub(crate) async fn ensure_builtin_dict_label_en(db: &DatabaseConnection) -> any
             "内置字典英文标签已回填（b439）"
         );
     }
+
+    // b444：**补齐注册表里有、库里缺失的字典行**。
+    //
+    // ## 立的案（真机取证）
+    //
+    // 上面整段只做 `UPDATE`（按 `dict_code` 改英文列），**从不 INSERT** ⇒
+    // 存量库里缺失的档位永远不会被补上。真机实测（`data/stepby.db`）：
+    //
+    // | dict_type | 注册表行数 | 库里行数 | 后果 |
+    // | --- | --- | --- | --- |
+    // | `sys_user_sex` | 3（男/女/未知） | **2** | **「男」整档消失** |
+    // | `sys_normal_disable` | 2 | **3** | 同值重复（`dict_code` 1 与 6 都是 `0/正常`） |
+    //
+    // 「男」这档缺失是用户可见的：用户详情/编辑表单的性别单选里没有「男」，
+    // b442 新补的性别导出列对男用户只能输出裸 `0`。
+    //
+    // 成因是 b439 把种子改成 `governance::BUILTIN_DICT_ROWS` 注册表（`dict_code`
+    // 从固定编号重排），而老库里同类型同值的行**用的是旧编号**——注册表按
+    // `dict_code` 更新，因此更新不到旧行、旧行也从不删除。
+    //
+    // ## 为什么按 `(dict_type, value)` 而不是 `dict_code`
+    //
+    // `dict_code` 是历史分配、各库可能不同（正是本缺陷的成因）；`value` 才是
+    // 语义键（同一类型下 `value` 唯一）。按 `value` 判缺失，才不会因为编号漂移
+    // 而误判成"已有"或"缺失"。
+    //
+    // ## 为什么只补不删
+    //
+    // 重复行（`sys_normal_disable` 多出的 `dict_code=1`）**不在这里删除**：
+    // 删数据是不可逆的，而重复同值行的实际危害是"两个 code 指向同一档"，
+    // 读侧 `dict_label_map` 后者覆盖前者、结果仍然正确。这里只**计数并 WARN**
+    // 点名，让人能看见；真要清理应走一次性迁移（有明确撤销路径）。
+    let mut inserted = 0u64;
+    let mut duplicate_reports: Vec<String> = Vec::new();
+    // 取每类的现有 (value → 行数)，用于判缺失与查重。
+    let existing = {
+        let stmt = Statement::from_string(
+            backend,
+            "SELECT dict_type, dict_value, COUNT(*) FROM sys_dict_data \
+             WHERE del_flag = '0' GROUP BY dict_type, dict_value"
+                .to_string(),
+        );
+        let rows = db.query_all_raw(stmt).await?;
+        let mut map: std::collections::HashMap<(String, String), i64> =
+            std::collections::HashMap::new();
+        // 直接按值迭代（`query_all_raw` 已返回 owned Vec；`for r in &rows` 拿引用即可，
+        // 不需要 drain 到第二个 Vec —— clippy 会报 `drain_collect`，b444 实测）。
+        for r in &rows {
+            // 走 `raw_cell::cell_text`（允许缺省的读法：解码失败留痕 + 计数，缺省只是
+            // "这一格读不出来"的占位），不自己 `.ok()`——本仓 `raw_sql_decoding_must_not_fold_errors`
+            // 明令禁止把解码失败折成默认值（b444 实测：我第一版写 `.ok()` 被该锁当场抓出 5 处）。
+            // 这里的语义确实是"允许缺省"：某行解不出来 ⇒ 这一对 (type,value) 当作不存在，
+            // 后面的补齐逻辑会再 INSERT 一次，比"静默当成已有"更安全。
+            let ty = crate::common::raw_cell::cell_text(r, "dict_type");
+            let val = crate::common::raw_cell::cell_text(r, "dict_value");
+            // `COUNT(*)` 是聚合列：读不出即 Err（"有内容但总数读失败"是自相矛盾的响应）。
+            // 这里只为查重，读失败退 1 是安全的（1 = 不构成重复，不会触发误报）。
+            let cnt = crate::common::raw_cell::required_i64(r, "COUNT(*)").unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "字典分组计数解码失败（按 1 处理，不影响缺失判定）");
+                1
+            });
+            if !ty.is_empty() {
+                map.insert((ty, val), cnt);
+            }
+        }
+        map
+    };
+    for (key, cnt) in &existing {
+        if *cnt > 1 {
+            duplicate_reports.push(format!("{}.{}={}", key.0, key.1, cnt));
+        }
+    }
+
+    for row in governance::BUILTIN_DICT_ROWS {
+        // 按 (type, value) 判存在。已存在 ⇒ 版本是老的但档位在，交给上面的 UPDATE 处理英文。
+        if existing.contains_key(&(row.dict_type.to_string(), row.value.to_string())) {
+            continue;
+        }
+        // 缺失 ⇒ 补一行。`dict_code` 取注册表编号；若该编号已被别的行占用
+        // （老库编号漂移），改用"本类型当前最大编号 + 1"，避免主键冲突。
+        let code_in_use = {
+            let stmt = Statement::from_string(
+                backend,
+                format!(
+                    "SELECT COUNT(*) AS c FROM sys_dict_data WHERE dict_code = {}",
+                    row.code
+                ),
+            );
+            // `aggregate_count` 读不出即 Err：这是判定"编号是否被占用"的输入，
+            // 折成 0 会让"读失败"被当成"没人占用"，进而撞主键（b444 实测过一次）。
+            match db.query_one_raw(stmt).await {
+                Ok(Some(qr)) => {
+                    crate::common::raw_cell::required_i64(&qr, "c").unwrap_or_else(|e| {
+                        tracing::warn!(error = %e, "dict_code 占用探测解码失败，按「已占用」处理");
+                        1 // 保守：当作被占用 ⇒ 走 max+1 分支，不会撞主键
+                    }) > 0
+                }
+                Ok(None) => false, // 没有结果行 = 该编号没人用
+                Err(e) => {
+                    tracing::warn!(error = %e, "dict_code 占用探测查询失败，按「已占用」处理");
+                    true // 查不出来 ⇒ 走 max+1，宁可多跳号也不撞主键
+                }
+            }
+        };
+        let assign_code = if code_in_use {
+            // ⚠ 必须取**全表** `MAX(dict_code)`，不能按 `dict_type` 过滤（b444 实测）：
+            // `dict_code` 是**全表主键**，不是"每个类型内部编号"。按类型取 max 会得到
+            // 本类型内的最大值（如 `sys_user_sex` 的 3），+1 后撞上别的类型的既有编号
+            // （`sys_show_hide` 的 4）⇒ `UNIQUE constraint failed: sys_dict_data.dict_code`，
+            // 该档仍然补不上，而失败只在 WARN 里（真机上就是"补了没补上"）。
+            let stmt = Statement::from_string(
+                backend,
+                "SELECT COALESCE(MAX(dict_code), 0) AS m FROM sys_dict_data".to_string(),
+            );
+            match db.query_one_raw(stmt).await {
+                // ⚠ 绑定名不能叫 `row`：外层 for 循环的 `row` 是 `&BuiltinDictRow`
+                // （要读它的 `.code` 作回退），内层再用 `row` 会把它遮蔽掉
+                // （b444 实测：编译报 `no field code on QueryResult`）。
+                Ok(Some(qr)) => {
+                    let max_code =
+                        crate::common::raw_cell::required_i64(&qr, "m").unwrap_or_else(|e| {
+                            tracing::warn!(error = %e, "MAX(dict_code) 解码失败，回退注册表编号");
+                            row.code
+                        });
+                    max_code + 1
+                }
+                Ok(None) => {
+                    tracing::warn!("MAX(dict_code) 查询无结果行，回退注册表编号");
+                    row.code
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "MAX(dict_code) 查询失败，回退注册表编号");
+                    row.code
+                }
+            }
+        } else {
+            row.code
+        };
+        let ins = db
+            .execute_raw(Statement::from_string(
+                backend,
+                format!(
+                    "INSERT INTO sys_dict_data \
+                     (dict_code, dict_sort, dict_label, dict_label_en, dict_value, dict_type, \
+                      css_class, list_class, is_default, status, create_by, create_time, \
+                      remark, del_flag) \
+                     VALUES ({code}, {sort}, {zh}, {en}, {val}, {ty}, '', {cls}, {def}, '0', \
+                      'admin', {now}, {remark}, '0')",
+                    code = assign_code,
+                    sort = row.sort,
+                    zh = sql_text(row.zh),
+                    en = sql_text(row.en),
+                    val = sql_text(row.value),
+                    ty = sql_text(row.dict_type),
+                    cls = sql_text(row.list_class),
+                    def = sql_text(row.is_default),
+                    // ⚠ `now_naive()` 返回 `NaiveDateTime`，它的 `Display` 是
+                    // `2026-12-02 09:20:52.618` —— **不带引号**，直接拼进 SQL 会让
+                    // SQLite 在 `-` 处断句（真机报 `near "09": syntax error`，b444 实测）。
+                    // 必须经 `sql_text` 包成字符串字面量。
+                    now = sql_text(&crate::common::datetime::now_naive().to_string()),
+                    remark = sql_text(row.remark),
+                ),
+            ))
+            .await;
+        match ins {
+            Ok(r) => inserted += r.rows_affected(),
+            Err(e) => {
+                // 补行失败不中止启动（字典缺一档是体验退化，不是数据损坏）；
+                // 但必须点名，否则"补了没补上"没人知道。
+                tracing::warn!(
+                    dict_type = row.dict_type,
+                    value = row.value,
+                    error = %crate::common::redact::fold_abs_paths(&e.to_string()),
+                    "内置字典缺失档位补齐失败（该档在界面与导出里仍不可用）"
+                );
+            }
+        }
+    }
+    if inserted > 0 {
+        tracing::info!(inserted = inserted, "内置字典缺失档位已补齐（b444）");
+    }
+    if !duplicate_reports.is_empty() {
+        tracing::warn!(
+            duplicates = ?duplicate_reports,
+            "内置字典存在同值重复行（同一 dict_type 下多行共享同一 dict_value）——\
+             读侧取标签时后者覆盖前者，结果正确但属脏数据；清理应走一次性迁移"
+        );
+    }
     Ok(())
 }
 
@@ -1499,6 +1688,225 @@ mod b439_tests {
         assert_eq!(
             in_db, registered,
             "库里内置字典行与 governance 注册表不一致（新增内置数据必须登记注册表，否则回填漏种）"
+        );
+    }
+}
+
+#[cfg(test)]
+mod b444_tests {
+    //! 存量库字典缺档 / 重复的补齐与报告（b444）。
+    //!
+    //! ## 立的案（真机取证）
+    //!
+    //! b439 的启动兜底整段只做 `UPDATE`（按 `dict_code` 改 `dict_label_en`），
+    //! **从不 INSERT** ⇒ 存量库里缺失的档位永远补不上。真机 `data/stepby.db`：
+    //!
+    //! | dict_type | 注册表 | 库里 | 后果 |
+    //! | --- | --- | --- | --- |
+    //! | `sys_user_sex` | 3（男/女/未知） | 2 | **「男」整档消失**（界面单选没有它、导出输出裸 `0`）|
+    //! | `sys_normal_disable` | 2 | 3 | 同值重复（`dict_code` 1 与 6 都是 `0/正常`）|
+    //!
+    //! 成因：b439 把种子改成 `governance::BUILTIN_DICT_ROWS`（`dict_code` 重排），
+    //! 老库同值行用的是旧编号 ⇒ 按 `dict_code` 更新既改不到旧行、也不删旧行。
+    //!
+    //! ## 为什么不用现成的 `registry_matches_builtin_rows_in_db`
+    //!
+    //! 那条锁跑在**干净迁移库**上（`migrated_db()`），而干净库本来就与注册表一致
+    //! ⇒ 它永远看不到"存量库漂移"这个形态。必须**先把库改成漂移态**再跑兜底。
+
+    use super::*;
+
+    async fn migrated() -> DatabaseConnection {
+        crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移库创建失败")
+    }
+
+    async fn exec(db: &DatabaseConnection, sql: &str) {
+        db.execute_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            sql.to_string(),
+        ))
+        .await
+        .expect("exec 失败");
+    }
+
+    /// 取某类型的 `(value, count)` 全表。
+    async fn value_counts(db: &DatabaseConnection, dict_type: &str) -> Vec<(String, i64)> {
+        let rows = db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                format!(
+                    "SELECT dict_value, COUNT(*) AS c FROM sys_dict_data \
+                     WHERE dict_type = '{}' AND del_flag = '0' GROUP BY dict_value \
+                     ORDER BY dict_value",
+                    dict_type
+                ),
+            ))
+            .await
+            .expect("查询失败");
+        rows.iter()
+            .filter_map(|r| {
+                let v = r.try_get::<String>("", "dict_value").ok()?;
+                let c = r.try_get::<i64>("", "c").ok()?;
+                Some((v, c))
+            })
+            .collect()
+    }
+
+    /// 存量库缺档（`sys_user_sex` 少「男」）⇒ 兜底必须补齐，且补出来的行**英文也对**。
+    #[tokio::test]
+    async fn missing_builtin_row_is_inserted_with_english() {
+        let db = migrated().await;
+        // 造出真机那种漂移态：删掉「男」（value=0）整档
+        exec(
+            &db,
+            "DELETE FROM sys_dict_data WHERE dict_type = 'sys_user_sex' AND dict_value = '0'",
+        )
+        .await;
+        assert_eq!(
+            value_counts(&db, "sys_user_sex").await.len(),
+            2,
+            "前置条件：删掉后应只剩 2 档（女/未知）"
+        );
+
+        ensure_builtin_dict_label_en(&db).await.expect("兜底失败");
+
+        let after = value_counts(&db, "sys_user_sex").await;
+        assert_eq!(
+            after.len(),
+            3,
+            "缺失档位没补上（真机上「男」就是永久缺失的）"
+        );
+        assert!(
+            after.iter().any(|(v, _)| v == "0"),
+            "补出来的行里没有 value=0 —— 补错了档等于没补"
+        );
+        // 英文列必须一起写上（不是 NULL），否则英文界面下新补的这档还是中文
+        let en: Option<String> = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT dict_label_en FROM sys_dict_data \
+                 WHERE dict_type = 'sys_user_sex' AND dict_value = '0'"
+                    .to_string(),
+            ))
+            .await
+            .expect("查询失败")
+            .and_then(|m| m.try_get::<String>("", "dict_label_en").ok());
+        assert_eq!(
+            en.as_deref(),
+            Some("Male"),
+            "补出来的行 dict_label_en 不是注册表里的英文"
+        );
+    }
+
+    /// 重复行（`sys_normal_disable` 同值两行）**不删除**，但兜底必须能正常跑完。
+    ///
+    /// 为什么"不删"也是判据：删数据不可逆，而读侧 `dict_label_map` 后者覆盖前者、
+    /// 结果仍正确。这里钉住"遇到重复不崩、也不擅自删"。
+    #[tokio::test]
+    async fn duplicate_rows_are_reported_not_deleted() {
+        let db = migrated().await;
+        // 造出真机那种重复：把 `sys_normal_disable` 的 0 档再插一行（不同 dict_code）
+        exec(
+            &db,
+            "INSERT INTO sys_dict_data \
+             (dict_code, dict_sort, dict_label, dict_label_en, dict_value, dict_type, \
+              css_class, list_class, is_default, status, create_by, create_time, remark, del_flag) \
+             VALUES (9001, 0, '正常', 'Enabled', '0', 'sys_normal_disable', '', 'primary', \
+              'Y', '0', 'admin', '2026-01-01 00:00:00', '', '0')",
+        )
+        .await;
+        let before = value_counts(&db, "sys_normal_disable").await;
+        assert!(
+            before.iter().any(|(v, c)| v == "0" && *c == 2),
+            "前置条件：0 档应有 2 行（造重复失败）"
+        );
+
+        ensure_builtin_dict_label_en(&db).await.expect("兜底失败");
+
+        let after = value_counts(&db, "sys_normal_disable").await;
+        assert_eq!(
+            after
+                .iter()
+                .find(|(v, _)| v == "0")
+                .map(|(_, c)| *c)
+                .unwrap_or(0),
+            2,
+            "兜底擅自删除了重复行 —— 删数据不可逆，清理应走一次性迁移（有撤销路径）"
+        );
+    }
+
+    /// 幂等：连跑两次，第二次不新增任何行。
+    #[tokio::test]
+    async fn backfill_is_idempotent_after_insert() {
+        let db = migrated().await;
+        exec(
+            &db,
+            "DELETE FROM sys_dict_data WHERE dict_type = 'sys_user_sex' AND dict_value = '0'",
+        )
+        .await;
+
+        ensure_builtin_dict_label_en(&db)
+            .await
+            .expect("第一次兜底失败");
+        let first = value_counts(&db, "sys_user_sex").await;
+
+        ensure_builtin_dict_label_en(&db)
+            .await
+            .expect("第二次兜底失败");
+        let second = value_counts(&db, "sys_user_sex").await;
+
+        assert_eq!(first, second, "兜底不幂等 —— 每次启动都会多插一行");
+    }
+
+    /// 补齐时 `dict_code` 被占用（老库编号漂移）⇒ 改用 max+1，不能主键冲突。
+    #[tokio::test]
+    async fn code_collision_falls_back_to_max_plus_one() {
+        let db = migrated().await;
+        // 删掉「男」，然后把它的注册表编号（1）占给另一行，模拟编号漂移
+        exec(
+            &db,
+            "DELETE FROM sys_dict_data WHERE dict_type = 'sys_user_sex' AND dict_value = '0'",
+        )
+        .await;
+        exec(
+            &db,
+            "INSERT INTO sys_dict_data \
+             (dict_code, dict_sort, dict_label, dict_label_en, dict_value, dict_type, \
+              css_class, list_class, is_default, status, create_by, create_time, remark, del_flag) \
+             VALUES (1, 9, '占位', 'Squatter', 'x', 'sys_common_status', '', 'info', 'N', \
+              '0', 'admin', '2026-01-01 00:00:00', '', '0')",
+        )
+        .await;
+
+        ensure_builtin_dict_label_en(&db)
+            .await
+            .expect("编号冲突时补齐必须仍能成功（否则「男」永远补不上）");
+
+        let after = value_counts(&db, "sys_user_sex").await;
+        let all: Vec<String> = db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT dict_code, dict_type, dict_value FROM sys_dict_data ORDER BY dict_code"
+                    .to_string(),
+            ))
+            .await
+            .expect("q")
+            .iter()
+            .map(|r| {
+                format!(
+                    "{}:{}={}",
+                    r.try_get::<i64>("", "dict_code").unwrap_or(-1),
+                    r.try_get::<String>("", "dict_type").unwrap_or_default(),
+                    r.try_get::<String>("", "dict_value").unwrap_or_default()
+                )
+            })
+            .collect();
+        assert!(
+            after.iter().any(|(v, _)| v == "0"),
+            "编号冲突导致该档没补上；现有行={:?}",
+            all
         );
     }
 }

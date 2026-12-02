@@ -256,6 +256,25 @@ pub async fn export(
         )
         .await?;
 
+    // b444：`status` 在界面走 `sys_normal_disable` 字典（`views/system/post/index.vue`），
+    // 导出却手写 `if status == "0" { 正常 } else { 停用 }`——b439/b440 立过案的同一族。
+    // 导出前一次性读字典改写行数据（`getter` 是函数指针，捕获不到环境）。
+    let status_map = crate::common::excel::dict_label_map(
+        &state.dict_service,
+        "sys_normal_disable",
+        crate::common::tenant::tenant_scope(operator.tenant_id()),
+    )
+    .await;
+    let rows: Vec<SysPostModel> = rows
+        .into_iter()
+        .map(|mut r| {
+            if let Some(s) = r.status.as_deref() {
+                r.status = Some(crate::common::excel::dict_label_or_code(&status_map, s));
+            }
+            r
+        })
+        .collect();
+
     let columns = [
         ExcelColumn {
             key: "postId",
@@ -280,21 +299,9 @@ pub async fn export(
         ExcelColumn {
             key: "status",
             header: ("状态", "Status"),
-            getter: |r: &SysPostModel| {
-                CellValue::Text(
-                    r.status
-                        .as_deref()
-                        .map(|s| {
-                            if s == "0" {
-                                crate::tr!("common.status.normal")
-                            } else {
-                                crate::tr!("common.status.disabled")
-                            }
-                        })
-                        .unwrap_or_default()
-                        .into(),
-                )
-            },
+            // b444：行数据已在导出前经 `dict_label_or_code(status_map, …)` 改写为
+            // `sys_normal_disable` 的标签（与界面 `dict-tag` 同一事实源），直接输出。
+            getter: |r: &SysPostModel| CellValue::Text(r.status.clone().unwrap_or_default().into()),
         },
         ExcelColumn {
             key: "createTime",

@@ -167,6 +167,12 @@ pub async fn dict_type_export(
         ExcelColumn {
             key: "status",
             header: ("状态", "Status"),
+            // b444 **刻意不改**：本导出导的就是字典表本身。
+            // ① 若在这里查 `sys_normal_disable`，就是"导字典时再去读字典表"的自引用；
+            // ② 字典导出的用途是**备份/迁移字典数据**（导入模板可直接回灌），
+            //    此时原始 code `0`/`1` 才是可回灌的值，翻译成当前词反而会随字典改名
+            //    而漂移（同 b439「初迁移不能写后续迁移才加的列」的同一类边界）。
+            // 已写进 `b444_export_status_dict_guard` 的反向控制组：这里必须保留手写分支。
             getter: |r: &SysDictTypeModel| {
                 CellValue::Text(
                     if r.status.as_deref() == Some("0") {
@@ -554,6 +560,9 @@ pub async fn dict_data_export(
         ExcelColumn {
             key: "status",
             header: ("状态", "Status"),
+            // b444 刻意不改，理由同 `dict_type_export` 的 status 列：
+            // 本导出导的是字典数据表本身，查字典会自引用；且导出用于备份/回灌，
+            // 原始 code 才是可回灌的值。已进反向控制组。
             getter: |r: &SysDictDataModel| {
                 CellValue::Text(
                     if r.status.as_deref() == Some("0") {

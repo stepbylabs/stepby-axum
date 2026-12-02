@@ -314,6 +314,27 @@ pub async fn export(
         }
     };
 
+    // b444：`status` 在界面走 `sys_common_status` 字典
+    // （`views/monitor/operlog/index.vue:228` `<dict-tag :options="sys_common_status">`），
+    // 导出却手写 `if status == "0" { 正常 } else { 异常 }`——**同一字段第三套词**
+    // （界面「成功/失败」、导出「正常/异常」）。b439/b440 立过案的同一族。
+    // 导出前一次性读字典改写行数据（`getter` 是函数指针，捕获不到环境）。
+    let status_map = crate::common::excel::dict_label_map(
+        &state.dict_service,
+        "sys_common_status",
+        crate::common::tenant::tenant_scope(operator.tenant_id()),
+    )
+    .await;
+    let rows: Vec<SysOperLogModel> = rows
+        .into_iter()
+        .map(|mut r| {
+            if let Some(s) = r.status.as_deref() {
+                r.status = Some(crate::common::excel::dict_label_or_code(&status_map, s));
+            }
+            r
+        })
+        .collect();
+
     // 取数完成 = 半程（建任务时 total 取 100，即百分比口径）：此前进度只有 0 → 100 一跳，
     // 大导出期间任务中心与 WS 都看不到中间态
     if let Some(tid) = task_id
@@ -393,20 +414,9 @@ pub async fn export(
         ExcelColumn {
             key: "status",
             header: ("操作状态", "Status"),
+            // b444：值已在上方 per-row 翻译成 `sys_common_status` 的标签
             getter: |r: &SysOperLogModel| {
-                CellValue::Text(
-                    r.status
-                        .as_deref()
-                        .map(|s| {
-                            if s == "0" {
-                                crate::tr!("common.status.normal")
-                            } else {
-                                crate::tr!("common.status.anomaly")
-                            }
-                        })
-                        .unwrap_or_default()
-                        .into(),
-                )
+                CellValue::Text(r.status.clone().unwrap_or_default().into())
             },
         },
         ExcelColumn {

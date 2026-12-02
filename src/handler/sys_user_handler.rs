@@ -181,6 +181,17 @@ pub async fn export(
         crate::common::tenant::tenant_scope(operator.tenant_id()),
     )
     .await;
+    // b444：`status` 与 `sex` 同一形状——界面 `views/system/user/index.vue` 用
+    // `sys_normal_disable` 字典渲染状态列，导出却手写
+    // `if status == "0" { 正常 } else { 停用 }`（b439/b440 立过案的同一族：
+    // 未知值一律被说成「停用」，且字典改名后列表变、导出不变）。
+    // 与 `sex` 合并到同一次遍历，避免两次全量 map。
+    let status_map = crate::common::excel::dict_label_map(
+        &state.dict_service,
+        "sys_normal_disable",
+        crate::common::tenant::tenant_scope(operator.tenant_id()),
+    )
+    .await;
     let rows: Vec<UserVo> = rows
         .into_iter()
         .map(|mut r| {
@@ -191,6 +202,11 @@ pub async fn export(
                 .sex
                 .as_deref()
                 .map(|s| crate::common::excel::dict_label_or_code(&sex_map, s));
+            r.user.status = r
+                .user
+                .status
+                .as_deref()
+                .map(|s| crate::common::excel::dict_label_or_code(&status_map, s));
             r
         })
         .collect();
@@ -245,16 +261,8 @@ pub async fn export(
         ExcelColumn {
             key: "status",
             header: ("状态", "Status"),
-            getter: |r: &UserVo| {
-                CellValue::Text(
-                    if r.user.status.as_deref() == Some("0") {
-                        crate::tr!("common.status.normal")
-                    } else {
-                        crate::tr!("common.status.disabled")
-                    }
-                    .into(),
-                )
-            },
+            // b444：值已在上方 per-row 翻译进 `r.user.status`（字典标签或原始 code）
+            getter: |r: &UserVo| CellValue::Text(r.user.status.clone().unwrap_or_default().into()),
         },
         ExcelColumn {
             key: "createTime",

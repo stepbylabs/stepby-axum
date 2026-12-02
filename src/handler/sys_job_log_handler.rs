@@ -179,9 +179,22 @@ pub async fn export(
     // b440：与 `sys_job_handler::export` 同族——`jobGroup` 界面走 `sys_job_group` 字典，
     // 导出却写原始 code。两处必须同尺，否则同一份数据在"任务列表导出"与
     // "调度日志导出"里给出两套词。
+    //
+    // b444：`status` 同一形状。界面 `views/monitor/job/log.vue:157` 用
+    // `<dict-tag :options="sys_common_status" :value="scope.row.status">`，
+    // 而本列原先手写 `status == "0" ? 成功 : 失败` —— 二元分支把**未知值**也说成
+    // 「失败」（字典版未命中显示原 code，至少可诊断），且管理员把字典词改成
+    // 「执行成功/执行失败」后列表变了、导出不变。改为导出前一次性读字典改写行数据
+    // （`getter` 是 `for<'a> fn` 函数指针，捕获不到环境，不能在闭包里查字典）。
     let group_map = crate::common::excel::dict_label_map(
         &state.dict_service,
         "sys_job_group",
+        crate::common::tenant::tenant_scope(operator.tenant_id()),
+    )
+    .await;
+    let status_map = crate::common::excel::dict_label_map(
+        &state.dict_service,
+        "sys_common_status",
         crate::common::tenant::tenant_scope(operator.tenant_id()),
     )
     .await;
@@ -189,6 +202,9 @@ pub async fn export(
         .into_iter()
         .map(|mut r| {
             r.job_group = crate::common::excel::dict_label_or_code(&group_map, &r.job_group);
+            if let Some(s) = r.status.as_deref() {
+                r.status = Some(crate::common::excel::dict_label_or_code(&status_map, s));
+            }
             r
         })
         .collect();
@@ -224,15 +240,12 @@ pub async fn export(
         ExcelColumn {
             key: "execStatus",
             header: ("执行状态", "Status"),
+            // b444：行数据已在导出前经 `dict_label_or_code(status_map, …)` 改写为
+            // `sys_common_status` 的标签（与界面 `dict-tag` 同一事实源），
+            // 这里**直接输出**，不再写 `if status == "0"` 的二元分支。
+            // 未命中时 `dict_label_or_code` 回原始 code（比冒充「失败」更可诊断）。
             getter: |r: &SysJobLogModel| {
-                CellValue::Text(
-                    if r.status.as_deref() == Some("0") {
-                        crate::tr!("common.status.success")
-                    } else {
-                        crate::tr!("common.status.failed")
-                    }
-                    .into(),
-                )
+                CellValue::Text(r.status.clone().unwrap_or_default().into())
             },
         },
         ExcelColumn {

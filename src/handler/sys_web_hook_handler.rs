@@ -221,6 +221,24 @@ pub async fn export(
         )
         .await?;
 
+    // b444：`status` 在界面走 `sys_normal_disable` 字典，导出却手写
+    // `if status == "0" { 启用 } else { 停用 }`——b439/b440 立过案的同一族
+    // （未知值一律被说成「停用」，且字典改名后列表变、导出不变）。
+    // 导出前一次性读字典改写行数据（`getter` 是函数指针，捕获不到环境）。
+    let status_map = crate::common::excel::dict_label_map(
+        &state.dict_service,
+        "sys_normal_disable",
+        crate::common::tenant::tenant_scope(operator.tenant_id()),
+    )
+    .await;
+    let rows: Vec<WebHookVo> = rows
+        .into_iter()
+        .map(|mut r| {
+            r.status = crate::common::excel::dict_label_or_code(&status_map, &r.status);
+            r
+        })
+        .collect();
+
     let columns = [
         ExcelColumn {
             key: "id",
@@ -245,16 +263,8 @@ pub async fn export(
         ExcelColumn {
             key: "status",
             header: ("状态", "Status"),
-            getter: |r: &WebHookVo| {
-                CellValue::Text(
-                    (if r.status == "0" {
-                        crate::tr!("common.enabled")
-                    } else {
-                        crate::tr!("common.disabled")
-                    })
-                    .into(),
-                )
-            },
+            // b444：值已在上方 per-row 翻译成 `sys_normal_disable` 的标签
+            getter: |r: &WebHookVo| CellValue::Text(r.status.clone().into()),
         },
         ExcelColumn {
             key: "createTime",
@@ -491,6 +501,23 @@ pub async fn log_export(
         )
         .await?;
 
+    // b444：日志 `status` 在界面走 `sys_common_status` 字典
+    // （`views/system/webHook/log/index.vue:296` `useDict('sys_common_status')`），
+    // 导出却手写 `if status == "0" { 成功 } else { 失败 }`——同一字段第三套词。
+    let log_status_map = crate::common::excel::dict_label_map(
+        &state.dict_service,
+        "sys_common_status",
+        crate::common::tenant::tenant_scope(operator.tenant_id()),
+    )
+    .await;
+    let rows: Vec<SysWebHookLogModel> = rows
+        .into_iter()
+        .map(|mut r| {
+            r.status = crate::common::excel::dict_label_or_code(&log_status_map, &r.status);
+            r
+        })
+        .collect();
+
     let columns = [
         ExcelColumn {
             key: "id",
@@ -517,16 +544,8 @@ pub async fn log_export(
         ExcelColumn {
             key: "status",
             header: ("状态", "Status"),
-            getter: |r: &SysWebHookLogModel| {
-                CellValue::Text(
-                    (if r.status == "0" {
-                        crate::tr!("common.status.success")
-                    } else {
-                        crate::tr!("common.status.failed")
-                    })
-                    .into(),
-                )
-            },
+            // b444：值已在上方 per-row 翻译成 `sys_common_status` 的标签
+            getter: |r: &SysWebHookLogModel| CellValue::Text(r.status.clone().into()),
         },
         ExcelColumn {
             key: "costMs",

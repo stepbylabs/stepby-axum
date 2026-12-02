@@ -341,6 +341,26 @@ pub async fn export(
         )
         .await?;
 
+    // b444：`status` 在界面走 `sys_common_status` 字典（`views/monitor/logininfor/index.vue`
+    // 用 `useDict('sys_common_status')` 渲染状态列），导出却手写
+    // `if status == "0" { 成功 } else { 失败 }`——b439/b440 立过案的同一族：
+    // 未知值一律被说成「失败」（字典版未命中显示原 code），且字典改名后列表变、导出不变。
+    let status_map = crate::common::excel::dict_label_map(
+        &state.dict_service,
+        "sys_common_status",
+        crate::common::tenant::tenant_scope(operator.tenant_id()),
+    )
+    .await;
+    let rows: Vec<SysLogininforModel> = rows
+        .into_iter()
+        .map(|mut r| {
+            if let Some(s) = r.status.as_deref() {
+                r.status = Some(crate::common::excel::dict_label_or_code(&status_map, s));
+            }
+            r
+        })
+        .collect();
+
     let columns = [
         ExcelColumn {
             key: "operId",
@@ -385,20 +405,9 @@ pub async fn export(
         ExcelColumn {
             key: "status",
             header: ("状态", "Status"),
+            // b444：值已在上方 per-row 翻译成 `sys_common_status` 的标签
             getter: |r: &SysLogininforModel| {
-                CellValue::Text({
-                    r.status
-                        .as_deref()
-                        .map(|s| {
-                            if s == "0" {
-                                crate::tr!("common.status.success")
-                            } else {
-                                crate::tr!("common.status.failed")
-                            }
-                        })
-                        .unwrap_or_default()
-                        .into()
-                })
+                CellValue::Text(r.status.clone().unwrap_or_default().into())
             },
         },
         ExcelColumn {

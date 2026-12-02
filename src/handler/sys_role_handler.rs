@@ -117,6 +117,27 @@ pub async fn export(
         )
         .await?;
 
+    // b444：`status` 在界面走 `sys_normal_disable` 字典（`views/system/role/index.vue`
+    // 用 `useDict('sys_normal_disable')` + `dict-tag`），导出却手写
+    // `if r.status == "0" { 正常 } else { 停用 }`。这是 b439/b440 立过案的同一族：
+    // ① 二元分支把**未知值**都说成「停用」（字典版未命中显示原 code，至少可诊断）；
+    // ② 管理员在字典页把词改成语境更贴切的（如「启用/冻结」）后，列表变了、导出不变。
+    // 导出前一次性读字典改写行数据——`ExcelColumn::getter` 是 `for<'a> fn` 函数指针，
+    // 捕获不到环境，不能在闭包里查字典。
+    let status_map = crate::common::excel::dict_label_map(
+        &state.dict_service,
+        "sys_normal_disable",
+        crate::common::tenant::tenant_scope(operator.tenant_id()),
+    )
+    .await;
+    let rows: Vec<SysRoleModel> = rows
+        .into_iter()
+        .map(|mut r| {
+            r.status = crate::common::excel::dict_label_or_code(&status_map, &r.status);
+            r
+        })
+        .collect();
+
     let columns = [
         ExcelColumn {
             key: "roleId",
@@ -141,16 +162,9 @@ pub async fn export(
         ExcelColumn {
             key: "status",
             header: ("状态", "Status"),
-            getter: |r: &SysRoleModel| {
-                CellValue::Text(
-                    if r.status == "0" {
-                        crate::tr!("common.status.normal")
-                    } else {
-                        crate::tr!("common.status.disabled")
-                    }
-                    .into(),
-                )
-            },
+            // b444：行数据已在导出前经 `dict_label_or_code(status_map, …)` 改写为
+            // `sys_normal_disable` 的标签（与界面 `dict-tag` 同一事实源），直接输出。
+            getter: |r: &SysRoleModel| CellValue::Text(r.status.clone().into()),
         },
         ExcelColumn {
             key: "createTime",
