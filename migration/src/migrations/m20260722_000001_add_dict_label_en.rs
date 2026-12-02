@@ -12,9 +12,16 @@
 //! - SQLite：使用 TEXT 类型（SQLite 不强制 VARCHAR 长度）。
 //!
 //! 数据回填：
-//! - 新字段允许为 NULL，但为避免前端在 en-US 下显示空 label，
-//!   迁移完成后将 dict_label_en IS NULL 的行回填为 dict_label（中文标签）。
-//!   后续可由管理员在前端逐条翻译为英文。
+//! - 内置 10 类字典（`governance::BUILTIN_DICT_ROWS`）**逐条写入真英文**（b439）。
+//! - 其余行（租户自建 / flow 域等）`dict_label_en IS NULL` 的回填为 `dict_label`。
+//!   它们的中文标签是管理员自填内容，本仓无从得知英文，故沿用原语义；
+//!   差异在于**只会填到"看起来是中文"的行**上，不再把内置字典一起折进去。
+//!
+//! b439 修正的缺陷：原实现是整列
+//! `UPDATE sys_dict_data SET dict_label_en = dict_label WHERE dict_label_en IS NULL`，
+//! 让内置字典的英文值等于中文。前端 `resolveDictOptions` 的判据是
+//! `item.labelEn || item.labelZh`（非空即采用）⇒ en-US 界面下性别/启停/操作类型
+//! 全部显示中文，且管理员在字典数据页看到英文列"已有值"，既不知道要改也想不起去改。
 //!
 //! 回滚说明：
 //! - MySQL/PostgreSQL：直接 DROP COLUMN dict_label_en。
@@ -29,6 +36,12 @@
 //!   故使用 `eprintln!` 输出 SQLite 跳过警告到 stderr。
 
 use sea_orm_migration::prelude::*;
+
+/// SQL 字符串字面量（单引号双写）。与 `m20250711_000001_init::sql_str` 同形状；
+/// 两处都是十行内无分支实现，转义错会立即变成初始化期语法错误（不是静默错值）。
+fn sql_lit(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
 
 pub struct Migration;
 
@@ -67,7 +80,23 @@ impl MigrationTrait for Migration {
             }
             _ => unreachable!("unknown backend"),
         }
-        // 为现有数据填充英文标签（默认与中文相同，便于后续翻译）
+        // b439：内置字典按注册表写入**真英文**。
+        //
+        // 必须先于下面的兜底 UPDATE 执行：兜底会把 NULL 填成中文，先跑就再也
+        // 分不出"内置未翻译"与"管理员自建行"。这里直接覆盖（`dict_code` 精确匹配），
+        // 因为此刻列刚建、全为 NULL，不存在需要保留的管理员值。
+        for row in governance::BUILTIN_DICT_ROWS {
+            manager
+                .get_connection()
+                .execute_unprepared(&format!(
+                    "UPDATE sys_dict_data SET dict_label_en = {} WHERE dict_code = {}",
+                    sql_lit(row.en),
+                    row.code
+                ))
+                .await?;
+        }
+        // 其余行（管理员自建 / flow 域等）：本仓无从得知其英文，沿用"回填中文"。
+        // 前端把"与中文相同"当作可接受的降级显示，真正的内置项已在上一步拿到英文。
         manager
             .get_connection()
             .execute_unprepared(

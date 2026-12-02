@@ -530,6 +530,16 @@ pub async fn dict_data_export(
             },
         },
         ExcelColumn {
+            // b439：英文标签此前**不在导出列里** ⇒ 导出再导入（或交给翻译同学批量校对）
+            // 时英文整列丢失，而字典页那一列是双语的唯一维护入口。
+            // 「导出必须能带走全部可编辑列」是同一条判据，故与 dictLabel 并列。
+            key: "dictLabelEn",
+            header: ("英文标签", "Dict Label (EN)"),
+            getter: |r: &SysDictDataModel| {
+                CellValue::Text(r.dict_label_en.clone().unwrap_or_default().into())
+            },
+        },
+        ExcelColumn {
             key: "dictValue",
             header: ("字典键值", "Dict Value"),
             getter: |r: &SysDictDataModel| {
@@ -576,4 +586,73 @@ pub async fn dict_data_export(
         &rows,
     )
     .await
+}
+
+#[cfg(test)]
+mod b439_export_columns {
+    //! 导出列完整性形状锁（b439）。
+    //!
+    //! 缺陷本体：`dict_data_export` 的列清单里**没有** `dictLabelEn`，于是
+    //! 「导出 → 交给翻译校对 → 回灌」这条路在第一步就把英文整列丢了。
+    //! 而字典页那两列（中文标签 / 英文标签）是双语字典的**唯一**维护入口。
+    //!
+    //! 为什么用源码判据而不是调用导出函数：真正的取值发生在闭包 `getter` 里，
+    //! 只有把整张表导成 xlsx 再解析回来才能观测——而那需要 DB + 权限 + 文件 IO，
+    //! 一条「列清单少了一项」的判据不值得拖这么多前置。这里观测的是**声明面**，
+    //! 与缺陷形态（声明里就没有这一列）严格对应。
+
+    const SRC: &str = include_str!("sys_dict_handler.rs");
+
+    /// 取某个 `pub async fn <name>` 的函数体（到下一个顶层 `}` 为止，按大括号配平）。
+    fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
+        let anchor = format!("pub async fn {name}(");
+        let start = src
+            .find(&anchor)
+            .unwrap_or_else(|| panic!("找不到函数 {name} —— 名称变了要同步本判据"));
+        let rest = &src[start..];
+        let open = rest.find('{').expect("函数体缺 {");
+        let mut depth = 0usize;
+        let mut end = None;
+        for (i, c) in rest.char_indices().skip(open) {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        &rest[..end.expect("函数体括号不配平") + 1]
+    }
+
+    #[test]
+    fn dict_data_export_carries_both_language_columns() {
+        let body = fn_body(SRC, "dict_data_export");
+        for key in ["dictLabel", "dictLabelEn"] {
+            assert!(
+                body.contains(&format!("key: \"{key}\"")),
+                "字典数据导出缺列 {key}：导出是双语字典唯一的批量维护通道，\
+                 少一列就等于那条语言在往返中丢失"
+            );
+        }
+    }
+
+    /// 反向控制组：本判据确实「能看见列清单」——否则上面两条在函数体解析失败时
+    /// 也会因为别的原因通过（例如 anchor 命中了注释）。
+    #[test]
+    fn fn_body_really_contains_the_column_list() {
+        let body = fn_body(SRC, "dict_data_export");
+        assert!(
+            body.contains("ExcelColumn"),
+            "函数体解析没拿到列清单 —— 判据本身失效，上面的断言不可信"
+        );
+        assert!(
+            body.contains("export_to_excel"),
+            "函数体解析没覆盖到导出调用 —— 说明截断位置不对"
+        );
+    }
 }

@@ -1231,4 +1231,274 @@ pub(crate) async fn ensure_tenant_package_features(db: &DatabaseConnection) -> a
     Ok(())
 }
 
+/// b439（存量库兜底）：**内置字典的英文标签回填**。
+///
+/// ## 缺陷本体
+///
+/// `m20260722_000001_add_dict_label_en` 的 up 里有一句
+/// `UPDATE sys_dict_data SET dict_label_en = dict_label WHERE dict_label_en IS NULL`。
+/// 它解决了"英文列为 NULL"，却把"未翻译"伪装成"已翻译"：英文值 == 中文值。
+/// 前端 `resolveDictOptions` 的判据是 `item.labelEn || item.labelZh`（**非空即采用**），
+/// 于是 en-US 界面下性别、启停、操作类型这些内置字典**全部显示中文**；
+/// 更麻烦的是管理员打开字典数据页会看到英文列"已经有值了"，既不知道要改、也想不到要改。
+///
+/// ## 为什么必须"逐条按 dict_code 精确写值"，不能再来一次整列 UPDATE
+///
+/// 存量库里哪些行是"伪翻译"（en == zh）无法只靠值判断：确有中文标签本身就该是
+/// 同一串（如 `sys_oper_type` 的 `'4' → '授权'` 若英文也叫 Grant 则不同，但管理员
+/// 完全可能把某条英文**故意**填成与中文一致）。所以判据取**三态**，只动"确知是
+/// 历史回填产物"的那一类：
+///
+/// 1. `dict_label_en IS NULL` —— 列刚补建、迁移没跑到 ⇒ 该填（既有语义，保留）；
+/// 2. `dict_label_en = dict_label` **且** 该 dict_code 在内置注册表里
+///    ⇒ 是那条 UPDATE 的产物，用注册表的真英文覆盖；
+/// 3. 其它（管理员填过的、与中文不同的）⇒ **一律不碰**。
+///
+/// 第 3 条是"不要替用户做决定"的边界：管理员把英文改成任意值都是他的授权范围内的事，
+/// 启动兜底每次都用注册表覆盖回去，会让字典页的编辑功能形同虚设（改完重启就还原，
+/// 无日志无提示）——这与铁律里"回收类语句禁止挂启动兜底"是同一形状的风险。
+///
+/// 幂等：第 2 类第 2 次执行时 `dict_label_en != dict_label`，自然不再命中；影响 0 行。
+pub(crate) async fn ensure_builtin_dict_label_en(db: &DatabaseConnection) -> anyhow::Result<()> {
+    if !sso_table_exists(db, "sys_dict_data").await? {
+        return Ok(());
+    }
+    // 列不存在（极老存量库：迁移压根没跑过）⇒ 先补列，值交给下面统一回填。
+    // 注意不能照抄 `m20260722_000001` 的整列 UPDATE：那句正是本缺陷的来源。
+    if !sso_has_column(db, "sys_dict_data", "dict_label_en").await? {
+        db.execute_raw(Statement::from_string(
+            db.get_database_backend(),
+            "ALTER TABLE sys_dict_data ADD COLUMN dict_label_en TEXT NULL".to_string(),
+        ))
+        .await?;
+        tracing::info!("sys_dict_data.dict_label_en 列已补建（b439 存量库兜底）");
+    }
+
+    let backend = db.get_database_backend();
+    let mut filled_null = 0u64;
+    let mut retranslated = 0u64;
+    for row in governance::BUILTIN_DICT_ROWS {
+        // 两类分开写两条 UPDATE，而不是一条合并条件 + 事后回查：
+        // ① 事后回查要解一次 `dict_label`，解码失败只能折成默认值——而"折成默认值"
+        //    正是本仓明令禁止的形态（`raw_sql_decoding_must_not_fold_errors` 当场抓出，
+        //    b439 实测）；② 计数本来就由 `rows_affected()` 直接给出，不需要回查。
+        // 两类条件互斥（一行不可能同时 IS NULL 且 = dict_label），顺序不影响结果。
+        let null_res = db
+            .execute_raw(Statement::from_string(
+                backend,
+                format!(
+                    "UPDATE sys_dict_data SET dict_label_en = {} \
+                     WHERE dict_code = {} AND dict_label_en IS NULL",
+                    sql_text(row.en),
+                    row.code
+                ),
+            ))
+            .await?;
+        filled_null += null_res.rows_affected();
+
+        let pseudo_res = db
+            .execute_raw(Statement::from_string(
+                backend,
+                format!(
+                    "UPDATE sys_dict_data SET dict_label_en = {} \
+                     WHERE dict_code = {} AND dict_label_en = dict_label",
+                    sql_text(row.en),
+                    row.code
+                ),
+            ))
+            .await?;
+        retranslated += pseudo_res.rows_affected();
+    }
+    if filled_null + retranslated > 0 {
+        tracing::info!(
+            null_filled = filled_null,
+            pseudo_translation_fixed = retranslated,
+            "内置字典英文标签已回填（b439）"
+        );
+    }
+    Ok(())
+}
+
+/// 把 `&str` 渲染成 SQL 字符串字面量（单引号双写）。
+///
+/// 与 `migration::migrations::m20250711_000001_init::sql_str` 同形状，但两个 crate
+/// 互不依赖，故各留一份**十行以内、无分支**的实现；语义差异会被上面的回填判据
+/// 立即暴露（转义错 ⇒ 语句语法错误 ⇒ 初始化失败，不是静默错值）。
+fn sql_text(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
 use super::*;
+
+#[cfg(test)]
+mod b439_tests {
+    use super::*;
+
+    async fn migrated() -> DatabaseConnection {
+        crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移库创建失败")
+    }
+
+    async fn exec(db: &DatabaseConnection, sql: String) {
+        let echo = sql.clone();
+        db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite, sql))
+            .await
+            .unwrap_or_else(|e| panic!("执行失败: {e}\nSQL: {echo}"));
+    }
+
+    async fn label_en(db: &DatabaseConnection, code: i64) -> Option<String> {
+        db.query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            format!("SELECT dict_label_en FROM sys_dict_data WHERE dict_code = {code}"),
+        ))
+        .await
+        .expect("查询失败")
+        .and_then(|r| r.try_get::<Option<String>>("", "dict_label_en").ok())
+        .flatten()
+    }
+
+    /// 主判据：**存量库的"伪翻译"必须被纠正成真英文**。
+    ///
+    /// 构造缺陷现场（把内置行改回 en == zh，即 `m20260722_000001` 那句 UPDATE 的产物），
+    /// 跑兜底后逐条断言"英文与中文不同"。不用"是否非空"当判据——那正是缺陷的形态
+    /// （恰好非空、恰好是中文）。
+    #[tokio::test]
+    async fn backfills_pseudo_translation_into_real_english() {
+        let db = migrated().await;
+        // 复现缺陷：整列回填成 dict_label（= 迁移 m20260722 的那条 UPDATE）
+        exec(
+            &db,
+            "UPDATE sys_dict_data SET dict_label_en = dict_label WHERE dict_type IN \
+             ('sys_user_sex','sys_show_hide','sys_normal_disable','sys_job_status',\
+              'sys_job_group','sys_yes_no','sys_notice_type','sys_notice_status',\
+              'sys_oper_type','sys_common_status')"
+                .to_string(),
+        )
+        .await;
+        assert_eq!(
+            label_en(&db, 1).await.as_deref(),
+            Some("男"),
+            "前置：必须先构造出'英文==中文'的缺陷现场"
+        );
+
+        ensure_builtin_dict_label_en(&db).await.expect("回填失败");
+
+        for row in governance::BUILTIN_DICT_ROWS {
+            let got = label_en(&db, row.code)
+                .await
+                .unwrap_or_else(|| panic!("dict_code={} 回填后英文为空", row.code));
+            assert_eq!(
+                got, row.en,
+                "dict_code={}（{} / {}）英文未按注册表回填",
+                row.code, row.dict_type, row.zh
+            );
+            assert_ne!(
+                got, row.zh,
+                "dict_code={} 英文仍等于中文 ⇒ 前端 labelEn||labelZh 仍取中文，缺陷未修",
+                row.code
+            );
+        }
+    }
+
+    /// 边界：**管理员手填的英文不得被启动兜底覆盖**。
+    ///
+    /// 若这里改成"每次都按注册表刷回去"，字典页的编辑功能就形同虚设
+    /// （改完重启即还原，无日志无提示）。判据用"与注册表不同且与中文不同"的值，
+    /// 确保它既不是伪翻译、也不是空值——正是兜底必须放手的第三态。
+    #[tokio::test]
+    async fn never_overwrites_admin_translation() {
+        let db = migrated().await;
+        exec(
+            &db,
+            "UPDATE sys_dict_data SET dict_label_en = 'HandWritten' WHERE dict_code = 1"
+                .to_string(),
+        )
+        .await;
+
+        ensure_builtin_dict_label_en(&db).await.expect("回填失败");
+
+        assert_eq!(
+            label_en(&db, 1).await.as_deref(),
+            Some("HandWritten"),
+            "管理员填过的英文被启动兜底覆盖 —— 字典页编辑功能变成重启动即还原"
+        );
+    }
+
+    /// 边界：`dict_label_en IS NULL`（极老库：迁移没跑到）也必须被填上。
+    #[tokio::test]
+    async fn fills_null_english() {
+        let db = migrated().await;
+        exec(
+            &db,
+            "UPDATE sys_dict_data SET dict_label_en = NULL WHERE dict_code IN (6, 28)".to_string(),
+        )
+        .await;
+
+        ensure_builtin_dict_label_en(&db).await.expect("回填失败");
+
+        assert_eq!(label_en(&db, 6).await.as_deref(), Some("Enabled"));
+        assert_eq!(label_en(&db, 28).await.as_deref(), Some("Success"));
+    }
+
+    /// 幂等：跑第二遍影响 0 行、值不变（否则每次启动全表写一遍，且会与管理员编辑打架）。
+    #[tokio::test]
+    async fn is_idempotent() {
+        let db = migrated().await;
+        ensure_builtin_dict_label_en(&db).await.expect("首次失败");
+        let first: Vec<Option<String>> = {
+            let mut v = Vec::new();
+            for r in governance::BUILTIN_DICT_ROWS {
+                v.push(label_en(&db, r.code).await);
+            }
+            v
+        };
+
+        ensure_builtin_dict_label_en(&db).await.expect("二次失败");
+
+        for (r, before) in governance::BUILTIN_DICT_ROWS.iter().zip(first.iter()) {
+            assert_eq!(
+                &label_en(&db, r.code).await,
+                before,
+                "dict_code={} 二次执行后值变了（非幂等）",
+                r.code
+            );
+        }
+    }
+
+    /// 形状锁：**注册表与库里实际存在的内置行必须逐条对齐**。
+    ///
+    /// 反面场景：将来有人往 `sys_dict_data` 里加了一行内置数据（dict_code 30+）却忘了
+    /// 登记注册表 ⇒ 回填漏掉它 ⇒ 英文界面下就那一条是中文，而所有现有判据都绿
+    /// （它们只遍历注册表）。故判据必须同时问"库里有注册表没有的"。
+    #[tokio::test]
+    async fn registry_matches_builtin_rows_in_db() {
+        let db = migrated().await;
+        let types: Vec<String> = governance::BUILTIN_DICT_TYPES
+            .iter()
+            .map(|t| format!("'{}'", t.dict_type))
+            .collect();
+        let rows = db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                format!(
+                    "SELECT dict_code FROM sys_dict_data WHERE dict_type IN ({}) ORDER BY dict_code",
+                    types.join(",")
+                ),
+            ))
+            .await
+            .expect("查询失败");
+        let in_db: Vec<i64> = rows
+            .iter()
+            .filter_map(|r| r.try_get::<i64>("", "dict_code").ok())
+            .collect();
+        let registered: Vec<i64> = governance::BUILTIN_DICT_ROWS
+            .iter()
+            .map(|r| r.code)
+            .collect();
+        assert_eq!(
+            in_db, registered,
+            "库里内置字典行与 governance 注册表不一致（新增内置数据必须登记注册表，否则回填漏种）"
+        );
+    }
+}

@@ -974,10 +974,562 @@ pub fn common_role_erosion_sql() -> String {
     )
 }
 
+// ===================== 内置字典双语注册表（b439）=====================
+//
+// ## 为什么放在这里
+//
+// `sys_dict_data` 的英文标签由**两处**共同产出：初迁移（新装库）+ 启动兜底（存量库）。
+// 两处若各持一份字面量，就会出现"新装库有英文、存量库没有"或"改了一处忘了另一处"的
+// 漂移——这正是本 crate 存在的理由（见文件头）。故把双语清单做成唯一事实源，两侧共同引用。
+//
+// ## 为什么需要它（缺陷本体）
+//
+// `m20260722_000001_add_dict_label_en` 的回填是
+// `UPDATE sys_dict_data SET dict_label_en = dict_label WHERE dict_label_en IS NULL`——
+// 它让内置 10 类字典的英文值**等于中文**（`'男'→'男'`），而不是留空。前端
+// `resolveDictOptions` 的判据是 `item.labelEn || item.labelZh`，非空就采用 ⇒
+// 英文界面下这些标签全部渲染中文，且**管理员在字典页改不动**（看着已经有值）。
+// flow 域（70/71/72 段）当初就是逐条写了真英文，两种形态并存才让这个问题显形。
+
+/// 内置字典的一条双语数据。
+///
+/// `code` / `sort` / `value` / `list_class` / `is_default` 与迁移表逐列对应；
+/// `zh` / `en` 是**唯一**的语言来源，任何调用点都不得另写字面量。
+pub struct BuiltinDictRow {
+    pub code: i64,
+    pub sort: i64,
+    pub zh: &'static str,
+    pub en: &'static str,
+    pub value: &'static str,
+    pub dict_type: &'static str,
+    pub list_class: &'static str,
+    pub is_default: &'static str,
+    /// 备注（中文；存量库里已是这些值，回填不必改）
+    pub remark: &'static str,
+}
+
+/// 内置字典类型（10 类，与 `m20250711_000001_init::insert_sys_dict_type` 逐项对应）。
+///
+/// `en` 供 `dict_name` 的英文展示；`sys_dict_type` 表本身没有 `dict_name_en` 列，
+/// 故该字段当前只服务于**文档与测试**（形状锁按它对账），不写库。
+pub struct BuiltinDictType {
+    pub id: i64,
+    pub zh: &'static str,
+    pub en: &'static str,
+    pub dict_type: &'static str,
+}
+
+pub const BUILTIN_DICT_TYPES: &[BuiltinDictType] = &[
+    BuiltinDictType {
+        id: 1,
+        zh: "用户性别",
+        en: "User Gender",
+        dict_type: "sys_user_sex",
+    },
+    BuiltinDictType {
+        id: 2,
+        zh: "菜单状态",
+        en: "Menu Visibility",
+        dict_type: "sys_show_hide",
+    },
+    BuiltinDictType {
+        id: 3,
+        zh: "系统开关",
+        en: "System Switch",
+        dict_type: "sys_normal_disable",
+    },
+    BuiltinDictType {
+        id: 4,
+        zh: "任务状态",
+        en: "Job Status",
+        dict_type: "sys_job_status",
+    },
+    BuiltinDictType {
+        id: 5,
+        zh: "任务分组",
+        en: "Job Group",
+        dict_type: "sys_job_group",
+    },
+    BuiltinDictType {
+        id: 6,
+        zh: "系统是否",
+        en: "System Yes/No",
+        dict_type: "sys_yes_no",
+    },
+    BuiltinDictType {
+        id: 7,
+        zh: "通知类型",
+        en: "Notice Type",
+        dict_type: "sys_notice_type",
+    },
+    BuiltinDictType {
+        id: 8,
+        zh: "通知状态",
+        en: "Notice Status",
+        dict_type: "sys_notice_status",
+    },
+    BuiltinDictType {
+        id: 9,
+        zh: "操作类型",
+        en: "Operation Type",
+        dict_type: "sys_oper_type",
+    },
+    BuiltinDictType {
+        id: 10,
+        zh: "系统状态",
+        en: "System Status",
+        dict_type: "sys_common_status",
+    },
+];
+
+/// 内置字典数据（29 条，与 `m20250711_000001_init::insert_sys_dict_data` 逐行对应）。
+///
+/// `dict_code` 从 1 连续到 29；新增条目**只能追加**（改号会让存量库回填打到别的行）。
+pub const BUILTIN_DICT_ROWS: &[BuiltinDictRow] = &[
+    // --- sys_user_sex（1-3）---
+    BuiltinDictRow {
+        code: 1,
+        sort: 1,
+        zh: "男",
+        en: "Male",
+        value: "0",
+        dict_type: "sys_user_sex",
+        list_class: "",
+        is_default: "Y",
+        remark: "性别男",
+    },
+    BuiltinDictRow {
+        code: 2,
+        sort: 2,
+        zh: "女",
+        en: "Female",
+        value: "1",
+        dict_type: "sys_user_sex",
+        list_class: "",
+        is_default: "N",
+        remark: "性别女",
+    },
+    BuiltinDictRow {
+        code: 3,
+        sort: 3,
+        zh: "未知",
+        en: "Unknown",
+        value: "2",
+        dict_type: "sys_user_sex",
+        list_class: "",
+        is_default: "N",
+        remark: "性别未知",
+    },
+    // --- sys_show_hide（4-5）---
+    BuiltinDictRow {
+        code: 4,
+        sort: 1,
+        zh: "显示",
+        en: "Visible",
+        value: "0",
+        dict_type: "sys_show_hide",
+        list_class: "primary",
+        is_default: "Y",
+        remark: "显示菜单",
+    },
+    BuiltinDictRow {
+        code: 5,
+        sort: 2,
+        zh: "隐藏",
+        en: "Hidden",
+        value: "1",
+        dict_type: "sys_show_hide",
+        list_class: "danger",
+        is_default: "N",
+        remark: "隐藏菜单",
+    },
+    // --- sys_normal_disable（6-7）---
+    BuiltinDictRow {
+        code: 6,
+        sort: 1,
+        zh: "正常",
+        en: "Enabled",
+        value: "0",
+        dict_type: "sys_normal_disable",
+        list_class: "primary",
+        is_default: "Y",
+        remark: "正常状态",
+    },
+    BuiltinDictRow {
+        code: 7,
+        sort: 2,
+        zh: "停用",
+        en: "Disabled",
+        value: "1",
+        dict_type: "sys_normal_disable",
+        list_class: "danger",
+        is_default: "N",
+        remark: "停用状态",
+    },
+    // --- sys_job_status（8-9）---
+    BuiltinDictRow {
+        code: 8,
+        sort: 1,
+        zh: "正常",
+        en: "Running",
+        value: "0",
+        dict_type: "sys_job_status",
+        list_class: "primary",
+        is_default: "Y",
+        remark: "正常状态",
+    },
+    BuiltinDictRow {
+        code: 9,
+        sort: 2,
+        zh: "暂停",
+        en: "Paused",
+        value: "1",
+        dict_type: "sys_job_status",
+        list_class: "danger",
+        is_default: "N",
+        remark: "停用状态",
+    },
+    // --- sys_job_group（10-11）---
+    BuiltinDictRow {
+        code: 10,
+        sort: 1,
+        zh: "默认",
+        en: "Default",
+        value: "DEFAULT",
+        dict_type: "sys_job_group",
+        list_class: "",
+        is_default: "Y",
+        remark: "默认分组",
+    },
+    BuiltinDictRow {
+        code: 11,
+        sort: 2,
+        zh: "系统",
+        en: "System",
+        value: "SYSTEM",
+        dict_type: "sys_job_group",
+        list_class: "",
+        is_default: "N",
+        remark: "系统分组",
+    },
+    // --- sys_yes_no（12-13）---
+    BuiltinDictRow {
+        code: 12,
+        sort: 1,
+        zh: "是",
+        en: "Yes",
+        value: "Y",
+        dict_type: "sys_yes_no",
+        list_class: "primary",
+        is_default: "Y",
+        remark: "系统默认是",
+    },
+    BuiltinDictRow {
+        code: 13,
+        sort: 2,
+        zh: "否",
+        en: "No",
+        value: "N",
+        dict_type: "sys_yes_no",
+        list_class: "danger",
+        is_default: "N",
+        remark: "系统默认否",
+    },
+    // --- sys_notice_type（14-15）---
+    BuiltinDictRow {
+        code: 14,
+        sort: 1,
+        zh: "通知",
+        en: "Notice",
+        value: "1",
+        dict_type: "sys_notice_type",
+        list_class: "warning",
+        is_default: "Y",
+        remark: "通知",
+    },
+    BuiltinDictRow {
+        code: 15,
+        sort: 2,
+        zh: "公告",
+        en: "Announcement",
+        value: "2",
+        dict_type: "sys_notice_type",
+        list_class: "success",
+        is_default: "N",
+        remark: "公告",
+    },
+    // --- sys_notice_status（16-17）---
+    BuiltinDictRow {
+        code: 16,
+        sort: 1,
+        zh: "正常",
+        en: "Active",
+        value: "0",
+        dict_type: "sys_notice_status",
+        list_class: "primary",
+        is_default: "Y",
+        remark: "正常状态",
+    },
+    BuiltinDictRow {
+        code: 17,
+        sort: 2,
+        zh: "关闭",
+        en: "Closed",
+        value: "1",
+        dict_type: "sys_notice_status",
+        list_class: "danger",
+        is_default: "N",
+        remark: "关闭状态",
+    },
+    // --- sys_oper_type（18-27）：code 与 sort 不同（"其他"排 99、code 最小）---
+    BuiltinDictRow {
+        code: 18,
+        sort: 99,
+        zh: "其他",
+        en: "Other",
+        value: "0",
+        dict_type: "sys_oper_type",
+        list_class: "info",
+        is_default: "N",
+        remark: "其他操作",
+    },
+    BuiltinDictRow {
+        code: 19,
+        sort: 1,
+        zh: "新增",
+        en: "Insert",
+        value: "1",
+        dict_type: "sys_oper_type",
+        list_class: "info",
+        is_default: "N",
+        remark: "新增操作",
+    },
+    BuiltinDictRow {
+        code: 20,
+        sort: 2,
+        zh: "修改",
+        en: "Update",
+        value: "2",
+        dict_type: "sys_oper_type",
+        list_class: "info",
+        is_default: "N",
+        remark: "修改操作",
+    },
+    BuiltinDictRow {
+        code: 21,
+        sort: 3,
+        zh: "删除",
+        en: "Delete",
+        value: "3",
+        dict_type: "sys_oper_type",
+        list_class: "danger",
+        is_default: "N",
+        remark: "删除操作",
+    },
+    BuiltinDictRow {
+        code: 22,
+        sort: 4,
+        zh: "授权",
+        en: "Grant",
+        value: "4",
+        dict_type: "sys_oper_type",
+        list_class: "primary",
+        is_default: "N",
+        remark: "授权操作",
+    },
+    BuiltinDictRow {
+        code: 23,
+        sort: 5,
+        zh: "导出",
+        en: "Export",
+        value: "5",
+        dict_type: "sys_oper_type",
+        list_class: "warning",
+        is_default: "N",
+        remark: "导出操作",
+    },
+    BuiltinDictRow {
+        code: 24,
+        sort: 6,
+        zh: "导入",
+        en: "Import",
+        value: "6",
+        dict_type: "sys_oper_type",
+        list_class: "warning",
+        is_default: "N",
+        remark: "导入操作",
+    },
+    BuiltinDictRow {
+        code: 25,
+        sort: 7,
+        zh: "强退",
+        en: "Force Logout",
+        value: "7",
+        dict_type: "sys_oper_type",
+        list_class: "danger",
+        is_default: "N",
+        remark: "强退操作",
+    },
+    BuiltinDictRow {
+        code: 26,
+        sort: 8,
+        zh: "生成代码",
+        en: "Code Gen",
+        value: "8",
+        dict_type: "sys_oper_type",
+        list_class: "warning",
+        is_default: "N",
+        remark: "生成操作",
+    },
+    BuiltinDictRow {
+        code: 27,
+        sort: 9,
+        zh: "清空数据",
+        en: "Purge Data",
+        value: "9",
+        dict_type: "sys_oper_type",
+        list_class: "danger",
+        is_default: "N",
+        remark: "清空操作",
+    },
+    // --- sys_common_status（28-29）---
+    BuiltinDictRow {
+        code: 28,
+        sort: 1,
+        zh: "成功",
+        en: "Success",
+        value: "0",
+        dict_type: "sys_common_status",
+        list_class: "primary",
+        is_default: "N",
+        remark: "正常状态",
+    },
+    BuiltinDictRow {
+        code: 29,
+        sort: 2,
+        zh: "失败",
+        en: "Failed",
+        value: "1",
+        dict_type: "sys_common_status",
+        list_class: "danger",
+        is_default: "N",
+        remark: "停用状态",
+    },
+];
+
+/// 按 `dict_code` 取内置行（O(n)，n=29；回填只在启动/迁移各跑一次，不需要索引）。
+pub fn builtin_dict_row(code: i64) -> Option<&'static BuiltinDictRow> {
+    BUILTIN_DICT_ROWS.iter().find(|r| r.code == code)
+}
+
+/// 某 `dict_type` 下的全部内置行。
+///
+/// `+ use<'_>`：闭包捕获了 `dict_type` 的匿名生命周期，不显式声明会被 E0700 拒绝。
+pub fn builtin_dict_rows_of(
+    dict_type: &str,
+) -> impl Iterator<Item = &'static BuiltinDictRow> + use<'_> {
+    BUILTIN_DICT_ROWS
+        .iter()
+        .filter(move |r| r.dict_type == dict_type)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    /// b439 形状锁①：**内置字典的英文必须真的是英文**。
+    ///
+    /// 这是缺陷本体的判据：`m20260722_000001` 把 `dict_label_en` 回填成了 `dict_label`，
+    /// 于是"有值"和"已翻译"被折叠成同一件事，前端 `labelEn || labelZh` 永远取到中文。
+    /// 判据不能只问"是否非空"（那正是上述折叠），必须问"是否与中文不同"。
+    #[test]
+    fn builtin_dict_english_must_differ_from_chinese() {
+        let mut offenders = Vec::new();
+        for r in BUILTIN_DICT_ROWS {
+            if r.en.trim().is_empty() {
+                offenders.push(format!("dict_code={} ({}) 英文为空", r.code, r.dict_type));
+            } else if r.en == r.zh {
+                offenders.push(format!(
+                    "dict_code={} ({}) 英文与中文相同：'{}'",
+                    r.code, r.dict_type, r.en
+                ));
+            } else if !r.en.is_ascii() {
+                // 英文列里出现中文标点/汉字 ⇒ 又是"伪翻译"换了个形态
+                offenders.push(format!(
+                    "dict_code={} ({}) 英文含非 ASCII 字符：'{}'",
+                    r.code, r.dict_type, r.en
+                ));
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "内置字典英文标签不合法（英文列必须与中文不同且为 ASCII）：\n  {}",
+            offenders.join("\n  ")
+        );
+    }
+
+    /// b439 形状锁②：**每条内置行都能被 `builtin_dict_row` 精确取回，且 dict_code 唯一**。
+    ///
+    /// 回填按 `dict_code` 定位；重号会让回填打到错误的行（且 SQL 的 `WHERE dict_code IN (…)`
+    /// 不报错，只是少改几行——静默失效）。
+    #[test]
+    fn builtin_dict_codes_are_unique_and_lookup_is_exact() {
+        let mut seen = HashSet::new();
+        for r in BUILTIN_DICT_ROWS {
+            assert!(
+                seen.insert(r.code),
+                "dict_code {} 重复（回填会打到错误的行）",
+                r.code
+            );
+            let got = builtin_dict_row(r.code).expect("必须能按 dict_code 取回");
+            assert_eq!(got.dict_type, r.dict_type);
+            assert_eq!(got.value, r.value);
+        }
+        assert_eq!(
+            seen.len(),
+            BUILTIN_DICT_ROWS.len(),
+            "code 集合大小必须等于行数"
+        );
+        assert!(
+            builtin_dict_row(-1).is_none(),
+            "不存在的 code 必须返回 None，而不是随便给一行"
+        );
+    }
+
+    /// b439 形状锁③：**每一条内置行都属于某个已登记的字典类型**，且每个类型都至少有一行。
+    ///
+    /// 反向漏网（新增类型忘了补数据 / 补了数据忘了登记类型）在英文界面下表现为
+    /// 该下拉整体回退中文，界面上分不出"没翻译"和"没有数据"。
+    #[test]
+    fn builtin_dict_rows_cover_every_registered_type() {
+        let types: HashSet<&str> = BUILTIN_DICT_TYPES.iter().map(|t| t.dict_type).collect();
+        assert_eq!(
+            types.len(),
+            BUILTIN_DICT_TYPES.len(),
+            "字典类型登记表里有重复的 dict_type"
+        );
+        for r in BUILTIN_DICT_ROWS {
+            assert!(
+                types.contains(r.dict_type),
+                "dict_code={} 的 dict_type '{}' 未在 BUILTIN_DICT_TYPES 登记",
+                r.code,
+                r.dict_type
+            );
+        }
+        for t in BUILTIN_DICT_TYPES {
+            assert!(
+                builtin_dict_rows_of(t.dict_type).next().is_some(),
+                "已登记类型 '{}' 一条数据都没有（界面上会表现为下拉全空，且与'加载失败'无法区分）",
+                t.dict_type
+            );
+            assert!(
+                !t.en.trim().is_empty() && t.en != t.zh,
+                "字典类型 '{}' 的英文名不能为空或等于中文",
+                t.dict_type
+            );
+        }
+    }
 
     /// 设计器面内读写分类（b89 项 6 新立的单一事实源）
     #[test]

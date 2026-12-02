@@ -1027,6 +1027,8 @@ mod schema_equivalence_lock_tests {
         ensure_sys_pat_menu(db).await?;
         // 3.5b 审批工作流模块（等价 m20260923_000002）
         ensure_flow_module(db).await?;
+        // 3.5b-1 b439 内置字典英文标签回填（位置与 mod.rs 一致：flow 之后）
+        ensure_builtin_dict_label_en(db).await?;
         // 3.5c SCIM Group + 多部门任职（等价 m20260924_000008/000009）
         ensure_scim_group_module(db).await?;
         // 3.5d 多租户 Phase 2（等价 m20260925_000001/000002）
@@ -2105,6 +2107,9 @@ mod schema_equivalence_lock_tests {
             "ensure_sys_pat_table",
             "ensure_sys_pat_menu",
             "ensure_flow_module",
+            // b439：内置字典英文标签回填（数据兜底；空库上是 no-op——迁移已写好英文，
+            // 但仍须登记，否则"生产编排多了一个兜底"在等价性总锁里不可见）
+            "ensure_builtin_dict_label_en",
             "ensure_scim_group_module",
             "ensure_multitenant_module",
             "ensure_domain_self_service_menu",

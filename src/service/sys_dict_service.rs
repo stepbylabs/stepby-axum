@@ -161,7 +161,12 @@ pub struct DictDataAddDto {
     #[garde(length(chars, min = 1, max = 100))]
     pub dict_label: String,
     /// 英文标签（国际化）
-    #[garde(skip)]
+    ///
+    /// b439：列宽 `varchar(100)`（SQLite 侧为 TEXT，MySQL/PG 侧才严格）。
+    /// 此前 `#[garde(skip)]` 完全不校验 ⇒ 超 100 字的英文在 SQLite 上照存、
+    /// 在严格方言上 INSERT 报 1406/22001 变 500，而**同一个字段**的中文列却拦得住。
+    /// 与 `dict_label` 同口径校验（b368 全场纪律：写库 String 必带 `length(chars, max=列宽)`）。
+    #[garde(length(chars, max = 100))]
     pub dict_label_en: Option<String>,
     #[garde(length(chars, min = 1, max = 100))]
     pub dict_value: String,
@@ -194,7 +199,12 @@ pub struct DictDataEditDto {
     #[garde(length(chars, min = 1, max = 100))]
     pub dict_label: String,
     /// 英文标签（国际化）
-    #[garde(skip)]
+    ///
+    /// b439：列宽 `varchar(100)`（SQLite 侧为 TEXT，MySQL/PG 侧才严格）。
+    /// 此前 `#[garde(skip)]` 完全不校验 ⇒ 超 100 字的英文在 SQLite 上照存、
+    /// 在严格方言上 INSERT 报 1406/22001 变 500，而**同一个字段**的中文列却拦得住。
+    /// 与 `dict_label` 同口径校验（b368 全场纪律：写库 String 必带 `length(chars, max=列宽)`）。
+    #[garde(length(chars, max = 100))]
     pub dict_label_en: Option<String>,
     #[garde(length(chars, min = 1, max = 100))]
     pub dict_value: String,
@@ -1428,6 +1438,131 @@ mod b339_tests {
             store.get("perm:user:1").await.expect("读取").as_deref(),
             Some("keep"),
             "非 dict 前缀不得被波及"
+        );
+    }
+}
+
+#[cfg(test)]
+mod b439_dto_length_tests {
+    //! 英文字段的列宽校验（b439）。
+    //!
+    //! 缺陷本体：`dict_label_en` 与 `dict_label` 是同一个 `varchar(100)` 列族，
+    //! 但前者是 `#[garde(skip)]`、后者有 `length(chars, max = 100)`。结果是
+    //! 超长英文在 SQLite 上照存、在 MySQL/PG 上变 500，而**中文那一侧拦得住**——
+    //! 同一个字段的两种语言有不同契约（b368/b429 反复出现的形态）。
+    //!
+    //! 判据取"同一份 DTO 内两个语言列必须同尺"，而不是单独断言英文有 100 上限：
+    //! 后者只能证明"现在写了个数"，前者能证明"两侧不会再次分叉"。
+
+    use super::*;
+    use garde::Validate;
+
+    fn add_dto(label_en: Option<String>) -> DictDataAddDto {
+        DictDataAddDto {
+            dict_sort: Some(1),
+            dict_label: "正常".to_string(),
+            dict_label_en: label_en,
+            dict_value: "0".to_string(),
+            dict_type: "sys_normal_disable".to_string(),
+            css_class: None,
+            list_class: None,
+            is_default: None,
+            status: None,
+            remark: None,
+        }
+    }
+
+    fn edit_dto(label_en: Option<String>) -> DictDataEditDto {
+        DictDataEditDto {
+            dict_code: 1,
+            dict_sort: Some(1),
+            dict_label: "正常".to_string(),
+            dict_label_en: label_en,
+            dict_value: "0".to_string(),
+            dict_type: "sys_normal_disable".to_string(),
+            css_class: None,
+            list_class: None,
+            is_default: None,
+            status: None,
+            remark: None,
+        }
+    }
+
+    #[test]
+    fn english_label_is_rejected_beyond_column_width() {
+        // 100 字（= 列宽）必须通过；101 字必须拒收。
+        let ok = "E".repeat(100);
+        let too_long = "E".repeat(101);
+
+        assert!(
+            add_dto(Some(ok.clone())).validate().is_ok(),
+            "恰好等于列宽（100）必须通过 —— 边界不能提前一格拒收"
+        );
+        assert!(
+            add_dto(Some(too_long.clone())).validate().is_err(),
+            "新增：101 字英文未被拒收 ⇒ 严格方言上会变成 500"
+        );
+        assert!(
+            edit_dto(Some(ok)).validate().is_ok(),
+            "编辑：恰好等于列宽必须通过"
+        );
+        assert!(
+            edit_dto(Some(too_long)).validate().is_err(),
+            "编辑：101 字英文未被拒收 ⇒ 与新增侧不同契约"
+        );
+    }
+
+    /// 反向控制组：`None` 必须仍然合法（英文是可选列）。
+    ///
+    /// 少了这条，把校验写成 `required` 也会让上面的断言通过，而那样会把
+    /// "暂不填英文"变成硬性失败——与"英文缺失回退中文"的设计相反。
+    #[test]
+    fn english_label_stays_optional() {
+        assert!(add_dto(None).validate().is_ok(), "新增：英文必须可选");
+        assert!(edit_dto(None).validate().is_ok(), "编辑：英文必须可选");
+    }
+
+    /// 同尺：两个语言列的约束必须一致（上限值相同）。
+    ///
+    /// 用"中文超长也拒收"做对照——若将来有人把中文的上限改大而忘了英文，
+    /// 本判据不会发现（它只比"都能拒 101"）；真正钉住"同尺"的是下面这条
+    /// 源码判据，故两条并存。
+    ///
+    /// 实现要点：取**紧邻该字段**的属性块（上一个 `pub ` 之后到本字段之间），
+    /// 不能"往回找最近一条 `#[garde(`"——那会跨过中间字段拿到别人的约束
+    /// （b439 实测：第二个匹配点抓到的是 `remark` 的 `max = 500`，判据当场误报）。
+    #[test]
+    fn both_language_columns_share_the_same_limit() {
+        // 必须读**生产码视图**：本测试自身就在同一文件里，`include_str!` 整文件会把
+        // 下面这段判据代码里的字面量也当命中（观测对象包含自己 ⇒ 判据自吞，
+        // b439 实测过一次：失败信息把整个 DTO 和测试代码一起打印出来）。
+        // `squeezed_prod_view` 已折叠空白且剔除注释，故锚点写折叠后的形态。
+        let view = crate::common::prod_scan::squeezed_prod_view("src/service/sys_dict_service.rs");
+        let mut hits = 0;
+        for (idx, _) in view.match_indices("pub dict_label_en: Option<String>") {
+            hits += 1;
+            // 字段块起点：本字段之前、最近的另一个字段声明
+            let head = &view[..idx];
+            let block_start = head.rfind(" pub ").map(|p| p + 1).unwrap_or(0);
+            let block = &view[block_start..idx];
+            assert!(
+                block.contains("#[garde("),
+                "dict_label_en 的声明块里没有 garde 属性 —— 块内容：{block:?}"
+            );
+            assert!(
+                block.contains("max = 100") || block.contains("max=100"),
+                "dict_label_en 的 garde 属性必须对齐列宽 100，实际块：{block:?} \
+                 —— garde(skip) 等于把列宽约束交给数据库方言"
+            );
+            assert!(
+                !block.contains("skip"),
+                "dict_label_en 不得是 garde(skip)：与 dict_label 同列宽却零校验，\
+                 严格方言上超长值是 500、宽松方言上照存"
+            );
+        }
+        assert_eq!(
+            hits, 2,
+            "应恰好有 2 处 dict_label_en 声明（新增/编辑 DTO）；数量变了要同步本判据"
         );
     }
 }

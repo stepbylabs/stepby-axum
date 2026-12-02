@@ -63,6 +63,16 @@ async fn execute_idempotent_insert(manager: &SchemaManager<'_>, body: &str) -> R
     Ok(())
 }
 
+/// 把 `&str` 渲染成 SQL 字符串字面量（`'…'`，内部单引号按 SQL 标准双写）。
+///
+/// b439：内置字典清单从手抄字面量改成注册表生成后，值由代码提供而非人工转义，
+/// 必须有一个不会漏转义的唯一出口。当前清单里没有含引号的值，但
+/// "现在没有"不等于"以后不会有"——手写 `'{}'` 会在第一次出现撇号时变成语法错误，
+/// 而那条语句在初始化链上（失败即起不来）。
+fn sql_str(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
 pub struct Migration;
 
 impl MigrationName for Migration {
@@ -1379,59 +1389,60 @@ async fn insert_sys_role_menu(manager: &SchemaManager<'_>) -> Result<(), DbErr> 
 }
 
 /// 插入 sys_dict_type 初始数据（10 条内置字典类型）
+///
+/// b439：清单改由 `governance::BUILTIN_DICT_TYPES` 生成（此前是手抄字面量）。
+/// 双写英文的那一半数据在 `sys_dict_data`，两表必须逐项对应——
+/// 由 `governance` 的单测与 `insert_sys_dict_data` 的形状锁共同钉住。
 async fn insert_sys_dict_type(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
     let now = now_expr(manager);
+    let rows: Vec<String> = governance::BUILTIN_DICT_TYPES
+        .iter()
+        .map(|t| {
+            format!(
+                "({}, {}, {}, '0', 'admin', {now}, {}, '0')",
+                t.id,
+                sql_str(t.zh),
+                sql_str(t.dict_type),
+                sql_str(&format!("{}列表", t.zh)),
+            )
+        })
+        .collect();
     let sql = format!(
-        "sys_dict_type (dict_id, dict_name, dict_type, status, create_by, create_time, remark, del_flag) VALUES \
-(1, '用户性别', 'sys_user_sex', '0', 'admin', {now}, '用户性别列表', '0'), \
-(2, '菜单状态', 'sys_show_hide', '0', 'admin', {now}, '菜单状态列表', '0'), \
-(3, '系统开关', 'sys_normal_disable', '0', 'admin', {now}, '系统开关列表', '0'), \
-(4, '任务状态', 'sys_job_status', '0', 'admin', {now}, '任务状态列表', '0'), \
-(5, '任务分组', 'sys_job_group', '0', 'admin', {now}, '任务分组列表', '0'), \
-(6, '系统是否', 'sys_yes_no', '0', 'admin', {now}, '系统是否列表', '0'), \
-(7, '通知类型', 'sys_notice_type', '0', 'admin', {now}, '通知类型列表', '0'), \
-(8, '通知状态', 'sys_notice_status', '0', 'admin', {now}, '通知状态列表', '0'), \
-(9, '操作类型', 'sys_oper_type', '0', 'admin', {now}, '操作类型列表', '0'), \
-(10, '系统状态', 'sys_common_status', '0', 'admin', {now}, '登录状态列表', '0')"
+        "sys_dict_type (dict_id, dict_name, dict_type, status, create_by, create_time, remark, del_flag) VALUES {}",
+        rows.join(", ")
     );
     execute_idempotent_insert(manager, &sql).await?;
     Ok(())
 }
 
 /// 插入 sys_dict_data 初始数据（29 条内置字典数据）
+///
+/// b439：清单改由 `governance::BUILTIN_DICT_ROWS` 生成（此前是 29 行手抄字面量）。
+///
+/// **本迁移刻意不写 `dict_label_en`**：该列由后续迁移 `m20260722_000001` 添加
+/// （迁移按时间序执行，此处若引用不存在的列会直接建库失败——b439 实测踩过）。
+/// 英文值由那条迁移在加列之后按同一注册表写入，两处共用 `governance` 单一事实源。
 async fn insert_sys_dict_data(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
     let now = now_expr(manager);
+    let rows: Vec<String> = governance::BUILTIN_DICT_ROWS
+        .iter()
+        .map(|r| {
+            format!(
+                "({}, {}, {}, {}, {}, '', {}, {}, '0', 'admin', {now}, {}, '0')",
+                r.code,
+                r.sort,
+                sql_str(r.zh),
+                sql_str(r.value),
+                sql_str(r.dict_type),
+                sql_str(r.list_class),
+                sql_str(r.is_default),
+                sql_str(r.remark),
+            )
+        })
+        .collect();
     let sql = format!(
-        "sys_dict_data (dict_code, dict_sort, dict_label, dict_value, dict_type, css_class, list_class, is_default, status, create_by, create_time, remark, del_flag) VALUES \
-(1, 1, '男', '0', 'sys_user_sex', '', '', 'Y', '0', 'admin', {now}, '性别男', '0'), \
-(2, 2, '女', '1', 'sys_user_sex', '', '', 'N', '0', 'admin', {now}, '性别女', '0'), \
-(3, 3, '未知', '2', 'sys_user_sex', '', '', 'N', '0', 'admin', {now}, '性别未知', '0'), \
-(4, 1, '显示', '0', 'sys_show_hide', '', 'primary', 'Y', '0', 'admin', {now}, '显示菜单', '0'), \
-(5, 2, '隐藏', '1', 'sys_show_hide', '', 'danger', 'N', '0', 'admin', {now}, '隐藏菜单', '0'), \
-(6, 1, '正常', '0', 'sys_normal_disable', '', 'primary', 'Y', '0', 'admin', {now}, '正常状态', '0'), \
-(7, 2, '停用', '1', 'sys_normal_disable', '', 'danger', 'N', '0', 'admin', {now}, '停用状态', '0'), \
-(8, 1, '正常', '0', 'sys_job_status', '', 'primary', 'Y', '0', 'admin', {now}, '正常状态', '0'), \
-(9, 2, '暂停', '1', 'sys_job_status', '', 'danger', 'N', '0', 'admin', {now}, '停用状态', '0'), \
-(10, 1, '默认', 'DEFAULT', 'sys_job_group', '', '', 'Y', '0', 'admin', {now}, '默认分组', '0'), \
-(11, 2, '系统', 'SYSTEM', 'sys_job_group', '', '', 'N', '0', 'admin', {now}, '系统分组', '0'), \
-(12, 1, '是', 'Y', 'sys_yes_no', '', 'primary', 'Y', '0', 'admin', {now}, '系统默认是', '0'), \
-(13, 2, '否', 'N', 'sys_yes_no', '', 'danger', 'N', '0', 'admin', {now}, '系统默认否', '0'), \
-(14, 1, '通知', '1', 'sys_notice_type', '', 'warning', 'Y', '0', 'admin', {now}, '通知', '0'), \
-(15, 2, '公告', '2', 'sys_notice_type', '', 'success', 'N', '0', 'admin', {now}, '公告', '0'), \
-(16, 1, '正常', '0', 'sys_notice_status', '', 'primary', 'Y', '0', 'admin', {now}, '正常状态', '0'), \
-(17, 2, '关闭', '1', 'sys_notice_status', '', 'danger', 'N', '0', 'admin', {now}, '关闭状态', '0'), \
-(18, 99, '其他', '0', 'sys_oper_type', '', 'info', 'N', '0', 'admin', {now}, '其他操作', '0'), \
-(19, 1, '新增', '1', 'sys_oper_type', '', 'info', 'N', '0', 'admin', {now}, '新增操作', '0'), \
-(20, 2, '修改', '2', 'sys_oper_type', '', 'info', 'N', '0', 'admin', {now}, '修改操作', '0'), \
-(21, 3, '删除', '3', 'sys_oper_type', '', 'danger', 'N', '0', 'admin', {now}, '删除操作', '0'), \
-(22, 4, '授权', '4', 'sys_oper_type', '', 'primary', 'N', '0', 'admin', {now}, '授权操作', '0'), \
-(23, 5, '导出', '5', 'sys_oper_type', '', 'warning', 'N', '0', 'admin', {now}, '导出操作', '0'), \
-(24, 6, '导入', '6', 'sys_oper_type', '', 'warning', 'N', '0', 'admin', {now}, '导入操作', '0'), \
-(25, 7, '强退', '7', 'sys_oper_type', '', 'danger', 'N', '0', 'admin', {now}, '强退操作', '0'), \
-(26, 8, '生成代码', '8', 'sys_oper_type', '', 'warning', 'N', '0', 'admin', {now}, '生成操作', '0'), \
-(27, 9, '清空数据', '9', 'sys_oper_type', '', 'danger', 'N', '0', 'admin', {now}, '清空操作', '0'), \
-(28, 1, '成功', '0', 'sys_common_status', '', 'primary', 'N', '0', 'admin', {now}, '正常状态', '0'), \
-(29, 2, '失败', '1', 'sys_common_status', '', 'danger', 'N', '0', 'admin', {now}, '停用状态', '0')"
+        "sys_dict_data (dict_code, dict_sort, dict_label, dict_value, dict_type, css_class, list_class, is_default, status, create_by, create_time, remark, del_flag) VALUES {}",
+        rows.join(", ")
     );
     execute_idempotent_insert(manager, &sql).await?;
     Ok(())

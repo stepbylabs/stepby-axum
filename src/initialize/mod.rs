@@ -377,6 +377,17 @@ impl AppInitializer {
             .await
             .map_err(|e| anyhow::anyhow!("初始化审批工作流模块失败: {}", e))?;
 
+        // 3.5b-1 b439：内置字典英文标签回填（存量库）。
+        // m20260722_000001 把 dict_label_en 整列回填成 dict_label，于是"未翻译"与
+        // "已翻译"在库里不可区分，en-US 界面下内置字典全显示中文。本兜底按注册表的
+        // dict_code 逐条写真英文，只覆盖"确知是那次回填产物"的行（NULL 或 en == zh 且
+        // 命中注册表），管理员填过的值一律不碰。幂等：第二次影响 0 行。
+        // 位置：必须在 flow 模块之后（flow 的 70 段字典也走同一张表，先种后填），
+        // 且早于任何读字典的启动期逻辑（缓存回填/导出）。
+        ensure_builtin_dict_label_en(&db)
+            .await
+            .map_err(|e| anyhow::anyhow!("内置字典英文标签回填失败: {}", e))?;
+
         // 3.5c v5-D12 Group + 多部门任职存量库兜底：
         // 与迁移 m20260924_000008_scim_groups / m20260924_000009_user_dept 等价
         // （启动不跑 Migrator::up）——SCIM Group 三表 + sys_user_dept 兼职表 +
