@@ -176,6 +176,23 @@ pub async fn export(
         )
         .await?;
 
+    // b440：与 `sys_job_handler::export` 同族——`jobGroup` 界面走 `sys_job_group` 字典，
+    // 导出却写原始 code。两处必须同尺，否则同一份数据在"任务列表导出"与
+    // "调度日志导出"里给出两套词。
+    let group_map = crate::common::excel::dict_label_map(
+        &state.dict_service,
+        "sys_job_group",
+        crate::common::tenant::tenant_scope(operator.tenant_id()),
+    )
+    .await;
+    let rows: Vec<SysJobLogModel> = rows
+        .into_iter()
+        .map(|mut r| {
+            r.job_group = crate::common::excel::dict_label_or_code(&group_map, &r.job_group);
+            r
+        })
+        .collect();
+
     let columns = [
         ExcelColumn {
             key: "operId",

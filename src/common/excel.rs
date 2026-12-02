@@ -433,6 +433,76 @@ where
 // `common::http_download`（全仓五处下载端点共用一份实现，单测随之迁走）。
 // 本模块只保留"xlsx 响应该用哪个兜底名"这个业务选择。
 
+/// 导出时的字典翻译表：`code → 当前 locale 下的标签`。
+///
+/// ## 为什么需要它
+///
+/// 界面上的"任务组名"走 `sys_job_group` 字典（`DEFAULT`→默认、`SYSTEM`→系统），
+/// 而 `sys_job_handler::export` / `sys_job_log_handler::export` 的列只写了
+/// `r.job_group.clone()` ⇒ 导出的 Excel 与界面**不是同一套词**：
+/// 用户在界面上筛"默认"，在导出文件里得去找 `DEFAULT`。
+///
+/// 与 b439 的 `dict_label_en` 缺失同族——都是"界面有、导出没有"。
+///
+/// ## 为什么不在 getter 里直接查
+///
+/// [`ExcelColumn::getter`] 是 `for<'a> fn(&'a T) -> CellValue<'a>`（函数指针，
+/// 不能捕获环境），编译期拿不到字典表。故在**导出前**把 code 换成 label，
+/// 之后照常走原有列定义。
+///
+/// ## 为什么不用静态映射
+///
+/// `sys_job_group` 是可被管理员编辑的**展示字典**（不是后端枚举）：改一行字典，
+/// 界面立刻变，导出也必须跟着变。写死 `DEFAULT => 默认` 会在字典改名后让两边
+/// 再次分裂，那正是本函数要消灭的东西。
+///
+/// ## 失败语义（为什么不让它变成导出失败）
+///
+/// 读字典失败 ⇒ 返回空表，调用方退回原始 code，并留一条 WARN。
+/// 导出是只读报表：因为"标签查不到"就让用户拿不到文件，比标签退回 code 更糟。
+/// 单个 code 未命中同理（字典里没有这一档 ⇒ 显示 code 比显示空白更可诊断）。
+pub async fn dict_label_map(
+    service: &crate::service::sys_dict_service::SysDictService,
+    dict_type: &str,
+    tenant_scope: Option<i64>,
+) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    match service.get_dict_data_by_type(dict_type, tenant_scope).await {
+        Ok(rows) => {
+            for r in rows {
+                let (Some(code), Some(label)) = (r.dict_value, r.dict_label) else {
+                    // 行列缺失（历史脏数据）⇒ 跳过这一档，不伪造标签
+                    continue;
+                };
+                // 英文优先、缺失回退中文——与前端 `resolveDictOptions` 同一判据
+                let text = if crate::common::i18n::is_zh() {
+                    label
+                } else {
+                    r.dict_label_en.unwrap_or(label)
+                };
+                map.insert(code, text);
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                dict_type,
+                error = %e,
+                "导出字典标签读取失败，该列退回原始 code（不影响导出本身）"
+            );
+        }
+    }
+    map
+}
+
+/// 按 `dict_label_map` 翻译单个值；未命中时原样返回。
+///
+/// 单独成函数是为了让调用点写成一行，并且**未命中的语义只在这里定义一次**
+/// （多个导出各自 `map.get(..).unwrap_or(v)` 迟早会有一个写成 `unwrap_or_default()`，
+/// 那会让未知 code 变成空白单元格——比显示 code 更不可诊断）。
+pub fn dict_label_or_code(map: &std::collections::HashMap<String, String>, code: &str) -> String {
+    map.get(code).cloned().unwrap_or_else(|| code.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     //! 覆盖意图：对 Excel 模块的纯逻辑（表头映射 / 字段 key 选择 / sheet 名净化 /

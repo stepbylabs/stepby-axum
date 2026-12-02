@@ -250,6 +250,25 @@ pub async fn export(
         )
         .await?;
 
+    // b440：`jobGroup` 在界面上走 `sys_job_group` 字典（DEFAULT→默认、SYSTEM→系统），
+    // 而本列原先只写 `r.job.job_group.clone()` ⇒ 导出文件与界面不是同一套词
+    // （同文件的 `misfirePolicy` / `concurrent` 都有 tr! 翻译，只有这一列漏了，
+    // 说明是遗漏而不是设计选择）。这里在导出前把 code 换成标签。
+    let group_map = crate::common::excel::dict_label_map(
+        &state.dict_service,
+        "sys_job_group",
+        crate::common::tenant::tenant_scope(operator.tenant_id()),
+    )
+    .await;
+    let rows: Vec<JobVo> = rows
+        .into_iter()
+        .map(|mut r| {
+            r.job.job_group =
+                crate::common::excel::dict_label_or_code(&group_map, &r.job.job_group);
+            r
+        })
+        .collect();
+
     let columns = [
         ExcelColumn {
             key: "jobId",
@@ -343,4 +362,109 @@ pub async fn export(
         &rows,
     )
     .await
+}
+
+#[cfg(test)]
+mod b440_dict_export_tests {
+    //! 导出口径形状锁（b440）。
+    //!
+    //! 缺陷本体：界面上的"任务组名"走 `sys_job_group` 字典（`DEFAULT`→默认、
+    //! `SYSTEM`→系统），而两处导出（任务列表 / 调度日志）的列只写了
+    //! `r.job_group.clone()` ⇒ 导出 Excel 与界面不是同一套词。
+    //! 同文件的 `misfirePolicy` / `concurrent` 都有 `tr!` 翻译，只有这一列漏了
+    //! ⇒ 是遗漏而不是设计选择。
+    //!
+    //! 为什么用源码判据：`ExcelColumn::getter` 是函数指针，真正的取值发生在
+    //! 导出整条链（DB → xlsx → 解析回来）末端；为一条"列定义里少了翻译"的判据
+    //! 拖 DB + 权限 + 文件 IO 不划算。这里观测的是**声明面**，与缺陷形态严格对应。
+
+    use crate::common::excel;
+
+    #[test]
+    fn job_group_is_translated_before_export_in_both_handlers() {
+        // 两个 handler 各自的导出函数里，`job_group` 列必须经过字典翻译。
+        for (file, src, fn_name) in [
+            (
+                "sys_job_handler.rs",
+                include_str!("sys_job_handler.rs"),
+                "export",
+            ),
+            (
+                "sys_job_log_handler.rs",
+                include_str!("sys_job_log_handler.rs"),
+                "export",
+            ),
+        ] {
+            let body = fn_body(src, fn_name);
+            assert!(
+                body.contains("dict_label_map"),
+                "{file}::export 未调用 dict_label_map —— jobGroup 会导出成原始 code \
+                 DEFAULT/SYSTEM，与界面上的「默认/系统」不是同一套词"
+            );
+            assert!(
+                body.contains("sys_job_group"),
+                "{file}::export 未按 sys_job_group 字典翻译 —— 翻译了别的字段等于没修"
+            );
+            assert!(
+                body.contains("dict_label_or_code"),
+                "{file}::export 未走 dict_label_or_code —— 未命中时的语义必须只定义一次"
+            );
+        }
+    }
+
+    /// 反向控制组：`fn_body` 确实切到了导出函数（否则上面三条在切片失败时也会绿）。
+    #[test]
+    fn fn_body_really_slices_the_export_function() {
+        let src = include_str!("sys_job_handler.rs");
+        let body = fn_body(src, "export");
+        assert!(
+            body.contains("ExcelColumn"),
+            "切片没拿到列清单 —— 上面的判据不可信"
+        );
+        assert!(body.contains("export_to_excel"), "切片没覆盖到导出调用");
+    }
+
+    /// `dict_label_or_code` 的语义：命中给标签、未命中给原值（**不是空串**）。
+    ///
+    /// 未命中回退成空串会让"字典里没有这一档"在导出文件里表现为空白单元格，
+    /// 比显示 code 更不可诊断——这是本判据存在的原因。
+    #[test]
+    fn unmatched_code_falls_back_to_the_code_not_empty() {
+        let mut map = std::collections::HashMap::new();
+        map.insert("DEFAULT".to_string(), "默认".to_string());
+
+        assert_eq!(excel::dict_label_or_code(&map, "DEFAULT"), "默认");
+        assert_eq!(
+            excel::dict_label_or_code(&map, "UNKNOWN_GROUP"),
+            "UNKNOWN_GROUP",
+            "未命中的 code 必须原样返回，不得变成空串"
+        );
+        assert_eq!(excel::dict_label_or_code(&map, ""), "", "空值原样返回");
+    }
+
+    /// 取某个 `pub async fn <name>` 的函数体（大括号配平）。
+    fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
+        let anchor = format!("pub async fn {name}(");
+        let start = src
+            .find(&anchor)
+            .unwrap_or_else(|| panic!("找不到函数 {name} —— 名称变了要同步本判据"));
+        let rest = &src[start..];
+        let open = rest.find('{').expect("函数体缺 {");
+        let mut depth = 0usize;
+        let mut end = None;
+        for (i, c) in rest.char_indices().skip(open) {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        &rest[..end.expect("函数体括号不配平") + 1]
+    }
 }
