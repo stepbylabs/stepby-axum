@@ -1764,6 +1764,50 @@ impl SysOperLogService {
     ///   不可逆动作被误触发）。
     ///
     /// 返回实际回填的行数（0 = 无事可做）。
+    /// 断点行是否**可归因于已知的已授权归一化**（b455）。
+    ///
+    /// ## 为什么必须有这一层
+    ///
+    /// b454 的自愈逻辑是「verify 不通过 ⇒ 从断点重算」。真机实测出的严重问题：
+    ///
+    /// ```text
+    /// 攻击者 update sys_oper_log set oper_url='/STEALTH-TAMPER' where oper_id=153771
+    /// → verify: valid=false, brokenAt=153771        （正确发现）
+    /// → 重启：自愈 rebuilt=1 → verify: valid=true   （篡改被洗白）
+    /// ```
+    ///
+    /// 也就是说：**任何**断链都会被无条件"修好"，包括真实篡改。攻击者改完数据只需
+    /// 等一次重启（或主动触发一次），防篡改链就变绿了——`valid=true` 从此不再是
+    /// "未被篡改"的证据。这比原始缺陷更严重：它把一个**检测**能力变成了**掩盖**能力。
+    ///
+    /// ## 判定口径
+    ///
+    /// 只承认一类断点：**`oper_url` 被 `redact::sanitize_oper_url` 截断过的行**。
+    /// 特征与写入侧/迁移侧同一个常量（`OPER_URL_MAX_CHARS`）与同一个标记（`…`）：
+    /// 长度恰好 255 且以 `…` 结尾。这是**唯一的**已授权改写（b450 的存量归一化），
+    /// 也是目前唯一会改动 `ChainPayload` 字段的迁移。
+    ///
+    /// 特征不匹配 ⇒ 不重算，返回 `None`，由调用方按"疑似篡改"处理
+    /// （ERROR 日志 + 保持 `valid=false`）。方向与整个链设计一致：**宁可误报，不可漏报**。
+    ///
+    /// ## 边界（已知且有意）
+    ///
+    /// 若攻击者恰好把 `oper_url` 改成"长度 255 且以 `…` 结尾"的形态，本判定会放行。
+    /// 这是**精度换可用性**的自觉取舍：不做这层鉴别时攻击完全无门槛（任意改动都洗白），
+    /// 做了之后攻击者必须构造特定形态，且仍会在审计日志里留下"该行被重算"的 WARN
+    /// （`rebuilt` 计数与 brokenAt 都会入日志，运营可回溯）。
+    /// 彻底的做法是给每次已授权改写登记一条**签名锚点**（需新增表 + 迁移），
+    /// 不在本轮风险预算内——已在台账挂为后续项。
+    fn is_break_attributable_to_known_normalization(
+        m: &crate::entity::sys_oper_log::Model,
+    ) -> bool {
+        let Some(url) = m.oper_url.as_deref() else {
+            return false;
+        };
+        let chars = url.chars().count();
+        chars == crate::common::redact::OPER_URL_MAX_CHARS && url.ends_with('…')
+    }
+
     pub async fn rebuild_chain_from(&self, from_oper_id: Option<i64>) -> Result<u64, ServiceError> {
         let Some(from) = from_oper_id else {
             return Ok(0);
@@ -1782,6 +1826,27 @@ impl SysOperLogService {
             .await
             .map_err(|e| ServiceError::internal("读取断点前驱失败").with_source(e))?
             .unwrap_or_default();
+
+        // b455：**先判可归因，再决定要不要动数据**。
+        //
+        // 这一步必须在任何 UPDATE 之前：一旦开了写，就无法区分"我修的"与"攻击者留的"。
+        // 取断点行本身做判定（不是第一行可写的行——那正是 b454 踩过的"跳过断点"）。
+        let break_row = self
+            .oper_log_repo
+            .find_by_id(from)
+            .await
+            .map_err(|e| ServiceError::internal("读取断点行失败").with_source(e))?;
+        let Some(row) = break_row else {
+            return Ok(0);
+        };
+        if !Self::is_break_attributable_to_known_normalization(&row) {
+            tracing::error!(
+                oper_id = from,
+                oper_url_len = row.oper_url.as_deref().map(|u| u.chars().count()),
+                "审计链断点**无法归因于已知归一化** ⇒ 疑似篡改，拒绝重算（保持 valid=false 供人工核查）"
+            );
+            return Ok(0);
+        }
 
         let mut updated: u64 = 0;
         // ⚠️ `find_chained_batch` 的游标是 `oper_id > after`（严格大于），而 `from` 正是
@@ -2042,6 +2107,132 @@ mod tests {
         ChainPayload, OperLogRecord, compute_chain_hash, derive_chain_key, payload_hex_digest,
     };
     use super::{anomaly_display_title, eval_fail_rate};
+
+    /// b455：断点可归因判定的**双向**判据。
+    ///
+    /// 这是审计链自愈的"守门人"：b454 的自愈对**任何**断链都无条件重算，真机实测
+    /// 攻击者改完数据等一次重启，`valid` 就从 false 变 true——**检测能力变成了掩盖能力**。
+    /// 本判据钉住"只放行已知归一化特征"这一条，两个方向都必须对：
+    ///
+    /// - 正向：长度恰好 `OPER_URL_MAX_CHARS(255)` 且以 `…` 结尾 ⇒ 放行（b450 的存量归一化）；
+    /// - 反向：其余一切 ⇒ 拒绝（含 `None`、短串、恰好 255 但不带标记、带标记但长度不符）。
+    ///
+    /// 反向那一半是重点：只测正向时，"恒返回 true" 也能让判据变绿——那正是 b454 的缺陷形态。
+    #[test]
+    fn break_attribution_rejects_everything_except_truncation_marker() {
+        use crate::entity::sys_oper_log::Model;
+        // 构造最小 Model：只关心 oper_url，其余显式填空。
+        // 不用 `..Default::default()`——entity 的 `Model` 没有派生 `Default`（它是
+        // sea-orm 生成的产物，不手改），而为了一个判据去给 entity 加 derive 属于
+        // "为测试改产品类型"，代价与风险都不对等。
+        let mk = |url: Option<String>| Model {
+            tenant_id: 0,
+            target_tenant_id: None,
+            oper_id: 1,
+            title: None,
+            business_type: None,
+            method: None,
+            request_method: None,
+            operator_type: None,
+            oper_name: None,
+            dept_name: None,
+            oper_url: url,
+            oper_ip: None,
+            user_agent: None,
+            oper_location: None,
+            oper_param: None,
+            oper_before: None,
+            oper_diff: None,
+            json_result: None,
+            status: None,
+            error_msg: None,
+            oper_time: None,
+            cost_time: None,
+            chain_hash: None,
+        };
+        let max = crate::common::redact::OPER_URL_MAX_CHARS;
+
+        // 正向：恰好 max 长度且以 … 结尾
+        let mut ok_url = "a".repeat(max - 1);
+        ok_url.push('…');
+        assert_eq!(ok_url.chars().count(), max, "夹具长度必须恰为列宽");
+        assert!(
+            super::SysOperLogService::is_break_attributable_to_known_normalization(&mk(Some(
+                ok_url
+            ))),
+            "截断特征（len==255 且以 … 结尾）必须放行"
+        );
+
+        // 反向 1：正常短 URL（篡改后的常见形态）
+        assert!(
+            !super::SysOperLogService::is_break_attributable_to_known_normalization(&mk(Some(
+                "/STEALTH-TAMPER".to_string()
+            ))),
+            "普通 URL 必须拒绝——否则任何篡改都会被自愈洗白"
+        );
+
+        // 反向 2：None
+        assert!(
+            !super::SysOperLogService::is_break_attributable_to_known_normalization(&mk(None)),
+            "oper_url 为 NULL 必须拒绝（不在已知归一化面内）"
+        );
+
+        // 反向 3：恰好 max 长度但**不带**标记（长度对、形态不对）
+        let no_marker = "b".repeat(max);
+        assert!(
+            !super::SysOperLogService::is_break_attributable_to_known_normalization(&mk(Some(
+                no_marker
+            ))),
+            "长度恰好 255 但无 … 标记必须拒绝（长度不是判据，形态才是）"
+        );
+
+        // 反向 4：带标记但长度不符（截断标记可以被伪造，长度是第二道约束）
+        assert!(
+            !super::SysOperLogService::is_break_attributable_to_known_normalization(&mk(Some(
+                "/short…".to_string()
+            ))),
+            "带 … 但长度不符必须拒绝"
+        );
+
+        // 反向 5：超长且带标记（不是本仓归一化的产物形态）
+        let mut too_long = "c".repeat(max + 10);
+        too_long.push('…');
+        assert!(
+            !super::SysOperLogService::is_break_attributable_to_known_normalization(&mk(Some(
+                too_long
+            ))),
+            "超过列宽且带标记必须拒绝"
+        );
+    }
+
+    /// b455：`rebuild_chain_from` 必须在**任何写操作之前**做可归因判定。
+    ///
+    /// 顺序不可交换：一旦先写入再判定，"我改的"与"攻击者留下的"就无法区分了。
+    /// 这条判据钉源码里的**语句顺序**（判定出现位置必须早于第一次 `set_chain_hash`）。
+    #[test]
+    fn rebuild_checks_attribution_before_any_write() {
+        let src = include_str!("sys_oper_log_service.rs");
+        let at = src
+            .find("pub async fn rebuild_chain_from")
+            .expect("rebuild_chain_from 必须在场");
+        let rest = &src[at..];
+        let end = rest[1..]
+            .find("\n    pub async fn ")
+            .map(|i| i + 1)
+            .unwrap_or(rest.len());
+        let body = &rest[..end];
+
+        let attr_at = body
+            .find("is_break_attributable_to_known_normalization(&row)")
+            .expect("必须调用可归因判定");
+        let write_at = body
+            .find("set_chain_hash")
+            .expect("必须调用 set_chain_hash（否则整个重算无意义）");
+        assert!(
+            attr_at < write_at,
+            "可归因判定必须早于第一次写链哈希（顺序反了就无法区分'我修的'与'攻击者改的'）"
+        );
+    }
 
     /// b454：`rebuild_chain_from` 的游标必须**包含断点行本身**。
     ///
