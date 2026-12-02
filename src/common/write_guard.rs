@@ -142,6 +142,33 @@ pub fn report_dataset_refs_key() -> String {
     format!("{LOCK_PREFIX}report:dataset:refs")
 }
 
+/// 租户域名写闸（b451）：按**目标租户**分片。
+///
+/// 立案（b451 真机 8 线程实测，6/8 成功）：`SysTenantDomainService::add` 是
+/// 「读同租户主域名 → 判 `is_primary` 该给谁 → 插入」，中间既无事务也无锁。
+/// 数据库侧**没有任何约束**能表达"每租户至多一个主域名"：
+/// `uk_sys_tenant_domain_domain` 只保证域名全局唯一，`idx_sys_tenant_domain_tid`
+/// 是普通索引。于是并发 N 个 add 各自读到 `existing_primary = None`、各自判
+/// "我是第一个"、各自写 `is_primary='0'` ⇒ 一个租户出现 N 个主域名。
+///
+/// 危害不是"多一行数据"：主域名是租户默认入口（host→tid 解析的第一跳），
+/// 多个主域名意味着解析结果取决于扫描顺序，租户被随机导向不同站点；
+/// 而「设为主域名」接口按 `is_primary='0'` 降级，会把**所有**主域名一起降级
+/// ⇒ 用户点一次切换，租户入口整体消失（全部变附加域名，无默认入口）。
+///
+/// 为什么不加唯一索引：`is_primary` 是 '' /'0'/'1' 三态且软删行（`del_flag='2'`）
+/// 同样留在表里；部分唯一索引（`WHERE is_primary='0' AND del_flag='0'`）SQLite 支持、
+/// MySQL 不支持（无 filtered index），三方言无法统一表达。闸是唯一可跨方言的收敛点
+/// （与 b129 同一条取舍：默认部署档是 SQLite，只靠行锁的修复在测试环境无法证伪）。
+///
+/// 按租户分片：互斥的是"同一个租户的主域名归属"，跨租户 add 互相无关，不必串行。
+pub fn tenant_domain_key(tenant_id: i64) -> String {
+    format!("{LOCK_PREFIX}tenant:domain:{tenant_id}")
+}
+
+/// 租户域名写闸 TTL：临界区是一次校验 + 一次插入（毫秒级）；TTL 只兜持锁方崩溃。
+pub const TENANT_DOMAIN_LOCK_TTL_SECS: u64 = 30;
+
 /// RBAC 关联写闸的 TTL：临界区含一次事务 + 关联批量写，最大批次（100 角色）也在秒级；
 /// TTL 只是持锁方崩溃时的止损，正常路径靠 `HeldLock` 的显式/Drop 释放。
 pub const RBAC_BIND_LOCK_TTL_SECS: u64 = 60;

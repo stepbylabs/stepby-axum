@@ -393,6 +393,32 @@ impl SysTenantDomainService {
         operator: &str,
         operator_tid: i64,
     ) -> Result<TenantDomainVo, ServiceError> {
+        // b451：`add` 是「读同租户主域名 → 判 is_primary 归属 → 插入」，而数据库侧
+        // **没有任何约束**能表达"每租户至多一个主域名"（唯一索引只管 domain 全局唯一）。
+        // 真机 8 线程实测：6 个请求同时成功，同一租户落下 6 个 `is_primary='0'` 行。
+        //
+        // 锁必须抢在**任何校验读之前**——否则"读到 None 就判我没主域名"的那份快照
+        // 仍可能在锁外取得（write_guard 契约第 1 条：锁覆盖整个读-判断-写窗口）。
+        // 按目标租户分片：互斥的是同一租户的主域名归属，跨租户互不相关。
+        let key = crate::common::write_guard::tenant_domain_key(dto.tenant_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            crate::common::write_guard::TENANT_DOMAIN_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            self.add_locked(dto, operator, operator_tid),
+        )
+        .await
+    }
+
+    /// [`Self::add`] 的闸内实现。**只能**经 `add` 调用——直接调用会绕过
+    /// 「主域名归属判定与插入」的互斥（b451 TOCTOU）。
+    async fn add_locked(
+        &self,
+        dto: TenantDomainAddDto,
+        operator: &str,
+        operator_tid: i64,
+    ) -> Result<TenantDomainVo, ServiceError> {
         let scope = self.resolve_scope(operator_tid).await?;
 
         let domain_type = dto.domain_type.trim();

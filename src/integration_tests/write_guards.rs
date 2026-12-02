@@ -835,3 +835,142 @@ async fn test_active_run_unique_index_exists_and_bounds_running() {
     let (_, retry) = insert_running("retry").await;
     retry.expect("首条收口后同一录制必须能再次启动");
 }
+
+/// b451：租户域名 `add` 必须持 `tenant_domain_key(tid)` 闸。
+///
+/// **立案**（真机 8 线程实测，6/8 成功）：`add` 是「读同租户主域名 → 判 `is_primary`
+/// 该给谁 → 插入」，中间无事务无锁，而数据库侧**没有任何约束**能表达"每租户至多一个
+/// 主域名"——`uk_sys_tenant_domain_domain` 只保证域名全局唯一，
+/// `idx_sys_tenant_domain_tid` 是普通索引。并发 8 个 add 各自读到
+/// `existing_primary = None`、各自判"我是第一个"、各自写 `is_primary='0'`
+/// ⇒ 一个租户落下 6 个主域名（库内取证）。
+///
+/// 危害：主域名是租户默认入口（host→tid 第一跳），多个主域名让解析结果取决于扫描
+/// 顺序；而「设为主域名」按 `is_primary='0'` 降级，会把**所有**主域名一起降级
+/// ⇒ 用户点一次切换，租户入口整体消失。
+///
+/// 判据形态沿用本文件既有范式（并发窗口本身不可复现，但"闸被占时零副作用"可确定造）：
+/// 占住闸 → 同一请求必须 429 且**库里一行都不多** → 释放后对照组必须成功。
+#[tokio::test]
+async fn test_tenant_domain_add_rejected_while_guard_held() {
+    let ctx = TestContext::new().await;
+    // 自建租户（**不依赖种子数据**）：`add` 要求归属租户存在且未删除，而测试库的
+    // `sys_tenant` 不一定有行——首版写成 `SELECT ... LIMIT 1` 直接 panic 在
+    // `夹具行必须存在`（b451 实测）。显式给定 tenant_id 也顺便让锁键可预测。
+    const TID: i64 = 9451;
+    ctx.state
+        .db
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "INSERT INTO sys_tenant (tenant_id, tenant_code, tenant_name, dept_id, contact_name, \
+             contact_phone, contact_email, account_count, status, del_flag, create_time, update_time) \
+             VALUES (9451, 'it_b451dom', 'b451 域名闸租户', 9451, '联系人', '13800000000', \
+             'b451@example.com', 0, '0', '0', datetime('now'), datetime('now'))"
+                .to_string(),
+        ))
+        .await
+        .expect("播种租户失败");
+    let tid: i64 = TID;
+
+    let count_before: i64 = query_scalar(
+        &ctx,
+        "SELECT COUNT(*) AS v FROM sys_tenant_domain WHERE del_flag <> '2'",
+    )
+    .await;
+
+    let key = crate::common::write_guard::tenant_domain_key(tid);
+    let held = ctx
+        .state
+        .store
+        .lock_acquire(
+            &key,
+            crate::common::write_guard::TENANT_DOMAIN_LOCK_TTL_SECS,
+        )
+        .await
+        .expect("占用闸失败")
+        .expect("首次占用必须成功");
+
+    let (status, body) = ctx
+        .send_raw(raw_req(
+            &ctx,
+            Method::POST,
+            "/system/tenant/domain",
+            Some(serde_json::json!({
+                "tenantId": tid,
+                "domain": "b451-guard-held.example.com",
+                "domainType": "1",
+                "isPrimary": "0",
+            })),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "闸被占用时必须 429，实际 body={body}"
+    );
+    assert_eq!(
+        body["code"].as_i64(),
+        Some(429),
+        "业务码必须同步为 429: {body}"
+    );
+
+    let count_blocked: i64 = query_scalar(
+        &ctx,
+        "SELECT COUNT(*) AS v FROM sys_tenant_domain WHERE del_flag <> '2'",
+    )
+    .await;
+    assert_eq!(
+        count_blocked, count_before,
+        "被拒的 add 不得产生任何写入（半截写入比不做更糟）"
+    );
+
+    // 对照组：释放闸后同一请求必须生效——否则"闸永远拒绝"也能让上面的 429 断言变绿
+    ctx.state
+        .store
+        .lock_release(&held)
+        .await
+        .expect("释放闸失败");
+    let (status2, body2) = ctx
+        .send_raw(raw_req(
+            &ctx,
+            Method::POST,
+            "/system/tenant/domain",
+            Some(serde_json::json!({
+                "tenantId": tid,
+                "domain": "b451-guard-released.example.com",
+                "domainType": "1",
+                "isPrimary": "0",
+            })),
+        ))
+        .await;
+    assert_eq!(
+        status2,
+        StatusCode::OK,
+        "释放闸后必须成功（否则这条锁测的是「恒拒绝」）: {body2}"
+    );
+    let count_after: i64 = query_scalar(
+        &ctx,
+        "SELECT COUNT(*) AS v FROM sys_tenant_domain WHERE del_flag <> '2'",
+    )
+    .await;
+    assert_eq!(
+        count_after,
+        count_before + 1,
+        "对照组必须真的插入一行（+1）"
+    );
+}
+
+/// b451 反向控制：闸键必须按**租户**分片，不能全局一把。
+///
+/// 若某次重构把 `tenant_domain_key(tid)` 写成常量键，跨租户的域名新增会互相 429
+/// ——用户看不出原因（另一个租户在改自己的域名，凭什么我这边失败）。这条直接钉
+/// 键生成函数的分片性，成本零、可完全证伪。
+#[test]
+fn test_tenant_domain_key_is_sharded_by_tenant() {
+    let a = crate::common::write_guard::tenant_domain_key(7);
+    let b = crate::common::write_guard::tenant_domain_key(8);
+    let a2 = crate::common::write_guard::tenant_domain_key(7);
+    assert_ne!(a, b, "不同租户必须落在不同键上（否则跨租户互相阻塞）");
+    assert_eq!(a, a2, "同一租户必须稳定映射到同一键（否则闸形同虚设）");
+    assert!(a.contains("tenant:domain:"), "键族前缀必须可辨识，实际={a}");
+}
