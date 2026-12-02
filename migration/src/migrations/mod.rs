@@ -141,3 +141,4 @@ pub mod m20261129_000001_order_num_clamp;
 pub mod m20261129_000002_tenant_index_backfill;
 pub mod m20261201_000001_user_phone_canonicalize;
 pub mod m20261201_000002_recycle_menu;
+pub mod m20261202_000001_menu_icon_typo_fix;

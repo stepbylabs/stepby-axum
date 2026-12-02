@@ -746,12 +746,21 @@ mod data_migration_fallback_lock_tests {
     const CUTOFF: &str = "m20261201_000001";
 
     /// `(迁移名, 启动兜底函数名；`""` = 显式判定为纯迁移)`
-    const REGISTER: &[(&str, &str)] = &[(
-        // 手机号存量归一：`country_code='86'` 与 `+86…` 撑破 varchar(11)。
-        // 兜底函数与迁移共用 `mig::backfill_statements()`（单一事实源）。
-        "m20261201_000001_user_phone_canonicalize",
-        "ensure_user_phone_canonicalized",
-    )];
+    const REGISTER: &[(&str, &str)] = &[
+        (
+            // 手机号存量归一：`country_code='86'` 与 `+86…` 撑破 varchar(11)。
+            // 兜底函数与迁移共用 `mig::backfill_statements()`（单一事实源）。
+            "m20261201_000001_user_phone_canonicalize",
+            "ensure_user_phone_canonicalized",
+        ),
+        (
+            // b448：菜单图标拼写修正（histroy → history）。
+            // 兜底与迁移共用同一张 `MENU_ICON_TYPO_FIXES` 表；存量库不跑 Migrator::up，
+            // 没有这条兜底就永远带着错名（前端每次渲染都记一条"未知图标名"警告）。
+            "m20261202_000001_menu_icon_typo_fix",
+            "fix_menu_icon_typos",
+        ),
+    ];
 
     /// 取"非 `down()` 部分"：到 `async fn down(` 为止（找不到就整篇）。
     ///

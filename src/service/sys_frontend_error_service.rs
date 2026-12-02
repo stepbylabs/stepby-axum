@@ -25,6 +25,17 @@ use crate::repository::sys_frontend_error::SysFrontendErrorRepository;
 // ==================== 字段长度上限（防前端上报超大内容撑爆库） ====================
 
 const MAX_ITEMS_PER_REPORT: usize = 100;
+/// 同一 `(level, source, message)` 在**单次批量**内的落库上限（b448）。
+///
+/// 立案：真机存量库出现过单条
+/// `Resource load failed: IMG .../profile-*.webp` 累积 **64218 行**、单秒 350 行
+/// 的自激上报（前端回退守卫失效导致无限重试，见 b448 的前端修复）。
+/// 前端已加按 URL 的去重，但上报是**客户端行为**：旧版本客户端、被篡改的页面、
+/// 脚本刷接口都能绕过。服务端必须有一道自己的闸。
+///
+/// 取 1 而不是"每批 N 条"：同一批里同一条消息重复出现，语义上就是"同一个事件被
+/// 重试了 N 次"，落一条足够定位；保留 `count` 语义交给统计侧（按行聚合）。
+const MAX_IDENTICAL_PER_REPORT: usize = 1;
 const MAX_NAME_LEN: usize = 255;
 const MAX_MESSAGE_LEN: usize = 2000;
 const MAX_STACK_LEN: usize = 8000;
@@ -260,6 +271,31 @@ pub struct SysFrontendErrorService {
     repo: SysFrontendErrorRepository,
 }
 
+/// 同批内按 `(level, source, message)` 去重（b448），最多保留 `MAX_IDENTICAL_PER_REPORT` 条。
+///
+/// 抽成纯函数是为了能被单测直接钉住——藏在 async 方法体里就只能靠集成测试，
+/// 而这类"兜底闸"恰恰最容易在重构时被顺手删掉且无人发现。
+///
+/// 归一化口径与落库侧一致：`level`/`source`/`message` 都 `trim` 后比较
+/// （客户端可能带尾随空白导致同一事件被当成两条）。
+pub(crate) fn dedupe_identical(items: Vec<FrontendErrorItem>) -> Vec<FrontendErrorItem> {
+    let mut seen: std::collections::HashMap<(String, String, String), usize> =
+        std::collections::HashMap::new();
+    items
+        .into_iter()
+        .filter(|it| {
+            let key = (
+                it.level.trim().to_string(),
+                it.source.trim().to_string(),
+                it.message.as_deref().unwrap_or("").trim().to_string(),
+            );
+            let n = seen.entry(key).or_insert(0);
+            *n += 1;
+            *n <= MAX_IDENTICAL_PER_REPORT
+        })
+        .collect()
+}
+
 impl SysFrontendErrorService {
     pub fn new(db: DatabaseConnection) -> Self {
         Self {
@@ -275,6 +311,13 @@ impl SysFrontendErrorService {
         tenant_id: i64,
     ) -> Result<u64, ServiceError> {
         let items: Vec<FrontendErrorItem> = items.into_iter().take(MAX_ITEMS_PER_REPORT).collect();
+        if items.is_empty() {
+            return Ok(0);
+        }
+        // b448：同批内按 (level, source, message) 去重，最多保留 MAX_IDENTICAL_PER_REPORT 条。
+        // 这是服务端对"客户端自激上报"的兜底闸——前端去重（按资源 URL、一小时一条）
+        // 只对**新版本客户端**生效，旧客户端仍可能把同一句错误刷成几万行。
+        let items = dedupe_identical(items);
         if items.is_empty() {
             return Ok(0);
         }
@@ -565,6 +608,101 @@ impl SysFrontendErrorService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// b448：同批内同一事件的重复上报必须被折叠。
+    ///
+    /// 立案：存量库曾出现单条资源错误累积 64218 行（前端回退守卫失效导致自激）。
+    /// 前端已修，但服务端必须有独立闸——旧客户端/脚本不受前端代码约束。
+    #[test]
+    fn identical_items_in_one_batch_are_collapsed() {
+        let mk = |msg: &str, level: &str| FrontendErrorItem {
+            level: level.to_string(),
+            source: "resource".to_string(),
+            name: None,
+            message: Some(msg.to_string()),
+            stack: None,
+            page_url: None,
+            user_agent: None,
+            device_type: None,
+            view_width: None,
+            view_height: None,
+            value: None,
+        };
+        let input = vec![
+            mk("Resource load failed: IMG /a.webp", "warning"),
+            mk("Resource load failed: IMG /a.webp", "warning"),
+            mk("Resource load failed: IMG /a.webp", "warning"),
+            mk("Resource load failed: IMG /b.webp", "warning"),
+            mk("boom", "error"),
+        ];
+        let out = dedupe_identical(input);
+        // 同一 message 只留 1 条；不同 message 各自保留
+        assert_eq!(out.len(), 3, "实际 {:?}", out.iter().map(|i| i.message.clone()).collect::<Vec<_>>());
+    }
+
+    /// 归一化口径：尾随空白不得让同一事件被当成两条（否则闸形同虚设）。
+    #[test]
+    fn dedupe_ignores_surrounding_whitespace() {
+        let mk = |msg: &str| FrontendErrorItem {
+            level: " warning ".to_string(),
+            source: " resource ".to_string(),
+            name: None,
+            message: Some(msg.to_string()),
+            stack: None,
+            page_url: None,
+            user_agent: None,
+            device_type: None,
+            view_width: None,
+            view_height: None,
+            value: None,
+        };
+        let out = dedupe_identical(vec![mk("x"), mk("x  "), mk(" x")]);
+        assert_eq!(out.len(), 1);
+    }
+
+    /// 不同 level/source 的同一句话不算重复（error 与 warning 是两个事实）。
+    #[test]
+    fn dedupe_key_includes_level_and_source() {
+        let mk = |level: &str, source: &str| FrontendErrorItem {
+            level: level.to_string(),
+            source: source.to_string(),
+            name: None,
+            message: Some("same".to_string()),
+            stack: None,
+            page_url: None,
+            user_agent: None,
+            device_type: None,
+            view_width: None,
+            view_height: None,
+            value: None,
+        };
+        let out = dedupe_identical(vec![
+            mk("error", "global"),
+            mk("warning", "global"),
+            mk("error", "api"),
+        ]);
+        assert_eq!(out.len(), 3);
+    }
+
+    /// 空批与单条批不变形。
+    #[test]
+    fn dedupe_handles_degenerate_batches() {
+        assert!(dedupe_identical(vec![]).is_empty());
+        let one = vec![FrontendErrorItem {
+            level: "error".to_string(),
+            source: "global".to_string(),
+            name: None,
+            message: Some("only".to_string()),
+            stack: None,
+            page_url: None,
+            user_agent: None,
+            device_type: None,
+            view_width: None,
+            view_height: None,
+            value: None,
+        }];
+        assert_eq!(dedupe_identical(one).len(), 1);
+    }
 
     /// `exclude_source` 归一化：只留白名单、去重、容忍空白与大小写。
     ///

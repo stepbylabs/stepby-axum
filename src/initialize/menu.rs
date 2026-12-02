@@ -199,6 +199,46 @@ pub(crate) async fn menu_icon_startup_audit(db: &DatabaseConnection) {
             "启动期菜单图标对账：存在精灵图未登记的图标名（侧边栏留空白，SvgIcon 已回退到 component 兜底；请修数据或补 sprite）"
         );
     }
+    let _ = db;
+}
+
+/// 已知拼写修正表（b448）。与 `migration/src/migrations/m20261202_000001_menu_icon_typo_fix.rs`
+/// 的 `ICON_TYPO_FIXES` **同源**：这里用于启动兜底（存量库不跑迁移），那边用于迁移。
+///
+/// 为什么要两处：本仓两条建库路径（`Migrator::up` 与 `initialize::run` 兜底）都必须
+/// 拿到修正后的数据，只修一条路径就是"换个部署方式缺陷复现"。
+const MENU_ICON_TYPO_FIXES: &[(&str, &str)] = &[("histroy", "history")];
+
+/// 启动兜底：把存量库里拼错的菜单图标名改正（幂等，只更新仍为错名的行）。
+///
+/// 与 `menu_icon_startup_audit` 的区别：审计只 WARN 不修；本函数**真的修数据**，
+/// 因为错名会让前端每渲染一次就记一条"未知图标名"警告（实测进错误角标）。
+/// 失败只 WARN——自检/治理不得阻断启动（与同模块其余 `ensure_*` 口径一致）。
+pub(crate) async fn fix_menu_icon_typos(db: &DatabaseConnection) {
+    for (bad, good) in MENU_ICON_TYPO_FIXES {
+        let sql = format!("UPDATE sys_menu SET icon = '{good}' WHERE icon = '{bad}'");
+        match db.execute_raw(Statement::from_string(db.get_database_backend(), sql)).await {
+            Ok(res) => {
+                let n = res.rows_affected();
+                if n > 0 {
+                    tracing::info!(
+                        target: "menu_icon_audit",
+                        fixed = n,
+                        from = bad,
+                        to = good,
+                        "启动兜底：已修正拼错的菜单图标名"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "menu_icon_audit",
+                    error = %e,
+                    "启动兜底：菜单图标名修正失败（不阻断启动，下次启动重试）"
+                );
+            }
+        }
+    }
 }
 
 /// 幂等确保 AI 助手菜单就绪（NL2SQL v4.1，menu_id 4100 顶级 C 菜单，perms `ai:chat`）。
@@ -1418,6 +1458,44 @@ pub(crate) async fn ensure_dead_config_keys_retired(db: &DatabaseConnection) -> 
 #[cfg(test)]
 mod menu_icon_audit_tests {
     use super::*;
+
+    /// b448：拼写修正表必须指向**真实存在的**图标，且不得留下"改了也不存在"的死条目。
+    ///
+    /// 立的案：`histroy` → `history` 的修正若把名字改成一个同样不存在的图标，
+    /// 前端警告会从"未知图标 histroy"变成"未知图标 history"，缺陷只是换了个名字。
+    /// 这条判据把"修正目标必须合法"钉住。
+    #[test]
+    fn typo_fixes_point_to_real_sprite_icons() {
+        let allowed: BTreeSet<&str> = SPRITE_ICON_NAMES.iter().copied().collect();
+        assert!(!MENU_ICON_TYPO_FIXES.is_empty(), "修正表为空 ⇒ 判据失效");
+        for (bad, good) in MENU_ICON_TYPO_FIXES {
+            assert_ne!(bad, good, "错名与正确名相同（无意义条目）");
+            assert!(
+                allowed.contains(good),
+                "修正目标 `{good}` 不在精灵图快照里 —— 改了也还是未知图标"
+            );
+            assert!(
+                !allowed.contains(bad),
+                "错名 `{bad}` 竟然在精灵图里 —— 说明修正表条目已过期"
+            );
+        }
+    }
+
+    /// 修正表必须与迁移 crate 同源（全新库走 `Migrator::up`，不跑本启动兜底）。
+    ///
+    /// 只修一侧 = 换个部署方式缺陷复现，正是 AGENTS 铁律 3「同一判据的其它副本」。
+    #[test]
+    fn typo_fixes_match_migration_crate() {
+        let mig = include_str!("../../migration/src/migrations/m20261202_000001_menu_icon_typo_fix.rs");
+        for (bad, good) in MENU_ICON_TYPO_FIXES {
+            let needle = format!("(\"{bad}\", \"{good}\")");
+            assert!(
+                mig.contains(&needle),
+                "迁移 crate 缺条目 {needle} —— 全新库不会修正"
+            );
+        }
+    }
+
 
     #[test]
     fn sprite_snapshot_has_full_coverage_and_must_hits() {
