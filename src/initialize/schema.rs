@@ -1277,20 +1277,40 @@ pub(crate) async fn ensure_builtin_dict_label_en(db: &DatabaseConnection) -> any
     let backend = db.get_database_backend();
     let mut filled_null = 0u64;
     let mut retranslated = 0u64;
+    let mut cross_type_fixed = 0u64;
     for row in governance::BUILTIN_DICT_ROWS {
         // 两类分开写两条 UPDATE，而不是一条合并条件 + 事后回查：
         // ① 事后回查要解一次 `dict_label`，解码失败只能折成默认值——而"折成默认值"
         //    正是本仓明令禁止的形态（`raw_sql_decoding_must_not_fold_errors` 当场抓出，
         //    b439 实测）；② 计数本来就由 `rows_affected()` 直接给出，不需要回查。
         // 两类条件互斥（一行不可能同时 IS NULL 且 = dict_label），顺序不影响结果。
+        //
+        // ## ⚠ 定位键必须是 `(dict_type, dict_value)`，不是 `dict_code`（b446 主案 B）
+        //
+        // 这一段原先按 `dict_code` 定位，而 `dict_code` 是**历史分配、各库不同**的主键。
+        // 真机上两种破损同时存在：
+        //
+        // 1. **打错行**：老库 `sys_normal_disable` 的「正常」是 `dict_code=1`，
+        //    而注册表 `code=1` 是 `sys_user_sex / 0 / 男 / Male` ⇒ 这条 UPDATE 把
+        //    **`Male`** 写进了「正常」那行。前端 `resolveDictOptions` 是
+        //    `labelEn || labelZh`（非空即采用）⇒ **en-US 界面把「正常」显示成「Male」**。
+        // 2. **打不到**：编号漂移后注册表的 `code` 在库里属于**别的类型**，
+        //    于是本该修正的行永远不命中（真机 `dict_code=1` 的 `dict_label_en`
+        //    至今仍是伪翻译值）。
+        //
+        // 两种破损的共同成因就是"用编号定位语义"。改用 `(dict_type, dict_value)`
+        // 之后：编号漂移不再影响命中，也**结构上不可能串到别的类型**。
+        // 这与 b444 补齐段（按 `(dict_type, value)` 判缺失）是同一个结论——
+        // b444 只改了"判缺失"，漏了"回填英文"这两条，所以修完仍有旧账。
         let null_res = db
             .execute_raw(Statement::from_string(
                 backend,
                 format!(
                     "UPDATE sys_dict_data SET dict_label_en = {} \
-                     WHERE dict_code = {} AND dict_label_en IS NULL",
+                     WHERE dict_type = {} AND dict_value = {} AND dict_label_en IS NULL",
                     sql_text(row.en),
-                    row.code
+                    sql_text(row.dict_type),
+                    sql_text(row.value)
                 ),
             ))
             .await?;
@@ -1301,13 +1321,52 @@ pub(crate) async fn ensure_builtin_dict_label_en(db: &DatabaseConnection) -> any
                 backend,
                 format!(
                     "UPDATE sys_dict_data SET dict_label_en = {} \
-                     WHERE dict_code = {} AND dict_label_en = dict_label",
+                     WHERE dict_type = {} AND dict_value = {} AND dict_label_en = dict_label",
                     sql_text(row.en),
-                    row.code
+                    sql_text(row.dict_type),
+                    sql_text(row.value)
                 ),
             ))
             .await?;
         retranslated += pseudo_res.rows_affected();
+
+        // ## 修正**已经被打错**的行（存量库必需，否则修完还是错的）
+        //
+        // 上面加了 `dict_type` 之后不会再产生新的错值，但**已经被写错的行不会自己好**
+        // （它们现在 `dict_label_en` 既不 NULL、也不等于 `dict_label`，两条 UPDATE 都不命中）。
+        // 判据必须能区分"被打错"与"管理员自己填的"——否则就成了"启动兜底覆盖用户编辑"
+        // （与本文档第 3 条边界冲突）。
+        //
+        // 只认一种精确形状：**该行 `(dict_type, value)` 与注册表一致，但
+        // `dict_label_en` 恰好等于「另一条注册表记录的 en」**，且那条记录属于**别的 dict_type**。
+        // 这是"按 code 串到别的类型"的唯一产物形状；管理员自己填英文不会恰好等于
+        // 另一类型的内置英文（即便是，覆盖成本也远低于"英文界面显示 Male"）。
+        // 逐条按 (type, value) 定位——**不用 dict_code**，与本轮结论同源。
+        for other in governance::BUILTIN_DICT_ROWS {
+            if other.dict_type == row.dict_type || other.en == row.en {
+                continue;
+            }
+            let fix_res = db
+                .execute_raw(Statement::from_string(
+                    backend,
+                    format!(
+                        "UPDATE sys_dict_data SET dict_label_en = {} \
+                         WHERE dict_type = {} AND dict_value = {} AND dict_label_en = {}",
+                        sql_text(row.en),
+                        sql_text(row.dict_type),
+                        sql_text(row.value),
+                        sql_text(other.en)
+                    ),
+                ))
+                .await?;
+            cross_type_fixed += fix_res.rows_affected();
+        }
+    }
+    if cross_type_fixed > 0 {
+        tracing::warn!(
+            fixed = cross_type_fixed,
+            "内置字典英文标签曾被按 dict_code 串到别的类型（b446），已按 (dict_type,value) 修正"
+        );
     }
     if filled_null + retranslated > 0 {
         tracing::info!(
@@ -1907,6 +1966,186 @@ mod b444_tests {
             after.iter().any(|(v, _)| v == "0"),
             "编号冲突导致该档没补上；现有行={:?}",
             all
+        );
+    }
+
+    /// b446 主案 B：英文回填**不得按 `dict_code` 打错行**。
+    ///
+    /// ## 立的案（真机取证）
+    ///
+    /// `ensure_builtin_dict_label_en` 的两条 UPDATE 原先只按 `dict_code` 定位。
+    /// `dict_code` 是历史分配的主键、各库不同：老库里 `sys_normal_disable` 的
+    /// 「正常」是 `dict_code=1`，而注册表 `code=1` 是 `sys_user_sex / 0 / 男 / Male`
+    /// ⇒ 那把 **`Male`** 写进了 `sys_normal_disable / 0 / 正常` 的 `dict_label_en`。
+    /// 前端 `resolveDictOptions` 是 `labelEn || labelZh`（非空即采用），
+    /// 于是 **en-US 界面下「正常」显示成「Male」**。
+    ///
+    /// 这个缺陷是 b444 补字典时引入的：b444 把"判缺失"的键改成了 `(dict_type, value)`，
+    /// **漏改了"回填英文"这两条 UPDATE**——同一个函数里两种定位键并存。
+    #[tokio::test]
+    async fn english_backfill_must_not_cross_dict_type() {
+        let db = migrated().await;
+        // 造出真机那种编号漂移：让 sys_normal_disable 的「正常」占用 dict_code=1
+        // （注册表里 code=1 属于 sys_user_sex 的「男」）。先腾出 1，再把自己的行改成 1。
+        exec(
+            &db,
+            "UPDATE sys_dict_data SET dict_code = 9001 \
+             WHERE dict_type = 'sys_user_sex' AND dict_value = '0'",
+        )
+        .await;
+        exec(
+            &db,
+            "UPDATE sys_dict_data SET dict_code = 1 \
+             WHERE dict_type = 'sys_normal_disable' AND dict_value = '0'",
+        )
+        .await;
+        // 模拟"伪翻译"态：en == zh，让第 2 类条件命中（这是 b444 修复前的真实形态）
+        exec(
+            &db,
+            "UPDATE sys_dict_data SET dict_label_en = dict_label \
+             WHERE dict_type = 'sys_normal_disable' AND dict_value = '0'",
+        )
+        .await;
+
+        ensure_builtin_dict_label_en(&db).await.expect("兜底失败");
+
+        let en: Option<String> = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT dict_label_en FROM sys_dict_data \
+                 WHERE dict_type = 'sys_normal_disable' AND dict_value = '0' \
+                 ORDER BY dict_code LIMIT 1"
+                    .to_string(),
+            ))
+            .await
+            .expect("查询失败")
+            .and_then(|m| m.try_get::<String>("", "dict_label_en").ok());
+        assert_eq!(
+            en.as_deref(),
+            Some("Enabled"),
+            "sys_normal_disable/正常 的英文被写成了 {:?} —— 按 dict_code 打到了 sys_user_sex 那行（en-US 界面会把「正常」显示成 Male）",
+            en
+        );
+        // 对照：别把 sys_user_sex 自己的英文也搞坏
+        let sex_en: Option<String> = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT dict_label_en FROM sys_dict_data \
+                 WHERE dict_type = 'sys_user_sex' AND dict_value = '0'"
+                    .to_string(),
+            ))
+            .await
+            .expect("查询失败")
+            .and_then(|m| m.try_get::<String>("", "dict_label_en").ok());
+        assert_eq!(
+            sex_en.as_deref(),
+            Some("Male"),
+            "sys_user_sex/男 的英文被改坏了"
+        );
+    }
+
+    /// 已被打错的存量行必须**在启动时被修正**（只加 `dict_type` 限定只能防新增，治不了旧账）。
+    #[tokio::test]
+    async fn already_crossed_english_is_repaired() {
+        let db = migrated().await;
+        // 真机现状：sys_normal_disable/0 的 dict_label_en 残留 'Male'
+        exec(
+            &db,
+            "UPDATE sys_dict_data SET dict_label_en = 'Male' \
+             WHERE dict_type = 'sys_normal_disable' AND dict_value = '0'",
+        )
+        .await;
+
+        ensure_builtin_dict_label_en(&db).await.expect("兜底失败");
+
+        let en: Option<String> = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT dict_label_en FROM sys_dict_data \
+                 WHERE dict_type = 'sys_normal_disable' AND dict_value = '0' \
+                 ORDER BY dict_code LIMIT 1"
+                    .to_string(),
+            ))
+            .await
+            .expect("查询失败")
+            .and_then(|m| m.try_get::<String>("", "dict_label_en").ok());
+        assert_eq!(
+            en.as_deref(),
+            Some("Enabled"),
+            "已被打成 'Male' 的存量行没有被修正（只加限定只能防新增，旧账仍在）"
+        );
+    }
+
+    /// 管理员**自己填的**英文不得被启动兜底覆盖（本文档第 3 条边界）。
+    ///
+    /// 这条是反向控制组：交叉修正的判据必须收得足够窄，否则"修 bug"就变成了
+    /// "每次启动覆盖用户编辑"——比原缺陷更糟（字典页的编辑功能形同虚设）。
+    #[tokio::test]
+    async fn admin_written_english_is_not_overwritten() {
+        let db = migrated().await;
+        exec(
+            &db,
+            "UPDATE sys_dict_data SET dict_label_en = 'Normal (custom)' \
+             WHERE dict_type = 'sys_normal_disable' AND dict_value = '0'",
+        )
+        .await;
+
+        ensure_builtin_dict_label_en(&db).await.expect("兜底失败");
+
+        let en: Option<String> = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT dict_label_en FROM sys_dict_data \
+                 WHERE dict_type = 'sys_normal_disable' AND dict_value = '0' \
+                 ORDER BY dict_code LIMIT 1"
+                    .to_string(),
+            ))
+            .await
+            .expect("查询失败")
+            .and_then(|m| m.try_get::<String>("", "dict_label_en").ok());
+        assert_eq!(
+            en.as_deref(),
+            Some("Normal (custom)"),
+            "管理员自己填的英文被启动兜底覆盖了 —— 字典页的编辑功能会形同虚设"
+        );
+    }
+
+    /// **形状锁**：英文回填的两条 UPDATE 必须按 `(dict_type, dict_value)` 定位。
+    ///
+    /// ## 为什么必须有这一条（而不是只靠上面那条行为判据）
+    ///
+    /// 行为判据 `english_backfill_must_not_cross_dict_type` 在"定位键改回 `dict_code`"
+    /// 的变异下**仍然是绿的**（本轮实测）——因为紧随其后的「交叉修正段」也按
+    /// `(dict_type, value)` 定位，它会把 UPDATE 打错的行**顺手修回来**，
+    /// 于是从外部观察到的最终状态一样。
+    ///
+    /// 这是"判据被别的路径抢先修正"的假绿（b370 记录过同形：非法邮箱先被 `garde(email)`
+    /// 拒 ⇒ 用户名判据被掩蔽）。要守住"定位键本身"，只能直接观测源码形状。
+    #[test]
+    fn english_backfill_locates_by_semantic_key() {
+        let src = include_str!("schema.rs");
+        // 切出英文回填函数体（到补齐段开头为止）
+        let start = src
+            .find("pub(crate) async fn ensure_builtin_dict_label_en")
+            .expect("ensure_builtin_dict_label_en 必须存在");
+        let end = src[start..]
+            .find("b444：**补齐注册表里有、库里缺失的字典行**")
+            .expect("补齐段注解必须存在（形状锁的结束锚点）");
+        let body = &src[start..start + end];
+
+        // 两条 UPDATE 都必须带 dict_type 与 dict_value（语义键），且**不得**再出现
+        // `WHERE dict_code = {}` 这种按历史编号定位的写法。
+        assert!(
+            !body.contains("WHERE dict_code = {}"),
+            "英文回填又按 dict_code 定位了 —— 编号漂移会让 UPDATE 打到别的 dict_type 上\
+             （真机：sys_normal_disable/正常 的英文被写成 'Male'）"
+        );
+        let with_type = body
+            .matches("WHERE dict_type = {} AND dict_value = {}")
+            .count();
+        assert_eq!(
+            with_type, 3,
+            "英文回填的两条 UPDATE + 交叉修正必须都按 (dict_type, dict_value) 定位，实测 {with_type} 处"
         );
     }
 }

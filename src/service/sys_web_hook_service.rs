@@ -813,12 +813,32 @@ impl SysWebHookService {
             .collect()
     }
 
-    /// 规范化输入（content_type / timeout / status / event_types）
+    /// 规范化输入（content_type / timeout / status）
+    ///
+    /// ## `status` 必须**受检**（b446）
+    ///
+    /// 此前这里只有 `status.unwrap_or_else(default_enabled_status)` —— 只给默认值，
+    /// **不做值域校验**。而 DTO 侧的 `WebHookAddDto::status` 只有
+    /// `length(chars, min = 1, max = 1)`（只限长度），于是 `"7"` / `"x"` 都能落库。
+    ///
+    /// 后果是**功能性静默失效**，比"颜色不对"严重得多：
+    /// 派发链 `repository::sys_web_hook::find_all_enabled` 只取 `status = '0'`
+    /// （`sys_web_hook.rs:52`），非法值 ⇒ 该回调**永不投递且无任何报错**；
+    /// 管理员在列表里也能看到这个非法值，却没有任何线索说明它为什么不生效。
+    ///
+    /// 这不是"可以用后果轻解释"的边角：**同一文件里 `change_status`（启停接口）
+    /// 有正确的值域闸**（`if status != "0" && status != "1"` → 400），
+    /// 而新增/编辑走的 `normalize` 没有 ⇒ 同一个 `status` 字段两条写入路径、
+    /// 两种校验强度，绕过哪条决定合法与否。
+    ///
+    /// 复用 `ensure_yn_status` 与全仓 88 处同口径（trim 后必须恰为 "0"/"1"），
+    /// 错误文案沿用 `change_status` 的 `error.common.invalid_param` —— 同一字段的错误
+    /// 不能说成两套话。
     fn normalize(
         content_type: &Option<String>,
         timeout: &Option<i32>,
         status: &Option<String>,
-    ) -> (String, i32, String) {
+    ) -> Result<(String, i32, String), ServiceError> {
         let ct = match content_type
             .as_deref()
             .unwrap_or("json")
@@ -831,8 +851,10 @@ impl SysWebHookService {
         let timeout = timeout
             .unwrap_or(default_timeout_secs())
             .clamp(1, MAX_TIMEOUT_SECS as i32);
+        // 值域闸（None 放行 = 走默认值；Some 必须恰为 0/1）
+        crate::common::yn_status::ensure_yn_status("status", status.as_ref())?;
         let status = status.clone().unwrap_or_else(default_enabled_status);
-        (ct, timeout, status)
+        Ok((ct, timeout, status))
     }
 
     // ==================== 回调查配置 CRUD ====================
@@ -946,7 +968,7 @@ impl SysWebHookService {
     ) -> Result<SysWebHookModel, ServiceError> {
         validate(&dto)?;
         let (content_type, timeout_secs, status) =
-            Self::normalize(&dto.content_type, &dto.timeout_secs, &dto.status);
+            Self::normalize(&dto.content_type, &dto.timeout_secs, &dto.status)?;
         let event_types = dto.event_types.unwrap_or_default().trim().to_string();
         if !event_types.is_empty() {
             for ev in event_types.split(',') {
@@ -1058,7 +1080,7 @@ impl SysWebHookService {
             &dto.content_type.clone().or(Some(existing_content_type)),
             &dto.timeout_secs.or(Some(existing_timeout_secs)),
             &dto.status.clone().or(Some(existing_status)),
-        );
+        )?;
         let event_types = dto
             .event_types
             .clone()
@@ -3349,5 +3371,76 @@ mod tests {
         let k2 = crate::common::write_guard::webhook_retry_key(8);
         assert_ne!(k1, k2, "不同日志必须落不同锁键");
         assert!(k1.starts_with("lock:") && k1.contains('7'));
+    }
+
+    /// b446：`normalize` 必须**拒收**非法 status，否则回调静默失效。
+    ///
+    /// ## 立的案
+    ///
+    /// 派发链只取 `status = '0'`（`repository::sys_web_hook::find_all_enabled`，
+    /// `sys_web_hook.rs:52`）。而写入侧的 `normalize` 原先只有
+    /// `status.unwrap_or_else(default_enabled_status)` —— **只给默认值，不校验值域**，
+    /// DTO 侧也只有 `length(chars, min = 1, max = 1)`（只限长度）。
+    /// 于是 `"7"` / `"x"` 都能落库 ⇒ 该回调**永不投递且无任何报错**。
+    ///
+    /// 同一文件里 `change_status`（启停接口）有正确闸（`!= "0" && != "1"` → 400），
+    /// 所以这不是"漏了一处"，而是同一字段两条写入路径两种强度：
+    /// **绕过启停接口走新增/编辑就能写入任意值**。
+    #[test]
+    fn normalize_rejects_out_of_domain_status() {
+        // 非法值一律 400，且错误文案与 change_status 同一条（同一字段不说两套话）
+        for bad in ["7", "x", "2", "", "  ", "01", "true"] {
+            let err = SysWebHookService::normalize(&None, &None, &Some(bad.to_string()))
+                .err()
+                .unwrap_or_else(|| {
+                    panic!("normalize 放行了非法 status {bad:?} —— 该行将永不投递且无报错")
+                });
+            assert_eq!(
+                err.code, 400,
+                "非法 status {bad:?} 应 400（与实际 {err:?} 不符）"
+            );
+        }
+    }
+
+    /// 合法值与缺省必须照常通过（闸不能误伤正常路径）。
+    #[test]
+    fn normalize_accepts_domain_status_and_defaults() {
+        for ok in ["0", "1"] {
+            let (_, _, status) = SysWebHookService::normalize(&None, &None, &Some(ok.to_string()))
+                .unwrap_or_else(|e| panic!("合法 status {ok:?} 被拒：{e:?}"));
+            assert_eq!(status, ok);
+        }
+        // None ⇒ 走默认值（启用），不得因为加了闸就把"未传"也当成非法
+        let (_, _, status) = SysWebHookService::normalize(&None, &None, &None)
+            .expect("未传 status 必须放行走默认值（部分更新依赖这个语义）");
+        assert_eq!(
+            status,
+            default_enabled_status(),
+            "未传 status 的默认值语义被改动"
+        );
+    }
+
+    /// 回归锁：`normalize` 的签名必须返回 `Result`。
+    ///
+    /// 这条防的是"把闸写进去又被顺手改回非受检"——非受检签名下非法值只能被静默接受，
+    /// 而这正是本缺陷的形状。用源码形状断言（`?`/`Result` 无法从调用点反推）。
+    #[test]
+    fn normalize_signature_stays_fallible() {
+        let src = include_str!("sys_web_hook_service.rs");
+        let start = src.find("fn normalize(").expect("normalize 必须存在");
+        // 切到函数体的收尾锚点（`Ok((ct,`）而不是固定字节数：
+        // 正文里常加注释，固定窗口会因为注释变长而漏扫真代码（本判据第一版就这么红过）。
+        let end = src[start..]
+            .find("Ok((ct,")
+            .expect("normalize 必须以 Ok((ct, ...)) 收尾（形状锁的结束锚点）");
+        let body = &src[start..start + end + 8];
+        assert!(
+            body.contains("Result<"),
+            "normalize 必须返回 Result —— 非受检签名等于允许任意 status 落库（b446 缺陷形状）"
+        );
+        assert!(
+            body.contains("ensure_yn_status"),
+            "normalize 必须接线到 ensure_yn_status（全仓 88 处同口径），否则又成一套独立判据"
+        );
     }
 }
