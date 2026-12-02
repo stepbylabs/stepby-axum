@@ -221,10 +221,21 @@ pub async fn acquire_named_lock(
             }
             Ok(None) => {
                 tracing::info!(lock = %key, "{label}写闸被占用，拒绝并发请求");
-                return Err(ServiceError::new(
-                    429,
-                    crate::tr!("error.common.concurrent_conflict"),
-                ));
+                // b452：429 必须带 `Retry-After`。
+                //
+                // 立案：`ServiceError` 早就有 `with_retry_after` 通道（b83 为登录锁定建的），
+                // 前端 `useRetryAfterLock` + `common.retryAfterSeconds` 文案也早已就绪，
+                // 但写闸这条 429 一直**不发头**——用户只看到"请稍后重试"，不知道是 1 秒
+                // 还是 30 秒，多数人会立刻重按（再次 429），或者干脆放弃。
+                //
+                // 这里能给出**准确的**秒数而不是猜：锁的 `ttl_secs` 就是持锁方崩溃时的
+                // 上界，也是本键当前唯一占用的最长剩余时间。语义上等于"最坏情况要等多久"，
+                // 与 `ai/gate.rs` 的 Retry-After 同族（那里用实测均值，这里用 TTL 上界——
+                // 都是**已知事实**，不是估计）。
+                return Err(
+                    ServiceError::new(429, crate::tr!("error.common.concurrent_conflict"))
+                        .with_retry_after(ttl_secs),
+                );
             }
             Err(e) => {
                 tracing::error!(lock = %key, error = %e, "{label}写闸不可用（fail-closed）");
@@ -237,10 +248,12 @@ pub async fn acquire_named_lock(
     }
     // 循环内三条分支都 return，走到这里只可能是常量被改成 0；不 panic（生产码禁裸兜底臂），
     // 按"闸忙"拒绝，保持与 attempt 用尽同一语义。
-    Err(ServiceError::new(
-        429,
-        crate::tr!("error.common.concurrent_conflict"),
-    ))
+    // b452：同样带 `Retry-After`——两条 429 出口必须同契约，否则"带不带头"取决于
+    // 走了哪个分支（同一状态两种响应形状，前端要么都处理要么都不处理）。
+    Err(
+        ServiceError::new(429, crate::tr!("error.common.concurrent_conflict"))
+            .with_retry_after(ttl_secs),
+    )
 }
 
 /// 抢数据集引用闸（b338）：三档语义与 [`acquire_named_lock`] 同口径
@@ -349,7 +362,21 @@ where
     })?;
     let Some(handle) = handle else {
         tracing::info!(lock = key, "写路径互斥闸已被占用，拒绝并发请求");
-        return Err(on_busy());
+        // b452：`Retry-After` 在**唯一收敛点**统一附加，不交给各调用方的 `on_busy` 闭包。
+        //
+        // 立案：`on_busy` 由调用方构造错误，全仓 8 个调用点各写一遍
+        // `ServiceError::new(429, ...)`（sys_dept / op_recording_replay / 上传分片 / 数据集引用 …），
+        // 没有一处带 `Retry-After`。这属于 AGENTS「同一句规则写两遍就有两个严格度」的
+        // 典型案例——要求每个新调用方都记得加，等于把契约押在人的记性上。
+        //
+        // 收敛到这里的语义依据：**只有本函数知道 `ttl_secs`**（调用方闭包拿不到），
+        // 而 TTL 正是"最坏情况要等多久"的已知上界。调用方仍可自行 `.with_retry_after(x)`
+        // 覆盖成更精确的值（后者生效），但"有没有这个头"不再取决于谁写的闭包。
+        let mut err = on_busy();
+        if err.retry_after.is_none() {
+            err = err.with_retry_after(ttl_secs);
+        }
+        return Err(err);
     };
 
     // HeldLock 持有 fencing token：显式 release 与 Drop 兜底都是 CAS（仅匹配才删），
@@ -475,6 +502,48 @@ mod tests {
         assert!(
             !ran.load(std::sync::atomic::Ordering::SeqCst),
             "闸已占用时业务闭包不得执行——否则保护等于不存在"
+        );
+        // b452：闸忙的 429 **必须带 Retry-After**，且值等于传入的 TTL。
+        //
+        // 立案：`on_busy` 闭包由调用方写、全仓 8 个调用点各写一遍
+        // `ServiceError::new(429, ...)`，没有一处带这个头；而前端
+        // `parseRetryAfterSeconds` / `useRetryAfterLock` / `common.retryAfterSeconds`
+        // 文案早已就绪 ⇒ 用户只看到"请稍后重试"，不知道是 1 秒还是 30 秒。
+        // 收敛点设在 `with_write_guard`（只有它知道 ttl_secs），本断言钉住这个契约。
+        assert_eq!(
+            err.retry_after,
+            Some(30),
+            "闸忙 429 必须带 Retry-After=TTL（否则客户端只能盲重试），实际 {:?}",
+            err.retry_after
+        );
+    }
+
+    /// b452：`Retry-After` 由收敛点填默认值，但**调用方可覆盖**成更精确的值。
+    ///
+    /// 为什么需要这条：`ttl_secs` 是"持锁方崩溃"的上界，某些入口知道更准的剩余时间
+    /// （如登录锁定有真实的剩余次数窗口）。若收敛点强行覆写，调用方的精确值会被
+    /// 静默丢弃——正是本项目「同一字段两处赋值，后写覆盖前写」的老形状。
+    #[tokio::test]
+    async fn caller_may_override_retry_after() {
+        let store = test_store().await;
+        let key = dept_tree_key(4);
+        assert!(
+            store.lock_acquire(&key, 30).await.unwrap().is_some(),
+            "预占必须成功"
+        );
+        let err = with_write_guard(
+            &store,
+            &key,
+            30,
+            || ServiceError::new(429, "busy").with_retry_after(7),
+            async { Ok::<_, ServiceError>(()) },
+        )
+        .await
+        .expect_err("闸已占用时必须拒绝");
+        assert_eq!(
+            err.retry_after,
+            Some(7),
+            "调用方显式给出的精确值不得被 TTL 默认值覆盖"
         );
     }
 

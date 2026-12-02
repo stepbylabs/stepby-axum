@@ -35,6 +35,16 @@ import sqlite3
 import urllib.error
 import urllib.request
 
+import sys
+
+# 控制台码页守卫（`scripts/py_console_discipline.py` R2）：源码含中文 ⇒ 必须先切 stdio 编码，
+# 否则 GBK 控制台上第一条中文 print 就抛 UnicodeEncodeError，判据会"红在自己崩了"而不是
+# 红在被测缺陷上。stdout 与 stderr **都要切**（只切 stdout 时 FATAL 仍按 GBK 出去，
+# 父进程按 UTF-8 捕获会 UnicodeDecodeError 并把整段输出变成空串——b337 实测）。
+for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+
 BASE = os.environ.get("BACK_URL", "http://127.0.0.1:8080")
 # 按脚本位置推导库路径（`stepby-axum/scripts/` → `../data/stepby.db`），
 # 不写死绝对路径：换机器/换盘符就失效的路径属可修缺陷（recovery_gap 会报）。

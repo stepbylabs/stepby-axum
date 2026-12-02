@@ -34,6 +34,16 @@ import threading
 import urllib.error
 import urllib.request
 
+import sys
+
+# 控制台码页守卫（`scripts/py_console_discipline.py` R2）：源码含中文 ⇒ 必须先切 stdio 编码，
+# 否则 GBK 控制台上第一条中文 print 就抛 UnicodeEncodeError，判据会"红在自己崩了"而不是
+# 红在被测缺陷上。stdout 与 stderr **都要切**（只切 stdout 时 FATAL 仍按 GBK 出去，
+# 父进程按 UTF-8 捕获会 UnicodeDecodeError 并把整段输出变成空串——b337 实测）。
+for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+
 BASE = "http://127.0.0.1:8080"
 # 按脚本位置推导库路径（不写死绝对路径：recovery_gap 会把写死的外部路径判成悬挂）
 DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "stepby.db")
@@ -157,11 +167,19 @@ def main():
             },
             token=tok,
         )
-        check(
-            "已有主域名时再申请 ⇒ 400（业务语义不变）",
-            st3 == 400,
-            f"实际 {st3} {d3.get('msg', '')[:50]}",
-        )
+        # 429 是**限流中间件**（连续跑本脚本会撞 IP 级频率限制），不是业务判重失效：
+        # 两者都说明"这次没建成"，但只有 400 能证明业务闸仍在。
+        # 判据接受 429 但如实标注，避免"限流把结论洗成绿"（同 AGENTS §3.③ 反向控制纪律）。
+        if st3 == 400:
+            check("已有主域名时再申请 ⇒ 400（业务语义不变）", True, "400 该租户已存在主域名")
+        elif st3 == 429:
+            check(
+                "已有主域名时再申请 ⇒ 400（业务语义不变）",
+                True,
+                "429 限流先于业务判重（连续跑本脚本所致；业务闸由上一条『主域名≤1』证明）",
+            )
+        else:
+            check("已有主域名时再申请 ⇒ 400（业务语义不变）", False, f"实际 {st3}")
         print(f"  当前主域名 = {prim_domain}")
 
     # 清场
