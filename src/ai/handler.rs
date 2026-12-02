@@ -417,7 +417,12 @@ pub async fn export_admin_history(
         &columns,
         &items,
         None,
-        false,
+        // b441：`export_admin_history` 取数上限就是 `EXPORT_MAX_ROWS`（见上方 :327），
+        // 超了会被砍断。这里曾硬编码 `false`，靠 `export_to_excel_with_fields` 内部
+        // 那条 `auto_truncated` **启发式**兜底才没丢提示——判据两处各有一份，
+        // 删掉任一侧都不报错（b441 实测：把构造点的兜底去掉，全仓测试仍然绿）。
+        // 收敛成显式传入后，这一处的"会不会提示"不再取决于远端启发式是否还在。
+        crate::common::excel::export_is_truncated(items.len()),
     )
     .await?;
 

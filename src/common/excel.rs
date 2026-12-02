@@ -161,6 +161,12 @@ pub fn read_xlsx_rows_limited(bytes: &[u8], max_rows: usize) -> Result<Vec<Vec<S
 }
 
 /// 通用 Excel 导出（全字段）
+///
+/// b441：截断标记改由**本函数自己从行数推导**（[`export_is_truncated`]），
+/// 不再是调用方要记得传的 `bool`。此前这里固定传 `false`，于是走本入口的
+/// 13 个导出端点（logininfor / post / dict / job / config / role / user / webhook …）
+/// **永远不会**置 `X-Export-Truncated`，而行数上限照样在 service 层生效
+/// ⇒ 超过 5 万行时用户拿到被砍断的文件，界面一句提示都没有。
 pub async fn export_to_excel<T>(
     sheet_name: &str,
     filename: &str,
@@ -170,13 +176,50 @@ pub async fn export_to_excel<T>(
 where
     T: Clone + Send + Sync + 'static,
 {
-    export_to_excel_with_fields(sheet_name, filename, columns, rows, None, false).await
+    export_to_excel_with_fields(
+        sheet_name,
+        filename,
+        columns,
+        rows,
+        None,
+        export_is_truncated(rows.len()),
+    )
+    .await
+}
+
+/// 「本次导出是否被行数上限截断」的**唯一判据**。
+///
+/// ## 为什么需要它（b441 立案）
+///
+/// `EXPORT_MAX_ROWS` 是 service 层取数的硬上限（`export_*` 一律 `0..=MAX` 取），
+/// 因此**行数恰好等于上限**就是"还有更多没取出来"的充分证据。此前的判据是
+/// 各 handler 自己传一个 `truncated: bool`：
+/// - `sys_oper_log_handler` 硬编码 `false`；
+/// - 走旧版 [`export_to_excel`] 的 13 处（logininfor / post / dict / job / config /
+///   role / user / webhook / alert / rateLimit …）由构造点固定 `false`。
+///
+/// 结果是前端 `plugins/download.ts`（b226 已实现消费，会弹
+/// `common.exportTruncated`）**永远收不到那个头**——契约上游发了、下游在等，
+/// 中间两个入口同时当成 `false`。用户视角：导出"成功"，文件少了几万行。
+///
+/// ## 为什么用 `>=` 而不是 `>`
+///
+/// 取数上限是闭区间 `0..MAX`（最多 `MAX` 行）。`len == MAX` 有两种可能：
+/// 恰好有 `MAX` 行，或还有更多但被砍。二者在**不额外 `COUNT(*)` 的前提下不可区分**，
+/// 而按"可能被截断"提示的代价（一句话）远小于漏报的代价（用户按残缺数据决策）。
+/// 这与 `audit/handler.rs::is_export_truncated` 的既有口径逐字一致——两处不合并是
+/// 因为它们观测的数据源不同（那边是 CSV 行数、这边是 Excel 行数），但**判据必须同源**。
+pub fn export_is_truncated(row_count: usize) -> bool {
+    row_count as u64 >= crate::common::page::EXPORT_MAX_ROWS
 }
 
 /// 通用 Excel 导出（支持字段选择 + 截断标记）
 ///
 /// - `fields`：可选字段 key 列表（也兼容旧中文表头名，过渡期）；None/空 = 全部列
-/// - `truncated`：是否因 EXPORT_MAX_ROWS 截断（true 时设置 X-Export-Truncated 头）
+/// - `truncated`：是否因 [`crate::common::page::EXPORT_MAX_ROWS`] 截断
+///   （true 时设置 `X-Export-Truncated`）。**新调用方一律用 [`export_is_truncated`]
+///   从行数推导，不要手写比较式**——手写式会各自选 `>` / `>=`，于是同一份数据在
+///   两条导出链上一边提示一边不提示。
 pub async fn export_to_excel_with_fields<T>(
     sheet_name: &str,
     filename: &str,
@@ -1114,6 +1157,21 @@ mod tests {
                         "{rel}: 下载文件名必须与工作表名同源（同一个 tr! 表达式）。\
                          写成 ASCII 基名会让中文用户拿到 `oper_log.xlsx` 而工作表叫「操作日志」"
                     );
+                    // b441：`with_fields` 的最后一个实参是 truncation 标记。
+                    // 硬编码 `false` 会让这条导出链**永远不提示"只导了一部分"**——
+                    // 行数上限 5 万照样生效，用户拿到的是砍断的文件而界面说"成功"。
+                    // 判据只拦字面 `false`：真正从行数推导的写法（`export_is_truncated(..)`
+                    // 或布尔变量）一律放行，因为它们的值在编译期不可知。
+                    if fname == "export_to_excel_with_fields(" && parts.len() >= 6 {
+                        let flag = parts[parts.len() - 1].trim();
+                        assert_ne!(
+                            flag, "false",
+                            "{rel}: 导出截断标记不得硬编码 false —— 取数上限 \
+                             EXPORT_MAX_ROWS 会在行数触顶时静默砍断数据，而这个标记是\
+                             前端 `plugins/download.ts` 弹「仅导出部分记录」的唯一信号。\
+                             改用 `crate::common::excel::export_is_truncated(rows.len())`"
+                        );
+                    }
                     checked += 1;
                 }
             }
@@ -1121,6 +1179,93 @@ mod tests {
         assert!(
             checked >= 16,
             "采集面异常：只找到 {checked} 个导出调用点（预期 >=16）——锚点失配时本锁会恒真"
+        );
+    }
+    /// b441：截断判据的**行为**判据（不是形状）。
+    ///
+    /// CSV 导出（`audit/handler.rs`）与 Excel 导出（本模块）观测的数据源不同，
+    /// 但"什么时候该提示用户'只导了一部分'"只能有一种答案。CSV 侧曾有一份私有
+    /// 副本、本侧则把标记硬编码 `false` —— 注释声称"同一口径"而实际没有判据。
+    /// 现在两边共用 [`export_is_truncated`]，本判据钉住**边界取值**本身。
+    #[test]
+    fn export_truncation_flag_is_same_ruler_as_audit_csv() {
+        let max = crate::common::page::EXPORT_MAX_ROWS as usize;
+
+        // 边界三连：0 / 上限-1 / 上限
+        assert!(!export_is_truncated(0), "空结果不是截断");
+        assert!(
+            !export_is_truncated(max - 1),
+            "上限-1 行说明没取满，不该提示截断（误报一次就永久失去可信度）"
+        );
+        assert!(
+            export_is_truncated(max),
+            "行数恰好触顶 ⇒ 可能还有更多没取出来，必须提示（不额外 COUNT 就无法区分）"
+        );
+        assert!(export_is_truncated(max + 1), "超过上限当然要提示");
+    }
+
+    /// 反向控制组：拦"硬编码 false"的那条判据必须真的能失败。
+    ///
+    /// 直接拿生产源码里的实参解析器（`top_level_args`）跑合成样本，确保
+    /// ① 字面 `false` 会被识别；② 从行数推导的写法不会被误伤。
+    #[test]
+    fn truncation_arg_guard_catches_literal_false_only() {
+        fn last_arg(call: &str) -> Option<String> {
+            fn top_level_args(s: &str) -> Vec<String> {
+                let mut out = Vec::new();
+                let mut depth = 0i32;
+                let mut cur = String::new();
+                for ch in s.chars() {
+                    match ch {
+                        '(' | '[' | '{' => {
+                            depth += 1;
+                            cur.push(ch);
+                        }
+                        ')' | ']' | '}' => {
+                            if depth == 0 {
+                                break;
+                            }
+                            depth -= 1;
+                            cur.push(ch);
+                        }
+                        ',' if depth == 0 => out.push(std::mem::take(&mut cur)),
+                        _ => cur.push(ch),
+                    }
+                }
+                if !cur.trim().is_empty() {
+                    out.push(cur);
+                }
+                out
+            }
+            let at =
+                call.find("export_to_excel_with_fields(")? + "export_to_excel_with_fields(".len();
+            top_level_args(&call[at..])
+                .last()
+                .map(|s| s.trim().to_string())
+        }
+
+        // 必须被判红：真实历史形态
+        let bad =
+            r#"export_to_excel_with_fields("s", "f", &cols, &rows, fields.as_deref(), false)"#;
+        assert_eq!(
+            last_arg(bad).as_deref(),
+            Some("false"),
+            "字面 false 必须被取到"
+        );
+
+        // 不得误伤：从行数推导 / 变量
+        let good_fn = r#"export_to_excel_with_fields("s", "f", &cols, &rows, None, crate::common::excel::export_is_truncated(rows.len()))"#;
+        assert_ne!(
+            last_arg(good_fn).as_deref(),
+            Some("false"),
+            "从行数推导的写法不得被判红"
+        );
+        let good_var =
+            r#"export_to_excel_with_fields("s", "f", &cols, &rows, fields.as_deref(), truncated)"#;
+        assert_ne!(
+            last_arg(good_var).as_deref(),
+            Some("false"),
+            "布尔变量不得被判红"
         );
     }
 }

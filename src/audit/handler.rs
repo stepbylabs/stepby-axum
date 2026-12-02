@@ -179,9 +179,15 @@ pub async fn export(
     Ok(response)
 }
 
-/// 导出是否被行数上限截断（纯函数，便于对上限边界做双向断言）
+/// 导出是否被行数上限截断。
+///
+/// b441：**判据本体已收敛到 [`crate::common::excel::export_is_truncated`]**。
+/// 此前这里有一份私有副本、`common/excel.rs` 侧则把标记硬编码 `false`——注释写着
+/// "与 xlsx 导出同一口径"，而 xlsx 那边根本没有判据。同一个问题在两条链上
+/// 各自的答案，正是"调一个改不到另一个"的典型形态。现在保留本函数只为
+/// 本模块的调用点读起来短，**实现必须是转调，不得再写一份比较式**。
 fn is_export_truncated(row_count: usize) -> bool {
-    row_count as u64 >= crate::common::page::EXPORT_MAX_ROWS
+    crate::common::excel::export_is_truncated(row_count)
 }
 
 /// 纯十进制数值形态（可选符号 + 整数/小数 + 可选指数）。

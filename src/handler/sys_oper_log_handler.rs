@@ -430,13 +430,18 @@ pub async fn export(
         },
     ];
 
+    // b441：此前这里硬编码 `false` —— `export_oper_logs` 取数上限是
+    // `EXPORT_MAX_ROWS`（5 万），超过就砍断，而截断标记恒 false ⇒ 前端
+    // `plugins/download.ts`（b226 已实现消费 `X-Export-Truncated`）永远弹不出
+    // 「仅导出部分记录」的警告，用户按残缺数据决策。判据取共享函数，别手写比较式。
+    let truncated = crate::common::excel::export_is_truncated(rows.len());
     let resp = match export_to_excel_with_fields(
         &crate::tr!("excel.sheet.oper_log"),
         &crate::tr!("excel.sheet.oper_log"),
         &columns,
         &rows,
         fields.as_deref(),
-        false,
+        truncated,
     )
     .await
     {
