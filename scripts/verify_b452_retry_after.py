@@ -128,14 +128,38 @@ def main():
     for t in ts:
         t.join()
 
-    busy = [(i, v) for i, v in results.items() if v[0] == 429]
-    print(f"  {N} 并发：成功 {N - len(busy)} / 429 {len(busy)}")
-    check("并发确实触发了至少一个 429", bool(busy), f"429 数 = {len(busy)}")
+    # 429 有两个来源，**必须分开判**（b453 实测：两者会同时出现）：
+    #  ① 写闸 `with_write_guard` —— 文案「另一次操作正在进行中」+ Retry-After = 闸 TTL(30)
+    #  ② 限流中间件 `rate_limit`   —— 文案「请求过于频繁」+ Retry-After = 按令牌补充速率算出
+    #                                的剩余秒数（实测 1~5 秒，与本脚本的 TTL 无关）
+    # 首版把两者混成一个集合，多跑几次撞上限流就报「值不等于 30」⇒ 假红。
+    # 判据只对**写闸**那批断言 TTL，对限流那批只断言"有头且是正整数"。
+    all_429 = [(i, v) for i, v in results.items() if v[0] == 429]
+
+    def is_gate(item) -> bool:
+        msg = item[1][1].get("msg") or ""
+        return "正在进行" in msg or "另一次操作" in msg
+
+    busy = [it for it in all_429 if is_gate(it)]
+    throttled = [it for it in all_429 if not is_gate(it)]
+    print(
+        f"  {N} 并发：成功 {N - len(all_429)} / 写闸 429 {len(busy)} / 限流 429 {len(throttled)}"
+    )
+    check("并发确实触发了至少一个 429", bool(all_429), f"429 数 = {len(all_429)}")
+    check(
+        "其中至少有一个来自写闸（否则本轮测的不是写闸）",
+        bool(busy),
+        f"写闸 {len(busy)} / 限流 {len(throttled)}",
+    )
+
+    # 限流那批也必须带头（同一条契约，只是数值来源不同）
+    thr_missing = [i for i, (_, _, h) in throttled if not h.get("retry-after")]
+    check("限流 429 也必须带 Retry-After", not thr_missing, f"缺头: {thr_missing}")
 
     if busy:
         # 逐个检查（不同请求可能一个带一个不带——那才是真缺陷）
         missing = [i for i, (_, _, h) in busy if not h.get("retry-after")]
-        check("所有 429 响应都带 Retry-After", not missing, f"缺头: {missing}")
+        check("所有写闸 429 都带 Retry-After", not missing, f"缺头: {missing}")
 
         vals = {}
         for i, (_, _, h) in busy:
@@ -172,6 +196,22 @@ def main():
         )
     ):
         req(f"/system/tenant/domain/{did}", "DELETE", token=tok)
+
+    # b453：**物理清除**探针行。域名删除是软删 + 改名（回收站语义，正确设计），
+    # 但验证脚本每跑一次就留一批 `*_deleted_<id>` 垃圾（b451/b452 累计实测 32 行）。
+    # 只删本脚本前缀，绝不碰用户或其它用例的数据。
+    wiped = con.execute(
+        "DELETE FROM sys_tenant_domain WHERE domain LIKE ?", (PREFIX + "%",)
+    ).rowcount
+    con.commit()
+    left = con.execute(
+        "SELECT COUNT(*) FROM sys_tenant_domain WHERE domain LIKE ?", (PREFIX + "%",)
+    ).fetchone()[0]
+    check(
+        "探针行已物理清除（不留 *_deleted_ 垃圾）",
+        left == 0,
+        f"本次清除 {wiped} 行，残余 {left}",
+    )
 
     print(f"\n=== FAILED: {len(failures)} ===")
     return 0 if not failures else 1

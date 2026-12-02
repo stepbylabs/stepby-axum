@@ -197,6 +197,27 @@ def main():
     ).fetchone()[0]
     check("清场后行数回到基线", after == before, f"before={before} after={after}")
 
+    # b453：**物理清除**探针行。
+    #
+    # 立案：域名删除是**软删 + 改名**（`remove` 把 `domain` 改成 `domain_deleted_<id>`
+    # 来释放全局唯一索引），这是回收站语义的正确设计，不改它。但验证脚本每跑一次
+    # 就在库里落一批 `*_deleted_<id>` 垃圾——b451/b452 两轮累计留下 32 行（实测）。
+    # 这是 AGENTS「测试自己写出来的终态要自己收」的形态：API 只能软删，脚本补一刀硬删。
+    #
+    # 只删**本脚本命名前缀**的行：绝不碰用户或其它用例的数据。
+    wiped = con.execute(
+        "DELETE FROM sys_tenant_domain WHERE domain LIKE ?", (PREFIX + "%",)
+    ).rowcount
+    con.commit()
+    left = con.execute(
+        "SELECT COUNT(*) FROM sys_tenant_domain WHERE domain LIKE ?", (PREFIX + "%",)
+    ).fetchone()[0]
+    check(
+        "探针行已物理清除（不留 *_deleted_ 垃圾）",
+        left == 0,
+        f"本次清除 {wiped} 行，残余 {left}",
+    )
+
     print(f"\n=== FAILED: {len(failures)} ===")
     return 0 if not failures else 1
 

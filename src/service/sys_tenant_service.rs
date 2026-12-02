@@ -935,6 +935,20 @@ impl SysTenantService {
 
     /// 租户列表（租户表为事实源；tenant_scope=Some(tid) 时仅返回本租户，
     /// 防止只读权限跨租户窥探租户名录）
+    ///
+    /// b453：本端点**不分页**（前端租户页没有分页器，租户数在管理端语义上是个短名单），
+    /// 因此历史上直接 `.all()` ——全仓唯一一处"用户可见的全量列表且无任何上限"。
+    ///
+    /// 为什么必须补上限：`build_vos` 对每条租户都要做 3 次 `IN (…)` 批查 + 1 次
+    /// `GROUP BY` 用户数，成本随行数线性涨。租户数一旦到千级，单次请求会把整表读进内存
+    /// 并放大 4 倍查询量，而调用方连"被截断了"都无从得知（响应里没有 total，
+    /// 前端也无从判断）。这与导出族的口径不一致——那里有 `EXPORT_MAX_ROWS` 兜底
+    /// **且**回 `X-Export-Truncated` 让截断可见。
+    ///
+    /// 取 `EXPORT_MAX_ROWS`（50_000）而不是 `MAX_PAGE_SIZE`（100）：本端点语义是"看全量"，
+    /// 与导出同族；拿分页上限来钳它等于把"租户超过 100 个就看不全"焊进业务。
+    /// 超限时按主键升序截断（排序本就是 `tenant_id ASC`），保证**同一批**租户总是被返回，
+    /// 不会因排序抖动让不同请求看到不同的子集。
     pub async fn list(
         &self,
         q: TenantQueryDto,
@@ -953,8 +967,18 @@ impl SysTenantService {
         }
         let tenants = query
             .order_by_asc(TenantColumn::TenantId)
+            .limit(crate::common::page::EXPORT_MAX_ROWS)
             .all(self.db())
             .await?;
+        // 命中上限时留一条可归因的日志：这是"数据比预期多"的唯一信号
+        // （响应体里没有 total，前端看不出被截断；不打日志就永远没人会知道）。
+        if tenants.len() as u64 >= crate::common::page::EXPORT_MAX_ROWS {
+            tracing::warn!(
+                rows = tenants.len(),
+                limit = crate::common::page::EXPORT_MAX_ROWS,
+                "租户列表命中全量上限，已按 tenant_id 升序截断（其余租户需按名称/编码筛选后查看）"
+            );
+        }
         self.build_vos(tenants).await
     }
 
@@ -3351,6 +3375,88 @@ pub(crate) async fn converge_tenant_role_menus_conn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// b453 全仓形状锁：**用户可见的无分页全量列表必须声明上限**。
+    ///
+    /// 立案：`SysTenantService::list` 是 `pub async fn list(..) -> Result<Vec<TenantVo>, _>`
+    /// 且直接 `.all()` ——全仓唯一一处"返回全量 Vo 列表却无任何 limit"的端点。租户数
+    /// 一旦到千级，`build_vos` 的 3 次 `IN` + 1 次 `GROUP BY` 会被放大到不可接受，
+    /// 而响应里没有 total、前端也无从得知被截断（连"数据不全"这个事实都看不见）。
+    ///
+    /// 本锁扫**全部** service 文件：凡是返回 `Vec<XxxVo>` 的 `pub async fn`，其函数体
+    /// 若出现 `.all(` 就必须同时出现 `.limit(` 或 `LIMIT `（或走分页 DTO 的 `page.limit()`）。
+    /// 这样新增列表端点时不会因为"忘了这条纪律"再漏一次——不靠记性。
+    ///
+    /// 采集面自检：必须扫到足够多的文件且命中本文件，否则目录一错这条锁就恒绿。
+    #[test]
+    fn every_vo_list_endpoint_declares_a_row_cap() {
+        use std::fs;
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/service");
+        let mut offenders: Vec<String> = Vec::new();
+        let mut scanned = 0usize;
+        let mut saw_tenant = false;
+        for entry in fs::read_dir(dir).expect("service 目录必须可读") {
+            let path = entry.expect("目录项可读").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            scanned += 1;
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == "sys_tenant_service.rs" {
+                saw_tenant = true;
+            }
+            let src = fs::read_to_string(&path).expect("源文件可读");
+            // 只看生产段：`#[cfg(test)]` 之后的内容不是产品代码
+            let prod = match src.find("#[cfg(test)]") {
+                Some(i) => &src[..i],
+                None => &src[..],
+            };
+            // 逐个 `pub async fn` 取函数体（到下一个 `pub async fn` 或文件尾）
+            let mut rest = prod;
+            while let Some(pos) = rest.find("pub async fn ") {
+                let after = &rest[pos..];
+                let head_end = match after.find('{') {
+                    Some(i) => i,
+                    None => break,
+                };
+                let head = &after[..head_end];
+                let is_vo_list = head.contains("Result<Vec<")
+                    && head.contains("Vo")
+                    && (head.contains("fn list") || head.contains("fn options"));
+                if is_vo_list {
+                    let body_end = after[1..]
+                        .find("\n    pub async fn ")
+                        .map(|i| i + 1)
+                        .unwrap_or(after.len());
+                    let body = &after[..body_end];
+                    let has_all = body.contains(".all(");
+                    let has_cap = body.contains(".limit(")
+                        || body.contains("LIMIT ")
+                        || body.contains("page.limit()");
+                    if has_all && !has_cap {
+                        let fname = head
+                            .split("fn ")
+                            .nth(1)
+                            .and_then(|s| s.split('(').next())
+                            .unwrap_or("?");
+                        offenders.push(format!("{name}::{fname}"));
+                    }
+                }
+                rest = &rest[pos + "pub async fn ".len()..];
+            }
+        }
+        // 采集面自检：扫到足够多文件 + 命中本文件名（否则目录/后缀一错即恒绿）
+        assert!(
+            scanned >= 40,
+            "采集面过窄（只扫到 {scanned} 个 service 文件）⇒ 路径或后缀写错了？"
+        );
+        assert!(saw_tenant, "采集面必须包含 sys_tenant_service.rs");
+        assert!(
+            offenders.is_empty(),
+            "以下返回 Vo 列表的端点既无 limit 也无分页封顶（数据量增长即打爆内存）：{offenders:?}"
+        );
+    }
+
     // 只有用例需要它：生产码的到期判定已全部收进 `project_runtime_state` 唯一出口
     use crate::common::tenant::TENANT_EXPIRE_GRACE_DAYS;
 
