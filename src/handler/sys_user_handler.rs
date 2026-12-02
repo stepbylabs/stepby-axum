@@ -160,6 +160,41 @@ pub async fn export(
         )
         .await?;
 
+    // b442：性别列。详情页 (`view.vue`) 一直在显示它、新增/编辑表单也收这个字段，
+    // 只有导出把它漏了——"界面有、导出没有"族（与 b439 的 `dict_label_en`、
+    // b440 的 `jobGroup` 同形）。导出是数据交换的载体，少一列意味着下游拿到的人员表
+    // **没有性别**，而用户从界面完全看不出这件事。
+    //
+    // 取字典而不是静态映射：`sys_user_sex` 是可被管理员编辑的展示字典（b439 已给它
+    // 补了英文），写死 `0=>男` 会在字典改名后让导出与界面再次分裂。
+    //
+    // 为什么在这里改写行数据而不是在 `getter` 里查：`ExcelColumn::getter` 是
+    // `for<'a> fn(&'a T) -> CellValue<'a>`（函数指针，捕获不到环境），编译期拿不到字典表
+    // ——b440 的 `jobGroup` 也是这个约束。故导出前一次性 per-row 翻译。
+    //
+    // 字段级权限：隐藏 `sex` 时 `export_users` 通过 `omit_columns` 在 SQL 层就不取该列
+    // ⇒ 这里的 `sex` 是 `None`，翻译后为空单元格。**不会**因为"多导一列"而泄露
+    // 被隐藏的字段。
+    let sex_map = crate::common::excel::dict_label_map(
+        &state.dict_service,
+        "sys_user_sex",
+        crate::common::tenant::tenant_scope(operator.tenant_id()),
+    )
+    .await;
+    let rows: Vec<UserVo> = rows
+        .into_iter()
+        .map(|mut r| {
+            // 未命中回退原始 code（而非空白）：字典里没有这一档时，`0`/`1`/`2`
+            // 比空单元格更可诊断——与 `dict_label_or_code` 的语义逐字一致。
+            r.user.sex = r
+                .user
+                .sex
+                .as_deref()
+                .map(|s| crate::common::excel::dict_label_or_code(&sex_map, s));
+            r
+        })
+        .collect();
+
     let columns = [
         ExcelColumn {
             key: "userId",
@@ -200,6 +235,12 @@ pub async fn export(
             key: "email",
             header: ("邮箱", "Email"),
             getter: |r: &UserVo| CellValue::Text(r.user.email.clone().unwrap_or_default().into()),
+        },
+        ExcelColumn {
+            key: "sex",
+            header: ("性别", "Gender"),
+            // 值已在上方 per-row 翻译进 `r.user.sex`（字典标签，或未命中时的原始 code）
+            getter: |r: &UserVo| CellValue::Text(r.user.sex.clone().unwrap_or_default().into()),
         },
         ExcelColumn {
             key: "status",
@@ -1454,6 +1495,92 @@ mod tests {
         assert!(
             !defective.contains("resolve_import_default_password("),
             "探针形状不得自带合规调用，否则计数器对不上"
+        );
+    }
+}
+
+#[cfg(test)]
+mod b442_export_columns {
+    //! 用户导出列完整性形状锁（b442）。
+    //!
+    //! 缺陷本体：`export` 的列清单里**没有** `sex`，而用户详情页 (`view.vue:78`)
+    //! 一直在显示性别、新增/编辑表单也收这个字段 ⇒ "界面有、导出没有"。
+    //! 导出是数据交换的载体，少一列意味着下游拿到的人员表没有性别，
+    //! 而用户从界面上完全看不出这件事（导出是异步落盘的，没人会去对比少了哪列）。
+    //!
+    //! 为什么用源码判据而不是调用导出函数：真正的取值发生在 `getter` 闭包里，
+    //! 只有把整张表导成 xlsx 再解析才能观测——那需要 DB + 权限 + 文件 IO。
+    //! 这里观测的是**声明面**，与缺陷形态（声明里就没有这一列）严格对应。
+
+    const SRC: &str = include_str!("sys_user_handler.rs");
+
+    /// 取某个 `pub async fn <name>` 的函数体（到下一个顶层 `}` 为止，按大括号配平）。
+    fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
+        let anchor = format!("pub async fn {name}(");
+        let start = src
+            .find(&anchor)
+            .unwrap_or_else(|| panic!("找不到函数 {name} —— 名称变了要同步本判据"));
+        let rest = &src[start..];
+        let open = rest.find('{').expect("函数体缺 {");
+        let mut depth = 0usize;
+        let mut end = None;
+        for (i, c) in rest.char_indices().skip(open) {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        &rest[..end.expect("函数体括号不配平") + 1]
+    }
+
+    /// 性别列必须在，且必须**经字典翻译**而不是静态映射。
+    ///
+    /// 三条缺一不可，且后两条必须观测**同一次调用**：
+    /// - 只断言"有 sex 列" ⇒ 一个写死 `0=>男` 的实现在字典被改名后会与界面分裂；
+    /// - 只断言"文件里出现了 dict_label_map / sys_user_sex" ⇒ **静态映射照样绿**
+    ///   （b442 实证：把翻译换成 `if s == "0" { "男" }` 后本判据仍然通过，
+    ///   因为 `sex_map` 的**定义处**仍有那两个字面量，而取用处已经不碰它了）；
+    /// - 所以必须钉住"取值那一行真的用了 sex_map"。
+    #[test]
+    fn user_export_carries_gender_translated_by_dict() {
+        let body = fn_body(SRC, "export");
+
+        assert!(
+            body.contains("key: \"sex\""),
+            "用户导出缺「性别」列：详情页在显示它、编辑表单在收它，只有导出把它漏了 —— \
+             导出是数据交换载体，少一列等于下游拿到的名单没有性别"
+        );
+        assert!(
+            body.contains("dict_label_map") && body.contains("sys_user_sex"),
+            "性别列必须经 `sys_user_sex` 字典翻译（写死 0=>男 会在字典改名后与界面分裂）"
+        );
+        // 关键一条：翻译调用必须**引用 sex_map**，不能是另一个固化了标签的实现。
+        assert!(
+            body.contains("dict_label_or_code(&sex_map"),
+            "性别取值必须真的走 `dict_label_or_code(&sex_map, ..)` —— \
+             换成静态映射（if s == \"0\" {{ \"男\" }}）会让管理员改字典后导出与界面分裂，\
+             而只看『文件里有 dict_label_map』是抓不到这种替换的"
+        );
+    }
+
+    /// 反向控制组：确认 `fn_body` 真的切到了 `export` 函数，而不是某个同名片段。
+    #[test]
+    fn fn_body_really_is_the_export_function() {
+        let body = fn_body(SRC, "export");
+        assert!(
+            body.contains("ExcelColumn"),
+            "函数体解析没拿到列清单 —— 判据本身失效，上面的断言不可信"
+        );
+        assert!(
+            body.contains("export_to_excel"),
+            "函数体解析没覆盖到导出调用 —— 说明截断位置不对"
         );
     }
 }

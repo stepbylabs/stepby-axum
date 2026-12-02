@@ -350,6 +350,52 @@ pub async fn export(
                 CellValue::Text(r.remark.clone().unwrap_or_default().into())
             },
         },
+        // b442：多租户治理列。参数页列表把它们显示成「作用域 / 租户可见」标签
+        // （`config/index.vue:147` 起），导出却没有 ⇒ 管理员把参数表导出来做迁移/评审时，
+        // 看不出哪些是平台专属、哪些被隐藏于租户，而这两项**决定租户能不能改**。
+        //
+        // 取值不翻译成人类可读的强语义：`scope` 是 `global`/`platform_only` 这类
+        // **契约枚举**（后端按它判定门控），导出必须保留原值以便回灌比对；
+        // 翻译成「全局/平台专属」会让"导出→改→导入"链路失去可比性。
+        ExcelColumn {
+            key: "scope",
+            header: ("作用域", "Scope"),
+            getter: |r: &SysConfigModel| {
+                CellValue::Text(
+                    r.scope
+                        .clone()
+                        .unwrap_or_else(|| "global".to_string())
+                        .into(),
+                )
+            },
+        },
+        ExcelColumn {
+            key: "visibleToTenant",
+            header: ("租户可见", "Visible to Tenant"),
+            getter: |r: &SysConfigModel| {
+                CellValue::Text(
+                    match r.visible_to_tenant.as_deref() {
+                        Some("0") => crate::tr!("common.no"),
+                        // 缺省语义是"对租户可见"（治理列默认开放），与 `_ => yes` 一致
+                        _ => crate::tr!("common.yes"),
+                    }
+                    .into(),
+                )
+            },
+        },
+        ExcelColumn {
+            key: "tenantEditable",
+            header: ("租户可改", "Tenant Editable"),
+            getter: |r: &SysConfigModel| {
+                CellValue::Text(
+                    match r.tenant_editable.as_deref() {
+                        Some("0") => crate::tr!("common.no"),
+                        _ => crate::tr!("common.yes"),
+                    }
+                    .into(),
+                )
+            },
+        },
         ExcelColumn {
             key: "createTime",
             header: ("创建时间", "Create Time"),
@@ -364,4 +410,92 @@ pub async fn export(
         &rows,
     )
     .await
+}
+
+#[cfg(test)]
+mod b442_config_governance_columns {
+    //! 参数导出治理列形状锁（b442）。
+    //!
+    //! 缺陷本体：参数页列表把 `scope` / `visibleToTenant` 显示成治理标签
+    //! （`config/index.vue:147` 起），导出却没有这几列 ⇒ 管理员把参数表导出来做
+    //! 迁移/评审时，看不出哪些是平台专属、哪些被隐藏于租户，而这两项**决定租户
+    //! 能不能改**。多租户是本仓铁律，治理信息不该在导出里消失。
+
+    const SRC: &str = include_str!("sys_config_handler.rs");
+
+    fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
+        let anchor = format!("pub async fn {name}(");
+        let start = src
+            .find(&anchor)
+            .unwrap_or_else(|| panic!("找不到函数 {name} —— 名称变了要同步本判据"));
+        let rest = &src[start..];
+        let open = rest.find('{').expect("函数体缺 {");
+        let mut depth = 0usize;
+        let mut end = None;
+        for (i, c) in rest.char_indices().skip(open) {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        &rest[..end.expect("函数体括号不配平") + 1]
+    }
+
+    #[test]
+    fn config_export_carries_governance_columns() {
+        let body = fn_body(SRC, "export");
+        for key in ["scope", "visibleToTenant", "tenantEditable"] {
+            assert!(
+                body.contains(&format!("key: \"{key}\"")),
+                "参数导出缺治理列 `{key}`：这三项决定租户能不能改这个参数，\
+                 导出里没有它们，迁移/评审时看不出多租户边界"
+            );
+        }
+        // 反向控制组：`scope` 必须**保留原值**而不是翻译成人类语义 ——
+        // 它是后端门控用的契约枚举，翻译后"导出→改→导入"失去可比性。
+        //
+        // 判据刻意**不依赖排版**：初版写的是 `body.contains("r.scope.clone().unwrap_or_else(...)")`，
+        // `cargo fmt` 把那条链拆成 4 行后它就红了 —— 而实现一个字都没改。
+        // 这正是本仓记过的"判据把自己绑在源码排版上"：格式化不是语义变更，
+        // 却能让守卫误报（比漏报更浪费，因为它教人"改判据"而不是"看实现"）。
+        // 现在只断言两件语义事实：`scope` 走的是 `r.scope`（原值），且**没有**包 tr!。
+        let scope_block = {
+            let at = body.find("key: \"scope\"").expect("没找到 scope 列");
+            &body[at..at + 400.min(body.len() - at)]
+        };
+        assert!(
+            scope_block.contains("r.scope"),
+            "`scope` 列必须直接取 `r.scope`（原值）—— 取别的来源说明实现换了"
+        );
+        assert!(
+            !scope_block.contains("tr!("),
+            "`scope` 列不得经 tr! 翻译：它是后端门控用的契约枚举（global/platform_only），\
+             翻译成中文会让导出→改→导入失去可比性"
+        );
+    }
+
+    /// 反向控制组：确认切到了 export 函数。
+    #[test]
+    fn fn_body_really_is_the_config_export() {
+        let body = fn_body(SRC, "export");
+        assert!(body.contains("ExcelColumn"), "函数体解析没拿到列清单");
+        assert!(body.contains("export_to_excel"), "函数体解析没覆盖导出调用");
+    }
+
+    /// 安全：敏感键掩码必须还在（b349）—— 加列不得把这条挤掉。
+    #[test]
+    fn sensitive_values_stay_masked_after_adding_columns() {
+        let body = fn_body(SRC, "export");
+        assert!(
+            body.contains("is_sensitive_key") && body.contains(r#""***""#),
+            "参数导出的敏感键掩码被删了：密钥会以明文随可下载文件离开服务器（b349 回归）"
+        );
+    }
 }
