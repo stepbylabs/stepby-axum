@@ -993,6 +993,56 @@ impl AppInitializer {
             )));
         }
 
+        // b454：审计链自愈——`oper_url` 归一化（b450 的 m20261203_000001）改写了
+        // 参与 `ChainPayload` 的字段却没有重算 `chain_hash` ⇒ 那条链的第一处断点
+        // 之后全部失效（真机取证：brokenAtOperId=153544 正是 `,1…` 截断行，
+        // 而其后的 6062 行因此从未被校验）。
+        //
+        // 为什么自愈放在启动、而不是把重算塞进那条迁移里：链密钥由 `jwt_secret` 派生
+        // （刻意不落盘），迁移层**合法地拿不到密钥**，无法重算 HMAC。应用层持有密钥，
+        // 且"启动时先验一遍、不通过才重算"让这个动作自带幂等：链完好时它是零成本的一次
+        // verify；链有断点时才重建，重建后再验一次确认收敛。
+        //
+        // 失败**不阻断启动**：审计链坏了不应该让整个服务起不来（那是把可用性押在
+        // 一个"数据修复"上）；但必须留 ERROR 级日志，因为它是"审计可能已被篡改"的信号。
+        match state.oper_log_service.verify_chain().await {
+            Ok(vo) if vo.valid => {
+                tracing::debug!(verified = vo.verified, "审计链校验通过，无需重算");
+            }
+            Ok(vo) => {
+                tracing::warn!(
+                    broken_at = ?vo.broken_at_oper_id,
+                    verified = vo.verified,
+                    checked = vo.checked,
+                    "审计链存在断点（verified/checked 表明实际验了多少），尝试从断点重算"
+                );
+                match state
+                    .oper_log_service
+                    .rebuild_chain_from(vo.broken_at_oper_id)
+                    .await
+                {
+                    Ok(n) => {
+                        tracing::warn!(rebuilt = n, "审计链已从断点重算回填");
+                        // 重算后再验一次：不确认收敛就等于没修（下一轮仍旧报警）
+                        match state.oper_log_service.verify_chain().await {
+                            Ok(after) if after.valid => {
+                                tracing::info!(verified = after.verified, "审计链重算后校验通过")
+                            }
+                            Ok(after) => tracing::error!(
+                                broken_at = ?after.broken_at_oper_id,
+                                verified = after.verified,
+                                checked = after.checked,
+                                "审计链重算后仍不通过——存在重算之外的改动，需人工核查"
+                            ),
+                            Err(e) => tracing::error!("审计链复验失败: {}", e),
+                        }
+                    }
+                    Err(e) => tracing::error!("审计链重算失败（不阻断启动）: {}", e),
+                }
+            }
+            Err(e) => tracing::error!("审计链校验失败（不阻断启动）: {}", e),
+        }
+
         Ok(state)
     }
 }

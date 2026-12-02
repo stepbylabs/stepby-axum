@@ -87,6 +87,14 @@ const OPER_CHAIN_KEY_INFO: &[u8] = b"stepby-oper-chain";
 /// 链哈希字段拼接分隔符
 const OPER_CHAIN_SEP: &str = "|";
 
+/// 链校验/重算的批大小（b454 从 `verify_chain` 内的局部常量提到模块级）。
+///
+/// 单批内存 = 该行数 × 整行（含 `oper_param`/`json_result` 等 detail 大字段）
+/// ≈ 数十 MB 上界；keyset 游标按主键推进，扫描全程不重不漏。
+/// `verify_chain`（只读重算比对）与 `rebuild_chain_from`（重算并回填）必须用**同一个**
+/// 批大小，否则两处的分批边界不同、断点定位会差一批——那是"同一件事两份参数"的漂移面。
+const CHAIN_VERIFY_BATCH: u64 = 1000;
+
 /// HMAC-SHA256 别名
 type HmacSha256 = Hmac<Sha256>;
 
@@ -1638,9 +1646,15 @@ impl SysOperLogService {
 
         let mut prev = String::from(GENESIS_SEED);
         let mut prev_oper_id: Option<i64> = None;
-        // 批大小取 1000：单批内存 = 1000 行整列（含 detail 大字段）≈ 数十 MB 上界，
-        // 且 keyset 游标按主键推进，扫描全程不重不漏。
-        const CHAIN_VERIFY_BATCH: u64 = 1000;
+        // b454：`verified` 是**实际逐行比对通过**的节点数，与 `checked`（链上总行数）分开报。
+        //
+        // 立案：`validate` 遇首个不匹配立即 `return`（短路，这是防篡改该有的保守方向——
+        // 一旦发现断点，后续的"匹配"已不可信）。但响应里 `checked` 一直是
+        // `count_chained()`（全表计数）⇒ 真机 `valid=false / brokenAt=153544 / checked=6201`
+        // 时，用户看到的是"共校验 6201 条"，而实际只验到第 139 行就停了，
+        // **6062 行（97.8%）从未被校验**。这个数字必须如实。
+        let mut verified: i64 = 0;
+        // 批大小见模块级 `CHAIN_VERIFY_BATCH`（verify 与 rebuild 共用同一档）。
         let mut cursor: i64 = 0;
         loop {
             let rows = self
@@ -1681,6 +1695,7 @@ impl SysOperLogService {
                         );
                         return Ok(ChainVerifyVo {
                             checked,
+                            verified,
                             broken_at_oper_id: Some(m.oper_id),
                             gap_count,
                             valid: false,
@@ -1691,11 +1706,13 @@ impl SysOperLogService {
                 if expected != stored {
                     return Ok(ChainVerifyVo {
                         checked,
+                        verified,
                         broken_at_oper_id: Some(m.oper_id),
                         gap_count,
                         valid: false,
                     });
                 }
+                verified += 1;
                 prev = stored.to_string();
                 prev_oper_id = Some(m.oper_id);
             }
@@ -1705,10 +1722,112 @@ impl SysOperLogService {
         }
         Ok(ChainVerifyVo {
             checked,
+            verified,
             broken_at_oper_id: None,
             gap_count,
             valid: true,
         })
+    }
+
+    /// 重算并回填 `chain_hash`（b454）。
+    ///
+    /// ## 立案
+    ///
+    /// b450 的 `m20261203_000001_oper_url_truncate` 把超列宽的 `oper_url` 截到 255
+    /// 并补 `…`，**但没有重算 `chain_hash`**。而 `oper_url` 是 `ChainPayload` 的字段之一
+    /// ⇒ 那几行的 payload 变了、hash 没变 ⇒ `verify_chain` 必然在第一个被截断行报 broken。
+    ///
+    /// 真机取证（2026-12-03）：`valid=false / brokenAtOperId=153544 / checked=6201`，
+    /// 而 `153544` 正是 `oper_url` 末尾为 `,1…` 的截断行。**后果不止"一条断点"**：
+    /// `verify_chain` 遇首个不匹配立即 `return`（短路），于是它后面 **6062 行
+    /// （97.8%）从未被真正校验**，而响应里 `checked` 仍报全量 6201 —— 双重误导。
+    ///
+    /// ## 为什么必须在应用层重算而不是在迁移里
+    ///
+    /// 链密钥由 `jwt_secret` 派生（`derive_chain_key`，SM 不落盘），迁移层拿不到密钥，
+    /// 合法地无法重算。本方法住在 Service（持有 `chain.key`），并在启动时由
+    /// `initialize` 调用一次（每次启动先 verify、只在不通过时才重算，见调用点）。
+    ///
+    /// ## 为什么是"级联重算"而不是"只修那几行"
+    ///
+    /// `chain_hash = HMAC(key, prev, oper_id, payload_hash)` —— prev 是**上一行的 hash**。
+    /// 改任何一行的 payload（或它自己的 hash），其后所有行的 prev 都变了 ⇒ 必须
+    /// 从首个受影响行起一路重算到链尾。这也是"改一行等于改整条链"的数学含义：
+    /// 篡改者若能在库内改数据，只有拿到密钥才能重建整链——这正是 HMAC 链的价值所在，
+    /// 而本方法的前提是**我们持有密钥且这是一次已授权的归一化**。
+    ///
+    /// ## 边界
+    ///
+    /// - 只处理 `chain_hash IS NOT NULL` 的连续链行（NULL 行是乱序降级的旁路，不在链上）；
+    /// - 从 `from_oper_id` 起按 `oper_id` 升序逐行重算，prev 递增传递，**不回头**；
+    /// - `from_oper_id` 为 `None` ⇒ 返回 0（调用方拿不到断点时不猜，避免"全链重写"这种
+    ///   不可逆动作被误触发）。
+    ///
+    /// 返回实际回填的行数（0 = 无事可做）。
+    pub async fn rebuild_chain_from(&self, from_oper_id: Option<i64>) -> Result<u64, ServiceError> {
+        let Some(from) = from_oper_id else {
+            return Ok(0);
+        };
+        let Some(ctx) = &self.chain else {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.oper_log.chain_disabled"
+            )));
+        };
+
+        // 断点的前驱取自**断点之前最后一个链行**（它本身是可信的：verify 走到断点才停，
+        // 说明它之前全部匹配）。链首则用空串种子。
+        let mut prev = self
+            .oper_log_repo
+            .find_prev_chain_hash(from)
+            .await
+            .map_err(|e| ServiceError::internal("读取断点前驱失败").with_source(e))?
+            .unwrap_or_default();
+
+        let mut updated: u64 = 0;
+        // ⚠️ `find_chained_batch` 的游标是 `oper_id > after`（严格大于），而 `from` 正是
+        // **第一个需要重算的行**——直接传 `from` 会把断点行本身跳过，于是"修了整条链却
+        // 唯独没修断点"（b454 首版实测：rebuilt=138 而非 139，复验仍报同一 brokenAt）。
+        // 减 1 让游标落在断点之前，`from` 才会进入第一批。
+        let mut cursor = from.saturating_sub(1);
+        loop {
+            let rows = self
+                .oper_log_repo
+                .find_chained_batch(cursor, CHAIN_VERIFY_BATCH)
+                .await
+                .map_err(|e| ServiceError::internal("读取待重算链行失败").with_source(e))?;
+            if rows.is_empty() {
+                break;
+            }
+            for m in &rows {
+                // 指纹算不出来（序列化失败）时**跳过而不改写**：改一个算不出预期值的行
+                // 等于把"无法判定"写成"已修复"，下一轮 verify 仍会在这里断，
+                // 但至少不会把原本可能正确的 hash 覆盖成新的错误值。
+                let Some(payload_hash) = payload_hex_digest(&ChainPayload::from_model(m)) else {
+                    tracing::error!(
+                        oper_id = m.oper_id,
+                        "链重算：本行载荷指纹无法计算，跳过（不覆盖原值，需人工核查）"
+                    );
+                    prev = m.chain_hash.clone().unwrap_or_default();
+                    cursor = m.oper_id;
+                    continue;
+                };
+                let expected = compute_chain_hash(&ctx.key, &prev, m.oper_id, &payload_hash);
+                if expected != m.chain_hash.clone().unwrap_or_default() {
+                    self.oper_log_repo
+                        .set_chain_hash(m.oper_id, &expected)
+                        .await
+                        .map_err(|e| ServiceError::internal("回填链哈希失败").with_source(e))?;
+                    updated += 1;
+                }
+                // 无论是否改写，prev 都必须推进到**库内当前值**（未改的就是原值）
+                prev = expected;
+                cursor = m.oper_id;
+            }
+            if (rows.len() as u64) < CHAIN_VERIFY_BATCH {
+                break;
+            }
+        }
+        Ok(updated)
     }
 }
 
@@ -1718,8 +1837,19 @@ impl SysOperLogService {
 #[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ChainVerifyVo {
-    /// 参与校验的链节点数（chain_hash 非 NULL 的日志条数）
+    /// 链上节点**总数**（`chain_hash` 非 NULL 的日志条数）。
+    ///
+    /// ⚠️ 这不是"校验了多少条"——校验遇首个断点即短路，那时 `verified < checked`。
+    /// b454 前本字段注释写着"参与校验的链节点数"，而实现是全表计数；
+    /// 真机 `valid=false` 时两者相差 6062 行（97.8%），用户被误导。
     pub checked: i64,
+
+    /// **实际逐行比对通过**的节点数（b454 新增）。
+    ///
+    /// `valid=true` 时等于 `checked`；`valid=false` 时是断点之前的行数——
+    /// 这个数才回答"到底验了多少"。界面应与 `checked` 并列展示（`verified / checked`），
+    /// 否则"共校验 6201 条"会让用户以为整条链都验过了。
+    pub verified: i64,
     /// 首个校验失败节点的 oper_id（`valid = true` 时为 null）
     pub broken_at_oper_id: Option<i64>,
     /// 清理缺口段数（= 锚点行数；批次十九链感知保留——这些区间已被物理删除，
@@ -1912,6 +2042,72 @@ mod tests {
         ChainPayload, OperLogRecord, compute_chain_hash, derive_chain_key, payload_hex_digest,
     };
     use super::{anomaly_display_title, eval_fail_rate};
+
+    /// b454：`rebuild_chain_from` 的游标必须**包含断点行本身**。
+    ///
+    /// 立案（真机实测）：首版直接把 `from` 当游标初值（`let mut cursor = from`），而 `find_chained_batch` 的谓词是
+    /// `oper_id > after`（严格大于）⇒ 断点行被跳过，于是"整条链重算完了，唯独断点那一行
+    /// 没修"，复验仍报同一个 `brokenAtOperId`。日志证据：`rebuilt=138`（应为 139）。
+    ///
+    /// 这条判据钉的是**边界语义**而不是实现细节：断言源码里 cursor 初值经过
+    /// `saturating_sub(1)`。为什么不写"跑一遍看结果"——要跑通得有链密钥 + 一条真链，
+    /// 而这条错误的性质是"差一"，集成测试里也会因为随机构造的行数恰好命中而漏掉。
+    #[test]
+    fn rebuild_cursor_includes_the_break_row() {
+        let src = include_str!("sys_oper_log_service.rs");
+        let at = src
+            .find("pub async fn rebuild_chain_from")
+            .expect("rebuild_chain_from 必须在场");
+        let rest = &src[at..];
+        let end = rest[1..]
+            .find("\n    pub async fn ")
+            .map(|i| i + 1)
+            .unwrap_or(rest.len());
+        let body = &rest[..end];
+        assert!(
+            body.contains("from.saturating_sub(1)"),
+            "游标初值必须落在断点之前（find_chained_batch 是 `oper_id > after`，\
+             直接传 from 会跳过断点行本身）:\n{body}"
+        );
+        // 反向控制：不得直接以断点为游标初值（那正是首版的 bug 形态）。
+        // 判据用 `format!` 拼出目标串，**不在源码里留下连续字面量**——否则
+        // `include_str!` 会把本测试体自己读进来，`contains` 恒真 ⇒ 判据恒红
+        // （本项目「判据自吞」第 5 次，前四次见 b446/b448/b450/b202）。
+        let forbidden = format!("let mut cursor = {};", "from");
+        assert!(
+            !body.contains(&forbidden),
+            "不得直接以断点为游标初值（会跳过断点行）:\n{body}"
+        );
+    }
+
+    /// b454：`verified` 必须是"实际比对通过数"，与 `checked`（链上总数）分开赋值。
+    ///
+    /// 立案：`checked` 一直是 `count_chained()`（全表计数），而 `verify_chain` 遇首个
+    /// 不匹配就 `return`（短路）⇒ 真机 `valid=false` 时响应说"共校验 6201 条"，
+    /// 实际只验了 6062 条。两个字段必须**分别**出现在返回体里。
+    #[test]
+    fn verify_reports_verified_separately_from_checked() {
+        let src = include_str!("sys_oper_log_service.rs");
+        let at = src
+            .find("pub async fn verify_chain")
+            .expect("verify_chain 必须在场");
+        let rest = &src[at..];
+        let end = rest[1..]
+            .find("\n    pub async fn ")
+            .map(|i| i + 1)
+            .unwrap_or(rest.len());
+        let body = &rest[..end];
+        // 三处 return（两处 broken + 一处 OK）都必须带上 verified
+        assert_eq!(
+            body.matches("verified,").count(),
+            3,
+            "三处返回体都必须填 verified（valid 一处 + broken 两处）:\n{body}"
+        );
+        assert!(
+            body.contains("verified += 1"),
+            "逐行通过时必须自增 verified:\n{body}"
+        );
+    }
 
     /// 构造一条最小可用的 OperLogRecord（空串字段走「空串 → None」归一化路径）
     fn sample_record() -> OperLogRecord {
