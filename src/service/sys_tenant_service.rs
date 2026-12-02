@@ -3224,9 +3224,7 @@ fn truncate_code_with_suffix(code: &str, suffix: &str, id: i64) -> String {
 /// `_del_{id}`（b128 之前 `remove` 写入）与 `_r_{id}`（恢复时二次冲突让位）是存量/另一语义，
 /// 一并兼容——只认**本租户自己的 id**，防止把 `acme_deleted_42` 误剥成 `acme`。
 fn restore_tenant_code(code: &str, tenant_id: i64) -> String {
-    if let Some((original, id)) = crate::common::soft_delete_key::split_freed_key(code)
-        && id == tenant_id
-    {
+    if let Some(original) = crate::common::soft_delete_key::original_key(code, tenant_id) {
         return original.to_string();
     }
     for suffix in ["_del_", "_r_"] {

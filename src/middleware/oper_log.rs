@@ -1173,6 +1173,90 @@ pub(crate) fn sanitize_param(s: String) -> String {
     result
 }
 
+/// 路由前缀 → 模块 key 的**唯一事实源**。
+///
+/// 顺序敏感：更具体的路径必须排在它的前缀之前（`/system/user/profile` 之于
+/// `/system/user`、`/sso/consent` 之于 `/sso`）。命中规则是 `starts_with`。
+///
+/// b437：此前 104 个**写**端点（回收站、租户、消息、报表、数据集、录制、告警、
+/// 前端错误、IP 库、文件、上传配置、SCIM、PAT、OAuth 提供方……）全部落进
+/// `module.other`，操作日志的"模块"列对这些业务毫无区分度；而没有任何判据会红
+/// （`infer_module_title` 的兜底分支恒成功）。现在表驱动 + 形状锁
+/// `every_write_route_has_a_module` 钉住"新增写端点不得落在 other"。
+///
+/// 注意与 `common/i18n.rs::MODULE_TITLES`、前端 `operlog.module.*` 三处同步：
+/// 后两处由 `module_titles_cover_every_inferable_key` 与
+/// `operlog.module.*` 前端守卫（`operModuleCatalog.guard.test.ts`）钉住。
+const MODULE_PREFIXES: &[(&str, &str)] = &[
+    // 个人中心必须先于 /system/user
+    ("/system/user/profile", "module.profile"),
+    ("/system/profile", "module.profile"),
+    ("/system/user", "module.user"),
+    ("/system/role", "module.role"),
+    ("/system/menu", "module.menu"),
+    ("/system/dict", "module.dict"),
+    ("/system/dept", "module.dept"),
+    ("/system/post", "module.post"),
+    ("/system/notice", "module.notice"),
+    ("/system/audit-change", "module.auditChange"),
+    ("/system/backup", "module.backup"),
+    ("/system/task", "module.task"),
+    ("/system/rateLimit", "module.rateLimit"),
+    ("/system/recycle", "module.recycle"),
+    ("/system/tenant", "module.tenant"),
+    ("/system/msg", "module.msg"),
+    ("/system/report", "module.report"),
+    ("/report/dataset", "module.dataset"),
+    ("/report/dashboard", "module.reportBoard"),
+    ("/system/dataRule", "module.dataRule"),
+    ("/system/scimGroup", "module.scim"),
+    ("/system/ipLocation", "module.ipLocation"),
+    ("/system/uploadConfig", "module.uploadConfig"),
+    ("/system/webhook", "module.webHook"),
+    ("/system/pat", "module.pat"),
+    ("/system/file", "module.file"),
+    ("/system/oauth/client", "module.oauthClient"),
+    ("/system/oauth/provider", "module.oauth"),
+    ("/system/ai", "module.ai"),
+    ("/system/flow", "module.flow"),
+    // 配置类放最后：`/system/config` 是宽前缀，先匹配会把 uploadConfig 抢走
+    ("/system/config", "module.config"),
+    ("/ai/", "module.ai"),
+    ("/monitor/webHook", "module.webHook"),
+    ("/monitor/alert", "module.alert"),
+    ("/monitor/frontendError", "module.frontendError"),
+    ("/monitor/error-log", "module.observability"),
+    ("/monitor/slow-sql", "module.observability"),
+    ("/monitor/log", "module.observability"),
+    ("/monitor/db-pool", "module.observability"),
+    ("/monitor/redis", "module.observability"),
+    ("/monitor/metrics-summary", "module.observability"),
+    ("/monitor/job", "module.job"),
+    ("/monitor/operlog", "module.operlog"),
+    ("/monitor/logininfor", "module.logininfor"),
+    ("/monitor/my-login", "module.logininfor"),
+    ("/monitor/online", "module.online"),
+    ("/monitor/my-session", "module.online"),
+    ("/monitor/pat", "module.pat"),
+    ("/monitor/cache", "module.cache"),
+    ("/monitor/server", "module.server"),
+    ("/monitor/audit-dashboard", "module.auditDashboard"),
+    ("/tool/gen", "module.gen"),
+    ("/tool/recording", "module.recording"),
+    ("/tool/report-board", "module.reportBoard"),
+    ("/tool/http-debug", "module.httpDebug"),
+    // /sso/consent 必须在前：它是用户对客户端的授权决策，不是协议端点
+    ("/sso/consent", "module.ssoConsent"),
+    ("/sso/", "module.sso"),
+    ("/oauth2/", "module.oauth"),
+    ("/scim/v2", "module.scim"),
+    ("/common/", "module.common"),
+];
+
+/// 认证类**精确**路径（`/login/webauthn/*` 这类子路径用前缀表另列）。
+const AUTH_EXACT: &[&str] = &["/logout", "/login", "/register", "/unlockscreen"];
+const AUTH_PREFIXES: &[&str] = &["/login/webauthn"];
+
 /// 根据路由路径推断业务模块标题（用于日志分类）
 ///
 /// T-11：返回稳定 i18n key（`module.*`），新数据存 key；旧中文数据由展示层
@@ -1180,87 +1264,42 @@ pub(crate) fn sanitize_param(s: String) -> String {
 ///
 /// M-1：改为 pub(crate) 以便 permission_middleware 在权限拒绝时复用同一映射。
 pub(crate) fn infer_module_title(path: &str) -> String {
-    // profile 路由需在 /system/user 之前匹配，避免被误分类为 module.user
-    if path.starts_with("/system/user/profile") {
-        "module.profile".to_string()
-    } else if path.starts_with("/system/user") {
-        "module.user".to_string()
-    } else if path.starts_with("/system/role") {
-        "module.role".to_string()
-    } else if path.starts_with("/system/menu") {
-        "module.menu".to_string()
-    } else if path.starts_with("/system/dict") {
-        "module.dict".to_string()
-    } else if path.starts_with("/system/dept") {
-        "module.dept".to_string()
-    } else if path.starts_with("/system/post") {
-        "module.post".to_string()
-    } else if path.starts_with("/system/config") {
-        "module.config".to_string()
-    } else if path.starts_with("/system/notice") {
-        "module.notice".to_string()
-    } else if path.starts_with("/system/audit-change") {
-        // b137：数据变更留痕的导出属外带面，须有可读的模块归类（与 MODULE_TITLES 同步登记）
-        "module.auditChange".to_string()
-    } else if path.starts_with("/system/ai") {
-        // b137：AI 历史管理导出属外带面；同时让 AI 配置/删除历史等写操作脱离"其他"
-        "module.ai".to_string()
-    } else if path.starts_with("/system/backup") {
-        "module.backup".to_string()
-    } else if path.starts_with("/system/task") {
-        "module.task".to_string()
-    } else if path.starts_with("/system/rateLimit") {
-        "module.rateLimit".to_string()
-    } else if path.starts_with("/monitor/webHook") {
-        "module.webHook".to_string()
-    } else if path.starts_with("/monitor/job") {
-        "module.job".to_string()
-    } else if path.starts_with("/monitor/operlog") {
-        "module.operlog".to_string()
-    } else if path.starts_with("/monitor/logininfor") {
-        "module.logininfor".to_string()
-    } else if path.starts_with("/monitor/online") {
-        "module.online".to_string()
-    } else if path.starts_with("/monitor/cache") {
-        "module.cache".to_string()
-    } else if path.starts_with("/monitor/server") {
-        "module.server".to_string()
-    } else if path.starts_with("/monitor/audit-dashboard") {
-        "module.auditDashboard".to_string()
-    } else if path.starts_with("/tool/gen") {
-        "module.gen".to_string()
-    } else if path.starts_with("/common/") {
-        "module.common".to_string()
-    } else if path.starts_with("/system/flow") {
-        // 审批工作流（须与 common/i18n.rs 的 MODULE_TITLES 同步登记，V7 §3.5.2）
-        "module.flow".to_string()
-    } else if path.starts_with("/system/oauth/client") {
-        // v5 第八轮：SSO 客户端管理操作日志归类（与 MODULE_TITLES 同步登记）
-        "module.oauthClient".to_string()
-    } else if path.starts_with("/sso/consent") {
-        // v5 第八轮：SSO 同意决策（批准/拒绝）是写操作，须归类（与 MODULE_TITLES 同步登记）
-        "module.ssoConsent".to_string()
-    } else if path == "/logout"
-        || path == "/login"
-        || path == "/register"
-        || path == "/unlockscreen"
-    {
-        // 认证相关路由（登出/登录/注册/锁屏解锁）归类为 module.auth
-        "module.auth".to_string()
-    } else {
-        "module.other".to_string()
+    for (prefix, key) in MODULE_PREFIXES {
+        if path.starts_with(prefix) {
+            return (*key).to_string();
+        }
     }
+    if AUTH_EXACT.contains(&path) || AUTH_PREFIXES.iter().any(|p| path.starts_with(p)) {
+        return "module.auth".to_string();
+    }
+    "module.other".to_string()
 }
+
+/// **不可逆的物理删除挂在 POST 上**——"按方法推断业务类型"的另一半坑（b437）。
+///
+/// 立案：`POST /system/recycle/purge` 是**物理删除**（唯一不可恢复的动作），
+/// 方法却是 POST ⇒ `business_type = 1`（新增）。审计按「删除」筛条件时永远筛不到它，
+/// 按「新增」看到的又是"创建了一条记录"——与事实相反。同坑：`POST /system/file/delete`、
+/// `POST /system/pat/{id}/revoke-ak`、`*/clear`（清空）。
+///
+/// 登记口径：**路径语义已表达删除/清空，而方法不是 DELETE**。已经是 DELETE 的无需登记
+/// （方法映射天然正确）。新增此类端点必须登记，由
+/// `destructive_paths_exist_and_are_not_delete` 与 `destructive_paths_are_classified` 钉住。
+const DESTRUCTIVE_PATHS: &[(&str, i32)] = &[
+    ("/system/recycle/purge", 3),
+    ("/system/pat/{patId}/revoke-ak", 3),
+];
 
 /// 根据 HTTP 方法 + 路由路径推断业务类型
 ///
 /// 对齐前端调用约定的 BusinessType 枚举与 sys_oper_type 字典：
 /// - 0=其他 1=新增（POST）2=修改（PUT）3=删除（DELETE）
 /// - 5=导出（*/export）6=导入（*/import*）
-/// - 7=强退（DELETE /monitor/online/*）8=生成代码（POST /tool/gen/*）9=清空（*/clean）
+/// - 7=强退（DELETE /monitor/online/*）8=生成代码（POST /tool/gen/*）9=清空（*/clean|*/clear）
 ///
 /// T-04：此前仅按 HTTP 方法映射，导出接口（POST）被误记为"新增"。
-fn infer_business_type(method: Method, path: &str) -> i32 {
+/// b437：**破坏性端点挂错方法**（见 [`DESTRUCTIVE_PATHS`]）必须先于方法映射判定。
+pub(crate) fn infer_business_type(method: Method, path: &str) -> i32 {
     // 路径优先：特殊业务类型（注意 /import 需先于 /tool/gen 判断）
     if path.ends_with("/export") {
         return 5;
@@ -1269,7 +1308,11 @@ fn infer_business_type(method: Method, path: &str) -> i32 {
     if path.ends_with("/import") || path.contains("/import/") {
         return 6;
     }
-    if path.ends_with("/clean") {
+    // b437：显式登记的"挂错方法"的破坏性端点先于 /clean 前缀判定
+    if let Some((_, kind)) = DESTRUCTIVE_PATHS.iter().find(|(p, _)| path == *p) {
+        return *kind;
+    }
+    if path.ends_with("/clean") || path.ends_with("/clear") {
         return 9;
     }
     if path.starts_with("/monitor/online/") && method == Method::DELETE {
@@ -1436,6 +1479,217 @@ fn sanitize_value(v: &mut serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 采集面自证：路由文件数 / 写端点数的下限。低于下限说明采集坏了（不是"没有路由"）。
+    /// （文件数下限由 `prod_scan::router_files` 自己断言，这里只守写端点体量。）
+    const MIN_WRITE_ROUTES: usize = 120;
+
+    /// b437 形状锁（① 采集面）：每个**写**端点都必须能归到 `module.other` 之外的模块。
+    ///
+    /// 立案：改造前 104 个写端点（回收站/租户/消息/报表/数据集/录制/告警/前端错误/
+    /// IP 库/文件/上传配置/SCIM/PAT/OAuth 提供方……）的模块列全是"其他"，
+    /// 而 `infer_module_title` 的兜底分支让这件事**恒成功**——没有任何判据会红。
+    /// 操作日志是审计面的主要入口，"模块"列没有区分度等于把筛选项废掉。
+    ///
+    /// 采集面走 `prod_scan::route_blocks`（与其它路由形状锁同一份口径），
+    /// 新增路由自动进面，不需要维护任何清单。
+    #[test]
+    fn every_write_route_has_a_module() {
+        let registry = crate::common::prod_scan::router_registry();
+        let blocks = crate::common::prod_scan::route_blocks(&registry);
+        assert!(
+            blocks.len() >= MIN_WRITE_ROUTES,
+            "路由采集面塌陷：只解析到 {} 条（下限 {MIN_WRITE_ROUTES}）",
+            blocks.len()
+        );
+        let mut unclassified: Vec<String> = Vec::new();
+        let mut write_routes = 0usize;
+        for (path, expr) in &blocks {
+            // 只看写方法（GET 不进操作日志；带 delete=true 的 GET 是下载后删除，
+            // 它的模块归属与同路径的普通下载一致，无需单独归类）
+            let has_write = ["post(", "put(", "delete(", "patch("]
+                .iter()
+                .any(|m| expr.contains(m));
+            if !has_write {
+                continue;
+            }
+            write_routes += 1;
+            let key = infer_module_title(path);
+            if key == "module.other" {
+                unclassified.push(path.clone());
+            }
+        }
+        assert!(
+            write_routes >= MIN_WRITE_ROUTES,
+            "写端点采集面塌陷：只识别到 {write_routes} 条（下限 {MIN_WRITE_ROUTES}）"
+        );
+        assert!(
+            unclassified.is_empty(),
+            "以下写端点会落进「其他」模块——操作日志的模块列对它们没有区分度：\n  {}\n\
+             修法：在 `MODULE_PREFIXES` 加前缀（顺序敏感，更具体的必须在前），\
+             并在 `common/i18n.rs::MODULE_TITLES` 与前端 `operlog.module.*` 同步登记。",
+            unclassified.join("\n  ")
+        );
+    }
+
+    /// b437 形状锁（② 单一事实源）：`infer_module_title` 能产出的每个 key 都必须在
+    /// `MODULE_TITLES` 里有中英标题——否则后端导出（`module_title` 回退裸 key）
+    /// 与前端会显示 `module.recycle` 这种内部标识。
+    #[test]
+    fn module_titles_cover_every_inferable_key() {
+        let mut produced: Vec<&str> = MODULE_PREFIXES.iter().map(|(_, k)| *k).collect();
+        produced.push("module.auth");
+        produced.push("module.other");
+        produced.sort_unstable();
+        produced.dedup();
+        let missing: Vec<&&str> = produced
+            .iter()
+            .filter(|k| {
+                !crate::common::i18n::MODULE_TITLES
+                    .iter()
+                    .any(|(key, _, _)| key == *k)
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "以下模块 key 由 infer_module_title 产出但不在 MODULE_TITLES 里：{missing:?}"
+        );
+        // 反向：表里也不该有永远不会被产出的死键（否则前端要维护无意义文案）
+        let dead: Vec<&&str> = crate::common::i18n::MODULE_TITLES
+            .iter()
+            .map(|(k, _, _)| k)
+            .filter(|k| !produced.contains(k))
+            .collect();
+        assert!(
+            dead.is_empty(),
+            "MODULE_TITLES 里有 infer_module_title 永远不会产出的键（死键）：{dead:?}"
+        );
+    }
+
+    /// b437 形状锁（③ 语义）：登记在 [`DESTRUCTIVE_PATHS`] 的每条路径都必须
+    /// **真的存在于路由表**，且方法确实不是 DELETE（否则这条登记是多余的死配置）。
+    ///
+    /// 这一条防的是"表写成愿望清单"：写一条不存在的路径不会报错、也不影响任何行为，
+    /// 而真正需要登记的新端点照样被漏掉。
+    #[test]
+    fn destructive_paths_exist_and_are_not_delete() {
+        let registry = crate::common::prod_scan::router_registry();
+        let blocks = crate::common::prod_scan::route_blocks(&registry);
+        let norm = |p: &str| -> String {
+            p.split('/')
+                .map(|seg| {
+                    if seg.starts_with('{') && seg.ends_with('}') {
+                        "{x}".to_string()
+                    } else {
+                        seg.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        let by_path: std::collections::HashMap<String, String> = blocks
+            .into_iter()
+            .map(|(p, expr)| (norm(&p), expr))
+            .collect();
+        for (path, kind) in DESTRUCTIVE_PATHS {
+            let key = norm(path);
+            let expr = by_path.get(&key).unwrap_or_else(|| {
+                panic!(
+                    "DESTRUCTIVE_PATHS 登记了不存在的路由 {path}（规范化后 {key}）\
+                     ——死配置不会报错，只会让下一个人以为这条已经覆盖了"
+                )
+            });
+            assert!(
+                !expr.contains("delete("),
+                "{path} 已经是 DELETE 方法，方法映射天然给出 3，不必登记在 DESTRUCTIVE_PATHS"
+            );
+            assert!(
+                *kind == 3 || *kind == 9,
+                "{path} 的业务类型只能是 3（删除）或 9（清空），实际 {kind}"
+            );
+        }
+    }
+
+    /// b437：登记的每一条都必须真的改变分类结果（反脆弱）。
+    ///
+    /// 只断言"表里有这条"是不够的——`infer_business_type` 若在登记之前就把路径
+    /// 判给了别的类型（比如 `/clean` 前缀先命中），表照样在、结论照样错。
+    #[test]
+    fn destructive_paths_are_classified() {
+        // 挂 POST 的物理删除：必须是 3 而不是 1（新增）
+        assert_eq!(
+            infer_business_type(Method::POST, "/system/recycle/purge"),
+            3,
+            "回收站彻底删除是唯一不可恢复的动作，记成「新增」等于审计永远筛不到它"
+        );
+        // `infer_business_type` 的入参是**路由模板**（`MatchedPath`），不是真实 URL：
+        // 带路径参数的端点必须以 `{patId}` 形态比对（这点由本行钉住）。
+        assert_eq!(
+            infer_business_type(Method::POST, "/system/pat/{patId}/revoke-ak"),
+            3,
+            "AK/SK 清空是删除凭据，不是新增"
+        );
+        // 本来就是 DELETE 的破坏性端点：方法映射已正确，不必登记进表
+        assert_eq!(
+            infer_business_type(Method::DELETE, "/system/file/delete"),
+            3
+        );
+        // `/clean` 与 `/clear` 两条清理形态都要被清空语义覆盖
+        assert_eq!(
+            infer_business_type(Method::DELETE, "/monitor/slow-sql/clear"),
+            9
+        );
+        assert_eq!(
+            infer_business_type(Method::DELETE, "/monitor/error-log/clear"),
+            9
+        );
+        assert_eq!(
+            infer_business_type(Method::DELETE, "/monitor/operlog/clean"),
+            9
+        );
+        assert_eq!(
+            infer_business_type(Method::DELETE, "/monitor/frontendError/clean"),
+            9
+        );
+        // 对照：普通 POST 仍是新增、普通 DELETE 仍是删除（登记没有把面扩大）
+        assert_eq!(infer_business_type(Method::POST, "/system/user"), 1);
+        assert_eq!(infer_business_type(Method::DELETE, "/system/user/2"), 3);
+    }
+
+    /// b437：前缀表的顺序本身是判据——更具体的路径必须排在宽前缀之前。
+    ///
+    /// 反例（必须被判红）：`/system/config` 排在 `/system/uploadConfig` 之前的话，
+    /// 上传配置的写操作会被记成"参数设置"；`/sso/` 排在 `/sso/consent` 之前的话，
+    /// 用户的授权决定会被记成"SSO 协议端点"。这里用**真实样本**逐条钉住归属。
+    #[test]
+    fn module_prefix_order_resolves_specific_before_broad() {
+        let cases: &[(&str, &str)] = &[
+            ("/system/uploadConfig/test", "module.uploadConfig"),
+            ("/system/config", "module.config"),
+            ("/system/user/profile", "module.profile"),
+            ("/system/user/profile/tokens", "module.profile"),
+            ("/system/user", "module.user"),
+            ("/sso/consent", "module.ssoConsent"),
+            ("/sso/token", "module.sso"),
+            ("/system/oauth/client", "module.oauthClient"),
+            ("/system/oauth/provider", "module.oauth"),
+            ("/monitor/my-session/{tokenHash}", "module.online"),
+            ("/monitor/pat/{patId}", "module.pat"),
+            ("/system/pat/{patId}/rotate-ak", "module.pat"),
+            ("/system/report/sub/{subId}/run", "module.report"),
+            ("/system/recycle/purge", "module.recycle"),
+            ("/system/tenant/domain/verify/{domainId}", "module.tenant"),
+            ("/tool/recording/{recordingId}/replay", "module.recording"),
+            ("/tool/report-board/{boardId}", "module.reportBoard"),
+            ("/login/webauthn/finish", "module.auth"),
+            ("/logout", "module.auth"),
+            // 未登记路径仍然兜底为 other（兜底分支必须存在，只是写端点不许落进去）
+            ("/sso/authorize-something-else", "module.sso"),
+        ];
+        for (path, want) in cases {
+            assert_eq!(infer_module_title(path), *want, "路径 {path} 归类错误");
+        }
+    }
 
     #[test]
     fn test_telemetry_path_exact_match() {
@@ -2099,7 +2353,10 @@ mod tests {
         );
         // 不干扰相邻模块
         assert_eq!(infer_module_title("/system/user"), "module.user");
-        assert_eq!(infer_module_title("/sso/authorize"), "module.other");
+        // b437：`/sso/*` 协议端点（authorize/token/revoke/…)统一归 module.sso。
+        // 改前这里是 "module.other"——但 `/sso/authorize` 是 OAuth 授权码的**发放入口**，
+        // 记成"其他"等于让审计的人无法按协议面筛查。
+        assert_eq!(infer_module_title("/sso/authorize"), "module.sso");
     }
 
     #[test]

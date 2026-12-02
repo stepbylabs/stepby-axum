@@ -29,8 +29,10 @@
 //!    生成处，list / restore / purge 三处都调用它；`scope = Some(t)` 而表上**没有**
 //!    `tenant_id` 列时一律 [`crate::common::error::ServiceError::forbidden`]（不得"没列就不过滤"）。
 //! 3. **恢复要反解删除时改的名字**：`freed_key` 把唯一键改成 `{原名}_deleted_{主键}`，
-//!    恢复必须用 [`crate::common::soft_delete_key::split_freed_key`] 反解，并且：
+//!    恢复必须用 [`crate::common::soft_delete_key::original_key`] 反解，并且：
 //!    - 反解出的主键必须等于本行主键（否则这个值不是本次删除写的，不得猜）；
+//!    - **可以连续剥离**同一主键的多层后缀：b437 之前 `恢复 → 再删除` 会叠成
+//!      `u_deleted_5_deleted_5`，只剥一层会让恢复出来的名字仍带内部后缀（存量行据此自愈）；
 //!    - 目标值在**在用行**里已存在 ⇒ 本条跳过并说明原因（唯一索引会拒，映射成 500
 //!      等于把数据问题变成故障）；
 //!    - 同批次内两条要恢复到同一个值 ⇒ 后一条跳过（库里可能真有两条同名被删行）；
@@ -641,14 +643,14 @@ pub async fn list(
     let rows = db
         .query_all_raw(binder.finish())
         .await
-        .map_err(|e| ServiceError::internal(&format!("回收站列表查询失败: {e}")))?;
+        .map_err(|e| ServiceError::internal("回收站列表查询失败").with_source(e))?;
 
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
         let id = raw_cell::required_i64(row, "rid")
-            .map_err(|e| ServiceError::internal(&format!("回收站主键读取失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("回收站主键读取失败").with_source(e))?;
         let mut label = raw_cell::optional_str(row, "rlabel")
-            .map_err(|e| ServiceError::internal(&format!("回收站展示列读取失败: {e}")))?
+            .map_err(|e| ServiceError::internal("回收站展示列读取失败").with_source(e))?
             .unwrap_or_default();
         // 展示列本身可能就是被改名释放的唯一键（`sys_user.user_name` / `sys_role.role_key` /
         // `sys_dept.dept_name` 之外的多数表都是）。不反解的话回收站里显示的是
@@ -657,9 +659,7 @@ pub async fn list(
         // 只在"展示列 ∈ 改名列表"且"反解出的主键 == 本行主键"时还原：
         // 后者保证这个值确实是本次删除写的，而不是某个本来就叫 `x_deleted_7` 的真名字。
         if meta.unrename.iter().any(|(c, _)| *c == meta.label)
-            && let Some((base, original_id)) =
-                crate::common::soft_delete_key::split_freed_key(&label)
-            && original_id == id
+            && let Some(base) = crate::common::soft_delete_key::original_key(&label, id)
             && !base.is_empty()
         {
             label = base.to_string();
@@ -693,9 +693,9 @@ pub async fn list(
     let count_rows = db
         .query_all_raw(counter.finish())
         .await
-        .map_err(|e| ServiceError::internal(&format!("回收站计数失败: {e}")))?;
+        .map_err(|e| ServiceError::internal("回收站计数失败").with_source(e))?;
     let total = raw_cell::aggregate_count(count_rows.into_iter().next(), "c")
-        .map_err(|e| ServiceError::internal(&format!("回收站计数读取失败: {e}")))?;
+        .map_err(|e| ServiceError::internal("回收站计数读取失败").with_source(e))?;
     Ok((out, total.max(0) as u64))
 }
 
@@ -753,7 +753,7 @@ pub async fn restore(
     let txn = db
         .begin()
         .await
-        .map_err(|e| ServiceError::internal(&format!("开启恢复事务失败: {e}")))?;
+        .map_err(|e| ServiceError::internal("开启恢复事务失败").with_source(e))?;
 
     // ① 读候选（含要反解的列与上级键）
     let mut select_cols = vec![meta.pk.to_string(), meta.label.to_string()];
@@ -787,14 +787,14 @@ pub async fn restore(
     let raw_rows = txn
         .query_all_raw(binder.finish())
         .await
-        .map_err(|e| ServiceError::internal(&format!("读取回收站记录失败: {e}")))?;
+        .map_err(|e| ServiceError::internal("读取回收站记录失败").with_source(e))?;
 
     let mut queue: Vec<PendingRow> = Vec::with_capacity(raw_rows.len());
     for row in &raw_rows {
         let id = raw_cell::required_i64(row, meta.pk)
-            .map_err(|e| ServiceError::internal(&format!("读取主键失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("读取主键失败").with_source(e))?;
         let label = raw_cell::optional_str(row, meta.label)
-            .map_err(|e| ServiceError::internal(&format!("读取展示列失败: {e}")))?
+            .map_err(|e| ServiceError::internal("读取展示列失败").with_source(e))?
             .unwrap_or_default();
         let mut renamed = Vec::new();
         for (col, _) in meta.unrename {
@@ -806,10 +806,10 @@ pub async fn restore(
         // 而 SQLite/MySQL 会静默隐式转换 ⇒ 不区分就只有 PG 部署炸。
         let parent_key = match meta.parent {
             Some((self_col, _, _, true)) => raw_cell::optional_i64(row, self_col)
-                .map_err(|e| ServiceError::internal(&format!("读取上级键失败: {e}")))?
+                .map_err(|e| ServiceError::internal("读取上级键失败").with_source(e))?
                 .map(ParentKey::Num),
             Some((self_col, _, _, false)) => raw_cell::optional_str(row, self_col)
-                .map_err(|e| ServiceError::internal(&format!("读取上级键失败: {e}")))?
+                .map_err(|e| ServiceError::internal("读取上级键失败").with_source(e))?
                 .map(ParentKey::Text),
             None => None,
         };
@@ -860,18 +860,19 @@ pub async fn restore(
             let mut assign: Vec<(&'static str, String)> = Vec::new();
             let mut conflict: Option<String> = None;
             for (col, current) in &row.renamed {
-                let Some((base, original_id)) =
-                    crate::common::soft_delete_key::split_freed_key(current)
+                let Some(base) = crate::common::soft_delete_key::original_key(current, row.id)
                 else {
                     // 不是本函数写的形态（Revive 语义保留原名 / 历史手工改库）：原样不动
                     continue;
                 };
-                if original_id != row.id || base.is_empty() {
-                    // 反解出的主键不是本行 ⇒ 这个值不是本次删除写的，猜错会把别人的键值搬过来
+                if base.is_empty() {
+                    // 反解出的主键不是本行（`original_key` 已按主键过滤）或剥完是空串：
+                    // 猜错会把别人的键值搬过来
                     continue;
                 }
-                if taken.iter().any(|(c, v)| c == col && v == base)
-                    || value_in_use(&txn, meta, col, base, tenant_col, tid).await?
+                let base = base.to_string();
+                if taken.iter().any(|(c, v)| c == col && v == &base)
+                    || value_in_use(&txn, meta, col, &base, tenant_col, tid).await?
                 {
                     conflict = Some((*col).to_string());
                     skipped.push(SkippedRow {
@@ -881,7 +882,7 @@ pub async fn restore(
                     });
                     break;
                 }
-                assign.push((*col, base.to_string()));
+                assign.push((*col, base));
             }
             if conflict.is_some() {
                 continue;
@@ -907,7 +908,7 @@ pub async fn restore(
             let res = txn
                 .execute_raw(upd.finish())
                 .await
-                .map_err(|e| ServiceError::internal(&format!("恢复写入失败: {e}")))?;
+                .map_err(|e| ServiceError::internal("恢复写入失败").with_source(e))?;
             if res.rows_affected() == 1 {
                 restored += 1;
                 restored_ids.push(row.id);
@@ -960,7 +961,7 @@ pub async fn restore(
 
     txn.commit()
         .await
-        .map_err(|e| ServiceError::internal(&format!("提交恢复事务失败: {e}")))?;
+        .map_err(|e| ServiceError::internal("提交恢复事务失败").with_source(e))?;
     Ok(RestoreReport {
         restored,
         skipped,
@@ -996,13 +997,13 @@ async fn parent_still_deleted<C: ConnectionTrait>(
     let rows = conn
         .query_all_raw(binder.finish())
         .await
-        .map_err(|e| ServiceError::internal(&format!("读取上级记录失败: {e}")))?;
+        .map_err(|e| ServiceError::internal("读取上级记录失败").with_source(e))?;
     match rows.first() {
         // 上级行不存在 ⇒ 同样不能恢复（父级被彻底删了，恢复出孤儿）
         None => Ok(true),
         Some(row) => {
             let flag = raw_cell::optional_str(row, "d")
-                .map_err(|e| ServiceError::internal(&format!("读取上级删除态失败: {e}")))?
+                .map_err(|e| ServiceError::internal("读取上级删除态失败").with_source(e))?
                 .unwrap_or_default();
             Ok(flag != "0")
         }
@@ -1037,7 +1038,7 @@ async fn value_in_use<C: ConnectionTrait>(
     let rows = conn
         .query_all_raw(binder.finish())
         .await
-        .map_err(|e| ServiceError::internal(&format!("读取唯一键占用情况失败: {e}")))?;
+        .map_err(|e| ServiceError::internal("读取唯一键占用情况失败").with_source(e))?;
     Ok(!rows.is_empty())
 }
 
@@ -1115,7 +1116,7 @@ async fn purge_one(
         let rows = txn
             .query_all_raw(sb.finish())
             .await
-            .map_err(|e| ServiceError::internal(&format!("读取待删行的引用值失败: {e}")))?;
+            .map_err(|e| ServiceError::internal("读取待删行的引用值失败").with_source(e))?;
         if let Some(value) = rows
             .first()
             .and_then(|r| raw_cell::optional_str(r, "v").ok().flatten())
@@ -1127,9 +1128,7 @@ async fn purge_one(
             // 子行成孤儿。所以候选值 = {当前值, 反解原名}，任一命中即阻断。
             let mut candidates: Vec<String> = vec![value.clone()];
             if meta.unrename.iter().any(|(c, _)| *c == ref_col)
-                && let Some((base, original_id)) =
-                    crate::common::soft_delete_key::split_freed_key(&value)
-                && original_id == id
+                && let Some(base) = crate::common::soft_delete_key::original_key(&value, id)
                 && !base.is_empty()
                 && base != value
             {
@@ -1147,7 +1146,7 @@ async fn purge_one(
                     let count_rows = txn
                         .query_all_raw(cb.finish())
                         .await
-                        .map_err(|e| ServiceError::internal(&format!("检查子表引用失败: {e}")))?;
+                        .map_err(|e| ServiceError::internal("检查子表引用失败").with_source(e))?;
                     let n =
                         raw_cell::aggregate_count(count_rows.into_iter().next(), "c").unwrap_or(0);
                     if n > 0 {
@@ -1177,7 +1176,7 @@ async fn purge_one(
     let res = txn
         .execute_raw(binder.finish())
         .await
-        .map_err(|e| ServiceError::internal(&format!("彻底删除失败: {e}")))?;
+        .map_err(|e| ServiceError::internal("彻底删除失败").with_source(e))?;
     if res.rows_affected() == 0 {
         // 父行没删掉（被恢复 / 不属于本租户 / 已不满足时间条件）⇒ **不得**动关联行：
         // 保留关联才有意义，删了就是"数据还在但授权没了"。
@@ -1190,9 +1189,9 @@ async fn purge_one(
         let mut cb = Binder::new(backend, format!("DELETE FROM {child_table}"));
         let ph = cb.bind_i64(id);
         cb.push(&format!(" WHERE {child_col} = {ph}"));
-        txn.execute_raw(cb.finish())
-            .await
-            .map_err(|e| ServiceError::internal(&format!("清理关联表 {child_table} 失败: {e}")))?;
+        txn.execute_raw(cb.finish()).await.map_err(|e| {
+            ServiceError::internal(&format!("清理关联表 {child_table} 失败")).with_source(e)
+        })?;
     }
     Ok(PurgeOutcome::Deleted)
 }
@@ -1220,7 +1219,7 @@ pub async fn purge(
     let txn = db
         .begin()
         .await
-        .map_err(|e| ServiceError::internal(&format!("开启彻底删除事务失败: {e}")))?;
+        .map_err(|e| ServiceError::internal("开启彻底删除事务失败").with_source(e))?;
 
     // 逐条删（最多 `MAX_BATCH_DELETE_SIZE` = 100 条，语句开销可忽略）：只有这样才能
     // "只给真的被删掉的行清关联"。重复 id 不会重复计数——第二次删影响行数为 0。
@@ -1254,7 +1253,7 @@ pub async fn purge(
 
     txn.commit()
         .await
-        .map_err(|e| ServiceError::internal(&format!("提交彻底删除事务失败: {e}")))?;
+        .map_err(|e| ServiceError::internal("提交彻底删除事务失败").with_source(e))?;
     Ok(removed)
 }
 
@@ -1357,7 +1356,7 @@ async fn auto_purge_table(
     let txn = db
         .begin()
         .await
-        .map_err(|e| ServiceError::internal(&format!("开启自动清理事务失败: {e}")))?;
+        .map_err(|e| ServiceError::internal("开启自动清理事务失败").with_source(e))?;
 
     let mut binder = Binder::new(
         backend,
@@ -1373,7 +1372,7 @@ async fn auto_purge_table(
     let rows = txn
         .query_all_raw(binder.finish())
         .await
-        .map_err(|e| ServiceError::internal(&format!("读取待清理行失败: {e}")))?;
+        .map_err(|e| ServiceError::internal("读取待清理行失败").with_source(e))?;
     let ids: Vec<i64> = rows
         .iter()
         .filter_map(|r| raw_cell::optional_i64(r, "p").ok().flatten())
@@ -1409,7 +1408,7 @@ async fn auto_purge_table(
     }
     txn.commit()
         .await
-        .map_err(|e| ServiceError::internal(&format!("提交自动清理事务失败: {e}")))?;
+        .map_err(|e| ServiceError::internal("提交自动清理事务失败").with_source(e))?;
     Ok((removed, skipped))
 }
 
@@ -1482,6 +1481,17 @@ mod tests {
             .unwrap_or_else(|e| panic!("查询失败: {e}\nSQL: {sql}"));
         raw_cell::aggregate_count(rows.into_iter().next(), "c")
             .unwrap_or_else(|e| panic!("计数读取失败: {e}\nSQL: {sql}"))
+    }
+
+    /// 读一个文本单元格（`AS v`）。只看真实落库值，不看函数返回值——
+    /// "写成功 ≠ 落库成功"（b436 的 `extra` 列教训）。
+    async fn text(db: &DatabaseConnection, sql: String) -> String {
+        let rows = db
+            .query_all_raw(Statement::from_string(DatabaseBackend::Sqlite, sql.clone()))
+            .await
+            .unwrap_or_else(|e| panic!("查询失败: {e}\nSQL: {sql}"));
+        raw_cell::required_str(rows.first().expect("查询必须返回一行"), "v")
+            .unwrap_or_else(|e| panic!("文本读取失败: {e}\nSQL: {sql}"))
     }
 
     /// 采集面自证 + 双向对账：**真实 schema** 里每一张带 `del_flag` 的表都必须
@@ -2310,6 +2320,100 @@ mod tests {
             .expect("二次恢复不该报错");
         assert_eq!(again.restored, 0);
         assert_eq!(again.skipped.len(), 1);
+    }
+
+    /// b437：`删除 → 恢复 → 再删除` 不得让 `_deleted_` 后缀累积。
+    ///
+    /// 真机原现象（b435 登记为已知限制）：第二次删除把值写成
+    /// `u_deleted_5428_deleted_5428`，列表只剥一层 ⇒ 使用者看到 `u_deleted_5428`。
+    /// 本判据从**库里的值**取证（不是看报告字段），并额外覆盖"库里已存着双层值"的存量行。
+    #[tokio::test]
+    async fn repeated_delete_does_not_accumulate_deleted_suffix() {
+        let db = migrated().await;
+        exec(
+            &db,
+            "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, status, del_flag, tenant_id) \
+             VALUES (90021, 'b437角色', 'b437rk', 1, '0', '0', 0)"
+                .to_string(),
+        )
+        .await;
+
+        // 第一次删除：写入一层后缀
+        let first = crate::common::soft_delete_key::freed_key("b437rk", 90021, 100);
+        assert_eq!(first, "b437rk_deleted_90021");
+        exec(
+            &db,
+            format!(
+                "UPDATE sys_role SET del_flag = '2', role_key = '{first}' WHERE role_id = 90021"
+            ),
+        )
+        .await;
+
+        // 恢复：必须还原成原名
+        let report = restore(&db, "sys_role", None, &[90021], "tester")
+            .await
+            .expect("恢复失败");
+        assert_eq!(report.restored, 1);
+        let restored_key = text(
+            &db,
+            "SELECT role_key AS v FROM sys_role WHERE role_id = 90021".to_string(),
+        )
+        .await;
+        assert_eq!(restored_key, "b437rk", "恢复必须写回原名");
+
+        // 第二次删除：用**上一轮真正的写入值**继续，后缀不得叠第二层
+        let second = crate::common::soft_delete_key::freed_key(&restored_key, 90021, 100);
+        assert_eq!(
+            second, first,
+            "同一主键再删除必须幂等（否则回收站永远显示删除时造出来的内部值）"
+        );
+        exec(
+            &db,
+            format!(
+                "UPDATE sys_role SET del_flag = '2', role_key = '{second}' WHERE role_id = 90021"
+            ),
+        )
+        .await;
+        let stored = text(
+            &db,
+            "SELECT role_key AS v FROM sys_role WHERE role_id = 90021".to_string(),
+        )
+        .await;
+        assert_eq!(stored, "b437rk_deleted_90021");
+        assert!(
+            !stored.contains("_deleted_90021_deleted_"),
+            "双层后缀说明写入侧没做幂等：{stored}"
+        );
+
+        // 存量双层行（b437 之前产生的）在恢复路径上必须自愈。
+        // 注：`sys_role` 的展示列是 `role_name`（不在 `unrename` 里），所以这里断言的是
+        // **恢复写入值**；`original_key` 的多层剥离本身由 `soft_delete_key` 的单测覆盖。
+        exec(
+            &db,
+            "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, status, del_flag, tenant_id) \
+             VALUES (90022, '存量双层', 'legacy_deleted_90022_deleted_90022', 2, '0', '2', 0)"
+                .to_string(),
+        )
+        .await;
+        let (rows, total) = list(&db, "sys_role", None, Some("存量双层"), 1, 10)
+            .await
+            .expect("列表失败");
+        assert_eq!(total, 1, "存量双层行必须仍能被列出（不得因反解失败而消失）");
+        assert_eq!(rows[0].label, "存量双层");
+        let healed = restore(&db, "sys_role", None, &[90022], "tester")
+            .await
+            .expect("存量行恢复失败");
+        assert_eq!(healed.restored, 1);
+        assert_eq!(
+            healed.renamed[0].value, "legacy",
+            "恢复写入值也必须是原名（否则使用者改不回自己的数据）"
+        );
+        let healed_key = text(
+            &db,
+            "SELECT role_key AS v FROM sys_role WHERE role_id = 90022".to_string(),
+        )
+        .await;
+        assert_eq!(healed_key, "legacy", "库里必须是原名，而不是带残留后缀的值");
     }
 
     /// 唯一键冲突：在用行占着目标值时必须跳过并点名该值，**不得**让唯一索引抛 500。

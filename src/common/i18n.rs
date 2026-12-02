@@ -160,6 +160,36 @@ where
     }
 }
 
+/// 操作日志业务类型表：(code, zh, en)，与 `sys_oper_type` 字典逐项对应。
+///
+/// b437：导出（xlsx）此前把 `business_type` 原样输出成 `1/2/3/5…`——同一张表里
+/// "状态"列已经翻译成"正常/异常"，唯独业务类型要读者自己去查字典。
+/// 审计报告是给人看的，数字码不算可读（这也是"导出即外带面"的基本要求）。
+///
+/// 与 `middleware::oper_log::infer_business_type` 的产出一一对应，由
+/// `business_types_cover_every_inferable_code` 逐码对账。
+pub const OPER_BUSINESS_TYPES: &[(i32, &str, &str)] = &[
+    (0, "其他", "Other"),
+    (1, "新增", "Insert"),
+    (2, "修改", "Update"),
+    (3, "删除", "Delete"),
+    (4, "授权", "Grant"),
+    (5, "导出", "Export"),
+    (6, "导入", "Import"),
+    (7, "强退", "Force Logout"),
+    (8, "生成代码", "Code Generation"),
+    (9, "清空数据", "Clean Data"),
+];
+
+/// 按 code 翻译业务类型；未登记的 code 回退成数字串（旧数据/将来的新码不得被吞掉）。
+pub fn oper_business_type(code: i32) -> Cow<'static, str> {
+    OPER_BUSINESS_TYPES
+        .iter()
+        .find(|(c, _, _)| *c == code)
+        .map(|(_, zh, en)| Cow::Borrowed(pick(zh, en)))
+        .unwrap_or_else(|| Cow::Owned(code.to_string()))
+}
+
 /// 操作日志模块标题表：(key, zh, en)
 ///
 /// 与 `middleware::oper_log::infer_module_title` 一一对应；
@@ -197,6 +227,28 @@ pub const MODULE_TITLES: &[(&str, &str, &str)] = &[
         "SSO Client Management",
     ),
     ("module.ssoConsent", "SSO 授权同意", "SSO Consent"),
+    // b437：此前 104 个写端点的模块列在日志里全是"其他"，下表与
+    // `middleware::oper_log::MODULE_PREFIXES` 由
+    // `oper_log::tests::module_titles_cover_every_inferable_key` 逐键对账。
+    ("module.recycle", "回收站", "Recycle Bin"),
+    ("module.tenant", "租户管理", "Tenant Management"),
+    ("module.msg", "消息中心", "Messages"),
+    ("module.report", "报表管理", "Reports"),
+    ("module.dataset", "数据集", "Datasets"),
+    ("module.reportBoard", "数据大屏", "Data Board"),
+    ("module.dataRule", "数据权限", "Data Permissions"),
+    ("module.scim", "SCIM 同步", "SCIM Provisioning"),
+    ("module.ipLocation", "IP 归属地", "IP Geolocation"),
+    ("module.uploadConfig", "上传配置", "Upload Settings"),
+    ("module.pat", "访问令牌", "Access Tokens"),
+    ("module.file", "文件管理", "Files"),
+    ("module.oauth", "OAuth 客户端", "OAuth Providers"),
+    ("module.alert", "告警规则", "Alert Rules"),
+    ("module.frontendError", "前端错误", "Frontend Errors"),
+    ("module.observability", "可观测性", "Observability"),
+    ("module.recording", "操作录制", "Op Recording"),
+    ("module.httpDebug", "HTTP 调试", "HTTP Debug"),
+    ("module.sso", "SSO 协议端点", "SSO Endpoints"),
     ("module.other", "其他", "Other"),
 ];
 
@@ -365,6 +417,69 @@ mod tests {
             age: 50,
         };
         assert!(validate(&dto).is_ok());
+    }
+
+    /// b437：业务类型表必须覆盖 `infer_business_type` 的**每一个**产出码。
+    ///
+    /// 这一条是双向的：表里有但推断不出来的码（死配置）也报——否则导出里会出现
+    /// "某种永不发生的类型"，下一个人删表项时不知道它其实没被用。
+    #[test]
+    fn business_types_cover_every_inferable_code() {
+        use crate::middleware::oper_log::infer_business_type;
+        use axum::http::Method;
+
+        // 每个 code 至少有一条真实形状能推断出来
+        let samples: &[(&str, i32)] = &[
+            ("/system/user", 1),            // POST → 新增
+            ("/system/user/2", 2),          // PUT → 修改
+            ("/system/user/2", 3),          // DELETE → 删除
+            ("/monitor/operlog/export", 5), // */export → 导出
+            ("/system/user/import", 6),     // */import → 导入
+            ("/monitor/online/abc", 7),     // 强退（DELETE）
+            ("/tool/gen/code", 8),          // 生成代码（POST）
+            ("/monitor/operlog/clean", 9),  // 清空
+            ("/logout", 0),                 // 其他
+        ];
+        for (path, want) in samples {
+            let method = match *want {
+                2 => Method::PUT,
+                3 => Method::DELETE,
+                _ => Method::POST,
+            };
+            // 强退只在 DELETE 上成立，清空/删除类按各自方法
+            let method = match *want {
+                7 => Method::DELETE,
+                9 => Method::DELETE,
+                _ => method,
+            };
+            assert_eq!(
+                infer_business_type(method, path),
+                *want,
+                "样本 {path} 推断结果与预期不一致"
+            );
+            assert!(
+                OPER_BUSINESS_TYPES.iter().any(|(c, _, _)| c == want),
+                "业务类型 {want} 能推断出来但表里没有文案（导出会露出裸数字）"
+            );
+        }
+        // 4（授权）当前没有推断路径，属字典里的历史档：允许存在但要显式登记理由。
+        // 这里只断言"表里没有它推断不出来又没理由的码"——用白名单形式写死。
+        const NO_INFERENCE_OK: &[i32] = &[4];
+        let producible: Vec<i32> = {
+            let mut v: Vec<i32> = samples.iter().map(|(_, c)| *c).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        for (code, _, _) in OPER_BUSINESS_TYPES {
+            assert!(
+                producible.contains(code) || NO_INFERENCE_OK.contains(code),
+                "业务类型 {code} 在表里但没有任何推断路径能产出它，也没登记豁免理由"
+            );
+        }
+        // 回退：未登记的码不得被吞成空串
+        assert_eq!(oper_business_type(99), "99");
+        assert_eq!(oper_business_type(3), "删除");
     }
 
     #[test]

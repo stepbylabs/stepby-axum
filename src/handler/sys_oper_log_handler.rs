@@ -351,9 +351,12 @@ pub async fn export(
             key: "businessType",
             header: ("业务类型", "Business Type"),
             getter: |r: &SysOperLogModel| {
+                // b437：此前原样输出数字码（1/2/3/5…），同一张表里"状态"列却是
+                // "正常/异常"——审计报告要给人读，数字码要读者自己去查字典。
+                // 未登记的码回退成数字串（不得被吞成空串）。
                 CellValue::Text(
                     r.business_type
-                        .map(|b| b.to_string())
+                        .map(|b| crate::common::i18n::oper_business_type(b).into_owned())
                         .unwrap_or_default()
                         .into(),
                 )
@@ -546,10 +549,18 @@ pub async fn stats(
 /// 操作日志业务类型分布（仪表盘饼图专用聚合接口，G5）
 ///
 /// 替代前端拉取 pageSize=1000 全量明细后在客户端分组的低效做法，
-/// 改为后端 GROUP BY business_type 一次性返回 insert/update/delete/other 四桶计数。
+/// 改为后端 GROUP BY business_type 一次性返回各档计数（b437：由四桶扩到
+/// `sys_oper_type` 全档——导出/导入/强退/生成代码/清空此前全折进 other）。
+///
+/// `days`：与 `/monitor/operlog/stats` **同一个窗口语义**（缺省 = 全历史）。
+/// 大屏六张图共用一个 7/14/30 选择器，唯独这张不传窗口时它是"上线以来"的数——
+/// 与旁边那张"近 7 天"的图并列，读数的人会得出相反结论。
 #[utoipa::path(
     get,
     path = "/monitor/operlog/stats-by-type",
+    params(
+        ("days" = Option<i64>, Query, description = "统计窗口天数（缺省 = 全历史）")
+    ),
     responses(
         (status = 200, description = "查询成功", body = AjaxResult<OperLogTypeStatsVo>),
         (status = 500, description = "服务器错误"),
@@ -559,11 +570,13 @@ pub async fn stats(
 pub async fn stats_by_type(
     State(state): State<Arc<AppState>>,
     operator: Operator,
+    Query(params): Query<AuditStatsQuery>,
 ) -> Result<AjaxResult<OperLogTypeStatsVo>, AppError> {
     let tenant_scope = crate::common::tenant::tenant_scope(operator.tenant_id());
+    let days = params.days.map(|d| d.clamp(1, 365));
     let vo = state
         .oper_log_service
-        .oper_log_type_stats(tenant_scope)
+        .oper_log_type_stats(tenant_scope, days)
         .await?;
     Ok(AjaxResult::success(vo))
 }

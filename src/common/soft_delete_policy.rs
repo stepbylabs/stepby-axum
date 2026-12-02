@@ -204,13 +204,16 @@ pub const POLICIES: &[Policy] = &[
         table: "sys_tenant",
         entity: "SysTenant",
         modes: &[Mode::Rename, Mode::Revive],
-        why: "租户删除是回收站语义：tenant_code 改名为 `{原名}_deleted_{id}` 释放 uk_sys_tenant_code；restore 用 split_freed_key 反解原名，并兼容 b128 之前写入的 `_del_{id}` 存量形态。",
+        why: "租户删除是回收站语义：tenant_code 改名为 `{原名}_deleted_{id}` 释放 uk_sys_tenant_code；restore 用 `original_key` 反解原名（b437：可连续剥离同一主键的多层后缀，`恢复→再删除` 不再叠出 `x_deleted_5_deleted_5`），并兼容 b128 之前写入的 `_del_{id}` 存量形态。",
         anchors: &[
             anchor(
                 "src/service/sys_tenant_service.rs",
                 "soft_delete_key::freed_key(",
             ),
-            anchor("src/service/sys_tenant_service.rs", "split_freed_key(code)"),
+            // b437：反解入口由 `split_freed_key` 换成 `original_key`（多层自愈）。
+            // 锚点必须跟着改 —— 否则这条活性判据会一直红在"证据已消失"，
+            // 而真正该盯的是"恢复路径还在用统一反解实现"。
+            anchor("src/service/sys_tenant_service.rs", "original_key(code,"),
         ],
     },
     Policy {

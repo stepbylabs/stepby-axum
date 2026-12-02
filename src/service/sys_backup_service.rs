@@ -611,7 +611,7 @@ fn sweep_stale_backup_tmp_files_blocking(
 ) -> Result<BackupTmpSweep, ServiceError> {
     let mut out = BackupTmpSweep::default();
     let entries = std::fs::read_dir(dir)
-        .map_err(|e| ServiceError::internal(&format!("备份目录读取失败: {e}")))?;
+        .map_err(|e| ServiceError::internal("备份目录读取失败").with_source(e))?;
     let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
         let fname = entry.file_name();
@@ -1021,17 +1021,17 @@ impl SysBackupService {
         })
         .await
         .map_err(|e| ServiceError::internal(&e.to_string()))?
-        .map_err(|e| ServiceError::internal(&format!("备份加密失败: {}", e)))?;
+        .map_err(|e| ServiceError::internal("备份加密失败").with_source(e))?;
 
         // 原子替换：写临时文件 + rename（同目录 rename 保证原子性）
         let tmp_path = file_path.with_extension("enc_tmp");
         // b402：私有档落盘（Unix 0600）——密文同样是全库数据
         crate::common::atomic_write::write_atomic_private_async(&tmp_path, &encrypted)
             .await
-            .map_err(|e| ServiceError::internal(&format!("加密产物写入失败: {}", e)))?;
+            .map_err(|e| ServiceError::internal("加密产物写入失败").with_source(e))?;
         tokio::fs::rename(&tmp_path, file_path)
             .await
-            .map_err(|e| ServiceError::internal(&format!("加密产物替换失败: {}", e)))?;
+            .map_err(|e| ServiceError::internal("加密产物替换失败").with_source(e))?;
 
         tracing::info!(
             "备份产物已加密 (file={}, plaintext_bytes={}, cipher_bytes={})",

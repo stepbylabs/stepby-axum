@@ -3773,6 +3773,41 @@ mod tests;
     ///
     /// 现在三个 DTO 都是 `rename_all = "camelCase"` + 逐字段 `alias`（旧 snake_case 仍可用），
     /// 本锁防回潮：新写的查询 DTO 若只认 snake_case，前端/第三方按约定拼参数就是 400。
+    /// 判定单行是否把**根因**格式进了 `internal(...)` 的文案参数。
+    ///
+    /// 只认两种形态（b351 的教训：inline 与 comma 要分别建判据）：
+    /// - `{e}` / `{e:?}` 出现在字符串字面量内
+    /// - `"…{}"` 紧跟 `, e)` / `, err)`
+    ///
+    /// 刻意**不**判 `internal(&e.to_string())`：那种形态没有"文案 + 根因"可分离，
+    /// 抓它得先确定"这句话是不是给人看的"，属另一族（已在 b351 台账里按实登记）。
+    fn internal_inlines_root_cause(line: &str) -> Option<String> {
+        let at = line.find("internal(")?;
+        let rest = &line[at..];
+        let fmt_at = rest.find("&format!(")?;
+        let body = &rest[fmt_at..];
+        // 取第一个字符串字面量的内容（format! 的第一个实参）
+        let q1 = body.find('"')?;
+        let q2 = body[q1 + 1..].find('"')? + q1 + 1;
+        let literal = &body[q1 + 1..q2];
+        if literal.contains("{e}") || literal.contains("{e:?}") || literal.contains("{err}") {
+            return Some("inline {e}".to_string());
+        }
+        if literal.contains("{}") {
+            // 只有紧跟的实参确实是错误值才算违规
+            let after = &body[q2 + 1..];
+            let arg = after
+                .trim_start_matches(|c: char| c == '"' || c == ',' || c.is_whitespace())
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or("");
+            if arg == "e" || arg == "err" {
+                return Some("comma {}, e".to_string());
+            }
+        }
+        None
+    }
+
     #[test]
     fn query_dtos_use_camel_case_params() {
         use crate::common::prod_scan::{prod_files, require_volume};
@@ -3839,6 +3874,93 @@ mod tests;
             got[0].2.contains("rename_all = \"camelCase\""),
             "合规写法的属性段必须被取到，实际: {:?}",
             got[0].2
+        );
+    }
+
+    /// **500 响应体不得携带根因**（b351 立的口径，b437 补锁）。
+    ///
+    /// ## 立的案
+    ///
+    /// b351 把 `ServiceError::internal(&format!("…: {e}"))` 全族收敛成
+    /// `internal("用户可读文案").with_source(e)`：**文案进响应、根因进 tracing**。
+    /// 当时扫了 13 个文件 67 处，但**没有留下任何判据**——于是 b433/b434 新写的
+    /// 回收站（28 处）与备份（4 处）原地把口径写了回去。ψ 后果是按方言分级的：
+    ///
+    /// ```text
+    /// SQLite : 内部错误几乎不出现，缺陷不可见
+    /// MySQL  : 1406/22001 的原文含列名、表名、截断值
+    /// PG     : 22001 的原文含 relation/column 名与 SQL 片段
+    /// ```
+    ///
+    /// 而 500 响应体是**任何已登录用户**都能看到的面（前端 toast 直接展示），
+    /// 等于把库表结构广播给最不该看到它的那一方。
+    ///
+    /// ## 判据
+    ///
+    /// 生产码里 `internal(` 的**文案参数**不得把错误变量格式进去：
+    /// - `internal(&format!("…{e}…"))`
+    /// - `internal(&format!("…{}",    e))`
+    ///
+    /// 允许的形态（两条都要留，否则"带非错误插值的诊断上下文"会被逼成裸串）：
+    /// - `internal("文案").with_source(e)` —— 首选
+    /// - `internal(&format!("…{child_table}…")).with_source(e)` —— 上下文是**配置**不是根因
+    ///
+    /// 采集面 = 全部生产 `.rs`（体量下限自证），注释已剔除。
+    #[test]
+    fn internal_error_must_not_inline_root_cause() {
+        use crate::common::prod_scan::{prod_files, require_volume};
+
+        let files = prod_files(&Scan {
+            exclude: SELF_EXCLUDE,
+            ..Scan::default()
+        });
+        require_volume(&files, 300, 20_000, "500 响应体脱敏锁");
+
+        let mut hits: Vec<String> = Vec::new();
+        for f in &files {
+            for (line_no, line) in f.text().lines().enumerate() {
+                if let Some(reason) = internal_inlines_root_cause(line) {
+                    hits.push(format!("{}:{}  {reason}", f.rel, line_no + 1));
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "500 响应体不得携带根因（文案进响应、根因进 tracing，b351 口径）。\n\
+             改法：`internal(\"用户可读文案\").with_source(e)`；\
+             若文案里还有**非根因**插值（表名/探针名等诊断上下文）可以保留 format!，\
+             但必须同时 `.with_source(e)`。\n命中：\n  {}",
+            hits.join("\n  ")
+        );
+
+        // 合成双向：被禁形态必须被抓到、合规形态不得误伤
+        assert_eq!(
+            internal_inlines_root_cause(
+                r#"x.map_err(|e| ServiceError::internal(&format!("查询失败: {e}")))?;"#
+            ),
+            Some("inline {e}".to_string()),
+            "合成违规（inline {{e}}）必须被抓到，否则本锁恒绿"
+        );
+        assert_eq!(
+            internal_inlines_root_cause(
+                r#"x.map_err(|e| ServiceError::internal(&format!("写入失败: {}", e)))?;"#
+            ),
+            Some("comma {}, e".to_string()),
+            "合成违规（comma 形态）必须被抓到——b351 的教训就是两种 format 形态要分别建判据"
+        );
+        assert_eq!(
+            internal_inlines_root_cause(
+                r#"x.map_err(|e| ServiceError::internal("查询失败").with_source(e))?;"#
+            ),
+            None,
+            "合规写法不得被误伤"
+        );
+        assert_eq!(
+            internal_inlines_root_cause(
+                r#"x.map_err(|e| ServiceError::internal(&format!("清理 {child_table} 失败")).with_source(e))?;"#
+            ),
+            None,
+            "上下文是配置（不是根因）的 format! 必须放行，否则逼着人把诊断信息删掉"
         );
     }
 }

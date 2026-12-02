@@ -994,15 +994,28 @@ impl SysOperLogService {
     pub async fn oper_log_type_stats(
         &self,
         tenant_scope: Option<i64>,
+        days: Option<i64>,
     ) -> Result<OperLogTypeStatsVo, ServiceError> {
+        // b437：`days` 与 `/monitor/operlog/stats` 的窗口同源（同一 `stats_window_start`）。
+        //
+        // 立案：大屏上六张图共用 7/14/30 选择器，唯独"操作类型分布"是全历史
+        // （此端点没有窗口参数）。用户切到"近 7 天"后看这张图，会得出
+        // "近一周导出 0 次"之外完全相反的结论——它不是"近一周"的数，是"上线以来"的数。
+        // 传 `None` 保留旧的全历史语义（首页 widget 用，它没有窗口选择器）。
+        let window_start = days.map(Self::stats_window_start);
         let rows = self
             .oper_log_repo
-            .stats_by_business_type(tenant_scope, None)
+            .stats_by_business_type(tenant_scope, window_start)
             .await?;
         let mut vo = OperLogTypeStatsVo {
             insert: 0,
             update: 0,
             delete: 0,
+            export: 0,
+            import: 0,
+            force_logout: 0,
+            gen_code: 0,
+            clean: 0,
             other: 0,
         };
         for (bt, cnt) in rows {
@@ -1010,6 +1023,14 @@ impl SysOperLogService {
                 1 => vo.insert += cnt,
                 2 => vo.update += cnt,
                 3 => vo.delete += cnt,
+                // b437：5/6/7/8/9 此前全被折进 `other`——于是"操作类型分布"里
+                // 导出、导入、强退、生成代码、清空五类共用同一个扇区，图上写着"其他"，
+                // 而审计最关心的"谁在导出数据"根本点不出来。
+                5 => vo.export += cnt,
+                6 => vo.import += cnt,
+                7 => vo.force_logout += cnt,
+                8 => vo.gen_code += cnt,
+                9 => vo.clean += cnt,
                 _ => vo.other += cnt,
             }
         }
@@ -1738,13 +1759,22 @@ pub struct AuditBusinessTypeStat {
 
 /// 操作日志业务类型分布（仪表盘饼图用，G5）
 ///
-/// 直接返回 insert/update/delete/other 四桶计数，避免前端拉取全量明细再分组。
+/// 直接返回各业务类型计数（与 `sys_oper_type` 字典一一对应），避免前端拉取全量明细再分组。
+///
+/// b437：原来是 `insert/update/delete/other` 四桶，5~9 全折进 `other`——
+/// 导出（5）在审计里是最该被单独看见的一类，折进"其他"等于把扇区图变成免责声明。
+/// 现按字典逐项展开；字段名是 `forceLogout` / `genCode` 这类驼峰，与前端字典键一致。
 #[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OperLogTypeStatsVo {
     pub insert: i64,
     pub update: i64,
     pub delete: i64,
+    pub export: i64,
+    pub import: i64,
+    pub force_logout: i64,
+    pub gen_code: i64,
+    pub clean: i64,
     pub other: i64,
 }
 
