@@ -345,6 +345,14 @@ impl AppInitializer {
             .await
             .map_err(|e| anyhow::anyhow!("初始化 sys_oper_log.user_agent 列失败: {}", e))?;
 
+        // 3.3b-2 b450：sys_oper_log.oper_url 超列宽存量归一（等价
+        // `m20261203_000001_oper_url_truncate`）。必须在启动**早期**跑：该列一旦
+        // 超宽，MySQL/PG 上后续任何一次写操作日志都会 1406/22001 失败，而失败点在
+        // "业务已执行完、只差记一笔审计"之后——审计链静默丢条目的隐蔽性远高于启动慢一拍。
+        ensure_oper_url_within_column_width(&db)
+            .await
+            .map_err(|e| anyhow::anyhow!("初始化 sys_oper_log.oper_url 列宽归一失败: {}", e))?;
+
         // 3.3c b374：排序号存量值钳回 0..=999（等价 m20261129_000001_order_num_clamp）。
         // 必须在种子/业务启动前执行：写侧判据已收紧，存量超界值不先钳会让
         // "编辑存量行"变成死局（回显 5000 → 提交 → 400）。

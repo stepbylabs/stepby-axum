@@ -222,6 +222,11 @@ pub struct FrontendErrorStatsQuery {
     pub begin_time: Option<String>,
     /// 统计区间终点（含当天整天）
     pub end_time: Option<String>,
+    /// 来源排除列表（逗号分隔，如 `vital`）——与列表同一参数名、同一白名单。
+    ///
+    /// b450：页面默认传 `excludeSource=vital` 让列表只显示异常，统计侧此前不认这个
+    /// 参数 ⇒ 同一屏上「来源分布」只有 `vital` 一柱、列表却是 0 条。
+    pub exclude_source: Option<String>,
 }
 
 /// GET /monitor/frontendError/stats
@@ -283,7 +288,7 @@ pub async fn stats(
     let tenant_scope = crate::common::tenant::tenant_scope(operator.tenant_id());
     let vo = state
         .frontend_error_service
-        .get_stats(days, range, tenant_scope)
+        .get_stats(days, range, params.exclude_source.as_deref(), tenant_scope)
         .await?;
     Ok(AjaxResult::success(vo))
 }

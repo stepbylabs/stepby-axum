@@ -546,15 +546,19 @@ impl SysFrontendErrorService {
         Ok(result.rows_affected)
     }
 
-    /// 概览统计：来源分布 + 每日 error 数（**同一窗口**）
+    /// 概览统计：来源分布 + 每日条数（**同一窗口、同一来源口径**）
     ///
     /// `range = Some((begin, end))`：跟随页面列表的时间筛选（b338，结束时间含当天整天）；
     /// `None`：最近 `days` 天（从今天往前推，含今天）。
     /// `tenant_scope`：租户操作者 → `Some(tid)` 仅统计本租户；平台 → `None` 全量。
+    /// `exclude_source`（b450）：与列表查询**同一个**来源排除集合。此前统计侧不看这个
+    /// 参数，页面默认排除 `vital` 后，列表只剩异常、上方"来源分布"却只有 `vital` 一柱
+    /// （真机取证 `bySource=[{vital:6920}]` vs `list total=0`）——同屏两个数字互相打脸。
     pub async fn get_stats(
         &self,
         days: i64,
         range: Option<(chrono::NaiveDateTime, chrono::NaiveDateTime)>,
+        exclude_source: Option<&str>,
         tenant_scope: Option<i64>,
     ) -> Result<FrontendErrorStatsVo, ServiceError> {
         let (begin, end) = match range {
@@ -587,16 +591,18 @@ impl SysFrontendErrorService {
                 (begin, end)
             }
         };
+        // 归一化一次，两个子查询共用同一份（各算一次会出现"分布排了 vital、趋势没排"）
+        let excluded = normalize_exclude_sources(exclude_source);
         let by_source = self
             .repo
-            .stats_by_source(begin, end, tenant_scope)
+            .stats_by_source(begin, end, excluded.as_deref(), tenant_scope)
             .await?
             .into_iter()
             .map(|(source, count)| SourceCount { source, count })
             .collect();
         let daily = self
             .repo
-            .stats_daily_errors(begin, end, tenant_scope)
+            .stats_daily_errors(begin, end, excluded.as_deref(), tenant_scope)
             .await?
             .into_iter()
             .map(|(date, count)| DailyErrorCount { date, count })
@@ -637,7 +643,12 @@ mod tests {
         ];
         let out = dedupe_identical(input);
         // 同一 message 只留 1 条；不同 message 各自保留
-        assert_eq!(out.len(), 3, "实际 {:?}", out.iter().map(|i| i.message.clone()).collect::<Vec<_>>());
+        assert_eq!(
+            out.len(),
+            3,
+            "实际 {:?}",
+            out.iter().map(|i| i.message.clone()).collect::<Vec<_>>()
+        );
     }
 
     /// 归一化口径：尾随空白不得让同一事件被当成两条（否则闸形同虚设）。

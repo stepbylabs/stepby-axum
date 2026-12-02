@@ -243,10 +243,15 @@ impl SysFrontendErrorRepository {
     /// 聚合统计：按 source 分组计数（仪表盘/概览用）
     ///
     /// 多租户：`tenant_scope = Some(tid)` → 仅统计本租户；`None`（平台）→ 全量。
+    ///
+    /// `exclude_source`（b450）：与列表**同一份**来源排除集合。统计与列表各写一套口径，
+    /// 就会出现"列表按默认排除采样只剩 0 条、上方来源分布却只显示 vital 一柱"这种
+    /// 同屏自相矛盾的画面（b450 真机取证：`bySource=[{vital:6920}]` 而列表 total=0）。
     pub async fn stats_by_source(
         &self,
         begin: chrono::NaiveDateTime,
         end: chrono::NaiveDateTime,
+        exclude_source: Option<&[String]>,
         tenant_scope: Option<i64>,
     ) -> Result<Vec<(String, i64)>, DbErr> {
         use sea_orm::sea_query::Expr;
@@ -259,6 +264,11 @@ impl SysFrontendErrorRepository {
             .column_as(Expr::col(Column::Id).count(), "cnt")
             .filter(Column::CreateTime.gte(begin))
             .filter(Column::CreateTime.lte(end));
+        // 空切片视同不过滤（sea-query 会把 `NOT IN (空)` 折成永真 `1=1`，
+        // 与"不加这条谓词"同果；这里拦掉只为少一条恒真谓词）
+        if let Some(ex) = exclude_source.filter(|v| !v.is_empty()) {
+            query = query.filter(Column::Source.is_not_in(ex.iter().cloned()));
+        }
         if let Some(t) = tenant_scope {
             query = query.filter(Column::TenantId.eq(t));
         }
@@ -271,13 +281,22 @@ impl SysFrontendErrorRepository {
         Ok(rows)
     }
 
-    /// 聚合统计：最近 N 天每日 error 数（趋势图用）
+    /// 聚合统计：最近 N 天每日条数（趋势图用）
     ///
     /// 多租户：`tenant_scope = Some(tid)` → 仅统计本租户；`None`（平台）→ 全量。
+    ///
+    /// `exclude_source`（b450）与 `stats_by_source` **同一份**排除集合：两条曲线画在
+    /// 同一张卡片上，口径不一致就会出现"来源分布里 vital 占 99%，趋势线却全 0"。
+    ///
+    /// 原实现写死 `AND level='error'`（b450 真机取证）：vital 采样全部以 `level='info'`
+    /// 落库 ⇒ 这个表在真实数据上**恒为 0**，而卡片标题是「每日异常趋势」，看图的人会
+    /// 得出"7 天没有任何前端异常"的结论。采样本该由 `exclude_source` 排除，不该靠
+    /// 一条把 info 级真实告警一并丢掉的 level 谓词来"顺带"实现。
     pub async fn stats_daily_errors(
         &self,
         begin_time: chrono::NaiveDateTime,
         end_time: chrono::NaiveDateTime,
+        exclude_source: Option<&[String]>,
         tenant_scope: Option<i64>,
     ) -> Result<Vec<(String, i64)>, DbErr> {
         use chrono::Duration;
@@ -293,29 +312,13 @@ impl SysFrontendErrorRepository {
             crate::common::datetime::SqlDialect::of(backend),
             "create_time",
         );
-        // 租户过滤后缀（单占位符，便于三方言复用）
-        let tenant_clause = match (backend, tenant_scope) {
-            (DatabaseBackend::Postgres, Some(_)) => " AND $3 = tenant_id",
-            (_, Some(_)) => " AND ? = tenant_id",
-            (_, None) => "",
-        };
-        let mut values: Vec<sea_orm::Value> = vec![begin_time.into(), end_time.into()];
-        if let Some(t) = tenant_scope {
-            values.push(t.into());
-        }
-        let ph = |i: usize| -> String {
-            if backend == DatabaseBackend::Postgres {
-                format!("${i}")
-            } else {
-                "?".to_string()
-            }
-        };
-        let sql = format!(
-            "SELECT {bucket} AS d, COUNT(*) AS c \
-             FROM sys_frontend_error WHERE create_time >= {} AND create_time <= {} AND level='error'{tenant_clause} \
-             GROUP BY {bucket} ORDER BY d ASC",
-            ph(1),
-            ph(2)
+        let (sql, values) = build_daily_sql(
+            backend,
+            &bucket,
+            begin_time,
+            end_time,
+            exclude_source,
+            tenant_scope,
         );
         let rows = db
             .query_all_raw(Statement::from_sql_and_values(backend, sql, values))
@@ -335,5 +338,218 @@ impl SysFrontendErrorRepository {
             result.push((date_str, count));
         }
         Ok(result)
+    }
+}
+
+/// 构造「每日条数」趋势 SQL 与绑定值（纯函数：无 IO，可单测钉住谓词形状）。
+///
+/// 抽出来的理由（b450）：这段是**手写 SQL + 手排占位符**，最容易出错的两件事
+/// ——"漏了排除来源谓词"和"参数顺序与占位符错位"——在集成测试里分别表现为
+/// "数字偏大"和"三方言里只有一个炸"，都很难在小数据集上看出来。做成纯函数后
+/// 可以逐方言断言 SQL 文本与 values 长度，不依赖任何数据库。
+///
+/// 谓词组成（顺序固定，改动必须同步 `assert`）：
+/// 1. `create_time >= $1 AND create_time <= $2`
+/// 2. `AND source NOT IN (…)`（仅当排除集合非空；空白元素视同未提供）
+/// 3. `AND $n = tenant_id`（仅当租户受限）
+///
+/// **不得**出现 `level='error'`：vital 采样以 `level='info'` 落库，写死 level 会让
+/// 真实数据上的趋势线恒为 0（b450 真机取证：6920 行全部 level='info'）。
+fn build_daily_sql(
+    backend: DatabaseBackend,
+    bucket: &str,
+    begin: chrono::NaiveDateTime,
+    end: chrono::NaiveDateTime,
+    exclude_source: Option<&[String]>,
+    tenant_scope: Option<i64>,
+) -> (String, Vec<sea_orm::Value>) {
+    let ph = |i: usize| -> String {
+        if backend == DatabaseBackend::Postgres {
+            format!("${i}")
+        } else {
+            "?".to_string()
+        }
+    };
+    let mut values: Vec<sea_orm::Value> = vec![begin.into(), end.into()];
+    let mut clauses = String::new();
+    // 空白元素视同未提供：与 `stats_by_source` 的 `filter(|v| !v.is_empty())` 同一口径
+    let excluded: Vec<&String> = exclude_source
+        .map(|v| v.iter().filter(|s| !s.trim().is_empty()).collect())
+        .unwrap_or_default();
+    if !excluded.is_empty() {
+        let placeholders: Vec<String> = (0..excluded.len())
+            .map(|i| ph(values.len() + i + 1))
+            .collect();
+        clauses.push_str(&format!(" AND source NOT IN ({})", placeholders.join(", ")));
+        for s in &excluded {
+            values.push((*s).clone().into());
+        }
+    }
+    if let Some(t) = tenant_scope {
+        clauses.push_str(&format!(" AND {} = tenant_id", ph(values.len() + 1)));
+        values.push(t.into());
+    }
+    let sql = format!(
+        "SELECT {bucket} AS d, COUNT(*) AS c \
+         FROM sys_frontend_error WHERE create_time >= {} AND create_time <= {}{clauses} \
+         GROUP BY {bucket} ORDER BY d ASC",
+        ph(1),
+        ph(2)
+    );
+    (sql, values)
+}
+#[cfg(test)]
+mod b450_stats_sql {
+    use super::*;
+
+    fn dt() -> chrono::NaiveDateTime {
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 1)
+            .expect("2026-12-01 合法")
+            .and_hms_opt(0, 0, 0)
+            .expect("00:00:00 合法")
+    }
+
+    fn sql_of(backend: DatabaseBackend, ex: Option<&[String]>, tid: Option<i64>) -> String {
+        let (sql, _) = build_daily_sql(backend, "DATE(create_time)", dt(), dt(), ex, tid);
+        sql
+    }
+
+    /// 缺陷本体：趋势 SQL 不得出现写死 `level='error'`。
+    ///
+    /// b450 真机取证：`sys_frontend_error` 全部 6920 行 `level='info'`（Web Vitals），
+    /// 原实现带 `AND level='error'` ⇒ 每日趋势恒为 0，与同卡片上「来源分布」显示
+    /// vital 占满自相矛盾，看图的人会得出"线上没有前端异常"的结论。
+    #[test]
+    fn daily_sql_has_no_hardcoded_level_predicate() {
+        let sql = sql_of(DatabaseBackend::Sqlite, None, None);
+        assert!(
+            !sql.contains("level="),
+            "趋势 SQL 不得写死 level 谓词（采样靠 exclude_source 排除）: {sql}"
+        );
+    }
+
+    /// 排除来源必须真的进 SQL，且每个值各占一个占位符。
+    #[test]
+    fn daily_sql_includes_exclude_source_predicate() {
+        let ex = vec!["vital".to_string()];
+        let sql = sql_of(DatabaseBackend::Sqlite, Some(&ex), None);
+        assert!(
+            sql.contains("source NOT IN (?)"),
+            "排除来源谓词缺失或占位符数量不对: {sql}"
+        );
+        let (_, values) = build_daily_sql(
+            DatabaseBackend::Sqlite,
+            "DATE(create_time)",
+            dt(),
+            dt(),
+            Some(&ex),
+            None,
+        );
+        // begin + end + vital
+        assert_eq!(values.len(), 3, "绑定值数量与占位符必须一致");
+    }
+
+    /// 多来源排除：占位符个数随集合大小线性增长，且与 values 长度对得上。
+    #[test]
+    fn daily_sql_scales_placeholders_with_exclude_set() {
+        let ex = vec!["vital".to_string(), "other".to_string()];
+        let (sql, values) = build_daily_sql(
+            DatabaseBackend::Sqlite,
+            "DATE(create_time)",
+            dt(),
+            dt(),
+            Some(&ex),
+            None,
+        );
+        assert!(
+            sql.contains("source NOT IN (?, ?)"),
+            "两个来源应有两个占位符: {sql}"
+        );
+        assert_eq!(values.len(), 4, "begin + end + 2 个来源");
+    }
+
+    /// 空白元素视同未提供：不能生成 `NOT IN ()`（sea-query 那侧会折成永真谓词）。
+    #[test]
+    fn daily_sql_ignores_blank_exclude_entries() {
+        let ex = vec!["   ".to_string(), String::new()];
+        let sql = sql_of(DatabaseBackend::Sqlite, Some(&ex), None);
+        assert!(
+            !sql.contains("source NOT IN"),
+            "全空白的排除集合不得生成谓词: {sql}"
+        );
+    }
+
+    /// 租户谓词的占位符必须排在来源之后（顺序错位会把租户 id 绑到 source 上）。
+    ///
+    /// 判据不能只查"包含 `? = tenant_id`"：把整段子句**挪到**来源谓词前面时，
+    /// `contains` 与 `values.len()` 双双照旧通过（b450 变异实测：3 条锁全绿）。
+    /// 必须钉**子句出现顺序**——`source NOT IN` 的下标要小于 `tenant_id` 谓词的下标。
+    #[test]
+    fn daily_sql_tenant_placeholder_follows_exclude_placeholders() {
+        let ex = vec!["vital".to_string()];
+        let (sql, values) = build_daily_sql(
+            DatabaseBackend::Sqlite,
+            "DATE(create_time)",
+            dt(),
+            dt(),
+            Some(&ex),
+            Some(7),
+        );
+        assert!(sql.contains("? = tenant_id"), "租户谓词缺失: {sql}");
+        // begin + end + vital + tenant
+        assert_eq!(values.len(), 4, "租户绑定值必须排在来源之后");
+        let src_at = sql.find("source NOT IN").expect("来源谓词必须在场");
+        let tid_at = sql.find("= tenant_id").expect("租户谓词必须在场");
+        assert!(
+            src_at < tid_at,
+            "来源谓词必须在租户谓词之前（否则 ? 编号与绑定值错位）: {sql}"
+        );
+    }
+
+    /// 子句顺序锁的反向控制：把两段顺序对调必须能造出"租户在前"的形态。
+    #[test]
+    fn clause_order_assertion_is_not_vacuous() {
+        let ex = vec!["vital".to_string()];
+        let (sql, values) = build_daily_sql(
+            DatabaseBackend::Sqlite,
+            "DATE(create_time)",
+            dt(),
+            dt(),
+            Some(&ex),
+            Some(7),
+        );
+        // 交换两段子句，模拟"租户在前"的错位写法
+        let swapped = sql
+            .replace(" AND source NOT IN (?)", "__SRC__")
+            .replace(" AND ? = tenant_id", " AND source NOT IN (?)")
+            .replace("__SRC__", " AND ? = tenant_id");
+        let src_at = swapped.find("source NOT IN").expect("来源谓词必须在场");
+        let tid_at = swapped.find("= tenant_id").expect("租户谓词必须在场");
+        assert!(
+            src_at > tid_at,
+            "反向控制组必须造出'租户在前'的形态，否则这条锁测不到顺序: {swapped}"
+        );
+        assert_eq!(values.len(), 4, "值数量与顺序无关，故只靠数量必漏");
+    }
+
+    /// PG 方言用 `$n` 编号，且编号连续（跳号会让 PG 报"参数未提供"）。
+    #[test]
+    fn daily_sql_postgres_uses_sequential_numbered_placeholders() {
+        let ex = vec!["vital".to_string(), "other".to_string()];
+        let (sql, values) = build_daily_sql(
+            DatabaseBackend::Postgres,
+            "DATE(create_time)",
+            dt(),
+            dt(),
+            Some(&ex),
+            Some(7),
+        );
+        for n in 1..=values.len() {
+            assert!(sql.contains(&format!("${n}")), "缺 ${n}: {sql}");
+        }
+        assert!(
+            !sql.contains(&format!("${}", values.len() + 1)),
+            "占位符编号越界（多出来的编号会绑不到值）: {sql}"
+        );
     }
 }

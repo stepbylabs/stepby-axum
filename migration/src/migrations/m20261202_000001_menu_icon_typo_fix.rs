@@ -76,7 +76,10 @@ mod tests {
             // 必须是 UPDATE（不是 DELETE/INSERT），且只在值仍为错名时生效
             assert!(sql.starts_with("UPDATE sys_menu SET icon"), "实际: {sql}");
             assert!(sql.contains(&format!("= '{good}'")), "缺正确名: {sql}");
-            assert!(sql.contains(&format!("WHERE icon = '{bad}'")), "缺幂等条件: {sql}");
+            assert!(
+                sql.contains(&format!("WHERE icon = '{bad}'")),
+                "缺幂等条件: {sql}"
+            );
         }
     }
 

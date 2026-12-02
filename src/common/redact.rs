@@ -161,6 +161,14 @@ const SENSITIVE_QUERY_KEYS: &[&str] = &[
 /// 遥测 page_url 的字符上限（与前端 `MAX_TELEMETRY_PAGE_URL_CHARS` 同值）
 pub const MAX_TELEMETRY_PAGE_URL_CHARS: usize = 512;
 
+/// `sys_oper_log.oper_url` 的字符上限，**必须与迁移里 `string_len(255)` 一致**。
+///
+/// 为什么不直接用 255 这个裸字面量：列宽是迁移的事实，这里是写入侧的事实，
+/// 两处各自写死就会漂移——漂移的表现是"SQLite 全绿、MySQL 在批量删除时 500"，
+/// 而这恰好是本仓最常见的部署差异（AGENTS 铁律「写入侧与读取侧必须同口径」）。
+/// 由 `oper_url_cap_matches_column_width` 直接读迁移源码钉住两处的相等关系。
+pub const OPER_URL_MAX_CHARS: usize = 255;
+
 fn is_query_key_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']')
 }
@@ -180,6 +188,22 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
         return value.to_string();
     }
     value.chars().take(max_chars).collect()
+}
+
+/// 截断并打上"被截断"的可见标记（用于审计字段）。
+///
+/// 与 `truncate_chars` 的差别只有一点，但对审计是决定性的：`truncate_chars` 截完
+/// 与"原文就这么长"**逐字节同形**，值班看到 `/system/post/1,2,3` 无从判断是用户只选了
+/// 三个还是被截了。这里补 `…` 让截断成为可观测事实（总长度仍 ≤ `max_chars`）。
+fn truncate_with_marker(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    // 留 1 个字符位给标记：保证结果长度不超过列宽
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = value.chars().take(keep).collect();
+    out.push('…');
+    out
 }
 
 /// 遥测用的页面地址：origin + path + 参数名（值换 `***`），凭据类参数整体丢弃，
@@ -231,24 +255,37 @@ pub fn sanitize_telemetry_page_url(raw: &str) -> String {
 /// 审计所需的参数值一并毁掉，等于用"看不见"冒充"安全"。与 `redact_query_values`
 /// 也不同：后者遮蔽所有值，同样毁审计面。这里只认 `SENSITIVE_QUERY_KEYS` 单一事实源，
 /// 键名大小写不敏感；无 query / 畸形输入原样返回（不做有损改写）。
+///
+/// **长度上限 `OPER_URL_MAX_CHARS`**（b450）：`sys_oper_log.oper_url` 列宽 255。
+/// 批量删除的路径形如 `/system/post/1,2,3,…`，几百个 id 就是上千字符——SQLite 不校验
+/// 长度（本地/测试环境永远看不见），MySQL 抛 1406、PG 抛 22001，**整条操作日志写失败**，
+/// 而失败发生在"操作已经执行完、只差记一笔"的位置 ⇒ 审计链丢条目且无人知晓。
+/// 真机取证：库内 2 行 `oper_url` 长度 2700 / 1212，均超声明列宽。
+///
+/// 上限刻意留出 1 字符余量给截断标记的语义：
+/// 截到 `MAX-1` 再补 `…`，保证"看得见被截断"而不是悄悄少一段。
 pub fn sanitize_oper_url(raw: &str) -> String {
-    let Some((path, query)) = raw.split_once('?') else {
-        return raw.to_string();
+    let sanitized = match raw.split_once('?') {
+        None => raw.to_string(),
+        Some((path, query)) => {
+            let kept: Vec<&str> = query
+                .split('&')
+                .filter(|pair| {
+                    let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+                    !SENSITIVE_QUERY_KEYS
+                        .iter()
+                        .any(|s| key.eq_ignore_ascii_case(s))
+                })
+                .filter(|pair| !pair.is_empty())
+                .collect();
+            if kept.is_empty() {
+                path.to_string()
+            } else {
+                format!("{path}?{}", kept.join("&"))
+            }
+        }
     };
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|pair| {
-            let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
-            !SENSITIVE_QUERY_KEYS
-                .iter()
-                .any(|s| key.eq_ignore_ascii_case(s))
-        })
-        .filter(|pair| !pair.is_empty())
-        .collect();
-    if kept.is_empty() {
-        return path.to_string();
-    }
-    format!("{path}?{}", kept.join("&"))
+    truncate_with_marker(&sanitized, OPER_URL_MAX_CHARS)
 }
 
 /// 任意文本（错误 message / stack）里的查询值脱敏：`?k=v` / `&k=v` 的值换成 `***`。
@@ -476,6 +513,101 @@ mod tests {
         // 幂等：已脱敏的 URL 再过一次不变
         let once = sanitize_oper_url("/p?userId=5&token=x");
         assert_eq!(sanitize_oper_url(&once), once);
+    }
+
+    /// b450 缺陷本体：批量删除的 id 列表会让 oper_url 远超列宽 255。
+    ///
+    /// 真机取证：库内 2 行长度 2700 / 1212，均来自 `/system/post/<几百个 id>`。
+    /// SQLite 不校验长度（本地永远看不见），MySQL 报 1406、PG 报 22001 ⇒ 操作日志
+    /// 写失败，而失败点在"操作已执行完、只差记一笔"之后，审计链静默丢条目。
+    #[test]
+    fn oper_url_is_length_capped_to_column_width() {
+        let ids: String = (1..=400)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let long = format!("/system/post/{ids}");
+        assert!(long.chars().count() > OPER_URL_MAX_CHARS, "夹具必须超限");
+        let out = sanitize_oper_url(&long);
+        assert!(
+            out.chars().count() <= OPER_URL_MAX_CHARS,
+            "超过列宽会写库失败: {} 字符",
+            out.chars().count()
+        );
+    }
+
+    /// 截断必须**可见**：末尾留 `…`，否则"原文就长这样"与"被截了"逐字节同形。
+    #[test]
+    fn oper_url_truncation_is_visible() {
+        let ids: String = (1..=400)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let out = sanitize_oper_url(&format!("/system/post/{ids}"));
+        assert!(out.ends_with('…'), "截断标记缺失（审计看不出被截）: {out}");
+        assert_eq!(
+            out.chars().count(),
+            OPER_URL_MAX_CHARS,
+            "截断后必须恰好占满列宽（留 1 位给标记）"
+        );
+    }
+
+    /// 未超限的 URL 一个字符都不许动（含中文 path，按**字符**而非字节计）。
+    #[test]
+    fn oper_url_under_limit_is_untouched() {
+        let short = "/system/user?userId=5&roleId=2";
+        assert_eq!(sanitize_oper_url(short), short);
+        // 中文 path：字符数远小于字节数，按字节截会误伤
+        let cjk = "/system/菜单/列表";
+        assert_eq!(sanitize_oper_url(cjk), cjk);
+    }
+
+    /// 写入侧上限必须与迁移声明的列宽**相等**。
+    ///
+    /// 只测"截断生效"不够：把常量从 255 改成 300 后所有上面的用例仍然全绿，
+    /// 而 MySQL 上又开始 1406。这条直接读迁移源码钉住两处数字。
+    #[test]
+    fn oper_url_cap_matches_column_width() {
+        let mig = include_str!("../../migration/src/migrations/m20250711_000001_init.rs");
+        let at = mig
+            .find("Alias::new(\"oper_url\")")
+            .expect("迁移里必须还有 oper_url 列定义");
+        let window = &mig[at..(at + 400).min(mig.len())];
+        let width: usize = window
+            .split("string_len(")
+            .nth(1)
+            .and_then(|s| s.split(')').next())
+            .and_then(|s| s.trim().parse().ok())
+            .expect("oper_url 必须声明 string_len");
+        assert_eq!(
+            OPER_URL_MAX_CHARS, width,
+            "写入侧上限与列宽不一致 ⇒ SQLite 绿、MySQL 1406"
+        );
+    }
+
+    /// 截断**不得**破坏下游依赖的路径前缀语义。
+    ///
+    /// `oper_log` 里有按 oper_url 前缀选字段名的判定（`extract_record_id` 用
+    /// `starts_with("/system/post")` 之类）。截断只发生在**尾部**，所以前缀必然完好
+    /// ——这条把该前提钉成断言，免得将来有人把截断改成"中间省略"而后缀判定静默全错。
+    #[test]
+    fn oper_url_truncation_keeps_path_prefix() {
+        let ids: String = (1..=400)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let out = sanitize_oper_url(&format!("/system/post/{ids}"));
+        assert!(
+            out.starts_with("/system/post/"),
+            "截断后路径前缀必须完好（下游按它选字段名）: {out}"
+        );
+        // 末段已不再是单个合法 i64 ⇒ extract_record_id 会落到"从 body 取"的策略 2，
+        // 这是批量请求的正确行为（批量本来就没有单一 record_id）。
+        let last = out.rsplit('/').next().unwrap_or("");
+        assert!(
+            last.parse::<i64>().is_err(),
+            "批量请求的末段不该被误解析成单条 id: {last}"
+        );
     }
 
     #[test]

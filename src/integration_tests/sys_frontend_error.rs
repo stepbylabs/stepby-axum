@@ -443,7 +443,7 @@ async fn it_stats_window_follows_explicit_range_and_by_source_uses_same_window()
     let vo = ctx
         .state
         .frontend_error_service
-        .get_stats(7, Some((begin, end)), None)
+        .get_stats(7, Some((begin, end)), None, None)
         .await
         .expect("区间统计");
     let total: i64 = vo.by_source.iter().map(|s| s.count).sum();
@@ -475,7 +475,7 @@ async fn it_stats_window_follows_explicit_range_and_by_source_uses_same_window()
     let err = ctx
         .state
         .frontend_error_service
-        .get_stats(7, Some((end, begin)), None)
+        .get_stats(7, Some((end, begin)), None, None)
         .await
         .expect_err("倒挂区间必须拒");
     assert_eq!(err.code, 400, "{err:?}");
@@ -484,7 +484,7 @@ async fn it_stats_window_follows_explicit_range_and_by_source_uses_same_window()
     let vo7 = ctx
         .state
         .frontend_error_service
-        .get_stats(7, None, None)
+        .get_stats(7, None, None, None)
         .await
         .expect("默认窗口");
     assert_eq!(vo7.daily.len(), 7, "默认窗口必须是 7 天: {vo7:?}");

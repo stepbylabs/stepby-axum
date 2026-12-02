@@ -760,6 +760,15 @@ mod data_migration_fallback_lock_tests {
             "m20261202_000001_menu_icon_typo_fix",
             "fix_menu_icon_typos",
         ),
+        (
+            // b450：`sys_oper_log.oper_url` 超列宽存量归一。
+            // 兜底与迁移共用 `mig::normalize_sql()`（单一事实源）。不兜底的后果：
+            // SQLite 上脏行永久留着（db_state_audit 每轮报 CRIT），
+            // MySQL/PG 上那条老行本身不炸、但**同一批下一次写日志**仍会 1406（列宽不变），
+            // 真正的修复靠写入侧截断，本兜底负责让历史数据与判据回到一致。
+            "m20261203_000001_oper_url_truncate",
+            "ensure_oper_url_within_column_width",
+        ),
     ];
 
     /// 取"非 `down()` 部分"：到 `async fn down(` 为止（找不到就整篇）。
@@ -1027,6 +1036,8 @@ mod schema_equivalence_lock_tests {
         ensure_oper_log_diff_column(db).await?;
         // 3.3b b349：sys_oper_log.user_agent
         ensure_oper_log_user_agent_column(db).await?;
+        // 3.3b-2 b450：sys_oper_log.oper_url 超列宽存量归一（数据兜底，与 mod.rs 同序）
+        ensure_oper_url_within_column_width(db).await?;
         // 3.3c b374：排序号存量值钳回 0..=999（等价 m20261129_000001）
         ensure_order_num_clamped(db).await?;
         // 3.4 Tier-S #3：data_rule 两表 + sys_pat
@@ -2111,6 +2122,9 @@ mod schema_equivalence_lock_tests {
             "ensure_task_operator_id_column",
             "ensure_oper_log_diff_column",
             "ensure_oper_log_user_agent_column",
+            // b450：oper_url 超列宽存量归一（数据兜底；空库上是 no-op——迁移建表即合规，
+            // 但仍须登记，否则"生产编排多了一个兜底"在等价性总锁里不可见）
+            "ensure_oper_url_within_column_width",
             "ensure_order_num_clamped",
             "ensure_data_rule_tables",
             "ensure_sys_pat_table",

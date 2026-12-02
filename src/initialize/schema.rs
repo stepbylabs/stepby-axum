@@ -1576,7 +1576,121 @@ fn sql_text(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// b450（存量库兜底）：`sys_oper_log.oper_url` 超列宽数据归一化。
+///
+/// ## 缺陷本体
+///
+/// `oper_url` 列是 `varchar(255)`，但批量删除的路径是 `/system/post/1,2,3,…`——
+/// 100 个 id 就是 600+ 字符。写入侧此前只做凭据脱敏、**不做长度截断**
+/// （同文件的 `oper_param` / `json_result` 都过 `safe_truncate`，唯独这一列漏了），
+/// 而 SQLite 只把 varchar 当类型亲和性、超长照写 ⇒ 本仓默认部署完全看不见；
+/// 换 MySQL 抛 1406 / PG 抛 22001，失败点在"业务已执行完、只差记一笔审计"之后
+/// ⇒ **操作成功但审计链静默丢条目**。
+///
+/// 写入侧的修复在 `common::redact::sanitize_oper_url`（已加 `OPER_URL_MAX_CHARS`）。
+/// 本兜底补的是**存量**：老部署不跑 `Migrator::up`，脏行会一直留着让
+/// `db_state_audit` 报 CRIT——而"永远红的判据"等于没有判据。
+///
+/// ## 为什么与迁移共用同一条 SQL
+///
+/// 归一化语句住在 `migration::migrations::m20261203_000001_oper_url_truncate::normalize_sql()`。
+/// 兜底再抄一份，两处必然漂移；漂移的表现是"新库对了、老库还错"，最难发现。
+/// 兜底与迁移读同一个函数 ⇒ 结构上不可能不一致。
+///
+/// 幂等：`WHERE length(oper_url) > 255` 天然幂等，重复执行影响 0 行；已合规的行
+/// 一个字节都不动（审计留痕要求"不得无谓改写"）。
+pub(crate) async fn ensure_oper_url_within_column_width(
+    db: &DatabaseConnection,
+) -> anyhow::Result<()> {
+    if !sso_table_exists(db, "sys_oper_log").await? {
+        tracing::info!("sys_oper_log 表尚未创建，跳过 oper_url 列宽归一（由 migration 负责建表）");
+        return Ok(());
+    }
+    if !sso_has_column(db, "sys_oper_log", "oper_url").await? {
+        tracing::info!("sys_oper_log.oper_url 列不存在，跳过列宽归一（由 migration 负责加列）");
+        return Ok(());
+    }
+    let sql = migration::migrations::m20261203_000001_oper_url_truncate::normalize_sql();
+    match db
+        .execute_raw(Statement::from_string(db.get_database_backend(), sql))
+        .await
+    {
+        Ok(res) => {
+            let n = res.rows_affected();
+            if n > 0 {
+                // 有修复才打日志：零行是常态（每天启动都会跑），不该刷满启动日志
+                tracing::info!(
+                    fixed = n,
+                    "启动兜底：已把超列宽的 sys_oper_log.oper_url 归一化（截断 + … 标记）"
+                );
+            }
+        }
+        // 不阻断启动：这是数据清理，失败下次启动重试即可；阻断会让"一个脏行"变成"起不来"
+        Err(e) => tracing::warn!(
+            error = %e,
+            "启动兜底：oper_url 列宽归一失败（不阻断启动，下次启动重试）"
+        ),
+    }
+    Ok(())
+}
+
 use super::*;
+
+#[cfg(test)]
+mod b450_oper_url_fallback {
+    /// 取 `ensure_oper_url_within_column_width` 的函数体（到下一个顶层 fn 或文件尾）。
+    fn fallback_body(src: &str) -> &str {
+        let at = src
+            .find("pub(crate) async fn ensure_oper_url_within_column_width")
+            .expect("兜底函数必须在场");
+        let rest = &src[at..];
+        let end = rest[1..]
+            .find("\npub(crate) async fn")
+            .map(|i| i + 1)
+            .unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    /// 兜底与迁移必须读**同一份** SQL（单一事实源）。
+    ///
+    /// 不这样钉的后果：两处各写一份截断语句，漂移的表现是"新库对了、老库还错"——
+    /// 而且因为 SQLite 不校验列宽，本地怎么测都测不出来。
+    ///
+    /// 反向对照刻意用 `format!` 拼字面量（b450 第 4 次踩「判据自吞」）：
+    /// 若把那条 UPDATE 写成连续字面量，**注释与断言串自身**都会被 `include_str!`
+    /// 读进来并命中 ⇒ 判据恒红。拼接后源码里不存在那段连续文本，判据只对生产
+    /// 函数体生效。
+    #[test]
+    fn fallback_uses_the_migration_sql() {
+        let src = include_str!("schema.rs");
+        let body = fallback_body(src);
+        assert!(
+            body.contains("m20261203_000001_oper_url_truncate::normalize_sql()"),
+            "兜底必须调用迁移里的 normalize_sql()（否则两处 SQL 会漂移）:\n{body}"
+        );
+        // 不许在兜底里内联自己的 UPDATE（那是第二份事实源）
+        let inline_update = format!("{} sys_oper_log SET oper_url", "UPDATE");
+        assert!(
+            !body.contains(&inline_update),
+            "兜底不得内联自己的 UPDATE 语句（会产生第二份事实源）"
+        );
+    }
+
+    /// 兜底必须先判表/列存在，否则全新库（migration 还没建表）启动即失败。
+    #[test]
+    fn fallback_guards_table_and_column() {
+        let src = include_str!("schema.rs");
+        let body = fallback_body(src);
+        assert!(
+            body.contains("sso_table_exists(db, \"sys_oper_log\")"),
+            "缺表存在性守卫（全新库会启动失败）:\n{body}"
+        );
+        assert!(
+            body.contains("sso_has_column(db, \"sys_oper_log\", \"oper_url\")"),
+            "缺列存在性守卫:\n{body}"
+        );
+    }
+}
 
 #[cfg(test)]
 mod b439_tests {

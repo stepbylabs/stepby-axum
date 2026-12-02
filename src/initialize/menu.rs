@@ -217,7 +217,10 @@ const MENU_ICON_TYPO_FIXES: &[(&str, &str)] = &[("histroy", "history")];
 pub(crate) async fn fix_menu_icon_typos(db: &DatabaseConnection) {
     for (bad, good) in MENU_ICON_TYPO_FIXES {
         let sql = format!("UPDATE sys_menu SET icon = '{good}' WHERE icon = '{bad}'");
-        match db.execute_raw(Statement::from_string(db.get_database_backend(), sql)).await {
+        match db
+            .execute_raw(Statement::from_string(db.get_database_backend(), sql))
+            .await
+        {
             Ok(res) => {
                 let n = res.rows_affected();
                 if n > 0 {
@@ -1486,7 +1489,8 @@ mod menu_icon_audit_tests {
     /// 只修一侧 = 换个部署方式缺陷复现，正是 AGENTS 铁律 3「同一判据的其它副本」。
     #[test]
     fn typo_fixes_match_migration_crate() {
-        let mig = include_str!("../../migration/src/migrations/m20261202_000001_menu_icon_typo_fix.rs");
+        let mig =
+            include_str!("../../migration/src/migrations/m20261202_000001_menu_icon_typo_fix.rs");
         for (bad, good) in MENU_ICON_TYPO_FIXES {
             let needle = format!("(\"{bad}\", \"{good}\")");
             assert!(
@@ -1495,7 +1499,6 @@ mod menu_icon_audit_tests {
             );
         }
     }
-
 
     #[test]
     fn sprite_snapshot_has_full_coverage_and_must_hits() {
