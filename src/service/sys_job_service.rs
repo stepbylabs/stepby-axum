@@ -258,8 +258,27 @@ pub struct JobVo {
     #[ts(flatten)]
     pub job: SysJobModel,
     /// 下次执行时间（根据 cron_expression 计算，cron 非法时为 None）
+    ///
+    /// **时区语义与同行的 `createTime` / `updateTime` 不同**（b458）：
+    /// - `createTime`/`updateTime` 来自 DB naive（UTC），经 `datetime::serialize_opt`
+    ///   输出 `…T…Z`；
+    /// - 本字段是 **`scheduler.timezone` 的墙钟串**（`2026-12-04 03:00:00`，无时区标记），
+    ///   由 `format_tz_wallclock` 产出（b335 订正 croner 契约后引入）。
+    ///
+    /// 两种形态共存 ⇒ 前端 `parseTime` 会走**不同分支**（`T` 按 UTC 转本地；空格按本地
+    /// 直接取用）。`scheduler.timezone != 浏览器时区` 时，本字段的显示必然偏移
+    /// （实测 `Asia/Shanghai` 墙钟在 `UTC+0` 浏览器上差 8 小时）。
+    ///
+    /// 所以本字段**必须**与 `schedulerTimezone` 一起消费：前端据它决定按哪个时区解释，
+    /// 而不是让 `parseTime` 猜。
     #[ts(optional)]
     pub next_valid_time: Option<String>,
+    /// `nextValidTime` 所属时区（IANA 名，如 `Asia/Shanghai` / `UTC`）。
+    ///
+    /// 与 [`Self::next_valid_time`] **成对出现**：只有墙钟串而没有时区名，消费者只能
+    /// 猜（猜测的结果在跨时区部署上必然错一边）。`nextValidTime` 为 `None` 时本字段
+    /// 仍会下发——前端据此可以提示"当前调度时区"，不必再单独查配置。
+    pub scheduler_timezone: String,
 }
 
 impl JobVo {
@@ -272,6 +291,8 @@ impl JobVo {
         Self {
             job,
             next_valid_time,
+            // b458：墙钟串必须自带"这是哪个时区的墙钟"，否则前端只能猜
+            scheduler_timezone: tz.name().to_string(),
         }
     }
 }
@@ -1612,6 +1633,106 @@ mod tests {
             !body.contains("with_timezone(&chrono::Local)"),
             "展示路径不得二次 with_timezone(&Local)：croner 已返回配置时区墙钟"
         );
+    }
+
+    /// b458：`JobVo` 必须**同时**下发 `schedulerTimezone` —— 墙钟串没有时区名时
+    /// 消费者只能猜，而猜的结果在跨时区部署上必然错一边。
+    ///
+    /// 立的案（真机取证）：`/monitor/job/list` 返回
+    /// `createTime: "2026-12-03T06:42:06Z"`（UTC 时刻）+ `nextValidTime: "2026-12-04 03:00:00"`
+    /// （`[scheduler].timezone` 墙钟）——**同一行两种时区语义**。前端 `parseTime` 对
+    /// 前者按 UTC 转本地、对后者按本地直接取用；`scheduler.timezone=Asia/Shanghai`
+    /// 而浏览器在 `UTC+0` 时，后者显示 03:00 而真实本地时刻是前一天 19:00（差 8 小时，
+    /// 且数字看起来完全正常）。
+    ///
+    /// 判据：`from_model` 产出的 VO 必须带**非空**且**等于入参 tz** 的时区名，
+    /// 且 `nextValidTime` 为 `None` 时也要下发（前端据此提示"当前调度时区"）。
+    #[test]
+    fn job_vo_always_carries_scheduler_timezone_next_to_wallclock() {
+        use chrono::TimeZone;
+        // 造一个最小 model：只要 cron_expression，其余字段不影响本判据
+        let mut job = crate::entity::sys_job::Model {
+            job_id: 1,
+            job_name: "b458".to_string(),
+            job_group: "DEFAULT".to_string(),
+            invoke_target: "noop".to_string(),
+            cron_expression: Some("0 0 3 * * *".to_string()),
+            misfire_policy: Some("1".to_string()),
+            concurrent: Some("0".to_string()),
+            status: Some("0".to_string()),
+            remark: None,
+            create_by: None,
+            create_time: None,
+            update_by: None,
+            update_time: None,
+            tenant_id: 0,
+            del_flag: Some("0".to_string()),
+        };
+
+        // ① 墙钟串 + 时区名必须成对出现（不同时区名都要正确回填）
+        for (tz, expect_name) in [
+            (chrono_tz::Asia::Shanghai, "Asia/Shanghai"),
+            (chrono_tz::UTC, "UTC"),
+            (chrono_tz::America::New_York, "America/New_York"),
+        ] {
+            let vo = JobVo::from_model(job.clone(), tz);
+            assert_eq!(
+                vo.scheduler_timezone, expect_name,
+                "schedulerTimezone 必须等于调度器时区（消费者据此解释 nextValidTime）"
+            );
+            assert!(
+                vo.next_valid_time.is_some(),
+                "合法 cron 必须算出下次执行时间（{expect_name}）"
+            );
+        }
+
+        // ② cron 非法 ⇒ nextValidTime 为 None，但时区名**仍要下发**
+        //    （前端要能提示"当前调度时区"，不该因为算不出下次时间就丢掉这个信息）
+        job.cron_expression = Some("not a cron".to_string());
+        let vo = JobVo::from_model(job.clone(), chrono_tz::Asia::Shanghai);
+        assert!(vo.next_valid_time.is_none(), "非法 cron 不得算出时间");
+        assert_eq!(
+            vo.scheduler_timezone, "Asia/Shanghai",
+            "nextValidTime 为 None 时仍必须下发调度时区（否则前端无法标注/解释）"
+        );
+
+        // ③ cron 为空 ⇒ 同上
+        job.cron_expression = None;
+        let vo = JobVo::from_model(job, chrono_tz::UTC);
+        assert!(vo.next_valid_time.is_none());
+        assert_eq!(vo.scheduler_timezone, "UTC", "无 cron 时也要下发时区名");
+
+        // ④ 反向控制组：序列化后的 JSON 必须真的带这个键（字段被 #[serde(skip)] 掉
+        //    或改名时会静默丢失，而 Rust 侧类型检查完全看不出来）
+        let json = serde_json::to_value(JobVo::from_model(
+            crate::entity::sys_job::Model {
+                job_id: 2,
+                job_name: "b458".to_string(),
+                job_group: "DEFAULT".to_string(),
+                invoke_target: "noop".to_string(),
+                cron_expression: Some("0 0 3 * * *".to_string()),
+                misfire_policy: Some("1".to_string()),
+                concurrent: Some("0".to_string()),
+                status: Some("0".to_string()),
+                remark: None,
+                create_by: None,
+                create_time: None,
+                update_by: None,
+                update_time: None,
+                tenant_id: 0,
+                del_flag: Some("0".to_string()),
+            },
+            chrono_tz::Asia::Shanghai,
+        ))
+        .expect("VO 必须可序列化");
+        assert_eq!(
+            json.get("schedulerTimezone").and_then(|v| v.as_str()),
+            Some("Asia/Shanghai"),
+            "JSON 必须发出 schedulerTimezone（camelCase）：{json}"
+        );
+        // 同一 JSON 里 createTime 的形态是 UTC+Z（与 nextValidTime 的墙钟形态不同），
+        // 两者并存正是"必须带时区名"的理由。
+        let _ = chrono::Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0);
     }
 
     #[test]
