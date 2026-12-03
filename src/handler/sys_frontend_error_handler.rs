@@ -227,6 +227,13 @@ pub struct FrontendErrorStatsQuery {
     /// b450：页面默认传 `excludeSource=vital` 让列表只显示异常，统计侧此前不认这个
     /// 参数 ⇒ 同一屏上「来源分布」只有 `vital` 一柱、列表却是 0 条。
     pub exclude_source: Option<String>,
+    /// 来源**包含**筛选（单值）——与列表的 `source` 同参数名、同白名单。
+    ///
+    /// b457：b450 修了 `excludeSource` 却没修 `source`，于是"选了来源"之后
+    /// 列表被收窄、分布图仍画全量：同一屏上「列表 3 条 vue 异常 / 分布图 5 个来源」
+    /// 互相打脸。统计与列表必须吃**同一份**来源谓词（含两者的冲突语义，见
+    /// [`crate::service::sys_frontend_error_service::SourceScope`]）。
+    pub source: Option<String>,
 }
 
 /// GET /monitor/frontendError/stats
@@ -288,7 +295,13 @@ pub async fn stats(
     let tenant_scope = crate::common::tenant::tenant_scope(operator.tenant_id());
     let vo = state
         .frontend_error_service
-        .get_stats(days, range, params.exclude_source.as_deref(), tenant_scope)
+        .get_stats(
+            days,
+            range,
+            params.source.as_deref(),
+            params.exclude_source.as_deref(),
+            tenant_scope,
+        )
         .await?;
     Ok(AjaxResult::success(vo))
 }

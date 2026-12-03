@@ -86,11 +86,10 @@ impl SysOperLogRepository {
         // 多租户 Phase 2/3：租户用户可见「本租户操作日志」与「目标资源属于本租户的代管操作日志」；
         // 平台 0（tenant_scope=None）不过滤
         if let Some(t) = tenant_scope {
-            query = query.filter(
-                Condition::any()
-                    .add(Column::TenantId.eq(t))
-                    .add(Column::TargetTenantId.eq(t)),
-            );
+            // 与 `tenant_scope_condition` 同一判据（本文件 10 处曾各自内联一份）
+            if let Some(c) = Self::tenant_scope_condition(Some(t)) {
+                query = query.filter(c);
+            }
         }
         // 显式「按租户筛选」（`[ui].tenant_filter`）：与上面的 tenant_scope 相与 ⇒ 只收窄
         if let Some(tid) = tenant_filter {
@@ -159,11 +158,7 @@ impl SysOperLogRepository {
     pub fn cutoff_condition(cutoff: NaiveDateTime, tenant_scope: Option<i64>) -> Condition {
         let mut cond = Condition::all().add(Column::OperTime.lt(cutoff));
         if let Some(t) = tenant_scope {
-            cond = cond.add(
-                Condition::any()
-                    .add(Column::TenantId.eq(t))
-                    .add(Column::TargetTenantId.eq(t)),
-            );
+            cond = Self::apply_tenant_scope(cond, Some(t));
         }
         cond
     }
@@ -182,11 +177,7 @@ impl SysOperLogRepository {
             cond = cond.add(Column::OperTime.lte(e));
         }
         if let Some(t) = tenant_scope {
-            cond = cond.add(
-                Condition::any()
-                    .add(Column::TenantId.eq(t))
-                    .add(Column::TargetTenantId.eq(t)),
-            );
+            cond = Self::apply_tenant_scope(cond, Some(t));
         }
         cond
     }
@@ -508,11 +499,10 @@ impl SysOperLogRepository {
             .column(Column::BusinessType)
             .column_as(Expr::col(Column::OperId).count(), "cnt");
         if let Some(t) = tenant_scope {
-            query = query.filter(
-                Condition::any()
-                    .add(Column::TenantId.eq(t))
-                    .add(Column::TargetTenantId.eq(t)),
-            );
+            // 与 `tenant_scope_condition` 同一判据（本文件 10 处曾各自内联一份）
+            if let Some(c) = Self::tenant_scope_condition(Some(t)) {
+                query = query.filter(c);
+            }
         }
         if let Some(w) = window_start {
             query = query.filter(Column::OperTime.gte(w));
@@ -545,11 +535,10 @@ impl SysOperLogRepository {
             .column(Column::OperName)
             .column_as(Expr::col(Column::OperId).count(), "cnt");
         if let Some(t) = tenant_scope {
-            query = query.filter(
-                Condition::any()
-                    .add(Column::TenantId.eq(t))
-                    .add(Column::TargetTenantId.eq(t)),
-            );
+            // 与 `tenant_scope_condition` 同一判据（本文件 10 处曾各自内联一份）
+            if let Some(c) = Self::tenant_scope_condition(Some(t)) {
+                query = query.filter(c);
+            }
         }
         if let Some(w) = window_start {
             query = query.filter(Column::OperTime.gte(w));
@@ -678,11 +667,10 @@ impl SysOperLogRepository {
                 "fail",
             );
         if let Some(t) = tenant_scope {
-            query = query.filter(
-                Condition::any()
-                    .add(Column::TenantId.eq(t))
-                    .add(Column::TargetTenantId.eq(t)),
-            );
+            // 与 `tenant_scope_condition` 同一判据（本文件 10 处曾各自内联一份）
+            if let Some(c) = Self::tenant_scope_condition(Some(t)) {
+                query = query.filter(c);
+            }
         }
         if let Some(w) = window_start {
             query = query.filter(Column::OperTime.gte(w));
@@ -707,11 +695,10 @@ impl SysOperLogRepository {
     ) -> Result<Vec<Model>, DbErr> {
         let mut query = SysOperLog::find().filter(Column::Status.eq("1"));
         if let Some(t) = tenant_scope {
-            query = query.filter(
-                Condition::any()
-                    .add(Column::TenantId.eq(t))
-                    .add(Column::TargetTenantId.eq(t)),
-            );
+            // 与 `tenant_scope_condition` 同一判据（本文件 10 处曾各自内联一份）
+            if let Some(c) = Self::tenant_scope_condition(Some(t)) {
+                query = query.filter(c);
+            }
         }
         query
             .order_by_desc(Column::OperTime)
@@ -741,11 +728,10 @@ impl SysOperLogRepository {
             .column(Column::Title)
             .column_as(Expr::col(Column::OperId).count(), "cnt");
         if let Some(t) = tenant_scope {
-            query = query.filter(
-                Condition::any()
-                    .add(Column::TenantId.eq(t))
-                    .add(Column::TargetTenantId.eq(t)),
-            );
+            // 与 `tenant_scope_condition` 同一判据（本文件 10 处曾各自内联一份）
+            if let Some(c) = Self::tenant_scope_condition(Some(t)) {
+                query = query.filter(c);
+            }
         }
         if let Some(w) = window_start {
             query = query.filter(Column::OperTime.gte(w));
@@ -773,12 +759,10 @@ impl SysOperLogRepository {
         let begin =
             crate::common::datetime::now_naive() - chrono::Duration::minutes(window_minutes);
         let mut base = SysOperLog::find().filter(Column::OperTime.gte(begin));
-        if let Some(t) = tenant_scope {
-            base = base.filter(
-                Condition::any()
-                    .add(Column::TenantId.eq(t))
-                    .add(Column::TargetTenantId.eq(t)),
-            );
+        if let Some(t) = tenant_scope
+            && let Some(c) = Self::tenant_scope_condition(Some(t))
+        {
+            base = base.filter(c);
         }
         let total = base
             .clone()
@@ -815,11 +799,10 @@ impl SysOperLogRepository {
             .column(Column::OperName)
             .column_as(Expr::col(Column::OperId).count(), "cnt");
         if let Some(t) = tenant_scope {
-            query = query.filter(
-                Condition::any()
-                    .add(Column::TenantId.eq(t))
-                    .add(Column::TargetTenantId.eq(t)),
-            );
+            // 与 `tenant_scope_condition` 同一判据（本文件 10 处曾各自内联一份）
+            if let Some(c) = Self::tenant_scope_condition(Some(t)) {
+                query = query.filter(c);
+            }
         }
         let rows: Vec<(String, i64)> = query
             .group_by(Column::OperName)
@@ -853,11 +836,10 @@ impl SysOperLogRepository {
             .column(Column::Title)
             .column_as(Expr::col(Column::OperId).count(), "cnt");
         if let Some(t) = tenant_scope {
-            query = query.filter(
-                Condition::any()
-                    .add(Column::TenantId.eq(t))
-                    .add(Column::TargetTenantId.eq(t)),
-            );
+            // 与 `tenant_scope_condition` 同一判据（本文件 10 处曾各自内联一份）
+            if let Some(c) = Self::tenant_scope_condition(Some(t)) {
+                query = query.filter(c);
+            }
         }
         let rows: Vec<(String, i64)> = query
             .group_by(Column::Title)
@@ -875,6 +857,108 @@ mod tests {
     use super::*;
     use crate::common::datetime;
     use chrono::{Duration, NaiveDateTime};
+
+    /// b457 形状锁：**租户谓词只允许有一个构造点**（`tenant_scope_condition`）。
+    ///
+    /// 立案：本文件原有 10 处内联
+    /// `Condition::any().add(Column::TenantId.eq(t)).add(Column::TargetTenantId.eq(t))`
+    /// ——同一判据 10 份副本。它们的语义是「本条日志的**归属**或**目标**是本租户」，
+    /// 这个"或"是刻意的（跨租户操作的日志两侧都该看见），但**没有任何东西保证**
+    /// 新增查询会记得写两列：漏掉 `TargetTenantId` 的那一份会让"
+    /// 我操作了 A 租户的数据"这类日志在 A 租户的审计页里看不见——而它照样返回数据，
+    /// 只是少了一批，看起来完全正常。
+    ///
+    /// 改造后 `tenant_scope_condition` / `apply_tenant_scope` 是唯一入口。本锁机械扫描
+    /// 生产段：除了那个构造器自己的定义处，不得再出现 `.add(Column::TenantId.eq(`
+    /// 紧跟着 `TargetTenantId` 的内联块。
+    ///
+    /// 采集面自检：必须扫到构造器定义 + 至少 8 处调用方（否则目录/形态一错就恒绿）。
+    #[test]
+    fn tenant_predicate_has_a_single_construction_point() {
+        let src = include_str!("sys_oper_log.rs");
+        let prod = src
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("测试模块边界必须存在");
+
+        // ① 构造器定义必须在场
+        assert!(
+            prod.contains(
+                "fn tenant_scope_condition(tenant_scope: Option<i64>) -> Option<Condition>"
+            ),
+            "采集面塌陷：`tenant_scope_condition` 的定义不在生产段"
+        );
+
+        // ② 调用点数量下限（收敛前是 2，收敛后应显著更多）
+        let calls = prod.matches("tenant_scope_condition(").count()
+            + prod.matches("apply_tenant_scope(").count();
+        assert!(
+            calls >= 10,
+            "租户谓词构造器只有 {calls} 处调用（收敛时是 12 处：10 内联 + 2 既有）\
+             ——新增查询又内联了一份？"
+        );
+
+        // ③ 反向：除构造器定义处外，不得再有 `TenantId.eq(` 与 `TargetTenantId.eq(`
+        //    出现在同一个 `Condition::any()` 块里。
+        //
+        // 实现方式：把所有 `Condition::any()` 起的窗口切出来，找出同时含两列的块，
+        // 只允许它出现在 `fn tenant_scope_condition` 的函数体内。
+        //
+        // **必须剔除注释行**：本判据的文档注释里就写着那段被禁的内联形状（用来解释
+        // "禁的是什么"），不剔的话判据会把自己读成违规——本仓"判据自吞"已发生多次，
+        // 通用问法：凡是**扫描源码 + contains 模式串**的判据，先想"这段文字会不会
+        // 被自己读到"。这里把注释行整行置空（保留行号，便于报错定位到真实行）。
+        let code_only: String = prod
+            .lines()
+            .map(|l| {
+                let t = l.trim_start();
+                if t.starts_with("//") { "" } else { l }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let prod = code_only.as_str();
+
+        let def_at = prod
+            .find("fn tenant_scope_condition(tenant_scope: Option<i64>)")
+            .expect("构造器定义");
+        // 函数体结束：从定义处往后找**第一个顶格 4 空格的 `    }`**——
+        // 该函数是单层块（`tenant_scope.map(|t| { ... })` 的闭包在同一缩进层里闭合），
+        // 用 `\n    }\n` 而不是笼统的 `}`，避免被闭包的内层 `})` 提前截断。
+        let def_end = prod[def_at..]
+            .find("\n    }\n")
+            .map(|i| def_at + i)
+            .unwrap_or_else(|| {
+                // 兜底：退到下一个 `fn ` 之前（结构变化时仍能工作，只是判据面稍宽）
+                prod[def_at..]
+                    .find("\n    fn ")
+                    .map(|i| def_at + i)
+                    .expect("构造器函数体边界无法确定（判据与源码形态失配，需人工核对）")
+            });
+
+        let bytes = prod.as_bytes();
+        let mut idx = 0usize;
+        let mut offenders: Vec<usize> = Vec::new();
+        while let Some(pos) = prod[idx..].find("Condition::any()") {
+            let at = idx + pos;
+            // 取其后 260 字节作为窗口（足够覆盖两行 .add）
+            let end = (at + 260).min(bytes.len());
+            let window = &prod[at..end];
+            if window.contains("Column::TenantId.eq(")
+                && window.contains("Column::TargetTenantId.eq(")
+                && !(at >= def_at && at <= def_end)
+            {
+                offenders.push(prod[..at].lines().count());
+            }
+            idx = at + "Condition::any()".len();
+        }
+        assert!(
+            offenders.is_empty(),
+            "以下行仍在**内联**租户谓词（应改走 `Self::tenant_scope_condition` / \
+             `Self::apply_tenant_scope`）：行 {offenders:?}\n\
+             同一判据多份副本的危险是：漏写 `TargetTenantId` 那一份会让\
+             「跨租户操作」的日志在该租户审计页静默消失，而接口照样返回数据。"
+        );
+    }
 
     /// 构造一条指定 id/标题/状态/时间的操作日志（其余列取默认）。
     fn log_row(id: i64, title: &str, status: &str, t: NaiveDateTime) -> ActiveModel {

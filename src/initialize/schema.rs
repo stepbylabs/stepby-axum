@@ -1642,6 +1642,71 @@ pub(crate) async fn ensure_soft_delete_time_backfilled(
     Ok(())
 }
 
+/// b457（存量库兜底）：删除重复索引。
+///
+/// ## 缺陷本体
+///
+/// 对运行库按 `(表, 列清单)` 分组枚举索引，实测 **4 组完全重复**：
+///
+/// ```text
+/// sys_oper_log(oper_time)       idx_sys_oper_log_ot     + idx_sys_oper_log_oper_time
+/// sys_logininfor(login_time)    idx_sys_logininfor_lt   + idx_sys_logininfor_login_time
+/// flow_demo_doc(tenant_id)      idx_flow_doc_tenant     + idx_flow_demo_doc_tid
+/// sys_audit_change(tenant_id)   idx_audit_change_tenant + idx_sys_audit_change_tid
+/// ```
+///
+/// 根因是 `Index::create().if_not_exists()` 只检查**索引名**、不检查**列**：
+/// 后来的"补索引"迁移看不到"同一列上已有另一名字的索引"。
+///
+/// ## 为什么必须修
+///
+/// 每棵索引都要在每次写入时维护 B 树。`sys_oper_log` / `sys_logininfor` 是写最频繁的
+/// 两张表（操作日志每请求一条、登录日志每次登录/失败一条）——多一棵时间索引就是
+/// 每次写多一次随机 IO。更隐蔽的是优化器可能在两个等价索引间选错，导致
+/// "同一句 SQL 在两台机器上快慢差一倍"。
+///
+/// ## 与迁移共用同一份语句
+///
+/// 清理目标住在 `migration::migrations::m20261204_000001_drop_duplicate_indexes::drop_targets()`，
+/// 删除动作走**既有的** `migration::drop_index_idempotent`（b155 项 3 收口的三方言
+/// 唯一实现：SQLite/PG 直发 `IF EXISTS`，MySQL 先探测再 `DROP INDEX … ON …`）。
+///
+/// **不得按错误文案判幂等**：`integration_tests::ddl_dialect_discipline` 的 R-11
+/// 判据在防这个——PG 事务里首错即 aborted，吞错等于废掉后续语句；而"哪个文案表示
+/// 索引不存在"是方言且版本相关的实现细节（MySQL 1091 / SQLite `no such index`）。
+/// 本轮首版写成了文案匹配、还另造了一份 `drop_index_if_exists`，两件事都被该判据
+/// 当场抓出（既有的 `drop_index_idempotent` 完全覆盖需求）。
+///
+/// 幂等：探测到不存在就直接返回（不发任何语句）。
+pub(crate) async fn ensure_no_duplicate_indexes(db: &DatabaseConnection) -> anyhow::Result<()> {
+    let mut dropped = 0u64;
+    let mut failed: Vec<String> = Vec::new();
+    for (index, table) in
+        migration::migrations::m20261204_000001_drop_duplicate_indexes::drop_targets()
+    {
+        match migration::drop_index_idempotent(db, table, index).await {
+            Ok(()) => dropped += 1,
+            Err(e) => failed.push(format!("{table}.{index}: {e}")),
+        }
+    }
+    if !failed.is_empty() {
+        // 不阻断启动：这是空间/写入放大优化，失败下次重试即可；
+        // 阻断会让"一个索引删不掉"变成"服务起不来"。
+        tracing::warn!(
+            failures = failed.len(),
+            first = failed.first().map(String::as_str).unwrap_or(""),
+            "启动兜底：重复索引清理有失败项（不阻断启动，下次启动重试）"
+        );
+    }
+    if dropped > 0 {
+        tracing::info!(
+            dropped,
+            "启动兜底：已删除重复索引（幂等，重复启动影响 0 项）"
+        );
+    }
+    Ok(())
+}
+
 /// 把 `&str` 渲染成 SQL 字符串字面量（单引号双写）。
 ///
 /// 与 `migration::migrations::m20250711_000001_init::sql_str` 同形状，但两个 crate

@@ -1,0 +1,49 @@
+fix(frontend-error,b457): 来源筛选两套口径 + 重复索引 + 租户谓词副本收敛
+
+真机取证（2026-12-03，运行库 data/stepby.db）：
+
+  ① 页面默认 excludeSource='vital'（该表 6920 行**全是** source='vital'），
+     而来源下拉框里也有 vital ⇒ 选中后请求变成
+     source=vital&excludeSource=vital，两个谓词相与 ⇒ 恒空集 ⇒
+     GET /monitor/frontendError/list?source=vital&excludeSource=vital → total=0
+     而库里明明有 6920 行。用户会得出「这个来源没有数据」的结论，
+     而它恰恰是唯一有数据的来源。
+  ② GET /monitor/frontendError/stats?days=365&source=vue → bySource 仍是全量分布
+     （b450 只修了 excludeSource 的转发，source 完全没进统计——同一族的另一半）。
+  ③ 按 (表, 列清单) 分组枚举索引，4 组完全重复：
+     sys_oper_log(oper_time) / sys_logininfor(login_time) /
+     flow_demo_doc(tenant_id) / sys_audit_change(tenant_id)
+
+修法：
+
+1) 新增 SourceScope 作为来源维的**唯一裁决点**（包含优先：显式选择胜过默认排除）：
+   列表与统计都调 resolve()，仓储只按裁决结果二选一、不再各自判一次。
+   b450 的检索键选窄了——按「excludeSource 这个词」检索而不是按「来源维的全部参数」。
+2) 统计跟随 source：FrontendErrorStatsQuery 加字段；stats_by_source /
+   stats_daily_errors / build_daily_sql 全部加 include_source。
+   **趋势线也必须跟随**：bySource 与 daily 是同一张卡片的两条曲线，
+   只改一条就是 b450 那个「两条曲线口径不同」的镜像。
+3) 迁移 m20261204_000001 + 启动兜底 ensure_no_duplicate_indexes 删后建的那个
+   （保留 init 里的短名：现存部署可能已有依赖它的执行计划）。
+   真机：4 个目标索引全删、4 个保留索引完好、全库 130 个普通索引 0 组重复。
+4) 顺带收敛 sys_oper_log 里同一租户谓词的 10 处内联副本到既有
+   tenant_scope_condition / apply_tenant_scope（原只有 2 处在用）。
+   语义是「归属 或 目标 是本租户」，漏写 TargetTenantId 的那份会让
+   「我操作了 A 租户的数据」这类日志在 A 租户审计页静默消失。
+
+判据 5 条新增（纯函数 6 断言 / 集成真查询 / 源码结构锁 / 形状锁 / 防复发锁）。
+变异 6 处全红 + 工作树逐字节自证。真机 8 项全绿。
+
+三处判据工程教训（本轮实测，均记入台账）：
+  · 判据必须选对**测量对象**：首版把仓储层变异配给纯函数测试，3 处全绿——
+    不是判据没牙，而是变异改的层纯函数测不到。改用集成测试后立刻红。
+  · **单点变异测不到结构性缺陷**：「两个谓词相与」需要服务层不裁决 + 仓储都拼进
+    SQL 两处同时成立，只改一处不改变行为 ⇒ 为此加了 PAIRS（组合变异）类型。
+  · **变异脚本会留残留**：每次写前重新读 raw，同一文件被改两次时 finally 会把
+    第一次的变异留下（实测让 get_stats 的 source 变成"未使用"，编译出警告而
+    功能断言全绿）。修法：进入时拍一次快照 + main() 末尾加「跑完后逐字节比对」自证。
+
+一处自我纠正：首版自造了 drop_index_if_exists（47 行），而本 crate 早有
+drop_index_idempotent + drop_index_plan（b155 项 3 收口的三方言唯一实现），
+且首版按错误文案判幂等——两件事都被既有判据 ddl_dialect_discipline 当场抓出
+（R-11 在同一条错误上）。已删除自造实现改走既有那个。

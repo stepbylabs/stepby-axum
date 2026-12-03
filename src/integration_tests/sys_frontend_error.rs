@@ -443,7 +443,7 @@ async fn it_stats_window_follows_explicit_range_and_by_source_uses_same_window()
     let vo = ctx
         .state
         .frontend_error_service
-        .get_stats(7, Some((begin, end)), None, None)
+        .get_stats(7, Some((begin, end)), None, None, None)
         .await
         .expect("区间统计");
     let total: i64 = vo.by_source.iter().map(|s| s.count).sum();
@@ -475,7 +475,7 @@ async fn it_stats_window_follows_explicit_range_and_by_source_uses_same_window()
     let err = ctx
         .state
         .frontend_error_service
-        .get_stats(7, Some((end, begin)), None, None)
+        .get_stats(7, Some((end, begin)), None, None, None)
         .await
         .expect_err("倒挂区间必须拒");
     assert_eq!(err.code, 400, "{err:?}");
@@ -484,7 +484,7 @@ async fn it_stats_window_follows_explicit_range_and_by_source_uses_same_window()
     let vo7 = ctx
         .state
         .frontend_error_service
-        .get_stats(7, None, None, None)
+        .get_stats(7, None, None, None, None)
         .await
         .expect("默认窗口");
     assert_eq!(vo7.daily.len(), 7, "默认窗口必须是 7 天: {vo7:?}");
@@ -496,5 +496,117 @@ async fn it_stats_window_follows_explicit_range_and_by_source_uses_same_window()
                 .to_string()
         ),
         "默认窗口必须包含今天"
+    );
+}
+
+/// b457：`source` 与 `excludeSource` 的冲突必须在**真实查询**上表现为"包含优先"，
+/// 且统计与列表吃同一份裁决。
+///
+/// 立案（真机取证）：`source=vital&excludeSource=vital` ⇒ `total=0`，而表里 6920 行
+/// 全是 vital。两个谓词相与成空集，界面把它显示成「暂无数据」——用户在下拉里选了
+/// vital 却看到空白，会以为"这个来源没有数据"。
+///
+/// 为什么这条必须走**集成测试**而不是纯函数单测：纯函数只能证明
+/// `SourceScope::resolve` 的返回值对不对，证不了"仓储真的按这个返回值构造谓词"。
+/// 本轮变异实测：M1（两个谓词相与）/ M2（统计不认 source）都是**仓储/SQL 层**的改动，
+/// 纯函数判据对它们完全无感（判据选错了测量对象 = 假绿）。
+#[tokio::test]
+async fn it_source_include_wins_over_exclude_on_real_queries() {
+    use sea_orm::ConnectionTrait;
+
+    let ctx = TestContext::new().await;
+    // 4 条 vital（采样）+ 2 条 vue（真异常）
+    for (source, level) in [
+        ("vital", "info"),
+        ("vital", "info"),
+        ("vital", "info"),
+        ("vital", "info"),
+        ("vue", "error"),
+        ("vue", "error"),
+    ] {
+        ctx.state
+            .db
+            .execute_unprepared(&format!(
+                "INSERT INTO sys_frontend_error (tenant_id, level, source, create_time) \
+                 VALUES (0, '{level}', '{source}', '2026-11-01 10:00:00')"
+            ))
+            .await
+            .expect("插入前端错误行");
+    }
+
+    let svc = &ctx.state.frontend_error_service;
+
+    // ---- ① 列表：冲突时返回数据（包含优先）----
+    let q = |source: Option<&str>, exclude: Option<&str>| {
+        crate::service::sys_frontend_error_service::FrontendErrorQueryDto {
+            page_num: 1,
+            page_size: 100,
+            order_by_column: None,
+            is_asc: None,
+            level: None,
+            source: source.map(str::to_string),
+            exclude_source: exclude.map(str::to_string),
+            name: None,
+            device_type: None,
+            begin_time: None,
+            end_time: None,
+            tenant_id: None,
+        }
+    };
+
+    let (rows_both, total_both) = svc
+        .get_page(q(Some("vital"), Some("vital")), None)
+        .await
+        .expect("冲突参数查询");
+    assert_eq!(
+        total_both, 4,
+        "`source=vital&excludeSource=vital` 必须返回 4 条 vital（改造前是 0 —— 两个谓词相与成空集，\
+         界面显示「暂无数据」而数据明明存在）"
+    );
+    assert!(
+        rows_both.iter().all(|r| r.source == "vital"),
+        "冲突时只能返回 vital"
+    );
+
+    // ---- ② 反向控制组：只给 exclude 时必须真排除（b450 的默认排除不能被改回去）----
+    let (_, total_excl) = svc
+        .get_page(q(None, Some("vital")), None)
+        .await
+        .expect("排除查询");
+    assert_eq!(
+        total_excl, 2,
+        "只给 excludeSource=vital 时必须排除 4 条采样、只剩 2 条 vue"
+    );
+
+    // ---- ③ 统计：必须认 source（b450 只修了 excludeSource，漏了这一半）----
+    let vo = svc
+        .get_stats(365 * 4, None, Some("vital"), Some("vital"), None)
+        .await
+        .expect("统计（冲突参数）");
+    assert_eq!(
+        vo.by_source.len(),
+        1,
+        "统计带 source 时分布只能有一个来源（改造前统计完全不认 source，会画出全量分布）: {vo:?}"
+    );
+    assert_eq!(vo.by_source[0].source, "vital");
+    assert_eq!(
+        vo.by_source[0].count, 4,
+        "统计计数必须与列表同口径（都是 4 条 vital）: {vo:?}"
+    );
+    let daily_total: i64 = vo.daily.iter().map(|d| d.count).sum();
+    assert_eq!(
+        daily_total, 4,
+        "趋势线也必须跟随 source 筛选（否则同一张卡片上两条曲线口径不同）: {vo:?}"
+    );
+
+    // ---- ④ 反向控制组：统计不带 source 时必须是多来源 ----
+    let vo_all = svc
+        .get_stats(365 * 4, None, None, None, None)
+        .await
+        .expect("统计（无筛选）");
+    let sources: Vec<&str> = vo_all.by_source.iter().map(|s| s.source.as_str()).collect();
+    assert!(
+        sources.contains(&"vital") && sources.contains(&"vue"),
+        "不带 source 时必须列出全部来源（否则 ③ 的断言可能恒真）: {sources:?}"
     );
 }

@@ -56,6 +56,12 @@ impl SysFrontendErrorRepository {
     /// 而 `source` 只能等值命中，导致「前端错误」页首屏被性能采样占满、
     /// 想只看异常必须逐个来源查 8 次。这里给一个反向条件，让页面能"默认排除采样"。
     ///
+    /// **两个参数由调用方裁决、本函数不做冲突判断**（b457）：`SourceScope::resolve`
+    /// 是唯一裁决点（包含优先），仓储只按裁决结果二选一。若这里再判一次，
+    /// 就出现了第二份冲突语义——而两份判据必然漂（本仓多次教训）。
+    /// 维护约定：调用方必须传**互斥**的两个值（`source` 有值时 `exclude` 为 `None`）。
+    /// 若两者都传了，本函数的行为是"`source` 优先"（与裁决点同向，但**不作为契约**）。
+    ///
     /// `sort`：动态排序（方案 B，白名单已在 service 层解析为 `SortOrder`）；
     /// `None` 时回退默认 `id DESC`。
     #[allow(clippy::too_many_arguments)]
@@ -86,13 +92,22 @@ impl SysFrontendErrorRepository {
         if let Some(l) = level {
             query = query.filter(Column::Level.eq(l));
         }
-        if let Some(s) = source {
-            query = query.filter(Column::Source.eq(s));
-        }
-        // 排除来源：空切片视同不过滤。sea-query 把 `NOT IN (空)` 折成永真 `1 = 1`，与"不加这条
-        // 谓词"同果——这里拦掉是为了少一条恒真谓词，而不是防非法 SQL。
-        if let Some(ex) = exclude_source.filter(|v| !v.is_empty()) {
-            query = query.filter(Column::Source.is_not_in(ex.iter().cloned()));
+        // 来源维：**包含优先**（b457）。两者同时给时若都拼进谓词，
+        // `source = ? AND source NOT IN (?)` 恒为空集，而界面把它显示成「没有数据」，
+        // 与「确实没有」同形（真机：source=vital & excludeSource=vital 得 total=0，
+        // 而表里有 6920 行 vital）。裁决点收在服务层 `SourceScope::resolve`，
+        // 这里只按裁决结果二选一，不再各自判断。
+        match source {
+            Some(s) => {
+                query = query.filter(Column::Source.eq(s));
+            }
+            None => {
+                // 空切片视同不过滤。sea-query 把 `NOT IN (空)` 折成永真 `1 = 1`，
+                // 与「不加这条谓词」同果——拦掉只为少一条恒真谓词，不是防非法 SQL。
+                if let Some(ex) = exclude_source.filter(|v| !v.is_empty()) {
+                    query = query.filter(Column::Source.is_not_in(ex.iter().cloned()));
+                }
+            }
         }
         if let Some(n) = name {
             query = query.filter(Column::Name.like(like_contains(n)));
@@ -251,6 +266,7 @@ impl SysFrontendErrorRepository {
         &self,
         begin: chrono::NaiveDateTime,
         end: chrono::NaiveDateTime,
+        include_source: Option<&str>,
         exclude_source: Option<&[String]>,
         tenant_scope: Option<i64>,
     ) -> Result<Vec<(String, i64)>, DbErr> {
@@ -264,10 +280,20 @@ impl SysFrontendErrorRepository {
             .column_as(Expr::col(Column::Id).count(), "cnt")
             .filter(Column::CreateTime.gte(begin))
             .filter(Column::CreateTime.lte(end));
-        // 空切片视同不过滤（sea-query 会把 `NOT IN (空)` 折成永真 `1=1`，
-        // 与"不加这条谓词"同果；这里拦掉只为少一条恒真谓词）
-        if let Some(ex) = exclude_source.filter(|v| !v.is_empty()) {
-            query = query.filter(Column::Source.is_not_in(ex.iter().cloned()));
+        // 来源维：**包含优先**（与 `find_page_filtered` / `build_daily_sql` 同一裁决，
+        // 裁决点在服务层 `SourceScope::resolve`）。b457 立案：统计此前完全不认 `source`，
+        // 于是"选了来源"之后列表被收窄、分布图仍画全量，同屏两套口径。
+        match include_source.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(src) => {
+                query = query.filter(Column::Source.eq(src));
+            }
+            None => {
+                // 空切片视同不过滤（sea-query 会把 `NOT IN (空)` 折成永真 `1=1`，
+                // 与"不加这条谓词"同果；这里拦掉只为少一条恒真谓词）
+                if let Some(ex) = exclude_source.filter(|v| !v.is_empty()) {
+                    query = query.filter(Column::Source.is_not_in(ex.iter().cloned()));
+                }
+            }
         }
         if let Some(t) = tenant_scope {
             query = query.filter(Column::TenantId.eq(t));
@@ -296,6 +322,7 @@ impl SysFrontendErrorRepository {
         &self,
         begin_time: chrono::NaiveDateTime,
         end_time: chrono::NaiveDateTime,
+        include_source: Option<&str>,
         exclude_source: Option<&[String]>,
         tenant_scope: Option<i64>,
     ) -> Result<Vec<(String, i64)>, DbErr> {
@@ -317,6 +344,7 @@ impl SysFrontendErrorRepository {
             &bucket,
             begin_time,
             end_time,
+            include_source,
             exclude_source,
             tenant_scope,
         );
@@ -360,6 +388,7 @@ fn build_daily_sql(
     bucket: &str,
     begin: chrono::NaiveDateTime,
     end: chrono::NaiveDateTime,
+    include_source: Option<&str>,
     exclude_source: Option<&[String]>,
     tenant_scope: Option<i64>,
 ) -> (String, Vec<sea_orm::Value>) {
@@ -372,21 +401,35 @@ fn build_daily_sql(
     };
     let mut values: Vec<sea_orm::Value> = vec![begin.into(), end.into()];
     let mut clauses = String::new();
-    // 空白元素视同未提供：与 `stats_by_source` 的 `filter(|v| !v.is_empty())` 同一口径
-    let excluded: Vec<&String> = exclude_source
-        .map(|v| v.iter().filter(|s| !s.trim().is_empty()).collect())
-        .unwrap_or_default();
-    if !excluded.is_empty() {
-        let placeholders: Vec<String> = (0..excluded.len())
-            .map(|i| ph(values.len() + i + 1))
-            .collect();
-        clauses.push_str(&format!(" AND source NOT IN ({})", placeholders.join(", ")));
-        for s in &excluded {
-            values.push((*s).clone().into());
+    // 来源维：**包含优先**（与服务层 `SourceScope::resolve` 同一份裁决）。
+    // 两者同时给时若都拼进 SQL，`source = ? AND source NOT IN (?)` 会恒为空集——
+    // 而界面上那表现为"没有数据"，与"确实没有"同形（b457 立案）。
+    let include = include_source.map(str::trim).filter(|s| !s.is_empty());
+    match include {
+        Some(src) => {
+            clauses.push_str(&format!(" AND source = {}", ph(values.len() + 1)));
+            values.push(src.to_string().into());
+        }
+        None => {
+            // 空白元素视同未提供：与 `stats_by_source` 的 `filter(|v| !v.is_empty())` 同一口径
+            let excluded: Vec<&String> = exclude_source
+                .map(|v| v.iter().filter(|s| !s.trim().is_empty()).collect())
+                .unwrap_or_default();
+            if !excluded.is_empty() {
+                let placeholders: Vec<String> = (0..excluded.len())
+                    .map(|i| ph(values.len() + i + 1))
+                    .collect();
+                clauses.push_str(&format!(" AND source NOT IN ({})", placeholders.join(", ")));
+                for s in &excluded {
+                    values.push((*s).clone().into());
+                }
+            }
         }
     }
     if let Some(t) = tenant_scope {
-        clauses.push_str(&format!(" AND {} = tenant_id", ph(values.len() + 1)));
+        // 列在前、值在后：与全仓其余 SQL 同形。改造前写成 `{ph} = tenant_id`（值在左），
+        // SQL 能跑但读起来像"用常量给列赋值"，且是与"列 = 值"约定相反的第二形态。
+        clauses.push_str(&format!(" AND tenant_id = {}", ph(values.len() + 1)));
         values.push(t.into());
     }
     let sql = format!(
@@ -410,7 +453,7 @@ mod b450_stats_sql {
     }
 
     fn sql_of(backend: DatabaseBackend, ex: Option<&[String]>, tid: Option<i64>) -> String {
-        let (sql, _) = build_daily_sql(backend, "DATE(create_time)", dt(), dt(), ex, tid);
+        let (sql, _) = build_daily_sql(backend, "DATE(create_time)", dt(), dt(), None, ex, tid);
         sql
     }
 
@@ -442,6 +485,7 @@ mod b450_stats_sql {
             "DATE(create_time)",
             dt(),
             dt(),
+            None,
             Some(&ex),
             None,
         );
@@ -458,6 +502,7 @@ mod b450_stats_sql {
             "DATE(create_time)",
             dt(),
             dt(),
+            None,
             Some(&ex),
             None,
         );
@@ -492,14 +537,20 @@ mod b450_stats_sql {
             "DATE(create_time)",
             dt(),
             dt(),
+            None,
             Some(&ex),
             Some(7),
         );
-        assert!(sql.contains("? = tenant_id"), "租户谓词缺失: {sql}");
+        // b457：列在前（`tenant_id = ?`）——与全仓其余 SQL 同形。改造前写成 `? = tenant_id`
+        // （值在左），SQL 能跑但读起来像"用常量给列赋值"，且是与约定相反的第二形态。
+        assert!(
+            sql.contains("tenant_id = ?"),
+            "租户谓词缺失或方向反了: {sql}"
+        );
         // begin + end + vital + tenant
         assert_eq!(values.len(), 4, "租户绑定值必须排在来源之后");
         let src_at = sql.find("source NOT IN").expect("来源谓词必须在场");
-        let tid_at = sql.find("= tenant_id").expect("租户谓词必须在场");
+        let tid_at = sql.find("tenant_id = ?").expect("租户谓词必须在场");
         assert!(
             src_at < tid_at,
             "来源谓词必须在租户谓词之前（否则 ? 编号与绑定值错位）: {sql}"
@@ -515,16 +566,17 @@ mod b450_stats_sql {
             "DATE(create_time)",
             dt(),
             dt(),
+            None,
             Some(&ex),
             Some(7),
         );
-        // 交换两段子句，模拟"租户在前"的错位写法
+        // 交换两段子句，模拟「租户在前」的错位写法
         let swapped = sql
             .replace(" AND source NOT IN (?)", "__SRC__")
-            .replace(" AND ? = tenant_id", " AND source NOT IN (?)")
-            .replace("__SRC__", " AND ? = tenant_id");
+            .replace(" AND tenant_id = ?", " AND source NOT IN (?)")
+            .replace("__SRC__", " AND tenant_id = ?");
         let src_at = swapped.find("source NOT IN").expect("来源谓词必须在场");
-        let tid_at = swapped.find("= tenant_id").expect("租户谓词必须在场");
+        let tid_at = swapped.find("tenant_id = ?").expect("租户谓词必须在场");
         assert!(
             src_at > tid_at,
             "反向控制组必须造出'租户在前'的形态，否则这条锁测不到顺序: {swapped}"
@@ -541,6 +593,7 @@ mod b450_stats_sql {
             "DATE(create_time)",
             dt(),
             dt(),
+            None,
             Some(&ex),
             Some(7),
         );

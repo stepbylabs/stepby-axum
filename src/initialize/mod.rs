@@ -366,6 +366,14 @@ impl AppInitializer {
             .await
             .map_err(|e| anyhow::anyhow!("初始化软删时刻回填失败: {}", e))?;
 
+        // 3.3b-4 b457：删除重复索引（等价 `m20261204_000001_drop_duplicate_indexes`）。
+        // 必须在业务流量起来之前：每棵索引都要在每次写入时维护 B 树，而
+        // `sys_oper_log` / `sys_logininfor` 是写最频繁的两张表——早删一轮就少
+        // 一整天的写入放大。幂等（`DROP INDEX IF EXISTS`），失败不阻断启动。
+        ensure_no_duplicate_indexes(&db)
+            .await
+            .map_err(|e| anyhow::anyhow!("初始化重复索引清理失败: {}", e))?;
+
         // 3.3c b374：排序号存量值钳回 0..=999（等价 m20261129_000001_order_num_clamp）。
         // 必须在种子/业务启动前执行：写侧判据已收紧，存量超界值不先钳会让
         // "编辑存量行"变成死局（回显 5000 → 提交 → 400）。

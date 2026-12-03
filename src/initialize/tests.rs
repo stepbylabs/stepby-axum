@@ -778,6 +778,14 @@ mod data_migration_fallback_lock_tests {
             "m20261203_000002_soft_delete_time_backfill",
             "ensure_soft_delete_time_backfilled",
         ),
+        (
+            // b457：重复索引清理。
+            // 兜底与迁移共用 `mig::drop_statements()`（单一事实源，含三方言分支）。
+            // 不兜底的后果：老部署的重复索引永远在，每次写入多维护一棵 B 树——
+            // 而"慢一点"不会触发任何告警，只会被读成"这库就是这个量级"。
+            "m20261204_000001_drop_duplicate_indexes",
+            "ensure_no_duplicate_indexes",
+        ),
     ];
 
     /// 取"非 `down()` 部分"：到 `async fn down(` 为止（找不到就整篇）。
@@ -1049,6 +1057,8 @@ mod schema_equivalence_lock_tests {
         ensure_oper_url_within_column_width(db).await?;
         // 3.3b-3 b456：软删行「删除时刻」存量回填（数据兜底，与 mod.rs 同序）
         ensure_soft_delete_time_backfilled(db).await?;
+        // 3.3b-4 b457：删除重复索引（DDL 兜底，与 mod.rs 同序）
+        ensure_no_duplicate_indexes(db).await?;
         // 3.3c b374：排序号存量值钳回 0..=999（等价 m20261129_000001）
         ensure_order_num_clamped(db).await?;
         // 3.4 Tier-S #3：data_rule 两表 + sys_pat
@@ -2207,6 +2217,9 @@ mod schema_equivalence_lock_tests {
             // 它只改**数据**、不改 schema/种子，故不参与 schema 等价性对账——
             // 与 `ensure_oper_url_within_column_width` 同一性质（后者也在 harness 里）。
             "ensure_soft_delete_time_backfilled",
+            // b457：重复索引清理。属 DDL 维护而非 schema/种子定义（删的是冗余索引，
+            // 不改变任何列或约束），且 harness 已在 3.3b-4 位串接。
+            "ensure_no_duplicate_indexes",
         ];
         let missing: Vec<_> = called
             .iter()
@@ -3207,6 +3220,104 @@ mod migrator_state_tests {
             table_count(&db, "seaql_migrations").await,
             0,
             "拒绝启动时不得写出迁移记录表（那会把库变成'看起来已初始化'）"
+        );
+    }
+}
+
+/// b457：**真实 schema 上不得有同表同列的普通索引**（重复索引防复发锁）。
+///
+/// 立案：真机枚举 `sqlite_master` 按 `(表, 列清单)` 分组，实测 **4 组完全重复**：
+///
+/// ```text
+/// sys_oper_log(oper_time)       idx_sys_oper_log_ot     + idx_sys_oper_log_oper_time
+/// sys_logininfor(login_time)    idx_sys_logininfor_lt   + idx_sys_logininfor_login_time
+/// flow_demo_doc(tenant_id)      idx_flow_doc_tenant     + idx_flow_demo_doc_tid
+/// sys_audit_change(tenant_id)   idx_audit_change_tenant + idx_sys_audit_change_tid
+/// ```
+///
+/// 根因：`Index::create().if_not_exists()` 只检查**索引名**、不检查**列**——后来的
+/// "补索引"迁移看不到"同一列上已有另一名字的索引"，于是叠了第二棵 B 树。
+/// 每棵索引都要在每次写入时维护，而 `sys_oper_log` / `sys_logininfor` 是写最频繁的
+/// 两张表；更隐蔽的是优化器可能在两个等价索引间选错，导致同一句 SQL 在两个部署上
+/// 快慢差一倍。
+///
+/// 清理已由 `m20261204_000001_drop_duplicate_indexes` + 启动兜底完成，本锁防复发。
+///
+/// 口径（刻意保守，避免误报）：
+/// - 只看**普通索引**（`UNIQUE` 与部分索引 `WHERE` 除外——它们语义不同：
+///   `uk_op_recording_run_active` 是 `(recording_id) WHERE status='running'`，
+///   与全表 `(recording_id)` 索引并存是**正确**的）；
+/// - 列清单按**顺序敏感**比较（`(a,b)` 与 `(b,a)` 是两个不同索引，都该留）。
+#[cfg(test)]
+mod b457_duplicate_index_tests {
+    use crate::repository::test_support::migrated_db;
+    use sea_orm::ConnectionTrait;
+    use sea_orm::Statement;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[tokio::test]
+    async fn no_duplicate_plain_indexes_after_migration() {
+        let db = migrated_db().await.expect("建库失败");
+        let backend = db.get_database_backend();
+
+        let idx_rows = db
+            .query_all_raw(Statement::from_string(
+                backend,
+                "SELECT name, tbl_name, sql FROM sqlite_master \
+                 WHERE type='index' AND sql IS NOT NULL"
+                    .to_string(),
+            ))
+            .await
+            .expect("枚举索引失败");
+
+        let mut by_cols: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        let mut scanned = 0usize;
+        for row in &idx_rows {
+            let name: String = row.try_get("", "name").expect("索引名");
+            let table: String = row.try_get("", "tbl_name").expect("表名");
+            let sql: String = row.try_get("", "sql").expect("索引 SQL");
+            let upper = sql.to_ascii_uppercase();
+            // 排除 UNIQUE 与部分索引（可与普通索引合法并存）
+            if upper.contains("UNIQUE") || upper.contains(" WHERE ") {
+                continue;
+            }
+            let Some(lparen) = sql.find('(') else {
+                continue;
+            };
+            let Some(rparen) = sql.rfind(')') else {
+                continue;
+            };
+            if rparen <= lparen {
+                continue;
+            }
+            let cols: String = sql[lparen + 1..rparen]
+                .split(',')
+                .map(|c| c.trim().trim_matches('"').trim_matches('`').to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            scanned += 1;
+            by_cols.entry((table, cols)).or_default().insert(name);
+        }
+
+        // 采集面自检：解析失败时可能"一个都没扫到" → 误读成"没有重复"
+        assert!(
+            scanned >= 80,
+            "只解析到 {scanned} 个普通索引 ⇒ 解析口径失效（不是「没有重复」）"
+        );
+
+        let dups: Vec<String> = by_cols
+            .iter()
+            .filter(|(_, names)| names.len() > 1)
+            .map(|((table, cols), names)| {
+                format!("{table}({cols}): {:?}", names.iter().collect::<Vec<_>>())
+            })
+            .collect();
+        assert!(
+            dups.is_empty(),
+            "真实 schema 里仍有同表同列的普通索引（每次写入多维护一棵 B 树，\
+             且优化器可能在等价索引间选错）：{dups:#?}\n\
+             修法：在 `DUPLICATE_INDEXES` 登记要删的那个（保留更早建的那个）+ 启动兜底；\
+             **不要用 `if_not_exists()`** —— 它只查索引名、不查列。"
         );
     }
 }

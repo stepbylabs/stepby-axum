@@ -84,6 +84,90 @@ fn normalize_exclude_sources(raw: Option<&str>) -> Option<Vec<String>> {
     if out.is_empty() { None } else { Some(out) }
 }
 
+/// 归一化单个 `source`（包含筛选）→ 白名单内的值。
+///
+/// 与 [`normalize_exclude_sources`] 同一份白名单：非法值 ⇒ `None`（不过滤）。
+/// **为什么非法值不报 400**：列表侧一直是这样（静默丢弃），统计侧若改成报错，
+/// 同一个拼错的参数在两处会给出两种结局——那正是本轮要消灭的"两套口径"。
+fn normalize_source(raw: Option<&str>) -> Option<String> {
+    let p = raw?.trim().to_ascii_lowercase();
+    if p.is_empty() {
+        return None;
+    }
+    ALLOWED_SOURCES.contains(&p.as_str()).then_some(p)
+}
+
+/// 「来源」这一维的**唯一**筛选语义（列表与统计共用）。
+///
+/// 名字与仓储层的 `SourceFilter`（保留期清理用的 `Only`/`Except` 枚举）刻意区分：
+/// 那个是「清哪些来源」的一次性动作参数，这个是「查哪些来源」的查询谓词，
+/// 两者语义不同、不得混用。
+///
+/// # 为什么需要一个类型而不是两个 `Option` 参数
+///
+/// b457 立案：`source`（包含）与 `exclude_source`（排除）是两个可以**同时**出现的
+/// 参数，而它们互相矛盾。改造前两处各写一套谓词，于是：
+///
+/// ```text
+/// GET /monitor/frontendError/list?source=vital&excludeSource=vital
+/// → total=0      （两个谓词相与 ⇒ 恒空集）
+/// GET /monitor/frontendError/stats?excludeSource=vital      ← 不认 source
+/// → bySource=[{vital:6920}]                                  ← 与列表 0 条自相矛盾
+/// ```
+///
+/// 真机取证（2026-12-03）：表里 6920 行**全是** `source='vital'`，页面默认
+/// `excludeSource='vital'` ⇒ 用户在下拉框里选「vital」后**永远看到空列表**，
+/// 而数据明明有 6920 条。这不是"筛选生效了"，而是两个开关打架且没人告诉用户。
+///
+/// 定案：**包含优先**。显式选了某个来源就是在问"给我看这个来源"，
+/// 排除列表是"默认别烦我"的批量习惯，显式选择应当胜过默认习惯。
+/// 具体：
+/// - `source` 有值 ⇒ 只按它过滤，**忽略** `exclude_source`（并记录一次 debug，
+///   让"我明明开了排除却还有 vital"这种疑问有据可查）；
+/// - `source` 为空 ⇒ 按 `exclude_source` 排除（原有行为不变）。
+///
+/// 收成一个类型后，列表与统计**结构上**不可能再各写一套（`source_filter` 是
+/// 唯一的谓词构造入口）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceScope {
+    /// 命中这个来源（`None` = 不按来源收窄）
+    pub include: Option<String>,
+    /// 排除这些来源（`include` 有值时恒为空）
+    pub exclude: Option<Vec<String>>,
+}
+
+impl SourceScope {
+    /// 从**原始查询参数**构造（这是唯一构造入口，两个端点都走它）。
+    ///
+    /// 参数名与列表 DTO 一致：`source` / `exclude_source`。
+    pub fn resolve(source: Option<&str>, exclude_source: Option<&str>) -> Self {
+        let include = normalize_source(source);
+        if include.is_some() {
+            // 显式选择胜过默认排除（见类型文档）。`exclude` 归一为 None ⇒ 不产生
+            // `NOT IN` 谓词，两个条件不会相与成空集。
+            if normalize_exclude_sources(exclude_source).is_some() {
+                tracing::debug!(
+                    "来源筛选同时给了 source 与 excludeSource：按「包含优先」只取 source\
+                     （否则两个谓词相与恒为空集，界面会显示「没有数据」而数据其实存在）"
+                );
+            }
+            return Self {
+                include,
+                exclude: None,
+            };
+        }
+        Self {
+            include: None,
+            exclude: normalize_exclude_sources(exclude_source),
+        }
+    }
+
+    /// 是否完全没有来源约束（仓储据此跳过谓词构造）。
+    pub fn is_empty(&self) -> bool {
+        self.include.is_none() && self.exclude.as_ref().is_none_or(|v| v.is_empty())
+    }
+}
+
 // ==================== DTO ====================
 
 /// 单条上报项（前端 errorReporter / web-vitals 采集后批量提交）
@@ -403,14 +487,17 @@ impl SysFrontendErrorService {
         )?;
         let begin = __time_range.begin;
         let end = __time_range.end;
+        // 来源维的唯一裁决点（`source` 与 `excludeSource` 的冲突语义见 `SourceScope`）。
+        // 列表与统计都从它出发 ⇒ 两个面结构上不可能再各写一套口径。
+        let scope = SourceScope::resolve(query.source.as_deref(), query.exclude_source.as_deref());
         let (rows, total) = self
             .repo
             .find_page_filtered(
                 page.offset(),
                 page.limit(),
                 query.level.as_deref(),
-                query.source.as_deref(),
-                normalize_exclude_sources(query.exclude_source.as_deref()).as_deref(),
+                scope.include.as_deref(),
+                scope.exclude.as_deref(),
                 query.name.as_deref(),
                 query.device_type.as_deref(),
                 begin,
@@ -558,6 +645,7 @@ impl SysFrontendErrorService {
         &self,
         days: i64,
         range: Option<(chrono::NaiveDateTime, chrono::NaiveDateTime)>,
+        source: Option<&str>,
         exclude_source: Option<&str>,
         tenant_scope: Option<i64>,
     ) -> Result<FrontendErrorStatsVo, ServiceError> {
@@ -591,18 +679,31 @@ impl SysFrontendErrorService {
                 (begin, end)
             }
         };
-        // 归一化一次，两个子查询共用同一份（各算一次会出现"分布排了 vital、趋势没排"）
-        let excluded = normalize_exclude_sources(exclude_source);
+        // 来源维的唯一裁决点（与 `get_page` 同一处）：两个子查询共用同一份结果，
+        // 各算一次就会出现「分布排了 vital、趋势没排」这类第三条口径。
+        let scope = SourceScope::resolve(source, exclude_source);
         let by_source = self
             .repo
-            .stats_by_source(begin, end, excluded.as_deref(), tenant_scope)
+            .stats_by_source(
+                begin,
+                end,
+                scope.include.as_deref(),
+                scope.exclude.as_deref(),
+                tenant_scope,
+            )
             .await?
             .into_iter()
             .map(|(source, count)| SourceCount { source, count })
             .collect();
         let daily = self
             .repo
-            .stats_daily_errors(begin, end, excluded.as_deref(), tenant_scope)
+            .stats_daily_errors(
+                begin,
+                end,
+                scope.include.as_deref(),
+                scope.exclude.as_deref(),
+                tenant_scope,
+            )
             .await?
             .into_iter()
             .map(|(date, count)| DailyErrorCount { date, count })
@@ -743,6 +844,110 @@ mod tests {
         // 缺省/空串 ⇒ 不过滤
         assert_eq!(normalize_exclude_sources(None), None);
         assert_eq!(normalize_exclude_sources(Some("")), None);
+    }
+
+    /// b457：`source` 与 `excludeSource` 的冲突语义——**包含优先**。
+    ///
+    /// 立案（真机取证，2026-12-03）：
+    /// ```text
+    /// GET /monitor/frontendError/list?source=vital&excludeSource=vital   → total=0
+    /// 直查库：6920 行，全部 source='vital'
+    /// ```
+    /// 两个谓词相与 ⇒ 恒空集，而界面把它显示成"没有数据"。页面默认
+    /// `excludeSource='vital'` + 下拉框可选 `vital` ⇒ 用户选了 vital **永远看不到数据**，
+    /// 而数据明明有 6920 条。这不是"筛选生效了"，是两个开关打架且没人告诉用户。
+    ///
+    /// 判据（双向）：
+    /// - 正向：`source` 有值时 `exclude` 必须被清空（否则会相与成空集）；
+    /// - 反向控制组：`source` 为空时必须**保留**排除列表（否则"默认排除采样"失效，
+    ///   首屏又被 99.93% 的采样占满——那是 b450 修过的另一半）。
+    #[test]
+    fn source_include_wins_over_exclude() {
+        // ① 冲突：包含优先，排除被清空
+        let scope = SourceScope::resolve(Some("vital"), Some("vital"));
+        assert_eq!(
+            scope.include.as_deref(),
+            Some("vital"),
+            "显式选择的来源必须生效"
+        );
+        assert_eq!(
+            scope.exclude, None,
+            "source 有值时必须清空排除列表——否则 `source = ? AND source NOT IN (?)` 恒空集，\
+             界面显示「没有数据」而数据其实存在（b457 真机：6920 行 vital 显示 0 条）"
+        );
+        assert!(
+            !scope.is_empty(),
+            "冲突场景下必须仍有来源约束（不能退化成全量）"
+        );
+
+        // ② 反向控制组：不含 source 时排除列表必须保留（b450 的默认排除采样不能被本轮改回去）
+        let scope = SourceScope::resolve(None, Some("vital"));
+        assert_eq!(scope.include, None);
+        assert_eq!(
+            scope.exclude,
+            Some(vec!["vital".to_string()]),
+            "没选来源时排除列表必须生效（否则首屏被 99.93% 的性能采样占满，b450 已立案）"
+        );
+
+        // ③ 只给 source：只按它过滤
+        let scope = SourceScope::resolve(Some("vue"), None);
+        assert_eq!(scope.include.as_deref(), Some("vue"));
+        assert_eq!(scope.exclude, None);
+
+        // ④ 都不给：无约束
+        assert!(SourceScope::resolve(None, None).is_empty());
+
+        // ⑤ 非法值一律丢弃（与列表侧既有行为一致，不因"选了非法来源"变成 400）
+        assert!(SourceScope::resolve(Some("not-a-source"), None).is_empty());
+        assert!(SourceScope::resolve(Some("  "), None).is_empty());
+        // ⑥ 大小写与空白容忍
+        assert_eq!(
+            SourceScope::resolve(Some(" VUE "), None).include.as_deref(),
+            Some("vue")
+        );
+    }
+
+    /// b457：统计与列表必须吃**同一份**来源裁决（两个面各写一套必然漂到"同屏两套口径"）。
+    ///
+    /// 上一轮 b450 只修了 `excludeSource` 的转发，本轮发现 `source` 完全没进统计：
+    /// 选了来源之后列表被收窄、分布图仍画全量。本判据从**源码结构**钉住
+    /// "两个端点都调 `SourceScope::resolve`"，而不是断言某个具体 SQL。
+    #[test]
+    fn list_and_stats_share_one_source_scope() {
+        let src = include_str!("sys_frontend_error_service.rs");
+        let prod = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("测试模块边界必须存在");
+
+        // 采集面自检：两个端点都在场（否则下面的计数毫无意义）
+        for anchor in ["pub async fn get_page(", "pub async fn get_stats("] {
+            assert!(prod.contains(anchor), "采集面塌陷：{anchor} 不在生产段");
+        }
+        let calls = prod.matches("SourceScope::resolve(").count();
+        assert_eq!(
+            calls, 2,
+            "`SourceScope::resolve` 必须被列表与统计各调一次（实际 {calls} 次）——\
+             少一处就意味着那个面又回到了「自己的口径」"
+        );
+
+        // 反向控制组：`normalize_exclude_sources` 不得被这两个端点直接调用
+        // （它只是 `SourceScope` 的内部实现细节；直调等于绕过冲突裁决）
+        let stats_at = prod.find("pub async fn get_stats(").expect("get_stats");
+        let page_at = prod.find("pub async fn get_page(").expect("get_page");
+        for (name, at) in [("get_stats", stats_at), ("get_page", page_at)] {
+            let rest = &prod[at..];
+            let end = rest[1..]
+                .find("\n    pub async fn ")
+                .map(|i| i + 1)
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            assert!(
+                !body.contains("normalize_exclude_sources("),
+                "{name} 直接调了 `normalize_exclude_sources`（绕过 `SourceScope` 的冲突裁决 ⇒ \
+                 会在 source 与 excludeSource 同时存在时相与成空集）"
+            );
+        }
     }
 
     /// 多字节按**字符**截断（按字节截会在汉字中间切片 panic 或产出乱码）。
