@@ -271,6 +271,95 @@ mod like_escape_tests {
         assert!(escaped.chars().all(|ch| ch == '汉'));
     }
 
+    /// b462 形状锁：用了 `transaction::<` / `.begin()` 的 service 必须导入
+    /// `TransactionTrait`。
+    ///
+    /// 立的案：同一个编译错误在**三轮里各撞一次**（b459 `sys_pat_service` /
+    /// b461 `webauthn_service` / b462 `sys_rate_limit_service`）：
+    ///
+    /// ```text
+    /// error[E0599]: no method named `transaction` found for struct
+    ///               `sea_orm::DatabaseConnection`
+    /// ```
+    ///
+    /// 根因都是 `use sea_orm::{DatabaseConnection, Set};` 缺 `TransactionTrait`。
+    ///
+    /// 为什么值得做判据：这个错误消息**不提示缺 trait**，只报"方法不存在"，
+    /// 三次都先被误判成"方法被移除/版本不对"；而修复只有一行，
+    /// **发现成本远高于修复成本**。它也是结构性事实：
+    /// "我要用事务" ⇒ "我必须导入 TransactionTrait"，可以机械检查。
+    #[test]
+    fn services_using_transactions_import_transaction_trait() {
+        use std::fs;
+        use std::path::Path;
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/service");
+        let mut checked = 0usize;
+        let mut missing: Vec<String> = Vec::new();
+
+        let mut entries: Vec<_> = fs::read_dir(&dir)
+            .expect("src/service 必须可读")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+            .collect();
+        entries.sort();
+
+        for path in entries {
+            let raw = fs::read_to_string(&path).expect("源文件必须可读");
+            // 只看生产段（测试里用事务不需要 import 到生产代码也能编译，
+            // 但为保持口径一致，剥掉测试段避免误报/漏报）
+            let prod = match raw.find("\n#[cfg(test)]\nmod tests {") {
+                Some(i) => &raw[..i],
+                None => raw.as_str(),
+            };
+            let uses_tx = prod.contains("transaction::<") || prod.contains(".begin()");
+            if !uses_tx {
+                continue;
+            }
+            checked += 1;
+            // ⚠ 不能只取**第一处** `use sea_orm`：本仓常见多行分散形态，例如
+            //     use sea_orm::DatabaseConnection;
+            //     use sea_orm::Set;
+            //     use sea_orm::TransactionTrait;      ← 第三行才有
+            // 首版判据只看第一处，8 个文件全部误报（它们都能正常编译）。
+            // 这里改成扫**全部** `use sea_orm` 语句的并集。
+            let mut stmts = String::new();
+            let mut cursor = 0usize;
+            while let Some(rel) = prod[cursor..].find("use sea_orm") {
+                let at = cursor + rel;
+                let end = prod[at..].find(';').map(|i| at + i).unwrap_or(prod.len());
+                stmts.push_str(&prod[at..end]);
+                stmts.push('\n');
+                cursor = end;
+            }
+            if stmts.is_empty() {
+                missing.push(format!(
+                    "{}: 用了事务但没有 use sea_orm 导入",
+                    path.file_name().unwrap().to_string_lossy()
+                ));
+                continue;
+            }
+            if !stmts.contains("TransactionTrait") && !stmts.contains("sea_orm::*") {
+                missing.push(format!(
+                    "{}: 用了事务但没有导入 TransactionTrait（会报 no method named transaction）",
+                    path.file_name().unwrap().to_string_lossy()
+                ));
+            }
+        }
+
+        assert!(
+            checked >= 5,
+            "采集面塌陷：只扫到 {checked} 个用事务的 service 文件（下限 5）\
+             ——不是「全部合规」"
+        );
+        assert!(
+            missing.is_empty(),
+            "用事务的 service 必须导入 TransactionTrait：\n{}",
+            missing.join("\n")
+        );
+    }
+
     #[test]
     fn truncation_never_leaves_dangling_escape_char() {
         // 恰好在 100 字节处截断且末字符是 `!`：转义后必须是 `!!`（不是孤立 `!`）

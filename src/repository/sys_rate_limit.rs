@@ -134,9 +134,22 @@ impl SysRateLimitRepository {
 
     /// 批量删除限流配置（物理删除）
     pub async fn delete_by_ids(&self, ids: Vec<i64>) -> Result<DeleteResult, DbErr> {
+        self.delete_by_ids_conn(self.base.db(), ids).await
+    }
+
+    /// [`Self::delete_by_ids`] 的**事务内版本**（b462）。
+    ///
+    /// 审计留痕必须与业务写同事务（`delete_by_ids` 只用 `self.base.db()`，
+    /// 在 `transaction(|txn| ...)` 里调用会另开连接 ⇒ 配置在事务外删除、审计在事务内，
+    /// 回滚时配置已没了）。同一段 SQL 的唯一实现。
+    pub async fn delete_by_ids_conn<C: sea_orm::ConnectionTrait>(
+        &self,
+        conn: &C,
+        ids: Vec<i64>,
+    ) -> Result<DeleteResult, DbErr> {
         SysRateLimit::delete_many()
             .filter(Column::Id.is_in(ids))
-            .exec(self.base.db())
+            .exec(conn)
             .await
     }
 

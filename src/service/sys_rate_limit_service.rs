@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use garde::Validate;
-use sea_orm::{DatabaseConnection, Set};
+use sea_orm::{DatabaseConnection, Set, TransactionTrait};
 use serde::Deserialize;
 use utoipa::{IntoParams, ToSchema};
 
@@ -312,7 +312,39 @@ impl SysRateLimitService {
             ..Default::default()
         };
 
-        let model = self.rate_limit_repo.insert(am).await?;
+        // b462：新增一条限流规则 = 给某个路由**定下防护强度**。必须留痕。
+        let db_owned = self.rate_limit_repo.base().db().clone();
+        let repo = self.rate_limit_repo.clone();
+        let am_for_tx = am.clone();
+        let operator_owned = operator.to_string();
+        let model = db_owned
+            .transaction::<_, SysRateLimitModel, ServiceError>(|txn| {
+                let repo = repo.clone();
+                let am = am_for_tx.clone();
+                let operator_owned = operator_owned.clone();
+                Box::pin(async move {
+                    let saved = repo.base().insert_conn(txn, am).await?;
+                    crate::service::sys_audit_change_service::audit_insert(
+                        txn,
+                        "sys_rate_limit",
+                        &saved.id.to_string(),
+                        &saved,
+                        None,
+                        Some(operator_owned.as_str()),
+                    )
+                    .await?;
+                    Ok(saved)
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("限流规则创建事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.rate_limit.service_unavailable"))
+                        .with_source(db_err)
+                }
+            })?;
         self.invalidate_cache(&route_pattern_for_cache).await;
         Ok(model)
     }
@@ -345,6 +377,8 @@ impl SysRateLimitService {
 
         let route_pattern_for_cache = dto.route_pattern.clone();
         let now = crate::common::datetime::now_naive();
+        // b462：审计 before 快照必须在 into() 消耗前克隆
+        let before = existing.clone();
         let mut am: SysRateLimitActiveModel = existing.into();
         am.route_pattern = Set(dto.route_pattern);
         am.capacity = Set(dto.capacity);
@@ -354,7 +388,44 @@ impl SysRateLimitService {
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(now));
 
-        let model = self.rate_limit_repo.update(am).await?;
+        // b462：这是**最需要归因的一处** —— capacity / refill_per_second / enabled
+        // 直接决定该路由的防护强度。安全事件复盘的第一问是
+        // "谁在什么时候把登录接口的限流从 5/min 调到 10000/min"。
+        // before 快照取 `existing`（edit 上文已读出，供唯一性校验用）。
+        let db_owned = self.rate_limit_repo.base().db().clone();
+        let repo = self.rate_limit_repo.clone();
+        let am_for_tx = am.clone();
+        let operator_owned = operator.to_string();
+        let model = db_owned
+            .transaction::<_, SysRateLimitModel, ServiceError>(|txn| {
+                let repo = repo.clone();
+                let am = am_for_tx.clone();
+                let before = before.clone();
+                let operator_owned = operator_owned.clone();
+                Box::pin(async move {
+                    let saved = repo.base().update_conn(txn, am).await?;
+                    crate::service::sys_audit_change_service::audit_update(
+                        txn,
+                        "sys_rate_limit",
+                        &saved.id.to_string(),
+                        &before,
+                        &saved,
+                        None,
+                        Some(operator_owned.as_str()),
+                    )
+                    .await?;
+                    Ok(saved)
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("限流规则更新事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.rate_limit.service_unavailable"))
+                        .with_source(db_err)
+                }
+            })?;
         self.invalidate_cache(&route_pattern_for_cache).await;
         Ok(model)
     }
@@ -377,7 +448,43 @@ impl SysRateLimitService {
             )));
         }
 
-        self.rate_limit_repo.delete_by_ids(ids).await?;
+        // b462：删掉一行限流规则 ⇒ 该路由回落全局默认档（看起来"没改什么"，
+        // 实际也改了防护强度）。逐行留痕，快照用上面已取回的 `models`
+        // （删完再查就查不到了）。
+        let db_owned = self.rate_limit_repo.base().db().clone();
+        let repo = self.rate_limit_repo.clone();
+        let models_for_tx = models.clone();
+        let ids_for_tx = ids.clone();
+        db_owned
+            .transaction::<_, (), ServiceError>(|txn| {
+                let repo = repo.clone();
+                let models = models_for_tx.clone();
+                let ids = ids_for_tx.clone();
+                Box::pin(async move {
+                    repo.delete_by_ids_conn(txn, ids).await?;
+                    for m in &models {
+                        crate::service::sys_audit_change_service::audit_delete(
+                            txn,
+                            "sys_rate_limit",
+                            &m.id.to_string(),
+                            m,
+                            None,
+                            None,
+                        )
+                        .await?;
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("限流规则删除事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.rate_limit.service_unavailable"))
+                        .with_source(db_err)
+                }
+            })?;
 
         // 失效缓存：invalidate_cache 实际调用 invalidate_all_cache（扫描全量 key），
         // 原实现按 pattern 循环调用会触发 N 次 SCAN，这里降为单次全量失效。
@@ -562,6 +669,116 @@ impl From<RateLimitConfigCached> for RateLimitTier {
                 refill_per_second: c.refill_per_second,
             },
             own_tier: c.own_tier,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// b462 形状锁：`sys_rate_limit` 的**每一个写方法**都必须留审计痕迹，且同事务。
+    ///
+    /// 立的案（真机取证）：这张表是**全站限流配置**（真机 75 行），每行
+    /// `route_pattern` + `capacity`（令牌桶容量）+ `refill_per_second`（补充速率）
+    /// + `enabled`；中间件的 `resolve_tier_for_route` 按路由匹配它决定放不放行。
+    ///
+    /// 改它的后果是**直接改变防护强度**：
+    /// - `capacity` / `refill_per_second` 调大 ⇒ 等同**放开限流**，
+    ///   暴力破解 / 撞库 / 爬取的速率上限被静默抬高；
+    /// - `enabled` 置 false ⇒ 该路由**完全不限流**；
+    /// - 删掉一行 ⇒ 回落全局默认档（看起来"没改什么"，实际也改了强度）。
+    ///
+    /// 而这张表此前**零 audit_**。安全事件复盘的第一问是
+    /// "谁在什么时候把登录接口的限流从 5/min 调到 10000/min"——没有审计就答不出来。
+    ///
+    /// 口径与 b459/b460/b461 同：有 `audit_*`，且调用点在 `transaction::<` 之后。
+    #[test]
+    fn every_rate_limit_write_audits_inside_its_transaction() {
+        let raw = include_str!("sys_rate_limit_service.rs");
+        let prod = match raw.find("\n#[cfg(test)]\nmod tests {") {
+            Some(i) => &raw[..i],
+            None => raw,
+        };
+
+        const WRITE_METHODS: &[&str] = &["add", "edit", "remove"];
+
+        let mut checked = 0usize;
+        let mut missing: Vec<String> = Vec::new();
+        for name in WRITE_METHODS {
+            let needle = format!(" async fn {name}(");
+            let Some(at) = prod.find(&needle) else {
+                missing.push(format!("{name}: 找不到该写方法（名字改了要同步本判据）"));
+                continue;
+            };
+            let rest = &prod[at + needle.len()..];
+            let end = ["\n    pub async fn ", "\n    async fn ", "\n    fn "]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            checked += 1;
+
+            if !body.contains("audit_insert(")
+                && !body.contains("audit_update(")
+                && !body.contains("audit_delete(")
+            {
+                missing.push(format!(
+                    "{name}: 限流配置写方法没有调用 audit_*（防护强度变更无人归因）"
+                ));
+                continue;
+            }
+            let Some(tx_at) = body.find("transaction::<") else {
+                missing.push(format!(
+                    "{name}: 有审计但**不在事务内**（audit 失败时配置变更已提交）"
+                ));
+                continue;
+            };
+            let audit_at = ["audit_insert(", "audit_update(", "audit_delete("]
+                .iter()
+                .filter_map(|m| body.find(m))
+                .min()
+                .unwrap_or(usize::MAX);
+            if audit_at < tx_at {
+                missing.push(format!(
+                    "{name}: audit_* 出现在 transaction( 之前——它会在**事务外**执行"
+                ));
+            }
+        }
+
+        assert!(
+            checked >= 3,
+            "采集面塌陷：只扫到 {checked} 个写方法（本项目实有 3 个）——不是「全部合规」"
+        );
+        assert!(
+            missing.is_empty(),
+            "限流配置写方法必须同事务留痕：\n{}",
+            missing.join("\n")
+        );
+    }
+
+    /// b462：**安全参数必须在审计快照里可读**——这条是"上一轮教训"的反向检查。
+    ///
+    /// b461 立的案：脱敏清单按**序列化键名**匹配，而实体标了
+    /// `#[serde(rename_all = "camelCase")]`。如果哪天有人把 `capacity` /
+    /// `refillPerSecond` 之类安全参数也塞进 `SENSITIVE_KEY_MARKS`，
+    /// 审计就会变成"记录了有人改过限流，但说不出改成了多少"——**比不留痕更误导**。
+    ///
+    /// 判据：本表的三个安全参数**不得**出现在脱敏清单里。
+    #[test]
+    fn rate_limit_security_params_must_stay_visible_in_audit() {
+        let marks = include_str!("sys_audit_change_service.rs");
+        // 只取清单常量那一段，避免扫到别处的同名字样
+        let start = marks
+            .find("const SENSITIVE_KEY_MARKS")
+            .expect("脱敏清单常量必须存在");
+        let end = marks[start..].find("];").unwrap_or(marks.len() - start) + start;
+        let block = marks[start..end].to_ascii_lowercase();
+
+        for param in ["capacity", "refill_per_second", "refillpersecond"] {
+            assert!(
+                !block.contains(param),
+                "限流安全参数 {param} 不得进脱敏清单：审计必须答得出「限流被改成了多少」，打码后只能说有人改过，比不留痕更误导"
+            );
         }
     }
 }
