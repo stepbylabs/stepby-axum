@@ -161,7 +161,11 @@ pub async fn delete_credential(
     let user_id = operator_user_id(&operator)?;
     state
         .webauthn_service
-        .delete_credential(user_id, cred_id)
+        .delete_credential(
+            user_id,
+            cred_id,
+            crate::common::tenant::tenant_scope(operator.tenant_id()),
+        )
         .await?;
     Ok(AjaxResult::success_msg(&crate::tr!(
         "msg.success.webauthn_deleted"

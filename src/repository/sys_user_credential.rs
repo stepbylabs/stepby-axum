@@ -75,7 +75,20 @@ impl SysUserCredentialRepository {
 
     /// 插入一条凭据（自增主键）
     pub async fn insert(&self, model: ActiveModel) -> Result<Model, DbErr> {
-        self.base.insert(model).await
+        self.insert_conn(self.base.db(), model).await
+    }
+
+    /// [`Self::insert`] 的**事务内版本**（b461）。
+    ///
+    /// 审计留痕必须与业务写同事务（`insert` 只用 `self.base.db()`，在
+    /// `transaction(|txn| ...)` 里调用会另开连接 ⇒ 凭据在事务外落库、审计在事务内，
+    /// 回滚时凭据已生效）。同一段 SQL 的唯一实现。
+    pub async fn insert_conn<C: sea_orm::ConnectionTrait>(
+        &self,
+        conn: &C,
+        model: ActiveModel,
+    ) -> Result<Model, DbErr> {
+        self.base.insert_conn(conn, model).await
     }
 
     /// 更新签名计数器与最近使用时间（成功认证后）
@@ -97,6 +110,14 @@ impl SysUserCredentialRepository {
     /// 按主键删除**归属于指定用户**的凭据（越权保护：user_id 不匹配则 0 行）。
     ///
     /// 返回受影响行数（0 = 不存在或不属于该用户 ⇒ 调用方按 404 处理）。
+    ///
+    /// **不限制租户**：本方法是 `PasskeyStore::delete_passkey` 的实现
+    /// （webauthn-rs 契约只给 `user_id` + `credential_id`，拿不到 tenant 上下文）。
+    /// 而 `user_id` 已足够定位归属——`sys_user.user_id` 全局唯一且一条用户只属于
+    /// 一个租户，所以"按 user_id 收敛"在这里等价于按租户收敛。
+    ///
+    /// 带租户谓词的路径是 [`Self::delete_owned_conn`]（审计路径必须双重收敛，
+    /// 因为它的 `cred_id` 是**可由客户端传入的全局主键**）。
     pub async fn delete_owned(&self, cred_id: i64, user_id: i64) -> Result<u64, DbErr> {
         let res = SysUserCredential::delete_many()
             .filter(Column::CredId.eq(cred_id))
@@ -104,6 +125,52 @@ impl SysUserCredentialRepository {
             .exec(self.base.db())
             .await?;
         Ok(res.rows_affected)
+    }
+
+    /// [`Self::delete_owned`] 的**事务内版本**（b461）。理由同 [`Self::insert_conn`]。
+    ///
+    /// `tenant_id`：`Some(tid)` 只删该租户、`None` 不限制（与 `tenant_scope` 三态同源）。
+    /// 缺这个谓词时，平台代管操作可以按全局 `cred_id` 删到别的租户的行
+    /// （`tenant` 门禁 R1 当场抓过，b461）。
+    pub async fn delete_owned_conn<C: sea_orm::ConnectionTrait>(
+        &self,
+        conn: &C,
+        cred_id: i64,
+        user_id: i64,
+        tenant_id: Option<i64>,
+    ) -> Result<u64, DbErr> {
+        let mut q = SysUserCredential::delete_many()
+            .filter(Column::CredId.eq(cred_id))
+            .filter(Column::UserId.eq(user_id));
+        if let Some(tid) = tenant_id {
+            q = q.filter(Column::TenantId.eq(tid));
+        }
+        let res = q.exec(conn).await?;
+        Ok(res.rows_affected)
+    }
+
+    /// 按主键查（审计要 before 快照——没有它，"删掉了哪一把凭据"答不出来）。
+    ///
+    /// b461：**必须带租户谓词**（`tenant_audit` 的 R1 当场抓到本方法首版漏了）。
+    /// `cred_id` 是全局自增主键、跨租户唯一，只按 `(cred_id, user_id)` 过滤在
+    /// "平台操作者代管"场景下会把另一个租户的行读出来写进审计快照——
+    /// 那是跨租户数据泄漏，而不是"多读了一行"。
+    ///
+    /// `tenant_id` 传 `None` 表示**不限制**（平台操作者），与 `tenant_scope`
+    /// 的三态语义一致：`Some(tid)` 只查该租户、`None` 不限制。
+    pub async fn find_by_cred_id(
+        &self,
+        cred_id: i64,
+        user_id: i64,
+        tenant_id: Option<i64>,
+    ) -> Result<Option<Model>, DbErr> {
+        let mut q = SysUserCredential::find()
+            .filter(Column::CredId.eq(cred_id))
+            .filter(Column::UserId.eq(user_id));
+        if let Some(tid) = tenant_id {
+            q = q.filter(Column::TenantId.eq(tid));
+        }
+        q.one(self.base.db()).await
     }
 
     /// 按认证器凭据 ID + 归属用户删除（`PasskeyStore::delete_passkey` 语义）。

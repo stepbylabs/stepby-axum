@@ -33,7 +33,7 @@ use passkey_server::types::{
 use passkey_server::{
     PasskeyConfig, PasskeyStore, finish_login, finish_registration, start_login, start_registration,
 };
-use sea_orm::{DatabaseConnection, Set};
+use sea_orm::{DatabaseConnection, Set, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use utoipa::ToSchema;
@@ -389,14 +389,67 @@ impl WebauthnService {
     }
 
     /// 删除本人凭据（仅限本人：0 行受影响 ⇒ 404，等价"不存在"）。
-    pub async fn delete_credential(&self, user_id: i64, cred_id: i64) -> Result<(), ServiceError> {
+    /// 删除本人凭据（仅限本人：0 行受影响 ⇒ 404，等价"不存在"）。
+    ///
+    /// `tenant_id`：`Some(tid)` 只在该租户内查/删（租户操作者），`None` 不限制
+    /// （平台操作者）。**必须传**——`cred_id` 是全局主键，缺这个谓词会把
+    /// 别的租户的行读出来写进审计快照（`tenant` 门禁 R1 当场抓到过，b461）。
+    pub async fn delete_credential(
+        &self,
+        user_id: i64,
+        cred_id: i64,
+        tenant_id: Option<i64>,
+    ) -> Result<(), ServiceError> {
         self.ensure_enabled()?;
-        let affected = self.cred_repo.delete_owned(cred_id, user_id).await?;
-        if affected == 0 {
-            return Err(ServiceError::not_found(&crate::tr!(
-                "error.webauthn.credential_not_found"
-            )));
-        }
+        // b461：删除 passkey = **那台设备再也登不进来**（拒绝服务；也是"清理现场"的
+        // 常见动作）。必须留痕，且快照要能答出"删掉的是哪一把"。
+        // 先读 before 快照——删除之后再也查不到。
+        let before = self
+            .cred_repo
+            .find_by_cred_id(cred_id, user_id, tenant_id)
+            .await?
+            .ok_or_else(|| {
+                ServiceError::not_found(&crate::tr!("error.webauthn.credential_not_found"))
+            })?;
+
+        let db_owned = self.cred_repo.base().db().clone();
+        let repo = self.cred_repo.clone();
+        db_owned
+            .transaction::<_, (), ServiceError>(|txn| {
+                let repo = repo.clone();
+                let before = before.clone();
+                Box::pin(async move {
+                    let affected = repo
+                        .delete_owned_conn(txn, cred_id, user_id, tenant_id)
+                        .await?;
+                    if affected == 0 {
+                        // 快照读到但删除时已不存在 ⇒ 并发删掉了，本次没做事，
+                        // 按"不存在"返回且不留痕（避免描述"无动作"的记录）。
+                        return Err(ServiceError::not_found(&crate::tr!(
+                            "error.webauthn.credential_not_found"
+                        )));
+                    }
+                    crate::service::sys_audit_change_service::audit_delete(
+                        txn,
+                        "sys_user_credential",
+                        &before.cred_id.to_string(),
+                        &before,
+                        Some(before.user_id),
+                        None,
+                    )
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("passkey 删除事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.webauthn.credential_not_found"))
+                        .with_source(db_err)
+                }
+            })?;
         Ok(())
     }
 
@@ -530,7 +583,44 @@ impl PasskeyStore for WebauthnService {
             create_time: Set(Some(ms_to_naive(created_at))),
             del_flag: Set(Some("0".to_string())),
         };
-        if let Err(insert_err) = self.cred_repo.insert(am).await {
+        // b461：passkey 注册 = **多一台设备能免密登录**。若攻击者能注册自己的认证器，
+        // 等于给自己开了一个绕过密码的入口（且改密码也不影响它）⇒ 必须留痕。
+        //
+        // 事务形态说明：本方法是 `webauthn-rs` 的 `PasskeyStore` trait 实现，
+        // 返回 `PasskeyResult`（不能在其内部构造 `ServiceError` 事务），所以这里用
+        // 「`*_conn` + `DbErr` 事务」——审计与 insert 同提交/同回滚，
+        // 事务错误按 `PasskeyError::DatabaseError` 传播（与原 insert 失败同一条出口）。
+        let db_owned = self.cred_repo.base().db().clone();
+        let repo = self.cred_repo.clone();
+        let am_for_tx = am.clone();
+        let audit_user = uid;
+        let insert_result = db_owned
+            .transaction::<_, crate::entity::sys_user_credential::Model, sea_orm::DbErr>(|txn| {
+                let repo = repo.clone();
+                let am = am_for_tx.clone();
+                Box::pin(async move {
+                    let saved = repo.insert_conn(txn, am).await?;
+                    crate::service::sys_audit_change_service::audit_insert(
+                        txn,
+                        "sys_user_credential",
+                        &saved.cred_id.to_string(),
+                        &saved,
+                        Some(audit_user),
+                        None,
+                    )
+                    .await?;
+                    Ok(saved)
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(db_err) => db_err,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("passkey 注册事务连接错误: {}", db_err);
+                    db_err
+                }
+            });
+        if let Err(insert_err) = insert_result {
             // find-then-insert 与唯一索引兜底之间存在毫秒级窗口：并发胜者刚插入时本方
             // 插入撞唯一索引 ⇒ 复核后按幂等完成返回；其余错误原样传播。
             match self.cred_repo.find_by_credential_id(cred_id).await {
@@ -907,6 +997,100 @@ mod tests {
         assert!(
             cp_body.contains("唯一索引拦截的并发同注册"),
             "唯一索引冲突路径必须复核后幂等完成"
+        );
+    }
+
+    /// b461 形状锁：passkey **凭据增删**必须留审计痕迹，且同事务。
+    ///
+    /// 立的案（真机取证）：`sys_user_credential` 存 WebAuthn 凭据（passkey），
+    /// `public_key` + `credential_id` 就是"这台设备能登录这个账号"的凭据。
+    /// 而这张表**零 audit_**：
+    ///
+    /// - **新增一行** ⇒ 多一台设备能免密登录。若攻击者能注册自己的认证器，
+    ///   等于给自己开了一个**绕过密码的入口**（且改密码也不影响它）；
+    /// - **删除一行** ⇒ 那台设备登不进来（拒绝服务；也是"清理现场"的常见动作）。
+    ///
+    /// 两条都改变"谁能登录"，按 AGENTS 第 21 条必须留痕。
+    #[test]
+    fn passkey_create_and_delete_audit_inside_their_transactions() {
+        let raw = include_str!("webauthn_service.rs");
+        let prod = match raw.find("\n#[cfg(test)]\nmod tests {") {
+            Some(i) => &raw[..i],
+            None => raw,
+        };
+
+        // 只看"凭据增删"，不含 update_counter（那是认证记账，属数据面）
+        const WRITE_METHODS: &[&str] = &["create_passkey", "delete_credential"];
+
+        let mut checked = 0usize;
+        let mut missing: Vec<String> = Vec::new();
+        for name in WRITE_METHODS {
+            let needle = format!(" async fn {name}(");
+            let Some(at) = prod.find(&needle) else {
+                missing.push(format!("{name}: 找不到该写方法（名字改了要同步本判据）"));
+                continue;
+            };
+            let rest = &prod[at + needle.len()..];
+            let end = ["\n    pub async fn ", "\n    async fn ", "\n    fn "]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            checked += 1;
+
+            if !body.contains("audit_insert(") && !body.contains("audit_delete(") {
+                missing.push(format!(
+                    "{name}: passkey 凭据增删没有调用 audit_*（登录要素变更无人归因）"
+                ));
+                continue;
+            }
+            let Some(tx_at) = body.find("transaction::<") else {
+                missing.push(format!(
+                    "{name}: 有审计但**不在事务内**（audit 失败时凭据变更已提交）"
+                ));
+                continue;
+            };
+            let audit_at = ["audit_insert(", "audit_delete("]
+                .iter()
+                .filter_map(|m| body.find(m))
+                .min()
+                .unwrap_or(usize::MAX);
+            if audit_at < tx_at {
+                missing.push(format!(
+                    "{name}: audit_* 出现在 transaction( 之前——它会在**事务外**执行"
+                ));
+            }
+        }
+
+        assert!(
+            checked >= 2,
+            "采集面塌陷：只扫到 {checked} 个凭据写方法（本项目实有 2 个）——不是「全部合规」"
+        );
+        assert!(
+            missing.is_empty(),
+            "passkey 凭据增删必须同事务留痕：\n{}",
+            missing.join("\n")
+        );
+    }
+
+    /// b461 反向断言：`update_counter` **不得**加审计。
+    ///
+    /// 它是每次成功认证都会写的记账（sign_count / last_used_at），
+    /// 按 AGENTS 第 21 条「这一行被改掉之后谁的能力变了」——**没人能力变**。
+    /// 给它加审计的后果是审计面被登录流水刷满，真实信号被淹没。
+    /// 这条锁住"将来有人心安理得地顺手加上"。
+    #[test]
+    fn auth_counter_updates_must_not_be_audited() {
+        let raw = include_str!("../repository/sys_user_credential.rs");
+        let at = raw
+            .find("pub async fn update_counter(")
+            .expect("update_counter 必须存在于仓储层");
+        let end = raw[at..].find("\n    }").unwrap_or(raw.len() - at) + at;
+        let body = &raw[at..end];
+        assert!(
+            !body.contains("audit_"),
+            "update_counter 是认证记账（数据面），不得写审计——\n             每次登录都会写，加了就等于用登录流水淹没真实变更信号。\n             见 AGENTS 第 21 条：判定问法是「这一行被改掉之后谁的能力变了」。"
         );
     }
 }

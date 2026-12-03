@@ -31,7 +31,49 @@ use crate::repository::sys_audit_change::{AuditChangeExportRow, SysAuditChangeRe
 ///
 /// 覆盖 password / pwd（密码）、secret（回调签名密钥 / 客户端密钥）、
 /// token（PAT / 第三方令牌）三类高危列；快照仅用于审计回溯，无需还原原值。
-const SENSITIVE_KEY_MARKS: &[&str] = &["password", "pwd", "secret", "token"];
+const SENSITIVE_KEY_MARKS: &[&str] = &[
+    // ---- 口令类
+    "password",
+    "pwd",
+    "secret",
+    "token",
+    // ---- 密钥材料（b461）----
+    //
+    // 立的案（真机取证）：`sys_user_credential` 的 `public_key` 是 WebAuthn 凭据的
+    // **认证材料**。把它明文写进 `sys_audit_change` 等于把凭据材料复制到另一张表
+    // ——那张表的读权限面与业务表**完全不同**（审计面通常对更多角色开放，用于合规回溯）。
+    // 审计的目的是"答得出谁在什么时候改了什么"，**不是"能还原出那把密钥"**。
+    //
+    // ⚠ **必须同时登记 camelCase 与 snake_case 两种形态**：
+    // 快照走的是实体 `Serialize`，实体上标了 `#[serde(rename_all = "camelCase")]`
+    // ⇒ 真机 JSON 键是 `publicKey` / `credentialId`。而本清单的匹配是
+    // `kl.contains(mark)`（小写后按子串），`publickey` **不含** `public_key`。
+    // 第一次只写了 snake_case，真机复验时公钥照样明文落库——判据（
+    // `sanitize_masks_credential_material_keys`）用的是我手写的 snake_case JSON，
+    // 于是"判据绿、真机漏"。
+    //
+    // 这条坑值得单独记：**脱敏清单的匹配对象是"序列化后的 JSON 键"，
+    // 不是"数据库列名"**。写清单前先看一眼实体上的 `rename_all`。
+    "public_key",
+    "publickey",
+    "private_key",
+    "privatekey",
+    "credential_id",
+    "credentialid",
+    "client_secret",
+    "clientsecret",
+    "id_token_secret",
+    "idtokensecret",
+    // ---- 其他凭据材料
+    "access_key",
+    "accesskey",
+    "secret_key",
+    "secretkey",
+    "api_key",
+    "apikey",
+    "signature",
+    "nonce",
+];
 
 /// 敏感值打码占位符
 const MASK: &str = "***";
@@ -565,6 +607,69 @@ mod tests {
         assert_eq!(sanitize_snapshot(json!(42)), json!(42));
         assert_eq!(sanitize_snapshot(json!([1, 2])), json!([1, 2]));
         assert_eq!(sanitize_snapshot(json!(null)), json!(null));
+    }
+
+    /// b461：**凭据材料不得进审计快照**。
+    ///
+    /// 立的案（真机取证）：给 `sys_user_credential` 补审计后，真机跑通删除路径，
+    /// 在 `sys_audit_change.before_data` 里读到了 `public_key` 的**明文材料**——
+    /// 因为脱敏清单当时只有 `password` / `pwd` / `secret` / `token` 四个词。
+    ///
+    /// 为什么这算缺陷而不是"公钥本来就公开"：
+    /// 审计表的**读权限面与业务表完全不同**（审计面通常对更多角色开放，用于合规回溯）。
+    /// 把凭据材料复制进去，等于在另一张权限更宽的表里留了一份可用于离线核对的镜像。
+    ///
+    /// 审计的目的是"答得出谁在什么时候改了什么"，**不是"能还原出那把密钥"**。
+    #[test]
+    fn sanitize_masks_credential_material_keys() {
+        // ⚠ 这里刻意用 **camelCase**（实体 `#[serde(rename_all = "camelCase")]` 的真实输出）。
+        // 第一版判据用的是 snake_case 手写 JSON，于是"判据绿、真机漏"——
+        // 真机 `before_data` 里 `publicKey` 照样明文。判据必须复现**生产序列化形态**。
+        let v = json!({
+            // WebAuthn 凭据（b461 真机撞到的那个，键名照抄真机输出）
+            "credentialId": "base64url-cred-id",
+            "publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE...",
+            // SSO / 开放 API 凭据（b460 立过的域）
+            "clientSecretHash": "sha256:abcdef",
+            "previousClientSecretHash": "sha256:prev",
+            "idTokenSecret": "hmac-material",
+            "rsaPrivateKey": "-----BEGIN PRIVATE KEY-----",
+            "accessKey": "ak0123456789abcdef",
+            "secretKey": "sk-sealed",
+            // 签名与重放防护
+            "signature": "sig-hex",
+            "nonce": "uuid-nonce",
+            // 不应误伤的正常字段
+            "name": "b461probe-key",
+            "signCount": 7,
+            // snake_case 也登记了（迁移脚本/裸 SQL 快照可能走另一条路）
+            "public_key": "snake-form",
+            "credential_id": "snake-cred",
+        });
+        let masked = sanitize_snapshot(v);
+
+        for k in [
+            "credentialId",
+            "publicKey",
+            "clientSecretHash",
+            "previousClientSecretHash",
+            "idTokenSecret",
+            "rsaPrivateKey",
+            "accessKey",
+            "secretKey",
+            "signature",
+            "nonce",
+            "public_key",
+            "credential_id",
+        ] {
+            assert_eq!(
+                masked[k], "***",
+                "凭据材料字段 {k} 必须被打码——它在审计表里等于把凭证复制到权限面更宽的表"
+            );
+        }
+        // 反向：正常字段不得误伤（否则审计变成"全是 ***"，同样答不出谁改了什么）
+        assert_eq!(masked["name"], "b461probe-key");
+        assert_eq!(masked["signCount"], 7);
     }
 
     /// 快捷入口端到端：同一事务内 INSERT/UPDATE/DELETE 三连写，
