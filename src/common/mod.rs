@@ -7,6 +7,7 @@ pub mod shutdown;
 // 序列化失败可以降级成 null，但必须留痕点名是哪个站点（立案理由见该模块文档）。
 pub mod atomic_write;
 pub mod audit_snapshot;
+pub mod audit_tables;
 pub mod background;
 // 批量操作入参归一（去重保序的唯一实现；重复 id 不得被判成"不存在"）
 pub mod batch_ids;
