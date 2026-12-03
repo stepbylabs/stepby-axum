@@ -2349,7 +2349,39 @@ impl SsoService {
             update_time: Set(Some(now)),
             ..Default::default()
         };
-        let saved = self.client_repo.insert(am).await?;
+        // b460：签发 client 凭据必须留痕（同事务）。谁新建了哪个 client、
+        // 带什么 redirect_uris，是"授权码可能被引导到哪"的唯一归因线索。
+        let db_owned = self.client_repo.base().db().clone();
+        let repo = self.client_repo.clone();
+        let audit_am = am.clone();
+        let operator_owned = create_by.to_string();
+        let saved = db_owned
+            .transaction::<_, crate::entity::sys_oauth_client::Model, ServiceError>(|txn| {
+                let repo = repo.clone();
+                let audit_am = audit_am.clone();
+                let operator_owned = operator_owned.clone();
+                Box::pin(async move {
+                    let saved = repo.base().insert_conn(txn, audit_am).await?;
+                    crate::service::sys_audit_change_service::audit_insert(
+                        txn,
+                        "sys_oauth_client",
+                        &saved.sso_client_id.to_string(),
+                        &saved,
+                        None,
+                        Some(operator_owned.as_str()),
+                    )
+                    .await?;
+                    Ok(saved)
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("SSO 客户端创建事务连接错误: {}", db_err);
+                    ServiceError::internal("创建客户端失败").with_source(db_err)
+                }
+            })?;
         Ok(SsoClientCreateResult {
             client_id,
             client_secret,
@@ -2430,6 +2462,8 @@ impl SsoService {
         // 关键：仅将可编辑列标记为 Set 才能被 ActiveModelTrait::update 真实写入；
         // Model.into() 会产生 Unchanged 值并被 update 跳过。client_id /
         // client_secret_hash / id_token_secret / create_* 保持 Unchanged，杜绝密钥篡改。
+        // b460：审计 before 快照必须在 into() 消耗前克隆
+        let m_before = m.clone();
         let mut am: ClientActiveModel = m.into();
         am.client_name = Set(dto.client_name.trim().to_string());
         am.logo_uri = Set(logo_uri);
@@ -2452,8 +2486,42 @@ impl SsoService {
         am.remark = Set(dto.remark);
         am.update_by = Set(update_by.to_string());
 
-        // 经 ActiveModelBehavior::before_save 刷新 update_time
-        let saved = self.client_repo.update(am).await?;
+        // b460：同上——改 redirect_uris / sector_identifier_uri / subject_type 都会
+        // 改变"授权码往哪送、subject 怎么算"，必须可归因。
+        // `before` 取改动前读到的行（edit_client 上文已读出 `before` 供校验用）。
+        let db_owned = self.client_repo.base().db().clone();
+        let repo = self.client_repo.clone();
+        let audit_before = m_before.clone();
+        let operator_owned = update_by.to_string();
+        let saved = db_owned
+            .transaction::<_, crate::entity::sys_oauth_client::Model, ServiceError>(|txn| {
+                let repo = repo.clone();
+                let am = am.clone();
+                let audit_before = audit_before.clone();
+                let operator_owned = operator_owned.clone();
+                Box::pin(async move {
+                    let saved = repo.base().update_conn(txn, am).await?;
+                    crate::service::sys_audit_change_service::audit_update(
+                        txn,
+                        "sys_oauth_client",
+                        &saved.sso_client_id.to_string(),
+                        &audit_before,
+                        &saved,
+                        None,
+                        Some(operator_owned.as_str()),
+                    )
+                    .await?;
+                    Ok(saved)
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("SSO 客户端更新事务连接错误: {}", db_err);
+                    ServiceError::internal("更新客户端失败").with_source(db_err)
+                }
+            })?;
         Ok(client_to_vo(saved))
     }
 
@@ -2526,6 +2594,21 @@ impl SsoService {
                 .soft_delete_by_ids_conn(&txn, ids.clone())
                 .await?;
 
+            // b460：批量删除逐行留痕（DELETE 快照必须是**删除前**的那一行，
+            // 所以用上面 already 取回的 `found`，而不是删完再查——那时已查不到）。
+            // 放 commit 之前：审计失败则整批回滚，不留"客户端已删但查不到是谁删的"。
+            for m in &found {
+                crate::service::sys_audit_change_service::audit_delete(
+                    &txn,
+                    "sys_oauth_client",
+                    &m.sso_client_id.to_string(),
+                    m,
+                    None,
+                    None,
+                )
+                .await?;
+            }
+
             txn.commit()
                 .await
                 .map_err(|e| ServiceError::internal("提交事务失败").with_source(e))?;
@@ -2566,13 +2649,45 @@ impl SsoService {
         }
         let client_id = m.client_id.clone();
         // 仅将 enabled 标记为 Set 才会被 update 写入（before_save 刷新 update_time）
+        // b460：启停是治理动作（停用还级联吊销该 client 名下全部用户的 SSO AT），
+        // 必须同事务留痕。
+        let m_before = m.clone();
         let mut am: ClientActiveModel = m.into();
         am.enabled = Set(if enabled == "1" {
             "1".to_string()
         } else {
             "0".to_string()
         });
-        self.client_repo.update(am).await?;
+        let db_owned = self.client_repo.base().db().clone();
+        let repo = self.client_repo.clone();
+        db_owned
+            .transaction::<_, (), ServiceError>(|txn| {
+                let repo = repo.clone();
+                let am = am.clone();
+                let before = m_before.clone();
+                Box::pin(async move {
+                    let saved = repo.base().update_conn(txn, am).await?;
+                    crate::service::sys_audit_change_service::audit_update(
+                        txn,
+                        "sys_oauth_client",
+                        &saved.sso_client_id.to_string(),
+                        &before,
+                        &saved,
+                        None,
+                        None,
+                    )
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("SSO 客户端启停事务连接错误: {}", db_err);
+                    ServiceError::internal("更新客户端状态失败").with_source(db_err)
+                }
+            })?;
         // v5-S6：停用 → 按 client 粒度吊销该客户端名下全部用户的 AT
         if enabled != "1" {
             let user_ids = self.consent_repo.user_ids_by_client(&client_id).await?;
@@ -2610,9 +2725,13 @@ impl SsoService {
             )));
         }
         let client_id = m.client_id.clone();
+        // b460：before 快照（rotate 之后 `m` 后面不再被消费，这里直接克隆）
+        let m_before_rotate = m.clone();
         let previous_hash = m.client_secret_hash.clone();
         let new_secret = random_urlsafe(32);
         let new_hash = crate::utils::crypto::token_hash(&new_secret);
+        // 审计的 after 需要"新摘要"——`new_hash` 会被 move 进 ActiveModel，先留一份
+        let new_hash_for_audit = new_hash.clone();
         // b337：轮换用**期望旧摘要**做 CAS。原实现"读行 → 整行 update"在并发轮换时：
         // A、B 都读到 H0 → A 写 (current=H1, previous=H0) 返回明文 S1 → B 写
         // (current=H2, previous=H0) 返回明文 S2 ⇒ **S1 既不是当前密钥也不在双密钥
@@ -2624,13 +2743,50 @@ impl SsoService {
             update_by: Set(update_by.to_string()),
             ..Default::default()
         };
-        let res = Self::update_client_if_secret_unchanged(
-            self.client_repo.base().db(),
-            pk,
-            previous_hash,
-            am,
-        )
-        .await?;
+        // b460：CAS + 审计**同事务**。轮换 = 换发凭据（旧密钥移入双密钥过渡期），
+        // 属于凭据变更，必须可归因。
+        let db_owned = self.client_repo.base().db().clone();
+        let update_by_owned = update_by.to_string();
+        let res = db_owned
+            .transaction::<_, u64, ServiceError>(|txn| {
+                let before = m_before_rotate.clone();
+                let am = am.clone();
+                let expected = previous_hash.clone();
+                let operator = update_by_owned.clone();
+                let after_hash = new_hash_for_audit.clone();
+                Box::pin(async move {
+                    let res =
+                        Self::update_client_if_secret_unchanged(txn, pk, expected, am).await?;
+                    if res > 0 {
+                        // after 快照用**真值**：current=新摘要、previous=旧摘要。
+                        // 摘要为 SHA-256（非明文），`audit_snapshot` 还会再脱敏一层。
+                        let mut after = before.clone();
+                        after.client_secret_hash = after_hash;
+                        after.previous_client_secret_hash = Some(before.client_secret_hash.clone());
+                        after.update_by = operator.clone();
+                        crate::service::sys_audit_change_service::audit_update(
+                            txn,
+                            "sys_oauth_client",
+                            &before.sso_client_id.to_string(),
+                            &before,
+                            &after,
+                            None,
+                            Some(operator.as_str()),
+                        )
+                        .await?;
+                    }
+                    // res == 0（并发落败）⇒ 什么都没改，不留痕
+                    Ok(res)
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("SSO 客户端密钥轮换事务连接错误: {}", db_err);
+                    ServiceError::internal("轮换客户端密钥失败").with_source(db_err)
+                }
+            })?;
         if res == 0 {
             return Err(ServiceError::new(
                 409,
@@ -2652,8 +2808,8 @@ impl SsoService {
     /// 只会写 `ActiveValue::Set` 的列（SeaORM 2 `UpdateMany::set` 遍历列时跳过
     /// `Unchanged`/`NotSet`）——`ClientActiveModel::default()` 的其余字段保持库内现值，
     /// 不会把整行覆盖成默认值。
-    async fn update_client_if_secret_unchanged(
-        db: &sea_orm::DatabaseConnection,
+    async fn update_client_if_secret_unchanged<C: sea_orm::ConnectionTrait>(
+        db: &C,
         pk: i64,
         expected_hash: String,
         am: ClientActiveModel,
@@ -2692,13 +2848,48 @@ impl SsoService {
         // b337：与轮换同一把 CAS——清空"过渡期旧密钥"时若客户端已被并发轮换
         // （`client_secret_hash` 已变），直接清空会把**新一轮刚写入的 previous** 抹掉
         // （旧密钥立刻失效、RP 断服）。落败方 409 要求刷新，由用户确认当前状态再操作。
-        let cleared = Self::update_client_if_secret_unchanged(
-            self.client_repo.base().db(),
-            pk,
-            m.client_secret_hash.clone(),
-            am,
-        )
-        .await?;
+        // b460：清空过渡期 = 旧 client_secret **立即失效**（RP 会断服），
+        // 必须可归因——否则"谁把还在用的密钥停掉了"查不到。同事务 CAS。
+        let db_owned = self.client_repo.base().db().clone();
+        let before_clear = m.clone();
+        let update_by_owned = update_by.to_string();
+        let expected_clear = m.client_secret_hash.clone();
+        let cleared = db_owned
+            .transaction::<_, u64, ServiceError>(|txn| {
+                let before = before_clear.clone();
+                let am = am.clone();
+                let expected = expected_clear.clone();
+                let operator = update_by_owned.clone();
+                Box::pin(async move {
+                    let res =
+                        Self::update_client_if_secret_unchanged(txn, pk, expected, am).await?;
+                    if res > 0 {
+                        let mut after = before.clone();
+                        after.previous_client_secret_hash = None;
+                        after.update_by = operator.clone();
+                        crate::service::sys_audit_change_service::audit_update(
+                            txn,
+                            "sys_oauth_client",
+                            &before.sso_client_id.to_string(),
+                            &before,
+                            &after,
+                            None,
+                            Some(operator.as_str()),
+                        )
+                        .await?;
+                    }
+                    // res == 0（并发落败）⇒ 本次没改，不留痕
+                    Ok(res)
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("SSO 客户端过渡期清空事务连接错误: {}", db_err);
+                    ServiceError::internal("清空客户端过渡密钥失败").with_source(db_err)
+                }
+            })?;
         if cleared == 0 {
             return Err(ServiceError::new(
                 409,
@@ -4509,6 +4700,95 @@ mod tests {
         assert!(
             silent_fold_violations(&good).is_empty(),
             "展示区的同形状不得误报（否则为安全把合法值也挡掉）"
+        );
+    }
+
+    /// b460 形状锁：`sys_oauth_client` 的**每一个写方法**都必须留审计痕迹，且同事务。
+    ///
+    /// 立的案（真机取证）：这张表是 **SSO 客户端凭据表**——`client_secret_hash` 用于
+    /// OAuth client 鉴权，`id_token_secret` + `rsa_private_key` 用于签发 ID Token。
+    /// 控制一行就能：
+    /// - 新建客户端拿到 `client_secret` 明文 ⇒ 以该 client 身份向 IdP 换 token；
+    /// - 轮换别人的 secret ⇒ 原 owner 立刻鉴权失败（拒绝服务）；
+    /// - 改 `redirect_uris` ⇒ 把授权码引导到自己的回调地址（**授权码拦截**）；
+    /// - 改 `sector_identifier_uri` / `subject_type` ⇒ 影响 subject 口径。
+    ///
+    /// 而这张表此前**零审计**。`delete_clients` 的旧注释写着"历史审计可走操作日志"
+    /// ——那只是 oper_log 的请求级记录，答不出"这一行的哪个字段被谁改成了什么"。
+    ///
+    /// 口径与 b459 两条同：有 `audit_*`，且调用点在 `transaction::<` / `.begin()` 之后。
+    #[test]
+    fn every_oauth_client_write_audits_inside_its_transaction() {
+        let raw = include_str!("sso_service.rs");
+        let prod = match raw.find("\n#[cfg(test)]\nmod tests {") {
+            Some(i) => &raw[..i],
+            None => raw,
+        };
+
+        const WRITE_METHODS: &[&str] = &[
+            "add_client",
+            "edit_client",
+            "delete_clients",
+            "toggle_client",
+            "rotate_client_secret",
+            "clear_previous_client_secret",
+        ];
+
+        let mut checked = 0usize;
+        let mut missing: Vec<String> = Vec::new();
+        for name in WRITE_METHODS {
+            let needle = format!(" async fn {name}(");
+            let Some(at) = prod.find(&needle) else {
+                missing.push(format!("{name}: 找不到该写方法（名字改了要同步本判据）"));
+                continue;
+            };
+            let rest = &prod[at + needle.len()..];
+            let end = ["\n    pub async fn ", "\n    async fn ", "\n    fn "]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            checked += 1;
+
+            if !body.contains("audit_insert(")
+                && !body.contains("audit_update(")
+                && !body.contains("audit_delete(")
+            {
+                missing.push(format!(
+                    "{name}: SSO 客户端写方法没有调用 audit_*（凭据变更无人归因）"
+                ));
+                continue;
+            }
+            let tx_at = body
+                .find("transaction::<")
+                .or_else(|| body.find(".begin()"));
+            let Some(tx_at) = tx_at else {
+                missing.push(format!(
+                    "{name}: 有审计但**不在事务内**（audit 失败时凭据变更已提交）"
+                ));
+                continue;
+            };
+            let audit_at = ["audit_insert(", "audit_update(", "audit_delete("]
+                .iter()
+                .filter_map(|m| body.find(m))
+                .min()
+                .unwrap_or(usize::MAX);
+            if audit_at < tx_at {
+                missing.push(format!(
+                    "{name}: audit_* 出现在 transaction( 之前——它会在**事务外**执行"
+                ));
+            }
+        }
+
+        assert!(
+            checked >= 6,
+            "采集面塌陷：只扫到 {checked} 个写方法（本项目实有 6 个）——不是「全部合规」"
+        );
+        assert!(
+            missing.is_empty(),
+            "SSO 客户端写方法必须同事务留痕：\n{}",
+            missing.join("\n")
         );
     }
 }
