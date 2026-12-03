@@ -598,8 +598,38 @@ impl SysOauthService {
             update_time: Set(Some(now)),
             ..Default::default()
         };
-        let model = self.provider_repo.insert(am).await?;
-        let _ = operator;
+        // b464：新增提供商 = 给全站开一条**新的登录信任链**。
+        // 同事务：审计失败则提供商不生效（不留"能登录但查不到谁加的"）。
+        let db = self.provider_repo.base().db().clone();
+        let repo = self.provider_repo.clone();
+        let operator_owned = operator.to_string();
+        let model = db
+            .transaction::<_, SysOauthProviderModel, ServiceError>(|txn| {
+                let repo = repo.clone();
+                let am = am.clone();
+                let operator_owned = operator_owned.clone();
+                Box::pin(async move {
+                    let saved = repo.base().insert_conn(txn, am).await?;
+                    crate::service::sys_audit_change_service::audit_insert(
+                        txn,
+                        "sys_oauth_provider",
+                        &saved.provider_id.to_string(),
+                        &saved,
+                        None,
+                        Some(operator_owned.as_str()),
+                    )
+                    .await?;
+                    Ok(saved)
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!(error = %db_err, "新增 OAuth 提供商事务连接错误");
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })?;
         Ok(ProviderVo::from_model(&model))
     }
 
@@ -644,6 +674,8 @@ impl SysOauthService {
             )));
         }
 
+        // b464：审计 before 快照必须在 into() 消耗前克隆
+        let before_provider = existing.clone();
         // 保留默认值（into() 移动 existing 后无法再访问）
         let default_auto_create = existing.auto_create_user.clone();
         let default_enabled = existing.enabled.clone();
@@ -685,6 +717,7 @@ impl SysOauthService {
         // 绑定行分布在引用它的每个租户里（历史留痕类的 `sys_oper_log` 等不改）。
         let db = self.provider_repo.base().db().clone();
         let provider_repo = self.provider_repo.clone();
+        let operator_owned = operator.to_string();
         let model = db
             .transaction::<_, SysOauthProviderModel, ServiceError>(|txn| {
                 Box::pin(async move {
@@ -698,11 +731,26 @@ impl SysOauthService {
                             .exec(txn)
                             .await?;
                     }
-                    provider_repo
+                    let saved = provider_repo
                         .base()
                         .update_conn(txn, am)
                         .await
-                        .map_err(ServiceError::from)
+                        .map_err(ServiceError::from)?;
+                    // b464：改 authorize_url / token_url / user_info_url 等于
+                    // **把登录信任链指向别处**（假 IdP 可收走凭证与授权码，
+                    // user_info_url 可返回任意 sub ⇒ 任意账号登录）。
+                    // `client_secret` 由既有脱敏清单（"secret"）遮掉，其余字段保持可读。
+                    crate::service::sys_audit_change_service::audit_update(
+                        txn,
+                        "sys_oauth_provider",
+                        &saved.provider_id.to_string(),
+                        &before_provider,
+                        &saved,
+                        None,
+                        Some(operator_owned.as_str()),
+                    )
+                    .await?;
+                    Ok(saved)
                 })
             })
             .await
@@ -747,6 +795,7 @@ impl SysOauthService {
             existing.iter().map(|p| p.provider_code.clone()).collect();
         let oauth_user_repo = self.oauth_user_repo.clone();
         let provider_repo = self.provider_repo.clone();
+        let existing_for_audit = existing.clone();
         self.oauth_user_repo
             .base()
             .db()
@@ -757,6 +806,20 @@ impl SysOauthService {
                         .delete_by_providers_conn(txn, provider_codes)
                         .await?;
                     provider_repo.delete_by_ids_conn(txn, provider_ids).await?;
+                    // b464：删提供商连带**硬删** sys_oauth_user 里的第三方绑定
+                    // ⇒ 那些用户**失去登录方式**。这是不可逆的能力变更，必须逐行留痕。
+                    // 快照用上面已取回的 `existing`（删完再查查不到）。
+                    for p in &existing_for_audit {
+                        crate::service::sys_audit_change_service::audit_delete(
+                            txn,
+                            "sys_oauth_provider",
+                            &p.provider_id.to_string(),
+                            p,
+                            None,
+                            None,
+                        )
+                        .await?;
+                    }
                     Ok(())
                 }
                 .boxed()
@@ -785,10 +848,44 @@ impl SysOauthService {
                 ServiceError::not_found(&crate::tr!("error.oauth.provider_not_found"))
             })?;
         ensure_provider_writable(operator_tid, existing.tenant_id)?;
+        // b464：启停决定这条登录链是否可用。置 '1' 会让一个**曾被停用**
+        // （可能因泄漏排查而关闭）的提供商重新可用 ⇒ 必须可归因。
+        // 先克隆 before 快照（into() 会消耗 existing）。
+        let before_provider = existing.clone();
         let mut am: SysOauthProviderActiveModel = existing.into();
         am.enabled = Set(enabled);
         am.update_time = Set(Some(crate::common::datetime::now_naive()));
-        self.provider_repo.update(am).await?;
+
+        // b464：原本无事务，这里新增（业务写 + 审计同提交/同回滚）
+        let db = self.provider_repo.base().db().clone();
+        let repo = self.provider_repo.clone();
+        db.transaction::<_, (), ServiceError>(|txn| {
+            let repo = repo.clone();
+            let am = am.clone();
+            let before = before_provider.clone();
+            Box::pin(async move {
+                let saved = repo.base().update_conn(txn, am).await?;
+                crate::service::sys_audit_change_service::audit_update(
+                    txn,
+                    "sys_oauth_provider",
+                    &saved.provider_id.to_string(),
+                    &before,
+                    &saved,
+                    None,
+                    None,
+                )
+                .await?;
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| match e {
+            sea_orm::TransactionError::Transaction(se) => se,
+            sea_orm::TransactionError::Connection(db_err) => {
+                tracing::error!(error = %db_err, "启停 OAuth 提供商事务连接错误");
+                ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+            }
+        })?;
         Ok(())
     }
 
@@ -2035,5 +2132,132 @@ mod tests {
             cascade < commit,
             "级联必须排在主体 update 之前（同一事务内先改引用再改主体）"
         );
+    }
+
+    /// b464 形状锁：`sys_oauth_provider` 的**每一个写方法**都必须留审计痕迹，且同事务。
+    ///
+    /// 立的案（真机取证）：这张表是**登录信任锚**——`authorize_url` / `token_url` /
+    /// `user_info_url` 决定"把用户送到谁那里认证、从谁那里取身份"，
+    /// `client_id` + `client_secret` 是向该 IdP 证明自己身份的凭证。
+    ///
+    /// 改它一行的后果：
+    /// - `authorize_url` / `token_url` 指向攻击者 ⇒ 用户被送到假 IdP，**凭证与授权码全被收走**；
+    /// - `user_info_url` 指向攻击者 ⇒ 攻击者返回任意 `sub` + email ⇒ **任意账号登录**；
+    /// - `auto_create_user` 决定"没绑定过的第三方身份是否自动建号"（默认 '1'）；
+    /// - `enabled='1'` ⇒ 让一个因泄漏排查而**被停用**的提供商重新可用；
+    /// - 删除 ⇒ 连带**硬删** `sys_oauth_user` 绑定，那些用户**失去登录方式**。
+    ///
+    /// 而这张表此前**零 audit_**。
+    ///
+    /// `delete_providers` 是多分支方法（逐行留痕），用 MULTI_BRANCH 精确计数 ——
+    /// 这是 b463 立过的判据（"存在性检查看不见多分支方法"）。
+    #[test]
+    fn every_oauth_provider_write_audits_inside_its_transaction() {
+        let raw = include_str!("sys_oauth_service.rs");
+        let prod = match raw.find("\n#[cfg(test)]\nmod tests {") {
+            Some(i) => &raw[..i],
+            None => raw,
+        };
+
+        const MULTI_BRANCH: &[(&str, &[&str])] = &[
+            ("add_provider", &["audit_insert("]),
+            ("edit_provider", &["audit_update("]),
+            // 批量删除：逐行留痕，方法体内只需出现一次 audit_delete（循环里调）
+            ("delete_providers", &["audit_delete("]),
+            ("toggle_provider", &["audit_update("]),
+        ];
+
+        let mut checked = 0usize;
+        let mut missing: Vec<String> = Vec::new();
+        for (name, expected) in MULTI_BRANCH {
+            let needle = format!(" async fn {name}(");
+            let Some(at) = prod.find(&needle) else {
+                missing.push(format!("{name}: 找不到该写方法（名字改了要同步本判据）"));
+                continue;
+            };
+            let rest = &prod[at + needle.len()..];
+            let end = ["\n    pub async fn ", "\n    async fn ", "\n    fn "]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            checked += 1;
+
+            for call in *expected {
+                if !body.contains(call) {
+                    missing.push(format!(
+                        "{name}: 缺少 {call}（该分支的变更无人归因——改登录信任链却查不到谁改的）"
+                    ));
+                }
+            }
+            let tx_at = body
+                .find("transaction::<")
+                .or_else(|| body.find(".begin()"));
+            let Some(tx_at) = tx_at else {
+                missing.push(format!("{name}: 有审计但**不在事务内**"));
+                continue;
+            };
+            let audit_at = ["audit_insert(", "audit_update(", "audit_delete("]
+                .iter()
+                .filter_map(|m| body.find(m))
+                .min()
+                .unwrap_or(usize::MAX);
+            if audit_at < tx_at {
+                missing.push(format!(
+                    "{name}: audit_* 出现在事务之前（会在**事务外**执行）"
+                ));
+            }
+        }
+
+        assert!(
+            checked >= 4,
+            "采集面塌陷：只扫到 {checked} 个写方法（本项目实有 4 个）——不是「全部合规」"
+        );
+        assert!(
+            missing.is_empty(),
+            "OAuth 提供商写方法必须同事务留痕：\n{}",
+            missing.join("\n")
+        );
+    }
+
+    /// b464 反向断言：**登录链路的 URL 不得脱敏**（它们是安全参数，不是凭证）。
+    ///
+    /// 按 AGENTS 第 21 条（b462 立）：脱敏的对象是「能当凭证用的材料」，
+    /// 不是「敏感的业务参数」。若把 `authorize_url` / `token_url` / `user_info_url`
+    /// 也打码，审计就只能说"有人改过登录端点"，说不出**改成了哪个** ——
+    /// 而"改成了哪个"正是判断"是否被指向攻击者"的唯一依据。
+    ///
+    /// 反向：`client_secret` **必须**被脱敏（凭证），这条由既有清单的 `"secret"` 覆盖。
+    #[test]
+    fn oauth_provider_urls_must_stay_visible_but_secret_must_be_masked() {
+        let marks = include_str!("sys_audit_change_service.rs");
+        let start = marks
+            .find("const SENSITIVE_KEY_MARKS")
+            .expect("脱敏清单常量必须存在");
+        let end = marks[start..].find("];").unwrap_or(marks.len() - start) + start;
+        let block = marks[start..end].to_ascii_lowercase();
+
+        // ① URL 类不得脱敏（否则说不出"指向了哪里"）
+        for field in [
+            "authorize_url",
+            "authorizeurl",
+            "token_url",
+            "tokenurl",
+            "user_info_url",
+            "userinfourl",
+        ] {
+            assert!(
+                !block.contains(field),
+                "登录端点字段 {field} 不得进脱敏清单：审计必须答得出「被改成了哪个地址」"
+            );
+        }
+        // ② client_secret 必须被遮（凭证）；既有清单含 "secret" 即覆盖
+        assert!(
+            block.contains("secret"),
+            "client_secret 必须被脱敏——它是向 IdP 证明本系统身份的凭证"
+        );
+        // 反向控制：确认上面那条断言不是恒真（清单里确实有东西）
+        assert!(!block.is_empty(), "脱敏清单不得为空（空清单 = 一切都可读）");
     }
 }
