@@ -144,6 +144,10 @@ impl SysReportRepository {
         SysReport::update_many()
             .col_expr(Column::DelFlag, sea_orm::sea_query::Expr::value("2"))
             .filter(Column::ReportId.is_in(report_ids.to_vec()))
+            .col_expr(
+                Column::UpdateTime,
+                crate::common::soft_delete_time::deleted_at_expr(),
+            )
             .exec(self.base.db())
             .await
     }
@@ -157,6 +161,10 @@ impl SysReportRepository {
         SysReport::update_many()
             .col_expr(Column::DelFlag, sea_orm::sea_query::Expr::value("2"))
             .filter(Column::ReportId.is_in(report_ids.to_vec()))
+            .col_expr(
+                Column::UpdateTime,
+                crate::common::soft_delete_time::deleted_at_expr(),
+            )
             .exec(txn)
             .await
     }

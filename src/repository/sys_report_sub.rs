@@ -127,6 +127,10 @@ impl SysReportSubRepository {
         SysReportSub::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::SubId.is_in(sub_ids.to_vec()))
+            .col_expr(
+                Column::UpdateTime,
+                crate::common::soft_delete_time::deleted_at_expr(),
+            )
             .exec(self.base.db())
             .await
     }
@@ -136,6 +140,10 @@ impl SysReportSubRepository {
         SysReportSub::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::ReportId.eq(report_id))
+            .col_expr(
+                Column::UpdateTime,
+                crate::common::soft_delete_time::deleted_at_expr(),
+            )
             .exec(self.base.db())
             .await
     }
@@ -152,6 +160,10 @@ impl SysReportSubRepository {
         SysReportSub::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::ReportId.is_in(report_ids.to_vec()))
+            .col_expr(
+                Column::UpdateTime,
+                crate::common::soft_delete_time::deleted_at_expr(),
+            )
             .exec(txn)
             .await
     }

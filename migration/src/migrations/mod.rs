@@ -143,3 +143,4 @@ pub mod m20261201_000001_user_phone_canonicalize;
 pub mod m20261201_000002_recycle_menu;
 pub mod m20261202_000001_menu_icon_typo_fix;
 pub mod m20261203_000001_oper_url_truncate;
+pub mod m20261203_000002_soft_delete_time_backfill;

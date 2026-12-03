@@ -875,6 +875,8 @@ impl SysDeptService {
                     // 4. 软删除（del_flag = '2'）
                     let mut am: SysDeptActiveModel = existing.into();
                     am.del_flag = Set(Some("2".to_string()));
+                    // b456：软删落删除时刻（回收站/到期清理的唯一依据）
+                    am.update_time = Set(Some(crate::common::datetime::now_naive()));
                     dept_repo.base().update_conn(txn, am).await?;
 
                     // 审计合规域：DELETE 变更留痕（同事务提交/回滚）

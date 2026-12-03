@@ -353,6 +353,19 @@ impl AppInitializer {
             .await
             .map_err(|e| anyhow::anyhow!("初始化 sys_oper_log.oper_url 列宽归一失败: {}", e))?;
 
+        // 3.3b-3 b456：软删行「删除时刻」存量回填（等价
+        // `m20261203_000002_soft_delete_time_backfill`）。必须在启动**早期**、
+        // 且在自动清理调度器起来之前：自动清理读的就是这一列，回填晚一步
+        // 就等于"第一轮清理拿空时刻判过期"。
+        //
+        // 缺陷本体：全仓 25 处软删链从不写 `update_time`，而回收站/自动清理
+        // 拿 `COALESCE(update_time, create_time)` 当删除时刻 ⇒ 真机上 53 条
+        // 软删行全被判"已过期"，索引一开就全清（不可逆）。写侧已补（本次改动），
+        // 本兜底补存量（来源：`sys_audit_change` 的 DELETE 留痕，唯一可信事实）。
+        ensure_soft_delete_time_backfilled(&db)
+            .await
+            .map_err(|e| anyhow::anyhow!("初始化软删时刻回填失败: {}", e))?;
+
         // 3.3c b374：排序号存量值钳回 0..=999（等价 m20261129_000001_order_num_clamp）。
         // 必须在种子/业务启动前执行：写侧判据已收紧，存量超界值不先钳会让
         // "编辑存量行"变成死局（回显 5000 → 提交 → 400）。

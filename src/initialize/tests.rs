@@ -769,6 +769,15 @@ mod data_migration_fallback_lock_tests {
             "m20261203_000001_oper_url_truncate",
             "ensure_oper_url_within_column_width",
         ),
+        (
+            // b456：软删行「删除时刻」存量回填。
+            // 兜底与迁移共用 `mig::backfill_statements()`（单一事实源）。不兜底的后果：
+            // 存量软删行的 `update_time` 永远是 NULL ⇒ 回收站里 `deletedAt` 全是"未知"、
+            // 自动清理一行也不敢动（`NULL < cutoff` 不成立）——而"永远清不掉"在清理报表里
+            // 与"本来就没有积压"同形。来源只能是 `sys_audit_change` 的 DELETE 留痕。
+            "m20261203_000002_soft_delete_time_backfill",
+            "ensure_soft_delete_time_backfilled",
+        ),
     ];
 
     /// 取"非 `down()` 部分"：到 `async fn down(` 为止（找不到就整篇）。
@@ -1038,6 +1047,8 @@ mod schema_equivalence_lock_tests {
         ensure_oper_log_user_agent_column(db).await?;
         // 3.3b-2 b450：sys_oper_log.oper_url 超列宽存量归一（数据兜底，与 mod.rs 同序）
         ensure_oper_url_within_column_width(db).await?;
+        // 3.3b-3 b456：软删行「删除时刻」存量回填（数据兜底，与 mod.rs 同序）
+        ensure_soft_delete_time_backfilled(db).await?;
         // 3.3c b374：排序号存量值钳回 0..=999（等价 m20261129_000001）
         ensure_order_num_clamped(db).await?;
         // 3.4 Tier-S #3：data_rule 两表 + sys_pat
@@ -2192,6 +2203,10 @@ mod schema_equivalence_lock_tests {
             "ensure_role_field_perm_tables",
             "ensure_report_board_tables",
             "ensure_recycle_menu",
+            // b456：软删时刻存量回填（数据兜底；harness 已在 3.3b-3 位串接）。
+            // 它只改**数据**、不改 schema/种子，故不参与 schema 等价性对账——
+            // 与 `ensure_oper_url_within_column_width` 同一性质（后者也在 harness 里）。
+            "ensure_soft_delete_time_backfilled",
         ];
         let missing: Vec<_> = called
             .iter()

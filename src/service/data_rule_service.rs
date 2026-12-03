@@ -383,6 +383,8 @@ impl DataRuleService {
         let txn = self.db.begin().await?;
         let mut am: sys_data_rule::ActiveModel = existing.into();
         am.del_flag = Set(Some("1".into()));
+        // b456：软删落删除时刻（回收站/到期清理的唯一依据）
+        am.update_time = Set(Some(crate::common::datetime::now_naive()));
         am.update(&txn).await?;
         sys_role_data_rule::Entity::delete_many()
             .filter(sys_role_data_rule::Column::RuleId.eq(rule_id))

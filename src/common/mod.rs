@@ -123,6 +123,9 @@ pub(crate) mod session_owner;
 pub mod resource_gate;
 // 软删释放唯一键的单一实现（列宽感知的 `{原名}_deleted_{id}`）
 pub mod soft_delete_key;
+// 软删「删除时刻」的单一写入物（b456：此前整条链从不写 update_time，
+// 回收站/自动清理只能拿 create_time 顶替 ⇒ 保留期形同虚设）
+pub mod soft_delete_time;
 // 软删唯一键策略登记表（仅测试期：schema 驱动双向对账 + 锚点活性）
 #[cfg(test)]
 pub(crate) mod soft_delete_policy;

@@ -1567,6 +1567,81 @@ pub(crate) async fn ensure_builtin_dict_label_en(db: &DatabaseConnection) -> any
     Ok(())
 }
 
+/// b456（存量库兜底）：软删行「删除时刻」从审计表回填。
+///
+/// ## 缺陷本体
+///
+/// 回收站（b433）与到期自动清理（b434）都靠 `update_time` 判断"什么时候删的"，
+/// 而**全仓 25 处软删写入链一条都没写它**。真机取证（2026-12-03，当时运行库）：
+///
+/// ```text
+/// 回收站显示   2026-09-30 / 2026-10-19 / 2026-12-02 09:35   ← 其实是 create_time
+/// 审计表说     2026-12-02 17:30:23（49 条字典数据同一秒删的）
+/// ```
+///
+/// 后果不只是"显示不准"：`auto_purge` 拿 `create_time` 当删除时刻判过期，
+/// 真机上 53 条软删行**全部**被判为已过期，索引开到 `on` 后一轮全清（不可逆）。
+///
+/// ## 写侧与读侧的修复不在本函数
+///
+/// - 写侧：`common::soft_delete_time` + 25 处仓储软删链（新删除一定有 `update_time`）；
+/// - 读侧：`recycle_service::DELETED_AT_EXPR` 从 `COALESCE(update_time, create_time)`
+///   收窄为 `update_time`（"缺时刻"如实表达为 NULL，而不是拿另一列顶替）。
+///
+/// 本函数补的是**存量**：老部署不跑 `Migrator::up`，已存在的软删行时刻永远是空的，
+/// 回收站里全是 `-`，而"永远空的判据"等于没有判据。
+///
+/// ## 唯一可信来源
+///
+/// `sys_audit_change` 在每次 DELETE 时独立写一行 `(table_name, row_pk, action, operated_at)`，
+/// 与业务软删**同一事务**（`audit_delete` 与软删同 `txn`）。真机覆盖率：
+/// `sys_dict_data` 47 条缺口回填 47 条（缺口 0）；`sys_menu` 6 条是种子行、从无删除动作
+/// ⇒ 回填不到，保持 NULL 且**不参与自动清理**（`NULL < cutoff` 不成立）。
+///
+/// ## 与迁移共用同一份语句
+///
+/// 语句住在 `migration::migrations::m20261203_000002_soft_delete_time_backfill::backfill_statements()`。
+/// 兜底再抄一份必然漂移，漂移的表现是"新库对了、老库还错"（最难发现）。
+///
+/// 幂等：`WHERE update_time IS NULL AND del_flag <> '0'` 天然幂等；已有值的行一个字节都不动。
+pub(crate) async fn ensure_soft_delete_time_backfilled(
+    db: &DatabaseConnection,
+) -> anyhow::Result<()> {
+    if !sso_table_exists(db, "sys_audit_change").await? {
+        tracing::info!("sys_audit_change 表尚未创建，跳过软删时刻回填（由 migration 负责建表）");
+        return Ok(());
+    }
+    let backend = db.get_database_backend();
+    let mut total = 0u64;
+    let mut failed: Vec<String> = Vec::new();
+    for sql in
+        migration::migrations::m20261203_000002_soft_delete_time_backfill::backfill_statements()
+    {
+        match db.execute_raw(Statement::from_string(backend, sql)).await {
+            Ok(res) => total += res.rows_affected(),
+            // 逐表独立：某张表在老库上被裁剪过（缺表/缺列）不该让其余表跟着跳过硬填。
+            // 但**失败的必须点名**：静默跳过会让"回填没做完"与"本来就没有缺口"同形。
+            Err(e) => failed.push(e.to_string()),
+        }
+    }
+    if !failed.is_empty() {
+        // 不阻断启动：这是数据补全，失败下次启动重试即可；阻断会让"一张老表缺列"变成"起不来"
+        tracing::warn!(
+            failures = failed.len(),
+            first = failed.first().map(String::as_str).unwrap_or(""),
+            "启动兜底：软删时刻回填有失败项（不阻断启动，下次启动重试）"
+        );
+    }
+    if total > 0 {
+        // 有修复才打日志：零行是常态（每次启动都跑），不该刷满启动日志
+        tracing::info!(
+            fixed = total,
+            "启动兜底：已从审计表回填软删行的删除时刻（recovered deleted_at）"
+        );
+    }
+    Ok(())
+}
+
 /// 把 `&str` 渲染成 SQL 字符串字面量（单引号双写）。
 ///
 /// 与 `migration::migrations::m20250711_000001_init::sql_str` 同形状，但两个 crate

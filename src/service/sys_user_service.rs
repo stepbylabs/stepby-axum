@@ -2645,6 +2645,8 @@ impl SysUserService {
                     let mut am: SysUserActiveModel = existing.into();
                     am.del_flag = Set(Some("2".to_string()));
                     am.user_name = Set(deleted_user_name);
+                    // b456：软删落删除时刻（回收站/到期清理的唯一依据）
+                    am.update_time = Set(Some(crate::common::datetime::now_naive()));
                     if let Some(ext) = deleted_scim_external_id {
                         am.scim_external_id = Set(Some(ext));
                     }
@@ -2874,6 +2876,8 @@ impl SysUserService {
                     let mut am: SysUserActiveModel = existing.into();
                     am.del_flag = Set(Some("2".to_string()));
                     am.user_name = Set(deleted_user_name);
+                    // b456：软删落删除时刻（回收站/到期清理的唯一依据）
+                    am.update_time = Set(Some(crate::common::datetime::now_naive()));
                     if let Some(ext) = deleted_scim_external_id {
                         am.scim_external_id = Set(Some(ext));
                     }

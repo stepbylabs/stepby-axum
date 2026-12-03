@@ -825,6 +825,8 @@ impl SysMenuService {
                     // 3. 软删除 sys_menu（通过 Repository 事务上下文）
                     let mut am: SysMenuActiveModel = existing.into();
                     am.del_flag = Set(Some("2".to_string()));
+                    // b456：软删落删除时刻（回收站/到期清理的唯一依据）
+                    am.update_time = Set(Some(crate::common::datetime::now_naive()));
                     menu_repo.base().update_conn(txn, am).await?;
                     // 审计合规域：DELETE 变更留痕（同事务提交/回滚）
                     crate::service::sys_audit_change_service::audit_delete(
@@ -851,6 +853,14 @@ impl SysMenuService {
                         .col_expr(
                             crate::entity::sys_tenant_menu::Column::DelFlag,
                             sea_orm::sea_query::Expr::value("2"),
+                        )
+                        // b456：`sys_tenant_menu` 在回收站的**清理面**（`PURGE_ONLY`）里，
+                        // 到期自动清理读的就是这一列。级联软删不写时刻 ⇒ 这批行永远
+                        // 清不掉（`NULL < cutoff` 不成立），而"永远清不掉"在清理报表里
+                        // 与"本来就没有积压"同形。
+                        .col_expr(
+                            crate::entity::sys_tenant_menu::Column::UpdateTime,
+                            crate::common::soft_delete_time::deleted_at_expr(),
                         )
                         .filter(crate::entity::sys_tenant_menu::Column::RefMenuId.eq(menu_id))
                         .filter(crate::entity::sys_tenant_menu::Column::DelFlag.ne("2"))

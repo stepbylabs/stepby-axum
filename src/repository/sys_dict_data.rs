@@ -53,6 +53,10 @@ impl SysDictDataRepository {
         SysDictData::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::DictCode.eq(dict_code))
+            .col_expr(
+                Column::UpdateTime,
+                crate::common::soft_delete_time::deleted_at_expr(),
+            )
             .exec(self.base.db())
             .await
     }
@@ -65,6 +69,10 @@ impl SysDictDataRepository {
         SysDictData::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::DictCode.is_in(dict_codes))
+            .col_expr(
+                Column::UpdateTime,
+                crate::common::soft_delete_time::deleted_at_expr(),
+            )
             .exec(self.base.db())
             .await
     }
@@ -81,6 +89,10 @@ impl SysDictDataRepository {
         SysDictData::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::DictCode.is_in(dict_codes))
+            .col_expr(
+                Column::UpdateTime,
+                crate::common::soft_delete_time::deleted_at_expr(),
+            )
             .exec(conn)
             .await
     }
@@ -193,6 +205,10 @@ impl SysDictDataRepository {
         SysDictData::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::DictCode.eq(dict_code))
+            .col_expr(
+                Column::UpdateTime,
+                crate::common::soft_delete_time::deleted_at_expr(),
+            )
             .exec(conn)
             .await
     }
@@ -230,6 +246,10 @@ impl SysDictDataRepository {
             .filter(Column::TenantId.eq(tenant_id))
             .filter(Column::DictType.eq(dict_type))
             .filter(Column::DelFlag.eq("0"))
+            .col_expr(
+                Column::UpdateTime,
+                crate::common::soft_delete_time::deleted_at_expr(),
+            )
             .exec(conn)
             .await
     }

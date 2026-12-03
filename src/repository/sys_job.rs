@@ -165,6 +165,10 @@ impl SysJobRepository {
         SysJob::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::JobId.eq(job_id))
+            .col_expr(
+                Column::UpdateTime,
+                crate::common::soft_delete_time::deleted_at_expr(),
+            )
             .exec(self.base.db())
             .await
     }
@@ -178,6 +182,10 @@ impl SysJobRepository {
         SysJob::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::JobId.eq(job_id))
+            .col_expr(
+                Column::UpdateTime,
+                crate::common::soft_delete_time::deleted_at_expr(),
+            )
             .exec(conn)
             .await
     }
@@ -196,6 +204,10 @@ impl SysJobRepository {
             .col_expr(Column::DelFlag, Expr::value("2"))
             .col_expr(Column::JobName, Expr::value(new_job_name))
             .filter(Column::JobId.eq(job_id))
+            .col_expr(
+                Column::UpdateTime,
+                crate::common::soft_delete_time::deleted_at_expr(),
+            )
             .exec(conn)
             .await
     }

@@ -1024,6 +1024,9 @@ impl SysRoleService {
                     let mut am: SysRoleActiveModel = existing.into();
                     am.del_flag = Set(Some("2".to_string()));
                     am.role_key = Set(deleted_role_key);
+                    // b456：软删必须同时落「删除时刻」，否则回收站/到期清理只能拿
+                    // create_time 顶替 ⇒ 保留期形同虚设（见 common::soft_delete_time）
+                    am.update_time = Set(Some(crate::common::datetime::now_naive()));
                     role_repo.base().update_conn(txn, am).await?;
 
                     // 1.5 审计合规域：DELETE 变更留痕（同事务提交/回滚，失败令业务一并回滚；
@@ -1223,6 +1226,8 @@ impl SysRoleService {
                         let mut am: SysRoleActiveModel = existing.into();
                         am.del_flag = Set(Some("2".to_string()));
                         am.role_key = Set(deleted_role_key);
+                        // b456：同单条删除，软删必须落删除时刻
+                        am.update_time = Set(Some(crate::common::datetime::now_naive()));
                         role_repo.base().update_conn(txn, am).await?;
                     }
 

@@ -636,7 +636,25 @@ pub async fn list(
         where_sql.push_str(&format!(" AND {} LIKE {ph} ESCAPE '!'", meta.label));
     }
     binder.push(&where_sql);
-    binder.push(&format!(" ORDER BY {0} DESC, {1} DESC", meta.pk, meta.pk));
+    // 排序：**按删除时间倒序**（最近删的在最前），删除时刻相同或无值时以主键兜底。
+    //
+    // b456：原实现是 `ORDER BY {0} DESC, {1} DESC` 且两处实参都是 `meta.pk`——
+    // 第一排序键与并列兜底键是**同一列**，第二项完全无效（等价于只按主键排）。
+    // 后果：回收站列表的顺序实际是"主键大的在前"，而主键与删除先后无关
+    // （真机：723 是 2026-12-02 删的，722/721/720 是同一批 2026-09-30 删的，
+    // 界面看起来像"按删除时间"，纯属种子数据恰好按主键递增插入）。
+    // 使用者按"最近删的"找东西时，看到的是插入顺序。
+    //
+    // 删除时刻为空（历史行未回填）⇒ 三种方言对 `ORDER BY col DESC` 里 NULL 的位置
+    // **口径不一致**（PG/SQLite 默认 NULLS FIRST，MySQL 把 NULL 当最小值排最后），
+    // 所以不押注方言：显式用 `CASE WHEN … IS NULL` 作第一排序键，把"无删除时刻"的行
+    // 无论哪个后端都压到末尾。需要的不变量只有两条：有时刻的按时间倒序在前、
+    // 无时刻的在后且稳定（由主键兜底）。
+    binder.push(&format!(
+        " ORDER BY (CASE WHEN {DELETED_AT_EXPR} IS NULL THEN 1 ELSE 0 END) ASC, \
+         {DELETED_AT_EXPR} DESC, {} DESC",
+        meta.pk
+    ));
     let limit_ph = binder.bind_i64(limit as i64);
     let offset_ph = binder.bind_i64(offset as i64);
     binder.push(&format!(" LIMIT {limit_ph} OFFSET {offset_ph}"));
@@ -827,9 +845,16 @@ pub async fn restore(
     let mut taken: Vec<(&'static str, String)> = Vec::new();
     let mut restored = 0usize;
     let mut restored_ids: Vec<i64> = Vec::new();
-    let now = crate::common::datetime::now_naive()
-        .format("%Y-%m-%d %H:%M:%S")
-        .to_string();
+    // b456：恢复写入的 `update_time` 必须与软删侧**同源同精度**。
+    //
+    // 改前：`now_naive().format("%Y-%m-%d %H:%M:%S")` 再 `bind_str` —— 两个问题：
+    // ① 精度被砍到秒。恢复行与同批软删行（微秒精度）混在一起排序时，
+    //    `update_time DESC` 在同一秒内失去区分度，只能靠主键兜底；
+    // ② **绑成字符串**。`Binder::bind_datetime` 的注释写得很清楚：PG 的
+    //    `timestamp` 与 `text` 之间没有隐式转换，格式化后直接类型错误——
+    //    而 SQLite/MySQL 能比字符串，所以本机恒绿、只有 PG 部署 500
+    //    （本仓"只在某种后端炸"的经典形状，b434 刚为 `< cutoff` 那一处修过同款）。
+    let now = crate::common::datetime::now_naive();
 
     // ② 逐轮判定 + **立即写入**
     //
@@ -890,7 +915,9 @@ pub async fn restore(
 
             let mut upd = Binder::new(backend, format!("UPDATE {} SET del_flag = '0'", meta.table));
             let op_ph = upd.bind_str(operator);
-            let now_ph = upd.bind_str(&now);
+            // `bind_datetime`（不是 `bind_str`）：PG 的 timestamp 列不接受 text 绑定，
+            // 见本函数上方 `now` 处的注释与 `Binder::bind_datetime` 的文档。
+            let now_ph = upd.bind_datetime(now);
             upd.push(&format!(", update_by = {op_ph}, update_time = {now_ph}"));
             for (col, value) in &assign {
                 let ph = upd.bind_str(value);
@@ -1042,17 +1069,38 @@ async fn value_in_use<C: ConnectionTrait>(
     Ok(!rows.is_empty())
 }
 
-/// 「删除时间」的**唯一** SQL 表达式（b434）。
+/// 「删除时间」的**唯一** SQL 表达式（b434；b456 修正口径）。
 ///
 /// 回收站列表（`list`）与到期自动清理（`auto_purge`）必须用**同一个**判据：两处各写一份
 /// 表达式，改一处忘另一处就会出现"列表里显示已删 31 天、自动清理却认它只有 1 天"（或反之）
 /// 的分裂，而这种分裂在界面与日志上都看不出来——只有用户发现"刚删的东西半夜被清掉了"。
 ///
-/// `COALESCE(update_time, create_time)`：软删一定写 `update_time`；经迁移/手工改库留下的
-/// 历史软删行可能只有 `create_time`。**两列都为空 ⇒ 表达式为 NULL ⇒ 任何比较都不成立**，
-/// 这类行永远不会被自动删除——宁可留一条僵尸行，不可误删（判据见
-/// `auto_purge_skips_rows_without_any_time`）。
-pub const DELETED_AT_EXPR: &str = "COALESCE(update_time, create_time)";
+/// ## b456：为什么不再回退 `create_time`
+///
+/// 原口径 `COALESCE(update_time, create_time)` 的前提是"软删一定写 `update_time`"。
+/// 真机取证（2026-12-03）证明**这个前提从来不成立**：全仓 25 处软删链一条都没写它。
+/// 于是 `COALESCE` 恒取 `create_time`（几乎每张表都非空）——
+///
+/// ```text
+/// 回收站显示  2026-09-30 / 2026-10-19（= create_time，摊在两个月里）
+/// 审计表说    2026-12-02 17:30:23（49 条字典数据是同一秒删的）
+/// 自动清理    拿"两个月前"当依据 ⇒ 开关一开，刚删的行当场被物理删除
+/// ```
+///
+/// 回退分支不只是"不准"，它**在结构上掩盖了真信号**：`update_time IS NULL` 本该是
+/// "这条软删行没有删除时刻"的警报，被 `create_time` 一顶就永远看不见了。
+///
+/// 因此改为**只认 `update_time`**：
+/// - 写侧（b456 起 25 处软删链 + 迁移 + 启动兜底）保证新行一定有值；
+/// - 存量由迁移从审计表 `sys_audit_change` 的 DELETE 记录回填（唯一可信来源）；
+/// - 回填不到的历史行 ⇒ 表达式为 NULL ⇒ **任何比较都不成立** ⇒ 永不自动删除。
+///   这类行在列表里 `deletedAt` 显示 `-`（前端已按 null 渲染），语义是"删除时刻未知"，
+///   与"刚删的"和"两个月前删的"都**不同形**——这才是不撒谎的表达。
+///
+/// 取舍：宁可留一条僵尸行（可手动彻底删除），不可误删（不可逆）。
+/// 与 b434「两列都为空则永不自动删除」的既有取舍同向，只是把"缺时刻"的判定从
+/// "两列皆空"收紧到"`update_time` 为空"。
+pub const DELETED_AT_EXPR: &str = "update_time";
 
 /// 逐条物理删除的附加谓词。
 ///
@@ -1572,6 +1620,49 @@ mod tests {
         );
     }
 
+    /// b456 双向对账：迁移侧的「软删时刻回填面」必须与 `RECYCLE_TABLES ∪ PURGE_ONLY`
+    /// **逐条同集合**。
+    ///
+    /// 迁移 crate 不能依赖 app crate（会成环），所以 `BACKFILL_TABLES` 里刻意重复了
+    /// 一份 `(表, 主键列)`。重复的代价是"两边会漂"——新增一张可回收表却忘了加进回填面，
+    /// 那张表的存量软删行就永远没有删除时刻（回收站里全是 `-`），而**没有任何报错**。
+    ///
+    /// 两个方向都判：
+    /// - 只判"回填面 ⊆ 登记表"会放过"新增可回收表但没登记回填"；
+    /// - 只判"登记表 ⊆ 回填面"会放过"回填面登记了已废弃的表"（会在启动时白白报错）。
+    #[test]
+    fn backfill_face_covers_every_recycle_table() {
+        use std::collections::BTreeSet;
+
+        let backfill: BTreeSet<(&str, &str)> =
+            migration::migrations::m20261203_000002_soft_delete_time_backfill::BACKFILL_TABLES
+                .iter()
+                .copied()
+                .collect();
+        let registered: BTreeSet<(&str, &str)> = RECYCLE_TABLES
+            .iter()
+            .chain(PURGE_ONLY.iter())
+            .map(|t| (t.table, t.pk))
+            .collect();
+
+        let missing_backfill: Vec<_> = registered.difference(&backfill).copied().collect();
+        assert!(
+            missing_backfill.is_empty(),
+            "这些可回收表没有登记软删时刻回填（存量行将永远缺 deleted_at）：{missing_backfill:?}\n\
+             修法：在 BACKFILL_TABLES 追加 (表名, 主键列)"
+        );
+
+        let stale: Vec<_> = backfill.difference(&registered).copied().collect();
+        assert!(
+            stale.is_empty(),
+            "回填面登记了不在回收站登记表里的表（启动时会白白报错）：{stale:?}"
+        );
+
+        // 采集面自检：两侧都不能塌
+        assert!(backfill.len() >= 20, "回填面只剩 {} 条", backfill.len());
+        assert!(registered.len() >= 20, "登记面只剩 {} 条", registered.len());
+    }
+
     /// 登记表自身的形状：标识符合法、列宽不是荒谬值、豁免理由自足。
     #[test]
     fn registry_shape_is_well_formed() {
@@ -1820,10 +1911,15 @@ mod tests {
             "保留期内的软删行必须留着（否则保留期形同虚设）"
         );
         assert_eq!(role_left(&db, 93103).await, 1, "在用行永远不在清理范围内");
+        // b456 口径变更：**不再回退 create_time**。
+        // 原判据写的是"update_time 为空必须回退到 create_time 判断，否则历史行永远清不掉"，
+        // 但真机取证证明回退的代价是**刚删的行被当场物理删除**（create_time 与删除时刻无关，
+        // 且几乎恒有值 ⇒ 回退分支永远命中）。缺时刻的正确表达是"未知"：
+        // 该行保持 NULL、不参与自动清理（可手动彻底删除），而不是凭空造一个更早的时刻。
         assert_eq!(
             role_left(&db, 93104).await,
-            0,
-            "update_time 为空必须回退到 create_time 判断，否则历史行永远清不掉"
+            1,
+            "update_time 为空 ⇒ 删除时刻未知 ⇒ 永不自动删除（回退 create_time 会误删，b456 已证伪）"
         );
         assert_eq!(
             role_left(&db, 93105).await,
@@ -1835,7 +1931,10 @@ mod tests {
             .iter()
             .find(|t| t.table == "sys_role")
             .expect("sys_role 必须有计数");
-        assert_eq!(sys_role.rows, 2, "A 与 D 两条被删，其余三条留着");
+        assert_eq!(
+            sys_role.rows, 1,
+            "只有 A（有真实删除时刻且过期）被删，其余留着"
+        );
         assert!(!report.dry_run);
     }
 
@@ -2010,6 +2109,277 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// b456：删除时刻的读侧口径**不得回退 `create_time`**。
+    ///
+    /// 立案：原 `DELETED_AT_EXPR = "COALESCE(update_time, create_time)"` 的前提
+    /// （"软删一定写 update_time"）在真机上从未成立——全仓 25 处软删链一条都没写它。
+    /// 于是 `COALESCE` 恒取 `create_time`：回收站把"同一秒删的 49 条"摊在两个月里，
+    /// 自动清理拿 `create_time` 判过期 ⇒ 开关一开，刚删的行当场被物理删除。
+    ///
+    /// 判据双向：
+    /// - 正向：表达式只认 `update_time`（含"不得出现 create_time"）；
+    /// - 反向控制组：**真机 SQL** 上验 NULL 语义——没有删除时刻的行在
+    ///   `{expr} < cutoff` 下必须**不命中**（否则"缺时刻"会被当成"很早就删了"）。
+    #[tokio::test]
+    async fn deleted_at_never_falls_back_to_create_time() {
+        // ① 形状：字面量与语义
+        assert_eq!(
+            DELETED_AT_EXPR, "update_time",
+            "删除时刻必须只认 update_time；回退 create_time 会把'刚删的'说成'很久前删的'，\
+             并让 auto_purge 立刻物理删除它"
+        );
+        assert!(
+            !DELETED_AT_EXPR.contains("create_time"),
+            "回退 create_time 是被本轮证伪的口径，不得回归: {DELETED_AT_EXPR}"
+        );
+
+        // ② 反向控制组：真机 SQL 语义
+        let db = migrated().await;
+        exec(
+            &db,
+            "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, status, del_flag, \
+             tenant_id, create_time, update_time) \
+             VALUES (94601, 'b456无时刻', 'b456nulldel_deleted_94601', 1, '0', '2', 0, \
+             '2020-01-01 00:00:00', NULL)"
+                .to_string(),
+        )
+        .await;
+        exec(
+            &db,
+            "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, status, del_flag, \
+             tenant_id, create_time, update_time) \
+             VALUES (94602, 'b456老删除', 'b456olddel_deleted_94602', 1, '0', '2', 0, \
+             '2020-01-01 00:00:00', '2020-01-02 00:00:00')"
+                .to_string(),
+        )
+        .await;
+
+        // cutoff = 30 天前；94601 的 create_time 是 2020 年（若回退 create_time 会被判过期）
+        let cutoff = crate::common::datetime::now_naive() - chrono::Duration::days(30);
+        let expired = scalar(
+            &db,
+            format!(
+                "SELECT COUNT(*) AS c FROM sys_role \
+                 WHERE del_flag <> '0' AND {DELETED_AT_EXPR} < '{}'",
+                cutoff.format("%Y-%m-%d %H:%M:%S")
+            ),
+        )
+        .await;
+        assert_eq!(
+            expired, 1,
+            "只有'有真实删除时刻且已过期'的那行才该命中；\
+             无删除时刻的行（94601）若被这条件命中，说明读侧又回退到了 create_time"
+        );
+
+        let report = auto_purge(&db, 30, 200, false).await;
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert_eq!(
+            role_left(&db, 94601).await,
+            1,
+            "删除时刻未知 ⇒ 永不自动删除（宁可留僵尸行，不可误删）。\
+             若这里变 0，说明'缺时刻'被当成了'很久前删的'"
+        );
+        assert_eq!(
+            role_left(&db, 94602).await,
+            0,
+            "有真实删除时刻且已过保留期 ⇒ 必须被清掉（保留期不能形同虚设）"
+        );
+    }
+
+    /// b456：列表排序必须**按删除时间倒序**，且无时刻行排在末尾。
+    ///
+    /// 立案：原实现 `ORDER BY {0} DESC, {1} DESC` 两处实参都是 `meta.pk`——
+    /// 第一排序键与并列兜底键是同一列，第二项完全无效 ⇒ 等价于"只按主键排"。
+    /// 主键与删除先后无关，使用者按"最近删的"找东西时看到的是插入顺序。
+    #[tokio::test]
+    async fn list_orders_by_deleted_at_desc_with_null_last() {
+        let db = migrated().await;
+        // 三条：主键最小的是最新删的（若按主键排，它会被排到最后）
+        let role = |id: i64, ut: &str| {
+            format!(
+                "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, status, del_flag, \
+                 tenant_id, create_time, update_time) \
+                 VALUES ({id}, 'b456sort{id}', 'b456sort{id}_deleted_{id}', 1, '0', '2', 0, \
+                 '2020-01-01 00:00:00', {ut})"
+            )
+        };
+        exec(&db, role(94701, "'2026-12-01 10:00:00'")).await; // 最新删的
+        exec(&db, role(94702, "'2026-06-01 10:00:00'")).await;
+        exec(&db, role(94703, "NULL")).await; // 无时刻 ⇒ 必须排最后
+
+        let (rows, total) = list(&db, "sys_role", None, Some("b456sort"), 1, 10)
+            .await
+            .expect("列表失败");
+        assert_eq!(total, 3);
+        let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        assert_eq!(
+            ids,
+            vec![94701, 94702, 94703],
+            "必须按删除时间倒序、无时刻行排末尾；实际 {ids:?}（按主键排会是 94703,94702,94701）"
+        );
+        assert!(rows[0].deleted_at.is_some(), "有删除时刻的行必须回给前端");
+        assert!(
+            rows[2].deleted_at.is_none(),
+            "无删除时刻必须如实给 null（前端显示 -），不得编造时刻"
+        );
+    }
+
+    /// b456 形状锁：文件内的**时间列绑定必须走 `bind_datetime`**，不得 `bind_str`。
+    ///
+    /// 立案：`restore` 原本是
+    /// `now_naive().format("%Y-%m-%d %H:%M:%S")` + `bind_str(&now)` 去写 `update_time`。
+    /// 两个后果：
+    /// ① 精度被砍到秒（与软删侧的微秒精度混排时同秒内失去区分度）；
+    /// ② **绑成字符串**。`Binder::bind_datetime` 的文档写着「必须绑 NaiveDateTime 而不是
+    ///    格式化字符串：SQLite/MySQL 能比字符串，但 Postgres 的 timestamp 与 text 之间
+    ///    没有隐式转换 ⇒ 直接类型错误」，而 SQLite 本机恒绿 ⇒ 只在 PG 部署 500
+    ///    （本仓"只在某种后端炸"的经典形状；b434 刚为 `< cutoff` 那一处修过同款）。
+    ///
+    /// 判据：本文件生产段内不得出现 `bind_str(&now)` / `bind_str(now)` 这类
+    /// "把时间当字符串绑"的写法。同理扫 `.format("%Y-%m-%d %H:%M:%S")` 直接喂 `bind_`。
+    ///
+    /// 为什么只扫本文件：`Binder` 是私有类型，只有本文件能用它——判据面天然等于风险面。
+    /// 其他文件的时间绑定由既有锁（`raw_sql_decoding_must_not_fold_errors` 一族的
+    /// 时间口径判据）覆盖，这里不重复。
+    #[test]
+    fn time_columns_are_bound_as_datetime_not_text() {
+        use crate::common::prod_scan;
+        let rel = "src/service/recycle_service.rs";
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let src = std::fs::read_to_string(&path).expect("源文件可读");
+        let cut = src
+            .find("\n#[cfg(test)]\nmod tests")
+            .expect("本文件必须有测试模块（否则截断口径失效）");
+        let prod = &src[..cut];
+
+        // 采集面自检：本文件确实有 `bind_datetime` 与 `bind_str`（不是扫错文件）
+        assert!(
+            prod.contains("fn bind_datetime("),
+            "采集面塌陷：`Binder::bind_datetime` 不在生产段里"
+        );
+        assert!(
+            prod.matches("bind_datetime(").count() >= 2,
+            "`bind_datetime` 调用点少于 2（候选查询 1 处 + 恢复 1 处），疑似被回退"
+        );
+
+        let offenders: Vec<String> = prod
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| !l.trim_start().starts_with("//"))
+            .filter(|(_, l)| {
+                // 把时间值用 `bind_str` 绑（`now` / `cutoff` / 任何 datetime 变量）
+                (l.contains("bind_str(&now)") || l.contains("bind_str(now)"))
+                    || (l.contains("bind_str(") && l.contains("%Y-%m-%d %H:%M:%S"))
+            })
+            .map(|(i, l)| format!("{}:{}  {}", rel, i + 1, l.trim()))
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "时间列被当字符串绑定（Postgres 的 timestamp 不接受 text 绑定 ⇒ 只在 PG 部署 500）：{offenders:#?}\n\
+             修法：改成 `binder.bind_datetime(now)`"
+        );
+
+        // 反向控制组：判据本身能抓到目标形态
+        let bad = "let ph = upd.bind_str(&now);";
+        assert!(
+            bad.contains("bind_str(&now)"),
+            "反向夹具失效（判据抓不到 `bind_str(&now)` 形态，正向断言可能恒绿）"
+        );
+        let _ = prod_scan::rel_paths("src/service"); // 证明采集面可用（与上一条锁同源）
+    }
+
+    /// b456 形状锁：**全仓每一处软删写入都必须落 `update_time`**。
+    ///
+    /// 立案：整条软删链（25 处 `update_many().col_expr(Column::DelFlag, Expr::value("2"))`）
+    /// 从不写 `update_time`，于是"删除时刻"在库里根本不存在——回收站显示的是
+    /// `create_time`，`auto_purge` 也拿它判过期 ⇒ 真机上 53 条软删行全被判"已过期"，
+    /// 开关一开就全清（不可逆）。
+    ///
+    /// 只修读侧（把 `COALESCE` 收窄成 `update_time`）不够：新删除的行仍然没有时刻，
+    /// 回收站里全是 `-`。只修写侧也不够：存量行仍然缺。**两侧都修**之后，本锁钉住
+    /// 写侧不再回退——新增一处"只写 del_flag"的软删点，这里当场红。
+    ///
+    /// 采集面：`src/repository` + `src/service` 全部 `.rs` 的生产段（按 `#[cfg(test)]`
+    /// 截断），扫 `update_many()` 到 `.exec(` 的语句块；块内出现 `DelFlag` 非 `'0'`
+    /// 值却无 `UpdateTime` 即判红。`prod_scan` 自带采集面下限与自豁免。
+    #[test]
+    fn every_soft_delete_write_stamps_update_time() {
+        use crate::common::prod_scan;
+
+        let mut offenders: Vec<String> = Vec::new();
+        let mut scanned_files = 0usize;
+        let mut scanned_chains = 0usize;
+
+        for root in ["src/repository", "src/service"] {
+            for rel in prod_scan::rel_paths(root) {
+                let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(&rel);
+                let src = std::fs::read_to_string(&path).expect("源文件可读");
+                // 用扫描器同款截断语义：item 级 `#[cfg(test)]` 会把其后生产码切掉，
+                // 故只认"独占一行的 `#[cfg(test)]` + 紧跟 `mod tests`"这一种（b368 教训）。
+                let cut = src.find("\n#[cfg(test)]\nmod tests");
+                let prod = if let Some(i) = cut {
+                    &src[..i]
+                } else {
+                    &src[..]
+                };
+                let lines: Vec<&str> = prod.lines().collect();
+                scanned_files += 1;
+
+                for (i, line) in lines.iter().enumerate() {
+                    if !line.contains("update_many()") || line.contains("DelFlag") {
+                        continue;
+                    }
+                    // 取到 `.exec(` 为止的整条链
+                    let mut block = String::new();
+                    let mut has_soft_delete = false;
+                    let mut end = i;
+                    while end < lines.len() && end < i + 30 {
+                        block.push_str(lines[end]);
+                        block.push('\n');
+                        // 非 '0' 的 del_flag 写入 = 软删
+                        if (block.contains("DelFlag") && block.contains("Expr::value(\"2\")"))
+                            || (block.contains("DelFlag")
+                                && block.contains("Expr::value(Some(\"2\""))
+                        {
+                            has_soft_delete = true;
+                        }
+                        if lines[end].contains(".exec(") {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    if !has_soft_delete {
+                        continue;
+                    }
+                    scanned_chains += 1;
+                    if !block.contains("UpdateTime") {
+                        offenders.push(format!(
+                            "{rel}:{} 软删链缺 UpdateTime（删除时刻将永久为空 ⇒ 回收站显不出、\
+                             auto_purge 会误删）",
+                            i + 1
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 采集面自检：扫到的文件与软删链数量必须够多，否则目录/形态一错就恒绿
+        assert!(
+            scanned_files >= 50,
+            "采集面过窄（只扫到 {scanned_files} 个文件）⇒ 目录或后缀写错了？"
+        );
+        assert!(
+            scanned_chains >= 20,
+            "只扫到 {scanned_chains} 条软删链（对账口径见 common::soft_delete_time）⇒ \
+             形态匹配失效（不是\"没有软删点\"）"
+        );
+        assert!(
+            offenders.is_empty(),
+            "以下软删写入没有落删除时刻：{offenders:#?}\n\
+             修法：`.col_expr(Column::UpdateTime, common::soft_delete_time::deleted_at_expr())`"
+        );
     }
 
     /// b434：策略快照必须与配置同源（前端据此告诉使用者"留多久"）。

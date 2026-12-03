@@ -208,6 +208,10 @@ impl SysRoleRepository {
         SysRole::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::RoleId.eq(role_id))
+            .col_expr(
+                Column::UpdateTime,
+                crate::common::soft_delete_time::deleted_at_expr(),
+            )
             .exec(self.base.db())
             .await
     }

@@ -98,6 +98,10 @@ impl SysDictTypeRepository {
         SysDictType::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::DictId.eq(dict_id))
+            .col_expr(
+                Column::UpdateTime,
+                crate::common::soft_delete_time::deleted_at_expr(),
+            )
             .exec(self.base.db())
             .await
     }
@@ -196,6 +200,10 @@ impl SysDictTypeRepository {
         SysDictType::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::DictId.eq(dict_id))
+            .col_expr(
+                Column::UpdateTime,
+                crate::common::soft_delete_time::deleted_at_expr(),
+            )
             .exec(conn)
             .await
     }
@@ -214,6 +222,10 @@ impl SysDictTypeRepository {
             .col_expr(Column::DelFlag, Expr::value("2"))
             .col_expr(Column::DictType, Expr::value(new_dict_type))
             .filter(Column::DictId.eq(dict_id))
+            .col_expr(
+                Column::UpdateTime,
+                crate::common::soft_delete_time::deleted_at_expr(),
+            )
             .exec(conn)
             .await
     }
