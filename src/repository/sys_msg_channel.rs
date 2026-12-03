@@ -136,9 +136,22 @@ impl SysMsgChannelRepository {
 
     /// 按 ID 列表物理删除渠道
     pub async fn delete_by_ids(&self, channel_ids: Vec<i64>) -> Result<DeleteResult, DbErr> {
+        self.delete_by_ids_conn(self.base.db(), channel_ids).await
+    }
+
+    /// [`Self::delete_by_ids`] 的**事务内版本**（b465）。
+    ///
+    /// 审计留痕必须与业务写同事务（`delete_by_ids` 只用 `self.base.db()`，
+    /// 在 `transaction(|txn| ...)` 里调用会另开连接 ⇒ 渠道在事务外删除、审计在事务内，
+    /// 回滚时渠道已没了）。同一段 SQL 的唯一实现。
+    pub async fn delete_by_ids_conn<C: sea_orm::ConnectionTrait>(
+        &self,
+        conn: &C,
+        channel_ids: Vec<i64>,
+    ) -> Result<DeleteResult, DbErr> {
         SysMsgChannel::delete_many()
             .filter(Column::ChannelId.is_in(channel_ids))
-            .exec(self.base.db())
+            .exec(conn)
             .await
     }
 

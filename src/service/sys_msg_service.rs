@@ -730,7 +730,39 @@ impl SysMsgService {
             del_flag: Set(Some("0".to_string())),
             ..Default::default()
         };
-        let model = self.channel_repo.insert(am).await?;
+        // b465：新增渠道 = 开一条"系统通知往外送"的管道。
+        // 若 config_json 里的 SMTP 主机 / 短信网关被指向攻击者，
+        // 所有系统邮件与短信（含验证码、告警）都会**经过攻击者**。必须留痕。
+        let db = self.channel_repo.base().db().clone();
+        let repo = self.channel_repo.clone();
+        let operator_owned = operator.to_string();
+        let model = db
+            .transaction::<_, SysMsgChannelModel, ServiceError>(|txn| {
+                let repo = repo.clone();
+                let am = am.clone();
+                let operator_owned = operator_owned.clone();
+                Box::pin(async move {
+                    let saved = repo.base().insert_conn(txn, am).await?;
+                    crate::service::sys_audit_change_service::audit_insert(
+                        txn,
+                        "sys_msg_channel",
+                        &saved.channel_id.to_string(),
+                        &saved,
+                        None,
+                        Some(operator_owned.as_str()),
+                    )
+                    .await?;
+                    Ok(saved)
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!(error = %db_err, "消息渠道创建事务连接错误");
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })?;
         Ok(ChannelVo::from_model(&model))
     }
 
@@ -769,6 +801,8 @@ impl SysMsgService {
         let new_code = dto.channel_code.clone();
         let row_tenant_id = existing.tenant_id;
         let existing_status = existing.status.clone();
+        // b465：审计 before 快照必须在 into() 消耗前克隆
+        let before_channel = existing.clone();
         let mut am: SysMsgChannelActiveModel = existing.into();
         am.channel_name = Set(dto.channel_name);
         am.channel_code = Set(dto.channel_code);
@@ -804,8 +838,26 @@ impl SysMsgService {
                 let operator_owned = operator_owned.clone();
                 let old_code = old_code.clone();
                 let new_code = new_code.clone();
+                let before_channel = before_channel.clone();
+                let operator_for_audit = operator_owned.clone();
                 Box::pin(async move {
                     let model = channel_repo.base().update_conn(txn, am).await?;
+                    // b465：改 config_json（SMTP 主机/短信网关/凭据）会改变
+                    // 「系统通知经过谁」——这是把内部信息送到外部的路径。
+                    // 该列本身是 EncryptedString ⇒ after 快照拿到的是**密文**：
+                    // 明文不会进审计表（好），代价是也说不出"改成了什么"。
+                    // **刻意不解密**：解密再进快照等于把凭证复制到权限面更宽的表
+                    // （b461 立过的反面）。审计仍答得出"谁 / 何时 / 哪个字段变了"。
+                    crate::service::sys_audit_change_service::audit_update(
+                        txn,
+                        "sys_msg_channel",
+                        &model.channel_id.to_string(),
+                        &before_channel,
+                        &model,
+                        None,
+                        Some(operator_for_audit.as_str()),
+                    )
+                    .await?;
                     if old_code != new_code {
                         Self::cascade_template_channel_code(
                             txn,
@@ -906,7 +958,41 @@ impl SysMsgService {
                 channel_name = channel.channel_name
             )));
         }
-        self.channel_repo.delete_by_ids(channel_ids).await?;
+        // b465：删渠道 ⇒ 该通道的通知**静默不发**（可用来压制告警）。
+        // 逐行留痕，快照用上面已取回的 `existing`（删完查不到）。
+        // 新增事务：原实现直接 delete_by_ids（无事务），审计无法与之同提交。
+        let db = self.channel_repo.base().db().clone();
+        let repo = self.channel_repo.clone();
+        let existing_for_audit = existing.clone();
+        let ids_for_tx = channel_ids.clone();
+        db.transaction::<_, (), ServiceError>(|txn| {
+            let repo = repo.clone();
+            let existing = existing_for_audit.clone();
+            let ids = ids_for_tx.clone();
+            Box::pin(async move {
+                repo.delete_by_ids_conn(txn, ids).await?;
+                for c in &existing {
+                    crate::service::sys_audit_change_service::audit_delete(
+                        txn,
+                        "sys_msg_channel",
+                        &c.channel_id.to_string(),
+                        c,
+                        None,
+                        None,
+                    )
+                    .await?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| match e {
+            sea_orm::TransactionError::Transaction(se) => se,
+            sea_orm::TransactionError::Connection(db_err) => {
+                tracing::error!(error = %db_err, "消息渠道删除事务连接错误");
+                ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+            }
+        })?;
         Ok(())
     }
 
@@ -3934,5 +4020,91 @@ mod tests {",
         // 两个调用方都只数 CAS 赢家（被并发推进的行由另一路负责）
         let count = src.matches("if self.terminate_unrecoverable_row(").count();
         assert_eq!(count, 2, "孤儿行与坏快照行两条链都必须按 CAS 结果计数");
+    }
+
+    /// b465 形状锁：`sys_msg_channel` 的**每一个写方法**都必须留审计痕迹，且同事务。
+    ///
+    /// 立的案（真机取证）：这张表决定「系统通知从哪条通道发出去、发给谁」——
+    /// `channel_type`（email / sms / site）+ `config_json`（SMTP 主机、短信网关 URL、
+    /// 鉴权头、webhook）。
+    ///
+    /// 改它一行 = 把**系统内部通知的内容送到外部**：
+    /// - `config_json` 的 SMTP 主机/凭据改成攻击者的 ⇒ 所有系统邮件（含验证码/告警）
+    ///   **经过攻击者**；
+    /// - 短信网关 URL 改成攻击者的 ⇒ 所有短信（含验证码）外流；
+    /// - `status` 置非 `'0'` 或删除 ⇒ 告警**静默不发**（可用来压制通知）。
+    ///
+    /// 而这张表此前**零 audit_**。
+    ///
+    /// `config_json` 是 `EncryptedString`（落库前加密）⇒ 审计快照拿到的是**密文**：
+    /// 明文不会进审计表（好），代价是说不出"改成了什么"。**刻意不解密** ——
+    /// 解密再进快照等于把凭证复制到权限面更宽的表（b461 立过的反面）。
+    /// 审计仍答得出"谁 / 何时 / 哪个字段变了"。
+    #[test]
+    fn every_msg_channel_write_audits_inside_its_transaction() {
+        let raw = include_str!("sys_msg_service.rs");
+        let prod = match raw.find("\n#[cfg(test)]\nmod tests {") {
+            Some(i) => &raw[..i],
+            None => raw,
+        };
+
+        const MULTI_BRANCH: &[(&str, &[&str])] = &[
+            ("add_channel", &["audit_insert("]),
+            ("edit_channel", &["audit_update("]),
+            ("delete_channel", &["audit_delete("]),
+        ];
+
+        let mut checked = 0usize;
+        let mut missing: Vec<String> = Vec::new();
+        for (name, expected) in MULTI_BRANCH {
+            let needle = format!(" async fn {name}(");
+            let Some(at) = prod.find(&needle) else {
+                missing.push(format!("{name}: 找不到该写方法（名字改了要同步本判据）"));
+                continue;
+            };
+            let rest = &prod[at + needle.len()..];
+            let end = ["\n    pub async fn ", "\n    async fn ", "\n    fn "]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            checked += 1;
+
+            for call in *expected {
+                if !body.contains(call) {
+                    missing.push(format!(
+                        "{name}: 缺少 {call}（通知通道变更无人归因——可把系统邮件/短信引到外部）"
+                    ));
+                }
+            }
+            let tx_at = body
+                .find("transaction::<")
+                .or_else(|| body.find(".begin()"));
+            let Some(tx_at) = tx_at else {
+                missing.push(format!("{name}: 有审计但**不在事务内**"));
+                continue;
+            };
+            let audit_at = ["audit_insert(", "audit_update(", "audit_delete("]
+                .iter()
+                .filter_map(|m| body.find(m))
+                .min()
+                .unwrap_or(usize::MAX);
+            if audit_at < tx_at {
+                missing.push(format!(
+                    "{name}: audit_* 出现在事务之前（会在**事务外**执行）"
+                ));
+            }
+        }
+
+        assert!(
+            checked >= 3,
+            "采集面塌陷：只扫到 {checked} 个写方法（本项目实有 3 个）——不是「全部合规」"
+        );
+        assert!(
+            missing.is_empty(),
+            "消息渠道写方法必须同事务留痕：\n{}",
+            missing.join("\n")
+        );
     }
 }
