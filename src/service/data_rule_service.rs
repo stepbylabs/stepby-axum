@@ -264,6 +264,17 @@ impl DataRuleService {
                     ..Default::default()
                 };
                 let inserted = am.insert(&txn).await?;
+                // b463：新建一条数据权限规则 = 给某角色**放出一段行可见范围**。
+                // 同事务（save 已有 txn）：审计失败则规则不生效。
+                crate::service::sys_audit_change_service::audit_insert(
+                    &txn,
+                    "sys_data_rule",
+                    &inserted.rule_id.to_string(),
+                    &inserted,
+                    None,
+                    Some(operator),
+                )
+                .await?;
                 inserted.rule_id
             }
             Some(id) => {
@@ -279,6 +290,8 @@ impl DataRuleService {
                         "error.common.forbidden"
                     )));
                 }
+                // b463：审计 before 快照必须在 into() 消耗前克隆
+                let before_rule = existing.clone();
                 let mut am: sys_data_rule::ActiveModel = existing.into();
                 am.rule_name = Set(dto.rule_name.clone());
                 am.table_name = Set(dto.table_name.clone());
@@ -289,7 +302,20 @@ impl DataRuleService {
                 am.status = Set(dto.status.clone().unwrap_or_else(|| "0".into()));
                 am.update_by = Set(Some(operator.to_string()));
                 am.update_time = Set(Some(now));
-                am.update(&txn).await?;
+                let updated = am.update(&txn).await?;
+                // b463：改 rule_value / op / status 都会**改变该角色的数据可见范围**。
+                // after 用 `updated`（库内真值），不得用 dto 拼——dto 可能有字段被
+                // 服务端二次归一（status 缺省补 "0"），拼出来会与库不一致。
+                crate::service::sys_audit_change_service::audit_update(
+                    &txn,
+                    "sys_data_rule",
+                    &id.to_string(),
+                    &before_rule,
+                    &updated,
+                    None,
+                    Some(operator),
+                )
+                .await?;
                 id
             }
         };
@@ -380,6 +406,8 @@ impl DataRuleService {
         // 事务保证（批次十五）：软删规则与级联清理角色绑定两步写原子化——
         // 原实现第二步失败会留下"规则已停用但绑定残留"的半应用状态。
         use sea_orm::TransactionTrait;
+        // b463：审计 before 快照必须在 into() 消耗前克隆
+        let before_rule = existing.clone();
         let txn = self.db.begin().await?;
         let mut am: sys_data_rule::ActiveModel = existing.into();
         am.del_flag = Set(Some("1".into()));
@@ -390,6 +418,22 @@ impl DataRuleService {
             .filter(sys_role_data_rule::Column::RuleId.eq(rule_id))
             .exec(&txn)
             .await?;
+        // b463：软删规则 ⇒ 该角色失去这条收窄条件 ⇒ 数据面**放宽**。
+        // 这是"一次变更让可见范围变大"的动作，必须可归因。
+        // DELETE 快照用**软删后**的行（del_flag='1'）：它既是"删掉的那条"的记录，
+        // 又保留了规则语义（rule_value/op），复盘时能答出"被删掉的是哪条规则"。
+        let mut removed = before_rule.clone();
+        removed.del_flag = Some("1".into());
+        removed.update_time = Some(crate::common::datetime::now_naive());
+        crate::service::sys_audit_change_service::audit_delete(
+            &txn,
+            "sys_data_rule",
+            &rule_id.to_string(),
+            &removed,
+            None,
+            None,
+        )
+        .await?;
         txn.commit().await?;
         Ok(())
     }
@@ -702,5 +746,158 @@ mod tests {
             "运行期消息未逐字命中任何一份文案（键可能未被 rust_i18n 解析）: {:?} vs {texts:?}",
             err.message
         );
+    }
+
+    /// b463 形状锁：`sys_data_rule` 的**每一个写方法**都必须留审计痕迹，且同事务。
+    ///
+    /// 立的案（真机取证）：这张表定义「某个角色能看**哪些行**」——
+    /// `table_name` + `field_name` + `op` + `rule_value` 会被 `build_conditions`
+    /// 求值成附加到业务查询上的谓词。改它一行 = **直接改数据可见范围**：
+    ///
+    /// - `rule_value` 从 `current_user` 改成 `current_tenant` ⇒
+    ///   该角色从"只看自己创建的"变成"看整个租户的"（**越权可见**）；
+    /// - `op` 从 `eq` 改成 `like` 并配 `%` ⇒ 谓词退化到近乎恒真；
+    /// - `status` 置非 `'0'` ⇒ `rules_for_roles` 过滤掉它，数据面**放宽**；
+    /// - `remove` ⇒ 软删 + 清绑定，同样放宽。
+    ///
+    /// 而这张表此前**零 audit_**。数据越权事件的复盘第一问是
+    /// "这个角色的可见范围是什么时候被放开的、谁改的"。
+    #[test]
+    fn every_data_rule_write_audits_inside_its_transaction() {
+        let raw = include_str!("data_rule_service.rs");
+        let prod = match raw.find("\n#[cfg(test)]\nmod tests {") {
+            Some(i) => &raw[..i],
+            None => raw,
+        };
+
+        // ⚠ `save` 是**多分支**方法（新建 / 更新各一次审计）。
+        // 首版只判"方法体内是否出现 audit_*"，删掉其中一个分支仍绿 —— 见下方
+        // MULTI_BRANCH 的精确计数。这类"存在性判据对多分支方法失明"是结构性缺陷，
+        // 靠变异才暴露（M1/M2 都报绿）。
+        const WRITE_METHODS: &[&str] = &["save", "remove"];
+        /// 方法名 → 该方法体内**必须各自出现**的审计调用
+        const MULTI_BRANCH: &[(&str, &[&str])] = &[
+            ("save", &["audit_insert(", "audit_update("]),
+            ("remove", &["audit_delete("]),
+        ];
+
+        let mut checked = 0usize;
+        let mut missing: Vec<String> = Vec::new();
+        for name in WRITE_METHODS {
+            let needle = format!(" async fn {name}(");
+            let Some(at) = prod.find(&needle) else {
+                missing.push(format!("{name}: 找不到该写方法（名字改了要同步本判据）"));
+                continue;
+            };
+            let rest = &prod[at + needle.len()..];
+            let end = ["\n    pub async fn ", "\n    async fn ", "\n    fn "]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            checked += 1;
+
+            if !body.contains("audit_insert(")
+                && !body.contains("audit_update(")
+                && !body.contains("audit_delete(")
+            {
+                missing.push(format!(
+                    "{name}: 数据权限规则写方法没有调用 audit_*（可见范围变更无人归因）"
+                ));
+                continue;
+            }
+            // save / remove 都用 `self.db.begin()`（手动式），两种形态都认
+            let tx_at = body
+                .find("transaction::<")
+                .or_else(|| body.find(".begin()"));
+            let Some(tx_at) = tx_at else {
+                missing.push(format!(
+                    "{name}: 有审计但**不在事务内**（audit 失败时规则变更已提交）"
+                ));
+                continue;
+            };
+            let audit_at = ["audit_insert(", "audit_update(", "audit_delete("]
+                .iter()
+                .filter_map(|m| body.find(m))
+                .min()
+                .unwrap_or(usize::MAX);
+            if audit_at < tx_at {
+                missing.push(format!(
+                    "{name}: audit_* 出现在 begin()/transaction( 之前——它会在**事务外**执行"
+                ));
+            }
+        }
+
+        // 多分支精确计数：每个方法体内**每一个**登记的审计调用都必须出现。
+        // 这条是 M1/M2 报绿之后的修法 —— "存在性"判据看不见"少了一个分支"。
+        let mut branch_missing: Vec<String> = Vec::new();
+        for (name, expected_calls) in MULTI_BRANCH {
+            let needle = format!(" async fn {name}(");
+            let Some(at) = prod.find(&needle) else {
+                continue; // 上面已记过"找不到该方法"
+            };
+            let rest = &prod[at + needle.len()..];
+            let end = ["\n    pub async fn ", "\n    async fn ", "\n    fn "]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            for call in *expected_calls {
+                if !body.contains(call) {
+                    branch_missing.push(format!("{name}: 缺少 {call}（该分支的变更无人归因）"));
+                }
+            }
+        }
+
+        assert!(
+            checked >= 2,
+            "采集面塌陷：只扫到 {checked} 个写方法（本项目实有 2 个）——不是「全部合规」"
+        );
+        assert!(
+            branch_missing.is_empty(),
+            "多分支写方法的每个分支都必须留痕：\n{}",
+            branch_missing.join("\n")
+        );
+        assert!(
+            missing.is_empty(),
+            "数据权限规则写方法必须同事务留痕：\n{}",
+            missing.join("\n")
+        );
+    }
+
+    /// b463 反向断言：数据权限规则的**语义字段不得脱敏**。
+    ///
+    /// 按 AGENTS 第 21 条（b462 立）：**脱敏的对象是「能当凭证用的材料」，
+    /// 不是「敏感的业务参数」**。若把 `rule_value` / `op` / `table_name` /
+    /// `field_name` 加进脱敏清单，审计会变成
+    /// "记录了有人改过数据权限规则，但说不出改成了什么"——**比不留痕更误导**。
+    ///
+    /// 规则语义本身就是审计要记录的内容：
+    /// - `ruleValue: "current_user"` vs `"current_tenant"` 是**完全不同的可见范围**；
+    /// - `op: "eq"` vs `"like"` 决定谓词是精确还是模糊。
+    #[test]
+    fn data_rule_semantic_fields_must_stay_visible_in_audit() {
+        let marks = include_str!("sys_audit_change_service.rs");
+        let start = marks
+            .find("const SENSITIVE_KEY_MARKS")
+            .expect("脱敏清单常量必须存在");
+        let end = marks[start..].find("];").unwrap_or(marks.len() - start) + start;
+        let block = marks[start..end].to_ascii_lowercase();
+
+        for field in [
+            "rule_value",
+            "rulevalue",
+            "table_name",
+            "tablename",
+            "field_name",
+            "fieldname",
+        ] {
+            assert!(
+                !block.contains(field),
+                "规则语义字段 {field} 不得进脱敏清单：审计必须答得出可见范围被改成了什么"
+            );
+        }
     }
 }
