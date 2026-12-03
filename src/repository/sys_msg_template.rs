@@ -174,9 +174,22 @@ impl SysMsgTemplateRepository {
 
     /// 按 ID 列表物理删除模板
     pub async fn delete_by_ids(&self, template_ids: Vec<i64>) -> Result<DeleteResult, DbErr> {
+        self.delete_by_ids_conn(self.base.db(), template_ids).await
+    }
+
+    /// [`Self::delete_by_ids`] 的**事务内版本**（b466）。
+    ///
+    /// 审计留痕必须与业务写同事务（原方法只用 `self.base.db()`，在
+    /// `transaction(|txn| ...)` 里调用会另开连接 ⇒ 模板在事务外删除、审计在事务内）。
+    /// 同一段 SQL 的唯一实现。
+    pub async fn delete_by_ids_conn<C: sea_orm::ConnectionTrait>(
+        &self,
+        conn: &C,
+        template_ids: Vec<i64>,
+    ) -> Result<DeleteResult, DbErr> {
         SysMsgTemplate::delete_many()
             .filter(Column::TemplateId.is_in(template_ids))
-            .exec(self.base.db())
+            .exec(conn)
             .await
     }
 

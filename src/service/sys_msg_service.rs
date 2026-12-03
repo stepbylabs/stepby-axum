@@ -1216,7 +1216,39 @@ impl SysMsgService {
             del_flag: Set(Some("0".to_string())),
             ..Default::default()
         };
-        let model = self.template_repo.insert(am).await?;
+        // b466：模板决定「系统发给用户的通知长什么样」。换成钓鱼正文 =
+        // 系统用自己的域名/号码发出**伪造通知**（用户无法分辨）。必须留痕。
+        // 新增事务（原实现直接 insert，无事务）。
+        let db = self.template_repo.base().db().clone();
+        let repo = self.template_repo.clone();
+        let operator_owned = operator.to_string();
+        let model = db
+            .transaction::<_, SysMsgTemplateModel, ServiceError>(|txn| {
+                let repo = repo.clone();
+                let am = am.clone();
+                let operator_owned = operator_owned.clone();
+                Box::pin(async move {
+                    let saved = repo.base().insert_conn(txn, am).await?;
+                    crate::service::sys_audit_change_service::audit_insert(
+                        txn,
+                        "sys_msg_template",
+                        &saved.template_id.to_string(),
+                        &saved,
+                        None,
+                        Some(operator_owned.as_str()),
+                    )
+                    .await?;
+                    Ok(saved)
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!(error = %db_err, "消息模板创建事务连接错误");
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })?;
         Ok(model)
     }
 
@@ -1260,6 +1292,8 @@ impl SysMsgService {
             None => existing_cloud_code,
             Some(raw) => Self::normalized_cloud_code(Some(raw)),
         };
+        // b466：审计 before 快照必须在 into() 消耗前克隆
+        let before_template = existing.clone();
         let mut am: SysMsgTemplateActiveModel = existing.into();
         am.template_name = Set(dto.template_name);
         am.template_code = Set(dto.template_code);
@@ -1273,7 +1307,41 @@ impl SysMsgService {
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(crate::common::datetime::now_naive()));
 
-        let model = self.template_repo.update(am).await?;
+        // b466：改正文 = 改掉系统对用户说的话（可制造钓鱼通知）；改 channel_code =
+        // 换投递方式（例如从站内信改成短信 ⇒ 产生真实费用/暴露手机号）。必须留痕。
+        // 新增事务（原实现直接 update，无事务）。
+        let db = self.template_repo.base().db().clone();
+        let repo = self.template_repo.clone();
+        let operator_owned = operator.to_string();
+        let model = db
+            .transaction::<_, SysMsgTemplateModel, ServiceError>(|txn| {
+                let repo = repo.clone();
+                let am = am.clone();
+                let before = before_template.clone();
+                let operator_owned = operator_owned.clone();
+                Box::pin(async move {
+                    let saved = repo.base().update_conn(txn, am).await?;
+                    crate::service::sys_audit_change_service::audit_update(
+                        txn,
+                        "sys_msg_template",
+                        &saved.template_id.to_string(),
+                        &before,
+                        &saved,
+                        None,
+                        Some(operator_owned.as_str()),
+                    )
+                    .await?;
+                    Ok(saved)
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!(error = %db_err, "消息模板更新事务连接错误");
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })?;
         Ok(model)
     }
 
@@ -1304,7 +1372,40 @@ impl SysMsgService {
                 "error.common.forbidden"
             )));
         }
-        self.template_repo.delete_by_ids(template_ids).await?;
+        // b466：删模板 ⇒ 相关通知**静默不发**。逐行留痕，快照用上面已取回的 existing。
+        // 新增事务（原实现直接 delete_by_ids，无事务）。
+        let db = self.template_repo.base().db().clone();
+        let repo = self.template_repo.clone();
+        let existing_for_audit = existing.clone();
+        let ids_for_tx = template_ids.clone();
+        db.transaction::<_, (), ServiceError>(|txn| {
+            let repo = repo.clone();
+            let existing = existing_for_audit.clone();
+            let ids = ids_for_tx.clone();
+            Box::pin(async move {
+                repo.delete_by_ids_conn(txn, ids).await?;
+                for t in &existing {
+                    crate::service::sys_audit_change_service::audit_delete(
+                        txn,
+                        "sys_msg_template",
+                        &t.template_id.to_string(),
+                        t,
+                        None,
+                        None,
+                    )
+                    .await?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| match e {
+            sea_orm::TransactionError::Transaction(se) => se,
+            sea_orm::TransactionError::Connection(db_err) => {
+                tracing::error!(error = %db_err, "消息模板删除事务连接错误");
+                ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+            }
+        })?;
         Ok(())
     }
 
@@ -4104,6 +4205,87 @@ mod tests {",
         assert!(
             missing.is_empty(),
             "消息渠道写方法必须同事务留痕：\n{}",
+            missing.join("\n")
+        );
+    }
+
+    /// b466 形状锁：`sys_msg_template` 的**每一个写方法**都必须留审计痕迹，且同事务。
+    ///
+    /// 立的案（真机取证）：这张表决定「系统发给用户的邮件/短信**长什么样**」——
+    /// `template_subject` + `template_content`（含占位符）+ `channel_code`。
+    ///
+    /// 改它一行 = 改掉系统对用户说的话：
+    /// - `template_content` 换成钓鱼正文 ⇒ 系统用自己的域名/号码发出**伪造通知**
+    ///   （用户无法分辨真假）；
+    /// - 加一个指向攻击者的链接 ⇒ 同上，且以官方身份引导点击；
+    /// - `channel_code` 换渠道 ⇒ 换投递方式（站内信→短信会**产生真实费用**/暴露手机号）；
+    /// - `status` 置非 `'0'` 或删除 ⇒ 相关通知**静默不发**。
+    ///
+    /// 而这张表此前**零 audit_**。
+    #[test]
+    fn every_msg_template_write_audits_inside_its_transaction() {
+        let raw = include_str!("sys_msg_service.rs");
+        let prod = match raw.find("\n#[cfg(test)]\nmod tests {") {
+            Some(i) => &raw[..i],
+            None => raw,
+        };
+
+        const MULTI_BRANCH: &[(&str, &[&str])] = &[
+            ("add_template", &["audit_insert("]),
+            ("edit_template", &["audit_update("]),
+            ("delete_template", &["audit_delete("]),
+        ];
+
+        let mut checked = 0usize;
+        let mut missing: Vec<String> = Vec::new();
+        for (name, expected) in MULTI_BRANCH {
+            let needle = format!(" async fn {name}(");
+            let Some(at) = prod.find(&needle) else {
+                missing.push(format!("{name}: 找不到该写方法（名字改了要同步本判据）"));
+                continue;
+            };
+            let rest = &prod[at + needle.len()..];
+            let end = ["\n    pub async fn ", "\n    async fn ", "\n    fn "]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            checked += 1;
+
+            for call in *expected {
+                if !body.contains(call) {
+                    missing.push(format!(
+                        "{name}: 缺少 {call}（通知正文变更无人归因——可制造钓鱼通知）"
+                    ));
+                }
+            }
+            let tx_at = body
+                .find("transaction::<")
+                .or_else(|| body.find(".begin()"));
+            let Some(tx_at) = tx_at else {
+                missing.push(format!("{name}: 有审计但**不在事务内**"));
+                continue;
+            };
+            let audit_at = ["audit_insert(", "audit_update(", "audit_delete("]
+                .iter()
+                .filter_map(|m| body.find(m))
+                .min()
+                .unwrap_or(usize::MAX);
+            if audit_at < tx_at {
+                missing.push(format!(
+                    "{name}: audit_* 出现在事务之前（会在**事务外**执行）"
+                ));
+            }
+        }
+
+        assert!(
+            checked >= 3,
+            "采集面塌陷：只扫到 {checked} 个写方法（本项目实有 3 个）——不是「全部合规」"
+        );
+        assert!(
+            missing.is_empty(),
+            "消息模板写方法必须同事务留痕：\n{}",
             missing.join("\n")
         );
     }
