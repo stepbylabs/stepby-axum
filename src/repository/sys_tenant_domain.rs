@@ -118,6 +118,25 @@ impl SysTenantDomainRepository {
         operator: &str,
         freed_domain: &str,
     ) -> Result<u64, DbErr> {
+        self.soft_delete_conn(self.base.db(), domain_id, operator, freed_domain)
+            .await
+    }
+
+    /// [`Self::soft_delete`] 的**事务内版本**（b459）。
+    ///
+    /// 立的案：审计留痕必须与业务写同事务（分开写时业务已提交、审计失败就产生
+    /// "域名已解绑但查不到是谁删的"）。而 `soft_delete` 只会用 `self.base.db()`
+    /// —— 在 `transaction(|txn| ...)` 里调用它会拿到**另一个连接**，于是软删
+    /// 在事务外提交、审计在事务内：`audit_delete` 回滚时那条软删已经落库。
+    ///
+    /// 这个函数是同一段 SQL 的唯一实现，`soft_delete` 只是它的非事务包装。
+    pub async fn soft_delete_conn<C: sea_orm::ConnectionTrait>(
+        &self,
+        conn: &C,
+        domain_id: i64,
+        operator: &str,
+        freed_domain: &str,
+    ) -> Result<u64, DbErr> {
         let res = SysTenantDomain::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .col_expr(Column::Domain, Expr::value(freed_domain))
@@ -128,7 +147,7 @@ impl SysTenantDomainRepository {
             )
             .filter(Column::DomainId.eq(domain_id))
             .filter(Column::DelFlag.eq("0"))
-            .exec(self.base.db())
+            .exec(conn)
             .await?;
         Ok(res.rows_affected)
     }

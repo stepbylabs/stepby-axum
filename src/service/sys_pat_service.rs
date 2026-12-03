@@ -13,7 +13,7 @@
 //!
 //! 分层约束：不依赖 axum/tower；错误用 ServiceError。
 
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use ts_rs::TS;
@@ -75,6 +75,18 @@ pub struct CreatePatDto {
     #[serde(default)]
     #[ts(optional)]
     pub with_ak: Option<bool>,
+}
+
+/// 吊销动作的入参聚合（b459）：两个入口（本人/管理员）只在 scope 上不同，
+/// 把「查哪一行 + 用哪些谓词」收成一个结构，吊销与留痕才只有一份实现。
+#[derive(Clone)]
+struct PatRevokeParts {
+    pat_id: String,
+    /// `Some(uid)` ⇒ 只允许吊销本人的（自助入口）；`None` ⇒ 不限属主（管理员入口）
+    user_id: Option<i64>,
+    tenant_scope: Option<i64>,
+    /// 吊销前的行快照——审计用它回答"吊销了哪一个"
+    before: crate::entity::sys_pat::Model,
 }
 
 /// 新建令牌结果：明文 `token` 仅此一次返回
@@ -313,7 +325,39 @@ impl SysPatService {
             create_time: Some(now),
             update_time: Some(now),
         };
-        self.pat_repo.insert(model.clone()).await?;
+        // b459：PAT 是**长期 API 凭证**（可直接以该用户身份调用任意接口），签发必须留痕。
+        // 同事务：审计失败则令牌不生效，不产生"能用的令牌但查不到是谁签的"。
+        let db_owned = self.pat_repo.base().db().clone();
+        let repo = self.pat_repo.clone();
+        let audit_model = model.clone();
+        let operator_owned = username.to_string();
+        db_owned
+            .transaction::<_, (), ServiceError>(|txn| {
+                let repo = repo.clone();
+                let audit_model = audit_model.clone();
+                let operator_owned = operator_owned.clone();
+                Box::pin(async move {
+                    repo.insert_conn(txn, audit_model.clone()).await?;
+                    crate::service::sys_audit_change_service::audit_insert(
+                        txn,
+                        "sys_pat",
+                        &audit_model.pat_id,
+                        &audit_model,
+                        Some(audit_model.user_id),
+                        Some(operator_owned.as_str()),
+                    )
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("PAT 创建事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.pat.create_failed"))
+                }
+            })?;
 
         Ok(CreatePatResult {
             token,
@@ -377,11 +421,19 @@ impl SysPatService {
 
     /// 自助吊销（越权保护：仅本人令牌）
     pub async fn revoke_mine(&self, pat_id: &str, user_id: i64) -> Result<(), ServiceError> {
-        let affected = self.pat_repo.revoke(pat_id, Some(user_id), None).await?;
-        if affected == 0 {
-            return Err(ServiceError::not_found(&crate::tr!("error.pat.not_found")));
-        }
-        Ok(())
+        // b459：吊销长期凭证必须留痕，且要能答出"吊销了哪一个" ⇒ 先读 before 快照。
+        let before = self
+            .pat_repo
+            .find_by_id_scoped(pat_id, Some(user_id), None)
+            .await?
+            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.pat.not_found")))?;
+        self.revoke_with_audit(PatRevokeParts {
+            pat_id: pat_id.to_string(),
+            user_id: Some(user_id),
+            tenant_scope: None,
+            before,
+        })
+        .await
     }
 
     /// 管理员吊销（不限属主，但受租户归属收敛：仅本租户令牌）
@@ -393,17 +445,63 @@ impl SysPatService {
         pat_id: &str,
         operator_tid: i64,
     ) -> Result<(), ServiceError> {
-        let affected = self
+        let scope = crate::common::tenant::tenant_scope(operator_tid);
+        // b459：同 revoke_mine——先取 before 快照，再同事务软删 + 留痕
+        let before = self
             .pat_repo
-            .revoke(
-                pat_id,
-                None,
-                crate::common::tenant::tenant_scope(operator_tid),
-            )
-            .await?;
-        if affected == 0 {
-            return Err(ServiceError::not_found(&crate::tr!("error.pat.not_found")));
-        }
+            .find_by_id_scoped(pat_id, None, scope)
+            .await?
+            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.pat.not_found")))?;
+        self.revoke_with_audit(PatRevokeParts {
+            pat_id: pat_id.to_string(),
+            user_id: None,
+            tenant_scope: scope,
+            before,
+        })
+        .await
+    }
+
+    /// 吊销的统一实现（b459）：软删 + `audit_update` 同事务。
+    ///
+    /// 两个入口（本人/管理员）此前各写一份 `revoke(...)` 调用；审计若也各写一份
+    /// 必然漂移（同 `perm_cache` 立过的那类案）。这里收成一个，入口只负责算 scope。
+    async fn revoke_with_audit(&self, ops: PatRevokeParts) -> Result<(), ServiceError> {
+        let db_owned = self.pat_repo.base().db().clone();
+        let repo = self.pat_repo.clone();
+        db_owned
+            .transaction::<_, (), ServiceError>(|txn| {
+                let repo = repo.clone();
+                let ops = ops.clone();
+                Box::pin(async move {
+                    let affected = repo
+                        .revoke_conn(txn, &ops.pat_id, ops.user_id, ops.tenant_scope)
+                        .await?;
+                    if affected == 0 {
+                        return Err(ServiceError::not_found(&crate::tr!("error.pat.not_found")));
+                    }
+                    let mut after = ops.before.clone();
+                    after.status = "1".to_string();
+                    crate::service::sys_audit_change_service::audit_update(
+                        txn,
+                        "sys_pat",
+                        &ops.pat_id,
+                        &ops.before,
+                        &after,
+                        Some(ops.before.user_id),
+                        None,
+                    )
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("PAT 吊销事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.pat.revoke_failed"))
+                }
+            })?;
         Ok(())
     }
 
@@ -514,10 +612,46 @@ impl SysPatService {
         let sealed = crate::utils::crypto::seal_sensitive_value(&secret_plain, enc_key)
             .map_err(|_| ServiceError::internal(&crate::tr!("error.pat.create_failed")))?;
 
+        // b459：换发 SK 等于"旧密钥立即失效、新密钥生效"——这是**凭据轮换**，
+        // 必须可归因（谁在什么时候换的）。同事务：审计失败则轮换不生效。
+        let before = row.clone();
         let mut am: crate::entity::sys_pat::ActiveModel = row.into();
         am.secret_key = Set(Some(sealed));
         am.update_time = Set(Some(datetime::now_naive()));
-        am.update(db).await?;
+        let db_owned = self.pat_repo.base().db().clone();
+        let repo = self.pat_repo.clone();
+        db_owned
+            .transaction::<_, (), ServiceError>(|txn| {
+                let repo = repo.clone();
+                let am = am.clone();
+                let before = before.clone();
+                Box::pin(async move {
+                    repo.base().update_conn(txn, am).await?;
+                    let mut after = before.clone();
+                    // SK 是密文，审计快照会经 `audit_snapshot` 的敏感列脱敏；
+                    // 这里只标记"已轮换"这一事实（不给密文任何形态进审计）
+                    after.update_time = Some(datetime::now_naive());
+                    crate::service::sys_audit_change_service::audit_update(
+                        txn,
+                        "sys_pat",
+                        &before.pat_id,
+                        &before,
+                        &after,
+                        Some(before.user_id),
+                        None,
+                    )
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("AK 轮换事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.pat.create_failed"))
+                }
+            })?;
 
         Ok(RotateAkResult {
             access_key,
@@ -539,11 +673,46 @@ impl SysPatService {
         if row.user_id != user_id {
             return Err(ServiceError::not_found(&crate::tr!("error.pat.not_found")));
         }
+        // b459：清空 AK/SK = 一条开放 API 凭据失效，必须留痕。
+        let before = row.clone();
         let mut am: crate::entity::sys_pat::ActiveModel = row.into();
         am.access_key = Set(None);
         am.secret_key = Set(None);
         am.update_time = Set(Some(datetime::now_naive()));
-        am.update(db).await?;
+        let db_owned = self.pat_repo.base().db().clone();
+        let repo = self.pat_repo.clone();
+        db_owned
+            .transaction::<_, (), ServiceError>(|txn| {
+                let repo = repo.clone();
+                let am = am.clone();
+                let before = before.clone();
+                Box::pin(async move {
+                    repo.base().update_conn(txn, am).await?;
+                    let mut after = before.clone();
+                    after.access_key = None;
+                    after.secret_key = None;
+                    after.update_time = Some(datetime::now_naive());
+                    crate::service::sys_audit_change_service::audit_update(
+                        txn,
+                        "sys_pat",
+                        &before.pat_id,
+                        &before,
+                        &after,
+                        Some(before.user_id),
+                        None,
+                    )
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("AK 吊销事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.pat.revoke_failed"))
+                }
+            })?;
         Ok(())
     }
 
@@ -883,6 +1052,92 @@ mod tests {",
         assert!(
             body.contains("pat_create_key(user_id)"),
             "锁键必须按属主用户分片"
+        );
+    }
+
+    /// b459 形状锁：PAT 的**凭据类写方法**必须留审计痕迹，且与业务写同事务。
+    ///
+    /// 立的案（真机取证）：`sys_pat` 是**长期 API 凭证**——`create` 签发的 token
+    /// 可直接以该用户身份调用任意接口，`rotate_ak` 换发的 AK/SK 用于签名认证，
+    /// `revoke_ak` 让一条开放 API 凭据立即失效。而这张表此前**零审计**
+    /// （`SELECT DISTINCT table_name FROM sys_audit_change` 里没有 `sys_pat`）。
+    ///
+    /// 后果不是"少一条记录"，而是**提权路径不可归因**：被盗会话可以给自己开一个新
+    /// PAT（绕过密码/2FA），此后即便原会话被吊销，新 token 仍有效，而审计面上
+    /// 看不到这枚 token 是谁开的。
+    ///
+    /// 口径与 `sys_tenant_domain` 同：有 `audit_*`，且在 `transaction::<` /
+    /// `.begin()` 之后（在之前调用 = 事务外执行，业务已提交而审计可能失败）。
+    #[test]
+    fn every_credential_write_audits_inside_its_transaction() {
+        let raw = include_str!("sys_pat_service.rs");
+        let prod = match raw.find("\n#[cfg(test)]\nmod tests {") {
+            Some(i) => &raw[..i],
+            None => raw,
+        };
+
+        const WRITE_METHODS: &[&str] = &[
+            "create_locked",
+            "revoke_with_audit",
+            "rotate_ak",
+            "revoke_ak",
+        ];
+
+        let mut checked = 0usize;
+        let mut missing: Vec<String> = Vec::new();
+        for name in WRITE_METHODS {
+            let needle = format!(" async fn {name}(");
+            let Some(at) = prod.find(&needle) else {
+                missing.push(format!("{name}: 找不到该写方法（名字改了要同步本判据）"));
+                continue;
+            };
+            let rest = &prod[at + needle.len()..];
+            let end = ["\n    pub async fn ", "\n    async fn ", "\n    fn "]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            checked += 1;
+
+            if !body.contains("audit_insert(")
+                && !body.contains("audit_update(")
+                && !body.contains("audit_delete(")
+            {
+                missing.push(format!(
+                    "{name}: 凭据类写方法没有调用 audit_*（签发/轮换无人归因）"
+                ));
+                continue;
+            }
+            let tx_at = body
+                .find("transaction::<")
+                .or_else(|| body.find(".begin()"));
+            let Some(tx_at) = tx_at else {
+                missing.push(format!(
+                    "{name}: 有审计但**不在事务内**（audit 失败时凭据变更已提交）"
+                ));
+                continue;
+            };
+            let audit_at = ["audit_insert(", "audit_update(", "audit_delete("]
+                .iter()
+                .filter_map(|m| body.find(m))
+                .min()
+                .unwrap_or(usize::MAX);
+            if audit_at < tx_at {
+                missing.push(format!(
+                    "{name}: audit_* 出现在 transaction( 之前——它会在**事务外**执行"
+                ));
+            }
+        }
+
+        assert!(
+            checked >= 4,
+            "采集面塌陷：只扫到 {checked} 个凭据写方法（本项目实有 4 个）——不是「全部合规」"
+        );
+        assert!(
+            missing.is_empty(),
+            "PAT 凭据写方法必须同事务留痕：\n{}",
+            missing.join("\n")
         );
     }
 }

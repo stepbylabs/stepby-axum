@@ -738,6 +738,7 @@ error:
     not_found: 令牌不存在
     forbidden_pat_usage: 禁止使用访问令牌管理令牌本身
     create_failed: 令牌生成失败
+    revoke_failed: 令牌吊销失败
   ak:
     invalid_signature: 签名校验失败
     timestamp_out_of_window: "时间戳超出允许窗口（±300 秒）"

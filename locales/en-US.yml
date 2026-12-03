@@ -739,6 +739,7 @@ error:
     not_found: Token does not exist
     forbidden_pat_usage: Access tokens cannot be used to manage tokens themselves
     create_failed: Failed to generate token
+    revoke_failed: Failed to revoke token
   ak:
     invalid_signature: Signature verification failed
     timestamp_out_of_window: "Timestamp is outside the allowed window (±300 seconds)"

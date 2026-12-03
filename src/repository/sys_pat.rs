@@ -39,8 +39,21 @@ impl SysPatRepository {
 
     /// 插入一条令牌记录（pat_id 由调用方生成）
     pub async fn insert(&self, model: Model) -> Result<(), DbErr> {
+        self.insert_conn(self.base.db(), model).await
+    }
+
+    /// [`Self::insert`] 的**事务内版本**（b459）。
+    ///
+    /// 审计留痕必须与业务写同事务（`insert` 只用 `self.base.db()`，在
+    /// `transaction(|txn| ...)` 里调它会另开连接 ⇒ 令牌在事务外落库、
+    /// 审计在事务内，回滚时令牌已生效）。同一段 SQL 的唯一实现。
+    pub async fn insert_conn<C: sea_orm::ConnectionTrait>(
+        &self,
+        conn: &C,
+        model: Model,
+    ) -> Result<(), DbErr> {
         let am: ActiveModel = model.into();
-        SysPat::insert(am).exec(self.base.db()).await?;
+        SysPat::insert(am).exec(conn).await?;
         Ok(())
     }
 
@@ -113,6 +126,23 @@ impl SysPatRepository {
         owner_user_id: Option<i64>,
         tenant_scope: Option<i64>,
     ) -> Result<u64, DbErr> {
+        self.revoke_conn(self.base.db(), pat_id, owner_user_id, tenant_scope)
+            .await
+    }
+
+    /// [`Self::revoke`] 的**事务内版本**（b459）。
+    ///
+    /// 与 `sys_tenant_domain::soft_delete_conn` 同族：审计留痕必须与业务写在**同一事务**，
+    /// 而 `revoke` 只会用 `self.base.db()` —— 在 `transaction(|txn| ...)` 里调它会拿到
+    /// **另一个连接**，于是吊销在事务外提交、审计在事务内：审计回滚时吊销已落库，
+    /// 产生"凭证已失效但查不到是谁吊销的"。本函数是同一段 SQL 的唯一实现。
+    pub async fn revoke_conn<C: sea_orm::ConnectionTrait>(
+        &self,
+        conn: &C,
+        pat_id: &str,
+        owner_user_id: Option<i64>,
+        tenant_scope: Option<i64>,
+    ) -> Result<u64, DbErr> {
         let mut update = SysPat::update_many()
             .col_expr(Column::Status, Expr::value("1"))
             .col_expr(
@@ -126,8 +156,44 @@ impl SysPatRepository {
         if let Some(t) = tenant_scope {
             update = update.filter(Column::TenantId.eq(t));
         }
-        let res = update.exec(self.base.db()).await?;
+        let res = update.exec(conn).await?;
         Ok(res.rows_affected)
+    }
+
+    /// 按主键查（带可选的属主/租户收敛）—— 审计要 before 快照，没有它就无从回答
+    /// "吊销了哪一个"（b459）。
+    pub async fn find_by_id_scoped(
+        &self,
+        pat_id: &str,
+        owner_user_id: Option<i64>,
+        tenant_scope: Option<i64>,
+    ) -> Result<Option<Model>, DbErr> {
+        let mut q = SysPat::find().filter(Column::PatId.eq(pat_id));
+        if let Some(uid) = owner_user_id {
+            q = q.filter(Column::UserId.eq(uid));
+        }
+        if let Some(t) = tenant_scope {
+            q = q.filter(Column::TenantId.eq(t));
+        }
+        q.one(self.base.db()).await
+    }
+
+    /// [`Self::find_by_id_scoped`] 的事务内版本。
+    pub async fn find_by_id_scoped_conn<C: sea_orm::ConnectionTrait>(
+        &self,
+        conn: &C,
+        pat_id: &str,
+        owner_user_id: Option<i64>,
+        tenant_scope: Option<i64>,
+    ) -> Result<Option<Model>, DbErr> {
+        let mut q = SysPat::find().filter(Column::PatId.eq(pat_id));
+        if let Some(uid) = owner_user_id {
+            q = q.filter(Column::UserId.eq(uid));
+        }
+        if let Some(t) = tenant_scope {
+            q = q.filter(Column::TenantId.eq(t));
+        }
+        q.one(conn).await
     }
 
     /// best-effort 更新最近使用时间

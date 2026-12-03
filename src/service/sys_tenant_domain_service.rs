@@ -520,6 +520,8 @@ impl SysTenantDomainService {
         // ② 同租户软删行复活：重置验证态与主域名标记（DNS 记录可能已改，必须重新验证），
         // 保留原主键与 create_*（审计按主键归并到同一条绑定历史）。
         if let Some(existing) = deleted_revivable {
+            // 审计的 before 快照（复活前的那一行），必须在 into() 消费前克隆
+            let existing_snapshot = existing.clone();
             let mut am: DomainActiveModel = existing.into();
             am.domain_type = Set(domain_type.to_string());
             am.is_primary = Set(Some(is_primary));
@@ -531,7 +533,44 @@ impl SysTenantDomainService {
             am.update_by = Set(Some(operator.to_string()));
             am.update_time = Set(Some(now));
             am.remark = Set(dto.remark.filter(|s| !s.trim().is_empty()));
-            let model = self.domain_repo.update(am).await?;
+            // b459：业务写与审计留痕**同事务**——分开写时业务已提交、审计失败就变成
+            // "有变更无留痕"，而这张表决定「哪个域名能进哪个租户」，事后必须答得出"谁绑的"。
+            let db = self.domain_repo.base().db().clone();
+            let repo = self.domain_repo.clone();
+            let audit_before = existing_snapshot.clone();
+            let operator_owned = operator.to_string();
+            let freed_for_audit = domain.clone();
+            let model = db
+                .transaction::<_, DomainModel, ServiceError>(|txn| {
+                    let repo = repo.clone();
+                    let am = am.clone();
+                    let audit_before = audit_before.clone();
+                    let operator_owned = operator_owned.clone();
+                    let freed_for_audit = freed_for_audit.clone();
+                    Box::pin(async move {
+                        let model = repo.base().update_conn(txn, am).await?;
+                        crate::service::sys_audit_change_service::audit_update(
+                            txn,
+                            "sys_tenant_domain",
+                            &model.domain_id.to_string(),
+                            &audit_before,
+                            &model,
+                            None,
+                            Some(operator_owned.as_str()),
+                        )
+                        .await?;
+                        let _ = freed_for_audit;
+                        Ok(model)
+                    })
+                })
+                .await
+                .map_err(|e| match e {
+                    sea_orm::TransactionError::Transaction(se) => se,
+                    sea_orm::TransactionError::Connection(db_err) => {
+                        tracing::error!("租户域名复活事务连接错误: {}", db_err);
+                        ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                    }
+                })?;
             let mut name_map = HashMap::new();
             name_map.insert(tenant.tenant_id, tenant.tenant_name);
             tracing::info!(
@@ -560,7 +599,37 @@ impl SysTenantDomainService {
             update_time: Set(Some(now)),
             remark: Set(dto.remark.filter(|s| !s.trim().is_empty())),
         };
-        let model = self.domain_repo.insert(am).await?;
+        // b459：同事务写审计（理由见复活分支）
+        let db = self.domain_repo.base().db().clone();
+        let repo = self.domain_repo.clone();
+        let operator_owned = operator.to_string();
+        let model = db
+            .transaction::<_, DomainModel, ServiceError>(|txn| {
+                let repo = repo.clone();
+                let am = am.clone();
+                let operator_owned = operator_owned.clone();
+                Box::pin(async move {
+                    let model = repo.base().insert_conn(txn, am).await?;
+                    crate::service::sys_audit_change_service::audit_insert(
+                        txn,
+                        "sys_tenant_domain",
+                        &model.domain_id.to_string(),
+                        &model,
+                        None,
+                        Some(operator_owned.as_str()),
+                    )
+                    .await?;
+                    Ok(model)
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("租户域名创建事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })?;
 
         let mut name_map = HashMap::new();
         name_map.insert(tenant.tenant_id, tenant.tenant_name);
@@ -659,7 +728,49 @@ impl SysTenantDomainService {
             // 那一次才写状态与发事件；并发后来者 affected=0 ⇒ 视为"已被别人处理"，跳过。
             .filter(DomainColumn::DomainId.eq(domain_id))
             .filter(DomainColumn::VerifyStatus.ne("1"));
-        let affected = upd.exec(self.domain_repo.base().db()).await?.rows_affected;
+        // b459：CAS 更新 + 审计留痕**同事务**。审计只在 `affected > 0` 时写：
+        // CAS 未命中意味着「并发者已完成迁移，本次什么都没改」，为它留一条
+        // "变更"痕迹会让审计面出现描述"无动作"的记录（比没有更难排障）。
+        let db = self.domain_repo.base().db().clone();
+        let verified_before = model.clone();
+        let operator_owned = operator.to_string();
+        let new_status_owned = new_status.to_string();
+        let affected = db
+            .transaction::<_, u64, ServiceError>(|txn| {
+                let upd = upd.clone();
+                let before = verified_before.clone();
+                let operator_owned = operator_owned.clone();
+                let new_status_owned = new_status_owned.clone();
+                Box::pin(async move {
+                    let affected = upd.exec(txn).await?.rows_affected;
+                    if affected > 0 {
+                        let mut after = before.clone();
+                        after.verify_status = Some(new_status_owned.clone());
+                        after.verified_at = if matched { Some(now) } else { None };
+                        after.update_by = Some(operator_owned.clone());
+                        after.update_time = Some(now);
+                        crate::service::sys_audit_change_service::audit_update(
+                            txn,
+                            "sys_tenant_domain",
+                            &after.domain_id.to_string(),
+                            &before,
+                            &after,
+                            None,
+                            Some(operator_owned.as_str()),
+                        )
+                        .await?;
+                    }
+                    Ok(affected)
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("租户域名验证事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })?;
 
         // 验证通过后该域名才可被解析 → 失效 host 缓存
         self.invalidate_domain_cache(&model.domain).await;
@@ -751,6 +862,23 @@ impl SysTenantDomainService {
             .exec(&txn)
             .await?;
 
+        // b459：主域名归属是**租户默认入口**的事实，必须在同事务内留痕
+        // （"谁把哪个域名设成了主入口"是事后唯一的归因线索）。
+        let mut after = model.clone();
+        after.is_primary = Some("0".to_string());
+        after.update_by = Some(operator.to_string());
+        after.update_time = Some(now);
+        crate::service::sys_audit_change_service::audit_update(
+            &txn,
+            "sys_tenant_domain",
+            &model.domain_id.to_string(),
+            &model,
+            &after,
+            None,
+            Some(operator),
+        )
+        .await?;
+
         txn.commit().await?;
 
         let updated = self
@@ -798,7 +926,41 @@ impl SysTenantDomainService {
         am.status = Set(Some(status.to_string()));
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(now));
-        self.domain_repo.update(am).await?;
+
+        // b459：启停直接决定该域名是否参与 host→tid 解析（停用 = 这条登录入口关掉），
+        // 与业务写同事务留痕；审计失败则整体回滚，不留"改了但查不到"的状态。
+        let db = self.domain_repo.base().db().clone();
+        let repo = self.domain_repo.clone();
+        let before = model.clone();
+        let operator_owned = operator.to_string();
+        db.transaction::<_, (), ServiceError>(|txn| {
+            let repo = repo.clone();
+            let am = am.clone();
+            let before = before.clone();
+            let operator_owned = operator_owned.clone();
+            Box::pin(async move {
+                let updated = repo.base().update_conn(txn, am).await?;
+                crate::service::sys_audit_change_service::audit_update(
+                    txn,
+                    "sys_tenant_domain",
+                    &updated.domain_id.to_string(),
+                    &before,
+                    &updated,
+                    None,
+                    Some(operator_owned.as_str()),
+                )
+                .await?;
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| match e {
+            sea_orm::TransactionError::Transaction(se) => se,
+            sea_orm::TransactionError::Connection(db_err) => {
+                tracing::error!("租户域名启停事务连接错误: {}", db_err);
+                ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+            }
+        })?;
 
         self.invalidate_domain_cache(&model.domain).await;
         Ok(model.tenant_id)
@@ -827,9 +989,43 @@ impl SysTenantDomainService {
         // 租户**级联软删**走 `sys_tenant_service::remove` 的批量语句，且刻意不改名——
         // 那是回收站语义（`restore` 会把域名一并恢复），两者不是同一种删除。
         let freed = crate::common::soft_delete_key::freed_key(&model.domain, domain_id, 255);
-        self.domain_repo
-            .soft_delete(domain_id, operator, &freed)
-            .await?;
+
+        // b459：删除域名绑定 = 拆掉一条登录入口，**必须**留痕（谁在什么时候放弃了这个域名）。
+        // 软删 + DELETE 留痕同事务：审计失败则整条删除回滚，不产生"域名已解绑但查不到"的窗口。
+        let db = self.domain_repo.base().db().clone();
+        let repo = self.domain_repo.clone();
+        let before = model.clone();
+        let operator_owned = operator.to_string();
+        let freed_owned = freed.clone();
+        db.transaction::<_, (), ServiceError>(|txn| {
+            let repo = repo.clone();
+            let before = before.clone();
+            let operator_owned = operator_owned.clone();
+            let freed_owned = freed_owned.clone();
+            Box::pin(async move {
+                repo.soft_delete_conn(txn, domain_id, &operator_owned, &freed_owned)
+                    .await?;
+                crate::service::sys_audit_change_service::audit_delete(
+                    txn,
+                    "sys_tenant_domain",
+                    &before.domain_id.to_string(),
+                    &before,
+                    None,
+                    Some(operator_owned.as_str()),
+                )
+                .await?;
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| match e {
+            sea_orm::TransactionError::Transaction(se) => se,
+            sea_orm::TransactionError::Connection(db_err) => {
+                tracing::error!("租户域名删除事务连接错误: {}", db_err);
+                ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+            }
+        })?;
+
         self.invalidate_domain_cache(&model.domain).await;
         // 状态迁移 `'1' → 已删`：该域名不再需要证书（接收端可据此吊销/清理）
         if model.verify_status.as_deref() == Some("1") {
@@ -1138,6 +1334,96 @@ mod tests {
         assert!(
             before.rfind("affected > 0").is_some(),
             "cert.issue 发射必须受 affected>0 约束（只有 CAS 迁移赢家发事件）"
+        );
+    }
+
+    /// b459 形状锁：`sys_tenant_domain` 的**每一个写方法**都必须留审计痕迹，
+    /// 且审计与业务写在**同一事务**内。
+    ///
+    /// 立的案（真机取证）：这张表决定「哪个域名能把请求路由进哪个租户」——
+    /// `resolve_tenant_id_by_domain` 被中间件直接消费，绑一个域名等于开一条登录入口。
+    /// 而它原有的 5 个写方法（add / verify / set_primary / change_status / remove）
+    /// **一条 `sys_audit_change` 都没有**（`SELECT DISTINCT table_name` 里没有这张表）。
+    /// 事后无法回答"这个域名是谁在什么时候绑上去的"，而这类变更正是最需要归因的。
+    ///
+    /// 为什么必须同事务：分开写时业务已提交、审计失败 ⇒ 有变更无留痕，
+    /// 恰是"查不到"的成因。所以判据同时验两件事——有 `audit_*`，且在 `transaction(` 内。
+    #[test]
+    fn every_write_method_audits_inside_its_transaction() {
+        let raw = include_str!("sys_tenant_domain_service.rs");
+        // 只看生产段（`#[cfg(test)]` 之后是测试，那里也会出现 audit_ 字样）
+        let prod = match raw.find("\n#[cfg(test)]\nmod tests {") {
+            Some(i) => &raw[..i],
+            None => raw,
+        };
+
+        // 写方法名（新增写方法时必须进这张表；漏登记 ⇒ 采集面塌陷断言会红）
+        const WRITE_METHODS: &[&str] = &[
+            "add_locked",
+            "verify",
+            "set_primary",
+            "change_status",
+            "remove",
+        ];
+
+        let mut checked = 0usize;
+        let mut missing: Vec<String> = Vec::new();
+        for name in WRITE_METHODS {
+            // 签名可能是 `    async fn X(` 或 `    pub async fn X(`
+            let needle = format!(" async fn {name}(");
+            let Some(at) = prod.find(&needle) else {
+                missing.push(format!("{name}: 找不到该写方法（名字改了要同步本判据）"));
+                continue;
+            };
+            // 函数体到下一个同级 `    pub async fn ` / `    async fn ` / 文件末尾
+            let rest = &prod[at + needle.len()..];
+            let end = ["\n    pub async fn ", "\n    async fn ", "\n    fn "]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            checked += 1;
+
+            let has_audit = body.contains("audit_insert(")
+                || body.contains("audit_update(")
+                || body.contains("audit_delete(");
+            if !has_audit {
+                missing.push(format!("{name}: 写方法没有调用 audit_*（变更无人归因）"));
+                continue;
+            }
+            // 审计必须在事务内。两种合法形态都认：
+            //   `db.transaction(|txn| ...)`（闭包式）
+            //   `let txn = self.db().begin().await?` + 末尾 `txn.commit()`（手动式，set_primary 用它）
+            let tx_at = body
+                .find("transaction::<")
+                .or_else(|| body.find(".begin()"));
+            let Some(tx_at) = tx_at else {
+                missing.push(format!(
+                    "{name}: 有审计但**不在事务内**（audit 失败时业务已提交 ⇒ 有变更无留痕）"
+                ));
+                continue;
+            };
+            let audit_at = ["audit_insert(", "audit_update(", "audit_delete("]
+                .iter()
+                .filter_map(|m| body.find(m))
+                .min()
+                .unwrap_or(usize::MAX);
+            if audit_at < tx_at {
+                missing.push(format!(
+                    "{name}: audit_* 出现在 transaction( 之前——它会在**事务外**执行"
+                ));
+            }
+        }
+
+        assert!(
+            checked >= 5,
+            "采集面塌陷：只扫到 {checked} 个写方法（本项目实有 5 个）——不是「全部合规」"
+        );
+        assert!(
+            missing.is_empty(),
+            "租户域名写方法必须同事务留痕：\n{}",
+            missing.join("\n")
         );
     }
 }
