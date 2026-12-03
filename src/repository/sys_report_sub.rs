@@ -124,6 +124,19 @@ impl SysReportSubRepository {
 
     /// 按 ID 列表逻辑删除（del_flag='2'）
     pub async fn soft_delete_by_ids(&self, sub_ids: &[i64]) -> Result<UpdateResult, DbErr> {
+        self.soft_delete_by_ids_conn(self.base.db(), sub_ids).await
+    }
+
+    /// [`Self::soft_delete_by_ids`] 的**事务内版本**（b468）。
+    ///
+    /// 审计留痕必须与业务写同事务（原方法只用 `self.base.db()`，在
+    /// `transaction(|txn| ...)` 里调用会另开连接）。同一段 SQL 的唯一实现。
+    /// 保留 `soft_delete_time::deleted_at_expr()`（b456 立的"软删必须同时写删除时刻"）。
+    pub async fn soft_delete_by_ids_conn<C: sea_orm::ConnectionTrait>(
+        &self,
+        conn: &C,
+        sub_ids: &[i64],
+    ) -> Result<UpdateResult, DbErr> {
         SysReportSub::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::SubId.is_in(sub_ids.to_vec()))
@@ -131,7 +144,7 @@ impl SysReportSubRepository {
                 Column::UpdateTime,
                 crate::common::soft_delete_time::deleted_at_expr(),
             )
-            .exec(self.base.db())
+            .exec(conn)
             .await
     }
 

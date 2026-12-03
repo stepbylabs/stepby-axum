@@ -558,6 +558,20 @@ impl ScimGroupService {
                     let group = am.insert(txn).await.map_err(db_err_500)?;
                     // b323：M 成员一条 insert_many（存在性/租户校验已在 parse_member_ids 批量完成）
                     insert_members_batch(txn, group.group_id, &member_ids, now).await?;
+                    // b468：新建 SCIM 组 = 建立一个新的"身份集合"，IdP 后续可通过
+                    // 成员变更间接改变谁能访问什么。必须留痕。
+                    // 域差异：本服务错误类型是 `ScimError`，审计的 DbErr 走既有
+                    // `db_err_500` 映射（与业务写同一条出口，不新增分支）。
+                    crate::service::sys_audit_change_service::audit_insert(
+                        txn,
+                        "sys_scim_group",
+                        &group.group_id.to_string(),
+                        &group,
+                        None,
+                        Some("scim"),
+                    )
+                    .await
+                    .map_err(db_err_500)?;
                     // role 组：按当前绑定（空）授权——新建组无绑定，仅落成员关系。
                     Ok(group)
                 })
@@ -618,6 +632,8 @@ impl ScimGroupService {
         // `tenant_allowed`，平台凭据（tid=0）可操作租户组，此时两侧不同源。
         let member_ids = self.parse_member_ids(body, m.tenant_id).await?;
         let now = crate::common::datetime::now_naive();
+        // b468：审计 before 快照（闭包内不能借用外层 m）
+        let m_for_audit = m.clone();
 
         let updated = self
             .db()
@@ -630,6 +646,19 @@ impl ScimGroupService {
                     let group = am.update(txn).await.map_err(db_err_500)?;
                     diff_members(txn, group.group_id, &group.mapping_type, &member_ids, now)
                         .await?;
+                    // b468：PUT 是**全量覆盖**成员集合（diff 会增删授权）⇒ 一次请求可
+                    // 大范围改变"谁能访问什么"。必须留痕（审计含成员变更后的组行）。
+                    crate::service::sys_audit_change_service::audit_update(
+                        txn,
+                        "sys_scim_group",
+                        &group.group_id.to_string(),
+                        &m_for_audit,
+                        &group,
+                        None,
+                        Some("scim"),
+                    )
+                    .await
+                    .map_err(db_err_500)?;
                     Ok(group)
                 })
             })
@@ -659,6 +688,8 @@ impl ScimGroupService {
             .clone();
 
         // 解析目标状态（在同一事务内按序应用）
+        // b468：审计 before 快照（闭包内不能借用外层 m）
+        let m_for_audit = m.clone();
         let updated = self
             .db()
             .transaction::<_, GroupModel, ScimError>(|txn| {
@@ -760,6 +791,19 @@ impl ScimGroupService {
                             }
                         }
                     }
+                    // b468：PATCH 可增删成员（逐成员授权/撤销）⇒ 改"谁能访问什么"。
+                    // before 用进入循环前的那一份（`current` 已被各 op 就地修改）。
+                    crate::service::sys_audit_change_service::audit_update(
+                        txn,
+                        "sys_scim_group",
+                        &current.group_id.to_string(),
+                        &m_for_audit,
+                        &current,
+                        None,
+                        Some("scim"),
+                    )
+                    .await
+                    .map_err(db_err_500)?;
                     let mut am: GroupAM = current.clone().into();
                     am.update_time = Set(Some(now));
                     let group = am.update(txn).await.map_err(db_err_500)?;
@@ -1157,10 +1201,24 @@ impl ScimGroupService {
         // 并发中的授权写入仍可能落一条"属于已删组"的 `scim:` 授权，而该行引用有效
         // role_id/user_id，读侧一致性检查不会丢弃它 ⇒ 已删组的权限仍在生效。
         let _rbac_guard = self.lock_rbac_bind().await?;
+        // b468：删组会撤销该组 source 的全部授权（`sys_user_role` / `sys_user_dept`
+        // 里 `source='scim:{gid}'` 的行）—— 这直接让一批用户**失去权限**。
+        // 必须先取 before 快照（teardown 之后行已软删）。
+        let before = self.find_active(group_id).await?;
         self.db()
             .transaction::<_, (), ScimError>(|txn| {
                 Box::pin(async move {
                     teardown_group(txn, group_id).await?;
+                    crate::service::sys_audit_change_service::audit_delete(
+                        txn,
+                        "sys_scim_group",
+                        &before.group_id.to_string(),
+                        &before,
+                        None,
+                        Some("scim"),
+                    )
+                    .await
+                    .map_err(db_err_500)?;
                     Ok(())
                 })
             })

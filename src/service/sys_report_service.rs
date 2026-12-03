@@ -602,7 +602,39 @@ impl SysReportService {
             del_flag: Set("0".to_string()),
             ..Default::default()
         };
-        let model = self.report_repo.insert(am).await?;
+        // b468：报表定义决定「谁能看到哪些统计口径的数据」。
+        // 报表可跨表聚合 ⇒ 改 config（数据集/筛选）等于绕过行级数据权限取数。
+        // 新增事务（原实现直接 insert）。
+        let db = self.report_repo.base().db().clone();
+        let repo = self.report_repo.clone();
+        let operator_owned = operator.to_string();
+        let model = db
+            .transaction::<_, SysReportModel, ServiceError>(|txn| {
+                let repo = repo.clone();
+                let am = am.clone();
+                let operator_owned = operator_owned.clone();
+                Box::pin(async move {
+                    let saved = repo.base().insert_conn(txn, am).await?;
+                    crate::service::sys_audit_change_service::audit_insert(
+                        txn,
+                        "sys_report",
+                        &saved.report_id.to_string(),
+                        &saved,
+                        None,
+                        Some(operator_owned.as_str()),
+                    )
+                    .await?;
+                    Ok(saved)
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!(error = %db_err, "报表定义创建事务连接错误");
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })?;
         Ok(model)
     }
 
@@ -627,6 +659,8 @@ impl SysReportService {
             )));
         }
 
+        // b468：审计 before 快照必须在 into() 消耗前克隆
+        let before_report = existing.clone();
         let mut am: SysReportActiveModel = existing.into();
         am.report_code = Set(dto.report_code);
         am.report_name = Set(dto.report_name);
@@ -640,7 +674,39 @@ impl SysReportService {
         am.create_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(now_naive()));
 
-        let model = self.report_repo.update(am).await?;
+        // b468：改 config = 改取数口径（可绕过行级数据权限）。新增事务。
+        let db = self.report_repo.base().db().clone();
+        let repo = self.report_repo.clone();
+        let operator_owned = operator.to_string();
+        let model = db
+            .transaction::<_, SysReportModel, ServiceError>(|txn| {
+                let repo = repo.clone();
+                let am = am.clone();
+                let before = before_report.clone();
+                let operator_owned = operator_owned.clone();
+                Box::pin(async move {
+                    let saved = repo.base().update_conn(txn, am).await?;
+                    crate::service::sys_audit_change_service::audit_update(
+                        txn,
+                        "sys_report",
+                        &saved.report_id.to_string(),
+                        &before,
+                        &saved,
+                        None,
+                        Some(operator_owned.as_str()),
+                    )
+                    .await?;
+                    Ok(saved)
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!(error = %db_err, "报表定义更新事务连接错误");
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })?;
         Ok(model)
     }
 
@@ -689,6 +755,7 @@ impl SysReportService {
             })
             .collect();
         let sub_repo = self.sub_repo.clone();
+        let existing_for_audit = existing.clone();
         let now = crate::common::datetime::now_naive();
         self.report_repo
             .base()
@@ -717,6 +784,19 @@ impl SysReportService {
                             .exec(txn)
                             .await?;
                     }
+                    // b468：删报表定义 = 该报表不再可用（且级联软删全部订阅）。
+                    // 逐行留痕，快照用上面已取回的 `existing`。
+                    for r in &existing_for_audit {
+                        crate::service::sys_audit_change_service::audit_delete(
+                            txn,
+                            "sys_report",
+                            &r.report_id.to_string(),
+                            r,
+                            None,
+                            None,
+                        )
+                        .await?;
+                    }
                     Ok(())
                 }
                 .boxed()
@@ -735,11 +815,44 @@ impl SysReportService {
         crate::common::yn_status::ensure_yn_status("status", Some(&dto.status))?;
         let existing = self.get_report_by_id(dto.report_id, operator_tid).await?;
         if existing.status == dto.status {
+            // 状态未变 ⇒ 什么都没做，不留痕（避免描述"无动作"的记录）
             return Ok(());
         }
-        self.report_repo
-            .update_status(dto.report_id, &dto.status)
-            .await?;
+        // b468：启停决定该报表是否可查。新增事务（原 update_status 无事务）。
+        let before_report = existing.clone();
+        let db = self.report_repo.base().db().clone();
+        let repo = self.report_repo.clone();
+        let rid = dto.report_id;
+        let status = dto.status.clone();
+        db.transaction::<_, (), ServiceError>(|txn| {
+            let repo = repo.clone();
+            let before = before_report.clone();
+            let status = status.clone();
+            Box::pin(async move {
+                repo.update_status_conn(txn, rid, &status).await?;
+                let mut after = before.clone();
+                after.status = status;
+                crate::service::sys_audit_change_service::audit_update(
+                    txn,
+                    "sys_report",
+                    &rid.to_string(),
+                    &before,
+                    &after,
+                    None,
+                    None,
+                )
+                .await?;
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| match e {
+            sea_orm::TransactionError::Transaction(se) => se,
+            sea_orm::TransactionError::Connection(db_err) => {
+                tracing::error!(error = %db_err, "报表启停事务连接错误");
+                ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+            }
+        })?;
         Ok(())
     }
 
@@ -845,7 +958,39 @@ impl SysReportService {
             del_flag: Set("0".to_string()),
             ..Default::default()
         };
-        let model = self.sub_repo.insert(am).await?;
+        // b468：订阅 = 把报表内容**定期发给指定人**。改 receive_email 等于
+        // 把租户数据外流到任意外部邮箱（常设通道，不是一次性动作）。必须留痕。
+        // 新增事务（原实现直接 insert）。
+        let db = self.sub_repo.base().db().clone();
+        let repo = self.sub_repo.clone();
+        let operator_owned = operator.to_string();
+        let model = db
+            .transaction::<_, SysReportSubModel, ServiceError>(|txn| {
+                let repo = repo.clone();
+                let am = am.clone();
+                let operator_owned = operator_owned.clone();
+                Box::pin(async move {
+                    let saved = repo.base().insert_conn(txn, am).await?;
+                    crate::service::sys_audit_change_service::audit_insert(
+                        txn,
+                        "sys_report_sub",
+                        &saved.sub_id.to_string(),
+                        &saved,
+                        None,
+                        Some(operator_owned.as_str()),
+                    )
+                    .await?;
+                    Ok(saved)
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!(error = %db_err, "报表订阅创建事务连接错误");
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })?;
         Ok(model)
     }
 
@@ -869,6 +1014,8 @@ impl SysReportService {
         .await?;
 
         let existing = self.get_sub_by_id(dto.sub_id, operator_tid).await?;
+        // b468：审计 before 快照必须在 into() 消耗前克隆
+        let before_sub = existing.clone();
         let mut am: SysReportSubActiveModel = existing.into();
         am.report_id = Set(dto.report_id);
         am.sub_name = Set(dto.sub_name);
@@ -885,7 +1032,40 @@ impl SysReportService {
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(now_naive()));
 
-        let model = self.sub_repo.update(am).await?;
+        // b468：改 receive_email / cron = 改"数据定期发到哪里、多久发一次"。
+        // 这是数据外流通道的核心参数。新增事务。
+        let db = self.sub_repo.base().db().clone();
+        let repo = self.sub_repo.clone();
+        let operator_owned = operator.to_string();
+        let model = db
+            .transaction::<_, SysReportSubModel, ServiceError>(|txn| {
+                let repo = repo.clone();
+                let am = am.clone();
+                let before = before_sub.clone();
+                let operator_owned = operator_owned.clone();
+                Box::pin(async move {
+                    let saved = repo.base().update_conn(txn, am).await?;
+                    crate::service::sys_audit_change_service::audit_update(
+                        txn,
+                        "sys_report_sub",
+                        &saved.sub_id.to_string(),
+                        &before,
+                        &saved,
+                        None,
+                        Some(operator_owned.as_str()),
+                    )
+                    .await?;
+                    Ok(saved)
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!(error = %db_err, "报表订阅更新事务连接错误");
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })?;
         Ok(model)
     }
 
@@ -916,7 +1096,40 @@ impl SysReportService {
                 "error.common.forbidden"
             )));
         }
-        self.sub_repo.soft_delete_by_ids(&sub_ids).await?;
+        // b468：删订阅 ⇒ 停止"定期把报表发出去"。逐行留痕，快照用已取回的 existing。
+        // 新增事务（原实现直接 soft_delete_by_ids，无事务）。
+        let db = self.sub_repo.base().db().clone();
+        let repo = self.sub_repo.clone();
+        let existing_for_audit = existing.clone();
+        let ids_for_tx = sub_ids.clone();
+        db.transaction::<_, (), ServiceError>(|txn| {
+            let repo = repo.clone();
+            let existing = existing_for_audit.clone();
+            let ids = ids_for_tx.clone();
+            Box::pin(async move {
+                repo.soft_delete_by_ids_conn(txn, &ids).await?;
+                for sub_row in &existing {
+                    crate::service::sys_audit_change_service::audit_delete(
+                        txn,
+                        "sys_report_sub",
+                        &sub_row.sub_id.to_string(),
+                        sub_row,
+                        None,
+                        None,
+                    )
+                    .await?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| match e {
+            sea_orm::TransactionError::Transaction(se) => se,
+            sea_orm::TransactionError::Connection(db_err) => {
+                tracing::error!(error = %db_err, "报表订阅删除事务连接错误");
+                ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+            }
+        })?;
         Ok(())
     }
 

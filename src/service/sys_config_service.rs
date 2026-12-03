@@ -853,7 +853,45 @@ impl SysConfigService {
             ..Default::default()
         };
 
-        let model = self.config_repo.insert(am).await?;
+        // b468：新增参数必须留痕（与 edit_config 同一口径：业务写 + 审计同事务）。
+        //
+        // 为什么这条直到现在才补上：`edit_config` 早在接入排敏时有了审计，
+        // 而 `add_config` 一直没纳入任何形状锁 —— 逐文件形状锁只检查它"登记过"的方法，
+        // 旧代码里没登记的那些是盲区。台账的动作覆盖检查（方向 2b）把它扫出来了。
+        let config_repo = self.config_repo.clone();
+        let model = self
+            .config_repo
+            .base()
+            .db()
+            .transaction::<_, SysConfigModel, sea_orm::DbErr>(|txn| {
+                let am = am.clone();
+                let operator_owned = operator.to_string();
+                async move {
+                    let model = config_repo.base().insert_conn(txn, am).await?;
+                    let after =
+                        crate::common::audit_snapshot::snapshot_or_null(&model, "add_config");
+                    let audit_operator =
+                        crate::service::sys_audit_change_service::resolve_operator(
+                            txn,
+                            None, // add_config 签名仅携带操作人用户名，ID 由回查补齐
+                            Some(operator_owned.as_str()),
+                        )
+                        .await;
+                    crate::service::sys_audit_change_service::record_change(
+                        txn,
+                        "sys_config",
+                        &model.config_id.to_string(),
+                        crate::service::sys_audit_change_service::ACTION_INSERT,
+                        None,
+                        Some(after),
+                        audit_operator,
+                    )
+                    .await?;
+                    Ok(model)
+                }
+                .boxed()
+            })
+            .await?;
         // 失效对应缓存层：平台行 → def 层；租户行 → 该租户覆盖层
         self.invalidate_tenant_cache(model.tenant_id, &model.config_key)
             .await;

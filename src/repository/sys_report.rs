@@ -181,13 +181,27 @@ impl SysReportRepository {
 
     /// 更新状态（status='0'/'1'）
     pub async fn update_status(&self, report_id: i64, status: &str) -> Result<UpdateResult, DbErr> {
+        self.update_status_conn(self.base.db(), report_id, status)
+            .await
+    }
+
+    /// [`Self::update_status`] 的**事务内版本**（b468）。
+    ///
+    /// 审计留痕必须与业务写同事务（原方法只用 `self.base.db()`，在
+    /// `transaction(|txn| ...)` 里调用会另开连接）。同一段 SQL 的唯一实现。
+    pub async fn update_status_conn<C: sea_orm::ConnectionTrait>(
+        &self,
+        conn: &C,
+        report_id: i64,
+        status: &str,
+    ) -> Result<UpdateResult, DbErr> {
         SysReport::update_many()
             .col_expr(
                 Column::Status,
                 sea_orm::sea_query::Expr::value(status.to_string()),
             )
             .filter(Column::ReportId.eq(report_id))
-            .exec(self.base.db())
+            .exec(conn)
             .await
     }
 }
