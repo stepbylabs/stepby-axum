@@ -1959,8 +1959,11 @@ impl AuthService {
             crate::config::settings::RegisterTenantFrom::Host => tenant_id.unwrap_or(0),
             crate::config::settings::RegisterTenantFrom::Platform => 0,
         };
+        // 自助注册：此刻账号尚未创建，操作人 user_id 还不存在 ⇒ 传 None。
+        // 这是**语义正确**的 None，不是"忘了传"——`operator_name` 记 "register"
+        // 已足以回答「这个账号是谁建的（他本人）」。判据的白名单要求逐条登记。
         self.user_service
-            .add_user(add_dto, "register", operator_tid)
+            .add_user(add_dto, "register", operator_tid, None)
             .await?;
 
         Ok(())

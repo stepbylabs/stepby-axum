@@ -393,7 +393,7 @@ async fn test_b225_import_resolves_tenant_and_dept_scope() {
         remark: None,
     };
     let created = svc
-        .add_user(dto, "tester", 9053)
+        .add_user(dto, "tester", 9053, None)
         .await
         .expect("租户管理员创建不选主部门的用户必须可用（主部门非必填）");
     assert_eq!(

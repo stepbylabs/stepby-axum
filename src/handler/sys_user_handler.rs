@@ -551,7 +551,12 @@ pub async fn add(
 ) -> Result<AjaxResult<serde_json::Value>, AppError> {
     let user = state
         .user_service
-        .add_user(dto, operator.username(), operator.tenant_id())
+        .add_user(
+            dto,
+            operator.username(),
+            operator.tenant_id(),
+            operator.user_id_i64().ok(),
+        )
         .await?;
     // Webhook 事件目录（开放域）：新增事务已提交，派发 user.created（火后即忘，失败仅留日志）
     // P0 跨租户修复：tenant_id 取事件主体（新用户）租户（与 payload tenantId 同源）

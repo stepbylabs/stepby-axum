@@ -235,7 +235,12 @@ pub async fn add(
 ) -> Result<AjaxResult<serde_json::Value>, AppError> {
     let role = state
         .role_service
-        .add_role(dto, operator.username(), operator.tenant_id())
+        .add_role(
+            dto,
+            operator.username(),
+            operator.tenant_id(),
+            operator.user_id_i64().ok(),
+        )
         .await?;
     // Webhook 事件目录（开放域）：新增事务已提交，派发 role.created
     // P0 跨租户修复：tenant_id 取事件主体（新角色）租户（与 payload tenantId 同源）
@@ -293,7 +298,12 @@ pub async fn edit(
     let target_role_id = dto.role_id;
     state
         .role_service
-        .edit_role(dto, operator.username(), operator.tenant_id())
+        .edit_role(
+            dto,
+            operator.username(),
+            operator.tenant_id(),
+            operator.user_id_i64().ok(),
+        )
         .await?;
     // Webhook 事件目录（开放域）：编辑事务已提交，派发 role.updated
     // b198 跨租户修复：tenant_id 与 payload tenantId 同源取事件主体（目标角色）租户
@@ -375,7 +385,12 @@ pub async fn remove(
     let deleted_role_ids = role_ids.clone();
     state
         .role_service
-        .delete_roles(role_ids, operator.username(), operator.tenant_id())
+        .delete_roles(
+            role_ids,
+            operator.username(),
+            operator.tenant_id(),
+            operator.user_id_i64().ok(),
+        )
         .await?;
     // Webhook 事件目录（开放域）：删除事务已提交，派发 role.deleted（含批量 ID 列表）
     // b198 跨租户修复：tenant_id 与 payload tenantId 同源取事件主体（被删角色）租户

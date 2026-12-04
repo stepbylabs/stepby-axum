@@ -215,6 +215,7 @@ pub async fn update_table(
 )]
 pub async fn delete_table(
     State(state): State<Arc<AppState>>,
+    operator: Operator,
     Path(table_ids): Path<String>,
 ) -> Result<AjaxResult<()>, AppError> {
     let ids: Vec<i64> = parse_id_list::<i64>(&table_ids)?;
@@ -230,7 +231,13 @@ pub async fn delete_table(
             max = crate::common::constants::MAX_BATCH_DELETE_SIZE
         )));
     }
-    state.gen_table_service.delete_tables(ids).await?;
+    // b470：把操作人透传给服务层——审计要答「谁删了这张表配置」，
+    // 而此前的 `delete_tables(ids)` 连 user_id 都拿不到，真机 363 条 DELETE
+    // 全是 operator 两列 NULL。
+    state
+        .gen_table_service
+        .delete_tables(ids, operator.user_id_i64().ok(), Some(operator.username()))
+        .await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.delete")))
 }
 

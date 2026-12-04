@@ -1201,7 +1201,13 @@ impl SysWebHookService {
     /// E1-e：日志清理不再 `let _` 吞错——原实现中推送记录删除失败会被静默忽略，
     /// 出现「配置已删但日志残留」的不一致；现把日志清理与配置软删纳入同一事务，
     /// 任一步失败整体回滚（与 delete_user / remove 租户的原子事务模式一致）。
-    pub async fn remove(&self, ids: Vec<i64>, operator_tid: i64) -> Result<(), ServiceError> {
+    pub async fn remove(
+        &self,
+        ids: Vec<i64>,
+        operator_tid: i64,
+        operator_uid: Option<i64>,
+        operator_name: Option<&str>,
+    ) -> Result<(), ServiceError> {
         if ids.is_empty() {
             return Ok(());
         }
@@ -1240,20 +1246,33 @@ impl SysWebHookService {
             .collect();
         let log_repo = self.log_repo.clone();
         let hook_repo = self.hook_repo.clone();
+        // `operator_name: Option<&str>` 不能跨进 `'static` 闭包 ⇒ 提前转 owned。
+        let operator_name_owned = operator_name.map(str::to_string);
         self.db
             .transaction::<_, (), sea_orm::DbErr>(|txn| {
                 let before_snapshots = before_snapshots.clone();
+                let operator_name_owned = operator_name_owned.clone();
                 async move {
                     // 级联清理推送记录（物理删，历史审计走操作日志）
                     log_repo.delete_by_hook_ids_conn(txn, &ids).await?;
                     // 配置软删
                     hook_repo.soft_delete_by_ids_conn(txn, &ids).await?;
 
-                    // 审计合规域：DELETE 变更留痕（逐条；同事务提交/回滚。
-                    // remove 签名无操作人信息，操作人两列留空（列可空））
+                    // 审计合规域：DELETE 变更留痕（逐条；同事务提交/回滚）。
+                    //
+                    // b470：原注释写「remove 签名无操作人信息，操作人两列留空」——
+                    // 而 handler 明明拿到了 `Operator`（含 user_id / username）。
+                    // 真机 1128 条 DELETE **全部** operator 两列为 NULL，说明这条
+                    // 路径删掉一个"把内部事件推给外部地址"的 WebHook 之后，
+                    // **查不出是谁删的**。审计的目的就是答"谁改了什么"，答不出"谁"
+                    // 等于没留痕。现在由调用方把操作人透传下来。
                     let audit_operator =
-                        crate::service::sys_audit_change_service::resolve_operator(txn, None, None)
-                            .await;
+                        crate::service::sys_audit_change_service::resolve_operator(
+                            txn,
+                            operator_uid,
+                            operator_name_owned.as_deref(),
+                        )
+                        .await;
                     for (h, before) in existing.iter().zip(before_snapshots) {
                         crate::service::sys_audit_change_service::record_change(
                             txn,

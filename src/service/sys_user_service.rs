@@ -2032,6 +2032,7 @@ impl SysUserService {
         mut dto: UserAddDto,
         operator: &str,
         operator_tid: i64,
+        operator_uid: Option<i64>,
     ) -> Result<SysUserModel, ServiceError> {
         // b370：身份字段先归一化（去首尾空白/零宽），**再**进 garde——顺序反了等于按
         // 未归一化值判长度：`"  "` 长度 2 会通过 `min = 2`，建出列表里看不见的账号；
@@ -2199,7 +2200,7 @@ impl SysUserService {
                     let audit_operator =
                         crate::service::sys_audit_change_service::resolve_operator(
                             txn,
-                            None, // add_user 签名仅携带操作人用户名，ID 由回查补齐
+                            operator_uid,
                             Some(operator_owned.as_str()),
                         )
                         .await;

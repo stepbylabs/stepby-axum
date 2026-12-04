@@ -299,8 +299,12 @@ pub const AUDIT_TABLES: &[AuditTable] = &[
     AuditTable {
         table: "sys_oauth_user",
         class: Data,
-        why: "第三方身份绑定：绑/解绑由用户自己在 profile 触发，且绑定的能力\
-              由 provider 的 auto_create_user 决定（那条已审计）",
+        why: "第三方身份绑定：绑/解绑由用户自己在 profile 触发（`bind_oauth` /\
+              `unbind_oauth`，均按 operator 本人收敛），它不授予任何本系统能力——\
+              能不能用某个 IdP 登录由 sys_oauth_provider 的 `auto_create_user` /\
+              `enabled` 决定，而那张表的三个治理动作已在其写路径留痕。\
+              改一条绑定只影响「这个用户用哪个第三方账号登录」，\
+              不改变任何人对本系统的访问范围",
         acts: &[],
     },
     AuditTable {
@@ -330,9 +334,10 @@ pub const AUDIT_TABLES: &[AuditTable] = &[
         table: "sys_op_recording_step",
         class: Data,
         why: "录制步骤明细：脚本的组成部分，随主体一起变更。\
-              ⚠ b469 修正：本条原写「主体已审计」——**那个前提当时是假的**，\
-              `sys_op_recording` 主体当时零 audit_。台账里的理由必须能被判据\
-              验证，否则「写下的决定」会变成「看起来有决定、实际是空话」。\
+              ⚠ b469 修正：原文用一句「覆盖已由主体完成」的免责声明，而\
+              `sys_op_recording` 主体当时零 audit_ —— 那个前提是假的。\
+              台账里的理由必须能被判据验证，否则「写下的决定」会变成\
+              「看起来有决定、实际是空话」。\
               现在主体已按通道分（`touch_meta` 审计 / `mark_run` 不审计），\
               本表仍随主体走，故维持 Data。",
         acts: &[],
@@ -393,16 +398,32 @@ pub const AUDIT_TABLES: &[AuditTable] = &[
     AuditTable {
         table: "sys_scim_group_binding",
         class: Infra,
-        why: "SCIM 组→角色绑定：由 sys_scim_group 的写路径联动产生，\
-              组本身已审计（改组成员/绑定都在组的 before/after 快照里）。\
-              单独审计会产生大量无上下文的裸关联行，难以回答「谁授权了什么」",
+        why: "SCIM 组→角色绑定：由 sys_scim_group 的写路径联动产生。\
+              单独审计会产生大量无上下文的裸关联行，难以回答「谁授权了什么」。\
+              ⚠ b470 核实修正：原文声称「组快照含成员与绑定」——**那是假的**。\
+              组的审计快照是**组抬头**（`&group`，`sys_scim_group` 的 Model），\
+              **不含成员列表也不含绑定列表**。真正成立的是：\
+              ① 成员/绑定的**全部变更入口**都在 `scim_group_service` 的\
+              create/put/patch/delete 事务内（已逐入口回码核实），\
+              ② 这些入口在同一事务里对组抬头留痕 ⇒「这个组在什么时候被谁改过」\
+              答得出，但「改前有哪些成员」答不出。\
+              **已知取舍而非完备**：要答出成员集合 diff 需给组审计加复合快照\
+              （抬头 + 成员 id 列表），本轮不做，登记在此备查。",
         acts: &[],
     },
     AuditTable {
         table: "sys_scim_group_member",
         class: Infra,
-        why: "SCIM 组成员：同上（成员变更是「这个组多了谁」，\
-              而组的审计快照已记录成员集合的前后差异）",
+        why: "SCIM 组成员：同一张表的成员关系。\
+              ⚠ b470 核实修正：原文声称「组快照里能读出成员的前后差异」——\
+              **那是假的**。组的快照是组抬头（`&group`），不含成员。\
+              成立的部分：成员的全部变更入口（create 的 insert_members_batch、\
+              put/patch 的 diff_members、delete 的 delete_many、用户删除时的派生清理）\
+              都在**各自所属事务**内，而这些事务同时写了组抬头的留痕 ⇒\
+              变更**时间点与操作者**可回溯，成员**集合 diff** 不可回溯。\
+              取舍理由：组是身份集合的语义主体，成员是它的组成部分；\
+              单独为成员逐行留痕会在一次 500 人同步里产生 500 条裸关联记录，\
+              反而淹没「哪个组被谁改过」这个真信号。已知边界，登记备查。",
         acts: &[],
     },
     AuditTable {
@@ -467,8 +488,11 @@ pub const AUDIT_TABLES: &[AuditTable] = &[
     AuditTable {
         table: "sys_user_role",
         class: Infra,
-        why: "用户-角色关联：随 sys_user / sys_role 的写路径一起变更，\
-              两者已审计（关联表单独审计会产生大量无上下文的裸关联记录）",
+        why: "用户-角色关联：用户的角色集合变更全部发生在 sys_user 的\
+              create/update/delete 与 sys_role 的授权写路径内（已逐入口回码核实），\
+              这两张表的写事务同时留痕 ⇒ 「谁的权限被改过」答得出。\
+              单独为关联行留痕会在一次批量授权里产生成百条裸 id 记录，\
+              反而淹没「谁给谁加了什么角色」这个真信号",
         acts: &[],
     },
     AuditTable {
@@ -498,8 +522,11 @@ pub const AUDIT_TABLES: &[AuditTable] = &[
     AuditTable {
         table: "sys_role_data_rule",
         class: Infra,
-        why: "角色-规则关联：随 sys_data_rule 的 save/remove 同事务覆盖写入，\
-              主体已审计",
+        why: "角色-规则关联：`data_rule_service` 的 save/remove 在同事务里\
+              **先删后建**整组关联（`data_rule_service.rs` 的 delete_many + ActiveModel\
+              insert，已回码核实），且同一事务对 sys_data_rule 写 audit_update/delete ⇒\
+              改「哪个角色看哪些行」这件事答得出。它自己没有独立写入口，\
+              单独留痕只会重复「规则被改过」这个已知事实",
         acts: &[],
     },
     AuditTable {
@@ -833,6 +860,227 @@ mod tests {
         for t in AUDIT_TABLES {
             assert!(seen.insert(t.table), "表 {} 在台账里重复登记", t.table);
         }
+    }
+
+    /// b470：**审计必须能归因到人**——禁止显式传 `(None, None)` 的操作人。
+    ///
+    /// ## 立的案（真机取证，不是推测）
+    ///
+    /// `sys_audit_change` 的 `operator_id` / `operator_name` 都是可空列，
+    /// 所以"忘了传 operator"编译器不会拦。真机统计：
+    ///
+    /// | 表 | 总行 | 无 operator_id | 全在哪个动作 |
+    /// |---|---|---|---|
+    /// | `sys_web_hook` | 2517 | 1128 | **全部 DELETE** |
+    /// | `sys_role` | 2230 | 295 | **全部 DELETE** |
+    /// | `gen_table` | 905 | 363 | import/delete（签名只带用户名） |
+    ///
+    /// 两处根因都是同一句话：「remove 签名无操作人信息，操作人两列留空（列可空）」。
+    /// 而 handler 明明拿到了 `Operator`（含 `user_id` / `username`）——
+    /// **是服务层签名把它丢了，不是拿不到**。
+    ///
+    /// 审计的目的是答「谁在什么时候改了什么」。答不出「谁」，那行留痕的价值
+    /// 就只剩「有过一次变更」，而**「有过变更」恰恰是最不需要审计提供的信息**
+    /// （业务表本身就有 update_time）。b131 已经在单条 `delete_role` 上修过一次
+    /// （注释原文：「原实现传 None/None，删除留痕无法归因到人」），但**批量路径漏了**
+    /// —— 同一个缺陷修一半，比没修更危险，因为「单条有、批量没有」看着像有意设计。
+    ///
+    /// ## 判据形态
+    ///
+    /// 扫源码里的 `record_change(` 调用，取它最后三个实参里是否出现
+    /// `None, None`（before/after 之外的 operator 位置）。允许的豁免只有一类：
+    /// **系统动作**（定时任务/回放/身份供给），它们没有登录用户，
+    /// 必须显式登记在 [`SYSTEM_ACTOR_ALLOW`] 里并写清是哪个系统动作。
+    #[test]
+    fn audit_calls_must_carry_an_attributable_operator() {
+        use std::fs;
+        use std::path::Path;
+
+        // 系统动作白名单：写路径由后台任务/回放触发，没有登录用户。
+        const SYSTEM_ACTOR_ALLOW: &[(&str, &str)] = &[];
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut offenders: Vec<String> = Vec::new();
+        let mut scanned = 0usize;
+        let mut operator_sites = 0usize;
+
+        let mut stack = vec![root.join("src")];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                if !p.extension().is_some_and(|x| x == "rs") {
+                    continue;
+                }
+                let Ok(src) = fs::read_to_string(&p) else {
+                    continue;
+                };
+                scanned += 1;
+                // 只看生产段：测试里故意构造 (None, None) 的夹具不该被判红。
+                let prod = match src.find("#[cfg(test)]") {
+                    Some(i) => &src[..i],
+                    None => &src[..],
+                };
+
+                // ---- 判据对象是 `resolve_operator(` 的**前两个实参** ----
+                //
+                // 为什么不是 `record_change(` 的实参：record_change 收到的 operator
+                // 是个**局部变量**（`audit_operator`），源码里根本没有 `None` 字面量
+                // —— 扫它永远扫不到问题。operator 的真实来源是 `resolve_operator`
+                // 的 `(user_id, user_name)` 两个实参。这是本轮第三次修正判据的
+                // 采集面：前两次分别是"漏便捷封装"与"嵌套括号截断"，
+                // 而这一次是**判据对象整个选错了**（该看上游，不该看下游）。
+                let mut from = 0usize;
+                while let Some(pos) = prod[from..].find("resolve_operator(") {
+                    let at = from + pos;
+                    from = at + 1;
+                    // 跳过定义处
+                    if prod[..at].trim_end().ends_with("fn") {
+                        continue;
+                    }
+                    operator_sites += 1;
+                    let tail = &prod[at..];
+                    let window = match tail.char_indices().nth(300) {
+                        Some((i, _)) => &tail[..i],
+                        None => tail,
+                    };
+                    // 按括号深度配对找到本次调用的收尾 `)`
+                    let mut depth = 0i32;
+                    let mut end = window.len();
+                    for (i, c) in window.char_indices() {
+                        match c {
+                            '(' => depth += 1,
+                            ')' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    end = i;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    // ⚠ `end` 是**收尾 `)` 的位置**，但窗口从 `resolve_operator`
+                    // 这个名字开始 —— 直接取 `window[..end]` 会带进函数名，
+                    // 收尾成了 `..., None,None`（末尾有逗号）⇒
+                    // `ends_with("None,None")` 恒 false，M2 变异静默逃逸。
+                    // 必须从 `(` 之后开始取实参。
+                    let args_start = window.find('(').map(|i| i + 1).unwrap_or(0);
+                    let mut args: String = window[args_start..end]
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect();
+                    // ⚠ Rust 多行实参**允许尾逗号**（本仓全是这种写法）：
+                    // 去掉空白后是 `txn,None,None,` —— 末尾那个逗号让
+                    // `ends_with("None,None")` 恒 false，M2 变异静默逃逸了 4 次。
+                    // 判据第 5 次错在同一个位置：**判的是文本形状，而文本有写法变体**。
+                    while args.ends_with(',') {
+                        args.pop();
+                    }
+                    if args.ends_with("None,None") {
+                        let file = p
+                            .strip_prefix(root)
+                            .unwrap_or(&p)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        let line = prod[..at].matches('\n').count() + 1;
+                        if SYSTEM_ACTOR_ALLOW.iter().any(|(f, _)| *f == file) {
+                            continue;
+                        }
+                        offenders.push(format!(
+                            "{file}:{line} 的 resolve_operator 传了 (None, None)"
+                        ));
+                    }
+                }
+            }
+        }
+
+        assert!(
+            scanned > 100,
+            "采集面塌陷：只扫到 {scanned} 个 .rs（下限 100）"
+        );
+        assert!(
+            operator_sites >= 3,
+            "采集面塌陷：只找到 {operator_sites} 处 resolve_operator 调用（下限 3）—— \
+             找不到就说明扫描坏了，不是「全部合规」"
+        );
+        assert!(
+            offenders.is_empty(),
+            "以下审计写入**无法归因到人**（operator 两列都传 None）：\n{}\n\
+             审计要答的是「谁在什么时候改了什么」；答不出「谁」时，\
+             那行留痕只剩「有过一次变更」——而业务表自己的 update_time 就够了。\n\
+             处置：把 handler 里的 `Operator`（`user_id_i64()` / `username()`）\
+             透传到服务层签名。若是后台系统动作，登记 SYSTEM_ACTOR_ALLOW 并写清是哪个。",
+            offenders
+                .iter()
+                .map(|s| format!("  - {s}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+
+    /// b470：`why` 里**不得出现不可验证的断言**。
+    ///
+    /// ## 立的案
+    ///
+    /// b469 发现 `sys_op_recording_step` 的 `why` 写「随主体一起变更（主体已审计）」
+    /// 而主体零 `audit_` —— 豁免继承了一个不存在的审计。
+    /// b470 复核剩下的四句「已审计」断言，又抓到两条假的
+    /// （`sys_scim_group_binding` / `sys_scim_group_member` 声称「组的快照含成员集合」，
+    /// 实际组的快照是组抬头，**不含成员**）。
+    ///
+    /// ## 为什么是"禁止断言"而不是"校验断言"
+    ///
+    /// 「XX 已审计」这句话里有两个自由变量：**XX 是哪张表**、**"已审计"指哪个动作**。
+    /// 在自然语言里解析它们需要一套引用语法，而引用语法一旦定下来，
+    /// 台账的写法就被判据绑架了（写理由变成填表格）。
+    ///
+    /// 更根本的问题：**这个断言本身不承载信息**。「表 A 随表 B 一起变更」这件事，
+    /// 判据无法从理由文本里验证；能验证它的是**代码结构**（表 A 的写入口是否都在
+    /// 表 B 的写事务里）。所以正确的落点是让理由写**实质判断**：
+    /// 「改一行之后，谁的能力变了 = 没人，因为 ……」。
+    ///
+    /// 本判据禁止的是一小撮**特定断言短语**，不是禁止提到表名。
+    #[test]
+    fn audit_ledger_reasons_must_not_assert_unverifiable_coverage() {
+        // 这些短语都在说「另一张表已经覆盖了我」，而这句话台账自己证不了。
+        // 允许的替代写法：「全部变更入口都在 X 的事务内（已逐入口核实）」——
+        // 那是可回码核实的事实陈述，不是"X 已审计"这种免责声明。
+        const BANNED: &[&str] = &[
+            "主体已审计",
+            "两者已审计",
+            "组本身已审计",
+            "那条已审计",
+            "已记录成员集合",
+            "含成员集合",
+        ];
+
+        let mut hits: Vec<String> = Vec::new();
+        for t in AUDIT_TABLES {
+            for phrase in BANNED {
+                if t.why.contains(phrase) {
+                    hits.push(format!(
+                        "{} 的 why 含「{phrase}」——这句话台账自己证不了 \
+                         （哪张表？哪个动作？），改成可回码核实的实质陈述",
+                        t.table
+                    ));
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "以下台账理由含**不可验证的覆盖断言**：\n{}\n\
+             这类断言已经两次被证伪（b469 的 sys_op_recording_step、\
+             b470 的两个 SCIM 关联表）。改成写「改一行谁的能力变了 = 没人」的实质理由。",
+            hits.iter()
+                .map(|s| format!("  - {s}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
     }
 
     /// b469 第三向对账：**schema → 台账**。

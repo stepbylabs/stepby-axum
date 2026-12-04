@@ -169,7 +169,12 @@ pub async fn add(
 ) -> Result<AjaxResult<()>, AppError> {
     state
         .config_service
-        .add_config(dto, operator.username(), operator.tenant_id())
+        .add_config(
+            dto,
+            operator.username(),
+            operator.tenant_id(),
+            operator.user_id_i64().ok(),
+        )
         .await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.add")))
 }
@@ -194,7 +199,12 @@ pub async fn edit(
 ) -> Result<AjaxResult<()>, AppError> {
     state
         .config_service
-        .edit_config(dto, operator.username(), operator.tenant_id())
+        .edit_config(
+            dto,
+            operator.username(),
+            operator.tenant_id(),
+            operator.user_id_i64().ok(),
+        )
         .await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.edit")))
 }

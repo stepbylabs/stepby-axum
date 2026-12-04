@@ -639,6 +639,7 @@ impl SysRoleService {
         mut dto: RoleAddDto,
         operator: &str,
         operator_tid: i64,
+        operator_uid: Option<i64>,
     ) -> Result<SysRoleModel, ServiceError> {
         // b370：标识字段先归一化（去首尾空白与零宽字符），再进 garde 与唯一性判定——
         // 顺序反了等于按未归一化值判 `min`：`" "` 长度 1 会通过 `min = 1`
@@ -730,7 +731,7 @@ impl SysRoleService {
                     let audit_operator =
                         crate::service::sys_audit_change_service::resolve_operator(
                             txn,
-                            None, // add_role 签名仅携带操作人用户名，ID 由回查补齐
+                            operator_uid,
                             Some(operator_owned.as_str()),
                         )
                         .await;
@@ -773,6 +774,7 @@ impl SysRoleService {
         mut dto: RoleEditDto,
         operator: &str,
         operator_tid: i64,
+        operator_uid: Option<i64>,
     ) -> Result<SysRoleModel, ServiceError> {
         // b370：标识字段先归一化（去首尾空白与零宽字符），再进 garde 与唯一性判定——
         // 顺序反了等于按未归一化值判 `min`：`" "` 长度 1 会通过 `min = 1`
@@ -926,7 +928,7 @@ impl SysRoleService {
                     let audit_operator =
                         crate::service::sys_audit_change_service::resolve_operator(
                             txn,
-                            None, // edit_role 签名仅携带操作人用户名，ID 由回查补齐
+                            operator_uid,
                             Some(operator_owned.as_str()),
                         )
                         .await;
@@ -960,6 +962,7 @@ impl SysRoleService {
         role_id: i64,
         operator: &str,
         operator_tid: i64,
+        operator_uid: Option<i64>,
     ) -> Result<(), ServiceError> {
         // 超管保护
         if role_id == SUPER_ADMIN_ROLE_ID {
@@ -1031,10 +1034,12 @@ impl SysRoleService {
 
                     // 1.5 审计合规域：DELETE 变更留痕（同事务提交/回滚，失败令业务一并回滚；
                     //     b131 起按操作人用户名回查补齐署名）
+                    // b470：由调用方透传真实 user_id，不再只靠用户名回查
+                    // （回查在批量路径上会失败 ⇒ 真机 295 条 DELETE 无操作人）。
                     let audit_operator =
                         crate::service::sys_audit_change_service::resolve_operator(
                             txn,
-                            None,
+                            operator_uid,
                             Some(operator_owned.as_str()),
                         )
                         .await;
@@ -1100,6 +1105,7 @@ impl SysRoleService {
         role_ids: Vec<i64>,
         operator: &str,
         operator_tid: i64,
+        operator_uid: Option<i64>,
     ) -> Result<(), ServiceError> {
         // b131：重复 id 归一在循环之前——否则第二次读到上一轮刚软删的行，整批 404
         let role_ids = crate::common::batch_ids::dedupe_preserving_order(&role_ids);
@@ -1112,7 +1118,9 @@ impl SysRoleService {
 
         // 单个 ID 直接走 delete_role（保持原有事务行为）
         if role_ids.len() == 1 {
-            return self.delete_role(role_ids[0], operator, operator_tid).await;
+            return self
+                .delete_role(role_ids[0], operator, operator_tid, operator_uid)
+                .await;
         }
 
         // 多租户越权防护（批量）：任一所选角色跨越操作者租户即整体拒绝（平台操作者放行）
@@ -1212,12 +1220,19 @@ impl SysRoleService {
 
                         // 3.5 审计合规域：DELETE 变更留痕（b131 批量路径补齐——与单条
                         //     delete_role 同口径、同事务；必须先于 existing 被 move）
+                        //
+                        // b470：本条此前传 `(None, Some(name))`，而 `resolve_operator` 在
+                        // 回查不到 user_id 时返回 `(0, name)` —— 真机 295 条 DELETE
+                        // 全是 `operator_id=NULL, operator_name=NULL`。原因是这段代码
+                        // 在**批量路径**上跑，`operator` 只带了用户名的 owned String，
+                        // 而 handler 明明拿到了 `Operator`（含 user_id）。
+                        // 现在由调用方把 user_id 一并传入，不再依赖"回查补 id"。
                         crate::service::sys_audit_change_service::audit_delete(
                             txn,
                             "sys_role",
                             &role_id.to_string(),
                             &existing,
-                            None,
+                            operator_uid,
                             Some(operator_owned.as_str()),
                         )
                         .await?;

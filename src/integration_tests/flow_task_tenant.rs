@@ -345,7 +345,7 @@ async fn it_role_delete_clears_department_grants() {
         .expect("插入 sys_role_dept 失败");
     }
 
-    svc.delete_role(9751, "it_b270", TID_A)
+    svc.delete_role(9751, "it_b270", TID_A, None)
         .await
         .expect("单条删除角色失败");
     assert_eq!(
@@ -354,7 +354,7 @@ async fn it_role_delete_clears_department_grants() {
         "单条删除角色后 sys_role_dept 关联必须清零（否则对应部门永久不可删）"
     );
 
-    svc.delete_roles(vec![9752], "it_b270", TID_A)
+    svc.delete_roles(vec![9752], "it_b270", TID_A, None)
         .await
         .expect("批量删除角色失败");
     assert_eq!(

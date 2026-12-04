@@ -1294,7 +1294,12 @@ impl GenTableService {
     }
 
     /// 批量删除代码生成业务表（级联清理列记录）
-    pub async fn delete_tables(&self, table_ids: Vec<i64>) -> Result<(), ServiceError> {
+    pub async fn delete_tables(
+        &self,
+        table_ids: Vec<i64>,
+        operator_uid: Option<i64>,
+        operator_name: Option<&str>,
+    ) -> Result<(), ServiceError> {
         if table_ids.is_empty() {
             return Ok(());
         }
@@ -1317,12 +1322,15 @@ impl GenTableService {
         }
         // P1 修复: 级联删除需在事务中执行，避免列删除成功但表删除失败时产生孤儿数据
         let repo = self.repo.clone();
+        // `operator_name: Option<&str>` 不能跨进 `'static` 闭包 ⇒ 提前转 owned。
+        let operator_name_owned = operator_name.map(str::to_string);
         self.repo
             .base()
             .db()
             .transaction::<_, (), ServiceError>(|txn| {
                 let table_ids_inner = table_ids.clone();
                 let before_snapshot = existing.clone();
+                let operator_name_owned = operator_name_owned.clone();
                 async move {
                     // 级联清理列
                     repo.delete_columns_by_table_ids_conn(txn, table_ids_inner.clone())
@@ -1336,8 +1344,8 @@ impl GenTableService {
                             "gen_table",
                             &t.table_id.to_string(),
                             t,
-                            None, // delete 签名无操作人上下文，操作人两列留空（列可空）
-                            None,
+                            operator_uid,
+                            operator_name_owned.as_deref(),
                         )
                         .await?;
                     }

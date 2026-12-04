@@ -782,6 +782,7 @@ impl SysConfigService {
         mut dto: ConfigAddDto,
         operator: &str,
         operator_tid: i64,
+        operator_uid: Option<i64>,
     ) -> Result<SysConfigModel, ServiceError> {
         // b370：标识字段先归一化（去首尾空白与零宽字符），再进 garde 与唯一性判定——
         // 顺序反了等于按未归一化值判 `min`：`" "` 长度 1 会通过 `min = 1`
@@ -873,7 +874,7 @@ impl SysConfigService {
                     let audit_operator =
                         crate::service::sys_audit_change_service::resolve_operator(
                             txn,
-                            None, // add_config 签名仅携带操作人用户名，ID 由回查补齐
+                            operator_uid,
                             Some(operator_owned.as_str()),
                         )
                         .await;
@@ -907,6 +908,7 @@ impl SysConfigService {
         mut dto: ConfigEditDto,
         operator: &str,
         operator_tid: i64,
+        operator_uid: Option<i64>,
     ) -> Result<SysConfigModel, ServiceError> {
         // b370：标识字段先归一化（去首尾空白与零宽字符），再进 garde 与唯一性判定——
         // 顺序反了等于按未归一化值判 `min`：`" "` 长度 1 会通过 `min = 1`
@@ -1049,7 +1051,7 @@ impl SysConfigService {
                     let audit_operator =
                         crate::service::sys_audit_change_service::resolve_operator(
                             txn,
-                            None, // edit_config 签名仅携带操作人用户名，ID 由回查补齐
+                            operator_uid,
                             Some(operator_owned.as_str()),
                         )
                         .await;

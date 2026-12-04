@@ -313,7 +313,12 @@ pub async fn remove(
     }
     state
         .web_hook_service
-        .remove(ids, operator.tenant_id())
+        .remove(
+            ids,
+            operator.tenant_id(),
+            operator.user_id_i64().ok(),
+            Some(operator.username()),
+        )
         .await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.delete")))
 }

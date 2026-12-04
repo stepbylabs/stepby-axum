@@ -147,7 +147,7 @@ async fn test_b338_role_delete_refuses_while_rbac_gate_is_held() {
     let err = ctx
         .state
         .role_service
-        .delete_role(9_338_101, "tester", 0)
+        .delete_role(9_338_101, "tester", 0, None)
         .await
         .expect_err("闸被占用时删除必须拒绝");
     assert_eq!(err.code, 429, "{err:?}");
@@ -159,7 +159,7 @@ async fn test_b338_role_delete_refuses_while_rbac_gate_is_held() {
     holder.release().await;
     ctx.state
         .role_service
-        .delete_role(9_338_101, "tester", 0)
+        .delete_role(9_338_101, "tester", 0, None)
         .await
         .expect("释放后必须能删");
     assert!(!role_active(&ctx, 9_338_101).await, "成功后必须已软删");
