@@ -383,7 +383,22 @@ pub struct SysAuditChangeService {
 
 impl SysAuditChangeService {
     /// 保留期清理：删除 days 天前的留痕行（批五十七；无防篡改链，直删安全）
+    ///
+    /// ⚠ **`days <= 0` 是"显式禁用"，不是"删光"**（b471 修的缺陷）。
+    ///
+    /// 原实现直接算 `now - days`：`days = 0` ⇒ cutoff = now ⇒ **整表删光**。
+    /// 而本仓 `*_retention_days` 这族的 `0` 语义**不统一**——
+    /// `[log].file_retention_days = 0` 与 `[ai].history_max_per_user = 0`
+    /// 都是"禁用"，审计按同一直觉取"禁用"更符合合规语义
+    /// （管理员把保留期设 0 通常是想"暂停清理"，不会是想"清空审计"）。
+    ///
+    /// 这个缺陷在测试里几乎不可见：**"删光了"与"本来就没有"长得一模一样**。
+    /// 所以它由判据 `b471_clean_expired_treats_zero_as_disabled_not_purge_all` 钉住。
     pub async fn clean_expired(&self, days: i64) -> Result<u64, ServiceError> {
+        // 显式禁用档：不删任何行（返回 0 行受影响，语义是"本轮无动作"）
+        if days <= 0 {
+            return Ok(0);
+        }
         let cutoff = crate::common::datetime::now_naive() - chrono::Duration::days(days);
         let result = self.repo.delete_older_than(cutoff, None).await?;
         Ok(result.rows_affected)
