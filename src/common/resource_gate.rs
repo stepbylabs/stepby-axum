@@ -63,6 +63,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub enum HeavyEntry {
     /// 整库备份（外部 dump 子进程 + 整库读 + 落盘）
     BackupCreate,
+    /// 整库恢复（b473）：拉起 restore 子进程**整库覆写**，比 create 更重（写全库表）
+    BackupRestore,
     /// 数据包导出（平台版与租户自助版共用：整库/整租户 JSON 流式落盘）
     BackupExport,
     /// 合规报表（窗口全量读 + 逐条脱敏 + 聚合）
@@ -98,7 +100,7 @@ pub enum HeavyEntry {
 }
 
 /// 成员数（数组长度与 `ALL` 共用；新增变体必须同时改这里，否则类型检查会失败）。
-const ENTRY_COUNT: usize = 17;
+const ENTRY_COUNT: usize = 18;
 
 /// 闸满后给客户端的退避提示（秒）。取 30 的理由：这一族单次耗时在 10 秒～数分钟，
 /// 30 秒既不会让人立刻重试打在同一次运行上，也不至于长到像"服务坏了"。
@@ -111,6 +113,7 @@ impl HeavyEntry {
     /// 会让那条入口在 `/metrics` 里静默缺席（有闸、没观测 = 运维看不见背压）。
     pub const ALL: [HeavyEntry; ENTRY_COUNT] = [
         HeavyEntry::BackupCreate,
+        HeavyEntry::BackupRestore,
         HeavyEntry::BackupExport,
         HeavyEntry::ComplianceReport,
         HeavyEntry::ArchiveDownload,
@@ -132,6 +135,7 @@ impl HeavyEntry {
     pub const fn label(self) -> &'static str {
         match self {
             HeavyEntry::BackupCreate => "backup:create",
+            HeavyEntry::BackupRestore => "backup:restore",
             HeavyEntry::BackupExport => "backup:export",
             HeavyEntry::ComplianceReport => "operlog:compliance-report",
             HeavyEntry::ArchiveDownload => "operlog:archive-download",
@@ -160,6 +164,11 @@ impl HeavyEntry {
         match self {
             // dump 子进程吃 CPU+IO+磁盘：同一时刻只允许一个整库备份
             HeavyEntry::BackupCreate => 1,
+            // 整库恢复：拉起 restore 子进程覆写全表，比 dump 更重。取 1——同一时刻
+            // 只允许一个恢复在跑（handler 里另有一把 10 分钟互斥锁保证不并发覆写；
+            // 本闸的作用是让"闸满"也走统一的 429 + Retry-After + metrics 契约，
+            // 而不是像此前只有互斥锁时返回 400 让客户端无从退避）。
+            HeavyEntry::BackupRestore => 1,
             // 数据包导出按租户切分，成本比整库低一档；两路并发是管理员批量交付的现实需求
             HeavyEntry::BackupExport => 2,
             // 只读聚合，不写盘：允许两路，但仍不允许"每个管理员各开一路"
@@ -217,22 +226,23 @@ impl HeavyEntry {
     const fn index(self) -> usize {
         match self {
             HeavyEntry::BackupCreate => 0,
-            HeavyEntry::BackupExport => 1,
-            HeavyEntry::ComplianceReport => 2,
-            HeavyEntry::ArchiveDownload => 3,
-            HeavyEntry::UserImport => 4,
-            HeavyEntry::ReportSnapshot => 5,
-            HeavyEntry::AlertEvaluate => 6,
-            HeavyEntry::HttpDebugExecute => 7,
-            HeavyEntry::ExcelExport => 8,
-            HeavyEntry::BulkDelete => 9,
-            HeavyEntry::CacheMaintenance => 10,
-            HeavyEntry::BatchGenCode => 11,
-            HeavyEntry::MsgOutbound => 12,
-            HeavyEntry::BackupDownload => 13,
-            HeavyEntry::BoardSourceData => 14,
-            HeavyEntry::RecordingReplay => 15,
-            HeavyEntry::ChainVerify => 16,
+            HeavyEntry::BackupRestore => 1,
+            HeavyEntry::BackupExport => 2,
+            HeavyEntry::ComplianceReport => 3,
+            HeavyEntry::ArchiveDownload => 4,
+            HeavyEntry::UserImport => 5,
+            HeavyEntry::ReportSnapshot => 6,
+            HeavyEntry::AlertEvaluate => 7,
+            HeavyEntry::HttpDebugExecute => 8,
+            HeavyEntry::ExcelExport => 9,
+            HeavyEntry::BulkDelete => 10,
+            HeavyEntry::CacheMaintenance => 11,
+            HeavyEntry::BatchGenCode => 12,
+            HeavyEntry::MsgOutbound => 13,
+            HeavyEntry::BackupDownload => 14,
+            HeavyEntry::BoardSourceData => 15,
+            HeavyEntry::RecordingReplay => 16,
+            HeavyEntry::ChainVerify => 17,
         }
     }
 
@@ -430,7 +440,7 @@ mod tests {
             "成员表必须与枚举一一对应"
         );
         assert_eq!(
-            ENTRY_COUNT, 17,
+            ENTRY_COUNT, 18,
             "成员数变了 ⇒ 槽位/计数表/接线反查都要同步扩"
         );
         for (i, entry) in HeavyEntry::ALL.iter().copied().enumerate() {
@@ -560,6 +570,14 @@ mod tests {
                 "HeavyEntry::BackupCreate",
                 "src/handler/sys_backup_handler.rs",
                 "create_backup(",
+            ),
+            (
+                // b473：整库恢复（restore 子进程覆写全库表）此前只有一把互斥锁，
+                // 没有全局并发闸，也就没有统一的 429 背压契约与 metrics。
+                "backup:restore",
+                "HeavyEntry::BackupRestore",
+                "src/handler/sys_backup_handler.rs",
+                "restore_backup(",
             ),
             (
                 "backup:export",

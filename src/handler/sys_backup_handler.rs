@@ -242,6 +242,13 @@ pub async fn restore(
     operator: Operator,
     Path(backup_id): Path<i64>,
 ) -> Result<AjaxResult<()>, AppError> {
+    // b473：整库恢复是比 create 更重的入口（restore 子进程覆写全库表），此前**只有**
+    // 一把 10 分钟互斥锁：闸满时返回 400 而非统一 429 + Retry-After + metrics，
+    // 且 HeavyEntry 族里没有它的成员 ⇒ `heavy_entries_are_wired_into_handlers` 看不见。
+    // 取闸必须排在互斥锁与真实工作之前（否则先抢锁后拒绝 = 白白占锁）。
+    let _gate = crate::common::resource_gate::try_enter(
+        crate::common::resource_gate::HeavyEntry::BackupRestore,
+    )?;
     // P1 修复：恢复为高危操作，加共享态互斥锁（10 分钟 TTL 防卡死），
     // 防止两个并发 restore 互相覆盖（此前无并发控制）。
     // 原 SET NX EX + UUID value + EVAL CAS 释放 → 收敛为 `store.lock_acquire/lock_release`
