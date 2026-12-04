@@ -391,7 +391,45 @@ impl UserErasureService {
         am.del_flag = Set(Some("2".to_string()));
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(now));
+        // b473：匿名化是不可逆的"擦除身份"动作，`sys_user` 台账 Governance 覆盖 UPDATE。
+        // 此前只有 `tracing::warn!`——日志不是审计：谁在何时擦除了哪个账号，事后无法从
+        // `sys_audit_change` 对账。快照只记主键与置位后的字段（record_change 内部对敏感列打码）。
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&target, "user_erasure_before");
         am.update(&txn).await?;
+        let after_snapshot = crate::common::audit_snapshot::snapshot_or_null(
+            &SysUserModel {
+                user_name: Self::anonymized_user_name(user_id),
+                nick_name: "已注销用户".to_string(),
+                email: None,
+                phonenumber: None,
+                sex: None,
+                avatar: None,
+                remark: None,
+                login_ip: None,
+                scim_external_id: None,
+                login_date: None,
+                country_code: None,
+                password: None,
+                status: Some("1".to_string()),
+                del_flag: Some("2".to_string()),
+                update_by: Some(operator.to_string()),
+                update_time: Some(now),
+                ..target.clone()
+            },
+            "user_erasure_after",
+        );
+        crate::service::sys_audit_change_service::record_change(
+            &txn,
+            "sys_user",
+            &user_id.to_string(),
+            crate::service::sys_audit_change_service::ACTION_UPDATE,
+            Some(before_snapshot),
+            Some(after_snapshot),
+            crate::service::sys_audit_change_service::resolve_operator(&txn, None, Some(operator))
+                .await,
+        )
+        .await?;
 
         // 立即吊销该用户全部 PAT（status '0' → '1'）。与计数同一口径：并列 tenant_id 过滤
         // （纵深防御，防"未来 user_id 语义变化"时放大撤销面）。

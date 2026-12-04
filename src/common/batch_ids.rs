@@ -390,7 +390,9 @@ mod tests {
         (
             "src/service/sys_role_service.rs",
             "cancel_all_auth_users",
-            "delete_by_role_and_users(",
+            // b473：批量取消改成「逐用户留痕 + 单条事务内删除」，消费点随之从
+            // `delete_by_role_and_users(` 换成同语义的 `_conn` 版本（事务内共用连接）。
+            "delete_by_role_and_users_conn(",
         ),
         (
             "src/service/sys_role_service.rs",

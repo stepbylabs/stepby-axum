@@ -251,8 +251,37 @@ impl FlowDefinitionService {
             del_flag: Set(Some("0".to_string())),
             ..Default::default()
         };
-        let model = FlowDefEntity::insert(am)
-            .exec_with_returning(&self.db)
+        // b473：流程定义是治理表（改图 = 改谁能发起/审批什么），insert 与审计同事务。
+        let operator_owned = operator.to_string();
+        let model = self
+            .db
+            .transaction::<_, FlowDefinitionModel, sea_orm::DbErr>(|txn| {
+                let am = am.clone();
+                let operator_owned = operator_owned.clone();
+                Box::pin(async move {
+                    let model = FlowDefEntity::insert(am).exec_with_returning(txn).await?;
+                    let after = crate::common::audit_snapshot::snapshot_or_null(
+                        &model,
+                        "flow_definition_add",
+                    );
+                    crate::service::sys_audit_change_service::record_change(
+                        txn,
+                        "flow_definition",
+                        &model.flow_id.to_string(),
+                        crate::service::sys_audit_change_service::ACTION_INSERT,
+                        None,
+                        Some(after),
+                        crate::service::sys_audit_change_service::resolve_operator(
+                            txn,
+                            None,
+                            Some(operator_owned.as_str()),
+                        )
+                        .await,
+                    )
+                    .await?;
+                    Ok(model)
+                })
+            })
             .await?;
         Ok(FlowDefVo::from_model(&model))
     }
@@ -294,6 +323,9 @@ impl FlowDefinitionService {
         // CAS 判据 = 快照 update_time：publish 置旧行时必然改写 update_time ⇒ 编辑落库
         // 落空 → 409；纯双编辑并发同样由后写者落空拦截（与 save_dashboard b348 同款）。
         let snapshot_update_time = m.update_time;
+        // b473：before 快照必须在改前读（同一把 CAS 快照即变更前态）。
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&m, "flow_definition_edit_before");
         let mut am: FlowDefActiveModel = m.clone().into();
         am.flow_name = Set(dto.flow_name);
         am.graph_json = Set(dto.graph_json);
@@ -309,16 +341,68 @@ impl FlowDefinitionService {
             // 存量行 update_time 为 NULL：`= NULL` 恒假，必须用 IS NULL 保持可比对
             None => upd.filter(crate::entity::flow_definition::Column::UpdateTime.is_null()),
         };
-        let res = upd.exec(&self.db).await?;
-        if res.rows_affected == 0 {
-            tracing::warn!(
-                flow_id,
-                "流程定义编辑 CAS 落空：并发更新过（后写覆盖已拦截）"
-            );
-            return Err(ServiceError::conflict(&crate::tr!(
-                "error.flow.def_conflict"
-            )));
-        }
+        // b473：UPDATE 与审计同事务（改图即改授权/流转路径）。
+        let operator_owned = operator.to_string();
+        self.db
+            .transaction::<_, (), sea_orm::DbErr>(|txn| {
+                let before_snapshot = before_snapshot.clone();
+                let operator_owned = operator_owned.clone();
+                let upd = upd.clone();
+                Box::pin(async move {
+                    let res = upd.exec(txn).await?;
+                    if res.rows_affected == 0 {
+                        // 0 行 = CAS 落空（并发更新过），不是缺陷，也**不许留痕**：
+                        // 条件更新只在真的改了时才留痕（AGENTS 第 20 条）。
+                        return Err(sea_orm::DbErr::Custom(
+                            "report_flow_edit_cas_miss".to_string(),
+                        ));
+                    }
+                    let updated = FlowDefEntity::find_by_id(flow_id)
+                        .one(txn)
+                        .await?
+                        .ok_or_else(|| {
+                            sea_orm::DbErr::Custom("report_flow_edit_row_missing".to_string())
+                        })?;
+                    let after = crate::common::audit_snapshot::snapshot_or_null(
+                        &updated,
+                        "flow_definition_edit_after",
+                    );
+                    crate::service::sys_audit_change_service::record_change(
+                        txn,
+                        "flow_definition",
+                        &updated.flow_id.to_string(),
+                        crate::service::sys_audit_change_service::ACTION_UPDATE,
+                        Some(before_snapshot),
+                        Some(after),
+                        crate::service::sys_audit_change_service::resolve_operator(
+                            txn,
+                            None,
+                            Some(operator_owned.as_str()),
+                        )
+                        .await,
+                    )
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(sea_orm::DbErr::Custom(ref m))
+                    if m == "report_flow_edit_cas_miss" =>
+                {
+                    tracing::warn!(
+                        flow_id,
+                        "流程定义编辑 CAS 落空：并发更新过（后写覆盖已拦截）"
+                    );
+                    ServiceError::conflict(&crate::tr!("error.flow.def_conflict"))
+                }
+                sea_orm::TransactionError::Transaction(sea_orm::DbErr::Custom(ref m))
+                    if m == "report_flow_edit_row_missing" =>
+                {
+                    ServiceError::not_found(&crate::tr!("error.flow.def_not_found"))
+                }
+                other => ServiceError::from(other),
+            })?;
         let updated = FlowDefEntity::find_by_id(flow_id)
             .one(&self.db)
             .await?
@@ -386,6 +470,20 @@ impl FlowDefinitionService {
             ..Default::default()
         };
         let inserted = FlowDefEntity::insert(am).exec_with_returning(&txn).await?;
+        // b473：发布 = 生成新的生效版本（谁能发起/按哪条图审批），与审计同事务。
+        let after_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&inserted, "flow_definition_publish");
+        crate::service::sys_audit_change_service::record_change(
+            &txn,
+            "flow_definition",
+            &inserted.flow_id.to_string(),
+            crate::service::sys_audit_change_service::ACTION_INSERT,
+            None,
+            Some(after_snapshot),
+            crate::service::sys_audit_change_service::resolve_operator(&txn, None, Some(operator))
+                .await,
+        )
+        .await?;
         txn.commit()
             .await
             .map_err(|e| ServiceError::internal("提交事务失败").with_source(e))?;
@@ -438,17 +536,23 @@ impl FlowDefinitionService {
         // 唯一索引不看 `del_flag`，而 `add()` 的查重只看 del_flag='0' ⇒ 删光某个 code 后
         // 再建同名会撞索引报 500「数据重复」，管理端又看不到占用它的行（死路）。
         // 每行的新值各不相同（含 id），无法用一条 UPDATE 批量设置。
-        let mut deletable: Vec<(i64, String)> = Vec::new();
+        // b473：before 快照取**改名前的原始行**——改名后 flow_code 已释放成
+        // `xxx_deleted_<id>`，复盘时认不出删的是哪条流程。
+        let mut deletable: Vec<(i64, String, FlowDefinitionModel)> = Vec::new();
         for fid in flow_ids {
             if let Some(m) = by_id.remove(&fid) {
                 self.ensure_access(&m, operator_tid)?;
                 let freed = crate::common::soft_delete_key::freed_key(&m.flow_code, fid, 64);
-                deletable.push((fid, freed));
+                deletable.push((fid, freed, m));
             }
         }
         if !deletable.is_empty() {
             let now = crate::common::datetime::now_naive();
-            for (fid, freed) in deletable {
+            for (fid, freed, original) in deletable {
+                let before_snapshot = crate::common::audit_snapshot::snapshot_or_null(
+                    &original,
+                    "flow_definition_remove_before",
+                );
                 FlowDefEntity::update_many()
                     .col_expr(
                         FlowDefColumn::DelFlag,
@@ -476,6 +580,28 @@ impl FlowDefinitionService {
                     .filter(FlowDefColumn::FlowId.eq(fid))
                     .exec(&txn)
                     .await?;
+                // 改后快照（del_flag='1' + 改名后的 code）：与 before 的差集即"删掉了哪条"。
+                let after_snapshot = FlowDefEntity::find_by_id(fid).one(&txn).await?.map(|m| {
+                    crate::common::audit_snapshot::snapshot_or_null(
+                        &m,
+                        "flow_definition_remove_after",
+                    )
+                });
+                crate::service::sys_audit_change_service::record_change(
+                    &txn,
+                    "flow_definition",
+                    &fid.to_string(),
+                    crate::service::sys_audit_change_service::ACTION_DELETE,
+                    Some(before_snapshot),
+                    after_snapshot,
+                    crate::service::sys_audit_change_service::resolve_operator(
+                        &txn,
+                        None,
+                        Some(operator),
+                    )
+                    .await,
+                )
+                .await?;
             }
         }
         txn.commit()

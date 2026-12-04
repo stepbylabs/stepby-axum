@@ -299,6 +299,12 @@ pub struct TenantNavQueryDto {
     pub tenant_id: Option<i64>,
 }
 
+/// L3 写操作（b473：`write_with_audit` 的入参——插入或更新二选一）。
+enum L3Write {
+    Insert(L3ActiveModel),
+    Update(L3ActiveModel),
+}
+
 // ==================== Service ====================
 
 /// 租户自建导航 L3 服务
@@ -558,6 +564,7 @@ impl SysTenantNavService {
         // （b80 P-A 实测：`/options` 把该菜单标成 `selected=false` 供用户点，点下去必炸）。
         // 语义上这是一次"重新挂载"，历史行（create_by/create_time）应保留，只覆盖导航属性。
         if let Some(dead) = pending {
+            let dead_l3_id = dead.l3_id;
             let mut active: L3ActiveModel = dead.into_active_model();
             active.parent_id = Set(parent_id);
             active.order_num = Set(order_num_payload(dto.order_num));
@@ -566,33 +573,96 @@ impl SysTenantNavService {
             active.del_flag = Set(Some("0".to_string()));
             active.update_by = Set(Some(operator.to_string()));
             active.update_time = Set(Some(now_naive()));
-            let saved = self.nav_repo.update(active).await?;
+            // b473：L3 行的显隐/排序决定该租户能点到什么，属治理动作；写入与审计同事务。
+            let saved = self
+                .write_with_audit(
+                    L3Write::Update(active),
+                    serde_json::json!({ "l3Id": dead_l3_id, "tenantId": target_tid, "revived": true }),
+                    operator,
+                )
+                .await?;
             return Ok(to_vo(&saved, Some(&ref_menu)));
         }
 
         // b129 D：`l3_id` 是 `MAX+1` 派生值（非自增主键），两条并发挂载会算出同一个 id，
         // 后者必撞主键。这里按**主键**冲突重算重试，把「算 id」与「写行」收敛成一次可重试的
         // 决定；业务判重（同一 ref_menu 重复挂载）在循环之外，重试不会造成重复挂载。
-        let saved = with_l3_id_retry(|| async {
-            let l3_id = self.nav_repo.next_l3_id().await?;
-            let model = L3ActiveModel {
-                l3_id: Set(l3_id),
-                tenant_id: Set(target_tid),
-                ref_menu_id: Set(dto.ref_menu_id),
-                parent_id: Set(parent_id),
-                order_num: Set(order_num_payload(dto.order_num)),
-                visible: Set(Some(visible_payload(dto.visible.as_deref().unwrap_or("0")))),
-                status: Set(Some("0".to_string())),
-                del_flag: Set(Some("0".to_string())),
-                create_by: Set(Some(operator.to_string())),
-                create_time: Set(Some(now_naive())),
-                update_by: Set(None),
-                update_time: Set(None),
-            };
-            self.nav_repo.insert(model).await
-        })
-        .await?;
+        // b473：新建 L3 行 = 改"这个租户能点到什么"，走唯一写出口（写入 + 审计同事务）。
+        let l3_id = with_l3_id_retry(|| async { self.nav_repo.next_l3_id().await }).await?;
+        let model = L3ActiveModel {
+            l3_id: Set(l3_id),
+            tenant_id: Set(target_tid),
+            ref_menu_id: Set(dto.ref_menu_id),
+            parent_id: Set(parent_id),
+            order_num: Set(order_num_payload(dto.order_num)),
+            visible: Set(Some(visible_payload(dto.visible.as_deref().unwrap_or("0")))),
+            status: Set(Some("0".to_string())),
+            del_flag: Set(Some("0".to_string())),
+            create_by: Set(Some(operator.to_string())),
+            create_time: Set(Some(now_naive())),
+            update_by: Set(None),
+            update_time: Set(None),
+        };
+        let saved = self
+            .write_with_audit(
+                L3Write::Insert(model),
+                serde_json::json!({ "tenantId": target_tid }),
+                operator,
+            )
+            .await?;
         Ok(to_vo(&saved, Some(&ref_menu)))
+    }
+
+    /// b473：L3 行的"写 + 审计"单出口。四条写路径（add 插入 / add 复活 / edit / remove）
+    /// 全部经它，避免"其中一条忘了带审计"（b470 的 delete_role/delete_roles 形态）。
+    ///
+    /// 用 `audit_insert` / `audit_update` 便捷封装而不是裸 `record_change`：动作由封装名
+    /// 本身表达，判据（`audit_ledger_matches_code`）按 marker 识别动作位，不依赖在窗口内
+    /// 找到 `ACTION_*` 字面量（深缩进的调用会让字面量落到扫描窗口之外——b473 实测）。
+    async fn write_with_audit(
+        &self,
+        op: L3Write,
+        before: serde_json::Value,
+        operator: &str,
+    ) -> Result<crate::entity::sys_tenant_menu::Model, ServiceError> {
+        use sea_orm::TransactionTrait;
+        let txn = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| ServiceError::internal("开启导航事务失败").with_source(e))?;
+        let (saved, is_insert) = match op {
+            L3Write::Insert(am) => (self.nav_repo.insert_conn(&txn, am).await?, true),
+            L3Write::Update(am) => (self.nav_repo.update_conn(&txn, am).await?, false),
+        };
+        let after =
+            crate::common::audit_snapshot::snapshot_or_null(&saved, "tenant_nav_write_after");
+        if is_insert {
+            crate::service::sys_audit_change_service::audit_insert(
+                &txn,
+                "sys_tenant_menu",
+                &saved.l3_id.to_string(),
+                &after,
+                None,
+                Some(operator),
+            )
+            .await?;
+        } else {
+            crate::service::sys_audit_change_service::audit_update(
+                &txn,
+                "sys_tenant_menu",
+                &saved.l3_id.to_string(),
+                &before,
+                &after,
+                None,
+                Some(operator),
+            )
+            .await?;
+        }
+        txn.commit()
+            .await
+            .map_err(|e| ServiceError::internal("提交导航事务失败").with_source(e))?;
+        Ok(saved)
     }
 
     /// 修改 L3 导航行（缺省字段不变；`parent_id = 0` 表示提升为顶层）
@@ -673,7 +743,12 @@ impl SysTenantNavService {
         }
         active.update_by = Set(Some(operator.to_string()));
         active.update_time = Set(Some(now_naive()));
-        let saved = self.nav_repo.update(active).await?;
+        // b473：L3 改显隐/排序/父级 = 改该租户能点到什么，写入与审计同事务。
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&row, "tenant_nav_edit_before");
+        let saved = self
+            .write_with_audit(L3Write::Update(active), before_snapshot, operator)
+            .await?;
 
         let ref_menu = self.menu_repo.find_by_id(saved.ref_menu_id).await?;
         Ok(to_vo(&saved, ref_menu.as_ref()))
@@ -736,15 +811,43 @@ impl SysTenantNavService {
         // 试读与删除之间的并发窗口会让"父已删、子已落"变成不可达的孤儿节点。
         // 上面的 count_children 保留：它给出"确实有子节点"的确定性前置检查，
         // 但**权威判据**是这里的 rows_affected（并发下只有它能拦住）。
+        //
+        // b473：软删 + 审计同事务。affected == 0（并发有子节点）⇒ 什么都没删，
+        // **不留痕**（条件更新只在真的改了时留痕，AGENTS 第 20 条）。
+        use sea_orm::TransactionTrait;
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&row, "tenant_nav_remove_before");
+        let txn = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| ServiceError::internal("开启导航事务失败").with_source(e))?;
         let affected = self
             .nav_repo
-            .soft_delete_if_childless(row.tenant_id, row.l3_id, operator)
-            .await?;
+            .soft_delete_if_childless_conn(&txn, row.tenant_id, row.l3_id, operator)
+            .await
+            .map_err(ServiceError::from)?;
         if affected == 0 {
+            let _ = txn.rollback().await;
             return Err(ServiceError::bad_request(&crate::tr!(
                 "error.tenant.nav_has_children"
             )));
         }
+        crate::service::sys_audit_change_service::record_change(
+            &txn,
+            "sys_tenant_menu",
+            &row.l3_id.to_string(),
+            crate::service::sys_audit_change_service::ACTION_DELETE,
+            Some(before_snapshot),
+            None,
+            crate::service::sys_audit_change_service::resolve_operator(&txn, None, Some(operator))
+                .await,
+        )
+        .await
+        .map_err(ServiceError::from)?;
+        txn.commit()
+            .await
+            .map_err(|e| ServiceError::internal("提交导航事务失败").with_source(e))?;
         Ok(row.tenant_id)
     }
 
@@ -1028,25 +1131,73 @@ mod tests {
     #[test]
     fn add_wires_the_retry_helper() {
         let src = include_str!("sys_tenant_nav_service.rs");
-        let start = src.find("pub async fn add(").expect("add 函数必须存在");
+        // 刀口是 `add_locked`（真正的「算 id + 插入」在闸内实现里）；`add` 本体只是两道
+        // 写闸的包装，而 `write_with_audit` 的 `L3Write::Insert` match 臂会污染计数，
+        // 故上界钉在它之前。
+        let start = src
+            .find("async fn add_locked(")
+            .expect("add_locked 必须存在");
         let end = src[start..]
-            .find("/// 修改 L3 导航行")
-            .expect("add 与下一个函数的边界必须存在")
+            .find("async fn write_with_audit(")
+            .expect("add_locked 与 write_with_audit 的边界必须存在")
             + start;
         let body = &src[start..end];
         assert!(
             body.len() > 800,
-            "add 函数体切片异常（长度 {}），边界可能已失效",
+            "add_locked 函数体切片异常（长度 {}），边界可能已失效",
             body.len()
         );
+        assert!(src.find("pub async fn add(").is_some(), "add 入口必须存在");
         assert!(
             body.contains("with_l3_id_retry("),
             "add 必须经 with_l3_id_retry 完成「算 id + 插入」"
         );
         assert!(body.contains("next_l3_id()"), "重算段位必须留在重试闭包内");
+        // b473：新建分支的插入改由 `write_with_audit` 承担（写入 + 审计同事务），
+        // 因此这里钉的是「唯一写出口」而不是裸 `nav_repo.insert(`——后者若再次出现，
+        // 说明有人绕过审计出口直插。
         assert!(
-            body.matches("nav_repo.insert(").count() == 1,
-            "插入必须只有一处（在重试闭包内）"
+            body.matches("L3Write::Insert(").count() == 1,
+            "新建分支必须只有一处 `L3Write::Insert`（经 write_with_audit 落库）"
+        );
+        assert!(
+            body.contains("self\n                .write_with_audit(")
+                || body.contains(".write_with_audit("),
+            "新建分支必须经 write_with_audit 落库（写入 + 审计同事务）"
+        );
+        assert!(
+            !body.contains("nav_repo.insert("),
+            "新建分支不得绕过审计出口直插"
+        );
+    }
+
+    /// b473：`write_with_audit` 是 L3 四条写路径的**唯一**落库出口——
+    /// 插入只能有一处、更新只能有一处，且两处都要紧跟审计调用。
+    #[test]
+    fn write_with_audit_is_the_single_row_write_port() {
+        let src = include_str!("sys_tenant_nav_service.rs");
+        let prod = &src[..src.find("mod tests {").expect("测试模块边界必须存在")];
+        let start = prod
+            .find("async fn write_with_audit(")
+            .expect("write_with_audit 必须存在");
+        let end = prod[start..]
+            .find("/// 删除 L3 导航行")
+            .expect("write_with_audit 与下一个函数的边界必须存在")
+            + start;
+        let body = &prod[start..end];
+        assert_eq!(
+            body.matches("insert_conn(").count(),
+            1,
+            "`write_with_audit` 里插入只允许一处"
+        );
+        assert_eq!(
+            body.matches("update_conn(").count(),
+            1,
+            "`write_with_audit` 里更新只允许一处"
+        );
+        assert!(
+            body.contains("audit_insert(") && body.contains("audit_update("),
+            "插入/更新两个分支都必须带审计"
         );
     }
 

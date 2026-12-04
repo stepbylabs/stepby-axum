@@ -489,14 +489,64 @@ pub const AUDIT_TABLES: &[AuditTable] = &[
         acts: &[],
     },
     AuditTable {
-        table: "sys_user_role",
-        class: Infra,
-        why: "用户-角色关联：用户的角色集合变更全部发生在 sys_user 的\
-              create/update/delete 与 sys_role 的授权写路径内（已逐入口回码核实），\
-              这两张表的写事务同时留痕 ⇒ 「谁的权限被改过」答得出。\
-              单独为关联行留痕会在一次批量授权里产生成百条裸 id 记录，\
-              反而淹没「谁给谁加了什么角色」这个真信号",
+        table: "flow_definition",
+        class: Governance,
+        why: "流程定义：`graph_json` 决定谁能发起哪条流程、走哪些审批节点、由谁审批——\
+              改图 = 改一条业务的授权与流转路径（b473 补登记；此前 is_schema_table 的\
+              `sys_`/`gen_` 前缀白名单把它排除在第三向对账之外，既没审计也没登记）",
+        acts: &[AuditAct::Insert, AuditAct::Update, AuditAct::Delete],
+    },
+    AuditTable {
+        table: "flow_demo_doc",
+        class: Data,
+        why: "示例业务单据（请假申请）：审批人处理时改状态（pending→done），\
+              属业务流程数据；改一行不改变任何人的访问能力（\"谁能发起哪条流程\"由 \
+              flow_definition 定义并留痕）。b473 补登记——原按 `sys_`/`gen_` 前缀\
+              白名单把它排除在第三向对账之外，既没审计也没写明「不需要」",
         acts: &[],
+    },
+    AuditTable {
+        table: "flow_graph_doc",
+        class: Data,
+        why: "图驱动业务单据：任意已发布流程图的审批实例，处理时改状态/轮次/当前节点，\
+              属过程记录；改一行不改变任何人的访问能力（流程图本身由 flow_definition 留痕）。\
+              b473 补登记，与 flow_demo_doc 同口径",
+        acts: &[],
+    },
+    AuditTable {
+        table: "report_dataset",
+        class: Governance,
+        why: "报表数据集：`sql_template` 决定这张报表能取哪些原始数据（租户行级作用域是\
+              唯一收窄，改模板 = 改取数面）。b473 补登记——`report_dashboard` 引用它，\
+              数据集被改等于所有引用它的图表换了数据源",
+        acts: &[AuditAct::Insert, AuditAct::Update, AuditAct::Delete],
+    },
+    AuditTable {
+        table: "report_dashboard",
+        class: Governance,
+        why: "报表看板：`layout_json` 决定每张图引用哪个数据集、展示哪些口径——改一行就是\
+              改「谁能看到哪些统计」。b473 补登记（与 sys_report_board 同族）",
+        acts: &[AuditAct::Insert, AuditAct::Update, AuditAct::Delete],
+    },
+    AuditTable {
+        table: "ai_chat_history",
+        class: Data,
+        why: "AI 查询历史：每次提问写一行（问题/SQL/行数/耗时/token 用量），属该用户自己的\
+              交互记录，不改变任何人的访问能力。b473 补登记——本表由 AI 模块**裸 SQL**\
+              维护（无 SeaORM 实体），迁移经 `create_ai_chat_history(manager)`，此前被\
+              `sys_`/`gen_` 前缀白名单排除在第三向对账之外",
+        acts: &[],
+    },
+    AuditTable {
+        table: "sys_user_role",
+        class: Governance,
+        why: "用户-角色关联：这一行的增删直接改变某用户的能力边界（谁能访问什么）。\
+              b473 更正：原登记为 Infra，理由声称「用户的角色集合变更全部发生在 sys_user /\
+              sys_role 的写事务内、两表同时留痕」——可回码核实为假：assign_user_roles /\
+              select_all_auth_users / cancel_auth_user / cancel_all_auth_users 四条入口\
+              只改本表，父行一个字段都不动 ⇒ 真机零留痕。现四个入口均改在同一事务内\
+              按「用户为行主 + `_roleIds` 前后集合」留痕",
+        acts: &[AuditAct::Insert, AuditAct::Update, AuditAct::Delete],
     },
     AuditTable {
         table: "sys_role_menu",
@@ -534,9 +584,13 @@ pub const AUDIT_TABLES: &[AuditTable] = &[
     },
     AuditTable {
         table: "sys_tenant_menu",
-        class: Infra,
-        why: "租户-菜单：随租户套餐/角色授权派生",
-        acts: &[],
+        class: Governance,
+        why: "租户自建导航（L3）：`visible` / `status` / `parent_id` 决定某个菜单在**该租户**\
+              是否出现、出现在哪个分组——改一行 = 改这个租户能点到什么。b473 更正：原登记\
+              为 Infra 且理由写「随租户套餐/角色授权派生」，但 L3 的显隐与排序并不由套餐\
+              或角色派生（`sys_tenant_nav_service` 的 add/edit/remove 是独立写入口），\
+              该理由与实现相反。三写口现均同事务留痕",
+        acts: &[AuditAct::Insert, AuditAct::Update, AuditAct::Delete],
     },
     AuditTable {
         table: "sys_log_archive_anchor",
@@ -642,9 +696,20 @@ mod schema_scan {
         }
     }
 
-    /// 只关心被审计的业务表：`sys_` / `gen_` 前缀。
+    /// 只关心被审计的业务表。
+    ///
+    /// **不得按前缀白名单筛**（b473 更正）：原先只认 `sys_` / `gen_`，于是
+    /// `flow_definition` / `report_dataset` / `report_dashboard` 这三张真实建出来、
+    /// 且决定「谁能取哪些数据 / 谁能审批什么」的治理表**结构上永远进不了第三向对账**
+    /// —— 它们在报告里与"明确不需要审计"完全同形（正是本判据要治的那类盲区）。
+    ///
+    /// 排除项有两类，都是**采集面自身的假阳性**而非业务表：
+    /// - `seaql_migrations`：SeaORM 自带的迁移元数据表；
+    /// - `table` / `tables`：`up_create_tables(manager)` / `up_create_table(manager)`
+    ///   这类**聚合建表辅助函数**被 `create_` 分支误当表名（b473 实测：不加排除会
+    ///   报两张不存在的表，而"报不存在"和"真的漏登记"在输出里同形）。
     fn is_schema_table(name: &str) -> bool {
-        name.len() > 4 && (name.starts_with("sys_") || name.starts_with("gen_"))
+        name.len() > 4 && !matches!(name, "seaql_migrations" | "table" | "tables")
     }
 }
 

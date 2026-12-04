@@ -179,20 +179,42 @@ impl SysTenantMenuRepository {
         self.base.update(model).await
     }
 
-    /// 软删（del_flag='2'，并记录 update_by / update_time）
-    pub async fn soft_delete(&self, l3_id: i64, operator: &str) -> Result<u64, DbErr> {
-        let res = SysTenantMenu::update_many()
-            .col_expr(Column::DelFlag, Expr::value("2"))
-            .col_expr(Column::UpdateBy, Expr::value(operator))
-            .col_expr(
-                Column::UpdateTime,
-                Expr::value(crate::common::datetime::now_naive()),
-            )
-            .filter(Column::L3Id.eq(l3_id))
-            .filter(Column::DelFlag.eq("0"))
-            .exec(self.base.db())
-            .await?;
-        Ok(res.rows_affected)
+    /// 更新一条 L3 行（指定连接，事务内调用；b473 用于"写 + 审计同事务"）
+    pub async fn update_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        model: crate::entity::sys_tenant_menu::ActiveModel,
+    ) -> Result<Model, DbErr> {
+        self.base.update_conn(conn, model).await
+    }
+
+    /// 插入（指定连接，事务内调用；b473）。MySQL 分支与 [`Self::insert`] 同款：
+    /// 非自增主键必须显式回查。
+    pub async fn insert_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        model: crate::entity::sys_tenant_menu::ActiveModel,
+    ) -> Result<Model, DbErr> {
+        match conn.get_database_backend() {
+            DatabaseBackend::MySql => {
+                let l3_id = match &model.l3_id {
+                    ActiveValue::Set(v) | ActiveValue::Unchanged(v) => *v,
+                    _ => {
+                        return Err(DbErr::Custom(
+                            "sys_tenant_menu 插入前必须显式设置 l3_id（非自增主键）".to_string(),
+                        ));
+                    }
+                };
+                SysTenantMenu::insert(model).exec(conn).await?;
+                SysTenantMenu::find_by_id(l3_id)
+                    .one(conn)
+                    .await?
+                    .ok_or_else(|| {
+                        DbErr::RecordNotFound("sys_tenant_menu 插入后按主键回查失败".to_string())
+                    })
+            }
+            _ => SysTenantMenu::insert(model).exec_with_returning(conn).await,
+        }
     }
 
     /// 软删除——**仅当没有存活的子节点**（b310）
@@ -204,8 +226,24 @@ impl SysTenantMenuRepository {
     ///
     /// 把"无存活子节点"做成 UPDATE 的 `NOT EXISTS` 谓词后，"判定"与"写"是同一条语句：
     /// 影响 0 行即说明此刻有子节点（或行已被别人删掉），调用方据此返回 400/404。
+    ///
+    /// b473：**原先还有一份不带租户谓词、也不查子节点的 `soft_delete(l3_id, operator)`，
+    /// 全仓零调用点**——它同时缺"租户收窄"和"父删子成孤儿"两条防线，谁图省事改成调它，
+    /// 编译器不会报，而缺陷立刻生效。已删除该实现；软删只有本函数一个出口。
     pub async fn soft_delete_if_childless(
         &self,
+        tenant_id: i64,
+        l3_id: i64,
+        operator: &str,
+    ) -> Result<u64, DbErr> {
+        self.soft_delete_if_childless_conn(self.base.db(), tenant_id, l3_id, operator)
+            .await
+    }
+
+    /// [`Self::soft_delete_if_childless`] 的事务版本（b473：删除 + 审计同事务）。
+    pub async fn soft_delete_if_childless_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
         tenant_id: i64,
         l3_id: i64,
         operator: &str,
@@ -228,7 +266,7 @@ impl SysTenantMenuRepository {
             .filter(Column::TenantId.eq(tenant_id))
             .filter(Column::DelFlag.eq("0"))
             .filter(Expr::not_exists(child))
-            .exec(self.base.db())
+            .exec(conn)
             .await?;
         Ok(res.rows_affected)
     }

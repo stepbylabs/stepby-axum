@@ -759,3 +759,116 @@ async fn test_scim_email_occupancy_rejected() {
         String::from_utf8_lossy(&body)
     );
 }
+
+/// b473：SCIM Users 四条写口（create / put / patch / delete）都必须留 `sys_audit_change`。
+///
+/// ## 为什么需要这条
+///
+/// 单元判据只能证明源码里出现了 `audit_*`/`record_change`；它证不了**真机落库**。
+/// 而真机缺口恰恰是"人工 create_user 有审计、IdP 驱动的 SCIM 路径没有"——
+/// 「单条有、另一条没有」在 review 里看着像有意设计（与 b470 的 delete_role/delete_roles 同型）。
+#[tokio::test]
+async fn b473_scim_user_writes_leave_audit_change() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+    let ctx = scim_ctx().await;
+    let db = ctx.state.db.clone();
+
+    // ① create
+    let create_body = serde_json::json!({
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+        "userName": "scim.b473.audit",
+        "name": {"displayName": "审计链用户"},
+        "active": true
+    });
+    let (status, _, body) = raw_post(
+        &ctx.app,
+        ctx.peer_ip,
+        "/scim/v2/Users",
+        "application/json",
+        &create_body.to_string(),
+        &scim_headers(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "provision 应 201");
+    let uid = json_of(&body)["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    // ② put（全量）
+    let put_body = serde_json::json!({
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+        "userName": "scim.b473.audit",
+        "name": {"displayName": "审计链用户-改"},
+        "active": true
+    });
+    let (status, _, _) = raw_put(
+        &ctx.app,
+        ctx.peer_ip,
+        &format!("/scim/v2/Users/{uid}"),
+        &put_body.to_string(),
+        &scim_headers(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PUT 应 200");
+
+    // ③ patch（active=false）
+    let patch_body = serde_json::json!({
+        "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+        "Operations": [{"op": "replace", "path": "active", "value": false}]
+    });
+    let (status, _, _) = raw_request(
+        &ctx.app,
+        ctx.peer_ip,
+        Method::PATCH,
+        &format!("/scim/v2/Users/{uid}"),
+        Some(("application/json", &patch_body.to_string())),
+        &scim_headers(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PATCH 应 200");
+
+    // ④ delete（deprovision）
+    let (status, _, _) = raw_delete(
+        &ctx.app,
+        ctx.peer_ip,
+        &format!("/scim/v2/Users/{uid}"),
+        &scim_headers(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "DELETE 应 204");
+
+    // ⑤ 回库读审计：四条写口都必须有 `sys_user` 留痕，且 operator 可归因（`scim`）
+    let sql = "SELECT action, operator_name FROM sys_audit_change \
+               WHERE table_name='sys_user' AND row_pk=? ORDER BY id ASC";
+    let stmt = Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        sql.replace('?', "$1"),
+        [uid.as_str().into()],
+    );
+    let rows = db.query_all_raw(stmt).await.expect("查 sys_user 审计失败");
+    assert!(
+        rows.len() >= 4,
+        "SCIM 四条写口应各留一条审计，实得 {}",
+        rows.len()
+    );
+    let mut actions: Vec<String> = Vec::new();
+    for row in &rows {
+        let action = crate::common::raw_cell::cell_text(row, "action");
+        let operator = crate::common::raw_cell::cell_text(row, "operator_name");
+        assert_eq!(
+            operator, "scim",
+            "SCIM 留痕的操作人必须是 scim，实得 {operator}"
+        );
+        actions.push(action);
+    }
+    assert!(
+        actions.iter().any(|a| a == "INSERT"),
+        "应有 INSERT 留痕：{actions:?}"
+    );
+    assert!(
+        actions.iter().filter(|a| *a == "UPDATE").count() >= 3,
+        "put/patch/delete 三条都应是 UPDATE 留痕：{actions:?}"
+    );
+}

@@ -2914,7 +2914,7 @@ impl SysUserService {
     pub async fn reset_user_pwd(
         &self,
         dto: UserPwdResetDto,
-        _operator: &str,
+        operator: &str,
         operator_user_id: i64,
         operator_tid: i64,
     ) -> Result<(), ServiceError> {
@@ -2961,6 +2961,11 @@ impl SysUserService {
             })??;
         // b416：清零锁定计数需要用户名；`existing` 随后要整体转成 ActiveModel（不可再借用）。
         let target_user_name = existing.user_name.clone();
+        // b473：管理员重置口令 = 下发新凭据 = 「改谁能登录」，`sys_user` 台账
+        // Governance 覆盖 UPDATE，而此前本入口零 audit。before 快照在 into() 前克隆，
+        // 且**不含口令明文**（record_change 内部对敏感列统一打码）。
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&existing, "reset_user_pwd_before");
         let mut am: SysUserActiveModel = existing.into();
         am.password = Set(Some(hashed));
         // 批八十四 项 A：管理员重置 = 新口令交付给"下一个知道它的人"，口令年龄归零重算
@@ -2968,7 +2973,39 @@ impl SysUserService {
         // B4（m20261004_000003）：管理员重置密码 = 下发新初始密码，
         // 标志置回 '1'（用户下次登录被强制改密——开关开启时）
         am.must_change_pwd = Set(Some("1".to_string()));
-        self.user_repo.update(am).await?;
+        let operator_owned = operator.to_string();
+        self.db()
+            .transaction::<_, SysUserModel, sea_orm::DbErr>(|txn| {
+                let am = am.clone();
+                let before_snapshot = before_snapshot.clone();
+                let operator_owned = operator_owned.clone();
+                async move {
+                    use sea_orm::ActiveModelTrait as _;
+                    let saved = am.update(txn).await?;
+                    let after = crate::common::audit_snapshot::snapshot_or_null(
+                        &saved,
+                        "reset_user_pwd_after",
+                    );
+                    crate::service::sys_audit_change_service::record_change(
+                        txn,
+                        "sys_user",
+                        &saved.user_id.to_string(),
+                        crate::service::sys_audit_change_service::ACTION_UPDATE,
+                        Some(before_snapshot),
+                        Some(after),
+                        crate::service::sys_audit_change_service::resolve_operator(
+                            txn,
+                            Some(operator_user_id),
+                            Some(operator_owned.as_str()),
+                        )
+                        .await,
+                    )
+                    .await?;
+                    Ok(saved)
+                }
+                .boxed()
+            })
+            .await?;
 
         // b416：管理员重置口令 = 该账号已换新凭据，针对**旧口令**的失败锁定不再有任何
         // 意义。此前这条路径不清计数：管理员把新口令交给用户，用户登录仍被
@@ -3114,11 +3151,48 @@ impl SysUserService {
         let now = crate::common::datetime::now_naive();
         // b416：停用分支要在 `existing` 被移走前留下用户名（锁定计数按用户名分键）。
         let target_user_name = existing.user_name.clone();
+        // b473：启停 = 「改谁能登录」，`sys_user` 台账登记为 Governance，
+        // 而此前本入口的 status 变更**零 audit**（与 edit_user 那条路径不对称）。
+        // 快照必须在 into() 消耗前克隆——否则 after 只有 ActiveModel 缺列。
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&existing, "update_user_status_before");
         let mut am: SysUserActiveModel = existing.into();
         am.status = Set(Some(status.to_string()));
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(now));
-        self.user_repo.update(am).await?;
+        let _applied: SysUserModel = self
+            .db()
+            .transaction::<_, SysUserModel, sea_orm::DbErr>(|txn| {
+                let before_snapshot = before_snapshot.clone();
+                let operator_owned = operator.to_string();
+                async move {
+                    use sea_orm::ActiveModelTrait as _;
+                    let saved = am.update(txn).await?;
+                    // 审计与业务写同事务：留痕失败 ⇒ 整笔回滚，不留"状态已改但无痕"。
+                    let after = crate::common::audit_snapshot::snapshot_or_null(
+                        &saved,
+                        "update_user_status_after",
+                    );
+                    crate::service::sys_audit_change_service::record_change(
+                        txn,
+                        "sys_user",
+                        &saved.user_id.to_string(),
+                        crate::service::sys_audit_change_service::ACTION_UPDATE,
+                        Some(before_snapshot),
+                        Some(after),
+                        crate::service::sys_audit_change_service::resolve_operator(
+                            txn,
+                            Some(operator_user_id),
+                            Some(operator_owned.as_str()),
+                        )
+                        .await,
+                    )
+                    .await?;
+                    Ok(saved)
+                }
+                .boxed()
+            })
+            .await?;
 
         // b104：停用即撤权（`pwd_ver` 递增 + SSO 令牌全量吊销，单一出口），放在服务层
         // 而不是 handler —— 这是**所有**调用方都必须满足的授权边界（auth 中间件不查
@@ -3172,6 +3246,7 @@ impl SysUserService {
         role_ids: Vec<i64>,
         operator_user_id: i64,
         operator_tid: i64,
+        operator_name: &str,
     ) -> Result<(), ServiceError> {
         // 超管保护：禁止修改超级管理员角色绑定
         if user_id == SUPER_ADMIN_USER_ID {
@@ -3225,10 +3300,20 @@ impl SysUserService {
             .await?;
 
         let user_role_repo = self.user_role_repo.clone();
+        let operator_name = operator_name.to_string();
         self.db()
             .transaction::<_, (), sea_orm::DbErr>(|txn| {
                 let role_ids = granted_role_ids.clone();
+                let operator_name = operator_name.clone();
                 async move {
+                    // b473：用户角色集合 diff 必须在变更前读——`sys_user_role` 的改一行
+                    // 就等于"谁能访问什么"变了（授权表的信任关系）。审计台账此前把它登记为
+                    // Infra 并声称"由 sys_user / sys_role 的写事务同时留痕"，但本入口
+                    // 改的是关联表本身、`sys_user` 行一个字段都不动 ⇒ 真机 `sys_audit_change`
+                    // 里"谁被加了什么角色"一行都没有（假声明）。
+                    let before_role_ids = user_role_repo
+                        .find_role_ids_by_user_id_conn(txn, user_id)
+                        .await?;
                     // 先删除旧关联（通过 Repository；v5-D12 Group：仅删管理员手授行
                     // source='admin'，保留 SCIM 组联动行——消除回写抖动）
                     user_role_repo
@@ -3236,8 +3321,41 @@ impl SysUserService {
                         .await?;
                     // 再写入新关联（幂等抢占式：scim 已有行抢占为 admin，防撞唯一约束）
                     user_role_repo
-                        .upsert_admin_grants_conn(txn, user_id, role_ids)
+                        .upsert_admin_grants_conn(txn, user_id, role_ids.clone())
                         .await?;
+                    // b473：审计留痕（同事务）。快照以用户行为抬头（记事主），
+                    // `_roleIds` 记录授权集合的前后态——只有集合 diff 才答得出
+                    // "这次授权加了/减了哪个角色"。
+                    let after_role_ids = user_role_repo
+                        .find_role_ids_by_user_id_conn(txn, user_id)
+                        .await?;
+                    let before = crate::common::audit_snapshot::snapshot_with_list(
+                        &serde_json::json!({ "userId": user_id }),
+                        "_roleIds",
+                        &before_role_ids,
+                        "assign_user_roles_before",
+                    );
+                    let after = crate::common::audit_snapshot::snapshot_with_list(
+                        &serde_json::json!({ "userId": user_id }),
+                        "_roleIds",
+                        &after_role_ids,
+                        "assign_user_roles_after",
+                    );
+                    crate::service::sys_audit_change_service::record_change(
+                        txn,
+                        "sys_user_role",
+                        &user_id.to_string(),
+                        crate::service::sys_audit_change_service::ACTION_UPDATE,
+                        Some(before),
+                        Some(after),
+                        crate::service::sys_audit_change_service::resolve_operator(
+                            txn,
+                            Some(operator_user_id),
+                            Some(operator_name.as_str()),
+                        )
+                        .await,
+                    )
+                    .await?;
                     Ok(())
                 }
                 .boxed()

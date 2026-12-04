@@ -102,16 +102,43 @@ pub fn snapshot_with_members<T: Serialize + ?Sized>(
     members: &[i64],
     site: &str,
 ) -> serde_json::Value {
+    snapshot_with_list(value, "_members", members, site)
+}
+
+/// [`snapshot_with_members`] 的通用形态：给实体快照附加**任意键名**的 id 集合（b473）。
+///
+/// # 为什么需要更通用的形态
+///
+/// 同一件事（「这一行的变更其实还改了另一张关系表的集合」）不止 SCIM 组一处：
+/// 用户角色绑定（`sys_user_role`）、角色授权用户（也是 `sys_user_role`）都在
+/// 父表那一条留痕里记录集合 diff。若每个场景各写一份"加 `_xxx` 键"的实现，
+/// 就会在"升序去重 / 序列化失败口径"上各写各的——那正是本模块开头立的禁忌。
+///
+/// # 形状约定
+///
+/// ```json
+/// { ...抬头字段..., "_roleIds": [1, 2, 3] }
+/// ```
+///
+/// 集合**升序 + 去重**：同样的两个集合必须产出逐字节相同的快照，否则 diff 里
+/// 永远显示"改过"。失败口径与 [`snapshot_or_null`] 一致（留痕 + 原样返回，
+/// 不塞假数组——"读不到"与"确实为空"必须可区分）。
+pub fn snapshot_with_list<T: Serialize + ?Sized>(
+    value: &T,
+    key: &str,
+    ids: &[i64],
+    site: &str,
+) -> serde_json::Value {
     let mut base = snapshot_or_null(value, site);
     let Some(obj) = base.as_object_mut() else {
-        // 抬头本身没序列化成对象 ⇒ 已经留痕了，不再叠加一个假成员数组
+        // 抬头本身没序列化成对象 ⇒ 已经留痕了，不再叠加一个假集合
         return base;
     };
-    let mut sorted = members.to_vec();
+    let mut sorted = ids.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
     obj.insert(
-        "_members".to_string(),
+        key.to_string(),
         serde_json::Value::Array(sorted.into_iter().map(serde_json::Value::from).collect()),
     );
     base

@@ -474,8 +474,41 @@ impl ReportDatasetService {
             del_flag: Set(Some("0".to_string())),
             ..Default::default()
         };
-        let model = ReportDatasetEntity::insert(am)
-            .exec_with_returning(&self.db)
+        // b473：数据集是治理表（`sql_template` 决定这张报表能取哪些原始数据），
+        // insert 与审计同事务。此前 `report_dataset` 因 `is_schema_table` 的
+        // `sys_`/`gen_` 前缀白名单被排除在第三向对账之外 ⇒ 既没审计也没登记。
+        let operator_owned = operator.to_string();
+        let model = self
+            .db
+            .transaction::<_, ReportDatasetModel, sea_orm::DbErr>(|txn| {
+                let am = am.clone();
+                let operator_owned = operator_owned.clone();
+                Box::pin(async move {
+                    let model = ReportDatasetEntity::insert(am)
+                        .exec_with_returning(txn)
+                        .await?;
+                    let after = crate::common::audit_snapshot::snapshot_or_null(
+                        &model,
+                        "report_dataset_add",
+                    );
+                    crate::service::sys_audit_change_service::record_change(
+                        txn,
+                        "report_dataset",
+                        &model.dataset_id.to_string(),
+                        crate::service::sys_audit_change_service::ACTION_INSERT,
+                        None,
+                        Some(after),
+                        crate::service::sys_audit_change_service::resolve_operator(
+                            txn,
+                            None,
+                            Some(operator_owned.as_str()),
+                        )
+                        .await,
+                    )
+                    .await?;
+                    Ok(model)
+                })
+            })
             .await?;
         Ok(DatasetVo::from_model(&model))
     }
@@ -519,6 +552,9 @@ impl ReportDatasetService {
         // 与 preview 回写 CAS（本文件 744 行段）竞态——旧采样回写会把刚改的模板
         // 元数据又盖回去。CAS 判据 = 快照 update_time，落空 → 409 可归因。
         let snapshot_update_time = m.update_time;
+        // b473：before 快照在改前读（同一份 CAS 快照即变更前态）。
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&m, "report_dataset_edit_before");
         let mut am: ReportDatasetActiveModel = m.into();
         am.dataset_name = Set(dto.dataset_name);
         am.sql_template = Set(dto.sql_template);
@@ -538,16 +574,61 @@ impl ReportDatasetService {
             // 存量行 update_time 为 NULL：`= NULL` 恒假，必须用 IS NULL 保持可比对
             None => upd.filter(ReportDatasetColumn::UpdateTime.is_null()),
         };
-        let res = upd.exec(&self.db).await?;
-        if res.rows_affected == 0 {
-            tracing::warn!(
-                dataset_id,
-                "数据集编辑 CAS 落空：并发更新过（后写覆盖已拦截）"
-            );
-            return Err(ServiceError::conflict(&crate::tr!(
-                "error.report.dataset_conflict"
-            )));
-        }
+        // b473：UPDATE 与审计同事务；CAS 落空（0 行）不留痕（条件更新只在真的改了时留）。
+        let operator_owned = operator.to_string();
+        self.db
+            .transaction::<_, (), sea_orm::DbErr>(|txn| {
+                let before_snapshot = before_snapshot.clone();
+                let operator_owned = operator_owned.clone();
+                let upd = upd.clone();
+                Box::pin(async move {
+                    let res = upd.exec(txn).await?;
+                    if res.rows_affected == 0 {
+                        return Err(sea_orm::DbErr::Custom(
+                            "report_dataset_edit_cas_miss".to_string(),
+                        ));
+                    }
+                    let updated = ReportDatasetEntity::find_by_id(dataset_id)
+                        .one(txn)
+                        .await?
+                        .ok_or_else(|| {
+                            sea_orm::DbErr::Custom("report_dataset_edit_row_missing".to_string())
+                        })?;
+                    let after = crate::common::audit_snapshot::snapshot_or_null(
+                        &updated,
+                        "report_dataset_edit_after",
+                    );
+                    crate::service::sys_audit_change_service::audit_update(
+                        txn,
+                        "report_dataset",
+                        &updated.dataset_id.to_string(),
+                        &before_snapshot,
+                        &after,
+                        None,
+                        Some(operator_owned.as_str()),
+                    )
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(sea_orm::DbErr::Custom(ref msg))
+                    if msg == "report_dataset_edit_cas_miss" =>
+                {
+                    tracing::warn!(
+                        dataset_id,
+                        "数据集编辑 CAS 落空：并发更新过（后写覆盖已拦截）"
+                    );
+                    ServiceError::conflict(&crate::tr!("error.report.dataset_conflict"))
+                }
+                sea_orm::TransactionError::Transaction(sea_orm::DbErr::Custom(ref msg))
+                    if msg == "report_dataset_edit_row_missing" =>
+                {
+                    ServiceError::not_found(&crate::tr!("error.report.dataset_not_found"))
+                }
+                other => ServiceError::from(other),
+            })?;
         let updated = ReportDatasetEntity::find_by_id(dataset_id)
             .one(&self.db)
             .await?
@@ -587,20 +668,28 @@ impl ReportDatasetService {
             rows.into_iter().map(|m| (m.dataset_id, m)).collect();
         // (id, 原 code, 归属租户)：改名值必须逐行不同，故把原 code 一起带出来；租户用于
         // 删除前的引用扫描范围（平台看板可引用任意租户数据集）。
-        let mut deletable: Vec<(i64, String, i64)> = Vec::new();
+        // b473：同时带出**原始行**作为审计 before 快照——改名后 code 已释放成
+        // `xxx_deleted_<id>`，快照里认不出删的是哪条数据集。
+        let mut deletable: Vec<(i64, String, i64, ReportDatasetModel)> = Vec::new();
         for id in dataset_ids {
             if let Some(m) = by_id
                 .remove(&id)
                 .filter(|mm| mm.del_flag.as_deref() == Some("0"))
             {
                 self.ensure_access(m.tenant_id, operator_tid)?;
-                deletable.push((id, m.dataset_code, m.tenant_id));
+                deletable.push((id, m.dataset_code.clone(), m.tenant_id, m));
             }
         }
         // 引用完整性（b224）：被大屏引用的数据集不得直接删——删了之后大屏每张图永久报
         // "数据集不存在"，而删除者当时看不到任何提示。级联删图表会把别人的画布悄悄改掉，
         // 因此选择拦下来并点名看板。判据在事务内，阻塞时一行都不改。
-        if let Some(err) = dataset_in_use_error(dataset_delete_blockers(&txn, &deletable).await?) {
+        let blocker_input: Vec<(i64, String, i64)> = deletable
+            .iter()
+            .map(|(id, code, tid, _)| (*id, code.clone(), *tid))
+            .collect();
+        if let Some(err) =
+            dataset_in_use_error(dataset_delete_blockers(&txn, &blocker_input).await?)
+        {
             return Err(err);
         }
         if !deletable.is_empty() {
@@ -608,7 +697,11 @@ impl ReportDatasetService {
             // （唯一索引不含 del_flag），而每行要写入的改名值各不相同 ⇒ 批量语句拼不出。
             // 保留批量读（上方一次 is_in 批查）以维持"错误顺序按入参、无 2N 次往返"的既有语义。
             let now = crate::common::datetime::now_naive();
-            for (id, code, _tid) in &deletable {
+            for (id, code, _tid, original) in &deletable {
+                let before_snapshot = crate::common::audit_snapshot::snapshot_or_null(
+                    original,
+                    "report_dataset_remove_before",
+                );
                 ReportDatasetEntity::update_many()
                     .col_expr(
                         ReportDatasetColumn::DelFlag,
@@ -626,6 +719,32 @@ impl ReportDatasetService {
                     .filter(ReportDatasetColumn::DatasetId.eq(*id))
                     .exec(&txn)
                     .await?;
+                // 改后快照（del_flag='1' + 改名后的 code）：与 before 的差集即"删掉了哪条"。
+                let after_snapshot =
+                    ReportDatasetEntity::find_by_id(*id)
+                        .one(&txn)
+                        .await?
+                        .map(|m| {
+                            crate::common::audit_snapshot::snapshot_or_null(
+                                &m,
+                                "report_dataset_remove_after",
+                            )
+                        });
+                crate::service::sys_audit_change_service::record_change(
+                    &txn,
+                    "report_dataset",
+                    &id.to_string(),
+                    crate::service::sys_audit_change_service::ACTION_DELETE,
+                    Some(before_snapshot),
+                    after_snapshot,
+                    crate::service::sys_audit_change_service::resolve_operator(
+                        &txn,
+                        None,
+                        Some(operator),
+                    )
+                    .await,
+                )
+                .await?;
             }
         }
         txn.commit()
@@ -912,6 +1031,9 @@ impl ReportDatasetService {
             // 布局的后写会静默抹掉设计者 B 已提交的 v2（双方都收到 200，布局是纯 JSON
             // 无外键无 diff，事后无法发现）。0 行受影响 ⇒ 并发更新过 ⇒ 409 提示刷新。
             let snapshot_update_time = m.update_time;
+            // b473：before 快照在改前读（同一份 CAS 快照即变更前态）。
+            let before_snapshot =
+                crate::common::audit_snapshot::snapshot_or_null(&m, "report_dashboard_save_before");
             let mut am: ReportDashboardActiveModel = m.into();
             am.dashboard_name = Set(dto.dashboard_name);
             am.layout_json = Set(dto.layout_json.to_string());
@@ -928,16 +1050,63 @@ impl ReportDatasetService {
                 // 存量行 update_time 为 NULL：`= NULL` 恒假，必须用 IS NULL 保持可比对
                 None => upd.filter(ReportDashboardColumn::UpdateTime.is_null()),
             };
-            let res = upd.exec(&self.db).await?;
-            if res.rows_affected == 0 {
-                tracing::warn!(
-                    dashboard_id,
-                    "看板保存 CAS 落空：并发更新过（后写覆盖已拦截）"
-                );
-                return Err(ServiceError::conflict(&crate::tr!(
-                    "error.report.dashboard_conflict"
-                )));
-            }
+            // b473：UPDATE 与审计同事务；CAS 落空（0 行）不留痕。
+            let operator_owned = operator.to_string();
+            self.db
+                .transaction::<_, (), sea_orm::DbErr>(|txn| {
+                    let before_snapshot = before_snapshot.clone();
+                    let operator_owned = operator_owned.clone();
+                    let upd = upd.clone();
+                    Box::pin(async move {
+                        let res = upd.exec(txn).await?;
+                        if res.rows_affected == 0 {
+                            return Err(sea_orm::DbErr::Custom(
+                                "report_dashboard_save_cas_miss".to_string(),
+                            ));
+                        }
+                        let updated = ReportDashboardEntity::find_by_id(dashboard_id)
+                            .one(txn)
+                            .await?
+                            .ok_or_else(|| {
+                                sea_orm::DbErr::Custom(
+                                    "report_dashboard_save_row_missing".to_string(),
+                                )
+                            })?;
+                        let after = crate::common::audit_snapshot::snapshot_or_null(
+                            &updated,
+                            "report_dashboard_save_after",
+                        );
+                        crate::service::sys_audit_change_service::audit_update(
+                            txn,
+                            "report_dashboard",
+                            &updated.dashboard_id.to_string(),
+                            &before_snapshot,
+                            &after,
+                            None,
+                            Some(operator_owned.as_str()),
+                        )
+                        .await?;
+                        Ok(())
+                    })
+                })
+                .await
+                .map_err(|e| match e {
+                    sea_orm::TransactionError::Transaction(sea_orm::DbErr::Custom(ref msg))
+                        if msg == "report_dashboard_save_cas_miss" =>
+                    {
+                        tracing::warn!(
+                            dashboard_id,
+                            "看板保存 CAS 落空：并发更新过（后写覆盖已拦截）"
+                        );
+                        ServiceError::conflict(&crate::tr!("error.report.dashboard_conflict"))
+                    }
+                    sea_orm::TransactionError::Transaction(sea_orm::DbErr::Custom(ref msg))
+                        if msg == "report_dashboard_save_row_missing" =>
+                    {
+                        ServiceError::not_found(&crate::tr!("error.report.dashboard_not_found"))
+                    }
+                    other => ServiceError::from(other),
+                })?;
             let updated = ReportDashboardEntity::find_by_id(dashboard_id)
                 .one(&self.db)
                 .await?
@@ -974,8 +1143,39 @@ impl ReportDatasetService {
                 del_flag: Set(Some("0".to_string())),
                 ..Default::default()
             };
-            let model = ReportDashboardEntity::insert(am)
-                .exec_with_returning(&self.db)
+            // b473：新建看板 = 建立"谁能看到哪些统计"，insert 与审计同事务。
+            let operator_owned = operator.to_string();
+            let model = self
+                .db
+                .transaction::<_, ReportDashboardModel, sea_orm::DbErr>(|txn| {
+                    let am = am.clone();
+                    let operator_owned = operator_owned.clone();
+                    Box::pin(async move {
+                        let model = ReportDashboardEntity::insert(am)
+                            .exec_with_returning(txn)
+                            .await?;
+                        let after = crate::common::audit_snapshot::snapshot_or_null(
+                            &model,
+                            "report_dashboard_add",
+                        );
+                        crate::service::sys_audit_change_service::record_change(
+                            txn,
+                            "report_dashboard",
+                            &model.dashboard_id.to_string(),
+                            crate::service::sys_audit_change_service::ACTION_INSERT,
+                            None,
+                            Some(after),
+                            crate::service::sys_audit_change_service::resolve_operator(
+                                txn,
+                                None,
+                                Some(operator_owned.as_str()),
+                            )
+                            .await,
+                        )
+                        .await?;
+                        Ok(model)
+                    })
+                })
                 .await?;
             Ok(DashboardVo::from_model(&model))
         }
@@ -1053,18 +1253,23 @@ impl ReportDatasetService {
             .await?;
         let mut by_id: std::collections::HashMap<i64, ReportDashboardModel> =
             rows.into_iter().map(|m| (m.dashboard_id, m)).collect();
-        let mut deletable: Vec<(i64, String)> = Vec::new();
+        let mut deletable: Vec<(i64, String, ReportDashboardModel)> = Vec::new();
         for id in dashboard_ids {
             if let Some(m) = by_id.remove(&id) {
                 self.ensure_access(m.tenant_id, operator_tid)?;
-                deletable.push((id, m.dashboard_code));
+                deletable.push((id, m.dashboard_code.clone(), m));
             }
         }
         if !deletable.is_empty() {
             // 与 `remove_dataset` 同口径：软删同时释放 `uq_report_dashboard_code`
             // （唯一索引不含 del_flag，逐行改名值不同 ⇒ 只能逐行 UPDATE，仍在同一事务内）
             let now = crate::common::datetime::now_naive();
-            for (id, code) in &deletable {
+            for (id, code, original) in &deletable {
+                // b473：before 必须是改名前的原始行（改名后 code 释放，认不出删的是哪块）。
+                let before_snapshot = crate::common::audit_snapshot::snapshot_or_null(
+                    original,
+                    "report_dashboard_remove_before",
+                );
                 ReportDashboardEntity::update_many()
                     .col_expr(
                         ReportDashboardColumn::DelFlag,
@@ -1082,6 +1287,31 @@ impl ReportDatasetService {
                     .filter(ReportDashboardColumn::DashboardId.eq(*id))
                     .exec(&txn)
                     .await?;
+                let after_snapshot =
+                    ReportDashboardEntity::find_by_id(*id)
+                        .one(&txn)
+                        .await?
+                        .map(|m| {
+                            crate::common::audit_snapshot::snapshot_or_null(
+                                &m,
+                                "report_dashboard_remove_after",
+                            )
+                        });
+                crate::service::sys_audit_change_service::record_change(
+                    &txn,
+                    "report_dashboard",
+                    &id.to_string(),
+                    crate::service::sys_audit_change_service::ACTION_DELETE,
+                    Some(before_snapshot),
+                    after_snapshot,
+                    crate::service::sys_audit_change_service::resolve_operator(
+                        &txn,
+                        None,
+                        Some(operator),
+                    )
+                    .await,
+                )
+                .await?;
             }
         }
         txn.commit()

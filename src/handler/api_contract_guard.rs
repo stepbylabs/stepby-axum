@@ -2406,26 +2406,32 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
     /// 文件 → 至少要有的调用点数。
     ///
     /// 计数而不是"出现过"：只判"文件里提到过通道"时，撤掉其中一个读点照样绿
-    /// （b134(c) 实测过的同一形状）。b157 项 4 实测 **31 处 / 13 个服务文件**。
+    /// （b134(c) 实测过的同一形状）。b157 项 4 实测 **31 处 / 13 个服务文件**；
+    /// b473 补登记 5 个新消费者（治理面/SCIM/租户导航/GDPR 匿名化），实测 **66 处 / 18 个服务文件**。
     const SNAPSHOT_WIRING: &[(&str, usize)] = &[
+        ("src/service/flow_definition_service.rs", 6),
         ("src/service/gen_table_service.rs", 1),
+        ("src/service/report_dataset_service.rs", 10),
+        ("src/service/scim_service.rs", 5),
         ("src/service/sys_audit_change_service.rs", 4),
-        ("src/service/sys_config_service.rs", 2),
+        ("src/service/sys_config_service.rs", 3),
         ("src/service/sys_dept_service.rs", 2),
         ("src/service/sys_dict_service.rs", 2),
         ("src/service/sys_job_service.rs", 1),
         ("src/service/sys_menu_service.rs", 2),
         ("src/service/sys_notice_service.rs", 1),
         ("src/service/sys_post_service.rs", 1),
-        ("src/service/sys_role_service.rs", 4),
+        ("src/service/sys_role_service.rs", 8),
+        ("src/service/sys_tenant_nav_service.rs", 3),
         ("src/service/sys_tenant_service.rs", 3),
-        ("src/service/sys_user_service.rs", 4),
+        ("src/service/sys_user_service.rs", 8),
         ("src/service/sys_web_hook_service.rs", 4),
+        ("src/service/user_erasure_service.rs", 2),
     ];
 
     /// 表条数与站点总数由编译期钉住：漏登记一个文件、或改一处而不改表 ⇒ **构建失败**，
     /// 不必等谁记得跑判据（前言 ⑥/㉘：真实树照样全绿的那族形状就是"登记表少一行"）。
-    const _: () = assert!(SNAPSHOT_WIRING.len() == 13);
+    const _: () = assert!(SNAPSHOT_WIRING.len() == 18);
 
     /// 接线计数：限定路径写法只有一条来路（`use …::snapshot_or_null` 的裸名调用不在本仓写法里，
     /// 而把它算进来会让本文件里那条断言字符串自己顶住计数——㉔：反向 needle 不得由自己的字面量供给）。

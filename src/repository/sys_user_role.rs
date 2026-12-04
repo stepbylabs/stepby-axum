@@ -168,6 +168,26 @@ impl SysUserRoleRepository {
 
     // ==================== 事务上下文方法（_conn 系列） ====================
 
+    /// 事务内查某用户的角色 id 集合（b473：授权前后态 diff 用）。
+    ///
+    /// 与 [`Self::find_by_user_id`] 同口径（不过滤 source），但走指定连接，
+    /// 保证"变更前读"与"变更后读"落在**同一个事务快照**里——两条读若各开连接，
+    /// 中间被并发授权插入的行会混进 diff，审计里就出现"谁都没改过的变更"。
+    pub async fn find_role_ids_by_user_id_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        user_id: i64,
+    ) -> Result<Vec<i64>, DbErr> {
+        SysUserRole::find()
+            .filter(Column::UserId.eq(user_id))
+            .select_only()
+            .column(Column::RoleId)
+            .into_tuple::<(i64,)>()
+            .all(conn)
+            .await
+            .map(|rows| rows.into_iter().map(|(rid,)| rid).collect())
+    }
+
     /// 删除某用户的所有角色关联（使用指定连接，用于事务内调用）
     pub async fn delete_by_user_id_conn<C: ConnectionTrait>(
         &self,
@@ -202,6 +222,34 @@ impl SysUserRoleRepository {
     ) -> Result<DeleteResult, DbErr> {
         SysUserRole::delete_many()
             .filter(Column::RoleId.eq(role_id))
+            .exec(conn)
+            .await
+    }
+
+    /// 删除指定用户+角色的单条关联（事务内；b473：取消授权与留痕必须同事务）
+    pub async fn delete_by_user_and_role_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        user_id: i64,
+        role_id: i64,
+    ) -> Result<DeleteResult, DbErr> {
+        SysUserRole::delete_many()
+            .filter(Column::UserId.eq(user_id))
+            .filter(Column::RoleId.eq(role_id))
+            .exec(conn)
+            .await
+    }
+
+    /// 删除某角色下多个用户的关联（事务内；b473：批量取消授权与留痕同事务）
+    pub async fn delete_by_role_and_users_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        role_id: i64,
+        user_ids: &[i64],
+    ) -> Result<DeleteResult, DbErr> {
+        SysUserRole::delete_many()
+            .filter(Column::RoleId.eq(role_id))
+            .filter(Column::UserId.is_in(user_ids.iter().copied()))
             .exec(conn)
             .await
     }
@@ -265,6 +313,24 @@ impl SysUserRoleRepository {
     ) -> Result<u64, DbErr> {
         let n = models.len() as u64;
         let _res = SysUserRole::insert_many(models).exec(conn).await?;
+        Ok(n)
+    }
+
+    /// 事务内的**幂等**批量插入（b473）：与 [`Self::insert_many`] 同语义
+    /// （复合主键冲突即忽略），但走指定连接，供"插入 + 审计留痕同事务"使用。
+    ///
+    /// 走裸 `insert_many` 会退回 b279 修掉的缺陷（并发勾选同一用户撞主键 → 500 假失败），
+    /// 因此事务内这条路径也必须带 `on_conflict_do_nothing_on`。
+    pub async fn insert_many_idempotent_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        models: Vec<ActiveModel>,
+    ) -> Result<u64, DbErr> {
+        let n = models.len() as u64;
+        SysUserRole::insert_many(models)
+            .on_conflict_do_nothing_on([Column::UserId, Column::RoleId])
+            .exec(conn)
+            .await?;
         Ok(n)
     }
 

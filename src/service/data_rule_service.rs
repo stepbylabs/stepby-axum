@@ -393,7 +393,13 @@ impl DataRuleService {
     }
 
     /// 软删（del_flag=1）——停用语义保留审计；同时清除角色关联（即时收敛）
-    pub async fn remove(&self, rule_id: i64, operator_tid: i64) -> Result<(), ServiceError> {
+    pub async fn remove(
+        &self,
+        rule_id: i64,
+        operator_tid: i64,
+        operator_user_id: Option<i64>,
+        operator_name: Option<&str>,
+    ) -> Result<(), ServiceError> {
         let existing = sys_data_rule::Entity::find_by_id(rule_id)
             .one(self.db.as_ref())
             .await?
@@ -430,8 +436,8 @@ impl DataRuleService {
             "sys_data_rule",
             &rule_id.to_string(),
             &removed,
-            None,
-            None,
+            operator_user_id,
+            operator_name,
         )
         .await?;
         txn.commit().await?;

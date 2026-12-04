@@ -168,7 +168,15 @@ pub async fn purge(
 ) -> Result<AjaxResult<u64>, AppError> {
     ensure_ids_within_limit(&body.ids)?;
     let scope = crate::common::tenant::tenant_scope(operator.tenant_id());
-    let removed = recycle_service::purge(&state.db, &body.table, scope, &body.ids).await?;
+    let removed = recycle_service::purge(
+        &state.db,
+        &body.table,
+        scope,
+        &body.ids,
+        Some(operator.username()),
+        operator.user_id_i64().ok(),
+    )
+    .await?;
     Ok(AjaxResult::success(removed))
 }
 

@@ -1193,6 +1193,7 @@ pub async fn auth_role(
             role_ids,
             operator_user_id,
             operator.tenant_id(),
+            operator.username(),
         )
         .await?;
     Ok(AjaxResult::success_msg(&crate::tr!(

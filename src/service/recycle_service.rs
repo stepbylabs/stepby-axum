@@ -940,6 +940,37 @@ pub async fn restore(
                 restored += 1;
                 restored_ids.push(row.id);
                 progressed = true;
+                // b473：恢复 = 把一行从"已删"改回"在用"，是治理动作（尤其 sys_user /
+                // sys_role 等表）。审计记 UPDATE：before 为"已删态 + 改名值"，
+                // after 为"已恢复"。必须在事务内（失败令整批回滚）。
+                let before_snapshot = serde_json::json!({
+                    "table": meta.table,
+                    "id": row.id,
+                    "label": row.label,
+                    "restored": false,
+                });
+                let after_snapshot = serde_json::json!({
+                    "table": meta.table,
+                    "id": row.id,
+                    "label": row.label,
+                    "restored": true,
+                });
+                crate::service::sys_audit_change_service::record_change(
+                    &txn,
+                    meta.table,
+                    &row.id.to_string(),
+                    crate::service::sys_audit_change_service::ACTION_UPDATE,
+                    Some(before_snapshot),
+                    Some(after_snapshot),
+                    crate::service::sys_audit_change_service::resolve_operator(
+                        &txn,
+                        None,
+                        Some(operator),
+                    )
+                    .await,
+                )
+                .await
+                .map_err(|e| ServiceError::internal("恢复留痕失败").with_source(e))?;
                 for (col, value) in assign {
                     taken.push((col, value.clone()));
                     renamed_out.push(RenamedCell {
@@ -1244,12 +1275,55 @@ async fn purge_one(
     Ok(PurgeOutcome::Deleted)
 }
 
+/// 读一行的展示列（b473：物理删除**之前**调用——删完就查不到"删的是哪条"）。
+///
+/// 读不到（行已不在 / 标签列解析失败）一律返回 `None`，不让留痕本身阻断删除：
+/// 审计记的是"这次删了哪一行"，不是"这一行必须能被读出标签"。
+async fn read_row_label(
+    txn: &sea_orm::DatabaseTransaction,
+    meta: &RecycleTable,
+    id: i64,
+    tenant_col: &str,
+    tid: Option<i64>,
+) -> Result<Option<String>, ServiceError> {
+    if !identifier_is_safe(meta.table) || !identifier_is_safe(meta.pk) {
+        return Ok(None);
+    }
+    let backend = txn.get_database_backend();
+    let mut binder = Binder::new(
+        backend,
+        format!("SELECT {} FROM {}", meta.label, meta.table),
+    );
+    let id_ph = binder.bind_i64(id);
+    let mut where_sql = format!(" WHERE {} = {id_ph}", meta.pk);
+    if !tenant_col.is_empty() {
+        where_sql.push_str(&format!(
+            " AND {tenant_col} = {}",
+            binder.bind_i64(tid.unwrap_or(0))
+        ));
+    }
+    binder.push(&where_sql);
+    let row = txn
+        .query_one_raw(binder.finish())
+        .await
+        .map_err(|e| ServiceError::internal("读取彻底删除行标识失败").with_source(e))?;
+    Ok(row.and_then(|r| raw_cell::optional_str(&r, meta.label).ok().flatten()))
+}
+
 /// 彻底删除（物理删除）。**只作用于软删行**。
+///
+/// b473：本函数是**不可逆**动作，且作用于 `RECYCLE_TABLES` 里任意表（含 `sys_user` /
+/// `sys_role` / `sys_menu` 等治理表）——此前整条链路一条 `sys_audit_change` 都没有，
+/// 被彻底删掉的治理行连「曾有这一行、被谁在何时物理删掉」都查不到。现在对**真的被删掉
+/// 的行**逐行留痕（`purge_one` 返回 `Deleted` 才算数：`NotMatched` 是"什么都没做"，
+/// 给它留痕会产出一条描述"无动作"的记录，比缺失更难排障）。
 pub async fn purge(
     db: &DatabaseConnection,
     table: &str,
     scope: Option<i64>,
     ids: &[i64],
+    operator_name: Option<&str>,
+    operator_user_id: Option<i64>,
 ) -> Result<u64, ServiceError> {
     let meta = lookup(table).ok_or_else(|| {
         ServiceError::not_found(&crate::tr!(
@@ -1273,6 +1347,8 @@ pub async fn purge(
     // "只给真的被删掉的行清关联"。重复 id 不会重复计数——第二次删影响行数为 0。
     let mut removed = 0u64;
     for id in ids {
+        // b473：物理删除不可逆，被删的行必须在删除前读出可读标识（删完就再也查不到）。
+        let label_before = read_row_label(&txn, meta, *id, tenant_col, tid).await?;
         match purge_one(
             &txn,
             backend,
@@ -1284,7 +1360,32 @@ pub async fn purge(
         )
         .await?
         {
-            PurgeOutcome::Deleted => removed += 1,
+            PurgeOutcome::Deleted => {
+                removed += 1;
+                // 只为**真的被删掉**的行留痕：`NotMatched` 是"什么都没做"，
+                // 给它留痕会产出一条描述"无动作"的记录（AGENTS 第 20 条）。
+                let snapshot = serde_json::json!({
+                    "table": meta.table,
+                    "id": id,
+                    "label": label_before,
+                });
+                crate::service::sys_audit_change_service::record_change(
+                    &txn,
+                    meta.table,
+                    &id.to_string(),
+                    crate::service::sys_audit_change_service::ACTION_DELETE,
+                    Some(snapshot),
+                    None,
+                    crate::service::sys_audit_change_service::resolve_operator(
+                        &txn,
+                        operator_user_id,
+                        operator_name,
+                    )
+                    .await,
+                )
+                .await
+                .map_err(|e| ServiceError::internal("彻底删除留痕失败").with_source(e))?;
+            }
             PurgeOutcome::NotMatched => {}
             PurgeOutcome::BlockedByTextChildren(child_table, n) => {
                 // 手动彻底删除是**显式意图**：不能静默返回 0（使用者只会看到"点了没反应"），
@@ -1436,6 +1537,7 @@ async fn auto_purge_table(
     let mut removed = 0u64;
     let mut skipped = 0u64;
     for id in ids {
+        let label_before = read_row_label(&txn, meta, id, "", None).await?;
         match purge_one(
             &txn,
             backend,
@@ -1447,7 +1549,32 @@ async fn auto_purge_table(
         )
         .await?
         {
-            PurgeOutcome::Deleted => removed += 1,
+            PurgeOutcome::Deleted => {
+                removed += 1;
+                // b473：自动清理同为**物理删除**（不可逆）。这是后台系统动作，
+                // 操作人以固定名 `auto-purge` 记录（不是 None——审计要能答出谁做的）。
+                let snapshot = serde_json::json!({
+                    "table": meta.table,
+                    "id": id,
+                    "label": label_before,
+                });
+                crate::service::sys_audit_change_service::record_change(
+                    &txn,
+                    meta.table,
+                    &id.to_string(),
+                    crate::service::sys_audit_change_service::ACTION_DELETE,
+                    Some(snapshot),
+                    None,
+                    crate::service::sys_audit_change_service::resolve_operator(
+                        &txn,
+                        None,
+                        Some("auto-purge"),
+                    )
+                    .await,
+                )
+                .await
+                .map_err(|e| ServiceError::internal("自动清理留痕失败").with_source(e))?;
+            }
             // 自动清理**跳过**而不是报错：一条被引用的父行不该让整张表的积压停摆，
             // 也不该把清理轮打成"失败"（它下一轮还会遇到同样的一行 ⇒ 永远失败）。
             // 跳过数逐表登记进 report，让运维能看出"这类行没人清"。
@@ -1499,6 +1626,18 @@ mod tests {
         crate::repository::test_support::migrated_db()
             .await
             .expect("迁移库创建失败")
+    }
+
+    /// 测试内的 `purge` 便捷包装：审计操作人在单测里不是被测对象，统一传 None/None。
+    /// 用本地同名函数遮蔽 `use super::*` 的 glob 导入（显式项优先于 glob），
+    /// 避免每个用例都为两个与断言无关的参数改签名。
+    async fn purge(
+        db: &DatabaseConnection,
+        table: &str,
+        scope: Option<i64>,
+        ids: &[i64],
+    ) -> Result<u64, ServiceError> {
+        super::purge(db, table, scope, ids, None, None).await
     }
 
     async fn exec(db: &DatabaseConnection, sql: String) {

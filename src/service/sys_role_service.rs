@@ -1324,11 +1324,47 @@ impl SysRoleService {
         }
 
         let now = crate::common::datetime::now_naive();
+        // b473：启停角色 = 「该角色所有持有者瞬间失去/获得权限」，sys_role 台账 Governance
+        // 覆盖 UPDATE；此前本入口零 audit（edit_role 那条路径有，第二条写路径漏了——
+        // 与 b470 的 delete_role / delete_roles 同型：单条有、独立端点没有）。
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&existing, "update_role_status_before");
         let mut am: SysRoleActiveModel = existing.into();
         am.status = Set(status.to_string());
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(now));
-        self.role_repo.update(am).await?;
+        let operator_owned = operator.to_string();
+        let role_repo = self.role_repo.clone();
+        self.db()
+            .transaction::<_, (), sea_orm::DbErr>(|txn| {
+                let before_snapshot = before_snapshot.clone();
+                let operator_owned = operator_owned.clone();
+                async move {
+                    let saved = role_repo.base().update_conn(txn, am).await?;
+                    let after = crate::common::audit_snapshot::snapshot_or_null(
+                        &saved,
+                        "update_role_status_after",
+                    );
+                    crate::service::sys_audit_change_service::record_change(
+                        txn,
+                        "sys_role",
+                        &saved.role_id.to_string(),
+                        crate::service::sys_audit_change_service::ACTION_UPDATE,
+                        Some(before_snapshot),
+                        Some(after),
+                        crate::service::sys_audit_change_service::resolve_operator(
+                            txn,
+                            None,
+                            Some(operator_owned.as_str()),
+                        )
+                        .await,
+                    )
+                    .await?;
+                    Ok(())
+                }
+                .boxed()
+            })
+            .await?;
         // 角色状态变更影响绑定该角色的用户权限，全量失效权限缓存
         self.invalidate_all_perm_cache().await;
 
@@ -1443,6 +1479,11 @@ impl SysRoleService {
         let role_id = dto.role_id;
         let dept_check_strictly = dto.dept_check_strictly;
         let operator = operator.to_string();
+        // b473：`data_scope` 从"本部门"改成"全部"是可见面的直接放大——与 `sys_data_rule`
+        // （b463 已立审计）同一类"改一行就改数据可见范围"的动作。`sys_role` 台账
+        // Governance 覆盖 UPDATE，而此前本入口零 audit（edit_role 有，这条独立端点漏了）。
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&existing, "update_data_scope_before");
 
         let role_repo = self.role_repo.clone();
         let role_dept_repo = self.role_dept_repo.clone();
@@ -1451,6 +1492,7 @@ impl SysRoleService {
                 let operator = operator.clone();
                 let data_scope = data_scope.clone();
                 let dept_ids = dept_ids.clone();
+                let before_snapshot = before_snapshot.clone();
                 async move {
                     // 1. 更新 sys_role 的 data_scope 和 dept_check_strictly（通过 Repository）
                     let mut am: SysRoleActiveModel = existing.into();
@@ -1458,9 +1500,9 @@ impl SysRoleService {
                     if let Some(strict) = dept_check_strictly {
                         am.dept_check_strictly = Set(Some(strict));
                     }
-                    am.update_by = Set(Some(operator));
+                    am.update_by = Set(Some(operator.clone()));
                     am.update_time = Set(Some(now));
-                    role_repo.base().update_conn(txn, am).await?;
+                    let saved = role_repo.base().update_conn(txn, am).await?;
 
                     // 2. 先删除旧的 sys_role_dept 关联（通过 Repository）
                     role_dept_repo.delete_by_role_id_conn(txn, role_id).await?;
@@ -1476,6 +1518,27 @@ impl SysRoleService {
                             .collect();
                         role_dept_repo.insert_many_conn(txn, models).await?;
                     }
+                    // 4. 审计（同事务）：before 是 data_scope 变更前的角色行，
+                    //    after 是落库后的角色行——两者差集即「可见面被放大/收窄」的证据。
+                    let after = crate::common::audit_snapshot::snapshot_or_null(
+                        &saved,
+                        "update_data_scope_after",
+                    );
+                    crate::service::sys_audit_change_service::record_change(
+                        txn,
+                        "sys_role",
+                        &saved.role_id.to_string(),
+                        crate::service::sys_audit_change_service::ACTION_UPDATE,
+                        Some(before_snapshot),
+                        Some(after),
+                        crate::service::sys_audit_change_service::resolve_operator(
+                            txn,
+                            None,
+                            Some(operator.as_str()),
+                        )
+                        .await,
+                    )
+                    .await?;
                     Ok(())
                 }
                 .boxed()
@@ -1676,8 +1739,56 @@ impl SysRoleService {
         self.check_vertical_auth_by_user_id(operator_user_id, dto.user_id)
             .await?;
 
-        self.user_role_repo
-            .delete_by_user_and_role(dto.user_id, dto.role_id)
+        // b473：取消一条角色授权 = 「谁能访问什么」变了。`sys_user_role` 台账此前被登记为
+        // Infra 且理由声称"由 sys_user / sys_role 的写事务同时留痕"——而本入口只改关联表，
+        // 父行一个字段都不动 ⇒ 真机零留痕（假声明）。
+        // 删除与留痕必须**同事务**（AGENTS 第 20 条）：分开写时删除已提交、审计失败就产生
+        // "有变更无留痕"。before/after 以「用户为行主 + `_roleIds` 前后集合」表达，
+        // 与 `assign_user_roles` 同形。
+        let user_role_repo = self.user_role_repo.clone();
+        self.db()
+            .transaction::<_, (), sea_orm::DbErr>(|txn| {
+                async move {
+                    let before_ids = user_role_repo
+                        .find_role_ids_by_user_id_conn(txn, dto.user_id)
+                        .await?;
+                    user_role_repo
+                        .delete_by_user_and_role_conn(txn, dto.user_id, dto.role_id)
+                        .await?;
+                    let after_ids = user_role_repo
+                        .find_role_ids_by_user_id_conn(txn, dto.user_id)
+                        .await?;
+                    let before_snapshot = crate::common::audit_snapshot::snapshot_with_list(
+                        &serde_json::json!({ "userId": dto.user_id, "roleId": dto.role_id }),
+                        "_roleIds",
+                        &before_ids,
+                        "cancel_auth_user_before",
+                    );
+                    let after_snapshot = crate::common::audit_snapshot::snapshot_with_list(
+                        &serde_json::json!({ "userId": dto.user_id, "roleId": dto.role_id }),
+                        "_roleIds",
+                        &after_ids,
+                        "cancel_auth_user_after",
+                    );
+                    crate::service::sys_audit_change_service::record_change(
+                        txn,
+                        "sys_user_role",
+                        &dto.user_id.to_string(),
+                        crate::service::sys_audit_change_service::ACTION_DELETE,
+                        Some(before_snapshot),
+                        Some(after_snapshot),
+                        crate::service::sys_audit_change_service::resolve_operator(
+                            txn,
+                            Some(operator_user_id),
+                            None,
+                        )
+                        .await,
+                    )
+                    .await?;
+                    Ok(())
+                }
+                .boxed()
+            })
             .await?;
         // 用户角色绑定变更，失效该用户的权限缓存
         self.invalidate_perm_cache(dto.user_id).await;
@@ -1774,8 +1885,64 @@ impl SysRoleService {
             }
         }
 
-        self.user_role_repo
-            .delete_by_role_and_users(dto.role_id, user_ids)
+        // b473：批量取消授权同样是「谁能访问什么」的变更，且必须与留痕**同事务**。
+        // 逐用户留痕（每个用户的角色集合 diff 各自可追），与单条 `cancel_auth_user` 同形。
+        let user_role_repo = self.user_role_repo.clone();
+        let role_id = dto.role_id;
+        let audit_user_ids = user_ids.clone();
+        self.db()
+            .transaction::<_, (), sea_orm::DbErr>(|txn| {
+                let audit_user_ids = audit_user_ids.clone();
+                async move {
+                    let mut before_map = std::collections::HashMap::new();
+                    for uid in &audit_user_ids {
+                        before_map.insert(
+                            *uid,
+                            user_role_repo
+                                .find_role_ids_by_user_id_conn(txn, *uid)
+                                .await?,
+                        );
+                    }
+                    user_role_repo
+                        .delete_by_role_and_users_conn(txn, role_id, &audit_user_ids)
+                        .await?;
+                    for uid in &audit_user_ids {
+                        let before_ids = before_map.get(uid).cloned().unwrap_or_default();
+                        let after_ids = user_role_repo
+                            .find_role_ids_by_user_id_conn(txn, *uid)
+                            .await?;
+                        let before_snapshot = crate::common::audit_snapshot::snapshot_with_list(
+                            &serde_json::json!({ "userId": uid, "roleId": role_id }),
+                            "_roleIds",
+                            &before_ids,
+                            "cancel_all_auth_users_before",
+                        );
+                        let after_snapshot = crate::common::audit_snapshot::snapshot_with_list(
+                            &serde_json::json!({ "userId": uid, "roleId": role_id }),
+                            "_roleIds",
+                            &after_ids,
+                            "cancel_all_auth_users_after",
+                        );
+                        crate::service::sys_audit_change_service::record_change(
+                            txn,
+                            "sys_user_role",
+                            &uid.to_string(),
+                            crate::service::sys_audit_change_service::ACTION_DELETE,
+                            Some(before_snapshot),
+                            Some(after_snapshot),
+                            crate::service::sys_audit_change_service::resolve_operator(
+                                txn,
+                                Some(operator_user_id),
+                                None,
+                            )
+                            .await,
+                        )
+                        .await?;
+                    }
+                    Ok(())
+                }
+                .boxed()
+            })
             .await?;
         // 批量用户角色绑定变更，全量失效权限缓存
         self.invalidate_all_perm_cache().await;
@@ -1965,7 +2132,68 @@ impl SysRoleService {
                 source: Set("admin".to_owned()),
             })
             .collect();
-        self.user_role_repo.insert_many(models).await?;
+        // b473：批量授予 = 「谁能访问什么」变了，且必须与留痕**同事务**。
+        // 逐用户留痕（每个用户的角色集合 diff），与 `assign_user_roles` 同形。
+        let user_role_repo = self.user_role_repo.clone();
+        let role_id = dto.role_id;
+        let operator_uid = operator_user_id;
+        let insert_user_ids = to_insert.clone();
+        self.db()
+            .transaction::<_, (), sea_orm::DbErr>(|txn| {
+                let models = models.clone();
+                let insert_user_ids = insert_user_ids.clone();
+                async move {
+                    // before 必须在插入之前读：插入后读到的就是终态，两侧同值。
+                    let mut before_map = std::collections::HashMap::new();
+                    for uid in &insert_user_ids {
+                        before_map.insert(
+                            *uid,
+                            user_role_repo
+                                .find_role_ids_by_user_id_conn(txn, *uid)
+                                .await?,
+                        );
+                    }
+                    user_role_repo
+                        .insert_many_idempotent_conn(txn, models)
+                        .await?;
+                    for uid in &insert_user_ids {
+                        let before_ids = before_map.get(uid).cloned().unwrap_or_default();
+                        let after_ids = user_role_repo
+                            .find_role_ids_by_user_id_conn(txn, *uid)
+                            .await?;
+                        let before_snapshot = crate::common::audit_snapshot::snapshot_with_list(
+                            &serde_json::json!({ "userId": uid, "roleId": role_id }),
+                            "_roleIds",
+                            &before_ids,
+                            "select_all_auth_users_before",
+                        );
+                        let after_snapshot = crate::common::audit_snapshot::snapshot_with_list(
+                            &serde_json::json!({ "userId": uid, "roleId": role_id }),
+                            "_roleIds",
+                            &after_ids,
+                            "select_all_auth_users_after",
+                        );
+                        crate::service::sys_audit_change_service::record_change(
+                            txn,
+                            "sys_user_role",
+                            &uid.to_string(),
+                            crate::service::sys_audit_change_service::ACTION_INSERT,
+                            Some(before_snapshot),
+                            Some(after_snapshot),
+                            crate::service::sys_audit_change_service::resolve_operator(
+                                txn,
+                                Some(operator_uid),
+                                None,
+                            )
+                            .await,
+                        )
+                        .await?;
+                    }
+                    Ok(())
+                }
+                .boxed()
+            })
+            .await?;
         // 批量用户角色绑定变更，全量失效权限缓存
         self.invalidate_all_perm_cache().await;
         Ok(())

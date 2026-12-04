@@ -93,6 +93,14 @@ pub async fn remove(
 ) -> Result<AjaxResult<()>, AppError> {
     let tid = operator.tenant_id();
     let service = DataRuleService::new(std::sync::Arc::new(state.db.clone()));
-    service.remove(id, tid).await?;
+    // b473：删除数据权限规则 = 该角色可见面放宽，审计必须能归因到人（原传 None/None）。
+    service
+        .remove(
+            id,
+            tid,
+            operator.user_id_i64().ok(),
+            Some(operator.username()),
+        )
+        .await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.delete")))
 }

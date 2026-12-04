@@ -232,7 +232,13 @@ async fn test_assign_user_roles_rejects_cross_tenant_role() {
     let svc = &ctx.state.user_service;
 
     let err = svc
-        .assign_user_roles(TARGET_USER_ID, vec![ROLE_OTHER], OPERATOR_USER_ID, TID_A)
+        .assign_user_roles(
+            TARGET_USER_ID,
+            vec![ROLE_OTHER],
+            OPERATOR_USER_ID,
+            TID_A,
+            "op",
+        )
         .await
         .expect_err("授他租户角色必须被拒");
     assert_eq!(
@@ -242,7 +248,13 @@ async fn test_assign_user_roles_rejects_cross_tenant_role() {
     );
 
     let err = svc
-        .assign_user_roles(TARGET_USER_ID, vec![ROLE_PLATFORM], OPERATOR_USER_ID, TID_A)
+        .assign_user_roles(
+            TARGET_USER_ID,
+            vec![ROLE_PLATFORM],
+            OPERATOR_USER_ID,
+            TID_A,
+            "op",
+        )
         .await
         .expect_err("授平台角色必须被拒（租户操作者不得引用平台角色）");
     assert_eq!(
@@ -259,9 +271,15 @@ async fn test_assign_user_roles_allows_same_tenant_role() {
     seed(&ctx).await;
     let svc = &ctx.state.user_service;
 
-    svc.assign_user_roles(TARGET_USER_ID, vec![ROLE_OWN], OPERATOR_USER_ID, TID_A)
-        .await
-        .expect("授同租户角色应放行（对照）");
+    svc.assign_user_roles(
+        TARGET_USER_ID,
+        vec![ROLE_OWN],
+        OPERATOR_USER_ID,
+        TID_A,
+        "op",
+    )
+    .await
+    .expect("授同租户角色应放行（对照）");
 
     // 落库复核：sys_user_role 确实写入
     let bound: Vec<i64> = crate::entity::sys_user_role::Entity::find()
@@ -273,6 +291,37 @@ async fn test_assign_user_roles_allows_same_tenant_role() {
         .map(|r| r.role_id)
         .collect();
     assert_eq!(bound, vec![ROLE_OWN], "同租户角色应落库");
+
+    // b473：授权变更必须在 `sys_audit_change` 留痕，且快照的 `_roleIds` 记录前后集合。
+    // 这一步走真实链路回库读——单测只能证明"调了 record_change"，证不了落库的那一列真有集合。
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    let sql = "SELECT action, before_data, after_data FROM sys_audit_change \
+               WHERE table_name='sys_user_role' AND row_pk=? ORDER BY id ASC";
+    let stmt = Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        sql.replace('?', "$1"),
+        [TARGET_USER_ID.to_string().as_str().into()],
+    );
+    let rows = ctx
+        .state
+        .db
+        .query_all_raw(stmt)
+        .await
+        .expect("查 sys_user_role 审计失败");
+    assert!(
+        !rows.is_empty(),
+        "用户角色授权必须留 sys_user_role 审计（此前台账假称由 sys_user/sys_role 覆盖）"
+    );
+    let last = rows.last().unwrap();
+    let after = crate::common::raw_cell::cell_text(last, "after_data");
+    assert!(
+        after.contains("_roleIds"),
+        "审计 after 快照必须含 _roleIds 集合 diff：{after}"
+    );
+    assert!(
+        after.contains(&ROLE_OWN.to_string()),
+        "after 的 _roleIds 必须包含本次授予的角色 id {ROLE_OWN}：{after}"
+    );
 }
 
 /// ③ `edit_user` 必须拒绝**他租户 / 平台岗位**绑定（`postGroup` 回显泄漏 + 跨租户外键引用）。
@@ -534,6 +583,7 @@ async fn test_platform_operator_grant_converges_to_tenant_own_role() {
             vec![ROLE_PLATFORM],
             OPERATOR_USER_ID,
             TID_PLATFORM,
+            "op",
         )
         .await
         .expect("平台操作者授平台角色给租户用户必须放行（收敛到本租普通角色，不得整批拒绝）");
@@ -578,6 +628,7 @@ async fn test_same_tenant_grant_lands_unchanged_without_creating_role() {
             vec![ROLE_OWN],
             OPERATOR_USER_ID,
             TID_PLATFORM,
+            "op",
         )
         .await
         .expect("同租户授权必须照常放行");
@@ -615,6 +666,7 @@ async fn test_missing_role_rejects_whole_batch_with_no_rows_written() {
             vec![ROLE_OWN, 999_999],
             OPERATOR_USER_ID,
             TID_PLATFORM,
+            "op",
         )
         .await
         .expect_err("角色不存在必须被拒（不得当作同租保留，也不得顺手收敛）");
