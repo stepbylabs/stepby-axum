@@ -1087,11 +1087,22 @@ impl SysTenantService {
         // 都必须整体回滚（旧实现先提交套餐再循环收敛，失败后前几个租户已被收窄、
         // 其余仍持越权菜单，管理端却只看到一条错误）。
         let package_id = dto.package_id;
+        // `operator: &str` 不能跨进 `'static` 闭包 ⇒ 转 owned。
+        let operator_owned = operator.to_string();
         let (updated, removed_menus) = self
             .db()
             .transaction::<_, (crate::entity::sys_tenant_package::Model, u64), sea_orm::DbErr>(
                 |txn| {
                     Box::pin(async move {
+                        // b469：before 必须在 `update` **之前**读——改完再查拿到的是
+                        // 新值，before/after 会变成同一个值（"改了但看不出来"）。
+                        let before_snapshot = SysTenantPackage::find()
+                            .filter(PkgColumn::PackageId.eq(package_id))
+                            .one(txn)
+                            .await?
+                            .ok_or_else(|| {
+                                sea_orm::DbErr::RecordNotFound("sys_tenant_package".to_string())
+                            })?;
                         SysTenantPackage::update(am).exec(txn).await?;
                         let updated = SysTenantPackage::find()
                             .filter(PkgColumn::PackageId.eq(package_id))
@@ -1113,6 +1124,16 @@ impl SysTenantService {
                         for tid in tenant_ids {
                             removed += converge_tenant_role_menus_conn(txn, tid, &updated).await?;
                         }
+                        crate::service::sys_audit_change_service::audit_update(
+                            txn,
+                            "sys_tenant_package",
+                            &package_id.to_string(),
+                            &before_snapshot,
+                            &updated,
+                            None,
+                            Some(operator_owned.as_str()),
+                        )
+                        .await?;
                         Ok((updated, removed))
                     })
                 },

@@ -34,7 +34,10 @@
 use std::sync::Arc;
 
 use garde::Validate;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, Set};
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, Set,
+    TransactionTrait,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
@@ -546,8 +549,22 @@ impl SysAlertService {
             updated_at: Set(Some(crate::common::datetime::now_naive())),
             ..Default::default()
         };
+        // b469：告警规则改一行就能**静默关掉一条监控**（enabled=false）或抬高触发门槛
+        // （threshold）→ 安全事件侦测能力被改掉而没人察觉。必须留痕，且与业务同事务。
+        let txn = self.repo.db().begin().await?;
+        let saved = self.repo.insert_conn(&txn, am).await?;
+        crate::service::sys_audit_change_service::audit_insert(
+            &txn,
+            "sys_alert_rule",
+            &saved.id.to_string(),
+            &saved,
+            None,
+            Some(operator),
+        )
+        .await?;
+        txn.commit().await?;
         tracing::info!("新增告警规则 operator={}", operator);
-        Ok(self.repo.insert(am).await?)
+        Ok(saved)
     }
 
     /// 修改告警规则（metric / comparator 白名单校验）
@@ -581,8 +598,28 @@ impl SysAlertService {
             updated_at: Set(Some(crate::common::datetime::now_naive())),
             ..Default::default()
         };
+        // b469：before 用事务内重读的行。`existed` 是事务外读的，与将要改到的行
+        // 可能不是同一版本；审计要答的是「改成了什么」，两边必须同源。
+        let txn = self.repo.db().begin().await?;
+        let before = self
+            .repo
+            .find_by_id_conn(&txn, existed.id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.alert.rule_not_found")))?;
+        let saved = self.repo.update_conn(&txn, am).await?;
+        crate::service::sys_audit_change_service::audit_update(
+            &txn,
+            "sys_alert_rule",
+            &saved.id.to_string(),
+            &before,
+            &saved,
+            None,
+            Some(operator),
+        )
+        .await?;
+        txn.commit().await?;
         tracing::info!("修改告警规则 id={} operator={}", existed.id, operator);
-        Ok(self.repo.update(am).await?)
+        Ok(saved)
     }
 
     /// 切换启用/停用
@@ -601,7 +638,25 @@ impl SysAlertService {
             updated_at: Set(Some(crate::common::datetime::now_naive())),
             ..Default::default()
         };
-        self.repo.update(am).await?;
+        // b469：启停是**最直接的一条削弱路径**（关掉 = 这条监控不存在了），单独立审计。
+        let txn = self.repo.db().begin().await?;
+        let before = self
+            .repo
+            .find_by_id_conn(&txn, existed.id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.alert.rule_not_found")))?;
+        let saved = self.repo.update_conn(&txn, am).await?;
+        crate::service::sys_audit_change_service::audit_update(
+            &txn,
+            "sys_alert_rule",
+            &saved.id.to_string(),
+            &before,
+            &saved,
+            None,
+            Some(operator),
+        )
+        .await?;
+        txn.commit().await?;
         tracing::info!(
             "切换告警规则状态 id={} enabled={} operator={}",
             existed.id,
@@ -628,7 +683,22 @@ impl SysAlertService {
                 "error.alert.rule_not_found"
             )));
         }
-        self.repo.delete_by_ids(ids).await?;
+        // b469：删规则 = 让这条监控彻底消失。批量删除的 before 快照要在删之前
+        // 逐行取（删完再查就查不到了），且与删除同事务。
+        let txn = self.repo.db().begin().await?;
+        for row in &existing {
+            crate::service::sys_audit_change_service::audit_delete(
+                &txn,
+                "sys_alert_rule",
+                &row.id.to_string(),
+                row,
+                None,
+                None,
+            )
+            .await?;
+        }
+        self.repo.delete_by_ids_conn(&txn, ids).await?;
+        txn.commit().await?;
         Ok(())
     }
 

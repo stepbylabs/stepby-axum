@@ -24,6 +24,7 @@ use std::sync::Arc;
 use chrono::{Duration, NaiveTime};
 use sea_orm::{
     ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect,
+    TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -395,7 +396,26 @@ impl SysReportBoardService {
             create_time: None,
             update_time: None,
         };
-        let id = self.repo.insert(model).await?;
+        // b469：看板的 `config` 是取数配置——菜单权限管「哪个页面」，管不住
+        // 「这个页面取哪些数据」。改 config 等于在权限体系外重划一次可见数据面，
+        // 必须留痕。审计与业务写入同事务：审计失败让业务一并回滚。
+        let txn = self.repo.db().begin().await?;
+        let id = self.repo.insert_conn(&txn, model).await?;
+        let saved = self
+            .repo
+            .find_by_id_and_user_conn(&txn, id, user_id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.report_board.not_found")))?;
+        crate::service::sys_audit_change_service::audit_insert(
+            &txn,
+            "sys_report_board",
+            &id.to_string(),
+            &saved,
+            Some(user_id),
+            None,
+        )
+        .await?;
+        txn.commit().await?;
         Ok(BoardVo {
             id,
             name: dto.name,
@@ -464,9 +484,14 @@ impl SysReportBoardService {
 
         // b350：update_time CAS（与 save_dashboard 同款）。读行到落库之间的并发更新
         // （双编辑后写胜）由快照比对拦截；0 行时重读区分"不存在"与"并发冲突"。
+        // b469：before 快照必须取事务内已确认的那一行（`existing` 是事务外读的，
+        // 与 CAS 将要改到的行可能不同版本）。CAS 落败（0 行）表示"并发者已完成，
+        // 本次什么都没做"——为它留痕会产生描述「无动作」的记录，噪声比缺失更难排障。
+        let txn = self.repo.db().begin().await?;
         let rows = self
             .repo
-            .update_by_id_and_user(
+            .update_by_id_and_user_conn(
+                &txn,
                 id,
                 user_id,
                 dto.name.map(|_| name.clone()),
@@ -475,6 +500,27 @@ impl SysReportBoardService {
                 existing.update_time,
             )
             .await?;
+        if rows > 0 {
+            let after = self
+                .repo
+                .find_by_id_and_user_conn(&txn, id, user_id)
+                .await?;
+            if let Some(after) = after {
+                crate::service::sys_audit_change_service::audit_update(
+                    &txn,
+                    "sys_report_board",
+                    &id.to_string(),
+                    &existing,
+                    &after,
+                    Some(user_id),
+                    None,
+                )
+                .await?;
+            }
+            txn.commit().await?;
+        } else {
+            txn.rollback().await?;
+        }
         if rows == 0 {
             return match self.repo.find_by_id_and_user(id, user_id).await? {
                 Some(_) => Err(ServiceError::conflict(&crate::tr!(
@@ -497,12 +543,33 @@ impl SysReportBoardService {
 
     /// 删除看板（按属主过滤；0 行受影响 → 404 语义）
     pub async fn delete(&self, id: i64, user_id: i64) -> Result<(), ServiceError> {
-        let rows = self.repo.delete_by_id_and_user(id, user_id).await?;
+        // b469：删除前的行是 before 快照的唯一来源——删完再查就查不到了。
+        let txn = self.repo.db().begin().await?;
+        let before = self
+            .repo
+            .find_by_id_and_user_conn(&txn, id, user_id)
+            .await?;
+        let rows = self
+            .repo
+            .delete_by_id_and_user_conn(&txn, id, user_id)
+            .await?;
         if rows == 0 {
             return Err(ServiceError::not_found(&crate::tr!(
                 "error.report_board.not_found"
             )));
         }
+        if let Some(before) = before {
+            crate::service::sys_audit_change_service::audit_delete(
+                &txn,
+                "sys_report_board",
+                &id.to_string(),
+                &before,
+                Some(user_id),
+                None,
+            )
+            .await?;
+        }
+        txn.commit().await?;
         Ok(())
     }
 

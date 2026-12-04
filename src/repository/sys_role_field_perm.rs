@@ -95,6 +95,30 @@ impl SysRoleFieldPermRepository {
     /// 事务保证：DELETE 与 INSERT 同事务，中途失败不产生"半清空"状态。
     /// INSERT 使用方言冲突忽略（依赖 UNIQUE 约束），重复提交 / 并发保存幂等。
     /// 入参 `hidden_fields` 应已由服务层做白名单过滤与去重。
+    /// 连接访问器（b469：服务层要开事务把审计与业务写入绑在一起）。
+    pub fn db(&self) -> &DatabaseConnection {
+        self.base.db()
+    }
+
+    /// 读某角色在某表下的隐藏字段集合（事务内版本）。
+    ///
+    /// b469 用途：字段权限是**整表替换**（先删后建），没有"行级 diff"可留痕；
+    /// 审计要答的是「这次把哪些字段从隐藏改成可见 / 反之」，所以必须能读前后集合。
+    pub async fn find_hidden_fields_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        role_id: i64,
+        table_key: &str,
+    ) -> Result<Vec<String>, DbErr> {
+        let rows = SysRoleFieldPerm::find()
+            .filter(Column::RoleId.eq(role_id))
+            .filter(Column::TableKey.eq(table_key))
+            .order_by_asc(Column::FieldKey)
+            .all(conn)
+            .await?;
+        Ok(rows.into_iter().map(|r| r.field_key).collect())
+    }
+
     pub async fn replace_role_fields(
         &self,
         role_id: i64,
@@ -103,12 +127,26 @@ impl SysRoleFieldPermRepository {
     ) -> Result<(), DbErr> {
         let db = self.base.db();
         let txn = db.begin().await?;
+        self.replace_role_fields_txn(&txn, role_id, table_key, hidden_fields)
+            .await?;
+        txn.commit().await?;
+        Ok(())
+    }
 
+    /// 事务内版本（b469）：审计必须与「整表替换」同事务，否则清空重建已完成、
+    /// 审计却没写 ⇒ 字段可见性变更无痕。调用方负责 commit / rollback。
+    pub async fn replace_role_fields_txn<C: ConnectionTrait>(
+        &self,
+        txn: &C,
+        role_id: i64,
+        table_key: &str,
+        hidden_fields: &[String],
+    ) -> Result<(), DbErr> {
         // 1) 清空该角色在该表下的既有行
         SysRoleFieldPerm::delete_many()
             .filter(Column::RoleId.eq(role_id))
             .filter(Column::TableKey.eq(table_key))
-            .exec(&txn)
+            .exec(txn)
             .await?;
 
         // 2) 重建 hidden 行（冲突忽略：并发保存时 UNIQUE 冲突静默跳过）。
@@ -120,7 +158,7 @@ impl SysRoleFieldPermRepository {
         //       SQLite `datetime('now')`=UTC ⇒ 同一列同一语义三种口径。
         //       统一走 `common::datetime::now_naive()`（全仓落库时间的唯一事实源）。
         if !hidden_fields.is_empty() {
-            let backend = db.get_database_backend();
+            let backend = self.base.db().get_database_backend();
             let now = crate::common::datetime::now_naive();
             // 列清单与时间表达式固定来自代码（无用户可控拼接面）；值经参数化绑定
             let insert_sql = match backend {
@@ -145,7 +183,6 @@ impl SysRoleFieldPermRepository {
             }
         }
 
-        txn.commit().await?;
         Ok(())
     }
 }

@@ -31,7 +31,7 @@
 
 use std::collections::HashSet;
 
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseConnection, TransactionTrait};
 
 use crate::common::constants::SUPER_ADMIN_USER_ID;
 use crate::common::error::ServiceError;
@@ -384,6 +384,7 @@ impl SysRoleFieldPermService {
         &self,
         role_id: i64,
         operator_tid: i64,
+        operator_user_id: Option<i64>,
         table_key: &str,
         dto: FieldPermSaveDto,
     ) -> Result<(), ServiceError> {
@@ -405,9 +406,51 @@ impl SysRoleFieldPermService {
                 hidden.push(f.clone());
             }
         }
-        self.perm_repo
-            .replace_role_fields(role_id, table_key, &hidden)
+        // b469：字段权限是**脱敏策略的唯一落点**——`hidden_fields` 决定这个角色
+        // 看不看得见手机号/身份证/薪资。整表替换（先删后建）没有"行级 diff"，
+        // 所以审计记的是**一次替换的前后集合**：before = 事务内先读，after = 写入后重读。
+        // 这样「谁把某个字段从隐藏改成可见」答得出来。
+        let txn = self.perm_repo.db().begin().await?;
+        let before = self
+            .perm_repo
+            .find_hidden_fields_conn(&txn, role_id, table_key)
             .await?;
+        self.perm_repo
+            .replace_role_fields_txn(&txn, role_id, table_key, &hidden)
+            .await?;
+        let after = self
+            .perm_repo
+            .find_hidden_fields_conn(&txn, role_id, table_key)
+            .await?;
+        // 只在**实际变化**时留痕：同值重复保存不留痕。否则每次点保存都产一条空记录，
+        // 噪声比缺失更难排障（b462 已立过这条口径）。
+        if before != after {
+            let operator = crate::service::sys_audit_change_service::resolve_operator(
+                &txn,
+                operator_user_id,
+                None,
+            )
+            .await;
+            crate::service::sys_audit_change_service::record_change(
+                &txn,
+                "sys_role_field_perm",
+                &format!("{role_id}:{table_key}"),
+                crate::service::sys_audit_change_service::ACTION_UPDATE,
+                Some(serde_json::json!({
+                    "roleId": role_id,
+                    "tableKey": table_key,
+                    "hiddenFields": before,
+                })),
+                Some(serde_json::json!({
+                    "roleId": role_id,
+                    "tableKey": table_key,
+                    "hiddenFields": after,
+                })),
+                operator,
+            )
+            .await?;
+        }
+        txn.commit().await?;
         Ok(())
     }
 }
@@ -753,6 +796,7 @@ mod tests {
             .save_matrix(
                 99,
                 0,
+                None,
                 "sys_user",
                 FieldPermSaveDto {
                     hidden_fields: vec!["phonenumber".to_string()],
@@ -972,6 +1016,7 @@ mod tests {
             .save_matrix(
                 99,
                 300,
+                None,
                 "sys_user",
                 FieldPermSaveDto {
                     hidden_fields: vec![],
@@ -1060,6 +1105,7 @@ mod tests {
             .save_matrix(
                 99,
                 0,
+                None,
                 "sys_user",
                 FieldPermSaveDto {
                     hidden_fields: vec![],
@@ -1144,6 +1190,7 @@ mod tests {
         svc.save_matrix(
             99,
             0,
+            None,
             "sys_user",
             FieldPermSaveDto {
                 hidden_fields: vec!["phonenumber".to_string()],
@@ -1164,6 +1211,7 @@ mod tests {
         svc.save_matrix(
             99,
             0,
+            None,
             "sys_user",
             FieldPermSaveDto {
                 hidden_fields: vec!["email".to_string(), "email".to_string()],
@@ -1192,6 +1240,7 @@ mod tests {
         svc.save_matrix(
             99,
             0,
+            None,
             "sys_user",
             FieldPermSaveDto {
                 hidden_fields: vec!["email".to_string()],
@@ -1211,6 +1260,7 @@ mod tests {
             .save_matrix(
                 99,
                 0,
+                None,
                 "sys_user",
                 FieldPermSaveDto {
                     hidden_fields: vec!["password".to_string()],
@@ -1233,6 +1283,7 @@ mod tests {
             svc.save_matrix(
                 99,
                 0,
+                None,
                 "sys_dict",
                 FieldPermSaveDto {
                     hidden_fields: vec![]

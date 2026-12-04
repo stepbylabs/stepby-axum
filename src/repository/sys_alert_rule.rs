@@ -32,6 +32,11 @@ impl SysAlertRuleRepository {
         &self.base
     }
 
+    /// 连接访问器（b469：服务层要开事务把审计与业务写入绑在一起）。
+    pub fn db(&self) -> &DatabaseConnection {
+        self.base.db()
+    }
+
     /// 按 id 查询单条告警规则
     pub async fn find_by_id(&self, id: i64) -> Result<Option<Model>, DbErr> {
         SysAlertRule::find_by_id(id).one(self.base.db()).await
@@ -150,16 +155,55 @@ impl SysAlertRuleRepository {
         self.base.insert(model).await
     }
 
+    /// 事务版插入（b469）。
+    pub async fn insert_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        model: ActiveModel,
+    ) -> Result<Model, DbErr> {
+        self.base.insert_conn(conn, model).await
+    }
+
     /// 更新告警规则
     pub async fn update(&self, model: ActiveModel) -> Result<Model, DbErr> {
         self.base.update(model).await
     }
 
+    /// 事务版更新（b469）。
+    pub async fn update_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        model: ActiveModel,
+    ) -> Result<Model, DbErr> {
+        self.base.update_conn(conn, model).await
+    }
+
+    /// 事务版按 id 读取（b469：审计 before/after 快照必须在同一事务里读）。
+    pub async fn find_by_id_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        id: i64,
+    ) -> Result<Option<Model>, DbErr> {
+        SysAlertRule::find()
+            .filter(Column::Id.eq(id))
+            .one(conn)
+            .await
+    }
+
     /// 批量删除告警规则（物理删除）
     pub async fn delete_by_ids(&self, ids: Vec<i64>) -> Result<DeleteResult, DbErr> {
+        self.delete_by_ids_conn(self.base.db(), ids).await
+    }
+
+    /// 事务版批量删除（b469）。
+    pub async fn delete_by_ids_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        ids: Vec<i64>,
+    ) -> Result<DeleteResult, DbErr> {
         SysAlertRule::delete_many()
             .filter(Column::Id.is_in(ids))
-            .exec(self.base.db())
+            .exec(conn)
             .await
     }
 }

@@ -12,7 +12,7 @@
 //!
 //! 分层约束：不依赖任何 Web 框架类型；数据访问委托 Repository；错误用 ServiceError。
 
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseConnection, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -220,24 +220,42 @@ impl RecordingCommandService {
         self.ensure_recording_visible(dto.recording_id, tenant_id)
             .await?;
         let now = datetime::now_naive();
+        // b469：一条命令 = 把某段录制挂到工作台/上下文菜单供一键执行，
+        // 并带 `options_json`（回放目标与参数）。`enabled=false` 停用入口、
+        // 改 `recording_id` 换个脚本、改 `scope` 换「谁能看到并执行它」
+        // ⇒ 是「谁能触发哪段自动化」的授予面。必须留痕。
+        let txn = self.repo.db().begin().await?;
         let model = self
             .repo
-            .insert(CommandActive {
-                tenant_id: sea_orm::Set(tenant_id),
-                owner_id: sea_orm::Set(owner_id),
-                name: sea_orm::Set(dto.name.trim().to_string()),
-                icon: sea_orm::Set(dto.icon.unwrap_or_default()),
-                recording_id: sea_orm::Set(dto.recording_id),
-                placement: sea_orm::Set(dto.placement),
-                scope: sea_orm::Set(dto.scope),
-                options_json: sea_orm::Set(dto.options_json),
-                enabled: sea_orm::Set(if dto.enabled { "1" } else { "0" }.to_string()),
-                sort: sea_orm::Set(dto.sort),
-                create_time: sea_orm::Set(Some(now)),
-                update_time: sea_orm::Set(Some(now)),
-                ..Default::default()
-            })
+            .insert_conn(
+                &txn,
+                CommandActive {
+                    tenant_id: sea_orm::Set(tenant_id),
+                    owner_id: sea_orm::Set(owner_id),
+                    name: sea_orm::Set(dto.name.trim().to_string()),
+                    icon: sea_orm::Set(dto.icon.unwrap_or_default()),
+                    recording_id: sea_orm::Set(dto.recording_id),
+                    placement: sea_orm::Set(dto.placement),
+                    scope: sea_orm::Set(dto.scope),
+                    options_json: sea_orm::Set(dto.options_json),
+                    enabled: sea_orm::Set(if dto.enabled { "1" } else { "0" }.to_string()),
+                    sort: sea_orm::Set(dto.sort),
+                    create_time: sea_orm::Set(Some(now)),
+                    update_time: sea_orm::Set(Some(now)),
+                    ..Default::default()
+                },
+            )
             .await?;
+        crate::service::sys_audit_change_service::audit_insert(
+            &txn,
+            "sys_recording_command",
+            &model.command_id.to_string(),
+            &model,
+            Some(owner_id),
+            None,
+        )
+        .await?;
+        txn.commit().await?;
         Ok(CommandVo::from(model))
     }
 
@@ -262,22 +280,45 @@ impl RecordingCommandService {
             self.ensure_recording_visible(dto.recording_id, tenant_id)
                 .await?;
         }
+        // b469：before 用事务内重读的行（`existing` 是事务外读的，
+        // 与将要改到的行可能不是同一版本）。
+        let txn = self.repo.db().begin().await?;
+        let before = self
+            .repo
+            .find_owned_conn(&txn, command_id, tenant_id, owner_id)
+            .await?;
         let model = self
             .repo
-            .update(CommandActive {
-                command_id: sea_orm::Set(existing.command_id),
-                name: sea_orm::Set(dto.name.trim().to_string()),
-                icon: sea_orm::Set(dto.icon.unwrap_or_default()),
-                recording_id: sea_orm::Set(dto.recording_id),
-                placement: sea_orm::Set(dto.placement),
-                scope: sea_orm::Set(dto.scope),
-                options_json: sea_orm::Set(dto.options_json),
-                enabled: sea_orm::Set(if dto.enabled { "1" } else { "0" }.to_string()),
-                sort: sea_orm::Set(dto.sort),
-                update_time: sea_orm::Set(Some(datetime::now_naive())),
-                ..Default::default()
-            })
+            .update_conn(
+                &txn,
+                CommandActive {
+                    command_id: sea_orm::Set(existing.command_id),
+                    name: sea_orm::Set(dto.name.trim().to_string()),
+                    icon: sea_orm::Set(dto.icon.unwrap_or_default()),
+                    recording_id: sea_orm::Set(dto.recording_id),
+                    placement: sea_orm::Set(dto.placement),
+                    scope: sea_orm::Set(dto.scope),
+                    options_json: sea_orm::Set(dto.options_json),
+                    enabled: sea_orm::Set(if dto.enabled { "1" } else { "0" }.to_string()),
+                    sort: sea_orm::Set(dto.sort),
+                    update_time: sea_orm::Set(Some(datetime::now_naive())),
+                    ..Default::default()
+                },
+            )
             .await?;
+        if let Some(before) = before {
+            crate::service::sys_audit_change_service::audit_update(
+                &txn,
+                "sys_recording_command",
+                &model.command_id.to_string(),
+                &before,
+                &model,
+                Some(owner_id),
+                None,
+            )
+            .await?;
+        }
+        txn.commit().await?;
         Ok(Some(CommandVo::from(model)))
     }
 
@@ -288,11 +329,30 @@ impl RecordingCommandService {
         tenant_id: i64,
         owner_id: i64,
     ) -> Result<bool, ServiceError> {
-        Ok(self
+        // b469：before 在删之前取（删完查不到），且与删除同事务。
+        let txn = self.repo.db().begin().await?;
+        let before = self
             .repo
-            .delete_owned(command_id, tenant_id, owner_id)
+            .find_owned_conn(&txn, command_id, tenant_id, owner_id)
+            .await?;
+        let removed = self
+            .repo
+            .delete_owned_conn(&txn, command_id, tenant_id, owner_id)
             .await?
-            > 0)
+            > 0;
+        if removed && let Some(before) = before {
+            crate::service::sys_audit_change_service::audit_delete(
+                &txn,
+                "sys_recording_command",
+                &command_id.to_string(),
+                &before,
+                Some(owner_id),
+                None,
+            )
+            .await?;
+        }
+        txn.commit().await?;
+        Ok(removed)
     }
 
     /// 取一条命令 + 解析后的回放选项，供 execute handler 委托 replay 使用。

@@ -316,9 +316,25 @@ pub const AUDIT_TABLES: &[AuditTable] = &[
         acts: &[],
     },
     AuditTable {
+        table: "sys_op_recording",
+        class: Governance,
+        why: "操作录制脚本抬头：改 `status=draft` 让它不再可追加、改 `owner`/`name` 换掉\
+              脚本归属与用途，而脚本本身会被「录制命令」拿去驱动真实 UI 操作 ⇒ \
+              **改一行等于换掉一段能被重放的自动化能力**。\
+              刻意按通道分：`touch_meta`（改名/说明/状态）与 `delete`（连同步骤/运行记录清空）\
+              必须留痕；`mark_run`（写 last_run_status，每次回放都写）是派生列、\
+              不改变任何人的能力，**不得留痕**——否则用回放流水淹没真实信号。",
+        acts: &[AuditAct::Update, AuditAct::Delete],
+    },
+    AuditTable {
         table: "sys_op_recording_step",
         class: Data,
-        why: "录制步骤明细：脚本的组成部分，随主体一起变更（主体已审计）",
+        why: "录制步骤明细：脚本的组成部分，随主体一起变更。\
+              ⚠ b469 修正：本条原写「主体已审计」——**那个前提当时是假的**，\
+              `sys_op_recording` 主体当时零 audit_。台账里的理由必须能被判据\
+              验证，否则「写下的决定」会变成「看起来有决定、实际是空话」。\
+              现在主体已按通道分（`touch_meta` 审计 / `mark_run` 不审计），\
+              本表仍随主体走，故维持 Data。",
         acts: &[],
     },
     AuditTable {
@@ -327,6 +343,85 @@ pub const AUDIT_TABLES: &[AuditTable] = &[
         why: "任务进度中心：每条记录是「某次导出/回放跑到第几步」，\
               改它只影响进度条的显示数字，不改变任何人的访问能力",
         acts: &[],
+    },
+    // ==================== b469 补登记：迁移里有、台账里缺的 7 张 ====================
+    //
+    // 立的案：把「迁移 + initialize 里 CREATE 出来的 sys_/gen_ 表全集」与
+    // 「AUDIT_TABLES 已登记集合」做差集，得到 8 张（含下方 sys_op_recording）。
+    // 这些表此前**既不算漏审计、也不算明确不审计**——它们根本没进台账，
+    // 于是双向对账锁永远看不见它们。这正是 b468 §7 挂账①的真实规模：
+    // 不是「判据口径不够严」，是「判据的采集面压根没有这张表」。
+    //
+    // 现在把它们逐张判类写下来，让「不审计」成为决定而不是疏漏；
+    // 新增判据 `audit_ledger_covers_schema` 会持续比对，再漏一张就红。
+    AuditTable {
+        table: "gen_table_column",
+        class: Data,
+        why: "代码生成的列配置：是 gen_table 的子明细，跟着 gen_table 一起导入/同步。\
+              改一列只影响生成出来的字段形态，而「生成/改表/删表」三个治理动作\
+              已在 gen_table 上留痕（含 before/after 快照，列配置就在快照里）",
+        acts: &[],
+    },
+    AuditTable {
+        table: "sys_alert_rule",
+        class: Governance,
+        why: "告警规则：改 `enabled=false` 等于**关掉这条监控**、改 `threshold` 抬高\
+              触发门槛、改 `notify_channel_id` 把告警改投到别处 ⇒ 安全事件侦测能力被\
+              单行改掉且没人会察觉。运维面最典型的「静默削弱防护」",
+        acts: &[AuditAct::Insert, AuditAct::Update, AuditAct::Delete],
+    },
+    AuditTable {
+        table: "sys_report_board",
+        class: Governance,
+        why: "自定义看板：`config` 里是数据源取数配置。菜单权限关得住「哪个页面」\
+              但关不住「这个页面取哪些数据」——改 config 等于在权限体系外重新划定\
+              一次可见数据面（与 sys_report 同族，b468 已按此判类）",
+        acts: &[AuditAct::Insert, AuditAct::Update, AuditAct::Delete],
+    },
+    AuditTable {
+        table: "sys_role_field_perm",
+        class: Governance,
+        why: "角色字段权限：`hidden_fields` 直接决定这个角色**看不看得见某个字段**\
+              （手机号/身份证/薪资）。改一行 = 改「谁能看到哪个字段的具体值」，\
+              是脱敏策略的唯一落点；删掉一行等于该字段重新变成明文可见。\
+              只声明 Update：本表没有独立 DELETE 入口，删除只发生在\
+              `replace_role_fields` 的「先清空再重建」里 —— 那是一次**替换**，\
+              审计记的是前后集合 diff（`ACTION_UPDATE`），不是逐行 DELETE。\
+              沿用它才能答出「这次把哪些字段从隐藏改成可见」。",
+        acts: &[AuditAct::Update],
+    },
+    AuditTable {
+        table: "sys_scim_group_binding",
+        class: Infra,
+        why: "SCIM 组→角色绑定：由 sys_scim_group 的写路径联动产生，\
+              组本身已审计（改组成员/绑定都在组的 before/after 快照里）。\
+              单独审计会产生大量无上下文的裸关联行，难以回答「谁授权了什么」",
+        acts: &[],
+    },
+    AuditTable {
+        table: "sys_scim_group_member",
+        class: Infra,
+        why: "SCIM 组成员：同上（成员变更是「这个组多了谁」，\
+              而组的审计快照已记录成员集合的前后差异）",
+        acts: &[],
+    },
+    AuditTable {
+        table: "sys_tenant_package",
+        class: Governance,
+        why: "租户套餐：`features` 是能力位天花板、`menu_ids` 是菜单集合、\
+              `default_account_count` 是账号配额 ⇒ 改一行等于改**整个租户**能用什么、\
+              能开多少账号。它走 `update_package_features` 而非独立 CRUD，\
+              但写的是同一张表",
+        acts: &[AuditAct::Update],
+    },
+    AuditTable {
+        table: "sys_recording_command",
+        class: Governance,
+        why: "录制命令：一条命令 = 把某段录制挂到工作台/上下文菜单上供一键执行，\
+              并带 `options_json`（回放目标与参数）。`enabled=false` 等于停用入口，\
+              改 `recording_id` 等于把入口指向另一段脚本、改 `scope` 等于换掉\
+              **谁能看到并执行它** ⇒ 是「谁能触发哪段自动化」的授予面",
+        acts: &[AuditAct::Insert, AuditAct::Update, AuditAct::Delete],
     },
     AuditTable {
         table: "sys_backup_log",
@@ -342,13 +437,8 @@ pub const AUDIT_TABLES: &[AuditTable] = &[
               属业务流程数据；流程定义（谁能发起哪条流程）才是治理面",
         acts: &[],
     },
-    AuditTable {
-        table: "sys_recording_command",
-        class: Data,
-        why: "录制命令元数据：录制的命令行的索引信息，\
-              改它只影响回放时的步骤还原，不改变访问能力",
-        acts: &[],
-    },
+    // （`sys_recording_command` 已在上方判为 Governance —— 它是「谁能触发哪段
+    //   自动化」的授予面，不是纯元数据。原 Data 登记已合并到 Governance 条目。）
     // ==================== 基础设施（不适用） ====================
     AuditTable {
         table: "sys_audit_change",
@@ -449,6 +539,83 @@ pub fn governance_tables() -> impl Iterator<Item = &'static str> {
         .iter()
         .filter(|t| t.class == AuditClass::Governance)
         .map(|t| t.table)
+}
+
+// 下面两个是 `audit_ledger_covers_schema` 的采集辅助函数。
+// 它们只在测试里被调用，但是**测试需要它们**（判据要读迁移源码），
+// 所以用 `#[cfg(test)]` 而非 `#[allow(dead_code)]`——后者会掩盖
+// 生产代码里真正的死代码。
+#[cfg(test)]
+// 采集辅助函数：只在 `audit_ledger_covers_schema` 里被调用。
+//
+// 用模块级 `#[cfg(test)]` 而不是给每个函数加 `#[allow(dead_code)]`：
+// 后者会同时掩盖生产代码里真正的死代码，而这个模块的用途是明确的——
+// 判据要读迁移源码，所以它们本来就只属于测试。
+#[cfg(test)]
+mod schema_scan {
+    /// 从一段源码里抽出所有「被建出来的表名」。
+    ///
+    /// 两种形态（见 `audit_ledger_covers_schema` 文档）：
+    /// - `CREATE TABLE [IF NOT EXISTS] [`]"name`
+    /// - `create_name(manager`（SeaORM SchemaManager）
+    ///
+    /// 只保留 `sys_` / `gen_` 前缀：其余不是被审计的业务表。
+    pub(super) fn collect_schema_tables(src: &str, out: &mut std::collections::BTreeSet<String>) {
+        const NEEDLE: &str = "CREATE TABLE";
+        let mut from = 0usize;
+        while let Some(pos) = src[from..].find(NEEDLE) {
+            let at = from + pos + NEEDLE.len();
+            from = at;
+            let tail = &src[at..];
+            // 窗口内找表名（跳过 IF NOT EXISTS / 反引号 / 双引号）。
+            // ⚠ 不能用 `&tail[..120]`：源码含中文注释，按字节截断会切在 UTF-8
+            // 字符中间而 panic（b467 首版就是这么崩的，这是同类第二次）。
+            let window = match tail.char_indices().nth(120) {
+                Some((idx, _)) => &tail[..idx],
+                None => tail,
+            };
+            let mut rest = window.trim_start();
+            for kw in ["IF NOT EXISTS", "if not exists"] {
+                if let Some(r) = rest.strip_prefix(kw) {
+                    rest = r.trim_start();
+                }
+            }
+            let rest = rest.trim_start_matches(['`', '"', ' ']);
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_')
+                .collect();
+            if is_schema_table(&name) {
+                out.insert(name);
+            }
+        }
+
+        // SeaORM SchemaManager：`create_sys_role(manager)`
+        const FN: &str = "create_";
+        let mut from = 0usize;
+        while let Some(pos) = src[from..].find(FN) {
+            let at = from + pos;
+            let after = at + FN.len();
+            from = after;
+            let tail = &src[after..];
+            let name: String = tail
+                .chars()
+                .take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_')
+                .collect();
+            // 必须紧跟 "(manager" 才算建表函数，排除 create_time / create_index 这类
+            if !tail[name.len()..].starts_with("(manager") {
+                continue;
+            }
+            if is_schema_table(&name) {
+                out.insert(name);
+            }
+        }
+    }
+
+    /// 只关心被审计的业务表：`sys_` / `gen_` 前缀。
+    fn is_schema_table(name: &str) -> bool {
+        name.len() > 4 && (name.starts_with("sys_") || name.starts_with("gen_"))
+    }
 }
 
 #[cfg(test)]
@@ -666,5 +833,97 @@ mod tests {
         for t in AUDIT_TABLES {
             assert!(seen.insert(t.table), "表 {} 在台账里重复登记", t.table);
         }
+    }
+
+    /// b469 第三向对账：**schema → 台账**。
+    ///
+    /// 前两向（代码→台账、台账→代码）都有同一个前提：**这张表已经在台账里**。
+    /// 一张表如果既没审计、也没登记，两向都看不见它 —— 它在报告里与「明确不需要审计」
+    /// 完全同形。b468 §7 挂账①写的就是这件事，当时只有口径没有判据。
+    ///
+    /// 本判据把权威全集定成 **迁移与 initialize 里真实 CREATE 出来的表**，
+    /// 与台账求差集：schema 里有、台账里没有 ⇒ 红。
+    ///
+    /// ## 采集面为什么必须同时认两种建表形态
+    ///
+    /// 本仓的建表有两种写法，只认一种就会漏：
+    /// 1. 字面 DDL：`CREATE TABLE sys_xxx (...)` —— 主要在 `src/initialize/`；
+    /// 2. SeaORM SchemaManager：`create_sys_xxx(manager).await?` —— 主要在
+    ///    `migration/src/migrations/m20250711_000001_init.rs`。
+    ///
+    /// 首版只认字面 DDL，得到 40 张；补上 `create_xxx(manager` 后变成 64 张。
+    /// **只认字面 DDL 时差集是 7 张，最终结论是 8 张** —— 采集面每少一种形态，
+    /// 就会把一批真实的漏登记藏起来。
+    ///
+    /// ## 这个判据发现的第一个真问题
+    ///
+    /// `sys_op_recording_step` 登记为 `Data`，`why` 写「随主体一起变更（主体已审计）」，
+    /// 而 `sys_op_recording` 主体**当时零 audit_** ⇒ 那条理由的前提是假的。
+    /// 台账能写下理由，但**没人验证过理由**，这正是本判据存在的价值。
+    #[test]
+    fn audit_ledger_covers_schema() {
+        use std::collections::BTreeSet;
+        use std::fs;
+        use std::path::Path;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut schema_tables: BTreeSet<String> = BTreeSet::new();
+        let mut scanned = 0usize;
+
+        // 只看两处：迁移（含 SeaORM SchemaManager 形态）与 initialize（字面 DDL）。
+        // 其余目录里的 "CREATE TABLE" 都是测试内联建表，不是产品 schema ——
+        // 把它们算进来会要求为临时表登记，那是噪声。
+        let mut stack: Vec<std::path::PathBuf> = vec![
+            root.join("migration").join("src"),
+            root.join("src").join("initialize"),
+        ];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let q = e.path();
+                if q.is_dir() {
+                    stack.push(q);
+                } else if q.extension().is_some_and(|x| x == "rs") {
+                    let Ok(src) = fs::read_to_string(&q) else {
+                        continue;
+                    };
+                    scanned += 1;
+                    schema_scan::collect_schema_tables(&src, &mut schema_tables);
+                }
+            }
+        }
+
+        // 采集面自检：本仓实有约 64 张、50+ 个源文件。
+        assert!(
+            scanned >= 20,
+            "采集面塌陷：只扫到 {scanned} 个迁移/initialize 源文件（下限 20）"
+        );
+        assert!(
+            schema_tables.len() >= 50,
+            "采集面塌陷：只认出 {} 张表（下限 50，实有约 64）—— \
+             两种建表形态（字面 DDL / create_xxx(manager)）至少要认全",
+            schema_tables.len()
+        );
+
+        let registered: BTreeSet<&str> = AUDIT_TABLES.iter().map(|t| t.table).collect();
+        let missing: Vec<&str> = schema_tables
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !registered.contains(t))
+            .collect();
+
+        assert!(
+            missing.is_empty(),
+            "以下表在迁移/initialize 里**真实建出来了**，但 AUDIT_TABLES 里没有登记：\n{}\n\
+             这意味着它既没被审计、也没被明确判为不需要审计 —— \
+             在报告里与「明确不需要」完全同形（b468 §7 挂账①）。\n\
+             处置：在 src/common/audit_tables.rs 登记它属于 Governance / Data / Infra，\
+             并写清「改一行之后，谁的能力变了」。",
+            missing
+                .iter()
+                .map(|s| format!("  - {s}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
     }
 }

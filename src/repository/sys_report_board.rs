@@ -28,6 +28,11 @@ impl SysReportBoardRepository {
         &self.base
     }
 
+    /// 连接访问器（b469：服务层要开事务把审计与业务写入绑在一起）。
+    pub fn db(&self) -> &DatabaseConnection {
+        self.base.db()
+    }
+
     /// 查询某用户的全部看板（按更新时间倒序）
     pub async fn find_by_user_id(&self, user_id: i64) -> Result<Vec<Model>, DbErr> {
         SysReportBoard::find()
@@ -39,10 +44,22 @@ impl SysReportBoardRepository {
 
     /// 按 ID 查询看板（强制限定属主；他人/不存在的看板统一返回 None → 服务层 404 语义）
     pub async fn find_by_id_and_user(&self, id: i64, user_id: i64) -> Result<Option<Model>, DbErr> {
+        self.find_by_id_and_user_conn(self.base.db(), id, user_id)
+            .await
+    }
+
+    /// 事务版查找（b469：审计 before 快照必须在同一事务里读，否则读到的是
+    /// 事务外的旧行，与将要删除的那一行可能不是同一版本）。
+    pub async fn find_by_id_and_user_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        id: i64,
+        user_id: i64,
+    ) -> Result<Option<Model>, DbErr> {
         SysReportBoard::find()
             .filter(Column::Id.eq(id))
             .filter(Column::UserId.eq(user_id))
-            .one(self.base.db())
+            .one(conn)
             .await
     }
 
@@ -60,6 +77,18 @@ impl SysReportBoardRepository {
             q = q.filter(Column::Id.ne(id));
         }
         q.one(self.base.db()).await.map(|m| m.is_some())
+    }
+
+    /// 事务版插入（b469：审计与业务写入必须同事务，否则回滚时业务已落库而审计没写）。
+    pub async fn insert_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        model: Model,
+    ) -> Result<i64, DbErr> {
+        let mut am: ActiveModel = model.into();
+        am.id = NotSet;
+        let inserted = am.insert(conn).await?;
+        Ok(inserted.id)
     }
 
     /// 插入看板（返回自增 ID；create_time/update_time 由 ActiveModelBehavior 兜底填充）
@@ -92,6 +121,30 @@ impl SysReportBoardRepository {
         enabled: Option<String>,
         snapshot_update_time: Option<NaiveDateTime>,
     ) -> Result<u64, DbErr> {
+        self.update_by_id_and_user_conn(
+            self.base.db(),
+            id,
+            user_id,
+            name,
+            config,
+            enabled,
+            snapshot_update_time,
+        )
+        .await
+    }
+
+    /// 事务版更新（b469：审计要读 before 快照，且必须与业务写入同事务）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_by_id_and_user_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        id: i64,
+        user_id: i64,
+        name: Option<String>,
+        config: Option<String>,
+        enabled: Option<String>,
+        snapshot_update_time: Option<NaiveDateTime>,
+    ) -> Result<u64, DbErr> {
         let mut upd = SysReportBoard::update_many()
             .col_expr(
                 Column::UpdateTime,
@@ -112,11 +165,26 @@ impl SysReportBoardRepository {
         if let Some(e) = enabled {
             upd = upd.col_expr(Column::Enabled, Expr::value(e));
         }
-        let res = upd.exec(self.base.db()).await?;
+        let res = upd.exec(conn).await?;
         Ok(res.rows_affected)
     }
 
     /// 删除看板（按属主过滤；返回影响行数）
+    /// 事务版删除（b469 审计用）。
+    pub async fn delete_by_id_and_user_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        id: i64,
+        user_id: i64,
+    ) -> Result<u64, DbErr> {
+        let res = SysReportBoard::delete_many()
+            .filter(Column::Id.eq(id))
+            .filter(Column::UserId.eq(user_id))
+            .exec(conn)
+            .await?;
+        Ok(res.rows_affected)
+    }
+
     pub async fn delete_by_id_and_user(&self, id: i64, user_id: i64) -> Result<u64, DbErr> {
         let res = SysReportBoard::delete_many()
             .filter(Column::Id.eq(id))

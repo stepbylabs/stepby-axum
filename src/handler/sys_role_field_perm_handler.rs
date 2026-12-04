@@ -86,7 +86,13 @@ pub async fn save_matrix(
 ) -> Result<AjaxResult<()>, AppError> {
     state
         .field_perm_service
-        .save_matrix(role_id, operator.tenant_id(), &query.table_key, dto)
+        .save_matrix(
+            role_id,
+            operator.tenant_id(),
+            operator.user_id_i64().ok(),
+            &query.table_key,
+            dto,
+        )
         .await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.default")))
 }

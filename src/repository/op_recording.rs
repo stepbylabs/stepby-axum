@@ -116,18 +116,58 @@ impl OpRecordingRepository {
     }
 
     pub async fn find_by_id(&self, recording_id: i64) -> Result<Option<Model>, DbErr> {
-        Recording::find_by_id(recording_id)
-            .one(self.base.db())
-            .await
+        self.find_by_id_conn(self.base.db(), recording_id).await
+    }
+
+    /// 事务版查找（b469：审计 before/after 快照必须与业务写入同事务读）。
+    pub async fn find_by_id_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        recording_id: i64,
+    ) -> Result<Option<Model>, DbErr> {
+        Recording::find_by_id(recording_id).one(conn).await
     }
 
     pub async fn insert(&self, model: ActiveModel) -> Result<Model, DbErr> {
         self.base.insert(model).await
     }
 
+    /// 事务版插入（b469）。
+    pub async fn insert_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        model: ActiveModel,
+    ) -> Result<Model, DbErr> {
+        self.base.insert_conn(conn, model).await
+    }
+
     /// 只更新"人写的元信息"（名称/说明/状态）。派生列不在可写面内。
     pub async fn touch_meta(
         &self,
+        recording_id: i64,
+        tenant_scope: Option<i64>,
+        name: String,
+        description: Option<String>,
+        status: String,
+        now: NaiveDateTime,
+    ) -> Result<u64, DbErr> {
+        self.touch_meta_conn(
+            self.base.db(),
+            recording_id,
+            tenant_scope,
+            name,
+            description,
+            status,
+            now,
+        )
+        .await
+    }
+
+    /// 事务版元数据更新（b469：审计与业务写入同事务）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn touch_meta_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
         recording_id: i64,
         tenant_scope: Option<i64>,
         name: String,
@@ -145,11 +185,14 @@ impl OpRecordingRepository {
             // 写侧同样按租户收敛：平台可代管、租户只能改自己的
             q = q.filter(Column::TenantId.eq(t));
         }
-        let res = q.exec(self.base.db()).await?;
+        let res = q.exec(conn).await?;
         Ok(res.rows_affected)
     }
 
     /// 写"最近一次回放结论"（派生列，只由回放链路调用）。
+    ///
+    /// ⚠ **刻意不审计**（b469）：每次回放都写，写的是「上次跑成没成」这个派生列。
+    /// 为它留痕等于用回放流水淹没真实信号——治理动作（改名/改状态/删除）才有留痕价值。
     pub async fn mark_run(
         &self,
         recording_id: i64,

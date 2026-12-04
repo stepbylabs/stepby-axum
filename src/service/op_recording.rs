@@ -1038,27 +1038,44 @@ impl OpRecordingService {
             }
         };
         let now = crate::common::datetime::now_naive();
+        // b469：录制脚本抬头是**治理面**——它会被"录制命令"拿去驱动真实 UI 操作，
+        // 改一行等于换掉一段能被重放的自动化能力。但与 `mark_run`（回放结论）
+        // 必须按通道分开：那条每次回放都写，留痕只会用流水淹没真实信号。
+        let txn = self.repo.db().begin().await?;
         let model = self
             .repo
-            .insert(RecordingActiveModel {
-                tenant_id: Set(tenant_id),
-                name: Set(name.to_string()),
-                description: Set(dto
-                    .description
-                    .map(|d| d.trim().to_string())
-                    .filter(|d| !d.is_empty())),
-                source: Set(source),
-                status: Set("ready".to_string()),
-                step_count: Set(0),
-                last_run_status: Set(None),
-                last_run_time: Set(None),
-                owner_id: Set(owner_id),
-                owner_name: Set(Some(owner_name.to_string())),
-                create_time: Set(Some(now)),
-                update_time: Set(Some(now)),
-                ..Default::default()
-            })
+            .insert_conn(
+                &txn,
+                RecordingActiveModel {
+                    tenant_id: Set(tenant_id),
+                    name: Set(name.to_string()),
+                    description: Set(dto
+                        .description
+                        .map(|d| d.trim().to_string())
+                        .filter(|d| !d.is_empty())),
+                    source: Set(source),
+                    status: Set("ready".to_string()),
+                    step_count: Set(0),
+                    last_run_status: Set(None),
+                    last_run_time: Set(None),
+                    owner_id: Set(owner_id),
+                    owner_name: Set(Some(owner_name.to_string())),
+                    create_time: Set(Some(now)),
+                    update_time: Set(Some(now)),
+                    ..Default::default()
+                },
+            )
             .await?;
+        crate::service::sys_audit_change_service::audit_insert(
+            &txn,
+            "sys_op_recording",
+            &model.recording_id.to_string(),
+            &model,
+            owner_id,
+            Some(owner_name),
+        )
+        .await?;
+        txn.commit().await?;
         Ok(model)
     }
 
@@ -1085,9 +1102,13 @@ impl OpRecordingService {
             }
         };
         let now = crate::common::datetime::now_naive();
+        // b469：before 必须在事务内重读——事务外读到的行与将要改到的行可能不同版本。
+        let txn = self.repo.db().begin().await?;
+        let before = self.repo.find_by_id_conn(&txn, dto.recording_id).await?;
         let affected = self
             .repo
-            .touch_meta(
+            .touch_meta_conn(
+                &txn,
                 dto.recording_id,
                 tenant_scope,
                 name.to_string(),
@@ -1099,11 +1120,30 @@ impl OpRecordingService {
             )
             .await?;
         if affected == 0 {
+            // 0 行 = 不存在或无权限 ⇒ 什么都没改，不产生审计记录
             return Err(ServiceError::not_found(pick(
                 "录制不存在或无权修改",
                 "Recording not found or not editable",
             )));
         }
+        if let Some(before) = before {
+            let after = self
+                .repo
+                .find_by_id_conn(&txn, dto.recording_id)
+                .await?
+                .unwrap_or_else(|| before.clone());
+            crate::service::sys_audit_change_service::audit_update(
+                &txn,
+                "sys_op_recording",
+                &dto.recording_id.to_string(),
+                &before,
+                &after,
+                None,
+                None,
+            )
+            .await?;
+        }
+        txn.commit().await?;
         Ok(affected)
     }
 
@@ -1125,11 +1165,31 @@ impl OpRecordingService {
         // 中途失败留下"抬头还在、步骤与运行记录已删"的空心录制：列表显示 step_count
         // 步、详情 0 步、导出与回放 400，派生列与新事实不一致；重试才能收敛。
         let txn = self.repo.db().begin().await?;
+        // b469：删之前的行是 before 快照的唯一来源——删完再查查不到。
+        // 只对**授权集**（= 真的要删的那些）留痕：越权 id 被 `existing_ids` 过滤掉了，
+        // 它们既没被删、也不该出现在审计里（否则审计会谎报"删过这行"）。
+        let mut befores = Vec::with_capacity(authorized.len());
+        for id in &authorized {
+            if let Some(row) = self.repo.find_by_id_conn(&txn, *id).await? {
+                befores.push(row);
+            }
+        }
         self.repo.purge_children_conn(&txn, &authorized).await?;
         let removed = self
             .repo
             .delete_by_ids_conn(&txn, &authorized, tenant_scope)
             .await?;
+        for row in &befores {
+            crate::service::sys_audit_change_service::audit_delete(
+                &txn,
+                "sys_op_recording",
+                &row.recording_id.to_string(),
+                row,
+                None,
+                None,
+            )
+            .await?;
+        }
         txn.commit().await?;
         Ok(removed)
     }
