@@ -25,6 +25,11 @@ pub fn pat_routes() -> Router<Arc<AppState>> {
             "/system/user/profile/tokens/scopes",
             get(sys_pat_handler::scope_options),
         )
+        // b473：策略快照（有效期上限/默认值）——前端上限必须与服务端同源
+        .route(
+            "/system/user/profile/tokens/policy",
+            get(sys_pat_handler::policy),
+        )
         .route(
             "/system/user/profile/tokens/{patId}",
             delete(sys_pat_handler::revoke_mine),

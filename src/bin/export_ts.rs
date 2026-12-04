@@ -122,6 +122,8 @@ fn main() {
         // ---- service：批七十六补齐的另外 3 个 ----
         stepby_axum::service::sys_pat_service::OpenProfileVo,
         stepby_axum::service::sys_pat_service::RotateAkResult,
+        // b473：PAT 策略下发端点（前端据此设有效期上限，不再写死 3650）
+        stepby_axum::service::sys_pat_service::PatPolicyVo,
         stepby_axum::service::sys_web_hook_service::WebhookEventVo,
         // ---- 批七十六补齐：`#[ts(export)]` 但**没写 export_to**（按类型名落盘）的 6 个 ----
         //      这类形态更隐蔽：文件名不在源码里，grep `export_to` 数不出来，

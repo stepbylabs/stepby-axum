@@ -235,6 +235,7 @@ struct SwaggerAssets;
         // ==================== 个人访问令牌（PAT，Tier-S #3）====================
         crate::handler::sys_pat_handler::list_mine,
         crate::handler::sys_pat_handler::scope_options,
+        crate::handler::sys_pat_handler::policy,
         crate::handler::sys_pat_handler::create,
         crate::handler::sys_pat_handler::revoke_mine,
         crate::handler::sys_pat_handler::list_all,
@@ -585,6 +586,7 @@ struct SwaggerAssets;
             crate::service::sys_pat_service::PatVo,
             crate::service::sys_pat_service::CreatePatDto,
             crate::service::sys_pat_service::CreatePatResult,
+            crate::service::sys_pat_service::PatPolicyVo,
             // ==================== 审批工作流（W-16）====================
             crate::entity::flow_demo_doc::Model,
             crate::entity::sys_flow_task::Model,

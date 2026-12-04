@@ -857,6 +857,30 @@ pub fn scope_allows(granted: &[String], required: &str) -> bool {
     })
 }
 
+/// PAT 生效策略快照（b473：前端据此设上限与实际默认值）。
+///
+/// 立案：前端 `patToken.vue` 把有效期上限**写死** 3650，而后端 `resolve_expiry` 用
+/// `config.max_expire_days`（缺省 365）静默 `clamp`——用户填 3650、界面提示成功，令牌
+/// 实际 365 天过期，且裁剪无任何回显。上限与服务端策略必须同源。
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "PatPolicyVo.ts", rename_all = "camelCase")]
+#[schema(as = PatPolicyVo)]
+pub struct PatPolicyVo {
+    /// 有效期上限（天）；`0` = 允许永不过期（前端应放开上限）
+    pub max_expire_days: i64,
+    /// 默认有效期（天）
+    pub default_expire_days: i64,
+}
+
+/// 由启动期配置派生策略快照（纯函数，便于单测）。
+pub fn policy_from_config(config: &PatConfig) -> PatPolicyVo {
+    PatPolicyVo {
+        max_expire_days: config.max_expire_days.max(0),
+        default_expire_days: config.default_expire_days.max(1),
+    }
+}
+
 /// 解析过期时间：None→默认；Some(0)→永不过期；Some(d>0)→按天（受 max 裁剪）
 fn resolve_expiry(
     now: chrono::NaiveDateTime,
@@ -963,6 +987,50 @@ mod tests {
         // None → 默认 90
         let def = resolve_expiry(now, None, &cfg).unwrap();
         assert_eq!((def - now).num_days(), 90);
+    }
+
+    /// b473：策略快照必须与服务端裁剪口径**同源**——前端上限读的就是这两个值。
+    ///
+    /// 立案：前端把上限写死 3650，后端按 `max_expire_days`（缺省 365）静默裁剪 ⇒
+    /// 用户填 3650、界面提示成功、令牌实际 365 天过期。若 `policy` 与 `resolve_expiry`
+    /// 各读一份配置（或前端再写死一次），两者必然漂移。
+    #[test]
+    fn b473_policy_snapshot_matches_clamp_ceiling() {
+        let cfg = PatConfig {
+            enabled: true,
+            prefix: "sb_".to_string(),
+            default_expire_days: 90,
+            max_expire_days: 365,
+            max_per_user: 20,
+        };
+        let p = policy_from_config(&cfg);
+        assert_eq!(p.max_expire_days, 365);
+        assert_eq!(p.default_expire_days, 90);
+
+        // 前端拿到 365 后，输入框允许的上限与之相等；用该值请求，后端不应再裁剪。
+        let now = datetime::now_naive();
+        let at_ceiling = resolve_expiry(now, Some(p.max_expire_days), &cfg).unwrap();
+        assert_eq!(
+            (at_ceiling - now).num_days(),
+            p.max_expire_days,
+            "上限值本身不得被裁剪（否则前端显示的天数与实际到期日不符）"
+        );
+
+        // max_expire_days <= 0 表示允许永不过期 ⇒ 快照归一为 0（前端据此放开上限）
+        let unlimited = PatConfig {
+            max_expire_days: 0,
+            ..cfg.clone()
+        };
+        assert_eq!(policy_from_config(&unlimited).max_expire_days, 0);
+        let negative = PatConfig {
+            max_expire_days: -5,
+            ..cfg
+        };
+        assert_eq!(
+            policy_from_config(&negative).max_expire_days,
+            0,
+            "负数上限是非法配置，快照必须归一为 0 而不是把负数下发给前端"
+        );
     }
 
     #[test]

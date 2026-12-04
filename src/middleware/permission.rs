@@ -1091,6 +1091,7 @@ pub(crate) fn is_login_only_path(method: &str, path: &str) -> bool {
         // ===== 个人访问令牌自助管理（仅本人操作，仅需登录；PAT 本身被禁，见 is_pat_management_path）=====
             | ("GET", "/system/user/profile/tokens")
             | ("GET", "/system/user/profile/tokens/scopes")
+            | ("GET", "/system/user/profile/tokens/policy")
             | ("POST", "/system/user/profile/tokens")
             | ("DELETE", "/system/user/profile/tokens/{patId}")
         // ===== 开放 API AK/SK 自助管理（仅本人 PAT；敏感操作另受独立限流约束）=====

@@ -21,8 +21,30 @@ use axum::extract::{Path, Query, State};
 
 use crate::common::{AjaxResult, AppError, TableDataInfo};
 use crate::middleware::Operator;
-use crate::service::sys_pat_service::{CreatePatDto, CreatePatResult, PatVo, RotateAkResult};
+use crate::service::sys_pat_service::{
+    CreatePatDto, CreatePatResult, PatPolicyVo, PatVo, RotateAkResult,
+};
 use crate::state::AppState;
+
+/// GET /system/user/profile/tokens/policy —— 令牌策略快照（仅登录）。
+///
+/// b473：前端此前把有效期上限写死 3650，后端按 `[pat].max_expire_days`（缺省 365）
+/// 静默裁剪 ⇒ 用户填 3650 界面提示成功、令牌实际 365 天过期且无回显。上限必须从服务端读。
+#[utoipa::path(
+    get,
+    path = "/system/user/profile/tokens/policy",
+    responses((status = 200, description = "令牌策略", body = AjaxResult<PatPolicyVo>)),
+    tag = "pat"
+)]
+pub async fn policy(
+    State(state): State<Arc<AppState>>,
+) -> Result<AjaxResult<PatPolicyVo>, AppError> {
+    // 读启动期快照（与创建时的裁剪口径同一份配置）：若读 sys_config 热键，
+    // 会出现"界面显示 3650、创建时按 365 裁"的分裂（AGENTS C.7：上限类配置启动只读）。
+    Ok(AjaxResult::success(
+        crate::service::sys_pat_service::policy_from_config(&state.config.pat),
+    ))
+}
 
 /// 分页查询参数
 #[derive(Debug, serde::Deserialize, utoipa::IntoParams)]
