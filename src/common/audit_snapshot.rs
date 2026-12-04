@@ -69,6 +69,54 @@ pub fn snapshot_or_null<T: Serialize + ?Sized>(value: &T, site: &str) -> serde_j
     }
 }
 
+/// 给一个实体快照**附加成员集合**，返回"抬头 + 成员 id 列表"的复合快照（b472）。
+///
+/// # 为什么需要它
+///
+/// 有些表的"那一行"不足以描述变更的全部含义 —— 典型是 **SCIM 组**：
+/// `sys_scim_group` 抬头只有 `display_name` / `external_id` / `mapping_type`，
+/// 而「这个组里现在有谁」存在 `sys_scim_group_member`。改组成员会间接改变
+/// 「谁能访问什么」，但只记抬头快照的话，审计**答不出「这次改前有哪些成员」**。
+///
+/// b470 复核时把这条写成了「已知取舍」，b472 补上：复合快照是能答出
+/// 成员集合 diff 的**唯一**形态（另两种：逐成员留痕 = 500 条裸关联记录；
+/// 换成 `changed_fields` 塞一个计数 = 说了"变了几个"却说不出"变成了谁"）。
+///
+/// # 形状约定
+///
+/// ```json
+/// { ...抬头字段..., "_members": [12, 34, 56] }
+/// ```
+///
+/// 用 `_members` 前缀下划线：本仓各迁移与实体都以 `_` 开头的键为"扩展/元信息"，
+/// 且它不会与任何实体字段撞名（实体字段都是 snake_case 无前导下划线）。
+/// 数组**升序**：同样两组成员必须产出逐字节相同的快照，否则 diff 里永远是"改过"。
+///
+/// # 失败口径
+///
+/// 与 [`snapshot_or_null`] 一致：序列化失败**留痕 + 按原样返回**（不塞假数组）。
+/// 这里刻意不构造"空成员数组" —— 那会让"读不到成员"与"确实没有成员"同形，
+/// 正是本模块开头立过的那条禁忌。
+pub fn snapshot_with_members<T: Serialize + ?Sized>(
+    value: &T,
+    members: &[i64],
+    site: &str,
+) -> serde_json::Value {
+    let mut base = snapshot_or_null(value, site);
+    let Some(obj) = base.as_object_mut() else {
+        // 抬头本身没序列化成对象 ⇒ 已经留痕了，不再叠加一个假成员数组
+        return base;
+    };
+    let mut sorted = members.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    obj.insert(
+        "_members".to_string(),
+        serde_json::Value::Array(sorted.into_iter().map(serde_json::Value::from).collect()),
+    );
+    base
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

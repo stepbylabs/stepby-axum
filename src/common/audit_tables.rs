@@ -211,12 +211,6 @@ pub const AUDIT_TABLES: &[AuditTable] = &[
         acts: &[AuditAct::Insert, AuditAct::Update, AuditAct::Delete],
     },
     AuditTable {
-        table: "sys_demo",
-        class: Governance,
-        why: "演示数据表：作为审计链路的集成测试夹具，需覆盖 INSERT/UPDATE/DELETE 三形态",
-        acts: &[AuditAct::Insert, AuditAct::Update, AuditAct::Delete],
-    },
-    AuditTable {
         table: "sys_report",
         class: Governance,
         why: "报表定义：改数据集/筛选条件 = 改「谁能看到哪些统计口径的数据」\
@@ -407,8 +401,12 @@ pub const AUDIT_TABLES: &[AuditTable] = &[
               create/put/patch/delete 事务内（已逐入口回码核实），\
               ② 这些入口在同一事务里对组抬头留痕 ⇒「这个组在什么时候被谁改过」\
               答得出，但「改前有哪些成员」答不出。\
-              **已知取舍而非完备**：要答出成员集合 diff 需给组审计加复合快照\
-              （抬头 + 成员 id 列表），本轮不做，登记在此备查。",
+              ✅ **b472 已补齐**：组审计改为**复合快照**（抬头 + `_members` 成员 id 列表），\
+              四条写路径（create / put / patch / delete）全覆盖，且 before 的成员\
+              在变更动作**之前**读。现在「这个组改前/改后有哪些成员」答得出。\
+              绑定列表仍未进快照——绑定的变更由管理端 `admin_put_bindings` 触发，\
+              它与组成员变更走同一事务，时间点与操作者可回溯；\
+              若要连绑定集合同步，需把 `_bindings` 也并入复合快照（当前无需求）。",
         acts: &[],
     },
     AuditTable {
@@ -423,7 +421,12 @@ pub const AUDIT_TABLES: &[AuditTable] = &[
               变更**时间点与操作者**可回溯，成员**集合 diff** 不可回溯。\
               取舍理由：组是身份集合的语义主体，成员是它的组成部分；\
               单独为成员逐行留痕会在一次 500 人同步里产生 500 条裸关联记录，\
-              反而淹没「哪个组被谁改过」这个真信号。已知边界，登记备查。",
+              反而淹没「哪个组被谁改过」这个真信号。\
+              ✅ **b472 已补齐集合 diff**：组审计改复合快照后，\
+              改前/改后的成员 id 全在 `sys_scim_group` 的快照里（`_members`），\
+              所以本表**仍然不需要逐行留痕** —— 集合信息已经在父表里，\
+              而逐行留痕会在 500 人同步时写 500 条裸关联记录。\
+              这条取舍从数据缺失变成了数据已在别处，性质不同。",
         acts: &[],
     },
     AuditTable {
@@ -685,8 +688,28 @@ mod tests {
                 if p.is_dir() {
                     walk(&p, out, pairs, files);
                 } else if p.extension().is_some_and(|x| x == "rs") {
-                    let Ok(raw) = fs::read_to_string(&p) else {
+                    let Ok(raw_full) = fs::read_to_string(&p) else {
                         continue;
+                    };
+                    // ⚠ **必须剥离 `#[cfg(test)]` 段**（b472 修的采集面缺口）。
+                    //
+                    // 判据是「代码里的审计调用 ↔ 台账登记」对账，测试段不是生产代码。
+                    // 但测试里会写站点名字面量（例如 b472 加的
+                    // `for site in ["scim_group_delete", "scim_group_batch_delete"]`），
+                    // 而本扫描器把 `audit_*(` / `record_change(` 之后窗口内**第一个字符串**
+                    // 当表名 —— 于是测试段里的 `"scim_group_delete",` 被当成一张表，
+                    // 报「代码里有 audit_* 调用但没登记」（假红）。
+                    //
+                    // 这与 b458 的「按数据流出口建面」同族：**采集面必须只覆盖生产代码**。
+                    // ⚠ 截断点必须钉 **`#[cfg(test)]` + `mod`**，不能只钉 `#[cfg(test)]`：
+                    // 本仓有 item 级 `#[cfg(test)]`（例如
+                    // `sys_msg_service.rs:129` 的一个测试专用包装），按裸标记切会把
+                    // **129 行之后的全部生产代码**从采集面里删掉 ⇒ 判据谎报
+                    // 「sys_msg_channel / sys_msg_template 代码里没有审计调用」。
+                    // 这正是 b368 记过的同一个坑（那次漏改 23 处），第二次踩，故钉死形态。
+                    let raw = match raw_full.find("\n#[cfg(test)]\nmod ") {
+                        Some(i) => raw_full[..i].to_string(),
+                        None => raw_full.clone(),
                     };
                     *files += 1;
                     // 粗扫：审计写入有**四条通道**，全部必须进采集面：
@@ -1091,6 +1114,117 @@ mod tests {
     ///
     /// 本判据把权威全集定成 **迁移与 initialize 里真实 CREATE 出来的表**，
     /// 与台账求差集：schema 里有、台账里没有 ⇒ 红。
+    ///
+    /// ## 采集面为什么必须同时认两种建表形态
+    ///
+    /// 本仓的建表有两种写法，只认一种就会漏：
+    /// 1. 字面 DDL：`CREATE TABLE sys_xxx (...)` —— 主要在 `src/initialize/`；
+    /// 2. SeaORM SchemaManager：`create_sys_xxx(manager).await?` —— 主要在
+    ///    `migration/src/migrations/m20250711_000001_init.rs`。
+    ///
+    /// 首版只认字面 DDL，得到 40 张；补上 `create_xxx(manager` 后变成 64 张。
+    /// **只认字面 DDL 时差集是 7 张，最终结论是 8 张** —— 采集面每少一种形态，
+    /// 就会把一批真实的漏登记藏起来。
+    ///
+    /// ## 这个判据发现的第一个真问题
+    ///
+    /// `sys_op_recording_step` 登记为 `Data`，`why` 写「随主体一起变更（主体已审计）」，
+    /// 而 `sys_op_recording` 主体**当时零 audit_** ⇒ 那条理由的前提是假的。
+    /// 台账能写下理由，但**没人验证过理由**，这正是本判据存在的价值。
+    #[test]
+    /// b472：台账判据的**采集面**必须只覆盖生产代码，且不得登记不存在的表。
+    ///
+    /// ## 两条独立的坑，都在 b472 一次暴露
+    ///
+    /// ### ① 测试段必须被剥离，但剥离点不能错
+    ///
+    /// `audit_ledger_matches_code` 扫的是源码里的 `audit_*(` / `record_change(`
+    /// 调用，取其后窗口内**第一个字符串**当表名。测试里写站点名
+    /// （`for site in ["scim_group_delete", ...]`）会被当成一张表 ⇒ 报
+    /// 「代码里有 audit_* 调用但没登记」（假红）。所以必须剥离 `#[cfg(test)]`。
+    ///
+    /// **但剥离点必须是 `#[cfg(test)]` + `mod`**：本仓有 item 级
+    /// `#[cfg(test)]`（`sys_msg_service.rs:129` 一个测试专用包装），
+    /// 按裸标记切会把**129 行之后的全部生产代码**从采集面删掉 ⇒ 反过来谎报
+    /// 「`sys_msg_channel` / `sys_msg_template` 代码里没有审计调用」。
+    /// 这是 b368 记过的同一个坑（那次漏改 23 处），第二次踩。
+    ///
+    /// ### ② 台账不得登记 schema 里不存在的表
+    ///
+    /// `sys_demo` 曾被登记为 `Governance` 且断言 INSERT/UPDATE/DELETE 全覆盖，
+    /// 而它**没有实体、没有迁移、真机库里也没有这张表** —— 唯一的"证据"是
+    /// `sys_audit_change_service.rs` 里测试段的一段夹具调用。
+    /// 剥离测试段后立刻暴露：这条登记是**假的**（已删）。
+    ///
+    /// 这类假登记的危害与 b469 那条假豁免同族：台账是**事实源**，
+    /// 一条假记录会让后续所有对账在错误前提下通过。
+    fn b472_ledger_must_not_register_nonexistent_tables() {
+        use std::collections::BTreeSet;
+        use std::fs;
+        use std::path::Path;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+        // ⚠ 复用**已有的唯一实现** `schema_scan::collect_schema_tables`，
+        // 不要在这里再手写一套解析（首版手写了两处错：
+        // ① 路径写成 `src/migration`，实际是仓根的 `migration/src`；
+        // ② SchemaManager 分支无条件拼 `sys_` 前缀，而 `create_sys_role`
+        //    已经带前缀 ⇒ 拼出 `sys_sys_role`，一张都匹配不上，
+        //    于是判据一次报 40+ 张"不存在"的表 —— 典型的"判据自己先错"）。
+        let mut real: BTreeSet<String> = BTreeSet::new();
+        let mut stack: Vec<std::path::PathBuf> = vec![
+            root.join("migration").join("src"),
+            root.join("src").join("initialize"),
+        ];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&d) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let Ok(src) = fs::read_to_string(&p) else {
+                        continue;
+                    };
+                    schema_scan::collect_schema_tables(&src, &mut real);
+                }
+            }
+        }
+        assert!(
+            real.len() >= 50,
+            "采集面塌陷：只认出 {} 张真实表（下限 50，实有约 64）—— 解析坏了，\
+             不是「台账全都对」",
+            real.len()
+        );
+
+        // 台账里登记的每一张表都必须在 schema 里存在
+        let mut ghosts: Vec<&str> = Vec::new();
+        for t in super::AUDIT_TABLES {
+            if !real.contains(t.table) {
+                ghosts.push(t.table);
+            }
+        }
+        assert!(
+            ghosts.is_empty(),
+            "以下表在台账里登记了，但**schema 里不存在这张表**：\n{}\n\
+             台账是事实源；一条指向不存在表的登记会让后续所有对账在错误前提下通过。\n\
+             先确认它是不是只存在于测试夹具里（`sys_demo` 就是这样），\
+             是的话删掉登记，不要留着让判据「看起来覆盖了」。",
+            ghosts
+                .iter()
+                .map(|s| format!("  - {s}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+
+    /// b469：**schema → 台账的第三向对账**。
+    ///
+    /// ## 为什么必须有第三向
+    ///
+    /// `audit_ledger_matches_code`（代码 ↔ 台账）两个方向都以「这张表已经在台账里」
+    /// 为前提：一张表**既没审计、也没登记**时，两个方向都看不见它。
+    /// 只有把 schema（建表的权威全集）拉进来做第三向，才能抓到「压根没想到要审计」。
     ///
     /// ## 采集面为什么必须同时认两种建表形态
     ///

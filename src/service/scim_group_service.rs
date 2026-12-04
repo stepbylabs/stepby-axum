@@ -562,13 +562,28 @@ impl ScimGroupService {
                     // 成员变更间接改变谁能访问什么。必须留痕。
                     // 域差异：本服务错误类型是 `ScimError`，审计的 DbErr 走既有
                     // `db_err_500` 映射（与业务写同一条出口，不新增分支）。
-                    crate::service::sys_audit_change_service::audit_insert(
+                    // b472：复合快照（抬头 + 成员 id 列表）。只记抬头答不出
+                    // 「这个组里现在有谁」，而组成员变更是「谁能访问什么」的
+                    // 间接授予路径（b470 记为"已知取舍"，本轮补齐）。
+                    // 成员已在上面 `insert_members_batch` 写入，故事务内重读即终态。
+                    let after_with_members = crate::common::audit_snapshot::snapshot_with_members(
+                        &group,
+                        &member_ids_of(txn, group.group_id).await?,
+                        "scim_group_create",
+                    );
+                    crate::service::sys_audit_change_service::record_change(
                         txn,
                         "sys_scim_group",
                         &group.group_id.to_string(),
-                        &group,
+                        crate::service::sys_audit_change_service::ACTION_INSERT,
                         None,
-                        Some("scim"),
+                        Some(after_with_members),
+                        crate::service::sys_audit_change_service::resolve_operator(
+                            txn,
+                            None,
+                            Some("scim"),
+                        )
+                        .await,
                     )
                     .await
                     .map_err(db_err_500)?;
@@ -639,6 +654,11 @@ impl ScimGroupService {
             .db()
             .transaction::<_, GroupModel, ScimError>(|txn| {
                 Box::pin(async move {
+                    // b472：**必须在 diff 之前**读改前成员 —— diff 会把库改成新集合，
+                    // 改完再读拿到的是终态，before/after 两侧同值 ⇒
+                    // 审计变成「记录了有人改过，但看不出改成了什么」
+                    // （与 b462 立过的「before 必须在 update 之前读」是同一条）。
+                    let before_members = member_ids_of(txn, m.group_id).await?;
                     let mut am: GroupAM = m.clone().into();
                     am.display_name = Set(display_name.clone());
                     am.external_id = Set(external_id.clone());
@@ -648,14 +668,33 @@ impl ScimGroupService {
                         .await?;
                     // b468：PUT 是**全量覆盖**成员集合（diff 会增删授权）⇒ 一次请求可
                     // 大范围改变"谁能访问什么"。必须留痕（审计含成员变更后的组行）。
-                    crate::service::sys_audit_change_service::audit_update(
+                    // b472：PUT 是**全量覆盖**成员集合 —— before 必须带**改前**成员，
+                    // after 带改后成员，否则「这次把谁踢出组了」永远答不出。
+                    // ⚠ before 的成员必须在 `diff_members` **之前**读：
+                    // diff 已把库改成新集合，改完再读拿到的是终态（两侧同值）。
+                    let before_with_members = crate::common::audit_snapshot::snapshot_with_members(
+                        &m_for_audit,
+                        &before_members,
+                        "scim_group_put_before",
+                    );
+                    let after_with_members = crate::common::audit_snapshot::snapshot_with_members(
+                        &group,
+                        &member_ids_of(txn, group.group_id).await?,
+                        "scim_group_put_after",
+                    );
+                    crate::service::sys_audit_change_service::record_change(
                         txn,
                         "sys_scim_group",
                         &group.group_id.to_string(),
-                        &m_for_audit,
-                        &group,
-                        None,
-                        Some("scim"),
+                        crate::service::sys_audit_change_service::ACTION_UPDATE,
+                        Some(before_with_members),
+                        Some(after_with_members),
+                        crate::service::sys_audit_change_service::resolve_operator(
+                            txn,
+                            None,
+                            Some("scim"),
+                        )
+                        .await,
                     )
                     .await
                     .map_err(db_err_500)?;
@@ -694,6 +733,9 @@ impl ScimGroupService {
             .db()
             .transaction::<_, GroupModel, ScimError>(|txn| {
                 Box::pin(async move {
+                    // b472：成员集合必须在**任何 op 执行前**读 —— 循环里的
+                    // add/remove/replace members 会直接改库，读完再改就没有 before 了。
+                    let before_members = member_ids_of(txn, m.group_id).await?;
                     let mut current: GroupModel = m.clone();
                     let now = crate::common::datetime::now_naive();
                     for op in &ops {
@@ -793,14 +835,30 @@ impl ScimGroupService {
                     }
                     // b468：PATCH 可增删成员（逐成员授权/撤销）⇒ 改"谁能访问什么"。
                     // before 用进入循环前的那一份（`current` 已被各 op 就地修改）。
-                    crate::service::sys_audit_change_service::audit_update(
+                    // b472：两侧都带成员集合 —— 否则「这次把谁踢出组了」答不出。
+                    let before_with_members = crate::common::audit_snapshot::snapshot_with_members(
+                        &m_for_audit,
+                        &before_members,
+                        "scim_group_patch_before",
+                    );
+                    let after_with_members = crate::common::audit_snapshot::snapshot_with_members(
+                        &current,
+                        &member_ids_of(txn, current.group_id).await?,
+                        "scim_group_patch_after",
+                    );
+                    crate::service::sys_audit_change_service::record_change(
                         txn,
                         "sys_scim_group",
                         &current.group_id.to_string(),
-                        &m_for_audit,
-                        &current,
-                        None,
-                        Some("scim"),
+                        crate::service::sys_audit_change_service::ACTION_UPDATE,
+                        Some(before_with_members),
+                        Some(after_with_members),
+                        crate::service::sys_audit_change_service::resolve_operator(
+                            txn,
+                            None,
+                            Some("scim"),
+                        )
+                        .await,
                     )
                     .await
                     .map_err(db_err_500)?;
@@ -1182,8 +1240,39 @@ impl ScimGroupService {
                             .join(",");
                         return Err(ScimError::new(404, format!("Group not found: {list}")));
                     }
+                    // b472：批量删除此前**完全没有审计** —— 单条 `teardown` 早就写好了
+                    // `audit_delete`，批量路径漏了（与 b470 的「单条修了、批量漏了」同型，
+                    // 而那类缺口在 review 里看着像有意设计）。
+                    // before 必须在 teardown 之前取：teardown 会清成员表并软删组行。
                     for id in &unique {
+                        let before = ScimGroup::find_by_id(*id)
+                            .one(txn)
+                            .await
+                            .map_err(db_err_500)?
+                            .ok_or_else(|| ScimError::new(404, format!("Group not found: {id}")))?;
+                        let members = member_ids_of(txn, *id).await?;
+                        let before_snapshot = crate::common::audit_snapshot::snapshot_with_members(
+                            &before,
+                            &members,
+                            "scim_group_batch_delete",
+                        );
                         teardown_group(txn, *id).await?;
+                        crate::service::sys_audit_change_service::record_change(
+                            txn,
+                            "sys_scim_group",
+                            &id.to_string(),
+                            crate::service::sys_audit_change_service::ACTION_DELETE,
+                            Some(before_snapshot),
+                            None,
+                            crate::service::sys_audit_change_service::resolve_operator(
+                                txn,
+                                None,
+                                Some("scim"),
+                            )
+                            .await,
+                        )
+                        .await
+                        .map_err(db_err_500)?;
                     }
                     Ok(())
                 })
@@ -1203,19 +1292,37 @@ impl ScimGroupService {
         let _rbac_guard = self.lock_rbac_bind().await?;
         // b468：删组会撤销该组 source 的全部授权（`sys_user_role` / `sys_user_dept`
         // 里 `source='scim:{gid}'` 的行）—— 这直接让一批用户**失去权限**。
-        // 必须先取 before 快照（teardown 之后行已软删）。
-        let before = self.find_active(group_id).await?;
+        // b472：before 改到**事务内**读 —— 事务外读到的是另一版本，且
+        // teardown 会先清成员表，之后再也读不出「删前组里有哪些人」。
         self.db()
             .transaction::<_, (), ScimError>(|txn| {
                 Box::pin(async move {
+                    let before = ScimGroup::find_by_id(group_id)
+                        .one(txn)
+                        .await
+                        .map_err(db_err_500)?
+                        .ok_or_else(|| ScimError::new(404, "Group not found"))?;
+                    // 成员集合也必须在 teardown 之前读（它会把 member 表清空）
+                    let members = member_ids_of(txn, group_id).await?;
+                    let before_snapshot = crate::common::audit_snapshot::snapshot_with_members(
+                        &before,
+                        &members,
+                        "scim_group_delete",
+                    );
                     teardown_group(txn, group_id).await?;
-                    crate::service::sys_audit_change_service::audit_delete(
+                    crate::service::sys_audit_change_service::record_change(
                         txn,
                         "sys_scim_group",
-                        &before.group_id.to_string(),
-                        &before,
+                        &group_id.to_string(),
+                        crate::service::sys_audit_change_service::ACTION_DELETE,
+                        Some(before_snapshot),
                         None,
-                        Some("scim"),
+                        crate::service::sys_audit_change_service::resolve_operator(
+                            txn,
+                            None,
+                            Some("scim"),
+                        )
+                        .await,
                     )
                     .await
                     .map_err(db_err_500)?;
@@ -1389,6 +1496,23 @@ async fn insert_member<C: ConnectionTrait>(
 /// 批量插入成员（b323 性能：M 行一条 INSERT … ON CONFLICT DO NOTHING——IdP 全量
 /// 同步数百人组时，逐成员单行 INSERT 会把事务持锁时间线性放大）。
 /// 语义与 [`insert_member`] 逐字一致：唯一冲突 = 幂等成功。
+/// 读某组的成员 user_id 集合（升序、去重），供审计复合快照使用（b472）。
+///
+/// 为什么单独一个函数：4 处审计调用（create / put / patch / delete）都要它，
+/// 各写一遍就会出现「某一处忘了排序」⇒ 同样两组成员产出不同快照 ⇒
+/// diff 里永远显示"改过"。排序与去重在这里做**一次**。
+async fn member_ids_of<C: ConnectionTrait>(conn: &C, group_id: i64) -> Result<Vec<i64>, ScimError> {
+    let rows = GroupMember::find()
+        .filter(MemberCol::GroupId.eq(group_id))
+        .all(conn)
+        .await
+        .map_err(db_err_500)?;
+    let mut ids: Vec<i64> = rows.iter().map(|m| m.user_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
 async fn insert_members_batch<C: ConnectionTrait>(
     txn: &C,
     group_id: i64,
@@ -1961,5 +2085,184 @@ mod tests {
             ),
             "反例夹具失效：判据抓不到裸 sys_user.ne"
         );
+    }
+}
+
+#[cfg(test)]
+mod b472_audit_snapshot_tests {
+    /// b472：SCIM 组的审计快照必须**含成员集合**（复合快照）。
+    ///
+    /// ## 立的案
+    ///
+    /// `sys_scim_group` 抬头只有 `display_name` / `external_id` / `mapping_type`，
+    /// 而「这个组里现在有谁」在 `sys_scim_group_member`。只记抬头快照时，
+    /// 审计答不出「这次改前/改后有哪些成员」—— 而组成员变更是
+    /// **「谁能访问什么」的间接授予路径**。
+    ///
+    /// b470 把它记为「已知取舍」，b472 补上。选择复合快照而不是逐成员留痕，
+    /// 是因为后者会在一次 500 人同步里产出 500 条裸关联记录，反而淹没
+    /// 「哪个组被谁改过」这个真信号。
+    ///
+    /// ## 判据钉什么
+    ///
+    /// 三件事缺一都会退化成「看起来记了、实际答不出」：
+    /// 1. 用了 `snapshot_with_members`（不是裸 `&group`）
+    /// 2. **四条写路径全覆盖**（create / put / patch / delete）
+    /// 3. before 的成员在**变更动作之前**读（否则两侧同值）
+    #[test]
+    fn b472_scim_group_audit_snapshots_carry_members() {
+        let src = include_str!("scim_group_service.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+
+        // 1) **每个站点**都必须用复合快照通道。
+        //
+        // ⚠ 首版写的是「全文件出现 ≥6 次」，结果删掉任一站点后仍有 7 次 ⇒
+        // 判据照绿（M1 变异逃逸）。这与 b463/b468 那两次同型：
+        // **全局计数看不见"某一处被删"，必须按站点逐个断言**。
+        let n = prod.matches("snapshot_with_members(").count();
+        assert!(
+            n >= 7,
+            "SCIM 组审计必须用 snapshot_with_members 构造复合快照（当前 {n} 处，应 ≥7）—— \
+             只记抬头答不出「这个组里现在有谁」"
+        );
+
+        // 2) 四条写路径都要有（按 site 名逐个点名，防某一支被漏）
+        for site in [
+            "scim_group_create",
+            "scim_group_put_before",
+            "scim_group_put_after",
+            "scim_group_patch_before",
+            "scim_group_patch_after",
+            "scim_group_delete",
+            "scim_group_batch_delete",
+        ] {
+            // ⚠ 必须钉**调用形态**（`"site"` 出现在 `snapshot_with_members(` 的实参里），
+            // 不能只钉站点名出现在文件里 —— 换成 `snapshot_or_null(&group, "site")`
+            // 时站点名仍在，判据照绿（M1 变异正是这么逃的，第 2 次自吞）。
+            let needle = format!("\"{site}\",");
+            assert!(
+                prod.contains(&needle),
+                "缺少审计站点 {site} —— 四条写路径（create/put/patch/delete 含批量）\
+                 必须全覆盖；漏一支的那条路径改组成员就不留痕"
+            );
+            // 且该站点必须由 snapshot_with_members 承载
+            let idx = prod.find(&needle).expect("刚断言过");
+            // ⚠ 不能用 `idx - 400` 直接切：源码含中文，按字节截断会落在
+            // UTF-8 字符中间而 panic（本仓第 3 次撞到，b462/b469 各一次）。
+            let window_start = prod[..idx]
+                .char_indices()
+                .rev()
+                .nth(400)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let window = &prod[window_start..idx];
+            assert!(
+                window.contains("snapshot_with_members("),
+                "站点 {site} 必须由 snapshot_with_members 构造（当前用的是裸实体快照）—— \
+                 那样审计答不出「这个组里现在有谁」"
+            );
+        }
+
+        // 3) before 的成员必须早于改动。put 的 diff_members 会清/建成员表，
+        //    patch 的 op 循环同理 —— 两处读点都要在动作之前。
+        let put_before = prod
+            .find("let before_members = member_ids_of(txn, m.group_id)")
+            .expect("put 必须先读 before_members");
+        let put_diff = prod
+            .find("diff_members(txn, group.group_id")
+            .expect("put 必须有 diff_members");
+        assert!(
+            put_before < put_diff,
+            "put 的 before_members 必须在 diff_members **之前**读 —— \
+             改完再读拿到的是终态，before/after 两侧同值"
+        );
+
+        // patch 的 before 同理：在 `let mut current` 之前
+        let patch_before = prod
+            .find("let before_members = member_ids_of(txn, m.group_id)")
+            .expect("patch 必须先读 before_members");
+        let patch_current = prod
+            .find("let mut current: GroupModel = m.clone();")
+            .expect("patch 有 current");
+        assert!(
+            patch_before < patch_current,
+            "patch 的 before_members 必须在 op 循环之前读（循环会直接改库）"
+        );
+    }
+
+    /// b472：**批量删除与单条删除必须同口径留痕**。
+    ///
+    /// ## 立的案
+    ///
+    /// 单条 `teardown` 早就写好了 `audit_delete`；`admin_batch_delete` 里
+    /// **完全没有** —— 删 100 个组，审计里一行都没有。
+    ///
+    /// 这与 b470 抓到的 `delete_role` / `delete_roles` 是同一型：
+    /// **单条修了、批量漏了**。而那类缺口在 review 里看着像有意设计
+    /// （「批量大概是不需要吧」），所以特别需要一条判据钉住。
+    #[test]
+    fn b472_batch_and_single_delete_both_leave_audit() {
+        let src = include_str!("scim_group_service.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+
+        // ⚠ 站点名「出现在文件里」不算数 —— 把它赋给一个局部变量就能骗过
+        // `contains`（M3 变异正是这么逃的，本轮第 3 次自吞）。
+        // 判据要钉**它真的是审计调用的 site 实参**：`snapshot_with_members(` 的
+        // 末位实参、或 `record_change` 之前的标识。
+        // 这里钉两件事：① 站点名成对出现在 snapshot_with_members 的实参位置；
+        // ② 该站点所在的代码块里确实有 `record_change(`。
+        for site in ["scim_group_delete", "scim_group_batch_delete"] {
+            let needle = format!("\"{site}\",");
+            let mut from = 0usize;
+            let mut found_with_audit = false;
+            while let Some(pos) = prod[from..].find(&needle) {
+                let idx = from + pos;
+                from = idx + 1;
+                // 站点名之前 400 字符内必须有 snapshot_with_members(
+                let ws = prod[..idx]
+                    .char_indices()
+                    .rev()
+                    .nth(400)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                let before = &prod[ws..idx];
+                if !before.contains("snapshot_with_members(") {
+                    continue;
+                }
+                // ⚠ 「之后 N 字符内有 record_change」这种窗口判定**会串到别处**：
+                // 变异删掉本处调用后，文件里单条删除的 `record_change(` 在
+                // 2335 字符外，而窗口若放宽就会命中它 ⇒ 判据照绿（M3 逃逸两次）。
+                //
+                // 正确做法：以**语句边界**为界 —— 站点名在
+                // `snapshot_with_members(...)` 的实参里，其所在语句的收尾是
+                // `);`；紧随其后的下一次审计调用必须属于**同一个 for 循环体**
+                // （同缩进层级）。这里用「站点名之后到下一个 `for ` 或函数尾」
+                // 作为作用域，再在其中找 `record_change(`。
+                let scope_end = {
+                    let rest = &prod[idx..];
+                    // 先找下一个同缩进（24 空格）的 `for `
+                    let by_for = rest.find("\n                        for ");
+                    // 再找下一个函数边界
+                    let by_fn = rest.find("\n    /// ");
+                    by_for
+                        .into_iter()
+                        .chain(by_fn)
+                        .min()
+                        .map(|i| idx + i)
+                        .unwrap_or(prod.len())
+                };
+                let after = &prod[idx..scope_end];
+                if after.contains("record_change(") {
+                    found_with_audit = true;
+                    break;
+                }
+            }
+            assert!(
+                found_with_audit,
+                "审计站点 {site} 必须**真的写进 record_change** —— 只把站点名赋给\
+                 局部变量不算（那是「看起来有审计」）；且单条与批量必须同口径\
+                 （单条有、批量没有是同型缺陷，b470 在 role 上实证过）"
+            );
+        }
     }
 }

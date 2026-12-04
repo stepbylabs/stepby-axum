@@ -880,3 +880,153 @@ async fn scim_group_display_name_bound_counts_characters() {
         String::from_utf8_lossy(&resp)
     );
 }
+
+/// b472：SCIM 组审计快照必须**含成员集合**，且四条写路径都留痕。
+///
+/// ## 为什么要有这条集成测试
+///
+/// 单元判据（`b472_scim_group_audit_snapshots_carry_members`）只扫源码文本，
+/// 它能证明"调了 snapshot_with_members"；但它证不了**落库的那一列真有成员**。
+/// 后者要走真实链路（建组 → 改组 → 删组），并回库读 `sys_audit_change`。
+///
+/// 这正是 b461 立的「单测锁代码常量、真机锁落库内容，两层都要」。
+#[tokio::test]
+async fn b472_group_audit_snapshots_carry_member_ids() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+    let ctx = scim_ctx().await;
+    let db = ctx.state.db.clone();
+
+    // 建两个用户做成员
+    async fn provision(ctx: &TestContext, name: &str) -> i64 {
+        let body = serde_json::json!({
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+            "userName": name,
+            "name": {"displayName": name},
+        });
+        let (status, _, resp) = raw_post(
+            &ctx.app,
+            ctx.peer_ip,
+            "/scim/v2/Users",
+            &body.to_string(),
+            &scim_headers(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "provision 应 201");
+        json_of(&resp)["id"]
+            .as_str()
+            .unwrap_or_default()
+            .parse::<i64>()
+            .unwrap()
+    }
+    let uid1 = provision(&ctx, "scim.b472.u1").await;
+    let uid2 = provision(&ctx, "scim.b472.u2").await;
+
+    // ① 建组（1 成员）→ 审计 INSERT 的 after_data 必须含 "_members" 且等于 [uid1]
+    let gid = create_group_via_api(&ctx, "b472组", &[uid1]).await;
+
+    // ② PUT 全量覆盖成 [uid1, uid2] → 审计 UPDATE 的 before 应含 [uid1]、after 含 [uid1,uid2]
+    let body = serde_json::json!({
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+        "displayName": "b472组",
+        "members": [
+            {"value": uid1.to_string()},
+            {"value": uid2.to_string()},
+        ],
+    });
+    let (status, _, _) = raw_put(
+        &ctx.app,
+        ctx.peer_ip,
+        &format!("/scim/v2/Groups/{gid}"),
+        &body.to_string(),
+        &scim_headers(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PUT 应 200");
+
+    // ③ 删组 → 审计 DELETE 的 before 应含两个成员
+    let (status, _, _) = raw_delete(
+        &ctx.app,
+        ctx.peer_ip,
+        &format!("/scim/v2/Groups/{gid}"),
+        &scim_headers(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "DELETE 应 204");
+
+    // ④ 回库读审计
+    async fn audit_rows(
+        db: &sea_orm::DatabaseConnection,
+        pk: &str,
+    ) -> Vec<(String, String, String)> {
+        let sql = "SELECT action, COALESCE(before_data,''), COALESCE(after_data,'') \
+                   FROM sys_audit_change WHERE table_name='sys_scim_group' AND row_pk=? \
+                   ORDER BY id ASC";
+        let stmt = Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            sql.replace('?', "$1"),
+            [pk.into()],
+        );
+        let rows = db.query_all_raw(stmt).await.expect("查审计");
+        rows.iter()
+            .map(|r| {
+                (
+                    crate::common::raw_cell::cell_text(r, "action"),
+                    crate::common::raw_cell::cell_text(r, "COALESCE(before_data,'')"),
+                    crate::common::raw_cell::cell_text(r, "COALESCE(after_data,'')"),
+                )
+            })
+            .collect()
+    }
+    let rows = audit_rows(&db, &gid.to_string()).await;
+    assert_eq!(
+        rows.len(),
+        3,
+        "建/改/删三条审计都必须在（实际 {}）",
+        rows.len()
+    );
+
+    let (act_i, _, after_i) = &rows[0];
+    assert_eq!(act_i, "INSERT");
+    let v: serde_json::Value = serde_json::from_str(after_i).expect("after 是 JSON");
+    let members = v["_members"]
+        .as_array()
+        .expect("INSERT 的 after 必须含 _members");
+    assert_eq!(members.len(), 1, "建组时 1 个成员");
+    assert_eq!(members[0].as_i64(), Some(uid1));
+
+    let (act_u, before_u, after_u) = &rows[1];
+    assert_eq!(act_u, "UPDATE");
+    let bv: serde_json::Value = serde_json::from_str(before_u).expect("before 是 JSON");
+    let av: serde_json::Value = serde_json::from_str(after_u).expect("after 是 JSON");
+    assert_eq!(
+        bv["_members"].as_array().map(|a| a.len()),
+        Some(1),
+        "PUT 的 before 必须是**改前**成员集（1 个）—— 若为 2 说明在 diff 之后才读，两侧同值"
+    );
+    assert_eq!(
+        av["_members"].as_array().map(|a| a.len()),
+        Some(2),
+        "PUT 的 after 必须是改后成员集（2 个）"
+    );
+
+    let (act_d, before_d, _) = &rows[2];
+    assert_eq!(act_d, "DELETE");
+    let dv: serde_json::Value = serde_json::from_str(before_d).expect("before 是 JSON");
+    assert_eq!(
+        dv["_members"].as_array().map(|a| a.len()),
+        Some(2),
+        "删组的 before 必须含「删前组里有谁」（2 个）—— teardown 会清成员表，必须提前读"
+    );
+
+    // ⑤ 收尾：清掉探针用户（软删）
+    for uid in [uid1, uid2] {
+        let _ = raw_delete(
+            &ctx.app,
+            ctx.peer_ip,
+            &format!("/scim/v2/Users/{uid}"),
+            &scim_headers(),
+        )
+        .await;
+    }
+}
