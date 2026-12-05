@@ -137,10 +137,14 @@ impl SysConfigRepository {
         // b339：显式 `ORDER BY config_id` —— 合并前的"输入序"必须是确定的，否则
         // `sort_models_by` 的比较器在同值行上保留的是 DB 任意序（PG heap 重排即变），
         // 翻页会出现同值行重复/漏显。
+        // b474：两个子查询都必须带 EXPORT_MAX_ROWS 上限——同文件的 find_all_filtered
+        // （平台导出分支）有，本函数（租户生效视图，被 find_effective_page 与
+        // export_configs 租户分支共用）没有 ⇒ 租户侧全量路径无界，是大表下的 OOM 面。
         let mut own =
             Self::build_filter_query(config_name, config_key, config_type, begin_time, end_time)
                 .filter(Column::TenantId.eq(tid))
                 .order_by_asc(Column::ConfigId)
+                .limit(EXPORT_MAX_ROWS)
                 .all(self.base.db())
                 .await?;
 
@@ -150,6 +154,7 @@ impl SysConfigRepository {
                 .filter(Column::TenantId.eq(0))
                 .filter(Column::VisibleToTenant.eq("1"))
                 .order_by_asc(Column::ConfigId)
+                .limit(EXPORT_MAX_ROWS)
                 .all(self.base.db())
                 .await?;
 

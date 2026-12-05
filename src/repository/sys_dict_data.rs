@@ -132,6 +132,10 @@ impl SysDictDataRepository {
     ///
     /// 多租户：`tenant_id` 为**类型归属层**（平台类型=0 / 租户自建类型=租户 ID），
     /// 由调用方先解析生效类型的归属层再传入，避免跨层混读。
+    ///
+    /// b474：加 EXPORT_MAX_ROWS 上限——本函数是 `load_dict_data_layer` 的 DB 回源
+    /// （结果整体进 Redis 缓存，前端 select 全量消费），无分页无租户内过滤；
+    /// 单类型行数失控时缓存值与响应体同步膨胀。上限对齐 find_effective_all 同批修复。
     pub async fn find_active_by_dict_type_in_tenant(
         &self,
         tenant_id: i64,
@@ -143,6 +147,7 @@ impl SysDictDataRepository {
             .filter(Column::DelFlag.eq("0"))
             .filter(Column::Status.eq("0"))
             .order_by_asc(Column::DictSort)
+            .limit(crate::common::page::EXPORT_MAX_ROWS)
             .all(self.base.db())
             .await
     }

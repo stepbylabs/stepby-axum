@@ -85,12 +85,19 @@ impl SysDictTypeRepository {
     ///
     /// 多租户：`tenant_scope = Some(tid)` → 本租户自建类型 + 平台类型（`tenant_id IN (0, tid)`）；
     /// `None`（平台操作者）→ 全量不过滤。
+    ///
+    /// b474：加 EXPORT_MAX_ROWS 上限——本函数是无分页无过滤的全量读
+    /// （`get_all_dict_types` 前端下拉入口），sys_config 同族修复（find_effective_all）
+    /// 的横向；sys_config 为小表（运维元数据）的论证同样适用于字典类型。
     pub async fn find_active_all(&self, tenant_scope: Option<i64>) -> Result<Vec<Model>, DbErr> {
         let mut query = SysDictType::find().filter(Column::DelFlag.eq("0"));
         if let Some(tid) = tenant_scope {
             query = query.filter(Column::TenantId.is_in([0i64, tid]));
         }
-        query.all(self.base.db()).await
+        query
+            .limit(crate::common::page::EXPORT_MAX_ROWS)
+            .all(self.base.db())
+            .await
     }
 
     /// 软删除字典类型

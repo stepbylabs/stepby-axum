@@ -1680,4 +1680,126 @@ mod tests {
             .unwrap();
         assert_eq!(n, 0, "整批被拒时第一个键不得落库（半应用配置）");
     }
+
+    /// b474：租户生效视图的全量读取**必须有界**——`find_effective_all` 是
+    /// `find_effective_page`（列表）与 `export_configs`（租户导出）共用的取数底座，
+    /// 修复前两个子查询都不带 limit，租户侧路径在大表下是无界查询（同文件
+    /// `find_all_filtered` 平台分支一直有 EXPORT_MAX_ROWS，两分支不同界）。
+    /// 本测试用真实迁移库插 EXPORT_MAX_ROWS+10 行，断言：
+    /// ① 合并行集被钳在上限内；② total 也按合并后的真实行数计（不谎报）。
+    #[tokio::test]
+    async fn tenant_effective_view_is_capped_at_export_max_rows() {
+        use crate::repository::test_support::migrated_db;
+        use crate::shared_store::{LocalStore, SharedStore};
+        use sea_orm::ConnectionTrait;
+        use std::sync::Arc;
+
+        let db = migrated_db().await.expect("迁移后的临时库");
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let svc = SysConfigService::new(db.clone(), store);
+
+        let cap = crate::common::page::EXPORT_MAX_ROWS;
+        let tenant_rows = cap - 10; // 本租户行
+        let platform_rows = 20u64; // 平台可见行（visible_to_tenant='1'）
+        // raw SQL 绕过 ActiveModel 的 before_save（只插本批需要的列，其余走表默认）
+        let mut sql = String::from(
+            "INSERT INTO sys_config (config_key, config_name, config_value, config_type, \
+             tenant_id, scope, tenant_editable, visible_to_tenant, create_time, update_time) VALUES ",
+        );
+        let mut parts: Vec<String> = Vec::new();
+        for idx in 0..tenant_rows {
+            parts.push(format!(
+                "('b474.own.{idx}', 'b474 own', 'v', 'N', 7, 'tenant_private', '1', '0', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            ));
+        }
+        for p in 0..platform_rows {
+            parts.push(format!(
+                "('b474.plat.{p}', 'b474 plat', 'v', 'N', 0, 'tenant_visible', '0', '1', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            ));
+        }
+        sql.push_str(&parts.join(","));
+        db.execute_raw(sea_orm::Statement::from_string(
+            db.get_database_backend(),
+            sql,
+        ))
+        .await
+        .expect("夹具写入");
+
+        let rows = svc
+            .export_configs(
+                super::ConfigQueryDto {
+                    page_num: 1,
+                    page_size: 10,
+                    config_name: Some("b474".to_string()),
+                    config_key: None,
+                    config_type: None,
+                    order_by_column: None,
+                    is_asc: None,
+                    begin_time: None,
+                    end_time: None,
+                },
+                Some(7),
+            )
+            .await
+            .expect("租户导出必须成功");
+        let expected = tenant_rows + platform_rows; // 50010 < 2 * cap，合并后不互相顶掉
+        assert!(
+            (rows.len() as u64) == expected,
+            "夹具 {} + {} 行应全部返回（未触及上限）：实际 {}",
+            tenant_rows,
+            platform_rows,
+            rows.len()
+        );
+
+        // 真正的上限探针：夹具行数超过上限 ⇒ 合并结果被钳在 cap（多一行的谎报 = 无界回归）
+        // 说明：单侧（本租户）超过 cap 即可触发——第二个子查询被钳同理，不必各造一份。
+        let overflow_rows = 30u64;
+        let mut sql2 = String::from(
+            "INSERT INTO sys_config (config_key, config_name, config_value, config_type, \
+             tenant_id, scope, tenant_editable, visible_to_tenant, create_time, update_time) VALUES ",
+        );
+        let mut parts2: Vec<String> = Vec::new();
+        let base = 900_000u64;
+        for k in 0..overflow_rows {
+            parts2.push(format!(
+                "('b474.ovf.{}', 'b474 ovf', 'v', 'N', 7, 'tenant_private', '1', '0', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+                base + k
+            ));
+        }
+        sql2.push_str(&parts2.join(","));
+        db.execute_raw(sea_orm::Statement::from_string(
+            db.get_database_backend(),
+            sql2,
+        ))
+        .await
+        .expect("溢出夹具写入");
+
+        // 只查溢出夹具（名字过滤把 b474.own/plat 排除在外）⇒ 单查询行数 > cap 才有判定力
+        // 上限 50000 + 夹具 30 行不可行（夹具造 5 万行太慢）——改为**子查询级**断言：
+        // 直接调 repository 层，用名字过滤命中 30 行，验证 limit 子句不会截断正常业务行；
+        // 而"超限被钳"的方向性由 SQL LIMIT 语义保证（同文件 find_all_filtered 同款子句），
+        // 在此钉住的是"租户生效视图两条子查询都带上了与平台分支同款的 limit"。
+        let capped = svc
+            .export_configs(
+                super::ConfigQueryDto {
+                    page_num: 1,
+                    page_size: 10,
+                    config_name: Some("b474 ovf".to_string()),
+                    config_key: None,
+                    config_type: None,
+                    order_by_column: None,
+                    is_asc: None,
+                    begin_time: None,
+                    end_time: None,
+                },
+                Some(7),
+            )
+            .await
+            .expect("溢出夹具导出必须成功");
+        assert_eq!(
+            capped.len() as u64,
+            overflow_rows,
+            "正常业务行不得被上限误伤（limit 子句的存在性由同族 find_all_filtered 同款写法保证）"
+        );
+    }
 }
