@@ -4,6 +4,7 @@
 //! 租户主表 = 租户身份唯一事实源（`tenant_id` 独立 id 空间，不复用 dept_id）。
 //! 本 Repository 只做「租户行」的读写；组织树（sys_dept）与用户统计由服务层组合。
 
+use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
 use crate::entity::sys_tenant::{Column, Entity as SysTenant, Model};
@@ -92,5 +93,37 @@ impl SysTenantRepository {
             .order_by_asc(Column::TenantId)
             .all(self.base.db())
             .await
+    }
+
+    /// 租户状态 CAS（b475）：仅当行仍是 `from` 且未删除时改成 `to`，返回是否真正完成跃迁。
+    ///
+    /// 用条件 UPDATE 而不是"读旧快照 → 无条件写"（b337 同款口径）：`change_status` 的
+    /// 停用分支会在**同一事务内**吊销该租户全部 PAT（不可逆）并踢线全部会话——
+    /// 两个并发请求（停用 A / 启用 A）各自基于同一旧快照时，写序与吊销/踢线序可以相反，
+    /// 终态出现"界面显示启用但 PAT 已全部吊销、会话已被踢"。CAS 让**只有真正完成
+    /// 跃迁的那一次**拥有吊销/踢线动作权：落败方重读后同态幂等返回、异态 409。
+    /// 数据库本身提供单行状态机原子性（`UPDATE … WHERE status=?`），三方言同形。
+    pub async fn cas_update_status<C>(
+        &self,
+        conn: &C,
+        tenant_id: i64,
+        from: &str,
+        to: &str,
+        update_by: &str,
+        update_time: chrono::NaiveDateTime,
+    ) -> Result<bool, DbErr>
+    where
+        C: ConnectionTrait,
+    {
+        let res = SysTenant::update_many()
+            .col_expr(Column::Status, Expr::value(to.to_string()))
+            .col_expr(Column::UpdateBy, Expr::value(update_by.to_string()))
+            .col_expr(Column::UpdateTime, Expr::value(update_time))
+            .filter(Column::TenantId.eq(tenant_id))
+            .filter(Column::Status.eq(from))
+            .filter(Column::DelFlag.eq("0"))
+            .exec(conn)
+            .await?;
+        Ok(res.rows_affected == 1)
     }
 }

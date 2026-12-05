@@ -232,7 +232,9 @@ pub(crate) async fn tenant_role_menu_ids(
             .column(MenuColumn::MenuId)
             .filter(MenuColumn::Perms.is_in(TENANT_SELF_SERVICE_PERMS.iter().copied()))
             .filter(MenuColumn::Status.eq("0"))
-            .filter(MenuColumn::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                MenuColumn::DelFlag,
+            ))
             .into_tuple::<i64>()
             .all(conn)
             .await?;
@@ -244,7 +246,9 @@ pub(crate) async fn tenant_role_menu_ids(
         .select_only()
         .column(MenuColumn::MenuId)
         .column(MenuColumn::Perms)
-        .filter(MenuColumn::DelFlag.eq("0"))
+        .filter(crate::common::alive::del_flag_alive_condition(
+            MenuColumn::DelFlag,
+        ))
         .into_tuple::<(i64, Option<String>)>()
         .all(conn)
         .await?;
@@ -1895,6 +1899,15 @@ impl SysTenantService {
     /// 启停租户（仅平台管理员）。停用副作用（真实生效，非仅改状态）：
     /// ① 运行时键置停用 → 存量 JWT 下次请求即被鉴权中间件拒绝；
     /// ② 定向踢线该租户全部在线会话（黑名单 + 清 online/sso 绑定）。
+    ///
+    /// b475：状态跃迁用**期望旧态**做 CAS（`WHERE tenant_id=? AND status=?`，b337 同款）。
+    /// 原实现是"读旧快照 → 无条件写新状态 → 按请求意图吊销/踢线"：两个并发请求
+    /// （A 停用 0→1、B 启用 1→0）各自基于同一旧快照，DB 写序与"吊销 PAT + 踢线"的
+    /// 动作序可以相反，终态出现"界面显示启用但该租户 PAT 已全部吊销、会话全被踢"。
+    /// CAS 让**只有真正完成跃迁的那一次**拥有吊销/踢线动作权：落败方重读后——
+    /// 读到与请求**相同**的终态（并发方已完成同一跃迁）⇒ 幂等成功；读到**相反**的
+    /// 终态（并发方完成了相反跃迁）⇒ 409 让用户刷新（停用↔启用是相反方向，
+    /// 不像 b337 的"同向重复"可以幂等吞掉）。
     pub async fn change_status(
         &self,
         dto: TenantStatusDto,
@@ -1909,36 +1922,56 @@ impl SysTenantService {
             )));
         }
         let tenant = self.load_tenant(dto.tenant_id).await?;
+        let old_status = tenant
+            .status
+            .clone()
+            .unwrap_or_else(|| TENANT_STATUS_NORMAL.to_string());
+        // CAS 只改 status 列；停用分支的 PAT 吊销在同一事务内（形状锁钉住）。
+        // 跃迁没真正发生（CAS 落败）时事务里什么都不写 ⇒ 吊销也一次都不发生。
+        let tid = dto.tenant_id;
+        let from = old_status.clone();
+        let to = dto.status.clone();
+        let update_by = operator.to_string();
         let now = now_naive();
-        let mut am: TenantActiveModel = tenant.clone().into();
-        am.status = Set(Some(dto.status.clone()));
-        am.update_by = Set(Some(operator.to_string()));
-        am.update_time = Set(Some(now));
+        let cas_won = self
+            .tenant_repo
+            .cas_update_status(self.db(), tid, &from, &to, &update_by, now)
+            .await?;
+        if !cas_won {
+            // 落败 ⇒ 陈旧快照或并发方已完成跃迁；重读裁决
+            let now_model = self.load_tenant(tid).await?;
+            let now_status = now_model
+                .status
+                .unwrap_or_else(|| TENANT_STATUS_NORMAL.to_string());
+            if now_status == to {
+                // 并发方已完成同一跃迁（并已执行对应的吊销/踢线）⇒ 幂等成功
+                return Ok(());
+            }
+            return Err(ServiceError::new(
+                409,
+                crate::tr!("error.tenant.status_conflict"),
+            ));
+        }
+        let disabling = to == TENANT_STATUS_DISABLED;
         // 停用与 PAT 吊销同一事务：PAT 是库内凭据，撤权失败却照常返回成功 =
         // "停用"只停了一半——租户被重新启用后旧令牌复活。共享态会话吊销无法入事务，
         // 仍保留在提交之后（`sync_runtime_keys` + `revoke_tenant_sessions`）。
-        let tenant_repo = self.tenant_repo.clone();
-        let tid = dto.tenant_id;
-        let disabling = dto.status == TENANT_STATUS_DISABLED;
-        self.db()
-            .transaction::<_, u64, sea_orm::DbErr>(|txn| {
-                let tenant_repo = tenant_repo.clone();
-                Box::pin(async move {
-                    tenant_repo.base().update_conn(txn, am).await?;
-                    if disabling {
-                        return revoke_tenant_pats_conn(txn, tid).await;
-                    }
-                    Ok(0)
+        // （CAS 已在事务外先行锁定跃迁权，这里的事务只承载吊销这一不可逆副作用；
+        // 吊销失败整体回滚时 status 保持旧值——与改造前"状态+吊销同事务"语义一致。）
+        if disabling {
+            self.db()
+                .transaction::<_, u64, sea_orm::DbErr>(|txn| {
+                    Box::pin(async move { revoke_tenant_pats_conn(txn, tid).await })
                 })
-            })
-            .await?;
+                .await?;
+        }
 
-        self.sync_runtime_keys(dto.tenant_id, Some(dto.status.as_str()), tenant.expire_time)
+        self.sync_runtime_keys(tid, Some(to.as_str()), tenant.expire_time)
             .await;
         if disabling {
-            let kicked = self.revoke_tenant_sessions(dto.tenant_id).await;
+            let kicked = self.revoke_tenant_sessions(tid).await;
             tracing::warn!(
-                tenant_id = dto.tenant_id,
+                tenant_id = tid,
                 kicked,
                 "租户已停用：运行时键置停用并吊销该租户全部在线会话"
             );
@@ -3343,7 +3376,9 @@ pub(crate) async fn converge_tenant_role_menus_conn(
         .select_only()
         .column(MenuColumn::MenuId)
         .column(MenuColumn::Perms)
-        .filter(MenuColumn::DelFlag.eq("0"))
+        .filter(crate::common::alive::del_flag_alive_condition(
+            MenuColumn::DelFlag,
+        ))
         .into_tuple::<(i64, Option<String>)>()
         .all(conn)
         .await?;
@@ -4149,6 +4184,118 @@ mod tests {
         assert!(
             body.contains("\"error.tenant.has_users\""),
             "复检失败必须复用 has_users 文案（与事务外预检同一错误码）"
+        );
+    }
+
+    /// b475：租户状态 CAS 的真库语义——只有"期望旧态"匹配才跃迁；陈旧快照必须落败，
+    /// 已删除行不得被命中；同一跃迁重复执行第二次也落败（幂等判据由此成立）。
+    /// 形态与 `sys_job_service::cas_job_status_only_wins_from_expected_state` 同源。
+    #[tokio::test]
+    async fn cas_tenant_status_only_wins_from_expected_state() {
+        use sea_orm::ConnectionTrait;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let repo = crate::repository::sys_tenant::SysTenantRepository::new(db.clone());
+        let now = now_naive();
+        for (id, status) in [(9101i64, "0"), (9102i64, "1")] {
+            let sql = format!(
+                "INSERT INTO sys_tenant (tenant_id, tenant_code, tenant_name, status, \
+                 create_by, create_time, update_by, update_time, remark, del_flag) \
+                 VALUES ({id}, 'b475_t{id}', 'b475 租户 {id}', '{status}', 'seed', \
+                 '2026-12-05 00:00:00', 'seed', '2026-12-05 00:00:00', '', '0')"
+            );
+            db.execute_unprepared(&sql).await.expect("插入租户行");
+        }
+
+        // 期望态不符（陈旧快照）⇒ 不写
+        assert!(
+            !repo
+                .cas_update_status(&db, 9101, "1", "0", "op", now)
+                .await
+                .expect("cas"),
+            "旧态为 0 时以 from=1 发起必须落败"
+        );
+        // 期望态相符 ⇒ 跃迁成功
+        assert!(
+            repo.cas_update_status(&db, 9101, "0", "1", "op", now)
+                .await
+                .expect("cas"),
+            "旧态匹配时 CAS 必须成功"
+        );
+        // 同一跃迁再来一次 ⇒ 落败（并发双方只有一方拿到吊销/踢线动作权）
+        assert!(
+            !repo
+                .cas_update_status(&db, 9101, "0", "1", "op", now)
+                .await
+                .expect("cas"),
+            "同一 from→to 第二次必须落败（幂等由调用方的重读判据兜住）"
+        );
+        // 已删除行不得被 CAS 命中
+        db.execute_unprepared("UPDATE sys_tenant SET del_flag='2' WHERE tenant_id=9102")
+            .await
+            .expect("软删");
+        assert!(
+            !repo
+                .cas_update_status(&db, 9102, "1", "0", "op", now)
+                .await
+                .expect("cas"),
+            "已软删的租户不得被状态 CAS 改回"
+        );
+
+        let row = db
+            .query_one_raw(sea_orm::Statement::from_string(
+                db.get_database_backend(),
+                "SELECT status, update_by FROM sys_tenant WHERE tenant_id = 9101".to_string(),
+            ))
+            .await
+            .expect("回查")
+            .expect("行存在");
+        assert_eq!(
+            row.try_get::<String>("", "status").unwrap(),
+            "1",
+            "终态必须是 CAS 成功写下的值"
+        );
+        assert_eq!(
+            row.try_get::<String>("", "update_by").unwrap(),
+            "op",
+            "CAS 落笔时必须同时写审计列"
+        );
+    }
+
+    /// b475 形状锁：`change_status` 必须先 CAS 拿跃迁权，落败后重读裁决
+    /// （同态幂等 / 异态 409），且 CAS 落败路径**不得**执行吊销/踢线。
+    /// 判据按函数体读（AGENTS ⑥：零捕获 ≠ 干净）；变异 = 摘掉 CAS 分支即红。
+    #[test]
+    fn tenant_change_status_gates_side_effects_behind_cas() {
+        let src = include_str!("sys_tenant_service.rs");
+        let body = crate::common::prod_scan::fn_body(src, "pub async fn change_status")
+            .unwrap_or_else(|| panic!("change_status 函数体采集失败：改名必须同步改这里"));
+        for needle in [
+            "cas_update_status(",
+            "if !cas_won",
+            "error.tenant.status_conflict",
+            "revoke_tenant_pats_conn(txn",
+        ] {
+            assert!(
+                body.contains(needle),
+                "change_status 缺少 `{needle}`（CAS 闸/落败裁决/事务内吊销三要素）"
+            );
+        }
+        // 吊销必须在 `if !cas_won` 分支之后（即只在 CAS 胜出后执行）
+        let cas_fail_at = body.find("if !cas_won").expect("CAS 落败分支");
+        let revoke_at = body
+            .find("revoke_tenant_pats_conn(txn")
+            .expect("事务内吊销");
+        assert!(
+            cas_fail_at < revoke_at,
+            "PAT 吊销必须排在 CAS 落败裁决之后（跃迁权先于不可逆副作用）"
+        );
+        // 旧形状不得复活：无条件 update_conn 全量写（绕过 CAS）
+        assert!(
+            !body.contains("update_conn("),
+            "change_status 不得再用无条件 update_conn 写状态（读旧快照+全量写正是本批修的竞态）"
         );
     }
 }
