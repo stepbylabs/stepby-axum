@@ -969,18 +969,28 @@ impl SysDictService {
                 .await?;
 
             // 4. 写缓存（best-effort）：空结果写空值标记（防穿透），非空写完整 JSON
-            let (cache_value, ttl) = if rows.is_empty() {
-                (DICT_NULL_MARKER.to_string(), DICT_NULL_TTL)
+            //
+            // b476：序列化失败**绝不能写空值标记**——那会在 DICT_NULL_TTL 内
+            // 让该字典 `get_dict_data_by_type` 命中"无数据" sentinel ⇒ 前端下拉框变空
+            // （连本可回落平台层的租户层也一并丢失），且无任何报错。序列化失败只 WARN、
+            // 不写缓存（保持 miss，下一跳回源 DB），本次仍返回非空 rows。
+            let cache_value: Option<(String, i64)> = if rows.is_empty() {
+                Some((DICT_NULL_MARKER.to_string(), DICT_NULL_TTL))
             } else {
                 match serde_json::to_string(&rows) {
-                    Ok(json) => (json, DICT_CACHE_TTL),
+                    Ok(json) => Some((json, DICT_CACHE_TTL)),
                     Err(e) => {
-                        tracing::warn!("序列化字典数据失败，跳过缓存写入: {}", e);
-                        (DICT_NULL_MARKER.to_string(), DICT_NULL_TTL)
+                        tracing::warn!(
+                            "序列化字典数据失败，跳过缓存写入（不写空标记，避免 30 分钟内下拉变空）: {}",
+                            e
+                        );
+                        None
                     }
                 }
             };
-            if let Err(e) = self.store.set_ex(&key, &cache_value, ttl as u64).await {
+            if let Some((value, ttl)) = cache_value
+                && let Err(e) = self.store.set_ex(&key, &value, ttl as u64).await
+            {
                 tracing::warn!("写入字典缓存 {} 失败: {}", key, e);
             }
 

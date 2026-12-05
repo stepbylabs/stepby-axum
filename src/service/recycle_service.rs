@@ -816,7 +816,13 @@ pub async fn restore(
             .unwrap_or_default();
         let mut renamed = Vec::new();
         for (col, _) in meta.unrename {
-            if let Ok(Some(v)) = raw_cell::optional_str(row, col) {
+            // b476：读列失败必须与上下文（主键/展示列/上级键）同口径**上抛**——
+            // 原 `if let Ok(Some(v))` 把"读不出来"折成"这列没改名"，于是既跳过下面的
+            // 唯一键反解（恢复出来的记录名仍是 `xxx_deleted_7`），也跳过 value_in_use 判重
+            // （原值可能已被他人占用，用户再次新建同名会撞唯一键，而回收站查不到占用者）。
+            let v = raw_cell::optional_str(row, col)
+                .map_err(|e| ServiceError::internal("读取改名列失败").with_source(e))?;
+            if let Some(v) = v {
                 renamed.push((*col, v));
             }
         }

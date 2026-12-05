@@ -483,10 +483,36 @@ impl SysTaskService {
     /// 批量删除任务
     ///
     /// 多租户越权防护：任一所选任务跨越操作者租户即整体拒绝（平台操作者放行）。
+    ///
+    /// b476：与 `delete_jobs` / `delete_users` / `delete_posts` / `delete_dict_types` 同口径 ——
+    /// 入参先去重保序，再要求**所有 id 都存在**（缺一即整体 400）。原实现只对"查到的行"
+    /// 校验租户、缺失 id 直接放行物理删除且不去重：勾 3 条（其中 1 条已被他人删掉）返回成功
+    /// 而实际只删 2 条，属"静默部分成功"，与其它批量删除的整体拒绝语义相反。
     pub async fn delete_tasks(&self, ids: Vec<i64>, operator_tid: i64) -> Result<(), ServiceError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // 去重保序：`?ids=5,5` 是合法幂等入参，原形状会对同一任务删两次（第二次 0 行但仍算成功）。
+        let ids = crate::common::batch_ids::dedupe_preserving_order(&ids);
         // b71 N+1 治理：原循环逐个 find_by_id 仅做租户校验（N 次查询），收敛为一次 is_in 批查。
-        // 语义不变：存在的任务逐一校验租户归属，任一越权即整体拒绝；不存在的 id 放行（物理删除本就无行）。
         let tasks = self.task_repo.find_by_ids(ids.clone()).await?;
+        // 缺失 id（不存在/已被删）⇒ 整体拒绝：不得"删了能删的，剩下的静默跳过"。
+        if tasks.len() != ids.len() {
+            let found: std::collections::HashSet<i64> = tasks.iter().map(|t| t.task_id).collect();
+            let missing: Vec<i64> = ids
+                .iter()
+                .copied()
+                .filter(|id| !found.contains(id))
+                .collect();
+            return Err(ServiceError::bad_request(&format!(
+                "{}: {:?}",
+                crate::common::i18n::pick(
+                    "有任务不存在或已被删除，请刷新后重试",
+                    "Some tasks no longer exist or were deleted; please refresh and retry"
+                ),
+                missing
+            )));
+        }
         for task in &tasks {
             if !crate::common::tenant::tenant_allowed(operator_tid, task.tenant_id) {
                 return Err(ServiceError::forbidden(&crate::tr!(
