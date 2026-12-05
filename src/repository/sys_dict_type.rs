@@ -43,7 +43,9 @@ impl SysDictTypeRepository {
         SysDictType::find()
             .filter(Column::TenantId.eq(tenant_id))
             .filter(Column::DictType.eq(dict_type))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .one(self.base.db())
             .await
     }
@@ -72,7 +74,9 @@ impl SysDictTypeRepository {
                 SysDictType::find()
                     .filter(Column::DictType.eq(dict_type))
                     .filter(Column::TenantId.is_in([0i64, tid]))
-                    .filter(Column::DelFlag.eq("0"))
+                    .filter(crate::common::alive::del_flag_alive_condition(
+                        Column::DelFlag,
+                    ))
                     .order_by_desc(Column::TenantId)
                     .one(self.base.db())
                     .await
@@ -90,7 +94,9 @@ impl SysDictTypeRepository {
     /// （`get_all_dict_types` 前端下拉入口），sys_config 同族修复（find_effective_all）
     /// 的横向；sys_config 为小表（运维元数据）的论证同样适用于字典类型。
     pub async fn find_active_all(&self, tenant_scope: Option<i64>) -> Result<Vec<Model>, DbErr> {
-        let mut query = SysDictType::find().filter(Column::DelFlag.eq("0"));
+        let mut query = SysDictType::find().filter(crate::common::alive::del_flag_alive_condition(
+            Column::DelFlag,
+        ));
         if let Some(tid) = tenant_scope {
             query = query.filter(Column::TenantId.is_in([0i64, tid]));
         }
@@ -127,7 +133,9 @@ impl SysDictTypeRepository {
     pub async fn find_active_by_id(&self, dict_id: i64) -> Result<Option<Model>, DbErr> {
         SysDictType::find()
             .filter(Column::DictId.eq(dict_id))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .one(self.base.db())
             .await
     }
@@ -139,7 +147,9 @@ impl SysDictTypeRepository {
         }
         SysDictType::find()
             .filter(Column::DictId.is_in(dict_ids.to_vec()))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .all(self.base.db())
             .await
     }
@@ -164,7 +174,9 @@ impl SysDictTypeRepository {
         end_time: Option<NaiveDateTime>,
         sort: Option<SortOrder<Column>>,
     ) -> Result<(Vec<Model>, u64), DbErr> {
-        let mut query = SysDictType::find().filter(Column::DelFlag.eq("0"));
+        let mut query = SysDictType::find().filter(crate::common::alive::del_flag_alive_condition(
+            Column::DelFlag,
+        ));
         if let Some(tid) = tenant_scope {
             query = query.filter(Column::TenantId.is_in([0i64, tid]));
         }

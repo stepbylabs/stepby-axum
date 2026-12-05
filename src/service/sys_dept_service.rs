@@ -160,7 +160,9 @@ impl SysDeptService {
         operator_user_id: Option<i64>,
         tenant_scope: Option<i64>,
     ) -> Result<Vec<SysDeptModel>, ServiceError> {
-        let mut select = SysDept::find().filter(DeptColumn::DelFlag.eq("0"));
+        let mut select = SysDept::find().filter(crate::common::alive::del_flag_alive_condition(
+            DeptColumn::DelFlag,
+        ));
         // 多租户 Phase 2：租户用户仅见本租户部门树；平台 0 不过滤
         if let Some(t) = tenant_scope {
             select = select.filter(DeptColumn::TenantId.eq(t));
@@ -345,8 +347,10 @@ impl SysDeptService {
             Some(uid) => self.resolve_scope_dept_ids(uid).await?,
             None => None, // 无操作人上下文（如内部调用）：不过滤，保持原行为
         };
-        // 多租户 Phase 2：租户用户仅见本租户部门；平台 0 不过滤
-        let mut select = SysDept::find().filter(DeptColumn::DelFlag.eq("0"));
+        // 多租户 Phase 2：租户用户仅见本租户部门；平台 0 不过滤（del_flag NULL-safe，b475）
+        let mut select = SysDept::find().filter(crate::common::alive::del_flag_alive_condition(
+            DeptColumn::DelFlag,
+        ));
         if let Some(t) = tenant_scope {
             select = select.filter(DeptColumn::TenantId.eq(t));
         }
@@ -836,9 +840,14 @@ impl SysDeptService {
                 let operator = operator.to_string();
                 async move {
                     // 1. 事务内重新检查子部门（存在性下推 SQL：只数行，不搬行）
+                    // b475：sys_dept.del_flag 与 sys_user/sys_role 同为 `.char().default("0")`
+                    // 无 NOT NULL——SQL 三值逻辑下 `eq("0")` 漏掉 NULL 存活子部门，
+                    // 删父放行后 NULL 子部门成孤儿（b326 权威口径：NULL = 存活）。
                     let child_select = SysDept::find()
                         .filter(DeptColumn::ParentId.eq(dept_id))
-                        .filter(DeptColumn::DelFlag.eq("0"));
+                        .filter(crate::common::alive::del_flag_alive_condition(
+                            DeptColumn::DelFlag,
+                        ));
                     let child_count = dept_repo.base().count_conn(txn, child_select).await?;
                     if child_count > 0 {
                         return Err(sea_orm::DbErr::Custom(crate::tr!(
@@ -1045,12 +1054,12 @@ async fn update_children_ancestors_conn<C: ConnectionTrait>(
         DatabaseBackend::MySql => {
             r#"UPDATE sys_dept
             SET ancestors = CONCAT(?, SUBSTRING(ancestors, CHAR_LENGTH(?) + 1))
-            WHERE del_flag = '0' AND dept_id <> ? AND CONCAT(',', ancestors, ',') LIKE ?"#
+            WHERE (del_flag IS NULL OR del_flag = '0') AND dept_id <> ? AND CONCAT(',', ancestors, ',') LIKE ?"#
         }
         _ => {
             r#"UPDATE sys_dept
             SET ancestors = $1 || SUBSTRING(ancestors, LENGTH($2) + 1)
-            WHERE del_flag = '0' AND dept_id <> $3 AND (',' || ancestors || ',') LIKE $4"#
+            WHERE (del_flag IS NULL OR del_flag = '0') AND dept_id <> $3 AND (',' || ancestors || ',') LIKE $4"#
         }
     };
     let stmt = Statement::from_sql_and_values(
@@ -1271,6 +1280,107 @@ mod tests {
             ancestors_of(2),
             "0,5,2,10",
             "孙部门 id 含 '0' 时后缀必须逐字保留（旧 REPLACE 会变成 0,5,2,10,5）"
+        );
+    }
+
+    /// b475：`sys_dept.del_flag` 可空——NULL 存活子部门必须计入删除前的子部门计数
+    /// （`eq("0")` 在 SQL 三值逻辑下漏 NULL ⇒ 删父放行后 NULL 子部门成孤儿）。
+    /// 反向控制：子部门真软删（'2'）后父部门必须可删，证明判据活性。
+    #[tokio::test]
+    async fn dept_delete_counts_null_del_flag_children_as_alive() {
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        db.execute_unprepared(
+            "INSERT INTO sys_dept (dept_id, parent_id, dept_name, del_flag, tenant_id) \
+             VALUES (92001, 0, 'b475父', '0', 0)",
+        )
+        .await
+        .expect("插父部门");
+        // 存量形态：del_flag 为 NULL 的存活子部门（迁移库默认 '0'，直接 UPDATE 注入 NULL）
+        db.execute_unprepared(
+            "INSERT INTO sys_dept (dept_id, parent_id, dept_name, del_flag, tenant_id) \
+             VALUES (92002, 92001, 'b475NULL子', NULL, 0)",
+        )
+        .await
+        .expect("插 NULL 子部门");
+
+        // 旧判据会漏 NULL：共享谓词必须命中（真库对账，零 mock）
+        let alive_count = crate::common::raw_cell::aggregate_count(
+            db.query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                format!(
+                    "SELECT COUNT(*) AS c FROM sys_dept WHERE parent_id = 92001 AND {}",
+                    crate::common::alive::USER_ALIVE_SQL
+                ),
+                [],
+            ))
+            .await
+            .expect("存活子部门计数"),
+            "c",
+        )
+        .expect("读 c");
+        assert_eq!(
+            alive_count, 1,
+            "NULL del_flag 的子部门必须被存活判据计入（eq(\"0\") 会漏）"
+        );
+
+        // 反向控制：子部门真软删后计数归零（判据活性，不是恒真）
+        db.execute_unprepared("UPDATE sys_dept SET del_flag = '2' WHERE dept_id = 92002")
+            .await
+            .expect("软删子部门");
+        let after = crate::common::raw_cell::aggregate_count(
+            db.query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                format!(
+                    "SELECT COUNT(*) AS c FROM sys_dept WHERE parent_id = 92001 AND {}",
+                    crate::common::alive::USER_ALIVE_SQL
+                ),
+                [],
+            ))
+            .await
+            .expect("软删后计数"),
+            "c",
+        )
+        .expect("读 c");
+        assert_eq!(after, 0, "软删子部门不得再计入存活");
+    }
+
+    /// b475 形状锁：本 service 生产码的 `DeptColumn::DelFlag` 存活读点必须 NULL-safe
+    /// （共享谓词或裸 SQL `(del_flag IS NULL OR del_flag = '0')`），不得再出现裸 `eq("0")`。
+    #[test]
+    fn dept_del_flag_reads_are_null_safe() {
+        let prod = crate::common::prod_scan::prod_file(
+            "src/service/sys_dept_service.rs",
+            &crate::common::prod_scan::Scan::default(),
+        )
+        .text();
+        assert_eq!(
+            prod.matches("DeptColumn::DelFlag.eq(\"0\")").count(),
+            0,
+            "sys_dept 存活读点不得再用裸 eq(\"0\")（NULL 存活部门会被漏，b326 口径）"
+        );
+        let repo = crate::common::prod_scan::prod_file(
+            "src/repository/sys_dept.rs",
+            &crate::common::prod_scan::Scan::default(),
+        )
+        .text();
+        assert_eq!(
+            repo.matches("Column::DelFlag.eq(\"0\")").count(),
+            0,
+            "sys_dept Repository 存活读点必须 NULL-safe（递归 CTE / active_id_tenant_pairs 同口径）"
+        );
+        // 裸 SQL 侧：递归 CTE 的锚点（`del_flag`）与递归臂（`d.del_flag`）共 4 处必须带 NULL 分支
+        assert_eq!(
+            repo.matches("del_flag IS NULL").count(),
+            4,
+            "递归 CTE 锚点 + 递归臂共 4 处（MySQL/PG-SQLite 两方言各 2）必须 NULL-safe"
+        );
+        assert!(
+            prod.matches("(del_flag IS NULL OR del_flag = '0')").count() >= 2,
+            "ancestors 改写两方言分支必须 NULL-safe"
         );
     }
 }

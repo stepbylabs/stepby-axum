@@ -36,7 +36,9 @@ impl SysMenuRepository {
     /// 按 order_num 升序、menu_id 升序排序，确保菜单按配置顺序展示
     pub async fn find_active_all(&self) -> Result<Vec<Model>, DbErr> {
         SysMenu::find()
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .order_by_asc(Column::OrderNum)
             .order_by_asc(Column::MenuId)
             .all(self.base.db())
@@ -48,7 +50,9 @@ impl SysMenuRepository {
     pub async fn find_by_parent_id(&self, parent_id: i64) -> Result<Vec<Model>, DbErr> {
         SysMenu::find()
             .filter(Column::ParentId.eq(parent_id))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .order_by_asc(Column::OrderNum)
             .order_by_asc(Column::MenuId)
             .all(self.base.db())
@@ -59,7 +63,9 @@ impl SysMenuRepository {
     pub async fn find_by_id(&self, menu_id: i64) -> Result<Option<Model>, DbErr> {
         SysMenu::find()
             .filter(Column::MenuId.eq(menu_id))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .one(self.base.db())
             .await
     }
@@ -71,7 +77,9 @@ impl SysMenuRepository {
         }
         SysMenu::find()
             .filter(Column::MenuId.is_in(menu_ids.to_vec()))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .order_by_asc(Column::OrderNum)
             .order_by_asc(Column::MenuId)
             .all(self.base.db())
@@ -96,7 +104,9 @@ impl SysMenuRepository {
         // 再查菜单表
         SysMenu::find()
             .filter(Column::MenuId.is_in(role_menus))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .all(self.base.db())
             .await
     }
@@ -133,7 +143,7 @@ impl SysMenuRepository {
                 INNER JOIN sys_user_role ur ON rm.role_id = ur.role_id
                 INNER JOIN sys_role r ON r.role_id = ur.role_id
                 INNER JOIN sys_user su ON su.user_id = ur.user_id
-                WHERE ur.user_id = ? AND m.del_flag = '0' AND r.tenant_id = su.tenant_id
+                WHERE ur.user_id = ? AND (m.del_flag IS NULL OR m.del_flag = '0') AND r.tenant_id = su.tenant_id
                 ORDER BY m.order_num ASC, m.menu_id ASC"#
             }
             _ => {
@@ -142,7 +152,7 @@ impl SysMenuRepository {
                 INNER JOIN sys_user_role ur ON rm.role_id = ur.role_id
                 INNER JOIN sys_role r ON r.role_id = ur.role_id
                 INNER JOIN sys_user su ON su.user_id = ur.user_id
-                WHERE ur.user_id = $1 AND m.del_flag = '0' AND r.tenant_id = su.tenant_id
+                WHERE ur.user_id = $1 AND (m.del_flag IS NULL OR m.del_flag = '0') AND r.tenant_id = su.tenant_id
                 ORDER BY m.order_num ASC, m.menu_id ASC"#
             }
         };
@@ -166,7 +176,9 @@ impl SysMenuRepository {
             .column(Column::MenuId)
             .column(Column::Perms)
             .filter(Column::MenuId.is_in(menu_ids.to_vec()))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .into_tuple::<(i64, Option<String>)>()
             .all(self.base.db())
             .await

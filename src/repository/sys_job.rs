@@ -35,7 +35,9 @@ impl SysJobRepository {
     ///
     /// 多租户 Phase 2：tenant_scope=Some(tid) 仅返回本租户任务；None（平台 0）不过滤。
     pub async fn find_active_all(&self, tenant_scope: Option<i64>) -> Result<Vec<Model>, DbErr> {
-        let mut query = SysJob::find().filter(Column::DelFlag.eq("0"));
+        let mut query = SysJob::find().filter(crate::common::alive::del_flag_alive_condition(
+            Column::DelFlag,
+        ));
         if let Some(t) = tenant_scope {
             query = query.filter(Column::TenantId.eq(t));
         }
@@ -55,7 +57,9 @@ impl SysJobRepository {
         SysJob::find()
             .filter(Column::JobName.eq(job_name))
             .filter(Column::JobGroup.eq(job_group))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .one(self.base.db())
             .await
     }
@@ -71,7 +75,9 @@ impl SysJobRepository {
         tenant_scope: Option<i64>,
     ) -> Result<Vec<Model>, DbErr> {
         let mut query = SysJob::find()
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .filter(Column::Status.eq(status));
         if let Some(t) = tenant_scope {
             query = query.filter(Column::TenantId.eq(t));
@@ -88,9 +94,9 @@ impl SysJobRepository {
         job_id: i64,
         tenant_scope: Option<i64>,
     ) -> Result<Option<Model>, DbErr> {
-        let mut query = SysJob::find()
-            .filter(Column::JobId.eq(job_id))
-            .filter(Column::DelFlag.eq("0"));
+        let mut query = SysJob::find().filter(Column::JobId.eq(job_id)).filter(
+            crate::common::alive::del_flag_alive_condition(Column::DelFlag),
+        );
         if let Some(t) = tenant_scope {
             query = query.filter(Column::TenantId.eq(t));
         }
@@ -111,7 +117,9 @@ impl SysJobRepository {
         }
         SysJob::find()
             .filter(Column::JobId.is_in(job_ids.iter().copied()))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .all(conn)
             .await
     }
@@ -133,7 +141,9 @@ impl SysJobRepository {
         tenant_scope: Option<i64>,
         sort: Option<SortOrder<Column>>,
     ) -> Result<(Vec<Model>, u64), DbErr> {
-        let mut query = SysJob::find().filter(Column::DelFlag.eq("0"));
+        let mut query = SysJob::find().filter(crate::common::alive::del_flag_alive_condition(
+            Column::DelFlag,
+        ));
         if let Some(t) = tenant_scope {
             query = query.filter(Column::TenantId.eq(t));
         }

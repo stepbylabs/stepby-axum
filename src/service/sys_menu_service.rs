@@ -221,7 +221,9 @@ impl SysMenuService {
         &self,
         query: MenuQueryDto,
     ) -> Result<Vec<SysMenuModel>, ServiceError> {
-        let mut select = SysMenu::find().filter(MenuColumn::DelFlag.eq("0"));
+        let mut select = SysMenu::find().filter(crate::common::alive::del_flag_alive_condition(
+            MenuColumn::DelFlag,
+        ));
         if let Some(ref name) = query.menu_name {
             select = select.filter(MenuColumn::MenuName.like(like_contains(name)));
         }
@@ -457,9 +459,9 @@ impl SysMenuService {
             && let Some(ref perms) = dto.perms
             && !perms.is_empty()
         {
-            let select = SysMenu::find()
-                .filter(MenuColumn::Perms.eq(perms))
-                .filter(MenuColumn::DelFlag.eq("0"));
+            let select = SysMenu::find().filter(MenuColumn::Perms.eq(perms)).filter(
+                crate::common::alive::del_flag_alive_condition(MenuColumn::DelFlag),
+            );
             let dup = self.menu_repo.base().find_one(select).await?;
             if dup.is_some() {
                 return Err(ServiceError::bad_request(&crate::tr!(
@@ -618,7 +620,9 @@ impl SysMenuService {
         {
             let select = SysMenu::find()
                 .filter(MenuColumn::Perms.eq(perms))
-                .filter(MenuColumn::DelFlag.eq("0"))
+                .filter(crate::common::alive::del_flag_alive_condition(
+                    MenuColumn::DelFlag,
+                ))
                 .filter(MenuColumn::MenuId.ne(dto.menu_id));
             let dup = self.menu_repo.base().find_one(select).await?;
             if dup.is_some() {
@@ -802,7 +806,9 @@ impl SysMenuService {
                     // 1. 事务内重新检查子菜单
                     let child_select = SysMenu::find()
                         .filter(MenuColumn::ParentId.eq(menu_id))
-                        .filter(MenuColumn::DelFlag.eq("0"));
+                        .filter(crate::common::alive::del_flag_alive_condition(
+                            MenuColumn::DelFlag,
+                        ));
                     let child_count = menu_repo
                         .base()
                         .find_many_conn(txn, child_select)

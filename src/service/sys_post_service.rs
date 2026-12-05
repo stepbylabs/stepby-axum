@@ -607,4 +607,90 @@ mod tests {
             "必须保留跨租户 all_resolved 语义（对齐原 forbidden 判据）"
         );
     }
+
+    /// b475：`sys_post.del_flag` 可空（迁移 `.char().default("0")` 无 NOT NULL），
+    /// NULL = 存活（b326 口径）。Repository 的存活读点必须 NULL-safe——
+    /// 否则 NULL 存活的岗位在列表/点查/批删/patch 查重里整类消失。
+    #[tokio::test]
+    async fn post_null_del_flag_is_treated_as_alive() {
+        let db = migrated_db().await.expect("迁移后的临时库");
+        // 一行 del_flag IS NULL（存量数据形态），一行 '2'（已软删）
+        db.execute_unprepared(
+            "INSERT INTO sys_post (post_id, tenant_id, post_code, post_name, post_sort, del_flag) \
+             VALUES (9201, 7, 'b475-null', 'null-post', 0, NULL)",
+        )
+        .await
+        .expect("插入 NULL del_flag 岗位");
+        db.execute_unprepared(
+            "INSERT INTO sys_post (post_id, tenant_id, post_code, post_name, post_sort, del_flag) \
+             VALUES (9202, 7, 'b475-deleted', 'deleted-post', 0, '2')",
+        )
+        .await
+        .expect("插入软删岗位");
+        let repo = crate::repository::sys_post::SysPostRepository::new(db.clone());
+
+        let active = repo.find_active_all(Some(7)).await.expect("列表");
+        assert!(
+            active.iter().any(|p| p.post_id == 9201),
+            "NULL del_flag 的存活岗位必须出现在列表（旧 eq(\"0\") 会整类漏掉）"
+        );
+        assert!(
+            !active.iter().any(|p| p.post_id == 9202),
+            "del_flag='2' 的岗位不得出现在列表"
+        );
+        // 点查同样必须命中 NULL 存活行
+        assert!(
+            repo.find_active_by_id(9201).await.expect("点查").is_some(),
+            "NULL 存活岗位必须能按 id 点查到（否则删改会报 not_found）"
+        );
+        assert!(
+            repo.find_active_by_id(9202).await.expect("点查").is_none(),
+            "软删岗位不得按 id 命中"
+        );
+        // active_id_tenant_pairs 也必须把 NULL 存活行算作已解析（否则分配岗位会误判 400）
+        let pairs = repo
+            .active_id_tenant_pairs(&[9201, 9202])
+            .await
+            .expect("配对");
+        assert!(
+            pairs.iter().any(|(id, _)| *id == 9201),
+            "NULL 存活岗位必须进 (id, tenant_id) 配对"
+        );
+        assert!(
+            !pairs.iter().any(|(id, _)| *id == 9202),
+            "软删岗位不得进配对"
+        );
+    }
+
+    /// b475 形状锁：五张 `del_flag` 可空表（sys_post / sys_job / sys_dict_type /
+    /// sys_dict_data / sys_menu）的 Repository 与相关 service 存活读点必须走共享
+    /// NULL-safe 谓词，不得再出现裸 `DelFlag.eq("0")`。判据用生产视图（剥注释/测试），
+    /// 祖先文件 `common/alive.rs` 定义的共享谓词本身不计入。
+    #[test]
+    fn nullable_del_flag_tables_use_shared_null_safe_predicate() {
+        use crate::common::prod_scan::{Scan, prod_file};
+        let files = [
+            "src/repository/sys_post.rs",
+            "src/repository/sys_job.rs",
+            "src/repository/sys_dict_type.rs",
+            "src/repository/sys_dict_data.rs",
+            "src/repository/sys_menu.rs",
+            "src/service/sys_menu_service.rs",
+        ];
+        for rel in files {
+            let text = prod_file(rel, &Scan::default()).text();
+            assert_eq!(
+                text.matches("DelFlag.eq(\"0\")").count(),
+                0,
+                "{rel} 的 del_flag 存活读点不得再用裸 eq(\"0\")（该表 del_flag 可空，NULL=存活，b326 口径）"
+            );
+        }
+        // sys_menu 的按用户取菜单裸 SQL 两支也必须带 NULL 分支
+        let menu = prod_file("src/repository/sys_menu.rs", &Scan::default()).text();
+        assert_eq!(
+            menu.matches("m.del_flag IS NULL").count(),
+            2,
+            "find_by_user_id 的 MySQL/通用两支 SQL 都必须 NULL-safe（否则 NULL 存活菜单从路由树消失）"
+        );
+    }
 }

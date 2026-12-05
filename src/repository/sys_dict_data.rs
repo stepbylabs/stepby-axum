@@ -43,7 +43,9 @@ impl SysDictDataRepository {
         SysDictData::find()
             .filter(Column::TenantId.eq(tenant_id))
             .filter(Column::DictType.eq(dict_type))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .all(self.base.db())
             .await
     }
@@ -111,7 +113,9 @@ impl SysDictDataRepository {
     pub async fn find_active_by_id(&self, dict_code: i64) -> Result<Option<Model>, DbErr> {
         SysDictData::find()
             .filter(Column::DictCode.eq(dict_code))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .one(self.base.db())
             .await
     }
@@ -123,7 +127,9 @@ impl SysDictDataRepository {
         }
         SysDictData::find()
             .filter(Column::DictCode.is_in(dict_codes.to_vec()))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .all(self.base.db())
             .await
     }
@@ -144,7 +150,9 @@ impl SysDictDataRepository {
         SysDictData::find()
             .filter(Column::TenantId.eq(tenant_id))
             .filter(Column::DictType.eq(dict_type))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .filter(Column::Status.eq("0"))
             .order_by_asc(Column::DictSort)
             .limit(crate::common::page::EXPORT_MAX_ROWS)
@@ -169,7 +177,9 @@ impl SysDictDataRepository {
         status: Option<&str>,
         sort: Option<SortOrder<Column>>,
     ) -> Result<(Vec<Model>, u64), DbErr> {
-        let mut query = SysDictData::find().filter(Column::DelFlag.eq("0"));
+        let mut query = SysDictData::find().filter(crate::common::alive::del_flag_alive_condition(
+            Column::DelFlag,
+        ));
         if let Some(tid) = tenant_scope {
             query = query.filter(Column::TenantId.is_in([0i64, tid]));
         }
@@ -232,7 +242,9 @@ impl SysDictDataRepository {
             .col_expr(Column::DictType, Expr::value(new_dict_type))
             .filter(Column::TenantId.eq(tenant_id))
             .filter(Column::DictType.eq(old_dict_type))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .exec(conn)
             .await
     }
@@ -250,7 +262,9 @@ impl SysDictDataRepository {
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::TenantId.eq(tenant_id))
             .filter(Column::DictType.eq(dict_type))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .col_expr(
                 Column::UpdateTime,
                 crate::common::soft_delete_time::deleted_at_expr(),

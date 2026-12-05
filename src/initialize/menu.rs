@@ -163,7 +163,9 @@ pub(crate) async fn menu_icon_startup_audit(db: &DatabaseConnection) {
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
     let models = match SysMenu::find()
-        .filter(MenuColumn::DelFlag.eq("0"))
+        .filter(crate::common::alive::del_flag_alive_condition(
+            MenuColumn::DelFlag,
+        ))
         .filter(MenuColumn::MenuType.is_in(["C", "M"]))
         .all(db)
         .await

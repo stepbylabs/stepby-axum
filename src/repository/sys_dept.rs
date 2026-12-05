@@ -31,12 +31,14 @@ impl SysDeptRepository {
         &self.base
     }
 
-    /// 查询未删除部门（del_flag = '0'）。
+    /// 查询未删除部门（del_flag NULL-safe：NULL 与 '0' 均为存活，b326/b475 口径）。
     ///
     /// 多租户：`tenant_scope = Some(tid)` → 仅本租户部门（`tenant_id = tid`）；
     /// `None`（平台操作者）→ 全量不过滤。
     pub async fn find_active_all(&self, tenant_scope: Option<i64>) -> Result<Vec<Model>, DbErr> {
-        let mut query = SysDept::find().filter(Column::DelFlag.eq("0"));
+        let mut query = SysDept::find().filter(crate::common::alive::del_flag_alive_condition(
+            Column::DelFlag,
+        ));
         if let Some(tid) = tenant_scope {
             query = query.filter(Column::TenantId.eq(tid));
         }
@@ -58,27 +60,28 @@ impl SysDeptRepository {
     pub async fn find_descendant_ids(&self, dept_id: i64) -> Result<Vec<i64>, DbErr> {
         let backend = self.base.db().get_database_backend();
         // 深度上限来自配置快照（数值类型 u32，format! 注入无 SQL 注入面）
+        // b475：下面 SQL 的 del_flag 判据已 NULL-safe（`sys_dept.del_flag` 可空，NULL = 存活，b326 口径）
         let max_depth = crate::db::limits::dept_cte_max_depth();
         let sql = match backend {
             DatabaseBackend::MySql => {
                 format!(
                     r#"WITH RECURSIVE dept_tree AS (
-                SELECT dept_id, 0 AS depth FROM sys_dept WHERE dept_id = ? AND del_flag = '0'
+                SELECT dept_id, 0 AS depth FROM sys_dept WHERE dept_id = ? AND (del_flag IS NULL OR del_flag = '0')
                 UNION ALL
                 SELECT d.dept_id, t.depth + 1 FROM sys_dept d
                 INNER JOIN dept_tree t ON d.parent_id = t.dept_id
-                WHERE d.del_flag = '0' AND t.depth < {max_depth}
+                WHERE (d.del_flag IS NULL OR d.del_flag = '0') AND t.depth < {max_depth}
             ) SELECT dept_id FROM dept_tree"#
                 )
             }
             _ => {
                 format!(
                     r#"WITH RECURSIVE dept_tree AS (
-                SELECT dept_id, 0 AS depth FROM sys_dept WHERE dept_id = $1 AND del_flag = '0'
+                SELECT dept_id, 0 AS depth FROM sys_dept WHERE dept_id = $1 AND (del_flag IS NULL OR del_flag = '0')
                 UNION ALL
                 SELECT d.dept_id, t.depth + 1 FROM sys_dept d
                 INNER JOIN dept_tree t ON d.parent_id = t.dept_id
-                WHERE d.del_flag = '0' AND t.depth < {max_depth}
+                WHERE (d.del_flag IS NULL OR d.del_flag = '0') AND t.depth < {max_depth}
             ) SELECT dept_id FROM dept_tree"#
                 )
             }
@@ -100,7 +103,7 @@ impl SysDeptRepository {
             .collect()
     }
 
-    /// 按 dept_id 列表批量查询未删除部门（用于用户分页 N+1 优化）
+    /// 按 dept_id 列表批量查询未删除部门（用于用户分页 N+1 优化；del_flag NULL-safe，b475）
     ///
     /// 一次性查询所有指定 ID 的部门信息，避免逐条查询。
     pub async fn find_by_ids(&self, dept_ids: Vec<i64>) -> Result<Vec<Model>, DbErr> {
@@ -109,15 +112,19 @@ impl SysDeptRepository {
         }
         SysDept::find()
             .filter(Column::DeptId.is_in(dept_ids))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .all(self.base.db())
             .await
     }
 
-    /// 按部门名称查询（模糊）
+    /// 按部门名称查询（模糊；del_flag NULL-safe，b475 口径）
     pub async fn find_by_name_like(&self, name: &str) -> Result<Vec<Model>, DbErr> {
         SysDept::find()
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .filter(Column::DeptName.like(like_contains(name)))
             .all(self.base.db())
             .await
@@ -174,9 +181,10 @@ impl SysDeptRepository {
     /// ① 形同虚设——它拿资源 id 去比租户 id 集合，正常分配会被误判成"缺失"
     /// （b284 实测：`role_id=2 / tenant_id=0` ⇒ 2 不在 {0} 里 ⇒ 全量 400）。
     ///
-    /// 过滤 `del_flag='0'`：已删行的 tenant_id 仍然合法，不过滤会把"分配一个已删除
-    /// 部门"放过去，绑定行照写、读侧不显示 ⇒ 管理员以为已分配、实际静默失效。
-    /// 不存在的 id 不出现在结果中，由调用方按需求点名 400。
+    /// 过滤存活行（del_flag NULL-safe，b475 口径）：已删行的 tenant_id 仍然合法，
+    /// 不过滤会把"分配一个已删除部门"放过去，绑定行照写、读侧不显示 ⇒ 管理员以为已分配、
+    /// 实际静默失效。NULL 存活行同样要进配对（b326 口径）。不存在的 id 不出现在结果中，
+    /// 由调用方按需求点名 400。
     pub async fn active_id_tenant_pairs(&self, ids: &[i64]) -> Result<Vec<(i64, i64)>, DbErr> {
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -185,7 +193,9 @@ impl SysDeptRepository {
             .select_only()
             .column(Column::DeptId)
             .column(Column::TenantId)
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .filter(Column::DeptId.is_in(ids.to_vec()))
             .into_tuple::<(i64, i64)>()
             .all(self.base.db())

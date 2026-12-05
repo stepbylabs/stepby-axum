@@ -36,7 +36,9 @@ impl SysPostRepository {
     /// 多租户：`tenant_scope = Some(tid)` → 仅本租户岗位（`tenant_id = tid`）；
     /// `None`（平台操作者）→ 全量不过滤。
     pub async fn find_active_all(&self, tenant_scope: Option<i64>) -> Result<Vec<Model>, DbErr> {
-        let mut query = SysPost::find().filter(Column::DelFlag.eq("0"));
+        let mut query = SysPost::find().filter(crate::common::alive::del_flag_alive_condition(
+            Column::DelFlag,
+        ));
         if let Some(tid) = tenant_scope {
             query = query.filter(Column::TenantId.eq(tid));
         }
@@ -47,7 +49,9 @@ impl SysPostRepository {
     pub async fn find_by_post_code(&self, post_code: &str) -> Result<Option<Model>, DbErr> {
         SysPost::find()
             .filter(Column::PostCode.eq(post_code))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .one(self.base.db())
             .await
     }
@@ -59,7 +63,9 @@ impl SysPostRepository {
         }
         SysPost::find()
             .filter(Column::PostId.is_in(post_ids))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .all(self.base.db())
             .await
     }
@@ -120,7 +126,9 @@ impl SysPostRepository {
     pub async fn find_active_by_id(&self, post_id: i64) -> Result<Option<Model>, DbErr> {
         SysPost::find()
             .filter(Column::PostId.eq(post_id))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .one(self.base.db())
             .await
     }
@@ -139,7 +147,9 @@ impl SysPostRepository {
         }
         SysPost::find()
             .filter(Column::PostId.is_in(post_ids.iter().copied()))
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .all(conn)
             .await
     }
@@ -158,7 +168,9 @@ impl SysPostRepository {
         tenant_scope: Option<i64>,
         sort: Option<SortOrder<Column>>,
     ) -> Result<(Vec<Model>, u64), DbErr> {
-        let mut query = SysPost::find().filter(Column::DelFlag.eq("0"));
+        let mut query = SysPost::find().filter(crate::common::alive::del_flag_alive_condition(
+            Column::DelFlag,
+        ));
         // 多租户 Phase 2：租户用户仅见本租户岗位；平台 0 不过滤
         if let Some(t) = tenant_scope {
             query = query.filter(Column::TenantId.eq(t));
@@ -215,7 +227,9 @@ impl SysPostRepository {
             .select_only()
             .column(Column::PostId)
             .column(Column::TenantId)
-            .filter(Column::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .filter(Column::PostId.is_in(ids.to_vec()))
             .into_tuple::<(i64, i64)>()
             .all(self.base.db())

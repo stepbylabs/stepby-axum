@@ -1,4 +1,4 @@
-// stepby-axum/src/service/sys_job_service.rs
+﻿// stepby-axum/src/service/sys_job_service.rs
 //! 定时任务 Service 层
 //!
 //! 职责：CRUD 业务逻辑 + 调度器委托（启停/执行）
@@ -967,7 +967,12 @@ impl SysJobService {
             )
             .filter(JobColumn::JobId.eq(job_id))
             .filter(JobColumn::Status.eq(from))
-            .filter(JobColumn::DelFlag.eq("0"))
+            // b475：sys_job.del_flag 可空（建表 .char().default("0") 无 NOT NULL）——
+            // 裸 eq("0") 会让 NULL 存活任务的 CAS 恒落败（列值 NULL ≠ '0'），
+            // 表现为"任务在列表里看得见却永远启停不了"。用共享 NULL-safe 谓词。
+            .filter(crate::common::alive::del_flag_alive_condition(
+                JobColumn::DelFlag,
+            ))
             .exec(db)
             .await?;
         Ok(res.rows_affected == 1)
