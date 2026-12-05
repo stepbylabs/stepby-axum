@@ -1448,10 +1448,31 @@ impl SysBackupService {
         let mut tables = serde_json::Map::new();
         let mut table_counts = serde_json::Map::new();
         let mut skipped_tables: Vec<String> = Vec::new();
+        // b476：本函数原为**无界全量导出**——`SELECT * FROM {table} WHERE tenant_id=?` 后
+        // 整表行进内存再 `to_vec_pretty`，而 TENANT_CARRYING_TABLES 含 sys_oper_log /
+        // sys_logininfor / sys_web_hook_log / sys_job_log / sys_msg_send_log 等日志表。
+        // 大租户点"导出数据包"会长时间无响应乃至 OOM 重启，且全程无进度。两道上限：
+        //   ① 高增长日志表**不随数据包导出**（它们是审计留痕，不是租户业务数据，
+        //      且体量随时间无界增长）；登记进 skippedTables 并注明原因，便于离线识别。
+        //   ② 其余表加 `LIMIT EXPORT_MAX_ROWS`，触顶登记进 truncatedTables（与其余导出族同口径）。
+        const EXPORT_MAX_ROWS: u64 = crate::common::page::EXPORT_MAX_ROWS;
+        const EXPORT_EXCLUDED_LOG_TABLES: &[&str] = &[
+            "sys_oper_log",
+            "sys_logininfor",
+            "sys_web_hook_log",
+            "sys_job_log",
+            "sys_msg_send_log",
+            "sys_frontend_error",
+        ];
+        let mut truncated_tables: Vec<String> = Vec::new();
         for table in crate::initialize::TENANT_CARRYING_TABLES
             .iter()
             .chain(TENANT_PACKAGE_EXTRA_TABLES.iter())
         {
+            if EXPORT_EXCLUDED_LOG_TABLES.contains(table) {
+                skipped_tables.push(format!("{table}（日志留痕表，不随数据包导出）"));
+                continue;
+            }
             if !crate::initialize::sso_table_exists(db, table).await? {
                 skipped_tables.push((*table).to_string());
                 continue;
@@ -1460,17 +1481,39 @@ impl SysBackupService {
                 skipped_tables.push((*table).to_string());
                 continue;
             }
+            // LIMIT 多取一行以判定"是否触顶"（EXPORT_MAX_ROWS+1 行即说明被截断）。
+            // EXPORT_MAX_ROWS 是编译期常量，format! 注入无 SQL 注入面。
             let rows = db
                 .query_all_raw(Statement::from_sql_and_values(
                     backend,
-                    format!("SELECT * FROM {} WHERE tenant_id = {}", table, ph(1)),
+                    format!(
+                        "SELECT * FROM {} WHERE tenant_id = {} LIMIT {}",
+                        table,
+                        ph(1),
+                        EXPORT_MAX_ROWS + 1
+                    ),
                     [tenant_id.into()],
                 ))
                 .await?;
+            let truncated = rows.len() as u64 > EXPORT_MAX_ROWS;
+            let take = if truncated {
+                EXPORT_MAX_ROWS as usize
+            } else {
+                rows.len()
+            };
+            if truncated {
+                tracing::warn!(
+                    table = %table,
+                    tenant_id,
+                    cap = EXPORT_MAX_ROWS,
+                    "租户数据包导出：单表行数达到上限，已截断（离线包中该表为不完整数据）"
+                );
+                truncated_tables.push((*table).to_string());
+            }
             // 行 → JSON：sea-orm 的 `JsonValue`（= serde_json::Value）已实现 FromQueryResult，
             // 按各表实际列类型解码（三方言 sqlx 后端分支齐备），无需逐表维护实体映射。
-            let mut json_rows: Vec<serde_json::Value> = Vec::with_capacity(rows.len());
-            for row in &rows {
+            let mut json_rows: Vec<serde_json::Value> = Vec::with_capacity(take);
+            for row in rows.iter().take(take) {
                 json_rows.push(serde_json::Value::from_query_result(row, "")?);
             }
             table_counts.insert(
@@ -1490,6 +1533,8 @@ impl SysBackupService {
             "tenantName": tenant_name,
             "tableCounts": table_counts,
             "skippedTables": skipped_tables,
+            // b476：被单表上限截断的表（离线包中这些表数据不完整，需另行核对）
+            "truncatedTables": truncated_tables,
             "tables": tables,
         });
 
@@ -1820,6 +1865,12 @@ impl SysBackupService {
         };
 
         // 记录恢复日志（独立记录，保留原备份记录不变）
+        //
+        // b476：整库已被覆写（`run_restore_process` 已完成）是**不可逆事实**，此时插入
+        // 恢复日志失败**绝不能 `?` 返回 500**——界面会报"恢复失败"，运维据此再点一次恢复，
+        // 对一个已生效的不可逆操作重复执行（数据被二次覆写）。故插入失败只 WARN 留痕、
+        // 仍按恢复子进程的真实结局返回。与 `create_backup` 的"先占位行"范式同向：
+        // 宁可少一条恢复记录，也不谎报恢复失败。
         let am = SysBackupLogActiveModel {
             file_name: Set(log.file_name.clone()),
             file_path: Set(log.file_path.clone()),
@@ -1833,7 +1884,13 @@ impl SysBackupService {
             create_time: Set(Some(now)),
             ..Default::default()
         };
-        self.backup_repo.insert(am).await?;
+        if let Err(e) = self.backup_repo.insert(am).await {
+            tracing::error!(
+                backup_id,
+                error = %e,
+                "恢复已完成但恢复日志写入失败：库已被覆写，本次恢复结局以子进程结果为准（勿因本条日志失败而重复恢复）"
+            );
+        }
 
         if let Some(err) = failure {
             return Err(err);
