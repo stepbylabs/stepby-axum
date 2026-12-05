@@ -157,12 +157,18 @@ pub async fn files(
                     continue;
                 }
                 let size = meta.len();
-                let modified = meta
+                // b475：mtime 读不出（不支持 mtime 的 FS / 时钟异常）不再折成 0（1970-01-01
+                // 会让"最新日志在前"的排序把它永远压到最后），改为跳过该文件的展示——
+                // 与同文件 tail 的 NotFound 分流同理：取不到的事实不得编造值。
+                let modified_secs = meta
                     .modified()
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-                    .unwrap_or(0);
+                    .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+                let Some(modified) = modified_secs else {
+                    tracing::warn!("日志文件 {} 的 mtime 读取失败，跳过列表展示", name);
+                    continue;
+                };
                 let modified_str = chrono::DateTime::<chrono::Local>::from(
                     std::time::UNIX_EPOCH + std::time::Duration::from_secs(modified as u64),
                 )
@@ -181,8 +187,10 @@ pub async fn files(
         }
     })
     .await
-    .map_err(|_| AppError::internal(&crate::tr!("error.log.list_task_failed")))?
-    .map_err(|_| AppError::internal(&crate::tr!("error.log.list_failed")))?;
+    // b475：双层 map_err 补根因——io::Error 是 `Error + Send + Sync`，经 with_source
+    // 进 tracing（不进响应体）；JoinError 本身实现 StdError，同款携带。
+    .map_err(|e| AppError::internal(&crate::tr!("error.log.list_task_failed")).with_source(e))?
+    .map_err(|e| AppError::internal(&crate::tr!("error.log.list_failed")).with_source(e))?;
 
     Ok(AjaxResult::success(LogFilesResponse { rows: entries }))
 }
@@ -294,7 +302,8 @@ pub async fn tail(
         }
     })
     .await
-    .map_err(|_| AppError::internal(&crate::tr!("error.log.tail_task_failed")))?
+    // b475：join 失败补根因（JoinError 实现 StdError；io 分支原本就带 e 并分流 NotFound）
+    .map_err(|e| AppError::internal(&crate::tr!("error.log.tail_task_failed")).with_source(e))?
     .map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             AppError::bad_request(&crate::tr!("error.log.file_not_found"))

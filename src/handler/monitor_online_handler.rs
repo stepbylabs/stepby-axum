@@ -41,6 +41,13 @@ use crate::utils::crypto::OnlineSession;
 /// 批量强退的并发上限（单次请求内并行吊销的 token 数）
 const BATCH_LOGOUT_CONCURRENCY: usize = 8;
 
+/// 在线列表 / 幽灵过滤 SCAN 的截断上限（b475 提常量，同 dashboard 的 ONLINE_SCAN_CAP 口径）。
+///
+/// `scan(Some(n))` 是截断版：达到上限即停，**不回传"是否被截断"**。超过本值时列表会
+/// 安静地停在 5000，与"真实就 5000 个会话"不可区分——命中即打 WARN 留痕（b474 先例），
+/// 让运维知道展示的是下限而非事实。
+const ONLINE_SCAN_CAP: usize = 5000;
+
 // ==================== DTO / Vo ====================
 
 /// 在线用户查询参数（对齐前端 OnlineQueParams）
@@ -158,8 +165,8 @@ async fn list_sessions(
     query: &OnlineQueryDto,
     owner: Option<SessionOwner>,
 ) -> Result<TableDataInfo<SysUserOnline>, AppError> {
-    // 1. SCAN online:* 获取所有在线会话 key（截断版，上限保持 5000）
-    let keys = match state.store.scan("online:*", Some(5000)).await {
+    // 1. SCAN online:* 获取所有在线会话 key（截断版，上限 ONLINE_SCAN_CAP）
+    let keys = match state.store.scan("online:*", Some(ONLINE_SCAN_CAP)).await {
         Ok(k) => k,
         Err(e) => {
             tracing::warn!(
@@ -169,6 +176,14 @@ async fn list_sessions(
             return fallback_to_logininfor(state, query, operator_tid, owner.as_ref()).await;
         }
     };
+    // b475：触到截断上限必须留痕（同 dashboard b474 先例）——列表长度此时是下限而非事实
+    if keys.len() >= ONLINE_SCAN_CAP {
+        tracing::warn!(
+            scanned = keys.len(),
+            cap = ONLINE_SCAN_CAP,
+            "在线会话 SCAN 达到截断上限：列表是下限而非真实在线数"
+        );
+    }
 
     if keys.is_empty() {
         return Ok(TableDataInfo::new(0, Vec::new()));
@@ -211,11 +226,23 @@ async fn list_sessions(
     // user_sessions:* 取全部"最新会话指针"，只保留被指针引用的 online 行——
     // 真实会话必在某一设备的指针里，孤儿 online 行（幽灵）被静默剔除。
     // 登出场景不受影响（logout 会删 online 行，其指针残留无害）。
-    let session_ptr_keys = state
+    // b475：SCAN 失败与"真无指针"不可再混同——unwrap_or_default 会把存储故障折成空集，
+    // 虽然此处过滤失败只是降级（保留全部会话）而非清空列表，但故障必须 WARN 留痕，
+    // 与 b474 dashboard 先例同口径（"把取不到说成没有"族）。
+    let session_ptr_keys = match state
         .store
-        .scan("user_sessions:*", Some(5000))
+        .scan("user_sessions:*", Some(ONLINE_SCAN_CAP))
         .await
-        .unwrap_or_default();
+    {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::warn!(
+                "SCAN user_sessions:* 失败，跳过幽灵会话过滤（保留全部会话行）: {}",
+                e
+            );
+            Vec::new()
+        }
+    };
     let latest_hashes: std::collections::HashSet<String> = if session_ptr_keys.is_empty() {
         std::collections::HashSet::new()
     } else {
