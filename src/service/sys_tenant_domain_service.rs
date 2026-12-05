@@ -814,7 +814,46 @@ impl SysTenantDomainService {
     }
 
     /// 设为主域名（同租户原主域名自动降级为附加域名）
+    ///
+    /// b476：与 [`Self::add`] 同族 TOCTOU —— "读同租户 domain_id → 全部降级 → 目标置主"
+    /// 是一个读-判断-写窗口，数据库侧没有任何约束能表达"每租户至多一个主域名"
+    /// （唯一索引只管 domain 全局唯一）。两个并发 set_primary（同租户不同域名）各自读到
+    /// 旧集、各自提交 ⇒ 同租户出现 2 个 `is_primary='0'`；此后任一 set_primary 的降级语句
+    /// 会把两者一起降级 ⇒ 租户默认入口整体消失（host→tid 随机或完全无入口）。
+    /// 按目标租户分片抢同一把 `tenant_domain_key`（与 add 共用），锁覆盖整个读-判断-写窗口。
     pub async fn set_primary(
+        &self,
+        dto: TenantDomainIdDto,
+        operator: &str,
+        operator_tid: i64,
+    ) -> Result<TenantDomainVo, ServiceError> {
+        // 关闭态/越权必须在**回查资源之前**拒绝（不泄漏"该 id 是否存在"，与 verify 同口径）。
+        // resolve_scope 在能力位关闭时直接 Err(403) ⇒ 不会走到下面的 find_by_id。
+        let scope = self.resolve_scope(operator_tid).await?;
+        // 锁键依赖目标域名的租户归属，必须先只读解析出 tenant_id 才能分片。
+        // 这段读不参与"主域名归属判定"（判定在闸内重做），故放锁外不违反 write_guard 契约。
+        let probe = self
+            .domain_repo
+            .find_by_id(dto.domain_id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.tenant.domain_not_found")))?;
+        if !scope.allows(probe.tenant_id) {
+            return Err(cross_tenant_denied());
+        }
+        let key = crate::common::write_guard::tenant_domain_key(probe.tenant_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            crate::common::write_guard::TENANT_DOMAIN_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            self.set_primary_locked(dto, operator, operator_tid),
+        )
+        .await
+    }
+
+    /// [`Self::set_primary`] 的闸内实现。**只能**经 `set_primary` 调用——直接调用会绕过
+    /// 「主域名归属判定与降级/置主」的互斥（b476 TOCTOU）。
+    async fn set_primary_locked(
         &self,
         dto: TenantDomainIdDto,
         operator: &str,
@@ -1358,10 +1397,12 @@ mod tests {
         };
 
         // 写方法名（新增写方法时必须进这张表；漏登记 ⇒ 采集面塌陷断言会红）
+        // b476：set_primary 拆成「公开入口抢闸」+「set_primary_locked 闸内写」——
+        // 真正的写（audit + txn）在 _locked 里，入口只做租户分片与抢锁，故登记 _locked。
         const WRITE_METHODS: &[&str] = &[
             "add_locked",
             "verify",
-            "set_primary",
+            "set_primary_locked",
             "change_status",
             "remove",
         ];
