@@ -1654,6 +1654,10 @@ impl SysWebHookService {
                     Ok(g) => g,
                     Err(e) => {
                         tracing::warn!(event = %event_type, error = %e, "WebHook 事件分发：加载启用回调失败");
+                        // b475：加载失败 = 本次没发出任何出站请求，与"客户端不可用"同属
+                        // `rejected`（未尝试），计入 /metrics 才能从"事件根本没派发"里看出故障
+                        crate::observability::metrics::MetricsRegistry::global()
+                            .record_outbound("webhook", "rejected", 0.0);
                         return;
                     }
                 };
@@ -1744,6 +1748,9 @@ impl SysWebHookService {
                     Ok(g) => g,
                     Err(e) => {
                         tracing::warn!(event = %event_key, error = %e, "WebHook 目录事件派发：加载启用回调失败");
+                        // b475：同 dispatch_event，加载失败没出网 ⇒ 记 `rejected`
+                        crate::observability::metrics::MetricsRegistry::global()
+                            .record_outbound("webhook", "rejected", 0.0);
                         return;
                     }
                 };

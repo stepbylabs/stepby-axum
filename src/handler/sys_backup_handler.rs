@@ -316,6 +316,15 @@ pub async fn restore(
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.restore")))
 }
 
+/// 恢复后缓存清理的**有界重试**策略（b475）。
+///
+/// 单次 SCAN/DEL 失败即 `continue` 的旧形态，在恢复场景里不是"旧 5 分钟"而是**错租户**：
+/// `tenant:code:*` / `tenant:host:*` 残留 ⇒ 请求被路由到另一个租户的隔离谓词上。
+/// 因此对临时性抖动（连接重置、超时）做 3 次 / 200ms 退避重试；仍失败则 ERROR 点名
+/// pattern 与人工出口（清 Redis 对应前缀），而不是安静跳过。
+const CACHE_CLEAR_RETRY: crate::utils::retry::RetryPolicy =
+    crate::utils::retry::RetryPolicy::new(3, std::time::Duration::from_millis(200));
+
 /// 清理业务相关缓存（恢复备份后调用）
 async fn clear_business_caches(state: &Arc<AppState>) {
     // `tenant:code:*` / `tenant:host:*` 是**租户路由**缓存（X-Tenant-Code / Host 头 → tid，
@@ -331,12 +340,21 @@ async fn clear_business_caches(state: &Arc<AppState>) {
         "tenant:host:*",
     ];
     for pattern in &patterns {
-        // 全量扫描（不截断）后删除——恢复后必须清干净，否则缓存与恢复后的 DB 不一致；
-        // 单次 SCAN 失败仅告警并跳过该 pattern（与原游标循环失败 break 语义一致）
-        let keys = match state.store.scan(pattern, None).await {
+        // 全量扫描（不截断）：恢复后必须清干净，否则缓存与恢复后的 DB 不一致。
+        // b475：单次失败不再直接跳过——有界重试后仍失败则响亮报错并点名人工出口。
+        let keys = match crate::utils::retry::retry_async(CACHE_CLEAR_RETRY, || {
+            state.store.scan(pattern, None)
+        })
+        .await
+        {
             Ok(k) => k,
             Err(e) => {
-                tracing::warn!(error = %e, pattern = %pattern, "缓存清理 SCAN 失败，跳过");
+                tracing::error!(
+                    error = %e,
+                    pattern = %pattern,
+                    "备份恢复后缓存清理 SCAN 重试耗尽：该前缀的缓存仍可能与恢复后的库不一致，\
+                     请手动清理共享态存储中对应前缀后重试（租户路由前缀残留会导致请求路由到错误租户）"
+                );
                 continue;
             }
         };
@@ -345,8 +363,15 @@ async fn clear_business_caches(state: &Arc<AppState>) {
         }
         // 分批删除（保持原 DEL_BATCH_SIZE 批次语义，防单条超长 DEL 长时间占用后端）
         for chunk in keys.chunks(crate::utils::redis::DEL_BATCH_SIZE) {
-            if let Err(e) = state.store.del(chunk).await {
-                tracing::warn!(error = %e, pattern = %pattern, "缓存清理 DEL 失败（本批跳过）");
+            if let Err(e) =
+                crate::utils::retry::retry_async(CACHE_CLEAR_RETRY, || state.store.del(chunk)).await
+            {
+                tracing::error!(
+                    error = %e,
+                    pattern = %pattern,
+                    batch = chunk.len(),
+                    "备份恢复后缓存清理 DEL 重试耗尽：本批 key 可能残留，请手动清理该前缀"
+                );
             }
         }
         tracing::info!(pattern = %pattern, count = keys.len(), "已清理缓存 key");

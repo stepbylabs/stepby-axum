@@ -891,9 +891,11 @@ impl SysOperLogService {
             }
             offset += rows.len() as u64;
             if buf.len() > ARCHIVE_MAX_BYTES {
-                return Err(ServiceError::internal(
-                    "待归档数据超出单卷上限（512MB），清理已中止（fail-closed，数据保留）",
-                ));
+                // b475：fail-closed 提示走 i18n（口径：怎么改才能继续——缩窗口 / 外部归档），
+                // 硬编码中文串对 en 使用者是乱码页面（i18n 形状锁同族）
+                return Err(ServiceError::internal(&crate::tr!(
+                    "error.oper_log.archive_overflow"
+                )));
             }
             if (rows.len() as u64) < ARCHIVE_BATCH_ROWS {
                 break;
