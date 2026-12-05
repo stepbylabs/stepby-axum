@@ -109,6 +109,13 @@ pub struct UserErasureReport {
     pub sso_binding_count: u64,
     /// 受影响的 Redis 在线会话数（best-effort；取不到按 0）
     pub online_session_count: u64,
+    /// 上述计数是否**有不完整项**（b475）。
+    ///
+    /// 三个计数都是 best-effort（DB/共享态读失败按 0），但"0 个 PAT 将被吊销"与
+    /// "PAT 数读不出来"在界面上长得一模一样——操作员会据此认为影响面很小而放行。
+    /// 任一计数读取失败即置 `true`，前端必须在确认框里明示"计数不完整"。
+    #[serde(default)]
+    pub counts_incomplete: bool,
 }
 
 /// 用户匿名化 Service。
@@ -193,59 +200,66 @@ impl UserErasureService {
         format!("deleted_{user_id}")
     }
 
-    /// 受影响的有效 PAT 数（status='0'）；查询失败按 0（best-effort）。
+    /// 受影响的有效 PAT 数（status='0'）。返回 `(计数, 是否读取失败)`。
     ///
     /// **同时按 `tenant_id` 收窄**（纵深防御）：`user_id` 已全局唯一、仅此一条件即无跨租户泄漏，
     /// 但按项目约定「按 biz_id 查询必须带 tenant_id 过滤」（审计器 R1 亦以此为准），
     /// 且显式过滤可防"未来 `user_id` 语义变化"时的静默放大。
-    async fn count_active_pats(&self, user_id: i64, tenant_id: i64) -> u64 {
+    ///
+    /// b475：读取失败不再只是 `warn` 后静默折 0——失败标记回传给报告（`counts_incomplete`），
+    /// 否则"0 个 PAT 将被吊销"与"读不出来"在界面上不可区分。
+    async fn count_active_pats(&self, user_id: i64, tenant_id: i64) -> (u64, bool) {
         SysPat::find()
             .filter(PatColumn::UserId.eq(user_id))
             .filter(PatColumn::TenantId.eq(tenant_id))
             .filter(PatColumn::Status.eq("0"))
             .count(self.db())
             .await
+            .map(|n| (n, false))
             .unwrap_or_else(|e| {
-                tracing::warn!(user_id, tenant_id, error = %e, "匿名化预检：统计 PAT 失败（按 0 处理）");
-                0
+                tracing::warn!(user_id, tenant_id, error = %e, "匿名化预检：统计 PAT 失败（计数不完整）");
+                (0, true)
             })
     }
 
-    /// 第三方登录绑定数（`sys_oauth_user`）；查询失败按 0（best-effort）。
+    /// 第三方登录绑定数（`sys_oauth_user`）。返回 `(计数, 是否读取失败)`。
     ///
     /// 同 [`Self::count_active_pats`]：并列 `tenant_id` 过滤（纵深防御 + 满足 R1 口径）。
-    async fn count_sso_bindings(&self, user_id: i64, tenant_id: i64) -> u64 {
+    async fn count_sso_bindings(&self, user_id: i64, tenant_id: i64) -> (u64, bool) {
         SysOauthUser::find()
             .filter(OAuthUserColumn::UserId.eq(user_id))
             .filter(OAuthUserColumn::TenantId.eq(tenant_id))
             .count(self.db())
             .await
+            .map(|n| (n, false))
             .unwrap_or_else(|e| {
-                tracing::warn!(user_id, tenant_id, error = %e, "匿名化预检：统计第三方绑定失败（按 0 处理）");
-                0
+                tracing::warn!(user_id, tenant_id, error = %e, "匿名化预检：统计第三方绑定失败（计数不完整）");
+                (0, true)
             })
     }
 
-    /// 共享态存储在线会话数（SCAN `online:*` 全量 → 解析 `OnlineSession.user_id`）；取不到按 0。
-    async fn count_online_sessions(&self, user_id: i64) -> u64 {
+    /// 共享态存储在线会话数（SCAN `online:*` 全量 → 解析 `OnlineSession.user_id`）。
+    /// 返回 `(计数, 是否读取失败)`。
+    async fn count_online_sessions(&self, user_id: i64) -> (u64, bool) {
         let keys = match self.store.scan("online:*", None).await {
             Ok(k) => k,
             Err(e) => {
-                tracing::warn!(user_id, error = %e, "匿名化预检：SCAN online:* 失败（按 0 处理）");
-                return 0;
+                tracing::warn!(user_id, error = %e, "匿名化预检：SCAN online:* 失败（计数不完整）");
+                return (0, true);
             }
         };
         if keys.is_empty() {
-            return 0;
+            return (0, false);
         }
         let values: Vec<Option<String>> = match self.store.get_many(&keys).await {
             Ok(v) => v,
             Err(e) => {
-                tracing::warn!(user_id, error = %e, "匿名化预检：批量读取 online 失败（按 0 处理）");
-                return 0;
+                tracing::warn!(user_id, error = %e, "匿名化预检：批量读取 online 失败（计数不完整）");
+                return (0, true);
             }
         };
-        keys.iter()
+        let n = keys
+            .iter()
             .zip(values.iter())
             .filter(|(_, v)| {
                 v.as_deref()
@@ -254,15 +268,22 @@ impl UserErasureService {
                     })
                     .is_some_and(|s| s.user_id == user_id)
             })
-            .count() as u64
+            .count() as u64;
+        (n, false)
     }
 
-    /// 组装受影响关系计数。
-    async fn collect_counts(&self, user_id: i64, tenant_id: i64) -> (u64, u64, u64) {
-        let pat = self.count_active_pats(user_id, tenant_id).await;
-        let sso = self.count_sso_bindings(user_id, tenant_id).await;
-        let online = self.count_online_sessions(user_id).await;
-        (pat, sso, online)
+    /// 组装受影响关系计数。返回 `(pat, sso, online, counts_incomplete)`——
+    /// 任一计数读取失败即 `counts_incomplete = true`（b475）。
+    async fn collect_counts(&self, user_id: i64, tenant_id: i64) -> (u64, u64, u64, bool) {
+        let (pat, pat_incomplete) = self.count_active_pats(user_id, tenant_id).await;
+        let (sso, sso_incomplete) = self.count_sso_bindings(user_id, tenant_id).await;
+        let (online, online_incomplete) = self.count_online_sessions(user_id).await;
+        (
+            pat,
+            sso,
+            online,
+            pat_incomplete || sso_incomplete || online_incomplete,
+        )
     }
 
     fn fields() -> Vec<String> {
@@ -280,7 +301,7 @@ impl UserErasureService {
         self.ensure_mode(MODE_PRECHECK)?;
         Self::ensure_platform_operator(operator_tid)?;
         let target = self.load_target(user_id).await?;
-        let (pat_count, sso_binding_count, online_session_count) =
+        let (pat_count, sso_binding_count, online_session_count, counts_incomplete) =
             self.collect_counts(user_id, target.tenant_id).await;
         Ok(UserErasureReport {
             user_id,
@@ -290,6 +311,7 @@ impl UserErasureService {
             pat_count,
             sso_binding_count,
             online_session_count,
+            counts_incomplete,
         })
     }
 
@@ -333,7 +355,7 @@ impl UserErasureService {
 
         // 幂等：已是匿名化态 ⇒ 不重复写、不报错
         if Self::is_anonymized(&target) {
-            let (pat_count, sso_binding_count, online_session_count) =
+            let (pat_count, sso_binding_count, online_session_count, counts_incomplete) =
                 self.collect_counts(user_id, target.tenant_id).await;
             return Ok(UserErasureReport {
                 user_id,
@@ -343,10 +365,11 @@ impl UserErasureService {
                 pat_count,
                 sso_binding_count,
                 online_session_count,
+                counts_incomplete,
             });
         }
 
-        let (pat_count, sso_binding_count, online_session_count) =
+        let (pat_count, sso_binding_count, online_session_count, counts_incomplete) =
             self.collect_counts(user_id, target.tenant_id).await;
 
         // ① 会话失效（复用 delete_user / change_status 的同一出口）：
@@ -463,6 +486,7 @@ impl UserErasureService {
             pat_count,
             sso_binding_count,
             online_session_count,
+            counts_incomplete,
             "用户已匿名化（GDPR 被遗忘权；审计留痕保留）"
         );
 
@@ -474,6 +498,7 @@ impl UserErasureService {
             pat_count,
             sso_binding_count,
             online_session_count,
+            counts_incomplete,
         })
     }
 }

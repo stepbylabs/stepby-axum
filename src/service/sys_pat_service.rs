@@ -278,8 +278,9 @@ impl SysPatService {
         let mut buf = [0u8; 32];
         {
             use rand_os::{Rng, SeedableRng, rngs::StdRng};
-            let mut rng =
-                StdRng::try_from_rng(&mut rand_os::rngs::SysRng).expect("OS RNG seed failed");
+            let mut rng = StdRng::try_from_rng(&mut rand_os::rngs::SysRng).map_err(|_| {
+                ServiceError::internal(&crate::tr!("error.common.secure_random_failed"))
+            })?;
             rng.fill_bytes(&mut buf);
         }
         let secret = hex_encode(&buf);
@@ -298,8 +299,8 @@ impl SysPatService {
         let mut ak_column: Option<String> = None;
         let mut sk_column: Option<String> = None;
         if dto.with_ak.unwrap_or(false) {
-            let ak = generate_access_key();
-            let sk = generate_secret_key();
+            let ak = generate_access_key()?;
+            let sk = generate_secret_key()?;
             let sealed = crate::utils::crypto::seal_sensitive_value(&sk, enc_key)
                 .map_err(|_| ServiceError::internal(&crate::tr!("error.pat.create_failed")))?;
             ak_column = Some(ak.clone());
@@ -608,7 +609,7 @@ impl SysPatService {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.ak.not_enabled")))?;
 
-        let secret_plain = generate_secret_key();
+        let secret_plain = generate_secret_key()?;
         let sealed = crate::utils::crypto::seal_sensitive_value(&secret_plain, enc_key)
             .map_err(|_| ServiceError::internal(&crate::tr!("error.pat.create_failed")))?;
 
@@ -804,24 +805,31 @@ impl SysPatService {
 // ==================== 纯函数辅助 ====================
 
 /// 生成开放 API access_key："ak" + 12 随机字节 hex（总长 26，满足列宽 VARCHAR(32)）
-fn generate_access_key() -> String {
+///
+/// b475：系统随机源不可用是**可恢复的运行态故障**（熵池未就绪、syscall 失败），
+/// 旧实现 `expect` 会把一次生成请求升级成进程 panic（连带整个 worker 线程与
+/// 在途请求一起死）。改为返回 `ServiceError::internal`，让失败只结束本次请求。
+fn generate_access_key() -> Result<String, ServiceError> {
     use rand_os::{Rng, SeedableRng, rngs::StdRng};
     let mut buf = [0u8; 12];
-    let mut rng = StdRng::try_from_rng(&mut rand_os::rngs::SysRng).expect("OS RNG seed failed");
+    let mut rng = StdRng::try_from_rng(&mut rand_os::rngs::SysRng)
+        .map_err(|_| ServiceError::internal(&crate::tr!("error.common.secure_random_failed")))?;
     rng.fill_bytes(&mut buf);
-    format!("ak{}", hex_encode(&buf))
+    Ok(format!("ak{}", hex_encode(&buf)))
 }
 
 /// 生成开放 API secret_key：36 随机字节的 base64url（无填充，恰 48 字符）
 ///
 /// base64url 字符集不含 '+' '/'，作为签名密钥/HTTP 头取值均安全。
-fn generate_secret_key() -> String {
+/// 随机源失败的处置口径同 [`generate_access_key`]（b475：不 panic）。
+fn generate_secret_key() -> Result<String, ServiceError> {
     use base64::Engine;
     use rand_os::{Rng, SeedableRng, rngs::StdRng};
     let mut buf = [0u8; 36];
-    let mut rng = StdRng::try_from_rng(&mut rand_os::rngs::SysRng).expect("OS RNG seed failed");
+    let mut rng = StdRng::try_from_rng(&mut rand_os::rngs::SysRng)
+        .map_err(|_| ServiceError::internal(&crate::tr!("error.common.secure_random_failed")))?;
     rng.fill_bytes(&mut buf);
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf))
 }
 
 /// 权限标识格式校验：`*` 或 1~3 段以 ':' 分隔，每段为 `*` 或 `[A-Za-z0-9_-]+`
@@ -1047,24 +1055,30 @@ mod tests {
 
     #[test]
     fn test_generate_access_key_shape() {
-        let ak = generate_access_key();
+        let ak = generate_access_key().expect("系统随机源应可用");
         assert!(ak.starts_with("ak"), "AK 应以 ak 前缀开头: {ak}");
         assert_eq!(ak.len(), 26, "AK 应为 ak + 24 hex 字符");
         assert!(ak[2..].chars().all(|c| c.is_ascii_hexdigit()));
         // 随机性：两次生成不重复
-        assert_ne!(generate_access_key(), generate_access_key());
+        assert_ne!(
+            generate_access_key().expect("系统随机源应可用"),
+            generate_access_key().expect("系统随机源应可用")
+        );
     }
 
     #[test]
     fn test_generate_secret_key_shape() {
-        let sk = generate_secret_key();
+        let sk = generate_secret_key().expect("系统随机源应可用");
         assert_eq!(sk.len(), 48, "SK 应为 48 字符 base64url，实际: {sk}");
         assert!(
             sk.chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
             "SK 应为 base64url 字符集（无 + / =），实际: {sk}"
         );
-        assert_ne!(generate_secret_key(), generate_secret_key());
+        assert_ne!(
+            generate_secret_key().expect("系统随机源应可用"),
+            generate_secret_key().expect("系统随机源应可用")
+        );
     }
     /// 生产码切片（剔除本测试模块）：needle 若按全文匹配会被测试源码自己喂饱（AGENTS ㊴）。
     fn production_src() -> &'static str {
