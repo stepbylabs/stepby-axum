@@ -1266,7 +1266,15 @@ impl SysJobService {
     /// 放在 service 侧而不是 handler 里拼 repo/scheduler：调度器与任务仓储的配对关系
     /// 是本模块的私有不变量（`SysJobService::new` 把它们绑在一起），让调用方各取一次
     /// 就可能出现"用 A 库的连接装载、摘掉的是 B 调度器"的形状。
+    ///
+    /// b477：必须与 add/edit/delete/change_status 共用 `JOB_SCHED_GATE`。此前这是唯一
+    /// **不持闸**的调度器写入口：恢复链逐条 remove 旧注册期间，管理页的 `edit_job`
+    /// （持闸）可能已经 add 了新 guid，随后 `load_from_db_with` 再 add 一次并覆盖记账，
+    /// 调度器里留下一个无人记账的旧注册 ⇒ 同一任务双注册、双倍副作用，且"暂停"只摘掉
+    /// 记账内的那一个。形状锁 `every_scheduler_mutating_entry_holds_the_gate` 已把本入口
+    /// 纳入成员表（漏登记即红）。
     pub async fn resync_jobs_after_restore(&self) -> Result<JobReloadSummary, SchedulerError> {
+        let _gate = JOB_SCHED_GATE.lock().await;
         self.scheduler.reload_jobs(&self.job_repo).await
     }
 }
@@ -1882,8 +1890,10 @@ mod tests {
     /// b337 形状锁：**每一个**会动调度器的写入口都必须先持 `JOB_SCHED_GATE`，
     /// 且持闸早于任何 DB 读写（否则读到的是闸外快照，闸就白加了）。
     ///
-    /// 四入口同族（add / edit / delete / change_status）——只包住其中一个是 b203 的
-    /// 假绿形状：判据看着绿，漏掉的那条路径照样能把 DB 与调度器写成相反终态。
+    /// 五入口同族（add / edit / delete / change_status / resync_jobs_after_restore）——
+    /// 只包住其中一个是 b203 的假绿形状：判据看着绿，漏掉的那条路径照样能把 DB 与调度器
+    /// 写成相反终态。b477 补的正是第五个：备份恢复后的整体重同步此前不持闸，
+    /// 与管理页 edit_job 交错时会在调度器里留下无人记账的旧注册（双注册、双倍副作用）。
     #[test]
     fn every_job_write_holds_the_scheduler_gate_before_db_access() {
         let src = include_str!("sys_job_service.rs");
@@ -1907,6 +1917,7 @@ mod tests {
                 "pub async fn edit_job(",
                 "pub async fn delete_jobs(",
                 "pub async fn change_status(",
+                "pub async fn resync_jobs_after_restore(",
             ] {
                 let body = body_of(src, sig);
                 let Some(gate) = body.find("JOB_SCHED_GATE.lock().await") else {
@@ -1917,6 +1928,7 @@ mod tests {
                     "self.scheduler.add_job(",
                     "self.scheduler.remove_job(",
                     "self.scheduler.update_job(",
+                    "self.scheduler.reload_jobs(",
                 ] {
                     if let Some(idx) = body.find(call)
                         && gate > idx

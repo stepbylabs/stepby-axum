@@ -1443,16 +1443,37 @@ impl JobScheduler {
     }
 
     /// 从调度器移除任务（幂等：不存在时静默成功）
+    ///
+    /// b477：记账必须**在调度器摘除成功之后**才删。原实现先从 `running_jobs` 取走 guid
+    /// 再 `scheduler.remove`，remove 失败（调度器内部错误）时记账已丢 ⇒ 该 job 从此
+    /// 在任何入口（`remove_job` / `update_job` / `reload_jobs`）看来都"未注册"，
+    /// 旧注册继续按原 cron 触发到进程重启：用户点了暂停/删除，任务却还在跑。
+    /// 现在 remove 成功才删；失败则把 guid 放回，让调用方看到 Err 且状态保持一致。
     pub async fn remove_job(&self, job_id: i64) -> Result<(), SchedulerError> {
         let guid = {
-            let mut running = self.running_jobs.write().await;
-            running.remove(&job_id)
+            let running = self.running_jobs.read().await;
+            running.get(&job_id).copied()
         };
 
         if let Some(guid) = guid {
-            self.scheduler.remove(&guid).await.map_err(|e| {
-                SchedulerError::SchedulerInternal(format!("Failed to remove job: {}", e))
-            })?;
+            if let Err(e) = self.scheduler.remove(&guid).await {
+                // 记账原样保留：调用方拿到 Err 可以重试，重试仍能找到同一个 guid
+                tracing::error!(
+                    job_id,
+                    guid = %guid,
+                    error = %e,
+                    "调度器移除任务失败，记账保留（该任务仍按原 cron 触发，可重试）"
+                );
+                return Err(SchedulerError::SchedulerInternal(format!(
+                    "Failed to remove job: {}",
+                    e
+                )));
+            }
+            let mut running = self.running_jobs.write().await;
+            // 期间可能有并发 add 写入新 guid：只删「仍是我刚摘掉那一个」的记账
+            if running.get(&job_id) == Some(&guid) {
+                running.remove(&job_id);
+            }
             tracing::info!("任务移除成功: job_id={}, guid={}", job_id, guid);
         } else {
             tracing::warn!("任务移除跳过：调度器中不存在 job_id={}", job_id);
@@ -1476,11 +1497,17 @@ impl JobScheduler {
         Box::pin(self.add_job(job))
     }
 
-    /// 更新任务（P1 修复：先添加新任务成功后再移除旧任务，避免 add 失败时任务静默丢失）
+    /// 更新任务（先添加新任务成功后再移除旧任务，避免 add 失败时任务静默丢失）
     ///
     /// 原实现先 remove_job 再 add_job：若新 cron 表达式非法导致 add 失败，
     /// 任务已从调度器移除且 running_jobs 已删，任务**静默丢失**（用户感知为"任务莫名不再执行"）。
     /// 现改为先 add（成功后才动旧任务），失败时旧任务保持原样。
+    ///
+    /// b477：旧任务摘除失败时必须**回滚新注册**。原实现只 WARN 就返回 Ok——旧 guid 已不在
+    /// `running_jobs`（被新 guid 覆盖）⇒ 无法再被任何入口摘除，于是同一任务在调度器里
+    /// **双注册、双倍副作用**（推送/清理类任务最坏会跑两遍），而界面显示"更新成功"。
+    /// 现在失败路径摘掉刚注册的新任务、把记账恢复成旧 guid、返回 Err：状态与改造前一致，
+    /// 调用方会提示失败并可重试。
     pub async fn update_job(&self, job: &SysJobModel) -> Result<(), SchedulerError> {
         // 记录旧任务 guid（add_job 会用新 guid 覆盖 running_jobs[job_id]，需提前取出）
         let old_guid = {
@@ -1489,20 +1516,33 @@ impl JobScheduler {
         };
 
         // 先添加新任务：失败则旧任务原样保留（不丢失）
-        self.add_job(job).await?;
+        let new_guid = self.add_job(job).await?;
 
-        // 再移除旧任务（guid 不同才需要 remove；remove 失败仅告警——新任务已注册，功能可用，
-        // 重复注册由调度器幂等/手动触发兜底，风险低于任务丢失）
+        // 再移除旧任务（guid 不同才需要 remove）
         if let Some(old_guid) = old_guid
-            && self.running_jobs.read().await.get(&job.job_id).copied() != Some(old_guid)
+            && old_guid != new_guid
             && let Err(e) = self.scheduler.remove(&old_guid).await
         {
-            tracing::warn!(
-                "更新任务后移除旧调度失败 job_id={}, guid={}: {}（新任务已注册，可接受）",
-                job.job_id,
-                old_guid,
-                e
+            // 回滚：摘掉刚注册的新任务，记账恢复为旧 guid（旧任务仍在跑）
+            let rollback = self.scheduler.remove(&new_guid).await;
+            {
+                let mut running = self.running_jobs.write().await;
+                if running.get(&job.job_id) == Some(&new_guid) {
+                    running.insert(job.job_id, old_guid);
+                }
+            }
+            tracing::error!(
+                job_id = job.job_id,
+                old_guid = %old_guid,
+                new_guid = %new_guid,
+                error = %e,
+                rollback_failed = rollback.is_err(),
+                "更新任务后摘除旧调度失败，已回滚新注册（旧任务保持运行，避免双注册）"
             );
+            return Err(SchedulerError::SchedulerInternal(format!(
+                "Failed to remove old job after update: {}",
+                e
+            )));
         }
 
         Ok(())
