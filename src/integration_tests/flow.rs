@@ -1067,7 +1067,9 @@ async fn test_flow_timeout_scan_idempotent() {
     assert_eq!(second.reminded, 1, "超时待办应被提醒一次");
     assert_eq!(second.skipped, 0, "同一批内不应有跳过");
 
-    // 第三轮：SETNX 去重命中 → 全部 skipped，不重复打扰
+    // 第三轮：该行已提醒且未到升级周期 ⇒ **不进候选集**（b477 修了候选集饥饿：
+    // 原实现把它查回来只落 skipped，超期待办超上限时新超时永远拿不到名额）。
+    // 去重效果不变——判据改为"时间线只有一条提醒"，那才是用户可感知的事实。
     let third = ctx
         .state
         .flow_service
@@ -1075,15 +1077,25 @@ async fn test_flow_timeout_scan_idempotent() {
         .await
         .expect("第三轮扫描失败");
     assert_eq!(third.reminded, 0, "TTL 内不应重复提醒");
-    assert_eq!(third.skipped, 1, "应记 1 次跳过（去重生效）");
+    assert_eq!(
+        third.skipped + third.escalated,
+        0,
+        "已提醒且未到升级周期的行不该占候选名额（b477：否则新超时永远排不进来）"
+    );
 
     // 系统归因：timeout_remind 流水的 operatorId 为 null
     let v = ctx.get_json(&format!("/system/flow/task/{task1}")).await;
     let timeline = v["data"]["timeline"].as_array().expect("timeline 应为数组");
-    let remind = timeline
+    let reminds: Vec<_> = timeline
         .iter()
-        .find(|x| x["action"] == "timeout_remind")
-        .unwrap_or_else(|| panic!("应写入 timeout_remind 流水，实际: {timeline:?}"));
+        .filter(|x| x["action"] == "timeout_remind")
+        .collect();
+    assert_eq!(
+        reminds.len(),
+        1,
+        "去重生效：三轮扫描只能写一条提醒流水，实际: {reminds:?}"
+    );
+    let remind = reminds[0];
     assert!(
         remind["operatorId"].is_null(),
         "超时提醒为系统动作，operatorId 应为 null，实际: {remind}"

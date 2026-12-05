@@ -528,16 +528,33 @@ impl SysFlowTaskRepository {
         Ok(res.rows_affected)
     }
 
-    /// 超时扫描候选：pending 且 due_at 已过（分页限量，V2-P1-6）
+    /// 超时扫描候选：pending、due_at 已过、且**本轮可能产生动作**（分页限量，V2-P1-6）
+    ///
+    /// b477：原实现只筛 `status='pending' AND due_at<now`，把"已提醒过、未到升级周期"的行
+    /// 也送进候选集——它们在服务层只走 `skipped` 分支却**仍占满 limit 名额**。当
+    /// `pending 且超期` 的行超过 `scan_batch_limit`（默认 200）时，新超时（due_at 更晚）的
+    /// 待办永远排不进前 200，首次提醒**永不发出**，而计数里只有 `skipped` 变多、看不出异常。
+    ///
+    /// 过滤条件改成"确实需要动作"：
+    /// - `last_reminded_at IS NULL` ⇒ 首次提醒待办；
+    /// - 或 `last_reminded_at <= escalate_cutoff` ⇒ 已进入升级周期（`None` = 关闭升级，
+    ///   此时只取未提醒行——注意不能把"关闭升级"写成 `now - 0 天`，那会让所有已提醒行
+    ///   重新挤进候选集，比原缺陷更糟）。
     pub async fn find_timeout_candidates(
         &self,
         now: NaiveDateTime,
+        escalate_cutoff: Option<NaiveDateTime>,
         limit: u64,
     ) -> Result<Vec<Model>, DbErr> {
+        let mut cond = Condition::any().add(Column::LastRemindedAt.is_null());
+        if let Some(cutoff) = escalate_cutoff {
+            cond = cond.add(Column::LastRemindedAt.lte(cutoff));
+        }
         SysFlowTask::find()
             .filter(Column::Status.eq("pending"))
             .filter(Column::DueAt.is_not_null())
             .filter(Column::DueAt.lt(now))
+            .filter(cond)
             .order_by_asc(Column::DueAt)
             .limit(limit)
             .all(self.base.db())

@@ -1804,6 +1804,15 @@ impl SysFlowService {
     }
 
     /// 撤回（发起人）：同单当前轮全部 pending → cancelled，doc → withdrawn（V4-E4）
+    ///
+    /// b477：与 `approve_or_reject` / `countersign_add` / `countersign_del` /
+    /// `resubmit_demo` 同族进 `flow_act_key` 单据闸。此前是唯一漏网的复合决定：
+    /// 审批人在闸内把 task 置 approved 并回写单据投影，申请人同时撤回在**无闸事务**里
+    /// `cancel_pending_by_biz` + 写 doc=withdrawn，两条事务对 doc 同一行各写各的，
+    /// 后提交者覆盖前者 ⇒ task 已 cancelled 而单据终态 approved（或反之），
+    /// 前端展示自相矛盾、W-9 巡检报漂移，只能人工修数。闸键取被撤回轮次
+    /// （与同一轮的审批共享互斥窗口）；`cancel_pending_by_biz` 的 0 行判定保留在原位，
+    /// 因此闸内的"已被撤/批完"仍按幂等 400 回报，不会变成静默成功。
     async fn withdraw(
         &self,
         operator_id: i64,
@@ -1816,6 +1825,31 @@ impl SysFlowService {
                 "error.flow.withdraw_only_applicant"
             )));
         }
+        let key = crate::common::write_guard::flow_act_key(
+            task.tenant_id,
+            &task.biz_type,
+            task.biz_id,
+            i64::from(task.round_no),
+        );
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            FLOW_ACT_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            self.withdraw_locked(task, operator_id, comment),
+        )
+        .await
+    }
+
+    /// [`Self::withdraw`] 的闸内实现。**只能**经外壳调用——直接调用会绕过单据闸
+    /// （那正是"单据终态与审批链相反"的成因）。
+    async fn withdraw_locked(
+        &self,
+        task: sys_flow_task::Model,
+        operator_id: i64,
+        comment: Option<&str>,
+    ) -> Result<FlowActOutcome, ServiceError> {
+        let task_id = task.task_id;
         // 业务类型必须已注册（W-19）：同 `approve_or_reject`，先判定再写入，
         // 避免"待办已批量取消、单据投影未回写"的半应用状态
         if biz_type::find(&task.biz_type).is_none() {
@@ -3199,10 +3233,19 @@ impl SysFlowService {
         limit: u64,
     ) -> Result<FlowScanOutcome, ServiceError> {
         let now = crate::common::datetime::now_naive();
-        let candidates = self.task_repo().find_timeout_candidates(now, limit).await?;
-        let mut outcome = FlowScanOutcome::default();
         let interval = self.config.flow.remind_interval_secs;
         let escalate_days = self.config.flow.remind_escalate_days;
+        // b477：候选集必须只包含**本轮可能产生动作**的行（首次提醒待办 / 已到升级周期）。
+        // 原实现把"已提醒过、未到升级周期"的行也查进来（每轮只落 skipped），它们会占满
+        // limit 名额 ⇒ 超期待办超过上限后新超时永远拿不到提醒名额，首次提醒永不发出。
+        // 判据与 `should_escalate` 完全同源：`reminded_at <= now - N 天` ⇔ 升级到期。
+        let escalate_cutoff =
+            (escalate_days > 0).then(|| now - chrono::Duration::days(escalate_days as i64));
+        let candidates = self
+            .task_repo()
+            .find_timeout_candidates(now, escalate_cutoff, limit)
+            .await?;
+        let mut outcome = FlowScanOutcome::default();
         for task in candidates {
             // ---- 首次提醒（W-7 策略：只提醒一次 + 待办红点常驻）----
             // 事实源 = DB `last_reminded_at IS NULL`；Redis SETNX 仅作多实例互斥窗口，
@@ -4330,6 +4373,53 @@ mod tests {
         }
     }
 
+    /// b477：超时扫描候选集不得被"已提醒、未到升级周期"的行占满。
+    ///
+    /// 立案：`find_timeout_candidates` 原来只筛 `status='pending' AND due_at<now`，
+    /// 已提醒过的行每轮仍进候选集、只走 `skipped` 分支却**占满 limit 名额**。
+    /// 当超期待办数超过 `scan_batch_limit`（默认 200）时，新超时（due_at 更晚）的待办
+    /// 永远排不进候选集 ⇒ 首次提醒**永不发出**，而计数只表现为 skipped 变多。
+    ///
+    /// 两条判据：
+    /// ① 形状锁：候选查询必须带"需要动作"的过滤（`last_reminded_at IS NULL` OR 到期）；
+    /// ② 服务层必须把升级截止时刻传进去（两个分支同源：`should_escalate` 用同一 N 天）。
+    #[test]
+    fn timeout_candidates_only_include_actionable_rows() {
+        let cfg = crate::common::prod_scan::Scan::default();
+        let repo =
+            crate::common::prod_scan::prod_file("src/repository/sys_flow_task.rs", &cfg).text();
+        let at = repo
+            .find("pub async fn find_timeout_candidates(")
+            .expect("候选查询消失");
+        let rest = &repo[at..];
+        let end = rest.find("\n    /// ").map(|i| i + 1).unwrap_or(rest.len());
+        let body = &rest[..end];
+        assert!(
+            body.contains("LastRemindedAt.is_null()"),
+            "候选查询必须包含『从未提醒』这一支（否则首次提醒会被已提醒行挤掉名额），实际：{body}"
+        );
+        assert!(
+            body.contains("LastRemindedAt.lte("),
+            "候选查询必须包含『升级已到期』这一支"
+        );
+        assert!(
+            body.contains("Condition::any()"),
+            "两支必须按 OR 组合（任一成立即需要动作）"
+        );
+
+        // 服务层必须构造并传入升级截止时刻
+        let svc = function_body("scan_timeouts_with_redis");
+        let code = code_lines(&svc);
+        assert!(
+            code.contains("escalate_cutoff"),
+            "服务层必须把升级截止时刻传给查询（两个口径同源，不得各算一份）"
+        );
+        assert!(
+            code.contains("remind_escalate_days"),
+            "截止时刻必须由 remind_escalate_days 派生（与 should_escalate 同源）"
+        );
+    }
+
     /// 调度侧必须把这一档**说出来**：计数存在却没人读，等于又把它折回"无信号"。
     #[test]
     fn scheduler_surfaces_unavailable_window_count() {
@@ -4476,6 +4566,8 @@ mod tests {
             ("async fn countersign_del(", "countersign_del_locked("),
             // b310：加签改变节点票型/票数，同属"读节点快照→判定→写"的复合决定
             ("async fn countersign_add(", "countersign_add_locked("),
+            // b477：撤回取消同轮全部 pending 并回写单据投影，与审批争同一单据终态
+            ("async fn withdraw(", "withdraw_locked("),
         ] {
             let body = body_of(entry);
             assert!(
