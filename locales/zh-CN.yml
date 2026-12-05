@@ -44,6 +44,7 @@ error:
     token_failed: token 生成失败
     process_failed: 数据处理失败
     password_encrypt_failed: 密码加密失败
+    secure_random_failed: 安全随机数生成失败（系统随机源不可用），请稍后重试
     io_error: 系统 IO 错误
     cache_auth_failed: 缓存认证失败
     cache_failed: 缓存服务异常，请联系管理员
@@ -501,6 +502,7 @@ error:
     sqlite3_branch_unreachable: SQLite 备份应在上文处理，不应到达此分支（请检查代码逻辑）
     mysql_restore_branch_unreachable: MySQL 恢复应走 run_mysql_restore 独立分支（请检查代码逻辑）
     dump_empty: 备份文件为空（可能是备份进程中断或磁盘写满），已拒绝操作
+    stat_unknown: 备份产物大小无法确认（读取文件元数据失败），产物已保留，请人工核查后再删除
     dump_size_mismatch: "备份文件大小与登记不一致（登记 %{expected} 字节，实际 %{actual} 字节），可能已被截断或替换，已拒绝操作"
     decrypt_failed: "加密备份解密失败: %{err}（请检查 backup.encryption_key 与轮换旧密钥配置）"
     sqlite_dump_invalid: "备份内容无法解析为有效的 SQLite 脚本: %{err}"
@@ -611,6 +613,7 @@ error:
     archive_not_ready: 该锚点未关联归档对象（delete 模式清理不产生归档）
     archive_object_missing: 归档对象不存在或已被清理
     archive_platform_only: 审计归档属平台合规数据，仅平台管理员可下载
+    archive_overflow: 待归档数据超出单卷上限（512MB），清理已中止且数据保留（fail-closed）；请缩小清理时间窗口，或改用外部归档工具后重试
   report_board:
     not_found: 看板不存在
     name_exists: 同名看板已存在
@@ -686,6 +689,7 @@ error:
     name_duplicate: 租户名称已存在
     not_found: 租户不存在
     status_invalid: "status 必须为 0(正常) 或 1(停用)，当前值: %{value}"
+    status_conflict: 租户状态已被其他操作修改，请刷新后重试
     has_users: "租户内仍有 %{count} 个用户，无法删除"
     platform_protected: 平台根部门不允许通过租户接口操作
     disabled: 租户已被停用，无法登录

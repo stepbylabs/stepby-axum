@@ -44,6 +44,7 @@ error:
     token_failed: Failed to generate token
     process_failed: Data processing failed
     password_encrypt_failed: Password encryption failed
+    secure_random_failed: Secure random generation failed (system RNG unavailable), please retry later
     io_error: System IO error
     cache_auth_failed: Cache authentication failed
     cache_failed: Cache service unavailable, please contact the administrator
@@ -502,6 +503,7 @@ error:
     sqlite3_branch_unreachable: SQLite backup should be handled above; this branch is unreachable (please check code logic)
     mysql_restore_branch_unreachable: MySQL restore should go through run_mysql_restore branch (please check code logic)
     dump_empty: Backup file is empty (the backup process may have been interrupted or the disk was full); operation refused
+    stat_unknown: Backup file size could not be confirmed (metadata read failed); the file has been kept, please review it manually before deleting
     dump_size_mismatch: "Backup file size does not match the recorded size (%{expected} bytes recorded, %{actual} bytes actual); the file may be truncated or replaced, operation refused"
     decrypt_failed: "Failed to decrypt the encrypted backup: %{err} (check backup.encryption_key and the rotation previous key)"
     sqlite_dump_invalid: "Backup content is not a valid SQLite script: %{err}"
@@ -612,6 +614,7 @@ error:
     archive_not_ready: This anchor has no archive object (delete-mode cleanup produces none)
     archive_object_missing: Archive object not found or already removed
     archive_platform_only: Audit archives are platform compliance data, downloadable by platform admins only
+    archive_overflow: Data to archive exceeds the single-volume limit (512MB); cleanup aborted with data retained (fail-closed). Narrow the cleanup time window, or use an external archival tool and retry.
   report_board:
     not_found: Report board not found
     name_exists: A board with the same name already exists
@@ -687,6 +690,7 @@ error:
     name_duplicate: Tenant name already exists
     not_found: Tenant does not exist
     status_invalid: "status must be 0 (active) or 1 (disabled), current value: %{value}"
+    status_conflict: Tenant status has been changed by another operation, please refresh and retry
     has_users: "Tenant still has %{count} user(s), cannot delete"
     platform_protected: Platform root department cannot be modified via tenant API
     disabled: Tenant has been disabled, login denied
