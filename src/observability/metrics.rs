@@ -534,7 +534,16 @@ impl MetricsRegistry {
         // ===== b147 操作录制链路事件 =====
         // 采集面由 `record_recording` 的实际调用决定。三相位各自成组，使"录不进去"
         // 与"回放不通过"在监控上是两件可分的事（同名一个 outcome 会互相淹没）。
-        if let Ok(recording_counters) = self.recording_counters.read() {
+        //
+        // b474：锁中毒必须与同文件其余读点**同口径**（`Err(p) => p.into_inner()` 恢复），
+        // 不得 `if let Ok(..)` 整块跳过——一次 panic 中毒会让 `/metrics` 永久少输出整族
+        // `stepby_recording_*`，Prometheus 侧表现为序列消失（而非报错），运维只能看到
+        // "指标没了"却查不到原因。
+        let recording_counters = match self.recording_counters.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        {
             s.push_str(
                 "# HELP stepby_recording_events_total 操作录制链路事件数（phase,outcome）\n",
             );

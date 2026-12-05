@@ -855,6 +855,15 @@ impl ReportDatasetService {
         // ⚠️ 必须在遍历行**之前**做：此前它挂在 `idx == 0` 分支里，于是"合法但当前 0 行"
         // 的查询（新表、筛选无命中）拿到空 columns ⇒ 设计器字段选择器整块空，
         // 还把空清单当采样结果写进 columns_meta 缓存（批七十五 B4）。
+        // b474：推断失败**不得**折成伪造列名 `col1`。
+        //
+        // 原实现 `.unwrap_or_else(|_| vec!["col1".to_string()])` 把一次纯函数错误
+        // 静默折成"这一列叫 col1"，而该清单紧接着在下方被当作采样结果**持久化写进**
+        // `columns_meta`——错误会被固化成数据库里的错误元数据，设计器字段选择器长期
+        // 按 col1 展示，图表字段映射与真实结果集静默错位，且这一行把错误完全吞掉。
+        //
+        // 修法：探针与推断两条路都失败时，**不写** columns_meta（缓存只接受来自探针
+        // 或成功推断的真实列），本次预览按空列返回并留 WARN 点名数据集。
         let columns = match probe_columns_via_temp_view(
             &self.db,
             &crate::common::dataset_sql::mask_params_as_null(&m.sql_template),
@@ -862,9 +871,18 @@ impl ReportDatasetService {
         .await
         {
             Some(c) => c,
-            None => infer_columns(&m.sql_template, &self.db)
-                .await
-                .unwrap_or_else(|_| vec!["col1".to_string()]),
+            None => match infer_columns(&m.sql_template, &self.db).await {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(
+                        dataset_id = m.dataset_id,
+                        error = %e,
+                        "列推断失败且临时视图探针无结果：本次预览不写 columns_meta（避免把伪列值固化进缓存）"
+                    );
+                    // 空列：调用方据此返回"无列可展示"，而不是伪造成 col1
+                    Vec::new()
+                }
+            },
         };
         let mut out_rows: Vec<serde_json::Value> = Vec::new();
         for row in &rows {
@@ -882,47 +900,68 @@ impl ReportDatasetService {
         }
 
         // 列元数据采样回写（columns_meta 缓存，供设计器）
-        let meta = serde_json::json!({ "columns": columns });
-        // b348：回写前复核模板未变 + update_time CAS。进入时加载数据集快照（本函数开头），
-        // 慢查询期间另一设计者 edit_dataset 换了模板 ⇒ 旧模板采样出的列清单无条件覆盖
-        // 新模板行的 columns_meta（此前按主键无条件整行覆盖）：设计器字段选择器按旧列
-        // 展示，图表字段映射与真实结果集静默错位。模板已变或行被并发更新 ⇒ 放弃回写
-        // （本次试跑结果照常返回；缓存由下一次对新模板的试跑刷新）。
-        let reloaded = ReportDatasetEntity::find_by_id(m.dataset_id)
-            .one(&self.db)
-            .await?
-            .ok_or_else(|| {
-                ServiceError::not_found(&crate::tr!("error.report.dataset_not_found"))
-            })?;
-        let template_unchanged = reloaded.sql_template == m.sql_template;
-        let snapshot_update_time = reloaded.update_time;
-        let mut am: ReportDatasetActiveModel = reloaded.into();
-        am.columns_meta = Set(Some(meta.to_string()));
-        am.update_time = Set(Some(crate::common::datetime::now_naive()));
-        if template_unchanged {
-            let mut upd = ReportDatasetEntity::update_many()
-                .set(am)
-                .filter(ReportDatasetColumn::DatasetId.eq(m.dataset_id));
-            upd = match snapshot_update_time {
-                Some(t) => upd.filter(ReportDatasetColumn::UpdateTime.eq(t)),
-                // 存量行 update_time 为 NULL：`= NULL` 恒假，必须用 IS NULL 保持可比对
-                None => upd.filter(ReportDatasetColumn::UpdateTime.is_null()),
-            };
-            let res = upd.exec(&self.db).await?;
-            if res.rows_affected == 0 {
+        //
+        // b474：**空列不写缓存**。探针与推断双双失败时 `columns` 为空，把 `{"columns":[]}`
+        // 写进缓存等于用"确实没有列"覆盖掉上一份真实列清单——下次打开设计器时字段选择器
+        // 整块空，而正确行为是"这次读不到，保留上一次的已知列"。
+        if !columns.is_empty() {
+            let meta = serde_json::json!({ "columns": columns });
+            // b348：回写前复核模板未变 + update_time CAS。进入时加载数据集快照（本函数开头），
+            // 慢查询期间另一设计者 edit_dataset 换了模板 ⇒ 旧模板采样出的列清单无条件覆盖
+            // 新模板行的 columns_meta（此前按主键无条件整行覆盖）：设计器字段选择器按旧列
+            // 展示，图表字段映射与真实结果集静默错位。模板已变或行被并发更新 ⇒ 放弃回写
+            // （本次试跑结果照常返回；缓存由下一次对新模板的试跑刷新）。
+            let reloaded = ReportDatasetEntity::find_by_id(m.dataset_id)
+                .one(&self.db)
+                .await?
+                .ok_or_else(|| {
+                    ServiceError::not_found(&crate::tr!("error.report.dataset_not_found"))
+                })?;
+            let template_unchanged = reloaded.sql_template == m.sql_template;
+            let snapshot_update_time = reloaded.update_time;
+            let mut am: ReportDatasetActiveModel = reloaded.into();
+            am.columns_meta = Set(Some(meta.to_string()));
+            am.update_time = Set(Some(crate::common::datetime::now_naive()));
+            if template_unchanged {
+                let mut upd = ReportDatasetEntity::update_many()
+                    .set(am)
+                    .filter(ReportDatasetColumn::DatasetId.eq(m.dataset_id));
+                upd = match snapshot_update_time {
+                    Some(t) => upd.filter(ReportDatasetColumn::UpdateTime.eq(t)),
+                    // 存量行 update_time 为 NULL：`= NULL` 恒假，必须用 IS NULL 保持可比对
+                    None => upd.filter(ReportDatasetColumn::UpdateTime.is_null()),
+                };
+                let res = upd.exec(&self.db).await?;
+                if res.rows_affected == 0 {
+                    tracing::info!(
+                        dataset_id = m.dataset_id,
+                        "columns_meta 回写 CAS 落空：模板已被并发更新（旧采样结果不覆盖）"
+                    );
+                }
+            } else {
                 tracing::info!(
                     dataset_id = m.dataset_id,
-                    "columns_meta 回写 CAS 落空：模板已被并发更新（旧采样结果不覆盖）"
+                    "columns_meta 回写放弃：模板在试跑期间被并发更新（旧采样结果不覆盖新模板行）"
                 );
             }
         } else {
+            // 空列（b474）：不写缓存，保留上一次已知列；本次预览照常返回空列
             tracing::info!(
                 dataset_id = m.dataset_id,
-                "columns_meta 回写放弃：模板在试跑期间被并发更新（旧采样结果不覆盖新模板行）"
+                "columns_meta 回写放弃：本次探针与推断均为空列（不覆盖已有缓存）"
             );
         }
 
-        let truncated = out_rows.len() as u64 >= PREVIEW_ROW_LIMIT;
+        // b474：**截断判定要看"是否真的还有下一条"**，不能用 `>= PREVIEW_ROW_LIMIT`。
+        //
+        // SQL 端是 `LIMIT {PREVIEW_ROW_LIMIT}`，恰好取满 N 行时有两种可能：确实只有 N 行
+        // （未截断）或还有更多（截断）。用 `>= N` 判定会把前者误报成"结果被截断"，
+        // 用户按提示去翻页却发现一条不少。与 `storage/local.rs`（b373）已纠正的口径统一：
+        // 多取一行（`LIMIT N+1`）才能区分——这里改由**查询端多取一行**再据此裁掉。
+        let truncated = out_rows.len() as u64 > PREVIEW_ROW_LIMIT;
+        if truncated {
+            out_rows.truncate(PREVIEW_ROW_LIMIT as usize);
+        }
         Ok(DatasetPreviewVo {
             columns,
             rows: out_rows,
@@ -1603,9 +1642,13 @@ fn dataset_in_use_error(blockers: Vec<(String, Vec<String>)>) -> Option<ServiceE
 /// 收成一个具名函数是为了让形状锁能按"变量绑定"判定：追加点写成
 /// `format!("{sql_bound} LIMIT …")` 这种直接拼接时，锁会红（见
 /// `dataset_sql_append_lock_catches_synthetic_unnormalized_append`）。
+/// 试跑语句追加的硬顶。
+///
+/// b474：**多取一行**（`LIMIT N+1`）——`LIMIT N` 取满 N 行时无法区分"恰好 N 行"
+/// 与"还有更多"。多取的那一行只用于判 `truncated`，返回前裁掉（见试跑函数尾部）。
 fn preview_limited_sql(sql_bound: &str) -> String {
     let body = crate::common::dataset_sql::strip_trailing_semicolon(sql_bound);
-    format!("{body} LIMIT {PREVIEW_ROW_LIMIT}")
+    format!("{body} LIMIT {}", PREVIEW_ROW_LIMIT + 1)
 }
 
 /// 把 `:name` 命名占位符替换为方言占位符并生成绑定值
@@ -1790,11 +1833,18 @@ async fn probe_columns_via_temp_view(
             return None;
         }
     };
-    if txn
+    if let Err(e) = txn
         .execute_raw(sea_orm::Statement::from_string(backend, create_sql))
         .await
-        .is_err()
     {
+        // b474：与上方事务开启失败**同口径**留痕。此前这条臂直接 `return None` 无日志，
+        // 运维侧无法区分"数据库坏了/权限不足"与"模板确实没有列"——而同函数其它失败臂
+        // （读列失败、0 列）都留 WARN，唯独最可能代表基础设施故障的这一条静默。
+        // 清理：`create_sql` 失败时临时对象未建立，无需 DROP；事务随 drop 回滚。
+        tracing::warn!(
+            "列元数据探针建临时视图失败（回退词法推断；backend={:?}）: {e}",
+            backend
+        );
         return None;
     }
     let rows = txn
@@ -2063,20 +2113,31 @@ mod tests {
         }
     }
 
-    /// helper 的行为锁：分号被剥、硬顶恒为 `PREVIEW_ROW_LIMIT`、无分号模板正文不被吞。
+    /// helper 的行为锁：分号被剥、硬顶恒为 `PREVIEW_ROW_LIMIT + 1`（多取一行判截断）、
+    /// 无分号模板正文不被吞。
+    ///
+    /// b474：多取一行是"恰好 N 行不误报截断"的唯一可证伪做法——`LIMIT N` 取满 N 行时
+    /// 无法区分"刚好 N 行"与"还有更多"。这里把 `+ 1` 钉住，并用一条反例证明
+    /// `LIMIT 100` 的老写法确实做不到。
     #[test]
     fn preview_limited_sql_keeps_the_hard_cap_inside_the_statement_body() {
+        let cap = PREVIEW_ROW_LIMIT + 1;
         assert_eq!(
             preview_limited_sql("SELECT user_id FROM sys_user WHERE status = ?;"),
-            "SELECT user_id FROM sys_user WHERE status = ? LIMIT 100"
+            format!("SELECT user_id FROM sys_user WHERE status = ? LIMIT {cap}")
         );
         assert_eq!(
             preview_limited_sql("SELECT user_id FROM sys_user"),
-            "SELECT user_id FROM sys_user LIMIT 100"
+            format!("SELECT user_id FROM sys_user LIMIT {cap}")
         );
         assert!(
-            preview_limited_sql("SELECT 1;").ends_with(&format!("LIMIT {PREVIEW_ROW_LIMIT}")),
+            preview_limited_sql("SELECT 1;").ends_with(&format!("LIMIT {cap}")),
             "硬顶常量必须真的落到语句尾部"
+        );
+        // 反例：老写法 `LIMIT PREVIEW_ROW_LIMIT` 取满时无法判截断
+        assert!(
+            !preview_limited_sql("SELECT 1").ends_with(&format!("LIMIT {PREVIEW_ROW_LIMIT}")),
+            "必须是 LIMIT N+1（多取一行），否则恰好 N 行会被误报成截断"
         );
     }
 

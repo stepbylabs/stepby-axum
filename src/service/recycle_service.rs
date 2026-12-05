@@ -1063,7 +1063,21 @@ async fn parent_still_deleted<C: ConnectionTrait>(
             let flag = raw_cell::optional_str(row, "d")
                 .map_err(|e| ServiceError::internal("读取上级删除态失败").with_source(e))?
                 .unwrap_or_default();
-            Ok(flag != "0")
+            // b474：判据必须与**回收站自身的"在回收站"口径**一致，即本文件列表/恢复
+            // 用的 `del_flag <> '0'`（见模块头 §5 与 `list`）。
+            //
+            // 原实现 `Ok(flag != "0")` 的问题在 **NULL**：`raw_cell::optional_str` 对
+            // NULL 返回 `None`，`unwrap_or_default()` 拿到 `""`，`"" != "0"` 恒真 ⇒
+            // 把 `del_flag IS NULL` 的存活行判成"上级已删"。而列表的 `del_flag <> '0'`
+            // 在 SQL 三值逻辑下对 NULL 求值为 NULL（不匹配）⇒ NULL 行**不在**回收站里。
+            // 于是"不在回收站里的上级"被判成"仍在回收站"，其子记录一律拒绝恢复，
+            // 用户永远恢复不出来、且无任何可归因信号（`common/alive.rs` 已确认 NULL
+            // 存活行真实存在）。
+            //
+            // 修法：空串 / `'0'` ⇒ 存活（`false`）；其余（`sys_*` 的 `'2'`、`flow_*` /
+            // `report_*` 的 `'1'`）⇒ 仍在删除态（`true`）。两种软删字面量都对。
+            let alive = flag.is_empty() || flag == "0";
+            Ok(!alive)
         }
     }
 }
@@ -1085,7 +1099,12 @@ async fn value_in_use<C: ConnectionTrait>(
         format!("SELECT {} AS p FROM {}", meta.pk, meta.table),
     );
     let col_ph = binder.bind_str(value);
-    let mut where_sql = format!(" WHERE {col} = {col_ph} AND del_flag = '0'");
+    // b474：唯一键「是否被占用」必须与**回收站自身的存活口径**一致：本文件列表/恢复
+    // 一律用 `del_flag <> '0'` 表示"在回收站"，故存活 = `del_flag IS NULL OR del_flag = '0'`。
+    // 原实现 `del_flag = '0'` 把 `del_flag IS NULL` 的存活行排除在"占用"之外 ⇒
+    // 一个被 NULL-del_flag 存活行占着的唯一键被判成空闲，恢复另一条同键记录即可落库
+    // （无唯一索引 ⇒ 静默脏数据；有索引 ⇒ 用户不可理解的 500）。
+    let mut where_sql = format!(" WHERE {col} = {col_ph} AND (del_flag IS NULL OR del_flag = '0')");
     if !tenant_col.is_empty() {
         where_sql.push_str(&format!(
             " AND {tenant_col} = {}",
@@ -3030,6 +3049,104 @@ mod tests {
             .await
             .expect("恢复失败");
         assert_eq!(report2.restored, 0, "上级行不存在时同样不得恢复");
+    }
+
+    /// b474：**NULL `del_flag` 的上级行必须被当作"存活"**。
+    ///
+    /// 原实现 `Ok(flag != "0")` 把 `del_flag IS NULL` 判成"上级已删"（`optional_str`
+    /// 对 NULL 返回 None，`unwrap_or_default()` 得到 `""`，`"" != "0"` 恒真），
+    /// 而列表的 `del_flag <> '0'` 对 NULL 求值为 NULL（不匹配）⇒ NULL 行**不在**回收站。
+    /// 于是"不在回收站里的上级"被判成"仍在回收站"，其子记录永远恢复不出来。
+    ///
+    /// 反向控制：同一夹具下把父行 `del_flag` 改成 `'2'`（真在回收站）时**必须**拒绝恢复，
+    /// 否则本判据会退化成"任何情况都恢复"的恒真绿。
+    #[tokio::test]
+    async fn restore_treats_null_del_flag_parent_as_alive() {
+        let db = migrated().await;
+        // 父行 del_flag = NULL（存量存活行）——直接写 NULL 绕过默认值 '0'
+        exec(
+            &db,
+            "INSERT INTO sys_dept (dept_id, parent_id, dept_name, del_flag, tenant_id) \
+                   VALUES (91041, 0, 'b474NULL父', NULL, 0)"
+                .to_string(),
+        )
+        .await;
+        // 子行在回收站（del_flag='2'）
+        exec(
+            &db,
+            "INSERT INTO sys_dept (dept_id, parent_id, dept_name, del_flag, tenant_id) \
+                   VALUES (91042, 91041, 'b474子', '2', 0)"
+                .to_string(),
+        )
+        .await;
+
+        let report = restore(&db, "sys_dept", None, &[91042], "tester")
+            .await
+            .expect("恢复失败");
+        assert_eq!(
+            report.restored, 1,
+            "NULL del_flag 的上级是存活行（不在回收站里），子行必须能恢复：{:?}",
+            report.skipped
+        );
+
+        // 反向控制：把父行真正软删（'2'）后，同结构的子行必须被拒绝
+        exec(
+            &db,
+            "UPDATE sys_dept SET del_flag = '2' WHERE dept_id = 91041".to_string(),
+        )
+        .await;
+        exec(
+            &db,
+            "UPDATE sys_dept SET del_flag = '2' WHERE dept_id = 91042".to_string(),
+        )
+        .await;
+        let report2 = restore(&db, "sys_dept", None, &[91042], "tester")
+            .await
+            .expect("恢复失败");
+        assert_eq!(
+            report2.restored, 0,
+            "上级真在回收站时必须拒绝（否则本判据恒真）"
+        );
+    }
+
+    /// b474：唯一键占用判定必须把 `del_flag IS NULL` 的存活行算作"占用"。
+    ///
+    /// 原实现 `del_flag = '0'` 漏掉 NULL 存活行 ⇒ 判成空闲后恢复同键记录即落库重复值。
+    #[tokio::test]
+    async fn unique_key_occupancy_counts_null_del_flag_rows() {
+        let db = migrated().await;
+        // 存活行（NULL del_flag）占着 role_key = 'b474uk'
+        exec(
+            &db,
+            "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, status, del_flag, tenant_id) \
+                   VALUES (91051, 'b474占位', 'b474uk', 1, '0', NULL, 0)"
+                .to_string(),
+        )
+        .await;
+        // 回收站里另一行，恢复时会被改回同名键 'b474uk'（原名存于 _deleted_ 后缀前）
+        exec(
+            &db,
+            "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, status, del_flag, tenant_id) \
+                   VALUES (91052, 'b474回收站', 'b474uk_deleted_91052', 1, '0', '2', 0)"
+                .to_string(),
+        )
+        .await;
+
+        let report = restore(&db, "sys_role", None, &[91052], "tester")
+            .await
+            .expect("恢复失败");
+        assert_eq!(
+            report.restored, 0,
+            "唯一键被 NULL 存活行占着 ⇒ 不得恢复（否则写入重复 role_key）"
+        );
+        assert_eq!(report.skipped.len(), 1);
+        assert!(
+            report.skipped[0].reason.to_lowercase().contains("unique")
+                || report.skipped[0].reason.contains("唯一")
+                || report.skipped[0].reason.contains("占用"),
+            "跳过原因必须说清是唯一键冲突：{}",
+            report.skipped[0].reason
+        );
     }
 
     /// 租户隔离：`scope=Some(t)` 读不到他租行，也写不动他租行（读侧与写侧同一谓词）。

@@ -135,7 +135,17 @@ pub async fn ak_sign_middleware(
 ) -> Result<Response, AppError> {
     let started = Instant::now();
     let (mut parts, body) = req.into_parts();
-    let path = parts.uri.path().to_string();
+    // b474：指标标签必须用 `MatchedPath` 归一化，**不得**用原始请求路径。
+    //
+    // 与 `observability/mod.rs:63`（b355）同一条纪律：未命中路由/任意随机路径的每次探测
+    // 都会在 `ak_durations`（无 TTL 的 HashMap）与 Prometheus 里创建一条新序列 ⇒ 无界基数。
+    // AK 路由虽然当前只有 `/open/v1/profile` 一条，但指标键必须结构上有界——否则新增
+    // 开放路由或匹配到变体路径时，扫描器就能把进程内存与指标端点一起撑爆。
+    // 缺失 `MatchedPath`（fallback / 未命中）⇒ 折叠成常量，保留总量与状态码口径。
+    let path = match parts.extensions.get::<axum::extract::MatchedPath>() {
+        Some(m) => m.as_str().to_string(),
+        None => "unmatched".to_string(),
+    };
 
     // 统一出口：无论成败都记录（总量 / 耗时 / 失败原因）组件指标
     let result = verify_and_inject(&state, &mut parts, body).await;

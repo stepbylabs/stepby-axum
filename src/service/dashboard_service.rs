@@ -543,9 +543,25 @@ async fn count_online_sessions(state: &Arc<AppState>, tenant_scope: Option<i64>)
 
     let store = state.store.clone();
     // 截断版扫描（保持原 scan_keys 上限 5000 与截断语义——仅读展示，S3 允许截断）
-    let keys = resolve_read(Item::OnlineScan, store.scan("online:*", Some(5000)).await)?;
+    //
+    // b474：**触到扫描上限必须留痕**。`scan` 只返回前 N 个 key，不回传"是否被截断"；
+    // 超过 5000 时 `keys.len()` 会安静地停在 5000，与"真实就是 5000 人在线"不可区分
+    // （同文件 538-540 的注释刚批评过"把取不到说成 0"这一族）。用 `ONLINE_SCAN_CAP`
+    // 命中即打 WARN，让运维知道这一格是下限而非事实。
+    const ONLINE_SCAN_CAP: usize = 5000;
+    let keys = resolve_read(
+        Item::OnlineScan,
+        store.scan("online:*", Some(ONLINE_SCAN_CAP)).await,
+    )?;
     if keys.is_empty() {
         return Some(0);
+    }
+    if keys.len() >= ONLINE_SCAN_CAP {
+        tracing::warn!(
+            scanned = keys.len(),
+            cap = ONLINE_SCAN_CAP,
+            "在线会话数达到扫描上限：本格显示的是下限而非真实在线数"
+        );
     }
     let Some(operator_tid) = tenant_scope else {
         return Some(keys.len() as i64);
