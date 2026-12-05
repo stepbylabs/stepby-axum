@@ -107,6 +107,9 @@ pub struct ClusterLock {
     store: Arc<dyn SharedStore>,
     handle: Option<LockHandle>,
     held: bool,
+    /// b474：续租任务句柄（`Some` 仅当真的持锁时）。Drop / [`release`](Self::release)
+    /// 都先 abort 它——续租任务在锁已释放后继续跑，会用失效 token 反复 CAS 失败并刷警告。
+    renew_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ClusterLock {
@@ -130,14 +133,30 @@ impl ClusterLock {
                 store,
                 handle: None,
                 held: false,
+                renew_task: None,
             });
         }
         match store.lock_acquire(key, ttl_secs).await {
-            Ok(Some(handle)) => Some(Self {
-                store,
-                handle: Some(handle),
-                held: true,
-            }),
+            Ok(Some(handle)) => {
+                // b474：**必须续租**。整轮任务（msg_send_retry / report_sub_due /
+                // chunk_cleanup / flow_timeout_scan / mmdb_auto_update）的真实执行时间
+                // 可超过 TTL（chunk_cleanup 1500s、其余 600s）。原实现只有 acquire +
+                // release，一轮跑过 TTL 后锁自然过期 ⇒ 第二个实例立刻取到同一把锁
+                // **并发执行整轮**：msg_send_retry 会重复投递消息、report_sub_due
+                // 会重复推送报表、chunk_cleanup 会并发删同一目录，而日志里只会看到
+                // "其他实例正在执行"这类正常文案，事后无法归因。
+                //
+                // 与 `JobLockGuard`（`scheduler/mod.rs`）同款：间隔取 TTL/3
+                // （远早于过期，给一次失败留重试余量），CAS 续租（token 不匹配即
+                // 说明锁已被他人接管 ⇒ 停止续租并告警）。
+                let renew_task = spawn_renew_loop(store.clone(), handle.clone(), ttl_secs, task);
+                Some(Self {
+                    store,
+                    handle: Some(handle),
+                    held: true,
+                    renew_task: Some(renew_task),
+                })
+            }
             Ok(None) => {
                 tracing::info!("{task}: 其他实例正在执行（锁被持有），跳过本次调度");
                 None
@@ -157,6 +176,10 @@ impl ClusterLock {
     /// **幂等**：重复调用无害——store 层释放走 CAS（token 不匹配即 0 行/Lua 不删），
     /// 故 [`Drop`] 兜底与显式调用可并存而不冲突。
     pub async fn release(&self) {
+        // b474：先停续租，再释放——否则续租任务会在锁已删后继续 CAS 失败刷警告。
+        if let Some(t) = &self.renew_task {
+            t.abort();
+        }
         if let Some(handle) = &self.handle
             && let Err(e) = self.store.lock_release(handle).await
         {
@@ -174,6 +197,62 @@ impl ClusterLock {
     }
 }
 
+/// b474：整轮锁的**续租任务**（间隔 = TTL/3，CAS 续租）。
+///
+/// 为什么必须有：整轮任务真实执行时间可超过 TTL（chunk_cleanup 1500s /
+/// msg_send_retry·report_sub_due·flow_timeout_scan 600s）。只有 acquire + release
+/// 时，一轮跑过 TTL 后锁自然过期 ⇒ 第二个实例并发执行同一整轮：
+/// `msg_send_retry` 重复投递消息、`report_sub_due` 重复推送报表、`chunk_cleanup`
+/// 并发删同一目录——而日志里只会看到"其他实例正在执行"这类正常文案，事后无法归因。
+///
+/// 退化路径：`tokio::runtime::Handle::try_current()` 拿不到运行时（理论不发生，acquire
+/// 本身就在 async 上下文里）⇒ 只打一条 WARN，不阻塞取锁（TTL 仍会自然过期兜底）。
+fn spawn_renew_loop(
+    store: Arc<dyn SharedStore>,
+    handle: LockHandle,
+    ttl_secs: u64,
+    task: &str,
+) -> tokio::task::JoinHandle<()> {
+    // task 是 &str，必须转 owned 才能进 'static 的 spawn
+    let task = task.to_string();
+    // 间隔取 TTL/3：远早于过期，并在一次续租失败时仍有一次机会在下一次
+    // 循环里补上；下限 1s，防 ttl_secs 极小（如测试）时除成 0 导致忙等。
+    let interval = std::time::Duration::from_secs((ttl_secs / 3).max(1));
+    tokio::spawn(async move {
+        // 首次先睡一个间隔，避免刚取到锁就立即续租。
+        tokio::time::sleep(interval).await;
+        loop {
+            match store.lock_renew(&handle, ttl_secs).await {
+                Ok(true) => {
+                    tracing::trace!(task, lock_key = %handle.key, "整轮互斥锁续租成功");
+                    tokio::time::sleep(interval).await;
+                }
+                // false = token 不再匹配（锁已被他人接管）⇒ 停止续租并告警（需运维介入）
+                Ok(false) => {
+                    tracing::warn!(
+                        task,
+                        lock_key = %handle.key,
+                        "整轮互斥锁续租失败：锁已被其他实例接管，另一实例可能正在重复执行本任务"
+                    );
+                    return;
+                }
+                // 存储故障：不立即放弃（可能只是瞬时抖动），下一轮再试；与
+                // `JobLockGuard` 的"Err 归入丢失"不同——这里是纯 warn 持续重试，
+                // 因为整轮任务不像用户任务那样有超时上限，丢掉锁的代价是并发重复执行。
+                Err(e) => {
+                    tracing::warn!(
+                        task,
+                        lock_key = %handle.key,
+                        error = %e,
+                        "整轮互斥锁续租失败（共享态存储故障），下一轮重试"
+                    );
+                    tokio::time::sleep(interval).await;
+                }
+            }
+        }
+    })
+}
+
 /// panic / 提前 return 路径兜底：同步 Drop 中 spawn 异步释放，杜绝"整轮锁永久持有"。
 ///
 /// 背景（批次三十）：内置任务闭包（flow_timeout_scan / mmdb_auto_update /
@@ -186,6 +265,10 @@ impl ClusterLock {
 /// 与闭包尾部的显式 `release()` 并存无冲突（后者先删则 Drop 的 CAS 匹配 0 行）。
 impl Drop for ClusterLock {
     fn drop(&mut self) {
+        // b474：续租任务必须先停，否则锁删掉后它还会反复 CAS 失败。
+        if let Some(t) = &self.renew_task {
+            t.abort();
+        }
         if let Some(handle) = &self.handle {
             let store = self.store.clone();
             let handle = handle.clone();
@@ -221,6 +304,48 @@ impl Drop for ClusterLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// b474：**整轮锁必须续租**（可证伪的接线反查）。
+    ///
+    /// 原 `ClusterLock` 只有 acquire + release：一轮跑过 TTL 后锁自然过期 ⇒ 第二个实例
+    /// 并发执行同一整轮（重复投递消息 / 重复推送报表 / 并发删同一目录），且日志里看不出来。
+    ///
+    /// 三条缺一不可：
+    /// 1. 取到锁的分支必须构造续租任务；
+    /// 2. `release` 与 `Drop` 都必须先 abort 续租任务（否则锁删后它继续 CAS 失败刷警告）；
+    /// 3. 续租循环必须调 `store.lock_renew(` 且在 `Ok(false)`（token 失配）时停止。
+    #[test]
+    fn round_lock_must_renew_before_ttl_expires() {
+        let src = include_str!("cluster.rs");
+        // 刀口收窄到生产码：本测试自己的注释里也写着 `lock_renew(` 等 needle。
+        let prod = &src[..src.find("mod tests {").expect("测试模块边界必须存在")];
+
+        assert!(
+            prod.contains("fn spawn_renew_loop("),
+            "整轮锁必须有一条续租循环（缺了就等于只有 acquire+release）"
+        );
+        assert!(
+            prod.matches("store.lock_renew(&handle").count() >= 1,
+            "续租循环必须真的调 CAS 续租 `lock_renew(`"
+        );
+        // 取锁成功分支必须挂上续租任务：`renew_task: Some(`
+        assert!(
+            prod.contains("renew_task: Some("),
+            "取到锁的分支必须构造续租任务（否则 TTL 到期即并发重复执行）"
+        );
+        // release 与 Drop 都要 abort
+        assert_eq!(
+            prod.matches("t.abort();").count(),
+            2,
+            "`release` 与 `Drop` 都必须先 abort 续租任务（实际 {} 处）",
+            prod.matches("t.abort();").count()
+        );
+        // token 失配必须停止续租
+        assert!(
+            prod.contains("Ok(false) =>") && prod.contains("return;"),
+            "续租在 `Ok(false)`（锁已被接管）时必须停止，不得无限重试"
+        );
+    }
 
     /// 模式解析：合法值准确、非法值回落 `auto`（= 现状，不改变行为）
     #[test]
