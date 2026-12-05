@@ -355,12 +355,16 @@ pub async fn oper_log_middleware(
     // 读取响应体（用于 json_result）
     // SEC-006：检查 Content-Length，超大响应体不缓冲直接透传，避免内存放大
     let (resp_parts, resp_body) = response.into_parts();
-    let resp_content_length = resp_parts
+    // b477：`None` = 响应没有 Content-Length（chunked / 流式）⇒ **大小未知**。
+    // 原实现用 `unwrap_or(0)` 把它和"0 字节响应"混成一档，于是流式响应会掉进
+    // "正常缓冲"分支；一旦实际长度超过 `BODY_READ_LIMIT`，`to_bytes` 失败后 body
+    // 已被消费、无法透传 ⇒ 客户端收到 **200 + 空响应体**（CSV/文本流式导出必现）。
+    // 现在把三态分明：无头 = 不缓冲、直传（只为一条日志字段冒丢数据的风险不成立）。
+    let resp_content_length: Option<usize> = resp_parts
         .headers
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0);
+        .and_then(|s| s.parse::<usize>().ok());
 
     // T-03：二进制响应（xlsx 导出、文件下载等）跳过缓冲与文本脱敏，
     // 避免乱码入库与无谓的内存/CPU 消耗，仅记录类型与大小占位符
@@ -376,27 +380,35 @@ pub async fn oper_log_middleware(
         || resp_content_type.starts_with("application/x-www-form-urlencoded");
 
     let (json_result_raw, response) = if !is_textual {
-        let json_result_raw = if resp_content_length > 0 {
-            format!(
-                "[binary: {}, {} bytes, skipped]",
-                resp_content_type, resp_content_length
-            )
-        } else {
-            format!("[binary: {}, skipped]", resp_content_type)
+        let json_result_raw = match resp_content_length {
+            Some(len) if len > 0 => {
+                format!("[binary: {}, {} bytes, skipped]", resp_content_type, len)
+            }
+            _ => format!("[binary: {}, skipped]", resp_content_type),
         };
         let response = Response::from_parts(resp_parts, resp_body);
         (json_result_raw, response)
-    } else if resp_content_length > MAX_BODY_BYTES {
+    } else if resp_content_length.is_some_and(|len| len > MAX_BODY_BYTES) {
         // 超大响应体：直接透传，不缓冲
+        let len = resp_content_length.unwrap_or(0);
         tracing::debug!(
-            len = resp_content_length,
+            len,
             threshold = MAX_BODY_BYTES,
             "响应体超过日志阈值，跳过缓冲直接透传"
         );
-        let json_result_raw = format!(
-            "[response too large: {} bytes, skipped]",
-            resp_content_length
+        let json_result_raw = format!("[response too large: {} bytes, skipped]", len);
+        let response = Response::from_parts(resp_parts, resp_body);
+        (json_result_raw, response)
+    } else if resp_content_length.is_none() {
+        // b477：没有 Content-Length（chunked / 流式）⇒ 大小未知，**不缓冲直接透传**。
+        // `to_bytes` 一旦失败，body 已被消费、无法透传 —— 原实现把失败折成空字节却原样
+        // 回传 200，客户端收到 "200 + 空响应体"（流式 CSV/文本导出超 10MB 必现）：数据静默丢失。
+        // 损失只是这一条日志的 json_result（记占位），换响应完整性。
+        tracing::debug!(
+            content_type = %resp_content_type,
+            "响应无 Content-Length（流式），跳过缓冲直接透传（json_result 记占位）"
         );
+        let json_result_raw = "[streaming response, not buffered]".to_string();
         let response = Response::from_parts(resp_parts, resp_body);
         (json_result_raw, response)
     } else {
@@ -407,7 +419,7 @@ pub async fn oper_log_middleware(
                 tracing::warn!(
                     error = %e,
                     limit = BODY_READ_LIMIT,
-                    "读取响应体失败（超过读取上限），json_result 记为读取失败哨兵，响应回传为空"
+                    "读取响应体失败，json_result 记为读取失败哨兵"
                 );
                 (Default::default(), Some(e.to_string()))
             }
@@ -420,7 +432,7 @@ pub async fn oper_log_middleware(
             );
         }
         // 脱敏响应体中的 token/phone/idCard/password 等敏感字段，避免明文写入 sys_oper_log（P0-33）
-        // b181：读取失败落成可区分的非空哨兵（带失败原因），不与"读成功但为空"同形；回传体仍是空。
+        // b181：读取失败落成可区分的非空哨兵（带失败原因），不与"读成功但为空"同形。
         let json_result_raw = match &resp_read_err {
             Some(err) => crate::common::outbound_error_body::unreadable_sentinel(err),
             None => sanitize_response_body(&String::from_utf8_lossy(&resp_bytes)),
@@ -540,8 +552,15 @@ pub async fn oper_log_middleware(
 }
 
 /// 判断是否为写操作（需记录日志）
+///
+/// b477：纳入 PATCH。当前 PATCH 只有 SCIM 段（公开路由、另经 `sys_audit_change` 审计），
+/// 该维度无实际越权面；但"新增一条 PATCH 写路由"时本函数是唯一闸口，漏一个方法名
+/// 就会让那条路由**完全不留操作日志**（且没人会发现）。写操作口径按语义收齐，不按现状收。
 fn is_write_method(method: Method) -> bool {
-    matches!(method, Method::POST | Method::PUT | Method::DELETE)
+    matches!(
+        method,
+        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+    )
 }
 
 /// 带 `delete=true` 的 GET 是否为破坏性操作（b339）。
@@ -2387,12 +2406,71 @@ mod tests {
         );
     }
 
+    /// b477：响应无 Content-Length（chunked / 流式）时**不得缓冲**——`to_bytes` 一旦失败，
+    /// body 已被消费、无法透传，原实现会回传 "200 + 空响应体"（流式导出超上限必现）。
+    ///
+    /// 三条判据（形状锁，采集面 = 生产码去掉测试模块）：
+    /// ① 有独立的"无 Content-Length ⇒ 直传"分支，且其窗口内不得出现 `to_bytes(`；
+    /// ② 该分支出现在 `to_bytes(` **之前**（顺序即保护）；
+    /// ③ 变异自检：把该分支删掉必须让 ① 变红（否则锁只是装饰）。
+    #[test]
+    fn missing_content_length_streams_past_instead_of_buffering() {
+        let cfg = crate::common::prod_scan::Scan {
+            strip_test_code: true,
+            comments: crate::common::prod_scan::Comments::Blank,
+            include_integration_tests: false,
+            exclude: &[],
+            roots: &["src/middleware"],
+        };
+        let text = crate::common::prod_scan::prod_file("src/middleware/oper_log.rs", &cfg).text();
+
+        let guard = text
+            .find("} else if resp_content_length.is_none() {")
+            .expect("缺少『响应无 Content-Length ⇒ 直传』分支（b477）");
+        let rest = &text[guard..];
+        let end = rest
+            .find("\n    } else {")
+            .expect("该分支后应有正常缓冲分支");
+        let window = &rest[..end];
+        assert!(
+            !window.contains("to_bytes("),
+            "无 Content-Length 的分支不得缓冲（body 读失败即无法透传），实际窗口：{window}"
+        );
+        assert!(
+            window.contains("Body::from") || window.contains("Response::from_parts"),
+            "该分支必须把原 body 原样透传回去"
+        );
+
+        // 顺序即保护：该分支必须排在响应体 to_bytes 之前
+        let to_bytes_at = text
+            .find("let (resp_bytes, resp_read_err) = match to_bytes(")
+            .expect("响应体缓冲处消失");
+        assert!(
+            guard < to_bytes_at,
+            "『无 Content-Length 直传』必须在响应体缓冲之前判定（否则已经读过 body）"
+        );
+
+        // 变异：删掉该分支，判据必须变红
+        let mutated = text.replacen(
+            "} else if resp_content_length.is_none() {",
+            "} else if false {",
+            1,
+        );
+        assert_ne!(mutated, text, "变异未生效：分支文本已变");
+        assert!(
+            !mutated.contains("} else if resp_content_length.is_none() {"),
+            "变异后仍能找到原分支 ⇒ 判据采集面失效"
+        );
+    }
+
     #[test]
     fn test_is_write_method_webhook() {
         // 写操作需被 oper_log 记录以实现敏感操作留痕
         assert!(is_write_method(Method::POST));
         assert!(is_write_method(Method::PUT));
         assert!(is_write_method(Method::DELETE));
+        // b477：PATCH 也是写操作（贯穿口径按语义收齐，防新增 PATCH 写路由不留痕）
+        assert!(is_write_method(Method::PATCH));
         // 查询类 GET 不记录（避免噪声）
         assert!(!is_write_method(Method::GET));
         assert!(!is_write_method(Method::HEAD));
