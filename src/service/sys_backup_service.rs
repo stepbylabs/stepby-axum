@@ -1226,23 +1226,46 @@ impl SysBackupService {
         // 执行备份子进程
         let mut result = self.run_backup_process(kind, &db_url, &file_path).await;
 
-        // 异步获取文件大小，避免阻塞 worker
-        let file_size = {
+        // 异步获取文件大小，避免阻塞 worker。
+        // b475：三态收集——读取失败（spawn join 失败 / metadata Err）时**不能折成 0**：
+        // 0 会让下方 `file_size <= 0` 分支把"产物状态未知"误判为"产物为空"，从而删掉
+        // 一份可能完整、可恢复的备份（状态落库 failed + remove_partial_backup）。
+        // metadata 失败只意味着此刻 stat 不出（权限/竞态删除/句柄问题），产物本身
+        // 是子进程退出码 0 写出来的——按"未知"处理：不判空、不加密（加密以 size>0
+        // 为前提，保持跳过）、不清理，error_msg 如实写明原因，交人工核查。
+        #[derive(PartialEq)]
+        enum ProductSize {
+            /// metadata 成功读取到的字节数
+            Measured(i64),
+            /// metadata 失败：产物状态未知（不参与空产物判定与加密）
+            Unknown(String),
+        }
+        let collected_size = {
             let fp = file_path.clone();
             match tokio::task::spawn_blocking(move || std::fs::metadata(fp)).await {
-                Ok(Ok(m)) => m.len() as i64,
-                _ => 0,
+                Ok(Ok(m)) => ProductSize::Measured(m.len() as i64),
+                Ok(Err(e)) => ProductSize::Unknown(format!("metadata: {e}")),
+                Err(e) => ProductSize::Unknown(format!("spawn_blocking join: {e}")),
             }
+        };
+        let file_size = match &collected_size {
+            ProductSize::Measured(v) => *v,
+            ProductSize::Unknown(_) => 0,
         };
 
         // b395：加密钩子在"产物非空判定"之后、状态落库之前——off 模式逐字节等价
         // （只是多一次 metadata 读取）；aes256gcm 模式把产物整块加密（原子替换），
         // file_size 记**密文**大小（与磁盘事实一致，下载/恢复的体积校验都以它为基准）。
         // 加密失败（Err）归入下方 failed 分支：状态记 failed + 明文产物走唯一清理出口。
-        let encrypt_result = match &result {
-            Ok(()) if file_size > 0 => Some(self.encrypt_backup_file_if_enabled(&file_path).await),
+        // b475：metadata 未知时不加密（加密以 size>0 为前提），但**不**走失败分支——
+        // 产物状态未知 ≠ 产物为空/损坏。
+        let encrypt_result = match (&result, &collected_size) {
+            (Ok(()), ProductSize::Measured(v)) if *v > 0 => {
+                Some(self.encrypt_backup_file_if_enabled(&file_path).await)
+            }
             _ => None,
         };
+        let mut metadata_unknown_error: Option<String> = None;
         let file_size = match encrypt_result {
             Some(Ok(new_size)) => new_size,
             Some(Err(e)) => {
@@ -1252,13 +1275,24 @@ impl SysBackupService {
             }
             None => file_size,
         };
+        // metadata 未知且子进程本身成功：结果不能记 success（file_size=0 会污染
+        // 体积校验与轮转），也不删产物——error_msg 写明原因，人工核查后处置。
+        if let (Ok(()), ProductSize::Unknown(why)) = (&result, &collected_size) {
+            metadata_unknown_error = Some(format!(
+                "{}: {}",
+                crate::tr!("error.backup.stat_unknown"),
+                why
+            ));
+        }
 
         let (status, error_msg) = match result {
             // 退出码 0 但产物为空 ⇒ 不能记成功：这样的"备份"既不可恢复也不可下载，
             // 却会占掉一个保留位并把最旧的可用备份轮转掉。
             // 产物清理统一交给下方 `status == "failed"` 的唯一出口（见 :864 附近），
             // 本分支不重复清理——否则新增失败分支又会各写一份清理而漏网。
-            Ok(()) if file_size <= 0 => {
+            // b475：仅在**确实读到 size==0** 时才判空产物；metadata 未知不走此分支
+            // （否则 spawn_blocking 一次读失败就会删掉完整备份，见上方注释）。
+            Ok(()) if collected_size == ProductSize::Measured(0) => {
                 tracing::error!(
                     "备份产物为空 (backup_id={})，按失败处理（子进程退出码为 0）",
                     backup_id
@@ -1268,6 +1302,18 @@ impl SysBackupService {
                     Some(crate::tr!("error.backup.dump_empty")),
                 )
             }
+            // 退出码 0 但产物状态未知（metadata 读取失败）：保留产物、状态 failed、
+            // 不清理——删错了比留着更难挽回。
+            Ok(()) if matches!(&collected_size, ProductSize::Unknown(_)) => {
+                let why = metadata_unknown_error.take().unwrap_or_default();
+                tracing::error!(
+                    "备份产物大小无法确认 (backup_id={})，保留产物按失败登记: {}",
+                    backup_id,
+                    why
+                );
+                ("failed".to_string(), Some(why))
+            }
+            // 退出码 0 且确实读到非空产物 ⇒ 成功
             Ok(()) => ("success".to_string(), None),
             Err(e) => {
                 tracing::error!("备份失败 (backup_id={}): {}", backup_id, e);
@@ -1281,7 +1327,11 @@ impl SysBackupService {
         // 半份产物清理的**唯一出口**：只要本轮判定为失败（含子进程非零退出、
         // spawn/timeout/wait 错误、退出码 0 但产物为空），一律在这里清理一次。
         // 子进程层不再各自清理——新增任何 Err 路径都自动被这道闸覆盖（单一事实源）。
-        if status == "failed" {
+        // b475 豁免：退出码 0 + 产物状态未知（metadata 读取失败）时**不清理**——
+        // 产物可能完整可恢复，删错了比留着更难挽回（此时 status=failed 仅表示
+        // "无法确认产物可用"，error_msg 已写明人工核查路径）。
+        let keep_unknown_product = matches!(&collected_size, ProductSize::Unknown(_));
+        if status == "failed" && !keep_unknown_product {
             remove_partial_backup(&file_path).await;
         }
 
@@ -2446,6 +2496,17 @@ mod backup_restore_contract_tests {
         assert_eq!(
             cleanup_in_create, 1,
             "create_backup 内清理必须恰好一处，实际 {cleanup_in_create}（散落副本会漏网）"
+        );
+        // b475：产物状态未知（metadata 读取失败）时必须豁免清理——判据 = 清理出口
+        // 的 `if` 条件必须带 `!keep_unknown_product`。删掉豁免会重演
+        // "spawn_blocking 一次读失败 ⇒ file_size 折 0 ⇒ 误删完整备份"。
+        assert!(
+            create_body.contains("!keep_unknown_product"),
+            "status=failed 清理出口必须豁免『产物状态未知』（b475：metadata 失败不得删可能完整的备份）"
+        );
+        assert!(
+            create_body.contains("ProductSize::Measured(0)"),
+            "空产物判定必须以『确实读到 size==0』为前提（metadata 未知不得折成 0 判空）"
         );
 
         // ② 子进程层不得再有清理副本（否则两套口径漂移）
