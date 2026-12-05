@@ -715,6 +715,8 @@ impl SysReportService {
         &self,
         report_ids: Vec<i64>,
         operator_tid: i64,
+        operator_user_id: Option<i64>,
+        operator_name: &str,
     ) -> Result<(), ServiceError> {
         if report_ids.is_empty() {
             return Ok(());
@@ -762,6 +764,8 @@ impl SysReportService {
             .db()
             .clone()
             .transaction::<_, (), sea_orm::DbErr>(|txn| {
+                // b474：操作人带进闭包
+                let operator_name = operator_name.to_string();
                 async move {
                     sub_repo
                         .soft_delete_by_report_ids_conn(txn, &report_ids)
@@ -792,8 +796,8 @@ impl SysReportService {
                             "sys_report",
                             &r.report_id.to_string(),
                             r,
-                            None,
-                            None,
+                            operator_user_id,
+                            Some(operator_name.as_str()),
                         )
                         .await?;
                     }
@@ -810,6 +814,8 @@ impl SysReportService {
         &self,
         dto: ReportStatusDto,
         operator_tid: i64,
+        operator_user_id: Option<i64>,
+        operator_name: &str,
     ) -> Result<(), ServiceError> {
         // yn 状态闸（b377）：DTO 只有 length(1,1)，任意单字节字符（"a"）都能过
         crate::common::yn_status::ensure_yn_status("status", Some(&dto.status))?;
@@ -825,6 +831,8 @@ impl SysReportService {
         let rid = dto.report_id;
         let status = dto.status.clone();
         db.transaction::<_, (), ServiceError>(|txn| {
+            // b474：操作人带进闭包（`&str` 不能逃进 'static future）
+            let operator_name = operator_name.to_string();
             let repo = repo.clone();
             let before = before_report.clone();
             let status = status.clone();
@@ -838,8 +846,8 @@ impl SysReportService {
                     &rid.to_string(),
                     &before,
                     &after,
-                    None,
-                    None,
+                    operator_user_id,
+                    Some(operator_name.as_str()),
                 )
                 .await?;
                 Ok(())
@@ -1074,6 +1082,8 @@ impl SysReportService {
         &self,
         sub_ids: Vec<i64>,
         operator_tid: i64,
+        operator_user_id: Option<i64>,
+        operator_name: &str,
     ) -> Result<(), ServiceError> {
         if sub_ids.is_empty() {
             return Ok(());
@@ -1103,6 +1113,8 @@ impl SysReportService {
         let existing_for_audit = existing.clone();
         let ids_for_tx = sub_ids.clone();
         db.transaction::<_, (), ServiceError>(|txn| {
+            // b474：操作人带进闭包
+            let operator_name = operator_name.to_string();
             let repo = repo.clone();
             let existing = existing_for_audit.clone();
             let ids = ids_for_tx.clone();
@@ -1114,8 +1126,8 @@ impl SysReportService {
                         "sys_report_sub",
                         &sub_row.sub_id.to_string(),
                         sub_row,
-                        None,
-                        None,
+                        operator_user_id,
+                        Some(operator_name.as_str()),
                     )
                     .await?;
                 }
@@ -1138,17 +1150,52 @@ impl SysReportService {
         &self,
         dto: SubStatusDto,
         operator_tid: i64,
+        operator_user_id: Option<i64>,
+        operator_name: &str,
     ) -> Result<(), ServiceError> {
-        let existing = self.get_sub_by_id(dto.sub_id, operator_tid).await?;
-        if existing.status == dto.status {
-            return Ok(());
-        }
         // yn 状态闸（b377）：SubStatusDto 只有 length(1,1)，任意单字符都能过
         crate::common::yn_status::ensure_yn_status("status", Some(&dto.status))?;
+        let existing = self.get_sub_by_id(dto.sub_id, operator_tid).await?;
+        if existing.status == dto.status {
+            // 状态未变 ⇒ 什么都没做，不留痕（与 change_report_status 同口径）
+            return Ok(());
+        }
+        // b474：启停决定该订阅还会不会被调度器扫到并推送出去。
+        // 此前这里**完全没有审计调用**，与同文件 change_report_status 的留痕口径不一致。
+        let before = existing.clone();
         let mut am: SysReportSubActiveModel = existing.into();
         am.status = Set(dto.status);
         am.update_time = Set(Some(now_naive()));
-        self.sub_repo.update(am).await?;
+        let db = self.report_repo.base().db().clone();
+        let repo = self.sub_repo.clone();
+        db.transaction::<_, (), ServiceError>(|txn| {
+            // b474：操作人带进闭包
+            let operator_name = operator_name.to_string();
+            let repo = repo.clone();
+            let before = before.clone();
+            Box::pin(async move {
+                let after = repo.base().update_conn(txn, am).await?;
+                crate::service::sys_audit_change_service::audit_update(
+                    txn,
+                    "sys_report_sub",
+                    &after.sub_id.to_string(),
+                    &before,
+                    &after,
+                    operator_user_id,
+                    Some(operator_name.as_str()),
+                )
+                .await?;
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| match e {
+            sea_orm::TransactionError::Transaction(se) => se,
+            sea_orm::TransactionError::Connection(db_err) => {
+                tracing::error!(error = %db_err, "报表订阅启停事务连接错误");
+                ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+            }
+        })?;
         Ok(())
     }
 

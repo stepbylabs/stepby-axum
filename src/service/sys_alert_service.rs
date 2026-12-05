@@ -667,7 +667,11 @@ impl SysAlertService {
     }
 
     /// 批量删除告警规则（物理删除）
-    pub async fn remove(&self, ids: Vec<i64>) -> Result<(), ServiceError> {
+    ///
+    /// b474：`operator` 为真实操作人。此前该入口传 `None/None`，于是"谁关掉了一条监控"
+    /// 在审计里没有操作者——而删规则正是让一条告警彻底消失的最彻底方式，恰好又是四条
+    /// 写路径（create / edit / change_enabled / remove）里唯一不留操作者的那条。
+    pub async fn remove(&self, ids: Vec<i64>, operator: &str) -> Result<(), ServiceError> {
         if ids.is_empty() {
             return Err(ServiceError::bad_request(&crate::tr!(
                 "error.common.id_invalid"
@@ -693,12 +697,20 @@ impl SysAlertService {
                 &row.id.to_string(),
                 row,
                 None,
-                None,
+                Some(operator),
             )
             .await?;
         }
-        self.repo.delete_by_ids_conn(&txn, ids).await?;
+        self.repo.delete_by_ids_conn(&txn, ids.clone()).await?;
         txn.commit().await?;
+        // b474：另补一条带 id 列表的 info 日志——此前 remove 是四条写路径里唯一没有
+        // tracing 的（其余三条都有），运维在日志里根本看不到"规则被删了"。
+        tracing::info!(
+            count = ids.len(),
+            ids = ?ids,
+            operator,
+            "批量删除告警规则"
+        );
         Ok(())
     }
 

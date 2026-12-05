@@ -503,12 +503,12 @@ async fn test_oauth_provider_tenant_view_matches_login_page() {
         .expect_err("租户编辑平台行必须 403");
     assert_eq!(err.code, 403, "编辑平台行错误码应为 403，实际: {err:?}");
     let err = svc
-        .toggle_provider(1, "0".to_string(), TID_TENANT)
+        .toggle_provider(1, "0".to_string(), TID_TENANT, None, "it_b272_tenant")
         .await
         .expect_err("租户启停平台行必须 403");
     assert_eq!(err.code, 403, "启停平台行错误码应为 403，实际: {err:?}");
     let err = svc
-        .delete_providers(vec![1], TID_TENANT)
+        .delete_providers(vec![1], TID_TENANT, None, "it_b272_tenant")
         .await
         .expect_err("租户删除平台行必须 403");
     assert_eq!(err.code, 403, "删除平台行错误码应为 403，实际: {err:?}");
@@ -587,10 +587,10 @@ async fn test_oauth_provider_tenant_view_matches_login_page() {
     );
 
     // 清理自建行
-    svc.delete_providers(vec![own.provider_id], TID_TENANT)
+    svc.delete_providers(vec![own.provider_id], TID_TENANT, None, "it_b272_tenant")
         .await
         .expect("租户删除本租行应成功");
-    svc.delete_providers(vec![other.provider_id], TID_OTHER)
+    svc.delete_providers(vec![other.provider_id], TID_OTHER, None, "it_b272_other")
         .await
         .expect("他租删除本租行应成功");
 }

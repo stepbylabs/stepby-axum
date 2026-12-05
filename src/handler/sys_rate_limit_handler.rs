@@ -133,6 +133,7 @@ pub async fn edit(
 pub async fn remove(
     State(state): State<Arc<AppState>>,
     Path(ids): Path<String>,
+    operator: Operator,
 ) -> Result<AjaxResult<()>, AppError> {
     let ids: Vec<i64> = parse_id_list::<i64>(&ids)?;
 
@@ -148,7 +149,10 @@ pub async fn remove(
         )));
     }
 
-    state.rate_limit_service.remove(ids).await?;
+    state
+        .rate_limit_service
+        .remove(ids, operator.user_id_i64().ok(), operator.username())
+        .await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.delete")))
 }
 

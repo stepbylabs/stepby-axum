@@ -160,7 +160,12 @@ pub async fn report_remove(
     }
     state
         .report_service
-        .delete_report(ids, operator.tenant_id())
+        .delete_report(
+            ids,
+            operator.tenant_id(),
+            operator.user_id_i64().ok(),
+            operator.username(),
+        )
         .await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.default")))
 }
@@ -187,7 +192,12 @@ pub async fn report_status(
     dto.report_id = report_id;
     state
         .report_service
-        .change_report_status(dto, operator.tenant_id())
+        .change_report_status(
+            dto,
+            operator.tenant_id(),
+            operator.user_id_i64().ok(),
+            operator.username(),
+        )
         .await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.default")))
 }
@@ -346,7 +356,12 @@ pub async fn sub_remove(
     }
     state
         .report_service
-        .delete_sub(ids, operator.tenant_id())
+        .delete_sub(
+            ids,
+            operator.tenant_id(),
+            operator.user_id_i64().ok(),
+            operator.username(),
+        )
         .await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.default")))
 }
@@ -372,7 +387,12 @@ pub async fn sub_status(
     dto.sub_id = sub_id;
     state
         .report_service
-        .change_sub_status(dto, operator.tenant_id())
+        .change_sub_status(
+            dto,
+            operator.tenant_id(),
+            operator.user_id_i64().ok(),
+            operator.username(),
+        )
         .await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.default")))
 }

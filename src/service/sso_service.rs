@@ -2537,6 +2537,8 @@ impl SsoService {
         ids: Vec<i64>,
         store: &Arc<dyn SharedStore>,
         operator_tid: i64,
+        operator_user_id: Option<i64>,
+        operator_name: &str,
     ) -> Result<(), ServiceError> {
         if ids.is_empty() {
             return Err(ServiceError::bad_request(&crate::tr!(
@@ -2603,8 +2605,8 @@ impl SsoService {
                     "sys_oauth_client",
                     &m.sso_client_id.to_string(),
                     m,
-                    None,
-                    None,
+                    operator_user_id,
+                    Some(operator_name),
                 )
                 .await?;
             }
@@ -2636,6 +2638,8 @@ impl SsoService {
         enabled: &str,
         store: &Arc<dyn SharedStore>,
         operator_tid: i64,
+        operator_user_id: Option<i64>,
+        operator_name: &str,
     ) -> Result<(), ServiceError> {
         let m =
             self.client_repo.find_by_pk(pk).await?.ok_or_else(|| {
@@ -2665,6 +2669,8 @@ impl SsoService {
                 let repo = repo.clone();
                 let am = am.clone();
                 let before = m_before.clone();
+                // b474：操作人必须带进闭包（`&str` 不能直接逃进 'static future）
+                let operator_name = operator_name.to_string();
                 Box::pin(async move {
                     let saved = repo.base().update_conn(txn, am).await?;
                     crate::service::sys_audit_change_service::audit_update(
@@ -2673,8 +2679,8 @@ impl SsoService {
                         &saved.sso_client_id.to_string(),
                         &before,
                         &saved,
-                        None,
-                        None,
+                        operator_user_id,
+                        Some(operator_name.as_str()),
                     )
                     .await?;
                     Ok(())

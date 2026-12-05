@@ -431,7 +431,15 @@ impl SysRateLimitService {
     }
 
     /// 批量删除限流配置（物理删除）
-    pub async fn remove(&self, ids: Vec<i64>) -> Result<(), ServiceError> {
+    /// b474：`operator` 为真实操作人。此入口此前传 `None/None`，删掉一条限流规则
+    /// 在审计里没有操作者——而删规则正是把某路由的防护强度回落到全局默认档的最彻底
+    /// 方式（与 `sys_alert_service::remove` 同型，横向一并修复）。
+    pub async fn remove(
+        &self,
+        ids: Vec<i64>,
+        operator_user_id: Option<i64>,
+        operator_name: &str,
+    ) -> Result<(), ServiceError> {
         if ids.is_empty() {
             return Ok(());
         }
@@ -457,6 +465,8 @@ impl SysRateLimitService {
         let ids_for_tx = ids.clone();
         db_owned
             .transaction::<_, (), ServiceError>(|txn| {
+                // b474：操作人带进闭包
+                let operator_name = operator_name.to_string();
                 let repo = repo.clone();
                 let models = models_for_tx.clone();
                 let ids = ids_for_tx.clone();
@@ -468,8 +478,8 @@ impl SysRateLimitService {
                             "sys_rate_limit",
                             &m.id.to_string(),
                             m,
-                            None,
-                            None,
+                            operator_user_id,
+                            Some(operator_name.as_str()),
                         )
                         .await?;
                     }

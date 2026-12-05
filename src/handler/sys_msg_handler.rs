@@ -165,7 +165,12 @@ pub async fn channel_remove(
     }
     state
         .msg_service
-        .delete_channel(ids, operator.tenant_id())
+        .delete_channel(
+            ids,
+            operator.tenant_id(),
+            operator.user_id_i64().ok(),
+            operator.username(),
+        )
         .await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.delete")))
 }
@@ -324,7 +329,12 @@ pub async fn template_remove(
     }
     state
         .msg_service
-        .delete_template(ids, operator.tenant_id())
+        .delete_template(
+            ids,
+            operator.tenant_id(),
+            operator.user_id_i64().ok(),
+            operator.username(),
+        )
         .await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.delete")))
 }

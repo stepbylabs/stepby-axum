@@ -179,6 +179,8 @@ pub async fn update(
         .update(
             payload,
             crate::common::tenant::tenant_scope(operator.tenant_id()),
+            operator.user_id_i64().ok(),
+            operator.username(),
         )
         .await?;
     Ok(AjaxResult::success(affected))
@@ -209,6 +211,8 @@ pub async fn remove(
         .delete(
             &ids,
             crate::common::tenant::tenant_scope(operator.tenant_id()),
+            operator.user_id_i64().ok(),
+            operator.username(),
         )
         .await?;
     Ok(AjaxResult::success(removed))

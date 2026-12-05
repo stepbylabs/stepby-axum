@@ -916,6 +916,8 @@ impl SysMsgService {
         &self,
         channel_ids: Vec<i64>,
         operator_tid: i64,
+        operator_user_id: Option<i64>,
+        operator_name: &str,
     ) -> Result<(), ServiceError> {
         if channel_ids.is_empty() {
             return Ok(());
@@ -969,6 +971,8 @@ impl SysMsgService {
             let repo = repo.clone();
             let existing = existing_for_audit.clone();
             let ids = ids_for_tx.clone();
+            // b474：操作人带进闭包
+            let operator_name = operator_name.to_string();
             Box::pin(async move {
                 repo.delete_by_ids_conn(txn, ids).await?;
                 for c in &existing {
@@ -977,8 +981,8 @@ impl SysMsgService {
                         "sys_msg_channel",
                         &c.channel_id.to_string(),
                         c,
-                        None,
-                        None,
+                        operator_user_id,
+                        Some(operator_name.as_str()),
                     )
                     .await?;
                 }
@@ -1350,6 +1354,8 @@ impl SysMsgService {
         &self,
         template_ids: Vec<i64>,
         operator_tid: i64,
+        operator_user_id: Option<i64>,
+        operator_name: &str,
     ) -> Result<(), ServiceError> {
         if template_ids.is_empty() {
             return Ok(());
@@ -1382,6 +1388,8 @@ impl SysMsgService {
             let repo = repo.clone();
             let existing = existing_for_audit.clone();
             let ids = ids_for_tx.clone();
+            // b474：操作人带进闭包
+            let operator_name = operator_name.to_string();
             Box::pin(async move {
                 repo.delete_by_ids_conn(txn, ids).await?;
                 for t in &existing {
@@ -1390,8 +1398,8 @@ impl SysMsgService {
                         "sys_msg_template",
                         &t.template_id.to_string(),
                         t,
-                        None,
-                        None,
+                        operator_user_id,
+                        Some(operator_name.as_str()),
                     )
                     .await?;
                 }

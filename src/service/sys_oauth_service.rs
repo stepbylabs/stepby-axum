@@ -774,6 +774,8 @@ impl SysOauthService {
         &self,
         provider_ids: Vec<i64>,
         operator_tid: i64,
+        operator_user_id: Option<i64>,
+        operator_name: &str,
     ) -> Result<(), ServiceError> {
         if provider_ids.is_empty() {
             return Ok(());
@@ -801,6 +803,8 @@ impl SysOauthService {
             .db()
             .clone()
             .transaction::<_, (), sea_orm::DbErr>(|txn| {
+                // b474：操作人带进闭包（&str 不能逃进 'static future）
+                let operator_name = operator_name.to_string();
                 async move {
                     oauth_user_repo
                         .delete_by_providers_conn(txn, provider_codes)
@@ -815,8 +819,8 @@ impl SysOauthService {
                             "sys_oauth_provider",
                             &p.provider_id.to_string(),
                             p,
-                            None,
-                            None,
+                            operator_user_id,
+                            Some(operator_name.as_str()),
                         )
                         .await?;
                     }
@@ -834,6 +838,8 @@ impl SysOauthService {
         provider_id: i64,
         enabled: String,
         operator_tid: i64,
+        operator_user_id: Option<i64>,
+        operator_name: &str,
     ) -> Result<(), ServiceError> {
         if enabled != "0" && enabled != "1" {
             return Err(ServiceError::bad_request(&crate::tr!(
@@ -863,6 +869,8 @@ impl SysOauthService {
             let repo = repo.clone();
             let am = am.clone();
             let before = before_provider.clone();
+            // b474：操作人带进闭包
+            let operator_name = operator_name.to_string();
             Box::pin(async move {
                 let saved = repo.base().update_conn(txn, am).await?;
                 crate::service::sys_audit_change_service::audit_update(
@@ -871,8 +879,8 @@ impl SysOauthService {
                     &saved.provider_id.to_string(),
                     &before,
                     &saved,
-                    None,
-                    None,
+                    operator_user_id,
+                    Some(operator_name.as_str()),
                 )
                 .await?;
                 Ok(())

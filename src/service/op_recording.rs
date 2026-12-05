@@ -1079,10 +1079,15 @@ impl OpRecordingService {
         Ok(model)
     }
 
+    /// b474：`operator_user_id` / `operator_name` 为真实操作人。此前该入口传 `None/None`，
+    /// 而同文件 `create` 用 `Some(owner_id), Some(owner_name)` —— 口径自相矛盾：
+    /// 录制改名/改状态是人工治理动作，留痕必须答得出"谁改的"。
     pub async fn update(
         &self,
         dto: RecordingUpdateDto,
         tenant_scope: Option<i64>,
+        operator_user_id: Option<i64>,
+        operator_name: &str,
     ) -> Result<u64, ServiceError> {
         let name = dto.name.trim();
         if name.is_empty() || name.chars().count() > 120 {
@@ -1127,21 +1132,35 @@ impl OpRecordingService {
             )));
         }
         if let Some(before) = before {
-            let after = self
-                .repo
-                .find_by_id_conn(&txn, dto.recording_id)
-                .await?
-                .unwrap_or_else(|| before.clone());
-            crate::service::sys_audit_change_service::audit_update(
-                &txn,
-                "sys_op_recording",
-                &dto.recording_id.to_string(),
-                &before,
-                &after,
-                None,
-                None,
-            )
-            .await?;
+            // b474：**不得用 before 冒充 after**。
+            //
+            // 原实现 `.unwrap_or_else(|| before.clone())`：`touch_meta_conn` 已 affected==1
+            // 的前提下重读为空（并发删除 / 可见性变化），会落一条 "before == after" 的审计，
+            // 等于告诉取证者"这次改了什么都没变"——比缺记录更难排查。
+            // 与同文件 1105 行"before 必须在事务内重读"同一条纪律：after 必须来自真实重读。
+            //
+            // 重读为空 ⇒ 行在本事务提交前就被删掉（同一事务内不会，故只可能是隔离级/驱动
+            // 异常）。此时**不写 UPDATE 审计**（写一条假 after 比不写更坏），留 WARN 点名。
+            match self.repo.find_by_id_conn(&txn, dto.recording_id).await? {
+                Some(after) => {
+                    crate::service::sys_audit_change_service::audit_update(
+                        &txn,
+                        "sys_op_recording",
+                        &dto.recording_id.to_string(),
+                        &before,
+                        &after,
+                        operator_user_id,
+                        Some(operator_name),
+                    )
+                    .await?;
+                }
+                None => {
+                    tracing::warn!(
+                        recording_id = dto.recording_id,
+                        "录制元信息更新后重读为空（affected==1 但读不到行）：不写 UPDATE 审计，避免 before==after 的假留痕"
+                    );
+                }
+            }
         }
         txn.commit().await?;
         Ok(affected)
@@ -1151,10 +1170,13 @@ impl OpRecordingService {
     ///
     /// **先把请求集收敛成授权集再删子表**：直接 `purge_children(请求 ids)` 会让一次越权
     /// 删除把他租户的步骤/运行记录清掉（b74 B5 实证的同族形态）。
+    /// b474：`operator_user_id` / `operator_name` 为真实操作人（此前传 `None/None`）。
     pub async fn delete(
         &self,
         ids: &[i64],
         tenant_scope: Option<i64>,
+        operator_user_id: Option<i64>,
+        operator_name: &str,
     ) -> Result<u64, ServiceError> {
         let authorized = self.repo.existing_ids(ids, tenant_scope).await?;
         if authorized.is_empty() {
@@ -1185,8 +1207,8 @@ impl OpRecordingService {
                 "sys_op_recording",
                 &row.recording_id.to_string(),
                 row,
-                None,
-                None,
+                operator_user_id,
+                Some(operator_name),
             )
             .await?;
         }

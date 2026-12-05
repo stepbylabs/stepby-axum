@@ -159,6 +159,7 @@ pub async fn change_enabled(
 pub async fn remove(
     State(state): State<Arc<AppState>>,
     Path(ids): Path<String>,
+    operator: Operator,
 ) -> Result<AjaxResult<()>, AppError> {
     let ids: Vec<i64> = parse_id_list::<i64>(&ids)?;
 
@@ -174,7 +175,10 @@ pub async fn remove(
         )));
     }
 
-    state.alert_service.remove(ids).await?;
+    // b474：删规则 = 让这条监控彻底消失，审计必须留真实操作人。
+    // 此前 remove 传 `None/None`——"谁关掉了一条监控"恰好是四条写路径里唯一
+    // 不留操作者的那条（可观测性缺口，不是审计记录缺失本身）。
+    state.alert_service.remove(ids, operator.username()).await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.delete")))
 }
 

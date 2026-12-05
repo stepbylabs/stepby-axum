@@ -366,7 +366,12 @@ pub async fn provider_delete(
     }
     state
         .oauth_service
-        .delete_providers(ids, operator.tenant_id())
+        .delete_providers(
+            ids,
+            operator.tenant_id(),
+            operator.user_id_i64().ok(),
+            operator.username(),
+        )
         .await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.default")))
 }
@@ -394,7 +399,13 @@ pub async fn provider_toggle(
 ) -> Result<AjaxResult<()>, AppError> {
     state
         .oauth_service
-        .toggle_provider(provider_id, query.enabled, operator.tenant_id())
+        .toggle_provider(
+            provider_id,
+            query.enabled,
+            operator.tenant_id(),
+            operator.user_id_i64().ok(),
+            operator.username(),
+        )
         .await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.default")))
 }
