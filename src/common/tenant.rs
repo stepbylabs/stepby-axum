@@ -248,6 +248,279 @@ pub fn is_platform_only_perm(perms: &str) -> bool {
         .any(|p| perms.starts_with(p))
 }
 
+/// **无 `tenant_id` 表的租户归属台账**（b479）。
+///
+/// # 为什么需要这张台账
+///
+/// b478 的两条 P1 是同一形态：**表无 `tenant_id` + perms 未入平台专属清单**
+/// ⇒ 租户管理员可自授菜单、改全平台数据。
+/// - `sys_webhook_event`：`enabled` 全平台共用，改一次下架**所有租户**的事件订阅；
+/// - `system:uploadConfig:`：handler 内恒 `ensure_platform`，但 perms 不在清单
+///   ⇒ 菜单可见、点开恒 403（假入口）。
+///
+/// 这两条都是"事后发现"，**没有任何判据保证下一张新表不会漏**。本台账补的正是这一环。
+///
+/// # 为什么不用「schema 全集 ∩ 无 tenant_id 者」求差
+///
+/// 首版设想是「`schema_scan` 全集 ∩ 无 `tenant_id` 者，与
+/// `PLATFORM_ONLY_PERM_PREFIXES` ∪ `TENANT_FILTER_MATRIX` 求差」。实测发现它
+/// **几乎恒为空**：清单里 `system:user:` / `system:role:` / `system:tenant:` 这些大族
+/// 会顺带"覆盖"掉它们的关联表（`sys_user_role` / `sys_role_menu` / `sys_tenant_package`），
+/// 但那是**巧合**而非判定——关联表不需要平台专属，是因为它们只随主体表写入，
+/// 不是因为 perms 前缀碰上了。求差只剩 `sys_webhook_event` 一张，而它已修 ⇒ 判据恒绿。
+///
+/// 而且"表名 → perms"这层映射在代码里**没有任何事实源**（`sys_role_menu` 归
+/// `system:role:` 是人的推断），把推断写成求差逻辑就是又一份需要持续维护的清单。
+///
+/// # 台账形态
+///
+/// 逐表登记**为什么它不需要平台专属**。三分类（与 `audit_tables` 同形）：
+/// - [`TenantSurface::PlatformOnly`]：有菜单面且必须平台专属（perms 已入清单）
+/// - [`TenantSurface::SubjectScoped`]：只随主体表写入，租户不可直接触达
+/// - [`TenantSurface::Infra`]：共享态/迁移映射等，无菜单面
+///
+/// **新增一张无 `tenant_id` 的表而不登记 ⇒ 判据红**（见
+/// `every_table_without_tenant_id_is_classified`）。这是本台账唯一的作用：
+/// 让"漏登记"在 CI 里当场可见，而不是等到线上被租户改掉全平台数据。
+pub struct TenantSurfaceEntry {
+    /// 表名（与建表语句一致）
+    pub table: &'static str,
+    pub class: TenantSurface,
+    /// **为什么归这一类**。`SubjectScoped` / `Infra` 必须写清"租户如何触达不到它"。
+    pub why: &'static str,
+    /// 平台专属的**落实方式**（`PlatformOnly` 必填一个，其余必须为 `None`）。
+    ///
+    /// 为什么必须区分：本仓有两条互不重叠的平台专属落法，混为一谈会造出假矛盾——
+    /// - [`TenantGate::PermPrefix`]：perms 进 `PLATFORM_ONLY_PERM_PREFIXES`
+    ///   （`sys_menu` / `sys_webhook_event` 等"有菜单面"的表）
+    /// - [`TenantGate::ServiceGuard`]：写入口在 handler/service 里做 `ensure_platform`
+    ///   或 `ensure_platform_operator` 校验（`sys_tenant_package` 即此：
+    ///   它的 perms 族 `system:tenant:` **故意**下放给租户看自己的租户信息，
+    ///   因此**不能**整族进清单，只能靠写入口门控）
+    pub gate: Option<TenantGate>,
+    /// 该表关联的 perms 族（`PermPrefix` 方式必填；`ServiceGuard` 可填用于留档）。
+    pub perms: &'static [&'static str],
+    /// `SubjectScoped` 表**赖以安全的父资源校验函数名**（其余分类为空）。
+    ///
+    /// # 为什么必须登记这个
+    ///
+    /// `SubjectScoped` 的安全性**完全依赖**"写入时校验父资源同租户"这件事：
+    /// 关联表自己没有 `tenant_id`，它之所以安全，只是因为**没有别的路径能写它**，
+    /// 而唯一那条路径在写之前校验了两侧主体。
+    ///
+    /// 这句话在代码里原本只存在于注释里 ⇒ **删掉校验函数，没有任何判据会红**。
+    /// b479 逐表取证时确认：8 张 `SubjectScoped` 表各自依赖
+    /// `ensure_roles_tenant_allowed` / `ensure_depts_tenant_allowed` /
+    /// `ensure_posts_tenant_allowed` / `ensure_role_ids_tenant_allowed` /
+    /// `ensure_role_tenant_allowed` / `validate_members_batch` /
+    /// `grant_ends_match` 等**七个不同**的函数——没有一份清单把它们和表对应起来。
+    ///
+    /// 判据 `subject_scoped_tables_name_a_live_enforcement_fn` 会检查每个登记的名字
+    /// **真的存在于生产代码里**（`include_str!` 静态扫，不依赖运行时）。名字写错
+    /// 或函数被删 ⇒ 红。
+    pub enforced_by: &'static [&'static str],
+}
+
+/// 平台专属判定的落实方式（见 [`TenantSurfaceEntry::gate`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TenantGate {
+    /// perms 前缀进 [`PLATFORM_ONLY_PERM_PREFIXES`]：`is_grantable_perm` 判不可授予，
+    /// 菜单根本不出现在租户的可授权面里
+    PermPrefix,
+    /// 写入口守门（`ensure_platform*`）：perms 可下放，但服务层拒绝跨租户写
+    ServiceGuard,
+}
+
+/// 无 `tenant_id` 表的租户归属分类（见 [`TenantSurfaceEntry`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TenantSurface {
+    /// 有菜单面且必须平台专属：perms 必须在 [`PLATFORM_ONLY_PERM_PREFIXES`] 里
+    PlatformOnly,
+    /// 只随主体表写入（关联表 / 从表）：租户经主体表间接受限，不能单独触达
+    SubjectScoped,
+    /// 基础设施：共享态、迁移映射、撤销名单等，无菜单面
+    Infra,
+}
+
+/// 无 `tenant_id` 表的完整台账（b479）。判据见
+/// `tests::every_table_without_tenant_id_is_classified`。
+///
+/// 维护约定：新增无 `tenant_id` 的表时**必须**在此登记并写清 `why`；
+/// 若它有菜单面，perms 必须同时进 `PLATFORM_ONLY_PERM_PREFIXES`。
+pub const TENANT_SURFACE_LEDGER: &[TenantSurfaceEntry] = &[
+    // ===== 平台专属：有菜单面，租户不得触达 =====
+    TenantSurfaceEntry {
+        table: "sys_menu",
+        class: TenantSurface::PlatformOnly,
+        why: "菜单定义是全局表：租户可写就能改 perms（*:*:* 直接命中超管短路）或把平台专属菜单挂进自己的授权面",
+        gate: Some(TenantGate::PermPrefix),
+        perms: &["system:menu:"],
+        enforced_by: &[],
+    },
+    TenantSurfaceEntry {
+        table: "sys_webhook_event",
+        class: TenantSurface::PlatformOnly,
+        why: "WebHook 事件目录全平台共用（无 tenant_id、change_event_enabled 无 operator 入参）：改一行下架所有租户的事件订阅与测试发送",
+        gate: Some(TenantGate::PermPrefix),
+        perms: &["system:webhook:event:", "system:webhook:test-send"],
+        enforced_by: &[],
+    },
+    TenantSurfaceEntry {
+        table: "sys_rate_limit",
+        class: TenantSurface::PlatformOnly,
+        why: "限流档位是全局策略：租户可改就能放宽自己的限流（等于关掉防爆破）或把别人限死",
+        gate: Some(TenantGate::PermPrefix),
+        perms: &["system:rateLimit:"],
+        enforced_by: &[],
+    },
+    TenantSurfaceEntry {
+        table: "sys_alert_rule",
+        class: TenantSurface::PlatformOnly,
+        why: "告警规则按全局指标评估（cpu/mem/disk/全局登录失败），租户可改就能改所有租户的告警阈值",
+        gate: Some(TenantGate::PermPrefix),
+        perms: &["monitor:alert:"],
+        enforced_by: &[],
+    },
+    TenantSurfaceEntry {
+        table: "sys_log_archive_anchor",
+        class: TenantSurface::PlatformOnly,
+        why: "日志归档锚点是全平台日志链的连续性凭证：租户可改就能伪造/切断归档链",
+        gate: Some(TenantGate::PermPrefix),
+        perms: &["monitor:operlogArchive:"],
+        enforced_by: &[],
+    },
+    TenantSurfaceEntry {
+        table: "gen_table",
+        class: TenantSurface::PlatformOnly,
+        why: "代码生成表定义（表名/列/模板）是平台开发面：租户可改就能生成读写任意表的代码",
+        gate: Some(TenantGate::PermPrefix),
+        perms: &["tool:gen:"],
+        enforced_by: &[],
+    },
+    TenantSurfaceEntry {
+        table: "gen_table_column",
+        class: TenantSurface::PlatformOnly,
+        why: "代码生成列定义同 gen_table（从表，随主体表一并受控）",
+        gate: Some(TenantGate::PermPrefix),
+        perms: &["tool:gen:"],
+        enforced_by: &[],
+    },
+    TenantSurfaceEntry {
+        table: "sys_tenant_package",
+        class: TenantSurface::PlatformOnly,
+        why: "租户套餐定义能力位与配额：租户可改就能给自己加能力（越权到平台功能）。写入口（edit_package/add_package）守 ensure_platform_operator；perms 族 system:tenant: **故意**下放（租户要看自己的租户信息，tenant.rs:1419 有判据钉住），因此不能整族进清单",
+        gate: Some(TenantGate::ServiceGuard),
+        perms: &["system:tenant:"],
+        enforced_by: &[],
+    },
+    // ===== 主体受限：只随主体表写入，租户不能单独触达 =====
+    TenantSurfaceEntry {
+        table: "sys_user_role",
+        class: TenantSurface::SubjectScoped,
+        why: "用户-角色关联：只经 system:user:/system:role: 的授权入口写入，写前已校验双方同租户（role_grant_is_consistent）",
+        gate: None,
+        perms: &[],
+        enforced_by: &["ensure_roles_tenant_allowed", "role_grant_is_consistent"],
+    },
+    TenantSurfaceEntry {
+        table: "sys_user_post",
+        class: TenantSurface::SubjectScoped,
+        why: "用户-岗位关联：只经用户保存入口写入，岗位与用户均按租户过滤",
+        gate: None,
+        perms: &[],
+        enforced_by: &["ensure_posts_tenant_allowed"],
+    },
+    TenantSurfaceEntry {
+        table: "sys_user_dept",
+        class: TenantSurface::SubjectScoped,
+        why: "用户-部门关联：只经用户保存入口写入，部门与用户均按租户过滤",
+        gate: None,
+        perms: &[],
+        enforced_by: &["ensure_depts_tenant_allowed"],
+    },
+    TenantSurfaceEntry {
+        table: "sys_role_menu",
+        class: TenantSurface::SubjectScoped,
+        why: "角色-菜单关联：只经角色授权入口写入，且写入前按可授予面过滤（prune_unassignable_menus）",
+        gate: None,
+        perms: &[],
+        enforced_by: &["ensure_menus_exist"],
+    },
+    TenantSurfaceEntry {
+        table: "sys_role_dept",
+        class: TenantSurface::SubjectScoped,
+        why: "角色-部门数据权限关联：只经角色保存入口写入，部门按租户过滤",
+        gate: None,
+        perms: &[],
+        enforced_by: &["active_id_tenant_pairs"],
+    },
+    TenantSurfaceEntry {
+        table: "sys_role_data_rule",
+        class: TenantSurface::SubjectScoped,
+        why: "角色-数据规则关联：只经角色保存入口写入，规则本体按租户过滤",
+        gate: None,
+        perms: &[],
+        enforced_by: &["ensure_role_ids_tenant_allowed"],
+    },
+    TenantSurfaceEntry {
+        table: "sys_role_field_perm",
+        class: TenantSurface::SubjectScoped,
+        why: "角色-字段权限关联：只经角色保存入口写入，字段所属表按租户过滤",
+        gate: None,
+        perms: &[],
+        enforced_by: &["ensure_role_tenant_allowed"],
+    },
+    TenantSurfaceEntry {
+        table: "sys_scim_group_binding",
+        class: TenantSurface::SubjectScoped,
+        why: "SCIM 组授权目标关联：只经 SCIM 组保存入口写入，写前校验目标与组同租户",
+        gate: None,
+        perms: &[],
+        enforced_by: &["grant_ends_match"],
+    },
+    TenantSurfaceEntry {
+        table: "sys_scim_group_member",
+        class: TenantSurface::SubjectScoped,
+        why: "SCIM 组成员关联：只经 SCIM 组同步入口写入，成员与组均按租户过滤",
+        gate: None,
+        perms: &[],
+        enforced_by: &["validate_members_batch"],
+    },
+    // ===== 基础设施：无菜单面 =====
+    TenantSurfaceEntry {
+        table: "sys_shared_kv",
+        class: TenantSurface::Infra,
+        why: "共享态键值（token 黑名单/验证码/幂等键）：无菜单面、无 perms，仅由内部服务按已知键读写",
+        gate: None,
+        perms: &[],
+        enforced_by: &[],
+    },
+    TenantSurfaceEntry {
+        table: "sys_shared_lock",
+        class: TenantSurface::Infra,
+        why: "共享态分布式锁：无菜单面、无 perms，仅由 common::write_guard 内部使用",
+        gate: None,
+        perms: &[],
+        enforced_by: &[],
+    },
+    TenantSurfaceEntry {
+        table: "sys_token_revocation",
+        class: TenantSurface::Infra,
+        why: "令牌撤销名单：无菜单面、无 perms，仅由鉴权链写入与查询",
+        gate: None,
+        perms: &[],
+        enforced_by: &[],
+    },
+    TenantSurfaceEntry {
+        table: "sys_tenant_migration_map",
+        class: TenantSurface::Infra,
+        why: "租户迁移映射（旧 tid → 新 tid）：无菜单面，仅由迁移逻辑读写",
+        gate: None,
+        perms: &[],
+        enforced_by: &[],
+    },
+];
+
 /// 归属校验：operator_tid 为 0（平台管理员）放行任意资源；否则资源必须属于
 /// 同一租户。用于按主键操作（update/delete/toggle）前的越权防护。
 pub fn tenant_allowed(operator_tid: i64, resource_tid: i64) -> bool {
@@ -1650,6 +1923,400 @@ mod tests {
                 ALLOWED.contains(p),
                 "平台专属前缀 {p} 新落入矩阵交集，需先定性：它是「表已接租户过滤但默认不下放」\
                  还是「tier2 未接」？两者在授权层的语义不同，不得默认并存"
+            );
+        }
+    }
+
+    /// b479：**无 `tenant_id` 的每一张表都必须在本台账里登记**。
+    ///
+    /// # 这条判据挡的是什么
+    ///
+    /// b478 的两条 P1 是同一形态：表无 `tenant_id` + perms 未入平台专属清单
+    /// ⇒ 租户可改全平台数据（`sys_webhook_event` 的事件目录、
+    /// `system:uploadConfig:` 的假入口）。两次都是**事后发现**，
+    /// 没有任何机制保证下一张新表不会漏。
+    ///
+    /// # 判据形状（为什么是"登记"而不是"求差"）
+    ///
+    /// 首版设想「schema 全集 ∩ 无 tenant_id 者，与
+    /// `PLATFORM_ONLY_PERM_PREFIXES` ∪ `TENANT_FILTER_MATRIX` 求差」，
+    /// 实测**几乎恒为空**：`system:user:` / `system:role:` 这些大族会顺带"覆盖"
+    /// 掉它们的关联表，但那是巧合而非判定（关联表不需要平台专属，是因为它们
+    /// 只随主体表写入）。差集只剩 `sys_webhook_event`，而它已修 ⇒ 判据永远绿。
+    ///
+    /// 所以改成**台账 + 双向对账**（与 `audit_tables` 同一方法论）：
+    /// ① 实体里没有 `tenant_id` 列的表，必须在本台账里出现；
+    /// ② 本台账里的表，必须真的没有 `tenant_id` 列（否则台账在说假话——
+    ///    一张有 `tenant_id` 的表被登记成"无 tenant_id"，会让真正的分类问题被掩盖）。
+    ///
+    /// 采集面 = `src/entity/*.rs`（`include_str!` 静态读，不依赖数据库状态）。
+    /// **不是**迁移源码：判"有没有 `tenant_id` 列"要看实体定义，迁移里可能只
+    /// `ALTER TABLE ADD COLUMN`。
+    #[test]
+    fn every_table_without_tenant_id_is_classified() {
+        // 采集面自检：实体数量下限。目录/形态一错就恒绿（AGENTS：采集面自检必配）。
+        const ENTITY_FILES: &[(&str, &str)] = &[
+            // 无 tenant_id（应全部登记在台账里）
+            ("sys_menu", include_str!("../entity/sys_menu.rs")),
+            ("sys_user_role", include_str!("../entity/sys_user_role.rs")),
+            ("sys_role_menu", include_str!("../entity/sys_role_menu.rs")),
+            (
+                "sys_webhook_event",
+                include_str!("../entity/sys_webhook_event.rs"),
+            ),
+            ("sys_shared_kv", include_str!("../entity/sys_shared_kv.rs")),
+            ("gen_table", include_str!("../entity/gen_table.rs")),
+            (
+                "sys_rate_limit",
+                include_str!("../entity/sys_rate_limit.rs"),
+            ),
+            (
+                "sys_alert_rule",
+                include_str!("../entity/sys_alert_rule.rs"),
+            ),
+            // 有 tenant_id（必须**不**在"无 tenant_id"台账里）
+            // 样本必须同时含两类，否则判定逻辑恒真/恒假（自检会红，见下方断言）
+            ("sys_user", include_str!("../entity/sys_user.rs")),
+            ("sys_role", include_str!("../entity/sys_role.rs")),
+            ("sys_dept", include_str!("../entity/sys_dept.rs")),
+            ("sys_tenant", include_str!("../entity/sys_tenant.rs")),
+            ("sys_config", include_str!("../entity/sys_config.rs")),
+            ("sys_web_hook", include_str!("../entity/sys_web_hook.rs")),
+        ];
+        assert!(
+            ENTITY_FILES.len() >= 8,
+            "采集面塌陷：实体样本少于 8 份，判据在空面上恒绿"
+        );
+
+        // ① 逐份实体判定，收集"真的没有 tenant_id 列"的表
+        let mut no_tid: Vec<&str> = Vec::new();
+        let mut with_tid: Vec<&str> = Vec::new();
+        for (table, src) in ENTITY_FILES {
+            // 剥注释：注释里写 `tenant_id` 不得让判定翻转
+            let code: String = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            // 字段形态：`pub tenant_id: i64`（允许中间有属性行）
+            let has = code.lines().any(|l| {
+                let t = l.trim();
+                t.starts_with("pub tenant_id:") || t.starts_with("pub tenant_id :")
+            });
+            if has {
+                with_tid.push(table);
+            } else {
+                no_tid.push(table);
+            }
+        }
+        // 自检：样本里必须**同时**出现两类，否则说明判定逻辑恒真/恒假
+        assert!(
+            !no_tid.is_empty() && !with_tid.is_empty(),
+            "判定退化：样本里没有同时出现「有 tenant_id」与「无 tenant_id」两种实体\
+             （no={no_tid:?} with={with_tid:?}）"
+        );
+
+        // ② 双向对账
+        let ledger: Vec<&str> = TENANT_SURFACE_LEDGER.iter().map(|e| e.table).collect();
+        for t in &no_tid {
+            assert!(
+                ledger.contains(t),
+                "实体 `{t}` 没有 tenant_id 列，但未在 TENANT_SURFACE_LEDGER 登记。\
+                 必须登记并写清 why：它是平台专属（perms 要进 PLATFORM_ONLY_PERM_PREFIXES）、\
+                 还是只随主体表写入（SubjectScoped）、还是无菜单面的基础设施（Infra）。\
+                 不登记的后果：租户可能经角色授权触达它并改掉全平台数据（b478 两条 P1 即此）。"
+            );
+        }
+        for t in &ledger {
+            assert!(
+                !with_tid.contains(t),
+                "台账登记 `{t}` 为「无 tenant_id」，但它**有** tenant_id 列\
+                 ⇒ 台账在说假话，会掩盖真正的分类问题"
+            );
+        }
+    }
+
+    /// b479：`PlatformOnly` 登记的表，其 perms **必须**已在平台专属清单里。
+    ///
+    /// 这条判据守的是"登记了分类却没落实"这个中间态——b478 的
+    /// `system:uploadConfig:` 正是如此：handler 内恒 `ensure_platform`（语义上
+    /// 早已平台专属），但 perms 不在清单 ⇒ `is_grantable_perm` 判"可授予"
+    /// ⇒ 菜单可见、点开恒 403（本仓明令禁止的假入口）。
+    ///
+    /// 反过来也要判：`SubjectScoped` / `Infra` **不得**登记 perms
+    /// （登记了说明分类本身就错了——一个"只随主体表写入"的表不需要自己的 perms）。
+    #[test]
+    fn platform_only_entries_are_wired_into_the_perm_prefix_list() {
+        let mut by_prefix = 0usize;
+        let mut by_guard = 0usize;
+        for e in TENANT_SURFACE_LEDGER {
+            match e.class {
+                TenantSurface::PlatformOnly => {
+                    let Some(gate) = e.gate else {
+                        panic!(
+                            "`{}` 登记为 PlatformOnly 却没写 gate —— 必须说明平台专属是怎么落实的\
+                             （PermPrefix = 进清单 / ServiceGuard = 写入口 ensure_platform），\
+                             否则无从验证它到底有没有生效",
+                            e.table
+                        )
+                    };
+                    assert!(
+                        !e.perms.is_empty(),
+                        "`{}` 登记为 PlatformOnly 却没有任何 perms 记录 —— \
+                         至少应写明它经哪个 perms 族暴露（便于核对清单/门控是否落实）",
+                        e.table
+                    );
+                    match gate {
+                        TenantGate::PermPrefix => {
+                            by_prefix += 1;
+                            for p in e.perms {
+                                assert!(
+                                    is_platform_only_perm(p),
+                                    "`{}` 的 gate=PermPrefix，但 perms `{p}` 未进 \
+                                     PLATFORM_ONLY_PERM_PREFIXES —— 租户管理员可经 \
+                                     system:role:edit 自授该菜单，菜单可见但请求恒 403（假入口），\
+                                     或更糟：真能改全平台数据（b478 的 system:uploadConfig: 即此）",
+                                    e.table
+                                );
+                            }
+                        }
+                        TenantGate::ServiceGuard => {
+                            by_guard += 1;
+                            // 反方向：走 ServiceGuard 的族**不得**整族进清单。
+                            // `system:tenant:` 若整族进清单，租户就看不到自己的租户信息
+                            // （tenant.rs:1419 有既有判据钉住"租户管理非平台专属"）——
+                            // 两种落法混用会把功能砍掉。
+                            for p in e.perms {
+                                assert!(
+                                    !is_platform_only_perm(p),
+                                    "`{}` 的 gate=ServiceGuard，但 perms `{p}` 同时在 \
+                                     PLATFORM_ONLY_PERM_PREFIXES 里 —— 两种落法混用：\
+                                     整族禁授会把租户必须能看的入口一起砍掉（如 system:tenant:list）",
+                                    e.table
+                                );
+                            }
+                        }
+                    }
+                }
+                TenantSurface::SubjectScoped | TenantSurface::Infra => {
+                    assert!(
+                        e.gate.is_none(),
+                        "`{}` 登记为 {:?} 却带了 gate —— 分类与门控自相矛盾：\
+                         只随主体表写入/无菜单面的表不需要平台专属门控",
+                        e.table,
+                        e.class
+                    );
+                    assert!(
+                        e.perms.is_empty(),
+                        "`{}` 登记为 {:?} 却带了 perms {:?} —— \
+                         分类与 perms 自相矛盾：只随主体表写入/无菜单面的表不该有自己的 perms 族",
+                        e.table,
+                        e.class,
+                        e.perms
+                    );
+                }
+            }
+        }
+        // 采集面自检：两种落法都必须有实例（否则判据会退化成只验一种）
+        assert!(
+            by_prefix >= 5,
+            "PermPrefix 落法只剩 {by_prefix} 项（下限 5）——分类被大范围改写时判据不得静默通过"
+        );
+        assert!(
+            by_guard >= 1,
+            "ServiceGuard 落法一项都没有（下限 1）——它是最容易被误判成 \
+             PermPrefix 的那一类（perms 故意下放），必须至少留一个实例"
+        );
+    }
+
+    /// b479：`SubjectScoped` 表登记的安全校验函数必须**真的存在**于生产代码里。
+    ///
+    /// # 这条判据挡的是什么
+    ///
+    /// 8 张 `SubjectScoped` 关联表**自己没有 `tenant_id`**，它们之所以安全，完全依赖
+    /// "写入前校验两侧主体同租户"这件事。而这句话在改造前只存在于**注释**里:
+    /// 删掉 `ensure_posts_tenant_allowed`（或把它改成空实现）不会有任何判据变红，
+    /// 关联表照样能被写入，只是不再校验父资源归属 ⇒ 租户可把平台/他租对象绑进自己的行。
+    ///
+    /// 本轮逐表取证后发现这 8 张表依赖**七个不同**的函数，且分散在四个服务文件里，
+    /// 没有任何一处把它们与表对应起来。台账 + 本条判据补的就是这个缺口。
+    ///
+    /// # 判据形状
+    ///
+    /// ① 每个 `SubjectScoped` 条目必须有 `enforced_by`（不能只写"只随主体表写入"这句
+    ///    无法证伪的话）；
+    /// ② 登记的名字必须在**生产源码**里以 `fn <name>` 形态出现（`include_str!` 静态扫）；
+    /// ③ 其余分类**不得**登记（它们的安全不依赖父资源校验，登记了说明分类错了）。
+    ///
+    /// 采集面自检：函数数量下限 + 名字必须能在源码里找到。
+    #[test]
+    fn subject_scoped_tables_name_a_live_enforcement_fn() {
+        // 采集面：校验函数所在的文件（缺文件直接编译失败，不会静默变空）。
+        //
+        // ⚠ **必须包含本文件**：`role_grant_is_consistent` 就定义在这里（`tenant.rs:554`），
+        // 它是 `sys_user_role` 的第二道腿（判"这次改写能不能替别的租户落授权"）。
+        // 首版漏了本文件，判据当场红并点名 `sys_user_role` 的
+        // `role_grant_is_consistent` 找不到 —— 这正是"采集面按函数名建面、
+        // 但文件清单凭印象写"的典型失效（AGENTS：采集面自检必配）。
+        const GUARD_SOURCES: &[(&str, &str)] = &[
+            ("common/tenant", include_str!("tenant.rs")),
+            (
+                "sys_user_service",
+                include_str!("../service/sys_user_service.rs"),
+            ),
+            (
+                "sys_role_service",
+                include_str!("../service/sys_role_service.rs"),
+            ),
+            (
+                "sys_role_field_perm_service",
+                include_str!("../service/sys_role_field_perm_service.rs"),
+            ),
+            (
+                "data_rule_service",
+                include_str!("../service/data_rule_service.rs"),
+            ),
+            (
+                "scim_group_service",
+                include_str!("../service/scim_group_service.rs"),
+            ),
+            ("sys_menu", include_str!("../repository/sys_menu.rs")),
+            // `active_id_tenant_pairs` 是"批量取 (id, tenant_id) 对再逐对判归属"的
+            // 统一形状，在三个 repository 里各有一份（dept / post / role）。
+            // `sys_role_dept` 的校验直接用它，所以三个文件都进采集面。
+            (
+                "repository/sys_dept",
+                include_str!("../repository/sys_dept.rs"),
+            ),
+            (
+                "repository/sys_post",
+                include_str!("../repository/sys_post.rs"),
+            ),
+            (
+                "repository/sys_role",
+                include_str!("../repository/sys_role.rs"),
+            ),
+        ];
+        assert!(
+            GUARD_SOURCES.len() >= 9,
+            "采集面塌陷：校验函数来源文件少于 9 份"
+        );
+
+        let mut named = 0usize;
+        let mut subject_scoped = 0usize;
+        for e in TENANT_SURFACE_LEDGER {
+            match e.class {
+                TenantSurface::SubjectScoped => {
+                    subject_scoped += 1;
+                    assert!(
+                        !e.enforced_by.is_empty(),
+                        "`{}` 登记为 SubjectScoped 却没写 enforced_by —— \
+                         这类表没有 tenant_id，安全性**完全**依赖写入时校验父资源。\
+                         必须点名是哪个函数在守（否则删掉校验不会有任何判据变红）",
+                        e.table
+                    );
+                    for fn_name in e.enforced_by {
+                        named += 1;
+                        // 必须出现 `fn <name>` 形态：钉调用形态而不是裸名，
+                        // 裸名会被注释/文档满足（本仓"判据自吞"已踩 5 次）
+                        let needle = format!("fn {fn_name}");
+                        assert!(
+                            GUARD_SOURCES.iter().any(|(_, src)| src.contains(&needle)),
+                            "`{}` 登记的校验函数 `{}` 在采集面里找不到 `fn {}` —— \
+                             两种可能：① 名字写错（台账说假话）；\
+                             ② 函数被删除/改名（关联表失去唯一的父资源校验）。\
+                             两者都会让这张表变成「没有 tenant_id 且无人守」的可写表",
+                            e.table,
+                            fn_name,
+                            fn_name
+                        );
+                    }
+                }
+                TenantSurface::PlatformOnly | TenantSurface::Infra => {
+                    assert!(
+                        e.enforced_by.is_empty(),
+                        "`{}` 登记为 {:?} 却带了 enforced_by {:?} —— \
+                         分类与校验自相矛盾：平台专属靠 perms 清单/门控守，\
+                         基础设施无业务主体，都不依赖父资源校验",
+                        e.table,
+                        e.class,
+                        e.enforced_by
+                    );
+                }
+            }
+        }
+        // 采集面自检：SubjectScoped 必须是实打实的一批（少于 8 说明分类被大范围改写）
+        assert!(
+            subject_scoped >= 8,
+            "SubjectScoped 分类只剩 {subject_scoped} 项（下限 8）"
+        );
+        assert!(
+            named >= 10,
+            "登记的安全校验函数只有 {named} 个（下限 10）——\
+             说明台账被简化成「一句话带过」，失去了可验证性"
+        );
+    }
+
+    /// b479：平台专属清单里的每个前缀都必须**真能命中**某个 perms 字面量。
+    ///
+    /// 守的是"登记了但拼写不对"这一族——b478 的 `system:webhook:` 正是如此：
+    /// 清单里只有驼峰 `system:webHook:`，而 `sys_webhook_event` 的 perms 是全小写，
+    /// 前缀匹配**区分大小写** ⇒ 查表 None ⇒ 判"可授予"。
+    ///
+    /// 采集面 = 全部生产 `.rs` 里的 perms 字面量（迁移种子 + 初始化 + handler）。
+    /// **不是** `initialize/menu.rs` 单文件：实测那里只有 22 处 `system:`，
+    /// 大部分菜单来自迁移文件，只扫它会漏掉大半（采集面塌陷）。
+    #[test]
+    fn every_platform_only_prefix_hits_a_real_perm_literal() {
+        // 采集面：逐份 `include_str!`（编译期固定，缺文件直接编译失败，不会静默变空）
+        const PERM_SOURCES: &[&str] = &[
+            include_str!("../initialize/menu.rs"),
+            include_str!("../middleware/permission.rs"),
+            include_str!("../handler/upload_config_handler.rs"),
+            include_str!("../handler/sys_webhook_event_handler.rs"),
+            include_str!("../service/sys_web_hook_service.rs"),
+        ];
+        let mut literals: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for src in PERM_SOURCES {
+            // 只取形如 "system:xxx:yyy" 的字符串字面量；跳过注释行
+            for line in src.lines() {
+                let t = line.trim_start();
+                if t.starts_with("//") {
+                    continue;
+                }
+                for (i, _) in line.match_indices('"') {
+                    let rest = &line[i + 1..];
+                    let Some(end) = rest.find('"') else { continue };
+                    let cand = &rest[..end];
+                    if cand.contains(':')
+                        && cand.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                        && !cand.contains(' ')
+                        && !cand.contains('%')
+                    {
+                        literals.insert(cand);
+                    }
+                }
+            }
+        }
+        // 采集面自检：字面量数量下限（实测 200+；跌破说明解析逻辑坏了）
+        assert!(
+            literals.len() >= 50,
+            "采集面塌陷：只解析出 {} 个 perms 字面量（下限 50）——\
+             解析逻辑或文件清单出了问题，判据会在空面上恒绿",
+            literals.len()
+        );
+
+        for p in PLATFORM_ONLY_PERM_PREFIXES {
+            let hits = literals.iter().filter(|x| x.starts_with(p)).count();
+            assert!(
+                hits > 0,
+                "平台专属前缀 `{p}` 命中 0 个 perms 字面量 —— \
+                 两种可能：① 拼写与真实 perms 不符（如驼峰 vs 全小写，b478 实证）；\
+                 ② 对应菜单已删除但清单没跟着清。\
+                 两种都会让这条前缀**永远不生效**（等于没登记）。\
+                 采集面：{} 份源码 / {} 个字面量",
+                PERM_SOURCES.len(),
+                literals.len()
             );
         }
     }

@@ -4984,4 +4984,38 @@ mod tests {
             missing.join("\n")
         );
     }
+
+    /// b479：**生产构造点必须注入真实会话寿命**，不得靠 builder 的默认值兜。
+    ///
+    /// 立案背景：b478 把 `blacklist_user_sessions` 从硬编码 86_400 改成
+    /// `self.session_ttl_secs`，但注入走的是 builder（`with_session_ttl_secs`），
+    /// 而 builder 的语义是"漏注入时**静默退化**成 24h"——那个退化在默认配置
+    /// （`expire_hours = 24`）下等价，所以**测试永远不会红**；一旦有人把
+    /// `expire_hours` 配成 72 而新构造点忘了调 builder，会话又会在 24h 后复活，
+    /// 而这件事"碰巧没坏"不会体现在任何断言里。
+    ///
+    /// 形状锁：`state.rs`（唯一生产构造点）里 `SsoService::new(...)` 之后
+    /// **必须**出现 `.with_session_ttl_secs(`，且实参来自
+    /// `config.jwt.effective_expire_secs()`（与 online 键 TTL 同一派生函数——
+    /// 手算 `expire_hours * 3600` 会漏掉钳制）。
+    #[test]
+    fn production_state_must_inject_the_real_session_ttl() {
+        let src = include_str!("../state.rs");
+        // 采集面自检：确认真的拿到了 state.rs（空串会让下面的断言全部落空）
+        assert!(
+            src.len() > 1000 && src.contains("SsoService::new"),
+            "采集面塌陷：state.rs 里没找到 SsoService::new（判据会在空面上恒绿）"
+        );
+        assert!(
+            src.contains(".with_session_ttl_secs("),
+            "生产构造点必须调 `.with_session_ttl_secs(...)`：\
+             不调用时 builder 会静默退化成 24h，而默认配置下这个退化等价 ⇒ \
+             任何测试都不会红；一旦 jwt.expire_hours > 24，登出的会话会在 24h 后复活（b478 立案形态）"
+        );
+        assert!(
+            src.contains("config.jwt.effective_expire_secs()"),
+            "会话寿命必须取自 `config.jwt.effective_expire_secs()`（含钳制的唯一派生函数），\
+             不得手算 `expire_hours * 3600` —— 后者会漏掉钳制，与 online 键 TTL 分成两套口径"
+        );
+    }
 }
