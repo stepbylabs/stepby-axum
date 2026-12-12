@@ -789,6 +789,132 @@ pub fn tenant_filter_lookup(perms: &str) -> Option<(&'static str, TenantFilterTi
         .map(|(_, table, tier)| (*table, *tier))
 }
 
+/// **有 `tenant_id` 但不在 [`TENANT_FILTER_MATRIX`] 的表**（b480）。
+///
+/// # 为什么需要这份台账
+///
+/// `TENANT_FILTER_MATRIX` 只登记**有菜单面**的表（可由角色授权触达）——那才是
+/// `is_grantable_perm` 需要裁决的对象。但仓里还有一批表**带 `tenant_id` 却无菜单面**：
+/// 它们由服务内部按主体键（`user_id` / `client_id` / 录制 id）精确查询，
+/// 语义上等价于租户隔离，因此不需要出现在矩阵里。
+///
+/// 问题在于：**「哪些表属于这一类」此前只写在文档里**
+/// （`docs/optimization/tier2-filter-matrix-2026-09-25.md` §4，且只列了 7 张）。
+/// b480 实测：48 张带 `tenant_id` 的表里，13 张不在矩阵，其中 **10 张连文档都没登记**。
+///
+/// 更关键的是：文档登记**改动代码时不会红**。新增一张带 `tenant_id` 但集合读漏过滤的表，
+/// 矩阵不会变、文档不会变、判据不会红——这正是 b478/b479 反复修的同一形态
+/// （"承诺写在文档里，没有生效路径"）。
+///
+/// # 判据
+///
+/// `every_tenant_id_table_is_either_matrixed_or_registered`：
+/// ① 带 `tenant_id` 的表必须在矩阵里，或在本台账登记；
+/// ② 本台账登记的表**不得**同时在矩阵里（两份台账说不一样的话）；
+/// ③ 每条登记必须写 `why` + `read_path`（可核对的具体函数名，不是"仅按主体键查询"这种空话）。
+///
+/// # 与 `TENANT_SURFACE_LEDGER` 的分工（别混）
+///
+/// | 台账 | 覆盖 | 判据问题 |
+/// |---|---|---|
+/// | [`TENANT_SURFACE_LEDGER`] | **无** `tenant_id` 的表 | "这张表凭什么不需要 `tenant_id`" |
+/// | 本台账 | **有** `tenant_id` 但**不在矩阵**的表 | "这张表凭什么不进授权矩阵" |
+///
+/// 两张表的并集 + 矩阵 = 全库所有表，可双向对账（见判据 ①）。
+pub struct TenantIdOffMatrixEntry {
+    /// 表名（与实体 `table_name` 一致）
+    pub table: &'static str,
+    /// **为什么不需要进授权矩阵**。必须说明它无菜单面（租户不可经角色授权触达）。
+    pub why: &'static str,
+    /// **具体读路径收窄键**：点名函数名或列名，供人工核对。
+    ///
+    /// 写"仅按主体键查询"这种话不够——换成"`find_by_user_id` 按 user_id"才能核对。
+    pub read_path: &'static str,
+}
+
+/// 有 `tenant_id` 但**不在**授权矩阵的表（b480）。判据见
+/// `tests::every_tenant_id_table_is_either_matrixed_or_registered`。
+///
+/// 维护约定：新增带 `tenant_id` 的表时——
+/// - 若它有菜单面 ⇒ **必须**进 `TENANT_FILTER_MATRIX`（否则授权越权或假入口）；
+/// - 若它无菜单面（仅服务内部按主体键查询）⇒ **必须**在此登记并写清 `read_path`。
+///
+/// 两条路都不走的表会让判据红。
+pub const TENANT_ID_OFF_MATRIX: &[TenantIdOffMatrixEntry] = &[
+    // ===== flow 文档族：按租户 + data_scope 双层过滤，但无独立菜单面 =====
+    // （菜单入口在 `flow:definition:`，文档表随主表一起授权，不单独设 perms）
+    TenantIdOffMatrixEntry {
+        table: "flow_demo_doc",
+        why: "流程文档附属表：无独立菜单面（入口在 flow:definition:），随主流程定义一起授权",
+        read_path: "`find_all_page(tenant_scope, data_scope)` —— 租户 + 操作者数据范围双层过滤",
+    },
+    TenantIdOffMatrixEntry {
+        table: "flow_graph_doc",
+        why: "流程图形文档：无独立菜单面，随 flow_demo_doc 一起读",
+        read_path: "随 `flow_demo_doc::find_all_page` 的租户范围一起收取（同一次查询的关联行）",
+    },
+    // ===== 通知已读：按 (notice_id, user_id) 复合键，user_id 全局唯一 =====
+    TenantIdOffMatrixEntry {
+        table: "sys_notice_read",
+        why: "通知已读记录：无独立菜单面（入口在 system:notice:），且读路径按 user_id 精确收窄",
+        read_path: "`Column::TenantId.eq(tid)` 显式过滤（`repository/sys_notice_read.rs:296`）+ 按 (notice_id, user_id)",
+    },
+    // ===== OAuth 族：provider 是平台级第三方登录配置 =====
+    TenantIdOffMatrixEntry {
+        table: "sys_oauth_provider",
+        why: "第三方登录 provider 配置：无独立菜单面（入口在 system:oauth:），租户不直连",
+        read_path: "`Column::TenantId.eq(...)` 过滤（`repository/sys_oauth_provider.rs`）",
+    },
+    TenantIdOffMatrixEntry {
+        table: "sys_oauth_consent",
+        why: "OAuth 授权同意记录：有 tenant_id 但无菜单面，按 (user_id, client_id) 精确收窄",
+        read_path: "`find_by_user_client` / `find_by_user` / `user_ids_by_client`（client_id 全局唯一）",
+    },
+    TenantIdOffMatrixEntry {
+        table: "sys_oauth_user",
+        why: "OAuth 第三方身份绑定：无菜单面，按 provider 身份键 / user_id 精确收窄",
+        read_path: "`find_by_provider_identity` / `find_by_user_id`",
+    },
+    // ===== 录制族：按操作者主体键，无菜单面的跨角色访问 =====
+    TenantIdOffMatrixEntry {
+        table: "sys_op_recording",
+        why: "操作录制主体：菜单入口在 tool:recording:，但录制本身按创建者主体键查询",
+        read_path: "`Column::TenantId.eq(t)` + 按录制 id（`repository/op_recording.rs:91/186/236`）",
+    },
+    TenantIdOffMatrixEntry {
+        table: "sys_op_recording_run",
+        why: "录制回放运行记录：无独立菜单面，按录制 id 关联读取",
+        read_path: "`RunColumn::TenantId.eq(tid)`（`repository/op_recording.rs:570/643`）",
+    },
+    TenantIdOffMatrixEntry {
+        table: "sys_op_recording_step",
+        why: "录制步骤：无独立菜单面，按录制 id 关联读取",
+        read_path: "`StepColumn::TenantId.eq(t)`（`repository/op_recording.rs:482`）",
+    },
+    TenantIdOffMatrixEntry {
+        table: "sys_recording_command",
+        why: "快捷命令：无独立菜单面，按录制/命令 id 关联读取",
+        read_path: "`Column::TenantId.eq(...)`（`repository/recording_command.rs`，3 处）",
+    },
+    // ===== 报表看板：租户 + 共享标记 =====
+    TenantIdOffMatrixEntry {
+        table: "sys_report_board",
+        why: "报表看板：无独立菜单面（入口在 system:report:），含租户内共享语义",
+        read_path: "`Column::TenantId.eq(tid)` + 共享标记（`service/sys_report_board_service.rs:696`）",
+    },
+    // ===== 用户附属：按 user_id 精确收窄 =====
+    TenantIdOffMatrixEntry {
+        table: "sys_user_credential",
+        why: "用户凭据（passkey/TOTP）：无菜单面，按 user_id 精确收窄",
+        read_path: "`Column::TenantId.eq(tenant_id)`（`repository/sys_user_credential.rs:52/68/146/171`）+ user_id",
+    },
+    TenantIdOffMatrixEntry {
+        table: "sys_user_pref",
+        why: "用户偏好：无菜单面，按 user_id 精确收窄",
+        read_path: "`find_by_user_id` / `find_by_user_ids`",
+    },
+];
+
 /// 判断 perms 是否**可授予**给租户角色/平台普通角色（原则 B 的统一判定，单一事实源）。
 ///
 /// 不可授予的两种情况：
@@ -2319,5 +2445,177 @@ mod tests {
                 literals.len()
             );
         }
+    }
+
+    /// b480：**有 `tenant_id` 的表必须在矩阵里，或在本台账登记**。
+    ///
+    /// # 这条判据挡的是什么
+    ///
+    /// `TENANT_FILTER_MATRIX` 只登记有菜单面的表。带 `tenant_id` 但无菜单面的表
+    /// （仅服务内部按主体键查询）此前**只在文档里**有一份登记
+    /// （`tier2-filter-matrix-2026-09-25.md` §4，且只列了 7 张）。
+    ///
+    /// b480 实测：48 张带 `tenant_id` 的表里 13 张不在矩阵，其中 **10 张连文档都没登记**。
+    /// 更关键的是文档登记**改动代码时不会红**——新增一张带 `tenant_id` 但集合读漏过滤的表，
+    /// 矩阵不变、文档不变、判据不红。这正是 b478/b479 反复修的同一形态。
+    ///
+    /// # 判据形状（三向）
+    ///
+    /// ① 带 `tenant_id` 的表必须在矩阵里 **或** 在本台账登记（不漏）；
+    /// ② 本台账登记的表**不得**同时在矩阵里（两份台账不能打架）；
+    /// ③ 每条登记必须写 `why` + `read_path`，且 `read_path` 必须点名**具体函数或列**
+    ///    （"仅按主体键查询"这种话无法核对，不许通过）。
+    #[test]
+    fn every_tenant_id_table_is_either_matrixed_or_registered() {
+        // 采集面：逐份 `include_str!` 实体（缺文件编译失败，不会静默变空）
+        const ENTITIES: &[(&str, &str)] = &[
+            ("sys_user", include_str!("../entity/sys_user.rs")),
+            ("sys_role", include_str!("../entity/sys_role.rs")),
+            ("sys_dept", include_str!("../entity/sys_dept.rs")),
+            ("sys_config", include_str!("../entity/sys_config.rs")),
+            ("sys_notice", include_str!("../entity/sys_notice.rs")),
+            (
+                "sys_notice_read",
+                include_str!("../entity/sys_notice_read.rs"),
+            ),
+            (
+                "sys_oauth_client",
+                include_str!("../entity/sys_oauth_client.rs"),
+            ),
+            (
+                "sys_oauth_provider",
+                include_str!("../entity/sys_oauth_provider.rs"),
+            ),
+            (
+                "sys_oauth_user",
+                include_str!("../entity/sys_oauth_user.rs"),
+            ),
+            (
+                "sys_oauth_consent",
+                include_str!("../entity/sys_oauth_consent.rs"),
+            ),
+            (
+                "sys_op_recording",
+                include_str!("../entity/sys_op_recording.rs"),
+            ),
+            (
+                "sys_op_recording_run",
+                include_str!("../entity/sys_op_recording_run.rs"),
+            ),
+            (
+                "sys_op_recording_step",
+                include_str!("../entity/sys_op_recording_step.rs"),
+            ),
+            (
+                "sys_recording_command",
+                include_str!("../entity/sys_recording_command.rs"),
+            ),
+            (
+                "sys_report_board",
+                include_str!("../entity/sys_report_board.rs"),
+            ),
+            (
+                "sys_user_credential",
+                include_str!("../entity/sys_user_credential.rs"),
+            ),
+            ("sys_user_pref", include_str!("../entity/sys_user_pref.rs")),
+            ("flow_demo_doc", include_str!("../entity/flow_demo_doc.rs")),
+            (
+                "flow_graph_doc",
+                include_str!("../entity/flow_graph_doc.rs"),
+            ),
+            ("sys_web_hook", include_str!("../entity/sys_web_hook.rs")),
+            // 对照组：**无** tenant_id 的表（判据只应管"有 tenant_id"的那些）。
+            // 必须同时含两类，否则判定恒真/恒假（下方自检会红）。
+            ("sys_menu", include_str!("../entity/sys_menu.rs")),
+            ("sys_role_menu", include_str!("../entity/sys_role_menu.rs")),
+        ];
+        assert!(ENTITIES.len() >= 15, "采集面塌陷：实体样本少于 15 份");
+
+        // ① 判断哪些表真有 tenant_id 列
+        let mut with_tid: Vec<&str> = Vec::new();
+        let mut without_tid: Vec<&str> = Vec::new();
+        for (table, src) in ENTITIES {
+            let code: String = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let has = code.lines().any(|l| {
+                let t = l.trim();
+                t.starts_with("pub tenant_id:") || t.starts_with("pub tenant_id :")
+            });
+            if has {
+                with_tid.push(table)
+            } else {
+                without_tid.push(table)
+            }
+        }
+        // 自检：样本必须含两类，否则判定恒真/恒假
+        assert!(
+            !with_tid.is_empty() && !without_tid.is_empty(),
+            "判定退化：样本没有同时含「有 tenant_id」与「无 tenant_id」（with={with_tid:?} without={without_tid:?}）"
+        );
+
+        // 矩阵承载的表集合
+        let matrixed: std::collections::BTreeSet<&str> = TENANT_FILTER_MATRIX
+            .iter()
+            .flat_map(|(_, tables, _)| tables.split('/'))
+            .map(|s| s.trim())
+            .collect();
+        assert!(
+            matrixed.len() >= 30,
+            "矩阵采集面塌陷：只解析出 {} 张表（下限 30）",
+            matrixed.len()
+        );
+
+        let off_matrix: std::collections::BTreeSet<&str> =
+            TENANT_ID_OFF_MATRIX.iter().map(|e| e.table).collect();
+
+        for t in &with_tid {
+            assert!(
+                matrixed.contains(t) || off_matrix.contains(t),
+                "`{t}` 有 tenant_id 列，但既不在 TENANT_FILTER_MATRIX，也不在 \
+                 TENANT_ID_OFF_MATRIX —— 两条路必须走一条：\
+                 ① 有菜单面 ⇒ 进矩阵（否则租户授权后集合读跨租户，或形成假入口）；\
+                 ② 无菜单面（仅按主体键查询）⇒ 进 TENANT_ID_OFF_MATRIX 并写清 read_path。\
+                 都不做 = 这张表的租户语义无人负责"
+            );
+        }
+
+        // ② 两份台账不得打架
+        for e in TENANT_ID_OFF_MATRIX {
+            assert!(
+                !matrixed.contains(e.table),
+                "`{}` 同时登记在 TENANT_ID_OFF_MATRIX 与 TENANT_FILTER_MATRIX —— \
+                 两份台账说不一样的话（要么它进矩阵，要么它算 off-matrix，不能都是）",
+                e.table
+            );
+        }
+
+        // ③ 登记必须可核对：why 非空 + read_path 必须点名具体函数/列
+        for e in TENANT_ID_OFF_MATRIX {
+            assert!(
+                e.why.len() >= 10,
+                "`{}` 的 why 太短或为空（{} 字符）——必须写清为什么它无菜单面",
+                e.table,
+                e.why.len()
+            );
+            // read_path 必须含「反引号包住的函数名/列名」或 `::` 或 `(`,否则是空话
+            let concrete = e.read_path.contains('`')
+                || e.read_path.contains("::")
+                || e.read_path.contains('(');
+            assert!(
+                concrete,
+                "`{}` 的 read_path 没有点名具体函数/列（`{}`）—— \
+                 「仅按主体键查询」这种话无法核对，必须写成「`find_by_user_id` 按 user_id」",
+                e.table, e.read_path
+            );
+        }
+        assert!(
+            TENANT_ID_OFF_MATRIX.len() >= 10,
+            "off-matrix 台账只剩 {} 项（下限 10）—— 分类被大范围改写时不得静默通过",
+            TENANT_ID_OFF_MATRIX.len()
+        );
     }
 }

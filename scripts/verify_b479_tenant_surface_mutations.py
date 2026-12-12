@@ -110,6 +110,41 @@ MUTATIONS: list[tuple[str, str, str, str, str, str]] = [
         "却没写 enforced_by",
         "subject_scoped_tables_name_a_live_enforcement_fn",
     ),
+    (
+        # b480：带 tenant_id 但既不在矩阵也不在 off-matrix 台账
+        "M9 off-matrix 漏登记",
+        TENANT,
+        'table: "sys_user_pref",',
+        'table: "__not_registered__",',
+        "两条路必须走一条",
+        "every_tenant_id_table_is_either_matrixed_or_registered",
+    ),
+    (
+        # b480：两份台账打架（off-matrix 里塞一张已在矩阵的表）。
+        # 必须**追加**而不是替换：替换会让被换掉的那张变成"未登记"，前一条断言先触发。
+        "M10 两份台账打架",
+        TENANT,
+        '    TenantIdOffMatrixEntry {\n        table: "sys_user_pref",\n'
+        '        why: "用户偏好：无菜单面，按 user_id 精确收窄",\n'
+        '        read_path: "`find_by_user_id` / `find_by_user_ids`",\n    },\n];',
+        '    TenantIdOffMatrixEntry {\n        table: "sys_user_pref",\n'
+        '        why: "用户偏好：无菜单面，按 user_id 精确收窄",\n'
+        '        read_path: "`find_by_user_id` / `find_by_user_ids`",\n    },\n'
+        '    TenantIdOffMatrixEntry {\n        table: "sys_user",\n'
+        '        why: "变异夹具：故意塞一张已在矩阵里的表",\n'
+        '        read_path: "`find_by_user_id`",\n    },\n];',
+        "两份台账说不一样的话",
+        "every_tenant_id_table_is_either_matrixed_or_registered",
+    ),
+    (
+        # b480：read_path 写"仅按主体键查询"这种无法核对的话
+        "M11 read_path 说空话",
+        TENANT,
+        'read_path: "`find_by_user_id` / `find_by_user_ids`",',
+        'read_path: "仅按主体键查询",',
+        "没有点名具体函数/列",
+        "every_tenant_id_table_is_either_matrixed_or_registered",
+    ),
 ]
 
 
