@@ -177,7 +177,13 @@ pub async fn response_cache_middleware(
     next: Next,
 ) -> Response {
     let method = req.method().clone();
-    let path = req.uri().path().to_string();
+    // b478：**必须先归一化同源部署前缀**，理由与 request_timeout 同款。
+    // 本层挂在 `route_layer`（nest 内层），正常路径下 `uri().path()` 已被 StripPrefix
+    // 剥过前缀；但这一层的判据是"白名单精确段比较"，任何形态差异（含未来若有
+    // 中间件在 nest 之外读同一份 path）都会让它**静默失效**——白名单永不命中，
+    // 缓存层等于关闭，而没有任何日志说它关了。
+    // 归一化是幂等的：已剥前缀的路径原样返回，不改变现有行为。
+    let path = crate::middleware::normalize_api_prefix(req.uri().path()).to_string();
     // b243：query 在 key 构造前取出（`next.run(req)` 之后 req 被 move，取不到）。
     // 与租户判定同属"构造 key 之前必须完成的取值"。
     let query = req.uri().query().unwrap_or("").to_string();

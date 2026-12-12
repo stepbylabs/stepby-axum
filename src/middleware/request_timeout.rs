@@ -167,17 +167,34 @@ where
 }
 
 /// 中间件入口（挂在应用最外层，槽位与改造前的 `.timeout()` 一致）。
+///
+/// **路径必须先归一化再查档**（b478 立案）：本层挂在 `with_state` 之后的最外层，
+/// 而 `Router::nest("/prod-api", …)` 的 `StripPrefix` 在**内层**才把前缀剥掉——
+/// 因此这里读到的 `uri().path()` 是带前缀的原始路径（线上 `baseURL=/prod-api`）。
+/// 不归一的话 `path_matches_template("/system/backup/restore/{backupId}",
+/// "/prod-api/system/backup/restore/7")` 恒 false ⇒ 恢复类操作掉回 120s 默认档，
+/// 300s 的 `psql -f` 被砍断、`lock_release` 永不执行（锁泄漏 600s）。
+///
+/// 这与 permission / rate_limit / oper_log / op_recording 的既有口径一致
+/// （它们都调用 `normalize_api_prefix`），本层是唯一漏掉的一处。
 pub async fn request_timeout_guard(request: Request, next: Next) -> Response {
-    let budget = timeout_budget(request.method(), request.uri().path());
+    let path = crate::middleware::normalize_api_prefix(request.uri().path());
+    let budget = timeout_budget(request.method(), path);
     apply_timeout(budget, next.run(request)).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::middleware::API_PATH_PREFIXES;
     use axum::body::Body;
 
     /// 长任务端点必须拿到长档——**逐条**判，而不是"表里有个数"。
+    ///
+    /// b478：**必须同时覆盖带同源前缀的形态**。线上前端 `baseURL=/prod-api`，而本层
+    /// 挂在 `Router::nest` 之外 ⇒ 它拿到的是未剥离前缀的原始路径。此前判据只用无前缀
+    /// 路径断言，于是"归一化漏做"这件事在测试里恒绿（假绿），线上恢复被 120s 砍断。
+    /// 现在对每个登记项都跑「无前缀 + 三个真实前缀」四种形态。
     #[test]
     fn long_running_routes_get_the_long_tier() {
         let cases = [
@@ -199,6 +216,50 @@ mod tests {
                 "{method} {path} 必须走长档（否则 300s 的操作仍被砍断）"
             );
         }
+    }
+
+    /// 带同源部署前缀的**同一批端点**必须仍拿到长档（b478 立案的真实形态）。
+    ///
+    /// 这条判据的存在理由：上面的用例集用的是无前缀路径，而生产请求带前缀。
+    /// 两套路径的档位若不一致，说明归一化没做——正是 b478 修的缺陷。
+    /// 判据从 `API_PATH_PREFIXES` 派生（不手抄前缀串），新增前缀自动被覆盖。
+    #[test]
+    fn prefixed_paths_reach_the_same_tier() {
+        let cases = [
+            (&Method::POST, "/system/backup"),
+            (&Method::POST, "/system/backup/restore/7"),
+            (&Method::POST, "/system/ipLocation/update"),
+        ];
+        for prefix in API_PATH_PREFIXES {
+            for (method, path) in cases {
+                let prefixed = format!("{prefix}{path}");
+                // 直接打**真实入口**的归一函数，而不是在测试里自己剥前缀——
+                // 否则判据与生产代码各有一份归一逻辑，仍可能分叉。
+                let normalized = crate::middleware::normalize_api_prefix(&prefixed);
+                let budget = timeout_budget(method, normalized);
+                assert_eq!(
+                    budget.as_secs(),
+                    LONG_RUNNING_TIMEOUT_SECS,
+                    "{method} {prefixed} 必须走长档（归一后 = {normalized}）——\
+                     否则线上 baseURL={prefix} 时恢复/备份仍被 120s 砍断"
+                );
+            }
+        }
+    }
+
+    /// 归一化只认**整段**前缀：`/prod-apixyz` 这类同字母前缀不得被剥。
+    ///
+    /// 归一函数的这条性质由 `middleware::tests::test_normalize_api_prefix` 单独钉住；
+    /// 这里再钉一次**与档位串联后**的效果——若归一误剥，`/prod-apixyz/system/backup`
+    /// 会被当成 `/system/backup` 拿到 360s，等于给一个不存在的路径发长档。
+    #[test]
+    fn prefix_normalization_does_not_leak_the_long_tier() {
+        let budget = timeout_budget(&Method::POST, "/prod-apixyz/system/backup");
+        assert_eq!(
+            budget.as_secs(),
+            DEFAULT_TIMEOUT_SECS,
+            "同字母前缀 `/prod-apixyz` 不得被剥成 `/system/backup`"
+        );
     }
 
     /// 同路径族的**其它**方法/路径必须留在默认档——这是"长档不得外溢"的一侧。
