@@ -1001,12 +1001,32 @@ impl SysBackupService {
         &self,
         file_path: &std::path::Path,
     ) -> Result<i64, ServiceError> {
-        if self.config.backup.encryption != "aes256gcm" {
-            // off：不动文件，返回当前大小
-            let meta = tokio::fs::metadata(file_path)
-                .await
-                .map_err(|_| ServiceError::internal(&crate::tr!("error.backup.file_not_found")))?;
-            return Ok(meta.len() as i64);
+        // b478：走枚举解析，**非法取值按失败处理**（不再静默落进 off 分支）。
+        //
+        // 原判据 `if encryption != "aes256gcm" { 不动文件 }` 是 fail-open：
+        // `AES256GCM` / ` aes256gcm` / `aes-256-gcm` 等写法全部被当成 off，
+        // 用户以为开启了加密，实际拿到明文整库 dump 且无任何日志。
+        // 启动期 `validate_secrets` 已会拒绝非法值；这里再兜一层是因为
+        // 配置也可能在运行期被热改（`sys_config` 之外的路径），两层缺一不可。
+        match crate::config::settings::BackupEncryption::parse(&self.config.backup.encryption) {
+            Some(crate::config::settings::BackupEncryption::Off) => {
+                // off：不动文件，返回当前大小
+                let meta = tokio::fs::metadata(file_path).await.map_err(|_| {
+                    ServiceError::internal(&crate::tr!("error.backup.file_not_found"))
+                })?;
+                return Ok(meta.len() as i64);
+            }
+            Some(crate::config::settings::BackupEncryption::Aes256Gcm) => {}
+            None => {
+                // 用户要求了加密但取值读不懂 ⇒ 备份失败（不得交付明文）
+                tracing::error!(
+                    configured = %self.config.backup.encryption,
+                    "备份加密模式取值非法，拒绝产出明文备份（启动期本应已拒绝，请检查配置来源）"
+                );
+                return Err(ServiceError::internal(&crate::tr!(
+                    "error.backup.encryption_mode_invalid"
+                )));
+            }
         }
 
         let plaintext = tokio::fs::read(file_path)
@@ -2671,9 +2691,25 @@ mod backup_restore_contract_tests {
             .split("#[cfg(test)]")
             .next()
             .unwrap_or(settings_src);
+        // b478：判据从"钉某个字面量"改为"钉**调用形态**"。
+        //
+        // 原判据查 `backup.encryption == "aes256gcm"` 这个裸字符串比较。本轮把那种
+        // 比较**换掉了**（它正是缺陷：任何拼写差异都静默落进 off 分支 ⇒ 明文落盘）。
+        // 若判据仍钉旧字面量，就等于要求代码保留缺陷形态才能通过——这正是本仓
+        // 反复强调的"判据钉得太具体，修复反而判红"。
+        //
+        // 现在守两件**真正**的事：
+        //   ① `validate_secrets` 必须走枚举解析（`BackupEncryption::parse`），
+        //      即"每种取值都被显式分类"，而不是与某个字面量比较；
+        //   ② 解析的 None 分支必须拒绝启动（`bail!`），否则非法值被当成 off。
+        // 判 `parse(` 的**调用形态**（带括号）而不是裸名：裸名会被注释/文档满足。
         assert!(
-            settings_prod.contains("backup.encryption == \"aes256gcm\""),
-            "备份加密模式判据必须在 validate_secrets（开启态必须真加密：弱密钥启动期拒绝）"
+            settings_prod.contains("BackupEncryption::parse("),
+            "备份加密模式必须经 BackupEncryption::parse 分类（裸字符串比较会把拼写差异静默当成 off ⇒ 明文落盘）"
+        );
+        assert!(
+            settings_prod.contains("encryption 取值非法"),
+            "非法加密模式必须在启动期拒绝（validate_secrets 的 None 分支必须 bail）"
         );
         assert!(
             settings_prod.contains("pub backup: BackupConfig"),

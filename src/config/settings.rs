@@ -2104,6 +2104,52 @@ fn default_backup_encryption_mode() -> String {
     "off".to_string()
 }
 
+/// 备份 at-rest 加密模式（b478）。
+///
+/// ## 为什么要把裸字符串比较收敛成枚举
+///
+/// 读取侧原判据是 `if config.backup.encryption != "aes256gcm" { 不动文件 }`。
+/// 这个写法的失败方向是 **fail-open**：任何拼写差异（大小写、连字符、尾随空格、
+/// 手误）都会落进"off"分支，于是"要求了加密"的用户拿到一份**明文整库 dump**，
+/// 而日志里一行都没有——比直接报错危险得多。
+///
+/// 本仓对这类值的纪律是「枚举值必须有第二套校验」（AGENTS：这个值有没有配置入口 /
+/// 有没有第二套校验）。这里的两层是：
+/// 1. **启动期**：`validate_secrets` 调 [`BackupEncryption::parse`]，`None` ⇒ 拒绝启动
+///    （配置错误应当在部署时就暴露，而不是等到第一次恢复发现文件是明文）；
+/// 2. **读取期**：`encrypt_backup_file_if_enabled` 用同一个 `parse`，`None` 按
+///    **失败**处理（返回 Err 让备份失败），不再静默跳过。
+///
+/// 容错边界：只接受大小写与首尾空白差异（`AES256GCM` / ` aes256gcm ` 都算开启）。
+/// 刻意不接受 `aes-256-gcm` 这类"另一种写法"——那会让"允许的写法"变成一个需要
+/// 持续维护的清单，而拼错一个字母的代价是明文落盘。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupEncryption {
+    /// 不加密（默认，与改造前逐字节等价：dump 明文落盘）
+    Off,
+    /// AES-256-GCM 整块加密（SBEN1 自描述格式）
+    Aes256Gcm,
+}
+
+impl BackupEncryption {
+    /// 解析配置值；`None` = 非法取值（调用方必须拒绝，不得当成 `Off`）。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "aes256gcm" => Some(Self::Aes256Gcm),
+            _ => None,
+        }
+    }
+
+    /// 配置值的规范拼写（写回/日志用）
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Aes256Gcm => "aes256gcm",
+        }
+    }
+}
+
 /// 手动实现 Debug 以**脱敏**加密密钥（避免备份加密密钥进日志——AcmeConfig 同款惯例）
 impl fmt::Debug for BackupConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -3996,22 +4042,43 @@ impl Settings {
         // b395：备份加密开启时密钥强度校验（与 CONFIG_ENC_KEY 同一标准：≥32 字符 + deny-list）。
         // 开启态必须真加密：弱密钥等于把"加密备份"做成假安全（AES-256-GCM 对低熵密钥的
         // PBKDF2 防御有限），启动期拒绝优于首次恢复时才发现解不开。
-        if self.backup.encryption == "aes256gcm" {
-            let key = self.backup.encryption_key.trim();
-            if key.is_empty() {
-                anyhow::bail!(
-                    "备份加密 encryption=aes256gcm 时必须配置 encryption_key（≥32 随机字符）"
-                );
+        //
+        // b478：**非法取值必须在启动期拒绝，不得静默按明文处理**。
+        //
+        // 病根：`encrypt_backup_file_if_enabled` 的判据是 `if encryption != "aes256gcm" { 不动文件 }`
+        // ⇒ 写成 `AES256GCM`（大小写）、` aes256gcm`（尾随空格）、`aes-256-gcm`（连字符）
+        // 或任何拼写错误时，全部落进"off"分支：**整库 dump 明文落盘且零日志零告警**，
+        // 而该字段自述"开启态必须真加密（fail-closed）"。
+        // 这是本仓反复出现的"枚举值靠字符串相等判定、没有第二套校验"形态
+        // （AGENTS：「这个值有没有配置入口 / 有没有第二套校验」）。
+        //
+        // 修法两层：① 这里把取值收敛成枚举（大小写与首尾空白容错，但拼写错误拒绝）；
+        // ② 读取侧走 `BackupEncryption::parse` 而非裸字符串比较（见该枚举文档）。
+        match BackupEncryption::parse(&self.backup.encryption) {
+            Some(BackupEncryption::Off) => {}
+            Some(BackupEncryption::Aes256Gcm) => {
+                let key = self.backup.encryption_key.trim();
+                if key.is_empty() {
+                    anyhow::bail!(
+                        "备份加密 encryption=aes256gcm 时必须配置 encryption_key（≥32 随机字符）"
+                    );
+                }
+                if is_weak_secret(key) {
+                    anyhow::bail!("备份加密密钥命中弱/占位密钥 deny-list，请更换为强随机密钥");
+                }
+                if key.len() < 32 {
+                    anyhow::bail!(
+                        "备份加密密钥长度不足 32 字节（当前 {} 字节），低熵密钥无法提供有效防御",
+                        key.len()
+                    );
+                }
             }
-            if is_weak_secret(key) {
-                anyhow::bail!("备份加密密钥命中弱/占位密钥 deny-list，请更换为强随机密钥");
-            }
-            if key.len() < 32 {
-                anyhow::bail!(
-                    "备份加密密钥长度不足 32 字节（当前 {} 字节），低熵密钥无法提供有效防御",
-                    key.len()
-                );
-            }
+            None => anyhow::bail!(
+                "[backup].encryption 取值非法（当前 `{}`）。允许值：`off` | `aes256gcm`\
+                 （大小写与首尾空白不敏感）。拒绝启动的理由：非法值会被读取侧当成 off ⇒\
+                 整库 dump 明文落盘且无任何告警。",
+                self.backup.encryption
+            ),
         }
         Ok(())
     }
