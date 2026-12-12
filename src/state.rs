@@ -403,7 +403,11 @@ impl AppState {
             db.clone(),
             config.config_enc_key.clone(),
             vec![config.jwt.audience.clone(), config.jwt.issuer.clone()],
-        );
+        )
+        // b478：跨端拉黑的 TTL 必须 ≥ IdP 会话 JWT 的真实寿命上限。
+        // 不注入时 SsoService 退化为 24h 常量（默认配置下等价），配大 expire_hours 后
+        // 不注入就是 fail-open（登出的会话在 24h 后复活）。派生函数与 online 键 TTL 同源。
+        .with_session_ttl_secs(config.jwt.effective_expire_secs());
         let user_erasure_service =
             UserErasureService::new(db.clone(), store.clone(), config.clone());
 

@@ -101,7 +101,7 @@ async fn test_tenant_scope_isolation() {
     let mut edit_dto = upsert_dto("it_tenant_b_hijack");
     edit_dto.sso_client_id = b.client.sso_client_id;
     let err = svc
-        .edit_client(edit_dto, "tenant5-admin", 5)
+        .edit_client(edit_dto, "tenant5-admin", 5, &ctx.state.store)
         .await
         .unwrap_err();
     assert_eq!(err.code, 404, "跨租户改应 404");

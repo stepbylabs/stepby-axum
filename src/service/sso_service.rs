@@ -602,6 +602,15 @@ pub struct SsoService {
     /// 动态保留字（v4 §1.3）：平台 jwt.audience / jwt.issuer 等可配置值，
     /// 构造时由调用方从配置注入，add_client 时与静态表一并比对。
     reserved_ids: Vec<String>,
+    /// IdP 会话 JWT 的最长寿命（秒，`jwt.expire_hours` 经钳制后的派生值）。
+    ///
+    /// b478 立案：`blacklist_user_sessions` 原用**硬编码 86_400**（24h）给拉黑条目定 TTL，
+    /// 理由是"索引与 JWT 同 TTL，24h 足以覆盖任何在途会话"。这个前提只在
+    /// `expire_hours <= 24` 时成立；把它配成 72（配置允许 1..=8760）后，
+    /// 用户登出 → 拉黑 24h → 25h 后黑名单键过期 → **原 JWT 仍有 47h 有效期 ⇒ 会话复活**。
+    /// 同一仓 `auth_service::logout` 用的是 `claims.exp` 精确 TTL，两处口径相反，
+    /// 且常量方向是"短于真实寿命"⇒ fail-open。改为注入真实上限后，拉黑 TTL 恒 ≥ 会话寿命。
+    session_ttl_secs: i64,
 }
 
 impl SsoService {
@@ -611,20 +620,53 @@ impl SsoService {
             consent_repo: SysOauthConsentRepository::new(db),
             enc_key,
             reserved_ids,
+            // 未注入时的保守默认：24h（与注入前的行为逐字节等价，避免测试/工具构造点行为漂移）
+            session_ttl_secs: 24 * 3600,
         }
     }
 
-    /// 查询用户资料（昵称/邮箱，v4 §6 email scope 数据链路；查不到返回空串，
-    /// 不阻断授权流程——scope 按最小化原则不输出空 claim 之外的敏感信息）
-    async fn lookup_user_profile(&self, user_id: i64) -> (String, String) {
+    /// 注入 IdP 会话 JWT 的真实寿命上限（秒），供跨端拉黑定 TTL。
+    ///
+    /// 调用点：`state::AppState::new`（值来自 `config.jwt.effective_expire_secs()`，
+    /// 与 `auth_service` 的 online 键 TTL 同一派生函数，不手算）。
+    /// 用 builder 而非改构造签名：`SsoService::new` 有测试与工具侧的既有调用点，
+    /// 改签名会让"忘记注入"变成编译错误——这里刻意选择"漏注入时退化为旧行为"，
+    /// 因为旧行为（24h）在默认配置（24h）下是对的，退化不产生新的安全倒退。
+    pub fn with_session_ttl_secs(mut self, secs: u64) -> Self {
+        // 0 表示"未配置/读失败"：保持默认而不是把 TTL 定成 0（那会让拉黑立即过期 = 完全不拉黑）
+        if secs > 0 {
+            self.session_ttl_secs = i64::try_from(secs).unwrap_or(24 * 3600);
+        }
+        self
+    }
+
+    /// 查询用户资料（昵称/邮箱，v4 §6 email scope 数据链路）。
+    ///
+    /// b478：**三态必须分开**——「用户真的没有邮箱」与「读库失败」不能同形。
+    /// 原实现 `_ => (String::new(), String::new())` 把 `Err` 与 `None` 折叠成同一结果，
+    /// 于是 DB 抖动时签发的 id_token 里 `email:""` + `email_verified:false`，
+    /// RP 侧用户邮箱被清空，而日志里一行都没有——与"该用户没填邮箱"逐字节相同，
+    /// 事后无法归因。现在读失败**上抛**（授权流程 503 可重试），
+    /// 只有"查到了但没邮箱"才产出空串。
+    async fn lookup_user_profile(&self, user_id: i64) -> Result<(String, String), ServiceError> {
         use sea_orm::EntityTrait;
-        match crate::entity::sys_user::Entity::find_by_id(user_id)
+        let found = crate::entity::sys_user::Entity::find_by_id(user_id)
             .one(self.client_repo.base().db())
             .await
-        {
-            Ok(Some(u)) => (u.nick_name.clone(), u.email.clone().unwrap_or_default()),
-            _ => (String::new(), String::new()),
-        }
+            .map_err(|e| {
+                tracing::error!(user_id, error = %e, "SSO 授权码阶段查用户资料失败（上抛而非空资料）");
+                ServiceError::new(503, crate::tr!("error.common.cache_failed")).with_source(e)
+            })?;
+        Ok(match found {
+            Some(u) => (u.nick_name.clone(), u.email.clone().unwrap_or_default()),
+            // 用户被并发删除：授权码不该继续签发（否则 RP 拿到一个不存在的身份）
+            None => {
+                tracing::warn!(user_id, "SSO 授权码阶段用户已不存在，拒绝签发");
+                return Err(ServiceError::unauthorized(&crate::tr!(
+                    "error.auth.login_info_missing"
+                )));
+            }
+        })
     }
 
     /// 解密客户端 id_token_secret（v3-P1'-4）。
@@ -748,6 +790,33 @@ impl SsoService {
         if client.enabled != "1" {
             return Err(ServiceError::bad_request(&crate::tr!(
                 "error.sso.client_disabled"
+            )));
+        }
+        // 2.1 租户归属（b478）：client 是**租户私有资源**（`sys_oauth_client.tenant_id`
+        //     已参与集合读过滤，单条读写走 `tenant_allowed`；平台创建的为 0，对租户不可见）。
+        //
+        //     病根：协议面（authorize/consent/userinfo）此前完全不校验 client 的租户，
+        //     与写侧 404 隔离口径**相反**——租户 A 建的 `client_id=x`，租户 B 的用户
+        //     访问 `/sso/authorize?client_id=x` 能成功拿到授权码，A 的 RP 收到的是
+        //     B 租户用户的身份（`CodeBinding.tid=B`），同时 B 用户能读到 A 的应用名/logo。
+        //     写侧强隔离、读侧不设限 = 同一判据两套严格度。
+        //
+        //     语义：`tenant_allowed(identity.tid, client.tenant_id)` —— 平台操作者（tid=0）
+        //     可授权任意客户端；租户用户只能授权**本租户**的客户端。平台级客户端
+        //     （`tenant_id = 0`）对租户用户**不可用**：与"平台资源对租户不可见"一致，
+        //     否则等于所有租户共用同一个 client_secret 边界。
+        //
+        //     对外口径：与"客户端不存在"**同一错误**（不泄露"这个 client 存在但属于别人"）。
+        if !crate::common::tenant::tenant_allowed(identity.tid, client.tenant_id) {
+            tracing::warn!(
+                user_id = identity.user_id,
+                user_tid = identity.tid,
+                client_tid = client.tenant_id,
+                client_id = %params.client_id,
+                "SSO 授权请求跨租户（拒绝，与客户端不存在同一口径）"
+            );
+            return Err(ServiceError::not_found(&crate::tr!(
+                "error.sso.client_not_found"
             )));
         }
 
@@ -1036,8 +1105,13 @@ impl SsoService {
             // 能取到。副作用说明：校验不匹配时票也已被消费——这是**更紧**的方向
             // （原实现"不匹配不烧票"反而留出了拿票无限试参数的探测旁路）。
             let raw: Option<String> = store.consume(&key).await.map_err(|e| {
-                tracing::error!(error = %e, "同意票据原子消费失败（存储异常）");
-                invalid()
+                // b478：存储异常必须与"票据无效"分开。原实现把 Err 折成 400
+                // （`consent_ticket_invalid` = 参数错误语义、客户端不应重试），而真实原因
+                // 是后端共享态不可用 ⇒ 应 503 + 可重试。同文件 `resolve_session` 对同类
+                // 存储失败就是 503 fail-closed；两处口径相反时，运维在日志里看到的是
+                // 一片"用户参数错误"，真实故障（Redis/DB 抖动）被伪装成客户端问题。
+                tracing::error!(error = %e, "同意票据原子消费失败（存储异常，按 503 返回）");
+                ServiceError::new(503, crate::tr!("error.common.cache_failed")).with_source(e)
             })?;
             let Some(ticket) = raw.and_then(|s| serde_json::from_str::<ConsentTicket>(&s).ok())
             else {
@@ -1134,7 +1208,8 @@ impl SsoService {
         let code = random_urlsafe(32);
         // v4 §6：查一次用户资料填充 email/nick_name（email scope 的真实数据链路；
         // 绑定随码缓存，token 兑换与 userinfo 无需再查库）
-        let (nick_name, email) = self.lookup_user_profile(user_id).await;
+        // b478：读失败上抛（503），不再折成空资料静默污染 id_token
+        let (nick_name, email) = self.lookup_user_profile(user_id).await?;
         // v5-E5：TOTP 启用状态快照（totp:enabled:{uid}；fail-open 查询失败视为未启用，
         // 与登录链路 fail-closed 不同——此处仅影响 acr 声明强度，不涉放行决策）。
         // 原实现为 EXISTS：等价改写为 GET 命中即存在（键值不被消费）。
@@ -1638,7 +1713,7 @@ impl SsoService {
         store: &Arc<dyn SharedStore>,
     ) -> Result<(), OidcError> {
         // 客户端认证（失败 → invalid_client 401，由 handler 映射）
-        self.verify_token_client(params).await?;
+        let client = self.verify_token_client(params).await?;
         let Some(token) = params.token.as_deref().filter(|s| !s.is_empty()) else {
             // 缺 token 参数：按规范返回 200（不泄漏存在性）
             return Ok(());
@@ -1652,9 +1727,27 @@ impl SsoService {
             .await
             .map_err(|_| OidcError::new("server_error", crate::tr!("error.common.cache_failed")))?;
         if let Some(json) = at_json {
-            let user_id = serde_json::from_str::<AccessBinding>(&json)
-                .map(|b| b.user_id)
-                .unwrap_or(0);
+            let binding = serde_json::from_str::<AccessBinding>(&json).ok();
+            let user_id = binding.as_ref().map(|b| b.user_id).unwrap_or(0);
+            // b478：**只能吊销自己签发的令牌**（RFC 7009 §2.1）。
+            //
+            // 病根：原实现拿到 token 就直接 DEL，不校验归属。已认证的 client A 用自己
+            // 凭据把 client B 的 AT/RT 传进 `/sso/revoke` 就能删掉它（前置条件是需要
+            // 知道对方令牌明文，故不是任意攻击，但这是"同一判据两套严格度"：
+            // `introspect` 明确比对 `binding.client_id`，`revoke` 不比对）。
+            //
+            // 语义按 RFC 7009：不属于本客户端的令牌**不执行吊销**，但**仍返回 200**
+            // （规范要求不泄漏令牌是否存在/属于谁）。因此这里 return Ok(()) 而非报错。
+            if let Some(b) = binding.as_ref()
+                && b.client_id != client.client_id
+            {
+                tracing::warn!(
+                    asked_by = %client.client_id,
+                    issued_to = %b.client_id,
+                    "吊销请求的令牌并非本客户端签发（按 RFC 7009 忽略且返回 200）"
+                );
+                return Ok(());
+            }
             // b126：删除失败必须上抛——此前 `let _: Result` 把它吞掉，客户端收到 200
             // 而令牌仍然可用（与 `revoke_user_sso_tokens` 的 fail-closed 口径相反）。
             purge_token(
@@ -1675,9 +1768,19 @@ impl SsoService {
             .await
             .map_err(|_| OidcError::new("server_error", crate::tr!("error.common.cache_failed")))?;
         if let Some(json) = rt_json {
-            let user_id = serde_json::from_str::<RefreshBinding>(&json)
-                .map(|b| b.user_id)
-                .unwrap_or(0);
+            let binding = serde_json::from_str::<RefreshBinding>(&json).ok();
+            let user_id = binding.as_ref().map(|b| b.user_id).unwrap_or(0);
+            // b478：同上——RT 同样只能由签发它的客户端吊销
+            if let Some(b) = binding.as_ref()
+                && b.client_id != client.client_id
+            {
+                tracing::warn!(
+                    asked_by = %client.client_id,
+                    issued_to = %b.client_id,
+                    "吊销请求的 RT 并非本客户端签发（按 RFC 7009 忽略且返回 200）"
+                );
+                return Ok(());
+            }
             purge_token(
                 store.as_ref(),
                 rt_key,
@@ -2032,6 +2135,58 @@ impl SsoService {
             .ok_or_else(invalid)?;
         if client.enabled != "1" {
             return Err(invalid());
+        }
+
+        // b478：绑定里的租户与 client 的租户必须一致（同一判据在 authorize 已生效）。
+        //
+        // 只在校验 authorize 时拦是不够的：`sso:at:{hash}` 绑定是**授权码阶段**写入的
+        // （含 `tid`），而 client 的 `tenant_id` 可以在之后被改（平台侧迁移/重挂）。
+        // 两处不一致意味着"这个令牌是 A 租户身份签给 B 租户应用"——同一份数据
+        // 被两个租户边界共用。按 `invalid_token` 拒绝（不泄露哪一侧不匹配）。
+        if !crate::common::tenant::tenant_allowed(binding.tid, client.tenant_id) {
+            tracing::warn!(
+                user_id = binding.user_id,
+                binding_tid = binding.tid,
+                client_tid = client.tenant_id,
+                client_id = %binding.client_id,
+                "userinfo：令牌租户与客户端租户不一致（拒绝）"
+            );
+            return Err(invalid());
+        }
+
+        // b478：**租户运行时必须与 token_refresh 同口径复检**。
+        // 病根：`token_refresh` 会 fail-closed 拒绝停用租户续期（见该函数里
+        // `eval_tenant_runtime_state` 那段），但 `userinfo` 只查 client.enabled、
+        // 不查租户状态 ⇒ 租户被停用后，存量 AT 在其 TTL 内仍能取到
+        // `preferred_username`/`email`。同一道闸门两处只装了一处，
+        // "停用租户 = 立即断供"这条承诺在 userinfo 上不成立。
+        //
+        // 口径与 token_refresh 完全一致：读失败 fail-closed（不能因为存储抖动
+        // 就当成"租户正常"），宽限期放行（只读约束由业务中间件按写方法拦截，
+        // userinfo 本身是只读端点）。
+        if binding.tid != 0 {
+            let state_key = crate::common::tenant::tenant_state_key(binding.tid);
+            let exp_key = crate::common::tenant::tenant_expire_key(binding.tid);
+            let vals: Vec<Option<String>> =
+                store.get_many(&[state_key, exp_key]).await.map_err(|_| {
+                    OidcError::new("server_error", crate::tr!("error.common.cache_failed"))
+                })?;
+            let expire_epoch = vals
+                .get(1)
+                .and_then(|v| v.as_deref())
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            let runtime = crate::common::tenant::eval_tenant_runtime_state(
+                vals.first().and_then(|v| v.as_deref()),
+                expire_epoch,
+                chrono::Utc::now().timestamp(),
+            );
+            if runtime == crate::common::tenant::TenantRuntimeState::Disabled {
+                return Err(OidcError::new(
+                    "invalid_token",
+                    crate::tr!("error.tenant.disabled"),
+                ));
+            }
         }
 
         // 按 scope 最小化下发（v2-I8/§6：profile→preferred_username/name；email→email/email_verified）
@@ -2394,6 +2549,7 @@ impl SsoService {
         dto: SsoClientUpsertDto,
         update_by: &str,
         operator_tid: i64,
+        store: &Arc<dyn SharedStore>,
     ) -> Result<SsoClientVo, ServiceError> {
         if dto.sso_client_id <= 0 {
             return Err(ServiceError::bad_request(&crate::tr!(
@@ -2522,6 +2678,34 @@ impl SsoService {
                     ServiceError::internal("更新客户端失败").with_source(db_err)
                 }
             })?;
+
+        // b478：**停用必须级联吊销存量 AT**，与 `toggle_client` 同口径。
+        //
+        // 病根：`enabled` 是 `SsoClientUpsertDto` 的可编辑列（`normalize_flag` 允许传 "0"），
+        // 但本函数此前只落库、不吊销；而 `toggle_client`（另一个把 enabled 改 0 的入口）
+        // 有 `revoke_user_client_tokens` 级联。同一语义两个写入口、两种严格度：
+        // 管理员用"编辑"停用客户端 → 名下用户手里的 access_token 继续有效；
+        // 之后再启用（编辑或开关）→ 那批本该被永久作废的令牌原样复活。
+        // 反向也成立：只走编辑停用时，用户"停用即失效"的预期从未兑现。
+        //
+        // 位置在事务提交之后：吊销是共享态副作用，不得回滚业务写入（否则"库说停用了、
+        // 令牌还在"，比不吊销更难排查）。`saved.enabled` 取的是**落库后的真实值**，
+        // 而不是 dto 里的入参（`normalize_flag` 可能把它规整过）。
+        if saved.enabled != "1" {
+            let user_ids = self
+                .consent_repo
+                .user_ids_by_client(&saved.client_id)
+                .await?;
+            let mut cascade = RevokeTally::default();
+            for uid in user_ids {
+                cascade.merge(
+                    &self
+                        .revoke_user_client_tokens(store, uid, &saved.client_id)
+                        .await,
+                );
+            }
+            log_revoke_tally("编辑停用 SSO 客户端", &cascade);
+        }
         Ok(client_to_vo(saved))
     }
 
@@ -3202,8 +3386,11 @@ impl SsoService {
         if hashes.is_empty() {
             return;
         }
-        // 会话剩余寿命未知（索引与 JWT 同 TTL），拉黑 24h 足以覆盖任何在途会话
-        let exp_at = chrono::Utc::now().timestamp() + 86_400;
+        // b478：TTL 必须 ≥ 会话 JWT 的真实寿命上限，否则登出后的会话会"复活"。
+        // 原实现硬编码 86_400（24h），在 `jwt.expire_hours > 24` 的配置下是 fail-open。
+        // `session_ttl_secs` 由 `state` 从 `config.jwt.effective_expire_secs()` 注入，
+        // 与 `auth_service` 的 online 键 TTL 同一派生函数（不在这里再手算一遍）。
+        let exp_at = chrono::Utc::now().timestamp() + self.session_ttl_secs;
         let mut revoked = 0usize;
         let mut failed = 0usize;
         for h in &hashes {

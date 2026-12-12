@@ -1008,7 +1008,13 @@ pub async fn client_edit(
 ) -> Result<AjaxResult<SsoClientVo>, AppError> {
     let vo = state
         .sso_service
-        .edit_client(dto, operator.username(), operator.tenant_id())
+        .edit_client(
+            dto,
+            operator.username(),
+            operator.tenant_id(),
+            // b478：停用编辑必须能级联吊销存量 AT（与 toggle 同口径）
+            &state.store,
+        )
         .await?;
     Ok(AjaxResult::success(vo))
 }
