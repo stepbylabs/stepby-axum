@@ -236,9 +236,33 @@ pub async fn login_finish(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let username = dto.username.clone();
+    // b478：TOTP 码在 move 进 service 前取出（dto 随后被 `login_finish` 消费）
+    let totp_code = dto.totp_code.clone();
 
     // 1. 断言校验 + 归属校验（失败统一 401），返回已认证用户
     let user = state.webauthn_service.login_finish(&username, dto).await?;
+
+    // 1.5 TOTP 第二因素（b478）：passkey 是单因素，用户若另启 TOTP 必须同时通过。
+    //
+    // 病根：此前本链路直接进 `finalize_webauthn_login` 签发令牌，**从不查** TOTP 状态。
+    // 与密码登录（`auth_service::login` 第 5.5 步 `verify_totp_if_enabled`）口径相反：
+    // 用户启用 TOTP 后以为"账号有两把锁"，实际只要 passkey 就能单因素登录。
+    // 更严重的组合见 `is_pat_management_path` 的注释——PAT 能绑定 passkey（已一并修），
+    // 于是"缩权 PAT → 绑 passkey → passkey 登录绕过 TOTP → 全权 JWT"。
+    //
+    // 复用同一函数（不另写一份判定）：失败限流、锁定、审计日志、fail-closed 语义
+    // 全部与密码链路同源。放在 `finalize_webauthn_login` **之前**：未通过第二因素时
+    // 不得产生任何令牌/在线记录。
+    state
+        .auth_service
+        .verify_totp_for_webauthn_login(
+            &user,
+            totp_code.as_deref(),
+            &login_ip,
+            user_agent,
+            &state.store,
+        )
+        .await?;
 
     // 2. 复用既有登录完成链路签发令牌（不另写令牌逻辑）
     let vo = state

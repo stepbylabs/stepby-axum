@@ -475,11 +475,26 @@ pub async fn get_routers(
 )]
 pub async fn unlock_screen(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     operator: Operator,
     Json(dto): Json<UnlockScreenDto>,
 ) -> Result<AjaxResult<()>, AppError> {
     let user_id: i64 = operator.user_id_i64()?;
-    state.auth_service.unlock_screen(user_id, dto).await?;
+    // b478：锁屏解锁要落失败计数与登录日志，必须带来源信息（与 login 同源提取）
+    let login_ip = extract_client_ip(
+        &headers,
+        peer_addr.ip(),
+        &state.config.server.trusted_proxies,
+    );
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    state
+        .auth_service
+        .unlock_screen(user_id, dto, &state.store, &login_ip, user_agent)
+        .await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.unlock")))
 }
 

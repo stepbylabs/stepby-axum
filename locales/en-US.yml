@@ -100,6 +100,7 @@ error:
     auth_unavailable: Authentication service temporarily unavailable, please try again later
     rate_limited: Too many requests, please try again later
     password_locked: Too many failed password attempts, please try again in 5 minutes
+    login_busy: A login request for this account is already in progress, please try again shortly
     password_verify_failed: Password verification failed, please try again later
     logout_failed: Logout processing failed, please try again
     totp_required: Two-factor verification required
@@ -483,6 +484,7 @@ error:
     filename_invalid_restore: Backup file name is invalid
     file_exist_check_join_failed: File existence check task join failed
     file_not_found: Backup file does not exist
+    encryption_mode_invalid: Invalid backup encryption mode (only off / aes256gcm are supported); refusing to produce a plaintext backup
     restore_process_start_failed: Failed to start restore process
     restore_process_exec_failed: Restore process execution failed
     delete_file_task_failed: Delete backup file task failed
@@ -910,6 +912,7 @@ log:
     geo_alert: "Impossible-travel alert: region changed from %{prev} to %{now}"
     tenant_disabled: Tenant has been disabled
     tenant_grace: Tenant has expired (read-only during grace period)
+    unlock_failed: Screen unlock failed (wrong password)
   oauth:
     login_success: "Third-party login successful (%{provider})"
     login_failed: "Third-party login failed (%{provider})"

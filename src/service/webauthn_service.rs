@@ -126,6 +126,17 @@ pub struct WebauthnLoginFinishDto {
     #[serde(rename = "type")]
     pub type_: String,
     pub response: AssertionResponseDto,
+    /// TOTP 六位码（b478）。
+    ///
+    /// 为什么必须在这里：passkey 是**单因素**——断言校验通过即等于"持有该设备"，
+    /// 而用户若另外启用了 TOTP（`totp:enabled:{uid}`），登录就必须同时满足两个因素。
+    /// 此前 `finalize_webauthn_login` 直接签发令牌、从不查 TOTP 状态 ⇒
+    /// 攻击者只要拿到 passkey（或把自己的 passkey 绑到受害者账号，见下）就能
+    /// 完全绕过 TOTP。这与密码登录链路（第 5.5 步 `verify_totp_if_enabled`）口径不一致。
+    ///
+    /// `None` = 客户端未提交；服务端按"该用户是否启用 TOTP"决定是否需要（见 handler）。
+    #[serde(default)]
+    pub totp_code: Option<String>,
 }
 
 /// 登录响应内的断言对象（Base64url）

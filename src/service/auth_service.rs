@@ -575,13 +575,45 @@ impl AuthService {
         // 2. IP 限流校验
         self.check_rate_limit(store, &ctx).await?;
 
-        // 3. 用户失败次数校验
-        self.check_fail_count(store, &ctx).await?;
-
-        // 4. 用户查询 + 状态校验 + 密码校验（返回 verify_result 以避免重复 Argon2 verify）
-        let (user, verify_result) = self
-            .verify_user_credentials(&ctx, &raw_username, &dto.password, store)
-            .await?;
+        // 3. 用户失败次数校验 → 4. 凭据校验 → 失败计数，三步必须在**同一个互斥窗口**内。
+        //
+        // b478 立案：原实现是 `check_fail_count`（读计数）→ `verify_user_credentials`
+        // （Argon2 校验，失败时 `incr_with_ttl`）。三段之间没有任何互斥，于是：
+        // 20 个并发错误口令请求全部在计数为 0/4 时通过 check（此时还没人自增），
+        // 全部进入 Argon2 校验，计数随后才各自 +1 ⇒ 300s 窗口内的**实际尝试次数
+        // 不受 5 次上限约束**。IP 限流按 IP 分桶，跨 IP（肉鸡/代理池）完全无效，
+        // 因此这道用户维度的锁定是唯一的账号级防线，必须真正原子。
+        //
+        // 为什么用闸而不是"先自增再校验"：后者会让**成功登录**也消耗配额
+        // （正常用户一天登 5 次就被锁），语义错误。正确的不变式是"同一账号的
+        // 「读计数→判定→校验→计数」串行执行"，这正是 `write_guard` 的形状。
+        //
+        // 锁键按**归一化用户名**分片（与失败计数键同一派生函数 `login_fail_key`）：
+        // 分片粒度错了就等于没有互斥（按 IP 分片挡不住跨 IP、按全局分片会串行化
+        // 全部登录）。TTL 取 30s：Argon2 校验约 18ms，正常路径远小于此；TTL 只是
+        // 进程崩溃时的兜底（`HeldLock` 的 Drop 与显式 release 覆盖正常路径）。
+        const LOGIN_CREDENTIAL_GUARD_TTL_SECS: u64 = 30;
+        // 锁键必须与失败计数键**同源归一化**（trim + 小写折叠）：否则 `Admin` 与 `admin`
+        // 各自持有一把锁，变体爆破重新获得两倍并发度——正是 b348/b416 收敛过的那类缺陷。
+        // 前缀单独给（不复用 login_fail 前缀），避免与计数键共用命名空间时被误当计数读。
+        let guard_key = login_fail_key("login_verify", ctx.username);
+        let (user, verify_result) = crate::common::write_guard::with_write_guard(
+            store,
+            &guard_key,
+            LOGIN_CREDENTIAL_GUARD_TTL_SECS,
+            || {
+                ServiceError::new(429, crate::tr!("error.auth.login_busy"))
+                    .with_retry_after(LOGIN_CREDENTIAL_GUARD_TTL_SECS)
+            },
+            async {
+                // 闸内重读计数（不得用闸外的快照：那正是本缺陷的形态）
+                self.check_fail_count(store, &ctx).await?;
+                // 4. 用户查询 + 状态校验 + 密码校验（失败时在闸内自增计数）
+                self.verify_user_credentials(&ctx, &raw_username, &dto.password, store)
+                    .await
+            },
+        )
+        .await?;
 
         // 5. 密码升级（MD5 → Argon2，best-effort）
         self.upgrade_password_if_needed(&user, &dto.password, verify_result)
@@ -1113,6 +1145,26 @@ impl AuthService {
             None => {
                 // L-1：用户不存在时不计数（避免无效用户名污染失败计数导致真实用户被锁）
                 // 用户不可识别 → 平台租户 0 / user_id 0（平台级审计）
+                //
+                // b478：**必须与存在用户消耗同样的时间**，否则用户名可枚举。
+                //
+                // 病根：不存在分支只走 1~2 次 SELECT 就返回，而存在用户还要付一次
+                // Argon2id（实测基线 17.7ms，`benches/hot_paths.rs`）⇒ 响应时间差
+                // 一个数量级以上，攻击者用一次计时就能把"用户存在"筛出来。文案已统一
+                // （都是 `login_failed`）、状态码已统一（都是 401），**时序没统一**——
+                // 反枚举只做了一半，等于没做。
+                //
+                // 修法：跑一次**真实的** Argon2 校验（对固定 dummy 摘要），使两条路径
+                // 的 CPU 开销一致。不用 `sleep`：睡眠时间与真实校验耗时不等，机器负载
+                // 一变就又分出高下；而做同样的计算，两侧耗时天然同步。
+                // dummy 摘要在**运行时惰性生成**（不是硬编码常量）：硬编码的 PHC 串会把
+                // argon2 参数（m/t/p）钉死在源码里，配置一变就与实际校验耗时脱钩，
+                // 而反枚举判据看不见这件事。
+                let dummy = dummy_argon2_phc();
+                let _ = tokio::task::spawn_blocking(move || {
+                    verify_password_with_upgrade_hint("timing-equalizer-dummy-input", &dummy)
+                })
+                .await;
                 self.write_login_log_best_effort(
                     ctx,
                     "1",
@@ -2019,6 +2071,39 @@ impl AuthService {
             .await
     }
 
+    /// Passkey 登录的第二因素校验（b478）。
+    ///
+    /// 为什么需要这个包装：`verify_totp_if_enabled` 是私有的、且需要 `LoginContext`
+    /// （含 login_ip / browser / os，供失败审计落库）。passkey 链路在 handler 层
+    /// 才有这些信息，故在此提供一个只暴露"用户 + 码 + 审计上下文"的入口，
+    /// **内部仍走同一个 `verify_totp_if_enabled`**——判定、限流、锁定、日志全同源，
+    /// 不另写第二份（两份必然漂移）。
+    ///
+    /// 语义：用户未启用 TOTP ⇒ 直接 Ok（passkey 单因素足够）；已启用 ⇒ 必须给出有效码，
+    /// 缺失/错误按既有 1003/429 契约返回（与密码登录逐字段一致）。
+    pub async fn verify_totp_for_webauthn_login(
+        &self,
+        user: &SysUserModel,
+        totp_code: Option<&str>,
+        login_ip: &str,
+        user_agent: &str,
+        store: &Arc<dyn SharedStore>,
+    ) -> Result<(), ServiceError> {
+        let browser = parse_browser(user_agent);
+        let os = parse_os(user_agent);
+        // 位置信息在此不是判定依据（只进日志），取空串即可避免再查一次 IP 库；
+        // `LoginContext` 的 login_location 仅用于写 `sys_logininfor`。
+        let ctx = LoginContext {
+            username: &user.user_name,
+            login_ip,
+            login_location: "",
+            browser: &browser,
+            os: &os,
+        };
+        self.verify_totp_if_enabled(store, &ctx, user, totp_code)
+            .await
+    }
+
     /// 锁屏解锁（需登录态，校验当前用户密码）
     ///
     /// 流程：
@@ -2030,30 +2115,112 @@ impl AuthService {
         &self,
         user_id: i64,
         dto: UnlockScreenDto,
+        store: &Arc<dyn SharedStore>,
+        login_ip: &str,
+        user_agent: &str,
     ) -> Result<(), ServiceError> {
         crate::common::i18n::validate(&dto)?;
 
         let vo = self.user_service.get_user_by_id(user_id).await?;
         let user = vo.user;
 
-        // Argon2 verify 是 CPU 密集型同步操作，用 spawn_blocking 包裹（P0-31）
+        // b478：**锁屏解锁必须与登录同受失败计数约束**。
+        //
+        // 病根：原实现只做一次 Argon2 校验，失败直接 401——没有失败计数、没有独立限流、
+        // 不写 `sys_logininfor`。攻击者接触一台未锁屏的终端（或窃得 token）后可以
+        // **无限次**猜密码，而这条链连"有人正在爆破"这件事都留不下痕迹
+        // （`initialize/rate_limit.rs` 的敏感档只登记了管理员解锁端点
+        // `/monitor/logininfor/unlock/{userName}`，不是本端点）。
+        //
+        // 锁屏的语义本来就是"离开后要重新证明是你"——它是登录的第二形态，
+        // 因此必须复用**同一套**计数键与锁定窗口（`login_fail:` 族）：这样
+        // ① 两处共享配额（不能靠换端点拿双倍尝试次数）；
+        // ② 管理员"解锁用户"一处操作同时解除两边的锁；
+        // ③ 锁定文案与登录逐字相同（不泄露"这条链也计数"）。
+        //
+        // 锁键同样按归一化用户名分片（与登录闸同一派生），防止变体绕过。
+        const UNLOCK_GUARD_TTL_SECS: u64 = 30;
+        let guard_key = login_fail_key("login_verify", &user.user_name);
+        let username = user.user_name.clone();
+        let password = dto.password;
         let stored_password = user.password.as_deref().unwrap_or("").to_string();
-        let password_for_verify = dto.password;
-        let verify_result = tokio::task::spawn_blocking(move || {
-            verify_password_with_upgrade_hint(&password_for_verify, &stored_password)
-        })
+        let login_ip = login_ip.to_string();
+        let user_agent = user_agent.to_string();
+        crate::common::write_guard::with_write_guard(
+            store,
+            &guard_key,
+            UNLOCK_GUARD_TTL_SECS,
+            || {
+                ServiceError::new(429, crate::tr!("error.auth.login_busy"))
+                    .with_retry_after(UNLOCK_GUARD_TTL_SECS)
+            },
+            async {
+                // 闸内先读计数：已锁则不再做 Argon2（否则锁定形同虚设——每次请求仍付一次校验）
+                let fail_key = login_fail_key(LOGIN_FAIL_PREFIX, &username);
+                let (fail_count, _malformed) = fail_count_from_store(
+                    store.get(&fail_key).await.map_err(|e| {
+                        tracing::error!("锁屏解锁失败计数查询失败（fail-closed）: {}", e);
+                        ServiceError::new(503, crate::tr!("error.auth.auth_unavailable"))
+                    })?,
+                    MAX_LOGIN_FAIL_COUNT,
+                );
+                if fail_count >= MAX_LOGIN_FAIL_COUNT {
+                    return Err(
+                        ServiceError::new(429, crate::tr!("error.auth.password_locked"))
+                            .with_retry_after(
+                                crate::shared_store::lockout_retry_after_secs(
+                                    store.as_ref(),
+                                    &fail_key,
+                                    LOGIN_FAIL_TTL as u64,
+                                )
+                                .await,
+                            ),
+                    );
+                }
+                // Argon2 verify 是 CPU 密集型同步操作，用 spawn_blocking 包裹（P0-31）
+                let verify_result = tokio::task::spawn_blocking(move || {
+                    verify_password_with_upgrade_hint(&password, &stored_password)
+                })
+                .await
+                .map_err(|e| {
+                    tracing::error!("密码验证 spawn_blocking 失败: {}", e);
+                    ServiceError::internal(&crate::tr!("error.auth.password_verify_failed"))
+                })?;
+                if !verify_result.is_valid {
+                    // 与登录失败同一记账路径：计数 + 登录日志（`sys_logininfor` 的
+                    // `msg` 点名锁屏场景，管理员在登录日志里就能看到这类尝试）
+                    let _: i64 = store
+                        .incr_with_ttl(&fail_key, u64::try_from(LOGIN_FAIL_TTL).unwrap_or(0))
+                        .await
+                        .map_err(|e| {
+                            tracing::error!("锁屏解锁失败计数更新失败（fail-closed）: {}", e);
+                            ServiceError::new(503, crate::tr!("error.auth.auth_unavailable"))
+                        })?;
+                    let browser = parse_browser(&user_agent);
+                    let os = parse_os(&user_agent);
+                    let ctx = LoginContext {
+                        username: &username,
+                        login_ip: &login_ip,
+                        login_location: "",
+                        browser: &browser,
+                        os: &os,
+                    };
+                    self.write_login_log_best_effort(
+                        &ctx,
+                        "1",
+                        &crate::tr!("log.auth.unlock_failed"),
+                        user.tenant_id,
+                        user_id,
+                    )
+                    .await;
+                    return Err(ServiceError::unauthorized(&crate::tr!(
+                        "error.auth.login_failed"
+                    )));
+                }
+                Ok(())
+            },
+        )
         .await
-        .map_err(|e| {
-            tracing::error!("密码验证 spawn_blocking 失败: {}", e);
-            ServiceError::internal(&crate::tr!("error.auth.password_verify_failed"))
-        })?;
-        if !verify_result.is_valid {
-            return Err(ServiceError::unauthorized(&crate::tr!(
-                "error.auth.login_failed"
-            )));
-        }
-
-        Ok(())
     }
 
     // ==================== 内部辅助方法 ====================
@@ -2725,6 +2892,32 @@ fn wrap_top_level_page_router(router: RouterVo) -> RouterVo {
 }
 
 // ==================== 单元测试 ====================
+
+/// 反枚举用的 dummy Argon2 摘要（进程内只生成一次）。
+///
+/// **用途**：用户名不存在时也要消耗与真实校验相当的 CPU，否则响应时间可区分
+/// 用户是否存在（见 `verify_user_credentials` 的 None 分支）。
+///
+/// **为什么惰性生成而不是硬编码 PHC 串**：argon2 的 m/t/p 参数由
+/// `utils::password::argon2_inst()` 决定；硬编码的串会把参数钉死在源码里，
+/// 参数一变（或换成更强档）两侧耗时就不再同步，而这件事在判据里看不见。
+/// 惰性生成保证 dummy 与真实摘要**同参数**——这正是不变式的关键。
+///
+/// 生成失败（理论上不会：内存充足时 `hash_password` 不会失败）退化成空串，
+/// 此时 verify 立即返回 invalid（比真实校验便宜），但**不会** panic——
+/// 反枚举是加固项，不该让登录整体不可用。
+fn dummy_argon2_phc() -> String {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<String> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            encrypt_password("timing-equalizer-dummy-password").unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "反枚举 dummy 摘要生成失败（时序均衡退化）");
+                String::new()
+            })
+        })
+        .clone()
+}
 
 #[cfg(test)]
 mod tests {
@@ -3708,5 +3901,51 @@ mod tests {
             Some("10.0.0.1,10.0.0.2"),
             "有值必须原样交出去（两端空白清掉、中间分隔不动）"
         );
+    }
+
+    // ===== b478：反枚举时序均衡的 dummy 摘要 =====
+
+    /// dummy 摘要必须是**合法 PHC 串**，且能真的进入 Argon2 校验。
+    ///
+    /// 判据为什么不能只看"非空"：`verify_password_with_upgrade_hint` 对非法哈希
+    /// 会立刻返回 invalid（不进 KDF）⇒ 那条路径比真实校验便宜得多，时序均衡失效。
+    /// 这里的证伪方式就是"拿它跑一次真校验"，它必须能返回一个确定的结果而不 panic、
+    /// 且这条路径确实构建成功（哈希前缀以 `$argon2` 开头 ⇒ 走的是 Argon2 分支
+    /// 而非 MD5 回退）。
+    #[test]
+    fn dummy_argon2_digest_is_a_real_phc_string() {
+        let phc = dummy_argon2_phc();
+        assert!(!phc.is_empty(), "dummy 摘要生成失败（时序均衡会退化）");
+        assert!(
+            phc.starts_with("$argon2"),
+            "dummy 摘要必须是 PHC 形态，否则 verify 不进 KDF、两侧耗时不齐: {phc}"
+        );
+        // 拿它跑一次真实校验：必须返回"不匹配"而不是 panic / 报错
+        let r = verify_password_with_upgrade_hint("timing-equalizer-dummy-input", &phc);
+        assert!(
+            !r.is_valid,
+            "dummy 的口令与摘要不该匹配（否则等于埋了一个可用凭据）"
+        );
+        // 同一进程内两次取必须是**同一个值**（OnceLock 缓存），否则每次登录都重算 KDF
+        assert_eq!(phc, dummy_argon2_phc(), "dummy 摘要必须进程内复用一个实例");
+    }
+
+    /// 登录闸的锁键必须与失败计数键**同源归一化**（b478）。
+    ///
+    /// 判据：同一用户的不同大小写/首尾空白变体必须落到**同一把锁**上。
+    /// 分成两把锁等价于变体爆破获得双倍并发度——而并发度正是本轮修的缺陷
+    /// （`check→verify→incr` 三段非原子）。
+    #[test]
+    fn login_guard_key_normalizes_variants_to_one_lock() {
+        let base = login_fail_key("login_verify", "admin");
+        for variant in ["Admin", "ADMIN", " admin ", "\tadmin\n"] {
+            assert_eq!(
+                login_fail_key("login_verify", variant),
+                base,
+                "变体 {variant:?} 必须与 admin 落同一把锁（否则锁定可被变体绕过）"
+            );
+        }
+        // 反方向：不同用户不得共锁（那会把无关用户串行化，制造假 429）
+        assert_ne!(login_fail_key("login_verify", "alice"), base);
     }
 }

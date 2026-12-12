@@ -99,6 +99,7 @@ error:
     auth_unavailable: 认证服务暂时不可用，请稍后再试
     rate_limited: 访问频率过高，请稍后再试
     password_locked: 密码错误次数过多，请 5 分钟后再试
+    login_busy: 该账号正在处理登录请求，请稍后重试
     password_verify_failed: 密码验证失败，请稍后再试
     logout_failed: 登出处理失败，请重试
     totp_required: 需要二次验证
@@ -482,6 +483,7 @@ error:
     filename_invalid_restore: 备份文件名不合法
     file_exist_check_join_failed: 文件存在性检查任务 join 失败
     file_not_found: 备份文件不存在
+    encryption_mode_invalid: 备份加密模式配置非法（仅支持 off / aes256gcm），已拒绝产出明文备份
     restore_process_start_failed: 启动恢复进程失败
     restore_process_exec_failed: 恢复进程执行失败
     delete_file_task_failed: 删除备份文件任务失败
@@ -909,6 +911,7 @@ log:
     geo_alert: "异地登录告警：%{prev} 变更为 %{now}"
     tenant_disabled: 租户已停用
     tenant_grace: 租户已到期（宽限期内只读）
+    unlock_failed: 锁屏解锁失败（密码错误）
   oauth:
     login_success: "第三方登录成功（%{provider}）"
     login_failed: "第三方登录失败（%{provider}）"

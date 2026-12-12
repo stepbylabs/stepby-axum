@@ -1002,7 +1002,22 @@ const PERM_ROUTE_TABLE: &[(&str, &str, &str)] = &[
 /// 不在此表中的路由视为仅需登录，不需细粒度权限。
 ///
 /// 权限标识对齐前端菜单表的 perms 字段。
+///
+/// **HEAD 归一（b478）**：axum 的 `get()` 同时服务 `GET` 与 `HEAD`（`HEAD` 语义上就是
+/// "GET 但不回 body"，框架在 handler 返回后丢弃 body）。但本表与
+/// [`is_login_only_path`] 只登记了 `GET` ⇒ 一条 `HEAD /getInfo` 在
+/// `deny_by_default=true`（生产默认）下会落进"未登记 + 不在白名单"分支被 **403**，
+/// 且每条都刷一条 `<unmapped>` 审计。存活探测 / CDN 预检 / 部分 HTTP 客户端
+/// 会用 HEAD，表现为"GET 正常、HEAD 全 403"——一个只影响探测器的诡异故障。
+///
+/// 归一而不是在两张表里各加一遍 HEAD 条目：后者的维护成本是两倍，且新增路由
+/// 只会写 GET（没人会想到补 HEAD），缺陷必然复发。
+fn normalize_method_for_perm(method: &str) -> &str {
+    if method == "HEAD" { "GET" } else { method }
+}
+
 fn get_required_perm(method: &str, path: &str) -> Option<&'static str> {
+    let method = normalize_method_for_perm(method);
     PERM_ROUTE_TABLE
         .iter()
         .find_map(|(m, p, perm)| (*m == method && *p == path).then_some(*perm))
@@ -1052,7 +1067,13 @@ pub(crate) fn all_required_perm_keys() -> std::collections::BTreeSet<&'static st
 ///
 /// 维护约定：若某路由确为"仅登录"（无需 RBAC），必须同时在此登记，
 /// 否则开启 `deny_by_default` 后该接口会被误拦截（403）。
+///
+/// **HEAD 归一（b478）**：与 [`get_required_perm`] 同一理由——`HEAD` 由 axum 的
+/// `get()` 服务，但本表只登记 `GET`。不归一的话 `HEAD /getInfo` 在
+/// `deny_by_default=true` 下 403。归一点收敛在 [`normalize_method_for_perm`]，
+/// 两张表共用同一份判据（不各写一遍）。
 pub(crate) fn is_login_only_path(method: &str, path: &str) -> bool {
+    let method = normalize_method_for_perm(method);
     matches!(
         (method, path),
         // ===== 登录态相关（protected_auth_routes，需 auth 无需 RBAC）=====
@@ -1169,6 +1190,20 @@ fn is_pat_management_path(path: &str) -> bool {
         || path.starts_with("/system/user/profile/tokens")
         || path.starts_with("/system/pat")
         || path.starts_with("/monitor/pat")
+        // b478：**认证器绑定面**同样是"凭证管理"，PAT 一律禁止。
+        //
+        // 病根：这几个端点在 `is_login_only_path` 里是"仅需登录"（不需要 RBAC 键），
+        // 而 PAT 的作用域只约束 RBAC 键、不约束"仅登录"路由 ⇒ 一枚被缩权到
+        // `["system:user:list"]` 的 PAT 照样能调它们。造成的链是：
+        //   PAT（低权）→ POST /system/user/webauthn/register/finish 绑攻击者自己的 passkey
+        //   → POST /login/webauthn/finish（公开端点）→ 拿到**该用户全权 JWT**
+        // 即"作用域令牌自我扩权到完整会话"，正是本函数要防的事。
+        // `/oauth2/bind` 同形：绑定第三方身份后可用该身份登录，绕过全部 scope。
+        // TOTP 自助面（setup/verify/disable）同理——PAT 不得改第二因素。
+        || path.starts_with("/system/user/webauthn/")
+        || path.starts_with("/system/user/totp/")
+        || path == "/oauth2/bind"
+        || path == "/oauth2/unbind"
 }
 
 /// 租户管理开关（`[tenant].management` = false，单机模式）作用路径判定。
@@ -1187,8 +1222,97 @@ fn is_tenant_management_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        effective_perm_allows, get_required_perm, is_login_only_path, is_tenant_management_path,
+        effective_perm_allows, get_required_perm, is_login_only_path, is_pat_management_path,
+        is_tenant_management_path,
     };
+
+    // ===== b478：PAT 不得触碰认证器 / 第二因素 / 第三方绑定 =====
+
+    /// 这几类端点必须对 PAT 一律禁止。判据逐条**正向**断言（不是"有一个命中就行"）——
+    /// 每条都对应一条独立的自我扩权链，漏掉任何一条都能让低权 PAT 升成全权会话。
+    #[test]
+    fn pat_cannot_manage_authenticators_or_second_factors() {
+        for p in [
+            // 绑 passkey → 用 passkey 登录（公开端点）绕过 TOTP 拿全权 JWT
+            "/system/user/webauthn/register/start",
+            "/system/user/webauthn/register/finish",
+            "/system/user/webauthn/credentials",
+            "/system/user/webauthn/credentials/abc123",
+            // 改/关第二因素 → 直接解除 TOTP
+            "/system/user/totp/setup",
+            "/system/user/totp/verify",
+            "/system/user/totp/disable",
+            "/system/user/totp/status",
+            // 绑第三方身份 → 用该身份登录，绕过全部 scope
+            "/oauth2/bind",
+            "/oauth2/unbind",
+            // 既有：令牌自我签发 / SSO 授权同意
+            "/system/user/profile/tokens",
+            "/system/pat/1/rotate-ak",
+            "/monitor/pat/list",
+            "/sso/consent",
+        ] {
+            assert!(
+                is_pat_management_path(p),
+                "PAT 必须被禁止访问 {p}（否则作用域令牌可自我扩权到完整会话）"
+            );
+        }
+    }
+
+    /// 反方向：**普通业务端点不得**被这条判据误伤。
+    ///
+    /// 这条腿比正向更重要：判据一旦过宽（例如把 `starts_with("/system/user/")` 全包），
+    /// 所有 PAT 调用业务接口都会 403——PAT 的核心用途（机器调用业务 API）直接失效，
+    /// 而现场表现是"令牌明明有效却全 403"，排查成本极高。
+    #[test]
+    fn pat_can_still_call_ordinary_business_endpoints() {
+        for p in [
+            "/system/user/list",
+            "/system/user/1",
+            "/system/dict/data/type/sys_normal_disable",
+            "/monitor/operlog/list",
+            "/system/role/list",
+            "/oauth2/my-bindings",
+        ] {
+            assert!(
+                !is_pat_management_path(p),
+                "{p} 是普通业务端点，不得被 PAT 禁止（否则机器调用全 403）"
+            );
+        }
+    }
+
+    // ===== b478：HEAD 必须与 GET 同权 =====
+
+    /// `HEAD /getInfo` 不得在 `deny_by_default=true` 下被 403。
+    ///
+    /// axum 的 `get()` 同时服务 HEAD；两张表只登记 GET ⇒ 不归一则"GET 正常、
+    /// HEAD 全 403"（存活探测/预检全红，且每条刷一条 `<unmapped>` 审计）。
+    #[test]
+    fn head_is_treated_as_get_for_permission_lookup() {
+        // 仅登录白名单：HEAD 与 GET 结论一致
+        assert!(is_login_only_path("GET", "/getInfo"));
+        assert!(
+            is_login_only_path("HEAD", "/getInfo"),
+            "HEAD /getInfo 必须与 GET 同权（否则探测类请求全 403）"
+        );
+        // 权限映射：HEAD 查到与 GET 同一个 perms
+        let get_perm = get_required_perm("GET", "/system/user/list");
+        assert!(
+            get_perm.is_some(),
+            "GET /system/user/list 应有 perms（判据前提）"
+        );
+        assert_eq!(
+            get_required_perm("HEAD", "/system/user/list"),
+            get_perm,
+            "HEAD 必须查到与 GET 相同的 perms（不得落进未登记分支被 403）"
+        );
+        // 反方向：POST 不得被当成 GET（写操作不能借读权限通过）
+        assert_ne!(
+            get_required_perm("POST", "/system/user/list"),
+            get_perm,
+            "POST 不得复用 GET 的 perms"
+        );
+    }
 
     // ===== 租户管理开关路径判定（[tenant].management）=====
     #[test]
