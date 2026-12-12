@@ -741,15 +741,18 @@ pub struct StepSeed {
     pub note: Option<String>,
 }
 
-/// 唯一约束冲突判定（三方言的报错文本不同，取子串交集）。
+/// 唯一约束冲突判定（b478：收敛到 `common::db_error` 的单一事实源）。
 ///
 /// 两处使用：步骤追加的"重试一次"，以及回放启动的「每录制至多一条 running」
 /// 数据库约束（b175）——后者撞约束说明另一个启动已经落库，必须映射成同一个 409
 /// 而不是 500。判定失败的最坏结果是重试/映射缺席、错误照常上抛，
 /// **不会**把一次普通失败误判成成功。
+///
+/// 改造前本文件是 3 份同族副本之一（只判 `unique`/`duplicate`），在 MySQL 的
+/// `Duplicate entry ... 1062` 文本上漏判；标记子串（含 MySQL 错误码）现由
+/// `common::db_error` 统一维护。
 pub(crate) fn is_unique_violation(e: &DbErr) -> bool {
-    let text = e.to_string().to_ascii_lowercase();
-    text.contains("unique") || text.contains("duplicate")
+    crate::common::db_error::is_unique_violation(e)
 }
 
 #[cfg(test)]

@@ -34,6 +34,7 @@ pub mod dataset_scope;
 pub mod dataset_sql;
 // SQL 危险函数/子句的**单一事实源**（AI 问数面与报表数据集面共用，见模块文档）
 pub mod datetime;
+pub mod db_error;
 /// 落盘类操作的磁盘余量判据（b420：备份前检查，fail-open）
 pub mod disk_space;
 pub mod double_opt;

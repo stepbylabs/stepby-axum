@@ -22,6 +22,44 @@ impl SysWebhookEventRepository {
         Self { db }
     }
 
+    /// 底层连接（b478：审计需要同事务读 before / 写 audit_change）
+    pub fn db(&self) -> &DatabaseConnection {
+        &self.db
+    }
+
+    /// 按主键查询目录事件（b478：审计 before 快照）
+    pub async fn find_by_id(&self, id: i64) -> Result<Option<Model>, DbErr> {
+        SysWebhookEvent::find_by_id(id).one(&self.db).await
+    }
+
+    /// 按主键查询（**走调用方传入的连接/事务**）。
+    ///
+    /// b478：审计要求 before 在**同一事务内**读——用 `&self.db` 会另开一条连接，
+    /// 既读不到未提交状态，也会在事务持有期间额外占一条池连接（实测把连接池
+    /// 打满后本条链路直接 503 `Connection pool timed out`）。
+    pub async fn find_by_id_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        id: i64,
+    ) -> Result<Option<Model>, DbErr> {
+        SysWebhookEvent::find_by_id(id).one(conn).await
+    }
+
+    /// 更新 enabled（**走调用方传入的连接/事务**，与 `update_enabled` 同语义）。
+    pub async fn update_enabled_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        id: i64,
+        enabled: &str,
+    ) -> Result<u64, DbErr> {
+        let res = SysWebhookEvent::update_many()
+            .col_expr(Column::Enabled, Expr::value(enabled.to_string()))
+            .filter(Column::Id.eq(id))
+            .exec(conn)
+            .await?;
+        Ok(res.rows_affected)
+    }
+
     /// 分页查询事件目录（可选 event_key 模糊 / name 模糊 / enabled 精确过滤 + 动态排序）
     pub async fn find_page_filtered(
         &self,

@@ -1610,14 +1610,15 @@ async fn delete_member<C: ConnectionTrait>(
     Ok(())
 }
 
-/// 唯一约束冲突识别（sqlite/mysql/postgres 关键词粗匹配——插入前已业务判重，
-/// 此处仅兜底并发窗口）
+/// 唯一约束冲突识别（b478：收敛到 `common::db_error` 的单一事实源）。
+///
+/// 原实现是本文件自己的一份大小写双写匹配（`UNIQUE` / `unique` / `duplicate` /
+/// `Duplicate`），与 `repository::op_recording` / `shared_store::local_store` /
+/// 判据侧共 4 份副本、口径各不相同（`local_store` 那份多判 `1062`）。现在只做委托：
+/// 三方言的标记子串（含 MySQL 错误码）由 `common::db_error` 统一维护。
+/// 插入前已业务判重，此处仅兜底并发窗口。
 fn is_unique_violation(e: &sea_orm::DbErr) -> bool {
-    let s = e.to_string();
-    s.contains("UNIQUE")
-        || s.contains("unique")
-        || s.contains("duplicate")
-        || s.contains("Duplicate")
+    crate::common::db_error::is_unique_violation(e)
 }
 
 /// 组的授权目标集合（b71 N+1 治理：从 `grant_member` 内移出，改由调用方**按组一次加载**；

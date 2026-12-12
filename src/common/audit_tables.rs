@@ -606,9 +606,15 @@ pub const AUDIT_TABLES: &[AuditTable] = &[
     },
     AuditTable {
         table: "sys_webhook_event",
-        class: Infra,
-        why: "WebHook 事件流水：出站投递的中间态",
-        acts: &[],
+        // b478：原登记为 `Infra` + `why: "WebHook 事件流水：出站投递的中间态"` + 无动作。
+        // 两处都错：① 它不是"流水"，是**事件目录**（出站投递流水是 `sys_web_hook_log`，
+        // 另有登记）；② 它的 `enabled` 列是**全平台共用**的（表无 `tenant_id`），
+        // 改一行的效果是"所有租户都不能再订阅/测试发送该事件"——按 AGENTS 的判定问法
+        // 「这张表的某一行被改掉之后，谁的能力变了？」，答案是"全部租户"，
+        // 因此它是 Governance，且 `UPDATE` 必须留痕。
+        class: Governance,
+        why: "WebHook 事件目录（全平台共用）：enabled 决定所有租户能否订阅/测试该事件",
+        acts: &[AuditAct::Update],
     },
 ];
 

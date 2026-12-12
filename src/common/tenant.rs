@@ -208,6 +208,34 @@ pub const PLATFORM_ONLY_PERM_PREFIXES: &[&str] = &[
     "system:backup:",
     "system:rateLimit:",
     "system:aiConfig:",
+    // b478：OSS 存储配置（菜单 4103，perms `system:uploadConfig:edit`）。
+    //
+    // 该族三个端点（GET/PUT `/system/uploadConfig`、POST `.../test`）在 handler 内
+    // 都有 `ensure_platform`（`tenant_id == 0`）门控——语义上已经是平台专属，
+    // 但 perms 不在本清单 ⇒ `is_grantable_perm` 判"可授予"、
+    // `prune_unassignable_menus` 不剪 ⇒ 租户管理员可被授予该菜单，
+    // 菜单可见、点开恒 403（本仓明令禁止的"假入口"）。
+    //
+    // 与 `system:aiConfig:`（4102）同形：那一项早已在册，4103 是同一批的漏登记。
+    "system:uploadConfig:",
+    // b478：WebHook **事件目录**（`system:webhook:` 全小写）与回调本体
+    // （`system:webHook:` 驼峰）是**两张不同的表、两个不同的租户归属**：
+    //
+    // - `system:webHook:` → `sys_web_hook` / `sys_web_hook_log`，两表都有 `tenant_id`
+    //   ⇒ 已在 `TENANT_FILTER_MATRIX` 里按 Covered 覆盖，租户可自管自己的回调；
+    // - `system:webhook:` → `sys_webhook_event`，**无 tenant_id、无 operator 入参**
+    //   （`change_event_enabled(id, enabled)` 全平台共用一张事件目录）
+    //   ⇒ 它是平台级元数据，租户改一次就下架**所有租户**的事件订阅与测试发送。
+    //
+    // 病根：本清单只有驼峰形态，而前缀匹配**区分大小写** ⇒ 查表 None ⇒
+    // 既非平台专属也非 Tier2 ⇒ `is_grantable_perm` 判"可授予"。
+    // 租户管理员可经 `system:role:edit` 给自己授 `system:webhook:event:edit`，
+    // 然后 `PUT /system/webhook/event/{id}/enabled` 停掉全平台事件目录。
+    //
+    // 三个键都登记（不只 edit）：`event:list` 会暴露平台级事件清单（含 payload 样例），
+    // `test-send` 会以平台身份向 hook 投递真实请求——同一族能力，一并收口。
+    "system:webhook:event:",
+    "system:webhook:test-send",
     // 菜单定义是**全局表**（`sys_menu` 无 tenant_id）：租户一旦可写菜单，就能改 perms
     // 或把平台专属菜单挂进自己的授权面。菜单管理因此与租户管理同属平台面。
     "system:menu:",
@@ -1327,8 +1355,11 @@ mod tests {
         // `m20261026_000003_platform_only_menu_manage`（14 项）。
         // 批 328：新增 `monitor:iplocation:`（服务器文件路径 + 服务端出网抓取）⇒ 最新全量
         // 迁移推进到 `m20261125_000001_platform_only_iplocation`（15 项）。
+        // 批 478：新增 `system:uploadConfig:`（4103 三端点 handler 恒平台门控，perms 漏登记
+        // ⇒ 租户可见的假入口）⇒ 最新全量迁移推进到
+        // `m20261205_000001_platform_only_upload_config`（16 项）。
         const LATEST_SRC: &str = include_str!(
-            "../../migration/src/migrations/m20261125_000001_platform_only_iplocation.rs"
+            "../../migration/src/migrations/m20261205_000001_platform_only_upload_config.rs"
         );
         // 历史迁移（其项必须仍在常量中，防"常量删了但迁移还留着"的漂移）
         const M000001_SRC: &str =

@@ -786,6 +786,18 @@ mod data_migration_fallback_lock_tests {
             "m20261204_000001_drop_duplicate_indexes",
             "ensure_no_duplicate_indexes",
         ),
+        (
+            // b478：`system:uploadConfig:` / `system:webhook:event:` /
+            // `system:webhook:test-send` 纳入平台专属前缀后按完整清单剔除。
+            //
+            // 兜底复用既有的 `ensure_tenant_role_menu_governance`：它以
+            // `PLATFORM_ONLY_PERM_PREFIXES` 为唯一事实源做「能力位感知的回收」，
+            // 新增前缀自动被覆盖、天然幂等（`sys_role_menu` 主键冲突已按方言处理）。
+            // 因此**不需要**为本次新增前缀另写一份清理语句——另写反而会造出
+            // 两份严格度不同的回收逻辑（AGENTS ㉘）。
+            "m20261205_000001_platform_only_upload_config",
+            "ensure_tenant_role_menu_governance",
+        ),
     ];
 
     /// 取"非 `down()` 部分"：到 `async fn down(` 为止（找不到就整篇）。

@@ -551,6 +551,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261203_000001_oper_url_truncate::Migration),
             Box::new(m20261203_000002_soft_delete_time_backfill::Migration),
             Box::new(m20261204_000001_drop_duplicate_indexes::Migration),
+            Box::new(m20261205_000001_platform_only_upload_config::Migration),
         ]
     }
 }

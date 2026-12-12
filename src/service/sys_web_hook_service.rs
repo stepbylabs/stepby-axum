@@ -2177,23 +2177,78 @@ impl SysWebHookService {
     /// （`Self::validate_subscribed_events`）与测试发送（[`Self::test_send`]）；
     /// 事件派发（emit_event）以 hook 订阅关系为准、不查目录 enabled——
     /// 存量 hook 不因目录停用而中断。
-    pub async fn change_event_enabled(&self, id: i64, enabled: &str) -> Result<(), ServiceError> {
+    pub async fn change_event_enabled(
+        &self,
+        id: i64,
+        enabled: &str,
+        operator_user_id: Option<i64>,
+        operator_name: Option<&str>,
+    ) -> Result<(), ServiceError> {
         if enabled != "0" && enabled != "1" {
             return Err(ServiceError::bad_request(&crate::tr!(
                 "error.web_hook.event_invalid"
             )));
         }
-        let affected = self
-            .event_repo
-            .update_enabled(id, enabled)
-            .await
-            .map_err(ServiceError::from)?;
-        if affected == 0 {
-            return Err(ServiceError::not_found(&crate::tr!(
-                "error.common.not_found"
-            )));
-        }
-        Ok(())
+        // b478：**事件目录是全平台共用的治理面，必须可归因**。
+        //
+        // 病根：本函数原签名 `(id, enabled)` 完全不接收操作人，而 `sys_webhook_event`
+        // 无 `tenant_id`——改一行的效果是"所有租户都不能再订阅/测试该事件"。
+        // 这是本仓反复出现的"服务层签名把操作人丢了"形态（b470 的
+        // `sys_web_hook` / `sys_role` / `gen_table` 删除审计全因此为空）：
+        // handler 明明拿到了 `Operator`，是签名把它丢掉的。
+        //
+        // 现在在**同一事务**内读 before → 更新 → 写 audit_change（before 必须在
+        // 更新之前读，否则 before/after 同值，审计说不出改成了什么）。
+        use sea_orm::TransactionTrait;
+        let db = self.event_repo.db().clone();
+        let repo = self.event_repo.clone();
+        let enabled_owned = enabled.to_string();
+        let op_name = operator_name.map(str::to_string);
+        db.transaction::<_, (), ServiceError>(|txn| {
+            let repo = repo.clone();
+            let enabled = enabled_owned.clone();
+            let op_name = op_name.clone();
+            Box::pin(async move {
+                // 全部走 txn：另开连接会既读不到事务内状态、又在事务持有期多占一条池连接
+                let before = repo
+                    .find_by_id_conn(txn, id)
+                    .await
+                    .map_err(ServiceError::from)?;
+                let Some(before) = before else {
+                    return Err(ServiceError::not_found(&crate::tr!(
+                        "error.common.not_found"
+                    )));
+                };
+                let affected = repo.update_enabled_conn(txn, id, &enabled).await?;
+                if affected == 0 {
+                    // 事务内读到、更新 0 行：只可能是并发删除（由事务隔离兜住）
+                    return Err(ServiceError::not_found(&crate::tr!(
+                        "error.common.not_found"
+                    )));
+                }
+                let mut after = before.clone();
+                after.enabled = enabled;
+                crate::service::sys_audit_change_service::audit_update(
+                    txn,
+                    "sys_webhook_event",
+                    &id.to_string(),
+                    &before,
+                    &after,
+                    operator_user_id,
+                    op_name.as_deref(),
+                )
+                .await?;
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| match e {
+            sea_orm::TransactionError::Transaction(se) => se,
+            sea_orm::TransactionError::Connection(db_err) => {
+                tracing::error!("WebHook 事件目录启停事务连接错误: {}", db_err);
+                ServiceError::internal("更新事件目录状态失败").with_source(db_err)
+            }
+        })
     }
 
     /// 按事件目录构造真实测试发送（POST /system/webhook/{id}/test-send）

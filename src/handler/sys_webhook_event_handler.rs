@@ -87,13 +87,20 @@ pub async fn test_send(
 )]
 pub async fn change_event_enabled(
     State(state): State<Arc<AppState>>,
-    _operator: Operator,
+    operator: Operator,
     Path(id): Path<i64>,
     ValidatedJson(dto): ValidatedJson<WebhookEventEnabledDto>,
 ) -> Result<AjaxResult<()>, AppError> {
+    // b478：操作人必须落审计——事件目录是全平台共用的治理面（无 tenant_id，
+    // 改一行影响所有租户）。此前签名不接 operator，审计说不出"谁停用了这个事件"。
     state
         .web_hook_service
-        .change_event_enabled(id, dto.enabled.trim())
+        .change_event_enabled(
+            id,
+            dto.enabled.trim(),
+            operator.user_id_i64().ok(),
+            Some(operator.username()),
+        )
         .await?;
     Ok(AjaxResult::success_msg("操作成功"))
 }

@@ -59,11 +59,14 @@ pub fn is_expired(expire_at: Option<i64>) -> bool {
     }
 }
 
-/// 是否为唯一键/PK 冲突（跨方言判定：PG「duplicate key ... unique constraint」、
-/// MySQL「Duplicate entry ... 1062」、SQLite「UNIQUE constraint failed」）
+/// 是否为唯一键/PK 冲突（b478：收敛到 `common::db_error` 的单一事实源）。
+///
+/// 三方言（PG「duplicate key ... unique constraint」/ MySQL「Duplicate entry ... 1062」/
+/// SQLite「UNIQUE constraint failed」）的标记子串由 `common::db_error` 统一维护——
+/// 本文件此前是"多判了 1062"的那一份副本，而其余三处没判，导致同一份判据在
+/// MySQL 上只有这里有正确行为。
 fn is_unique_conflict(e: &DbErr) -> bool {
-    let s = e.to_string().to_ascii_lowercase();
-    s.contains("unique") || s.contains("duplicate") || s.contains("1062")
+    crate::common::db_error::is_unique_violation(e)
 }
 
 /// local 档共享态存储（与业务同库，S1/S2 天然持久且多实例可共享）
