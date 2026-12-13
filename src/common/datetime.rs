@@ -980,10 +980,10 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let repo = root.join("src/repository/sys_notice_read.rs");
         let raw = std::fs::read_to_string(&repo).expect("sys_notice_read 仓储文件必须存在");
-        let prod = match raw.find("#[cfg(test)]") {
-            Some(i) => &raw[..i],
-            None => raw.as_str(),
-        };
+        // b481：生产视图剥离收敛到 `prod_scan::cut_at_test_attr` 单一实现。
+        // 裸 `find` 今天恰好安全（sys_notice_read.rs 里 0 处该标记），但那是"碰巧"——
+        // 加一个 item 级 `#[cfg(test)]` 就会静默切掉其后全部生产码（b362/b368/b472 同一坑）。
+        let prod = crate::common::prod_scan::cut_at_test_attr(&raw);
         // 逐个写模型取窗口（止于下一个 `};`），逐点判"有没有赋 read_time"
         let mut models: Vec<String> = Vec::new();
         let mut from = 0usize;
@@ -1077,10 +1077,8 @@ mod tests {
             // 不这么做的话，本锁自己的控制组字面量（同一函数里既有 `Local::now()` 又有
             // `create_time: Set(`）会命中它自己 —— 首轮实测正是如此（锁抓到自己是好信号，
             // 但判据范围必须与"生产落库路径"这一命题一致）。
-            let without_tests = match raw.find("#[cfg(test)]") {
-                Some(i) => raw[..i].to_string(),
-                None => raw.clone(),
-            };
+            // b481：收敛到 `prod_scan::cut_at_test_attr`（裸 find 会切掉 item 级标记之后的生产码）。
+            let without_tests = crate::common::prod_scan::cut_at_test_attr(&raw).into_owned();
             let text = strip_comments(&without_tests);
             let starts: Vec<(usize, String)> = fn_start
                 .find_iter(&text)

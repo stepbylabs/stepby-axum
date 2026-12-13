@@ -4321,10 +4321,9 @@ mod tests {
     #[test]
     fn import_update_branch_is_wired_to_vertical_guard() {
         let src = include_str!("sys_user_service.rs");
-        let cut = src
-            .find("#[cfg(test)]")
-            .expect("本文件的测试模块边界必须存在");
-        let prod = &src[..cut];
+        // b481：生产视图剥离收敛到 `prod_scan::cut_at_test_attr` 单一实现。
+        // 裸 `find` 会把 item 级 `#[cfg(test)]` 之后的全部生产码一起切掉（b362/b368/b472）。
+        let prod = crate::common::prod_scan::cut_at_test_attr(src);
         // 采集面自证：抓不到入口说明刀口坏了，不是"接好了"
         assert!(
             prod.contains("pub async fn import_users"),

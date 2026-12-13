@@ -208,10 +208,11 @@ mod tests {
     fn both_inference_entries_admit_through_gate() {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let handler = std::fs::read_to_string(manifest.join("src/ai/handler.rs")).unwrap();
-        let prod = match handler.find("#[cfg(test)]") {
-            Some(i) => &handler[..i],
-            None => handler.as_str(),
-        };
+        // b481：生产视图剥离收敛到 `prod_scan::cut_at_test_attr` 单一实现。
+        // 裸 `find("#[cfg(test)]")` 今天恰好安全（handler.rs 里 0 处该标记），
+        // 但那是"碰巧"——一旦有人在这里加一个 item 级 `#[cfg(test)]`，
+        // 本判据会静默切掉其后全部生产码（b362/b368/b472 同一坑已踩三次）。
+        let prod = crate::common::prod_scan::cut_at_test_attr(&handler);
         let admits = prod.matches("admit_inference(&state)?").count();
         assert_eq!(
             admits, 2,

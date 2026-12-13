@@ -1015,10 +1015,10 @@ mod tests {
                 };
                 scanned += 1;
                 // 只看生产段：测试里故意构造 (None, None) 的夹具不该被判红。
-                let prod = match src.find("#[cfg(test)]") {
-                    Some(i) => &src[..i],
-                    None => &src[..],
-                };
+                // b481：生产视图剥离收敛到 `prod_scan::cut_at_test_attr` 单一实现。
+                // 裸 `find` 会把 **item 级** `#[cfg(test)]` 之后的全部生产码一起切掉
+                // （b362/b368/b472 同一坑已踩三次）；今天安全只是因为首个标记恰好是 mod 级。
+                let prod = crate::common::prod_scan::cut_at_test_attr(&src);
 
                 // ---- 判据对象是 `resolve_operator(` 的**前两个实参** ----
                 //

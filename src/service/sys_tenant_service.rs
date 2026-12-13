@@ -3463,12 +3463,12 @@ mod tests {
             }
             let src = fs::read_to_string(&path).expect("源文件可读");
             // 只看生产段：`#[cfg(test)]` 之后的内容不是产品代码
-            let prod = match src.find("#[cfg(test)]") {
-                Some(i) => &src[..i],
-                None => &src[..],
-            };
+            // b481：生产视图剥离收敛到 `prod_scan::cut_at_test_attr` 单一实现。
+            // 裸 `find` 会把 item 级 `#[cfg(test)]` 之后的全部生产码一起切掉（b362/b368/b472）。
+            let prod = crate::common::prod_scan::cut_at_test_attr(&src);
             // 逐个 `pub async fn` 取函数体（到下一个 `pub async fn` 或文件尾）
-            let mut rest = prod;
+            // `cut_at_test_attr` 返回 `Cow`（零拷贝时 Borrowed），这里只读不拥有 ⇒ 取借用视图。
+            let mut rest: &str = &prod;
             while let Some(pos) = rest.find("pub async fn ") {
                 let after = &rest[pos..];
                 let head_end = match after.find('{') {

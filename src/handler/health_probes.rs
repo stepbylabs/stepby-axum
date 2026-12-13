@@ -604,10 +604,10 @@ mod health_probes_mod {
     fn registered_probes_are_all_implemented() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handler/health_probes.rs");
         let src = std::fs::read_to_string(&path).expect("读取本文件失败");
-        let prod = match src.find("#[cfg(test)]") {
-            Some(i) => &src[..i],
-            None => &src,
-        };
+        // b481：生产视图剥离收敛到 `prod_scan::cut_at_test_attr` 单一实现。
+        // 裸 `find` 会把 **item 级** `#[cfg(test)]` 之后的全部生产码一起切掉
+        // （b362/b368/b472 同一坑已踩三次）；今天安全只是因为首个标记恰好是 mod 级。
+        let prod = crate::common::prod_scan::cut_at_test_attr(&src);
         for name in BASIC_PROBES {
             let arm = format!("\"{name}\" => probe_");
             assert!(
@@ -623,10 +623,10 @@ mod health_probes_mod {
     fn startup_probe_never_reports_completion_when_round_is_unavailable() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handler/health_probes.rs");
         let src = std::fs::read_to_string(&path).expect("读取本文件失败");
-        let prod = match src.find("#[cfg(test)]") {
-            Some(i) => &src[..i],
-            None => &src,
-        };
+        // b481：生产视图剥离收敛到 `prod_scan::cut_at_test_attr` 单一实现。
+        // 裸 `find` 会把 **item 级** `#[cfg(test)]` 之后的全部生产码一起切掉
+        // （b362/b368/b472 同一坑已踩三次）；今天安全只是因为首个标记恰好是 mod 级。
+        let prod = crate::common::prod_scan::cut_at_test_attr(&src);
         let start = prod
             .find("pub async fn startup_probe(")
             .expect("startup_probe 被删了 ⇒ 启动探活没有载体");
@@ -781,10 +781,10 @@ mod health_probes_mod {
     fn blocking_only_fs_helper_is_called_from_blocking_pool() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handler/health_probes.rs");
         let src = std::fs::read_to_string(&path).expect("读取本文件失败");
-        let prod = match src.find("#[cfg(test)]") {
-            Some(i) => &src[..i],
-            None => &src,
-        };
+        // b481：生产视图剥离收敛到 `prod_scan::cut_at_test_attr` 单一实现。
+        // 裸 `find` 会把 **item 级** `#[cfg(test)]` 之后的全部生产码一起切掉
+        // （b362/b368/b472 同一坑已踩三次）；今天安全只是因为首个标记恰好是 mod 级。
+        let prod = crate::common::prod_scan::cut_at_test_attr(&src);
         let hits: Vec<&str> = prod
             .lines()
             .filter(|l| !l.trim_start().starts_with("//") && l.contains("writable_probe(&"))
