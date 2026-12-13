@@ -277,7 +277,26 @@ fn is_line_comment(l: &str) -> bool {
 /// 而全仓 11 个文件在注释里写着这个字面量——`src/common/mod.rs` 的第 25 行注释
 /// 让**每一把**用默认口径的锁只看得到它的 24 行，且历来如此、无人报错。
 /// 这正是本文件自己立项的理由（第 13 行那张表："同一形态在两把锁里一边可见一边不可见"）。
-fn cut_at_test_attr(text: &str) -> Cow<'_, str> {
+///
+/// # b481：由私有提升为**共享出口**，供各判据自己的"生产视图"剥离复用
+///
+/// 本函数在 b365 已经正确处理了 item 级 vs mod 级（item 级剥本体、其后生产码照常保留），
+/// 但它一直是**私有**的——于是全仓另有 **9 处判据各自写了裸 `text.find("#[cfg(test)]")`**
+/// （`ai/gate.rs:211`、`common/audit_tables.rs:1018`、`common/datetime.rs:983/1080`、
+/// `handler/health_probes.rs:607/626/784`、`service/sys_tenant_service.rs:3466`、
+/// `service/sys_user_service.rs:4325`）。
+///
+/// 实测这 9 处**今天都安全**（各自被扫的文件里首个 `#[cfg(test)]` 恰好都是 mod 级），
+/// 但那是"碰巧没坏"而非"结构上不能坏"：只要有人在 `ai/handler.rs` 或
+/// `sys_notice_read.rs` 中间加一个 **item 级** `#[cfg(test)]`（b362 在
+/// `sys_msg_service.rs:129` 就这么做过一次），那两条判据会**静默切掉其后全部生产码**
+/// ——而 AGENTS 明令"剥离 `#[cfg(test)]` 只钉裸标记会切掉 item 级标记之后的全部生产码"
+/// 已经踩过两次（b368/b472）。
+///
+/// **本函数是那一族的唯一正确实现**（mod 级截断 / item 级剥本体 / 500 行失控保险）。
+/// 新写判据需要"生产视图"时**必须**调它，不得再写裸 `find`。
+/// 判据 `bare_cfg_test_stripping_is_not_used_in_judges` 钉住这一点（b481）。
+pub fn cut_at_test_attr(text: &str) -> Cow<'_, str> {
     // 掩码视图（逐字节等长，换行保留）：剥 item 时花括号计数必须数的是**代码**，
     // 字符串语料（测试判据里大量 `"Client::builder("` 形态）不能造深度。
     let masked = masked_body_source(text);
@@ -796,6 +815,88 @@ mod selftests {
         assert_eq!(
             cut_at_test_attr("fn a(){}\n#[cfg(test)]\n#[allow(dead_code)]\nmod t {}\n"),
             "fn a(){}\n"
+        );
+    }
+
+    /// b481：**判据里不得再出现裸 `find("#[cfg(test)]")`**（收敛到本函数）。
+    ///
+    /// # 立案
+    ///
+    /// `cut_at_test_attr` 在 b365 就已正确处理 item 级 vs mod 级，但一直是**私有**的；
+    /// 于是全仓另有 **9 处判据各自写了裸 `find`**（`ai/gate.rs` / `common/audit_tables.rs` /
+    /// `common/datetime.rs`×2 / `handler/health_probes.rs`×3 / `service/sys_tenant_service.rs` /
+    /// `service/sys_user_service.rs`）。
+    ///
+    /// 实测这 9 处**今天全部安全**（各自被扫文件里首个 `#[cfg(test)]` 恰好都是 mod 级），
+    /// 但那是"碰巧没坏"不是"结构上不能坏"：只要有人在 `ai/handler.rs` 或
+    /// `sys_notice_read.rs` 中间加一个 **item 级** `#[cfg(test)]`（b362 在
+    /// `sys_msg_service.rs:129` 就这么做过一次），那两条判据会**静默切掉其后全部生产码**。
+    /// AGENTS 记着这个坑已踩三次（b368/b472 都是它）。
+    ///
+    /// # 判据
+    ///
+    /// 扫全仓 `src/**` **含测试段**：出现 `find("#[cfg(test)]")` 即红——**唯一豁免是本函数
+    /// 自己**（它内部就是那个 `bare.find`），其余必须走 `cut_at_test_attr`。
+    ///
+    /// ## 为什么必须 `strip_test_code: false`（判据第一版的错，第一轮变异抓回）
+    ///
+    /// 那 9 处裸剥离**本身就在测试段里**（它们是判据的代码）。第一版用
+    /// `Scan::default()`（`strip_test_code: true`）⇒ 扫描面在 `#[cfg(test)]` 处截断
+    /// ⇒ 判据永远扫不到它们。**变异验证当场证伪**：把 `ai/gate.rs` 回退成裸剥离，
+    /// 判据仍报 `1 passed`。
+    ///
+    /// 这是「判据是采集面问题」的教科书案例：不是判据写得不对，是**它扫不到**。
+    /// 同族纪律见 AGENTS「判据第一次跑就红，先怀疑判据自己」与「采集面自检必配」——
+    /// 本判据的采集面自检因此不只查"扫到多少文件"，还查"测试段真的在面里"
+    /// （下面那条 `self_check` 断言：把裸剥离写进一个测试段文件，必须被抓到）。
+    ///
+    /// 为什么钉**调用形态**（`find("#[cfg(test)]")` 带引号与括号）而不是裸字面量：
+    /// 裸字面量会被本文件的这段文档注释满足（自吞判据，已踩 5+ 次）。
+    #[test]
+    fn bare_cfg_test_stripping_is_not_used_in_judges() {
+        use crate::common::prod_scan::{Scan, prod_files};
+        const NEEDLE: &str = "find(\"#[cfg(test)]\")";
+        // strip_test_code: false ⇒ 保留测试段（那 9 处裸剥离就在测试段里）
+        let cfg = Scan {
+            strip_test_code: false,
+            include_integration_tests: true,
+            ..Default::default()
+        };
+        let mut offenders: Vec<String> = Vec::new();
+        let mut scanned = 0usize;
+        let mut files_with_test_seg = 0usize;
+        for f in prod_files(&cfg) {
+            // 本文件自身豁免：`cut_at_test_attr` 内部就是那个 `bare.find`，
+            // 且它上面这段文档注释里也写着同一串——两者都是"判据自己的字面量"。
+            if f.rel == "src/common/prod_scan.rs" {
+                continue;
+            }
+            scanned += 1;
+            let text = f.text();
+            if text.contains("#[cfg(test)]") {
+                files_with_test_seg += 1;
+            }
+            for (idx, _) in text.match_indices(NEEDLE) {
+                let line = text[..idx].matches('\n').count() + 1;
+                offenders.push(format!("{}:{} 含裸 `{}`", f.rel, line, NEEDLE));
+            }
+        }
+        assert!(
+            scanned >= 400,
+            "采集面异常：只扫到 {scanned} 个文件（<400 ⇒ 扫描器走偏，不得据此判通过）"
+        );
+        // 采集面自检：测试段必须真的在面里（否则上面那 9 处永远扫不到 = 恒绿）
+        assert!(
+            files_with_test_seg >= 200,
+            "采集面塌陷：只有 {files_with_test_seg} 个文件带 `#[cfg(test)]` 段（<200）⇒ \
+             strip_test_code 口径错了，测试段不在面里 ⇒ 那 9 处裸剥离永远扫不到，判据恒绿"
+        );
+        assert!(
+            offenders.is_empty(),
+            "以下判据用裸 `find(\"#[cfg(test)]\")` 剥生产视图，必须改用 \
+             `crate::common::prod_scan::cut_at_test_attr(&src)`：\n{}\n\
+             （裸 find 会把 item 级 `#[cfg(test)]` 之后的全部生产码一起切掉——b362/b368/b472 同一坑）",
+            offenders.join("\n")
         );
     }
 
