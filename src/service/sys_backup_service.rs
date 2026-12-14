@@ -138,6 +138,12 @@ pub struct BackupCreateVo {
     #[serde(serialize_with = "crate::common::redact::serialize_file_name_only")]
     pub file_path: String,
     pub file_size: i64,
+    /// 租户数据包导出中达到单表行数上限的表名。
+    ///
+    /// b486：该事实原先只写进 JSON 包体的 `truncatedTables`，接口响应与前端都看不到，
+    /// 用户会以为下载到的是完整数据。空数组不序列化，保持整库备份响应形状不变。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub truncated_tables: Vec<String>,
 }
 
 /// 已打开的备份文件（下载处理器的入参输出）。
@@ -1385,6 +1391,7 @@ impl SysBackupService {
             file_name: updated.file_name,
             file_path: updated.file_path,
             file_size: updated.file_size,
+            truncated_tables: Vec::new(),
         })
     }
 
@@ -1554,7 +1561,7 @@ impl SysBackupService {
             "tableCounts": table_counts,
             "skippedTables": skipped_tables,
             // b476：被单表上限截断的表（离线包中这些表数据不完整，需另行核对）
-            "truncatedTables": truncated_tables,
+            "truncatedTables": truncated_tables.clone(),
             "tables": tables,
         });
 
@@ -1638,6 +1645,7 @@ impl SysBackupService {
             file_name,
             file_path: file_path_str,
             file_size,
+            truncated_tables,
         })
     }
 
@@ -3108,6 +3116,7 @@ mod disk_headroom_wiring_tests {
 #[cfg(test)]
 mod path_redaction_tests {
     use super::*;
+    use crate::common::prod_scan;
 
     const WIN_PATH: &str = r"\\?\D:\Projects\stepby\stepby-axum\backups\20261201_025951_d509fbc85f0f49a58942601c793b722b.db";
     const WIN_FILE: &str = "20261201_025951_d509fbc85f0f49a58942601c793b722b.db";
@@ -3150,12 +3159,55 @@ mod path_redaction_tests {
             file_name: "x.db".to_string(),
             file_path: POSIX_PATH.to_string(),
             file_size: 2,
+            truncated_tables: Vec::new(),
         };
         let v = serde_json::to_value(&vo).expect("VO 必须可序列化");
         assert_eq!(
             v["filePath"].as_str(),
             Some("20261201_x.db"),
             "POSIX 路径同样只留末段文件名"
+        );
+        assert!(
+            v.get("truncatedTables").is_none(),
+            "无截断时不得新增字段，整库备份响应形状必须不变"
+        );
+    }
+
+    /// b486：租户数据包截断必须随响应出站，而不是只藏在下载文件里。
+    #[test]
+    fn backup_create_vo_surfaces_tenant_export_truncation() {
+        let vo = BackupCreateVo {
+            backup_id: 9,
+            file_name: "tenant_1.json".to_string(),
+            file_path: POSIX_PATH.to_string(),
+            file_size: 3,
+            truncated_tables: vec!["sys_user".to_string(), "sys_oper_log".to_string()],
+        };
+        let v = serde_json::to_value(&vo).expect("VO 必须可序列化");
+        assert_eq!(
+            v["truncatedTables"],
+            serde_json::json!(["sys_user", "sys_oper_log"]),
+            "截断表名必须以 camelCase 出站，前端才能据此警告"
+        );
+    }
+
+    /// 接线锁：导出函数必须把**同一个** `truncated_tables` 同时写进离线包和响应 VO。
+    /// 只测 VO 序列化挡不住“函数返回时传了空 Vec”——那正是 b486 立案前的形态。
+    #[test]
+    fn tenant_export_body_wires_truncated_tables_into_response() {
+        let src = include_str!("sys_backup_service.rs");
+        let body = prod_scan::fn_body(src, "pub async fn export_tenant_package(")
+            .expect("export_tenant_package 必须存在（改名/搬移必须同步本锁）");
+        assert!(
+            body.contains("\"truncatedTables\": truncated_tables.clone()"),
+            "离线包必须保留完整截断清单（clone 给响应侧共用，不得只留一份）"
+        );
+        let (_, response) = body
+            .rsplit_once("Ok(BackupCreateVo {")
+            .expect("导出函数必须返回 BackupCreateVo");
+        assert!(
+            response.contains("truncated_tables,"),
+            "响应 VO 必须带上 truncated_tables；否则前端只能看到“导出成功”而拿不到不完整事实"
         );
     }
 
