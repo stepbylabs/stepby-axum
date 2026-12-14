@@ -208,6 +208,48 @@ mod tests {
         assert_eq!(page::take_page_size_clamp(), None);
     }
 
+    /// b482：**两条钳制通道都要上报**——`PageDomain::limit()` 才是列表端点的主通道。
+    ///
+    /// 变异实证（b482 §5.5 M2-a）：删掉 `limit()` 里的 `note_page_size_clamp` 调用，
+    /// 上面那条只覆盖 `page_args` 的判据**全绿** —— 主通道的信号能在判据眼前静默消失。
+    /// 这条补上主通道：边界值不记录、超限记录实际值（与 `page_args` 一侧同口径）。
+    #[tokio::test]
+    async fn page_size_clamp_is_reported_by_page_domain_limit() {
+        use crate::common::page::{MAX_PAGE_SIZE, PageDomain};
+
+        let over = {
+            // clippy `field_reassign_with_default`：直接构造，不在 Default 上回填字段
+            let d = PageDomain {
+                page_size: MAX_PAGE_SIZE + 1,
+                ..Default::default()
+            };
+            page::PAGE_SIZE_CLAMP
+                .scope(Cell::new(None), async move {
+                    (d.limit(), page::take_page_size_clamp())
+                })
+                .await
+        };
+        assert_eq!(over.0, MAX_PAGE_SIZE, "limit() 必须把条数钳到上限");
+        assert_eq!(
+            over.1,
+            Some((MAX_PAGE_SIZE + 1, MAX_PAGE_SIZE)),
+            "PageDomain::limit() 必须上报被替换的事实（否则列表端点全部静默）"
+        );
+
+        let at_limit = {
+            let d = PageDomain {
+                page_size: MAX_PAGE_SIZE,
+                ..Default::default()
+            };
+            page::PAGE_SIZE_CLAMP
+                .scope(Cell::new(None), async move {
+                    (d.limit(), page::take_page_size_clamp())
+                })
+                .await
+        };
+        assert_eq!(at_limit.1, None, "边界值不得被算作钳制");
+    }
+
     /// 接线锁：中间件必须真的挂在**全局** layer 链上。
     ///
     /// 与本仓既有 `query_normalize::tests::middleware_is_wired_after_uri_limit` 同形：
