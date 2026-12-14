@@ -78,8 +78,11 @@ pub async fn list(
     operator: Operator,
     Query(q): Query<ScimGroupQueryDto>,
 ) -> Result<TableDataInfo<ScimGroupAdminRow>, AppError> {
-    let page = q.page_num.unwrap_or(1).max(1);
-    let page_size = q.page_size.unwrap_or(10).clamp(1, 100);
+    // b483：clamp 下沉到 `scim_group_service::admin_list` 的 `page_args`——
+    // 在 handler 提前 clamp 会让 service 看不到原始请求值，`x-page-size-clamped`
+    // 永远不触发（同 dataRule 的形态）。
+    let page = q.page_num.unwrap_or(1);
+    let page_size = q.page_size.unwrap_or(10);
     let (rows, total) = state
         .scim_group_service
         .admin_list(

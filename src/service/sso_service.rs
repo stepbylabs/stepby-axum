@@ -2351,9 +2351,11 @@ impl SsoService {
         q: SsoClientQueryDto,
         operator_tid: i64,
     ) -> Result<(Vec<SsoClientVo>, u64), ServiceError> {
-        let page_num = q.page_num.unwrap_or(1).max(1);
-        let page_size = q.page_size.unwrap_or(10).clamp(1, 100);
-        let offset = crate::common::page::offset_of(page_num, page_size);
+        // b483：页码/条数的钳制必须由 `page_args` 同源上报（旧实现先各自 clamp
+        // 再调 offset_of：`pageSize=500` 被静默换成 100、`pageNum=2000` 被静默换成
+        // 1000，响应里两个提示头都不会出现）。
+        let (offset, page_size) =
+            crate::common::page::page_args(q.page_num.unwrap_or(1), q.page_size.unwrap_or(10));
         let (rows, total) = self
             .client_repo
             .find_page_filtered(

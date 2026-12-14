@@ -796,10 +796,10 @@ impl OpRecordingReplayService {
         tenant_scope: Option<i64>,
         limit: u64,
     ) -> Result<Vec<RunModel>, ServiceError> {
-        Ok(self
-            .repo
-            .runs_of(recording_id, tenant_scope, limit.clamp(1, 100))
-            .await?)
+        // b483：条数钳制走 `page_args_capped`（单一事实源），越界时上报
+        // `x-page-size-clamped`——旧实现 `limit.clamp(1, 100)` 静默替换。
+        let limit = crate::common::page::page_args_capped(1, limit, 100).1;
+        Ok(self.repo.runs_of(recording_id, tenant_scope, limit).await?)
     }
 
     /// 任务行 → 回放来源的引用（b172 任务页「查看录制」）。

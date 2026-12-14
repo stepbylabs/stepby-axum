@@ -38,8 +38,12 @@ pub async fn list(
     Query(q): Query<DataRuleListQuery>,
 ) -> Result<TableDataInfo<DataRuleVo>, AppError> {
     let tid = operator.tenant_id();
-    let page = q.page.unwrap_or(1).max(1);
-    let size = q.size.unwrap_or(20).clamp(1, 100);
+    // b483：不在 handler 里提前 clamp——`size` 的替换必须由真正算 LIMIT 的
+    // `service::list`（`page_args` 单一事实源）上报 `x-page-size-clamped`；
+    // 页码同样由 `offset_of` 上报（本端点参数名是 `page/size`，旧中间件按
+    // `pageNum` 猜的实现在这里永远看不见）。
+    let page = q.page.unwrap_or(1);
+    let size = q.size.unwrap_or(20);
     let service = DataRuleService::new(std::sync::Arc::new(state.db.clone()));
     let (rows, total) = service.list(tid, page, size).await?;
     Ok(TableDataInfo::new(total, rows))

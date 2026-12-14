@@ -195,20 +195,88 @@ mod fail_closed_mod {
         crate::common::prod_scan::rel_paths("src")
     }
 
-    /// 取 spawn 调用之后的判定窗口：最多 `SPAN_LINES` 行，且**止于下一个 `tokio::spawn(`**
-    /// ——避免"隔壁已加守卫的任务"把本条未守卫任务洗白（形状锁最怕假阴性通过）。
+    /// 任务派生的具名形态。只认具名接收者（rt/handle/runtime/tokio_handle）——
+    /// 生产码里的 `Command::spawn()` / `std::thread::Builder::spawn()` 不是任务派生。
+    const SPAWN_NEEDLES: &[&str] = &[
+        "tokio::spawn(",
+        "rt.spawn(",
+        "handle.spawn(",
+        "runtime.spawn(",
+        "tokio_handle.spawn(",
+    ];
+
+    /// 取 spawn 调用**自身的**判定窗口（b483 修正）。
+    ///
+    /// ## 旧实现为什么是假绿
+    ///
+    /// 旧版从 spawn 行往后取 60 行，只止于下一个 `tokio::spawn(`。两处结构让它看不见真缺陷：
+    /// - `rt.spawn(` / `handle.spawn(` 形态不是停止词，隔壁任务的 `run_tracked(` 会落进窗口；
+    /// - 窗口可以跨出当前函数。
+    ///
+    /// 实证：`scheduler/cluster.rs` 的整轮锁续租循环（无超时、无 panic 隔离）后面 60 行内
+    /// 正好有 `Drop` 里的 `rt.spawn(run_tracked(...))` ⇒ 旧判据把它当成"已守卫"。
+    /// 同一文件的 Python 扫描器（`rust_hygiene_scan.py` 的 `brace_spans`）**报出来了**，
+    /// 两个判据对同一段代码给出相反结论——正是"闸装漏一处"的形态。
+    ///
+    /// ## 新口径
+    ///
+    /// 按**括号配平**取 spawn 的实参：`async` 块取闭包体，其余调用取整个调用表达式。
+    /// 配平失败（宏或异常写法）才回落到行窗口，且停止词扩到全部 [`SPAWN_NEEDLES`]。
+    /// 窗口内只该有这一个任务的代码，隔壁守卫再也洗不白它。
     fn spawn_window(prod: &str, call_idx: usize) -> String {
         const SPAN_LINES: usize = 60;
-        let start_line = prod[..call_idx].lines().count() - 1;
+        // 字符串/注释掩码后与原文逐字节等长（prod_scan 的既有不变式），偏移可直接复用。
+        let masked = crate::common::prod_scan::masked_body_source(prod);
+        if let Some(win) = balanced_spawn_arg(prod, &masked, call_idx) {
+            return win;
+        }
+        // 回落：行窗口 + 全部 spawn 形态为停止词（至少不再跨进隔壁任务）
         let all: Vec<&str> = prod.lines().collect();
+        let start_line = prod[..call_idx].lines().count().saturating_sub(1);
         let mut end = (start_line + SPAN_LINES).min(all.len());
         for (offset, line) in all.iter().enumerate().skip(start_line + 1) {
-            if line.contains("tokio::spawn(") {
+            if SPAWN_NEEDLES.iter().any(|n| line.contains(n)) {
                 end = end.min(offset);
                 break;
             }
         }
         all[start_line..end].join("\n")
+    }
+
+    /// 取 `spawn(` 的实参窗口：`async` 块取闭包体，其余取整个调用表达式。
+    ///
+    /// 返回原文切片（不是掩码文本）：判定只查关键字，原文与掩码在关键字上一致；
+    /// 保留原文便于失败文案直接引用代码。
+    fn balanced_spawn_arg(prod: &str, masked: &str, call_idx: usize) -> Option<String> {
+        let open = call_idx + masked.get(call_idx..)?.find('(')?;
+        let close = matching_delim(masked, open, '(', ')')?;
+        let arg = &masked[open + 1..close];
+        if arg.trim_start().starts_with("async") {
+            let brace_rel = arg.find('{')?;
+            let brace_open = open + 1 + brace_rel;
+            let brace_close = matching_delim(masked, brace_open, '{', '}')?;
+            return Some(prod[brace_open..=brace_close].to_string());
+        }
+        Some(prod[open..=close].to_string())
+    }
+
+    /// 从 `open` 处的开括号找到配平的闭括号（掩码文本里字符串/注释已折白）。
+    fn matching_delim(s: &str, open: usize, open_ch: char, close_ch: char) -> Option<usize> {
+        let mut depth = 0usize;
+        for (i, ch) in s[open..].char_indices() {
+            if ch == open_ch {
+                depth += 1;
+            } else if ch == close_ch {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + i);
+                }
+            }
+        }
+        None
     }
 
     /// b72（AGENTS B.6 异步任务统一范式）：生产码的 `tokio::spawn` 必须满足——
@@ -263,21 +331,27 @@ mod fail_closed_mod {
                 "分布式锁续期循环：panic 已隔离（逐次迭代捕获，避免续期任务整体死亡导致锁提前失效）；\
                  长驻循环不得套外层超时，单次续期超时由 SharedStore 负责",
             ),
+            (
+                "src/scheduler/cluster.rs",
+                "AssertUnwindSafe(store.lock_renew(&handle, ttl_secs))",
+                "整轮锁续租循环：b483 起逐次迭代隔离 panic（续租任务不能因一次 panic 死亡，\
+                 否则锁在 TTL 后过期、长轮次被两个实例并发执行）；长驻循环不得套外层超时，\
+                 单次 `lock_renew` 的存储超时由 SharedStore 负责",
+            ),
+            (
+                "src/service/sys_backup_service.rs",
+                "tokio::io::copy(&mut file, &mut stdin)",
+                "MySQL 恢复的 stdin 拷贝任务：生命周期由紧邻的 `wait_with_output` 超时兜住，\
+                 超时/子进程异常两条分支都 `writer.abort()`；panic 已由 catch_unwind 收敛为\
+                 io 错误。给它单独套超时会截断仍然合法的长拷贝（与子进程读取速度耦合）",
+            ),
         ];
         let mut violations = Vec::new();
         let mut checked = 0usize;
         // b102：采集面从字面量 `tokio::spawn(` 扩到**运行时句柄别名**。立项取证：
         // acme 推送 / 领域事件出站 / ClusterLock 的 Drop 兜底三处写的是
         // `handle.spawn(` 与 `rt.spawn(`，本锁一条都看不见（"有锁没采集面"）。
-        // 只认具名接收者（rt/handle/runtime/tokio_handle）——生产码里的
-        // `Command::spawn()` / `std::thread::Builder::spawn()` 不是任务派生，不得误伤。
-        const SPAWN_NEEDLES: &[&str] = &[
-            "tokio::spawn(",
-            "rt.spawn(",
-            "handle.spawn(",
-            "runtime.spawn(",
-            "tokio_handle.spawn(",
-        ];
+        // 具名形态清单已上移为模块级 `SPAWN_NEEDLES`（b483：spawn_window 与判据共用一份）。
         for rel in src_rs() {
             if rel.contains("integration_tests") || rel == "src/handler/fail_closed_guard.rs" {
                 continue;
@@ -323,6 +397,56 @@ mod fail_closed_mod {
             "以下生产码任务派发（tokio::spawn 或运行时句柄别名）未同时满足「panic 隔离 + 超时」，也不在豁免表：{violations:?}\n\
              （AGENTS B.6：异步任务必须「超时 + 重试上限 + 失败审计」；请改用 \
              common::background::spawn_tracked / run_tracked，或在 EXEMPT 内登记取证理由）"
+        );
+    }
+
+    /// b483：**判定窗口不得跨进隔壁任务**（旧实现假绿的根因）。
+    ///
+    /// 合成的坏形状：一个未守卫的 `tokio::spawn` 后面紧跟着 `Drop` 里的
+    /// `rt.spawn(run_tracked(...))`。旧窗口（60 行 / 只停 `tokio::spawn(`）会把
+    /// 后面的 `run_tracked` 算到前者头上；新窗口必须只含前者闭包体。
+    #[test]
+    fn spawn_window_never_crosses_into_neighbour_spawn() {
+        let src = concat!(
+            "fn renew() {\n",
+            "    tokio::spawn(async move {\n",
+            "        store.lock_renew(&handle, ttl).await;\n",
+            "    });\n",
+            "}\n",
+            "impl Drop for Guard {\n",
+            "    fn drop(&mut self) {\n",
+            "        let Ok(rt) = tokio::runtime::Handle::try_current() else { return; };\n",
+            "        rt.spawn(crate::common::background::run_tracked(\n",
+            "            \"release\", budget, None, async move { work().await },\n",
+            "        ));\n",
+            "    }\n",
+            "}\n",
+        );
+        let spawn_at = src.find("tokio::spawn(").expect("夹具必须含 spawn");
+        let window = spawn_window(src, spawn_at);
+        assert!(
+            !window.contains("run_tracked("),
+            "判定窗口跨进了隔壁 `rt.spawn(run_tracked(...))`——未守卫任务会被洗白。\
+             实际窗口：\n{window}"
+        );
+        assert!(
+            window.contains("lock_renew("),
+            "闭包体必须留在窗口内（否则判据看不见真正的守卫缺口）"
+        );
+        // 正向：Drop 自己走 run_tracked，窗口必须能看见它（否则会把合规形态误报）
+        let neighbour = src.find("rt.spawn(").expect("夹具必须含 rt.spawn");
+        let drop_window = spawn_window(src, neighbour);
+        assert!(
+            drop_window.contains("run_tracked("),
+            "走 helper 的 spawn 必须在自己的窗口里看见 run_tracked，否则合规形态被误报"
+        );
+        // 配平失败时回落行窗口也必须止于下一个 `rt.spawn(`
+        let unbalanced =
+            "tokio::spawn(async move {\n  x();\n\nrt.spawn(run_tracked(a, b, c, d));\n";
+        let unbal_at = unbalanced.find("tokio::spawn(").unwrap();
+        assert!(
+            !spawn_window(unbalanced, unbal_at).contains("run_tracked("),
+            "配平失败回落也不能跨进隔壁 spawn"
         );
     }
 

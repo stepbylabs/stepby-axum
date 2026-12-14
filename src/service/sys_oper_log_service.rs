@@ -924,8 +924,9 @@ impl SysOperLogService {
         page_num: u64,
         page_size: u64,
     ) -> Result<(Vec<crate::entity::sys_log_archive_anchor::Model>, u64), ServiceError> {
-        let page_size = page_size.clamp(1, 100);
-        let page_num = page_num.max(1);
+        // b483：与其余列表端点同源——offset/limit 成对推导，越界时由 page_args 上报
+        // `x-page-num-clamped` / `x-page-size-clamped`（旧实现的两次 clamp 静默替换）。
+        let (offset, page_size) = crate::common::page::page_args(page_num, page_size);
         let selector = SysLogArchiveAnchor::find()
             .order_by_desc(crate::entity::sys_log_archive_anchor::Column::AnchorId);
         let total = selector
@@ -934,7 +935,7 @@ impl SysOperLogService {
             .await
             .map_err(|e| ServiceError::internal("锚点计数失败").with_source(e))?;
         let rows = selector
-            .offset(crate::common::page::offset_of(page_num, page_size))
+            .offset(offset)
             .limit(page_size)
             .all(self.base_db())
             .await

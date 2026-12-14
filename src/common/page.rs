@@ -57,6 +57,18 @@ pub const MAX_PAGE_NUM: u64 = 1_000;
 pub const EXPORT_MAX_ROWS: u64 = 50000;
 
 tokio::task_local! {
+    /// 请求作用域内的 **页码钳制记录**：`(请求值, 实际值)`（b483）。
+    ///
+    /// 立的案：b432 的 `x-page-num-clamped` 由中间件**按请求参数名 `pageNum` 猜**——
+    /// 于是同一条钳制在两类端点上表现不同：
+    /// - `?page=2000`（`dataRule` 用 `page/size`）根本没被识别，页被 `offset_of` 钳到
+    ///   1000，响应里没有任何信号；前端处理了 `__pageNumClamped` 却永远收不到；
+    /// - 反过来，接受 `pageNum` 但**不真正分页**的端点也会被加头（信号说的不是事实）。
+    ///
+    /// 与 pageSize（b482）同源修法：让**真正执行钳制的 `offset_of`** 上报，中间件只负责
+    /// 把记录挂到响应头。参数名不再参与判定，头值就是实际使用的页码。
+    pub static PAGE_NUM_CLAMP: std::cell::Cell<Option<(u64, u64)>>;
+
     /// 请求作用域内的 **pageSize 钳制记录**：`(请求值, 实际值)`。
     ///
     /// b482 立案（b432 同族缺口的另一半）：`pageNum` 被钳有 `x-page-num-clamped`，
@@ -94,6 +106,71 @@ pub fn take_page_size_clamp() -> Option<(u64, u64)> {
     PAGE_SIZE_CLAMP.try_with(|cell| cell.take()).ok().flatten()
 }
 
+/// 记录一次页码钳制（**只在真的发生替换时**调用，b483）。
+///
+/// `requested > actual` 是唯一的判据：`pageNum=0` 是"归一到第 1 页"而不是"被钳"，
+/// 不应产生提示；只有越过 [`MAX_PAGE_NUM`] 才是"用户要的页不存在、实际给了边界页"。
+pub fn note_page_num_clamp(requested: u64, actual: u64) {
+    if requested <= actual {
+        return;
+    }
+    let _ = PAGE_NUM_CLAMP.try_with(|cell| {
+        if cell.get().is_none() {
+            cell.set(Some((requested, actual)));
+        }
+    });
+}
+
+/// 取出（并清空）本次请求的页码钳制记录。
+pub fn take_page_num_clamp() -> Option<(u64, u64)> {
+    PAGE_NUM_CLAMP.try_with(|cell| cell.take()).ok().flatten()
+}
+
+/// 一次请求里两条钳制通道的结局（b483）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ClampReport {
+    /// `(请求页码, 实际页码)`；未发生页码钳制时为 `None`。
+    pub page_num: Option<(u64, u64)>,
+    /// `(请求条数, 实际条数)`；未发生条数钳制时为 `None`。
+    pub page_size: Option<(u64, u64)>,
+}
+
+impl ClampReport {
+    /// 本次请求是否发生过任一钳制（只用于日志分支，不参与判据）。
+    pub fn any(&self) -> bool {
+        self.page_num.is_some() || self.page_size.is_some()
+    }
+}
+
+/// 在**同一次请求作用域**内执行 `fut`，并取回两条钳制记录（b483）。
+///
+/// 存在的理由：task-local 的作用域必须包住整个内层栈，而"取记录"又只能发生在作用域
+/// **之内**。把"建作用域 + 执行 + 取记录"收成一个函数，中间件就不可能只包一半
+/// （b482 曾因"上报在 scope 外静默丢失"专门立过判据）。
+///
+/// 作用域外调用 [`offset_of`]/[`page_args`]（后台任务、单测）不会 panic：
+/// `try_with` 拿不到作用域就静默忽略——那种场景没有响应可挂头。
+pub async fn run_with_clamp_report<F, T>(fut: F) -> (T, ClampReport)
+where
+    F: std::future::Future<Output = T>,
+{
+    PAGE_NUM_CLAMP
+        .scope(
+            std::cell::Cell::new(None),
+            PAGE_SIZE_CLAMP.scope(std::cell::Cell::new(None), async move {
+                let out = fut.await;
+                (
+                    out,
+                    ClampReport {
+                        page_num: take_page_num_clamp(),
+                        page_size: take_page_size_clamp(),
+                    },
+                )
+            }),
+        )
+        .await
+}
+
 /// 手写分页点位的 offset 计算——**全仓 offset 推导的单一事实源**。
 ///
 /// `PageDomain` 覆盖不到的场景（service 直接收 `page_num/page_size` 形参、SCIM 的
@@ -109,11 +186,15 @@ pub fn take_page_size_clamp() -> Option<(u64, u64)> {
 /// - `limit` 由调用方负责封顶（[`MAX_PAGE_SIZE`] 或业务自有上限），本函数不重复钳制，
 ///   以免出现"offset 按封顶值算、LIMIT 按原值算"的错位跳行。
 pub fn offset_of(page_num: u64, limit: u64) -> u64 {
+    let requested = page_num;
     let page_num = if page_num == 0 { 1 } else { page_num };
     // b323 深翻页保护：页码钳到 [`MAX_PAGE_NUM`]（见常量立案）。
     // 钳制在 saturating_mul 之前——保证 offset 上界恒为 (MAX_PAGE_NUM-1)×limit，
     // 与 i64 转换安全（后者仍保留：防御 limit 侧的极端值）。
     let page_num = page_num.min(MAX_PAGE_NUM);
+    // b483：**钳制发生处即信号发出处**——与请求参数名（`pageNum` / `page`）无关，
+    // 也不会为"收了参数但没分页"的端点假报。`0` 是归一不是钳制，不记录。
+    note_page_num_clamp(requested, page_num);
     page_num
         .saturating_sub(1)
         .saturating_mul(limit)
@@ -1034,6 +1115,70 @@ mod tests {
         ] {
             assert!(!page_limit_min_shape_hit(src), "不得误伤合法写法: {src}");
         }
+    }
+
+    /// b483：**两条钳制信号都必须来自钳制本身，而不是请求文本**。
+    ///
+    /// 旧实现由中间件按请求串里的 `pageNum` 猜：`?page=2000` 的页面（dataRule）永远
+    /// 收不到提示，而"收了 pageNum 但没分页"的端点反而会被加头。现在 report 只可能
+    /// 由 `offset_of`/`limit()` 产生——本判据把"边界值不记录、越界记录实际值"与
+    /// "作用域外静默"三件事钉在同一个函数上。
+    #[tokio::test]
+    async fn clamp_report_is_sourced_from_actual_clamp() {
+        use crate::common::page::run_with_clamp_report;
+
+        // 两条通道同时越界：页码钳到 MAX_PAGE_NUM、条数钳到 MAX_PAGE_SIZE
+        let (_, report) = run_with_clamp_report(async {
+            let _ = page_args(MAX_PAGE_NUM + 1, MAX_PAGE_SIZE + 1);
+        })
+        .await;
+        assert_eq!(
+            report.page_num,
+            Some((MAX_PAGE_NUM + 1, MAX_PAGE_NUM)),
+            "页码越界必须上报实际页码（否则 dataRule 这类 page 参数端点仍然静默）"
+        );
+        assert_eq!(
+            report.page_size,
+            Some((MAX_PAGE_SIZE + 1, MAX_PAGE_SIZE)),
+            "条数与页码必须能同时上报（同一次请求两条钳制互不覆盖）"
+        );
+
+        // 边界值：两条通道都不得记录（"有头"挡不住恒真实现，必须判边界）
+        let (_, at_limit) = run_with_clamp_report(async {
+            let _ = page_args(MAX_PAGE_NUM, MAX_PAGE_SIZE);
+        })
+        .await;
+        assert_eq!(at_limit, ClampReport::default(), "边界值不得被算作钳制");
+
+        // pageNum=0 是"归一到第 1 页"，不是钳制
+        let (_, zero) = run_with_clamp_report(async {
+            let _ = offset_of(0, 10);
+        })
+        .await;
+        assert_eq!(
+            zero,
+            ClampReport::default(),
+            "0 是归一而非替换：不得给用户弹『页码被钳』"
+        );
+
+        // 作用域外（后台任务/单测直接调用）不得 panic，也不得留下跨请求的脏记录
+        let _ = offset_of(u64::MAX, 10);
+        assert_eq!(take_page_num_clamp(), None);
+        assert_eq!(take_page_size_clamp(), None);
+    }
+
+    /// b483：**同一请求多次推导 offset 只保留第一条记录**。
+    ///
+    /// 一个 handler 可能先算总页数再算列表（两次 `offset_of`）；两条记录值相同，
+    /// 保留首条让结果不依赖调用顺序，也不会把 `Option` 覆盖成 `None`。
+    #[tokio::test]
+    async fn clamp_report_keeps_first_record_for_repeated_offsets() {
+        let (_, report) = run_with_clamp_report(async {
+            let _ = offset_of(u64::MAX, 10);
+            let _ = offset_of(u64::MAX, 20);
+        })
+        .await;
+        assert_eq!(report.page_num, Some((u64::MAX, MAX_PAGE_NUM)));
     }
 
     /// `page_args` 与 `offset_of` 必须**同源**：limit 先封顶、offset 再按封顶值算。

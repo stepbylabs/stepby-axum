@@ -32,9 +32,11 @@
 //! 形态无关（**单实例同样需要**），故**不随本开关关闭**。本模块只治理"整轮扫描/整轮更新"
 //! 这一层的跨实例互斥。
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use crate::shared_store::{LockHandle, SharedStore};
+use futures::FutureExt;
 
 /// 内置任务整轮互斥锁的默认 TTL（秒）
 pub const DEFAULT_ROUND_LOCK_TTL_SECS: u64 = 300;
@@ -222,13 +224,20 @@ fn spawn_renew_loop(
         // 首次先睡一个间隔，避免刚取到锁就立即续租。
         tokio::time::sleep(interval).await;
         loop {
-            match store.lock_renew(&handle, ttl_secs).await {
-                Ok(true) => {
+            // b483：逐次迭代隔离 panic——续租任务一旦因 `lock_renew` 内 panic 整体死亡，
+            // 锁会在 TTL 后自然过期而生成长任务并发执行（同一整轮被两个实例跑）。
+            // 与 `scheduler/mod.rs` 的逐任务续租循环同口径：panic 不停机，记 error 后
+            // 下一轮继续；单次调用自身的存储超时由 SharedStore 负责。
+            let outcome = AssertUnwindSafe(store.lock_renew(&handle, ttl_secs))
+                .catch_unwind()
+                .await;
+            match outcome {
+                Ok(Ok(true)) => {
                     tracing::trace!(task, lock_key = %handle.key, "整轮互斥锁续租成功");
                     tokio::time::sleep(interval).await;
                 }
                 // false = token 不再匹配（锁已被他人接管）⇒ 停止续租并告警（需运维介入）
-                Ok(false) => {
+                Ok(Ok(false)) => {
                     tracing::warn!(
                         task,
                         lock_key = %handle.key,
@@ -239,12 +248,23 @@ fn spawn_renew_loop(
                 // 存储故障：不立即放弃（可能只是瞬时抖动），下一轮再试；与
                 // `JobLockGuard` 的"Err 归入丢失"不同——这里是纯 warn 持续重试，
                 // 因为整轮任务不像用户任务那样有超时上限，丢掉锁的代价是并发重复执行。
-                Err(e) => {
+                Ok(Err(e)) => {
                     tracing::warn!(
                         task,
                         lock_key = %handle.key,
                         error = %e,
                         "整轮互斥锁续租失败（共享态存储故障），下一轮重试"
+                    );
+                    tokio::time::sleep(interval).await;
+                }
+                // panic 同样不终止续租：panic 后锁状态不可知，但停止续租等价于"等它过期"，
+                // 而继续按间隔重试至少能在存储恢复后把锁续上。
+                Err(panic) => {
+                    tracing::error!(
+                        task,
+                        lock_key = %handle.key,
+                        panic = ?panic,
+                        "整轮互斥锁续租任务 panic（已隔离），下一轮重试"
                     );
                     tokio::time::sleep(interval).await;
                 }
@@ -340,10 +360,10 @@ mod tests {
             "`release` 与 `Drop` 都必须先 abort 续租任务（实际 {} 处）",
             prod.matches("t.abort();").count()
         );
-        // token 失配必须停止续租
+        // token 失配必须停止续租（b483：外层多了 catch_unwind，匹配形状随之变化）
         assert!(
-            prod.contains("Ok(false) =>") && prod.contains("return;"),
-            "续租在 `Ok(false)`（锁已被接管）时必须停止，不得无限重试"
+            prod.contains("Ok(Ok(false)) =>") && prod.contains("return;"),
+            "续租在 `Ok(Ok(false))`（锁已被接管）时必须停止，不得无限重试"
         );
     }
 
