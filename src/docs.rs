@@ -11,12 +11,13 @@
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use rust_embed::RustEmbed;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 use utoipa::OpenApi;
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityRequirement, SecurityScheme};
 use utoipa::openapi::{
     OpenApi as UtoipaOpenApi, RefOr,
-    path::{Operation, Parameter},
+    path::{Operation, Parameter, PathItem},
 };
 
 /// 嵌入的 Swagger UI 静态资源（本地自托管，替代 unpkg CDN）
@@ -698,6 +699,130 @@ fn is_pagination_parameter(parameter: &RefOr<Parameter>) -> bool {
     )
 }
 
+const OPERATION_METHODS: [&str; 8] = [
+    "get", "put", "post", "delete", "options", "head", "patch", "trace",
+];
+
+/// OperationId 必须全局唯一（OpenAPI 3.0 规范），否则 SDK 生成器会互相覆盖。
+///
+/// utoipa 默认拿 handler 函数名当 operationId；本仓大量 handler 都叫 `list` /
+/// `add` / `edit` / `remove`，b488 实测 330 个操作里有 17 组重名（`list` 重复 23 次）。
+/// 逐个改 `#[utoipa::path(operation_id = ...)]` 既重复又会随新增 handler 漏掉；
+/// 这里在文档生成后只对**重复/缺失**的 ID 按 `method + path` 派生唯一值：
+/// `get /system/user/list` → `get_system_user_list`，`post /system/role` →
+/// `post_system_role`。原本唯一的 ID 保持不变，避免无谓破坏已生成的客户端。
+fn disambiguate_operation_ids(doc: &mut UtoipaOpenApi) {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for item in doc.paths.paths.values() {
+        for method in OPERATION_METHODS {
+            if let Some(operation) = operation_ref(item, method) {
+                *counts
+                    .entry(operation.operation_id.clone().unwrap_or_default())
+                    .or_default() += 1;
+            }
+        }
+    }
+
+    let mut used: BTreeSet<String> = counts
+        .iter()
+        .filter(|(id, count)| **count == 1 && !id.is_empty())
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    for (path, item) in doc.paths.paths.iter_mut() {
+        for method in OPERATION_METHODS {
+            let Some(operation) = operation_mut(item, method) else {
+                continue;
+            };
+            let needs_disambiguation = match operation.operation_id.as_deref() {
+                Some(id) => id.is_empty() || counts.get(id).copied().unwrap_or_default() > 1,
+                None => true,
+            };
+            if !needs_disambiguation {
+                continue;
+            }
+            let base = operation_id_from_path(method, path);
+            operation.operation_id = Some(unique_operation_id(&base, &mut used));
+        }
+    }
+}
+
+fn operation_ref<'a>(item: &'a PathItem, method: &str) -> Option<&'a Operation> {
+    match method {
+        "get" => item.get.as_ref(),
+        "put" => item.put.as_ref(),
+        "post" => item.post.as_ref(),
+        "delete" => item.delete.as_ref(),
+        "options" => item.options.as_ref(),
+        "head" => item.head.as_ref(),
+        "patch" => item.patch.as_ref(),
+        "trace" => item.trace.as_ref(),
+        _ => None,
+    }
+}
+
+fn operation_mut<'a>(item: &'a mut PathItem, method: &str) -> Option<&'a mut Operation> {
+    match method {
+        "get" => item.get.as_mut(),
+        "put" => item.put.as_mut(),
+        "post" => item.post.as_mut(),
+        "delete" => item.delete.as_mut(),
+        "options" => item.options.as_mut(),
+        "head" => item.head.as_mut(),
+        "patch" => item.patch.as_mut(),
+        "trace" => item.trace.as_mut(),
+        _ => None,
+    }
+}
+
+/// 把 `method + path` 变成稳定的 snake_case operationId。
+///
+/// 路径参数的花括号去掉，camelCase 边界转下划线，非法字符折叠成一个下划线：
+/// `put /monitor/webHook/{id}/status` → `put_monitor_web_hook_id_status`。
+fn operation_id_from_path(method: &str, path: &str) -> String {
+    let mut id = String::from(method);
+    for segment in path.split('/').filter(|segment| !segment.is_empty()) {
+        id.push('_');
+        let segment = segment.trim_start_matches('{').trim_end_matches('}');
+        let mut previous_was_lower_or_digit = false;
+        for ch in segment.chars() {
+            if ch.is_ascii_uppercase() {
+                if previous_was_lower_or_digit && !id.ends_with('_') {
+                    id.push('_');
+                }
+                id.push(ch.to_ascii_lowercase());
+                previous_was_lower_or_digit = false;
+            } else if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+                id.push(ch);
+                previous_was_lower_or_digit = true;
+            } else {
+                if !id.ends_with('_') {
+                    id.push('_');
+                }
+                previous_was_lower_or_digit = false;
+            }
+        }
+    }
+    while id.ends_with('_') {
+        id.pop();
+    }
+    id
+}
+
+fn unique_operation_id(base: &str, used: &mut BTreeSet<String>) -> String {
+    if used.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
 /// 构建完整 OpenAPI 规范：在 `ApiDoc::openapi()` 基础上注入全局 bearer 认证方案。
 ///
 /// utoipa 的 derive 未声明任何 securityScheme，导致 Swagger UI 的 "Authorize" 按钮无效。
@@ -725,6 +850,7 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
         Vec::<String>::new(),
     )]);
     strip_export_pagination_params(&mut doc);
+    disambiguate_operation_ids(&mut doc);
     doc
 }
 

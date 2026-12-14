@@ -145,7 +145,6 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub async fn write_atomic_private_async(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
         use tokio::fs::OpenOptions;
         use tokio::io::AsyncWriteExt;
         let dir = path.parent().unwrap_or_else(|| Path::new("."));
