@@ -56,6 +56,44 @@ pub const MAX_PAGE_NUM: u64 = 1_000;
 /// 截断为 100 行导致的导出数据错误。
 pub const EXPORT_MAX_ROWS: u64 = 50000;
 
+tokio::task_local! {
+    /// 请求作用域内的 **pageSize 钳制记录**：`(请求值, 实际值)`。
+    ///
+    /// b482 立案（b432 同族缺口的另一半）：`pageNum` 被钳有 `x-page-num-clamped`，
+    /// 而 `pageSize=1000` 被静默换成 100——真机实测 `rows.length === 100`、`total`
+    /// 照旧、响应里没有任何信号，分页器仍写"每页 1000 条"。
+    ///
+    /// 为什么用 task-local 而不是让中间件按请求参数判：中间件只知道"请求值 > 100"，
+    /// 不知道**这一次请求到底用了哪个上限**——`page_args_capped(..., 200)` 的观测类
+    /// 端点被请求 `pageSize=500` 时，实际用了 200，中间件按 100 判会写错值。
+    /// 让真正执行 `clamp` 的代码上报，信号与事实同源。
+    ///
+    /// 作用域外（单测直接调 `page_args`、后台任务）静默忽略：那种场景没有响应可挂头。
+    pub static PAGE_SIZE_CLAMP: std::cell::Cell<Option<(u64, u64)>>;
+}
+
+/// 记录一次 pageSize 钳制（**只在真的发生替换时**调用）。
+///
+/// 同一个请求多次调用 `limit()`（`offset()` 内部也会调）只保留第一条：它们用的是
+/// 同一个 `PageDomain`，值必然相同；保留首条让"谁先算谁上报"不依赖调用顺序。
+pub fn note_page_size_clamp(requested: u64, actual: u64) {
+    if requested == actual {
+        return;
+    }
+    let _ = PAGE_SIZE_CLAMP.try_with(|cell| {
+        if cell.get().is_none() {
+            cell.set(Some((requested, actual)));
+        }
+    });
+}
+
+/// 取出（并清空）本次请求的 pageSize 钳制记录。
+///
+/// 必须在 [`PAGE_SIZE_CLAMP`] 的作用域**内**调用（中间件包住内层栈时读响应）。
+pub fn take_page_size_clamp() -> Option<(u64, u64)> {
+    PAGE_SIZE_CLAMP.try_with(|cell| cell.take()).ok().flatten()
+}
+
 /// 手写分页点位的 offset 计算——**全仓 offset 推导的单一事实源**。
 ///
 /// `PageDomain` 覆盖不到的场景（service 直接收 `page_num/page_size` 形参、SCIM 的
@@ -101,6 +139,9 @@ pub fn page_args(page_num: u64, page_size: u64) -> (u64, u64) {
 /// 传 0 会让 `clamp(1, 0)` 反转成 panic，所以这里按 `max(1)` 归一而非依赖 clamp 的入参不变式。
 pub fn page_args_capped(page_num: u64, page_size: u64, max_page_size: u64) -> (u64, u64) {
     let limit = page_size.clamp(1, max_page_size.max(1));
+    // b482：把"被替换"这件事上报给响应侧（`x-page-size-clamped`）。自有上限的调用方
+    // 拿到的是**它自己的上限**，这正是事实——信号与钳制同源，不做二次推断。
+    note_page_size_clamp(page_size, limit);
     (offset_of(page_num, limit), limit)
 }
 
@@ -122,7 +163,10 @@ impl PageDomain {
     /// 故按**最小值 1** 解释——与 `page_args_capped` 完全同源，调用方无论走哪条
     /// 通道都拿到同一个 `(offset, limit)`。
     pub fn limit(&self) -> u64 {
-        self.page_size.clamp(1, MAX_PAGE_SIZE)
+        let limit = self.page_size.clamp(1, MAX_PAGE_SIZE);
+        // b482：`pageSize=1000` 被换成 100 时必须留下信号（详见 [`note_page_size_clamp`]）。
+        note_page_size_clamp(self.page_size, limit);
+        limit
     }
 
     /// 校验排序字段名是否为合法 SQL 标识符（ERR-30 防注入）

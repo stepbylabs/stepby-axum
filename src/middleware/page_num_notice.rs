@@ -1,5 +1,5 @@
 // stepby-axum/src/middleware/page_num_notice.rs
-//! 深翻页钳制的**可见化**（b432）——超上限页码不再静默换成第 1000 页。
+//! 分页钳制的**可见化**（b432 页码 / b482 每页条数）。
 //!
 //! ## 立案（真机取证）
 //!
@@ -18,6 +18,11 @@
 //! 于是界面上写着"第 3093 页"、表格里是第 1000 页的数据——**页码与数据错位，且
 //! 用户无从得知**。做数据核对/审计的人会据此得出错误结论（"这段时间没有记录了"）。
 //!
+//! b482 补上同族的另一半：`PageDomain::limit()` 把 `pageSize` 钳到
+//! [`crate::common::page::MAX_PAGE_SIZE`]（100）同样静默——真机 `pageSize=1000` 返回 `rows.length === 100`，
+//! 响应里没有任何头，分页器仍写"每页 1000 条"。用户按"我选了 1000 条"估算覆盖面
+//! （例如核对"这 300 条都在不在"），实际只拿到前 100 条。
+//!
 //! ## 为什么用响应头而不是改响应体
 //!
 //! 与**既有的** `X-Export-Truncated` 同范式（`common::excel` 设置、前端 `download()`
@@ -27,10 +32,12 @@
 //!
 //! ## 判据
 //!
-//! - 只在**确实发生钳制**（解析出的 `pageNum > MAX_PAGE_NUM`）时设置；
+//! - 只在**确实发生钳制**时设置（页码：解析出的 `pageNum > MAX_PAGE_NUM`；
+//!   每页条数：`common::page` 的 task-local 记录存在，即 `clamp` 真的换了值）；
 //! - 只在 **2xx** 响应上设置（4xx/5xx 的语义已经由状态码表达，再挂一条"页码被钳"
 //!   只会误导——那类请求根本没走到分页查询）；
-//! - 值就是**实际使用的页码**（`MAX_PAGE_NUM`），前端可直接显示/回填；
+//! - 值就是**实际使用的值**（页码 = `MAX_PAGE_NUM`；每页条数 = 真正传给 SQL 的
+//!   `LIMIT`，对 `page_args_capped(..., 200)` 的自有上限端点就是 200）；
 //! - `pageNum` 缺失、非数字、为 0 或负数 ⇒ 不设置（这些由提取器/`offset_of` 各自
 //!   归一，本中间件不重复判定它们的合法性，只回答一个问题："这次请求被钳了吗"）。
 //!
@@ -38,17 +45,22 @@
 //!
 //! 挂在全局层、`query_normalize` **之内**（源码位置在其后 ⇒ 先归一再判）：
 //! `?pageNum=` 归一后该参数消失 ⇒ 本中间件自然不触发，无需自己再实现一遍空值判定。
-//! 响应侧读 `next.run()` 的返回值，故必须包住整个内层栈。
+//! 响应侧读 `next.run()` 的返回值，故必须包住整个内层栈。pageSize 的信号还依赖这层
+//! 包裹提供 task-local 作用域——**这一层如果被挪走，两个头会一起失效**。
 
 use axum::extract::Request;
 use axum::http::{HeaderValue, header::HeaderName};
 use axum::middleware::Next;
 use axum::response::Response;
+use std::cell::Cell;
 
-use crate::common::page::MAX_PAGE_NUM;
+use crate::common::page::{self, MAX_PAGE_NUM};
 
 /// 页码被钳制时回显**实际使用页码**的响应头。
 pub const PAGE_NUM_CLAMPED_HEADER: HeaderName = HeaderName::from_static("x-page-num-clamped");
+
+/// 每页条数被钳制时回显**实际使用条数**的响应头（b482）。
+pub const PAGE_SIZE_CLAMPED_HEADER: HeaderName = HeaderName::from_static("x-page-size-clamped");
 
 /// 从原始查询串里取 `pageNum`（**只认这一个键**，且值必须是纯 ASCII 数字）。
 ///
@@ -76,7 +88,21 @@ pub async fn page_num_notice_middleware(req: Request, next: Next) -> Response {
         .query()
         .and_then(parse_page_num)
         .filter(|n| *n > MAX_PAGE_NUM);
-    let mut resp = next.run(req).await;
+    // 作用域必须包住**整个内层栈**：`PageDomain::limit()` / `page_args_capped` 在
+    // handler 里执行时上报的记录，只能在这个作用域内读到（出了 scope task-local 就被弹栈）。
+    let mut resp = page::PAGE_SIZE_CLAMP
+        .scope(Cell::new(None), async move {
+            let mut resp = next.run(req).await;
+            if resp.status().is_success()
+                && let Some((requested, actual)) = page::take_page_size_clamp()
+                && requested != actual
+                && let Ok(v) = HeaderValue::try_from(actual.to_string())
+            {
+                resp.headers_mut().insert(PAGE_SIZE_CLAMPED_HEADER, v);
+            }
+            resp
+        })
+        .await;
     if clamped.is_some() && resp.status().is_success() {
         // `MAX_PAGE_NUM` 是编译期常量，格式化结果必然可解析成 HeaderValue。
         if let Ok(v) = HeaderValue::try_from(MAX_PAGE_NUM.to_string()) {
@@ -142,6 +168,44 @@ mod tests {
         assert_eq!(PAGE_NUM_CLAMPED_HEADER.as_str(), "x-page-num-clamped");
         let v = HeaderValue::try_from(MAX_PAGE_NUM.to_string()).expect("必须可解析");
         assert_eq!(v.to_str().unwrap(), "1000");
+    }
+
+    /// b482：每页条数的头名同样是前后端契约的字面量。
+    #[test]
+    fn page_size_header_name_shape() {
+        assert_eq!(
+            PAGE_SIZE_CLAMPED_HEADER.as_str(),
+            "x-page-size-clamped",
+            "前端 request.ts 按这个字面量读头，改名等于信号静默丢失"
+        );
+    }
+
+    /// b482：task-local 作用域内的上报能被读到，且**边界值不触发**。
+    ///
+    /// 只断言"超限有记录"挡不住恒真实现——`MAX_PAGE_SIZE` 本身必须不记录，
+    /// `MAX_PAGE_SIZE + 1` 必须记录，且记录的实际值等于上限。
+    #[tokio::test]
+    async fn page_size_clamp_is_recorded_inside_scope_only() {
+        use crate::common::page::{MAX_PAGE_SIZE, page_args};
+        let at_limit = page::PAGE_SIZE_CLAMP
+            .scope(Cell::new(None), async {
+                let (_, limit) = page_args(1, MAX_PAGE_SIZE);
+                assert_eq!(limit, MAX_PAGE_SIZE);
+                page::take_page_size_clamp()
+            })
+            .await;
+        assert_eq!(at_limit, None, "边界值不得被算作钳制");
+        let over = page::PAGE_SIZE_CLAMP
+            .scope(Cell::new(None), async {
+                let (_, limit) = page_args(1, MAX_PAGE_SIZE + 1);
+                assert_eq!(limit, MAX_PAGE_SIZE);
+                page::take_page_size_clamp()
+            })
+            .await;
+        assert_eq!(over, Some((MAX_PAGE_SIZE + 1, MAX_PAGE_SIZE)));
+        // 作用域外静默忽略：没有响应可挂头，不得 panic
+        page::note_page_size_clamp(1000, 100);
+        assert_eq!(page::take_page_size_clamp(), None);
     }
 
     /// 接线锁：中间件必须真的挂在**全局** layer 链上。

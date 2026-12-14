@@ -164,11 +164,32 @@ impl From<sea_orm::TransactionError<sea_orm::DbErr>> for ServiceError {
 ///
 /// Report 迭代产出 (字段路径, 错误消息)，消息语言由
 /// `common::i18n::validate` 按请求 locale 经 `with_i18n` 决定。
+///
+/// b482：字段路径**不再原样透出**。此前 `format!("{path}: {err}")` 让
+/// `notice_title: 长度不能超过 50` 直达前端 toast——那是数据库列名，用户界面上
+/// 写的是"公告标题"。现在按 [`crate::common::i18n::VALIDATION_FIELD_LABELS`] 取
+/// 双语标签（未登记字段回退 camelCase），嵌套路径取叶子字段名。
 impl From<garde::Report> for ServiceError {
     fn from(report: garde::Report) -> Self {
+        let sep = crate::common::i18n::pick("：", ": ");
         let msg = report
             .iter()
-            .map(|(path, err)| format!("{path}: {err}"))
+            .map(|(path, err)| {
+                let raw = path.to_string();
+                // 嵌套 DTO 的路径形如 `columns[0].column_name` / `role_ids[0]`：
+                // 取叶子字段名（最后一段、去掉下标），标签按叶子登记。
+                let leaf = raw.rsplit('.').next().unwrap_or(raw.as_str());
+                let leaf = leaf.split('[').next().unwrap_or(leaf);
+                // 结构体级 `custom` 校验没有字段路径（空串）：它返回的本来就是整句文案，
+                // 再拼一个空标签会变成「：xxx」。
+                if leaf.is_empty() {
+                    return err.to_string();
+                }
+                let label = crate::common::i18n::validation_field_label(leaf)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| crate::common::i18n::camel_case(leaf));
+                format!("{label}{sep}{err}")
+            })
             .collect::<Vec<_>>()
             .join("; ");
         if msg.is_empty() {
@@ -593,7 +614,10 @@ mod tests {
 
     #[test]
     fn from_garde_report_joins_messages() {
-        // 非空 report：以 "; " 拼接 path: error
+        // 非空 report：以 "; " 拼接「人读字段标签 + 规则消息」
+        //
+        // b482：`name` 已在 `VALIDATION_FIELD_LABELS` 登记 ⇒ 中文标签「名称」；
+        // `age` 未登记 ⇒ 回退 camelCase（这里恰好与原串相同）。
         let mut report = garde::Report::new();
         report.append(
             garde::Path::new("name"),
@@ -605,12 +629,77 @@ mod tests {
         );
         let e: ServiceError = report.into();
         assert_eq!(e.code, 400);
-        assert_eq!(e.message, "name: 长度不能少于 2; age: 数值不能大于 100");
+        assert_eq!(e.message, "名称：长度不能少于 2; age：数值不能大于 100");
 
         // 空 report → 400 validate_failed
         let e: ServiceError = garde::Report::new().into();
         assert_eq!(e.code, 400);
         assert_eq!(e.message, crate::tr!("error.common.validate_failed"));
+    }
+
+    /// b482：真机形态回归——`notice_title` 超长时用户看到的是「公告标题」。
+    ///
+    /// 这不是"文案好看一点"：改造前 `{"msg":"notice_title: 长度不能超过 50"}` 让用户
+    /// 在界面上找不到叫 `notice_title` 的输入框（界面写的是"公告标题"）。
+    /// 两个 locale 都要覆盖（英文用户此前看到的是同一串 snake_case）。
+    #[test]
+    fn validation_error_uses_localized_field_labels() {
+        #[derive(garde::Validate)]
+        struct NoticeDto {
+            #[garde(length(chars, min = 1, max = 5))]
+            notice_title: String,
+        }
+
+        let dto = NoticeDto {
+            notice_title: "0123456789".to_string(),
+        };
+        let zh = crate::common::i18n::with_locale_sync("zh-CN", || {
+            let report = crate::common::i18n::validate(&dto).expect_err("必须校验失败");
+            ServiceError::from(report)
+        });
+        assert!(
+            zh.message.starts_with("公告标题："),
+            "中文界面必须显示人读标签，实际: {}",
+            zh.message
+        );
+        assert!(
+            !zh.message.contains("notice_title"),
+            "数据库列名不得再透给用户: {}",
+            zh.message
+        );
+        let en = crate::common::i18n::with_locale_sync("en-US", || {
+            let report = crate::common::i18n::validate(&dto).expect_err("必须校验失败");
+            ServiceError::from(report)
+        });
+        assert!(
+            en.message.starts_with("Notice Title: "),
+            "英文界面必须显示英文标签，实际: {}",
+            en.message
+        );
+
+        // 嵌套 DTO 的路径取叶子字段名（`columns[0].column_name` → `字段名`）
+        let mut nested = garde::Report::new();
+        nested.append(
+            garde::Path::new("columns.column_name"),
+            garde::Error::new("长度不能超过 50"),
+        );
+        let e: ServiceError = nested.into();
+        assert_eq!(e.message, "字段名：长度不能超过 50");
+    }
+
+    /// b482：未登记字段回退 camelCase（不再是 snake_case）。
+    #[test]
+    fn camel_case_fallback_strips_underscores() {
+        assert_eq!(
+            crate::common::i18n::camel_case("notice_title"),
+            "noticeTitle"
+        );
+        assert_eq!(crate::common::i18n::camel_case("id"), "id");
+        assert_eq!(
+            crate::common::i18n::camel_case("is_auto_increment"),
+            "isAutoIncrement"
+        );
+        assert_eq!(crate::common::i18n::camel_case("a_b_c"), "aBC");
     }
 
     #[test]

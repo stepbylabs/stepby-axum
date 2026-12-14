@@ -282,6 +282,278 @@ pub fn module_keys_matching(text: &str) -> Vec<&'static str> {
         .collect()
 }
 
+/// 参数校验错误的**字段显示名**表：(DTO 字段名 snake_case, zh, en)。
+///
+/// ## 立案（b482 真机取证）
+///
+/// `impl From<garde::Report>` 此前把 garde 的字段路径原样拼进消息：
+///
+/// ```text
+/// POST /system/notice  noticeTitle 超 50 字
+///   -> {"code":400,"msg":"notice_title: 长度不能超过 50"}
+/// ```
+///
+/// `notice_title` 是数据库列名/JSON 键名，**不是给用户看的文案**。它出现在所有
+/// 表单的 toast 里：中文用户看到一列英文蛇形标识，英文用户看到同一串标识 + 英文规则；
+/// 而同一个字段在界面上明明写作"公告标题"。用户据此无法判断该改哪个输入框。
+///
+/// ## 为什么是静态表而不是 `tr!`
+///
+/// `tr!` 只接受**字符串字面量** key（见宏注释），而字段名是运行时值（`Report` 的
+/// `Path`）。与 [`OPER_BUSINESS_TYPES`] / [`MODULE_TITLES`] 同一形态：静态表 + 双语 +
+/// 由判据逐项对账。
+///
+/// ## 判据
+///
+/// - `every_garde_field_has_a_display_label`：扫生产码里**带实际规则**（非 `skip`）
+///   的 `#[garde(...)]` 后紧跟的 `pub <field>:`，每个字段都必须在本表登记。
+///   新增校验字段不登记 ⇒ 判据红（而不是等真机再看到一次 snake_case）。
+/// - `validation_field_labels_are_unique_and_translated`：键唯一、两种语言均非空。
+pub const VALIDATION_FIELD_LABELS: &[(&str, &str, &str)] = &[
+    // ---- 通用 ----
+    ("id", "ID", "ID"),
+    ("ids", "ID 列表", "IDs"),
+    ("name", "名称", "Name"),
+    ("title", "标题", "Title"),
+    ("code", "编码", "Code"),
+    ("status", "状态", "Status"),
+    ("enabled", "启用状态", "Enabled"),
+    ("remark", "备注", "Remark"),
+    ("description", "描述", "Description"),
+    ("sort", "排序", "Sort"),
+    ("total", "合计", "Total"),
+    ("mode", "模式", "Mode"),
+    ("action", "动作", "Action"),
+    ("comment", "意见", "Comment"),
+    ("reason", "事由", "Reason"),
+    ("days", "天数", "Days"),
+    ("payload", "载荷", "Payload"),
+    ("options", "选项", "Options"),
+    ("fields", "字段列表", "Fields"),
+    ("config", "配置", "Config"),
+    // ---- 用户 / 权限 ----
+    ("username", "用户名", "Username"),
+    ("nick_name", "昵称", "Nickname"),
+    ("password", "密码", "Password"),
+    ("old_password", "当前密码", "Current Password"),
+    ("new_password", "新密码", "New Password"),
+    ("email", "邮箱", "Email"),
+    ("phone", "手机号", "Phone"),
+    ("user_id", "用户 ID", "User ID"),
+    ("user_name", "用户名", "User Name"),
+    ("role_name", "角色名称", "Role Name"),
+    ("role_key", "权限字符", "Role Key"),
+    ("role_sort", "角色排序", "Role Sort"),
+    ("dept_name", "部门名称", "Department Name"),
+    ("dept_ids", "部门 ID 列表", "Department IDs"),
+    ("leader", "负责人", "Leader"),
+    ("data_scope", "数据范围", "Data Scope"),
+    ("menu_name", "菜单名称", "Menu Name"),
+    ("menu_type", "菜单类型", "Menu Type"),
+    ("menu_ids", "菜单 ID 列表", "Menu IDs"),
+    ("parent_id", "上级 ID", "Parent ID"),
+    ("path", "路由地址", "Route Path"),
+    ("component", "组件路径", "Component"),
+    ("query", "路由参数", "Route Query"),
+    ("route_name", "路由名称", "Route Name"),
+    ("perms", "权限标识", "Permission Key"),
+    ("icon", "图标", "Icon"),
+    ("i18n_key", "国际化键", "I18n Key"),
+    ("post_code", "岗位编码", "Post Code"),
+    ("post_name", "岗位名称", "Post Name"),
+    ("post_sort", "岗位排序", "Post Sort"),
+    // ---- 字典 / 参数 ----
+    ("dict_type", "字典类型", "Dictionary Type"),
+    ("dict_name", "字典名称", "Dictionary Name"),
+    ("dict_sort", "字典排序", "Dictionary Sort"),
+    ("dict_label", "字典标签", "Dictionary Label"),
+    (
+        "dict_label_en",
+        "字典标签（英文）",
+        "Dictionary Label (English)",
+    ),
+    ("dict_value", "字典键值", "Dictionary Value"),
+    ("css_class", "样式类", "CSS Class"),
+    ("list_class", "标签样式", "Tag Style"),
+    ("config_name", "参数名称", "Config Name"),
+    ("config_key", "参数键名", "Config Key"),
+    ("config_value", "参数值", "Config Value"),
+    // ---- 公告 / 定时任务 ----
+    ("notice_title", "公告标题", "Notice Title"),
+    ("notice_type", "公告类型", "Notice Type"),
+    ("job_name", "任务名称", "Job Name"),
+    ("job_group", "任务分组", "Job Group"),
+    ("invoke_target", "调用目标", "Invoke Target"),
+    ("cron_expression", "Cron 表达式", "Cron Expression"),
+    ("misfire_policy", "错失策略", "Misfire Policy"),
+    ("concurrent", "并发执行", "Concurrent"),
+    // ---- 日志 / 在线 ----
+    ("oper_id", "日志 ID", "Operation Log ID"),
+    ("login_id", "登录日志 ID", "Login Log ID"),
+    // ---- 限流 / 告警 / WebHook ----
+    ("route_pattern", "路由模式", "Route Pattern"),
+    ("capacity", "容量", "Capacity"),
+    ("refill_per_second", "每秒补充", "Refill Per Second"),
+    ("metric", "指标", "Metric"),
+    ("comparator", "比较符", "Comparator"),
+    ("silent_minutes", "静默时长（分钟）", "Silent Minutes"),
+    ("hook_name", "WebHook 名称", "WebHook Name"),
+    ("event_type", "事件类型", "Event Type"),
+    ("event_key", "事件键", "Event Key"),
+    ("event_types", "事件类型列表", "Event Types"),
+    ("target_url", "目标地址", "Target URL"),
+    ("content_type", "内容类型", "Content Type"),
+    // ---- 报表 / 数据集 / 大屏 ----
+    ("report_code", "报表编码", "Report Code"),
+    ("report_name", "报表名称", "Report Name"),
+    ("report_type", "报表类型", "Report Type"),
+    ("dataset_code", "数据集编码", "Dataset Code"),
+    ("dataset_name", "数据集名称", "Dataset Name"),
+    ("sql_template", "SQL 模板", "SQL Template"),
+    ("dashboard_code", "看板编码", "Dashboard Code"),
+    ("dashboard_name", "看板名称", "Dashboard Name"),
+    // ---- 订阅 ----
+    ("sub_name", "订阅名称", "Subscription Name"),
+    ("cron", "Cron 表达式", "Cron Expression"),
+    ("push_email", "邮件推送", "Push Email"),
+    ("receive_email", "接收邮箱", "Receive Email"),
+    ("push_sys_msg", "站内信推送", "Push In-app Message"),
+    ("receive_user_ids", "接收用户", "Receive Users"),
+    // ---- 消息渠道 / 短信模板 ----
+    ("channel_code", "渠道编码", "Channel Code"),
+    ("channel_name", "渠道名称", "Channel Name"),
+    ("channel_type", "渠道类型", "Channel Type"),
+    ("sms_template_code", "短信模板编码", "SMS Template Code"),
+    ("template_code", "模板编码", "Template Code"),
+    ("template_content", "模板内容", "Template Content"),
+    ("template_name", "模板名称", "Template Name"),
+    ("template_subject", "模板主题", "Template Subject"),
+    ("to_addr", "收件地址", "Recipient Address"),
+    // ---- AI ----
+    ("provider", "AI 提供商", "AI Provider"),
+    ("base_url", "接口地址", "Base URL"),
+    ("api_key", "API 密钥", "API Key"),
+    ("model", "模型", "Model"),
+    ("allowed_tables", "允许的表", "Allowed Tables"),
+    ("question", "问题", "Question"),
+    ("history_id", "会话 ID", "History ID"),
+    // ---- IP 归属地 / 存储 ----
+    ("update_source", "更新来源", "Update Source"),
+    (
+        "maxmind_account_id",
+        "MaxMind 账户 ID",
+        "MaxMind Account ID",
+    ),
+    (
+        "maxmind_license_key",
+        "MaxMind 许可密钥",
+        "MaxMind License Key",
+    ),
+    ("endpoint", "服务地址", "Endpoint"),
+    ("region", "区域", "Region"),
+    ("bucket", "存储桶", "Bucket"),
+    ("public_endpoint", "公网地址", "Public Endpoint"),
+    ("access_key", "Access Key", "Access Key"),
+    ("secret_key", "Secret Key", "Secret Key"),
+    // ---- 代码生成 ----
+    ("table", "表名", "Table"),
+    ("table_name", "表名", "Table Name"),
+    ("table_comment", "表说明", "Table Comment"),
+    ("columns", "字段列表", "Columns"),
+    ("column_name", "字段名", "Column Name"),
+    ("column_comment", "字段说明", "Column Comment"),
+    ("class_name", "类名", "Class Name"),
+    ("function_name", "方法名", "Function Name"),
+    ("function_author", "作者", "Author"),
+    ("tpl_category", "模板类型", "Template Category"),
+    ("tpl_web_type", "前端类型", "Frontend Type"),
+    ("package_name", "包名", "Package Name"),
+    ("module_name", "模块名", "Module Name"),
+    ("business_name", "业务名", "Business Name"),
+    ("gen_type", "生成方式", "Generation Type"),
+    ("gen_path", "生成路径", "Generation Path"),
+    ("sub_table_name", "子表名", "Sub Table Name"),
+    ("sub_table_fk_name", "子表外键", "Sub Table Foreign Key"),
+    ("column_type", "字段类型", "Column Type"),
+    ("rust_type", "Rust 类型", "Rust Type"),
+    ("rust_field", "Rust 字段", "Rust Field"),
+    ("is_pk", "主键", "Primary Key"),
+    ("is_increment", "自增", "Auto Increment"),
+    ("is_required", "必填", "Required"),
+    ("is_insert", "插入", "Insert"),
+    ("is_edit", "编辑", "Edit"),
+    ("is_list", "列表", "List"),
+    ("is_query", "查询", "Query"),
+    ("query_type", "查询方式", "Query Type"),
+    ("html_type", "显示类型", "HTML Type"),
+    ("length", "长度", "Length"),
+    ("precision", "精度", "Precision"),
+    // ---- 审批流 ----
+    ("flow_code", "流程编码", "Flow Code"),
+    ("flow_name", "流程名称", "Flow Name"),
+    ("graph_json", "流程图 JSON", "Graph JSON"),
+    ("leave_type", "请假类型", "Leave Type"),
+    ("flow_mode", "流程模式", "Flow Mode"),
+    ("to_user_id", "接收人", "Receiver"),
+    // ---- SSO / OAuth ----
+    ("provider_code", "提供商编码", "Provider Code"),
+    ("provider_name", "提供商名称", "Provider Name"),
+    ("provider_type", "提供商类型", "Provider Type"),
+    ("client_id", "客户端 ID", "Client ID"),
+    ("client_secret", "客户端密钥", "Client Secret"),
+    ("authorize_url", "授权地址", "Authorize URL"),
+    ("token_url", "令牌地址", "Token URL"),
+    ("user_info_url", "用户信息地址", "User Info URL"),
+    ("scope", "授权范围", "Scope"),
+    ("redirect_uri", "回调地址", "Redirect URI"),
+    ("display_order", "展示顺序", "Display Order"),
+    ("redirect", "跳转地址", "Redirect"),
+    ("handoff", "交接地址", "Handoff"),
+    ("secret", "密钥", "Secret"),
+    ("uuid", "UUID", "UUID"),
+    // ---- 个人中心 / 消息 ----
+    ("task_type", "任务类型", "Task Type"),
+    ("task_name", "任务名称", "Task Name"),
+    ("dnd_start", "免打扰开始", "Do Not Disturb Start"),
+    ("dnd_end", "免打扰结束", "Do Not Disturb End"),
+    ("tour_seen_version", "引导版本", "Tour Version"),
+    ("order_num", "排序", "Sort Order"),
+    ("order_nums", "排序数组", "Sort Orders"),
+];
+
+/// 按 DTO 字段名取**用户可读**的字段标签（按当前 locale）。
+///
+/// 未登记字段返回 `None`——调用方回退 [`camel_case`]（至少不再是 snake_case）。
+pub fn validation_field_label(field: &str) -> Option<&'static str> {
+    VALIDATION_FIELD_LABELS
+        .iter()
+        .find(|(key, _, _)| *key == field)
+        .map(|(_, zh, en)| pick(zh, en))
+}
+
+/// `snake_case` → `camelCase`：未登记字段的**兜底显示形态**。
+///
+/// 为什么不是原样输出：`notice_title` 是数据库列名，直接给用户看等于暴露实现细节；
+/// `noticeTitle` 与前端 DTO / JSON 契约同名，至少能让开发者对上号，普通用户看到的
+/// 也是一串不含下划线的标识（视觉上不再是"SQL 列"）。
+pub fn camel_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut upper_next = false;
+    for ch in s.chars() {
+        if ch == '_' {
+            upper_next = true;
+            continue;
+        }
+        if upper_next {
+            out.extend(ch.to_uppercase());
+            upper_next = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// garde 中文校验消息
 ///
 /// 实现 `garde::i18n::I18n` trait，覆盖项目实际使用的规则；
@@ -1455,6 +1727,179 @@ mod tests {
             ],
             "A 路（tr! 两段）与 B 路（三段裸字面量）都必须生效，\
              且事件名 `notice.published`、转义串、跨行串都不得进入扫描面: {got:?}"
+        );
+    }
+
+    // ---------------- b482：校验字段显示名 ----------------
+
+    /// 属性体里是否含**实际规则**（不是仅有 `skip`）。
+    ///
+    /// 按顶层逗号切规则：`length(chars, min = 1, max = 50), custom(f)` 里逗号在括号内，
+    /// 不能被当成分隔符（第一版用 regex 正是在这里被嵌套括号骗过，只抽到 `skip` 字段）。
+    fn garde_body_has_real_rule(body: &str) -> bool {
+        let mut depth = 0i32;
+        let mut cur = String::new();
+        let mut rules: Vec<String> = Vec::new();
+        for ch in body.chars() {
+            match ch {
+                '(' => {
+                    depth += 1;
+                    cur.push(ch);
+                }
+                ')' => {
+                    depth -= 1;
+                    cur.push(ch);
+                }
+                ',' if depth == 0 => {
+                    rules.push(std::mem::take(&mut cur));
+                }
+                _ => cur.push(ch),
+            }
+        }
+        rules.push(cur);
+        rules.iter().any(|r| {
+            let name = r
+                .trim()
+                .split(['(', '='])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            !name.is_empty() && name != "skip"
+        })
+    }
+
+    /// 属性结束后跳过空白/注释/其它属性，取 `pub <field>:` 的字段名。
+    fn following_pub_field(after: &str) -> Option<String> {
+        let mut s = after.strip_prefix(']').unwrap_or(after);
+        loop {
+            s = s.trim_start();
+            if s.starts_with("///") || s.starts_with("//") {
+                s = &s[s.find('\n')? + 1..];
+                continue;
+            }
+            if s.starts_with("#[") {
+                let end = s.find(']')?;
+                s = &s[end + 1..];
+                continue;
+            }
+            break;
+        }
+        let rest = s.strip_prefix("pub ")?;
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if name.is_empty() {
+            return None;
+        }
+        if rest[name.len()..].trim_start().starts_with(':') {
+            Some(name)
+        } else {
+            None
+        }
+    }
+
+    /// 抽取生产码里带**实际 garde 规则**的字段名（括号配对，不依赖 regex）。
+    fn garde_validated_fields(files: &[(String, String)]) -> Vec<String> {
+        let mut out = Vec::new();
+        for (_, text) in files {
+            let bytes = text.as_bytes();
+            let mut i = 0usize;
+            while let Some(pos) = text[i..].find("#[garde(") {
+                let body_start = i + pos + "#[garde(".len();
+                let mut depth = 1i32;
+                let mut k = body_start;
+                while k < bytes.len() && depth > 0 {
+                    match bytes[k] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                if depth != 0 {
+                    break;
+                }
+                let body = &text[body_start..k - 1];
+                if garde_body_has_real_rule(body)
+                    && let Some(name) = following_pub_field(&text[k..])
+                {
+                    out.push(name);
+                }
+                i = k;
+            }
+        }
+        out
+    }
+
+    /// b482 覆盖率锁：**每个**带实际 garde 规则的 DTO 字段都必须有用户可读标签。
+    ///
+    /// 立案：`From<garde::Report>` 曾把 `path`（snake_case 列名）原样拼进 4xx 消息。
+    /// 修好当前字段不等于修好这一类——新增一个校验字段时没人会记得回来补标签，
+    /// 于是下一次又出现 `some_new_field: 长度不能超过 50`。本锁按生产码**派生**字段表，
+    /// 与 [`VALIDATION_FIELD_LABELS`] 双向对账：漏登记即红。
+    #[test]
+    fn every_garde_field_has_a_display_label() {
+        let prod_files =
+            crate::common::prod_scan::prod_files(&crate::common::prod_scan::Scan::default());
+        crate::common::prod_scan::require_volume(
+            &prod_files,
+            200,
+            40_000,
+            "garde 字段标签锁采集面",
+        );
+        let files: Vec<(String, String)> = prod_files
+            .into_iter()
+            .map(|f| {
+                let text = f.text();
+                (f.rel, text)
+            })
+            .collect();
+        let fields = garde_validated_fields(&files);
+        // 采集面自检：本轮实测 165 个。抽取器一旦回归（例如只认出 `skip`），
+        // 下面的"缺失为空"会变成虚绿——地板必须挡住这种塌陷。
+        assert!(
+            fields.len() >= 120,
+            "garde 字段抽取异常偏少（实际 {}）——判据采集面可能已塌陷",
+            fields.len()
+        );
+        let missing: Vec<&str> = {
+            let mut v: Vec<&str> = fields
+                .iter()
+                .filter(|f| validation_field_label(f).is_none())
+                .map(String::as_str)
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        assert!(
+            missing.is_empty(),
+            "以下带 garde 校验的字段没有用户可读标签（用户会看到数据库列名）:\n{}\n\
+             请在 `VALIDATION_FIELD_LABELS` 登记（zh/en 都要给）",
+            missing.join("\n")
+        );
+    }
+
+    /// 标签表自身的一致性：键唯一、两种语言都非空、中文标签不得只是原名的拷贝。
+    #[test]
+    fn validation_field_labels_are_unique_and_translated() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (key, zh, en) in VALIDATION_FIELD_LABELS {
+            assert!(seen.insert(*key), "字段标签重复登记: {key}");
+            assert!(!zh.is_empty(), "{key} 缺中文标签");
+            assert!(!en.is_empty(), "{key} 缺英文标签");
+            assert!(!key.contains(' '), "字段名不得含空格: {key}");
+            assert!(
+                !zh.contains('_') || zh.contains("Access Key") || zh.contains("Secret Key"),
+                "{key} 的中文标签疑似未翻译（含下划线）: {zh}"
+            );
+        }
+        assert!(
+            VALIDATION_FIELD_LABELS.len() >= 150,
+            "标签表规模异常偏小（{}）",
+            VALIDATION_FIELD_LABELS.len()
         );
     }
 }

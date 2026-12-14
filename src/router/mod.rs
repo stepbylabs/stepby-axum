@@ -680,14 +680,19 @@ fn build_cors_layer(server_config: &ServerConfig) -> CorsLayer {
         ])
         .allow_credentials(true)
         .allow_origin(AllowOrigin::list(origins))
-        // b363：浏览器只把 CORS-safelisted 响应头暴露给 JS，前端读的这四个必须显式 expose，
+        // b363：浏览器只把 CORS-safelisted 响应头暴露给 JS，前端读的这几个必须显式 expose，
         // 否则跨域部署下：导出截断提示静默消失（用户以为拿到全量）、下载文件名回退成通用名、
         // 429 的 Retry-After 倒计时丢失、报障用的 X-Request-Id 读不到。
+        // b482：`x-page-num-clamped`（b432）与 `x-page-size-clamped`（b482）同属前端必读的
+        // 侧道头——此前只加进响应侧、**没进这个清单**，同源部署下测不出来（浏览器不设限），
+        // 跨域部署时两条钳制提示会一起静默消失。
         .expose_headers([
             HeaderName::from_static("x-request-id"),
             HeaderName::from_static("x-export-truncated"),
             HeaderName::from_static("download-filename"),
             HeaderName::from_static("retry-after"),
+            HeaderName::from_static("x-page-num-clamped"),
+            HeaderName::from_static("x-page-size-clamped"),
         ])
 }
 
@@ -797,5 +802,32 @@ mod tests {
             cargo.contains("\"catch-panic\""),
             "tower-http 的 catch-panic 特性必须登记在 Cargo.toml"
         );
+    }
+
+    /// b482：两个分页钳制头必须在 CORS `expose_headers` 清单里。
+    ///
+    /// 前端 `request.ts` 按字面量读它们；只写响应头、不放进 expose 清单 ⇒ 跨域部署下
+    /// 浏览器不给 JS 看，提示**静默消失**——而同源部署（本地 dev）永远测不出来。
+    /// b432 的 `x-page-num-clamped` 当时就漏了这一条，本轮与 `x-page-size-clamped` 一并补上。
+    #[test]
+    fn cors_exposes_pagination_clamp_headers() {
+        let src = include_str!("mod.rs");
+        let tests_at = src
+            .find("#[cfg(test)]")
+            .expect("测试模块必须存在（防判据自吞的锚点）");
+        let at = src
+            .find(".expose_headers([")
+            .expect("CORS expose_headers 清单必须存在（判据锚点）");
+        assert!(
+            at < tests_at,
+            "命中的是测试代码里的同名字面量而不是真实清单——判据会恒绿，必须只认生产段"
+        );
+        let block = &src[at..(at + 900).min(src.len())];
+        for h in ["x-page-num-clamped", "x-page-size-clamped"] {
+            assert!(
+                block.contains(h),
+                "CORS expose_headers 缺 {h}：跨域部署下前端读不到该头，钳制提示会静默消失"
+            );
+        }
     }
 }
