@@ -60,6 +60,21 @@ fn main() {
         if git_dirty { "dirty" } else { "clean" }
     );
 
+    // 复核 b487：GIT_HASH / GIT_DIRTY 只在 build.rs 自身变化时刷新，会让二进制在多次提交后
+    // 仍报告旧哈希（实测 b487 代码报 `bdebef3dirty`，而 HEAD 已是 `1fabb29`）。
+    // 监听 git reflog：commit / checkout / reset 都会改写它，且不会因普通源码编辑而触发，
+    // 保留“仅版本变化才刷新时间戳”的增量构建意图。
+    if let Ok(output) = Command::new("git")
+        .args(["rev-parse", "--git-path", "logs/HEAD"])
+        .output()
+        && output.status.success()
+    {
+        let reflog = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !reflog.is_empty() && Path::new(&reflog).exists() {
+            println!("cargo:rerun-if-changed={}", reflog);
+        }
+    }
+
     // ===== 校验前端构建产物（rust-embed 编译时强制要求） =====
     // rust-embed 在编译时扫描 folder 指定的目录，若目录不存在会 panic
     // 此处提前校验并给出友好错误提示，避免编译到一半才失败

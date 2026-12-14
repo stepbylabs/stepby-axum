@@ -3,7 +3,7 @@
 //!
 //! ## 立案（真机取证）
 //!
-//! `common::page::offset_of` 把 `page_num` 钳到 [`MAX_PAGE_NUM`]（1000），理由是
+//! `common::page::offset_of` 把 `page_num` 钳到 [`crate::common::page::MAX_PAGE_NUM`]（1000），理由是
 //! `OFFSET deep × limit` 的扫描代价必须有上界。钳制本身没问题，问题是**没有任何
 //! 信号回到调用方**：
 //!

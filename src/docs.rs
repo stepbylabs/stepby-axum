@@ -14,6 +14,10 @@ use rust_embed::RustEmbed;
 use std::sync::OnceLock;
 use utoipa::OpenApi;
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityRequirement, SecurityScheme};
+use utoipa::openapi::{
+    OpenApi as UtoipaOpenApi, RefOr,
+    path::{Operation, Parameter},
+};
 
 /// 嵌入的 Swagger UI 静态资源（本地自托管，替代 unpkg CDN）
 ///
@@ -650,6 +654,50 @@ struct SwaggerAssets;
 )]
 pub struct ApiDoc;
 
+/// 导出端点不消费分页参数，OpenAPI 也不得把它们列出来。
+///
+/// 导出族（`export_*`）的查询 DTO 与列表共用，`LenientForm` 会忽略 `pageNum/pageSize`，
+/// 服务端只拿 `PageDomain` 的排序字段。此前 13 个导出端点在 Swagger 里显示分页参数，
+/// 客户端会据此以为导出支持分页；逐个改 handler 注解既重复又会随新增导出漏掉。
+/// 这里在 OpenAPI 生成后按路径统一裁剪：只动 `/export` 路径，列表端点保持原样。
+fn strip_export_pagination_params(doc: &mut UtoipaOpenApi) {
+    for (path, item) in doc.paths.paths.iter_mut() {
+        if !path.ends_with("/export") {
+            continue;
+        }
+        if let Some(parameters) = item.parameters.as_mut() {
+            parameters.retain(|parameter| !is_pagination_parameter(parameter));
+        }
+        for operation in [
+            &mut item.get,
+            &mut item.put,
+            &mut item.post,
+            &mut item.delete,
+            &mut item.options,
+            &mut item.head,
+            &mut item.patch,
+            &mut item.trace,
+        ] {
+            strip_pagination_parameters_from_operation(operation);
+        }
+    }
+}
+
+fn strip_pagination_parameters_from_operation(operation: &mut Option<Operation>) {
+    if let Some(operation) = operation
+        && let Some(parameters) = operation.parameters.as_mut()
+    {
+        parameters.retain(|parameter| !is_pagination_parameter(parameter));
+    }
+}
+
+fn is_pagination_parameter(parameter: &RefOr<Parameter>) -> bool {
+    matches!(
+        parameter,
+        RefOr::T(Parameter { name, .. }) if name == "pageNum" || name == "pageSize"
+    )
+}
+
 /// 构建完整 OpenAPI 规范：在 `ApiDoc::openapi()` 基础上注入全局 bearer 认证方案。
 ///
 /// utoipa 的 derive 未声明任何 securityScheme，导致 Swagger UI 的 "Authorize" 按钮无效。
@@ -676,6 +724,7 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
         "bearerAuth",
         Vec::<String>::new(),
     )]);
+    strip_export_pagination_params(&mut doc);
     doc
 }
 
@@ -847,7 +896,7 @@ const SWAGGER_UI_HTML: &str = r#"<!DOCTYPE html>
 mod tests {
     use super::ApiDoc;
     use utoipa::OpenApi;
-    use utoipa::openapi::PathItem;
+    use utoipa::openapi::path::PathItem;
 
     /// PathItem 上是否存在至少一个 HTTP 操作（get/put/post/delete/patch/head/options/trace）
     fn has_operation(item: &PathItem) -> bool {
