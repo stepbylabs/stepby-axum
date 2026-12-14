@@ -3883,6 +3883,67 @@ mod tests;
         );
     }
 
+    /// 导出服务必须把列表的排序白名单一并带进全量查询（b485）。
+    ///
+    /// 立的案：`export_rules` / `export_changes` 的 DTO 都收 `orderByColumn/isAsc`，
+    /// 页面也确实在发送；但导出服务固定 id DESC。用户按名称/表名排序后导出，
+    /// 文件行序与屏幕不同且无任何提示——这是"同一件事在两处有两套严格度"（AGENTS 5）。
+    fn export_query_services_without_sort(text: &str) -> Vec<String> {
+        let mut hits = Vec::new();
+        for (start, end, sig) in fn_item_ranges(text) {
+            let Some(pos) = sig.find("export_") else {
+                continue;
+            };
+            let name = sig[pos..]
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or("");
+            if !sig.contains("QueryDto") {
+                continue;
+            }
+            let body = &text[start..end];
+            if !body.contains("PageDomain::from(") || !body.contains("resolve_column") {
+                hits.push(name.to_string());
+            }
+        }
+        hits
+    }
+
+    #[test]
+    fn export_query_services_honour_sort_whitelist() {
+        use crate::common::prod_scan::{prod_files, require_volume};
+
+        let prod = prod_files(&scan_cfg(SELF_EXCLUDE, &["src/service"]));
+        require_volume(&prod, 30, 10_000, "导出排序白名单锁");
+        let files = to_rel_pairs(prod);
+
+        let mut hits: Vec<String> = Vec::new();
+        for (rel, text) in &files {
+            for name in export_query_services_without_sort(text) {
+                hits.push(format!("{rel}::{name}"));
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "导出服务收下 QueryDto 后必须解析排序白名单（PageDomain::from + resolve_column），\
+             否则导出固定 id DESC、与列表顺序不一致：\n  {}",
+            hits.join("\n  ")
+        );
+
+        // 合成双向：缺排序必须被抓；带排序不得误报。
+        let bad = "pub async fn export_bad(q: FooQueryDto) { repo.find_all_filtered(1).await; }";
+        assert_eq!(
+            export_query_services_without_sort(bad),
+            vec!["export_bad"],
+            "合成违规必须进判据（否则本锁恒绿）"
+        );
+        let good = "pub async fn export_good(q: FooQueryDto) { let page = PageDomain::from(&q); let _ = sort::resolve_column::<X>(p, C); repo.find_all_filtered(1, sort).await; }";
+        assert!(
+            export_query_services_without_sort(good).is_empty(),
+            "合规导出不得被误伤"
+        );
+    }
+
     /// **500 响应体不得携带根因**（b351 立的口径，b437 补锁）。
     ///
     /// ## 立的案

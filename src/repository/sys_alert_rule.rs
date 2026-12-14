@@ -91,18 +91,23 @@ impl SysAlertRuleRepository {
 
     /// 导出全量查询（同 find_page_filtered 过滤口径，受 max_rows 上限约束，
     /// 绕过 PageDomain 的分页截断——对齐 sys_audit_change_service.export_changes 范式）
+    ///
+    /// `sort` 与分页路径同源：导出必须复现用户当前表头排序，不能只按 id DESC
+    /// 生成一份"和屏幕顺序不同"的文件（b485）。
     pub async fn find_all_filtered(
         &self,
         max_rows: u64,
         name: Option<&str>,
         metric: Option<&str>,
         enabled: Option<&str>,
+        sort: Option<SortOrder<Column>>,
     ) -> Result<Vec<Model>, DbErr> {
-        Self::build_filter_query(name, metric, enabled)
-            .order_by_desc(Column::Id)
-            .limit(max_rows)
-            .all(self.base.db())
-            .await
+        let query = Self::build_filter_query(name, metric, enabled);
+        let query = match sort {
+            Some(s) => query.order_by(s.column, s.dir).order_by_desc(Column::Id),
+            None => query.order_by_desc(Column::Id),
+        };
+        query.limit(max_rows).all(self.base.db()).await
     }
 
     /// 构建多条件查询（分页共用）

@@ -401,6 +401,14 @@ impl SysAlertService {
         &self,
         query: AlertRuleQueryDto,
     ) -> Result<Vec<AlertRuleModel>, ServiceError> {
+        // b485：导出与列表共用同一套排序白名单解析。此前 DTO 收下了
+        // orderByColumn/isAsc，导出却固定 id DESC，用户按名称排序后导出的文件
+        // 与屏幕顺序不同，且没有任何提示。
+        let page = PageDomain::from(&query);
+        let sort = page.order_by_column.as_deref().and_then(|prop| {
+            sort::resolve_column::<SysAlertRule>(prop, SORTABLE_COLUMNS)
+                .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
+        });
         let rows = self
             .repo
             .find_all_filtered(
@@ -408,6 +416,7 @@ impl SysAlertService {
                 query.name.as_deref(),
                 query.metric.as_deref(),
                 query.enabled.as_deref(),
+                sort,
             )
             .await?;
         Ok(rows)
@@ -2012,6 +2021,66 @@ mod tests {
         assert!(
             !body.contains("created_at: Set("),
             "编辑不得回写 created_at（首建时点归创建路径所有）"
+        );
+    }
+
+    /// b485：告警导出必须复现列表排序。
+    ///
+    /// 反例：页面按名称升序展示，导出固定 id DESC ⇒ 文件行序与屏幕不同。
+    /// 三种名称与写入顺序刻意错开，确保默认 id DESC 与 name ASC 得到不同序列。
+    #[tokio::test]
+    async fn export_rules_honours_sort_whitelist() {
+        use crate::entity::sys_alert_rule::{ActiveModel, Entity as AlertEntity};
+        use crate::shared_store::{LocalStore, SharedStore};
+        use sea_orm::{EntityTrait, Set};
+        use std::sync::Arc;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .unwrap();
+        for (id, name) in [(99001_i64, "zeta"), (99002, "alpha"), (99003, "mu")] {
+            AlertEntity::insert(ActiveModel {
+                id: Set(id),
+                name: Set(name.to_string()),
+                metric: Set("login_failed_5m".to_string()),
+                comparator: Set("gt".to_string()),
+                threshold: Set(1.0),
+                silent_minutes: Set(30),
+                notify_channel_id: Set(None),
+                notify_template_id: Set(None),
+                enabled: Set(Some("1".to_string())),
+                last_fired_at: Set(None),
+                created_at: Set(None),
+                updated_at: Set(None),
+            })
+            .exec(&db)
+            .await
+            .unwrap();
+        }
+
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let config_path = format!("{}/config/config.toml", env!("CARGO_MANIFEST_DIR"));
+        let config = Arc::new(crate::config::settings::Settings::from_file(&config_path).unwrap());
+        let service = super::SysAlertService::new(db, store, config);
+
+        let rows = service
+            .export_rules(super::AlertRuleQueryDto {
+                page_num: 1,
+                page_size: 10,
+                order_by_column: Some("name".to_string()),
+                is_asc: Some("asc".to_string()),
+                name: None,
+                metric: None,
+                enabled: None,
+            })
+            .await
+            .unwrap();
+
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["alpha", "mu", "zeta"],
+            "导出必须按请求的 name ASC 排序（默认 id DESC 会得到 mu/alpha/zeta）"
         );
     }
 }

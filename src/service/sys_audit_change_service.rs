@@ -464,12 +464,17 @@ impl SysAuditChangeService {
 
     /// 导出变更留痕（受 EXPORT_MAX_ROWS 限制，绕过 PageDomain 的 100 行截断）
     ///
-    /// 与页面列表同过滤口径；导出 DTO 未暴露排序参数，走默认排序（id DESC）。
+    /// 与页面列表同过滤、同排序口径（排序仍走白名单；未命中回退 id DESC）。
     pub async fn export_changes(
         &self,
         query: AuditChangeQueryDto,
         tenant_scope: Option<i64>,
     ) -> Result<Vec<AuditChangeExportRow>, ServiceError> {
+        let page = PageDomain::from(&query);
+        let sort = page.order_by_column.as_deref().and_then(|prop| {
+            sort::resolve_column::<Entity>(prop, SORTABLE_COLUMNS)
+                .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
+        });
         let __time_range = crate::common::datetime::parse_query_range(
             query.begin_time.as_deref(),
             query.end_time.as_deref(),
@@ -488,6 +493,7 @@ impl SysAuditChangeService {
                 begin,
                 end,
                 tenant_scope,
+                sort,
             )
             .await?;
         Ok(rows)
@@ -750,5 +756,59 @@ mod tests {
         assert!(rows[2].after_data.is_none());
         let before2: Value = serde_json::from_str(rows[2].before_data.as_deref().unwrap()).unwrap();
         assert_eq!(before2["name"], "demo2");
+    }
+
+    /// b485：导出必须复现用户当前表头排序。
+    ///
+    /// 反例形态：DTO 收下 orderByColumn/isAsc，列表按名称排序，导出却固定 id DESC——
+    /// 用户按表名排序后导出，文件行序与屏幕不一致且无任何提示。
+    #[tokio::test]
+    async fn export_changes_honours_sort_whitelist() {
+        use sea_orm::TransactionTrait;
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .unwrap();
+        let txn = db.begin().await.unwrap();
+        // 写入顺序刻意与字典序错开：默认 id DESC 会得到 a/z/m，按 table_name ASC 才是 a/m/z。
+        for table in ["sys_m", "sys_z", "sys_a"] {
+            audit_insert(
+                &txn,
+                table,
+                "99001",
+                &json!({"id": 99001}),
+                None,
+                Some("admin"),
+            )
+            .await
+            .unwrap();
+        }
+        txn.commit().await.unwrap();
+
+        let service = SysAuditChangeService::new(db);
+        let rows = service
+            .export_changes(
+                AuditChangeQueryDto {
+                    page_num: 1,
+                    page_size: 10,
+                    order_by_column: Some("table_name".to_string()),
+                    is_asc: Some("asc".to_string()),
+                    table_name: None,
+                    row_pk: None,
+                    action: None,
+                    operator_name: None,
+                    begin_time: None,
+                    end_time: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let names: Vec<&str> = rows.iter().map(|r| r.table_name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["sys_a", "sys_m", "sys_z"],
+            "导出必须按请求的 table_name ASC 排序（默认 id DESC 会得到反向序列）"
+        );
     }
 }

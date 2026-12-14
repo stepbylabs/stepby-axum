@@ -123,6 +123,8 @@ impl SysAuditChangeRepository {
     ///
     /// 返回列投影 [`AuditChangeExportRow`]：**不加载 before/after 快照大字段**。
     /// 排序/过滤列与分页路径共用 `Self::build_filtered`，保证口径一致。
+    ///
+    /// `sort` 与分页路径同源：导出必须复现用户当前表头排序（b485）。
     #[allow(clippy::too_many_arguments)]
     pub async fn find_all_filtered(
         &self,
@@ -134,6 +136,7 @@ impl SysAuditChangeRepository {
         begin_time: Option<NaiveDateTime>,
         end_time: Option<NaiveDateTime>,
         tenant_scope: Option<i64>,
+        sort: Option<SortOrder<Column>>,
     ) -> Result<Vec<AuditChangeExportRow>, DbErr> {
         let query = Self::build_filtered(
             table_name,
@@ -154,10 +157,13 @@ impl SysAuditChangeRepository {
             Column::Action,
             Column::ChangedFields,
             Column::OperatedAt,
-        ])
-        .order_by_desc(Column::Id)
-        .limit(limit);
+        ]);
+        let query = match sort {
+            Some(s) => query.order_by(s.column, s.dir).order_by_desc(Column::Id),
+            None => query.order_by_desc(Column::Id),
+        };
         query
+            .limit(limit)
             .into_model::<AuditChangeExportRow>()
             .all(self.base.db())
             .await
