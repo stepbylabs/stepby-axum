@@ -88,8 +88,13 @@ tokio::task_local! {
 ///
 /// 同一个请求多次调用 `limit()`（`offset()` 内部也会调）只保留第一条：它们用的是
 /// 同一个 `PageDomain`，值必然相同；保留首条让"谁先算谁上报"不依赖调用顺序。
+///
+/// 判据与 [`note_page_num_clamp`] 同源：只有 `requested > actual`（越过上限）才算钳制。
+/// `pageSize=0` 被归一到下限 1 是 b431 的**非法值归一**，不是"用户要了 1 条"——
+/// 把它也写成 `x-page-size-clamped: 1` 会让前端分页器误以为全站上限是 1
+/// （`Pagination` 的订阅者会据此把控件拉到 1）。b484 真机链路立案。
 pub fn note_page_size_clamp(requested: u64, actual: u64) {
-    if requested == actual {
+    if requested <= actual {
         return;
     }
     let _ = PAGE_SIZE_CLAMP.try_with(|cell| {

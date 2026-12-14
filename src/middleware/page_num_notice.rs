@@ -46,7 +46,8 @@
 //! - 只在 **2xx** 响应上设置（4xx/5xx 的语义已经由状态码表达，再挂一条"页码被钳"
 //!   只会误导——那类请求根本没走到分页查询）；
 //! - 值就是**实际使用的值**（页码 = `MAX_PAGE_NUM`；每页条数 = 真正传给 SQL 的
-//!   `LIMIT`，对 `page_args_capped(..., 200)` 的自有上限端点就是 200）；
+//!   `LIMIT`，对 `page_args_capped(..., 200)` 的自有上限端点就是 200）；条数钳制还会
+//!   成对下发 `x-page-size-requested`，让前端能判断信号归属（b484）；
 //! - `pageNum` 缺失、非数字、为 0 或负数 ⇒ 不设置（这些由提取器/`offset_of` 各自
 //!   归一，本中间件不重复判定它们的合法性，只回答一个问题："这次请求被钳了吗"）。
 //!
@@ -71,6 +72,14 @@ pub const PAGE_NUM_CLAMPED_HEADER: HeaderName = HeaderName::from_static("x-page-
 /// 每页条数被钳制时回显**实际使用条数**的响应头（b482）。
 pub const PAGE_SIZE_CLAMPED_HEADER: HeaderName = HeaderName::from_static("x-page-size-clamped");
 
+/// 每页条数被钳制时回显**请求值**的响应头（b484）。
+///
+/// 前端 `Pagination` 是全局注册组件（50 个页面共用），它只能靠这个值判断
+/// "这条钳制信号是不是我发起的请求产生的"：只看实际值会让一个页面的钳制
+/// 把其它 keep-alive 页面的分页器一起改写（10 条被改成 100 条，或 200 条被
+/// 别人的 100 条上限压回 100）。值来自真正的钳制点，不是中间件猜参数名。
+pub const PAGE_SIZE_REQUESTED_HEADER: HeaderName = HeaderName::from_static("x-page-size-requested");
+
 pub async fn page_num_notice_middleware(req: Request, next: Next) -> Response {
     // 作用域必须包住**整个内层栈**：`offset_of` / `PageDomain::limit()` 在 handler 里
     // 执行时上报的记录，只能在这个作用域内读到。`run_with_clamp_report` 把
@@ -84,10 +93,12 @@ pub async fn page_num_notice_middleware(req: Request, next: Next) -> Response {
             resp.headers_mut().insert(PAGE_NUM_CLAMPED_HEADER, v);
         }
         if let Some((requested, actual)) = report.page_size
-            && requested != actual
+            && requested > actual
             && let Ok(v) = HeaderValue::try_from(actual.to_string())
+            && let Ok(r) = HeaderValue::try_from(requested.to_string())
         {
             resp.headers_mut().insert(PAGE_SIZE_CLAMPED_HEADER, v);
+            resp.headers_mut().insert(PAGE_SIZE_REQUESTED_HEADER, r);
         }
     } else if report.any() {
         tracing::debug!(
@@ -148,6 +159,11 @@ mod tests {
             "x-page-size-clamped",
             "前端 request.ts 按这个字面量读头，改名等于信号静默丢失"
         );
+        assert_eq!(
+            PAGE_SIZE_REQUESTED_HEADER.as_str(),
+            "x-page-size-requested",
+            "前端 Pagination 按这个字面量判断钳制信号归属，改名会让跨页改写回归"
+        );
     }
 
     /// b482：task-local 作用域内的上报能被读到，且**边界值不触发**。
@@ -205,6 +221,21 @@ mod tests {
         })
         .await;
         assert_eq!(at_limit.page_size, None, "边界值不得被算作钳制");
+
+        // b484：`pageSize=0` 是 b431 的非法值归一（下限 1），不是"越过上限"。
+        // 若这里上报 `(0, 1)`，前端 `Pagination` 会把所有分页器拉到每页 1 条。
+        let (_, zero) = page::run_with_clamp_report(async {
+            let d = PageDomain {
+                page_size: 0,
+                ..Default::default()
+            };
+            assert_eq!(d.limit(), 1, "pageSize=0 仍必须归一到下限 1");
+        })
+        .await;
+        assert_eq!(
+            zero.page_size, None,
+            "pageSize=0→1 是下限归一，不是钳制：不得产生 x-page-size-clamped 信号"
+        );
     }
 
     /// b483：信号必须与钳制同源——源码里不得再存在"按请求参数猜页码"的解析。
@@ -302,6 +333,13 @@ mod tests {
             Some(MAX_PAGE_SIZE.to_string().as_str()),
             "条数头必须回显实际使用的上限"
         );
+        assert_eq!(
+            resp.headers()
+                .get(PAGE_SIZE_REQUESTED_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some((MAX_PAGE_SIZE + 1).to_string().as_str()),
+            "条数请求值头必须回显请求值：前端据此判断信号属于哪个分页器（b484）"
+        );
 
         let err = Router::new()
             .route(
@@ -326,6 +364,34 @@ mod tests {
             resp.headers().get(PAGE_NUM_CLAMPED_HEADER).is_none()
                 && resp.headers().get(PAGE_SIZE_CLAMPED_HEADER).is_none(),
             "非 2xx 响应没有分页数据，追加钳制头会误导调用方"
+        );
+
+        // b484：pageSize=0 归一到 1 不是钳制，端到端不得出现两个条数头
+        // （否则前端分页器会把"上限 1"当成事实，把所有页面的每页条数拉到 1）。
+        let zero = Router::new()
+            .route(
+                "/probe",
+                get(|| async {
+                    let (_, limit) = page_args(1, 0);
+                    assert_eq!(limit, 1);
+                    "ok"
+                }),
+            )
+            .layer(axum::middleware::from_fn(page_num_notice_middleware));
+        let resp = zero
+            .oneshot(
+                Request::builder()
+                    .uri("/probe")
+                    .body(Body::empty())
+                    .expect("请求构造失败"),
+            )
+            .await
+            .expect("中间件栈执行失败");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            resp.headers().get(PAGE_SIZE_CLAMPED_HEADER).is_none()
+                && resp.headers().get(PAGE_SIZE_REQUESTED_HEADER).is_none(),
+            "pageSize=0 的下限归一不得伪装成钳制信号"
         );
     }
 

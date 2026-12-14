@@ -693,6 +693,7 @@ fn build_cors_layer(server_config: &ServerConfig) -> CorsLayer {
             HeaderName::from_static("retry-after"),
             HeaderName::from_static("x-page-num-clamped"),
             HeaderName::from_static("x-page-size-clamped"),
+            HeaderName::from_static("x-page-size-requested"),
         ])
 }
 
@@ -804,11 +805,11 @@ mod tests {
         );
     }
 
-    /// b482：两个分页钳制头必须在 CORS `expose_headers` 清单里。
+    /// b482/b484：三个分页钳制头必须在 CORS `expose_headers` 清单里。
     ///
     /// 前端 `request.ts` 按字面量读它们；只写响应头、不放进 expose 清单 ⇒ 跨域部署下
     /// 浏览器不给 JS 看，提示**静默消失**——而同源部署（本地 dev）永远测不出来。
-    /// b432 的 `x-page-num-clamped` 当时就漏了这一条，本轮与 `x-page-size-clamped` 一并补上。
+    /// b432 的 `x-page-num-clamped` 当时就漏了这一条；b484 的归属头同样不能漏。
     #[test]
     fn cors_exposes_pagination_clamp_headers() {
         let src = include_str!("mod.rs");
@@ -823,7 +824,11 @@ mod tests {
             "命中的是测试代码里的同名字面量而不是真实清单——判据会恒绿，必须只认生产段"
         );
         let block = &src[at..(at + 900).min(src.len())];
-        for h in ["x-page-num-clamped", "x-page-size-clamped"] {
+        for h in [
+            "x-page-num-clamped",
+            "x-page-size-clamped",
+            "x-page-size-requested",
+        ] {
             assert!(
                 block.contains(h),
                 "CORS expose_headers 缺 {h}：跨域部署下前端读不到该头，钳制提示会静默消失"

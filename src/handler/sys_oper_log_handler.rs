@@ -224,9 +224,12 @@ pub async fn export(
             });
 
     let query = OperLogQueryDto {
-        page_num: dto.page_num,
-        // P1 修复：导出 page_size 上限 clamp（防超大值一次性查询海量行到内存）
-        page_size: dto.page_size.clamp(1, crate::common::page::EXPORT_MAX_ROWS),
+        // 导出不走分页：`export_oper_logs` 以 `EXPORT_MAX_ROWS` 为取数上限，行数超过时
+        // 由 `export_is_truncated` 置 `X-Export-Truncated`。这里给分页字段填常量，
+        // 不再把请求里的 `pageSize` 做一遍**从未被 service 读取**的 clamp（b451 记为
+        // 死计算，b484 清理）——那会让读代码的人以为导出受请求页大小限制。
+        page_num: 1,
+        page_size: crate::common::page::EXPORT_MAX_ROWS,
         // 导出 DTO 未暴露排序参数：走默认排序（oper_time DESC）
         order_by_column: None,
         is_asc: None,
@@ -501,14 +504,14 @@ pub async fn export(
     Ok(resp)
 }
 
-/// 操作日志导出 DTO（在原查询参数基础上增加 fields 字段选择）
+/// 操作日志导出 DTO（筛选项 + fields 字段选择）。
+///
+/// **不含分页参数**：导出是一次取全量（上限 `EXPORT_MAX_ROWS`），请求里的
+/// `pageNum/pageSize` 即使还被旧前端发来也会被 serde 忽略——不把它们写进 DTO，
+/// 是为了让 OpenAPI 契约与真实行为一致（b484 清理 b451 登记的死 clamp）。
 #[derive(Debug, serde::Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OperLogExportDto {
-    #[serde(default = "default_page_num")]
-    pub page_num: u64,
-    #[serde(default = "default_page_size")]
-    pub page_size: u64,
     pub title: Option<String>,
     pub business_type: Option<i32>,
     pub oper_name: Option<String>,
@@ -519,13 +522,6 @@ pub struct OperLogExportDto {
     pub end_time: Option<String>,
     /// 导出字段列表（逗号分隔的表头名称），为空时导出全部字段
     pub fields: Option<String>,
-}
-
-fn default_page_num() -> u64 {
-    1
-}
-fn default_page_size() -> u64 {
-    10
 }
 
 /// GET /monitor/operlog/stats
