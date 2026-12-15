@@ -34,7 +34,7 @@ use std::sync::LazyLock;
 
 /// 账号/联系邮箱格式（严版；通知收件邮箱见模块文档第 2 条，勿混淆）。
 ///
-/// 判据：`@` 存在且不在首尾；local 非空；domain 含 `.`；
+/// 判据：仅一个 `@` 且不在首尾；local 非空；domain 含 `.`；
 /// 不含空白字符（b375 单测抓出的旧严版漏判——空格在 local 里也能过）；
 /// local / domain 都不以点开头或结尾、无连续点（HTML5 dot-atom 口径）。
 /// （与 HTML5 `type=email` 及 `garde(email)` 的实际口径同族；`a@b` 这类
@@ -50,6 +50,11 @@ pub fn is_valid_email(s: &str) -> bool {
     }
     let local = &s[..at];
     let domain = &s[at + 1..];
+    // 只允许一个 `@`：旧实现用 find('@') 取首个后未检查剩余部分，
+    // `a@b@c.com` / `a@@example.com` 的 domain 含 `@` 仍会通过点规则（b520）。
+    if domain.contains('@') {
+        return false;
+    }
     // dot-atom：点不能在首尾、不能连续（local 与 domain 同规；旧严版只查 domain，
     // `.a@example.com` 这类 local 侧漏判由 b375 单测抓出后补齐）
     let dots_ok =
@@ -447,6 +452,12 @@ mod tests {
         assert!(!is_valid_email(".a@example.com"));
         assert!(!is_valid_email("a@example.com."));
         assert!(!is_valid_email("a@.example.com"));
+        assert!(
+            !is_valid_email("a@b@example.com"),
+            "domain 残留第二个 @ 必须拒"
+        );
+        assert!(!is_valid_email("a@@example.com"), "连续 @@ 必须拒");
+        assert!(!is_valid_email("a@example.com@evil.com"), "多段 @ 必须拒");
     }
 
     /// `ensure_contact_email`：None/清空声明放行、空串拒、超列宽拒、格式按严版。

@@ -6,6 +6,21 @@
 
 use axum::http::HeaderMap;
 
+/// IPv4 映射的 IPv6（`::ffff:a.b.c.d`）归一为 IPv4 语义（b520）。
+///
+/// 双栈监听时 IPv4 对端会被内核表示为映射地址；不归一的话
+/// `trusted_proxies = ["10.0.0.0/8"]` / 登录黑名单 `"203.0.113.5"` 都匹配不到
+/// `::ffff:10.0.0.1` / `::ffff:203.0.113.5`，导致转发头被忽略或封禁失效。
+fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
 /// 从请求头提取客户端 IP
 ///
 /// 安全策略（基于可信代理白名单）：
@@ -20,6 +35,7 @@ pub fn extract_client_ip(
     peer_ip: std::net::IpAddr,
     trusted_proxies: &[String],
 ) -> String {
+    let peer_ip = canonical_ip(peer_ip);
     // 无可信代理时，直接使用 TCP 对端 IP（最安全，不信任任何转发头）
     if trusted_proxies.is_empty() {
         return peer_ip.to_string();
@@ -35,28 +51,28 @@ pub fn extract_client_ip(
         // XFF 格式: "client, proxy1, proxy2" — 从右向左跳过可信代理，取第一个不可信 IP
         let ips: Vec<&str> = xff.split(',').map(|s| s.trim()).collect();
         for ip_str in ips.iter().rev() {
-            if let Ok(ip) = ip_str.parse::<std::net::IpAddr>()
-                && !is_trusted_proxy(&ip, trusted_proxies)
-            {
-                return ip.to_string();
+            if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
+                let ip = canonical_ip(ip);
+                if !is_trusted_proxy(&ip, trusted_proxies) {
+                    return ip.to_string();
+                }
             }
         }
         // 全部是可信代理（罕见），取最左侧
         if let Some(first) = ips.first()
             && let Ok(ip) = first.parse::<std::net::IpAddr>()
         {
-            return ip.to_string();
+            return canonical_ip(ip).to_string();
         }
     }
 
     // 回退到 X-Real-IP
-    if let Some(ip_str) = headers
+    if let Some(ip) = headers
         .get("x-real-ip")
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim())
-        .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
+        .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
     {
-        return ip_str.to_string();
+        return canonical_ip(ip).to_string();
     }
 
     peer_ip.to_string()
@@ -68,6 +84,7 @@ pub fn extract_client_ip(
 /// - 精确 IP：如 "127.0.0.1"、"::1"
 /// - CIDR：如 "10.0.0.0/8"、"192.168.0.0/16"
 pub(crate) fn is_trusted_proxy(ip: &std::net::IpAddr, trusted: &[String]) -> bool {
+    let ip = canonical_ip(*ip);
     for entry in trusted {
         let entry = entry.trim();
         if entry.is_empty() {
@@ -75,7 +92,7 @@ pub(crate) fn is_trusted_proxy(ip: &std::net::IpAddr, trusted: &[String]) -> boo
         }
         // 精确匹配
         if let Ok(trusted_ip) = entry.parse::<std::net::IpAddr>() {
-            if ip == &trusted_ip {
+            if ip == canonical_ip(trusted_ip) {
                 return true;
             }
             continue;
@@ -86,7 +103,7 @@ pub(crate) fn is_trusted_proxy(ip: &std::net::IpAddr, trusted: &[String]) -> boo
                 cidr_ip_str.parse::<std::net::IpAddr>(),
                 prefix_len_str.parse::<u32>(),
             )
-            && ip_in_cidr(ip, &cidr_ip, prefix_len)
+            && ip_in_cidr(&ip, &cidr_ip, prefix_len)
         {
             return true;
         }
@@ -103,15 +120,16 @@ pub(crate) fn ip_matches_entry(ip: &std::net::IpAddr, entry: &str) -> bool {
     if entry.is_empty() {
         return false;
     }
+    let ip = canonical_ip(*ip);
     if let Ok(exact) = entry.parse::<std::net::IpAddr>() {
-        return ip == &exact;
+        return ip == canonical_ip(exact);
     }
     if let Some((cidr_ip_str, prefix_len_str)) = entry.split_once('/')
         && let (Ok(cidr_ip), Ok(prefix_len)) = (
             cidr_ip_str.parse::<std::net::IpAddr>(),
             prefix_len_str.parse::<u32>(),
         )
-        && ip_in_cidr(ip, &cidr_ip, prefix_len)
+        && ip_in_cidr(&ip, &cidr_ip, prefix_len)
     {
         return true;
     }
@@ -120,7 +138,9 @@ pub(crate) fn ip_matches_entry(ip: &std::net::IpAddr, entry: &str) -> bool {
 
 /// 判断 IP 是否在 CIDR 范围内
 fn ip_in_cidr(ip: &std::net::IpAddr, cidr_ip: &std::net::IpAddr, prefix_len: u32) -> bool {
-    match (ip, cidr_ip) {
+    let ip = canonical_ip(*ip);
+    let cidr_ip = canonical_ip(*cidr_ip);
+    match (&ip, &cidr_ip) {
         (std::net::IpAddr::V4(addr), std::net::IpAddr::V4(cidr)) => {
             if prefix_len > 32 {
                 return false;
@@ -206,6 +226,26 @@ mod tests {
         assert!(is_trusted_proxy(&ip, &["10.0.0.0/8".to_string()]));
         assert!(!is_trusted_proxy(&ip, &["192.168.0.0/16".to_string()]));
     }
+
+    #[test]
+    fn test_ipv4_mapped_ipv6_matches_ipv4_proxy_rules() {
+        let mapped: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+        assert!(is_trusted_proxy(&mapped, &["10.0.0.0/8".to_string()]));
+        assert!(is_trusted_proxy(&mapped, &["10.0.0.1".to_string()]));
+        assert!(!is_trusted_proxy(&mapped, &["192.168.0.0/16".to_string()]));
+
+        let mut headers = make_headers();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.5, 10.0.0.1"),
+        );
+        let trusted = vec!["10.0.0.0/8".to_string()];
+        assert_eq!(extract_client_ip(&headers, mapped, &trusted), "203.0.113.5");
+        assert_eq!(
+            extract_client_ip(&make_headers(), mapped, &trusted),
+            "10.0.0.1"
+        );
+    }
 }
 #[cfg(test)]
 mod ip_matches_entry_tests {
@@ -240,5 +280,10 @@ mod ip_matches_entry_tests {
         let v6: IpAddr = "2001:db8::1".parse().unwrap();
         assert!(ip_matches_entry(&v6, "2001:db8::1"));
         assert!(ip_matches_entry(&v6, "2001:db8::/32"));
+        // IPv4 映射地址与 IPv4 条目互相匹配（b520）
+        let mapped: IpAddr = "::ffff:203.0.113.5".parse().unwrap();
+        assert!(ip_matches_entry(&mapped, "203.0.113.5"));
+        assert!(ip_matches_entry(&mapped, "203.0.113.0/24"));
+        assert!(ip_matches_entry(&v4, "::ffff:203.0.113.5"));
     }
 }

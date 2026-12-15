@@ -170,7 +170,9 @@ pub const MAX_TELEMETRY_PAGE_URL_CHARS: usize = 512;
 pub const OPER_URL_MAX_CHARS: usize = 255;
 
 fn is_query_key_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']')
+    // `%` 允许百分号编码键（如 `access%5Ftoken`）进入值遮蔽分支（b520）；
+    // 否则自由文本脱敏会整段跳过该参数并把 SECRET 原样留在错误消息里。
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']' | '%')
 }
 
 /// 把百分号编码的 query 键解码成原始字节（非法转义按字面字节保留）。
@@ -659,6 +661,11 @@ mod tests {
         // 幂等
         let once = redact_query_values("a?userName=***&y=1");
         assert_eq!(redact_query_values(&once), once);
+        // 百分号编码键也必须吃掉值（b520）
+        assert_eq!(
+            redact_query_values("GET /a?access%5Ftoken=SECRET&x%20y=2 failed"),
+            "GET /a?access%5Ftoken=***&x%20y=*** failed"
+        );
     }
 
     #[test]
