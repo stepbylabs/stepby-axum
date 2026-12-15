@@ -3551,6 +3551,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
+name = "openapi-ids"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "utoipa",
+]
+
+[[package]]
 name = "openssl-probe"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5687,6 +5695,7 @@ dependencies = [
  "migration",
  "mime_guess",
  "moka",
+ "openapi-ids",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",

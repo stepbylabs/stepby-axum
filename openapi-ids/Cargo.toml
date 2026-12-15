@@ -1,0 +1,17 @@
+[package]
+name = "openapi-ids"
+version = "0.1.0"
+license = "MIT"
+edition = "2024"
+rust-version = "1.96"
+description = "OpenAPI operationId 唯一化（b488）：把重复/缺失的 handler 名按 method+path 派生为稳定唯一值"
+
+[dependencies]
+# 与主 crate 声明**完全一致**的 utoipa 版本与 feature（6.x）。
+# 刻意不关默认 feature：utoipa 6 在 `default-features = false` 下自身编译不过
+# （schema.rs 引用被 `macros` feature 门控的 `crate::utoipa::Number`），
+# 而 feature 一致还能与主 crate 共用同一份编译产物，避免重复构建。
+utoipa = { version = "6", features = ["axum_extras", "chrono"] }
+
+[dev-dependencies]
+serde_json = "1"

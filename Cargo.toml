@@ -29,6 +29,10 @@ governance = { path = "governance" }
 # 数据库迁移：全新库自动初始化（AppInitializer 检测空库后执行 Migrator::up，run_migrator_if_fresh_db）
 migration = { path = "migration" }
 
+# OpenAPI operationId 唯一化（b488）：纯 utoipa 数据模型、零业务依赖，
+# 单独成 crate 以便在低内存机器上也能独立 `cargo test` 这段契约逻辑。
+openapi-ids = { path = "openapi-ids" }
+
 # Web 框架
 axum = { version = "0.8", features = ["macros", "multipart", "ws"] }
 # b431：`axum::body::to_bytes` 的拒绝原因（体积超限 vs 读取失败）只能从错误源的
@@ -249,8 +253,9 @@ mime_guess = "2"
 
 [workspace]
 # `governance`：治理项注册表（单一事实源），由本 crate 与 `migration` 共同依赖。
-# 单独成 crate 的原因见 `governance/src/lib.rs` 头部说明（migration 无法依赖 lib）。
-members = ["governance", "migration"]
+# `openapi-ids`：OpenAPI operationId 唯一化（b488），只依赖 utoipa，可独立编译测试。
+# 单独成 crate 的原因见各自 `src/lib.rs` 头部说明。
+members = ["governance", "migration", "openapi-ids"]
 # `fuzz`：cargo-fuzz 独立工程（nightly 覆盖率导向 fuzz），刻意**不**参与主 workspace
 # 构建（其 Cargo.toml 亦自带独立 `[workspace]`）。见 fuzz/README.md 与夜间的 fuzz workflow。
 exclude = ["fuzz"]
