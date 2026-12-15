@@ -9,13 +9,27 @@
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
-/// 出站目标地址合法性：仅接受 `http://` / `https://`（两端空白自动裁剪）。
+/// 出站目标地址合法性：仅接受 `http://` / `https://`（协议名大小写不敏感，两端空白自动裁剪），
+/// 且 `://` 后必须存在非空 authority（拒绝 `http://` / `https:///path` 这类无主机目标）。
 ///
 /// 刻意拒绝 `file:` / `ftp:` / 相对路径等——出站契约只面向"运维自己声明的 HTTP 端点"，
 /// 非 HTTP scheme 一律视为**未配置**（fail-safe，不会把本地文件当推送目标）。
 pub fn url_is_http(url: &str) -> bool {
     let url = url.trim();
-    url.starts_with("http://") || url.starts_with("https://")
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest
+        .split(|c| c == '/' || c == '?' || c == '#')
+        .next()
+        .unwrap_or("");
+    !authority.is_empty()
+        && !authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// HMAC-SHA256 签名（hex 小写）。未配置 `secret` 时调用方不应调用本函数。
@@ -49,17 +63,26 @@ mod tests {
         );
     }
 
-    /// 地址判定：仅 http(s)；裁剪两端空白；其余 scheme / 相对路径 / 空串一律拒绝
+    /// 地址判定：仅 http(s) 且必须有主机；协议名大小写不敏感、裁剪两端空白；
+    /// 其余 scheme / 相对路径 / 空串 / 无 authority 目标一律拒绝
     #[test]
     fn test_url_is_http() {
         assert!(url_is_http("https://ops.example.com/hook"));
         assert!(url_is_http("  http://10.0.0.1:9000/hook  "));
+        assert!(url_is_http("HTTPS://ops.example.com/hook"));
+        assert!(url_is_http("HtTp://ops.example.com"));
         for bad in [
             "file:///etc/passwd",
             "ftp://x/y",
             "ops.example.com",
             "/relative/path",
             "",
+            "https://",
+            "http:///path",
+            "http://?query=1",
+            "http://#frag",
+            "http://exa mple.com",
+            "httpx://ops.example.com/hook",
         ] {
             assert!(!url_is_http(bad), "{bad} 不应被接受为出站目标");
         }

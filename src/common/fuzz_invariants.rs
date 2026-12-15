@@ -238,7 +238,8 @@ fn test_clear_fields_resolve_invariants() {
 
 // ---------------- webhook::url_is_http 不变量 ----------------
 
-/// 不变量：判定恒等价于"**裁剪后**以 `http://` 或 `https://` 开头"
+/// 不变量：判定恒等价于"**裁剪后**为大小写不敏感的 http/https scheme，
+/// 且 `://` 后存在非空、不含空白/控制字符的 authority"
 #[test]
 fn test_webhook_url_is_http_invariant() {
     let atoms = url_atoms();
@@ -246,11 +247,23 @@ fn test_webhook_url_is_http_invariant() {
     for _ in 0..3000 {
         let raw = random_url(&mut rng, &atoms);
         let t = raw.trim();
-        let expected = t.starts_with("http://") || t.starts_with("https://");
+        let expected = t.split_once("://").is_some_and(|(scheme, rest)| {
+            let scheme_ok =
+                scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+            let authority = rest
+                .split(|c| c == '/' || c == '?' || c == '#')
+                .next()
+                .unwrap_or("");
+            scheme_ok
+                && !authority.is_empty()
+                && !authority
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+        });
         assert_eq!(
             webhook::url_is_http(&raw),
             expected,
-            "判定必须等价于裁剪后的前缀判定：{raw:?}"
+            "判定必须等价于裁剪后的 http(s) 前缀 + 非空 authority：{raw:?}"
         );
     }
 }

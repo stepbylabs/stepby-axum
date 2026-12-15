@@ -51,11 +51,13 @@ pub fn clamp_chars(s: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    // 先用字节长度做快速路径：UTF-8 下字节数 < max_chars ⇒ 字符数必然 < max_chars。
-    if s.len() <= max_chars {
+    // 必须按字符数判断是否超限：字节数只做下界估计，多字节串字符数恰等于上限时
+    // 字节数仍大于 max_chars，若据此进入截断分支会把最后一个完整字符换成省略号。
+    let total_chars = s.chars().count();
+    if total_chars <= max_chars {
         return s.to_string();
     }
-    let mut out = String::with_capacity(max_chars.min(s.len()));
+    let mut out = String::with_capacity(s.len().min(max_chars.saturating_mul(4)));
     let mut taken = 0usize;
     for ch in s.chars() {
         if taken + 1 >= max_chars {
@@ -64,7 +66,7 @@ pub fn clamp_chars(s: &str, max_chars: usize) -> String {
         out.push(ch);
         taken += 1;
     }
-    if taken < s.chars().count() {
+    if taken < total_chars {
         out.push('…');
     }
     out
@@ -90,6 +92,15 @@ mod tests {
         assert_eq!(clamp_chars("abcd", 3), "ab…", "超限取 max-1 + 省略号");
         assert_eq!(clamp_chars("abcdef", 3).chars().count(), 3);
         assert_eq!(clamp_chars("abc", 0), "");
+        // 多字节串字符数恰等于上限：字节数虽超上限，也必须原样返回（不得误截断）
+        assert_eq!(clamp_chars("失败原因", 4), "失败原因");
+        assert_eq!(clamp_chars("🙂🙂🙂", 3), "🙂🙂🙂");
+        assert_eq!(clamp_chars("失败原因多", 4), "失败原…");
+        let exact_1000 = "错".repeat(LOG_TEXT_COLUMN_MAX_CHARS);
+        assert_eq!(
+            clamp_chars(&exact_1000, LOG_TEXT_COLUMN_MAX_CHARS),
+            exact_1000
+        );
     }
 
     /// 多字节：汉字/emoji 都按**字符**计，绝不切在 UTF-8 中间。

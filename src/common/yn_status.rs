@@ -15,6 +15,10 @@
 //! [`ensure_yn_status`]：`None` 放行（写侧 `unwrap_or("0")` 默认值语义不变）；
 //! `Some("0"|"1")` 放行；其余 400 点名字段。
 //!
+//! 值必须**逐字节**等于 `"0"` / `"1"`，不做 trim 后放行：本函数只借用 DTO，
+//! 若放行 `" 0 "` 调用方仍会把原始带空白值写库，随后 `status = '0'` 的精确过滤
+//! 会把该行藏掉（正是本模块要消除的“写入合法、消费隐身”）。宁可 400 拒绝。
+//!
 //! ## 豁免（同语义不同判据的既有通道，盘点见台账 b377）
 //!
 //! - `sys_user` status：0/1/2 三态 + 独立 i18n 键（用户删除态），自有校验；
@@ -31,16 +35,14 @@ use crate::common::error::ServiceError;
 /// yn 状态取值闸：`field` 用 **serde/列名**（如 `"status"`）以便前端定位。
 ///
 /// - `None` ⇒ 放行（调用点 `unwrap_or("0")` 的默认语义保持不变）；
-/// - `Some(v)` ⇒ trim 后必须恰为 `"0"` 或 `"1"`（带空白的 `"0 "` 归一为 `"0"`
-///   回写调用方不可行（借用作参数），故 trim 后非 0/1 一律拒——与
-///   [`crate::common::contact`] 系列的 trim 回写不同，这里只判不归）；
+/// - `Some(v)` ⇒ 必须**逐字节**等于 `"0"` 或 `"1"`；带空白的 `"0 "` / `" 1 "`
+///   一律 400（借用作参数无法回写归一值，放行只会把带空白值落库并让精确匹配失真）；
 /// - 越界 ⇒ 400 点名字段。
 pub fn ensure_yn_status(field: &str, status: Option<&String>) -> Result<(), ServiceError> {
     let Some(v) = status else {
         return Ok(());
     };
-    let t = v.trim();
-    if t == "0" || t == "1" {
+    if v == "0" || v == "1" {
         return Ok(());
     }
     Err(ServiceError::bad_request(&crate::tr!(
@@ -63,8 +65,8 @@ pub fn ensure_yn_flags(fields: &[(&str, Option<&String>)]) -> Result<(), Service
 mod tests {
     use super::ensure_yn_status;
 
-    /// b377 用例表：None 放行（默认值语义在 Set 处）、0/1 及带空白形态放行、
-    /// 任意字符串/空串/中文点名拒绝。
+    /// b377 用例表：None 放行（默认值语义在 Set 处）、0/1 精确放行、
+    /// 带空白形态与任意字符串/空串/中文点名拒绝。
     #[test]
     fn yn_status_boundary_table() {
         assert!(
@@ -73,12 +75,10 @@ mod tests {
         );
         assert!(ensure_yn_status("status", Some(&"0".to_string())).is_ok());
         assert!(ensure_yn_status("status", Some(&"1".to_string())).is_ok());
-        assert!(
-            ensure_yn_status("status", Some(&" 1 ".to_string())).is_ok(),
-            "带空白 1 归一判定（trim 后命中）"
-        );
 
-        for bad in ["2", "abc", "启用", "", " ", "00", "false", "true"] {
+        for bad in [
+            "2", "abc", "启用", "", " ", "00", "false", "true", " 1 ", "0 ", " 0", "\t1",
+        ] {
             let err = ensure_yn_status("status", Some(&bad.to_string()))
                 .expect_err(&format!("status={bad:?} 必须 400"));
             assert!(
