@@ -265,6 +265,10 @@ impl IpLocator {
 /// - 0.0.0.0 / ::（未指定地址，保留）
 /// - IPv4 映射 IPv6（::ffff:a.b.c.d）先归一再按 IPv4 规则判定（b521）
 /// - IPv6 回环 ::1 / 链路本地 fe80::/10 / 唯一本地 fc00::/7（ULA, RFC 4193）
+///
+/// 仅供单测按文本入参断言字符串 → 归一 → 判定的完整口径；生产 `locate` 已先解析再调用
+/// `is_private_addr`，因此这里加 `cfg(test)` 避免死代码警告。
+#[cfg(test)]
 fn is_private_ip(ip: &str) -> bool {
     match ip.trim().parse::<IpAddr>() {
         Ok(addr) => is_private_addr(canonical_ip(addr)),
