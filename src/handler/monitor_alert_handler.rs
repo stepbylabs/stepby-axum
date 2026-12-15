@@ -215,7 +215,10 @@ pub async fn evaluate(
 #[utoipa::path(
     post,
     path = "/monitor/alert/export",
-    params(AlertRuleQueryDto),
+    request_body(
+        content = inline(AlertRuleQueryDto),
+        content_type = "application/x-www-form-urlencoded"
+    ),
     responses(
         (status = 200, description = "导出成功", content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
         (status = 500, description = "服务器错误"),

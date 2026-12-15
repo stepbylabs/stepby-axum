@@ -156,7 +156,7 @@ pub async fn clean(
 #[utoipa::path(
     post,
     path = "/monitor/jobLog/export",
-    params(JobLogQueryDto),
+    request_body(content = inline(JobLogQueryDto), content_type = "application/x-www-form-urlencoded"),
     responses(
         (status = 200, description = "导出成功", content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
         (status = 500, description = "服务器错误"),

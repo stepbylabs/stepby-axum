@@ -131,7 +131,7 @@ pub async fn list(
 #[utoipa::path(
     post,
     path = "/system/user/export",
-    params(UserQueryDto),
+    request_body(content = inline(UserQueryDto), content_type = "application/x-www-form-urlencoded"),
     responses(
         (status = 200, description = "用户列表 xlsx", content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
         (status = 500, description = "服务器错误"),

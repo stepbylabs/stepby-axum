@@ -188,7 +188,7 @@ pub async fn test_hook(
 #[utoipa::path(
     post,
     path = "/monitor/webHook/export",
-    params(WebHookQueryDto),
+    request_body(content = inline(WebHookQueryDto), content_type = "application/x-www-form-urlencoded"),
     responses(
         (status = 200, description = "导出成功", content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
         (status = 500, description = "服务器错误"),
@@ -473,7 +473,7 @@ pub async fn log_retry(
 #[utoipa::path(
     post,
     path = "/monitor/webHook/log/export",
-    params(WebHookLogQueryDto),
+    request_body(content = inline(WebHookLogQueryDto), content_type = "application/x-www-form-urlencoded"),
     responses(
         (status = 200, description = "导出成功", content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
         (status = 500, description = "服务器错误"),

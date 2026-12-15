@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use utoipa::OpenApi;
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityRequirement, SecurityScheme};
 use utoipa::openapi::{
-    OpenApi as UtoipaOpenApi, RefOr,
+    OpenApi as UtoipaOpenApi, RefOr, Schema,
     path::{Operation, Parameter},
 };
 
@@ -657,9 +657,10 @@ pub struct ApiDoc;
 /// 导出端点不消费分页参数，OpenAPI 也不得把它们列出来。
 ///
 /// 导出族（`export_*`）的查询 DTO 与列表共用，`LenientForm` 会忽略 `pageNum/pageSize`，
-/// 服务端只拿 `PageDomain` 的排序字段。此前 13 个导出端点在 Swagger 里显示分页参数，
-/// 客户端会据此以为导出支持分页；逐个改 handler 注解既重复又会随新增导出漏掉。
-/// 这里在 OpenAPI 生成后按路径统一裁剪：只动 `/export` 路径，列表端点保持原样。
+/// 服务端只拿 `PageDomain` 的排序字段。此前 13 个 POST 导出端点在 Swagger 里把过滤器
+/// 声明成 **query 参数**，而运行时读的是**表单体**（b489 修）；把 DTO 改成内联请求体后，
+/// DTO 自带的分页字段又会随 schema 出现，所以参数侧与请求体侧必须用同一判据一起裁掉。
+/// 只动 `/export` 路径，列表端点与共享 components 保持原样。
 fn strip_export_pagination_params(doc: &mut UtoipaOpenApi) {
     for (path, item) in doc.paths.paths.iter_mut() {
         if !path.ends_with("/export") {
@@ -679,6 +680,9 @@ fn strip_export_pagination_params(doc: &mut UtoipaOpenApi) {
             &mut item.trace,
         ] {
             strip_pagination_parameters_from_operation(operation);
+            if let Some(operation) = operation {
+                strip_pagination_from_request_body(operation);
+            }
         }
     }
 }
@@ -694,8 +698,42 @@ fn strip_pagination_parameters_from_operation(operation: &mut Option<Operation>)
 fn is_pagination_parameter(parameter: &RefOr<Parameter>) -> bool {
     matches!(
         parameter,
-        RefOr::T(Parameter { name, .. }) if name == "pageNum" || name == "pageSize"
+        RefOr::T(Parameter { name, .. }) if is_pagination_name(name)
     )
+}
+
+/// 分页字段名（查询参数与表单体共用同一份判据）。
+///
+/// 导出端点的 DTO 与列表共用，字段在 serde 下是 camelCase；snake_case 一并认，
+/// 是为了 DTO 若改成 `rename_all = "snake_case"` 时裁剪不会静默失效。
+fn is_pagination_name(name: &str) -> bool {
+    matches!(name, "pageNum" | "pageSize" | "page_num" | "page_size")
+}
+
+/// 导出请求体（表单）里的分页字段同样要裁掉。
+///
+/// b489：13 个 POST 导出原先在 OpenAPI 里把它们声明成 **query 参数**（`params(Dto)`），
+/// 而运行时用 `LenientForm` 读 **表单体**；Swagger UI 按 query 发送时提取器直接 415。
+/// 改为 `request_body(content = inline(Dto), content_type = form)` 后，DTO 的
+/// `pageNum/pageSize` 会随内联 schema 一起出现——但导出从不消费它们，必须一并裁掉。
+/// 这里只处理**内联对象**：flow 导出已有专用 `FlowExportDto`（无分页字段），
+/// 共享 components 里的列表 DTO 不能被改动，否则列表端点会被误伤。
+fn strip_pagination_from_request_body(operation: &mut Operation) {
+    let Some(RefOr::T(request_body)) = operation.request_body.as_mut() else {
+        return;
+    };
+    for content in request_body.content.values_mut() {
+        let RefOr::T(content) = content else {
+            continue;
+        };
+        let Some(RefOr::T(Schema::Object(object))) = content.schema.as_mut() else {
+            continue;
+        };
+        object
+            .properties
+            .retain(|name, _| !is_pagination_name(name));
+        object.required.retain(|name| !is_pagination_name(name));
+    }
 }
 
 // operationId 消歧逻辑已抽到独立 crate `openapi-ids`（b488）：

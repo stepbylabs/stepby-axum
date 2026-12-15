@@ -290,7 +290,7 @@ pub async fn refresh_cache(
 #[utoipa::path(
     post,
     path = "/system/config/export",
-    params(ConfigQueryDto),
+    request_body(content = inline(ConfigQueryDto), content_type = "application/x-www-form-urlencoded"),
     responses(
         (status = 200, description = "导出成功", content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
         (status = 500, description = "服务器错误"),

@@ -126,7 +126,7 @@ pub async fn dict_type_refresh_cache(
 #[utoipa::path(
     post,
     path = "/system/dict/type/export",
-    params(DictTypeQueryDto),
+    request_body(content = inline(DictTypeQueryDto), content_type = "application/x-www-form-urlencoded"),
     responses(
         (status = 200, description = "导出成功", content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
         (status = 500, description = "服务器错误"),
@@ -504,7 +504,7 @@ pub async fn dict_data_remove(
 #[utoipa::path(
     post,
     path = "/system/dict/data/export",
-    params(DictDataQueryDto),
+    request_body(content = inline(DictDataQueryDto), content_type = "application/x-www-form-urlencoded"),
     responses(
         (status = 200, description = "字典数据 xlsx", content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
         (status = 500, description = "服务器错误"),

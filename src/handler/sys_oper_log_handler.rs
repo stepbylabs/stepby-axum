@@ -199,6 +199,10 @@ pub async fn clean(
 #[utoipa::path(
     post,
     path = "/monitor/operlog/export",
+    request_body(
+        content = inline(OperLogExportDto),
+        content_type = "application/x-www-form-urlencoded"
+    ),
     responses(
         (status = 200, description = "导出成功", content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
         (status = 500, description = "服务器错误"),

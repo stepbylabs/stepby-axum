@@ -41,6 +41,100 @@ fn operation_parameter_names(item: &Value) -> Vec<&str> {
     names
 }
 
+fn is_pagination_field(name: &str) -> bool {
+    matches!(name, "pageNum" | "pageSize" | "page_num" | "page_size")
+}
+
+/// 请求体（可能有多条 content-type）的 schema 属性名。
+///
+/// 内联 schema 直接把 `properties` 摊在 media type 下；`$ref`（如 flow 导出的
+/// 专用 `FlowExportDto`）则到 `components.schemas` 里解析——只查内联会让 `$ref`
+/// 请求体在“无分页字段”的断言里恒真（判据看不见它要审的对象）。
+fn request_body_property_names(doc: &Value, operation: &Value) -> Vec<String> {
+    let mut names = Vec::new();
+    let Some(content) = operation
+        .get("requestBody")
+        .and_then(|body| body.get("content"))
+        .and_then(Value::as_object)
+    else {
+        return names;
+    };
+    for media in content.values() {
+        let Some(schema) = media.get("schema") else {
+            continue;
+        };
+        if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+            names.extend(properties.keys().cloned());
+        } else if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+            let name = reference.rsplit('/').next().unwrap_or_default();
+            if let Some(properties) = doc
+                .pointer(&format!("/components/schemas/{name}/properties"))
+                .and_then(Value::as_object)
+            {
+                names.extend(properties.keys().cloned());
+            }
+        }
+    }
+    names
+}
+
+#[tokio::test]
+async fn post_export_operations_document_form_body_instead_of_query_filters() {
+    let doc = fetch_doc().await;
+    let paths = doc["paths"].as_object().expect("OpenAPI 缺少 paths");
+    let mut post_exports = 0usize;
+
+    for (path, item) in paths {
+        if !path.ends_with("/export") {
+            continue;
+        }
+        let Some(operation) = item.get("post") else {
+            continue;
+        };
+        post_exports += 1;
+
+        let content = operation
+            .get("requestBody")
+            .and_then(|body| body.get("content"))
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| {
+                panic!("{path} 未声明请求体：运行时用 LenientForm 读表单体，Swagger 无法调用")
+            });
+        assert!(
+            content.contains_key("application/x-www-form-urlencoded"),
+            "{path} 的请求体必须声明表单 content-type，实际 media types: {:?}",
+            content.keys().collect::<Vec<_>>()
+        );
+
+        let body_fields = request_body_property_names(&doc, operation);
+        assert!(
+            !body_fields.iter().any(|name| is_pagination_field(name)),
+            "{path} 的表单体仍暴露分页字段 {body_fields:?}；导出不消费它们"
+        );
+    }
+
+    assert!(
+        post_exports >= 14,
+        "采集面塌陷：只检查到 {post_exports} 个已文档化 POST 导出（应覆盖全部 POST /export）"
+    );
+
+    // 具体样例：过滤器必须在 body 里，而不是继续伪装成 query 参数。
+    let user_export = paths
+        .get("/system/user/export")
+        .and_then(|item| item.get("post"))
+        .expect("/system/user/export 必须仍在文档中");
+    let body_fields = request_body_property_names(&doc, user_export);
+    assert!(
+        body_fields.iter().any(|name| name == "userName"),
+        "用户导出必须把 userName 等过滤器写进表单体，实际字段 {body_fields:?}"
+    );
+    let query_names = parameter_names(&user_export["parameters"]);
+    assert!(
+        !query_names.contains(&"userName"),
+        "用户导出的过滤器不得再声明成 query 参数（运行时只读表单体），当前 {query_names:?}"
+    );
+}
+
 #[tokio::test]
 async fn export_paths_do_not_advertise_pagination() {
     let doc = fetch_doc().await;

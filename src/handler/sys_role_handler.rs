@@ -93,7 +93,7 @@ pub async fn list(
 #[utoipa::path(
     post,
     path = "/system/role/export",
-    params(RoleQueryDto),
+    request_body(content = inline(RoleQueryDto), content_type = "application/x-www-form-urlencoded"),
     responses(
         (status = 200, description = "导出成功", content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
         (status = 500, description = "服务器错误"),
