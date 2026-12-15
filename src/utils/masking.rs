@@ -56,8 +56,8 @@ pub fn mask_keep(s: &str, keep_prefix: usize, keep_suffix: usize) -> String {
         // 空串原样返回（无值可泄）
         return String::new();
     }
-    if n <= keep_prefix + keep_suffix {
-        // 保留位数之和已覆盖全串：整体替换，避免"看起来掩码了实际全暴露"
+    if n <= keep_prefix.saturating_add(keep_suffix) {
+        // 保留位数之和已覆盖全串（饱和加法避免极端入参溢出后越界切片）：整体替换
         return "***".to_string();
     }
     let head: String = chars[..keep_prefix].iter().collect();
@@ -294,6 +294,14 @@ mod tests {
     fn test_mask_keep_empty() {
         assert_eq!(mask_keep("", 1, 1), "");
         assert_eq!(mask_keep("   ", 1, 1), "");
+    }
+
+    #[test]
+    fn test_mask_keep_overflowing_keep_counts_fail_closed() {
+        // usize 加法溢出不得在 debug 崩/在 release 回绕后越界切片
+        assert_eq!(mask_keep("abcd1234", usize::MAX, 1), "***");
+        assert_eq!(mask_keep("abcd1234", 2, usize::MAX), "***");
+        assert_eq!(mask_keep("abcd1234", usize::MAX, usize::MAX), "***");
     }
 
     // ---------- is_masked ----------

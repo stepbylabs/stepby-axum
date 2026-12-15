@@ -114,7 +114,11 @@ pub fn cleanup_expired_log_files(
     if retention_days == 0 {
         return Ok(None);
     }
-    let cutoff = today_utc - Duration::days(i64::from(retention_days));
+    // 超大保留天数（配置异常/恶意值）可能让 chrono 日期减法下溢 panic；
+    // 此时 cutoff 早于所有可能日期，等价于"全部保留"，清理任务不得崩。
+    let cutoff = today_utc
+        .checked_sub_signed(Duration::days(i64::from(retention_days)))
+        .unwrap_or(NaiveDate::MIN);
     let root = resolve_log_root(log_dir);
     let entries = match std::fs::read_dir(&root) {
         Ok(entries) => entries,
@@ -238,6 +242,20 @@ mod tests {
         assert!(dir.join("app.log.2026-13-99").exists());
         assert!(dir.join("keepme.txt").exists());
         assert!(dir.join("subdir").exists());
+        std::fs::remove_dir_all(&dir).expect("清临时目录");
+    }
+
+    #[test]
+    fn huge_retention_days_saturates_to_keep_all_without_panic() {
+        let dir = temp_dir("huge_retention");
+        let today = NaiveDate::from_ymd_opt(2026, 11, 29).expect("固定日期");
+        std::fs::write(dir.join("app.log.2020-01-01"), b"x").expect("写旧日志");
+        let stats = cleanup_expired_log_files(dir.to_str().expect("utf8"), u32::MAX, today)
+            .expect("超大保留期不应 panic/失败")
+            .expect("非禁用档必有统计");
+        assert_eq!(stats.removed, 0);
+        assert_eq!(stats.kept, 1);
+        assert!(dir.join("app.log.2020-01-01").exists());
         std::fs::remove_dir_all(&dir).expect("清临时目录");
     }
 

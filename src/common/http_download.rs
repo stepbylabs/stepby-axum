@@ -74,6 +74,17 @@ pub fn rfc5987_encode(s: &str) -> String {
     out
 }
 
+/// 兜底名的统一口径（两个响应头共用）：清洗后为空或含非 ASCII 时退化为 `download`，
+/// 保证 ASCII 头值合法，也保证 `Content-Disposition` 与 `download-filename` 不各说各话。
+fn effective_fallback(fallback: &str) -> String {
+    let safe_fallback = sanitize_filename(fallback);
+    if safe_fallback.is_empty() || !safe_fallback.is_ascii() {
+        "download".to_string()
+    } else {
+        safe_fallback
+    }
+}
+
 /// 构造 `Content-Disposition` 的值（纯字符串，可单测）。
 ///
 /// `fallback` 是含非 ASCII 文件名时给旧客户端的 ASCII 兜底名（不含扩展名的语义由
@@ -81,12 +92,7 @@ pub fn rfc5987_encode(s: &str) -> String {
 /// 退化为 `download`。
 pub fn build_content_disposition(filename: &str, fallback: &str) -> String {
     let safe = sanitize_filename(filename);
-    let safe_fallback = sanitize_filename(fallback);
-    let fallback = if safe_fallback.is_empty() || !safe_fallback.is_ascii() {
-        "download"
-    } else {
-        safe_fallback.as_str()
-    };
+    let fallback = effective_fallback(fallback);
     if safe.is_empty() {
         return format!("attachment; filename=\"{fallback}\"");
     }
@@ -125,8 +131,8 @@ pub fn content_disposition_header(filename: &str, fallback: &str) -> HeaderValue
 pub fn download_filename_header(filename: &str, fallback: &str) -> HeaderValue {
     let safe = sanitize_filename(filename);
     let value = if safe.is_empty() {
-        // 文件名清洗后为空 ⇒ 用 ASCII 兜底名编码，保证前端至少拿到可读的固定名
-        url_encode(fallback)
+        // 与 Content-Disposition 同一兜底口径：清洗/ASCII 校验后编码，避免两头条名不一致
+        url_encode(&effective_fallback(fallback))
     } else {
         url_encode(&safe)
     };
@@ -172,12 +178,14 @@ fn ensure_extension(filename: &str, fallback: &str) -> String {
     if has_ext {
         return filename.to_string();
     }
+    // 空基名/仅点号没有可继承扩展名的载体：拼出 `.xlsx` 会变成隐藏文件，
+    // 应原样保留，让后续清洗走统一的兜底名（fallback / download）。
+    let stem = filename.trim_end_matches('.');
+    if stem.is_empty() {
+        return filename.to_string();
+    }
     match std::path::Path::new(fallback).extension() {
-        Some(ext) if !ext.is_empty() => format!(
-            "{}.{}",
-            filename.trim_end_matches('.'),
-            ext.to_string_lossy()
-        ),
+        Some(ext) if !ext.is_empty() => format!("{}.{}", stem, ext.to_string_lossy()),
         _ => filename.to_string(),
     }
 }
@@ -229,6 +237,43 @@ mod tests {
                 .unwrap(),
             "export.xlsx"
         );
+    }
+
+    #[test]
+    fn download_filename_header_shares_sanitized_fallback_with_content_disposition() {
+        // 兜底名同样要清洗，且两个头必须落到同一个最终名
+        assert_eq!(
+            download_filename_header("\"\r\n", "bad\r\n.xlsx")
+                .to_str()
+                .unwrap(),
+            "bad.xlsx"
+        );
+        let mut headers = axum::http::HeaderMap::new();
+        apply_download_headers(&mut headers, "\"\r\n", "备份");
+        assert_eq!(
+            headers
+                .get("content-disposition")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "attachment; filename=\"download\""
+        );
+        assert_eq!(
+            headers.get("download-filename").unwrap().to_str().unwrap(),
+            "download"
+        );
+        // 空基名不得拼成 `.xlsx` 隐藏文件，应落到与 Content-Disposition 相同的兜底名
+        let mut ascii = axum::http::HeaderMap::new();
+        apply_download_headers(&mut ascii, "", "export.xlsx");
+        assert_eq!(
+            ascii.get("content-disposition").unwrap().to_str().unwrap(),
+            "attachment; filename=\"export.xlsx\""
+        );
+        assert_eq!(
+            ascii.get("download-filename").unwrap().to_str().unwrap(),
+            "export.xlsx"
+        );
+        assert_eq!(ensure_extension("", "export.xlsx"), "");
     }
 
     /// b365：`apply_download_headers` 是 8 个下载构造点的单一接线——
@@ -287,6 +332,9 @@ mod tests {
         assert_eq!(ensure_extension("plain", "download"), "plain");
         // ⑤ 尾部点号的基名不拼出 `x..xlsx`
         assert_eq!(ensure_extension("x.", "export.xlsx"), "x.xlsx");
+        // ⑥ 空基名/纯点号不生成隐藏文件 `.xlsx`
+        assert_eq!(ensure_extension("", "export.xlsx"), "");
+        assert_eq!(ensure_extension("...", "export.xlsx"), "...");
     }
 
     #[test]
