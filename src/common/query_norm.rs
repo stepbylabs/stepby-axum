@@ -23,7 +23,7 @@
 //! ## 口径（本模块即契约）
 //!
 //! - **值为空 ⇒ 该参数视同未提交**。空 = 零长度，或仅由空白构成（`+` / `%20` /
-//!   `%09` / `%0A` / `%0D` 的任意组合）。空白对任何筛选都无意义：
+//!   `%09` / `%0A` / `%0D` / `%0B` / `%0C` 的任意组合）。空白对任何筛选都无意义：
 //!   `?userName=%20` 实测 `like('% %')` 恒空，`?status=%20` 实测 `eq(' ')` 恒空。
 //! - **键保留原样**（含百分号编码，如 `params%5BbeginTime%5D`）——只判断值，不解释键。
 //! - **顺序保留**：只做过滤不做重排，重复键（`?a=1&a=2`）的相对次序不变。
@@ -50,7 +50,8 @@ pub fn raw_value_is_blank(raw: &str) -> bool {
             rest = next;
             continue;
         }
-        // `%20` / `%09` / `%0A` / `%0D`：只认这四个空白码位，十六进制大小写不敏感。
+        // ASCII 空白全集：`%20`(空格) / `%09`(TAB) / `%0A`(LF) / `%0D`(CR) /
+        // `%0B`(VT) / `%0C`(FF)，十六进制大小写不敏感。
         // 其余 `%XX`（如 `%2B` = '+', `%00`）一律视为"有内容"。
         let taken = rest
             .get(..3)
@@ -59,6 +60,8 @@ pub fn raw_value_is_blank(raw: &str) -> bool {
                     || p.eq_ignore_ascii_case("%09")
                     || p.eq_ignore_ascii_case("%0A")
                     || p.eq_ignore_ascii_case("%0D")
+                    || p.eq_ignore_ascii_case("%0B")
+                    || p.eq_ignore_ascii_case("%0C")
             })
             .map(|_| 3usize);
         match taken {
@@ -102,11 +105,15 @@ mod tests {
 
     #[test]
     fn blank_values_are_recognized() {
-        for raw in ["", "+", "%20", "%20%20", "%09", "%0A", "%0D", "%20+%09"] {
+        for raw in [
+            "", "+", "%20", "%20%20", "%09", "%0A", "%0D", "%0B", "%0C", "%20+%09",
+        ] {
             assert!(raw_value_is_blank(raw), "{raw:?} 应判为空白");
         }
         // 十六进制字母大小写不敏感（`%0a` 与 `%0A` 同义）
         assert!(raw_value_is_blank("%0a"));
+        assert!(raw_value_is_blank("%0b"));
+        assert!(raw_value_is_blank("%0c"));
         assert!(!raw_value_is_blank("%2O"), "%2O 不是合法码位 ⇒ 有内容");
     }
 

@@ -21,55 +21,105 @@
 //!   任何轮转任务识别）。
 //! - 不负责跨进程互斥：两个并发写同一 key 时最后一次 rename 胜出，结果仍是**完整的**
 //!   某一份（这是文件存储期望的语义，不是缺陷）。
+//! - 临时名 = `.{目标名}.{pid}.{nanos}.{单调序号}.tmp`，并以 `create_new` 独占创建：
+//!   同一进程里即使两次调用拿到同一时钟纳秒（Windows 时钟粒度/高并发）也不会打开
+//!   同一个临时文件互相截断，更不会误复用崩溃遗留的旧 `.tmp`。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// 进程内临时名序号：时钟纳秒可能重复，序号保证同进程内每次分配都不同。
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// 生成一个候选临时路径（尚未创建）。
+fn temp_path(dir: &Path, file_name: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(
+        ".{}.{}.{}.{}.tmp",
+        file_name,
+        std::process::id(),
+        nanos,
+        seq
+    ))
+}
+
+/// 以 `create_new` 独占创建临时文件；已存在（并发碰撞或陈旧残留）由调用方换名重试。
+fn open_temp_sync(tmp: &Path, private: bool) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        if private {
+            options.mode(PRIVATE_FILE_MODE);
+        }
+        options.open(tmp)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = private;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp)
+    }
+}
+
+/// 同步原子写入的单一编排（公有档 `private=false`，Unix 私有档 `private=true`）。
+fn write_atomic_sync(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| {
+            if private {
+                "private".to_string()
+            } else {
+                "upload".to_string()
+            }
+        });
+
+    for _ in 0..64 {
+        let tmp = temp_path(dir, &file_name);
+        let mut file = match open_temp_sync(&tmp, private) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                // rename 失败（权限/目标为目录/跨挂载点）：临时文件必须清掉，
+                // 否则失败会留下永久垃圾（且不受任何清理任务管辖）
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "无法分配唯一临时文件",
+    ))
+}
 
 /// 原子写入：临时文件 → fsync → rename
 ///
 /// 目标目录不存在时自动创建（与 `std::fs::write` 不同：后者要求父目录已存在，
 /// 而上传路径的租户子目录是首次上传时才建出来的）。
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
-
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "upload".to_string());
-    // 临时名带 pid + 纳秒：同一目录下并发写同名文件时互不覆写对方的半成品
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp: PathBuf = dir.join(format!(
-        ".{}.{}.{}.tmp",
-        file_name,
-        std::process::id(),
-        nanos
-    ));
-
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            // rename 失败（权限/目标为目录/跨挂载点）：临时文件必须清掉，
-            // 否则失败会留下永久垃圾（且不受任何清理任务管辖）
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
+    write_atomic_sync(path, bytes, false)
 }
 
 /// Unix 私有档位（b402）：备份产物 / 临时明文是**全库数据**，umask 022 默认 0644
@@ -89,51 +139,12 @@ pub const PRIVATE_FILE_MODE: u32 = 0o600;
 pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let dir = path.parent().unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(dir)?;
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "private".to_string());
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp: PathBuf = dir.join(format!(
-            ".{}.{}.{}.tmp",
-            file_name,
-            std::process::id(),
-            nanos
-        ));
-        let write_result = (|| -> std::io::Result<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(PRIVATE_FILE_MODE)
-                .open(&tmp)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            Ok(())
-        })();
-        if let Err(e) = write_result {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                Err(e)
-            }
-        }
+        write_atomic_sync(path, bytes, true)
     }
     #[cfg(not(unix))]
     {
         // Windows 无 POSIX 位；与公有档同一编排（内容正确性由本模块既有测试覆盖）
-        write_atomic(path, bytes)
+        write_atomic_sync(path, bytes, false)
     }
 }
 
@@ -153,43 +164,46 @@ pub async fn write_atomic_private_async(path: &Path, bytes: &[u8]) -> std::io::R
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "private".to_string());
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp: PathBuf = dir.join(format!(
-            ".{}.{}.{}.tmp",
-            file_name,
-            std::process::id(),
-            nanos
-        ));
-        let write_result = (|| async {
-            let mut file = OpenOptions::new()
+        for _ in 0..64 {
+            let tmp = temp_path(dir, &file_name);
+            let mut file = match OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .mode(PRIVATE_FILE_MODE)
                 .open(&tmp)
-                .await?;
-            file.write_all(bytes).await?;
-            file.sync_all().await?;
-            Ok::<(), std::io::Error>(())
-        })();
-        if let Err(e) = write_result.await {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(e);
-        }
-        match tokio::fs::rename(&tmp, path).await {
-            Ok(()) => Ok(()),
-            Err(e) => {
+                .await
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
+            let write_result = async {
+                file.write_all(bytes).await?;
+                file.sync_all().await?;
+                Ok::<(), std::io::Error>(())
+            }
+            .await;
+            drop(file);
+            if let Err(e) = write_result {
                 let _ = tokio::fs::remove_file(&tmp).await;
-                Err(e)
+                return Err(e);
+            }
+            match tokio::fs::rename(&tmp, path).await {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err(e);
+                }
             }
         }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "无法分配唯一临时文件",
+        ))
     }
     #[cfg(not(unix))]
     {
-        write_atomic(path, bytes)
+        write_atomic_sync(path, bytes, false)
     }
 }
 
@@ -260,6 +274,56 @@ mod tests {
             .filter(|n| n.ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "不得残留临时文件：{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 并发写同一目标：最终文件必须是某一份完整负载（不得互相截断/混合），且无临时文件残留。
+    #[test]
+    fn concurrent_writes_keep_payload_atomic_and_leak_no_temp_files() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tmp_dir("concurrent");
+        let target = dir.join("shared.bin");
+        let workers = 8usize;
+        let payloads: Vec<Vec<u8>> = (0..workers)
+            .map(|i| vec![b'a' + i as u8; 128 * 1024])
+            .collect();
+        let barrier = Arc::new(Barrier::new(workers));
+        let handles: Vec<_> = payloads
+            .iter()
+            .cloned()
+            .map(|payload| {
+                let target = target.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..8 {
+                        write_atomic(&target, &payload).expect("并发原子写应成功");
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("并发写线程不得 panic");
+        }
+
+        let final_bytes = std::fs::read(&target).expect("最终目标必须存在");
+        assert!(
+            payloads.iter().any(|p| p == &final_bytes),
+            "最终文件必须等于某一份完整负载（长度 {}, 期望 {}）",
+            final_bytes.len(),
+            payloads[0].len()
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "并发成功后不得残留临时文件：{leftovers:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

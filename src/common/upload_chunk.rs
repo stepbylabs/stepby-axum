@@ -831,7 +831,7 @@ impl TmpSweep {
 ///
 /// · 深度优先但**显式栈**（不递归——恶意深目录树下栈溢出不可接受，目录深度无上界）；
 /// · 只删**文件**（符号链接/目录一律不碰，`file_type().is_file()` 判据）；
-/// · `.tmp` 后缀判据覆盖 atomic_write 的隐藏形状 `.{tag}.{pid}.{nano}.tmp`；
+/// · `.tmp` 后缀判据覆盖 atomic_write 的隐藏形状 `.{tag}.{pid}.{nano}.{seq}.tmp`；
 /// · 根目录不存在 ⇒ `root=Absent` 正常安静返回（未使用上传的部署每轮都会走到这里）。
 pub fn sweep_stale_tmp_files(
     upload_root: &std::path::Path,

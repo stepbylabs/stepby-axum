@@ -542,7 +542,7 @@ pub struct BackupTmpSweep {
 /// 2. `.enc_tmp_*.plain`：恢复用**明文 dump**（`decrypt_backup_to_temp` 的
 ///    UUID 命名），restore 窗口进程被杀即残留——**at-rest 加密直接破防**，
 ///    是本清扫存在的第一理由；
-/// 3. `*.tmp`：`atomic_write` 私有档助手的隐藏中间件（`.{tag}.{pid}.{nano}.tmp`），
+/// 3. `*.tmp`：`atomic_write` 私有档助手的隐藏中间件（`.{tag}.{pid}.{nano}.{seq}.tmp`），
 ///    b324 只扫上传区，备份目录的同形状残留此前无人捡。
 ///
 /// 正常备份文件名恒为 `{timestamp}_{uuid}.{sql|db}`（租户包为 JSON），与三种

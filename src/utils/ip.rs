@@ -136,12 +136,27 @@ pub(crate) fn ip_matches_entry(ip: &std::net::IpAddr, entry: &str) -> bool {
     false
 }
 
+/// 把 CIDR 侧归一成 IPv4 `(网络地址, 前缀长度)`。
+///
+/// IPv4 映射的 IPv6 网段（如 `::ffff:10.0.0.0/104`）前 96 位固定是映射前缀，
+/// 其 IPv4 语义前缀要减去 96；前缀 `< 96` 时该网段覆盖非映射 IPv6 区域，不能折成 IPv4。
+fn cidr_as_ipv4(cidr_ip: &std::net::IpAddr, prefix_len: u32) -> Option<(std::net::Ipv4Addr, u32)> {
+    match cidr_ip {
+        std::net::IpAddr::V4(v4) => Some((*v4, prefix_len)),
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .and_then(|v4| prefix_len.checked_sub(96).map(|prefix| (v4, prefix))),
+    }
+}
+
 /// 判断 IP 是否在 CIDR 范围内
 fn ip_in_cidr(ip: &std::net::IpAddr, cidr_ip: &std::net::IpAddr, prefix_len: u32) -> bool {
     let ip = canonical_ip(*ip);
-    let cidr_ip = canonical_ip(*cidr_ip);
-    match (&ip, &cidr_ip) {
-        (std::net::IpAddr::V4(addr), std::net::IpAddr::V4(cidr)) => {
+    match (&ip, cidr_ip) {
+        (std::net::IpAddr::V4(addr), _) => {
+            let Some((cidr, prefix_len)) = cidr_as_ipv4(cidr_ip, prefix_len) else {
+                return false;
+            };
             if prefix_len > 32 {
                 return false;
             }
@@ -150,7 +165,7 @@ fn ip_in_cidr(ip: &std::net::IpAddr, cidr_ip: &std::net::IpAddr, prefix_len: u32
             } else {
                 (!0u32) << (32 - prefix_len)
             };
-            (u32::from(*addr) & mask) == (u32::from(*cidr) & mask)
+            (u32::from(*addr) & mask) == (u32::from(cidr) & mask)
         }
         (std::net::IpAddr::V6(addr), std::net::IpAddr::V6(cidr)) => {
             if prefix_len > 128 {
@@ -233,6 +248,17 @@ mod tests {
         assert!(is_trusted_proxy(&mapped, &["10.0.0.0/8".to_string()]));
         assert!(is_trusted_proxy(&mapped, &["10.0.0.1".to_string()]));
         assert!(!is_trusted_proxy(&mapped, &["192.168.0.0/16".to_string()]));
+        // 映射网段的前缀要扣掉固定 96 位映射前缀，否则 /104 被当成 IPv4 非法前缀恒 false
+        let v4: IpAddr = "10.0.0.1".parse().unwrap();
+        assert!(is_trusted_proxy(&v4, &["::ffff:10.0.0.0/104".to_string()]));
+        assert!(is_trusted_proxy(
+            &mapped,
+            &["::ffff:10.0.0.0/120".to_string()]
+        ));
+        assert!(!is_trusted_proxy(
+            &mapped,
+            &["::ffff:10.0.1.0/120".to_string()]
+        ));
 
         let mut headers = make_headers();
         headers.insert(
@@ -284,6 +310,8 @@ mod ip_matches_entry_tests {
         let mapped: IpAddr = "::ffff:203.0.113.5".parse().unwrap();
         assert!(ip_matches_entry(&mapped, "203.0.113.5"));
         assert!(ip_matches_entry(&mapped, "203.0.113.0/24"));
+        assert!(ip_matches_entry(&mapped, "::ffff:203.0.113.0/120"));
+        assert!(!ip_matches_entry(&mapped, "::ffff:203.0.114.0/120"));
         assert!(ip_matches_entry(&v4, "::ffff:203.0.113.5"));
     }
 }

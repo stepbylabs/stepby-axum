@@ -256,15 +256,8 @@ impl XdbReader {
 ///
 /// "1.2.3.4" → 0x01020304
 fn parse_ipv4_to_u32(ip: &str) -> Option<u32> {
-    let parts: Vec<&str> = ip.split('.').collect();
-    if parts.len() != 4 {
-        return None;
-    }
-    let b0: u8 = parts[0].parse().ok()?;
-    let b1: u8 = parts[1].parse().ok()?;
-    let b2: u8 = parts[2].parse().ok()?;
-    let b3: u8 = parts[3].parse().ok()?;
-    Some(u32::from_be_bytes([b0, b1, b2, b3]))
+    let addr: std::net::Ipv4Addr = ip.parse().ok()?;
+    Some(u32::from_be_bytes(addr.octets()))
 }
 
 #[cfg(test)]
@@ -279,6 +272,22 @@ mod tests {
         assert_eq!(parse_ipv4_to_u32("256.1.1.1"), None);
         assert_eq!(parse_ipv4_to_u32("1.2.3"), None);
         assert_eq!(parse_ipv4_to_u32("invalid"), None);
+        // 与标准 IPv4 文本口径一致：拒绝正号、前导零、空白与非 ASCII 数字
+        for malformed in [
+            "+1.2.3.4",
+            "01.2.3.4",
+            " 1.2.3.4",
+            "1.2.3.4 ",
+            "1.2.3.4.5",
+            "1..3.4",
+            "１.2.3.4",
+        ] {
+            assert_eq!(
+                parse_ipv4_to_u32(malformed),
+                None,
+                "{malformed:?} 不得当 IPv4"
+            );
+        }
     }
 
     #[test]
