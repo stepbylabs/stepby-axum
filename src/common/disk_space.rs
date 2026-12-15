@@ -82,21 +82,49 @@ pub fn free_bytes_for(path: &Path) -> Option<u64> {
 
     let probe_key = mount_key(&probe);
     let disks = Disks::new_with_refreshed_list();
+    pick_most_specific_mount(
+        &probe_key,
+        disks
+            .list()
+            .iter()
+            .map(|disk| (mount_key(disk.mount_point()), disk.available_space())),
+    )
+}
+
+/// 在候选挂载点中按最长前缀挑出与 `probe_key` 最匹配的可用空间。
+///
+/// 前缀长度用字节长度：同一 `probe_key` 的两个不同前缀长度必然不同，长度越大越具体
+/// （`/data` 比 `/` 长），且不受根路径分隔符个数与根目录相同的影响；路径边界由
+/// [`mount_prefix_matches`] 单点判定。
+fn pick_most_specific_mount<I>(probe_key: &str, mounts: I) -> Option<u64>
+where
+    I: IntoIterator<Item = (String, u64)>,
+{
     let mut best: Option<(usize, u64)> = None;
-    for disk in disks.list() {
-        let mount_key_str = mount_key(disk.mount_point());
-        if mount_key_str.is_empty() || !probe_key.starts_with(&mount_key_str) {
+    for (mount_key_str, available) in mounts {
+        if !mount_prefix_matches(probe_key, &mount_key_str) {
             continue;
         }
-        // 最长前缀：`/` 与 `/data` 同时匹配 `/data/backups` 时必须选后者，
-        // 否则会把根分区的余量当成数据盘的（容器里两者常常不是同一个 fs）。
-        let depth = mount_key_str.matches(std::path::MAIN_SEPARATOR).count()
-            + mount_key_str.matches('/').count();
-        if best.is_none_or(|(d, _)| depth > d) {
-            best = Some((depth, disk.available_space()));
+        let prefix_len = mount_key_str.len();
+        if best.is_none_or(|(len, _)| prefix_len > len) {
+            best = Some((prefix_len, available));
         }
     }
     best.map(|(_, free)| free)
+}
+
+/// `probe_key` 是否落在挂载点 `mount_key_str` 下（按路径段边界匹配，防止 `/data` 误吞 `/database`）。
+fn mount_prefix_matches(probe_key: &str, mount_key_str: &str) -> bool {
+    if mount_key_str.is_empty() || !probe_key.starts_with(mount_key_str) {
+        return false;
+    }
+    if mount_key_str.ends_with(['/', '\\']) {
+        return true;
+    }
+    probe_key
+        .as_bytes()
+        .get(mount_key_str.len())
+        .is_some_and(|b| *b == b'/' || *b == b'\\')
 }
 
 /// 挂载点比较键：统一分隔符、去掉 Windows 的 `\\?\` verbatim 前缀、Windows 下转小写。
@@ -222,6 +250,27 @@ mod tests {
             assert_eq!(mount_key(Path::new("/data/backups")), "/data/backups");
             assert_eq!(mount_key(Path::new("/")), "/");
         }
+    }
+
+    #[test]
+    fn most_specific_mount_is_selected_regardless_of_order() {
+        let root_first = vec![("/".to_string(), 1), ("/data".to_string(), 2)];
+        assert_eq!(
+            pick_most_specific_mount("/data/backups", root_first),
+            Some(2)
+        );
+        let data_first = vec![("/data".to_string(), 2), ("/".to_string(), 1)];
+        assert_eq!(
+            pick_most_specific_mount("/data/backups", data_first),
+            Some(2)
+        );
+        // 仅前缀边界匹配：/database 不能被 /data 误匹配
+        let unrelated = vec![("/".to_string(), 1), ("/data".to_string(), 2)];
+        assert_eq!(pick_most_specific_mount("/database/x", unrelated), Some(1));
+        assert_eq!(
+            pick_most_specific_mount("/x", vec![("/data".to_string(), 2)]),
+            None
+        );
     }
 
     /// 余量放大必须单调：估计越大，要求越大（`u64::MAX` 附近不得回绕成"更小"）

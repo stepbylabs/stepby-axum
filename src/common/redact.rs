@@ -173,6 +173,35 @@ fn is_query_key_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']')
 }
 
+/// 把百分号编码的 query 键解码成原始字节（非法转义按字面字节保留）。
+fn percent_decode_key_bytes(raw: &str) -> Vec<u8> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// 查询键是否属于凭据类；按 URL 解码后比较，挡住 `access%5Ftoken` 这类编码绕过。
+fn query_key_is_sensitive(raw_key: &str) -> bool {
+    let decoded = percent_decode_key_bytes(raw_key);
+    SENSITIVE_QUERY_KEYS
+        .iter()
+        .any(|s| decoded.eq_ignore_ascii_case(s.as_bytes()))
+}
+
 /// 查询值的终止字符：空白与常见包裹符。刻意把 `)`、`,`、`;`、`}` 也算进去，
 /// 免得把 `(?token=abc)` 这类括号里的整段吃掉（过度脱敏会毁掉排障文本）。
 fn is_query_value_end(c: char) -> bool {
@@ -231,10 +260,7 @@ pub fn sanitize_telemetry_page_url(raw: &str) -> String {
             if key.is_empty() || value.is_empty() {
                 continue;
             }
-            if SENSITIVE_QUERY_KEYS
-                .iter()
-                .any(|s| key.eq_ignore_ascii_case(s))
-            {
+            if query_key_is_sensitive(key) {
                 continue;
             }
             kept.push(format!("{key}=***"));
@@ -272,9 +298,7 @@ pub fn sanitize_oper_url(raw: &str) -> String {
                 .split('&')
                 .filter(|pair| {
                     let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
-                    !SENSITIVE_QUERY_KEYS
-                        .iter()
-                        .any(|s| key.eq_ignore_ascii_case(s))
+                    !query_key_is_sensitive(key)
                 })
                 .filter(|pair| !pair.is_empty())
                 .collect();
@@ -513,6 +537,16 @@ mod tests {
         // 幂等：已脱敏的 URL 再过一次不变
         let once = sanitize_oper_url("/p?userId=5&token=x");
         assert_eq!(sanitize_oper_url(&once), once);
+        // 百分号编码的凭据键不得绕过删除（Query 解码后服务端看到的是同一凭据参数）
+        assert_eq!(
+            sanitize_oper_url("/sso/cb?access%5Ftoken=SECRET&%74oken=t2&ok=1"),
+            "/sso/cb?ok=1"
+        );
+        assert!(!sanitize_oper_url("/p?pass%77ord=pw").contains("pw"));
+        assert_eq!(
+            sanitize_telemetry_page_url("http://h/p?access%5Ftoken=SECRET&%74oken=t2&x=1"),
+            "http://h/p?x=***"
+        );
     }
 
     /// b450 缺陷本体：批量删除的 id 列表会让 oper_url 远超列宽 255。
