@@ -18,10 +18,10 @@
 //! 能力对自托管用户整块砍掉。于是这一族只用三条更窄的判据：
 //!   1. [`validate_gateway_url_static`]：scheme / 主机名 / 保留后缀同前，但地址段判据换成
 //!      [`is_never_gateway_ip`]（只封"任何真实网关都不可能在的位置"：链路本地＝云元数据端点、
-//!      [`is_never_gateway_ip`]（只封"任何真实网关都不可能在的位置"：链路本地＝云元数据端点、
 //!      未指定段，以及它们的 IPv4-mapped 形态）；
 //!   2. [`guard_gateway_url`]：再过一层 DNS（域名解析到元数据段同样拒；解析不了 ⇒ 拒）；
-//!   3. [`may_follow_redirect`]：**跳转目标**仍受同主机 + 同一套地址判据约束——前两层判的
+//!   3. [`may_follow_redirect`]：**跳转目标**仍受同主机 + 同一套地址判据约束，且只允许
+//!      保持或升级到 https（禁止 https→http 降级，防止把鉴权头/凭据明文发出去）——前两层判的
 //!      都是配置里那个 URL，而 `Location` 头是上一跳给的，那里才是凭据外流的真正出口。
 //!
 //! 三者的分工由 `the_two_scales_differ_exactly_where_designed` 钉住（"内网必须放、元数据
@@ -77,13 +77,17 @@ pub fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
 
 /// 需要阻断的 IPv6 地址段
 ///
-/// - ::/128             未指定
-/// - ::1/128            环回
-/// - ::ffff:0:0/96      IPv4 映射地址（用 as_v4 判定底层 IPv4 段）
-/// - fc00::/7           唯一本地地址 ULA
-/// - fe80::/10          链路本地
-/// - 2001:db8::/32      文档地址
-/// - ff00::/8           组播
+/// - `::/96`               未指定/环回及已废弃的 IPv4-compatible 形态
+/// - `::ffff:0:0/96`      IPv4 映射地址（用 `to_ipv4_mapped` 判定底层 IPv4 段）
+/// - `64:ff9b::/96`       NAT64 知名前缀（可把内网 IPv4 藏进 IPv6 字面量）
+/// - `64:ff9b:1::/48`     NAT64 本地使用前缀
+/// - `100::/64`            丢弃专用段
+/// - `2001::/32`           Teredo（已废弃的 IPv6 隧道）
+/// - `2002::/16`           6to4（可编码任意 IPv4）
+/// - `fc00::/7`            唯一本地地址 ULA
+/// - `fe80::/10`           链路本地
+/// - `2001:db8::/32`       文档地址
+/// - `ff00::/8`            组播
 pub fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     // IPv4 映射地址（::ffff:a.b.c.d）——直接套用 IPv4 判定，防止绕过
     if let Some(v4) = ip.to_ipv4_mapped() {
@@ -93,10 +97,23 @@ pub fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     let first16 = seg[0];
     let first32 = ((seg[0] as u32) << 16) | (seg[1] as u32);
 
+    // ::/96：含未指定、环回以及已废弃的 IPv4-compatible 地址；这些地址都不是正常的
+    // 公网 IPv6 目标，整体按非公网处理，避免 `::127.0.0.1` 一类空头变体漏过。
+    if seg[0..6].iter().all(|&s| s == 0) {
+        return true;
+    }
+    // NAT64：知名前缀 /96 与本地使用 /48 都可能把内网 IPv4 编码成 IPv6 目标。
+    if first32 == 0x0064_ff9b && (seg[2..6].iter().all(|&s| s == 0) || seg[2] == 0x0001) {
+        return true;
+    }
+
     ip.is_unspecified()          // ::
         || ip.is_loopback()      // ::1
         || (first16 & 0xfe00) == 0xfc00 // fc00::/7
         || (first16 & 0xffc0) == 0xfe80 // fe80::/10
+        || first32 == 0x0100_0000 && seg[2] == 0 && seg[3] == 0 // 100::/64
+        || first32 == 0x2001_0000 // 2001::/32 Teredo
+        || first16 == 0x2002 // 2002::/16 6to4
         || first32 == 0x20010db8 // 2001:db8::/32 文档
         || (first16 & 0xff00) == 0xff00 // ff00::/8 组播
 }
@@ -215,7 +232,7 @@ pub fn is_never_gateway_ip(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return v4.is_link_local() || v4.octets()[0] == 0;
             }
-            v6.is_unspecified() || (v6.segments()[0] & 0xfe_c0) == 0xfe80
+            v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
         }
     }
 }
@@ -280,18 +297,21 @@ pub fn first_never_gateway_ip(addrs: impl IntoIterator<Item = IpAddr>) -> Option
 /// 一个连解析都过不了的网关地址，投递必然失败，早报比让 SMTP/HTTP 挂 15s 好。
 pub async fn guard_gateway_url(url_str: &str) -> Result<(), String> {
     let parsed = validate_gateway_url_static(url_str)?;
-    let Some(host) = parsed.host_str() else {
-        return Err(pick_owned(
-            "网关地址缺少主机名".to_string(),
-            "Gateway URL is missing a host".to_string(),
-        ));
+    // IP 字面量已在静态层判完，无需解析。这里用 `parsed.host()` 而不是
+    // `host_str().parse::<IpAddr>()`：IPv6 的 host_str 带方括号，直接 parse 会失败，
+    // 从而把合法的 `http://[::1]:9000/hook` 误送进 DNS 解析并被拒。
+    let host = match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.to_owned(),
+        Some(url::Host::Ipv4(_)) | Some(url::Host::Ipv6(_)) => return Ok(()),
+        None => {
+            return Err(pick_owned(
+                "网关地址缺少主机名".to_string(),
+                "Gateway URL is missing a host".to_string(),
+            ));
+        }
     };
-    // IP 字面量已在静态层判完，无需解析
-    if host.parse::<IpAddr>().is_ok() {
-        return Ok(());
-    }
     let port = parsed.port_or_known_default().unwrap_or(443);
-    let addrs: Vec<IpAddr> = tokio::net::lookup_host((host, port))
+    let addrs: Vec<IpAddr> = tokio::net::lookup_host((host.as_str(), port))
         .await
         .map_err(|e| {
             pick_owned(
@@ -332,10 +352,19 @@ pub async fn guard_gateway_url(url_str: &str) -> Result<(), String> {
 /// 刻意**不比 origin（scheme+host+port）**，只比主机：自托管网关最常见的合法跳转是
 /// `http://gw` → `https://gw`（以及换到 TLS 端口），拿严格 origin 判它等于把这条真实
 /// 部署形态砍掉（AGENTS 项目定位）。主机不变 ⇒ 凭据不会出这台机器；跨主机才是要封的那一步。
+/// 但协议方向必须收紧：允许 `http→https` 升级与同协议跳转，**禁止 `https→http` 降级**
+/// （否则网关回一个明文 Location 就能把 Authorization / webhook 凭据发到明文链路），
+/// 也禁止跳往非 http/https 协议。
 ///
 /// 拒绝时 reqwest 把 3xx 响应**原样返回**（不是错误），因此调用方现有的
 /// `status.is_success()` 判据会把它落成可见的投递失败并留痕——不是静默降级。
 pub fn may_follow_redirect(base: &url::Url, target: &url::Url) -> bool {
+    if !ALLOWED_SCHEMES.contains(&base.scheme()) || !ALLOWED_SCHEMES.contains(&target.scheme()) {
+        return false;
+    }
+    if base.scheme() == "https" && target.scheme() != "https" {
+        return false;
+    }
     // 取不到主机名（结构上不该发生，但 url 库对某些非特殊 scheme 会给 None）⇒ 拒绝
     let (Some(b), Some(t)) = (base.host_str(), target.host_str()) else {
         return false;
@@ -354,29 +383,55 @@ pub fn may_follow_redirect(base: &url::Url, target: &url::Url) -> bool {
     }
 }
 
+/// 一批 DNS 解析结果里第一个内网/保留地址（纯函数，`validate_host_resolution` 的 DNS 层判据）。
+pub fn first_blocked_ip(addrs: impl IntoIterator<Item = IpAddr>) -> Option<IpAddr> {
+    addrs.into_iter().find(|ip| is_blocked_ip(*ip))
+}
+
 /// 动态校验：解析主机名全部 A/AAAA 地址，任一定向内网/保留地址段即拒绝
 ///
-/// 解析失败同样视为不通过（返回 Err），避免「解析失败却继续直连」绕过。
+/// 解析失败或无任何地址同样视为不通过（fail-closed），避免「解析失败却继续直连」绕过。
+/// 主机若已是 IP 字面量（含 `url::Url::host_str()` 产出的带方括号 IPv6），直接套用
+/// [`is_blocked_ip`] 判定，不再把方括号形式交给系统解析器。
 pub async fn validate_host_resolution(host: &str, port: u16) -> Result<(), String> {
-    let addrs = tokio::net::lookup_host((host, port)).await.map_err(|e| {
-        pick_owned(
-            format!("DNS 解析失败：{host}（{e}）"),
-            format!("DNS resolution failed: {host} ({e})"),
-        )
-    })?;
-
-    for sa in addrs {
-        if is_blocked_ip(sa.ip()) {
-            return Err(pick_owned(
-                format!("目标 {host} 解析到内网/保留地址 {}，已拦截", sa.ip()),
-                format!(
-                    "Target {host} resolved to internal/reserved address {}; blocked",
-                    sa.ip()
-                ),
-            ));
-        }
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = literal.parse::<IpAddr>() {
+        return if is_blocked_ip(ip) {
+            Err(pick_owned(
+                format!("目标 {host} 为内网/保留地址 {ip}，已拦截"),
+                format!("Target {host} is internal/reserved address {ip}; blocked"),
+            ))
+        } else {
+            Ok(())
+        };
     }
-    Ok(())
+
+    let addrs: Vec<IpAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| {
+            pick_owned(
+                format!("DNS 解析失败：{host}（{e}）"),
+                format!("DNS resolution failed: {host} ({e})"),
+            )
+        })?
+        .map(|sa| sa.ip())
+        .collect();
+    if addrs.is_empty() {
+        return Err(pick_owned(
+            format!("目标 {host} 未解析到任何地址"),
+            format!("Target {host} resolved to no address"),
+        ));
+    }
+    match first_blocked_ip(addrs) {
+        Some(ip) => Err(pick_owned(
+            format!("目标 {host} 解析到内网/保留地址 {ip}，已拦截"),
+            format!("Target {host} resolved to internal/reserved address {ip}; blocked"),
+        )),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -408,8 +463,32 @@ mod tests {
         assert!(is_blocked_ipv6("fd00::1".parse().unwrap()));
         assert!(is_blocked_ipv6("fe80::1".parse().unwrap()));
         assert!(is_blocked_ipv6("2001:db8::1".parse().unwrap()));
+        // b523：IPv4-compatible、NAT64、Teredo、6to4、丢弃段都不得成为 SSRF 绕过通道
+        assert!(is_blocked_ipv6("::7f00:1".parse().unwrap()));
+        assert!(is_blocked_ipv6("::a00:1".parse().unwrap()));
+        assert!(is_blocked_ipv6("64:ff9b::7f00:1".parse().unwrap()));
+        assert!(is_blocked_ipv6("64:ff9b:1::1".parse().unwrap()));
+        assert!(is_blocked_ipv6("100::1".parse().unwrap()));
+        assert!(is_blocked_ipv6("2001::1".parse().unwrap()));
+        assert!(is_blocked_ipv6("2002:7f00:1::".parse().unwrap()));
         assert!(!is_blocked_ipv6("2001:4860:4860::8888".parse().unwrap()));
         assert!(!is_blocked_ipv6("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[test]
+    fn first_blocked_ip_finds_mixed_answers_and_handles_empty() {
+        let addrs = ["8.8.8.8".parse().unwrap(), "127.0.0.1".parse().unwrap()];
+        assert_eq!(
+            first_blocked_ip(addrs),
+            Some("127.0.0.1".parse::<IpAddr>().unwrap())
+        );
+        let clean = [
+            "8.8.8.8".parse().unwrap(),
+            "2606:4700:4700::1111".parse().unwrap(),
+        ];
+        assert_eq!(first_blocked_ip(clean), None);
+        let empty: [IpAddr; 0] = [];
+        assert_eq!(first_blocked_ip(empty), None);
     }
 
     #[test]
@@ -524,6 +603,23 @@ mod tests {
         assert!(res.is_err(), "localhost 应命中环回拦截，实际 Ok: {res:?}");
     }
 
+    #[tokio::test]
+    async fn validate_host_resolution_handles_ipv6_literals_without_dns() {
+        // url::Url::host_str() 对 IPv6 返回带方括号形式；此处必须直接按字面量判定，
+        // 既不能把合法公网 IPv6 误送 DNS 导致误拒，也不能让环回/映射形态漏过。
+        assert!(
+            validate_host_resolution("[2606:4700:4700::1111]", 443)
+                .await
+                .is_ok()
+        );
+        assert!(validate_host_resolution("[::1]", 443).await.is_err());
+        assert!(
+            validate_host_resolution("[::ffff:127.0.0.1]", 443)
+                .await
+                .is_err()
+        );
+    }
+
     // ---------- B1：消息网关 / IM 机器人 WebHook 的地址守卫 ----------
 
     /// 两条尺的**分工**必须被钉住（这是本批最容易"顺手统一"的地方）：
@@ -571,6 +667,8 @@ mod tests {
         // fec0:: 属旧 site-local，已不属于 fe80::/10 ⇒ 不拦（按 RFC 4291 的 /10 边界判，
         // 这条反证专门钉住掩码写法：`(seg & 0xfe00) == 0xfe00` 之类写错会把它一并拦掉）
         assert!(!is_never_gateway_ip("fec0::1".parse().unwrap()));
+        // b523：掩码必须是 /10（0xffc0）；写成 0xfec0 会把 ff80::/10 组播误当链路本地
+        assert!(!is_never_gateway_ip("ff80::1".parse().unwrap()));
     }
 
     /// DNS 层判据本体（纯函数，不依赖解析器）：混合定向里必须揪出元数据那一条
@@ -695,6 +793,18 @@ mod tests {
         );
         assert!(guard_gateway_url("http://169.254.169.254/").await.is_err());
         assert!(guard_gateway_url("ftp://10.0.0.1/send").await.is_err());
+        // b523：IPv6 字面量必须在静态层之后直接放行，不得因 host_str 带方括号被误拒
+        assert!(guard_gateway_url("http://[::1]:9000/hook").await.is_ok());
+        assert!(
+            guard_gateway_url("http://[2606:4700:4700::1111]/send")
+                .await
+                .is_ok()
+        );
+        assert!(
+            guard_gateway_url("http://[::ffff:169.254.169.254]/send")
+                .await
+                .is_err()
+        );
         assert!(
             guard_gateway_url("https://stepby-b144-nonexistent.invalid/send")
                 .await
@@ -704,11 +814,11 @@ mod tests {
     }
 
     /// 重定向判据（本批真正的洞）：跨主机一律停，同主机（含 http→https 升级）放行，
-    /// 且跳转目标是元数据字面量时即使"主机相同"也停。
+    /// 且跳转目标是元数据字面量时即使"主机相同"也停；https→http 降级与非 http(s) 一律停。
     #[test]
     fn redirects_may_stay_on_the_same_host_only() {
         let u = |s: &str| url::Url::parse(s).unwrap();
-        // 放行：同主机换 scheme / 端口（自托管网关的合法形态）
+        // 放行：同主机换端口、同协议，以及 http→https 升级（自托管网关的合法形态）
         assert!(may_follow_redirect(
             &u("http://gw.internal/send"),
             &u("https://gw.internal/send")
@@ -721,6 +831,22 @@ mod tests {
             &u("https://oapi.dingtalk.com/robot/send"),
             &u("https://oapi.dingtalk.com/robot/send?access_token=x")
         ));
+        // 拒绝：https→http 降级会把鉴权头/凭据放到明文链路；非 http(s) 也不得跟随
+        assert!(
+            !may_follow_redirect(
+                &u("https://gw.internal/send"),
+                &u("http://gw.internal/send")
+            ),
+            "https→http 降级重定向必须停"
+        );
+        assert!(
+            !may_follow_redirect(&u("https://gw.internal/send"), &u("ftp://gw.internal/send")),
+            "非 http(s) 重定向必须停"
+        );
+        assert!(
+            !may_follow_redirect(&u("http://gw.internal/send"), &u("ftp://gw.internal/send")),
+            "非 http(s) 重定向必须停（http 起点同样）"
+        );
         // 拒绝：跨主机（凭据外流 / SSRF pivot）
         assert!(
             !may_follow_redirect(&u("https://gw.internal/send"), &u("https://evil.example/")),
