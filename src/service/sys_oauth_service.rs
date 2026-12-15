@@ -532,11 +532,9 @@ impl SysOauthService {
                 }
                 continue;
             }
-            let ok = (value.starts_with("http://") || value.starts_with("https://"))
-                && !value.chars().any(char::is_whitespace)
-                && url::Url::parse(value)
-                    .ok()
-                    .is_some_and(|u| !u.host_str().unwrap_or_default().is_empty());
+            // b524：统一走 common::url_check 的完整 HTTP(S) URL 语法判据（协议名大小写不敏感、
+            // 可解析、host 非空、端口非 0、无空白/控制字符），不再维护第二套手写判据。
+            let ok = crate::common::url_check::is_http_url(value);
             if !ok {
                 return Err(ServiceError::bad_request(&crate::tr!(
                     "error.oauth.provider_url_invalid",

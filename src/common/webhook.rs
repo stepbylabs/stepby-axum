@@ -9,27 +9,18 @@
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
-/// 出站目标地址合法性：仅接受 `http://` / `https://`（协议名大小写不敏感，两端空白自动裁剪），
-/// 且 `://` 后必须存在非空 authority（拒绝 `http://` / `https:///path` 这类无主机目标）。
+/// 出站目标地址合法性：仅接受可解析的 `http://` / `https://` 绝对 URL（协议名大小写
+/// 不敏感，两端空白自动裁剪），且 host 非空、端口非 0、无空白/控制字符。
+///
+/// b524：旧实现只切出 `://` 后的非空 authority 文本，`http://@/hook`、`http://host:abc`、
+/// `http://[::1` 这类 `url::Url` 解析不了的目标也会被当成合法配置保存，每次投递才在
+/// 网关守卫处失败。现委托 [`crate::common::url_check::is_http_url`] 做完整语法解析，
+/// 配置保存与真实投递使用同一判据。
 ///
 /// 刻意拒绝 `file:` / `ftp:` / 相对路径等——出站契约只面向"运维自己声明的 HTTP 端点"，
 /// 非 HTTP scheme 一律视为**未配置**（fail-safe，不会把本地文件当推送目标）。
 pub fn url_is_http(url: &str) -> bool {
-    let url = url.trim();
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return false;
-    }
-    let authority = rest
-        .split(|c| c == '/' || c == '?' || c == '#')
-        .next()
-        .unwrap_or("");
-    !authority.is_empty()
-        && !authority
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
+    crate::common::url_check::is_http_url(url)
 }
 
 /// HMAC-SHA256 签名（hex 小写）。未配置 `secret` 时调用方不应调用本函数。
@@ -83,8 +74,20 @@ mod tests {
             "http://#frag",
             "http://exa mple.com",
             "httpx://ops.example.com/hook",
+            // b524：旧 authority 判据放行的伪 URL，现在必须在配置校验期拒绝
+            "http://@/hook",
+            "http://:9000/hook",
+            "http://host:abc/hook",
+            "http://host:99999/hook",
+            "http://host:0/hook",
+            "http://[::1/hook",
+            "http://exa\nmple.com",
         ] {
             assert!(!url_is_http(bad), "{bad} 不应被接受为出站目标");
         }
+        assert!(
+            url_is_http("http://[::1]:9000/hook"),
+            "合法 IPv6 字面量目标必须接受"
+        );
     }
 }

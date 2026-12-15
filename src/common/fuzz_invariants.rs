@@ -238,8 +238,10 @@ fn test_clear_fields_resolve_invariants() {
 
 // ---------------- webhook::url_is_http 不变量 ----------------
 
-/// 不变量：判定恒等价于"**裁剪后**为大小写不敏感的 http/https scheme，
-/// 且 `://` 后存在非空、不含空白/控制字符的 authority"
+/// 不变量：判定恒等价于"**裁剪后**显式 `http(s)://<authority>`、可被 `url::Url`
+/// 解析、scheme 为大小写不敏感的 http/https、host 非空、端口非 0 且全串无空白/控制字符"
+/// （b524 从 authority 文本判据升格为完整 URL 语法判据，并拒绝 WHATWG 会静默改写的
+/// 无 authority 写法如 `http:///path`、`http:example.com`）。
 #[test]
 fn test_webhook_url_is_http_invariant() {
     let atoms = url_atoms();
@@ -247,23 +249,29 @@ fn test_webhook_url_is_http_invariant() {
     for _ in 0..3000 {
         let raw = random_url(&mut rng, &atoms);
         let t = raw.trim();
-        let expected = t.split_once("://").is_some_and(|(scheme, rest)| {
-            let scheme_ok =
-                scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
-            let authority = rest
-                .split(|c| c == '/' || c == '?' || c == '#')
-                .next()
-                .unwrap_or("");
-            scheme_ok
-                && !authority.is_empty()
-                && !authority
-                    .chars()
-                    .any(|c| c.is_whitespace() || c.is_control())
+        let explicit_authority = t.find(':').is_some_and(|colon| {
+            let scheme = &t[..colon];
+            (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                && t[colon + 1..]
+                    .strip_prefix("//")
+                    .is_some_and(|rest| !rest.is_empty() && !rest.starts_with(['/', '?', '#']))
         });
+        let expected = if t.is_empty()
+            || t.chars().any(|c| c.is_whitespace() || c.is_control())
+            || !explicit_authority
+        {
+            false
+        } else {
+            url::Url::parse(t).is_ok_and(|u| {
+                matches!(u.scheme(), "http" | "https")
+                    && u.host_str().is_some_and(|h| !h.is_empty())
+                    && u.port() != Some(0)
+            })
+        };
         assert_eq!(
             webhook::url_is_http(&raw),
             expected,
-            "判定必须等价于裁剪后的 http(s) 前缀 + 非空 authority：{raw:?}"
+            "判定必须等价于完整 HTTP(S) URL 语法：{raw:?}"
         );
     }
 }

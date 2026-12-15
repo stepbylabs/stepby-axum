@@ -25,12 +25,33 @@
 //!
 //! 收敛后：任何需要"把约束冲突映射成 409/400"的地方都调这里，新增方言只改一处。
 //!
-//! # 为什么判定失败是安全的
+//! # 为什么判定既要防漏判也要防误判
 //!
-//! 本函数只用于**错误归类**（把 500 降级成 409/400 并给出更准确文案），
-//! 误判的最坏后果是"该降级的没降级"——错误照常上抛成 500，不会把失败当成成功。
+//! 本函数只用于**错误归类**（把 500 降级成 409/400 并给出更准确文案）：漏判会让该降级的
+//! 冲突照常上抛成 500；误判则会把无关真故障（例如字段名/表名里恰好含 `1062` 的 SQL 错误）
+//! 说成"数据已存在"回落 400，掩盖真实故障。因此 MySQL 错误码只认带上下文边界的形态
+//! （`error 1062` / `code: 1062` / `: 1062 (` 等），不认任意子串。
 
 use sea_orm::DbErr;
+
+/// MySQL 错误码是否以**带上下文**的形式出现在错误文本中（入参已转小写）。
+///
+/// 不直接用 `contains("1062")`：`unknown column 'tag1062'`、`syntax error near 1062`
+/// 都会被误判成唯一冲突。驱动错误文本的常见形态是 `ERROR 1062 (23000): ...`、
+/// `code: 1062`、`error returned from database: 1062 (23000): ...`，只认这些锚点。
+fn has_mysql_error_code(text: &str, code: &str) -> bool {
+    [
+        format!("error {code}"),
+        format!("code {code}"),
+        format!("code: {code}"),
+        format!("errno {code}"),
+        format!("errno: {code}"),
+        format!(": {code} ("),
+        format!("({code},"),
+    ]
+    .iter()
+    .any(|needle| text.contains(needle.as_str()))
+}
 
 /// 该错误是否是**唯一约束冲突**（SQLite / MySQL / PostgreSQL 三方言）。
 ///
@@ -38,19 +59,18 @@ use sea_orm::DbErr;
 /// 驱动的原始文本，各驱动没有统一的 SQLSTATE 暴露面。子串匹配覆盖：
 /// - `unique`（SQLite `UNIQUE constraint failed`、PG `duplicate key ... unique constraint`）
 /// - `duplicate`（MySQL `Duplicate entry`、PG `duplicate key`）
-/// - `1062`（MySQL ER_DUP_ENTRY 错误码，文本被截断时仍在）
+/// - 带上下文的 MySQL `1062`（ER_DUP_ENTRY 错误码，文本被截断时仍在）
 pub fn is_unique_violation(e: &DbErr) -> bool {
-    let text = e.to_string().to_ascii_lowercase();
-    text.contains("unique") || text.contains("duplicate") || text.contains("1062")
+    text_is_unique_violation(&e.to_string())
 }
 
 /// `&str` / `String` 形态的判定（供只拿到错误文本的调用点使用，如共享态存储层
 /// 把 `redis`/`sqlx` 错误折成字符串之后）。
 ///
-/// 与 [`is_unique_violation`] 共用同一批标记子串——**不得各写一份**。
+/// 与 [`is_unique_violation`] 共用同一判据——**不得各写一份**。
 pub fn text_is_unique_violation(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
-    text.contains("unique") || text.contains("duplicate") || text.contains("1062")
+    text.contains("unique") || text.contains("duplicate") || has_mysql_error_code(&text, "1062")
 }
 
 /// 该错误是否是**外键约束冲突**（删除被引用行时）。
@@ -59,8 +79,8 @@ pub fn is_foreign_key_violation(e: &DbErr) -> bool {
     text.contains("foreign key")
         || text.contains("constraint failed: foreign")
         // MySQL ER_ROW_IS_REFERENCED_2 / ER_NO_REFERENCED_ROW_2
-        || text.contains("1451")
-        || text.contains("1452")
+        || has_mysql_error_code(&text, "1451")
+        || has_mysql_error_code(&text, "1452")
 }
 
 #[cfg(test)]
@@ -99,11 +119,50 @@ mod tests {
             "connection timed out",
             "syntax error near \"SELEC\"",
             "database is locked",
+            // b524：字段名/数据/语法错误里恰好带错误码数字，不得被当成约束冲突
+            "Unknown column 'tag1062' in 'field list'",
+            "syntax error near 1062",
+            "value 10620 out of range",
+            "Unknown column 'col1451' in 'where clause'",
         ] {
             assert!(
                 !text_is_unique_violation(s),
                 "普通错误被误判成唯一冲突（会把 500 说成 400）: {s}"
             );
+        }
+        // 带上下文的 MySQL 1062 即使没有 Duplicate entry 字样也仍要认出（截断场景）
+        for s in [
+            "error 1062 (23000): constraint failed",
+            "error returned from database: 1062 (23000)",
+            "MySQL code: 1062",
+        ] {
+            assert!(
+                text_is_unique_violation(s),
+                "带上下文的 MySQL 1062 必须被认出: {s}"
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_key_codes_require_context() {
+        for bad in [
+            "Unknown column 'col1451' in 'field list'",
+            "syntax error near 1451",
+            "syntax error near 1452",
+        ] {
+            let err = DbErr::Query(sea_orm::RuntimeErr::Internal(bad.to_string()));
+            assert!(
+                !is_foreign_key_violation(&err),
+                "普通错误被误判成外键冲突: {bad}"
+            );
+        }
+        for good in [
+            "Error 1451 (23000): Cannot delete or update a parent row",
+            "Error 1452 (23000): Cannot add or update a child row",
+            "error returned from database: 1451 (23000)",
+        ] {
+            let err = DbErr::Query(sea_orm::RuntimeErr::Internal(good.to_string()));
+            assert!(is_foreign_key_violation(&err), "外键错误码未被认出: {good}");
         }
     }
 

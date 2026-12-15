@@ -78,20 +78,23 @@ pub fn current_locale() -> &'static str {
 ///     })
 /// });
 /// ```
+/// 进入同步 locale 作用域时的 RAII 守卫：保存进入前的 thread-local 值，离开作用域
+/// （包括闭包 panic 展开）时恢复。b524：旧实现只有顺序语句清理，panic 时不会执行，
+/// `spawn_blocking` 捕获 panic 后线程回到池里仍带着上一个请求的 locale，污染后续任务。
+struct SyncLocaleGuard(Option<String>);
+
+impl Drop for SyncLocaleGuard {
+    fn drop(&mut self) {
+        SYNC_LOCALE.with(|tl| {
+            *tl.borrow_mut() = self.0.take();
+        });
+    }
+}
+
 pub fn with_locale_sync<R>(locale: &str, f: impl FnOnce() -> R) -> R {
-    // 设置 thread-local
-    SYNC_LOCALE.with(|tl| {
-        *tl.borrow_mut() = Some(locale.to_string());
-    });
-    // 执行闭包（panic 安全性由调用方保证，spawn_blocking 会捕获 panic）
-    let result = f();
-    // 清除 thread-local（即使 f() panic 也会在 drop 时清除，但 RefCell 不支持 Drop guard；
-    // 此处采用 try 用法，spawn_blocking 的 panic 会传播到 await 点，闭包内 panic 时
-    // thread-local 残留，但下次 with_locale_sync 调用会覆盖，且线程池复用不会跨请求泄漏）
-    SYNC_LOCALE.with(|tl| {
-        *tl.borrow_mut() = None;
-    });
-    result
+    let previous = SYNC_LOCALE.with(|tl| tl.borrow_mut().replace(locale.to_string()));
+    let _guard = SyncLocaleGuard(previous);
+    f()
 }
 
 /// 是否为中文（默认语言）
@@ -833,6 +836,44 @@ mod tests {
         assert_eq!(current_locale(), "zh-CN");
         assert!(is_zh());
         assert_eq!(pick("中文", "English"), "中文");
+    }
+
+    /// b524：嵌套调用离开内层时恢复外层值，而不是一律清成 None。
+    #[test]
+    fn with_locale_sync_restores_previous_locale_when_nested() {
+        let got = with_locale_sync("en-US", || {
+            assert_eq!(current_locale(), "en-US");
+            let inner = with_locale_sync("zh-CN", || current_locale());
+            assert_eq!(inner, "zh-CN");
+            current_locale()
+        });
+        assert_eq!(got, "en-US", "内层退出后必须恢复外层 en-US");
+        assert_eq!(current_locale(), "zh-CN", "外层退出后恢复默认");
+    }
+
+    /// b524：闭包 panic 展开时也必须恢复进入前的 locale，不能把本次请求的语言
+    /// 残留在复用的工作线程上污染后续请求。
+    #[test]
+    fn with_locale_sync_restores_previous_locale_on_panic() {
+        let observed_after_inner_panic = with_locale_sync("en-US", || {
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_locale_sync("zh-CN", || {
+                    assert_eq!(current_locale(), "zh-CN");
+                    panic!("模拟 spawn_blocking 闭包 panic");
+                })
+            }));
+            assert!(panicked.is_err(), "内层闭包应 panic");
+            current_locale()
+        });
+        assert_eq!(
+            observed_after_inner_panic, "en-US",
+            "内层 panic 后必须恢复外层 en-US，而不是残留 zh-CN/None"
+        );
+        assert_eq!(
+            current_locale(),
+            "zh-CN",
+            "外层退出后 thread-local 必须恢复默认"
+        );
     }
 
     #[test]

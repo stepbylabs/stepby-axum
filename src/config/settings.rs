@@ -1576,7 +1576,7 @@ impl WebauthnConfig {
     /// 生产环境请**显式配置** `rp_id`。推导值仅在"使用者未配置"时兜底，且非法时返回 `None`
     /// （fail-closed，宁可不启用也不放行错误信任锚）。
     pub fn resolved(&self, server: &ServerConfig) -> Option<ResolvedWebauthn> {
-        let origin = {
+        let raw_origin = {
             let explicit = self.origin.trim();
             if !explicit.is_empty() {
                 explicit.to_string()
@@ -1589,6 +1589,9 @@ impl WebauthnConfig {
                     .to_string()
             }
         };
+        // b524：origin 归一为浏览器 origin 序列化（去默认端口/尾斜杠、拒绝路径/查询/凭据），
+        // 避免 `https://example.com:443/` 与浏览器发送的 `https://example.com` 永久失配。
+        let origin = is_valid_webauthn_origin(&raw_origin)?;
         let rp_id = {
             let explicit = self.rp_id.trim();
             if !explicit.is_empty() {
@@ -1597,7 +1600,7 @@ impl WebauthnConfig {
                 registrable_domain_of_origin(&origin)?
             }
         };
-        if !is_valid_rp_id(&rp_id) || !is_valid_webauthn_origin(&origin) {
+        if !is_valid_rp_id(&rp_id) {
             return None;
         }
         Some(ResolvedWebauthn {
@@ -1626,16 +1629,46 @@ fn default_webauthn_state_ttl_secs() -> u64 {
     300
 }
 
-/// `rp_id` 基本合法性：非空、无 scheme/端口/路径分隔符（WebAuthn 规范要求 rp_id 为域名后缀）。
+/// `rp_id` 基本合法性：非空、无空白/控制字符、无 scheme/端口/路径分隔符/用户信息分隔符
+/// （WebAuthn 规范要求 rp_id 为域名后缀或 localhost/IP）。
 fn is_valid_rp_id(rp_id: &str) -> bool {
     let r = rp_id.trim();
-    !r.is_empty() && !r.contains('/') && !r.contains(':') && !r.contains(' ')
+    !r.is_empty()
+        && !r.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !r.contains('/')
+        && !r.contains('\\')
+        && !r.contains(':')
+        && !r.contains('@')
 }
 
-/// `origin` 基本合法性：必须是可解析的 http(s) 绝对 URL（WebAuthn 只允许 http(s)）。
-fn is_valid_webauthn_origin(origin: &str) -> bool {
-    let o = origin.trim();
-    (o.starts_with("https://") || o.starts_with("http://")) && url::Url::parse(o).is_ok()
+/// WebAuthn `origin` 基本合法性 + 规范化：必须是可解析的 http(s) 绝对 origin，
+/// 且不得携带凭据、路径、查询或片段（WebAuthn 只允许 http(s) origin）。返回浏览器
+/// `clientDataJSON.origin` 同口径的 `scheme://host[:port]`；非法返回 `None`。
+fn is_valid_webauthn_origin(origin: &str) -> Option<String> {
+    crate::common::url_check::normalized_origin(origin)
+}
+
+/// `SSO_ISSUER` 合法性（b524）：可解析的 https URL（无凭据/query/fragment），本地开发才允许
+/// `http://localhost[:port]` / `http://127.0.0.1[:port]`。
+///
+/// 旧实现用 `starts_with("http://localhost")` 判本地例外，`http://localhost.evil.com` 与
+/// `http://127.0.0.1.attacker.test` 都会绕过 HTTPS 强制要求；改为解析后按 host 精确匹配。
+fn is_valid_sso_issuer(raw: &str) -> bool {
+    let Some(parsed) = crate::common::url_check::parse_http_url(raw) else {
+        return false;
+    };
+    if parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return false;
+    }
+    match parsed.scheme() {
+        "https" => true,
+        "http" => matches!(parsed.host_str(), Some("localhost") | Some("127.0.0.1")),
+        _ => false,
+    }
 }
 
 fn registrable_domain_of_origin(origin: &str) -> Option<String> {
@@ -4018,11 +4051,9 @@ impl Settings {
                     "SSO_ENABLED=true 时必须显式配置 SSO_ISSUER（https URL），禁止按请求 Host 动态推导（可被伪造）"
                 );
             }
-            let is_local =
-                issuer.starts_with("http://localhost") || issuer.starts_with("http://127.0.0.1");
-            if !issuer.starts_with("https://") && !is_local {
+            if !is_valid_sso_issuer(issuer) {
                 anyhow::bail!(
-                    "SSO_ISSUER 必须为 https URL（OIDC 规范要求），当前: {issuer}（本地开发可用 http://localhost 或 http://127.0.0.1）"
+                    "SSO_ISSUER 必须为可解析的 https URL（OIDC 规范要求，不得带 query/fragment），当前: {issuer}（本地开发可用 http://localhost 或 http://127.0.0.1）"
                 );
             }
         }
@@ -5767,6 +5798,89 @@ mod tests {
         }
     }
 }
+#[cfg(test)]
+mod url_policy_tests {
+    use super::*;
+
+    #[test]
+    fn sso_issuer_requires_parseable_https_and_exact_local_hosts() {
+        for good in [
+            "https://idp.example.com",
+            "https://idp.example.com/realms/main",
+            "HTTPS://IDP.EXAMPLE.COM",
+            "http://localhost",
+            "http://localhost:8080/realms",
+            "http://127.0.0.1:9000",
+        ] {
+            assert!(is_valid_sso_issuer(good), "{good:?} 应接受为 SSO issuer");
+        }
+        for bad in [
+            "https://",
+            "https:///realms",
+            "https://idp.example.com?x=1",
+            "https://idp.example.com#frag",
+            "https://user:pass@idp.example.com",
+            "https://idp example.com",
+            "https://idp.example.com:0",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.attacker.test",
+            "http://localhost@evil.com",
+            "http://localhost:8080?x=1",
+            "ftp://idp.example.com",
+        ] {
+            assert!(
+                !is_valid_sso_issuer(bad),
+                "{bad:?} 不得绕过 SSO issuer 校验"
+            );
+        }
+    }
+
+    #[test]
+    fn webauthn_origin_is_normalized_to_browser_serialization() {
+        assert_eq!(
+            is_valid_webauthn_origin("https://example.com:443/").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            is_valid_webauthn_origin("http://localhost:8080").as_deref(),
+            Some("http://localhost:8080")
+        );
+        for bad in [
+            "https://example.com/app",
+            "https://example.com/?x=1",
+            "https://example.com/#frag",
+            "https://user@example.com",
+            "https://",
+        ] {
+            assert!(
+                is_valid_webauthn_origin(bad).is_none(),
+                "{bad:?} 不是合法 origin"
+            );
+        }
+    }
+
+    #[test]
+    fn rp_id_rejects_whitespace_controls_and_separators() {
+        for good in ["example.com", "localhost", "127.0.0.1", "sub.example.com"] {
+            assert!(is_valid_rp_id(good), "{good:?} 应接受为 rp_id");
+        }
+        for bad in [
+            "",
+            " ",
+            "exa mple.com",
+            "exa\tmple.com",
+            "exa\nmple.com",
+            "https://example.com",
+            "example.com:443",
+            "example.com/path",
+            "example.com\\path",
+            "user@example.com",
+        ] {
+            assert!(!is_valid_rp_id(bad), "{bad:?} 不得作为 rp_id");
+        }
+    }
+}
+
 #[cfg(test)]
 mod jwt_expire_secs_tests {
     use super::*;

@@ -3726,7 +3726,8 @@ pub fn is_valid_client_id(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// redirect_uri 校验：必须 http(s) 绝对地址；返回去空白后的列表（拒绝空/重复）
+/// redirect_uri 校验：必须可解析 http(s) 绝对地址且不得带 fragment（RFC 6749 §3.1.2）；
+/// 返回去空白后的列表（拒绝空/重复）
 fn validate_redirect_uris(list: &[String]) -> Result<Vec<String>, ServiceError> {
     let mut out: Vec<String> = Vec::with_capacity(list.len());
     for raw in list {
@@ -3734,7 +3735,10 @@ fn validate_redirect_uris(list: &[String]) -> Result<Vec<String>, ServiceError> 
         if u.is_empty() {
             continue;
         }
-        if !(u.starts_with("http://") || u.starts_with("https://")) {
+        // b524：旧实现只看 `starts_with("http://")` / `starts_with("https://")`，
+        // `https://`、`https://exa mple.com/cb`、带 fragment 的回调地址都能写库，
+        // 真实授权时才会失败或违反 RFC 6749。统一走完整语法判据。
+        if !crate::common::url_check::is_http_url_without_fragment(u) {
             return Err(ServiceError::bad_request(&crate::tr!(
                 "error.sso.redirect_uri_invalid"
             )));
@@ -3794,16 +3798,9 @@ fn validate_logo_uri(logo_uri: &Option<String>) -> Result<String, ServiceError> 
             "error.sso.logo_uri_invalid"
         )));
     }
-    if !(raw.starts_with("http://") || raw.starts_with("https://")) {
-        return Err(ServiceError::bad_request(&crate::tr!(
-            "error.sso.logo_uri_invalid"
-        )));
-    }
-    let host_ok = url::Url::parse(raw)
-        .ok()
-        .map(|u| !u.host_str().unwrap_or_default().is_empty())
-        .unwrap_or(false);
-    if !host_ok {
+    // b524：统一走完整 URL 语法判据（可解析 / host 非空 / 无空白控制符 / 端口非 0），
+    // 与 webhook、redirect_uri 等入口同口径；不再依赖大小写敏感的前缀 + 二次解析。
+    if !crate::common::url_check::is_http_url(raw) {
         return Err(ServiceError::bad_request(&crate::tr!(
             "error.sso.logo_uri_invalid"
         )));
@@ -3876,7 +3873,9 @@ fn validate_sector_identifier(input: Option<&str>) -> Result<Option<String>, Ser
                     "sector_identifier_uri must be at most 255 characters",
                 )));
             }
-            if !s.starts_with("https://") {
+            // b524：旧实现只判 `starts_with("https://")`，`https://`、带空格/非法端口的
+            // 串也能写库；改为完整 https URL 语法校验。
+            if !crate::common::url_check::is_https_url(s) {
                 return Err(ServiceError::bad_request(pick(
                     "sector_identifier_uri 必须为 https URL（OIDC 规范要求）",
                     "sector_identifier_uri must be an https URL (required by the OIDC spec)",
@@ -4459,6 +4458,61 @@ mod tests {
         assert!(validate_sector_identifier(None).unwrap().is_none());
         assert!(validate_sector_identifier(Some("http://corp.example")).is_err());
         assert!(validate_sector_identifier(Some(&"x".repeat(256))).is_err());
+        // b524：前缀正确但根本不是可解析 https URL 的输入必须拒绝
+        for bad in [
+            "https://",
+            "https:///sector",
+            "https://corp example/sector",
+            "https://corp.example:99999/sector",
+            "https://corp.example:0/sector",
+            "https://corp.example\n/sector",
+        ] {
+            assert!(
+                validate_sector_identifier(Some(bad)).is_err(),
+                "{bad:?} 必须被拒绝"
+            );
+        }
+        assert!(
+            validate_sector_identifier(Some("HTTPS://corp.example/sector"))
+                .unwrap()
+                .is_some(),
+            "协议名大小写不敏感，合法 HTTPS URL 应接受"
+        );
+    }
+
+    #[test]
+    fn logo_uri_validation() {
+        assert_eq!(validate_logo_uri(&None).unwrap(), "");
+        assert_eq!(
+            validate_logo_uri(&Some(" https://cdn.example.com/logo.png ".into())).unwrap(),
+            "https://cdn.example.com/logo.png"
+        );
+        assert!(
+            validate_logo_uri(&Some("HTTPS://cdn.example.com/logo.png".into())).is_ok(),
+            "协议名大小写不敏感"
+        );
+        for bad in [
+            "http://",
+            "https://",
+            "https:///logo.png",
+            "https://cdn example.com/logo.png",
+            "https://cdn.example.com:99999/logo.png",
+            "javascript:alert(1)",
+            "data:image/png;base64,AAAA",
+            "ftp://cdn.example.com/logo.png",
+        ] {
+            assert!(
+                validate_logo_uri(&Some(bad.into())).is_err(),
+                "{bad:?} 必须被 logo_uri 校验拒绝"
+            );
+        }
+        assert!(
+            validate_logo_uri(&Some(format!(
+                "https://cdn.example.com/{}",
+                "a".repeat(500)
+            )))
+            .is_err()
+        );
     }
 
     #[test]
@@ -4482,6 +4536,26 @@ mod tests {
         assert!(
             validate_redirect_uris(&["https://a/cb".to_string(), "https://a/cb".to_string()])
                 .is_err()
+        );
+        // b524：前缀正确但非法/带 fragment 的回调地址必须拒绝
+        for bad in [
+            "http://",
+            "https://",
+            "https:///cb",
+            "https://exa mple.com/cb",
+            "https://app.example.com:99999/cb",
+            "https://app.example.com/cb#frag",
+            "http://?x=1",
+            "http://@/cb",
+        ] {
+            assert!(
+                validate_redirect_uris(&[bad.to_string()]).is_err(),
+                "{bad:?} 必须被 redirect_uri 校验拒绝"
+            );
+        }
+        assert!(
+            validate_redirect_uris(&["HTTPS://App.Example.com/cb?x=1".to_string()]).is_ok(),
+            "协议名大小写不敏感、无 fragment 的合法回调应接受"
         );
     }
 
