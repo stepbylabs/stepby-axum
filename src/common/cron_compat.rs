@@ -14,21 +14,61 @@
 //!
 //! 归一规则（只做语义等价变换，不做"宽松接受"）：
 //! - `?` 仅当位于 day-of-month / day-of-week 字段时换成 `*`（Quartz 的 `?` 只在这两处合法）；
+//! - 带 `?` 的 Quartz 表达式里，周字段数字 `1..=7`（1=周日…7=周六）归一为
+//!   croner 语义 `0..=6`（0=周日…6=周六）；不含 `?` 的 croner 表达式保持原数字语义不变；
 //! - 单值步长 `0/N` ⇒ `*/N`；`N/M` ⇒ `N-<字段上限>/M`（Quartz 的"从 N 起每 M 一次"）。
-//!   其余字段（`*`、`a-b`、`a,b`、名字）原样保留；无法识别的形态仍交给 croner 拒绝。
+//!   周字段上限按归一后的 0..=6 取 6，年字段上限取 croner 的 5000；其余字段（`*`、
+//!   `a-b`、`a,b`、名字）原样保留；无法识别的形态仍交给 croner 拒绝。
 
 use croner::parser::{CronParser, Seconds};
 
 /// 字段上限（6/7 字段：秒 分 时 日 月 周，可带年字段）。
-fn field_max(index: usize) -> u32 {
+fn field_max(index: usize, quartz_dow: bool) -> u32 {
     match index {
         0 | 1 => 59,
         2 => 23,
         3 => 31,
         4 => 12,
-        5 | 6 => 7,
+        5 => {
+            if quartz_dow {
+                6
+            } else {
+                7
+            }
+        }
+        6 => 5000,
         _ => 0,
     }
+}
+
+/// Quartz 周字段数字（1=周日…7=周六）→ croner 数字（0=周日…6=周六）。
+///
+/// 只改写数字 token，保留列表/区间/步长/`#`/`L` 等语法结构与英文星期名；
+/// 0 和 8 以上的非法值原样留下，让 croner 的解析器继续负责拒绝。
+fn convert_quartz_dow_numbers(field: &str) -> String {
+    let chars: Vec<char> = field.chars().collect();
+    let mut out = String::with_capacity(field.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let token: String = chars[start..i].iter().collect();
+            // `#` 之后是“第几周”的序数（1..=5）、`/` 之后是步长，都不是星期数字，不能平移。
+            let value_position = start == 0 || !matches!(chars[start - 1], '#' | '/');
+            if value_position && let Ok(n @ 1..=7) = token.parse::<u32>() {
+                out.push_str(&(n - 1).to_string());
+            } else {
+                out.push_str(&token);
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// 将 Quartz/RuoYi 风格 cron 归一为 croner 可解析的等价形态。
@@ -41,6 +81,7 @@ pub fn normalize_quartz_cron(raw: &str) -> String {
     }
     // Quartz 的 `?` 只允许出现在"日/周"两字段；5 字段时位置是 2/4，6/7 字段时是 3/5。
     let (dom, dow) = if fields.len() >= 6 { (3, 5) } else { (2, 4) };
+    let quartz_dow = fields.len() >= 6 && (fields[dom] == "?" || fields[dow] == "?");
     let normalized: Vec<String> = fields
         .iter()
         .enumerate()
@@ -50,15 +91,23 @@ pub fn normalize_quartz_cron(raw: &str) -> String {
             } else {
                 (*field).to_string()
             };
+            if index == dow && quartz_dow {
+                value = convert_quartz_dow_numbers(&value);
+            }
             if let Some((start, step)) = value.split_once('/') {
                 let simple_start =
                     !start.contains('*') && !start.contains('-') && !start.contains(',');
                 let numeric_step = !step.is_empty() && step.chars().all(|c| c.is_ascii_digit());
                 if let (true, Ok(n)) = (simple_start && numeric_step, start.parse::<u32>()) {
+                    let max = field_max(index, quartz_dow);
                     if n == 0 {
                         value = format!("*/{}", step);
-                    } else if field_max(index) >= n {
-                        value = format!("{}-{}/{}", n, field_max(index), step);
+                    } else if max >= n {
+                        value = if n == max {
+                            n.to_string()
+                        } else {
+                            format!("{}-{}/{}", n, max, step)
+                        };
                     }
                 }
             }
@@ -135,8 +184,8 @@ mod tests {
         );
         assert_eq!(
             normalize_quartz_cron("0 0 0 ? * 1"),
-            "0 0 0 * * 1",
-            "day-of-month 的 ? 必须归一"
+            "0 0 0 * * 0",
+            "day-of-month 的 ? 必须归一，且 Quartz 的 1（周日）→ croner 0"
         );
         // 分钟位的 ? 不是合法 Quartz，不得被静默宽恕成 *
         assert_eq!(normalize_quartz_cron("0 ? 3 * * *"), "0 ? 3 * * *");
@@ -175,6 +224,62 @@ mod tests {
         // 调度器要求秒字段；5 字段若在解析入口被接受，会重复 b81 前的口径分裂。
         assert_eq!(normalize_quartz_cron("0 3 * * *"), "0 3 * * *");
         assert!(parse_cron("0 3 * * *").is_err());
+    }
+
+    #[test]
+    fn quartz_weekday_numbers_are_shifted_only_with_question_mark() {
+        // 前端 Crontab 组件按 Quartz 口径生成数字周字段（1=周日、2=周一…7=周六），
+        // 且日/周互斥时必有一个 `?`；这里必须转成 croner 数字，否则周一任务会跑到周二。
+        for (raw, want) in [
+            ("0 0 0 ? * 1", "0 0 0 * * 0"),
+            ("0 0 0 ? * 2", "0 0 0 * * 1"),
+            ("0 0 0 ? * 7", "0 0 0 * * 6"),
+            ("0 0 0 ? * 2-6", "0 0 0 * * 1-5"),
+            ("0 0 0 ? * 1,3,5", "0 0 0 * * 0,2,4"),
+            ("0 0 0 ? * 2#2", "0 0 0 * * 1#2"),
+            ("0 0 0 ? * 6L", "0 0 0 * * 5L"),
+            ("0 0 0 ? * 1/2", "0 0 0 * * */2"),
+            ("0 0 0 ? * 2/2", "0 0 0 * * 1-6/2"),
+            ("0 0 0 ? * 7/2", "0 0 0 * * 6"),
+            ("0 0 0 ? * MON-FRI", "0 0 0 * * MON-FRI"),
+        ] {
+            assert_eq!(normalize_quartz_cron(raw), want, "Quartz 周字段归一：{raw}");
+            assert!(parse_cron(raw).is_ok(), "归一结果必须可解析：{raw}");
+        }
+        // 不含 `?` 的 croner 表达式（如配置默认 0 0 4 * * 2，文档语义周二）不得平移。
+        assert_eq!(normalize_quartz_cron("0 0 4 * * 2"), "0 0 4 * * 2");
+    }
+
+    #[test]
+    fn quartz_weekday_semantics_match_next_occurrence() {
+        use chrono::{Datelike as _, TimeZone as _, Weekday};
+        // 2026-06-14 是周日；Quartz `2`（周一 00:00）下一次触发必须是 06-15（周一），
+        // 而不是 croner 默认语义的周二 06-16。
+        let base = chrono::Utc.with_ymd_and_hms(2026, 6, 14, 0, 0, 0).unwrap();
+        let next = parse_cron("0 0 0 ? * 2")
+            .expect("parse")
+            .find_next_occurrence(&base, false)
+            .expect("next");
+        assert_eq!(next.weekday(), Weekday::Mon);
+        assert_eq!(next.format("%Y-%m-%d").to_string(), "2026-06-15");
+    }
+
+    #[test]
+    fn quartz_year_step_is_expanded_with_croner_year_limit() {
+        assert_eq!(
+            normalize_quartz_cron("0 0 0 1 1 ? 2026/2"),
+            "0 0 0 1 1 * 2026-5000/2"
+        );
+        assert!(parse_cron("0 0 0 1 1 ? 2026/2").is_ok());
+        use chrono::TimeZone as _;
+        let base = chrono::Utc
+            .with_ymd_and_hms(2025, 12, 31, 23, 59, 59)
+            .unwrap();
+        let next = parse_cron("0 0 0 1 1 ? 2026/2")
+            .expect("parse")
+            .find_next_occurrence(&base, false)
+            .expect("next");
+        assert_eq!(next.format("%Y-%m-%d").to_string(), "2026-01-01");
     }
 
     #[test]

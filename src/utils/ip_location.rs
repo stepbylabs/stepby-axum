@@ -16,6 +16,7 @@ use serde::Deserialize;
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use crate::utils::ip::canonical_ip;
 use crate::utils::xdb_reader::XdbReader;
 
 /// mmdb 数据库中城市记录的最小化反序列化结构
@@ -184,14 +185,21 @@ impl IpLocator {
     /// - "内网IP"（内网 IP）
     /// - ""（查询失败或字段缺失）
     pub fn locate(&self, ip: &str) -> String {
+        // 先解析并归一（IPv4 映射 IPv6 → IPv4）：非法输入直接返回空；
+        // 映射地址按 IPv4 内网规则判定并走 xdb/mmdb 的 IPv4 查询路径，与 utils::ip 同口径。
+        let addr = match ip.trim().parse::<IpAddr>() {
+            Ok(a) => canonical_ip(a),
+            Err(_) => return String::new(),
+        };
         // 内网 IP 直接返回 i18n 文案
-        if is_private_ip(ip) {
+        if is_private_addr(addr) {
             return crate::tr!("error.ip_location.private_ip").to_string();
         }
+        let lookup = addr.to_string();
 
         // 1. 优先查 xdb（国内精度更高，仅支持 IPv4）
         if let Some(xdb_guard) = self.xdb_reader.load().as_ref()
-            && let Some(region) = xdb_guard.lookup_ipv4(ip)
+            && let Some(region) = xdb_guard.lookup_ipv4(&lookup)
         {
             let location = region.to_chinese_location();
             if !location.is_empty() {
@@ -205,11 +213,6 @@ impl IpLocator {
         let reader = match &*reader_guard {
             Some(r) => r,
             None => return String::new(),
-        };
-
-        let addr: IpAddr = match ip.parse() {
-            Ok(a) => a,
-            Err(_) => return String::new(),
         };
 
         // maxminddb 0.29 API：lookup() 返回 LookupResult（延迟解码），
@@ -259,14 +262,23 @@ impl IpLocator {
 /// - 100.64.0.0/10（CGNAT，运营商级 NAT，RFC 6598）
 /// - 169.254.0.0/16（链路本地 APIPA）
 /// - 127.0.0.0/8（回环）
+/// - 0.0.0.0 / ::（未指定地址，保留）
+/// - IPv4 映射 IPv6（::ffff:a.b.c.d）先归一再按 IPv4 规则判定（b521）
 /// - IPv6 回环 ::1 / 链路本地 fe80::/10 / 唯一本地 fc00::/7（ULA, RFC 4193）
 fn is_private_ip(ip: &str) -> bool {
-    let addr: IpAddr = match ip.parse() {
-        Ok(a) => a,
-        Err(_) => return false,
-    };
+    match ip.trim().parse::<IpAddr>() {
+        Ok(addr) => is_private_addr(canonical_ip(addr)),
+        Err(_) => false,
+    }
+}
+
+fn is_private_addr(addr: IpAddr) -> bool {
     match addr {
         IpAddr::V4(v4) => {
+            // 0.0.0.0（未指定）
+            if v4.is_unspecified() {
+                return true;
+            }
             let octets = v4.octets();
             // 10.0.0.0/8
             if octets[0] == 10 {
@@ -295,8 +307,8 @@ fn is_private_ip(ip: &str) -> bool {
             false
         }
         IpAddr::V6(v6) => {
-            // ::1 回环
-            if v6.is_loopback() {
+            // ::（未指定）与 ::1 回环
+            if v6.is_unspecified() || v6.is_loopback() {
                 return true;
             }
             // fe80::/10 链路本地
@@ -351,6 +363,23 @@ mod tests {
         assert!(is_private_ip("fc00::1"));
         assert!(is_private_ip("fd00::1"));
         assert!(!is_private_ip("2001:db8::1"));
+    }
+
+    #[test]
+    fn test_ipv4_mapped_ipv6_and_unspecified_follow_private_rules() {
+        // 双栈监听下 IPv4 对端可能以映射形式出现：内网映射必须得到内网判定
+        assert!(is_private_ip("::ffff:10.0.0.1"));
+        assert!(is_private_ip("::ffff:127.0.0.1"));
+        assert!(is_private_ip("::ffff:192.168.1.1"));
+        assert!(is_private_ip("::ffff:100.64.0.1"));
+        assert!(!is_private_ip("::ffff:8.8.8.8"));
+        // 未指定地址属保留范围，不查归属地
+        assert!(is_private_ip("0.0.0.0"));
+        assert!(is_private_ip("::"));
+        // 映射公网地址不得被误判为内网
+        let locator = IpLocator::new("nonexistent.mmdb");
+        assert_eq!(locator.locate("  ::ffff:10.0.0.1  "), "内网IP");
+        assert_eq!(locator.locate("::ffff:8.8.8.8"), "");
     }
 
     #[test]

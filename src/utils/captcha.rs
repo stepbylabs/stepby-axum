@@ -28,58 +28,55 @@ pub struct CaptchaResult {
 ///
 /// 已知 bug 修复：captcha 1.0 的 `add_char()` 在字体不支持某字符的 PNG 时静默跳过
 /// （`random_char_as_image` 返回 None 时 `chars.push` 不执行），导致 `add_chars(5)`
-/// 实际添加的字符数可能少于 5。修复方式：循环添加直到达到目标长度，最多重试 20 次
-/// 避免无限循环（理论上 32 字符集中全部不被字体支持才会触发）。
+/// 实际添加的字符数可能少于 5。修复方式：循环添加直到达到目标长度，最多重试 20 次；
+/// 若整轮仍不足 5 位则整张重新生成（b521），绝不向 code 补齐图片里不存在的字符。
 pub fn generate_captcha() -> CaptchaResult {
-    let mut captcha = Captcha::new();
-    captcha.set_chars(
-        &"ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-            .chars()
-            .collect::<Vec<_>>(),
-    );
+    const CHARSET: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    const TARGET_LEN: usize = 5;
+    const MAX_ROUNDS: usize = 3;
+    const MAX_RETRIES_PER_ROUND: usize = 20;
 
-    // 修复 captcha 1.0 bug：add_chars(5) 可能因字体不支持某些字符而少于 5 位
-    // 循环添加直到达到 5 位，最多重试 20 次避免无限循环
-    let target_len = 5usize;
-    let mut retries = 0;
-    while captcha.chars_as_string().len() < target_len && retries < 20 {
-        captcha.add_char();
-        retries += 1;
+    let mut fallback: Option<(String, String)> = None;
+    for _ in 0..MAX_ROUNDS {
+        let mut captcha = Captcha::new();
+        captcha.set_chars(&CHARSET.chars().collect::<Vec<_>>());
+
+        // 修复 captcha 1.0 bug：add_chars(5) 可能因字体不支持某些字符而少于 5 位
+        let mut retries = 0;
+        while captcha.chars_as_string().len() < TARGET_LEN && retries < MAX_RETRIES_PER_ROUND {
+            captcha.add_char();
+            retries += 1;
+        }
+
+        // 多重滤镜叠加，增强抗 OCR 能力
+        captcha.apply_filter(Noise::new(0.5));
+        captcha.apply_filter(Wave::new(2.0, 8.0).horizontal());
+        captcha.apply_filter(Wave::new(3.0, 6.0).vertical());
+        captcha.apply_filter(Dots::new(5).min_radius(2).max_radius(4));
+        captcha.view(
+            crate::common::constants::CAPTCHA_IMG_WIDTH,
+            crate::common::constants::CAPTCHA_IMG_HEIGHT,
+        );
+
+        let code = captcha.chars_as_string();
+        let img_base64 = captcha.as_base64().unwrap_or_default();
+        if code.len() == TARGET_LEN && !img_base64.is_empty() {
+            return CaptchaResult {
+                uuid: Uuid::new_v4().to_string(),
+                img_base64,
+                code,
+            };
+        }
+        if !code.is_empty() && !img_base64.is_empty() {
+            fallback = Some((code, img_base64));
+        }
     }
 
-    // 多重滤镜叠加，增强抗 OCR 能力
-    captcha.apply_filter(Noise::new(0.5));
-    captcha.apply_filter(Wave::new(2.0, 8.0).horizontal());
-    captcha.apply_filter(Wave::new(3.0, 6.0).vertical());
-    captcha.apply_filter(Dots::new(5).min_radius(2).max_radius(4));
-    captcha.view(
-        crate::common::constants::CAPTCHA_IMG_WIDTH,
-        crate::common::constants::CAPTCHA_IMG_HEIGHT,
-    );
-
-    let code = captcha.chars_as_string();
-    let img_base64 = captcha.as_base64().unwrap_or_default();
-    let uuid = Uuid::new_v4().to_string();
-
-    // 兜底：如果经过重试仍然不足 5 位（极端情况），用随机字符补齐
-    let code = if code.len() < target_len {
-        let charset = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-        let mut chars: Vec<char> = code.chars().collect();
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
-        while chars.len() < target_len {
-            // charset 均为 ASCII 字符，as_bytes() 索引安全且比 chars().nth() 高效
-            let bytes = charset.as_bytes();
-            let idx = rng.gen_range(0..bytes.len());
-            chars.push(char::from(bytes[idx]));
-        }
-        chars.into_iter().collect()
-    } else {
-        code
-    };
-
+    // 极端兜底（字体/编码器异常）：返回最后一轮实际渲染出的字符与图片，保持两者严格同源；
+    // 旧实现向 code 随机补字符但图片未同步渲染，用户按图片输入必然校验失败。
+    let (code, img_base64) = fallback.unwrap_or_default();
     CaptchaResult {
-        uuid,
+        uuid: Uuid::new_v4().to_string(),
         img_base64,
         code,
     }

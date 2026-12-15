@@ -11,7 +11,7 @@ use axum::http::HeaderMap;
 /// 双栈监听时 IPv4 对端会被内核表示为映射地址；不归一的话
 /// `trusted_proxies = ["10.0.0.0/8"]` / 登录黑名单 `"203.0.113.5"` 都匹配不到
 /// `::ffff:10.0.0.1` / `::ffff:203.0.113.5`，导致转发头被忽略或封禁失效。
-fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+pub(crate) fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
     match ip {
         std::net::IpAddr::V6(v6) => v6
             .to_ipv4_mapped()
