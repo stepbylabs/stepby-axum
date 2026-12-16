@@ -334,6 +334,34 @@ pub trait SharedStore: Send + Sync {
     async fn info_summary(&self) -> Result<String, StoreError>;
 }
 
+/// 从已按首个 `:` 拆分的 Redis INFO 键值对中提取当前选用数据库的键数量。
+///
+/// INFO 的 `db<N>:keys=<N>,expires=...` 行解析后键名是 `db<N>`（不含冒号），值首段是
+/// `keys=<N>`。多库实例中按编号取最小数据库，避免 `HashMap` 遍历顺序导致接口结果漂移；
+/// 键名必须为 `db` + 纯数字，`keys` 必须是非负整数，畸形行忽略。
+pub fn info_db_size(info: &std::collections::HashMap<String, String>) -> Option<i64> {
+    info.iter()
+        .filter_map(|(key, value)| {
+            let index = key.strip_prefix("db")?;
+            if index.is_empty() || !index.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let db_index = index.parse::<u32>().ok()?;
+            let keys = value
+                .split(',')
+                .next()?
+                .trim()
+                .strip_prefix("keys=")?
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|n| *n >= 0)?;
+            Some((db_index, keys))
+        })
+        .min_by_key(|(index, _)| *index)
+        .map(|(_, keys)| keys)
+}
+
 /// 模式匹配（local 档 SCAN 用）：仅支持项目实际使用的 `前缀*` / `*后缀` / `前缀*后缀` 形态
 /// （Redis 键规范如 `sso:rt:*`、`online:*`、`user_sessions:1:*`）；含多个 `*` 时按段通配。
 pub fn glob_match(pattern: &str, key: &str) -> bool {
@@ -518,6 +546,40 @@ mod tests {
             !has_binding_scan_fallback(&mutated),
             "变异：摘掉一支扫描后判据仍绿 ⇒ 锁失效"
         );
+    }
+
+    #[test]
+    fn info_db_size_reads_keys_segment_and_picks_lowest_database() {
+        let mut info = std::collections::HashMap::new();
+        info.insert("db0".to_string(), "keys=12,expires=3,avg_ttl=0".to_string());
+        info.insert(
+            "db10".to_string(),
+            "keys=999,expires=0,avg_ttl=0".to_string(),
+        );
+        info.insert("db2".to_string(), "keys=7,expires=0,avg_ttl=0".to_string());
+        // 数字编号取最小（db0），不能按字符串/哈希顺序漂移
+        assert_eq!(info_db_size(&info), Some(12));
+
+        // 缺 db0 时按数字编号选 db2，而不是按字典序选 db10
+        info.remove("db0");
+        assert_eq!(info_db_size(&info), Some(7));
+    }
+
+    #[test]
+    fn info_db_size_ignores_malformed_keys_and_non_numeric_databases() {
+        for (key, value) in [
+            ("db", "keys=1"),
+            ("db-two", "keys=2"),
+            ("database", "keys=3"),
+            ("db3", "expires=1"),
+            ("db4", "keys=abc"),
+            ("db5", "keys=-2"),
+        ] {
+            let mut info = std::collections::HashMap::new();
+            info.insert(key.to_string(), value.to_string());
+            assert_eq!(info_db_size(&info), None, "{key}={value} 不应产出键数");
+        }
+        assert_eq!(info_db_size(&std::collections::HashMap::new()), None);
     }
 
     #[test]

@@ -47,7 +47,7 @@ use crate::service::sys_oauth_service::{
     ProviderVo,
 };
 use crate::state::AppState;
-use crate::utils::ip::extract_client_ip;
+use crate::utils::ip::{extract_client_ip, trusted_forwarded_proto};
 
 /// 合作方回调成功后，浏览器落地到前端 /oauth-login 页面（Vue 路由读取 token/handoff）
 const OAUTH_LOGIN_PAGE: &str = "oauth-login";
@@ -146,7 +146,8 @@ pub async fn begin_oauth(
     Query(query): Query<AuthorizeQuery>,
     host_tenant: HostTenant,
 ) -> Result<AuthorizeResult, AppError> {
-    let (host, scheme) = base_host_scheme(&headers, peer_addr);
+    let (host, scheme) =
+        base_host_scheme(&headers, peer_addr, &state.config.server.trusted_proxies);
     // P1-2：host 归属租户随 state 落 Redis，回调侧复现同一 provider 可见范围
     let authorize_url = state
         .oauth_service
@@ -187,7 +188,8 @@ pub async fn callback(
     headers: HeaderMap,
     Query(dto): Query<crate::service::sys_oauth_service::OauthCallbackDto>,
 ) -> Result<Redirect, AppError> {
-    let (host, scheme) = base_host_scheme(&headers, peer_addr);
+    let (host, scheme) =
+        base_host_scheme(&headers, peer_addr, &state.config.server.trusted_proxies);
     let base = format!("{}://{}", scheme, host);
     let login_ip = extract_client_ip(
         &headers,
@@ -515,21 +517,23 @@ pub async fn unbind_oauth(
 
 // ==================== 辅助函数 ====================
 
-/// 计算回调 host 与 scheme（优先 X-Forwarded-*，兼容反向代理部署）
+/// 计算回调 host 与 scheme（兼容反向代理部署）
 ///
-/// - scheme：X-Forwarded-Proto 首个值；回退 http
-/// - host：Host 头；回退 peer socket
-fn base_host_scheme(headers: &HeaderMap, peer_addr: SocketAddr) -> (String, String) {
-    let scheme = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| "http".to_string());
+/// - scheme：仅当直连对端位于 `server.trusted_proxies` 时采信 `X-Forwarded-Proto`
+///   首段，并只接受 `http` / `https`，其余回退 `http`（与 SSO issuer 共用同一信任边界）；
+/// - host：Host 头（trim 后非空）；回退 peer socket。
+fn base_host_scheme(
+    headers: &HeaderMap,
+    peer_addr: SocketAddr,
+    trusted_proxies: &[String],
+) -> (String, String) {
+    let scheme = trusted_forwarded_proto(headers, peer_addr.ip(), trusted_proxies).to_string();
     let host = headers
         .get("host")
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
         .unwrap_or_else(|| peer_addr.to_string());
     (host, scheme)
 }
@@ -537,4 +541,34 @@ fn base_host_scheme(headers: &HeaderMap, peer_addr: SocketAddr) -> (String, Stri
 /// 简单 URL 编码（查询参数落库用，避免特殊字符破坏跳转地址）
 fn url_encode(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn base_host_scheme_trusts_forwarded_proto_only_from_trusted_proxy() {
+        let peer: SocketAddr = "9.9.9.9:1234".parse().unwrap();
+        let trusted = vec!["9.9.9.9".to_string()];
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("oauth.corp.com"));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+
+        let (host, scheme) = base_host_scheme(&headers, peer, &[]);
+        assert_eq!(host, "oauth.corp.com");
+        assert_eq!(scheme, "http", "不可信直连来源不得伪造 https 回调");
+
+        let (_, scheme) = base_host_scheme(&headers, peer, &trusted);
+        assert_eq!(scheme, "https", "可信反代转发的 https 必须保留");
+
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("javascript"));
+        let (_, scheme) = base_host_scheme(&headers, peer, &trusted);
+        assert_eq!(scheme, "http", "畸形协议回退 http，不得拼进跳转 URL");
+
+        headers.remove("host");
+        let (fallback_host, _) = base_host_scheme(&headers, peer, &trusted);
+        assert_eq!(fallback_host, "9.9.9.9:1234");
+    }
 }

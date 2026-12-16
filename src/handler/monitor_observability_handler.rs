@@ -256,11 +256,9 @@ pub async fn redis_stats(
         }
     }
     let get = |k: &str| map.get(k).cloned().unwrap_or_default();
-    // db0:keys=N 提取（至少覆盖 Redis 默认单库）
-    let db_size = map
-        .iter()
-        .find(|(k, _)| k.starts_with("db") && k.contains(":"))
-        .and_then(|(_, v)| v.split(',').next().map(|s| s.trim().replace("keys=", "")))
+    // db0:keys=N 提取（至少覆盖 Redis 默认单库）；多库与缓存概览共用同一份解析规则
+    let db_size = crate::shared_store::info_db_size(&map)
+        .map(|n| n.to_string())
         .unwrap_or_default();
 
     Ok(AjaxResult::success(RedisStats {

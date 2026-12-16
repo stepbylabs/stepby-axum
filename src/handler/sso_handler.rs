@@ -1246,25 +1246,16 @@ fn oidc_error_response(status: StatusCode, err: &OidcError) -> Response {
 /// 计算 base URL（scheme://host）
 ///
 /// v3 P1'-2：`X-Forwarded-Proto` 仅在 TCP 对端位于 `server.trusted_proxies` 白名单时才采信
-/// （复用 utils::ip 的可信代理范式）；不可信来源伪造该头会把 issuer 误标为 https。
+/// （复用 utils::ip 的可信代理范式与协议白名单）；不可信来源伪造该头会把 issuer 误标为 https。
 /// Host 头为 HTTP 语义必需（HTTP/1.1），直连与反代场景均以其为准。
 fn base_url(headers: &HeaderMap, peer: SocketAddr, trusted_proxies: &[String]) -> String {
-    let scheme = if crate::utils::ip::is_trusted_proxy(&peer.ip(), trusted_proxies) {
-        headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("http")
-            .to_string()
-    } else {
-        "http".to_string()
-    };
+    let scheme = crate::utils::ip::trusted_forwarded_proto(headers, peer.ip(), trusted_proxies);
     let host = headers
         .get("host")
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
         .unwrap_or_else(|| peer.to_string());
     format!("{}://{}", scheme, host)
 }

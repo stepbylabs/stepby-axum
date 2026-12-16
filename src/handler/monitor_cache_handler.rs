@@ -249,12 +249,7 @@ pub async fn get_cache(
     //    parse_redis_info 已按首个 `:` 切分，键名为 `dbN`（不含冒号），故只按前缀匹配；
     //    local 档：取 kv_entries 条目计数
     let db_size: i64 = if state.store.kind() == "redis" {
-        info.iter()
-            .find(|(k, _)| k.starts_with("db") && k[2..].chars().all(|c| c.is_ascii_digit()))
-            .and_then(|(_, v)| v.split(',').next())
-            .and_then(|s| s.trim().strip_prefix("keys="))
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0)
+        crate::shared_store::info_db_size(&info).unwrap_or(0)
     } else {
         info.get("kv_entries")
             .and_then(|v| v.parse::<i64>().ok())

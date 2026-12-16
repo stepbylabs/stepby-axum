@@ -80,6 +80,36 @@ pub fn extract_client_ip(
     peer_ip.to_string()
 }
 
+/// 解析可信代理链路下外部访问协议（`X-Forwarded-Proto`）。
+///
+/// 仅当 TCP 对端位于 `trusted_proxies` 白名单时才采信该头（与 `extract_client_ip`
+/// 共用同一个代理信任边界）；取逗号链首段并大小写归一，只接受 `http` / `https`，
+/// 空值、未知协议或不可信来源一律回退 `http`，避免将畸形值拼进回调/Issuer URL。
+pub(crate) fn trusted_forwarded_proto(
+    headers: &HeaderMap,
+    peer_ip: std::net::IpAddr,
+    trusted_proxies: &[String],
+) -> &'static str {
+    if trusted_proxies.is_empty() || !is_trusted_proxy(&peer_ip, trusted_proxies) {
+        return "http";
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .and_then(|s| {
+            if s.eq_ignore_ascii_case("https") {
+                Some("https")
+            } else if s.eq_ignore_ascii_case("http") {
+                Some("http")
+            } else {
+                None
+            }
+        })
+        .unwrap_or("http")
+}
+
 /// 判断 IP 是否在可信代理白名单内
 ///
 /// 支持格式：
@@ -255,6 +285,43 @@ mod tests {
                 "非法 XFF 链 {xff:?} 不得被部分采信"
             );
         }
+    }
+
+    #[test]
+    fn trusted_forwarded_proto_respects_trusted_proxies_and_validates_values() {
+        let trusted = vec!["10.0.0.0/8".to_string()];
+        let trusted_peer: IpAddr = "10.0.0.5".parse().unwrap();
+        let untrusted_peer: IpAddr = "192.168.1.1".parse().unwrap();
+
+        let mut headers = make_headers();
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("HTTPS, http"));
+        assert_eq!(
+            trusted_forwarded_proto(&headers, untrusted_peer, &trusted),
+            "http",
+            "不可信直连来源伪造协议头必须被忽略"
+        );
+        assert_eq!(
+            trusted_forwarded_proto(&headers, trusted_peer, &[]),
+            "http",
+            "未配置可信代理时不采信转发头"
+        );
+        assert_eq!(
+            trusted_forwarded_proto(&headers, trusted_peer, &trusted),
+            "https",
+            "可信代理的转发协议取首段并归一为小写"
+        );
+
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("ftp"));
+        assert_eq!(
+            trusted_forwarded_proto(&headers, trusted_peer, &trusted),
+            "http",
+            "未知协议不得拼进生成 URL"
+        );
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("   "));
+        assert_eq!(
+            trusted_forwarded_proto(&headers, trusted_peer, &trusted),
+            "http"
+        );
     }
 
     #[test]

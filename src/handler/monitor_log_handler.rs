@@ -59,6 +59,31 @@ fn level_matches(level_filter: &str, row_level: &str) -> bool {
     rank(row_level) >= rank(&f)
 }
 
+/// 打开待读取的日志文件：只接受常规文件，且不跟随符号链接。
+///
+/// 文件列表使用 `DirEntry::metadata`（不跟随符号链接），tail 侧此前用 `path.is_file()`
+/// 会跟随符号链接——若日志目录被放入 `app.log.YYYY-MM-DD -> /etc/passwd`，白名单文件名
+/// 校验通过却读出目录外文件。这里统一用 `symlink_metadata()` 的 file_type 判定，拒绝
+/// 符号链接与非普通文件；打开后再以文件句柄的 metadata 取大小，确保读取上界与句柄一致。
+fn open_regular_log_file(path: &std::path::Path) -> std::io::Result<(std::fs::File, u64)> {
+    let link_meta = std::fs::symlink_metadata(path)?;
+    if !link_meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "not a regular log file",
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "not a regular log file",
+        ));
+    }
+    Ok((file, meta.len()))
+}
+
 // ==================== DTO ====================
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -243,15 +268,7 @@ pub async fn tail(
                     "invalid path",
                 ));
             }
-            if !path.exists() || !path.is_file() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "not found",
-                ));
-            }
-            let size = std::fs::metadata(&path)?.len();
-
-            let mut file = std::fs::File::open(&path)?;
+            let (mut file, size) = open_regular_log_file(&path)?;
             use std::io::{Read, Seek, SeekFrom};
             // 只读取尾部 TAIL_READ_LIMIT_BYTES，防止超大文件整读内存
             let read_bytes = if size > TAIL_READ_LIMIT_BYTES {
@@ -336,6 +353,51 @@ mod tests {
         // 旧格式（app.YYYY-MM-DD.log）与 daily("app.log") 实际产物（app.log.YYYY-MM-DD）不同
         assert!(!is_valid_log_file_name("app.2026-08-18.log"));
         assert!(!is_valid_log_file_name("app.log.2026-08-18.log"));
+    }
+
+    #[test]
+    fn open_regular_log_file_accepts_file_and_rejects_non_regular_paths() {
+        let dir =
+            std::env::temp_dir().join(format!("stepby_log_tail_{}_regular", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("app.log.2026-12-16");
+        std::fs::write(&file_path, b"hello").unwrap();
+
+        let (_, size) = open_regular_log_file(&file_path).unwrap();
+        assert_eq!(size, 5);
+
+        let dir_err = open_regular_log_file(&dir).unwrap_err();
+        assert_eq!(dir_err.kind(), std::io::ErrorKind::NotFound);
+        let missing_err = open_regular_log_file(&dir.join("missing.log")).unwrap_err();
+        assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_log_file_rejects_symlink_to_outside_file() {
+        use std::os::unix::fs::symlink;
+
+        let base =
+            std::env::temp_dir().join(format!("stepby_log_tail_{}_symlink", std::process::id()));
+        let log_dir = base.join("logs");
+        let outside = base.join("outside.txt");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(&outside, b"secret").unwrap();
+        let link = log_dir.join("app.log.2026-12-16");
+        symlink(&outside, &link).unwrap();
+
+        let err = open_regular_log_file(&link).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::NotFound,
+            "符号链接必须按不存在处理，不能跟随到日志目录外的目标文件"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
