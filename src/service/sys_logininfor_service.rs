@@ -86,6 +86,15 @@ const SORTABLE_COLUMNS: &[(&str, LogininforColumn)] = &[
     ("login_time", LogininforColumn::LoginTime),
 ];
 
+/// 登录每日统计窗口上限（b557）：repository 按天回填桶，无上限会让用户可写的
+/// 报表 config `days` 触发巨量循环/内存分配，极端值还会令 `Duration::days` panic。
+pub const MAX_DAILY_STATS_DAYS: i64 = 365;
+
+/// 统计窗口归一：始终落在 1..=MAX_DAILY_STATS_DAYS（服务层最后一道防线）
+pub fn normalize_daily_stats_days(days: i64) -> i64 {
+    days.clamp(1, MAX_DAILY_STATS_DAYS)
+}
+
 /// 登录日志模块 Service
 pub struct SysLogininforService {
     logininfor_repo: SysLogininforRepository,
@@ -362,6 +371,7 @@ impl SysLogininforService {
         days: i64,
         tenant_scope: Option<i64>,
     ) -> Result<Vec<LoginDailyStat>, ServiceError> {
+        let days = normalize_daily_stats_days(days);
         let rows = self.logininfor_repo.daily_stats(days, tenant_scope).await?;
         Ok(rows
             .into_iter()
@@ -448,4 +458,21 @@ pub struct LoginDailyStat {
     pub success: i64,
     /// 失败登录次数
     pub fail: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_DAILY_STATS_DAYS, normalize_daily_stats_days};
+
+    #[test]
+    fn test_normalize_daily_stats_days() {
+        assert_eq!(normalize_daily_stats_days(0), 1);
+        assert_eq!(normalize_daily_stats_days(-30), 1);
+        assert_eq!(normalize_daily_stats_days(7), 7);
+        assert_eq!(
+            normalize_daily_stats_days(MAX_DAILY_STATS_DAYS),
+            MAX_DAILY_STATS_DAYS
+        );
+        assert_eq!(normalize_daily_stats_days(i64::MAX), MAX_DAILY_STATS_DAYS);
+    }
 }

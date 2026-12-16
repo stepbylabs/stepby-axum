@@ -420,12 +420,16 @@ fn render_report_html(report: &SysReportModel, snapshot: &Value) -> String {
 }
 
 /// 读取 config JSON 中的 days 参数（默认 DEFAULT_STAT_DAYS）
+///
+/// b557：days 来自用户可写的报表 config，必须封顶到统计窗口上限——否则
+/// `daily_stats` 按天回填桶会无界循环/分配，超大值令 `Duration::days` panic。
 fn config_days(config: &str, default: i64) -> i64 {
-    serde_json::from_str::<Value>(config)
+    let parsed = serde_json::from_str::<Value>(config)
         .ok()
         .and_then(|v| v.get("days").and_then(|d| d.as_i64()))
         .filter(|d| *d > 0)
-        .unwrap_or(default)
+        .unwrap_or(default);
+    crate::service::sys_logininfor_service::normalize_daily_stats_days(parsed)
 }
 
 // ==================== Service 实现 ====================
@@ -1919,6 +1923,12 @@ mod tests {
             DEFAULT_STAT_DAYS
         );
         assert_eq!(config_days(r#"{}"#, DEFAULT_STAT_DAYS), DEFAULT_STAT_DAYS);
+        assert_eq!(config_days(r#"{"days":365}"#, DEFAULT_STAT_DAYS), 365);
+        assert_eq!(config_days(r#"{"days":366}"#, DEFAULT_STAT_DAYS), 365);
+        assert_eq!(
+            config_days(r#"{"days":9223372036854775807}"#, DEFAULT_STAT_DAYS),
+            365
+        );
     }
 
     #[test]
