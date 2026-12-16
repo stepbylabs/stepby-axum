@@ -48,21 +48,23 @@ pub fn extract_client_ip(
 
     // 直连客户端是可信代理：从 X-Forwarded-For 链中提取真实客户端 IP
     if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        // XFF 格式: "client, proxy1, proxy2" — 从右向左跳过可信代理，取第一个不可信 IP
-        let ips: Vec<&str> = xff.split(',').map(|s| s.trim()).collect();
-        for ip_str in ips.iter().rev() {
-            if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
-                let ip = canonical_ip(ip);
-                if !is_trusted_proxy(&ip, trusted_proxies) {
+        // XFF 格式: "client, proxy1, proxy2" — 从右向左跳过可信代理，取第一个不可信 IP。
+        // 任一 token 非法（解析失败/空串）则整条链不可信：不能静默跳过坏 token 继续向左取，
+        // 否则畸形链（如 "spoof, garbage"）会被当成合法代理链而采信最左侧可伪造地址。
+        let parsed: Option<Vec<std::net::IpAddr>> = xff
+            .split(',')
+            .map(|s| s.trim().parse::<std::net::IpAddr>().ok().map(canonical_ip))
+            .collect();
+        if let Some(ips) = parsed {
+            for ip in ips.iter().rev() {
+                if !is_trusted_proxy(ip, trusted_proxies) {
                     return ip.to_string();
                 }
             }
-        }
-        // 全部是可信代理（罕见），取最左侧
-        if let Some(first) = ips.first()
-            && let Ok(ip) = first.parse::<std::net::IpAddr>()
-        {
-            return canonical_ip(ip).to_string();
+            // 全部是可信代理（罕见），取最左侧
+            if let Some(first) = ips.first() {
+                return first.to_string();
+            }
         }
     }
 
@@ -233,6 +235,26 @@ mod tests {
         // peer 不在可信代理白名单，直接返回 peer_ip
         let result = extract_client_ip(&headers, peer, &trusted);
         assert_eq!(result, "192.168.1.1");
+    }
+
+    #[test]
+    fn test_malformed_xff_chain_is_rejected_as_a_whole() {
+        let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let trusted = vec!["10.0.0.0/8".to_string()];
+        for xff in [
+            "203.0.113.5, not-an-ip",
+            "203.0.113.5, garbage, 10.0.0.1",
+            "203.0.113.5, ",
+            "",
+        ] {
+            let mut headers = make_headers();
+            headers.insert("x-forwarded-for", HeaderValue::from_str(xff).unwrap());
+            assert_eq!(
+                extract_client_ip(&headers, peer, &trusted),
+                "10.0.0.1",
+                "非法 XFF 链 {xff:?} 不得被部分采信"
+            );
+        }
     }
 
     #[test]

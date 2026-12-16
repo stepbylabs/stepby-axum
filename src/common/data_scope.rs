@@ -48,8 +48,7 @@ pub fn is_valid_data_scope(raw: &str) -> bool {
 
 /// 从 operator 的角色列表中取 `data_scope` 的最小值（最宽松者）。
 ///
-/// - 忽略 `data_scope` 为 `None` 的角色；
-/// - 忽略无法解析为 `i32` 的非法值；
+/// - 忽略 `data_scope` 为 `None`、无法解析或不在白名单中的非法值；
 /// - 所有角色均无有效 `data_scope` 时返回 `None`。
 ///
 /// 纯函数，不触碰数据库，可独立单测。
@@ -57,6 +56,7 @@ pub fn min_data_scope(roles: &[sys_role::Model]) -> Option<i32> {
     roles
         .iter()
         .filter_map(|r| r.data_scope.as_deref())
+        .filter(|s| is_valid_data_scope(s))
         .filter_map(|s| s.parse::<i32>().ok())
         .min()
 }
@@ -97,6 +97,22 @@ mod tests {
     fn test_min_data_scope_ignores_none_and_invalid() {
         let roles = vec![role(1, None), role(2, Some("x")), role(3, Some("4"))];
         assert_eq!(min_data_scope(&roles), Some(4));
+    }
+
+    #[test]
+    fn test_min_data_scope_ignores_parseable_but_non_whitelisted_values() {
+        // 0 / 负数 / 多位数 / 带符号或前导零的脏值虽然可被 i32::parse 接受，
+        // 但不在 DATA_SCOPE_VALUES 白名单内：若参与 min 会把合法宽档覆盖成更窄的兜底档。
+        for bad in ["0", "-1", "6", "9", "02", "+1", " 1", "1 "] {
+            let roles = vec![role(1, Some(bad)), role(2, Some("1"))];
+            assert_eq!(
+                min_data_scope(&roles),
+                Some(1),
+                "脏值 {bad:?} 不得覆盖合法档位 1"
+            );
+        }
+        let roles = vec![role(1, Some("0")), role(2, Some("-1")), role(3, Some("9"))];
+        assert_eq!(min_data_scope(&roles), None);
     }
 
     #[test]
