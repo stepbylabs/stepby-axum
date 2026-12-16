@@ -154,7 +154,8 @@ pub fn is_masked(s: &str) -> bool {
 /// 原值逐字符原样拼出（`123****4567`），与脱敏目标相反（b525）。
 /// 使用 char 迭代避免 UTF-8 多字节边界切片 panic（P0-New-2）
 pub fn log_mask_phone(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
+    // 与业务展示口径统一先 trim：否则首尾空白会把短串撑过阈值，fail-closed 整值掩码被绕过
+    let chars: Vec<char> = s.trim().chars().collect();
     if chars.len() <= 7 {
         return "***".to_string();
     }
@@ -166,7 +167,7 @@ pub fn log_mask_phone(s: &str) -> String {
 /// 身份证号脱敏（日志口径）：保留前 4 后 2，中间 8 位用 * 替换；不足 10 位整值 `***`。
 /// 使用 char 迭代避免 UTF-8 多字节边界切片 panic（P0-New-2）
 pub fn log_mask_idcard(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
+    let chars: Vec<char> = s.trim().chars().collect();
     if chars.len() < 10 {
         return "***".to_string();
     }
@@ -179,9 +180,10 @@ pub fn log_mask_idcard(s: &str) -> String {
 /// （P0-33 改进）。非 email 格式或本地部分为空，直接整值 `***`。
 /// 使用 char 迭代避免 UTF-8 多字节边界切片 panic
 pub fn log_mask_email(s: &str) -> String {
-    match s.find('@') {
+    let t = s.trim();
+    match t.find('@') {
         Some(at) if at > 0 => {
-            let (local, domain) = s.split_at(at);
+            let (local, domain) = t.split_at(at);
             let mut chars = local.chars();
             // 仅保留首字符，其余本地部分替换为 ***
             let head = chars.next().map(|c| c.to_string()).unwrap_or_default();
@@ -197,7 +199,7 @@ pub fn log_mask_email(s: &str) -> String {
 /// 直接把完整卡号原样返回（b525）。
 /// 使用 char 迭代避免 UTF-8 多字节边界切片 panic
 pub fn log_mask_bankcard(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
+    let chars: Vec<char> = s.trim().chars().collect();
     if chars.len() <= 8 {
         return "***".to_string();
     }
@@ -397,5 +399,20 @@ mod tests {
         // b525：恰好 8 位时原实现生成 0 个星号、原样返回完整卡号
         assert_eq!(log_mask_bankcard("12345678"), "***");
         assert_eq!(log_mask_bankcard("123456789"), "1234*6789");
+    }
+
+    /// b554：日志口径与业务口径统一先 trim。此前首尾空白把短串长度撑过阈值，
+    /// 7 位手机号/9 位身份证/8 位卡号会被原样拼进 output，整值掩码 fail-closed 被绕过。
+    #[test]
+    fn test_log_masks_trim_whitespace_before_length_gate() {
+        assert_eq!(log_mask_phone(" 1234567 "), "***");
+        assert_eq!(log_mask_phone("\t1234567\n"), "***");
+        assert_eq!(log_mask_phone(" 13812345678 "), "138****5678");
+        assert_eq!(log_mask_idcard(" 123456789 "), "***");
+        assert_eq!(log_mask_idcard(" 110101199001011234 "), "1101********34");
+        assert_eq!(log_mask_bankcard(" 12345678 "), "***");
+        assert_eq!(log_mask_bankcard(" 123456789 "), "1234*6789");
+        assert_eq!(log_mask_email(" alice@example.com "), "a***@example.com");
+        assert_eq!(log_mask_email("\t@example.com"), "***");
     }
 }

@@ -729,9 +729,12 @@ impl AppInitializer {
             tracing::warn!("启动期清扫备份目录孤儿临时文件失败（不阻断启动，下次启动重试）: {e}");
         }
 
-        // 4.3 v5-E6：运行期敏感凭据存量明文回填（幂等；CONFIG_ENC_KEY 未配置时跳过，
-        //     与 id_token_secret 迁移期 fail-open 策略一致）
+        // 4.3 v5-E6：运行期敏感凭据存量明文回填 + 密钥轮换重写（幂等；CONFIG_ENC_KEY
+        //     未配置时跳过，与 id_token_secret 迁移期 fail-open 策略一致）
         ensure_runtime_secrets_encrypted(&db, &settings.config_enc_key).await;
+        // 4.3b：Redis 持久化的 TOTP 启用密钥同标准信封加密，轮换窗口内一并重写为当前
+        //     密钥（否则清空 PREVIOUS 后 2FA 用户被锁死）；失败不阻断启动，下轮重试
+        rewrap_totp_enabled_secrets(store.as_ref(), &settings.config_enc_key).await;
 
         // G-14：注入 EncryptedString 列类型的运行时密钥（加密通用层密钥源；
         // 首写优先，重复初始化 no-op）

@@ -35,7 +35,9 @@ const TOTP_FAIL_TTL_SECS: u64 = 600;
 ///
 /// 原实现为无 TTL 永久键（SET）；trait 仅提供 `set_ex`（必带 TTL），以远超业务
 /// 生命周期（MFA 绑定的人工更换周期）的超长 TTL 等价承载，disable 时主动删除。
-const TOTP_ENABLED_TTL_SECS: u64 = 10 * 365 * 24 * 3600;
+/// `totp:enabled:{user_id}` 写入 TTL；密钥轮换回填（initialize）重写该键时须沿用同一
+/// TTL，因此模块内可见（不再只在本文件私有）。
+pub(crate) const TOTP_ENABLED_TTL_SECS: u64 = 10 * 365 * 24 * 3600;
 
 // 原子化失败计数脚本（原 TOTP_FAIL_SCRIPT：INCR + 首次 EXPIRE，防计数永不过期）
 // 已收敛为 `store.incr_with_ttl(key, ttl)`（与原脚本语义逐字等价，实现封入 shared_store）。

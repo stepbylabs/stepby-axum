@@ -136,10 +136,11 @@ impl IpLocator {
     /// # 返回
     /// 成功返回 Ok(())，失败返回 anyhow::Error
     pub fn reload(&self, mmdb_path: &str) -> anyhow::Result<()> {
+        let label = Self::file_label(mmdb_path);
         let new_reader = Reader::open_readfile(mmdb_path)
-            .map_err(|e| anyhow::anyhow!("加载 mmdb 文件 {} 失败: {}", mmdb_path, e))?;
+            .map_err(|e| anyhow::anyhow!("加载 mmdb 文件 {} 失败: {}", label, e))?;
         self.reader.store(Some(Arc::new(new_reader)));
-        tracing::info!("mmdb 文件热加载成功: {}", mmdb_path);
+        tracing::info!(file = %label, "mmdb 文件热加载成功");
         Ok(())
     }
 
@@ -421,5 +422,19 @@ mod tests {
         // reload 一个不存在的文件应失败
         let result = locator.reload("nonexistent.mmdb");
         assert!(result.is_err());
+
+        // b554：返回给管理端/日志的 reload 错误只带文件名标签，不回显绝对目录路径（C.9）
+        let err = locator
+            .reload("/secret/private/dir/GeoLite2-City.mmdb")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains("/secret/private"),
+            "错误文本不得泄露绝对路径: {err}"
+        );
+        assert!(
+            err.contains("GeoLite2-City.mmdb"),
+            "错误文本应保留文件名供定位: {err}"
+        );
     }
 }

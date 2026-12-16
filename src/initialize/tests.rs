@@ -3333,3 +3333,196 @@ mod b457_duplicate_index_tests {
         );
     }
 }
+
+/// b554：密钥轮换回填（手写敏感字段 + Redis TOTP 启用键）的回归锁。
+#[cfg(test)]
+mod b554_secret_rotation_backfill_tests {
+    use super::*;
+    use crate::shared_store::{LocalStore, SharedStore};
+    use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+
+    const ENC_KEY: &str = "b554-backfill-test-master-key-0123456789";
+
+    async fn mem_db() -> DatabaseConnection {
+        Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连")
+    }
+
+    async fn read_one(db: &DatabaseConnection, sql: &str) -> Option<String> {
+        db.query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            sql.to_string(),
+        ))
+        .await
+        .expect("查询失败")
+        .and_then(|row| row.try_get::<String>("", "v").ok())
+    }
+
+    #[tokio::test]
+    async fn manual_secret_columns_are_sealed_and_idempotent() {
+        let db = mem_db().await;
+        db.execute_unprepared(
+            "CREATE TABLE sys_config (config_id INTEGER PRIMARY KEY, config_key TEXT, config_value TEXT);
+             CREATE TABLE sys_oauth_client (sso_client_id INTEGER PRIMARY KEY, id_token_secret TEXT, rsa_private_key TEXT);
+             CREATE TABLE sys_pat (pat_id TEXT PRIMARY KEY, secret_key TEXT);",
+        )
+        .await
+        .expect("造表");
+        db.execute_unprepared(
+            "INSERT INTO sys_config (config_id, config_key, config_value) VALUES
+               (1, 'sys.ai.api_key', 'sk-plain-ai'),
+               (2, 'sys.upload.s3.secret_key', 's3-plain-secret'),
+               (3, 'ip_location.maxmind_account_id', '12345'),
+               (4, 'ip_location.maxmind_license_key', 'mm-plain-license'),
+               (5, 'sys.site.name', 'plain-non-secret');
+             INSERT INTO sys_oauth_client (sso_client_id, id_token_secret, rsa_private_key)
+               VALUES (7, 'idtoken-plain', NULL);
+             INSERT INTO sys_pat (pat_id, secret_key) VALUES
+               ('pat-text-pk', 'pat-plain-secret'),
+               ('pat-null-secret', NULL);",
+        )
+        .await
+        .expect("播种");
+
+        // 首轮：四个敏感键 + oauth 密钥 + String 主键 PAT 全封为 enc3:k1
+        ensure_runtime_secrets_encrypted(&db, ENC_KEY).await;
+
+        for (sql, expected_plain) in [
+            (
+                "SELECT config_value AS v FROM sys_config WHERE config_id = 1",
+                "sk-plain-ai",
+            ),
+            (
+                "SELECT config_value AS v FROM sys_config WHERE config_id = 2",
+                "s3-plain-secret",
+            ),
+            (
+                "SELECT config_value AS v FROM sys_config WHERE config_id = 3",
+                "12345",
+            ),
+            (
+                "SELECT config_value AS v FROM sys_config WHERE config_id = 4",
+                "mm-plain-license",
+            ),
+            (
+                "SELECT id_token_secret AS v FROM sys_oauth_client WHERE sso_client_id = 7",
+                "idtoken-plain",
+            ),
+            (
+                "SELECT secret_key AS v FROM sys_pat WHERE pat_id = 'pat-text-pk'",
+                "pat-plain-secret",
+            ),
+        ] {
+            let stored = read_one(&db, sql).await.expect("值存在");
+            assert!(
+                stored.starts_with("enc3:k1:"),
+                "该敏感列必须封为 enc3:k1: {sql} => {stored}"
+            );
+            assert_eq!(
+                crate::utils::crypto::decrypt_config_value_with_previous(&stored, ENC_KEY, None)
+                    .expect("新密钥可解"),
+                expected_plain,
+                "解密回原文不一致: {sql}"
+            );
+        }
+        // 非敏感键与 NULL 列不得被改动
+        assert_eq!(
+            read_one(
+                &db,
+                "SELECT config_value AS v FROM sys_config WHERE config_id = 5"
+            )
+            .await
+            .as_deref(),
+            Some("plain-non-secret")
+        );
+        assert!(
+            read_one(
+                &db,
+                "SELECT secret_key AS v FROM sys_pat WHERE pat_id = 'pat-null-secret'"
+            )
+            .await
+            .is_none()
+        );
+        assert!(
+            read_one(
+                &db,
+                "SELECT rsa_private_key AS v FROM sys_oauth_client WHERE sso_client_id = 7"
+            )
+            .await
+            .is_none()
+        );
+
+        // 第二轮：已是当前密钥可解的 k1，逐字节幂等不变
+        let before = read_one(
+            &db,
+            "SELECT config_value AS v FROM sys_config WHERE config_id = 1",
+        )
+        .await
+        .unwrap();
+        ensure_runtime_secrets_encrypted(&db, ENC_KEY).await;
+        let after = read_one(
+            &db,
+            "SELECT config_value AS v FROM sys_config WHERE config_id = 1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(before, after, "重复启动回填必须幂等");
+    }
+
+    #[tokio::test]
+    async fn totp_enabled_plaintext_is_sealed_and_current_k1_kept() {
+        let db = mem_db().await;
+        schema::create_shared_store_tables(&db)
+            .await
+            .expect("共享存储三表");
+        let store = LocalStore::new(db.clone());
+        store
+            .set_ex("totp:enabled:1001", "JBSWY3DPEHPK3PXP", 3600)
+            .await
+            .expect("写明文 TOTP");
+        let current = crate::utils::crypto::encrypt_config_value("CURRENT-SECRET", ENC_KEY)
+            .expect("加密当前密钥密文");
+        store
+            .set_ex("totp:enabled:1002", &current, 3600)
+            .await
+            .expect("写当前密文 TOTP");
+
+        rewrap_totp_enabled_secrets(&store, ENC_KEY).await;
+
+        let sealed = store
+            .get("totp:enabled:1001")
+            .await
+            .expect("读回")
+            .expect("键仍在");
+        assert!(sealed.starts_with("enc3:k1:"));
+        assert_eq!(
+            crate::utils::crypto::decrypt_config_value_with_previous(&sealed, ENC_KEY, None)
+                .expect("可解"),
+            "JBSWY3DPEHPK3PXP"
+        );
+        let kept = store
+            .get("totp:enabled:1002")
+            .await
+            .expect("读回")
+            .expect("键仍在");
+        assert_eq!(kept, current, "当前密钥可解的 k1 不得重复加密");
+
+        // 幂等：再次运行不改变已封密文
+        rewrap_totp_enabled_secrets(&store, ENC_KEY).await;
+        assert_eq!(
+            store.get("totp:enabled:1001").await.unwrap().unwrap(),
+            sealed
+        );
+        // 空主密钥不得动任何键（fail-open 迁移期口径）
+        store
+            .set_ex("totp:enabled:1003", "PLAINTEXT-KEEP", 3600)
+            .await
+            .unwrap();
+        rewrap_totp_enabled_secrets(&store, "").await;
+        assert_eq!(
+            store.get("totp:enabled:1003").await.unwrap().unwrap(),
+            "PLAINTEXT-KEEP"
+        );
+    }
+}

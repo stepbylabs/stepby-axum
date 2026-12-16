@@ -36,10 +36,16 @@ pub const ENCRYPTED_PREFIX_V2: &str = "enc2:";
 /// - `k1`：当前主密钥（`CONFIG_ENC_KEY`），**新写入恒用 k1**；
 /// - `k0`：轮换过渡期旧密钥（`CONFIG_ENC_KEY_PREVIOUS`，可选），仅用于解密存量。
 ///
-/// 轮换流程（零停机）：① 设 PREVIOUS=旧值、KEY=新值 → 启动（读侧 k0/k1 均可解）→
-/// ② 启动回填（v5-E6）把 `enc:`/`enc2:`/`enc3:k0` 存量统一 re-encrypt 为 `enc3:k1`
-/// → ③ 数据全部迁移后清空 PREVIOUS 重启。与 SSO client_secret 双密钥轮换
-/// （`previous_client_secret_hash`）同一套"双密钥读取期"方法论。
+/// 轮换流程（零停机）：
+/// ① 设 PREVIOUS=旧值、KEY=新值 → 启动：读侧按 `enc3:k1` 先当前密钥、失败回退旧密钥；
+///    `enc3:k0` 用旧密钥；v1/v2 信封同样先当前再回退旧密钥（**旧版本新写入的密文是
+///    `enc3:k1` + 旧密钥**，不能只机械按前缀选钥匙，否则轮换即全量解不开）；
+/// ② 启动回填（v5-E6）把 `enc:`/`enc2:`/`enc3:k0` 及仅旧密钥可解的 `enc3:k1` 统一
+///    re-encrypt 为当前密钥的 `enc3:k1`（覆盖 EncryptedString 列、sys_config 敏感键、
+///    sys_oauth_client 密钥、sys_pat.secret_key 与 Redis `totp:enabled:*`）；
+/// ③ 确认回填日志无失败后清空 PREVIOUS 重启。备份文件（SBEN1）不会自动重写，旧备份
+///    在过期/重灌前仍需保留对应旧密钥才能恢复——与数据库字段的迁移口径不同。
+/// 与 SSO client_secret 双密钥轮换（`previous_client_secret_hash`）同一套"双密钥读取期"方法论。
 pub const ENCRYPTED_PREFIX_V3: &str = "enc3:";
 
 /// 当前主密钥的 key_id（新写入恒用）
@@ -345,19 +351,74 @@ pub fn decrypt_config_value(stored_value: &str, master_key: &str) -> anyhow::Res
     decrypt_config_value_with_previous(stored_value, master_key, runtime_previous_key())
 }
 
+/// 双密钥回退解密：先用当前主密钥解，失败且配置了不同的旧密钥时再用旧密钥试一次。
+///
+/// 为什么要回退而不是只按 key_id 选钥匙：轮换前由旧密钥写入的 v3 密文 key_id 恒为
+/// `k1`（写侧只写当前代），轮换后其前缀不变但当前密钥已换新；不试旧密钥会导致升级/
+/// 轮换窗口内所有存量密文直接解密失败。旧密钥为空或与当前相同则不重复尝试；
+/// 两次都失败返回当前密钥的原始错误（不回显密钥内容）。
+fn decrypt_with_rotation_fallback(
+    master_key: &str,
+    previous: Option<&str>,
+    mut decrypt: impl FnMut(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<String> {
+    let current_err = match decrypt(master_key) {
+        Ok(plaintext) => return Ok(plaintext),
+        Err(err) => err,
+    };
+    let Some(prev) = previous.filter(|p| !p.is_empty() && *p != master_key) else {
+        return Err(current_err);
+    };
+    decrypt(prev).map_err(|prev_err| {
+        anyhow::anyhow!("{current_err}；使用轮换旧密钥回退解密也失败: {prev_err}")
+    })
+}
+
+/// 用当前主密钥与轮换旧密钥重写一条密文（启动回填/密钥轮换迁移专用）。
+///
+/// 返回：
+/// - `Ok(None)`：已是当前密钥可解密的 `enc3:k1`，无需改写（幂等跳过）；
+/// - `Ok(Some(new))`：已重写为当前密钥的 `enc3:k1` 信封，调用方应写回存储
+///   （覆盖 v1/v2 格式升级、`enc3:k0` 旧密钥信封、以及前缀同为 `k1` 但由旧密钥
+///   加密的轮换前存量）；
+/// - `Err`：带信封但两把密钥都解不开（数据损坏或旧密钥缺失），保持原值并告警。
+///
+/// 明文（不带信封前缀）不由本函数处理，调用方走 [`seal_sensitive_value`]。
+pub fn rewrap_encrypted_value_with_previous(
+    stored_value: &str,
+    master_key: &str,
+    previous: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    if master_key.is_empty() {
+        anyhow::bail!("CONFIG_ENC_KEY 未配置，无法重写密文信封");
+    }
+    if !is_encrypted(stored_value) {
+        anyhow::bail!("值不带加密信封前缀，不能按密文重写");
+    }
+    // 已是 v3:k1：只有当前密钥能解开才算"无需迁移"；轮换前旧密钥写的 k1 需回退解密后重写
+    if stored_value.starts_with(&format!("{ENCRYPTED_PREFIX_V3}{CURRENT_KEY_ID}:"))
+        && decrypt_config_value_with_previous(stored_value, master_key, None).is_ok()
+    {
+        return Ok(None);
+    }
+    let plaintext = decrypt_config_value_with_previous(stored_value, master_key, previous)?;
+    Ok(Some(encrypt_config_value(&plaintext, master_key)?))
+}
+
 /// 解密敏感配置值（显式注入轮换旧密钥——测试友好，避免 env 并行污染）
 ///
-/// 输入前缀决定解析方式：
-/// - `enc3:k1`：v3 信封（当前主密钥），`enc3:k0`：v3 信封（`previous` 提供的
-///   轮换过渡期旧密钥，`None` 则失败）；密文段格式与 v2 相同
-/// - `enc2:`：v2 信封（`salt[16] || nonce[12] || ciphertext`），使用 PBKDF2 派生的密钥解密
-/// - `enc:`：v1 信封（`nonce[12] || ciphertext`），使用无盐 SHA256 派生的密钥解密（历史数据兼容）
-/// - 无前缀：视为明文直接返回（兼容未加密的旧数据）
+/// 输入前缀决定密文格式，密钥选择统一走"当前密钥优先、旧密钥回退"（见
+/// [`decrypt_with_rotation_fallback`]）：
+/// - `enc3:k1`：当前主密钥（轮换前旧密钥写入的 k1 密文当前密钥解不开时回退 `previous`）
+/// - `enc3:k0`：`previous` 提供的轮换过渡期旧密钥，`None` 则失败
+/// - `enc2:`：v2 信封（`salt[16] || nonce[12] || ciphertext`），PBKDF2 派生（同样支持回退）
+/// - `enc:`：v1 信封（`nonce[12] || ciphertext`），无盐 SHA256 派生（历史兼容，同样支持回退）
+/// - 无前缀：仅在未配置主密钥时视为明文返回（兼容旧数据），已配置时 fail-closed 拒绝
 ///
 /// # 参数
 /// - `stored_value`：存储的值（可能带 `enc3:` / `enc2:` / `enc:` 前缀，也可能为明文）
 /// - `master_key`：当前主密钥
-/// - `previous`：轮换过渡期旧密钥（`enc3:k0` 解密用；生产路径传 [`runtime_previous_key`]，
+/// - `previous`：轮换过渡期旧密钥（生产路径传 [`runtime_previous_key`]，
 ///   即启动期从 Settings 注入的那一把）
 ///
 /// # 返回
@@ -377,28 +438,34 @@ pub fn decrypt_config_value_with_previous(
         anyhow::bail!("敏感值未加密存储（缺少 enc:/enc2:/enc3: 前缀），拒绝解密");
     }
 
-    // v3 信封（enc3:<key_id>:payload）：按 key_id 选择密钥后走 v2 密文段解析
+    // v3 信封（enc3:<key_id>:payload）：k1 当前密钥 + 旧密钥回退，k0 仅旧密钥
     if let Some(rest) = stored_value.strip_prefix(ENCRYPTED_PREFIX_V3) {
         let (key_id, b64) = rest
             .split_once(':')
             .ok_or_else(|| anyhow::anyhow!("v3 信封缺少 key_id 段"))?;
-        let envelope_master_key = match key_id {
-            CURRENT_KEY_ID => master_key,
-            PREVIOUS_KEY_ID => previous.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "v3 信封 key_id={PREVIOUS_KEY_ID}（轮换过渡期旧密钥），\
-                     但旧密钥未配置，无法解密——请恢复 config_enc_key_previous \
-                     （或环境变量 CONFIG_ENC_KEY_PREVIOUS）后重启"
-                )
-            })?,
+        return match key_id {
+            CURRENT_KEY_ID => decrypt_with_rotation_fallback(master_key, previous, |key| {
+                decrypt_v2_payload(b64, key)
+            }),
+            PREVIOUS_KEY_ID => {
+                let prev = previous.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "v3 信封 key_id={PREVIOUS_KEY_ID}（轮换过渡期旧密钥），\
+                         但旧密钥未配置，无法解密——请恢复 config_enc_key_previous \
+                         （或环境变量 CONFIG_ENC_KEY_PREVIOUS）后重启"
+                    )
+                })?;
+                decrypt_v2_payload(b64, prev)
+            }
             other => anyhow::bail!("未知的 v3 key_id: {other}"),
         };
-        return decrypt_v2_payload(b64, envelope_master_key);
     }
 
     // v2 信封（enc2:）：salt[16] || nonce[12] || ciphertext
     if let Some(b64) = stored_value.strip_prefix(ENCRYPTED_PREFIX_V2) {
-        return decrypt_v2_payload(b64, master_key);
+        return decrypt_with_rotation_fallback(master_key, previous, |key| {
+            decrypt_v2_payload(b64, key)
+        });
     }
 
     // v1 信封（enc:，历史数据兼容）：nonce[12] || ciphertext
@@ -414,14 +481,14 @@ pub fn decrypt_config_value_with_previous(
         #[allow(deprecated)]
         let nonce = Nonce::from_slice(nonce_bytes);
 
-        let key = derive_aes_key(master_key);
-        let cipher = Aes256Gcm::new(&key.into());
-
-        let plaintext = cipher
-            .decrypt(nonce, ciphertext)
-            .map_err(|e| anyhow::anyhow!("AES-GCM 解密失败（密钥错误或数据损坏）: {}", e))?;
-
-        return String::from_utf8(plaintext).map_err(|e| anyhow::anyhow!("解密后非 UTF-8: {}", e));
+        return decrypt_with_rotation_fallback(master_key, previous, |key_str| {
+            let key = derive_aes_key(key_str);
+            let cipher = Aes256Gcm::new(&key.into());
+            let plaintext = cipher
+                .decrypt(nonce, ciphertext)
+                .map_err(|e| anyhow::anyhow!("AES-GCM 解密失败（密钥错误或数据损坏）: {}", e))?;
+            String::from_utf8(plaintext).map_err(|e| anyhow::anyhow!("解密后非 UTF-8: {}", e))
+        });
     }
 
     // 前缀不匹配（理论上不可达，前面已排除非加密前缀）
@@ -588,10 +655,13 @@ pub fn decrypt_bytes_with_previous(
         other => anyhow::bail!("未知 key_id（{}），文件可能被伪造或来自未知轮换代", other),
     };
     if chosen.is_empty() {
-        anyhow::bail!(
-            "这份备份由轮换旧密钥（{}）加密，但轮换旧密钥未配置——恢复 CONFIG_ENC_KEY_PREVIOUS 后重试",
-            key_id
-        );
+        if key_id == PREVIOUS_KEY_ID {
+            anyhow::bail!(
+                "这份备份由轮换旧密钥（{}）加密，但轮换旧密钥未配置——恢复 CONFIG_ENC_KEY_PREVIOUS 后重试",
+                key_id
+            );
+        }
+        anyhow::bail!("备份解密主密钥未配置（encryption_key 为空），无法解密");
     }
 
     // salt[16] + nonce[12]：**复制成栈上拥有值**——b404 的原地解密要 `&mut blob`，
@@ -608,8 +678,6 @@ pub fn decrypt_bytes_with_previous(
         .expect("nonce 段长度已校验");
     off += NONCE_LEN;
 
-    let key = derive_aes_key_v2(chosen, &salt);
-    let cipher = Aes256Gcm::new(&key.into());
     // 密文段 = blob[off..]（尾部 16B 是 tag）。新版 aes-gcm 的 `decrypt_in_place`
     // 只做「原地解密 + 尾部 tag 校验」、**不截短 buffer**——明文长度 = 段长 - tag，
     // 截短必须显式做（roundtrip 测试钉住）。契约与旧实现一致：**返回纯明文**
@@ -619,15 +687,45 @@ pub fn decrypt_bytes_with_previous(
         anyhow::bail!("加密文件被截断（密文段不完整）");
     }
     let pt_len = ct_and_tag - TAG_LEN;
+    let try_decrypt_in_place = |key_str: &str, buf: &mut Vec<u8>| -> anyhow::Result<()> {
+        let key = derive_aes_key_v2(key_str, &salt);
+        let cipher = Aes256Gcm::new(&key.into());
+        cipher
+            .decrypt_in_place(&Nonce::from(nonce_bytes), &[], buf)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "AES-GCM 解密失败（密钥不匹配或文件损坏，GCM 认证标签校验未通过）: {}",
+                    e
+                )
+            })
+    };
+
+    // 轮换前旧备份写侧同样恒写 k1 前缀（旧密钥加密），轮换后当前密钥会解不开。
+    // 仅当确实配置了不同的旧密钥时保留一份密文副本用于双钥匙回退（正常单密钥路径仍为
+    // 单缓冲原地解密，不放大内存峰值）；两次都失败返回当前密钥的原始错误。
+    if key_id == CURRENT_KEY_ID && !previous_key.is_empty() && previous_key != master_key {
+        let original = blob.split_off(off);
+        let mut current_buf = original.clone();
+        match try_decrypt_in_place(master_key, &mut current_buf) {
+            Ok(()) => {
+                current_buf.truncate(pt_len);
+                return Ok(current_buf);
+            }
+            Err(current_err) => {
+                let mut fallback_buf = original;
+                match try_decrypt_in_place(previous_key, &mut fallback_buf) {
+                    Ok(()) => {
+                        fallback_buf.truncate(pt_len);
+                        return Ok(fallback_buf);
+                    }
+                    Err(_) => return Err(current_err),
+                }
+            }
+        }
+    }
+
     let mut plaintext = blob.split_off(off);
-    cipher
-        .decrypt_in_place(&Nonce::from(nonce_bytes), &[], &mut plaintext)
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "AES-GCM 解密失败（密钥不匹配或文件损坏，GCM 认证标签校验未通过）: {}",
-                e
-            )
-        })?;
+    try_decrypt_in_place(chosen, &mut plaintext)?;
     plaintext.truncate(pt_len);
     Ok(plaintext)
 }
@@ -760,6 +858,89 @@ mod crypto_tests {
         // ③ 未知 key_id → 拒绝
         let bad = format!("{ENCRYPTED_PREFIX_V3}k9:{payload}");
         assert!(decrypt_config_value_with_previous(&bad, current, Some(previous)).is_err());
+    }
+
+    /// b554：轮换前旧密钥写入的密文（v3 前缀仍是 k1、v2、v1）在轮换窗口内必须
+    /// 能通过 previous 回退读取；重写助手把旧 k1/k0/v2 统一迁成当前密钥的 v3:k1，
+    /// 对已经当前密钥可解的 v3:k1 幂等返回 None。
+    #[test]
+    fn test_rotation_previous_fallback_covers_old_k1_and_legacy_and_rewrap() {
+        let old = "previous-master-key-for-rotation";
+        let new = "current-master-key-for-rotation-test";
+
+        // 旧版写侧恒写 k1：旧密钥加密的 v3:k1 在新密钥单钥匙下失败，双钥匙可解
+        let old_v3 = encrypt_config_value("secret-v3-old", old).unwrap();
+        assert!(old_v3.starts_with(&format!("{ENCRYPTED_PREFIX_V3}{CURRENT_KEY_ID}:")));
+        assert!(decrypt_config_value_with_previous(&old_v3, new, None).is_err());
+        assert_eq!(
+            decrypt_config_value_with_previous(&old_v3, new, Some(old)).unwrap(),
+            "secret-v3-old"
+        );
+
+        // v1/v2 存量同样支持旧密钥回退
+        let old_v2 = encrypt_v2("secret-v2-old", old);
+        assert!(decrypt_config_value_with_previous(&old_v2, new, None).is_err());
+        assert_eq!(
+            decrypt_config_value_with_previous(&old_v2, new, Some(old)).unwrap(),
+            "secret-v2-old"
+        );
+        let old_v1 = encrypt_v1("secret-v1-old", old);
+        assert!(decrypt_config_value_with_previous(&old_v1, new, None).is_err());
+        assert_eq!(
+            decrypt_config_value_with_previous(&old_v1, new, Some(old)).unwrap(),
+            "secret-v1-old"
+        );
+
+        // 已是当前密钥可解的 k1：幂等跳过
+        let fresh = encrypt_config_value("fresh", new).unwrap();
+        assert!(
+            rewrap_encrypted_value_with_previous(&fresh, new, Some(old))
+                .unwrap()
+                .is_none()
+        );
+
+        // 旧密钥加密的 k1 → 重写为当前密钥可单钥匙解密的 k1
+        let rewrapped = rewrap_encrypted_value_with_previous(&old_v3, new, Some(old))
+            .unwrap()
+            .expect("旧 k1 应返回重写后的新密文");
+        assert!(rewrapped.starts_with(&format!("{ENCRYPTED_PREFIX_V3}{CURRENT_KEY_ID}:")));
+        assert_ne!(rewrapped, old_v3);
+        assert_eq!(
+            decrypt_config_value_with_previous(&rewrapped, new, None).unwrap(),
+            "secret-v3-old"
+        );
+
+        // k0 → 重写为新 k1
+        let k0_payload = encrypt_v2("secret-k0", old)
+            .strip_prefix(ENCRYPTED_PREFIX_V2)
+            .unwrap()
+            .to_string();
+        let k0 = format!("{ENCRYPTED_PREFIX_V3}{PREVIOUS_KEY_ID}:{k0_payload}");
+        let k0_new = rewrap_encrypted_value_with_previous(&k0, new, Some(old))
+            .unwrap()
+            .expect("k0 应返回重写后的新密文");
+        assert_eq!(
+            decrypt_config_value_with_previous(&k0_new, new, None).unwrap(),
+            "secret-k0"
+        );
+
+        // 当前密钥可解的 v2 也要迁移格式 → v3:k1
+        let v2_current = encrypt_v2("v2-to-v3", new);
+        let v2_new = rewrap_encrypted_value_with_previous(&v2_current, new, None)
+            .unwrap()
+            .expect("v2 应升级为 v3");
+        assert!(v2_new.starts_with(ENCRYPTED_PREFIX_V3));
+        assert_eq!(
+            decrypt_config_value_with_previous(&v2_new, new, None).unwrap(),
+            "v2-to-v3"
+        );
+
+        // 损坏密文/缺旧密钥：Err（保持原值，不产出伪造新值）
+        assert!(
+            rewrap_encrypted_value_with_previous("enc3:k1:not-base64!!!", new, Some(old)).is_err()
+        );
+        assert!(rewrap_encrypted_value_with_previous(&old_v3, new, None).is_err());
+        assert!(rewrap_encrypted_value_with_previous("plaintext", new, Some(old)).is_err());
     }
 
     /// 轮换旧密钥的**唯一**读取口 = 启动注入（Settings → crypto），不再是 crypto 自己读 env。
@@ -1324,6 +1505,24 @@ mod crypto_tests {
         let forged =
             encrypt_bytes_with_key_id(b"x", "k-32-chars-long-cccccccccccccc", "kX").unwrap();
         assert!(decrypt_bytes_with_previous(forged, "k-32-chars-long-cccccccccccccc", "").is_err());
+    }
+
+    /// b554：轮换前旧备份写侧同样恒写 k1（旧密钥加密），轮换后配置 previous 时必须可回退恢复。
+    #[test]
+    fn binary_file_rotation_old_k1_falls_back_to_previous() {
+        let old_key = "old-key-32-chars-long-bbbbbbbbbb";
+        let new_key = "new-key-32-chars-long-aaaaaaaaaa";
+        let old_blob = encrypt_bytes(b"old-k1-backup-content", old_key).unwrap();
+        assert!(decrypt_bytes(old_blob.clone(), new_key).is_err());
+        assert_eq!(
+            decrypt_bytes_with_previous(old_blob.clone(), new_key, old_key).unwrap(),
+            b"old-k1-backup-content"
+        );
+        assert!(decrypt_bytes_with_previous(old_blob.clone(), new_key, "").is_err());
+        assert!(
+            decrypt_bytes_with_previous(old_blob, new_key, "another-key-32-chars-long-cccccc")
+                .is_err()
+        );
     }
 
     /// 截断/伪造文件必须以明确错误失败（边界先校验，不得 panic、不得产出部分明文）。

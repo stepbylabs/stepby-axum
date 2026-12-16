@@ -541,18 +541,24 @@ pub(crate) async fn ensure_sso_consent_unique(db: &DatabaseConnection) -> anyhow
     Ok(())
 }
 
-/// v5-E6：运行期敏感凭据存量明文回填（幂等）。
+/// v5-E6：运行期敏感凭据存量明文回填 + 密钥轮换重写（幂等）。
 ///
-/// 范围（四组明文落库的敏感列，与 id_token_secret 同标准信封加密）：
+/// 范围（EncryptedString 列，与实体派生态双向对账）：
 /// - `sys_oauth_provider.client_secret`（第三方 OAuth 客户端密钥）
 /// - `sys_oauth_user.access_token` / `refresh_token`（第三方用户令牌）
 /// - `sys_msg_channel.config_json`（渠道配置，含 SMTP 凭据）
 /// - `sys_web_hook.secret`（回调 HMAC 签名密钥）
 ///
+/// 以及不在 EncryptedString 派生清单内的手写/可空敏感字段（同标准信封加密）：
+/// - `sys_config.config_value` 中的敏感键（AI api_key、S3 secret_key、MaxMind 凭据）
+/// - `sys_oauth_client.id_token_secret` / `rsa_private_key`
+/// - `sys_pat.secret_key`
+///
 /// 规则：CONFIG_ENC_KEY 未配置 → 跳过（fail-open，下次启动重试）；
-/// 值已带 `enc3:` 前缀 → 跳过（已是当前格式，幂等）；`enc2:`/`enc:` 存量 →
-/// 解密后以 v3 信封 re-encrypt（G-14 密钥轮换格式迁移，解密失败保持原值下轮重试）；
-/// 明文/空值 → `seal_sensitive_value` 加密 UPDATE（逐行，幂等：回填后即带前缀）。
+/// 明文 → `seal_sensitive_value` 加密 UPDATE；带信封但当前钥匙解不开/格式非当前
+/// （v1/v2、`enc3:k0`、轮换前旧密钥写入的 `enc3:k1`）→ 用 `previous` 旧密钥回退解密后
+/// 以当前密钥重写为 `enc3:k1`；已是当前密钥可解的 `enc3:k1` → 幂等跳过。
+/// 解密/更新失败保持原值并告警，下轮启动重试（不"修"坏数据）。
 pub(crate) async fn ensure_runtime_secrets_encrypted(db: &DatabaseConnection, enc_key: &str) {
     if enc_key.is_empty() {
         tracing::warn!("CONFIG_ENC_KEY 未配置：跳过运行期敏感凭据存量明文回填（v5-E6）");
@@ -572,6 +578,7 @@ pub(crate) async fn ensure_runtime_secrets_encrypted(db: &DatabaseConnection, en
         ("sys_web_hook", "id", "secret"),
     ];
     let backend = db.get_database_backend();
+    let previous_key = crate::utils::crypto::runtime_previous_key();
     let mut sealed_total = 0usize;
     let mut reencrypted_total = 0usize;
     for (table, pk, col) in TARGETS {
@@ -598,37 +605,27 @@ pub(crate) async fn ensure_runtime_secrets_encrypted(db: &DatabaseConnection, en
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            // G-14：已是 v3（enc3:）→ 跳过（幂等）；v1/v2（enc:/enc2:）→ unseal 后
-            // 以 v3 信封 re-encrypt（密钥轮换迁移期）；明文 → seal（enc3）
-            if val.starts_with("enc3:") {
-                continue;
-            }
-            let is_legacy = val.starts_with("enc2:") || val.starts_with("enc:");
-            let sealed = if is_legacy {
-                // 格式迁移：解出明文再重加密（解密失败=密钥不匹配/数据损坏，
-                // 保持原值不动并告警，下轮启动重试——不"修"坏数据）
-                match crate::utils::crypto::decrypt_config_value(&val, enc_key)
-                    .and_then(|plain| crate::utils::crypto::encrypt_config_value(&plain, enc_key))
-                {
-                    Ok(s) => {
-                        reencrypted_total += 1;
-                        s
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "v5-E6 存量 v1/v2 密文迁移失败（保持原值，下轮重试） {table}.{col} pk={pk_val}: {}",
-                            e
-                        );
-                        continue;
-                    }
-                }
+            // 明文 → seal（enc3:k1）；带信封 → 判断是否已是当前密钥可解的 k1，
+            // 否则用 previous 回退解密后重写（覆盖 v1/v2、k0、旧密钥 k1）
+            let was_encrypted = crate::utils::crypto::is_encrypted(&val);
+            let rewritten = if was_encrypted {
+                crate::utils::crypto::rewrap_encrypted_value_with_previous(
+                    &val,
+                    enc_key,
+                    previous_key,
+                )
             } else {
-                match crate::utils::crypto::seal_sensitive_value(&val, enc_key) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::error!("v5-E6 回填加密失败 {table}.{col} pk={pk_val}: {}", e);
-                        continue;
-                    }
+                crate::utils::crypto::seal_sensitive_value(&val, enc_key).map(Some)
+            };
+            let sealed = match rewritten {
+                Ok(Some(s)) => s,
+                Ok(None) => continue, // 已是当前密钥可解的 enc3:k1，幂等跳过
+                Err(e) => {
+                    tracing::warn!(
+                        "v5-E6 存量密文迁移失败（保持原值，下轮重试） {table}.{col} pk={pk_val}: {}",
+                        e
+                    );
+                    continue;
                 }
             };
             // 表/列/主键名取自上面的常量 TARGETS，值一律绑定：手写 `replace('\'', "''")`
@@ -649,17 +646,286 @@ pub(crate) async fn ensure_runtime_secrets_encrypted(db: &DatabaseConnection, en
                 tracing::error!("v5-E6 回填更新失败 {table}.{col} pk={pk_val}: {}", e);
                 continue;
             }
-            if !is_legacy {
+            if was_encrypted {
+                reencrypted_total += 1;
+            } else {
                 sealed_total += 1;
             }
         }
     }
+
+    // 手写加密/可空字段（实体列类型不是 EncryptedString，不能混进 TARGETS 契约数组）：
+    // 同标准信封加密，不重写的话轮换结束清空 PREVIOUS 后这些字段将永久解不开。
+    let mut stats = SecretRewrapStats::default();
+    // 1) sys_config 敏感键（键名来源：ai/s3/ip_location 配置服务硬编码）
+    let config_keys = [
+        "sys.ai.api_key",
+        "sys.upload.s3.secret_key",
+        "ip_location.maxmind_account_id",
+        "ip_location.maxmind_license_key",
+    ];
+    let placeholders: Vec<String> = (1..=config_keys.len()).map(|i| ph(backend, i)).collect();
+    let config_where = format!("AND config_key IN ({})", placeholders.join(", "));
+    let config_params: Vec<sea_orm::Value> = config_keys
+        .iter()
+        .map(|key| (*key).to_string().into())
+        .collect();
+    rewrap_secret_column(
+        db,
+        "sys_config",
+        "config_id",
+        false,
+        "config_value",
+        &config_where,
+        config_params,
+        enc_key,
+        previous_key,
+        &mut stats,
+    )
+    .await;
+    // 2) sys_oauth_client 的 id_token_secret 与可空 rsa_private_key
+    for col in ["id_token_secret", "rsa_private_key"] {
+        rewrap_secret_column(
+            db,
+            "sys_oauth_client",
+            "sso_client_id",
+            false,
+            col,
+            "",
+            Vec::new(),
+            enc_key,
+            previous_key,
+            &mut stats,
+        )
+        .await;
+    }
+    // 3) sys_pat.secret_key（主键 pat_id 是 String；可空列）
+    rewrap_secret_column(
+        db,
+        "sys_pat",
+        "pat_id",
+        true,
+        "secret_key",
+        "",
+        Vec::new(),
+        enc_key,
+        previous_key,
+        &mut stats,
+    )
+    .await;
+    sealed_total += stats.sealed;
+    reencrypted_total += stats.reencrypted;
+
     if sealed_total > 0 {
-        tracing::info!("v5-E6 已加密回填运行期敏感凭据 {sealed_total} 条（v5-E6）");
+        tracing::info!("v5-E6 已加密回填运行期敏感凭据 {sealed_total} 条");
     }
     if reencrypted_total > 0 {
         tracing::info!(
-            "G-14 密钥轮换格式迁移：v1/v2 信封已 re-encrypt 为 v3（enc3:k1）共 {reencrypted_total} 条"
+            "G-14 密钥轮换/格式迁移：存量信封已以当前密钥重写为 enc3:k1 共 {reencrypted_total} 条"
+        );
+    }
+}
+
+#[derive(Default)]
+struct SecretRewrapStats {
+    sealed: usize,
+    reencrypted: usize,
+}
+
+enum SecretPkValue {
+    Int(i64),
+    Str(String),
+}
+
+impl SecretPkValue {
+    fn label(&self) -> String {
+        match self {
+            Self::Int(v) => v.to_string(),
+            Self::Str(v) => v.clone(),
+        }
+    }
+
+    fn into_value(self) -> sea_orm::Value {
+        match self {
+            Self::Int(v) => v.into(),
+            Self::Str(v) => v.into(),
+        }
+    }
+}
+
+/// 重写单张表的一列敏感值（主键支持 i64 / String；空值与 NULL 行跳过）。
+///
+/// `extra_where` 以 ` AND ...` 开头，参数占位符由调用方按后端编号并用 `params` 绑定。
+/// 表/列/主键名仅来自本文件内硬编码常量，值一律参数绑定。
+#[allow(clippy::too_many_arguments)]
+async fn rewrap_secret_column(
+    db: &DatabaseConnection,
+    table: &str,
+    pk_col: &str,
+    pk_is_text: bool,
+    val_col: &str,
+    extra_where: &str,
+    params: Vec<sea_orm::Value>,
+    enc_key: &str,
+    previous_key: Option<&str>,
+    stats: &mut SecretRewrapStats,
+) {
+    let backend = db.get_database_backend();
+    let select_sql = format!(
+        "SELECT {pk_col} AS pk, {val_col} AS val FROM {table} \
+         WHERE {val_col} IS NOT NULL AND {val_col} != '' {extra_where}"
+    );
+    let rows = match db
+        .query_all_raw(Statement::from_sql_and_values(
+            backend,
+            select_sql.as_str(),
+            params,
+        ))
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(
+                "v5-E6 敏感列重写读取 {table}.{val_col} 失败（跳过，可能为极旧库缺列）: {}",
+                e
+            );
+            return;
+        }
+    };
+    for row in rows {
+        let pk = if pk_is_text {
+            match row.try_get::<String>("", "pk") {
+                Ok(v) => SecretPkValue::Str(v),
+                Err(_) => continue,
+            }
+        } else {
+            match row.try_get::<i64>("", "pk") {
+                Ok(v) => SecretPkValue::Int(v),
+                Err(_) => continue,
+            }
+        };
+        let val = match row.try_get::<String>("", "val") {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let pk_label = pk.label();
+        let was_encrypted = crate::utils::crypto::is_encrypted(&val);
+        let rewritten = if was_encrypted {
+            crate::utils::crypto::rewrap_encrypted_value_with_previous(&val, enc_key, previous_key)
+        } else {
+            crate::utils::crypto::seal_sensitive_value(&val, enc_key).map(Some)
+        };
+        let new_val = match rewritten {
+            Ok(Some(v)) => v,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(
+                    "v5-E6 敏感列重写失败（保持原值，下轮重试） {table}.{val_col} pk={pk_label}: {}",
+                    e
+                );
+                continue;
+            }
+        };
+        let update_sql = format!(
+            "UPDATE {table} SET {val_col} = {} WHERE {pk_col} = {}",
+            ph(backend, 1),
+            ph(backend, 2)
+        );
+        if let Err(e) = db
+            .execute_raw(Statement::from_sql_and_values(
+                backend,
+                update_sql.as_str(),
+                [new_val.into(), pk.into_value()],
+            ))
+            .await
+        {
+            tracing::error!(
+                "v5-E6 敏感列重写更新失败 {table}.{val_col} pk={pk_label}: {}",
+                e
+            );
+            continue;
+        }
+        if was_encrypted {
+            stats.reencrypted += 1;
+        } else {
+            stats.sealed += 1;
+        }
+    }
+}
+
+/// 密钥轮换回填：Redis 中持久化的 TOTP 启用密钥（`totp:enabled:{user_id}`，10 年 TTL）
+/// 与数据库列同标准信封加密，轮换后必须迁移为当前密钥的 `enc3:k1`，否则清空
+/// PREVIOUS 后 2FA 用户会被锁死。幂等：当前密钥可解的 k1 跳过；写回失败保留旧值并告警。
+/// 待验证的 `totp:pending:*` 仅 600s TTL，靠读取回退自然过期，不在重写范围。
+pub(crate) async fn rewrap_totp_enabled_secrets(store: &dyn SharedStore, enc_key: &str) {
+    if enc_key.is_empty() {
+        return;
+    }
+    let keys = match store.scan("totp:enabled:*", None).await {
+        Ok(keys) => keys,
+        Err(e) => {
+            tracing::warn!(
+                "v5-E6 TOTP 启用密钥重写扫描失败（跳过，下轮启动重试）: {}",
+                e
+            );
+            return;
+        }
+    };
+    let previous_key = crate::utils::crypto::runtime_previous_key();
+    let mut reencrypted = 0usize;
+    let mut sealed = 0usize;
+    for key in keys {
+        let val = match store.get(&key).await {
+            Ok(Some(v)) => v,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!("v5-E6 TOTP 启用密钥读取失败（跳过） key={key}: {}", e);
+                continue;
+            }
+        };
+        // 旧版无密钥迁移期可能落过明文：同数据库列口径补 seal；带信封则判断当前钥匙是否
+        // 可解，解不开/格式旧则用 previous 回退后重写为当前密钥的 enc3:k1。
+        let was_encrypted = crate::utils::crypto::is_encrypted(&val);
+        let rewritten = if was_encrypted {
+            crate::utils::crypto::rewrap_encrypted_value_with_previous(&val, enc_key, previous_key)
+        } else {
+            crate::utils::crypto::seal_sensitive_value(&val, enc_key).map(Some)
+        };
+        match rewritten {
+            Ok(None) => continue,
+            Ok(Some(new_val)) => {
+                if new_val == val {
+                    continue;
+                }
+                if let Err(e) = store
+                    .set_ex(
+                        &key,
+                        &new_val,
+                        crate::handler::totp_handler::TOTP_ENABLED_TTL_SECS,
+                    )
+                    .await
+                {
+                    // 保留旧值，下轮启动重试（旧值仍在读侧回退窗口内可解）
+                    tracing::warn!("v5-E6 TOTP 启用密钥写回失败（保留旧值） key={key}: {}", e);
+                    continue;
+                }
+                if was_encrypted {
+                    reencrypted += 1;
+                } else {
+                    sealed += 1;
+                }
+            }
+            Err(e) => {
+                tracing::warn!("v5-E6 TOTP 启用密钥重写失败（保持原值） key={key}: {}", e);
+            }
+        }
+    }
+    if sealed > 0 {
+        tracing::info!("v5-E6 TOTP 启用密钥已加密回填 {sealed} 条（旧明文）");
+    }
+    if reencrypted > 0 {
+        tracing::info!(
+            "G-14 密钥轮换/格式迁移：Redis TOTP 启用密钥已重写为 enc3:k1 共 {reencrypted} 条"
         );
     }
 }

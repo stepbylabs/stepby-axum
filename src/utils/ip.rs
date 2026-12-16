@@ -46,8 +46,23 @@ pub fn extract_client_ip(
         return peer_ip.to_string();
     }
 
-    // 直连客户端是可信代理：从 X-Forwarded-For 链中提取真实客户端 IP
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+    // 直连客户端是可信代理：从 X-Forwarded-For 链中提取真实客户端 IP。
+    // 同名头可有多行（HTTP 语义等价于按出现顺序逗号拼接）：只读第一行会忽略可信代理
+    // 后续追加的真实客户端/代理链，从而采信第一行里客户端伪造的地址；任一行非 UTF-8 或
+    // 任一 token 非法都整链 fail-closed。
+    let mut xff_lines: Vec<&str> = Vec::new();
+    let mut xff_has_invalid_utf8 = false;
+    for value in headers.get_all("x-forwarded-for") {
+        match value.to_str() {
+            Ok(line) => xff_lines.push(line),
+            Err(_) => {
+                xff_has_invalid_utf8 = true;
+                break;
+            }
+        }
+    }
+    if !xff_has_invalid_utf8 && !xff_lines.is_empty() {
+        let xff = xff_lines.join(",");
         // XFF 格式: "client, proxy1, proxy2" — 从右向左跳过可信代理，取第一个不可信 IP。
         // 任一 token 非法（解析失败/空串）则整条链不可信：不能静默跳过坏 token 继续向左取，
         // 否则畸形链（如 "spoof, garbage"）会被当成合法代理链而采信最左侧可伪造地址。
@@ -93,10 +108,18 @@ pub(crate) fn trusted_forwarded_proto(
     if trusted_proxies.is_empty() || !is_trusted_proxy(&peer_ip, trusted_proxies) {
         return "http";
     }
-    headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
+    let mut proto_lines: Vec<&str> = Vec::new();
+    for value in headers.get_all("x-forwarded-proto") {
+        match value.to_str() {
+            Ok(line) => proto_lines.push(line),
+            // 任一同名头非 UTF-8：整链不可信，避免忽略后续由代理追加的值
+            Err(_) => return "http",
+        }
+    }
+    let joined = proto_lines.join(",");
+    joined
+        .split(',')
+        .next()
         .map(str::trim)
         .and_then(|s| {
             if s.eq_ignore_ascii_case("https") {
@@ -322,6 +345,52 @@ mod tests {
             trusted_forwarded_proto(&headers, trusted_peer, &trusted),
             "http"
         );
+
+        // 同名多行：第一行合法但后续行不可解析为文本时必须整链 fail-closed，
+        // 不能像旧实现那样只读第一行而忽略代理追加的后续值。
+        let mut multi = HeaderMap::new();
+        multi.append("x-forwarded-proto", HeaderValue::from_static("https"));
+        multi.append(
+            "x-forwarded-proto",
+            HeaderValue::from_bytes(&[0xff]).unwrap(),
+        );
+        assert_eq!(
+            trusted_forwarded_proto(&multi, trusted_peer, &trusted),
+            "http"
+        );
+    }
+
+    /// b554：同名 X-Forwarded-For 多行（RFC 语义等价逗号拼接）——旧实现只看第一行，
+    /// 客户端伪造的第一行会绕过可信代理追加在第二行的真实客户端地址。
+    #[test]
+    fn test_multi_header_xff_is_combined_and_validated_as_a_whole() {
+        let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let trusted = vec!["10.0.0.0/8".to_string()];
+
+        // 客户端伪造第一行，可信代理把真实客户端与自身追加在第二行
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        headers.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.5, 10.0.0.2"),
+        );
+        assert_eq!(
+            extract_client_ip(&headers, peer, &trusted),
+            "203.0.113.5",
+            "必须合并所有同名头并从右向左跳过可信代理，不得采信第一行伪造值"
+        );
+
+        // 第二行含畸形 token：整条链拒绝，回退 peer（不得只解析第一行合理链）
+        let mut malformed = HeaderMap::new();
+        malformed.append("x-forwarded-for", HeaderValue::from_static("203.0.113.5"));
+        malformed.append("x-forwarded-for", HeaderValue::from_static("garbage"));
+        assert_eq!(extract_client_ip(&malformed, peer, &trusted), "10.0.0.1");
+
+        // 第二行非 UTF-8：整链拒绝，回退 peer
+        let mut non_utf8 = HeaderMap::new();
+        non_utf8.append("x-forwarded-for", HeaderValue::from_static("203.0.113.5"));
+        non_utf8.append("x-forwarded-for", HeaderValue::from_bytes(&[0xff]).unwrap());
+        assert_eq!(extract_client_ip(&non_utf8, peer, &trusted), "10.0.0.1");
     }
 
     #[test]

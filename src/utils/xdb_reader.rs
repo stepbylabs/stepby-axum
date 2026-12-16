@@ -104,6 +104,15 @@ pub struct XdbReader {
 }
 
 impl XdbReader {
+    /// 日志只用文件名：绝对路径属 AGENTS C.9 的敏感字段，不得进日志
+    fn file_label(path: &str) -> String {
+        std::path::Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("<unreadable>")
+            .to_string()
+    }
+
     /// 从文件路径加载 xdb
     ///
     /// 失败场景（返回 None）：
@@ -113,12 +122,13 @@ impl XdbReader {
     /// - 索引区长度不是 12 的倍数
     pub fn from_file(path: &str) -> Option<Self> {
         let data = std::fs::read(path).ok()?;
+        let label = Self::file_label(path);
         if data.len() < XDB_HEADER_SIZE + XDB_INDEX_ENTRY_SIZE {
             tracing::warn!(
-                "xdb 文件 {} 太小（{} bytes < {}），无法加载",
-                path,
-                data.len(),
-                XDB_HEADER_SIZE + XDB_INDEX_ENTRY_SIZE
+                file = %label,
+                size = data.len(),
+                min = XDB_HEADER_SIZE + XDB_INDEX_ENTRY_SIZE,
+                "xdb 文件太小，无法加载"
             );
             return None;
         }
@@ -133,11 +143,11 @@ impl XdbReader {
             || start_index_ptr >= end_index_ptr
         {
             tracing::warn!(
-                "xdb 文件 {} header 指针无效：start={}, end={}, file_size={}",
-                path,
-                start_index_ptr,
-                end_index_ptr,
-                data.len()
+                file = %label,
+                start = start_index_ptr,
+                end = end_index_ptr,
+                file_size = data.len(),
+                "xdb 文件 header 指针无效"
             );
             return None;
         }
@@ -145,10 +155,10 @@ impl XdbReader {
         let index_bytes = end_index_ptr - start_index_ptr;
         if !index_bytes.is_multiple_of(XDB_INDEX_ENTRY_SIZE) {
             tracing::warn!(
-                "xdb 文件 {} 索引区长度 {} 不是 {} 的倍数",
-                path,
+                file = %label,
                 index_bytes,
-                XDB_INDEX_ENTRY_SIZE
+                entry_size = XDB_INDEX_ENTRY_SIZE,
+                "xdb 文件索引区长度不是条目大小的倍数"
             );
             return None;
         }
@@ -156,12 +166,12 @@ impl XdbReader {
         let index_count = index_bytes / XDB_INDEX_ENTRY_SIZE;
 
         tracing::info!(
-            "xdb 文件加载成功：path={}, size={}B, index_count={}, data_region=[{}, {}]",
-            path,
-            data.len(),
+            file = %label,
+            size = data.len(),
             index_count,
-            end_index_ptr,
-            data.len()
+            data_start = end_index_ptr,
+            data_end = data.len(),
+            "xdb 文件加载成功"
         );
 
         Some(Self {
