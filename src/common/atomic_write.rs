@@ -181,63 +181,74 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 }
 
-/// [`write_atomic_private`] 的异步版（tokio `OpenOptions` 同样支持 Unix `mode`）。
+/// [`write_atomic_private`] 的异步版（全平台 tokio 原语，Unix 同时保留 `mode(0o600)`）。
 ///
 /// 为什么不把 sync 版包 `spawn_blocking` 就完事：调用点（加密产物 / 恢复临时明文）
 /// 已在 async 上下文里，直接给 async 原语比"先入阻塞池再同步 IO"少一次线程切换；
 /// 大文件 dump（租户导出）的调用点本来就在 `spawn_blocking` 里，用 sync 版。
+///
+/// b552：此前非 Unix 分支直接调用 `write_atomic_sync`，在 Windows 上把整份备份加密产物
+/// 的写入 + `fsync` 跑在 tokio worker 线程里，会阻塞同一 runtime 的其他请求/定时任务；
+/// 同时 Windows 并发替换同一目标时的 `ACCESS_DENIED/SHARING_VIOLATION` 竞争窗口也没有
+/// 异步重试。现统一走 tokio 原语，并在 rename 阶段保留与同步版同口径的有界重试。
 pub async fn write_atomic_private_async(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use tokio::fs::OpenOptions;
-        use tokio::io::AsyncWriteExt;
-        let dir = path.parent().unwrap_or_else(|| Path::new("."));
-        tokio::fs::create_dir_all(dir).await?;
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "private".to_string());
-        for _ in 0..64 {
-            let tmp = temp_path(dir, &file_name);
-            let mut file = match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(PRIVATE_FILE_MODE)
-                .open(&tmp)
-                .await
-            {
-                Ok(file) => file,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            };
-            let write_result = async {
-                file.write_all(bytes).await?;
-                file.sync_all().await?;
-                Ok::<(), std::io::Error>(())
-            }
-            .await;
-            drop(file);
-            if let Err(e) = write_result {
-                let _ = tokio::fs::remove_file(&tmp).await;
-                return Err(e);
-            }
+    use tokio::fs::OpenOptions;
+    use tokio::io::AsyncWriteExt;
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    tokio::fs::create_dir_all(dir).await?;
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "private".to_string());
+    for _ in 0..64 {
+        let tmp = temp_path(dir, &file_name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        let opened = options.mode(PRIVATE_FILE_MODE).open(&tmp).await;
+        #[cfg(not(unix))]
+        let opened = options.open(&tmp).await;
+        let mut file = match opened {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let write_result = async {
+            file.write_all(bytes).await?;
+            file.sync_all().await?;
+            Ok::<(), std::io::Error>(())
+        }
+        .await;
+        drop(file);
+        if let Err(e) = write_result {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e);
+        }
+        let mut last_rename_err: Option<std::io::Error> = None;
+        for attempt in 0..RENAME_RETRY_LIMIT {
             match tokio::fs::rename(&tmp, path).await {
                 Ok(()) => return Ok(()),
                 Err(e) => {
-                    let _ = tokio::fs::remove_file(&tmp).await;
-                    return Err(e);
+                    let retry = attempt + 1 < RENAME_RETRY_LIMIT
+                        && is_transient_rename_conflict(&e)
+                        && !matches!(tokio::fs::metadata(path).await, Ok(m) if m.is_dir());
+                    if !retry {
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        return Err(e);
+                    }
+                    last_rename_err = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                 }
             }
         }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "无法分配唯一临时文件",
-        ))
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(last_rename_err
+            .unwrap_or_else(|| std::io::Error::other("原子写入 rename 重试次数耗尽")));
     }
-    #[cfg(not(unix))]
-    {
-        write_atomic_sync(path, bytes, false)
-    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "无法分配唯一临时文件",
+    ))
 }
 
 /// 私有目录（b402）：备份目录含全库 dump，Unix 下收紧为 0700（仅属主可列目录）。
@@ -487,14 +498,127 @@ mod tests {
         assert_eq!(mode, 0o600, "新建文件必须 0600，实际 {mode:o}");
     }
 
-    /// b402：异步版内容正确性（Windows 走回退分支；Unix 走 tokio OpenOptions）
+    /// b402：异步版内容正确性（两平台统一走 tokio 原语，不再有 Windows 同步回退）
     #[tokio::test]
     async fn write_atomic_private_async_writes_exact_bytes() {
         let dir = tmp_dir("private_async");
-        let path = dir.join("plain.tmp");
+        let path = dir.join("nested").join("plain.bin");
         write_atomic_private_async(&path, b"restore-plaintext")
             .await
             .expect("异步私有写");
         assert_eq!(std::fs::read(&path).unwrap(), b"restore-plaintext");
+        // 覆盖写：更短内容不得残留旧尾部
+        write_atomic_private_async(&path, b"short")
+            .await
+            .expect("异步覆盖写");
+        assert_eq!(std::fs::read(&path).unwrap(), b"short");
+        let leftovers: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "不得残留临时文件：{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// b552：异步并发写同一目标——Windows 的瞬时 rename 竞争必须由异步重试覆盖，
+    /// 最终文件为某一份完整负载且不残留临时文件。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn write_atomic_private_async_concurrent_writes_are_atomic() {
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        let dir = tmp_dir("private_async_concurrent");
+        let target = dir.join("shared_async.bin");
+        let workers = 8usize;
+        let payloads: Vec<Arc<Vec<u8>>> = (0..workers)
+            .map(|i| Arc::new(vec![b'a' + i as u8; 128 * 1024]))
+            .collect();
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut set = tokio::task::JoinSet::new();
+        for payload in payloads.clone() {
+            let target = target.clone();
+            let barrier = Arc::clone(&barrier);
+            set.spawn(async move {
+                barrier.wait().await;
+                for _ in 0..8 {
+                    write_atomic_private_async(&target, payload.as_slice())
+                        .await
+                        .expect("并发异步原子写应成功");
+                }
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            res.expect("并发异步写任务不得 panic");
+        }
+
+        let final_bytes = std::fs::read(&target).expect("最终目标必须存在");
+        assert!(
+            payloads
+                .iter()
+                .any(|p| p.as_slice() == final_bytes.as_slice()),
+            "最终文件必须等于某一份完整负载（长度 {}，期望 {}）",
+            final_bytes.len(),
+            payloads[0].len()
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "并发异步成功后不得残留临时文件：{leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// b552：异步版失败路径同样清理临时文件。
+    #[tokio::test]
+    async fn write_atomic_private_async_failure_cleans_temp_file() {
+        let dir = tmp_dir("private_async_fail");
+        let target = dir.join("as_dir");
+        std::fs::create_dir_all(&target).unwrap();
+        assert!(
+            write_atomic_private_async(&target, b"x").await.is_err(),
+            "写目录必须失败"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "异步失败后不得残留临时文件：{leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// b552 静态守卫：异步入口不得再退回同步实现/阻塞睡眠（否则 Windows 上会阻塞 worker）。
+    #[test]
+    fn async_private_write_has_no_sync_fallback_or_blocking_sleep() {
+        let src = include_str!("atomic_write.rs");
+        let start = src
+            .find("pub async fn write_atomic_private_async")
+            .expect("异步入口必须存在");
+        let tail = &src[start..];
+        let end = tail.find("#[cfg(test)]").unwrap_or(tail.len());
+        let body = &tail[..end];
+        assert!(
+            !body.contains("write_atomic_sync"),
+            "异步私有写不得调用同步实现（Windows 上会阻塞 tokio worker）"
+        );
+        assert!(
+            !body.contains("std::thread::sleep"),
+            "异步私有写不得使用阻塞睡眠"
+        );
+        assert!(
+            body.contains("tokio::time::sleep"),
+            "异步 rename 竞争必须使用 tokio 非阻塞重试"
+        );
     }
 }

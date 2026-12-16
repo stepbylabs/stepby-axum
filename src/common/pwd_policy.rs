@@ -215,7 +215,10 @@ pub fn password_expired(
     let Some(set_at) = pwd_update_time else {
         return false;
     };
-    now.signed_duration_since(set_at).num_seconds() >= days * SECONDS_PER_DAY
+    // 调用方通常已把 days 限在 1..=3650，但这是公开判据函数；极大值直接乘法会在
+    // debug 构建 panic / release 回绕成负数，导致"超大有效期"反被判过期。
+    let threshold_seconds = days.saturating_mul(SECONDS_PER_DAY);
+    now.signed_duration_since(set_at).num_seconds() >= threshold_seconds
 }
 
 /// 判定链的**唯一**入口：是否处于"必须改密"状态。
@@ -313,6 +316,21 @@ mod tests {
         let one_sec_before = shift(set_at, 90 * SECONDS_PER_DAY - 1);
         assert!(password_expired(exactly, Some(set_at), 90));
         assert!(!password_expired(one_sec_before, Some(set_at), 90));
+    }
+
+    /// ②-b 极大 days 不得乘法溢出（debug panic / release 回绕成负数误判过期）
+    #[test]
+    fn huge_days_saturates_without_overflow() {
+        let set_at = at(500_000_000);
+        let one_day_later = shift(set_at, SECONDS_PER_DAY);
+        assert!(
+            !password_expired(one_day_later, Some(set_at), i64::MAX),
+            "i64::MAX 天等价于永不过期，不得因溢出反判过期"
+        );
+        assert!(
+            password_expired(one_day_later, Some(set_at), 1),
+            "对照组：1 天策略必须判过期"
+        );
     }
 
     /// ③ 档位开放度单调：对写方法与读方法，拦的集合必须随 rank 单调收缩
