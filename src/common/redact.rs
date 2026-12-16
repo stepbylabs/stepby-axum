@@ -315,13 +315,16 @@ pub fn sanitize_oper_url(raw: &str) -> String {
     truncate_with_marker(&sanitized, OPER_URL_MAX_CHARS)
 }
 
-/// 任意文本（错误 message / stack）里的查询值脱敏：`?k=v` / `&k=v` 的值换成 `***`。
+/// 任意文本（错误 message / stack）里的查询值脱敏：`?k=v` / `&k=v` / `#k=v` 的值换成 `***`。
 /// 无查询对时逐字符返回原串；对已遮蔽文本幂等。
+///
+/// `#` 与 `?`/`&` 同权：OAuth 回调等把凭据放在 URL fragment 里（`#access_token=...`），
+/// 只认 `?`/`&` 会让整段 fragment 凭据原样进入错误日志/响应体。
 pub fn redact_query_values(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
-    if !text.contains('?') && !text.contains('&') {
+    if !text.contains('?') && !text.contains('&') && !text.contains('#') {
         return text.to_string();
     }
     let chars: Vec<char> = text.chars().collect();
@@ -329,7 +332,10 @@ pub fn redact_query_values(text: &str) -> String {
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        if (c == '?' || c == '&') && i + 1 < chars.len() && is_query_key_char(chars[i + 1]) {
+        if (c == '?' || c == '&' || c == '#')
+            && i + 1 < chars.len()
+            && is_query_key_char(chars[i + 1])
+        {
             let mut key_end = i + 1;
             while key_end < chars.len() && is_query_key_char(chars[key_end]) {
                 key_end += 1;
@@ -676,6 +682,20 @@ mod tests {
             redact_query_values("GET /a?access%5Ftoken=SECRET&x%20y=2 failed"),
             "GET /a?access%5Ftoken=***&x%20y=*** failed"
         );
+        // fragment 里的查询对同样遮蔽（OAuth 回调形如 #access_token=...，此前整段漏掉）
+        assert_eq!(
+            redact_query_values("OAuth failed: https://h/cb#access_token=SECRET&state=xyz"),
+            "OAuth failed: https://h/cb#access_token=***&state=***"
+        );
+        assert_eq!(
+            redact_query_values("only fragment #token=SECRET"),
+            "only fragment #token=***"
+        );
+        // 紧邻 # 的普通查询对：值在 # 处截止，后面的 fragment 对继续遮蔽
+        assert_eq!(
+            redact_query_values("https://h/p?x=1#token=SECRET"),
+            "https://h/p?x=***#token=***"
+        );
     }
 
     #[test]
@@ -685,6 +705,7 @@ mod tests {
             "TypeError: Cannot read properties of undefined (reading \"length\")",
             "a=1 is not a query (no ? or & prefix)",
             "at fn (http://h/static/js/index.js:1:2)",
+            "color: #fff; background: #abc",
         ] {
             assert_eq!(redact_query_values(text), text, "误伤: {text}");
         }

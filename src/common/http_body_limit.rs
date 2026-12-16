@@ -12,6 +12,15 @@
 
 use std::fmt;
 
+use crate::common::redact;
+
+/// 读失败原因进入错误文本前的脱敏：`reqwest::Error` 可能回显带查询凭据/fragment 的 URL，
+/// IO 错误可能带部署目录；与 `outbound_error_body` 共用同一套路径折叠 + 查询值遮蔽口径。
+fn sanitize_read_detail(detail: &str) -> String {
+    let folded = redact::redact_query_values(&redact::fold_abs_paths(detail));
+    folded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// 出站响应体读取失败的原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BodyLimitError {
@@ -83,7 +92,7 @@ pub async fn read_response_limited(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| BodyLimitError::Read(e.to_string()))?
+        .map_err(|e| BodyLimitError::Read(sanitize_read_detail(&e.to_string())))?
     {
         append_chunk_limited(&mut out, &chunk, limit)?;
     }
@@ -177,6 +186,25 @@ mod tests {
                 declared: Some(10)
             }
         );
+    }
+
+    #[test]
+    fn read_failure_detail_is_redacted_before_surfacing() {
+        let raw = r"error reading body from https://h/cb?token=SECRET#access_token=TOK at D:\deploy\stepby\data\x.db";
+        let sanitized = sanitize_read_detail(raw);
+        for secret in ["SECRET", "TOK", r"D:\deploy"] {
+            assert!(
+                !sanitized.contains(secret),
+                "读失败文本漏脱敏 {secret}: {sanitized}"
+            );
+        }
+        assert!(
+            sanitized.contains("<path>"),
+            "绝对路径应折成占位: {sanitized}"
+        );
+        let err = BodyLimitError::Read(sanitized);
+        assert!(!err.to_string().contains("SECRET"));
+        assert!(!err.to_string().contains('\n'));
     }
 
     #[tokio::test]
