@@ -681,6 +681,7 @@ impl SysOauthService {
         let default_auto_create = existing.auto_create_user.clone();
         let default_enabled = existing.enabled.clone();
         let default_order = existing.display_order;
+        let default_remark = existing.remark.clone();
         // b341：级联要用到的旧码/新码必须在 `into()` 与 `Set()` 之前取走
         let old_code = existing.provider_code.clone();
         let new_code = dto.provider_code.clone();
@@ -704,7 +705,7 @@ impl SysOauthService {
         crate::common::yn_status::ensure_yn_status("enabled", dto.enabled.as_ref())?;
         am.enabled = Set(dto.enabled.unwrap_or(default_enabled));
         am.display_order = Set(dto.display_order.unwrap_or(default_order));
-        am.remark = Set(dto.remark);
+        am.remark = Set(dto.remark.or(default_remark));
         am.update_time = Set(Some(crate::common::datetime::now_naive()));
         let _ = operator;
 

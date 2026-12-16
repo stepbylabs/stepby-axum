@@ -674,7 +674,8 @@ impl SysJobService {
             concurrent: Set(dto.concurrent.or_else(|| existing.concurrent.clone())),
             status: Set(Some(new_status.clone())),
             update_by: Set(Some(operator.to_string())),
-            remark: Set(dto.remark),
+            // b559：未传 remark 保持现值，显式空串才清空
+            remark: Set(dto.remark.or_else(|| existing.remark.clone())),
             ..Default::default()
         };
 

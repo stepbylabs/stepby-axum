@@ -337,6 +337,8 @@ impl SysPostService {
         // 未传排序/状态时保持现值，避免排序被归零、岗位被静默置 NULL 失效
         let existing_sort = existing.post_sort;
         let existing_status = existing.status.clone();
+        // b559：remark 同属部分更新字段——未传保持现值，显式空串才清空
+        let existing_remark = existing.remark.clone();
         // 审计合规域：变更前快照（必须在 existing 被 move 进 ActiveModel 之前计算）
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_post");
@@ -348,7 +350,7 @@ impl SysPostService {
         am.status = Set(dto.status.or(existing_status));
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(now));
-        am.remark = Set(dto.remark);
+        am.remark = Set(dto.remark.or(existing_remark));
 
         // 事务：更新 + 审计留痕原子化（同事务提交/回滚）
         let post_repo = self.post_repo.clone();
@@ -692,5 +694,60 @@ mod tests {
             2,
             "find_by_user_id 的 MySQL/通用两支 SQL 都必须 NULL-safe（否则 NULL 存活菜单从路由树消失）"
         );
+    }
+
+    /// b559：只改名称的 PUT 不得把未传 remark 清空；显式空串仍可清空。
+    #[tokio::test]
+    async fn edit_post_preserves_remark_when_omitted() {
+        use sea_orm::ConnectionTrait;
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        db.execute_unprepared(
+            "INSERT INTO sys_post (tenant_id, post_id, post_code, post_name, post_sort, \
+             status, del_flag, create_by, create_time, update_by, update_time, remark) \
+             VALUES (0, 9502, 'b559-post', 'old-name', 3, '0', '0', 'seed', \
+             '2026-12-17 00:00:00', 'seed', '2026-12-17 00:00:00', 'keep-me')",
+        )
+        .await
+        .expect("插入岗位");
+        let store: std::sync::Arc<dyn crate::shared_store::SharedStore> =
+            std::sync::Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysPostService::new(db, store);
+        let saved = svc
+            .edit_post(
+                PostEditDto {
+                    post_id: 9502,
+                    post_code: "b559-post".into(),
+                    post_name: "new-name".into(),
+                    post_sort: None,
+                    status: None,
+                    remark: None,
+                },
+                "tester",
+                0,
+            )
+            .await
+            .expect("只改名称");
+        assert_eq!(saved.remark.as_deref(), Some("keep-me"), "未传备注应保留");
+        assert_eq!(saved.post_sort, 3, "未传排序应保留");
+        assert_eq!(saved.status.as_deref(), Some("0"), "未传状态应保留");
+
+        let cleared = svc
+            .edit_post(
+                PostEditDto {
+                    post_id: 9502,
+                    post_code: "b559-post".into(),
+                    post_name: "new-name".into(),
+                    post_sort: None,
+                    status: None,
+                    remark: Some(String::new()),
+                },
+                "tester",
+                0,
+            )
+            .await
+            .expect("显式清空备注");
+        assert_eq!(cleared.remark.as_deref(), Some(""), "显式空串应清空备注");
     }
 }

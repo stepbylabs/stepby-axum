@@ -669,6 +669,7 @@ impl SysReportService {
 
         // b468：审计 before 快照必须在 into() 消耗前克隆
         let before_report = existing.clone();
+        let existing_remark = existing.remark.clone();
         let mut am: SysReportActiveModel = existing.into();
         am.report_code = Set(dto.report_code);
         am.report_name = Set(dto.report_name);
@@ -678,7 +679,7 @@ impl SysReportService {
         if let Some(s) = dto.status {
             am.status = Set(s);
         }
-        am.remark = Set(dto.remark);
+        am.remark = Set(dto.remark.or(existing_remark));
         am.create_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(now_naive()));
 
@@ -1032,6 +1033,7 @@ impl SysReportService {
         let existing = self.get_sub_by_id(dto.sub_id, operator_tid).await?;
         // b468：审计 before 快照必须在 into() 消耗前克隆
         let before_sub = existing.clone();
+        let existing_remark = existing.remark.clone();
         let mut am: SysReportSubActiveModel = existing.into();
         am.report_id = Set(dto.report_id);
         am.sub_name = Set(dto.sub_name);
@@ -1044,7 +1046,7 @@ impl SysReportService {
         if let Some(s) = dto.status {
             am.status = Set(s);
         }
-        am.remark = Set(dto.remark);
+        am.remark = Set(dto.remark.or(existing_remark));
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(now_naive()));
 

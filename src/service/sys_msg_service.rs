@@ -801,6 +801,7 @@ impl SysMsgService {
         let new_code = dto.channel_code.clone();
         let row_tenant_id = existing.tenant_id;
         let existing_status = existing.status.clone();
+        let existing_remark = existing.remark.clone();
         // b465：审计 before 快照必须在 into() 消耗前克隆
         let before_channel = existing.clone();
         let mut am: SysMsgChannelActiveModel = existing.into();
@@ -821,7 +822,7 @@ impl SysMsgService {
         // status 未传时保持现值，避免渠道被静默置 NULL 失效
         crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         am.status = Set(dto.status.or(existing_status));
-        am.remark = Set(dto.remark);
+        am.remark = Set(dto.remark.or(existing_remark));
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(crate::common::datetime::now_naive()));
 
@@ -1292,6 +1293,7 @@ impl SysMsgService {
         // 云端模板 code 与 status 同一套部分更新语义：未传=保持、传空白=清除。
         // 必须在 `existing.into()` 之前取现值——`into()` 会搬走那一列。
         let existing_cloud_code = existing.sms_template_code.clone();
+        let existing_remark = existing.remark.clone();
         let cloud_code_patch = match dto.sms_template_code {
             None => existing_cloud_code,
             Some(raw) => Self::normalized_cloud_code(Some(raw)),
@@ -1307,7 +1309,7 @@ impl SysMsgService {
         am.sms_template_code = Set(cloud_code_patch);
         crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         am.status = Set(dto.status.or(existing_status));
-        am.remark = Set(dto.remark);
+        am.remark = Set(dto.remark.or(existing_remark));
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(crate::common::datetime::now_naive()));
 

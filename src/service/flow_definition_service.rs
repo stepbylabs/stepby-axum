@@ -326,10 +326,11 @@ impl FlowDefinitionService {
         // b473：before 快照必须在改前读（同一把 CAS 快照即变更前态）。
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&m, "flow_definition_edit_before");
+        let existing_remark = m.remark.clone();
         let mut am: FlowDefActiveModel = m.clone().into();
         am.flow_name = Set(dto.flow_name);
         am.graph_json = Set(dto.graph_json);
-        am.remark = Set(dto.remark);
+        am.remark = Set(dto.remark.or(existing_remark));
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(crate::common::datetime::now_naive()));
         let mut upd = FlowDefEntity::update_many()

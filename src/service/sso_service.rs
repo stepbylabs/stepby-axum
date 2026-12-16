@@ -2561,9 +2561,22 @@ impl SsoService {
         validate_client_name(&dto.client_name)?;
         let redirect_uris = validate_redirect_uris(&dto.redirect_uris)?;
         let scopes = validate_scopes(&dto.scopes)?;
-        let grant_types = normalize_grant_types(dto.grant_types.as_deref());
+        // b559：所有可选字段区分“未传（None=保持现值）”与“显式传入（空串=清空）”。
+        // 旧实现把 None 直接交给 normalize/validate，未传字段会被重置成默认值——
+        // 与本函数下方“未回传保留原值”的契约相反。
+        let grant_types_patch = match dto.grant_types.as_deref() {
+            Some(list) => Some(to_json_array(&normalize_grant_types(Some(list)))?),
+            None => None,
+        };
         // v3 P1'-3：logo_uri 同意页渲染前必须服务端校验
-        let logo_uri = validate_logo_uri(&dto.logo_uri)?;
+        let logo_uri_patch = match dto.logo_uri.as_ref() {
+            Some(raw) => Some(validate_logo_uri(&Some(raw.clone()))?),
+            None => None,
+        };
+        let sector_identifier_patch = match dto.sector_identifier_uri.as_deref() {
+            Some(raw) => Some(validate_sector_identifier(Some(raw))?),
+            None => None,
+        };
         validate_client_remark(&dto.remark)?;
 
         let m = self
@@ -2578,14 +2591,25 @@ impl SsoService {
             )));
         }
 
+        let logo_uri = logo_uri_patch.unwrap_or_else(|| m.logo_uri.clone());
+        let grant_types = grant_types_patch.unwrap_or_else(|| m.grant_types.clone());
+        let sector_identifier_uri =
+            sector_identifier_patch.unwrap_or_else(|| m.sector_identifier_uri.clone());
+        let existing_remark = m.remark.clone();
         // 未回传时保留原值（consent_required / enabled 可选）
         let consent_required = normalize_flag(dto.consent_required.as_deref(), &m.consent_required);
         let enabled = normalize_flag(dto.enabled.as_deref(), &m.enabled);
         // v5-D2/D5：算法与 subject 类型可选更新（未回传保留原值）。
         // 注意：pairwise 切换会使已发令牌的 sub 变化（RP 视为新用户），前端承担确认提示；
         // HS256 切换不删除 RSA 私钥（切回 RS256 立即恢复非对称签名）。
-        let id_token_alg = normalize_id_token_alg(dto.id_token_alg.as_deref());
-        let subject_type = normalize_subject_type(dto.subject_type.as_deref());
+        let id_token_alg = match dto.id_token_alg.as_deref() {
+            Some(v) => normalize_id_token_alg(Some(v)),
+            None => m.id_token_alg.clone(),
+        };
+        let subject_type = match dto.subject_type.as_deref() {
+            Some(v) => normalize_subject_type(Some(v)),
+            None => m.subject_type.clone(),
+        };
 
         // v5-D2 修正：显式切到 RS256 且当前无 RSA 私钥时**当场生成**——启动 ensure
         // 只覆盖"启动时点已声明 RS256"的客户端，存量 HS256 客户端中途切换会留下
@@ -2627,7 +2651,7 @@ impl SsoService {
         am.logo_uri = Set(logo_uri);
         am.redirect_uris = Set(to_json_array(&redirect_uris)?);
         am.scopes = Set(to_json_array(&scopes)?);
-        am.grant_types = Set(to_json_array(&grant_types)?);
+        am.grant_types = Set(grant_types);
         am.id_token_alg = Set(id_token_alg);
         if let Some(sealed) = new_rsa_key {
             am.rsa_private_key = Set(Some(sealed));
@@ -2636,12 +2660,10 @@ impl SsoService {
             am.key_id = Set(Some(kid));
         }
         am.subject_type = Set(subject_type);
-        am.sector_identifier_uri = Set(validate_sector_identifier(
-            dto.sector_identifier_uri.as_deref(),
-        )?);
+        am.sector_identifier_uri = Set(sector_identifier_uri);
         am.consent_required = Set(consent_required);
         am.enabled = Set(enabled);
-        am.remark = Set(dto.remark);
+        am.remark = Set(dto.remark.or(existing_remark));
         am.update_by = Set(update_by.to_string());
 
         // b460：同上——改 redirect_uris / sector_identifier_uri / subject_type 都会
@@ -4101,6 +4123,116 @@ mod tests {
         assert!(pkce_verify(verifier, challenge));
         assert!(!pkce_verify("wrong-verifier", challenge));
         assert!(!pkce_verify("", challenge));
+    }
+
+    /// b559：edit_client 的 Option 字段未传必须保留现值，不能被默认值重置。
+    /// 这里用真实迁移库跑完整圈：HS256 + pairwise + sector/logo/refresh_token/remark
+    /// 在“只改名称”的 PUT 后必须逐项原样，随后显式传空才清空。
+    #[tokio::test]
+    async fn edit_client_preserves_omitted_optional_fields() {
+        use sea_orm::ActiveModelTrait;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let row = crate::entity::sys_oauth_client::ActiveModel {
+            client_id: Set("b559-client".into()),
+            client_secret_hash: Set(crate::utils::crypto::token_hash("S0")),
+            id_token_secret: Set("b559-id-token-secret".into()),
+            id_token_alg: Set("HS256".into()),
+            subject_type: Set("pairwise".into()),
+            sector_identifier_uri: Set(Some("https://sector.example".into())),
+            client_name: Set("before".into()),
+            logo_uri: Set("https://cdn.example/logo.png".into()),
+            redirect_uris: Set(r#"["https://rp.example/cb"]"#.into()),
+            scopes: Set(r#"["openid","profile"]"#.into()),
+            grant_types: Set(r#"["authorization_code","refresh_token"]"#.into()),
+            consent_required: Set("0".into()),
+            enabled: Set("1".into()),
+            remark: Set(Some("keep-me".into())),
+            tenant_id: Set(0),
+            create_by: Set("seed".into()),
+            update_by: Set("seed".into()),
+            del_flag: Set("0".into()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("插入客户端");
+        let pk = row.sso_client_id;
+        let svc = SsoService::new(db.clone(), String::new(), vec![]);
+        let store: std::sync::Arc<dyn crate::shared_store::SharedStore> =
+            std::sync::Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+
+        let dto = SsoClientUpsertDto {
+            sso_client_id: pk,
+            client_id: None,
+            client_name: "after".into(),
+            logo_uri: None,
+            redirect_uris: vec!["https://rp.example/cb".into()],
+            scopes: vec!["openid".into(), "profile".into()],
+            grant_types: None,
+            id_token_alg: None,
+            subject_type: None,
+            sector_identifier_uri: None,
+            consent_required: None,
+            enabled: None,
+            remark: None,
+        };
+        let vo = svc
+            .edit_client(dto, "tester", 0, &store)
+            .await
+            .expect("只改名称");
+        assert_eq!(vo.id_token_alg, "HS256", "未传算法不得重置成 RS256");
+        assert_eq!(
+            vo.subject_type, "pairwise",
+            "未传 subject 不得重置成 public"
+        );
+        assert_eq!(
+            vo.sector_identifier_uri.as_deref(),
+            Some("https://sector.example"),
+            "未传 sector 不得清空"
+        );
+        assert_eq!(
+            vo.logo_uri, "https://cdn.example/logo.png",
+            "未传 logo 不得清空"
+        );
+        assert_eq!(
+            vo.grant_types,
+            vec![
+                "authorization_code".to_string(),
+                "refresh_token".to_string()
+            ],
+            "未传 grant_types 不得丢掉 refresh_token"
+        );
+        assert_eq!(vo.remark.as_deref(), Some("keep-me"), "未传备注应保留");
+
+        let cleared = svc
+            .edit_client(
+                SsoClientUpsertDto {
+                    sso_client_id: pk,
+                    client_id: None,
+                    client_name: "after".into(),
+                    logo_uri: Some(String::new()),
+                    redirect_uris: vec!["https://rp.example/cb".into()],
+                    scopes: vec!["openid".into()],
+                    grant_types: None,
+                    id_token_alg: None,
+                    subject_type: None,
+                    sector_identifier_uri: Some(String::new()),
+                    consent_required: None,
+                    enabled: None,
+                    remark: Some(String::new()),
+                },
+                "tester",
+                0,
+                &store,
+            )
+            .await
+            .expect("显式清空可选字段");
+        assert_eq!(cleared.logo_uri, "", "显式空串应清空 logo");
+        assert_eq!(cleared.sector_identifier_uri, None, "显式空串应清空 sector");
+        assert_eq!(cleared.remark.as_deref(), Some(""), "显式空串应清空备注");
     }
 
     #[test]

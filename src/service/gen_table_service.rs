@@ -1192,6 +1192,7 @@ impl GenTableService {
         // 审计合规域：变更前快照（existing 被 into() 转移前计算）
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&existing, "update_table");
+        let existing_remark = existing.remark.clone();
         let mut am: GenTableActiveModel = existing.into();
         am.table_name = Set(dto.table_name);
         am.table_comment = Set(dto.table_comment);
@@ -1206,12 +1207,9 @@ impl GenTableService {
         am.gen_type = Set(dto.gen_type);
         am.gen_path = Set(dto.gen_path);
         am.options = Set(dto.options);
-        am.remark = Set(dto.remark);
+        am.remark = Set(dto.remark.or(existing_remark));
         am.sub_table_name = Set(dto.sub_table_name);
         am.sub_table_fk_name = Set(dto.sub_table_fk_name);
-        am.update_by = Set(Some(operator.to_string()));
-        am.update_time = Set(Some(now));
-
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(now));
 

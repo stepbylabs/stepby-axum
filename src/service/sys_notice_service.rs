@@ -664,6 +664,8 @@ impl SysNoticeService {
         // 未传正文/状态时保持现值，避免"只改标题"的 PUT 清空公告正文或隐藏公告
         let existing_content = existing.notice_content.clone();
         let existing_status = existing.status.clone();
+        // b559：remark 同属部分更新字段——未传保持现值，显式空串才清空
+        let existing_remark = existing.remark.clone();
         // b100 推送判据：状态迁移与"已发布期间内容变化"都必须在 move 之前快照
         let was_published = existing_status.as_deref() == Some(NOTICE_STATUS_NORMAL);
         let existing_title_for_push = existing.notice_title.clone();
@@ -678,7 +680,7 @@ impl SysNoticeService {
         am.status = Set(dto.status.or(existing_status));
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(now));
-        am.remark = Set(dto.remark);
+        am.remark = Set(dto.remark.or(existing_remark));
 
         // 事务：更新 + 审计留痕原子化（同事务提交/回滚）
         let notice_repo = self.notice_repo.clone();
@@ -1652,5 +1654,64 @@ mod tests {
             view.contains("批量发送邮件失败"),
             "失败本身仍必须可见（只是不再经由日志泄露地址）——把整句删掉等于把失败藏起来"
         );
+    }
+
+    /// b559：部分更新未传 remark 必须保留现值；显式空串仍可清空。
+    #[tokio::test]
+    async fn edit_notice_preserves_remark_when_omitted() {
+        use sea_orm::ConnectionTrait;
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        db.execute_unprepared(
+            "INSERT INTO sys_notice (tenant_id, notice_id, notice_title, notice_type, \
+             notice_content, status, create_by, create_time, update_by, update_time, remark) \
+             VALUES (0, 9501, 'old', '1', 'body', '0', 'seed', '2026-12-17 00:00:00', \
+             'seed', '2026-12-17 00:00:00', 'keep-me')",
+        )
+        .await
+        .expect("插入公告");
+        let svc = SysNoticeService::new(db);
+        let saved = svc
+            .edit_notice(
+                NoticeEditDto {
+                    notice_id: 9501,
+                    notice_title: "new".into(),
+                    notice_type: "1".into(),
+                    notice_content: None,
+                    status: None,
+                    remark: None,
+                },
+                "tester",
+                0,
+                None,
+            )
+            .await
+            .expect("只改标题");
+        assert_eq!(saved.remark.as_deref(), Some("keep-me"), "未传备注应保留");
+        assert_eq!(
+            saved.notice_content.as_deref(),
+            Some("body"),
+            "未传正文应保留"
+        );
+        assert_eq!(saved.status.as_deref(), Some("0"), "未传状态应保留");
+
+        let cleared = svc
+            .edit_notice(
+                NoticeEditDto {
+                    notice_id: 9501,
+                    notice_title: "new".into(),
+                    notice_type: "1".into(),
+                    notice_content: None,
+                    status: None,
+                    remark: Some(String::new()),
+                },
+                "tester",
+                0,
+                None,
+            )
+            .await
+            .expect("显式清空备注");
+        assert_eq!(cleared.remark.as_deref(), Some(""), "显式空串应清空备注");
     }
 }

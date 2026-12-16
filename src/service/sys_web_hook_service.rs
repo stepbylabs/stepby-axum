@@ -1073,6 +1073,7 @@ impl SysWebHookService {
         let existing_content_type = existing.content_type.clone();
         let existing_timeout_secs = existing.timeout_secs;
         let existing_status = existing.status.clone();
+        let existing_remark = existing.remark.clone();
         // **部分更新语义（2026-09-26 缺陷修复）**：未传时保持现值，而非回落默认值。
         // 否则"只改名称/URL"的 PUT 会把已停用的回调静默启用（status 回落 default_enabled_status）
         // 并清空订阅事件类型、重置 content_type/timeout。
@@ -1151,7 +1152,7 @@ impl SysWebHookService {
         am.content_type = Set(content_type);
         am.timeout_secs = Set(timeout_secs);
         am.status = Set(status);
-        am.remark = Set(dto.remark);
+        am.remark = Set(dto.remark.or(existing_remark));
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(now));
 
