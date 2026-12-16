@@ -119,7 +119,7 @@ pub struct HttpDebugDto {
     /// 请求体（原始字符串；为空则不发送 body）
     #[serde(default)]
     pub body: Option<String>,
-    /// 请求超时（秒），默认 10，上限 30
+    /// 请求超时（秒），默认 10，范围 1..=30
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
@@ -205,10 +205,13 @@ pub fn precheck(dto: &HttpDebugDto) -> Result<Prepared, ServiceError> {
             "Request body exceeds the maximum of 1 MiB",
         )));
     }
+    // b558：与 webhook/replay 同尺夹到 1..=30。此前只 `.min(MAX)`，`timeoutSecs=0`
+    // 会构造 Duration::ZERO ⇒ 无论目标多快都按立即超时失败，且与文档「默认 10、上限 30」
+    // 的正常调试预期相悖。下界钳到 1 秒保证至少一次真实出站尝试。
     let timeout = Duration::from_secs(
         dto.timeout_secs
             .unwrap_or(DEFAULT_TIMEOUT_SECS)
-            .min(MAX_TIMEOUT_SECS),
+            .clamp(1, MAX_TIMEOUT_SECS),
     );
     let base_url = ssrf::validate_url(dto.url.trim()).map_err(|e| ServiceError::bad_request(&e))?;
     let mut body = dto.body.clone().unwrap_or_default();
@@ -606,6 +609,9 @@ mod tests {
         .expect("合法入参必须过 precheck");
         assert_eq!(p.method, "POST");
         assert_eq!(p.timeout, Duration::from_secs(MAX_TIMEOUT_SECS));
+        let p = precheck(&dto("get", "https://api.example.com/debug", None, Some(0)))
+            .expect("timeout=0 应夹到下界 1，而不是立即超时");
+        assert_eq!(p.timeout, Duration::from_secs(1));
         let p = precheck(&dto(
             "get",
             "https://api.example.com/debug",
