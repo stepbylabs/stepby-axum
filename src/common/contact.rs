@@ -281,6 +281,11 @@ pub fn normalize_phone_update(
     if raw.trim().is_empty() {
         return Ok(PhoneUpdate::Clear);
     }
+    if !phone_chars_are_allowed(raw) {
+        return Err(ServiceError::bad_request(&crate::tr!(
+            "error.user.phone_invalid"
+        )));
+    }
     let region = canonical_region(country);
     let cleaned: String = raw
         .trim()
@@ -344,8 +349,22 @@ fn national_and_region(cleaned: &str, region: &str) -> (String, String) {
     (digits, region.to_string())
 }
 
+/// 手机号输入允许的字符集：ASCII 数字、`+` 与常见分隔符/空白。
+///
+/// 不能先 `filter` 再判合法：那样 `abc13800138000` / `13800138000x` 会被静默清洗成
+/// 合法 CN 号码并落库（用户写错的内容被吞掉），前端 `normalizePhoneNumber` 曾同形。
+/// 非允许字符必须在清洗前 400，只容忍真实拨号格式里的分隔符。
+fn phone_chars_are_allowed(phone: &str) -> bool {
+    phone.chars().all(|c| {
+        c.is_ascii_digit() || c.is_whitespace() || matches!(c, '+' | '-' | '(' | ')' | '.')
+    })
+}
+
 /// 单区号码判定（crate 优先、表兜底）；`pub(crate)` 供回归锁直接钉表行为。
 pub(crate) fn is_valid_phone(phone: &str, country: &str) -> bool {
+    if !phone_chars_are_allowed(phone) {
+        return false;
+    }
     // 1) 优先 phonenumber crate（google-libphonenumber）
     if let Ok(region) = country.parse::<phonenumber::country::Id>()
         && let Ok(num) = phonenumber::parse(Some(region), phone)
@@ -619,6 +638,27 @@ mod tests {
     fn phone_update_keeps_shape_validation() {
         assert!(normalize_phone_update(Some("not-a-phone"), Some("CN")).is_err());
         assert!(normalize_phone_update(Some("123456789012345"), Some("CN")).is_err());
+        // b528：字母/非法分隔符不得被清洗吞掉后放行（曾把 `abc13800138000` 归一成合法号码落库）
+        for bad in [
+            "abc13800138000",
+            "13800138000x",
+            "138/0013/8000",
+            "13800138000#1",
+            "١١٣٨٠٠١٣٨٠٠٠",
+        ] {
+            let err = normalize_phone_update(Some(bad), Some("CN"))
+                .expect_err("含字母或非法字符的手机号必须 400");
+            assert_eq!(err.code, 400, "{bad:?} 应 400，实际 {err:?}");
+            assert!(!is_valid_phone(bad, "CN"), "{bad:?} 不得通过底层判据");
+        }
+        // 真实拨号格式里的分隔符仍须可用（不把合法输入误杀）
+        assert_eq!(
+            normalize_phone_update(Some(" +86 (138) 0013-8000 "), Some("CN")).unwrap(),
+            PhoneUpdate::Set {
+                national: "13800138000".to_string(),
+                region: "CN".to_string()
+            }
+        );
     }
 
     /// 区码归一：alpha-2 大写 + 拨号前缀映射；认不出的保持原样（不瞎改）。
