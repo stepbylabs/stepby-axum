@@ -13,17 +13,59 @@
 //! - 表格：table, thead, tbody, tfoot, tr, th, td, caption, colgroup, col
 //! - 链接与图片：a (href), img (src/alt/title/width/height)
 //! - 容器：div, span
-//! - 通用属性：class, style（仅安全 CSS 属性，ammonia 默认已过滤危险属性）
+//! - 通用属性：class, style（style 仅保留 `SAFE_STYLE_PROPERTIES` 中的安全展示类 CSS 属性，
+//!   ammonia 的 `filter_style_properties` 会移除未列出的属性、非法声明与 `@rules`）
 //!
 //! 禁止的标签（会被完全移除）：script, style, iframe, object, embed, applet,
 //! form, input, textarea, select, button, link, meta, noscript, template 等
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use ammonia::{Builder, UrlRelative};
 
+/// `style` 属性允许的 CSS 属性白名单（b542）。
+///
+/// ammonia 4 的 `Builder` 默认 `style_properties: None`——只放行 `style` 属性但**不做任何
+/// CSS 过滤**；必须显式调用 `filter_style_properties` 才会按属性名筛选并规范化声明。
+/// 这里只保留排版/配色类安全属性，刻意排除可加载外部资源（`background*` 的 url、
+/// `border-image`、`cursor`、`list-style-image`、`filter`、`clip-path` 等）与可覆盖页面
+/// 布局的定位属性（`position`、`z-index`、`display`、`inset` 等），避免存储型 CSS 注入、
+/// 外链追踪与界面覆盖。
+const SAFE_STYLE_PROPERTIES: [&str; 29] = [
+    "background-color",
+    "border-bottom-color",
+    "border-bottom-style",
+    "border-bottom-width",
+    "border-color",
+    "border-left-color",
+    "border-left-style",
+    "border-left-width",
+    "border-radius",
+    "border-right-color",
+    "border-right-style",
+    "border-right-width",
+    "border-style",
+    "border-top-color",
+    "border-top-style",
+    "border-top-width",
+    "border-width",
+    "color",
+    "font-size",
+    "font-style",
+    "font-weight",
+    "letter-spacing",
+    "line-height",
+    "margin-bottom",
+    "margin-left",
+    "margin-right",
+    "margin-top",
+    "text-align",
+    "text-decoration",
+];
+
 /// 模块级缓存的净化器（B9）：Builder 配置较重，仅构建一次，避免每次
-/// `sanitize_html` 调用时重建。CSS 危险值由 ammonia 默认过滤，无需改动净化逻辑。
+/// `sanitize_html` 调用时重建。CSS 属性白名单在 `build_sanitizer` 中显式配置。
 static SANITIZER: LazyLock<Builder<'static>> = LazyLock::new(build_sanitizer);
 
 /// 构建白名单净化器（懒加载，避免每次调用重建）
@@ -72,8 +114,10 @@ fn build_sanitizer() -> Builder<'static> {
         "mark",
         "small",
     ]);
-    // 允许的属性白名单
+    // 允许的属性白名单；style 内容必须同时经过下方 CSS 属性白名单过滤，
+    // 不能只靠 add_generic_attributes("style") —— ammonia 默认不启用 style 过滤。
     builder.add_generic_attributes(["class", "style"]);
+    builder.filter_style_properties(HashSet::from(SAFE_STYLE_PROPERTIES));
     // 链接允许 href + title + target（rel 由 link_rel 自动管理，不在此声明）
     builder.add_tag_attributes("a", ["href", "title", "target"]);
     // 图片允许 src + alt + title + width + height
@@ -233,11 +277,42 @@ mod tests {
 
     #[test]
     fn test_inline_style_preserved() {
-        // style 属性中的安全 CSS 被保留，危险 CSS（如 url(javascript:)）被 ammonia 过滤
-        let input = "<p style=\"color:red\">text</p>";
+        // style 属性中的安全 CSS 被保留，危险/未列入白名单的属性被 filter_style_properties 移除
+        let input = "<p style=\"color:red; font-weight:bold\">text</p>";
         let result = sanitize_html(input);
         assert!(result.contains("style"), "安全 style 属性应保留");
-        assert!(result.contains("color"));
+        assert!(result.contains("color:red"), "安全颜色声明应保留");
+        assert!(result.contains("font-weight:bold"), "安全字重声明应保留");
+    }
+
+    #[test]
+    fn test_dangerous_inline_style_removed() {
+        // b542：ammonia 默认不启用 style 属性过滤，必须靠显式白名单删除危险 CSS。
+        let input = concat!(
+            "<p style=\"color:red; position:fixed; inset:0; z-index:9999; ",
+            "background-image:url(https://evil.example/track.png); ",
+            "background:url(javascript:alert(1)); display:none\">text</p>"
+        );
+        let result = sanitize_html(input);
+        assert!(result.contains("color:red"), "安全声明仍应保留");
+        assert!(!result.contains("position"), "position 必须被移除");
+        assert!(!result.contains("inset"), "inset 必须被移除");
+        assert!(!result.contains("z-index"), "z-index 必须被移除");
+        assert!(!result.contains("background-image"), "外链背景图必须被移除");
+        assert!(!result.contains("javascript:"), "javascript URL 必须被移除");
+        assert!(!result.contains("evil.example"), "外链 URL 不得残留");
+        assert!(!result.contains("display"), "display 必须被移除");
+        assert!(!result.contains("url("), "任何 url(...) 值都不得保留");
+    }
+
+    #[test]
+    fn test_style_at_rule_and_unlisted_declarations_removed() {
+        let input = "<span style=\"@import 'https://evil.example/x.css'; color:blue; width:100px; min-height:50px;\">x</span>";
+        let result = sanitize_html(input);
+        assert!(result.contains("color:blue"), "合法声明应保留");
+        assert!(!result.contains("@import"), "@rule 必须被移除");
+        assert!(!result.contains("width"), "未列入白名单的 width 必须移除");
+        assert!(!result.contains("min-height"), "未列入白名单的属性必须移除");
     }
 
     #[test]
