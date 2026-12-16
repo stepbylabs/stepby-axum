@@ -89,7 +89,11 @@ pub fn contains_func_call(sql_without_literals: &str, name: &str) -> bool {
         let before_ok = pos == 0 || !is_ident_byte(hay[pos - 1]);
         if before_ok {
             let mut j = pos + needle.len();
-            while j < hay.len() && hay[j].is_ascii_whitespace() {
+            // 函数名可被双引号或反引号标识符包住（`"pg_read_file"(` / `` `load_file`( ``）；
+            // 开引号在 pos 前不影响 before_ok，结束引号需与空白一并跳过。
+            while j < hay.len()
+                && (hay[j].is_ascii_whitespace() || hay[j] == b'"' || hay[j] == b'`')
+            {
                 j += 1;
             }
             if j < hay.len() && hay[j] == b'(' {
@@ -163,6 +167,30 @@ mod tests {
         // 无括号的裸列名不是函数调用
         assert!(!contains_func_call("SELECT sleep FROM t", "sleep"));
         assert!(!contains_func_call("SELECT sleep2 FROM t", "sleep"));
+    }
+
+    #[test]
+    fn detects_quoted_function_names() {
+        for sql in [
+            "SELECT \"pg_read_file\"('/etc/passwd')",
+            "SELECT `load_file`('/etc/passwd')",
+            "SELECT pg_catalog.\"pg_read_file\"('/x')",
+            "SELECT \"PG_READ_FILE\" ( '/x' )",
+        ] {
+            assert!(
+                dangerous_func_called(sql).is_some(),
+                "引号包裹的函数名不得漏检: {sql}"
+            );
+        }
+        // 反例：引号列名未调用、前缀相同的普通函数不得误伤
+        assert!(!contains_func_call(
+            "SELECT \"pg_read_file\" FROM t",
+            "pg_read_file"
+        ));
+        assert!(!contains_func_call(
+            "SELECT \"my_pg_read_file\"('/x')",
+            "pg_read_file"
+        ));
     }
 
     #[test]

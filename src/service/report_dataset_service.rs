@@ -1675,22 +1675,17 @@ fn bind_named_params(
     let mut values: Vec<sea_orm::Value> = Vec::new();
     let bytes = sql_template.as_bytes();
     let mut i = 0usize;
-    let mut in_quote = false;
     let mut pg_index = 1usize;
     while i < bytes.len() {
         let c = bytes[i];
         match c {
-            b'\'' => {
-                if in_quote && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    out.extend_from_slice(b"''");
-                    i += 2;
-                    continue;
-                }
-                in_quote = !in_quote;
-                out.push(b'\'');
-                i += 1;
+            // 单引号字符串与双引号/反引号标识符内的冒号都不是命名参数（逐字保留整段）。
+            quote @ (b'\'' | b'"' | b'`') => {
+                let end = crate::common::dataset_sql::skip_quoted(sql_template, i, quote);
+                out.extend_from_slice(&bytes[i..end]);
+                i = end;
             }
-            b':' if !in_quote => {
+            b':' => {
                 // `::`（PG 类型转换）不是参数起点
                 if i > 0 && bytes[i - 1] == b':' {
                     out.push(b':');
@@ -1899,36 +1894,70 @@ async fn probe_columns_via_temp_view(
     }
 }
 
-async fn infer_columns(
-    sql_template: &str,
-    _db: &DatabaseConnection,
-) -> Result<Vec<String>, ServiceError> {
-    // SELECT 后至 FROM 前的顶层投影列清单
-    let upper = sql_template.to_ascii_uppercase();
-    let sel_pos = upper
-        .find("SELECT")
+/// 去掉成对的引号标识符外壳并还原双写转义（`"a,b"` → `a,b`，`"a""b"` → `a"b`）。
+fn normalize_projection_ident(raw: &str) -> String {
+    let t = raw.trim();
+    let bytes = t.as_bytes();
+    if bytes.len() >= 2 {
+        let quote = bytes[0];
+        if (quote == b'"' || quote == b'`') && bytes[bytes.len() - 1] == quote {
+            let inner = &t[1..t.len() - 1];
+            let inner_bytes = inner.as_bytes();
+            let mut out = Vec::with_capacity(inner_bytes.len());
+            let mut i = 0usize;
+            while i < inner_bytes.len() {
+                if inner_bytes[i] == quote {
+                    if i + 1 < inner_bytes.len() && inner_bytes[i + 1] == quote {
+                        out.push(quote);
+                        i += 2;
+                    } else {
+                        out.push(quote);
+                        i += 1;
+                    }
+                } else {
+                    out.push(inner_bytes[i]);
+                    i += 1;
+                }
+            }
+            return String::from_utf8(out).unwrap_or_else(|_| inner.to_string());
+        }
+    }
+    t.to_string()
+}
+
+/// 列元数据探针失败时的词法回退（纯函数，便于单测）。
+///
+/// b534：旧实现用 `" FROM "` 裸子串定位关系源、用 `rfind(" AS ")` / `rfind('.')`
+/// 解析投影，跨行/多空格 FROM 会漏定位，`EXTRACT(YEAR FROM d)`、字面量里的 FROM
+/// 和函数参数里的点会被误命中，`AS "x,y"` 还会被裸逗号切成两列 ⇒ 缓存错误 columns_meta。
+fn infer_columns_from_sql(sql_template: &str) -> Result<Vec<String>, ServiceError> {
+    use crate::common::dataset_sql::{
+        find_top_level_word, rfind_top_level_dot, rfind_top_level_word, split_top_level_commas,
+    };
+    let sel_pos = find_top_level_word(sql_template, "SELECT")
         .ok_or_else(|| ServiceError::bad_request(&crate::tr!("error.report.sql_must_select")))?;
-    let from_pos = upper[sel_pos..].find(" FROM ").map(|i| sel_pos + i);
+    let proj_start = sel_pos + "SELECT".len();
+    let from_pos = find_top_level_word(&sql_template[proj_start..], "FROM").map(|i| proj_start + i);
     let proj = match from_pos {
-        Some(fp) => &sql_template[sel_pos + 6..fp],
-        None => &sql_template[sel_pos + 6..],
+        Some(fp) => &sql_template[proj_start..fp],
+        None => &sql_template[proj_start..],
     };
     let mut cols = Vec::new();
     // b223：模板允许函数调用括号（`COUNT(a, b)`），切分必须按**顶层**逗号
-    for part in crate::common::dataset_sql::split_top_level_commas(proj) {
+    for part in split_top_level_commas(proj) {
         let part = part.trim();
         if part.is_empty() {
             continue;
         }
         // `expr AS alias` → alias；`table.col` → col；`*` → 跳过（回退为占位 colN）
-        let name = if let Some(pos) = part.to_ascii_uppercase().rfind(" AS ") {
-            part[pos + 4..].trim().trim_matches('"').to_string()
-        } else if let Some(pos) = part.rfind('.') {
-            part[pos + 1..].trim().to_string()
+        let name = if let Some(pos) = rfind_top_level_word(part, "AS") {
+            normalize_projection_ident(&part[pos + "AS".len()..])
+        } else if let Some(pos) = rfind_top_level_dot(part) {
+            normalize_projection_ident(&part[pos + 1..])
         } else if part == "*" {
             String::new()
         } else {
-            part.to_string()
+            normalize_projection_ident(part)
         };
         cols.push(if name.is_empty() {
             format!("col{}", cols.len() + 1)
@@ -1940,6 +1969,13 @@ async fn infer_columns(
         cols.push("col1".to_string());
     }
     Ok(cols)
+}
+
+async fn infer_columns(
+    sql_template: &str,
+    _db: &DatabaseConnection,
+) -> Result<Vec<String>, ServiceError> {
+    infer_columns_from_sql(sql_template)
 }
 
 #[cfg(test)]
@@ -2251,6 +2287,19 @@ mod tests {
         assert!(
             sql.contains("'a :not_a_param b'"),
             "字面量必须逐字保留，实际：{sql}"
+        );
+        assert_eq!(values.len(), 1, "只该有一个绑定，实际 {}", values.len());
+
+        // b534：双引号/反引号标识符内的冒号同样不是参数，且整段逐字保留
+        let (sql, values) = bind_named_params(
+            "SELECT \"a:b\", `c:d` FROM t WHERE id = :id",
+            &p,
+            DatabaseBackend::Sqlite,
+        )
+        .expect("引号标识符内的冒号不参与绑定");
+        assert!(
+            sql.contains("\"a:b\"") && sql.contains("`c:d`"),
+            "引号标识符必须逐字保留，实际：{sql}"
         );
         assert_eq!(values.len(), 1, "只该有一个绑定，实际 {}", values.len());
     }
@@ -2633,6 +2682,33 @@ mod tests {
             body.contains("strip_trailing_semicolon(sql_template)"),
             "MySQL TEMPORARY TABLE 追加 LIMIT 0 前必须剥尾分号"
         );
+    }
+
+    #[test]
+    fn b534_infer_columns_handles_multiline_from_functions_and_quoted_commas() {
+        let cols = infer_columns_from_sql(
+            "SELECT a,\n  COALESCE(b, c) AS label,\n  EXTRACT(YEAR FROM d) AS y,\n  e AS \"from\",\n  \"x,y\" AS \"quoted,alias\",\n  t.\"user_id\",\n  COUNT(t.id)\nFROM sys_user",
+        )
+        .expect("应能回退推断列名");
+        assert_eq!(
+            cols,
+            vec![
+                "a",
+                "label",
+                "y",
+                "from",
+                "quoted,alias",
+                "user_id",
+                "COUNT(t.id)"
+            ],
+            "项目顶层 FROM/AS/点/逗号都必须按词法与括号引号语义解析"
+        );
+        // 对照：无 FROM 的单 SELECT 与非 SELECT 入参
+        assert_eq!(
+            infer_columns_from_sql("SELECT 1 AS one").expect("无 FROM 也应能推断"),
+            vec!["one"]
+        );
+        assert!(infer_columns_from_sql("DELETE FROM sys_user").is_err());
     }
 
     /// b350 形状锁：本文件全部「读-写」写口必须带 update_time 快照 CAS（或明确豁免）。

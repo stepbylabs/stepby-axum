@@ -24,11 +24,18 @@ pub fn validate_select_template(sql: &str) -> Result<Vec<String>, String> {
     if sql.is_empty() {
         return Err("SQL 模板不能为空".to_string());
     }
-    // 1. 去字符串字面量后做关键字扫描（字面量内的关键字不误伤）
+    // 1. 去字符串字面量后做危险函数扫描（字面量内的关键字不误伤）；
+    // 关键字/分号/注释扫描则把三种引号片段（单引号字符串、双引号/反引号标识符）整体抹白，
+    // 避免 `"delete"` / `"a;b"` / `"a--b"` 这类合法引号标识符被误判成关键字或多语句。
     let stripped = strip_string_literals(sql);
-    let upper = stripped.to_ascii_uppercase();
-    // 2. 必须以 SELECT 开头
-    if !upper.starts_with("SELECT") {
+    let unquoted = blank_quoted_segments(sql);
+    let upper = unquoted.to_ascii_uppercase();
+    // 2. 必须以 SELECT 开头（首个词必须恰为 SELECT，防 `SELECTED`/`SELECT1` 混入）
+    let first_word_end = upper
+        .bytes()
+        .position(|b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b'$'))
+        .unwrap_or(upper.len());
+    if &upper[..first_word_end] != "SELECT" {
         return Err("仅允许 SELECT 查询".to_string());
     }
     // 3. DML/DDL/TCL 黑名单（词边界匹配，防列名误伤）
@@ -96,32 +103,25 @@ pub fn validate_select_template(sql: &str) -> Result<Vec<String>, String> {
     if upper.contains("--") || upper.contains("/*") || upper.contains('#') {
         return Err("不允许 SQL 注释".to_string());
     }
-    // 5. 多语句：去掉字面量后若存在分号，则只允许**末尾一个**分号
-    let semis: Vec<usize> = stripped
+    // 5. 多语句：去掉引号片段后若存在分号，则只允许**末尾一个**分号
+    let semis: Vec<usize> = unquoted
         .char_indices()
         .filter(|(_, c)| *c == ';')
         .map(|(i, _)| i)
         .collect();
-    if semis.len() > 1 || (semis.len() == 1 && semis[0] != stripped.trim_end().len() - 1) {
+    if semis.len() > 1 || (semis.len() == 1 && semis[0] != unquoted.trim_end().len() - 1) {
         return Err("仅允许单条语句（禁止 `;` 分隔多语句）".to_string());
     }
-    // 6. 占位符：`:name` 命名形态，参数名限标识符；去重后返回
+    // 6. 占位符：`:name` 命名形态，参数名限标识符；引号片段内的冒号不是参数；去重后返回
     let mut params: Vec<String> = Vec::new();
     let bytes = sql.as_bytes();
     let mut i = 0usize;
-    let mut in_quote = false;
     while i < bytes.len() {
-        let c = bytes[i] as char;
-        match c {
-            '\'' => {
-                if in_quote && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                in_quote = !in_quote;
-                i += 1;
+        match bytes[i] {
+            quote @ (b'\'' | b'"' | b'`') => {
+                i = skip_quoted(sql, i, quote);
             }
-            ':' if !in_quote => {
+            b':' => {
                 // b268：与 `mask_params_as_null`/`bind_named_params` 同一口径——`::`
                 // （PG 类型转换，如 `amount::numeric`）的第二个冒号不是参数起点，
                 // 否则 "numeric"/"int"/"date"/"text" 会被误提取成必填参数：
@@ -233,16 +233,14 @@ pub(crate) fn mask_params_as_null(sql: &str) -> String {
     let bytes = sql.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(sql.len());
     let mut i = 0usize;
-    let mut in_quote = false;
     while i < bytes.len() {
-        let c = bytes[i];
-        match c {
-            b'\'' => {
-                in_quote = !in_quote;
-                out.push(c);
-                i += 1;
+        match bytes[i] {
+            quote @ (b'\'' | b'"' | b'`') => {
+                let end = skip_quoted(sql, i, quote);
+                out.extend_from_slice(&bytes[i..end]);
+                i = end;
             }
-            b':' if !in_quote => {
+            b':' => {
                 let prev_is_colon = i > 0 && bytes[i - 1] == b':';
                 let start = i + 1;
                 let mut end = start;
@@ -256,11 +254,11 @@ pub(crate) fn mask_params_as_null(sql: &str) -> String {
                     i = end;
                     continue;
                 }
-                out.push(c);
+                out.push(b':');
                 i += 1;
             }
-            _ => {
-                out.push(c);
+            b => {
+                out.push(b);
                 i += 1;
             }
         }
@@ -344,19 +342,7 @@ fn validate_parens(sql: &str) -> Result<(), String> {
         match bytes[i] {
             // 引号标识符（`AS "a(b)"` / 反引号列名）里的括号不是语法括号；双写引号按转义跳过。
             quote @ (b'"' | b'`' | b'\'') => {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == quote {
-                        if i + 1 < bytes.len() && bytes[i + 1] == quote {
-                            i += 2;
-                        } else {
-                            i += 1;
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
+                i = skip_quoted(sql, i, quote);
             }
             b'(' => {
                 // 回看紧邻的标识符词（跳过空白）
@@ -398,30 +384,174 @@ fn validate_parens(sql: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 按**顶层**逗号切分（函数括号内的逗号不切）。
+/// 跳过从 `i`（引号起点）开始的一个 SQL 引号片段，返回结束后的字节下标。
+/// 支持 `''` / `""` / 反引号双写转义；未闭合时吞到末尾（由调用方/执行侧判语法错）。
+pub(crate) fn skip_quoted(sql: &str, mut i: usize, quote: u8) -> usize {
+    let bytes = sql.as_bytes();
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == quote {
+            if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                i += 2;
+            } else {
+                return i + 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// 把三种引号片段（单引号字符串、双引号/反引号标识符）整体替换为等长空格。
+/// 输出长度与原 SQL 逐字节一致，供关键字/分号/注释扫描使用。
+fn blank_quoted_segments(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            quote @ (b'\'' | b'"' | b'`') => {
+                let end = skip_quoted(sql, i, quote);
+                out.resize(out.len() + (end - i), b' ');
+                i = end;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// 按**顶层**逗号切分（函数括号、字符串字面量、引号标识符内的逗号不切）。
 ///
 /// b223 起模板允许 `COUNT(*)`/`SUM(a, b)` 这类函数调用括号，投影列清单不能再按裸
 /// `split(',')` 切——`COUNT(a, b)` 会被切成两列，列元数据凭空多一项、少一项都对不上真实结果集。
+/// b534：双引号/反引号标识符（`AS "x,y"`）里的逗号同样不是列分隔符，且 `''`/`""` 双写转义
+/// 按字面量规则跳过。
 pub fn split_top_level_commas(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut depth = 0usize;
-    let mut in_quote = false;
     let mut start = 0usize;
-    for (i, b) in bytes.iter().enumerate() {
-        match b {
-            b'\'' => in_quote = !in_quote,
-            b'(' if !in_quote => depth += 1,
-            b')' if !in_quote => depth = depth.saturating_sub(1),
-            b',' if !in_quote && depth == 0 => {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            quote @ (b'\'' | b'"' | b'`') => {
+                i = skip_quoted(text, i, quote);
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b',' if depth == 0 => {
                 out.push(&text[start..i]);
                 start = i + 1;
+                i += 1;
             }
-            _ => {}
+            _ => i += 1,
         }
     }
     out.push(&text[start..]);
     out
+}
+
+fn find_top_level_word_impl(sql: &str, word: &str, last: bool) -> Option<usize> {
+    if word.is_empty() {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    let mut found = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            quote @ (b'\'' | b'"' | b'`') => {
+                i = skip_quoted(sql, i, quote);
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            c if depth == 0 && (c.is_ascii_alphabetic() || c == b'_') => {
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+                {
+                    i += 1;
+                }
+                if sql[start..i].eq_ignore_ascii_case(word) {
+                    if !last {
+                        return Some(start);
+                    }
+                    found = Some(start);
+                }
+            }
+            c if c.is_ascii_digit() => {
+                i += 1;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+                {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    found
+}
+
+/// 定位顶层（括号深度 0）的裸关键字词起点；跳过字符串字面量与 `"` / 反引号标识符。
+///
+/// 供投影列回退推断区分 `EXTRACT(YEAR FROM d)` 的内层 FROM 与真正的关系源 FROM，
+/// 同时不被 `AS "from"` 这类引号别名或字面量里的同名文本误导。
+pub(crate) fn find_top_level_word(sql: &str, word: &str) -> Option<usize> {
+    find_top_level_word_impl(sql, word, false)
+}
+
+/// 从右往左定位最后一个顶层裸关键字词起点（用于最后一个顶层 `AS` 别名）。
+pub(crate) fn rfind_top_level_word(sql: &str, word: &str) -> Option<usize> {
+    find_top_level_word_impl(sql, word, true)
+}
+
+/// 定位最后一个顶层 `.`（跳过括号内与引号内的点），供 `table.col` 列名回退使用。
+pub(crate) fn rfind_top_level_dot(sql: &str) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    let mut found = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            quote @ (b'\'' | b'"' | b'`') => {
+                i = skip_quoted(sql, i, quote);
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'.' if depth == 0 => {
+                found = Some(i);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    found
 }
 
 /// 词边界匹配（前后为非字母数字下划线）
@@ -881,6 +1011,86 @@ mod tests {
         ] {
             validate_select_template(sql).unwrap_or_else(|e| panic!("不得误伤: {sql} -> {e}"));
         }
+    }
+
+    #[test]
+    fn b534_quoted_identifiers_are_not_keywords_params_or_semicolons() {
+        for sql in [
+            "SELECT \"delete\" FROM sys_user",
+            "SELECT `limit` FROM sys_user",
+            "SELECT \"a;b\" FROM sys_user",
+            "SELECT \"a--b\" FROM sys_user",
+            "SELECT \"a:b\" AS x FROM sys_user",
+            "SELECT 'a;b' AS x FROM sys_user",
+        ] {
+            let params = validate_select_template(sql)
+                .unwrap_or_else(|e| panic!("合法引号标识符/字面量不得误判: {sql} -> {e}"));
+            assert!(
+                params.is_empty(),
+                "引号内文本不得被当成参数: {sql} -> {params:?}"
+            );
+        }
+        let params = validate_select_template("SELECT \"a:b\" FROM t WHERE id = :id").unwrap();
+        assert_eq!(params, vec!["id".to_string()]);
+        // 引号包裹的危险函数名必须按危险函数拒绝（不再漏检/误报成括号分组）
+        let err = validate_select_template("SELECT \"pg_read_file\"('/etc/passwd')")
+            .expect_err("引号危险函数必须拒绝");
+        assert!(err.contains("禁止的函数调用"), "{err}");
+        // 引号内的冒号不得被掩码替换成 NULL（否则探针视图被改坏）
+        assert_eq!(
+            mask_params_as_null("SELECT \"a:b\", `c:d` FROM t WHERE id = :id"),
+            "SELECT \"a:b\", `c:d` FROM t WHERE id = NULL"
+        );
+    }
+
+    #[test]
+    fn b534_select_prefix_requires_word_boundary() {
+        for sql in [
+            "SELECTED 1 FROM sys_user",
+            "SELECT1 FROM sys_user",
+            "SELECT_x FROM sys_user",
+            "SELECT$FROM sys_user",
+        ] {
+            let err = validate_select_template(sql).expect_err("非 SELECT 单词不得放行");
+            assert!(err.contains("仅允许 SELECT"), "{sql} -> {err}");
+        }
+        for sql in [
+            "SELECT 1 FROM sys_user",
+            "select 1 from sys_user",
+            "SELECT*FROM sys_user",
+        ] {
+            validate_select_template(sql)
+                .unwrap_or_else(|e| panic!("合法 SELECT 不得误伤: {sql} -> {e}"));
+        }
+    }
+
+    #[test]
+    fn b534_split_top_level_commas_respects_quoted_identifiers() {
+        let cols = split_top_level_commas(
+            "a AS \"x,y\", b AS `m,n`, 'p,q' AS s, COALESCE(c, d) AS e, \"a\"\"b,c\" AS q",
+        );
+        assert_eq!(cols.len(), 5, "引号/函数内逗号不得切分: {cols:?}");
+        assert_eq!(cols[0].trim(), "a AS \"x,y\"");
+        assert_eq!(cols[4].trim(), "\"a\"\"b,c\" AS q");
+    }
+
+    #[test]
+    fn b534_top_level_word_helpers_ignore_quotes_and_nested_parens() {
+        let sql = "SELECT 1 AS \"from\", EXTRACT(YEAR FROM d) AS y FROM sys_user";
+        let from_pos = find_top_level_word(sql, "FROM").expect("应找到顶层 FROM");
+        assert_eq!(&sql[from_pos..from_pos + 4], "FROM");
+        assert!(
+            sql[from_pos..].starts_with("FROM sys_user"),
+            "不得命中引号别名或 EXTRACT 内层 FROM: {from_pos}"
+        );
+        let alias_sql = "a AS \"as\", b AS c";
+        let last_as = rfind_top_level_word(alias_sql, "AS").expect("应找到顶层 AS");
+        assert_eq!(&alias_sql[last_as..last_as + 2], "AS");
+        assert!(alias_sql[last_as..].starts_with("AS c"));
+        assert_eq!(rfind_top_level_dot("COALESCE(t.a, t.b)"), None);
+        let dotted = "t.\"a.b\"";
+        let dot = rfind_top_level_dot(dotted).expect("应找到顶层点");
+        assert_eq!(dot, 1);
     }
 
     #[test]

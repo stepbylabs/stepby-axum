@@ -286,6 +286,72 @@ fn is_alias_stop(t: &Token) -> bool {
     t.kind == TokKind::Word && (t.upper == "AS" || t.is_any_word(CLAUSE_STOP) || t.upper == "ON")
 }
 
+/// 一个独立合取项（`tenant_id = :__scope_tid`）之后允许出现的顶层 token。
+///
+/// 只认子句边界/逻辑连接词/末尾分号；`IS`、`=`、`+`、`)` 等一律不算——
+/// 否则 `tenant_id = :__scope_tid IS NOT TRUE` / `... = 0` 这类形态虽然词法上
+/// 含 `tenant_id = :__scope_tid`，执行语义却已不是租户等值过滤（跨租读绕过）。
+const SCOPE_TERM_TAIL_STOP: &[&str] = &[
+    "AND",
+    "WHERE",
+    "GROUP",
+    "ORDER",
+    "LIMIT",
+    "HAVING",
+    "OFFSET",
+    "UNION",
+    "EXCEPT",
+    "INTERSECT",
+    "JOIN",
+    "LEFT",
+    "RIGHT",
+    "INNER",
+    "OUTER",
+    "CROSS",
+    "FULL",
+    "NATURAL",
+    "WINDOW",
+    "FOR",
+    "USING",
+];
+
+fn is_scope_term_prefix(t: &Token) -> bool {
+    t.is_any_word(&["WHERE", "AND", "ON"])
+}
+
+/// 校验 scope 等值项的后缀边界：可选 PG 类型转换 `::type` 之后，必须是子句边界、
+/// 末尾分号（仅一个且位于最末）或 token 结束；其余（`IS`/链式 `=`/算术等）都拒绝。
+fn scope_term_suffix_ok(toks: &[Token], stripped: &str, mut idx: usize) -> bool {
+    // 允许 `tenant_id = :__scope_tid::bigint` / `::pg_catalog.int8` 这类不改写等值
+    // 语义的尾随转换，但转换后若再接 `= 0` / `IS NOT TRUE` 等仍会被下面的边界检查拒绝。
+    while matches!(
+        (toks.get(idx), toks.get(idx + 1), toks.get(idx + 2)),
+        (Some(c1), Some(c2), Some(ty))
+            if c1.kind == TokKind::Colon && c2.kind == TokKind::Colon && ty.kind == TokKind::Word
+    ) {
+        idx += 3;
+        while toks.get(idx).map(|t| t.kind) == Some(TokKind::Dot)
+            && toks.get(idx + 1).map(|t| t.kind) == Some(TokKind::Word)
+        {
+            idx += 2;
+        }
+    }
+    match toks.get(idx) {
+        None => true,
+        Some(t) if t.kind == TokKind::Word && SCOPE_TERM_TAIL_STOP.contains(&t.upper.as_str()) => {
+            true
+        }
+        Some(t)
+            if t.kind == TokKind::Op
+                && &stripped[t.start..t.end] == ";"
+                && idx + 1 == toks.len() =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
 /// 从 `idx` 起解析一条关系（`name[.name] [AS] [alias]`），返回消耗到的下标。
 fn parse_relation(text: &str, toks: &[Token], idx: usize) -> Result<(Relation, usize), String> {
     let mut i = idx;
@@ -428,7 +494,24 @@ pub fn analyze(sql: &str) -> Result<Analysis, String> {
             qualifier = Some(stripped[toks[i - 2].start..toks[i - 2].end].to_string());
             head = i - 2;
         }
-        let negated = head > 0 && toks[head - 1].is_word("NOT");
+        // 谓词必须处在合取项位置：前一个顶层 token 只能是 WHERE/AND/ON，
+        // 或 `WHERE/AND/ON NOT`（后者保留为 negated 以输出既有 NOT 专属报错）。
+        // 缺此前缀检查会让 `CASE WHEN tenant_id = :__scope_tid THEN ...`、算术表达式
+        // 等非过滤位置被当成合法覆盖；缺后缀边界检查则会让 `IS NOT TRUE`、链式 `= 0`
+        // 把等值比较变成恒真表达式，造成跨租户读。
+        let negated = if head > 0 && toks[head - 1].is_word("NOT") {
+            if head < 2 || !is_scope_term_prefix(&toks[head - 2]) {
+                continue;
+            }
+            true
+        } else if head > 0 && is_scope_term_prefix(&toks[head - 1]) {
+            false
+        } else {
+            continue;
+        };
+        if !scope_term_suffix_ok(&toks, &stripped, i + 4) {
+            continue;
+        }
         let in_where = where_range.map(|(s, e)| i >= s && i < e).unwrap_or(false);
         let in_join_on = join_ons
             .iter()
@@ -733,6 +816,69 @@ mod tests {
             p.iter().any(|m| m.contains("只能出现在")),
             "错位使用保留参数必须点名: {p:?}"
         );
+    }
+
+    #[test]
+    fn b534_scope_term_requires_conjunct_prefix_and_clause_boundary() {
+        // 高危绕过面：等值成立后追加布尔/算术操作，执行语义不再是租户过滤。
+        for (label, sql) in [
+            (
+                "is_not_true",
+                "SELECT user_id FROM sys_user WHERE tenant_id = :__scope_tid IS NOT TRUE",
+            ),
+            (
+                "is_false",
+                "SELECT user_id FROM sys_user WHERE tenant_id = :__scope_tid IS FALSE",
+            ),
+            (
+                "is_null",
+                "SELECT user_id FROM sys_user WHERE tenant_id = :__scope_tid IS NULL",
+            ),
+            (
+                "chained_eq",
+                "SELECT user_id FROM sys_user WHERE tenant_id = :__scope_tid = 0",
+            ),
+            (
+                "arithmetic_suffix",
+                "SELECT user_id FROM sys_user WHERE tenant_id = :__scope_tid + 100",
+            ),
+            (
+                "non_conjunct_prefix",
+                "SELECT user_id FROM sys_user WHERE CASE WHEN tenant_id = :__scope_tid THEN 1 ELSE 1 END = 1",
+            ),
+            (
+                "after_and_bad_suffix",
+                "SELECT user_id FROM sys_user WHERE status = '0' AND tenant_id = :__scope_tid IS NOT TRUE",
+            ),
+        ] {
+            let p = check(sql, &[("sys_user", RelationFacts::table(true))]);
+            assert!(
+                !p.is_empty(),
+                "{label} 不得当作合法租户过滤（跨租越权）: {p:?}"
+            );
+        }
+        // 对照正控：子句边界（AND / ORDER BY / 末尾分号）与合法 PG 类型转换仍须合规。
+        for (label, sql) in [
+            (
+                "and_boundary",
+                "SELECT user_id FROM sys_user WHERE status = '0' AND tenant_id = :__scope_tid AND user_name = 'x'",
+            ),
+            (
+                "order_boundary",
+                "SELECT user_id FROM sys_user WHERE tenant_id = :__scope_tid ORDER BY user_id",
+            ),
+            (
+                "trailing_semicolon",
+                "SELECT user_id FROM sys_user WHERE tenant_id = :__scope_tid;",
+            ),
+            (
+                "pg_cast_suffix",
+                "SELECT user_id FROM sys_user WHERE tenant_id = :__scope_tid::bigint",
+            ),
+        ] {
+            let p = check(sql, &[("sys_user", RelationFacts::table(true))]);
+            assert!(p.is_empty(), "{label} 应保持合规: {p:?}");
+        }
     }
 
     #[test]

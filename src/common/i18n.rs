@@ -843,7 +843,7 @@ mod tests {
     fn with_locale_sync_restores_previous_locale_when_nested() {
         let got = with_locale_sync("en-US", || {
             assert_eq!(current_locale(), "en-US");
-            let inner = with_locale_sync("zh-CN", || current_locale());
+            let inner = with_locale_sync("zh-CN", current_locale);
             assert_eq!(inner, "zh-CN");
             current_locale()
         });
