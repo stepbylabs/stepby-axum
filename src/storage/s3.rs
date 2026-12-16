@@ -20,6 +20,10 @@ use crate::storage::{
     signature, signing_key, string_to_sign,
 };
 
+/// ListObjectsV2 单页 XML 响应体上限（8 MiB，b544）：单页最多 1000 条目，正常远小于此上限；
+/// 防止异常 S3 兼容端点/代理返回超大响应体撑爆内存。
+const S3_LIST_RESPONSE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
 /// S3 兼容对象存储后端
 pub struct S3Backend {
     client: reqwest::Client,
@@ -254,10 +258,16 @@ impl S3Backend {
             let resp = self
                 .signed_send(reqwest::Method::GET, &self.list_uri(), &query, None, b"")
                 .await?;
-            let xml = resp.text().await.map_err(|e| {
-                tracing::error!("读取 ListObjectsV2 响应失败: {e}");
+            let xml_bytes = crate::common::http_body_limit::read_response_limited(
+                resp,
+                S3_LIST_RESPONSE_MAX_BYTES,
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!("读取 ListObjectsV2 响应失败或超限: {e}");
                 AppError::internal(&crate::tr!("error.storage.s3_list_failed"))
             })?;
+            let xml = String::from_utf8_lossy(&xml_bytes).into_owned();
 
             let parsed: ListBucketResult = quick_xml::de::from_str(&xml).map_err(|e| {
                 tracing::error!(

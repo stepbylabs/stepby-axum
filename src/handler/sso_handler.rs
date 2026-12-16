@@ -689,16 +689,12 @@ pub async fn client_logo(
             &OidcError::new("not_found", crate::tr!("error.sso.logo_unavailable")),
         );
     }
-    let bytes = match resp.bytes().await {
-        Ok(b) if b.len() <= MAX_LOGO_BYTES => b,
-        Ok(_) => {
-            tracing::warn!(url = %url, "同意页 logo 代理：体积超限，拒绝");
-            return oidc_error_response(
-                StatusCode::NOT_FOUND,
-                &OidcError::new("not_found", crate::tr!("error.sso.logo_unavailable")),
-            );
-        }
-        Err(_) => {
+    let bytes = match crate::common::http_body_limit::read_response_limited(resp, MAX_LOGO_BYTES)
+        .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(url = %url, error = %e, "同意页 logo 代理：响应体超限或读取失败，拒绝");
             return oidc_error_response(
                 StatusCode::NOT_FOUND,
                 &OidcError::new("not_found", crate::tr!("error.sso.logo_unavailable")),

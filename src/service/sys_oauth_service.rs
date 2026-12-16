@@ -55,6 +55,9 @@ const AUTH_PWD_LEN: usize = 20;
 const USERNAME_MAX_ATTEMPTS: u32 = 8;
 /// 用户名最大长度（对齐 sys_user.user_name 业务约束 <30）
 const USERNAME_MAX_LEN: usize = 24;
+/// OAuth token 端点响应体硬上限（1 MiB，b544）：正常令牌 JSON 仅几 KiB，超限说明
+/// IdP 配置错误或响应异常，必须在流式读取阶段中止，避免 OOM/日志被撑爆。
+const OAUTH_TOKEN_RESPONSE_MAX_BYTES: usize = 1024 * 1024;
 
 // 提供商类型白名单
 const PROVIDER_TYPES: &[&str] = &["github", "gitee", "wecom", "oidc"];
@@ -1293,7 +1296,13 @@ impl SysOauthService {
                 ServiceError::bad_request(&crate::tr!("error.oauth.token_exchange_failed"))
             })?;
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|_| {
+        let bytes = crate::common::http_body_limit::read_response_limited(
+            resp,
+            OAUTH_TOKEN_RESPONSE_MAX_BYTES,
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!("OAuth token 端点响应读取失败或超限: {}", e);
             ServiceError::bad_request(&crate::tr!("error.oauth.token_exchange_failed"))
         })?;
 
@@ -1324,7 +1333,7 @@ impl SysOauthService {
             tracing::error!(
                 "OAuth token 端点返回错误 status={} body={}",
                 status,
-                String::from_utf8_lossy(&bytes)
+                crate::common::outbound_error_body::mask_and_clip(&String::from_utf8_lossy(&bytes))
             );
             return Err(ServiceError::bad_request(&crate::tr!(
                 "error.oauth.token_exchange_failed"

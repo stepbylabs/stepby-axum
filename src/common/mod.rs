@@ -51,6 +51,8 @@ pub mod flow_graph;
 pub mod held_lock;
 // b184：已抢占的幂等槽位 RAII 守卫（成功保留 / 失败删除 / 取消 Drop 兜底删除）
 pub mod http_download;
+// 出站 HTTP 响应体的有界流式读取单一实现（b544）
+pub mod http_body_limit;
 pub mod http_status;
 pub mod i18n;
 pub mod idempotency_slot;

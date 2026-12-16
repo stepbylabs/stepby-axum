@@ -14,6 +14,9 @@ use crate::common::error::AppError;
 use crate::common::ssrf::{validate_host_resolution, validate_url};
 use crate::config::settings::{UploadScanConfig, UploadScanMode};
 
+/// 扫描端点成功响应体上限（256 KiB，b544）：判定 JSON 仅几十字节，超限即按不可用处理。
+const MAX_SCAN_RESPONSE_BYTES: usize = 256 * 1024;
+
 /// 单次扫描的原始结果（与处置策略解耦，便于单测直接断言）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScanOutcome {
@@ -131,9 +134,15 @@ pub async fn scan_bytes(cfg: &UploadScanConfig, filename: &str, bytes: &[u8]) ->
                 };
             }
             // 成功路径要解析原文，必须拿未遮蔽的响应体；读失败上抛成可读的 reason，
-            // 而不是折成空串再让 parse_verdict 报"响应不是 JSON"（同一族的第二个断面）
-            let body = match resp.text().await {
-                Ok(body) => body,
+            // 而不是折成空串再让 parse_verdict 报"响应不是 JSON"（同一族的第二个断面）。
+            // b544：流式限长读取（256 KiB），防止异常/恶意扫描端点返回超大响应体撑爆内存。
+            let body = match crate::common::http_body_limit::read_response_limited(
+                resp,
+                MAX_SCAN_RESPONSE_BYTES,
+            )
+            .await
+            {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
                 Err(e) => {
                     return ScanOutcome::Unavailable {
                         reason: format!("扫描端点响应体读取失败（{e}）"),

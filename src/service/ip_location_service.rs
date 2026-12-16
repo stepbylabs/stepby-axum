@@ -211,6 +211,14 @@ pub const CONFIG_KEY_AUTO_UPDATE_ENABLED: &str = "ip_location.auto_update_enable
 /// 不再各写一个 `300`（同一件事写两遍就有两个严格度，AGENTS ㉘）。
 pub const IP_DOWNLOAD_TIMEOUT_SECS: u64 = 300;
 
+/// 下载响应的内存硬上限（256 MiB，b544）：GeoLite2-City 归档约 70 MiB；超限说明镜像
+/// 异常或恶意，必须在流式读取阶段中止，不能先读进内存再判断。
+pub const IP_DB_DOWNLOAD_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// 单个 `.mmdb` 条目解压后的硬上限（128 MiB，b544）：防御 tar.gz 解压炸弹。
+pub const MAX_MMDB_EXTRACT_BYTES: usize = 128 * 1024 * 1024;
+/// tar.gz 解压流累计字节硬上限（512 MiB，b544）：防归档里塞入海量无关条目耗尽 CPU/IO。
+pub const MAX_TAR_GZ_UNPACKED_BYTES: usize = 512 * 1024 * 1024;
+
 /// P3TERX 镜像下载 URL（直接提供 .mmdb 文件，无需解压）
 const P3TERX_URL: &str =
     "https://github.com/P3TERX/GeoLite.mmdb/releases/latest/download/GeoLite2-City.mmdb";
@@ -600,10 +608,12 @@ impl IpLocationService {
             anyhow::bail!("P3TERX download failed, HTTP status: {}", response.status());
         }
 
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| anyhow::anyhow!("failed to read P3TERX response body: {}", e))?;
+        let bytes = crate::common::http_body_limit::read_response_limited(
+            response,
+            IP_DB_DOWNLOAD_MAX_BYTES,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to read P3TERX response body: {}", e))?;
 
         if bytes.len() < crate::common::constants::MMDB_MIN_FILE_SIZE {
             anyhow::bail!(
@@ -616,7 +626,7 @@ impl IpLocationService {
         let sha256 = calculate_sha256(&bytes);
         tracing::info!("P3TERX 下载完成: {} bytes, SHA256={}", bytes.len(), sha256);
 
-        Ok((bytes.to_vec(), sha256))
+        Ok((bytes, sha256))
     }
 
     /// 从 MaxMind 官方下载（tar.gz 格式，需解压提取 .mmdb）
@@ -658,14 +668,19 @@ impl IpLocationService {
             anyhow::bail!("MaxMind download failed, HTTP status: {status}, response: {body}");
         }
 
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| anyhow::anyhow!("failed to read MaxMind response body: {}", e))?;
+        let bytes = crate::common::http_body_limit::read_response_limited(
+            response,
+            IP_DB_DOWNLOAD_MAX_BYTES,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to read MaxMind response body: {}", e))?;
         outbound.succeeded();
 
-        // 解压 tar.gz 并提取 .mmdb 文件
-        let mmdb_bytes = extract_mmdb_from_tar_gz(&bytes)
+        // 解压 tar.gz 并提取 .mmdb 文件。解压是同步 CPU/IO 密集操作，放到 blocking 线程池，
+        // 避免恶意或超大归档卡住 Tokio worker（b544）。
+        let mmdb_bytes = tokio::task::spawn_blocking(move || extract_mmdb_from_tar_gz(&bytes))
+            .await
+            .map_err(|e| anyhow::anyhow!("failed to run tar.gz extraction task: {}", e))?
             .map_err(|e| anyhow::anyhow!("failed to extract tar.gz: {}", e))?;
 
         let sha256 = calculate_sha256(&mmdb_bytes);
@@ -788,23 +803,55 @@ fn calculate_sha256(bytes: &[u8]) -> String {
     hex_encode_digest(&hasher.finalize())
 }
 
-/// 从 tar.gz 字节流中提取 .mmdb 文件
+/// 从 tar.gz 字节流中提取 .mmdb 文件（使用默认硬上限）
 fn extract_mmdb_from_tar_gz(tar_gz_bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+    extract_mmdb_from_tar_gz_limited(
+        tar_gz_bytes,
+        MAX_MMDB_EXTRACT_BYTES,
+        MAX_TAR_GZ_UNPACKED_BYTES,
+    )
+}
+
+/// 从 tar.gz 字节流中提取 .mmdb 文件（带上限的纯函数，供单测注入小上限）
+///
+/// 两层上限（b544）：
+/// - 解压流总字节 `max_total_bytes`：`GzDecoder.take(..)` 限制整个归档解压量；
+/// - 目标 `.mmdb` 条目 `max_mmdb_bytes`：`entry.take(max + 1)` 读满即判超限，
+///   不会把解压炸弹整段读进内存。
+fn extract_mmdb_from_tar_gz_limited(
+    tar_gz_bytes: &[u8],
+    max_mmdb_bytes: usize,
+    max_total_bytes: usize,
+) -> anyhow::Result<Vec<u8>> {
     use flate2::read::GzDecoder;
     use std::io::Read;
 
-    let gz = GzDecoder::new(tar_gz_bytes);
+    let gz = GzDecoder::new(tar_gz_bytes).take(max_total_bytes as u64);
     let mut archive = tar::Archive::new(gz);
 
     for entry in archive.entries()? {
-        let mut entry = entry?;
+        let entry = entry?;
         let path = entry.path()?;
         let path_str = path.to_string_lossy();
 
         // 查找 .mmdb 文件（通常路径形如 GeoLite2-City_YYYYMMDD/GeoLite2-City.mmdb）
         if path_str.ends_with(".mmdb") {
+            if !entry.header().entry_type().is_file() {
+                // 跳过符号链接/目录等特殊条目，避免把非普通文件当数据读取
+                continue;
+            }
+            let read_cap = max_mmdb_bytes.saturating_add(1) as u64;
             let mut buffer = Vec::new();
-            entry.read_to_end(&mut buffer)?;
+            entry.take(read_cap).read_to_end(&mut buffer)?;
+            if buffer.len() > max_mmdb_bytes {
+                anyhow::bail!(
+                    ".mmdb entry exceeds decompressed limit ({} bytes), possible decompression bomb",
+                    max_mmdb_bytes
+                );
+            }
+            if buffer.is_empty() {
+                anyhow::bail!(".mmdb file is empty in tar.gz archive");
+            }
             return Ok(buffer);
         }
     }
@@ -902,6 +949,68 @@ mod tests {
         assert!(
             ensure_envelope_fits("MaxMind License Key", &"k".repeat(200), "").is_ok(),
             "未配密钥时长度闸不得抢先报错"
+        );
+    }
+
+    /// 构造单条目 tar.gz 字节流（供解压上限测试）。
+    fn build_tar_gz(entry_name: &str, data: &[u8]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, entry_name, data)
+                .expect("写入 tar 条目");
+            builder.finish().expect("完成 tar 归档");
+        }
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(&tar_bytes).expect("压缩 tar 归档");
+        gz.finish().expect("完成 gzip 流")
+    }
+
+    #[test]
+    fn extract_mmdb_from_tar_gz_returns_entry_bytes_within_limits() {
+        let payload = b"fake-mmdb-payload-123";
+        let archive = build_tar_gz("GeoLite2-City_20261216/GeoLite2-City.mmdb", payload);
+        let extracted = extract_mmdb_from_tar_gz(&archive).expect("合法归档必须正常解压");
+        assert_eq!(extracted, payload);
+    }
+
+    #[test]
+    fn extract_mmdb_from_tar_gz_rejects_oversized_mmdb_entry() {
+        let archive = build_tar_gz("GeoIP.mmdb", b"0123456789");
+        let err = extract_mmdb_from_tar_gz_limited(&archive, 4, 1024 * 1024)
+            .expect_err(".mmdb 条目超过上限必须拒绝");
+        assert!(
+            err.to_string().contains("exceeds decompressed limit"),
+            "错误必须点名解压上限：{err}"
+        );
+    }
+
+    #[test]
+    fn extract_mmdb_from_tar_gz_rejects_total_unpacked_limit_and_missing_entry() {
+        let archive = build_tar_gz("GeoIP.mmdb", &[b'x'; 256]);
+        assert!(
+            extract_mmdb_from_tar_gz_limited(&archive, 1024, 16).is_err(),
+            "解压流总量超限必须拒绝"
+        );
+        let no_mmdb = build_tar_gz("README.txt", b"hello");
+        let err = extract_mmdb_from_tar_gz(&no_mmdb).expect_err("没有 .mmdb 条目必须报错");
+        assert!(
+            err.to_string().contains(".mmdb file not found"),
+            "错误必须点名缺少 .mmdb：{err}"
+        );
+        let empty = build_tar_gz("GeoIP.mmdb", b"");
+        assert!(
+            extract_mmdb_from_tar_gz(&empty).is_err(),
+            "空 .mmdb 条目不得当作有效库返回"
         );
     }
 
