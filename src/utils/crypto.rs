@@ -408,7 +408,7 @@ pub fn rewrap_encrypted_value_with_previous(
 /// 解密敏感配置值（显式注入轮换旧密钥——测试友好，避免 env 并行污染）
 ///
 /// 输入前缀决定密文格式，密钥选择统一走"当前密钥优先、旧密钥回退"（见
-/// [`decrypt_with_rotation_fallback`]）：
+/// `decrypt_with_rotation_fallback`）：
 /// - `enc3:k1`：当前主密钥（轮换前旧密钥写入的 k1 密文当前密钥解不开时回退 `previous`）
 /// - `enc3:k0`：`previous` 提供的轮换过渡期旧密钥，`None` 则失败
 /// - `enc2:`：v2 信封（`salt[16] || nonce[12] || ciphertext`），PBKDF2 派生（同样支持回退）
