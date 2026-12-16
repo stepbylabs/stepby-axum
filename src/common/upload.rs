@@ -478,6 +478,14 @@ pub fn resolve_kind_dir(cfg: &UploadConfig, kind: &str) -> Option<String> {
         .cloned()
 }
 
+/// 扩展名是否落在运维白名单内（大小写不敏感，`jpg`/`jpeg` 按图片别名归一并比较）。
+pub(crate) fn is_ext_allowed(allowed_exts: &[String], ext: &str) -> bool {
+    let normalized = crate::common::image::normalize_ext(ext);
+    allowed_exts
+        .iter()
+        .any(|allowed| crate::common::image::normalize_ext(allowed) == normalized)
+}
+
 /// 统一文件保存入口（P0-3 上传链路收敛）
 ///
 /// 三处上传 handler（common_handler / file_handler / 头像）此前各自重复实现
@@ -526,10 +534,7 @@ pub async fn save_upload_bytes(
             ext = declared_ext
         )));
     }
-    if !allowed_exts
-        .iter()
-        .any(|a| a.eq_ignore_ascii_case(&declared_ext))
-    {
+    if !is_ext_allowed(allowed_exts, &declared_ext) {
         return Err(AppError::bad_request(&crate::tr!(
             "error.file.unsupported_type",
             ext = declared_ext
@@ -550,6 +555,19 @@ pub async fn save_upload_bytes(
                 detected = %detected,
                 "图片扩展名与实际类型不一致，以 magic bytes 为准"
             );
+        }
+        // 实际类型会覆盖声明扩展名落盘，因此必须用 detected 再走一遍白名单：
+        // 否则运维只放行 jpg 时，声明 jpg 却携带 PNG 字节会以 .png 成功落盘。
+        if DANGEROUS_EXTS.contains(&detected.as_str()) || !is_ext_allowed(allowed_exts, &detected) {
+            tracing::warn!(
+                declared = %declared_ext,
+                detected = %detected,
+                "图片实际类型不在运维允许扩展名白名单内"
+            );
+            return Err(AppError::bad_request(&crate::tr!(
+                "error.file.unsupported_type",
+                ext = detected
+            )));
         }
         detected
     } else {
@@ -1080,6 +1098,54 @@ mod tests {
         .await
         .expect_err("magic 不匹配应失败");
         assert_eq!(err.code, 400);
+    }
+
+    #[tokio::test]
+    async fn save_upload_bytes_rejects_detected_image_outside_whitelist() {
+        let backend = MockBackend(Arc::new(Mutex::new(Vec::new())));
+        let cfg = UploadConfig {
+            common_allowed_exts: vec!["jpg".to_string()],
+            ..Default::default()
+        };
+        let err = save_upload_bytes(
+            &backend,
+            PNG_MAGIC,
+            Some("jpg"),
+            Some("photo.jpg"),
+            &cfg,
+            0,
+            UploadKind::Common,
+        )
+        .await
+        .expect_err("实际识别为 PNG 但运维只允许 jpg，必须以实际类型复检并拒绝");
+        assert_eq!(err.code, 400);
+        assert!(err.message.contains("png"));
+        assert!(
+            backend.0.lock().unwrap().is_empty(),
+            "被拒绝的上传不得写入存储后端"
+        );
+    }
+
+    #[tokio::test]
+    async fn save_upload_bytes_treats_jpg_jpeg_as_same_whitelist_alias() {
+        let backend = MockBackend(Arc::new(Mutex::new(Vec::new())));
+        let cfg = UploadConfig {
+            common_allowed_exts: vec!["jpeg".to_string()],
+            ..Default::default()
+        };
+        let file = save_upload_bytes(
+            &backend,
+            JPG_MAGIC,
+            Some("jpg"),
+            Some("photo.jpg"),
+            &cfg,
+            0,
+            UploadKind::Common,
+        )
+        .await
+        .expect("白名单配置 jpeg 时声明 jpg 属于同一图片类型，应放行");
+        assert_eq!(file.ext, "jpg");
+        assert!(file.new_filename.ends_with(".jpg"));
     }
 
     #[tokio::test]

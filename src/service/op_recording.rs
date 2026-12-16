@@ -1538,6 +1538,10 @@ impl OpRecordingService {
 }
 
 /// 文件名安全化（保留字母/数字/中日韩字符，其余折叠成 `-`）。
+///
+/// 折叠后先 trim 首尾 `-`，按 60 UTF-8 字节截断后再 trim 一次尾部 `-`：
+/// 截断可能恰好落在分隔符上（如 59 个 `a` + ` b` 折叠为 61 字节），
+/// 不二次 trim 会留下尾部 `-`，与前端 `slugifyFilename` 的“首尾 - 去掉”契约不一致。
 pub fn sanitize_filename(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut last_dash = false;
@@ -1550,11 +1554,16 @@ pub fn sanitize_filename(raw: &str) -> String {
             last_dash = true;
         }
     }
-    let trimmed = out.trim_matches('-').to_string();
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        return "recording".to_string();
+    }
+    let truncated = truncate_bytes(trimmed, 60).0;
+    let trimmed = truncated.trim_end_matches('-');
     if trimmed.is_empty() {
         "recording".to_string()
     } else {
-        truncate_bytes(&trimmed, 60).0
+        trimmed.to_string()
     }
 }
 
@@ -1641,6 +1650,24 @@ mod tests {
             note: None,
             create_time: None,
         }
+    }
+
+    /// 截断落在分隔符上时去掉尾部 `-`，与前端 `slugifyFilename` 保持逐输入一致。
+    #[test]
+    fn sanitize_filename_trims_trailing_dash_after_byte_truncation() {
+        let ascii = format!("{} b", "a".repeat(59));
+        assert_eq!(sanitize_filename(&ascii), "a".repeat(59));
+        let exact = format!("{} b", "a".repeat(58));
+        assert_eq!(sanitize_filename(&exact), format!("{}-b", "a".repeat(58)));
+
+        let zh = "清".repeat(19);
+        assert_eq!(sanitize_filename(&format!("{zh} 测")), zh);
+
+        assert_eq!(sanitize_filename("***"), "recording");
+        assert_eq!(
+            sanitize_filename("recording-7-清理测试数据.sh"),
+            "recording-7-清理测试数据-sh"
+        );
     }
 
     /// 导出的 curl 脚本是**给运维直接 `sh` 执行的**，所以路径 / 查询串 / 内容类型 /

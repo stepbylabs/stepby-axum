@@ -593,6 +593,10 @@ mod tests {
         };
         assert!(DataRuleService::validate_dto(&base("sys_user", "create_by")).is_ok());
         assert!(
+            DataRuleService::validate_dto(&base("_audit", "_id")).is_ok(),
+            "后端 is_valid_identifier 允许下划线开头（只拒绝数字开头），前端表单必须同口径"
+        );
+        assert!(
             DataRuleService::validate_dto(&base("sys_user; DROP TABLE x", "create_by")).is_err()
         );
         assert!(DataRuleService::validate_dto(&base("SysUser", "create_by")).is_err());

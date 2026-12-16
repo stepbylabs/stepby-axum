@@ -627,7 +627,7 @@ pub fn validate_init(
     body_limit: usize,
     cfg: &UploadConfig,
 ) -> Result<String, AppError> {
-    use crate::common::upload::DANGEROUS_EXTS;
+    use crate::common::upload::{DANGEROUS_EXTS, is_ext_allowed};
 
     let ext = file_name
         .rsplit('.')
@@ -644,10 +644,7 @@ pub fn validate_init(
             ext = ext
         )));
     }
-    let allowed = cfg
-        .common_allowed_exts
-        .iter()
-        .any(|a| a.eq_ignore_ascii_case(&ext));
+    let allowed = is_ext_allowed(&cfg.common_allowed_exts, &ext);
     if !allowed {
         return Err(AppError::bad_request(&crate::tr!(
             "error.file.unsupported_type",
@@ -1095,6 +1092,18 @@ mod tests {
         assert!(validate_init("evil.html", 1, 100, 0, 10 * 1024 * 1024, &cfg).is_err());
         assert!(validate_init("evil.exe", 1, 100, 0, 10 * 1024 * 1024, &cfg).is_err());
         assert!(validate_init("no_ext_allowed.txt", 1, 100, 0, 10 * 1024 * 1024, &cfg).is_err());
+    }
+
+    #[test]
+    fn test_validate_init_accepts_jpg_jpeg_alias_consistently() {
+        let mut cfg = base_cfg();
+        cfg.common_allowed_exts = vec!["jpeg".to_string()];
+        let ext = validate_init("photo.jpg", 1, 100, 0, 10 * 1024 * 1024, &cfg).unwrap();
+        assert_eq!(ext, "jpg");
+        assert!(
+            validate_init("photo.png", 1, 100, 0, 10 * 1024 * 1024, &cfg).is_err(),
+            "别名归一不能放宽到未配置的图片类型"
+        );
     }
 
     #[test]
