@@ -239,31 +239,46 @@ impl AiService {
         )
     }
 
-    /// 从 LLM 文本提取 SQL（优先 ```sql 代码块；否则找以 SELECT 开头的首行）
+    /// 从 LLM 文本提取 SQL（优先带 SQL 语言标签的围栏块，其次 SELECT 开头的围栏块或首行）
     fn extract_sql(answer: &str) -> Option<String> {
-        if let Some(start) = answer.find("```sql") {
-            let after = &answer[start + 6..];
-            if let Some(end) = after.find("```") {
-                let s = after[..end].trim();
-                if !s.is_empty() {
-                    return Some(s.to_string());
-                }
+        let blocks = fenced_code_blocks(answer);
+        // 优先带 SQL 语言标签的代码块（标签大小写不敏感；允许 ```SQL SELECT ...``` 单行围栏）
+        for (tag, body) in &blocks {
+            if is_sql_fence_lang(tag) && !body.trim().is_empty() {
+                return Some(body.trim().to_string());
             }
         }
-        if let Some(start) = answer.find("```") {
-            let after = &answer[start + 3..];
-            if let Some(end) = after.find("```") {
-                let s = after[..end].trim();
-                if s.to_uppercase().starts_with("SELECT") {
-                    return Some(s.to_string());
-                }
+        // 其次任意语言围栏块中正文以 SELECT 开头的第一块
+        for (_, body) in &blocks {
+            let trimmed = body.trim();
+            if starts_with_select(trimmed) {
+                return Some(trimmed.to_string());
             }
         }
-        answer
-            .lines()
-            .map(str::trim)
-            .find(|l| l.to_uppercase().starts_with("SELECT"))
-            .map(|s| s.trim_end_matches(';').to_string())
+        // 最后逐行找以 SELECT 开头的行，剥离行内围栏与尾部闭合反引号
+        for line in answer.lines() {
+            let trimmed = line.trim();
+            let candidate = if let Some(rest) = trimmed.strip_prefix("```") {
+                let rest = rest.trim_start();
+                let (token, after) = split_first_token(rest);
+                if is_sql_fence_lang(token) {
+                    after.trim_start()
+                } else {
+                    rest
+                }
+            } else {
+                trimmed
+            };
+            let candidate = candidate.trim_end_matches('`').trim();
+            if !starts_with_select(candidate) {
+                continue;
+            }
+            let sql = candidate.trim_end_matches(';').trim_end();
+            if !sql.is_empty() {
+                return Some(sql.to_string());
+            }
+        }
+        None
     }
 
     /// 受控执行守卫通过的 SQL，返回 (列名, 行数组)。
@@ -748,6 +763,131 @@ fn truthy(value: &serde_json::Value) -> bool {
     }
 }
 
+/// SQL 围栏语言标签（大小写不敏感）。
+fn is_sql_fence_lang(token: &str) -> bool {
+    matches!(
+        token.trim().to_ascii_lowercase().as_str(),
+        "sql"
+            | "mysql"
+            | "postgresql"
+            | "postgres"
+            | "pgsql"
+            | "sqlite"
+            | "sqlite3"
+            | "tsql"
+            | "plsql"
+            | "mssql"
+    )
+}
+
+/// 按首个空白切出 token 与其后的剩余文本。
+fn split_first_token(s: &str) -> (&str, &str) {
+    match s.find(char::is_whitespace) {
+        Some(idx) => (&s[..idx], &s[idx..]),
+        None => (s, ""),
+    }
+}
+
+/// Markdown 围栏首行是否像语言标签（如 `python` / `text` / `sqlite3`）。
+fn is_plain_language_tag(token: &str) -> bool {
+    let mut chars = token.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '.' | '#'))
+}
+
+/// SQL 起始关键字：无语言标签的多行块首行可能是 `SELECT` 代码而非围栏标签，不得剥掉。
+fn is_sql_start_keyword(token: &str) -> bool {
+    matches!(
+        token.trim().to_ascii_lowercase().as_str(),
+        "select"
+            | "with"
+            | "insert"
+            | "update"
+            | "delete"
+            | "from"
+            | "where"
+            | "group"
+            | "order"
+            | "limit"
+            | "values"
+            | "create"
+            | "drop"
+            | "alter"
+            | "pragma"
+            | "explain"
+            | "show"
+            | "describe"
+            | "union"
+    )
+}
+
+/// 把围栏块原文拆成 `(语言标签, 正文)`；支持多行、单行以及首行直接写 SQL 的无标签块。
+fn fence_info_and_body(raw: &str) -> (String, String) {
+    if let Some((first, rest)) = raw.split_once('\n') {
+        let info_line = first.trim();
+        if info_line.is_empty() {
+            return (String::new(), rest.trim().to_string());
+        }
+        let (first_token, remainder) = split_first_token(info_line);
+        if is_sql_fence_lang(first_token) {
+            // 兼容 ```` ```SQL SELECT ... ```` 紧跟换行的写法：语言标签后同一行剩余内容不得丢
+            let body = format!("{}\n{}", remainder.trim(), rest).trim().to_string();
+            return (first_token.to_ascii_lowercase(), body);
+        }
+        if !info_line.chars().any(char::is_whitespace)
+            && is_plain_language_tag(info_line)
+            && !is_sql_start_keyword(info_line)
+        {
+            return (info_line.to_ascii_lowercase(), rest.trim().to_string());
+        }
+        return (String::new(), raw.trim().to_string());
+    }
+    let line = raw.trim();
+    if line.is_empty() {
+        return (String::new(), String::new());
+    }
+    let (first_token, rest) = split_first_token(line);
+    if is_sql_fence_lang(first_token) {
+        return (first_token.to_ascii_lowercase(), rest.trim().to_string());
+    }
+    (String::new(), line.to_string())
+}
+
+/// 扫描回答中的全部围栏代码块，逐一拆分语言标签与正文。
+fn fenced_code_blocks(answer: &str) -> Vec<(String, String)> {
+    let mut blocks = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = answer[cursor..].find("```") {
+        let open = cursor + rel;
+        let body_start = open + 3;
+        if let Some(close_rel) = answer[body_start..].find("```") {
+            let raw = &answer[body_start..body_start + close_rel];
+            blocks.push(fence_info_and_body(raw));
+            cursor = body_start + close_rel + 3;
+        } else {
+            let raw = &answer[body_start..];
+            blocks.push(fence_info_and_body(raw));
+            break;
+        }
+    }
+    blocks
+}
+
+/// 是否以 SELECT 关键字开头（大小写不敏感，且不得把 SELECTED 之类误当关键字）。
+fn starts_with_select(s: &str) -> bool {
+    let trimmed = s.trim_start();
+    let Some(prefix) = trimmed.get(..6) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("select") {
+        return false;
+    }
+    match trimmed[6..].chars().next() {
+        None => true,
+        Some(c) => !(c.is_ascii_alphanumeric() || c == '_'),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,6 +916,64 @@ mod tests {
         let platform = AiService::system_prompt(&schema, 0);
         assert!(!platform.contains("6. 6."));
         assert!(platform.contains("无需 tenant_id 条件"));
+    }
+
+    #[test]
+    fn extract_sql_accepts_case_insensitive_and_single_line_fences() {
+        for answer in [
+            "```SQL\nSELECT id FROM sys_user\n```",
+            "```Sql\nSELECT id FROM sys_user;\n```",
+            "```PostgreSQL\nSELECT id FROM sys_user\n```",
+            "```MySQL\nSELECT id FROM sys_user\n```",
+            "```SQL SELECT id FROM sys_user```",
+            "```Sql SELECT id FROM sys_user;```",
+            "```SQL SELECT id FROM sys_user\nWHERE id > 0\n```",
+        ] {
+            let extracted = AiService::extract_sql(answer).expect(answer);
+            assert!(
+                extracted
+                    .to_ascii_uppercase()
+                    .starts_with("SELECT ID FROM SYS_USER"),
+                "围栏剥离不完整: {answer} -> {extracted}"
+            );
+            assert!(!extracted.contains("```"), "不得残留闭合围栏: {extracted}");
+            assert!(!extracted.to_ascii_uppercase().starts_with("SQL "));
+        }
+    }
+
+    #[test]
+    fn extract_sql_skips_non_sql_fence_and_prefers_later_select_block() {
+        let answer = "先说明一下：\n```python\nprint('hello')\n```\n查询语句：\n```SQL\nSELECT count(*) FROM sys_user\n```";
+        assert_eq!(
+            AiService::extract_sql(answer).as_deref(),
+            Some("SELECT count(*) FROM sys_user")
+        );
+
+        let generic = "```\n-- 统计用户\nSELECT user_name FROM sys_user\n```";
+        assert_eq!(
+            AiService::extract_sql(generic).as_deref(),
+            Some("SELECT user_name FROM sys_user")
+        );
+
+        let untagged = "```\nSELECT name FROM sys_menu\n```";
+        assert_eq!(
+            AiService::extract_sql(untagged).as_deref(),
+            Some("SELECT name FROM sys_menu")
+        );
+    }
+
+    #[test]
+    fn extract_sql_fallback_handles_plain_and_trailing_fence_lines() {
+        assert_eq!(
+            AiService::extract_sql("查询如下：\nselect id from sys_user;\n").as_deref(),
+            Some("select id from sys_user")
+        );
+        assert_eq!(
+            AiService::extract_sql("SELECT id FROM sys_user;```").as_deref(),
+            Some("SELECT id FROM sys_user")
+        );
+        assert_eq!(AiService::extract_sql("SELECTED_VALUE 不是查询"), None);
+        assert_eq!(AiService::extract_sql("这里没有 SQL"), None);
     }
 
     /// 管理视图的 `tenantId` / `userId` 必须取自真实列名 `tenant_id` / `user_id`。
