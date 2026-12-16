@@ -3,9 +3,10 @@
 //! # 定位
 //!
 //! 平台级**数据治理动作**：把某个租户用户的个人身份信息（PII）不可逆地置换为匿名占位，
-//! 释放其全局唯一登录键，并吊销其全部会话 / PAT / SSO 令牌。审计留痕（`sys_oper_log`
-//! / `sys_logininfor`）**保留**——匿名化只处理 `sys_user` 主体与其派生的活跃凭据，
-//! 不物理删除审计（否则被遗忘权会变成"抹掉操作痕迹"）。
+//! 释放其全局唯一登录键，并吊销其全部会话 / PAT / SSO 令牌，同时删除其派生的第三方
+//! 登录绑定（`sys_oauth_user`）与 WebAuthn 通行密钥（`sys_user_credential`）。审计留痕
+//! （`sys_oper_log` / `sys_logininfor`）**保留**——匿名化只处理 `sys_user` 主体与其
+//! 派生的活跃凭据，不物理删除审计（否则被遗忘权会变成"抹掉操作痕迹"）。
 //!
 //! # 能力位（三层开关，单一事实源 = `governance::FEATURES`）
 //!
@@ -44,6 +45,9 @@ use crate::config::Settings;
 use crate::entity::sys_oauth_user::{Column as OAuthUserColumn, Entity as SysOauthUser};
 use crate::entity::sys_pat::{Column as PatColumn, Entity as SysPat};
 use crate::entity::sys_user::{ActiveModel as SysUserActiveModel, Model as SysUserModel};
+use crate::entity::sys_user_credential::{
+    Column as UserCredentialColumn, Entity as SysUserCredential,
+};
 use crate::repository::sys_user::SysUserRepository;
 use crate::shared_store::SharedStore;
 
@@ -105,13 +109,15 @@ pub struct UserErasureReport {
     pub fields: Vec<String>,
     /// 受影响的有效 PAT 数（执行时将被吊销）
     pub pat_count: u64,
-    /// 受影响的第三方登录绑定数（`sys_oauth_user`）
+    /// 受影响的第三方登录绑定数（`sys_oauth_user`，执行时删除）
     pub sso_binding_count: u64,
+    /// 受影响的 WebAuthn 通行密钥数（`sys_user_credential`，执行时删除）
+    pub passkey_count: u64,
     /// 受影响的 Redis 在线会话数（best-effort；取不到按 0）
     pub online_session_count: u64,
     /// 上述计数是否**有不完整项**（b475）。
     ///
-    /// 三个计数都是 best-effort（DB/共享态读失败按 0），但"0 个 PAT 将被吊销"与
+    /// 四个计数都是 best-effort（DB/共享态读失败按 0），但"0 个 PAT 将被吊销"与
     /// "PAT 数读不出来"在界面上长得一模一样——操作员会据此认为影响面很小而放行。
     /// 任一计数读取失败即置 `true`，前端必须在确认框里明示"计数不完整"。
     #[serde(default)]
@@ -238,6 +244,23 @@ impl UserErasureService {
             })
     }
 
+    /// 通行密钥数（`sys_user_credential`）。返回 `(计数, 是否读取失败)`。
+    ///
+    /// 通行密钥是能绕过密码直接登录设备的活跃凭据，行内还含用户自定义名称 /
+    /// 认证器公钥；擦除必须与 PAT、第三方绑定一起清理，不能只靠账号停用兜底。
+    async fn count_passkeys(&self, user_id: i64, tenant_id: i64) -> (u64, bool) {
+        SysUserCredential::find()
+            .filter(UserCredentialColumn::UserId.eq(user_id))
+            .filter(UserCredentialColumn::TenantId.eq(tenant_id))
+            .count(self.db())
+            .await
+            .map(|n| (n, false))
+            .unwrap_or_else(|e| {
+                tracing::warn!(user_id, tenant_id, error = %e, "匿名化预检：统计通行密钥失败（计数不完整）");
+                (0, true)
+            })
+    }
+
     /// 共享态存储在线会话数（SCAN `online:*` 全量 → 解析 `OnlineSession.user_id`）。
     /// 返回 `(计数, 是否读取失败)`。
     async fn count_online_sessions(&self, user_id: i64) -> (u64, bool) {
@@ -272,17 +295,19 @@ impl UserErasureService {
         (n, false)
     }
 
-    /// 组装受影响关系计数。返回 `(pat, sso, online, counts_incomplete)`——
+    /// 组装受影响关系计数。返回 `(pat, sso, passkey, online, counts_incomplete)`——
     /// 任一计数读取失败即 `counts_incomplete = true`（b475）。
-    async fn collect_counts(&self, user_id: i64, tenant_id: i64) -> (u64, u64, u64, bool) {
+    async fn collect_counts(&self, user_id: i64, tenant_id: i64) -> (u64, u64, u64, u64, bool) {
         let (pat, pat_incomplete) = self.count_active_pats(user_id, tenant_id).await;
         let (sso, sso_incomplete) = self.count_sso_bindings(user_id, tenant_id).await;
+        let (passkeys, passkey_incomplete) = self.count_passkeys(user_id, tenant_id).await;
         let (online, online_incomplete) = self.count_online_sessions(user_id).await;
         (
             pat,
             sso,
+            passkeys,
             online,
-            pat_incomplete || sso_incomplete || online_incomplete,
+            pat_incomplete || sso_incomplete || passkey_incomplete || online_incomplete,
         )
     }
 
@@ -301,7 +326,7 @@ impl UserErasureService {
         self.ensure_mode(MODE_PRECHECK)?;
         Self::ensure_platform_operator(operator_tid)?;
         let target = self.load_target(user_id).await?;
-        let (pat_count, sso_binding_count, online_session_count, counts_incomplete) =
+        let (pat_count, sso_binding_count, passkey_count, online_session_count, counts_incomplete) =
             self.collect_counts(user_id, target.tenant_id).await;
         Ok(UserErasureReport {
             user_id,
@@ -310,6 +335,7 @@ impl UserErasureService {
             fields: Self::fields(),
             pat_count,
             sso_binding_count,
+            passkey_count,
             online_session_count,
             counts_incomplete,
         })
@@ -355,8 +381,13 @@ impl UserErasureService {
 
         // 幂等：已是匿名化态 ⇒ 不重复写、不报错
         if Self::is_anonymized(&target) {
-            let (pat_count, sso_binding_count, online_session_count, counts_incomplete) =
-                self.collect_counts(user_id, target.tenant_id).await;
+            let (
+                pat_count,
+                sso_binding_count,
+                passkey_count,
+                online_session_count,
+                counts_incomplete,
+            ) = self.collect_counts(user_id, target.tenant_id).await;
             return Ok(UserErasureReport {
                 user_id,
                 user_name: target.user_name.clone(),
@@ -364,12 +395,13 @@ impl UserErasureService {
                 fields: Self::fields(),
                 pat_count,
                 sso_binding_count,
+                passkey_count,
                 online_session_count,
                 counts_incomplete,
             });
         }
 
-        let (pat_count, sso_binding_count, online_session_count, counts_incomplete) =
+        let (pat_count, sso_binding_count, passkey_count, online_session_count, counts_incomplete) =
             self.collect_counts(user_id, target.tenant_id).await;
 
         // ① 会话失效（复用 delete_user / change_status 的同一出口）：
@@ -464,17 +496,44 @@ impl UserErasureService {
             .exec(&txn)
             .await?
             .rows_affected;
+        // b535：第三方登录绑定与 WebAuthn 通行密钥都是**活跃登录凭据**，且行内带
+        // provider_user_id / 认证器名称与公钥等可识别信息。旧实现只吊销 Redis SSO
+        // 令牌，绑定行仍在：外部身份被永久占住（无法再绑定到新账号，回调报 bind_taken），
+        // 通行密钥也能继续在登录页被枚举，与确认框"即时吊销全部凭据 / 第三方登录绑定"
+        // 的承诺不符。与主体匿名化同事务物理删除，防"人已擦除、凭据行还在"。
+        let sso_bindings_deleted = SysOauthUser::delete_many()
+            .filter(OAuthUserColumn::UserId.eq(user_id))
+            .filter(OAuthUserColumn::TenantId.eq(target.tenant_id))
+            .exec(&txn)
+            .await?
+            .rows_affected;
+        let passkeys_deleted = SysUserCredential::delete_many()
+            .filter(UserCredentialColumn::UserId.eq(user_id))
+            .filter(UserCredentialColumn::TenantId.eq(target.tenant_id))
+            .exec(&txn)
+            .await?
+            .rows_affected;
         // ②.5 b400：提问原文与按其生成的 SQL 属**可识别内容**（常含人名/订单号/手机号），
         //      被遗忘权要求清掉。刻意**不**调 `user_private_data::purge`：擦除的既有契约是
         //      "身份匿名化 + 停用 + 审计留痕保留"，其中 PAT 的停用态（status='1' 且行仍在）
         //      由 `integration_tests::user_erasure` 里"匿名化应即时吊销该用户全部 PAT"的可证伪断言钉住，purge 会物理删行、把契约改成
-        //      "凭据消失"。所以这里只清内容，不动关联与凭据。
+        //      "凭据消失"。所以这里只清内容，不动其他关联与凭据。
         let ai_history_purged = crate::ai::service::purge_user_history(&txn, &[user_id]).await?;
         txn.commit()
             .await
             .map_err(|e| ServiceError::internal("提交事务失败").with_source(e))?;
         if pat_revoked > 0 {
             tracing::info!(user_id, pat_revoked, "匿名化：PAT 已吊销");
+        }
+        if sso_bindings_deleted > 0 {
+            tracing::info!(
+                user_id,
+                sso_bindings_deleted,
+                "匿名化：第三方登录绑定已清理"
+            );
+        }
+        if passkeys_deleted > 0 {
+            tracing::info!(user_id, passkeys_deleted, "匿名化：通行密钥已清理");
         }
         if ai_history_purged > 0 {
             tracing::info!(user_id, ai_history_purged, "匿名化：AI 查询历史已清理");
@@ -485,6 +544,7 @@ impl UserErasureService {
             operator,
             pat_count,
             sso_binding_count,
+            passkey_count,
             online_session_count,
             counts_incomplete,
             "用户已匿名化（GDPR 被遗忘权；审计留痕保留）"
@@ -497,6 +557,7 @@ impl UserErasureService {
             fields: Self::fields(),
             pat_count,
             sso_binding_count,
+            passkey_count,
             online_session_count,
             counts_incomplete,
         })
@@ -574,6 +635,46 @@ mod tests {
         assert_ne!(
             crate::common::write_guard::erasure_key(42),
             crate::common::write_guard::erasure_key(43),
+        );
+    }
+
+    /// b535：擦除必须清理第三方登录绑定与通行密钥（两者都是活跃凭据 + 可识别信息），
+    /// 且删除语句必须在字段置换事务内并带 tenant_id 纵深过滤。
+    #[test]
+    fn erasure_purges_oauth_bindings_and_passkeys_inside_txn() {
+        const FULL: &str = include_str!("user_erasure_service.rs");
+        let src = FULL
+            .split("#[cfg(test)]")
+            .next()
+            .expect("测试模块边界必须存在");
+        let body = crate::common::prod_scan::fn_body(
+            &crate::common::prod_scan::squeezed_prod_view("src/service/user_erasure_service.rs"),
+            "async fn anonymize_user_locked",
+        )
+        .expect("必须存在闸内实现");
+        let commit_at = body.find("txn.commit()").expect("事务提交点必须存在");
+        let delete_oauth = body
+            .find("SysOauthUser::delete_many()")
+            .expect("擦除必须删除第三方登录绑定");
+        let delete_passkey = body
+            .find("SysUserCredential::delete_many()")
+            .expect("擦除必须删除通行密钥");
+        assert!(delete_oauth < commit_at && delete_passkey < commit_at);
+        assert_eq!(
+            body.matches("OAuthUserColumn::TenantId.eq(target.tenant_id)")
+                .count(),
+            1,
+            "第三方绑定删除必须带 tenant_id 过滤"
+        );
+        assert_eq!(
+            body.matches("UserCredentialColumn::TenantId.eq(target.tenant_id)")
+                .count(),
+            1,
+            "通行密钥删除必须带 tenant_id 过滤"
+        );
+        assert!(
+            src.contains("pub passkey_count: u64"),
+            "字段名需保持 passkey_count 供 TS/serde 生成"
         );
     }
 }

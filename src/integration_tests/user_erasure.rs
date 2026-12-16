@@ -19,9 +19,15 @@ use sea_orm::{
 };
 
 use super::TestContext;
-use crate::entity::sys_oauth_user::ActiveModel as OAuthUserActiveModel;
+use crate::entity::sys_oauth_user::{
+    ActiveModel as OAuthUserActiveModel, Column as OAuthUserColumn, Entity as SysOauthUser,
+};
 use crate::entity::sys_pat::ActiveModel as PatActiveModel;
 use crate::entity::sys_user::{ActiveModel as UserActiveModel, Entity as SysUser};
+use crate::entity::sys_user_credential::{
+    ActiveModel as UserCredentialActiveModel, Column as UserCredentialColumn,
+    Entity as SysUserCredential,
+};
 use crate::jwt::JwtUtils;
 use axum::body::Body;
 use axum::extract::connect_info::ConnectInfo;
@@ -189,6 +195,23 @@ async fn test_erasure_full_executes_and_is_idempotent() {
     .await
     .expect("插入第三方绑定失败");
 
+    // b535：通行密钥也是活跃登录凭据（且带用户自定义名称/公钥），擦除必须一起清理
+    UserCredentialActiveModel {
+        user_id: Set(uid),
+        tenant_id: Set(TID),
+        credential_id: Set(format!("cred-erasure-{uid}")),
+        public_key: Set("test-cose-public-key".to_string()),
+        name: Set("erasure laptop".to_string()),
+        sign_count: Set(0),
+        last_used_at: Set(None),
+        create_time: Set(None),
+        del_flag: Set(Some("0".to_string())),
+        ..Default::default()
+    }
+    .insert(&ctx.state.db)
+    .await
+    .expect("插入通行密钥失败");
+
     // b400：AI 查询历史（提问原文属可识别内容）——擦除后必须清空
     ctx.state
         .db
@@ -211,6 +234,7 @@ async fn test_erasure_full_executes_and_is_idempotent() {
         report["ssoBindingCount"], 1,
         "应含 1 条第三方绑定，实际 {v}"
     );
+    assert_eq!(report["passkeyCount"], 1, "应含 1 条通行密钥，实际 {v}");
 
     // 字段置换断言
     let row = SysUser::find_by_id(uid)
@@ -250,6 +274,21 @@ async fn test_erasure_full_executes_and_is_idempotent() {
         .expect("查询 PAT 失败")
         .expect("PAT 应存在");
     assert_eq!(pat.status, "1", "匿名化应即时吊销该用户全部 PAT");
+
+    // b535：第三方绑定与通行密钥必须物理清除（否则外部身份仍被已擦除账号占住，
+    // 且 provider_user_id / 认证器名称等可识别信息继续留库）
+    let oauth_left = SysOauthUser::find()
+        .filter(OAuthUserColumn::UserId.eq(uid))
+        .all(&ctx.state.db)
+        .await
+        .expect("查询第三方绑定失败");
+    assert!(oauth_left.is_empty(), "匿名化后第三方登录绑定应已删除");
+    let passkey_left = SysUserCredential::find()
+        .filter(UserCredentialColumn::UserId.eq(uid))
+        .all(&ctx.state.db)
+        .await
+        .expect("查询通行密钥失败");
+    assert!(passkey_left.is_empty(), "匿名化后通行密钥应已删除");
 
     // b400：AI 查询历史（提问原文 + 生成的 SQL）必须已清空——身份字段匿名化了，
     // 而提问里常含人名/订单号等被遗忘权要抹掉的信息；PAT 仍**保留停用行**（审计契约）。
