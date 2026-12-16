@@ -47,10 +47,20 @@ fn has_explicit_authority(raw: &str) -> bool {
 }
 
 /// 解析绝对 HTTP(S) URL：仅 `http` / `https`、显式 `//authority`、host 非空、
-/// 端口非 0、无空白/控制符。
+/// 端口非 0、无空白/控制符、无反斜杠。
+///
+/// 反斜杠在 WHATWG 特殊协议解析里等价于 `/`：`http://\\evil.com` 会被归一成
+/// `http://evil.com/`，绕过 `has_explicit_authority` 的显式 authority 约束；
+/// `http://evil.com\\@attacker.com` 则会把 authority 截在 `evil.com` 而把
+/// `@attacker.com` 变成路径。HTTP(S) URL 的合法分隔符只能是 `/`，字面反斜杠
+/// 必须经 `%5C` 百分号编码，故整串任何位置出现裸反斜杠都直接拒绝。
 pub(crate) fn parse_http_url(raw: &str) -> Option<Url> {
     let raw = raw.trim();
-    if raw.is_empty() || has_blank_or_control(raw) || !has_explicit_authority(raw) {
+    if raw.is_empty()
+        || has_blank_or_control(raw)
+        || raw.contains('\\')
+        || !has_explicit_authority(raw)
+    {
         return None;
     }
     let parsed = Url::parse(raw).ok()?;
@@ -135,6 +145,10 @@ mod tests {
             "http://?query=1",
             "http://#frag",
             "http://@/hook",
+            "http://\\evil.com",
+            "http://\\@evil.com/hook",
+            "https://\\evil.com/path",
+            "http://evil.com\\@attacker.com",
             "http://:9000/hook",
             "http://exa mple.com",
             "http://exa\nmple.com",
@@ -197,6 +211,7 @@ mod tests {
             "https://",
             "ftp://example.com",
             "http://exa mple.com",
+            "https://\\evil.com",
         ] {
             assert!(normalized_origin(bad).is_none(), "{bad:?} 不是合法 origin");
         }

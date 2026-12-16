@@ -362,19 +362,23 @@ fn split_emails(value: &Option<String>) -> Vec<String> {
 
 /// 通知**收件邮箱**格式校验（宽松版，b375 改名消歧）。
 ///
-/// 判据只要求 `@` 存在且两侧非空、无空白——`ops@mail` / `root@localhost` / `a@123`
-/// 是自托管 SMTP 与内网域的**正常形态**，必须放行。**跨仓契约**：与前端
-/// `emailRecipients.ts` 共用同一张用例表，由 `emailMirror.guard.test.ts` 双向钉住
+/// 判据只要求 `@` 存在且两侧非空、不含任意空白或控制字符——`ops@mail` /
+/// `root@localhost` / `a@123` 是自托管 SMTP 与内网域的**正常形态**，必须放行。
+/// 仅查半角空格会放行 Tab/CR/LF（SMTP 头注入与收件地址无法投递面）。**跨仓契约**：
+/// 与前端 `emailRecipients.ts` 共用同一张用例表，由 `emailMirror.guard.test.ts` 双向钉住
 /// （两侧都不得单方面加严/放宽）。
 ///
 /// 与账号/联系邮箱（`common::contact::is_valid_email`，严版：domain 必须含点）是
 /// **两条语义**，勿收口合一——收口严版会砍掉自托管合法能力，同时破坏镜像契约。
 fn is_valid_recipient_email(email: &str) -> bool {
+    if email.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
     let at = match email.find('@') {
         Some(i) => i,
         None => return false,
     };
-    at > 0 && at < email.len() - 1 && !email.contains(' ')
+    at > 0 && at < email.len() - 1
 }
 
 /// 渲染文本快照正文（邮件纯文本 / 站内信共用）
@@ -1873,6 +1877,8 @@ mod tests {
             "",
             "   ",
             "a@b c.com",
+            "a\tb@example.com",
+            "a@example.com\r\nBcc: evil@example.com",
         ];
         for email in valid {
             assert!(
