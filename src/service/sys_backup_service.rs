@@ -184,18 +184,23 @@ pub enum DbKind {
 /// - `postgres://` 或 `postgresql://` → Postgres
 /// - `mysql://` → Mysql
 /// - `sqlite://` 或 `sqlite://./data/stepby.db` → Sqlite
+///
+/// URL scheme 按 RFC 3986 不区分大小写（`url` 解析器对 `POSTGRES://` 也会接受），
+/// 因此这里统一转小写后再判定，避免备份入口与连接串解析器口径不一致（b538）。
 fn parse_db_kind(url: &str) -> Result<DbKind, ServiceError> {
-    if url.starts_with("postgres://") || url.starts_with("postgresql://") {
-        Ok(DbKind::Postgres)
-    } else if url.starts_with("mysql://") {
-        Ok(DbKind::Mysql)
-    } else if url.starts_with("sqlite://") || url.starts_with("sqlite:") {
-        Ok(DbKind::Sqlite)
-    } else {
-        Err(ServiceError::bad_request(&crate::tr!(
+    let trimmed = url.trim();
+    let scheme = trimmed
+        .split_once(':')
+        .map(|(s, _)| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match scheme.as_str() {
+        "postgres" | "postgresql" => Ok(DbKind::Postgres),
+        "mysql" => Ok(DbKind::Mysql),
+        "sqlite" => Ok(DbKind::Sqlite),
+        _ => Err(ServiceError::bad_request(&crate::tr!(
             "error.backup.unsupported_db_type",
-            url = url.split("://").next().unwrap_or("")
-        )))
+            url = trimmed.split("://").next().unwrap_or("")
+        ))),
     }
 }
 
@@ -203,10 +208,17 @@ fn parse_db_kind(url: &str) -> Result<DbKind, ServiceError> {
 ///
 /// 支持 `sqlite://./data/stepby.db?mode=rwc` 和 `sqlite:./data/stepby.db` 两种格式
 fn parse_sqlite_file_path(url: &str) -> Result<PathBuf, ServiceError> {
-    let stripped = url
-        .strip_prefix("sqlite://")
-        .or_else(|| url.strip_prefix("sqlite:"))
-        .unwrap_or(url);
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let prefix_len = if lower.starts_with("sqlite://") {
+        "sqlite://".len()
+    } else if lower.starts_with("sqlite:") {
+        "sqlite:".len()
+    } else {
+        0
+    };
+    // 前缀本身只含 ASCII，prefix_len 必然落在 UTF-8 字符边界上
+    let stripped = &trimmed[prefix_len..];
     // 去掉 query 参数
     let path_str = stripped.split('?').next().unwrap_or(stripped);
     Ok(PathBuf::from(path_str))
@@ -214,32 +226,65 @@ fn parse_sqlite_file_path(url: &str) -> Result<PathBuf, ServiceError> {
 
 /// 解析 PG/MySQL 连接信息
 ///
-/// 返回 (host, port, username, password, database)
-fn parse_db_conn_info(url: &str) -> Result<(String, String, String, String, String), ServiceError> {
-    // url 格式: postgres://user:password@host:port/database
-    //          mysql://user:password@host:port/database
-    let no_scheme = url
-        .split("://")
-        .nth(1)
-        .ok_or_else(|| ServiceError::bad_request(&crate::tr!("error.backup.db_url_invalid")))?;
-    // 拆分 user:password 和 host:port/database
-    let (auth_host, db) = match no_scheme.rsplit_once('/') {
-        Some((x, y)) => (x, y.to_string()),
-        None => (no_scheme, String::new()),
+/// 返回 `(host, port, username, password, database)`。
+///
+/// b538：改用 `url::Url` 解析，修复手写切分在真实连接串上的四类错误：
+/// 1. `?sslmode=require` / `?charset=utf8mb4` 等查询参数被拼进数据库名，子进程连不存在
+///    的库（如 `stepby?sslmode=require`）；
+/// 2. 用户名/密码/库名中的百分号编码（`p%40ss`、`p%3Ass`、`p%2Frd`）未解码，
+///    子进程用字面量 `%40` 认证必然失败；
+/// 3. 裸 IPv6 URL `postgres://u:p@[::1]/db` 在缺失端口时被 `rsplit_once(':')` 误拆成
+///    host `[:` + port `1]`，带端口时又把 `[::1]` 连方括号交给 `pg_dump --host`；
+/// 4. 缺失端口时产出空 `--port` 参数，应回落方言默认端口（PG 5432 / MySQL 3306）。
+///
+/// 非法/不完整连接串（无 host、空库名、端口 0、非 PG/MySQL scheme）在这里提前报
+/// `error.backup.db_url_invalid`，不再把脏参数交给外部命令。
+fn parse_db_conn_info(
+    raw_url: &str,
+) -> Result<(String, String, String, String, String), ServiceError> {
+    let invalid = || ServiceError::bad_request(&crate::tr!("error.backup.db_url_invalid"));
+    let parsed = url::Url::parse(raw_url.trim()).map_err(|_| invalid())?;
+    let default_port = match parsed.scheme() {
+        "postgres" | "postgresql" => 5432u16,
+        "mysql" => 3306u16,
+        _ => return Err(invalid()),
     };
-    let (user_pass, host_port) = match auth_host.rsplit_once('@') {
-        Some((x, y)) => (x, y),
-        None => ("", auth_host),
+    let host = match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.to_string(),
+        Some(url::Host::Ipv4(ip)) => ip.to_string(),
+        Some(url::Host::Ipv6(ip)) => ip.to_string(),
+        None => return Err(invalid()),
     };
-    let (user, pass) = match user_pass.split_once(':') {
-        Some((u, p)) => (u.to_string(), p.to_string()),
-        None => (user_pass.to_string(), String::new()),
+    if host.is_empty() {
+        return Err(invalid());
+    }
+    let port_num = parsed.port().unwrap_or(default_port);
+    if port_num == 0 {
+        return Err(invalid());
+    }
+    let decode = |raw: &str| -> Result<String, ServiceError> {
+        percent_encoding::percent_decode_str(raw)
+            .decode_utf8()
+            .map(std::borrow::Cow::into_owned)
+            .map_err(|_| invalid())
     };
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.to_string()),
-        None => (host_port.to_string(), String::new()),
+    let user = decode(parsed.username())?;
+    let pass = match parsed.password() {
+        Some(p) => decode(p)?,
+        None => String::new(),
     };
-    Ok((host, port, user, pass, db))
+    let db_raw = parsed
+        .path()
+        .strip_prefix('/')
+        .unwrap_or_else(|| parsed.path());
+    if db_raw.is_empty() {
+        return Err(invalid());
+    }
+    let db = decode(db_raw)?;
+    if db.is_empty() {
+        return Err(invalid());
+    }
+    Ok((host, port_num.to_string(), user, pass, db))
 }
 
 // ==================== 子进程参数与备份可恢复性判据 ====================
@@ -294,7 +339,13 @@ fn pg_restore_args(host: &str, port: &str, user: &str, db: &str, file: &str) -> 
 /// - `--add-drop-table`：mysqldump 默认开启，但**显式写出**才能让"恢复可重放"
 ///   这件事在源码里可读、可测（判据不依赖客户端版本的默认值）；
 /// - `--default-character-set=utf8mb4`：备份与恢复必须同字符集，否则中文数据
-///   在客户端默认 latin1 的机器上静默乱码。
+///   在客户端默认 latin1 的机器上静默乱码；
+/// - `--protocol=TCP`：应用连接串（sqlx MySQL）始终走 TCP，而命令行客户端在
+///   `--host=localhost` 时默认改走 Unix socket（忽略 `--port` 且可能连到另一个实例）；
+///   显式指定协议保证备份对象与应用实际连接一致（b538）。
+///
+/// 选项全部排在库名之前：`mysqldump [options] db_name` 中库名之后的参数会被当作
+/// 表名，旧实现把 `--result-file <file>` 放在库名后，存在解析成表名/回退 stdout 的风险。
 fn mysqldump_args(host: &str, port: &str, user: &str, db: &str, file: &str) -> Vec<String> {
     vec![
         "--host".into(),
@@ -303,18 +354,19 @@ fn mysqldump_args(host: &str, port: &str, user: &str, db: &str, file: &str) -> V
         port.into(),
         "--user".into(),
         user.into(),
+        "--protocol=TCP".into(),
         "--single-transaction".into(),
         "--routines".into(),
         "--triggers".into(),
         "--add-drop-table".into(),
         "--default-character-set=utf8mb4".into(),
-        db.into(),
         "--result-file".into(),
         file.into(),
+        db.into(),
     ]
 }
 
-/// `mysql` 恢复参数（纯函数）：字符集必须与 `mysqldump_args` 同源。
+/// `mysql` 恢复参数（纯函数）：字符集与 TCP 协议必须与 `mysqldump_args` 同源。
 fn mysql_restore_args(host: &str, port: &str, user: &str, db: &str) -> Vec<String> {
     vec![
         "--host".into(),
@@ -323,6 +375,7 @@ fn mysql_restore_args(host: &str, port: &str, user: &str, db: &str) -> Vec<Strin
         port.into(),
         "--user".into(),
         user.into(),
+        "--protocol=TCP".into(),
         "--default-character-set=utf8mb4".into(),
         db.into(),
     ]
@@ -2437,10 +2490,96 @@ mod backup_restore_contract_tests {
         let dump = mysqldump_args("db", "3306", "u", "app", "/b/x.sql");
         assert!(dump.contains(&"--add-drop-table".to_string()));
         assert!(dump.contains(&"--default-character-set=utf8mb4".to_string()));
+        // b538：显式 TCP 协议，避免 --host=localhost 被客户端改走 Unix socket
+        assert!(dump.contains(&"--protocol=TCP".to_string()));
+        // 选项必须在库名之前，防止库名后的 --result-file 被当成表名
+        let result_file_at = dump
+            .iter()
+            .position(|a| a == "--result-file")
+            .expect("dump 必须带 --result-file");
+        let db_at = dump
+            .iter()
+            .position(|a| a == "app")
+            .expect("dump 必须包含库名");
+        assert!(
+            result_file_at + 1 < db_at,
+            "MySQL 选项必须在库名之前：{dump:?}"
+        );
         let restore = mysql_restore_args("db", "3306", "u", "app");
         assert!(
             restore.contains(&"--default-character-set=utf8mb4".to_string()),
             "恢复侧漏掉字符集 ⇒ 中文静默乱码"
+        );
+        assert!(
+            restore.contains(&"--protocol=TCP".to_string()),
+            "恢复侧必须与备份侧同样走 TCP"
+        );
+        assert_eq!(restore.last().map(String::as_str), Some("app"));
+    }
+
+    /// b538：真实 DATABASE_URL 形态必须完整解析（查询参数隔离、百分号解码、
+    /// IPv6 主机去方括号、缺省端口回落方言默认值），非法串提前拒绝。
+    #[test]
+    fn db_conn_info_parses_percent_query_ipv6_and_default_ports() {
+        let (host, port, user, pass, db) = parse_db_conn_info(
+            "postgres://app:p%40ss%3Aw%2Frd@[2001:db8::1]:6543/stepby%2Ddb?sslmode=require",
+        )
+        .expect("合法 PG URL 必须可解析");
+        assert_eq!(host, "2001:db8::1", "IPv6 主机必须去掉方括号交给 --host");
+        assert_eq!(port, "6543");
+        assert_eq!(user, "app");
+        assert_eq!(pass, "p@ss:w/rd", "密码百分号编码必须解码后再进 PGPASSWORD");
+        assert_eq!(db, "stepby-db", "查询参数不得混入库名");
+
+        let (host, port, user, pass, db) =
+            parse_db_conn_info("postgresql://app@db.internal/stepby?sslmode=require")
+                .expect("缺省端口的 PG URL 必须回落 5432");
+        assert_eq!(
+            (host.as_str(), port.as_str(), user.as_str()),
+            ("db.internal", "5432", "app")
+        );
+        assert_eq!(pass, "");
+        assert_eq!(db, "stepby");
+
+        let (host, port, user, pass, db) =
+            parse_db_conn_info("mysql://root:pw@[::1]/app?charset=utf8mb4")
+                .expect("缺省端口的 IPv6 MySQL URL 必须可解析");
+        assert_eq!(
+            (
+                host.as_str(),
+                port.as_str(),
+                user.as_str(),
+                pass.as_str(),
+                db.as_str()
+            ),
+            ("::1", "3306", "root", "pw", "app")
+        );
+
+        // 缺 host / 空库名 / 端口 0 / 非 PG/MySQL scheme 一律提前拒绝
+        assert!(parse_db_conn_info("postgres:///stepby").is_err());
+        assert!(parse_db_conn_info("postgres://app@db.internal/").is_err());
+        assert!(parse_db_conn_info("postgres://app@db.internal:0/stepby").is_err());
+        assert!(parse_db_conn_info("redis://app@db.internal:6379/0").is_err());
+    }
+
+    #[test]
+    fn db_kind_and_sqlite_path_accept_case_insensitive_scheme() {
+        assert_eq!(
+            parse_db_kind("POSTGRESQL://u:p@h/db").unwrap(),
+            DbKind::Postgres
+        );
+        assert_eq!(parse_db_kind("  MySQL://u:p@h/db ").unwrap(), DbKind::Mysql);
+        assert_eq!(
+            parse_db_kind("SQLITE://./data/stepby.db?mode=rwc").unwrap(),
+            DbKind::Sqlite
+        );
+        assert_eq!(
+            parse_sqlite_file_path("SQLITE://./data/stepby.db?mode=rwc").unwrap(),
+            PathBuf::from("./data/stepby.db")
+        );
+        assert_eq!(
+            parse_sqlite_file_path("sqlite:./data/stepby.db?mode=rwc").unwrap(),
+            PathBuf::from("./data/stepby.db")
         );
     }
 

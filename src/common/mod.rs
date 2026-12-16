@@ -63,6 +63,8 @@ pub mod outbound_client;
 pub mod outbound_error_body;
 // 排序号边界的单一事实源（单条编辑 garde 与批量排序入口共用同一上限，见模块文档）
 pub mod log_file;
+// `host:port` 文本拼接（IPv6 方括号）的单一实现（b538）
+pub mod net_addr;
 pub mod order_num;
 pub mod page;
 // 权限键格式的单一事实源（菜单写面与种子契约测试共用）

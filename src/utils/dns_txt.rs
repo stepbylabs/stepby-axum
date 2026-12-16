@@ -313,9 +313,12 @@ fn normalize_resolver(entry: &str) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    // 裸 IPv4 / IPv6 地址
-    if s.parse::<std::net::IpAddr>().is_ok() {
-        return Some(format!("{s}:53"));
+    // 裸 IPv4 / IPv6 地址：IPv6 必须带方括号后才能与端口拼接（b538）
+    if let Ok(ip) = s.parse::<std::net::IpAddr>() {
+        return Some(crate::common::net_addr::format_host_port(
+            &ip.to_string(),
+            53,
+        ));
     }
     // [IPv6]:port 或 [IPv6]
     if let Some(rest) = s.strip_prefix('[') {
@@ -461,7 +464,7 @@ mod tests {
         let conf = "# comment\nnameserver 10.0.0.1\n; semicolon\nnameserver 2001:db8::1\nbadline\n";
         assert_eq!(
             parse_resolv_conf(conf),
-            vec!["10.0.0.1:53".to_string(), "2001:db8::1:53".to_string()]
+            vec!["10.0.0.1:53".to_string(), "[2001:db8::1]:53".to_string()]
         );
     }
 
@@ -470,7 +473,12 @@ mod tests {
         assert_eq!(normalize_resolver("1.1.1.1").unwrap(), "1.1.1.1:53");
         assert_eq!(normalize_resolver("1.1.1.1:5353").unwrap(), "1.1.1.1:5353");
         assert_eq!(normalize_resolver(" 8.8.8.8 ").unwrap(), "8.8.8.8:53");
-        assert_eq!(normalize_resolver("::1").unwrap(), "::1:53");
+        assert_eq!(normalize_resolver("::1").unwrap(), "[::1]:53");
+        assert_eq!(
+            normalize_resolver("2001:db8::1").unwrap(),
+            "[2001:db8::1]:53"
+        );
+        assert_eq!(normalize_resolver("[::1]").unwrap(), "[::1]:53");
         assert_eq!(normalize_resolver("[::1]:5353").unwrap(), "[::1]:5353");
         assert!(normalize_resolver("   ").is_none());
     }

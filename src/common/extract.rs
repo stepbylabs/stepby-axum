@@ -275,8 +275,9 @@ mod tests {
             .await
             .expect_err("校验失败应返回错误");
         assert_eq!(err.code, 400);
-        // 消息包含字段路径与失败原因（默认 locale zh-CN）
-        assert!(err.message.contains("name"), "实际消息: {}", err.message);
+        // 消息包含字段展示名与失败原因（默认 locale zh-CN）：b482 起 `name` 映射为
+        // 「名称」；`age` 不在共享字段展示名表中，保留原字段名。
+        assert!(err.message.contains("名称"), "实际消息: {}", err.message);
         assert!(err.message.contains("age"), "实际消息: {}", err.message);
     }
 

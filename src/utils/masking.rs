@@ -114,13 +114,34 @@ pub fn mask_id_card(s: &str) -> String {
     }
 }
 
-/// 判断字符串是否为**掩码形态**（含 `*`）。
+/// 判断字符串是否为**掩码形态**（b538 收紧）。
 ///
-/// M1 连带约定：详情/编辑回显对非本人非超管返回的是掩码值（必然含 `****`），
-/// 前端若未改动直接回传，更新流程须据此识别并跳过该字段，防止掩码串覆盖
-/// 真实值。真实手机号/身份证/邮箱不含 `*`，误判风险为零。
+/// M1 连带约定：详情/编辑回显对非本人非超管返回的是掩码值，前端若未改动直接回传，
+/// 更新流程须据此识别并跳过该字段，防止掩码串覆盖真实值。
+///
+/// 旧实现只判 `contains('*')`，但邮箱本地部分按 RFC 5322 可以合法包含 `*`
+/// （如 `a*b@example.com`，本仓 `is_valid_email` 也接受），会把用户新填写的合法邮箱
+/// 误判成"未改动的掩码值"并静默丢弃，保存后仍是旧邮箱：
+/// - 邮箱形态（含 `@`）：只有本地部分为「1 个字符 + 至少 3 个连续 `*`」才视为掩码
+///   （`mask_email` 产出固定 4 个 `*`，`log_mask_email` 为 3 个，兼容两者）；
+///   域名中出现 `*` 不影响判定；
+/// - 非邮箱形态（手机号/身份证等）：业务展示掩码与日志掩码才含 `*`，
+///   合法手机号/身份证不会出现 `*`，维持原有识别。
+/// - 整值 `***`（短串 fail-closed 掩码）始终视为掩码。
 pub fn is_masked(s: &str) -> bool {
-    s.contains('*')
+    let t = s.trim();
+    if t == "***" {
+        return true;
+    }
+    if let Some(at) = t.find('@') {
+        let mut local = t[..at].chars();
+        let Some(_first) = local.next() else {
+            return false;
+        };
+        let rest: Vec<char> = local.collect();
+        return rest.len() >= 3 && rest.iter().all(|&c| c == '*');
+    }
+    t.contains('*')
 }
 
 // ==================== 日志审计口径（自 oper_log.rs 迁移，短串边界 b525 收紧） ====================
@@ -313,10 +334,17 @@ mod tests {
     #[test]
     fn test_is_masked() {
         assert!(is_masked("138****5678"));
+        assert!(is_masked("***"));
         assert!(is_masked("a****@example.com"));
+        assert!(is_masked("a***@example.com"));
         assert!(!is_masked("13812345678"));
         assert!(!is_masked("alice@example.com"));
         assert!(!is_masked(""));
+        // b538：合法邮箱本地/域名部分可含 `*`，不得误判为掩码而吞掉用户更新
+        assert!(!is_masked("a*b@example.com"));
+        assert!(!is_masked("ops*@example.com"));
+        assert!(!is_masked("a@exa*mple.com"));
+        assert!(!is_masked("a**b@example.com"));
     }
 
     // ---------- 日志审计口径：与 oper_log 既有行为逐条对齐 ----------

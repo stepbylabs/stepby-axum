@@ -49,7 +49,7 @@ async fn async_main() -> anyhow::Result<()> {
     // 提取监听地址（在 state 被路由消费前取出）
     let host = state.config.server.host.clone();
     let port = state.config.server.port;
-    let addr = format!("{}:{}", host, port);
+    let addr = stepby_axum::common::net_addr::format_host_port(&host, port);
 
     // 提取调度器引用（在 state 被 router 消费前 clone 出来，用于优雅关闭时调用 shutdown）
     // 修复 P0-R81-020：原 main.rs 无调度器关闭流程，导致关闭时定时任务仍在执行

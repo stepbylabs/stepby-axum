@@ -813,17 +813,13 @@ mod tests {
     #[test]
     fn cors_exposes_pagination_clamp_headers() {
         let src = include_str!("mod.rs");
-        let tests_at = src
-            .find("#[cfg(test)]")
-            .expect("测试模块必须存在（防判据自吞的锚点）");
-        let at = src
+        // b538：统一走 `prod_scan::cut_at_test_attr` 剥生产视图，禁止裸 `find("#[cfg(test)]")`
+        // （item 级标记会把其后的生产码一并切掉，形状锁 `bare_cfg_test_stripping_is_not_used_in_judges` 钉住）。
+        let prod = crate::common::prod_scan::cut_at_test_attr(src);
+        let at = prod
             .find(".expose_headers([")
             .expect("CORS expose_headers 清单必须存在（判据锚点）");
-        assert!(
-            at < tests_at,
-            "命中的是测试代码里的同名字面量而不是真实清单——判据会恒绿，必须只认生产段"
-        );
-        let block = &src[at..(at + 900).min(src.len())];
+        let block = &prod[at..(at + 900).min(prod.len())];
         for h in [
             "x-page-num-clamped",
             "x-page-size-clamped",

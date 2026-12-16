@@ -4189,8 +4189,8 @@ mod tests {
     #[test]
     fn job_lock_guard_finish_disarms_only_after_release_await() {
         let src = include_str!("mod.rs");
-        let prod_end = src.find("#[cfg(test)]").unwrap_or(src.len());
-        let prod = &src[..prod_end];
+        // b538：统一走 `prod_scan::cut_at_test_attr` 剥生产视图，禁止裸 `find("#[cfg(test)]")`。
+        let prod = crate::common::prod_scan::cut_at_test_attr(src);
         let impl_start = prod
             .find("impl JobLockGuard {")
             .expect("JobLockGuard 实现块必须在生产码里存在");
