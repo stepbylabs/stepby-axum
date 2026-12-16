@@ -18,8 +18,9 @@
 //!    区分保留位数；掩码结果带可识别形态（含 `****`），供更新流程识别
 //!    "未改动的掩码值"并跳过写库（见 `is_masked`）。
 //! 2. **日志审计口径**（`log_mask_phone` / `log_mask_idcard` / `log_mask_email`
-//!    / `log_mask_bankcard`）：自 `middleware/oper_log.rs` **原样迁移**，行为
-//!    与既有 sys_oper_log 脱敏完全一致（固定星号数、短串整值替换为 `***`），
+//!    / `log_mask_bankcard`）：自 `middleware/oper_log.rs` 迁移，保留既有固定
+//!    星号数形态；短串边界按 fail-closed 口径收紧（b525：总长不大于保留位数之和
+//!    时整值 `***`，避免恰好等长时零掩码/原值被完整拼出），
 //!    `oper_log.rs` 已改为从本模块引用（re-export 别名），满足 C9
 //!    "同一脱敏函数"的要求。两套口径差异是**有意为之**：日志脱敏宁可整值
 //!    替换（日志里残值毫无价值），业务展示需要保留辨识度（列表里要能区分
@@ -122,16 +123,18 @@ pub fn is_masked(s: &str) -> bool {
     s.contains('*')
 }
 
-// ==================== 日志审计口径（自 oper_log.rs 原样迁移，行为不变） ====================
+// ==================== 日志审计口径（自 oper_log.rs 迁移，短串边界 b525 收紧） ====================
 //
 // C9：sys_oper_log 的 10 字段脱敏口径唯一出口。调用方（middleware/oper_log.rs）
 // 通过 `use ... as mask_xxx` 别名保持原有调用点与单测引用不变。
 
-/// 手机号脱敏（日志口径）：保留前 3 后 4，中间 4 位用 * 替换；不足 7 位整值 `***`。
+/// 手机号脱敏（日志口径）：保留前 3 后 4，中间 4 位用 * 替换；
+/// 总长不大于保留位数之和（7 位）时整值 `***`——恰好 7 位时前 3 后 4 会把
+/// 原值逐字符原样拼出（`123****4567`），与脱敏目标相反（b525）。
 /// 使用 char 迭代避免 UTF-8 多字节边界切片 panic（P0-New-2）
 pub fn log_mask_phone(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
-    if chars.len() < 7 {
+    if chars.len() <= 7 {
         return "***".to_string();
     }
     let head: String = chars[..3].iter().collect();
@@ -169,11 +172,12 @@ pub fn log_mask_email(s: &str) -> String {
 }
 
 /// 银行卡号脱敏（日志口径）：保留前 4 后 4，中间用 * 填充（P0-33 改进）；
-/// 不足 8 位整值 `***`。
+/// 总长不大于保留位数之和（8 位）时整值 `***`——恰好 8 位时原实现生成 0 个 *，
+/// 直接把完整卡号原样返回（b525）。
 /// 使用 char 迭代避免 UTF-8 多字节边界切片 panic
 pub fn log_mask_bankcard(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
-    if chars.len() < 8 {
+    if chars.len() <= 8 {
         return "***".to_string();
     }
     let head: String = chars[..4].iter().collect();
@@ -325,6 +329,10 @@ mod tests {
     #[test]
     fn test_log_mask_phone_short() {
         assert_eq!(log_mask_phone("123"), "***");
+        // b525：恰好 7 位时保留前 3 后 4 会泄漏完整原值，必须整值掩码
+        assert_eq!(log_mask_phone("1234567"), "***");
+        // 第一次出现真正被掩码的字符（1/8）时恢复常规形态
+        assert_eq!(log_mask_phone("12345678"), "123****5678");
     }
 
     #[test]
@@ -358,5 +366,8 @@ mod tests {
     #[test]
     fn test_log_mask_bankcard_short() {
         assert_eq!(log_mask_bankcard("1234"), "***");
+        // b525：恰好 8 位时原实现生成 0 个星号、原样返回完整卡号
+        assert_eq!(log_mask_bankcard("12345678"), "***");
+        assert_eq!(log_mask_bankcard("123456789"), "1234*6789");
     }
 }

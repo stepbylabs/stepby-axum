@@ -436,7 +436,10 @@ pub async fn read_field_limited(
         .map(|e| e.to_lowercase());
 
     let mut bytes: Vec<u8> = Vec::new();
-    let mut remaining = max_size.saturating_add(1) as u64; // 多读 1 字节用于触发超限判定
+    // 剩余可接收字节数 = max_size - 已接收。原实现按 max_size + 1 初始化并只在
+    // `chunk_len > remaining` 时拒绝，导致**总量恰好等于 max_size + 1** 的输入
+    // （最后一块正好吃满剩余额度或整个 body 恰好多 1 字节）被当作合法返回（b525）。
+    let mut remaining = max_size as u64;
     while let Some(chunk) = field
         .chunk()
         .await
@@ -893,6 +896,27 @@ mod tests {
         // 而 413 未进 map_status 已知码时还会出现 HTTP 200 + body 413 的矛盾）
         assert_eq!(err.code, 413);
         assert!(err.message.contains("MB"), "实际: {}", err.message);
+    }
+
+    #[tokio::test]
+    async fn read_field_limited_enforces_exact_limit_boundary() {
+        let boundary = "XBOUND";
+        let body = |payload: &str| {
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"edge.txt\"\r\n\r\n{payload}\r\n--{boundary}--\r\n"
+            )
+        };
+        // 恰好等于 max_size：放行
+        let (bytes, ..) = read_first_field(&body("0123456789"), boundary, 10)
+            .await
+            .expect("恰好等于上限必须放行");
+        assert_eq!(bytes, b"0123456789");
+        // 恰好 max_size + 1：必须 413（b525：旧实现只在 chunk > remaining 才拒，
+        // 总量正好多吃 1 字节会漏过）
+        let err = read_first_field(&body("0123456789A"), boundary, 10)
+            .await
+            .expect_err("上限 + 1 字节必须被拒");
+        assert_eq!(err.code, 413);
     }
 
     // ---------- save_upload_bytes（mock 后端） ----------

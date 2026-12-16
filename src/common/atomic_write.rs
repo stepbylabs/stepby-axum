@@ -21,6 +21,10 @@
 //!   任何轮转任务识别）。
 //! - 不负责跨进程互斥：两个并发写同一 key 时最后一次 rename 胜出，结果仍是**完整的**
 //!   某一份（这是文件存储期望的语义，不是缺陷）。
+//! - Windows 上并发替换同一目标时 `MoveFileEx(REPLACE_EXISTING)` 会瞬时返回
+//!   `ERROR_ACCESS_DENIED(5)` / `ERROR_SHARING_VIOLATION(32)`（b525 实测 8 线程并发
+//!   写同一文件的既有用例可复现）：对这两类竞争窗口做有界重试，耗尽后仍按失败清理
+//!   临时文件；目标为目录等确定性失败不重试。
 //! - 临时名 = `.{目标名}.{pid}.{nanos}.{单调序号}.tmp`，并以 `create_new` 独占创建：
 //!   同一进程里即使两次调用拿到同一时钟纳秒（Windows 时钟粒度/高并发）也不会打开
 //!   同一个临时文件互相截断，更不会误复用崩溃遗留的旧 `.tmp`。
@@ -31,6 +35,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 进程内临时名序号：时钟纳秒可能重复，序号保证同进程内每次分配都不同。
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// 并发覆盖同一目标时 rename 竞争窗口的有界重试次数（每次间隔 1ms，最坏约 64ms）。
+const RENAME_RETRY_LIMIT: usize = 64;
+
+/// rename 失败是否属于可重试的并发替换竞争（仅 Windows 的 AccessDenied/SharingViolation）。
+fn is_transient_rename_conflict(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(err.raw_os_error(), Some(5) | Some(32))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
 
 /// 生成一个候选临时路径（尚未创建）。
 fn temp_path(dir: &Path, file_name: &str) -> PathBuf {
@@ -98,15 +118,28 @@ fn write_atomic_sync(path: &Path, bytes: &[u8], private: bool) -> std::io::Resul
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                // rename 失败（权限/目标为目录/跨挂载点）：临时文件必须清掉，
-                // 否则失败会留下永久垃圾（且不受任何清理任务管辖）
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e);
+        let mut last_rename_err: Option<std::io::Error> = None;
+        for attempt in 0..RENAME_RETRY_LIMIT {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let retry = attempt + 1 < RENAME_RETRY_LIMIT
+                        && is_transient_rename_conflict(&e)
+                        && !path.is_dir();
+                    if !retry {
+                        // rename 失败（权限/目标为目录/跨挂载点）：临时文件必须清掉，
+                        // 否则失败会留下永久垃圾（且不受任何清理任务管辖）
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                    last_rename_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
             }
         }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(last_rename_err
+            .unwrap_or_else(|| std::io::Error::other("原子写入 rename 重试次数耗尽")));
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
@@ -224,16 +257,23 @@ pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
 /// 还原输入过滤（`write_filtered_dump`）与 sqlite3 `.dump` stdout 重定向都是
 /// 逐行/直灌写，不持有整份字节，`write_atomic_private` 的 bytes 入参不适用；
 /// 两处写的同样是全库数据，权限口径必须与整包写一致。
+///
+/// b525：`OpenOptions::mode(0600)` **只在新建文件时生效**；若目标路径已有按旧版
+/// 默认 umask 落下的 0644 文件（重试残留 / 同路径覆盖），直接 `open` 会沿用旧权限。
+/// 打开后显式 `set_permissions(0600)` 收敛既有文件（与 `ensure_private_dir` 对既有
+/// 目录做 chmod 的幂等口径一致）。
 pub fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(PRIVATE_FILE_MODE)
-            .open(path)
+            .open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
+        Ok(file)
     }
     #[cfg(not(unix))]
     {
@@ -420,6 +460,31 @@ mod tests {
         ensure_private_dir(&sub).expect("私有目录");
         let mode = std::fs::metadata(&sub).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "目录必须 0700，实际 {mode:o}");
+    }
+
+    /// b525：流式私有写入口对**既有 0644 文件**也必须收敛为 0600。
+    /// （打开模式里的 `mode` 仅对新建 inode 生效，旧文件直接 open 不会改权限。）
+    #[cfg(unix)]
+    #[test]
+    fn create_private_file_converges_existing_loose_mode() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp_dir("create_private_mode");
+        let path = dir.join("legacy_stream.sql");
+        std::fs::write(&path, b"legacy").expect("预置旧文件");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("设 0644");
+
+        let mut file = create_private_file(&path).expect("打开私有流式文件");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "既有文件打开后必须收敛为 0600，实际 {mode:o}");
+        file.write_all(b"fresh").expect("写流式内容");
+        drop(file);
+        assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
+
+        let fresh = dir.join("fresh_stream.sql");
+        let _file = create_private_file(&fresh).expect("新建私有流式文件");
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "新建文件必须 0600，实际 {mode:o}");
     }
 
     /// b402：异步版内容正确性（Windows 走回退分支；Unix 走 tokio OpenOptions）

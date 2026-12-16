@@ -542,13 +542,15 @@ impl UploadConfigService {
     }
 }
 
-/// 掩码（保留前 2 后 2，中段 `****`；≤6 字符全掩码）——对齐 masking::mask_keep 风格
+/// 掩码（保留前 2 后 2，中段 `****`；≤8 字符全掩码）——对齐 masking::mask_keep 风格。
+/// b525：与 b149 的凭据短值口径对齐，7/8 位凭据不再输出 `ab****cd`
+///（可见 4 位占原串 4/7 ~ 4/8，超过一半），短于/等于 8 位整值掩码。
 fn mask_keep(v: &str) -> String {
     let chars: Vec<char> = v.chars().collect();
     if chars.is_empty() {
         return String::new();
     }
-    if chars.len() <= 6 {
+    if chars.len() <= 8 {
         return "*".repeat(chars.len());
     }
     format!(
@@ -868,6 +870,18 @@ mod tests {
             !body_two.contains(".test_connectivity_draft("),
             "隔壁函数里的草稿调用不得算进 test_config 的函数体，实测={body_two}"
         );
+    }
+
+    /// b525：凭据回显的短值边界 fail-closed。7/8 位 AK/SK 曾按"前 2 后 2"输出
+    /// `ab****cd`（暴露 4/7 ~ 4/8 位），现与 b149 encrypted_value 阈值对齐整值掩码。
+    #[test]
+    fn credential_mask_short_values_fail_closed() {
+        assert_eq!(mask_keep(""), "");
+        assert_eq!(mask_keep("abc"), "***");
+        assert_eq!(mask_keep("1234567"), "*******");
+        assert_eq!(mask_keep("12345678"), "********");
+        assert_eq!(mask_keep("123456789"), "12****89");
+        assert_eq!(mask_keep("stored-sk"), "st****sk");
     }
 
     /// 判据要找的声明行（用 `concat!` 拼：本文件里的字面量若与 needle 同形，

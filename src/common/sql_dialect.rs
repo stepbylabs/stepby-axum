@@ -24,7 +24,9 @@
 //! ## 口径
 //!
 //! - SQLite / MySQL：`?` 原生可用，原样透传。
-//! - Postgres：把**单引号字面量之外**的 `?` 依序换成 `$1..$n`。
+//! - Postgres：把单引号字面量、双引号标识符、行注释 `--…` 与块注释 `/*…*/`（支持
+//!   嵌套）之外的 `?` 依序换成 `$1..$n`（b525：注释/标识符里的 `?` 不改写，也不
+//!   占用占位符序号，避免绑定参数个数错位）。
 //! - 已知不适用的形态（本模块故意不猜，出现即应在评审时改写法）：dollar-quoted
 //!   `$$ … $$` 体内含 `?`、PG 的 `?` / `?|` / `?&` 操作符（jsonb 存在性判断）。
 //!   其中 `?|` / `?&` 是可判定的，由
@@ -35,39 +37,97 @@
 
 use sea_orm::{DatabaseBackend, Statement, Value};
 
-/// 把 `?` 依序改写为 `$1..$n`（Postgres 风格）。单引号字面量内的 `?` 不动，
-/// `''`（SQL 转义的单引号）不结束字面量。无 `?` 时返回原串的拷贝（幂等）。
+/// 把 `?` 依序改写为 `$1..$n`（Postgres 风格）。单引号字面量、双引号标识符、
+/// 行注释 `--…`（至换行）与块注释 `/*…*/`（支持嵌套）内的 `?` 不动；SQL 的
+/// `''` / `""` 转义不结束对应引号区段。无 `?` 时返回原串的拷贝（幂等）。
 pub fn to_pg_placeholders(sql: &str) -> String {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Normal,
+        SingleQuote,
+        DoubleQuote,
+        LineComment,
+        BlockComment,
+    }
+
     let mut out = String::with_capacity(sql.len() + 8);
-    let mut in_literal = false;
+    let mut mode = Mode::Normal;
+    let mut block_depth = 0usize;
     let mut idx = 0usize;
     let mut chars = sql.chars().peekable();
     while let Some(c) = chars.next() {
-        if in_literal {
-            out.push(c);
-            if c == '\'' {
-                // '' = 字面量内的转义单引号，继续留在字面量里；单个 `'` 才结束字面量。
-                // 批八十八把这里的 `chars.next().unwrap()` 换成 `next_if_eq`：`peek` 与
-                // `next` 之间没有任何改动迭代器的语句，取到 `None` 结构上不可能，
-                // 但"不可能"要靠类型吃掉，不能靠读者同意（全仓生产码 `unwrap()` 已归零）。
-                if chars.next_if_eq(&'\'').is_some() {
-                    out.push('\'');
-                } else {
-                    in_literal = false;
+        match mode {
+            Mode::Normal => match c {
+                '\'' => {
+                    mode = Mode::SingleQuote;
+                    out.push(c);
+                }
+                '"' => {
+                    mode = Mode::DoubleQuote;
+                    out.push(c);
+                }
+                '-' if chars.peek() == Some(&'-') => {
+                    chars.next();
+                    out.push_str("--");
+                    mode = Mode::LineComment;
+                }
+                '/' if chars.peek() == Some(&'*') => {
+                    chars.next();
+                    out.push_str("/*");
+                    block_depth = 1;
+                    mode = Mode::BlockComment;
+                }
+                '?' => {
+                    idx += 1;
+                    out.push_str(&format!("${idx}"));
+                }
+                _ => out.push(c),
+            },
+            Mode::SingleQuote => {
+                out.push(c);
+                if c == '\'' {
+                    // '' = 字面量内的转义单引号，继续留在字面量里；单个 `'` 才结束字面量。
+                    // 批八十八把这里的 `chars.next().unwrap()` 换成 `next_if_eq`：`peek` 与
+                    // `next` 之间没有任何改动迭代器的语句，取到 `None` 结构上不可能，
+                    // 但"不可能"要靠类型吃掉，不能靠读者同意（全仓生产码 `unwrap()` 已归零）。
+                    if chars.next_if_eq(&'\'').is_some() {
+                        out.push('\'');
+                    } else {
+                        mode = Mode::Normal;
+                    }
                 }
             }
-            continue;
-        }
-        match c {
-            '\'' => {
-                in_literal = true;
+            Mode::DoubleQuote => {
                 out.push(c);
+                if c == '"' {
+                    if chars.next_if_eq(&'"').is_some() {
+                        out.push('"');
+                    } else {
+                        mode = Mode::Normal;
+                    }
+                }
             }
-            '?' => {
-                idx += 1;
-                out.push_str(&format!("${idx}"));
+            Mode::LineComment => {
+                out.push(c);
+                if c == '\n' {
+                    mode = Mode::Normal;
+                }
             }
-            _ => out.push(c),
+            Mode::BlockComment => {
+                out.push(c);
+                if c == '/' && chars.peek() == Some(&'*') {
+                    chars.next();
+                    out.push('*');
+                    block_depth += 1;
+                } else if c == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    out.push('/');
+                    block_depth -= 1;
+                    if block_depth == 0 {
+                        mode = Mode::Normal;
+                    }
+                }
+            }
         }
     }
     out
@@ -183,6 +243,21 @@ mod tests {
         assert_eq!(
             to_pg_placeholders("WHERE title = 'it''s ? fine' AND id = ?"),
             "WHERE title = 'it''s ? fine' AND id = $1"
+        );
+    }
+
+    #[test]
+    fn keeps_question_marks_inside_comments_and_quoted_identifiers() {
+        let sql = "SELECT \"a?b\", \"c\"\"?d\" FROM t -- why? \nWHERE x = ? /* q? /* nested? */ still? */ AND y = ?";
+        assert_eq!(
+            to_pg_placeholders(sql),
+            "SELECT \"a?b\", \"c\"\"?d\" FROM t -- why? \nWHERE x = $1 /* q? /* nested? */ still? */ AND y = $2",
+            "注释/双引号标识符内的 ? 不得改写或占用占位符序号"
+        );
+        // 未闭合块注释一直保持注释态，不把尾部 ? 当占位符
+        assert_eq!(
+            to_pg_placeholders("SELECT ? /* trailing ?"),
+            "SELECT $1 /* trailing ?"
         );
     }
 

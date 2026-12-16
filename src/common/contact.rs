@@ -35,12 +35,14 @@ use std::sync::LazyLock;
 /// 账号/联系邮箱格式（严版；通知收件邮箱见模块文档第 2 条，勿混淆）。
 ///
 /// 判据：仅一个 `@` 且不在首尾；local 非空；domain 含 `.`；
-/// 不含空白字符（b375 单测抓出的旧严版漏判——空格在 local 里也能过）；
+/// 不含空白或控制字符（b375 单测抓出的旧严版漏判——空格在 local 里也能过；
+/// ASCII 控制字符如 NUL/BEL/DEL 不属于空白，旧判据会让 `a\0b@example.com`
+/// 通过并落库；b525 补 `is_control()` 与 garde/HTML5 口径对齐）；
 /// local / domain 都不以点开头或结尾、无连续点（HTML5 dot-atom 口径）。
 /// （与 HTML5 `type=email` 及 `garde(email)` 的实际口径同族；`a@b` 这类
 /// 单标签域在账号语义下拒——它无法回信，误填多半是手滑。）
 pub fn is_valid_email(s: &str) -> bool {
-    if s.chars().any(char::is_whitespace) {
+    if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
     let at = s.find('@');
@@ -458,6 +460,15 @@ mod tests {
         );
         assert!(!is_valid_email("a@@example.com"), "连续 @@ 必须拒");
         assert!(!is_valid_email("a@example.com@evil.com"), "多段 @ 必须拒");
+        // b525：控制字符不是空白字符，但同样不得进入账号/联系邮箱
+        for bad in [
+            "a\u{0}b@example.com",
+            "a\u{7}b@example.com",
+            "a\u{7f}b@example.com",
+            "a@exa\u{1}mple.com",
+        ] {
+            assert!(!is_valid_email(bad), "控制字符邮箱必须拒：{bad:?}");
+        }
     }
 
     /// `ensure_contact_email`：None/清空声明放行、空串拒、超列宽拒、格式按严版。

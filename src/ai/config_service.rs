@@ -174,7 +174,7 @@ impl AiConfigService {
         let api_key_masked = if effective.api_key.is_empty() {
             String::new()
         } else {
-            crate::utils::masking::mask_keep(&effective.api_key, 3, 4)
+            mask_api_key(&effective.api_key)
         };
         Ok(AiConfigMaskedVo {
             enabled: effective.enabled,
@@ -420,6 +420,22 @@ impl AiConfigService {
     }
 }
 
+/// API key 回显掩码（b525）：形态沿用 `masking::mask_keep(3, 4)`（前 3 后 4、中段
+/// 按实际长度补 `*`），但总长不足 14 时整值替换为同长 `*`——`mask_keep` 的通用
+/// 契约只保证"至少掩码 1 位"，8 位 key 会被回显成 `123*5678`（暴露 7/8）；
+/// 与 b149 encrypted_value 的"可见位数不得大于隐藏位数"凭据口径对齐。
+fn mask_api_key(value: &str) -> String {
+    let trimmed = value.trim();
+    let n = trimmed.chars().count();
+    if n == 0 {
+        return String::new();
+    }
+    if n < 14 {
+        return "*".repeat(n);
+    }
+    crate::utils::masking::mask_keep(trimmed, 3, 4)
+}
+
 /// 草稿字段非空则取草稿、否则沿用已存值（b341：与 `update` 的"空串 = 保留原值"逐字一致，
 /// 也与 `upload_config_service::merge_draft` 同口径——两处各写一遍会漂）。
 fn draft_or_stored(stored: &str, draft: &str) -> String {
@@ -433,7 +449,20 @@ fn draft_or_stored(stored: &str, draft: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::draft_or_stored;
+    use super::{draft_or_stored, mask_api_key};
+
+    #[test]
+    fn api_key_mask_hides_short_keys_and_keeps_long_shape() {
+        // 短 key 整值掩码：8 位 key 不能被回显成 `123*5678`（暴露 7/8）
+        assert_eq!(mask_api_key(""), "");
+        assert_eq!(mask_api_key("12345678"), "********");
+        assert_eq!(mask_api_key("1234567890123"), "*************");
+        // 总长 14 起隐藏位数 ≥ 可见位数（7 + 7 星号）
+        assert_eq!(mask_api_key("12345678901234"), "123*******1234");
+        let long = mask_api_key("sk-1234567890abcdef");
+        assert!(long.starts_with("sk-") && long.ends_with("cdef"));
+        assert!(!long.contains("1234567890"), "中段明文不得回显：{long}");
+    }
 
     #[test]
     fn draft_overrides_only_when_non_empty() {
