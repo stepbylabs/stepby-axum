@@ -91,9 +91,46 @@ pub struct UploadedFile {
     pub original_filename: Option<String>,
 }
 
+/// 相对根目录的候选基准列表（按查找优先级排序）：
+/// CWD + root → exe 所在目录 + root → exe 向上最多 5 级 + root。
+///
+/// 上传目录、分片暂存根与 `.tmp` 清扫必须共用这一份候选逻辑：
+/// 任何一处另写"相对路径直接拼 CWD"都会在"exe 与 uploads 同目录但 CWD 在别处"
+/// 的部署形态下指向不同磁盘（暂存写入 CWD、最终对象落 exe 侧，清扫又扫错树）。
+fn upload_root_candidates(root: &std::path::Path) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join(root));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        candidates.push(exe_dir.to_path_buf().join(root));
+        let mut current = exe_dir.to_path_buf();
+        for _ in 0..5 {
+            if let Some(parent) = current.parent() {
+                current = parent.to_path_buf();
+                candidates.push(current.join(root));
+            } else {
+                break;
+            }
+        }
+    }
+    candidates
+}
+
+/// 从 `UploadConfig` 派生上传根目录（取 `avatar_dir` 的父目录，缺省 `"uploads"`）。
+fn configured_upload_root(upload_config: &crate::config::UploadConfig) -> PathBuf {
+    let avatar_dir = PathBuf::from(&upload_config.avatar_dir);
+    avatar_dir
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("uploads"))
+}
+
 /// 解析上传文件根目录为绝对路径
 ///
-/// 从 `UploadConfig.avatar_dir`（如 "uploads/avatar"）取父目录（"uploads"）作为静态资源根：
+/// 从 `UploadConfig.avatar_dir`（如 "uploads/avatar"）取父目录（"uploads"）作为上传根：
 /// - 若为绝对路径，直接使用
 /// - 若为相对路径，按以下顺序查找第一个存在的目录：
 ///   1. 进程 CWD + root（兼容 `cargo run` 从项目根启动）
@@ -105,41 +142,13 @@ pub struct UploadedFile {
 /// 当后端从 `target/debug/stepby-axum.exe` 启动且 CWD 不是 `stepby-axum/` 时，
 /// 相对路径无法定位到实际的 `uploads/` 目录。
 pub fn resolve_upload_root(upload_config: &crate::config::UploadConfig) -> PathBuf {
-    let avatar_dir = PathBuf::from(&upload_config.avatar_dir);
-    let root = avatar_dir
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("uploads"));
+    let root = configured_upload_root(upload_config);
 
     if root.is_absolute() {
         return root;
     }
 
-    // 候选目录列表（按优先级排序）
-    let mut candidates: Vec<PathBuf> = Vec::new();
-
-    // 1. 进程 CWD + root
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join(&root));
-    }
-
-    // 2. 可执行文件所在目录 + root
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(exe_dir) = exe.parent()
-    {
-        candidates.push(exe_dir.to_path_buf().join(&root));
-
-        // 3. 向上逐级查找（最多 5 级），适用于开发模式（exe 在 target/debug/，uploads 在项目根）
-        let mut current = exe_dir.to_path_buf();
-        for _ in 0..5 {
-            if let Some(parent) = current.parent() {
-                current = parent.to_path_buf();
-                candidates.push(current.join(&root));
-            } else {
-                break;
-            }
-        }
-    }
+    let candidates = upload_root_candidates(&root);
 
     // 返回第一个存在的候选目录
     for candidate in &candidates {
@@ -148,7 +157,7 @@ pub fn resolve_upload_root(upload_config: &crate::config::UploadConfig) -> PathB
         }
     }
 
-    // 4. 兜底：创建 CWD + root 并返回（确保目录存在，避免保存与服务路径不一致）
+    // 兜底：创建 CWD + root 并返回（确保目录存在，避免保存与服务路径不一致）
     if let Some(fallback) = candidates.first() {
         // b72：原实现 `.ok()` 把"兜底目录建不出来"折叠成"看起来已就绪"，
         // 于是真正的失败推迟到写文件时、且报错与根因无关。此处只加留痕，
@@ -158,6 +167,42 @@ pub fn resolve_upload_root(upload_config: &crate::config::UploadConfig) -> PathB
                 path = %crate::common::redact::fold_abs_paths(&fallback.display().to_string()),
                 error = %e,
                 "上传兜底目录创建失败（后续写入将以明确错误失败，不再静默）"
+            );
+        }
+        return fallback.clone();
+    }
+    root
+}
+
+/// `resolve_upload_root` 的异步版本（文件系统探测走 `tokio::fs`，供 handler/scheduler 使用）。
+///
+/// 分片暂存区与 `.tmp` 清理都必须落在**配置派生**的上传根上，不能写死
+/// `resolve_upload_dir("uploads")`：后者在 "exe 与 uploads 同目录、CWD 在别处" 或
+/// `upload.avatar_dir` / `upload.common_dir` 配成自定义绝对目录时，会解析到 CWD 下的
+/// 无关目录——分片暂存落到错误磁盘、最终对象目录里的 `.tmp` 孤儿无人清扫。
+pub async fn resolve_upload_root_async(upload_config: &crate::config::UploadConfig) -> PathBuf {
+    let root = configured_upload_root(upload_config);
+
+    if root.is_absolute() {
+        return root;
+    }
+
+    let candidates = upload_root_candidates(&root);
+    for candidate in &candidates {
+        if tokio::fs::metadata(candidate).await.is_ok() {
+            return candidate.clone();
+        }
+    }
+
+    if let Some(fallback) = candidates.first() {
+        if let Err(err) = tokio::fs::create_dir_all(fallback).await {
+            tracing::warn!(
+                dir = %fallback
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                error = %err,
+                "上传根目录兜底创建失败（后续写入会返回具体错误）"
             );
         }
         return fallback.clone();
@@ -197,27 +242,7 @@ pub async fn resolve_upload_dir(dir: &str) -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(""));
 
-    let mut candidates: Vec<PathBuf> = Vec::new();
-
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join(&root));
-    }
-
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(exe_dir) = exe.parent()
-    {
-        candidates.push(exe_dir.to_path_buf().join(&root));
-
-        let mut current = exe_dir.to_path_buf();
-        for _ in 0..5 {
-            if let Some(parent) = current.parent() {
-                current = parent.to_path_buf();
-                candidates.push(current.join(&root));
-            } else {
-                break;
-            }
-        }
-    }
+    let candidates = upload_root_candidates(&root);
 
     // 返回第一个存在的候选目录 + 子目录（异步 exists 检查，避免阻塞 worker）
     for candidate in &candidates {
@@ -837,6 +862,48 @@ mod tests {
         };
         let resolved = resolve_upload_dir(dir).await;
         assert_eq!(resolved, std::path::PathBuf::from(dir));
+    }
+
+    #[tokio::test]
+    async fn resolve_upload_root_async_uses_configured_parent() {
+        let cfg = UploadConfig {
+            avatar_dir: if cfg!(windows) {
+                r"C:\stepby\uploads\avatar".to_string()
+            } else {
+                "/srv/stepby/uploads/avatar".to_string()
+            },
+            ..Default::default()
+        };
+        let root = resolve_upload_root_async(&cfg).await;
+        assert_eq!(
+            root,
+            std::path::Path::new(&cfg.avatar_dir)
+                .parent()
+                .expect("有父目录")
+        );
+        assert_eq!(root, resolve_upload_root(&cfg));
+    }
+
+    /// 分片暂存/清理必须使用配置派生的上传根，不能再写死 `resolve_upload_dir("uploads")`：
+    /// 后者按 CWD 解析（CWD 与 exe 不同或目录配置为绝对路径时会落错盘），
+    /// 导致 `.tmp` 孤儿清扫扫错目录、暂存区与最终对象分离。
+    #[test]
+    fn chunk_temp_and_cleanup_use_configured_upload_root() {
+        let scan = crate::common::prod_scan::Scan::default();
+        let handler =
+            crate::common::prod_scan::prod_file("src/handler/upload_chunk_handler.rs", &scan)
+                .text();
+        assert!(!handler.contains("resolve_upload_dir(\"uploads\")"));
+        assert_eq!(
+            handler
+                .matches("resolve_upload_root_async(&state.config.upload)")
+                .count(),
+            4,
+            "分片 init/part/session/complete/abort 四处目录解析必须同源走配置根"
+        );
+        let scheduler = crate::common::prod_scan::prod_file("src/scheduler/mod.rs", &scan).text();
+        assert!(!scheduler.contains("resolve_upload_dir(\"uploads\")"));
+        assert!(scheduler.contains("resolve_upload_root_async(&config.upload)"));
     }
 
     // ---------- write_upload_file ----------

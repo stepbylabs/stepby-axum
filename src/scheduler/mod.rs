@@ -872,7 +872,8 @@ impl JobScheduler {
                     };
                     let ttl = config.upload.chunk_session_ttl_secs;
                     let stale_after = std::time::Duration::from_secs(ttl + 600);
-                    let root = crate::common::upload::resolve_upload_dir("uploads").await;
+                    let root =
+                        crate::common::upload::resolve_upload_root_async(&config.upload).await;
                     // b71：目录扫描/删除为阻塞 fs（read_dir/remove_dir_all），慢盘或大目录时
                     // 会阻塞 Tokio worker——包 spawn_blocking（与 monitor_log_handler 同模式）
                     //

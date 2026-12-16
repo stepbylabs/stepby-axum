@@ -16,7 +16,7 @@ use axum::extract::{Multipart, Path as AxumPath, State};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::common::upload::{read_field_limited, resolve_upload_dir};
+use crate::common::upload::{read_field_limited, resolve_upload_root_async};
 use crate::common::upload_chunk::{
     ChunkSession, CompletedUpload, chunk_dir, cleanup_chunk_dir, complete_semaphore, merge_parts,
     part_file_name, part_size_limit, validate_init, validate_session_id,
@@ -309,7 +309,7 @@ pub async fn chunk_part(
     }
 
     // 分片落暂存区（本地盘；目录不存在则创建）
-    let root = resolve_upload_dir("uploads").await;
+    let root = resolve_upload_root_async(&state.config.upload).await;
     let dir = chunk_dir(&root, operator.tenant_id(), &session_id);
     let path = dir.join(part_file_name(index));
     if let Some(parent) = path.parent() {
@@ -368,7 +368,7 @@ pub async fn chunk_session(
     let session = ChunkSession::parse(&raw)?;
     // b194：断点续传的权威索引来自磁盘实际分片（与 chunk_part/merge 同源），不再读
     // 并发读改写会丢片的 session.received。目录读不出来 fail-closed，不读成"没有分片"。
-    let root = resolve_upload_dir("uploads").await;
+    let root = resolve_upload_root_async(&state.config.upload).await;
     let dir = chunk_dir(&root, operator.tenant_id(), &session_id);
     let received_idx =
         crate::common::upload_chunk::received_from_disk_async(&dir, session.total_parts)
@@ -464,7 +464,7 @@ pub async fn chunk_complete(
                 })?;
             let session = ChunkSession::parse(&raw).map_err(|e| ServiceError::new(e.code, e.message))?;
 
-            let root = resolve_upload_dir("uploads").await;
+            let root = resolve_upload_root_async(&state.config.upload).await;
             let dir = chunk_dir(&root, tenant_id, &dto.session_id);
             // 拼接（内存语义：总上限 × 并发许可；见 upload_chunk 模块注释）
             let bytes = merge_parts(&dir, &session)
@@ -561,7 +561,7 @@ pub async fn chunk_abort(
             "分片会话键失效失败：暂存分片已清理，会话键将保留到 TTL 自然过期"
         );
     }
-    let root = resolve_upload_dir("uploads").await;
+    let root = resolve_upload_root_async(&state.config.upload).await;
     cleanup_chunk_dir(&chunk_dir(&root, operator.tenant_id(), &session_id)).await;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.default")))
 }
