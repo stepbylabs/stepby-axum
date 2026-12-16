@@ -272,7 +272,7 @@ impl SysPatService {
         }
 
         let now = datetime::now_naive();
-        let expires_at = resolve_expiry(now, dto.expire_days, config);
+        let expires_at = resolve_expiry(now, dto.expire_days, config)?;
 
         // 生成明文令牌：prefix + 32 随机字节（hex，64 字符）
         let mut buf = [0u8; 32];
@@ -889,15 +889,18 @@ pub fn policy_from_config(config: &PatConfig) -> PatPolicyVo {
     }
 }
 
-/// 解析过期时间：None→默认；Some(0)→永不过期；Some(d>0)→按天（受 max 裁剪）
+/// 解析过期时间：None→默认；Some(0)→永不过期；Some(d>0)→按天（受 max 裁剪）。
+///
+/// `max_expire_days <= 0`（允许永不过期）时不再有上限裁剪，极大 `expire_days`
+/// 必须在此返回 400，而不能直接进入 `chrono::Duration::days` / 日期加法触发 panic。
 fn resolve_expiry(
     now: chrono::NaiveDateTime,
     expire_days: Option<i64>,
     config: &PatConfig,
-) -> Option<chrono::NaiveDateTime> {
+) -> Result<Option<chrono::NaiveDateTime>, ServiceError> {
     let days = match expire_days {
         None => config.default_expire_days,
-        Some(0) => return None, // 永不过期
+        Some(0) => return Ok(None), // 永不过期
         Some(d) if d < 0 => config.default_expire_days,
         Some(d) => d,
     };
@@ -906,7 +909,12 @@ fn resolve_expiry(
     } else {
         days.max(1)
     };
-    Some(now + chrono::Duration::days(days))
+    let delta = chrono::Duration::try_days(days)
+        .ok_or_else(|| ServiceError::bad_request(&crate::tr!("error.pat.expire_days_too_large")))?;
+    let expires_at = now
+        .checked_add_signed(delta)
+        .ok_or_else(|| ServiceError::bad_request(&crate::tr!("error.pat.expire_days_too_large")))?;
+    Ok(Some(expires_at))
 }
 
 fn page_args(page_num: u64, page_size: u64) -> (u64, u64) {
@@ -986,15 +994,46 @@ mod tests {
             max_expire_days: 365,
             max_per_user: 20,
         };
-        assert!(resolve_expiry(now, Some(0), &cfg).is_none());
-        let d30 = resolve_expiry(now, Some(30), &cfg).unwrap();
+        assert!(
+            resolve_expiry(now, Some(0), &cfg)
+                .expect("永不过期不应报错")
+                .is_none()
+        );
+        let d30 = resolve_expiry(now, Some(30), &cfg)
+            .expect("正常有效期")
+            .expect("应有过期时间");
         assert_eq!((d30 - now).num_days(), 30);
         // 超上限裁剪到 365
-        let big = resolve_expiry(now, Some(9999), &cfg).unwrap();
+        let big = resolve_expiry(now, Some(9999), &cfg)
+            .expect("超上限应被裁剪")
+            .expect("应有过期时间");
         assert_eq!((big - now).num_days(), 365);
         // None → 默认 90
-        let def = resolve_expiry(now, None, &cfg).unwrap();
+        let def = resolve_expiry(now, None, &cfg)
+            .expect("默认有效期")
+            .expect("应有过期时间");
         assert_eq!((def - now).num_days(), 90);
+
+        // 无上限配置（max_expire_days <= 0）下，极大 expire_days 必须返回 400，
+        // 不能 panic；仍可接受正常范围值
+        let unlimited = PatConfig {
+            max_expire_days: 0,
+            ..cfg.clone()
+        };
+        assert!(
+            resolve_expiry(now, Some(10_000), &unlimited)
+                .expect("正常大值")
+                .is_some()
+        );
+        assert!(
+            resolve_expiry(now, Some(i64::MAX), &unlimited).is_err(),
+            "max_expire_days 无上限时 i64::MAX 天必须被拒绝"
+        );
+        let overflowing_days = (i64::MAX / 86_400_000) + 1;
+        assert!(
+            resolve_expiry(now, Some(overflowing_days), &unlimited).is_err(),
+            "超出 chrono 可表示范围的 expire_days 必须被拒绝"
+        );
     }
 
     /// b473：策略快照必须与服务端裁剪口径**同源**——前端上限读的就是这两个值。
@@ -1017,7 +1056,9 @@ mod tests {
 
         // 前端拿到 365 后，输入框允许的上限与之相等；用该值请求，后端不应再裁剪。
         let now = datetime::now_naive();
-        let at_ceiling = resolve_expiry(now, Some(p.max_expire_days), &cfg).unwrap();
+        let at_ceiling = resolve_expiry(now, Some(p.max_expire_days), &cfg)
+            .expect("上限值应被接受")
+            .expect("应有过期时间");
         assert_eq!(
             (at_ceiling - now).num_days(),
             p.max_expire_days,

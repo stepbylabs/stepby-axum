@@ -2611,7 +2611,7 @@ async fn cleanup_expired_logs_inner(
     // 直调 repository 而非 SysJobService：后者的构造签名依赖 Arc<JobScheduler>
     // （调度器本体），清理轮在调度器内部，拉进来是循环依赖。
     let job_log_repo = crate::repository::sys_job_log::SysJobLogRepository::new(db.clone());
-    let cutoff = crate::common::datetime::now_naive() - chrono::Duration::days(retention_days);
+    let cutoff = crate::common::datetime::cutoff_days_ago(retention_days);
     match job_log_repo.delete_older_than(cutoff, None).await {
         Ok(affected) => {
             tracing::info!(
@@ -2728,7 +2728,7 @@ async fn cleanup_expired_logs_inner(
     let web_hook_log_repo =
         crate::repository::sys_web_hook_log::SysWebHookLogRepository::new(db.clone());
     let whl_retention = config.sys_log.web_hook_log_retention_days();
-    let cutoff = crate::common::datetime::now_naive() - chrono::Duration::days(whl_retention);
+    let cutoff = crate::common::datetime::cutoff_days_ago(whl_retention);
     match web_hook_log_repo.delete_older_than(cutoff, None).await {
         Ok(affected) => {
             tracing::info!(
@@ -2786,7 +2786,7 @@ async fn cleanup_expired_logs_inner(
     // run 按 started_at、task 按 create_time（可空列，NULL 恒不匹配 lt = 保守不删）。
     let rec_run_repo = crate::repository::op_recording::OpRecordingRepository::new(db.clone());
     let task_repo = crate::repository::sys_task::SysTaskRepository::new(db.clone());
-    let cutoff = crate::common::datetime::now_naive() - chrono::Duration::days(retention_days);
+    let cutoff = crate::common::datetime::cutoff_days_ago(retention_days);
     let run_del = rec_run_repo.delete_runs_older_than(cutoff, None).await;
     let task_del = task_repo.delete_finished_older_than(cutoff, None).await;
     match (run_del, task_del) {
@@ -3183,7 +3183,7 @@ mod tests {
             "录制回放 run 与终态 task 两个删除器都必须接线（只删一个 = 另一张表继续无限增长）"
         );
         assert!(
-            body.contains("chrono::Duration::days(retention_days)"),
+            body.contains("cutoff_days_ago(retention_days)"),
             "回放记录保留期必须读 [sys_log].retention_days（同族口径与 job_log 一致）"
         );
         // b405：AI 历史收敛必须在清理轮内且读同一个配置键（挪走/换键 = 窗口口径分裂）

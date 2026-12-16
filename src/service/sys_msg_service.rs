@@ -1492,7 +1492,7 @@ impl SysMsgService {
 
     /// 保留期清理：删除 days 天前已完成投递的发送记录（批五十七）
     pub async fn clean_send_logs_expired(&self, days: i64) -> Result<u64, ServiceError> {
-        let cutoff = crate::common::datetime::now_naive() - chrono::Duration::days(days);
+        let cutoff = crate::common::datetime::cutoff_days_ago(days);
         let result = self.send_log_repo.delete_older_than(cutoff, None).await?;
         Ok(result.rows_affected)
     }

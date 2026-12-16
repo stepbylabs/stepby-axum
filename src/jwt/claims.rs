@@ -123,7 +123,7 @@ impl JwtUtils {
         tid: i64,
     ) -> Result<(String, Claims), JwtError> {
         let now = Utc::now();
-        let exp = now + chrono::Duration::hours(config.expire_hours);
+        let exp = now + chrono::Duration::hours(config.effective_expire_hours());
         let claims = Claims {
             sub: user_id.to_string(),
             username: username.to_string(),
@@ -248,6 +248,28 @@ mod tests {
             "exp 应在 24h 附近，实际 exp={}, now={}",
             verified.exp,
             now
+        );
+    }
+
+    #[test]
+    fn test_generate_token_clamps_extreme_expire_hours() {
+        let mut cfg = test_jwt_config();
+        cfg.expire_hours = i64::MAX;
+        let (_, claims) =
+            JwtUtils::generate_token("1", "admin", &cfg, 0, 0).expect("极大有效期不应 panic");
+        assert_eq!(
+            claims.exp.saturating_sub(claims.iat),
+            (24 * 365 * 3600) as usize,
+            "JWT exp 必须与 effective_expire_secs 一样钳制到一年"
+        );
+
+        cfg.expire_hours = -5;
+        let (_, claims) =
+            JwtUtils::generate_token("1", "admin", &cfg, 0, 0).expect("负有效期不应签发过期令牌");
+        assert_eq!(
+            claims.exp.saturating_sub(claims.iat),
+            3600,
+            "负值必须钳制到 1h"
         );
     }
 

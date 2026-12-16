@@ -1962,7 +1962,7 @@ impl SysWebHookService {
         retention_days: i64,
     ) -> Result<(u64, u64), ServiceError> {
         let scope = crate::common::tenant::tenant_scope(operator_tid);
-        let cutoff = crate::common::datetime::now_naive() - chrono::Duration::days(retention_days);
+        let cutoff = crate::common::datetime::cutoff_days_ago(retention_days);
         // 两条 DELETE 同事务：任一失败整体回滚（旧实现各自提交，第二条失败时
         // 管理端看到"清理失败"而过期行已被删掉）
         self.log_repo

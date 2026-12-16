@@ -847,7 +847,10 @@ impl SysAlertService {
 
         // 命中阈值：抢占触发权（静默期判定在同一 UPDATE 内原子完成）
         let now = crate::common::datetime::now_naive();
-        let silence_before = now - chrono::Duration::minutes(i64::from(rule.silent_minutes.max(0)));
+        let silence_before = crate::common::datetime::minutes_ago_saturating(
+            now,
+            i64::from(rule.silent_minutes.max(0)),
+        );
         let claimed = self.repo.claim_fire(rule.id, silence_before, now).await?;
 
         if claimed == 0 {

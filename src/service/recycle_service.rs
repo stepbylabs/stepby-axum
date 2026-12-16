@@ -1477,7 +1477,7 @@ pub async fn auto_purge(
     batch_limit: usize,
     dry_run: bool,
 ) -> AutoPurgeReport {
-    let cutoff = crate::common::datetime::now_naive() - chrono::Duration::days(retention_days);
+    let cutoff = crate::common::datetime::cutoff_days_ago(retention_days);
     let mut report = AutoPurgeReport {
         dry_run,
         retention_days,

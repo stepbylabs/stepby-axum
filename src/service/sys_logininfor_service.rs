@@ -317,7 +317,7 @@ impl SysLogininforService {
     /// 供定时任务 cleanup_expired_logs 调用（P0-R81-019）。
     /// 默认保留 90 天，避免登录日志无限增长导致生产崩溃。
     pub async fn cleanup_old_logs(&self, days: i64) -> Result<u64, ServiceError> {
-        let cutoff = crate::common::datetime::now_naive() - chrono::Duration::days(days);
+        let cutoff = crate::common::datetime::cutoff_days_ago(days);
         // 后台定时清理无操作人上下文，按平台视角（None）全量清理
         let result = self.logininfor_repo.delete_older_than(cutoff, None).await?;
         Ok(result.rows_affected)

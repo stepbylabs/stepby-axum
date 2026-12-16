@@ -546,7 +546,7 @@ impl SysFrontendErrorService {
     ///
     /// 多租户：`tenant_scope = Some(tid)` → 仅清理本租户记录；`None`（平台）→ 全量。
     pub async fn clean(&self, days: i64, tenant_scope: Option<i64>) -> Result<u64, ServiceError> {
-        let cutoff = crate::common::datetime::now_naive() - chrono::Duration::days(days);
+        let cutoff = crate::common::datetime::cutoff_days_ago(days);
         let result = self.repo.delete_older_than(cutoff, tenant_scope).await?;
         Ok(result.rows_affected)
     }
@@ -580,10 +580,14 @@ impl SysFrontendErrorService {
             .transaction::<_, (u64, u64), sea_orm::DbErr>(|txn| {
                 Box::pin(async move {
                     let vital = [SOURCE_VITAL.to_string()];
+                    let vital_cutoff =
+                        crate::common::datetime::days_ago_saturating(now, vital_days);
+                    let other_cutoff =
+                        crate::common::datetime::days_ago_saturating(now, other_days);
                     let vitals = repo
                         .delete_older_than_sources_conn(
                             txn,
-                            now - chrono::Duration::days(vital_days),
+                            vital_cutoff,
                             tenant_scope,
                             SourceFilter::Only(&vital),
                         )
@@ -591,7 +595,7 @@ impl SysFrontendErrorService {
                     let others = repo
                         .delete_older_than_sources_conn(
                             txn,
-                            now - chrono::Duration::days(other_days),
+                            other_cutoff,
                             tenant_scope,
                             SourceFilter::Except(&vital),
                         )

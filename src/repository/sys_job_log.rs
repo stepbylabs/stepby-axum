@@ -288,7 +288,7 @@ mod delete_older_than_tests {
         );
         // 复用同一 retention_days（不得另开独立键造成口径分裂）
         assert!(
-            prod.contains("chrono::Duration::days(retention_days)"),
+            prod.contains("cutoff_days_ago(retention_days)"),
             "调度日志清理必须复用 sys_log.retention_days（同一保留语义）"
         );
         // 失败必须进 failures 折叠（b187：子清理失败不得静默吞掉）

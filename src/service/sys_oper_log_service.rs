@@ -579,7 +579,7 @@ impl SysOperLogService {
         days: i64,
         tenant_scope: Option<i64>,
     ) -> Result<u64, ServiceError> {
-        let cutoff = crate::common::datetime::now_naive() - chrono::Duration::days(days);
+        let cutoff = crate::common::datetime::cutoff_days_ago(days);
         let cond = SysOperLogRepository::cutoff_condition(cutoff, tenant_scope);
         self.register_anchor_and_delete(cond, LogRetentionMode::Delete, None)
             .await
@@ -603,7 +603,7 @@ impl SysOperLogService {
         if mode == LogRetentionMode::Keep {
             return Ok(0);
         }
-        let cutoff = crate::common::datetime::now_naive() - chrono::Duration::days(days);
+        let cutoff = crate::common::datetime::cutoff_days_ago(days);
         // 后台定时清理无操作人上下文，按平台视角（None）全量清理
         let cond = SysOperLogRepository::cutoff_condition(cutoff, None);
         self.register_anchor_and_delete(cond, mode, archive_storage)

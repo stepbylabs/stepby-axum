@@ -301,7 +301,7 @@ fn should_escalate(last_reminded_at: Option<NaiveDateTime>, now: NaiveDateTime, 
         return false;
     }
     match last_reminded_at {
-        Some(reminded_at) => (now - reminded_at) >= chrono::Duration::days(days as i64),
+        Some(reminded_at) => crate::common::datetime::elapsed_at_least_days(reminded_at, now, days),
         None => false,
     }
 }
@@ -1077,7 +1077,8 @@ impl SysFlowService {
         let assignees: Vec<i64> = assignee_pairs.iter().map(|(u, _)| *u).collect();
 
         let now = crate::common::datetime::now_naive();
-        let due_at = now + chrono::Duration::hours(self.config.flow.timeout_hours);
+        let due_at =
+            crate::common::datetime::add_hours_saturating(now, self.config.flow.timeout_hours);
         let node_task_type = first.task_type();
         let node_threshold = match first.quorum {
             Quorum::Weighted { threshold } => Some(threshold),
@@ -1234,7 +1235,8 @@ impl SysFlowService {
         let assignees: Vec<i64> = assignee_pairs.iter().map(|(u, _)| *u).collect();
 
         let now = crate::common::datetime::now_naive();
-        let due_at = now + chrono::Duration::hours(self.config.flow.timeout_hours);
+        let due_at =
+            crate::common::datetime::add_hours_saturating(now, self.config.flow.timeout_hours);
         let node_task_type = first.task_type();
         let node_threshold = match first.quorum {
             Quorum::Weighted { threshold } => Some(threshold),
@@ -1674,7 +1676,10 @@ impl SysFlowService {
                     .await?;
                     let weights: Vec<i64> = assignee_pairs.iter().map(|(_, w)| *w).collect();
                     let assignees: Vec<i64> = assignee_pairs.iter().map(|(u, _)| *u).collect();
-                    let due_at = now + chrono::Duration::hours(self.config.flow.timeout_hours);
+                    let due_at = crate::common::datetime::add_hours_saturating(
+                        now,
+                        self.config.flow.timeout_hours,
+                    );
                     let next_task_type = next_spec.task_type();
                     let next_threshold = match next_spec.quorum {
                         Quorum::Weighted { threshold } => Some(threshold),
@@ -2561,7 +2566,8 @@ impl SysFlowService {
         let weights: Vec<i64> = assignee_pairs.iter().map(|(_, w)| *w).collect();
         let assignees: Vec<i64> = assignee_pairs.iter().map(|(u, _)| *u).collect();
         let now = crate::common::datetime::now_naive();
-        let due_at = now + chrono::Duration::hours(self.config.flow.timeout_hours);
+        let due_at =
+            crate::common::datetime::add_hours_saturating(now, self.config.flow.timeout_hours);
         let node_task_type = first.task_type();
         let node_threshold = match first.quorum {
             Quorum::Weighted { threshold } => Some(threshold),
@@ -3239,8 +3245,12 @@ impl SysFlowService {
         // 原实现把"已提醒过、未到升级周期"的行也查进来（每轮只落 skipped），它们会占满
         // limit 名额 ⇒ 超期待办超过上限后新超时永远拿不到提醒名额，首次提醒永不发出。
         // 判据与 `should_escalate` 完全同源：`reminded_at <= now - N 天` ⇔ 升级到期。
-        let escalate_cutoff =
-            (escalate_days > 0).then(|| now - chrono::Duration::days(escalate_days as i64));
+        let escalate_cutoff = (escalate_days > 0).then(|| {
+            crate::common::datetime::days_ago_saturating(
+                now,
+                i64::try_from(escalate_days).unwrap_or(i64::MAX),
+            )
+        });
         let candidates = self
             .task_repo()
             .find_timeout_candidates(now, escalate_cutoff, limit)
@@ -4047,6 +4057,17 @@ mod tests {
         ));
         // 升级后周期重置语义：last_reminded_at 被重写为当前时刻 ⇒ 回到"不升级"
         assert!(!should_escalate(Some(now), now, 3));
+        // 超大升级天数不得因 `as i64` 回绕成负数而立即升级，也不得让 Duration 溢出 panic
+        assert!(!should_escalate(
+            Some(now - chrono::Duration::days(30)),
+            now,
+            u64::MAX
+        ));
+        assert!(!should_escalate(
+            Some(now - chrono::Duration::days(30)),
+            now,
+            (i64::MAX as u64) + 1
+        ));
     }
 
     /// W-5：管理视图 data_scope → 单据可见范围的全部分支（纯函数，无 DB）

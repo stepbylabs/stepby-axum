@@ -746,6 +746,7 @@ error:
     forbidden_pat_usage: Access tokens cannot be used to manage tokens themselves
     create_failed: Failed to generate token
     revoke_failed: Failed to revoke token
+    expire_days_too_large: Token expiry is too large or out of supported range
   ak:
     invalid_signature: Signature verification failed
     timestamp_out_of_window: "Timestamp is outside the allowed window (±300 seconds)"

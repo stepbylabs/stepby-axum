@@ -1800,7 +1800,9 @@ impl SysLogConfig {
         }
     }
 
-    /// 保留天数的**生效值**（b419）：`<= 0` 视为非法配置，WARN 后回落到该键文档默认值。
+    /// 保留天数的**生效值**（b419）：`<= 0` 视为非法配置，WARN 后回落到该键文档默认值；
+    /// 超过 [`crate::common::datetime::MAX_RETENTION_DAYS`] 的极大正数（如 `i64::MAX`）
+    /// 同样 WARN 并压到安全上限（约 100 年），保留“几乎永久保留”的语义且避免时间运算溢出。
     ///
     /// 为什么必须收敛：这些值直接进 `now - Duration::days(n)` 作为物理删除的 cutoff。
     /// `n = 0` ⇒ cutoff = 现在 ⇒ **清空全表**（`sys_oper_log` / `sys_logininfor` /
@@ -1813,7 +1815,15 @@ impl SysLogConfig {
     /// 归零不是"尽力而为"的静默兜底：每次清理轮读一次、非法即 WARN 点名键名与生效值，
     /// 运维能在日志里看到自己的配置没被采纳。
     fn effective_retention_days(field: &'static str, value: i64, default: i64) -> i64 {
-        if value > 0 {
+        if value > crate::common::datetime::MAX_RETENTION_DAYS {
+            tracing::warn!(
+                field,
+                value,
+                capped = crate::common::datetime::MAX_RETENTION_DAYS,
+                "[sys_log] 保留天数超过安全上限（约 100 年），已压到上限，避免时间运算溢出"
+            );
+            crate::common::datetime::MAX_RETENTION_DAYS
+        } else if value > 0 {
             value
         } else {
             tracing::warn!(
@@ -1882,15 +1892,14 @@ impl SysLogConfig {
         let other = self.frontend_error_retention_days();
         match self.frontend_vital_retention_days {
             None => None,
-            Some(d) if d > 0 && d != other => Some(d),
-            Some(d) if d > 0 => None,
-            Some(invalid) => {
-                tracing::warn!(
-                    value = invalid,
-                    "[sys_log].frontend_vital_retention_days 必须为正整数（天），已回落到 \
-                     [sys_log].frontend_error_retention_days（= 改造前单档行为）"
-                );
-                None
+            Some(d) => {
+                let effective =
+                    Self::effective_retention_days("frontend_vital_retention_days", d, other);
+                if effective == other {
+                    None
+                } else {
+                    Some(effective)
+                }
             }
         }
     }
@@ -2033,9 +2042,18 @@ impl RecycleConfig {
         }
     }
 
-    /// 保留天数的**生效值**（b419 口径：`<= 0` 非法 ⇒ WARN + 回落默认）。
+    /// 保留天数的**生效值**（b419 口径：`<= 0` 非法 ⇒ WARN + 回落默认；
+    /// 超过 [`crate::common::datetime::MAX_RETENTION_DAYS`] 极大正数 ⇒ WARN + 压到安全上限）。
     pub fn retention_days(&self) -> i64 {
-        if self.auto_purge_retention_days > 0 {
+        if self.auto_purge_retention_days > crate::common::datetime::MAX_RETENTION_DAYS {
+            tracing::warn!(
+                field = "auto_purge_retention_days",
+                value = self.auto_purge_retention_days,
+                capped = crate::common::datetime::MAX_RETENTION_DAYS,
+                "[recycle] 软删行保留天数超过安全上限（约 100 年），已压到上限，避免时间运算溢出"
+            );
+            crate::common::datetime::MAX_RETENTION_DAYS
+        } else if self.auto_purge_retention_days > 0 {
             self.auto_purge_retention_days
         } else {
             let fallback = default_recycle_auto_purge_retention_days();
@@ -2846,12 +2864,15 @@ pub struct JwtConfig {
 }
 
 impl JwtConfig {
-    /// b349：TTL 推导单源——`expire_hours * 3600` 带 1..=8760 钳制。
-    /// 原两处消费点各自手算：auth_service 用 `i64 裸乘 + try_from(..).unwrap_or(0)`
+    /// b349：TTL 推导单源——`expire_hours` 带 1..=8760 钳制。
+    /// 原消费点各自手算：auth_service 用 `i64 裸乘 + try_from(..).unwrap_or(0)`
     /// （负值/溢出折叠为 0 ⇒ `set_ex(.., 0)` 登录成功但 online 键 TTL=0 立即死，
     /// 在线监控/强退/自助会话三屏全空且只有 warn）；monitor 侧用 saturating_mul，
     /// 口径分裂。钳制后恒为正且无溢出（8760h=31,536,000s ≪ u64::MAX）。
-    pub fn effective_expire_secs(&self) -> u64 {
+    ///
+    /// b537：JWT 签发的 `exp` 也必须复用同一个生效小时数，否则 `i64::MAX`
+    /// 会在 `Utc::now() + Duration::hours(...)` 处直接 panic，且与有效 TTL 不一致。
+    pub fn effective_expire_hours(&self) -> i64 {
         const MIN_HOURS: i64 = 1;
         const MAX_HOURS: i64 = 24 * 365; // 一年
         let hours = self.expire_hours.clamp(MIN_HOURS, MAX_HOURS);
@@ -2859,9 +2880,14 @@ impl JwtConfig {
             tracing::warn!(
                 configured = self.expire_hours,
                 effective = hours,
-                "jwt.expire_hours 超出 [1, 8760] 已钳制（负值/0/天文数字会让 online 键 TTL=0 立即过期或 debug 下 panic）"
+                "jwt.expire_hours 超出 [1, 8760] 已钳制（负值/0/天文数字会让 online 键 TTL=0 立即过期或 JWT 签发时间溢出）"
             );
         }
+        hours
+    }
+
+    pub fn effective_expire_secs(&self) -> u64 {
+        let hours = self.effective_expire_hours();
         u64::try_from(hours).unwrap_or(1) * 3600
     }
 
@@ -4202,6 +4228,15 @@ mod tests {
             ..RecycleConfig::default()
         };
         assert_eq!(c.retention_days(), 7);
+        // 超大保留天数（i64::MAX）必须夹到安全上限，否则 Duration::days 会 panic
+        let capped = RecycleConfig {
+            auto_purge_retention_days: i64::MAX,
+            ..RecycleConfig::default()
+        };
+        assert_eq!(
+            capped.retention_days(),
+            crate::common::datetime::MAX_RETENTION_DAYS
+        );
         // 批量上限：0 ⇒ 1（否则"已开启但永远删不掉"），超大 ⇒ MAX_ID_LIST_LEN
         for (raw, want) in [
             (0u64, 1usize),
@@ -4393,6 +4428,35 @@ mod tests {
         assert_eq!(ok.audit_change_retention_days(), 30);
         assert_eq!(ok.msg_send_log_retention_days(), 14);
         assert_eq!(ok.web_hook_log_retention_days(), 5);
+
+        // 超大正数（i64::MAX）必须夹到安全上限，既不能 panic 也不能被当成非法值
+        // 回落到默认短保留期；各键与 vital 档都要覆盖
+        let max_days = crate::common::datetime::MAX_RETENTION_DAYS;
+        let capped = SysLogConfig {
+            retention_days: i64::MAX,
+            frontend_error_retention_days: i64::MAX,
+            frontend_vital_retention_days: Some(i64::MAX),
+            audit_change_retention_days: i64::MAX,
+            msg_send_log_retention_days: i64::MAX,
+            web_hook_log_retention_days: i64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(capped.retention_days(), max_days);
+        assert_eq!(capped.frontend_error_retention_days(), max_days);
+        assert_eq!(capped.audit_change_retention_days(), max_days);
+        assert_eq!(capped.msg_send_log_retention_days(), max_days);
+        assert_eq!(capped.web_hook_log_retention_days(), max_days);
+        assert_eq!(
+            capped.frontend_vital_retention_days(),
+            None,
+            "两档夹到同一上限后等价于单档"
+        );
+        let capped_split = SysLogConfig {
+            frontend_error_retention_days: 3,
+            frontend_vital_retention_days: Some(i64::MAX),
+            ..Default::default()
+        };
+        assert_eq!(capped_split.frontend_vital_retention_days(), Some(max_days));
     }
 
     /// b419 形状锁：生产代码不得裸读 `[sys_log].*_retention_days` 字段。
@@ -5898,6 +5962,9 @@ mod jwt_expire_secs_tests {
         };
         assert_eq!(mk(6).effective_expire_secs(), 6 * 3600);
         assert_eq!(mk(8760).effective_expire_secs(), 8760 * 3600, "上界内不钳");
+        assert_eq!(mk(6).effective_expire_hours(), 6);
+        assert_eq!(mk(i64::MAX).effective_expire_hours(), 8760);
+        assert_eq!(mk(-5).effective_expire_hours(), 1);
         // 负值 → 钳到下界 1h（旧实现折叠为 0 ⇒ set_ex 0 立即死）
         assert_eq!(
             mk(-5).effective_expire_secs(),

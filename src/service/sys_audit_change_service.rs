@@ -399,7 +399,7 @@ impl SysAuditChangeService {
         if days <= 0 {
             return Ok(0);
         }
-        let cutoff = crate::common::datetime::now_naive() - chrono::Duration::days(days);
+        let cutoff = crate::common::datetime::cutoff_days_ago(days);
         let result = self.repo.delete_older_than(cutoff, None).await?;
         Ok(result.rows_affected)
     }

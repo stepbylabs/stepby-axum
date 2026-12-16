@@ -135,11 +135,19 @@ pub fn project_runtime_state(
         return TENANT_STATE_DISABLED;
     }
     match expire_time {
-        Some(exp) if now >= exp + chrono::Duration::days(TENANT_EXPIRE_GRACE_DAYS) => {
-            TENANT_STATE_DISABLED
+        Some(exp) => {
+            let grace_end = exp
+                .checked_add_signed(chrono::Duration::days(TENANT_EXPIRE_GRACE_DAYS))
+                .unwrap_or(chrono::NaiveDateTime::MAX);
+            if now >= grace_end {
+                TENANT_STATE_DISABLED
+            } else if now >= exp {
+                TENANT_STATE_GRACE
+            } else {
+                TENANT_STATE_ACTIVE
+            }
         }
-        Some(exp) if now >= exp => TENANT_STATE_GRACE,
-        _ => TENANT_STATE_ACTIVE,
+        None => TENANT_STATE_ACTIVE,
     }
 }
 
@@ -1541,6 +1549,22 @@ mod tests {
         assert_eq!(
             project_runtime_state(Some(TENANT_STATUS_DISABLED), None, now),
             TENANT_STATE_DISABLED
+        );
+        // 极大到期时间不能因 `exp + 宽限期` 溢出 panic：接近上界时按宽限/停用规则饱和
+        assert_eq!(
+            project_runtime_state(
+                Some(TENANT_STATUS_NORMAL),
+                Some(chrono::NaiveDateTime::MAX),
+                now
+            ),
+            TENANT_STATE_ACTIVE
+        );
+        let near_max_now = chrono::NaiveDateTime::MAX - chrono::Duration::days(1);
+        let near_max_exp = chrono::NaiveDateTime::MAX - chrono::Duration::days(2);
+        assert_eq!(
+            project_runtime_state(Some(TENANT_STATUS_NORMAL), Some(near_max_exp), near_max_now),
+            TENANT_STATE_GRACE,
+            "宽限期加法饱和到 MAX 后，未超过 MAX 的时刻仍处于宽限期而非 panic"
         );
     }
 

@@ -657,6 +657,86 @@ macro_rules! impl_timestamped_active_model {
     };
 }
 
+/// 保留期配置的安全上限（约 100 年）。
+///
+/// 超过该值的配置在实际运维中没有语义差异（等价于永久保留），
+/// 但若原样送入 `chrono::Duration::days(i64)` 会在超出 chrono 表示范围时 panic。
+pub const MAX_RETENTION_DAYS: i64 = 36_500;
+
+/// 以 `now` 为基准回溯 `days` 天；非正数或超出 chrono 可表示范围时饱和到
+/// [`NaiveDateTime::MIN`]。
+///
+/// 清理截止点采用 fail-closed 语义：非法或过大的保留期既不应 panic，
+/// 也不应把截止点推进到未来而误删整表，因此统一落到最小时间（不删任何行）。
+pub fn days_ago_saturating(now: NaiveDateTime, days: i64) -> NaiveDateTime {
+    if days <= 0 {
+        return NaiveDateTime::MIN;
+    }
+    chrono::Duration::try_days(days)
+        .and_then(|delta| now.checked_sub_signed(delta))
+        .unwrap_or(NaiveDateTime::MIN)
+}
+
+/// 当前时刻的清理截止点（[`days_ago_saturating`] 的快捷入口）。
+pub fn cutoff_days_ago(days: i64) -> NaiveDateTime {
+    days_ago_saturating(now_naive(), days)
+}
+
+/// 以 `now` 为基准增加 `hours` 小时；溢出时饱和到 [`NaiveDateTime::MAX`]（未来方向）
+/// 或 [`NaiveDateTime::MIN`]（负值下溢方向）。
+///
+/// 用于配置驱动的到期时间（如审批 SLA）：极大超时配置应表示“不会到期”而不是 panic，
+/// 极小/负值配置保持原方向语义但不崩。
+pub fn add_hours_saturating(now: NaiveDateTime, hours: i64) -> NaiveDateTime {
+    chrono::Duration::try_hours(hours)
+        .and_then(|delta| now.checked_add_signed(delta))
+        .unwrap_or(if hours >= 0 {
+            NaiveDateTime::MAX
+        } else {
+            NaiveDateTime::MIN
+        })
+}
+
+/// 以 `now` 为基准回溯 `minutes` 分钟；`minutes <= 0` 返回 `now`，溢出时饱和到
+/// [`NaiveDateTime::MIN`]。
+pub fn minutes_ago_saturating(now: NaiveDateTime, minutes: i64) -> NaiveDateTime {
+    if minutes <= 0 {
+        return now;
+    }
+    chrono::Duration::try_minutes(minutes)
+        .and_then(|delta| now.checked_sub_signed(delta))
+        .unwrap_or(NaiveDateTime::MIN)
+}
+
+/// 以 `now` 为基准增加 `seconds` 秒；`u64` 超出 `i64`/chrono 可表示范围时返回
+/// `None`（调用方将未知到期时间保留为空），避免外部 `expires_in` 触发 panic 或
+/// `as i64` 回绕成过去时间。
+pub fn checked_add_seconds(now: NaiveDateTime, seconds: u64) -> Option<NaiveDateTime> {
+    let seconds = i64::try_from(seconds).ok()?;
+    let delta = chrono::Duration::try_seconds(seconds)?;
+    now.checked_add_signed(delta)
+}
+
+/// 判断 `earlier` 到 `now` 是否已满 `days` 天（`days == 0` 视为关闭）。
+///
+/// `u64` 天数超出 `i64` 或 chrono 可表示范围时返回 `false`（视为未到期），
+/// 避免 `as i64` 回绕成负数后立刻触发升级提醒。
+pub fn elapsed_at_least_days(earlier: NaiveDateTime, now: NaiveDateTime, days: u64) -> bool {
+    if days == 0 {
+        return false;
+    }
+    let Ok(days_i64) = i64::try_from(days) else {
+        return false;
+    };
+    let Some(delta) = chrono::Duration::try_days(days_i64) else {
+        return false;
+    };
+    match now.checked_sub_signed(delta) {
+        Some(cutoff) => earlier <= cutoff,
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// 落库时间列的真实写入形态（ActiveModel 赋值 或 INSERT/UPDATE 文本含时间列）。
@@ -1974,5 +2054,70 @@ mod tests {
                     && f.text().contains("pub fn today_local(")),
             "扫描面里看不到 today_local 的定义 ⇒ 采集口径失效"
         );
+    }
+
+    #[test]
+    fn saturating_time_helpers_never_panic_on_extreme_values() {
+        let now = NaiveDate::from_ymd_opt(2026, 12, 16)
+            .expect("合法日期")
+            .and_hms_opt(12, 0, 0)
+            .expect("合法时刻");
+        let three_days_ago = now - chrono::Duration::days(3);
+
+        assert_eq!(days_ago_saturating(now, 1), now - chrono::Duration::days(1));
+        assert_eq!(days_ago_saturating(now, 0), NaiveDateTime::MIN);
+        assert_eq!(days_ago_saturating(now, -1), NaiveDateTime::MIN);
+        assert_eq!(days_ago_saturating(now, i64::MAX), NaiveDateTime::MIN);
+        assert_eq!(cutoff_days_ago(i64::MAX), NaiveDateTime::MIN);
+        assert!(
+            cutoff_days_ago(30) <= now_naive() - chrono::Duration::days(30),
+            "快捷入口应真实按当前时间回溯"
+        );
+
+        assert_eq!(
+            add_hours_saturating(now, 1),
+            now + chrono::Duration::hours(1)
+        );
+        assert_eq!(add_hours_saturating(now, i64::MAX), NaiveDateTime::MAX);
+        assert_eq!(add_hours_saturating(now, i64::MIN), NaiveDateTime::MIN);
+
+        assert_eq!(
+            minutes_ago_saturating(now, 5),
+            now - chrono::Duration::minutes(5)
+        );
+        assert_eq!(minutes_ago_saturating(now, 0), now);
+        assert_eq!(minutes_ago_saturating(now, -5), now);
+        assert_eq!(minutes_ago_saturating(now, i64::MAX), NaiveDateTime::MIN);
+
+        assert_eq!(
+            checked_add_seconds(now, 60),
+            Some(now + chrono::Duration::seconds(60))
+        );
+        assert_eq!(checked_add_seconds(now, 0), Some(now));
+        assert_eq!(checked_add_seconds(now, u64::MAX), None);
+        assert_eq!(
+            checked_add_seconds(now, (i64::MAX as u64) + 1),
+            None,
+            "u64 超出 i64 不得回绕成负秒"
+        );
+        assert_eq!(
+            checked_add_seconds(now, i64::MAX as u64),
+            None,
+            "chrono 秒数上限之外不得 panic"
+        );
+
+        assert!(elapsed_at_least_days(three_days_ago, now, 3));
+        assert!(!elapsed_at_least_days(
+            now - chrono::Duration::days(2),
+            now,
+            3
+        ));
+        assert!(!elapsed_at_least_days(three_days_ago, now, 0));
+        assert!(!elapsed_at_least_days(three_days_ago, now, u64::MAX));
+        assert!(!elapsed_at_least_days(
+            three_days_ago,
+            now,
+            (i64::MAX as u64) + 1
+        ));
     }
 }

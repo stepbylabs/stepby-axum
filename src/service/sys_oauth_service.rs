@@ -1339,12 +1339,11 @@ impl SysOauthService {
             .get("refresh_token")
             .and_then(|v| v.as_str())
             .map(String::from);
+        let now = crate::common::datetime::now_naive();
         let expires_at = value
             .get("expires_in")
             .and_then(|v| v.as_u64())
-            .map(|secs| {
-                crate::common::datetime::now_naive() + chrono::Duration::seconds(secs as i64)
-            });
+            .and_then(|secs| crate::common::datetime::checked_add_seconds(now, secs));
 
         tel.succeeded();
         Ok(TokenPayload {
@@ -1939,13 +1938,25 @@ mod tests {
         assert!(SysOauthService::validate_provider_urls(&mut dto).is_ok());
         assert_eq!(dto.redirect_uri, "");
 
-        // `https:///only-path` 被 url crate 按标准归一化为 `https://only-path/`
-        // （裸主机名，与自托管 `http://intranet` 同族合法）——判据与 SSO logo_uri
-        // 同口径（scheme + parse + host 非空），不额外拒绝无点主机名
-        let mut dto = url_dto("https:///only-path", "https://a/t", "https://a/u", "");
+        // b524 起统一走 `common::url_check`：裸主机名（自托管 /etc/hosts 场景）合法；
+        // 但 `https:///only-path` 这类缺少显式 authority 的畸形写法必须拒绝
+        // （WHATWG 会把它归一成 `https://only-path/`，不能再当作合法 IdP 地址）。
+        let mut dto = url_dto(
+            "https://intranet/authorize",
+            "https://a/t",
+            "https://a/u",
+            "",
+        );
         assert!(
             SysOauthService::validate_provider_urls(&mut dto).is_ok(),
             "裸主机名 URL 合法（自托管 /etc/hosts 场景）"
+        );
+        let mut dto = url_dto("https:///only-path", "https://a/t", "https://a/u", "");
+        let err = SysOauthService::validate_provider_urls(&mut dto)
+            .expect_err("缺少显式 authority 的畸形 URL 必须拒绝");
+        assert!(
+            err.to_string().contains("authorize_url"),
+            "错误必须点名字段 authorize_url，实际: {err}"
         );
     }
 
