@@ -39,6 +39,8 @@ pub mod db_error;
 pub mod disk_space;
 pub mod double_opt;
 pub mod sql_funcs;
+// SQL 引号边界跨方言歧义守卫（b549：dataset_sql / ai::sql_guard 共用，见模块文档）
+pub(crate) mod sql_quotes;
 // 数据外带出口（整库/全量审计/合规归档的 GET 下载导出）的审计留痕单一实现（b137）
 pub mod egress_audit;
 pub mod encrypted_value;

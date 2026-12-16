@@ -396,6 +396,9 @@ fn parse_relation(text: &str, toks: &[Token], idx: usize) -> Result<(Relation, u
 ///
 /// **纯函数**（不碰 DB）：关系分类由调用方用 [`violations`] 代入。
 pub fn analyze(sql: &str) -> Result<Analysis, String> {
+    // b549：关系/谓词解析同样建立在字面量抹白之上；直接调用 analyze（绕过
+    // validate_select_template）时也必须先拒绝跨方言引号歧义与 dollar-quote。
+    crate::common::sql_quotes::ensure_sql_quotes_safe(sql).map_err(str::to_string)?;
     let stripped = strip_string_literals(sql);
     let toks = tokenize(&stripped);
     if toks.iter().any(|t| t.is_word("OR")) {

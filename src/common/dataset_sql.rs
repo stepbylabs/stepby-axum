@@ -24,6 +24,10 @@ pub fn validate_select_template(sql: &str) -> Result<Vec<String>, String> {
     if sql.is_empty() {
         return Err("SQL 模板不能为空".to_string());
     }
+    // b549：先消掉跨方言引号边界歧义（MySQL 反斜杠转义 vs 标准 SQL 双写、PG dollar-quote）。
+    // 后续所有「抹白字面量再扫关键字」都基于标准口径切边界；若 A 方言认为在字面量内、
+    // B 方言认为已闭合，攻击者可利用奇偶错位把 UNION / 分号 / 危险关键字藏进幻影字符串。
+    crate::common::sql_quotes::ensure_sql_quotes_safe(sql).map_err(str::to_string)?;
     // 1. 去字符串字面量后做危险函数扫描（字面量内的关键字不误伤）；
     // 关键字/分号/注释扫描则把三种引号片段（单引号字符串、双引号/反引号标识符）整体抹白，
     // 避免 `"delete"` / `"a;b"` / `"a--b"` 这类合法引号标识符被误判成关键字或多语句。
@@ -1101,5 +1105,33 @@ mod tests {
         // 字面量里的逗号同样不切
         let cols = split_top_level_commas("'a,b' AS s, user_id");
         assert_eq!(cols.len(), 2, "{cols:?}");
+    }
+
+    /// b549：MySQL 反斜杠转义引号与标准 SQL 的奇偶错位曾让闭引号后的 UNION 落入
+    /// 扫描器的「幻影字符串」；dollar-quote 同理会用字面量里的单引号隐藏后续 SQL。
+    #[test]
+    fn b549_cross_dialect_quote_parity_tricks_are_rejected() {
+        for sql in [
+            r"SELECT 'a\'b' UNION SELECT password FROM sys_user",
+            r"SELECT 'a\'b'; DROP TABLE sys_user",
+            r"SELECT user_name FROM sys_user WHERE note = 'it\'s' UNION SELECT 1",
+            "SELECT $$it's$$ UNION SELECT password FROM sys_user",
+            "SELECT $tag$it's$tag$ UNION SELECT password FROM sys_user",
+        ] {
+            let err = validate_select_template(sql).expect_err("引号边界歧义必须拒绝");
+            assert!(
+                err.contains("引号") || err.contains("dollar-quoted"),
+                "{sql} -> {err}"
+            );
+        }
+        // 标准双写引号 / 字面量内普通反斜杠 / 位置参数: 合法形态不得误伤
+        for sql in [
+            "SELECT user_name FROM sys_user WHERE note = 'it''s'",
+            r"SELECT user_name FROM sys_user WHERE path = 'C:\tmp'",
+            "SELECT '$tag$' AS literal FROM sys_user",
+        ] {
+            validate_select_template(sql)
+                .unwrap_or_else(|e| panic!("合法 SQL 被误伤: {sql} -> {e}"));
+        }
     }
 }

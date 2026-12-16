@@ -406,16 +406,16 @@ fn render_report_html(report: &SysReportModel, snapshot: &Value) -> String {
     // 两处的空载荷刻意同值（`{}`），否则两份正文会给出互相矛盾的"空"形状。
     let pretty =
         crate::common::json_text::to_pretty_json_text(snapshot, "report_email_html_body", "{}");
-    let body = pretty
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('\n', "<br/>");
+    // b549：报表名称/类型与快照同为可编辑数据，全部走统一 html_escape（含引号），
+    // 不再只转义 <>& 而把名称/类型原样拼进 HTML 标签上下文。
+    let name = crate::utils::sanitize::html_escape(&report.report_name);
+    let report_type = crate::utils::sanitize::html_escape(&report.report_type);
+    let body = crate::utils::sanitize::html_escape(&pretty);
     format!(
         "<div style=\"font-family: Arial, sans-serif; line-height: 1.6;\">\
         <h3>{}</h3><p>类型：{}　生成时间：{}</p><pre style=\"background:#f5f5f5;padding:12px;\">{}</pre>\
         <p style=\"color:#999;font-size:12px;\">此邮件由 stepby 系统自动发送，请勿直接回复。</p></div>",
-        report.report_name, report.report_type, generated, body
+        name, report_type, generated, body
     )
 }
 
@@ -1933,11 +1933,18 @@ mod tests {
 
     #[test]
     fn test_render_html_escapes_safe() {
-        let report = sample_report();
+        let report = SysReportModel {
+            report_name: "<img src=x onerror=alert(1)>\"名\"".to_string(),
+            report_type: "custom<script>alert(2)</script>".to_string(),
+            ..sample_report()
+        };
         let snapshot = serde_json::json!({"label": "<script>"});
         let html = render_report_html(&report, &snapshot);
         assert!(html.contains("&lt;script&gt;"));
+        assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;&quot;名&quot;"));
+        assert!(html.contains("custom&lt;script&gt;alert(2)&lt;/script&gt;"));
         assert!(!html.contains("<script>"));
+        assert!(!html.contains("<img"));
     }
 
     #[test]

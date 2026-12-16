@@ -560,6 +560,12 @@ pub fn guard(
     allowed_tables: &[String],
     max_rows: u32,
 ) -> Result<Guarded, GuardViolation> {
+    // b549：先拒绝引号边界跨方言歧义与 dollar-quote。lex / strip_comments 按「引号先结束」
+    // 扫描；若数据库（MySQL 默认模式 / PG dollar-quote）认为后面仍在字面量内或反之，
+    // 两种口径的奇偶错位会把 UNION / 分号 / 额外表引用藏进幻影字符串，绕过单 SELECT、
+    // 表白名单与逐表租户谓词校验。
+    crate::common::sql_quotes::ensure_sql_quotes_safe(raw_sql)
+        .map_err(|msg| GuardViolation(msg.to_string()))?;
     let no_comments = strip_comments(raw_sql);
     let trimmed = no_comments.trim().trim_end_matches(';').trim();
     if trimmed.is_empty() {
@@ -992,5 +998,34 @@ mod tests {
             "交给执行的 SQL 不得残留 '#' 注释: {}",
             g.sql
         );
+    }
+
+    /// b549：引号奇偶错位会隐藏 UNION / 第二个读面；guard 必须在注释剥离与词法化前拒绝。
+    #[test]
+    fn b549_rejects_cross_dialect_quote_parity_tricks() {
+        for sql in [
+            r"SELECT user_name FROM sys_user WHERE tenant_id = 5 AND note = 'a\'b' UNION SELECT password FROM sys_user",
+            r"SELECT user_name FROM sys_user WHERE tenant_id = 5 AND note = 'a\'b'; DROP TABLE sys_user",
+            "SELECT user_name FROM sys_user WHERE tenant_id = 5 AND note = $$it's$$ UNION SELECT password FROM sys_user",
+            "SELECT user_name FROM sys_user WHERE tenant_id = 5 AND note = $tag$it's$tag$ UNION SELECT password FROM sys_user",
+        ] {
+            let err = guard(sql, 5, &tables(), 100)
+                .err()
+                .expect("跨方言引号歧义必须拒绝");
+            assert!(
+                err.0.contains("引号") || err.0.contains("dollar-quoted"),
+                "{sql} -> {err}"
+            );
+        }
+        // 标准双写引号 / 普通反斜杠 / dollar 形态在字面量内：合法查询继续放行
+        for sql in [
+            "SELECT user_name FROM sys_user WHERE tenant_id = 5 AND note = 'it''s'",
+            r"SELECT user_name FROM sys_user WHERE tenant_id = 5 AND path = 'C:\tmp'",
+            "SELECT user_name FROM sys_user WHERE tenant_id = 5 AND note = '$tag$'",
+        ] {
+            let g = guard(sql, 5, &tables(), 100)
+                .unwrap_or_else(|e| panic!("合法 SQL 被误伤: {sql} -> {e}"));
+            assert!(g.sql.ends_with("LIMIT 100"), "{}", g.sql);
+        }
     }
 }
