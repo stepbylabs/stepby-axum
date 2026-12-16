@@ -552,6 +552,10 @@ impl ReportDatasetService {
         // 与 preview 回写 CAS（本文件 744 行段）竞态——旧采样回写会把刚改的模板
         // 元数据又盖回去。CAS 判据 = 快照 update_time，落空 → 409 可归因。
         let snapshot_update_time = m.update_time;
+        // b556：与看板保存同口径的局部更新保护——未传 status/remark 时保留现值，
+        // 显式空串 remark 仍可清空；否则调用方只改 SQL/名称就会顺手清掉备注或重新启用。
+        let existing_status = m.status.clone();
+        let existing_remark = m.remark.clone();
         // b473：before 快照在改前读（同一份 CAS 快照即变更前态）。
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&m, "report_dataset_edit_before");
@@ -559,8 +563,8 @@ impl ReportDatasetService {
         am.dataset_name = Set(dto.dataset_name);
         am.sql_template = Set(dto.sql_template);
         am.params_schema = Set(dto.params_schema.map(|v| v.to_string()));
-        am.status = Set(dto.status.unwrap_or_else(|| "0".to_string()));
-        am.remark = Set(dto.remark);
+        am.status = Set(dto.status.unwrap_or(existing_status));
+        am.remark = Set(dto.remark.or(existing_remark));
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(crate::common::datetime::now_naive()));
         // SQL 变更 → 列元数据失效（下次 preview 重采样）
@@ -1070,6 +1074,11 @@ impl ReportDatasetService {
             // 布局的后写会静默抹掉设计者 B 已提交的 v2（双方都收到 200，布局是纯 JSON
             // 无外键无 diff，事后无法发现）。0 行受影响 ⇒ 并发更新过 ⇒ 409 提示刷新。
             let snapshot_update_time = m.update_time;
+            // b556：设计器保存载荷不含 remark/status（或三方调用只传布局）时，
+            // 原实现无条件覆盖会把备注清空、把停用看板悄悄改回启用。与字典部分更新同口径：
+            // 未传保留现值，显式空串仍可清空备注。
+            let existing_status = m.status.clone();
+            let existing_remark = m.remark.clone();
             // b473：before 快照在改前读（同一份 CAS 快照即变更前态）。
             let before_snapshot =
                 crate::common::audit_snapshot::snapshot_or_null(&m, "report_dashboard_save_before");
@@ -1077,8 +1086,8 @@ impl ReportDatasetService {
             am.dashboard_name = Set(dto.dashboard_name);
             am.layout_json = Set(dto.layout_json.to_string());
             am.schema_version = Set(sv as i32);
-            am.status = Set(dto.status.unwrap_or_else(|| "0".to_string()));
-            am.remark = Set(dto.remark);
+            am.status = Set(dto.status.unwrap_or(existing_status));
+            am.remark = Set(dto.remark.or(existing_remark));
             am.update_by = Set(Some(operator.to_string()));
             am.update_time = Set(Some(now));
             let mut upd = ReportDashboardEntity::update_many()
@@ -2572,6 +2581,167 @@ mod tests {
             .await
             .expect("超大页码必须为空集而不是 500");
         assert!(far.is_empty(), "不存在页必须空集");
+    }
+
+    /// b556：数据集编辑与看板同口径，未传 status/remark 时保留现值；显式空串 remark 可清空。
+    #[tokio::test]
+    async fn dataset_edit_preserves_omitted_status_and_remark() {
+        use crate::repository::test_support::migrated_db;
+
+        let db = migrated_db().await.expect("迁移后的临时库");
+        let store: std::sync::Arc<dyn crate::shared_store::SharedStore> =
+            std::sync::Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = ReportDatasetService::new(db, store);
+
+        let created = svc
+            .add_dataset(
+                DatasetUpsertDto {
+                    dataset_id: None,
+                    dataset_code: "b556_dataset_remark".to_string(),
+                    dataset_name: "原数据集".to_string(),
+                    sql_template: "SELECT 1".to_string(),
+                    params_schema: None,
+                    status: Some("1".to_string()),
+                    remark: Some("keep-dataset-remark".to_string()),
+                },
+                "admin",
+                0,
+            )
+            .await
+            .expect("新增停用数据集应成功");
+        assert_eq!(created.status, "1");
+        assert_eq!(created.remark.as_deref(), Some("keep-dataset-remark"));
+
+        let edited = svc
+            .edit_dataset(
+                DatasetUpsertDto {
+                    dataset_id: Some(created.dataset_id),
+                    dataset_code: created.dataset_code.clone(),
+                    dataset_name: "改名后的数据集".to_string(),
+                    sql_template: "SELECT 1".to_string(),
+                    params_schema: None,
+                    status: None,
+                    remark: None,
+                },
+                "admin",
+                0,
+            )
+            .await
+            .expect("部分更新数据集应成功");
+        assert_eq!(edited.dataset_name, "改名后的数据集");
+        assert_eq!(edited.status, "1", "未传 status 应保持停用现值");
+        assert_eq!(
+            edited.remark.as_deref(),
+            Some("keep-dataset-remark"),
+            "未传 remark 不得把原备注置空"
+        );
+
+        let cleared = svc
+            .edit_dataset(
+                DatasetUpsertDto {
+                    dataset_id: Some(created.dataset_id),
+                    dataset_code: created.dataset_code.clone(),
+                    dataset_name: "改名后的数据集".to_string(),
+                    sql_template: "SELECT 1".to_string(),
+                    params_schema: None,
+                    status: Some("0".to_string()),
+                    remark: Some(String::new()),
+                },
+                "admin",
+                0,
+            )
+            .await
+            .expect("显式清空备注并启用应成功");
+        assert_eq!(cleared.status, "0");
+        assert_eq!(cleared.remark.as_deref(), Some(""), "显式空串应可清空备注");
+    }
+
+    /// b556：看板编辑部分更新不得清空既有备注或把停用看板意外改回启用；
+    /// 新建未传 status 仍落默认启用 `0`，显式空串 remark 仍可清空。
+    #[tokio::test]
+    async fn dashboard_save_preserves_omitted_status_and_remark() {
+        use crate::repository::test_support::migrated_db;
+
+        let db = migrated_db().await.expect("迁移后的临时库");
+        let store: std::sync::Arc<dyn crate::shared_store::SharedStore> =
+            std::sync::Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = ReportDatasetService::new(db, store);
+
+        let defaulted = svc
+            .save_dashboard(
+                DashboardUpsertDto {
+                    dashboard_id: None,
+                    dashboard_code: "b556_default_status".to_string(),
+                    dashboard_name: "默认启用看板".to_string(),
+                    layout_json: serde_json::json!({ "schemaVersion": 2, "charts": [] }),
+                    status: None,
+                    remark: None,
+                },
+                "admin",
+                0,
+            )
+            .await
+            .expect("新建看板应成功");
+        assert_eq!(defaulted.status, "0", "新建未传 status 必须落默认启用 0");
+
+        let created = svc
+            .save_dashboard(
+                DashboardUpsertDto {
+                    dashboard_id: None,
+                    dashboard_code: "b556_dashboard_remark".to_string(),
+                    dashboard_name: "原看板".to_string(),
+                    layout_json: serde_json::json!({ "schemaVersion": 2, "charts": [] }),
+                    status: Some("1".to_string()),
+                    remark: Some("keep-dashboard-remark".to_string()),
+                },
+                "admin",
+                0,
+            )
+            .await
+            .expect("新建停用看板应成功");
+        assert_eq!(created.status, "1");
+        assert_eq!(created.remark.as_deref(), Some("keep-dashboard-remark"));
+
+        let edited = svc
+            .save_dashboard(
+                DashboardUpsertDto {
+                    dashboard_id: Some(created.dashboard_id),
+                    dashboard_code: created.dashboard_code.clone(),
+                    dashboard_name: "改名后的看板".to_string(),
+                    layout_json: serde_json::json!({ "schemaVersion": 2, "charts": [] }),
+                    status: None,
+                    remark: None,
+                },
+                "admin",
+                0,
+            )
+            .await
+            .expect("部分更新看板应成功");
+        assert_eq!(edited.dashboard_name, "改名后的看板");
+        assert_eq!(edited.status, "1", "未传 status 应保持停用现值");
+        assert_eq!(
+            edited.remark.as_deref(),
+            Some("keep-dashboard-remark"),
+            "未传 remark 不得把原备注置空"
+        );
+
+        let cleared = svc
+            .save_dashboard(
+                DashboardUpsertDto {
+                    dashboard_id: Some(created.dashboard_id),
+                    dashboard_code: created.dashboard_code.clone(),
+                    dashboard_name: "改名后的看板".to_string(),
+                    layout_json: serde_json::json!({ "schemaVersion": 2, "charts": [] }),
+                    status: Some("0".to_string()),
+                    remark: Some(String::new()),
+                },
+                "admin",
+                0,
+            )
+            .await
+            .expect("显式清空备注并启用应成功");
+        assert_eq!(cleared.status, "0");
+        assert_eq!(cleared.remark.as_deref(), Some(""), "显式空串应可清空备注");
     }
 
     #[tokio::test]
