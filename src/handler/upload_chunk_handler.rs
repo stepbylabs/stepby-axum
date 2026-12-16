@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use axum::extract::multipart::Field;
 use axum::extract::{Multipart, Path as AxumPath, State};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -143,6 +144,67 @@ fn multipart_rejected(e: impl std::fmt::Display) -> AppError {
     ))
 }
 
+/// 分片 part 中文本字段的独立字节上限：sessionId 合法形态固定 36 字节，
+/// partIndex 是 u32 十进制（含空白余量）；两者都不应读入整个 10 MiB body。
+const CHUNK_SESSION_ID_FIELD_MAX_BYTES: usize = 64;
+const CHUNK_PART_INDEX_FIELD_MAX_BYTES: usize = 16;
+
+/// multipart 文本字段流式限长错误（由 [`multipart_rejected`] 统一折算为 400）。
+#[derive(Debug)]
+enum LimitedTextFieldError {
+    TooLarge {
+        field: &'static str,
+        max_bytes: usize,
+    },
+    Read {
+        field: &'static str,
+        reason: String,
+    },
+    InvalidUtf8 {
+        field: &'static str,
+    },
+}
+
+impl std::fmt::Display for LimitedTextFieldError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge { field, max_bytes } => {
+                write!(f, "字段 {field} 超过长度上限 {max_bytes} 字节")
+            }
+            Self::Read { field, reason } => write!(f, "读取字段 {field} 失败: {reason}"),
+            Self::InvalidUtf8 { field } => write!(f, "字段 {field} 不是有效 UTF-8"),
+        }
+    }
+}
+
+/// 流式读取 multipart 文本字段并限长，避免 `field.text()` 把整个字段读入内存。
+///
+/// 超限立即返回错误且不继续累积；读取错误保留原文由 `multipart_rejected` 折叠绝对路径。
+async fn read_text_field_limited(
+    field: &mut Field<'_>,
+    field_name: &'static str,
+    max_bytes: usize,
+) -> Result<String, LimitedTextFieldError> {
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = field
+        .chunk()
+        .await
+        .map_err(|e| LimitedTextFieldError::Read {
+            field: field_name,
+            reason: e.to_string(),
+        })?
+    {
+        if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+            return Err(LimitedTextFieldError::TooLarge {
+                field: field_name,
+                max_bytes,
+            });
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).map_err(|_| LimitedTextFieldError::InvalidUtf8 { field: field_name })
+}
+
 /// POST /common/upload/chunk/part —— 上传单片
 ///
 /// multipart 字段：`sessionId` / `partIndex` / `file`（流式限长 ≤ 单请求 body 上限）。
@@ -162,12 +224,24 @@ pub async fn chunk_part(
                 // b145：读失败不得折成空串。旧写法让一个传输层故障走进 `validate_session_id`
                 // 的"格式非法"分支 ⇒ 客户端被告知"sessionId 非法"，而它明明给了合法的那个，
                 // 照着提示重试永远失败（"失败"被写成"用户的错"，同㊷那一族在入站侧的断面）。
-                session_id = field.text().await.map_err(multipart_rejected)?;
+                session_id = read_text_field_limited(
+                    &mut field,
+                    "sessionId",
+                    CHUNK_SESSION_ID_FIELD_MAX_BYTES,
+                )
+                .await
+                .map_err(multipart_rejected)?;
             }
             Some("partIndex") => {
                 // 同一族的第二处：读失败 ≠ "没带 partIndex"。旧写法把二者都折成 None，
                 // 于是连接中断被报成客户端漏字段；解析不出来才真的算缺失/非法。
-                let raw = field.text().await.map_err(multipart_rejected)?;
+                let raw = read_text_field_limited(
+                    &mut field,
+                    "partIndex",
+                    CHUNK_PART_INDEX_FIELD_MAX_BYTES,
+                )
+                .await
+                .map_err(multipart_rejected)?;
                 part_index = raw.trim().parse().ok();
             }
             Some("file") => {
@@ -549,6 +623,55 @@ mod tests {
             1,
             "键名出现次数应为 1（只在唯一出口里），实测更多 ⇒ 并行通道回来了"
         );
+    }
+
+    /// b545：multipart 文本字段流式限长——恰好上限放行，上限 + 1 拒绝且点名字段，
+    /// 不再让 10 MiB sessionId/partIndex 整段进入 `field.text()` 缓冲。
+    #[tokio::test]
+    async fn text_field_limited_enforces_boundary_and_rejects_oversize() {
+        use axum::body::Body;
+        use axum::extract::FromRequest;
+        use axum::extract::multipart::Multipart;
+        use axum::http::Request;
+        async fn read_field(payload: &str, max_bytes: usize) -> Result<String, String> {
+            let boundary = "XBOUND";
+            let body = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"sessionId\"\r\n\r\n{payload}\r\n--{boundary}--\r\n"
+            );
+            let req = Request::builder()
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body))
+                .expect("构造 multipart 请求失败");
+            let mut mp = Multipart::from_request(req, &())
+                .await
+                .expect("解析 multipart 失败");
+            let mut field = mp
+                .next_field()
+                .await
+                .expect("读取字段失败")
+                .expect("应存在字段");
+            read_text_field_limited(&mut field, "sessionId", max_bytes)
+                .await
+                .map_err(|e| e.to_string())
+        }
+
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        assert_eq!(read_field(uuid, 64).await.expect("合法 sessionId"), uuid);
+        let exact = "a".repeat(64);
+        assert_eq!(read_field(&exact, 64).await.expect("恰好上限放行"), exact);
+        let err = read_field(&"a".repeat(65), 64)
+            .await
+            .expect_err("上限 + 1 字节必须拒绝");
+        assert!(err.contains("sessionId"), "应点名字段: {err}");
+        assert!(err.contains("64"), "应说明上限: {err}");
+        // 中文非 ASCII：按字节限长而不是字符数
+        let err = read_field(&"中".repeat(22), 64)
+            .await
+            .expect_err("66 字节必须拒绝");
+        assert!(err.contains("64"), "实际: {err}");
     }
 
     /// b255/b256 形状锁：chunk_part 落盘前必须有单片字节数校验，且上限必须经

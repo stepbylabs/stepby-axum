@@ -21,6 +21,23 @@ pub(crate) const DANGEROUS_EXTS: &[&str] = &[
     "cmd", "sh", "ps1", "hta", "asis", "pl", "py",
 ];
 
+/// 原始文件名最大字符数（对齐常见文件系统 255 字符上限）。
+///
+/// 限制原因：浏览器/客户端提交的原始文件名会进入分片上传会话、完成结果与日志；
+/// 不设上限时一个 10 MiB 请求体可携带近 10 MiB 文件名被反复持久化与回显，
+/// 既是存储放大面，也让日志与控制字符缺少约束。
+pub const MAX_ORIGINAL_FILENAME_CHARS: usize = 255;
+
+/// 原始文件名是否满足统一边界：非空、字符数 ≤ 255、无控制字符。
+///
+/// 字节长度先做 O(1) 快速拒绝（UTF-8 每字符最多 4 字节），避免对超大字符串逐字符计数。
+pub fn original_filename_is_acceptable(file_name: &str) -> bool {
+    !file_name.is_empty()
+        && file_name.len() <= MAX_ORIGINAL_FILENAME_CHARS * 4
+        && file_name.chars().count() <= MAX_ORIGINAL_FILENAME_CHARS
+        && !file_name.chars().any(char::is_control)
+}
+
 /// 上传类型（决定白名单/大小/目录/URL 前缀）
 #[derive(Debug, Clone, Copy)]
 pub enum UploadKind {
@@ -522,6 +539,14 @@ pub async fn save_upload_bytes(
         ));
     }
 
+    if let Some(name) = original_filename
+        && !original_filename_is_acceptable(name)
+    {
+        return Err(AppError::bad_request(&crate::tr!(
+            "error.file.invalid_name"
+        )));
+    }
+
     // 扩展名白名单 + 危险类型强制拒绝
     let declared_ext = declared_ext.ok_or_else(|| {
         AppError::bad_request(&crate::tr!("error.common_handler.file_ext_unknown"))
@@ -761,6 +786,25 @@ mod tests {
         // 普通文本放行
         assert!(!looks_like_markup_or_script(b"hello world"));
         assert!(!looks_like_markup_or_script(b"< not a tag"));
+    }
+
+    #[test]
+    fn original_filename_bound_accepts_255_chars_and_rejects_oversize_or_control() {
+        assert!(original_filename_is_acceptable("报告.pdf"));
+        assert!(original_filename_is_acceptable(&format!(
+            "{}.zip",
+            "文".repeat(251)
+        )));
+        assert!(!original_filename_is_acceptable(""));
+        assert!(!original_filename_is_acceptable(&format!(
+            "{}.zip",
+            "a".repeat(252)
+        )));
+        assert!(!original_filename_is_acceptable("evil\nname.zip"));
+        assert!(!original_filename_is_acceptable("evil\u{0000}.zip"));
+        // 4 字节 UTF-8 字符：255 个字符合法（字节数 1020 = 255×4）
+        assert!(original_filename_is_acceptable(&"😀".repeat(255)));
+        assert!(!original_filename_is_acceptable(&"😀".repeat(256)));
     }
 
     // ---------- resolve_upload_root / resolve_upload_dir ----------

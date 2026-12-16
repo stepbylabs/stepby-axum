@@ -627,7 +627,13 @@ pub fn validate_init(
     body_limit: usize,
     cfg: &UploadConfig,
 ) -> Result<String, AppError> {
-    use crate::common::upload::{DANGEROUS_EXTS, is_ext_allowed};
+    use crate::common::upload::{DANGEROUS_EXTS, is_ext_allowed, original_filename_is_acceptable};
+
+    if !original_filename_is_acceptable(file_name) {
+        return Err(AppError::bad_request(&crate::tr!(
+            "error.file.invalid_name"
+        )));
+    }
 
     let ext = file_name
         .rsplit('.')
@@ -1118,6 +1124,23 @@ mod tests {
         assert!(validate_init("a.zip", 10_001, 100, 0, 10 * 1024 * 1024, &cfg).is_err());
         // 单片推导大小 > body limit（构造总大小合法但片数过少导致单片超限）
         assert!(validate_init("a.zip", 1, 20 * 1024 * 1024, 0, 10 * 1024 * 1024, &cfg).is_err());
+    }
+
+    #[test]
+    fn test_validate_init_bounds_original_filename() {
+        let cfg = base_cfg();
+        const BODY: usize = 10 * 1024 * 1024;
+        let at_limit = format!("{}.zip", "a".repeat(251));
+        assert_eq!(at_limit.chars().count(), 255);
+        assert!(validate_init(&at_limit, 1, 100, 0, BODY, &cfg).is_ok());
+        let over_limit = format!("{}.zip", "a".repeat(252));
+        assert!(validate_init(&over_limit, 1, 100, 0, BODY, &cfg).is_err());
+        assert!(validate_init("", 1, 100, 0, BODY, &cfg).is_err());
+        assert!(validate_init("evil\n.zip", 1, 100, 0, BODY, &cfg).is_err());
+        assert!(validate_init("evil\0.zip", 1, 100, 0, BODY, &cfg).is_err());
+        // 超大 JSON 文件名不应先逐字符扫描再拒：直接按字节上界快速失败
+        let huge = format!("{}.zip", "a".repeat(1_000_000));
+        assert!(validate_init(&huge, 1, 100, 0, BODY, &cfg).is_err());
     }
 
     #[test]
