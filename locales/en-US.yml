@@ -825,6 +825,8 @@ error:
     fixed_value_required: "fixed value type requires a rule value"
     in_value_required: "in operator requires a comma-separated value list"
     like_requires_fixed: "like operator only supports fixed value type (pattern must come from rule value)"
+    dept_children_requires_in: "current_dept_children value type only supports the in operator"
+    in_requires_fixed_or_dept_children: "in operator only supports fixed or current_dept_children value types"
     value_too_long: "Rule value is too long (max 500 chars)"
     too_many_roles: "Too many bound roles (max %{max})"
     not_found: "Rule not found"

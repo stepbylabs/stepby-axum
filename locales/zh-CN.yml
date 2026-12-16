@@ -824,6 +824,8 @@ error:
     fixed_value_required: "固定值类型必须提供规则值"
     in_value_required: "in 操作符必须提供逗号分隔的值列表"
     like_requires_fixed: "like 操作符仅支持固定值类型（模式串必须来自规则值）"
+    dept_children_requires_in: "current_dept_children 值类型仅支持 in 操作符"
+    in_requires_fixed_or_dept_children: "in 操作符仅支持 fixed 或 current_dept_children 值类型"
     value_too_long: "规则值过长（上限 500 字）"
     too_many_roles: "绑定角色数超过上限（最多 %{max} 个）"
     not_found: "规则不存在"

@@ -141,10 +141,31 @@ impl DataRuleService {
                 "error.dataRule.fixed_value_required"
             )));
         }
+        // b560：current_dept_children 的语义是「当前用户部门子树 IN 列表」，只允许搭配
+        // in 操作符；其余操作符在求值期会把 Vec 值交给 eq/gt 等标量比较生成非法 SQL
+        // （或把动态子树误当字面量）。写入侧先拦住无意义组合。
+        if dto.value_type == "current_dept_children" && dto.op != "in" {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.dataRule.dept_children_requires_in"
+            )));
+        }
+        // op=in 的列表来源只有两种：fixed 的 rule_value，或 current_dept_children 的
+        // 动态子树。current_user/current_dept/current_tenant 是标量值，搭配 in 会
+        // 被求值期忽略值类型、按 rule_value 字面量匹配，形成"配置写动态、实际查常量"
+        // 的静默语义漂移——写入侧拒绝该组合。
+        if dto.op == "in" && !matches!(dto.value_type.as_str(), "fixed" | "current_dept_children") {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.dataRule.in_requires_fixed_or_dept_children"
+            )));
+        }
         // op=in 需要逗号分隔的值列表（求值期空列表会静默跳过该规则 → 数据面口径漂移）。
         // 原实现误写为 `value_type == "in"`——value_type 白名单不含 "in"（见 VALUE_TYPES），
         // 该分支永不触发，规则可在 op=in 且无值时落库并在求值期被静默丢弃。
-        if dto.op == "in" && dto.rule_value.as_deref().unwrap_or("").trim().is_empty() {
+        // current_dept_children 的列表来自当前用户部门子树，不要求 rule_value。
+        if dto.op == "in"
+            && dto.value_type != "current_dept_children"
+            && dto.rule_value.as_deref().unwrap_or("").trim().is_empty()
+        {
             return Err(ServiceError::bad_request(&crate::tr!(
                 "error.dataRule.in_value_required"
             )));
@@ -281,6 +302,7 @@ impl DataRuleService {
                 let existing = sys_data_rule::Entity::find_by_id(id)
                     .one(&txn)
                     .await?
+                    .filter(|r| r.del_flag.as_deref() == Some("0"))
                     .ok_or_else(|| {
                         ServiceError::not_found(&crate::tr!("error.dataRule.not_found"))
                     })?;
@@ -290,6 +312,13 @@ impl DataRuleService {
                         "error.common.forbidden"
                     )));
                 }
+                // b560：未传 status 时必须保留原状态（与 b556 report_dataset / b559
+                // 同族）。旧实现 None → "0" 会把停用规则静默重新启用，数据可见范围
+                // 被放宽且调用方毫不知情；显式传 "0"/"1" 仍按传入值更新。
+                let next_status = dto
+                    .status
+                    .clone()
+                    .unwrap_or_else(|| existing.status.clone());
                 // b463：审计 before 快照必须在 into() 消耗前克隆
                 let before_rule = existing.clone();
                 let mut am: sys_data_rule::ActiveModel = existing.into();
@@ -299,13 +328,13 @@ impl DataRuleService {
                 am.op = Set(dto.op.clone());
                 am.value_type = Set(dto.value_type.clone());
                 am.rule_value = Set(dto.rule_value.clone());
-                am.status = Set(dto.status.clone().unwrap_or_else(|| "0".into()));
+                am.status = Set(next_status);
                 am.update_by = Set(Some(operator.to_string()));
                 am.update_time = Set(Some(now));
                 let updated = am.update(&txn).await?;
                 // b463：改 rule_value / op / status 都会**改变该角色的数据可见范围**。
-                // after 用 `updated`（库内真值），不得用 dto 拼——dto 可能有字段被
-                // 服务端二次归一（status 缺省补 "0"），拼出来会与库不一致。
+                // after 用 `updated`（库内真值），不得用 dto 拼——dto 可能省略字段，
+                // 拼出来会与库不一致。
                 crate::service::sys_audit_change_service::audit_update(
                     &txn,
                     "sys_data_rule",
@@ -403,6 +432,7 @@ impl DataRuleService {
         let existing = sys_data_rule::Entity::find_by_id(rule_id)
             .one(self.db.as_ref())
             .await?
+            .filter(|r| r.del_flag.as_deref() == Some("0"))
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.dataRule.not_found")))?;
         if operator_tid != 0 && existing.tenant_id != operator_tid {
             return Err(ServiceError::forbidden(&crate::tr!(
@@ -418,7 +448,8 @@ impl DataRuleService {
         let mut am: sys_data_rule::ActiveModel = existing.into();
         am.del_flag = Set(Some("1".into()));
         // b456：软删落删除时刻（回收站/到期清理的唯一依据）
-        am.update_time = Set(Some(crate::common::datetime::now_naive()));
+        let removed_at = crate::common::datetime::now_naive();
+        am.update_time = Set(Some(removed_at));
         am.update(&txn).await?;
         sys_role_data_rule::Entity::delete_many()
             .filter(sys_role_data_rule::Column::RuleId.eq(rule_id))
@@ -430,7 +461,7 @@ impl DataRuleService {
         // 又保留了规则语义（rule_value/op），复盘时能答出"被删掉的是哪条规则"。
         let mut removed = before_rule.clone();
         removed.del_flag = Some("1".into());
-        removed.update_time = Some(crate::common::datetime::now_naive());
+        removed.update_time = Some(removed_at);
         crate::service::sys_audit_change_service::audit_delete(
             &txn,
             "sys_data_rule",
@@ -501,67 +532,72 @@ impl DataRuleService {
                 sea_orm::sea_query::Alias::new(&r.table_name),
                 sea_orm::sea_query::Alias::new(&r.field_name),
             ));
-            // §5.53（类型感知绑定）：fixed 值可解析为 i64 时用数值绑定——
-            // 避免 SQLite/PG 下 TEXT '1' 与 INTEGER 列比较的类型排序陷阱
-            let value_expr: Expr = match r.value_type.as_str() {
-                "fixed" => {
-                    let v = r.rule_value.clone().unwrap_or_default();
-                    match v.parse::<i64>() {
-                        Ok(n) => Expr::value(n),
-                        Err(_) => Expr::value(v),
-                    }
+            // b560：current_dept_children 必须走真正的动态子树 IN 求值。旧实现在
+            // 统一的 `in` 分支里只拆 rule_value 字面量，前面算出的部门子树 Expr
+            // 被完全丢弃：op=in 时规则变成常量列表；op=eq/gt 时把 Vec 值交给标量
+            // 比较生成非法 SQL。这里先截获子树类型，直接用 ctx.dept_children 绑定 IN。
+            let single = if r.value_type == "current_dept_children" {
+                if ctx.dept_children.is_empty() {
+                    continue; // 无部门子树信息无法求值——跳过该规则（不放宽也不收紧）
                 }
-                "current_user" => Expr::value(ctx.user_id),
-                "current_dept" => {
-                    if let Some(d) = ctx.dept_id {
-                        Expr::value(d)
-                    } else {
-                        continue; // 无部门信息无法求值——跳过该规则（不放宽也不收紧）
+                field_expr.is_in(ctx.dept_children.clone())
+            } else {
+                // §5.53（类型感知绑定）：fixed 值可解析为 i64 时用数值绑定——
+                // 避免 SQLite/PG 下 TEXT '1' 与 INTEGER 列比较的类型排序陷阱
+                let value_expr: Expr = match r.value_type.as_str() {
+                    "fixed" => {
+                        let v = r.rule_value.clone().unwrap_or_default();
+                        match v.parse::<i64>() {
+                            Ok(n) => Expr::value(n),
+                            Err(_) => Expr::value(v),
+                        }
                     }
-                }
-                "current_dept_children" => {
-                    if ctx.dept_children.is_empty() {
-                        continue;
+                    "current_user" => Expr::value(ctx.user_id),
+                    "current_dept" => {
+                        if let Some(d) = ctx.dept_id {
+                            Expr::value(d)
+                        } else {
+                            continue; // 无部门信息无法求值——跳过该规则（不放宽也不收紧）
+                        }
                     }
-                    Expr::value(ctx.dept_children.clone())
-                }
-                "current_tenant" => Expr::value(ctx.tenant_id),
-                _ => continue,
-            };
-            let single = match r.op.as_str() {
-                "eq" => field_expr.eq(value_expr),
-                "ne" => field_expr.ne(value_expr),
-                "like" => {
-                    // b185 fail-open 收口：like 是字面子串匹配，模式串必须来自 fixed 的
-                    // rule_value。旧实现直接用 rule_value.unwrap_or_default()，非 fixed 值类型
-                    // （current_user/current_tenant 等，前端不展示输入框）或空值都会拼成
-                    // LIKE '%%' 匹配全部行；Condition::any() 的 OR 语意下一条命中即放行全表
-                    // ⇒ 数据权限静默失效。与 in/current_dept 同口径：求不出有效约束就跳过。
-                    // 写入侧 validate_dto 已拒绝 like+非fixed 与 like+空值，这里防存量脏数据。
-                    if r.value_type != "fixed"
-                        || r.rule_value.as_deref().unwrap_or("").trim().is_empty()
-                    {
-                        continue;
+                    "current_tenant" => Expr::value(ctx.tenant_id),
+                    _ => continue,
+                };
+                match r.op.as_str() {
+                    "eq" => field_expr.eq(value_expr),
+                    "ne" => field_expr.ne(value_expr),
+                    "like" => {
+                        // b185 fail-open 收口：like 是字面子串匹配，模式串必须来自 fixed 的
+                        // rule_value。旧实现直接用 rule_value.unwrap_or_default()，非 fixed 值类型
+                        // （current_user/current_tenant 等，前端不展示输入框）或空值都会拼成
+                        // LIKE '%%' 匹配全部行；Condition::any() 的 OR 语意下一条命中即放行全表
+                        // ⇒ 数据权限静默失效。与 in/current_dept 同口径：求不出有效约束就跳过。
+                        // 写入侧 validate_dto 已拒绝 like+非fixed 与 like+空值，这里防存量脏数据。
+                        if r.value_type != "fixed"
+                            || r.rule_value.as_deref().unwrap_or("").trim().is_empty()
+                        {
+                            continue;
+                        }
+                        field_expr.like(format!("%{}%", r.rule_value.as_deref().unwrap_or("")))
                     }
-                    field_expr.like(format!("%{}%", r.rule_value.as_deref().unwrap_or("")))
-                }
-                "gt" => field_expr.gt(value_expr),
-                "lt" => field_expr.lt(value_expr),
-                "ge" => field_expr.gte(value_expr),
-                "le" => field_expr.lte(value_expr),
-                "in" => {
-                    let raw = r.rule_value.clone().unwrap_or_default();
-                    let items: Vec<String> = raw
-                        .split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    if items.is_empty() {
-                        continue;
+                    "gt" => field_expr.gt(value_expr),
+                    "lt" => field_expr.lt(value_expr),
+                    "ge" => field_expr.gte(value_expr),
+                    "le" => field_expr.lte(value_expr),
+                    "in" => {
+                        let raw = r.rule_value.clone().unwrap_or_default();
+                        let items: Vec<String> = raw
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if items.is_empty() {
+                            continue;
+                        }
+                        field_expr.is_in(items)
                     }
-                    field_expr.is_in(items)
+                    _ => continue,
                 }
-                _ => continue,
             };
             cond = cond.add(single);
             emitted = true;
@@ -624,7 +660,9 @@ mod tests {
     }
 
     /// op=in 必须有非空值列表（历史缺陷：校验误写成 value_type=="in"，永不触发，
-    /// 规则可在 op=in 且无值时落库，求值期被静默跳过 → 数据面口径漂移）
+    /// 规则可在 op=in 且无值时落库，求值期被静默跳过 → 数据面口径漂移）。
+    /// b560：current_dept_children 的 in 列表来自当前用户部门子树，不要求 rule_value；
+    /// 标量动态值类型（current_user/current_dept/current_tenant）不得搭配 in。
     #[test]
     fn validate_in_op_requires_value_list() {
         let dto = |op: &str, vt: &str, rv: Option<&str>| DataRuleDto {
@@ -638,14 +676,172 @@ mod tests {
             status: None,
             role_ids: None,
         };
-        // in + 非 fixed 类型（此前完全绕过校验）+ 无值 → 必须拒绝
+        // 标量动态类型 + in：即使带值也拒绝（求值期原本会忽略 value_type，按字面量匹配）
         assert!(DataRuleService::validate_dto(&dto("in", "current_tenant", None)).is_err());
-        // in + 空白值 → 拒绝
+        assert!(DataRuleService::validate_dto(&dto("in", "current_tenant", Some("1,2"))).is_err());
+        assert!(DataRuleService::validate_dto(&dto("in", "current_user", Some("1,2"))).is_err());
+        // in + fixed + 空值/空白值 → 拒绝
+        assert!(DataRuleService::validate_dto(&dto("in", "fixed", None)).is_err());
         assert!(DataRuleService::validate_dto(&dto("in", "fixed", Some("   "))).is_err());
-        // in + 有值 → 通过
+        // in + fixed + 有值 → 通过
         assert!(DataRuleService::validate_dto(&dto("in", "fixed", Some("1,2,3"))).is_ok());
+        // in + current_dept_children 无需 rule_value（动态子树 IN），合法
+        assert!(DataRuleService::validate_dto(&dto("in", "current_dept_children", None)).is_ok());
         // 非 in 操作符不受此约束（current_tenant 无值仍合法）
         assert!(DataRuleService::validate_dto(&dto("eq", "current_tenant", None)).is_ok());
+    }
+
+    /// b560：current_dept_children 是部门子树 IN 语义，只允许 op=in；其余操作符
+    /// 会在求值期把 Vec 值交给标量比较生成非法 SQL。
+    #[test]
+    fn validate_current_dept_children_requires_in_operator() {
+        let dto = |op: &str| DataRuleDto {
+            rule_id: None,
+            rule_name: "t".into(),
+            table_name: "sys_user".into(),
+            field_name: "dept_id".into(),
+            op: op.into(),
+            value_type: "current_dept_children".into(),
+            rule_value: None,
+            status: None,
+            role_ids: None,
+        };
+        for bad_op in ["eq", "ne", "gt", "lt", "ge", "le", "like"] {
+            let err = DataRuleService::validate_dto(&dto(bad_op))
+                .expect_err("current_dept_children 非 in 操作符必须拒绝");
+            assert_eq!(err.code, 400);
+        }
+        assert!(DataRuleService::validate_dto(&dto("in")).is_ok());
+    }
+
+    /// b560：current_dept_children 求值必须真正按当前用户部门子树做 IN 过滤，
+    /// 不能读取 rule_value 字面量，也不能生成非法 SQL。
+    #[tokio::test]
+    async fn current_dept_children_condition_filters_by_subtree() {
+        use crate::entity::sys_user;
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let svc = DataRuleService::new(Arc::new(db.clone()));
+        sys_data_rule::ActiveModel {
+            rule_id: Set(9101),
+            rule_name: Set("b560子树规则".into()),
+            table_name: Set("sys_user".into()),
+            field_name: Set("dept_id".into()),
+            op: Set("in".into()),
+            value_type: Set("current_dept_children".into()),
+            rule_value: Set(None),
+            status: Set("0".into()),
+            tenant_id: Set(1),
+            del_flag: Set(Some("0".into())),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("插入规则");
+        sys_role_data_rule::ActiveModel {
+            role_id: Set(771),
+            rule_id: Set(9101),
+        }
+        .insert(&db)
+        .await
+        .expect("插入角色绑定");
+        for (uid, dept) in [(560001, 10), (560002, 11), (560003, 20), (560004, 10)] {
+            sys_user::ActiveModel {
+                user_id: Set(uid),
+                user_name: Set(format!("b560_user_{uid}")),
+                nick_name: Set(format!("b560-{uid}")),
+                tenant_id: Set(1),
+                dept_id: Set(Some(dept)),
+                status: Set(Some("0".into())),
+                del_flag: Set(Some("0".into())),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .expect("插入用户");
+        }
+        let ctx = DataRuleContext {
+            tenant_id: 1,
+            user_id: 99,
+            dept_id: Some(10),
+            dept_children: vec![10, 11],
+        };
+        let cond = svc
+            .build_conditions(&ctx, "sys_user", &[771])
+            .await
+            .expect("求值")
+            .expect("应产出条件");
+        let mut ids: Vec<i64> = sys_user::Entity::find()
+            .filter(cond)
+            .all(&db)
+            .await
+            .expect("执行子树条件查询")
+            .into_iter()
+            .map(|u| u.user_id)
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            vec![560001, 560002, 560004],
+            "只应匹配 dept_children=[10,11] 内的用户"
+        );
+    }
+
+    /// b560：编辑未传 status 时保留原状态；已软删规则不得被编辑/再次删除（404）。
+    #[tokio::test]
+    async fn edit_preserves_status_when_omitted_and_rejects_deleted_rule() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let svc = DataRuleService::new(Arc::new(db.clone()));
+        let create = DataRuleDto {
+            rule_id: None,
+            rule_name: "b560规则".into(),
+            table_name: "sys_user".into(),
+            field_name: "create_by".into(),
+            op: "eq".into(),
+            value_type: "fixed".into(),
+            rule_value: Some("1".into()),
+            status: Some("1".into()),
+            role_ids: None,
+        };
+        let id = svc.save(create, 0, "b560_tester").await.expect("新建规则");
+        let update = |rule_name: &str| DataRuleDto {
+            rule_id: Some(id),
+            rule_name: rule_name.into(),
+            table_name: "sys_user".into(),
+            field_name: "create_by".into(),
+            op: "eq".into(),
+            value_type: "fixed".into(),
+            rule_value: Some("1".into()),
+            status: None,
+            role_ids: None,
+        };
+        svc.save(update("b560规则改名"), 0, "b560_tester")
+            .await
+            .expect("编辑规则");
+        let row = sys_data_rule::Entity::find_by_id(id)
+            .one(&db)
+            .await
+            .expect("查询规则")
+            .expect("规则存在");
+        assert_eq!(row.rule_name, "b560规则改名");
+        assert_eq!(row.status, "1", "未传 status 不得把停用规则重置为启用");
+
+        svc.remove(id, 0, None, Some("b560_tester"))
+            .await
+            .expect("软删规则");
+        let edit_err = svc
+            .save(update("b560规则改名后编辑"), 0, "b560_tester")
+            .await
+            .expect_err("已软删规则不得编辑");
+        assert_eq!(edit_err.code, 404);
+        let remove_err = svc
+            .remove(id, 0, None, Some("b560_tester"))
+            .await
+            .expect_err("已软删规则不得再次删除");
+        assert_eq!(remove_err.code, 404);
     }
 
     /// b185：op=like 只接受 fixed 值类型——非 fixed（无 rule_value）在求值期会退化成
