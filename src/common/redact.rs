@@ -54,16 +54,17 @@ const POSIX_FS_ROOTS: &[&str] = &[
     "Users",
 ];
 
-/// 文件系统绝对路径（Windows 盘符形态 / POSIX "已知根 + ≥2 层段"形态）
+/// 文件系统绝对路径（Windows 盘符/UNC 形态 / POSIX "已知根 + ≥2 层段"形态）
 ///
-/// 两条分支的边界口径（防"过度脱敏把有用的信息也抹了"）：
-/// · Windows：`盘符:分隔符 + ASCII 段`，段字符集**不含**括号/空格/CJK ⇒ `（D:\a\b）` 只吃路径不吃 `）`；
+/// 三条分支的边界口径（防"过度脱敏把有用的信息也抹了"）：
+/// · Windows 盘符：`盘符:分隔符 + ASCII 段`，段字符集**不含**括号/空格/CJK ⇒ `（D:\a\b）` 只吃路径不吃 `）`；
+/// · Windows UNC：`\\server\share[\...]`（网络盘/共享目录部署同样属于目录结构泄露）；
 /// · POSIX：必须**行首或空白起手**、首段 ∈ [`POSIX_FS_ROOTS`]、再跟 ≥2 层段
 ///   ⇒ `https://host/v1/models`（紧跟域名）与 `/system/user/list`（非文件系统根）都不误伤。
 static ABS_PATH_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     let roots = POSIX_FS_ROOTS.join("|");
     regex::Regex::new(&format!(
-        r"(?P<boundary>^|\s)(?:/(?:{roots})(?:/[A-Za-z0-9._-]+)+)+|[A-Za-z]:[\\/](?:[A-Za-z0-9._-]+[\\/]?)+"
+        r"(?P<boundary>^|\s)(?:/(?:{roots})(?:/[A-Za-z0-9._-]+)+)+|[A-Za-z]:[\\/](?:[A-Za-z0-9._-]+[\\/]?)+|\\\\[A-Za-z0-9._$-]+\\[A-Za-z0-9._$-]+(?:\\[A-Za-z0-9._$-]+)*"
     ))
     .expect("静态正则")
 });
@@ -374,6 +375,15 @@ mod tests {
         // 盘符大小写与反斜杠/正斜杠混用都要吃掉
         assert_eq!(
             fold_abs_paths("open C:/logs/a.txt failed"),
+            "open <path> failed"
+        );
+        // Windows UNC 共享路径（网络盘部署）同样是目录结构泄露，必须折叠
+        assert_eq!(
+            fold_abs_paths(r"backup failed at \\fileserver\stepby\backups\2026.db"),
+            "backup failed at <path>"
+        );
+        assert_eq!(
+            fold_abs_paths(r"open \\fileserver\share failed"),
             "open <path> failed"
         );
     }

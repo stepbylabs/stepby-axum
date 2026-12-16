@@ -56,9 +56,17 @@ pub const MAX_BODY_READ_BYTES: usize = 64 * 1024;
 
 /// "没读出来"的哨兵：点名失败原因，绝不与"上游给了空响应体"共用一条文案。
 pub fn unreadable_sentinel(detail: &str) -> String {
-    // detail 来自 reqwest/IO，长度不可控；它本身也是"体"，所以走同一把截断尺
-    let clipped = oper_log::safe_truncate(detail, 160);
+    // detail 来自 reqwest/IO，可能回显 URL（查询串内有凭据）或本地路径；先按 C.9 同一
+    // 口径遮蔽再截断，否则失败路径会成为绕过 mask_and_clip 的泄露口。
+    let clipped = sanitize_failure_detail(detail);
     format!("（响应体读取失败：{clipped}）")
+}
+
+/// 失败原因进入日志/哨兵前的统一脱敏 + 单行化 + 截断（与 `mask_and_clip` 共用口径）。
+fn sanitize_failure_detail(detail: &str) -> String {
+    let folded = redact::redact_query_values(&redact::fold_abs_paths(detail));
+    let one_line = folded.split_whitespace().collect::<Vec<_>>().join(" ");
+    oper_log::safe_truncate(&one_line, 160)
 }
 
 /// 遮蔽 + 截断（纯函数：判据与单测直接喂真实形状，不需要网络）。
@@ -95,8 +103,10 @@ pub async fn read_error_body(resp: Response, label: &str) -> String {
     match read_capped(resp).await {
         Ok(text) => mask_and_clip(&text),
         Err(e) => {
-            tracing::warn!("出站 {label}：响应体读取失败（{e}）");
-            unreadable_sentinel(&e.to_string())
+            let detail = e.to_string();
+            let sanitized = sanitize_failure_detail(&detail);
+            tracing::warn!("出站 {label}：响应体读取失败（{sanitized}）");
+            unreadable_sentinel(&detail)
         }
     }
 }
@@ -150,6 +160,23 @@ mod tests {
         assert!(
             failed.contains("connection closed"),
             "哨兵必须带上失败原因，否则运维仍只剩 HTTP 4xx：{failed}"
+        );
+    }
+
+    /// 读失败路径同样执行路径折叠与查询值遮蔽——`reqwest::Error` 可能回显带凭据的 URL，
+    /// IO 错误可能带部署目录；哨兵与日志都不得比响应体摘要更宽。
+    #[test]
+    fn unreadable_failure_detail_is_redacted_before_truncation() {
+        let win = unreadable_sentinel(r"read failed at D:\deploy\stepby\data\cache.db");
+        assert!(!win.contains(r"D:\deploy"), "读失败路径泄漏部署目录：{win}");
+        assert!(win.contains("<path>"), "路径应被折叠为占位：{win}");
+        let url = unreadable_sentinel(
+            "error sending request for url (https://api.example.com/hook?token=secret123&next=1)",
+        );
+        assert!(!url.contains("secret123"), "读失败路径泄漏查询凭据：{url}");
+        assert!(
+            !url.contains('\n'),
+            "读失败原因必须单行化（多行会破坏日志逐行判据）：{url}"
         );
     }
 

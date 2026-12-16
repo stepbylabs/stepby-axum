@@ -63,6 +63,21 @@ pub fn validate_select_template(sql: &str) -> Result<Vec<String>, String> {
         return Err("不允许 UNION（复杂查询请拆为视图或数据集）".to_string());
     }
     validate_parens(&stripped)?;
+    // 4a. 子查询可能藏在**合法函数调用括号**里：`ARRAY(SELECT …)` / `ARRAY(TABLE t)`
+    // 的内层 `SELECT`/`TABLE` 不在 `(` 的紧邻前导词上，`validate_parens` 的黑名单看不见，
+    // 而 `dataset_scope::tokenize` 又会整体跳过函数括号内的内容 ⇒ 关系列表为空、租户谓词
+    // 零命中却全通过，最终跨租户读。与 `ai::sql_guard` 的单 SELECT 判据同向：全句只许
+    // 一个顶层 SELECT，且括号内不得出现 `TABLE` 表表达式。
+    let words = words_with_depth(&stripped);
+    if words.iter().filter(|(word, _)| word == "SELECT").count() > 1 {
+        return Err("不允许子查询（内层查询会绕过关系解析与租户过滤，请改用 JOIN）".to_string());
+    }
+    if words
+        .iter()
+        .any(|(word, depth)| *depth > 0 && word == "TABLE")
+    {
+        return Err("不允许在括号内使用 TABLE 表表达式（会绕过关系解析与租户过滤）".to_string());
+    }
     // 4b. 模板自带 LIMIT/OFFSET ⇒ 试跑追加的硬顶会拼成 `LIMIT 10 LIMIT 100`
     // （b223：与 B4 末尾分号同一类"校验器放行的形态无法安全追加子句"——保存通过、
     // 试跑永久 500，且用户看不出差在哪）
@@ -268,11 +283,81 @@ const PAREN_INTRODUCERS: &[&str] = &[
     "IS", "AS", "INTO", "USING", "DISTINCT", "SET", "GROUP", "ORDER", "LIMIT",
 ];
 
+/// 提取「大写词 + 当前括号深度」，跳过字符串字面量与 `"` / 反引号标识符（含 `""`/`` `` ``
+/// 双写转义）。用于补足黑名单式括号策略看不见的 `ARRAY(SELECT …)` 这类函数内子查询。
+fn words_with_depth(sql: &str) -> Vec<(String, usize)> {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            quote @ (b'"' | b'`' | b'\'') => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == quote {
+                        if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = sql[start..i].to_ascii_uppercase();
+                out.push((word, depth));
+            }
+            c if c.is_ascii_digit() => {
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
 fn validate_parens(sql: &str) -> Result<(), String> {
     let bytes = sql.as_bytes();
     let mut depth = 0usize;
-    for i in 0..bytes.len() {
+    let mut i = 0usize;
+    while i < bytes.len() {
         match bytes[i] {
+            // 引号标识符（`AS "a(b)"` / 反引号列名）里的括号不是语法括号；双写引号按转义跳过。
+            quote @ (b'"' | b'`' | b'\'') => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == quote {
+                        if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
             b'(' => {
                 // 回看紧邻的标识符词（跳过空白）
                 let mut j = i;
@@ -295,14 +380,16 @@ fn validate_parens(sql: &str) -> Result<(), String> {
                     ));
                 }
                 depth += 1;
+                i += 1;
             }
             b')' => {
                 if depth == 0 {
                     return Err("括号不配对（右括号多于左括号）".to_string());
                 }
                 depth -= 1;
+                i += 1;
             }
-            _ => {}
+            _ => i += 1,
         }
     }
     if depth != 0 {
@@ -604,6 +691,31 @@ mod tests {
         }
     }
 
+    /// 函数调用括号可合法承载聚合/表达式，但不能成为子查询绕过关系解析的通道。
+    /// `ARRAY(SELECT …)` 在 PostgreSQL 里合法且内层 FROM 不在顶层，`dataset_scope` 跳过
+    /// 括号内容后会把关系列表读成空 ⇒ 租户谓词判定失效。必须在校验器侧 fail-closed。
+    #[test]
+    fn subqueries_hidden_in_function_parens_are_rejected() {
+        for sql in [
+            "SELECT ARRAY(SELECT user_name FROM sys_user)",
+            "SELECT ARRAY(SELECT user_name FROM sys_user) AS names",
+            "SELECT COALESCE(ARRAY(SELECT user_name FROM sys_user), ARRAY[]) AS names",
+            "SELECT ARRAY(TABLE sys_user)",
+        ] {
+            let err = validate_select_template(sql).expect_err("函数括号内子查询必须拒绝");
+            assert!(
+                err.contains("子查询") || err.contains("表表达式"),
+                "错误文案应点名子查询/表表达式: {sql} -> {err}"
+            );
+        }
+        // 反证：字符串里的 SELECT/TABLE 不算子查询；引号标识符里的同名文字不算关键字。
+        assert!(
+            validate_select_template("SELECT 'ARRAY(SELECT x FROM t)' AS note FROM sys_user")
+                .is_ok()
+        );
+        assert!(validate_select_template("SELECT \"select\" FROM sys_user").is_ok());
+    }
+
     #[test]
     fn grouping_parens_rejected() {
         for sql in [
@@ -616,6 +728,22 @@ mod tests {
                 "分组括号必须拒绝（顶层不再是 AND 链，租户谓词落点不可判）: {sql}"
             );
         }
+    }
+
+    #[test]
+    fn quoted_identifiers_with_parens_are_not_mistaken_for_syntax() {
+        for sql in [
+            "SELECT 1 AS \"a(b)\" FROM sys_user",
+            "SELECT 1 AS \"a)b\" FROM sys_user",
+            "SELECT `count(x)` FROM sys_user",
+            "SELECT \"a\"\"b(\" FROM sys_user",
+        ] {
+            validate_select_template(sql)
+                .unwrap_or_else(|e| panic!("引号标识符内的括号不应破坏平衡校验: {sql} -> {e}"));
+        }
+        // 真实语法括号不配对仍然必须拒绝（不能被引号分支吞掉）
+        assert!(validate_select_template("SELECT AS \"x\" (1) FROM sys_user").is_err());
+        assert!(validate_select_template("SELECT COUNT(* FROM sys_user").is_err());
     }
 
     #[test]

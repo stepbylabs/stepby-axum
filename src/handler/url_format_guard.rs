@@ -9,8 +9,10 @@
 //! oauth provider 只有 garde 长度 ⇒ `javascript:alert(1)`、`ftp://x`、纯文本都能存，
 //! 直到登录时浏览器重定向（`begin_oauth` 原样拼接 `authorize_url`）或服务端外呼
 //! （`token_url`/`user_info_url`）才炸。修法：`SysOauthService::validate_provider_urls`
-//! （trim 归一化 + http(s) scheme + `Url::parse` host，redirect_uri 可空=自动解析路径），
-//! add/edit 两入口接线；**刻意不做 SSRF 主机限制**（自托管内网 IdP 是合法能力，b375 教训）。
+//! （trim 归一化 + `common::url_check::is_http_url` 统一 HTTP(S) 语法判据，redirect_uri
+//! 可空=自动解析路径），add/edit 两入口接线；**刻意不做 SSRF 主机限制**（自托管内网 IdP
+//! 是合法能力，b375 教训）。b524 起 scheme/host 判据收口到 `url_check` 单一事实源，
+//! 本锁同步钉新形态并反查旧手写 `starts_with` 判据不得回潮。
 //!
 //! ## 判据
 //!
@@ -182,11 +184,8 @@ mod url_format_guard_lock {
         for marker in [
             // 归一化 trim 回写（begin_oauth 拼接取原值，带空白存储值会产出垃圾地址）
             ".trim().to_string()",
-            // scheme 白名单（http + https，自托管内网 IdP 合法）
-            "starts_with(\"http://\")",
-            "starts_with(\"https://\")",
-            // host 可解析
-            "Url::parse",
+            // scheme/host/空白/端口统一走 common::url_check 单一事实源（b524）
+            "crate::common::url_check::is_http_url(value)",
             // redirect_uri 可空语义（自动解析路径）
             "redirect_uri",
         ] {
@@ -195,6 +194,12 @@ mod url_format_guard_lock {
                 "validate_provider_urls 函数体丢失判据 `{marker}`——闸被改弱"
             );
         }
+        assert!(
+            !body.contains("starts_with(\"http://\")")
+                && !body.contains("starts_with(\"https://\")")
+                && !body.contains("Url::parse"),
+            "validate_provider_urls 不得回潮为手写 scheme/Url::parse 第二套判据"
+        );
     }
 
     // ==================== 判据②：闭合腿 ====================

@@ -66,11 +66,11 @@ pub fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
         || a == 127              // 127.0.0.0/8
         || (a == 169 && b == 254) // 169.254.0.0/16
         || (a == 172 && (16..=31).contains(&b)) // 172.16.0.0/12
-        || (a == 192 && b == 0)  // 192.0.0.0/24
-        || (a == 192 && b == 2)  // 192.0.2.0/24
+        || (a == 192 && b == 0 && o[2] == 0) // 192.0.0.0/24
+        || (a == 192 && b == 0 && o[2] == 2) // 192.0.2.0/24
         || (a == 192 && b == 168) // 192.168.0.0/16
         || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15
-        || (a == 198 && b == 51) // 198.51.100.0/24
+        || (a == 198 && b == 51 && o[2] == 100) // 198.51.100.0/24
         || (a == 203 && b == 0 && o[2] == 113) // 203.0.113.0/24
         || a >= 224 // 224.0.0.0/3（组播 + 保留）
 }
@@ -535,13 +535,23 @@ mod tests {
     fn blocked_ipv4_remaining_ranges() {
         // 192.0.0.0/24（IETF 协议分配）
         assert!(is_blocked_ipv4("192.0.0.1".parse().unwrap()));
+        assert!(is_blocked_ipv4("192.0.0.255".parse().unwrap()));
+        // 192.0.2.0/24（TEST-NET-1）与紧邻公网段不得因 /16 误封
+        assert!(is_blocked_ipv4("192.0.2.9".parse().unwrap()));
+        assert!(!is_blocked_ipv4("192.0.1.1".parse().unwrap()));
+        assert!(!is_blocked_ipv4("192.0.3.1".parse().unwrap()));
+        assert!(!is_blocked_ipv4("192.2.0.1".parse().unwrap()));
         // 198.18.0.0/15（基准测试）
         assert!(is_blocked_ipv4("198.18.0.1".parse().unwrap()));
         assert!(is_blocked_ipv4("198.19.255.255".parse().unwrap()));
-        // 198.51.100.0/24（TEST-NET-2）
+        // 198.51.100.0/24（TEST-NET-2）与紧邻公网段不得因 /16 误封
         assert!(is_blocked_ipv4("198.51.100.7".parse().unwrap()));
+        assert!(!is_blocked_ipv4("198.51.0.1".parse().unwrap()));
+        assert!(!is_blocked_ipv4("198.51.99.1".parse().unwrap()));
+        assert!(!is_blocked_ipv4("198.51.101.1".parse().unwrap()));
         // 203.0.113.0/24（TEST-NET-3）
         assert!(is_blocked_ipv4("203.0.113.9".parse().unwrap()));
+        assert!(!is_blocked_ipv4("203.0.112.1".parse().unwrap()));
         // 224.0.0.0/4 组播
         assert!(is_blocked_ipv4("224.0.0.1".parse().unwrap()));
         assert!(is_blocked_ipv4("239.255.255.255".parse().unwrap()));
@@ -587,6 +597,9 @@ mod tests {
         assert!(validate_url("http://198.18.0.1").is_err());
         assert!(validate_url("http://198.51.100.1").is_err());
         assert!(validate_url("http://203.0.113.1").is_err());
+        // 仅封精确 /24：紧邻公网地址仍可被 HTTP 调试器访问
+        assert!(validate_url("http://192.2.0.1").is_ok());
+        assert!(validate_url("http://198.51.0.1").is_ok());
         assert!(validate_url("http://224.0.0.1").is_err());
         assert!(validate_url("http://240.0.0.1").is_err());
         // IPv6 字面量：公开放行 / 环回拒绝
