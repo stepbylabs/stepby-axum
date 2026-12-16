@@ -165,6 +165,16 @@ impl EdgeCondition {
         if !["=", "!=", ">", ">=", "<", "<="].contains(&self.op.as_str()) {
             return Err(format!("条件比较符不在白名单: {}", self.op));
         }
+        // 保存期即拒绝 evaluate 必然失败的组合：字符串值只支持等值比较。
+        // 否则图能保存成功，直到单据提交求值才 400，问题暴露过晚且用户难定位。
+        if matches!(self.value, serde_json::Value::String(_))
+            && !matches!(self.op.as_str(), "=" | "!=")
+        {
+            return Err(format!(
+                "字符串条件值仅支持 = / != 比较符，实际为 {}",
+                self.op
+            ));
+        }
         Ok(())
     }
 }
@@ -283,6 +293,8 @@ impl FlowGraph {
             return Err(format!("end 节点必须恰好 1 个，实际 {}", ends.len()));
         }
         // 3. 边校验：端点存在 + 无自环 + 重复边 + 条件白名单
+        let start_id = starts[0].id.as_str();
+        let end_id = ends[0].id.as_str();
         let mut seen_edges = std::collections::HashSet::new();
         for e in &self.edges {
             if !ids.contains(e.from.as_str()) {
@@ -297,6 +309,15 @@ impl FlowGraph {
             if !seen_edges.insert((e.from.as_str(), e.to.as_str())) {
                 return Err(format!("重复边: {} → {}", e.from, e.to));
             }
+            // start 是唯一入口、end 是唯一终点：禁止指向 start 或从 end 继续出发。
+            // 尤其 end 出边会让 route_graph 在 end 处停下、后续节点永不执行，但可达性
+            // 检查又会把它们算作「可达」而放行——必须在保存期拒绝。
+            if e.to == start_id {
+                return Err(format!("边不得指向 start 节点: {} → {}", e.from, e.to));
+            }
+            if e.from == end_id {
+                return Err(format!("end 节点不得有出边: {} → {}", e.from, e.to));
+            }
             if let Some(c) = &e.condition {
                 c.validate()
                     .map_err(|err| format!("边 {} → {}: {err}", e.from, e.to))?;
@@ -307,8 +328,6 @@ impl FlowGraph {
         for e in &self.edges {
             adj.entry(e.from.as_str()).or_default().push(e.to.as_str());
         }
-        let start_id = starts[0].id.as_str();
-        let end_id = ends[0].id.as_str();
         let mut visited: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut queue = std::collections::VecDeque::new();
         queue.push_back(start_id);
@@ -351,6 +370,17 @@ impl FlowGraph {
             Ok(())
         }
         dfs(start_id, &adj, &mut state)?;
+        // 6. 默认边唯一性：同一节点多条无条件出边时路由只采用声明序第一条，
+        // 其余分支永远不可达（BFS 却会误以为可达）。放在环检测之后保持既有「环」报错优先。
+        let mut default_from = std::collections::HashSet::new();
+        for e in &self.edges {
+            if e.condition.is_none() && !default_from.insert(e.from.as_str()) {
+                return Err(format!(
+                    "节点 {} 存在多条无条件默认出边（路由歧义，仅第一条会被采用）",
+                    e.from
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -729,6 +759,77 @@ mod tests {
         );
         let err = FlowGraph::parse_and_validate(&g).unwrap_err();
         assert!(err.contains("重复边"), "err={err}");
+    }
+
+    #[test]
+    fn test_edge_out_of_end_rejected() {
+        let g = graph(
+            serde_json::json!([
+                {"id":"s","type":"start"},
+                {"id":"a","type":"approve","assignees":["dept_leader"]},
+                {"id":"e","type":"end"}
+            ]),
+            serde_json::json!([
+                {"from":"s","to":"a"},
+                {"from":"a","to":"e"},
+                {"from":"e","to":"a"}
+            ]),
+        );
+        let err = FlowGraph::parse_and_validate(&g).unwrap_err();
+        assert!(err.contains("end 节点不得有出边"), "err={err}");
+    }
+
+    #[test]
+    fn test_edge_into_start_rejected() {
+        let g = graph(
+            serde_json::json!([
+                {"id":"s","type":"start"},
+                {"id":"e","type":"end"}
+            ]),
+            serde_json::json!([
+                {"from":"s","to":"e"},
+                {"from":"e","to":"s"}
+            ]),
+        );
+        let err = FlowGraph::parse_and_validate(&g).unwrap_err();
+        assert!(err.contains("不得指向 start"), "err={err}");
+    }
+
+    #[test]
+    fn test_multiple_unconditional_outgoing_edges_rejected() {
+        let g = graph(
+            serde_json::json!([
+                {"id":"s","type":"start"},
+                {"id":"a","type":"approve","assignees":["dept_leader"]},
+                {"id":"b","type":"approve","assignees":["role:admin"]},
+                {"id":"e","type":"end"}
+            ]),
+            serde_json::json!([
+                {"from":"s","to":"a"},
+                {"from":"s","to":"b"},
+                {"from":"a","to":"e"},
+                {"from":"b","to":"e"}
+            ]),
+        );
+        let err = FlowGraph::parse_and_validate(&g).unwrap_err();
+        assert!(err.contains("多条无条件默认出边"), "err={err}");
+    }
+
+    #[test]
+    fn test_string_condition_with_ordered_op_rejected_at_save() {
+        let g = graph(
+            serde_json::json!([
+                {"id":"s","type":"start"},
+                {"id":"a","type":"approve","assignees":["dept_leader"]},
+                {"id":"e","type":"end"}
+            ]),
+            serde_json::json!([
+                {"from":"s","to":"a","condition":{"field":"leave_type","op":">","value":"sick"}},
+                {"from":"a","to":"e"}
+            ]),
+        );
+        let err = FlowGraph::parse_and_validate(&g).unwrap_err();
+        assert!(err.contains("字符串条件值仅支持"), "err={err}");
     }
 
     #[test]

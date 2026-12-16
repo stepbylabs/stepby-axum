@@ -162,9 +162,8 @@ fn split_and_fragments(input: &str) -> Vec<String> {
     let mut i = 0usize;
 
     while i < bytes.len() {
-        let c = bytes[i] as char;
-        match c {
-            '\'' => {
+        match bytes[i] {
+            b'\'' => {
                 // 处理转义 ''：两个连续单引号视为字符串内的一个字面引号
                 if in_quote && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
                     i += 2;
@@ -173,17 +172,14 @@ fn split_and_fragments(input: &str) -> Vec<String> {
                 in_quote = !in_quote;
                 i += 1;
             }
-            _ if !in_quote && c.is_whitespace() && i + 5 <= bytes.len() => {
+            b if !in_quote && b.is_ascii_whitespace() && i + 5 <= bytes.len() => {
                 // 在引号外识别分隔符 " AND "（不区分大小写，前后为空白界定）
                 let word_is_and = input
                     .get(i + 1..i + 4)
-                    .map(|s| s.eq_ignore_ascii_case("and"))
-                    .unwrap_or(false);
-                let after_is_space = input
-                    .get(i + 4..i + 5)
-                    .is_some_and(|s| s.starts_with(char::is_whitespace));
+                    .is_some_and(|s| s.eq_ignore_ascii_case("and"));
+                let after_is_space = bytes.get(i + 4).is_some_and(|b| b.is_ascii_whitespace());
                 if word_is_and && after_is_space {
-                    conn.push(input[start..i].to_string());
+                    conn.push(input[start..i].trim().to_string());
                     i += 5;
                     start = i;
                 } else {
@@ -193,17 +189,47 @@ fn split_and_fragments(input: &str) -> Vec<String> {
             _ => i += 1,
         }
     }
-    // 收尾：若末尾还有非空余留片段，则追加；若无片段则整体按单一片段处理
+    // 收尾：若末尾还有余留片段（包括空串）则追加，保留空片段让调用方 fail-closed。
+    // 修复前会过滤空片段导致尾部 `... AND `、首部 ` AND ...` 被静默接受。
     if conn.is_empty() {
         if input.trim().is_empty() {
             return conn;
         }
         return vec![input.trim().to_owned()];
     }
-    if !input[start..].trim().is_empty() {
-        conn.push(input[start..].trim().to_string());
+    conn.push(input[start..].trim().to_string());
+    conn
+}
+
+/// 仅屏蔽单引号字符串字面量后检查明显注入载荷，避免把合法字面值（如
+/// `'Rock OR Roll'`、`'SELECT'`、公司名里的括号/逗号）误判为注入；
+/// 字面量内的值最终只作为绑定参数，不进入 SQL 文本。
+fn forbidden_token_outside_literal(fragment: &str) -> Option<&'static str> {
+    let mut masked = String::with_capacity(fragment.len());
+    let mut chars = fragment.chars().peekable();
+    let mut in_quote = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            if in_quote && chars.peek() == Some(&'\'') {
+                // 转义单引号仍属于字面量内部
+                chars.next();
+            } else {
+                in_quote = !in_quote;
+            }
+            masked.push(' ');
+        } else if in_quote {
+            masked.push(' ');
+        } else {
+            masked.push(ch);
+        }
     }
-    conn.into_iter().filter(|p| !p.trim().is_empty()).collect()
+    let upper = masked.to_ascii_uppercase();
+    [
+        ";", "--", "/*", "*/", "(", ")", ",", "\"", "`", "UNION", "SELECT", "DROP", "DELETE",
+        "UPDATE", "INSERT", " OR ",
+    ]
+    .into_iter()
+    .find(|bad| upper.contains(*bad))
 }
 
 /// 解析单条 `col op value` 子条件。
@@ -212,14 +238,9 @@ fn parse_single(fragment: &str) -> Result<CustomCondition, ParseError> {
     if trimmed.is_empty() {
         return Err(ParseError("空条件".into()));
     }
-    // 明确拒绝明显注入载荷：分号、注释、子查询括号、UNION、引号混乱等
-    for bad in [
-        ";", "--", "/*", "*/", "(", ")", ",", "\"", "`", "UNION", "SELECT", "DROP", "DELETE",
-        "UPDATE", "INSERT", " OR ",
-    ] {
-        if trimmed.to_uppercase().contains(bad) {
-            return Err(ParseError(format!("包含非法关键字/字符: {bad}")));
-        }
+    // 明确拒绝引号外的明显注入载荷：分号、注释、子查询括号、UNION、引号混乱等
+    if let Some(bad) = forbidden_token_outside_literal(trimmed) {
+        return Err(ParseError(format!("包含非法关键字/字符: {bad}")));
     }
 
     // b71 性能治理：原实现每次调用 Regex::new（每请求热路径），提为 LazyLock 单次编译
@@ -412,6 +433,38 @@ mod tests {
             assert!(
                 parse_custom_sql(s, USER_CUSTOM_COLUMNS).is_err(),
                 "应拒绝输入: {s}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_keywords_and_punctuation_inside_string_literals() {
+        for (input, expected) in [
+            ("nick_name = 'Rock OR Roll'", "Rock OR Roll"),
+            ("nick_name = 'SELECT'", "SELECT"),
+            ("nick_name = 'DROPBOX'", "DROPBOX"),
+            ("nick_name = 'Acme (Beijing), Ltd.'", "Acme (Beijing), Ltd."),
+            ("nick_name = 'O''Brien; --'", "O'Brien; --"),
+        ] {
+            let conds = parse_custom_sql(input, USER_CUSTOM_COLUMNS)
+                .unwrap_or_else(|e| panic!("合法字面值不得被误拒: {input} => {e}"));
+            assert_eq!(conds.len(), 1);
+            assert_eq!(conds[0].value, Value::Str(expected.to_string()));
+        }
+    }
+
+    #[test]
+    fn rejects_leading_trailing_or_dangling_and() {
+        for bad in [
+            " AND status = '0'",
+            "status = '0' AND ",
+            "status = '0' AND   ",
+            "status = '0' AND  AND dept_id = 1",
+            "status = '0' AND ",
+        ] {
+            assert!(
+                parse_custom_sql(bad, USER_CUSTOM_COLUMNS).is_err(),
+                "残缺 AND 必须 fail-closed: {bad:?}"
             );
         }
     }

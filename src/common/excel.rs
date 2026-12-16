@@ -294,12 +294,20 @@ where
 /// C-i18n：通过 [`i18n::with_locale_sync`] 注入 thread-local locale，
 /// 使 getter 内的 `crate::tr!` 能正确按当前 locale 返回对应语言。
 /// 修复英文用户导出 Excel 时状态值显示中文的问题（task-local 在 spawn_blocking 内不自动传播）。
-/// 净化 Excel sheet 名称（P2）：长度 ≤ 31，替换非法字符 `[]:*?/\`（XLSX 规范限制），
-/// 避免超长/非法 sheet 名导致构建失败返回 500
+/// 净化 Excel sheet 名称（P2）：长度 ≤ 31，XLSX 禁止 `[]:*?/\`、首尾单引号与
+/// XML 控制字符全部处理掉，避免超长/非法 sheet 名导致 `set_name` 失败返回 500
 fn sanitize_sheet_name(name: &str) -> String {
+    // 首尾单引号是 XLSX 明确禁止的形态；先剥掉，避免仅替换内部非法字符后仍被拒。
     let cleaned: String = name
+        .trim_matches('\'')
         .chars()
-        .map(|c| if "[]:*?/\\".contains(c) { '_' } else { c })
+        .map(|c| {
+            if "[]:*?/\\".contains(c) || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     // 合并连续下划线（相邻非法字符会产生连续 `_`，如 "a[b]:" → "a_b__c"）
     let mut result = String::with_capacity(cleaned.len());
@@ -315,15 +323,17 @@ fn sanitize_sheet_name(name: &str) -> String {
             prev_underscore = false;
         }
     }
-    // 截断到 31 字符（XLSX sheet 名限制）
+    // 截断到 31 字符（XLSX sheet 名限制）；截断后可能重新暴露尾随单引号，需再剥一次
     if result.chars().count() > 31 {
         result = result.chars().take(31).collect();
     }
+    let result = result.trim_matches('\'');
     // 全非法/空白字符 → 兜底 Sheet1
-    if result.chars().all(|c| c == '_' || c.is_whitespace()) {
-        result = "Sheet1".to_string();
+    if result.is_empty() || result.chars().all(|c| c == '_' || c.is_whitespace()) {
+        "Sheet1".to_string()
+    } else {
+        result.to_string()
     }
-    result
 }
 
 fn build_xlsx<T>(
@@ -624,6 +634,21 @@ mod tests {
         assert_eq!(sanitize_sheet_name("///"), "Sheet1");
         // 合法名原样保留
         assert_eq!(sanitize_sheet_name("用户列表"), "用户列表");
+        // 首尾单引号（XLSX 禁止）与控制字符必须净化
+        assert_eq!(sanitize_sheet_name("'季度报表'"), "季度报表");
+        assert_eq!(sanitize_sheet_name("'"), "Sheet1");
+        assert_eq!(sanitize_sheet_name("a\nb\tc"), "a_b_c");
+        // 31 字符截断后落在末尾的单引号也要剥掉
+        let tricky = format!("{}'{}", "x".repeat(30), "yyyyy");
+        let sanitized = sanitize_sheet_name(&tricky);
+        assert!(!sanitized.ends_with('\''), "sanitized={sanitized}");
+        assert_eq!(sanitized.chars().count(), 30);
+        // 净化后的结果必须能被 rust_xlsxwriter 接受并正常回读
+        let cols = test_columns();
+        let rows = test_rows();
+        let bytes = build_xlsx_inner("'a:b'\n[c]", &cols, &rows, None)
+            .expect("净化后不应再触发 set_name 错误");
+        assert!(read_xlsx_rows(&bytes).is_ok());
     }
 
     #[test]
