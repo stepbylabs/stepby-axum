@@ -37,7 +37,7 @@ use crate::service::sys_config_service::SysConfigService;
 use crate::service::sys_menu_service::SysMenuService;
 use crate::service::sys_user_service::{SysUserService, UserAddDto};
 use crate::shared_store::SharedStore;
-use crate::utils::captcha::generate_captcha;
+use crate::utils::captcha::{generate_captcha, is_usable_captcha};
 use crate::utils::ip_location::IpLocator;
 use crate::utils::password::{
     PasswordVerifyResult, encrypt_password, validate_password_complexity,
@@ -83,6 +83,26 @@ fn validate_captcha_uuid_format(uuid: &str, _ctx: &()) -> garde::Result {
         )));
     }
     Ok(())
+}
+
+/// 下发验证码前确认生成结果可用（b543）：空码会写入存储并被空输入匹配，空图片也无法识别。
+fn ensure_usable_captcha(code: &str, img_base64: &str) -> Result<(), ServiceError> {
+    if !is_usable_captcha(code, img_base64) {
+        tracing::error!(
+            code_len = code.len(),
+            img_len = img_base64.len(),
+            "验证码生成结果不可用（明文或图片为空），拒绝下发并返回 captcha_gen_failed"
+        );
+        return Err(ServiceError::internal(&crate::tr!(
+            "error.auth.captcha_gen_failed"
+        )));
+    }
+    Ok(())
+}
+
+/// 验证码恒等校验（b543）：空存储码/空输入永不匹配，其余不区分 ASCII 大小写。
+fn captcha_matches(stored: &str, input: &str) -> bool {
+    !stored.is_empty() && !input.is_empty() && stored.eq_ignore_ascii_case(input)
 }
 
 /// 登录请求 DTO（对齐前端 login 函数参数）
@@ -482,6 +502,7 @@ impl AuthService {
                 tracing::error!("验证码生成 spawn_blocking 失败: {}", e);
                 ServiceError::internal(&crate::tr!("error.auth.captcha_gen_failed"))
             })?;
+        ensure_usable_captcha(&captcha.code, &captcha.img_base64)?;
 
         // 3. 存入共享态存储，TTL 300s（5 分钟）
         //    key 绑定 IP：captcha:{uuid}:{ip}，防止验证码跨 IP 重放
@@ -1080,7 +1101,7 @@ impl AuthService {
                 }
             };
 
-            if stored.to_lowercase() != code.to_lowercase() {
+            if !captcha_matches(&stored, code) {
                 // 用户尚未识别（验证码发生在查库前）→ 平台租户 0 / user_id 0（平台级审计）
                 self.write_login_log_best_effort(
                     ctx,
@@ -1966,7 +1987,7 @@ impl AuthService {
                 }
             };
 
-            if stored.to_lowercase() != dto.code.to_lowercase() {
+            if !captcha_matches(&stored, &dto.code) {
                 return Err(ServiceError::bad_request(&crate::tr!(
                     "error.auth.captcha_wrong"
                 )));
@@ -2969,6 +2990,29 @@ mod tests {
     fn with_perms(mut menu: SysMenuModel, perms: &str) -> SysMenuModel {
         menu.perms = Some(perms.to_string());
         menu
+    }
+
+    // ===== 验证码空结果兜底（b543）=====
+
+    #[test]
+    fn test_captcha_matches_rejects_empty_and_accepts_case_insensitive() {
+        assert!(captcha_matches("abcde", "abcde"));
+        assert!(captcha_matches("abcde", "ABCDE"));
+        assert!(captcha_matches("ABCDE", "abcde"));
+        assert!(!captcha_matches("abcde", "abcdf"));
+        assert!(!captcha_matches("abcde", ""));
+        assert!(!captcha_matches("", ""));
+        assert!(!captcha_matches("", "abcde"));
+        assert!(!captcha_matches("abcde", "abcde "));
+    }
+
+    #[test]
+    fn test_ensure_usable_captcha_rejects_empty_code_or_image() {
+        assert!(ensure_usable_captcha("ABCDE", "iVBORw0KGgo=").is_ok());
+        for (code, img) in [("", "iVBORw0KGgo="), ("ABCDE", ""), ("", "")] {
+            let err = ensure_usable_captcha(code, img).expect_err("空明文或空图片必须 fail-closed");
+            assert_eq!(err.code, 500, "生成不可用应映射为 500，实际 {err:?}");
+        }
     }
 
     // ===== 租户管理开关关闭时的菜单剪除（prune_tenant_management_menus）=====

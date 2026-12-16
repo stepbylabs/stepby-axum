@@ -56,6 +56,16 @@ const TIMESTAMP_WINDOW_SECS: i64 = 300;
 /// nonce 一次性槽位 TTL（秒）：须大于 2×时间戳窗口，保证窗口内重放必被拦截
 const NONCE_TTL_SECS: u64 = 640;
 
+/// 时间戳是否落在服务端时钟的允许窗口内（含边界）。
+///
+/// 不能用 `(now - ts).abs()`：`ts` 来自未认证请求头 `X-CA-Timestamp`，
+/// `now - i64::MIN` 在 debug 构建触发算术溢出 panic（未认证请求即可打崩工作线程），
+/// release 下回绕后的绝对值也可能产生误判。`i64::abs_diff` 返回 `u64` 且对
+/// `i64::MIN` / `i64::MAX` 均不溢出。
+fn timestamp_in_window(ts: i64, now: i64) -> bool {
+    now.abs_diff(ts) <= TIMESTAMP_WINDOW_SECS as u64
+}
+
 /// nonce 一次性槽位键：绑定 access_key 命名空间（安全审查轮加固）
 ///
 /// 同一 nonce 在不同 AK 凭据下互不冲突：防攻击者用已知 nonce 抢占
@@ -240,7 +250,7 @@ async fn verify_and_inject(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    if (now - ts).abs() > TIMESTAMP_WINDOW_SECS {
+    if !timestamp_in_window(ts, now) {
         return Err(ak_fail!("error.ak.timestamp_out_of_window"));
     }
 
@@ -398,6 +408,21 @@ mod tests {
     #[test]
     fn test_nonce_ttl_covers_window() {
         assert!(NONCE_TTL_SECS > 2 * TIMESTAMP_WINDOW_SECS as u64);
+    }
+
+    /// b543：X-CA-Timestamp 是未认证请求头，极端 i64（如 i64::MIN）不得触发
+    /// `now - ts` 溢出 panic；边界值仍按 ±300s 精确判定。
+    #[test]
+    fn test_timestamp_window_handles_i64_extremes_without_overflow() {
+        let now = 1_735_000_000_i64;
+        assert!(timestamp_in_window(now, now));
+        assert!(timestamp_in_window(now - TIMESTAMP_WINDOW_SECS, now));
+        assert!(timestamp_in_window(now + TIMESTAMP_WINDOW_SECS, now));
+        assert!(!timestamp_in_window(now - TIMESTAMP_WINDOW_SECS - 1, now));
+        assert!(!timestamp_in_window(now + TIMESTAMP_WINDOW_SECS + 1, now));
+        assert!(!timestamp_in_window(i64::MIN, now));
+        assert!(!timestamp_in_window(i64::MAX, now));
+        assert!(!timestamp_in_window(i64::MIN, i64::MAX));
     }
 
     /// nonce 槽位键必须绑定 access_key 命名空间：同 nonce 跨 AK 得到不同键

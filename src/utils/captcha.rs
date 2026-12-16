@@ -14,6 +14,15 @@ pub struct CaptchaResult {
     pub code: String,
 }
 
+/// 验证码结果是否可用于下发与入库校验。
+///
+/// 极端字体/编码器失败时 `generate_captcha` 的兜底可能得到空 `code` 或空图片；
+/// 空明文一旦写入存储，请求方提交空验证码即可通过校验，空图片也无法让用户识别。
+/// 服务层必须在下发与写存储前拒绝这种不可用结果（fail-closed）。
+pub fn is_usable_captcha(code: &str, img_base64: &str) -> bool {
+    !code.is_empty() && !img_base64.is_empty()
+}
+
 /// 生成 5 位字母数字验证码（使用 captcha 1.0 API）
 ///
 /// 安全加固：
@@ -84,7 +93,15 @@ pub fn generate_captcha() -> CaptchaResult {
 
 #[cfg(test)]
 mod tests {
-    use super::generate_captcha;
+    use super::{generate_captcha, is_usable_captcha};
+
+    #[test]
+    fn test_usable_captcha_rejects_empty_code_or_image() {
+        assert!(is_usable_captcha("ABCDE", "iVBORw0KGgo="));
+        assert!(!is_usable_captcha("", "iVBORw0KGgo="));
+        assert!(!is_usable_captcha("ABCDE", ""));
+        assert!(!is_usable_captcha("", ""));
+    }
 
     #[test]
     fn test_captcha_code_length() {
