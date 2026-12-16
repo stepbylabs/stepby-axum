@@ -145,16 +145,21 @@ pub fn download_filename_header(filename: &str, fallback: &str) -> HeaderValue {
 /// `download-filename`，其余站点只写 `Content-Disposition`——SPA 不解析它，
 /// 保存名全部落到前端兜底。新增下载端点一律走本函数，不得只插一半。
 pub fn apply_download_headers(headers: &mut axum::http::HeaderMap, filename: &str, fallback: &str) {
-    // b421：两个头必须用**同一个**最终名。补扩展名若只补在一处，就会出现
-    // "Content-Disposition 说 `x.xlsx`、download-filename 说 `x`"的自我矛盾。
-    let name = ensure_extension(filename, fallback);
+    // b533：先清洗再继承扩展名。此前清洗发生在 ensure_extension 之后，只剩引号/控制字符/
+    // 首尾空白的文件名（如 `"` + CRLF 或 `"   "`）在补扩展名时被视为非空基名，补出
+    // `"<脏串>.xlsx"`，随后清洗成隐藏文件 `.xlsx`，而不是回落到调用方的 `export.xlsx`；
+    // 尾随空格的基名也会变成 `report .xlsx`。fallback 同样先清洗，避免其尾随空白被
+    // 继承进扩展名（`export.xlsx ` → `.xlsx `）。两个响应头仍共用同一个最终名。
+    let safe_name = sanitize_filename(filename);
+    let safe_fallback = sanitize_filename(fallback);
+    let name = ensure_extension(&safe_name, &safe_fallback);
     headers.insert(
         axum::http::header::CONTENT_DISPOSITION,
-        content_disposition_header(&name, fallback),
+        content_disposition_header(&name, &safe_fallback),
     );
     headers.insert(
         axum::http::HeaderName::from_static("download-filename"),
-        download_filename_header(&name, fallback),
+        download_filename_header(&name, &safe_fallback),
     );
 }
 
@@ -335,6 +340,77 @@ mod tests {
         // ⑥ 空基名/纯点号不生成隐藏文件 `.xlsx`
         assert_eq!(ensure_extension("", "export.xlsx"), "");
         assert_eq!(ensure_extension("...", "export.xlsx"), "...");
+    }
+
+    /// b533：清洗必须先于扩展名继承——脏基名清洗后为空/带尾随空白时不得生成隐藏文件
+    /// `.xlsx` 或 `report .xlsx`，两个响应头仍要落到同一个最终名。
+    #[test]
+    fn apply_download_headers_sanitizes_before_inheriting_extension() {
+        use axum::http::HeaderMap;
+
+        let mut quote_only = HeaderMap::new();
+        apply_download_headers(&mut quote_only, "\"\r\n", "export.xlsx");
+        assert_eq!(
+            quote_only
+                .get("content-disposition")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "attachment; filename=\"export.xlsx\"",
+            "清洗后为空的基名必须回落 fallback，而不是拼成隐藏文件 .xlsx"
+        );
+        assert_eq!(
+            quote_only
+                .get("download-filename")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "export.xlsx"
+        );
+
+        let mut spaces_only = HeaderMap::new();
+        apply_download_headers(&mut spaces_only, "   ", "export.xlsx");
+        assert_eq!(
+            spaces_only
+                .get("download-filename")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "export.xlsx",
+            "仅空白的基名不得生成 `.xlsx`"
+        );
+
+        let mut trailing_space = HeaderMap::new();
+        apply_download_headers(&mut trailing_space, "report ", "export.xlsx");
+        assert_eq!(
+            trailing_space
+                .get("download-filename")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "report.xlsx",
+            "尾随空白应在补扩展名前去掉（旧实现得到 `report .xlsx`）"
+        );
+        assert_eq!(
+            trailing_space
+                .get("content-disposition")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "attachment; filename=\"report.xlsx\""
+        );
+
+        let mut dirty_fallback = HeaderMap::new();
+        apply_download_headers(&mut dirty_fallback, "flow_doc", " export.xlsx ");
+        assert_eq!(
+            dirty_fallback
+                .get("download-filename")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "flow_doc.xlsx",
+            "fallback 的尾随空白不得被继承进扩展名"
+        );
     }
 
     #[test]
