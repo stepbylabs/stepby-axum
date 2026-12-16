@@ -7,10 +7,15 @@
 //! - 目标 URL 必须通过 [`crate::common::ssrf`] 双重校验（静态 scheme+地址 + 动态 DNS 解析），
 //!   阻断内网 / 保留地址 / 云元数据端点 / 保留域名后缀。
 //! - 手动跟随重定向链：对每一跳 Location 重新执行 SSRF 校验（不信任第一跳之后的目标），
-//!   并遵守 301/302/303/307/308 的 method 语义；上限 `MAX_REDIRECTS`。
+//!   遵守 301/302/303/307/308 的 method 语义；上限 `MAX_REDIRECTS`。
+//! - 跨源重定向（scheme / host / port 任一变化）后剥离凭据类请求头，且一旦离开原始源，
+//!   后续跳不再重新附带——防止用户为 A 站填写的 Authorization/Cookie/X-API-Key
+//!   被 A 站的 302 带去 B 站（或经由 https→http 明文外发）。
 //! - 仅转发用户显式提供的请求头（`HttpDebugDto.headers`），绝不透传本请求携带的管理员
 //!   登录态（Authorization/Cookie），防止把后台 Token 泄漏到目标地址。
-//! - 出站请求超时上限 `MAX_TIMEOUT_SECS`，响应体大小上限 `MAX_BODY_BYTES`，避免资源耗尽。
+//!   `Host`/`Content-Length` 等逐跳字段或由客户端按请求体计算的帧字段一律不采信用户输入。
+//! - 出站请求时长上限 `MAX_TIMEOUT_SECS` 是整条重定向链共享的总预算（不是每跳各给一次），
+//!   响应体大小上限 `MAX_BODY_BYTES`，避免重定向链叠加资源耗尽。
 //! - 本接口受 `tool:httpDebug:list` 权限保护（需后台登录 + 授予该权限）。
 //!
 //! 分层约束：不依赖任何 Web 框架类型；错误统一使用 [`ServiceError`]。
@@ -50,8 +55,9 @@ const MAX_HEADER_VALUE_BYTES: usize = 4096;
 /// 允许的 HTTP method
 const ALLOWED_METHODS: [&str; 7] = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"];
 
-/// 仅凭据在用户显式提供的 header 中才转发；这些逐跳/连接级字段一律过滤
-const HOP_BY_HOP_HEADERS: [&str; 9] = [
+/// 逐跳/连接级字段，以及由客户端按实际请求体计算的帧字段：一律不从用户输入转发。
+/// 其余仅凭据类头在用户显式提供时转发（初始请求）；跨源重定向后按 `is_sensitive_redirect_header` 剥离。
+const HOP_BY_HOP_HEADERS: [&str; 10] = [
     "connection",
     "keep-alive",
     "proxy-connection",
@@ -61,7 +67,35 @@ const HOP_BY_HOP_HEADERS: [&str; 9] = [
     "upgrade",
     "trailer",
     "host",
+    "content-length",
 ];
+
+/// 判断两个 URL 是否不同源（scheme、host 或有效端口任一不同）。
+fn is_cross_origin(current: &url::Url, next: &url::Url) -> bool {
+    current.scheme() != next.scheme()
+        || current.host_str() != next.host_str()
+        || current.port_or_known_default() != next.port_or_known_default()
+}
+
+/// 跨源重定向时必须剥离的凭据类请求头（`name` 已 trim + ASCII 小写）。
+///
+/// 名称口径故意偏保守：带 `auth`/`cookie`/`token`/`api-key`/`apikey`/`secret`/
+/// `password`/`signature` 的常见鉴权头都不带往下一源。普通自定义头（如 `Accept`、
+/// `X-Trace-Id`、`Content-Type`）仍照常转发，避免跨域调试时丢业务头。
+fn is_sensitive_redirect_header(name: &str) -> bool {
+    [
+        "auth",
+        "cookie",
+        "token",
+        "api-key",
+        "apikey",
+        "secret",
+        "password",
+        "signature",
+    ]
+    .iter()
+    .any(|needle| name.contains(needle))
+}
 
 /// 请求头单项（保留用户录入顺序，允许重复键）
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -143,6 +177,23 @@ pub fn precheck(dto: &HttpDebugDto) -> Result<Prepared, ServiceError> {
             "请求头 name/value 长度超过上限（256 / 4096 字节）",
             "Header name/value exceeds the maximum length of 256 / 4096 bytes",
         )));
+    }
+    // b536：非法请求头不再在 `apply_headers` 里静默丢弃（用户会以为头已发出却对着
+    // 缺少该头的响应排障）。空名称行仍视为"未填写"跳过，与前端过滤口径一致。
+    for h in &dto.headers {
+        let name = h.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let lowered = name.to_ascii_lowercase();
+        if reqwest::header::HeaderName::from_bytes(lowered.as_bytes()).is_err()
+            || reqwest::header::HeaderValue::from_str(&h.value).is_err()
+        {
+            return Err(ServiceError::bad_request(pick(
+                "请求头格式非法（名称或值包含不允许的字符）",
+                "Invalid header name or value",
+            )));
+        }
     }
     if dto
         .body
@@ -268,23 +319,43 @@ impl SysHttpDebugService {
                     "宿主缺少系统信任库且内嵌根证书不可用"
                 ),
                 Instant::now(),
+                0,
             ));
         };
         let mut outbound = crate::observability::metrics::OutboundGuard::start("http_debug");
         let start = Instant::now();
+        // b536：超时是整条重定向链的总预算。此前每跳各自调用 `.timeout(timeout)`，
+        // 5 次重定向可把用户设置的 10s 拉长到 60s+，并发闸也被一次调试长期占住。
+        let deadline = start + timeout;
         let mut redirected: u32 = 0;
+        // b536：一旦重定向离开原始源，后续跳不再重新附带凭据类请求头（即使再跳回原源）。
+        let mut strip_credentials = false;
         let mut response;
 
         loop {
             // 说明：reqwest 的 RequestBuilder 是一次性消费形态，因此这里每跳重建请求并重放
-            // 自定义头与 body（重定向下跳仍需保留用户头，故不能在首次构建时固化）。
+            // 自定义头与 body（同源重定向下跳仍需保留用户头；跨源后由 strip_credentials 剥离凭据）。
+            let remaining = match deadline.checked_duration_since(Instant::now()) {
+                Some(left) if !left.is_zero() => left,
+                _ => {
+                    return Ok(HttpDebugVo::transport_error(
+                        format!(
+                            "{}{}",
+                            pick("请求超时：", "Request timed out: "),
+                            pick("超过总超时上限", "total timeout exceeded")
+                        ),
+                        start,
+                        redirected,
+                    ));
+                }
+            };
             let mut rb = http
                 .request(
                     reqwest::Method::from_bytes(current_method.as_bytes()).expect("method 已校验"),
                     base_url.as_str(),
                 )
-                .timeout(timeout);
-            rb = self.apply_headers(rb, &dto.headers);
+                .timeout(remaining);
+            rb = apply_headers(rb, &dto.headers, strip_credentials);
             if !body.is_empty() && !matches!(current_method.as_str(), "GET" | "HEAD") {
                 rb = rb.body(body.clone());
             }
@@ -298,6 +369,7 @@ impl SysHttpDebugService {
                             e
                         ),
                         start,
+                        redirected,
                     ));
                 }
             };
@@ -308,6 +380,7 @@ impl SysHttpDebugService {
                     return Ok(HttpDebugVo::transport_error(
                         format!("{}{}", pick("请求发送失败：", "Request failed: "), e),
                         start,
+                        redirected,
                     ));
                 }
             };
@@ -339,6 +412,11 @@ impl SysHttpDebugService {
             // 5.2 对下一跳重新执行 SSRF 校验（含 DNS 重解析）
             ssrf::validate_url(next.as_str()).map_err(|e| ServiceError::bad_request(&e))?;
             self.validate_dns(&next).await?;
+
+            // b536：跨源（含 https→http 降级、换端口）后永久剥离凭据类头。
+            if is_cross_origin(&base_url, &next) {
+                strip_credentials = true;
+            }
 
             // 5.3 更新 method / body（依标准语义）
             // 303 → 一律 GET（去 body）；307/308 → 保持 method+body；
@@ -376,16 +454,25 @@ impl SysHttpDebugService {
         // b276：流式带上限读取——response.bytes() 会把整个响应体一次性读进内存，
         // MAX_BODY_BYTES 此前只在 decode_body 里做"读完再截断"，对大响应体不设防
         // （模块头承诺的"避免资源耗尽"没有兑现）。改为 chunk 逐段读：前 MAX_BODY_BYTES
-        // 存内存，超出部分只累计真实大小不落内存；超时由 reqwest client 的 30s 上限兜底。
+        // 存内存，超出部分只累计真实大小不落内存；读取同样受本跳的剩余总预算约束。
+        // b536：读响应体失败（连接中途断开/读取超时）与连接/发送失败同类，是传输层结局，
+        // 应返回 200 的 transport_error（带已跟随的 redirected），而不是 400 让调用方误以为输入非法。
         let (bytes, size_bytes) =
-            crate::common::outbound_error_body::read_capped_bytes(response, MAX_BODY_BYTES)
+            match crate::common::outbound_error_body::read_capped_bytes(response, MAX_BODY_BYTES)
                 .await
-                .map_err(|e| {
-                    ServiceError::bad_request(&format!(
-                        "{} {e}",
-                        pick("读取响应体失败：", "Failed to read response body: ")
-                    ))
-                })?;
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    return Ok(HttpDebugVo::transport_error(
+                        format!(
+                            "{} {e}",
+                            pick("读取响应体失败：", "Failed to read response body: ")
+                        ),
+                        start,
+                        redirected,
+                    ));
+                }
+            };
         outbound.succeeded();
         let body = decode_body_with_total(&bytes, MAX_BODY_BYTES, size_bytes);
 
@@ -414,32 +501,39 @@ impl SysHttpDebugService {
             .await
             .map_err(|e| ServiceError::bad_request(&e))
     }
+}
 
-    /// 将用户自定义头应用到 RequestBuilder（每次重定向后重建并重放）
-    fn apply_headers(
-        &self,
-        mut req: reqwest::RequestBuilder,
-        headers: &[HeaderItem],
-    ) -> reqwest::RequestBuilder {
-        for h in headers.iter().filter(|h| !h.name.trim().is_empty()) {
-            let name = h.name.trim().to_ascii_lowercase();
-            if HOP_BY_HOP_HEADERS.contains(&name.as_str()) {
-                continue;
-            }
-            if let (Ok(n), Ok(v)) = (
-                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
-                reqwest::header::HeaderValue::from_str(&h.value),
-            ) {
-                req = req.header(n, v);
-            }
+/// 将用户自定义头应用到 RequestBuilder（每次重定向后重建并重放）。
+///
+/// `strip_credentials = true` 时跳过 `is_sensitive_redirect_header` 命中的凭据类头；
+/// `HOP_BY_HOP_HEADERS`（含 `host`/`content-length`）在每一跳都过滤。
+fn apply_headers(
+    mut req: reqwest::RequestBuilder,
+    headers: &[HeaderItem],
+    strip_credentials: bool,
+) -> reqwest::RequestBuilder {
+    for h in headers.iter().filter(|h| !h.name.trim().is_empty()) {
+        let name = h.name.trim().to_ascii_lowercase();
+        if HOP_BY_HOP_HEADERS.contains(&name.as_str()) {
+            continue;
         }
-        req
+        if strip_credentials && is_sensitive_redirect_header(&name) {
+            continue;
+        }
+        // precheck 已校验格式；这里保留防御性跳过，避免任何旁路调用点构造非法头。
+        if let (Ok(n), Ok(v)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(&h.value),
+        ) {
+            req = req.header(n, v);
+        }
     }
+    req
 }
 
 impl HttpDebugVo {
-    /// 传输层错误结果（连接失败 / 超时等，返回 200 但 error 字段携带原因）
-    fn transport_error(msg: String, start: Instant) -> Self {
+    /// 传输层错误结果（连接失败 / 超时 / 读体失败等，返回 200 但 error 字段携带原因）
+    fn transport_error(msg: String, start: Instant, redirected: u32) -> Self {
         HttpDebugVo {
             status: 0,
             status_text: None,
@@ -447,7 +541,7 @@ impl HttpDebugVo {
             body: String::new(),
             time_ms: start.elapsed().as_millis() as u64,
             size_bytes: 0,
-            redirected: 0,
+            redirected,
             error: Some(msg),
         }
     }
@@ -552,9 +646,181 @@ mod tests {
 
     #[test]
     fn hop_by_hop_filtered() {
-        let name = "HOST";
-        let lowered = name.to_ascii_lowercase();
-        assert!(HOP_BY_HOP_HEADERS.contains(&lowered.as_str()));
+        for name in ["HOST", "Content-Length"] {
+            let lowered = name.to_ascii_lowercase();
+            assert!(
+                HOP_BY_HOP_HEADERS.contains(&lowered.as_str()),
+                "{name} 应由客户端管理，不得采信用户输入"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_origin_detects_scheme_host_and_port_changes() {
+        let base: url::Url = "https://api.example.com/x".parse().unwrap();
+        assert!(!is_cross_origin(
+            &base,
+            &"https://api.example.com/y".parse().unwrap()
+        ));
+        assert!(!is_cross_origin(
+            &base,
+            &"https://api.example.com:443/y".parse().unwrap()
+        ));
+        assert!(is_cross_origin(
+            &base,
+            &"http://api.example.com/x".parse().unwrap()
+        ));
+        assert!(is_cross_origin(
+            &base,
+            &"https://other.example.com/x".parse().unwrap()
+        ));
+        assert!(is_cross_origin(
+            &base,
+            &"https://api.example.com:8443/x".parse().unwrap()
+        ));
+    }
+
+    #[test]
+    fn sensitive_redirect_header_names_cover_common_credentials() {
+        for name in [
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "x-api-key",
+            "x-auth-token",
+            "x-csrf-token",
+            "x-stepby-signature",
+            "x-client-secret",
+        ] {
+            assert!(is_sensitive_redirect_header(name), "{name} 必须跨源剥离");
+        }
+        for name in ["accept", "content-type", "x-trace-id", "user-agent"] {
+            assert!(!is_sensitive_redirect_header(name), "{name} 应照常转发");
+        }
+    }
+
+    #[test]
+    fn cross_origin_redirect_strips_credentials_but_keeps_business_headers() {
+        let request = apply_headers(
+            reqwest::Client::new().post("https://b.example/y"),
+            &[
+                HeaderItem {
+                    name: "Authorization".into(),
+                    value: "Bearer secret".into(),
+                },
+                HeaderItem {
+                    name: "Cookie".into(),
+                    value: "sid=1".into(),
+                },
+                HeaderItem {
+                    name: "X-Api-Key".into(),
+                    value: "k".into(),
+                },
+                HeaderItem {
+                    name: "X-Auth-Token".into(),
+                    value: "t".into(),
+                },
+                HeaderItem {
+                    name: "X-Stepby-Signature".into(),
+                    value: "sig".into(),
+                },
+                HeaderItem {
+                    name: "Content-Length".into(),
+                    value: "999".into(),
+                },
+                HeaderItem {
+                    name: "X-Trace-Id".into(),
+                    value: "trace-1".into(),
+                },
+                HeaderItem {
+                    name: "Accept".into(),
+                    value: "application/json".into(),
+                },
+            ],
+            true,
+        )
+        .build()
+        .expect("request should build");
+        for name in [
+            "authorization",
+            "cookie",
+            "x-api-key",
+            "x-auth-token",
+            "x-stepby-signature",
+            "content-length",
+        ] {
+            assert!(
+                request.headers().get(name).is_none(),
+                "跨源重定向不得转发 {name}"
+            );
+        }
+        assert_eq!(
+            request
+                .headers()
+                .get("x-trace-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("trace-1")
+        );
+        assert_eq!(
+            request
+                .headers()
+                .get("accept")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+    }
+
+    #[test]
+    fn same_origin_redirect_keeps_explicit_user_credentials() {
+        let request = apply_headers(
+            reqwest::Client::new().get("https://a.example/x"),
+            &[HeaderItem {
+                name: "Authorization".into(),
+                value: "Bearer secret".into(),
+            }],
+            false,
+        )
+        .build()
+        .expect("request should build");
+        assert_eq!(
+            request
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer secret")
+        );
+    }
+
+    #[test]
+    fn precheck_rejects_malformed_headers_instead_of_silently_dropping_them() {
+        let base = || HttpDebugDto {
+            method: "GET".into(),
+            url: "https://api.example.com/debug".into(),
+            headers: Vec::new(),
+            body: None,
+            timeout_secs: None,
+        };
+        let mut bad_name = base();
+        bad_name.headers.push(HeaderItem {
+            name: "X-Bad Name".into(),
+            value: "v".into(),
+        });
+        let err = precheck(&bad_name).expect_err("非法头名必须 400");
+        assert_eq!(err.code, 400);
+        let mut bad_value = base();
+        bad_value.headers.push(HeaderItem {
+            name: "X-Bad".into(),
+            value: "a\r\nb".into(),
+        });
+        let err = precheck(&bad_value).expect_err("含 CRLF 的头值必须 400");
+        assert_eq!(err.code, 400);
+        // 空名称行按未填写跳过，与前端过滤口径一致
+        let mut blank = base();
+        blank.headers.push(HeaderItem {
+            name: "  ".into(),
+            value: "ignored".into(),
+        });
+        assert!(precheck(&blank).is_ok());
     }
 
     #[test]
@@ -573,8 +839,9 @@ mod tests {
 
     #[test]
     fn transport_error_shape() {
-        let vo = HttpDebugVo::transport_error("boom".into(), Instant::now());
+        let vo = HttpDebugVo::transport_error("boom".into(), Instant::now(), 2);
         assert_eq!(vo.status, 0);
+        assert_eq!(vo.redirected, 2);
         assert_eq!(vo.error.as_deref(), Some("boom"));
     }
 
