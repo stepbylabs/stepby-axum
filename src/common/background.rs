@@ -184,4 +184,25 @@ mod tests {
         let _ = handle.await;
         assert!(ran.load(Ordering::SeqCst));
     }
+
+    /// b530：调用方对 JoinHandle 的 await 被取消（future 被 drop）只 detach，不取消
+    /// 已 spawn 的任务——WS 连接计数递减/锁释放等"已派发任务"依赖这条语义实现取消安全。
+    #[tokio::test]
+    async fn spawned_task_survives_dropped_joiner() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let handle = spawn_tracked("spawned_cancel", budget(), None, async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        let timed = tokio::time::timeout(Duration::from_millis(1), handle).await;
+        assert!(timed.is_err(), "夹具：等待方必须在任务完成前被取消");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !ran.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("等待方被取消后，已 spawn 的任务仍必须继续执行到完成");
+    }
 }

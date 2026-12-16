@@ -68,12 +68,19 @@ impl<S: LockReleaseOps + ?Sized + 'static> HeldLock<S> {
     /// 正常路径释放：等待 CAS 释放完成，并解除 Drop 兜底。
     ///
     /// best-effort：失败只告警（锁在 TTL 到期后自然失效），不影响已完成的业务结果。
+    ///
+    /// b530：必须在 CAS await **返回之后**才 disarm——`release()` 自身也是可被取消的
+    /// future（客户端断开 / 120s 止损层在外层请求上触发时会丢弃整条 future）。旧实现
+    /// 先 disarm 再 await，取消窗口里 Drop 看到已解除守卫，不再补发后台释放 ⇒ 锁干等
+    /// TTL（600s）；修复后取消期间 armed 保持为真，Drop 派生同 token 的 CAS 释放，与
+    /// 显式路径（可能已发到服务端）幂等共存。
     pub async fn release(&mut self) {
         if !self.armed {
             return;
         }
+        let result = self.ops.release(&self.handle).await;
         self.armed = false;
-        if let Err(e) = self.ops.release(&self.handle).await {
+        if let Err(e) = result {
             tracing::warn!(
                 lock_key = %self.handle.key,
                 error = %e,
@@ -159,6 +166,61 @@ mod tests {
             key: "test:lock".to_string(),
             token: "token-1".to_string(),
         }
+    }
+
+    /// b530：release() 在等待 CAS 返回时被取消（请求 future 被丢弃）不得提前解除
+    /// Drop 兜底——否则锁只能干等 TTL。第一次释放停在 never-ready future 上，
+    /// 取消后守卫必须仍为 armed，Drop 补发第二次 CAS 释放。
+    struct BlockingOnceOps {
+        calls: AtomicUsize,
+        released: Notify,
+        block_next: AtomicBool,
+    }
+
+    impl BlockingOnceOps {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                released: Notify::new(),
+                block_next: AtomicBool::new(true),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl LockReleaseOps for BlockingOnceOps {
+        async fn release(&self, _handle: &LockHandle) -> Result<(), StoreError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.block_next.swap(false, Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            self.released.notify_one();
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_release_stays_armed_and_drop_releases() {
+        let ops = BlockingOnceOps::new();
+        let mut guard = HeldLock::new(ops.clone(), handle());
+        let timed = tokio::time::timeout(Duration::from_millis(20), guard.release()).await;
+        assert!(
+            timed.is_err(),
+            "夹具：第一次释放必须停在 await 上，不能提前完成"
+        );
+        assert!(
+            guard.is_armed(),
+            "release await 被取消时不得提前 disarm（否则 Drop 不补发释放）"
+        );
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(3), ops.released.notified())
+            .await
+            .expect("Drop 必须补发后台 CAS 释放");
+        assert_eq!(
+            ops.calls.load(Ordering::SeqCst),
+            2,
+            "显式释放被取消后 Drop 必须再发一次 CAS"
+        );
     }
 
     #[tokio::test]

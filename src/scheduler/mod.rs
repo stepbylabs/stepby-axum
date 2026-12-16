@@ -1791,14 +1791,19 @@ impl JobLockGuard {
     }
 
     /// 正常路径收尾：abort 续期任务 + 等待 CAS 释放锁（保持与旧逻辑一致的显式释放）
+    ///
+    /// b530：与 `common::held_lock::HeldLock::release` 同族修复——先 await CAS 返回再
+    /// disarm。`execute_with_logging` 的 future 在收尾 await 上被取消时，armed 仍为真，
+    /// Drop 会派生同 token 的 CAS 释放（幂等），不会让锁空等 TTL。
     async fn finish(&mut self) {
         if let Some(h) = self.renew_handle.take() {
             h.abort();
         }
         if self.armed {
+            let result = self.store.lock_release(&self.handle).await;
             self.armed = false;
             // best-effort：释放失败仅告警（锁在 TTL 到期后自然失效）
-            if let Err(e) = self.store.lock_release(&self.handle).await {
+            if let Err(e) = result {
                 tracing::warn!(
                     lock_key = %self.handle.key,
                     error = %e,
@@ -4177,6 +4182,32 @@ mod tests {
     }
 
     // ---------- JobLockGuard（LocalStore） ----------
+
+    /// b530：`finish()` 必须在 CAS await 返回之后才 disarm——旧顺序在 await 上被取消时
+    /// 守卫已解除，Drop 不再补发释放，锁只能空等 TTL；共享原语已有行为测试，这里钉住
+    /// scheduler 侧同名守卫的语句顺序防回潮（反向：先 disarm 再 await 必红）。
+    #[test]
+    fn job_lock_guard_finish_disarms_only_after_release_await() {
+        let src = include_str!("mod.rs");
+        let prod_end = src.find("#[cfg(test)]").unwrap_or(src.len());
+        let prod = &src[..prod_end];
+        let impl_start = prod
+            .find("impl JobLockGuard {")
+            .expect("JobLockGuard 实现块必须在生产码里存在");
+        let impl_end = prod[impl_start..]
+            .find("impl Drop for JobLockGuard")
+            .map(|i| impl_start + i)
+            .expect("JobLockGuard Drop 实现必须在生产码里存在");
+        let body = &prod[impl_start..impl_end];
+        let release_at = body
+            .find("lock_release(&self.handle).await")
+            .expect("finish 必须等待 lock_release");
+        let disarm_at = body.find("self.armed = false").expect("finish 必须 disarm");
+        assert!(
+            release_at < disarm_at,
+            "必须先 await CAS 返回再 disarm；否则 await 被取消时 Drop 不再补发释放"
+        );
+    }
 
     #[tokio::test]
     async fn test_job_lock_guard_finish_releases_lock() {

@@ -79,12 +79,18 @@ impl<S: SlotReleaseOps + ?Sized + 'static> IdempotencySlot<S> {
     }
 
     /// 失败响应：删除槽位允许重试，解除 Drop 兜底（best-effort）。
+    ///
+    /// b530：必须在 DEL await **返回之后**才 disarm——`release()` 自身也可被取消
+    /// （请求 future 在等待共享态 RTT 时被丢弃）。旧实现先 disarm 再 await，取消窗口里
+    /// Drop 不再补发删除 ⇒ 幂等槽位挂满 24h TTL、同 key 重试恒 409；修复后取消期间
+    /// armed 保持为真，Drop 派生后台删除，与可能已到达服务端的显式 DEL 幂等共存。
     pub async fn release(&mut self) {
         if !self.armed {
             return;
         }
+        let result = self.ops.delete(&self.key).await;
         self.armed = false;
-        if let Err(e) = self.ops.delete(&self.key).await {
+        if let Err(e) = result {
             tracing::warn!(
                 slot_key = %self.key,
                 error = %e,
@@ -162,6 +168,61 @@ mod tests {
 
     fn key() -> String {
         "idempotency:42:k1".to_string()
+    }
+
+    /// b530：release() 等待 DEL 返回时被取消不得提前 disarm，否则槽位挂满 24h TTL。
+    /// 第一次删除停在 never-ready future 上；取消后守卫必须仍为 armed，Drop 补发删除。
+    struct BlockingOnceOps {
+        calls: AtomicUsize,
+        released: Notify,
+        block_next: AtomicBool,
+    }
+
+    impl BlockingOnceOps {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                released: Notify::new(),
+                block_next: AtomicBool::new(true),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl SlotReleaseOps for BlockingOnceOps {
+        async fn delete(&self, _key: &str) -> Result<(), StoreError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.block_next.swap(false, Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            self.released.notify_one();
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_release_stays_armed_and_drop_deletes() {
+        let ops = BlockingOnceOps::new();
+        let mut slot = IdempotencySlot::new(ops.clone(), key());
+        let timed =
+            tokio::time::timeout(std::time::Duration::from_millis(20), slot.release()).await;
+        assert!(
+            timed.is_err(),
+            "夹具：第一次删除必须停在 await 上，不能提前完成"
+        );
+        assert!(
+            slot.is_armed(),
+            "release await 被取消时不得提前 disarm（否则 Drop 不补发删除）"
+        );
+        drop(slot);
+        tokio::time::timeout(std::time::Duration::from_secs(3), ops.released.notified())
+            .await
+            .expect("Drop 必须补发后台删除");
+        assert_eq!(
+            ops.calls.load(Ordering::SeqCst),
+            2,
+            "显式删除被取消后 Drop 必须再删一次"
+        );
     }
 
     #[tokio::test]

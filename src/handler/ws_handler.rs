@@ -258,6 +258,24 @@ pub async fn reset_ws_conn_counts(state: &AppState) {
     tracing::info!("已重置 {} 个 WebSocket 连接计数（服务启动）", keys.len());
 }
 
+/// 派生一个受守卫的 WS 连接计数递减任务（Drop / 超限回滚 / 正常关闭共用）。
+///
+/// b530：返回 `JoinHandle` 而不是裸 `async` 调用——调用方可以 `await` 它来保持
+/// "正常关闭等 DECR 完成再返回"，而外层 handler future 若在这个 await 上被取消，
+/// 已派生的 Tokio 任务仍会继续跑完（丢弃 JoinHandle 只是 detach，不是取消任务），
+/// 因此恰好递减一次：既不会像旧写法那样先 disarm 再 await 导致取消时漏减，也不会在
+/// Drop 里重复补减。
+fn spawn_decr_ws_conn_count(state: Arc<AppState>, user_id: i64) -> tokio::task::JoinHandle<()> {
+    crate::common::background::spawn_tracked(
+        "ws_conn_decr",
+        crate::common::background::LIGHT_DB_BUDGET,
+        Some(crate::observability::metrics::MetricsRegistry::global()),
+        async move {
+            decr_ws_conn_count(&state, user_id).await;
+        },
+    )
+}
+
 /// RAII 守卫：确保 WebSocket 连接计数在任何情况下（包括 Future 被取消/drop）都能 DECR
 ///
 /// P2 修复：原实现在 handle_ws 末尾调用 decr_ws_conn_count，但当 Future 被外部
@@ -278,27 +296,28 @@ impl WsConnGuard {
         }
     }
 
-    /// 主动解除（正常关闭时调用，避免 Drop 中重复 DECR）
-    fn disarm(&mut self) {
+    /// 正常关闭路径：先同步登记已 disarm 并派发递减任务，再等待任务完成。
+    ///
+    /// b530：旧实现先 `disarm()` 再直接 `decr_ws_conn_count(..).await`——若 handler
+    /// future 正好在该 await 上被取消（客户端断开），守卫已解除且没有任何任务在跑，
+    /// 计数永久多 1（直到 24h TTL）。现在递减由独立 Tokio 任务承担，取消 await 不会
+    /// 取消任务，也不会触发 Drop 重复递减。
+    async fn finish(&mut self) {
+        if !self.armed {
+            return;
+        }
         self.armed = false;
+        let task = spawn_decr_ws_conn_count(self.state.clone(), self.user_id);
+        let _ = task.await;
     }
 }
 
 impl Drop for WsConnGuard {
     fn drop(&mut self) {
         if self.armed {
-            let state = self.state.clone();
-            let user_id = self.user_id;
             // Drop 不能 await，spawn 异步任务执行 DECR（走统一范式：超时 + panic 隔离 + 失败计数）
             // 计数漏减会让"在线连接数"长期偏高，因此结局必须可观测
-            crate::common::background::spawn_tracked(
-                "ws_conn_decr",
-                crate::common::background::LIGHT_DB_BUDGET,
-                Some(crate::observability::metrics::MetricsRegistry::global()),
-                async move {
-                    decr_ws_conn_count(&state, user_id).await;
-                },
-            );
+            spawn_decr_ws_conn_count(self.state.clone(), self.user_id);
         }
     }
 }
@@ -354,8 +373,9 @@ pub async fn ws_handler(
     // C7-2：连接数限制（每用户最多 MAX_WS_CONN_PER_USER 个并发连接）
     let conn_count = incr_ws_conn_count(&state, user_id).await?;
     if conn_count > MAX_WS_CONN_PER_USER {
-        // 超限：回滚 INCR 并拒绝连接
-        decr_ws_conn_count(&state, user_id).await;
+        // 超限：回滚 INCR 并拒绝连接（经独立任务回滚：即使本次握手 future 在等待
+        // 回滚期间被取消，已派生的递减任务仍会完成，不会把计数永久留在超限值）
+        let _ = spawn_decr_ws_conn_count(state.clone(), user_id).await;
         warn!(
             user_id = user_id,
             count = conn_count,
@@ -689,9 +709,9 @@ async fn handle_ws(
     let _ = send_with_deadline(&mut sender, Message::Close(None)).await;
 
     // C7-2：减少连接计数（best-effort）
-    // P2 修复: 先 disarm 守卫，再手动 DECR，避免 Drop 中重复 spawn
-    conn_guard.disarm();
-    decr_ws_conn_count(&state, user_id).await;
+    // b530：由 WsConnGuard::finish 派发独立递减任务并等待其完成——取消窗口不再漏减，
+    // 也不会在 Drop 中重复补减。
+    conn_guard.finish().await;
 
     info!(user_id = user_id, "WebSocket 连接关闭");
 }
@@ -1109,6 +1129,55 @@ mod tests {
         assert!(
             body.contains("send_with_deadline(&mut sender"),
             "handle_ws 里没有 send_with_deadline 调用 ⇒ 写超时封装没接线"
+        );
+    }
+
+    /// b530 取消安全形状锁：连接关闭的 DECR 必须由独立 Tokio 任务承担并等待其句柄，
+    /// 禁止恢复为"先 disarm 再直接 await decr_ws_conn_count"——否则 handler future 在
+    /// 该 await 上被取消时，守卫已解除且递减未执行，连接计数泄漏到 24h TTL。
+    #[test]
+    fn ws_conn_cleanup_is_cancellation_safe() {
+        let f = prod_scan::prod_file("src/handler/ws_handler.rs", &Scan::default());
+        prod_scan::require_volume(
+            std::slice::from_ref(&f),
+            1,
+            200,
+            "WS 连接计数取消安全形状锁",
+        );
+        let view = f.text();
+        let body = match prod_scan::fn_body(view.as_str(), "async fn handle_ws(") {
+            Some(b) => b,
+            None => panic!("取不到 handle_ws 函数体 ⇒ 函数被改名，本锁没人钉住了"),
+        };
+        assert!(
+            body.contains("conn_guard.finish().await"),
+            "正常关闭路径必须走 conn_guard.finish().await"
+        );
+        assert!(
+            !body.contains("conn_guard.disarm()"),
+            "禁止先 disarm 再手工 await DECR（取消窗口会漏减）"
+        );
+        let handshake = match prod_scan::fn_body(view.as_str(), "pub async fn ws_handler(") {
+            Some(b) => b,
+            None => panic!("取不到 ws_handler 函数体 ⇒ 函数被改名，本锁没人钉住了"),
+        };
+        assert!(
+            handshake.contains("spawn_decr_ws_conn_count(state.clone(), user_id).await"),
+            "超限回滚也必须经独立任务执行（取消不丢回滚）"
+        );
+        let finish = match prod_scan::fn_body(view.as_str(), "async fn finish(") {
+            Some(b) => b,
+            None => panic!("取不到 WsConnGuard::finish 函数体 ⇒ 函数被改名，本锁没人钉住了"),
+        };
+        let spawn_at = finish
+            .find("spawn_decr_ws_conn_count(")
+            .expect("finish 必须派发递减任务");
+        let await_at = finish
+            .find(".await")
+            .expect("finish 必须等待派发任务的句柄");
+        assert!(
+            spawn_at < await_at,
+            "必须先同步派发独立任务、再 await 句柄（取消 await 时任务仍会完成）"
         );
     }
 
