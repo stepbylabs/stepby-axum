@@ -19,6 +19,7 @@ use axum::extract::{Query, State};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
+use crate::common::disk_space::human_bytes;
 use crate::common::log_file::{is_valid_log_file_name, resolve_log_root};
 use crate::common::{AjaxResult, AppError};
 use crate::state::AppState;
@@ -177,7 +178,7 @@ pub async fn files(
                 result.push(LogFileInfo {
                     file_name: name,
                     file_size: size,
-                    file_size_str: format_file_size(size),
+                    file_size_str: human_bytes(size),
                     last_modified: modified_str,
                 });
             }
@@ -317,25 +318,6 @@ pub async fn tail(
         total: rows.len() as u64,
         rows,
     }))
-}
-
-/// 格式化文件大小（人类可读）
-fn format_file_size(size: u64) -> String {
-    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
-    if size == 0 {
-        return "0 B".to_string();
-    }
-    let mut s = size as f64;
-    let mut i = 0;
-    while s >= 1024.0 && i < UNITS.len() - 1 {
-        s /= 1024.0;
-        i += 1;
-    }
-    if i == 0 {
-        format!("{} {}", size, UNITS[i])
-    } else {
-        format!("{:.2} {}", s, UNITS[i])
-    }
 }
 
 #[cfg(test)]

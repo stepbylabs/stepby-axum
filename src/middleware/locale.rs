@@ -56,13 +56,16 @@ pub fn negotiate(accept: &str) -> String {
                                 None
                             }
                         })
+                        // b546：parse 可能产出 NaN/Infinity（非有限值不满足 q 值语义，
+                        // 且 NaN 会让排序比较器退化成 Equal）。按畸形 q 同样回退 1.0。
+                        .filter(|q| q.is_finite())
                         .map(|q| q.clamp(0.0, 1.0))
                         .unwrap_or(1.0);
                     (t.trim().to_lowercase(), q)
                 }
                 None => (part.to_lowercase(), 1.0),
             };
-            // `q=0` = 明确不接受：跳过。NaN 也不可能到这里（clamp 之前已由 parse 拒绝）。
+            // `q=0` = 明确不接受：跳过。非有限 q 已在上方 filter 掉并回退 1.0。
             if q <= 0.0 {
                 return None;
             }
@@ -76,11 +79,13 @@ pub fn negotiate(accept: &str) -> String {
         if let Some(matched) = SUPPORTED_LOCALES.iter().find(|s| s.to_lowercase() == *tag) {
             return matched.to_string();
         }
-        // 前缀回退
-        if tag.starts_with("zh") {
+        // 前缀回退：按语言子标签边界匹配（zh / zh-*、en / en-*）。
+        // b546：旧实现 starts_with("en") 会把 "enx" 当英文、把 "zhx" 当中文，
+        // 而 RFC 4647 的前缀匹配只允许整标签相等或紧跟 `-`。
+        if tag == "zh" || tag.starts_with("zh-") {
             return "zh-CN".to_string();
         }
-        if tag.starts_with("en") {
+        if tag == "en" || tag.starts_with("en-") {
             return "en-US".to_string();
         }
     }
@@ -176,6 +181,18 @@ mod tests {
         // q 值非数字时回退 1.0（unwrap_or(1.0) 分支）
         assert_eq!(negotiate("en-US;q=abc"), "en-US");
         assert_eq!(negotiate("zh-CN;q="), "zh-CN");
+        // b546：NaN 不是合法 q 值，同样按畸形值回退 1.0，而不是破坏排序比较器
+        assert_eq!(negotiate("zh-CN;q=0.9, en-US;q=NaN"), "en-US");
+    }
+
+    #[test]
+    fn test_negotiate_prefix_requires_subtag_boundary() {
+        // b546：前缀回退只认 zh / zh-*、en / en-*；"enx"/"zhx" 不是对应语言
+        assert_eq!(negotiate("enx"), "zh-CN");
+        assert_eq!(negotiate("zhx, en-US"), "en-US");
+        // 真实的子标签前缀仍然命中
+        assert_eq!(negotiate("en-Latn"), "en-US");
+        assert_eq!(negotiate("zh-Hant"), "zh-CN");
     }
 
     /// b360 反转契约：`q=0` 是 RFC 7231 的"明确不接受"，必须跳过。

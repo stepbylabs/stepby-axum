@@ -165,7 +165,7 @@ fn mount_key(p: &Path) -> String {
     }
 }
 
-/// 人类可读的字节数（错误文案用；与前端 `formatFileSize` 同口径的十进制换算足够）。
+/// 人类可读的字节数（错误文案与文件/日志列表共用的单一实现；与前端 `formatFileSize` 同口径）。
 pub fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 7] = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
     let mut v = bytes as f64;

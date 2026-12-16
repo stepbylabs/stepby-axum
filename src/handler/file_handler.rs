@@ -13,6 +13,7 @@ use axum::extract::{Multipart, Query, State};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
+use crate::common::disk_space::human_bytes;
 use crate::common::{AjaxResult, AppError};
 use crate::middleware::Operator;
 use crate::state::AppState;
@@ -161,7 +162,7 @@ pub async fn list(
             FileInfo {
                 file_name: obj.name.clone(),
                 file_size: obj.size,
-                file_size_str: format_file_size(obj.size),
+                file_size_str: human_bytes(obj.size),
                 ext,
                 url: obj.url,
                 last_modified: modified,
@@ -314,25 +315,4 @@ pub async fn delete(
     tracing::info!(file_name = %file_name, "文件已删除");
 
     Ok(AjaxResult::success(()))
-}
-
-// ==================== 辅助函数 ====================
-
-/// 格式化文件大小（人类可读）
-fn format_file_size(size: u64) -> String {
-    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
-    if size == 0 {
-        return "0 B".to_string();
-    }
-    let mut s = size as f64;
-    let mut i = 0;
-    while s >= 1024.0 && i < UNITS.len() - 1 {
-        s /= 1024.0;
-        i += 1;
-    }
-    if i == 0 {
-        format!("{} {}", size, UNITS[i])
-    } else {
-        format!("{:.2} {}", s, UNITS[i])
-    }
 }
