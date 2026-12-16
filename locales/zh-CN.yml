@@ -31,6 +31,7 @@ error:
     contact_phone_too_long: 联系电话长度不能超过 %{max} 个字符
     email_too_long: 邮箱长度不能超过 %{max} 个字符
     yn_status_invalid: "%{field} 取值非法（仅允许 0=正常 / 1=停用）"
+    yes_no_invalid: "%{field} 取值非法（仅允许 Y=是 / N=否）"
     order_num_out_of_range: "排序号 %{value} 超出允许范围（0-%{max}）"
     concurrent_conflict: 同一对象的另一次操作正在进行中，请稍后重试
     concurrent_guard_unavailable: 并发保护暂不可用，本次操作未执行，请稍后重试

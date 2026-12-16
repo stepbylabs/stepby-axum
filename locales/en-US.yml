@@ -31,6 +31,7 @@ error:
     contact_phone_too_long: Contact phone must be at most %{max} characters
     email_too_long: Email must be at most %{max} characters
     yn_status_invalid: "%{field} must be 0 (enabled) or 1 (disabled)"
+    yes_no_invalid: "%{field} must be Y (yes) or N (no)"
     order_num_out_of_range: "Sort order %{value} is out of the allowed range (0-%{max})"
     concurrent_conflict: Another operation on the same object is in progress; please retry later
     concurrent_guard_unavailable: Concurrency protection is unavailable; this operation was not executed, please retry later

@@ -61,9 +61,27 @@ pub fn ensure_yn_flags(fields: &[(&str, Option<&String>)]) -> Result<(), Service
     Ok(())
 }
 
+/// Y/N 旗标取值闸（b555）：用于 `is_default` 这类 `char(1)` 的「Y=是 / N=否」列。
+///
+/// 与 [`ensure_yn_status`] 同款纪律：`None` 放行（调用点补默认值），`Some("Y"|"N")`
+/// 逐字节放行，其余 400 点名字段。此前字典数据写侧 `garde(skip)` 裸放行，
+/// 超长值在 SQLite 上照存、在 MySQL/PG 严格方言上 INSERT 直接 500。
+pub fn ensure_yes_no_flag(field: &str, flag: Option<&String>) -> Result<(), ServiceError> {
+    let Some(v) = flag else {
+        return Ok(());
+    };
+    if v == "Y" || v == "N" {
+        return Ok(());
+    }
+    Err(ServiceError::bad_request(&crate::tr!(
+        "error.common.yes_no_invalid",
+        field = field
+    )))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ensure_yn_status;
+    use super::{ensure_yes_no_flag, ensure_yn_status};
 
     /// b377 用例表：None 放行（默认值语义在 Set 处）、0/1 精确放行、
     /// 带空白形态与任意字符串/空串/中文点名拒绝。
@@ -114,5 +132,24 @@ mod tests {
             err.to_string().contains("is_frame"),
             "要点名 is_frame，实际: {err}"
         );
+    }
+
+    /// b555：Y/N 旗标边界表——None 放行、Y/N 精确放行、其余（含小写 y/n 与
+    /// 多字符串）400 并且点名字段。
+    #[test]
+    fn yes_no_flag_boundary_table() {
+        assert!(ensure_yes_no_flag("is_default", None).is_ok());
+        assert!(ensure_yes_no_flag("is_default", Some(&"Y".to_string())).is_ok());
+        assert!(ensure_yes_no_flag("is_default", Some(&"N".to_string())).is_ok());
+
+        for bad in ["y", "n", "YES", "0", "1", "", " ", " Y ", "true"] {
+            let err = ensure_yes_no_flag("is_default", Some(&bad.to_string()))
+                .expect_err(&format!("is_default={bad:?} 必须 400"));
+            assert!(
+                err.to_string().contains("is_default"),
+                "错误必须点名字段，实际: {err}"
+            );
+            assert_eq!(err.code, 400, "越界必须是 400，实际: {err}");
+        }
     }
 }

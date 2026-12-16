@@ -558,7 +558,9 @@ impl SysDictService {
             tenant_id: Set(operator_tid),
             dict_name: Set(Some(dto.dict_name)),
             dict_type: Set(Some(dto.dict_type)),
-            status: Set(dto.status),
+            // b555：未传 status 时必须落默认启用 "0"；直写 None 会绕过列默认值落成 NULL，
+            // 列表按 status='0' 过滤时该类型随即隐身（与 add_dict_data 的默认语义对齐）。
+            status: Set(dto.status.or(Some("0".to_string()))),
             create_by: Set(Some(operator.to_string())),
             create_time: Set(Some(now)),
             update_by: Set(Some(operator.to_string())),
@@ -658,8 +660,10 @@ impl SysDictService {
         // 级联更新的归属层 = 该类型所属租户（平台类型=0 / 租户自建类型=租户 ID）
         // 必须在 `existing` 被消费进 ActiveModel 之前取出
         let row_tid = existing.tenant_id;
-        // 部分更新语义快照（2026-09-26 缺陷修复）：status 未传时保持现值，避免字典类型被静默置 NULL 失效
+        // 部分更新语义快照（2026-09-26 缺陷修复）：status/remark 未传时保持现值，
+        // 避免字典类型被静默置 NULL 失效或备注被清空
         let existing_status = existing.status.clone();
+        let existing_remark = existing.remark.clone();
         // 审计合规域：变更前快照（必须在 existing 被 move 进 ActiveModel 之前计算）
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_dict_type");
@@ -670,7 +674,7 @@ impl SysDictService {
         am.status = Set(dto.status.or(existing_status));
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(now));
-        am.remark = Set(dto.remark);
+        am.remark = Set(dto.remark.or(existing_remark));
 
         // 事务：dict_type 变更时同步字典数据 + 更新字典类型
         let dict_type_repo = self.dict_type_repo.clone();
@@ -1108,6 +1112,7 @@ impl SysDictService {
 
         let now = crate::common::datetime::now_naive();
         crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
+        crate::common::yn_status::ensure_yes_no_flag("is_default", dto.is_default.as_ref())?;
         let am = SysDictDataActiveModel {
             // 多租户：字典数据归属与其类型相同（平台类型=0 / 租户自建类型=租户 ID）
             tenant_id: Set(row_tid),
@@ -1213,6 +1218,7 @@ impl SysDictService {
         let existing_list = existing.list_class.clone();
         let existing_default = existing.is_default.clone();
         let existing_status = existing.status.clone();
+        let existing_remark = existing.remark.clone();
         // 审计合规域：变更前快照（必须在 existing 被 move 进 ActiveModel 之前计算）
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_dict_data");
@@ -1224,12 +1230,13 @@ impl SysDictService {
         am.dict_type = Set(Some(dto.dict_type.clone()));
         am.css_class = Set(dto.css_class.or(existing_css));
         am.list_class = Set(dto.list_class.or(existing_list));
-        am.is_default = Set(dto.is_default.or(existing_default));
         crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
+        crate::common::yn_status::ensure_yes_no_flag("is_default", dto.is_default.as_ref())?;
+        am.is_default = Set(dto.is_default.or(existing_default));
         am.status = Set(dto.status.or(existing_status));
         am.update_by = Set(Some(operator.to_string()));
         am.update_time = Set(Some(now));
-        am.remark = Set(dto.remark);
+        am.remark = Set(dto.remark.or(existing_remark));
 
         let dict_data_repo = self.dict_data_repo.clone();
         let operator_owned = operator.to_string();
@@ -1574,5 +1581,224 @@ mod b439_dto_length_tests {
             hits, 2,
             "应恰好有 2 处 dict_label_en 声明（新增/编辑 DTO）；数量变了要同步本判据"
         );
+    }
+}
+
+#[cfg(test)]
+mod b555_tests {
+    use super::*;
+    use crate::repository::test_support::migrated_db;
+    use crate::shared_store::{LocalStore, SharedStore};
+
+    fn make_service(db: &DatabaseConnection) -> SysDictService {
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        SysDictService::new(db.clone(), store)
+    }
+
+    fn type_add_dto(dict_type: &str, remark: Option<&str>) -> DictTypeAddDto {
+        DictTypeAddDto {
+            dict_name: "b555 字典类型".to_string(),
+            dict_type: dict_type.to_string(),
+            status: None,
+            remark: remark.map(str::to_string),
+        }
+    }
+
+    fn data_add_dto(
+        dict_type: &str,
+        remark: Option<&str>,
+        is_default: Option<&str>,
+    ) -> DictDataAddDto {
+        DictDataAddDto {
+            dict_sort: Some(1),
+            dict_label: "是".to_string(),
+            dict_label_en: Some("Yes".to_string()),
+            dict_value: "Y".to_string(),
+            dict_type: dict_type.to_string(),
+            css_class: None,
+            list_class: None,
+            is_default: is_default.map(str::to_string),
+            status: Some("0".to_string()),
+            remark: remark.map(str::to_string),
+        }
+    }
+
+    /// b555：add_dict_type 未传 status 时必须落列默认语义 "0"，而不是显式 NULL。
+    /// 显式 NULL 会绕过 DDL 默认值，导致按 status='0' 过滤时新建类型隐身。
+    #[tokio::test]
+    async fn add_dict_type_defaults_omitted_status_to_enabled() {
+        let db = migrated_db().await.expect("迁移后的临时库");
+        let svc = make_service(&db);
+        let created = svc
+            .add_dict_type(type_add_dto("b555_status_default", None), "admin", 0)
+            .await
+            .expect("新增字典类型应成功");
+        assert_eq!(
+            created.status.as_deref(),
+            Some("0"),
+            "未传 status 必须落默认启用 0，不得为 NULL；实际: {:?}",
+            created.status
+        );
+    }
+
+    /// b555：edit_dict_type 未传 remark 时保持原备注，显式传空串才清空。
+    #[tokio::test]
+    async fn edit_dict_type_preserves_remark_when_omitted() {
+        let db = migrated_db().await.expect("迁移后的临时库");
+        let svc = make_service(&db);
+        let created = svc
+            .add_dict_type(
+                type_add_dto("b555_type_remark", Some("keep-type-remark")),
+                "admin",
+                0,
+            )
+            .await
+            .expect("新增字典类型应成功");
+
+        let edited = svc
+            .edit_dict_type(
+                DictTypeEditDto {
+                    dict_id: created.dict_id,
+                    dict_name: "改名后的字典类型".to_string(),
+                    dict_type: "b555_type_remark".to_string(),
+                    status: None,
+                    remark: None,
+                },
+                "admin",
+                0,
+            )
+            .await
+            .expect("编辑字典类型应成功");
+        assert_eq!(
+            edited.remark.as_deref(),
+            Some("keep-type-remark"),
+            "部分更新未传 remark 不得把原备注置空"
+        );
+        assert_eq!(
+            edited.status.as_deref(),
+            Some("0"),
+            "未传 status 应保持现值"
+        );
+
+        let cleared = svc
+            .edit_dict_type(
+                DictTypeEditDto {
+                    dict_id: created.dict_id,
+                    dict_name: "改名后的字典类型".to_string(),
+                    dict_type: "b555_type_remark".to_string(),
+                    status: None,
+                    remark: Some(String::new()),
+                },
+                "admin",
+                0,
+            )
+            .await
+            .expect("显式空串清空备注应成功");
+        assert_eq!(
+            cleared.remark.as_deref(),
+            Some(""),
+            "显式传空串应可清空备注"
+        );
+    }
+
+    /// b555：edit_dict_data 未传 remark 时保持原备注，其余部分更新字段口径不变。
+    #[tokio::test]
+    async fn edit_dict_data_preserves_remark_when_omitted() {
+        let db = migrated_db().await.expect("迁移后的临时库");
+        let svc = make_service(&db);
+        let dict_type = "b555_data_remark";
+        svc.add_dict_type(type_add_dto(dict_type, None), "admin", 0)
+            .await
+            .expect("新增字典类型应成功");
+        let created = svc
+            .add_dict_data(
+                data_add_dto(dict_type, Some("keep-data-remark"), Some("Y")),
+                "admin",
+                0,
+            )
+            .await
+            .expect("新增字典数据应成功");
+
+        let edited = svc
+            .edit_dict_data(
+                DictDataEditDto {
+                    dict_code: created.dict_code,
+                    dict_sort: Some(2),
+                    dict_label: "是（改）".to_string(),
+                    dict_label_en: Some("Yes".to_string()),
+                    dict_value: "Y".to_string(),
+                    dict_type: dict_type.to_string(),
+                    css_class: None,
+                    list_class: None,
+                    is_default: None,
+                    status: None,
+                    remark: None,
+                },
+                "admin",
+                0,
+            )
+            .await
+            .expect("编辑字典数据应成功");
+        assert_eq!(
+            edited.remark.as_deref(),
+            Some("keep-data-remark"),
+            "部分更新未传 remark 不得把原备注置空"
+        );
+        assert_eq!(
+            edited.is_default.as_deref(),
+            Some("Y"),
+            "未传 is_default 应保持现值"
+        );
+        assert_eq!(
+            edited.status.as_deref(),
+            Some("0"),
+            "未传 status 应保持现值"
+        );
+    }
+
+    /// b555：is_default 是 char(1) 的 Y/N 列，新增/编辑都必须拒绝越界值，
+    /// 而不是在 SQLite 照存、严格方言上 500。
+    #[tokio::test]
+    async fn dict_data_rejects_invalid_is_default_on_add_and_edit() {
+        let db = migrated_db().await.expect("迁移后的临时库");
+        let svc = make_service(&db);
+        let dict_type = "b555_data_flag";
+        svc.add_dict_type(type_add_dto(dict_type, None), "admin", 0)
+            .await
+            .expect("新增字典类型应成功");
+
+        let err = svc
+            .add_dict_data(data_add_dto(dict_type, None, Some("YES")), "admin", 0)
+            .await
+            .expect_err("is_default=YES 必须拒绝");
+        assert_eq!(err.code, 400, "越界 is_default 应为 400: {err}");
+        assert!(err.message.contains("is_default"), "错误应点名字段: {err}");
+
+        let created = svc
+            .add_dict_data(data_add_dto(dict_type, None, Some("Y")), "admin", 0)
+            .await
+            .expect("合法 is_default=Y 应成功");
+        let err = svc
+            .edit_dict_data(
+                DictDataEditDto {
+                    dict_code: created.dict_code,
+                    dict_sort: Some(1),
+                    dict_label: "是".to_string(),
+                    dict_label_en: Some("Yes".to_string()),
+                    dict_value: "Y".to_string(),
+                    dict_type: dict_type.to_string(),
+                    css_class: None,
+                    list_class: None,
+                    is_default: Some("true".to_string()),
+                    status: None,
+                    remark: None,
+                },
+                "admin",
+                0,
+            )
+            .await
+            .expect_err("is_default=true 必须拒绝");
+        assert_eq!(err.code, 400, "越界 is_default 应为 400: {err}");
+        assert!(err.message.contains("is_default"), "错误应点名字段: {err}");
     }
 }
