@@ -12,7 +12,7 @@
 //! - 截断时设置 `X-Export-Truncated` 响应头（N5）
 
 use std::borrow::Cow;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
@@ -124,6 +124,74 @@ fn import_cell_to_string(d: &calamine::Data) -> String {
 /// 错误文案给出上限，调用方据此拆分文件。
 pub const MAX_IMPORT_ROWS: usize = 10_000;
 
+/// 导入 xlsx 的列跨度硬顶（含稀疏空洞；模板仅 7 列，256 列已足够宽松）。
+///
+/// 旧实现用 `Range::from_sparse` 按 `max_col - min_col + 1` 一次性铺平矩形，
+/// 一个位于 XFD 列的空值/错误值单元格就能让单行矩阵膨胀到 16384 列。
+pub const MAX_IMPORT_COLUMNS: usize = 256;
+
+/// xlsx 压缩包预检：条目数 / 解压后总字节 / 单条目字节上限。
+///
+/// b551：`Xlsx::new` 在流式读取工作表之前就会解压共享字符串、样式等条目；
+/// 上传层 5 MiB 只限制压缩包体积，Zip bomb 可在 `Xlsx::new` 阶段展开数 GB。
+/// 预检按实际读出的字节计数（不信任中央目录声明），在交给 calamine 前先封顶。
+const XLSX_PREFLIGHT_MAX_ENTRIES: usize = 512;
+const XLSX_PREFLIGHT_MAX_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+const XLSX_PREFLIGHT_MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+
+fn xlsx_parse_error(e: impl std::fmt::Display) -> AppError {
+    AppError::bad_request(&crate::tr!("error.excel.import_parse_failed", e = e))
+}
+
+fn xlsx_content_too_large_error() -> AppError {
+    AppError::bad_request(&crate::tr!(
+        "error.excel.content_too_large",
+        max_mb = XLSX_PREFLIGHT_MAX_TOTAL_BYTES / (1024 * 1024)
+    ))
+}
+
+fn preflight_xlsx_archive_with_limits(
+    bytes: &[u8],
+    max_entries: usize,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<(), AppError> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(xlsx_parse_error)?;
+    if archive.len() > max_entries {
+        return Err(xlsx_content_too_large_error());
+    }
+    let mut total: u64 = 0;
+    let mut buf = [0u8; 32 * 1024];
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(xlsx_parse_error)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let mut entry_bytes: u64 = 0;
+        loop {
+            let read = entry.read(&mut buf).map_err(xlsx_parse_error)?;
+            if read == 0 {
+                break;
+            }
+            entry_bytes = entry_bytes.saturating_add(read as u64);
+            total = total.saturating_add(read as u64);
+            if entry_bytes > max_entry_bytes || total > max_total_bytes {
+                return Err(xlsx_content_too_large_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn preflight_xlsx_archive(bytes: &[u8]) -> Result<(), AppError> {
+    preflight_xlsx_archive_with_limits(
+        bytes,
+        XLSX_PREFLIGHT_MAX_ENTRIES,
+        XLSX_PREFLIGHT_MAX_ENTRY_BYTES,
+        XLSX_PREFLIGHT_MAX_TOTAL_BYTES,
+    )
+}
+
 /// 读取 xlsx 字节，返回首个工作表的行矩阵（每行是字符串化后的单元格列表）
 ///
 /// - 仅支持 `.xlsx`（OLE/宏/旧版 xls 不做支持，前端已限制扩展名）
@@ -133,29 +201,66 @@ pub fn read_xlsx_rows(bytes: &[u8]) -> Result<Vec<Vec<String>>, AppError> {
     read_xlsx_rows_limited(bytes, MAX_IMPORT_ROWS)
 }
 
-/// [`read_xlsx_rows`] 的限量版本：超过 `max_rows` 立即 400（不把整表读进内存）。
+/// [`read_xlsx_rows`] 的限量版本：超过 `max_rows` 或列跨度超过
+/// [`MAX_IMPORT_COLUMNS`] 立即 400（不把整表铺平进内存）。
 ///
-/// 逐行 `take` 而不是"先 collect 再判长度"——后者在最坏输入上已经付过内存代价。
+/// b551：原实现先用 `worksheet_range` 物化整张表，再逐行 `take` 判长度——
+/// 行数硬顶在"物化之后"才生效，10 万/百万行的稀疏行或超宽列已先付出内存代价。
+/// 现在改用 `worksheet_cells_reader` 流式逐格读取：一旦行/列跨度越界立即返回，
+/// 且预检 xlsx 压缩包解压体量，避免在 `Xlsx::new` 读共享字符串阶段被 Zip bomb 拖垮。
 pub fn read_xlsx_rows_limited(bytes: &[u8], max_rows: usize) -> Result<Vec<Vec<String>>, AppError> {
-    let mut workbook = Xlsx::new(Cursor::new(bytes)).map_err(|e| {
-        AppError::bad_request(&crate::tr!("error.excel.import_parse_failed", e = e))
-    })?;
+    preflight_xlsx_archive(bytes)?;
+    let mut workbook = Xlsx::new(Cursor::new(bytes)).map_err(xlsx_parse_error)?;
     let sheet_name = workbook.sheet_names().first().cloned().unwrap_or_default();
     if sheet_name.is_empty() {
         return Ok(Vec::new());
     }
-    let range = workbook.worksheet_range(&sheet_name).map_err(|e| {
-        AppError::bad_request(&crate::tr!("error.excel.import_parse_failed", e = e))
-    })?;
-    let mut out: Vec<Vec<String>> = Vec::new();
-    for row in range.rows() {
-        if out.len() >= max_rows {
+    let mut reader = workbook
+        .worksheet_cells_reader(&sheet_name)
+        .map_err(xlsx_parse_error)?;
+    let mut cells: Vec<(u32, u32, String)> = Vec::new();
+    let mut bounds: Option<(u32, u32, u32, u32)> = None;
+    while let Some(cell) = reader.next_cell().map_err(xlsx_parse_error)? {
+        let data_ref = cell.get_value();
+        if matches!(data_ref, calamine::DataRef::Empty) {
+            continue;
+        }
+        let (row, col) = cell.get_position();
+        let (min_row, min_col, max_row, max_col) = match bounds {
+            Some((min_row, min_col, max_row, max_col)) => (
+                min_row.min(row),
+                min_col.min(col),
+                max_row.max(row),
+                max_col.max(col),
+            ),
+            None => (row, col, row, col),
+        };
+        let row_span = (max_row - min_row) as usize + 1;
+        if row_span > max_rows {
             return Err(AppError::bad_request(&crate::tr!(
                 "error.excel.too_many_rows",
                 max = max_rows
             )));
         }
-        out.push(row.iter().map(import_cell_to_string).collect());
+        let col_span = (max_col - min_col) as usize + 1;
+        if col_span > MAX_IMPORT_COLUMNS {
+            return Err(AppError::bad_request(&crate::tr!(
+                "error.excel.too_many_columns",
+                max = MAX_IMPORT_COLUMNS
+            )));
+        }
+        bounds = Some((min_row, min_col, max_row, max_col));
+        let data: calamine::Data = data_ref.clone().into();
+        cells.push((row, col, import_cell_to_string(&data)));
+    }
+    let Some((min_row, min_col, max_row, max_col)) = bounds else {
+        return Ok(Vec::new());
+    };
+    let row_count = (max_row - min_row) as usize + 1;
+    let col_count = (max_col - min_col) as usize + 1;
+    let mut out = vec![vec![String::new(); col_count]; row_count];
+    for (row, col, text) in cells {
+        out[(row - min_row) as usize][(col - min_col) as usize] = text;
     }
     Ok(out)
 }
@@ -903,6 +1008,91 @@ mod tests {
         );
         // 默认入口沿用同一个上限常量
         assert_eq!(MAX_IMPORT_ROWS, 10_000);
+    }
+
+    #[test]
+    fn read_xlsx_rows_limited_rejects_sparse_row_and_column_spans() {
+        // 稀疏超大行: 只有 2 个非空单元格，但跨 50 万行。流式读取在第二个单元格处
+        // 就拒绝，不得先按行跨度铺平整张表。
+        let mut wb = Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.write_string(0, 0, "a").expect("写夹具失败");
+        ws.write_string(500_000, 0, "b").expect("写夹具失败");
+        let bytes = wb.save_to_buffer().expect("保存夹具失败");
+        let err = read_xlsx_rows_limited(&bytes, 10).expect_err("稀疏跨行必须按行数上限拒绝");
+        assert_eq!(err.code, 400);
+        assert!(err.message.contains("10"), "{}", err.message);
+
+        // 稀疏超大列: 300 列跨度超过 MAX_IMPORT_COLUMNS=256。
+        let mut wb = Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.write_string(0, 0, "a").expect("写夹具失败");
+        ws.write_string(0, 300, "far").expect("写夹具失败");
+        let bytes = wb.save_to_buffer().expect("保存夹具失败");
+        assert_eq!(MAX_IMPORT_COLUMNS, 256);
+        let err = read_xlsx_rows_limited(&bytes, 10).expect_err("超宽列跨度必须拒绝");
+        assert_eq!(err.code, 400);
+        assert!(err.message.contains("256"), "{}", err.message);
+    }
+
+    #[test]
+    fn read_xlsx_rows_materializes_bounding_box_like_range() {
+        let mut wb = Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.write_string(0, 1, "A").expect("写夹具失败");
+        ws.write_string(2, 0, "B").expect("写夹具失败");
+        let bytes = wb.save_to_buffer().expect("保存夹具失败");
+        let rows = read_xlsx_rows(&bytes).expect("回读失败");
+        assert_eq!(
+            rows,
+            vec![
+                vec!["".to_string(), "A".to_string()],
+                vec!["".to_string(), "".to_string()],
+                vec!["B".to_string(), "".to_string()],
+            ],
+            "空白行与矩形补空必须与旧 Range 视图一致"
+        );
+    }
+
+    #[test]
+    fn xlsx_preflight_rejects_zip_budget_before_calamine() {
+        let columns = vec![ImportColumn {
+            header: ("用户名", "Username"),
+            sample: "admin",
+            width: 20.0,
+        }];
+        let bytes = build_import_template_bytes("导入用户", &columns, true).expect("模板生成失败");
+        // 合法模板在生产限额下必须通过预检
+        assert!(preflight_xlsx_archive(&bytes).is_ok());
+        // 压到极小体量上限或 0 条目上限 → 400 content_too_large，而不是交给 calamine 展开
+        let by_total = preflight_xlsx_archive_with_limits(&bytes, 512, u64::MAX, 16).unwrap_err();
+        assert_eq!(by_total.code, 400);
+        assert!(by_total.message.contains("MiB"), "{}", by_total.message);
+        let by_entries =
+            preflight_xlsx_archive_with_limits(&bytes, 0, u64::MAX, u64::MAX).unwrap_err();
+        assert_eq!(by_entries.code, 400);
+        // 非法 zip 字节仍稳定返回 400 解析失败，不 panic
+        let malformed = preflight_xlsx_archive(b"not a zip").unwrap_err();
+        assert_eq!(malformed.code, 400);
+    }
+
+    /// b551 形状锁：生产路径必须走流式读取 + 压缩包预检，不能回退到整表 `worksheet_range`。
+    #[test]
+    fn read_xlsx_rows_limited_is_wired_to_streaming_reader_and_preflight() {
+        let src = include_str!("excel.rs");
+        let prod = crate::common::prod_scan::cut_at_test_attr(src);
+        assert!(
+            prod.contains("preflight_xlsx_archive(bytes)?;"),
+            "生产路径必须先做 zip 预检"
+        );
+        assert!(
+            prod.contains("worksheet_cells_reader(&sheet_name)"),
+            "生产路径必须使用流式 cell reader"
+        );
+        assert!(
+            prod.contains("reader.next_cell()"),
+            "生产路径必须逐格拉取并及时按行/列跨度拒绝"
+        );
     }
 
     // ---------- 导入模板（B3） ----------

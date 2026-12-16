@@ -872,8 +872,16 @@ impl JobScheduler {
                     };
                     let ttl = config.upload.chunk_session_ttl_secs;
                     let stale_after = std::time::Duration::from_secs(ttl + 600);
-                    let root =
-                        crate::common::upload::resolve_upload_root_async(&config.upload).await;
+                    // b551：common_dir / avatar_dir 可能分属不同父目录或盘符。分片暂存区
+                    // 只建在主根（common_dir 派生的根）下；`.tmp` 清扫必须遍历全部配置根，
+                    // 否则另一个上传树里的孤儿永远没人清。
+                    let roots =
+                        crate::common::upload::resolve_upload_roots_async(&config.upload).await;
+                    let primary_root = roots
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| std::path::PathBuf::from("uploads"));
+                    let sweep_roots = roots.clone();
                     // b71：目录扫描/删除为阻塞 fs（read_dir/remove_dir_all），慢盘或大目录时
                     // 会阻塞 Tokio worker——包 spawn_blocking（与 monitor_log_handler 同模式）
                     //
@@ -888,19 +896,25 @@ impl JobScheduler {
                     // 现在全部走 `common::upload_chunk::sweep_stale_chunk_dirs` 单一实现，
                     // 根目录路径也由同一模块的 `chunks_root` 给（不在这里重复一份字面量）。
                     let sweep = tokio::task::spawn_blocking(move || {
+                        let now = std::time::SystemTime::now();
                         let chunk = crate::common::upload_chunk::sweep_stale_chunk_dirs(
-                            &root,
+                            &primary_root,
                             stale_after,
-                            std::time::SystemTime::now(),
+                            now,
                         );
                         // b324（可靠性深审 P2）：同轮追加 `.tmp` 孤儿文件清扫——
                         // atomic_write 在进程硬杀（SIGKILL/OOM/断电）时残留在**最终对象
                         // 目录**的临时文件，分片区的目录级扫描碰不到它们（立案见 TmpSweep）。
-                        let tmp = crate::common::upload_chunk::sweep_stale_tmp_files(
-                            &root,
-                            std::time::Duration::from_secs(TMP_SWEEP_STALE_AFTER_SECS),
-                            std::time::SystemTime::now(),
-                        );
+                        let tmp_stale = std::time::Duration::from_secs(TMP_SWEEP_STALE_AFTER_SECS);
+                        let tmp_sweeps: Vec<_> = sweep_roots
+                            .iter()
+                            .map(|root| {
+                                crate::common::upload_chunk::sweep_stale_tmp_files(
+                                    root, tmp_stale, now,
+                                )
+                            })
+                            .collect();
+                        let tmp = crate::common::upload_chunk::TmpSweep::combine(&tmp_sweeps);
                         (chunk, tmp)
                     })
                     .await;

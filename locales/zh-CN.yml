@@ -453,7 +453,9 @@ error:
     data_write_failed: 写入数据失败
     generate_failed: 生成 Excel 失败
     import_parse_failed: 解析 Excel 文件失败：%{e}，请使用下载的模板填写，勿改动表头
+    content_too_large: "Excel 文件解压后内容超过 %{max_mb} MiB 或压缩包结构异常，请精简后重试"
     too_many_rows: "单个文件最多 %{max} 行（含表头），请拆分后再导入"
+    too_many_columns: "单个文件最多 %{max} 列，请精简后再导入"
   ip_location:
     source_invalid: 更新源必须为 maxmind 或 p3terx
     unknown_source_type: "未知的更新源类型: %{s}"

@@ -439,7 +439,9 @@ error:
     data_write_failed: Failed to write data
     generate_failed: Failed to generate Excel
     import_parse_failed: "Failed to parse Excel file: %{e}. Please fill in the downloaded template and keep the header row unchanged"
+    content_too_large: "The decompressed Excel content exceeds %{max_mb} MiB or the archive is malformed; simplify the file and retry"
     too_many_rows: "A single file may contain at most %{max} rows (header included); split the file and retry"
+    too_many_columns: "A single file may contain at most %{max} columns; simplify the file and retry"
   ip_location:
     source_invalid: Update source must be maxmind or p3terx
     unknown_source_type: "Unknown update source type: %{s}"

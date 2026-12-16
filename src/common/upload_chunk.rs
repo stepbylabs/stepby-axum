@@ -811,6 +811,30 @@ impl TmpSweep {
             || self.root == DirRead::Unreadable
     }
 
+    /// 合并多棵上传根（`common_dir` / `avatar_dir` 父目录不同时）的清扫结果。
+    ///
+    /// 计数字段逐项求和；根状态取最需要关注的一档：任一 `Unreadable` ⇒ `Unreadable`，
+    /// 否则任一 `Listed` ⇒ `Listed`，全部 `Absent` 才返回 `Absent`，保证
+    /// `needs_attention()` 不会因为第二个根读不出来而被第一个根的成功掩盖。
+    pub fn combine(sweeps: &[TmpSweep]) -> Self {
+        let mut out = Self::new();
+        out.root = if sweeps.iter().any(|s| s.root == DirRead::Unreadable) {
+            DirRead::Unreadable
+        } else if sweeps.iter().any(|s| s.root == DirRead::Listed) {
+            DirRead::Listed
+        } else {
+            DirRead::Absent
+        };
+        for s in sweeps {
+            out.removed += s.removed;
+            out.remove_failed += s.remove_failed;
+            out.mtime_unknown += s.mtime_unknown;
+            out.unreadable_dirs += s.unreadable_dirs;
+            out.entry_errors += s.entry_errors;
+        }
+        out
+    }
+
     /// 一句自足的结论（不含路径）：供 WARN/INFO 直接打出。
     pub fn detail(&self) -> String {
         let root = match self.root {
@@ -1461,6 +1485,46 @@ mod tests {
             !sweep.needs_attention(),
             "Absent 是常态不是缺陷：{}",
             sweep.detail()
+        );
+    }
+
+    #[test]
+    fn tmp_sweep_combine_sums_counters_and_keeps_worst_root_state() {
+        let tmp = ScratchRoot::new("b551_tmpsweep_combine");
+        let now = std::time::SystemTime::now();
+        let old = tmp.0.join(".combine.1.1.tmp");
+        std::fs::write(&old, b"x").expect("写夹具失败");
+        set_file_mtime(&old, now - std::time::Duration::from_secs(3600));
+        let listed = sweep_stale_tmp_files(&tmp.0, std::time::Duration::from_secs(600), now);
+        let absent = sweep_stale_tmp_files(
+            &tmp.0.join("missing_root"),
+            std::time::Duration::from_secs(600),
+            now,
+        );
+        assert_eq!(listed.root, DirRead::Listed);
+        assert_eq!(absent.root, DirRead::Absent);
+        let merged = TmpSweep::combine(&[listed, absent]);
+        assert_eq!(merged.removed, 1, "两棵树的删除数必须求和: {merged:?}");
+        assert_eq!(merged.root, DirRead::Listed, "{merged:?}");
+        assert!(!merged.needs_attention(), "{}", merged.detail());
+
+        let mut unreadable = TmpSweep::new();
+        unreadable.root = DirRead::Unreadable;
+        unreadable.remove_failed = 2;
+        unreadable.unreadable_dirs = 3;
+        let mut counted = TmpSweep::new();
+        counted.root = DirRead::Listed;
+        counted.mtime_unknown = 4;
+        counted.entry_errors = 5;
+        let bad = TmpSweep::combine(&[counted, unreadable]);
+        assert_eq!(bad.root, DirRead::Unreadable, "任一不可读必须覆盖为不可读");
+        assert_eq!(bad.remove_failed, 2);
+        assert_eq!(bad.unreadable_dirs, 3);
+        assert_eq!(bad.mtime_unknown, 4);
+        assert_eq!(bad.entry_errors, 5);
+        assert!(
+            bad.needs_attention(),
+            "不可读根不得被另一颗根的 Listed 掩盖"
         );
     }
 

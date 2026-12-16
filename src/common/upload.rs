@@ -119,13 +119,38 @@ fn upload_root_candidates(root: &std::path::Path) -> Vec<PathBuf> {
     candidates
 }
 
-/// 从 `UploadConfig` 派生上传根目录（取 `avatar_dir` 的父目录，缺省 `"uploads"`）。
-fn configured_upload_root(upload_config: &crate::config::UploadConfig) -> PathBuf {
-    let avatar_dir = PathBuf::from(&upload_config.avatar_dir);
-    avatar_dir
-        .parent()
+/// 单个上传目录配置（如 `uploads/file` 或 `/data/stepby/file`）对应的根目录。
+///
+/// 取父目录：`uploads/avatar` → `uploads`，`/data/file` → `/data`。
+/// 单段相对路径（`Path::parent()` 返回 `Some("")`）保持空根，经候选逻辑解析为 CWD，
+/// 与 [`resolve_upload_dir`] 的落盘位置一致；空配置才回落到 `"uploads"`。
+fn configured_root_for_dir(dir: &str) -> PathBuf {
+    let path = PathBuf::from(dir);
+    path.parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("uploads"))
+}
+
+/// 从 `UploadConfig` 派生所有需要关注的根目录候选。
+///
+/// 顺序固定：`common_dir` 在前（分片合并最终落通用目录，暂存区也应与它同根），
+/// `avatar_dir` 在后；两个配置共用同一父目录时去重。
+///
+/// b551：旧实现只取 `avatar_dir` 父目录。配置 `common_dir` 与 `avatar_dir` 分属不同
+/// 父目录/盘符时，分片暂存区会跟着头像目录走，而 `.tmp` 清扫只扫头像根，
+/// 通用文件树里的孤儿无人清理。两处必须同时进入根集合。
+fn configured_upload_roots(upload_config: &crate::config::UploadConfig) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for dir in [&upload_config.common_dir, &upload_config.avatar_dir] {
+        let root = configured_root_for_dir(dir);
+        if !roots.iter().any(|existing| existing == &root) {
+            roots.push(root);
+        }
+    }
+    if roots.is_empty() {
+        roots.push(PathBuf::from("uploads"));
+    }
+    roots
 }
 
 /// 解析上传文件根目录为绝对路径
@@ -142,8 +167,24 @@ fn configured_upload_root(upload_config: &crate::config::UploadConfig) -> PathBu
 /// 当后端从 `target/debug/stepby-axum.exe` 启动且 CWD 不是 `stepby-axum/` 时，
 /// 相对路径无法定位到实际的 `uploads/` 目录。
 pub fn resolve_upload_root(upload_config: &crate::config::UploadConfig) -> PathBuf {
-    let root = configured_upload_root(upload_config);
+    resolve_upload_root_from(configured_root_for_dir(&upload_config.common_dir))
+}
 
+/// 解析 `UploadConfig` 声明的全部上传根目录（`common_dir` 在前、`avatar_dir` 在后，去重）。
+///
+/// 供清扫器同时覆盖通用文件树与头像树；两目录同父时只返回一项。
+pub fn resolve_upload_roots(upload_config: &crate::config::UploadConfig) -> Vec<PathBuf> {
+    let mut resolved: Vec<PathBuf> = Vec::new();
+    for root in configured_upload_roots(upload_config) {
+        let path = resolve_upload_root_from(root);
+        if !resolved.iter().any(|existing| existing == &path) {
+            resolved.push(path);
+        }
+    }
+    resolved
+}
+
+fn resolve_upload_root_from(root: PathBuf) -> PathBuf {
     if root.is_absolute() {
         return root;
     }
@@ -180,9 +221,31 @@ pub fn resolve_upload_root(upload_config: &crate::config::UploadConfig) -> PathB
 /// `resolve_upload_dir("uploads")`：后者在 "exe 与 uploads 同目录、CWD 在别处" 或
 /// `upload.avatar_dir` / `upload.common_dir` 配成自定义绝对目录时，会解析到 CWD 下的
 /// 无关目录——分片暂存落到错误磁盘、最终对象目录里的 `.tmp` 孤儿无人清扫。
+///
+/// b551：主根改为由 `common_dir` 派生（分片合并的最终落点），与 `avatar_dir`
+/// 并非同一父目录时不再被头像目录带偏。
 pub async fn resolve_upload_root_async(upload_config: &crate::config::UploadConfig) -> PathBuf {
-    let root = configured_upload_root(upload_config);
+    resolve_upload_root_async_from(configured_root_for_dir(&upload_config.common_dir)).await
+}
 
+/// 异步解析全部上传根目录（`common_dir` 在前、`avatar_dir` 在后，去重）。
+///
+/// 清扫任务必须遍历全部根：两个配置目录分属不同父目录/盘符时，只扫一个根
+/// 会让另一个树里的 `.tmp` 孤儿永久残留。
+pub async fn resolve_upload_roots_async(
+    upload_config: &crate::config::UploadConfig,
+) -> Vec<PathBuf> {
+    let mut resolved: Vec<PathBuf> = Vec::new();
+    for root in configured_upload_roots(upload_config) {
+        let path = resolve_upload_root_async_from(root).await;
+        if !resolved.iter().any(|existing| existing == &path) {
+            resolved.push(path);
+        }
+    }
+    resolved
+}
+
+async fn resolve_upload_root_async_from(root: PathBuf) -> PathBuf {
     if root.is_absolute() {
         return root;
     }
@@ -836,8 +899,13 @@ mod tests {
 
     #[test]
     fn resolve_upload_root_absolute_path_passes_through() {
-        // 绝对 avatar_dir：取父目录后 is_absolute 直接返回，不触碰文件系统
+        // 绝对 common_dir：取父目录后 is_absolute 直接返回，不触碰文件系统
         let cfg = UploadConfig {
+            common_dir: if cfg!(windows) {
+                r"C:\stepby\uploads\file".to_string()
+            } else {
+                "/srv/stepby/uploads/file".to_string()
+            },
             avatar_dir: if cfg!(windows) {
                 r"C:\stepby\uploads\avatar".to_string()
             } else {
@@ -847,10 +915,59 @@ mod tests {
         };
         let root = resolve_upload_root(&cfg);
         assert!(root.is_absolute(), "应返回绝对路径: {root:?}");
-        let expected = std::path::Path::new(&cfg.avatar_dir)
+        let expected = std::path::Path::new(&cfg.common_dir)
             .parent()
             .expect("有父目录");
         assert_eq!(root, expected);
+    }
+
+    /// b551：主根跟随 `common_dir`（分片合并落点），不是只看 `avatar_dir`。
+    #[tokio::test]
+    async fn resolve_upload_roots_covers_both_configured_trees_and_dedupes() {
+        let distinct = UploadConfig {
+            common_dir: if cfg!(windows) {
+                r"C:\stepby\common\file".to_string()
+            } else {
+                "/srv/stepby/common/file".to_string()
+            },
+            avatar_dir: if cfg!(windows) {
+                r"D:\stepby\avatar\upload".to_string()
+            } else {
+                "/mnt/stepby/avatar/upload".to_string()
+            },
+            ..Default::default()
+        };
+        let expected = vec![
+            std::path::Path::new(&distinct.common_dir)
+                .parent()
+                .expect("common 有父目录")
+                .to_path_buf(),
+            std::path::Path::new(&distinct.avatar_dir)
+                .parent()
+                .expect("avatar 有父目录")
+                .to_path_buf(),
+        ];
+        assert_eq!(resolve_upload_roots(&distinct), expected);
+        assert_eq!(resolve_upload_roots_async(&distinct).await, expected);
+        assert_eq!(resolve_upload_root(&distinct), expected[0]);
+        assert_eq!(resolve_upload_root_async(&distinct).await, expected[0]);
+
+        let same_parent = UploadConfig {
+            common_dir: if cfg!(windows) {
+                r"C:\stepby\uploads\file".to_string()
+            } else {
+                "/srv/stepby/uploads/file".to_string()
+            },
+            avatar_dir: if cfg!(windows) {
+                r"C:\stepby\uploads\avatar".to_string()
+            } else {
+                "/srv/stepby/uploads/avatar".to_string()
+            },
+            ..Default::default()
+        };
+        let roots = resolve_upload_roots(&same_parent);
+        assert_eq!(roots.len(), 1, "同父目录必须去重");
+        assert_eq!(resolve_upload_roots_async(&same_parent).await, roots);
     }
 
     #[tokio::test]
@@ -867,6 +984,11 @@ mod tests {
     #[tokio::test]
     async fn resolve_upload_root_async_uses_configured_parent() {
         let cfg = UploadConfig {
+            common_dir: if cfg!(windows) {
+                r"C:\stepby\uploads\file".to_string()
+            } else {
+                "/srv/stepby/uploads/file".to_string()
+            },
             avatar_dir: if cfg!(windows) {
                 r"C:\stepby\uploads\avatar".to_string()
             } else {
@@ -877,7 +999,7 @@ mod tests {
         let root = resolve_upload_root_async(&cfg).await;
         assert_eq!(
             root,
-            std::path::Path::new(&cfg.avatar_dir)
+            std::path::Path::new(&cfg.common_dir)
                 .parent()
                 .expect("有父目录")
         );
@@ -903,7 +1025,14 @@ mod tests {
         );
         let scheduler = crate::common::prod_scan::prod_file("src/scheduler/mod.rs", &scan).text();
         assert!(!scheduler.contains("resolve_upload_dir(\"uploads\")"));
-        assert!(scheduler.contains("resolve_upload_root_async(&config.upload)"));
+        assert!(
+            scheduler.contains("resolve_upload_roots_async(&config.upload)"),
+            "定时清扫必须解析全部配置根（common/avatar 分属不同父目录时都要扫）"
+        );
+        assert!(
+            scheduler.contains("TmpSweep::combine("),
+            "多根 .tmp 清扫结果必须合并后统一上报告警"
+        );
     }
 
     // ---------- write_upload_file ----------

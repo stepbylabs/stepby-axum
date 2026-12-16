@@ -161,7 +161,7 @@ pub use page::PageDomain;
 pub use response::{AjaxResult, TableDataInfo, TreeSelectVo};
 pub use upload::{
     delete_upload_file, gen_uuid_filename, resolve_kind_dir, resolve_upload_dir,
-    resolve_upload_root, write_upload_file,
+    resolve_upload_root, resolve_upload_roots, resolve_upload_roots_async, write_upload_file,
 };
 
 /// 为实现了 `Serialize` 的类型自动实现 `IntoResponse`，
