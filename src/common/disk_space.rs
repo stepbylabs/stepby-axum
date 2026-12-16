@@ -144,7 +144,17 @@ fn mount_key(p: &Path) -> String {
     let s = p
         .to_string_lossy()
         .replace('/', std::path::MAIN_SEPARATOR_STR);
-    let s = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+    // Windows verbatim UNC 前缀 `\\?\UNC\server\share` 的正文是 `\\server\share`；
+    // 只剥 `\\?\` 会留下 `UNC\server\share`，与 sysinfo 的 UNC 挂载点 `\\server\share`
+    // 永不前缀匹配 ⇒ 网络共享目录上的备份余量检查静默 fail-open。
+    let s = if let Some(rest) = s
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| s.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{rest}")
+    } else {
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    };
     #[cfg(windows)]
     {
         s.to_lowercase()
@@ -157,7 +167,7 @@ fn mount_key(p: &Path) -> String {
 
 /// 人类可读的字节数（错误文案用；与前端 `formatFileSize` 同口径的十进制换算足够）。
 pub fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    const UNITS: [&str; 7] = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
     let mut v = bytes as f64;
     let mut i = 0;
     while v >= 1024.0 && i + 1 < UNITS.len() {
@@ -229,6 +239,29 @@ mod tests {
         assert_eq!(human_bytes(1023), "1023 B");
         assert_eq!(human_bytes(1536), "1.5 KB");
         assert_eq!(human_bytes(3 * 1024 * 1024 * 1024), "3.0 GB");
+        // 大容量监控/备份余量文案：单位表覆盖到 EB，避免在 TB 上溢出成超大数值
+        assert_eq!(human_bytes(1u64 << 40), "1.0 TB");
+        assert_eq!(human_bytes(1u64 << 50), "1.0 PB");
+        assert_eq!(human_bytes(1u64 << 60), "1.0 EB");
+        assert_eq!(human_bytes(u64::MAX), "16.0 EB");
+    }
+
+    /// b540：Windows canonicalize 返回的 verbatim UNC 前缀必须折叠回 `\\server\share`，
+    /// 否则与 sysinfo 的挂载点前缀不匹配，网络共享备份余量检查静默 fail-open。
+    #[cfg(windows)]
+    #[test]
+    fn mount_key_normalizes_windows_verbatim_unc_paths() {
+        let probe = mount_key(Path::new(r"\\?\UNC\Server\Share\backups"));
+        let mount = mount_key(Path::new(r"\\server\share"));
+        assert_eq!(probe, r"\\server\share\backups");
+        assert_eq!(mount, r"\\server\share");
+        assert!(mount_prefix_matches(&probe, &mount));
+        // 盘符 verbatim 与正斜杠路径继续沿用既有归一（不能因 UNC 分支回归）
+        assert_eq!(
+            mount_key(Path::new(r"\\?\D:\Data\Backups")),
+            r"d:\data\backups"
+        );
+        assert_eq!(mount_key(Path::new(r"D:/Data/Backups")), r"d:\data\backups");
     }
 
     /// 挂载点比较键的归一（实测坑，b420 首版就踩中）
