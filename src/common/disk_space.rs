@@ -118,6 +118,12 @@ fn mount_prefix_matches(probe_key: &str, mount_key_str: &str) -> bool {
     if mount_key_str.is_empty() || !probe_key.starts_with(mount_key_str) {
         return false;
     }
+    // b532：probe 恰好等于非根挂载点本身时，旧实现只检查「前缀之后是否还有分隔符」，
+    // 长度越界判 false —— /data 被漏配到 / 的余量上（两个分区容量不同时余量闸会误放行
+    // 写满数据盘，或误拦本来够用的大盘）。相等即落在该挂载点内。
+    if probe_key == mount_key_str {
+        return true;
+    }
     if mount_key_str.ends_with(['/', '\\']) {
         return true;
     }
@@ -271,6 +277,27 @@ mod tests {
             pick_most_specific_mount("/x", vec![("/data".to_string(), 2)]),
             None
         );
+    }
+
+    /// b532：目标路径恰好就是非根挂载点本身（/data，而非 /data/backups）也必须命中
+    /// 该挂载点，否则会跌回根分区余量——两个分区容量不同时余量闸把"写满数据盘"误判为够。
+    #[test]
+    fn exact_mount_point_is_matched_and_wins_over_parent_mount() {
+        assert!(mount_prefix_matches("/data", "/data"));
+        assert!(mount_prefix_matches("/data", "/"));
+        assert!(!mount_prefix_matches("/database", "/data"));
+
+        let mounts = vec![("/".to_string(), 1), ("/data".to_string(), 2)];
+        assert_eq!(pick_most_specific_mount("/data", mounts.clone()), Some(2));
+        let reversed = vec![("/data".to_string(), 2), ("/".to_string(), 1)];
+        assert_eq!(pick_most_specific_mount("/data", reversed), Some(2));
+        // 嵌套挂载点本身同样按最长前缀取更具体的一层
+        let nested = vec![
+            ("/".to_string(), 1),
+            ("/data".to_string(), 2),
+            ("/data/backups".to_string(), 3),
+        ];
+        assert_eq!(pick_most_specific_mount("/data/backups", nested), Some(3));
     }
 
     /// 余量放大必须单调：估计越大，要求越大（`u64::MAX` 附近不得回绕成"更小"）
