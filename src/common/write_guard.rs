@@ -270,6 +270,36 @@ pub async fn acquire_report_dataset_refs(
     .await
 }
 
+/// 消息渠道-模板引用写闸（b563）：全局一把。
+///
+/// 立案：`sys_msg_channel` 与 `sys_msg_template` 通过 `channel_code` 字符串互相引用，
+/// 数据库没有外键。`delete_channel` 的占用检查在事务外，`add_template` / `edit_template`
+/// / `edit_channel` 校验渠道后各自写行——「删除方查无引用 → 提交删除」与「模板方校验渠道
+/// 存在 → 提交模板」可交错，终态留下指向已删渠道的启用模板，通知发送时静默失败。
+/// 并发重复删除也会在事务外同时通过存在性检查，写出重复 DELETE 审计。
+///
+/// 用全局一把而不是按租户/编码分片：渠道编码全局唯一，但一条渠道可同时被同租户模板
+/// 引用，改码级联还可能触碰多行；管理面写频率低，与 `report_dataset_refs_key` 同取舍。
+pub fn msg_channel_ref_key() -> String {
+    format!("{LOCK_PREFIX}msg:channel:ref")
+}
+
+/// 消息渠道-模板引用写闸 TTL：临界区含一次事务与改码级联，秒级；只兜崩溃止损。
+pub const MSG_CHANNEL_REFS_TTL_SECS: u64 = 60;
+
+/// 抢消息渠道-模板引用写闸（b563）：三档语义与 [`acquire_named_lock`] 同口径。
+pub async fn acquire_msg_channel_refs(
+    store: &Arc<dyn SharedStore>,
+) -> Result<HeldLock<dyn SharedStore>, ServiceError> {
+    acquire_named_lock(
+        store,
+        &msg_channel_ref_key(),
+        MSG_CHANNEL_REFS_TTL_SECS,
+        "消息渠道引用",
+    )
+    .await
+}
+
 /// 录制回放启动闸：按**录制**分片（`recording_id` 是全局主键，平台代管与租户自管
 /// 天然落同一条键）。互斥的是「查 running → 建任务 → 落运行行」这个决定，不是执行段——
 /// 运行行落库即释放，后续请求由 `find_running_run_of` 的 409 接管（b174 / N-172-A）。

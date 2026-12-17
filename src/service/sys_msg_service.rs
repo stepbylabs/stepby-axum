@@ -702,6 +702,9 @@ impl SysMsgService {
         operator_tid: i64,
     ) -> Result<ChannelVo, ServiceError> {
         crate::common::i18n::validate(&dto)?;
+        // b563：渠道编码全局唯一，新增与改名/删模板共用同一把消息引用闸，
+        // 把「exists_by_code 预检 → INSERT」串行化，避免并发撞唯一索引返回 500。
+        let _refs_guard = crate::common::write_guard::acquire_msg_channel_refs(&self.store).await?;
         validate_channel_type(&dto.channel_type)?;
         Self::validate_config_json(&dto.config_json)?;
 
@@ -774,6 +777,9 @@ impl SysMsgService {
         operator_tid: i64,
     ) -> Result<ChannelVo, ServiceError> {
         crate::common::i18n::validate(&dto)?;
+        // b563：渠道改名级联模板、模板改绑定渠道、渠道删除三路共享引用写闸；
+        // 读旧行与整段校验→写入都在闸内，避免留下指向已删渠道的模板引用。
+        let _refs_guard = crate::common::write_guard::acquire_msg_channel_refs(&self.store).await?;
         validate_channel_type(&dto.channel_type)?;
         Self::validate_config_json(&dto.config_json)?;
         // 显式清空声明（批次 4）：白名单校验 + 与提交值冲突检测（400），缺省为空集
@@ -923,6 +929,9 @@ impl SysMsgService {
         if channel_ids.is_empty() {
             return Ok(());
         }
+        // b563：删除渠道的占用检查、存在性检查与删除事务必须与模板写入口互斥；
+        // 否则「查无模板引用 → 模板绑定该渠道 → 删除渠道」留下悬空引用，重复删除还会双写审计。
+        let _refs_guard = crate::common::write_guard::acquire_msg_channel_refs(&self.store).await?;
         // b130：先去重保序再判缺失——`?ids=735,735` 是完全合法的幂等请求，
         // 用原始长度当分母会把它判成「不存在」并零删除（台账 b130 §1）。
         let channel_ids = crate::common::batch_ids::dedupe_preserving_order(&channel_ids);
@@ -975,7 +984,14 @@ impl SysMsgService {
             // b474：操作人带进闭包
             let operator_name = operator_name.to_string();
             Box::pin(async move {
-                repo.delete_by_ids_conn(txn, ids).await?;
+                let expected = existing.len() as u64;
+                let deleted = repo.delete_by_ids_conn(txn, ids).await?;
+                // b563：即使写闸到期或存在非服务层清理，也绝不在实际未删到全部行时写审计。
+                if deleted.rows_affected != expected {
+                    return Err(ServiceError::not_found(&crate::tr!(
+                        "error.msg.channel_not_found"
+                    )));
+                }
                 for c in &existing {
                     crate::service::sys_audit_change_service::audit_delete(
                         txn,
@@ -1185,6 +1201,8 @@ impl SysMsgService {
         operator_tid: i64,
     ) -> Result<SysMsgTemplateModel, ServiceError> {
         crate::common::i18n::validate(&dto)?;
+        // b563：模板绑定渠道的校验与写入必须与渠道删除互斥，防止校验通过后渠道被删。
+        let _refs_guard = crate::common::write_guard::acquire_msg_channel_refs(&self.store).await?;
         let channel_code = dto
             .channel_code
             .clone()
@@ -1265,6 +1283,8 @@ impl SysMsgService {
         operator_tid: i64,
     ) -> Result<SysMsgTemplateModel, ServiceError> {
         crate::common::i18n::validate(&dto)?;
+        // b563：模板可切换 channel_code，校验新渠道存在与更新必须与渠道删除互斥。
+        let _refs_guard = crate::common::write_guard::acquire_msg_channel_refs(&self.store).await?;
 
         let existing = self
             .get_template_by_id(dto.template_id, operator_tid)
@@ -1362,6 +1382,9 @@ impl SysMsgService {
         if template_ids.is_empty() {
             return Ok(());
         }
+        // b563：批量删除模板与渠道引用检查/重复删共享写闸，避免并发删除双写审计、
+        // 以及删除提交顺序与渠道占用检查交错。
+        let _refs_guard = crate::common::write_guard::acquire_msg_channel_refs(&self.store).await?;
         // b130：先去重保序再判缺失——`?ids=735,735` 是完全合法的幂等请求，
         // 用原始长度当分母会把它判成「不存在」并零删除（台账 b130 §1）。
         let template_ids = crate::common::batch_ids::dedupe_preserving_order(&template_ids);
@@ -1393,7 +1416,14 @@ impl SysMsgService {
             // b474：操作人带进闭包
             let operator_name = operator_name.to_string();
             Box::pin(async move {
-                repo.delete_by_ids_conn(txn, ids).await?;
+                let expected = existing.len() as u64;
+                let deleted = repo.delete_by_ids_conn(txn, ids).await?;
+                // b563：实际影响行数不足时回滚，避免并发/越界删产生虚假 DELETE 审计。
+                if deleted.rows_affected != expected {
+                    return Err(ServiceError::not_found(&crate::tr!(
+                        "error.msg.template_not_found"
+                    )));
+                }
                 for t in &existing {
                     crate::service::sys_audit_change_service::audit_delete(
                         txn,
@@ -4297,6 +4327,76 @@ mod tests {",
             missing.is_empty(),
             "消息模板写方法必须同事务留痕：\n{}",
             missing.join("\n")
+        );
+    }
+
+    /// b563 形状锁：渠道/模板的引用一致性写入口必须共用同一把全局写闸，
+    /// 且抢闸早于任何存在性/占用检查；删除方与模板写入方缺一都会重新打开
+    /// 「删除查无引用 → 模板绑定 → 删除提交」的悬空引用窗口。
+    #[test]
+    fn msg_channel_reference_writes_share_the_guard() {
+        let prod = production_src();
+        let guard = "write_guard::acquire_msg_channel_refs(&self.store)";
+        let cases: &[(&str, &str)] = &[
+            ("add_channel", "validate_channel_type("),
+            ("edit_channel", "validate_channel_type("),
+            ("delete_channel", ".find_by_ids("),
+            ("add_template", "validate_channel_exists("),
+            ("edit_template", "get_template_by_id("),
+            ("delete_template", ".find_by_ids("),
+        ];
+        let mut checked = 0usize;
+        for (name, first_check) in cases {
+            let needle = format!(" async fn {name}(");
+            let at = prod
+                .find(&needle)
+                .unwrap_or_else(|| panic!("{name} 必须存在（改名要同步本判据）"));
+            let rest = &prod[at + needle.len()..];
+            let end = ["\n    pub async fn ", "\n    async fn ", "\n    fn "]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            let guard_at = body
+                .find(guard)
+                .unwrap_or_else(|| panic!("{name} 未接消息引用写闸"));
+            let check_at = body
+                .find(first_check)
+                .unwrap_or_else(|| panic!("{name} 缺少预期校验锚点 {first_check}"));
+            assert!(
+                guard_at < check_at,
+                "{name} 必须先抢闸再读库校验（guard_at={guard_at}, check_at={check_at}）"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 6, "六个渠道/模板写入口必须全部覆盖");
+        for (name, err_key) in [
+            ("delete_channel", "error.msg.channel_not_found"),
+            ("delete_template", "error.msg.template_not_found"),
+        ] {
+            let needle = format!(" async fn {name}(");
+            let at = prod.find(&needle).expect("删除方法必须存在");
+            let rest = &prod[at + needle.len()..];
+            let end = ["\n    pub async fn ", "\n    async fn ", "\n    fn "]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            assert!(
+                body.contains("deleted.rows_affected != expected") && body.contains(err_key),
+                "{name} 必须校验实际删除行数并在不足时返回 404 回滚审计"
+            );
+        }
+        let wg = include_str!("../common/write_guard.rs");
+        assert!(wg.contains("pub fn msg_channel_ref_key() -> String"));
+        assert!(wg.contains("pub async fn acquire_msg_channel_refs("));
+        assert!(
+            wg.contains("msg:channel:ref")
+                && !wg.contains("msg:channel:ref:")
+                && wg.find("msg:channel:ref").unwrap() != wg.find("msg:retry:").unwrap(),
+            "渠道引用闸键必须独立于消息重试键空间"
         );
     }
 }
