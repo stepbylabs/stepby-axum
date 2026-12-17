@@ -25,6 +25,7 @@ use crate::common::{AjaxResult, AppError, ValidatedJson};
 use crate::middleware::Operator;
 use crate::service::ip_location_service::{IpLocationConfig, IpLocationStatus, UpdateResult};
 use crate::state::AppState;
+use crate::utils::ip_location::file_label;
 
 /// 保存 IP 库管理配置的请求 DTO
 ///
@@ -345,13 +346,27 @@ pub async fn reload(
     // 可执行的下一步，后端日志还平白多一条 ERROR 噪声（本轮 e2e 功能18/19 实测形状）。
     // 具体路径只进日志，不进响应体（C.9 最小暴露；页面上的状态接口本就展示 xdbPath/mmdbPath）。
     let mmdb_path = state.config.ip_location.mmdb_path.clone();
-    if !std::path::Path::new(&mmdb_path).exists() {
-        tracing::warn!(
-            path = %mmdb_path,
-            operator = %operator.username(),
-            "mmdb 热加载被拒：文件不存在"
-        );
-        return Err(AppError::bad_request(&crate::tr!("error.ip.mmdb_missing")));
+    // b588：async handler 内不做同步 stat；探测失败不得折成「文件不存在」，
+    // 日志只打文件名（C.9），错误详情经 fold_abs_paths 脱敏。
+    match tokio::fs::try_exists(&mmdb_path).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(
+                file = %file_label(&mmdb_path),
+                operator = %operator.username(),
+                "mmdb 热加载被拒：文件不存在"
+            );
+            return Err(AppError::bad_request(&crate::tr!("error.ip.mmdb_missing")));
+        }
+        Err(e) => {
+            tracing::warn!(
+                file = %file_label(&mmdb_path),
+                operator = %operator.username(),
+                error = %crate::common::redact::fold_abs_paths(&e.to_string()),
+                "mmdb 热加载被拒：文件状态探测失败"
+            );
+            return Err(AppError::internal(&crate::tr!("error.common.internal")));
+        }
     }
     tracing::info!("IP 库热加载触发：operator={}", operator.username());
     state.ip_location_service.reload().await?;
@@ -375,13 +390,25 @@ pub async fn reload_xdb(
 ) -> Result<AjaxResult<()>, AppError> {
     // 与 reload（mmdb）同口径：缺文件 ⇒ 显式 400 + 可读文案，路径仅入日志。
     let xdb_path = state.config.ip_location.xdb_path.clone();
-    if !std::path::Path::new(&xdb_path).exists() {
-        tracing::warn!(
-            path = %xdb_path,
-            operator = %operator.username(),
-            "ip2region xdb 热加载被拒：文件不存在"
-        );
-        return Err(AppError::bad_request(&crate::tr!("error.ip.xdb_missing")));
+    match tokio::fs::try_exists(&xdb_path).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(
+                file = %file_label(&xdb_path),
+                operator = %operator.username(),
+                "ip2region xdb 热加载被拒：文件不存在"
+            );
+            return Err(AppError::bad_request(&crate::tr!("error.ip.xdb_missing")));
+        }
+        Err(e) => {
+            tracing::warn!(
+                file = %file_label(&xdb_path),
+                operator = %operator.username(),
+                error = %crate::common::redact::fold_abs_paths(&e.to_string()),
+                "ip2region xdb 热加载被拒：文件状态探测失败"
+            );
+            return Err(AppError::internal(&crate::tr!("error.common.internal")));
+        }
     }
     tracing::info!("ip2region xdb 热加载触发：operator={}", operator.username());
     state.ip_location_service.reload_xdb().await?;

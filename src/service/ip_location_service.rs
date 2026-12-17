@@ -22,7 +22,7 @@ use crate::common::error::ServiceError;
 use crate::config::Settings;
 use crate::shared_store::SharedStore;
 use crate::utils::crypto::{decrypt_config_value, encrypt_config_value};
-use crate::utils::ip_location::IpLocator;
+use crate::utils::ip_location::{IpLocator, file_label};
 
 /// IP 库更新源类型
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
@@ -471,6 +471,119 @@ impl IpLocationService {
         })
     }
 
+    /// 将已校验的临时 mmdb 文件替换到正式路径（b588）。
+    ///
+    /// - `try_exists` 失败显式报错（不再 `unwrap_or(false)` 把探测失败折成「原文件不存在」）；
+    /// - 旧文件存在时先清掉上次残留的 `.bak` 再备份（Windows 上 rename 目标已存在会失败）；
+    /// - 替换失败只在**确实备份过旧文件**时恢复备份，避免把陈旧 `.bak` 误恢复成正式库；
+    /// - 所有失败分支都会清理 `.tmp`，错误文案/日志只带文件名标签（C.9）。
+    async fn swap_in_mmdb_file(mmdb_path: &str, temp_path: &str) -> anyhow::Result<()> {
+        let backup_path = format!("{}.bak", mmdb_path);
+        let had_existing = match tokio::fs::try_exists(mmdb_path).await {
+            Ok(exists) => exists,
+            Err(e) => {
+                Self::cleanup_mmdb_temp_file(temp_path).await;
+                anyhow::bail!(
+                    "failed to inspect existing mmdb file {}: {}",
+                    file_label(mmdb_path),
+                    io_error_detail(&e)
+                );
+            }
+        };
+
+        if had_existing {
+            match tokio::fs::try_exists(&backup_path).await {
+                Ok(true) => {
+                    if let Err(e) = tokio::fs::remove_file(&backup_path).await {
+                        Self::cleanup_mmdb_temp_file(temp_path).await;
+                        anyhow::bail!(
+                            "failed to remove stale mmdb backup {}: {}",
+                            file_label(&backup_path),
+                            io_error_detail(&e)
+                        );
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    Self::cleanup_mmdb_temp_file(temp_path).await;
+                    anyhow::bail!(
+                        "failed to inspect mmdb backup {}: {}",
+                        file_label(&backup_path),
+                        io_error_detail(&e)
+                    );
+                }
+            }
+            if let Err(e) = tokio::fs::rename(mmdb_path, &backup_path).await {
+                Self::cleanup_mmdb_temp_file(temp_path).await;
+                anyhow::bail!(
+                    "failed to backup old mmdb file {}: {}",
+                    file_label(mmdb_path),
+                    io_error_detail(&e)
+                );
+            }
+        }
+
+        // 原子替换：rename 临时文件 → 正式文件
+        if let Err(e) = tokio::fs::rename(temp_path, mmdb_path).await {
+            let detail = io_error_detail(&e);
+            if had_existing
+                && let Err(restore_err) = tokio::fs::rename(&backup_path, mmdb_path).await
+            {
+                tracing::error!(
+                    backup = %file_label(&backup_path),
+                    target = %file_label(mmdb_path),
+                    error = %io_error_detail(&restore_err),
+                    "恢复 mmdb 备份失败（原文件可能已丢失）"
+                );
+            }
+            Self::cleanup_mmdb_temp_file(temp_path).await;
+            anyhow::bail!(
+                "failed to replace mmdb file {}: {}",
+                file_label(mmdb_path),
+                detail
+            );
+        }
+
+        // 删除备份（更新成功；清理失败只告警，不影响主流程）
+        if had_existing {
+            match tokio::fs::try_exists(&backup_path).await {
+                Ok(true) => {
+                    if let Err(e) = tokio::fs::remove_file(&backup_path).await {
+                        tracing::warn!(
+                            file = %file_label(&backup_path),
+                            error = %io_error_detail(&e),
+                            "清理 mmdb 备份文件失败（不影响主流程）"
+                        );
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        file = %file_label(&backup_path),
+                        error = %io_error_detail(&e),
+                        "清理阶段检查 mmdb 备份存在性失败（不影响主流程）"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 清理临时 mmdb 文件；不存在视为已清理，其它失败只留告警（文件名脱敏）。
+    async fn cleanup_mmdb_temp_file(temp_path: &str) {
+        match tokio::fs::remove_file(temp_path).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(
+                    file = %file_label(temp_path),
+                    error = %io_error_detail(&e),
+                    "清理 mmdb 临时文件失败"
+                );
+            }
+        }
+    }
+
     /// 热加载 xdb 文件（用于后台管理触发 ip2region 库更新）
     ///
     /// xdb 文件通常数 MB，`XdbReader::from_file` 内部使用 `std::fs::read` 同步读取整文件，
@@ -493,9 +606,9 @@ impl IpLocationService {
     /// 3. 下载到临时文件
     /// 4. 若为 tar.gz（MaxMind 官方），解压提取 .mmdb
     /// 5. 计算 SHA256
-    /// 6. 验证 mmdb 文件有效性（Reader::open_readfile）
-    /// 7. 备份旧文件 → rename 临时文件 → 删除备份
-    /// 8. 调用 IpLocator::reload() 热加载
+    /// 6. 校验并装载 mmdb 文件（阻塞线程池单次读取，产出新 Reader）
+    /// 7. 备份旧文件 → rename 临时文件 → 删除备份（失败恢复旧文件并清理临时文件）
+    /// 8. 用第 6 步的 Reader 原子替换运行态（不二次读盘、不把热加载失败吞成成功）
     pub async fn update_now(&self, force_source: Option<&str>) -> anyhow::Result<UpdateResult> {
         let start = std::time::Instant::now();
         let cfg = self.read_config().await?;
@@ -528,52 +641,42 @@ impl IpLocationService {
             UpdateSource::P3terx => self.download_from_p3terx().await?,
         };
 
-        // 验证 mmdb 文件有效性（尝试在内存中打开）
+        // 验证并装载 mmdb 文件（b588）：整文件读取是同步阻塞 IO（GeoLite2-City 约数十 MB），
+        // 放进阻塞线程池；产出的 Reader 直接用于替换后的运行态，避免 rename 后第二次读盘。
         let temp_path = format!("{}.tmp", mmdb_path);
-        tokio::fs::write(&temp_path, &new_mmdb_bytes)
-            .await
-            .map_err(|e| anyhow::anyhow!("failed to write temp file {}: {}", temp_path, e))?;
-
-        // 验证 mmdb 文件可被 maxminddb 打开
-        if let Err(e) = maxminddb::Reader::open_readfile(&temp_path) {
-            if let Err(cleanup_err) = tokio::fs::remove_file(&temp_path).await {
-                tracing::warn!(path = %temp_path, error = %cleanup_err, "清理无效 mmdb 临时文件失败");
-            }
-            anyhow::bail!("downloaded mmdb file is invalid (cannot open): {}", e);
+        if let Err(e) = tokio::fs::write(&temp_path, &new_mmdb_bytes).await {
+            anyhow::bail!(
+                "failed to write temp mmdb file {}: {}",
+                file_label(&temp_path),
+                io_error_detail(&e)
+            );
         }
 
-        // 备份旧文件（如果存在）（b350：异步 try_exists——async fn 内不做同步 stat）
-        let backup_path = format!("{}.bak", mmdb_path);
-        if tokio::fs::try_exists(&mmdb_path).await.unwrap_or(false) {
-            tokio::fs::rename(&mmdb_path, &backup_path)
-                .await
-                .map_err(|e| anyhow::anyhow!("failed to backup old mmdb file: {}", e))?;
-        }
-
-        // 原子替换：rename 临时文件 → 正式文件
-        if let Err(e) = tokio::fs::rename(&temp_path, &mmdb_path).await {
-            // 替换失败，尝试恢复备份
-            if tokio::fs::try_exists(&backup_path).await.unwrap_or(false)
-                && let Err(restore_err) = tokio::fs::rename(&backup_path, &mmdb_path).await
+        let temp_for_load = temp_path.clone();
+        let loaded_reader =
+            match tokio::task::spawn_blocking(move || IpLocator::load_reader(&temp_for_load)).await
             {
-                tracing::error!(backup = %backup_path, target = %mmdb_path, error = %restore_err, "恢复 mmdb 备份失败（原文件可能已丢失）");
-            }
-            anyhow::bail!("failed to replace mmdb file: {}", e);
-        }
+                Ok(Ok(reader)) => reader,
+                Ok(Err(e)) => {
+                    Self::cleanup_mmdb_temp_file(&temp_path).await;
+                    anyhow::bail!("downloaded mmdb file is invalid (cannot open): {}", e);
+                }
+                Err(join_err) => {
+                    Self::cleanup_mmdb_temp_file(&temp_path).await;
+                    anyhow::bail!(
+                        "failed to run mmdb validation task: {}",
+                        crate::common::redact::fold_abs_paths(&join_err.to_string())
+                    );
+                }
+            };
 
-        // 删除备份（更新成功）
-        // 删除备份（更新成功）
-        if tokio::fs::try_exists(&backup_path).await.unwrap_or(false)
-            && let Err(e) = tokio::fs::remove_file(&backup_path).await
-        {
-            tracing::warn!(path = %backup_path, error = %e, "清理 mmdb 备份文件失败（不影响主流程）");
-        }
+        // 备份旧文件 → 原子替换 → 清理备份；任一失败分支恢复旧文件并清理临时文件。
+        Self::swap_in_mmdb_file(&mmdb_path, &temp_path).await?;
 
-        // 热加载
-        if let Err(e) = self.ip_locator.reload(&mmdb_path) {
-            tracing::error!("热加载 mmdb 失败（文件已更新，下次重启生效）: {}", e);
-            // 不返回错误，因为文件已成功更新
-        }
+        // 运行态与磁盘原子对齐：装入的是上面已校验成功的同一个 Reader，不会失败，
+        // 不再存在「文件已更新但热加载失败仍报成功」的分叉（b588）。
+        self.ip_locator.replace_reader(loaded_reader);
+        tracing::info!(file = %file_label(&mmdb_path), "mmdb 文件热加载成功");
 
         let new_size = new_mmdb_bytes.len() as u64;
         let elapsed = start.elapsed().as_secs_f64();
@@ -715,9 +818,15 @@ impl IpLocationService {
     }
 
     /// 触发 mmdb 热加载（不下载新文件，仅重新加载现有文件）
+    ///
+    /// mmdb 会被整文件读入内存（GeoLite2-City 可达数十 MB），`IpLocator::reload` 是同步阻塞 IO；
+    /// 与 `reload_xdb` 同口径用 `spawn_blocking` 移出 Tokio worker（b588）。
     pub async fn reload(&self) -> anyhow::Result<()> {
-        let mmdb_path = &self.config.ip_location.mmdb_path;
-        self.ip_locator.reload(mmdb_path)?;
+        let mmdb_path = self.config.ip_location.mmdb_path.clone();
+        let ip_locator = self.ip_locator.clone();
+        tokio::task::spawn_blocking(move || ip_locator.reload(&mmdb_path))
+            .await
+            .map_err(|e| anyhow::anyhow!("热加载 mmdb 任务 join 失败: {}", e))??;
         Ok(())
     }
 
@@ -771,6 +880,11 @@ impl IpLocationService {
 }
 
 // ==================== 辅助函数 ====================
+
+/// 文件 IO 错误文本脱敏：绝对路径属 C.9 敏感字段，日志与 anyhow 文案统一折叠。
+fn io_error_detail(e: &std::io::Error) -> String {
+    crate::common::redact::fold_abs_paths(&e.to_string())
+}
 
 /// 凭据加密信封是否放得进 `sys_config.config_value`（VARCHAR(255)）（b284）
 ///
@@ -1310,5 +1424,209 @@ mod tests {
             store.get(&cache_key).await.expect("读缓存").is_none(),
             "保存成功后必须立即失效平台默认层缓存"
         );
+    }
+
+    /// b588：更新链路必须「阻塞线程池单次装载 Reader → 落盘替换 → 用同一 Reader 原子替换」；
+    /// 不得在 rename 后调用会二次同步读盘且失败被吞的 `self.ip_locator.reload(...)`；
+    /// 文件探测不得再 `unwrap_or(false)` 折叠错误。形状锁配合下方行为回归，锁结构不变量。
+    #[test]
+    fn b588_ip_location_update_reload_are_blocking_single_load_and_sanitized() {
+        let src = include_str!("ip_location_service.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let update = crate::common::prod_scan::fn_body(prod, "pub async fn update_now")
+            .expect("update_now 函数体采集失败");
+        let load_pos = update
+            .find("IpLocator::load_reader(&temp_for_load)")
+            .expect("update_now 必须在阻塞任务中校验并装载 Reader");
+        let blocking_pos = update
+            .find("tokio::task::spawn_blocking(move ||")
+            .expect("update_now 必须把 mmdb 整文件装载放进 spawn_blocking");
+        let swap_pos = update
+            .find("Self::swap_in_mmdb_file(&mmdb_path, &temp_path).await?")
+            .expect("update_now 必须走备份/替换/失败清理助手");
+        let replace_pos = update
+            .find("self.ip_locator.replace_reader(loaded_reader)")
+            .expect("update_now 必须在替换文件后装入同一个已校验 Reader");
+        assert!(
+            blocking_pos < load_pos,
+            "load_reader 必须位于 spawn_blocking 闭包内（不得阻塞 Tokio worker）"
+        );
+        assert!(
+            load_pos < swap_pos && swap_pos < replace_pos,
+            "顺序必须是：装载 Reader → 落盘替换 → 替换运行态 Reader"
+        );
+        assert!(
+            !update.contains("self.ip_locator.reload("),
+            "update_now 不得在 rename 后二次读盘并忽略热加载失败"
+        );
+        assert!(
+            !update.contains("try_exists"),
+            "文件探测已收口到 swap_in_mmdb_file，update_now 不得再自行 try_exists"
+        );
+
+        let reload = crate::common::prod_scan::fn_body(prod, "pub async fn reload(")
+            .expect("reload 函数体采集失败");
+        assert!(
+            reload.contains("spawn_blocking(move || ip_locator.reload(&mmdb_path))"),
+            "手动 mmdb 热加载必须在阻塞线程池内读整文件"
+        );
+        assert!(
+            !reload.contains("self.ip_locator.reload(mmdb_path)?"),
+            "不得在 async 上下文直接同步读 mmdb"
+        );
+
+        let swap = crate::common::prod_scan::fn_body(prod, "async fn swap_in_mmdb_file")
+            .expect("swap_in_mmdb_file 函数体采集失败");
+        assert!(
+            swap.contains("tokio::fs::try_exists(mmdb_path).await"),
+            "旧文件存在性探测必须显式 match（失败上抛，不得折成 false）"
+        );
+        assert!(
+            !prod.contains(".await.unwrap_or(false)"),
+            "生产码不得再把 try_exists/异步探测失败折成 false"
+        );
+        assert!(
+            !swap.contains("self.ip_locator.reload("),
+            "文件替换助手不得接触运行态 Reader"
+        );
+
+        let utils_src = include_str!("../utils/ip_location.rs");
+        let utils_prod = utils_src.split("#[cfg(test)]").next().unwrap_or(utils_src);
+        let utils_reload = crate::common::prod_scan::fn_body(utils_prod, "pub fn reload(")
+            .expect("IpLocator::reload 函数体采集失败");
+        assert!(
+            utils_reload.contains("Self::load_reader(mmdb_path)?"),
+            "IpLocator::reload 必须复用单次装载入口"
+        );
+        assert!(
+            utils_reload.contains("self.replace_reader(new_reader)"),
+            "IpLocator::reload 必须走不触碰文件系统的原子替换"
+        );
+
+        let handler_src = include_str!("../handler/ip_location_handler.rs");
+        let handler_prod = handler_src
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(handler_src);
+        let handler_reload =
+            crate::common::prod_scan::fn_body(handler_prod, "pub async fn reload(")
+                .expect("handler reload 函数体采集失败");
+        let handler_reload_xdb =
+            crate::common::prod_scan::fn_body(handler_prod, "pub async fn reload_xdb(")
+                .expect("handler reload_xdb 函数体采集失败");
+        for (name, body) in [
+            ("reload", &handler_reload),
+            ("reload_xdb", &handler_reload_xdb),
+        ] {
+            assert!(
+                body.contains("tokio::fs::try_exists("),
+                "{name} 必须在 async handler 中异步探测文件存在性"
+            );
+            assert!(
+                !body.contains("std::path::Path::new") && !body.contains(".exists()"),
+                "{name} 不得在 async handler 中同步 stat"
+            );
+            assert!(
+                body.contains("file_label("),
+                "{name} 日志必须只用文件名标签，不得输出绝对路径"
+            );
+        }
+    }
+
+    /// 构造本测专用临时目录（进程号 + 纳秒，避免并行测试互踩）。
+    fn b588_temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "stepby_b588_mmdb_{}_{}_{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("系统时钟")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        dir
+    }
+
+    /// b588 真文件回归：替换助手成功路径（含清理陈旧 `.bak`、无旧文件首次安装），
+    /// 替换失败必须恢复旧文件、清理 `.tmp`，且不得把陈旧 `.bak` 误恢复成正式库，错误文案不含绝对路径。
+    #[tokio::test]
+    async fn b588_swap_in_mmdb_file_handles_backup_restore_and_sanitized_errors() {
+        // ① 已有正式库 + 上次残留 .bak：陈旧备份先清理，再备份旧库、换入新库、删备份与临时文件
+        let dir = b588_temp_dir("replace");
+        let mmdb = dir.join("GeoLite2-City.mmdb");
+        let mmdb_str = mmdb.to_string_lossy().to_string();
+        let temp_str = format!("{mmdb_str}.tmp");
+        let backup = format!("{mmdb_str}.bak");
+        std::fs::write(&mmdb, b"old-db").expect("写旧库");
+        std::fs::write(&backup, b"stale-backup").expect("写陈旧备份");
+        std::fs::write(&temp_str, b"new-db").expect("写临时新库");
+        IpLocationService::swap_in_mmdb_file(&mmdb_str, &temp_str)
+            .await
+            .expect("替换应成功");
+        assert_eq!(std::fs::read(&mmdb).expect("读正式库"), b"new-db");
+        assert!(
+            !std::path::Path::new(&temp_str).exists(),
+            "临时文件应被移走/清理"
+        );
+        assert!(!std::path::Path::new(&backup).exists(), "备份应被清理");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // ② 首次安装（无旧库）：临时文件直接落位，不产生备份
+        let dir = b588_temp_dir("fresh");
+        let mmdb = dir.join("GeoLite2-City.mmdb");
+        let mmdb_str = mmdb.to_string_lossy().to_string();
+        let temp_str = format!("{mmdb_str}.tmp");
+        std::fs::write(&temp_str, b"fresh-db").expect("写临时新库");
+        IpLocationService::swap_in_mmdb_file(&mmdb_str, &temp_str)
+            .await
+            .expect("首次安装应成功");
+        assert_eq!(std::fs::read(&mmdb).expect("读正式库"), b"fresh-db");
+        assert!(!std::path::Path::new(&temp_str).exists());
+        assert!(!std::path::Path::new(&format!("{mmdb_str}.bak")).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // ③ 替换失败（临时文件不存在）：恢复旧库、清理临时文件、错误文案只带文件名
+        let dir = b588_temp_dir("restore");
+        let mmdb = dir.join("GeoLite2-City.mmdb");
+        let mmdb_str = mmdb.to_string_lossy().to_string();
+        let temp_str = format!("{mmdb_str}.tmp");
+        let backup = format!("{mmdb_str}.bak");
+        std::fs::write(&mmdb, b"keep-old").expect("写旧库");
+        let err = IpLocationService::swap_in_mmdb_file(&mmdb_str, &temp_str)
+            .await
+            .expect_err("临时文件缺失必须失败")
+            .to_string();
+        assert!(
+            err.contains("GeoLite2-City.mmdb"),
+            "错误应点明文件名供定位: {err}"
+        );
+        assert!(
+            !err.contains(&dir.to_string_lossy().to_string()),
+            "错误不得泄露绝对目录: {err}"
+        );
+        assert_eq!(std::fs::read(&mmdb).expect("旧库应恢复"), b"keep-old");
+        assert!(
+            !std::path::Path::new(&backup).exists(),
+            "恢复后备份不应残留"
+        );
+        assert!(!std::path::Path::new(&temp_str).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // ④ 无旧库且存在陈旧 .bak：替换失败不得把陈旧备份改名成正式库
+        let dir = b588_temp_dir("norestore");
+        let mmdb = dir.join("GeoLite2-City.mmdb");
+        let mmdb_str = mmdb.to_string_lossy().to_string();
+        let temp_str = format!("{mmdb_str}.tmp");
+        let backup = format!("{mmdb_str}.bak");
+        std::fs::write(&backup, b"stale-only").expect("写陈旧备份");
+        let err = IpLocationService::swap_in_mmdb_file(&mmdb_str, &temp_str)
+            .await
+            .expect_err("临时文件缺失必须失败")
+            .to_string();
+        assert!(!err.contains(&dir.to_string_lossy().to_string()), "{err}");
+        assert!(!mmdb.exists(), "不得把陈旧 .bak 误恢复成正式库");
+        assert!(std::path::Path::new(&backup).exists(), "陈旧备份应原样保留");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

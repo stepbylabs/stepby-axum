@@ -19,6 +19,16 @@ use std::sync::Arc;
 use crate::utils::ip::canonical_ip;
 use crate::utils::xdb_reader::XdbReader;
 
+/// 错误文案/日志里只暴露文件名：绝对路径属 AGENTS C.9 的敏感字段。
+/// 服务层、Handler 与读库器共用同一口径，避免各处各写一份（b588）。
+pub(crate) fn file_label(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("<unreadable>")
+        .to_string()
+}
+
 /// mmdb 数据库中城市记录的最小化反序列化结构
 ///
 /// 仅提取 names.zh-CN 字段用于拼接中文归属地
@@ -76,22 +86,13 @@ pub struct IpLocator {
 }
 
 impl IpLocator {
-    /// 日志只用文件名：绝对路径属 AGENTS C.9 的敏感字段，不得进日志
-    fn file_label(path: &str) -> String {
-        std::path::Path::new(path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("<unreadable>")
-            .to_string()
-    }
-
     /// 创建 IpLocator，若 mmdb 文件不存在则返回 None（所有查询返回空字符串）
     pub fn new(mmdb_path: &str) -> Self {
         let reader = match Reader::open_readfile(mmdb_path) {
             Ok(r) => Some(Arc::new(r)),
             Err(_) => {
                 tracing::warn!(
-                    file = %Self::file_label(mmdb_path),
+                    file = %file_label(mmdb_path),
                     "加载 mmdb 文件失败，IP 归属地查询将返回空"
                 );
                 None
@@ -114,7 +115,7 @@ impl IpLocator {
             // 看到一个 SKIPPED 不足以定位（原实现 .ok() 把原因整个丢掉）
             if let Err(e) = locator.reload_xdb(xdb_path) {
                 tracing::warn!(
-                    file = %Self::file_label(xdb_path),
+                    file = %file_label(xdb_path),
                     reason = %e,
                     "xdb 加载失败，已降级为 mmdb-only（国内 IP 精度下降）"
                 );
@@ -136,12 +137,35 @@ impl IpLocator {
     /// # 返回
     /// 成功返回 Ok(())，失败返回 anyhow::Error
     pub fn reload(&self, mmdb_path: &str) -> anyhow::Result<()> {
-        let label = Self::file_label(mmdb_path);
-        let new_reader = Reader::open_readfile(mmdb_path)
-            .map_err(|e| anyhow::anyhow!("加载 mmdb 文件 {} 失败: {}", label, e))?;
-        self.reader.store(Some(Arc::new(new_reader)));
+        let label = file_label(mmdb_path);
+        let new_reader = Self::load_reader(mmdb_path)?;
+        self.replace_reader(new_reader);
         tracing::info!(file = %label, "mmdb 文件热加载成功");
         Ok(())
+    }
+
+    /// 读取并解析 mmdb 文件，返回已装载到内存的 Reader（同步阻塞 IO）。
+    ///
+    /// b588：更新链路先在阻塞线程池里调用它完成「校验 + 装载」一次读取，随后把同一个
+    /// Reader 交给 [`Self::replace_reader`] 原子替换，不再在 rename 之后第二次同步读盘
+    /// 并把热加载失败吞成 `success=true`。错误文案只带文件名标签（C.9）。
+    pub(crate) fn load_reader(mmdb_path: &str) -> anyhow::Result<Reader<Vec<u8>>> {
+        let label = file_label(mmdb_path);
+        Reader::open_readfile(mmdb_path).map_err(|e| {
+            anyhow::anyhow!(
+                "加载 mmdb 文件 {} 失败: {}",
+                label,
+                crate::common::redact::fold_abs_paths(&e.to_string())
+            )
+        })
+    }
+
+    /// 原子替换当前 mmdb Reader（不触碰文件系统，因而不会失败）。
+    ///
+    /// 调用方必须先把新库校验/装载成功（[`Self::load_reader`]）再调用本方法，
+    /// 这样「磁盘已换新但运行态仍是旧库」在结构上不可达。
+    pub(crate) fn replace_reader(&self, new_reader: Reader<Vec<u8>>) {
+        self.reader.store(Some(Arc::new(new_reader)));
     }
 
     /// 热加载 xdb 文件（不重启服务即可更新 ip2region 数据库）
@@ -158,7 +182,7 @@ impl IpLocator {
         match XdbReader::from_file(xdb_path) {
             Some(new_reader) => {
                 self.xdb_reader.store(Some(Arc::new(new_reader)));
-                tracing::info!(file = %Self::file_label(xdb_path), "xdb 文件热加载成功");
+                tracing::info!(file = %file_label(xdb_path), "xdb 文件热加载成功");
                 Ok(())
             }
             None => anyhow::bail!("加载 xdb 文件失败（文件不存在或格式错误）"),
@@ -436,5 +460,36 @@ mod tests {
             err.contains("GeoLite2-City.mmdb"),
             "错误文本应保留文件名供定位: {err}"
         );
+    }
+
+    /// b588：单次装载入口 `load_reader` 对「不存在」和「非法文件」都只暴露文件名，
+    /// 不把绝对目录带进 anyhow 文案（C.9）；这也让更新链路中校验失败的错误可安全落日志。
+    #[test]
+    fn test_load_reader_errors_are_sanitized() {
+        let dir = std::env::temp_dir().join(format!(
+            "stepby_b588_ip_locator_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("系统时钟")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let dir_text = dir.to_string_lossy().to_string();
+        let missing = dir.join("missing-b588.mmdb");
+        let err = IpLocator::load_reader(missing.to_str().expect("utf8 路径"))
+            .expect_err("缺失文件必须报错")
+            .to_string();
+        assert!(err.contains("missing-b588.mmdb"), "应保留文件名: {err}");
+        assert!(!err.contains(&dir_text), "不得泄露目录路径: {err}");
+
+        let invalid = dir.join("broken-b588.mmdb");
+        std::fs::write(&invalid, b"not-a-mmdb").expect("写入非法库");
+        let err = IpLocator::load_reader(invalid.to_str().expect("utf8 路径"))
+            .expect_err("非法 mmdb 必须报错")
+            .to_string();
+        assert!(err.contains("broken-b588.mmdb"), "应保留文件名: {err}");
+        assert!(!err.contains(&dir_text), "不得泄露目录路径: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

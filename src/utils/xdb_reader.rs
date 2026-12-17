@@ -121,8 +121,20 @@ impl XdbReader {
     /// - header 中的 start_index_ptr / end_index_ptr 越界
     /// - 索引区长度不是 12 的倍数
     pub fn from_file(path: &str) -> Option<Self> {
-        let data = std::fs::read(path).ok()?;
         let label = Self::file_label(path);
+        // b588：读取失败（权限/IO）与格式错误不再都折成一条无因的 None，留 WARN 便于定位；
+        // 错误详情经 fold_abs_paths 脱敏（C.9）。
+        let data = match std::fs::read(path) {
+            Ok(data) => data,
+            Err(e) => {
+                tracing::warn!(
+                    file = %label,
+                    error = %crate::common::redact::fold_abs_paths(&e.to_string()),
+                    "xdb 文件读取失败"
+                );
+                return None;
+            }
+        };
         if data.len() < XDB_HEADER_SIZE + XDB_INDEX_ENTRY_SIZE {
             tracing::warn!(
                 file = %label,
