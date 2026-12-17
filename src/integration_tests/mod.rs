@@ -536,17 +536,21 @@ async fn build_isolated_state_with(
     .expect("放大限流容量失败");
 
     // 4. 按生产路径组装（IP 库文件不存在时 IpLocator 优雅降级为空字符串）
+    // SharedStore 双档改造：集成测试固定走 redis 档（RedisStore = 生产 redis 档同实现），
+    // 保证原有裸 redis::cmd 断言与业务写入落在同一 Redis DB，测试语义与迁移前一致。
+    let store: Arc<dyn crate::shared_store::SharedStore> = Arc::new(
+        crate::shared_store::RedisStore::new(redis.clone(), db.clone()),
+    );
     let ip_locator = Arc::new(IpLocator::new_with_xdb(
         &settings.ip_location.mmdb_path,
         &settings.ip_location.xdb_path,
         settings.ip_location.xdb_enabled,
     ));
-    let ip_location_service =
-        IpLocationService::new(db.clone(), settings.clone(), ip_locator.clone());
-    // SharedStore 双档改造：集成测试固定走 redis 档（RedisStore = 生产 redis 档同实现），
-    // 保证原有裸 redis::cmd 断言与业务写入落在同一 Redis DB，测试语义与迁移前一致。
-    let store: Arc<dyn crate::shared_store::SharedStore> = Arc::new(
-        crate::shared_store::RedisStore::new(redis.clone(), db.clone()),
+    let ip_location_service = IpLocationService::new(
+        db.clone(),
+        store.clone(),
+        settings.clone(),
+        ip_locator.clone(),
     );
     // b137：harness 不注册内置 cron。真实 cron 按**墙钟**周期改写同一份隔离库
     // （`msg_send_retry` 每分钟认领待重试行），于是"本轮只被认领一次"这类断言是否成立

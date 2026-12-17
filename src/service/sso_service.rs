@@ -2329,7 +2329,7 @@ impl SsoService {
             .collect())
     }
 
-    /// 用户撤销对某 client 的授权：软删同意记录 + 级联吊销该客户端名下的 SSO access_token。
+    /// 用户撤销对某 client 的授权：物理删除同意记录 + 级联吊销该客户端名下的 SSO access_token。
     /// 返回是否确实存在有效授权（不存在时幂等成功，前端提示已撤销）。
     pub async fn revoke_user_grant(
         &self,

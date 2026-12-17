@@ -8,6 +8,7 @@
 //! - 多条件全量查询（导出用，不分页，但受 EXPORT_MAX_ROWS 限制）
 
 use chrono::NaiveDateTime;
+use sea_orm::sea_query::OnConflict;
 use sea_orm::*;
 
 use crate::common::like_contains;
@@ -15,6 +16,20 @@ use crate::common::page::EXPORT_MAX_ROWS;
 use crate::common::sort::SortOrder;
 use crate::entity::sys_config::{ActiveModel, Column, Entity as SysConfig, Model};
 use crate::repository::base::BaseRepository;
+
+/// 平台配置键的原子 upsert 载荷（b584）。
+///
+/// 把「插新行用完整元数据、撞唯一键只更新值/时间/操作者」这套形状收口到仓库层，
+/// 供 `SysConfigService::set_platform_values` 与 `IpLocationService::save_config`
+/// 共用，避免两处各写一份 upsert SQL 再次漂移。
+pub struct PlatformConfigWrite<'a> {
+    pub key: &'a str,
+    pub value: &'a str,
+    pub name: &'a str,
+    pub config_type: &'a str,
+    pub operator: &'a str,
+    pub remark: Option<&'a str>,
+}
 
 /// 参数配置 Repository
 #[derive(Clone)]
@@ -393,6 +408,44 @@ impl SysConfigRepository {
     /// 插入参数配置
     pub async fn insert(&self, model: ActiveModel) -> Result<Model, DbErr> {
         self.base.insert(model).await
+    }
+
+    /// 平台层（`tenant_id = 0`）键的原子 upsert（b584）。
+    ///
+    /// 依赖复合唯一键 `(tenant_id, config_key)` 的数据库原生冲突处理：
+    /// 插入新行时写完整元数据（治理列 fail-closed），已有行只更新
+    /// `config_value/update_time/update_by`，不携带旧快照覆盖其它列；
+    /// 同时消除「先查后插」在并发首写下撞唯一索引的 TOCTOU 失败。
+    pub async fn upsert_platform_value_conn<C: ConnectionTrait>(
+        conn: &C,
+        row: &PlatformConfigWrite<'_>,
+        now: NaiveDateTime,
+    ) -> Result<(), DbErr> {
+        let am = ActiveModel {
+            tenant_id: Set(0),
+            config_name: Set(Some(row.name.to_string())),
+            config_key: Set(row.key.to_string()),
+            config_value: Set(Some(row.value.to_string())),
+            config_type: Set(Some(row.config_type.to_string())),
+            scope: Set(Some("platform_only".to_string())),
+            tenant_editable: Set(Some("0".to_string())),
+            visible_to_tenant: Set(Some("0".to_string())),
+            create_by: Set(Some(row.operator.to_string())),
+            create_time: Set(Some(now)),
+            update_by: Set(Some(row.operator.to_string())),
+            update_time: Set(Some(now)),
+            remark: Set(row.remark.map(str::to_string)),
+            ..Default::default()
+        };
+        SysConfig::insert(am)
+            .on_conflict(
+                OnConflict::columns([Column::TenantId, Column::ConfigKey])
+                    .update_columns([Column::ConfigValue, Column::UpdateTime, Column::UpdateBy])
+                    .to_owned(),
+            )
+            .exec(conn)
+            .await?;
+        Ok(())
     }
 
     /// 更新参数配置

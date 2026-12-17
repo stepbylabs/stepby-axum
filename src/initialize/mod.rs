@@ -945,8 +945,12 @@ impl AppInitializer {
             &settings.ip_location.xdb_path,
             settings.ip_location.xdb_enabled,
         ));
-        let ip_location_service =
-            IpLocationService::new(db.clone(), settings.clone(), ip_locator.clone());
+        let ip_location_service = IpLocationService::new(
+            db.clone(),
+            store.clone(),
+            settings.clone(),
+            ip_locator.clone(),
+        );
 
         // 6. 创建调度器并加载任务（注入 ip_location_service 以支持 mmdb_auto_update 内置任务）
         tracing::info!("=== 初始化定时任务调度器 ===");

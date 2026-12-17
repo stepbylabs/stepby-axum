@@ -313,7 +313,7 @@ impl SysConfigService {
         Ok(())
     }
 
-    /// 平台键 upsert（`(tenant_id, config_key)` 冲突即更新值）。
+    /// 平台键原子 upsert（`(tenant_id, config_key)` 冲突即更新值）。
     ///
     /// 新增行的治理列一律取 fail-closed 缺省：`platform_only` + `tenant_editable='0'` +
     /// `visible_to_tenant='0'`——内部写通道服务的都是平台专属键，不得因为"补建一行"
@@ -324,35 +324,22 @@ impl SysConfigService {
         value: &str,
         now: chrono::NaiveDateTime,
     ) -> Result<(), sea_orm::DbErr> {
-        use sea_orm::sea_query::OnConflict;
-        let am = SysConfigActiveModel {
-            tenant_id: Set(0),
-            config_name: Set(Some(key.to_string())),
-            config_key: Set(key.to_string()),
-            config_value: Set(Some(value.to_string())),
-            config_type: Set(Some("N".to_string())),
-            scope: Set(Some("platform_only".to_string())),
-            tenant_editable: Set(Some("0".to_string())),
-            visible_to_tenant: Set(Some("0".to_string())),
-            create_by: Set(Some("system".to_string())),
-            create_time: Set(Some(now)),
-            update_by: Set(Some("system".to_string())),
-            update_time: Set(Some(now)),
-            ..Default::default()
+        let row = crate::repository::sys_config::PlatformConfigWrite {
+            key,
+            value,
+            name: key,
+            config_type: "N",
+            operator: "system",
+            remark: None,
         };
-        crate::entity::sys_config::Entity::insert(am)
-            .on_conflict(
-                OnConflict::columns([ConfigColumn::TenantId, ConfigColumn::ConfigKey])
-                    .update_columns([
-                        ConfigColumn::ConfigValue,
-                        ConfigColumn::UpdateTime,
-                        ConfigColumn::UpdateBy,
-                    ])
-                    .to_owned(),
-            )
-            .exec(conn)
-            .await?;
-        Ok(())
+        SysConfigRepository::upsert_platform_value_conn(conn, &row, now).await
+    }
+
+    /// 精确失效平台默认层缓存（b584）：供共享 `sys_config` 的其它平台写入口复用
+    /// 同一套「立即 DEL + 延迟二次删除」语义，避免旁路写让旧值继续服务到 TTL。
+    pub(crate) async fn invalidate_platform_cache_keys(&self, keys: &[&str]) {
+        let cache_keys: Vec<String> = keys.iter().map(|key| default_cache_key(key)).collect();
+        self.del_cache_keys(&cache_keys).await;
     }
 
     // ==================== 缓存层（两层）====================

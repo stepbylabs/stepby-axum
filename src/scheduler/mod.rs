@@ -3678,10 +3678,14 @@ mod tests {
             &settings.ip_location.xdb_path,
             settings.ip_location.xdb_enabled,
         ));
-        let ip_location_service =
-            IpLocationService::new(db.clone(), settings.clone(), ip_locator.clone());
         let store: Arc<dyn crate::shared_store::SharedStore> =
             Arc::new(LocalStore::new(db.clone()));
+        let ip_location_service = IpLocationService::new(
+            db.clone(),
+            store.clone(),
+            settings.clone(),
+            ip_locator.clone(),
+        );
         let scheduler = Arc::new(
             JobScheduler::new(db.clone(), store, ip_location_service, settings)
                 .await

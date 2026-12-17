@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
 
+use crate::common::error::ServiceError;
 use crate::config::Settings;
+use crate::shared_store::SharedStore;
 use crate::utils::crypto::{decrypt_config_value, encrypt_config_value};
 use crate::utils::ip_location::IpLocator;
 
@@ -232,14 +234,21 @@ const MAXMIND_URL: &str =
 #[derive(Clone)]
 pub struct IpLocationService {
     db: DatabaseConnection,
+    store: Arc<dyn SharedStore>,
     config: Arc<Settings>,
     ip_locator: Arc<IpLocator>,
 }
 
 impl IpLocationService {
-    pub fn new(db: DatabaseConnection, config: Arc<Settings>, ip_locator: Arc<IpLocator>) -> Self {
+    pub fn new(
+        db: DatabaseConnection,
+        store: Arc<dyn SharedStore>,
+        config: Arc<Settings>,
+        ip_locator: Arc<IpLocator>,
+    ) -> Self {
         Self {
             db,
+            store,
             config,
             ip_locator,
         }
@@ -312,7 +321,7 @@ impl IpLocationService {
         account_id: Option<&str>,
         license_key: Option<&str>,
         auto_update: bool,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), ServiceError> {
         let master_key = &self.config.config_enc_key;
 
         // G-14 fail-closed 收口：CONFIG_ENC_KEY 未配置时**拒绝保存**敏感凭据（此前
@@ -327,7 +336,8 @@ impl IpLocationService {
         if storing_credential && master_key.is_empty() {
             return Err(anyhow::anyhow!(
                 "CONFIG_ENC_KEY 未配置：拒绝以明文存储 MaxMind 凭据。请先在环境变量配置 ≥32 字符的 CONFIG_ENC_KEY 后重试"
-            ));
+            )
+            .into());
         }
 
         // 加密敏感字段（v3 信封，enc3:k1）；None 一律不写这一列
@@ -343,15 +353,17 @@ impl IpLocationService {
             Some(v) => Some(encrypt_config_value(v, master_key)?),
         };
 
+        // b584：与 `SysConfigService::set_platform_values` 共用参数配置写闸——IP 库保存与
+        // 管理面参数新增/编辑/删除、其它平台键批量写互斥，避免改名/删除交错或旧快照覆盖。
+        let _config_guard = crate::common::write_guard::acquire_config_write(&self.store).await?;
+
         // b284：4 个键的 upsert 必须同事务。原实现各自独立提交，中途失败留下
         // "update_source 已是 maxmind、account_id 已换新、license_key 还是旧值"
         // 的半保存配置——界面两项都显示已配置，实际凭据不是一对，IP 库更新持续 401，
         // 且重试保存会再次失败在同一处。事务让四项同生共死。
-        let txn = self
-            .db
-            .begin()
-            .await
-            .map_err(|e| anyhow::anyhow!("开启配置保存事务失败: {e}"))?;
+        let txn = self.db.begin().await?;
+        let mut written_keys: Vec<&str> =
+            vec![CONFIG_KEY_UPDATE_SOURCE, CONFIG_KEY_AUTO_UPDATE_ENABLED];
         self.upsert_config_value_conn(&txn, CONFIG_KEY_UPDATE_SOURCE, source, "IP 库更新源")
             .await?;
         if let Some(stored) = &account_id_stored {
@@ -362,6 +374,7 @@ impl IpLocationService {
                 "MaxMind Account ID（加密）",
             )
             .await?;
+            written_keys.push(CONFIG_KEY_MAXMIND_ACCOUNT_ID);
         }
         if let Some(stored) = &license_key_stored {
             self.upsert_config_value_conn(
@@ -371,6 +384,7 @@ impl IpLocationService {
                 "MaxMind License Key（加密）",
             )
             .await?;
+            written_keys.push(CONFIG_KEY_MAXMIND_LICENSE_KEY);
         }
         self.upsert_config_value_conn(
             &txn,
@@ -379,9 +393,16 @@ impl IpLocationService {
             "是否启用自动更新",
         )
         .await?;
-        txn.commit()
-            .await
-            .map_err(|e| anyhow::anyhow!("提交配置保存事务失败: {e}"))?;
+        txn.commit().await?;
+
+        // b584：平台层键直接落库后必须走统一的精确缓存失效（立即 DEL + 延迟二次删除），
+        // 与参数配置管理面保持同一读后一致性，避免旧值继续服务到 300s TTL。
+        crate::service::sys_config_service::SysConfigService::new(
+            self.db.clone(),
+            self.store.clone(),
+        )
+        .invalidate_platform_cache_keys(&written_keys)
+        .await;
 
         Ok(())
     }
@@ -722,49 +743,30 @@ impl IpLocationService {
             .unwrap_or_default())
     }
 
-    /// 写入单个配置项（b284）：判存在与写入同连接，供多键单事务复用
+    /// 写入单个平台配置项（b584）：借助 `(tenant_id, config_key)` 复合唯一键做数据库
+    /// 原生原子 upsert，只更新值/时间/操作者，不再先 SELECT 后整行 update；插入缺失行
+    /// 时保留完整展示元数据与 fail-closed 治理列。
     async fn upsert_config_value_conn<C: sea_orm::ConnectionTrait>(
         &self,
         conn: &C,
         key: &str,
         value: &str,
         name: &str,
-    ) -> anyhow::Result<()> {
-        use sea_orm::{ActiveModelTrait, Set};
-        let repo = crate::repository::sys_config::SysConfigRepository::new(self.db.clone());
-        let existing = repo
-            .find_platform_by_key_conn(conn, key)
-            .await
-            .map_err(|e| anyhow::anyhow!("查询 sys_config 失败: {}", e))?;
-
-        if let Some(model) = existing {
-            let mut active: crate::entity::sys_config::ActiveModel = model.into();
-            active.config_value = Set(Some(value.to_string()));
-            active.update_time = Set(Some(crate::common::datetime::now_naive()));
-            active
-                .update(conn)
-                .await
-                .map_err(|e| anyhow::anyhow!("更新 sys_config 失败: {}", e))?;
-        } else {
-            let active = crate::entity::sys_config::ActiveModel {
-                config_name: Set(Some(name.to_string())),
-                config_key: Set(key.to_string()),
-                config_value: Set(Some(value.to_string())),
-                config_type: Set(Some("Y".to_string())),
-                // 显式落平台层（与读取谓词同层；依赖 Default 的 0 值不如写明语义）
-                tenant_id: Set(0),
-                create_by: Set(Some("admin".to_string())),
-                create_time: Set(Some(crate::common::datetime::now_naive())),
-                remark: Set(Some("IP 库管理配置".to_string())),
-                ..Default::default()
-            };
-            active
-                .insert(conn)
-                .await
-                .map_err(|e| anyhow::anyhow!("插入 sys_config 失败: {}", e))?;
-        }
-
-        Ok(())
+    ) -> Result<(), sea_orm::DbErr> {
+        let row = crate::repository::sys_config::PlatformConfigWrite {
+            key,
+            value,
+            name,
+            config_type: "Y",
+            operator: "admin",
+            remark: Some("IP 库管理配置"),
+        };
+        crate::repository::sys_config::SysConfigRepository::upsert_platform_value_conn(
+            conn,
+            &row,
+            crate::common::datetime::now_naive(),
+        )
+        .await
     }
 }
 
@@ -906,13 +908,7 @@ mod tests {
             .find("pub async fn get_status(")
             .expect("save_config 结束锚点必须存在");
         let body = &rest[..end];
-        assert!(
-            body.contains(
-                "
-            .begin()"
-            ),
-            "必须显式开事务"
-        );
+        assert!(body.contains(".begin()"), "必须显式开事务");
         assert_eq!(
             body.matches("upsert_config_value_conn(").count(),
             4,
@@ -1127,5 +1123,192 @@ mod tests {
         ] {
             assert!(v.get(key).is_some(), "线上字段丢失：{key}");
         }
+    }
+
+    /// b584 形状锁：IP 库配置保存必须共用参数配置写闸、原子 upsert（禁止先查后整行 update）
+    /// 与统一平台缓存失效；仓库层的平台键 upsert 必须使用 `(tenant_id, config_key)` 冲突目标。
+    #[test]
+    fn b584_ip_location_config_save_uses_shared_atomic_upsert_guard_and_cache_invalidation() {
+        let src = include_str!("ip_location_service.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let save = crate::common::prod_scan::fn_body(prod, "pub async fn save_config")
+            .expect("save_config 函数体采集失败");
+        let guard = save
+            .find("write_guard::acquire_config_write(&self.store)")
+            .expect("save_config 必须抢参数配置写闸");
+        let tx = save.find(".begin()").expect("save_config 必须开事务");
+        assert!(guard < tx, "抢配置写闸必须早于事务开始");
+        assert!(
+            save.contains("invalidate_platform_cache_keys(&written_keys)"),
+            "提交后必须失效实际写入键的平台默认层缓存"
+        );
+        assert!(
+            !save.contains("find_platform_by_key_conn"),
+            "save_config 不得残留先查后写的旧路径"
+        );
+
+        let helper = crate::common::prod_scan::fn_body(prod, "async fn upsert_config_value_conn")
+            .expect("upsert_config_value_conn 函数体采集失败");
+        assert!(
+            helper.contains("upsert_platform_value_conn("),
+            "单键写入必须委托共享原子 upsert"
+        );
+        assert!(
+            !helper.contains("active.update(conn)") && !helper.contains("model.into()"),
+            "禁止整行旧快照 ActiveModel 回写"
+        );
+
+        let repo_src = include_str!("../repository/sys_config.rs");
+        let repo_prod = repo_src.split("#[cfg(test)]").next().unwrap_or(repo_src);
+        let upsert =
+            crate::common::prod_scan::fn_body(repo_prod, "pub async fn upsert_platform_value_conn")
+                .expect("upsert_platform_value_conn 采集失败");
+        assert!(upsert.contains("OnConflict::columns([Column::TenantId, Column::ConfigKey])"));
+        assert!(upsert.contains(
+            "update_columns([Column::ConfigValue, Column::UpdateTime, Column::UpdateBy])"
+        ));
+        assert!(
+            !upsert.contains("am.update(conn)"),
+            "平台配置原子写禁止回退整行 update"
+        );
+    }
+
+    /// b584 真迁移 SQLite 回归：配置写闸占用时 429 且不落库；释放后保存成功，
+    /// 既有行元数据不被旧快照覆盖、缺失行按完整元数据补建、平台默认层缓存被失效。
+    #[tokio::test]
+    async fn b584_save_config_preserves_metadata_invalidates_cache_and_respects_write_guard() {
+        use crate::entity::sys_config::{Column as ConfigCol, Entity as ConfigEntity};
+        use crate::repository::test_support::migrated_db;
+        use crate::shared_store::{LocalStore, SharedStore};
+        use sea_orm::{
+            ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter, Statement,
+        };
+
+        let db = migrated_db().await.expect("迁移后的临时库");
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let settings_path = format!("{}/config/config.toml", env!("CARGO_MANIFEST_DIR"));
+        let mut settings = Settings::from_file(&settings_path).expect("加载测试配置");
+        settings.config_enc_key = "0123456789abcdef0123456789abcdef".to_string();
+        let settings = Arc::new(settings);
+        let locator = Arc::new(IpLocator::new_with_xdb(
+            &settings.ip_location.mmdb_path,
+            &settings.ip_location.xdb_path,
+            settings.ip_location.xdb_enabled,
+        ));
+        let svc = IpLocationService::new(db.clone(), store.clone(), settings, locator);
+
+        let old: chrono::NaiveDateTime =
+            chrono::NaiveDateTime::parse_from_str("2020-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+                .expect("构造旧时间");
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "UPDATE sys_config SET config_name = ?, config_type = ?, remark = ?, \
+             scope = ?, tenant_editable = ?, visible_to_tenant = ?, update_time = ? \
+             WHERE tenant_id = 0 AND config_key = ?",
+            vec![
+                "自定义 IP 源名".into(),
+                "N".into(),
+                "保留备注".into(),
+                "platform_only".into(),
+                "0".into(),
+                "0".into(),
+                old.into(),
+                CONFIG_KEY_UPDATE_SOURCE.into(),
+            ],
+        ))
+        .await
+        .expect("预置既有行元数据");
+        // 删掉一个种子键，覆盖缺失行插入分支的元数据与治理列。
+        ConfigEntity::delete_many()
+            .filter(ConfigCol::TenantId.eq(0))
+            .filter(ConfigCol::ConfigKey.eq(CONFIG_KEY_AUTO_UPDATE_ENABLED))
+            .exec(&db)
+            .await
+            .expect("删除自动更新键种子");
+
+        let cache_key = format!("config:def:{CONFIG_KEY_UPDATE_SOURCE}");
+        store
+            .set_ex(&cache_key, "stale-value", 300)
+            .await
+            .expect("预置旧缓存");
+
+        // 1) 配置写闸被占用：save_config 必须拒绝（429）且不产生任何写入/缓存失效。
+        let held = crate::common::write_guard::acquire_config_write(&store)
+            .await
+            .expect("抢占配置写闸");
+        let err = svc
+            .save_config("maxmind", Some("acct-1"), Some("lic-1"), true)
+            .await
+            .expect_err("写闸占用时保存必须被拒绝");
+        assert_eq!(
+            err.code, 429,
+            "写闸占用必须透传 429，实际: {} {}",
+            err.code, err.message
+        );
+        assert_eq!(
+            store.get(&cache_key).await.expect("读缓存").as_deref(),
+            Some("stale-value"),
+            "被拒绝的保存不得提前清缓存"
+        );
+        let unchanged = ConfigEntity::find()
+            .filter(ConfigCol::TenantId.eq(0))
+            .filter(ConfigCol::ConfigKey.eq(CONFIG_KEY_UPDATE_SOURCE))
+            .one(&db)
+            .await
+            .expect("回查既有行")
+            .expect("既有行存在");
+        assert_eq!(unchanged.config_value.as_deref(), Some("p3terx"));
+        drop(held);
+
+        // 2) 释放写闸后保存成功：值/凭据生效，既有元数据保留，缺失行完整补建，缓存失效。
+        svc.save_config("maxmind", Some("acct-1"), Some("lic-1"), true)
+            .await
+            .expect("保存配置成功");
+        let cfg = svc.read_config().await.expect("读回配置");
+        assert_eq!(cfg.update_source, "maxmind");
+        assert_eq!(cfg.maxmind_account_id, "acct-1");
+        assert_eq!(cfg.maxmind_license_key, "lic-1");
+        assert!(cfg.auto_update_enabled);
+
+        let row = ConfigEntity::find()
+            .filter(ConfigCol::TenantId.eq(0))
+            .filter(ConfigCol::ConfigKey.eq(CONFIG_KEY_UPDATE_SOURCE))
+            .one(&db)
+            .await
+            .expect("回查既有行")
+            .expect("既有行存在");
+        assert_eq!(
+            row.config_name.as_deref(),
+            Some("自定义 IP 源名"),
+            "既有行展示名不得被旧快照覆盖"
+        );
+        assert_eq!(row.config_type.as_deref(), Some("N"));
+        assert_eq!(row.remark.as_deref(), Some("保留备注"));
+        assert_eq!(row.scope.as_deref(), Some("platform_only"));
+        assert_eq!(row.tenant_editable.as_deref(), Some("0"));
+        assert_eq!(row.visible_to_tenant.as_deref(), Some("0"));
+        assert!(
+            row.update_time.expect("update_time 已推进") > old,
+            "保存必须推进 update_time"
+        );
+
+        let inserted = ConfigEntity::find()
+            .filter(ConfigCol::TenantId.eq(0))
+            .filter(ConfigCol::ConfigKey.eq(CONFIG_KEY_AUTO_UPDATE_ENABLED))
+            .one(&db)
+            .await
+            .expect("回查补建行")
+            .expect("缺失键必须补建");
+        assert_eq!(inserted.config_name.as_deref(), Some("是否启用自动更新"));
+        assert_eq!(inserted.config_type.as_deref(), Some("Y"));
+        assert_eq!(inserted.remark.as_deref(), Some("IP 库管理配置"));
+        assert_eq!(inserted.create_by.as_deref(), Some("admin"));
+        assert_eq!(inserted.scope.as_deref(), Some("platform_only"));
+        assert_eq!(inserted.tenant_editable.as_deref(), Some("0"));
+        assert_eq!(inserted.visible_to_tenant.as_deref(), Some("0"));
+        assert!(
+            store.get(&cache_key).await.expect("读缓存").is_none(),
+            "保存成功后必须立即失效平台默认层缓存"
+        );
     }
 }
