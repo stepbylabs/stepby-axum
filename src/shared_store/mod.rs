@@ -379,12 +379,12 @@ pub trait SharedStore: Send + Sync {
 
     /// 集合添加成员并刷新 TTL（原 `SADD + EXPIRE ttl` 两段式语义，两段合并）。
     /// - redis 档：SADD + EXPIRE 单次 pipe（与原两段式逐字节等价）；
-    /// - local 档：`sys_shared_kv` JSON 数组 get→append→set_ex（非原子，
-    ///   并发窗口说明见 [`LocalStore::set_add`] 实现注释；SCAN 全量吊销路径兜底）。
+    /// - local 档：`sys_shared_kv` JSON 数组（读取旧值后以旧值 CAS 条件更新/插入并重试，
+    ///   并发不丢成员；`revoke_all_for_user` 仍保留按绑定扫描兜底——见 [`LocalStore::set_add`]）。
     async fn set_add(&self, key: &str, member: &str, ttl_secs: u64) -> Result<(), StoreError>;
 
     /// 集合移除成员（原 SREM 语义；集合变空时等价 Redis「空集合键自动消失」）。
-    /// - redis 档：SREM；local 档：JSON 数组 remove→回写/删键。
+    /// - redis 档：SREM；local 档：JSON 数组 remove→旧值 CAS 回写/删键（不续期，空集删键）。
     async fn set_rem(&self, key: &str, member: &str) -> Result<(), StoreError>;
 
     /// 集合全量成员（原 SMEMBERS 语义；键不存在返回空集）。
@@ -464,7 +464,7 @@ pub fn glob_match(pattern: &str, key: &str) -> bool {
 
 /// b281：按绑定 JSON 的 `user_id` 从 `sso:at:*` / `sso:rt:*` 全量扫描出归属 uid 的 hash。
 ///
-/// 为什么必须有这条兜底：local 档 `set_add` 用 JSON 数组 get→append→set_ex 承载"用户→令牌"
+/// 为什么必须有这条兜底：local 档 `set_add` 曾用 JSON 数组 get→append→set_ex 承载"用户→令牌"
 /// 索引，同用户毫秒级并发双签发会后写覆盖前写丢成员；原注释声称"全量吊销有 SCAN 兜底"，
 /// 但生产代码里从未实现 ⇒ 丢成员的令牌躲过撤权，`userinfo` 只认绑定仍放行已停用用户。
 /// 本函数把该前提做成两档共用的事实源（`user_id` 是全局主键，不涉及租户边界）；

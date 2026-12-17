@@ -54,6 +54,8 @@ const AT_KEY_PREFIX: &str = "sso:at:";
 const USER_AT_KEY_PREFIX: &str = "sso:user_at:";
 /// 登录会话索引（v3-P0-B）：`sso:sess:{uid}` = Set(token_hash)，end_session 时定位该用户全部登录会话
 const SESS_KEY_PREFIX: &str = "sso:sess:";
+/// 在线会话键前缀：`online:{token_hash}` → `OnlineSession` JSON（含 user_id，供丢索引兜底扫描）
+const ONLINE_KEY_PREFIX: &str = "online:";
 /// v5-D3：refresh_token（不透明令牌）Redis key 前缀：key = `sso:rt:{sha256(token)}`
 const RT_KEY_PREFIX: &str = "sso:rt:";
 /// v5-D3：用户 → 已签发 refresh_token 集合：登出/强退/改密时按用户全量吊销
@@ -3523,7 +3525,7 @@ impl SsoService {
     /// 失败时留下"已拉黑 N 条"的假成功日志。
     async fn blacklist_user_sessions(&self, store: &Arc<dyn SharedStore>, user_id: i64) {
         let sess_key = format!("{}{}", SESS_KEY_PREFIX, user_id);
-        let hashes: Vec<String> = match store.set_members(&sess_key).await {
+        let mut hashes: Vec<String> = match store.set_members(&sess_key).await {
             Ok(v) => v,
             Err(e) => {
                 tracing::error!(
@@ -3534,6 +3536,33 @@ impl SsoService {
                 return;
             }
         };
+        // b586：`sso:sess:{uid}` 索引是集合化的加速结构，历史并发读改写可能丢成员
+        // （登录会话没有 sso:at/sso:rt 那样的绑定扫描入口，不能丢）。按在线会话
+        // `online:{token_hash}` 的 `OnlineSession.user_id` 全量扫描兜底并合并去重；
+        // 扫描失败只降级为索引成员并留痕，不阻断已确认成员的拉黑。
+        let uid_text = user_id.to_string();
+        match crate::shared_store::binding_hashes_for_user(
+            store.as_ref(),
+            ONLINE_KEY_PREFIX,
+            &uid_text,
+        )
+        .await
+        {
+            Ok(extra) => {
+                for hash in extra {
+                    if !hashes.contains(&hash) {
+                        hashes.push(hash);
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::error!(
+                    user_id,
+                    error = %e,
+                    "扫描在线会话兜底失败（跨端拉黑仅覆盖索引成员）"
+                );
+            }
+        }
         if hashes.is_empty() {
             return;
         }
@@ -5706,5 +5735,108 @@ mod tests {
                 "{name} 必须同步推进 update_time，避免并发删除/编辑基于旧时间误判"
             );
         }
+    }
+
+    /// b586 形状锁：跨端拉黑会话必须按 `online:` 的 `user_id` 扫描兜底，
+    /// 且在兜底合并之后才判空返回（不能在扫描前 `hashes.is_empty()` 早退）。
+    #[test]
+    fn b586_blacklist_user_sessions_scans_online_fallback() {
+        let raw = include_str!("sso_service.rs");
+        let prod = raw
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or(raw);
+        let body = crate::common::prod_scan::fn_body(prod, "async fn blacklist_user_sessions(")
+            .expect("找不到 blacklist_user_sessions");
+        let scan_at = body
+            .find("binding_hashes_for_user(")
+            .expect("blacklist_user_sessions 缺少 online 扫描兜底");
+        let empty_at = body
+            .find("if hashes.is_empty()")
+            .expect("缺少空集合早退判定");
+        assert!(
+            scan_at < empty_at,
+            "online 扫描兜底必须在 hashes.is_empty() 早退之前执行：{body}"
+        );
+        assert!(body.contains("ONLINE_KEY_PREFIX"));
+        assert!(body.contains("hashes.contains(&hash)"));
+    }
+
+    /// b586 真库回归：`sso:sess:{uid}` 索引丢成员时，按 `online:*` 归属用户扫描兜底
+    /// 仍能跨端拉黑全部登录会话，且不误伤其他用户。
+    #[tokio::test]
+    async fn b586_blacklist_user_sessions_covers_lost_index_members_via_online_scan() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        // auth_gate_check 会读 sys_user.password_version（启动时 initialize 幂等补列，
+        // 迁移库本身不含该列，这里按生产同源补齐）
+        crate::initialize::schema::ensure_user_password_version_column(&db)
+            .await
+            .expect("补建 sys_user.password_version 列失败");
+        let svc = SsoService::new(db.clone(), String::new(), vec![]);
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let online_json = |uid: i64| {
+            serde_json::json!({
+                "user_id": uid,
+                "username": "u",
+                "ip": "127.0.0.1",
+                "login_time": "2026-01-01 00:00:00",
+                "browser": "b",
+                "os": "o",
+                "jti": "j",
+                "dept_name": "",
+                "exp": 0,
+                "source": "login",
+                "tenant_id": 0
+            })
+            .to_string()
+        };
+        // 索引只剩 idx-only；lost 会话的 online 键存在但索引成员丢失
+        store
+            .set_add("sso:sess:77", "idx-only", 3600)
+            .await
+            .unwrap();
+        store
+            .set_ex("online:lost", &online_json(77), 3600)
+            .await
+            .unwrap();
+        store
+            .set_ex("online:other", &online_json(78), 3600)
+            .await
+            .unwrap();
+
+        svc.blacklist_user_sessions(&store, 77).await;
+
+        assert!(
+            store
+                .auth_gate_check("lost", "77", 0)
+                .await
+                .unwrap()
+                .blacklisted,
+            "索引外成员必须被 online 扫描兜底拉黑"
+        );
+        assert!(
+            store
+                .auth_gate_check("idx-only", "77", 0)
+                .await
+                .unwrap()
+                .blacklisted,
+            "索引内成员也必须拉黑"
+        );
+        assert!(
+            !store
+                .auth_gate_check("other", "78", 0)
+                .await
+                .unwrap()
+                .blacklisted,
+            "其他用户的在线会话不得被误拉黑"
+        );
+        assert_eq!(
+            store.get("sso:sess:77").await.unwrap(),
+            None,
+            "全部成功拉黑后应清理登录会话索引"
+        );
     }
 }

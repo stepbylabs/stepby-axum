@@ -8,11 +8,12 @@
 //!   + `sys_tenant`（status / expire_time 求值投影）
 //!
 //! # 跨方言约束（sqlite / mysql / pg 三后端共用，SQL 仅用通用子集）
-//! - **禁用** `INSERT ... ON DUPLICATE KEY UPDATE` / `ON CONFLICT`（MySQL/PG 方言不通用）
-//!   → UPSERT 一律「先 SELECT 后 UPDATE/INSERT」，INSERT 撞 PK 视为竞态回退更新；
+//! - 裸 SQL **禁用** `INSERT ... ON DUPLICATE KEY UPDATE` / `ON CONFLICT`（MySQL/PG 方言不通用）；
+//!   无条件 UPSERT 走 SeaORM `OnConflict::columns(...).update_columns(...)`（由查询构造器
+//!   按三方言生成对应语句，见 `upsert_kv`）；
 //! - **禁用** `UPDATE/DELETE ... RETURNING`（MySQL 无）→ 受影响行数以 `rows_affected` 判定；
-//! - **禁用** `SELECT ... FOR UPDATE`（SQLite 无）→ 并发正确性由「DELETE 的
-//!   `rows_affected` 判定赢家」达成（READ COMMITTED 下后到者的 DELETE WHERE 条件
+//! - **禁用** `SELECT ... FOR UPDATE`（SQLite 无）→ 并发正确性由「`UPDATE/DELETE WHERE`
+//!   旧值 CAS 的 `rows_affected` 判定赢家」达成（READ COMMITTED 下后到者的条件写
 //!   二次求值为 0 行；SQLite 串行写天然安全）。
 //!
 //! # S3 cache-aside 的裁定（重要）
@@ -23,8 +24,9 @@
 //!
 //! # 键族语义对照
 //! - `sso:user_at:{uid}` / `sso:user_rt:{uid}` / `sso:sess:{uid}`：local 档无 Set 类型
-//!   → 以 **JSON 数组字符串** 存于 `sys_shared_kv`（读改写封装在本文件
-//!   [`LocalStore::set_add`] / [`SharedStore::set_rem`] / [`SharedStore::set_members`]，与 Redis 档 SMEMBERS 语义对齐）；
+//!   → 以 **JSON 数组字符串** 存于 `sys_shared_kv`（读改写由本文件
+//!   [`LocalStore::set_add`] / [`SharedStore::set_rem`] / [`SharedStore::set_members`]
+//!   以旧值 CAS 重试封装，与 Redis 档 SMEMBERS 语义对齐，并发不丢成员）；
 //! - `blacklist:{hash}` / `sso:at:{hash}` 的阻断语义统一由 `sys_token_revocation` 承载
 //!   （source 归类，见 [`LocalStore::auth_gate_check`]）；
 //! - `tenant:state:{tid}` / `tenant:exp:{tid}` 由 `sys_tenant` 现场投影求值，
@@ -33,9 +35,10 @@
 
 use async_trait::async_trait;
 use chrono::NaiveDateTime;
+use sea_orm::sea_query::OnConflict;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, Set, Statement, TransactionTrait, Value,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, Set,
+    Statement, TransactionTrait, Value,
 };
 
 use crate::common::datetime::now_naive;
@@ -118,55 +121,120 @@ impl LocalStore {
         );
     }
 
-    /// UPSERT `sys_shared_kv`：先 SELECT 后 UPDATE/INSERT（跨方言通用写法）；
-    /// INSERT 撞 PK（并发首插竞态）回退为更新，语义对齐 Redis SETEX 的无条件覆盖。
+    /// UPSERT `sys_shared_kv`：单语句 `INSERT ... ON CONFLICT DO UPDATE`（由 SeaORM
+    /// 查询构造器按 sqlite / mysql / pg 生成对应方言），语义对齐 Redis SETEX 的无条件覆盖。
     /// `expire_at = None` 表示永不过期（对应无 TTL 键，如 pwd_ver 一类键族）。
+    ///
+    /// b586：原实现「SELECT 整行 → `Model::into()` → `am.update()` 整行回写」存在竞态：
+    /// 读到旧行后并发 `del`/过期清理把行删掉，UPDATE 0 行返回 `RecordNotUpdated`，
+    /// 正常的无条件覆盖被误报为后端错误；首插撞唯一键回退路径同样会因为行再次消失而
+    /// 报「插入竞态后消失」。单语句原子 upsert 不再读旧行，也从根上消除覆盖窗口。
     async fn upsert_kv(
         &self,
         key: &str,
         val: &str,
         expire_at: Option<i64>,
     ) -> Result<(), StoreError> {
-        if let Some(m) = KvEntity::find_by_id(key)
-            .one(&self.db)
-            .await
-            .map_err(|e| StoreError::backend(&e))?
-        {
-            let mut am: KvActive = m.into();
-            am.kv_value = Set(val.to_string());
-            am.expire_at = Set(expire_at);
-            am.update(&self.db)
-                .await
-                .map_err(|e| StoreError::backend(&e))?;
-            return Ok(());
-        }
         let am = KvActive {
             kv_key: Set(key.to_string()),
             kv_value: Set(val.to_string()),
             expire_at: Set(expire_at),
         };
-        match KvEntity::insert(am).exec(&self.db).await {
-            Ok(_) => Ok(()),
-            Err(e) if is_unique_conflict(&e) => {
-                // 竞态兜底：另一协程/实例先插入 → 重新走更新路径
-                match KvEntity::find_by_id(key).one(&self.db).await {
-                    Ok(Some(m)) => {
-                        let mut am: KvActive = m.into();
-                        am.kv_value = Set(val.to_string());
-                        am.expire_at = Set(expire_at);
-                        am.update(&self.db)
-                            .await
-                            .map_err(|e| StoreError::backend(&e))?;
-                        Ok(())
-                    }
-                    Ok(None) => Err(StoreError::Backend(format!(
-                        "sys_shared_kv 行在插入竞态后消失: {key}"
-                    ))),
-                    Err(e) => Err(StoreError::backend(&e)),
-                }
+        KvEntity::insert(am)
+            .on_conflict(
+                OnConflict::columns([KvColumn::KvKey])
+                    .update_columns([KvColumn::KvValue, KvColumn::ExpireAt])
+                    .to_owned(),
+            )
+            .exec(&self.db)
+            .await
+            .map_err(|e| StoreError::backend(&e))?;
+        Ok(())
+    }
+
+    /// 旧值 CAS 覆盖 `sys_shared_kv` 行：仅当 `kv_value` 与 `expire_at` 均与读到的
+    /// 旧值一致时更新为 `(new_value, new_expire)`，返回是否命中（`rows_affected == 1`）。
+    /// 供 `set_add` / `set_rem` 的集合读改写使用；未命中即并发改写，
+    /// 由调用方重读重试。
+    async fn cas_replace_kv(
+        &self,
+        key: &str,
+        old_value: &str,
+        old_expire: Option<i64>,
+        new_value: &str,
+        new_expire: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        let rows = match old_expire {
+            Some(exp) => {
+                self.db
+                    .execute_raw(self.stmt(
+                        "UPDATE sys_shared_kv SET kv_value = ?, expire_at = ? \
+                         WHERE kv_key = ? AND kv_value = ? AND expire_at = ?",
+                        vec![
+                            new_value.to_owned().into(),
+                            new_expire.into(),
+                            key.to_owned().into(),
+                            old_value.to_owned().into(),
+                            exp.into(),
+                        ],
+                    ))
+                    .await
             }
-            Err(e) => Err(StoreError::backend(&e)),
+            None => {
+                self.db
+                    .execute_raw(self.stmt(
+                        "UPDATE sys_shared_kv SET kv_value = ?, expire_at = ? \
+                         WHERE kv_key = ? AND kv_value = ? AND expire_at IS NULL",
+                        vec![
+                            new_value.to_owned().into(),
+                            new_expire.into(),
+                            key.to_owned().into(),
+                            old_value.to_owned().into(),
+                        ],
+                    ))
+                    .await
+            }
         }
+        .map_err(|e| StoreError::backend(&e))?
+        .rows_affected();
+        Ok(rows == 1)
+    }
+
+    /// 旧值 CAS 删除 `sys_shared_kv` 行：仅当 `kv_value` 与 `expire_at` 均未变时删除，
+    /// 返回是否命中。避免 `set_rem` 删空集合时误删并发 `set_add` 刚写入的新值。
+    async fn cas_delete_kv(
+        &self,
+        key: &str,
+        old_value: &str,
+        old_expire: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        let rows = match old_expire {
+            Some(exp) => {
+                self.db
+                    .execute_raw(self.stmt(
+                        "DELETE FROM sys_shared_kv \
+                         WHERE kv_key = ? AND kv_value = ? AND expire_at = ?",
+                        vec![
+                            key.to_owned().into(),
+                            old_value.to_owned().into(),
+                            exp.into(),
+                        ],
+                    ))
+                    .await
+            }
+            None => {
+                self.db
+                    .execute_raw(self.stmt(
+                        "DELETE FROM sys_shared_kv \
+                         WHERE kv_key = ? AND kv_value = ? AND expire_at IS NULL",
+                        vec![key.to_owned().into(), old_value.to_owned().into()],
+                    ))
+                    .await
+            }
+        }
+        .map_err(|e| StoreError::backend(&e))?
+        .rows_affected();
+        Ok(rows == 1)
     }
 }
 
@@ -833,57 +901,126 @@ impl SharedStore for LocalStore {
         Ok(count + rt_count)
     }
 
-    /// 集合添加成员：JSON 数组 get→append→set_ex 读改写（对齐 Redis SADD+EXPIRE）。
+    /// 集合添加成员并刷新 TTL（对齐 Redis SADD+EXPIRE）。
     ///
-    /// ⚠ 非原子：同键并发 set_add 存在「后写覆盖前写」的丢成员窗口（同用户毫秒级并发
-    /// 双签发才会触发）。b281 前本注释声称"全量吊销有 SCAN 兜底"，但生产代码里那条
-    /// 兜底并不存在 ⇒ 丢成员等于漏吊销。现已由 `revoke_all_for_user` 调用共享的
-    /// `binding_hashes_for_user`（两档同口径）按绑定 `user_id` 全量扫描兜底，索引
-    /// 退化为加速结构，丢成员不再影响吊销全量性。
+    /// b586：原实现为 `get`→append→`set_ex` 两段读改写，同键并发 set_add 会互相覆盖
+    /// 丢成员；`sso:sess:{uid}`（浏览器 SSO 登录会话索引）只认该集合，没有绑定扫描兜底，
+    /// 丢成员会直接导致 `end_session` 跨端拉黑漏掉有效会话。现改为 CAS 重试闭环：
+    /// 读旧值与旧过期时间 → 条件 UPDATE（或插入）→ 0 行视为并发改写并重读重试；
+    /// 连续竞争耗尽 fail-closed 返回 Err，不静默丢成员。
     async fn set_add(&self, key: &str, member: &str, ttl_secs: u64) -> Result<(), StoreError> {
-        let mut members: Vec<String> = match self.get(key).await? {
-            Some(json) => serde_json::from_str(&json)
-                .map_err(|e| StoreError::Corrupted(format!("集合键损坏 {key}: {e}")))?,
-            None => Vec::new(),
-        };
-        if !members.iter().any(|m| m == member) {
-            members.push(member.to_string());
+        for _ in 0..32u32 {
+            let row = self
+                .db
+                .query_one_raw(self.stmt(
+                    "SELECT kv_value, expire_at FROM sys_shared_kv WHERE kv_key = ?",
+                    vec![key.to_owned().into()],
+                ))
+                .await
+                .map_err(|e| StoreError::backend(&e))?;
+            let Some(r) = row else {
+                let exp = now_secs() + ttl_secs as i64;
+                let json = serde_json::to_string(&[member])
+                    .map_err(|e| StoreError::Corrupted(format!("集合序列化失败 {key}: {e}")))?;
+                match self
+                    .db
+                    .execute_raw(self.stmt(
+                        "INSERT INTO sys_shared_kv (kv_key, kv_value, expire_at) VALUES (?, ?, ?)",
+                        vec![key.to_owned().into(), json.into(), exp.into()],
+                    ))
+                    .await
+                {
+                    Ok(_) => return Ok(()),
+                    Err(e) if is_unique_conflict(&e) => continue,
+                    Err(e) => return Err(StoreError::backend(&e)),
+                }
+            };
+            let old_value: String = r
+                .try_get::<String>("", "kv_value")
+                .map_err(|e| StoreError::backend(&e))?;
+            let old_expire: Option<i64> = r
+                .try_get::<Option<i64>>("", "expire_at")
+                .map_err(|e| StoreError::backend(&e))?;
+            let mut members: Vec<String> = if is_expired(old_expire) {
+                Vec::new()
+            } else {
+                serde_json::from_str(&old_value)
+                    .map_err(|e| StoreError::Corrupted(format!("集合键损坏 {key}: {e}")))?
+            };
+            if !members.iter().any(|m| m == member) {
+                members.push(member.to_string());
+            }
+            let json = serde_json::to_string(&members)
+                .map_err(|e| StoreError::Corrupted(format!("集合序列化失败 {key}: {e}")))?;
+            let new_exp = Some(now_secs() + ttl_secs as i64);
+            if self
+                .cas_replace_kv(key, &old_value, old_expire, &json, new_exp)
+                .await?
+            {
+                return Ok(());
+            }
         }
-        let json = serde_json::to_string(&members)
-            .map_err(|e| StoreError::Corrupted(format!("集合序列化失败 {key}: {e}")))?;
-        self.set_ex(key, &json, ttl_secs).await
+        Err(StoreError::Backend(
+            "集合键 set_add 并发 CAS 重试耗尽".to_string(),
+        ))
     }
 
-    /// 集合移除成员：JSON 数组 remove→回写；移除后为空则删整键
+    /// 集合移除成员：JSON 数组 remove→条件回写；移除后为空则条件删整键
     /// （等价 Redis「空集合键自动消失」）。键不存在/已过期/成员不在 = 幂等成功。
     /// 注意回写保留原 `expire_at`（对齐 SREM 不触碰 TTL 的语义，不续期）。
+    ///
+    /// b586：原实现先读行再无条件 `del`/`upsert_kv`，并发 `set_add` 的新成员会被
+    /// 旧快照覆盖或整键误删。现改为与 `set_add` 同一套旧值 CAS 重试闭环。
     async fn set_rem(&self, key: &str, member: &str) -> Result<(), StoreError> {
-        let Some(m) = KvEntity::find_by_id(key)
-            .one(&self.db)
-            .await
-            .map_err(|e| StoreError::backend(&e))?
-        else {
-            return Ok(()); // 键不存在：成员必然不在，幂等
-        };
-        if is_expired(m.expire_at) {
-            return Ok(()); // 已过期 = 等价键已消失（惰性清理留给 get 路径），幂等成功
-        }
-        let members: Vec<String> = serde_json::from_str(&m.kv_value)
-            .map_err(|e| StoreError::Corrupted(format!("集合键损坏 {key}: {e}")))?;
-        let original_len = members.len();
-        let remaining: Vec<String> = members
-            .into_iter()
-            .filter(|x| x.as_str() != member)
-            .collect();
-        if remaining.is_empty() {
-            let key_owned = key.to_string();
-            self.del(std::slice::from_ref(&key_owned)).await?;
-        } else if remaining.len() != original_len {
+        for _ in 0..32u32 {
+            let row = self
+                .db
+                .query_one_raw(self.stmt(
+                    "SELECT kv_value, expire_at FROM sys_shared_kv WHERE kv_key = ?",
+                    vec![key.to_owned().into()],
+                ))
+                .await
+                .map_err(|e| StoreError::backend(&e))?;
+            let Some(r) = row else {
+                return Ok(()); // 键不存在：成员必然不在，幂等
+            };
+            let old_value: String = r
+                .try_get::<String>("", "kv_value")
+                .map_err(|e| StoreError::backend(&e))?;
+            let old_expire: Option<i64> = r
+                .try_get::<Option<i64>>("", "expire_at")
+                .map_err(|e| StoreError::backend(&e))?;
+            if is_expired(old_expire) {
+                return Ok(()); // 已过期 = 等价键已消失（惰性清理留给 get 路径），幂等成功
+            }
+            let members: Vec<String> = serde_json::from_str(&old_value)
+                .map_err(|e| StoreError::Corrupted(format!("集合键损坏 {key}: {e}")))?;
+            let original_len = members.len();
+            let remaining: Vec<String> = members
+                .into_iter()
+                .filter(|x| x.as_str() != member)
+                .collect();
+            if remaining.len() == original_len {
+                return Ok(());
+            }
+            if remaining.is_empty() {
+                if self.cas_delete_kv(key, &old_value, old_expire).await? {
+                    return Ok(());
+                }
+                continue;
+            }
             let json = serde_json::to_string(&remaining)
                 .map_err(|e| StoreError::Corrupted(format!("集合序列化失败 {key}: {e}")))?;
-            self.upsert_kv(key, &json, m.expire_at).await?;
+            if self
+                .cas_replace_kv(key, &old_value, old_expire, &json, old_expire)
+                .await?
+            {
+                return Ok(());
+            }
         }
-        Ok(())
+        Err(StoreError::Backend(
+            "集合键 set_rem 并发 CAS 重试耗尽".to_string(),
+        ))
     }
 
     /// 集合全量成员：JSON 数组解析；键不存在/已过期 = 空集（等价 SMEMBERS 空键语义）
@@ -1150,6 +1287,21 @@ mod tests {
             .await
             .expect("建 auth 投影表失败");
         }
+    }
+
+    /// 读取 sys_shared_kv 行原始 expire_at（用于验证 set_rem 不触碰 TTL）
+    async fn kv_expire_at(db: &DatabaseConnection, key: &str) -> Option<i64> {
+        let row = db
+            .query_one_raw(Statement::from_sql_and_values(
+                db.get_database_backend(),
+                "SELECT expire_at FROM sys_shared_kv WHERE kv_key = ?",
+                vec![key.to_owned().into()],
+            ))
+            .await
+            .expect("查询 expire_at 失败")
+            .expect("sys_shared_kv 行应存在");
+        row.try_get::<Option<i64>>("", "expire_at")
+            .expect("读取 expire_at 失败")
     }
 
     fn past_exp() -> i64 {
@@ -1547,11 +1699,22 @@ mod tests {
             prod.contains("Ok(res) if res.rows_affected() == 1"),
             "CAS 必须以 rows_affected==1 判定赢家（落空回滚重试）"
         );
-        // decr 同族：递减更新与归零删除都必须带旧值条件
+        // decr 同族：递减更新与归零删除都必须带旧值条件。
+        // b586：按函数体分别计数（不再全文件匹配），避免把同族集合 CAS 辅助函数
+        // 的同形条件算进来，同时仍钉住 incr 1 处 + decr 2 处共 3 处旧值比对。
+        let incr = crate::common::prod_scan::fn_body(prod, "async fn try_incr_once(")
+            .expect("找不到 try_incr_once");
+        let decr = crate::common::prod_scan::fn_body(prod, "async fn decr(").expect("找不到 decr");
+        let needle = "WHERE kv_key = ? AND kv_value = ?";
         assert_eq!(
-            prod.matches("WHERE kv_key = ? AND kv_value = ?").count(),
-            3,
-            "incr/decr(更新)/decr(归零删) 三处 CAS 条件必须齐备（少了=同族回退）"
+            incr.matches(needle).count(),
+            1,
+            "try_incr_once 必须保留 1 处旧值 CAS 条件"
+        );
+        assert_eq!(
+            decr.matches(needle).count(),
+            2,
+            "decr(更新)/decr(归零删) 两处 CAS 条件必须齐备（少了=同族回退）"
         );
     }
 
@@ -2091,6 +2254,250 @@ mod tests {
         assert_eq!(s.get("sso:at:h9").await.unwrap(), None);
         // 幂等：重复 revoke 不炸（max 语义跳过）
         s.revoke_session("h9", 1000).await.unwrap();
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// b586 形状锁：`upsert_kv` 必须单语句原子 upsert（禁先查后整行回写），
+    /// `set_add` / `set_rem` 必须走旧值 CAS 重试闭环（禁 get→set_ex 读改写、
+    /// 禁无条件 `del` / `upsert_kv` 回写），CAS 条件必须同时比对值与过期时间
+    /// （含 `expire_at IS NULL` 分支，防永不过期行被漏判/误判）。
+    #[test]
+    fn b586_kv_upsert_and_set_writes_are_atomic_and_shape_locked() {
+        let src = include_str!("local_store.rs");
+        let prod = src.split("#[cfg(test)]").next().expect("生产代码分界缺失");
+        let body = |sig: &str| {
+            crate::common::prod_scan::fn_body(prod, sig)
+                .unwrap_or_else(|| panic!("找不到生产函数 {sig}"))
+        };
+
+        let upsert = body("async fn upsert_kv(");
+        assert!(
+            upsert.contains("OnConflict::columns([KvColumn::KvKey])"),
+            "upsert_kv 必须走单语句 OnConflict upsert：{upsert}"
+        );
+        assert!(
+            upsert.contains("update_columns([KvColumn::KvValue, KvColumn::ExpireAt])"),
+            "upsert_kv 冲突分支只允许更新值/TTL 两列：{upsert}"
+        );
+        assert!(
+            upsert.contains(".exec(&self.db)"),
+            "upsert_kv 必须直接执行单语句：{upsert}"
+        );
+        for banned in [
+            "find_by_id",
+            ".update(&self.db)",
+            "KvActive = m.into()",
+            "行在插入竞态后消失",
+        ] {
+            assert!(
+                !upsert.contains(banned),
+                "upsert_kv 不得残留先查后写/整行回写形状 `{banned}`：{upsert}"
+            );
+        }
+
+        let set_add = body("async fn set_add(&self");
+        for required in [
+            "cas_replace_kv(",
+            "is_unique_conflict(",
+            "for _ in 0..32u32",
+        ] {
+            assert!(
+                set_add.contains(required),
+                "set_add 缺 CAS/冲突重试要素 `{required}`：{set_add}"
+            );
+        }
+        for banned in ["self.get(", "self.set_ex(", "upsert_kv(", "self.del("] {
+            assert!(
+                !set_add.contains(banned),
+                "set_add 不得退回非原子读改写 `{banned}`：{set_add}"
+            );
+        }
+
+        let set_rem = body("async fn set_rem(&self");
+        for required in ["cas_replace_kv(", "cas_delete_kv(", "for _ in 0..32u32"] {
+            assert!(
+                set_rem.contains(required),
+                "set_rem 缺 CAS 重试要素 `{required}`：{set_rem}"
+            );
+        }
+        for banned in ["self.del(", "upsert_kv(", "find_by_id"] {
+            assert!(
+                !set_rem.contains(banned),
+                "set_rem 不得退回无条件回写/整键删 `{banned}`：{set_rem}"
+            );
+        }
+
+        let cas_replace = body("async fn cas_replace_kv(");
+        for required in [
+            "AND kv_value = ? AND expire_at = ?",
+            "AND kv_value = ? AND expire_at IS NULL",
+            "rows == 1",
+        ] {
+            assert!(
+                cas_replace.contains(required),
+                "cas_replace_kv 缺旧值 CAS 条件 `{required}`：{cas_replace}"
+            );
+        }
+        let cas_delete = body("async fn cas_delete_kv(");
+        for required in [
+            "DELETE FROM sys_shared_kv",
+            "AND kv_value = ? AND expire_at = ?",
+            "AND kv_value = ? AND expire_at IS NULL",
+        ] {
+            assert!(
+                cas_delete.contains(required),
+                "cas_delete_kv 缺旧值 CAS 条件 `{required}`：{cas_delete}"
+            );
+        }
+    }
+
+    /// b586 真库回归：`upsert_kv` 单语句原子 upsert 在并发 set_ex/del 下不失败，
+    /// 且覆盖写会同时替换值与 TTL（不能像旧整行回写那样受删行竞态影响）。
+    #[tokio::test]
+    async fn b586_upsert_kv_is_atomic_under_concurrent_set_and_delete() {
+        let (s, db, path) = new_store().await;
+        s.set_ex("b586:overwrite", "v1", 100).await.unwrap();
+        let first_exp = kv_expire_at(&db, "b586:overwrite").await;
+        s.set_ex("b586:overwrite", "v2", 30).await.unwrap();
+        let second_exp = kv_expire_at(&db, "b586:overwrite").await;
+        assert_eq!(
+            s.get("b586:overwrite").await.unwrap().as_deref(),
+            Some("v2")
+        );
+        assert!(
+            matches!((first_exp, second_exp), (Some(a), Some(b)) if b < a),
+            "覆盖写必须刷新 expire_at：{first_exp:?} -> {second_exp:?}"
+        );
+
+        let mut handles = Vec::new();
+        for i in 0..8u32 {
+            let store = LocalStore::new(db.clone());
+            handles.push(tokio::spawn(async move {
+                for j in 0..6u32 {
+                    store
+                        .set_ex("b586:race", &format!("v-{i}-{j}"), 100)
+                        .await?;
+                }
+                Ok::<(), StoreError>(())
+            }));
+        }
+        for _ in 0..4u32 {
+            let store = LocalStore::new(db.clone());
+            handles.push(tokio::spawn(async move {
+                for _ in 0..12u32 {
+                    store.del(&["b586:race".to_string()]).await?;
+                }
+                Ok::<(), StoreError>(())
+            }));
+        }
+        for h in handles {
+            h.await
+                .expect("并发任务不得 panic")
+                .expect("并发 set_ex/del 不得因删行竞态报错");
+        }
+        // 竞态结束后无条件覆盖仍可用
+        s.set_ex("b586:race", "final", 100).await.unwrap();
+        assert_eq!(s.get("b586:race").await.unwrap().as_deref(), Some("final"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// b586 真库回归：并发 `set_add` 不丢成员（覆盖 `sso:sess:{uid}` 多端登录索引）、
+    /// 并发 `set_add`/`set_rem` 线性化不误删新成员、`set_rem` 不续期 TTL。
+    #[tokio::test]
+    async fn b586_concurrent_set_add_and_set_rem_keep_all_members() {
+        let (s, db, path) = new_store().await;
+        // 1) 8 路并发 set_add 同键：旧实现后写覆盖前写会丢成员
+        let mut handles = Vec::new();
+        for i in 0..8u32 {
+            let store = LocalStore::new(db.clone());
+            handles.push(tokio::spawn(async move {
+                store.set_add("sso:sess:7", &format!("h{i}"), 600).await
+            }));
+        }
+        for h in handles {
+            h.await
+                .expect("set_add 任务不得 panic")
+                .expect("并发 set_add 不得失败");
+        }
+        let mut members = s.set_members("sso:sess:7").await.unwrap();
+        members.sort();
+        let mut expected: Vec<String> = (0..8).map(|i| format!("h{i}")).collect();
+        expected.sort();
+        assert_eq!(members, expected, "并发 set_add 不得丢失任何成员");
+        let ttl = s.ttl("sso:sess:7").await.unwrap().expect("集合键应带 TTL");
+        assert!((550..=600).contains(&ttl), "set_add 应刷新 TTL，实测 {ttl}");
+
+        // 2) 并发 add/rem 混合：所有操作都成功且最终成员满足集合运算
+        let mut handles = Vec::new();
+        for m in ["c", "d", "e", "f"] {
+            let store = LocalStore::new(db.clone());
+            handles.push(tokio::spawn(async move {
+                store.set_add("sso:sess:8", m, 300).await
+            }));
+        }
+        s.set_add("sso:sess:8", "a", 300).await.unwrap();
+        s.set_add("sso:sess:8", "b", 300).await.unwrap();
+        let exp_before = kv_expire_at(&db, "sso:sess:8").await;
+        for m in ["a", "b"] {
+            let store = LocalStore::new(db.clone());
+            handles.push(tokio::spawn(
+                async move { store.set_rem("sso:sess:8", m).await },
+            ));
+        }
+        for h in handles {
+            h.await
+                .expect("集合写任务不得 panic")
+                .expect("并发 set_add/set_rem 不得失败");
+        }
+        let mut members = s.set_members("sso:sess:8").await.unwrap();
+        members.sort();
+        assert_eq!(members, vec!["c", "d", "e", "f"], "混合增删不得丢成员");
+        assert_eq!(
+            kv_expire_at(&db, "sso:sess:8").await,
+            exp_before,
+            "set_rem 不续期，expire_at 必须保持不变"
+        );
+
+        // 3) 删最后一个成员与新增成员并发：排空删除不得误删并发写入的新成员
+        for round in 0..8u32 {
+            let key = format!("sso:sess:9:{round}");
+            s.set_add(&key, "x", 300).await.unwrap();
+            let rem = LocalStore::new(db.clone());
+            let add = LocalStore::new(db.clone());
+            let key_rem = key.clone();
+            let key_add = key.clone();
+            let (r_rem, r_add) =
+                tokio::join!(rem.set_rem(&key_rem, "x"), add.set_add(&key_add, "y", 300));
+            r_rem.expect("并发 set_rem 不得失败");
+            r_add.expect("并发 set_add 不得失败");
+            assert_eq!(
+                s.set_members(&key).await.unwrap(),
+                vec!["y".to_string()],
+                "删除 x 与新增 y 并发后只允许留下 y"
+            );
+        }
+
+        // 4) 过期/损坏键边界与旧语义一致：过期按空集重建，未过期损坏返回 Corrupted
+        s.set_ex("sso:sess:10", "not-json", 0).await.unwrap();
+        s.set_add("sso:sess:10", "ok", 100).await.unwrap();
+        assert_eq!(s.set_members("sso:sess:10").await.unwrap(), vec!["ok"]);
+        s.set_ex("sso:sess:11", "not-json", 100).await.unwrap();
+        assert!(matches!(
+            s.set_add("sso:sess:11", "x", 100).await,
+            Err(StoreError::Corrupted(msg)) if msg.contains("集合键损坏")
+        ));
+        assert!(matches!(
+            s.set_rem("sso:sess:11", "x").await,
+            Err(StoreError::Corrupted(msg)) if msg.contains("集合键损坏")
+        ));
+        // 删空集合键应真正消失
+        s.set_add("sso:sess:12", "only", 100).await.unwrap();
+        s.set_rem("sso:sess:12", "only").await.unwrap();
+        assert_eq!(s.get("sso:sess:12").await.unwrap(), None);
+        assert_eq!(
+            s.set_members("sso:sess:12").await.unwrap(),
+            Vec::<String>::new()
+        );
         let _ = std::fs::remove_file(path);
     }
 
