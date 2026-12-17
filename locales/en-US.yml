@@ -720,6 +720,7 @@ error:
     name_duplicate: Tenant name already exists
     not_found: Tenant does not exist
     conflict: Tenant information has been modified by another operation; please refresh and retry
+    package_conflict: Package feature settings have been modified by another operation; please refresh and retry
     dept_conflict: The tenant root department has been modified by another operation; please refresh and retry
     status_invalid: "status must be 0 (active) or 1 (disabled), current value: %{value}"
     status_conflict: Tenant status has been changed by another operation, please refresh and retry

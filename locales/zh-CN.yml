@@ -719,6 +719,7 @@ error:
     name_duplicate: 租户名称已存在
     not_found: 租户不存在
     conflict: 租户信息已被其他操作修改，请刷新后重试
+    package_conflict: 套餐能力位配置已被其他操作修改，请刷新后重试
     dept_conflict: 租户根部门已被其他操作修改，请刷新后重试
     status_invalid: "status 必须为 0(正常) 或 1(停用)，当前值: %{value}"
     status_conflict: 租户状态已被其他操作修改，请刷新后重试

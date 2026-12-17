@@ -1051,6 +1051,8 @@ impl SysTenantService {
         use crate::common::features::{FEATURE_OFF, FeatureSet, is_valid_mode, platform_features};
         Self::ensure_platform_operator(operator_tid)?;
         let package = self.load_package(dto.package_id).await?;
+        let package_id = dto.package_id;
+        let snapshot_update_time = package.update_time;
 
         for (key, mode) in &dto.features {
             if !is_valid_mode(key, mode) {
@@ -1079,42 +1081,80 @@ impl SysTenantService {
                 .map(|(k, v)| (k.clone(), v.clone())),
         );
         // 全默认（全关闭）时落 NULL：与存量行语义一致（`NULL` / `{}` 均 = 全默认）
-        let mut am: PkgActiveModel = package.into();
-        am.features = Set(if set.is_default() {
+        let features_value = if set.is_default() {
             None
         } else {
             Some(set.to_json())
-        });
-        am.update_by = Set(Some(operator.to_string()));
-        am.update_time = Set(Some(now_naive()));
+        };
+        let now = now_naive();
+        // `operator: &str` 不能跨进 `'static` 闭包 ⇒ 转 owned。
+        let operator_owned = operator.to_string();
         // 套餐行与"该套餐下全部租户的授权收敛"同一事务：逐个租户收敛时任何一次失败
         // 都必须整体回滚（旧实现先提交套餐再循环收敛，失败后前几个租户已被收窄、
         // 其余仍持越权菜单，管理端却只看到一条错误）。
-        let package_id = dto.package_id;
-        // `operator: &str` 不能跨进 `'static` 闭包 ⇒ 转 owned。
-        let operator_owned = operator.to_string();
         let (updated, removed_menus) = self
             .db()
-            .transaction::<_, (crate::entity::sys_tenant_package::Model, u64), sea_orm::DbErr>(
+            .transaction::<_, (crate::entity::sys_tenant_package::Model, u64), ServiceError>(
                 |txn| {
+                    let operator_owned = operator_owned.clone();
                     Box::pin(async move {
                         // b469：before 必须在 `update` **之前**读——改完再查拿到的是
                         // 新值，before/after 会变成同一个值（"改了但看不出来"）。
+                        // b582：只认存活行（del_flag IS NULL/'0'），已软删套餐按不存在处理。
                         let before_snapshot = SysTenantPackage::find()
                             .filter(PkgColumn::PackageId.eq(package_id))
+                            .filter(crate::common::alive::del_flag_alive_condition(
+                                PkgColumn::DelFlag,
+                            ))
                             .one(txn)
                             .await?
                             .ok_or_else(|| {
-                                sea_orm::DbErr::RecordNotFound("sys_tenant_package".to_string())
+                                ServiceError::not_found(&crate::tr!(
+                                    "error.tenant.package_not_found"
+                                ))
                             })?;
-                        SysTenantPackage::update(am).exec(txn).await?;
+                        // b582：只写本次要改的三列 + update_time 快照 CAS（含存量 NULL）+
+                        // 存活过滤，禁止整行 ActiveModel 按主键覆盖并发写入或复活已删套餐。
+                        let changed = update_package_if_snapshot_unchanged(
+                            txn,
+                            package_id,
+                            snapshot_update_time,
+                            PkgActiveModel {
+                                features: Set(features_value.clone()),
+                                update_by: Set(Some(operator_owned.clone())),
+                                update_time: Set(Some(now)),
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                        if changed != 1 {
+                            let alive = SysTenantPackage::find()
+                                .filter(PkgColumn::PackageId.eq(package_id))
+                                .filter(crate::common::alive::del_flag_alive_condition(
+                                    PkgColumn::DelFlag,
+                                ))
+                                .one(txn)
+                                .await?
+                                .is_some();
+                            return Err(if alive {
+                                ServiceError::conflict(&crate::tr!("error.tenant.package_conflict"))
+                            } else {
+                                ServiceError::not_found(&crate::tr!(
+                                    "error.tenant.package_not_found"
+                                ))
+                            });
+                        }
                         let updated = SysTenantPackage::find()
                             .filter(PkgColumn::PackageId.eq(package_id))
-                            .filter(PkgColumn::DelFlag.eq("0"))
+                            .filter(crate::common::alive::del_flag_alive_condition(
+                                PkgColumn::DelFlag,
+                            ))
                             .one(txn)
                             .await?
                             .ok_or_else(|| {
-                                sea_orm::DbErr::RecordNotFound("sys_tenant_package".to_string())
+                                ServiceError::not_found(&crate::tr!(
+                                    "error.tenant.package_not_found"
+                                ))
                             })?;
                         let tenant_ids: Vec<i64> = SysTenant::find()
                             .select_only()
@@ -1142,7 +1182,11 @@ impl SysTenantService {
                     })
                 },
             )
-            .await?;
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Connection(db) => ServiceError::from(db),
+                sea_orm::TransactionError::Transaction(se) => se,
+            })?;
         if removed_menus > 0 {
             self.invalidate_all_perm_cache().await;
         }
@@ -1178,17 +1222,19 @@ impl SysTenantService {
         }
     }
 
-    /// 加载套餐行（未找到 / 已软删 → 404）
+    /// 加载套餐行（未找到 / 已软删 → 404，使用套餐专属文案而非"租户不存在"）
     async fn load_package(
         &self,
         package_id: i64,
     ) -> Result<crate::entity::sys_tenant_package::Model, ServiceError> {
         SysTenantPackage::find()
             .filter(PkgColumn::PackageId.eq(package_id))
-            .filter(PkgColumn::DelFlag.eq("0"))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                PkgColumn::DelFlag,
+            ))
             .one(self.db())
             .await?
-            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.tenant.not_found")))
+            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.tenant.package_not_found")))
     }
 
     /// 租户详情（operator_tid≠0 时仅允许查本租户）
@@ -3521,6 +3567,30 @@ async fn update_tenant_deleted_if_snapshot_unchanged(
     Ok(query.exec(conn).await?.rows_affected)
 }
 
+/// b582：租户套餐能力位写快照 CAS —— 仅命中存活（`del_flag` NULL/'0'）且
+/// `update_time` 与预读快照一致的套餐行。
+///
+/// 防止并发配置覆盖（后写者用陈旧整行快照覆盖先写者）与已软删套餐被写回复活；
+/// 影响行数由调用方裁决 409 冲突 / 404 不存在。
+async fn update_package_if_snapshot_unchanged(
+    conn: &impl ConnectionTrait,
+    package_id: i64,
+    snapshot_update_time: Option<NaiveDateTime>,
+    am: PkgActiveModel,
+) -> Result<u64, DbErr> {
+    let mut query = SysTenantPackage::update_many()
+        .set(am)
+        .filter(PkgColumn::PackageId.eq(package_id))
+        .filter(crate::common::alive::del_flag_alive_condition(
+            PkgColumn::DelFlag,
+        ));
+    query = match snapshot_update_time {
+        Some(t) => query.filter(PkgColumn::UpdateTime.eq(t)),
+        None => query.filter(PkgColumn::UpdateTime.is_null()),
+    };
+    Ok(query.exec(conn).await?.rows_affected)
+}
+
 /// b578：租户根部门同步快照 CAS —— 仅命中存活（`del_flag` NULL/'0'）且 `update_time`
 /// 与预读快照一致的部门行，防编辑租户时用陈旧快照覆盖并发部门修改或改写已删行。
 async fn update_dept_if_snapshot_unchanged(
@@ -4860,5 +4930,277 @@ mod tests {
             !body.contains("update_conn("),
             "change_status 不得再用无条件 update_conn 写状态（读旧快照+全量写正是本批修的竞态）"
         );
+    }
+
+    async fn b582_seed_package(
+        db: &DatabaseConnection,
+        id: i64,
+        name: &str,
+        del_flag: Option<&str>,
+        update_time: Option<NaiveDateTime>,
+        features: Option<&str>,
+    ) {
+        let t0 = chrono::NaiveDateTime::parse_from_str("2026-12-05 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .unwrap();
+        PkgActiveModel {
+            package_id: Set(id),
+            package_name: Set(name.to_string()),
+            menu_ids: Set(Some("1,2,3".to_string())),
+            features: Set(features.map(|s| s.to_string())),
+            default_account_count: Set(Some(9)),
+            status: Set(Some("0".to_string())),
+            del_flag: Set(del_flag.map(|s| s.to_string())),
+            create_by: Set(Some("seed".to_string())),
+            create_time: Set(Some(t0)),
+            update_by: Set(Some("seed".to_string())),
+            update_time: Set(update_time),
+            remark: Set(Some("b582".to_string())),
+        }
+        .insert(db)
+        .await
+        .expect("seed sys_tenant_package");
+        // before_save 宏会强制覆盖 update_time，这里用原始 SQL 回写测试期望的快照值/NULL。
+        let sql = match update_time {
+            Some(t) => format!(
+                "UPDATE sys_tenant_package SET update_time = '{}' WHERE package_id = {id}",
+                t.format("%Y-%m-%d %H:%M:%S")
+            ),
+            None => {
+                format!("UPDATE sys_tenant_package SET update_time = NULL WHERE package_id = {id}")
+            }
+        };
+        db.execute_unprepared(&sql)
+            .await
+            .expect("rewrite seed update_time");
+    }
+
+    async fn b582_cas_package(
+        db: &DatabaseConnection,
+        id: i64,
+        snap: Option<NaiveDateTime>,
+        feature: &str,
+        time: Option<NaiveDateTime>,
+    ) -> u64 {
+        update_package_if_snapshot_unchanged(
+            db,
+            id,
+            snap,
+            PkgActiveModel {
+                features: Set(Some(feature.to_string())),
+                update_by: Set(Some("op".to_string())),
+                update_time: Set(time),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("package cas")
+    }
+
+    /// b582 真库语义：套餐能力位 CAS 只命存活且 update_time 快照一致的行；
+    /// 陈旧快照、已软删行、错快照均落败，NULL 快照路径可用，且只改动显式列。
+    #[tokio::test]
+    async fn b582_package_features_snapshot_cas_only_hits_matching_row() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let t0 = chrono::NaiveDateTime::parse_from_str("2026-12-05 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .unwrap();
+        let stale =
+            chrono::NaiveDateTime::parse_from_str("2026-12-05 00:00:01", "%Y-%m-%d %H:%M:%S")
+                .unwrap();
+        let t1 = chrono::NaiveDateTime::parse_from_str("2026-12-05 00:00:10", "%Y-%m-%d %H:%M:%S")
+            .unwrap();
+        b582_seed_package(&db, 9501, "b582 套餐A", Some("0"), Some(t0), None).await;
+        b582_seed_package(&db, 9502, "b582 套餐B", Some("2"), Some(t0), None).await;
+        b582_seed_package(&db, 9503, "b582 套餐C", Some("0"), None, None).await;
+
+        assert_eq!(
+            b582_cas_package(&db, 9501, Some(stale), "stale", Some(t1)).await,
+            0,
+            "陈旧快照必须落败"
+        );
+        assert_eq!(
+            b582_cas_package(&db, 9502, Some(t0), "revive", Some(t1)).await,
+            0,
+            "已软删套餐不得复活"
+        );
+        assert_eq!(
+            b582_cas_package(&db, 9503, Some(t0), "wrong-null", Some(t1)).await,
+            0,
+            "NULL 快照行不得被有值快照命中"
+        );
+        assert_eq!(
+            b582_cas_package(&db, 9503, None, "null-ok", Some(t1)).await,
+            1,
+            "update_time IS NULL 的存活套餐必须可命中"
+        );
+        assert_eq!(
+            b582_cas_package(&db, 9501, Some(t0), "ok-feature", Some(t1)).await,
+            1,
+            "匹配快照必须命中一次"
+        );
+        assert_eq!(
+            b582_cas_package(&db, 9501, Some(t0), "replayed", Some(t1)).await,
+            0,
+            "同一快照第二次必须落败"
+        );
+
+        let row = SysTenantPackage::find_by_id(9501)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.features.as_deref(),
+            Some("ok-feature"),
+            "陈旧请求不得覆盖已提交值"
+        );
+        assert_eq!(row.update_by.as_deref(), Some("op"));
+        assert_eq!(row.update_time, Some(t1));
+        assert_eq!(
+            row.package_name, "b582 套餐A",
+            "仅显式列写入，不得整行覆盖身份列"
+        );
+        assert_eq!(row.menu_ids.as_deref(), Some("1,2,3"));
+        assert_eq!(row.default_account_count, Some(9));
+        assert_eq!(row.status.as_deref(), Some("0"));
+        assert_eq!(row.remark.as_deref(), Some("b582"));
+    }
+
+    /// b582 真服务链路：set_package_features 成功仅更新能力位/审计列并保留套餐其它列；
+    /// 已软删套餐按不存在 404 处理且不写回复活。
+    #[tokio::test]
+    async fn b582_set_package_features_updates_only_feature_columns_and_rejects_deleted() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let t0 = chrono::NaiveDateTime::parse_from_str("2026-12-05 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .unwrap();
+        for (id, del_flag) in [(9511i64, "0"), (9512i64, "2")] {
+            PkgActiveModel {
+                package_id: Set(id),
+                package_name: Set(format!("b582 服务套餐 {id}")),
+                menu_ids: Set(Some("1,2,3".to_string())),
+                features: Set(Some("{\"backup.visibility\":\"view_only\"}".to_string())),
+                default_account_count: Set(Some(9)),
+                status: Set(Some("0".to_string())),
+                del_flag: Set(Some(del_flag.to_string())),
+                create_by: Set(Some("seed".to_string())),
+                create_time: Set(Some(t0)),
+                update_by: Set(Some("seed".to_string())),
+                update_time: Set(Some(t0)),
+                remark: Set(Some("b582".to_string())),
+            }
+            .insert(&db)
+            .await
+            .expect("seed package");
+        }
+        let store: Arc<dyn SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysTenantService::new(db.clone(), store);
+
+        let dto = PackageFeaturesUpdateDto {
+            package_id: 9511,
+            features: HashMap::new(),
+        };
+        let vo = svc
+            .set_package_features(dto, "b582_admin", 0)
+            .await
+            .expect("设置能力位成功");
+        assert_eq!(vo.package_id, 9511);
+        let row = SysTenantPackage::find_by_id(9511)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.features, None, "全默认能力位应落 NULL");
+        assert_eq!(row.update_by.as_deref(), Some("b582_admin"));
+        assert!(row.update_time.expect("update_time 已推进") > t0);
+        assert_eq!(row.package_name, "b582 服务套餐 9511");
+        assert_eq!(row.menu_ids.as_deref(), Some("1,2,3"));
+        assert_eq!(row.default_account_count, Some(9));
+        assert_eq!(row.status.as_deref(), Some("0"));
+        assert_eq!(row.del_flag.as_deref(), Some("0"));
+
+        let deleted = SysTenantPackage::find_by_id(9512)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let err = svc
+            .set_package_features(
+                PackageFeaturesUpdateDto {
+                    package_id: 9512,
+                    features: HashMap::new(),
+                },
+                "b582_admin",
+                0,
+            )
+            .await
+            .expect_err("已软删套餐必须 404");
+        assert_eq!(err.code, 404);
+        let after = SysTenantPackage::find_by_id(9512)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after, deleted, "已软删套餐不得被写回或改 update_time");
+
+        let missing = svc
+            .package_features(999_999, 0)
+            .await
+            .expect_err("缺套餐 404");
+        assert_eq!(missing.code, 404);
+    }
+
+    /// b582 形状锁：套餐能力位写必须走快照 CAS + 存活过滤，禁止整行 update；
+    /// 缺失套餐统一使用套餐专属文案。
+    #[test]
+    fn b582_package_features_write_uses_snapshot_cas_and_conflict_guard() {
+        let src = include_str!("sys_tenant_service.rs");
+        let body = crate::common::prod_scan::fn_body(src, "pub async fn set_package_features")
+            .expect("set_package_features 函数体采集失败");
+        for needle in [
+            "snapshot_update_time",
+            "update_package_if_snapshot_unchanged(",
+            "error.tenant.package_conflict",
+            "error.tenant.package_not_found",
+            "del_flag_alive_condition(",
+        ] {
+            assert!(
+                body.contains(needle),
+                "set_package_features 缺少 `{needle}`"
+            );
+        }
+        assert!(
+            !body.contains("SysTenantPackage::update("),
+            "禁止整行 update（按主键无条件覆盖并发写入并复活已删套餐）"
+        );
+        assert!(
+            !body.contains("PkgActiveModel = package.into()"),
+            "禁止从旧快照整行构造 ActiveModel"
+        );
+        let helper =
+            crate::common::prod_scan::fn_body(src, "async fn update_package_if_snapshot_unchanged")
+                .expect("update_package_if_snapshot_unchanged 函数体采集失败");
+        for needle in [
+            "SysTenantPackage::update_many()",
+            "PkgColumn::UpdateTime.eq(t)",
+            "PkgColumn::UpdateTime.is_null()",
+            "del_flag_alive_condition(",
+        ] {
+            assert!(helper.contains(needle), "套餐 CAS 辅助缺少 `{needle}`");
+        }
+        let load = crate::common::prod_scan::fn_body(src, "async fn load_package")
+            .expect("load_package 函数体采集失败");
+        assert!(load.contains("error.tenant.package_not_found"));
+        assert!(!load.contains("error.tenant.not_found"));
+        let zh = include_str!("../../locales/zh-CN.yml");
+        let en = include_str!("../../locales/en-US.yml");
+        assert!(zh.contains("package_conflict: 套餐能力位配置已被其他操作修改，请刷新后重试"));
+        assert!(zh.contains("package_not_found: 指定套餐不存在或已停用"));
+        assert!(en.contains(
+            "package_conflict: Package feature settings have been modified by another operation; please refresh and retry"
+        ));
     }
 }
