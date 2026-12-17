@@ -126,7 +126,15 @@ pub fn cleanup_expired_log_files(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Some(CleanupStats::default()));
         }
-        Err(e) => return Err(format!("读取日志目录 {}: {e}", root.display())),
+        // b589：错误串会进调度器失败列表/日志，只回目录名并把底层 io 文案中的
+        // 绝对路径折叠掉（不得把部署目录结构交给观测面）。
+        Err(e) => {
+            return Err(format!(
+                "读取日志目录 {}: {}",
+                crate::common::redact::file_name_of(&root),
+                crate::common::redact::fold_abs_paths(&e.to_string())
+            ));
+        }
     };
 
     let mut stats = CleanupStats::default();
@@ -162,7 +170,11 @@ pub fn cleanup_expired_log_files(
             }
             Err(e) => {
                 stats.failed += 1;
-                tracing::warn!("清理日志文件 {} 失败: {e}", entry.path().display());
+                tracing::warn!(
+                    file = %crate::common::redact::file_name_of(&entry.path()),
+                    error = %crate::common::redact::fold_abs_paths(&e.to_string()),
+                    "清理日志文件失败"
+                );
             }
         }
     }
@@ -302,5 +314,50 @@ mod tests {
         assert_eq!(second.removed, 0, "第二轮无可清理条目");
         assert_eq!(second.failed, 0);
         std::fs::remove_dir_all(&dir).expect("清临时目录");
+    }
+
+    /// b589：目录级读取失败返回的错误串不得含绝对路径；日志侧生产视图也不得再
+    /// 出现 `.display()` 或裸路径插值。
+    #[test]
+    fn cleanup_error_is_sanitized_and_prod_never_logs_abs_path() {
+        let base = temp_dir("err_sanitized");
+        let not_dir = base.join("not_a_dir");
+        std::fs::write(&not_dir, b"x").expect("写普通文件");
+        let today = NaiveDate::from_ymd_opt(2026, 11, 29).expect("固定日期");
+        let err = cleanup_expired_log_files(not_dir.to_str().expect("utf8"), 30, today)
+            .expect_err("普通文件路径不是目录，必须报错");
+        assert!(
+            err.contains("not_a_dir"),
+            "错误应保留目录名便于排障，实际: {err}"
+        );
+        let parent = base.to_string_lossy().to_string();
+        assert!(
+            !err.contains(&parent),
+            "错误串不得泄露绝对路径，实际: {err}"
+        );
+
+        use crate::common::prod_scan::{self, Comments, Scan};
+        let cfg = Scan {
+            strip_test_code: true,
+            comments: Comments::Blank,
+            exclude: &[],
+            ..Default::default()
+        };
+        let view = prod_scan::prod_file("src/common/log_file.rs", &cfg).text();
+        assert!(!view.is_empty(), "采集面塌了：log_file.rs 一行都没扫到");
+        assert!(
+            !view.contains(".display()"),
+            "日志清理生产段不得直接输出路径 display"
+        );
+        assert!(
+            view.matches("file_name_of(").count() >= 2,
+            "目录错误与单文件告警都应使用 file_name_of 脱敏"
+        );
+        assert!(
+            view.matches("fold_abs_paths(").count() >= 2,
+            "错误串应经 fold_abs_paths 折叠底层绝对路径"
+        );
+
+        std::fs::remove_dir_all(&base).expect("清临时目录");
     }
 }

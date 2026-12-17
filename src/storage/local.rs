@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 
 use crate::common::error::AppError;
+use crate::common::redact::file_name_of;
 use crate::storage::{StorageBackend, StorageObject};
 
 /// 本地文件系统实现：配置目录（如 `uploads/file`）下按 `{tid}/dir/key` 组织文件
@@ -97,10 +98,14 @@ impl StorageBackend for LocalBackend {
         }
         let path = dir_path(dir, tenant_id).await.join(key);
         tokio::task::spawn_blocking(move || -> std::io::Result<Option<Vec<u8>>> {
-            if !path.exists() {
-                return Ok(None);
+            // b589：不得先 `exists()` 再 `read()`——两次 syscall 之间文件被并发删除，
+            // 会把"缺失"的幂等语义误报成 internal 500（TOCTOU）。直接按 read 的
+            // NotFound 分流；权限/路径是目录等其它 IO 错误仍必须上抛，不得一并折成 None。
+            match std::fs::read(&path) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
             }
-            std::fs::read(&path).map(Some)
         })
         .await
         .map_err(|e| {
@@ -135,7 +140,8 @@ impl StorageBackend for LocalBackend {
             collect_top_level_files(&dir, MAX_LIST_ENTRIES).inspect(|(_, truncated)| {
                 if *truncated {
                     tracing::warn!(
-                        dir = %dir.display(),
+                        dir = %file_name_of(&dir),
+                        tenant_id,
                         limit = MAX_LIST_ENTRIES,
                         "文件列举达到硬顶被截断（目录长期未清理或分片上传堆积），\
                          文件管理页仅展示前 {MAX_LIST_ENTRIES} 条；截断标记随响应返回给页面"
@@ -183,11 +189,15 @@ fn collect_top_level_files(
     cap: usize,
 ) -> std::io::Result<(Vec<FileEntryMeta>, bool)> {
     let mut result = Vec::new();
-    if !dir.exists() {
-        return Ok((result, false));
-    }
+    // b589：直接以 read_dir 的 NotFound 作为"目录不存在"判据，消除 exists→read_dir
+    // 竞态（目录在间隙被删会把空列举误报成 list_failed 500）；非目录路径仍上抛。
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((result, false)),
+        Err(e) => return Err(e),
+    };
     let mut truncated = false;
-    for entry in std::fs::read_dir(dir)? {
+    for entry in entries {
         let Ok(entry) = entry else { continue };
         let Ok(meta) = entry.metadata() else { continue };
         // 只统计文件；**判定截断必须在"确认这一条是文件"之后**——
@@ -319,6 +329,41 @@ mod tests {
         assert!(entries.is_empty());
         assert!(!truncated);
 
+        // b589：非目录路径（普通文件）必须上抛 IO 错误，不能被当成"目录不存在"折成空集
+        let not_a_dir = root.join("not_a_dir.txt");
+        std::fs::write(&not_a_dir, b"x").expect("写文件失败");
+        assert!(
+            collect_top_level_files(&not_a_dir, 2).is_err(),
+            "普通文件路径不得按缺失目录返回空集"
+        );
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// b589：read 的 NotFound 分支是幂等缺失语义；目录路径等非 NotFound 错误必须上抛，
+    /// 不能被同一分支吞成 None（否则调用方会把损坏/配置错误当成"没上传过"）。
+    #[tokio::test]
+    async fn read_missing_is_none_and_directory_path_error_propagates() {
+        let root = temp_root();
+        let dir = root.join("file");
+        let dir_str = dir.to_string_lossy().to_string();
+        let backend = LocalBackend;
+
+        assert_eq!(
+            backend.read(&dir_str, 5, "missing.txt").await.unwrap(),
+            None,
+            "缺失文件必须返回 None"
+        );
+
+        // 与 dir_path 同构的租户目录下建一个名为 adir 的目录，模拟 key 指向目录的异常情形
+        let tenant_file_dir = root.join("5").join("file");
+        std::fs::create_dir_all(tenant_file_dir.join("adir")).expect("创建目录夹具失败");
+        let err = backend
+            .read(&dir_str, 5, "adir")
+            .await
+            .expect_err("目录路径必须报错而非返回 None");
+        assert_eq!(err.code, 500);
+
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -410,5 +455,33 @@ mod tests {
             view.contains("atomic_write::write_atomic_private(&abs_path"),
             "私有档接线缺失（save 必须经 write_atomic_private）"
         );
+    }
+
+    /// b589 形状锁：production 视图不得再出现 `.exists()` 前置判断（TOCTOU 温床），
+    /// read/collect 两处必须有 NotFound 显式分流，截断告警不得输出完整目录路径。
+    #[test]
+    fn b589_local_storage_never_exists_then_io_and_logs_sanitized_dir() {
+        use crate::common::prod_scan::{self, Comments, Scan};
+        let cfg = Scan {
+            strip_test_code: true,
+            comments: Comments::Blank,
+            exclude: &[],
+            ..Default::default()
+        };
+        let view = prod_scan::prod_file("src/storage/local.rs", &cfg).text();
+        assert!(!view.is_empty(), "采集面塌了：local.rs 一行都没扫到");
+        assert!(
+            !view.contains(".exists()"),
+            "本地存储生产段不得用 exists 前置判断（read/list 必须直接按 IO 的 NotFound 分流）"
+        );
+        assert!(
+            view.matches("ErrorKind::NotFound").count() >= 2,
+            "read 与 collect_top_level_files 都必须显式处理 NotFound"
+        );
+        assert!(
+            view.contains("file_name_of(&dir)"),
+            "截断告警必须用 file_name_of 只输出目录名"
+        );
+        assert!(!view.contains(".display()"), "本地存储日志不得输出完整路径");
     }
 }

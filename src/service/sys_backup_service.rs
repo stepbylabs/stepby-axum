@@ -485,16 +485,23 @@ async fn sqlite_set_user_version(db: &Path, value: i64) -> Result<(), ServiceErr
     Ok(())
 }
 
-/// 获取备份目录绝对路径（不存在则创建）
+/// 确保备份目录存在并收紧为私有权限（Unix 0700）。
+///
+/// b589：旧实现先用 `if !dir.exists()` 跳过——升级前按默认 umask 建出的既有
+/// 0755 目录因此永远得不到 `ensure_private_dir` 的幂等 chmod 收敛；同时
+/// exists→mkdir 之间存在目录被并发删掉的竞态。`create_dir_all` 本身幂等且
+/// 并发安全，直接每次都调用助手即可同时消除两个问题。
+fn ensure_backup_dir_at(dir: &Path) -> Result<(), ServiceError> {
+    crate::common::atomic_write::ensure_private_dir(dir)
+        .map_err(|_| ServiceError::internal(&crate::tr!("error.backup.mkdir_failed")))
+}
+
+/// 获取备份目录路径（不存在则创建，存在也幂等收紧权限）
 ///
 /// 注：此函数执行同步 IO，调用方需在 spawn_blocking 中使用
 fn ensure_backup_dir() -> Result<PathBuf, ServiceError> {
     let dir = PathBuf::from(BACKUP_DIR);
-    if !dir.exists() {
-        // b402：备份目录含全库 dump，Unix 下收紧为 0700（仅属主可列目录）
-        crate::common::atomic_write::ensure_private_dir(&dir)
-            .map_err(|_| ServiceError::internal(&crate::tr!("error.backup.mkdir_failed")))?;
-    }
+    ensure_backup_dir_at(&dir)?;
     Ok(dir)
 }
 
@@ -568,9 +575,9 @@ impl Drop for TempPlainFileGuard {
             // 已被并发清理/不存在：目标状态已达成，不算失败
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => tracing::warn!(
-                "加密备份的临时明文清理失败 ({}): {}——启动期形状清扫将兜底",
-                self.0.display(),
-                e
+                file = %crate::common::redact::file_name_of(&self.0),
+                error = %crate::common::redact::fold_abs_paths(&e.to_string()),
+                "加密备份的临时明文清理失败——启动期形状清扫将兜底"
             ),
         }
     }
@@ -1117,7 +1124,7 @@ impl SysBackupService {
 
         tracing::info!(
             "备份产物已加密 (file={}, plaintext_bytes={}, cipher_bytes={})",
-            file_path.display(),
+            crate::common::redact::file_name_of(file_path),
             plaintext_len,
             encrypted.len()
         );
@@ -1343,7 +1350,7 @@ impl SysBackupService {
         let dir = std::path::PathBuf::from(BACKUP_DIR);
         let Some(free) = disk_space::free_bytes_for(&dir) else {
             tracing::warn!(
-                dir = %dir.display(),
+                dir = %crate::common::redact::file_name_of(&dir),
                 "备份磁盘余量不可测（取不到该挂载点）⇒ 跳过检查，按原流程写入"
             );
             return Ok(());
@@ -3032,10 +3039,66 @@ mod backup_restore_contract_tests {
             "write_atomic_private(&file_path_for_write",
             "create_private_file(&out)",
             "create_private_file(file_path)",
-            "ensure_private_dir(&dir)",
+            "ensure_private_dir(dir)",
         ] {
             assert!(view.contains(needle), "私有档接线缺失：{needle}");
         }
+        // b589：目录权限收敛不得被 `.exists()` 前置判断跳过（既有 0755 目录也要收敛）；
+        // 生产段也不得用 `.display()` 直接输出含部署目录的路径。
+        assert!(
+            !view.contains(".exists()"),
+            "备份服务生产段不得用 exists 前置判断（目录收紧/竞态）"
+        );
+        assert!(
+            !view.contains(".display()"),
+            "备份服务生产段日志不得直接输出完整路径"
+        );
+        let dir_fn = crate::common::prod_scan::fn_body(
+            include_str!("sys_backup_service.rs"),
+            "fn ensure_backup_dir()",
+        )
+        .expect("ensure_backup_dir 函数体必须可定位");
+        assert!(
+            dir_fn.contains("ensure_backup_dir_at(&dir)"),
+            "ensure_backup_dir 必须无条件委托权限收紧 helper"
+        );
+        assert!(
+            view.matches("file_name_of(").count() >= 3,
+            "临时明文告警/加密日志/磁盘余量告警都必须只输出文件名"
+        );
+    }
+
+    /// b589：ensure_backup_dir_at 对既有目录必须幂等收紧（Unix 0755→0700），
+    /// 对不存在嵌套目录必须创建成功。
+    #[test]
+    fn b589_ensure_backup_dir_at_creates_and_tightens_existing_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "stepby_b589_backup_dir_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let nested = base.join("nested");
+        ensure_backup_dir_at(&nested).expect("不存在目录必须创建成功");
+        assert!(nested.is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o755))
+                .expect("预置 0755 失败");
+            ensure_backup_dir_at(&nested).expect("既有目录权限收紧必须成功");
+            let mode = std::fs::metadata(&nested)
+                .expect("读目录元信息")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o700,
+                "既有 0755 备份目录必须收敛为 0700，实际 {mode:o}"
+            );
+        }
+
+        ensure_backup_dir_at(&nested).expect("重复调用必须幂等成功");
+        std::fs::remove_dir_all(&base).ok();
     }
 
     // ==================== b403：孤儿临时文件双防线 ====================

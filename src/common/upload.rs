@@ -422,11 +422,10 @@ pub async fn delete_upload_file(
     let path = file_path.to_string();
     let root = allowed_root.to_string();
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        // b589：错误串会被 with_source 带进 tracing，不得把上传根目录绝对路径
+        // 拼进 io::Error 文案（只说明原因，调用方拿 500 脱敏响应）。
         let canonical_root = std::fs::canonicalize(&root).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("上传根目录不存在: {root}"),
-            )
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "上传根目录不存在")
         })?;
         // 目标不存在视为删除成功（幂等）
         let canonical_path = match std::fs::canonicalize(&path) {
@@ -447,8 +446,13 @@ pub async fn delete_upload_file(
                 "删除目标不在受控上传目录内",
             ));
         }
-        std::fs::remove_file(&canonical_path)?;
-        Ok(())
+        // b589：canonicalize 与 remove_file 之间目标被并发删除时按幂等成功处理
+        // （与函数文档"文件不存在视为成功"一致），否则竞态会把幂等删除误报 500。
+        match std::fs::remove_file(&canonical_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     })
     .await
     // b353：io 根因进 tracing（与 write 同口径）
@@ -1094,6 +1098,45 @@ mod tests {
         .await
         .expect_err("根目录不存在应报错");
         assert_eq!(err.code, 500);
+    }
+
+    /// b589：目录目标删除必须报错（NotFound 幂等分支不得吞掉其它 IO 错误）。
+    #[tokio::test]
+    async fn b589_delete_upload_file_directory_target_still_errors() {
+        let root = temp_root();
+        let dir = root.join("nested");
+        std::fs::create_dir_all(&dir).expect("建目录夹具失败");
+        let err = delete_upload_file(&dir.to_string_lossy(), &root.to_string_lossy())
+            .await
+            .expect_err("目录不是可删除文件，必须报错");
+        assert_eq!(err.code, 500);
+        assert!(dir.exists(), "删除失败不得改动目录");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// b589 形状锁：delete_upload_file 的 canonicalize→remove 窗口必须显式按 NotFound
+    /// 幂等成功，且缺失根目录错误文案不得拼入绝对路径。
+    #[test]
+    fn b589_delete_upload_file_is_race_idempotent_and_sanitized() {
+        let src = include_str!("upload.rs");
+        let body = crate::common::prod_scan::fn_body(src, "pub async fn delete_upload_file(")
+            .expect("delete_upload_file 函数体必须可定位");
+        assert!(
+            !body.contains("上传根目录不存在: {root}"),
+            "缺失根目录错误文案不得拼入绝对路径"
+        );
+        assert!(
+            body.contains("上传根目录不存在"),
+            "缺失根目录仍须保留可辨识原因"
+        );
+        assert!(
+            body.matches("ErrorKind::NotFound").count() >= 2,
+            "canonicalize 与 remove_file 都必须显式处理 NotFound"
+        );
+        assert!(
+            body.contains("Ok(())"),
+            "remove_file 的 NotFound 分支必须返回幂等成功"
+        );
     }
 
     // ---------- read_field_limited（multipart 流式限长） ----------

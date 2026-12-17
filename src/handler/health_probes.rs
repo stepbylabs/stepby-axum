@@ -441,8 +441,13 @@ fn writable_probe(base: &Path) -> Result<String, ServiceError> {
     std::fs::write(&path, b"probe")
         .map_err(|e| ServiceError::internal(&format!("上传目录不可写（{hint}）")).with_source(e))?;
     if let Err(e) = std::fs::remove_file(&path) {
-        // 写成功但删不掉：目录可用，只是探针残留（WARN 留痕，不判故障）
-        tracing::warn!(error = %e, path = %path.display(), "健康探针临时文件清理失败");
+        // 写成功但删不掉：目录可用，只是探针残留（WARN 留痕，不判故障）。
+        // b589：/health 是公开端点链路，告警只带探针文件名并把错误串绝对路径折叠掉。
+        tracing::warn!(
+            error = %crate::common::redact::fold_abs_paths(&e.to_string()),
+            file = %crate::common::redact::file_name_of(&path),
+            "健康探针临时文件清理失败"
+        );
     }
     let note = if exists {
         ""
@@ -839,5 +844,30 @@ mod health_probes_mod {
         assert!(res.is_err(), "不存在的深层路径应判故障，实际: {res:?}");
         let msg = res.err().unwrap().message;
         assert!(msg.contains("上传目录不可写"), "实际: {msg}");
+    }
+
+    /// b589 形状锁：writable_probe 清理失败告警只能带文件名，错误串路径必须折叠。
+    #[test]
+    fn b589_writable_probe_warn_logs_sanitized_path_only() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handler/health_probes.rs");
+        let src = std::fs::read_to_string(&path).expect("读取本文件失败");
+        let prod = crate::common::prod_scan::cut_at_test_attr(&src);
+        let start = prod
+            .find("fn writable_probe(")
+            .expect("writable_probe 函数必须存在");
+        let body = &prod[start..];
+        let body = &body[..body.find("\n}\n").expect("writable_probe 函数体边界找不到")];
+        assert!(
+            !body.contains("path = %path.display()") && !body.contains(".display()"),
+            "清理失败告警不得输出完整探针文件路径"
+        );
+        assert!(
+            body.contains("file_name_of(&path)"),
+            "清理失败告警必须只输出探针文件名"
+        );
+        assert!(
+            body.contains("fold_abs_paths("),
+            "清理失败错误串必须折叠绝对路径"
+        );
     }
 }

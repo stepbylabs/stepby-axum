@@ -144,6 +144,58 @@ pub struct LogTailResponse {
     pub rows: Vec<LogLine>,
 }
 
+/// 列出日志目录下符合白名单的轮转日志文件（按修改时间倒序）。
+///
+/// b589：目录不存在直接按 `read_dir` 的 NotFound 分流为空列表，不再先 `exists()`
+/// 再 `read_dir`（两次 syscall 之间目录被删会把"首次启动尚无日志目录"误报成 500）；
+/// 普通文件等非 NotFound 错误仍上抛。
+fn collect_log_files(dir: &std::path::Path) -> std::io::Result<Vec<LogFileInfo>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut result = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !is_valid_log_file_name(&name) {
+            continue;
+        }
+        let size = meta.len();
+        // b475：mtime 读不出（不支持 mtime 的 FS / 时钟异常）不再折成 0（1970-01-01
+        // 会让"最新日志在前"的排序把它永远压到最后），改为跳过该文件的展示——
+        // 与同文件 tail 的 NotFound 分流同理：取不到的事实不得编造值。
+        let modified_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        let Some(modified) = modified_secs else {
+            tracing::warn!("日志文件 {} 的 mtime 读取失败，跳过列表展示", name);
+            continue;
+        };
+        let modified_str = chrono::DateTime::<chrono::Local>::from(
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(modified as u64),
+        )
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+        result.push(LogFileInfo {
+            file_name: name,
+            file_size: size,
+            file_size_str: human_bytes(size),
+            last_modified: modified_str,
+        });
+    }
+    // 按修改时间倒序（最新日志在前）
+    result.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
+    Ok(result)
+}
+
 // ==================== Handler ====================
 
 /// GET /monitor/log/files
@@ -163,54 +215,10 @@ pub async fn files(
 ) -> Result<AjaxResult<LogFilesResponse>, AppError> {
     let log_dir = resolve_log_root(&state.config.log.file_path);
 
-    // 目录存在性检查 + 读取目录条目 + 元数据全部在 spawn_blocking 中完成，避免阻塞 Tokio worker
+    // 目录读取 + 元数据全部在 spawn_blocking 中完成，避免阻塞 Tokio worker
     let entries: Vec<LogFileInfo> = tokio::task::spawn_blocking({
         let dir = log_dir;
-        move || -> std::io::Result<Vec<LogFileInfo>> {
-            if !dir.exists() {
-                return Ok(Vec::new());
-            }
-            let mut result = Vec::new();
-            let entries = std::fs::read_dir(&dir)?;
-            for entry in entries {
-                let Ok(entry) = entry else { continue };
-                let Ok(meta) = entry.metadata() else { continue };
-                if !meta.is_file() {
-                    continue;
-                }
-                let name = entry.file_name().to_string_lossy().to_string();
-                if !is_valid_log_file_name(&name) {
-                    continue;
-                }
-                let size = meta.len();
-                // b475：mtime 读不出（不支持 mtime 的 FS / 时钟异常）不再折成 0（1970-01-01
-                // 会让"最新日志在前"的排序把它永远压到最后），改为跳过该文件的展示——
-                // 与同文件 tail 的 NotFound 分流同理：取不到的事实不得编造值。
-                let modified_secs = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-                let Some(modified) = modified_secs else {
-                    tracing::warn!("日志文件 {} 的 mtime 读取失败，跳过列表展示", name);
-                    continue;
-                };
-                let modified_str = chrono::DateTime::<chrono::Local>::from(
-                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(modified as u64),
-                )
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string();
-                result.push(LogFileInfo {
-                    file_name: name,
-                    file_size: size,
-                    file_size_str: human_bytes(size),
-                    last_modified: modified_str,
-                });
-            }
-            // 按修改时间倒序（最新日志在前）
-            result.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
-            Ok(result)
-        }
+        move || collect_log_files(&dir)
     })
     .await
     // b475：双层 map_err 补根因——io::Error 是 `Error + Send + Sync`，经 with_source
@@ -398,6 +406,68 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// b589：目录缺失必须返回空列表；普通文件路径必须上抛错误，不得按缺失目录静默吞掉。
+    #[test]
+    fn collect_log_files_handles_missing_and_non_directory_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "stepby_log_tail_{}_collect",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let logs = base.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("app.log.2026-12-16"), b"hello").unwrap();
+        std::fs::write(logs.join("noise.txt"), b"ignored").unwrap();
+        std::fs::create_dir_all(logs.join("app.log.2025-01-01")).unwrap();
+
+        let rows = collect_log_files(&logs).expect("日志目录应可枚举");
+        assert_eq!(rows.len(), 1, "只返回白名单内的普通日志文件");
+        assert_eq!(rows[0].file_name, "app.log.2026-12-16");
+        assert_eq!(rows[0].file_size, 5);
+
+        let missing = base.join("missing-logs");
+        let rows = collect_log_files(&missing).expect("缺失目录应返回空列表");
+        assert!(rows.is_empty());
+
+        let sentinel = base.join("sentinel.txt");
+        std::fs::write(&sentinel, b"x").unwrap();
+        assert!(
+            collect_log_files(&sentinel).is_err(),
+            "普通文件路径不得按缺失目录返回空列表"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// b589 形状锁：列表生产段不得用 `.exists()` 前置判断，必须经 helper 走 read_dir
+    /// 的 NotFound 分流。
+    #[test]
+    fn b589_log_files_listing_never_exists_then_read_dir() {
+        use crate::common::prod_scan::{self, Comments, Scan};
+        let cfg = Scan {
+            strip_test_code: true,
+            comments: Comments::Blank,
+            exclude: &[],
+            ..Default::default()
+        };
+        let view = prod_scan::prod_file("src/handler/monitor_log_handler.rs", &cfg).text();
+        assert!(
+            !view.is_empty(),
+            "采集面塌了：monitor_log_handler.rs 一行都没扫到"
+        );
+        assert!(
+            !view.contains(".exists()"),
+            "日志文件列表不得用 exists 前置判断（目录消失竞态会把空列表误报 500）"
+        );
+        assert!(
+            view.contains("collect_log_files(&dir)"),
+            "files 必须委托给可测的 collect_log_files helper"
+        );
+        assert!(
+            view.matches("ErrorKind::NotFound").count() >= 1,
+            "collect_log_files 必须显式处理 read_dir 的 NotFound"
+        );
     }
 
     #[test]
