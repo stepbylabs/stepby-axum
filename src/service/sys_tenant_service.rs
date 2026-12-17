@@ -1992,6 +1992,9 @@ impl SysTenantService {
         operator_tid: i64,
     ) -> Result<(), ServiceError> {
         Self::ensure_platform_operator(operator_tid)?;
+        // b576：与域名管理写入口共用租户域名写闸——级联软删期间不允许同租户域名复活/改状态。
+        let _domain_guard =
+            crate::common::write_guard::acquire_tenant_domain(&self.store, tenant_id).await?;
         let tenant = self.load_tenant(tenant_id).await?;
         let user_count = self.count_users_for_tenant(tenant_id).await?;
         if user_count > 0 {
@@ -2196,6 +2199,9 @@ impl SysTenantService {
         operator_tid: i64,
     ) -> Result<TenantVo, ServiceError> {
         Self::ensure_platform_operator(operator_tid)?;
+        // b576：与域名管理写入口共用租户域名写闸——恢复级联与域名新增/复活串行。
+        let _domain_guard =
+            crate::common::write_guard::acquire_tenant_domain(&self.store, tenant_id).await?;
         let tenant = self
             .tenant_repo
             .find_by_id_any(tenant_id)

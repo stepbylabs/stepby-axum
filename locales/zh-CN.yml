@@ -738,6 +738,7 @@ error:
     domain_subdomain_platform_only: 子域名由平台统一分配，租户自助仅可绑定自定义域名（需 DNS TXT 验证）
     domain_invalid: 域名格式非法（小写字母/数字/连字符，至少两级且每级 1-63 位）
     domain_conflict: 该域名已被占用（含历史绑定），请更换
+    domain_write_conflict: 域名绑定已被其他操作修改，请刷新后重试
     domain_remark_too_long: 备注过长（≤500 字符），请精简后重试
     domain_taken_by_other_tenant: 该域名曾被其他租户绑定并已删除，不可重新绑定；请联系管理员处理
     domain_not_found: 域名绑定不存在
@@ -768,6 +769,7 @@ error:
     create_failed: 令牌生成失败
     revoke_failed: 令牌吊销失败
     expire_days_too_large: 有效期天数过大，超出支持范围
+    conflict: 令牌已被其他操作修改，请刷新后重试
   ak:
     invalid_signature: 签名校验失败
     timestamp_out_of_window: "时间戳超出允许窗口（±300 秒）"

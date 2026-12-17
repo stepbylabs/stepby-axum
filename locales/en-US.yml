@@ -739,6 +739,7 @@ error:
     domain_subdomain_platform_only: Subdomains are allocated by the platform; tenant self-service can only bind custom domains (DNS TXT verification required)
     domain_invalid: "Invalid domain (lowercase letters/digits/hyphen, at least two labels of 1-63 chars each)"
     domain_conflict: The domain is already taken (including historical bindings), please choose another
+    domain_write_conflict: The domain binding was modified by another operation. Please refresh and retry
     domain_remark_too_long: "Remark is too long (max 500 characters), please shorten it"
     domain_taken_by_other_tenant: This domain was bound by another tenant and later deleted; it cannot be re-bound. Contact the administrator
     domain_not_found: Domain binding does not exist
@@ -769,6 +770,7 @@ error:
     create_failed: Failed to generate token
     revoke_failed: Failed to revoke token
     expire_days_too_large: Token expiry is too large or out of supported range
+    conflict: The token was modified by another operation. Please refresh and retry
   ak:
     invalid_signature: Signature verification failed
     timestamp_out_of_window: "Timestamp is outside the allowed window (±300 seconds)"

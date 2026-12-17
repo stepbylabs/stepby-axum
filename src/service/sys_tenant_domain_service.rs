@@ -305,6 +305,17 @@ impl SysTenantDomainService {
         &self.db
     }
 
+    /// b576：事务错误统一映射——保留闭包内业务错误，连接层折 500 `tx_failed` 并保留 source。
+    fn map_domain_tx_error(e: sea_orm::TransactionError<ServiceError>) -> ServiceError {
+        match e {
+            sea_orm::TransactionError::Transaction(se) => se,
+            sea_orm::TransactionError::Connection(db_err) => {
+                tracing::error!("租户域名事务连接错误: {}", db_err);
+                ServiceError::internal(&crate::tr!("error.common.tx_failed")).with_source(db_err)
+            }
+        }
+    }
+
     /// 推送「证书需求」事件（`[acme]` 集成点，默认 `off` = 不发）。
     ///
     /// 只在**状态迁移**处调用（验证通过 ⇒ `cert.issue`；已验证域名被删 ⇒ `cert.remove`），
@@ -520,35 +531,68 @@ impl SysTenantDomainService {
         // ② 同租户软删行复活：重置验证态与主域名标记（DNS 记录可能已改，必须重新验证），
         // 保留原主键与 create_*（审计按主键归并到同一条绑定历史）。
         if let Some(existing) = deleted_revivable {
-            // 审计的 before 快照（复活前的那一行），必须在 into() 消费前克隆
+            // b576：显式列更新 + update_time 快照 CAS + del_flag='2' 过滤。
+            // 不把 existing 整行转 ActiveModel 回写（跨服务租户恢复/并发状态写会覆盖字段）。
             let existing_snapshot = existing.clone();
-            let mut am: DomainActiveModel = existing.into();
-            am.domain_type = Set(domain_type.to_string());
-            am.is_primary = Set(Some(is_primary));
-            am.verify_status = Set(Some(verify_status));
-            am.verify_token = Set(verify_token);
-            am.verified_at = Set(verified_at);
-            am.status = Set(Some("0".to_string()));
-            am.del_flag = Set(Some("0".to_string()));
-            am.update_by = Set(Some(operator.to_string()));
-            am.update_time = Set(Some(now));
-            am.remark = Set(dto.remark.filter(|s| !s.trim().is_empty()));
-            // b459：业务写与审计留痕**同事务**——分开写时业务已提交、审计失败就变成
-            // "有变更无留痕"，而这张表决定「哪个域名能进哪个租户」，事后必须答得出"谁绑的"。
+            let snapshot_update_time = existing.update_time;
+            let remark_value = dto.remark.filter(|s| !s.trim().is_empty());
             let db = self.domain_repo.base().db().clone();
-            let repo = self.domain_repo.clone();
-            let audit_before = existing_snapshot.clone();
             let operator_owned = operator.to_string();
-            let freed_for_audit = domain.clone();
+            let domain_type_owned = domain_type.to_string();
+            let verify_status_owned = verify_status.clone();
             let model = db
                 .transaction::<_, DomainModel, ServiceError>(|txn| {
-                    let repo = repo.clone();
-                    let am = am.clone();
-                    let audit_before = audit_before.clone();
+                    let audit_before = existing_snapshot.clone();
                     let operator_owned = operator_owned.clone();
-                    let freed_for_audit = freed_for_audit.clone();
+                    let domain_type_owned = domain_type_owned.clone();
+                    let verify_status_owned = verify_status_owned.clone();
+                    let verify_token = verify_token.clone();
+                    let is_primary = is_primary.clone();
+                    let remark_value = remark_value.clone();
                     Box::pin(async move {
-                        let model = repo.base().update_conn(txn, am).await?;
+                        let time_filter = match snapshot_update_time {
+                            Some(t) => DomainColumn::UpdateTime.eq(t),
+                            None => DomainColumn::UpdateTime.is_null(),
+                        };
+                        let changed = SysTenantDomain::update_many()
+                            .col_expr(DomainColumn::DomainType, Expr::value(domain_type_owned))
+                            .col_expr(DomainColumn::IsPrimary, Expr::value(Some(is_primary)))
+                            .col_expr(
+                                DomainColumn::VerifyStatus,
+                                Expr::value(Some(verify_status_owned)),
+                            )
+                            .col_expr(DomainColumn::VerifyToken, Expr::value(verify_token))
+                            .col_expr(DomainColumn::VerifiedAt, Expr::value(verified_at))
+                            .col_expr(DomainColumn::Status, Expr::value(Some("0".to_string())))
+                            .col_expr(DomainColumn::DelFlag, Expr::value(Some("0".to_string())))
+                            .col_expr(
+                                DomainColumn::UpdateBy,
+                                Expr::value(Some(operator_owned.clone())),
+                            )
+                            .col_expr(DomainColumn::UpdateTime, Expr::value(now))
+                            .col_expr(DomainColumn::Remark, Expr::value(remark_value))
+                            .filter(DomainColumn::DomainId.eq(audit_before.domain_id))
+                            .filter(DomainColumn::TenantId.eq(audit_before.tenant_id))
+                            .filter(DomainColumn::DelFlag.eq("2"))
+                            .filter(time_filter)
+                            .exec(txn)
+                            .await?
+                            .rows_affected;
+                        if changed != 1 {
+                            return Err(ServiceError::bad_request(&crate::tr!(
+                                "error.tenant.domain_write_conflict"
+                            )));
+                        }
+                        let model = SysTenantDomain::find()
+                            .filter(DomainColumn::DomainId.eq(audit_before.domain_id))
+                            .filter(DomainColumn::DelFlag.eq("0"))
+                            .one(txn)
+                            .await?
+                            .ok_or_else(|| {
+                                ServiceError::not_found(&crate::tr!(
+                                    "error.tenant.domain_not_found"
+                                ))
+                            })?;
                         crate::service::sys_audit_change_service::audit_update(
                             txn,
                             "sys_tenant_domain",
@@ -559,18 +603,11 @@ impl SysTenantDomainService {
                             Some(operator_owned.as_str()),
                         )
                         .await?;
-                        let _ = freed_for_audit;
                         Ok(model)
                     })
                 })
                 .await
-                .map_err(|e| match e {
-                    sea_orm::TransactionError::Transaction(se) => se,
-                    sea_orm::TransactionError::Connection(db_err) => {
-                        tracing::error!("租户域名复活事务连接错误: {}", db_err);
-                        ServiceError::internal(&crate::tr!("error.common.tx_failed"))
-                    }
-                })?;
+                .map_err(Self::map_domain_tx_error)?;
             let mut name_map = HashMap::new();
             name_map.insert(tenant.tenant_id, tenant.tenant_name);
             tracing::info!(
@@ -644,6 +681,27 @@ impl SysTenantDomainService {
 
     /// DNS TXT 验证自定义域名（子域名/已验证域名幂等返回成功）
     pub async fn verify(
+        &self,
+        domain_id: i64,
+        operator: &str,
+        operator_tid: i64,
+    ) -> Result<TenantDomainVerifyVo, ServiceError> {
+        let scope = self.resolve_scope(operator_tid).await?;
+        let probe = self
+            .domain_repo
+            .find_by_id(domain_id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.tenant.domain_not_found")))?;
+        if !scope.allows(probe.tenant_id) {
+            return Err(cross_tenant_denied());
+        }
+        let _guard =
+            crate::common::write_guard::acquire_tenant_domain(&self.store, probe.tenant_id).await?;
+        self.verify_locked(domain_id, operator, operator_tid).await
+    }
+
+    /// [`Self::verify`] 的闸内实现（b576）：锁内重读 + 存活过滤 CAS，防并发删除后误写/误发事件。
+    async fn verify_locked(
         &self,
         domain_id: i64,
         operator: &str,
@@ -727,6 +785,7 @@ impl SysTenantDomainService {
             // b343：两分支都带 CAS——只有真正完成 `0/2 → '1'`（或 `0/2 → '2'`）迁移的
             // 那一次才写状态与发事件；并发后来者 affected=0 ⇒ 视为"已被别人处理"，跳过。
             .filter(DomainColumn::DomainId.eq(domain_id))
+            .filter(DomainColumn::DelFlag.eq("0"))
             .filter(DomainColumn::VerifyStatus.ne("1"));
         // b459：CAS 更新 + 审计留痕**同事务**。审计只在 `affected > 0` 时写：
         // CAS 未命中意味着「并发者已完成迁移，本次什么都没改」，为它留一条
@@ -764,13 +823,7 @@ impl SysTenantDomainService {
                 })
             })
             .await
-            .map_err(|e| match e {
-                sea_orm::TransactionError::Transaction(se) => se,
-                sea_orm::TransactionError::Connection(db_err) => {
-                    tracing::error!("租户域名验证事务连接错误: {}", db_err);
-                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
-                }
-            })?;
+            .map_err(Self::map_domain_tx_error)?;
 
         // 验证通过后该域名才可被解析 → 失效 host 缓存
         self.invalidate_domain_cache(&model.domain).await;
@@ -906,15 +959,27 @@ impl SysTenantDomainService {
             .exec(&txn)
             .await?;
 
-        // 目标域名设为主
-        SysTenantDomain::update_many()
+        // 目标域名设为主（b576：快照 CAS，目标在事务中途被删/改则回滚，不写虚假成功审计）
+        let time_filter = match model.update_time {
+            Some(t) => DomainColumn::UpdateTime.eq(t),
+            None => DomainColumn::UpdateTime.is_null(),
+        };
+        let target_affected = SysTenantDomain::update_many()
             .col_expr(DomainColumn::IsPrimary, Expr::value("0"))
             .col_expr(DomainColumn::UpdateBy, Expr::value(operator))
             .col_expr(DomainColumn::UpdateTime, Expr::value(now))
             .filter(DomainColumn::DomainId.eq(model.domain_id))
             .filter(DomainColumn::DelFlag.eq("0"))
+            .filter(time_filter)
             .exec(&txn)
-            .await?;
+            .await?
+            .rows_affected;
+        if target_affected != 1 {
+            txn.rollback().await.ok();
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.tenant.domain_write_conflict"
+            )));
+        }
 
         // b459：主域名归属是**租户默认入口**的事实，必须在同事务内留痕
         // （"谁把哪个域名设成了主入口"是事后唯一的归因线索）。
@@ -966,6 +1031,34 @@ impl SysTenantDomainService {
             )));
         }
 
+        let probe = self
+            .domain_repo
+            .find_by_id(dto.domain_id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.tenant.domain_not_found")))?;
+        if !scope.allows(probe.tenant_id) {
+            return Err(cross_tenant_denied());
+        }
+        let _guard =
+            crate::common::write_guard::acquire_tenant_domain(&self.store, probe.tenant_id).await?;
+        self.change_status_locked(dto, operator, operator_tid).await
+    }
+
+    /// [`Self::change_status`] 的闸内实现（b576）：显式列更新 + update_time 快照 CAS + 存活过滤。
+    async fn change_status_locked(
+        &self,
+        dto: TenantDomainStatusDto,
+        operator: &str,
+        operator_tid: i64,
+    ) -> Result<i64, ServiceError> {
+        let scope = self.resolve_scope(operator_tid).await?;
+        let status = dto.status.trim();
+        if status != "0" && status != "1" {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.tenant.status_invalid",
+                value = status
+            )));
+        }
         let model = self
             .domain_repo
             .find_by_id(dto.domain_id)
@@ -980,16 +1073,9 @@ impl SysTenantDomainService {
         let next_status = status.to_string();
         let target_tid = model.tenant_id;
         let domain_for_cache = model.domain.clone();
-
-        // b459：启停直接决定该域名是否参与 host→tid 解析（停用 = 这条登录入口关掉），
-        // 与业务写同事务留痕；审计失败则整体回滚，不留"改了但查不到"的状态。
-        // b562：事务内重读 + 只写状态列——原先用事务外读到的整行 ActiveModel 覆盖写，
-        // 并发 verify/set_primary 刚写入的 verify_status/is_primary/remark 等会被旧快照打回。
-        let db = self.domain_repo.base().db().clone();
-        let repo = self.domain_repo.clone();
         let operator_owned = operator.to_string();
+        let db = self.domain_repo.base().db().clone();
         db.transaction::<_, (), ServiceError>(|txn| {
-            let repo = repo.clone();
             let operator_owned = operator_owned.clone();
             let next_status = next_status.clone();
             Box::pin(async move {
@@ -1001,22 +1087,42 @@ impl SysTenantDomainService {
                     .ok_or_else(|| {
                         ServiceError::not_found(&crate::tr!("error.tenant.domain_not_found"))
                     })?;
-                let am = DomainActiveModel {
-                    domain_id: Set(before.domain_id),
-                    status: Set(Some(next_status)),
-                    update_by: Set(Some(operator_owned.clone())),
-                    update_time: Set(Some(now)),
-                    ..Default::default()
+                let time_filter = match before.update_time {
+                    Some(t) => DomainColumn::UpdateTime.eq(t),
+                    None => DomainColumn::UpdateTime.is_null(),
                 };
-                repo.base().update_conn(txn, am).await?;
-                let after = SysTenantDomain::find()
+                let changed = SysTenantDomain::update_many()
+                    .col_expr(DomainColumn::Status, Expr::value(Some(next_status.clone())))
+                    .col_expr(
+                        DomainColumn::UpdateBy,
+                        Expr::value(Some(operator_owned.clone())),
+                    )
+                    .col_expr(DomainColumn::UpdateTime, Expr::value(now))
                     .filter(DomainColumn::DomainId.eq(domain_id))
                     .filter(DomainColumn::DelFlag.eq("0"))
-                    .one(txn)
+                    .filter(time_filter)
+                    .exec(txn)
                     .await?
-                    .ok_or_else(|| {
-                        ServiceError::not_found(&crate::tr!("error.tenant.domain_not_found"))
-                    })?;
+                    .rows_affected;
+                if changed != 1 {
+                    let still = SysTenantDomain::find()
+                        .filter(DomainColumn::DomainId.eq(domain_id))
+                        .filter(DomainColumn::DelFlag.eq("0"))
+                        .one(txn)
+                        .await?;
+                    return match still {
+                        None => Err(ServiceError::not_found(&crate::tr!(
+                            "error.tenant.domain_not_found"
+                        ))),
+                        Some(_) => Err(ServiceError::bad_request(&crate::tr!(
+                            "error.tenant.domain_write_conflict"
+                        ))),
+                    };
+                }
+                let mut after = before.clone();
+                after.status = Some(next_status);
+                after.update_by = Some(operator_owned.clone());
+                after.update_time = Some(now);
                 crate::service::sys_audit_change_service::audit_update(
                     txn,
                     "sys_tenant_domain",
@@ -1031,13 +1137,7 @@ impl SysTenantDomainService {
             })
         })
         .await
-        .map_err(|e| match e {
-            sea_orm::TransactionError::Transaction(se) => se,
-            sea_orm::TransactionError::Connection(db_err) => {
-                tracing::error!("租户域名启停事务连接错误: {}", db_err);
-                ServiceError::internal(&crate::tr!("error.common.tx_failed"))
-            }
-        })?;
+        .map_err(Self::map_domain_tx_error)?;
 
         self.invalidate_domain_cache(&domain_for_cache).await;
         Ok(target_tid)
@@ -1051,7 +1151,27 @@ impl SysTenantDomainService {
         operator_tid: i64,
     ) -> Result<i64, ServiceError> {
         let scope = self.resolve_scope(operator_tid).await?;
+        let probe = self
+            .domain_repo
+            .find_by_id(domain_id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.tenant.domain_not_found")))?;
+        if !scope.allows(probe.tenant_id) {
+            return Err(cross_tenant_denied());
+        }
+        let _guard =
+            crate::common::write_guard::acquire_tenant_domain(&self.store, probe.tenant_id).await?;
+        self.remove_locked(domain_id, operator, operator_tid).await
+    }
 
+    /// [`Self::remove`] 的闸内实现（b576）：事务内权威重读 + update_time 快照 CAS 软删。
+    async fn remove_locked(
+        &self,
+        domain_id: i64,
+        operator: &str,
+        operator_tid: i64,
+    ) -> Result<i64, ServiceError> {
+        let scope = self.resolve_scope(operator_tid).await?;
         let model = self
             .domain_repo
             .find_by_id(domain_id)
@@ -1071,53 +1191,68 @@ impl SysTenantDomainService {
         // 软删 + DELETE 留痕同事务：审计失败则整条删除回滚，不产生"域名已解绑但查不到"的窗口。
         let db = self.domain_repo.base().db().clone();
         let repo = self.domain_repo.clone();
-        let before = model.clone();
         let operator_owned = operator.to_string();
         let freed_owned = freed.clone();
-        db.transaction::<_, (), ServiceError>(|txn| {
-            let repo = repo.clone();
-            let before = before.clone();
-            let operator_owned = operator_owned.clone();
-            let freed_owned = freed_owned.clone();
-            Box::pin(async move {
-                let affected = repo
-                    .soft_delete_conn(txn, domain_id, &operator_owned, &freed_owned)
+        let before = db
+            .transaction::<_, DomainModel, ServiceError>(|txn| {
+                let repo = repo.clone();
+                let operator_owned = operator_owned.clone();
+                let freed_owned = freed_owned.clone();
+                Box::pin(async move {
+                    let before = SysTenantDomain::find()
+                        .filter(DomainColumn::DomainId.eq(domain_id))
+                        .filter(DomainColumn::DelFlag.eq("0"))
+                        .one(txn)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.tenant.domain_not_found"))
+                        })?;
+                    let affected = repo
+                        .soft_delete_conn(
+                            txn,
+                            domain_id,
+                            &operator_owned,
+                            &freed_owned,
+                            before.update_time,
+                        )
+                        .await?;
+                    if affected == 0 {
+                        let still = SysTenantDomain::find()
+                            .filter(DomainColumn::DomainId.eq(domain_id))
+                            .filter(DomainColumn::DelFlag.eq("0"))
+                            .one(txn)
+                            .await?;
+                        return match still {
+                            None => Err(ServiceError::not_found(&crate::tr!(
+                                "error.tenant.domain_not_found"
+                            ))),
+                            Some(_) => Err(ServiceError::bad_request(&crate::tr!(
+                                "error.tenant.domain_write_conflict"
+                            ))),
+                        };
+                    }
+                    crate::service::sys_audit_change_service::audit_delete(
+                        txn,
+                        "sys_tenant_domain",
+                        &before.domain_id.to_string(),
+                        &before,
+                        None,
+                        Some(operator_owned.as_str()),
+                    )
                     .await?;
-                if affected == 0 {
-                    // b562：并发重复删除时 affected=0 ⇒ 本次没有改到任何行，
-                    // 不写第二条 DELETE 审计（与 data_rule/domain 同口径）。
-                    return Err(ServiceError::not_found(&crate::tr!(
-                        "error.tenant.domain_not_found"
-                    )));
-                }
-                crate::service::sys_audit_change_service::audit_delete(
-                    txn,
-                    "sys_tenant_domain",
-                    &before.domain_id.to_string(),
-                    &before,
-                    None,
-                    Some(operator_owned.as_str()),
-                )
-                .await?;
-                Ok(())
+                    Ok(before)
+                })
             })
-        })
-        .await
-        .map_err(|e| match e {
-            sea_orm::TransactionError::Transaction(se) => se,
-            sea_orm::TransactionError::Connection(db_err) => {
-                tracing::error!("租户域名删除事务连接错误: {}", db_err);
-                ServiceError::internal(&crate::tr!("error.common.tx_failed"))
-            }
-        })?;
+            .await
+            .map_err(Self::map_domain_tx_error)?;
 
-        self.invalidate_domain_cache(&model.domain).await;
+        self.invalidate_domain_cache(&before.domain).await;
         // 状态迁移 `'1' → 已删`：该域名不再需要证书（接收端可据此吊销/清理）
-        if model.verify_status.as_deref() == Some("1") {
-            self.emit_cert_event(crate::service::acme_service::EVENT_CERT_REMOVE, &model)
+        if before.verify_status.as_deref() == Some("1") {
+            self.emit_cert_event(crate::service::acme_service::EVENT_CERT_REMOVE, &before)
                 .await;
         }
-        Ok(model.tenant_id)
+        Ok(before.tenant_id)
     }
 
     // ---------- host→tid 解析（中间件复用） ----------
@@ -1411,25 +1546,26 @@ mod tests {
         let src = include_str!("sys_tenant_domain_service.rs");
         let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
         let start = prod
-            .find("pub async fn change_status(")
-            .expect("change_status 必须存在");
+            .find("async fn change_status_locked(")
+            .expect("change_status_locked 必须存在");
         let remove_at = prod[start..]
             .find("pub async fn remove(")
             .expect("remove 必须存在")
             + start;
         let status_body = &prod[start..remove_at];
         assert!(
-            status_body.contains("DomainActiveModel {")
-                && status_body.contains("..Default::default()"),
-            "启停必须使用部分列 ActiveModel，禁止整行回写旧快照"
+            status_body.contains("SysTenantDomain::update_many()")
+                && status_body.contains("DomainColumn::UpdateTime")
+                && status_body.contains("DomainColumn::DelFlag.eq(\"0\")"),
+            "启停必须显式列 + update_time 快照 CAS + 存活过滤"
         );
         assert!(
-            !status_body.contains("model.clone().into()"),
-            "启停不得把事务外 model 整行转 ActiveModel"
+            !status_body.contains("update_conn(") && !status_body.contains("model.clone().into()"),
+            "启停不得整行回写旧快照"
         );
         assert!(
             status_body.contains("SysTenantDomain::find()"),
-            "启停必须在事务内重读 before/after"
+            "启停必须在事务内重读 before"
         );
         let remove_end = prod[remove_at..]
             .find("// ---------- host→tid 解析")
@@ -1439,6 +1575,10 @@ mod tests {
         assert!(
             remove_body.contains("if affected == 0"),
             "删除 affected=0 必须显式拦截，禁止重复写审计"
+        );
+        assert!(
+            remove_body.contains("before.update_time"),
+            "删除必须用事务内权威 before.update_time 做 CAS"
         );
     }
 
@@ -1475,7 +1615,9 @@ mod tests {
     fn cert_issue_is_emitted_only_by_the_cas_migration_winner() {
         let src = include_str!("sys_tenant_domain_service.rs");
         let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
-        let at = prod.find("pub async fn verify(").expect("verify 必须存在");
+        let at = prod
+            .find("async fn verify_locked(")
+            .expect("verify_locked 必须存在");
         let body = &prod[at..];
         // 花括号配对取函数体（不按下一个 fn 猜边界——b324 形状锁取体陷阱）
         let open = body.find('{').expect("verify 函数体起点");
@@ -1532,10 +1674,10 @@ mod tests {
         // 真正的写（audit + txn）在 _locked 里，入口只做租户分片与抢锁，故登记 _locked。
         const WRITE_METHODS: &[&str] = &[
             "add_locked",
-            "verify",
+            "verify_locked",
             "set_primary_locked",
-            "change_status",
-            "remove",
+            "change_status_locked",
+            "remove_locked",
         ];
 
         let mut checked = 0usize;
@@ -1596,6 +1738,245 @@ mod tests {
             missing.is_empty(),
             "租户域名写方法必须同事务留痕：\n{}",
             missing.join("\n")
+        );
+    }
+
+    /// b576 形状锁：五个域名写入口必须统一走租户域名写闸，生产段禁止整行 `update_conn`。
+    #[test]
+    fn all_domain_writes_are_serialized_with_explicit_column_updates() {
+        let src = include_str!("sys_tenant_domain_service.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !prod.contains(".update_conn("),
+            "租户域名生产写路径不得整行回写旧快照"
+        );
+        // 每个公开写入口都必须出现在 acquire_tenant_domain 或 with_write_guard 的同一函数里
+        for (entry, locked) in [
+            ("pub async fn verify(", "verify_locked"),
+            ("pub async fn change_status(", "change_status_locked"),
+            ("pub async fn remove(", "remove_locked"),
+        ] {
+            let start = prod
+                .find(entry)
+                .unwrap_or_else(|| panic!("{entry} 必须存在"));
+            let end = prod[start + entry.len()..]
+                .find("\n    ///")
+                .map(|i| start + entry.len() + i)
+                .unwrap_or(prod.len());
+            let body = &prod[start..end];
+            assert!(
+                body.contains("acquire_tenant_domain("),
+                "{entry} 必须在入口先抢租户域名写闸"
+            );
+            assert!(body.contains(locked), "{entry} 必须委派给闸内实现 {locked}");
+        }
+        // add/set_primary 保留原 with_write_guard 接入
+        assert_eq!(
+            prod.matches("with_write_guard(").count(),
+            2,
+            "add/set_primary 两处原写闸不得退化为无锁"
+        );
+    }
+}
+
+#[cfg(test)]
+mod b576_tenant_domain_write_tests {
+    //! b576：域名复活显式列 CAS、启停/删除写闸串行化与存活过滤的真实迁移库回归（零 mock）。
+    use super::*;
+    use crate::entity::sys_audit_change::{Column as AuditCol, Entity as AuditEntity};
+    use crate::shared_store::LocalStore;
+    use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
+
+    fn old_time() -> NaiveDateTime {
+        chrono::NaiveDate::from_ymd_opt(2026, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+    }
+
+    async fn audit_count(db: &DatabaseConnection, domain_id: i64, action: &str) -> u64 {
+        AuditEntity::find()
+            .filter(AuditCol::TableName.eq("sys_tenant_domain".to_string()))
+            .filter(AuditCol::RowPk.eq(domain_id.to_string()))
+            .filter(AuditCol::Action.eq(action.to_string()))
+            .count(db)
+            .await
+            .unwrap()
+    }
+
+    async fn active_row(db: &DatabaseConnection, domain_id: i64) -> Option<DomainModel> {
+        SysTenantDomain::find()
+            .filter(DomainColumn::DomainId.eq(domain_id))
+            .filter(DomainColumn::DelFlag.eq("0"))
+            .one(db)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn b576_domain_revive_cas_change_status_locked_and_remove_idempotent() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .unwrap();
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let config: crate::config::Settings =
+            toml::from_str(include_str!("../../config/config.toml.example"))
+                .expect("示例配置必须可反序列化");
+        let svc = SysTenantDomainService::new(db.clone(), store.clone(), Arc::new(config));
+
+        // 1. 活跃租户
+        crate::entity::sys_tenant::Entity::insert(crate::entity::sys_tenant::ActiveModel {
+            tenant_id: Set(10),
+            tenant_code: Set("b576t".to_string()),
+            tenant_name: Set("b576租户".to_string()),
+            dept_id: Set(None),
+            package_id: Set(None),
+            contact_name: Set(None),
+            contact_phone: Set(None),
+            contact_email: Set(None),
+            domain: Set(None),
+            expire_time: Set(None),
+            account_count: Set(Some(0)),
+            status: Set(Some("0".to_string())),
+            del_flag: Set(Some("0".to_string())),
+            create_by: Set(Some("seed".to_string())),
+            create_time: Set(Some(old_time())),
+            update_by: Set(None),
+            update_time: Set(None),
+            remark: Set(None),
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+
+        // 2. 历史软删行（租户级联语义：del_flag='2' 但保留原域名）→ add 复活走显式列 CAS
+        crate::entity::sys_tenant_domain::Entity::insert(DomainActiveModel {
+            domain_id: Set(500),
+            tenant_id: Set(10),
+            domain: Set("revive.example.com".to_string()),
+            domain_type: Set("1".to_string()),
+            is_primary: Set(Some("1".to_string())),
+            verify_status: Set(Some("2".to_string())),
+            verify_token: Set(Some("old-token".to_string())),
+            verified_at: Set(None),
+            status: Set(Some("1".to_string())),
+            del_flag: Set(Some("2".to_string())),
+            create_by: Set(Some("legacy".to_string())),
+            create_time: Set(Some(old_time())),
+            update_by: Set(Some("legacy".to_string())),
+            update_time: Set(Some(old_time())),
+            remark: Set(Some("old-remark".to_string())),
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+
+        let revived = svc
+            .add(
+                TenantDomainAddDto {
+                    tenant_id: 10,
+                    domain: "  REVIVE.example.com  ".to_string(),
+                    domain_type: "1".to_string(),
+                    is_primary: None,
+                    remark: Some("reborn".to_string()),
+                },
+                "admin",
+                0,
+            )
+            .await
+            .expect("软删行应可复活");
+        assert_eq!(revived.domain_id, 500, "复活保留原主键");
+        let row = active_row(&db, 500).await.expect("复活后活跃");
+        assert_eq!(row.domain, "revive.example.com");
+        assert_eq!(row.del_flag.as_deref(), Some("0"));
+        assert_eq!(row.status.as_deref(), Some("0"));
+        assert_eq!(row.is_primary.as_deref(), Some("0"));
+        assert_eq!(row.verify_status.as_deref(), Some("0"));
+        assert_ne!(row.verify_token.as_deref(), Some("old-token"));
+        assert_ne!(row.update_time, Some(old_time()));
+        assert_eq!(
+            row.create_by.as_deref(),
+            Some("legacy"),
+            "复活保留 create_*"
+        );
+        assert_eq!(row.create_time, Some(old_time()));
+        assert_eq!(row.update_by.as_deref(), Some("admin"));
+        assert_eq!(row.remark.as_deref(), Some("reborn"));
+        assert_eq!(audit_count(&db, 500, "UPDATE").await, 1);
+
+        // 3. 写闸被占用：change_status 429 且一行未改
+        let key = crate::common::write_guard::tenant_domain_key(10);
+        let held = store
+            .lock_acquire(&key, 30)
+            .await
+            .unwrap()
+            .expect("预占租户域名闸");
+        let blocked = svc
+            .change_status(
+                TenantDomainStatusDto {
+                    domain_id: 500,
+                    status: "1".to_string(),
+                },
+                "admin",
+                0,
+            )
+            .await
+            .expect_err("闸被占用应拒绝");
+        assert_eq!(blocked.code, 429);
+        assert_eq!(
+            active_row(&db, 500).await.unwrap().status.as_deref(),
+            Some("0")
+        );
+        store.lock_release(&held).await.unwrap();
+
+        // 4. 启停：显式列 CAS 只改 status/update_by/update_time，保留验证/备注字段
+        let before_toggle = active_row(&db, 500).await.unwrap();
+        let tid = svc
+            .change_status(
+                TenantDomainStatusDto {
+                    domain_id: 500,
+                    status: "1".to_string(),
+                },
+                "admin",
+                0,
+            )
+            .await
+            .expect("启停成功");
+        assert_eq!(tid, 10);
+        let after_toggle = active_row(&db, 500).await.unwrap();
+        assert_eq!(after_toggle.status.as_deref(), Some("1"));
+        assert_eq!(after_toggle.verify_status, before_toggle.verify_status);
+        assert_eq!(after_toggle.verify_token, before_toggle.verify_token);
+        assert_eq!(after_toggle.remark, before_toggle.remark);
+        assert_eq!(after_toggle.domain_type, before_toggle.domain_type);
+        assert_eq!(after_toggle.create_by, before_toggle.create_by);
+        assert_ne!(after_toggle.update_time, before_toggle.update_time);
+        assert_eq!(audit_count(&db, 500, "UPDATE").await, 2);
+
+        // 5. 删除：快照 CAS 软删并改名释放唯一键；重复删除 404 且不重复审计
+        assert_eq!(svc.remove(500, "admin", 0).await.unwrap(), 10);
+        assert!(active_row(&db, 500).await.is_none());
+        let deleted = SysTenantDomain::find()
+            .filter(DomainColumn::DomainId.eq(500))
+            .one(&db)
+            .await
+            .unwrap()
+            .expect("软删行仍在");
+        assert_eq!(deleted.del_flag.as_deref(), Some("2"));
+        assert_ne!(
+            deleted.domain, "revive.example.com",
+            "手工删除必须改名释放唯一键"
+        );
+        assert_eq!(audit_count(&db, 500, "DELETE").await, 1);
+        let dup = svc
+            .remove(500, "admin", 0)
+            .await
+            .expect_err("重复删除应 404");
+        assert_eq!(dup.code, 404);
+        assert_eq!(
+            audit_count(&db, 500, "DELETE").await,
+            1,
+            "重复删除不得重复写审计"
         );
     }
 }

@@ -13,7 +13,7 @@
 //!
 //! 分层约束：不依赖 axum/tower；错误用 ServiceError。
 
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use ts_rs::TS;
@@ -75,18 +75,6 @@ pub struct CreatePatDto {
     #[serde(default)]
     #[ts(optional)]
     pub with_ak: Option<bool>,
-}
-
-/// 吊销动作的入参聚合（b459）：两个入口（本人/管理员）只在 scope 上不同，
-/// 把「查哪一行 + 用哪些谓词」收成一个结构，吊销与留痕才只有一份实现。
-#[derive(Clone)]
-struct PatRevokeParts {
-    pat_id: String,
-    /// `Some(uid)` ⇒ 只允许吊销本人的（自助入口）；`None` ⇒ 不限属主（管理员入口）
-    user_id: Option<i64>,
-    tenant_scope: Option<i64>,
-    /// 吊销前的行快照——审计用它回答"吊销了哪一个"
-    before: crate::entity::sys_pat::Model,
 }
 
 /// 新建令牌结果：明文 `token` 仅此一次返回
@@ -422,19 +410,7 @@ impl SysPatService {
 
     /// 自助吊销（越权保护：仅本人令牌）
     pub async fn revoke_mine(&self, pat_id: &str, user_id: i64) -> Result<(), ServiceError> {
-        // b459：吊销长期凭证必须留痕，且要能答出"吊销了哪一个" ⇒ 先读 before 快照。
-        let before = self
-            .pat_repo
-            .find_by_id_scoped(pat_id, Some(user_id), None)
-            .await?
-            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.pat.not_found")))?;
-        self.revoke_with_audit(PatRevokeParts {
-            pat_id: pat_id.to_string(),
-            user_id: Some(user_id),
-            tenant_scope: None,
-            before,
-        })
-        .await
+        self.revoke_with_audit(pat_id, Some(user_id), None).await
     }
 
     /// 管理员吊销（不限属主，但受租户归属收敛：仅本租户令牌）
@@ -447,48 +423,113 @@ impl SysPatService {
         operator_tid: i64,
     ) -> Result<(), ServiceError> {
         let scope = crate::common::tenant::tenant_scope(operator_tid);
-        // b459：同 revoke_mine——先取 before 快照，再同事务软删 + 留痕
-        let before = self
-            .pat_repo
-            .find_by_id_scoped(pat_id, None, scope)
-            .await?
-            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.pat.not_found")))?;
-        self.revoke_with_audit(PatRevokeParts {
-            pat_id: pat_id.to_string(),
-            user_id: None,
-            tenant_scope: scope,
-            before,
-        })
+        self.revoke_with_audit(pat_id, None, scope).await
+    }
+
+    /// b576：同一条令牌上的全部凭据写共用一把分片闸，避免并发覆盖与凭据复活。
+    async fn with_credential_guard<T, F>(&self, pat_id: &str, fut: F) -> Result<T, ServiceError>
+    where
+        F: std::future::Future<Output = Result<T, ServiceError>>,
+    {
+        let key = crate::common::write_guard::pat_credential_key(pat_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            crate::common::write_guard::PAT_CREDENTIAL_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            fut,
+        )
         .await
     }
 
-    /// 吊销的统一实现（b459）：软删 + `audit_update` 同事务。
+    /// 吊销的统一实现（b459/b576）：闸内重读 + 显式列 CAS + `audit_update` 同事务。
     ///
-    /// 两个入口（本人/管理员）此前各写一份 `revoke(...)` 调用；审计若也各写一份
-    /// 必然漂移（同 `perm_cache` 立过的那类案）。这里收成一个，入口只负责算 scope。
-    async fn revoke_with_audit(&self, ops: PatRevokeParts) -> Result<(), ServiceError> {
+    /// 此前 before 在事务外读取、`revoke_conn` 不判当前状态与影响行数：并发重复吊销
+    /// 仍成功并重复写审计，且与 rotate_ak/revoke_ak 交错时旧快照可能覆盖凭据列。
+    /// 现在锁内事务重读，已吊销行统一按 404（无变更、不重复留痕）。
+    async fn revoke_with_audit(
+        &self,
+        pat_id: &str,
+        owner_user_id: Option<i64>,
+        tenant_scope: Option<i64>,
+    ) -> Result<(), ServiceError> {
+        self.with_credential_guard(
+            pat_id,
+            self.revoke_with_audit_locked(pat_id, owner_user_id, tenant_scope),
+        )
+        .await
+    }
+
+    async fn revoke_with_audit_locked(
+        &self,
+        pat_id: &str,
+        owner_user_id: Option<i64>,
+        tenant_scope: Option<i64>,
+    ) -> Result<(), ServiceError> {
+        use crate::entity::sys_pat::{Column as PatColumn, Entity as SysPat};
+        use sea_orm::sea_query::Expr;
+
         let db_owned = self.pat_repo.base().db().clone();
         let repo = self.pat_repo.clone();
+        let pat_id_owned = pat_id.to_string();
         db_owned
             .transaction::<_, (), ServiceError>(|txn| {
                 let repo = repo.clone();
-                let ops = ops.clone();
+                let pat_id_owned = pat_id_owned.clone();
                 Box::pin(async move {
-                    let affected = repo
-                        .revoke_conn(txn, &ops.pat_id, ops.user_id, ops.tenant_scope)
-                        .await?;
-                    if affected == 0 {
+                    let Some(before) = repo
+                        .find_by_id_scoped_conn(txn, &pat_id_owned, owner_user_id, tenant_scope)
+                        .await?
+                    else {
+                        return Err(ServiceError::not_found(&crate::tr!("error.pat.not_found")));
+                    };
+                    if before.status == "1" {
                         return Err(ServiceError::not_found(&crate::tr!("error.pat.not_found")));
                     }
-                    let mut after = ops.before.clone();
+                    let now = datetime::now_naive();
+                    let time_filter = match before.update_time {
+                        Some(t) => PatColumn::UpdateTime.eq(t),
+                        None => PatColumn::UpdateTime.is_null(),
+                    };
+                    let mut upd = SysPat::update_many()
+                        .col_expr(PatColumn::Status, Expr::value("1"))
+                        .col_expr(PatColumn::UpdateTime, Expr::value(now))
+                        .filter(PatColumn::PatId.eq(&pat_id_owned))
+                        .filter(PatColumn::Status.eq("0"))
+                        .filter(time_filter);
+                    if let Some(uid) = owner_user_id {
+                        upd = upd.filter(PatColumn::UserId.eq(uid));
+                    }
+                    if let Some(t) = tenant_scope {
+                        upd = upd.filter(PatColumn::TenantId.eq(t));
+                    }
+                    let affected = upd.exec(txn).await?.rows_affected;
+                    if affected != 1 {
+                        let still = repo
+                            .find_by_id_scoped_conn(txn, &pat_id_owned, owner_user_id, tenant_scope)
+                            .await?;
+                        return match still {
+                            None => {
+                                Err(ServiceError::not_found(&crate::tr!("error.pat.not_found")))
+                            }
+                            Some(row) if row.status == "1" => {
+                                Err(ServiceError::not_found(&crate::tr!("error.pat.not_found")))
+                            }
+                            Some(_) => {
+                                Err(ServiceError::bad_request(&crate::tr!("error.pat.conflict")))
+                            }
+                        };
+                    }
+                    let mut after = before.clone();
                     after.status = "1".to_string();
+                    after.update_time = Some(now);
                     crate::service::sys_audit_change_service::audit_update(
                         txn,
                         "sys_pat",
-                        &ops.pat_id,
-                        &ops.before,
+                        &pat_id_owned,
+                        &before,
                         &after,
-                        Some(ops.before.user_id),
+                        Some(before.user_id),
                         None,
                     )
                     .await?;
@@ -592,57 +633,109 @@ impl SysPatService {
         user_id: i64,
         enc_key: &str,
     ) -> Result<RotateAkResult, ServiceError> {
-        let db = self.pat_repo.base().db();
-        let Some(row) = crate::entity::sys_pat::Entity::find_by_id(pat_id.to_string())
-            .one(db)
-            .await?
-        else {
-            return Err(ServiceError::not_found(&crate::tr!("error.pat.not_found")));
-        };
-        // 越权保护：非本人令牌统一按不存在处理
-        if row.user_id != user_id {
-            return Err(ServiceError::not_found(&crate::tr!("error.pat.not_found")));
-        }
-        let access_key = row
-            .access_key
-            .clone()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.ak.not_enabled")))?;
+        let enc_key = enc_key.to_string();
+        self.with_credential_guard(pat_id, self.rotate_ak_locked(pat_id, user_id, &enc_key))
+            .await
+    }
 
-        let secret_plain = generate_secret_key()?;
-        let sealed = crate::utils::crypto::seal_sensitive_value(&secret_plain, enc_key)
-            .map_err(|_| ServiceError::internal(&crate::tr!("error.pat.create_failed")))?;
+    /// `rotate_ak` 的闸内实现（b576）：锁内事务重读 + 显式列 CAS 更新。
+    async fn rotate_ak_locked(
+        &self,
+        pat_id: &str,
+        user_id: i64,
+        enc_key: &str,
+    ) -> Result<RotateAkResult, ServiceError> {
+        use crate::entity::sys_pat::{Column as PatColumn, Entity as SysPat};
+        use sea_orm::sea_query::Expr;
 
-        // b459：换发 SK 等于"旧密钥立即失效、新密钥生效"——这是**凭据轮换**，
-        // 必须可归因（谁在什么时候换的）。同事务：审计失败则轮换不生效。
-        let before = row.clone();
-        let mut am: crate::entity::sys_pat::ActiveModel = row.into();
-        am.secret_key = Set(Some(sealed));
-        am.update_time = Set(Some(datetime::now_naive()));
         let db_owned = self.pat_repo.base().db().clone();
         let repo = self.pat_repo.clone();
+        let pat_id_owned = pat_id.to_string();
+        let enc_key_owned = enc_key.to_string();
         db_owned
-            .transaction::<_, (), ServiceError>(|txn| {
+            .transaction::<_, RotateAkResult, ServiceError>(|txn| {
                 let repo = repo.clone();
-                let am = am.clone();
-                let before = before.clone();
+                let pat_id_owned = pat_id_owned.clone();
+                let enc_key_owned = enc_key_owned.clone();
                 Box::pin(async move {
-                    repo.base().update_conn(txn, am).await?;
-                    let mut after = before.clone();
-                    // SK 是密文，审计快照会经 `audit_snapshot` 的敏感列脱敏；
-                    // 这里只标记"已轮换"这一事实（不给密文任何形态进审计）
-                    after.update_time = Some(datetime::now_naive());
+                    let Some(row) = repo
+                        .find_by_id_scoped_conn(txn, &pat_id_owned, Some(user_id), None)
+                        .await?
+                    else {
+                        return Err(ServiceError::not_found(&crate::tr!("error.pat.not_found")));
+                    };
+                    if row.status != "0" {
+                        return Err(ServiceError::bad_request(&crate::tr!(
+                            "error.ak.ak_revoked"
+                        )));
+                    }
+                    let now = datetime::now_naive();
+                    if let Some(exp) = row.expires_at
+                        && exp <= now
+                    {
+                        return Err(ServiceError::bad_request(&crate::tr!("error.ak.expired")));
+                    }
+                    let access_key = row
+                        .access_key
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.ak.not_enabled"))
+                        })?;
+                    let secret_plain = generate_secret_key()?;
+                    let sealed =
+                        crate::utils::crypto::seal_sensitive_value(&secret_plain, &enc_key_owned)
+                            .map_err(|_| {
+                            ServiceError::internal(&crate::tr!("error.pat.create_failed"))
+                        })?;
+                    let time_filter = match row.update_time {
+                        Some(t) => PatColumn::UpdateTime.eq(t),
+                        None => PatColumn::UpdateTime.is_null(),
+                    };
+                    let affected = SysPat::update_many()
+                        .col_expr(PatColumn::SecretKey, Expr::value(Some(sealed.clone())))
+                        .col_expr(PatColumn::UpdateTime, Expr::value(now))
+                        .filter(PatColumn::PatId.eq(&pat_id_owned))
+                        .filter(PatColumn::UserId.eq(user_id))
+                        .filter(PatColumn::Status.eq("0"))
+                        .filter(time_filter)
+                        .exec(txn)
+                        .await?
+                        .rows_affected;
+                    if affected != 1 {
+                        let still = repo
+                            .find_by_id_scoped_conn(txn, &pat_id_owned, Some(user_id), None)
+                            .await?;
+                        return match still {
+                            None => {
+                                Err(ServiceError::not_found(&crate::tr!("error.pat.not_found")))
+                            }
+                            Some(r) if r.status != "0" => Err(ServiceError::bad_request(
+                                &crate::tr!("error.ak.ak_revoked"),
+                            )),
+                            Some(_) => {
+                                Err(ServiceError::bad_request(&crate::tr!("error.pat.conflict")))
+                            }
+                        };
+                    }
+                    let mut after = row.clone();
+                    after.secret_key = Some(sealed);
+                    after.update_time = Some(now);
+                    // 审计快照经敏感列脱敏，SK 密文不会以任何形态进入审计
                     crate::service::sys_audit_change_service::audit_update(
                         txn,
                         "sys_pat",
-                        &before.pat_id,
-                        &before,
+                        &pat_id_owned,
+                        &row,
                         &after,
-                        Some(before.user_id),
+                        Some(row.user_id),
                         None,
                     )
                     .await?;
-                    Ok(())
+                    Ok(RotateAkResult {
+                        access_key,
+                        secret_key: secret_plain,
+                    })
                 })
             })
             .await
@@ -652,54 +745,81 @@ impl SysPatService {
                     tracing::error!("AK 轮换事务连接错误: {}", db_err);
                     ServiceError::internal(&crate::tr!("error.pat.create_failed"))
                 }
-            })?;
-
-        Ok(RotateAkResult {
-            access_key,
-            secret_key: secret_plain,
-        })
+            })
     }
 
     /// 吊销 AK/SK：清空两列（幂等；仅本人 PAT，越权按不存在处理）
     ///
     /// 清空后 AK 鉴权查库即 NotFound（即时生效，无缓存），SK 密文一并清除。
+    /// b576：已清空再次调用直接成功且不重复写审计/不改 update_time（真幂等）。
     pub async fn revoke_ak(&self, pat_id: &str, user_id: i64) -> Result<(), ServiceError> {
-        let db = self.pat_repo.base().db();
-        let Some(row) = crate::entity::sys_pat::Entity::find_by_id(pat_id.to_string())
-            .one(db)
-            .await?
-        else {
-            return Err(ServiceError::not_found(&crate::tr!("error.pat.not_found")));
-        };
-        if row.user_id != user_id {
-            return Err(ServiceError::not_found(&crate::tr!("error.pat.not_found")));
-        }
-        // b459：清空 AK/SK = 一条开放 API 凭据失效，必须留痕。
-        let before = row.clone();
-        let mut am: crate::entity::sys_pat::ActiveModel = row.into();
-        am.access_key = Set(None);
-        am.secret_key = Set(None);
-        am.update_time = Set(Some(datetime::now_naive()));
+        self.with_credential_guard(pat_id, self.revoke_ak_locked(pat_id, user_id))
+            .await
+    }
+
+    /// `revoke_ak` 的闸内实现（b576）：锁内重读 + 显式列 CAS 清空。
+    async fn revoke_ak_locked(&self, pat_id: &str, user_id: i64) -> Result<(), ServiceError> {
+        use crate::entity::sys_pat::{Column as PatColumn, Entity as SysPat};
+        use sea_orm::sea_query::Expr;
+
         let db_owned = self.pat_repo.base().db().clone();
         let repo = self.pat_repo.clone();
+        let pat_id_owned = pat_id.to_string();
         db_owned
             .transaction::<_, (), ServiceError>(|txn| {
                 let repo = repo.clone();
-                let am = am.clone();
-                let before = before.clone();
+                let pat_id_owned = pat_id_owned.clone();
                 Box::pin(async move {
-                    repo.base().update_conn(txn, am).await?;
-                    let mut after = before.clone();
+                    let Some(row) = repo
+                        .find_by_id_scoped_conn(txn, &pat_id_owned, Some(user_id), None)
+                        .await?
+                    else {
+                        return Err(ServiceError::not_found(&crate::tr!("error.pat.not_found")));
+                    };
+                    let has_access = row.access_key.as_deref().is_some_and(|s| !s.is_empty());
+                    let has_secret = row.secret_key.as_deref().is_some_and(|s| !s.is_empty());
+                    if !has_access && !has_secret {
+                        return Ok(());
+                    }
+                    let now = datetime::now_naive();
+                    let time_filter = match row.update_time {
+                        Some(t) => PatColumn::UpdateTime.eq(t),
+                        None => PatColumn::UpdateTime.is_null(),
+                    };
+                    let affected = SysPat::update_many()
+                        .col_expr(PatColumn::AccessKey, Expr::value(Option::<String>::None))
+                        .col_expr(PatColumn::SecretKey, Expr::value(Option::<String>::None))
+                        .col_expr(PatColumn::UpdateTime, Expr::value(now))
+                        .filter(PatColumn::PatId.eq(&pat_id_owned))
+                        .filter(PatColumn::UserId.eq(user_id))
+                        .filter(time_filter)
+                        .exec(txn)
+                        .await?
+                        .rows_affected;
+                    if affected != 1 {
+                        let still = repo
+                            .find_by_id_scoped_conn(txn, &pat_id_owned, Some(user_id), None)
+                            .await?;
+                        return match still {
+                            None => {
+                                Err(ServiceError::not_found(&crate::tr!("error.pat.not_found")))
+                            }
+                            Some(_) => {
+                                Err(ServiceError::bad_request(&crate::tr!("error.pat.conflict")))
+                            }
+                        };
+                    }
+                    let mut after = row.clone();
                     after.access_key = None;
                     after.secret_key = None;
-                    after.update_time = Some(datetime::now_naive());
+                    after.update_time = Some(now);
                     crate::service::sys_audit_change_service::audit_update(
                         txn,
                         "sys_pat",
-                        &before.pat_id,
-                        &before,
+                        &pat_id_owned,
+                        &row,
                         &after,
-                        Some(before.user_id),
+                        Some(row.user_id),
                         None,
                     )
                     .await?;
@@ -713,8 +833,7 @@ impl SysPatService {
                     tracing::error!("AK 吊销事务连接错误: {}", db_err);
                     ServiceError::internal(&crate::tr!("error.pat.revoke_failed"))
                 }
-            })?;
-        Ok(())
+            })
     }
 
     /// AK 鉴权查库（ak_sign 中间件每请求调用；吊销/过期/属主停用即时生效）
@@ -1148,8 +1267,8 @@ mod tests {",
         );
         assert_eq!(
             src.matches("with_write_guard(").count(),
-            1,
-            "配额闸只允许在 create 里抢一次"
+            2,
+            "仅 create 配额闸与 with_credential_guard 凭据闸两处直接调用底层写闸"
         );
         assert_eq!(
             src.matches("pat_create_key(").count(),
@@ -1201,9 +1320,9 @@ mod tests {",
 
         const WRITE_METHODS: &[&str] = &[
             "create_locked",
-            "revoke_with_audit",
-            "rotate_ak",
-            "revoke_ak",
+            "revoke_with_audit_locked",
+            "rotate_ak_locked",
+            "revoke_ak_locked",
         ];
 
         let mut checked = 0usize;
@@ -1262,5 +1381,247 @@ mod tests {",
             "PAT 凭据写方法必须同事务留痕：\n{}",
             missing.join("\n")
         );
+    }
+
+    /// b576 形状锁：rotate_ak / revoke_ak / 吊销令牌必须经由同一把按 pat_id 分片的
+    /// 凭据写闸；锁键只允许 pat_credential_key 单点派生。
+    #[test]
+    fn credential_mutations_share_the_per_token_guard() {
+        let src = production_src();
+        assert_eq!(
+            src.matches("pat_credential_key(").count(),
+            1,
+            "锁键必须由 pat_credential_key 单点派生"
+        );
+        assert_eq!(
+            src.matches("with_credential_guard(").count(),
+            3,
+            "三个凭据写入口（吊销/轮换/吊销 AK）必须全部走同一闸"
+        );
+        for (name, needle) in [
+            ("revoke_with_audit", " async fn revoke_with_audit("),
+            ("rotate_ak", " pub async fn rotate_ak("),
+            ("revoke_ak", " pub async fn revoke_ak("),
+        ] {
+            let start = src
+                .find(needle)
+                .unwrap_or_else(|| panic!("{name} 必须存在"));
+            let rest = &src[start..];
+            let end = rest[needle.len()..]
+                .find("\n    pub async fn ")
+                .or_else(|| rest[needle.len()..].find("\n    async fn "))
+                .map(|i| i + needle.len())
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            assert!(
+                body.contains("with_credential_guard("),
+                "{name} 必须经按令牌分片的凭据写闸，禁止锁外读改写"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod b576_pat_write_tests {
+    //! b576：PAT 凭据轮换/吊销/已清空幂等/并发闸的真实迁移库回归（零 mock）。
+    use super::*;
+    use crate::entity::sys_audit_change::{Column as AuditCol, Entity as AuditEntity};
+    use crate::shared_store::LocalStore;
+    use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+
+    const ENC_KEY: &str = "test-master-key-0123456789abcdef";
+
+    fn pat_config() -> PatConfig {
+        PatConfig {
+            enabled: true,
+            prefix: "sb_".to_string(),
+            default_expire_days: 90,
+            max_expire_days: 365,
+            max_per_user: 20,
+        }
+    }
+
+    async fn audit_count(db: &DatabaseConnection, pat_id: &str, action: &str) -> u64 {
+        AuditEntity::find()
+            .filter(AuditCol::TableName.eq("sys_pat".to_string()))
+            .filter(AuditCol::RowPk.eq(pat_id.to_string()))
+            .filter(AuditCol::Action.eq(action.to_string()))
+            .count(db)
+            .await
+            .unwrap()
+    }
+
+    async fn pat_row(db: &DatabaseConnection, pat_id: &str) -> PatModel {
+        crate::entity::sys_pat::Entity::find_by_id(pat_id.to_string())
+            .one(db)
+            .await
+            .unwrap()
+            .expect("PAT 行必须存在")
+    }
+
+    #[tokio::test]
+    async fn b576_pat_credential_rotate_revoke_idempotent_and_locked() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .unwrap();
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let menu = SysMenuService::new(db.clone(), store.clone());
+        let svc = SysPatService::new(db.clone(), menu, store.clone());
+        let cfg = pat_config();
+
+        // 1. 创建带 AK/SK 的令牌
+        let created = svc
+            .create(
+                1,
+                0,
+                "b576_owner",
+                CreatePatDto {
+                    name: "b576-pat".to_string(),
+                    scopes: vec!["system:config:list".to_string()],
+                    expire_days: Some(30),
+                    with_ak: Some(true),
+                },
+                &cfg,
+                ENC_KEY,
+            )
+            .await
+            .expect("创建 PAT");
+        let pat_id = created.pat.pat_id.clone();
+        let access_key = created.access_key.clone().expect("AK 存在");
+        let old_secret = created.secret_key.clone().expect("SK 存在");
+        let old_row = pat_row(&db, &pat_id).await;
+        let old_time = old_row.update_time;
+
+        // 2. 轮换 SK：只更新 secret_key/update_time，其他字段保持不变
+        let rotated = svc.rotate_ak(&pat_id, 1, ENC_KEY).await.expect("轮换成功");
+        assert_eq!(rotated.access_key, access_key);
+        assert_ne!(rotated.secret_key, old_secret);
+        let after_rotate = pat_row(&db, &pat_id).await;
+        assert_eq!(
+            after_rotate.access_key.as_deref(),
+            Some(access_key.as_str())
+        );
+        assert_ne!(
+            after_rotate.secret_key.as_deref(),
+            Some(old_secret.as_str())
+        );
+        assert_eq!(after_rotate.status, "0", "轮换不得改动令牌状态");
+        assert_eq!(after_rotate.name, old_row.name);
+        assert_eq!(after_rotate.scopes, old_row.scopes);
+        assert_ne!(after_rotate.update_time, old_time);
+        let verified = svc.verify_ak(&access_key, ENC_KEY).await.expect("AK 校验");
+        match verified {
+            AkLookup::Valid(v) => assert_eq!(v.secret_plain, rotated.secret_key),
+            other => panic!("轮换后的 AK 应有效: {other:?}"),
+        }
+        assert_eq!(audit_count(&db, &pat_id, "UPDATE").await, 1);
+
+        // 3. 非属主按不存在处理，且不产生额外审计
+        let denied = svc
+            .rotate_ak(&pat_id, 999, ENC_KEY)
+            .await
+            .expect_err("越权");
+        assert_eq!(denied.code, 404);
+        assert_eq!(audit_count(&db, &pat_id, "UPDATE").await, 1);
+
+        // 4. 闸被占用时拒绝（不读改写、不改行）
+        let key = crate::common::write_guard::pat_credential_key(&pat_id);
+        let held = store
+            .lock_acquire(&key, 30)
+            .await
+            .unwrap()
+            .expect("预占凭据闸");
+        let blocked = svc.revoke_ak(&pat_id, 1).await.expect_err("闸被占用应拒绝");
+        assert_eq!(blocked.code, 429);
+        assert!(
+            pat_row(&db, &pat_id).await.access_key.is_some(),
+            "429 语义：本次一行未改"
+        );
+        store.lock_release(&held).await.unwrap();
+
+        // 5. 吊销 AK：清空两列并留痕；重复吊销幂等成功且不重复审计/不推进时间
+        svc.revoke_ak(&pat_id, 1).await.expect("吊销 AK");
+        let after_revoke = pat_row(&db, &pat_id).await;
+        assert!(after_revoke.access_key.is_none());
+        assert!(after_revoke.secret_key.is_none());
+        assert_eq!(after_revoke.status, "0", "吊销 AK 不应吊销令牌本身");
+        assert_eq!(after_revoke.name, old_row.name);
+        assert_eq!(audit_count(&db, &pat_id, "UPDATE").await, 2);
+        let revoke_time = after_revoke.update_time;
+        svc.revoke_ak(&pat_id, 1).await.expect("重复吊销 AK 幂等");
+        let after_second = pat_row(&db, &pat_id).await;
+        assert!(after_second.access_key.is_none());
+        assert_eq!(
+            after_second.update_time, revoke_time,
+            "幂等重试不得推进 update_time"
+        );
+        assert_eq!(audit_count(&db, &pat_id, "UPDATE").await, 2);
+        assert!(matches!(
+            svc.verify_ak(&access_key, ENC_KEY).await.unwrap(),
+            AkLookup::NotFound
+        ));
+        // 未开通 AK 的令牌轮换 → 404 语义错误
+        let no_ak = svc.rotate_ak(&pat_id, 1, ENC_KEY).await.expect_err("无 AK");
+        assert_eq!(no_ak.code, 404);
+
+        // 6. 吊销令牌：闸内事务 + 状态 CAS；重复吊销 404 且只留一条审计
+        let second = svc
+            .create(
+                2,
+                0,
+                "b576_owner2",
+                CreatePatDto {
+                    name: "b576-pat2".to_string(),
+                    scopes: vec!["system:config:list".to_string()],
+                    expire_days: Some(30),
+                    with_ak: Some(false),
+                },
+                &cfg,
+                ENC_KEY,
+            )
+            .await
+            .expect("创建第二个 PAT");
+        let pat2 = second.pat.pat_id.clone();
+        svc.revoke_mine(&pat2, 2).await.expect("吊销自己的令牌");
+        let revoked = pat_row(&db, &pat2).await;
+        assert_eq!(revoked.status, "1");
+        assert_eq!(audit_count(&db, &pat2, "UPDATE").await, 1);
+        let dup = svc.revoke_mine(&pat2, 2).await.expect_err("重复吊销应 404");
+        assert_eq!(dup.code, 404);
+        assert_eq!(
+            audit_count(&db, &pat2, "UPDATE").await,
+            1,
+            "重复吊销不得重复写审计"
+        );
+        let rotate_revoked = svc
+            .rotate_ak(&pat_id, 1, ENC_KEY)
+            .await
+            .expect_err("无 AK 仍 404"); // 上一步已清空 AK，先验证 404 口径
+        assert_eq!(rotate_revoked.code, 404);
+
+        // 带 AK 的令牌被吊销后轮换 → 400 ak_revoked（不能换出不可用的新凭据）
+        let third = svc
+            .create(
+                3,
+                0,
+                "b576_owner3",
+                CreatePatDto {
+                    name: "b576-pat3".to_string(),
+                    scopes: vec!["system:config:list".to_string()],
+                    expire_days: Some(30),
+                    with_ak: Some(true),
+                },
+                &cfg,
+                ENC_KEY,
+            )
+            .await
+            .expect("创建第三个 PAT");
+        let pat3 = third.pat.pat_id.clone();
+        svc.revoke_by_admin(&pat3, 0).await.expect("管理员吊销");
+        let err = svc
+            .rotate_ak(&pat3, 3, ENC_KEY)
+            .await
+            .expect_err("已吊销令牌不得轮换");
+        assert_eq!(err.code, 400);
     }
 }

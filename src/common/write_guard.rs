@@ -52,6 +52,19 @@ pub fn pat_create_key(user_id: i64) -> String {
     format!("{LOCK_PREFIX}pat:create:{user_id}")
 }
 
+/// PAT 凭据写闸（b576）：按**目标令牌**分片。
+///
+/// 互斥的是同一枚令牌上的全部凭据写：轮换 SK、吊销 AK/SK、吊销令牌。
+/// 此前 rotate_ak/revoke_ak 在事务外读旧行、事务内整行回写；并发吊销与轮换交错时，
+/// 旧快照会把 `status='1'` 或已清空的 AK/SK 覆盖回旧值（凭据复活）。
+/// 按 pat_id 分片：不同令牌的凭据操作互不阻塞，同一令牌的读-判断-写整窗串行。
+pub fn pat_credential_key(pat_id: &str) -> String {
+    format!("{LOCK_PREFIX}pat:cred:{pat_id}")
+}
+
+/// PAT 凭据写闸 TTL：临界区为一次事务 + 审计，毫秒级；只兜持锁方崩溃止损。
+pub const PAT_CREDENTIAL_LOCK_TTL_SECS: u64 = 30;
+
 /// 部门树写闸：按**目标租户**分片（平台代管与租户自管必须落同一条锁，否则两条路径互不互斥）。
 pub fn dept_tree_key(tenant_id: i64) -> String {
     format!("{LOCK_PREFIX}dept:tree:{tenant_id}")
@@ -168,6 +181,23 @@ pub fn tenant_domain_key(tenant_id: i64) -> String {
 
 /// 租户域名写闸 TTL：临界区是一次校验 + 一次插入（毫秒级）；TTL 只兜持锁方崩溃。
 pub const TENANT_DOMAIN_LOCK_TTL_SECS: u64 = 30;
+
+/// 抢租户域名写闸（b576）：域名管理五个写入口与租户删除/恢复的域名级联共用。
+///
+/// 返回的 `HeldLock` 必须存活到事务提交之后；占用时退避 3×200ms 后 429，
+/// 存储不可用 fail-closed 503（与 [`acquire_named_lock`] 同口径）。
+pub async fn acquire_tenant_domain(
+    store: &Arc<dyn SharedStore>,
+    tenant_id: i64,
+) -> Result<HeldLock<dyn SharedStore>, ServiceError> {
+    acquire_named_lock(
+        store,
+        &tenant_domain_key(tenant_id),
+        TENANT_DOMAIN_LOCK_TTL_SECS,
+        "租户域名",
+    )
+    .await
+}
 
 /// RBAC 关联写闸的 TTL：临界区含一次事务 + 关联批量写，最大批次（100 角色）也在秒级；
 /// TTL 只是持锁方崩溃时的止损，正常路径靠 `HeldLock` 的显式/Drop 释放。

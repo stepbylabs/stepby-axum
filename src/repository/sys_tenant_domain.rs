@@ -117,9 +117,16 @@ impl SysTenantDomainRepository {
         domain_id: i64,
         operator: &str,
         freed_domain: &str,
+        snapshot_update_time: Option<chrono::NaiveDateTime>,
     ) -> Result<u64, DbErr> {
-        self.soft_delete_conn(self.base.db(), domain_id, operator, freed_domain)
-            .await
+        self.soft_delete_conn(
+            self.base.db(),
+            domain_id,
+            operator,
+            freed_domain,
+            snapshot_update_time,
+        )
+        .await
     }
 
     /// [`Self::soft_delete`] 的**事务内版本**（b459）。
@@ -136,7 +143,12 @@ impl SysTenantDomainRepository {
         domain_id: i64,
         operator: &str,
         freed_domain: &str,
+        snapshot_update_time: Option<chrono::NaiveDateTime>,
     ) -> Result<u64, DbErr> {
+        let time_filter = match snapshot_update_time {
+            Some(t) => Column::UpdateTime.eq(t),
+            None => Column::UpdateTime.is_null(),
+        };
         let res = SysTenantDomain::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .col_expr(Column::Domain, Expr::value(freed_domain))
@@ -147,6 +159,7 @@ impl SysTenantDomainRepository {
             )
             .filter(Column::DomainId.eq(domain_id))
             .filter(Column::DelFlag.eq("0"))
+            .filter(time_filter)
             .exec(conn)
             .await?;
         Ok(res.rows_affected)
