@@ -37,9 +37,8 @@
 
 use async_trait::async_trait;
 use redis::aio::ConnectionManager;
-use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, EntityTrait, Set, Statement};
+use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
 
-use crate::entity::sys_token_revocation;
 use crate::shared_store::{AuthGate, LockHandle, SharedStore, StoreError};
 
 /// 强退/踢线三键 Lua（原样复制自 `handler/monitor_online_handler.rs:44-49` FORCE_LOGOUT_SCRIPT）
@@ -121,37 +120,14 @@ impl RedisStore {
     /// DB 权威层幂等落库（S1 双写核心）：`sys_token_revocation` 已有行取 expire_at 更大值
     ///
     /// - 失败仅 WARN 不上抛：Redis SETEX 已保证当期安全，落库只为档位切换后的回填源；
-    /// - source 同步更新为本次来源（同一 hash 先后被 logout 与 sso_legacy_at 命中时，
-    ///   两个判定标志均导致拒绝，归类取最后来源不损失安全性，见 mod.rs AuthGate 注释）。
+    /// - 仅在 expire_at 严格更大时同步更新 source（同一 hash 先后被 logout 与 sso_legacy_at
+    ///   命中时，两个判定标志均导致拒绝，保留先到来源不损失安全性，见 mod.rs AuthGate 注释）。
+    /// - b583：收敛到共享原子 max upsert（条件 UPDATE + 缺失 INSERT + 首插冲突回退），
+    ///   不再 SELECT 旧值后整行 UPDATE（并发小 exp 会缩短大 exp 吊销窗口，首插冲突丢记录）。
     async fn upsert_revocation_db(&self, token_hash: &str, exp_at: i64, source: &str) {
-        let res: Result<(), sea_orm::DbErr> = async {
-            match sys_token_revocation::Entity::find_by_id(token_hash)
-                .one(&self.db)
-                .await?
-            {
-                Some(m) if exp_at > m.expire_at => {
-                    // 已有行且新 expire_at 更大：UPDATE（max 语义）
-                    let mut am: sys_token_revocation::ActiveModel = m.into();
-                    am.expire_at = Set(exp_at);
-                    am.source = Set(source.to_string());
-                    am.update(&self.db).await?;
-                }
-                Some(_) => {} // 已有行 expire_at 不小于新值：幂等跳过
-                None => {
-                    let am = sys_token_revocation::ActiveModel {
-                        token_hash: Set(token_hash.to_string()),
-                        expire_at: Set(exp_at),
-                        source: Set(source.to_string()),
-                    };
-                    sys_token_revocation::Entity::insert(am)
-                        .exec(&self.db)
-                        .await?;
-                }
-            }
-            Ok(())
-        }
-        .await;
-        if let Err(e) = res {
+        if let Err(e) =
+            crate::shared_store::upsert_revocation_max(&self.db, token_hash, exp_at, source).await
+        {
             tracing::warn!(
                 token_hash,
                 source,
@@ -270,7 +246,9 @@ impl SharedStore for RedisStore {
                 let new = std::cmp::max(new, 0);
                 let stmt = crate::common::sql_dialect::stmt(
                     self.db.get_database_backend(),
-                    "UPDATE sys_user SET password_version = ? WHERE user_id = ? AND password_version < ?",
+                    // b583：历史 NULL 行原先被 `password_version < ?` 的 UNKNOWN 结果跳过，
+                    // DB 列永远落后 Redis；COALESCE 视为 0 后单调收敛。
+                    crate::shared_store::PWD_VER_MONOTONIC_SQL,
                     [new.into(), uid_i64.into(), new.into()],
                 );
                 if let Err(e) = self.db.execute_raw(stmt).await {

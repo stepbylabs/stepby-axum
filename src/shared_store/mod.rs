@@ -71,6 +71,77 @@ pub async fn cleanup_expired_token_revocations(
     Ok(res.rows_affected())
 }
 
+/// b583：吊销记录落库的**唯一原子 max upsert 出口**（local 档写路径 + redis 档 DB 权威双写）。
+///
+/// 语义：不存在则插入；已存在时仅当新 `expire_at` 更大才推进 `expire_at/source`。
+/// 原实现（SELECT 旧值 → 判断 → 整行 UPDATE/INSERT）在并发下有两个窗口：
+/// 1) 两个写者都读到旧 `exp_at`，较小过期时间后提交会覆盖较大值，缩短吊销 TTL；
+/// 2) 首插并发时非事务调用方直接报唯一键错误，丢失较大过期时间/来源。
+///
+/// 现在先做条件更新 `WHERE token_hash=? AND expire_at < ?`（数据库行锁保证 max 单调），
+/// 0 行时再判断是否已存在（存在且 >= 新值 = 幂等跳过）；缺失则 INSERT，
+/// 并发首插撞唯一键时回退再跑一次条件更新即可收敛。调用方须处于自动提交连接
+/// （事务内绝不能吞唯一键错误，`revoke_session` 用事务内带 rollback/retry 的等价分支）。
+pub(crate) async fn upsert_revocation_max<C: ConnectionTrait>(
+    conn: &C,
+    token_hash: &str,
+    exp_at: i64,
+    source: &str,
+) -> Result<(), sea_orm::DbErr> {
+    use crate::entity::sys_token_revocation::{
+        ActiveModel as RevActive, Column as RevColumn, Entity as RevEntity,
+    };
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
+
+    let new_value = || RevActive {
+        expire_at: Set(exp_at),
+        source: Set(source.to_string()),
+        ..Default::default()
+    };
+    let updated = RevEntity::update_many()
+        .set(new_value())
+        .filter(RevColumn::TokenHash.eq(token_hash))
+        .filter(RevColumn::ExpireAt.lt(exp_at))
+        .exec(conn)
+        .await?;
+    if updated.rows_affected > 0 {
+        return Ok(());
+    }
+    if RevEntity::find_by_id(token_hash.to_string())
+        .one(conn)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let insert_am = RevActive {
+        token_hash: Set(token_hash.to_string()),
+        expire_at: Set(exp_at),
+        source: Set(source.to_string()),
+    };
+    match RevEntity::insert(insert_am).exec(conn).await {
+        Ok(_) => Ok(()),
+        Err(e) if crate::common::db_error::is_unique_violation(&e) => {
+            // 并发首插：另一写者已插入；只在新值更大时推进，仍保持 max 语义。
+            RevEntity::update_many()
+                .set(new_value())
+                .filter(RevColumn::TokenHash.eq(token_hash))
+                .filter(RevColumn::ExpireAt.lt(exp_at))
+                .exec(conn)
+                .await?;
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// b583：`sys_user.password_version` 单调收敛 SQL（redis 档 DB 权威双写用）。
+///
+/// 原 SQL `WHERE user_id = ? AND password_version < ?` 在 `password_version IS NULL`
+/// 的存量行上恒为 UNKNOWN（NULL 比较），DB 列永远落后 Redis；`COALESCE(..., 0)`
+/// 将历史 NULL 视为 0 一并收敛，且保持「只抬高不降低」。
+pub(crate) const PWD_VER_MONOTONIC_SQL: &str = "UPDATE sys_user SET password_version = ? WHERE user_id = ? AND COALESCE(password_version, 0) < ?";
+
 use async_trait::async_trait;
 
 pub use local_store::LocalStore;
@@ -599,5 +670,52 @@ mod tests {
         // 精确匹配（无通配符）
         assert!(glob_match("captcha:x:y", "captcha:x:y"));
         assert!(!glob_match("captcha:x:y", "captcha:x:z"));
+    }
+
+    /// b583 形状锁：S1 安全权威层写路径不得回退到「SELECT 旧值 + 整行 update」；
+    /// 吊销 max 语义统一走条件 UPDATE 原子 upsert，本地档改密走数据库原子递增，
+    /// redis 档 DB 密码版本收敛必须 COALESCE 覆盖历史 NULL 行。
+    #[test]
+    fn b583_s1_revocation_and_pwd_ver_writes_are_atomic() {
+        let helper = crate::common::prod_scan::fn_body(
+            include_str!("mod.rs"),
+            "pub(crate) async fn upsert_revocation_max",
+        )
+        .expect("upsert_revocation_max 函数体采集失败");
+        assert!(helper.contains(".filter(RevColumn::ExpireAt.lt(exp_at))"));
+        assert!(helper.contains("is_unique_violation"));
+        assert!(PWD_VER_MONOTONIC_SQL.contains("COALESCE(password_version, 0) < ?"));
+
+        let local_rev = crate::common::prod_scan::fn_body(LOCAL_SRC, "async fn revocation_add")
+            .expect("local revocation_add 采集失败");
+        assert!(local_rev.contains("upsert_revocation_max(&self.db"));
+        assert!(
+            !local_rev.contains("am.update(&self.db)"),
+            "local 吊销登记禁止整行 update"
+        );
+        let local_session = crate::common::prod_scan::fn_body(LOCAL_SRC, "async fn revoke_session")
+            .expect("local revoke_session 采集失败");
+        assert!(
+            local_session.contains("WHERE token_hash = ? AND expire_at < ?"),
+            "revoke_session 必须走带 expire_at 条件的原子 max 更新"
+        );
+        let local_pwd = crate::common::prod_scan::fn_body(LOCAL_SRC, "async fn pwd_ver_incr")
+            .expect("local pwd_ver_incr 采集失败");
+        assert!(
+            local_pwd.contains("COALESCE(password_version, 0) + 1"),
+            "本地改密必须由数据库原子递增，禁止先读后写丢更新"
+        );
+
+        let redis_rev =
+            crate::common::prod_scan::fn_body(REDIS_SRC, "async fn upsert_revocation_db")
+                .expect("redis upsert_revocation_db 采集失败");
+        assert!(redis_rev.contains("upsert_revocation_max(&self.db"));
+        assert!(
+            !redis_rev.contains("am.update(&self.db)"),
+            "redis 档 DB 双写吊销禁止整行 update"
+        );
+        let redis_pwd = crate::common::prod_scan::fn_body(REDIS_SRC, "async fn pwd_ver_incr")
+            .expect("redis pwd_ver_incr 采集失败");
+        assert!(redis_pwd.contains("PWD_VER_MONOTONIC_SQL"));
     }
 }

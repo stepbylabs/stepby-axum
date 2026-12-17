@@ -43,7 +43,6 @@ use crate::common::tenant::project_runtime_state;
 use crate::entity::sys_shared_kv::{
     ActiveModel as KvActive, Column as KvColumn, Entity as KvEntity, Model as KvModel,
 };
-use crate::entity::sys_token_revocation::{ActiveModel as RevActive, Entity as RevEntity};
 use crate::shared_store::{AuthGate, LockHandle, SharedStore, StoreError, glob_match};
 
 /// 当前 UTC 秒
@@ -259,65 +258,44 @@ impl SharedStore for LocalStore {
         })
     }
 
-    /// 吊销登记：INSERT，已有行取 expire_at 更大值（max 语义），source 同步为最后来源
+    /// 吊销登记：INSERT，已有行取 expire_at 更大值（max 语义），source 同步为最后来源。
+    /// b583：改走共享原子 max upsert（先条件 UPDATE 再缺失 INSERT，并发首插回退条件更新），
+    /// 禁止 SELECT 旧值后整行更新（小 exp 后写会缩短大 exp 的吊销窗口）。
     async fn revocation_add(
         &self,
         token_hash: &str,
         exp_at: i64,
         source: &str,
     ) -> Result<(), StoreError> {
-        match RevEntity::find_by_id(token_hash)
-            .one(&self.db)
+        crate::shared_store::upsert_revocation_max(&self.db, token_hash, exp_at, source)
             .await
-            .map_err(|e| StoreError::backend(&e))?
-        {
-            Some(m) if exp_at > m.expire_at => {
-                let mut am: RevActive = m.into();
-                am.expire_at = Set(exp_at);
-                am.source = Set(source.to_string());
-                am.update(&self.db)
-                    .await
-                    .map_err(|e| StoreError::backend(&e))?;
-            }
-            Some(_) => {} // 已有行 expire_at 不小于新值：幂等跳过
-            None => {
-                let am = RevActive {
-                    token_hash: Set(token_hash.to_string()),
-                    expire_at: Set(exp_at),
-                    source: Set(source.to_string()),
-                };
-                match RevEntity::insert(am).exec(&self.db).await {
-                    Ok(_) => {}
-                    Err(e) if is_unique_conflict(&e) => {
-                        // 并发首插竞态：重读后按 max 更新
-                        if let Some(m) = RevEntity::find_by_id(token_hash)
-                            .one(&self.db)
-                            .await
-                            .map_err(|e| StoreError::backend(&e))?
-                            && exp_at > m.expire_at
-                        {
-                            let mut am: RevActive = m.into();
-                            am.expire_at = Set(exp_at);
-                            am.source = Set(source.to_string());
-                            am.update(&self.db)
-                                .await
-                                .map_err(|e| StoreError::backend(&e))?;
-                        }
-                    }
-                    Err(e) => return Err(StoreError::backend(&e)),
-                }
-            }
-        }
-        Ok(())
+            .map_err(|e| StoreError::backend(&e))
     }
 
-    /// 密码版本递增：事务内 SELECT 当前值 → +1 → UPDATE（DB 列即事实源，无 Redis）
+    /// 密码版本递增（b583：单条原子 UPDATE 递增，再读回新值，消除并发丢失更新）。
+    ///
+    /// 原实现事务内 SELECT 当前值 → Rust 计算 +1 → 无条件 UPDATE：两个并发改密
+    /// 都读到 cur=0 时都写 1，第二次改密未推进版本，期间签发的令牌不会被吊销。
+    /// 现在由数据库按当前行做 `COALESCE(password_version,0)+1`，行锁串行化两次递增。
     async fn pwd_ver_incr(&self, uid: &str) -> Result<u64, StoreError> {
         let uid_i64 = uid.parse::<i64>().map_err(|_| {
             tracing::warn!(uid, "pwd_ver_incr：uid 非数值");
             StoreError::Backend(format!("pwd_ver_incr：非法 uid {uid}"))
         })?;
         let txn = self.db.begin().await.map_err(|e| StoreError::backend(&e))?;
+        let res = txn
+            .execute_raw(self.stmt(
+                "UPDATE sys_user SET password_version = COALESCE(password_version, 0) + 1 WHERE user_id = ?",
+                vec![uid_i64.into()],
+            ))
+            .await
+            .map_err(|e| StoreError::backend(&e))?;
+        if res.rows_affected() == 0 {
+            txn.commit().await.map_err(|e| StoreError::backend(&e))?;
+            // 保守：行不存在（用户并发删除后不再有 INCR 调用方）按 new=1 返回
+            tracing::warn!(uid, "pwd_ver_incr：sys_user 行不存在，按 new=1 返回");
+            return Ok(1);
+        }
         let row = txn
             .query_one_raw(self.stmt(
                 "SELECT password_version FROM sys_user WHERE user_id = ?",
@@ -326,36 +304,15 @@ impl SharedStore for LocalStore {
             .await
             .map_err(|e| StoreError::backend(&e))?;
         let new: u64 = match row {
-            None => {
-                txn.commit().await.map_err(|e| StoreError::backend(&e))?;
-                // 保守：行不存在（用户并发删除后不再有 INCR 调用方）按 new=1 返回
-                tracing::warn!(uid, "pwd_ver_incr：sys_user 行不存在，按 new=1 返回");
-                1
-            }
             Some(r) => {
-                let cur: Option<i64> = r
+                let stored: Option<i64> = r
                     .try_get::<Option<i64>>("", "password_version")
                     .map_err(|e| StoreError::backend(&e))?;
-                let new = cur.unwrap_or(0).max(0) + 1;
-                let res = txn
-                    .execute_raw(self.stmt(
-                        "UPDATE sys_user SET password_version = ? WHERE user_id = ?",
-                        vec![new.into(), uid_i64.into()],
-                    ))
-                    .await
-                    .map_err(|e| StoreError::backend(&e))?;
-                txn.commit().await.map_err(|e| StoreError::backend(&e))?;
-                if res.rows_affected() == 0 {
-                    tracing::warn!(
-                        uid,
-                        "pwd_ver_incr：UPDATE 影响 0 行（行并发删除？），按 new=1 返回"
-                    );
-                    1
-                } else {
-                    new as u64
-                }
+                stored.map(|v| v.max(0) as u64).unwrap_or(1)
             }
+            None => 1,
         };
+        txn.commit().await.map_err(|e| StoreError::backend(&e))?;
         Ok(new)
     }
 
@@ -755,29 +712,31 @@ impl SharedStore for LocalStore {
         for _ in 0..3 {
             let txn = self.db.begin().await.map_err(|e| StoreError::backend(&e))?;
             // ① 吊销登记（S1 权威层）：已有行取 expire_at 更大值；trait 无 source 参数，
-            //    monitor 强退/租户踢线统一按 'logout' 归类（均阻断，见 mod.rs trait 注释）
-            let row = txn
-                .query_one_raw(self.stmt(
-                    "SELECT expire_at FROM sys_token_revocation WHERE token_hash = ?",
-                    vec![token_hash.to_owned().into()],
+            //    monitor 强退/租户踢线统一按 'logout' 归类（均阻断，见 mod.rs trait 注释）。
+            //    b583：条件 UPDATE 单语句完成「存在且新值更大才推进」，避免 SELECT 旧值后
+            //    并发覆盖缩短 TTL；0 行时再判断缺失插入（并发首插冲突回滚重试）。
+            let updated = txn
+                .execute_raw(self.stmt(
+                    "UPDATE sys_token_revocation SET expire_at = ?, source = ? \
+                     WHERE token_hash = ? AND expire_at < ?",
+                    vec![
+                        exp.into(),
+                        "logout".to_owned().into(),
+                        token_hash.to_owned().into(),
+                        exp.into(),
+                    ],
                 ))
                 .await
                 .map_err(|e| StoreError::backend(&e))?;
-            match row {
-                Some(r) => {
-                    let old: i64 = r
-                        .try_get::<i64>("", "expire_at")
-                        .map_err(|e| StoreError::backend(&e))?;
-                    if exp > old {
-                        txn.execute_raw(self.stmt(
-                            "UPDATE sys_token_revocation SET expire_at = ?, source = ? WHERE token_hash = ?",
-                            vec![exp.into(), "logout".to_owned().into(), token_hash.to_owned().into()],
-                        ))
-                        .await
-                        .map_err(|e| StoreError::backend(&e))?;
-                    }
-                }
-                None => {
+            if updated.rows_affected() == 0 {
+                let existing = txn
+                    .query_one_raw(self.stmt(
+                        "SELECT expire_at FROM sys_token_revocation WHERE token_hash = ?",
+                        vec![token_hash.to_owned().into()],
+                    ))
+                    .await
+                    .map_err(|e| StoreError::backend(&e))?;
+                if existing.is_none() {
                     match txn
                         .execute_raw(self.stmt(
                             "INSERT INTO sys_token_revocation (token_hash, expire_at, source) VALUES (?, ?, ?)",
@@ -792,7 +751,7 @@ impl SharedStore for LocalStore {
                         Ok(_) => {}
                         Err(e) if is_unique_conflict(&e) => {
                             let _ = txn.rollback().await;
-                            continue; // 并发首插：重试后 SELECT 可见，走 UPDATE 路径
+                            continue; // 并发首插：重试后条件 UPDATE 可见，按 max 语义收敛
                         }
                         Err(e) => return Err(StoreError::backend(&e)),
                     }
@@ -2005,6 +1964,115 @@ mod tests {
         assert!(info.contains("kv_entries=1"), "{info}");
         assert!(info.contains("shared_locks=1"), "{info}");
         assert!(info.contains("revocations=1"), "{info}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// b583 真库回归：吊销 max 原子 upsert（小 exp / 相等 exp 不降级）、
+    /// revoke_session 条件更新不降级、密码版本 NULL 收敛 SQL 与本地档并发递增不丢更新。
+    #[tokio::test]
+    async fn b583_revocation_and_pwd_ver_concurrent_writes_are_monotonic() {
+        let (s, db, path) = new_store().await;
+        ensure_auth_projection_tables(&db).await;
+        let backend = db.get_database_backend();
+
+        // 1) 原子 max upsert：先小后大、大后小、相等不覆盖 source
+        let read_rev = |hash: &'static str| {
+            let db = db.clone();
+            async move {
+                let row = db
+                    .query_one_raw(Statement::from_sql_and_values(
+                        db.get_database_backend(),
+                        "SELECT expire_at, source FROM sys_token_revocation WHERE token_hash = ?",
+                        vec![hash.to_owned().into()],
+                    ))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                (
+                    row.try_get::<i64>("", "expire_at").unwrap(),
+                    row.try_get::<String>("", "source").unwrap(),
+                )
+            }
+        };
+        crate::shared_store::upsert_revocation_max(&db, "b583-h", 1000, "logout")
+            .await
+            .unwrap();
+        crate::shared_store::upsert_revocation_max(&db, "b583-h", 500, "short")
+            .await
+            .unwrap();
+        assert_eq!(read_rev("b583-h").await, (1000, "logout".to_string()));
+        crate::shared_store::upsert_revocation_max(&db, "b583-h", 2000, "long")
+            .await
+            .unwrap();
+        assert_eq!(read_rev("b583-h").await, (2000, "long".to_string()));
+        crate::shared_store::upsert_revocation_max(&db, "b583-h", 1500, "shorter")
+            .await
+            .unwrap();
+        assert_eq!(read_rev("b583-h").await, (2000, "long".to_string()));
+        crate::shared_store::upsert_revocation_max(&db, "b583-h", 2000, "equal")
+            .await
+            .unwrap();
+        assert_eq!(read_rev("b583-h").await, (2000, "long".to_string()));
+
+        // 2) revoke_session 同样 max 语义：更短 blacklist_ttl 不得缩短既有吊销窗口
+        s.revoke_session("b583-h2", 1000).await.unwrap();
+        let first = read_rev("b583-h2").await;
+        s.revoke_session("b583-h2", 10).await.unwrap();
+        assert_eq!(
+            read_rev("b583-h2").await,
+            first,
+            "大会话吊销不得被短吊销降级"
+        );
+
+        // 3) redis 档 DB 收敛 SQL：NULL 行必须被更新，且不回退更大版本
+        db.execute_raw(Statement::from_sql_and_values(
+            backend,
+            "INSERT INTO sys_user (user_id, password_version) VALUES (11, NULL), (12, 7)",
+            vec![],
+        ))
+        .await
+        .unwrap();
+        let run_mono = |uid: i64, new: i64| {
+            let db = db.clone();
+            async move {
+                db.execute_raw(crate::common::sql_dialect::stmt(
+                    db.get_database_backend(),
+                    crate::shared_store::PWD_VER_MONOTONIC_SQL,
+                    [new.into(), uid.into(), new.into()],
+                ))
+                .await
+                .unwrap()
+                .rows_affected()
+            }
+        };
+        assert_eq!(run_mono(11, 5).await, 1, "NULL 行必须收敛到新版本");
+        assert_eq!(run_mono(11, 3).await, 0, "旧版本不得回退覆盖");
+        assert_eq!(run_mono(12, 9).await, 1);
+        let row = db
+            .query_one_raw(Statement::from_sql_and_values(
+                backend,
+                "SELECT password_version FROM sys_user WHERE user_id = 11",
+                vec![],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get::<i64>("", "password_version").unwrap(), 5);
+
+        // 4) local 档并发改密：两次并发递增必须得到 1/2 且最终落库为 2
+        db.execute_raw(Statement::from_sql_and_values(
+            backend,
+            "INSERT INTO sys_user (user_id, password_version) VALUES (13, NULL)",
+            vec![],
+        ))
+        .await
+        .unwrap();
+        let s2 = LocalStore::new(db.clone());
+        let (r1, r2) = tokio::join!(s.pwd_ver_incr("13"), s2.pwd_ver_incr("13"));
+        let mut vals = [r1.expect("并发递增1"), r2.expect("并发递增2")];
+        vals.sort_unstable();
+        assert_eq!(vals, [1, 2], "并发改密必须各自推进一版，不得丢失更新");
+        assert_eq!(s.pwd_ver_read("13").await.unwrap(), Some(2));
         let _ = std::fs::remove_file(path);
     }
 
