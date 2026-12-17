@@ -43,6 +43,15 @@ impl SysRateLimitRepository {
         SysRateLimit::find_by_id(id).one(self.base.db()).await
     }
 
+    /// 事务内按 id 查询单条限流配置（b570：CAS 落空/回读与审计快照同事务）。
+    pub async fn find_by_id_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        id: i64,
+    ) -> Result<Option<Model>, DbErr> {
+        SysRateLimit::find_by_id(id).one(conn).await
+    }
+
     /// 按 id 列表批量查询限流配置（单次查询替代 N 次 find_by_id）
     pub async fn find_by_ids(&self, ids: Vec<i64>) -> Result<Vec<Model>, DbErr> {
         if ids.is_empty() {

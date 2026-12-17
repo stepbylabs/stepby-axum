@@ -350,6 +350,7 @@ error:
   rate_limit:
     not_found: Rate limit configuration not found
     pattern_exists: Route pattern already exists
+    conflict: The rate limit configuration was modified or deleted by another operation; please refresh and retry
     id_invalid: Invalid config ID
     service_unavailable: Rate limit service temporarily unavailable
     too_many_requests: Too many requests, please try again later
@@ -605,6 +606,7 @@ error:
     event_disabled: Event is disabled (delisted from catalog); subscribe and test-send are rejected
   alert:
     rule_not_found: Alert rule does not exist
+    conflict: The alert rule was modified or deleted by another operation; please refresh and retry
     metric_invalid: Invalid metric identifier
     metric_fetch_failed: Failed to collect metric, please retry later
     comparator_invalid: Invalid comparator (only %{allowed} allowed)
@@ -672,10 +674,13 @@ error:
     robot_send_failed: 'IM robot delivery failed, moved to retry'
     sms_template_code_required: 'Cloud SMS channels require a template with a cloud provider code (sms_template_code)'
     channel_in_use: "Message channel \"%{channel_name}\" is referenced by message templates and cannot be deleted"
+    channel_in_use_by_alert: "Message channel \"%{channel_name}\" is referenced by alert rule \"%{rule_name}\" and cannot be deleted"
     channel_id_invalid: Invalid message channel ID
     config_json_invalid: Invalid channel configuration JSON
     mail_disabled: Email service is not enabled, cannot send email
     template_not_found: Message template does not exist
+    template_in_use_by_alert: "Message template \"%{template_name}\" is referenced by alert rule \"%{rule_name}\" and cannot be deleted"
+    template_channel_locked_by_alert: "Message template \"%{template_name}\" is referenced by alert rule \"%{rule_name}\"; its channel cannot be changed"
     template_disabled: Message template is disabled and cannot be used
     template_code_duplicate: Message template code already exists
     template_id_invalid: Invalid message template ID
@@ -995,6 +1000,7 @@ alert:
     fired: Metric %{metric} current value %{value} %{comparator} threshold %{threshold}, alert triggered
     not_fired: Metric %{metric} current value %{value}, condition not met (%{comparator} %{threshold})
     silent: Rule is within the silence window (%{minutes} minutes), notification skipped this time
+    stale: The rule was modified, disabled, or deleted during evaluation; this trigger was discarded
     no_channel: Threshold hit but no valid notification channel configured, only recorded
     notify_unavailable: Threshold hit but the notification route is unavailable (%{reason}); nothing was sent
     notify_send_failed: Notification failed (%{reason}); recorded for retry (retried by the message mechanism if persistence succeeded)

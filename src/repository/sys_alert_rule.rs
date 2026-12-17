@@ -53,6 +53,30 @@ impl SysAlertRuleRepository {
             .await
     }
 
+    /// b570：查询引用指定消息渠道的告警规则（取 id 最小的一条用于点名阻断删除）。
+    pub async fn find_by_notify_channel_ids(&self, ids: &[i64]) -> Result<Option<Model>, DbErr> {
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        SysAlertRule::find()
+            .filter(Column::NotifyChannelId.is_in(ids.to_vec()))
+            .order_by_asc(Column::Id)
+            .one(self.base.db())
+            .await
+    }
+
+    /// b570：查询引用指定消息模板的告警规则（取 id 最小的一条用于点名阻断删除/换渠道）。
+    pub async fn find_by_notify_template_ids(&self, ids: &[i64]) -> Result<Option<Model>, DbErr> {
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        SysAlertRule::find()
+            .filter(Column::NotifyTemplateId.is_in(ids.to_vec()))
+            .order_by_asc(Column::Id)
+            .one(self.base.db())
+            .await
+    }
+
     /// 查询所有启用规则（评估轮询用，按 id 升序保证多实例评估顺序一致）
     pub async fn find_enabled(&self) -> Result<Vec<Model>, DbErr> {
         SysAlertRule::find()
@@ -129,8 +153,13 @@ impl SysAlertRuleRepository {
         query
     }
 
-    /// 抢占触发权（幂等核心）：仅当 `last_fired_at` 为空或早于 `silence_before`
+    /// 抢占触发权（幂等核心）：仅当规则仍启用、配置版本仍等于评估快照的
+    /// `expected_updated_at`、且 `last_fired_at` 为空或早于 `silence_before`
     /// （当前时间 - 静默期）时，把它更新为 `fired_at`；返回影响行数。
+    ///
+    /// b570：只写运行期产物 `last_fired_at`，不再触碰 `updated_at`——后者作为管理面配置
+    /// 版本供编辑/启停 CAS 与评估快照守卫使用；若评估写入它，会与管理写互相假冲突，
+    /// 也无法区分“配置在评估途中被改/停用/删除”的旧快照。
     ///
     /// 并发语义：两个评估方同时到达时只有一个 UPDATE 命中（行锁串行化），
     /// 命中方获得发送通知的权利，未命中方判定为静默期内跳过——
@@ -138,13 +167,19 @@ impl SysAlertRuleRepository {
     pub async fn claim_fire(
         &self,
         id: i64,
+        expected_updated_at: Option<NaiveDateTime>,
         silence_before: NaiveDateTime,
         fired_at: NaiveDateTime,
     ) -> Result<u64, DbErr> {
+        let updated_filter = match expected_updated_at {
+            Some(t) => Column::UpdatedAt.eq(t),
+            None => Column::UpdatedAt.is_null(),
+        };
         let res = SysAlertRule::update_many()
             .col_expr(Column::LastFiredAt, Expr::value(fired_at))
-            .col_expr(Column::UpdatedAt, Expr::value(fired_at))
             .filter(Column::Id.eq(id))
+            .filter(Column::Enabled.eq("1"))
+            .filter(updated_filter)
             .filter(
                 Condition::any()
                     .add(Column::LastFiredAt.is_null())

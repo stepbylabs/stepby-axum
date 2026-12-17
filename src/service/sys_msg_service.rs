@@ -44,6 +44,7 @@ use crate::entity::sys_msg_template::{
     ActiveModel as SysMsgTemplateActiveModel, Column as TemplateColumn,
     Model as SysMsgTemplateModel,
 };
+use crate::repository::sys_alert_rule::SysAlertRuleRepository;
 use crate::repository::sys_msg_channel::SysMsgChannelRepository;
 use crate::repository::sys_msg_send_log::SysMsgSendLogRepository;
 use crate::repository::sys_msg_template::SysMsgTemplateRepository;
@@ -550,6 +551,9 @@ pub struct SysMsgService {
     channel_repo: SysMsgChannelRepository,
     template_repo: SysMsgTemplateRepository,
     send_log_repo: SysMsgSendLogRepository,
+    /// b570：告警规则通过 notify_channel_id / notify_template_id 引用消息渠道与模板，
+    /// 删除渠道/模板或模板换渠道前需查询引用方，阻断破坏告警通知链路的改动。
+    alert_rule_repo: SysAlertRuleRepository,
     /// 邮件发送 Service（email 渠道实际投递用）
     mailer: MailerService,
     /// 用户消息偏好 Repository（site 站内信需尊重用户的站内信开关与免打扰）
@@ -582,6 +586,7 @@ impl SysMsgService {
             channel_repo: SysMsgChannelRepository::new(db.clone()),
             template_repo: SysMsgTemplateRepository::new(db.clone()),
             send_log_repo: SysMsgSendLogRepository::new(db.clone()),
+            alert_rule_repo: SysAlertRuleRepository::new(db.clone()),
             mailer: MailerService::new(config.clone()),
             pref_repo: SysUserPrefRepository::new(db),
             store,
@@ -950,6 +955,24 @@ impl SysMsgService {
                 "error.common.forbidden"
             )));
         }
+        // b570：告警规则持有渠道引用（notify_channel_id）时禁止删除对应渠道，
+        // 防止告警通知链路在无提示的情况下变成悬空引用；管理写入已在消息引用写闸内。
+        if let Some(rule) = self
+            .alert_rule_repo
+            .find_by_notify_channel_ids(&existing.iter().map(|c| c.channel_id).collect::<Vec<_>>())
+            .await?
+        {
+            let channel_name = existing
+                .iter()
+                .find(|c| Some(c.channel_id) == rule.notify_channel_id)
+                .map(|c| c.channel_name.clone())
+                .unwrap_or_default();
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.msg.channel_in_use_by_alert",
+                channel_name = channel_name,
+                rule_name = rule.name
+            )));
+        }
         // 引用校验：任一渠道被启用模板引用则拒绝删除（b351：一次 IN 查替代逐渠道 count）
         let referenced = self
             .template_repo
@@ -1295,6 +1318,20 @@ impl SysMsgService {
             .channel_code
             .clone()
             .unwrap_or_else(|| existing.channel_code.clone());
+        // b570：模板被告警规则引用时不允许切换渠道，否则 rule.notify_channel_id 与
+        // template.channel_code 失配，配置期校验通过但触发期通知链路持续失败。
+        if channel_code != existing.channel_code
+            && let Some(rule) = self
+                .alert_rule_repo
+                .find_by_notify_template_ids(&[existing.template_id])
+                .await?
+        {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.msg.template_channel_locked_by_alert",
+                template_name = existing.template_name,
+                rule_name = rule.name
+            )));
+        }
         self.validate_channel_exists(&channel_code, operator_tid)
             .await?;
         if existing.template_code != dto.template_code
@@ -1401,6 +1438,25 @@ impl SysMsgService {
         {
             return Err(ServiceError::forbidden(&crate::tr!(
                 "error.common.forbidden"
+            )));
+        }
+        // b570：告警规则持有模板引用（notify_template_id）时禁止删除对应模板。
+        if let Some(rule) = self
+            .alert_rule_repo
+            .find_by_notify_template_ids(
+                &existing.iter().map(|t| t.template_id).collect::<Vec<_>>(),
+            )
+            .await?
+        {
+            let template_name = existing
+                .iter()
+                .find(|t| Some(t.template_id) == rule.notify_template_id)
+                .map(|t| t.template_name.clone())
+                .unwrap_or_default();
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.msg.template_in_use_by_alert",
+                template_name = template_name,
+                rule_name = rule.name
             )));
         }
         // b466：删模板 ⇒ 相关通知**静默不发**。逐行留痕，快照用上面已取回的 existing。

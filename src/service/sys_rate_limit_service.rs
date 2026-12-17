@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use garde::Validate;
-use sea_orm::{DatabaseConnection, Set, TransactionTrait};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait};
 use serde::Deserialize;
 use utoipa::{IntoParams, ToSchema};
 
@@ -23,7 +23,8 @@ use crate::common::page::{PageDomain, default_page_num, default_page_size};
 use crate::common::sort::{self, SortOrder};
 use crate::common::store_outcome::{self, CacheRead, Site};
 use crate::entity::sys_rate_limit::{
-    ActiveModel as SysRateLimitActiveModel, Column as RateLimitColumn, Model as SysRateLimitModel,
+    ActiveModel as SysRateLimitActiveModel, Column as RateLimitColumn, Entity as SysRateLimit,
+    Model as SysRateLimitModel,
 };
 use crate::middleware::rate_limit::RateLimitConfig;
 use crate::repository::sys_rate_limit::SysRateLimitRepository;
@@ -285,6 +286,10 @@ impl SysRateLimitService {
         operator: &str,
     ) -> Result<SysRateLimitModel, ServiceError> {
         crate::common::i18n::validate(&dto)?;
+        // b570：route_pattern 全局唯一 + 并发编辑/删除/审计一致性由全局配置写闸串行化；
+        // 唯一索引冲突与 CAS 影响行数仍作租约失效/外部写入的兜底。
+        let _config_guard =
+            crate::common::write_guard::acquire_rate_limit_config(&self.store).await?;
 
         // route_pattern 唯一性校验
         let existing = self
@@ -323,7 +328,15 @@ impl SysRateLimitService {
                 let am = am_for_tx.clone();
                 let operator_owned = operator_owned.clone();
                 Box::pin(async move {
-                    let saved = repo.base().insert_conn(txn, am).await?;
+                    let saved = match repo.base().insert_conn(txn, am).await {
+                        Ok(saved) => saved,
+                        Err(e) if crate::common::db_error::is_unique_violation(&e) => {
+                            return Err(ServiceError::bad_request(&crate::tr!(
+                                "error.rate_limit.pattern_exists"
+                            )));
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
                     crate::service::sys_audit_change_service::audit_insert(
                         txn,
                         "sys_rate_limit",
@@ -358,6 +371,8 @@ impl SysRateLimitService {
         operator: &str,
     ) -> Result<SysRateLimitModel, ServiceError> {
         crate::common::i18n::validate(&dto)?;
+        let _config_guard =
+            crate::common::write_guard::acquire_rate_limit_config(&self.store).await?;
 
         let existing = self.get_by_id(dto.id).await?;
 
@@ -376,34 +391,67 @@ impl SysRateLimitService {
         }
 
         let route_pattern_for_cache = dto.route_pattern.clone();
+        let id = dto.id;
+        let snapshot_update_time = existing.update_time;
+        // b462：审计 before 快照必须在迁移前克隆
+        let before = existing;
         let now = crate::common::datetime::now_naive();
-        // b462：审计 before 快照必须在 into() 消耗前克隆
-        let before = existing.clone();
-        let mut am: SysRateLimitActiveModel = existing.into();
-        am.route_pattern = Set(dto.route_pattern);
-        am.capacity = Set(dto.capacity);
-        am.refill_per_second = Set(dto.refill_per_second);
-        am.enabled = Set(dto.enabled);
-        am.description = Set(dto.description);
-        am.update_by = Set(Some(operator.to_string()));
-        am.update_time = Set(Some(now));
+        let am = SysRateLimitActiveModel {
+            route_pattern: Set(dto.route_pattern),
+            capacity: Set(dto.capacity),
+            refill_per_second: Set(dto.refill_per_second),
+            enabled: Set(dto.enabled),
+            description: Set(dto.description),
+            update_by: Set(Some(operator.to_string())),
+            update_time: Set(Some(now)),
+            ..Default::default()
+        };
 
         // b462：这是**最需要归因的一处** —— capacity / refill_per_second / enabled
         // 直接决定该路由的防护强度。安全事件复盘的第一问是
         // "谁在什么时候把登录接口的限流从 5/min 调到 10000/min"。
-        // before 快照取 `existing`（edit 上文已读出，供唯一性校验用）。
+        // b570：主体更新改为 update_time 快照 CAS 并校验影响行数；落空调阅存活区分
+        // 404 已删 / 400 并发改，回滚整事务（含审计）；唯一索引冲突映射具体 400。
         let db_owned = self.rate_limit_repo.base().db().clone();
         let repo = self.rate_limit_repo.clone();
-        let am_for_tx = am.clone();
         let operator_owned = operator.to_string();
         let model = db_owned
             .transaction::<_, SysRateLimitModel, ServiceError>(|txn| {
                 let repo = repo.clone();
-                let am = am_for_tx.clone();
+                let am = am.clone();
                 let before = before.clone();
                 let operator_owned = operator_owned.clone();
                 Box::pin(async move {
-                    let saved = repo.base().update_conn(txn, am).await?;
+                    let updated_filter = match snapshot_update_time {
+                        Some(t) => RateLimitColumn::UpdateTime.eq(t),
+                        None => RateLimitColumn::UpdateTime.is_null(),
+                    };
+                    let changed = match SysRateLimit::update_many()
+                        .set(am)
+                        .filter(RateLimitColumn::Id.eq(id))
+                        .filter(updated_filter)
+                        .exec(txn)
+                        .await
+                    {
+                        Ok(c) => c,
+                        Err(e) if crate::common::db_error::is_unique_violation(&e) => {
+                            return Err(ServiceError::bad_request(&crate::tr!(
+                                "error.rate_limit.pattern_exists"
+                            )));
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    if changed.rows_affected != 1 {
+                        let alive = repo.find_by_id_conn(txn, id).await?.is_some();
+                        return Err(if alive {
+                            ServiceError::bad_request(&crate::tr!("error.rate_limit.conflict"))
+                        } else {
+                            ServiceError::not_found(&crate::tr!("error.rate_limit.not_found"))
+                        });
+                    }
+                    let saved = repo.find_by_id_conn(txn, id).await?.ok_or_else(|| {
+                        ServiceError::not_found(&crate::tr!("error.rate_limit.not_found"))
+                    })?;
                     crate::service::sys_audit_change_service::audit_update(
                         txn,
                         "sys_rate_limit",
@@ -443,6 +491,8 @@ impl SysRateLimitService {
         if ids.is_empty() {
             return Ok(());
         }
+        let _config_guard =
+            crate::common::write_guard::acquire_rate_limit_config(&self.store).await?;
         // b342：去重保序（`?ids=7,7` 是合法幂等入参）+ **整体存在性判定**。
         // 原形状对不存在/已删的 id 静默成功 ⇒ "勾 3 条删 3 条"实际只删 2 条，
         // 用户刷新后才发现（静默部分成功）。与 `delete_posts`/`delete_dict_types`
@@ -455,10 +505,12 @@ impl SysRateLimitService {
                 "error.rate_limit.not_found"
             )));
         }
+        let expected = models.len() as u64;
 
         // b462：删掉一行限流规则 ⇒ 该路由回落全局默认档（看起来"没改什么"，
         // 实际也改了防护强度）。逐行留痕，快照用上面已取回的 `models`
         // （删完再查就查不到了）。
+        // b570：先删并校验实际影响行数，不足即 404 整批回滚不写审计，杜绝并发双删重复记账。
         let db_owned = self.rate_limit_repo.base().db().clone();
         let repo = self.rate_limit_repo.clone();
         let models_for_tx = models.clone();
@@ -471,7 +523,12 @@ impl SysRateLimitService {
                 let models = models_for_tx.clone();
                 let ids = ids_for_tx.clone();
                 Box::pin(async move {
-                    repo.delete_by_ids_conn(txn, ids).await?;
+                    let deleted = repo.delete_by_ids_conn(txn, ids).await?;
+                    if deleted.rows_affected != expected {
+                        return Err(ServiceError::not_found(&crate::tr!(
+                            "error.rate_limit.not_found"
+                        )));
+                    }
                     for m in &models {
                         crate::service::sys_audit_change_service::audit_delete(
                             txn,
@@ -790,5 +847,252 @@ mod tests {
                 "限流安全参数 {param} 不得进脱敏清单：审计必须答得出「限流被改成了多少」，打码后只能说有人改过，比不留痕更误导"
             );
         }
+    }
+
+    /// b570 形状锁：限流写入口共用配置写闸，编辑用 update_time 快照 CAS，删除校验
+    /// 影响行数；唯一冲突映射具体 400；写闸键与错误文案存在。
+    #[test]
+    fn rate_limit_writes_share_config_guard_and_cas_contract() {
+        let raw = include_str!("sys_rate_limit_service.rs");
+        let prod = &raw[..raw.find("\n#[cfg(test)]\nmod tests {").unwrap()];
+        let body = |name: &str| {
+            let needle = format!(" async fn {name}(");
+            let at = prod
+                .find(&needle)
+                .unwrap_or_else(|| panic!("{name} 必须存在"));
+            let rest = &prod[at + needle.len()..];
+            let end = ["\n    pub async fn ", "\n    async fn ", "\n    fn "]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            &rest[..end]
+        };
+        let guard = "write_guard::acquire_rate_limit_config(&self.store)";
+
+        let add = body("add");
+        let g = add.find(guard).expect("add 必须抢限流配置写闸");
+        let check = add
+            .find(".find_by_route_pattern(")
+            .expect("add 需有编码预检锚点");
+        assert!(g < check, "add 抢闸必须早于编码唯一性预检");
+        assert!(
+            add.contains("is_unique_violation") && add.contains("error.rate_limit.pattern_exists"),
+            "add 唯一索引冲突必须映射具体 400 文案"
+        );
+
+        let edit = body("edit");
+        let g = edit.find(guard).expect("edit 必须抢限流配置写闸");
+        let check = edit.find("self.get_by_id(").expect("edit 需有读取锚点");
+        assert!(g < check, "edit 抢闸必须早于读库");
+        for needle in [
+            "snapshot_update_time",
+            "SysRateLimit::update_many()",
+            "RateLimitColumn::UpdateTime.eq(t)",
+            "RateLimitColumn::UpdateTime.is_null()",
+            "changed.rows_affected != 1",
+            "error.rate_limit.conflict",
+            "is_unique_violation",
+            "error.rate_limit.pattern_exists",
+        ] {
+            assert!(
+                edit.contains(needle),
+                "edit 缺少 CAS/冲突兜底锚点: {needle}"
+            );
+        }
+        assert!(
+            !edit.contains("update_conn(txn"),
+            "edit 不得回退为无条件 update_conn"
+        );
+
+        let remove = body("remove");
+        let g = remove.find(guard).expect("remove 必须抢限流配置写闸");
+        let check = remove.find(".find_by_ids(").expect("remove 需有读取锚点");
+        assert!(g < check, "remove 抢闸必须早于读库");
+        assert!(
+            remove.contains("delete_by_ids_conn")
+                && remove.contains("deleted.rows_affected != expected")
+                && remove.contains("error.rate_limit.not_found"),
+            "remove 必须校验实际删除行数并在不足时返回 404 回滚"
+        );
+
+        let wg = include_str!("../common/write_guard.rs");
+        assert!(wg.contains("pub fn rate_limit_config_key() -> String"));
+        assert!(wg.contains("pub async fn acquire_rate_limit_config("));
+        assert!(wg.contains("rate_limit:config"), "写闸键必须可读");
+        let zh = include_str!("../../locales/zh-CN.yml");
+        let en = include_str!("../../locales/en-US.yml");
+        assert!(
+            zh.contains("conflict: 限流配置已被其他操作修改或删除")
+                && en.contains("conflict: The rate limit configuration was modified or deleted"),
+            "中英文冲突文案必须存在"
+        );
+    }
+
+    /// b570 真迁移库回归：重复编码/改名撞码具体 400；编辑 CAS 刷新快照并清缓存；
+    /// 删除影响行数与审计幂等；删后编辑/重复删除 404。
+    #[tokio::test]
+    async fn rate_limit_admin_cas_unique_delete_and_cache_invalidation_work_on_migrated_db() {
+        use super::{RateLimitAddDto, RateLimitEditDto, SysRateLimitService};
+        use crate::entity::sys_audit_change::{Column as AuditCol, Entity as AuditEntity};
+        use crate::entity::sys_rate_limit::{Column as RateCol, Entity as RateEntity};
+        use crate::shared_store::{LocalStore, SharedStore};
+        use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, sea_query::Expr};
+        use std::sync::Arc;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let svc = SysRateLimitService::new(db.clone(), store.clone());
+        let add_dto = |pattern: &str, capacity: i32| RateLimitAddDto {
+            route_pattern: pattern.into(),
+            capacity,
+            refill_per_second: 1.0,
+            enabled: true,
+            description: Some("b570".into()),
+        };
+
+        let saved = svc
+            .add(add_dto("b570_route", 10), "b570_tester")
+            .await
+            .expect("新增限流配置");
+        let dup = svc
+            .add(add_dto("b570_route", 20), "b570_tester")
+            .await
+            .expect_err("重复路由新增必须 400");
+        assert_eq!(dup.code, 400);
+        assert_eq!(dup.message, crate::tr!("error.rate_limit.pattern_exists"));
+
+        let other = svc
+            .add(add_dto("b570_other", 15), "b570_tester")
+            .await
+            .expect("新增第二个限流配置");
+        let before = RateEntity::find_by_id(saved.id)
+            .one(&db)
+            .await
+            .expect("回查编辑前配置")
+            .expect("行存在");
+        let before_update = before.update_time;
+        let collide = svc
+            .edit(
+                RateLimitEditDto {
+                    id: saved.id,
+                    route_pattern: "b570_other".into(),
+                    capacity: 30,
+                    refill_per_second: 2.0,
+                    enabled: true,
+                    description: None,
+                },
+                "b570_tester",
+            )
+            .await
+            .expect_err("改名撞已有路由必须 400");
+        assert_eq!(collide.code, 400);
+        assert_eq!(
+            collide.message,
+            crate::tr!("error.rate_limit.pattern_exists")
+        );
+        let unchanged = RateEntity::find_by_id(saved.id)
+            .one(&db)
+            .await
+            .expect("回查撞码后配置")
+            .expect("行存在");
+        assert_eq!(unchanged.route_pattern, "b570_route");
+        assert_eq!(unchanged.update_time, before_update, "失败改名不得刷新时间");
+
+        let old = chrono::NaiveDateTime::parse_from_str("2020-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .expect("构造旧时间");
+        RateEntity::update_many()
+            .col_expr(RateCol::UpdateTime, Expr::value(Some(old)))
+            .filter(RateCol::Id.eq(saved.id))
+            .exec(&db)
+            .await
+            .expect("拨旧 update_time");
+        let stale_key = SysRateLimitService::cache_key("b570_route");
+        store
+            .set_ex(
+                &stale_key,
+                "{\"capacity\":1,\"refill_per_second\":1.0}",
+                300,
+            )
+            .await
+            .expect("预置旧缓存");
+
+        let edited = svc
+            .edit(
+                RateLimitEditDto {
+                    id: saved.id,
+                    route_pattern: "b570_renamed".into(),
+                    capacity: 25,
+                    refill_per_second: 3.0,
+                    enabled: false,
+                    description: Some("b570 edited".into()),
+                },
+                "b570_tester",
+            )
+            .await
+            .expect("编辑存活配置");
+        assert_eq!(edited.route_pattern, "b570_renamed");
+        assert_eq!(edited.capacity, 25);
+        assert!(!edited.enabled);
+        assert!(
+            edited.update_time.map(|t| t > old).unwrap_or(false),
+            "编辑后 update_time 必须推进"
+        );
+        assert!(
+            store.get(&stale_key).await.expect("读旧缓存").is_none(),
+            "编辑改名后必须清空旧路由缓存"
+        );
+        let _ = other;
+
+        svc.remove(vec![saved.id], Some(1), "b570_tester")
+            .await
+            .expect("删除限流配置");
+        assert!(
+            RateEntity::find_by_id(saved.id)
+                .one(&db)
+                .await
+                .expect("回查删除")
+                .is_none(),
+            "限流配置必须物理删除"
+        );
+        let audits = || {
+            let db = db.clone();
+            async move {
+                AuditEntity::find()
+                    .filter(AuditCol::TableName.eq("sys_rate_limit"))
+                    .filter(AuditCol::RowPk.eq(saved.id.to_string()))
+                    .filter(
+                        AuditCol::Action
+                            .eq(crate::service::sys_audit_change_service::ACTION_DELETE),
+                    )
+                    .count(&db)
+                    .await
+                    .expect("统计限流 DELETE 审计")
+            }
+        };
+        assert_eq!(audits().await, 1, "一次删除只能留一条 DELETE 审计");
+        let again = svc
+            .remove(vec![saved.id], Some(1), "b570_tester")
+            .await
+            .expect_err("重复删除必须 404");
+        assert_eq!(again.code, 404);
+        assert_eq!(audits().await, 1, "重复删除不得追加审计");
+        let gone = svc
+            .edit(
+                RateLimitEditDto {
+                    id: saved.id,
+                    route_pattern: "b570_gone".into(),
+                    capacity: 10,
+                    refill_per_second: 1.0,
+                    enabled: true,
+                    description: None,
+                },
+                "b570_tester",
+            )
+            .await
+            .expect_err("已删配置不可编辑");
+        assert_eq!(gone.code, 404);
     }
 }

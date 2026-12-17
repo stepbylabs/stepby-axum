@@ -349,6 +349,7 @@ error:
   rate_limit:
     not_found: 限流配置不存在
     pattern_exists: 路由前缀已存在
+    conflict: 限流配置已被其他操作修改或删除，请刷新后重试
     id_invalid: 参数 ID 不合法
     service_unavailable: 服务暂时不可用
     too_many_requests: 请求过于频繁，请稍后再试
@@ -604,6 +605,7 @@ error:
     event_disabled: 事件已停用（目录下架），不可订阅或测试发送
   alert:
     rule_not_found: 告警规则不存在
+    conflict: 告警规则已被其他操作修改或删除，请刷新后重试
     metric_invalid: 指标标识不合法
     metric_fetch_failed: 指标采集失败，请稍后重试
     comparator_invalid: 比较器不合法（仅允许 %{allowed}）
@@ -671,10 +673,13 @@ error:
     robot_send_failed: 'IM 机器人投递失败，已转入待重试'
     sms_template_code_required: '云厂商短信渠道必须由配置了云端模板 code（sms_template_code）的模板投递'
     channel_in_use: "消息渠道「%{channel_name}」已被消息模板引用，无法删除"
+    channel_in_use_by_alert: "消息渠道「%{channel_name}」正被告警规则「%{rule_name}」引用，无法删除"
     channel_id_invalid: 消息渠道 ID 不合法
     config_json_invalid: 渠道配置 JSON 无效
     mail_disabled: 邮件服务未启用，无法发送邮件
     template_not_found: 消息模板不存在
+    template_in_use_by_alert: "消息模板「%{template_name}」正被告警规则「%{rule_name}」引用，无法删除"
+    template_channel_locked_by_alert: "消息模板「%{template_name}」正被告警规则「%{rule_name}」引用，不能更换所属渠道"
     template_disabled: 消息模板已停用，不可使用
     template_code_duplicate: 消息模板编码已存在
     template_id_invalid: 消息模板 ID 不合法
@@ -994,6 +999,7 @@ alert:
     fired: 指标 %{metric} 当前值 %{value} %{comparator} 阈值 %{threshold}，触发告警
     not_fired: 指标 %{metric} 当前值 %{value}，未命中条件（%{comparator} %{threshold}）
     silent: 规则处于静默期内（%{minutes} 分钟），跳过本次通知
+    stale: 规则在评估期间已被修改、停用或删除，本次触发已放弃
     no_channel: 命中阈值但未配置有效通知渠道，仅记录触发
     notify_unavailable: 命中阈值但通知链路不可用（%{reason}），本次未发送
     notify_send_failed: 通知发送失败（%{reason}），已记为待重试（若落库成功则由消息重试机制投递）

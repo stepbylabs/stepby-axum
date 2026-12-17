@@ -540,6 +540,10 @@ impl SysAlertService {
         Self::validate_metric(&dto.metric)?;
         Self::validate_comparator(&dto.comparator)?;
         Self::validate_enabled(&dto.enabled)?;
+        // b570：规则管理写与消息侧渠道/模板删除、模板换渠道互斥，固定锁序
+        // alert_rule -> msg_channel，保护配置期解析与落库之间无悬空通知引用。
+        let _rule_guard = crate::common::write_guard::acquire_alert_rule_refs(&self.store).await?;
+        let _msg_guard = crate::common::write_guard::acquire_msg_channel_refs(&self.store).await?;
         self.validate_notify_targets(dto.notify_channel_id, dto.notify_template_id)
             .await?;
 
@@ -586,48 +590,91 @@ impl SysAlertService {
         Self::validate_metric(&dto.metric)?;
         Self::validate_comparator(&dto.comparator)?;
         Self::validate_enabled(&dto.enabled)?;
+        // b570：锁序 alert_rule -> msg_channel，保证目标校验与落库期间渠道/模板不被删改。
+        let _rule_guard = crate::common::write_guard::acquire_alert_rule_refs(&self.store).await?;
+        let _msg_guard = crate::common::write_guard::acquire_msg_channel_refs(&self.store).await?;
         self.validate_notify_targets(dto.notify_channel_id, dto.notify_template_id)
             .await?;
 
-        let existed = self.get_by_id(dto.id).await?;
-        // b350：部分列写。此前编辑面显式把评估引擎列按读行旧值回写（last_fired_at /
-        // created_at 两列都在编辑 ActiveModel 里 Set），读行与落库之间评估引擎可能刚写
-        // last_fired_at——被盖回旧值 ⇒ 静默期窗口失效，同一告警在静默期内重复投递。
-        // 这两列归评估引擎与首次创建所有，编辑面不再触碰；未 Set 列不进 UPDATE。
-        let am = AlertRuleActiveModel {
-            id: Set(existed.id),
-            name: Set(dto.name),
-            metric: Set(dto.metric),
-            comparator: Set(dto.comparator),
-            threshold: Set(dto.threshold),
-            silent_minutes: Set(dto.silent_minutes),
-            notify_channel_id: Set(dto.notify_channel_id),
-            notify_template_id: Set(dto.notify_template_id),
-            enabled: Set(Some(dto.enabled)),
-            updated_at: Set(Some(crate::common::datetime::now_naive())),
-            ..Default::default()
-        };
-        // b469：before 用事务内重读的行。`existed` 是事务外读的，与将要改到的行
-        // 可能不是同一版本；审计要答的是「改成了什么」，两边必须同源。
-        let txn = self.repo.db().begin().await?;
-        let before = self
-            .repo
-            .find_by_id_conn(&txn, existed.id)
-            .await?
-            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.alert.rule_not_found")))?;
-        let saved = self.repo.update_conn(&txn, am).await?;
-        crate::service::sys_audit_change_service::audit_update(
-            &txn,
-            "sys_alert_rule",
-            &saved.id.to_string(),
-            &before,
-            &saved,
-            None,
-            Some(operator),
-        )
-        .await?;
-        txn.commit().await?;
-        tracing::info!("修改告警规则 id={} operator={}", existed.id, operator);
+        let id = dto.id;
+        let name = dto.name;
+        let metric = dto.metric;
+        let comparator = dto.comparator;
+        let threshold = dto.threshold;
+        let silent_minutes = dto.silent_minutes;
+        let notify_channel_id = dto.notify_channel_id;
+        let notify_template_id = dto.notify_template_id;
+        let enabled = dto.enabled;
+        let db = self.repo.db().clone();
+        let repo = self.repo.clone();
+        let operator_owned = operator.to_string();
+        // b350：编辑面不触碰 last_fired_at / created_at 两列引擎/创建归属列。
+        // b570：主体更新改为 updated_at 快照 CAS（含存量 NULL）并校验影响行数；
+        // 落空回读存活区分 404 已删 / 400 并发改，回滚整事务（含审计）。
+        let saved = db
+            .transaction::<_, AlertRuleModel, ServiceError>(|txn| {
+                let repo = repo.clone();
+                let operator_owned = operator_owned.clone();
+                Box::pin(async move {
+                    let before = repo.find_by_id_conn(txn, id).await?.ok_or_else(|| {
+                        ServiceError::not_found(&crate::tr!("error.alert.rule_not_found"))
+                    })?;
+                    let snapshot_updated_at = before.updated_at;
+                    let am = AlertRuleActiveModel {
+                        name: Set(name),
+                        metric: Set(metric),
+                        comparator: Set(comparator),
+                        threshold: Set(threshold),
+                        silent_minutes: Set(silent_minutes),
+                        notify_channel_id: Set(notify_channel_id),
+                        notify_template_id: Set(notify_template_id),
+                        enabled: Set(Some(enabled)),
+                        updated_at: Set(Some(crate::common::datetime::now_naive())),
+                        ..Default::default()
+                    };
+                    let updated_filter = match snapshot_updated_at {
+                        Some(t) => AlertRuleColumn::UpdatedAt.eq(t),
+                        None => AlertRuleColumn::UpdatedAt.is_null(),
+                    };
+                    let changed = SysAlertRule::update_many()
+                        .set(am)
+                        .filter(AlertRuleColumn::Id.eq(id))
+                        .filter(updated_filter)
+                        .exec(txn)
+                        .await?;
+                    if changed.rows_affected != 1 {
+                        let alive = repo.find_by_id_conn(txn, id).await?.is_some();
+                        return Err(if alive {
+                            ServiceError::bad_request(&crate::tr!("error.alert.conflict"))
+                        } else {
+                            ServiceError::not_found(&crate::tr!("error.alert.rule_not_found"))
+                        });
+                    }
+                    let saved = repo.find_by_id_conn(txn, id).await?.ok_or_else(|| {
+                        ServiceError::not_found(&crate::tr!("error.alert.rule_not_found"))
+                    })?;
+                    crate::service::sys_audit_change_service::audit_update(
+                        txn,
+                        "sys_alert_rule",
+                        &saved.id.to_string(),
+                        &before,
+                        &saved,
+                        None,
+                        Some(operator_owned.as_str()),
+                    )
+                    .await?;
+                    Ok(saved)
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!(error = %db_err, "告警规则更新事务连接错误");
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })?;
+        tracing::info!("修改告警规则 id={} operator={}", id, operator);
         Ok(saved)
     }
 
@@ -640,38 +687,75 @@ impl SysAlertService {
         crate::common::i18n::validate(&dto)?;
         Self::validate_enabled(&dto.enabled)?;
 
-        let existed = self.get_by_id(dto.id).await?;
+        let _rule_guard = crate::common::write_guard::acquire_alert_rule_refs(&self.store).await?;
+        let id = dto.id;
         // b562：日志必须记录切换后的目标状态；原先日志里打印 existed.enabled（旧值），
         // 停用操作会留下 "enabled=1" 的相反排障线索。
         let next_enabled = dto.enabled.clone();
-        let am = AlertRuleActiveModel {
-            id: Set(existed.id),
-            enabled: Set(Some(dto.enabled)),
-            updated_at: Set(Some(crate::common::datetime::now_naive())),
-            ..Default::default()
-        };
-        // b469：启停是**最直接的一条削弱路径**（关掉 = 这条监控不存在了），单独立审计。
-        let txn = self.repo.db().begin().await?;
-        let before = self
-            .repo
-            .find_by_id_conn(&txn, existed.id)
-            .await?
-            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.alert.rule_not_found")))?;
-        let saved = self.repo.update_conn(&txn, am).await?;
-        crate::service::sys_audit_change_service::audit_update(
-            &txn,
-            "sys_alert_rule",
-            &saved.id.to_string(),
-            &before,
-            &saved,
-            None,
-            Some(operator),
-        )
-        .await?;
-        txn.commit().await?;
+        let enabled = dto.enabled;
+        let db = self.repo.db().clone();
+        let repo = self.repo.clone();
+        let operator_owned = operator.to_string();
+        // b570：启停改为 updated_at 快照 CAS 并校验影响行数；落空回读区分 404/400，
+        // 避免并发删除后更新 0 行仍写 UPDATE 审计、并发启停/编辑互相静默覆盖。
+        db.transaction::<_, (), ServiceError>(|txn| {
+            let repo = repo.clone();
+            let operator_owned = operator_owned.clone();
+            Box::pin(async move {
+                let before = repo.find_by_id_conn(txn, id).await?.ok_or_else(|| {
+                    ServiceError::not_found(&crate::tr!("error.alert.rule_not_found"))
+                })?;
+                let snapshot_updated_at = before.updated_at;
+                let am = AlertRuleActiveModel {
+                    enabled: Set(Some(enabled)),
+                    updated_at: Set(Some(crate::common::datetime::now_naive())),
+                    ..Default::default()
+                };
+                let updated_filter = match snapshot_updated_at {
+                    Some(t) => AlertRuleColumn::UpdatedAt.eq(t),
+                    None => AlertRuleColumn::UpdatedAt.is_null(),
+                };
+                let changed = SysAlertRule::update_many()
+                    .set(am)
+                    .filter(AlertRuleColumn::Id.eq(id))
+                    .filter(updated_filter)
+                    .exec(txn)
+                    .await?;
+                if changed.rows_affected != 1 {
+                    let alive = repo.find_by_id_conn(txn, id).await?.is_some();
+                    return Err(if alive {
+                        ServiceError::bad_request(&crate::tr!("error.alert.conflict"))
+                    } else {
+                        ServiceError::not_found(&crate::tr!("error.alert.rule_not_found"))
+                    });
+                }
+                let saved = repo.find_by_id_conn(txn, id).await?.ok_or_else(|| {
+                    ServiceError::not_found(&crate::tr!("error.alert.rule_not_found"))
+                })?;
+                crate::service::sys_audit_change_service::audit_update(
+                    txn,
+                    "sys_alert_rule",
+                    &saved.id.to_string(),
+                    &before,
+                    &saved,
+                    None,
+                    Some(operator_owned.as_str()),
+                )
+                .await?;
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| match e {
+            sea_orm::TransactionError::Transaction(se) => se,
+            sea_orm::TransactionError::Connection(db_err) => {
+                tracing::error!(error = %db_err, "告警规则启停事务连接错误");
+                ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+            }
+        })?;
         tracing::info!(
             "切换告警规则状态 id={} enabled={} operator={}",
-            existed.id,
+            id,
             next_enabled,
             operator
         );
@@ -689,6 +773,7 @@ impl SysAlertService {
                 "error.common.id_invalid"
             )));
         }
+        let _rule_guard = crate::common::write_guard::acquire_alert_rule_refs(&self.store).await?;
         // b342：整体存在性判定。原先直接 `delete_by_ids`，缺失 id 静默成功（"勾 3 条
         // 删 3 条"实际只删 2 条）；告警规则是**配置**（不是日志/记录），缺行必须点名，
         // 与 `delete_posts` / `delete_dict_types` 同口径。去重保序防 `?ids=7,7` 误判。
@@ -699,27 +784,52 @@ impl SysAlertService {
                 "error.alert.rule_not_found"
             )));
         }
-        // b469：删规则 = 让这条监控彻底消失。批量删除的 before 快照要在删之前
-        // 逐行取（删完再查就查不到了），且与删除同事务。
-        let txn = self.repo.db().begin().await?;
-        for row in &existing {
-            crate::service::sys_audit_change_service::audit_delete(
-                &txn,
-                "sys_alert_rule",
-                &row.id.to_string(),
-                row,
-                None,
-                Some(operator),
-            )
-            .await?;
-        }
-        self.repo.delete_by_ids_conn(&txn, ids.clone()).await?;
-        txn.commit().await?;
+        let expected = existing.len() as u64;
+        let db = self.repo.db().clone();
+        let repo = self.repo.clone();
+        let operator_owned = operator.to_string();
+        let ids_for_log = ids.clone();
+        // b469：before 快照与删除、审计同事务；b570 校验实际删除行数，不足即 404
+        // 整批回滚（含 DELETE 审计），并发双删不再对 0 行命中重复记账。
+        db.transaction::<_, (), ServiceError>(|txn| {
+            let repo = repo.clone();
+            let existing = existing.clone();
+            let ids = ids.clone();
+            let operator_owned = operator_owned.clone();
+            Box::pin(async move {
+                let deleted = repo.delete_by_ids_conn(txn, ids).await?;
+                if deleted.rows_affected != expected {
+                    return Err(ServiceError::not_found(&crate::tr!(
+                        "error.alert.rule_not_found"
+                    )));
+                }
+                for row in &existing {
+                    crate::service::sys_audit_change_service::audit_delete(
+                        txn,
+                        "sys_alert_rule",
+                        &row.id.to_string(),
+                        row,
+                        None,
+                        Some(operator_owned.as_str()),
+                    )
+                    .await?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| match e {
+            sea_orm::TransactionError::Transaction(se) => se,
+            sea_orm::TransactionError::Connection(db_err) => {
+                tracing::error!(error = %db_err, "告警规则删除事务连接错误");
+                ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+            }
+        })?;
         // b474：另补一条带 id 列表的 info 日志——此前 remove 是四条写路径里唯一没有
         // tracing 的（其余三条都有），运维在日志里根本看不到"规则被删了"。
         tracing::info!(
-            count = ids.len(),
-            ids = ?ids,
+            count = ids_for_log.len(),
+            ids = ?ids_for_log,
             operator,
             "批量删除告警规则"
         );
@@ -854,9 +964,32 @@ impl SysAlertService {
             now,
             i64::from(rule.silent_minutes.max(0)),
         );
-        let claimed = self.repo.claim_fire(rule.id, silence_before, now).await?;
+        let claimed = self
+            .repo
+            .claim_fire(rule.id, rule.updated_at, silence_before, now)
+            .await?;
 
         if claimed == 0 {
+            // b570：先区分“快照已失效”（评估途中被编辑/停用/删除）与真正的静默期，
+            // 前者不得按旧阈值继续发送，返回文案也不能误报成静默期内。
+            let latest = self.repo.find_by_id(rule.id).await?;
+            let stale = match &latest {
+                Some(row) => {
+                    row.enabled.as_deref() != Some("1") || row.updated_at != rule.updated_at
+                }
+                None => true,
+            };
+            if stale {
+                tracing::debug!(
+                    rule_id = rule.id,
+                    "告警规则在评估期间已被修改、停用或删除，放弃本次触发"
+                );
+                return Ok(AlertEvaluateResult {
+                    metric_value: value,
+                    fired: false,
+                    reason: crate::tr!("alert.evaluate.stale"),
+                });
+            }
             // 已有并发评估方触发过（静默期内），本方跳过
             tracing::debug!(
                 "告警规则 id={} 在静默期内（silent_minutes={}），跳过通知",
@@ -2111,5 +2244,509 @@ mod tests {
             vec!["alpha", "mu", "zeta"],
             "导出必须按请求的 name ASC 排序（默认 id DESC 会得到 mu/alpha/zeta）"
         );
+    }
+
+    /// b570 形状锁：告警规则管理写共用写闸（add/edit 固定锁序 alert -> msg）、
+    /// 编辑/启停走 updated_at 快照 CAS、删除校验影响行数、评估 claim_fire 带启用态与
+    /// 配置版本守卫且不写 updated_at；消息侧阻断被告警引用的渠道/模板删除与模板换渠道。
+    #[test]
+    fn alert_rule_writes_use_guards_cas_and_notify_reference_locks() {
+        let raw = include_str!("sys_alert_service.rs");
+        let prod = &raw[..raw.find("\n#[cfg(test)]\nmod tests {").unwrap()];
+        fn slice<'a>(src: &'a str, name: &str) -> &'a str {
+            let needle = format!(" async fn {name}(");
+            let at = src
+                .find(&needle)
+                .unwrap_or_else(|| panic!("{name} 必须存在"));
+            let rest = &src[at + needle.len()..];
+            let end = ["\n    pub async fn ", "\n    async fn ", "\n    fn "]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            &rest[..end]
+        }
+        let rule_guard = "write_guard::acquire_alert_rule_refs(&self.store)";
+        let msg_guard = "write_guard::acquire_msg_channel_refs(&self.store)";
+
+        for name in ["add", "edit"] {
+            let b = slice(prod, name);
+            let rg = b
+                .find(rule_guard)
+                .unwrap_or_else(|| panic!("{name} 未抢告警规则写闸"));
+            let mg = b
+                .find(msg_guard)
+                .unwrap_or_else(|| panic!("{name} 未抢消息引用闸"));
+            let val = b
+                .find("validate_notify_targets(")
+                .unwrap_or_else(|| panic!("{name} 缺少目标校验锚点"));
+            assert!(rg < mg, "{name} 锁序必须固定 alert_rule -> msg_channel");
+            assert!(mg < val, "{name} 消息引用闸必须早于目标校验");
+        }
+
+        let edit = slice(prod, "edit");
+        for needle in [
+            "snapshot_updated_at",
+            "SysAlertRule::update_many()",
+            "AlertRuleColumn::UpdatedAt.eq(t)",
+            "AlertRuleColumn::UpdatedAt.is_null()",
+            "changed.rows_affected != 1",
+            "error.alert.conflict",
+        ] {
+            assert!(edit.contains(needle), "edit 缺少 CAS/冲突锚点: {needle}");
+        }
+        assert!(
+            !edit.contains("update_conn(txn") && !edit.contains("update_conn(&txn"),
+            "edit 不得回退为无条件 update_conn"
+        );
+
+        let toggle = slice(prod, "change_enabled");
+        let g = toggle
+            .find(rule_guard)
+            .expect("change_enabled 必须抢告警规则写闸");
+        let read = toggle
+            .find("find_by_id_conn(")
+            .expect("change_enabled 需有事务内读取锚点");
+        assert!(g < read, "change_enabled 抢闸必须早于读库");
+        for needle in [
+            "snapshot_updated_at",
+            "AlertRuleColumn::UpdatedAt.eq(t)",
+            "AlertRuleColumn::UpdatedAt.is_null()",
+            "changed.rows_affected != 1",
+            "error.alert.conflict",
+        ] {
+            assert!(
+                toggle.contains(needle),
+                "change_enabled 缺少 CAS/冲突锚点: {needle}"
+            );
+        }
+        assert!(
+            !toggle.contains("update_conn(txn"),
+            "change_enabled 不得回退为无条件 update_conn"
+        );
+
+        let remove = slice(prod, "remove");
+        let g = remove.find(rule_guard).expect("remove 必须抢告警规则写闸");
+        let read = remove.find("find_by_ids(").expect("remove 需有读取锚点");
+        assert!(g < read, "remove 抢闸必须早于读库");
+        assert!(
+            remove.contains("delete_by_ids_conn")
+                && remove.contains("deleted.rows_affected != expected")
+                && remove.contains("error.alert.rule_not_found"),
+            "remove 必须校验实际删除行数并在不足时返回 404 回滚"
+        );
+        assert!(
+            remove.find("delete_by_ids_conn").unwrap() < remove.find("audit_delete(").unwrap(),
+            "remove 必须先删后写审计，避免删失败仍写审计"
+        );
+
+        let eval = slice(prod, "evaluate_rule_detailed");
+        assert!(
+            eval.contains("claim_fire(rule.id, rule.updated_at,"),
+            "评估必须把快照版本传给 claim_fire"
+        );
+        assert!(
+            eval.contains("error.alert.stale") || eval.contains("alert.evaluate.stale"),
+            "旧快照放弃触发必须返回专门文案"
+        );
+
+        let repo = include_str!("../repository/sys_alert_rule.rs");
+        let claim = &repo[repo
+            .find("pub async fn claim_fire(")
+            .expect("claim_fire 必须存在")..];
+        assert!(
+            claim.contains("Column::Enabled.eq(\"1\")")
+                && claim.contains("expected_updated_at")
+                && claim.contains("Column::UpdatedAt.eq(t)")
+                && claim.contains("Column::UpdatedAt.is_null()"),
+            "claim_fire 必须校验启用态与快照 updated_at"
+        );
+        assert!(
+            !claim.contains("col_expr(Column::UpdatedAt"),
+            "claim_fire 不得再写 updated_at（会与管理 CAS/快照冲突）"
+        );
+        assert!(repo.contains("find_by_notify_channel_ids"));
+        assert!(repo.contains("find_by_notify_template_ids"));
+
+        let msg = include_str!("sys_msg_service.rs");
+        let del_channel = slice(msg, "delete_channel");
+        assert!(
+            del_channel.contains("find_by_notify_channel_ids")
+                && del_channel.contains("error.msg.channel_in_use_by_alert"),
+            "delete_channel 必须阻断被告警规则引用的渠道"
+        );
+        let del_tpl = slice(msg, "delete_template");
+        assert!(
+            del_tpl.contains("find_by_notify_template_ids")
+                && del_tpl.contains("error.msg.template_in_use_by_alert"),
+            "delete_template 必须阻断被告警规则引用的模板"
+        );
+        let edit_tpl = slice(msg, "edit_template");
+        assert!(
+            edit_tpl.contains("find_by_notify_template_ids")
+                && edit_tpl.contains("error.msg.template_channel_locked_by_alert"),
+            "edit_template 换渠道前必须检查告警引用"
+        );
+
+        let wg = include_str!("../common/write_guard.rs");
+        assert!(wg.contains("pub fn alert_rule_refs_key() -> String"));
+        assert!(wg.contains("pub async fn acquire_alert_rule_refs("));
+        let zh = include_str!("../../locales/zh-CN.yml");
+        let en = include_str!("../../locales/en-US.yml");
+        assert!(
+            zh.contains("conflict: 告警规则已被其他操作修改或删除")
+                && en.contains("conflict: The alert rule was modified or deleted"),
+            "告警冲突文案必须中英文齐备"
+        );
+        assert!(
+            zh.contains("stale: 规则在评估期间已被修改")
+                && en.contains("stale: The rule was modified, disabled, or deleted"),
+            "评估旧快照文案必须中英文齐备"
+        );
+        for key in [
+            "channel_in_use_by_alert",
+            "template_in_use_by_alert",
+            "template_channel_locked_by_alert",
+        ] {
+            assert!(
+                zh.contains(key) && en.contains(key),
+                "告警引用阻断文案必须中英文齐备: {key}"
+            );
+        }
+    }
+
+    /// b570 真迁移库回归：告警规则编辑 CAS、claim_fire 版本/启用守卫、
+    /// 被告警引用的渠道/模板禁止删除与模板换渠道、解绑后可删、删除审计幂等。
+    #[tokio::test]
+    async fn alert_rule_cas_claim_guard_and_notify_reference_lifecycle_work_on_migrated_db() {
+        use crate::entity::sys_alert_rule::{Column as AlertCol, Entity as AlertEntity};
+        use crate::entity::sys_audit_change::{Column as AuditCol, Entity as AuditEntity};
+        use crate::entity::sys_msg_channel::ActiveModel as ChannelActive;
+        use crate::entity::sys_msg_template::ActiveModel as TemplateActive;
+        use crate::shared_store::{LocalStore, SharedStore};
+        use sea_orm::{
+            ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set,
+            sea_query::Expr,
+        };
+        use std::sync::Arc;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let config_path = format!("{}/config/config.toml", env!("CARGO_MANIFEST_DIR"));
+        let config = Arc::new(crate::config::settings::Settings::from_file(&config_path).unwrap());
+        let svc = super::SysAlertService::new(db.clone(), store.clone(), config.clone());
+        let now = crate::common::datetime::now_naive();
+        let channel_id = 570101_i64;
+        let template_id = 570102_i64;
+        ChannelActive {
+            tenant_id: Set(0),
+            channel_id: Set(channel_id),
+            channel_name: Set("b570 site".into()),
+            channel_code: Set("b570_site".into()),
+            channel_type: Set("site".into()),
+            config_json: Set(None),
+            status: Set(Some("0".into())),
+            create_by: Set(Some("b570".into())),
+            create_time: Set(Some(now)),
+            update_by: Set(Some("b570".into())),
+            update_time: Set(Some(now)),
+            remark: Set(None),
+            del_flag: Set(Some("0".into())),
+        }
+        .insert(&db)
+        .await
+        .expect("插入站点渠道");
+        TemplateActive {
+            tenant_id: Set(0),
+            template_id: Set(template_id),
+            template_name: Set("b570 tpl".into()),
+            template_code: Set("b570_tpl".into()),
+            channel_code: Set("b570_site".into()),
+            template_subject: Set("b570 {{title}}".into()),
+            template_content: Set("b570 {{content}}".into()),
+            sms_template_code: Set(None),
+            status: Set(Some("0".into())),
+            create_by: Set(Some("b570".into())),
+            create_time: Set(Some(now)),
+            update_by: Set(Some("b570".into())),
+            update_time: Set(Some(now)),
+            remark: Set(None),
+            del_flag: Set(Some("0".into())),
+        }
+        .insert(&db)
+        .await
+        .expect("插入消息模板");
+
+        let make_add =
+            |name: &str, channel: Option<i64>, template: Option<i64>| -> super::AlertRuleAddDto {
+                super::AlertRuleAddDto {
+                    name: name.into(),
+                    metric: "login_failed_5m".into(),
+                    comparator: "gt".into(),
+                    threshold: 1.0,
+                    silent_minutes: 30,
+                    notify_channel_id: channel,
+                    notify_template_id: template,
+                    enabled: "1".into(),
+                }
+            };
+        let simple = svc
+            .add(make_add("b570 simple", None, None), "b570")
+            .await
+            .expect("新增无通知规则");
+        let targeted = svc
+            .add(
+                make_add("b570 targeted", Some(channel_id), Some(template_id)),
+                "b570",
+            )
+            .await
+            .expect("新增带通知规则");
+
+        // 被告警规则引用的渠道/模板禁止删除；模板也不能切走渠道
+        let blocked = svc
+            .msg_service
+            .delete_channel(vec![channel_id], 0, Some(1), "b570")
+            .await
+            .expect_err("被告警引用的渠道不可删");
+        assert_eq!(blocked.code, 400);
+        assert!(
+            blocked.message.contains("b570 site") && blocked.message.contains("b570 targeted"),
+            "阻断文案必须点名渠道与告警规则: {}",
+            blocked.message
+        );
+        let blocked = svc
+            .msg_service
+            .delete_template(vec![template_id], 0, Some(1), "b570")
+            .await
+            .expect_err("被告警引用的模板不可删");
+        assert_eq!(blocked.code, 400);
+        assert!(
+            blocked.message.contains("b570 tpl") && blocked.message.contains("b570 targeted"),
+            "阻断文案必须点名模板与告警规则: {}",
+            blocked.message
+        );
+        let edit_tpl_dto = |channel_code: Option<&str>, subject: &str| {
+            crate::service::sys_msg_service::TemplateEditDto {
+                template_id,
+                template_name: "b570 tpl".into(),
+                template_code: "b570_tpl".into(),
+                channel_code: channel_code.map(str::to_string),
+                template_subject: subject.into(),
+                template_content: "b570 {{content}}".into(),
+                sms_template_code: None,
+                status: Some("0".into()),
+                remark: None,
+            }
+        };
+        let locked = svc
+            .msg_service
+            .edit_template(
+                edit_tpl_dto(Some("b570_other"), "b570 {{title}}"),
+                "b570",
+                0,
+            )
+            .await
+            .expect_err("被告警引用的模板不可更换所属渠道");
+        assert_eq!(locked.code, 400);
+        assert!(
+            locked.message.contains("b570 tpl") && locked.message.contains("b570 targeted"),
+            "模板换渠道阻断文案必须点名模板与告警规则: {}",
+            locked.message
+        );
+        // 不改渠道的普通编辑（内容/主题）不应被过度阻断
+        let normal_edit = svc
+            .msg_service
+            .edit_template(
+                edit_tpl_dto(Some("b570_site"), "b570 edited {{title}}"),
+                "b570",
+                0,
+            )
+            .await
+            .expect("被告警引用但未换渠道的模板仍可编辑正文");
+        assert_eq!(normal_edit.template_subject, "b570 edited {{title}}");
+
+        // 编辑 CAS：拨旧 updated_at，成功后快照推进
+        let old = chrono::NaiveDateTime::parse_from_str("2020-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .expect("构造旧时间");
+        AlertEntity::update_many()
+            .col_expr(AlertCol::UpdatedAt, Expr::value(Some(old)))
+            .filter(AlertCol::Id.eq(simple.id))
+            .exec(&db)
+            .await
+            .expect("拨旧 updated_at");
+        let edited = svc
+            .edit(
+                super::AlertRuleEditDto {
+                    id: simple.id,
+                    name: "b570 simple edited".into(),
+                    metric: "login_failed_5m".into(),
+                    comparator: "gt".into(),
+                    threshold: 2.0,
+                    silent_minutes: 30,
+                    notify_channel_id: None,
+                    notify_template_id: None,
+                    enabled: "1".into(),
+                },
+                "b570",
+            )
+            .await
+            .expect("编辑存活告警规则");
+        assert_eq!(edited.name, "b570 simple edited");
+        assert_eq!(edited.threshold, 2.0);
+        assert!(
+            edited.updated_at.map(|t| t > old).unwrap_or(false),
+            "编辑后 updated_at 必须推进"
+        );
+
+        // claim_fire：旧版本/停用态不得抢占；正常点击只推进 last_fired_at，不动 updated_at
+        let current = AlertEntity::find_by_id(simple.id)
+            .one(&db)
+            .await
+            .expect("回查规则")
+            .expect("行存在");
+        let fire_time = now + chrono::Duration::seconds(5);
+        let silence_before = crate::common::datetime::minutes_ago_saturating(now, 30);
+        assert_eq!(
+            svc.repo
+                .claim_fire(simple.id, Some(old), silence_before, fire_time)
+                .await
+                .expect("旧版本 claim_fire"),
+            0,
+            "旧 updated_at 快照不得抢占触发权"
+        );
+        let not_fired = AlertEntity::find_by_id(simple.id)
+            .one(&db)
+            .await
+            .expect("回查未触发规则")
+            .expect("行存在");
+        assert!(not_fired.last_fired_at.is_none());
+        assert_eq!(not_fired.updated_at, current.updated_at);
+
+        assert_eq!(
+            svc.repo
+                .claim_fire(simple.id, current.updated_at, silence_before, fire_time)
+                .await
+                .expect("当前版本 claim_fire"),
+            1
+        );
+        let fired = AlertEntity::find_by_id(simple.id)
+            .one(&db)
+            .await
+            .expect("回查触发规则")
+            .expect("行存在");
+        assert_eq!(fired.last_fired_at, Some(fire_time));
+        assert_eq!(
+            fired.updated_at, current.updated_at,
+            "claim_fire 只推进 last_fired_at，不得改动配置版本 updated_at"
+        );
+
+        AlertEntity::update_many()
+            .col_expr(AlertCol::UpdatedAt, Expr::value(Some(old)))
+            .filter(AlertCol::Id.eq(simple.id))
+            .exec(&db)
+            .await
+            .expect("再次拨旧 updated_at");
+        svc.change_enabled(
+            super::AlertRuleEnabledDto {
+                id: simple.id,
+                enabled: "0".into(),
+            },
+            "b570",
+        )
+        .await
+        .expect("停用告警规则");
+        let disabled = AlertEntity::find_by_id(simple.id)
+            .one(&db)
+            .await
+            .expect("回查停用规则")
+            .expect("行存在");
+        assert_eq!(disabled.enabled.as_deref(), Some("0"));
+        assert!(
+            disabled.updated_at.map(|t| t > old).unwrap_or(false),
+            "启停后 updated_at 必须推进"
+        );
+        assert_eq!(
+            svc.repo
+                .claim_fire(
+                    simple.id,
+                    disabled.updated_at,
+                    silence_before,
+                    fire_time + chrono::Duration::seconds(60),
+                )
+                .await
+                .expect("停用规则 claim_fire"),
+            0,
+            "停用规则不得再抢占触发权"
+        );
+        let still_fired = AlertEntity::find_by_id(simple.id)
+            .one(&db)
+            .await
+            .expect("回查停用后规则")
+            .expect("行存在");
+        assert_eq!(
+            still_fired.last_fired_at,
+            Some(fire_time),
+            "停用后旧触发时间不得被覆盖"
+        );
+
+        // 删除幂等 + 删后编辑 404
+        svc.remove(vec![simple.id], "b570")
+            .await
+            .expect("删除简单告警规则");
+        let audits = || {
+            let db = db.clone();
+            async move {
+                AuditEntity::find()
+                    .filter(AuditCol::TableName.eq("sys_alert_rule"))
+                    .filter(AuditCol::RowPk.eq(simple.id.to_string()))
+                    .filter(
+                        AuditCol::Action
+                            .eq(crate::service::sys_audit_change_service::ACTION_DELETE),
+                    )
+                    .count(&db)
+                    .await
+                    .expect("统计告警 DELETE 审计")
+            }
+        };
+        assert_eq!(audits().await, 1, "一次删除只能留一条 DELETE 审计");
+        let again = svc
+            .remove(vec![simple.id], "b570")
+            .await
+            .expect_err("重复删除告警规则必须 404");
+        assert_eq!(again.code, 404);
+        assert_eq!(audits().await, 1, "重复删除不得追加审计");
+        let gone = svc
+            .edit(
+                super::AlertRuleEditDto {
+                    id: simple.id,
+                    name: "b570 gone".into(),
+                    metric: "login_failed_5m".into(),
+                    comparator: "gt".into(),
+                    threshold: 1.0,
+                    silent_minutes: 30,
+                    notify_channel_id: None,
+                    notify_template_id: None,
+                    enabled: "1".into(),
+                },
+                "b570",
+            )
+            .await
+            .expect_err("已删规则不可编辑");
+        assert_eq!(gone.code, 404);
+
+        // 删除带通知规则后释放引用，模板与渠道可按序删除
+        svc.remove(vec![targeted.id], "b570")
+            .await
+            .expect("删除带通知告警规则");
+        svc.msg_service
+            .delete_template(vec![template_id], 0, Some(1), "b570")
+            .await
+            .expect("解除告警引用后可删模板");
+        svc.msg_service
+            .delete_channel(vec![channel_id], 0, Some(1), "b570")
+            .await
+            .expect("解除模板与告警引用后可删渠道");
     }
 }

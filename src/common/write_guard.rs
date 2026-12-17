@@ -339,6 +339,68 @@ pub async fn acquire_oauth_provider_refs(
     .await
 }
 
+/// 告警规则配置与通知引用写闸（b570）：全局一把。
+///
+/// 立案：
+/// 1. `edit` / `change_enabled` 事务内无条件 `update_conn` 按主键覆盖，并发编辑/启停互相
+///    覆盖且审计 before 与真实落库版本可能漂移；并发删除后仍可更新 0 行却写 UPDATE 审计；
+/// 2. `remove` 在事务外读 `existing`、事务内先写 DELETE 审计再删行且忽略 `rows_affected`，
+///    并发双删会重复审计并“成功”于 0 行；
+/// 3. 告警规则通过 `notify_channel_id` / `notify_template_id` 引用消息渠道与模板，但
+///    `add` / `edit` 的 `validate_notify_targets` 与消息侧删除/模板换渠道未共享互斥：
+///    删除渠道/模板或把模板切走可留下悬空/失配的通知引用；
+/// 4. 评估引擎先按快照判定再 `claim_fire`，期间管理员停用/修改/删除规则仍可能按旧快照
+///    抢占触发并发送通知。
+///
+/// 用全局一把：告警规则为平台级低频管理面，临界区为校验 + 单事务；锁序固定
+/// `alert_rule -> msg_channel`（`add` / `edit` 需要同时持消息引用闸保护配置期解析与落库）；
+/// 消息侧删除/改模板只持 `msg_channel` 或另查告警引用，不再反向抢本闸。
+pub fn alert_rule_refs_key() -> String {
+    format!("{LOCK_PREFIX}alert:rule:refs")
+}
+
+/// 告警规则配置与通知引用写闸 TTL（b570）：只兜持锁方崩溃止损。
+pub const ALERT_RULE_REFS_TTL_SECS: u64 = 60;
+
+/// 抢告警规则配置与通知引用写闸（b570）：三档语义与 [`acquire_named_lock`] 同口径。
+pub async fn acquire_alert_rule_refs(
+    store: &Arc<dyn SharedStore>,
+) -> Result<HeldLock<dyn SharedStore>, ServiceError> {
+    acquire_named_lock(
+        store,
+        &alert_rule_refs_key(),
+        ALERT_RULE_REFS_TTL_SECS,
+        "告警规则配置与通知引用",
+    )
+    .await
+}
+
+/// 限流配置写闸（b570）：全局一把。
+///
+/// 立案：`route_pattern` 全局唯一，`add` / `edit` 的预检与 INSERT/UPDATE 分离——并发同码
+/// 写入会撞唯一索引并退化为通用重复错误，并发编辑/删除还可无条件覆盖或更新 0 行并写
+/// 不实审计；`remove` 事务外生成 before 快照且忽略删除行数，并发双删重复写 DELETE 审计。
+/// 限流配置是全局低频管理面，临界区含唯一性校验 + 单事务 + 缓存失效。
+pub fn rate_limit_config_key() -> String {
+    format!("{LOCK_PREFIX}rate_limit:config")
+}
+
+/// 限流配置写闸 TTL（b570）：只兜持锁方崩溃止损。
+pub const RATE_LIMIT_CONFIG_TTL_SECS: u64 = 60;
+
+/// 抢限流配置写闸（b570）：三档语义与 [`acquire_named_lock`] 同口径。
+pub async fn acquire_rate_limit_config(
+    store: &Arc<dyn SharedStore>,
+) -> Result<HeldLock<dyn SharedStore>, ServiceError> {
+    acquire_named_lock(
+        store,
+        &rate_limit_config_key(),
+        RATE_LIMIT_CONFIG_TTL_SECS,
+        "限流配置写操作",
+    )
+    .await
+}
+
 /// 消息渠道-模板引用写闸（b563）：全局一把。
 ///
 /// 立案：`sys_msg_channel` 与 `sys_msg_template` 通过 `channel_code` 字符串互相引用，
@@ -870,6 +932,8 @@ mod tests {
             "acquire_report_dataset_refs",
             "acquire_report_config_refs",
             "acquire_oauth_provider_refs",
+            "acquire_alert_rule_refs",
+            "acquire_rate_limit_config",
         ] {
             let body = crate::common::prod_scan::fn_body(&text, &format!("pub async fn {fname}("))
                 .unwrap_or_else(|| panic!("{fname} 必须存在且花括号闭合"));
@@ -914,6 +978,39 @@ mod tests {
             msg_channel_ref_key(),
         ] {
             assert_ne!(key, other, "不得复用其它引用/配置闸键: {other}");
+        }
+    }
+
+    /// b570：告警规则与限流配置写闸必须各自独立且可读，不与既有引用/配置闸撞键。
+    #[test]
+    fn alert_rule_and_rate_limit_keys_are_distinct_and_readable() {
+        let alert_key = alert_rule_refs_key();
+        let rate_key = rate_limit_config_key();
+        assert!(
+            alert_key.starts_with("lock:"),
+            "锁键必须带统一前缀: {alert_key}"
+        );
+        assert!(
+            rate_key.starts_with("lock:"),
+            "锁键必须带统一前缀: {rate_key}"
+        );
+        assert!(
+            alert_key.contains("alert") && alert_key.contains("rule"),
+            "告警键应可读: {alert_key}"
+        );
+        assert!(
+            rate_key.contains("rate_limit") && rate_key.contains("config"),
+            "限流键应可读: {rate_key}"
+        );
+        assert_ne!(alert_key, rate_key, "告警与限流不得共用写闸");
+        for other in [
+            report_dataset_refs_key(),
+            report_config_refs_key(),
+            oauth_provider_refs_key(),
+            msg_channel_ref_key(),
+        ] {
+            assert_ne!(alert_key, other, "告警闸不得复用其它闸键: {other}");
+            assert_ne!(rate_key, other, "限流闸不得复用其它闸键: {other}");
         }
     }
 }
