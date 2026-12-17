@@ -684,18 +684,49 @@ impl SysReportService {
         // 列表的创建人列随之漂移）；本表无 update_by 列，编辑只刷新 update_time。
         am.update_time = Set(Some(now_naive()));
 
-        // b468：改 config = 改取数口径（可绕过行级数据权限）。新增事务。
+        // b566：报表定义编辑改为事务内 update_time 快照 CAS + 存活条件 + 影响行数校验。
+        // 原实现以事务外读到的旧行构造 ActiveModel 后按主键无条件覆盖：并发删除提交后
+        // 仍会改写已删报表并写 UPDATE 审计（甚至重新占用唯一 report_code），并发编辑则
+        // 静默丢失先写者的变更。落空时区分已删 404 与并发改 409，失败不写审计。
+        let rid = dto.report_id;
+        let snapshot_update_time = before_report.update_time;
         let db = self.report_repo.base().db().clone();
-        let repo = self.report_repo.clone();
         let operator_owned = operator.to_string();
         let model = db
             .transaction::<_, SysReportModel, ServiceError>(|txn| {
-                let repo = repo.clone();
                 let am = am.clone();
                 let before = before_report.clone();
                 let operator_owned = operator_owned.clone();
                 Box::pin(async move {
-                    let saved = repo.base().update_conn(txn, am).await?;
+                    let mut upd = crate::entity::sys_report::Entity::update_many()
+                        .set(am)
+                        .filter(crate::entity::sys_report::Column::ReportId.eq(rid))
+                        .filter(crate::entity::sys_report::Column::DelFlag.ne("2"));
+                    upd = match snapshot_update_time {
+                        Some(t) => upd.filter(crate::entity::sys_report::Column::UpdateTime.eq(t)),
+                        None => upd.filter(crate::entity::sys_report::Column::UpdateTime.is_null()),
+                    };
+                    let changed = upd.exec(txn).await?;
+                    if changed.rows_affected != 1 {
+                        let alive = crate::entity::sys_report::Entity::find_by_id(rid)
+                            .filter(crate::entity::sys_report::Column::DelFlag.ne("2"))
+                            .one(txn)
+                            .await?
+                            .is_some();
+                        if !alive {
+                            return Err(ServiceError::not_found(&crate::tr!(
+                                "error.report.not_found"
+                            )));
+                        }
+                        return Err(ServiceError::conflict(&crate::tr!("error.report.conflict")));
+                    }
+                    let saved = crate::entity::sys_report::Entity::find_by_id(rid)
+                        .filter(crate::entity::sys_report::Column::DelFlag.ne("2"))
+                        .one(txn)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.report.not_found"))
+                        })?;
                     crate::service::sys_audit_change_service::audit_update(
                         txn,
                         "sys_report",
@@ -757,12 +788,13 @@ impl SysReportService {
         // 唯一索引不看 del_flag），而 `exists_by_code` 只查未删除行 ⇒ 软删行会永久占着
         // 编码，再次新建同 code 报「已存在」而管理端看不到占用者（死路）。软删同时改名释放；
         // 每行新值不同（含主键），无法用一条批量 UPDATE。
-        let freed: Vec<(i64, String)> = existing
+        let freed: Vec<(i64, String, Option<chrono::NaiveDateTime>)> = existing
             .iter()
             .map(|r| {
                 (
                     r.report_id,
                     crate::common::soft_delete_key::freed_key(&r.report_code, r.report_id, 64),
+                    r.update_time,
                 )
             })
             .collect();
@@ -773,15 +805,19 @@ impl SysReportService {
             .base()
             .db()
             .clone()
-            .transaction::<_, (), sea_orm::DbErr>(|txn| {
+            .transaction::<_, (), ServiceError>(|txn| {
                 // b474：操作人带进闭包
                 let operator_name = operator_name.to_string();
                 async move {
                     sub_repo
                         .soft_delete_by_report_ids_conn(txn, &report_ids)
                         .await?;
-                    for (rid, code) in freed {
-                        crate::entity::sys_report::Entity::update_many()
+                    // b566：逐行条件认领（update_time 快照 CAS + del_flag!='2' + 影响行数）。
+                    // 原实现只按 report_id 无条件改名：并发双删第二请求仍命中已删行、
+                    // 重复改写并逐行再写一条 DELETE 审计；并发编辑已提交时也会用陈旧
+                    // 快照覆盖。任一行认领失败（已删 404 / 并发改 409）整个批次回滚。
+                    for (rid, code, snapshot_update_time) in freed {
+                        let mut upd = crate::entity::sys_report::Entity::update_many()
                             .col_expr(
                                 crate::entity::sys_report::Column::DelFlag,
                                 sea_orm::sea_query::Expr::value("2"),
@@ -792,11 +828,34 @@ impl SysReportService {
                             )
                             .col_expr(
                                 crate::entity::sys_report::Column::UpdateTime,
-                                sea_orm::sea_query::Expr::value(now),
+                                sea_orm::sea_query::Expr::value(Some(now)),
                             )
                             .filter(crate::entity::sys_report::Column::ReportId.eq(rid))
-                            .exec(txn)
-                            .await?;
+                            .filter(crate::entity::sys_report::Column::DelFlag.ne("2"));
+                        upd = match snapshot_update_time {
+                            Some(t) => {
+                                upd.filter(crate::entity::sys_report::Column::UpdateTime.eq(t))
+                            }
+                            None => {
+                                upd.filter(crate::entity::sys_report::Column::UpdateTime.is_null())
+                            }
+                        };
+                        let changed = upd.exec(txn).await?;
+                        if changed.rows_affected != 1 {
+                            let alive = crate::entity::sys_report::Entity::find_by_id(rid)
+                                .filter(crate::entity::sys_report::Column::DelFlag.ne("2"))
+                                .one(txn)
+                                .await?
+                                .is_some();
+                            if !alive {
+                                return Err(ServiceError::not_found(&crate::tr!(
+                                    "error.report.not_found"
+                                )));
+                            }
+                            return Err(ServiceError::conflict(&crate::tr!(
+                                "error.report.conflict"
+                            )));
+                        }
                     }
                     // b468：删报表定义 = 该报表不再可用（且级联软删全部订阅）。
                     // 逐行留痕，快照用上面已取回的 `existing`。
@@ -815,7 +874,14 @@ impl SysReportService {
                 }
                 .boxed()
             })
-            .await?;
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!(error = %db_err, "报表定义删除事务连接错误");
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })?;
         Ok(())
     }
 
@@ -835,21 +901,56 @@ impl SysReportService {
             return Ok(());
         }
         // b468：启停决定该报表是否可查。新增事务（原 update_status 无事务）。
+        // b566：改为 update_time 快照 CAS + 存活条件 + 影响行数校验，落空区分已删 404/并发改 409；
+        // after 快照回读库内真值，避免并发启停时两条审计交错或写错终态。
         let before_report = existing.clone();
-        let db = self.report_repo.base().db().clone();
-        let repo = self.report_repo.clone();
         let rid = dto.report_id;
         let status = dto.status.clone();
+        let snapshot_update_time = before_report.update_time;
+        let now = now_naive();
+        let db = self.report_repo.base().db().clone();
         db.transaction::<_, (), ServiceError>(|txn| {
             // b474：操作人带进闭包（`&str` 不能逃进 'static future）
             let operator_name = operator_name.to_string();
-            let repo = repo.clone();
             let before = before_report.clone();
             let status = status.clone();
             Box::pin(async move {
-                repo.update_status_conn(txn, rid, &status).await?;
-                let mut after = before.clone();
-                after.status = status;
+                let mut upd = crate::entity::sys_report::Entity::update_many()
+                    .col_expr(
+                        crate::entity::sys_report::Column::Status,
+                        sea_orm::sea_query::Expr::value(status),
+                    )
+                    .col_expr(
+                        crate::entity::sys_report::Column::UpdateTime,
+                        sea_orm::sea_query::Expr::value(Some(now)),
+                    )
+                    .filter(crate::entity::sys_report::Column::ReportId.eq(rid))
+                    .filter(crate::entity::sys_report::Column::DelFlag.ne("2"));
+                upd = match snapshot_update_time {
+                    Some(t) => upd.filter(crate::entity::sys_report::Column::UpdateTime.eq(t)),
+                    None => upd.filter(crate::entity::sys_report::Column::UpdateTime.is_null()),
+                };
+                let changed = upd.exec(txn).await?;
+                if changed.rows_affected != 1 {
+                    let alive = crate::entity::sys_report::Entity::find_by_id(rid)
+                        .filter(crate::entity::sys_report::Column::DelFlag.ne("2"))
+                        .one(txn)
+                        .await?
+                        .is_some();
+                    if !alive {
+                        return Err(ServiceError::not_found(&crate::tr!(
+                            "error.report.not_found"
+                        )));
+                    }
+                    return Err(ServiceError::conflict(&crate::tr!("error.report.conflict")));
+                }
+                let after = crate::entity::sys_report::Entity::find_by_id(rid)
+                    .filter(crate::entity::sys_report::Column::DelFlag.ne("2"))
+                    .one(txn)
+                    .await?
+                    .ok_or_else(|| {
+                        ServiceError::not_found(&crate::tr!("error.report.not_found"))
+                    })?;
                 crate::service::sys_audit_change_service::audit_update(
                     txn,
                     "sys_report",
@@ -1053,17 +1154,53 @@ impl SysReportService {
 
         // b468：改 receive_email / cron = 改"数据定期发到哪里、多久发一次"。
         // 这是数据外流通道的核心参数。新增事务。
+        // b566：与报表定义同尺——update_time 快照 CAS + del_flag!='2' + 影响行数校验，
+        // 防止并发删除后改写已删订阅/写 UPDATE 审计，或并发编辑静默覆盖先写者。
+        let sid = dto.sub_id;
+        let snapshot_update_time = before_sub.update_time;
         let db = self.sub_repo.base().db().clone();
-        let repo = self.sub_repo.clone();
         let operator_owned = operator.to_string();
         let model = db
             .transaction::<_, SysReportSubModel, ServiceError>(|txn| {
-                let repo = repo.clone();
                 let am = am.clone();
                 let before = before_sub.clone();
                 let operator_owned = operator_owned.clone();
                 Box::pin(async move {
-                    let saved = repo.base().update_conn(txn, am).await?;
+                    let mut upd = crate::entity::sys_report_sub::Entity::update_many()
+                        .set(am)
+                        .filter(crate::entity::sys_report_sub::Column::SubId.eq(sid))
+                        .filter(crate::entity::sys_report_sub::Column::DelFlag.ne("2"));
+                    upd = match snapshot_update_time {
+                        Some(t) => {
+                            upd.filter(crate::entity::sys_report_sub::Column::UpdateTime.eq(t))
+                        }
+                        None => {
+                            upd.filter(crate::entity::sys_report_sub::Column::UpdateTime.is_null())
+                        }
+                    };
+                    let changed = upd.exec(txn).await?;
+                    if changed.rows_affected != 1 {
+                        let alive = crate::entity::sys_report_sub::Entity::find_by_id(sid)
+                            .filter(crate::entity::sys_report_sub::Column::DelFlag.ne("2"))
+                            .one(txn)
+                            .await?
+                            .is_some();
+                        if !alive {
+                            return Err(ServiceError::not_found(&crate::tr!(
+                                "error.report_sub.not_found"
+                            )));
+                        }
+                        return Err(ServiceError::conflict(&crate::tr!(
+                            "error.report_sub.conflict"
+                        )));
+                    }
+                    let saved = crate::entity::sys_report_sub::Entity::find_by_id(sid)
+                        .filter(crate::entity::sys_report_sub::Column::DelFlag.ne("2"))
+                        .one(txn)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.report_sub.not_found"))
+                        })?;
                     crate::service::sys_audit_change_service::audit_update(
                         txn,
                         "sys_report_sub",
@@ -1119,18 +1256,54 @@ impl SysReportService {
         }
         // b468：删订阅 ⇒ 停止"定期把报表发出去"。逐行留痕，快照用已取回的 existing。
         // 新增事务（原实现直接 soft_delete_by_ids，无事务）。
+        // b566：逐行 update_time 快照 CAS + del_flag!='2' + 影响行数校验，防止并发双删
+        // 重复清行/重复写 DELETE 审计，或并发编辑刚提交后仍用陈旧快照删除。
         let db = self.sub_repo.base().db().clone();
-        let repo = self.sub_repo.clone();
         let existing_for_audit = existing.clone();
-        let ids_for_tx = sub_ids.clone();
+        let now = crate::common::datetime::now_naive();
         db.transaction::<_, (), ServiceError>(|txn| {
             // b474：操作人带进闭包
             let operator_name = operator_name.to_string();
-            let repo = repo.clone();
             let existing = existing_for_audit.clone();
-            let ids = ids_for_tx.clone();
             Box::pin(async move {
-                repo.soft_delete_by_ids_conn(txn, &ids).await?;
+                for sub_row in &existing {
+                    let mut upd = crate::entity::sys_report_sub::Entity::update_many()
+                        .col_expr(
+                            crate::entity::sys_report_sub::Column::DelFlag,
+                            sea_orm::sea_query::Expr::value("2"),
+                        )
+                        .col_expr(
+                            crate::entity::sys_report_sub::Column::UpdateTime,
+                            sea_orm::sea_query::Expr::value(Some(now)),
+                        )
+                        .filter(crate::entity::sys_report_sub::Column::SubId.eq(sub_row.sub_id))
+                        .filter(crate::entity::sys_report_sub::Column::DelFlag.ne("2"));
+                    upd = match sub_row.update_time {
+                        Some(t) => {
+                            upd.filter(crate::entity::sys_report_sub::Column::UpdateTime.eq(t))
+                        }
+                        None => {
+                            upd.filter(crate::entity::sys_report_sub::Column::UpdateTime.is_null())
+                        }
+                    };
+                    let changed = upd.exec(txn).await?;
+                    if changed.rows_affected != 1 {
+                        let alive =
+                            crate::entity::sys_report_sub::Entity::find_by_id(sub_row.sub_id)
+                                .filter(crate::entity::sys_report_sub::Column::DelFlag.ne("2"))
+                                .one(txn)
+                                .await?
+                                .is_some();
+                        if !alive {
+                            return Err(ServiceError::not_found(&crate::tr!(
+                                "error.report_sub.not_found"
+                            )));
+                        }
+                        return Err(ServiceError::conflict(&crate::tr!(
+                            "error.report_sub.conflict"
+                        )));
+                    }
+                }
                 for sub_row in &existing {
                     crate::service::sys_audit_change_service::audit_delete(
                         txn,
@@ -1172,24 +1345,67 @@ impl SysReportService {
             return Ok(());
         }
         // b474：启停决定该订阅还会不会被调度器扫到并推送出去。
-        // 此前这里**完全没有审计调用**，与同文件 change_report_status 的留痕口径不一致。
+        // b566：改为 update_time 快照 CAS + del_flag!='2' + 影响行数校验，回读库内真值写审计；
+        // 并发双停/启停互竞时后到者 409，删除后操作 404，避免改写已删订阅或审计交错。
         let before = existing.clone();
-        let mut am: SysReportSubActiveModel = existing.into();
-        am.status = Set(dto.status);
-        am.update_time = Set(Some(now_naive()));
+        let sid = dto.sub_id;
+        let status = dto.status;
+        let snapshot_update_time = before.update_time;
+        let now = now_naive();
+        let operator_owned = operator_name.to_string();
         let db = self.report_repo.base().db().clone();
-        let repo = self.sub_repo.clone();
         db.transaction::<_, (), ServiceError>(|txn| {
             // b474：操作人带进闭包
             let operator_name = operator_name.to_string();
-            let repo = repo.clone();
             let before = before.clone();
+            let status = status.clone();
             Box::pin(async move {
-                let after = repo.base().update_conn(txn, am).await?;
+                let mut upd = crate::entity::sys_report_sub::Entity::update_many()
+                    .col_expr(
+                        crate::entity::sys_report_sub::Column::Status,
+                        sea_orm::sea_query::Expr::value(status),
+                    )
+                    .col_expr(
+                        crate::entity::sys_report_sub::Column::UpdateBy,
+                        sea_orm::sea_query::Expr::value(Some(operator_owned)),
+                    )
+                    .col_expr(
+                        crate::entity::sys_report_sub::Column::UpdateTime,
+                        sea_orm::sea_query::Expr::value(Some(now)),
+                    )
+                    .filter(crate::entity::sys_report_sub::Column::SubId.eq(sid))
+                    .filter(crate::entity::sys_report_sub::Column::DelFlag.ne("2"));
+                upd = match snapshot_update_time {
+                    Some(t) => upd.filter(crate::entity::sys_report_sub::Column::UpdateTime.eq(t)),
+                    None => upd.filter(crate::entity::sys_report_sub::Column::UpdateTime.is_null()),
+                };
+                let changed = upd.exec(txn).await?;
+                if changed.rows_affected != 1 {
+                    let alive = crate::entity::sys_report_sub::Entity::find_by_id(sid)
+                        .filter(crate::entity::sys_report_sub::Column::DelFlag.ne("2"))
+                        .one(txn)
+                        .await?
+                        .is_some();
+                    if !alive {
+                        return Err(ServiceError::not_found(&crate::tr!(
+                            "error.report_sub.not_found"
+                        )));
+                    }
+                    return Err(ServiceError::conflict(&crate::tr!(
+                        "error.report_sub.conflict"
+                    )));
+                }
+                let after = crate::entity::sys_report_sub::Entity::find_by_id(sid)
+                    .filter(crate::entity::sys_report_sub::Column::DelFlag.ne("2"))
+                    .one(txn)
+                    .await?
+                    .ok_or_else(|| {
+                        ServiceError::not_found(&crate::tr!("error.report_sub.not_found"))
+                    })?;
                 crate::service::sys_audit_change_service::audit_update(
                     txn,
                     "sys_report_sub",
-                    &after.sub_id.to_string(),
+                    &sid.to_string(),
                     &before,
                     &after,
                     operator_user_id,
@@ -2472,6 +2688,198 @@ mod tests {
         // 双向：白名单校验对未知值本身必须报错（判据不是只靠文本）
         assert!(validate_report_type("bogus").is_err());
         assert!(validate_report_type("custom").is_ok());
+    }
+
+    /// b566 形状锁：报表定义/订阅的编辑、启停、删除都必须在事务内用 update_time 快照 CAS
+    /// （含存量 NULL）+ 存活条件 + 影响行数校验，禁止回退到按主键无条件覆盖/批量无校验软删。
+    #[test]
+    fn report_and_sub_writes_use_cas_and_verify_affected_rows() {
+        let raw = include_str!("sys_report_service.rs");
+        let prod = raw.split("#[cfg(test)]").next().unwrap_or(raw);
+        let slice = |start: &str, end: &str| -> &str {
+            let a = prod
+                .find(start)
+                .unwrap_or_else(|| panic!("缺少生产方法起点 {start}"));
+            let b = prod[a..]
+                .find(end)
+                .unwrap_or_else(|| panic!("缺少生产方法边界 {end}"))
+                + a;
+            &prod[a..b]
+        };
+        let edit_report = slice("pub async fn edit_report(", "/// 批量删除报表定义");
+        assert!(
+            edit_report.contains("set(am)")
+                && edit_report.contains("ReportId.eq(rid)")
+                && edit_report.contains("DelFlag.ne(\"2\")")
+                && edit_report.contains("snapshot_update_time")
+                && edit_report.contains("UpdateTime.eq(t)")
+                && edit_report.contains("UpdateTime.is_null()")
+                && edit_report.contains("changed.rows_affected != 1")
+                && edit_report.contains("error.report.conflict")
+                && !edit_report.contains(".update_conn(txn, am)"),
+            "edit_report 必须走 update_time CAS + 存活条件 + 影响行数校验"
+        );
+        let change_report = slice("pub async fn change_report_status(", "/// 校验 config");
+        assert!(
+            change_report.contains("ReportId.eq(rid)")
+                && change_report.contains("DelFlag.ne(\"2\")")
+                && change_report.contains("snapshot_update_time")
+                && change_report.contains("UpdateTime.eq(t)")
+                && change_report.contains("UpdateTime.is_null()")
+                && change_report.contains("changed.rows_affected != 1")
+                && change_report.contains("error.report.conflict")
+                && !change_report.contains("update_status_conn(txn"),
+            "change_report_status 必须 CAS 并校验影响行数"
+        );
+        let delete_report = slice("pub async fn delete_report(", "/// 报表启停");
+        assert!(
+            delete_report.contains("DelFlag.ne(\"2\")")
+                && delete_report.contains("snapshot_update_time")
+                && delete_report.contains("UpdateTime.eq(t)")
+                && delete_report.contains("UpdateTime.is_null()")
+                && delete_report.contains("changed.rows_affected != 1")
+                && delete_report.contains("error.report.conflict"),
+            "delete_report 逐行认领必须带快照 CAS/存活条件/影响行数"
+        );
+        let edit_sub = slice("pub async fn edit_sub(", "/// 批量删除订阅");
+        assert!(
+            edit_sub.contains("set(am)")
+                && edit_sub.contains("SubId.eq(sid)")
+                && edit_sub.contains("DelFlag.ne(\"2\")")
+                && edit_sub.contains("snapshot_update_time")
+                && edit_sub.contains("UpdateTime.eq(t)")
+                && edit_sub.contains("UpdateTime.is_null()")
+                && edit_sub.contains("changed.rows_affected != 1")
+                && edit_sub.contains("error.report_sub.conflict")
+                && !edit_sub.contains(".update_conn(txn, am)"),
+            "edit_sub 必须走 update_time CAS + 存活条件 + 影响行数校验"
+        );
+        let delete_sub = slice("pub async fn delete_sub(", "/// 订阅启停");
+        assert!(
+            delete_sub.contains("SubId.eq(sub_row.sub_id)")
+                && delete_sub.contains("DelFlag.ne(\"2\")")
+                && delete_sub.contains("match sub_row.update_time")
+                && delete_sub.contains("UpdateTime.eq(t)")
+                && delete_sub.contains("UpdateTime.is_null()")
+                && delete_sub.contains("changed.rows_affected != 1")
+                && delete_sub.contains("error.report_sub.conflict")
+                && !delete_sub.contains("soft_delete_by_ids_conn"),
+            "delete_sub 逐行认领必须带快照 CAS/存活条件/影响行数，禁回退批量无校验软删"
+        );
+        let change_sub = slice("pub async fn change_sub_status(", "/// 校验订阅");
+        assert!(
+            change_sub.contains("SubId.eq(sid)")
+                && change_sub.contains("DelFlag.ne(\"2\")")
+                && change_sub.contains("snapshot_update_time")
+                && change_sub.contains("UpdateTime.eq(t)")
+                && change_sub.contains("UpdateTime.is_null()")
+                && change_sub.contains("changed.rows_affected != 1")
+                && change_sub.contains("error.report_sub.conflict")
+                && !change_sub.contains(".update_conn(txn, am)"),
+            "change_sub_status 必须 CAS 并校验影响行数"
+        );
+    }
+
+    /// b566 真迁移库回归：重复删除报表/订阅返回 404 且各自只留一条 DELETE 审计。
+    #[tokio::test]
+    async fn report_and_sub_delete_emit_single_audit_under_repeat_delete() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let content = std::fs::read_to_string("config/config.toml.example")
+            .expect("入库模板 config/config.toml.example 必须存在");
+        let settings: Settings = toml::from_str(&content).expect("示例配置应可反序列化");
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysReportService::new(db.clone(), Arc::new(settings), store);
+
+        let report = svc
+            .add_report(
+                ReportAddDto {
+                    report_code: "b566_report".into(),
+                    report_name: "b566报表".into(),
+                    report_type: "custom".into(),
+                    config: r#"{"k":"v"}"#.into(),
+                    status: Some("0".into()),
+                    remark: None,
+                },
+                "b566_tester",
+                0,
+            )
+            .await
+            .expect("新建报表定义");
+        svc.delete_report(vec![report.report_id], 0, Some(1), "b566_tester")
+            .await
+            .expect("首次删除报表");
+        let again = svc
+            .delete_report(vec![report.report_id], 0, Some(1), "b566_tester")
+            .await
+            .expect_err("重复删除报表必须 404");
+        assert_eq!(again.code, 404, "重复删除不得静默成功");
+        let report_deletes = crate::entity::sys_audit_change::Entity::find()
+            .filter(crate::entity::sys_audit_change::Column::TableName.eq("sys_report"))
+            .filter(crate::entity::sys_audit_change::Column::RowPk.eq(report.report_id.to_string()))
+            .filter(
+                crate::entity::sys_audit_change::Column::Action
+                    .eq(crate::service::sys_audit_change_service::ACTION_DELETE),
+            )
+            .count(&db)
+            .await
+            .expect("统计报表 DELETE 审计");
+        assert_eq!(report_deletes, 1, "一张报表只能留下一条 DELETE 审计");
+
+        let report2 = svc
+            .add_report(
+                ReportAddDto {
+                    report_code: "b566_report_sub".into(),
+                    report_name: "b566报表订阅宿主".into(),
+                    report_type: "custom".into(),
+                    config: r#"{"k":"v"}"#.into(),
+                    status: Some("0".into()),
+                    remark: None,
+                },
+                "b566_tester",
+                0,
+            )
+            .await
+            .expect("新建第二张报表");
+        let sub = svc
+            .add_sub(
+                SubAddDto {
+                    report_id: report2.report_id,
+                    sub_name: "b566订阅".into(),
+                    cron: "0 0 0 * * ?".into(),
+                    push_email: "1".into(),
+                    receive_email: Some("b566@example.com".into()),
+                    push_sys_msg: "0".into(),
+                    receive_user_ids: None,
+                    status: Some("0".into()),
+                    remark: None,
+                },
+                "b566_tester",
+                0,
+            )
+            .await
+            .expect("新建报表订阅");
+        svc.delete_sub(vec![sub.sub_id], 0, Some(1), "b566_tester")
+            .await
+            .expect("首次删除订阅");
+        let again_sub = svc
+            .delete_sub(vec![sub.sub_id], 0, Some(1), "b566_tester")
+            .await
+            .expect_err("重复删除订阅必须 404");
+        assert_eq!(again_sub.code, 404, "重复删除订阅不得静默成功");
+        let sub_deletes = crate::entity::sys_audit_change::Entity::find()
+            .filter(crate::entity::sys_audit_change::Column::TableName.eq("sys_report_sub"))
+            .filter(crate::entity::sys_audit_change::Column::RowPk.eq(sub.sub_id.to_string()))
+            .filter(
+                crate::entity::sys_audit_change::Column::Action
+                    .eq(crate::service::sys_audit_change_service::ACTION_DELETE),
+            )
+            .count(&db)
+            .await
+            .expect("统计订阅 DELETE 审计");
+        assert_eq!(sub_deletes, 1, "一条订阅只能留下一条 DELETE 审计");
     }
 
     /// b561：编辑报表定义不得改写 create_by（此前每次编辑都覆盖为当前操作人，

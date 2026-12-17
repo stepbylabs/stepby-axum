@@ -547,6 +547,7 @@ error:
   report:
     id_empty: Report ID must not be empty
     not_found: Report does not exist
+    conflict: The report was modified or deleted by another operation; please refresh and retry
     code_duplicate: "Report code「%{code}」already exists"
     type_invalid: "Invalid report type, only login_stats / user_stats / msg_stats / custom are supported, current value: %{value}"
     config_json_invalid: Report config must be a valid JSON
@@ -581,6 +582,7 @@ error:
   report_sub:
     id_empty: Subscription ID must not be empty
     not_found: Subscription does not exist
+    conflict: The subscription was modified or deleted by another operation; please refresh and retry
     report_not_found: Referenced report does not exist
     cron_invalid: Invalid cron expression (must be 6 fields, including seconds)
     push_channel_none: At least one push channel must be enabled (email or site message)

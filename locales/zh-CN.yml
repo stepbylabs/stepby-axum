@@ -546,6 +546,7 @@ error:
   report:
     id_empty: 报表 ID 不能为空
     not_found: 报表不存在
+    conflict: 报表已被其他操作修改或删除，请刷新后重试
     code_duplicate: "报表编码「%{code}」已存在"
     type_invalid: "报表类型不合法，仅支持 login_stats / user_stats / msg_stats / custom，当前值: %{value}"
     config_json_invalid: 报表配置 config 必须是合法 JSON
@@ -580,6 +581,7 @@ error:
   report_sub:
     id_empty: 订阅 ID 不能为空
     not_found: 订阅不存在
+    conflict: 订阅已被其他操作修改或删除，请刷新后重试
     report_not_found: 关联报表不存在
     cron_invalid: cron 表达式非法（须为 6 字段，含秒）
     push_channel_none: 至少开启一种推送渠道（邮件或站内信）
