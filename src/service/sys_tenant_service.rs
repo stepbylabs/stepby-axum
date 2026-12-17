@@ -1457,7 +1457,7 @@ impl SysTenantService {
         let dto_expire = dto.expire_time;
 
         let outcome = db
-            .transaction::<_, TenantInitOutcome, sea_orm::DbErr>(move |txn| {
+            .transaction::<_, TenantInitOutcome, ServiceError>(move |txn| {
                 async move {
                     // 1. 租户行（dept_id 待回填）
                     let tenant_am = TenantActiveModel {
@@ -1503,10 +1503,23 @@ impl SysTenantService {
                     };
                     let dept = dept_repo.base().insert_conn(txn, dept_am).await?;
 
-                    // 3. 回填租户行 dept_id
-                    let mut tenant_am: TenantActiveModel = tenant.clone().into();
-                    tenant_am.dept_id = Set(Some(dept.dept_id));
-                    tenant_repo.base().update_conn(txn, tenant_am).await?;
+                    // 3. 回填租户行 dept_id（b578：仅写目标列 + 新行快照 CAS + 影响行数校验，
+                    //    不再用整行 ActiveModel 覆盖；新行在事务提交前不可见，CAS 仍保证写入命中自身）
+                    let backfilled = update_tenant_if_snapshot_unchanged(
+                        txn,
+                        tenant.tenant_id,
+                        tenant.update_time,
+                        TenantActiveModel {
+                            dept_id: Set(Some(dept.dept_id)),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                    if backfilled != 1 {
+                        return Err(ServiceError::internal(&crate::tr!(
+                            "error.common.tx_failed"
+                        )));
+                    }
                     // 审计合规域：INSERT 变更留痕（同事务提交/回滚；after 取回填 dept_id 后的终态行）
                     let mut tenant_final: SysTenantModel = tenant.clone();
                     tenant_final.dept_id = Some(dept.dept_id);
@@ -1611,7 +1624,11 @@ impl SysTenantService {
                 }
                 .boxed()
             })
-            .await?;
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Connection(db) => ServiceError::from(db),
+                sea_orm::TransactionError::Transaction(se) => se,
+            })?;
 
         // 运行时键（新建即写入，登录/鉴权链路逐请求判定）
         self.sync_runtime_keys(outcome.tenant_id, Some(status.as_str()), dto.expire_time)
@@ -1727,88 +1744,112 @@ impl SysTenantService {
         };
 
         let now = now_naive();
-        let mut am: TenantActiveModel = tenant.clone().into();
-        am.tenant_name = Set(name.to_string());
-        if !tenant_self {
-            if let Some(pid) = next_package {
-                am.package_id = Set(pid);
-            }
-            if let Some(v) = next_account {
-                // 显式 null → 0（配额"不限"）；该列 NOT NULL，绝不写入 NULL
-                am.account_count = Set(Some(v.unwrap_or(0)));
-            }
-            if let Some(v) = next_expire {
-                am.expire_time = Set(v);
-            }
-        }
+        let tenant_update_time = tenant.update_time;
+        use crate::common::clear_fields::is_cleared;
         // 部分更新语义（2026-09-26 缺陷修复）：联系信息未传时保持现值，而非置 NULL。
         // 批次 4 补"显式清空"：`clearFields` 声明的字段才写 NULL（否则这条路被永久堵死）。
-        use crate::common::clear_fields::is_cleared;
-        am.contact_name = Set(if is_cleared(&clears, "contactName") {
-            None
-        } else {
-            dto.contact_name
-                .clone()
-                .or_else(|| tenant.contact_name.clone())
-        });
-        am.contact_phone = Set(if is_cleared(&clears, "contactPhone") {
-            None
-        } else {
-            dto.contact_phone
-                .clone()
-                .or_else(|| tenant.contact_phone.clone())
-        });
-        am.contact_email = Set(if is_cleared(&clears, "contactEmail") {
-            None
-        } else {
-            dto.contact_email
-                .clone()
-                .or_else(|| tenant.contact_email.clone())
-        });
-        am.remark = Set(dto.remark.clone());
-        am.update_by = Set(Some(operator.to_string()));
-        am.update_time = Set(Some(now));
+        // b578：只显式写本次要改的列 + 快照 CAS，禁止整行 ActiveModel 覆盖并发写入。
+        let tenant_am = TenantActiveModel {
+            tenant_name: Set(name.to_string()),
+            package_id: if !tenant_self {
+                match next_package {
+                    Some(pid) => Set(pid),
+                    None => NotSet,
+                }
+            } else {
+                NotSet
+            },
+            account_count: if !tenant_self {
+                match next_account {
+                    // 显式 null → 0（配额"不限"）；该列 NOT NULL，绝不写入 NULL
+                    Some(v) => Set(Some(v.unwrap_or(0))),
+                    None => NotSet,
+                }
+            } else {
+                NotSet
+            },
+            expire_time: if !tenant_self {
+                match next_expire {
+                    Some(v) => Set(v),
+                    None => NotSet,
+                }
+            } else {
+                NotSet
+            },
+            contact_name: Set(if is_cleared(&clears, "contactName") {
+                None
+            } else {
+                dto.contact_name
+                    .clone()
+                    .or_else(|| tenant.contact_name.clone())
+            }),
+            contact_phone: Set(if is_cleared(&clears, "contactPhone") {
+                None
+            } else {
+                dto.contact_phone
+                    .clone()
+                    .or_else(|| tenant.contact_phone.clone())
+            }),
+            contact_email: Set(if is_cleared(&clears, "contactEmail") {
+                None
+            } else {
+                dto.contact_email
+                    .clone()
+                    .or_else(|| tenant.contact_email.clone())
+            }),
+            remark: Set(dto.remark.clone()),
+            update_by: Set(Some(operator.to_string())),
+            update_time: Set(Some(now)),
+            ..Default::default()
+        };
         // 审计合规域：变更前快照（tenant 此前为 clone().into()，本行仍持有完整改前行）
         let before_snapshot = crate::common::audit_snapshot::snapshot_or_null(&tenant, "edit");
         // 事务：租户行更新 + 审计留痕 + 根部门同步原子化
         // （根部门同步原在事务外独立写，存在"租户行已提交、根部门同步失败"的
         //   不一致窗口——本轮一并修复并接入审计留痕）
-        let tenant_repo = self.tenant_repo.clone();
         let dept_repo = self.dept_repo.clone();
         let operator_owned = operator.to_string();
-        // 根部门同步预计算（事务外只读：查部门 + before 快照 + ActiveModel 组装；
-        // dept 不存在或租户未挂载根部门时为 None，跳过同步）
-        let dept_sync: Option<(serde_json::Value, sys_dept::ActiveModel)> = match tenant.dept_id {
+        // 根部门同步预计算（事务外只读：查活跃部门 + before 快照 + 显式列 ActiveModel +
+        // 取 update_time 快照；dept 不存在或租户未挂载根部门时为 None，跳过同步）。
+        // b578：事务内以 update_time 快照 CAS + 存活过滤落笔，防并发改/删被陈旧快照覆盖。
+        let dept_sync: Option<(
+            i64,
+            Option<NaiveDateTime>,
+            serde_json::Value,
+            sys_dept::ActiveModel,
+        )> = match tenant.dept_id {
             Some(dept_id) => {
-                let dept = self.dept_repo.base().find_by_id(dept_id).await?;
+                let dept = self.dept_repo.find_active_by_id(dept_id).await?;
                 dept.map(|dept| {
                     let before = crate::common::audit_snapshot::snapshot_or_null(&dept, "edit");
                     let (existing_leader, existing_phone, existing_email) =
                         (dept.leader.clone(), dept.phone.clone(), dept.email.clone());
-                    let mut dam: sys_dept::ActiveModel = dept.into();
-                    dam.dept_name = Set(name.to_string());
-                    // 同口径：未传保持现值；显式 `clearFields: ["leader"/"phone"/"email"]` 才写 NULL
-                    dam.leader = Set(if is_cleared(&clears, "leader") {
-                        None
-                    } else {
-                        dto.leader.clone().or(existing_leader)
-                    });
-                    dam.phone = Set(if is_cleared(&clears, "phone") {
-                        None
-                    } else {
-                        dto.phone.clone().or(existing_phone)
-                    });
-                    dam.email = Set(if is_cleared(&clears, "email") {
-                        None
-                    } else {
-                        dto.email.clone().or(existing_email)
-                    });
+                    let mut dam = sys_dept::ActiveModel {
+                        dept_name: Set(name.to_string()),
+                        // 同口径：未传保持现值；显式 `clearFields: ["leader"/"phone"/"email"]` 才写 NULL
+                        leader: Set(if is_cleared(&clears, "leader") {
+                            None
+                        } else {
+                            dto.leader.clone().or(existing_leader)
+                        }),
+                        phone: Set(if is_cleared(&clears, "phone") {
+                            None
+                        } else {
+                            dto.phone.clone().or(existing_phone)
+                        }),
+                        email: Set(if is_cleared(&clears, "email") {
+                            None
+                        } else {
+                            dto.email.clone().or(existing_email)
+                        }),
+                        update_by: Set(Some(operator.to_string())),
+                        update_time: Set(Some(now)),
+                        ..Default::default()
+                    };
                     if let Some(order) = dto.order_num {
                         dam.order_num = Set(Some(order));
                     }
-                    dam.update_by = Set(Some(operator.to_string()));
-                    dam.update_time = Set(Some(now));
-                    (before, dam)
+                    (dept_id, dept.update_time, before, dam)
                 })
             }
             None => None,
@@ -1818,17 +1859,44 @@ impl SysTenantService {
         // 的半应用态（旧实现先提交再收敛，收敛报错后管理端看到的是"编辑失败"但套餐已变）。
         let removed_menus = self
             .db()
-            .transaction::<_, u64, sea_orm::DbErr>(|txn| {
-                let tenant_repo = tenant_repo.clone();
+            .transaction::<_, u64, ServiceError>(|txn| {
                 let dept_repo = dept_repo.clone();
-                let am = am;
+                let tenant_am = tenant_am;
                 let before_snapshot = before_snapshot.clone();
                 let operator = operator_owned.clone();
                 let dept_sync = dept_sync;
                 let new_package = new_package.clone();
                 let tid = dto.tenant_id;
                 Box::pin(async move {
-                    let model = tenant_repo.base().update_conn(txn, am).await?;
+                    // 租户行按 update_time 快照 CAS + 存活过滤落笔：并发编辑/启停/删除
+                    // 只要已推进 update_time，陈旧请求必须落败并给出 409/404，绝不覆盖对方。
+                    let changed = update_tenant_if_snapshot_unchanged(
+                        txn,
+                        tid,
+                        tenant_update_time,
+                        tenant_am,
+                    )
+                    .await?;
+                    if changed != 1 {
+                        let latest = SysTenant::find()
+                            .filter(TenantColumn::TenantId.eq(tid))
+                            .filter(TenantColumn::DelFlag.eq("0"))
+                            .one(txn)
+                            .await?;
+                        return Err(if latest.is_some() {
+                            ServiceError::conflict(&crate::tr!("error.tenant.conflict"))
+                        } else {
+                            ServiceError::not_found(&crate::tr!("error.tenant.not_found"))
+                        });
+                    }
+                    let model = SysTenant::find()
+                        .filter(TenantColumn::TenantId.eq(tid))
+                        .filter(TenantColumn::DelFlag.eq("0"))
+                        .one(txn)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.tenant.not_found"))
+                        })?;
                     // 审计合规域：UPDATE 变更留痕（同事务提交/回滚）
                     crate::service::sys_audit_change_service::audit_update(
                         txn,
@@ -1841,29 +1909,55 @@ impl SysTenantService {
                     )
                     .await?;
                     // 根部门同步（与租户行同提交/回滚）+ sys_dept 审计留痕
-                    if let Some((dept_before, dam)) = dept_sync {
-                        let updated_dept = dept_repo.base().update_conn(txn, dam).await?;
-                        crate::service::sys_audit_change_service::audit_update(
-                            txn,
-                            "sys_dept",
-                            &updated_dept.dept_id.to_string(),
-                            &dept_before,
-                            &updated_dept,
-                            None,
-                            Some(operator.as_str()),
-                        )
-                        .await?;
+                    if let Some((dept_id, dept_update_time, dept_before, dam)) = dept_sync {
+                        let changed =
+                            update_dept_if_snapshot_unchanged(txn, dept_id, dept_update_time, dam)
+                                .await?;
+                        if changed != 1 {
+                            let latest = dept_repo.find_active_by_id_conn(txn, dept_id).await?;
+                            if latest.is_some() {
+                                return Err(ServiceError::conflict(&crate::tr!(
+                                    "error.tenant.dept_conflict"
+                                )));
+                            }
+                            // 根部门已被并发删除：与预读时不存在一致，跳过同步且不留审计。
+                        } else {
+                            let updated_dept = dept_repo
+                                .find_active_by_id_conn(txn, dept_id)
+                                .await?
+                                .ok_or_else(|| {
+                                    ServiceError::conflict(&crate::tr!(
+                                        "error.tenant.dept_conflict"
+                                    ))
+                                })?;
+                            crate::service::sys_audit_change_service::audit_update(
+                                txn,
+                                "sys_dept",
+                                &updated_dept.dept_id.to_string(),
+                                &dept_before,
+                                &updated_dept,
+                                None,
+                                Some(operator.as_str()),
+                            )
+                            .await?;
+                        }
                     }
                     // 套餐收敛（改小套餐后必须收敛该租户角色授权，否则残留越权菜单，
                     // §27.6 生效点③）。审计口径不变：converge 为套餐变更从属动作，
                     // sys_tenant UPDATE 留痕已含 packageId 变更，授权明细不再重复留痕。
                     match new_package.as_ref() {
-                        Some(pkg) => converge_tenant_role_menus_conn(txn, tid, pkg).await,
+                        Some(pkg) => converge_tenant_role_menus_conn(txn, tid, pkg)
+                            .await
+                            .map_err(ServiceError::from),
                         None => Ok(0),
                     }
                 })
             })
-            .await?;
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Connection(db) => ServiceError::from(db),
+                sea_orm::TransactionError::Transaction(se) => se,
+            })?;
 
         // 授权行被删 ⇒ `perm:user:*` 缓存必须在 TTL 之前失效，否则最多 5 分钟窗口内
         // 用户仍持旧 perms。放在提交之后：回滚时授权未变，不应提前清缓存。
@@ -2030,23 +2124,26 @@ impl SysTenantService {
             )));
         }
         let now = now_naive();
-        let mut am: TenantActiveModel = tenant.clone().into();
-        am.del_flag = Set(Some("2".to_string()));
-        am.tenant_code = Set(crate::common::soft_delete_key::freed_key(
-            &tenant.tenant_code,
-            tenant.tenant_id,
-            64,
-        ));
-        am.status = Set(Some(TENANT_STATUS_DISABLED.to_string()));
-        am.update_by = Set(Some(operator.to_string()));
-        am.update_time = Set(Some(now));
+        let tenant_update_time = tenant.update_time;
+        // b578：只写软删/让位/停用/审计列，事务内按 update_time 快照 CAS 认领。
+        let tenant_am = TenantActiveModel {
+            del_flag: Set(Some("2".to_string())),
+            tenant_code: Set(crate::common::soft_delete_key::freed_key(
+                &tenant.tenant_code,
+                tenant.tenant_id,
+                64,
+            )),
+            status: Set(Some(TENANT_STATUS_DISABLED.to_string())),
+            update_by: Set(Some(operator.to_string())),
+            update_time: Set(Some(now)),
+            ..Default::default()
+        };
 
         // 单事务包络（与 delete_user 原子事务模式一致）：租户行 + 部门树 + 角色 +
         // 域名 + 租户自建菜单，任一失败整体回滚，避免部分级联的部分成功状态。
         // 返回角色软删行数仅用于日志。
         // 审计合规域：变更前快照（tenant 此后仍被引用，快照独立持有改前行状态）
         let before_snapshot = crate::common::audit_snapshot::snapshot_or_null(&tenant, "remove");
-        let tenant_repo = self.tenant_repo.clone();
         let tid = tenant_id;
         let operator_name = operator.to_string();
         let roles = self
@@ -2070,8 +2167,27 @@ impl SysTenantService {
                             count = live_users
                         )));
                     }
-                    // ① 租户行软删（回收站语义）
-                    tenant_repo.base().update_conn(txn, am).await?;
+                    // ① 租户行软删（回收站语义）：快照 CAS 认领；落败重读区分并发编辑/启停（409）
+                    //    与已被其他删除请求删掉（404），避免覆盖他人刚提交的修改或双删双审计。
+                    let changed = update_tenant_if_snapshot_unchanged(
+                        txn,
+                        tid,
+                        tenant_update_time,
+                        tenant_am,
+                    )
+                    .await?;
+                    if changed != 1 {
+                        let latest = SysTenant::find()
+                            .filter(TenantColumn::TenantId.eq(tid))
+                            .one(txn)
+                            .await?;
+                        return Err(match latest {
+                            Some(row) if row.del_flag.as_deref() == Some("0") => {
+                                ServiceError::conflict(&crate::tr!("error.tenant.conflict"))
+                            }
+                            _ => ServiceError::not_found(&crate::tr!("error.tenant.not_found")),
+                        });
+                    }
                     // 审计合规域：DELETE 变更留痕（同事务提交/回滚）
                     crate::service::sys_audit_change_service::audit_delete(
                         txn,
@@ -2220,22 +2336,44 @@ impl SysTenantService {
             _ => restored_code.clone(),
         };
         let now = now_naive();
-        let mut am: TenantActiveModel = tenant.clone().into();
-        am.tenant_code = Set(final_code.clone());
-        am.del_flag = Set(Some("0".to_string()));
-        am.status = Set(Some(TENANT_STATUS_DISABLED.to_string()));
-        am.update_by = Set(Some(operator.to_string()));
-        am.update_time = Set(Some(now));
+        let tenant_update_time = tenant.update_time;
+        // b578：只写恢复相关列；事务内仅命中仍处回收站且 update_time 未变的行。
+        let tenant_am = TenantActiveModel {
+            tenant_code: Set(final_code.clone()),
+            del_flag: Set(Some("0".to_string())),
+            status: Set(Some(TENANT_STATUS_DISABLED.to_string())),
+            update_by: Set(Some(operator.to_string())),
+            update_time: Set(Some(now)),
+            ..Default::default()
+        };
         // §5.35（S-A-1）：五步恢复操作（租户行/组织树/角色/域名/自建菜单）包进
         // 同一事务——此前非事务，部分失败会留"租户已恢复但其余仍软删"的半恢复态
         // 且无整体回滚。缓存失效与运行时键同步在事务提交后执行（失败回滚不污染缓存）。
         let operator_name = operator.to_string();
-        let tenant_repo = self.tenant_repo.clone();
         let tenant_row = self
             .db()
-            .transaction::<_, u64, sea_orm::DbErr>(|txn| {
+            .transaction::<_, u64, ServiceError>(|txn| {
                 Box::pin(async move {
-                    tenant_repo.base().update_conn(txn, am).await?;
+                    let changed = update_tenant_deleted_if_snapshot_unchanged(
+                        txn,
+                        tenant_id,
+                        tenant_update_time,
+                        tenant_am,
+                    )
+                    .await?;
+                    if changed != 1 {
+                        let latest = SysTenant::find()
+                            .filter(TenantColumn::TenantId.eq(tenant_id))
+                            .one(txn)
+                            .await?;
+                        return Err(match latest {
+                            Some(row) if row.del_flag.as_deref() != Some("2") => {
+                                ServiceError::bad_request(&crate::tr!("error.tenant.not_deleted"))
+                            }
+                            Some(_) => ServiceError::conflict(&crate::tr!("error.tenant.conflict")),
+                            None => ServiceError::not_found(&crate::tr!("error.tenant.not_found")),
+                        });
+                    }
 
                     let dam: sys_dept::ActiveModel = sys_dept::ActiveModel {
                         del_flag: Set(Some("0".to_string())),
@@ -2295,7 +2433,10 @@ impl SysTenantService {
                 })
             })
             .await
-            .map_err(|e| ServiceError::internal("租户恢复事务失败").with_source(e))?;
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Connection(db) => ServiceError::from(db),
+                sea_orm::TransactionError::Transaction(se) => se,
+            })?;
 
         // 域名链路：短码变化，失效 tenant:code 缓存（旧码 / 恢复码 / 最终码）
         self.invalidate_code_cache(&tenant.tenant_code).await;
@@ -3338,6 +3479,69 @@ fn generate_init_password() -> String {
     out
 }
 
+/// b578：租户在册行快照 CAS —— 仅当 `del_flag='0'` 且 `update_time` 与读取时一致才落笔。
+///
+/// 用条件 UPDATE（显式列 + 影响行数）取代"读旧快照 → `update_conn` 整行覆盖"：
+/// 并发编辑/启停/删除任一先提交都会推进 `update_time`（或改 `del_flag`），陈旧请求
+/// 落败后由调用方重读区分 409 冲突 / 404 已删，避免静默覆盖或改写已删行。
+async fn update_tenant_if_snapshot_unchanged(
+    conn: &impl ConnectionTrait,
+    tenant_id: i64,
+    snapshot_update_time: Option<NaiveDateTime>,
+    am: TenantActiveModel,
+) -> Result<u64, DbErr> {
+    let mut query = SysTenant::update_many()
+        .set(am)
+        .filter(TenantColumn::TenantId.eq(tenant_id))
+        .filter(TenantColumn::DelFlag.eq("0"));
+    query = match snapshot_update_time {
+        Some(t) => query.filter(TenantColumn::UpdateTime.eq(t)),
+        None => query.filter(TenantColumn::UpdateTime.is_null()),
+    };
+    Ok(query.exec(conn).await?.rows_affected)
+}
+
+/// b578：回收站租户行快照 CAS —— 仅命中原 `del_flag='2'` 且 `update_time` 未变的行。
+///
+/// 防止并发恢复/改写把陈旧快照覆盖到刚被其他请求恢复或修改的行；影响行数仍由调用方裁决。
+async fn update_tenant_deleted_if_snapshot_unchanged(
+    conn: &impl ConnectionTrait,
+    tenant_id: i64,
+    snapshot_update_time: Option<NaiveDateTime>,
+    am: TenantActiveModel,
+) -> Result<u64, DbErr> {
+    let mut query = SysTenant::update_many()
+        .set(am)
+        .filter(TenantColumn::TenantId.eq(tenant_id))
+        .filter(TenantColumn::DelFlag.eq("2"));
+    query = match snapshot_update_time {
+        Some(t) => query.filter(TenantColumn::UpdateTime.eq(t)),
+        None => query.filter(TenantColumn::UpdateTime.is_null()),
+    };
+    Ok(query.exec(conn).await?.rows_affected)
+}
+
+/// b578：租户根部门同步快照 CAS —— 仅命中存活（`del_flag` NULL/'0'）且 `update_time`
+/// 与预读快照一致的部门行，防编辑租户时用陈旧快照覆盖并发部门修改或改写已删行。
+async fn update_dept_if_snapshot_unchanged(
+    conn: &impl ConnectionTrait,
+    dept_id: i64,
+    snapshot_update_time: Option<NaiveDateTime>,
+    am: sys_dept::ActiveModel,
+) -> Result<u64, DbErr> {
+    let mut query = SysDept::update_many()
+        .set(am)
+        .filter(DeptColumn::DeptId.eq(dept_id))
+        .filter(crate::common::alive::del_flag_alive_condition(
+            DeptColumn::DelFlag,
+        ));
+    query = match snapshot_update_time {
+        Some(t) => query.filter(DeptColumn::UpdateTime.eq(t)),
+        None => query.filter(DeptColumn::UpdateTime.is_null()),
+    };
+    Ok(query.exec(conn).await?.rows_affected)
+}
+
 /// 即时吊销某租户全部 PAT（`status '0' → '1'`）——**唯一实现**。
 ///
 /// 停用/删除两条主路径在**各自事务内**调用（撤权与状态变更同生共死）；`revoke_tenant_sessions`
@@ -4163,7 +4367,8 @@ mod tests {
     /// 事务外那次预检查（带人数文案的快速失败）不能当权威判据：并发建号会落在
     /// "预检 0 人"与"提交软删"之间，租户被删而用户仍活跃（孤儿数据 + 无归因）。
     /// 本锁钉三件事：① 事务错误类型是 `ServiceError`（业务 400 能从闭包出来）；
-    /// ② `live_users` 的 count 用 `txn` 连接；③ 复检在 `update_conn(txn, am)` 之前。
+    /// ② `live_users` 的 count 用 `txn` 连接；③ 复检在租户行快照 CAS 软删之前（b578 起
+    /// 落笔点为 `update_tenant_if_snapshot_unchanged(`）。
     #[test]
     fn tenant_remove_rechecks_users_inside_transaction_before_soft_delete() {
         let src = include_str!("sys_tenant_service.rs");
@@ -4182,7 +4387,9 @@ mod tests {
             .find(".count(txn)")
             .expect("复检必须用事务连接")
             + count_at;
-        let del_at = body.find("update_conn(txn, am)").expect("租户行软删");
+        let del_at = body
+            .find("update_tenant_if_snapshot_unchanged(")
+            .expect("租户行快照 CAS 软删");
         assert!(
             count_at < txn_count_at && txn_count_at < del_at,
             "复检（count(txn)）必须排在租户行软删之前"
@@ -4190,6 +4397,356 @@ mod tests {
         assert!(
             body.contains("\"error.tenant.has_users\""),
             "复检失败必须复用 has_users 文案（与事务外预检同一错误码）"
+        );
+    }
+
+    /// b578 形状锁：租户生命周期四条写路径必须用显式列 + 快照 CAS 辅助，不得回退
+    /// `update_conn` 整行覆盖；租户行/根部门落败必须带冲突裁决与对应错误文案。
+    #[test]
+    fn b578_tenant_lifecycle_writes_use_snapshot_cas_and_conflict_guards() {
+        let src = include_str!("sys_tenant_service.rs");
+        for (name, helper, conflict) in [
+            (
+                "pub async fn add",
+                "update_tenant_if_snapshot_unchanged(",
+                None,
+            ),
+            (
+                "pub async fn edit",
+                "update_tenant_if_snapshot_unchanged(",
+                Some("error.tenant.conflict"),
+            ),
+            (
+                "pub async fn remove",
+                "update_tenant_if_snapshot_unchanged(",
+                Some("error.tenant.conflict"),
+            ),
+            (
+                "pub async fn restore",
+                "update_tenant_deleted_if_snapshot_unchanged(",
+                Some("error.tenant.conflict"),
+            ),
+        ] {
+            let body = crate::common::prod_scan::fn_body(src, name)
+                .unwrap_or_else(|| panic!("形状锁输入坏了：找不到 {name}"));
+            assert!(
+                body.contains(helper),
+                "{name} 必须通过 `{helper}` 以快照 CAS 落笔"
+            );
+            assert!(
+                !body.contains("update_conn("),
+                "{name} 不得回退无条件 update_conn 整行覆盖"
+            );
+            if let Some(key) = conflict {
+                assert!(body.contains(key), "{name} 落败必须给出 `{key}` 冲突裁决");
+            }
+        }
+        let edit = crate::common::prod_scan::fn_body(src, "pub async fn edit").expect("edit");
+        assert!(
+            edit.contains("update_dept_if_snapshot_unchanged(")
+                && edit.contains("error.tenant.dept_conflict"),
+            "edit 根部门同步必须快照 CAS 且落败给 dept_conflict"
+        );
+        assert!(
+            edit.contains(".transaction::<_, u64, ServiceError>(")
+                && src.contains(".transaction::<_, u64, ServiceError>("),
+            "edit/restore 事务必须携带 ServiceError 才能把 409/404/400 带出"
+        );
+        let helpers = [
+            "async fn update_tenant_if_snapshot_unchanged",
+            "async fn update_tenant_deleted_if_snapshot_unchanged",
+            "async fn update_dept_if_snapshot_unchanged",
+        ];
+        for name in helpers {
+            let body = crate::common::prod_scan::fn_body(src, name)
+                .unwrap_or_else(|| panic!("找不到 CAS 辅助 {name}"));
+            assert!(
+                body.contains("UpdateTime.eq(") && body.contains("UpdateTime.is_null()"),
+                "{name} 必须同时支持有值/null 两种 update_time 快照"
+            );
+            assert!(
+                body.contains("rows_affected"),
+                "{name} 必须回传影响行数供调用方裁决"
+            );
+        }
+        let zh = include_str!("../../locales/zh-CN.yml");
+        let en = include_str!("../../locales/en-US.yml");
+        assert!(zh.contains("conflict: 租户信息已被其他操作修改，请刷新后重试"));
+        assert!(zh.contains("dept_conflict: 租户根部门已被其他操作修改，请刷新后重试"));
+        assert!(en.contains(
+            "conflict: Tenant information has been modified by another operation; please refresh and retry"
+        ));
+        assert!(en.contains(
+            "dept_conflict: The tenant root department has been modified by another operation; please refresh and retry"
+        ));
+    }
+
+    /// b578 真库语义：租户行在册/回收站与根部门的 update_time 快照 CAS 只在匹配且
+    /// 存活/删除态正确时命中；陈旧快照、错态、重复提交均落败；NULL 快照路径必须可用。
+    #[tokio::test]
+    async fn b578_tenant_lifecycle_snapshot_cas_only_hits_matching_row() {
+        use sea_orm::ConnectionTrait;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let t0 = chrono::NaiveDateTime::parse_from_str("2026-12-05 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .unwrap();
+        let stale =
+            chrono::NaiveDateTime::parse_from_str("2026-12-05 00:00:01", "%Y-%m-%d %H:%M:%S")
+                .unwrap();
+        let t1 = chrono::NaiveDateTime::parse_from_str("2026-12-05 00:00:10", "%Y-%m-%d %H:%M:%S")
+            .unwrap();
+
+        db.execute_unprepared(
+            "INSERT INTO sys_tenant (tenant_id, tenant_code, tenant_name, status, \
+             create_by, create_time, update_by, update_time, remark, del_flag) \
+             VALUES (9201, 'b578_t9201', 'b578 租户A', '0', 'seed', \
+             '2026-12-05 00:00:00', 'seed', '2026-12-05 00:00:00', '', '0')",
+        )
+        .await
+        .expect("插入在册租户");
+        db.execute_unprepared(
+            "INSERT INTO sys_tenant (tenant_id, tenant_code, tenant_name, status, \
+             create_by, create_time, update_by, update_time, remark, del_flag) \
+             VALUES (9202, 'b578_t9202_del_9202', 'b578 租户B', '1', 'seed', \
+             '2026-12-05 00:00:00', 'seed', '2026-12-05 00:00:00', '', '2')",
+        )
+        .await
+        .expect("插入回收站租户");
+        db.execute_unprepared(
+            "INSERT INTO sys_tenant (tenant_id, tenant_code, tenant_name, status, \
+             create_by, create_time, update_by, update_time, remark, del_flag) \
+             VALUES (9203, 'b578_t9203', 'b578 租户C', '0', 'seed', \
+             '2026-12-05 00:00:00', 'seed', NULL, '', '0')",
+        )
+        .await
+        .expect("插入 NULL update_time 租户");
+        for (dept_id, del_flag, update_time) in [
+            ("9201", "'0'", "'2026-12-05 00:00:00'"),
+            ("9202", "'2'", "'2026-12-05 00:00:00'"),
+            ("9203", "NULL", "'2026-12-05 00:00:00'"),
+        ] {
+            db.execute_unprepared(&format!(
+                "INSERT INTO sys_dept (dept_id, parent_id, dept_name, del_flag, tenant_id, update_time) \
+                 VALUES ({dept_id}, 0, 'b578 部门{dept_id}', {del_flag}, 0, {update_time})"
+            ))
+            .await
+            .expect("插入部门");
+        }
+
+        // 在册租户：陈旧快照 / 已删行 / 错态均不得命中
+        assert_eq!(
+            update_tenant_if_snapshot_unchanged(
+                &db,
+                9201,
+                Some(stale),
+                TenantActiveModel {
+                    tenant_name: Set("stale".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("陈旧快照"),
+            0,
+            "陈旧 update_time 快照必须落败"
+        );
+        assert_eq!(
+            update_tenant_if_snapshot_unchanged(
+                &db,
+                9202,
+                Some(t0),
+                TenantActiveModel {
+                    tenant_name: Set("revive".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("已删行"),
+            0,
+            "在册 CAS 不得改写已删租户"
+        );
+        assert_eq!(
+            update_tenant_if_snapshot_unchanged(
+                &db,
+                9203,
+                Some(t0),
+                TenantActiveModel {
+                    tenant_name: Set("wrong-snapshot".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("NULL 错快照"),
+            0,
+            "NULL update_time 行不得被有值快照命中"
+        );
+        // 匹配快照命中且推进 update_time；旧快照重复提交落败
+        assert_eq!(
+            update_tenant_if_snapshot_unchanged(
+                &db,
+                9201,
+                Some(t0),
+                TenantActiveModel {
+                    tenant_name: Set("b578 租户A改".to_string()),
+                    update_time: Set(Some(t1)),
+                    update_by: Set(Some("op".to_string())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("匹配快照"),
+            1,
+            "匹配快照必须命中一次"
+        );
+        assert_eq!(
+            update_tenant_if_snapshot_unchanged(
+                &db,
+                9201,
+                Some(t0),
+                TenantActiveModel {
+                    tenant_name: Set("replayed".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("重复提交"),
+            0,
+            "同一快照第二次提交必须落败"
+        );
+        assert_eq!(
+            update_tenant_if_snapshot_unchanged(
+                &db,
+                9203,
+                None,
+                TenantActiveModel {
+                    tenant_name: Set("b578 租户C改".to_string()),
+                    update_time: Set(Some(t1)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("NULL 快照"),
+            1,
+            "update_time IS NULL 快照必须可用"
+        );
+
+        // 回收站租户：只命中 del_flag='2' 且快照一致；恢复后重复恢复落败
+        assert_eq!(
+            update_tenant_deleted_if_snapshot_unchanged(
+                &db,
+                9201,
+                Some(t1),
+                TenantActiveModel {
+                    del_flag: Set(Some("0".to_string())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("在册行"),
+            0,
+            "回收站 CAS 不得命中在册租户"
+        );
+        assert_eq!(
+            update_tenant_deleted_if_snapshot_unchanged(
+                &db,
+                9202,
+                Some(stale),
+                TenantActiveModel {
+                    del_flag: Set(Some("0".to_string())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("回收站陈旧快照"),
+            0,
+            "回收站陈旧快照必须落败"
+        );
+        assert_eq!(
+            update_tenant_deleted_if_snapshot_unchanged(
+                &db,
+                9202,
+                Some(t0),
+                TenantActiveModel {
+                    del_flag: Set(Some("0".to_string())),
+                    update_time: Set(Some(t1)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("回收站匹配快照"),
+            1,
+            "回收站匹配快照必须恢复一次"
+        );
+        assert_eq!(
+            update_tenant_deleted_if_snapshot_unchanged(
+                &db,
+                9202,
+                Some(t0),
+                TenantActiveModel {
+                    del_flag: Set(Some("0".to_string())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("回收站重复恢复"),
+            0,
+            "已恢复行再次恢复必须落败"
+        );
+
+        // 根部门：陈旧快照 / 已删行 / NULL 存活行判定
+        let dept_am = |name: &str| sys_dept::ActiveModel {
+            dept_name: Set(name.to_string()),
+            update_time: Set(Some(t1)),
+            ..Default::default()
+        };
+        assert_eq!(
+            update_dept_if_snapshot_unchanged(&db, 9201, Some(stale), dept_am("stale"))
+                .await
+                .expect("部门陈旧快照"),
+            0,
+            "部门陈旧快照必须落败"
+        );
+        assert_eq!(
+            update_dept_if_snapshot_unchanged(&db, 9202, Some(t0), dept_am("deleted"))
+                .await
+                .expect("部门已删"),
+            0,
+            "已删部门不得被根部门同步改写"
+        );
+        assert_eq!(
+            update_dept_if_snapshot_unchanged(&db, 9203, Some(t0), dept_am("null-alive"))
+                .await
+                .expect("部门 NULL del_flag"),
+            1,
+            "del_flag IS NULL 的存活部门必须视为存活"
+        );
+        assert_eq!(
+            update_dept_if_snapshot_unchanged(&db, 9201, Some(t0), dept_am("ok"))
+                .await
+                .expect("部门匹配快照"),
+            1,
+            "部门匹配快照必须命中一次"
+        );
+        assert_eq!(
+            update_dept_if_snapshot_unchanged(&db, 9201, Some(t0), dept_am("replay"))
+                .await
+                .expect("部门重复提交"),
+            0,
+            "部门同一快照第二次提交必须落败"
+        );
+        let row = db
+            .query_one_raw(sea_orm::Statement::from_string(
+                db.get_database_backend(),
+                "SELECT tenant_name FROM sys_tenant WHERE tenant_id = 9201".to_string(),
+            ))
+            .await
+            .expect("回查")
+            .expect("行存在");
+        assert_eq!(
+            row.try_get::<String>("", "tenant_name").unwrap(),
+            "b578 租户A改",
+            "陈旧请求不得覆盖已提交的新值"
         );
     }
 
