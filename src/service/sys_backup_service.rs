@@ -529,11 +529,14 @@ async fn validate_backup_path(file_name: &str) -> Result<PathBuf, ServiceError> 
 }
 
 /// 读文件头判定是否加密格式（只读前 5 字节，大文件不整读）。
+///
+/// b587：文件头读失败必须上抛（调用方 `map_err` 转 internal），不得折成 0 字节
+/// 误判为明文——否则加密备份会被当明文交给恢复/下载链路，破坏 fail-closed。
 async fn is_encrypted_backup_file(path: &std::path::Path) -> std::io::Result<bool> {
     use tokio::io::AsyncReadExt;
     let mut f = tokio::fs::File::open(path).await?;
     let mut head = [0u8; 5];
-    let n = f.read(&mut head).await.unwrap_or(0);
+    let n = f.read(&mut head).await?;
     Ok(crate::utils::crypto::is_encrypted_file(&head[..n]))
 }
 
@@ -1276,12 +1279,54 @@ impl SysBackupService {
     ///
     /// 取不到（无历史备份 / 查询失败）一律 `None`：调用方随即退化为保底余量判定，
     /// 不会因为"这是第一次备份"就跳过检查。
+    ///
+    /// b587：查询失败/记录缺失/文件大小非法必须留 WARN 后再降级。原实现用 `.ok()?`
+    /// 把数据库故障与"确实没有历史备份"折成同一形态，运维在日志里看不到余量估计
+    /// 已退化为 0（保底值），也无法发现库里的负体积脏数据。
     async fn latest_backup_size_hint(&self) -> Option<u64> {
         // `find_excess_success_ids(0)` = 全部成功整库备份 id（倒序，skip 0）
-        let ids = self.backup_repo.find_excess_success_ids(0).await.ok()?;
-        let latest = *ids.first()?;
-        let model = self.backup_repo.find_by_id(latest).await.ok().flatten()?;
-        u64::try_from(model.file_size).ok()
+        let ids = match self.backup_repo.find_excess_success_ids(0).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                let detail = crate::common::redact::fold_abs_paths(&e.to_string());
+                tracing::warn!(
+                    error = %detail,
+                    "查询最近成功整库备份失败，磁盘余量估计退化为保底值（fail-open）"
+                );
+                return None;
+            }
+        };
+        let latest = ids.first().copied()?;
+        let model = match self.backup_repo.find_by_id(latest).await {
+            Ok(Some(model)) => model,
+            Ok(None) => {
+                tracing::warn!(
+                    backup_id = latest,
+                    "最近成功整库备份 id 对应记录缺失，磁盘余量估计退化为保底值（fail-open）"
+                );
+                return None;
+            }
+            Err(e) => {
+                let detail = crate::common::redact::fold_abs_paths(&e.to_string());
+                tracing::warn!(
+                    backup_id = latest,
+                    error = %detail,
+                    "查询最近成功整库备份记录失败，磁盘余量估计退化为保底值（fail-open）"
+                );
+                return None;
+            }
+        };
+        match u64::try_from(model.file_size) {
+            Ok(size) => Some(size),
+            Err(_) => {
+                tracing::warn!(
+                    backup_id = latest,
+                    file_size = model.file_size,
+                    "最近成功整库备份文件大小非法（负数/溢出），磁盘余量估计退化为保底值（fail-open）"
+                );
+                None
+            }
+        }
     }
 
     /// 备份产物落盘前的磁盘余量闸（b420，fail-open）。
@@ -3823,5 +3868,123 @@ mod b581_backup_log_lifecycle_tests {
         assert!(zh.contains("record_state_changed:"));
         assert!(en.contains("delete_running:"));
         assert!(en.contains("record_state_changed:"));
+    }
+}
+
+/// b587：备份链路错误折叠与降级可观测性治理。
+#[cfg(test)]
+mod b587_backup_error_handling_tests {
+    use super::*;
+    use crate::repository::test_support::migrated_db;
+    use sea_orm::ConnectionTrait;
+
+    fn test_settings() -> std::sync::Arc<Settings> {
+        let template =
+            std::fs::read_to_string("config/config.toml.example").expect("读取配置模板（夹具）");
+        std::sync::Arc::new(toml::from_str::<Settings>(&template).expect("解析配置模板"))
+    }
+
+    async fn seed_log(db: &DatabaseConnection, id: i64, file_size: i64, status: &str) {
+        let sql = format!(
+            "INSERT INTO sys_backup_log \
+             (tenant_id, backup_id, file_name, file_path, file_size, backup_type, status, error_msg, create_by, create_time) \
+             VALUES ('000000', {id}, 'b587-{id}.db', '', {file_size}, 'manual', '{status}', NULL, 'probe', NULL)"
+        );
+        db.execute_unprepared(&sql)
+            .await
+            .expect("seed sys_backup_log");
+    }
+
+    /// b587：磁盘余量估计只取最新 success 整库备份；无历史/记录缺失/负体积都必须
+    /// 返回 None 交给保底余量判定，且不得退而使用更旧记录或静默当 0。
+    #[tokio::test]
+    async fn b587_latest_backup_size_hint_uses_latest_success_and_rejects_corrupt_size() {
+        let db = migrated_db().await.expect("migrated_db");
+        let svc = SysBackupService::new(db.clone(), test_settings());
+        assert_eq!(
+            svc.latest_backup_size_hint().await,
+            None,
+            "无历史成功备份时必须返回 None（交由保底余量判定）"
+        );
+
+        seed_log(&db, 9501, 111, "success").await;
+        seed_log(&db, 9502, 222, "success").await;
+        seed_log(&db, 9503, 999, "running").await;
+        assert_eq!(
+            svc.latest_backup_size_hint().await,
+            Some(222),
+            "取倒序首条 success 整库备份的体积，不得采用 running 行"
+        );
+
+        seed_log(&db, 9504, -7, "success").await;
+        assert_eq!(
+            svc.latest_backup_size_hint().await,
+            None,
+            "最新成功行 file_size 非法时不得静默当 0，也不得退取更旧记录"
+        );
+    }
+
+    /// b587：文件头魔数判定读取真实文件；缺失文件必须返回 Err（fail-closed），
+    /// 不得把打开/读取失败折成空文件头而误判为明文。
+    #[tokio::test]
+    async fn b587_is_encrypted_backup_file_reads_magic_and_propagates_open_error() {
+        let dir = std::env::temp_dir().join(format!("b587_bk_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let plain = dir.join("plain.sql");
+        std::fs::write(&plain, b"-- plain sql dump").expect("写明文夹具");
+        let encrypted = dir.join("encrypted.sql");
+        std::fs::write(&encrypted, b"SBEN1payload").expect("写密文夹具");
+        let empty = dir.join("empty.sql");
+        std::fs::write(&empty, b"").expect("写空文件夹具");
+        let missing = dir.join("missing.sql");
+
+        assert!(
+            !is_encrypted_backup_file(&plain).await.expect("读明文头"),
+            "普通 SQL dump 不得误判为加密格式"
+        );
+        assert!(
+            is_encrypted_backup_file(&encrypted)
+                .await
+                .expect("读密文头"),
+            "SBEN1 文件头必须判为加密格式"
+        );
+        assert!(
+            !is_encrypted_backup_file(&empty).await.expect("读空文件头"),
+            "空文件不得误判为加密格式"
+        );
+        assert!(
+            is_encrypted_backup_file(&missing).await.is_err(),
+            "文件头读取失败必须上抛 Err（fail-closed），不得折成明文"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// b587 形状锁：备份链路的读写错误不得折成默认值静默降级；降级路径必须留痕。
+    #[test]
+    fn b587_backup_error_paths_do_not_fold_failures() {
+        let src = include_str!("sys_backup_service.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !prod.contains(".read(&mut head).await.unwrap_or(0)"),
+            "文件头读取失败不得折成 0 字节（会把加密备份误判为明文）"
+        );
+        assert!(
+            prod.contains("f.read(&mut head).await?;"),
+            "文件头读取必须用 ? 传播 IO 错误"
+        );
+        assert!(
+            !prod.contains(".find_excess_success_ids(0).await.ok()?"),
+            "成功备份列表查询失败不得静默折叠为 None"
+        );
+        for marker in [
+            "查询最近成功整库备份失败",
+            "查询最近成功整库备份记录失败",
+            "最近成功整库备份文件大小非法",
+        ] {
+            assert!(
+                prod.contains(marker),
+                "磁盘余量估计降级路径必须留 WARN 痕迹：{marker}"
+            );
+        }
     }
 }

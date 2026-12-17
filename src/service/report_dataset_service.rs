@@ -1851,19 +1851,58 @@ async fn probe_columns_via_temp_view(
         );
         return None;
     }
-    let rows = txn
+    let query_result = txn
         .query_all_raw(sea_orm::Statement::from_string(backend, read_sql))
-        .await
-        .ok()?;
+        .await;
     // 显式清理（TEMP 对象随连接归还自动消失，但池化连接复用——必须主动 DROP）。
     // ⚠️ 必须 `.await`（clippy::let_underscore_future 实证）：裸 `let _ =` 创建 future 后
     // 立即丢弃 ⇒ DROP 语句**从未发往数据库**，池化连接携带残留临时对象归还——
-    // "池化连接必须主动清"的意图此前从未真正生效。清理失败不阻断探针（列已取到）。
-    let _drop_result = txn
+    // "池化连接必须主动清"的意图此前从未真正生效。清理失败不阻断探针（列已取到），
+    // 但 b587 起必须留痕：否则池化连接残留临时对象时运维没有任何信号。
+    let drop_result = txn
         .execute_raw(sea_orm::Statement::from_string(backend, drop_sql))
         .await;
+    if let Err(e) = drop_result {
+        let detail = crate::middleware::oper_log::safe_truncate(
+            &crate::common::redact::fold_abs_paths(&e.to_string()),
+            200,
+        );
+        tracing::warn!(
+            probe = probe_name.as_str(),
+            backend = ?backend,
+            "列元数据探针清理临时对象失败（探针结果仍返回，临时对象随事务结束清理）: {detail}"
+        );
+    }
     // 事务提交：TEMP VIEW 是会话级对象、DDL 不写用户表，提交只为归还连接并结束事务上下文。
-    let _ = txn.commit().await;
+    // b587：提交失败同样留痕（不得静默丢弃）：连接回收/事务收尾异常必须可归因。
+    if let Err(e) = txn.commit().await {
+        let detail = crate::middleware::oper_log::safe_truncate(
+            &crate::common::redact::fold_abs_paths(&e.to_string()),
+            200,
+        );
+        tracing::warn!(
+            probe = probe_name.as_str(),
+            backend = ?backend,
+            "列元数据探针提交事务失败（连接归还可能受影响，探针结果仍可用于本次预览）: {detail}"
+        );
+    }
+    // b587：读列失败此前用 `.ok()?` 静默折成 None，既不留日志也跳过上面的显式 DROP。
+    // 现改为与事务开启/建视图失败同口径 WARN 留痕，并确保清理与提交动作已经执行。
+    let rows = match query_result {
+        Ok(rows) => rows,
+        Err(e) => {
+            let detail = crate::middleware::oper_log::safe_truncate(
+                &crate::common::redact::fold_abs_paths(&e.to_string()),
+                200,
+            );
+            tracing::warn!(
+                probe = probe_name.as_str(),
+                backend = ?backend,
+                "列元数据探针读列失败（回退词法推断）: {detail}"
+            );
+            return None;
+        }
+    };
     let mut cols = Vec::with_capacity(rows.len());
     // 列标签由分派出的读列 SQL 决定（SQLite=PRAGMA 的 `name` / MySQL=SHOW COLUMNS 的
     // `Field` / PG=information_schema 的 `column_name`）。此前这里还兜底试了一次
@@ -2851,6 +2890,52 @@ mod tests {
         assert!(
             body.contains("strip_trailing_semicolon(sql_template)"),
             "MySQL TEMPORARY TABLE 追加 LIMIT 0 前必须剥尾分号"
+        );
+        // b587：读列失败不得用 `.ok()?` 折成 None 后直接返回（会跳过显式 DROP 且零日志）；
+        // DROP / commit 的失败结果也不得静默丢弃，三条失败臂必须留 WARN。
+        assert!(
+            !body.contains(".ok()?"),
+            "探针不得把读列错误折成 None（.ok()? 会跳过显式 DROP 且无日志）"
+        );
+        for marker in [
+            "列元数据探针读列失败",
+            "列元数据探针清理临时对象失败",
+            "列元数据探针提交事务失败",
+        ] {
+            assert!(body.contains(marker), "探针失败臂必须留痕：{marker}");
+        }
+        assert!(
+            !body.contains("let _drop_result") && !body.contains("let _ = txn.commit()"),
+            "DROP / commit 结果不得静默丢弃（失败必须留痕）"
+        );
+    }
+
+    /// b587：真实 SQLite 探针返回真实列名，并在返回前显式 DROP 临时视图。
+    #[tokio::test]
+    async fn b587_probe_columns_returns_columns_and_cleans_temp_view() {
+        use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库连接");
+        let cols = probe_columns_via_temp_view(&db, "SELECT 1 AS alpha, 'x' AS beta")
+            .await
+            .expect("SQLite 临时视图探针应能拿到列名");
+        assert_eq!(
+            cols,
+            vec!["alpha".to_string(), "beta".to_string()],
+            "探针必须按 PRAGMA table_info 的真实列序返回列名"
+        );
+        let leaked = db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT name FROM sqlite_temp_master WHERE name LIKE '__rs_probe_%'".to_string(),
+            ))
+            .await
+            .expect("查询临时视图清单");
+        assert!(
+            leaked.is_empty(),
+            "探针必须显式 DROP 临时视图，不得在连接上残留"
         );
     }
 

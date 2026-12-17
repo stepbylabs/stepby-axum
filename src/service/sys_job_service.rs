@@ -951,8 +951,8 @@ impl SysJobService {
 
     /// 切换任务状态
     ///
+    /// 1→0: update_job（先加新再摘旧，摘除失败回滚；无旧注册时等价 add_job）
     /// 0→1: remove_job
-    /// 1→0: add_job
     ///
     /// P1 修复: 调度器同步失败时仅记录 warn 不阻断，DB 为 source of truth，
     /// 重启后调度器从 DB 加载正确状态。与 delete_jobs 保持一致的容错策略。
@@ -1030,11 +1030,15 @@ impl SysJobService {
         // 与 delete_jobs 保持一致：DB 为 source of truth，重启后调度器从 DB 恢复
         if dto.status == "0" {
             // 暂停 → 运行（用跃迁后的完整行，确保 cron/并发策略等字段最新）
-            if let Err(e) = self.scheduler.add_job(&updated).await {
+            // b587：经 update_job 替换注册（映射为空时等价 add_job）：若上一轮
+            // 运行→暂停的 remove_job 失败，旧注册仍挂在调度器并保留在 running_jobs，
+            // 直接 add_job 会覆盖记账留下孤儿旧注册（每轮双触发）；update_job 先加新
+            // 再摘旧、摘除失败回滚，保证始终只有一条可见注册。
+            if let Err(e) = self.scheduler.update_job(&updated).await {
                 tracing::warn!(
                     job_id = dto.job_id,
                     error = %e,
-                    "change_status: 调度器 add_job 失败，DB 已更新为运行，重启后生效"
+                    "change_status: 调度器 update_job 失败，DB 已更新为运行，重启后生效"
                 );
             }
         } else {
@@ -1983,11 +1987,15 @@ mod tests {
             "已是目标态必须幂等短路（重复点击不得产生第二次调度器动作）"
         );
         let cas_at = body.find("Self::cas_job_status(").expect("CAS 调用");
-        let add_at = body.find("self.scheduler.add_job(").expect("add_job");
+        let upd_at = body.find("self.scheduler.update_job(").expect("update_job");
         let rm_at = body.find("self.scheduler.remove_job(").expect("remove_job");
         assert!(
-            cas_at < add_at && cas_at < rm_at,
+            cas_at < upd_at && cas_at < rm_at,
             "CAS 必须排在调度器动作之前（只有胜者拥有动作权）"
+        );
+        assert!(
+            !body.contains("self.scheduler.add_job("),
+            "启停注册必须走 update_job（直接 add_job 会在旧 remove 失败时覆盖记账留下双注册）"
         );
         assert!(
             body.contains("409") && body.contains("error.job.status_conflict"),

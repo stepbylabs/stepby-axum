@@ -217,7 +217,7 @@ pub struct JobScheduler {
     /// （`update_job` = 本实例 remove+add），其他实例的注册仍是旧 cron——b342 的
     /// 执行前重读只校验 status/del_flag 并刷新执行参数，**触发时刻仍由旧注册决定**：
     /// 管理员把 03:00 改成 04:00 后，其他实例在 03:00 照常触发（任务在用户已废弃的
-    /// 时刻真实执行）。闭包在失配时跳过执行并经本句柄 remove+add 重注册新 cron
+    /// 时刻真实执行）。闭包在失配时跳过执行并经本句柄 update_job_erased 重注册新 cron
     /// （弱句柄避免 JobScheduler ↔ 闭包的强引用环；upgrade 失败 = 正在关停，跳过即可）。
     /// 测试 harness 未 set 时 upgrade 恒 None ⇒ 行为与改造前一致（仅跳过不重注册）。
     /// `pub(crate)`：构造点（initialize）在 `Arc::new` 后立即 set 弱句柄。
@@ -1229,7 +1229,11 @@ impl JobScheduler {
         })?;
 
         for job in jobs {
-            match self.add_job(&job).await {
+            // b587：经 update_job 装载（空映射时等价 add_job）：重同步前某条旧注册
+            // 摘除失败会保留 running_jobs 记账，若这里直接 add_job 会覆盖记账并留下
+            // 无人可见的旧注册（双注册）。update_job 先加新再摘旧、失败回滚，结构性
+            // 保证任何残留旧 guid 都不会被覆盖成孤儿。
+            match self.update_job(&job).await {
                 Ok(_) => {
                     tracing::info!(
                         "任务加载成功: job_id={}, job_name={}",
@@ -1289,20 +1293,25 @@ impl JobScheduler {
         };
         let mut dropped = 0usize;
         for (job_id, guid) in stale {
+            // b587：先成功摘除调度器注册、再清 running_jobs 记账。原实现先删记账再
+            // scheduler.remove：remove 失败时旧注册仍在、记账已丢，随后 load_from_db_with
+            // 再注册同 job_id 会让旧注册成为无人可见的孤儿（每轮双触发），且此后任何
+            // remove/update 都找不到旧 guid。现在失败时保留记账，装载改经 update_job
+            // 安全替换（remove 再次失败会回滚新注册，保持旧注册唯一）。
+            if let Err(e) = self.scheduler.remove(&guid).await {
+                tracing::warn!(
+                    job_id,
+                    error = %e,
+                    "重同步时摘除旧任务失败（保留 running_jobs 记账，待装载阶段安全替换），其余任务照常处理"
+                );
+                continue;
+            }
             {
                 // 只清自己这一条：期间可能有并发的人工增删（管理页正在改任务）
                 let mut running = self.running_jobs.write().await;
                 if running.get(&job_id) == Some(&guid) {
                     running.remove(&job_id);
                 }
-            }
-            if let Err(e) = self.scheduler.remove(&guid).await {
-                tracing::warn!(
-                    job_id,
-                    error = %e,
-                    "重同步时摘除旧任务失败（该 guid 可能已不在调度器里），其余任务照常处理"
-                );
-                continue;
             }
             dropped += 1;
         }
@@ -1387,8 +1396,12 @@ impl JobScheduler {
 
                 // b348：cron 失配检测——DB 当前 cron 与本注册快照不同 ⇒ 本注册已过期
                 //（edit 只热更编辑实例的调度器；本实例若仍按旧时刻执行，任务在用户
-                // 已废弃的时刻真实运行）。跳过本次执行，并经弱句柄 remove+add 重注册
-                // 新 cron（下次触发即按新时刻；upgrade 失败 = 关停中，只跳过）。
+                // 已废弃的时刻真实运行）。跳过本次执行，并经弱句柄 update_job_erased
+                // 重注册新 cron（下次触发即按新时刻；upgrade 失败 = 关停中，只跳过）。
+                // b587：旧实现忽略 remove_job 失败后继续 add：remove 失败时旧注册仍在
+                // 却被新 guid 覆盖记账 ⇒ 双注册（每轮触发两次副作用）；remove 成功但
+                // add 失败时旧注册已摘掉 ⇒ 任务静默丢失到重启。改走 update_job 的
+                // 「先 add 新、成功后再 remove 旧，remove 失败回滚新注册」语义。
                 let fresh_raw_cron = job.cron_expression.as_deref().unwrap_or("");
                 if crate::common::cron_compat::normalize_quartz_cron(fresh_raw_cron) != reg_cron {
                     tracing::info!(
@@ -1403,12 +1416,11 @@ impl JobScheduler {
                             crate::common::background::LIGHT_DB_BUDGET,
                             Some(crate::observability::metrics::MetricsRegistry::global()),
                             async move {
-                                let _ = sched.remove_job(job_id).await;
-                                if let Err(e) = sched.add_job_erased(&job).await {
+                                if let Err(e) = sched.update_job_erased(&job).await {
                                     tracing::warn!(
                                         job_id,
                                         error = %e,
-                                        "cron 失配自愈重注册失败（重启后调度器从 DB 恢复）"
+                                        "cron 失配自愈重注册失败（旧注册保持或已回滚，重启后调度器从 DB 恢复）"
                                     );
                                 }
                             },
@@ -1499,19 +1511,19 @@ impl JobScheduler {
         Ok(())
     }
 
-    /// b348：类型擦除版 `add_job`（cron 失配自愈的唯一递归边）。
+    /// b587：类型擦除版 `update_job`（cron 失配自愈的唯一递归边）。
     ///
-    /// 自愈 spawn 里直接 await `add_job` 会让其 future 类型经由
-    /// "add_job 的 future ∋ Job ∋ 触发闭包 ∋ spawn 块 ∋ add_job 的 future"自嵌套
-    /// （递归类型，编译器无法证明 Send，报 "cannot satisfy impl Future: Send"）。
-    /// 在这条边上返回 `dyn Future + Send` 抹平类型，Send 证明在擦除点终止、闭环断开。
-    pub fn add_job_erased<'a>(
+    /// 与 [`Self::update_job`] 同语义：先 add 新注册、成功后才 remove 旧注册；remove
+    /// 失败回滚新注册并恢复旧 guid。因此自愈既不会双注册（旧 remove 失败仍 add 新），
+    /// 也不会丢注册（旧已 remove 而 add 失败）。类型擦除原因同 b348：add_job 的 future
+    /// ∋ Job 闭包 ∋ 触发闭包 ∋ spawn 块 ∋ update_job 的 future，直接 await 会自嵌套，
+    /// 编译器无法证明 Send。
+    pub fn update_job_erased<'a>(
         &'a self,
         job: &'a SysJobModel,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<uuid::Uuid, SchedulerError>> + Send + 'a>,
-    > {
-        Box::pin(self.add_job(job))
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SchedulerError>> + Send + 'a>>
+    {
+        Box::pin(self.update_job(job))
     }
 
     /// 更新任务（先添加新任务成功后再移除旧任务，避免 add 失败时任务静默丢失）
@@ -3031,11 +3043,19 @@ mod tests {
         );
         assert!(
             sched.contains("cron 失配自愈重注册失败"),
-            "失配分支必须经 self_weak remove+add 重注册新 cron（自愈；仅跳过不重注册会让非编辑实例停在旧 cron 到重启）"
+            "失配分支必须经 self_weak 重注册新 cron（自愈；仅跳过不重注册会让非编辑实例停在旧 cron 到重启）"
         );
         assert!(
-            sched.contains("pub fn add_job_erased"),
-            "自愈重注册必须走类型擦除边 add_job_erased（直接 await add_job 构成递归 future，Send 无法证明）"
+            sched.contains("pub fn update_job_erased"),
+            "自愈重注册必须走类型擦除边 update_job_erased（直接 await update_job 构成递归 future，Send 无法证明）"
+        );
+        assert!(
+            sched.contains("sched.update_job_erased(&job).await"),
+            "自愈必须复用 update_job 的失败回滚语义（先加新后摘旧）"
+        );
+        assert!(
+            !sched.contains("let _ = sched.remove_job(job_id).await;"),
+            "自愈不得忽略 remove_job 失败后继续 add（旧注册残留 + 记账覆盖 = 双注册）"
         );
     }
 
@@ -3470,6 +3490,18 @@ mod tests {
                     .to_string(),
             ),
         }
+        // ③b b587：必须先成功摘除调度器注册，再清 running_jobs 记账——反过来会在
+        // remove 失败时丢掉唯一能找到旧 guid 的线索（旧注册孤儿 + 重载后双注册）。
+        match (
+            flat.find("self.scheduler.remove(&guid)"),
+            flat.find("running.remove(&job_id)"),
+        ) {
+            (Some(r), Some(m)) if r < m => {}
+            _ => gaps.push(
+                "必须先成功摘除调度器注册再清 running_jobs 记账（否则摘除失败会留下无人可见的旧注册）"
+                    .to_string(),
+            ),
+        }
 
         // ④ 尽力而为：单条摘除失败就地留痕并继续，不得把一次恢复变成整体失败。
         if flat.contains("self.scheduler.remove(&guid).await?") {
@@ -3512,6 +3544,17 @@ mod tests {
             catch_up_flag(startup),
             Some(true),
             "启动装载必须保持 catch_up_misfires=true"
+        );
+        // b587：装载必须经 update_job 安全替换残留旧注册，不得直接 add_job 覆盖记账。
+        let loader = crate::common::prod_scan::fn_body(src, "async fn load_from_db_with(")
+            .expect("load_from_db_with 必须在生产码里存在");
+        assert!(
+            loader.contains("self.update_job(&job).await"),
+            "装载必须走 update_job（摘除失败保留旧记账时直接 add_job 会双注册）"
+        );
+        assert!(
+            !loader.contains("self.add_job(&job).await"),
+            "装载不得直接 add_job 覆盖 running_jobs 记账"
         );
 
         // 尺自身的反脆弱：委派值不是字面量 / 出现两次，都必须取不到而不是"猜一个"。
@@ -4481,6 +4524,55 @@ mod tests {
         let g2 = scheduler.running_jobs.read().await.get(&1004).copied();
         assert!(g2.is_some());
         assert_ne!(g1, g2.unwrap(), "更新后应使用新 guid");
+    }
+
+    /// b587：cron 失配自愈所用的类型擦除边必须保持 update_job 的语义：
+    /// 成功替换 guid；新 cron 非法（add 在 remove 之前失败）时旧注册与记账原样保留。
+    #[tokio::test]
+    async fn test_scheduler_update_job_erased_replaces_guid_and_keeps_old_on_failure() {
+        let Some(scheduler) = build_scheduler().await else {
+            return;
+        };
+        let job_id = 1005;
+        let j = job(
+            job_id,
+            "unit-erased",
+            "0 0 3 * * *",
+            "unitTest.scheduler.add",
+        );
+        let g1 = scheduler.add_job(&j).await.unwrap();
+        let j2 = job(
+            job_id,
+            "unit-erased",
+            "0 0 4 * * *",
+            "unitTest.scheduler.add",
+        );
+        scheduler.update_job_erased(&j2).await.unwrap();
+        let g2 = scheduler
+            .running_jobs
+            .read()
+            .await
+            .get(&job_id)
+            .copied()
+            .expect("更新后应有新 guid");
+        assert_ne!(g1, g2, "类型擦除边必须执行同一 update_job 替换逻辑");
+
+        let bad = job(
+            job_id,
+            "unit-erased",
+            "not-a-cron",
+            "unitTest.scheduler.add",
+        );
+        assert!(matches!(
+            scheduler.update_job_erased(&bad).await,
+            Err(SchedulerError::InvalidCron(_))
+        ));
+        assert_eq!(
+            scheduler.running_jobs.read().await.get(&job_id).copied(),
+            Some(g2),
+            "新注册失败时旧注册与记账必须原样保留（不得先删旧）"
+        );
+        scheduler.remove_job(job_id).await.unwrap();
     }
 
     #[tokio::test]
