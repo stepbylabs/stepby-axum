@@ -1343,7 +1343,17 @@ impl OpRecordingService {
         })?;
         self.repo
             .update_step_fields(recording_id, step_id, tenant_scope, &seed, now)
-            .await?
+            .await
+            .map_err(|e| {
+                if crate::repository::op_recording::is_recording_archived_error(&e) {
+                    ServiceError::bad_request(pick(
+                        "已归档的录制不可修改步骤",
+                        "Archived recordings cannot be edited",
+                    ))
+                } else {
+                    e.into()
+                }
+            })?
             .ok_or_else(|| ServiceError::not_found(pick("步骤不存在", "Step not found")))
     }
 
@@ -1501,20 +1511,27 @@ impl OpRecordingService {
         step_id: i64,
         tenant_scope: Option<i64>,
     ) -> Result<i32, ServiceError> {
-        let removed = self
+        let now = crate::common::datetime::now_naive();
+        // b585：删步、后续 seq 前移与抬头 step_count/update_time 在同一事务内完成；
+        // 归档写闸也在同一事务内，避免"先查未归档 → 并发归档 → 仍删步"的窗口。
+        match self
             .repo
-            .delete_step(recording_id, step_id, tenant_scope)
-            .await?;
-        if removed == 0 {
-            return Err(ServiceError::not_found(pick(
+            .delete_step(recording_id, step_id, tenant_scope, now)
+            .await
+        {
+            Ok(Some(actual)) => Ok(actual),
+            Ok(None) => Err(ServiceError::not_found(pick(
                 "步骤不存在或无权删除",
                 "Step not found or not deletable",
-            )));
+            ))),
+            Err(e) if crate::repository::op_recording::is_recording_archived_error(&e) => {
+                Err(ServiceError::bad_request(pick(
+                    "已归档的录制不可删除步骤",
+                    "Archived recordings cannot delete steps",
+                )))
+            }
+            Err(e) => Err(e.into()),
         }
-        let now = crate::common::datetime::now_naive();
-        // compact_seq 在**同一事务内**完成 seq 前移 + 抬头 step_count 重算并返回真实步数，
-        // 不再 commit 后补一次 recount（那一步失败会留下步数与行数永久不一致）
-        Ok(self.repo.compact_seq(recording_id, now).await?)
     }
 
     pub async fn clear_steps(
@@ -1522,16 +1539,23 @@ impl OpRecordingService {
         recording_id: i64,
         tenant_scope: Option<i64>,
     ) -> Result<i32, ServiceError> {
-        let recording = self
-            .repo
-            .find_by_id(recording_id)
-            .await?
-            .filter(|r| tenant_scope.is_none_or(|t| r.tenant_id == t))
-            .ok_or_else(|| ServiceError::not_found(pick("录制不存在", "Recording not found")))?;
-        let _ = recording;
-        self.repo.delete_steps_of(recording_id).await?;
         let now = crate::common::datetime::now_naive();
-        Ok(self.repo.recount_steps(recording_id, now).await?)
+        // b585：清空步骤与抬头 step_count/update_time 同事务，且受统一归档写闸约束；
+        // 旧实现先自动提交 DELETE 再单独 recount，中途失败会留下步数漂移且可清空已归档录制。
+        match self.repo.clear_steps(recording_id, tenant_scope, now).await {
+            Ok(Some(actual)) => Ok(actual),
+            Ok(None) => Err(ServiceError::not_found(pick(
+                "录制不存在",
+                "Recording not found",
+            ))),
+            Err(e) if crate::repository::op_recording::is_recording_archived_error(&e) => {
+                Err(ServiceError::bad_request(pick(
+                    "已归档的录制不可清空步骤",
+                    "Archived recordings cannot clear steps",
+                )))
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     // ---------- 导出 ----------
@@ -2059,5 +2083,166 @@ mod tests {
         assert_eq!(err.code, 404);
         let row = svc.detail(id, Some(1)).await.expect("详情").recording;
         assert_eq!(row.name, "b561再改", "越权请求不得改动原行");
+    }
+
+    /// b585 形状锁：service 三个步骤写方法都必须识别仓储归档标记并折成 400，
+    /// 且不得再调用已移除的拆段仓储方法（compact_seq/recount_steps/delete_steps_of）。
+    #[test]
+    fn b585_service_step_writes_map_archived_error_and_use_atomic_repo_methods() {
+        let src = include_str!("op_recording.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        for sig in [
+            "pub async fn update_step",
+            "pub async fn delete_step",
+            "pub async fn clear_steps",
+        ] {
+            let body = crate::common::prod_scan::fn_body(prod, sig)
+                .unwrap_or_else(|| panic!("{sig} 函数体采集失败"));
+            assert!(
+                body.contains("is_recording_archived_error"),
+                "{sig} 必须把仓储归档标记折成 400"
+            );
+        }
+        for removed in ["compact_seq", "recount_steps", "delete_steps_of"] {
+            assert!(
+                !prod.contains(removed),
+                "生产面不得再引用拆段旧方法: {removed}"
+            );
+        }
+    }
+
+    /// b585 服务链路回归：归档录制拒绝改步/删步/清空（400），恢复后改步保留 content_type、
+    /// 删步返回重算后的步数、清空归零；跨租户清空 404 且不破坏步骤。
+    #[tokio::test]
+    async fn b585_step_write_flows_reject_archived_and_keep_count_in_sync() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let svc = OpRecordingService::new(db.clone());
+        let created = svc
+            .create(
+                RecordingCreateDto {
+                    name: "b585录制".into(),
+                    description: None,
+                    source: Some("api".into()),
+                },
+                1,
+                Some(585001),
+                "b585_tester",
+            )
+            .await
+            .expect("新建录制");
+        let id = created.recording_id;
+        let now = crate::common::datetime::now_naive();
+        let dto = |path: &str| StepWriteDto {
+            method: "POST".into(),
+            path: path.into(),
+            query_string: None,
+            body: Some("{}".into()),
+            note: None,
+            expect_status: Some(200),
+            extract_json: None,
+        };
+        let s1 = svc
+            .append_step(id, 1, Some(1), dto("/a"), now)
+            .await
+            .expect("追加步骤 1");
+        svc.append_step(id, 1, Some(1), dto("/b"), now)
+            .await
+            .expect("追加步骤 2");
+
+        svc.update(
+            RecordingUpdateDto {
+                recording_id: id,
+                name: "b585录制".into(),
+                description: None,
+                status: Some("archived".into()),
+            },
+            Some(1),
+            Some(585001),
+            "b585_tester",
+        )
+        .await
+        .expect("归档录制");
+
+        let edit_err = svc
+            .update_step(id, s1.step_id, Some(1), dto("/changed"), now)
+            .await
+            .expect_err("归档录制不可改步");
+        assert_eq!(edit_err.code, 400);
+        let del_err = svc
+            .delete_step(id, s1.step_id, Some(1))
+            .await
+            .expect_err("归档录制不可删步");
+        assert_eq!(del_err.code, 400);
+        let clear_err = svc
+            .clear_steps(id, Some(1))
+            .await
+            .expect_err("归档录制不可清空步骤");
+        assert_eq!(clear_err.code, 400);
+        let detail = svc.detail(id, Some(1)).await.expect("归档后详情");
+        assert_eq!(detail.steps.len(), 2, "归档拒绝不得删除任何步骤");
+        assert_eq!(detail.recording.step_count, 2);
+
+        svc.update(
+            RecordingUpdateDto {
+                recording_id: id,
+                name: "b585录制".into(),
+                description: None,
+                status: Some("ready".into()),
+            },
+            Some(1),
+            Some(585001),
+            "b585_tester",
+        )
+        .await
+        .expect("恢复 ready");
+        let before_ct = svc
+            .detail(id, Some(1))
+            .await
+            .expect("恢复后详情")
+            .steps
+            .into_iter()
+            .find(|s| s.step_id == s1.step_id)
+            .expect("步骤 1 存在")
+            .content_type;
+        let edited = svc
+            .update_step(id, s1.step_id, Some(1), dto("/changed"), now)
+            .await
+            .expect("非归档录制可改步");
+        assert_eq!(edited.path, "/changed");
+        assert_eq!(
+            edited.content_type, before_ct,
+            "编辑步骤必须继承原 content_type"
+        );
+        let remaining = svc
+            .delete_step(id, s1.step_id, Some(1))
+            .await
+            .expect("删步成功");
+        assert_eq!(remaining, 1);
+        let detail = svc.detail(id, Some(1)).await.expect("删步后详情");
+        assert_eq!(detail.steps.len(), 1);
+        assert_eq!(detail.steps[0].seq, 1, "删步后 seq 必须收敛");
+        assert_eq!(detail.recording.step_count, 1);
+
+        let cross_err = svc
+            .clear_steps(id, Some(2))
+            .await
+            .expect_err("跨租户清空必须 404");
+        assert_eq!(cross_err.code, 404);
+        assert_eq!(
+            svc.detail(id, Some(1))
+                .await
+                .expect("越权后详情")
+                .steps
+                .len(),
+            1,
+            "越权清空不得删除步骤"
+        );
+        let cleared = svc.clear_steps(id, Some(1)).await.expect("清空成功");
+        assert_eq!(cleared, 0);
+        let detail = svc.detail(id, Some(1)).await.expect("清空后详情");
+        assert!(detail.steps.is_empty());
+        assert_eq!(detail.recording.step_count, 0);
     }
 }

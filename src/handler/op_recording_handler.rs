@@ -292,7 +292,11 @@ pub async fn update_step(
         ("recordingId" = i64, Path, description = "录制 ID"),
         ("stepId" = i64, Path, description = "步骤 ID")
     ),
-    responses((status = 200, description = "删除成功")),
+    responses(
+        (status = 200, description = "删除成功"),
+        (status = 400, description = "录制已归档"),
+        (status = 404, description = "步骤不存在")
+    ),
     tag = "tool-recording"
 )]
 pub async fn remove_step(
@@ -316,7 +320,11 @@ pub async fn remove_step(
     delete,
     path = "/tool/recording/{recordingId}/steps",
     params(("recordingId" = i64, Path, description = "录制 ID")),
-    responses((status = 200, description = "清空成功")),
+    responses(
+        (status = 200, description = "清空成功"),
+        (status = 400, description = "录制已归档"),
+        (status = 404, description = "录制不存在")
+    ),
     tag = "tool-recording"
 )]
 pub async fn clear_steps(

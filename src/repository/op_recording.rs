@@ -57,6 +57,17 @@ pub(crate) fn is_step_limit_error(e: &DbErr) -> bool {
     e.to_string().contains(STEP_SLOT_FULL_TAG)
 }
 
+/// 步骤写闸命中"录制已归档"时返回的专用错误标记（b585）。
+///
+/// 编辑/删步/清空与归档操作在抬头这一行上以条件 UPDATE 串行化；落败方需要把
+/// "已归档"与"不存在/跨租户"区分开：前者折 400 可读原因，后者折 404 不泄漏存在性。
+pub(crate) const RECORDING_ARCHIVED_TAG: &str = "op_recording_archived";
+
+/// 识别"录制已归档"错误标记（三方言文本统一取标记子串）。
+pub(crate) fn is_recording_archived_error(e: &DbErr) -> bool {
+    e.to_string().contains(RECORDING_ARCHIVED_TAG)
+}
+
 /// 录制抬头 Repository
 #[derive(Clone)]
 pub struct OpRecordingRepository {
@@ -396,14 +407,68 @@ impl OpRecordingRepository {
         Ok((head, written))
     }
 
+    /// 步骤写闸：在同一事务内锁住抬头并确认录制未归档（b585）。
+    ///
+    /// 条件 `UPDATE ... WHERE status <> 'archived'` 同时完成三件事：
+    /// 1. 校验录制存在、属于 `tenant_scope` 且未归档；
+    /// 2. 写入抬头 `update_time`（编辑/删步/清空后列表排序随之更新）；
+    /// 3. 在抬头这一行上加锁，使步骤写与归档、追加步骤在数据库层串行化，
+    ///    消除「service 预检未归档 → 并发归档 → 仓储继续写」的 TOCTOU 窗口。
+    ///
+    /// 0 行时回查一次区分"已归档"（专用错误标记）与"不存在/跨租户"（`Ok(false)`）。
+    /// 返回 `Ok(false)` 时调用方必须回滚事务后再返回 `None`。
+    async fn guard_recording_writable<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        recording_id: i64,
+        tenant_scope: Option<i64>,
+        now: NaiveDateTime,
+    ) -> Result<bool, DbErr> {
+        let mut q = Recording::update_many()
+            .col_expr(Column::UpdateTime, Expr::value(now))
+            .filter(Column::RecordingId.eq(recording_id))
+            .filter(Column::Status.ne("archived"));
+        if let Some(t) = tenant_scope {
+            q = q.filter(Column::TenantId.eq(t));
+        }
+        if q.exec(conn).await?.rows_affected > 0 {
+            return Ok(true);
+        }
+        let mut lookup = Recording::find().filter(Column::RecordingId.eq(recording_id));
+        if let Some(t) = tenant_scope {
+            lookup = lookup.filter(Column::TenantId.eq(t));
+        }
+        if lookup
+            .one(conn)
+            .await?
+            .is_some_and(|r| r.status == "archived")
+        {
+            return Err(DbErr::Custom(RECORDING_ARCHIVED_TAG.to_string()));
+        }
+        Ok(false)
+    }
+
     /// 就地改一步：**`seq` 与 `headers_json` 不动**。
     ///
     /// - `seq` 不动是语义决定：改"这一步期望什么状态码"不是"把这一步挪到别处"，重排会让
     ///   用户刚看完的顺序在保存后变样（也让"第 3 步引用了第 2 步抽出的变量"这种关系失去锚点）。
     /// - `headers_json` 不动也是语义决定：它是**采集产物**（可回放头白名单的实拍值），
     ///   不是界面上可编辑的字段；让编辑通道顺手覆盖它，等于把"这次请求当时的头"改成"编辑者猜的头"。
+    /// - `content_type` 同样不在可编辑面内：由 service 继承原值参与校验，仓储不得用传入值覆盖。
     ///
-    /// 返回 `None` = 该步不在这个录制里或跨租户（调用方统一折成 404，不泄漏存在性）。
+    /// 返回 `None` = 该步不在这个录制里或跨租户（调用方统一折成 404，不泄漏存在性）；
+    /// 录制已归档时返回带 [`RECORDING_ARCHIVED_TAG`] 的错误（调用方折 400）。
+    ///
+    /// b585：旧实现先读出整行 `Model` 再 `model.into()` 做 `am.update()`（把包括 `seq` /
+    /// `headers_json` / `content_type` / `create_time` 在内的全部旧列一并回写），且抬头
+    /// `update_time` 另起一条自动提交语句：
+    /// - 并发两次编辑时后写者用旧快照覆盖前写者刚改的字段（丢失更新）；
+    /// - 与 `compact_seq` / 归档并发时旧 `seq` 回写覆盖重排结果、check-then-write 仍可改已归档录制；
+    /// - 步骤已更新而抬头 `update_time` 失败时两步不原子。
+    ///
+    /// 现改为单事务：先过 `guard_recording_writable`（同事务写抬头时间并锁行），再用
+    /// 显式列条件 `UPDATE` 只写 7 个可编辑字段，最后事务内重读返回；任一条件不满足
+    /// 即回滚，事务外永远观察不到半成品。
     pub async fn update_step_fields(
         &self,
         recording_id: i64,
@@ -412,122 +477,146 @@ impl OpRecordingRepository {
         step: &StepSeed,
         now: NaiveDateTime,
     ) -> Result<Option<StepModel>, DbErr> {
-        let existing = Step::find()
-            .filter(StepColumn::StepId.eq(step_id))
-            .filter(StepColumn::RecordingId.eq(recording_id))
-            .one(self.base.db())
-            .await?;
-        let Some(model) = existing else {
-            return Ok(None);
-        };
-        if let Some(t) = tenant_scope
-            && model.tenant_id != t
+        let txn = self.base.db().begin().await?;
+        if !self
+            .guard_recording_writable(&txn, recording_id, tenant_scope, now)
+            .await?
         {
+            txn.rollback().await?;
             return Ok(None);
         }
-        let mut am: StepActiveModel = model.into();
-        am.method = Set(step.method.clone());
-        am.path = Set(step.path.clone());
-        am.query_string = Set(step.query_string.clone());
-        am.content_type = Set(step.content_type.clone());
-        am.body = Set(step.body.clone());
-        am.extract_json = Set(step.extract_json.clone());
-        am.expect_status = Set(step.expect_status);
-        am.note = Set(step.note.clone());
-        let updated = am.update(self.base.db()).await?;
-        // 抬头 update_time 跟着走：列表默认按它排序，"刚改过"应当排到前面
-        Recording::update_many()
-            .col_expr(Column::UpdateTime, Expr::value(now))
-            .filter(Column::RecordingId.eq(recording_id))
-            .exec(self.base.db())
-            .await?;
-        Ok(Some(updated))
+        let mut q = Step::update_many()
+            .col_expr(StepColumn::Method, Expr::value(step.method.clone()))
+            .col_expr(StepColumn::Path, Expr::value(step.path.clone()))
+            .col_expr(
+                StepColumn::QueryString,
+                Expr::value(step.query_string.clone()),
+            )
+            .col_expr(StepColumn::Body, Expr::value(step.body.clone()))
+            .col_expr(
+                StepColumn::ExtractJson,
+                Expr::value(step.extract_json.clone()),
+            )
+            .col_expr(StepColumn::ExpectStatus, Expr::value(step.expect_status))
+            .col_expr(StepColumn::Note, Expr::value(step.note.clone()))
+            .filter(StepColumn::StepId.eq(step_id))
+            .filter(StepColumn::RecordingId.eq(recording_id));
+        if let Some(t) = tenant_scope {
+            q = q.filter(StepColumn::TenantId.eq(t));
+        }
+        if q.exec(&txn).await?.rows_affected == 0 {
+            txn.rollback().await?;
+            return Ok(None);
+        }
+        let updated = Step::find_by_id(step_id).one(&txn).await?;
+        txn.commit().await?;
+        Ok(updated)
     }
 
-    /// 用真实行数**重算**抬头 step_count（清空/删步后的收敛点）。
+    /// 删除一步，并在**同一事务**内完成：抬头写闸/租户校验、删行、后续序号前移、
+    /// 抬头 `step_count` 重算。返回事务内重算后的真实步数。
     ///
-    /// 为什么不让调用方 `-1`：并发下减法会漂，而重算是幂等的。
-    pub async fn recount_steps(&self, recording_id: i64, now: NaiveDateTime) -> Result<i32, DbErr> {
-        let actual = Step::find()
-            .filter(StepColumn::RecordingId.eq(recording_id))
-            .count(self.base.db())
-            .await? as i32;
-        Recording::update_many()
-            .col_expr(Column::StepCount, Expr::value(actual))
-            .col_expr(Column::UpdateTime, Expr::value(now))
-            .filter(Column::RecordingId.eq(recording_id))
-            .exec(self.base.db())
-            .await?;
-        Ok(actual)
-    }
-
-    pub async fn delete_steps_of(&self, recording_id: i64) -> Result<u64, DbErr> {
-        let res = Step::delete_many()
-            .filter(StepColumn::RecordingId.eq(recording_id))
-            .exec(self.base.db())
-            .await?;
-        Ok(res.rows_affected)
-    }
-
+    /// `None` = 录制不存在/跨租户，或该步不存在/跨租户（调用方折 404）；
+    /// 录制已归档时返回带 [`RECORDING_ARCHIVED_TAG`] 的错误（调用方折 400）。
+    ///
+    /// b339 曾把 `step_count` 重算收进 `compact_seq` 的事务，但删行本身仍在事务外：
+    /// ① 删行已提交而 `compact_seq` 失败时，抬头步数与序号永久漂移；
+    /// ② `compact_seq` 在 `begin()` 之前读步骤快照，再在事务内按旧快照重排，
+    ///    与并发删步/追加交错时会把旧 `seq` 写回覆盖别人的结果甚至撞唯一索引。
+    /// b585 把删行、重排、抬头写合并为一个事务，并复用统一的抬头写闸串行化同一录制的
+    /// 步骤写（与 `append_step` / `update_step_fields` 保持「先锁抬头、再动步骤」同序）。
     pub async fn delete_step(
         &self,
         recording_id: i64,
         step_id: i64,
         tenant_scope: Option<i64>,
-    ) -> Result<u64, DbErr> {
-        let mut q = Step::delete_many()
+        now: NaiveDateTime,
+    ) -> Result<Option<i32>, DbErr> {
+        let txn = self.base.db().begin().await?;
+        if !self
+            .guard_recording_writable(&txn, recording_id, tenant_scope, now)
+            .await?
+        {
+            txn.rollback().await?;
+            return Ok(None);
+        }
+        let mut del = Step::delete_many()
             .filter(StepColumn::RecordingId.eq(recording_id))
             .filter(StepColumn::StepId.eq(step_id));
         if let Some(t) = tenant_scope {
-            q = q.filter(StepColumn::TenantId.eq(t));
+            del = del.filter(StepColumn::TenantId.eq(t));
         }
-        let res = q.exec(self.base.db()).await?;
-        Ok(res.rows_affected)
+        if del.exec(&txn).await?.rows_affected == 0 {
+            txn.rollback().await?;
+            return Ok(None);
+        }
+        // 事务内读取剩余步骤并收敛为 1..n：先把序号挪到负区间，避免逐行回写时撞唯一索引。
+        let steps = Step::find()
+            .filter(StepColumn::RecordingId.eq(recording_id))
+            .order_by_asc(StepColumn::Seq)
+            .all(&txn)
+            .await?;
+        for (idx, s) in steps.iter().enumerate() {
+            Step::update_many()
+                .col_expr(StepColumn::Seq, Expr::value(-(idx as i32) - 1))
+                .filter(StepColumn::StepId.eq(s.step_id))
+                .filter(StepColumn::RecordingId.eq(recording_id))
+                .exec(&txn)
+                .await?;
+        }
+        for (idx, s) in steps.iter().enumerate() {
+            Step::update_many()
+                .col_expr(StepColumn::Seq, Expr::value(idx as i32 + 1))
+                .filter(StepColumn::StepId.eq(s.step_id))
+                .filter(StepColumn::RecordingId.eq(recording_id))
+                .exec(&txn)
+                .await?;
+        }
+        let actual = steps.len() as i32;
+        Recording::update_many()
+            .col_expr(Column::StepCount, Expr::value(actual))
+            .filter(Column::RecordingId.eq(recording_id))
+            .exec(&txn)
+            .await?;
+        txn.commit().await?;
+        Ok(Some(actual))
     }
 
-    /// 删步后把后续序号前移，保持 `1..n` 连续。
+    /// 清空某录制的全部步骤（b585）：与抬头写闸/`update_time`/`step_count` 同事务。
     ///
-    /// 回放按 `seq` 排序，**不要求**连续；但"第 3 步被删了"之后 UI 上出现 `1,2,4`
-    /// 会让人以为丢了数据。这里做一次收敛，且只在同一事务内改本录制的行。
-    ///
-    /// b339：抬头 `step_count` 的重算**必须与 seq 前移同一个事务**。旧实现 commit 之后
-    /// 再调 `recount_steps`（它自己开一条 UPDATE）：commit 成功后若该 UPDATE 遇到连接
-    /// 抖动/锁等待超时，`sys_op_recording_step` 已改、抬头仍是旧值，列表"N 步"与详情
-    /// "实际 n 步"永久不一致，且没有补偿点（重试删步不会命中已删行）。
-    /// 返回值即本次事务内 COUNT 到的真实步数，调用方不再重复 recount。
-    pub async fn compact_seq(&self, recording_id: i64, now: NaiveDateTime) -> Result<i32, DbErr> {
-        let steps = self.steps_of(recording_id).await?;
+    /// 旧实现 `delete_steps_of` 自动提交后再单独 `recount_steps`：中途失败会留下
+    /// "步骤已清空、抬头仍显示 N 步"的永久漂移，且不检查归档状态（已归档录制可被清空）。
+    /// `None` / 归档错误的语义与 [`Self::delete_step`] 一致。
+    pub async fn clear_steps(
+        &self,
+        recording_id: i64,
+        tenant_scope: Option<i64>,
+        now: NaiveDateTime,
+    ) -> Result<Option<i32>, DbErr> {
         let txn = self.base.db().begin().await?;
-        if !steps.is_empty() {
-            // 先把所有序号挪到负区间，避免 UPDATE 过程中撞唯一索引（1→1 之外的瞬时重复）
-            for (idx, s) in steps.iter().enumerate() {
-                Step::update_many()
-                    .col_expr(StepColumn::Seq, Expr::value(-(idx as i32) - 1))
-                    .filter(StepColumn::StepId.eq(s.step_id))
-                    .exec(&txn)
-                    .await?;
-            }
-            for (idx, s) in steps.iter().enumerate() {
-                Step::update_many()
-                    .col_expr(StepColumn::Seq, Expr::value(idx as i32 + 1))
-                    .filter(StepColumn::StepId.eq(s.step_id))
-                    .exec(&txn)
-                    .await?;
-            }
+        if !self
+            .guard_recording_writable(&txn, recording_id, tenant_scope, now)
+            .await?
+        {
+            txn.rollback().await?;
+            return Ok(None);
         }
-        // 事务内 COUNT：与 seq 的最终态同一快照，提交后不会与行数漂移
+        let mut del = Step::delete_many().filter(StepColumn::RecordingId.eq(recording_id));
+        if let Some(t) = tenant_scope {
+            del = del.filter(StepColumn::TenantId.eq(t));
+        }
+        del.exec(&txn).await?;
         let actual = Step::find()
             .filter(StepColumn::RecordingId.eq(recording_id))
             .count(&txn)
             .await? as i32;
         Recording::update_many()
             .col_expr(Column::StepCount, Expr::value(actual))
-            .col_expr(Column::UpdateTime, Expr::value(now))
             .filter(Column::RecordingId.eq(recording_id))
             .exec(&txn)
             .await?;
         txn.commit().await?;
-        Ok(actual)
+        Ok(Some(actual))
     }
 
     // ==================== 运行记录 ====================
@@ -901,7 +990,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_seq_closes_gaps_after_step_delete() {
+    async fn delete_step_compacts_seq_and_recounts_header_atomically() {
         let db = mem_db().await;
         let repo = OpRecordingRepository::new(db);
         let rec = repo.insert(seed(0)).await.expect("建录制");
@@ -913,12 +1002,11 @@ mod tests {
         }
         let steps = repo.steps_of(rec.recording_id).await.unwrap();
         let middle = &steps[1];
-        let removed = repo
-            .delete_step(rec.recording_id, middle.step_id, None)
+        let remaining = repo
+            .delete_step(rec.recording_id, middle.step_id, None, now)
             .await
             .unwrap();
-        assert_eq!(removed, 1);
-        repo.compact_seq(rec.recording_id, now).await.unwrap();
+        assert_eq!(remaining, Some(2), "删步事务内应重算返回真实剩余步数");
         let after = repo.steps_of(rec.recording_id).await.unwrap();
         assert_eq!(
             after.iter().map(|s| s.seq).collect::<Vec<_>>(),
@@ -932,6 +1020,321 @@ mod tests {
         );
         let header = repo.find_by_id(rec.recording_id).await.unwrap().unwrap();
         assert_eq!(header.step_count, 2);
+    }
+
+    /// b585 形状锁：步骤编辑必须单事务 + 显式列条件 UPDATE，禁止旧快照整行回写；
+    /// 删步/清空必须与抬头写闸、step_count 同事务；拆段旧方法不得再存在。
+    #[test]
+    fn b585_step_writes_are_transactional_explicit_columns_and_archive_guarded() {
+        let src = include_str!("op_recording.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let update = crate::common::prod_scan::fn_body(prod, "pub async fn update_step_fields")
+            .expect("update_step_fields 函数体采集失败");
+        assert!(
+            !update.contains("model.into()"),
+            "禁止把读到的旧 Model 整体转 ActiveModel 回写"
+        );
+        assert!(
+            !update.contains("am.update("),
+            "禁止整行 ActiveModel 回写（会覆盖并发改过的 seq/headers/元数据）"
+        );
+        assert!(update.contains("guard_recording_writable"));
+        assert!(update.contains("begin()"));
+        assert!(update.contains("Step::update_many()"));
+        for col in [
+            "StepColumn::Method",
+            "StepColumn::Path",
+            "StepColumn::QueryString",
+            "StepColumn::Body",
+            "StepColumn::ExtractJson",
+            "StepColumn::ExpectStatus",
+            "StepColumn::Note",
+        ] {
+            assert!(update.contains(col), "可编辑列缺失: {col}");
+        }
+        for forbidden in [
+            "StepColumn::ContentType",
+            "StepColumn::HeadersJson",
+            "StepColumn::Seq",
+        ] {
+            assert!(
+                !update.contains(forbidden),
+                "编辑通道不得写不可编辑列: {forbidden}"
+            );
+        }
+        assert!(
+            !update.contains("col_expr(StepColumn::TenantId"),
+            "编辑通道不得改写所属租户（仅允许 WHERE 租户过滤）"
+        );
+
+        let del = crate::common::prod_scan::fn_body(prod, "pub async fn delete_step")
+            .expect("delete_step 函数体采集失败");
+        assert!(del.contains("guard_recording_writable"));
+        assert!(del.contains("begin()"));
+        assert!(del.contains("Step::delete_many()"));
+        assert!(del.contains("Column::StepCount"));
+        assert!(
+            !del.contains("compact_seq"),
+            "删步与重排/计数不得再拆成两个事务"
+        );
+
+        let clear = crate::common::prod_scan::fn_body(prod, "pub async fn clear_steps")
+            .expect("clear_steps 函数体采集失败");
+        assert!(clear.contains("guard_recording_writable"));
+        assert!(clear.contains("begin()"));
+        assert!(clear.contains("Step::delete_many()"));
+        assert!(clear.contains("Column::StepCount"));
+
+        for removed in [
+            "pub async fn compact_seq",
+            "pub async fn recount_steps",
+            "pub async fn delete_steps_of",
+        ] {
+            assert!(
+                crate::common::prod_scan::fn_body(prod, removed).is_none(),
+                "拆段旧方法必须移除，避免绕过统一事务与归档写闸: {removed}"
+            );
+        }
+    }
+
+    /// b585 真库回归（编辑）：显式列更新保留 content_type/headers/seq，抬头 update_time 与步骤同事务；
+    /// 归档态拒绝且无部分写入；跨租户返回 None 且抬头时间回滚。
+    #[tokio::test]
+    async fn b585_update_step_fields_is_atomic_and_archive_guarded() {
+        let db = mem_db().await;
+        let repo = OpRecordingRepository::new(db.clone());
+        let rec = repo.insert(seed(3)).await.unwrap();
+        let t0 = chrono::NaiveDateTime::parse_from_str("2026-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .unwrap();
+        let t1 = chrono::NaiveDateTime::parse_from_str("2026-01-02 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .unwrap();
+        let t2 = chrono::NaiveDateTime::parse_from_str("2026-01-03 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .unwrap();
+        let original = StepSeed {
+            headers_json: Some(r#"{"accept":"application/json"}"#.to_string()),
+            ..step("/origin")
+        };
+        let (first, _) = repo
+            .append_step(rec.recording_id, 3, original, t0)
+            .await
+            .unwrap();
+        let patch = StepSeed {
+            method: "PATCH".to_string(),
+            path: "/edited".to_string(),
+            content_type: Some("text/plain".to_string()),
+            expect_status: Some(201),
+            note: Some("edited".to_string()),
+            ..step("/edited")
+        };
+        let updated = repo
+            .update_step_fields(rec.recording_id, first.step_id, Some(3), &patch, t1)
+            .await
+            .unwrap()
+            .expect("同租户应命中该步");
+        assert_eq!(updated.method, "PATCH");
+        assert_eq!(updated.path, "/edited");
+        assert_eq!(updated.expect_status, Some(201));
+        assert_eq!(updated.note.as_deref(), Some("edited"));
+        assert_eq!(
+            updated.content_type.as_deref(),
+            Some("application/json"),
+            "content_type 不是编辑面，不得被入参覆盖"
+        );
+        assert_eq!(updated.seq, 1, "seq 不得变化");
+        assert_eq!(
+            updated.headers_json.as_deref(),
+            Some(r#"{"accept":"application/json"}"#),
+            "headers_json 是采集产物，不得被覆盖"
+        );
+        let header = repo.find_by_id(rec.recording_id).await.unwrap().unwrap();
+        assert_eq!(
+            header.update_time,
+            Some(t1),
+            "抬头 update_time 必须与步骤同事务写入"
+        );
+
+        // 跨租户：返回 None，且先前写入的抬头时间必须随事务回滚。
+        let other_tenant = repo
+            .update_step_fields(rec.recording_id, first.step_id, Some(99), &patch, t2)
+            .await
+            .unwrap();
+        assert!(other_tenant.is_none(), "跨租户不得改步");
+        let header = repo.find_by_id(rec.recording_id).await.unwrap().unwrap();
+        assert_eq!(
+            header.update_time,
+            Some(t1),
+            "跨租户拒绝时不得留下抬头 update_time 更新"
+        );
+
+        // 归档态：返回专用归档标记，步骤与抬头时间均不变。
+        Recording::update_many()
+            .col_expr(Column::Status, Expr::value("archived"))
+            .filter(Column::RecordingId.eq(rec.recording_id))
+            .exec(&db)
+            .await
+            .unwrap();
+        let err = repo
+            .update_step_fields(rec.recording_id, first.step_id, Some(3), &patch, t2)
+            .await
+            .expect_err("归档录制必须拒绝改步骤");
+        assert!(
+            is_recording_archived_error(&err),
+            "归档拒绝应带专用标记，实际: {err}"
+        );
+        let stored = repo.find_step(first.step_id).await.unwrap().unwrap();
+        assert_eq!(stored.path, "/edited", "被拒编辑不得改动步骤");
+        let header = repo.find_by_id(rec.recording_id).await.unwrap().unwrap();
+        assert_eq!(header.update_time, Some(t1), "被拒编辑不得推进抬头时间");
+    }
+
+    /// b585 真库回归（删步/清空）：归档拒绝、租户回滚、删步重排+计数、清空+计数均原子。
+    #[tokio::test]
+    async fn b585_delete_and_clear_steps_are_atomic_and_archive_guarded() {
+        let db = mem_db().await;
+        let repo = OpRecordingRepository::new(db.clone());
+        let rec = repo.insert(seed(5)).await.unwrap();
+        let t0 = chrono::NaiveDateTime::parse_from_str("2026-02-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .unwrap();
+        let t1 = chrono::NaiveDateTime::parse_from_str("2026-02-02 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .unwrap();
+        let t2 = chrono::NaiveDateTime::parse_from_str("2026-02-03 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .unwrap();
+        for p in ["/a", "/b", "/c"] {
+            repo.append_step(rec.recording_id, 5, step(p), t0)
+                .await
+                .unwrap();
+        }
+        let steps = repo.steps_of(rec.recording_id).await.unwrap();
+        let middle_id = steps[1].step_id;
+
+        // 归档态：删步与清空都必须拒绝，且不产生半提交。
+        Recording::update_many()
+            .col_expr(Column::Status, Expr::value("archived"))
+            .filter(Column::RecordingId.eq(rec.recording_id))
+            .exec(&db)
+            .await
+            .unwrap();
+        let del_err = repo
+            .delete_step(rec.recording_id, middle_id, Some(5), t1)
+            .await
+            .expect_err("归档录制必须拒绝删步");
+        assert!(is_recording_archived_error(&del_err));
+        let clear_err = repo
+            .clear_steps(rec.recording_id, Some(5), t1)
+            .await
+            .expect_err("归档录制必须拒绝清空步骤");
+        assert!(is_recording_archived_error(&clear_err));
+        assert_eq!(repo.steps_of(rec.recording_id).await.unwrap().len(), 3);
+        let header = repo.find_by_id(rec.recording_id).await.unwrap().unwrap();
+        assert_eq!(header.step_count, 3);
+        assert_eq!(header.update_time, Some(t0), "归档拒绝不得推进抬头时间");
+
+        // 恢复 ready；跨租户删步返回 None 且抬头时间不变。
+        Recording::update_many()
+            .col_expr(Column::Status, Expr::value("ready"))
+            .filter(Column::RecordingId.eq(rec.recording_id))
+            .exec(&db)
+            .await
+            .unwrap();
+        let wrong_tenant = repo
+            .delete_step(rec.recording_id, middle_id, Some(99), t1)
+            .await
+            .unwrap();
+        assert!(wrong_tenant.is_none(), "跨租户删步必须返回 None");
+        let header = repo.find_by_id(rec.recording_id).await.unwrap().unwrap();
+        assert_eq!(header.update_time, Some(t0), "拒绝事务必须回滚抬头时间");
+
+        // 正常删中间一步：剩余步数 2、seq 收敛 1..2、抬头计数与时间同步。
+        let remaining = repo
+            .delete_step(rec.recording_id, middle_id, Some(5), t1)
+            .await
+            .unwrap();
+        assert_eq!(remaining, Some(2));
+        let after = repo.steps_of(rec.recording_id).await.unwrap();
+        assert_eq!(after.iter().map(|s| s.seq).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(
+            after.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(),
+            vec!["/a", "/c"]
+        );
+        let header = repo.find_by_id(rec.recording_id).await.unwrap().unwrap();
+        assert_eq!(header.step_count, 2);
+        assert_eq!(header.update_time, Some(t1));
+
+        // 跨租户清空返回 None 不清行；同租户清空后计数归零、抬头时间同步。
+        assert!(
+            repo.clear_steps(rec.recording_id, Some(99), t2)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(repo.steps_of(rec.recording_id).await.unwrap().len(), 2);
+        assert_eq!(
+            repo.find_by_id(rec.recording_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .update_time,
+            Some(t1)
+        );
+        assert_eq!(
+            repo.clear_steps(rec.recording_id, Some(5), t2)
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        assert!(repo.steps_of(rec.recording_id).await.unwrap().is_empty());
+        let header = repo.find_by_id(rec.recording_id).await.unwrap().unwrap();
+        assert_eq!(header.step_count, 0);
+        assert_eq!(header.update_time, Some(t2));
+
+        // 不存在录制的删步/清空均返回 None（不折成内部错误）。
+        assert!(
+            repo.delete_step(999_999, middle_id, None, t2)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(repo.clear_steps(999_999, None, t2).await.unwrap().is_none());
+    }
+
+    /// b585 并发回归：同一录制两路并发删不同步骤，必须在抬头写闸上串行化；
+    /// 最终剩余步骤 seq 连续、抬头 step_count 等于真实行数，且两路都成功。
+    #[tokio::test]
+    async fn b585_concurrent_delete_steps_serialize_on_recording_guard() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let repo = OpRecordingRepository::new(db.clone());
+        let t0 = chrono::NaiveDateTime::parse_from_str("2026-03-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .unwrap();
+        let t1 = chrono::NaiveDateTime::parse_from_str("2026-03-02 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .unwrap();
+        let rec = repo.insert(seed(0)).await.unwrap();
+        for p in ["/a", "/b", "/c"] {
+            repo.append_step(rec.recording_id, 0, step(p), t0)
+                .await
+                .unwrap();
+        }
+        let steps = repo.steps_of(rec.recording_id).await.unwrap();
+        let (id1, id2) = (steps[0].step_id, steps[2].step_id);
+        let repo2 = repo.clone();
+        let (r1, r2) = tokio::join!(
+            repo.delete_step(rec.recording_id, id1, None, t1),
+            repo2.delete_step(rec.recording_id, id2, None, t1),
+        );
+        let c1 = r1.expect("并发删步 1 失败").expect("并发删步 1 未命中");
+        let c2 = r2.expect("并发删步 2 失败").expect("并发删步 2 未命中");
+        assert_eq!(
+            BTreeSet::from([c1, c2]),
+            BTreeSet::from([1, 2]),
+            "两路删除应分别返回剩余步数 2 与 1"
+        );
+        let after = repo.steps_of(rec.recording_id).await.unwrap();
+        assert_eq!(after.len(), 1, "三步删两步后只剩一步");
+        assert_eq!(after[0].seq, 1, "并发删步后 seq 必须仍从 1 连续");
+        assert_eq!(after[0].path, "/b", "两路删除的是 /a 与 /c，剩余必须是 /b");
+        let header = repo.find_by_id(rec.recording_id).await.unwrap().unwrap();
+        assert_eq!(header.step_count, 1, "抬头计数必须收敛为真实剩余行数");
     }
 
     #[tokio::test]
