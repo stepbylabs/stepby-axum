@@ -173,9 +173,10 @@ pub struct RecordingCreateDto {
 pub struct RecordingUpdateDto {
     pub recording_id: i64,
     pub name: String,
+    /// 说明（未传/null 保留现值；显式空串清空）
     #[serde(default)]
     pub description: Option<String>,
-    /// ready / draft / archived
+    /// ready / draft / archived（未传/null 保留现值）
     #[serde(default)]
     pub status: Option<String>,
 }
@@ -1097,19 +1098,45 @@ impl OpRecordingService {
             )));
         }
         validate_description(dto.description.as_ref())?;
-        let status = match dto.status.as_deref().unwrap_or("ready") {
-            s @ ("draft" | "ready" | "archived") => s.to_string(),
-            other => {
+        let requested_status = match dto.status.as_deref() {
+            Some(s @ ("draft" | "ready" | "archived")) => Some(s.to_string()),
+            Some(other) => {
                 return Err(ServiceError::bad_request(&format!(
                     "{}: {other}",
                     pick("不支持的状态", "Unsupported status")
                 )));
             }
+            None => None,
         };
         let now = crate::common::datetime::now_naive();
         // b469：before 必须在事务内重读——事务外读到的行与将要改到的行可能不同版本。
         let txn = self.repo.db().begin().await?;
-        let before = self.repo.find_by_id_conn(&txn, dto.recording_id).await?;
+        let before = self
+            .repo
+            .find_by_id_conn(&txn, dto.recording_id)
+            .await?
+            .filter(|r| tenant_scope.is_none_or(|t| r.tenant_id == t));
+        let Some(before) = before else {
+            txn.rollback().await?;
+            return Err(ServiceError::not_found(pick(
+                "录制不存在或无权修改",
+                "Recording not found or not editable",
+            )));
+        };
+        // b561：编辑是部分更新——未传 status 必须保留原状态（否则改名会把已归档录制
+        // 静默重置为 ready）；未传 description 保留原说明，显式空串才清空。
+        let status = requested_status.unwrap_or_else(|| before.status.clone());
+        let description = match dto.description.as_ref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => before.description.clone(),
+        };
         let affected = self
             .repo
             .touch_meta_conn(
@@ -1117,49 +1144,46 @@ impl OpRecordingService {
                 dto.recording_id,
                 tenant_scope,
                 name.to_string(),
-                dto.description
-                    .map(|d| d.trim().to_string())
-                    .filter(|d| !d.is_empty()),
+                description,
                 status,
                 now,
             )
             .await?;
         if affected == 0 {
+            txn.rollback().await?;
             // 0 行 = 不存在或无权限 ⇒ 什么都没改，不产生审计记录
             return Err(ServiceError::not_found(pick(
                 "录制不存在或无权修改",
                 "Recording not found or not editable",
             )));
         }
-        if let Some(before) = before {
-            // b474：**不得用 before 冒充 after**。
-            //
-            // 原实现 `.unwrap_or_else(|| before.clone())`：`touch_meta_conn` 已 affected==1
-            // 的前提下重读为空（并发删除 / 可见性变化），会落一条 "before == after" 的审计，
-            // 等于告诉取证者"这次改了什么都没变"——比缺记录更难排查。
-            // 与同文件 1105 行"before 必须在事务内重读"同一条纪律：after 必须来自真实重读。
-            //
-            // 重读为空 ⇒ 行在本事务提交前就被删掉（同一事务内不会，故只可能是隔离级/驱动
-            // 异常）。此时**不写 UPDATE 审计**（写一条假 after 比不写更坏），留 WARN 点名。
-            match self.repo.find_by_id_conn(&txn, dto.recording_id).await? {
-                Some(after) => {
-                    crate::service::sys_audit_change_service::audit_update(
-                        &txn,
-                        "sys_op_recording",
-                        &dto.recording_id.to_string(),
-                        &before,
-                        &after,
-                        operator_user_id,
-                        Some(operator_name),
-                    )
-                    .await?;
-                }
-                None => {
-                    tracing::warn!(
-                        recording_id = dto.recording_id,
-                        "录制元信息更新后重读为空（affected==1 但读不到行）：不写 UPDATE 审计，避免 before==after 的假留痕"
-                    );
-                }
+        // b474：**不得用 before 冒充 after**。
+        //
+        // 原实现 `.unwrap_or_else(|| before.clone())`：`touch_meta_conn` 已 affected==1
+        // 的前提下重读为空（并发删除 / 可见性变化），会落一条 "before == after" 的审计，
+        // 等于告诉取证者"这次改了什么都没变"——比缺记录更难排查。
+        // 与同文件"before 必须在事务内重读"同一条纪律：after 必须来自真实重读。
+        //
+        // 重读为空 ⇒ 行在本事务提交前就被删掉（同一事务内不会，故只可能是隔离级/驱动
+        // 异常）。此时**不写 UPDATE 审计**（写一条假 after 比不写更坏），留 WARN 点名。
+        match self.repo.find_by_id_conn(&txn, dto.recording_id).await? {
+            Some(after) => {
+                crate::service::sys_audit_change_service::audit_update(
+                    &txn,
+                    "sys_op_recording",
+                    &dto.recording_id.to_string(),
+                    &before,
+                    &after,
+                    operator_user_id,
+                    Some(operator_name),
+                )
+                .await?;
+            }
+            None => {
+                tracing::warn!(
+                    recording_id = dto.recording_id,
+                    "录制元信息更新后重读为空（affected==1 但读不到行）：不写 UPDATE 审计，避免 before==after 的假留痕"
+                );
             }
         }
         txn.commit().await?;
@@ -1938,5 +1962,102 @@ mod tests {
         assert!(validate_step_path(&ascii).is_ok());
         let ascii_over = format!("/{}", "a".repeat(512));
         assert!(validate_step_path(&ascii_over).is_err());
+    }
+
+    /// b561：编辑录制是部分更新——未传 status/description 时保留现值（改名不得把
+    /// archived 静默恢复为 ready 或清空说明）；显式空串说明才清空，显式 status 才改状态。
+    #[tokio::test]
+    async fn update_preserves_omitted_status_and_description() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let svc = OpRecordingService::new(db.clone());
+        let created = svc
+            .create(
+                RecordingCreateDto {
+                    name: "b561录制".into(),
+                    description: Some("原始说明".into()),
+                    source: Some("api".into()),
+                },
+                1,
+                Some(561001),
+                "b561_tester",
+            )
+            .await
+            .expect("新建录制");
+        let id = created.recording_id;
+        svc.update(
+            RecordingUpdateDto {
+                recording_id: id,
+                name: "b561录制".into(),
+                description: Some("原始说明".into()),
+                status: Some("archived".into()),
+            },
+            Some(1),
+            Some(561001),
+            "b561_tester",
+        )
+        .await
+        .expect("置为归档");
+
+        svc.update(
+            RecordingUpdateDto {
+                recording_id: id,
+                name: "b561改名".into(),
+                description: None,
+                status: None,
+            },
+            Some(1),
+            Some(561001),
+            "b561_tester",
+        )
+        .await
+        .expect("未传可选字段的部分编辑");
+        let row = svc.detail(id, Some(1)).await.expect("详情").recording;
+        assert_eq!(row.name, "b561改名");
+        assert_eq!(
+            row.status, "archived",
+            "未传 status 不得把归档录制重置为 ready"
+        );
+        assert_eq!(
+            row.description.as_deref(),
+            Some("原始说明"),
+            "未传 description 不得清空原说明"
+        );
+
+        svc.update(
+            RecordingUpdateDto {
+                recording_id: id,
+                name: "b561再改".into(),
+                description: Some("   ".into()),
+                status: Some("draft".into()),
+            },
+            Some(1),
+            Some(561001),
+            "b561_tester",
+        )
+        .await
+        .expect("清空说明并改状态");
+        let row = svc.detail(id, Some(1)).await.expect("详情").recording;
+        assert_eq!(row.status, "draft");
+        assert_eq!(row.description, None, "显式空白说明应清空");
+
+        let err = svc
+            .update(
+                RecordingUpdateDto {
+                    recording_id: id,
+                    name: "越权改名".into(),
+                    description: None,
+                    status: None,
+                },
+                Some(2),
+                Some(561001),
+                "b561_tester",
+            )
+            .await
+            .expect_err("跨租户编辑必须拒绝");
+        assert_eq!(err.code, 404);
+        let row = svc.detail(id, Some(1)).await.expect("详情").recording;
+        assert_eq!(row.name, "b561再改", "越权请求不得改动原行");
     }
 }

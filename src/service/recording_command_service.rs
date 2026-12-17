@@ -67,7 +67,7 @@ impl From<CommandModel> for CommandVo {
     }
 }
 
-/// 命令写入 DTO（新增与编辑共用）
+/// 命令写入 DTO（新增与编辑共用；新增缺省取默认值，编辑缺省保留现值）
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandWriteDto {
@@ -75,16 +75,16 @@ pub struct CommandWriteDto {
     #[serde(default)]
     pub icon: Option<String>,
     pub recording_id: i64,
-    #[serde(default = "default_placement")]
-    pub placement: String,
-    #[serde(default = "default_scope")]
-    pub scope: String,
+    #[serde(default)]
+    pub placement: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
     #[serde(default)]
     pub options_json: Option<String>,
-    #[serde(default = "default_enabled")]
-    pub enabled: bool,
     #[serde(default)]
-    pub sort: i32,
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub sort: Option<i32>,
 }
 
 fn default_placement() -> String {
@@ -217,6 +217,11 @@ impl RecordingCommandService {
         owner_id: i64,
     ) -> Result<CommandVo, ServiceError> {
         Self::validate(&dto)?;
+        let placement = dto.placement.unwrap_or_else(default_placement);
+        let scope = dto.scope.unwrap_or_else(default_scope);
+        let enabled = dto.enabled.unwrap_or_else(default_enabled);
+        let sort = dto.sort.unwrap_or(0);
+        let icon = dto.icon.unwrap_or_default();
         self.ensure_recording_visible(dto.recording_id, tenant_id)
             .await?;
         let now = datetime::now_naive();
@@ -233,13 +238,13 @@ impl RecordingCommandService {
                     tenant_id: sea_orm::Set(tenant_id),
                     owner_id: sea_orm::Set(owner_id),
                     name: sea_orm::Set(dto.name.trim().to_string()),
-                    icon: sea_orm::Set(dto.icon.unwrap_or_default()),
+                    icon: sea_orm::Set(icon),
                     recording_id: sea_orm::Set(dto.recording_id),
-                    placement: sea_orm::Set(dto.placement),
-                    scope: sea_orm::Set(dto.scope),
+                    placement: sea_orm::Set(placement),
+                    scope: sea_orm::Set(scope),
                     options_json: sea_orm::Set(dto.options_json),
-                    enabled: sea_orm::Set(if dto.enabled { "1" } else { "0" }.to_string()),
-                    sort: sea_orm::Set(dto.sort),
+                    enabled: sea_orm::Set(if enabled { "1" } else { "0" }.to_string()),
+                    sort: sea_orm::Set(sort),
                     create_time: sea_orm::Set(Some(now)),
                     update_time: sea_orm::Set(Some(now)),
                     ..Default::default()
@@ -283,10 +288,22 @@ impl RecordingCommandService {
         // b469：before 用事务内重读的行（`existing` 是事务外读的，
         // 与将要改到的行可能不是同一版本）。
         let txn = self.repo.db().begin().await?;
-        let before = self
+        let Some(before) = self
             .repo
             .find_owned_conn(&txn, command_id, tenant_id, owner_id)
-            .await?;
+            .await?
+        else {
+            txn.rollback().await?;
+            return Ok(None);
+        };
+        // b561：编辑是部分更新——未传字段保留现值；显式空串可清空 icon/optionsJson。
+        // 否则只改名/绑定的 PUT 会把已停用的命令重新启用、清掉回放参数与图标。
+        let icon = dto.icon.unwrap_or_else(|| before.icon.clone());
+        let placement = dto.placement.unwrap_or(before.placement.clone());
+        let scope = dto.scope.unwrap_or(before.scope.clone());
+        let options_json = dto.options_json.or(before.options_json.clone());
+        let enabled = dto.enabled.unwrap_or(before.enabled == "1");
+        let sort = dto.sort.unwrap_or(before.sort);
         let model = self
             .repo
             .update_conn(
@@ -294,30 +311,28 @@ impl RecordingCommandService {
                 CommandActive {
                     command_id: sea_orm::Set(existing.command_id),
                     name: sea_orm::Set(dto.name.trim().to_string()),
-                    icon: sea_orm::Set(dto.icon.unwrap_or_default()),
+                    icon: sea_orm::Set(icon),
                     recording_id: sea_orm::Set(dto.recording_id),
-                    placement: sea_orm::Set(dto.placement),
-                    scope: sea_orm::Set(dto.scope),
-                    options_json: sea_orm::Set(dto.options_json),
-                    enabled: sea_orm::Set(if dto.enabled { "1" } else { "0" }.to_string()),
-                    sort: sea_orm::Set(dto.sort),
+                    placement: sea_orm::Set(placement),
+                    scope: sea_orm::Set(scope),
+                    options_json: sea_orm::Set(options_json),
+                    enabled: sea_orm::Set(if enabled { "1" } else { "0" }.to_string()),
+                    sort: sea_orm::Set(sort),
                     update_time: sea_orm::Set(Some(datetime::now_naive())),
                     ..Default::default()
                 },
             )
             .await?;
-        if let Some(before) = before {
-            crate::service::sys_audit_change_service::audit_update(
-                &txn,
-                "sys_recording_command",
-                &model.command_id.to_string(),
-                &before,
-                &model,
-                Some(owner_id),
-                None,
-            )
-            .await?;
-        }
+        crate::service::sys_audit_change_service::audit_update(
+            &txn,
+            "sys_recording_command",
+            &model.command_id.to_string(),
+            &before,
+            &model,
+            Some(owner_id),
+            None,
+        )
+        .await?;
         txn.commit().await?;
         Ok(Some(CommandVo::from(model)))
     }
@@ -396,13 +411,17 @@ impl RecordingCommandService {
                 "Icon name must not exceed 64 characters",
             )));
         }
-        if !PLACEMENTS.contains(&dto.placement.as_str()) {
+        if let Some(placement) = dto.placement.as_deref()
+            && !PLACEMENTS.contains(&placement)
+        {
             return Err(ServiceError::bad_request(pick(
                 "放置位置只能是 context / workbench / both",
                 "Placement must be one of context / workbench / both",
             )));
         }
-        if dto.scope.chars().count() > 512 {
+        if let Some(scope) = dto.scope.as_deref()
+            && scope.chars().count() > 512
+        {
             return Err(ServiceError::bad_request(pick(
                 "作用域过长",
                 "Scope is too long",
@@ -500,5 +519,149 @@ impl RecordingCommandService {
             )));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::op_recording::{OpRecordingService, RecordingCreateDto};
+
+    /// b561：新增缺省取默认值；编辑缺省保留现值（避免只改名/绑定的 PUT 清掉图标、
+    /// 回放参数、启停状态、放置位置、作用域与排序）。显式空串仍可清空 icon/optionsJson。
+    #[tokio::test]
+    async fn create_defaults_and_update_preserves_omitted_fields() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let rec_svc = OpRecordingService::new(db.clone());
+        let rec = rec_svc
+            .create(
+                RecordingCreateDto {
+                    name: "b561绑定录制".into(),
+                    description: None,
+                    source: Some("api".into()),
+                },
+                1,
+                Some(561001),
+                "b561_tester",
+            )
+            .await
+            .expect("新建录制");
+        let svc = RecordingCommandService::new(db.clone());
+        let created = svc
+            .create(
+                CommandWriteDto {
+                    name: "b561命令".into(),
+                    icon: Some("star".into()),
+                    recording_id: rec.recording_id,
+                    placement: Some("context".into()),
+                    scope: Some("/system".into()),
+                    options_json: Some(r#"{"stopOnError":false,"maxSteps":20}"#.into()),
+                    enabled: Some(false),
+                    sort: Some(3),
+                },
+                1,
+                561001,
+            )
+            .await
+            .expect("新建命令");
+
+        let updated = svc
+            .update(
+                created.command_id,
+                CommandWriteDto {
+                    name: "b561命令改".into(),
+                    icon: None,
+                    recording_id: rec.recording_id,
+                    placement: None,
+                    scope: None,
+                    options_json: None,
+                    enabled: None,
+                    sort: None,
+                },
+                1,
+                561001,
+            )
+            .await
+            .expect("编辑命令")
+            .expect("应返回命令");
+        assert_eq!(updated.name, "b561命令改");
+        assert_eq!(updated.icon, "star", "未传 icon 不得清空");
+        assert_eq!(updated.placement, "context", "未传 placement 不得回落 both");
+        assert_eq!(updated.scope, "/system", "未传 scope 不得回落 *");
+        assert_eq!(
+            updated.options_json.as_deref(),
+            Some(r#"{"stopOnError":false,"maxSteps":20}"#),
+            "未传 optionsJson 不得清空回放参数"
+        );
+        assert!(!updated.enabled, "未传 enabled 不得把停用命令重新启用");
+        assert_eq!(updated.sort, 3, "未传 sort 不得归零");
+
+        let defaults = svc
+            .create(
+                CommandWriteDto {
+                    name: "b561默认命令".into(),
+                    icon: None,
+                    recording_id: rec.recording_id,
+                    placement: None,
+                    scope: None,
+                    options_json: None,
+                    enabled: None,
+                    sort: None,
+                },
+                1,
+                561001,
+            )
+            .await
+            .expect("默认新建");
+        assert_eq!(defaults.icon, "");
+        assert_eq!(defaults.placement, "both");
+        assert_eq!(defaults.scope, "*");
+        assert!(defaults.enabled);
+        assert_eq!(defaults.sort, 0);
+        assert!(defaults.options_json.is_none());
+
+        let cleared = svc
+            .update(
+                created.command_id,
+                CommandWriteDto {
+                    name: "b561命令清空".into(),
+                    icon: Some(String::new()),
+                    recording_id: rec.recording_id,
+                    placement: None,
+                    scope: None,
+                    options_json: Some(String::new()),
+                    enabled: None,
+                    sort: None,
+                },
+                1,
+                561001,
+            )
+            .await
+            .expect("显式清空")
+            .expect("应返回命令");
+        assert_eq!(cleared.icon, "");
+        assert_eq!(cleared.options_json.as_deref(), Some(""));
+
+        let other = svc
+            .update(
+                created.command_id,
+                CommandWriteDto {
+                    name: "他人改".into(),
+                    icon: None,
+                    recording_id: rec.recording_id,
+                    placement: None,
+                    scope: None,
+                    options_json: None,
+                    enabled: None,
+                    sort: None,
+                },
+                1,
+                999999,
+            )
+            .await
+            .expect("非属主编辑应返回 None 而非报错");
+        assert!(other.is_none());
     }
 }

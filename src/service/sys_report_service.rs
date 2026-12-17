@@ -680,7 +680,8 @@ impl SysReportService {
             am.status = Set(s);
         }
         am.remark = Set(dto.remark.or(existing_remark));
-        am.create_by = Set(Some(operator.to_string()));
+        // b561：create_by 是创建人元信息，编辑不得改写（此前每次编辑都把它覆盖为当前操作人，
+        // 列表的创建人列随之漂移）；本表无 update_by 列，编辑只刷新 update_time。
         am.update_time = Set(Some(now_naive()));
 
         // b468：改 config = 改取数口径（可绕过行级数据权限）。新增事务。
@@ -1716,6 +1717,7 @@ impl SysReportService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sea_orm::EntityTrait;
 
     fn sample_report() -> SysReportModel {
         SysReportModel {
@@ -2470,5 +2472,69 @@ mod tests {
         // 双向：白名单校验对未知值本身必须报错（判据不是只靠文本）
         assert!(validate_report_type("bogus").is_err());
         assert!(validate_report_type("custom").is_ok());
+    }
+
+    /// b561：编辑报表定义不得改写 create_by（此前每次编辑都覆盖为当前操作人，
+    /// 管理端「创建人」列随之漂移）；同时保留未传 status 的现值。
+    #[tokio::test]
+    async fn edit_report_preserves_create_by_and_omitted_status() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let content = std::fs::read_to_string("config/config.toml.example")
+            .expect("入库模板 config/config.toml.example 必须存在");
+        let settings: Settings = toml::from_str(&content).expect("示例配置应可反序列化");
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysReportService::new(db.clone(), Arc::new(settings), store);
+
+        let created = svc
+            .add_report(
+                ReportAddDto {
+                    report_code: "b561_create_by".into(),
+                    report_name: "b561报表".into(),
+                    report_type: "custom".into(),
+                    config: r#"{"k":"v"}"#.into(),
+                    status: Some("1".into()),
+                    remark: Some("初始备注".into()),
+                },
+                "alice",
+                0,
+            )
+            .await
+            .expect("新建报表定义");
+        assert_eq!(created.create_by.as_deref(), Some("alice"));
+
+        let edited = svc
+            .edit_report(
+                ReportEditDto {
+                    report_id: created.report_id,
+                    report_code: "b561_create_by".into(),
+                    report_name: "b561报表-改".into(),
+                    report_type: "custom".into(),
+                    config: r#"{"k":"v2"}"#.into(),
+                    status: None,
+                    remark: None,
+                },
+                "bob",
+                0,
+            )
+            .await
+            .expect("编辑报表定义");
+        assert_eq!(edited.report_name, "b561报表-改");
+        assert_eq!(
+            edited.create_by.as_deref(),
+            Some("alice"),
+            "编辑不得把创建人覆盖为当前操作人"
+        );
+        assert_eq!(edited.status, "1", "未传 status 不得恢复为启用");
+        assert_eq!(edited.remark.as_deref(), Some("初始备注"));
+
+        let row = crate::entity::sys_report::Entity::find_by_id(created.report_id)
+            .one(&db)
+            .await
+            .expect("查询报表")
+            .expect("报表存在");
+        assert_eq!(row.create_by.as_deref(), Some("alice"));
     }
 }
