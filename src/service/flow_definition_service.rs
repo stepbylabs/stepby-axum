@@ -9,8 +9,8 @@ use std::collections::HashMap;
 
 use garde::Validate;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set, TransactionTrait,
+    ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -433,25 +433,81 @@ impl FlowDefinitionService {
         let new_version = m.version + 1;
         // b102：旧版本下线与新版本插入必须同事务——原实现两步各自提交，插入失败
         // （如唯一索引 (tenant_id, flow_code, version) 冲突）会留下"无 latest"的定义
-        // 仍在服务（新建实例取不到最新版）。唯一索引在并发发布时提供第二个序列化点：
-        // 同版本号的两个插入只能成一条，另一条整体回滚。
+        // 仍在服务（新建实例取不到最新版）。
+        // b564：只允许发布「当前最新已发布版」或「尚无已发布版时的最新草稿」：
+        // - 历史版本 flow_id（或某 code 已有 latest 后的旧草稿）直接调用时，旧实现拿
+        //   version+1 插新行，必然撞唯一索引抛 500；现在按业务语义 400 拦截。
+        // - 认领可发布行走条件写并校验影响行数：latest 用 is_latest='1' 条件降级；
+        //   草稿用 update_time 快照 CAS 认领，并发 publish 只有一个赢家，其余 409 且不写审计。
         let txn = self
             .db
             .begin()
             .await
             .map_err(|e| ServiceError::internal("开启事务失败").with_source(e))?;
-        // 同 code 历史 is_latest 全部归 '0'
-        if let Some(old) = FlowDefEntity::find()
-            .filter(crate::entity::flow_definition::Column::TenantId.eq(m.tenant_id))
-            .filter(crate::entity::flow_definition::Column::FlowCode.eq(m.flow_code.as_str()))
-            .filter(crate::entity::flow_definition::Column::IsLatest.eq("1"))
-            .one(&txn)
-            .await?
-        {
-            let mut old_am: FlowDefActiveModel = old.into();
+        if m.is_latest == "1" {
+            let old = FlowDefEntity::find()
+                .filter(FlowDefColumn::FlowId.eq(m.flow_id))
+                .filter(FlowDefColumn::IsLatest.eq("1"))
+                .filter(FlowDefColumn::DelFlag.eq("0"))
+                .one(&txn)
+                .await?
+                .ok_or_else(|| ServiceError::conflict(&crate::tr!("error.flow.def_conflict")))?;
+            let mut old_am: FlowDefActiveModel = old.clone().into();
             old_am.is_latest = Set("0".to_string());
             old_am.update_time = Set(Some(now));
-            old_am.update(&txn).await?;
+            let demoted = FlowDefEntity::update_many()
+                .set(old_am)
+                .filter(FlowDefColumn::FlowId.eq(old.flow_id))
+                .filter(FlowDefColumn::IsLatest.eq("1"))
+                .filter(FlowDefColumn::DelFlag.eq("0"))
+                .exec(&txn)
+                .await?;
+            if demoted.rows_affected != 1 {
+                return Err(ServiceError::conflict(&crate::tr!(
+                    "error.flow.def_conflict"
+                )));
+            }
+        } else if m.status == "0" {
+            let has_latest = FlowDefEntity::find()
+                .filter(FlowDefColumn::TenantId.eq(m.tenant_id))
+                .filter(FlowDefColumn::FlowCode.eq(m.flow_code.as_str()))
+                .filter(FlowDefColumn::DelFlag.eq("0"))
+                .filter(FlowDefColumn::IsLatest.eq("1"))
+                .one(&txn)
+                .await?
+                .is_some();
+            if has_latest {
+                return Err(ServiceError::bad_request(&crate::tr!(
+                    "error.flow.def_not_latest"
+                )));
+            }
+            let mut claim = FlowDefEntity::update_many()
+                .col_expr(
+                    FlowDefColumn::UpdateTime,
+                    sea_orm::sea_query::Expr::value(now),
+                )
+                .col_expr(
+                    FlowDefColumn::UpdateBy,
+                    sea_orm::sea_query::Expr::value(Some(operator.to_string())),
+                )
+                .filter(FlowDefColumn::FlowId.eq(m.flow_id))
+                .filter(FlowDefColumn::DelFlag.eq("0"))
+                .filter(FlowDefColumn::Status.eq("0"))
+                .filter(FlowDefColumn::IsLatest.eq("0"));
+            claim = match m.update_time {
+                Some(t) => claim.filter(FlowDefColumn::UpdateTime.eq(t)),
+                None => claim.filter(FlowDefColumn::UpdateTime.is_null()),
+            };
+            let claimed = claim.exec(&txn).await?;
+            if claimed.rows_affected != 1 {
+                return Err(ServiceError::conflict(&crate::tr!(
+                    "error.flow.def_conflict"
+                )));
+            }
+        } else {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.flow.def_not_latest"
+            )));
         }
         // 新版本行（从当前行复制图）
         let am = FlowDefActiveModel {
@@ -554,7 +610,7 @@ impl FlowDefinitionService {
                     &original,
                     "flow_definition_remove_before",
                 );
-                FlowDefEntity::update_many()
+                let removed = FlowDefEntity::update_many()
                     .col_expr(
                         FlowDefColumn::DelFlag,
                         // b428 核实：本表软删写 `"1"`，与 `sys_*` 表的 `"2"` **不同**，
@@ -579,8 +635,16 @@ impl FlowDefinitionService {
                         sea_orm::sea_query::Expr::value(now),
                     )
                     .filter(FlowDefColumn::FlowId.eq(fid))
+                    // b564：并发删除时第二请求可能也通过了事务前的存在性检查；
+                    // 条件限定存活行并校验影响行数，落空回滚本批全部改名/审计，返回 404。
+                    .filter(FlowDefColumn::DelFlag.eq("0"))
                     .exec(&txn)
                     .await?;
+                if removed.rows_affected != 1 {
+                    return Err(ServiceError::not_found(&crate::tr!(
+                        "error.flow.def_not_found"
+                    )));
+                }
                 // 改后快照（del_flag='1' + 改名后的 code）：与 before 的差集即"删掉了哪条"。
                 let after_snapshot = FlowDefEntity::find_by_id(fid).one(&txn).await?.map(|m| {
                     crate::common::audit_snapshot::snapshot_or_null(
@@ -614,6 +678,8 @@ impl FlowDefinitionService {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// b350 形状锁：`edit` 编辑口必须走 update_time CAS。
     ///
     /// 立案：编辑是「读行 → published-immutable 校验 → 落库」，与 `publish`（事务内置
@@ -654,5 +720,124 @@ mod tests {
             !body.contains("am.update(&self.db)"),
             "禁回退：无条件单行写（am.update）在发布竞态下改写历史行"
         );
+    }
+
+    /// b564 形状锁：发布必须拒绝非最新版本，且认领最新版本要走带条件的更新并验影响行数；
+    /// 删除必须只更新存活行并在影响行数不足时 404 回滚。
+    #[test]
+    fn publish_and_remove_guard_stale_and_concurrent_writes() {
+        let src = include_str!("flow_definition_service.rs");
+        let pub_at = src.find("pub async fn publish(").expect("publish 必须存在");
+        let pub_end = src[pub_at..]
+            .find("pub async fn remove(")
+            .expect("publish 与 remove 边界必须存在")
+            + pub_at;
+        let pub_body = &src[pub_at..pub_end];
+        assert!(
+            pub_body.contains("m.is_latest == \"1\"")
+                && pub_body.contains("m.status == \"0\"")
+                && pub_body.contains("has_latest")
+                && pub_body.contains("error.flow.def_not_latest"),
+            "历史版本/已有 latest 的旧草稿必须 400 拦截，不能拿旧 version+1 撞唯一索引报 500"
+        );
+        assert!(
+            pub_body.contains("m.update_time")
+                && pub_body.contains("claim.exec(&txn)")
+                && pub_body.contains("claimed.rows_affected != 1"),
+            "草稿认领必须带 update_time 快照 CAS + 影响行数校验，防并发双发布"
+        );
+        assert!(
+            pub_body.contains("IsLatest.eq(\"1\")")
+                && pub_body.contains("demoted.rows_affected != 1")
+                && pub_body.contains("error.flow.def_conflict"),
+            "认领最新已发布版必须带 is_latest='1' 条件 + 影响行数校验，落空 409"
+        );
+        assert!(
+            !pub_body.contains("old_am.update(&txn)"),
+            "禁回退：按主键无条件 update 会覆盖并发发布的 is_latest"
+        );
+        let rem_at = src.find("pub async fn remove(").expect("remove 必须存在");
+        let rem_end = src[rem_at..]
+            .find("#[cfg(test)]")
+            .expect("remove 与测试模块边界必须存在")
+            + rem_at;
+        let rem_body = &src[rem_at..rem_end];
+        assert!(
+            rem_body.contains("removed.rows_affected != 1")
+                && rem_body.contains("error.flow.def_not_found"),
+            "删除影响行数不足必须 404 回滚，不得写第二条 DELETE 审计"
+        );
+    }
+
+    /// b564 真迁移库回归：发布 v2 后再用旧 v1 的 flow_id 直接调用发布，
+    /// 必须 400 且库内仍只有 v1/v2 两行、v2 保持 latest。
+    #[tokio::test]
+    async fn publish_rejects_history_revision_and_keeps_latest() {
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let svc = FlowDefinitionService::new(db.clone());
+        let graph = r#"{
+            "nodes": [
+                {"id":"start","type":"start"},
+                {"id":"a1","type":"approve","name":"主管审批","assignees":["dept_leader"],"quorum":"any"},
+                {"id":"end","type":"end"}
+            ],
+            "edges": [
+                {"from":"start","to":"a1"},
+                {"from":"a1","to":"end"}
+            ]
+        }"#;
+        let v1 = svc
+            .add(
+                FlowDefUpsertDto {
+                    flow_id: None,
+                    flow_code: "b564_flow".into(),
+                    flow_name: "v1".into(),
+                    graph_json: graph.into(),
+                    remark: None,
+                },
+                "tester",
+                0,
+            )
+            .await
+            .expect("新增草稿");
+        let published = svc.publish(v1.flow_id, "tester", 0).await.expect("发布 v2");
+        assert_eq!(published.version, 2);
+        let err = svc
+            .publish(v1.flow_id, "tester", 0)
+            .await
+            .expect_err("历史版本不可再发布");
+        assert_eq!(err.code, 400, "历史版本发布应为 400 而非唯一索引 500");
+        let v3 = svc
+            .publish(published.flow_id, "tester", 0)
+            .await
+            .expect("最新已发布版可继续发布下一版本");
+        assert_eq!(v3.version, 3, "v2 发布后应产生 v3");
+        let rows = FlowDefEntity::find()
+            .filter(FlowDefColumn::TenantId.eq(0))
+            .filter(FlowDefColumn::FlowCode.eq("b564_flow"))
+            .all(&db)
+            .await
+            .expect("回查流程定义");
+        assert_eq!(rows.len(), 3, "被拒绝的发布不得插入新版本");
+        let v3_row = rows
+            .iter()
+            .find(|r| r.flow_id == v3.flow_id)
+            .expect("v3 必须存在");
+        assert_eq!(v3_row.is_latest, "1", "v3 必须保持最新版本");
+        assert_eq!(v3_row.status, "1", "v3 必须保持已发布状态");
+        let v2_row = rows
+            .iter()
+            .find(|r| r.flow_id == published.flow_id)
+            .expect("v2 必须存在");
+        assert_eq!(v2_row.is_latest, "0", "v2 应降级为历史版本");
+        let v1_row = rows
+            .iter()
+            .find(|r| r.flow_id == v1.flow_id)
+            .expect("v1 必须存在");
+        assert_eq!(v1_row.is_latest, "0", "v1 必须保持历史草稿");
+        assert_eq!(v1_row.status, "0", "v1 必须保持草稿状态");
     }
 }

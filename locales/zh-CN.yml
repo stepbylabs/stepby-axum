@@ -186,6 +186,7 @@ error:
     def_code_duplicate: 流程编码已存在
     def_id_required: 缺少流程定义 ID
     def_published_immutable: 已发布版本不可修改图定义，请发布新版本
+    def_not_latest: 仅最新版本可发布，请刷新后重试
     def_conflict: 流程定义已被他人更新（当前编辑基于旧版本），请刷新后重编辑
     graph_invalid: 流程图校验失败
     graph_doc_not_found: 图驱动单据不存在

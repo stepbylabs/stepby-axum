@@ -187,6 +187,7 @@ error:
     def_code_duplicate: Flow code already exists
     def_id_required: Missing flow definition ID
     def_published_immutable: Published version is immutable; publish a new version instead
+    def_not_latest: Only the latest version can be published; please refresh and retry
     def_conflict: Flow definition was updated by someone else (this edit is based on an older version); please refresh and re-edit
     graph_invalid: Flow graph validation failed
     graph_doc_not_found: Graph-driven document not found
