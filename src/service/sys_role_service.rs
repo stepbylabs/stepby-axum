@@ -22,7 +22,8 @@ use crate::common::error::ServiceError;
 use crate::common::page::{PageDomain, default_page_num, default_page_size};
 use crate::common::sort::{self, SortOrder};
 use crate::entity::sys_role::{
-    ActiveModel as SysRoleActiveModel, Column as RoleColumn, Model as SysRoleModel,
+    ActiveModel as SysRoleActiveModel, Column as RoleColumn, Entity as SysRoleEntity,
+    Model as SysRoleModel,
 };
 use crate::entity::sys_role_dept::ActiveModel as SysRoleDeptActiveModel;
 use crate::entity::sys_role_menu::ActiveModel as SysRoleMenuActiveModel;
@@ -324,6 +325,18 @@ impl SysRoleService {
     /// 获取数据库连接引用（用于事务）
     fn db(&self) -> &DatabaseConnection {
         self.role_repo.base().db()
+    }
+
+    /// b574：角色管理事务统一错误映射——保留闭包内已构造的业务错误，
+    /// 仅把连接层错误折叠为 500 `tx_failed` 并保留 source。
+    fn map_role_tx_error(e: sea_orm::TransactionError<ServiceError>) -> ServiceError {
+        match e {
+            sea_orm::TransactionError::Transaction(se) => se,
+            sea_orm::TransactionError::Connection(db_err) => {
+                tracing::error!("角色管理事务连接错误: {}", db_err);
+                ServiceError::internal(&crate::tr!("error.common.tx_failed")).with_source(db_err)
+            }
+        }
     }
 
     /// §27.13.4 授予前门禁：待授予租户角色的菜单 perms 必须"可授予"。
@@ -653,6 +666,11 @@ impl SysRoleService {
         // b366：`menu_ids` 是 JSON 数组，绕过 `parse_id_list` 的解析期上限——超量时会一路进
         // `is_in(...)` 与逐条授权写入（SQLite 超绑定变量上限 ⇒ 500）。与逗号列表共用上限。
         crate::utils::ensure_id_list_len(dto.menu_ids.as_ref().map_or(0, Vec::len))?;
+        // b574：同一次请求内重复 menu_id 会在 sys_role_menu 复合主键上撞唯一约束（500），
+        // 先去重保序再入库（长度上限按原输入先判，避免超量请求借重复绕过）。
+        if let Some(ids) = dto.menu_ids.as_mut() {
+            *ids = crate::common::batch_ids::dedupe_preserving_order(ids);
+        }
 
         // role_key 查重（**租户内唯一**，与唯一索引 uk_sys_role_tenant_key 语义对齐，台账 P0-3）：
         // 查重范围 = 角色归属租户（新角色归属操作者租户，见下方 am.tenant_id），
@@ -695,7 +713,7 @@ impl SysRoleService {
         let role_menu_repo = self.role_menu_repo.clone();
         let result = self
             .db()
-            .transaction::<_, SysRoleModel, sea_orm::DbErr>(|txn| {
+            .transaction::<_, SysRoleModel, ServiceError>(|txn| {
                 let now = crate::common::datetime::now_naive();
                 let mut am = SysRoleActiveModel {
                     ..Default::default()
@@ -722,8 +740,16 @@ impl SysRoleService {
                 let operator_owned = operator.to_string();
                 let menu_ids = dto.menu_ids.clone();
                 async move {
-                    // 1. 插入 sys_role（通过 Repository）
-                    let new_role = role_repo.base().insert_conn(txn, am).await?;
+                    // 1. 插入 sys_role（通过 Repository）；b574：唯一索引兜底映射 400
+                    let new_role = match role_repo.base().insert_conn(txn, am).await {
+                        Ok(m) => m,
+                        Err(e) if crate::common::db_error::is_unique_violation(&e) => {
+                            return Err(ServiceError::bad_request(&crate::tr!(
+                                "error.role.perm_key_exists"
+                            )));
+                        }
+                        Err(e) => return Err(ServiceError::from(e)),
+                    };
 
                     // 1.5 审计合规域：INSERT 变更留痕（同事务提交/回滚，失败令业务一并回滚）
                     let after =
@@ -763,7 +789,8 @@ impl SysRoleService {
                 }
                 .boxed()
             })
-            .await?;
+            .await
+            .map_err(Self::map_role_tx_error)?;
 
         Ok(result)
     }
@@ -787,17 +814,20 @@ impl SysRoleService {
         Self::ensure_data_scope(dto.data_scope.as_ref())?;
         // b366：与 add_role 同一上限（JSON 数组入口，见其注释）
         crate::utils::ensure_id_list_len(dto.menu_ids.as_ref().map_or(0, Vec::len))?;
+        if let Some(ids) = dto.menu_ids.as_mut() {
+            *ids = crate::common::batch_ids::dedupe_preserving_order(ids);
+        }
 
-        // 查询角色是否存在
+        // b574：RBAC 关联写闸提前到所有角色/唯一性读之前，避免预检读到旧快照后
+        // 被并发角色绑定/删除改写；与 add_role/delete_role 保持同一锁序。
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+
+        // 查询角色是否存在（只认存活行）
         let existing = self
             .role_repo
-            .base()
-            .find_by_id(dto.role_id)
+            .find_active_by_id(dto.role_id)
             .await?
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.role.not_found")))?;
-        if existing.del_flag.as_deref() == Some("2") {
-            return Err(ServiceError::not_found(&crate::tr!("error.role.not_found")));
-        }
         // 多租户越权防护：只能修改本租户角色（平台操作者放行）
         if !crate::common::tenant::tenant_allowed(operator_tid, existing.tenant_id) {
             return Err(ServiceError::forbidden(&crate::tr!(
@@ -834,11 +864,6 @@ impl SysRoleService {
             }
         }
 
-        // b338：角色-菜单/字段权限写入与「菜单删除」、角色本身与「用户角色绑定」共用一把闸。
-        // 抢闸早于下面所有"菜单存在/套餐白名单/可授予"校验——校验读到的父行若在抢闸前
-        // 已被并发删除，闸就白加了（b337 的"闸只串行化写、不串行化读的时点"同形）。
-        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
-
         // §27.6 生效点①：授权菜单必须 ⊆ 角色所属租户的套餐白名单。
         // 平台操作者（tid=0）代管租户角色时，按**角色归属租户**校验（受影响的正是它）。
         if let Some(ids) = dto.menu_ids.as_deref()
@@ -859,57 +884,94 @@ impl SysRoleService {
                 .await?;
         }
 
-        // 审计合规域：变更前快照（必须在 existing 被 move 进事务闭包之前计算）
+        // b574：显式列更新 + update_time 快照 CAS + 存活过滤。不把 existing 整行
+        // 转 ActiveModel 回写，避免并发修改被旧快照覆盖、也避免把软删行复活。
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_role");
+        let snapshot_update_time = existing.update_time;
+        let new_role_name = dto
+            .role_name
+            .clone()
+            .unwrap_or_else(|| existing.role_name.clone());
+        let new_role_key = dto
+            .role_key
+            .clone()
+            .unwrap_or_else(|| existing.role_key.clone());
+        let new_role_sort = dto.role_sort.unwrap_or(existing.role_sort);
+        let new_data_scope = dto
+            .data_scope
+            .clone()
+            .map(Some)
+            .unwrap_or_else(|| existing.data_scope.clone());
+        let new_menu_check_strictly = dto.menu_check_strictly.or(existing.menu_check_strictly);
+        let new_dept_check_strictly = dto.dept_check_strictly.or(existing.dept_check_strictly);
+        let new_status = dto
+            .status
+            .clone()
+            .unwrap_or_else(|| existing.status.clone());
+        let new_remark = dto.remark.clone().or_else(|| existing.remark.clone());
+        let update_by = operator.to_string();
+        let role_id = dto.role_id;
+        let menu_ids = dto.menu_ids.clone();
         let role_repo = self.role_repo.clone();
         let role_menu_repo = self.role_menu_repo.clone();
         let result = self
             .db()
-            .transaction::<_, SysRoleModel, sea_orm::DbErr>(|txn| {
-                let now = crate::common::datetime::now_naive();
-                let mut am: SysRoleActiveModel = existing.into();
-                if let Some(ref name) = dto.role_name {
-                    am.role_name = Set(name.clone());
-                }
-                if let Some(ref key) = dto.role_key {
-                    am.role_key = Set(key.clone());
-                }
-                if let Some(sort) = dto.role_sort {
-                    am.role_sort = Set(sort);
-                }
-                if let Some(ref scope) = dto.data_scope {
-                    am.data_scope = Set(Some(scope.clone()));
-                }
-                if let Some(strict) = dto.menu_check_strictly {
-                    am.menu_check_strictly = Set(Some(strict));
-                }
-                if let Some(strict) = dto.dept_check_strictly {
-                    am.dept_check_strictly = Set(Some(strict));
-                }
-                if let Some(ref status) = dto.status {
-                    am.status = Set(status.clone());
-                }
-                if let Some(ref remark) = dto.remark {
-                    am.remark = Set(Some(remark.clone()));
-                }
-                am.update_by = Set(Some(operator.to_string()));
-                am.update_time = Set(Some(now));
-
-                // 审计留痕块为 boxed()（需 'static），operator 为 &str 引用生命周期不足，
-                // 克隆为 owned String 移入 async move 块
-                let operator_owned = operator.to_string();
-                let menu_ids = dto.menu_ids.clone();
-                let role_id = dto.role_id;
+            .transaction::<_, SysRoleModel, ServiceError>(|txn| {
+                let am = SysRoleActiveModel {
+                    role_name: Set(new_role_name.clone()),
+                    role_key: Set(new_role_key.clone()),
+                    role_sort: Set(new_role_sort),
+                    data_scope: Set(new_data_scope.clone()),
+                    menu_check_strictly: Set(new_menu_check_strictly),
+                    dept_check_strictly: Set(new_dept_check_strictly),
+                    status: Set(new_status.clone()),
+                    remark: Set(new_remark.clone()),
+                    update_by: Set(Some(update_by.clone())),
+                    update_time: Set(Some(crate::common::datetime::now_naive())),
+                    ..Default::default()
+                };
+                let menu_ids = menu_ids.clone();
+                let operator_owned = update_by.clone();
                 async move {
-                    // 1. 更新 sys_role（通过 Repository）
-                    let updated = role_repo.base().update_conn(txn, am).await?;
+                    let time_filter = match snapshot_update_time {
+                        Some(t) => RoleColumn::UpdateTime.eq(t),
+                        None => RoleColumn::UpdateTime.is_null(),
+                    };
+                    let changed = match SysRoleEntity::update_many()
+                        .set(am)
+                        .filter(RoleColumn::RoleId.eq(role_id))
+                        .filter(time_filter)
+                        .filter(crate::common::alive::role_alive_condition())
+                        .exec(txn)
+                        .await
+                    {
+                        Ok(c) => c,
+                        Err(e) if crate::common::db_error::is_unique_violation(&e) => {
+                            return Err(ServiceError::bad_request(&crate::tr!(
+                                "error.role.perm_key_exists"
+                            )));
+                        }
+                        Err(e) => return Err(ServiceError::from(e)),
+                    };
+                    if changed.rows_affected != 1 {
+                        let alive = role_repo.find_active_by_id_conn(txn, role_id).await?;
+                        return Err(if alive.is_some() {
+                            ServiceError::bad_request(&crate::tr!("error.role.conflict"))
+                        } else {
+                            ServiceError::not_found(&crate::tr!("error.role.not_found"))
+                        });
+                    }
+                    let updated = role_repo
+                        .find_active_by_id_conn(txn, role_id)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.role.not_found"))
+                        })?;
 
                     // 2. 若 menu_ids 为 Some（非 None），重分配菜单（通过 Repository）
                     if let Some(ids) = menu_ids {
-                        // 先删除旧关联
                         role_menu_repo.delete_by_role_id_conn(txn, role_id).await?;
-                        // 若非空，再插入新关联
                         if !ids.is_empty() {
                             let models: Vec<SysRoleMenuActiveModel> = ids
                                 .into_iter()
@@ -946,7 +1008,8 @@ impl SysRoleService {
                 }
                 .boxed()
             })
-            .await?;
+            .await
+            .map_err(Self::map_role_tx_error)?;
         // 角色变更影响绑定该角色的用户权限，全量失效权限缓存
         self.invalidate_all_perm_cache().await;
 
@@ -971,15 +1034,14 @@ impl SysRoleService {
             )));
         }
 
+        // b574：RBAC 关联写闸提前到角色读取之前，与并发绑定/删除串行化
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+
         let existing = self
             .role_repo
-            .base()
-            .find_by_id(role_id)
+            .find_active_by_id(role_id)
             .await?
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.role.not_found")))?;
-        if existing.del_flag.as_deref() == Some("2") {
-            return Err(ServiceError::not_found(&crate::tr!("error.role.not_found")));
-        }
         // 多租户越权防护：只能删除本租户角色（平台操作者放行）
         if !crate::common::tenant::tenant_allowed(operator_tid, existing.tenant_id) {
             return Err(ServiceError::forbidden(&crate::tr!(
@@ -987,55 +1049,67 @@ impl SysRoleService {
             )));
         }
 
-        // b338：角色-菜单/字段权限写入与「菜单删除」、角色本身与「用户角色绑定」共用一把闸。
-        // 抢闸早于下面所有"菜单存在/套餐白名单/可授予"校验——校验读到的父行若在抢闸前
-        // 已被并发删除，闸就白加了（b337 的"闸只串行化写、不串行化读的时点"同形）。
-        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
-
-        // 释放唯一字段值，避免软删除后唯一索引冲突（uk_sys_role_key）
-        // 软删除记录仍占用 role_key 唯一索引，导致无法重新创建同 key 角色
-        let deleted_role_key =
-            crate::common::soft_delete_key::freed_key(&existing.role_key, role_id, 100);
-
-        // 审计合规域：变更前快照（必须在 existing 被 move 进事务闭包之前计算）
-        let before_snapshot =
-            crate::common::audit_snapshot::snapshot_or_null(&existing, "delete_role");
         let role_repo = self.role_repo.clone();
         let role_menu_repo = self.role_menu_repo.clone();
         let role_field_perm_repo = self.role_field_perm_repo.clone();
         let role_dept_repo = self.role_dept_repo.clone();
         let user_role_repo = self.user_role_repo.clone();
-        // b131：审计操作人改为真实署名（原实现传 None/None，删除留痕无法归因到人）
         let operator_owned = operator.to_string();
-        // M-1 Major TOCTOU 修复：将 count_by_role_id 检查移入事务内，
-        // 使用 _conn 变体在事务上下文中重新检查，确保检查与删除原子执行。
-        // 使用 DbErr::Custom 携带业务消息，事务返回后映射回 ServiceError::bad_request。
-        let txn_result = self
-            .db()
-            .transaction::<_, (), sea_orm::DbErr>(|txn| {
+        // b574：事务内重新读存活行 + 用户关联校验 + 显式列 CAS 软删，成功后才写
+        // DELETE 审计与级联清理，避免旧快照覆盖并发修改或重复记账。
+        self.db()
+            .transaction::<_, (), ServiceError>(|txn| {
+                let operator_owned = operator_owned.clone();
                 async move {
-                    // 0. TOCTOU 防护：事务内重新检查用户关联（原检查在事务外，存在竞态）
+                    let existing = role_repo
+                        .find_active_by_id_conn(txn, role_id)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.role.not_found"))
+                        })?;
+                    // 0. TOCTOU 防护：事务内重新检查用户关联
                     let user_count = user_role_repo.count_by_role_id_conn(txn, role_id).await?;
                     if user_count > 0 {
-                        return Err(sea_orm::DbErr::Custom(crate::tr!(
+                        return Err(ServiceError::bad_request(&crate::tr!(
                             "error.role.assigned_to_user",
                             id = role_id
                         )));
                     }
 
-                    // 1. 软删除 sys_role（通过 Repository）
-                    let mut am: SysRoleActiveModel = existing.into();
-                    am.del_flag = Set(Some("2".to_string()));
-                    am.role_key = Set(deleted_role_key);
-                    // b456：软删必须同时落「删除时刻」，否则回收站/到期清理只能拿
-                    // create_time 顶替 ⇒ 保留期形同虚设（见 common::soft_delete_time）
-                    am.update_time = Set(Some(crate::common::datetime::now_naive()));
-                    role_repo.base().update_conn(txn, am).await?;
+                    // 释放唯一字段值，避免软删除后唯一索引冲突（uk_sys_role_key）
+                    let deleted_role_key =
+                        crate::common::soft_delete_key::freed_key(&existing.role_key, role_id, 100);
+                    let before_snapshot =
+                        crate::common::audit_snapshot::snapshot_or_null(&existing, "delete_role");
+                    let snapshot_update_time = existing.update_time;
+                    let am = SysRoleActiveModel {
+                        del_flag: Set(Some("2".to_string())),
+                        role_key: Set(deleted_role_key),
+                        update_by: Set(Some(operator_owned.clone())),
+                        update_time: Set(Some(crate::common::datetime::now_naive())),
+                        ..Default::default()
+                    };
+                    let time_filter = match snapshot_update_time {
+                        Some(t) => RoleColumn::UpdateTime.eq(t),
+                        None => RoleColumn::UpdateTime.is_null(),
+                    };
+                    let changed = SysRoleEntity::update_many()
+                        .set(am)
+                        .filter(RoleColumn::RoleId.eq(role_id))
+                        .filter(time_filter)
+                        .filter(crate::common::alive::role_alive_condition())
+                        .exec(txn)
+                        .await?;
+                    if changed.rows_affected != 1 {
+                        let alive = role_repo.find_active_by_id_conn(txn, role_id).await?;
+                        return Err(if alive.is_some() {
+                            ServiceError::bad_request(&crate::tr!("error.role.conflict"))
+                        } else {
+                            ServiceError::not_found(&crate::tr!("error.role.not_found"))
+                        });
+                    }
 
-                    // 1.5 审计合规域：DELETE 变更留痕（同事务提交/回滚，失败令业务一并回滚；
-                    //     b131 起按操作人用户名回查补齐署名）
-                    // b470：由调用方透传真实 user_id，不再只靠用户名回查
-                    // （回查在批量路径上会失败 ⇒ 真机 295 条 DELETE 无操作人）。
+                    // 1.5 审计合规域：DELETE 变更留痕（成功更新后写，同事务提交/回滚）
                     let audit_operator =
                         crate::service::sys_audit_change_service::resolve_operator(
                             txn,
@@ -1062,10 +1136,7 @@ impl SysRoleService {
                         .delete_by_role_ids_conn(txn, &[role_id])
                         .await?;
 
-                    // 2.6 物理删除 sys_role_dept 级联（b270）：自定义数据权限的部门关联
-                    //     与角色同生命周期。此前漏清 ⇒ 角色已软删、关联行仍在，
-                    //     部门删除被 `sys_role_dept` 计数永久拦住（界面上找不到占用者，
-                    //     用户无法自助解除）。清理范围 = 本角色全部行，与数据权限写入同源。
+                    // 2.6 物理删除 sys_role_dept 级联（b270）
                     role_dept_repo.delete_by_role_id_conn(txn, role_id).await?;
 
                     // 3. 物理删除 sys_user_role 关联（冗余保护，正常应已被上面校验拦截）
@@ -1074,21 +1145,11 @@ impl SysRoleService {
                 }
                 .boxed()
             })
-            .await;
-
-        match txn_result {
-            Ok(()) => {
-                // 角色删除影响绑定该角色的用户权限，全量失效权限缓存
-                self.invalidate_all_perm_cache().await;
-                Ok(())
-            }
-            // TOCTOU 检查的业务错误：映射为 400 bad_request
-            Err(sea_orm::TransactionError::Transaction(sea_orm::DbErr::Custom(msg))) => {
-                Err(ServiceError::bad_request(&msg))
-            }
-            // 其他数据库/事务错误：走通用转换
-            Err(e) => Err(ServiceError::from(e)),
-        }
+            .await
+            .map_err(Self::map_role_tx_error)?;
+        // 角色删除影响绑定该角色的用户权限，全量失效权限缓存
+        self.invalidate_all_perm_cache().await;
+        Ok(())
     }
 
     /// 批量删除角色（原子事务，R8-API-008）
@@ -1123,13 +1184,11 @@ impl SysRoleService {
                 .await;
         }
 
+        // b574：RBAC 关联写闸提前到批量目标读取之前，避免预检读被并发写穿透
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+
         // 多租户越权防护（批量）：任一所选角色跨越操作者租户即整体拒绝（平台操作者放行）
         let targets = self.role_repo.find_by_ids(&role_ids).await?;
-        // b342：存在性/存活判定前移到抢闸与事务之前。原形状要先进事务（且先抢全局
-        // RBAC 闸）才在事务内以 `DbErr::Custom` 发现"选了一个已被删除的角色"，
-        // 而那个通道只能折成 **400**——"角色不存在"是 404 语义（单条 `delete_role`
-        // 就是 404），同一个业务事实两条路径两个码。与 `delete_users`（b341）同口径：
-        // `find_by_ids` 已过滤 `del_flag='2'`（`role_alive_condition`），缺失即不存在或已删。
         if let Some(missing) = role_ids
             .iter()
             .find(|id| !targets.iter().any(|r| r.role_id == **id))
@@ -1148,147 +1207,121 @@ impl SysRoleService {
             )));
         }
 
-        // b338：角色-菜单/字段权限写入与「菜单删除」、角色本身与「用户角色绑定」共用一把闸。
-        // 抢闸早于下面所有"菜单存在/套餐白名单/可授予"校验——校验读到的父行若在抢闸前
-        // 已被并发删除，闸就白加了（b337 的"闸只串行化写、不串行化读的时点"同形）。
-        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
-
-        // 批量删除：单个事务包装所有操作
-        // b273：关联清理已合并为批删（role_menu/role_dept 直接走实体 delete_many，
-        // field_perm/user_role 用 repo 批量形态），不再需要这两个 repo 的闭包捕获。
         let role_repo = self.role_repo.clone();
         let role_field_perm_repo = self.role_field_perm_repo.clone();
         let user_role_repo = self.user_role_repo.clone();
         let db = self.db().clone();
         let operator_owned = operator.to_string();
 
-        let txn_result = db
-            .transaction::<_, (), sea_orm::DbErr>(|txn| {
-                async move {
-                    // b273（N+1 合并）：原逐角色"点查 + COUNT"（上限 100 ⇒ 最多 200 次事务内
-                    // 往返）改为一次 IN 批查建 map + 一次 GROUP BY 计数；关联清理从
-                    // "每角色 4 条 DELETE"合并为 4 条批删。审计留痕与软删 update 逐行内容
-                    // 不同（freed_key 依赖 role_id），保持循环执行。
-                    let all_ids = role_ids.clone();
-                    let mut found: std::collections::HashMap<i64, SysRoleModel> = role_repo
-                        .base()
-                        .find_many_conn(
-                            txn,
-                            crate::entity::sys_role::Entity::find()
-                                .filter(RoleColumn::RoleId.is_in(role_ids.iter().copied())),
-                        )
-                        .await?
-                        .into_iter()
-                        .map(|m| (m.role_id, m))
-                        .collect();
-                    let user_counts: std::collections::HashMap<i64, i64> = user_role_repo
-                        .count_by_role_ids_conn(txn, &all_ids)
-                        .await?
-                        .into_iter()
-                        .collect();
+        db.transaction::<_, (), ServiceError>(|txn| {
+            let operator_owned = operator_owned.clone();
+            async move {
+                let all_ids = role_ids.clone();
+                // b574：只读取存活角色，后续逐条 CAS 软删并校验影响行数
+                let mut found: std::collections::HashMap<i64, SysRoleModel> = role_repo
+                    .find_active_by_ids_conn(txn, &role_ids)
+                    .await?
+                    .into_iter()
+                    .map(|m| (m.role_id, m))
+                    .collect();
+                let user_counts: std::collections::HashMap<i64, i64> = user_role_repo
+                    .count_by_role_ids_conn(txn, &all_ids)
+                    .await?
+                    .into_iter()
+                    .collect();
 
-                    for role_id in role_ids {
-                        // 1. 查询角色存在性（事务内批查结果，防 TOCTOU 语义与原逐条点查一致）
-                        let existing = found.remove(&role_id).ok_or_else(|| {
-                            sea_orm::DbErr::Custom(crate::tr!(
+                for role_id in role_ids {
+                    let existing = found.remove(&role_id).ok_or_else(|| {
+                        ServiceError::not_found(&crate::tr!(
+                            "error.role.not_found_by_id",
+                            id = role_id
+                        ))
+                    })?;
+
+                    // 2. TOCTOU 防护：事务内重新检查用户关联（批查结果，缺失=0）
+                    let user_count = user_counts.get(&role_id).copied().unwrap_or(0);
+                    if user_count > 0 {
+                        return Err(ServiceError::bad_request(&crate::tr!(
+                            "error.role.assigned_to_user",
+                            id = role_id
+                        )));
+                    }
+
+                    // 3. 释放唯一字段值（避免软删除后唯一索引冲突）
+                    let deleted_role_key =
+                        crate::common::soft_delete_key::freed_key(&existing.role_key, role_id, 100);
+                    let snapshot_update_time = existing.update_time;
+                    let am = SysRoleActiveModel {
+                        del_flag: Set(Some("2".to_string())),
+                        role_key: Set(deleted_role_key),
+                        update_by: Set(Some(operator_owned.clone())),
+                        update_time: Set(Some(crate::common::datetime::now_naive())),
+                        ..Default::default()
+                    };
+                    let time_filter = match snapshot_update_time {
+                        Some(t) => RoleColumn::UpdateTime.eq(t),
+                        None => RoleColumn::UpdateTime.is_null(),
+                    };
+                    let changed = SysRoleEntity::update_many()
+                        .set(am)
+                        .filter(RoleColumn::RoleId.eq(role_id))
+                        .filter(time_filter)
+                        .filter(crate::common::alive::role_alive_condition())
+                        .exec(txn)
+                        .await?;
+                    if changed.rows_affected != 1 {
+                        let alive = role_repo.find_active_by_id_conn(txn, role_id).await?;
+                        return Err(if alive.is_some() {
+                            ServiceError::bad_request(&crate::tr!("error.role.conflict"))
+                        } else {
+                            ServiceError::not_found(&crate::tr!(
                                 "error.role.not_found_by_id",
                                 id = role_id
                             ))
-                        })?;
-                        if existing.del_flag.as_deref() == Some("2") {
-                            return Err(sea_orm::DbErr::Custom(crate::tr!(
-                                "error.role.not_found_by_id",
-                                id = role_id
-                            )));
-                        }
-
-                        // 2. TOCTOU 防护：事务内重新检查用户关联（批查结果，缺失=0）
-                        let user_count = user_counts.get(&role_id).copied().unwrap_or(0);
-                        if user_count > 0 {
-                            return Err(sea_orm::DbErr::Custom(crate::tr!(
-                                "error.role.assigned_to_user",
-                                id = role_id
-                            )));
-                        }
-
-                        // 3. 释放唯一字段值（避免软删除后唯一索引冲突）
-                        let deleted_role_key = crate::common::soft_delete_key::freed_key(
-                            &existing.role_key,
-                            role_id,
-                            100,
-                        );
-
-                        // 3.5 审计合规域：DELETE 变更留痕（b131 批量路径补齐——与单条
-                        //     delete_role 同口径、同事务；必须先于 existing 被 move）
-                        //
-                        // b470：本条此前传 `(None, Some(name))`，而 `resolve_operator` 在
-                        // 回查不到 user_id 时返回 `(0, name)` —— 真机 295 条 DELETE
-                        // 全是 `operator_id=NULL, operator_name=NULL`。原因是这段代码
-                        // 在**批量路径**上跑，`operator` 只带了用户名的 owned String，
-                        // 而 handler 明明拿到了 `Operator`（含 user_id）。
-                        // 现在由调用方把 user_id 一并传入，不再依赖"回查补 id"。
-                        crate::service::sys_audit_change_service::audit_delete(
-                            txn,
-                            "sys_role",
-                            &role_id.to_string(),
-                            &existing,
-                            operator_uid,
-                            Some(operator_owned.as_str()),
-                        )
-                        .await?;
-
-                        // 4. 软删除 sys_role
-                        let mut am: SysRoleActiveModel = existing.into();
-                        am.del_flag = Set(Some("2".to_string()));
-                        am.role_key = Set(deleted_role_key);
-                        // b456：同单条删除，软删必须落删除时刻
-                        am.update_time = Set(Some(crate::common::datetime::now_naive()));
-                        role_repo.base().update_conn(txn, am).await?;
+                        });
                     }
 
-                    // 5-6. 关联清理批量化：与逐角色删除完全同语义（按 role_id 物理删除），
-                    // 差异只在往返次数（4N → 4）。
-                    crate::entity::sys_role_menu::Entity::delete_many()
-                        .filter(
-                            crate::entity::sys_role_menu::Column::RoleId
-                                .is_in(all_ids.iter().copied()),
-                        )
-                        .exec(txn)
-                        .await?;
-                    // 5.5 物理删除 sys_role_field_perm 级联（repo 自带批量形态）
-                    role_field_perm_repo
-                        .delete_by_role_ids_conn(txn, &all_ids)
-                        .await?;
-                    // 5.6 物理删除 sys_role_dept 级联（b270，与单条删除同判据）：
-                    //     漏清会让"角色已删、部门删不掉"成为永久死路。
-                    crate::entity::sys_role_dept::Entity::delete_many()
-                        .filter(
-                            crate::entity::sys_role_dept::Column::RoleId
-                                .is_in(all_ids.iter().copied()),
-                        )
-                        .exec(txn)
-                        .await?;
-                    // 6. 物理删除 sys_user_role 关联（冗余保护）
-                    user_role_repo
-                        .delete_by_role_ids_conn(txn, &all_ids)
-                        .await?;
-                    Ok(())
+                    // 3.5 审计合规域：成功软删后写 DELETE 留痕（同事务）
+                    crate::service::sys_audit_change_service::audit_delete(
+                        txn,
+                        "sys_role",
+                        &role_id.to_string(),
+                        &existing,
+                        operator_uid,
+                        Some(operator_owned.as_str()),
+                    )
+                    .await?;
                 }
-                .boxed()
-            })
-            .await;
 
-        match txn_result {
-            Ok(()) => {
-                // 角色批量删除影响绑定这些角色的用户权限，全量失效权限缓存
-                self.invalidate_all_perm_cache().await;
+                // 5-6. 关联清理批量化：与逐角色删除完全同语义
+                crate::entity::sys_role_menu::Entity::delete_many()
+                    .filter(
+                        crate::entity::sys_role_menu::Column::RoleId.is_in(all_ids.iter().copied()),
+                    )
+                    .exec(txn)
+                    .await?;
+                role_field_perm_repo
+                    .delete_by_role_ids_conn(txn, &all_ids)
+                    .await?;
+                crate::entity::sys_role_dept::Entity::delete_many()
+                    .filter(
+                        crate::entity::sys_role_dept::Column::RoleId.is_in(all_ids.iter().copied()),
+                    )
+                    .exec(txn)
+                    .await?;
+                user_role_repo
+                    .delete_by_role_ids_conn(txn, &all_ids)
+                    .await?;
                 Ok(())
             }
-            Err(sea_orm::TransactionError::Transaction(sea_orm::DbErr::Custom(msg))) => {
-                Err(ServiceError::bad_request(&msg))
-            }
-            Err(e) => Err(ServiceError::from(e)),
-        }
+            .boxed()
+        })
+        .await
+        .map_err(Self::map_role_tx_error)?;
+
+        // 角色批量删除影响绑定这些角色的用户权限，全量失效权限缓存
+        self.invalidate_all_perm_cache().await;
+        Ok(())
     }
 
     /// 启停角色
@@ -1307,15 +1340,14 @@ impl SysRoleService {
             )));
         }
 
+        // b574：状态写入口补 RBAC 关联写闸，且抢闸早于角色读取
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+
         let existing = self
             .role_repo
-            .base()
-            .find_by_id(role_id)
+            .find_active_by_id(role_id)
             .await?
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.role.not_found")))?;
-        if existing.del_flag.as_deref() == Some("2") {
-            return Err(ServiceError::not_found(&crate::tr!("error.role.not_found")));
-        }
         // 多租户越权防护：只能启停本租户角色（平台操作者放行）
         if !crate::common::tenant::tenant_allowed(operator_tid, existing.tenant_id) {
             return Err(ServiceError::forbidden(&crate::tr!(
@@ -1324,23 +1356,48 @@ impl SysRoleService {
         }
 
         let now = crate::common::datetime::now_naive();
-        // b473：启停角色 = 「该角色所有持有者瞬间失去/获得权限」，sys_role 台账 Governance
-        // 覆盖 UPDATE；此前本入口零 audit（edit_role 那条路径有，第二条写路径漏了——
-        // 与 b470 的 delete_role / delete_roles 同型：单条有、独立端点没有）。
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&existing, "update_role_status_before");
-        let mut am: SysRoleActiveModel = existing.into();
-        am.status = Set(status.to_string());
-        am.update_by = Set(Some(operator.to_string()));
-        am.update_time = Set(Some(now));
+        let snapshot_update_time = existing.update_time;
+        let new_status = status.to_string();
         let operator_owned = operator.to_string();
         let role_repo = self.role_repo.clone();
         self.db()
-            .transaction::<_, (), sea_orm::DbErr>(|txn| {
-                let before_snapshot = before_snapshot.clone();
+            .transaction::<_, (), ServiceError>(|txn| {
                 let operator_owned = operator_owned.clone();
+                let new_status = new_status.clone();
                 async move {
-                    let saved = role_repo.base().update_conn(txn, am).await?;
+                    let am = SysRoleActiveModel {
+                        status: Set(new_status),
+                        update_by: Set(Some(operator_owned.clone())),
+                        update_time: Set(Some(now)),
+                        ..Default::default()
+                    };
+                    let time_filter = match snapshot_update_time {
+                        Some(t) => RoleColumn::UpdateTime.eq(t),
+                        None => RoleColumn::UpdateTime.is_null(),
+                    };
+                    let changed = SysRoleEntity::update_many()
+                        .set(am)
+                        .filter(RoleColumn::RoleId.eq(role_id))
+                        .filter(time_filter)
+                        .filter(crate::common::alive::role_alive_condition())
+                        .exec(txn)
+                        .await?;
+                    if changed.rows_affected != 1 {
+                        let alive = role_repo.find_active_by_id_conn(txn, role_id).await?;
+                        return Err(if alive.is_some() {
+                            ServiceError::bad_request(&crate::tr!("error.role.conflict"))
+                        } else {
+                            ServiceError::not_found(&crate::tr!("error.role.not_found"))
+                        });
+                    }
+                    let saved = role_repo
+                        .find_active_by_id_conn(txn, role_id)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.role.not_found"))
+                        })?;
                     let after = crate::common::audit_snapshot::snapshot_or_null(
                         &saved,
                         "update_role_status_after",
@@ -1364,7 +1421,8 @@ impl SysRoleService {
                 }
                 .boxed()
             })
-            .await?;
+            .await
+            .map_err(Self::map_role_tx_error)?;
         // 角色状态变更影响绑定该角色的用户权限，全量失效权限缓存
         self.invalidate_all_perm_cache().await;
 
@@ -1416,26 +1474,20 @@ impl SysRoleService {
             )));
         }
 
+        // b574：RBAC 关联写闸提前到所有角色/部门读取之前（与 delete/status 同锁序）
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+
         let existing = self
             .role_repo
-            .base()
-            .find_by_id(dto.role_id)
+            .find_active_by_id(dto.role_id)
             .await?
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.role.not_found")))?;
-        if existing.del_flag.as_deref() == Some("2") {
-            return Err(ServiceError::not_found(&crate::tr!("error.role.not_found")));
-        }
         // 多租户越权防护：只能修改本租户角色的数据权限（平台操作者放行）
         if !crate::common::tenant::tenant_allowed(operator_tid, existing.tenant_id) {
             return Err(ServiceError::forbidden(&crate::tr!(
                 "error.common.forbidden"
             )));
         }
-
-        // b340：角色数据范围写 sys_role_dept，与「角色本身删除」「菜单删除」共用同一把
-        // RBAC 关联闸。抢闸早于下面所有 dept 归属/存在性校验读——校验读到的部门若在抢闸前
-        // 已被并发删除，闸就白加了（b337「闸只串行化写、不串行化读的时点」同形）。
-        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
 
         // b188：从属 id 列表归属校验——`sys_role_dept` 是无 tenant_id 的关联表，其"依赖父表
         // JOIN 安全"的前提是**写入时校验父资源归属**（与 sys_user_service 的岗位同口径）。
@@ -1479,30 +1531,53 @@ impl SysRoleService {
         let role_id = dto.role_id;
         let dept_check_strictly = dto.dept_check_strictly;
         let operator = operator.to_string();
-        // b473：`data_scope` 从"本部门"改成"全部"是可见面的直接放大——与 `sys_data_rule`
-        // （b463 已立审计）同一类"改一行就改数据可见范围"的动作。`sys_role` 台账
-        // Governance 覆盖 UPDATE，而此前本入口零 audit（edit_role 有，这条独立端点漏了）。
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&existing, "update_data_scope_before");
+        let snapshot_update_time = existing.update_time;
 
         let role_repo = self.role_repo.clone();
         let role_dept_repo = self.role_dept_repo.clone();
         self.db()
-            .transaction::<_, (), sea_orm::DbErr>(|txn| {
+            .transaction::<_, (), ServiceError>(|txn| {
                 let operator = operator.clone();
                 let data_scope = data_scope.clone();
                 let dept_ids = dept_ids.clone();
-                let before_snapshot = before_snapshot.clone();
                 async move {
-                    // 1. 更新 sys_role 的 data_scope 和 dept_check_strictly（通过 Repository）
-                    let mut am: SysRoleActiveModel = existing.into();
-                    am.data_scope = Set(Some(data_scope.clone()));
+                    // 1. 显式列更新 sys_role.data_scope / dept_check_strictly + 快照 CAS
+                    let mut am = SysRoleActiveModel {
+                        data_scope: Set(Some(data_scope.clone())),
+                        update_by: Set(Some(operator.clone())),
+                        update_time: Set(Some(now)),
+                        ..Default::default()
+                    };
                     if let Some(strict) = dept_check_strictly {
                         am.dept_check_strictly = Set(Some(strict));
                     }
-                    am.update_by = Set(Some(operator.clone()));
-                    am.update_time = Set(Some(now));
-                    let saved = role_repo.base().update_conn(txn, am).await?;
+                    let time_filter = match snapshot_update_time {
+                        Some(t) => RoleColumn::UpdateTime.eq(t),
+                        None => RoleColumn::UpdateTime.is_null(),
+                    };
+                    let changed = SysRoleEntity::update_many()
+                        .set(am)
+                        .filter(RoleColumn::RoleId.eq(role_id))
+                        .filter(time_filter)
+                        .filter(crate::common::alive::role_alive_condition())
+                        .exec(txn)
+                        .await?;
+                    if changed.rows_affected != 1 {
+                        let alive = role_repo.find_active_by_id_conn(txn, role_id).await?;
+                        return Err(if alive.is_some() {
+                            ServiceError::bad_request(&crate::tr!("error.role.conflict"))
+                        } else {
+                            ServiceError::not_found(&crate::tr!("error.role.not_found"))
+                        });
+                    }
+                    let saved = role_repo
+                        .find_active_by_id_conn(txn, role_id)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.role.not_found"))
+                        })?;
 
                     // 2. 先删除旧的 sys_role_dept 关联（通过 Repository）
                     role_dept_repo.delete_by_role_id_conn(txn, role_id).await?;
@@ -1518,8 +1593,7 @@ impl SysRoleService {
                             .collect();
                         role_dept_repo.insert_many_conn(txn, models).await?;
                     }
-                    // 4. 审计（同事务）：before 是 data_scope 变更前的角色行，
-                    //    after 是落库后的角色行——两者差集即「可见面被放大/收窄」的证据。
+                    // 4. 审计（同事务）：before/after 为数据范围变更前后角色行
                     let after = crate::common::audit_snapshot::snapshot_or_null(
                         &saved,
                         "update_data_scope_after",
@@ -1543,7 +1617,8 @@ impl SysRoleService {
                 }
                 .boxed()
             })
-            .await?;
+            .await
+            .map_err(Self::map_role_tx_error)?;
         // R12：data_scope 变更影响绑定该角色的用户的数据权限，需失效权限缓存
         self.invalidate_all_perm_cache().await;
 
@@ -1729,6 +1804,9 @@ impl SysRoleService {
             )));
         }
 
+        // b574：写 sys_user_role 的入口统一先抢 RBAC 关联写闸，且早于角色/用户读取
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+
         // 横向越权：角色与目标用户都必须属于操作者租户（平台操作者 tid=0 放行全部）
         self.ensure_role_in_operator_tenant(operator_tid, dto.role_id)
             .await?;
@@ -1739,33 +1817,41 @@ impl SysRoleService {
         self.check_vertical_auth_by_user_id(operator_user_id, dto.user_id)
             .await?;
 
-        // b473：取消一条角色授权 = 「谁能访问什么」变了。`sys_user_role` 台账此前被登记为
-        // Infra 且理由声称"由 sys_user / sys_role 的写事务同时留痕"——而本入口只改关联表，
-        // 父行一个字段都不动 ⇒ 真机零留痕（假声明）。
-        // 删除与留痕必须**同事务**（AGENTS 第 20 条）：分开写时删除已提交、审计失败就产生
-        // "有变更无留痕"。before/after 以「用户为行主 + `_roleIds` 前后集合」表达，
-        // 与 `assign_user_roles` 同形。
+        // b473/b574：删除与留痕同事务；仅当确实移除了绑定才写 DELETE 审计与失效缓存，
+        // 未绑定时保持幂等成功但不产生假审计。
         let user_role_repo = self.user_role_repo.clone();
-        self.db()
-            .transaction::<_, (), sea_orm::DbErr>(|txn| {
+        let role_id = dto.role_id;
+        let user_id = dto.user_id;
+        let changed = self
+            .db()
+            .transaction::<_, bool, ServiceError>(|txn| {
+                let user_role_repo = user_role_repo.clone();
                 async move {
                     let before_ids = user_role_repo
-                        .find_role_ids_by_user_id_conn(txn, dto.user_id)
+                        .find_role_ids_by_user_id_conn(txn, user_id)
                         .await?;
-                    user_role_repo
-                        .delete_by_user_and_role_conn(txn, dto.user_id, dto.role_id)
+                    if !before_ids.contains(&role_id) {
+                        return Ok(false);
+                    }
+                    let deleted = user_role_repo
+                        .delete_by_user_and_role_conn(txn, user_id, role_id)
                         .await?;
+                    if deleted.rows_affected != 1 {
+                        return Err(ServiceError::bad_request(&crate::tr!(
+                            "error.role.conflict"
+                        )));
+                    }
                     let after_ids = user_role_repo
-                        .find_role_ids_by_user_id_conn(txn, dto.user_id)
+                        .find_role_ids_by_user_id_conn(txn, user_id)
                         .await?;
                     let before_snapshot = crate::common::audit_snapshot::snapshot_with_list(
-                        &serde_json::json!({ "userId": dto.user_id, "roleId": dto.role_id }),
+                        &serde_json::json!({ "userId": user_id, "roleId": role_id }),
                         "_roleIds",
                         &before_ids,
                         "cancel_auth_user_before",
                     );
                     let after_snapshot = crate::common::audit_snapshot::snapshot_with_list(
-                        &serde_json::json!({ "userId": dto.user_id, "roleId": dto.role_id }),
+                        &serde_json::json!({ "userId": user_id, "roleId": role_id }),
                         "_roleIds",
                         &after_ids,
                         "cancel_auth_user_after",
@@ -1773,7 +1859,7 @@ impl SysRoleService {
                     crate::service::sys_audit_change_service::record_change(
                         txn,
                         "sys_user_role",
-                        &dto.user_id.to_string(),
+                        &user_id.to_string(),
                         crate::service::sys_audit_change_service::ACTION_DELETE,
                         Some(before_snapshot),
                         Some(after_snapshot),
@@ -1785,13 +1871,16 @@ impl SysRoleService {
                         .await,
                     )
                     .await?;
-                    Ok(())
+                    Ok(true)
                 }
                 .boxed()
             })
-            .await?;
-        // 用户角色绑定变更，失效该用户的权限缓存
-        self.invalidate_perm_cache(dto.user_id).await;
+            .await
+            .map_err(Self::map_role_tx_error)?;
+        if changed {
+            // 用户角色绑定变更，失效该用户的权限缓存
+            self.invalidate_perm_cache(user_id).await;
+        }
         Ok(())
     }
 
@@ -1830,13 +1919,12 @@ impl SysRoleService {
         // 后续 delete_by_role_and_users 的 IN 展开也会重复。归一到校验之前。
         let user_ids = crate::common::batch_ids::dedupe_preserving_order(&user_ids);
 
+        // b574：RBAC 关联写闸提前到角色读取之前（与批量授予/取消同锁序）
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+
         // 横向越权：角色本身必须先属于操作者租户（否则租户可操作系统角色/他租角色）
         self.ensure_role_in_operator_tenant(operator_tid, dto.role_id)
             .await?;
-
-        // b340：批量取消授权写 sys_user_role，与批量授予/角色删除共用同一把 RBAC 关联闸。
-        // 抢闸早于下面的用户归属/档位校验读（b337/b338 同形）。
-        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
 
         // 垂直越权校验（b323 批量化：原每用户 2 次点查——operator 侧还恒定重复；
         // 现 1 条 operator 档位 + 1 条目标档位聚合，与 M 无关）。
@@ -1885,14 +1973,15 @@ impl SysRoleService {
             }
         }
 
-        // b473：批量取消授权同样是「谁能访问什么」的变更，且必须与留痕**同事务**。
-        // 逐用户留痕（每个用户的角色集合 diff 各自可追），与单条 `cancel_auth_user` 同形。
+        // b473/b574：仅对确实解绑成功的用户写 DELETE 审计并失效缓存；未绑定用户保持幂等成功
         let user_role_repo = self.user_role_repo.clone();
         let role_id = dto.role_id;
         let audit_user_ids = user_ids.clone();
-        self.db()
-            .transaction::<_, (), sea_orm::DbErr>(|txn| {
+        let changed = self
+            .db()
+            .transaction::<_, bool, ServiceError>(|txn| {
                 let audit_user_ids = audit_user_ids.clone();
+                let user_role_repo = user_role_repo.clone();
                 async move {
                     let mut before_map = std::collections::HashMap::new();
                     for uid in &audit_user_ids {
@@ -1903,10 +1992,27 @@ impl SysRoleService {
                                 .await?,
                         );
                     }
-                    user_role_repo
+                    let changed_ids: Vec<i64> = audit_user_ids
+                        .iter()
+                        .filter(|uid| {
+                            before_map
+                                .get(uid)
+                                .is_some_and(|ids| ids.contains(&role_id))
+                        })
+                        .copied()
+                        .collect();
+                    if changed_ids.is_empty() {
+                        return Ok(false);
+                    }
+                    let deleted = user_role_repo
                         .delete_by_role_and_users_conn(txn, role_id, &audit_user_ids)
                         .await?;
-                    for uid in &audit_user_ids {
+                    if deleted.rows_affected != changed_ids.len() as u64 {
+                        return Err(ServiceError::bad_request(&crate::tr!(
+                            "error.role.conflict"
+                        )));
+                    }
+                    for uid in &changed_ids {
                         let before_ids = before_map.get(uid).cloned().unwrap_or_default();
                         let after_ids = user_role_repo
                             .find_role_ids_by_user_id_conn(txn, *uid)
@@ -1939,13 +2045,16 @@ impl SysRoleService {
                         )
                         .await?;
                     }
-                    Ok(())
+                    Ok(true)
                 }
                 .boxed()
             })
-            .await?;
-        // 批量用户角色绑定变更，全量失效权限缓存
-        self.invalidate_all_perm_cache().await;
+            .await
+            .map_err(Self::map_role_tx_error)?;
+        if changed {
+            // 批量用户角色绑定变更，全量失效权限缓存
+            self.invalidate_all_perm_cache().await;
+        }
         Ok(())
     }
 
@@ -2032,17 +2141,20 @@ impl SysRoleService {
         // 且 `existing.contains` 过滤后仍会落下两个相同 uid ⇒ 撞唯一约束。
         let user_ids = crate::common::batch_ids::dedupe_preserving_order(&user_ids);
 
-        // 横向越权：不得把平台角色/他租角色授予本租用户。
-        // 目标用户同租只证明"人"没跨租，不证明"角色"没跨租；缺它就是
-        // "把平台角色挂给租户用户"的提权通道。
-        let role_tid = self
-            .ensure_role_in_operator_tenant(operator_tid, dto.role_id)
-            .await?;
-
-        // b340：批量授予写 sys_user_role，与「用户角色绑定」单条入口及「角色删除」
-        // 共用同一把 RBAC 关联闸。抢闸早于下面所有用户归属/档位校验读——并发删除角色时
-        // 这些读到的父行可能已失效，闸必须在读之前落下（b337/b338 同形）。
+        // b574：RBAC 关联写闸提前到角色读取之前；且授予路径只允许给存活角色授权
+        // （cancel_* 仍保留对已删角色的清理容忍，见 ensure_role_in_operator_tenant 注释）
         let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+        let active_role = self
+            .role_repo
+            .find_active_by_id(dto.role_id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.role.not_found")))?;
+        if !crate::common::tenant::tenant_allowed(operator_tid, active_role.tenant_id) {
+            return Err(ServiceError::forbidden(&crate::tr!(
+                "error.common.forbidden"
+            )));
+        }
+        let role_tid = active_role.tenant_id;
 
         // b153 项 1（N-152-C）：归属一致性还差第二条腿——**角色租户必须等于用户租户**。
         // 上一段那条判据对平台操作者（tid=0）恒放行（`tenant_allowed(0, x) == true`），
@@ -2132,16 +2244,17 @@ impl SysRoleService {
                 source: Set("admin".to_owned()),
             })
             .collect();
-        // b473：批量授予 = 「谁能访问什么」变了，且必须与留痕**同事务**。
-        // 逐用户留痕（每个用户的角色集合 diff），与 `assign_user_roles` 同形。
+        // b473/b574：逐用户留痕只针对事务内真实新增的绑定，冲突忽略时不写假 INSERT
         let user_role_repo = self.user_role_repo.clone();
         let role_id = dto.role_id;
         let operator_uid = operator_user_id;
         let insert_user_ids = to_insert.clone();
-        self.db()
-            .transaction::<_, (), sea_orm::DbErr>(|txn| {
+        let changed = self
+            .db()
+            .transaction::<_, bool, ServiceError>(|txn| {
                 let models = models.clone();
                 let insert_user_ids = insert_user_ids.clone();
+                let user_role_repo = user_role_repo.clone();
                 async move {
                     // before 必须在插入之前读：插入后读到的就是终态，两侧同值。
                     let mut before_map = std::collections::HashMap::new();
@@ -2153,14 +2266,20 @@ impl SysRoleService {
                                 .await?,
                         );
                     }
-                    user_role_repo
+                    let _ = user_role_repo
                         .insert_many_idempotent_conn(txn, models)
                         .await?;
+                    let mut changed = false;
                     for uid in &insert_user_ids {
                         let before_ids = before_map.get(uid).cloned().unwrap_or_default();
                         let after_ids = user_role_repo
                             .find_role_ids_by_user_id_conn(txn, *uid)
                             .await?;
+                        // 仅记录"本次之前没有、本次之后有"的真实新增
+                        if before_ids.contains(&role_id) || !after_ids.contains(&role_id) {
+                            continue;
+                        }
+                        changed = true;
                         let before_snapshot = crate::common::audit_snapshot::snapshot_with_list(
                             &serde_json::json!({ "userId": uid, "roleId": role_id }),
                             "_roleIds",
@@ -2189,13 +2308,16 @@ impl SysRoleService {
                         )
                         .await?;
                     }
-                    Ok(())
+                    Ok(changed)
                 }
                 .boxed()
             })
-            .await?;
-        // 批量用户角色绑定变更，全量失效权限缓存
-        self.invalidate_all_perm_cache().await;
+            .await
+            .map_err(Self::map_role_tx_error)?;
+        if changed {
+            // 批量用户角色绑定变更，全量失效权限缓存
+            self.invalidate_all_perm_cache().await;
+        }
         Ok(())
     }
 
@@ -2388,5 +2510,480 @@ mod role_window_tests {
     fn invalid_date_is_rejected() {
         let err = parse_role_window(&dto(Some("2026-13-99"), None)).expect_err("非法日期必须拒绝");
         assert_eq!(err.code, 400, "应 400，实际 {err:?}");
+    }
+}
+
+#[cfg(test)]
+mod b574_role_write_tests {
+    //! b574：角色管理写路径 CAS/存活过滤/唯一冲突/软删幂等与授权绑定真实 diff 审计。
+    use super::*;
+    use crate::entity::sys_audit_change::{Column as AuditCol, Entity as AuditEntity};
+    use crate::shared_store::{LocalStore, SharedStore};
+    use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter};
+    use std::sync::Arc;
+
+    async fn audit_count(db: &DatabaseConnection, table: &str, row_pk: &str, action: &str) -> u64 {
+        AuditEntity::find()
+            .filter(AuditCol::TableName.eq(table.to_string()))
+            .filter(AuditCol::RowPk.eq(row_pk.to_string()))
+            .filter(AuditCol::Action.eq(action.to_string()))
+            .count(db)
+            .await
+            .unwrap()
+    }
+
+    async fn insert_user(db: &DatabaseConnection, user_id: i64, user_name: &str) {
+        let sql = format!(
+            "INSERT INTO sys_user (user_id, user_name, nick_name, tenant_id, status, del_flag) \
+             VALUES ({user_id}, '{user_name}', '{user_name}', 0, '0', '0')"
+        );
+        db.execute_unprepared(&sql).await.expect("插入测试用户");
+    }
+
+    fn add_dto(key: &str, name: &str) -> RoleAddDto {
+        RoleAddDto {
+            role_name: name.to_string(),
+            role_key: key.to_string(),
+            role_sort: 7,
+            data_scope: Some("1".to_string()),
+            menu_check_strictly: Some(false),
+            dept_check_strictly: Some(true),
+            status: "0".to_string(),
+            menu_ids: None,
+            remark: Some("keep-me".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn b574_role_writes_cas_delete_and_audit_on_migrated_db() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .unwrap();
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let svc = SysRoleService::new(db.clone(), store);
+
+        let a = svc
+            .add_role(add_dto("b574_role_a", "回归角色A"), "tester", 0, Some(1))
+            .await
+            .expect("新增角色 A");
+        let a_id = a.role_id;
+        assert_eq!(a.tenant_id, 0);
+
+        // 重复 role_key：业务 400，不得退化成 500
+        let dup = svc
+            .add_role(add_dto("b574_role_a", "重复角色"), "tester", 0, Some(1))
+            .await
+            .expect_err("重复 role_key 必须拒绝");
+        assert_eq!(dup.code, 400, "重复角色应为 400: {dup:?}");
+
+        let old_time =
+            chrono::NaiveDateTime::parse_from_str("2020-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+                .unwrap();
+        SysRoleEntity::update_many()
+            .col_expr(
+                RoleColumn::UpdateTime,
+                sea_orm::sea_query::Expr::value(Some(old_time)),
+            )
+            .filter(RoleColumn::RoleId.eq(a_id))
+            .exec(&db)
+            .await
+            .unwrap();
+
+        // 只改名称：缺省字段必须保留，不能整行覆盖或丢字段
+        let edited = svc
+            .edit_role(
+                RoleEditDto {
+                    role_id: a_id,
+                    role_name: Some("回归角色A改".to_string()),
+                    role_key: None,
+                    role_sort: None,
+                    data_scope: None,
+                    menu_check_strictly: None,
+                    dept_check_strictly: None,
+                    status: None,
+                    menu_ids: None,
+                    remark: None,
+                },
+                "editor",
+                0,
+                Some(1),
+            )
+            .await
+            .expect("CAS 编辑成功");
+        assert_eq!(edited.role_name, "回归角色A改");
+        assert_eq!(edited.role_key, "b574_role_a");
+        assert_eq!(edited.role_sort, 7, "未传排序应保留");
+        assert_eq!(edited.data_scope.as_deref(), Some("1"));
+        assert_eq!(edited.menu_check_strictly, Some(false));
+        assert_eq!(edited.dept_check_strictly, Some(true));
+        assert_eq!(edited.status, "0");
+        assert_eq!(edited.remark.as_deref(), Some("keep-me"));
+        assert_eq!(edited.create_by.as_deref(), Some("tester"));
+        assert!(
+            edited.update_time.unwrap() > old_time,
+            "编辑必须推进 update_time"
+        );
+
+        // 同租户改 key 撞已有角色：400 且原行保持不变
+        let b = svc
+            .add_role(add_dto("b574_role_b", "回归角色B"), "tester", 0, Some(1))
+            .await
+            .expect("新增角色 B");
+        let b_id = b.role_id;
+        let clash = svc
+            .edit_role(
+                RoleEditDto {
+                    role_id: a_id,
+                    role_name: None,
+                    role_key: Some("b574_role_b".to_string()),
+                    role_sort: None,
+                    data_scope: None,
+                    menu_check_strictly: None,
+                    dept_check_strictly: None,
+                    status: None,
+                    menu_ids: None,
+                    remark: None,
+                },
+                "editor",
+                0,
+                Some(1),
+            )
+            .await
+            .expect_err("撞 key 必须 400");
+        assert_eq!(clash.code, 400, "撞 key 应业务 400: {clash:?}");
+        let after_clash = svc
+            .role_repo
+            .find_active_by_id(a_id)
+            .await
+            .unwrap()
+            .expect("角色 A 仍存活");
+        assert_eq!(
+            after_clash.role_key, "b574_role_a",
+            "撞 key 失败不得改写原 key"
+        );
+
+        // 启停 + 数据权限写入成功并推进 update_time
+        svc.update_role_status(a_id, "1", "editor", 0)
+            .await
+            .expect("停用角色");
+        svc.update_data_scope(
+            DataScopeDto {
+                role_id: a_id,
+                data_scope: "2".to_string(),
+                dept_ids: vec![],
+                dept_check_strictly: None,
+            },
+            "editor",
+            0,
+        )
+        .await
+        .expect("修改数据权限");
+        let after_scope = svc
+            .role_repo
+            .find_active_by_id(a_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_scope.status, "1");
+        assert_eq!(after_scope.data_scope.as_deref(), Some("2"));
+
+        // 已分配用户角色拒绝删除（400，不得删行）
+        insert_user(&db, 950001, "b574_user_950001").await;
+        db.execute_unprepared(&format!(
+            "INSERT INTO sys_user_role (user_id, role_id, source) VALUES (950001, {a_id}, 'admin')"
+        ))
+        .await
+        .unwrap();
+        let assigned = svc
+            .delete_role(a_id, "editor", 0, Some(1))
+            .await
+            .expect_err("已分配用户角色不得删除");
+        assert_eq!(assigned.code, 400, "已分配用户应 400: {assigned:?}");
+        assert!(
+            svc.role_repo
+                .find_active_by_id(a_id)
+                .await
+                .unwrap()
+                .is_some(),
+            "拒绝删除后角色必须仍存活"
+        );
+        db.execute_unprepared(&format!(
+            "DELETE FROM sys_user_role WHERE user_id = 950001 AND role_id = {a_id}"
+        ))
+        .await
+        .unwrap();
+
+        // 单条软删成功；重复删除 404 且不重复写 DELETE 审计
+        svc.delete_role(a_id, "editor", 0, Some(1))
+            .await
+            .expect("删除角色 A");
+        let deleted = svc
+            .role_repo
+            .base()
+            .find_by_id(a_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(deleted.del_flag.as_deref(), Some("2"), "必须软删");
+        assert_ne!(deleted.role_key, "b574_role_a", "软删必须释放唯一 role_key");
+        assert_eq!(
+            await_audit(&db, "sys_role", &a_id.to_string(), "DELETE").await,
+            1
+        );
+        let again = svc
+            .delete_role(a_id, "editor", 0, Some(1))
+            .await
+            .expect_err("重复删除应 404");
+        assert_eq!(again.code, 404, "已删角色再删应 404: {again:?}");
+        assert_eq!(
+            await_audit(&db, "sys_role", &a_id.to_string(), "DELETE").await,
+            1
+        );
+        let status_deleted = svc
+            .update_role_status(a_id, "0", "editor", 0)
+            .await
+            .expect_err("已删角色不可启停");
+        assert_eq!(status_deleted.code, 404);
+        let scope_deleted = svc
+            .update_data_scope(
+                DataScopeDto {
+                    role_id: a_id,
+                    data_scope: "1".to_string(),
+                    dept_ids: vec![],
+                    dept_check_strictly: None,
+                },
+                "editor",
+                0,
+            )
+            .await
+            .expect_err("已删角色不可改数据权限");
+        assert_eq!(scope_deleted.code, 404);
+        let edit_deleted = svc
+            .edit_role(
+                RoleEditDto {
+                    role_id: a_id,
+                    role_name: Some("复活尝试".to_string()),
+                    role_key: None,
+                    role_sort: None,
+                    data_scope: None,
+                    menu_check_strictly: None,
+                    dept_check_strictly: None,
+                    status: None,
+                    menu_ids: None,
+                    remark: None,
+                },
+                "editor",
+                0,
+                Some(1),
+            )
+            .await
+            .expect_err("已删角色不可编辑");
+        assert_eq!(edit_deleted.code, 404);
+
+        // 批量删除：混入已删角色整体 404 且已存活角色不被动到
+        let c = svc
+            .add_role(add_dto("b574_role_c", "回归角色C"), "tester", 0, Some(1))
+            .await
+            .expect("新增角色 C");
+        let c_id = c.role_id;
+        svc.delete_role(c_id, "editor", 0, Some(1))
+            .await
+            .expect("先删除 C");
+        let mixed = svc
+            .delete_roles(vec![b_id, c_id], "editor", 0, Some(1))
+            .await
+            .expect_err("混入已删角色必须整体 404");
+        assert_eq!(mixed.code, 404);
+        assert!(
+            svc.role_repo
+                .find_active_by_id(b_id)
+                .await
+                .unwrap()
+                .is_some(),
+            "批量失败不得部分删除 B"
+        );
+        svc.delete_roles(vec![b_id, b_id], "editor", 0, Some(1))
+            .await
+            .expect("重复 ID 归一后批量删除 B");
+        assert!(
+            svc.role_repo
+                .find_active_by_id(b_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            await_audit(&db, "sys_role", &b_id.to_string(), "DELETE").await,
+            1
+        );
+    }
+
+    async fn await_audit(db: &DatabaseConnection, table: &str, row_pk: &str, action: &str) -> u64 {
+        audit_count(db, table, row_pk, action).await
+    }
+
+    #[tokio::test]
+    async fn b574_role_auth_bindings_audit_only_real_changes_on_migrated_db() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .unwrap();
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let svc = SysRoleService::new(db.clone(), store);
+
+        insert_user(&db, 960001, "b574_user_960001").await;
+        insert_user(&db, 960002, "b574_user_960002").await;
+        let role = svc
+            .add_role(add_dto("b574_role_grant", "授权角色"), "tester", 0, Some(1))
+            .await
+            .expect("新增角色");
+        let role_id = role.role_id;
+
+        // 批量授予（重复 ID 去重）：两个用户各写 1 条审计
+        svc.select_all_auth_users(
+            AuthUserSelectDto {
+                role_id,
+                user_ids: "960001,960002,960001".to_string(),
+            },
+            1,
+            0,
+        )
+        .await
+        .expect("批量授予");
+        assert_eq!(
+            await_audit(&db, "sys_user_role", "960001", "INSERT").await,
+            1
+        );
+        assert_eq!(
+            await_audit(&db, "sys_user_role", "960002", "INSERT").await,
+            1
+        );
+
+        // 幂等重复授予：不得新增 INSERT 审计
+        svc.select_all_auth_users(
+            AuthUserSelectDto {
+                role_id,
+                user_ids: "960001,960002".to_string(),
+            },
+            1,
+            0,
+        )
+        .await
+        .expect("幂等重复授予");
+        assert_eq!(
+            await_audit(&db, "sys_user_role", "960001", "INSERT").await,
+            1
+        );
+        assert_eq!(
+            await_audit(&db, "sys_user_role", "960002", "INSERT").await,
+            1
+        );
+
+        // 单条取消：真实解绑写 1 条 DELETE；重复取消不写假审计
+        svc.cancel_auth_user(
+            CancelAuthUserDto {
+                user_id: 960001,
+                role_id,
+            },
+            1,
+            0,
+        )
+        .await
+        .expect("取消单条授权");
+        assert_eq!(
+            await_audit(&db, "sys_user_role", "960001", "DELETE").await,
+            1
+        );
+        svc.cancel_auth_user(
+            CancelAuthUserDto {
+                user_id: 960001,
+                role_id,
+            },
+            1,
+            0,
+        )
+        .await
+        .expect("重复取消保持幂等成功");
+        assert_eq!(
+            await_audit(&db, "sys_user_role", "960001", "DELETE").await,
+            1
+        );
+
+        // 批量取消：仅对已绑定的 960002 写 1 条 DELETE；未绑定 960001 不写审计
+        svc.cancel_all_auth_users(
+            AuthUserSelectDto {
+                role_id,
+                user_ids: "960001,960002,960002".to_string(),
+            },
+            1,
+            0,
+        )
+        .await
+        .expect("批量取消授权");
+        assert_eq!(
+            await_audit(&db, "sys_user_role", "960002", "DELETE").await,
+            1
+        );
+        assert_eq!(
+            await_audit(&db, "sys_user_role", "960001", "DELETE").await,
+            1
+        );
+        svc.cancel_all_auth_users(
+            AuthUserSelectDto {
+                role_id,
+                user_ids: "960002".to_string(),
+            },
+            1,
+            0,
+        )
+        .await
+        .expect("重复批量取消保持幂等成功");
+        assert_eq!(
+            await_audit(&db, "sys_user_role", "960002", "DELETE").await,
+            1
+        );
+
+        // 已软删角色：不允许再授予，但允许清理历史脏绑定
+        let dead = svc
+            .add_role(add_dto("b574_role_dead", "已删角色"), "tester", 0, Some(1))
+            .await
+            .expect("新增待删角色");
+        let dead_id = dead.role_id;
+        svc.delete_role(dead_id, "tester", 0, Some(1))
+            .await
+            .expect("软删角色");
+        let grant_dead = svc
+            .select_all_auth_users(
+                AuthUserSelectDto {
+                    role_id: dead_id,
+                    user_ids: "960001".to_string(),
+                },
+                1,
+                0,
+            )
+            .await
+            .expect_err("已删角色不得再授予");
+        assert_eq!(grant_dead.code, 404, "已删角色授予应 404: {grant_dead:?}");
+        db.execute_unprepared(&format!(
+            "INSERT INTO sys_user_role (user_id, role_id, source) VALUES (960001, {dead_id}, 'admin')"
+        ))
+        .await
+        .unwrap();
+        svc.cancel_auth_user(
+            CancelAuthUserDto {
+                user_id: 960001,
+                role_id: dead_id,
+            },
+            1,
+            0,
+        )
+        .await
+        .expect("已删角色的脏绑定仍可清理");
+        let leftover = crate::entity::sys_user_role::Entity::find()
+            .filter(crate::entity::sys_user_role::Column::UserId.eq(960001))
+            .filter(crate::entity::sys_user_role::Column::RoleId.eq(dead_id))
+            .count(&db)
+            .await
+            .unwrap();
+        assert_eq!(leftover, 0, "脏绑定必须已删除");
     }
 }

@@ -781,6 +781,7 @@ error:
     query_not_covered: "The open API signature scheme does not cover the query string: remove everything after '?' in the URL and sign again"
   role:
     not_found: Role does not exist
+    conflict: The role was modified by another operation; please refresh and retry
     perm_key_exists: Role permission key cannot be duplicated
     admin_perm_key_forbidden: Cannot modify super admin role permission key
     admin_delete_forbidden: Cannot delete super admin role

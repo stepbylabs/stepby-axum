@@ -780,6 +780,7 @@ error:
     query_not_covered: "开放 API 签名协议不覆盖查询串（query string）：请去掉 URL 中 ? 之后的内容后重新签名"
   role:
     not_found: 角色不存在
+    conflict: 角色已被其他操作修改，请刷新后重试
     perm_key_exists: 角色权限字符不能重复
     admin_perm_key_forbidden: 不允许修改超级管理员角色的权限字符
     admin_delete_forbidden: 不允许删除超级管理员角色

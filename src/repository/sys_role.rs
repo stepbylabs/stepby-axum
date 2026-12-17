@@ -59,6 +59,60 @@ impl SysRoleRepository {
             .await
     }
 
+    /// 按 role_id 查询未删除角色（b574：写路径统一走存活过滤，不直接把含已删行的
+    /// `find_by_id` 结果当存在）。
+    pub async fn find_active_by_id(&self, role_id: i64) -> Result<Option<Model>, DbErr> {
+        SysRole::find()
+            .filter(Column::RoleId.eq(role_id))
+            .filter(crate::common::alive::role_alive_condition())
+            .one(self.base.db())
+            .await
+    }
+
+    /// 按 role_id 查询未删除角色（事务内版本；CAS 落空后回读区分 404 与并发改）。
+    pub async fn find_active_by_id_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        role_id: i64,
+    ) -> Result<Option<Model>, DbErr> {
+        SysRole::find()
+            .filter(Column::RoleId.eq(role_id))
+            .filter(crate::common::alive::role_alive_condition())
+            .one(conn)
+            .await
+    }
+
+    /// 批量按 role_id 查询未删除角色（事务内版本，批删预读用）。
+    pub async fn find_active_by_ids_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        role_ids: &[i64],
+    ) -> Result<Vec<Model>, DbErr> {
+        if role_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        SysRole::find()
+            .filter(Column::RoleId.is_in(role_ids.to_vec()))
+            .filter(crate::common::alive::role_alive_condition())
+            .all(conn)
+            .await
+    }
+
+    /// 按 role_key 在指定租户内查询未删除角色（事务内版本）。
+    pub async fn find_by_role_key_in_tenant_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        role_key: &str,
+        tenant_id: i64,
+    ) -> Result<Option<Model>, DbErr> {
+        SysRole::find()
+            .filter(Column::RoleKey.eq(role_key))
+            .filter(Column::TenantId.eq(tenant_id))
+            .filter(crate::common::alive::role_alive_condition())
+            .one(conn)
+            .await
+    }
+
     /// 按 role_key 在**指定租户内**查询（台账 P0-3：与唯一索引
     /// `uk_sys_role_tenant_key (tenant_id, role_key)` 语义对齐）。
     ///
@@ -204,10 +258,13 @@ impl SysRoleRepository {
     }
 
     /// 软删除角色
+    ///
+    /// b574：SQL 自带存活过滤，重复/并发删除不再命中已删行改写删除时刻。
     pub async fn soft_delete(&self, role_id: i64) -> Result<UpdateResult, DbErr> {
         SysRole::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::RoleId.eq(role_id))
+            .filter(crate::common::alive::role_alive_condition())
             .col_expr(
                 Column::UpdateTime,
                 crate::common::soft_delete_time::deleted_at_expr(),
@@ -423,5 +480,62 @@ mod tests {
             !after.iter().any(|r| r.role_id == 900001),
             "软删角色不得再被存活读点命中（判据活性）"
         );
+    }
+}
+
+#[cfg(test)]
+mod b574_repo_tests {
+    use super::*;
+    use crate::repository::test_support::migrated_db;
+
+    /// b574：角色仓储新增活跃点查/批查/唯一键事务读与 soft_delete 存活过滤。
+    #[tokio::test]
+    async fn b574_active_reads_and_soft_delete_alive_filter_on_migrated_db() {
+        let db = migrated_db().await.expect("测试库必须迁移成功");
+        let repo = SysRoleRepository::new(db.clone());
+        for (id, key, del) in [
+            (970001i64, "b574_repo_a", "'0'"),
+            (970002, "b574_repo_b", "'2'"),
+            (970003, "b574_repo_c", "NULL"),
+        ] {
+            let sql = format!(
+                "INSERT INTO sys_role (role_id, role_name, role_key, role_sort, tenant_id, status, del_flag) \
+                 VALUES ({id}, 'b574-{id}', '{key}', 0, 0, '0', {del})"
+            );
+            db.execute_unprepared(&sql).await.expect("插入角色测试行");
+        }
+
+        assert!(repo.find_active_by_id(970001).await.unwrap().is_some());
+        assert!(
+            repo.find_active_by_id(970002).await.unwrap().is_none(),
+            "软删角色不得命中活跃点查"
+        );
+        assert!(
+            repo.find_active_by_id(970003).await.unwrap().is_some(),
+            "NULL del_flag 存量存活角色必须命中"
+        );
+        let batch = repo
+            .find_active_by_ids_conn(&db, &[970001, 970002, 970003])
+            .await
+            .unwrap();
+        assert_eq!(batch.len(), 2, "批查只返回存活角色");
+        assert!(
+            repo.find_by_role_key_in_tenant_conn(&db, "b574_repo_b", 0)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            repo.find_by_role_key_in_tenant_conn(&db, "b574_repo_a", 0)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let deleted = repo.soft_delete(970001).await.unwrap();
+        assert_eq!(deleted.rows_affected, 1, "首次软删应命中 1 行");
+        let second = repo.soft_delete(970001).await.unwrap();
+        assert_eq!(second.rows_affected, 0, "重复软删不得再命中已删行");
+        assert!(repo.find_active_by_id(970001).await.unwrap().is_none());
     }
 }
