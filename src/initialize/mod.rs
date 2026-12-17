@@ -975,7 +975,7 @@ impl AppInitializer {
         }
         // 创建临时 Service 用于 load_from_db（需要 Repository）
         let temp_job_service =
-            crate::service::SysJobService::new(db.clone(), job_scheduler.clone());
+            crate::service::SysJobService::new(db.clone(), job_scheduler.clone(), store.clone());
         if let Err(e) = job_scheduler
             .load_from_db(temp_job_service.job_repo())
             .await

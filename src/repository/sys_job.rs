@@ -103,6 +103,21 @@ impl SysJobRepository {
         query.one(self.base.db()).await
     }
 
+    /// 按 ID 查询未删除任务（事务内调用，b573：CAS 落空后回读区分 404 与并发改）
+    pub async fn find_active_by_id_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        job_id: i64,
+    ) -> Result<Option<Model>, DbErr> {
+        SysJob::find()
+            .filter(Column::JobId.eq(job_id))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
+            .one(conn)
+            .await
+    }
+
     /// 按 job_id 批量查询未删除任务（事务内调用）
     ///
     /// b339：过滤口径与批删前的单条点查同源（`del_flag = '0'`），
@@ -175,6 +190,9 @@ impl SysJobRepository {
         SysJob::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::JobId.eq(job_id))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .col_expr(
                 Column::UpdateTime,
                 crate::common::soft_delete_time::deleted_at_expr(),
@@ -192,6 +210,9 @@ impl SysJobRepository {
         SysJob::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::JobId.eq(job_id))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .col_expr(
                 Column::UpdateTime,
                 crate::common::soft_delete_time::deleted_at_expr(),
@@ -204,6 +225,8 @@ impl SysJobRepository {
     ///
     /// 软删除记录仍占用 (job_name, job_group) 唯一索引，导致无法重新创建同 job_name。
     /// 在同一 UPDATE 中将 job_name 改为 `{original}_deleted_{job_id}`，避免冲突。
+    ///
+    /// b573：SQL 自带存活过滤，重复/并发删除不再命中已删行改写删除时刻与重命名。
     pub async fn soft_delete_with_rename_conn<C: ConnectionTrait>(
         &self,
         conn: &C,
@@ -214,6 +237,9 @@ impl SysJobRepository {
             .col_expr(Column::DelFlag, Expr::value("2"))
             .col_expr(Column::JobName, Expr::value(new_job_name))
             .filter(Column::JobId.eq(job_id))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .col_expr(
                 Column::UpdateTime,
                 crate::common::soft_delete_time::deleted_at_expr(),

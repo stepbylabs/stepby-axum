@@ -364,6 +364,7 @@ error:
   post:
     not_found: Post does not exist
     code_exists: Post code already exists
+    conflict: The post was modified or deleted by another operation; please refresh and retry
     id_invalid: Invalid post ID
     assigned_to_user: "Post %{id} is assigned to users, cannot delete"
   task:
@@ -547,6 +548,7 @@ error:
     stats_window_overflow: Report stats window date calculation overflowed
     stats_window_parse: Report stats window start date could not be resolved
     status_conflict: The job status was changed by another action. Please refresh and retry.
+    conflict: The job was modified or deleted by another operation; please refresh and retry
     busy: This job is already running. The run was not dispatched again; retry after the current run finishes.
   scheduler:
     operation_failed: Scheduler operation failed, please contact the administrator

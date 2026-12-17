@@ -1,4 +1,4 @@
-﻿// stepby-axum/src/service/sys_job_service.rs
+// stepby-axum/src/service/sys_job_service.rs
 //! 定时任务 Service 层
 //!
 //! 职责：CRUD 业务逻辑 + 调度器委托（启停/执行）
@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use futures::future::FutureExt;
 use garde::Validate;
-use sea_orm::{DatabaseConnection, Set, TransactionTrait};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use utoipa::{IntoParams, ToSchema};
@@ -35,8 +35,11 @@ use crate::scheduler::{JobReloadSummary, JobScheduler, SchedulerError};
 ///
 /// 用**单把**而不是按 job_id 分片：任务表是管理面低频写（人工 CRUD），临界区只有
 /// 一次事务 + 一次内存调用；分片锁在 `delete_jobs` 这类多键场景还要排序加锁才不会死锁，
-/// 复杂度换不到实际吞吐。跨进程的调度器同步本就不存在（各实例各有一套调度器，
-/// 靠启动装载与备份恢复 resync 收敛），故不需要分布式锁。
+/// 复杂度换不到实际吞吐。
+///
+/// b573：跨实例的 DB 写序另由共享写闸 `write_guard::job_write_key()` 串行化（锁序统一
+/// 为进程内 `JOB_SCHED_GATE` 先、共享写闸后），防止跨实例并发编辑覆盖 / 双删重复审计 /
+/// 同名唯一冲突退化；各实例进程内调度器仍靠启动装载与备份恢复 resync 收敛。
 static JOB_SCHED_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// P3 修复: 定时任务枚举值白名单校验
@@ -373,14 +376,21 @@ pub struct SysJobService {
     job_repo: SysJobRepository,
     job_log_repo: SysJobLogRepository,
     scheduler: Arc<JobScheduler>,
+    /// 共享态存储（b573：跨实例任务管理写闸 `job_write_key`）
+    store: Arc<dyn crate::shared_store::SharedStore>,
 }
 
 impl SysJobService {
-    pub fn new(db: DatabaseConnection, scheduler: Arc<JobScheduler>) -> Self {
+    pub fn new(
+        db: DatabaseConnection,
+        scheduler: Arc<JobScheduler>,
+        store: Arc<dyn crate::shared_store::SharedStore>,
+    ) -> Self {
         Self {
             job_repo: SysJobRepository::new(db.clone()),
             job_log_repo: SysJobLogRepository::new(db),
             scheduler,
+            store,
         }
     }
 
@@ -531,6 +541,8 @@ impl SysJobService {
         // 原本都能通过查重；新行 id 虽然后生成，但插入提交后到 add_job 之间若被并发删除，
         // 仍会留下"已删任务还在调度器里"的错位。
         let _gate = JOB_SCHED_GATE.lock().await;
+        // b573：进程内闸之后再抢跨实例共享写闸，锁序固定；覆盖查重 → 插入 → 调度器注册。
+        let _job_guard = crate::common::write_guard::acquire_job_write(&self.store).await?;
 
         // 查重
         if let Some(_existing) = self
@@ -543,6 +555,7 @@ impl SysJobService {
             )));
         }
 
+        let now = crate::common::datetime::now_naive();
         let status = dto.status.unwrap_or_else(|| "0".to_string());
         let model = sys_job::ActiveModel {
             // 多租户 Phase 2：定时任务归属操作者租户（平台管理员=0，租户管理员=其 tid）
@@ -555,20 +568,31 @@ impl SysJobService {
             concurrent: Set(Some(dto.concurrent.unwrap_or_else(|| "1".to_string()))),
             status: Set(Some(status.clone())),
             create_by: Set(Some(operator.to_string())),
+            create_time: Set(Some(now)),
+            update_by: Set(Some(operator.to_string())),
+            update_time: Set(Some(now)),
             remark: Set(dto.remark),
             del_flag: Set(Some("0".to_string())),
             ..Default::default()
         };
 
         let job_repo = self.job_repo.clone();
-        let txn_result = self
+        let job = self
             .db()
-            .transaction::<_, SysJobModel, sea_orm::DbErr>(|txn| {
+            .transaction::<_, SysJobModel, ServiceError>(|txn| {
                 let job_repo = job_repo.clone();
-                let model = model;
+                let model = model.clone();
                 let operator = operator.to_string();
                 Box::pin(async move {
-                    let job = job_repo.base().insert_conn(txn, model).await?;
+                    let job = match job_repo.base().insert_conn(txn, model).await {
+                        Ok(j) => j,
+                        Err(e) if crate::common::db_error::is_unique_violation(&e) => {
+                            return Err(ServiceError::bad_request(&crate::tr!(
+                                "error.job.name_exists"
+                            )));
+                        }
+                        Err(e) => return Err(ServiceError::from(e)),
+                    };
                     // 审计合规域：INSERT 变更留痕（同事务提交/回滚，失败令业务一并回滚）
                     crate::service::sys_audit_change_service::audit_insert(
                         txn,
@@ -582,8 +606,15 @@ impl SysJobService {
                     Ok(job)
                 })
             })
-            .await;
-        let job = txn_result.map_err(ServiceError::from)?;
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("任务新增事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                        .with_source(db_err)
+                }
+            })?;
 
         // status='0' 时注册到调度器（容错：失败仅 warn，不阻断 DB 已提交的插入）
         // 与 edit_job/delete_jobs/change_status 保持一致：DB 为 source of truth，重启后调度器从 DB 恢复
@@ -626,6 +657,8 @@ impl SysJobService {
 
         // b337：整个「读旧态 → 写库 → 同步调度器」窗口持闸（见 JOB_SCHED_GATE 注释）
         let _gate = JOB_SCHED_GATE.lock().await;
+        // b573：进程内闸之后再抢跨实例共享写闸，锁序固定；覆盖读旧态 → CAS → 调度器同步。
+        let _job_guard = crate::common::write_guard::acquire_job_write(&self.store).await?;
 
         let existing = self
             .job_repo
@@ -653,15 +686,32 @@ impl SysJobService {
         Self::guard_invoke_target(existing.tenant_id, &dto.invoke_target)?;
         Self::guard_invoke_target_exists(&dto.invoke_target)?;
 
+        // b573：改名/改组时在闸内预检唯一性（排除自身）；事务内唯一索引冲突仍兜底映射。
+        if (dto.job_name != existing.job_name || dto.job_group != existing.job_group)
+            && let Some(other) = self
+                .job_repo
+                .find_by_name_and_group(&dto.job_name, &dto.job_group)
+                .await?
+            && other.job_id != existing.job_id
+        {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.job.name_exists"
+            )));
+        }
+
         let old_status = existing.status.as_deref().unwrap_or("0").to_string();
-        let new_status = dto.status.unwrap_or_else(|| old_status.clone());
+        let new_status = dto.status.clone().unwrap_or_else(|| old_status.clone());
+        let job_id = existing.job_id;
+        let snapshot_update_time = existing.update_time;
 
         // 审计合规域：变更前快照（UPDATE 前取存量行）
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_job");
 
+        let now = crate::common::datetime::now_naive();
+        // b573：显式 ActiveModel 只写可更新列并刷新 update_time；不改 tenant_id /
+        // create_* / del_flag，避免旧快照覆盖并发删除结果。
         let model = sys_job::ActiveModel {
-            job_id: Set(dto.job_id),
             job_name: Set(dto.job_name),
             job_group: Set(dto.job_group),
             invoke_target: Set(dto.invoke_target),
@@ -674,38 +724,81 @@ impl SysJobService {
             concurrent: Set(dto.concurrent.or_else(|| existing.concurrent.clone())),
             status: Set(Some(new_status.clone())),
             update_by: Set(Some(operator.to_string())),
+            update_time: Set(Some(now)),
             // b559：未传 remark 保持现值，显式空串才清空
             remark: Set(dto.remark.or_else(|| existing.remark.clone())),
             ..Default::default()
         };
 
-        // DB 更新（事务化 + 审计留痕同事务）
+        // DB 更新：update_time 快照 CAS + 行数校验 + 回读审计（同事务提交/回滚）。
         let job_repo = self.job_repo.clone();
-        let txn_result = self
+        let job = self
             .db()
-            .transaction::<_, SysJobModel, sea_orm::DbErr>(|txn| {
+            .transaction::<_, SysJobModel, ServiceError>(|txn| {
                 let job_repo = job_repo.clone();
-                let model = model;
+                let model = model.clone();
                 let before_snapshot = before_snapshot.clone();
                 let operator = operator.to_string();
                 Box::pin(async move {
-                    let job = job_repo.base().update_conn(txn, model).await?;
+                    let time_filter = match snapshot_update_time {
+                        Some(t) => JobColumn::UpdateTime.eq(t),
+                        None => JobColumn::UpdateTime.is_null(),
+                    };
+                    let changed = match sys_job::Entity::update_many()
+                        .set(model)
+                        .filter(JobColumn::JobId.eq(job_id))
+                        .filter(time_filter)
+                        .filter(crate::common::alive::del_flag_alive_condition(
+                            JobColumn::DelFlag,
+                        ))
+                        .exec(txn)
+                        .await
+                    {
+                        Ok(c) => c,
+                        Err(e) if crate::common::db_error::is_unique_violation(&e) => {
+                            return Err(ServiceError::bad_request(&crate::tr!(
+                                "error.job.name_exists"
+                            )));
+                        }
+                        Err(e) => return Err(ServiceError::from(e)),
+                    };
+                    if changed.rows_affected != 1 {
+                        let alive = job_repo.find_active_by_id_conn(txn, job_id).await?;
+                        return Err(if alive.is_some() {
+                            ServiceError::bad_request(&crate::tr!("error.job.conflict"))
+                        } else {
+                            ServiceError::not_found(&crate::tr!("error.task.not_found"))
+                        });
+                    }
+                    let saved = job_repo
+                        .find_active_by_id_conn(txn, job_id)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.task.not_found"))
+                        })?;
                     // 审计合规域：UPDATE 变更留痕（同事务提交/回滚）
                     crate::service::sys_audit_change_service::audit_update(
                         txn,
                         "sys_job",
-                        &job.job_id.to_string(),
+                        &saved.job_id.to_string(),
                         &before_snapshot,
-                        &job,
+                        &saved,
                         None, // edit_job 签名仅携带操作人用户名，ID 由回查补齐
                         Some(operator.as_str()),
                     )
                     .await?;
-                    Ok(job)
+                    Ok(saved)
                 })
             })
-            .await;
-        let job = txn_result.map_err(ServiceError::from)?;
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("任务编辑事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                        .with_source(db_err)
+                }
+            })?;
 
         // 同步调度器（容错：失败仅 warn，不阻断 DB 已提交的修改）
         // 与 delete_jobs/change_status 保持一致：DB 为 source of truth，重启后调度器从 DB 恢复
@@ -761,6 +854,8 @@ impl SysJobService {
         // b337：删除与启停/编辑共用一把闸。否则「删除先提交、启停的 add_job 后执行」
         // 会让一个已软删的任务留在调度器里持续触发（执行时按 id 捞不到行，只剩告警噪音）。
         let _gate = JOB_SCHED_GATE.lock().await;
+        // b573：进程内闸之后再抢跨实例共享写闸，锁序固定；覆盖批量读取 → 软删 → 审计 → 移除调度器。
+        let _job_guard = crate::common::write_guard::acquire_job_write(&self.store).await?;
         // 事务保证：预查询 + 批量软删除原子化（预查询移入事务内，消除 TOCTOU 竞态 C-06）
         // 事务返回需要从调度器移除的 job_id 列表（status='0' 的任务）
         let to_remove_from_scheduler: Vec<i64> = self
@@ -807,9 +902,18 @@ impl SysJobService {
                                 *job_id,
                                 64,
                             );
-                            job_repo
+                            let deleted = job_repo
                                 .soft_delete_with_rename_conn(txn, *job_id, renamed)
                                 .await?;
+                            // b573：实际影响行数不足即整批回滚（含审计），防并发双删
+                            // 重复记账与改写删除时刻。
+                            if deleted.rows_affected != 1 {
+                                return Err(ServiceError::not_found(&format!(
+                                    "{}: {}",
+                                    crate::tr!("error.common.not_found"),
+                                    job_id
+                                )));
+                            }
                             // 审计合规域：DELETE 变更留痕（同事务提交/回滚）
                             crate::service::sys_audit_change_service::audit_delete(
                                 txn,
@@ -868,6 +972,9 @@ impl SysJobService {
         // b337：同 `edit_job`——读旧态必须在闸内，否则两个并发启停各自基于旧快照决定
         // 调度器动作，DB 写序与动作序可能相反（见 JOB_SCHED_GATE 注释）
         let _gate = JOB_SCHED_GATE.lock().await;
+        // b573：进程内闸之后再抢跨实例共享写闸，锁序固定；与编辑/删除互斥，防全字段
+        // 编辑覆盖并发状态跃迁。
+        let _job_guard = crate::common::write_guard::acquire_job_write(&self.store).await?;
 
         let existing = self
             .job_repo
@@ -1276,6 +1383,10 @@ impl SysJobService {
     /// 纳入成员表（漏登记即红）。
     pub async fn resync_jobs_after_restore(&self) -> Result<JobReloadSummary, SchedulerError> {
         let _gate = JOB_SCHED_GATE.lock().await;
+        // b573：与任务管理写共用共享写闸，锁序同上；存储不可用映射为调度器内部错误。
+        let _job_guard = crate::common::write_guard::acquire_job_write(&self.store)
+            .await
+            .map_err(|e| SchedulerError::SchedulerInternal(e.message))?;
         self.scheduler.reload_jobs(&self.job_repo).await
     }
 }
@@ -2010,5 +2121,336 @@ mod tests {
             src.contains("fn guard_invoke_target_exists("),
             "存在性闸本体必须存在（防两处调用指向已删除的函数）"
         );
+    }
+}
+
+/// b573：任务管理写并发/唯一冲突/CAS/软删幂等回归与形状锁。
+#[cfg(test)]
+mod b573_tests {
+    use super::*;
+    use crate::config::Settings;
+    use crate::entity::sys_audit_change::{Column as AuditCol, Entity as AuditEntity};
+    use crate::entity::sys_job::{Column as JobCol, Entity as JobEntity};
+    use crate::service::IpLocationService;
+    use crate::shared_store::{LocalStore, SharedStore};
+    use crate::utils::ip_location::IpLocator;
+    use sea_orm::sea_query::Expr;
+    use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter};
+    use std::sync::Arc;
+
+    fn load_settings() -> Settings {
+        unsafe {
+            std::env::set_var(
+                "JWT_SECRET",
+                "a-very-long-jwt-secret-key-for-testing-32+chars",
+            );
+        }
+        let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
+        let path = format!("{}/config/config.toml", dir);
+        Settings::from_file(&path).expect("加载 config/config.toml 失败")
+    }
+
+    async fn build_job_service(
+        db: DatabaseConnection,
+    ) -> (SysJobService, Arc<dyn SharedStore>, Arc<JobScheduler>) {
+        let settings = Arc::new(load_settings());
+        let ip_locator = Arc::new(IpLocator::new_with_xdb(
+            &settings.ip_location.mmdb_path,
+            &settings.ip_location.xdb_path,
+            settings.ip_location.xdb_enabled,
+        ));
+        let ip_location_service =
+            IpLocationService::new(db.clone(), settings.clone(), ip_locator.clone());
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let scheduler = Arc::new(
+            JobScheduler::new(db.clone(), store.clone(), ip_location_service, settings)
+                .await
+                .expect("调度器初始化"),
+        );
+        let svc = SysJobService::new(db, scheduler.clone(), store.clone());
+        (svc, store, scheduler)
+    }
+
+    fn add_dto(name: &str) -> JobAddDto {
+        JobAddDto {
+            job_name: name.into(),
+            job_group: "DEFAULT".into(),
+            invoke_target: "b573Job.regression".into(),
+            cron_expression: "0 0 3 * * *".into(),
+            misfire_policy: Some("2".into()),
+            concurrent: Some("0".into()),
+            status: Some("1".into()),
+            remark: Some("keep-me".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn b573_job_writes_unique_cas_delete_and_audit_on_migrated_db() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .unwrap();
+        let (svc, _store, scheduler) = build_job_service(db.clone()).await;
+
+        crate::scheduler::registry::register_task(
+            "b573Job.regression",
+            Arc::new(|| Box::pin(async { Ok("ok".to_string()) })),
+        );
+
+        let added = svc
+            .add_job(add_dto("b573-job-a"), "tester", 0)
+            .await
+            .expect("新增任务");
+        let id_a = added.job_id;
+        assert!(added.create_time.is_some(), "新增必须写入 create_time");
+        assert!(added.update_time.is_some(), "新增必须写入 update_time");
+        assert_eq!(added.create_by.as_deref(), Some("tester"));
+        assert_eq!(added.update_by.as_deref(), Some("tester"));
+
+        let dup = svc
+            .add_job(add_dto("b573-job-a"), "tester", 0)
+            .await
+            .expect_err("同名同组必须 400");
+        assert_eq!(dup.code, 400, "重复新增应为业务 400 而非 500");
+
+        let added_b = svc
+            .add_job(add_dto("b573-job-b"), "tester", 0)
+            .await
+            .expect("新增第二个任务");
+        let id_b = added_b.job_id;
+
+        let old_time =
+            chrono::NaiveDateTime::parse_from_str("2020-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+                .unwrap();
+        JobEntity::update_many()
+            .col_expr(JobCol::UpdateTime, Expr::value(Some(old_time)))
+            .filter(JobCol::JobId.eq(id_a))
+            .exec(&db)
+            .await
+            .unwrap();
+
+        let edited = svc
+            .edit_job(
+                JobEditDto {
+                    job_id: id_a,
+                    job_name: "b573-job-a2".into(),
+                    job_group: "DEFAULT".into(),
+                    invoke_target: "b573Job.regression".into(),
+                    cron_expression: "0 0 4 * * *".into(),
+                    misfire_policy: None,
+                    concurrent: None,
+                    status: None,
+                    remark: None,
+                },
+                "editor",
+                0,
+            )
+            .await
+            .expect("CAS 编辑成功");
+        assert_eq!(edited.job_name, "b573-job-a2");
+        assert_eq!(
+            edited.create_by.as_deref(),
+            Some("tester"),
+            "create_by 不应被覆盖"
+        );
+        assert_eq!(
+            edited.misfire_policy.as_deref(),
+            Some("2"),
+            "未传策略应保留"
+        );
+        assert_eq!(edited.concurrent.as_deref(), Some("0"), "未传并发应保留");
+        assert_eq!(edited.status.as_deref(), Some("1"), "未传状态应保留");
+        assert_eq!(edited.remark.as_deref(), Some("keep-me"), "未传备注应保留");
+        let edited_time = edited.update_time.expect("update_time 应存在");
+        assert!(edited_time > old_time, "编辑必须推进 update_time");
+
+        let audit_count = |action: &'static str, pk: i64| {
+            let db = db.clone();
+            async move {
+                AuditEntity::find()
+                    .filter(AuditCol::TableName.eq("sys_job"))
+                    .filter(AuditCol::RowPk.eq(pk.to_string()))
+                    .filter(AuditCol::Action.eq(action))
+                    .count(&db)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(audit_count("INSERT", id_a).await, 1);
+        assert_eq!(audit_count("UPDATE", id_a).await, 1);
+
+        // 改名撞同组已有任务：400 且原行不变、审计不增
+        let clash = svc
+            .edit_job(
+                JobEditDto {
+                    job_id: id_a,
+                    job_name: "b573-job-b".into(),
+                    job_group: "DEFAULT".into(),
+                    invoke_target: "b573Job.regression".into(),
+                    cron_expression: "0 0 5 * * *".into(),
+                    misfire_policy: None,
+                    concurrent: None,
+                    status: None,
+                    remark: None,
+                },
+                "editor",
+                0,
+            )
+            .await
+            .expect_err("改名撞唯一键必须 400");
+        assert_eq!(clash.code, 400);
+        let after_clash = JobEntity::find_by_id(id_a)
+            .one(&db)
+            .await
+            .unwrap()
+            .expect("任务仍在");
+        assert_eq!(after_clash.job_name, "b573-job-a2");
+        assert_eq!(
+            after_clash.update_time,
+            Some(edited_time),
+            "撞码不得改写原行"
+        );
+        assert_eq!(audit_count("UPDATE", id_a).await, 1, "撞码不得新增审计");
+
+        // 重复 id 批量删除去重：只记一条 DELETE 审计
+        svc.delete_jobs(vec![id_a, id_a], "deleter", 0)
+            .await
+            .expect("批量删除应去重成功");
+        let deleted_row = JobEntity::find_by_id(id_a)
+            .one(&db)
+            .await
+            .unwrap()
+            .expect("软删行仍在");
+        assert_eq!(deleted_row.del_flag.as_deref(), Some("2"));
+        assert!(deleted_row.job_name.contains("_deleted_"));
+        assert_eq!(audit_count("DELETE", id_a).await, 1);
+
+        let again = svc
+            .delete_jobs(vec![id_a], "deleter", 0)
+            .await
+            .expect_err("重复删除应 404");
+        assert_eq!(again.code, 404);
+        assert_eq!(audit_count("DELETE", id_a).await, 1, "重复删不得重复记账");
+        let second_row = JobEntity::find_by_id(id_a).one(&db).await.unwrap().unwrap();
+        assert_eq!(
+            second_row.update_time, deleted_row.update_time,
+            "重复删不得改写删除时刻"
+        );
+
+        let edit_deleted = svc
+            .edit_job(
+                JobEditDto {
+                    job_id: id_a,
+                    job_name: "b573-job-a3".into(),
+                    job_group: "DEFAULT".into(),
+                    invoke_target: "b573Job.regression".into(),
+                    cron_expression: "0 0 6 * * *".into(),
+                    misfire_policy: None,
+                    concurrent: None,
+                    status: None,
+                    remark: None,
+                },
+                "editor",
+                0,
+            )
+            .await
+            .expect_err("编辑已删任务应 404");
+        assert_eq!(edit_deleted.code, 404);
+
+        // 仓储软删 SQL 自身带存活过滤：对已软删行更新 0 行
+        let repo = SysJobRepository::new(db.clone());
+        let affected = repo
+            .soft_delete_with_rename_conn(&db, id_a, "x_deleted_1".into())
+            .await
+            .unwrap()
+            .rows_affected;
+        assert_eq!(affected, 0, "仓储软删 SQL 必须过滤存活行");
+
+        // 第二个任务仍存活（验证批删只命中目标 id）
+        let row_b = JobEntity::find_by_id(id_b).one(&db).await.unwrap().unwrap();
+        assert_eq!(row_b.del_flag.as_deref(), Some("0"));
+
+        let _ = scheduler.shutdown().await;
+    }
+
+    #[test]
+    fn job_writes_share_guard_cas_unique_and_delete_rows_contract() {
+        let prod = crate::common::prod_scan::prod_file(
+            "src/service/sys_job_service.rs",
+            &crate::common::prod_scan::Scan::default(),
+        )
+        .text();
+        let prod = prod.as_str();
+        let guard = "acquire_job_write(&self.store)";
+        for fname in [
+            "add_job",
+            "edit_job",
+            "delete_jobs",
+            "change_status",
+            "resync_jobs_after_restore",
+        ] {
+            let body = crate::common::prod_scan::fn_body(prod, &format!("pub async fn {fname}("))
+                .unwrap_or_else(|| panic!("缺函数 {fname}"));
+            let local = body
+                .find("JOB_SCHED_GATE.lock().await")
+                .unwrap_or_else(|| panic!("{fname} 缺本地调度器闸"));
+            let shared = body
+                .find(guard)
+                .unwrap_or_else(|| panic!("{fname} 缺共享任务写闸"));
+            assert!(local < shared, "{fname} 锁序必须本地闸先于共享闸");
+            assert!(
+                !body.contains("update_conn(txn"),
+                "{fname} 不得回退整行 update_conn"
+            );
+        }
+        let add = crate::common::prod_scan::fn_body(prod, "pub async fn add_job(").unwrap();
+        assert!(add.find(guard).unwrap() < add.find("find_by_name_and_group(").unwrap());
+        assert!(add.contains("is_unique_violation"));
+        assert!(add.contains("error.job.name_exists"));
+        assert!(add.contains("create_time: Set(Some(now))"));
+        assert!(add.contains("update_time: Set(Some(now))"));
+
+        let edit = crate::common::prod_scan::fn_body(prod, "pub async fn edit_job(").unwrap();
+        assert!(edit.find(guard).unwrap() < edit.find("find_active_by_id(").unwrap());
+        assert!(edit.contains("sys_job::Entity::update_many()"));
+        assert!(edit.contains("JobColumn::UpdateTime.eq("));
+        assert!(edit.contains("changed.rows_affected != 1"));
+        assert!(edit.contains("error.job.conflict"));
+        assert!(edit.contains("error.job.name_exists"));
+        assert!(edit.contains("error.task.not_found"));
+
+        let delete = crate::common::prod_scan::fn_body(prod, "pub async fn delete_jobs(").unwrap();
+        assert!(delete.contains("if job_ids.is_empty()"));
+        assert!(delete.contains("deleted.rows_affected != 1"));
+
+        let resync =
+            crate::common::prod_scan::fn_body(prod, "pub async fn resync_jobs_after_restore(")
+                .unwrap();
+        assert!(resync.contains("SchedulerError::SchedulerInternal(e.message)"));
+
+        let repo = crate::common::prod_scan::prod_file(
+            "src/repository/sys_job.rs",
+            &crate::common::prod_scan::Scan::default(),
+        )
+        .text();
+        for sig in [
+            "pub async fn soft_delete(",
+            "pub async fn soft_delete_conn<",
+            "pub async fn soft_delete_with_rename_conn<",
+        ] {
+            let start = repo.find(sig).unwrap_or_else(|| panic!("缺仓储函数 {sig}"));
+            let rest = &repo[start..];
+            let end = rest.find("\n    }\n").unwrap_or(rest.len());
+            let text = &rest[..end];
+            assert!(
+                text.contains("del_flag_alive_condition"),
+                "{sig} 缺存活过滤"
+            );
+        }
+        assert!(repo.contains("pub async fn find_active_by_id_conn<"));
+
+        let zh = include_str!("../../locales/zh-CN.yml");
+        let en = include_str!("../../locales/en-US.yml");
+        assert!(zh.contains("conflict: 任务已被其他操作修改或删除"));
+        assert!(en.contains("conflict: The job was modified or deleted"));
     }
 }

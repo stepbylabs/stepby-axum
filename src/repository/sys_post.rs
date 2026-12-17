@@ -75,6 +75,9 @@ impl SysPostRepository {
         SysPost::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::PostId.eq(post_id))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .col_expr(
                 Column::UpdateTime,
                 crate::common::soft_delete_time::deleted_at_expr(),
@@ -92,6 +95,9 @@ impl SysPostRepository {
         SysPost::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::PostId.eq(post_id))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .col_expr(
                 Column::UpdateTime,
                 crate::common::soft_delete_time::deleted_at_expr(),
@@ -104,6 +110,8 @@ impl SysPostRepository {
     ///
     /// 软删除记录仍占用 post_code 唯一索引，导致无法重新创建同 post_code。
     /// 在同一 UPDATE 中将 post_code 改为 `{original}_deleted_{post_id}`，避免冲突。
+    ///
+    /// b573：SQL 自带存活过滤，重复/并发删除不再命中已删行改写删除时刻与重命名。
     pub async fn soft_delete_with_rename_conn<C: ConnectionTrait>(
         &self,
         conn: &C,
@@ -114,6 +122,9 @@ impl SysPostRepository {
             .col_expr(Column::DelFlag, Expr::value("2"))
             .col_expr(Column::PostCode, Expr::value(new_post_code))
             .filter(Column::PostId.eq(post_id))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .col_expr(
                 Column::UpdateTime,
                 crate::common::soft_delete_time::deleted_at_expr(),
@@ -130,6 +141,21 @@ impl SysPostRepository {
                 Column::DelFlag,
             ))
             .one(self.base.db())
+            .await
+    }
+
+    /// 按 post_id 查询未删除岗位（事务内调用，b573：CAS 落空后回读区分 404 与并发改）
+    pub async fn find_active_by_id_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        post_id: i64,
+    ) -> Result<Option<Model>, DbErr> {
+        SysPost::find()
+            .filter(Column::PostId.eq(post_id))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
+            .one(conn)
             .await
     }
 

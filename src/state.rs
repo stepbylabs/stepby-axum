@@ -445,7 +445,7 @@ impl AppState {
             tenant_domain_service,
             tenant_nav_service,
             auth_service,
-            job_service: SysJobService::new(db.clone(), job_scheduler.clone()),
+            job_service: SysJobService::new(db.clone(), job_scheduler.clone(), store.clone()),
             dict_service: SysDictService::new(db.clone(), store.clone()),
             config_service,
             post_service: SysPostService::new(db.clone(), store.clone()),

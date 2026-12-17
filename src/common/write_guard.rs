@@ -489,6 +489,35 @@ pub async fn acquire_dict_refs(
     .await
 }
 
+/// 定时任务管理写闸（b573）：全局一把。
+///
+/// 立案：`sys_job` 的编辑/删除/启停/新建分属多条独立事务，跨实例之间只靠进程内
+/// `JOB_SCHED_GATE` 无法互斥：`edit_job` 整体转 ActiveModel 后无条件 `update_conn`，
+/// 可与并发编辑互相覆盖或把已软删任务按旧 `del_flag='0'` 写回；`delete_jobs` 忽略
+/// 重命名软删的影响行数，重复/并发删除会重复写 DELETE 审计；`add_job` 查重与插入分开，
+/// 并发同名会撞 `uk_sys_job_name_group` 退化为通用错误；`edit_job` 改名为已存在组合时
+/// 也无预检。任务管理写为低频后台操作，全局一把闸串行化「读旧态 → 写库 → 同步调度器」，
+/// 进程内调度器动作序仍由 `JOB_SCHED_GATE` 保证，两者锁序固定为进程内闸先、共享写闸后。
+pub fn job_write_key() -> String {
+    format!("{LOCK_PREFIX}job:write")
+}
+
+/// 定时任务管理写闸 TTL（b573）：只兜持锁方崩溃止损。
+pub const JOB_WRITE_TTL_SECS: u64 = 60;
+
+/// 抢定时任务管理写闸（b573）：三档语义与 [`acquire_named_lock`] 同口径。
+pub async fn acquire_job_write(
+    store: &Arc<dyn SharedStore>,
+) -> Result<HeldLock<dyn SharedStore>, ServiceError> {
+    acquire_named_lock(
+        store,
+        &job_write_key(),
+        JOB_WRITE_TTL_SECS,
+        "定时任务管理写操作",
+    )
+    .await
+}
+
 /// 消息渠道-模板引用写闸（b563）：全局一把。
 ///
 /// 立案：`sys_msg_channel` 与 `sys_msg_template` 通过 `channel_code` 字符串互相引用，
@@ -1025,6 +1054,7 @@ mod tests {
             "acquire_config_write",
             "acquire_notice_refs",
             "acquire_dict_refs",
+            "acquire_job_write",
         ] {
             let body = crate::common::prod_scan::fn_body(&text, &format!("pub async fn {fname}("))
                 .unwrap_or_else(|| panic!("{fname} 必须存在且花括号闭合"));
@@ -1150,6 +1180,28 @@ mod tests {
         ] {
             assert_ne!(notice_key, other, "公告闸不得复用其它闸键: {other}");
             assert_ne!(dict_key, other, "字典闸不得复用其它闸键: {other}");
+        }
+    }
+
+    /// b573：定时任务管理写闸必须独立可读，不得与既有管理闸串键。
+    #[test]
+    fn job_write_key_is_distinct_and_readable() {
+        let job_key = job_write_key();
+        assert!(job_key.starts_with("lock:") && job_key.contains("job"));
+        assert!(job_key.contains("write"), "键应可读: {job_key}");
+        for other in [
+            config_write_key(),
+            alert_rule_refs_key(),
+            rate_limit_config_key(),
+            report_dataset_refs_key(),
+            report_config_refs_key(),
+            oauth_provider_refs_key(),
+            msg_channel_ref_key(),
+            rbac_bind_key(),
+            notice_refs_key(),
+            dict_refs_key(),
+        ] {
+            assert_ne!(job_key, other, "任务管理闸不得复用其它闸键: {other}");
         }
     }
 }

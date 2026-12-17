@@ -8,7 +8,7 @@
 
 use futures::future::FutureExt;
 use garde::Validate;
-use sea_orm::{DatabaseConnection, Set, TransactionTrait};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait};
 use serde::Deserialize;
 use utoipa::{IntoParams, ToSchema};
 
@@ -16,7 +16,8 @@ use crate::common::error::ServiceError;
 use crate::common::page::{PageDomain, default_page_num, default_page_size};
 use crate::common::sort::{self, SortOrder};
 use crate::entity::sys_post::{
-    ActiveModel as SysPostActiveModel, Column as PostColumn, Model as SysPostModel,
+    ActiveModel as SysPostActiveModel, Column as PostColumn, Entity as SysPostEntity,
+    Model as SysPostModel,
 };
 use crate::repository::sys_post::SysPostRepository;
 use crate::repository::sys_user_post::SysUserPostRepository;
@@ -246,7 +247,12 @@ impl SysPostService {
         crate::utils::text_norm::trim_in_place(&mut dto.post_name);
         crate::common::i18n::validate(&dto)?;
 
-        // post_code 唯一性校验
+        // b573：岗位写闸与 sys_user_post 绑定写共用 rbac_bind 全局闸，覆盖
+        // 「读旧行/查重 → CAS/软删 → 提交」整窗，防止岗位删除与用户分配交错，
+        // 以及岗位新增/编辑互相覆盖或唯一编码预检竞态。
+        let _post_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+
+        // post_code 唯一性校验（闸内权威预检；唯一索引冲突在事务内兜底映射具体 400）
         let existing = self.post_repo.find_by_post_code(&dto.post_code).await?;
         if existing.is_some() {
             return Err(ServiceError::bad_request(&crate::tr!(
@@ -277,12 +283,20 @@ impl SysPostService {
         let operator_owned = operator.to_string();
         let model = self
             .db()
-            .transaction::<_, SysPostModel, sea_orm::DbErr>(|txn| {
+            .transaction::<_, SysPostModel, ServiceError>(|txn| {
                 let post_repo = post_repo.clone();
-                let am = am;
+                let am = am.clone();
                 let operator = operator_owned.clone();
                 Box::pin(async move {
-                    let model = post_repo.base().insert_conn(txn, am).await?;
+                    let model = match post_repo.base().insert_conn(txn, am).await {
+                        Ok(m) => m,
+                        Err(e) if crate::common::db_error::is_unique_violation(&e) => {
+                            return Err(ServiceError::bad_request(&crate::tr!(
+                                "error.post.code_exists"
+                            )));
+                        }
+                        Err(e) => return Err(ServiceError::from(e)),
+                    };
                     // 审计合规域：INSERT 变更留痕（同事务提交/回滚）
                     crate::service::sys_audit_change_service::audit_insert(
                         txn,
@@ -296,7 +310,15 @@ impl SysPostService {
                     Ok(model)
                 })
             })
-            .await?;
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("岗位新增事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                        .with_source(db_err)
+                }
+            })?;
         Ok(model)
     }
 
@@ -318,6 +340,9 @@ impl SysPostService {
         crate::utils::text_norm::trim_in_place(&mut dto.post_name);
         crate::common::i18n::validate(&dto)?;
 
+        // b573：岗位写闸覆盖「读旧行/查重 → CAS 更新 → 审计」整窗。
+        let _post_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+
         // 多租户越权防护：只能修改本租户岗位（平台操作者放行，由 get_post_by_id 统一校验）
         let existing = self.get_post_by_id(dto.post_id, operator_tid).await?;
 
@@ -333,52 +358,99 @@ impl SysPostService {
         }
 
         let now = crate::common::datetime::now_naive();
-        // 部分更新语义快照（2026-09-26 缺陷修复）：`existing` 随即被 `into()` 转移；
-        // 未传排序/状态时保持现值，避免排序被归零、岗位被静默置 NULL 失效
-        let existing_sort = existing.post_sort;
-        let existing_status = existing.status.clone();
-        // b559：remark 同属部分更新字段——未传保持现值，显式空串才清空
-        let existing_remark = existing.remark.clone();
-        // 审计合规域：变更前快照（必须在 existing 被 move 进 ActiveModel 之前计算）
+        // 审计合规域：变更前快照（UPDATE 前取存量行）
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_post");
-        let mut am: SysPostActiveModel = existing.into();
-        am.post_code = Set(dto.post_code);
-        am.post_name = Set(dto.post_name);
-        am.post_sort = Set(dto.post_sort.unwrap_or(existing_sort));
+        let snapshot_update_time = existing.update_time;
+        let existing_sort = existing.post_sort;
+        let existing_status = existing.status.clone();
+        let existing_remark = existing.remark.clone();
+        let post_id = existing.post_id;
         crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
-        am.status = Set(dto.status.or(existing_status));
-        am.update_by = Set(Some(operator.to_string()));
-        am.update_time = Set(Some(now));
-        am.remark = Set(dto.remark.or(existing_remark));
 
-        // 事务：更新 + 审计留痕原子化（同事务提交/回滚）
+        // b573：显式 ActiveModel 只写可更新列，保留部分更新语义；不改 tenant_id /
+        // create_* / del_flag，避免并发删除后旧快照把 del_flag 写回存活。
+        let am = SysPostActiveModel {
+            post_code: Set(dto.post_code),
+            post_name: Set(dto.post_name),
+            post_sort: Set(dto.post_sort.unwrap_or(existing_sort)),
+            status: Set(dto.status.or(existing_status)),
+            update_by: Set(Some(operator.to_string())),
+            update_time: Set(Some(now)),
+            remark: Set(dto.remark.or(existing_remark)),
+            ..Default::default()
+        };
+
+        // 事务：update_time 快照 CAS + 行数校验 + 回读审计；落空区分 404 已删 / 400 并发改。
         let post_repo = self.post_repo.clone();
         let operator_owned = operator.to_string();
         let model = self
             .db()
-            .transaction::<_, SysPostModel, sea_orm::DbErr>(|txn| {
+            .transaction::<_, SysPostModel, ServiceError>(|txn| {
                 let post_repo = post_repo.clone();
-                let am = am;
+                let am = am.clone();
                 let before_snapshot = before_snapshot.clone();
                 let operator = operator_owned.clone();
                 Box::pin(async move {
-                    let model = post_repo.base().update_conn(txn, am).await?;
+                    let time_filter = match snapshot_update_time {
+                        Some(t) => PostColumn::UpdateTime.eq(t),
+                        None => PostColumn::UpdateTime.is_null(),
+                    };
+                    let changed = match SysPostEntity::update_many()
+                        .set(am)
+                        .filter(PostColumn::PostId.eq(post_id))
+                        .filter(time_filter)
+                        .filter(crate::common::alive::del_flag_alive_condition(
+                            PostColumn::DelFlag,
+                        ))
+                        .exec(txn)
+                        .await
+                    {
+                        Ok(c) => c,
+                        Err(e) if crate::common::db_error::is_unique_violation(&e) => {
+                            return Err(ServiceError::bad_request(&crate::tr!(
+                                "error.post.code_exists"
+                            )));
+                        }
+                        Err(e) => return Err(ServiceError::from(e)),
+                    };
+                    if changed.rows_affected != 1 {
+                        let alive = post_repo.find_active_by_id_conn(txn, post_id).await?;
+                        return Err(if alive.is_some() {
+                            ServiceError::bad_request(&crate::tr!("error.post.conflict"))
+                        } else {
+                            ServiceError::not_found(&crate::tr!("error.post.not_found"))
+                        });
+                    }
+                    let saved = post_repo
+                        .find_active_by_id_conn(txn, post_id)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.post.not_found"))
+                        })?;
                     // 审计合规域：UPDATE 变更留痕（同事务提交/回滚）
                     crate::service::sys_audit_change_service::audit_update(
                         txn,
                         "sys_post",
-                        &model.post_id.to_string(),
+                        &saved.post_id.to_string(),
                         &before_snapshot,
-                        &model,
+                        &saved,
                         None, // edit_post 签名仅携带操作人用户名，ID 由回查补齐
                         Some(operator.as_str()),
                     )
                     .await?;
-                    Ok(model)
+                    Ok(saved)
                 })
             })
-            .await?;
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("岗位编辑事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                        .with_source(db_err)
+                }
+            })?;
         Ok(model)
     }
 
@@ -400,8 +472,12 @@ impl SysPostService {
         // b131：重复 id 归一到循环之前——否则第二轮 `find_active_by_id_conn` 读到
         // 上一轮刚软删的行，整批 404 + 零删除（真机取证 `DELETE /system/post/974,974`）。
         let post_ids = crate::common::batch_ids::dedupe_preserving_order(&post_ids);
+        if post_ids.is_empty() {
+            return Ok(());
+        }
         // b338：与 `add_user` / `edit_user` 写 `sys_user_post` 互斥（见 write_guard 说明）。
-        // 闸在事务之前抢、函数结束时释放，覆盖「预检关联 → 批量软删 → 提交」整窗。
+        // b573：新增/编辑岗位也持同一把 rbac_bind 闸，三写口互斥覆盖「预检关联/查重 →
+        // 批量软删/CAS → 提交」整窗。
         let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
         // 事务保证：预检 + 批量软删除原子化（预检移入事务内，消除 TOCTOU 竞态 C-05），审计留痕同事务
         let post_repo = self.post_repo.clone();
@@ -454,9 +530,16 @@ impl SysPostService {
                             *post_id,
                             64,
                         );
-                        post_repo
+                        let deleted = post_repo
                             .soft_delete_with_rename_conn(txn, *post_id, renamed)
                             .await?;
+                        // b573：实际影响行数不足即整批回滚（含审计），防并发双删重复记账
+                        // 与改写删除时刻。
+                        if deleted.rows_affected != 1 {
+                            return Err(ServiceError::not_found(&crate::tr!(
+                                "error.post.not_found"
+                            )));
+                        }
                         // 审计合规域：DELETE 变更留痕（同事务提交/回滚）
                         crate::service::sys_audit_change_service::audit_delete(
                             txn,
@@ -478,6 +561,7 @@ impl SysPostService {
                 sea_orm::TransactionError::Connection(db_err) => {
                     tracing::error!("岗位删除事务连接错误: {}", db_err);
                     ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                        .with_source(db_err)
                 }
             })?;
         Ok(())
@@ -749,5 +833,284 @@ mod tests {
             .await
             .expect("显式清空备注");
         assert_eq!(cleared.remark.as_deref(), Some(""), "显式空串应清空备注");
+    }
+
+    /// b573：真迁移库回归——新增/编辑唯一冲突 400、编辑 CAS 推进 update_time
+    /// 且保留缺省字段、批量删除去重与行数校验、重复删 404 且不重复写审计、
+    /// 仓储软删 SQL 带存活过滤。
+    #[tokio::test]
+    async fn b573_post_writes_unique_cas_delete_and_audit_on_migrated_db() {
+        use crate::entity::sys_audit_change::{Column as AuditCol, Entity as AuditEntity};
+        use crate::shared_store::{LocalStore, SharedStore};
+        use sea_orm::sea_query::Expr;
+        use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+        use std::sync::Arc;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .unwrap();
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let svc = SysPostService::new(db.clone(), store);
+
+        let added = svc
+            .add_post(
+                PostAddDto {
+                    post_code: "b573-post-a".into(),
+                    post_name: "原始岗位".into(),
+                    post_sort: Some(7),
+                    status: Some("0".into()),
+                    remark: Some("keep-me".into()),
+                },
+                "tester",
+                0,
+            )
+            .await
+            .expect("新增岗位");
+        let id_a = added.post_id;
+
+        let dup = svc
+            .add_post(
+                PostAddDto {
+                    post_code: "b573-post-a".into(),
+                    post_name: "重复编码".into(),
+                    post_sort: Some(1),
+                    status: Some("0".into()),
+                    remark: None,
+                },
+                "tester",
+                0,
+            )
+            .await
+            .expect_err("重复编码必须 400");
+        assert_eq!(dup.code, 400, "重复 add 应为业务 400 而非 500");
+        assert!(
+            dup.message.contains("岗位编码"),
+            "文案应指向编码冲突: {}",
+            dup.message
+        );
+
+        let added_b = svc
+            .add_post(
+                PostAddDto {
+                    post_code: "b573-post-b".into(),
+                    post_name: "另一位岗位".into(),
+                    post_sort: Some(2),
+                    status: Some("0".into()),
+                    remark: None,
+                },
+                "tester",
+                0,
+            )
+            .await
+            .expect("新增第二个岗位");
+        let id_b = added_b.post_id;
+
+        let old_time =
+            chrono::NaiveDateTime::parse_from_str("2020-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+                .unwrap();
+        SysPostEntity::update_many()
+            .col_expr(PostColumn::UpdateTime, Expr::value(Some(old_time)))
+            .filter(PostColumn::PostId.eq(id_a))
+            .exec(&db)
+            .await
+            .unwrap();
+
+        let edited = svc
+            .edit_post(
+                PostEditDto {
+                    post_id: id_a,
+                    post_code: "b573-post-a".into(),
+                    post_name: "改名岗位".into(),
+                    post_sort: None,
+                    status: None,
+                    remark: None,
+                },
+                "editor",
+                0,
+            )
+            .await
+            .expect("CAS 编辑成功");
+        assert_eq!(edited.post_sort, 7, "未传排序应保留");
+        assert_eq!(edited.status.as_deref(), Some("0"), "未传状态应保留");
+        assert_eq!(edited.remark.as_deref(), Some("keep-me"), "未传备注应保留");
+        assert_eq!(
+            edited.create_by.as_deref(),
+            Some("tester"),
+            "create_by 不应被覆盖"
+        );
+        let edited_time = edited.update_time.expect("update_time 应存在");
+        assert!(edited_time > old_time, "编辑必须推进 update_time");
+
+        let audit_count = |action: &'static str| {
+            let db = db.clone();
+            let id = id_a.to_string();
+            async move {
+                AuditEntity::find()
+                    .filter(AuditCol::TableName.eq("sys_post"))
+                    .filter(AuditCol::RowPk.eq(id))
+                    .filter(AuditCol::Action.eq(action))
+                    .count(&db)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(audit_count("INSERT").await, 1);
+        assert_eq!(audit_count("UPDATE").await, 1);
+
+        // 改名撞码：400 且原行不变
+        let clash = svc
+            .edit_post(
+                PostEditDto {
+                    post_id: id_a,
+                    post_code: "b573-post-b".into(),
+                    post_name: "撞码岗位".into(),
+                    post_sort: Some(9),
+                    status: None,
+                    remark: None,
+                },
+                "editor",
+                0,
+            )
+            .await
+            .expect_err("撞码必须 400");
+        assert_eq!(clash.code, 400);
+        assert!(
+            clash.message.contains("岗位编码"),
+            "撞码文案应指向编码: {}",
+            clash.message
+        );
+        let after_clash = svc.get_post_by_id(id_a, 0).await.unwrap();
+        // 批删只命中目标 id，另一个岗位必须仍存活
+        let row_b = SysPostEntity::find_by_id(id_b)
+            .one(&db)
+            .await
+            .unwrap()
+            .expect("第二岗位仍在");
+        assert_eq!(row_b.del_flag.as_deref(), Some("0"));
+        assert_eq!(after_clash.post_code, "b573-post-a");
+        assert_eq!(after_clash.post_name, "改名岗位");
+        assert_eq!(
+            after_clash.update_time,
+            Some(edited_time),
+            "撞码不得改写原行"
+        );
+        assert_eq!(audit_count("UPDATE").await, 1, "撞码不得新增审计");
+
+        // 重复 id 批量删除去重，且只记一条 DELETE 审计
+        svc.delete_posts(vec![id_a, id_a], "deleter", 0)
+            .await
+            .expect("批量删除应去重成功");
+        let deleted_row = SysPostEntity::find_by_id(id_a)
+            .one(&db)
+            .await
+            .unwrap()
+            .expect("软删行仍在");
+        assert_eq!(deleted_row.del_flag.as_deref(), Some("2"));
+        assert!(deleted_row.post_code.starts_with("b573-post-a_deleted_"));
+        assert_eq!(audit_count("DELETE").await, 1, "去重后只写一条 DELETE 审计");
+
+        let again = svc
+            .delete_posts(vec![id_a], "deleter", 0)
+            .await
+            .expect_err("重复删除应 404");
+        assert_eq!(again.code, 404);
+        assert!(
+            again.message.contains("岗位不存在"),
+            "重复删文案: {}",
+            again.message
+        );
+        assert_eq!(audit_count("DELETE").await, 1, "重复删不得重复记账");
+        let second_row = SysPostEntity::find_by_id(id_a)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            second_row.update_time, deleted_row.update_time,
+            "重复删不得改写删除时刻"
+        );
+
+        // 仓储内软删 SQL 自身带存活过滤：对已软删行更新 0 行
+        let repo = crate::repository::sys_post::SysPostRepository::new(db.clone());
+        let affected = repo
+            .soft_delete_with_rename_conn(&db, id_a, "x_deleted_1".into())
+            .await
+            .unwrap()
+            .rows_affected;
+        assert_eq!(affected, 0, "仓储软删 SQL 必须过滤存活行");
+    }
+
+    /// b573 形状锁：岗位三类写入口共用 rbac_bind 共享闸，编辑走 CAS 与
+    /// 显式列更新，删除校验影响行数且仓储软删带存活过滤。
+    #[test]
+    fn post_writes_share_rbac_guard_cas_and_delete_row_count_contract() {
+        let prod = crate::common::prod_scan::prod_file(
+            "src/service/sys_post_service.rs",
+            &crate::common::prod_scan::Scan::default(),
+        )
+        .text();
+        let prod = prod.as_str();
+        let body = |sig: &str| {
+            crate::common::prod_scan::fn_body(prod, sig).unwrap_or_else(|| panic!("缺函数 {sig}"))
+        };
+        let guard = "write_guard::acquire_rbac_bind(&self.store)";
+        let add = body("pub async fn add_post(");
+        let edit = body("pub async fn edit_post(");
+        let delete = body("pub async fn delete_posts(");
+        for (name, text) in [
+            ("add_post", add),
+            ("edit_post", edit),
+            ("delete_posts", delete),
+        ] {
+            let g = text
+                .find(guard)
+                .unwrap_or_else(|| panic!("{name} 缺 rbac_bind 共享闸"));
+            assert!(
+                !text.contains("update_conn(txn"),
+                "{name} 不得回退整行 update_conn"
+            );
+            if name == "add_post" {
+                assert!(g < text.find("find_by_post_code(").unwrap());
+                assert!(text.contains("is_unique_violation"));
+                assert!(text.contains("error.post.code_exists"));
+            }
+            if name == "edit_post" {
+                assert!(g < text.find("get_post_by_id(").unwrap());
+                assert!(text.contains("SysPostEntity::update_many()"));
+                assert!(text.contains("PostColumn::UpdateTime.eq("));
+                assert!(text.contains("changed.rows_affected != 1"));
+                assert!(text.contains("error.post.conflict"));
+                assert!(text.contains("error.post.not_found"));
+            }
+            if name == "delete_posts" {
+                assert!(text.contains("post_ids.is_empty()"));
+                assert!(text.contains("deleted.rows_affected != 1"));
+                assert!(text.contains("error.post.not_found"));
+            }
+        }
+        let repo = crate::common::prod_scan::prod_file(
+            "src/repository/sys_post.rs",
+            &crate::common::prod_scan::Scan::default(),
+        )
+        .text();
+        for sig in [
+            "pub async fn soft_delete(",
+            "pub async fn soft_delete_conn<",
+            "pub async fn soft_delete_with_rename_conn<",
+        ] {
+            let start = repo.find(sig).unwrap_or_else(|| panic!("缺仓储函数 {sig}"));
+            let rest = &repo[start..];
+            let end = rest.find("\n    }\n").unwrap_or(rest.len());
+            let text = &rest[..end];
+            assert!(
+                text.contains("del_flag_alive_condition"),
+                "{sig} 缺存活过滤"
+            );
+        }
+        assert!(repo.contains("pub async fn find_active_by_id_conn<"));
+        let zh = include_str!("../../locales/zh-CN.yml");
+        let en = include_str!("../../locales/en-US.yml");
+        assert!(zh.contains("conflict: 岗位已被其他操作修改或删除"));
+        assert!(en.contains("conflict: The post was modified or deleted"));
     }
 }

@@ -363,6 +363,7 @@ error:
   post:
     not_found: 岗位不存在
     code_exists: 岗位编码已存在
+    conflict: 岗位已被其他操作修改或删除，请刷新后重试
     id_invalid: 岗位 ID 不合法
     assigned_to_user: "岗位 %{id} 已分配给用户，不能删除"
   task:
@@ -546,6 +547,7 @@ error:
     stats_window_overflow: 报表窗口日期计算溢出
     stats_window_parse: 报表窗口日期解析失败
     status_conflict: 任务状态已被其他操作修改，请刷新后重试
+    conflict: 任务已被其他操作修改或删除，请刷新后重试
     busy: 该任务正在执行中，本次未重复派发，请等当前执行结束后再试
   scheduler:
     operation_failed: 调度器操作失败，请联系管理员
