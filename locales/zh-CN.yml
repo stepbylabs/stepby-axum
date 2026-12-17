@@ -236,6 +236,7 @@ error:
     consent_ticket_invalid: 同意票据无效或已过期，请重新发起授权
     secret_conflict: 客户端密钥已被其他操作轮换，请刷新后重试
   file:
+    batch_too_large: "所选文件总大小不能超过 %{max}MB，请减少选中文件后重试"
     delete_failed: 删除文件失败
     delete_task_failed: 删除任务失败
     empty: 上传文件为空
@@ -244,10 +245,12 @@ error:
     list_failed: 读取目录失败
     list_task_failed: 读取目录任务失败
     multipart_parse_failed: "解析 multipart 失败: %{e}"
+    not_found: 文件不存在
     read_failed: 读取文件内容失败
     too_large: "文件大小不能超过 %{max}MB"
     unknown_ext: 无法识别文件扩展名
     unsupported_type: "不支持的文件类型: %{ext}"
+    zip_failed: 打包文件失败，请稍后重试
   storage:
     unsupported_backend: "不支持的存储后端: %{backend}（支持 local / s3）"
     s3_missing_config: "S3 存储缺少必需配置（access_key/secret_key/endpoint/bucket）"

@@ -6,17 +6,27 @@
 //! - 提供 list / upload / delete 三个接口
 //! - 文件列表支持按扩展名、文件名前缀、时间范围筛选
 
+use std::collections::HashSet;
+use std::io::{Cursor, Write};
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Multipart, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use garde::Validate;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::common::disk_space::human_bytes;
-use crate::common::{AjaxResult, AppError};
+use crate::common::{AjaxResult, AppError, ValidatedJson};
 use crate::middleware::Operator;
 use crate::state::AppState;
+
+/// 批量打包下载的文件数上限（与列表页 pageSize 上限 100 对齐，避免"全选当前页"被拒）
+pub(crate) const MAX_BATCH_DOWNLOAD_FILES: usize = 100;
+/// 批量打包下载解压后总字节上限，防止大文件集合把进程内存打满
+pub(crate) const MAX_BATCH_DOWNLOAD_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 // ==================== DTO ====================
 
@@ -77,6 +87,55 @@ pub struct FileUploadResponse {
 #[serde(rename_all = "camelCase")]
 pub struct FileDeleteRequest {
     pub file_name: String,
+}
+
+/// 批量打包下载请求
+///
+/// 文件名数量在提取期由 garde 拒绝为空或超过 100 个；逐项路径穿越与长度校验
+/// 复用同一 `validate_common_file_name`，与删除接口保持单一判据。
+#[derive(Debug, Deserialize, ToSchema, Validate)]
+#[serde(rename_all = "camelCase")]
+pub struct FileBatchDownloadRequest {
+    #[garde(length(min = 1, max = 100))]
+    pub file_names: Vec<String>,
+}
+
+/// 公共存储目录文件名校验（列表展示名 → 单文件下载/删除/批量打包共用）。
+///
+/// 拒绝空串、路径分隔符、`..`、NUL 与超长名称；历史删除与下载各自写了一份判据，
+/// 新增批量入口必须沿用同一路径，避免某一入口漏掉穿越面。
+fn validate_common_file_name(raw: &str) -> Result<&str, AppError> {
+    let file_name = raw.trim();
+    if file_name.is_empty()
+        || file_name.chars().count() > 255
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.contains("..")
+        || file_name.contains('\0')
+    {
+        return Err(AppError::bad_request(&crate::tr!(
+            "error.file.invalid_name"
+        )));
+    }
+    Ok(file_name)
+}
+
+/// 在阻塞线程里把已读取的文件内容压成 ZIP（Deflated，时间戳钉死保证可复现）。
+fn build_zip_archive(entries: Vec<(String, Vec<u8>)>) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    {
+        let mut zip = zip::ZipWriter::new(Cursor::new(&mut buf));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .last_modified_time(zip::DateTime::DEFAULT);
+        for (file_name, bytes) in entries {
+            zip.start_file(file_name, options)
+                .map_err(|e| e.to_string())?;
+            zip.write_all(&bytes).map_err(|e| e.to_string())?;
+        }
+        zip.finish().map_err(|e| e.to_string())?;
+    }
+    Ok(buf)
 }
 
 // ==================== Handler ====================
@@ -290,18 +349,7 @@ pub async fn delete(
     operator: Operator,
     Json(req): Json<FileDeleteRequest>,
 ) -> Result<AjaxResult<()>, AppError> {
-    let file_name = req.file_name.trim();
-    // 路径穿越校验
-    if file_name.is_empty()
-        || file_name.contains('/')
-        || file_name.contains('\\')
-        || file_name.contains("..")
-        || file_name.contains('\0')
-    {
-        return Err(AppError::bad_request(&crate::tr!(
-            "error.file.invalid_name"
-        )));
-    }
+    let file_name = validate_common_file_name(&req.file_name)?;
 
     let upload_cfg = &state.config.upload;
     // 统一走存储后端删除（local 本地删盘带根目录前缀校验 / s3 DeleteObject，幂等）；
@@ -315,4 +363,187 @@ pub async fn delete(
     tracing::info!(file_name = %file_name, "文件已删除");
 
     Ok(AjaxResult::success(()))
+}
+
+/// POST /system/file/batch-download
+/// 批量打包下载所选文件（ZIP）
+///
+/// 逐文件按当前操作者租户从存储后端读取，拒绝跨租户/路径穿越；总解压体积超过
+/// 64MB 返回 413，空集合或超过 100 个文件由 DTO 校验返回 400，任一文件缺失返回 404。
+#[utoipa::path(
+    post,
+    path = "/system/file/batch-download",
+    request_body = FileBatchDownloadRequest,
+    responses(
+        (status = 200, description = "ZIP 压缩包", content_type = "application/zip"),
+        (status = 400, description = "文件名列表非法"),
+        (status = 401, description = "未授权"),
+        (status = 404, description = "文件不存在"),
+        (status = 413, description = "所选文件总大小超过上限"),
+    ),
+    tag = "system-file"
+)]
+pub async fn batch_download(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    ValidatedJson(req): ValidatedJson<FileBatchDownloadRequest>,
+) -> Result<Response, AppError> {
+    // garde 已在提取期限制 1–100 个，这里再按单一常量兜底，防止其它调用路径绕过提取器
+    if req.file_names.len() > MAX_BATCH_DOWNLOAD_FILES {
+        return Err(AppError::bad_request(&crate::tr!(
+            "error.file.invalid_name"
+        )));
+    }
+    let upload_cfg = &state.config.upload;
+    let tenant_id = operator.tenant_id();
+    let store = state.resolve_storage().await?;
+
+    let mut seen = HashSet::with_capacity(req.file_names.len());
+    let mut names = Vec::with_capacity(req.file_names.len());
+    for raw_name in &req.file_names {
+        let file_name = validate_common_file_name(raw_name)?;
+        if seen.insert(file_name.to_string()) {
+            names.push(file_name.to_string());
+        }
+    }
+    if names.is_empty() {
+        return Err(AppError::bad_request(&crate::tr!(
+            "error.file.invalid_name"
+        )));
+    }
+
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(names.len());
+    let mut total_bytes = 0usize;
+    for file_name in names {
+        let bytes = store
+            .read(&upload_cfg.common_dir, tenant_id, &file_name)
+            .await?
+            .ok_or_else(|| AppError::not_found(&crate::tr!("error.file.not_found")))?;
+        total_bytes = total_bytes.checked_add(bytes.len()).ok_or_else(|| {
+            AppError::new(
+                413,
+                crate::tr!(
+                    "error.file.batch_too_large",
+                    max = MAX_BATCH_DOWNLOAD_TOTAL_BYTES / (1024 * 1024)
+                ),
+            )
+        })?;
+        if total_bytes > MAX_BATCH_DOWNLOAD_TOTAL_BYTES {
+            return Err(AppError::new(
+                413,
+                crate::tr!(
+                    "error.file.batch_too_large",
+                    max = MAX_BATCH_DOWNLOAD_TOTAL_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
+        entries.push((file_name, bytes));
+    }
+
+    // ZIP 压缩是同步 CPU 计算，放到阻塞线程池避免卡住请求异步执行器。
+    let file_count = entries.len();
+    let bytes = tokio::task::spawn_blocking(move || build_zip_archive(entries))
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "文件批量打包任务执行失败");
+            AppError::internal(&crate::tr!("error.file.zip_failed"))
+        })?
+        .map_err(|e| {
+            tracing::error!(error = %e, "文件批量打包写入 ZIP 失败");
+            AppError::internal(&crate::tr!("error.file.zip_failed"))
+        })?;
+
+    tracing::info!(file_count, total_bytes, "文件批量打包下载");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&bytes.len().to_string()) {
+        headers.insert(header::CONTENT_LENGTH, value);
+    }
+    crate::common::http_download::apply_download_headers(&mut headers, "files.zip", "files.zip");
+    Ok((StatusCode::OK, headers, bytes).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_common_file_name_accepts_normal_and_rejects_unsafe() {
+        assert_eq!(
+            validate_common_file_name("  report 2026.txt  ").expect("普通文件名应通过"),
+            "report 2026.txt"
+        );
+        assert_eq!(
+            validate_common_file_name("用户清单-01.pdf").expect("中文文件名应通过"),
+            "用户清单-01.pdf"
+        );
+        for bad in [
+            "",
+            "   ",
+            "../etc/passwd",
+            "a/b.txt",
+            "a\\b.txt",
+            "a..b.txt",
+            "bad\0name.txt",
+            &"x".repeat(256),
+        ] {
+            assert!(
+                validate_common_file_name(bad).is_err(),
+                "危险/超长文件名应被拒绝: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_download_request_validates_count_bounds() {
+        use garde::Validate as _;
+        let one = FileBatchDownloadRequest {
+            file_names: vec!["a.txt".to_string()],
+        };
+        assert!(one.validate().is_ok(), "1 个文件名应通过 garde 校验");
+
+        let empty = FileBatchDownloadRequest {
+            file_names: Vec::new(),
+        };
+        assert!(empty.validate().is_err(), "空列表应被 garde 拒绝");
+
+        let max = FileBatchDownloadRequest {
+            file_names: vec!["a.txt".to_string(); MAX_BATCH_DOWNLOAD_FILES],
+        };
+        assert!(max.validate().is_ok(), "恰好 100 个文件名应通过");
+
+        let over = FileBatchDownloadRequest {
+            file_names: vec!["a.txt".to_string(); MAX_BATCH_DOWNLOAD_FILES + 1],
+        };
+        assert!(over.validate().is_err(), "超过 100 个文件名应被拒绝");
+    }
+
+    #[test]
+    fn build_zip_archive_preserves_order_and_contents() {
+        use std::io::Read as _;
+        let entries = vec![
+            ("first.txt".to_string(), b"alpha".to_vec()),
+            ("second.txt".to_string(), b"beta".to_vec()),
+        ];
+        let bytes = build_zip_archive(entries).expect("ZIP 构建应成功");
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).expect("应可解析为 ZIP");
+        assert_eq!(archive.len(), 2);
+        {
+            let mut entry = archive.by_index(0).expect("读取 first");
+            assert_eq!(entry.name().expect("读取条目名"), "first.txt");
+            let mut body = String::new();
+            entry.read_to_string(&mut body).expect("读取 first 内容");
+            assert_eq!(body, "alpha");
+        }
+        {
+            let mut entry = archive.by_index(1).expect("读取 second");
+            assert_eq!(entry.name().expect("读取条目名"), "second.txt");
+            let mut body = String::new();
+            entry.read_to_string(&mut body).expect("读取 second 内容");
+            assert_eq!(body, "beta");
+        }
+    }
 }

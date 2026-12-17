@@ -12,4 +12,8 @@ pub fn file_routes() -> Router<Arc<AppState>> {
         .route("/system/file/list", get(file_handler::list))
         .route("/system/file/upload", post(file_handler::upload))
         .route("/system/file/delete", delete(file_handler::delete))
+        .route(
+            "/system/file/batch-download",
+            post(file_handler::batch_download),
+        )
 }

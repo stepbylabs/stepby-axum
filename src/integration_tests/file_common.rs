@@ -298,6 +298,143 @@ async fn test_common_upload_download_delete_chain() {
     );
 }
 
+/// 文件批量打包下载：上传两个 txt → POST batch-download（含重复名去重）→ 校验 ZIP
+/// 条目顺序与内容 → 清理；并覆盖空列表 / 路径穿越 / 文件缺失三类错误分支。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_file_batch_download_zip_chain() {
+    use std::io::Read as _;
+
+    let ctx = TestContext::new().await;
+    let boundary = "it-file-batch-boundary";
+    let contents: [(&str, &[u8]); 2] = [
+        ("it-batch-a.txt", b"batch zip alpha 2026"),
+        ("it-batch-b.txt", b"batch zip beta 2026"),
+    ];
+    let mut uploaded: Vec<String> = Vec::new();
+    for (name, content) in contents {
+        let body = multipart_body(boundary, "file", name, "text/plain", content);
+        let req = raw_multipart_request(&ctx, Method::POST, "/system/file/upload", boundary, body);
+        let v = ctx.send_json(req).await;
+        let file_name = v["data"]["fileName"]
+            .as_str()
+            .expect("上传应返回 data.fileName")
+            .to_string();
+        uploaded.push(file_name);
+    }
+
+    // 1. 批量打包：重复传入首个文件名应被去重；ZIP 顺序与请求顺序一致
+    let req = ctx.request(
+        Method::POST,
+        "/system/file/batch-download",
+        Some(serde_json::json!({
+            "fileNames": [uploaded[0], uploaded[1], uploaded[0]]
+        })),
+    );
+    let (status, headers, body) = ctx.send_binary(req).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "批量打包下载应返回 200，实际: {status}"
+    );
+    assert_eq!(
+        headers.get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/zip"),
+        "响应 Content-Type 应为 application/zip"
+    );
+    assert!(
+        headers
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("files.zip")),
+        "Content-Disposition 应包含 files.zip，实际: {:?}",
+        headers.get("content-disposition")
+    );
+    assert_eq!(
+        headers
+            .get("download-filename")
+            .and_then(|v| v.to_str().ok()),
+        Some("files.zip"),
+        "download-filename 应为 files.zip"
+    );
+
+    let mut archive =
+        zip::ZipArchive::new(std::io::Cursor::new(body.to_vec())).expect("响应体应为合法 ZIP");
+    assert_eq!(archive.len(), 2, "重复文件名去重后应只有两个条目");
+    {
+        let mut entry = archive.by_index(0).expect("读取首个 ZIP 条目失败");
+        assert_eq!(
+            entry.name().expect("读取首个 ZIP 条目名失败"),
+            uploaded[0],
+            "首个条目应保持请求顺序中的文件名"
+        );
+        let mut content = String::new();
+        entry
+            .read_to_string(&mut content)
+            .expect("读取首个条目内容失败");
+        assert_eq!(
+            content, "batch zip alpha 2026",
+            "第一个条目内容应与上传一致"
+        );
+    }
+    {
+        let mut entry = archive.by_index(1).expect("读取第二个 ZIP 条目失败");
+        assert_eq!(
+            entry.name().expect("读取第二个 ZIP 条目名失败"),
+            uploaded[1]
+        );
+        let mut content = String::new();
+        entry
+            .read_to_string(&mut content)
+            .expect("读取第二个条目内容失败");
+        assert_eq!(content, "batch zip beta 2026", "第二个条目内容应与上传一致");
+    }
+
+    // 2. 空列表 → 400（DTO garde 校验）
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            "/system/file/batch-download",
+            Some(serde_json::json!({ "fileNames": [] })),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "空列表应 400，实际: {v}");
+    assert_ne!(v["code"], 200, "空列表业务码不应为 200，实际: {v}");
+
+    // 3. 路径穿越文件名 → 400（与删除接口共用同一校验）
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            "/system/file/batch-download",
+            Some(serde_json::json!({ "fileNames": ["../it-evil.txt"] })),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "路径穿越应 400，实际: {v}");
+    assert_ne!(v["code"], 200, "路径穿越业务码不应为 200，实际: {v}");
+
+    // 4. 缺失文件 → 404
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            "/system/file/batch-download",
+            Some(serde_json::json!({ "fileNames": ["it-not-exist-file.txt"] })),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "缺失文件应 404，实际: {v}");
+    assert_ne!(v["code"], 200, "缺失文件业务码不应为 200，实际: {v}");
+
+    // 5. 清理上传文件，避免测试残留
+    for file_name in uploaded {
+        let v = ctx
+            .send_json(ctx.request(
+                Method::DELETE,
+                "/system/file/delete",
+                Some(serde_json::json!({ "fileName": file_name })),
+            ))
+            .await;
+        ctx.assert_ok(&v);
+    }
+}
+
 /// 文件模块参数校验错误分支：危险扩展名 / magic 不匹配 / 缺 file 字段 / 非法删除名。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_file_upload_delete_validation_errors() {
