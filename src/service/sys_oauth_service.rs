@@ -411,6 +411,32 @@ pub struct SysOauthService {
     http: Option<reqwest::Client>,
 }
 
+/// 上游 OAuth 错误字段进入 tracing 前的归一化：折叠换行/控制字符与连续空白，
+/// 并按字符数截断，避免第三方可控查询参数伪造多行日志或把大段内容灌进日志。
+/// 仅用于日志观测；用户响应仍只走 RFC 6749 白名单映射文案。
+fn sanitize_oauth_upstream_log(raw: &str, max_chars: usize) -> String {
+    let mut normalized = String::new();
+    let mut last_space = false;
+    for ch in raw.chars() {
+        let mapped = if ch.is_control() { ' ' } else { ch };
+        if mapped.is_whitespace() {
+            if !normalized.is_empty() && !last_space {
+                normalized.push(' ');
+                last_space = true;
+            }
+        } else {
+            normalized.push(mapped);
+            last_space = false;
+        }
+    }
+    let trimmed = normalized.trim_end();
+    let mut out: String = trimmed.chars().take(max_chars).collect();
+    if trimmed.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
 impl SysOauthService {
     pub fn new(
         db: DatabaseConnection,
@@ -1123,7 +1149,21 @@ impl SysOauthService {
         // 可自救的场景给出具体文案，其余（含未知值）折叠 `unknown_error`；原始串只进
         // tracing（运维排障不丢上下文），不进响应体。
         if let Some(err) = dto.error {
-            tracing::warn!(upstream_error = %err, "OAuth 回调收到上游拒绝授权错误");
+            let safe_err = sanitize_oauth_upstream_log(&err, 128);
+            let safe_desc = dto
+                .error_description
+                .as_deref()
+                .map(|desc| sanitize_oauth_upstream_log(desc, 512))
+                .unwrap_or_default();
+            if safe_desc.is_empty() {
+                tracing::warn!(upstream_error = %safe_err, "OAuth 回调收到上游拒绝授权错误");
+            } else {
+                tracing::warn!(
+                    upstream_error = %safe_err,
+                    upstream_error_description = %safe_desc,
+                    "OAuth 回调收到上游拒绝授权错误"
+                );
+            }
             let msg = match err.as_str() {
                 "access_denied" => crate::tr!("error.oauth.upstream_denied"),
                 "invalid_scope" => crate::tr!("error.oauth.upstream_invalid_scope"),
@@ -2043,6 +2083,21 @@ mod tests {
             display_order: None,
             remark: None,
         }
+    }
+
+    #[test]
+    fn oauth_upstream_log_sanitizer_folds_control_chars_and_truncates() {
+        assert_eq!(
+            sanitize_oauth_upstream_log("access_denied", 128),
+            "access_denied"
+        );
+        assert_eq!(
+            sanitize_oauth_upstream_log("bad\nvalue\twith\r\nspaces", 128),
+            "bad value with spaces"
+        );
+        let long = "x".repeat(10);
+        assert_eq!(sanitize_oauth_upstream_log(&long, 4), "xxxx…");
+        assert_eq!(sanitize_oauth_upstream_log("  \n\t  ", 32), "");
     }
 
     #[test]

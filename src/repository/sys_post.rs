@@ -6,6 +6,7 @@
 //! - 按状态查询
 //! - 按岗位编码查询（查重）
 
+use chrono::NaiveDateTime;
 use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
@@ -180,8 +181,9 @@ impl SysPostRepository {
             .await
     }
 
-    /// 多条件分页查询（post_code 模糊，post_name 模糊，status 精确）
+    /// 多条件分页查询（post_code 模糊，post_name 模糊，status 精确，创建时间闭区间）
     ///
+    /// `begin` / `end` 为 UTC naive 时间边界（由 service 的 `parse_query_range` 统一换算）；
     /// `sort`：动态排序（方案 B，白名单已在 service 层解析为 `SortOrder`）；
     /// `None` 时回退默认 `post_id ASC` 稳定排序。
     pub async fn find_page_filtered(
@@ -191,6 +193,8 @@ impl SysPostRepository {
         post_code: Option<&str>,
         post_name: Option<&str>,
         status: Option<&str>,
+        begin: Option<NaiveDateTime>,
+        end: Option<NaiveDateTime>,
         tenant_scope: Option<i64>,
         sort: Option<SortOrder<Column>>,
     ) -> Result<(Vec<Model>, u64), DbErr> {
@@ -209,6 +213,12 @@ impl SysPostRepository {
         }
         if let Some(st) = status {
             query = query.filter(Column::Status.eq(st));
+        }
+        if let Some(begin) = begin {
+            query = query.filter(Column::CreateTime.gte(begin));
+        }
+        if let Some(end) = end {
+            query = query.filter(Column::CreateTime.lte(end));
         }
         // P1：稳定排序，防翻页重复/漏行；动态排序（白名单已解析）优先，默认 post_id ASC
         query = match sort {

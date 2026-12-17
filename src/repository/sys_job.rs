@@ -6,6 +6,7 @@
 //! - 软删除过滤（del_flag = '0'）
 //! - 软删除操作（del_flag = '2'）
 
+use chrono::NaiveDateTime;
 use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
@@ -139,10 +140,11 @@ impl SysJobRepository {
             .await
     }
 
-    /// 多条件分页查询（job_name 模糊匹配，job_group/status 精确匹配，按 job_id 升序）
+    /// 多条件分页查询（job_name 模糊匹配，job_group/status 精确匹配，创建时间闭区间）
     ///
     /// 多租户 Phase 2：tenant_scope=Some(tid) 仅返回本租户任务；None（平台 0）不过滤。
     ///
+    /// `begin` / `end` 为 UTC naive 时间边界（由 service 的 `parse_query_range` 统一换算）；
     /// `sort`：动态排序（方案 B，白名单已在 service 层解析为 `SortOrder`）；
     /// `None` 时回退默认 `job_id ASC`。
     #[allow(clippy::too_many_arguments)]
@@ -153,6 +155,8 @@ impl SysJobRepository {
         job_name: Option<&str>,
         job_group: Option<&str>,
         status: Option<&str>,
+        begin: Option<NaiveDateTime>,
+        end: Option<NaiveDateTime>,
         tenant_scope: Option<i64>,
         sort: Option<SortOrder<Column>>,
     ) -> Result<(Vec<Model>, u64), DbErr> {
@@ -170,6 +174,12 @@ impl SysJobRepository {
         }
         if let Some(st) = status {
             query = query.filter(Column::Status.eq(st));
+        }
+        if let Some(begin) = begin {
+            query = query.filter(Column::CreateTime.gte(begin));
+        }
+        if let Some(end) = end {
+            query = query.filter(Column::CreateTime.lte(end));
         }
 
         let total = query.clone().count(self.base.db()).await?;

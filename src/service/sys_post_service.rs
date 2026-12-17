@@ -145,7 +145,7 @@ impl SysPostService {
 
     /// 分页查询岗位
     ///
-    /// 支持 post_code 模糊、post_name 模糊、status 精确筛选
+    /// 支持 post_code 模糊、post_name 模糊、status 精确、create_time 闭区间筛选
     pub async fn get_post_page(
         &self,
         query: PostQueryDto,
@@ -159,6 +159,10 @@ impl SysPostService {
             sort::resolve_column::<crate::entity::sys_post::Entity>(prop, SORTABLE_COLUMNS)
                 .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
         });
+        let time_range = crate::common::datetime::parse_query_range(
+            query.begin_time.as_deref(),
+            query.end_time.as_deref(),
+        )?;
 
         let (rows, total) = self
             .post_repo
@@ -168,6 +172,8 @@ impl SysPostService {
                 query.post_code.as_deref(),
                 query.post_name.as_deref(),
                 query.status.as_deref(),
+                time_range.begin,
+                time_range.end,
                 tenant_scope,
                 sort,
             )
@@ -579,6 +585,10 @@ impl SysPostService {
             sort::resolve_column::<crate::entity::sys_post::Entity>(prop, SORTABLE_COLUMNS)
                 .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
         });
+        let time_range = crate::common::datetime::parse_query_range(
+            query.begin_time.as_deref(),
+            query.end_time.as_deref(),
+        )?;
         // 导出使用大分页，获取全部符合条件的记录（上限 EXPORT_MAX_ROWS）
         let (rows, _) = self
             .post_repo
@@ -588,6 +598,8 @@ impl SysPostService {
                 query.post_code.as_deref(),
                 query.post_name.as_deref(),
                 query.status.as_deref(),
+                time_range.begin,
+                time_range.end,
                 tenant_scope,
                 sort,
             )
@@ -1112,5 +1124,57 @@ mod tests {
         let en = include_str!("../../locales/en-US.yml");
         assert!(zh.contains("conflict: 岗位已被其他操作修改或删除"));
         assert!(en.contains("conflict: The post was modified or deleted"));
+    }
+
+    /// b592：PostQueryDto 的 beginTime/endTime 必须真实参与列表与导出筛选，
+    /// 非法/倒置区间返回 400（不得静默退化成全量）。
+    #[tokio::test]
+    async fn post_page_and_export_apply_create_time_range() {
+        let db = migrated_db().await.expect("迁移后的临时库");
+        db.execute_unprepared(
+            "INSERT INTO sys_post (post_id, tenant_id, post_code, post_name, post_sort, create_time, del_flag) \
+             VALUES (9311, 7, 'b592-old', 'old-post', 0, '2019-06-01 00:00:00', '0'), \
+                    (9312, 7, 'b592-new', 'new-post', 0, '2026-06-01 12:00:00', '0')",
+        )
+        .await
+        .expect("插入岗位时间区间测试行");
+        let store: std::sync::Arc<dyn crate::shared_store::SharedStore> =
+            std::sync::Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysPostService::new(db.clone(), store);
+        let query = || PostQueryDto {
+            page_num: 1,
+            page_size: 10,
+            order_by_column: None,
+            is_asc: None,
+            post_code: None,
+            post_name: None,
+            status: None,
+            begin_time: Some("2026-01-01".to_string()),
+            end_time: Some("2026-12-31".to_string()),
+        };
+
+        let (rows, total) = svc
+            .get_post_page(query(), Some(7))
+            .await
+            .expect("时间筛选列表应成功");
+        assert_eq!(total, 1, "仅 2026 年创建的岗位命中");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].post_id, 9312);
+
+        let exported = svc
+            .export_posts(query(), Some(7))
+            .await
+            .expect("时间筛选导出应成功");
+        assert_eq!(exported.len(), 1, "导出必须与列表同口径");
+        assert_eq!(exported[0].post_id, 9312);
+
+        let mut bad = query();
+        bad.begin_time = Some("2026-12-31".to_string());
+        bad.end_time = Some("2026-01-01".to_string());
+        let err = svc
+            .get_post_page(bad, Some(7))
+            .await
+            .expect_err("倒置区间必须 400");
+        assert_eq!(err.code, 400, "倒置时间区间返回 400");
     }
 }

@@ -197,6 +197,20 @@ fn file_matches_time_range(
     begin_ts.is_none_or(|begin| secs >= begin) && end_ts.is_none_or(|end| secs <= end)
 }
 
+/// 文件名筛选归一化：去首尾空白后为空视为未指定；有值统一小写做大小写不敏感包含匹配。
+fn normalize_file_name_filter(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+}
+
+/// 扩展名筛选归一化：去首尾空白、去掉调用方可能携带的前导 `.`，统一小写；
+/// 空串（含只输入 `.` 或空白）视为未指定，避免形成永远无命中的假筛选。
+fn normalize_ext_filter(raw: Option<&str>) -> Option<String> {
+    raw.map(|s| s.trim().trim_start_matches('.').to_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
 /// 文件名次级排序：大小写不敏感优先、原文兜底，保证同值行跨请求稳定。
 fn compare_file_name(a: &str, b: &str) -> std::cmp::Ordering {
     a.to_lowercase()
@@ -270,6 +284,8 @@ pub async fn list(
     let end_ts = time_range.end.map(|dt| dt.and_utc().timestamp());
     let (sort_field, sort_ascending) =
         resolve_file_sort(params.order_by_column.as_deref(), params.is_asc.as_deref());
+    let name_filter = normalize_file_name_filter(params.file_name.as_deref());
+    let ext_filter = normalize_ext_filter(params.ext.as_deref());
 
     // 统一走存储后端列举（local 读目录 / s3 ListObjectsV2），URL 由后端生成；
     // 目录带操作者租户维度，仅可见本租户文件。
@@ -296,17 +312,15 @@ pub async fn list(
             .unwrap_or("")
             .to_lowercase();
 
-        // 筛选：文件名前缀
-        if let Some(prefix) = &params.file_name
-            && !prefix.is_empty()
-            && !obj.name.contains(prefix)
+        // 筛选：文件名关键字（去首尾空白、大小写不敏感包含匹配）
+        if let Some(keyword) = &name_filter
+            && !obj.name.to_lowercase().contains(keyword)
         {
             continue;
         }
-        // 筛选：扩展名
-        if let Some(target_ext) = &params.ext
-            && !target_ext.is_empty()
-            && ext != target_ext.to_lowercase()
+        // 筛选：扩展名（去空白与前导点、大小写不敏感精确匹配）
+        if let Some(target_ext) = &ext_filter
+            && ext != *target_ext
         {
             continue;
         }
@@ -651,6 +665,24 @@ mod tests {
             resolve_file_sort(None, Some("asc")),
             (FileSortField::ModifiedTime, false)
         );
+    }
+
+    #[test]
+    fn normalize_file_filters_trims_and_normalizes_ext_dot() {
+        assert_eq!(normalize_file_name_filter(None), None);
+        assert_eq!(normalize_file_name_filter(Some("   ")), None);
+        assert_eq!(
+            normalize_file_name_filter(Some("  RePort.PDF ")),
+            Some("report.pdf".to_string())
+        );
+        assert_eq!(normalize_ext_filter(None), None);
+        assert_eq!(normalize_ext_filter(Some("  ")), None);
+        assert_eq!(normalize_ext_filter(Some(".")), None);
+        assert_eq!(
+            normalize_ext_filter(Some(" .PDF ")),
+            Some("pdf".to_string())
+        );
+        assert_eq!(normalize_ext_filter(Some(" Pdf ")), Some("pdf".to_string()));
     }
 
     #[test]

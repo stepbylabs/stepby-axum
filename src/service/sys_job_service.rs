@@ -102,6 +102,12 @@ pub struct JobQueryDto {
     pub job_name: Option<String>,
     pub job_group: Option<String>,
     pub status: Option<String>,
+    /// 创建时间区间起点（兼容前端 addDateRange 嵌套格式 `params[beginTime]`）
+    #[serde(alias = "params[beginTime]", default)]
+    pub begin_time: Option<String>,
+    /// 创建时间区间终点（兼容前端 addDateRange 嵌套格式 `params[endTime]`）
+    #[serde(alias = "params[endTime]", default)]
+    pub end_time: Option<String>,
 }
 
 impl From<&JobQueryDto> for PageDomain {
@@ -459,6 +465,10 @@ impl SysJobService {
             sort::resolve_column::<sys_job::Entity>(prop, JOB_SORTABLE_COLUMNS)
                 .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
         });
+        let time_range = crate::common::datetime::parse_query_range(
+            query.begin_time.as_deref(),
+            query.end_time.as_deref(),
+        )?;
         let (rows, total) = self
             .job_repo
             .find_page_filtered(
@@ -467,6 +477,8 @@ impl SysJobService {
                 query.job_name.as_deref(),
                 query.job_group.as_deref(),
                 query.status.as_deref(),
+                time_range.begin,
+                time_range.end,
                 tenant_scope,
                 sort,
             )
@@ -1305,6 +1317,10 @@ impl SysJobService {
             sort::resolve_column::<sys_job::Entity>(prop, JOB_SORTABLE_COLUMNS)
                 .map(|col| SortOrder::new(col, sort::parse_direction(page.is_asc.as_deref())))
         });
+        let time_range = crate::common::datetime::parse_query_range(
+            query.begin_time.as_deref(),
+            query.end_time.as_deref(),
+        )?;
         let (rows, _) = self
             .job_repo
             .find_page_filtered(
@@ -1313,6 +1329,8 @@ impl SysJobService {
                 query.job_name.as_deref(),
                 query.job_group.as_deref(),
                 query.status.as_deref(),
+                time_range.begin,
+                time_range.end,
                 tenant_scope,
                 sort,
             )
@@ -2464,5 +2482,63 @@ mod b573_tests {
         let en = include_str!("../../locales/en-US.yml");
         assert!(zh.contains("conflict: 任务已被其他操作修改或删除"));
         assert!(en.contains("conflict: The job was modified or deleted"));
+    }
+
+    /// b595：JobQueryDto 的 beginTime/endTime 必须同时作用于列表与导出（同一
+    /// parse_query_range 口径），非法/倒置区间返回 400。
+    #[tokio::test]
+    async fn job_page_and_export_apply_create_time_range() {
+        use sea_orm::ConnectionTrait;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        db.execute_unprepared(
+            "INSERT INTO sys_job (tenant_id, job_id, job_name, job_group, invoke_target, \
+             cron_expression, misfire_policy, concurrent, status, create_by, create_time, \
+             update_by, update_time, remark, del_flag) VALUES \
+             (0, 9411, 'b595-old-job', 'DEFAULT', 'b595Job.demo', '0 0 3 * * *', '3', '1', '0', \
+              'seed', '2019-06-01 00:00:00', 'seed', '2019-06-01 00:00:00', '', '0'), \
+             (0, 9412, 'b595-new-job', 'DEFAULT', 'b595Job.demo', '0 0 3 * * *', '3', '1', '0', \
+              'seed', '2026-06-01 12:00:00', 'seed', '2026-06-01 12:00:00', '', '0')",
+        )
+        .await
+        .expect("插入任务时间区间测试行");
+        let (svc, _store, _scheduler) = build_job_service(db).await;
+        let query = || JobQueryDto {
+            page_num: 1,
+            page_size: 10,
+            order_by_column: None,
+            is_asc: None,
+            job_name: Some("b595".to_string()),
+            job_group: None,
+            status: None,
+            begin_time: Some("2026-01-01".to_string()),
+            end_time: Some("2026-12-31".to_string()),
+        };
+
+        let (rows, total) = svc
+            .get_job_page(query(), None)
+            .await
+            .expect("时间筛选任务列表应成功");
+        assert_eq!(total, 1, "仅 2026 年创建的任务命中");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].job.job_id, 9412);
+
+        let exported = svc
+            .export_jobs(query(), None)
+            .await
+            .expect("时间筛选任务导出应成功");
+        assert_eq!(exported.len(), 1, "导出必须与列表同口径");
+        assert_eq!(exported[0].job.job_id, 9412);
+
+        let mut bad = query();
+        bad.begin_time = Some("2026-12-31".to_string());
+        bad.end_time = Some("2026-01-01".to_string());
+        let err = svc
+            .get_job_page(bad, None)
+            .await
+            .expect_err("倒置区间必须 400");
+        assert_eq!(err.code, 400, "倒置时间区间返回 400");
     }
 }
