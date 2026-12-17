@@ -319,6 +319,11 @@ impl DataRuleService {
                     .status
                     .clone()
                     .unwrap_or_else(|| existing.status.clone());
+                // b565：编辑与删除/并发编辑可能同时读写同一行。原实现拿事务内读到
+                // 的快照后无条件按主键覆盖，删除已提交时仍会把规则字段写回已删行并重新
+                // 绑定角色（复活已删规则），或后写者覆盖先行变更。现以 update_time 快照
+                // 做 CAS，并限定 del_flag='0' 与影响行数；落空时区分"已删 404"与"并发改 409"。
+                let snapshot_update_time = existing.update_time;
                 // b463：审计 before 快照必须在 into() 消耗前克隆
                 let before_rule = existing.clone();
                 let mut am: sys_data_rule::ActiveModel = existing.into();
@@ -331,7 +336,37 @@ impl DataRuleService {
                 am.status = Set(next_status);
                 am.update_by = Set(Some(operator.to_string()));
                 am.update_time = Set(Some(now));
-                let updated = am.update(&txn).await?;
+                let mut upd = sys_data_rule::Entity::update_many()
+                    .set(am)
+                    .filter(sys_data_rule::Column::RuleId.eq(id))
+                    .filter(sys_data_rule::Column::DelFlag.eq("0"));
+                upd = match snapshot_update_time {
+                    Some(t) => upd.filter(sys_data_rule::Column::UpdateTime.eq(t)),
+                    None => upd.filter(sys_data_rule::Column::UpdateTime.is_null()),
+                };
+                let changed = upd.exec(&txn).await?;
+                if changed.rows_affected != 1 {
+                    let still_alive = sys_data_rule::Entity::find_by_id(id)
+                        .filter(sys_data_rule::Column::DelFlag.eq("0"))
+                        .one(&txn)
+                        .await?
+                        .is_some();
+                    if !still_alive {
+                        return Err(ServiceError::not_found(&crate::tr!(
+                            "error.dataRule.not_found"
+                        )));
+                    }
+                    return Err(ServiceError::conflict(&crate::tr!(
+                        "error.dataRule.conflict"
+                    )));
+                }
+                let updated = sys_data_rule::Entity::find_by_id(id)
+                    .filter(sys_data_rule::Column::DelFlag.eq("0"))
+                    .one(&txn)
+                    .await?
+                    .ok_or_else(|| {
+                        ServiceError::not_found(&crate::tr!("error.dataRule.not_found"))
+                    })?;
                 // b463：改 rule_value / op / status 都会**改变该角色的数据可见范围**。
                 // after 用 `updated`（库内真值），不得用 dto 拼——dto 可能省略字段，
                 // 拼出来会与库不一致。
@@ -429,28 +464,57 @@ impl DataRuleService {
         operator_user_id: Option<i64>,
         operator_name: Option<&str>,
     ) -> Result<(), ServiceError> {
+        // 事务保证（批次十五）：软删规则与级联清理角色绑定两步写原子化——
+        // 原实现第二步失败会留下"规则已停用但绑定残留"的半应用状态。
+        // b565：读取与软删都放进事务并做 update_time 快照 CAS + del_flag='0' 条件。
+        // 并发双删时第二请求影响行数为 0 ⇒ 回滚本事务（不清绑定/不写第二条 DELETE 审计），
+        // 并发编辑已提交时也因快照不符冲突退出，避免用陈旧 before 快照误记删除内容。
+        use sea_orm::TransactionTrait;
+        let txn = self.db.begin().await?;
         let existing = sys_data_rule::Entity::find_by_id(rule_id)
-            .one(self.db.as_ref())
+            .filter(sys_data_rule::Column::DelFlag.eq("0"))
+            .one(&txn)
             .await?
-            .filter(|r| r.del_flag.as_deref() == Some("0"))
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.dataRule.not_found")))?;
         if operator_tid != 0 && existing.tenant_id != operator_tid {
             return Err(ServiceError::forbidden(&crate::tr!(
                 "error.common.forbidden"
             )));
         }
-        // 事务保证（批次十五）：软删规则与级联清理角色绑定两步写原子化——
-        // 原实现第二步失败会留下"规则已停用但绑定残留"的半应用状态。
-        use sea_orm::TransactionTrait;
-        // b463：审计 before 快照必须在 into() 消耗前克隆
-        let before_rule = existing.clone();
-        let txn = self.db.begin().await?;
+        let snapshot_update_time = existing.update_time;
         let mut am: sys_data_rule::ActiveModel = existing.into();
         am.del_flag = Set(Some("1".into()));
         // b456：软删落删除时刻（回收站/到期清理的唯一依据）
         let removed_at = crate::common::datetime::now_naive();
         am.update_time = Set(Some(removed_at));
-        am.update(&txn).await?;
+        let mut del = sys_data_rule::Entity::update_many()
+            .set(am)
+            .filter(sys_data_rule::Column::RuleId.eq(rule_id))
+            .filter(sys_data_rule::Column::DelFlag.eq("0"));
+        del = match snapshot_update_time {
+            Some(t) => del.filter(sys_data_rule::Column::UpdateTime.eq(t)),
+            None => del.filter(sys_data_rule::Column::UpdateTime.is_null()),
+        };
+        let changed = del.exec(&txn).await?;
+        if changed.rows_affected != 1 {
+            let still_alive = sys_data_rule::Entity::find_by_id(rule_id)
+                .filter(sys_data_rule::Column::DelFlag.eq("0"))
+                .one(&txn)
+                .await?
+                .is_some();
+            if !still_alive {
+                return Err(ServiceError::not_found(&crate::tr!(
+                    "error.dataRule.not_found"
+                )));
+            }
+            return Err(ServiceError::conflict(&crate::tr!(
+                "error.dataRule.conflict"
+            )));
+        }
+        let removed = sys_data_rule::Entity::find_by_id(rule_id)
+            .one(&txn)
+            .await?
+            .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.dataRule.not_found")))?;
         sys_role_data_rule::Entity::delete_many()
             .filter(sys_role_data_rule::Column::RuleId.eq(rule_id))
             .exec(&txn)
@@ -459,9 +523,6 @@ impl DataRuleService {
         // 这是"一次变更让可见范围变大"的动作，必须可归因。
         // DELETE 快照用**软删后**的行（del_flag='1'）：它既是"删掉的那条"的记录，
         // 又保留了规则语义（rule_value/op），复盘时能答出"被删掉的是哪条规则"。
-        let mut removed = before_rule.clone();
-        removed.del_flag = Some("1".into());
-        removed.update_time = Some(removed_at);
         crate::service::sys_audit_change_service::audit_delete(
             &txn,
             "sys_data_rule",
@@ -1071,6 +1132,108 @@ mod tests {
             "数据权限规则写方法必须同事务留痕：\n{}",
             missing.join("\n")
         );
+    }
+
+    /// b565 形状锁：编辑与删除都必须走 update_time 快照 CAS + del_flag='0' + 影响行数校验，
+    /// 防止并发双删重复写 DELETE 审计、编辑把已删规则重新绑定角色或覆盖先行变更。
+    #[test]
+    fn edit_and_remove_guard_affected_rows_and_concurrent_writes() {
+        let raw = include_str!("data_rule_service.rs");
+        let prod = match raw.find("\n#[cfg(test)]\nmod tests {") {
+            Some(i) => &raw[..i],
+            None => raw,
+        };
+        let save_at = prod.find("pub async fn save(").expect("save 必须存在");
+        let save_end = prod[save_at..]
+            .find("\n    async fn ensure_role_ids_tenant_allowed(")
+            .expect("save 边界必须存在")
+            + save_at;
+        let save = &prod[save_at..save_end];
+        assert!(
+            save.contains("let snapshot_update_time = existing.update_time;")
+                && save.contains("UpdateTime.eq(t)")
+                && save.contains("UpdateTime.is_null()"),
+            "编辑必须用 update_time 快照 CAS（含存量 NULL 形态）拦截并发写"
+        );
+        assert!(
+            save.contains("DelFlag.eq(\"0\")")
+                && save.contains("changed.rows_affected != 1")
+                && save.contains("error.dataRule.conflict"),
+            "编辑落库必须限定存活行、校验影响行数并在竞态时返回 409"
+        );
+        assert!(
+            !save.contains("am.update(&txn)"),
+            "禁回退：按主键无条件写会在并发删除后改写已删行并重新绑定角色"
+        );
+        let rem_at = prod.find("pub async fn remove(").expect("remove 必须存在");
+        let rem_end = prod[rem_at..]
+            .find("\n    async fn rules_for_roles(")
+            .expect("remove 边界必须存在")
+            + rem_at;
+        let rem = &prod[rem_at..rem_end];
+        assert!(
+            rem.contains("let snapshot_update_time = existing.update_time;")
+                && rem.contains("UpdateTime.eq(t)")
+                && rem.contains("UpdateTime.is_null()")
+                && rem.contains("DelFlag.eq(\"0\")"),
+            "删除必须在事务内读行并以 update_time 快照 + 存活条件写"
+        );
+        assert!(
+            rem.contains("changed.rows_affected != 1")
+                && rem.contains("error.dataRule.conflict")
+                && rem.contains("error.dataRule.not_found"),
+            "删除影响行数不足必须区分已删 404 与并发改 409，并回滚不写审计"
+        );
+        assert!(
+            !rem.contains("am.update(&txn)"),
+            "禁回退：无条件主键更新会让并发双删各写一条 DELETE 审计"
+        );
+    }
+
+    /// b565 真迁移库回归：并发双删最终只留一条 DELETE 审计，第二次删除返回 404。
+    #[tokio::test]
+    async fn remove_writes_single_delete_audit_under_repeat_delete() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let svc = DataRuleService::new(Arc::new(db.clone()));
+        let id = svc
+            .save(
+                DataRuleDto {
+                    rule_id: None,
+                    rule_name: "b565规则".into(),
+                    table_name: "sys_user".into(),
+                    field_name: "create_by".into(),
+                    op: "eq".into(),
+                    value_type: "fixed".into(),
+                    rule_value: Some("1".into()),
+                    status: Some("0".into()),
+                    role_ids: None,
+                },
+                0,
+                "b565_tester",
+            )
+            .await
+            .expect("新建规则");
+        svc.remove(id, 0, None, Some("b565_tester"))
+            .await
+            .expect("首次删除成功");
+        let second = svc
+            .remove(id, 0, None, Some("b565_tester"))
+            .await
+            .expect_err("重复删除必须 404");
+        assert_eq!(second.code, 404, "重复删除不得静默成功");
+        let deletes = crate::entity::sys_audit_change::Entity::find()
+            .filter(crate::entity::sys_audit_change::Column::TableName.eq("sys_data_rule"))
+            .filter(crate::entity::sys_audit_change::Column::RowPk.eq(id.to_string()))
+            .filter(
+                crate::entity::sys_audit_change::Column::Action
+                    .eq(crate::service::sys_audit_change_service::ACTION_DELETE),
+            )
+            .count(&db)
+            .await
+            .expect("统计 DELETE 审计");
+        assert_eq!(deletes, 1, "一条规则只能留下一条 DELETE 审计");
     }
 
     /// b463 反向断言：数据权限规则的**语义字段不得脱敏**。

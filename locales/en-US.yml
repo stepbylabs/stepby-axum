@@ -830,6 +830,7 @@ error:
     in_requires_fixed_or_dept_children: "in operator only supports fixed or current_dept_children value types"
     value_too_long: "Rule value is too long (max 500 chars)"
     too_many_roles: "Too many bound roles (max %{max})"
+    conflict: "The rule was modified or deleted by another operation; please refresh and retry"
     not_found: "Rule not found"
 
 msg:

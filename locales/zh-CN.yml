@@ -829,6 +829,7 @@ error:
     in_requires_fixed_or_dept_children: "in 操作符仅支持 fixed 或 current_dept_children 值类型"
     value_too_long: "规则值过长（上限 500 字）"
     too_many_roles: "绑定角色数超过上限（最多 %{max} 个）"
+    conflict: "规则已被其他操作修改或删除，请刷新后重试"
     not_found: "规则不存在"
 
 msg:
