@@ -641,6 +641,9 @@ impl SysAlertService {
         Self::validate_enabled(&dto.enabled)?;
 
         let existed = self.get_by_id(dto.id).await?;
+        // b562：日志必须记录切换后的目标状态；原先日志里打印 existed.enabled（旧值），
+        // 停用操作会留下 "enabled=1" 的相反排障线索。
+        let next_enabled = dto.enabled.clone();
         let am = AlertRuleActiveModel {
             id: Set(existed.id),
             enabled: Set(Some(dto.enabled)),
@@ -669,7 +672,7 @@ impl SysAlertService {
         tracing::info!(
             "切换告警规则状态 id={} enabled={} operator={}",
             existed.id,
-            existed.enabled.as_deref().unwrap_or(""),
+            next_enabled,
             operator
         );
         Ok(())
@@ -2024,6 +2027,29 @@ mod tests {
         assert!(
             !body.contains("created_at: Set("),
             "编辑不得回写 created_at（首建时点归创建路径所有）"
+        );
+    }
+
+    /// b562：启停日志必须打印切换后的目标状态，不能打印 existed.enabled 旧值。
+    #[test]
+    fn change_enabled_logs_target_state_not_old_state() {
+        let src = include_str!("sys_alert_service.rs");
+        let start = src
+            .find("pub async fn change_enabled(")
+            .expect("change_enabled 必须存在");
+        let end = src[start..]
+            .find("pub async fn remove(")
+            .expect("change_enabled 与 remove 的边界必须存在")
+            + start;
+        let body = &src[start..end];
+        assert!(
+            body.contains("let next_enabled = dto.enabled.clone();"),
+            "必须在移动 dto.enabled 前保存目标状态供日志使用"
+        );
+        assert!(body.contains("next_enabled,"), "日志必须输出 next_enabled");
+        assert!(
+            !body.contains("existed.enabled.as_deref()"),
+            "日志不得再打印 existed.enabled 旧值"
         );
     }
 

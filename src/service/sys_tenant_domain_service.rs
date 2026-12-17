@@ -801,15 +801,30 @@ impl SysTenantDomainService {
                 "DNS TXT 已匹配，但该域名已被并发验证通过（不重复签发证书）"
             );
         }
+        // b562：并发 CAS 未命中时，本地 new_status 只是本次观察到的结果，库里真实状态
+        // 已是并发赢家写入的 `'1'`。旧响应直接回传 new_status/now，出现"库里已验证、
+        // 本次失败请求却告诉用户 verifyStatus=2 / verified=false"的自相矛盾结果。
+        // 提交后重读实际行，响应以持久化状态为准；行被并发删除时回退到本次计算结果。
+        let persisted = self.domain_repo.find_by_id(domain_id).await?;
+        let fallback_verified_at = if matched { Some(now) } else { None };
+        let (verified, verify_status, verified_at) = match persisted.as_ref() {
+            Some(row) => verification_outcome(
+                row.verify_status.as_deref(),
+                row.verified_at,
+                new_status,
+                fallback_verified_at,
+            ),
+            None => verification_outcome(None, None, new_status, fallback_verified_at),
+        };
         Ok(TenantDomainVerifyVo {
             domain_id,
             tenant_id: model.tenant_id,
             domain: model.domain.clone(),
-            verified: matched,
-            verify_status: new_status.to_string(),
+            verified,
+            verify_status,
             txt_record,
             txt_value: Some(token),
-            verified_at: if matched { Some(now) } else { None },
+            verified_at,
         })
     }
 
@@ -961,30 +976,53 @@ impl SysTenantDomainService {
         }
 
         let now = now_naive();
-        let mut am: DomainActiveModel = model.clone().into();
-        am.status = Set(Some(status.to_string()));
-        am.update_by = Set(Some(operator.to_string()));
-        am.update_time = Set(Some(now));
+        let domain_id = dto.domain_id;
+        let next_status = status.to_string();
+        let target_tid = model.tenant_id;
+        let domain_for_cache = model.domain.clone();
 
         // b459：启停直接决定该域名是否参与 host→tid 解析（停用 = 这条登录入口关掉），
         // 与业务写同事务留痕；审计失败则整体回滚，不留"改了但查不到"的状态。
+        // b562：事务内重读 + 只写状态列——原先用事务外读到的整行 ActiveModel 覆盖写，
+        // 并发 verify/set_primary 刚写入的 verify_status/is_primary/remark 等会被旧快照打回。
         let db = self.domain_repo.base().db().clone();
         let repo = self.domain_repo.clone();
-        let before = model.clone();
         let operator_owned = operator.to_string();
         db.transaction::<_, (), ServiceError>(|txn| {
             let repo = repo.clone();
-            let am = am.clone();
-            let before = before.clone();
             let operator_owned = operator_owned.clone();
+            let next_status = next_status.clone();
             Box::pin(async move {
-                let updated = repo.base().update_conn(txn, am).await?;
+                let before = SysTenantDomain::find()
+                    .filter(DomainColumn::DomainId.eq(domain_id))
+                    .filter(DomainColumn::DelFlag.eq("0"))
+                    .one(txn)
+                    .await?
+                    .ok_or_else(|| {
+                        ServiceError::not_found(&crate::tr!("error.tenant.domain_not_found"))
+                    })?;
+                let am = DomainActiveModel {
+                    domain_id: Set(before.domain_id),
+                    status: Set(Some(next_status)),
+                    update_by: Set(Some(operator_owned.clone())),
+                    update_time: Set(Some(now)),
+                    ..Default::default()
+                };
+                repo.base().update_conn(txn, am).await?;
+                let after = SysTenantDomain::find()
+                    .filter(DomainColumn::DomainId.eq(domain_id))
+                    .filter(DomainColumn::DelFlag.eq("0"))
+                    .one(txn)
+                    .await?
+                    .ok_or_else(|| {
+                        ServiceError::not_found(&crate::tr!("error.tenant.domain_not_found"))
+                    })?;
                 crate::service::sys_audit_change_service::audit_update(
                     txn,
                     "sys_tenant_domain",
-                    &updated.domain_id.to_string(),
+                    &after.domain_id.to_string(),
                     &before,
-                    &updated,
+                    &after,
                     None,
                     Some(operator_owned.as_str()),
                 )
@@ -1001,8 +1039,8 @@ impl SysTenantDomainService {
             }
         })?;
 
-        self.invalidate_domain_cache(&model.domain).await;
-        Ok(model.tenant_id)
+        self.invalidate_domain_cache(&domain_for_cache).await;
+        Ok(target_tid)
     }
 
     /// 删除域名绑定（软删；host 缓存失效）；返回目标租户 ID（审计）
@@ -1042,8 +1080,16 @@ impl SysTenantDomainService {
             let operator_owned = operator_owned.clone();
             let freed_owned = freed_owned.clone();
             Box::pin(async move {
-                repo.soft_delete_conn(txn, domain_id, &operator_owned, &freed_owned)
+                let affected = repo
+                    .soft_delete_conn(txn, domain_id, &operator_owned, &freed_owned)
                     .await?;
+                if affected == 0 {
+                    // b562：并发重复删除时 affected=0 ⇒ 本次没有改到任何行，
+                    // 不写第二条 DELETE 审计（与 data_rule/domain 同口径）。
+                    return Err(ServiceError::not_found(&crate::tr!(
+                        "error.tenant.domain_not_found"
+                    )));
+                }
                 crate::service::sys_audit_change_service::audit_delete(
                     txn,
                     "sys_tenant_domain",
@@ -1173,6 +1219,27 @@ fn to_vo(model: &DomainModel, name_map: &HashMap<i64, String>) -> TenantDomainVo
         update_time: model.update_time,
         remark: model.remark.clone(),
     }
+}
+
+/// 由持久化行推导验证响应三元组（b562）。
+///
+/// CAS 未命中（affected=0）说明并发赢家已经写入了最终状态：响应必须以重读到的
+/// `verify_status`/`verified_at` 为准，不能回传本次请求计算出的 `fallback_*`。
+/// 行已不存在时调用方传 `persisted_status=None`，回退到本次计算结果。
+fn verification_outcome(
+    persisted_status: Option<&str>,
+    persisted_verified_at: Option<NaiveDateTime>,
+    fallback_status: &str,
+    fallback_verified_at: Option<NaiveDateTime>,
+) -> (bool, String, Option<NaiveDateTime>) {
+    let status = persisted_status.unwrap_or(fallback_status).to_string();
+    let verified = status == "1";
+    let verified_at = if verified {
+        persisted_verified_at.or(fallback_verified_at)
+    } else {
+        None
+    };
+    (verified, status, verified_at)
 }
 
 /// 域名规范化：小写、去端口、去结尾点
@@ -1309,6 +1376,70 @@ mod tests {
         let err = ensure_tenant_write_allowed(DomainScope::Tenant(5), 5, DOMAIN_TYPE_SUBDOMAIN)
             .expect_err("租户自助不得新增子域名");
         assert_eq!(err.code, 400);
+    }
+
+    /// b562：CAS 未命中时响应必须回读持久化赢家状态，不能回传本次请求的过期结论。
+    #[test]
+    fn verification_outcome_prefers_persisted_state() {
+        let winner_at = NaiveDateTime::parse_from_str("2026-12-17 08:00:00", "%Y-%m-%d %H:%M:%S")
+            .expect("固定时间可解析");
+        // 并发验证已成功：本次 DNS 失败（fallback_status='2'）仍应返回 1/已验证/原时间
+        let (verified, status, at) = verification_outcome(Some("1"), Some(winner_at), "2", None);
+        assert!(verified, "持久化状态为 1 时 verified 必须为 true");
+        assert_eq!(status, "1");
+        assert_eq!(
+            at,
+            Some(winner_at),
+            "verifiedAt 必须用持久化时间而非本次时间"
+        );
+        // 持久化状态为验证失败：即使本次 DNS 通过（fallback='1'）也以库内为准
+        let (verified, status, at) = verification_outcome(Some("2"), None, "1", Some(winner_at));
+        assert!(!verified);
+        assert_eq!(status, "2");
+        assert_eq!(at, None);
+        // 行被并发删除：回退到本次计算结果
+        let (verified, status, at) = verification_outcome(None, None, "1", Some(winner_at));
+        assert!(verified);
+        assert_eq!(status, "1");
+        assert_eq!(at, Some(winner_at));
+    }
+
+    /// b562：启停必须事务内重读 + 只写状态列（避免整行旧快照覆盖并发验证/设主结果）；
+    /// 删除 affected=0 时不得写第二条审计。
+    #[test]
+    fn status_and_remove_guard_concurrent_writes() {
+        let src = include_str!("sys_tenant_domain_service.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = prod
+            .find("pub async fn change_status(")
+            .expect("change_status 必须存在");
+        let remove_at = prod[start..]
+            .find("pub async fn remove(")
+            .expect("remove 必须存在")
+            + start;
+        let status_body = &prod[start..remove_at];
+        assert!(
+            status_body.contains("DomainActiveModel {")
+                && status_body.contains("..Default::default()"),
+            "启停必须使用部分列 ActiveModel，禁止整行回写旧快照"
+        );
+        assert!(
+            !status_body.contains("model.clone().into()"),
+            "启停不得把事务外 model 整行转 ActiveModel"
+        );
+        assert!(
+            status_body.contains("SysTenantDomain::find()"),
+            "启停必须在事务内重读 before/after"
+        );
+        let remove_end = prod[remove_at..]
+            .find("// ---------- host→tid 解析")
+            .expect("remove 与解析段边界必须存在")
+            + remove_at;
+        let remove_body = &prod[remove_at..remove_end];
+        assert!(
+            remove_body.contains("if affected == 0"),
+            "删除 affected=0 必须显式拦截，禁止重复写审计"
+        );
     }
 
     #[test]
