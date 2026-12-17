@@ -33,10 +33,22 @@ pub(crate) const MAX_BATCH_DOWNLOAD_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Debug, Deserialize, IntoParams)]
 #[serde(rename_all = "camelCase")]
 pub struct FileListQuery {
-    /// 文件名前缀（模糊查询）
+    /// 文件名（模糊查询）
     pub file_name: Option<String>,
     /// 扩展名（如 jpg/png/pdf）
     pub ext: Option<String>,
+    /// 排序字段（支持 fileName / fileSize / lastModified；未命中回退 modifiedTime DESC）
+    #[serde(default)]
+    pub order_by_column: Option<String>,
+    /// 排序方向 asc / ascending / desc / descending（缺省 desc）
+    #[serde(default)]
+    pub is_asc: Option<String>,
+    /// 开始时间（兼容前端 addDateRange 嵌套格式 `params[beginTime]`）
+    #[serde(alias = "params[beginTime]", default)]
+    pub begin_time: Option<String>,
+    /// 结束时间（兼容前端 addDateRange 嵌套格式 `params[endTime]`）
+    #[serde(alias = "params[endTime]", default)]
+    pub end_time: Option<String>,
     /// 页码
     #[serde(default = "default_page")]
     pub page_num: u64,
@@ -138,6 +150,92 @@ fn build_zip_archive(entries: Vec<(String, Vec<u8>)>) -> Result<Vec<u8>, String>
     Ok(buf)
 }
 
+/// 文件列表允许排序的字段白名单。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileSortField {
+    ModifiedTime,
+    FileName,
+    FileSize,
+}
+
+/// 解析文件列表排序：列名走 `common::sort::camel_to_snake` 归一后命中白名单，
+/// 未命中或缺失时整组回退默认 `modifiedTime DESC`（不会保留前端单边 isAsc）。
+fn resolve_file_sort(order_by_column: Option<&str>, is_asc: Option<&str>) -> (FileSortField, bool) {
+    let field = order_by_column.and_then(|prop| {
+        match crate::common::sort::camel_to_snake(prop.trim()).as_str() {
+            "file_name" => Some(FileSortField::FileName),
+            "file_size" => Some(FileSortField::FileSize),
+            "last_modified" | "modified_time" | "modified" => Some(FileSortField::ModifiedTime),
+            _ => None,
+        }
+    });
+    match field {
+        Some(field) => {
+            let ascending = matches!(
+                crate::common::sort::parse_direction(is_asc),
+                sea_orm::Order::Asc
+            );
+            (field, ascending)
+        }
+        None => (FileSortField::ModifiedTime, false),
+    }
+}
+
+/// 修改时间区间判定：列表按秒级 epoch 比较；未知时间（None）在启用时间筛选时
+/// 不冒充任意区间命中，未启用筛选时正常保留。
+fn file_matches_time_range(
+    modified_secs: Option<i64>,
+    begin_ts: Option<i64>,
+    end_ts: Option<i64>,
+) -> bool {
+    if begin_ts.is_none() && end_ts.is_none() {
+        return true;
+    }
+    let Some(secs) = modified_secs else {
+        return false;
+    };
+    begin_ts.is_none_or(|begin| secs >= begin) && end_ts.is_none_or(|end| secs <= end)
+}
+
+/// 文件名次级排序：大小写不敏感优先、原文兜底，保证同值行跨请求稳定。
+fn compare_file_name(a: &str, b: &str) -> std::cmp::Ordering {
+    a.to_lowercase()
+        .cmp(&b.to_lowercase())
+        .then_with(|| a.cmp(b))
+}
+
+/// 在内存中对文件列表排序（与 `sort.rs` 同一白名单/方向约定）。
+///
+/// - 修改时间排序时 None 恒排最后，不因升序/降序翻转；
+/// - 主排序键相同后按文件名升序兜底，稳定分页边界。
+fn sort_files(files: &mut [(Option<i64>, FileInfo)], field: FileSortField, ascending: bool) {
+    files.sort_by(|(modified_a, a), (modified_b, b)| {
+        let primary = match field {
+            FileSortField::ModifiedTime => match (modified_a, modified_b) {
+                (Some(x), Some(y)) => {
+                    if ascending {
+                        x.cmp(y)
+                    } else {
+                        y.cmp(x)
+                    }
+                }
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            },
+            FileSortField::FileName => {
+                let ord = compare_file_name(&a.file_name, &b.file_name);
+                if ascending { ord } else { ord.reverse() }
+            }
+            FileSortField::FileSize => {
+                let ord = a.file_size.cmp(&b.file_size);
+                if ascending { ord } else { ord.reverse() }
+            }
+        };
+        primary.then_with(|| compare_file_name(&a.file_name, &b.file_name))
+    });
+}
+
 // ==================== Handler ====================
 
 /// GET /system/file/list
@@ -162,6 +260,16 @@ pub async fn list(
     // 负责）：此前本处用 `clamp(1, 10_000)` 手挡 `(page_num-1)*page_size` 的 u64 乘法溢出，
     // 那只是把同一条不变式复制了一份到这里。
     let (offset, page_size) = crate::common::page::page_args(params.page_num, params.page_size);
+
+    // 时间区间统一走 common::datetime::parse_query_range：空白当缺省，格式非法/区间倒置 400。
+    let time_range = crate::common::datetime::parse_query_range(
+        params.begin_time.as_deref(),
+        params.end_time.as_deref(),
+    )?;
+    let begin_ts = time_range.begin.map(|dt| dt.and_utc().timestamp());
+    let end_ts = time_range.end.map(|dt| dt.and_utc().timestamp());
+    let (sort_field, sort_ascending) =
+        resolve_file_sort(params.order_by_column.as_deref(), params.is_asc.as_deref());
 
     // 统一走存储后端列举（local 读目录 / s3 ListObjectsV2），URL 由后端生成；
     // 目录带操作者租户维度，仅可见本租户文件。
@@ -202,6 +310,10 @@ pub async fn list(
         {
             continue;
         }
+        // 筛选：修改时间区间（未知时间在启用时间筛选时不命中）
+        if !file_matches_time_range(obj.modified_secs, begin_ts, end_ts) {
+            continue;
+        }
 
         // b284：`modified_secs` 为 `None`（S3 兼容存储未给 LastModified）时显示 `-`，
         // 旧实现写死 0 ⇒ 全部显示 `1970-01-01`，用户以为文件是 1970 年上传的
@@ -229,13 +341,8 @@ pub async fn list(
         ));
     }
 
-    // 按修改时间倒序；未知时间排最后（`None` 与任何 `Some` 比较都判为"更旧"）
-    files.sort_by(|a, b| match (a.0, b.0) {
-        (Some(x), Some(y)) => y.cmp(&x),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    });
+    // 表头排序：白名单列 + 方向；默认修改时间倒序、未知时间排最后
+    sort_files(&mut files, sort_field, sort_ascending);
     let total = files.len() as u64;
     // 内存切片：`offset` 已由单一事实源饱和到 `i64::MAX`，这里只需保证区间合法
     // （深到不存在的页 ⇒ start==end==len ⇒ drain 返回空集，与 DB 分页语义一致）
@@ -519,6 +626,124 @@ mod tests {
             file_names: vec!["a.txt".to_string(); MAX_BATCH_DOWNLOAD_FILES + 1],
         };
         assert!(over.validate().is_err(), "超过 100 个文件名应被拒绝");
+    }
+
+    #[test]
+    fn resolve_file_sort_hits_whitelist_and_falls_back() {
+        assert_eq!(
+            resolve_file_sort(Some("fileSize"), Some("asc")),
+            (FileSortField::FileSize, true)
+        );
+        assert_eq!(
+            resolve_file_sort(Some("fileName"), Some("descending")),
+            (FileSortField::FileName, false)
+        );
+        assert_eq!(
+            resolve_file_sort(Some("lastModified"), Some("ASCENDING")),
+            (FileSortField::ModifiedTime, true)
+        );
+        // 未命中白名单：列与方向整组回退默认 modifiedTime DESC
+        assert_eq!(
+            resolve_file_sort(Some("createdAt"), Some("asc")),
+            (FileSortField::ModifiedTime, false)
+        );
+        assert_eq!(
+            resolve_file_sort(None, Some("asc")),
+            (FileSortField::ModifiedTime, false)
+        );
+    }
+
+    #[test]
+    fn file_matches_time_range_handles_unknown_and_bounds() {
+        assert!(file_matches_time_range(None, None, None));
+        assert!(file_matches_time_range(Some(150), None, None));
+        assert!(file_matches_time_range(Some(100), Some(100), Some(200)));
+        assert!(file_matches_time_range(Some(150), Some(100), Some(200)));
+        assert!(file_matches_time_range(Some(200), Some(100), Some(200)));
+        assert!(!file_matches_time_range(Some(99), Some(100), Some(200)));
+        assert!(!file_matches_time_range(Some(201), Some(100), Some(200)));
+        // 启用时间筛选时未知修改时间不冒充命中；只有下界/只有上界各自生效
+        assert!(!file_matches_time_range(None, Some(100), None));
+        assert!(!file_matches_time_range(None, None, Some(200)));
+        assert!(file_matches_time_range(Some(250), Some(200), None));
+        assert!(file_matches_time_range(Some(50), None, Some(100)));
+    }
+
+    fn test_entry(name: &str, size: u64, modified: Option<i64>) -> (Option<i64>, FileInfo) {
+        (
+            modified,
+            FileInfo {
+                file_name: name.to_string(),
+                file_size: size,
+                file_size_str: human_bytes(size),
+                ext: "txt".to_string(),
+                url: format!("/files/{name}"),
+                last_modified: modified
+                    .map(|secs| secs.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+            },
+        )
+    }
+
+    fn names_of(files: &[(Option<i64>, FileInfo)]) -> Vec<&str> {
+        files
+            .iter()
+            .map(|(_, info)| info.file_name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn sort_files_orders_by_whitelist_fields_with_stable_tie_break() {
+        let mut by_time = vec![
+            test_entry("b.txt", 20, Some(100)),
+            test_entry("a.txt", 10, Some(100)),
+            test_entry("unknown.txt", 30, None),
+            test_entry("new.txt", 40, Some(300)),
+            test_entry("old.txt", 5, Some(50)),
+        ];
+        sort_files(&mut by_time, FileSortField::ModifiedTime, false);
+        assert_eq!(
+            names_of(&by_time),
+            vec!["new.txt", "a.txt", "b.txt", "old.txt", "unknown.txt"]
+        );
+        sort_files(&mut by_time, FileSortField::ModifiedTime, true);
+        assert_eq!(
+            names_of(&by_time),
+            vec!["old.txt", "a.txt", "b.txt", "new.txt", "unknown.txt"]
+        );
+
+        let mut by_size = vec![
+            test_entry("b.txt", 20, Some(1)),
+            test_entry("a.txt", 20, Some(2)),
+            test_entry("small.txt", 10, Some(3)),
+            test_entry("large.txt", 30, Some(4)),
+        ];
+        sort_files(&mut by_size, FileSortField::FileSize, true);
+        assert_eq!(
+            names_of(&by_size),
+            vec!["small.txt", "a.txt", "b.txt", "large.txt"]
+        );
+        sort_files(&mut by_size, FileSortField::FileSize, false);
+        assert_eq!(
+            names_of(&by_size),
+            vec!["large.txt", "a.txt", "b.txt", "small.txt"]
+        );
+
+        let mut by_name = vec![
+            test_entry("Beta.txt", 1, Some(1)),
+            test_entry("alpha.txt", 1, Some(1)),
+            test_entry("Gamma.txt", 1, Some(1)),
+        ];
+        sort_files(&mut by_name, FileSortField::FileName, true);
+        assert_eq!(
+            names_of(&by_name),
+            vec!["alpha.txt", "Beta.txt", "Gamma.txt"]
+        );
+        sort_files(&mut by_name, FileSortField::FileName, false);
+        assert_eq!(
+            names_of(&by_name),
+            vec!["Gamma.txt", "Beta.txt", "alpha.txt"]
+        );
     }
 
     #[test]
