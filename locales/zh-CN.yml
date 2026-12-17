@@ -670,6 +670,7 @@ error:
     tail_failed: 读取日志文件失败
   msg:
     channel_not_found: 消息渠道不存在
+    channel_conflict: 消息渠道已被其他操作修改或删除，请刷新后重试
     channel_disabled: 消息渠道已停用，不可使用
     channel_code_duplicate: 消息渠道编码已存在
     channel_type_invalid: "消息渠道类型无效: %{channel_type}（支持: email/sms/site/wecom_robot/dingtalk_robot）"
@@ -685,6 +686,7 @@ error:
     config_json_invalid: 渠道配置 JSON 无效
     mail_disabled: 邮件服务未启用，无法发送邮件
     template_not_found: 消息模板不存在
+    template_conflict: 消息模板已被其他操作修改或删除，请刷新后重试
     template_in_use_by_alert: "消息模板「%{template_name}」正被告警规则「%{rule_name}」引用，无法删除"
     template_channel_locked_by_alert: "消息模板「%{template_name}」正被告警规则「%{rule_name}」引用，不能更换所属渠道"
     template_disabled: 消息模板已停用，不可使用

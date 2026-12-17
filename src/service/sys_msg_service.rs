@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use garde::Validate;
-use sea_orm::{DatabaseConnection, EntityTrait, Set, TransactionTrait};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait};
 use serde::Deserialize;
 use utoipa::{IntoParams, ToSchema};
 
@@ -774,6 +774,46 @@ impl SysMsgService {
         Ok(ChannelVo::from_model(&model))
     }
 
+    /// b577：仅当 `update_time` 快照一致且行未删时更新渠道（显式列 CAS）。
+    async fn update_channel_if_snapshot_unchanged<C: sea_orm::ConnectionTrait>(
+        conn: &C,
+        channel_id: i64,
+        snapshot_update_time: Option<chrono::NaiveDateTime>,
+        am: SysMsgChannelActiveModel,
+    ) -> Result<u64, ServiceError> {
+        use sea_orm::{ColumnTrait, QueryFilter};
+        let mut upd = crate::entity::sys_msg_channel::Entity::update_many()
+            .set(am)
+            .filter(ChannelColumn::ChannelId.eq(channel_id))
+            .filter(ChannelColumn::DelFlag.eq("0"));
+        upd = match snapshot_update_time {
+            Some(t) => upd.filter(ChannelColumn::UpdateTime.eq(t)),
+            None => upd.filter(ChannelColumn::UpdateTime.is_null()),
+        };
+        let res = upd.exec(conn).await?;
+        Ok(res.rows_affected)
+    }
+
+    /// b577：仅当 `update_time` 快照一致且行未删时更新模板（显式列 CAS）。
+    async fn update_template_if_snapshot_unchanged<C: sea_orm::ConnectionTrait>(
+        conn: &C,
+        template_id: i64,
+        snapshot_update_time: Option<chrono::NaiveDateTime>,
+        am: SysMsgTemplateActiveModel,
+    ) -> Result<u64, ServiceError> {
+        use sea_orm::{ColumnTrait, QueryFilter};
+        let mut upd = crate::entity::sys_msg_template::Entity::update_many()
+            .set(am)
+            .filter(TemplateColumn::TemplateId.eq(template_id))
+            .filter(TemplateColumn::DelFlag.eq("0"));
+        upd = match snapshot_update_time {
+            Some(t) => upd.filter(TemplateColumn::UpdateTime.eq(t)),
+            None => upd.filter(TemplateColumn::UpdateTime.is_null()),
+        };
+        let res = upd.exec(conn).await?;
+        Ok(res.rows_affected)
+    }
+
     /// 修改消息渠道
     pub async fn edit_channel(
         &self,
@@ -790,7 +830,10 @@ impl SysMsgService {
         // 显式清空声明（批次 4）：白名单校验 + 与提交值冲突检测（400），缺省为空集
         let clears = crate::common::clear_fields::resolve(&dto)?;
 
-        let existing = self.get_channel_by_id(dto.channel_id, operator_tid).await?;
+        // b577：一次读取 Model，租户校验与部分更新快照共用同一行。
+        let existing = self
+            .get_channel_model_by_id(dto.channel_id, operator_tid)
+            .await?;
         // 唯一编码校验（排除自身）
         if existing.channel_code != dto.channel_code
             && self.channel_repo.exists_by_code(&dto.channel_code).await?
@@ -800,11 +843,7 @@ impl SysMsgService {
             )));
         }
 
-        // 部分更新语义快照（existing Model 随即被 `into()` 转移）：未传字段保持现值
-        let existing = self
-            .get_channel_model_by_id(dto.channel_id, operator_tid)
-            .await?;
-        // b336：改名级联的判据必须在 `into()` 转移前取好——模板按 **channel_code** 引用
+        // b336：改名级联的判据必须取改名前快照——模板按 **channel_code** 引用
         // 渠道（`sys_msg_template.channel_code`），改码不级联则模板指向一个不存在的编码，
         // 发送时按码查渠道得到 `channel_not_found`（通知静默丢失、无归因）。
         // 租户维度取**行的归属租户**（不是操作者）：模板与渠道同租户才可能互相引用。
@@ -813,12 +852,22 @@ impl SysMsgService {
         let row_tenant_id = existing.tenant_id;
         let existing_status = existing.status.clone();
         let existing_remark = existing.remark.clone();
-        // b465：审计 before 快照必须在 into() 消耗前克隆
-        let before_channel = existing.clone();
-        let mut am: SysMsgChannelActiveModel = existing.into();
-        am.channel_name = Set(dto.channel_name);
-        am.channel_code = Set(dto.channel_code);
-        am.channel_type = Set(dto.channel_type);
+        // b577：CAS 快照与审计 before 快照都取本次读取的行。
+        let snapshot_update_time = existing.update_time;
+        let before_channel = existing;
+        // status 未传时保持现值，避免渠道被静默置 NULL 失效
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
+        let write_now = crate::common::datetime::now_naive();
+        let mut am = SysMsgChannelActiveModel {
+            channel_name: Set(dto.channel_name),
+            channel_code: Set(dto.channel_code),
+            channel_type: Set(dto.channel_type),
+            status: Set(dto.status.or(existing_status)),
+            remark: Set(dto.remark.or(existing_remark)),
+            update_by: Set(Some(operator.to_string())),
+            update_time: Set(Some(write_now)),
+            ..Default::default()
+        };
         // G-14：config_json 走 EncryptedString 列类型，Set 转换时自动加密。
         // **部分更新语义（2026-09-26 缺陷修复）**：仅当显式传入非空配置时才覆盖，
         // 否则保持现值——避免"只改名称"的 PUT 把已加密的渠道配置/密钥擦除为 NULL。
@@ -830,30 +879,51 @@ impl SysMsgService {
         if crate::common::clear_fields::is_cleared(&clears, "configJson") {
             am.config_json = Set(None);
         }
-        // status 未传时保持现值，避免渠道被静默置 NULL 失效
-        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
-        am.status = Set(dto.status.or(existing_status));
-        am.remark = Set(dto.remark.or(existing_remark));
-        am.update_by = Set(Some(operator.to_string()));
-        am.update_time = Set(Some(crate::common::datetime::now_naive()));
 
         // b336：渠道行更新与模板改码级联**同一事务**——要么渠道和引用它的模板一起换码，
         // 要么都不动。分两次写会出现"渠道改了、模板还指旧码"的中间断面（正是本缺陷的成因）。
-        let channel_repo = self.channel_repo.clone();
         let operator_owned = operator.to_string();
+        let channel_id = dto.channel_id;
         let model = self
             .channel_repo
             .base()
             .db()
-            .transaction::<_, SysMsgChannelModel, sea_orm::DbErr>(|txn| {
-                let channel_repo = channel_repo.clone();
+            .transaction::<_, SysMsgChannelModel, ServiceError>(|txn| {
                 let operator_owned = operator_owned.clone();
                 let old_code = old_code.clone();
                 let new_code = new_code.clone();
                 let before_channel = before_channel.clone();
                 let operator_for_audit = operator_owned.clone();
                 Box::pin(async move {
-                    let model = channel_repo.base().update_conn(txn, am).await?;
+                    let changed = Self::update_channel_if_snapshot_unchanged(
+                        txn,
+                        channel_id,
+                        snapshot_update_time,
+                        am,
+                    )
+                    .await?;
+                    if changed != 1 {
+                        let alive = crate::entity::sys_msg_channel::Entity::find_by_id(channel_id)
+                            .filter(ChannelColumn::DelFlag.eq("0"))
+                            .one(txn)
+                            .await?
+                            .is_some();
+                        if alive {
+                            return Err(ServiceError::bad_request(&crate::tr!(
+                                "error.msg.channel_conflict"
+                            )));
+                        }
+                        return Err(ServiceError::not_found(&crate::tr!(
+                            "error.msg.channel_not_found"
+                        )));
+                    }
+                    let model = crate::entity::sys_msg_channel::Entity::find_by_id(channel_id)
+                        .filter(ChannelColumn::DelFlag.eq("0"))
+                        .one(txn)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.msg.channel_not_found"))
+                        })?;
                     // b465：改 config_json（SMTP 主机/短信网关/凭据）会改变
                     // 「系统通知经过谁」——这是把内部信息送到外部的路径。
                     // 该列本身是 EncryptedString ⇒ after 快照拿到的是**密文**：
@@ -884,7 +954,13 @@ impl SysMsgService {
                 })
             })
             .await
-            .map_err(ServiceError::from)?;
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!(error = %db_err, "消息渠道更新事务连接错误");
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })?;
         Ok(ChannelVo::from_model(&model))
     }
 
@@ -1355,35 +1431,66 @@ impl SysMsgService {
             None => existing_cloud_code,
             Some(raw) => Self::normalized_cloud_code(Some(raw)),
         };
-        // b466：审计 before 快照必须在 into() 消耗前克隆
-        let before_template = existing.clone();
-        let mut am: SysMsgTemplateActiveModel = existing.into();
-        am.template_name = Set(dto.template_name);
-        am.template_code = Set(dto.template_code);
-        am.channel_code = Set(channel_code);
-        am.template_subject = Set(dto.template_subject);
-        am.template_content = Set(dto.template_content);
-        am.sms_template_code = Set(cloud_code_patch);
+        // b577：CAS 快照与审计 before 快照都取本次读取的行。
+        let snapshot_update_time = existing.update_time;
+        let before_template = existing;
         crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
-        am.status = Set(dto.status.or(existing_status));
-        am.remark = Set(dto.remark.or(existing_remark));
-        am.update_by = Set(Some(operator.to_string()));
-        am.update_time = Set(Some(crate::common::datetime::now_naive()));
+        let am = SysMsgTemplateActiveModel {
+            template_name: Set(dto.template_name),
+            template_code: Set(dto.template_code),
+            channel_code: Set(channel_code),
+            template_subject: Set(dto.template_subject),
+            template_content: Set(dto.template_content),
+            sms_template_code: Set(cloud_code_patch),
+            status: Set(dto.status.or(existing_status)),
+            remark: Set(dto.remark.or(existing_remark)),
+            update_by: Set(Some(operator.to_string())),
+            update_time: Set(Some(crate::common::datetime::now_naive())),
+            ..Default::default()
+        };
 
         // b466：改正文 = 改掉系统对用户说的话（可制造钓鱼通知）；改 channel_code =
         // 换投递方式（例如从站内信改成短信 ⇒ 产生真实费用/暴露手机号）。必须留痕。
-        // 新增事务（原实现直接 update，无事务）。
+        // b577：CAS + 重读 + 审计同事务；落败区分「已删 404」与「被并发修改 400」。
         let db = self.template_repo.base().db().clone();
-        let repo = self.template_repo.clone();
         let operator_owned = operator.to_string();
+        let template_id = dto.template_id;
         let model = db
             .transaction::<_, SysMsgTemplateModel, ServiceError>(|txn| {
-                let repo = repo.clone();
                 let am = am.clone();
                 let before = before_template.clone();
                 let operator_owned = operator_owned.clone();
                 Box::pin(async move {
-                    let saved = repo.base().update_conn(txn, am).await?;
+                    let changed = Self::update_template_if_snapshot_unchanged(
+                        txn,
+                        template_id,
+                        snapshot_update_time,
+                        am,
+                    )
+                    .await?;
+                    if changed != 1 {
+                        let alive =
+                            crate::entity::sys_msg_template::Entity::find_by_id(template_id)
+                                .filter(TemplateColumn::DelFlag.eq("0"))
+                                .one(txn)
+                                .await?
+                                .is_some();
+                        if alive {
+                            return Err(ServiceError::bad_request(&crate::tr!(
+                                "error.msg.template_conflict"
+                            )));
+                        }
+                        return Err(ServiceError::not_found(&crate::tr!(
+                            "error.msg.template_not_found"
+                        )));
+                    }
+                    let saved = crate::entity::sys_msg_template::Entity::find_by_id(template_id)
+                        .filter(TemplateColumn::DelFlag.eq("0"))
+                        .one(txn)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.msg.template_not_found"))
+                        })?;
                     crate::service::sys_audit_change_service::audit_update(
                         txn,
                         "sys_msg_template",
@@ -4169,11 +4276,13 @@ mod tests {",
         let end = rest.find("\n    /// 渠道编码改名级联").expect("函数尾");
         let body = &rest[..end];
         assert!(
-            body.contains(".transaction::<_, SysMsgChannelModel, sea_orm::DbErr>("),
+            body.contains(".transaction::<_, SysMsgChannelModel, ServiceError>("),
             "渠道更新与级联必须包在同一事务里"
         );
         let txn_at = body.find(".transaction::<").unwrap();
-        let upd_at = body.find("update_conn(txn, am)").expect("事务内渠道更新");
+        let upd_at = body
+            .find("update_channel_if_snapshot_unchanged(")
+            .expect("事务内渠道 CAS 更新");
         let cas_at = body
             .find("cascade_template_channel_code(")
             .expect("级联调用");
@@ -4183,7 +4292,7 @@ mod tests {",
         );
         assert!(
             body.contains("let old_code = existing.channel_code.clone();"),
-            "级联判据必须取 `into()` 之前的改名前快照"
+            "级联判据必须取改名前快照"
         );
         assert!(
             body.contains("if old_code != new_code"),
@@ -4454,5 +4563,198 @@ mod tests {",
                 && wg.find("msg:channel:ref").unwrap() != wg.find("msg:retry:").unwrap(),
             "渠道引用闸键必须独立于消息重试键空间"
         );
+    }
+
+    /// b577：渠道/模板编辑必须用显式列 + update_time 快照 CAS + 存活过滤，
+    /// 并发删除后不得继续写入，陈旧快照不得覆盖胜者字段，冲突文案中英文齐备。
+    #[tokio::test]
+    async fn b577_msg_edits_use_snapshot_cas() {
+        use sea_orm::ActiveModelTrait;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移库创建失败");
+        let channel = SysMsgChannelActiveModel {
+            tenant_id: Set(0),
+            channel_name: Set("b577-before".into()),
+            channel_code: Set("b577-channel".into()),
+            channel_type: Set("site".into()),
+            status: Set(Some("0".into())),
+            create_by: Set(Some("seed".into())),
+            update_by: Set(Some("seed".into())),
+            del_flag: Set(Some("0".into())),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("插入渠道");
+        let snapshot = channel.update_time;
+        let winner = SysMsgChannelActiveModel {
+            channel_name: Set("b577-winner".into()),
+            update_time: Set(Some(crate::common::datetime::now_naive())),
+            ..Default::default()
+        };
+        assert_eq!(
+            SysMsgService::update_channel_if_snapshot_unchanged(
+                &db,
+                channel.channel_id,
+                snapshot,
+                winner
+            )
+            .await
+            .expect("渠道 CAS 首次写入"),
+            1,
+            "匹配快照的渠道编辑必须恰好命中一行"
+        );
+        let stale = SysMsgChannelActiveModel {
+            channel_name: Set("b577-stale".into()),
+            update_time: Set(Some(crate::common::datetime::now_naive())),
+            ..Default::default()
+        };
+        assert_eq!(
+            SysMsgService::update_channel_if_snapshot_unchanged(
+                &db,
+                channel.channel_id,
+                snapshot,
+                stale
+            )
+            .await
+            .expect("渠道陈旧快照 CAS"),
+            0,
+            "陈旧 update_time 快照必须落败"
+        );
+        let stored = crate::entity::sys_msg_channel::Entity::find_by_id(channel.channel_id)
+            .filter(ChannelColumn::DelFlag.eq("0"))
+            .one(&db)
+            .await
+            .expect("回查渠道")
+            .expect("渠道存活");
+        assert_eq!(stored.channel_name, "b577-winner", "落败写不得覆盖胜者字段");
+
+        let template = SysMsgTemplateActiveModel {
+            tenant_id: Set(0),
+            template_name: Set("b577-before".into()),
+            template_code: Set("b577-template".into()),
+            channel_code: Set("b577-channel".into()),
+            template_subject: Set("s".into()),
+            template_content: Set("c".into()),
+            status: Set(Some("0".into())),
+            create_by: Set(Some("seed".into())),
+            update_by: Set(Some("seed".into())),
+            del_flag: Set(Some("0".into())),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("插入模板");
+        let t_snapshot = template.update_time;
+        let t_winner = SysMsgTemplateActiveModel {
+            template_name: Set("b577-winner".into()),
+            update_time: Set(Some(crate::common::datetime::now_naive())),
+            ..Default::default()
+        };
+        assert_eq!(
+            SysMsgService::update_template_if_snapshot_unchanged(
+                &db,
+                template.template_id,
+                t_snapshot,
+                t_winner
+            )
+            .await
+            .expect("模板 CAS 首次写入"),
+            1,
+            "匹配快照的模板编辑必须恰好命中一行"
+        );
+        let t_stale = SysMsgTemplateActiveModel {
+            template_name: Set("b577-stale".into()),
+            update_time: Set(Some(crate::common::datetime::now_naive())),
+            ..Default::default()
+        };
+        assert_eq!(
+            SysMsgService::update_template_if_snapshot_unchanged(
+                &db,
+                template.template_id,
+                t_snapshot,
+                t_stale
+            )
+            .await
+            .expect("模板陈旧快照 CAS"),
+            0,
+            "陈旧 update_time 快照必须落败"
+        );
+        let stored_t = crate::entity::sys_msg_template::Entity::find_by_id(template.template_id)
+            .filter(TemplateColumn::DelFlag.eq("0"))
+            .one(&db)
+            .await
+            .expect("回查模板")
+            .expect("模板存活");
+        assert_eq!(
+            stored_t.template_name, "b577-winner",
+            "落败写不得覆盖胜者字段"
+        );
+    }
+
+    #[test]
+    fn b577_msg_edit_writes_are_snapshot_cas_and_conflict_guarded() {
+        let prod = production_src();
+        let body_of = |name: &str| -> String {
+            let needle = format!(" async fn {name}");
+            let at = prod
+                .find(&needle)
+                .unwrap_or_else(|| panic!("找不到 {name}"));
+            let rest = &prod[at + needle.len()..];
+            let end = ["\n    pub async fn ", "\n    async fn ", "\n    /// "]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            rest[..end].to_string()
+        };
+        for (name, helper, conflict_key, not_found_key) in [
+            (
+                "edit_channel",
+                "update_channel_if_snapshot_unchanged(",
+                "error.msg.channel_conflict",
+                "error.msg.channel_not_found",
+            ),
+            (
+                "edit_template",
+                "update_template_if_snapshot_unchanged(",
+                "error.msg.template_conflict",
+                "error.msg.template_not_found",
+            ),
+        ] {
+            let body = body_of(name);
+            assert!(body.contains(helper), "{name} 必须走 update_time 快照 CAS");
+            assert!(
+                body.contains(conflict_key) && body.contains(not_found_key),
+                "{name} 落败必须区分并发冲突与已删除"
+            );
+            assert!(
+                !body.contains("update_conn(txn, am)"),
+                "{name} 不得回退为按主键无条件更新"
+            );
+        }
+        for helper in [
+            "update_channel_if_snapshot_unchanged",
+            "update_template_if_snapshot_unchanged",
+        ] {
+            let body = body_of(helper);
+            assert!(
+                body.contains("DelFlag.eq(\"0\")"),
+                "{helper} 必须过滤已删行"
+            );
+            assert!(body.contains("UpdateTime.eq(t)"), "{helper} 必须按快照 CAS");
+            assert!(
+                body.contains("UpdateTime.is_null()"),
+                "{helper} 必须处理 NULL 时间快照"
+            );
+        }
+        let zh = include_str!("../../locales/zh-CN.yml");
+        let en = include_str!("../../locales/en-US.yml");
+        assert!(zh.contains("channel_conflict: 消息渠道已被其他操作修改或删除"));
+        assert!(zh.contains("template_conflict: 消息模板已被其他操作修改或删除"));
+        assert!(en.contains("channel_conflict: The message channel was modified or deleted"));
+        assert!(en.contains("template_conflict: The message template was modified or deleted"));
     }
 }

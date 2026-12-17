@@ -2642,38 +2642,42 @@ impl SsoService {
             new_rsa_key = Some(sealed);
         }
 
-        // 关键：仅将可编辑列标记为 Set 才能被 ActiveModelTrait::update 真实写入；
-        // Model.into() 会产生 Unchanged 值并被 update 跳过。client_id /
-        // client_secret_hash / id_token_secret / create_* 保持 Unchanged，杜绝密钥篡改。
-        // b460：审计 before 快照必须在 into() 消耗前克隆
+        // b577：仅显式 Set 可编辑列，杜绝密钥/创建列被覆盖；写入前记录
+        // `update_time` 快照做 CAS，避免编辑/启停/删除/密钥轮换互相覆盖。
+        let snapshot_update_time = m.update_time;
         let m_before = m.clone();
-        let mut am: ClientActiveModel = m.into();
-        am.client_name = Set(dto.client_name.trim().to_string());
-        am.logo_uri = Set(logo_uri);
-        am.redirect_uris = Set(to_json_array(&redirect_uris)?);
-        am.scopes = Set(to_json_array(&scopes)?);
-        am.grant_types = Set(grant_types);
-        am.id_token_alg = Set(id_token_alg);
+        let write_now = datetime::now_naive();
+        let mut am = ClientActiveModel {
+            client_name: Set(dto.client_name.trim().to_string()),
+            logo_uri: Set(logo_uri),
+            redirect_uris: Set(to_json_array(&redirect_uris)?),
+            scopes: Set(to_json_array(&scopes)?),
+            grant_types: Set(grant_types),
+            id_token_alg: Set(id_token_alg),
+            subject_type: Set(subject_type),
+            sector_identifier_uri: Set(sector_identifier_uri),
+            consent_required: Set(consent_required),
+            enabled: Set(enabled),
+            remark: Set(dto.remark.or(existing_remark)),
+            update_by: Set(update_by.to_string()),
+            update_time: Set(Some(write_now)),
+            ..Default::default()
+        };
         if let Some(sealed) = new_rsa_key {
             am.rsa_private_key = Set(Some(sealed));
         }
         if let Some(kid) = new_key_id {
             am.key_id = Set(Some(kid));
         }
-        am.subject_type = Set(subject_type);
-        am.sector_identifier_uri = Set(sector_identifier_uri);
-        am.consent_required = Set(consent_required);
-        am.enabled = Set(enabled);
-        am.remark = Set(dto.remark.or(existing_remark));
-        am.update_by = Set(update_by.to_string());
 
         // b460：同上——改 redirect_uris / sector_identifier_uri / subject_type 都会
         // 改变"授权码往哪送、subject 怎么算"，必须可归因。
-        // `before` 取改动前读到的行（edit_client 上文已读出 `before` 供校验用）。
+        // b577：CAS + 重读 + 审计同事务；落败区分「已删 404」与「被并发修改 409」。
         let db_owned = self.client_repo.base().db().clone();
         let repo = self.client_repo.clone();
         let audit_before = m_before.clone();
         let operator_owned = update_by.to_string();
+        let pk = dto.sso_client_id;
         let saved = db_owned
             .transaction::<_, crate::entity::sys_oauth_client::Model, ServiceError>(|txn| {
                 let repo = repo.clone();
@@ -2681,7 +2685,27 @@ impl SsoService {
                 let audit_before = audit_before.clone();
                 let operator_owned = operator_owned.clone();
                 Box::pin(async move {
-                    let saved = repo.base().update_conn(txn, am).await?;
+                    let changed = Self::update_client_if_snapshot_unchanged(
+                        txn,
+                        pk,
+                        snapshot_update_time,
+                        am,
+                    )
+                    .await?;
+                    if changed != 1 {
+                        let alive = repo.find_by_pk_conn(txn, pk).await?.is_some();
+                        if alive {
+                            return Err(ServiceError::conflict(&crate::tr!(
+                                "error.sso.client_conflict"
+                            )));
+                        }
+                        return Err(ServiceError::not_found(&crate::tr!(
+                            "error.sso.client_not_found"
+                        )));
+                    }
+                    let saved = repo.find_by_pk_conn(txn, pk).await?.ok_or_else(|| {
+                        ServiceError::not_found(&crate::tr!("error.sso.client_not_found"))
+                    })?;
                     crate::service::sys_audit_change_service::audit_update(
                         txn,
                         "sys_oauth_client",
@@ -2903,28 +2927,49 @@ impl SsoService {
                 "error.sso.client_not_found"
             )));
         }
-        let client_id = m.client_id.clone();
-        // 仅将 enabled 标记为 Set 才会被 update 写入（before_save 刷新 update_time）
+        // 仅将 enabled/update_by/update_time 标记为 Set，配合快照 CAS。
         // b460：启停是治理动作（停用还级联吊销该 client 名下全部用户的 SSO AT），
         // 必须同事务留痕。
+        let next_enabled = if enabled == "1" { "1" } else { "0" }.to_string();
+        let snapshot_update_time = m.update_time;
         let m_before = m.clone();
-        let mut am: ClientActiveModel = m.into();
-        am.enabled = Set(if enabled == "1" {
-            "1".to_string()
-        } else {
-            "0".to_string()
-        });
+        let am = ClientActiveModel {
+            enabled: Set(next_enabled.clone()),
+            update_by: Set(operator_name.to_string()),
+            update_time: Set(Some(datetime::now_naive())),
+            ..Default::default()
+        };
         let db_owned = self.client_repo.base().db().clone();
         let repo = self.client_repo.clone();
-        db_owned
-            .transaction::<_, (), ServiceError>(|txn| {
+        let saved = db_owned
+            .transaction::<_, ClientModel, ServiceError>(|txn| {
                 let repo = repo.clone();
                 let am = am.clone();
                 let before = m_before.clone();
                 // b474：操作人必须带进闭包（`&str` 不能直接逃进 'static future）
                 let operator_name = operator_name.to_string();
                 Box::pin(async move {
-                    let saved = repo.base().update_conn(txn, am).await?;
+                    let changed = Self::update_client_if_snapshot_unchanged(
+                        txn,
+                        pk,
+                        snapshot_update_time,
+                        am,
+                    )
+                    .await?;
+                    if changed != 1 {
+                        let alive = repo.find_by_pk_conn(txn, pk).await?.is_some();
+                        if alive {
+                            return Err(ServiceError::conflict(&crate::tr!(
+                                "error.sso.client_conflict"
+                            )));
+                        }
+                        return Err(ServiceError::not_found(&crate::tr!(
+                            "error.sso.client_not_found"
+                        )));
+                    }
+                    let saved = repo.find_by_pk_conn(txn, pk).await?.ok_or_else(|| {
+                        ServiceError::not_found(&crate::tr!("error.sso.client_not_found"))
+                    })?;
                     crate::service::sys_audit_change_service::audit_update(
                         txn,
                         "sys_oauth_client",
@@ -2935,7 +2980,7 @@ impl SsoService {
                         Some(operator_name.as_str()),
                     )
                     .await?;
-                    Ok(())
+                    Ok(saved)
                 })
             })
             .await
@@ -2946,12 +2991,20 @@ impl SsoService {
                     ServiceError::internal("更新客户端状态失败").with_source(db_err)
                 }
             })?;
-        // v5-S6：停用 → 按 client 粒度吊销该客户端名下全部用户的 AT
-        if enabled != "1" {
-            let user_ids = self.consent_repo.user_ids_by_client(&client_id).await?;
+        // v5-S6：停用 → 按 client 粒度吊销该客户端名下全部用户的 AT；
+        // 以落库后的真实状态为准，避免并发启停按陈旧入参误吊销。
+        if saved.enabled != "1" {
+            let user_ids = self
+                .consent_repo
+                .user_ids_by_client(&saved.client_id)
+                .await?;
             let mut cascade = RevokeTally::default();
             for uid in user_ids {
-                cascade.merge(&self.revoke_user_client_tokens(store, uid, &client_id).await);
+                cascade.merge(
+                    &self
+                        .revoke_user_client_tokens(store, uid, &saved.client_id)
+                        .await,
+                );
             }
             log_revoke_tally("停用 SSO 客户端", &cascade);
         }
@@ -2995,10 +3048,12 @@ impl SsoService {
         // (current=H2, previous=H0) 返回明文 S2 ⇒ **S1 既不是当前密钥也不在双密钥
         // 读取期**（previous 被覆盖成 H0），A 的调用方立刻鉴权失败，而两个请求都回 200。
         // CAS 落败方拿 409 明确要求刷新，不会拿到一把"生下来就无效"的密钥。
+        let rotate_now = datetime::now_naive();
         let am = ClientActiveModel {
             previous_client_secret_hash: Set(Some(previous_hash.clone())),
             client_secret_hash: Set(new_hash),
             update_by: Set(update_by.to_string()),
+            update_time: Set(Some(rotate_now)),
             ..Default::default()
         };
         // b460：CAS + 审计**同事务**。轮换 = 换发凭据（旧密钥移入双密钥过渡期），
@@ -3022,6 +3077,7 @@ impl SsoService {
                         after.client_secret_hash = after_hash;
                         after.previous_client_secret_hash = Some(before.client_secret_hash.clone());
                         after.update_by = operator.clone();
+                        after.update_time = Some(rotate_now);
                         crate::service::sys_audit_change_service::audit_update(
                             txn,
                             "sys_oauth_client",
@@ -3076,9 +3132,33 @@ impl SsoService {
         let res = crate::entity::sys_oauth_client::Entity::update_many()
             .set(am)
             .filter(crate::entity::sys_oauth_client::Column::SsoClientId.eq(pk))
+            .filter(crate::entity::sys_oauth_client::Column::DelFlag.ne("2"))
             .filter(crate::entity::sys_oauth_client::Column::ClientSecretHash.eq(expected_hash))
             .exec(db)
             .await?;
+        Ok(res.rows_affected)
+    }
+
+    /// b577：仅当 `update_time` 快照仍一致且行存活时更新客户端（编辑/启停 CAS）。
+    ///
+    /// 只写 `Set` 列（`ClientActiveModel::default()` 其余字段为 NotSet）；落败由调用方
+    /// 在事务内回读区分「已删除 404」与「被并发修改 409」，避免旧快照覆盖并发状态。
+    async fn update_client_if_snapshot_unchanged<C: sea_orm::ConnectionTrait>(
+        db: &C,
+        pk: i64,
+        snapshot_update_time: Option<chrono::NaiveDateTime>,
+        am: ClientActiveModel,
+    ) -> Result<u64, ServiceError> {
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        let mut upd = crate::entity::sys_oauth_client::Entity::update_many()
+            .set(am)
+            .filter(crate::entity::sys_oauth_client::Column::SsoClientId.eq(pk))
+            .filter(crate::entity::sys_oauth_client::Column::DelFlag.ne("2"));
+        upd = match snapshot_update_time {
+            Some(t) => upd.filter(crate::entity::sys_oauth_client::Column::UpdateTime.eq(t)),
+            None => upd.filter(crate::entity::sys_oauth_client::Column::UpdateTime.is_null()),
+        };
+        let res = upd.exec(db).await?;
         Ok(res.rows_affected)
     }
 
@@ -3100,9 +3180,11 @@ impl SsoService {
                 "error.sso.client_not_found"
             )));
         }
+        let clear_now = datetime::now_naive();
         let mut am: ClientActiveModel = m.clone().into();
         am.previous_client_secret_hash = Set(None);
         am.update_by = Set(update_by.to_string());
+        am.update_time = Set(Some(clear_now));
         // b337：与轮换同一把 CAS——清空"过渡期旧密钥"时若客户端已被并发轮换
         // （`client_secret_hash` 已变），直接清空会把**新一轮刚写入的 previous** 抹掉
         // （旧密钥立刻失效、RP 断服）。落败方 409 要求刷新，由用户确认当前状态再操作。
@@ -3125,6 +3207,7 @@ impl SsoService {
                         let mut after = before.clone();
                         after.previous_client_secret_hash = None;
                         after.update_by = operator.clone();
+                        after.update_time = Some(clear_now);
                         crate::service::sys_audit_change_service::audit_update(
                             txn,
                             "sys_oauth_client",
@@ -5454,5 +5537,174 @@ mod tests {
             1,
             "存活客户端只应留下一条 DELETE 审计"
         );
+    }
+
+    /// b577：edit_client / toggle_client 必须以 `update_time` 快照 CAS 落库，
+    /// 陈旧快照与已软删行都不得写入；启停需以落库后的真实状态决定级联吊销。
+    #[tokio::test]
+    async fn b577_client_edit_and_toggle_use_snapshot_cas() {
+        use sea_orm::ActiveModelTrait;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let row = ClientActiveModel {
+            client_id: Set("b577-cas-client".into()),
+            client_secret_hash: Set(crate::utils::crypto::token_hash("S0")),
+            id_token_secret: Set("b577-id-token-secret".into()),
+            id_token_alg: Set("HS256".into()),
+            subject_type: Set("public".into()),
+            client_name: Set("before".into()),
+            logo_uri: Set(String::new()),
+            redirect_uris: Set(r#"["https://rp.example/cb"]"#.into()),
+            scopes: Set(r#"["openid"]"#.into()),
+            grant_types: Set(r#"["authorization_code"]"#.into()),
+            consent_required: Set("0".into()),
+            enabled: Set("1".into()),
+            tenant_id: Set(0),
+            create_by: Set("seed".into()),
+            update_by: Set("seed".into()),
+            del_flag: Set("0".into()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("插入客户端");
+        let pk = row.sso_client_id;
+        let svc = SsoService::new(db.clone(), String::new(), vec![]);
+        let store: std::sync::Arc<dyn crate::shared_store::SharedStore> =
+            std::sync::Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+
+        let vo = svc
+            .edit_client(
+                SsoClientUpsertDto {
+                    sso_client_id: pk,
+                    client_id: None,
+                    client_name: "after-edit".into(),
+                    logo_uri: None,
+                    redirect_uris: vec!["https://rp.example/cb".into()],
+                    scopes: vec!["openid".into()],
+                    grant_types: None,
+                    id_token_alg: None,
+                    subject_type: None,
+                    sector_identifier_uri: None,
+                    consent_required: None,
+                    enabled: None,
+                    remark: None,
+                },
+                "b577_editor",
+                0,
+                &store,
+            )
+            .await
+            .expect("带 CAS 的编辑应成功");
+        assert_eq!(vo.client_name, "after-edit");
+
+        let after_edit = svc
+            .client_repo
+            .find_by_pk(pk)
+            .await
+            .expect("回查客户端")
+            .expect("行存活");
+        let edit_snapshot = after_edit.update_time;
+        assert_eq!(after_edit.update_by, "b577_editor");
+
+        svc.toggle_client(pk, "0", &store, 0, Some(7), "b577_toggler")
+            .await
+            .expect("启停应成功");
+        let after_toggle = svc
+            .client_repo
+            .find_by_pk(pk)
+            .await
+            .expect("回查客户端")
+            .expect("行存活");
+        assert_eq!(after_toggle.enabled, "0");
+        assert_eq!(after_toggle.update_by, "b577_toggler");
+        assert!(
+            after_toggle.update_time > edit_snapshot,
+            "启停必须推进 update_time，供后续 CAS 感知"
+        );
+
+        let stale = ClientActiveModel {
+            client_name: Set("stale-overwrite".into()),
+            update_time: Set(Some(datetime::now_naive())),
+            ..Default::default()
+        };
+        let changed =
+            SsoService::update_client_if_snapshot_unchanged(&db, pk, edit_snapshot, stale)
+                .await
+                .expect("陈旧快照 CAS 查询");
+        assert_eq!(changed, 0, "陈旧 update_time 快照必须落败");
+        let still = svc
+            .client_repo
+            .find_by_pk(pk)
+            .await
+            .expect("回查客户端")
+            .expect("行存活");
+        assert_eq!(still.client_name, "after-edit", "落败写不得覆盖胜者字段");
+        assert_eq!(still.enabled, "0", "落败写不得回滚并发启停结果");
+
+        svc.delete_clients(vec![pk], &store, 0, Some(7), "b577_toggler")
+            .await
+            .expect("删除客户端");
+        let after_delete = ClientActiveModel {
+            client_name: Set("ghost-write".into()),
+            update_time: Set(Some(datetime::now_naive())),
+            ..Default::default()
+        };
+        let changed_deleted =
+            SsoService::update_client_if_snapshot_unchanged(&db, pk, None, after_delete)
+                .await
+                .expect("已删行 CAS 查询");
+        assert_eq!(changed_deleted, 0, "已软删行不得再被更新");
+    }
+
+    #[test]
+    fn b577_client_edit_toggle_and_secret_writes_are_guarded() {
+        let raw = include_str!("sso_service.rs");
+        let prod = match raw.find("\n#[cfg(test)]\nmod tests {") {
+            Some(i) => &raw[..i],
+            None => raw,
+        };
+        let body_of = |name: &str| -> String {
+            let needle = format!(" async fn {name}");
+            let at = prod
+                .find(&needle)
+                .unwrap_or_else(|| panic!("找不到 {name}"));
+            let rest = &prod[at + needle.len()..];
+            let end = ["\n    pub async fn ", "\n    async fn ", "\n    /// "]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            rest[..end].to_string()
+        };
+        for name in ["edit_client", "toggle_client"] {
+            let body = body_of(name);
+            assert!(
+                body.contains("update_client_if_snapshot_unchanged("),
+                "{name} 必须走 update_time 快照 CAS"
+            );
+            assert!(
+                body.contains("error.sso.client_conflict")
+                    && body.contains("error.sso.client_not_found"),
+                "{name} 落败必须区分 409 冲突与 404 已删"
+            );
+            assert!(
+                !body.contains("update_conn(txn, am)"),
+                "{name} 不得回退为按主键无条件整行更新"
+            );
+        }
+        let helper = body_of("update_client_if_snapshot_unchanged");
+        assert!(helper.contains("Column::DelFlag.ne(\"2\")"));
+        assert!(helper.contains("Column::UpdateTime.eq(t)"));
+        assert!(helper.contains("Column::UpdateTime.is_null()"));
+        for name in ["rotate_client_secret", "clear_previous_client_secret"] {
+            let body = body_of(name);
+            assert!(
+                body.contains("update_time = Set(Some(") || body.contains("update_time: Set(Some("),
+                "{name} 必须同步推进 update_time，避免并发删除/编辑基于旧时间误判"
+            );
+        }
     }
 }

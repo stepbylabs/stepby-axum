@@ -671,6 +671,7 @@ error:
     tail_failed: Failed to read log file
   msg:
     channel_not_found: Message channel does not exist
+    channel_conflict: The message channel was modified or deleted by another operation; please refresh and retry
     channel_disabled: Message channel is disabled and cannot be used
     channel_code_duplicate: Message channel code already exists
     channel_type_invalid: "Invalid message channel type: %{channel_type} (supported: email/sms/site/wecom_robot/dingtalk_robot)"
@@ -686,6 +687,7 @@ error:
     config_json_invalid: Invalid channel configuration JSON
     mail_disabled: Email service is not enabled, cannot send email
     template_not_found: Message template does not exist
+    template_conflict: The message template was modified or deleted by another operation; please refresh and retry
     template_in_use_by_alert: "Message template \"%{template_name}\" is referenced by alert rule \"%{rule_name}\" and cannot be deleted"
     template_channel_locked_by_alert: "Message template \"%{template_name}\" is referenced by alert rule \"%{rule_name}\"; its channel cannot be changed"
     template_disabled: Message template is disabled and cannot be used
