@@ -324,6 +324,7 @@ error:
     governance_platform_only: Config governance view is platform-only
   dept:
     not_found: Department does not exist
+    conflict: The department was modified or deleted by another operation; please refresh and retry
     parent_not_found: Parent department does not exist
     parent_deleted: Parent department has been deleted
     parent_self_forbidden: Parent department cannot be itself
@@ -336,6 +337,7 @@ error:
     ids_count_mismatch: deptIds and orderNums count mismatch
   menu:
     not_found: Menu does not exist
+    conflict: The menu was modified or deleted by another operation; please refresh and retry
     parent_not_found: Parent menu does not exist
     menu_type_invalid: "Invalid menu type: %{value} (must be M=directory / C=menu / F=button)"
     parent_deleted: Parent menu has been deleted

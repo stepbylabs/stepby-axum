@@ -273,7 +273,7 @@ fn violations(src: &str, sig: &str, gate_token: &str, write_anchor: &str) -> Vec
 fn every_binding_writer_holds_the_gate_before_db_access() {
     let root = env!("CARGO_MANIFEST_DIR");
     // (文件, 入口签名, 抢闸写法, 写锚点)
-    let cases: [(&str, &str, &str, &str); 22] = [
+    let cases: [(&str, &str, &str, &str); 23] = [
         (
             "src/service/sys_user_service.rs",
             "pub async fn add_user(",
@@ -415,6 +415,14 @@ fn every_binding_writer_holds_the_gate_before_db_access() {
             "src/service/scim_group_service.rs",
             "async fn teardown(",
             "lock_rbac_bind",
+            "transaction::<",
+        ),
+        // b575：部门删除会校验 sys_role_dept 并清理 sys_user_dept — 与用户写入口、
+        // 角色数据权限写入口共用 rbac_bind（闸序：dept_tree_key → rbac_bind）。
+        (
+            "src/service/sys_dept_service.rs",
+            "pub async fn delete_dept(",
+            "acquire_rbac_bind",
             "transaction::<",
         ),
     ];

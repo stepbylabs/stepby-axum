@@ -70,6 +70,21 @@ impl SysMenuRepository {
             .await
     }
 
+    /// 按菜单 ID 查询未删除行（事务内版本；b575 写路径 CAS 回读与删前权威复核用）。
+    pub async fn find_active_by_id_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        menu_id: i64,
+    ) -> Result<Option<Model>, DbErr> {
+        SysMenu::find()
+            .filter(Column::MenuId.eq(menu_id))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
+            .one(conn)
+            .await
+    }
+
     /// 按菜单 ID 集合查询完整菜单行（批次 3：L3 可选菜单池的批量补全）
     pub async fn find_by_ids(&self, menu_ids: &[i64]) -> Result<Vec<Model>, DbErr> {
         if menu_ids.is_empty() {
@@ -199,8 +214,10 @@ impl SysMenuRepository {
 
     /// 直接更新菜单排序字段（避免 find_by_id + update 两轮 DB 往返）
     ///
-    /// 仅更新 order_num / update_by / update_time 三个字段，通过 WHERE menu_id 过滤。
-    /// 若记录不存在则 affected_rows=0，由调用方按需处理（如 silent skip）。
+    /// 仅更新 order_num / update_by / update_time 三个字段，通过 menu_id + 存活过滤定位。
+    /// b575：补 `del_flag` 存活谓词——软删菜单不得再被批量排序改写（否则回收站里的
+    /// 历史快照会被静默篡改，并与正编辑该行的 CAS 形成无意义的版本竞争）。
+    /// 若记录不存在/已删除则 affected_rows=0，由调用方按需跳过。
     pub async fn update_sort_conn<C: ConnectionTrait>(
         &self,
         conn: &C,
@@ -214,6 +231,9 @@ impl SysMenuRepository {
             .col_expr(Column::UpdateBy, Expr::value(update_by))
             .col_expr(Column::UpdateTime, Expr::value(update_time))
             .filter(Column::MenuId.eq(menu_id))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .exec(conn)
             .await
     }

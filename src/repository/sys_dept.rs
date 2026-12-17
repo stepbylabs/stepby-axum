@@ -119,6 +119,47 @@ impl SysDeptRepository {
             .await
     }
 
+    /// 按 dept_id 查询**未删除**部门（b575：写路径统一走存活过滤，避免把旧快照 /
+    /// 已软删行继续当作可写对象）。
+    pub async fn find_active_by_id(&self, dept_id: i64) -> Result<Option<Model>, DbErr> {
+        SysDept::find()
+            .filter(Column::DeptId.eq(dept_id))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
+            .one(self.base.db())
+            .await
+    }
+
+    /// 按 dept_id 查询未删除部门（事务内版本；CAS 落空后回读区分 404 与并发改）。
+    pub async fn find_active_by_id_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        dept_id: i64,
+    ) -> Result<Option<Model>, DbErr> {
+        SysDept::find()
+            .filter(Column::DeptId.eq(dept_id))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
+            .one(conn)
+            .await
+    }
+
+    /// 批量查询给定 ID 中仍存活的部门（b575：批量排序预检只对活跃行做租户归属判定）。
+    pub async fn find_active_by_ids(&self, dept_ids: &[i64]) -> Result<Vec<Model>, DbErr> {
+        if dept_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        SysDept::find()
+            .filter(Column::DeptId.is_in(dept_ids.to_vec()))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
+            .all(self.base.db())
+            .await
+    }
+
     /// 按部门名称查询（模糊；del_flag NULL-safe，b475 口径）
     pub async fn find_by_name_like(&self, name: &str) -> Result<Vec<Model>, DbErr> {
         SysDept::find()
@@ -145,8 +186,10 @@ impl SysDeptRepository {
 
     /// 直接更新部门排序字段（避免 find_by_id + update 两轮 DB 往返）
     ///
-    /// 仅更新 order_num / update_by / update_time 三个字段，通过 WHERE dept_id 过滤。
-    /// 若记录不存在则 affected_rows=0，由调用方按需处理（如 silent skip）。
+    /// 仅更新 order_num / update_by / update_time 三个字段，通过 dept_id + 存活过滤定位。
+    /// b575：补 `del_flag` 存活谓词——已软删行不得再被批量排序改写（此前 COUNT 为 1
+    /// 却落在看不见的行上，既污染回收站快照，也让并发的 recreate 继承旧排序）。
+    /// 若记录不存在/已删除则 affected_rows=0，由调用方按需跳过。
     pub async fn update_sort_conn<C: ConnectionTrait>(
         &self,
         conn: &C,
@@ -160,6 +203,9 @@ impl SysDeptRepository {
             .col_expr(Column::UpdateBy, Expr::value(update_by))
             .col_expr(Column::UpdateTime, Expr::value(update_time))
             .filter(Column::DeptId.eq(dept_id))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .exec(conn)
             .await
     }

@@ -141,6 +141,18 @@ impl SysDeptService {
         self.dept_repo.base().db()
     }
 
+    /// b575：部门管理事务统一错误映射——保留闭包内已构造的业务错误，
+    /// 仅把连接层错误折叠为 500 `tx_failed` 并保留 source。
+    fn map_dept_tx_error(e: sea_orm::TransactionError<ServiceError>) -> ServiceError {
+        match e {
+            sea_orm::TransactionError::Transaction(se) => se,
+            sea_orm::TransactionError::Connection(db_err) => {
+                tracing::error!("部门管理事务连接错误: {}", db_err);
+                ServiceError::internal(&crate::tr!("error.common.tx_failed")).with_source(db_err)
+            }
+        }
+    }
+
     /// 部门列表（扁平，可加 dept_name/status 过滤）
     ///
     /// 用途：部门管理表格展示（前端自行组装树）
@@ -290,12 +302,10 @@ impl SysDeptService {
         // 1000 或 -1 会原样写库，而同一行在编辑对话框里再保存会被 garde 拒绝）
         crate::common::order_num::ensure_order_nums_in_range(&order_nums)?;
 
-        // 多租户越权防护：排序涉及的部门必须属于操作者租户（平台操作者放行）
-        let targets = self
-            .dept_repo
-            .base()
-            .find_many(SysDept::find().filter(DeptColumn::DeptId.is_in(dept_ids.clone())))
-            .await?;
+        // 多租户越权防护：排序涉及的部门必须属于操作者租户（平台操作者放行）。
+        // b575：预检只取**存活**部门——已软删行不会再被 update_sort_conn 命中，
+        // 不应把历史行的租户归属混进本次鉴权结果。
+        let targets = self.dept_repo.find_active_by_ids(&dept_ids).await?;
         if targets
             .iter()
             .any(|d| !crate::common::tenant::tenant_allowed(operator_tid, d.tenant_id))
@@ -315,9 +325,10 @@ impl SysDeptService {
                 let operator = operator.clone();
                 async move {
                     for (dept_id, order_num) in dept_ids.iter().zip(order_nums.iter()) {
-                        // 直接 UPDATE order_num：未匹配到记录时 affected_rows=0，
-                        // 等价于原 find_by_id 后 continue 的 silent skip 行为，
+                        // 直接 UPDATE order_num：未匹配到记录 / 已软删时 affected_rows=0，
+                        // 等价于原 find_by_id 后 continue 的 silent skip 行为（前端可能传了已删除的 ID），
                         // 同时避免"先查完整实体再保存全行"的两轮 DB 往返。
+                        // b575：仓储侧已补存活过滤，软删行不再被改写。
                         dept_repo
                             .update_sort_conn(txn, *dept_id, *order_num, &operator, now)
                             .await?;
@@ -589,11 +600,10 @@ impl SysDeptService {
         // （部门无地区字段 => 回退 CN；None = 留空放行）。判据单源 common::contact。
         crate::common::contact::validate_phone_by_region(&dto.phone, &None)?;
         // 这次读只用于确定锁键。`tenant_id` 不可变（跨租户移动在锁内被拒绝），
-        // 真正的存在性与防环校验仍在锁内重做——不依赖这里的快照。
+        // 真正的存在性、存活性与防环校验仍在锁内重做——不依赖这里的快照。
         let lock_tid = self
             .dept_repo
-            .base()
-            .find_by_id(dto.dept_id)
+            .find_active_by_id(dto.dept_id)
             .await?
             .map(|m| m.tenant_id)
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.dept.not_found")))?;
@@ -616,16 +626,12 @@ impl SysDeptService {
         operator_tid: i64,
     ) -> Result<SysDeptModel, ServiceError> {
         // 载荷已在 `edit_dept` 入口校验（见那里的注释），这里不再重复。
-        // 查询现有部门
+        // 查询现有部门（b575：只接受存活行；闸内重读是权威判定）
         let existing = self
             .dept_repo
-            .base()
-            .find_by_id(dto.dept_id)
+            .find_active_by_id(dto.dept_id)
             .await?
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.dept.not_found")))?;
-        if existing.del_flag.as_deref() == Some("2") {
-            return Err(ServiceError::not_found(&crate::tr!("error.dept.not_found")));
-        }
         // 多租户越权防护：只能修改本租户部门（平台操作者放行）
         if !crate::common::tenant::tenant_allowed(operator_tid, existing.tenant_id) {
             return Err(ServiceError::forbidden(&crate::tr!(
@@ -699,11 +705,18 @@ impl SysDeptService {
         let status = dto.status.clone();
         let operator_owned = operator.to_string();
 
+        // b575：显式列更新 + update_time 快照 CAS + 存活过滤。不把 existing 整行
+        // 转 ActiveModel 回写——那样会覆盖并发排序写入、把旧快照里已变化的字段回滚，
+        // 也缺少 rows_affected 判据（并发软删后仍返回成功）。CAS 落空后回读区分
+        // 404（已删）与 400（被并发修改，请刷新重试）。
+        let before_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_dept_locked");
+        let snapshot_update_time = existing.update_time;
+
         // 事务：更新部门自身 + 父部门变更时递归更新子部门 ancestors
         let updated = self
             .db()
-            .transaction::<_, SysDeptModel, sea_orm::DbErr>(|txn| {
-                // 克隆闭包捕获值（支持事务重试语义）
+            .transaction::<_, SysDeptModel, ServiceError>(|txn| {
                 let dept_repo = dept_repo.clone();
                 let old_ancestors = old_ancestors.clone();
                 let new_ancestors = new_ancestors.clone();
@@ -713,16 +726,15 @@ impl SysDeptService {
                 let email = email.clone();
                 let status = status.clone();
                 let operator_owned = operator_owned.clone();
-                let existing_clone = existing.clone();
-                // 审计合规域：变更前快照（必须在 existing_clone 被 into 消费前计算）
-                let before_snapshot = crate::common::audit_snapshot::snapshot_or_null(
-                    &existing_clone,
-                    "edit_dept_locked",
-                );
+                let before_snapshot = before_snapshot.clone();
                 async move {
-                    let mut am: SysDeptActiveModel = existing_clone.into();
-                    am.parent_id = Set(Some(parent_id));
-                    am.ancestors = Set(Some(new_ancestors.clone()));
+                    let mut am = SysDeptActiveModel {
+                        parent_id: Set(Some(parent_id)),
+                        ancestors: Set(Some(new_ancestors.clone())),
+                        update_by: Set(Some(operator_owned.clone())),
+                        update_time: Set(Some(now)),
+                        ..Default::default()
+                    };
                     if let Some(ref name) = dept_name {
                         am.dept_name = Set(name.clone());
                     }
@@ -741,10 +753,34 @@ impl SysDeptService {
                     if let Some(ref s) = status {
                         am.status = Set(Some(s.clone()));
                     }
-                    am.update_by = Set(Some(operator_owned.clone()));
-                    am.update_time = Set(Some(now));
 
-                    let updated = dept_repo.base().update_conn(txn, am).await?;
+                    let time_filter = match snapshot_update_time {
+                        Some(t) => DeptColumn::UpdateTime.eq(t),
+                        None => DeptColumn::UpdateTime.is_null(),
+                    };
+                    let changed = SysDept::update_many()
+                        .set(am)
+                        .filter(DeptColumn::DeptId.eq(dept_id))
+                        .filter(time_filter)
+                        .filter(crate::common::alive::del_flag_alive_condition(
+                            DeptColumn::DelFlag,
+                        ))
+                        .exec(txn)
+                        .await?;
+                    if changed.rows_affected != 1 {
+                        let alive = dept_repo.find_active_by_id_conn(txn, dept_id).await?;
+                        return Err(if alive.is_some() {
+                            ServiceError::bad_request(&crate::tr!("error.dept.conflict"))
+                        } else {
+                            ServiceError::not_found(&crate::tr!("error.dept.not_found"))
+                        });
+                    }
+                    let updated = dept_repo
+                        .find_active_by_id_conn(txn, dept_id)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.dept.not_found"))
+                        })?;
 
                     // 审计合规域：UPDATE 变更留痕（同事务提交/回滚）
                     crate::service::sys_audit_change_service::audit_update(
@@ -773,7 +809,8 @@ impl SysDeptService {
                 }
                 .boxed()
             })
-            .await?;
+            .await
+            .map_err(Self::map_dept_tx_error)?;
         Ok(updated)
     }
 
@@ -786,21 +823,27 @@ impl SysDeptService {
     /// 1. 无子部门（del_flag = '0' 的直接子部门）
     /// 2. 无角色关联（sys_role_dept 中无关联记录）
     /// 3. 无用户关联（sys_user.dept_id 指向此部门的未删除用户）
+    ///
+    /// b575 追加：
+    /// - 事务内**重新读取**存活行作为快照与 CAS 基线（此前沿用锁外旧行：等待树闸期间
+    ///   被他人编辑的字段会随整行回写一起回滚，重复删除也会再次成功并重复写审计）；
+    /// - 显式列更新 + `update_time` 快照 CAS + 存活过滤 + `rows_affected == 1`；
+    /// - 闸序：部门树键 → `rbac_bind`（与菜单删除 cascade→tree→rbac 同纪律）。
+    ///   `sys_user_dept` 清理与 `sys_role_dept` 校验需与用户/角色写入口互斥——
+    ///   用户新增/编辑、角色数据权限都持 `rbac_bind`；只靠 READ COMMITTED 事务无法
+    ///   阻止「校验无关联 → 并发写入关联 → 软删提交」留下孤儿绑定。
     pub async fn delete_dept(
         &self,
         dept_id: i64,
         operator: &str,
         operator_tid: i64,
     ) -> Result<(), ServiceError> {
+        // 锁外只取分片键 + 提前拒绝明显越权；权威校验在闸内事务重做。
         let existing = self
             .dept_repo
-            .base()
-            .find_by_id(dept_id)
+            .find_active_by_id(dept_id)
             .await?
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.dept.not_found")))?;
-        if existing.del_flag.as_deref() == Some("2") {
-            return Err(ServiceError::not_found(&crate::tr!("error.dept.not_found")));
-        }
         // 多租户越权防护：只能删除本租户部门（平台操作者放行）
         if !crate::common::tenant::tenant_allowed(operator_tid, existing.tenant_id) {
             return Err(ServiceError::forbidden(&crate::tr!(
@@ -820,25 +863,34 @@ impl SysDeptService {
             "部门树",
         )
         .await?;
-
-        // 审计合规域：变更前快照（existing 被 move 进事务闭包前计算）
-        let before_snapshot =
-            crate::common::audit_snapshot::snapshot_or_null(&existing, "delete_dept");
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
 
         let dept_repo = self.dept_repo.clone();
         let user_repo = self.user_repo.clone();
         let user_dept_repo =
             crate::repository::sys_user_dept::SysUserDeptRepository::new(self.db().clone());
+        let operator_owned = operator.to_string();
         // P0-H4 TOCTOU 修复：将所有校验和软删除放入事务内
-        let txn_result = self
-            .db()
-            .transaction::<_, (), sea_orm::DbErr>(|txn| {
+        self.db()
+            .transaction::<_, (), ServiceError>(|txn| {
                 let dept_repo = dept_repo.clone();
                 let user_repo = user_repo.clone();
                 let user_dept_repo = user_dept_repo.clone();
-                let before_snapshot = before_snapshot.clone();
-                let operator = operator.to_string();
+                let operator = operator_owned.clone();
                 async move {
+                    // 0. 闸内权威重读（存活行）
+                    let existing = dept_repo
+                        .find_active_by_id_conn(txn, dept_id)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.dept.not_found"))
+                        })?;
+                    if !crate::common::tenant::tenant_allowed(operator_tid, existing.tenant_id) {
+                        return Err(ServiceError::forbidden(&crate::tr!(
+                            "error.common.forbidden"
+                        )));
+                    }
+
                     // 1. 事务内重新检查子部门（存在性下推 SQL：只数行，不搬行）
                     // b475：sys_dept.del_flag 与 sys_user/sys_role 同为 `.char().default("0")`
                     // 无 NOT NULL——SQL 三值逻辑下 `eq("0")` 漏掉 NULL 存活子部门，
@@ -850,7 +902,7 @@ impl SysDeptService {
                         ));
                     let child_count = dept_repo.base().count_conn(txn, child_select).await?;
                     if child_count > 0 {
-                        return Err(sea_orm::DbErr::Custom(crate::tr!(
+                        return Err(ServiceError::bad_request(&crate::tr!(
                             "error.dept.has_children"
                         )));
                     }
@@ -861,7 +913,7 @@ impl SysDeptService {
                         .count(txn)
                         .await?;
                     if role_count > 0 {
-                        return Err(sea_orm::DbErr::Custom(crate::tr!(
+                        return Err(ServiceError::bad_request(&crate::tr!(
                             "error.dept.assigned_to_role"
                         )));
                     }
@@ -874,19 +926,47 @@ impl SysDeptService {
                         .filter(crate::common::alive::user_alive_condition());
                     let user_count = user_repo.base().count_conn(txn, user_select).await?;
                     if user_count > 0 {
-                        return Err(sea_orm::DbErr::Custom(crate::tr!("error.dept.has_users")));
+                        return Err(ServiceError::bad_request(&crate::tr!(
+                            "error.dept.has_users"
+                        )));
                     }
 
-                    // 3.5 多部门任职：物理清理该部门的兼职记录（sys_user_dept）——
+                    // 审计合规域：变更前快照（取自闸内权威行，不用锁外旧快照）
+                    let before_snapshot =
+                        crate::common::audit_snapshot::snapshot_or_null(&existing, "delete_dept");
+                    let snapshot_update_time = existing.update_time;
+                    let am = SysDeptActiveModel {
+                        del_flag: Set(Some("2".to_string())),
+                        update_by: Set(Some(operator.clone())),
+                        // b456：软删落删除时刻（回收站/到期清理的唯一依据）
+                        update_time: Set(Some(crate::common::datetime::now_naive())),
+                        ..Default::default()
+                    };
+                    let time_filter = match snapshot_update_time {
+                        Some(t) => DeptColumn::UpdateTime.eq(t),
+                        None => DeptColumn::UpdateTime.is_null(),
+                    };
+                    let changed = SysDept::update_many()
+                        .set(am)
+                        .filter(DeptColumn::DeptId.eq(dept_id))
+                        .filter(time_filter)
+                        .filter(crate::common::alive::del_flag_alive_condition(
+                            DeptColumn::DelFlag,
+                        ))
+                        .exec(txn)
+                        .await?;
+                    if changed.rows_affected != 1 {
+                        let alive = dept_repo.find_active_by_id_conn(txn, dept_id).await?;
+                        return Err(if alive.is_some() {
+                            ServiceError::bad_request(&crate::tr!("error.dept.conflict"))
+                        } else {
+                            ServiceError::not_found(&crate::tr!("error.dept.not_found"))
+                        });
+                    }
+
+                    // 4. 多部门任职：物理清理该部门的兼职记录（sys_user_dept）——
                     // 兼职属弱关联（主部门才阻断删除），部门删除时自动解除兼职
                     user_dept_repo.delete_by_dept_id_conn(txn, dept_id).await?;
-
-                    // 4. 软删除（del_flag = '2'）
-                    let mut am: SysDeptActiveModel = existing.into();
-                    am.del_flag = Set(Some("2".to_string()));
-                    // b456：软删落删除时刻（回收站/到期清理的唯一依据）
-                    am.update_time = Set(Some(crate::common::datetime::now_naive()));
-                    dept_repo.base().update_conn(txn, am).await?;
 
                     // 审计合规域：DELETE 变更留痕（同事务提交/回滚）
                     crate::service::sys_audit_change_service::audit_delete(
@@ -903,17 +983,9 @@ impl SysDeptService {
                 }
                 .boxed()
             })
-            .await;
-
-        match txn_result {
-            Ok(()) => Ok(()),
-            // TOCTOU 检查的业务错误：映射为 400 bad_request
-            Err(sea_orm::TransactionError::Transaction(sea_orm::DbErr::Custom(msg))) => {
-                Err(ServiceError::bad_request(&msg))
-            }
-            // 其他数据库/事务错误：走通用转换
-            Err(e) => Err(ServiceError::from(e)),
-        }
+            .await
+            .map_err(Self::map_dept_tx_error)?;
+        Ok(())
     }
 
     /// 部门下拉树（TreeSelect 格式，对齐前端 treeselect 接口）
@@ -1381,6 +1453,246 @@ mod tests {
         assert!(
             prod.matches("(del_flag IS NULL OR del_flag = '0')").count() >= 2,
             "ancestors 改写两方言分支必须 NULL-safe"
+        );
+    }
+}
+
+#[cfg(test)]
+mod b575_dept_write_tests {
+    //! b575：部门管理写路径 CAS / 显式列 / 存活过滤 / 软删幂等 / 树+RBAC 闸 /
+    //! 批量排序不碰已删行。全部跑在迁移后的真实 SQLite 库上（零 mock）。
+    use super::*;
+    use crate::entity::sys_audit_change::{Column as AuditCol, Entity as AuditEntity};
+    use crate::shared_store::{LocalStore, SharedStore};
+    use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter};
+    use std::sync::Arc;
+
+    async fn audit_count(db: &DatabaseConnection, table: &str, row_pk: &str, action: &str) -> u64 {
+        AuditEntity::find()
+            .filter(AuditCol::TableName.eq(table.to_string()))
+            .filter(AuditCol::RowPk.eq(row_pk.to_string()))
+            .filter(AuditCol::Action.eq(action.to_string()))
+            .count(db)
+            .await
+            .unwrap()
+    }
+
+    fn dept_add(name: &str, parent_id: Option<i64>) -> DeptAddDto {
+        DeptAddDto {
+            parent_id,
+            dept_name: name.to_string(),
+            order_num: Some(3),
+            leader: Some("张三".to_string()),
+            phone: Some("13800138000".to_string()),
+            email: Some("b575-dept@example.com".to_string()),
+            status: Some("0".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn b575_dept_writes_cas_delete_audit_and_sort_alive_only() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .unwrap();
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let svc = SysDeptService::new(db.clone(), store.clone());
+
+        let a = svc
+            .add_dept(dept_add("b575部门A", None), "creator", 0)
+            .await
+            .expect("新增部门 A");
+        assert_eq!(a.tenant_id, 0);
+        assert_eq!(a.ancestors.as_deref(), Some("0"));
+        assert_eq!(a.order_num, Some(3));
+        assert_eq!(a.leader.as_deref(), Some("张三"));
+
+        // 只改名称：缺省字段必须逐项保留，且 CAS 推进 update_time
+        let old_time =
+            chrono::NaiveDateTime::parse_from_str("2020-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+                .unwrap();
+        db.execute_unprepared(&format!(
+            "UPDATE sys_dept SET update_time = '2020-01-01 00:00:00' WHERE dept_id = {}",
+            a.dept_id
+        ))
+        .await
+        .expect("压低 update_time");
+        let edited = svc
+            .edit_dept(
+                DeptEditDto {
+                    dept_id: a.dept_id,
+                    parent_id: None,
+                    dept_name: Some("b575部门A改".to_string()),
+                    order_num: None,
+                    leader: None,
+                    phone: None,
+                    email: None,
+                    status: None,
+                },
+                "editor",
+                0,
+            )
+            .await
+            .expect("部分更新成功");
+        assert_eq!(edited.dept_name, "b575部门A改");
+        assert_eq!(edited.order_num, Some(3), "未传排序号不得被清空");
+        assert_eq!(edited.leader.as_deref(), Some("张三"));
+        assert_eq!(edited.phone.as_deref(), Some("13800138000"));
+        assert_eq!(edited.email.as_deref(), Some("b575-dept@example.com"));
+        assert_eq!(edited.status.as_deref(), Some("0"));
+        assert_eq!(edited.tenant_id, 0);
+        assert_eq!(edited.create_by.as_deref(), Some("creator"));
+        assert_eq!(edited.update_by.as_deref(), Some("editor"));
+        assert!(
+            edited.update_time.unwrap() > old_time,
+            "编辑必须推进 update_time"
+        );
+
+        // 子部门 + 换父：子部门祖先链随父移动同步更新
+        let child = svc
+            .add_dept(dept_add("b575子部门", Some(a.dept_id)), "creator", 0)
+            .await
+            .expect("新增子部门");
+        assert_eq!(child.ancestors, Some(format!("0,{}", a.dept_id)));
+        let parent = svc
+            .add_dept(dept_add("b575父部门", None), "creator", 0)
+            .await
+            .expect("新增父部门");
+        let moved = svc
+            .edit_dept(
+                DeptEditDto {
+                    dept_id: a.dept_id,
+                    parent_id: Some(parent.dept_id),
+                    dept_name: None,
+                    order_num: None,
+                    leader: None,
+                    phone: None,
+                    email: None,
+                    status: None,
+                },
+                "mover",
+                0,
+            )
+            .await
+            .expect("换父成功");
+        assert_eq!(moved.ancestors, Some(format!("0,{}", parent.dept_id)));
+        let relocated = svc
+            .dept_repo
+            .find_active_by_id(child.dept_id)
+            .await
+            .unwrap()
+            .expect("子部门仍存活");
+        assert_eq!(
+            relocated.ancestors,
+            Some(format!("0,{},{}", parent.dept_id, a.dept_id)),
+            "后代 ancestors 必须跟随新父链更新"
+        );
+
+        // 子部门有子节点？先删它必须成功（无用户/角色/子部门）
+        svc.delete_dept(child.dept_id, "deleter", 0)
+            .await
+            .expect("删除子部门");
+        let deleted_row = svc
+            .dept_repo
+            .base()
+            .find_by_id(child.dept_id)
+            .await
+            .unwrap()
+            .expect("软删行仍在回收站");
+        assert_eq!(deleted_row.del_flag.as_deref(), Some("2"));
+        assert_eq!(deleted_row.update_by.as_deref(), Some("deleter"));
+
+        // 批量排序不得改写已软删行（silent skip 保留，但零副作用）
+        svc.update_dept_sort(
+            DeptSortDto {
+                dept_ids: child.dept_id.to_string(),
+                order_nums: "88".to_string(),
+            },
+            "sorter",
+            0,
+        )
+        .await
+        .expect("排序静默跳过已删行");
+        let after_sort_deleted = svc
+            .dept_repo
+            .base()
+            .find_by_id(child.dept_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_sort_deleted.order_num, deleted_row.order_num,
+            "已软删部门不得被排序改写"
+        );
+        assert_eq!(
+            after_sort_deleted.update_time, deleted_row.update_time,
+            "已软删部门排序跳过时连 update_time 也不得变"
+        );
+
+        // 重复删除必须 404，且不重复写 DELETE 审计
+        let dup = svc
+            .delete_dept(child.dept_id, "deleter", 0)
+            .await
+            .expect_err("重复删除应 404");
+        assert_eq!(dup.code, 404, "{dup:?}");
+        assert_eq!(
+            audit_count(&db, "sys_dept", &child.dept_id.to_string(), "DELETE").await,
+            1,
+            "同一次删除只允许一条 DELETE 审计"
+        );
+
+        // 存活行排序仍然生效
+        svc.update_dept_sort(
+            DeptSortDto {
+                dept_ids: a.dept_id.to_string(),
+                order_nums: "42".to_string(),
+            },
+            "sorter",
+            0,
+        )
+        .await
+        .expect("排序存活行");
+        let after_sort = svc
+            .dept_repo
+            .find_active_by_id(a.dept_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_sort.order_num, Some(42));
+
+        // 删除入口需持 rbac_bind：闸被占 ⇒ 429 且一行不改
+        let mut holder = crate::common::write_guard::acquire_rbac_bind(&store)
+            .await
+            .expect("预占 RBAC 闸");
+        let blocked = svc
+            .delete_dept(a.dept_id, "deleter", 0)
+            .await
+            .expect_err("闸被占时删除必须拒绝");
+        assert_eq!(blocked.code, 429, "{blocked:?}");
+        assert!(
+            svc.dept_repo
+                .find_active_by_id(a.dept_id)
+                .await
+                .unwrap()
+                .is_some(),
+            "429 的语义是本次一行都没改，部门必须仍存活"
+        );
+        holder.release().await;
+
+        svc.delete_dept(a.dept_id, "deleter", 0)
+            .await
+            .expect("释放后删除成功");
+        assert!(
+            svc.dept_repo
+                .find_active_by_id(a.dept_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "成功后必须已软删"
+        );
+        assert_eq!(
+            audit_count(&db, "sys_dept", &a.dept_id.to_string(), "DELETE").await,
+            1,
+            "删除 A 只写一条 DELETE 审计"
         );
     }
 }

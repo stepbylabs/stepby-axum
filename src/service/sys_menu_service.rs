@@ -196,6 +196,45 @@ impl SysMenuService {
         self.menu_repo.base().db()
     }
 
+    /// b575：菜单管理事务统一错误映射——保留闭包内已构造的业务错误，
+    /// 仅把连接层错误折叠为 500 `tx_failed` 并保留 source。
+    fn map_menu_tx_error(e: sea_orm::TransactionError<ServiceError>) -> ServiceError {
+        match e {
+            sea_orm::TransactionError::Transaction(se) => se,
+            sea_orm::TransactionError::Connection(db_err) => {
+                tracing::error!("菜单管理事务连接错误: {}", db_err);
+                ServiceError::internal(&crate::tr!("error.common.tx_failed")).with_source(db_err)
+            }
+        }
+    }
+
+    /// b575：权限标识查重单一出口（add/edit 共用）。
+    ///
+    /// 只对**最终会落库**的 perms 判定：目录（M）经 `apply_menu_type_rules` 已清空
+    /// perms，不应再拿请求里残留的 perms 去撞别的菜单；空串/None 表示无权限点，
+    /// 允许多个目录/无权限页面并存。调用方持 `menu_tree_key`，检查与写入同临界区。
+    async fn ensure_perm_available(
+        &self,
+        perms: Option<&str>,
+        exclude_menu_id: Option<i64>,
+    ) -> Result<(), ServiceError> {
+        let Some(perms) = perms.filter(|p| !p.is_empty()) else {
+            return Ok(());
+        };
+        let mut select = SysMenu::find().filter(MenuColumn::Perms.eq(perms)).filter(
+            crate::common::alive::del_flag_alive_condition(MenuColumn::DelFlag),
+        );
+        if let Some(menu_id) = exclude_menu_id {
+            select = select.filter(MenuColumn::MenuId.ne(menu_id));
+        }
+        if self.menu_repo.base().find_one(select).await?.is_some() {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.menu.perm_exists"
+            )));
+        }
+        Ok(())
+    }
+
     // ==================== 缓存辅助方法 ====================
 
     /// 失效指定用户的权限缓存（best-effort，失败仅记日志不阻断业务）
@@ -330,9 +369,10 @@ impl SysMenuService {
                 let operator = operator.clone();
                 async move {
                     for (menu_id, order_num) in menu_ids.iter().zip(order_nums.iter()) {
-                        // 直接 UPDATE order_num：未匹配到记录时 affected_rows=0，
+                        // 直接 UPDATE order_num：未匹配到记录 / 已软删时 affected_rows=0，
                         // 等价于原 find_by_id 后 continue 的 silent skip 行为（前端可能传了已删除的 ID），
                         // 同时避免"先查完整实体再保存全行"的两轮 DB 往返。
+                        // b575：仓储侧已补存活过滤，软删行不再被改写。
                         menu_repo
                             .update_sort_conn(txn, *menu_id, *order_num, &operator, now)
                             .await?;
@@ -454,21 +494,10 @@ impl SysMenuService {
             }
         }
 
-        // perms 查重（仅 menu_type='C' 或 'F' 时，通过 Repository；闸内权威判定）
-        if (menu_type == menu_kind::MENU || menu_type == menu_kind::BUTTON)
-            && let Some(ref perms) = dto.perms
-            && !perms.is_empty()
-        {
-            let select = SysMenu::find().filter(MenuColumn::Perms.eq(perms)).filter(
-                crate::common::alive::del_flag_alive_condition(MenuColumn::DelFlag),
-            );
-            let dup = self.menu_repo.base().find_one(select).await?;
-            if dup.is_some() {
-                return Err(ServiceError::bad_request(&crate::tr!(
-                    "error.menu.perm_exists"
-                )));
-            }
-        }
+        // perms 查重（仅按**有效 perms**判定：M 目录已被 apply_menu_type_rules 清空，
+        // 不会与任何菜单冲突；C/F 的权限标识必须全局唯一。闸内权威判定）
+        self.ensure_perm_available(perms_val.as_deref(), None)
+            .await?;
 
         let now = crate::common::datetime::now_naive();
         let mut am = SysMenuActiveModel {
@@ -571,16 +600,12 @@ impl SysMenuService {
         dto: MenuEditDto,
         operator: &str,
     ) -> Result<SysMenuModel, ServiceError> {
-        // 查询菜单是否存在
+        // 查询菜单是否存在（b575：仓储 `find_by_id` 只返回存活行；闸内重读为权威判定）
         let existing = self
             .menu_repo
-            .base()
             .find_by_id(dto.menu_id)
             .await?
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.menu.not_found")))?;
-        if existing.del_flag.as_deref() == Some("2") {
-            return Err(ServiceError::not_found(&crate::tr!("error.menu.not_found")));
-        }
 
         // parent_id 校验
         let parent_id = dto.parent_id.unwrap_or(existing.parent_id.unwrap_or(0));
@@ -613,26 +638,8 @@ impl SysMenuService {
             }
         }
 
-        // perms 查重：若 perms 变更，校验新 perms 是否已被其他菜单占用（通过 Repository）
+        // 按 menu_type 分支处理（先做类型白名单 + 字段归一，再按**有效 perms**查重）
         let new_perms = dto.perms.clone().or(existing.perms.clone());
-        if let Some(ref perms) = new_perms
-            && !perms.is_empty()
-        {
-            let select = SysMenu::find()
-                .filter(MenuColumn::Perms.eq(perms))
-                .filter(crate::common::alive::del_flag_alive_condition(
-                    MenuColumn::DelFlag,
-                ))
-                .filter(MenuColumn::MenuId.ne(dto.menu_id));
-            let dup = self.menu_repo.base().find_one(select).await?;
-            if dup.is_some() {
-                return Err(ServiceError::bad_request(&crate::tr!(
-                    "error.menu.perm_exists"
-                )));
-            }
-        }
-
-        // 按 menu_type 分支处理
         let menu_type = dto
             .menu_type
             .clone()
@@ -658,37 +665,16 @@ impl SysMenuService {
             dto.path.clone().or(existing.path.clone()),
         );
         ensure_menu_perm_format(perms_val.as_deref())?;
+        // b575：只查最终落库的 perms。此前查重排在 menu_type 归一之前，把目录（M）
+        // 请求里已注定被清空的 `perms` 也拿去撞库 ⇒ 合法改目录被误报「权限标识已存在」。
+        self.ensure_perm_available(perms_val.as_deref(), Some(dto.menu_id))
+            .await?;
 
         let now = crate::common::datetime::now_naive();
-        // 审计合规域：变更前快照（必须在 existing 被 move 进 ActiveModel 之前计算）
+        // 审计合规域：变更前快照（取自闸内权威行，不能把 existing 整行回写）
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_menu");
-        let mut am: SysMenuActiveModel = existing.into();
-        am.parent_id = Set(Some(parent_id));
-        if let Some(ref name) = dto.menu_name {
-            am.menu_name = Set(name.clone());
-        }
-        if let Some(order) = dto.order_num {
-            am.order_num = Set(Some(order));
-        }
-        am.path = Set(path_val);
-        am.component = Set(component_val);
-        if let Some(ref q) = dto.query {
-            am.query = Set(Some(q.clone()));
-        }
-        if let Some(ref rn) = dto.route_name {
-            am.route_name = Set(Some(rn.clone()));
-        }
-        if let Some(ref frame) = dto.is_frame {
-            am.is_frame = Set(Some(frame.clone()));
-        }
-        if let Some(ref cache) = dto.is_cache {
-            am.is_cache = Set(Some(cache.clone()));
-        }
-        am.menu_type = Set(Some(menu_type));
-        if let Some(ref vis) = dto.visible {
-            am.visible = Set(Some(vis.clone()));
-        }
+        let snapshot_update_time = existing.update_time;
         // yn 旗标闸（b378）：visible/is_frame/is_cache 前端 radio 只发 0/1；
         // 任意串让 auth 路由装配的精确匹配（visible=="1"/is_frame!="0"/is_cache=="1"）
         // 全部静默失真（菜单恒显/外链判定漂移/缓存开关失效）
@@ -698,34 +684,106 @@ impl SysMenuService {
             ("is_cache", dto.is_cache.as_ref()),
         ])?;
         crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
-        if let Some(ref status) = dto.status {
-            am.status = Set(Some(status.clone()));
-        }
-        am.perms = Set(perms_val);
-        if let Some(ref icon) = dto.icon {
-            am.icon = Set(Some(icon.clone()));
-        }
-        if let Some(ref i18n_key) = dto.i18n_key {
-            am.i18n_key = Set(Some(i18n_key.clone()));
-        }
-        if let Some(ref remark) = dto.remark {
-            am.remark = Set(Some(remark.clone()));
-        }
-        am.update_by = Set(Some(operator.to_string()));
-        am.update_time = Set(Some(now));
 
-        // 事务：更新 + 审计留痕原子化（同事务提交/回滚）
-        let menu_repo = self.menu_repo.clone();
+        // b575：显式列更新 + update_time 快照 CAS + 存活过滤 + rows_affected 判据。
+        // 不把 existing 整行转 ActiveModel 回写：并发批量排序改了 order_num 时，
+        // 旧快照回写会把排序改回旧值并抹掉对方的 update_time/update_by；CAS 落空后
+        // 回读区分 404（已删）与 400（并发修改，请刷新重试）。
         let operator_owned = operator.to_string();
+        let menu_repo = self.menu_repo.clone();
+        let menu_id = dto.menu_id;
+        let order_num = dto.order_num;
         let updated = self
             .db()
-            .transaction::<_, SysMenuModel, sea_orm::DbErr>(|txn| {
+            .transaction::<_, SysMenuModel, ServiceError>(|txn| {
                 let menu_repo = menu_repo.clone();
-                let am = am;
                 let before_snapshot = before_snapshot.clone();
-                let operator = operator_owned.clone();
-                Box::pin(async move {
-                    let updated = menu_repo.base().update_conn(txn, am).await?;
+                let operator_owned = operator_owned.clone();
+                let menu_name = dto.menu_name.clone();
+                let query = dto.query.clone();
+                let route_name = dto.route_name.clone();
+                let is_frame = dto.is_frame.clone();
+                let is_cache = dto.is_cache.clone();
+                let visible = dto.visible.clone();
+                let status = dto.status.clone();
+                let icon = dto.icon.clone();
+                let i18n_key = dto.i18n_key.clone();
+                let remark = dto.remark.clone();
+                let menu_type = menu_type.clone();
+                let perms_val = perms_val.clone();
+                let component_val = component_val.clone();
+                let path_val = path_val.clone();
+                async move {
+                    let mut am = SysMenuActiveModel {
+                        parent_id: Set(Some(parent_id)),
+                        menu_type: Set(Some(menu_type)),
+                        path: Set(path_val),
+                        component: Set(component_val),
+                        perms: Set(perms_val),
+                        update_by: Set(Some(operator_owned.clone())),
+                        update_time: Set(Some(now)),
+                        ..Default::default()
+                    };
+                    if let Some(name) = menu_name {
+                        am.menu_name = Set(name);
+                    }
+                    if let Some(order) = order_num {
+                        am.order_num = Set(Some(order));
+                    }
+                    if let Some(q) = query {
+                        am.query = Set(Some(q));
+                    }
+                    if let Some(rn) = route_name {
+                        am.route_name = Set(Some(rn));
+                    }
+                    if let Some(frame) = is_frame {
+                        am.is_frame = Set(Some(frame));
+                    }
+                    if let Some(cache) = is_cache {
+                        am.is_cache = Set(Some(cache));
+                    }
+                    if let Some(vis) = visible {
+                        am.visible = Set(Some(vis));
+                    }
+                    if let Some(status) = status {
+                        am.status = Set(Some(status));
+                    }
+                    if let Some(icon) = icon {
+                        am.icon = Set(Some(icon));
+                    }
+                    if let Some(i18n_key) = i18n_key {
+                        am.i18n_key = Set(Some(i18n_key));
+                    }
+                    if let Some(remark) = remark {
+                        am.remark = Set(Some(remark));
+                    }
+                    let time_filter = match snapshot_update_time {
+                        Some(t) => MenuColumn::UpdateTime.eq(t),
+                        None => MenuColumn::UpdateTime.is_null(),
+                    };
+                    let changed = SysMenu::update_many()
+                        .set(am)
+                        .filter(MenuColumn::MenuId.eq(menu_id))
+                        .filter(time_filter)
+                        .filter(crate::common::alive::del_flag_alive_condition(
+                            MenuColumn::DelFlag,
+                        ))
+                        .exec(txn)
+                        .await?;
+                    if changed.rows_affected != 1 {
+                        let alive = menu_repo.find_active_by_id_conn(txn, menu_id).await?;
+                        return Err(if alive.is_some() {
+                            ServiceError::bad_request(&crate::tr!("error.menu.conflict"))
+                        } else {
+                            ServiceError::not_found(&crate::tr!("error.menu.not_found"))
+                        });
+                    }
+                    let updated = menu_repo
+                        .find_active_by_id_conn(txn, menu_id)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.menu.not_found"))
+                        })?;
                     // 审计合规域：UPDATE 变更留痕（同事务提交/回滚）
                     crate::service::sys_audit_change_service::audit_update(
                         txn,
@@ -734,13 +792,15 @@ impl SysMenuService {
                         &before_snapshot,
                         &updated,
                         None, // edit_menu 签名仅携带操作人用户名，ID 由回查补齐
-                        Some(operator.as_str()),
+                        Some(operator_owned.as_str()),
                     )
                     .await?;
                     Ok(updated)
-                })
+                }
+                .boxed()
             })
-            .await?;
+            .await
+            .map_err(Self::map_menu_tx_error)?;
         // 菜单变更影响所有用户权限，全量失效权限缓存
         self.invalidate_all_perm_cache().await;
         Ok(updated)
@@ -748,18 +808,11 @@ impl SysMenuService {
 
     /// 删除菜单（事务：子菜单校验 + 菜单分配校验 + 软删除 + 清理 sys_role_menu；含 DELETE 审计留痕）
     pub async fn delete_menu(&self, menu_id: i64, operator: &str) -> Result<(), ServiceError> {
-        let existing = self
-            .menu_repo
-            .base()
+        // 闸外只做快速 404（不存在时不必抢三把全局锁）；权威存在性/快照/校验全部在闸内事务重做。
+        self.menu_repo
             .find_by_id(menu_id)
             .await?
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.menu.not_found")))?;
-        if existing.del_flag.as_deref() == Some("2") {
-            return Err(ServiceError::not_found(&crate::tr!("error.menu.not_found")));
-        }
-        // 审计合规域：变更前快照（existing 随后被 move 进事务闭包）
-        let before_snapshot =
-            crate::common::audit_snapshot::snapshot_or_null(&existing, "delete_menu");
 
         // b338：与 `add_role` / `edit_role` 的菜单授予、字段权限矩阵写入共用一把闸。
         // 覆盖「子菜单/角色分配校验 → 软删 → 清理 sys_role_menu → 提交」整窗。
@@ -795,27 +848,32 @@ impl SysMenuService {
         let role_menu_repo = self.role_menu_repo.clone();
         let operator_owned = operator.to_string();
         // R12 TOCTOU 修复：将子菜单和角色分配校验移入事务内（与 delete_role/delete_dept 一致）
-        let txn_result = self
-            .db()
-            .transaction::<_, (), sea_orm::DbErr>(|txn| {
+        // b575：事务内重新读取存活行——锁外读到的旧行不再作为软删快照；
+        // 等待三把锁期间被他人编辑的字段不会随整行回写一起回滚，重复删除第二次
+        // 闸内重读为 None ⇒ 404，不再重复成功并重复写 DELETE 审计。
+        self.db()
+            .transaction::<_, (), ServiceError>(|txn| {
                 let menu_repo = menu_repo.clone();
                 let role_menu_repo = role_menu_repo.clone();
-                let before_snapshot = before_snapshot.clone();
                 let operator = operator_owned.clone();
                 async move {
-                    // 1. 事务内重新检查子菜单
+                    // 0. 闸内权威重读（存活行）
+                    let existing = menu_repo
+                        .find_active_by_id_conn(txn, menu_id)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.menu.not_found"))
+                        })?;
+
+                    // 1. 事务内重新检查子菜单（只数行，不搬整行）
                     let child_select = SysMenu::find()
                         .filter(MenuColumn::ParentId.eq(menu_id))
                         .filter(crate::common::alive::del_flag_alive_condition(
                             MenuColumn::DelFlag,
                         ));
-                    let child_count = menu_repo
-                        .base()
-                        .find_many_conn(txn, child_select)
-                        .await?
-                        .len() as u64;
+                    let child_count = menu_repo.base().count_conn(txn, child_select).await?;
                     if child_count > 0 {
-                        return Err(sea_orm::DbErr::Custom(crate::tr!(
+                        return Err(ServiceError::bad_request(&crate::tr!(
                             "error.menu.has_children"
                         )));
                     }
@@ -823,17 +881,43 @@ impl SysMenuService {
                     // 2. 事务内重新检查角色分配
                     let role_count = role_menu_repo.count_by_menu_id_conn(txn, menu_id).await?;
                     if role_count > 0 {
-                        return Err(sea_orm::DbErr::Custom(crate::tr!(
+                        return Err(ServiceError::bad_request(&crate::tr!(
                             "error.menu.assigned_to_role"
                         )));
                     }
 
-                    // 3. 软删除 sys_menu（通过 Repository 事务上下文）
-                    let mut am: SysMenuActiveModel = existing.into();
-                    am.del_flag = Set(Some("2".to_string()));
-                    // b456：软删落删除时刻（回收站/到期清理的唯一依据）
-                    am.update_time = Set(Some(crate::common::datetime::now_naive()));
-                    menu_repo.base().update_conn(txn, am).await?;
+                    // 3. 软删除 sys_menu：显式列 + update_time 快照 CAS + 存活过滤
+                    let before_snapshot =
+                        crate::common::audit_snapshot::snapshot_or_null(&existing, "delete_menu");
+                    let snapshot_update_time = existing.update_time;
+                    let am = SysMenuActiveModel {
+                        del_flag: Set(Some("2".to_string())),
+                        update_by: Set(Some(operator.clone())),
+                        // b456：软删落删除时刻（回收站/到期清理的唯一依据）
+                        update_time: Set(Some(crate::common::datetime::now_naive())),
+                        ..Default::default()
+                    };
+                    let time_filter = match snapshot_update_time {
+                        Some(t) => MenuColumn::UpdateTime.eq(t),
+                        None => MenuColumn::UpdateTime.is_null(),
+                    };
+                    let changed = SysMenu::update_many()
+                        .set(am)
+                        .filter(MenuColumn::MenuId.eq(menu_id))
+                        .filter(time_filter)
+                        .filter(crate::common::alive::del_flag_alive_condition(
+                            MenuColumn::DelFlag,
+                        ))
+                        .exec(txn)
+                        .await?;
+                    if changed.rows_affected != 1 {
+                        let alive = menu_repo.find_active_by_id_conn(txn, menu_id).await?;
+                        return Err(if alive.is_some() {
+                            ServiceError::bad_request(&crate::tr!("error.menu.conflict"))
+                        } else {
+                            ServiceError::not_found(&crate::tr!("error.menu.not_found"))
+                        });
+                    }
                     // 审计合规域：DELETE 变更留痕（同事务提交/回滚）
                     crate::service::sys_audit_change_service::audit_delete(
                         txn,
@@ -876,16 +960,8 @@ impl SysMenuService {
                 }
                 .boxed()
             })
-            .await;
-
-        match txn_result {
-            Ok(()) => {}
-            // TOCTOU 检查的业务错误：映射为 400 bad_request
-            Err(sea_orm::TransactionError::Transaction(sea_orm::DbErr::Custom(msg))) => {
-                return Err(ServiceError::bad_request(&msg));
-            }
-            Err(e) => return Err(ServiceError::from(e)),
-        }
+            .await
+            .map_err(Self::map_menu_tx_error)?;
         // 菜单变更影响所有用户权限，全量失效权限缓存
         self.invalidate_all_perm_cache().await;
 
@@ -1494,6 +1570,303 @@ mod tests {
         assert!(
             !mutated.contains("nav_cascade_key("),
             "变异：拆掉 nav_cascade_key 后判据必须失效 ⇒ 本锁红"
+        );
+    }
+}
+
+#[cfg(test)]
+mod b575_menu_write_tests {
+    //! b575：菜单管理写路径显式列 CAS / 存活过滤 / 软删幂等 /
+    //! 权限标识查重只看有效 perms（目录不再误撞）/ 批量排序不碰已删行。
+    use super::*;
+    use crate::entity::sys_audit_change::{Column as AuditCol, Entity as AuditEntity};
+    use crate::shared_store::{LocalStore, SharedStore};
+    use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter};
+    use std::sync::Arc;
+
+    async fn audit_count(db: &DatabaseConnection, table: &str, row_pk: &str, action: &str) -> u64 {
+        AuditEntity::find()
+            .filter(AuditCol::TableName.eq(table.to_string()))
+            .filter(AuditCol::RowPk.eq(row_pk.to_string()))
+            .filter(AuditCol::Action.eq(action.to_string()))
+            .count(db)
+            .await
+            .unwrap()
+    }
+
+    fn menu_add(name: &str, menu_type: &str, perms: Option<&str>) -> MenuAddDto {
+        MenuAddDto {
+            parent_id: None,
+            menu_name: name.to_string(),
+            order_num: Some(5),
+            path: Some("/b575".to_string()),
+            component: Some("system/b575/index".to_string()),
+            query: Some("tab=1".to_string()),
+            route_name: Some("B575".to_string()),
+            is_frame: Some("0".to_string()),
+            is_cache: Some("1".to_string()),
+            menu_type: menu_type.to_string(),
+            visible: Some("0".to_string()),
+            status: Some("0".to_string()),
+            perms: perms.map(str::to_string),
+            icon: Some("list".to_string()),
+            i18n_key: Some("menu.b575".to_string()),
+            remark: Some("keep-me".to_string()),
+        }
+    }
+
+    fn menu_edit(menu_id: i64) -> MenuEditDto {
+        MenuEditDto {
+            menu_id,
+            parent_id: None,
+            menu_name: None,
+            order_num: None,
+            path: None,
+            component: None,
+            query: None,
+            route_name: None,
+            is_frame: None,
+            is_cache: None,
+            menu_type: None,
+            visible: None,
+            status: None,
+            perms: None,
+            icon: None,
+            i18n_key: None,
+            remark: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn b575_menu_writes_cas_perm_scope_delete_idempotent_and_sort_alive_only() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .unwrap();
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let svc = SysMenuService::new(db.clone(), store.clone());
+
+        let a = svc
+            .add_menu(
+                menu_add("b575菜单A", "C", Some("b575:menu:list")),
+                "creator",
+            )
+            .await
+            .expect("新增菜单 A");
+        assert_eq!(a.order_num, Some(5));
+        assert_eq!(a.perms.as_deref(), Some("b575:menu:list"));
+
+        // 新增撞 perms：400 且不得落库
+        let dup = svc
+            .add_menu(menu_add("b575撞键", "C", Some("b575:menu:list")), "creator")
+            .await
+            .expect_err("重复权限标识必须 400");
+        assert_eq!(dup.code, 400, "{dup:?}");
+
+        // 只改名称：缺省字段逐项保留，CAS 推进 update_time
+        let old_time =
+            chrono::NaiveDateTime::parse_from_str("2020-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+                .unwrap();
+        db.execute_unprepared(&format!(
+            "UPDATE sys_menu SET update_time = '2020-01-01 00:00:00' WHERE menu_id = {}",
+            a.menu_id
+        ))
+        .await
+        .expect("压低 update_time");
+        let mut edit = menu_edit(a.menu_id);
+        edit.menu_name = Some("b575菜单A改".to_string());
+        let edited = svc.edit_menu(edit, "editor").await.expect("部分编辑成功");
+        assert_eq!(edited.menu_name, "b575菜单A改");
+        assert_eq!(edited.order_num, Some(5), "未传排序号不得被清空");
+        assert_eq!(edited.path.as_deref(), Some("/b575"));
+        assert_eq!(edited.component.as_deref(), Some("system/b575/index"));
+        assert_eq!(edited.query.as_deref(), Some("tab=1"));
+        assert_eq!(edited.route_name.as_deref(), Some("B575"));
+        assert_eq!(edited.is_frame.as_deref(), Some("0"));
+        assert_eq!(edited.is_cache.as_deref(), Some("1"));
+        assert_eq!(edited.menu_type.as_deref(), Some("C"));
+        assert_eq!(edited.visible.as_deref(), Some("0"));
+        assert_eq!(edited.status.as_deref(), Some("0"));
+        assert_eq!(edited.perms.as_deref(), Some("b575:menu:list"));
+        assert_eq!(edited.icon.as_deref(), Some("list"));
+        assert_eq!(edited.i18n_key.as_deref(), Some("menu.b575"));
+        assert_eq!(edited.remark.as_deref(), Some("keep-me"));
+        assert_eq!(edited.create_by.as_deref(), Some("creator"));
+        assert_eq!(edited.update_by.as_deref(), Some("editor"));
+        assert!(
+            edited.update_time.unwrap() > old_time,
+            "编辑必须推进 update_time"
+        );
+
+        // 目录（M）会清空 perms：请求里残留一个已被 B 占用的 perms 也不得误报冲突
+        let b = svc
+            .add_menu(
+                menu_add("b575菜单B", "C", Some("b575:other:list")),
+                "creator",
+            )
+            .await
+            .expect("新增菜单 B");
+        let mut to_dir = menu_edit(a.menu_id);
+        to_dir.menu_type = Some("M".to_string());
+        to_dir.perms = Some("b575:other:list".to_string());
+        to_dir.path = Some("/b575-dir".to_string());
+        let as_dir = svc
+            .edit_menu(to_dir, "editor")
+            .await
+            .expect("改目录不应被已清空的 perms 误拦");
+        assert_eq!(as_dir.menu_type.as_deref(), Some("M"));
+        assert_eq!(as_dir.perms, None, "目录的 perms 必须被归一为 None");
+        assert_eq!(as_dir.component, None, "目录的 component 必须被归一为 None");
+        assert_eq!(as_dir.path.as_deref(), Some("/b575-dir"));
+
+        // C 菜单把 perms 改成 B 已占用的值：400 且原值不变
+        let e = svc
+            .add_menu(menu_add("b575菜单E", "C", Some("b575:e:list")), "creator")
+            .await
+            .expect("新增菜单 E");
+        let mut clash = menu_edit(e.menu_id);
+        clash.perms = Some("b575:other:list".to_string());
+        let clash_err = svc
+            .edit_menu(clash, "editor")
+            .await
+            .expect_err("撞 perms 的编辑必须 400");
+        assert_eq!(clash_err.code, 400, "{clash_err:?}");
+        let e_after_clash = svc
+            .menu_repo
+            .find_by_id(e.menu_id)
+            .await
+            .unwrap()
+            .expect("E 仍存活");
+        assert_eq!(e_after_clash.perms.as_deref(), Some("b575:e:list"));
+
+        // 删除 D：成功后可重复删除必须 404，且只留一条 DELETE 审计
+        let d = svc
+            .add_menu(
+                menu_add("b575菜单D", "C", Some("b575:sort:list")),
+                "creator",
+            )
+            .await
+            .expect("新增菜单 D");
+        svc.delete_menu(d.menu_id, "deleter")
+            .await
+            .expect("删除菜单 D");
+        let d_deleted = svc
+            .menu_repo
+            .base()
+            .find_by_id(d.menu_id)
+            .await
+            .unwrap()
+            .expect("软删行仍在回收站");
+        assert_eq!(d_deleted.del_flag.as_deref(), Some("2"));
+        assert_eq!(d_deleted.update_by.as_deref(), Some("deleter"));
+
+        let dup_del = svc
+            .delete_menu(d.menu_id, "deleter")
+            .await
+            .expect_err("重复删除应 404");
+        assert_eq!(dup_del.code, 404, "{dup_del:?}");
+        assert_eq!(
+            audit_count(&db, "sys_menu", &d.menu_id.to_string(), "DELETE").await,
+            1,
+            "同一次删除只允许一条 DELETE 审计"
+        );
+
+        // 批量排序不得改写已软删菜单
+        svc.update_menu_sort(
+            MenuSortDto {
+                menu_ids: d.menu_id.to_string(),
+                order_nums: "77".to_string(),
+            },
+            "sorter",
+        )
+        .await
+        .expect("排序静默跳过已删行");
+        let d_after_sort = svc
+            .menu_repo
+            .base()
+            .find_by_id(d.menu_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            d_after_sort.order_num, d_deleted.order_num,
+            "已软删菜单不得被排序改写"
+        );
+        assert_eq!(
+            d_after_sort.update_time, d_deleted.update_time,
+            "已软删菜单排序跳过时连 update_time 也不得变"
+        );
+
+        // 存活行排序生效
+        svc.update_menu_sort(
+            MenuSortDto {
+                menu_ids: e.menu_id.to_string(),
+                order_nums: "55".to_string(),
+            },
+            "sorter",
+        )
+        .await
+        .expect("排序存活行");
+        let e_after_sort = svc.menu_repo.find_by_id(e.menu_id).await.unwrap().unwrap();
+        assert_eq!(e_after_sort.order_num, Some(55));
+
+        // 删除入口需持 rbac_bind：闸被占 ⇒ 429 且一行不改
+        let mut holder = crate::common::write_guard::acquire_rbac_bind(&store)
+            .await
+            .expect("预占 RBAC 闸");
+        let blocked = svc
+            .delete_menu(e.menu_id, "deleter")
+            .await
+            .expect_err("闸被占时删除必须拒绝");
+        assert_eq!(blocked.code, 429, "{blocked:?}");
+        assert!(
+            svc.menu_repo.find_by_id(e.menu_id).await.unwrap().is_some(),
+            "429 的语义是本次一行都没改，菜单必须仍存活"
+        );
+        holder.release().await;
+
+        svc.delete_menu(e.menu_id, "deleter")
+            .await
+            .expect("释放后删除成功");
+        assert!(
+            svc.menu_repo.find_by_id(e.menu_id).await.unwrap().is_none(),
+            "成功后必须已软删"
+        );
+        assert_eq!(
+            audit_count(&db, "sys_menu", &e.menu_id.to_string(), "DELETE").await,
+            1,
+            "删除 E 只写一条 DELETE 审计"
+        );
+        // 清理现场：B 仍存活且 perms 未被误改
+        let b_now = svc.menu_repo.find_by_id(b.menu_id).await.unwrap().unwrap();
+        assert_eq!(b_now.perms.as_deref(), Some("b575:other:list"));
+    }
+
+    /// b575 形状锁：delete_menu 的闸内实现不得再整行搬子菜单计数，且写路径不得
+    /// 退回 `existing.into()` 整行回写；显式列 + CAS 判据必须在生产码中。
+    #[test]
+    fn b575_menu_delete_counts_via_sql_and_never_full_row_updates() {
+        let prod = crate::common::prod_scan::prod_file(
+            "src/service/sys_menu_service.rs",
+            &crate::common::prod_scan::Scan::default(),
+        )
+        .text();
+        assert_eq!(
+            prod.matches("find_many_conn(txn, child_select)").count(),
+            0,
+            "子菜单计数必须下推 SQL（count_conn），不得搬整行进内存"
+        );
+        assert_eq!(
+            prod.matches("base().update_conn(txn, am)").count(),
+            0,
+            "编辑/软删写路径不得再用整行 update_conn 覆盖并发字段"
+        );
+        assert!(
+            prod.matches("rows_affected != 1").count() >= 2,
+            "编辑与删除两条写路径都必须判 rows_affected"
+        );
+        assert!(
+            prod.contains("ensure_perm_available(perms_val.as_deref(), Some(dto.menu_id))"),
+            "编辑查重必须基于归一后的有效 perms"
         );
     }
 }
