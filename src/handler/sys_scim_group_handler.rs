@@ -158,6 +158,8 @@ pub async fn edit(
         .admin_update(
             id,
             operator.tenant_id(),
+            operator.user_id_i64()?,
+            operator.username(),
             body.mapping_type,
             body.binding_target_ids,
         )
@@ -203,7 +205,12 @@ pub async fn remove(
 
     state
         .scim_group_service
-        .admin_batch_delete(id_list, operator.tenant_id())
+        .admin_batch_delete(
+            id_list,
+            operator.tenant_id(),
+            operator.user_id_i64()?,
+            operator.username(),
+        )
         .await
         .map_err(scim_to_app)?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.delete")))

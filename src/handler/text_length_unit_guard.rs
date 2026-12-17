@@ -116,6 +116,13 @@ mod text_length_unit_guard_lock {
         ),
         // —— 刻意按字节 ——
         (
+            "src/common/upload.rs",
+            "file_name",
+            1,
+            Unit::Bytes,
+            "UTF-8 最坏 4 字节/字符的 O(1) 快速拒绝，真正上限仍由紧随其后的 chars().count() <= 255 判定",
+        ),
+        (
             "src/common/flow_graph.rs",
             "key",
             1,
@@ -233,13 +240,6 @@ mod text_length_unit_guard_lock {
             1,
             Unit::Bytes,
             "幂等键：字符集被限定为 ASCII，字节 == 字符",
-        ),
-        (
-            "src/utils/captcha.rs",
-            "code",
-            1,
-            Unit::Bytes,
-            "验证码是 ASCII 字符集",
         ),
         (
             "src/utils/password.rs",

@@ -51,6 +51,9 @@ use std::sync::Arc;
 const SCIM_GROUP_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
 pub const MAPPING_ROLE: &str = "role";
 pub const MAPPING_DEPT: &str = "dept";
+/// b580：组行并发写落败时的统一冲突文案（SCIM 与管理端共用 409 语义）。
+const GROUP_WRITE_CONFLICT_MSG: &str = "组信息已被其他操作修改，请刷新后重试";
+const GROUP_NOT_FOUND_MSG: &str = "Group not found";
 
 /// source 标记格式：'scim:{group_id}'
 fn scim_source(group_id: i64) -> String {
@@ -647,6 +650,8 @@ impl ScimGroupService {
         // `tenant_allowed`，平台凭据（tid=0）可操作租户组，此时两侧不同源。
         let member_ids = self.parse_member_ids(body, m.tenant_id).await?;
         let now = crate::common::datetime::now_naive();
+        // b580：快照版本固定在事务外读取的活跃组行上；写路径按 CAS 落库。
+        let snapshot_update_time = m.update_time;
         // b468：审计 before 快照（闭包内不能借用外层 m）
         let m_for_audit = m.clone();
 
@@ -659,11 +664,37 @@ impl ScimGroupService {
                     // 审计变成「记录了有人改过，但看不出改成了什么」
                     // （与 b462 立过的「before 必须在 update 之前读」是同一条）。
                     let before_members = member_ids_of(txn, m.group_id).await?;
-                    let mut am: GroupAM = m.clone().into();
-                    am.display_name = Set(display_name.clone());
-                    am.external_id = Set(external_id.clone());
-                    am.update_time = Set(Some(now));
-                    let group = am.update(txn).await.map_err(db_err_500)?;
+                    let am = GroupAM {
+                        display_name: Set(display_name.clone()),
+                        external_id: Set(external_id.clone()),
+                        update_time: Set(Some(now)),
+                        ..Default::default()
+                    };
+                    let changed = match update_group_if_snapshot_unchanged(
+                        txn,
+                        m.group_id,
+                        snapshot_update_time,
+                        am,
+                    )
+                    .await
+                    {
+                        Ok(n) => n,
+                        Err(e) if is_unique_violation(&e) => {
+                            return Err(ScimError::new(409, "externalId 已存在"));
+                        }
+                        Err(e) => return Err(db_err_500(e)),
+                    };
+                    if changed != 1 {
+                        return Err(classify_group_write_miss(txn, m.group_id)
+                            .await
+                            .map_err(db_err_500)?);
+                    }
+                    let group = ScimGroup::find_by_id(m.group_id)
+                        .one(txn)
+                        .await
+                        .map_err(db_err_500)?
+                        .filter(|g| g.del_flag.as_deref() != Some("2"))
+                        .ok_or_else(|| ScimError::new(404, GROUP_NOT_FOUND_MSG))?;
                     diff_members(txn, group.group_id, &group.mapping_type, &member_ids, now)
                         .await?;
                     // b468：PUT 是**全量覆盖**成员集合（diff 会增删授权）⇒ 一次请求可
@@ -727,6 +758,8 @@ impl ScimGroupService {
             .clone();
 
         // 解析目标状态（在同一事务内按序应用）
+        // b580：快照版本固定在事务外读取的活跃组行上。
+        let snapshot_update_time = m.update_time;
         // b468：审计 before 快照（闭包内不能借用外层 m）
         let m_for_audit = m.clone();
         let updated = self
@@ -736,8 +769,32 @@ impl ScimGroupService {
                     // b472：成员集合必须在**任何 op 执行前**读 —— 循环里的
                     // add/remove/replace members 会直接改库，读完再改就没有 before 了。
                     let before_members = member_ids_of(txn, m.group_id).await?;
-                    let mut current: GroupModel = m.clone();
                     let now = crate::common::datetime::now_naive();
+                    // b580：先用快照 CAS 抢占组行（推进 update_time）再做成员/绑定写；
+                    // 并发删除/编辑先提交时这里 0 行命中，整事务回滚，绝不复活已删组。
+                    let changed = update_group_if_snapshot_unchanged(
+                        txn,
+                        m.group_id,
+                        snapshot_update_time,
+                        GroupAM {
+                            update_time: Set(Some(now)),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(db_err_500)?;
+                    if changed != 1 {
+                        return Err(classify_group_write_miss(txn, m.group_id)
+                            .await
+                            .map_err(db_err_500)?);
+                    }
+                    let mut current: GroupModel = ScimGroup::find_by_id(m.group_id)
+                        .one(txn)
+                        .await
+                        .map_err(db_err_500)?
+                        .filter(|g| g.del_flag.as_deref() != Some("2"))
+                        .ok_or_else(|| ScimError::new(404, GROUP_NOT_FOUND_MSG))?;
+                    let initial_display_name = current.display_name.clone();
                     for op in &ops {
                         let op_name = op
                             .get("op")
@@ -833,6 +890,28 @@ impl ScimGroupService {
                             }
                         }
                     }
+                    // b580：displayName 是显式列更新（其余列保持 NotSet），
+                    // 并在写后回读权威行，审计 after 不再使用可能过期的内存态。
+                    if current.display_name != initial_display_name {
+                        ScimGroup::update_many()
+                            .set(GroupAM {
+                                display_name: Set(current.display_name.clone()),
+                                ..Default::default()
+                            })
+                            .filter(GroupCol::GroupId.eq(current.group_id))
+                            .filter(crate::common::alive::del_flag_alive_condition(
+                                GroupCol::DelFlag,
+                            ))
+                            .exec(txn)
+                            .await
+                            .map_err(db_err_500)?;
+                    }
+                    let saved = ScimGroup::find_by_id(current.group_id)
+                        .one(txn)
+                        .await
+                        .map_err(db_err_500)?
+                        .filter(|g| g.del_flag.as_deref() != Some("2"))
+                        .ok_or_else(|| ScimError::new(404, GROUP_NOT_FOUND_MSG))?;
                     // b468：PATCH 可增删成员（逐成员授权/撤销）⇒ 改"谁能访问什么"。
                     // before 用进入循环前的那一份（`current` 已被各 op 就地修改）。
                     // b472：两侧都带成员集合 —— 否则「这次把谁踢出组了」答不出。
@@ -842,14 +921,14 @@ impl ScimGroupService {
                         "scim_group_patch_before",
                     );
                     let after_with_members = crate::common::audit_snapshot::snapshot_with_members(
-                        &current,
-                        &member_ids_of(txn, current.group_id).await?,
+                        &saved,
+                        &member_ids_of(txn, saved.group_id).await?,
                         "scim_group_patch_after",
                     );
                     crate::service::sys_audit_change_service::record_change(
                         txn,
                         "sys_scim_group",
-                        &current.group_id.to_string(),
+                        &saved.group_id.to_string(),
                         crate::service::sys_audit_change_service::ACTION_UPDATE,
                         Some(before_with_members),
                         Some(after_with_members),
@@ -862,10 +941,7 @@ impl ScimGroupService {
                     )
                     .await
                     .map_err(db_err_500)?;
-                    let mut am: GroupAM = current.clone().into();
-                    am.update_time = Set(Some(now));
-                    let group = am.update(txn).await.map_err(db_err_500)?;
-                    Ok(group)
+                    Ok(saved)
                 })
             })
             .await;
@@ -877,7 +953,7 @@ impl ScimGroupService {
     /// DELETE /Groups/{id}：软删 + 清成员/绑定 + 撤销仅本组 source 的授权与兼职。
     pub async fn delete_group(&self, id: i64) -> Result<(), ScimError> {
         let m = self.find_active(id).await?;
-        self.teardown(m.group_id).await
+        self.teardown(m.group_id, None, "scim").await
     }
 
     // ==================== 管理端（JWT 鉴权 /system/scim-groups） ====================
@@ -1038,6 +1114,8 @@ impl ScimGroupService {
         &self,
         id: i64,
         operator_tid: i64,
+        operator_id: i64,
+        operator_name: &str,
         mapping_type: Option<String>,
         binding_target_ids: Option<Vec<i64>>,
     ) -> Result<ScimGroupAdminDetail, ScimError> {
@@ -1056,6 +1134,8 @@ impl ScimGroupService {
             })?;
         }
         let _rbac_guard = self.lock_rbac_bind().await?;
+        let binding_target_ids = binding_target_ids
+            .map(|targets| crate::common::batch_ids::dedupe_preserving_order(&targets));
         let m = self.find_active_scoped(id, operator_tid).await?;
         if let Some(mt) = &mapping_type {
             if mt != MAPPING_ROLE && mt != MAPPING_DEPT {
@@ -1156,23 +1236,104 @@ impl ScimGroupService {
             }
         }
         let now = crate::common::datetime::now_naive();
+        // b580：无任何写项时保持只读详情，不再空跑事务/失效权限缓存。
+        if mapping_type.is_none() && binding_target_ids.is_none() {
+            return self.admin_detail(id, operator_tid).await;
+        }
+        let snapshot_update_time = m.update_time;
+        let operator_name_owned = operator_name.to_string();
+        let mapping_type_for_tx = mapping_type.clone();
+        let binding_targets_for_tx = binding_target_ids.clone();
+        let m_for_audit = m.clone();
         self.db()
             .transaction::<_, (), ScimError>(|txn| {
                 Box::pin(async move {
-                    if let Some(mt) = &mapping_type {
-                        let mut am: GroupAM = m.clone().into();
-                        am.mapping_type = Set(mt.clone());
-                        am.update_time = Set(Some(now));
-                        am.update(txn).await.map_err(db_err_500)?;
+                    // b580：管理端改 mappingType 或绑定集合都会改变组成员的有效权限，
+                    // 统一经 update_time 快照 CAS 推进组版本；落败区分 409/404。
+                    let am = GroupAM {
+                        mapping_type: match &mapping_type_for_tx {
+                            Some(mt) => Set(mt.clone()),
+                            None => sea_orm::NotSet,
+                        },
+                        update_time: Set(Some(now)),
+                        ..Default::default()
+                    };
+                    let changed =
+                        update_group_if_snapshot_unchanged(txn, id, snapshot_update_time, am)
+                            .await
+                            .map_err(db_err_500)?;
+                    if changed != 1 {
+                        return Err(classify_group_write_miss(txn, id)
+                            .await
+                            .map_err(db_err_500)?);
                     }
-                    if let Some(targets) = &binding_target_ids {
-                        let gid = m.group_id;
-                        let mt = mapping_type
+                    let current = ScimGroup::find_by_id(id)
+                        .one(txn)
+                        .await
+                        .map_err(db_err_500)?
+                        .filter(|g| g.del_flag.as_deref() != Some("2"))
+                        .ok_or_else(|| ScimError::new(404, GROUP_NOT_FOUND_MSG))?;
+                    if let Some(mt) = &mapping_type_for_tx
+                        && *mt != m_for_audit.mapping_type
+                    {
+                        let has_binding = GroupBinding::find()
+                            .filter(BindingCol::GroupId.eq(id))
+                            .one(txn)
+                            .await
+                            .map_err(db_err_500)?
+                            .is_some();
+                        if has_binding {
+                            return Err(ScimError::new(
+                                400,
+                                "mappingType 变更前必须先清空绑定目标",
+                            ));
+                        }
+                    }
+                    let before_members = member_ids_of(txn, id).await?;
+                    let before_bindings = binding_ids_of(txn, id).await?;
+                    if let Some(targets) = &binding_targets_for_tx {
+                        let mt = mapping_type_for_tx
                             .as_deref()
-                            .unwrap_or(&m.mapping_type)
+                            .unwrap_or(&current.mapping_type)
                             .to_string();
-                        apply_bindings_diff(txn, gid, &mt, targets, now).await?;
+                        apply_bindings_diff(txn, id, &mt, targets, now).await?;
                     }
+                    let after_group = ScimGroup::find_by_id(id)
+                        .one(txn)
+                        .await
+                        .map_err(db_err_500)?
+                        .filter(|g| g.del_flag.as_deref() != Some("2"))
+                        .ok_or_else(|| ScimError::new(404, GROUP_NOT_FOUND_MSG))?;
+                    let after_members = member_ids_of(txn, id).await?;
+                    let after_bindings = binding_ids_of(txn, id).await?;
+                    let before_snapshot = snapshot_group_with_bindings(
+                        &m_for_audit,
+                        &before_members,
+                        &before_bindings,
+                        "scim_group_admin_update_before",
+                    );
+                    let after_snapshot = snapshot_group_with_bindings(
+                        &after_group,
+                        &after_members,
+                        &after_bindings,
+                        "scim_group_admin_update_after",
+                    );
+                    crate::service::sys_audit_change_service::record_change(
+                        txn,
+                        "sys_scim_group",
+                        &id.to_string(),
+                        crate::service::sys_audit_change_service::ACTION_UPDATE,
+                        Some(before_snapshot),
+                        Some(after_snapshot),
+                        crate::service::sys_audit_change_service::resolve_operator(
+                            txn,
+                            Some(operator_id),
+                            Some(&operator_name_owned),
+                        )
+                        .await,
+                    )
+                    .await
+                    .map_err(db_err_500)?;
                     Ok(())
                 })
             })
@@ -1183,9 +1344,16 @@ impl ScimGroupService {
 
     /// 管理端删除 = SCIM delete_group 同语义。
     /// v5-N2 Phase 3：按操作者租户校验（operator_tid=0 平台管理员不过滤）。
-    pub async fn admin_delete(&self, id: i64, operator_tid: i64) -> Result<(), ScimError> {
+    pub async fn admin_delete(
+        &self,
+        id: i64,
+        operator_tid: i64,
+        operator_id: i64,
+        operator_name: &str,
+    ) -> Result<(), ScimError> {
         let m = self.find_active_scoped(id, operator_tid).await?;
-        self.teardown(m.group_id).await
+        self.teardown(m.group_id, Some(operator_id), operator_name)
+            .await
     }
 
     /// 管理端批量删除：**一个事务内先全量校验、再统一拆除**。
@@ -1203,11 +1371,14 @@ impl ScimGroupService {
         &self,
         ids: Vec<i64>,
         operator_tid: i64,
+        operator_id: i64,
+        operator_name: &str,
     ) -> Result<(), ScimError> {
         let _rbac_guard = self.lock_rbac_bind().await?;
         // 去重保序：`?ids=5,5` 只应拆一次，错误点名也不重复
         // b130：换成 `common::batch_ids` 的唯一实现（原手写 `Vec::contains` 是 O(n²)）
         let unique = crate::common::batch_ids::dedupe_preserving_order(&ids);
+        let operator_name_owned = operator_name.to_string();
         self.db()
             .transaction::<_, (), ScimError>(|txn| {
                 Box::pin(async move {
@@ -1249,6 +1420,7 @@ impl ScimGroupService {
                             .one(txn)
                             .await
                             .map_err(db_err_500)?
+                            .filter(|g| g.del_flag.as_deref() != Some("2"))
                             .ok_or_else(|| ScimError::new(404, format!("Group not found: {id}")))?;
                         let members = member_ids_of(txn, *id).await?;
                         let before_snapshot = crate::common::audit_snapshot::snapshot_with_members(
@@ -1266,8 +1438,8 @@ impl ScimGroupService {
                             None,
                             crate::service::sys_audit_change_service::resolve_operator(
                                 txn,
-                                None,
-                                Some("scim"),
+                                Some(operator_id),
+                                Some(&operator_name_owned),
                             )
                             .await,
                         )
@@ -1283,7 +1455,12 @@ impl ScimGroupService {
     }
 
     /// 组 teardown 公共实现（软删 + 清成员/绑定 + 撤仅本组 source 的授权与兼职）
-    async fn teardown(&self, group_id: i64) -> Result<(), ScimError> {
+    async fn teardown(
+        &self,
+        group_id: i64,
+        operator_id: Option<i64>,
+        operator_name: &str,
+    ) -> Result<(), ScimError> {
         // b341：删组会撤 `sys_user_role` / `sys_user_dept` 中 `source='scim:{gid}'` 的行，
         // 与组同步、授权写入同属 RBAC 关联域。此前**单条删除是唯一不抢闸的写入口**
         // （批量版 `admin_batch_delete` 抢了、`create/put/patch` 也抢了）⇒ 删组事务提交后，
@@ -1294,6 +1471,7 @@ impl ScimGroupService {
         // 里 `source='scim:{gid}'` 的行）—— 这直接让一批用户**失去权限**。
         // b472：before 改到**事务内**读 —— 事务外读到的是另一版本，且
         // teardown 会先清成员表，之后再也读不出「删前组里有哪些人」。
+        let operator_name_owned = operator_name.to_string();
         self.db()
             .transaction::<_, (), ScimError>(|txn| {
                 Box::pin(async move {
@@ -1301,7 +1479,8 @@ impl ScimGroupService {
                         .one(txn)
                         .await
                         .map_err(db_err_500)?
-                        .ok_or_else(|| ScimError::new(404, "Group not found"))?;
+                        .filter(|g| g.del_flag.as_deref() != Some("2"))
+                        .ok_or_else(|| ScimError::new(404, GROUP_NOT_FOUND_MSG))?;
                     // 成员集合也必须在 teardown 之前读（它会把 member 表清空）
                     let members = member_ids_of(txn, group_id).await?;
                     let before_snapshot = crate::common::audit_snapshot::snapshot_with_members(
@@ -1319,8 +1498,8 @@ impl ScimGroupService {
                         None,
                         crate::service::sys_audit_change_service::resolve_operator(
                             txn,
-                            None,
-                            Some("scim"),
+                            operator_id,
+                            Some(&operator_name_owned),
                         )
                         .await,
                     )
@@ -1421,6 +1600,80 @@ pub struct ScimGroupAdminRow {
 
 fn db_err_500(e: sea_orm::DbErr) -> ScimError {
     scim_db_error(e)
+}
+
+/// b580：SCIM 组行显式列 + `update_time` 快照 CAS（含存量 NULL）。
+///
+/// 只在组仍存活（`del_flag` 为 NULL 或非 `'2'`）且版本未推进时落笔；返回影响行数，
+/// 落败由调用方经 `classify_group_write_miss` 区分 409 冲突 / 404 已删，杜绝
+/// 陈旧快照覆盖、软删组复活与并发双删重复写审计。
+async fn update_group_if_snapshot_unchanged<C: ConnectionTrait>(
+    conn: &C,
+    group_id: i64,
+    snapshot_update_time: Option<chrono::NaiveDateTime>,
+    am: GroupAM,
+) -> Result<u64, sea_orm::DbErr> {
+    let mut query = ScimGroup::update_many()
+        .set(am)
+        .filter(GroupCol::GroupId.eq(group_id))
+        .filter(crate::common::alive::del_flag_alive_condition(
+            GroupCol::DelFlag,
+        ));
+    query = match snapshot_update_time {
+        Some(t) => query.filter(GroupCol::UpdateTime.eq(t)),
+        None => query.filter(GroupCol::UpdateTime.is_null()),
+    };
+    Ok(query.exec(conn).await?.rows_affected)
+}
+
+/// b580：组行快照 CAS 落败后的 409/404 裁决（含软删与 NULL 存活判据）。
+async fn classify_group_write_miss<C: ConnectionTrait>(
+    conn: &C,
+    group_id: i64,
+) -> Result<ScimError, sea_orm::DbErr> {
+    let latest = ScimGroup::find_by_id(group_id).one(conn).await?;
+    let alive = latest.is_some_and(|g| g.del_flag.as_deref() != Some("2"));
+    Ok(if alive {
+        ScimError::new(409, GROUP_WRITE_CONFLICT_MSG)
+    } else {
+        ScimError::new(404, GROUP_NOT_FOUND_MSG)
+    })
+}
+
+/// b580：组绑定目标集合（升序去重），供管理端更新审计记录绑定 diff。
+async fn binding_ids_of<C: ConnectionTrait>(
+    conn: &C,
+    group_id: i64,
+) -> Result<Vec<i64>, ScimError> {
+    let rows = GroupBinding::find()
+        .filter(BindingCol::GroupId.eq(group_id))
+        .all(conn)
+        .await
+        .map_err(db_err_500)?;
+    let mut ids: Vec<i64> = rows.into_iter().map(|b| b.target_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+/// b580：管理端组更新复合审计快照 = 组抬头 + 成员集合 + 绑定目标集合。
+fn snapshot_group_with_bindings<T: serde::Serialize + ?Sized>(
+    group: &T,
+    members: &[i64],
+    bindings: &[i64],
+    site: &str,
+) -> serde_json::Value {
+    let mut base = crate::common::audit_snapshot::snapshot_with_members(group, members, site);
+    if let Some(obj) = base.as_object_mut() {
+        let mut sorted = bindings.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        obj.insert(
+            "_binding_targets".to_string(),
+            serde_json::Value::Array(sorted.into_iter().map(serde_json::Value::from).collect()),
+        );
+    }
+    base
 }
 
 /// 把"按 group_id 分组计数"的查询收敛成 `group_id → 行数` 映射。
@@ -1900,10 +2153,41 @@ async fn apply_bindings_diff<C: ConnectionTrait>(
     Ok(())
 }
 
-/// 组删除 teardown：软删组 + 清成员/绑定 + 撤仅本组 source 的授权与兼职
+/// 组删除 teardown：软删组 + 清成员/绑定 + 撤仅本组 source 的授权与兼职。
+/// b580：软删行先按活跃快照 CAS 抢占版本，再做级联清理；重复/竞态删除返回 404，
+/// 不复写已删组、不重复写 DELETE 审计。
 async fn teardown_group(txn: &DatabaseTransaction, group_id: i64) -> Result<(), ScimError> {
     let now = crate::common::datetime::now_naive();
     let src = scim_source(group_id);
+    let g = ScimGroup::find_by_id(group_id)
+        .one(txn)
+        .await
+        .map_err(db_err_500)?
+        .filter(|g| g.del_flag.as_deref() != Some("2"))
+        .ok_or_else(|| ScimError::new(404, GROUP_NOT_FOUND_MSG))?;
+    // 释放唯一键 `uk_scim_group_external_id`（唯一索引不含 del_flag）：
+    // IdP 侧删组后常用**同一个 externalId** 重新下发，占用不放会让 create 恒 409"已存在"，
+    // 而该组在管理端又已不可见 —— 死路。改名规则与全仓一致（见 common::soft_delete_key）。
+    let freed_external_id = g
+        .external_id
+        .as_deref()
+        .map(|ext| crate::common::soft_delete_key::freed_key(ext, group_id, 255));
+    let mut am = GroupAM {
+        del_flag: Set(Some("2".to_string())),
+        update_time: Set(Some(now)),
+        ..Default::default()
+    };
+    if let Some(freed) = freed_external_id {
+        am.external_id = Set(Some(freed));
+    }
+    let changed = update_group_if_snapshot_unchanged(txn, group_id, g.update_time, am)
+        .await
+        .map_err(db_err_500)?;
+    if changed != 1 {
+        return Err(classify_group_write_miss(txn, group_id)
+            .await
+            .map_err(db_err_500)?);
+    }
     // 撤销授权/兼职（仅本组来源）
     SysUserRole::delete_many()
         .filter(UserRoleCol::Source.eq(&src))
@@ -1926,27 +2210,6 @@ async fn teardown_group(txn: &DatabaseTransaction, group_id: i64) -> Result<(), 
         .exec(txn)
         .await
         .map_err(db_err_500)?;
-    // 组软删（审计保留）
-    if let Some(g) = ScimGroup::find_by_id(group_id)
-        .one(txn)
-        .await
-        .map_err(db_err_500)?
-    {
-        // 释放唯一键 `uk_scim_group_external_id`（唯一索引不含 del_flag）：
-        // IdP 侧删组后常用**同一个 externalId** 重新下发，占用不放会让 create 恒 409"已存在"，
-        // 而该组在管理端又已不可见 —— 死路。改名规则与全仓一致（见 common::soft_delete_key）。
-        let freed_external_id = g
-            .external_id
-            .as_deref()
-            .map(|ext| crate::common::soft_delete_key::freed_key(ext, group_id, 255));
-        let mut am: GroupAM = g.into();
-        am.del_flag = Set(Some("2".to_string()));
-        if let Some(freed) = freed_external_id {
-            am.external_id = Set(Some(freed));
-        }
-        am.update_time = Set(Some(now));
-        am.update(txn).await.map_err(db_err_500)?;
-    }
     Ok(())
 }
 
@@ -2183,7 +2446,7 @@ mod b472_audit_snapshot_tests {
             .find("let before_members = member_ids_of(txn, m.group_id)")
             .expect("patch 必须先读 before_members");
         let patch_current = prod
-            .find("let mut current: GroupModel = m.clone();")
+            .find("let mut current: GroupModel = ScimGroup::find_by_id(m.group_id)")
             .expect("patch 有 current");
         assert!(
             patch_before < patch_current,
@@ -2265,5 +2528,417 @@ mod b472_audit_snapshot_tests {
                  （单条有、批量没有是同型缺陷，b470 在 role 上实证过）"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod b580_group_write_tests {
+    use super::*;
+
+    fn fixture_ts() -> chrono::NaiveDateTime {
+        chrono::NaiveDateTime::parse_from_str("2026-12-05 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .expect("固定夹具时间")
+    }
+
+    async fn insert_role(db: &DatabaseConnection, tenant_id: i64, key: &str) -> i64 {
+        use crate::entity::sys_role::{ActiveModel, Entity};
+        let now = fixture_ts();
+        Entity::insert(ActiveModel {
+            role_id: sea_orm::NotSet,
+            tenant_id: Set(tenant_id),
+            role_name: Set(format!("b580 角色 {key}")),
+            role_key: Set(key.to_string()),
+            role_sort: Set(0),
+            data_scope: Set(Some("1".to_string())),
+            custom_sql: Set(None),
+            menu_check_strictly: Set(None),
+            dept_check_strictly: Set(None),
+            status: Set("0".to_string()),
+            is_system: Set(false),
+            del_flag: Set(Some("0".to_string())),
+            create_by: Set(Some("tester".to_string())),
+            create_time: Set(Some(now)),
+            update_by: Set(None),
+            update_time: Set(Some(now)),
+            remark: Set(None),
+        })
+        .exec_with_returning(db)
+        .await
+        .expect("插入角色夹具")
+        .role_id
+    }
+
+    async fn audit_rows(
+        db: &DatabaseConnection,
+        group_id: i64,
+    ) -> Vec<crate::entity::sys_audit_change::Model> {
+        use crate::entity::sys_audit_change::{Column, Entity};
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+        Entity::find()
+            .filter(Column::TableName.eq("sys_scim_group"))
+            .filter(Column::RowPk.eq(group_id.to_string()))
+            .order_by_asc(Column::Id)
+            .all(db)
+            .await
+            .expect("读取审计行")
+    }
+
+    /// b580：真库验证组写快照 CAS 的三类边界——匹配快照命中、陈旧快照落败、
+    /// 已软删行不复活、NULL 快照按 IS NULL 精确匹配，并验证落败经典裁决
+    /// （活跃→409，不存在/已删→404）。
+    #[tokio::test]
+    async fn b580_group_write_snapshot_cas_only_hits_matching_row() {
+        use sea_orm::ConnectionTrait as _;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let ts = fixture_ts();
+        let newer = chrono::NaiveDate::from_ymd_opt(2026, 12, 17)
+            .unwrap()
+            .and_hms_opt(1, 0, 0)
+            .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO sys_scim_group (group_id, display_name, external_id, mapping_type, del_flag, tenant_id, update_time) VALUES \
+             (990801, 'b580_active', 'b580-active-ext', 'role', '0', 0, '2026-12-05 00:00:00'), \
+             (990802, 'b580_deleted', 'b580-deleted-ext', 'role', '2', 0, '2026-12-05 00:00:00'), \
+             (990803, 'b580_null_time', 'b580-null-time-ext', 'role', '0', 0, NULL)",
+        )
+        .await
+        .expect("造 b580 组夹具");
+
+        let hit = update_group_if_snapshot_unchanged(
+            &db,
+            990801,
+            Some(ts),
+            GroupAM {
+                display_name: Set("b580_active_new".to_string()),
+                update_time: Set(Some(newer)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("CAS 更新");
+        assert_eq!(hit, 1);
+
+        // 陈旧快照：0 行命中，不得覆盖刚写入的名称
+        let stale = update_group_if_snapshot_unchanged(
+            &db,
+            990801,
+            Some(ts),
+            GroupAM {
+                display_name: Set("b580_stale".to_string()),
+                update_time: Set(Some(newer)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("陈旧 CAS 更新");
+        assert_eq!(stale, 0);
+        let active = ScimGroup::find_by_id(990801)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.display_name, "b580_active_new");
+        assert_eq!(active.update_time, Some(newer));
+        let conflict = classify_group_write_miss(&db, 990801)
+            .await
+            .expect("活跃行落败必须裁决为冲突");
+        assert_eq!(conflict.status, "409");
+
+        // 已软删行即便快照一致也不得被写活/改写
+        let deleted_hit = update_group_if_snapshot_unchanged(
+            &db,
+            990802,
+            Some(ts),
+            GroupAM {
+                display_name: Set("b580_resurrect".to_string()),
+                update_time: Set(Some(newer)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("已删行 CAS 更新");
+        assert_eq!(deleted_hit, 0);
+        let deleted = ScimGroup::find_by_id(990802)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(deleted.display_name, "b580_deleted");
+        assert_eq!(deleted.del_flag.as_deref(), Some("2"));
+        let gone = classify_group_write_miss(&db, 990802)
+            .await
+            .expect("已删行落败必须裁决为 404");
+        assert_eq!(gone.status, "404");
+
+        // NULL 快照只命中 update_time IS NULL 的存活行
+        let null_time_hit = update_group_if_snapshot_unchanged(
+            &db,
+            990803,
+            None,
+            GroupAM {
+                display_name: Set("b580_null_time_new".to_string()),
+                update_time: Set(Some(newer)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("NULL 快照 CAS 更新");
+        assert_eq!(null_time_hit, 1);
+        let null_time = ScimGroup::find_by_id(990803)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(null_time.display_name, "b580_null_time_new");
+    }
+
+    /// b580：`delete_group` 连续两次——第一次成功软删并清理成员/绑定/仅本组来源授权，
+    /// 第二次 404 且不得重复写 DELETE 审计；管理员手授行必须保留。
+    #[tokio::test]
+    async fn b580_delete_group_is_idempotent_and_audited_once() {
+        use sea_orm::ConnectionTrait as _;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let store: Arc<dyn SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = ScimGroupService::new(db.clone(), 0, store);
+        let src = scim_source(990811);
+        db.execute_unprepared(&format!(
+            "INSERT INTO sys_scim_group (group_id, display_name, external_id, mapping_type, del_flag, tenant_id, update_time) VALUES \
+             (990811, 'b580_del', 'b580-del-ext', 'role', '0', 0, '2026-12-05 00:00:00'); \
+             INSERT INTO sys_scim_group_member (group_id, user_id, create_time) VALUES (990811, 990871, '2026-12-05 00:00:00'); \
+             INSERT INTO sys_scim_group_binding (group_id, target_id, create_time) VALUES (990811, 990821, '2026-12-05 00:00:00'); \
+             INSERT INTO sys_user_role (user_id, role_id, source) VALUES (990871, 990821, '{src}'), (990871, 990822, 'admin');"
+        ))
+        .await
+        .expect("造删除夹具");
+
+        svc.delete_group(990811).await.expect("首次删除成功");
+        let group = ScimGroup::find_by_id(990811)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.del_flag.as_deref(), Some("2"));
+        assert_ne!(
+            group.external_id.as_deref(),
+            Some("b580-del-ext"),
+            "删组必须释放 externalId 唯一键"
+        );
+        assert_eq!(
+            GroupMember::find()
+                .filter(MemberCol::GroupId.eq(990811))
+                .count(&db)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            GroupBinding::find()
+                .filter(BindingCol::GroupId.eq(990811))
+                .count(&db)
+                .await
+                .unwrap(),
+            0
+        );
+        let scim_roles = SysUserRole::find()
+            .filter(UserRoleCol::UserId.eq(990871))
+            .filter(UserRoleCol::Source.eq(&src))
+            .count(&db)
+            .await
+            .unwrap();
+        assert_eq!(scim_roles, 0, "删组只撤本组 source 的授权");
+        let admin_roles = SysUserRole::find()
+            .filter(UserRoleCol::UserId.eq(990871))
+            .filter(UserRoleCol::RoleId.eq(990822))
+            .filter(UserRoleCol::Source.eq("admin"))
+            .count(&db)
+            .await
+            .unwrap();
+        assert_eq!(admin_roles, 1, "管理员手授行必须保留");
+
+        let second = svc.delete_group(990811).await;
+        assert_eq!(second.expect_err("重复删除必须 404").status, "404");
+        let audits = audit_rows(&db, 990811).await;
+        assert_eq!(audits.len(), 1, "重复删除不得再写 DELETE 审计");
+        assert_eq!(audits[0].action, "DELETE");
+        assert_eq!(audits[0].operator_name.as_deref(), Some("scim"));
+        assert!(
+            audits[0]
+                .before_data
+                .as_deref()
+                .is_some_and(|s| s.contains("_members"))
+        );
+    }
+
+    /// b580：管理端更新绑定集合——去重、推进组 update_time、授予成员角色、
+    /// 并写 UPDATE 审计（before/after 含 `_members` + `_binding_targets`，
+    /// 操作人为传入管理员）；随后 `admin_delete` 留痕真实操作人且重复删除 404。
+    #[tokio::test]
+    async fn b580_admin_update_bindings_and_delete_are_audited_with_operator() {
+        use sea_orm::ConnectionTrait as _;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let store: Arc<dyn SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = ScimGroupService::new(db.clone(), 0, store);
+        db.execute_unprepared(
+            "INSERT INTO sys_user (user_id, user_name, nick_name, password, status, del_flag, tenant_id, create_by, update_time) VALUES \
+             (990871, 'b580_member', '成员', 'x', '0', '0', 0, 'tester', '2026-12-05 00:00:00'); \
+             INSERT INTO sys_scim_group (group_id, display_name, external_id, mapping_type, del_flag, tenant_id, update_time) VALUES \
+             (990831, 'b580_admin', 'b580-admin-ext', 'role', '0', 0, '2026-12-05 00:00:00'); \
+             INSERT INTO sys_scim_group_member (group_id, user_id, create_time) VALUES (990831, 990871, '2026-12-05 00:00:00');",
+        )
+        .await
+        .expect("造管理端更新夹具");
+        let role_id = insert_role(&db, 0, "b580_admin_role").await;
+
+        let detail = svc
+            .admin_update(
+                990831,
+                0,
+                990881,
+                "b580_admin_op",
+                None,
+                Some(vec![role_id, role_id]),
+            )
+            .await
+            .expect("管理端更新绑定成功");
+        assert_eq!(detail.binding_target_ids, vec![role_id]);
+        assert_eq!(
+            GroupBinding::find()
+                .filter(BindingCol::GroupId.eq(990831))
+                .count(&db)
+                .await
+                .unwrap(),
+            1,
+            "重复 target 必须先去重"
+        );
+        let group = ScimGroup::find_by_id(990831)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            group.update_time.unwrap() > fixture_ts(),
+            "绑定变更必须推进组版本"
+        );
+        let granted = SysUserRole::find()
+            .filter(UserRoleCol::UserId.eq(990871))
+            .filter(UserRoleCol::RoleId.eq(role_id))
+            .one(&db)
+            .await
+            .unwrap()
+            .expect("成员应获得绑定角色");
+        assert_eq!(granted.source, scim_source(990831));
+
+        let audits = audit_rows(&db, 990831).await;
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].action, "UPDATE");
+        assert_eq!(audits[0].operator_id, Some(990881));
+        assert_eq!(audits[0].operator_name.as_deref(), Some("b580_admin_op"));
+        let before = audits[0].before_data.as_deref().unwrap_or_default();
+        let after = audits[0].after_data.as_deref().unwrap_or_default();
+        assert!(before.contains("_members"));
+        assert!(before.contains("_binding_targets"));
+        assert!(after.contains("_members"));
+        assert!(after.contains("_binding_targets"));
+
+        svc.admin_delete(990831, 0, 990881, "b580_admin_op")
+            .await
+            .expect("管理端删除成功");
+        let second = svc.admin_delete(990831, 0, 990881, "b580_admin_op").await;
+        assert_eq!(second.expect_err("重复删除必须 404").status, "404");
+        let audits = audit_rows(&db, 990831).await;
+        assert_eq!(audits.len(), 2);
+        assert_eq!(audits[1].action, "DELETE");
+        assert_eq!(audits[1].operator_id, Some(990881));
+        assert_eq!(audits[1].operator_name.as_deref(), Some("b580_admin_op"));
+    }
+
+    /// b580：批量删除对每个活跃组各写一条 DELETE 审计并记真实操作人；
+    /// 含已删组的批次整笔回滚，不留下半截删除或审计。
+    #[tokio::test]
+    async fn b580_admin_batch_delete_audits_operator_and_rejects_already_deleted() {
+        use sea_orm::ConnectionTrait as _;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let store: Arc<dyn SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = ScimGroupService::new(db.clone(), 0, store);
+        db.execute_unprepared(
+            "INSERT INTO sys_scim_group (group_id, display_name, external_id, mapping_type, del_flag, tenant_id, update_time) VALUES \
+             (990841, 'b580_batch_a', 'b580-batch-a', 'role', '0', 0, '2026-12-05 00:00:00'), \
+             (990842, 'b580_batch_b', 'b580-batch-b', 'role', '0', 0, '2026-12-05 00:00:00'), \
+             (990843, 'b580_batch_del', 'b580-batch-del', 'role', '2', 0, '2026-12-05 00:00:00');",
+        )
+        .await
+        .expect("造批量删除夹具");
+
+        svc.admin_batch_delete(vec![990841, 990841, 990842], 0, 990881, "b580_admin_op")
+            .await
+            .expect("批量删除成功");
+        for id in [990841i64, 990842] {
+            let g = ScimGroup::find_by_id(id).one(&db).await.unwrap().unwrap();
+            assert_eq!(g.del_flag.as_deref(), Some("2"));
+            let rows = audit_rows(&db, id).await;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].action, "DELETE");
+            assert_eq!(rows[0].operator_id, Some(990881));
+            assert_eq!(rows[0].operator_name.as_deref(), Some("b580_admin_op"));
+        }
+
+        // 含已删组的批次：整笔失败，不把另一个活跃组删掉、不追加审计
+        let err = svc
+            .admin_batch_delete(vec![990842, 990843], 0, 990881, "b580_admin_op")
+            .await
+            .expect_err("含已删组必须 404");
+        assert_eq!(err.status, "404");
+        assert_eq!(audit_rows(&db, 990842).await.len(), 1);
+        assert_eq!(audit_rows(&db, 990843).await.len(), 0);
+    }
+
+    /// b580 形状锁：四个组写入口（put/patch/admin_update/teardown_group）都必须走
+    /// 快照 CAS，且不得再出现整行 `am.update(txn)` 无条件写；管理端更新必须带审计站点。
+    #[test]
+    fn b580_group_writes_use_snapshot_cas_and_admin_update_is_audited() {
+        let src = include_str!("scim_group_service.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert_eq!(
+            prod.matches("update_group_if_snapshot_unchanged(").count(),
+            4,
+            "put/patch/admin_update/teardown_group 四处都必须走快照 CAS"
+        );
+        assert!(
+            !prod.contains(".update(txn)"),
+            "SCIM 组写路径不得再有整行 ActiveModel::update 无条件回写"
+        );
+        assert!(
+            prod.matches("classify_group_write_miss(").count() >= 4,
+            "每个 CAS 落败点都必须按 409/404 裁决"
+        );
+        for needle in [
+            "\"scim_group_admin_update_before\",",
+            "\"scim_group_admin_update_after\",",
+        ] {
+            assert!(prod.contains(needle), "管理端组更新缺少审计站点 {needle}");
+        }
+        assert!(
+            prod.matches("snapshot_group_with_bindings(").count() >= 2,
+            "管理端更新必须经 snapshot_group_with_bindings 构造 before/after 复合快照"
+        );
+        assert!(
+            prod.matches("record_change(").count() >= 6,
+            "SCIM 组各写路径必须写 record_change（含 create/put/patch/delete/批量/admin_update）"
+        );
     }
 }

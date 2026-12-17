@@ -78,9 +78,9 @@ pub const POLICIES: &[Policy] = &[
                 "src/service/sys_user_service.rs",
                 "soft_delete_key::freed_key(&existing.user_name, user_id, 30)",
             ),
-            anchor(
+            anchor2(
                 "src/service/sys_user_service.rs",
-                "am.scim_external_id = Set(Some(ext))",
+                "scim_external_id: match deleted_scim_external_id",
             ),
             anchor(
                 "src/service/user_erasure_service.rs",
@@ -105,7 +105,7 @@ pub const POLICIES: &[Policy] = &[
         why: "删除时改名释放 uk_sys_dict_type_tenant；同事务内级联软删字典项（sys_dict_data 没有唯一索引，不需要改名，删掉字典类型后它本来就查不到）。",
         anchors: &[anchor(
             "src/service/sys_dict_service.rs",
-            "soft_delete_key::freed_key(dict_type, *dict_id, 100)",
+            "soft_delete_key::freed_key(&dict_type, *dict_id, 100)",
         )],
     },
     Policy {
