@@ -489,6 +489,8 @@ error:
     record_not_found: 备份记录不存在
     tenant_scope_denied: 无权访问该备份记录（租户仅可访问本租户的数据包导出记录）
     restore_status_invalid: 仅可恢复成功的备份
+    delete_running: 备份任务正在执行中，暂时无法删除，请等待完成后再试
+    record_state_changed: 备份记录状态已变化（已被其他操作更新或删除），请刷新后重试
     too_frequent: 备份操作过于频繁，请稍后再试
     insufficient_disk: "磁盘剩余空间不足（可用 %{free}，本次约需 %{need}），请清理备份目录后重试"
     restore_in_progress: 已有恢复任务正在进行中，请稍后再试

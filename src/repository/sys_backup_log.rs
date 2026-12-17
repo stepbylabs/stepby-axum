@@ -171,14 +171,40 @@ impl SysBackupLogRepository {
         self.base.insert(clamp_error_msg(model)).await
     }
 
-    /// 更新一条记录
+    /// 状态机 CAS：仅当 `status='running'` 时把备份日志推进到终态。
     ///
-    /// b417：`error_msg` 是 `VARCHAR(1000)`；内容来自 pg_dump/mysql stderr（"每条失败语句
+    /// b581：备份创建 / 租户导出 / 启动期收敛原先都从旧 `Model` 整行 `into()` 后按主键
+    /// 无条件回写：并发删除会把已删行写回（或报 RecordNotUpdated），启动期收敛会把刚写好的
+    /// success 覆盖成 failed，终态回写也会覆盖另一路已经落库的结局。这里只写终态所需列，
+    /// 并以 `backup_id + status='running'` 作为状态 CAS：影响 1 行才算推进成功，0 行表示
+    /// 记录已被删除或已落终态，由调用方按「不覆盖、不复活」处理。
+    ///
+    /// `error_msg` 是 `VARCHAR(1000)`；内容来自 pg_dump/mysql stderr（"每条失败语句
     /// 一行"，大库可达几十 KB）与 `format!("{e}")`。SQLite 不校验列宽 ⇒ 本仓测试看不见；
-    /// MySQL 严格模式/PG 会拒绝这条**失败留痕**，恢复记录丢掉失败结论。
-    /// 钳制收在本仓库的两个写入单点（启动期收敛 / 备份 / 恢复三条调用方）。
-    pub async fn update(&self, model: ActiveModel) -> Result<Model, DbErr> {
-        clamp_error_msg(model).update(self.base.db()).await
+    /// MySQL 严格模式/PG 会拒绝这条**失败留痕**，恢复记录丢掉失败结论。钳制必须覆盖
+    /// 所有写入形状，本方法在 set 前先按字符钳制。
+    pub async fn finish_running(
+        &self,
+        backup_id: i64,
+        status: &str,
+        error_msg: Option<String>,
+        file_size: Option<i64>,
+    ) -> Result<bool, DbErr> {
+        let mut am = ActiveModel {
+            status: Set(status.to_string()),
+            error_msg: Set(error_msg.map(clamp_error_text)),
+            ..Default::default()
+        };
+        if let Some(size) = file_size {
+            am.file_size = Set(size);
+        }
+        let result = SysBackupLog::update_many()
+            .set(am)
+            .filter(Column::BackupId.eq(backup_id))
+            .filter(Column::Status.eq("running"))
+            .exec(self.base.db())
+            .await?;
+        Ok(result.rows_affected == 1)
     }
 
     /// 批量删除（物理删除）
@@ -191,6 +217,14 @@ impl SysBackupLogRepository {
 }
 
 /// `error_msg` 列宽钳制（按字符，见 `common::text_limit`）。
+fn clamp_error_text(msg: String) -> String {
+    crate::common::text_limit::clamp_chars(
+        &msg,
+        crate::common::text_limit::LOG_TEXT_COLUMN_MAX_CHARS,
+    )
+}
+
+/// 插入路径的 `error_msg` 列宽钳制（`finish_running` 走 [`clamp_error_text`]）。
 fn clamp_error_msg(mut model: ActiveModel) -> ActiveModel {
     if let sea_orm::ActiveValue::Set(Some(msg)) = &model.error_msg {
         model.error_msg = sea_orm::ActiveValue::Set(Some(crate::common::text_limit::clamp_chars(

@@ -490,6 +490,8 @@ error:
     record_not_found: Backup record does not exist
     tenant_scope_denied: You are not allowed to access this backup record (tenants can only access their own tenant-export packages)
     restore_status_invalid: Only successful backups can be restored
+    delete_running: The backup task is still running and cannot be deleted yet; wait for it to finish and retry
+    record_state_changed: The backup record state has changed (updated or deleted by another operation); refresh and retry
     too_frequent: Backup operation too frequent, please try again later
     insufficient_disk: "Not enough disk space (free %{free}, about %{need} required). Clean up the backup directory and retry."
     restore_in_progress: A restore task is already in progress, please try again later

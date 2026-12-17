@@ -1170,6 +1170,51 @@ impl SysBackupService {
         Ok(tmp_path)
     }
 
+    /// b581：把 `running` 占位行经状态 CAS 推进到终态，并在记录已被并发删除时清理孤儿产物。
+    ///
+    /// 返回 CAS 成功后库内权威行；CAS 落空时：
+    /// - 行仍在（已被其它路径推进终态，如启动期收敛抢先判失败）⇒ 409，不覆盖既有结局；
+    /// - 行已不存在（并发物理删除）⇒ 先尽力清理不再被任何记录引用的产物，再 404。
+    async fn finalize_running_log(
+        &self,
+        backup_id: i64,
+        status: &str,
+        error_msg: Option<String>,
+        file_size: Option<i64>,
+        orphan_cleanup_path: Option<&std::path::Path>,
+    ) -> Result<SysBackupLogModel, ServiceError> {
+        let applied = self
+            .backup_repo
+            .finish_running(backup_id, status, error_msg, file_size)
+            .await?;
+        if applied {
+            return match self.backup_repo.find_by_id(backup_id).await? {
+                Some(model) => Ok(model),
+                None => {
+                    if let Some(path) = orphan_cleanup_path {
+                        remove_partial_backup(path).await;
+                    }
+                    Err(ServiceError::not_found(&crate::tr!(
+                        "error.backup.record_not_found"
+                    )))
+                }
+            };
+        }
+        match self.backup_repo.find_by_id(backup_id).await? {
+            Some(_) => Err(ServiceError::conflict(&crate::tr!(
+                "error.backup.record_state_changed"
+            ))),
+            None => {
+                if let Some(path) = orphan_cleanup_path {
+                    remove_partial_backup(path).await;
+                }
+                Err(ServiceError::not_found(&crate::tr!(
+                    "error.backup.record_not_found"
+                )))
+            }
+        }
+    }
+
     /// 启动期收敛「卡在 running」的备份日志（b73，AGENTS B.6「失败审计」的数据面收口）。
     ///
     /// 形态：`create_backup` / 租户自导出先插 `status='running'` 占位行，子进程结束后写终态。
@@ -1190,29 +1235,41 @@ impl SysBackupService {
             .find_stale_running(stale_before)
             .await
             .map_err(|e| ServiceError::internal("查询中断备份日志失败").with_source(e))?;
-        let total = rows.len() as u64;
+        let msg = format!(
+            "备份进程未回写终态（超 {} 分钟仍为 running），已由启动期收敛判为失败；\
+             若产物文件存在可手动校验后登记",
+            (BACKUP_TIMEOUT_SECS * 2 + 60) / 60
+        );
+        let mut reconciled = 0u64;
         for row in rows {
             let backup_id = row.backup_id;
-            let mut am: SysBackupLogActiveModel = row.into();
-            am.status = Set("failed".to_string());
-            am.error_msg = Set(Some(format!(
-                "备份进程未回写终态（超 {} 分钟仍为 running），已由启动期收敛判为失败；\
-                 若产物文件存在可手动校验后登记",
-                (BACKUP_TIMEOUT_SECS * 2 + 60) / 60
-            )));
-            self.backup_repo.update(am).await.map_err(|e| {
-                ServiceError::internal(&format!("收敛中断备份日志失败 (backup_id={backup_id})"))
-                    .with_source(e)
-            })?;
+            // b581：状态机 CAS（仅 status='running' 可落 failed）——扫描与回写之间
+            // 备份可能已成功收尾、也可能已被删除；这两种情况都不得被收敛覆盖或复活。
+            let applied = self
+                .backup_repo
+                .finish_running(backup_id, "failed", Some(msg.clone()), None)
+                .await
+                .map_err(|e| {
+                    ServiceError::internal(&format!("收敛中断备份日志失败 (backup_id={backup_id})"))
+                        .with_source(e)
+                })?;
+            if applied {
+                reconciled += 1;
+            } else {
+                tracing::info!(
+                    backup_id,
+                    "启动期收敛跳过：该行已不在 running（已被并发收尾或删除），不覆盖既有结局"
+                );
+            }
         }
-        if total > 0 {
+        if reconciled > 0 {
             tracing::warn!(
-                count = total,
+                count = reconciled,
                 "启动期收敛：{} 条备份日志卡在 running，已判为 failed（进程中断导致结局未知）",
-                total
+                reconciled
             );
         }
-        Ok(total)
+        Ok(reconciled)
     }
 
     /// 最近一次成功整库备份的体积（磁盘余量估计的输入）。
@@ -1299,8 +1356,7 @@ impl SysBackupService {
             create_time: Set(Some(now)),
             ..Default::default()
         };
-        let log_model = self.backup_repo.insert(pending_am).await?;
-        let backup_id = log_model.backup_id;
+        let backup_id = self.backup_repo.insert(pending_am).await?.backup_id;
 
         // 执行备份子进程
         let mut result = self.run_backup_process(kind, &db_url, &file_path).await;
@@ -1414,12 +1470,17 @@ impl SysBackupService {
             remove_partial_backup(&file_path).await;
         }
 
-        // 更新日志状态
-        let mut update_am: SysBackupLogActiveModel = log_model.into();
-        update_am.status = Set(status.clone());
-        update_am.error_msg = Set(error_msg);
-        update_am.file_size = Set(file_size);
-        let updated = self.backup_repo.update(update_am).await?;
+        // 更新日志状态：b581 改为显式列 + status='running' 状态机 CAS（整行回写会覆盖并发
+        // 收敛/删除的结果）；落败时由 finalize_running_log 区分 409 冲突 / 404 并清理孤儿产物。
+        let updated = self
+            .finalize_running_log(
+                backup_id,
+                &status,
+                error_msg,
+                Some(file_size),
+                Some(&file_path),
+            )
+            .await?;
 
         if status == "failed" {
             return Err(ServiceError::internal(
@@ -1668,20 +1729,40 @@ impl SysBackupService {
         if let Some(e) = write_err {
             // 半份产物按 create_backup 同口径清理（唯一出口不在本函数：这里只有一处写盘）
             remove_partial_backup(&file_path).await;
-            let mut fail_am: SysBackupLogActiveModel = log_model.into();
-            fail_am.status = Set("failed".to_string());
-            fail_am.error_msg = Set(Some(truncate_restore_error(&e.to_string())));
-            // 回写失败只能留 running：巡检会收敛（比孤儿文件可接受）
-            if let Err(upd) = self.backup_repo.update(fail_am).await {
-                tracing::warn!(error = %upd, "租户导出失败登记回写失败，留 running 由巡检收敛");
+            // b581：状态机 CAS，只写 status/error_msg；记录已被并发删除时不复活、不报错打断原错误
+            match self
+                .backup_repo
+                .finish_running(
+                    log_model.backup_id,
+                    "failed",
+                    Some(truncate_restore_error(&e.to_string())),
+                    None,
+                )
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => tracing::warn!(
+                    backup_id = log_model.backup_id,
+                    "租户导出失败登记回写未命中：记录已被删除或已落终态，不覆盖既有状态"
+                ),
+                Err(upd) => tracing::warn!(
+                    backup_id = log_model.backup_id,
+                    error = %upd,
+                    "租户导出失败登记回写失败，留 running 由巡检收敛"
+                ),
             }
             return Err(e);
         }
 
-        let mut ok_am: SysBackupLogActiveModel = log_model.into();
-        ok_am.status = Set("success".to_string());
-        ok_am.file_size = Set(file_size);
-        let log_model = self.backup_repo.update(ok_am).await?;
+        let log_model = self
+            .finalize_running_log(
+                log_model.backup_id,
+                "success",
+                None,
+                Some(file_size),
+                Some(&file_path),
+            )
+            .await?;
 
         // 与整库备份对称：导出成功后按配置收敛旧数据包（fail-open，不影响本次导出）。
         // 默认 `tenant_export_retain_count = 0` ⇒ 本方法立即返回，行为与改造前一致。
@@ -2240,6 +2321,14 @@ impl SysBackupService {
         // 批量查询所有备份记录（避免循环内 N+1 查询）
         let logs = self.backup_repo.find_by_ids(&ids).await?;
 
+        // b581：正在执行的备份/导出尚在写产物，删记录+删文件会让后台任务落终态时
+        // 找不到行并把孤儿产物留在磁盘上；整批拒绝（全部不删），等任务收尾后重试。
+        if logs.iter().any(|log| log.status == "running") {
+            return Err(ServiceError::conflict(&crate::tr!(
+                "error.backup.delete_running"
+            )));
+        }
+
         // 收集需要删除的原始文件路径（manual/auto/tenant_export 有落盘文件，
         // restore 类型只是恢复记录、无自有文件，不删）
         let mut raw_paths: Vec<PathBuf> = Vec::new();
@@ -2686,8 +2775,8 @@ mod backup_restore_contract_tests {
             "写盘失败必须清理半份产物"
         );
         assert!(
-            body.contains("ok_am.status = Set(\"success\".to_string())"),
-            "成功后必须把登记行推进到 success（否则永远是 running）"
+            body.contains("finalize_running_log(") && body.contains("\"success\""),
+            "成功后必须经状态 CAS 把登记行推进到 success（否则永远是 running）"
         );
     }
 
@@ -3499,5 +3588,240 @@ mod tenant_export_retention_tests {
         );
         // 正控：本锁的字符串确实分别命中两件事，不是同一个位置自比
         assert_ne!(prune_at, keep_at, "两个判据命中了同一位置 ⇒ 锁已失效");
+    }
+}
+
+/// b581：备份日志生命周期状态机 CAS 与在途删除保护。
+#[cfg(test)]
+mod b581_backup_log_lifecycle_tests {
+    use super::*;
+    use crate::common::text_limit::LOG_TEXT_COLUMN_MAX_CHARS;
+    use crate::repository::sys_backup_log::SysBackupLogRepository;
+    use crate::repository::test_support::migrated_db;
+    use sea_orm::ConnectionTrait;
+    use sea_orm::DatabaseConnection;
+
+    fn test_settings() -> std::sync::Arc<Settings> {
+        let template =
+            std::fs::read_to_string("config/config.toml.example").expect("读取配置模板（夹具）");
+        std::sync::Arc::new(toml::from_str::<Settings>(&template).expect("解析配置模板"))
+    }
+
+    async fn seed_log(
+        db: &DatabaseConnection,
+        id: i64,
+        status: &str,
+        backup_type: &str,
+        create_time: Option<&str>,
+        file_path: &str,
+    ) {
+        let sql = format!(
+            "INSERT INTO sys_backup_log \
+             (tenant_id, backup_id, file_name, file_path, file_size, backup_type, status, error_msg, create_by, create_time) \
+             VALUES ('000000', {id}, 'b581-{id}.db', '{file_path}', 77, '{backup_type}', '{status}', NULL, 'probe', {ct})",
+            ct = create_time
+                .map(|t| format!("'{t}'"))
+                .unwrap_or_else(|| "NULL".to_string()),
+        );
+        db.execute_unprepared(&sql)
+            .await
+            .expect("seed sys_backup_log");
+    }
+
+    #[tokio::test]
+    async fn finish_running_is_status_cas_and_clamps_error() {
+        let db = migrated_db().await.expect("migrated_db");
+        let repo = SysBackupLogRepository::new(db.clone());
+        seed_log(&db, 9401, "running", "manual", None, "").await;
+        seed_log(&db, 9402, "success", "manual", None, "").await;
+        seed_log(&db, 9403, "failed", "manual", None, "").await;
+        seed_log(&db, 9404, "running", "tenant_export", None, "").await;
+
+        // running → success 带 file_size，只更新终态列，身份/类型等列不动
+        assert!(
+            repo.finish_running(9401, "success", None, Some(123))
+                .await
+                .expect("推进成功")
+        );
+        let row = repo.find_by_id(9401).await.unwrap().unwrap();
+        assert_eq!(row.status, "success");
+        assert_eq!(row.file_size, 123);
+        assert!(row.error_msg.is_none());
+        assert_eq!(row.backup_type, "manual");
+        assert_eq!(row.create_by.as_deref(), Some("probe"));
+        assert_eq!(row.file_name, "b581-9401.db");
+
+        // 已终态行不再被覆盖（重复回写/迟到回写均 0 行）
+        assert!(
+            !repo
+                .finish_running(9401, "failed", Some("late".into()), None)
+                .await
+                .expect("迟到回写")
+        );
+        let row = repo.find_by_id(9401).await.unwrap().unwrap();
+        assert_eq!(row.status, "success");
+        assert!(row.error_msg.is_none());
+        assert_eq!(row.file_size, 123);
+
+        // success/failed 起点都不可被状态机推进；不存在的 id 返回 false
+        assert!(
+            !repo
+                .finish_running(9402, "failed", None, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !repo
+                .finish_running(9403, "success", None, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !repo
+                .finish_running(999_999, "success", None, None)
+                .await
+                .unwrap()
+        );
+
+        // 超长错误按字符钳制到列宽（补 … 计入上限），且 file_size=None 不改原值
+        let long = "错".repeat(LOG_TEXT_COLUMN_MAX_CHARS + 500);
+        assert!(
+            repo.finish_running(9404, "failed", Some(long), None)
+                .await
+                .expect("失败落终态")
+        );
+        let row = repo.find_by_id(9404).await.unwrap().unwrap();
+        assert_eq!(row.status, "failed");
+        assert_eq!(row.file_size, 77, "未传 file_size 时不得覆盖既有大小");
+        let msg = row.error_msg.expect("失败原因必须落库");
+        assert_eq!(msg.chars().count(), LOG_TEXT_COLUMN_MAX_CHARS);
+        assert!(msg.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn finalize_running_log_returns_authoritative_row_and_handles_conflict_or_missing() {
+        let db = migrated_db().await.expect("migrated_db");
+        let svc = SysBackupService::new(db.clone(), test_settings());
+        let repo = SysBackupLogRepository::new(db.clone());
+        seed_log(&db, 9411, "running", "manual", None, "").await;
+
+        let model = svc
+            .finalize_running_log(9411, "success", None, Some(456), None)
+            .await
+            .expect("首次推进成功");
+        assert_eq!(model.status, "success");
+        assert_eq!(model.file_size, 456);
+
+        // 再推进（模拟另一路迟到回写）：409 冲突，既有结局原样保留
+        let err = svc
+            .finalize_running_log(9411, "failed", Some("late".into()), None, None)
+            .await
+            .expect_err("已终态必须拒绝覆盖");
+        assert_eq!(err.code, 409);
+        let row = repo.find_by_id(9411).await.unwrap().unwrap();
+        assert_eq!(row.status, "success");
+        assert!(row.error_msg.is_none());
+
+        // 记录被并发物理删除：404，并清理旧路径上不再被任何记录引用的孤儿产物
+        let orphan =
+            std::env::temp_dir().join(format!("b581-orphan-{}.db", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&orphan, b"partial").expect("写临时孤儿件");
+        let err = svc
+            .finalize_running_log(9412, "success", None, Some(10), Some(&orphan))
+            .await
+            .expect_err("缺行必须 404");
+        assert_eq!(err.code, 404);
+        assert!(!orphan.exists(), "缺行时孤儿产物必须被清理");
+    }
+
+    #[tokio::test]
+    async fn reconcile_only_fails_stale_running_rows() {
+        let db = migrated_db().await.expect("migrated_db");
+        let svc = SysBackupService::new(db.clone(), test_settings());
+        let repo = SysBackupLogRepository::new(db.clone());
+        let now = crate::common::datetime::now_naive()
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let stale = (crate::common::datetime::now_naive() - chrono::Duration::days(6))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        seed_log(&db, 9431, "running", "manual", Some(&stale), "").await;
+        seed_log(&db, 9432, "running", "manual", Some(&now), "").await;
+
+        let n = svc.reconcile_interrupted_backups().await.expect("收敛");
+        assert_eq!(n, 1, "只收敛超时行");
+        let old = repo.find_by_id(9431).await.unwrap().unwrap();
+        assert_eq!(old.status, "failed");
+        assert!(
+            old.error_msg
+                .as_deref()
+                .is_some_and(|m| m.contains("running"))
+        );
+        let fresh = repo.find_by_id(9432).await.unwrap().unwrap();
+        assert_eq!(fresh.status, "running", "在途新任务不得被误收敛");
+        assert_eq!(svc.reconcile_interrupted_backups().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn delete_backups_rejects_running_rows_without_partial_delete() {
+        let db = migrated_db().await.expect("migrated_db");
+        let svc = SysBackupService::new(db.clone(), test_settings());
+        let repo = SysBackupLogRepository::new(db.clone());
+        seed_log(&db, 9441, "running", "tenant_export", None, "").await;
+        seed_log(&db, 9442, "success", "manual", None, "").await;
+
+        let err = svc
+            .delete_backups(vec![9441, 9442])
+            .await
+            .expect_err("含在途导出必须整批拒绝");
+        assert_eq!(err.code, 409);
+        assert!(repo.find_by_id(9441).await.unwrap().is_some());
+        assert!(repo.find_by_id(9442).await.unwrap().is_some(), "整批不删");
+
+        // 终态行可正常删除；缺行仍保持幂等
+        svc.delete_backups(vec![9442]).await.expect("终态删除");
+        assert!(repo.find_by_id(9442).await.unwrap().is_none());
+        svc.delete_backups(vec![999_998]).await.expect("缺行幂等");
+    }
+
+    #[test]
+    fn b581_backup_log_lifecycle_uses_running_state_cas() {
+        let src = include_str!("sys_backup_service.rs");
+        let prod_end = src.find("#[cfg(test)]").unwrap_or(src.len());
+        let prod = &src[..prod_end];
+        assert!(
+            !prod.contains("self.backup_repo.update("),
+            "生产段不得再出现整行无条件 update（必须走状态机 CAS）"
+        );
+        for old in [
+            "let mut am: SysBackupLogActiveModel = row.into();",
+            "let mut update_am: SysBackupLogActiveModel = log_model.into();",
+            "let mut fail_am: SysBackupLogActiveModel = log_model.into();",
+            "let mut ok_am: SysBackupLogActiveModel = log_model.into();",
+        ] {
+            assert!(!prod.contains(old), "遗留整行回写赋值: {old}");
+        }
+        assert!(
+            prod.matches(".finish_running(").count() >= 3,
+            "helper、reconcile 与失败登记路径必须直连 finish_running 状态 CAS"
+        );
+        assert!(
+            prod.contains("async fn finalize_running_log(")
+                && prod.matches(".finalize_running_log(").count() >= 2,
+            "create_backup 与 export 成功路径必须经 finalize_running_log 落终态"
+        );
+        assert!(prod.contains("log.status == \"running\""));
+        assert!(prod.contains("error.backup.delete_running"));
+        assert!(prod.contains("error.backup.record_state_changed"));
+        let repo_src = include_str!("../repository/sys_backup_log.rs");
+        assert!(repo_src.contains("pub async fn finish_running("));
+        assert!(repo_src.contains(".filter(Column::Status.eq(\"running\"))"));
+        assert!(!repo_src.contains("pub async fn update("));
+        let zh = include_str!("../../locales/zh-CN.yml");
+        let en = include_str!("../../locales/en-US.yml");
+        assert!(zh.contains("delete_running:"));
+        assert!(zh.contains("record_state_changed:"));
+        assert!(en.contains("delete_running:"));
+        assert!(en.contains("record_state_changed:"));
     }
 }
