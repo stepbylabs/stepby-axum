@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use futures::future::FutureExt;
 use garde::Validate;
-use sea_orm::{DatabaseConnection, Set, TransactionTrait};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use utoipa::{IntoParams, ToSchema};
@@ -1133,6 +1133,7 @@ impl SysWebHookService {
         let now = crate::common::datetime::now_naive();
         // 审计合规域：变更前快照（必须在 existing 被 move 进 ActiveModel 之前计算）
         let before_snapshot = crate::common::audit_snapshot::snapshot_or_null(&existing, "edit");
+        let snapshot_update_time = existing.update_time;
         let mut am: SysWebHookActiveModel = existing.into();
         am.hook_name = Set(dto.hook_name);
         am.event_types = Set(event_types);
@@ -1157,17 +1158,53 @@ impl SysWebHookService {
         am.update_time = Set(Some(now));
 
         // WebHook 变更 + 审计留痕同事务：edit 原为无事务直更，接入变更留痕后引入事务
-        let hook_repo = self.hook_repo.clone();
+        // b567：改为事务内 update_time 快照 CAS + del_flag!='2' + 影响行数校验，防止
+        // 并发删除后仍改写已删回调/写 UPDATE 审计，或并发编辑静默覆盖先写者。
+        let hook_id = dto.id;
         let model = self
             .db
-            .transaction::<_, SysWebHookModel, sea_orm::DbErr>(|txn| {
+            .transaction::<_, SysWebHookModel, ServiceError>(|txn| {
                 let am = am.clone();
                 let before_snapshot = before_snapshot.clone();
                 // 审计留痕块为 boxed()（需 'static），operator 为 &str 引用生命周期不足，
                 // 克隆为 owned String 移入 async move 块
                 let operator_owned = operator.to_string();
                 async move {
-                    let updated = hook_repo.base().update_conn(txn, am).await?;
+                    let mut upd = crate::entity::sys_web_hook::Entity::update_many()
+                        .set(am)
+                        .filter(crate::entity::sys_web_hook::Column::Id.eq(hook_id))
+                        .filter(crate::entity::sys_web_hook::Column::DelFlag.ne("2"));
+                    upd = match snapshot_update_time {
+                        Some(t) => {
+                            upd.filter(crate::entity::sys_web_hook::Column::UpdateTime.eq(t))
+                        }
+                        None => {
+                            upd.filter(crate::entity::sys_web_hook::Column::UpdateTime.is_null())
+                        }
+                    };
+                    let changed = upd.exec(txn).await?;
+                    if changed.rows_affected != 1 {
+                        let alive = crate::entity::sys_web_hook::Entity::find_by_id(hook_id)
+                            .filter(crate::entity::sys_web_hook::Column::DelFlag.ne("2"))
+                            .one(txn)
+                            .await?
+                            .is_some();
+                        if !alive {
+                            return Err(ServiceError::not_found(&crate::tr!(
+                                "error.web_hook.not_found"
+                            )));
+                        }
+                        return Err(ServiceError::conflict(&crate::tr!(
+                            "error.web_hook.conflict"
+                        )));
+                    }
+                    let updated = crate::entity::sys_web_hook::Entity::find_by_id(hook_id)
+                        .filter(crate::entity::sys_web_hook::Column::DelFlag.ne("2"))
+                        .one(txn)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.web_hook.not_found"))
+                        })?;
 
                     // 审计合规域：UPDATE 变更留痕（同事务提交/回滚）
                     let after = crate::common::audit_snapshot::snapshot_or_null(&updated, "edit");
@@ -1193,7 +1230,13 @@ impl SysWebHookService {
                 .boxed()
             })
             .await
-            .map_err(ServiceError::from)?;
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!(error = %db_err, "WebHook 更新事务连接错误");
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })?;
         Ok(model)
     }
 
@@ -1246,18 +1289,61 @@ impl SysWebHookService {
             .map(|h| crate::common::audit_snapshot::snapshot_or_null(h, "remove"))
             .collect();
         let log_repo = self.log_repo.clone();
-        let hook_repo = self.hook_repo.clone();
+        let existing_for_tx = existing.clone();
+        let now = crate::common::datetime::now_naive();
         // `operator_name: Option<&str>` 不能跨进 `'static` 闭包 ⇒ 提前转 owned。
         let operator_name_owned = operator_name.map(str::to_string);
         self.db
-            .transaction::<_, (), sea_orm::DbErr>(|txn| {
+            .transaction::<_, (), ServiceError>(|txn| {
                 let before_snapshots = before_snapshots.clone();
+                let existing_for_tx = existing_for_tx.clone();
                 let operator_name_owned = operator_name_owned.clone();
                 async move {
+                    // b567：先逐行以 update_time 快照 CAS + del_flag!='2' 条件认领配置，
+                    // 再删推送记录/写审计。原实现先物理删日志、再按 id 集合无校验软删，
+                    // 并发双删第二请求仍命中已删行并再写一条 DELETE 审计；任一行认领失败
+                    // （已删 404 / 并发改 409）整批回滚，已删日志也不会丢失。
+                    for hook in &existing_for_tx {
+                        let snapshot_update_time = hook.update_time;
+                        let mut upd = crate::entity::sys_web_hook::Entity::update_many()
+                            .col_expr(
+                                crate::entity::sys_web_hook::Column::DelFlag,
+                                sea_orm::sea_query::Expr::value("2"),
+                            )
+                            .col_expr(
+                                crate::entity::sys_web_hook::Column::UpdateTime,
+                                sea_orm::sea_query::Expr::value(Some(now)),
+                            )
+                            .filter(crate::entity::sys_web_hook::Column::Id.eq(hook.id))
+                            .filter(crate::entity::sys_web_hook::Column::DelFlag.ne("2"));
+                        upd = match snapshot_update_time {
+                            Some(t) => {
+                                upd.filter(crate::entity::sys_web_hook::Column::UpdateTime.eq(t))
+                            }
+                            None => upd
+                                .filter(crate::entity::sys_web_hook::Column::UpdateTime.is_null()),
+                        };
+                        let changed = upd.exec(txn).await?;
+                        if changed.rows_affected != 1 {
+                            let alive = crate::entity::sys_web_hook::Entity::find_by_id(hook.id)
+                                .filter(crate::entity::sys_web_hook::Column::DelFlag.ne("2"))
+                                .one(txn)
+                                .await?
+                                .is_some();
+                            if !alive {
+                                return Err(ServiceError::not_found(&format!(
+                                    "{}: {}",
+                                    crate::tr!("error.common.not_found"),
+                                    hook.id
+                                )));
+                            }
+                            return Err(ServiceError::conflict(&crate::tr!(
+                                "error.web_hook.conflict"
+                            )));
+                        }
+                    }
                     // 级联清理推送记录（物理删，历史审计走操作日志）
                     log_repo.delete_by_hook_ids_conn(txn, &ids).await?;
-                    // 配置软删
-                    hook_repo.soft_delete_by_ids_conn(txn, &ids).await?;
 
                     // 审计合规域：DELETE 变更留痕（逐条；同事务提交/回滚）。
                     //
@@ -1274,7 +1360,7 @@ impl SysWebHookService {
                             operator_name_owned.as_deref(),
                         )
                         .await;
-                    for (h, before) in existing.iter().zip(before_snapshots) {
+                    for (h, before) in existing_for_tx.iter().zip(before_snapshots) {
                         crate::service::sys_audit_change_service::record_change(
                             txn,
                             "sys_web_hook",
@@ -1291,7 +1377,13 @@ impl SysWebHookService {
                 .boxed()
             })
             .await
-            .map_err(ServiceError::from)
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!(error = %db_err, "WebHook 删除事务连接错误");
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })
     }
 
     /// 启停回调（status：0=启用 1=停用）
@@ -1307,12 +1399,62 @@ impl SysWebHookService {
             )));
         }
         // 越权防护（get_by_id 内已校验租户归属）：租户管理员不得跨租户启停 WebHook 配置
-        self.get_by_id(id, operator_tid).await?;
-        self.hook_repo
-            .update_status(id, status)
+        // b567：事务内 update_time 快照 CAS + del_flag!='2' + 影响行数校验，避免并发删除后
+        // 改写已删回调，或并发启停/编辑静默覆盖；同时刷新 update_time 使后续 CAS 可见本次变更。
+        let existing = self.get_by_id(id, operator_tid).await?;
+        let snapshot_update_time = existing.update_time;
+        let status_owned = status.to_string();
+        let now = crate::common::datetime::now_naive();
+        self.db
+            .transaction::<_, (), ServiceError>(|txn| {
+                let status_owned = status_owned.clone();
+                Box::pin(async move {
+                    let mut upd = crate::entity::sys_web_hook::Entity::update_many()
+                        .col_expr(
+                            crate::entity::sys_web_hook::Column::Status,
+                            sea_orm::sea_query::Expr::value(status_owned),
+                        )
+                        .col_expr(
+                            crate::entity::sys_web_hook::Column::UpdateTime,
+                            sea_orm::sea_query::Expr::value(Some(now)),
+                        )
+                        .filter(crate::entity::sys_web_hook::Column::Id.eq(id))
+                        .filter(crate::entity::sys_web_hook::Column::DelFlag.ne("2"));
+                    upd = match snapshot_update_time {
+                        Some(t) => {
+                            upd.filter(crate::entity::sys_web_hook::Column::UpdateTime.eq(t))
+                        }
+                        None => {
+                            upd.filter(crate::entity::sys_web_hook::Column::UpdateTime.is_null())
+                        }
+                    };
+                    let changed = upd.exec(txn).await?;
+                    if changed.rows_affected != 1 {
+                        let alive = crate::entity::sys_web_hook::Entity::find_by_id(id)
+                            .filter(crate::entity::sys_web_hook::Column::DelFlag.ne("2"))
+                            .one(txn)
+                            .await?
+                            .is_some();
+                        if !alive {
+                            return Err(ServiceError::not_found(&crate::tr!(
+                                "error.web_hook.not_found"
+                            )));
+                        }
+                        return Err(ServiceError::conflict(&crate::tr!(
+                            "error.web_hook.conflict"
+                        )));
+                    }
+                    Ok(())
+                })
+            })
             .await
-            .map(|_| ())
-            .map_err(ServiceError::from)
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!(error = %db_err, "WebHook 启停事务连接错误");
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })
     }
 
     // ==================== 出站投递 ====================
@@ -3524,5 +3666,237 @@ mod tests {
             body.contains("ensure_yn_status"),
             "normalize 必须接线到 ensure_yn_status（全仓 88 处同口径），否则又成一套独立判据"
         );
+    }
+
+    /// b567 形状锁：WebHook 编辑、启停、删除都必须走事务内 update_time 快照 CAS
+    /// （含存量 NULL）+ 存活条件 + 影响行数校验，禁止回退到无条件直更/按主键批量软删。
+    #[test]
+    fn webhook_writes_use_cas_and_verify_affected_rows() {
+        let raw = include_str!("sys_web_hook_service.rs");
+        let prod = raw
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or(raw);
+        let slice = |start: &str, end: &str| -> &str {
+            let a = prod
+                .find(start)
+                .unwrap_or_else(|| panic!("缺少生产方法起点 {start}"));
+            let b = prod[a..]
+                .find(end)
+                .unwrap_or_else(|| panic!("缺少生产方法边界 {end}"))
+                + a;
+            &prod[a..b]
+        };
+        let edit = slice("pub async fn edit(", "/// 逻辑删除回调查配置");
+        assert!(
+            edit.contains("update_many()")
+                && edit.contains("set(am)")
+                && edit.contains("Column::Id.eq(hook_id)")
+                && edit.contains("Column::DelFlag.ne(\"2\")")
+                && edit.contains("snapshot_update_time")
+                && edit.contains("UpdateTime.eq(t)")
+                && edit.contains("UpdateTime.is_null()")
+                && edit.contains("changed.rows_affected != 1")
+                && edit.contains("error.web_hook.conflict")
+                && edit.contains("error.web_hook.not_found")
+                && !edit.contains(".update_conn(txn, am)"),
+            "edit 必须走 update_time CAS + 存活条件 + 影响行数校验"
+        );
+        let remove = slice("pub async fn remove(", "/// 启停回调");
+        assert!(
+            remove.contains("update_many()")
+                && remove.contains("Column::Id.eq(hook.id)")
+                && remove.contains("Column::DelFlag.ne(\"2\")")
+                && remove.contains("snapshot_update_time")
+                && remove.contains("UpdateTime.eq(t)")
+                && remove.contains("UpdateTime.is_null()")
+                && remove.contains("changed.rows_affected != 1")
+                && remove.contains("error.web_hook.conflict")
+                && remove.contains("error.common.not_found")
+                && !remove.contains("soft_delete_by_ids_conn"),
+            "remove 逐行认领必须带快照 CAS/存活条件/影响行数，禁回退批量无校验软删"
+        );
+        let change = slice(
+            "pub async fn change_status(",
+            "// ==================== 出站投递",
+        );
+        assert!(
+            change.contains("update_many()")
+                && change.contains("Column::Id.eq(id)")
+                && change.contains("Column::DelFlag.ne(\"2\")")
+                && change.contains("snapshot_update_time")
+                && change.contains("UpdateTime.eq(t)")
+                && change.contains("UpdateTime.is_null()")
+                && change.contains("changed.rows_affected != 1")
+                && change.contains("error.web_hook.conflict")
+                && !change.contains(".update_conn(txn,"),
+            "change_status 必须 CAS 并校验影响行数"
+        );
+
+        let zh = include_str!("../../locales/zh-CN.yml");
+        let en = include_str!("../../locales/en-US.yml");
+        assert!(zh.contains("conflict: 回调配置已被其他操作修改或删除，请刷新后重试"));
+        assert!(en.contains(
+            "conflict: The webhook configuration was modified or deleted by another operation; please refresh and retry"
+        ));
+    }
+
+    /// b567 真迁移库回归：编辑/启停刷新 update_time 快照；重复删除返回 404 且只留一条
+    /// DELETE 审计；删除后再编辑返回 404 且不再追加 UPDATE 审计。
+    #[tokio::test]
+    async fn webhook_edit_status_and_repeat_remove_keep_single_audits_and_refresh_snapshot() {
+        use crate::entity::sys_audit_change::{Column as AuditCol, Entity as AuditEntity};
+        use crate::entity::sys_web_hook::{Column, Entity};
+        use sea_orm::{ActiveModelTrait, PaginatorTrait, QueryFilter, sea_query::Expr};
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let svc = SysWebHookService::new(
+            db.clone(),
+            Arc::new(crate::shared_store::local_store::LocalStore::new(
+                db.clone(),
+            )),
+        );
+        let now = crate::common::datetime::now_naive();
+        let row = SysWebHookActiveModel {
+            tenant_id: Set(0),
+            hook_name: Set("b567-hook".into()),
+            event_types: Set(String::new()),
+            subscribed_events: Set(None),
+            target_url: Set("http://127.0.0.1:1/hook".into()),
+            secret: Set(None),
+            content_type: Set("json".into()),
+            timeout_secs: Set(5),
+            status: Set("0".into()),
+            remark: Set(Some("before".into())),
+            create_by: Set(Some("seed".into())),
+            create_time: Set(Some(now)),
+            update_by: Set(Some("seed".into())),
+            update_time: Set(Some(now)),
+            del_flag: Set("0".into()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("插入 webhook");
+        let hook_id = row.id;
+        let old = chrono::NaiveDateTime::parse_from_str("2020-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .expect("构造旧时间");
+        Entity::update_many()
+            .col_expr(Column::UpdateTime, Expr::value(Some(old)))
+            .filter(Column::Id.eq(hook_id))
+            .exec(&db)
+            .await
+            .expect("拨旧 update_time");
+        let before = svc.get_by_id(hook_id, 0).await.expect("读取初始行");
+        assert_eq!(before.update_time, Some(old));
+
+        let edited = svc
+            .edit(
+                WebHookEditDto {
+                    id: hook_id,
+                    hook_name: "b567-hook-edited".into(),
+                    event_types: None,
+                    subscribed_events: None,
+                    target_url: "http://127.0.0.1:1/hook".into(),
+                    secret: None,
+                    content_type: None,
+                    timeout_secs: None,
+                    status: None,
+                    remark: Some("after".into()),
+                },
+                "b567_tester",
+                0,
+            )
+            .await
+            .expect("编辑存活回调");
+        assert_eq!(edited.hook_name, "b567-hook-edited");
+        assert_eq!(
+            edited.create_by.as_deref(),
+            Some("seed"),
+            "编辑不得改写创建人"
+        );
+        assert!(
+            edited.update_time.map(|t| t > old).unwrap_or(false),
+            "编辑后 update_time 必须推进，后续 CAS/列表排序才可见本次变更"
+        );
+        let edit_updates = AuditEntity::find()
+            .filter(AuditCol::TableName.eq("sys_web_hook"))
+            .filter(AuditCol::RowPk.eq(hook_id.to_string()))
+            .filter(AuditCol::Action.eq(crate::service::sys_audit_change_service::ACTION_UPDATE))
+            .count(&db)
+            .await
+            .expect("统计 UPDATE 审计");
+        assert_eq!(edit_updates, 1, "一次编辑只能留下一条 UPDATE 审计");
+
+        // 再次拨旧，验证 change_status 也会刷新快照并写入目标状态
+        Entity::update_many()
+            .col_expr(Column::UpdateTime, Expr::value(Some(old)))
+            .filter(Column::Id.eq(hook_id))
+            .exec(&db)
+            .await
+            .expect("再次拨旧 update_time");
+        svc.change_status(hook_id, "1", 0)
+            .await
+            .expect("停用存活回调");
+        let after_status = svc.get_by_id(hook_id, 0).await.expect("读取启停后行");
+        assert_eq!(after_status.status, "1");
+        assert!(
+            after_status.update_time.map(|t| t > old).unwrap_or(false),
+            "启停后 update_time 必须推进"
+        );
+
+        svc.remove(vec![hook_id], 0, Some(1), Some("b567_tester"))
+            .await
+            .expect("首次删除回调");
+        let again = svc
+            .remove(vec![hook_id], 0, Some(1), Some("b567_tester"))
+            .await
+            .expect_err("重复删除回调必须 404");
+        assert_eq!(again.code, 404, "重复删除不得静默成功");
+        let stored = Entity::find_by_id(hook_id)
+            .one(&db)
+            .await
+            .expect("回查回调")
+            .expect("行仍存在（软删）");
+        assert_eq!(stored.del_flag, "2");
+        let deletes = AuditEntity::find()
+            .filter(AuditCol::TableName.eq("sys_web_hook"))
+            .filter(AuditCol::RowPk.eq(hook_id.to_string()))
+            .filter(AuditCol::Action.eq(crate::service::sys_audit_change_service::ACTION_DELETE))
+            .count(&db)
+            .await
+            .expect("统计 DELETE 审计");
+        assert_eq!(deletes, 1, "同一个回调只能留下一条 DELETE 审计");
+
+        let edit_after_delete = svc
+            .edit(
+                WebHookEditDto {
+                    id: hook_id,
+                    hook_name: "b567-hook-after-delete".into(),
+                    event_types: None,
+                    subscribed_events: None,
+                    target_url: "http://127.0.0.1:1/hook".into(),
+                    secret: None,
+                    content_type: None,
+                    timeout_secs: None,
+                    status: None,
+                    remark: None,
+                },
+                "b567_tester",
+                0,
+            )
+            .await
+            .expect_err("已删回调不可再编辑");
+        assert_eq!(edit_after_delete.code, 404);
+        let updates_after = AuditEntity::find()
+            .filter(AuditCol::TableName.eq("sys_web_hook"))
+            .filter(AuditCol::RowPk.eq(hook_id.to_string()))
+            .filter(AuditCol::Action.eq(crate::service::sys_audit_change_service::ACTION_UPDATE))
+            .count(&db)
+            .await
+            .expect("复查 UPDATE 审计");
+        assert_eq!(updates_after, 1, "删除后的编辑失败不得追加 UPDATE 审计");
     }
 }

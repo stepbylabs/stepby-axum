@@ -155,8 +155,11 @@ impl SysOauthClientRepository {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        // b567：只返回存活客户端。原实现漏了 del_flag 过滤，重复删除已软删客户端时
+        // 仍会被当成"存在" → 再次软删并重复写一条 DELETE 审计。
         SysOauthClient::find()
             .filter(Column::SsoClientId.is_in(ids.iter().copied()))
+            .filter(Column::DelFlag.ne("2"))
             .all(conn)
             .await
     }

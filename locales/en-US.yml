@@ -203,6 +203,7 @@ error:
     logo_unavailable: Client logo is unavailable (no logo, upstream refused it, or content type is not an image)
     logo_proxy_failed: Failed to build the logo proxy client, please retry later
     client_not_found: Client not found
+    client_conflict: The client was modified or deleted by another operation; please refresh and retry
     client_disabled: This client is disabled
     client_id_required: client_id is required
     client_id_exists: client_id already exists
@@ -593,6 +594,7 @@ error:
   web_hook:
     id_invalid: Invalid webhook ID
     not_found: Webhook configuration does not exist
+    conflict: The webhook configuration was modified or deleted by another operation; please refresh and retry
     log_not_found: Delivery log does not exist
     url_invalid: Invalid callback URL (only http/https allowed, SSRF check not passed)
     event_invalid: Invalid subscribed event type

@@ -25,6 +25,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use sea_orm::DatabaseConnection;
 use sea_orm::Set;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 // B-1：delete_clients 需在单事务内完成级联（begin/commit），故引入 TransactionTrait
 use sea_orm::TransactionTrait;
 use serde::{Deserialize, Serialize};
@@ -2788,26 +2789,69 @@ impl SsoService {
                     )));
                 }
             }
-            let client_ids: Vec<String> = found.iter().map(|m| m.client_id.clone()).collect();
-            let pairs = consent_repo
-                .pairs_by_clients_conn(&txn, &client_ids)
-                .await?;
-            // 事务内物理删同意记录（历史审计可走操作日志）
-            consent_repo
-                .delete_by_clients_conn(&txn, &client_ids)
-                .await?;
-            // 记录待吊销项（提交后执行）
-            pending_revocations.extend(pairs.into_iter().map(|(cid, uid)| (uid, cid)));
-
-            // 4. 事务内软删（del_flag='2'，client_id 唯一约束不释放，防重建撞名，v2-K4）
-            client_repo
-                .soft_delete_by_ids_conn(&txn, ids.clone())
-                .await?;
+            // b567：逐行 update_time 快照 CAS + del_flag!='2' 条件认领软删，替代按主键集合
+            // 无校验批量软删。并发双删时后到者影响行数 0 且回读已删 ⇒ 幂等跳过该行（不删同意、
+            // 不加入待吊销、不写第二条 DELETE 审计）；若行仍存活（并发编辑改了 update_time）
+            // 返回 409 并整批回滚，避免静默半成功。最后仅对本次真正认领成功的行做级联与审计。
+            let now = crate::common::datetime::now_naive();
+            let mut claimed = Vec::new();
+            for m in found {
+                let snapshot_update_time = m.update_time;
+                let mut upd = crate::entity::sys_oauth_client::Entity::update_many()
+                    .col_expr(
+                        crate::entity::sys_oauth_client::Column::DelFlag,
+                        sea_orm::sea_query::Expr::value("2"),
+                    )
+                    .col_expr(
+                        crate::entity::sys_oauth_client::Column::UpdateTime,
+                        sea_orm::sea_query::Expr::value(Some(now)),
+                    )
+                    .filter(
+                        crate::entity::sys_oauth_client::Column::SsoClientId.eq(m.sso_client_id),
+                    )
+                    .filter(crate::entity::sys_oauth_client::Column::DelFlag.ne("2"));
+                upd = match snapshot_update_time {
+                    Some(t) => {
+                        upd.filter(crate::entity::sys_oauth_client::Column::UpdateTime.eq(t))
+                    }
+                    None => {
+                        upd.filter(crate::entity::sys_oauth_client::Column::UpdateTime.is_null())
+                    }
+                };
+                let changed = upd.exec(&txn).await?;
+                if changed.rows_affected != 1 {
+                    let alive =
+                        crate::entity::sys_oauth_client::Entity::find_by_id(m.sso_client_id)
+                            .filter(crate::entity::sys_oauth_client::Column::DelFlag.ne("2"))
+                            .one(&txn)
+                            .await?
+                            .is_some();
+                    if alive {
+                        return Err(ServiceError::conflict(&crate::tr!(
+                            "error.sso.client_conflict"
+                        )));
+                    }
+                    continue;
+                }
+                claimed.push(m);
+            }
+            let client_ids: Vec<String> = claimed.iter().map(|m| m.client_id.clone()).collect();
+            if !client_ids.is_empty() {
+                let pairs = consent_repo
+                    .pairs_by_clients_conn(&txn, &client_ids)
+                    .await?;
+                // 事务内物理删同意记录（历史审计可走操作日志）
+                consent_repo
+                    .delete_by_clients_conn(&txn, &client_ids)
+                    .await?;
+                // 记录待吊销项（提交后执行）
+                pending_revocations.extend(pairs.into_iter().map(|(cid, uid)| (uid, cid)));
+            }
 
             // b460：批量删除逐行留痕（DELETE 快照必须是**删除前**的那一行，
-            // 所以用上面 already 取回的 `found`，而不是删完再查——那时已查不到）。
+            // 所以用上面 already 取回的 `claimed`，而不是删完再查——那时已查不到）。
             // 放 commit 之前：审计失败则整批回滚，不留"客户端已删但查不到是谁删的"。
-            for m in &found {
+            for m in &claimed {
                 crate::service::sys_audit_change_service::audit_delete(
                     &txn,
                     "sys_oauth_client",
@@ -5224,6 +5268,191 @@ mod tests {
             src.contains("config.jwt.effective_expire_secs()"),
             "会话寿命必须取自 `config.jwt.effective_expire_secs()`（含钳制的唯一派生函数），\
              不得手算 `expire_hours * 3600` —— 后者会漏掉钳制，与 online 键 TTL 分成两套口径"
+        );
+    }
+
+    /// b567 形状锁：批量删除客户端必须逐行 update_time 快照 CAS + 存活条件 +
+    /// 影响行数校验，且 `find_by_pks_conn` 必须过滤已软删行；禁止回退无校验批量软删。
+    #[test]
+    fn delete_clients_and_client_lookup_use_alive_cas_guards() {
+        let raw = include_str!("sso_service.rs");
+        let prod = raw
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or(raw);
+        let start = prod
+            .find("pub async fn delete_clients(")
+            .expect("缺少 delete_clients 起点");
+        let end = prod[start..]
+            .find("/// 启停客户端")
+            .expect("缺少 delete_clients 结束边界")
+            + start;
+        let delete_clients = &prod[start..end];
+        assert!(
+            delete_clients.contains("update_many()")
+                && delete_clients.contains("Column::SsoClientId.eq(m.sso_client_id)")
+                && delete_clients.contains("Column::DelFlag.ne(\"2\")")
+                && delete_clients.contains("snapshot_update_time")
+                && delete_clients.contains("UpdateTime.eq(t)")
+                && delete_clients.contains("UpdateTime.is_null()")
+                && delete_clients.contains("changed.rows_affected != 1")
+                && delete_clients.contains("error.sso.client_conflict")
+                && !delete_clients.contains("soft_delete_by_ids_conn"),
+            "delete_clients 必须逐行 CAS 认领 + 存活条件 + 影响行数校验，禁回退批量无校验软删"
+        );
+        assert!(
+            delete_clients.contains("let client_ids: Vec<String> = claimed")
+                && delete_clients.contains("for m in &claimed"),
+            "同意记录清理、待吊销集与 DELETE 审计只能作用于本次真正认领成功的 claimed 行"
+        );
+
+        let repo = include_str!("../repository/sys_oauth_client.rs");
+        let repo_start = repo
+            .find("pub async fn find_by_pks_conn")
+            .expect("缺少 find_by_pks_conn");
+        let repo_end = repo[repo_start + 1..]
+            .find("\n    pub async fn ")
+            .map(|i| repo_start + 1 + i)
+            .unwrap_or(repo.len());
+        let find_by_pks = &repo[repo_start..repo_end];
+        assert!(
+            find_by_pks.contains("Column::DelFlag.ne(\"2\")"),
+            "find_by_pks_conn 必须排除已软删客户端，否则重复删除仍被当存活行并重复写审计"
+        );
+
+        let zh = include_str!("../../locales/zh-CN.yml");
+        let en = include_str!("../../locales/en-US.yml");
+        assert!(zh.contains("client_conflict: 客户端已被其他操作修改或删除，请刷新后重试"));
+        assert!(en.contains(
+            "client_conflict: The client was modified or deleted by another operation; please refresh and retry"
+        ));
+    }
+
+    /// b567 真迁移库回归：重复删除客户端幂等且只留一条 DELETE 审计；
+    /// 已删客户端不再被 find_by_pks_conn 当存活行；混合批删只处理仍存活的那条。
+    #[tokio::test]
+    async fn delete_clients_repeat_is_idempotent_and_single_audit() {
+        use crate::entity::sys_audit_change::{Column as AuditCol, Entity as AuditEntity};
+        use crate::entity::sys_oauth_client::{Column as ClientCol, Entity as ClientEntity};
+        use sea_orm::{
+            ActiveModelTrait, ColumnTrait, PaginatorTrait, QueryFilter, sea_query::Expr,
+        };
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let svc = SsoService::new(db.clone(), String::new(), vec![]);
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let old = chrono::NaiveDateTime::parse_from_str("2020-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .expect("构造旧时间");
+
+        let mut pks = Vec::new();
+        for cid in ["b567-client-a", "b567-client-b"] {
+            let row = ClientActiveModel {
+                client_id: Set(cid.into()),
+                client_secret_hash: Set(crate::utils::crypto::token_hash("S0")),
+                id_token_secret: Set("b567-id-token-secret".into()),
+                id_token_alg: Set("HS256".into()),
+                subject_type: Set("public".into()),
+                client_name: Set(cid.into()),
+                logo_uri: Set(String::new()),
+                redirect_uris: Set("https://rp.example/cb".into()),
+                scopes: Set("openid".into()),
+                grant_types: Set("authorization_code".into()),
+                consent_required: Set("0".into()),
+                enabled: Set("0".into()),
+                tenant_id: Set(0),
+                create_by: Set("seed".into()),
+                update_by: Set("seed".into()),
+                del_flag: Set("0".into()),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .expect("插入客户端");
+            pks.push(row.sso_client_id);
+        }
+        let (pk1, pk2) = (pks[0], pks[1]);
+        ClientEntity::update_many()
+            .col_expr(ClientCol::UpdateTime, Expr::value(Some(old)))
+            .filter(ClientCol::SsoClientId.is_in(vec![pk1, pk2]))
+            .exec(&db)
+            .await
+            .expect("拨旧 update_time");
+
+        let found = svc
+            .client_repo
+            .find_by_pks_conn(&db, &[pk1, pk2])
+            .await
+            .expect("批查存活客户端");
+        assert_eq!(found.len(), 2, "存活客户端必须都能查到");
+
+        svc.delete_clients(vec![pk1], &store, 0, Some(1), "b567_tester")
+            .await
+            .expect("首次删除客户端");
+        let stored1 = ClientEntity::find_by_id(pk1)
+            .one(&db)
+            .await
+            .expect("回查客户端")
+            .expect("行仍存在（软删）");
+        assert_eq!(stored1.del_flag, "2");
+        assert!(
+            stored1.update_time.map(|t| t > old).unwrap_or(false),
+            "软删必须刷新 update_time 快照"
+        );
+        let found_after = svc
+            .client_repo
+            .find_by_pks_conn(&db, &[pk1])
+            .await
+            .expect("复查存活客户端");
+        assert!(
+            found_after.is_empty(),
+            "已软删客户端不得被 find_by_pks_conn 当作存活行返回"
+        );
+
+        svc.delete_clients(vec![pk1], &store, 0, Some(1), "b567_tester")
+            .await
+            .expect("重复删除已删客户端应幂等成功");
+        let count_audit = |pk: i64| {
+            let db = db.clone();
+            async move {
+                AuditEntity::find()
+                    .filter(AuditCol::TableName.eq("sys_oauth_client"))
+                    .filter(AuditCol::RowPk.eq(pk.to_string()))
+                    .filter(
+                        AuditCol::Action
+                            .eq(crate::service::sys_audit_change_service::ACTION_DELETE),
+                    )
+                    .count(&db)
+                    .await
+                    .expect("统计 DELETE 审计")
+            }
+        };
+        assert_eq!(
+            count_audit(pk1).await,
+            1,
+            "重复删除不得追加第二条 DELETE 审计"
+        );
+
+        svc.delete_clients(vec![pk1, pk2], &store, 0, Some(1), "b567_tester")
+            .await
+            .expect("已删 + 存活混合批删");
+        let stored2 = ClientEntity::find_by_id(pk2)
+            .one(&db)
+            .await
+            .expect("回查第二个客户端")
+            .expect("行仍存在（软删）");
+        assert_eq!(stored2.del_flag, "2");
+        assert_eq!(
+            count_audit(pk1).await,
+            1,
+            "混合批删不得给已删客户端再写审计"
+        );
+        assert_eq!(
+            count_audit(pk2).await,
+            1,
+            "存活客户端只应留下一条 DELETE 审计"
         );
     }
 }
