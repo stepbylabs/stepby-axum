@@ -311,6 +311,7 @@ error:
   config:
     not_found: 参数配置不存在
     key_exists: 参数键名已存在
+    conflict: 参数配置已被其他操作修改或删除，请刷新后重试
     id_invalid: 参数 ID 不合法
     governance_forbidden: 该参数受平台治理约束，租户不可修改
     platform_row_forbidden: 平台级参数配置不允许租户操作

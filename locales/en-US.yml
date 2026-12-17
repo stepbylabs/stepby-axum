@@ -312,6 +312,7 @@ error:
   config:
     not_found: Configuration not found
     key_exists: Configuration key already exists
+    conflict: The configuration was modified or deleted by another operation; please refresh and retry
     id_invalid: Invalid config ID
     governance_forbidden: This configuration is governed by the platform and cannot be modified by tenants
     platform_row_forbidden: Platform-level configuration cannot be operated by tenants

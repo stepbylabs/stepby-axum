@@ -38,6 +38,15 @@ impl SysConfigRepository {
         SysConfig::find_by_id(config_id).one(self.base.db()).await
     }
 
+    /// 按 config_id 查询单条参数配置（指定连接版，供事务内 CAS 落空后回读存活）
+    pub async fn find_by_id_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        config_id: i64,
+    ) -> Result<Option<Model>, DbErr> {
+        SysConfig::find_by_id(config_id).one(conn).await
+    }
+
     /// 按 (tenant_id, config_key) 查询单行（复合唯一域 `uk_sys_config_tenant_key`）。
     ///
     /// 用于租户覆盖层的精确查询：仅返回 `tenant_id = tenant_id` 的行。

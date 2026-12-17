@@ -401,6 +401,36 @@ pub async fn acquire_rate_limit_config(
     .await
 }
 
+/// 参数配置写闸（b571）：全局一把。
+///
+/// 立案：`sys_config` 的唯一键是 `(tenant_id, config_key)`，覆盖同一张表的管理面
+/// `add_config` / `edit_config` / `delete_configs` 与内部平台键 `set_platform_values`
+/// 之间没有互斥：`add_config` 的唯一性预检与 INSERT 之间可并发撞索引（退化为通用重复
+/// 错误）；`edit_config` 读旧行、改名预检与 `update_conn` 分处事务内外且无条件覆盖，
+/// 并发删除后仍能改写已删行并写 UPDATE 审计，并发编辑静默覆盖先写者；`delete_configs`
+/// 忽略 `delete_by_ids_conn` 的影响行数，并发双删重复写 DELETE 审计；内部 upsert 与
+/// 管理面编辑/删除交错时也会让存量快照失真。配置是全局/租户共享的高频读元数据，
+/// 临界区只含唯一性校验 + 单事务 + 精确缓存失效（毫秒级），统一一把写闸最稳妥。
+pub fn config_write_key() -> String {
+    format!("{LOCK_PREFIX}config:write")
+}
+
+/// 参数配置写闸 TTL（b571）：只兜持锁方崩溃止损。
+pub const CONFIG_WRITE_TTL_SECS: u64 = 60;
+
+/// 抢参数配置写闸（b571）：三档语义与 [`acquire_named_lock`] 同口径。
+pub async fn acquire_config_write(
+    store: &Arc<dyn SharedStore>,
+) -> Result<HeldLock<dyn SharedStore>, ServiceError> {
+    acquire_named_lock(
+        store,
+        &config_write_key(),
+        CONFIG_WRITE_TTL_SECS,
+        "参数配置写操作",
+    )
+    .await
+}
+
 /// 消息渠道-模板引用写闸（b563）：全局一把。
 ///
 /// 立案：`sys_msg_channel` 与 `sys_msg_template` 通过 `channel_code` 字符串互相引用，
@@ -934,6 +964,7 @@ mod tests {
             "acquire_oauth_provider_refs",
             "acquire_alert_rule_refs",
             "acquire_rate_limit_config",
+            "acquire_config_write",
         ] {
             let body = crate::common::prod_scan::fn_body(&text, &format!("pub async fn {fname}("))
                 .unwrap_or_else(|| panic!("{fname} 必须存在且花括号闭合"));
@@ -1011,6 +1042,29 @@ mod tests {
         ] {
             assert_ne!(alert_key, other, "告警闸不得复用其它闸键: {other}");
             assert_ne!(rate_key, other, "限流闸不得复用其它闸键: {other}");
+        }
+    }
+
+    /// b571：参数配置写闸必须是独立键空间（不得与告警、限流、报表、消息、OAuth 等
+    /// 管理闸混用，否则无关管理操作互相 429），且键可读便于排障。
+    #[test]
+    fn config_write_key_is_distinct_and_readable() {
+        let key = config_write_key();
+        assert!(key.starts_with("lock:"), "锁键必须带统一前缀: {key}");
+        assert!(
+            key.contains("config") && key.contains("write"),
+            "键应可读: {key}"
+        );
+        for other in [
+            alert_rule_refs_key(),
+            rate_limit_config_key(),
+            report_dataset_refs_key(),
+            report_config_refs_key(),
+            oauth_provider_refs_key(),
+            msg_channel_ref_key(),
+            rbac_bind_key(),
+        ] {
+            assert_ne!(key, other, "参数配置闸不得复用其它闸键: {other}");
         }
     }
 }

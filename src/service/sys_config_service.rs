@@ -25,7 +25,10 @@
 
 use futures::future::FutureExt;
 use garde::Validate;
-use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, Set, TransactionTrait};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, Set,
+    TransactionTrait,
+};
 use serde::Deserialize;
 use std::sync::Arc;
 use utoipa::{IntoParams, ToSchema};
@@ -35,7 +38,8 @@ use crate::common::page::{PageDomain, default_page_num, default_page_size};
 use crate::common::sort::{self, SortOrder};
 use crate::common::store_outcome::{self, CacheRead, Site};
 use crate::entity::sys_config::{
-    ActiveModel as SysConfigActiveModel, Column as ConfigColumn, Model as SysConfigModel,
+    ActiveModel as SysConfigActiveModel, Column as ConfigColumn, Entity as SysConfig,
+    Model as SysConfigModel,
 };
 use crate::repository::sys_config::SysConfigRepository;
 use crate::shared_store::SharedStore;
@@ -277,6 +281,14 @@ impl SysConfigService {
         for (key, value) in pairs {
             Self::ensure_value_writable(key, Some(value))?;
         }
+        // b571：内部平台键 upsert 与管理面 add/edit/delete 共用同一把配置写闸，
+        // 防止「管理面读到旧值 → 内部批量写提交 → 管理面 CAS 覆盖新值/按旧快照审计」
+        // 与管理面改键/删行交错；抢闸必须早于开事务且持有到提交之后。
+        let _config_guard = crate::common::write_guard::acquire_config_write(&self.store).await?;
+        let cache_keys: Vec<String> = pairs
+            .iter()
+            .map(|(key, _)| default_cache_key(key))
+            .collect();
         let db = self.config_repo.base().db().clone();
         let owned: Vec<(String, String)> = pairs
             .iter()
@@ -294,6 +306,10 @@ impl SysConfigService {
         })
         .await
         .map_err(|e| ServiceError::internal("写入平台配置失败").with_source(e))?;
+        // b571：写完即失效对应平台默认层缓存（含延迟二次删除）。此前完全依赖调用方
+        // 事后 `refresh_cache_best_effort` 全量扫描；扫描失败时新值要等 300s TTL 才生效，
+        // 与 add/edit/delete 的精确失效口径也不一致。
+        self.del_cache_keys(&cache_keys).await;
         Ok(())
     }
 
@@ -379,17 +395,27 @@ impl SysConfigService {
 
     /// DEL 单个缓存 key（best-effort，失败仅 warn）。
     async fn del_cache_key(&self, cache_key: &str) {
-        if let Err(e) = self.store.del(&[cache_key.to_string()]).await {
-            tracing::warn!(cache_key = %cache_key, error = %e, "配置缓存 DEL 失败，可能产生脏读直至 TTL 过期")
+        let keys = [cache_key.to_string()];
+        self.del_cache_keys(&keys).await;
+    }
+
+    /// 批量 DEL 缓存 key（best-effort）+ 延迟二次删除（b571 抽取为共享实现）。
+    ///
+    /// 竞态窗口：读请求 miss → 查 DB 得**旧值** → 写事务提交 + 本 DEL →
+    /// 读请求把旧值回填缓存 ⇒ 脏读直至 TTL（config 300s）。立即 DEL 覆盖
+    /// "回填早于本 DEL"的窗口；1s 延迟 DEL 覆盖"提交前查 DB、提交后回填"的
+    /// 慢回填窗口。失效全部收口本函数（add/edit/delete/平台批量写/租户刷新单一
+    /// 构造点），新写入口默认继承；此前 `delete_configs` 直接 `store.del(&keys)`
+    /// 漏了延迟二次删除，物理删掉的参数仍可能被旧缓存值继续服务到 TTL。
+    async fn del_cache_keys(&self, keys: &[String]) {
+        if keys.is_empty() {
+            return;
         }
-        // b349：延迟二次删除——cache-aside 回填竞态兜底。
-        // 竞态窗口：读请求 miss → 查 DB 得**旧值** → 写事务提交 + 本 DEL →
-        // 读请求把旧值回填缓存 ⇒ 脏读直至 TTL（config 300s）。立即 DEL 覆盖
-        // "回填早于本 DEL"的窗口；1s 延迟 DEL 覆盖"提交前查 DB、提交后回填"的
-        // 慢回填窗口。失效全部收口本函数（add/edit/delete/租户刷新单一构造点），
-        // 新写入口默认继承。spawn 失败静默（兜底删除，主流程不依赖）。
+        if let Err(e) = self.store.del(keys).await {
+            tracing::warn!(keys = ?keys, error = %e, "配置缓存 DEL 失败，可能产生脏读直至 TTL 过期");
+        }
         let store = self.store.clone();
-        let key = cache_key.to_string();
+        let keys = keys.to_vec();
         // b349（fail_closed_guard 锁）：裸 spawn 必须 guard——延迟兜底走 spawn_tracked
         crate::common::background::spawn_tracked(
             "config_cache_delayed_del",
@@ -397,7 +423,7 @@ impl SysConfigService {
             None,
             async move {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                if let Err(e) = store.del(&[key]).await {
+                if let Err(e) = store.del(&keys).await {
                     tracing::debug!(error = %e, "配置缓存延迟二次 DEL 失败（回填窗口兜底落空，TTL 内或脏）");
                 }
             },
@@ -805,6 +831,10 @@ impl SysConfigService {
             )));
         }
 
+        // b571：唯一性预检、治理/可写性读取与 INSERT 必须同窗互斥（与 edit/delete 及
+        // 内部平台键 upsert 共用配置写闸）。
+        let _config_guard = crate::common::write_guard::acquire_config_write(&self.store).await?;
+
         // 唯一性校验：复合唯一域 (tenant_id, config_key)，同租户内键名唯一
         let existing = self
             .config_repo
@@ -859,40 +889,48 @@ impl SysConfigService {
         // 为什么这条直到现在才补上：`edit_config` 早在接入排敏时有了审计，
         // 而 `add_config` 一直没纳入任何形状锁 —— 逐文件形状锁只检查它"登记过"的方法，
         // 旧代码里没登记的那些是盲区。台账的动作覆盖检查（方向 2b）把它扫出来了。
+        // b571：写闸失效/外部写入的兜底——唯一索引冲突映射具体 400 文案，
+        // 事务错误按 ServiceError 分层透传；审计与业务写同事务。
         let config_repo = self.config_repo.clone();
+        let operator_owned = operator.to_string();
         let model = self
             .config_repo
             .base()
             .db()
-            .transaction::<_, SysConfigModel, sea_orm::DbErr>(|txn| {
+            .transaction::<_, SysConfigModel, ServiceError>(|txn| {
                 let am = am.clone();
-                let operator_owned = operator.to_string();
-                async move {
-                    let model = config_repo.base().insert_conn(txn, am).await?;
-                    let after =
-                        crate::common::audit_snapshot::snapshot_or_null(&model, "add_config");
-                    let audit_operator =
-                        crate::service::sys_audit_change_service::resolve_operator(
-                            txn,
-                            operator_uid,
-                            Some(operator_owned.as_str()),
-                        )
-                        .await;
-                    crate::service::sys_audit_change_service::record_change(
+                let operator_owned = operator_owned.clone();
+                Box::pin(async move {
+                    let model = match config_repo.base().insert_conn(txn, am).await {
+                        Ok(model) => model,
+                        Err(e) if crate::common::db_error::is_unique_violation(&e) => {
+                            return Err(ServiceError::bad_request(&crate::tr!(
+                                "error.config.key_exists"
+                            )));
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    crate::service::sys_audit_change_service::audit_insert(
                         txn,
                         "sys_config",
                         &model.config_id.to_string(),
-                        crate::service::sys_audit_change_service::ACTION_INSERT,
-                        None,
-                        Some(after),
-                        audit_operator,
+                        &model,
+                        operator_uid,
+                        Some(operator_owned.as_str()),
                     )
                     .await?;
                     Ok(model)
-                }
-                .boxed()
+                })
             })
-            .await?;
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("参数新增事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                        .with_source(db_err)
+                }
+            })?;
         // 失效对应缓存层：平台行 → def 层；租户行 → 该租户覆盖层
         self.invalidate_tenant_cache(model.tenant_id, &model.config_key)
             .await;
@@ -919,6 +957,9 @@ impl SysConfigService {
 
         // 批八十六 N-1/N-2：按**提交后的键与值**判定（改名到退役键同样要拦）
         Self::ensure_value_writable(&dto.config_key, dto.config_value.as_deref())?;
+
+        // b571：配置写闸覆盖「读旧行 → 改名预检/可写性读取 → CAS 更新 → 审计」整窗。
+        let _config_guard = crate::common::write_guard::acquire_config_write(&self.store).await?;
 
         let existing = self
             .get_config_by_id(dto.config_id, Some(operator_tid))
@@ -953,34 +994,36 @@ impl SysConfigService {
             }
         }
 
-        // 治理列现值快照（`existing` 随即被 `into()` 转移；供治理列的"部分更新语义"兜底）
+        // 治理列现值快照与 CAS 版本快照（`existing` 不再整体转 ActiveModel）
+        let snapshot_update_time = existing.update_time;
+        let before = existing.clone();
         let (existing_scope, existing_editable, existing_visible) = (
             existing.scope.clone(),
             existing.tenant_editable.clone(),
             existing.visible_to_tenant.clone(),
         );
 
-        // 审计合规域：变更前快照（必须在 existing 被 move 进 ActiveModel 之前计算）
-        let before_snapshot =
-            crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_config");
-
-        let now = crate::common::datetime::now_naive();
-        let mut am: SysConfigActiveModel = existing.into();
         // 部分更新语义（批五十六扩展，对齐治理列 2026-09-26 修复）：Option 未提交（None）
         // = 保留现值，显式 Some("")= 清空。此前无条件 Set 使"只改 remark 的常规编辑"
         // 抹掉 config_name / config_value / config_type —— e2e F10 实证
         // sys.index.skinName 的 config_name 被清空（编辑表单不含该列）。
-        if let Some(v) = dto.config_name.clone() {
-            am.config_name = Set(Some(v));
-        }
-        am.config_key = Set(dto.config_key.clone());
-        if let Some(v) = dto.config_value.clone() {
-            am.config_value = Set(Some(v));
-        }
-        if let Some(v) = dto.config_type.clone() {
-            am.config_type = Set(Some(v));
-        }
-        if operator_tid == 0 {
+        let next_name = dto
+            .config_name
+            .clone()
+            .or_else(|| existing.config_name.clone());
+        let next_value = dto
+            .config_value
+            .clone()
+            .or_else(|| existing.config_value.clone());
+        let next_type = dto
+            .config_type
+            .clone()
+            .or_else(|| existing.config_type.clone());
+        // remark 同部分更新语义（None=保留）——F10 只改 remark 的 PUT 此前会连带
+        // 抹掉未提交的 config_name；本行原无条件 Set 是remark/config_name 双漂移根因
+        let next_remark = dto.remark.clone().or_else(|| existing.remark.clone());
+
+        let (scope, editable, visible) = if operator_tid == 0 {
             // 平台操作者可管理治理列。
             //
             // **部分更新语义（2026-09-26 缺陷修复）**：治理列未传时保持**现有值**，而非回落
@@ -1009,68 +1052,98 @@ impl SysConfigService {
                         .or(existing_visible.as_deref()),
                 )
             };
-            let (scope, editable, visible) =
-                Self::resolve_governance(&dto.config_key, scope_in, editable_in, visible_in)?;
-            am.scope = Set(Some(scope));
-            am.tenant_editable = Set(Some(editable));
-            am.visible_to_tenant = Set(Some(visible));
+            Self::resolve_governance(&dto.config_key, scope_in, editable_in, visible_in)?
         } else {
             // 租户操作者不得篡改治理列：固定 tenant_private 且可见可覆盖
-            am.scope = Set(Some(SCOPE_TENANT_PRIVATE.to_string()));
-            am.tenant_editable = Set(Some("1".to_string()));
-            am.visible_to_tenant = Set(Some("1".to_string()));
-        }
-        am.update_by = Set(Some(operator.to_string()));
-        am.update_time = Set(Some(now));
-        // remark 同部分更新语义（None=保留）——F10 只改 remark 的 PUT 此前会连带
-        // 抹掉未提交的 config_name；本行原无条件 Set 是remark/config_name 双漂移根因
-        if let Some(v) = dto.remark.clone() {
-            am.remark = Set(Some(v));
-        }
+            (
+                SCOPE_TENANT_PRIVATE.to_string(),
+                "1".to_string(),
+                "1".to_string(),
+            )
+        };
 
-        // 参数变更 + 审计留痕同事务：edit_config 原为无事务直更，接入变更留痕后
-        // 引入事务保证「变更与留痕」原子性——record_change 失败令业务一并回滚，
-        // 杜绝"参数已改但无痕"的合规缺口。
+        let id = dto.config_id;
+        let now = crate::common::datetime::now_naive();
+        let am = SysConfigActiveModel {
+            config_name: Set(next_name),
+            config_key: Set(dto.config_key.clone()),
+            config_value: Set(next_value),
+            config_type: Set(next_type),
+            scope: Set(Some(scope)),
+            tenant_editable: Set(Some(editable)),
+            visible_to_tenant: Set(Some(visible)),
+            update_by: Set(Some(operator.to_string())),
+            update_time: Set(Some(now)),
+            remark: Set(next_remark),
+            ..Default::default()
+        };
+
+        // b571：主体更新改为 update_time 快照 CAS 并校验影响行数；落空回读存活区分
+        // 404 已删 / 400 并发改，回滚整事务（含审计）；唯一索引冲突映射具体 400。
+        // 参数变更 + 审计留痕同事务：record_change 失败令业务一并回滚。
         let config_repo = self.config_repo.clone();
+        let operator_owned = operator.to_string();
         let model = self
             .config_repo
             .base()
             .db()
-            .transaction::<_, SysConfigModel, sea_orm::DbErr>(|txn| {
+            .transaction::<_, SysConfigModel, ServiceError>(|txn| {
                 let am = am.clone();
-                let before_snapshot = before_snapshot.clone();
-                // 审计留痕块为 boxed()（需 'static），operator 为 &str 引用生命周期不足，
-                // 克隆为 owned String 移入 async move 块
-                let operator_owned = operator.to_string();
-                async move {
-                    let model = config_repo.base().update_conn(txn, am).await?;
-
-                    // 审计合规域：UPDATE 变更留痕（敏感列由 record_change 内部统一打码）
-                    let after =
-                        crate::common::audit_snapshot::snapshot_or_null(&model, "edit_config");
-                    let audit_operator =
-                        crate::service::sys_audit_change_service::resolve_operator(
-                            txn,
-                            operator_uid,
-                            Some(operator_owned.as_str()),
-                        )
-                        .await;
-                    crate::service::sys_audit_change_service::record_change(
+                let before = before.clone();
+                let operator_owned = operator_owned.clone();
+                Box::pin(async move {
+                    let updated_filter = match snapshot_update_time {
+                        Some(t) => ConfigColumn::UpdateTime.eq(t),
+                        None => ConfigColumn::UpdateTime.is_null(),
+                    };
+                    let changed = match SysConfig::update_many()
+                        .set(am)
+                        .filter(ConfigColumn::ConfigId.eq(id))
+                        .filter(updated_filter)
+                        .exec(txn)
+                        .await
+                    {
+                        Ok(c) => c,
+                        Err(e) if crate::common::db_error::is_unique_violation(&e) => {
+                            return Err(ServiceError::bad_request(&crate::tr!(
+                                "error.config.key_exists"
+                            )));
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    if changed.rows_affected != 1 {
+                        let alive = config_repo.find_by_id_conn(txn, id).await?.is_some();
+                        return Err(if alive {
+                            ServiceError::bad_request(&crate::tr!("error.config.conflict"))
+                        } else {
+                            ServiceError::not_found(&crate::tr!("error.config.not_found"))
+                        });
+                    }
+                    let saved = config_repo.find_by_id_conn(txn, id).await?.ok_or_else(|| {
+                        ServiceError::not_found(&crate::tr!("error.config.not_found"))
+                    })?;
+                    crate::service::sys_audit_change_service::audit_update(
                         txn,
                         "sys_config",
-                        &model.config_id.to_string(),
-                        crate::service::sys_audit_change_service::ACTION_UPDATE,
-                        Some(before_snapshot),
-                        Some(after),
-                        audit_operator,
+                        &saved.config_id.to_string(),
+                        &before,
+                        &saved,
+                        operator_uid,
+                        Some(operator_owned.as_str()),
                     )
                     .await?;
-                    Ok(model)
-                }
-                .boxed()
+                    Ok(saved)
+                })
             })
             .await
-            .map_err(ServiceError::from)?;
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("参数更新事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                        .with_source(db_err)
+                }
+            })?;
 
         // 若 config_key 变更，old_key 与 new_key 都需失效（旧层 + 新层）
         if model.config_key != old_key {
@@ -1096,6 +1169,8 @@ impl SysConfigService {
         if config_ids.is_empty() {
             return Ok(());
         }
+        // b571：读-删-留痕整窗持配置写闸，与 add/edit 及内部平台键 upsert 互斥。
+        let _config_guard = crate::common::write_guard::acquire_config_write(&self.store).await?;
         // H-4：删除前先查询 config_key（单次批量查询，避免 N+1），用于失效缓存。
         // b131：读-删-留痕收进同一事务——此前是「事务外读 + 无审计物理删」，
         // 审计失败/漏写没有任何回滚点（同表 UPDATE 早就在事务内留痕）。
@@ -1135,7 +1210,15 @@ impl SysConfigService {
                                 "error.common.forbidden"
                             )));
                         }
-                        config_repo.delete_by_ids_conn(txn, config_ids).await?;
+                        let expected = config_ids.len() as u64;
+                        let deleted = config_repo.delete_by_ids_conn(txn, config_ids).await?;
+                        // b571：物理删除必须校验实际影响行数——写闸租约失效/外部写入
+                        // 导致的行缺失一律 404 回滚，避免 0 行命中仍写 DELETE 审计。
+                        if deleted.rows_affected != expected {
+                            return Err(ServiceError::not_found(&crate::tr!(
+                                "error.config.not_found"
+                            )));
+                        }
                         // 逐行写 DELETE 留痕（同事务提交/回滚，失败令删除一并回滚）
                         for m in &models {
                             crate::service::sys_audit_change_service::audit_delete(
@@ -1160,8 +1243,9 @@ impl SysConfigService {
                         ServiceError::internal(&crate::tr!("error.common.tx_failed"))
                     }
                 })?;
-        // 批量失效对应层的缓存：平台行 → def 层；租户行 → 该租户覆盖层
-        // （原 pipeline 逐键 DEL 语义——非事务允许部分成功，del 多键等价）
+        // 批量失效对应层的缓存：平台行 → def 层；租户行 → 该租户覆盖层。
+        // b571：统一走 del_cache_keys（立即 DEL + 延迟二次 DEL）——原直接 store.del(&keys)
+        // 漏掉 cache-aside 回填竞态兜底，物理删掉的参数仍可能被旧缓存值服务到 TTL。
         if !models.is_empty() {
             let keys: Vec<String> = models
                 .iter()
@@ -1173,9 +1257,7 @@ impl SysConfigService {
                     }
                 })
                 .collect();
-            if let Err(e) = self.store.del(&keys).await {
-                tracing::warn!("批量失效配置缓存失败: {}", e);
-            }
+            self.del_cache_keys(&keys).await;
         }
         Ok(())
     }
@@ -1800,6 +1882,455 @@ mod tests {
             capped.len() as u64,
             overflow_rows,
             "正常业务行不得被上限误伤（limit 子句的存在性由同族 find_all_filtered 同款写法保证）"
+        );
+    }
+
+    /// b571 形状锁：参数配置所有写入口共用配置写闸，编辑用 update_time 快照 CAS，
+    /// 删除校验影响行数并走延迟二次缓存失效，平台键批量 upsert 也纳入写闸并精确失效；
+    /// 唯一冲突映射具体 400，冲突文案中英文齐备。
+    #[test]
+    fn config_writes_share_guard_cas_and_cache_invalidation_contract() {
+        let raw = include_str!("sys_config_service.rs");
+        let prod = &raw[..raw.find("\n#[cfg(test)]\nmod tests {").unwrap()];
+        let body = |name: &str| {
+            let needle = format!(" async fn {name}(");
+            let at = prod
+                .find(&needle)
+                .unwrap_or_else(|| panic!("{name} 必须存在"));
+            let rest = &prod[at + needle.len()..];
+            let end = ["\n    pub async fn ", "\n    async fn ", "\n    fn "]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            &rest[..end]
+        };
+        let guard = "write_guard::acquire_config_write(&self.store)";
+
+        let add = body("add_config");
+        let g = add.find(guard).expect("add_config 必须抢配置写闸");
+        let check = add
+            .find(".find_by_tenant_key(")
+            .expect("add_config 需有唯一性预检锚点");
+        assert!(g < check, "add_config 抢闸必须早于唯一性预检");
+        assert!(
+            add.contains("is_unique_violation") && add.contains("error.config.key_exists"),
+            "add_config 唯一索引冲突必须映射具体 400 文案"
+        );
+
+        let edit = body("edit_config");
+        let g = edit.find(guard).expect("edit_config 必须抢配置写闸");
+        let check = edit
+            .find(".get_config_by_id(")
+            .expect("edit_config 需有读取锚点");
+        assert!(g < check, "edit_config 抢闸必须早于读库");
+        for needle in [
+            "snapshot_update_time",
+            "SysConfig::update_many()",
+            "ConfigColumn::UpdateTime.eq(t)",
+            "ConfigColumn::UpdateTime.is_null()",
+            "changed.rows_affected != 1",
+            "error.config.conflict",
+            "is_unique_violation",
+            "error.config.key_exists",
+        ] {
+            assert!(
+                edit.contains(needle),
+                "edit_config 缺少 CAS/冲突兜底锚点: {needle}"
+            );
+        }
+        assert!(
+            !edit.contains("update_conn(txn"),
+            "edit_config 不得回退为无条件 update_conn"
+        );
+
+        let del = body("delete_configs");
+        let g = del.find(guard).expect("delete_configs 必须抢配置写闸");
+        let check = del
+            .find(".find_by_ids_conn(")
+            .expect("delete_configs 需有读取锚点");
+        assert!(g < check, "delete_configs 抢闸必须早于读库");
+        assert!(
+            del.contains("delete_by_ids_conn")
+                && del.contains("deleted.rows_affected != expected")
+                && del.contains("error.config.not_found"),
+            "delete_configs 必须校验实际删除行数并在不足时返回 404 回滚"
+        );
+        assert!(
+            del.contains("del_cache_keys(&keys)") && !del.contains("self.store.del(&keys)"),
+            "delete_configs 必须走带延迟二次删除的统一缓存失效"
+        );
+
+        let platform = body("set_platform_values");
+        let g = platform
+            .find(guard)
+            .expect("set_platform_values 必须共用配置写闸");
+        let tx = platform
+            .find("db.transaction::<")
+            .expect("set_platform_values 需有事务锚点");
+        assert!(g < tx, "set_platform_values 抢闸必须早于事务");
+        assert!(
+            platform.contains("del_cache_keys(&cache_keys)"),
+            "set_platform_values 提交后必须精确失效平台默认层缓存"
+        );
+
+        let wg = include_str!("../common/write_guard.rs");
+        assert!(wg.contains("pub fn config_write_key() -> String"));
+        assert!(wg.contains("pub async fn acquire_config_write("));
+        assert!(wg.contains("config:write"), "写闸键必须可读");
+        let zh = include_str!("../../locales/zh-CN.yml");
+        let en = include_str!("../../locales/en-US.yml");
+        assert!(
+            zh.contains("conflict: 参数配置已被其他操作修改或删除")
+                && en.contains(
+                    "conflict: The configuration was modified or deleted by another operation"
+                ),
+            "中英文冲突文案必须存在"
+        );
+    }
+
+    /// b571 真迁移库回归：重复键/改名撞码具体 400；编辑部分更新语义保留且刷新快照、
+    /// 清旧新缓存；租户覆盖行归属与治理列不被改写；平台键批量写精确失效；
+    /// 删除清缓存且审计幂等；删后编辑/重复删除 404。
+    #[tokio::test]
+    async fn config_admin_cas_unique_delete_and_cache_invalidation_work_on_migrated_db() {
+        use super::{ConfigAddDto, ConfigEditDto};
+        use crate::entity::sys_audit_change::{Column as AuditCol, Entity as AuditEntity};
+        use crate::entity::sys_config::{Column as ConfigCol, Entity as ConfigEntity};
+        use crate::shared_store::{LocalStore, SharedStore};
+        use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, sea_query::Expr};
+        use std::sync::Arc;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let svc = SysConfigService::new(db.clone(), store.clone());
+        let default_key = |key: &str| format!("config:def:{key}");
+        let tenant_key = |tid: i64, key: &str| format!("config:{tid}:{key}");
+        let add_dto = |key: &str, value: &str| ConfigAddDto {
+            config_name: Some(format!("{key} name")),
+            config_key: key.into(),
+            config_value: Some(value.into()),
+            config_type: Some("N".into()),
+            scope: Some("platform_default".into()),
+            tenant_editable: Some("1".into()),
+            visible_to_tenant: Some("1".into()),
+            remark: Some("b571".into()),
+        };
+
+        // 1) 新增：写前预置旧缓存，提交后必须失效；重复键映射具体 400。
+        store
+            .set_ex(&default_key("b571.alpha"), "stale", 300)
+            .await
+            .expect("预置旧缓存");
+        let alpha = svc
+            .add_config(add_dto("b571.alpha", "v1"), "b571_tester", 0, Some(1))
+            .await
+            .expect("新增平台参数");
+        assert_eq!(alpha.config_key, "b571.alpha");
+        assert_eq!(alpha.tenant_id, 0);
+        assert!(
+            store
+                .get(&default_key("b571.alpha"))
+                .await
+                .expect("读缓存")
+                .is_none(),
+            "新增后必须失效平台默认层缓存"
+        );
+        let dup = svc
+            .add_config(add_dto("b571.alpha", "v2"), "b571_tester", 0, Some(1))
+            .await
+            .expect_err("重复键新增必须 400");
+        assert_eq!(dup.code, 400);
+        assert_eq!(dup.message, crate::tr!("error.config.key_exists"));
+
+        let beta = svc
+            .add_config(add_dto("b571.beta", "v1"), "b571_tester", 0, Some(1))
+            .await
+            .expect("新增第二个平台参数");
+        let alpha_before = ConfigEntity::find_by_id(alpha.config_id)
+            .one(&db)
+            .await
+            .expect("回查新增结果")
+            .expect("行存在");
+        let alpha_time = alpha_before.update_time;
+        let collide = svc
+            .edit_config(
+                ConfigEditDto {
+                    config_id: alpha.config_id,
+                    config_name: Some("b571 alpha renamed".into()),
+                    config_key: "b571.beta".into(),
+                    config_value: Some("v-collide".into()),
+                    config_type: None,
+                    scope: None,
+                    tenant_editable: None,
+                    visible_to_tenant: None,
+                    remark: None,
+                },
+                "b571_tester",
+                0,
+                Some(1),
+            )
+            .await
+            .expect_err("改名撞已有键必须 400");
+        assert_eq!(collide.code, 400);
+        assert_eq!(collide.message, crate::tr!("error.config.key_exists"));
+        let alpha_after = ConfigEntity::find_by_id(alpha.config_id)
+            .one(&db)
+            .await
+            .expect("回查撞码结果")
+            .expect("行存在");
+        assert_eq!(alpha_after.config_key, "b571.alpha");
+        assert_eq!(alpha_after.update_time, alpha_time, "失败改名不得刷新时间");
+
+        // 2) 编辑：把 update_time 拨旧后走 CAS 成功；缺省字段保留现值（部分更新语义）；
+        //    改名后旧键与新键的缓存都必须失效。
+        let old = chrono::NaiveDateTime::parse_from_str("2020-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .expect("构造旧时间");
+        ConfigEntity::update_many()
+            .col_expr(ConfigCol::UpdateTime, Expr::value(Some(old)))
+            .filter(ConfigCol::ConfigId.eq(alpha.config_id))
+            .exec(&db)
+            .await
+            .expect("拨旧 update_time");
+        store
+            .set_ex(&default_key("b571.alpha"), "stale-old", 300)
+            .await
+            .expect("预置旧键缓存");
+        store
+            .set_ex(&default_key("b571.gamma"), "stale-new", 300)
+            .await
+            .expect("预置新键缓存");
+        let edited = svc
+            .edit_config(
+                ConfigEditDto {
+                    config_id: alpha.config_id,
+                    config_name: None,
+                    config_key: "b571.gamma".into(),
+                    config_value: Some("v2".into()),
+                    config_type: None,
+                    scope: None,
+                    tenant_editable: None,
+                    visible_to_tenant: None,
+                    remark: None,
+                },
+                "b571_tester",
+                0,
+                Some(1),
+            )
+            .await
+            .expect("编辑平台参数");
+        assert_eq!(edited.config_key, "b571.gamma");
+        assert_eq!(edited.config_value.as_deref(), Some("v2"));
+        assert_eq!(
+            edited.config_name.as_deref(),
+            Some("b571.alpha name"),
+            "未提交的 config_name 必须保留"
+        );
+        assert_eq!(
+            edited.remark.as_deref(),
+            Some("b571"),
+            "未提交的 remark 必须保留"
+        );
+        assert_eq!(edited.scope.as_deref(), Some("platform_default"));
+        assert!(
+            edited.update_time.map(|t| t > old).unwrap_or(false),
+            "编辑后 update_time 必须推进"
+        );
+        for key in [default_key("b571.alpha"), default_key("b571.gamma")] {
+            assert!(
+                store.get(&key).await.expect("读缓存").is_none(),
+                "改名后旧键与新键缓存都必须失效: {key}"
+            );
+        }
+
+        // 3) 租户覆盖行：归属与固定治理列不得被写入模型改写。
+        let tenant_row = svc
+            .add_config(
+                ConfigAddDto {
+                    config_name: Some("b571 tenant".into()),
+                    config_key: "b571.tenant".into(),
+                    config_value: Some("tv".into()),
+                    config_type: Some("N".into()),
+                    scope: Some("platform_only".into()),
+                    tenant_editable: Some("0".into()),
+                    visible_to_tenant: Some("0".into()),
+                    remark: None,
+                },
+                "tenant_admin",
+                7,
+                Some(7),
+            )
+            .await
+            .expect("租户新增自建参数");
+        assert_eq!(tenant_row.tenant_id, 7);
+        assert_eq!(tenant_row.scope.as_deref(), Some("tenant_private"));
+        store
+            .set_ex(&tenant_key(7, "b571.tenant"), "stale-tenant", 300)
+            .await
+            .expect("预置租户缓存");
+        let edited_tenant = svc
+            .edit_config(
+                ConfigEditDto {
+                    config_id: tenant_row.config_id,
+                    config_name: None,
+                    config_key: "b571.tenant".into(),
+                    config_value: Some("tv2".into()),
+                    config_type: None,
+                    scope: Some("platform_default".into()),
+                    tenant_editable: Some("0".into()),
+                    visible_to_tenant: Some("0".into()),
+                    remark: None,
+                },
+                "tenant_admin",
+                7,
+                Some(7),
+            )
+            .await
+            .expect("租户编辑自建参数");
+        assert_eq!(edited_tenant.tenant_id, 7, "编辑不得改写行归属租户");
+        assert_eq!(edited_tenant.config_value.as_deref(), Some("tv2"));
+        assert_eq!(
+            edited_tenant.scope.as_deref(),
+            Some("tenant_private"),
+            "租户不得篡改治理列"
+        );
+        assert!(edited_tenant.tenant_editable.is_some());
+        assert!(edited_tenant.visible_to_tenant.is_some());
+        let tenant_after = ConfigEntity::find_by_id(tenant_row.config_id)
+            .one(&db)
+            .await
+            .expect("回查租户行")
+            .expect("行存在");
+        assert_eq!(tenant_after.tenant_id, 7);
+        assert_eq!(tenant_after.tenant_editable.as_deref(), Some("1"));
+        assert_eq!(tenant_after.visible_to_tenant.as_deref(), Some("1"));
+        assert!(
+            store
+                .get(&tenant_key(7, "b571.tenant"))
+                .await
+                .expect("读租户缓存")
+                .is_none(),
+            "租户编辑后必须失效租户覆盖层缓存"
+        );
+
+        // 4) 内部平台键批量 upsert：共用写闸并精确失效平台默认层缓存，读取热生效。
+        store
+            .set_ex(&default_key("b571.platform"), "stale-p", 300)
+            .await
+            .expect("预置平台键缓存");
+        svc.set_platform_value("b571.platform", "p1")
+            .await
+            .expect("内部平台键首次写入");
+        assert!(
+            store
+                .get(&default_key("b571.platform"))
+                .await
+                .expect("读缓存")
+                .is_none(),
+            "平台键写入后必须立即失效默认层缓存"
+        );
+        svc.set_platform_value("b571.platform", "p2")
+            .await
+            .expect("内部平台键二次写入");
+        assert_eq!(
+            svc.get_config_value_by_key_cached("b571.platform", None)
+                .await
+                .expect("读取生效值")
+                .as_deref(),
+            Some("p2"),
+            "缓存失效后读取必须拿到新值"
+        );
+        let platform_row = svc
+            .get_config_by_key("b571.platform", None)
+            .await
+            .expect("读取平台键值");
+        assert_eq!(platform_row, "p2");
+
+        // 5) 删除：清对应缓存、DELETE 审计只留一条；重复删除/删后编辑均 404。
+        store
+            .set_ex(&default_key("b571.beta"), "stale-beta", 300)
+            .await
+            .expect("预置待删缓存");
+        svc.delete_configs(vec![beta.config_id], "b571_tester", 0)
+            .await
+            .expect("删除平台参数");
+        assert!(
+            store
+                .get(&default_key("b571.beta"))
+                .await
+                .expect("读缓存")
+                .is_none(),
+            "删除后必须失效平台默认层缓存"
+        );
+        assert!(
+            ConfigEntity::find_by_id(beta.config_id)
+                .one(&db)
+                .await
+                .expect("回查删除")
+                .is_none(),
+            "参数配置必须物理删除"
+        );
+        let audits = || {
+            let db = db.clone();
+            async move {
+                AuditEntity::find()
+                    .filter(AuditCol::TableName.eq("sys_config"))
+                    .filter(AuditCol::RowPk.eq(beta.config_id.to_string()))
+                    .filter(
+                        AuditCol::Action
+                            .eq(crate::service::sys_audit_change_service::ACTION_DELETE),
+                    )
+                    .count(&db)
+                    .await
+                    .expect("统计参数 DELETE 审计")
+            }
+        };
+        assert_eq!(audits().await, 1, "一次删除只能留一条 DELETE 审计");
+        let again = svc
+            .delete_configs(vec![beta.config_id], "b571_tester", 0)
+            .await
+            .expect_err("重复删除必须 404");
+        assert_eq!(again.code, 404);
+        assert_eq!(again.message, crate::tr!("error.config.not_found"));
+        assert_eq!(audits().await, 1, "重复删除不得追加审计");
+        let gone = svc
+            .edit_config(
+                ConfigEditDto {
+                    config_id: beta.config_id,
+                    config_name: None,
+                    config_key: "b571.gone".into(),
+                    config_value: Some("x".into()),
+                    config_type: None,
+                    scope: None,
+                    tenant_editable: None,
+                    visible_to_tenant: None,
+                    remark: None,
+                },
+                "b571_tester",
+                0,
+                Some(1),
+            )
+            .await
+            .expect_err("已删参数不可编辑");
+        assert_eq!(gone.code, 404);
+        assert_eq!(gone.message, crate::tr!("error.config.not_found"));
+
+        store
+            .set_ex(&tenant_key(7, "b571.tenant"), "stale-tenant-del", 300)
+            .await
+            .expect("预置待删租户缓存");
+        svc.delete_configs(vec![tenant_row.config_id], "tenant_admin", 7)
+            .await
+            .expect("租户删除自建参数");
+        assert!(
+            store
+                .get(&tenant_key(7, "b571.tenant"))
+                .await
+                .expect("读租户缓存")
+                .is_none(),
+            "删除租户覆盖行必须失效租户层缓存"
         );
     }
 }
