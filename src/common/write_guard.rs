@@ -301,6 +301,44 @@ pub async fn acquire_report_config_refs(
     .await
 }
 
+/// OAuth 提供商配置与第三方绑定引用写闸（b569）：全局一把。
+///
+/// 立案：`sys_oauth_provider.provider_code` 是全局唯一编码，也是
+/// `sys_oauth_user.provider` 的字符串值引用；`sys_oauth_provider` 是**物理删除**。
+/// 原实现存在四段无互斥窗口：
+/// 1. `add_provider` / `edit_provider` 的 `exists_by_code` 预检与 INSERT/CAS 更新分离，
+///    并发同码写撞唯一索引；
+/// 2. `edit_provider` 改码级联 `sys_oauth_user.provider` 与 `update_conn` 无快照 CAS，
+///    与并发编辑/删除可静默覆盖或更新 0 行；
+/// 3. `delete_providers` 在事务外读 `existing` 生成旧码列表并据此清绑定，事务内又
+///    忽略删除影响行数；与改码交错可留下指向已删提供商的绑定（孤儿）或重复 DELETE 审计；
+/// 4. 登录回调的 `oauth_callback` / `auto_create_and_bind` / `bind_oauth` 读写绑定，
+///    与改码/删除交错可把绑定写到旧码或已删提供商上。
+///
+/// 用全局一把：provider_code 全局唯一；删除按 id 集合级联绑定；改码级联跨全租户绑定；
+/// 管理面写低频，临界区为若干次库读 + 单事务 + 登录回调身份映射段。
+/// 锁序：登录回调/自动建号/人工绑定先抢本闸，再抢 `rbac_bind_lock`（`auto_create_and_bind`
+/// 内）；提供商管理路径只抢本闸，不存在反向锁序。
+pub fn oauth_provider_refs_key() -> String {
+    format!("{LOCK_PREFIX}oauth:provider:refs")
+}
+
+/// OAuth 提供商配置与绑定引用写闸 TTL（b569）：只兜持锁方崩溃止损。
+pub const OAUTH_PROVIDER_REFS_TTL_SECS: u64 = 60;
+
+/// 抢 OAuth 提供商配置与绑定引用写闸（b569）：三档语义与 [`acquire_named_lock`] 同口径。
+pub async fn acquire_oauth_provider_refs(
+    store: &Arc<dyn SharedStore>,
+) -> Result<HeldLock<dyn SharedStore>, ServiceError> {
+    acquire_named_lock(
+        store,
+        &oauth_provider_refs_key(),
+        OAUTH_PROVIDER_REFS_TTL_SECS,
+        "OAuth 提供商配置与绑定引用",
+    )
+    .await
+}
+
 /// 消息渠道-模板引用写闸（b563）：全局一把。
 ///
 /// 立案：`sys_msg_channel` 与 `sys_msg_template` 通过 `channel_code` 字符串互相引用，
@@ -831,6 +869,7 @@ mod tests {
             "acquire_rbac_bind",
             "acquire_report_dataset_refs",
             "acquire_report_config_refs",
+            "acquire_oauth_provider_refs",
         ] {
             let body = crate::common::prod_scan::fn_body(&text, &format!("pub async fn {fname}("))
                 .unwrap_or_else(|| panic!("{fname} 必须存在且花括号闭合"));
@@ -857,5 +896,24 @@ mod tests {
         );
         assert_ne!(key, report_dataset_refs_key(), "不得复用数据集引用闸键");
         assert_ne!(key, msg_channel_ref_key(), "不得复用消息引用闸键");
+    }
+
+    /// b569：OAuth 提供商配置/绑定引用写闸必须是独立键空间（与报表配置、消息渠道、
+    /// 数据集引用等闸互不重叠，避免无关管理操作互相 429），且键可读。
+    #[test]
+    fn oauth_provider_refs_key_is_distinct_and_readable() {
+        let key = oauth_provider_refs_key();
+        assert!(key.starts_with("lock:"), "锁键必须带统一前缀: {key}");
+        assert!(
+            key.contains("oauth") && key.contains("provider"),
+            "键应可读: {key}"
+        );
+        for other in [
+            report_dataset_refs_key(),
+            report_config_refs_key(),
+            msg_channel_ref_key(),
+        ] {
+            assert_ne!(key, other, "不得复用其它引用/配置闸键: {other}");
+        }
     }
 }

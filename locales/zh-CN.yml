@@ -125,6 +125,7 @@ error:
     client_id_required: client_id 不能为空
     provider_url_invalid: "%{field} 必须是合法的 http(s) 绝对地址"
     provider_code_exists: 提供商编码已存在
+    provider_conflict: 登录提供商已被其他操作修改或删除，请刷新后重试
     provider_disabled: 该登录方式已停用
     code_missing: 缺少授权码 (code)
     state_invalid: 授权状态无效或已过期，请重新发起登录

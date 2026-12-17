@@ -73,6 +73,11 @@ fn validate_provider_type(provider_type: &str) -> Result<(), ServiceError> {
     }
 }
 
+/// b569：提供商编码撞唯一索引统一映射为具体业务文案（与预检失败同口径）。
+fn provider_code_exists_error() -> ServiceError {
+    ServiceError::bad_request(&crate::tr!("error.oauth.provider_code_exists"))
+}
+
 /// 提供商**读侧**可见性（b272）：本租户行 + 平台行（`provider_tid == 0`），
 /// 与登录页生效视图（`find_all_enabled` / `find_by_code`）同口径。平台行对租户
 /// 是"平台下发、只读可见"——租户能看（排查登录页按钮来源），但不能改。
@@ -565,14 +570,16 @@ impl SysOauthService {
             "auto_create_user",
             dto.auto_create_user.as_ref(),
         )?;
+        // b569：全局 OAuth 提供商配置/绑定引用写闸——串行化 provider_code 预检与 INSERT，
+        // 也协调管理写与登录回调/人工绑定的引用读写；必须早于任何读库判重。
+        let _provider_guard =
+            crate::common::write_guard::acquire_oauth_provider_refs(&self.store).await?;
         if self
             .provider_repo
             .exists_by_code(&dto.provider_code)
             .await?
         {
-            return Err(ServiceError::bad_request(&crate::tr!(
-                "error.oauth.provider_code_exists"
-            )));
+            return Err(provider_code_exists_error());
         }
 
         let now = crate::common::datetime::now_naive();
@@ -610,7 +617,13 @@ impl SysOauthService {
                 let am = am.clone();
                 let operator_owned = operator_owned.clone();
                 Box::pin(async move {
-                    let saved = repo.base().insert_conn(txn, am).await?;
+                    let saved = match repo.base().insert_conn(txn, am).await {
+                        Ok(saved) => saved,
+                        Err(e) if crate::common::db_error::is_unique_violation(&e) => {
+                            return Err(provider_code_exists_error());
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
                     crate::service::sys_audit_change_service::audit_insert(
                         txn,
                         "sys_oauth_provider",
@@ -654,6 +667,10 @@ impl SysOauthService {
         let provider_id = dto.provider_id.ok_or_else(|| {
             ServiceError::bad_request(&crate::tr!("error.oauth.provider_id_invalid"))
         })?;
+        // b569：与 add/delete/toggle 及登录绑定路径共用同一把 OAuth 提供商写闸——
+        // 读旧行、编码判重、级联改名/主体 CAS 更新与删改/绑定读写互斥。
+        let _provider_guard =
+            crate::common::write_guard::acquire_oauth_provider_refs(&self.store).await?;
         let existing = self
             .provider_repo
             .find_by_id(provider_id)
@@ -670,13 +687,13 @@ impl SysOauthService {
                 .exists_by_code(&dto.provider_code)
                 .await?
         {
-            return Err(ServiceError::bad_request(&crate::tr!(
-                "error.oauth.provider_code_exists"
-            )));
+            return Err(provider_code_exists_error());
         }
 
         // b464：审计 before 快照必须在 into() 消耗前克隆
         let before_provider = existing.clone();
+        // b569：CAS 版本快照必须在 into() / 改写 update_time 之前取走
+        let snapshot_update_time = existing.update_time;
         // 保留默认值（into() 移动 existing 后无法再访问）
         let default_auto_create = existing.auto_create_user.clone();
         let default_enabled = existing.enabled.clone();
@@ -718,7 +735,6 @@ impl SysOauthService {
         // 注意级联**不能**按租户收窄：provider 可以是平台级（tenant_id=0）被多租户共用，
         // 绑定行分布在引用它的每个租户里（历史留痕类的 `sys_oper_log` 等不改）。
         let db = self.provider_repo.base().db().clone();
-        let provider_repo = self.provider_repo.clone();
         let operator_owned = operator.to_string();
         let model = db
             .transaction::<_, SysOauthProviderModel, ServiceError>(|txn| {
@@ -733,11 +749,39 @@ impl SysOauthService {
                             .exec(txn)
                             .await?;
                     }
-                    let saved = provider_repo
-                        .base()
-                        .update_conn(txn, am)
-                        .await
-                        .map_err(ServiceError::from)?;
+                    // b569：主体更新改为 update_time 快照 CAS（含存量 NULL），
+                    // 落空回读区分已删 404 / 并发改 409；撞唯一编码映射具体文案。
+                    let mut upd = crate::entity::sys_oauth_provider::Entity::update_many()
+                        .set(am)
+                        .filter(OauthProviderColumn::ProviderId.eq(provider_id));
+                    upd = match snapshot_update_time {
+                        Some(t) => upd.filter(OauthProviderColumn::UpdateTime.eq(t)),
+                        None => upd.filter(OauthProviderColumn::UpdateTime.is_null()),
+                    };
+                    let changed = match upd.exec(txn).await {
+                        Ok(changed) => changed,
+                        Err(e) if crate::common::db_error::is_unique_violation(&e) => {
+                            return Err(provider_code_exists_error());
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    if changed.rows_affected != 1 {
+                        let alive =
+                            crate::entity::sys_oauth_provider::Entity::find_by_id(provider_id)
+                                .one(txn)
+                                .await?;
+                        return Err(if alive.is_some() {
+                            ServiceError::bad_request(&crate::tr!("error.oauth.provider_conflict"))
+                        } else {
+                            ServiceError::not_found(&crate::tr!("error.oauth.provider_not_found"))
+                        });
+                    }
+                    let saved = crate::entity::sys_oauth_provider::Entity::find_by_id(provider_id)
+                        .one(txn)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.oauth.provider_not_found"))
+                        })?;
                     // b464：改 authorize_url / token_url / user_info_url 等于
                     // **把登录信任链指向别处**（假 IdP 可收走凭证与授权码，
                     // user_info_url 可返回任意 sub ⇒ 任意账号登录）。
@@ -782,6 +826,13 @@ impl SysOauthService {
         if provider_ids.is_empty() {
             return Ok(());
         }
+        // b569：与新增/编辑/启停及登录绑定路径共用同一把 OAuth 提供商写闸——
+        // 读旧码集合、事务内清绑定/删主体、逐行 DELETE 审计整段串行化，防止：
+        // ① 改码与删提供商交错时按旧码清绑定，留下新码孤儿绑定；
+        // ② 并发双删都读到存活行并重复写 DELETE 审计；
+        // ③ 登录回调/人工绑定在删除窗口插入指向已删提供商的绑定。
+        let _provider_guard =
+            crate::common::write_guard::acquire_oauth_provider_refs(&self.store).await?;
         // b130：先去重保序再判缺失——`?ids=735,735` 是完全合法的幂等请求，
         // 用原始长度当分母会把它判成「不存在」并零删除（台账 b130 §1）。
         let provider_ids = crate::common::batch_ids::dedupe_preserving_order(&provider_ids);
@@ -800,18 +851,31 @@ impl SysOauthService {
         let oauth_user_repo = self.oauth_user_repo.clone();
         let provider_repo = self.provider_repo.clone();
         let existing_for_audit = existing.clone();
+        let expected = provider_ids.len();
         self.oauth_user_repo
             .base()
             .db()
             .clone()
-            .transaction::<_, (), sea_orm::DbErr>(|txn| {
+            .transaction::<_, (), ServiceError>(|txn| {
                 // b474：操作人带进闭包（&str 不能逃进 'static future）
                 let operator_name = operator_name.to_string();
+                let provider_ids = provider_ids.clone();
+                let provider_codes = provider_codes.clone();
+                let existing_for_audit = existing_for_audit.clone();
+                let oauth_user_repo = oauth_user_repo.clone();
+                let provider_repo = provider_repo.clone();
                 async move {
                     oauth_user_repo
                         .delete_by_providers_conn(txn, provider_codes)
                         .await?;
-                    provider_repo.delete_by_ids_conn(txn, provider_ids).await?;
+                    // b569：主体物理删除必须实际命中 expected 行；并发删除/租约过期下
+                    // 0 行命中时整批回滚（含绑定清理与审计），不得假装成功或重复留痕。
+                    let deleted = provider_repo.delete_by_ids_conn(txn, provider_ids).await?;
+                    if deleted.rows_affected != expected as u64 {
+                        return Err(ServiceError::not_found(&crate::tr!(
+                            "error.oauth.provider_not_found"
+                        )));
+                    }
                     // b464：删提供商连带**硬删** sys_oauth_user 里的第三方绑定
                     // ⇒ 那些用户**失去登录方式**。这是不可逆的能力变更，必须逐行留痕。
                     // 快照用上面已取回的 `existing`（删完再查查不到）。
@@ -830,7 +894,14 @@ impl SysOauthService {
                 }
                 .boxed()
             })
-            .await?;
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!(error = %db_err, "删除 OAuth 提供商事务连接错误");
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })?;
         Ok(())
     }
 
@@ -848,6 +919,9 @@ impl SysOauthService {
                 "error.oauth.enabled_invalid"
             )));
         }
+        // b569：启停与新增/编辑/删除及登录绑定共用同一把 OAuth 提供商写闸。
+        let _provider_guard =
+            crate::common::write_guard::acquire_oauth_provider_refs(&self.store).await?;
         let existing = self
             .provider_repo
             .find_by_id(provider_id)
@@ -860,21 +934,44 @@ impl SysOauthService {
         // （可能因泄漏排查而关闭）的提供商重新可用 ⇒ 必须可归因。
         // 先克隆 before 快照（into() 会消耗 existing）。
         let before_provider = existing.clone();
+        let snapshot_update_time = existing.update_time;
         let mut am: SysOauthProviderActiveModel = existing.into();
         am.enabled = Set(enabled);
         am.update_time = Set(Some(crate::common::datetime::now_naive()));
 
         // b464：原本无事务，这里新增（业务写 + 审计同提交/同回滚）
         let db = self.provider_repo.base().db().clone();
-        let repo = self.provider_repo.clone();
         db.transaction::<_, (), ServiceError>(|txn| {
-            let repo = repo.clone();
             let am = am.clone();
             let before = before_provider.clone();
             // b474：操作人带进闭包
             let operator_name = operator_name.to_string();
             Box::pin(async move {
-                let saved = repo.base().update_conn(txn, am).await?;
+                // b569：update_time 快照 CAS（含存量 NULL）；落空回读区分 404/409。
+                let mut upd = crate::entity::sys_oauth_provider::Entity::update_many()
+                    .set(am)
+                    .filter(OauthProviderColumn::ProviderId.eq(provider_id));
+                upd = match snapshot_update_time {
+                    Some(t) => upd.filter(OauthProviderColumn::UpdateTime.eq(t)),
+                    None => upd.filter(OauthProviderColumn::UpdateTime.is_null()),
+                };
+                let changed = upd.exec(txn).await?;
+                if changed.rows_affected != 1 {
+                    let alive = crate::entity::sys_oauth_provider::Entity::find_by_id(provider_id)
+                        .one(txn)
+                        .await?;
+                    return Err(if alive.is_some() {
+                        ServiceError::bad_request(&crate::tr!("error.oauth.provider_conflict"))
+                    } else {
+                        ServiceError::not_found(&crate::tr!("error.oauth.provider_not_found"))
+                    });
+                }
+                let saved = crate::entity::sys_oauth_provider::Entity::find_by_id(provider_id)
+                    .one(txn)
+                    .await?
+                    .ok_or_else(|| {
+                        ServiceError::not_found(&crate::tr!("error.oauth.provider_not_found"))
+                    })?;
                 crate::service::sys_audit_change_service::audit_update(
                     txn,
                     "sys_oauth_provider",
@@ -1094,6 +1191,23 @@ impl SysOauthService {
             ServiceError::bad_request(&crate::tr!("error.oauth.userinfo_missing_id"))
         })?;
 
+        // b569：身份映射/自动建号/写绑定前抢 OAuth 提供商写闸，并回读最新 provider：
+        // 等待期间若被改名则后续按新码查找/建绑定（不会写到旧码），若被删除或停用则拒绝登录。
+        let _provider_guard =
+            crate::common::write_guard::acquire_oauth_provider_refs(&self.store).await?;
+        let provider = self
+            .provider_repo
+            .find_by_id(provider.provider_id)
+            .await?
+            .ok_or_else(|| {
+                ServiceError::not_found(&crate::tr!("error.oauth.provider_not_found"))
+            })?;
+        if provider.enabled != "1" {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.oauth.provider_disabled"
+            )));
+        }
+
         // 3. 身份映射
         let existing_binding = self
             .oauth_user_repo
@@ -1158,6 +1272,10 @@ impl SysOauthService {
         store: &Arc<dyn SharedStore>,
         operator_tid: i64,
     ) -> Result<OauthBindingVo, ServiceError> {
+        // b569：抢 OAuth 提供商写闸后再消费 handoff/校验提供商存活与写绑定，
+        // 与提供商删除/改码串行化：已删/改码后旧 handoff 拒绝，绑定不会指向已删或旧码。
+        let _provider_guard =
+            crate::common::write_guard::acquire_oauth_provider_refs(&self.store).await?;
         // 校验 handoff 并获取身份
         let handoff_key = format!("oauth:handoff:{}", dto.handoff);
         let json_str = self
@@ -1166,6 +1284,13 @@ impl SysOauthService {
             .ok_or_else(|| ServiceError::bad_request(&crate::tr!("error.oauth.handoff_invalid")))?;
         let info: HandoffInfo = serde_json::from_str(&json_str)
             .map_err(|_| ServiceError::bad_request(&crate::tr!("error.oauth.handoff_invalid")))?;
+
+        // 提供商必须仍存活（provider_code 全局唯一）；否则不写孤儿绑定。
+        if !self.provider_repo.exists_by_code(&info.provider).await? {
+            return Err(ServiceError::not_found(&crate::tr!(
+                "error.oauth.provider_not_found"
+            )));
+        }
 
         // 该第三方身份是否已绑定其他账号
         if let Some(existing) = self
@@ -1412,6 +1537,10 @@ impl SysOauthService {
     }
 
     /// 自动创建本地账号 + 绑定（事务）
+    ///
+    /// b569：调用方 `oauth_callback` 已持有 OAuth 提供商引用写闸并传入回读后的最新
+    /// provider；本函数内不得再次抢同一把闸（同键嵌套抢闸会 429），只需在闸内继续抢
+    /// `rbac_bind` 闸（锁序固定为 oauth_provider -> rbac_bind）。
     async fn auto_create_and_bind(
         &self,
         provider: &SysOauthProviderModel,
@@ -2153,11 +2282,15 @@ mod tests {
             body.contains("transaction::<"),
             "级联与主体更新必须在同一事务（只改一半 = 每次登录都新建账号）"
         );
-        let cascade = body.find("update_many()").expect("级联块");
-        let commit = body.find("update_conn(txn, am)").expect("主体更新");
+        let cascade = body
+            .find("sys_oauth_user::Entity::update_many()")
+            .expect("级联块");
+        let commit = body
+            .find("sys_oauth_provider::Entity::update_many()")
+            .expect("主体 CAS 更新");
         assert!(
             cascade < commit,
-            "级联必须排在主体 update 之前（同一事务内先改引用再改主体）"
+            "级联必须排在主体 CAS 更新之前（同一事务内先改引用再改主体）"
         );
     }
 
@@ -2286,5 +2419,424 @@ mod tests {
         );
         // 反向控制：确认上面那条断言不是恒真（清单里确实有东西）
         assert!(!block.is_empty(), "脱敏清单不得为空（空清单 = 一切都可读）");
+    }
+
+    /// b569 形状锁：OAuth 提供商新增/编辑/删除/启停与登录回调/人工绑定共享同一把
+    /// 提供商配置写闸；管理写走 CAS/影响行数/具体唯一冲突文案，登录绑定不得在锁外
+    /// 读旧 provider 或嵌套抢同一把闸。
+    #[test]
+    fn oauth_provider_lifecycle_and_binding_writes_share_reference_guard() {
+        let raw = include_str!("sys_oauth_service.rs");
+        let prod = raw
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or(raw);
+        let slice = |start: &str, end: &str| -> &str {
+            let a = prod
+                .find(start)
+                .unwrap_or_else(|| panic!("缺少生产方法起点 {start}"));
+            let b = prod[a..]
+                .find(end)
+                .unwrap_or_else(|| panic!("缺少生产方法边界 {end}"))
+                + a;
+            &prod[a..b]
+        };
+        let guard = "write_guard::acquire_oauth_provider_refs(&self.store)";
+        let guard_before = |name: &str, body: &str, anchor: &str| {
+            let g = body
+                .find(guard)
+                .unwrap_or_else(|| panic!("{name} 未抢 OAuth 提供商配置写闸"));
+            let a = body
+                .find(anchor)
+                .unwrap_or_else(|| panic!("{name} 缺少预期锚点 {anchor}"));
+            assert!(g < a, "{name} 必须在 {anchor} 之前抢闸");
+        };
+
+        let add = slice("pub async fn add_provider(", "/// 修改提供商");
+        guard_before("add_provider", add, ".exists_by_code(");
+        assert!(
+            add.contains("is_unique_violation") && add.contains("provider_code_exists_error"),
+            "add_provider 必须把唯一索引冲突映射为具体提供商编码已存在文案"
+        );
+
+        let edit = slice("pub async fn edit_provider(", "/// 批量删除提供商");
+        guard_before("edit_provider", edit, ".find_by_id(");
+        assert!(
+            edit.contains("update_many()")
+                && edit.contains("ProviderId.eq(provider_id)")
+                && edit.contains("snapshot_update_time")
+                && edit.contains("UpdateTime.eq(t)")
+                && edit.contains("UpdateTime.is_null()")
+                && edit.contains("changed.rows_affected != 1")
+                && edit.contains("error.oauth.provider_conflict")
+                && edit.contains("is_unique_violation")
+                && edit.contains("provider_code_exists_error")
+                && !edit.contains("update_conn(txn"),
+            "edit_provider 必须走 update_time CAS + 影响行数 + 唯一冲突映射"
+        );
+
+        let del = slice("pub async fn delete_providers(", "/// 启停提供商");
+        guard_before("delete_providers", del, ".find_by_ids(");
+        assert!(
+            del.contains("delete_by_ids_conn")
+                && del.contains("deleted.rows_affected != expected as u64")
+                && del.contains("error.oauth.provider_not_found")
+                && del.contains("transaction::<_, (), ServiceError>"),
+            "delete_providers 必须校验实际删除行数且失败整批回滚"
+        );
+
+        let toggle = slice(
+            "pub async fn toggle_provider(",
+            "// ==================== 发起登录",
+        );
+        guard_before("toggle_provider", toggle, ".find_by_id(");
+        assert!(
+            toggle.contains("update_many()")
+                && toggle.contains("snapshot_update_time")
+                && toggle.contains("UpdateTime.eq(t)")
+                && toggle.contains("UpdateTime.is_null()")
+                && toggle.contains("changed.rows_affected != 1")
+                && toggle.contains("error.oauth.provider_conflict")
+                && !toggle.contains("update_conn(txn"),
+            "toggle_provider 必须走 update_time CAS + 404/409 区分"
+        );
+
+        let callback = slice(
+            "pub async fn oauth_callback(",
+            "// ==================== 绑定管理",
+        );
+        guard_before("oauth_callback", callback, ".find_by_provider_identity(");
+        let g = callback.find(guard).expect("callback guard");
+        let refresh = callback
+            .find(".find_by_id(provider.provider_id)")
+            .expect("callback 必须在闸内回读最新 provider");
+        assert!(
+            g < refresh
+                && callback.contains(".auto_create_and_bind(&provider")
+                && callback.contains("self.issue_handoff(&provider"),
+            "oauth_callback 必须先抢闸再回读最新 provider 并用其调用自动建号/签发 handoff"
+        );
+
+        let bind = slice("pub async fn bind_oauth(", "/// 当前登录账号解绑第三方身份");
+        guard_before(
+            "bind_oauth",
+            bind,
+            ".read_and_delete_redis_string(&handoff_key",
+        );
+        assert!(
+            bind.contains("exists_by_code(&info.provider)"),
+            "bind_oauth 必须在闸内校验 handoff 中的提供商仍存活"
+        );
+
+        let auto = slice(
+            "async fn auto_create_and_bind(",
+            "async fn find_available_username(",
+        );
+        assert!(
+            !auto.contains(guard) && auto.contains("acquire_rbac_bind(&self.store)"),
+            "auto_create_and_bind 由 oauth_callback 持 provider 闸后调用，不得嵌套抢同键闸"
+        );
+
+        let wg = include_str!("../common/write_guard.rs");
+        assert!(
+            wg.contains("pub fn oauth_provider_refs_key()")
+                && wg.contains("pub async fn acquire_oauth_provider_refs(")
+                && wg.contains("oauth:provider:refs"),
+            "写闸必须提供独立 OAuth 提供商引用键与抢闸入口"
+        );
+        let zh = include_str!("../../locales/zh-CN.yml");
+        let en = include_str!("../../locales/en-US.yml");
+        assert!(zh.contains("provider_conflict: 登录提供商已被其他操作修改或删除，请刷新后重试"));
+        assert!(en.contains(
+            "provider_conflict: The login provider was modified or deleted by another operation; please refresh and retry"
+        ));
+    }
+
+    /// b569 真迁移库回归：重复编码具体文案与失败改名零改动；改码级联绑定；
+    /// 删除级联清绑定且只留一条 DELETE 审计、重复删除/删后编辑启停均 404；
+    /// 人工绑定拒绝已删提供商的 handoff。
+    #[tokio::test]
+    async fn oauth_provider_admin_cas_cascade_and_bind_guard_work_on_migrated_db() {
+        use crate::entity::sys_audit_change::{Column as AuditCol, Entity as AuditEntity};
+        use crate::entity::sys_oauth_provider::{Column as ProviderCol, Entity as ProviderEntity};
+        use crate::entity::sys_oauth_user::{Column as UserCol, Entity as UserEntity};
+        use sea_orm::{ActiveModelTrait, PaginatorTrait, sea_query::Expr};
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let store: Arc<dyn SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let user_service = SysUserService::new(db.clone(), store.clone());
+        let svc = SysOauthService::new(db.clone(), user_service, store.clone());
+        let old = chrono::NaiveDateTime::parse_from_str("2020-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .expect("构造旧时间");
+        let dto = |code: &str, name: &str| ProviderUpsertDto {
+            provider_id: None,
+            provider_code: code.into(),
+            provider_name: name.into(),
+            provider_type: "oidc".into(),
+            client_id: "b569-client".into(),
+            client_secret: "b569-secret".into(),
+            authorize_url: "https://idp.b569.example/authorize".into(),
+            token_url: "https://idp.b569.example/token".into(),
+            user_info_url: "https://idp.b569.example/userinfo".into(),
+            scope: "openid profile".into(),
+            redirect_uri: "https://app.b569.example/callback".into(),
+            auto_create_user: Some("1".into()),
+            enabled: Some("0".into()),
+            display_order: Some(1),
+            remark: None,
+        };
+
+        let first = svc
+            .add_provider(dto("b569_alpha", "Alpha"), "b569_tester", 0)
+            .await
+            .expect("新增首个提供商");
+        let dup = svc
+            .add_provider(dto("b569_alpha", "Alpha Dup"), "b569_tester", 0)
+            .await
+            .expect_err("重复编码新增必须 400");
+        assert_eq!(dup.code, 400);
+        assert_eq!(dup.message, crate::tr!("error.oauth.provider_code_exists"));
+
+        let second = svc
+            .add_provider(dto("b569_beta", "Beta"), "b569_tester", 0)
+            .await
+            .expect("新增第二个提供商");
+        let second_before = ProviderEntity::find_by_id(second.provider_id)
+            .one(&db)
+            .await
+            .expect("回查编辑前提供商")
+            .expect("行存在");
+        let before_edit_update = second_before.update_time;
+        let mut rename_dup = dto("b569_alpha", "Beta");
+        rename_dup.provider_id = Some(second.provider_id);
+        let err = svc
+            .edit_provider(rename_dup, "b569_tester", 0)
+            .await
+            .expect_err("改名撞已有编码必须 400");
+        assert_eq!(err.code, 400);
+        assert_eq!(err.message, crate::tr!("error.oauth.provider_code_exists"));
+        let second_after = ProviderEntity::find_by_id(second.provider_id)
+            .one(&db)
+            .await
+            .expect("回查第二个提供商")
+            .expect("行存在");
+        assert_eq!(
+            second_after.provider_code, "b569_beta",
+            "失败改名不得改动编码"
+        );
+        assert_eq!(
+            second_after.update_time, before_edit_update,
+            "失败改名不得刷新时间"
+        );
+
+        // 拨旧 update_time 验证 edit CAS 成功路径会刷新快照
+        ProviderEntity::update_many()
+            .col_expr(ProviderCol::UpdateTime, Expr::value(Some(old)))
+            .filter(ProviderCol::ProviderId.eq(second.provider_id))
+            .exec(&db)
+            .await
+            .expect("拨旧 provider update_time");
+        let mut ok_edit = dto("b569_beta", "Beta v2");
+        ok_edit.provider_id = Some(second.provider_id);
+        let edited = svc
+            .edit_provider(ok_edit, "b569_tester", 0)
+            .await
+            .expect("编辑存活提供商");
+        assert_eq!(edited.provider_name, "Beta v2");
+        let edited_row = ProviderEntity::find_by_id(second.provider_id)
+            .one(&db)
+            .await
+            .expect("回查编辑后提供商")
+            .expect("行存在");
+        assert!(
+            edited_row.update_time.map(|t| t > old).unwrap_or(false),
+            "编辑后 update_time 必须推进"
+        );
+
+        let now = crate::common::datetime::now_naive();
+        let binding = SysOauthUserActiveModel {
+            tenant_id: Set(0),
+            user_id: Set(42),
+            provider: Set("b569_beta".into()),
+            provider_user_id: Set("sub-1".into()),
+            nickname: Set(None),
+            avatar: Set(None),
+            email: Set(None),
+            access_token: Set(None),
+            refresh_token: Set(None),
+            expires_at: Set(None),
+            last_login_time: Set(None),
+            create_time: Set(Some(now)),
+            update_time: Set(Some(now)),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("插入第三方绑定");
+
+        let mut rename_ok = dto("b569_gamma", "Beta v2");
+        rename_ok.provider_id = Some(second.provider_id);
+        let renamed = svc
+            .edit_provider(rename_ok, "b569_tester", 0)
+            .await
+            .expect("改码存活提供商");
+        assert_eq!(renamed.provider_code, "b569_gamma");
+        let moved_binding = UserEntity::find_by_id(binding.oauth_id)
+            .one(&db)
+            .await
+            .expect("回查绑定")
+            .expect("绑定仍存在");
+        assert_eq!(
+            moved_binding.provider, "b569_gamma",
+            "改码必须级联绑定到新码"
+        );
+
+        // 拨旧后再启停，验证 toggle CAS 与状态落库
+        ProviderEntity::update_many()
+            .col_expr(ProviderCol::UpdateTime, Expr::value(Some(old)))
+            .filter(ProviderCol::ProviderId.eq(second.provider_id))
+            .exec(&db)
+            .await
+            .expect("再次拨旧 update_time");
+        svc.toggle_provider(second.provider_id, "1".into(), 0, Some(1), "b569_tester")
+            .await
+            .expect("启用提供商");
+        let toggled = ProviderEntity::find_by_id(second.provider_id)
+            .one(&db)
+            .await
+            .expect("回查启停")
+            .expect("行存在");
+        assert_eq!(toggled.enabled, "1");
+        assert!(
+            toggled.update_time.map(|t| t > old).unwrap_or(false),
+            "启停后 update_time 必须推进"
+        );
+
+        svc.delete_providers(vec![second.provider_id], 0, Some(1), "b569_tester")
+            .await
+            .expect("删除提供商");
+        assert!(
+            ProviderEntity::find_by_id(second.provider_id)
+                .one(&db)
+                .await
+                .expect("回查删除")
+                .is_none(),
+            "提供商必须物理删除"
+        );
+        let left = UserEntity::find()
+            .filter(UserCol::Provider.eq("b569_gamma"))
+            .count(&db)
+            .await
+            .expect("统计残留绑定");
+        assert_eq!(left, 0, "删除提供商必须级联清理其绑定");
+        let audits = || {
+            let db = db.clone();
+            async move {
+                AuditEntity::find()
+                    .filter(AuditCol::TableName.eq("sys_oauth_provider"))
+                    .filter(AuditCol::RowPk.eq(second.provider_id.to_string()))
+                    .filter(
+                        AuditCol::Action
+                            .eq(crate::service::sys_audit_change_service::ACTION_DELETE),
+                    )
+                    .count(&db)
+                    .await
+                    .expect("统计提供商 DELETE 审计")
+            }
+        };
+        assert_eq!(audits().await, 1, "一次删除只能留一条 DELETE 审计");
+
+        let again = svc
+            .delete_providers(vec![second.provider_id], 0, Some(1), "b569_tester")
+            .await
+            .expect_err("重复删除提供商必须 404");
+        assert_eq!(again.code, 404);
+        assert_eq!(audits().await, 1, "重复删除不得追加审计");
+
+        let mut edit_gone = dto("b569_gamma", "Gone");
+        edit_gone.provider_id = Some(second.provider_id);
+        let err = svc
+            .edit_provider(edit_gone, "b569_tester", 0)
+            .await
+            .expect_err("已删提供商不可编辑");
+        assert_eq!(err.code, 404);
+        let err = svc
+            .toggle_provider(second.provider_id, "0".into(), 0, Some(1), "b569_tester")
+            .await
+            .expect_err("已删提供商不可启停");
+        assert_eq!(err.code, 404);
+
+        // 人工绑定：handoff 指向已删/不存在提供商时必须拒绝，且不得写绑定
+        let missing = HandoffInfo {
+            provider: "b569_missing".into(),
+            provider_user_id: "sub-missing".into(),
+            nickname: None,
+            avatar: None,
+            email: None,
+            access_token: None,
+            refresh_token: None,
+            expires_at: None,
+        };
+        store
+            .set_ex(
+                "oauth:handoff:b569-missing",
+                &serde_json::to_string(&missing).expect("序列化 handoff"),
+                300,
+            )
+            .await
+            .expect("写 handoff");
+        let bind_err = svc
+            .bind_oauth(
+                BindOauthDto {
+                    handoff: "b569-missing".into(),
+                },
+                43,
+                &store,
+                0,
+            )
+            .await
+            .expect_err("已删提供商的 handoff 必须拒绝");
+        assert_eq!(bind_err.code, 404);
+        let binding_count = UserEntity::find()
+            .filter(UserCol::Provider.eq("b569_missing"))
+            .count(&db)
+            .await
+            .expect("统计孤儿绑定");
+        assert_eq!(binding_count, 0, "被拒绝的 handoff 不得写绑定");
+
+        // 正向：存活提供商的 handoff 仍可正常绑定
+        let alive = HandoffInfo {
+            provider: first.provider_code.clone(),
+            provider_user_id: "sub-ok".into(),
+            nickname: Some("B569".into()),
+            avatar: None,
+            email: None,
+            access_token: None,
+            refresh_token: None,
+            expires_at: None,
+        };
+        store
+            .set_ex(
+                "oauth:handoff:b569-ok",
+                &serde_json::to_string(&alive).expect("序列化 handoff"),
+                300,
+            )
+            .await
+            .expect("写 handoff");
+        let bound = svc
+            .bind_oauth(
+                BindOauthDto {
+                    handoff: "b569-ok".into(),
+                },
+                44,
+                &store,
+                0,
+            )
+            .await
+            .expect("存活提供商 handoff 正常绑定");
+        assert_eq!(bound.provider, "b569_alpha");
     }
 }

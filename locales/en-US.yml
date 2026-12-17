@@ -126,6 +126,7 @@ error:
     client_id_required: client_id is required
     provider_url_invalid: "%{field} must be a valid http(s) absolute URL"
     provider_code_exists: Provider code already exists
+    provider_conflict: The login provider was modified or deleted by another operation; please refresh and retry
     provider_disabled: This login method is disabled
     code_missing: Missing authorization code (code)
     state_invalid: Authorization state is invalid or expired, please retry login
