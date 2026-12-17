@@ -457,7 +457,7 @@ impl OpRecordingRepository {
     /// - `content_type` 同样不在可编辑面内：由 service 继承原值参与校验，仓储不得用传入值覆盖。
     ///
     /// 返回 `None` = 该步不在这个录制里或跨租户（调用方统一折成 404，不泄漏存在性）；
-    /// 录制已归档时返回带 [`RECORDING_ARCHIVED_TAG`] 的错误（调用方折 400）。
+    /// 录制已归档时返回带 `RECORDING_ARCHIVED_TAG` 的错误（调用方折 400）。
     ///
     /// b585：旧实现先读出整行 `Model` 再 `model.into()` 做 `am.update()`（把包括 `seq` /
     /// `headers_json` / `content_type` / `create_time` 在内的全部旧列一并回写），且抬头
@@ -517,7 +517,7 @@ impl OpRecordingRepository {
     /// 抬头 `step_count` 重算。返回事务内重算后的真实步数。
     ///
     /// `None` = 录制不存在/跨租户，或该步不存在/跨租户（调用方折 404）；
-    /// 录制已归档时返回带 [`RECORDING_ARCHIVED_TAG`] 的错误（调用方折 400）。
+    /// 录制已归档时返回带 `RECORDING_ARCHIVED_TAG` 的错误（调用方折 400）。
     ///
     /// b339 曾把 `step_count` 重算收进 `compact_seq` 的事务，但删行本身仍在事务外：
     /// ① 删行已提交而 `compact_seq` 失败时，抬头步数与序号永久漂移；
