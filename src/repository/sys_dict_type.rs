@@ -131,17 +131,35 @@ impl SysDictTypeRepository {
 
     /// 按 dict_id 查询未删除字典类型
     pub async fn find_active_by_id(&self, dict_id: i64) -> Result<Option<Model>, DbErr> {
+        self.find_active_by_id_conn(self.base.db(), dict_id).await
+    }
+
+    /// [`Self::find_active_by_id`] 的事务内版本（供 CAS 落空回读存活 / 成功回读）
+    pub async fn find_active_by_id_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        dict_id: i64,
+    ) -> Result<Option<Model>, DbErr> {
         SysDictType::find()
             .filter(Column::DictId.eq(dict_id))
             .filter(crate::common::alive::del_flag_alive_condition(
                 Column::DelFlag,
             ))
-            .one(self.base.db())
+            .one(conn)
             .await
     }
 
     /// 按 dict_id 列表批量查询未删除字典类型（单次 SELECT，替代循环 N 次）
     pub async fn find_active_by_ids(&self, dict_ids: &[i64]) -> Result<Vec<Model>, DbErr> {
+        self.find_active_by_ids_conn(self.base.db(), dict_ids).await
+    }
+
+    /// [`Self::find_active_by_ids`] 的事务内版本（供删除事务内统一读取/校验）
+    pub async fn find_active_by_ids_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        dict_ids: &[i64],
+    ) -> Result<Vec<Model>, DbErr> {
         if dict_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -150,7 +168,7 @@ impl SysDictTypeRepository {
             .filter(crate::common::alive::del_flag_alive_condition(
                 Column::DelFlag,
             ))
-            .all(self.base.db())
+            .all(conn)
             .await
     }
 
@@ -210,7 +228,7 @@ impl SysDictTypeRepository {
         Ok((rows, total))
     }
 
-    /// 软删除字典类型（事务上下文）
+    /// 软删除字典类型（事务上下文；b572 加存活过滤，重复删除不再命中已删行改写删除时刻）
     pub async fn soft_delete_conn<C: ConnectionTrait>(
         &self,
         conn: &C,
@@ -219,6 +237,9 @@ impl SysDictTypeRepository {
         SysDictType::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::DictId.eq(dict_id))
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .col_expr(
                 Column::UpdateTime,
                 crate::common::soft_delete_time::deleted_at_expr(),
@@ -241,6 +262,11 @@ impl SysDictTypeRepository {
             .col_expr(Column::DelFlag, Expr::value("2"))
             .col_expr(Column::DictType, Expr::value(new_dict_type))
             .filter(Column::DictId.eq(dict_id))
+            // b572：只允许存活行完成一次软删；返回 rows_affected 供调用方校验，
+            // 并发/重复删除命中 0 行时不再改写删除时刻与重命名。
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .col_expr(
                 Column::UpdateTime,
                 crate::common::soft_delete_time::deleted_at_expr(),

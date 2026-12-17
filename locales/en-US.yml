@@ -528,7 +528,9 @@ error:
   dict:
     type_not_found: Dict type does not exist
     type_exists: Dict type already exists
+    type_conflict: The dict type was modified or deleted by another operation; please refresh and retry
     data_not_found: Dict data does not exist
+    data_conflict: The dict data was modified or deleted by another operation; please refresh and retry
     id_invalid: Invalid dict ID
     data_id_invalid: Invalid dict data ID
     platform_row_forbidden: Platform-level dict cannot be operated by tenants
@@ -694,6 +696,7 @@ error:
     retry_params_unreadable_row: "Stored SMS parameters for send log %{log_id} cannot be parsed; this row is now terminally failed. Retrying will not succeed until the parameters are fixed."
   notice:
     not_found: Notice does not exist
+    conflict: The notice was modified or deleted by another operation; please refresh and retry
     id_invalid: Invalid notice ID
     user_email_query_failed: Failed to query user email
     notice_type_invalid: "notice_type must be 1 (notice) or 2 (announcement), current value: %{value}"

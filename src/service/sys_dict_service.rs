@@ -7,9 +7,8 @@
 //! - 数据访问通过 Repository 层委托
 //! - 多表操作（字典类型变更级联、字典类型删除级联）使用事务保证一致性
 
-use futures::future::FutureExt;
 use garde::Validate;
-use sea_orm::{DatabaseConnection, Set, TransactionTrait};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,10 +20,12 @@ use crate::common::page::{PageDomain, default_page_num, default_page_size};
 use crate::common::sort::{self, SortOrder};
 use crate::common::store_outcome::{self, CacheRead, Site};
 use crate::entity::sys_dict_data::{
-    ActiveModel as SysDictDataActiveModel, Column as DictDataColumn, Model as SysDictDataModel,
+    ActiveModel as SysDictDataActiveModel, Column as DictDataColumn, Entity as SysDictDataEntity,
+    Model as SysDictDataModel,
 };
 use crate::entity::sys_dict_type::{
-    ActiveModel as SysDictTypeActiveModel, Column as DictTypeColumn, Model as SysDictTypeModel,
+    ActiveModel as SysDictTypeActiveModel, Column as DictTypeColumn, Entity as SysDictTypeEntity,
+    Model as SysDictTypeModel,
 };
 use crate::repository::sys_dict_data::SysDictDataRepository;
 use crate::repository::sys_dict_type::SysDictTypeRepository;
@@ -519,6 +520,10 @@ impl SysDictService {
         crate::utils::text_norm::trim_in_place(&mut dto.dict_type);
         crate::common::i18n::validate(&dto)?;
 
+        // b572：字典管理写闸覆盖「唯一性/平台冲突预检 → INSERT → 审计 → 缓存失效」整窗，
+        // 与字典类型改码/删除级联、字典数据增改删共用同一把闸。
+        let _dict_guard = crate::common::write_guard::acquire_dict_refs(&self.store).await?;
+
         // 平台层同名校验（复合唯一域 (tenant_id, dict_type)）
         let platform_existing = self
             .dict_type_repo
@@ -571,28 +576,44 @@ impl SysDictService {
         };
 
         let dict_type_repo = self.dict_type_repo.clone();
-        let txn_result = self
+        let operator_owned = operator.to_string();
+        let model = self
             .db()
-            .transaction::<_, SysDictTypeModel, sea_orm::DbErr>(|txn| {
-                let am = am;
-                let operator = operator.to_string();
+            .transaction::<_, SysDictTypeModel, ServiceError>(|txn| {
+                let am = am.clone();
+                let operator_owned = operator_owned.clone();
                 Box::pin(async move {
-                    let model = dict_type_repo.base().insert_conn(txn, am).await?;
+                    let model = match dict_type_repo.base().insert_conn(txn, am).await {
+                        Ok(model) => model,
+                        Err(e) if crate::common::db_error::is_unique_violation(&e) => {
+                            return Err(ServiceError::bad_request(&crate::tr!(
+                                "error.dict.type_exists"
+                            )));
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
                     // 审计合规域：INSERT 变更留痕（同事务提交/回滚，失败令业务一并回滚）
                     crate::service::sys_audit_change_service::audit_insert(
                         txn,
                         "sys_dict_type",
                         &model.dict_id.to_string(),
                         &model,
-                        None, // add_dict_type 签名仅携带操作人用户名，ID 由回查补齐
-                        Some(operator.as_str()),
+                        None,
+                        Some(operator_owned.as_str()),
                     )
                     .await?;
                     Ok(model)
                 })
             })
-            .await;
-        let model = txn_result.map_err(ServiceError::from)?;
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("字典类型新增事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                        .with_source(db_err)
+                }
+            })?;
         // 新增字典类型后失效对应层缓存（防御性清理，正常情况下无数据）
         self.invalidate_cache(operator_tid, &dict_type_for_cache)
             .await;
@@ -618,6 +639,10 @@ impl SysDictService {
         crate::utils::text_norm::trim_in_place(&mut dto.dict_name);
         crate::utils::text_norm::trim_in_place(&mut dto.dict_type);
         crate::common::i18n::validate(&dto)?;
+
+        // b572：与类型新增/删除、字典数据增改删共用字典写闸；防止改码级联与数据侧
+        // 按旧 dict_type 校验落库交错产生孤儿数据，也串行化同码撞唯一索引。
+        let _dict_guard = crate::common::write_guard::acquire_dict_refs(&self.store).await?;
 
         let existing = self
             .get_dict_type_by_id(dto.dict_id, Some(operator_tid))
@@ -656,64 +681,106 @@ impl SysDictService {
             }
         }
 
+        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         let now = crate::common::datetime::now_naive();
-        // 级联更新的归属层 = 该类型所属租户（平台类型=0 / 租户自建类型=租户 ID）
-        // 必须在 `existing` 被消费进 ActiveModel 之前取出
         let row_tid = existing.tenant_id;
-        // 部分更新语义快照（2026-09-26 缺陷修复）：status/remark 未传时保持现值，
-        // 避免字典类型被静默置 NULL 失效或备注被清空
         let existing_status = existing.status.clone();
         let existing_remark = existing.remark.clone();
-        // 审计合规域：变更前快照（必须在 existing 被 move 进 ActiveModel 之前计算）
-        let before_snapshot =
-            crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_dict_type");
-        let mut am: SysDictTypeActiveModel = existing.into();
-        am.dict_name = Set(Some(dto.dict_name));
-        am.dict_type = Set(Some(dto.dict_type.clone()));
-        crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
-        am.status = Set(dto.status.or(existing_status));
-        am.update_by = Set(Some(operator.to_string()));
-        am.update_time = Set(Some(now));
-        am.remark = Set(dto.remark.or(existing_remark));
+        let snapshot_update_time = existing.update_time;
+        let before = existing;
+        let next_status = dto.status.clone().or(existing_status);
+        let next_remark = dto.remark.clone().or(existing_remark);
+        let id = dto.dict_id;
+        let new_dict_type = dto.dict_type.clone();
+        let am = SysDictTypeActiveModel {
+            dict_name: Set(Some(dto.dict_name.clone())),
+            dict_type: Set(Some(new_dict_type.clone())),
+            status: Set(next_status),
+            update_by: Set(Some(operator.to_string())),
+            update_time: Set(Some(now)),
+            remark: Set(next_remark),
+            ..Default::default()
+        };
 
-        // 事务：dict_type 变更时同步字典数据 + 更新字典类型
+        // 事务：主体 update_time 快照 CAS → 改码级联数据 → 审计留痕，全部原子提交/回滚。
         let dict_type_repo = self.dict_type_repo.clone();
         let dict_data_repo = self.dict_data_repo.clone();
-
+        let operator_owned = operator.to_string();
         let model = self
             .db()
-            .transaction::<_, SysDictTypeModel, sea_orm::DbErr>(|txn| {
+            .transaction::<_, SysDictTypeModel, ServiceError>(|txn| {
                 let dict_type_repo = dict_type_repo.clone();
                 let dict_data_repo = dict_data_repo.clone();
                 let old_dict_type = old_dict_type.clone();
-                let new_dict_type = dto.dict_type.clone();
-                let before_snapshot = before_snapshot.clone();
-                let operator = operator.to_string();
-                async move {
+                let new_dict_type = new_dict_type.clone();
+                let before = before.clone();
+                let am = am.clone();
+                let operator_owned = operator_owned.clone();
+                Box::pin(async move {
+                    let updated_filter = match snapshot_update_time {
+                        Some(t) => DictTypeColumn::UpdateTime.eq(t),
+                        None => DictTypeColumn::UpdateTime.is_null(),
+                    };
+                    let changed = match SysDictTypeEntity::update_many()
+                        .set(am)
+                        .filter(DictTypeColumn::DictId.eq(id))
+                        .filter(updated_filter)
+                        .exec(txn)
+                        .await
+                    {
+                        Ok(c) => c,
+                        Err(e) if crate::common::db_error::is_unique_violation(&e) => {
+                            return Err(ServiceError::bad_request(&crate::tr!(
+                                "error.dict.type_exists"
+                            )));
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    if changed.rows_affected != 1 {
+                        let alive = dict_type_repo
+                            .find_active_by_id_conn(txn, id)
+                            .await?
+                            .is_some();
+                        return Err(if alive {
+                            ServiceError::bad_request(&crate::tr!("error.dict.type_conflict"))
+                        } else {
+                            ServiceError::not_found(&crate::tr!("error.dict.type_not_found"))
+                        });
+                    }
                     // 若 dict_type 变更，同步更新 sys_dict_data.dict_type（限本归属层，防跨租户误改）
                     if dict_type_changed {
                         dict_data_repo
                             .update_dict_type_conn(txn, row_tid, &old_dict_type, &new_dict_type)
                             .await?;
                     }
-                    // 更新字典类型
-                    let model = dict_type_repo.base().update_conn(txn, am).await?;
-                    // 审计合规域：UPDATE 变更留痕（同事务提交/回滚）
+                    let saved = dict_type_repo
+                        .find_active_by_id_conn(txn, id)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.dict.type_not_found"))
+                        })?;
                     crate::service::sys_audit_change_service::audit_update(
                         txn,
                         "sys_dict_type",
-                        &model.dict_id.to_string(),
-                        &before_snapshot,
-                        &model,
-                        None, // edit_dict_type 签名仅携带操作人用户名，ID 由回查补齐
-                        Some(operator.as_str()),
+                        &saved.dict_id.to_string(),
+                        &before,
+                        &saved,
+                        None,
+                        Some(operator_owned.as_str()),
                     )
                     .await?;
-                    Ok(model)
-                }
-                .boxed()
+                    Ok(saved)
+                })
             })
-            .await?;
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("字典类型更新事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                        .with_source(db_err)
+                }
+            })?;
         // 字典类型变更后失效新旧 dict_type 缓存（限本归属层）
         let mut to_invalidate = vec![dto.dict_type.clone()];
         if dict_type_changed {
@@ -735,91 +802,106 @@ impl SysDictService {
         operator: &str,
         operator_tid: i64,
     ) -> Result<(), ServiceError> {
-        // 预查询所有 dict_type 字符串（事务外查询，事务内仅写）
+        // 预查询所有 dict_type 字符串与存在性/权限校验（事务内进行，b572）
         // 批量查询（单次 SELECT 替代 N 次），并校验全部存在
         // b130：先去重保序再判缺失——`?ids=3,3` 是完全合法的幂等请求，
         // 用原始长度当分母会把它判成「不存在」并零删除（台账 b130 §1）。
         let dict_ids = crate::common::batch_ids::dedupe_preserving_order(&dict_ids);
-        let models = self.dict_type_repo.find_active_by_ids(&dict_ids).await?;
-        if models.len() != dict_ids.len() {
-            return Err(ServiceError::not_found(&crate::tr!(
-                "error.dict.type_not_found"
-            )));
+        if dict_ids.is_empty() {
+            return Ok(());
         }
-        // 租户不得删除平台类型（fail-closed 403，先给出明确语义）
-        if operator_tid != 0 && models.iter().any(|m| m.tenant_id == 0) {
-            return Err(ServiceError::forbidden(&crate::tr!(
-                "error.dict.platform_row_forbidden"
-            )));
-        }
-        // 多租户越权防护：任一所选字典类型跨越操作者租户即整体拒绝（平台操作者放行）
-        if models
-            .iter()
-            .any(|m| !crate::common::tenant::tenant_allowed(operator_tid, m.tenant_id))
-        {
-            return Err(ServiceError::forbidden(&crate::tr!(
-                "error.common.forbidden"
-            )));
-        }
-        // 保持按 dict_ids 输入顺序构建 (dict_id, dict_type, tenant_id)，便于事务内重命名与级联限层
-        let mut dict_types: Vec<(i64, String, i64)> = Vec::with_capacity(dict_ids.len());
-        for dict_id in &dict_ids {
-            let m = models.iter().find(|m| m.dict_id == *dict_id);
-            let dt = m.and_then(|m| m.dict_type.clone()).unwrap_or_default();
-            let owner = m.map(|m| m.tenant_id).unwrap_or(0);
-            dict_types.push((*dict_id, dt, owner));
-        }
-
+        // b572：读-改名软删-级联-审计-缓存失效整窗持字典写闸。
+        let _dict_guard = crate::common::write_guard::acquire_dict_refs(&self.store).await?;
         let dict_type_repo = self.dict_type_repo.clone();
         let dict_data_repo = self.dict_data_repo.clone();
-        let operator = operator.to_string();
-
-        self.db()
-            .transaction::<_, (), sea_orm::DbErr>(|txn| {
+        let operator_owned = operator.to_string();
+        let models = self
+            .db()
+            .transaction::<_, Vec<SysDictTypeModel>, ServiceError>(|txn| {
                 let dict_type_repo = dict_type_repo.clone();
                 let dict_data_repo = dict_data_repo.clone();
-                let dict_types = dict_types.clone();
-                let models = models.clone();
-                let operator = operator.clone();
-                async move {
-                    for (dict_id, dict_type, owner_tid) in &dict_types {
+                let dict_ids = dict_ids.clone();
+                let operator_owned = operator_owned.clone();
+                Box::pin(async move {
+                    let models = dict_type_repo
+                        .find_active_by_ids_conn(txn, &dict_ids)
+                        .await?;
+                    if models.len() != dict_ids.len() {
+                        return Err(ServiceError::not_found(&crate::tr!(
+                            "error.dict.type_not_found"
+                        )));
+                    }
+                    // 租户不得删除平台类型（fail-closed 403，先给出明确语义）
+                    if operator_tid != 0 && models.iter().any(|m| m.tenant_id == 0) {
+                        return Err(ServiceError::forbidden(&crate::tr!(
+                            "error.dict.platform_row_forbidden"
+                        )));
+                    }
+                    // 多租户越权防护：任一所选字典类型跨越操作者租户即整体拒绝（平台操作者放行）
+                    if models
+                        .iter()
+                        .any(|m| !crate::common::tenant::tenant_allowed(operator_tid, m.tenant_id))
+                    {
+                        return Err(ServiceError::forbidden(&crate::tr!(
+                            "error.common.forbidden"
+                        )));
+                    }
+                    // 保持按 dict_ids 输入顺序处理，便于级联限层与审计顺序稳定
+                    for dict_id in &dict_ids {
+                        let m = models
+                            .iter()
+                            .find(|m| m.dict_id == *dict_id)
+                            .ok_or_else(|| {
+                                ServiceError::not_found(&crate::tr!("error.dict.type_not_found"))
+                            })?;
+                        let dict_type = m.dict_type.clone().unwrap_or_default();
+                        let owner_tid = m.tenant_id;
                         // 软删除字典类型并重命名 dict_type（REGRESS-003）
                         // 列宽感知的单一是 [`soft_delete_key::freed_key`]（dict_type 为 VARCHAR(100)）
                         let renamed =
-                            crate::common::soft_delete_key::freed_key(dict_type, *dict_id, 100);
-                        dict_type_repo
+                            crate::common::soft_delete_key::freed_key(&dict_type, *dict_id, 100);
+                        let deleted = dict_type_repo
                             .soft_delete_with_rename_conn(txn, *dict_id, renamed)
                             .await?;
+                        // b572：只命中存活行才允许继续级联/审计，不足即整批回滚。
+                        if deleted.rows_affected != 1 {
+                            return Err(ServiceError::not_found(&crate::tr!(
+                                "error.dict.type_not_found"
+                            )));
+                        }
                         // 级联软删除关联字典数据（限本归属层，dict_data 表无外键约束）
                         dict_data_repo
-                            .soft_delete_by_dict_type_conn(txn, *owner_tid, dict_type)
+                            .soft_delete_by_dict_type_conn(txn, owner_tid, &dict_type)
                             .await?;
-                        // 审计合规域：DELETE 变更留痕（同事务提交/回滚）
-                        if let Some(m) = models.iter().find(|m| m.dict_id == *dict_id) {
-                            crate::service::sys_audit_change_service::audit_delete(
-                                txn,
-                                "sys_dict_type",
-                                &dict_id.to_string(),
-                                m,
-                                None, // delete_dict_types 签名仅携带操作人用户名，ID 由回查补齐
-                                Some(operator.as_str()),
-                            )
-                            .await?;
-                        }
+                        crate::service::sys_audit_change_service::audit_delete(
+                            txn,
+                            "sys_dict_type",
+                            &dict_id.to_string(),
+                            m,
+                            None,
+                            Some(operator_owned.as_str()),
+                        )
+                        .await?;
                     }
-                    Ok(())
-                }
-                .boxed()
+                    Ok(models)
+                })
             })
-            .await?;
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("字典类型删除事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                        .with_source(db_err)
+                }
+            })?;
         // 删除字典类型后失效所有相关 dict_type 缓存（按各类型归属层逐层失效）
         let mut invalidations: std::collections::HashMap<i64, Vec<String>> =
             std::collections::HashMap::new();
-        for (_, dt, owner_tid) in &dict_types {
-            invalidations
-                .entry(*owner_tid)
-                .or_default()
-                .push(dt.clone());
+        for m in &models {
+            if let Some(dt) = m.dict_type.clone() {
+                invalidations.entry(m.tenant_id).or_default().push(dt);
+            }
         }
         for (owner_tid, dts) in invalidations {
             self.invalidate_caches(owner_tid, &dts).await;
@@ -1092,6 +1174,10 @@ impl SysDictService {
         crate::utils::text_norm::trim_in_place(&mut dto.dict_type);
         crate::common::i18n::validate(&dto)?;
 
+        // b572：数据新增与字典类型删除/改码共用字典写闸，保证「类型存活校验 → 数据
+        // 按类型归属层落库」窗口内类型不会被删/改码，避免孤儿 dict_type 数据。
+        let _dict_guard = crate::common::write_guard::acquire_dict_refs(&self.store).await?;
+
         // 校验 dict_type 存在（限操作者可见域：本租户自建类型优先，否则平台类型）
         let dict_type_model = self
             .dict_type_repo
@@ -1182,6 +1268,10 @@ impl SysDictService {
         crate::utils::text_norm::trim_in_place(&mut dto.dict_type);
         crate::common::i18n::validate(&dto)?;
 
+        // b572：数据编辑与字典类型改码/删除共用字典写闸，避免改挂类型与类型删除/改码
+        // 交错产生跨码引用，并串行化同层数据编辑。
+        let _dict_guard = crate::common::write_guard::acquire_dict_refs(&self.store).await?;
+
         let existing = self
             .get_dict_data_by_id(dto.dict_code, Some(operator_tid))
             .await?;
@@ -1210,60 +1300,89 @@ impl SysDictService {
         }
 
         let now = crate::common::datetime::now_naive();
-        // 部分更新语义快照（2026-09-26 缺陷修复）：`existing` 随即被 `into()` 转移；
-        // 未传字段保持现值，避免字典数据被静默置 NULL / 排序归零 / 默认标记丢失
-        let existing_sort = existing.dict_sort;
-        let existing_label_en = existing.dict_label_en.clone();
-        let existing_css = existing.css_class.clone();
-        let existing_list = existing.list_class.clone();
-        let existing_default = existing.is_default.clone();
-        let existing_status = existing.status.clone();
-        let existing_remark = existing.remark.clone();
-        // 审计合规域：变更前快照（必须在 existing 被 move 进 ActiveModel 之前计算）
-        let before_snapshot =
-            crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_dict_data");
-        let mut am: SysDictDataActiveModel = existing.into();
-        am.dict_sort = Set(dto.dict_sort.or(existing_sort));
-        am.dict_label = Set(Some(dto.dict_label));
-        am.dict_label_en = Set(dto.dict_label_en.or(existing_label_en));
-        am.dict_value = Set(Some(dto.dict_value));
-        am.dict_type = Set(Some(dto.dict_type.clone()));
-        am.css_class = Set(dto.css_class.or(existing_css));
-        am.list_class = Set(dto.list_class.or(existing_list));
         crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
         crate::common::yn_status::ensure_yes_no_flag("is_default", dto.is_default.as_ref())?;
-        am.is_default = Set(dto.is_default.or(existing_default));
-        am.status = Set(dto.status.or(existing_status));
-        am.update_by = Set(Some(operator.to_string()));
-        am.update_time = Set(Some(now));
-        am.remark = Set(dto.remark.or(existing_remark));
+        // 部分更新语义快照与 CAS 版本快照（b572：不再整体 `.into()` 成 ActiveModel）
+        let snapshot_update_time = existing.update_time;
+        let before = existing.clone();
+        let am = SysDictDataActiveModel {
+            dict_sort: Set(dto.dict_sort.or(existing.dict_sort)),
+            dict_label: Set(Some(dto.dict_label.clone())),
+            dict_label_en: Set(dto.dict_label_en.clone().or(existing.dict_label_en.clone())),
+            dict_value: Set(Some(dto.dict_value.clone())),
+            dict_type: Set(Some(dto.dict_type.clone())),
+            css_class: Set(dto.css_class.clone().or(existing.css_class.clone())),
+            list_class: Set(dto.list_class.clone().or(existing.list_class.clone())),
+            is_default: Set(dto.is_default.clone().or(existing.is_default.clone())),
+            status: Set(dto.status.clone().or(existing.status.clone())),
+            update_by: Set(Some(operator.to_string())),
+            update_time: Set(Some(now)),
+            remark: Set(dto.remark.clone().or(existing.remark.clone())),
+            ..Default::default()
+        };
+        let id = dto.dict_code;
 
+        // b572：主体 update_time 快照 CAS + 影响行数校验（落空回读区分 400 并发 /
+        // 404 已删），成功回读 saved 写 UPDATE 审计；全部同事务提交/回滚。
         let dict_data_repo = self.dict_data_repo.clone();
         let operator_owned = operator.to_string();
         let model = self
             .db()
-            .transaction::<_, SysDictDataModel, sea_orm::DbErr>(|txn| {
+            .transaction::<_, SysDictDataModel, ServiceError>(|txn| {
                 let dict_data_repo = dict_data_repo.clone();
-                let am = am;
-                let before_snapshot = before_snapshot.clone();
-                let operator = operator_owned.clone();
+                let am = am.clone();
+                let before = before.clone();
+                let operator_owned = operator_owned.clone();
                 Box::pin(async move {
-                    let model = dict_data_repo.base().update_conn(txn, am).await?;
-                    // 审计合规域：UPDATE 变更留痕（同事务提交/回滚）
+                    let updated_filter = match snapshot_update_time {
+                        Some(t) => DictDataColumn::UpdateTime.eq(t),
+                        None => DictDataColumn::UpdateTime.is_null(),
+                    };
+                    let changed = SysDictDataEntity::update_many()
+                        .set(am)
+                        .filter(DictDataColumn::DictCode.eq(id))
+                        .filter(updated_filter)
+                        .exec(txn)
+                        .await?;
+                    if changed.rows_affected != 1 {
+                        let alive = dict_data_repo
+                            .find_active_by_id_conn(txn, id)
+                            .await?
+                            .is_some();
+                        return Err(if alive {
+                            ServiceError::bad_request(&crate::tr!("error.dict.data_conflict"))
+                        } else {
+                            ServiceError::not_found(&crate::tr!("error.dict.data_not_found"))
+                        });
+                    }
+                    let saved = dict_data_repo
+                        .find_active_by_id_conn(txn, id)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!("error.dict.data_not_found"))
+                        })?;
                     crate::service::sys_audit_change_service::audit_update(
                         txn,
                         "sys_dict_data",
-                        &model.dict_code.to_string(),
-                        &before_snapshot,
-                        &model,
-                        None, // edit_dict_data 签名仅携带操作人用户名，ID 由回查补齐
-                        Some(operator.as_str()),
+                        &saved.dict_code.to_string(),
+                        &before,
+                        &saved,
+                        None,
+                        Some(operator_owned.as_str()),
                     )
                     .await?;
-                    Ok(model)
+                    Ok(saved)
                 })
             })
-            .await?;
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("字典数据更新事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                        .with_source(db_err)
+                }
+            })?;
         // 失效新旧 dict_type 缓存（限本归属层）
         let mut to_invalidate = vec![dto.dict_type.clone()];
         if dto.dict_type != old_dict_type {
@@ -1291,29 +1410,80 @@ impl SysDictService {
         // 与同文件 `delete_dict_types` 的"任一不存在即整体拒绝"两套语义。
         // `error.dict.data_not_found` 文案早已就该条目备好，此前没有任何调用点。
         let dict_codes = crate::common::batch_ids::dedupe_preserving_order(&dict_codes);
-        // 批量查询所有记录的 dict_type，用于删除后失效缓存（单次 SELECT 替代 N 次）
-        let models = self.dict_data_repo.find_active_by_ids(&dict_codes).await?;
-        if models.len() != dict_codes.len() {
-            return Err(ServiceError::not_found(&crate::tr!(
-                "error.dict.data_not_found"
-            )));
+        if dict_codes.is_empty() {
+            return Ok(());
         }
-        // 租户不得删除平台类型数据（fail-closed 403，先给出明确语义）
-        if operator_tid != 0 && models.iter().any(|m| m.tenant_id == 0) {
-            return Err(ServiceError::forbidden(&crate::tr!(
-                "error.dict.platform_row_forbidden"
-            )));
-        }
-        // 多租户越权防护：任一所选字典数据跨越操作者租户即整体拒绝（平台操作者放行）
-        if models
-            .iter()
-            .any(|m| !crate::common::tenant::tenant_allowed(operator_tid, m.tenant_id))
-        {
-            return Err(ServiceError::forbidden(&crate::tr!(
-                "error.common.forbidden"
-            )));
-        }
-        // 按归属层分组收集受影响的 dict_type
+        // b572：读-软删-审计-缓存失效整窗持字典写闸。
+        let _dict_guard = crate::common::write_guard::acquire_dict_refs(&self.store).await?;
+        // 事务：读取/存在性/租户校验 → 批量软删除（校验实际影响行数）→ 逐行 DELETE
+        // 审计留痕，全部同事务提交/回滚。
+        let dict_data_repo = self.dict_data_repo.clone();
+        let operator_owned = operator.to_string();
+        let models =
+            self.db()
+                .transaction::<_, Vec<SysDictDataModel>, ServiceError>(|txn| {
+                    let dict_data_repo = dict_data_repo.clone();
+                    let dict_codes = dict_codes.clone();
+                    let operator_owned = operator_owned.clone();
+                    Box::pin(async move {
+                        // 批量查询所有记录，用于存在性校验、权限判定与删除后失效缓存
+                        let models = dict_data_repo
+                            .find_active_by_ids_conn(txn, &dict_codes)
+                            .await?;
+                        if models.len() != dict_codes.len() {
+                            return Err(ServiceError::not_found(&crate::tr!(
+                                "error.dict.data_not_found"
+                            )));
+                        }
+                        // 租户不得删除平台类型数据（fail-closed 403，先给出明确语义）
+                        if operator_tid != 0 && models.iter().any(|m| m.tenant_id == 0) {
+                            return Err(ServiceError::forbidden(&crate::tr!(
+                                "error.dict.platform_row_forbidden"
+                            )));
+                        }
+                        // 多租户越权防护：任一所选字典数据跨越操作者租户即整体拒绝（平台操作者放行）
+                        if models.iter().any(|m| {
+                            !crate::common::tenant::tenant_allowed(operator_tid, m.tenant_id)
+                        }) {
+                            return Err(ServiceError::forbidden(&crate::tr!(
+                                "error.common.forbidden"
+                            )));
+                        }
+                        let expected = dict_codes.len() as u64;
+                        // 批量软删除（单次 UPDATE 替代 N 次；仅存活行命中）
+                        let deleted = dict_data_repo
+                            .soft_delete_many_conn(txn, dict_codes)
+                            .await?;
+                        // b572：实际影响行数不足即 404 整批回滚（含审计），防并发双删重复记账。
+                        if deleted.rows_affected != expected {
+                            return Err(ServiceError::not_found(&crate::tr!(
+                                "error.dict.data_not_found"
+                            )));
+                        }
+                        for m in &models {
+                            crate::service::sys_audit_change_service::audit_delete(
+                                txn,
+                                "sys_dict_data",
+                                &m.dict_code.to_string(),
+                                m,
+                                None,
+                                Some(operator_owned.as_str()),
+                            )
+                            .await?;
+                        }
+                        Ok(models)
+                    })
+                })
+                .await
+                .map_err(|e| match e {
+                    sea_orm::TransactionError::Transaction(se) => se,
+                    sea_orm::TransactionError::Connection(db_err) => {
+                        tracing::error!("字典数据删除事务连接错误: {}", db_err);
+                        ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                            .with_source(db_err)
+                    }
+                })?;
+        // 按归属层分组失效所有受影响的 dict_type 缓存
         let mut invalidations: std::collections::HashMap<i64, Vec<String>> =
             std::collections::HashMap::new();
         for m in &models {
@@ -1321,37 +1491,6 @@ impl SysDictService {
                 invalidations.entry(m.tenant_id).or_default().push(dt);
             }
         }
-        // 事务：批量软删除 + 逐行 DELETE 审计留痕（同事务提交/回滚）
-        let dict_data_repo = self.dict_data_repo.clone();
-        let operator_owned = operator.to_string();
-        self.db()
-            .transaction::<_, (), sea_orm::DbErr>(|txn| {
-                let dict_data_repo = dict_data_repo.clone();
-                let dict_codes = dict_codes.clone();
-                let models = models.clone();
-                let operator = operator_owned.clone();
-                Box::pin(async move {
-                    // 批量软删除（单次 UPDATE 替代 N 次）
-                    dict_data_repo
-                        .soft_delete_many_conn(txn, dict_codes)
-                        .await?;
-                    for m in &models {
-                        // 审计合规域：DELETE 变更留痕（同事务提交/回滚）
-                        crate::service::sys_audit_change_service::audit_delete(
-                            txn,
-                            "sys_dict_data",
-                            &m.dict_code.to_string(),
-                            m,
-                            None, // delete_dict_data 签名仅携带操作人用户名，ID 由回查补齐
-                            Some(operator.as_str()),
-                        )
-                        .await?;
-                    }
-                    Ok(())
-                })
-            })
-            .await?;
-        // 失效所有受影响的 dict_type 缓存（按归属层）
         for (owner_tid, dts) in invalidations {
             self.invalidate_caches(owner_tid, &dts).await;
         }
@@ -1800,5 +1939,514 @@ mod b555_tests {
             .expect_err("is_default=true 必须拒绝");
         assert_eq!(err.code, 400, "越界 is_default 应为 400: {err}");
         assert!(err.message.contains("is_default"), "错误应点名字段: {err}");
+    }
+}
+
+#[cfg(test)]
+mod b572_tests {
+    use super::*;
+    use crate::entity::sys_audit_change::{Column as AuditCol, Entity as AuditEntity};
+    use crate::entity::sys_dict_data::{Column as DictDataCol, Entity as DictDataEntity};
+    use crate::entity::sys_dict_type::{Column as DictTypeCol, Entity as DictTypeEntity};
+    use crate::repository::sys_dict_data::SysDictDataRepository;
+    use crate::repository::sys_dict_type::SysDictTypeRepository;
+    use crate::repository::test_support::migrated_db;
+    use crate::shared_store::{LocalStore, SharedStore};
+    use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, sea_query::Expr};
+    use std::sync::Arc;
+
+    fn type_add_dto(dict_type: &str, remark: Option<&str>) -> DictTypeAddDto {
+        DictTypeAddDto {
+            dict_name: format!("{dict_type} name"),
+            dict_type: dict_type.to_string(),
+            status: None,
+            remark: remark.map(str::to_string),
+        }
+    }
+
+    fn data_add_dto(dict_type: &str, remark: Option<&str>) -> DictDataAddDto {
+        DictDataAddDto {
+            dict_sort: Some(1),
+            dict_label: "是".to_string(),
+            dict_label_en: Some("Yes".to_string()),
+            dict_value: "Y".to_string(),
+            dict_type: dict_type.to_string(),
+            css_class: None,
+            list_class: None,
+            is_default: Some("Y".to_string()),
+            status: Some("0".to_string()),
+            remark: remark.map(str::to_string),
+        }
+    }
+
+    /// b572 形状锁：字典类型/数据六个写入口共用字典写闸；两类编辑走 update_time
+    /// 快照 CAS + 行数校验；删除事务内读取并校验影响行数；冲突文案中英文齐备。
+    #[test]
+    fn dict_writes_share_guard_cas_and_delete_row_count_contract() {
+        let raw = include_str!("sys_dict_service.rs");
+        let prod = &raw[..raw.find("\n#[cfg(test)]").unwrap()];
+        let body = |name: &str| {
+            let needle = format!(" async fn {name}(");
+            let at = prod
+                .find(&needle)
+                .unwrap_or_else(|| panic!("{name} 必须存在"));
+            let rest = &prod[at + needle.len()..];
+            let end = ["\n    pub async fn ", "\n    async fn ", "\n    fn "]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            &rest[..end]
+        };
+        let guard = "write_guard::acquire_dict_refs(&self.store)";
+        for name in [
+            "add_dict_type",
+            "edit_dict_type",
+            "delete_dict_types",
+            "add_dict_data",
+            "edit_dict_data",
+            "delete_dict_data",
+        ] {
+            assert!(
+                body(name).contains(guard),
+                "{name} 必须抢字典写闸，防类型改码/删除与数据写交错"
+            );
+        }
+
+        let add_type = body("add_dict_type");
+        let g = add_type.find(guard).expect("add_dict_type 必须抢字典写闸");
+        let check = add_type
+            .find(".find_platform_by_dict_type(")
+            .expect("add_dict_type 需有唯一性预检锚点");
+        assert!(g < check, "add_dict_type 抢闸必须早于唯一性预检");
+        assert!(
+            add_type.contains("is_unique_violation") && add_type.contains("error.dict.type_exists"),
+            "add_dict_type 唯一索引冲突必须映射具体 400 文案"
+        );
+
+        let edit_type = body("edit_dict_type");
+        let g = edit_type
+            .find(guard)
+            .expect("edit_dict_type 必须抢字典写闸");
+        let read = edit_type
+            .find(".get_dict_type_by_id(")
+            .expect("edit_dict_type 需有读取锚点");
+        assert!(g < read, "edit_dict_type 抢闸必须早于读库");
+        for needle in [
+            "snapshot_update_time",
+            "SysDictTypeEntity::update_many()",
+            "DictTypeColumn::UpdateTime.eq(t)",
+            "DictTypeColumn::UpdateTime.is_null()",
+            "changed.rows_affected != 1",
+            "error.dict.type_conflict",
+            "is_unique_violation",
+            "error.dict.type_exists",
+            "update_dict_type_conn",
+        ] {
+            assert!(
+                edit_type.contains(needle),
+                "edit_dict_type 缺少 CAS/级联/冲突锚点: {needle}"
+            );
+        }
+        assert!(
+            !edit_type.contains("base().update_conn(txn"),
+            "edit_dict_type 不得回退为无条件 update_conn"
+        );
+
+        let del_types = body("delete_dict_types");
+        assert!(
+            del_types.contains(".find_active_by_ids_conn(")
+                && del_types.contains("soft_delete_with_rename_conn")
+                && del_types.contains("deleted.rows_affected != 1")
+                && del_types.contains("soft_delete_by_dict_type_conn")
+                && del_types.contains("error.dict.type_not_found"),
+            "delete_dict_types 必须在事务内读取、校验软删行数并级联清理数据"
+        );
+
+        let edit_data = body("edit_dict_data");
+        let g = edit_data
+            .find(guard)
+            .expect("edit_dict_data 必须抢字典写闸");
+        let read = edit_data
+            .find(".get_dict_data_by_id(")
+            .expect("edit_dict_data 需有读取锚点");
+        assert!(g < read, "edit_dict_data 抢闸必须早于读库");
+        for needle in [
+            "snapshot_update_time",
+            "SysDictDataEntity::update_many()",
+            "DictDataColumn::UpdateTime.eq(t)",
+            "DictDataColumn::UpdateTime.is_null()",
+            "changed.rows_affected != 1",
+            "error.dict.data_conflict",
+            "error.dict.data_not_found",
+        ] {
+            assert!(
+                edit_data.contains(needle),
+                "edit_dict_data 缺少 CAS/冲突锚点: {needle}"
+            );
+        }
+        assert!(
+            !edit_data.contains("base().update_conn(txn"),
+            "edit_dict_data 不得回退为无条件 update_conn"
+        );
+
+        let del_data = body("delete_dict_data");
+        assert!(
+            del_data.contains(".find_active_by_ids_conn(")
+                && del_data.contains("soft_delete_many_conn")
+                && del_data.contains("deleted.rows_affected != expected")
+                && del_data.contains("error.dict.data_not_found")
+                && del_data.contains("audit_delete"),
+            "delete_dict_data 必须在事务内读取、校验删除行数并写审计"
+        );
+
+        let wg = include_str!("../common/write_guard.rs");
+        assert!(wg.contains("pub fn dict_refs_key() -> String"));
+        assert!(wg.contains("pub async fn acquire_dict_refs("));
+        assert!(wg.contains("dict:refs"), "字典写闸键必须可读");
+        let zh = include_str!("../../locales/zh-CN.yml");
+        let en = include_str!("../../locales/en-US.yml");
+        assert!(
+            zh.contains("type_conflict: 字典类型已被其他操作修改或删除")
+                && zh.contains("data_conflict: 字典数据已被其他操作修改或删除")
+                && en.contains("The dict type was modified or deleted by another operation")
+                && en.contains("The dict data was modified or deleted by another operation"),
+            "中英文类型/数据冲突文案必须存在"
+        );
+    }
+
+    /// b572 真迁移库回归：重复类型 400；改名撞码 400 且原行不变；改码级联数据并失效
+    /// 新旧缓存；数据编辑 CAS 保留缺省字段；类型删除级联软删、审计一条、重复删 404
+    /// 且软删 SQL 命中 0 行；数据批量删除去重、审计幂等、重复删 404 且不留孤儿。
+    #[tokio::test]
+    async fn dict_admin_cas_unique_delete_cascade_and_cache_invalidation_work_on_migrated_db() {
+        let db = migrated_db().await.expect("迁移后的临时库");
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let svc = SysDictService::new(db.clone(), store.clone());
+        let old = chrono::NaiveDateTime::parse_from_str("2020-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .expect("构造旧时间");
+
+        // 1) 新增类型：缺省 status 落 "0"；重复类型映射具体 400。
+        let type_a = svc
+            .add_dict_type(
+                type_add_dto("b572_type_a", Some("keep-type")),
+                "b572_tester",
+                0,
+            )
+            .await
+            .expect("新增字典类型 A");
+        assert_eq!(type_a.status.as_deref(), Some("0"));
+        let dup = svc
+            .add_dict_type(type_add_dto("b572_type_a", None), "b572_tester", 0)
+            .await
+            .expect_err("重复字典类型必须 400");
+        assert_eq!(dup.code, 400);
+        assert_eq!(dup.message, crate::tr!("error.dict.type_exists"));
+        let type_b = svc
+            .add_dict_type(type_add_dto("b572_type_b", None), "b572_tester", 0)
+            .await
+            .expect("新增字典类型 B");
+
+        // 2) 新增数据：写前预置旧缓存，提交后必须失效。
+        let cache_a = "dict:0:b572_type_a";
+        let cache_renamed = "dict:0:b572_type_renamed";
+        let cache_b = "dict:0:b572_type_b";
+        store
+            .set_ex(cache_a, "stale-add", 300)
+            .await
+            .expect("预置缓存");
+        let data_a = svc
+            .add_dict_data(
+                data_add_dto("b572_type_a", Some("keep-data")),
+                "b572_tester",
+                0,
+            )
+            .await
+            .expect("新增字典数据");
+        assert!(
+            store.get(cache_a).await.expect("读缓存").is_none(),
+            "新增数据后必须失效对应类型缓存"
+        );
+
+        // 3) 改名撞已有类型：400 且原行 dict_type/update_time 不变。
+        let type_a_before = DictTypeEntity::find_by_id(type_a.dict_id)
+            .one(&db)
+            .await
+            .expect("回查类型 A")
+            .expect("类型 A 存在");
+        let collide = svc
+            .edit_dict_type(
+                DictTypeEditDto {
+                    dict_id: type_a.dict_id,
+                    dict_name: "collide".into(),
+                    dict_type: "b572_type_b".into(),
+                    status: None,
+                    remark: None,
+                },
+                "b572_tester",
+                0,
+            )
+            .await
+            .expect_err("改名撞已有字典类型必须 400");
+        assert_eq!(collide.code, 400);
+        assert_eq!(collide.message, crate::tr!("error.dict.type_exists"));
+        let type_a_after = DictTypeEntity::find_by_id(type_a.dict_id)
+            .one(&db)
+            .await
+            .expect("回查类型 A")
+            .expect("类型 A 存在");
+        assert_eq!(type_a_after.dict_type.as_deref(), Some("b572_type_a"));
+        assert_eq!(
+            type_a_after.update_time, type_a_before.update_time,
+            "失败改名不得刷新 update_time"
+        );
+
+        // 4) 改码：拨旧 update_time 走 CAS；保留缺省 status/remark；级联更新数据
+        //    dict_type；新旧缓存均失效；恰好写一条 UPDATE 审计。
+        DictTypeEntity::update_many()
+            .col_expr(DictTypeCol::UpdateTime, Expr::value(Some(old)))
+            .filter(DictTypeCol::DictId.eq(type_a.dict_id))
+            .exec(&db)
+            .await
+            .expect("拨旧类型 update_time");
+        store
+            .set_ex(cache_a, "stale-old", 300)
+            .await
+            .expect("预置旧缓存");
+        store
+            .set_ex(cache_renamed, "stale-new", 300)
+            .await
+            .expect("预置新缓存");
+        let renamed = svc
+            .edit_dict_type(
+                DictTypeEditDto {
+                    dict_id: type_a.dict_id,
+                    dict_name: "renamed".into(),
+                    dict_type: "b572_type_renamed".into(),
+                    status: None,
+                    remark: None,
+                },
+                "b572_tester",
+                0,
+            )
+            .await
+            .expect("改码字典类型应成功");
+        assert_eq!(renamed.dict_type.as_deref(), Some("b572_type_renamed"));
+        assert_eq!(renamed.status.as_deref(), Some("0"));
+        assert_eq!(renamed.remark.as_deref(), Some("keep-type"));
+        assert!(
+            renamed.update_time.map(|t| t > old).unwrap_or(false),
+            "改码成功后 update_time 必须推进"
+        );
+        for key in [cache_a, cache_renamed] {
+            assert!(
+                store.get(key).await.expect("读缓存").is_none(),
+                "改码后旧类型与新类型缓存都必须失效: {key}"
+            );
+        }
+        let data_a_after_rename = DictDataEntity::find_by_id(data_a.dict_code)
+            .one(&db)
+            .await
+            .expect("回查数据")
+            .expect("数据存在");
+        assert_eq!(
+            data_a_after_rename.dict_type.as_deref(),
+            Some("b572_type_renamed"),
+            "类型改码必须级联更新字典数据 dict_type"
+        );
+        let type_update_audits = AuditEntity::find()
+            .filter(AuditCol::TableName.eq("sys_dict_type"))
+            .filter(AuditCol::RowPk.eq(type_a.dict_id.to_string()))
+            .filter(AuditCol::Action.eq("UPDATE"))
+            .count(&db)
+            .await
+            .expect("统计类型 UPDATE 审计");
+        assert_eq!(type_update_audits, 1, "改码成功必须恰好写一条 UPDATE 审计");
+
+        // 5) 编辑数据：拨旧 update_time 走 CAS；缺省字段保留现值；改挂到类型 B 后
+        //    新旧类型缓存均失效。
+        DictDataEntity::update_many()
+            .col_expr(DictDataCol::UpdateTime, Expr::value(Some(old)))
+            .filter(DictDataCol::DictCode.eq(data_a.dict_code))
+            .exec(&db)
+            .await
+            .expect("拨旧数据 update_time");
+        store
+            .set_ex(cache_renamed, "stale-old", 300)
+            .await
+            .expect("预置旧数据缓存");
+        store
+            .set_ex(cache_b, "stale-new", 300)
+            .await
+            .expect("预置新数据缓存");
+        let edited_data = svc
+            .edit_dict_data(
+                DictDataEditDto {
+                    dict_code: data_a.dict_code,
+                    dict_sort: None,
+                    dict_label: "是（改）".into(),
+                    dict_label_en: None,
+                    dict_value: "B".into(),
+                    dict_type: "b572_type_b".into(),
+                    css_class: None,
+                    list_class: None,
+                    is_default: None,
+                    status: None,
+                    remark: None,
+                },
+                "b572_tester",
+                0,
+            )
+            .await
+            .expect("编辑字典数据应成功");
+        assert_eq!(edited_data.dict_type.as_deref(), Some("b572_type_b"));
+        assert_eq!(edited_data.dict_sort, Some(1));
+        assert_eq!(edited_data.dict_label_en.as_deref(), Some("Yes"));
+        assert_eq!(edited_data.is_default.as_deref(), Some("Y"));
+        assert_eq!(edited_data.status.as_deref(), Some("0"));
+        assert_eq!(edited_data.remark.as_deref(), Some("keep-data"));
+        assert!(
+            edited_data.update_time.map(|t| t > old).unwrap_or(false),
+            "数据编辑成功后 update_time 必须推进"
+        );
+        for key in [cache_renamed, cache_b] {
+            assert!(
+                store.get(key).await.expect("读缓存").is_none(),
+                "数据改挂类型后旧类型与新类型缓存都必须失效: {key}"
+            );
+        }
+
+        // 6) 删除类型 B：去重后一次删除，级联软删数据 a，写一条 DELETE 审计并失效
+        //    缓存；重复删除 404，审计不增；软删 SQL 对已删行命中 0 行。
+        store
+            .set_ex(cache_b, "stale-del", 300)
+            .await
+            .expect("预置待删缓存");
+        svc.delete_dict_types(vec![type_b.dict_id, type_b.dict_id], "b572_tester", 0)
+            .await
+            .expect("删除字典类型 B 应成功");
+        let type_b_deleted = DictTypeEntity::find_by_id(type_b.dict_id)
+            .one(&db)
+            .await
+            .expect("回查类型 B")
+            .expect("软删行仍存在");
+        assert_eq!(type_b_deleted.del_flag.as_deref(), Some("2"));
+        assert!(
+            type_b_deleted
+                .dict_type
+                .as_deref()
+                .map(|s| s.starts_with("b572_type_b_deleted_"))
+                .unwrap_or(false),
+            "软删必须重命名释放唯一索引: {:?}",
+            type_b_deleted.dict_type
+        );
+        let data_a_deleted = DictDataEntity::find_by_id(data_a.dict_code)
+            .one(&db)
+            .await
+            .expect("回查数据 a")
+            .expect("数据行仍存在");
+        assert_eq!(
+            data_a_deleted.del_flag.as_deref(),
+            Some("2"),
+            "删除类型必须级联软删关联数据"
+        );
+        assert!(
+            store.get(cache_b).await.expect("读缓存").is_none(),
+            "删除类型后必须失效对应缓存"
+        );
+        let type_delete_audits = AuditEntity::find()
+            .filter(AuditCol::TableName.eq("sys_dict_type"))
+            .filter(AuditCol::RowPk.eq(type_b.dict_id.to_string()))
+            .filter(AuditCol::Action.eq("DELETE"))
+            .count(&db)
+            .await
+            .expect("统计类型 DELETE 审计");
+        assert_eq!(type_delete_audits, 1, "删除成功必须恰好写一条 DELETE 审计");
+        let err = svc
+            .delete_dict_types(vec![type_b.dict_id], "b572_tester", 0)
+            .await
+            .expect_err("重复删除字典类型必须 404");
+        assert_eq!(err.code, 404);
+        assert_eq!(err.message, crate::tr!("error.dict.type_not_found"));
+        let type_delete_audits_after = AuditEntity::find()
+            .filter(AuditCol::TableName.eq("sys_dict_type"))
+            .filter(AuditCol::RowPk.eq(type_b.dict_id.to_string()))
+            .filter(AuditCol::Action.eq("DELETE"))
+            .count(&db)
+            .await
+            .expect("复核类型 DELETE 审计");
+        assert_eq!(type_delete_audits_after, 1, "重复删除不得重复写审计");
+        let type_repo = SysDictTypeRepository::new(db.clone());
+        let soft_again = type_repo
+            .soft_delete_with_rename_conn(&db, type_b.dict_id, "b572_again".into())
+            .await
+            .expect("直调软删仓储");
+        assert_eq!(
+            soft_again.rows_affected, 0,
+            "软删类型 SQL 必须带存活过滤，已删行不得再次命中"
+        );
+
+        // 7) 数据批量删除：去重后一次删除，缓存失效、审计一条；重复删除 404 且
+        //    审计不增；软删 SQL 对已删行命中 0 行。
+        let _type_c = svc
+            .add_dict_type(type_add_dto("b572_type_c", None), "b572_tester", 0)
+            .await
+            .expect("新增字典类型 C");
+        let data_c = svc
+            .add_dict_data(data_add_dto("b572_type_c", None), "b572_tester", 0)
+            .await
+            .expect("新增字典数据 C");
+        let cache_c = "dict:0:b572_type_c";
+        store
+            .set_ex(cache_c, "stale-del", 300)
+            .await
+            .expect("预置类型 C 缓存");
+        svc.delete_dict_data(vec![data_c.dict_code, data_c.dict_code], "b572_tester", 0)
+            .await
+            .expect("删除字典数据 C 应成功");
+        let data_c_deleted = DictDataEntity::find_by_id(data_c.dict_code)
+            .one(&db)
+            .await
+            .expect("回查数据 C")
+            .expect("数据 C 行仍存在");
+        assert_eq!(data_c_deleted.del_flag.as_deref(), Some("2"));
+        assert!(
+            store.get(cache_c).await.expect("读缓存").is_none(),
+            "删除数据后必须失效对应类型缓存"
+        );
+        let data_delete_audits = AuditEntity::find()
+            .filter(AuditCol::TableName.eq("sys_dict_data"))
+            .filter(AuditCol::RowPk.eq(data_c.dict_code.to_string()))
+            .filter(AuditCol::Action.eq("DELETE"))
+            .count(&db)
+            .await
+            .expect("统计数据 DELETE 审计");
+        assert_eq!(
+            data_delete_audits, 1,
+            "删除数据成功必须恰好写一条 DELETE 审计"
+        );
+        let err = svc
+            .delete_dict_data(vec![data_c.dict_code], "b572_tester", 0)
+            .await
+            .expect_err("重复删除字典数据必须 404");
+        assert_eq!(err.code, 404);
+        assert_eq!(err.message, crate::tr!("error.dict.data_not_found"));
+        let data_delete_audits_after = AuditEntity::find()
+            .filter(AuditCol::TableName.eq("sys_dict_data"))
+            .filter(AuditCol::RowPk.eq(data_c.dict_code.to_string()))
+            .filter(AuditCol::Action.eq("DELETE"))
+            .count(&db)
+            .await
+            .expect("复核数据 DELETE 审计");
+        assert_eq!(data_delete_audits_after, 1, "重复删除不得重复写审计");
+        let data_repo = SysDictDataRepository::new(db.clone());
+        let soft_many_again = data_repo
+            .soft_delete_many_conn(&db, vec![data_c.dict_code])
+            .await
+            .expect("直调数据批量软删仓储");
+        assert_eq!(
+            soft_many_again.rows_affected, 0,
+            "批量软删数据 SQL 必须带存活过滤，已删行不得再次命中"
+        );
     }
 }

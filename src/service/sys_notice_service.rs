@@ -8,7 +8,7 @@
 
 use futures::future::FutureExt;
 use garde::Validate;
-use sea_orm::{DatabaseConnection, Set, TransactionTrait};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,13 +18,15 @@ use crate::common::error::ServiceError;
 use crate::common::page::{PageDomain, default_page_num, default_page_size};
 use crate::common::sort::{self, SortOrder};
 use crate::entity::sys_notice::{
-    ActiveModel as SysNoticeActiveModel, Column as NoticeColumn, Model as SysNoticeModel,
+    ActiveModel as SysNoticeActiveModel, Column as NoticeColumn, Entity as SysNoticeEntity,
+    Model as SysNoticeModel,
 };
 use crate::entity::sys_user_pref::Model as PrefModel;
 use crate::repository::sys_notice::{NoticeFilter, SysNoticeRepository};
 use crate::repository::sys_notice_read::{NoticeReadUserVo, SysNoticeReadRepository};
 use crate::repository::sys_user_pref::SysUserPrefRepository;
 use crate::service::sys_user_pref_service::{PrefChannel, allows_delivery, now_hm_str};
+use crate::shared_store::SharedStore;
 use crate::state::AppState;
 use crate::utils::parse_id_list;
 use crate::utils::sanitize_html;
@@ -329,14 +331,16 @@ pub struct SysNoticeService {
     notice_repo: SysNoticeRepository,
     read_repo: SysNoticeReadRepository,
     pref_repo: SysUserPrefRepository,
+    store: Arc<dyn SharedStore>,
 }
 
 impl SysNoticeService {
-    pub fn new(db: DatabaseConnection) -> Self {
+    pub fn new(db: DatabaseConnection, store: Arc<dyn SharedStore>) -> Self {
         Self {
             notice_repo: SysNoticeRepository::new(db.clone()),
             read_repo: SysNoticeReadRepository::new(db.clone()),
             pref_repo: SysUserPrefRepository::new(db),
+            store,
         }
     }
 
@@ -655,60 +659,95 @@ impl SysNoticeService {
         // P3 修复: 枚举值白名单校验，防止脏数据
         validate_notice_enum(&dto.notice_type, dto.status.as_deref())?;
 
+        // b572：公告生命周期写闸覆盖「读旧行 → CAS 更新 → 审计 → 提交」，与删除及
+        // 已读标记共用同一把闸，避免并发覆盖/删后写 0 行命中审计/已读孤儿。
+        let _notice_guard = crate::common::write_guard::acquire_notice_refs(&self.store).await?;
+
         let existing = self.get_notice_by_id(dto.notice_id, operator_tid).await?;
 
         let now = crate::common::datetime::now_naive();
         // 净化 notice_content：移除危险标签和事件属性（P0-R19-002）
         let safe_content = dto.notice_content.map(|c| sanitize_html(&c));
-        // 部分更新语义快照（2026-09-26 缺陷修复）：`existing` 随即被 `into()` 转移；
-        // 未传正文/状态时保持现值，避免"只改标题"的 PUT 清空公告正文或隐藏公告
+        // 部分更新语义快照：未传正文/状态/备注时保持现值
         let existing_content = existing.notice_content.clone();
         let existing_status = existing.status.clone();
-        // b559：remark 同属部分更新字段——未传保持现值，显式空串才清空
         let existing_remark = existing.remark.clone();
         // b100 推送判据：状态迁移与"已发布期间内容变化"都必须在 move 之前快照
         let was_published = existing_status.as_deref() == Some(NOTICE_STATUS_NORMAL);
         let existing_title_for_push = existing.notice_title.clone();
         let existing_content_for_push = existing_content.clone();
-        // 审计合规域：变更前快照（必须在 existing 被 move 进 ActiveModel 之前计算）
-        let before_snapshot =
-            crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_notice");
-        let mut am: SysNoticeActiveModel = existing.into();
-        am.notice_title = Set(dto.notice_title);
-        am.notice_type = Set(dto.notice_type);
-        am.notice_content = Set(safe_content.or(existing_content));
-        am.status = Set(dto.status.or(existing_status));
-        am.update_by = Set(Some(operator.to_string()));
-        am.update_time = Set(Some(now));
-        am.remark = Set(dto.remark.or(existing_remark));
+        let snapshot_update_time = existing.update_time;
+        let before = existing.clone();
+        let next_content = safe_content.or(existing_content);
+        let next_status = dto.status.clone().or(existing_status);
+        let next_remark = dto.remark.clone().or(existing_remark);
 
-        // 事务：更新 + 审计留痕原子化（同事务提交/回滚）
+        let id = dto.notice_id;
+        let am = SysNoticeActiveModel {
+            notice_title: Set(dto.notice_title.clone()),
+            notice_type: Set(dto.notice_type.clone()),
+            notice_content: Set(next_content),
+            status: Set(next_status),
+            update_by: Set(Some(operator.to_string())),
+            update_time: Set(Some(now)),
+            remark: Set(next_remark),
+            ..Default::default()
+        };
+
+        // b572：主体更新改为 update_time 快照 CAS 并校验影响行数；落空回读存活区分
+        // 400 并发改 / 404 已删；成功回读 saved 写 UPDATE 审计，事务失败一并回滚。
         let notice_repo = self.notice_repo.clone();
         let operator_owned = operator.to_string();
         let model = self
             .db()
-            .transaction::<_, SysNoticeModel, sea_orm::DbErr>(|txn| {
-                let notice_repo = notice_repo.clone();
-                let am = am;
-                let before_snapshot = before_snapshot.clone();
-                let operator = operator_owned.clone();
+            .transaction::<_, SysNoticeModel, ServiceError>(|txn| {
+                let am = am.clone();
+                let before = before.clone();
+                let operator_owned = operator_owned.clone();
                 Box::pin(async move {
-                    let model = notice_repo.base().update_conn(txn, am).await?;
-                    // 审计合规域：UPDATE 变更留痕（同事务提交/回滚）
+                    let updated_filter = match snapshot_update_time {
+                        Some(t) => NoticeColumn::UpdateTime.eq(t),
+                        None => NoticeColumn::UpdateTime.is_null(),
+                    };
+                    let changed = SysNoticeEntity::update_many()
+                        .set(am)
+                        .filter(NoticeColumn::NoticeId.eq(id))
+                        .filter(updated_filter)
+                        .exec(txn)
+                        .await?;
+                    if changed.rows_affected != 1 {
+                        let alive = notice_repo.find_by_id_conn(txn, id).await?.is_some();
+                        return Err(if alive {
+                            ServiceError::bad_request(&crate::tr!("error.notice.conflict"))
+                        } else {
+                            ServiceError::not_found(&crate::tr!("error.notice.not_found"))
+                        });
+                    }
+                    let saved = notice_repo.find_by_id_conn(txn, id).await?.ok_or_else(|| {
+                        ServiceError::not_found(&crate::tr!("error.notice.not_found"))
+                    })?;
                     crate::service::sys_audit_change_service::audit_update(
                         txn,
                         "sys_notice",
-                        &model.notice_id.to_string(),
-                        &before_snapshot,
-                        &model,
-                        None, // edit_notice 签名仅携带操作人用户名，ID 由回查补齐
-                        Some(operator.as_str()),
+                        &saved.notice_id.to_string(),
+                        &before,
+                        &saved,
+                        None,
+                        Some(operator_owned.as_str()),
                     )
                     .await?;
-                    Ok(model)
+                    Ok(saved)
                 })
             })
-            .await?;
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("公告更新事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                        .with_source(db_err)
+                }
+            })?;
 
         // b100：状态迁移/内容变更实时推送（同租户）
         if let Some(st) = state {
@@ -754,55 +793,71 @@ impl SysNoticeService {
         // b130：先去重保序再判缺失——`?ids=735,735` 是完全合法的幂等请求，
         // 用原始长度当分母会把它判成「不存在」并零删除（台账 b130 §1）。
         let notice_ids = crate::common::batch_ids::dedupe_preserving_order(&notice_ids);
-        let existing = self.notice_repo.find_by_ids(&notice_ids).await?;
-        if existing.len() != notice_ids.len() {
-            return Err(ServiceError::not_found(&crate::tr!(
-                "error.notice.not_found"
-            )));
-        }
-        // 越权防护：租户管理员不得跨租户删除通知公告
-        if existing
-            .iter()
-            .any(|n| !crate::common::tenant::tenant_allowed(operator_tid, n.tenant_id))
-        {
-            return Err(ServiceError::forbidden(&crate::tr!(
-                "error.common.forbidden"
-            )));
-        }
-        // 事务保证：通知删除与已读记录级联清理原子化（P0-76），审计留痕同事务
+        // b572：公告写闸覆盖「事务内读取/租户校验 → 物理删除 → 行数校验 → 审计 →
+        // 级联清理已读」，与编辑及已读标记互斥，杜绝并发双删重复审计与已读孤儿。
+        let _notice_guard = crate::common::write_guard::acquire_notice_refs(&self.store).await?;
+        // 事务保证：通知删除、已读记录级联清理与审计留痕原子化（P0-76）
         let notice_repo = self.notice_repo.clone();
         let read_repo = self.read_repo.clone();
-        let existing_inner = existing.clone();
         let operator_owned = operator.to_string();
-        self.db()
-            .transaction::<_, (), sea_orm::DbErr>(|txn| {
-                let notice_ids_inner = notice_ids.clone();
-                let existing_inner = existing_inner.clone();
-                let operator = operator_owned.clone();
-                async move {
-                    notice_repo
-                        .delete_by_ids_conn(txn, notice_ids_inner.clone())
-                        .await?;
-                    // 审计合规域：DELETE 变更留痕（同事务提交/回滚）
-                    for n in &existing_inner {
-                        crate::service::sys_audit_change_service::audit_delete(
-                            txn,
-                            "sys_notice",
-                            &n.notice_id.to_string(),
-                            n,
-                            None, // delete_notice 签名仅携带操作人用户名，ID 由回查补齐
-                            Some(operator.as_str()),
-                        )
-                        .await?;
+        let existing =
+            self.db()
+                .transaction::<_, Vec<SysNoticeModel>, ServiceError>(|txn| {
+                    let notice_ids_inner = notice_ids.clone();
+                    let operator_owned = operator_owned.clone();
+                    Box::pin(async move {
+                        let existing = notice_repo.find_by_ids_conn(txn, &notice_ids_inner).await?;
+                        if existing.len() != notice_ids_inner.len() {
+                            return Err(ServiceError::not_found(&crate::tr!(
+                                "error.notice.not_found"
+                            )));
+                        }
+                        // 越权防护：租户管理员不得跨租户删除通知公告
+                        if existing.iter().any(|n| {
+                            !crate::common::tenant::tenant_allowed(operator_tid, n.tenant_id)
+                        }) {
+                            return Err(ServiceError::forbidden(&crate::tr!(
+                                "error.common.forbidden"
+                            )));
+                        }
+                        let expected = notice_ids_inner.len() as u64;
+                        let deleted = notice_repo
+                            .delete_by_ids_conn(txn, notice_ids_inner.clone())
+                            .await?;
+                        // b572：实体删除必须校验实际影响行数，不足即 404 整批回滚（含审计
+                        // 与已读清理），避免 0 行命中仍写 DELETE 审计。
+                        if deleted.rows_affected != expected {
+                            return Err(ServiceError::not_found(&crate::tr!(
+                                "error.notice.not_found"
+                            )));
+                        }
+                        // 审计合规域：DELETE 变更留痕（同事务提交/回滚）
+                        for n in &existing {
+                            crate::service::sys_audit_change_service::audit_delete(
+                                txn,
+                                "sys_notice",
+                                &n.notice_id.to_string(),
+                                n,
+                                None,
+                                Some(operator_owned.as_str()),
+                            )
+                            .await?;
+                        }
+                        read_repo
+                            .delete_by_notice_ids_conn(txn, notice_ids_inner)
+                            .await?;
+                        Ok(existing)
+                    })
+                })
+                .await
+                .map_err(|e| match e {
+                    sea_orm::TransactionError::Transaction(se) => se,
+                    sea_orm::TransactionError::Connection(db_err) => {
+                        tracing::error!("公告删除事务连接错误: {}", db_err);
+                        ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                            .with_source(db_err)
                     }
-                    read_repo
-                        .delete_by_notice_ids_conn(txn, notice_ids_inner)
-                        .await?;
-                    Ok(())
-                }
-                .boxed()
-            })
-            .await?;
+                })?;
         // b100：删除后通知受影响租户刷新铃铛（批量里可能含多租户：平台操作者代管删除）
         if let Some(st) = state {
             let mut tenants: Vec<i64> = existing.iter().map(|n| n.tenant_id).collect();
@@ -893,6 +948,9 @@ impl SysNoticeService {
         user_id: i64,
         operator_tid: i64,
     ) -> Result<(), ServiceError> {
+        // b572：已读标记与公告删除共用公告写闸，防「读方查得存活 → 删方删公告并清已读
+        // → 读方插入已读记录」留下孤儿已读记录。
+        let _notice_guard = crate::common::write_guard::acquire_notice_refs(&self.store).await?;
         let notice = self
             .notice_repo
             .find_active_by_id(notice_id)
@@ -924,25 +982,50 @@ impl SysNoticeService {
                 "error.notice.id_invalid"
             )));
         }
-        let notices = self.notice_repo.find_by_ids(&notice_ids).await?;
-        // 越权防护：任一公告跨租户即拒绝（不静默忽略）
-        if notices
-            .iter()
-            .any(|n| !crate::common::tenant::tenant_allowed(operator_tid, n.tenant_id))
-        {
-            return Err(ServiceError::forbidden(&crate::tr!(
-                "error.common.forbidden"
-            )));
-        }
-        // 从属表归属：按父公告租户分组批量插入
-        let mut by_tenant: std::collections::BTreeMap<i64, Vec<i64>> =
-            std::collections::BTreeMap::new();
-        for n in &notices {
-            by_tenant.entry(n.tenant_id).or_default().push(n.notice_id);
-        }
-        for (tid, ids) in by_tenant {
-            self.read_repo.mark_read_batch(ids, user_id, tid).await?;
-        }
+        // b572：与公告删除共用写闸，且读取-校验-批量写已读收进同一事务，防止删除交错
+        // 留下指向已删公告的孤儿已读记录（也避免多租户分批写入中途失败的部分成功）。
+        let _notice_guard = crate::common::write_guard::acquire_notice_refs(&self.store).await?;
+        let notice_repo = self.notice_repo.clone();
+        let read_repo = self.read_repo.clone();
+        self.db()
+            .transaction::<_, (), ServiceError>(|txn| {
+                let notice_repo = notice_repo.clone();
+                let read_repo = read_repo.clone();
+                let notice_ids = notice_ids.clone();
+                Box::pin(async move {
+                    let notices = notice_repo.find_by_ids_conn(txn, &notice_ids).await?;
+                    // 越权防护：任一公告跨租户即拒绝（不静默忽略）
+                    if notices
+                        .iter()
+                        .any(|n| !crate::common::tenant::tenant_allowed(operator_tid, n.tenant_id))
+                    {
+                        return Err(ServiceError::forbidden(&crate::tr!(
+                            "error.common.forbidden"
+                        )));
+                    }
+                    // 从属表归属：按父公告租户分组批量插入
+                    let mut by_tenant: std::collections::BTreeMap<i64, Vec<i64>> =
+                        std::collections::BTreeMap::new();
+                    for n in &notices {
+                        by_tenant.entry(n.tenant_id).or_default().push(n.notice_id);
+                    }
+                    for (tid, ids) in by_tenant {
+                        read_repo
+                            .mark_read_batch_conn(txn, ids, user_id, tid)
+                            .await?;
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!("批量标记公告已读事务连接错误: {}", db_err);
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                        .with_source(db_err)
+                }
+            })?;
         Ok(())
     }
 
@@ -978,6 +1061,9 @@ impl SysNoticeService {
     ) -> Result<u64, ServiceError> {
         let tenant_scope = crate::common::tenant::tenant_scope(operator_tid);
         let filter = Self::unread_filter(tenant_scope, user_id);
+        // b572：与公告删除共用写闸，保证「读未读集 → 批量写已读」期间公告不会被删，
+        // 避免跨事务读到待删公告后仍插入已读记录。
+        let _notice_guard = crate::common::write_guard::acquire_notice_refs(&self.store).await?;
         let notice_repo = self.notice_repo.clone();
         let read_repo = self.read_repo.clone();
         // 读未读集合与写已读记录必须同一事务：两步之间公告被删除时，非事务实现会把
@@ -1659,6 +1745,7 @@ mod tests {
     /// b559：部分更新未传 remark 必须保留现值；显式空串仍可清空。
     #[tokio::test]
     async fn edit_notice_preserves_remark_when_omitted() {
+        use crate::shared_store::{LocalStore, SharedStore};
         use sea_orm::ConnectionTrait;
         let db = crate::repository::test_support::migrated_db()
             .await
@@ -1671,7 +1758,9 @@ mod tests {
         )
         .await
         .expect("插入公告");
-        let svc = SysNoticeService::new(db);
+        let store: std::sync::Arc<dyn SharedStore> =
+            std::sync::Arc::new(LocalStore::new(db.clone()));
+        let svc = SysNoticeService::new(db, store);
         let saved = svc
             .edit_notice(
                 NoticeEditDto {
@@ -1713,5 +1802,260 @@ mod tests {
             .await
             .expect("显式清空备注");
         assert_eq!(cleared.remark.as_deref(), Some(""), "显式空串应清空备注");
+    }
+
+    /// b572 形状锁：公告生命周期与已读写入口共用公告写闸；编辑走 update_time 快照
+    /// CAS + 行数校验；删除事务内读取并校验实际影响行数；批量已读/全部已读收进
+    /// 同一事务，冲突文案中英文齐备。
+    #[test]
+    fn notice_writes_share_guard_cas_and_delete_row_count_contract() {
+        let raw = include_str!("sys_notice_service.rs");
+        let prod = &raw[..raw.find("\n#[cfg(test)]\nmod tests {").unwrap()];
+        let body = |name: &str| {
+            let needle = format!(" async fn {name}(");
+            let at = prod
+                .find(&needle)
+                .unwrap_or_else(|| panic!("{name} 必须存在"));
+            let rest = &prod[at + needle.len()..];
+            let end = ["\n    pub async fn ", "\n    async fn ", "\n    fn "]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            &rest[..end]
+        };
+        let guard = "write_guard::acquire_notice_refs(&self.store)";
+        for name in [
+            "edit_notice",
+            "delete_notice",
+            "mark_read",
+            "mark_read_all",
+            "mark_all_unread_read",
+        ] {
+            assert!(
+                body(name).contains(guard),
+                "{name} 必须抢公告写闸，防与删除/已读标记交错"
+            );
+        }
+
+        let edit = body("edit_notice");
+        let g = edit.find(guard).expect("edit_notice 必须抢公告写闸");
+        let read = edit
+            .find(".get_notice_by_id(")
+            .expect("edit_notice 需有读取锚点");
+        assert!(g < read, "edit_notice 抢闸必须早于读库");
+        for needle in [
+            "snapshot_update_time",
+            "SysNoticeEntity::update_many()",
+            "NoticeColumn::UpdateTime.eq(t)",
+            "NoticeColumn::UpdateTime.is_null()",
+            "changed.rows_affected != 1",
+            "error.notice.conflict",
+            "error.notice.not_found",
+        ] {
+            assert!(
+                edit.contains(needle),
+                "edit_notice 缺少 CAS/冲突锚点: {needle}"
+            );
+        }
+        assert!(
+            !edit.contains("base().update_conn(txn"),
+            "edit_notice 不得回退为无条件 update_conn"
+        );
+
+        let del = body("delete_notice");
+        assert!(
+            del.contains(".find_by_ids_conn(")
+                && del.contains("deleted.rows_affected != expected")
+                && del.contains("delete_by_notice_ids_conn")
+                && del.contains("error.notice.not_found"),
+            "delete_notice 必须在事务内读取、校验删除行数并级联清理已读"
+        );
+        let read_all = body("mark_read_all");
+        assert!(
+            read_all.contains(".find_by_ids_conn(")
+                && read_all.contains("mark_read_batch_conn")
+                && !read_all.contains("self.read_repo.mark_read_batch("),
+            "mark_read_all 必须在事务内读取并批量写已读"
+        );
+
+        let wg = include_str!("../common/write_guard.rs");
+        assert!(wg.contains("pub fn notice_refs_key() -> String"));
+        assert!(wg.contains("pub async fn acquire_notice_refs("));
+        assert!(wg.contains("notice:refs"), "公告写闸键必须可读");
+        let zh = include_str!("../../locales/zh-CN.yml");
+        let en = include_str!("../../locales/en-US.yml");
+        assert!(
+            zh.contains("conflict: 通知公告已被其他操作修改或删除")
+                && en.contains("The notice was modified or deleted by another operation"),
+            "中英文冲突文案必须存在"
+        );
+    }
+
+    /// b572 真迁移库回归：编辑 CAS 刷新 update_time 且保留缺省字段；删除校验行数、
+    /// 只写一条 DELETE 审计并清理已读；重复删除/删后编辑/删后标记已读均 404 且不留孤儿。
+    #[tokio::test]
+    async fn notice_admin_cas_delete_audit_and_read_cleanup_work_on_migrated_db() {
+        use crate::entity::sys_audit_change::{Column as AuditCol, Entity as AuditEntity};
+        use crate::entity::sys_notice::{Column as NoticeCol, Entity as NoticeEntity};
+        use crate::entity::sys_notice_read::{Column as ReadCol, Entity as ReadEntity};
+        use crate::shared_store::{LocalStore, SharedStore};
+        use sea_orm::{
+            ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, sea_query::Expr,
+        };
+        use std::sync::Arc;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        db.execute_unprepared(
+            "INSERT INTO sys_notice (tenant_id, notice_id, notice_title, notice_type, \
+             notice_content, status, create_by, create_time, update_by, update_time, remark) \
+             VALUES (0, 9701, 'old-1', '1', 'body-1', '0', 'seed', '2020-01-01 00:00:00', \
+             'seed', '2020-01-01 00:00:00', 'keep-1')",
+        )
+        .await
+        .expect("插入公告 9701");
+        db.execute_unprepared(
+            "INSERT INTO sys_notice (tenant_id, notice_id, notice_title, notice_type, \
+             notice_content, status, create_by, create_time, update_by, update_time, remark) \
+             VALUES (0, 9702, 'old-2', '1', 'body-2', '0', 'seed', '2020-01-01 00:00:00', \
+             'seed', '2020-01-01 00:00:00', 'keep-2')",
+        )
+        .await
+        .expect("插入公告 9702");
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let svc = SysNoticeService::new(db.clone(), store);
+
+        // 1) 编辑：把 update_time 拨旧后走 CAS 成功，缺省正文/状态/备注保持现值。
+        let old = chrono::NaiveDateTime::parse_from_str("2020-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .expect("构造旧时间");
+        NoticeEntity::update_many()
+            .col_expr(NoticeCol::UpdateTime, Expr::value(Some(old)))
+            .filter(NoticeCol::NoticeId.eq(9701))
+            .exec(&db)
+            .await
+            .expect("拨旧 update_time");
+        let edited = svc
+            .edit_notice(
+                NoticeEditDto {
+                    notice_id: 9701,
+                    notice_title: "new-1".into(),
+                    notice_type: "1".into(),
+                    notice_content: None,
+                    status: None,
+                    remark: None,
+                },
+                "b572_tester",
+                0,
+                None,
+            )
+            .await
+            .expect("编辑公告应成功");
+        assert_eq!(edited.notice_title, "new-1");
+        assert_eq!(edited.notice_content.as_deref(), Some("body-1"));
+        assert_eq!(edited.status.as_deref(), Some("0"));
+        assert_eq!(edited.remark.as_deref(), Some("keep-1"));
+        assert!(
+            edited.update_time.map(|t| t > old).unwrap_or(false),
+            "编辑后 update_time 必须推进"
+        );
+        let update_audits = AuditEntity::find()
+            .filter(AuditCol::TableName.eq("sys_notice"))
+            .filter(AuditCol::RowPk.eq("9701"))
+            .filter(AuditCol::Action.eq("UPDATE"))
+            .count(&db)
+            .await
+            .expect("统计 UPDATE 审计");
+        assert_eq!(update_audits, 1, "编辑成功必须恰好写一条 UPDATE 审计");
+
+        // 2) 已读：单条与批量写入均成功，批量重复 id 由 parse_id_list 去重。
+        svc.mark_read(9701, 42, 0).await.expect("标记 9701 已读");
+        svc.mark_read_all("9701,9701,9702", 43, 0)
+            .await
+            .expect("批量标记 9701/9702 已读");
+        let read_count = ReadEntity::find()
+            .filter(ReadCol::NoticeId.is_in(vec![9701, 9702]))
+            .count(&db)
+            .await
+            .expect("统计已读记录");
+        assert_eq!(read_count, 3, "应为 9701 两条 + 9702 一条");
+
+        // 3) 删除：重复 id 去重后一次删除，清理 9701 已读且只写一条 DELETE 审计。
+        svc.delete_notice(vec![9701, 9701], "b572_tester", 0, None)
+            .await
+            .expect("删除公告应成功");
+        assert!(
+            NoticeEntity::find_by_id(9701)
+                .one(&db)
+                .await
+                .expect("回查公告")
+                .is_none(),
+            "公告必须物理删除"
+        );
+        let read_9701 = ReadEntity::find()
+            .filter(ReadCol::NoticeId.eq(9701))
+            .count(&db)
+            .await
+            .expect("统计 9701 已读");
+        assert_eq!(read_9701, 0, "删除公告必须级联清理其已读记录");
+        let read_9702 = ReadEntity::find()
+            .filter(ReadCol::NoticeId.eq(9702))
+            .count(&db)
+            .await
+            .expect("统计 9702 已读");
+        assert_eq!(read_9702, 1, "其它公告的已读记录不得被波及");
+        let delete_audits = AuditEntity::find()
+            .filter(AuditCol::TableName.eq("sys_notice"))
+            .filter(AuditCol::RowPk.eq("9701"))
+            .filter(AuditCol::Action.eq("DELETE"))
+            .count(&db)
+            .await
+            .expect("统计 DELETE 审计");
+        assert_eq!(delete_audits, 1, "删除成功必须恰好写一条 DELETE 审计");
+
+        // 4) 重复删除、删后编辑、删后标记已读均 404，且不新增审计/孤儿已读。
+        let err = svc
+            .delete_notice(vec![9701], "b572_tester", 0, None)
+            .await
+            .expect_err("重复删除必须 404");
+        assert_eq!(err.code, 404);
+        assert_eq!(err.message, crate::tr!("error.notice.not_found"));
+        let err = svc
+            .edit_notice(
+                NoticeEditDto {
+                    notice_id: 9701,
+                    notice_title: "late".into(),
+                    notice_type: "1".into(),
+                    notice_content: None,
+                    status: None,
+                    remark: None,
+                },
+                "b572_tester",
+                0,
+                None,
+            )
+            .await
+            .expect_err("删后编辑必须 404");
+        assert_eq!(err.code, 404);
+        let err = svc
+            .mark_read(9701, 44, 0)
+            .await
+            .expect_err("删后标记已读必须 404");
+        assert_eq!(err.code, 404);
+        let delete_audits_after = AuditEntity::find()
+            .filter(AuditCol::TableName.eq("sys_notice"))
+            .filter(AuditCol::RowPk.eq("9701"))
+            .filter(AuditCol::Action.eq("DELETE"))
+            .count(&db)
+            .await
+            .expect("复核 DELETE 审计");
+        assert_eq!(delete_audits_after, 1, "失败路径不得重复写 DELETE 审计");
+        let read_9701_after = ReadEntity::find()
+            .filter(ReadCol::NoticeId.eq(9701))
+            .count(&db)
+            .await
+            .expect("复核 9701 已读");
+        assert_eq!(read_9701_after, 0, "失败路径不得留下孤儿已读记录");
     }
 }

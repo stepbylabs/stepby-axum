@@ -527,7 +527,9 @@ error:
   dict:
     type_not_found: 字典类型不存在
     type_exists: 字典类型已存在
+    type_conflict: 字典类型已被其他操作修改或删除，请刷新后重试
     data_not_found: 字典数据不存在
+    data_conflict: 字典数据已被其他操作修改或删除，请刷新后重试
     id_invalid: 字典 ID 不合法
     data_id_invalid: 字典数据 ID 不合法
     platform_row_forbidden: 平台级字典不允许租户操作
@@ -693,6 +695,7 @@ error:
     retry_params_unreadable_row: "发送记录 %{log_id} 的短信参数快照读不出来，该行已落终态失败；重投不会成功，需人工清理该行参数"
   notice:
     not_found: 通知公告不存在
+    conflict: 通知公告已被其他操作修改或删除，请刷新后重试
     id_invalid: 通知公告 ID 不合法
     user_email_query_failed: 查询用户邮箱失败
     notice_type_invalid: "notice_type 必须为 1(通知) 或 2(公告)，当前值: %{value}"

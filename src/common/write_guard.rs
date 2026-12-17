@@ -431,6 +431,64 @@ pub async fn acquire_config_write(
     .await
 }
 
+/// 通知公告生命周期/已读引用写闸（b572）：全局一把。
+///
+/// 立案：`sys_notice_read.notice_id` 逻辑引用 `sys_notice.notice_id`（删公告时级联清理已读）。
+/// `mark_read` / `mark_read_all` 先在事务外查公告存活与租户，再由另一条连接写已读记录；
+/// `delete_notice` 先在事务外查待删公告，再删除公告与已读记录。两侧无互斥时可交错：
+/// 读方查得公告存活 → 删方删公告并清已读并提交 → 读方插入已读记录，终态留下指向已删
+/// 公告的孤儿已读；同时 `edit_notice` / `delete_notice` 均无 CAS/行数校验，并发编辑覆盖、
+/// 并发双删重复写 DELETE 审计。公告增删改与已读标记均为低频用户/管理操作，全局一把闸
+/// 临界区只含一次读取/判定 + 单事务，不涉及按租户分片复杂度。
+pub fn notice_refs_key() -> String {
+    format!("{LOCK_PREFIX}notice:refs")
+}
+
+/// 通知公告写闸 TTL（b572）：只兜持锁方崩溃止损。
+pub const NOTICE_REFS_TTL_SECS: u64 = 60;
+
+/// 抢通知公告写闸（b572）：三档语义与 [`acquire_named_lock`] 同口径。
+pub async fn acquire_notice_refs(
+    store: &Arc<dyn SharedStore>,
+) -> Result<HeldLock<dyn SharedStore>, ServiceError> {
+    acquire_named_lock(
+        store,
+        &notice_refs_key(),
+        NOTICE_REFS_TTL_SECS,
+        "通知公告写操作",
+    )
+    .await
+}
+
+/// 字典类型-字典数据引用写闸（b572）：全局一把。
+///
+/// 立案：`sys_dict_data.dict_type` 按 `(tenant_id, dict_type)` 引用 `sys_dict_type`，
+/// 表间无外键；字典类型的增改删（含改码级联、删除级联软删）与字典数据的增改删分属多条
+/// 独立事务，读校验与写库之间没有共享互斥时可交错：新增/编辑数据先查得类型存活，类型
+/// 同时被删除或改码并提交，数据仍按旧 `dict_type` 落库成为孤儿；类型删除忽略重命名软删
+/// 的影响行数且重复删除会重复写 DELETE 审计；类型/数据编辑均为无条件 `update_conn`，
+/// 并发编辑互相覆盖。字典管理写均为低频后台操作，全局一把闸避免 `(tenant_id, dict_type)`
+/// 多键分片与改码跨键的锁序问题。
+pub fn dict_refs_key() -> String {
+    format!("{LOCK_PREFIX}dict:refs")
+}
+
+/// 字典管理写闸 TTL（b572）：只兜持锁方崩溃止损。
+pub const DICT_REFS_TTL_SECS: u64 = 60;
+
+/// 抢字典管理写闸（b572）：三档语义与 [`acquire_named_lock`] 同口径。
+pub async fn acquire_dict_refs(
+    store: &Arc<dyn SharedStore>,
+) -> Result<HeldLock<dyn SharedStore>, ServiceError> {
+    acquire_named_lock(
+        store,
+        &dict_refs_key(),
+        DICT_REFS_TTL_SECS,
+        "字典管理写操作",
+    )
+    .await
+}
+
 /// 消息渠道-模板引用写闸（b563）：全局一把。
 ///
 /// 立案：`sys_msg_channel` 与 `sys_msg_template` 通过 `channel_code` 字符串互相引用，
@@ -965,6 +1023,8 @@ mod tests {
             "acquire_alert_rule_refs",
             "acquire_rate_limit_config",
             "acquire_config_write",
+            "acquire_notice_refs",
+            "acquire_dict_refs",
         ] {
             let body = crate::common::prod_scan::fn_body(&text, &format!("pub async fn {fname}("))
                 .unwrap_or_else(|| panic!("{fname} 必须存在且花括号闭合"));
@@ -1065,6 +1125,31 @@ mod tests {
             rbac_bind_key(),
         ] {
             assert_ne!(key, other, "参数配置闸不得复用其它闸键: {other}");
+        }
+    }
+
+    /// b572：通知公告与字典管理写闸必须各自独立可读，不得与既有管理闸串键。
+    #[test]
+    fn notice_and_dict_refs_keys_are_distinct_and_readable() {
+        let notice_key = notice_refs_key();
+        let dict_key = dict_refs_key();
+        assert!(notice_key.starts_with("lock:") && notice_key.contains("notice"));
+        assert!(notice_key.contains("refs"), "键应可读: {notice_key}");
+        assert!(dict_key.starts_with("lock:") && dict_key.contains("dict"));
+        assert!(dict_key.contains("refs"), "键应可读: {dict_key}");
+        assert_ne!(notice_key, dict_key);
+        for other in [
+            config_write_key(),
+            alert_rule_refs_key(),
+            rate_limit_config_key(),
+            report_dataset_refs_key(),
+            report_config_refs_key(),
+            oauth_provider_refs_key(),
+            msg_channel_ref_key(),
+            rbac_bind_key(),
+        ] {
+            assert_ne!(notice_key, other, "公告闸不得复用其它闸键: {other}");
+            assert_ne!(dict_key, other, "字典闸不得复用其它闸键: {other}");
         }
     }
 }

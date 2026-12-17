@@ -91,6 +91,10 @@ impl SysDictDataRepository {
         SysDictData::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::DictCode.is_in(dict_codes))
+            // b572：只对存活行生效；调用方校验 rows_affected 以拦截并发双删重复审计。
+            .filter(crate::common::alive::del_flag_alive_condition(
+                Column::DelFlag,
+            ))
             .col_expr(
                 Column::UpdateTime,
                 crate::common::soft_delete_time::deleted_at_expr(),
@@ -111,17 +115,36 @@ impl SysDictDataRepository {
 
     /// 按 dict_code 查询未删除字典数据
     pub async fn find_active_by_id(&self, dict_code: i64) -> Result<Option<Model>, DbErr> {
+        self.find_active_by_id_conn(self.base.db(), dict_code).await
+    }
+
+    /// [`Self::find_active_by_id`] 的事务内版本（供 CAS 落空回读存活 / 成功回读）
+    pub async fn find_active_by_id_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        dict_code: i64,
+    ) -> Result<Option<Model>, DbErr> {
         SysDictData::find()
             .filter(Column::DictCode.eq(dict_code))
             .filter(crate::common::alive::del_flag_alive_condition(
                 Column::DelFlag,
             ))
-            .one(self.base.db())
+            .one(conn)
             .await
     }
 
     /// 按 dict_code 列表批量查询未删除字典数据（单次 SELECT，替代循环 N 次）
     pub async fn find_active_by_ids(&self, dict_codes: &[i64]) -> Result<Vec<Model>, DbErr> {
+        self.find_active_by_ids_conn(self.base.db(), dict_codes)
+            .await
+    }
+
+    /// [`Self::find_active_by_ids`] 的事务内版本（供删除事务内统一读取/校验）
+    pub async fn find_active_by_ids_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        dict_codes: &[i64],
+    ) -> Result<Vec<Model>, DbErr> {
         if dict_codes.is_empty() {
             return Ok(Vec::new());
         }
@@ -130,7 +153,7 @@ impl SysDictDataRepository {
             .filter(crate::common::alive::del_flag_alive_condition(
                 Column::DelFlag,
             ))
-            .all(self.base.db())
+            .all(conn)
             .await
     }
 

@@ -676,8 +676,10 @@ impl JobScheduler {
                         crate::service::sys_logininfor_service::SysLogininforService::new(
                             db.clone(),
                         );
-                    let notice_service =
-                        crate::service::sys_notice_service::SysNoticeService::new(db.clone());
+                    let notice_service = crate::service::sys_notice_service::SysNoticeService::new(
+                        db.clone(),
+                        store.clone(),
+                    );
 
                     // 查询最近 5 分钟的失败登录，按 IP 分组，count >= 5 视为异常
                     const WINDOW_MINUTES: i64 = crate::common::constants::LOGIN_ANOMALY_WINDOW_MINS;

@@ -96,14 +96,35 @@ impl SysNoticeRepository {
             .await
     }
 
+    /// 按 notice_id 查询通知公告（指定连接版：供事务内 CAS 落空回读存活）
+    pub async fn find_by_id_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        notice_id: i64,
+    ) -> Result<Option<Model>, DbErr> {
+        SysNotice::find()
+            .filter(Column::NoticeId.eq(notice_id))
+            .one(conn)
+            .await
+    }
+
     /// 按 notice_id 列表批量查询通知公告（单次 SELECT，替代循环 N 次）
     pub async fn find_by_ids(&self, notice_ids: &[i64]) -> Result<Vec<Model>, DbErr> {
+        self.find_by_ids_conn(self.base.db(), notice_ids).await
+    }
+
+    /// [`Self::find_by_ids`] 的事务内版本（供删除事务内统一读取/租户校验）
+    pub async fn find_by_ids_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        notice_ids: &[i64],
+    ) -> Result<Vec<Model>, DbErr> {
         if notice_ids.is_empty() {
             return Ok(Vec::new());
         }
         SysNotice::find()
             .filter(Column::NoticeId.is_in(notice_ids.to_vec()))
-            .all(self.base.db())
+            .all(conn)
             .await
     }
 
