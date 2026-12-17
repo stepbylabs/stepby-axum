@@ -693,27 +693,14 @@ impl ScimService {
         {
             return Err(ScimError::new(400, "userName 不可变更"));
         }
-        // b473：before 快照必须在 into() 消耗 `m` 之前取。
+        // b579：快照版本先固化；只构造显式列 ActiveModel，避免整行回写覆盖登录信息等旁路列。
+        let snapshot_update_time = m.update_time;
+        // b473：before 快照必须在消费 `m` 之前取。
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&m, "scim_user_put_before");
-        let mut am: sys_user::ActiveModel = m.into();
-        am.nick_name = Set(body
-            .pointer("/name/displayName")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string());
         let email = body.pointer("/emails/0/value").and_then(|v| v.as_str());
         // b347：PUT 全量语义写 email 前同样校验占用（与 PATCH / create 同口径）
         self.ensure_email_available(email, id).await?;
-        am.email = Set(email.map(str::to_string).filter(|s| !s.is_empty()));
-        am.status = Set(Some(
-            if body.get("active").and_then(|v| v.as_bool()).unwrap_or(true) {
-                "0"
-            } else {
-                "1"
-            }
-            .to_string(),
-        ));
         // v5-D12：PUT 同步 externalId（未提供时置空——全量语义）
         let put_ext = body
             .get("externalId")
@@ -722,20 +709,38 @@ impl ScimService {
             .filter(|s| !s.is_empty());
         // b71：PUT 侧补上 PATCH 同口径的长度 + 唯一性校验（原先完全裸写）
         self.ensure_external_id_available(put_ext, id).await?;
-        am.scim_external_id = Set(put_ext.map(str::to_string));
-        am.update_time = Set(Some(crate::common::datetime::now_naive()));
-        am.update_by = Set(Some("scim".to_string()));
+        let am = sys_user::ActiveModel {
+            nick_name: Set(body
+                .pointer("/name/displayName")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string()),
+            email: Set(email.map(str::to_string).filter(|s| !s.is_empty())),
+            status: Set(Some(
+                if body.get("active").and_then(|v| v.as_bool()).unwrap_or(true) {
+                    "0"
+                } else {
+                    "1"
+                }
+                .to_string(),
+            )),
+            scim_external_id: Set(put_ext.map(str::to_string)),
+            update_time: Set(Some(crate::common::datetime::now_naive())),
+            update_by: Set(Some("scim".to_string())),
+            ..Default::default()
+        };
         // b473：PUT 全量更新改 email/externalId/active = 改"这人的身份与能否登录"，
         // `sys_user` 台账 Governance 覆盖 UPDATE。
-        self.write_user_with_audit(
-            am,
-            id,
-            before_snapshot,
-            crate::service::sys_audit_change_service::ACTION_UPDATE,
-            "scim_user_put_after",
-        )
-        .await?;
-        let saved = self.find_active(id).await?;
+        let saved = self
+            .write_user_with_audit(
+                am,
+                id,
+                snapshot_update_time,
+                before_snapshot,
+                crate::service::sys_audit_change_service::ACTION_UPDATE,
+                "scim_user_put_after",
+            )
+            .await?;
         // b104：PUT 把 active 置 false ⇒ 停用，必须立即撤权（见 revoke_after_deactivation）
         if saved.status.as_deref() == Some("1") {
             self.revoke_after_deactivation(id).await?;
@@ -753,12 +758,41 @@ impl ScimService {
         &self,
         am: sys_user::ActiveModel,
         user_id: i64,
+        snapshot_update_time: Option<chrono::NaiveDateTime>,
         before: serde_json::Value,
         action: &str,
         after_site: &str,
-    ) -> Result<(), ScimError> {
+    ) -> Result<sys_user::Model, ScimError> {
         let txn = self.db().begin().await.map_err(scim_db_error)?;
-        let saved = am.update(&txn).await.map_err(scim_db_error)?;
+        // b579：SCIM PUT/PATCH/DELETE 与平台编辑/删除/导入共用 sys_user 快照 CAS；
+        // 条件 UPDATE 只在存活且 update_time 未被并发推进时命中，落败回 409/404。
+        let changed = crate::service::sys_user_service::update_user_if_snapshot_unchanged(
+            &txn,
+            user_id,
+            snapshot_update_time,
+            am,
+        )
+        .await
+        .map_err(scim_db_error)?;
+        if changed != 1 {
+            let miss = crate::service::sys_user_service::classify_user_write_miss(&txn, user_id)
+                .await
+                .map_err(scim_db_error)?;
+            return Err(match miss {
+                crate::service::sys_user_service::UserWriteMiss::Conflict => {
+                    ScimError::new(409, "用户信息已被其他操作修改，请刷新后重试")
+                }
+                crate::service::sys_user_service::UserWriteMiss::NotFound => {
+                    ScimError::new(404, "User not found")
+                }
+            });
+        }
+        let saved = sys_user::Entity::find_by_id(user_id)
+            .filter(crate::common::alive::user_alive_condition())
+            .one(&txn)
+            .await
+            .map_err(scim_db_error)?
+            .ok_or_else(|| ScimError::new(409, "用户信息已被其他操作修改，请刷新后重试"))?;
         let after = crate::common::audit_snapshot::snapshot_or_null(&saved, after_site);
         crate::service::sys_audit_change_service::record_change(
             &txn,
@@ -773,7 +807,7 @@ impl ScimService {
         .await
         .map_err(scim_db_error)?;
         txn.commit().await.map_err(scim_db_error)?;
-        Ok(())
+        Ok(saved)
     }
 
     /// PATCH /Users/{id}：局部更新（RFC 7644 §3.5.2）——仅支持 op=replace，
@@ -785,10 +819,14 @@ impl ScimService {
         base_url: &str,
     ) -> Result<ScimUser, ScimError> {
         let m = self.find_active(id).await?;
-        // b473：before 快照在 into() 之前取（PATCH 的 op 循环会改 am，但 m 是原文）。
+        // b579：快照版本先固化；PATCH 只写 Operations 实际触及的列 + 审计列。
+        let snapshot_update_time = m.update_time;
+        // b473：before 快照在构造 ActiveModel 之前取。
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&m, "scim_user_patch_before");
-        let mut am: sys_user::ActiveModel = m.into();
+        let mut am = sys_user::ActiveModel {
+            ..Default::default()
+        };
         let ops = body
             .get("Operations")
             .and_then(|v| v.as_array())
@@ -865,15 +903,16 @@ impl ScimService {
         am.update_time = Set(Some(crate::common::datetime::now_naive()));
         am.update_by = Set(Some("scim".to_string()));
         // b473：PATCH（尤其 active=false 的停用）改的是"能否登录"，必须与审计同事务。
-        self.write_user_with_audit(
-            am,
-            id,
-            before_snapshot,
-            crate::service::sys_audit_change_service::ACTION_UPDATE,
-            "scim_user_patch_after",
-        )
-        .await?;
-        let saved = self.find_active(id).await?;
+        let saved = self
+            .write_user_with_audit(
+                am,
+                id,
+                snapshot_update_time,
+                before_snapshot,
+                crate::service::sys_audit_change_service::ACTION_UPDATE,
+                "scim_user_patch_after",
+            )
+            .await?;
         // b104：PATCH 把 active 置 false ⇒ 停用，必须立即撤权。
         // 判据取**结果状态**而非"本次是否发生跃迁"：撤权失败时 status 已落库，
         // 若按跃迁判，IdP 重试同一 PATCH 会跳过撤权 ⇒ 永久不撤。
@@ -887,16 +926,21 @@ impl ScimService {
     /// RFC 7644 要求 204 No Content。
     pub async fn delete_user(&self, id: i64) -> Result<(), ScimError> {
         let m = self.find_active(id).await?;
+        // b579：快照版本先固化；deprovision 只写 status/update_* 三列。
+        let snapshot_update_time = m.update_time;
         // b473：deprovision 是"IdP 撤销了这个人的访问"，属治理动作。
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&m, "scim_user_delete_before");
-        let mut am: sys_user::ActiveModel = m.into();
-        am.status = Set(Some("1".to_string()));
-        am.update_time = Set(Some(crate::common::datetime::now_naive()));
-        am.update_by = Set(Some("scim".to_string()));
+        let am = sys_user::ActiveModel {
+            status: Set(Some("1".to_string())),
+            update_time: Set(Some(crate::common::datetime::now_naive())),
+            update_by: Set(Some("scim".to_string())),
+            ..Default::default()
+        };
         self.write_user_with_audit(
             am,
             id,
+            snapshot_update_time,
             before_snapshot,
             crate::service::sys_audit_change_service::ACTION_UPDATE,
             "scim_user_delete_after",
@@ -1185,5 +1229,59 @@ mod tests {
             svc.get_user(302, base).await.is_err(),
             "软删后 get 必须 404"
         );
+    }
+
+    /// b579：形状锁——SCIM 的 PUT/PATCH/DELETE 三条 sys_user 写路径必须传快照并走
+    /// `write_user_with_audit` 内的快照 CAS，不得回退到无条件的 `am.update(&txn)`。
+    #[test]
+    fn b579_scim_user_writes_use_snapshot_cas() {
+        let full = include_str!("scim_service.rs");
+        let prod = full.split("#[cfg(test)]").next().unwrap_or("");
+        assert!(
+            !prod.contains("am.update(&txn)"),
+            "SCIM 用户写不得回退到无条件 ActiveModelTrait::update"
+        );
+        assert_eq!(
+            prod.matches("let snapshot_update_time = m.update_time;")
+                .count(),
+            3,
+            "PUT/PATCH/DELETE 三条路径都要固化快照版本"
+        );
+        assert!(
+            !prod.contains("let mut am: sys_user::ActiveModel = m.into()"),
+            "SCIM PUT/PATCH 不得把整行 Model 转 ActiveModel 回写，会覆盖登录信息等旁路列"
+        );
+        for sig in [
+            "pub async fn put_user(",
+            "pub async fn patch_user(",
+            "pub async fn delete_user(",
+        ] {
+            let start = prod.find(sig).unwrap_or_else(|| panic!("找不到 {sig}"));
+            let rest = &prod[start..];
+            let end = rest[1..]
+                .find("\n    pub async fn ")
+                .map(|idx| idx + 1)
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            assert!(
+                body.contains("snapshot_update_time"),
+                "{sig} 必须传快照版本"
+            );
+            assert!(
+                body.contains("write_user_with_audit("),
+                "{sig} 必须走统一写+审计出口"
+            );
+        }
+        let helper_start = prod
+            .find("async fn write_user_with_audit(")
+            .expect("缺少统一 SCIM 写出口");
+        let rest = &prod[helper_start..];
+        let helper_end = rest[1..]
+            .find("\n    async fn ")
+            .map(|idx| idx + 1)
+            .unwrap_or(rest.len());
+        let helper = &rest[..helper_end];
+        assert!(helper.contains("update_user_if_snapshot_unchanged("));
+        assert!(helper.contains("classify_user_write_miss("));
     }
 }

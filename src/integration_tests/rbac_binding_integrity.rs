@@ -273,7 +273,7 @@ fn violations(src: &str, sig: &str, gate_token: &str, write_anchor: &str) -> Vec
 fn every_binding_writer_holds_the_gate_before_db_access() {
     let root = env!("CARGO_MANIFEST_DIR");
     // (文件, 入口签名, 抢闸写法, 写锚点)
-    let cases: [(&str, &str, &str, &str); 23] = [
+    let cases: [(&str, &str, &str, &str); 27] = [
         (
             "src/service/sys_user_service.rs",
             "pub async fn add_user(",
@@ -422,6 +422,32 @@ fn every_binding_writer_holds_the_gate_before_db_access() {
         (
             "src/service/sys_dept_service.rs",
             "pub async fn delete_dept(",
+            "acquire_rbac_bind",
+            "transaction::<",
+        ),
+        // b579：用户删除会物理清理 sys_user_role / sys_user_post / sys_user_dept，
+        // 与授权写同域；单删与批量删除都必须在 RBAC 写闸内重读/校验/落库。
+        (
+            "src/service/sys_user_service.rs",
+            "pub async fn delete_user(",
+            "acquire_rbac_bind",
+            "transaction::<",
+        ),
+        (
+            "src/service/sys_user_service.rs",
+            "pub async fn delete_users(",
+            "acquire_rbac_bind",
+            "transaction::<",
+        ),
+        (
+            "src/service/sys_user_service.rs",
+            "pub async fn reset_user_pwd(",
+            "acquire_rbac_bind",
+            "transaction::<",
+        ),
+        (
+            "src/service/sys_user_service.rs",
+            "pub async fn update_user_status(",
             "acquire_rbac_bind",
             "transaction::<",
         ),

@@ -519,7 +519,7 @@ mod tests {
         let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src/service/sys_user_service.rs");
         let text = std::fs::read_to_string(&file).expect("读源码");
-        let needle = "am.pwd_update_time = Set(Some(crate::common::datetime::now_naive()));";
+        let needle = "pwd_update_time: Set(Some(now)),";
         let count = text.matches(needle).count();
         assert!(
             count >= 2,
@@ -532,7 +532,7 @@ mod tests {
         );
         // 摘掉登记后，个人改密站点所在窗口必须不再含 pwd_update_time（判据据此才会点名）
         let anchor = mutated
-            .find("am.must_change_pwd = Set(Some(\"0\".to_string()));")
+            .find("must_change_pwd: Set(Some(\"0\".to_string())),")
             .expect("个人改密站点必须存在");
         let lo = anchor.saturating_sub(400);
         assert!(

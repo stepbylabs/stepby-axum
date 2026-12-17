@@ -11,8 +11,8 @@ use futures::future::FutureExt;
 use garde::Validate;
 use regex::Regex;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, Statement,
-    TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, NotSet, QueryFilter, Set,
+    Statement, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -1627,26 +1627,40 @@ impl SysUserService {
             return Ok(());
         }
 
+        let existing_update_time = existing.update_time;
         let now = crate::common::datetime::now_naive();
-        let mut am: SysUserActiveModel = existing.into();
-        if let Some(ref nick) = dto.nick_name {
-            am.nick_name = Set(nick.clone());
+        // b579：显式列 + update_time 快照 CAS；并发编辑/删除先提交时落败，绝不静默覆盖
+        // 对方刚写入的字段；只在存活行上落笔，避免改写并发软删行。
+        let user_am = SysUserActiveModel {
+            nick_name: dto
+                .nick_name
+                .as_ref()
+                .map(|nick| Set(nick.clone()))
+                .unwrap_or(NotSet),
+            email: dto
+                .email
+                .as_ref()
+                .map(|email| Set(Some(email.clone())))
+                .unwrap_or(NotSet),
+            phonenumber: phone_target
+                .as_ref()
+                .map(|value| Set(value.clone()))
+                .unwrap_or(NotSet),
+            country_code: region_target
+                .as_ref()
+                .map(|value| Set(value.clone()))
+                .unwrap_or(NotSet),
+            sex: normalized_sex.map(|sex| Set(Some(sex))).unwrap_or(NotSet),
+            update_by: Set(Some(user_id.to_string())),
+            update_time: Set(Some(now)),
+            ..Default::default()
+        };
+        let changed =
+            update_user_if_snapshot_unchanged(self.db(), user_id, existing_update_time, user_am)
+                .await?;
+        if changed != 1 {
+            return Err(user_write_miss_error(self.db(), user_id, false).await?);
         }
-        if let Some(ref email) = dto.email {
-            am.email = Set(Some(email.clone()));
-        }
-        if let Some(v) = &phone_target {
-            am.phonenumber = Set(v.clone());
-        }
-        if let Some(v) = &region_target {
-            am.country_code = Set(v.clone());
-        }
-        if let Some(sex) = normalized_sex {
-            am.sex = Set(Some(sex));
-        }
-        am.update_by = Set(Some(user_id.to_string()));
-        am.update_time = Set(Some(now));
-        self.user_repo.update(am).await?;
 
         Ok(())
     }
@@ -2416,7 +2430,8 @@ impl SysUserService {
             .await?;
         self.ensure_posts_tenant_allowed(operator_tid, dto.post_ids.as_deref())
             .await?;
-        // 审计合规域：变更前快照（必须在 existing 被 move 进事务闭包之前计算）
+        // 审计合规域：变更前快照（显式列构建不消费 existing，快照仍以读取时为准）
+        let existing_update_time = existing.update_time;
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&existing, "edit_user");
         // b342：status 与独立入口 `update_user_status` 共享，只有"真的改了"才写。
@@ -2426,68 +2441,99 @@ impl SysUserService {
         let status_edited = normalized_status
             .as_deref()
             .is_some_and(|s| Some(s) != existing.status.as_deref());
-        let user_repo = self.user_repo.clone();
+        // b579：显式列 + update_time 快照 CAS；未提交字段保持 NotSet，不借旧快照回写。
+        let now = crate::common::datetime::now_naive();
+        let user_am = SysUserActiveModel {
+            dept_id: match dto.dept_id {
+                Some(dept_id) => Set(Some(dept_id)),
+                None => NotSet,
+            },
+            tenant_id: if dto.dept_id.is_some() {
+                Set(new_tenant_id)
+            } else {
+                NotSet
+            },
+            nick_name: dto
+                .nick_name
+                .as_ref()
+                .map(|nick| Set(nick.clone()))
+                .unwrap_or(NotSet),
+            email: dto
+                .email
+                .as_ref()
+                .map(|email| Set(Some(email.clone())))
+                .unwrap_or(NotSet),
+            phonenumber: match &phone_update {
+                PhoneUpdate::Absent => NotSet,
+                PhoneUpdate::Clear => Set(None),
+                PhoneUpdate::Set { national, .. } => Set(Some(national.clone())),
+            },
+            country_code: match &phone_update {
+                PhoneUpdate::Absent => NotSet,
+                PhoneUpdate::Clear => Set(None),
+                PhoneUpdate::Set { region, .. } => Set(Some(region.clone())),
+            },
+            sex: normalized_sex
+                .as_ref()
+                .map(|sex| Set(Some(sex.clone())))
+                .unwrap_or(NotSet),
+            status: if status_edited {
+                normalized_status
+                    .as_ref()
+                    .map(|status| Set(Some(status.clone())))
+                    .unwrap_or(NotSet)
+            } else {
+                NotSet
+            },
+            remark: dto
+                .remark
+                .as_ref()
+                .map(|remark| Set(Some(remark.clone())))
+                .unwrap_or(NotSet),
+            update_by: Set(Some(operator.to_string())),
+            update_time: Set(Some(now)),
+            ..Default::default()
+        };
         let user_role_repo = self.user_role_repo.clone();
         let user_post_repo = self.user_post_repo.clone();
+        let user_dept_repo = self.user_dept_repo.clone();
+        let user_id = dto.user_id;
+        let role_ids_for_tx = granted_role_ids.clone();
+        let post_ids_for_tx = dto.post_ids.clone();
+        let dept_ids_for_tx = dto.dept_ids.clone().map(|ids| match dto.dept_id {
+            // 兼职部门：排除与主部门重复项
+            Some(main) => ids.into_iter().filter(|d| *d != main).collect::<Vec<_>>(),
+            None => ids,
+        });
+        let operator_owned = operator.to_string();
         let result = self
             .db()
-            .transaction::<_, SysUserModel, sea_orm::DbErr>(|txn| {
-                let now = crate::common::datetime::now_naive();
-                let mut am: SysUserActiveModel = existing.into();
-                // 多租户 Phase 2：主部门变更时 tenant_id 联动重算（闭包外已算好）
-                if let Some(dept_id) = dto.dept_id {
-                    am.dept_id = Set(Some(dept_id));
-                    am.tenant_id = Set(new_tenant_id);
-                }
-                if let Some(ref nick) = dto.nick_name {
-                    am.nick_name = Set(nick.clone());
-                }
-                if let Some(ref email) = dto.email {
-                    am.email = Set(Some(email.clone()));
-                }
-                // b430：三态显式落地。`Clear` 必须**真的写 NULL**，否则「清空号码」在库里没有任何痕迹
-                match &phone_update {
-                    PhoneUpdate::Absent => {}
-                    PhoneUpdate::Clear => {
-                        am.phonenumber = Set(None);
-                        am.country_code = Set(None);
-                    }
-                    PhoneUpdate::Set { national, region } => {
-                        am.phonenumber = Set(Some(national.clone()));
-                        am.country_code = Set(Some(region.clone()));
-                    }
-                }
-                if let Some(sex) = normalized_sex.clone() {
-                    am.sex = Set(Some(sex));
-                }
-                if let Some(status) = normalized_status.clone()
-                    && status_edited
-                {
-                    am.status = Set(Some(status));
-                }
-                if let Some(ref remark) = dto.remark {
-                    am.remark = Set(Some(remark.clone()));
-                }
-                am.update_by = Set(Some(operator.to_string()));
-                am.update_time = Set(Some(now));
-
-                let role_ids = granted_role_ids.clone();
-                let post_ids = dto.post_ids.clone();
-                let dept_ids = dto.dept_ids.clone().map(|ids| {
-                    // 兼职部门：排除与主部门重复项
-                    match dto.dept_id {
-                        Some(main) => ids.into_iter().filter(|d| *d != main).collect::<Vec<_>>(),
-                        None => ids,
-                    }
-                });
-                let user_dept_repo = self.user_dept_repo.clone();
-                let user_id = dto.user_id;
-                // 审计留痕块为 boxed()（需 'static），operator 为 &str 引用生命周期不足，
-                // 克隆为 owned String 移入 async move 块
-                let operator_owned = operator.to_string();
+            .transaction::<_, SysUserModel, ServiceError>(|txn| {
+                let user_am = user_am.clone();
+                let before_snapshot = before_snapshot.clone();
+                let role_ids = role_ids_for_tx.clone();
+                let post_ids = post_ids_for_tx.clone();
+                let dept_ids = dept_ids_for_tx.clone();
+                let operator_owned = operator_owned.clone();
                 async move {
-                    // 1. 更新 sys_user（通过 Repository）
-                    let updated = user_repo.base().update_conn(txn, am).await?;
+                    // 1. 更新 sys_user：快照 CAS + 存活过滤，落败在事务内重读裁决 409/404
+                    let changed = update_user_if_snapshot_unchanged(
+                        txn,
+                        user_id,
+                        existing_update_time,
+                        user_am,
+                    )
+                    .await?;
+                    if changed != 1 {
+                        return Err(user_write_miss_error(txn, user_id, false).await?);
+                    }
+                    let updated = crate::entity::sys_user::Entity::find_by_id(user_id)
+                        .filter(crate::common::alive::user_alive_condition())
+                        .one(txn)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::conflict(&crate::tr!("error.user.conflict"))
+                        })?;
 
                     // 2. 若 role_ids 为 Some（非 None），重分配角色（幂等抢占式插入）
                     if let Some(ids) = role_ids {
@@ -2558,7 +2604,14 @@ impl SysUserService {
                 }
                 .boxed()
             })
-            .await?;
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!(user_id, error = %db_err, "编辑用户事务连接错误");
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })?;
         // 用户角色绑定变更时，失效该用户的权限缓存
         if dto.role_ids.is_some() {
             self.invalidate_perm_cache(dto.user_id).await;
@@ -2602,6 +2655,9 @@ impl SysUserService {
                 "error.user.admin_delete_forbidden"
             )));
         }
+        // b579：删除会物理清理 sys_user_role / sys_user_post / sys_user_dept，与 RBAC 关联写
+        // 共用 rbac_bind 闸；抢闸后重读目标并做越权校验，避免授权与删除交错留下孤儿关联。
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
 
         let existing = self
             .user_repo
@@ -2635,23 +2691,36 @@ impl SysUserService {
             .as_deref()
             .map(|ext| crate::common::soft_delete_key::freed_key(ext, user_id, 255));
 
-        // 审计合规域：变更前快照（必须在 existing 被 move 进事务闭包之前计算）
+        // 审计合规域：变更前快照（显式列构建不消费 existing）
+        let existing_update_time = existing.update_time;
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&existing, "delete_user");
-        let user_repo = self.user_repo.clone();
         self.db()
-            .transaction::<_, (), sea_orm::DbErr>(|txn| {
+            .transaction::<_, (), ServiceError>(|txn| {
                 async move {
-                    // 1. 软删除 sys_user（通过 Repository）
-                    let mut am: SysUserActiveModel = existing.into();
-                    am.del_flag = Set(Some("2".to_string()));
-                    am.user_name = Set(deleted_user_name);
-                    // b456：软删落删除时刻（回收站/到期清理的唯一依据）
-                    am.update_time = Set(Some(crate::common::datetime::now_naive()));
-                    if let Some(ext) = deleted_scim_external_id {
-                        am.scim_external_id = Set(Some(ext));
+                    // 1. 软删除 sys_user：显式列 + 快照 CAS + 存活过滤；
+                    //    并发编辑/重复删除先提交时落败，在事务内重读裁决 409/404。
+                    let user_am = SysUserActiveModel {
+                        del_flag: Set(Some("2".to_string())),
+                        user_name: Set(deleted_user_name),
+                        // b456：软删落删除时刻（回收站/到期清理的唯一依据）
+                        update_time: Set(Some(crate::common::datetime::now_naive())),
+                        scim_external_id: match deleted_scim_external_id {
+                            Some(ext) => Set(Some(ext)),
+                            None => NotSet,
+                        },
+                        ..Default::default()
+                    };
+                    let changed = update_user_if_snapshot_unchanged(
+                        txn,
+                        user_id,
+                        existing_update_time,
+                        user_am,
+                    )
+                    .await?;
+                    if changed != 1 {
+                        return Err(user_write_miss_error(txn, user_id, false).await?);
                     }
-                    user_repo.base().update_conn(txn, am).await?;
 
                     // 1.5 审计合规域：DELETE 变更留痕（同事务提交/回滚，失败令业务一并回滚；
                     //     after 传 None 表示行已删除；敏感列 password 由内部统一打码）
@@ -2686,7 +2755,14 @@ impl SysUserService {
                 }
                 .boxed()
             })
-            .await?;
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!(user_id, error = %db_err, "删除用户事务连接错误");
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })?;
         // 用户删除后失效其权限缓存（清理缓存条目）
         self.invalidate_perm_cache(user_id).await;
 
@@ -2791,15 +2867,22 @@ impl SysUserService {
         // b131：重复 id 是合法的幂等入参（前端重复拼参 / 脚本重试），归一到存在性
         // 校验之前——否则第二轮循环读到上一轮刚软删的行，整批 404 + 零删除。
         let user_ids = crate::common::batch_ids::dedupe_preserving_order(&user_ids);
-        self.validate_delete_targets(&user_ids, operator_user_id, operator_tid)
-            .await?;
 
-        // 单个 ID 直接走 delete_user（保持原有事务行为，避免嵌套事务开销）
+        // 单个 ID 直接走 delete_user（保持原有事务行为，避免嵌套事务开销；
+        // delete_user 自行抢 RBAC 写闸并完成校验/删除）。预校验先跑一次以保留
+        // 单条路径「not_found: {id}」错误文案与撤权前快速失败语义。
         if user_ids.len() == 1 {
+            self.validate_delete_targets(&user_ids, operator_user_id, operator_tid)
+                .await?;
             return self
                 .delete_user(user_ids[0], operator_user_id, operator_tid)
                 .await;
         }
+        // b579：批量路径同样在 RBAC 写闸内重新校验并写入，避免 handler 预检之后
+        // 角色/归属被并发改动，也避免与角色绑定写入交错留下孤儿关联。
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+        self.validate_delete_targets(&user_ids, operator_user_id, operator_tid)
+            .await?;
 
         // 批量删除：单个事务包装所有操作
         // b273：关联清理已合并为 is_in 批删（直接走实体 delete_many），不再需要
@@ -2860,9 +2943,32 @@ impl SysUserService {
                         .as_deref()
                         .map(|ext| crate::common::soft_delete_key::freed_key(ext, user_id, 255));
 
-                    // 4. 审计合规域：DELETE 变更留痕（b131 批量路径补齐——与 delete_user
+                    // 4. 软删除 sys_user：显式列 + 快照 CAS + 存活过滤；任一行落败即整批回滚。
+                    let user_am = SysUserActiveModel {
+                        del_flag: Set(Some("2".to_string())),
+                        user_name: Set(deleted_user_name),
+                        // b456：软删落删除时刻（回收站/到期清理的唯一依据）
+                        update_time: Set(Some(crate::common::datetime::now_naive())),
+                        scim_external_id: match deleted_scim_external_id {
+                            Some(ext) => Set(Some(ext)),
+                            None => NotSet,
+                        },
+                        ..Default::default()
+                    };
+                    let changed = update_user_if_snapshot_unchanged(
+                        txn,
+                        user_id,
+                        existing.update_time,
+                        user_am,
+                    )
+                    .await?;
+                    if changed != 1 {
+                        return Err(user_write_miss_error(txn, user_id, true).await?);
+                    }
+
+                    // 5. 审计合规域：DELETE 变更留痕（b131 批量路径补齐——与 delete_user
                     //    单条路径同口径，同事务提交/回滚；操作人 ID 由回查补用户名）。
-                    //    必须先于 existing 被 move 进 ActiveModel。
+                    //    排在 CAS 命中之后，落败分支不会留下不实审计（事务回滚亦兜底）。
                     crate::service::sys_audit_change_service::audit_delete(
                         txn,
                         "sys_user",
@@ -2872,17 +2978,6 @@ impl SysUserService {
                         None,
                     )
                     .await?;
-
-                    // 5. 软删除 sys_user
-                    let mut am: SysUserActiveModel = existing.into();
-                    am.del_flag = Set(Some("2".to_string()));
-                    am.user_name = Set(deleted_user_name);
-                    // b456：软删落删除时刻（回收站/到期清理的唯一依据）
-                    am.update_time = Set(Some(crate::common::datetime::now_naive()));
-                    if let Some(ext) = deleted_scim_external_id {
-                        am.scim_external_id = Set(Some(ext));
-                    }
-                    user_repo.base().update_conn(txn, am).await?;
                 }
 
                 // 6. 私有数据清理（b400：与单条删除共用 `user_private_data::purge`
@@ -2947,10 +3042,6 @@ impl SysUserService {
             )));
         }
 
-        // 垂直越权校验（REGRESS-002）
-        self.check_vertical_auth_by_user_id(operator_user_id, dto.user_id)
-            .await?;
-
         // Argon2 hash 是 CPU 密集型同步操作，用 spawn_blocking 包裹避免阻塞 Tokio runtime（P0-31）
         let password_for_hash = dto.password.clone();
         let hashed = tokio::task::spawn_blocking(move || encrypt_password(&password_for_hash))
@@ -2959,29 +3050,58 @@ impl SysUserService {
                 tracing::error!("密码加密 spawn_blocking 失败: {}", e);
                 ServiceError::internal(&crate::tr!("error.common.password_encrypt_failed"))
             })??;
-        // b416：清零锁定计数需要用户名；`existing` 随后要整体转成 ActiveModel（不可再借用）。
+        // b579：垂直越权判定依赖角色绑定，与 assign_user_roles 共用 rbac_bind 闸；
+        // 抢闸放在昂贵哈希之后、角色校验之前，避免持闸做 CPU 密集计算。
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+        // 垂直越权校验（REGRESS-002）
+        self.check_vertical_auth_by_user_id(operator_user_id, dto.user_id)
+            .await?;
+
+        // b416：清零锁定计数需要用户名。
         let target_user_name = existing.user_name.clone();
+        let existing_update_time = existing.update_time;
         // b473：管理员重置口令 = 下发新凭据 = 「改谁能登录」，`sys_user` 台账
-        // Governance 覆盖 UPDATE，而此前本入口零 audit。before 快照在 into() 前克隆，
-        // 且**不含口令明文**（record_change 内部对敏感列统一打码）。
+        // Governance 覆盖 UPDATE，而此前本入口零 audit。快照不含口令明文
+        //（record_change 内部对敏感列统一打码）。
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&existing, "reset_user_pwd_before");
-        let mut am: SysUserActiveModel = existing.into();
-        am.password = Set(Some(hashed));
-        // 批八十四 项 A：管理员重置 = 新口令交付给"下一个知道它的人"，口令年龄归零重算
-        am.pwd_update_time = Set(Some(crate::common::datetime::now_naive()));
-        // B4（m20261004_000003）：管理员重置密码 = 下发新初始密码，
-        // 标志置回 '1'（用户下次登录被强制改密——开关开启时）
-        am.must_change_pwd = Set(Some("1".to_string()));
+        let now = crate::common::datetime::now_naive();
+        // b579：显式列 + update_time 快照 CAS；并发重置/改密/删除先提交时落败。
+        let user_am = SysUserActiveModel {
+            password: Set(Some(hashed)),
+            // 批八十四 项 A：管理员重置 = 新口令交付给"下一个知道它的人"，口令年龄归零重算
+            pwd_update_time: Set(Some(now)),
+            // B4（m20261004_000003）：管理员重置密码 = 下发新初始密码，
+            // 标志置回 '1'（用户下次登录被强制改密——开关开启时）
+            must_change_pwd: Set(Some("1".to_string())),
+            update_time: Set(Some(now)),
+            ..Default::default()
+        };
         let operator_owned = operator.to_string();
+        let user_id = dto.user_id;
         self.db()
-            .transaction::<_, SysUserModel, sea_orm::DbErr>(|txn| {
-                let am = am.clone();
+            .transaction::<_, SysUserModel, ServiceError>(|txn| {
+                let user_am = user_am.clone();
                 let before_snapshot = before_snapshot.clone();
                 let operator_owned = operator_owned.clone();
                 async move {
-                    use sea_orm::ActiveModelTrait as _;
-                    let saved = am.update(txn).await?;
+                    let changed = update_user_if_snapshot_unchanged(
+                        txn,
+                        user_id,
+                        existing_update_time,
+                        user_am,
+                    )
+                    .await?;
+                    if changed != 1 {
+                        return Err(user_write_miss_error(txn, user_id, false).await?);
+                    }
+                    let saved = crate::entity::sys_user::Entity::find_by_id(user_id)
+                        .filter(crate::common::alive::user_alive_condition())
+                        .one(txn)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::conflict(&crate::tr!("error.user.conflict"))
+                        })?;
                     let after = crate::common::audit_snapshot::snapshot_or_null(
                         &saved,
                         "reset_user_pwd_after",
@@ -3005,7 +3125,14 @@ impl SysUserService {
                 }
                 .boxed()
             })
-            .await?;
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!(user_id, error = %db_err, "重置用户密码事务连接错误");
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })?;
 
         // b416：管理员重置口令 = 该账号已换新凭据，针对**旧口令**的失败锁定不再有任何
         // 意义。此前这条路径不清计数：管理员把新口令交给用户，用户登录仍被
@@ -3087,14 +3214,26 @@ impl SysUserService {
                 tracing::error!("密码加密 spawn_blocking 失败: {}", e);
                 ServiceError::internal(&crate::tr!("error.common.password_encrypt_failed"))
             })??;
-        let mut am: SysUserActiveModel = existing.into();
-        am.password = Set(Some(hashed));
-        // 批八十四 项 A：用户自设新口令 ⇒ 口令年龄从此刻起算
-        am.pwd_update_time = Set(Some(crate::common::datetime::now_naive()));
-        // B4（m20261004_000003）：个人改密成功即清除强制首登改密标志
-        // （所有个人改密路径统一经由本函数，标志自然收敛）
-        am.must_change_pwd = Set(Some("0".to_string()));
-        self.user_repo.update(am).await?;
+        let existing_update_time = existing.update_time;
+        let now = crate::common::datetime::now_naive();
+        // b579：显式列 + update_time 快照 CAS；等待验密/哈希期间若发生管理员重置或
+        // 并发改密，陈旧提交必须落败，不能把新口令盖回旧口令的升级哈希。
+        let user_am = SysUserActiveModel {
+            password: Set(Some(hashed)),
+            // 批八十四 项 A：用户自设新口令 ⇒ 口令年龄从此刻起算
+            pwd_update_time: Set(Some(now)),
+            // B4（m20261004_000003）：个人改密成功即清除强制首登改密标志
+            // （所有个人改密路径统一经由本函数，标志自然收敛）
+            must_change_pwd: Set(Some("0".to_string())),
+            update_time: Set(Some(now)),
+            ..Default::default()
+        };
+        let changed =
+            update_user_if_snapshot_unchanged(self.db(), user_id, existing_update_time, user_am)
+                .await?;
+        if changed != 1 {
+            return Err(user_write_miss_error(self.db(), user_id, false).await?);
+        }
 
         Ok(())
     }
@@ -3143,6 +3282,9 @@ impl SysUserService {
                 "error.common.forbidden"
             )));
         }
+        // b579：垂直越权判定依赖角色绑定，与 assign_user_roles 共用 rbac_bind 闸；
+        // 抢闸后重算角色层级，避免校验与落库之间角色被并发改写。
+        let _rbac_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
 
         // 垂直越权校验（REGRESS-002）
         self.check_vertical_auth_by_user_id(operator_user_id, user_id)
@@ -3151,23 +3293,43 @@ impl SysUserService {
         let now = crate::common::datetime::now_naive();
         // b416：停用分支要在 `existing` 被移走前留下用户名（锁定计数按用户名分键）。
         let target_user_name = existing.user_name.clone();
+        let existing_update_time = existing.update_time;
         // b473：启停 = 「改谁能登录」，`sys_user` 台账登记为 Governance，
         // 而此前本入口的 status 变更**零 audit**（与 edit_user 那条路径不对称）。
-        // 快照必须在 into() 消耗前克隆——否则 after 只有 ActiveModel 缺列。
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&existing, "update_user_status_before");
-        let mut am: SysUserActiveModel = existing.into();
-        am.status = Set(Some(status.to_string()));
-        am.update_by = Set(Some(operator.to_string()));
-        am.update_time = Set(Some(now));
+        // b579：显式列 + update_time 快照 CAS；并发编辑/启停/删除先提交时落败。
+        let user_am = SysUserActiveModel {
+            status: Set(Some(status.to_string())),
+            update_by: Set(Some(operator.to_string())),
+            update_time: Set(Some(now)),
+            ..Default::default()
+        };
+        let operator_owned = operator.to_string();
         let _applied: SysUserModel = self
             .db()
-            .transaction::<_, SysUserModel, sea_orm::DbErr>(|txn| {
+            .transaction::<_, SysUserModel, ServiceError>(|txn| {
+                let user_am = user_am.clone();
                 let before_snapshot = before_snapshot.clone();
-                let operator_owned = operator.to_string();
+                let operator_owned = operator_owned.clone();
                 async move {
-                    use sea_orm::ActiveModelTrait as _;
-                    let saved = am.update(txn).await?;
+                    let changed = update_user_if_snapshot_unchanged(
+                        txn,
+                        user_id,
+                        existing_update_time,
+                        user_am,
+                    )
+                    .await?;
+                    if changed != 1 {
+                        return Err(user_write_miss_error(txn, user_id, false).await?);
+                    }
+                    let saved = crate::entity::sys_user::Entity::find_by_id(user_id)
+                        .filter(crate::common::alive::user_alive_condition())
+                        .one(txn)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::conflict(&crate::tr!("error.user.conflict"))
+                        })?;
                     // 审计与业务写同事务：留痕失败 ⇒ 整笔回滚，不留"状态已改但无痕"。
                     let after = crate::common::audit_snapshot::snapshot_or_null(
                         &saved,
@@ -3192,7 +3354,14 @@ impl SysUserService {
                 }
                 .boxed()
             })
-            .await?;
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Transaction(se) => se,
+                sea_orm::TransactionError::Connection(db_err) => {
+                    tracing::error!(user_id, error = %db_err, "启停用户事务连接错误");
+                    ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                }
+            })?;
 
         // b104：停用即撤权（`pwd_ver` 递增 + SSO 令牌全量吊销，单一出口），放在服务层
         // 而不是 handler —— 这是**所有**调用方都必须满足的授权边界（auth 中间件不查
@@ -3431,12 +3600,26 @@ impl SysUserService {
             .find_by_id(user_id)
             .await?
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.user.not_found")))?;
-        let mut am: SysUserActiveModel = existing.into();
-        am.password = Set(Some(new_hashed.to_string()));
+        if existing.del_flag.as_deref() == Some("2") {
+            return Err(ServiceError::not_found(&crate::tr!("error.user.not_found")));
+        }
+        let existing_update_time = existing.update_time;
+        // b579：显式列 + 快照 CAS；等待登录验密期间若用户改密/被删除，陈旧哈希升级
+        // 必须落败（否则会把新口令覆盖成旧口令的升级哈希）。
         // 批八十四 项 A：**刻意不**刷新 pwd_update_time——本函数只在登录时把 MD5 哈希
         // 原地升级成 Argon2，用户输入的口令一个字没变。在这里刷新等于"登录一次就把
         // 过期时钟归零"，有效期对老用户永久失效。豁免由 pwd_policy 的写站点锁按函数名登记。
-        self.user_repo.update(am).await?;
+        let user_am = SysUserActiveModel {
+            password: Set(Some(new_hashed.to_string())),
+            update_time: Set(Some(crate::common::datetime::now_naive())),
+            ..Default::default()
+        };
+        let changed =
+            update_user_if_snapshot_unchanged(self.db(), user_id, existing_update_time, user_am)
+                .await?;
+        if changed != 1 {
+            return Err(user_write_miss_error(self.db(), user_id, false).await?);
+        }
         Ok(())
     }
 
@@ -3454,11 +3637,25 @@ impl SysUserService {
             .find_by_id(user_id)
             .await?
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.user.not_found")))?;
+        if existing.del_flag.as_deref() == Some("2") {
+            return Err(ServiceError::not_found(&crate::tr!("error.user.not_found")));
+        }
         // P2 修复: 保存旧 avatar 路径，供 handler 删除旧文件，避免文件系统泄漏
         let old_avatar = existing.avatar.clone();
-        let mut am: SysUserActiveModel = existing.into();
-        am.avatar = Set(Some(avatar_path.to_string()));
-        self.user_repo.update(am).await?;
+        let existing_update_time = existing.update_time;
+        // b579：显式列 + 快照 CAS；并发头像上传/资料编辑先提交时落败，
+        // 避免用旧快照覆盖并发变更或改写已删用户。
+        let user_am = SysUserActiveModel {
+            avatar: Set(Some(avatar_path.to_string())),
+            update_time: Set(Some(crate::common::datetime::now_naive())),
+            ..Default::default()
+        };
+        let changed =
+            update_user_if_snapshot_unchanged(self.db(), user_id, existing_update_time, user_am)
+                .await?;
+        if changed != 1 {
+            return Err(user_write_miss_error(self.db(), user_id, false).await?);
+        }
         Ok(old_avatar)
     }
 
@@ -3709,7 +3906,7 @@ impl SysUserService {
             status: String,
         }
         let mut to_insert: Vec<PendingInsert> = Vec::new();
-        let mut to_update: Vec<(i64, PendingInsert)> = Vec::new();
+        let mut to_update: Vec<(i64, Option<chrono::NaiveDateTime>, PendingInsert)> = Vec::new();
         let mut seen_login: HashSet<String> = HashSet::new();
         let mut seen_email: HashSet<String> = HashSet::new();
 
@@ -3893,7 +4090,7 @@ impl SysUserService {
                             }
                         }
                     }
-                    to_update.push((existing.user_id, pending));
+                    to_update.push((existing.user_id, existing.update_time, pending));
                 } else {
                     error_list.push(ImportErrorItem {
                         row_num: row.row_num,
@@ -3906,13 +4103,6 @@ impl SysUserService {
         }
 
         // 阶段 4：事务内批量写入（插入新用户 + 更新已存在用户资料）
-        // b104：`update_support=true` 的更新分支会按行写入 status，**停用行必须在提交后撤权**
-        // （新插入的用户没有既有会话，无需撤权）。先把待撤权集合在事务外算好。
-        let deactivated_user_ids: Vec<i64> = to_update
-            .iter()
-            .filter(|(_, p)| p.status == "1")
-            .map(|(id, _)| *id)
-            .collect();
         // 密码 hash 为 CPU 密集型同步操作，先行一次阿甘 hash 经 spawn_blocking 完成，
         // 结果在事务内复用（所有新用户共享同一初始密码 hash），避免阻塞 Tokio worker。
         let password_for_hash = default_password.to_string();
@@ -3928,13 +4118,17 @@ impl SysUserService {
             let now = crate::common::datetime::now_naive();
             let created_by = operator.to_string();
             self.db()
-                .transaction::<_, (i64, Vec<ImportErrorItem>), sea_orm::DbErr>(|txn| {
+                .transaction::<_, (i64, Vec<ImportErrorItem>, Vec<i64>), sea_orm::DbErr>(|txn| {
                     let to_insert = to_insert.clone();
                     let mut to_update = to_update.clone();
                     let hashed = hashed.clone();
                     async move {
                         let mut count = 0i64;
                         let mut quota_errors: Vec<ImportErrorItem> = Vec::new();
+                        let mut row_errors: Vec<ImportErrorItem> = Vec::new();
+                        // b104/b579：仅对 CAS 成功且确实落入停用态的行收集撤权集合，
+                        // 冲突/已删行未更新成功，不得基于陈旧快照把目标踢下线。
+                        let mut deactivated_user_ids: Vec<i64> = Vec::new();
 
                         // 多租户配额（§27.4）：按租户分组，每组仅加锁/计数一次；
                         // 超限行不落库、逐行回显错误（不中断整批导入）。
@@ -4014,7 +4208,9 @@ impl SysUserService {
                                 count += 1;
                             }
                         }
-                        for (user_id, p) in to_update.drain(..) {
+                        for (user_id, snapshot_update_time, p) in to_update.drain(..) {
+                            let row_num = p.row_num;
+                            let row_was_disabled = p.status == "1";
                             let am = SysUserActiveModel {
                                 user_id: Set(user_id),
                                 dept_id: Set(p.dept_id),
@@ -4033,16 +4229,39 @@ impl SysUserService {
                                 update_time: Set(Some(now)),
                                 ..Default::default()
                             };
-                            user_repo.base().update_conn(txn, am).await?;
+                            // b579：导入更新与单条编辑同口径走 update_time 快照 CAS +
+                            // 存活过滤；若预读后目标被并发编辑/删除，本行计入 error_list
+                            // 而不覆盖对方，也不计入 success。
+                            let changed = update_user_if_snapshot_unchanged(
+                                txn,
+                                user_id,
+                                snapshot_update_time,
+                                am,
+                            )
+                            .await?;
+                            if changed != 1 {
+                                let error = match classify_user_write_miss(txn, user_id).await? {
+                                    UserWriteMiss::Conflict => crate::tr!("error.user.conflict"),
+                                    UserWriteMiss::NotFound => {
+                                        crate::tr!("error.user.not_found")
+                                    }
+                                };
+                                row_errors.push(ImportErrorItem { row_num, error });
+                                continue;
+                            }
                             count += 1;
+                            if row_was_disabled {
+                                deactivated_user_ids.push(user_id);
+                            }
                         }
-                        Ok((count, quota_errors))
+                        quota_errors.extend(row_errors);
+                        Ok((count, quota_errors, deactivated_user_ids))
                     }
                     .boxed()
                 })
                 .await?
         };
-        let (inserted_count, quota_errors) = inserted_count;
+        let (inserted_count, quota_errors, deactivated_user_ids) = inserted_count;
         error_list.extend(quota_errors);
 
         // b104：导入把既有用户改成停用 ⇒ 撤权与单条入口同口径（失败上抛；导入是幂等覆盖，
@@ -4080,6 +4299,76 @@ impl SysUserService {
         let post_ids: Vec<i64> = user_posts.into_iter().map(|up| up.post_id).collect();
         Ok(post_ids)
     }
+}
+
+/// b579：用户行快照 CAS 落败后的状态分类。
+pub(crate) enum UserWriteMiss {
+    /// 存活行仍存在 ⇒ 并发修改导致 409。
+    Conflict,
+    /// 行不存在或已软删（`del_flag='2'`）⇒ 404。
+    NotFound,
+}
+
+/// b579：重读用户行区分「并发冲突」与「已删除」。
+///
+/// 调用方必须只在条件 UPDATE 影响行数 != 1 时调用——用权威重读裁决 409/404，
+/// 避免把并发覆盖写成成功，也避免把软删目标错误报成冲突。
+pub(crate) async fn classify_user_write_miss(
+    conn: &impl ConnectionTrait,
+    user_id: i64,
+) -> Result<UserWriteMiss, sea_orm::DbErr> {
+    let latest = crate::entity::sys_user::Entity::find_by_id(user_id)
+        .one(conn)
+        .await?;
+    Ok(match latest {
+        Some(row) if row.del_flag.as_deref() != Some("2") => UserWriteMiss::Conflict,
+        _ => UserWriteMiss::NotFound,
+    })
+}
+
+/// b579：单条用户写入口的冲突错误构造（批量删除沿用带 ID 的 404 文案）。
+async fn user_write_miss_error(
+    conn: &impl ConnectionTrait,
+    user_id: i64,
+    include_id_in_not_found: bool,
+) -> Result<ServiceError, sea_orm::DbErr> {
+    Ok(match classify_user_write_miss(conn, user_id).await? {
+        UserWriteMiss::Conflict => ServiceError::conflict(&crate::tr!("error.user.conflict")),
+        UserWriteMiss::NotFound => {
+            if include_id_in_not_found {
+                ServiceError::not_found(&format!(
+                    "{}: {}",
+                    crate::tr!("error.user.not_found"),
+                    user_id
+                ))
+            } else {
+                ServiceError::not_found(&crate::tr!("error.user.not_found"))
+            }
+        }
+    })
+}
+
+/// b579：用户行显式列 + 快照 CAS。
+///
+/// 仅在目标行仍存活（`del_flag` 为 NULL 或非 `'2'`，复用全仓 `user_alive_condition`）
+/// 且 `update_time` 与读取快照一致（含 NULL 快照）时落笔，返回影响行数供调用方裁决
+/// 409 冲突 / 404 已删。`update_many` 不触发实体 `before_save`，调用方必须显式 Set
+/// 新的 `update_time` 以推进下一次 CAS 版本。
+pub(crate) async fn update_user_if_snapshot_unchanged(
+    conn: &impl ConnectionTrait,
+    user_id: i64,
+    snapshot_update_time: Option<chrono::NaiveDateTime>,
+    am: SysUserActiveModel,
+) -> Result<u64, sea_orm::DbErr> {
+    let mut query = crate::entity::sys_user::Entity::update_many()
+        .set(am)
+        .filter(UserColumn::UserId.eq(user_id))
+        .filter(crate::common::alive::user_alive_condition());
+    query = match snapshot_update_time {
+        Some(t) => query.filter(UserColumn::UpdateTime.eq(t)),
+        None => query.filter(UserColumn::UpdateTime.is_null()),
+    };
+    Ok(query.exec(conn).await?.rows_affected)
 }
 
 #[cfg(test)]
@@ -4761,5 +5050,258 @@ mod tests {
         // 真实值不含 *：不会误伤正常提交
         assert!(!masking::is_masked("13812345678"));
         assert!(!masking::is_masked("alice@example.com"));
+    }
+
+    /// b579：真库验证用户快照 CAS 的四类边界——匹配快照命中、陈旧快照落败、
+    /// 已软删/非存活行不落笔、NULL 快照与 NULL del_flag 按全仓存活口径处理。
+    #[tokio::test]
+    async fn b579_user_write_snapshot_cas_only_hits_matching_row() {
+        use sea_orm::ConnectionTrait as _;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let snapshot_ts = chrono::NaiveDate::from_ymd_opt(2026, 12, 5)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        let newer_ts = chrono::NaiveDate::from_ymd_opt(2026, 12, 5)
+            .unwrap()
+            .and_hms_opt(1, 0, 0)
+            .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO sys_user (user_id, user_name, nick_name, password, status, del_flag, tenant_id, create_by, update_time) VALUES \
+             (990601, 'b579_active', 'old_active', 'x', '0', '0', 0, 'admin', '2026-12-05 00:00:00'), \
+             (990602, 'b579_deleted', 'old_deleted', 'x', '0', '2', 0, 'admin', '2026-12-05 00:00:00'), \
+             (990603, 'b579_null_time', 'old_null_time', 'x', '0', '0', 0, 'admin', NULL), \
+             (990604, 'b579_null_flag', 'old_null_flag', 'x', '0', NULL, 0, 'admin', '2026-12-05 00:00:00')",
+        )
+        .await
+        .expect("造 b579 用户夹具");
+
+        // 1) 匹配快照的存活行命中，且显式推进 update_time
+        let hit = update_user_if_snapshot_unchanged(
+            &db,
+            990601,
+            Some(snapshot_ts),
+            SysUserActiveModel {
+                nick_name: Set("new_active".to_string()),
+                update_time: Set(Some(newer_ts)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("CAS 更新");
+        assert_eq!(hit, 1);
+
+        // 2) 用旧快照再次提交 → 0 行命中，不覆盖刚写入的昵称
+        let stale = update_user_if_snapshot_unchanged(
+            &db,
+            990601,
+            Some(snapshot_ts),
+            SysUserActiveModel {
+                nick_name: Set("stale_write".to_string()),
+                update_time: Set(Some(newer_ts)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("陈旧 CAS 更新");
+        assert_eq!(stale, 0);
+        let active = crate::entity::sys_user::Entity::find_by_id(990601)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.nick_name, "new_active");
+        assert_eq!(active.update_time, Some(newer_ts));
+
+        // 3) 已软删行即便快照一致也不得被写活/改写
+        let deleted_hit = update_user_if_snapshot_unchanged(
+            &db,
+            990602,
+            Some(snapshot_ts),
+            SysUserActiveModel {
+                nick_name: Set("resurrect".to_string()),
+                update_time: Set(Some(newer_ts)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("已删行 CAS 更新");
+        assert_eq!(deleted_hit, 0);
+        let deleted = crate::entity::sys_user::Entity::find_by_id(990602)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(deleted.nick_name, "old_deleted");
+
+        // 4) NULL 快照只命中 update_time IS NULL 的存活行
+        let null_time_hit = update_user_if_snapshot_unchanged(
+            &db,
+            990603,
+            None,
+            SysUserActiveModel {
+                nick_name: Set("new_null_time".to_string()),
+                update_time: Set(Some(newer_ts)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("NULL 快照 CAS 更新");
+        assert_eq!(null_time_hit, 1);
+        let null_time_row = crate::entity::sys_user::Entity::find_by_id(990603)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(null_time_row.nick_name, "new_null_time");
+
+        // 5) del_flag IS NULL 按全仓存活谓词视为存活，可被快照 CAS 命中
+        let null_flag_hit = update_user_if_snapshot_unchanged(
+            &db,
+            990604,
+            Some(snapshot_ts),
+            SysUserActiveModel {
+                nick_name: Set("new_null_flag".to_string()),
+                update_time: Set(Some(newer_ts)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("NULL del_flag CAS 更新");
+        assert_eq!(null_flag_hit, 1);
+
+        // 6) 软删动作同样按 CAS 推进；重复删除命中 0 行
+        let soft_delete = update_user_if_snapshot_unchanged(
+            &db,
+            990601,
+            Some(newer_ts),
+            SysUserActiveModel {
+                del_flag: Set(Some("2".to_string())),
+                update_time: Set(Some(snapshot_ts)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("软删 CAS 更新");
+        assert_eq!(soft_delete, 1);
+        let repeat_delete = update_user_if_snapshot_unchanged(
+            &db,
+            990601,
+            Some(snapshot_ts),
+            SysUserActiveModel {
+                user_name: Set("b579_active_deleted_again".to_string()),
+                update_time: Set(Some(newer_ts)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("重复软删 CAS 更新");
+        assert_eq!(repeat_delete, 0);
+
+        // 7) 落败裁决：存活行 = 409 冲突，软删/缺失 = 404
+        assert!(matches!(
+            classify_user_write_miss(&db, 990603).await.unwrap(),
+            UserWriteMiss::Conflict
+        ));
+        assert!(matches!(
+            classify_user_write_miss(&db, 990602).await.unwrap(),
+            UserWriteMiss::NotFound
+        ));
+        assert!(matches!(
+            classify_user_write_miss(&db, 999999).await.unwrap(),
+            UserWriteMiss::NotFound
+        ));
+        assert_eq!(
+            user_write_miss_error(&db, 990603, false)
+                .await
+                .unwrap()
+                .code,
+            409
+        );
+        assert_eq!(
+            user_write_miss_error(&db, 990602, false)
+                .await
+                .unwrap()
+                .code,
+            404
+        );
+        assert_eq!(
+            user_write_miss_error(&db, 990602, true).await.unwrap().code,
+            404
+        );
+    }
+
+    /// b579：形状锁——所有 sys_user 行写入口必须走快照 CAS，生产代码不得回退到
+    /// 仅按主键的 update_conn / repo.update / am.update，且冲突文案与 RBAC 闸到位。
+    #[test]
+    fn b579_sys_user_writes_use_snapshot_cas_and_conflict_guards() {
+        let full = include_str!("sys_user_service.rs");
+        let prod = full.split("#[cfg(test)]").next().unwrap_or("");
+        for fn_name in [
+            "edit_user",
+            "delete_user",
+            "delete_users",
+            "update_profile",
+            "reset_user_pwd",
+            "update_user_password",
+            "update_user_status",
+            "upgrade_password_hash",
+            "update_avatar",
+            "import_users",
+        ] {
+            let needle = format!("pub async fn {fn_name}(");
+            let start = prod
+                .find(&needle)
+                .unwrap_or_else(|| panic!("找不到 {fn_name} 生产入口"));
+            let rest = &prod[start..];
+            let end = rest[1..]
+                .find("\n    pub async fn ")
+                .map(|idx| idx + 1)
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            assert!(
+                body.contains("update_user_if_snapshot_unchanged("),
+                "{fn_name} 必须走 update_time 快照 CAS"
+            );
+        }
+        assert!(
+            !prod.contains("base().update_conn("),
+            "不得回退 pk-only update_conn"
+        );
+        assert!(!prod.contains("user_repo.update("), "不得回退 repo.update");
+        assert!(
+            !prod.contains("am.update(txn)"),
+            "不得回退 ActiveModelTrait::update"
+        );
+        assert_eq!(
+            prod.matches("update_user_if_snapshot_unchanged(").count(),
+            11,
+            "10 个写入口 + 1 个 helper 定义"
+        );
+        let helper_start = prod
+            .find("async fn update_user_if_snapshot_unchanged(")
+            .expect("缺少快照 CAS helper");
+        let helper = &prod[helper_start..(helper_start + 1200).min(prod.len())];
+        assert!(helper.contains("user_alive_condition()"));
+        assert!(helper.contains("UpdateTime.eq(t)"));
+        assert!(helper.contains("UpdateTime.is_null()"));
+        assert!(helper.contains("rows_affected"));
+        assert!(prod.contains("error.user.conflict"));
+        for fn_name in ["delete_user", "delete_users"] {
+            let start = prod
+                .find(&format!("pub async fn {fn_name}("))
+                .expect("找不到删除入口");
+            let rest = &prod[start..];
+            let tx_pos = rest.find("transaction::<").expect("删除入口缺事务");
+            let guard_pos = rest.find("acquire_rbac_bind(").expect("删除入口缺 RBAC 闸");
+            assert!(guard_pos < tx_pos, "{fn_name} 必须先抢 RBAC 写闸再进入事务");
+        }
+        let zh = include_str!("../../locales/zh-CN.yml");
+        let en = include_str!("../../locales/en-US.yml");
+        assert!(zh.contains("conflict: 用户信息已被其他操作修改，请刷新后重试"));
+        assert!(en.contains("conflict: User information has been modified by another operation"));
     }
 }

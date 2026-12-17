@@ -264,6 +264,7 @@ error:
   user:
     not_found: User does not exist
     not_found_by_id: "User ID=%{id} does not exist"
+    conflict: User information has been modified by another operation; please refresh and retry
     name_duplicate: Username cannot be duplicated
     phone_invalid: Invalid phone number format (please check the country/region code)
     phone_too_long: "Phone number too long: %{len} digits after the country code, limit is %{max}"
@@ -379,6 +380,7 @@ error:
     decimal_default: Decimal default value is not a valid number
     decimal_default_invalid: "Decimal default value %{value} is not a valid number"
     table_not_found: Code generation business table does not exist
+    conflict: The code generation table has been modified or deleted by another operation; please refresh and retry
     invalid_table_name_with_value: "Invalid table name: %{name}"
     table_name_start: Table name must start with a letter
     create_table_failed: Failed to create table

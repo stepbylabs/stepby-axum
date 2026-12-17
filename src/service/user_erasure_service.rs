@@ -31,8 +31,8 @@
 use std::sync::Arc;
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    Set, TransactionTrait,
+    ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, Set,
+    TransactionTrait,
 };
 use serde::Serialize;
 use ts_rs::TS;
@@ -428,52 +428,58 @@ impl UserErasureService {
             .await
             .map_err(|e| ServiceError::internal("开启事务失败").with_source(e))?;
         let now = crate::common::datetime::now_naive();
-        let mut am: SysUserActiveModel = target.clone().into();
-        am.user_name = Set(Self::anonymized_user_name(user_id));
-        am.nick_name = Set("已注销用户".to_string());
-        am.email = Set(None);
-        am.phonenumber = Set(None);
-        am.sex = Set(None);
-        am.avatar = Set(None);
-        am.remark = Set(None);
-        am.login_ip = Set(None);
-        // b328：外部身份标识 / 最后登录时间 / 归属地区——与 ERASURE_FIELDS 同步
-        am.scim_external_id = Set(None);
-        am.login_date = Set(None);
-        am.country_code = Set(None);
-        am.password = Set(None);
-        am.status = Set(Some("1".to_string()));
-        am.del_flag = Set(Some("2".to_string()));
-        am.update_by = Set(Some(operator.to_string()));
-        am.update_time = Set(Some(now));
+        // b579：快照版本先固化；匿名化只写显式擦除列 + 状态/审计列，不整行回写旁路列。
+        let snapshot_update_time = target.update_time;
+        let am: SysUserActiveModel = SysUserActiveModel {
+            user_name: Set(Self::anonymized_user_name(user_id)),
+            nick_name: Set("已注销用户".to_string()),
+            email: Set(None),
+            phonenumber: Set(None),
+            sex: Set(None),
+            avatar: Set(None),
+            remark: Set(None),
+            login_ip: Set(None),
+            // b328：外部身份标识 / 最后登录时间 / 归属地区——与 ERASURE_FIELDS 同步
+            scim_external_id: Set(None),
+            login_date: Set(None),
+            country_code: Set(None),
+            password: Set(None),
+            status: Set(Some("1".to_string())),
+            del_flag: Set(Some("2".to_string())),
+            update_by: Set(Some(operator.to_string())),
+            update_time: Set(Some(now)),
+            ..Default::default()
+        };
         // b473：匿名化是不可逆的"擦除身份"动作，`sys_user` 台账 Governance 覆盖 UPDATE。
         // 此前只有 `tracing::warn!`——日志不是审计：谁在何时擦除了哪个账号，事后无法从
         // `sys_audit_change` 对账。快照只记主键与置位后的字段（record_change 内部对敏感列打码）。
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&target, "user_erasure_before");
-        am.update(&txn).await?;
-        let after_snapshot = crate::common::audit_snapshot::snapshot_or_null(
-            &SysUserModel {
-                user_name: Self::anonymized_user_name(user_id),
-                nick_name: "已注销用户".to_string(),
-                email: None,
-                phonenumber: None,
-                sex: None,
-                avatar: None,
-                remark: None,
-                login_ip: None,
-                scim_external_id: None,
-                login_date: None,
-                country_code: None,
-                password: None,
-                status: Some("1".to_string()),
-                del_flag: Some("2".to_string()),
-                update_by: Some(operator.to_string()),
-                update_time: Some(now),
-                ..target.clone()
-            },
-            "user_erasure_after",
-        );
+        let changed = crate::service::sys_user_service::update_user_if_snapshot_unchanged(
+            &txn,
+            user_id,
+            snapshot_update_time,
+            am,
+        )
+        .await?;
+        if changed != 1 {
+            let miss =
+                crate::service::sys_user_service::classify_user_write_miss(&txn, user_id).await?;
+            return Err(match miss {
+                crate::service::sys_user_service::UserWriteMiss::Conflict => {
+                    ServiceError::conflict(&crate::tr!("error.user.conflict"))
+                }
+                crate::service::sys_user_service::UserWriteMiss::NotFound => {
+                    ServiceError::not_found(&crate::tr!("error.user.not_found"))
+                }
+            });
+        }
+        let saved = crate::entity::sys_user::Entity::find_by_id(user_id)
+            .one(&txn)
+            .await?
+            .ok_or_else(|| ServiceError::conflict(&crate::tr!("error.user.conflict")))?;
+        let after_snapshot =
+            crate::common::audit_snapshot::snapshot_or_null(&saved, "user_erasure_after");
         crate::service::sys_audit_change_service::record_change(
             &txn,
             "sys_user",
@@ -676,5 +682,20 @@ mod tests {
             src.contains("pub passkey_count: u64"),
             "字段名需保持 passkey_count 供 TS/serde 生成"
         );
+    }
+
+    /// b579：匿名化字段置换必须与平台用户写路径共用快照 CAS，且不得回退无条件 update。
+    #[test]
+    fn b579_anonymize_user_uses_snapshot_cas() {
+        let full = include_str!("user_erasure_service.rs");
+        let prod = full.split("#[cfg(test)]").next().unwrap_or("");
+        assert!(!prod.contains("am.update(&txn)"));
+        assert!(
+            !prod.contains("target.clone().into()"),
+            "匿名化不得整行 Model.into() 回写旁路列（登录信息等）"
+        );
+        assert!(prod.contains("update_user_if_snapshot_unchanged("));
+        assert!(prod.contains("classify_user_write_miss("));
+        assert!(prod.contains("let snapshot_update_time = target.update_time;"));
     }
 }

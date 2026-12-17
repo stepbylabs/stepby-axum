@@ -16,7 +16,10 @@ use std::error::Error as StdError;
 use futures::future::FutureExt;
 use garde::Validate;
 use sea_orm::sea_query::{Alias, ColumnDef, Index, Table, TableCreateStatement};
-use sea_orm::{ConnectionTrait, DatabaseConnection, Set, TransactionTrait};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, Set,
+    TransactionTrait,
+};
 use serde::{Deserialize, Serialize};
 use tera::{Kwargs, State, Tera, TeraResult, Value};
 use utoipa::{IntoParams, ToSchema};
@@ -1189,29 +1192,34 @@ impl GenTableService {
             .ok_or_else(|| ServiceError::not_found(&crate::tr!("error.gen.table_not_found")))?;
 
         let now = crate::common::datetime::now_naive();
-        // 审计合规域：变更前快照（existing 被 into() 转移前计算）
+        // 审计合规域：变更前快照（显式列构建不消费 existing）
+        let existing_update_time = existing.update_time;
         let before_snapshot =
             crate::common::audit_snapshot::snapshot_or_null(&existing, "update_table");
         let existing_remark = existing.remark.clone();
-        let mut am: GenTableActiveModel = existing.into();
-        am.table_name = Set(dto.table_name);
-        am.table_comment = Set(dto.table_comment);
-        am.class_name = Set(dto.class_name);
-        am.tpl_category = Set(dto.tpl_category);
-        am.tpl_web_type = Set(dto.tpl_web_type);
-        am.package_name = Set(dto.package_name);
-        am.module_name = Set(dto.module_name);
-        am.business_name = Set(dto.business_name);
-        am.function_name = Set(dto.function_name);
-        am.function_author = Set(dto.function_author);
-        am.gen_type = Set(dto.gen_type);
-        am.gen_path = Set(dto.gen_path);
-        am.options = Set(dto.options);
-        am.remark = Set(dto.remark.or(existing_remark));
-        am.sub_table_name = Set(dto.sub_table_name);
-        am.sub_table_fk_name = Set(dto.sub_table_fk_name);
-        am.update_by = Set(Some(operator.to_string()));
-        am.update_time = Set(Some(now));
+        // b579：显式列 + update_time 快照 CAS；并发编辑/删除先提交时落败，
+        // 不再用旧快照覆盖对方或改写已删表。
+        let table_am = GenTableActiveModel {
+            table_name: Set(dto.table_name),
+            table_comment: Set(dto.table_comment),
+            sub_table_name: Set(dto.sub_table_name),
+            sub_table_fk_name: Set(dto.sub_table_fk_name),
+            class_name: Set(dto.class_name),
+            tpl_category: Set(dto.tpl_category),
+            tpl_web_type: Set(dto.tpl_web_type),
+            package_name: Set(dto.package_name),
+            module_name: Set(dto.module_name),
+            business_name: Set(dto.business_name),
+            function_name: Set(dto.function_name),
+            function_author: Set(dto.function_author),
+            gen_type: Set(dto.gen_type),
+            gen_path: Set(dto.gen_path),
+            options: Set(dto.options),
+            remark: Set(dto.remark.or(existing_remark)),
+            update_by: Set(Some(operator.to_string())),
+            update_time: Set(Some(now)),
+            ..Default::default()
+        };
 
         // 如果有列信息，更新列（先删后插）——列 ActiveModel 预构建于事务外（只读 dto）
         let column_ams_opt: Option<Vec<GenTableColumnActiveModel>> = dto.columns.map(|columns| {
@@ -1253,13 +1261,26 @@ impl GenTableService {
             .db()
             .transaction::<_, GenTableModel, ServiceError>(|txn| {
                 let repo = repo.clone();
-                let am = am;
+                let table_am = table_am;
                 let before_snapshot = before_snapshot.clone();
                 let column_ams_inner = column_ams_opt.clone();
                 let operator = operator.to_string();
                 Box::pin(async move {
-                    // 主表更新
-                    let model = repo.base().update_conn(txn, am).await?;
+                    // 主表更新：快照 CAS；落败在事务内重读裁决 409/404
+                    let changed = update_gen_table_if_snapshot_unchanged(
+                        txn,
+                        table_id,
+                        existing_update_time,
+                        table_am,
+                    )
+                    .await?;
+                    if changed != 1 {
+                        return Err(classify_gen_table_write_miss(txn, table_id).await?);
+                    }
+                    let model = crate::entity::gen_table::Entity::find_by_id(table_id)
+                        .one(txn)
+                        .await?
+                        .ok_or_else(|| ServiceError::conflict(&crate::tr!("error.gen.conflict")))?;
                     // 审计合规域：UPDATE 变更留痕（同事务提交/回滚；gen_table_column 明细
                     // 随表行快照语义覆盖，不逐列重复留痕）
                     crate::service::sys_audit_change_service::audit_update(
@@ -1333,10 +1354,29 @@ impl GenTableService {
                     // 级联清理列
                     repo.delete_columns_by_table_ids_conn(txn, table_ids_inner.clone())
                         .await?;
-                    // 删除表
-                    repo.delete_by_ids_conn(txn, table_ids_inner).await?;
-                    // 审计合规域：DELETE 变更留痕（同事务提交/回滚；逐表 before 快照）
+                    // b579：逐表删除同样带 update_time 快照 CAS；若预读后表被并发编辑，
+                    // 删除落败并整体回滚，避免用陈旧 before 快照删除新版本或写虚假审计。
                     for t in &before_snapshot {
+                        let changed =
+                            delete_gen_table_if_snapshot_unchanged(txn, t.table_id, t.update_time)
+                                .await?;
+                        if changed != 1 {
+                            let still_exists =
+                                crate::entity::gen_table::Entity::find_by_id(t.table_id)
+                                    .one(txn)
+                                    .await?
+                                    .is_some();
+                            if still_exists {
+                                return Err(ServiceError::conflict(&crate::tr!(
+                                    "error.gen.conflict"
+                                )));
+                            }
+                            return Err(ServiceError::not_found(&crate::tr!(
+                                "error.gen.table_id_not_found",
+                                id = t.table_id
+                            )));
+                        }
+                        // 审计合规域：DELETE 变更留痕（同事务提交/回滚；逐表 before 快照）
                         crate::service::sys_audit_change_service::audit_delete(
                             txn,
                             "gen_table",
@@ -1736,6 +1776,56 @@ impl GenTableService {
 
         Ok(result)
     }
+}
+
+/// b579：gen_table 主表显式列 + update_time 快照 CAS。
+///
+/// 表不存在软删列，直接以 `table_id` + `update_time`（含 NULL 快照）作为条件；
+/// 返回影响行数，调用方在 !=1 时重读裁决 409 冲突 / 404 已删。
+async fn update_gen_table_if_snapshot_unchanged(
+    conn: &impl ConnectionTrait,
+    table_id: i64,
+    snapshot_update_time: Option<chrono::NaiveDateTime>,
+    am: GenTableActiveModel,
+) -> Result<u64, sea_orm::DbErr> {
+    let mut query = crate::entity::gen_table::Entity::update_many()
+        .set(am)
+        .filter(GenTableCol::TableId.eq(table_id));
+    query = match snapshot_update_time {
+        Some(t) => query.filter(GenTableCol::UpdateTime.eq(t)),
+        None => query.filter(GenTableCol::UpdateTime.is_null()),
+    };
+    Ok(query.exec(conn).await?.rows_affected)
+}
+
+/// b579：gen_table 主表按 update_time 快照 CAS 删除（含 NULL 快照）。
+async fn delete_gen_table_if_snapshot_unchanged(
+    conn: &impl ConnectionTrait,
+    table_id: i64,
+    snapshot_update_time: Option<chrono::NaiveDateTime>,
+) -> Result<u64, sea_orm::DbErr> {
+    let mut query =
+        crate::entity::gen_table::Entity::delete_many().filter(GenTableCol::TableId.eq(table_id));
+    query = match snapshot_update_time {
+        Some(t) => query.filter(GenTableCol::UpdateTime.eq(t)),
+        None => query.filter(GenTableCol::UpdateTime.is_null()),
+    };
+    Ok(query.exec(conn).await?.rows_affected)
+}
+
+/// b579：gen_table 行快照 CAS 落败后的 409/404 裁决。
+async fn classify_gen_table_write_miss(
+    conn: &impl ConnectionTrait,
+    table_id: i64,
+) -> Result<ServiceError, sea_orm::DbErr> {
+    let latest = crate::entity::gen_table::Entity::find_by_id(table_id)
+        .one(conn)
+        .await?;
+    Ok(if latest.is_some() {
+        ServiceError::conflict(&crate::tr!("error.gen.conflict"))
+    } else {
+        ServiceError::not_found(&crate::tr!("error.gen.table_not_found"))
+    })
 }
 
 // ==================== 路径安全 ====================
@@ -2631,5 +2721,170 @@ mod gen_table_template_tests {
         // 长度上限
         assert!(sanitize_zip_path_prefix(Some(&"a".repeat(201))).is_err());
         assert!(sanitize_zip_path_prefix(Some(&"a".repeat(200))).is_ok());
+    }
+
+    /// b579：真库验证 gen_table 快照 CAS——命中、陈旧快照、NULL 快照与 409/404 裁决。
+    #[tokio::test]
+    async fn b579_gen_table_update_snapshot_cas_only_hits_matching_row() {
+        use sea_orm::ConnectionTrait as _;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let snapshot_ts = chrono::NaiveDate::from_ymd_opt(2026, 12, 5)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        let newer_ts = chrono::NaiveDate::from_ymd_opt(2026, 12, 5)
+            .unwrap()
+            .and_hms_opt(1, 0, 0)
+            .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO gen_table (table_id, table_name, update_time) VALUES \
+             (880001, 'b579_gen', '2026-12-05 00:00:00'), \
+             (880002, 'b579_gen_null', NULL)",
+        )
+        .await
+        .expect("造 b579 gen_table 夹具");
+
+        let hit = update_gen_table_if_snapshot_unchanged(
+            &db,
+            880001,
+            Some(snapshot_ts),
+            GenTableActiveModel {
+                table_comment: Set(Some("fresh comment".to_string())),
+                update_time: Set(Some(newer_ts)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("gen_table CAS 更新");
+        assert_eq!(hit, 1);
+        let stale = update_gen_table_if_snapshot_unchanged(
+            &db,
+            880001,
+            Some(snapshot_ts),
+            GenTableActiveModel {
+                table_comment: Set(Some("stale comment".to_string())),
+                update_time: Set(Some(newer_ts)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("gen_table 陈旧 CAS 更新");
+        assert_eq!(stale, 0);
+        let row = crate::entity::gen_table::Entity::find_by_id(880001)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.table_comment.as_deref(), Some("fresh comment"));
+        assert_eq!(row.update_time, Some(newer_ts));
+
+        let null_hit = update_gen_table_if_snapshot_unchanged(
+            &db,
+            880002,
+            None,
+            GenTableActiveModel {
+                table_comment: Set(Some("null snapshot".to_string())),
+                update_time: Set(Some(newer_ts)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("gen_table NULL 快照 CAS 更新");
+        assert_eq!(null_hit, 1);
+        assert_eq!(
+            classify_gen_table_write_miss(&db, 880001)
+                .await
+                .unwrap()
+                .code,
+            409
+        );
+        assert_eq!(
+            classify_gen_table_write_miss(&db, 999999)
+                .await
+                .unwrap()
+                .code,
+            404
+        );
+        // 删除路径同样按快照 CAS：陈旧 NULL 快照 0 行，匹配新快照 1 行，重复删除 0 行
+        assert_eq!(
+            delete_gen_table_if_snapshot_unchanged(&db, 880002, None)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            delete_gen_table_if_snapshot_unchanged(&db, 880002, Some(newer_ts))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            delete_gen_table_if_snapshot_unchanged(&db, 880002, Some(newer_ts))
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            crate::entity::gen_table::Entity::find_by_id(880002)
+                .one(&db)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// b579：形状锁——update_table 主表写必须走快照 CAS，生产代码不得残留
+    /// `base().update_conn(txn, am)`，且中英文冲突文案到位。
+    #[test]
+    fn b579_gen_table_update_uses_snapshot_cas_and_conflict_guard() {
+        let full = include_str!("gen_table_service.rs");
+        let prod = full.split("#[cfg(test)]").next().unwrap_or("");
+        assert!(!prod.contains("base().update_conn("));
+        let start = prod
+            .find("pub async fn update_table(")
+            .expect("找不到 update_table");
+        let rest = &prod[start..];
+        let end = rest[1..]
+            .find("\n    pub async fn ")
+            .map(|idx| idx + 1)
+            .unwrap_or(rest.len());
+        let body = &rest[..end];
+        assert!(body.contains("update_gen_table_if_snapshot_unchanged("));
+        assert!(body.contains("classify_gen_table_write_miss("));
+        let delete_start = prod
+            .find("pub async fn delete_tables(")
+            .expect("找不到 delete_tables");
+        let delete_rest = &prod[delete_start..];
+        let delete_end = delete_rest[1..]
+            .find("\n    pub async fn ")
+            .map(|idx| idx + 1)
+            .unwrap_or(delete_rest.len());
+        let delete_body = &delete_rest[..delete_end];
+        assert!(delete_body.contains("delete_gen_table_if_snapshot_unchanged("));
+        assert!(!prod.contains("delete_by_ids_conn("));
+        let delete_helper_start = prod
+            .find("async fn delete_gen_table_if_snapshot_unchanged(")
+            .expect("缺少 gen_table 删除快照 helper");
+        let delete_helper = &prod[delete_helper_start..(delete_helper_start + 700).min(prod.len())];
+        assert!(delete_helper.contains("delete_many()"));
+        assert!(delete_helper.contains("UpdateTime.eq(t)"));
+        assert!(delete_helper.contains("UpdateTime.is_null()"));
+        assert!(delete_helper.contains("rows_affected"));
+        let helper_start = prod
+            .find("async fn update_gen_table_if_snapshot_unchanged(")
+            .expect("缺少 gen_table 快照 helper");
+        let helper = &prod[helper_start..(helper_start + 900).min(prod.len())];
+        assert!(helper.contains("UpdateTime.eq(t)"));
+        assert!(helper.contains("UpdateTime.is_null()"));
+        assert!(helper.contains("rows_affected"));
+        let zh = include_str!("../../locales/zh-CN.yml");
+        let en = include_str!("../../locales/en-US.yml");
+        assert!(zh.contains("conflict: 代码生成业务表已被其他操作修改或删除，请刷新后重试"));
+        assert!(en.contains(
+            "conflict: The code generation table has been modified or deleted by another operation"
+        ));
     }
 }

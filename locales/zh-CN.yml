@@ -263,6 +263,7 @@ error:
   user:
     not_found: 用户不存在
     not_found_by_id: "用户 ID=%{id} 不存在"
+    conflict: 用户信息已被其他操作修改，请刷新后重试
     name_duplicate: 用户名不能重复
     phone_invalid: 手机号格式不正确（请检查国家/地区代码）
     phone_too_long: "手机号过长：去掉国家码后为 %{len} 位，上限 %{max} 位"
@@ -378,6 +379,7 @@ error:
     decimal_default: 小数类型默认值不是有效数字
     decimal_default_invalid: "小数类型默认值 %{value} 不是有效数字"
     table_not_found: 代码生成业务表不存在
+    conflict: 代码生成业务表已被其他操作修改或删除，请刷新后重试
     table_name_start: 表名必须以字母开头
     create_table_failed: 建表失败
     create_table_failed_with_err: "建表失败: %{err}"
