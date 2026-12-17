@@ -173,6 +173,9 @@ impl SysReportSubRepository {
         SysReportSub::update_many()
             .col_expr(Column::DelFlag, Expr::value("2"))
             .filter(Column::ReportId.is_in(report_ids.to_vec()))
+            // b568：已删订阅不得被报表级联再次改写删除时刻（保留首次删除的
+            // update_time 快照，避免与 b566 删除审计/CAS 口径漂移）。
+            .filter(Column::DelFlag.ne("2"))
             .col_expr(
                 Column::UpdateTime,
                 crate::common::soft_delete_time::deleted_at_expr(),

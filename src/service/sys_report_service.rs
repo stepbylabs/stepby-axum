@@ -587,15 +587,17 @@ impl SysReportService {
         validate_report_type(&dto.report_type)?;
         Self::validate_report_config_json(&dto.config)?;
 
+        // b568：全局报表配置/订阅引用写闸——串行化 report_code 预检与写事务，
+        // 也协调报表删除与订阅新增/改挂；必须早于任何读库判重。
+        let _report_guard =
+            crate::common::write_guard::acquire_report_config_refs(&self.store).await?;
         if self.report_repo.exists_by_code(&dto.report_code).await? {
-            return Err(ServiceError::bad_request(&crate::tr!(
-                "error.report.code_duplicate",
-                code = dto.report_code
-            )));
+            return Err(Self::report_code_duplicate_error(&dto.report_code));
         }
 
         let now = now_naive();
         crate::common::yn_status::ensure_yn_status("status", dto.status.as_ref())?;
+        let report_code_for_err = dto.report_code.clone();
         let am = SysReportActiveModel {
             tenant_id: Set(operator_tid),
             report_code: Set(dto.report_code),
@@ -616,13 +618,21 @@ impl SysReportService {
         let db = self.report_repo.base().db().clone();
         let repo = self.report_repo.clone();
         let operator_owned = operator.to_string();
+        let report_code_for_err = report_code_for_err.clone();
         let model = db
             .transaction::<_, SysReportModel, ServiceError>(|txn| {
                 let repo = repo.clone();
                 let am = am.clone();
                 let operator_owned = operator_owned.clone();
+                let report_code_for_err = report_code_for_err.clone();
                 Box::pin(async move {
-                    let saved = repo.base().insert_conn(txn, am).await?;
+                    let saved = match repo.base().insert_conn(txn, am).await {
+                        Ok(saved) => saved,
+                        Err(e) if crate::common::db_error::is_unique_violation(&e) => {
+                            return Err(Self::report_code_duplicate_error(&report_code_for_err));
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
                     crate::service::sys_audit_change_service::audit_insert(
                         txn,
                         "sys_report",
@@ -657,19 +667,21 @@ impl SysReportService {
         validate_report_type(&dto.report_type)?;
         Self::validate_report_config_json(&dto.config)?;
 
+        // b568：与 add/delete 共用报表配置写闸——把「读旧行 + 编码预检 + 更新事务」
+        // 与并发新增/改码/删除串行化，避免撞唯一索引与非具体文案。
+        let _report_guard =
+            crate::common::write_guard::acquire_report_config_refs(&self.store).await?;
         let existing = self.get_report_by_id(dto.report_id, operator_tid).await?;
         if existing.report_code != dto.report_code
             && self.report_repo.exists_by_code(&dto.report_code).await?
         {
-            return Err(ServiceError::bad_request(&crate::tr!(
-                "error.report.code_duplicate",
-                code = dto.report_code
-            )));
+            return Err(Self::report_code_duplicate_error(&dto.report_code));
         }
 
         // b468：审计 before 快照必须在 into() 消耗前克隆
         let before_report = existing.clone();
         let existing_remark = existing.remark.clone();
+        let report_code_for_err = dto.report_code.clone();
         let mut am: SysReportActiveModel = existing.into();
         am.report_code = Set(dto.report_code);
         am.report_name = Set(dto.report_name);
@@ -692,11 +704,13 @@ impl SysReportService {
         let snapshot_update_time = before_report.update_time;
         let db = self.report_repo.base().db().clone();
         let operator_owned = operator.to_string();
+        let report_code_for_err = report_code_for_err.clone();
         let model = db
             .transaction::<_, SysReportModel, ServiceError>(|txn| {
                 let am = am.clone();
                 let before = before_report.clone();
                 let operator_owned = operator_owned.clone();
+                let report_code_for_err = report_code_for_err.clone();
                 Box::pin(async move {
                     let mut upd = crate::entity::sys_report::Entity::update_many()
                         .set(am)
@@ -706,7 +720,13 @@ impl SysReportService {
                         Some(t) => upd.filter(crate::entity::sys_report::Column::UpdateTime.eq(t)),
                         None => upd.filter(crate::entity::sys_report::Column::UpdateTime.is_null()),
                     };
-                    let changed = upd.exec(txn).await?;
+                    let changed = match upd.exec(txn).await {
+                        Ok(changed) => changed,
+                        Err(e) if crate::common::db_error::is_unique_violation(&e) => {
+                            return Err(Self::report_code_duplicate_error(&report_code_for_err));
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
                     if changed.rows_affected != 1 {
                         let alive = crate::entity::sys_report::Entity::find_by_id(rid)
                             .filter(crate::entity::sys_report::Column::DelFlag.ne("2"))
@@ -762,6 +782,11 @@ impl SysReportService {
         if report_ids.is_empty() {
             return Ok(());
         }
+        // b568：先抢全局报表配置写闸再读存活集合——订阅新增/改挂也持同一把闸，
+        // 保证「读报表存活 → 级联软删订阅 + 删报表」与「校验报表存活 → 写订阅」互斥，
+        // 不在并发窗口留下指向已删报表的孤儿订阅。
+        let _report_guard =
+            crate::common::write_guard::acquire_report_config_refs(&self.store).await?;
         // b130：先去重保序再判缺失——`?ids=735,735` 是完全合法的幂等请求，
         // 用原始长度当分母会把它判成「不存在」并零删除（台账 b130 §1）。
         let report_ids = crate::common::batch_ids::dedupe_preserving_order(&report_ids);
@@ -988,6 +1013,13 @@ impl SysReportService {
         Ok(())
     }
 
+    /// b568：报表编码撞库统一映射为具体业务文案。
+    /// 锁内预检之外的兜底（租约超时/外部写入等极端场景）：唯一索引冲突仍是 400
+    /// `error.report.code_duplicate`，不能退化成通用“数据已存在”或 500。
+    fn report_code_duplicate_error(code: &str) -> ServiceError {
+        ServiceError::bad_request(&crate::tr!("error.report.code_duplicate", code = code))
+    }
+
     // ==================== 报表订阅 ====================
 
     pub async fn get_sub_page(
@@ -1045,6 +1077,10 @@ impl SysReportService {
         operator_tid: i64,
     ) -> Result<SysReportSubModel, ServiceError> {
         crate::common::i18n::validate(&dto)?;
+        // b568：订阅新增校验目标报表存活前先抢报表配置写闸——与 delete_report 的
+        // 级联软删互斥，避免校验通过后报表被删、事务仍插入孤儿订阅。
+        let _report_guard =
+            crate::common::write_guard::acquire_report_config_refs(&self.store).await?;
         self.validate_sub(
             &dto.report_id,
             &dto.cron,
@@ -1121,6 +1157,10 @@ impl SysReportService {
         operator_tid: i64,
     ) -> Result<SysReportSubModel, ServiceError> {
         crate::common::i18n::validate(&dto)?;
+        // b568：订阅改挂前先抢同一把报表配置写闸——与 delete_report 的级联软删互斥，
+        // 避免校验目标报表存活后报表被删、CAS 仍把订阅改挂到已删报表。
+        let _report_guard =
+            crate::common::write_guard::acquire_report_config_refs(&self.store).await?;
         self.validate_sub(
             &dto.report_id,
             &dto.cron,
@@ -2688,6 +2728,259 @@ mod tests {
         // 双向：白名单校验对未知值本身必须报错（判据不是只靠文本）
         assert!(validate_report_type("bogus").is_err());
         assert!(validate_report_type("custom").is_ok());
+    }
+
+    /// b568 形状锁：报表新增/编辑/删除与订阅新增/改挂共享同一把报表配置引用写闸，
+    /// 且抢闸位置早于编码预检、目标报表存活校验与删除读取；编码唯一冲突有具体业务文案兜底。
+    #[test]
+    fn report_config_writes_share_reference_guard_and_specific_duplicate_errors() {
+        let raw = include_str!("sys_report_service.rs");
+        let prod = raw.split("#[cfg(test)]").next().unwrap_or(raw);
+        let slice = |start: &str, end: &str| -> &str {
+            let a = prod
+                .find(start)
+                .unwrap_or_else(|| panic!("缺少生产方法起点 {start}"));
+            let b = prod[a..]
+                .find(end)
+                .unwrap_or_else(|| panic!("缺少生产方法边界 {end}"))
+                + a;
+            &prod[a..b]
+        };
+        let guard = "write_guard::acquire_report_config_refs(&self.store)";
+        let check_guard_before = |name: &str, body: &str, first_db_read: &str| {
+            let g = body
+                .find(guard)
+                .unwrap_or_else(|| panic!("{name} 未抢报表配置引用写闸"));
+            let r = body
+                .find(first_db_read)
+                .unwrap_or_else(|| panic!("{name} 缺少预期读库锚点 {first_db_read}"));
+            assert!(
+                g < r,
+                "{name} 必须在首个读库校验前抢闸（否则校验快照仍在锁外）"
+            );
+        };
+
+        let add_report = slice("pub async fn add_report(", "/// 修改报表定义");
+        check_guard_before("add_report", add_report, ".exists_by_code(");
+        assert!(
+            add_report.contains("is_unique_violation")
+                && add_report.contains("report_code_duplicate_error"),
+            "add_report 必须把唯一索引冲突映射为具体报表编码重复文案"
+        );
+
+        let edit_report = slice("pub async fn edit_report(", "/// 批量删除报表定义");
+        check_guard_before("edit_report", edit_report, ".get_report_by_id(");
+        assert!(
+            edit_report.contains("is_unique_violation")
+                && edit_report.contains("report_code_duplicate_error")
+                && !edit_report.contains("report_code = dto.report_code"),
+            "edit_report 必须兜底映射唯一索引冲突且不得在失败后继续使用已移动的 dto 字段"
+        );
+        assert!(
+            prod.contains("fn report_code_duplicate_error(")
+                && prod.contains("error.report.code_duplicate"),
+            "具体报表编码重复错误辅助函数必须使用 error.report.code_duplicate 文案"
+        );
+
+        let delete_report = slice("pub async fn delete_report(", "/// 报表启停");
+        check_guard_before("delete_report", delete_report, ".find_by_ids(");
+
+        let add_sub = slice("pub async fn add_sub(", "/// 修改订阅");
+        check_guard_before("add_sub", add_sub, "self.validate_sub(");
+
+        let edit_sub = slice("pub async fn edit_sub(", "/// 批量删除订阅");
+        check_guard_before("edit_sub", edit_sub, "self.validate_sub(");
+
+        let wg = include_str!("../common/write_guard.rs");
+        assert!(
+            wg.contains("pub fn report_config_refs_key()")
+                && wg.contains("pub async fn acquire_report_config_refs(")
+                && wg.contains("report:config:refs"),
+            "写闸必须提供独立报表配置引用键与抢闸入口"
+        );
+    }
+
+    /// b568 真迁移库回归：同编码新增/改名返回具体 400 文案且不改写/不写审计；
+    /// 删除报表后编码可复用；报表删除不会改写已删订阅的删除时刻，且删后不可再挂订阅。
+    #[tokio::test]
+    async fn report_code_conflicts_return_specific_error_and_delete_keeps_cascade_consistent() {
+        use crate::entity::sys_report::Entity as ReportEntity;
+        use crate::entity::sys_report_sub::{Column as SubCol, Entity as SubEntity};
+        use sea_orm::{ColumnTrait, QueryFilter, sea_query::Expr};
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let content = std::fs::read_to_string("config/config.toml.example")
+            .expect("入库模板 config/config.toml.example 必须存在");
+        let settings: Settings = toml::from_str(&content).expect("示例配置应可反序列化");
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysReportService::new(db.clone(), Arc::new(settings), store);
+
+        let add_dto = |code: &str| ReportAddDto {
+            report_code: code.into(),
+            report_name: format!("b568-{code}"),
+            report_type: "custom".into(),
+            config: r#"{"k":"v"}"#.into(),
+            status: Some("0".into()),
+            remark: None,
+        };
+        let first = svc
+            .add_report(add_dto("b568_dup"), "b568_tester", 0)
+            .await
+            .expect("新建首个报表");
+        let dup = svc
+            .add_report(add_dto("b568_dup"), "b568_tester", 0)
+            .await
+            .expect_err("同编码新增必须 400");
+        assert_eq!(dup.code, 400);
+        assert!(
+            dup.message.contains("b568_dup"),
+            "重复编码文案必须点名具体 code: {}",
+            dup.message
+        );
+
+        let second = svc
+            .add_report(add_dto("b568_other"), "b568_tester", 0)
+            .await
+            .expect("新建第二个报表");
+        let before_edit_update = second.update_time;
+        let rename_dup = svc
+            .edit_report(
+                ReportEditDto {
+                    report_id: second.report_id,
+                    report_code: "b568_dup".into(),
+                    report_name: "b568-other".into(),
+                    report_type: "custom".into(),
+                    config: r#"{"k":"v"}"#.into(),
+                    status: None,
+                    remark: None,
+                },
+                "b568_tester",
+                0,
+            )
+            .await
+            .expect_err("改名撞已有编码必须 400");
+        assert_eq!(rename_dup.code, 400);
+        assert!(
+            rename_dup.message.contains("b568_dup"),
+            "改名冲突必须点名具体 code: {}",
+            rename_dup.message
+        );
+        let second_after = ReportEntity::find_by_id(second.report_id)
+            .one(&db)
+            .await
+            .expect("回查第二个报表")
+            .expect("行存在");
+        assert_eq!(
+            second_after.report_code, "b568_other",
+            "失败改名不得改动编码"
+        );
+        assert_eq!(
+            second_after.update_time, before_edit_update,
+            "失败改名不得刷新时间"
+        );
+
+        // 给首个报表挂订阅；删除首个报表后订阅被级联软删，且编码可复用。
+        let sub = svc
+            .add_sub(
+                SubAddDto {
+                    report_id: first.report_id,
+                    sub_name: "b568订阅".into(),
+                    cron: "0 0 0 * * ?".into(),
+                    push_email: "1".into(),
+                    receive_email: Some("b568@example.com".into()),
+                    push_sys_msg: "0".into(),
+                    receive_user_ids: None,
+                    status: Some("0".into()),
+                    remark: None,
+                },
+                "b568_tester",
+                0,
+            )
+            .await
+            .expect("给首个报表新增订阅");
+        // 把该订阅先软删并拨旧 update_time，随后删除报表时级联不得再改写其删除时刻。
+        svc.delete_sub(vec![sub.sub_id], 0, Some(1), "b568_tester")
+            .await
+            .expect("预删订阅");
+        let old = chrono::NaiveDateTime::parse_from_str("2020-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .expect("构造旧时间");
+        SubEntity::update_many()
+            .col_expr(SubCol::UpdateTime, Expr::value(Some(old)))
+            .filter(SubCol::SubId.eq(sub.sub_id))
+            .exec(&db)
+            .await
+            .expect("拨旧已删订阅时间");
+
+        svc.delete_report(vec![first.report_id], 0, Some(1), "b568_tester")
+            .await
+            .expect("删除首个报表");
+        let sub_row = SubEntity::find_by_id(sub.sub_id)
+            .one(&db)
+            .await
+            .expect("回查订阅")
+            .expect("订阅行仍存在（软删）");
+        assert_eq!(sub_row.del_flag, "2");
+        assert_eq!(
+            sub_row.update_time,
+            Some(old),
+            "报表级联软删不得改写已删订阅的删除时刻"
+        );
+
+        let orphan_edit = svc
+            .edit_sub(
+                SubEditDto {
+                    sub_id: sub.sub_id,
+                    report_id: second.report_id,
+                    sub_name: "b568订阅".into(),
+                    cron: "0 0 0 * * ?".into(),
+                    push_email: "1".into(),
+                    receive_email: Some("b568@example.com".into()),
+                    push_sys_msg: "0".into(),
+                    receive_user_ids: None,
+                    status: Some("0".into()),
+                    remark: None,
+                },
+                "b568_tester",
+                0,
+            )
+            .await
+            .expect_err("已删订阅不可改挂");
+        assert_eq!(orphan_edit.code, 404);
+        let orphan_add = svc
+            .add_sub(
+                SubAddDto {
+                    report_id: first.report_id,
+                    sub_name: "b568孤儿".into(),
+                    cron: "0 0 0 * * ?".into(),
+                    push_email: "1".into(),
+                    receive_email: Some("b568@example.com".into()),
+                    push_sys_msg: "0".into(),
+                    receive_user_ids: None,
+                    status: Some("0".into()),
+                    remark: None,
+                },
+                "b568_tester",
+                0,
+            )
+            .await
+            .expect_err("已删报表不可再挂订阅");
+        assert_eq!(orphan_add.code, 400, "关联报表不存在按既有语义返回 400");
+        let live_orphans = SubEntity::find()
+            .filter(SubCol::ReportId.eq(first.report_id))
+            .filter(SubCol::DelFlag.ne("2"))
+            .count(&db)
+            .await
+            .expect("统计存活订阅");
+        assert_eq!(live_orphans, 0, "已删报表下不得存在存活订阅");
+
+        let reused = svc
+            .add_report(add_dto("b568_dup"), "b568_tester", 0)
+            .await
+            .expect("删除释放编码后应可复用同编码");
+        assert_eq!(reused.report_code, "b568_dup");
     }
 
     /// b566 形状锁：报表定义/订阅的编辑、启停、删除都必须在事务内用 update_time 快照 CAS

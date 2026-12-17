@@ -270,6 +270,37 @@ pub async fn acquire_report_dataset_refs(
     .await
 }
 
+/// 报表配置与订阅引用写闸（b568）：全局一把。
+///
+/// 立案：`sys_report.report_code` 是全局唯一编码，`add_report`/`edit_report` 的
+/// `exists_by_code` 预检与写事务分离，并发同码写会撞唯一索引；`sys_report_sub.report_id`
+/// 是应用层引用，`add_sub`/`edit_sub` 的 `validate_sub` 在事务外读目标报表存活，
+/// `delete_report` 在另一事务里读存活报表并级联软删订阅 —— 两侧可交错，删方读完后
+/// 新订阅/改挂写入并提交，终态留下指向已删报表的存活订阅（孤儿订阅，推送空转）。
+///
+/// 用全局一把而不是按租户/编码分片：`report_code` 全局唯一；报表删除按 id 集合级联，
+/// 订阅改挂可跨报表；管理面写频率低，与 `report_dataset_refs_key`、`msg_channel_ref_key`
+/// 同一取舍。临界区是若干次库读 + 单事务，毫秒级；TTL 仅兜持锁方崩溃止损。
+pub fn report_config_refs_key() -> String {
+    format!("{LOCK_PREFIX}report:config:refs")
+}
+
+/// 报表配置与订阅引用写闸 TTL（b568）：只兜持锁方崩溃止损。
+pub const REPORT_CONFIG_REFS_TTL_SECS: u64 = 60;
+
+/// 抢报表配置与订阅引用写闸（b568）：三档语义与 [`acquire_named_lock`] 同口径。
+pub async fn acquire_report_config_refs(
+    store: &Arc<dyn SharedStore>,
+) -> Result<HeldLock<dyn SharedStore>, ServiceError> {
+    acquire_named_lock(
+        store,
+        &report_config_refs_key(),
+        REPORT_CONFIG_REFS_TTL_SECS,
+        "报表配置与订阅引用",
+    )
+    .await
+}
+
 /// 消息渠道-模板引用写闸（b563）：全局一把。
 ///
 /// 立案：`sys_msg_channel` 与 `sys_msg_template` 通过 `channel_code` 字符串互相引用，
@@ -796,7 +827,11 @@ mod tests {
             1,
             "退避/429/503 三档语义只允许一份实现（副本 = 两个严格度）"
         );
-        for fname in ["acquire_rbac_bind", "acquire_report_dataset_refs"] {
+        for fname in [
+            "acquire_rbac_bind",
+            "acquire_report_dataset_refs",
+            "acquire_report_config_refs",
+        ] {
             let body = crate::common::prod_scan::fn_body(&text, &format!("pub async fn {fname}("))
                 .unwrap_or_else(|| panic!("{fname} 必须存在且花括号闭合"));
             assert!(
@@ -808,5 +843,19 @@ mod tests {
                 "{fname} 必须委派给 acquire_named_lock"
             );
         }
+    }
+
+    /// b568：报表配置/订阅引用写闸必须是独立键空间（不得与数据集引用闸或消息引用闸
+    /// 混用，否则无关管理操作互相 429），且键可读便于排障。
+    #[test]
+    fn report_config_refs_key_is_distinct_and_readable() {
+        let key = report_config_refs_key();
+        assert!(key.starts_with("lock:"), "锁键必须带统一前缀: {key}");
+        assert!(
+            key.contains("report") && key.contains("config"),
+            "键应可读: {key}"
+        );
+        assert_ne!(key, report_dataset_refs_key(), "不得复用数据集引用闸键");
+        assert_ne!(key, msg_channel_ref_key(), "不得复用消息引用闸键");
     }
 }
