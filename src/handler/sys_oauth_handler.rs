@@ -687,8 +687,9 @@ mod tests {
             "state Cookie 必须被清除: {set_cookies:?}"
         );
         assert!(
-            set_cookies.iter().any(|c| *c
-                == "stepby_oauth_handoff=bind-nonce; Path=/; Max-Age=600; HttpOnly; SameSite=Lax; Secure"),
+            set_cookies.contains(
+                &"stepby_oauth_handoff=bind-nonce; Path=/; Max-Age=600; HttpOnly; SameSite=Lax; Secure"
+            ),
             "handoff Cookie 必须 HttpOnly+SameSite=Lax+Secure: {set_cookies:?}"
         );
     }

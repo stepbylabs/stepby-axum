@@ -401,6 +401,9 @@ pub fn content_type_for(key: &str) -> Option<&'static str> {
             }
             Some("xls") => "application/vnd.ms-excel",
             Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            Some("pptx") => {
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            }
             _ => "application/octet-stream",
         },
     )
@@ -472,6 +475,52 @@ impl StorageBackend for S3Backend {
             AppError::internal(&crate::tr!("error.storage.s3_request_failed"))
         })?;
         Ok(Some(bytes.to_vec()))
+    }
+
+    async fn read_limited(
+        &self,
+        dir: &str,
+        tenant_id: i64,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, AppError> {
+        if key.is_empty()
+            || key.contains('/')
+            || key.contains('\\')
+            || key.contains("..")
+            || key.contains('\0')
+        {
+            return Err(AppError::bad_request(&crate::tr!(
+                "error.file.invalid_name"
+            )));
+        }
+        let object_key = self.object_key(&crate::storage::tenant_scoped_path(dir, tenant_id), key);
+        let uri = self.object_uri(&object_key);
+        let resp = self
+            .signed_send(reqwest::Method::GET, &uri, "", None, b"")
+            .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let resp = self.ensure_ok(resp).await?;
+        match crate::common::http_body_limit::read_response_limited(resp, max_bytes).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(crate::common::http_body_limit::BodyLimitError::TooLarge { .. }) => {
+                Err(AppError::new(
+                    413,
+                    crate::tr!(
+                        "error.file.preview_too_large",
+                        max = max_bytes / (1024 * 1024)
+                    ),
+                ))
+            }
+            Err(crate::common::http_body_limit::BodyLimitError::Read(detail)) => {
+                tracing::error!("读取 S3 对象失败（有界）: {detail}");
+                Err(AppError::internal(&crate::tr!(
+                    "error.storage.s3_request_failed"
+                )))
+            }
+        }
     }
 
     async fn delete(&self, dir: &str, tenant_id: i64, key: &str) -> Result<(), AppError> {

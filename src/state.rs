@@ -596,6 +596,16 @@ impl crate::storage::StorageBackend for HotStorageBackend {
         self.0.read(dir, tenant_id, key).await
     }
 
+    async fn read_limited(
+        &self,
+        dir: &str,
+        tenant_id: i64,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, crate::common::AppError> {
+        self.0.read_limited(dir, tenant_id, key, max_bytes).await
+    }
+
     async fn delete(
         &self,
         dir: &str,

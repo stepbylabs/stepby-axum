@@ -247,6 +247,11 @@ error:
     list_task_failed: Read directory task failed
     multipart_parse_failed: "Failed to parse multipart: %{e}"
     not_found: File not found
+    preview_failed: Failed to parse the Office document. Please try again later
+    preview_invalid: The file is not a valid Office document or is corrupted
+    preview_too_complex: The document's internal data is too large to preview online
+    preview_too_large: "File size cannot exceed %{max}MB, so it cannot be previewed online"
+    preview_unsupported: Only docx, xlsx and pptx files support online preview
     read_failed: Failed to read file content
     too_large: "File size cannot exceed %{max}MB"
     unknown_ext: Cannot recognize file extension

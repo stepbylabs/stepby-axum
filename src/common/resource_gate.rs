@@ -99,10 +99,12 @@ pub enum HeavyEntry {
     ChainVerify,
     /// 文件批量打包下载（b603）：最多 100 个文件整读进内存（上限 64 MB）+ 同步 ZIP 压缩
     FileBatchDownload,
+    /// Office 文档在线预览（b629）：≤16MB 有界读 + ZIP 解压预检 + 阻塞线程池解析
+    FileOfficePreview,
 }
 
 /// 成员数（数组长度与 `ALL` 共用；新增变体必须同时改这里，否则类型检查会失败）。
-const ENTRY_COUNT: usize = 19;
+const ENTRY_COUNT: usize = 20;
 
 /// 闸满后给客户端的退避提示（秒）。取 30 的理由：这一族单次耗时在 10 秒～数分钟，
 /// 30 秒既不会让人立刻重试打在同一次运行上，也不至于长到像"服务坏了"。
@@ -133,6 +135,7 @@ impl HeavyEntry {
         HeavyEntry::RecordingReplay,
         HeavyEntry::ChainVerify,
         HeavyEntry::FileBatchDownload,
+        HeavyEntry::FileOfficePreview,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -156,6 +159,7 @@ impl HeavyEntry {
             HeavyEntry::RecordingReplay => "tool:recording-replay",
             HeavyEntry::ChainVerify => "operlog:chain-verify",
             HeavyEntry::FileBatchDownload => "file:batch-download",
+            HeavyEntry::FileOfficePreview => "file:office-preview",
         }
     }
 
@@ -229,6 +233,10 @@ impl HeavyEntry {
             // 点一个“批量下载”，两路并发已覆盖正常交付；再多会让数个 64 MB 包同时驻留
             // 内存并争抢阻塞线程池，而下载是人类可重来的动作 ⇒ 闸满直接 429。
             HeavyEntry::FileBatchDownload => 2,
+            // Office 预览：16MB 有界读 + 32MB 解压体量预检 + 阻塞线程池 XML/表格解析。
+            // 单次成本明显高于普通列表读取、低于整库导出；取 2 覆盖正常"管理员同时看两份
+            // 文档"的需求，同时避免多份大文档解析占满阻塞线程池（人类可重试动作 ⇒ 闸满 429）。
+            HeavyEntry::FileOfficePreview => 2,
         }
     }
 
@@ -253,6 +261,7 @@ impl HeavyEntry {
             HeavyEntry::RecordingReplay => 16,
             HeavyEntry::ChainVerify => 17,
             HeavyEntry::FileBatchDownload => 18,
+            HeavyEntry::FileOfficePreview => 19,
         }
     }
 
@@ -450,7 +459,7 @@ mod tests {
             "成员表必须与枚举一一对应"
         );
         assert_eq!(
-            ENTRY_COUNT, 19,
+            ENTRY_COUNT, 20,
             "成员数变了 ⇒ 槽位/计数表/接线反查都要同步扩"
         );
         for (i, entry) in HeavyEntry::ALL.iter().copied().enumerate() {
@@ -796,6 +805,14 @@ mod tests {
                 "HeavyEntry::FileBatchDownload",
                 "src/handler/file_handler.rs",
                 "build_zip_archive(entries)",
+            ),
+            (
+                // b629：Office 文档在线预览新增的解析入口（≤16MB 有界读 + ZIP 预检 + 阻塞
+                // 线程池解析）。取闸排在 read_limited 与 spawn_blocking 之前，闸满直接 429。
+                "file:office-preview",
+                "HeavyEntry::FileOfficePreview",
+                "src/handler/file_handler.rs",
+                "spawn_blocking(move || {",
             ),
         ];
         // 正向 + 反向：ALL 与登记表必须逐成员对上（缺哪一侧都由这一条点名）。

@@ -141,6 +141,8 @@ pub mod sort;
 pub mod sql_dialect;
 pub mod ssrf;
 pub mod tenant;
+// Office 文档（docx/xlsx/pptx）在线预览解析（b629）：硬上限 + 纯 Rust OOXML 解析
+pub mod office_preview;
 pub mod upload;
 pub mod upload_chunk;
 pub mod upload_scan;

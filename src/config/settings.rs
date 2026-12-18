@@ -3134,6 +3134,7 @@ fn default_common_allowed_exts() -> Vec<String> {
         "docx".to_string(),
         "xls".to_string(),
         "xlsx".to_string(),
+        "pptx".to_string(),
         "txt".to_string(),
         "zip".to_string(),
     ]

@@ -112,6 +112,14 @@ pub struct FileBatchDownloadRequest {
     pub file_names: Vec<String>,
 }
 
+/// Office 文档在线预览查询参数
+#[derive(Debug, Deserialize, IntoParams)]
+#[serde(rename_all = "camelCase")]
+pub struct FilePreviewQuery {
+    /// 服务器端文件名（如 `uuid.docx`）
+    pub file_name: String,
+}
+
 /// 公共存储目录文件名校验（列表展示名 → 单文件下载/删除/批量打包共用）。
 ///
 /// 拒绝空串、路径分隔符、`..`、NUL 与超长名称；历史删除与下载各自写了一份判据，
@@ -592,6 +600,71 @@ pub async fn batch_download(
     }
     crate::common::http_download::apply_download_headers(&mut headers, "files.zip", "files.zip");
     Ok((StatusCode::OK, headers, bytes).into_response())
+}
+
+/// GET /system/file/preview
+/// Office 文档在线预览（支持 docx / xlsx / pptx；legacy doc/xls 仅下载）
+#[utoipa::path(
+    get,
+    path = "/system/file/preview",
+    params(FilePreviewQuery),
+    responses(
+        (status = 200, description = "Office 文档结构化预览内容", body = AjaxResult<crate::common::office_preview::OfficePreviewResult>),
+        (status = 400, description = "文件名非法、格式不支持或文档损坏"),
+        (status = 401, description = "未授权"),
+        (status = 404, description = "文件不存在"),
+        (status = 413, description = "文件超过预览大小上限或内部数据体量过大"),
+        (status = 429, description = "并发预览解析任务过多，请稍后重试"),
+    ),
+    tag = "system-file"
+)]
+pub async fn preview(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    Query(params): Query<FilePreviewQuery>,
+) -> Result<AjaxResult<crate::common::office_preview::OfficePreviewResult>, AppError> {
+    let file_name = validate_common_file_name(&params.file_name)?;
+    let ext = std::path::Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "docx" | "xlsx" | "pptx") {
+        return Err(AppError::bad_request(&crate::tr!(
+            "error.file.preview_unsupported"
+        )));
+    }
+
+    // 单次预览最多 16MB 读取 + 解压预检 + 解析（阻塞线程池）：纳入重资源入口并发闸，
+    // 取闸必须在存储读取与 spawn_blocking 之前，许可持至响应构造完成。
+    let _gate_permit = crate::common::resource_gate::try_enter(
+        crate::common::resource_gate::HeavyEntry::FileOfficePreview,
+    )?;
+
+    let upload_cfg = &state.config.upload;
+    let store = state.resolve_storage().await?;
+    let bytes = store
+        .read_limited(
+            &upload_cfg.common_dir,
+            operator.tenant_id(),
+            file_name,
+            crate::common::office_preview::MAX_OFFICE_PREVIEW_BYTES,
+        )
+        .await?
+        .ok_or_else(|| AppError::not_found(&crate::tr!("error.file.not_found")))?;
+    let byte_len = bytes.len();
+    let preview_ext = ext.clone();
+    let preview = tokio::task::spawn_blocking(move || {
+        crate::common::office_preview::parse_office_preview(&bytes, &preview_ext)
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "Office 文档预览解析任务执行失败");
+        AppError::internal(&crate::tr!("error.file.preview_failed"))
+    })??;
+
+    tracing::info!(file_name = %file_name, ext = %ext, byte_len, truncated = preview.truncated, "Office 文档在线预览");
+    Ok(AjaxResult::success(preview))
 }
 
 #[cfg(test)]

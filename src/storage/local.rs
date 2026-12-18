@@ -3,6 +3,7 @@
 //! 复用既有 `common::upload` 的目录解析 / 写盘 / 删除逻辑，仅在 handler 之上
 //! 增加一层统一的 `StorageBackend` 抽象，使调用方无差别使用 local/s3。
 
+use std::io::Read;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
@@ -10,6 +11,12 @@ use async_trait::async_trait;
 use crate::common::error::AppError;
 use crate::common::redact::file_name_of;
 use crate::storage::{StorageBackend, StorageObject};
+
+/// 本地存储有界读取的失败原因（区分"超限"与"IO 失败"，便于在异步层映射为 413/500）。
+enum LocalReadLimitedError {
+    TooLarge,
+    Io(std::io::Error),
+}
 
 /// 本地文件系统实现：配置目录（如 `uploads/file`）下按 `{tid}/dir/key` 组织文件
 pub struct LocalBackend;
@@ -113,6 +120,55 @@ impl StorageBackend for LocalBackend {
         })?
         .map_err(|e| {
             AppError::internal(&crate::tr!("error.upload.file_read_failed")).with_source(e)
+        })
+    }
+
+    async fn read_limited(
+        &self,
+        dir: &str,
+        tenant_id: i64,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, AppError> {
+        if !valid_key(key) {
+            return Err(AppError::bad_request(&crate::tr!(
+                "error.file.invalid_name"
+            )));
+        }
+        let path = dir_path(dir, tenant_id).await.join(key);
+        tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, LocalReadLimitedError> {
+            let file = match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(LocalReadLimitedError::Io(e)),
+            };
+            // `take(max+1)` 保证内存分配不超过上限 + 1 字节；不依赖 metadata 预检，
+            // 避免"预检后被并发追加"绕过上限（metadata 与读取分离的 TOCTOU）。
+            let limit = (max_bytes as u64).saturating_add(1);
+            let mut buf = Vec::new();
+            file.take(limit)
+                .read_to_end(&mut buf)
+                .map_err(LocalReadLimitedError::Io)?;
+            if buf.len() > max_bytes {
+                return Err(LocalReadLimitedError::TooLarge);
+            }
+            Ok(Some(buf))
+        })
+        .await
+        .map_err(|e| {
+            AppError::internal(&crate::tr!("error.upload.file_read_task_failed")).with_source(e)
+        })?
+        .map_err(|e| match e {
+            LocalReadLimitedError::TooLarge => AppError::new(
+                413,
+                crate::tr!(
+                    "error.file.preview_too_large",
+                    max = max_bytes / (1024 * 1024)
+                ),
+            ),
+            LocalReadLimitedError::Io(err) => {
+                AppError::internal(&crate::tr!("error.upload.file_read_failed")).with_source(err)
+            }
         })
     }
 

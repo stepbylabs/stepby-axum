@@ -377,7 +377,7 @@ common_dir = "uploads/file"
 # 通用上传文件访问 URL 前缀
 common_url_prefix = "/uploads/file"
 # 通用上传允许的扩展名白名单（小写，不含点）
-common_allowed_exts = ["jpg", "jpeg", "png", "gif", "pdf", "doc", "docx", "xls", "xlsx", "txt", "zip"]
+common_allowed_exts = ["jpg", "jpeg", "png", "gif", "pdf", "doc", "docx", "xls", "xlsx", "pptx", "txt", "zip"]
 # 通用上传最大字节数（默认 10MB）
 common_max_size = 10485760
 

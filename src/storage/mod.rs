@@ -105,6 +105,18 @@ pub trait StorageBackend: Send + Sync {
     async fn read(&self, dir: &str, tenant_id: i64, key: &str)
     -> Result<Option<Vec<u8>>, AppError>;
 
+    /// 有界读取对象内容（不存在返回 Ok(None)）。
+    ///
+    /// 超过 `max_bytes` 时必须在把完整对象读入内存前失败（413），供 Office 在线预览
+    /// 这类"只处理小文件"的只读入口使用，避免大文件/分片上传对象造成内存放大。
+    async fn read_limited(
+        &self,
+        dir: &str,
+        tenant_id: i64,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, AppError>;
+
     /// 删除对象（不存在视为成功，幂等）。
     async fn delete(&self, dir: &str, tenant_id: i64, key: &str) -> Result<(), AppError>;
 
@@ -202,6 +214,20 @@ impl StorageBackend for TracedBackend {
     ) -> Result<Option<Vec<u8>>, AppError> {
         self.observed("read", self.inner.read(dir, tenant_id, key))
             .await
+    }
+
+    async fn read_limited(
+        &self,
+        dir: &str,
+        tenant_id: i64,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, AppError> {
+        self.observed(
+            "read_limited",
+            self.inner.read_limited(dir, tenant_id, key, max_bytes),
+        )
+        .await
     }
 
     async fn delete(&self, dir: &str, tenant_id: i64, key: &str) -> Result<(), AppError> {

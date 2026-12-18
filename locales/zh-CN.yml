@@ -246,6 +246,11 @@ error:
     list_task_failed: 读取目录任务失败
     multipart_parse_failed: "解析 multipart 失败: %{e}"
     not_found: 文件不存在
+    preview_failed: 解析 Office 文档失败，请稍后重试
+    preview_invalid: 文件内容不是有效的 Office 文档或已损坏
+    preview_too_complex: 文档内部数据体量过大，无法在线预览
+    preview_too_large: "文件大小不能超过 %{max}MB，无法在线预览"
+    preview_unsupported: 仅支持在线预览 docx、xlsx、pptx 文件
     read_failed: 读取文件内容失败
     too_large: "文件大小不能超过 %{max}MB"
     unknown_ext: 无法识别文件扩展名

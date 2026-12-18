@@ -708,6 +708,8 @@ const PERM_ROUTE_TABLE: &[(&str, &str, &str)] = &[
     ("DELETE", "/system/file/delete", "system:file:remove"),
     // 批量打包下载与单文件下载同一权限（本质同属读取存储对象并回传）
     ("POST", "/system/file/batch-download", "system:file:download"),
+    // Office 在线预览（b629）：同样属"读取存储对象内容"，沿用下载权限，不新增权限点
+    ("GET", "/system/file/preview", "system:file:download"),
 
     // ===== 数据备份恢复 =====
     ("GET", "/system/backup/list", "system:backup:list"),
@@ -1859,6 +1861,10 @@ mod tests {
             get_required_perm("POST", "/system/file/batch-download"),
             Some("system:file:download")
         );
+        assert_eq!(
+            get_required_perm("GET", "/system/file/preview"),
+            Some("system:file:download")
+        );
         // resource 版本前端无调用点，维持仅登录（无权限映射）
         assert_eq!(get_required_perm("GET", "/common/download/resource"), None);
     }
@@ -2307,6 +2313,7 @@ mod tests {
             ("GET", "/system/file/list"),
             ("POST", "/system/file/upload"),
             ("DELETE", "/system/file/delete"),
+            ("GET", "/system/file/preview"),
             ("POST", "/system/file/batch-download"),
             // sys_msg_router
             ("GET", "/system/msg/channel/list"),

@@ -1260,6 +1260,16 @@ mod tests {
             Ok(None)
         }
 
+        async fn read_limited(
+            &self,
+            _dir: &str,
+            _tenant_id: i64,
+            _key: &str,
+            _max_bytes: usize,
+        ) -> Result<Option<Vec<u8>>, AppError> {
+            Ok(None)
+        }
+
         async fn delete(&self, _dir: &str, _tenant_id: i64, _key: &str) -> Result<(), AppError> {
             Ok(())
         }

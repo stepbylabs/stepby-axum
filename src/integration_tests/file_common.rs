@@ -435,6 +435,121 @@ async fn test_file_batch_download_zip_chain() {
     }
 }
 
+/// b629：Office 在线预览链路：上传真实最小 docx → GET /system/file/preview 返回结构化内容
+/// → legacy doc/不存在文件/非法文件名分别 400/404/400 → 清理上传文件。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_file_office_preview_chain() {
+    use std::io::Write as _;
+
+    let ctx = TestContext::new().await;
+    let boundary = "it-file-office-boundary";
+
+    // 1. 构造最小 docx（真实 ZIP + word/document.xml），满足通用上传的 ZIP magic 校验
+    let document_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>集成测试标题</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Office 在线预览正文</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+    let mut docx_bytes = Vec::new();
+    {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut docx_bytes));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        writer
+            .start_file("word/document.xml", options)
+            .expect("写入 docx 条目失败");
+        writer
+            .write_all(document_xml.as_bytes())
+            .expect("写入 docx 内容失败");
+        writer.finish().expect("完成 docx 打包失败");
+    }
+    let body = multipart_body(
+        boundary,
+        "file",
+        "it-office.docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        &docx_bytes,
+    );
+    let req = raw_multipart_request(&ctx, Method::POST, "/system/file/upload", boundary, body);
+    let v = ctx.send_json(req).await;
+    let file_name = v["data"]["fileName"]
+        .as_str()
+        .expect("上传 docx 应返回服务器文件名")
+        .to_string();
+
+    // 2. 正常预览：返回结构化标题与正文
+    let v = ctx
+        .get_json(&format!("/system/file/preview?fileName={file_name}"))
+        .await;
+    ctx.assert_ok(&v);
+    assert_eq!(
+        v["data"]["format"].as_str(),
+        Some("docx"),
+        "预览应识别 docx 格式，实际: {v}"
+    );
+    let blocks = v["data"]["blocks"]
+        .as_array()
+        .expect("预览应返回 blocks 数组");
+    assert!(
+        blocks
+            .iter()
+            .any(|b| b["kind"] == "heading" && b["text"] == "集成测试标题"),
+        "应解析出标题块，实际: {blocks:?}"
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|b| b["kind"] == "paragraph" && b["text"] == "Office 在线预览正文"),
+        "应解析出正文块，实际: {blocks:?}"
+    );
+
+    // 3. legacy .doc 不支持在线预览 → 400（不读磁盘，先按扩展名拒绝）
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::GET,
+            "/system/file/preview?fileName=it-legacy.doc",
+            None,
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "legacy doc 应 400，实际: {v}"
+    );
+
+    // 4. 缺失文件 → 404
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::GET,
+            "/system/file/preview?fileName=it-missing.docx",
+            None,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "缺失文件应 404，实际: {v}");
+
+    // 5. 路径穿越文件名 → 400
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::GET,
+            "/system/file/preview?fileName=..%2Fit-evil.docx",
+            None,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "路径穿越应 400，实际: {v}");
+
+    // 6. 清理上传文件
+    let v = ctx
+        .send_json(ctx.request(
+            Method::DELETE,
+            "/system/file/delete",
+            Some(serde_json::json!({ "fileName": file_name })),
+        ))
+        .await;
+    ctx.assert_ok(&v);
+}
+
 /// 文件模块参数校验错误分支：危险扩展名 / magic 不匹配 / 缺 file 字段 / 非法删除名。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_file_upload_delete_validation_errors() {

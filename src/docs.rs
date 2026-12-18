@@ -331,6 +331,7 @@ struct SwaggerAssets;
         crate::handler::file_handler::list,
         crate::handler::file_handler::upload,
         crate::handler::file_handler::delete,
+        crate::handler::file_handler::preview,
         crate::handler::file_handler::batch_download,
         // ==================== 在线 HTTP 调试器 ====================
         crate::handler::sys_http_debug_handler::execute,
@@ -983,6 +984,7 @@ mod tests {
             "/system/file/list",
             "/system/file/upload",
             "/system/file/delete",
+            "/system/file/preview",
             "/system/file/batch-download",
             // totp_handler
             "/system/user/totp/setup",
