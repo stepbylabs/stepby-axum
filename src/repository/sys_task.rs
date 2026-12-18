@@ -50,6 +50,7 @@ impl SysTaskRepository {
         task_type: Option<&str>,
         status: Option<&str>,
         operator: Option<&str>,
+        task_ids: Option<&[i64]>,
         begin_time: Option<NaiveDateTime>,
         end_time: Option<NaiveDateTime>,
         tenant_scope: Option<i64>,
@@ -64,6 +65,9 @@ impl SysTaskRepository {
         }
         if let Some(st) = status {
             query = query.filter(Column::Status.eq(st));
+        }
+        if let Some(ids) = task_ids {
+            query = query.filter(Column::TaskId.is_in(ids.iter().copied()));
         }
         if let Some(op) = operator {
             // 安全：调用 like_escape 转义 %/_ 通配符，防止用户输入 % 匹配全表
@@ -813,6 +817,42 @@ mod tests {
             assert!(repo.find_by_id(1).await.unwrap().is_none());
             assert!(repo.find_by_id(2).await.unwrap().is_some());
             assert!(repo.find_by_id(3).await.unwrap().is_some());
+        }
+
+        /// b613：进度浮层按 taskIds 精确回查终态时，ID 过滤仍必须叠加租户边界，
+        /// 且只返回被点名的行——不得把同租户其它任务或跨租户任务带出来。
+        #[tokio::test]
+        async fn task_ids_filter_is_tenant_scoped_and_exact() {
+            let db = migrated_db().await.unwrap();
+            let repo = SysTaskRepository::new(db.clone());
+
+            let now = chrono::Utc::now().naive_utc();
+            seed(&db, 1, 1, "success", now).await;
+            seed(&db, 2, 2, "success", now).await; // 跨租户：即使被点名也不可见
+            seed(&db, 3, 1, "running", now).await;
+            seed(&db, 4, 1, "failed", now).await; // 同租户但未被点名
+
+            let (rows, total) = repo
+                .find_page_filtered(
+                    0,
+                    20,
+                    None,
+                    None,
+                    None,
+                    Some(&[1, 2, 3]),
+                    None,
+                    None,
+                    Some(1),
+                    None,
+                )
+                .await
+                .unwrap();
+            let ids: Vec<i64> = rows.iter().map(|r| r.task_id).collect();
+            assert_eq!(total, 2);
+            assert_eq!(ids.len(), 2);
+            assert!(ids.contains(&1) && ids.contains(&3));
+            assert!(!ids.contains(&2), "跨租户任务不得因 taskIds 被点名而泄漏");
+            assert!(!ids.contains(&4), "未点名的同租户任务不得混入精确回查");
         }
     }
 

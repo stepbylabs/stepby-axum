@@ -43,6 +43,12 @@ pub struct TaskQueryDto {
     pub task_type: Option<String>,
     pub status: Option<String>,
     pub operator: Option<String>,
+    /// 批量按任务 ID 过滤（逗号分隔，最多 [`crate::utils::MAX_ID_LIST_LEN`] 项）。
+    ///
+    /// 供前端进度浮层在 WS 断线重连/挂载对账时，按本地在途任务精确回查终态；
+    /// 仍走租户过滤与分页白名单，不改变任务可见性边界。
+    #[serde(default)]
+    pub task_ids: Option<String>,
     /// 开始时间（兼容前端 addDateRange 嵌套格式 `params[beginTime]`）
     #[serde(alias = "params[beginTime]", default)]
     pub begin_time: Option<String>,
@@ -442,6 +448,15 @@ impl SysTaskService {
         let begin = __time_range.begin;
         let end = __time_range.end;
 
+        // 按 ID 批量回查：畸形/超长列表在解析阶段直接 400，不允许静默丢弃或放大成 SQL 参数。
+        let task_ids = match query.task_ids.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(
+                crate::utils::parse_id_list::<i64>(raw)
+                    .map_err(|e| ServiceError::bad_request(&e.to_string()))?,
+            ),
+            _ => None,
+        };
+
         let (rows, total) = self
             .task_repo
             .find_page_filtered(
@@ -450,6 +465,7 @@ impl SysTaskService {
                 query.task_type.as_deref(),
                 query.status.as_deref(),
                 query.operator.as_deref(),
+                task_ids.as_deref(),
                 begin,
                 end,
                 tenant_scope,
