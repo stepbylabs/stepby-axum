@@ -1,17 +1,22 @@
-//! 用户消息偏好 / 免打扰 Handler（Axum 原生实现）
+//! 用户消息偏好 / 免打扰 / 列表筛选方案 Handler（Axum 原生实现）
 //!
 //! 接口路径（受保护，仅需登录即可，操作对象恒为当前登录用户，无需 RBAC）：
-//! - GET  /system/profile/pref   查询当前用户消息偏好
-//! - PUT  /system/profile/pref   更新当前用户消息偏好 / 免打扰
+//! - GET    /system/profile/pref                        查询当前用户消息偏好
+//! - PUT    /system/profile/pref                        更新当前用户消息偏好 / 免打扰
+//! - GET    /system/profile/filter-schemes              查询当前用户已保存筛选方案
+//! - POST   /system/profile/filter-schemes              保存 / 覆盖筛选方案
+//! - DELETE /system/profile/filter-schemes/{schemeId}   删除筛选方案
 
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path, State};
 
 use crate::common::{AjaxResult, AppError};
 use crate::middleware::Operator;
-use crate::service::sys_user_pref_service::{PrefUpdateDto, PrefVo};
+use crate::service::sys_user_pref_service::{
+    FilterSchemeSaveDto, PrefUpdateDto, PrefVo, SavedFilterScheme,
+};
 use crate::state::AppState;
 
 /// GET /system/profile/pref — 查询当前用户消息偏好
@@ -56,4 +61,79 @@ pub async fn update_pref(
         .update(user_id, operator.tenant_id(), dto)
         .await?;
     Ok(AjaxResult::success(vo))
+}
+
+/// GET /system/profile/filter-schemes — 查询当前用户已保存的列表筛选方案
+#[utoipa::path(
+    get,
+    path = "/system/profile/filter-schemes",
+    responses(
+        (status = 200, description = "当前用户筛选方案列表", body = AjaxResult<Vec<SavedFilterScheme>>),
+        (status = 401, description = "未授权"),
+    ),
+    tag = "system-user"
+)]
+pub async fn list_filter_schemes(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+) -> Result<AjaxResult<Vec<SavedFilterScheme>>, AppError> {
+    let user_id = operator.user_id_i64()?;
+    let list = state.user_pref_service.list_filter_schemes(user_id).await?;
+    Ok(AjaxResult::success(list))
+}
+
+/// POST /system/profile/filter-schemes — 保存 / 覆盖当前用户筛选方案
+#[utoipa::path(
+    post,
+    path = "/system/profile/filter-schemes",
+    request_body = FilterSchemeSaveDto,
+    responses(
+        (status = 200, description = "保存后当前用户筛选方案列表", body = AjaxResult<Vec<SavedFilterScheme>>),
+        (status = 400, description = "参数错误（名称/页面标识/条件不合法或超出上限）"),
+        (status = 401, description = "未授权"),
+        (status = 404, description = "按 id 更新时方案不存在"),
+        (status = 429, description = "并发写入冲突，可重试"),
+    ),
+    tag = "system-user"
+)]
+pub async fn save_filter_scheme(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    Json(dto): Json<FilterSchemeSaveDto>,
+) -> Result<AjaxResult<Vec<SavedFilterScheme>>, AppError> {
+    let user_id = operator.user_id_i64()?;
+    let list = state
+        .user_pref_service
+        .save_filter_scheme(user_id, operator.tenant_id(), dto)
+        .await?;
+    Ok(AjaxResult::success(list))
+}
+
+/// DELETE /system/profile/filter-schemes/{schemeId} — 删除当前用户筛选方案
+#[utoipa::path(
+    delete,
+    path = "/system/profile/filter-schemes/{schemeId}",
+    params(
+        ("schemeId" = String, Path, description = "筛选方案 ID")
+    ),
+    responses(
+        (status = 200, description = "删除后当前用户筛选方案列表", body = AjaxResult<Vec<SavedFilterScheme>>),
+        (status = 400, description = "方案标识非法"),
+        (status = 401, description = "未授权"),
+        (status = 404, description = "筛选方案不存在"),
+        (status = 429, description = "并发写入冲突，可重试"),
+    ),
+    tag = "system-user"
+)]
+pub async fn delete_filter_scheme(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    Path(scheme_id): Path<String>,
+) -> Result<AjaxResult<Vec<SavedFilterScheme>>, AppError> {
+    let user_id = operator.user_id_i64()?;
+    let list = state
+        .user_pref_service
+        .delete_filter_scheme(user_id, &scheme_id)
+        .await?;
+    Ok(AjaxResult::success(list))
 }

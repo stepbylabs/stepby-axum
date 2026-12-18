@@ -193,3 +193,175 @@ async fn test_user_pref_tour_version_persists() {
         "空串应清除版本（不是回一个空字符串），实际: {v}"
     );
 }
+
+/// b628：个人筛选方案跨设备持久化、同页同名覆盖、与引导版本共存、删除与非法输入拒绝。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_user_pref_filter_schemes_chain() {
+    let ctx = TestContext::new().await;
+
+    // 1. 初始为空
+    let v = ctx.get_json("/system/profile/filter-schemes").await;
+    ctx.assert_ok(&v);
+    assert_eq!(
+        v["data"].as_array().map(|a| a.len()),
+        Some(0),
+        "初始为空: {v}"
+    );
+
+    // 2. 先写引导版本，验证后续方案写入不会把它抹掉
+    let v = ctx
+        .put_json(
+            "/system/profile/pref",
+            serde_json::json!({ "tourSeenVersion": "b628" }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+
+    // 3. 新建方案：分页参数由服务端剔除，标量条件原样保留
+    let v = ctx
+        .post_json(
+            "/system/profile/filter-schemes",
+            serde_json::json!({
+                "pageKey": "/system/user",
+                "name": "启用账号",
+                "query": {
+                    "userName": "admin",
+                    "status": "0",
+                    "pageNum": 9,
+                    "pageSize": 100,
+                    "empty": ""
+                }
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    let list = v["data"].as_array().expect("列表应为数组");
+    assert_eq!(list.len(), 1, "新建后应有 1 条方案: {v}");
+    let scheme_id = list[0]["id"].as_str().expect("方案应带 id").to_string();
+    assert_eq!(list[0]["pageKey"], "/system/user");
+    assert_eq!(list[0]["name"], "启用账号");
+    assert_eq!(list[0]["query"]["status"], "0");
+    assert!(
+        list[0]["query"].get("pageNum").is_none(),
+        "分页参数应被剔除"
+    );
+    assert!(list[0]["query"].get("empty").is_none(), "空值应被剔除");
+
+    // 4. 同页同名再次保存 = 覆盖（id 不变、query 更新）
+    let v = ctx
+        .post_json(
+            "/system/profile/filter-schemes",
+            serde_json::json!({
+                "pageKey": "/system/user",
+                "name": "启用账号",
+                "query": { "status": "1" }
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    let list = v["data"].as_array().expect("列表应为数组");
+    assert_eq!(list.len(), 1, "同名应覆盖而非新增: {v}");
+    assert_eq!(list[0]["id"].as_str(), Some(scheme_id.as_str()));
+    assert_eq!(list[0]["query"]["status"], "1");
+
+    // 5. 另一页面方案 + 回读，确认持久化与引导版本共存
+    let v = ctx
+        .post_json(
+            "/system/profile/filter-schemes",
+            serde_json::json!({
+                "pageKey": "/monitor/operlog",
+                "name": "失败请求",
+                "query": { "status": "1", "operName": "admin" }
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    assert_eq!(v["data"].as_array().map(|a| a.len()), Some(2));
+    let v = ctx.get_json("/system/profile/filter-schemes").await;
+    ctx.assert_ok(&v);
+    assert_eq!(v["data"].as_array().map(|a| a.len()), Some(2));
+    let v = ctx.get_json("/system/profile/pref").await;
+    assert_eq!(
+        v["data"]["tourSeenVersion"].as_str(),
+        Some("b628"),
+        "保存筛选方案不得抹掉引导版本: {v}"
+    );
+
+    // 6. 局部更新通知偏好也不得抹掉筛选方案
+    let v = ctx
+        .put_json(
+            "/system/profile/pref",
+            serde_json::json!({ "sysmsgNotify": "0" }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    let v = ctx.get_json("/system/profile/filter-schemes").await;
+    assert_eq!(v["data"].as_array().map(|a| a.len()), Some(2));
+
+    // 7. 非法输入：嵌套条件 / 非法页面标识 / 不存在 id
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/system/profile/filter-schemes")
+        .header("authorization", format!("Bearer {}", ctx.token))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "pageKey": "/system/user",
+                "name": "坏条件",
+                "query": { "nested": { "a": 1 } }
+            })
+            .to_string(),
+        ))
+        .expect("构造请求失败");
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from((ctx.peer_ip, 4321))));
+    let (status, v) = ctx.send_raw(req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "嵌套条件应 400: {v}");
+
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/system/profile/filter-schemes")
+        .header("authorization", format!("Bearer {}", ctx.token))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "pageKey": "system/user?x=1",
+                "name": "坏页面",
+                "query": { "status": "0" }
+            })
+            .to_string(),
+        ))
+        .expect("构造请求失败");
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from((ctx.peer_ip, 4322))));
+    let (status, v) = ctx.send_raw(req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "非法 pageKey 应 400: {v}");
+
+    let v = ctx
+        .post_json(
+            "/system/profile/filter-schemes",
+            serde_json::json!({
+                "id": "fs_missing",
+                "pageKey": "/system/user",
+                "name": "不存在",
+                "query": { "status": "0" }
+            }),
+        )
+        .await;
+    assert_eq!(v["code"].as_i64(), Some(404), "不存在的 id 应 404: {v}");
+
+    // 8. 删除一条后再回读：另一条与引导版本仍在
+    let v = ctx
+        .delete_json(&format!("/system/profile/filter-schemes/{scheme_id}"))
+        .await;
+    ctx.assert_ok(&v);
+    let list = v["data"].as_array().expect("列表应为数组");
+    assert_eq!(list.len(), 1, "删除后应剩 1 条: {v}");
+    assert_eq!(list[0]["name"], "失败请求");
+    let v = ctx
+        .delete_json("/system/profile/filter-schemes/fs_missing")
+        .await;
+    assert_eq!(v["code"].as_i64(), Some(404), "重复删除应 404: {v}");
+    let v = ctx.get_json("/system/profile/pref").await;
+    assert_eq!(v["data"]["tourSeenVersion"].as_str(), Some("b628"));
+}

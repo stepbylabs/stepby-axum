@@ -319,9 +319,12 @@ struct SwaggerAssets;
         // ==================== 实时日志监控 ====================
         crate::handler::monitor_log_handler::files,
         crate::handler::monitor_log_handler::tail,
-        // ==================== 用户消息偏好 ====================
+        // ==================== 用户消息偏好 / 筛选方案 ====================
         crate::handler::sys_user_pref_handler::get_pref,
         crate::handler::sys_user_pref_handler::update_pref,
+        crate::handler::sys_user_pref_handler::list_filter_schemes,
+        crate::handler::sys_user_pref_handler::save_filter_scheme,
+        crate::handler::sys_user_pref_handler::delete_filter_scheme,
         // ==================== WebSocket 实时通知 ====================
         crate::handler::ws_handler::ws_handler,
         // ==================== 文件管理 ====================
@@ -972,6 +975,8 @@ mod tests {
             "/monitor/log/tail",
             // sys_user_pref_handler
             "/system/profile/pref",
+            "/system/profile/filter-schemes",
+            "/system/profile/filter-schemes/{schemeId}",
             // ws_handler
             "/ws",
             // file_handler

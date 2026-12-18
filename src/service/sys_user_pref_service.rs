@@ -11,7 +11,8 @@
 
 use garde::Validate;
 use sea_orm::DatabaseConnection;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::sync::Arc;
 use utoipa::ToSchema;
 
@@ -49,6 +50,19 @@ impl PrefChannel {
 /// 同生命周期、同读取方（登录后布局层读一次），单独开表/加列要为它付一份迁移与
 /// 一份实体，收益不成比例。`extra` 本就是"预留扩展"，这里给它第一个明确契约。
 const EXTRA_TOUR_KEY: &str = "tourSeenVersion";
+/// `extra` 扩展列里承载列表筛选方案的键名（b628）。
+const EXTRA_FILTER_SCHEMES_KEY: &str = "filterSchemes";
+
+/// 单个用户最多保存的筛选方案数（总上限，防 extra 无界膨胀）。
+pub const MAX_FILTER_SCHEMES: usize = 30;
+/// 单个列表页最多保存的筛选方案数。
+pub const MAX_FILTER_SCHEMES_PER_PAGE: usize = 10;
+/// 方案名最大字符数。
+pub const MAX_FILTER_SCHEME_NAME_CHARS: usize = 30;
+/// 单个方案最多条件键数。
+pub const MAX_FILTER_SCHEME_QUERY_KEYS: usize = 50;
+/// 单个条件字符串最大字符数。
+pub const MAX_FILTER_SCHEME_VALUE_CHARS: usize = 500;
 
 /// 从 `extra` 里取引导版本。脏 JSON / 非字符串 / 缺失一律当作"没看过"。
 fn extra_tour_version(extra: Option<&str>) -> Option<String> {
@@ -60,31 +74,65 @@ fn extra_tour_version(extra: Option<&str>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// 把引导版本写进 `extra`，**保留原有未知键**。
-///
-/// 扩展列将来可能被别的功能复用；直接 `{"tourSeenVersion":...}` 整体覆盖会把
-/// 别人写的键抹掉（那种丢数据在读取侧完全看不出来）。全空时回 `None`，不留 `{}`。
-fn extra_with_tour_version(extra: Option<&str>, version: Option<&str>) -> Option<String> {
-    let mut obj = extra
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+/// 把 `extra` JSON 解析为对象；脏值/非对象回退为空对象，避免一个坏键拖垮全部扩展。
+fn extra_object(extra: Option<&str>) -> Map<String, Value> {
+    extra
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-    match version.filter(|v| !v.is_empty()) {
+        .unwrap_or_default()
+}
+
+/// 写/删 `extra` 的任意键，同时保留其它未知键；空对象回收为 `None`。
+fn extra_with_json_key(extra: Option<&str>, key: &str, value: Option<Value>) -> Option<String> {
+    let mut obj = extra_object(extra);
+    match value {
         Some(v) => {
-            obj.insert(
-                EXTRA_TOUR_KEY.to_string(),
-                serde_json::Value::String(v.to_string()),
-            );
+            obj.insert(key.to_string(), v);
         }
         None => {
-            obj.remove(EXTRA_TOUR_KEY);
+            obj.remove(key);
         }
     }
     if obj.is_empty() {
         None
     } else {
-        Some(serde_json::Value::Object(obj).to_string())
+        Some(Value::Object(obj).to_string())
     }
+}
+
+/// 把引导版本写进 `extra`，**保留原有未知键**。
+///
+/// 扩展列将来可能被别的功能复用；直接 `{"tourSeenVersion":...}` 整体覆盖会把
+/// 别人写的键抹掉（那种丢数据在读取侧完全看不出来）。全空时回 `None`，不留 `{}`。
+fn extra_with_tour_version(extra: Option<&str>, version: Option<&str>) -> Option<String> {
+    let value = version
+        .filter(|v| !v.is_empty())
+        .map(|v| Value::String(v.to_string()));
+    extra_with_json_key(extra, EXTRA_TOUR_KEY, value)
+}
+
+/// 从 `extra.filterSchemes` 解析已保存方案；单条损坏只跳过该条，不拖垮其余方案。
+fn extra_filter_schemes(extra: Option<&str>) -> Vec<SavedFilterScheme> {
+    let Some(arr) = extra_object(extra)
+        .get(EXTRA_FILTER_SCHEMES_KEY)
+        .and_then(|v| v.as_array())
+        .cloned()
+    else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .filter_map(|item| serde_json::from_value::<SavedFilterScheme>(item).ok())
+        .collect()
+}
+
+/// 把筛选方案列表写进 `extra`，保留 `tourSeenVersion` 与未知键；空列表移除该键。
+fn extra_with_filter_schemes(extra: Option<&str>, schemes: &[SavedFilterScheme]) -> Option<String> {
+    let value = if schemes.is_empty() {
+        None
+    } else {
+        serde_json::to_value(schemes).ok()
+    };
+    extra_with_json_key(extra, EXTRA_FILTER_SCHEMES_KEY, value)
 }
 
 /// 消息偏好出参 VO
@@ -160,6 +208,33 @@ pub struct PrefUpdateDto {
     /// 引导版本（前端在**成功展示之后**回写；空串视为清除）
     #[garde(length(chars, max = 32))]
     pub tour_seen_version: Option<String>,
+}
+
+/// 已保存的列表筛选方案（落在 `sys_user_pref.extra.filterSchemes`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedFilterScheme {
+    pub id: String,
+    /// 页面路由 path（不含 query），例如 `/system/user`
+    pub page_key: String,
+    pub name: String,
+    /// 标量筛选条件（与 URL query 同步口径一致，不含分页参数）
+    #[schema(value_type = Object)]
+    pub query: Value,
+    /// 最近更新时间（Unix 毫秒）
+    pub updated_at: i64,
+}
+
+/// 保存 / 覆盖筛选方案入参。
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FilterSchemeSaveDto {
+    /// 为空=新建（同页同名覆盖）；提供=按 id 更新（必须属于同一 pageKey）
+    pub id: Option<String>,
+    pub page_key: String,
+    pub name: String,
+    #[schema(value_type = Object)]
+    pub query: Value,
 }
 
 // ==================== Service ====================
@@ -248,6 +323,183 @@ impl SysUserPrefService {
                     .upsert(user_id, &vo_to_model(&vo, tenant_id, extra))
                     .await?;
                 Ok(vo)
+            },
+        )
+        .await
+    }
+
+    /// 查询当前用户已保存的筛选方案（按最近更新时间倒序）。
+    pub async fn list_filter_schemes(
+        &self,
+        user_id: i64,
+    ) -> Result<Vec<SavedFilterScheme>, ServiceError> {
+        let Some(model) = self.pref_repo.find_by_user_id(user_id).await? else {
+            return Ok(Vec::new());
+        };
+        let mut list = extra_filter_schemes(model.extra.as_deref());
+        sort_filter_schemes(&mut list);
+        Ok(list)
+    }
+
+    /// 保存 / 覆盖筛选方案（同一用户写闸内读-改-写，保留 extra 其余键）。
+    pub async fn save_filter_scheme(
+        &self,
+        user_id: i64,
+        tenant_id: i64,
+        dto: FilterSchemeSaveDto,
+    ) -> Result<Vec<SavedFilterScheme>, ServiceError> {
+        let name = dto.name.trim().to_string();
+        if name.is_empty() || name.chars().count() > MAX_FILTER_SCHEME_NAME_CHARS {
+            return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                "筛选方案名称长度必须在 1-30 个字符之间",
+                "Filter scheme name must be 1-30 characters",
+            )));
+        }
+        if name.chars().any(|c| c.is_control()) {
+            return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                "筛选方案名称不能包含控制字符",
+                "Filter scheme name must not contain control characters",
+            )));
+        }
+        let page_key = dto.page_key.trim().to_string();
+        if page_key.is_empty()
+            || page_key.chars().count() > 200
+            || !page_key.starts_with('/')
+            || page_key.contains("//")
+            || page_key.chars().any(|c| c.is_whitespace())
+            || page_key.contains('?')
+            || page_key.contains('#')
+        {
+            return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                "筛选方案页面标识非法",
+                "Invalid filter scheme page key",
+            )));
+        }
+        let query = normalize_filter_scheme_query(&dto.query)?;
+        let requested_id = dto
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let key = crate::common::write_guard::user_pref_key(user_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            PREF_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            async {
+                let existing = self.pref_repo.find_by_user_id(user_id).await?;
+                let base_extra = existing.as_ref().and_then(|m| m.extra.clone());
+                let mut schemes = extra_filter_schemes(base_extra.as_deref());
+                let now_ms = chrono::Utc::now().timestamp_millis();
+
+                if let Some(id) = requested_id {
+                    let Some(idx) = schemes.iter().position(|s| s.id == id) else {
+                        return Err(ServiceError::not_found(crate::common::i18n::pick(
+                            "筛选方案不存在",
+                            "Filter scheme not found",
+                        )));
+                    };
+                    if schemes[idx].page_key != page_key {
+                        return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                            "筛选方案所属页面不匹配",
+                            "Filter scheme page does not match",
+                        )));
+                    }
+                    if schemes
+                        .iter()
+                        .enumerate()
+                        .any(|(i, s)| i != idx && s.page_key == page_key && s.name == name)
+                    {
+                        return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                            "同名筛选方案已存在",
+                            "A filter scheme with the same name already exists",
+                        )));
+                    }
+                    let item = &mut schemes[idx];
+                    item.name = name;
+                    item.query = query;
+                    item.updated_at = now_ms;
+                } else if let Some(item) = schemes
+                    .iter_mut()
+                    .find(|s| s.page_key == page_key && s.name == name)
+                {
+                    // 同页同名 = 覆盖，避免用户重复点保存后堆出多条同名字样。
+                    item.query = query;
+                    item.updated_at = now_ms;
+                } else {
+                    if schemes.len() >= MAX_FILTER_SCHEMES
+                        || schemes.iter().filter(|s| s.page_key == page_key).count()
+                            >= MAX_FILTER_SCHEMES_PER_PAGE
+                    {
+                        return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                            "筛选方案数量已达上限，请先删除旧方案",
+                            "Filter scheme limit reached; delete an old scheme first",
+                        )));
+                    }
+                    schemes.push(SavedFilterScheme {
+                        id: format!("fs_{}", uuid::Uuid::new_v4().simple()),
+                        page_key: page_key.clone(),
+                        name: name.clone(),
+                        query: query.clone(),
+                        updated_at: now_ms,
+                    });
+                }
+
+                sort_filter_schemes(&mut schemes);
+                let extra = extra_with_filter_schemes(base_extra.as_deref(), &schemes);
+                let mut model = existing
+                    .unwrap_or_else(|| vo_to_model(&PrefVo::defaults(user_id), tenant_id, None));
+                model.extra = extra;
+                self.pref_repo.upsert(user_id, &model).await?;
+                Ok(schemes)
+            },
+        )
+        .await
+    }
+
+    /// 删除当前用户的一条筛选方案（幂等性由 404 明确告知，不静默成功）。
+    pub async fn delete_filter_scheme(
+        &self,
+        user_id: i64,
+        scheme_id: &str,
+    ) -> Result<Vec<SavedFilterScheme>, ServiceError> {
+        let scheme_id = scheme_id.trim();
+        if scheme_id.is_empty() || scheme_id.chars().count() > 80 {
+            return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                "筛选方案标识非法",
+                "Invalid filter scheme id",
+            )));
+        }
+        let key = crate::common::write_guard::user_pref_key(user_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            PREF_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            async {
+                let Some(mut model) = self.pref_repo.find_by_user_id(user_id).await? else {
+                    return Err(ServiceError::not_found(crate::common::i18n::pick(
+                        "筛选方案不存在",
+                        "Filter scheme not found",
+                    )));
+                };
+                let base_extra = model.extra.clone();
+                let mut schemes = extra_filter_schemes(base_extra.as_deref());
+                let before = schemes.len();
+                schemes.retain(|s| s.id != scheme_id);
+                if schemes.len() == before {
+                    return Err(ServiceError::not_found(crate::common::i18n::pick(
+                        "筛选方案不存在",
+                        "Filter scheme not found",
+                    )));
+                }
+                sort_filter_schemes(&mut schemes);
+                model.extra = extra_with_filter_schemes(base_extra.as_deref(), &schemes);
+                self.pref_repo.upsert(user_id, &model).await?;
+                Ok(schemes)
             },
         )
         .await
@@ -348,6 +600,99 @@ pub fn is_in_dnd_window(start: &str, end: &str, now: &str) -> bool {
     } else {
         n >= s || n < e
     }
+}
+
+/// 筛选方案统一排序：最近更新优先，其次按页面与名称稳定排序。
+fn sort_filter_schemes(list: &mut [SavedFilterScheme]) {
+    list.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.page_key.cmp(&b.page_key))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+/// 校验并收敛筛选方案条件：只接受 JSON 对象内的标量值，丢弃空值，拒绝嵌套/数组。
+fn normalize_filter_scheme_query(query: &Value) -> Result<Value, ServiceError> {
+    let Some(obj) = query.as_object() else {
+        return Err(ServiceError::bad_request(crate::common::i18n::pick(
+            "筛选方案条件必须是 JSON 对象",
+            "Filter scheme query must be a JSON object",
+        )));
+    };
+    if obj.len() > MAX_FILTER_SCHEME_QUERY_KEYS {
+        return Err(ServiceError::bad_request(crate::common::i18n::pick(
+            "筛选方案条件字段过多",
+            "Too many fields in filter scheme query",
+        )));
+    }
+    let mut out = Map::new();
+    for (key, value) in obj {
+        if key.is_empty()
+            || key.trim() != key
+            || key.chars().count() > 100
+            || matches!(key.as_str(), "__proto__" | "prototype" | "constructor")
+        {
+            return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                "筛选方案条件字段名非法",
+                "Invalid field name in filter scheme query",
+            )));
+        }
+        // 分页属于浏览位置，不属于筛选方案；即便调用方误传也不落库。
+        if matches!(key.as_str(), "pageNum" | "pageSize") {
+            continue;
+        }
+        match value {
+            Value::String(s) => {
+                if s.chars().count() > MAX_FILTER_SCHEME_VALUE_CHARS {
+                    return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                        "筛选方案条件值过长",
+                        "Filter scheme value is too long",
+                    )));
+                }
+                if !s.trim().is_empty() {
+                    out.insert(key.clone(), Value::String(s.clone()));
+                }
+            }
+            Value::Bool(b) => {
+                out.insert(key.clone(), Value::Bool(*b));
+            }
+            Value::Number(n) => {
+                if !n.as_f64().map(f64::is_finite).unwrap_or(false) {
+                    return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                        "筛选方案条件值非法",
+                        "Invalid numeric value in filter scheme query",
+                    )));
+                }
+                out.insert(key.clone(), Value::Number(n.clone()));
+            }
+            Value::Null => {}
+            _ => {
+                return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                    "筛选方案只支持标量筛选条件",
+                    "Filter scheme query only supports scalar values",
+                )));
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(ServiceError::bad_request(crate::common::i18n::pick(
+            "当前没有可保存的筛选条件",
+            "No filter conditions to save",
+        )));
+    }
+    let value = Value::Object(out);
+    let size = serde_json::to_string(&value)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX);
+    if size > 32 * 1024 {
+        return Err(ServiceError::bad_request(crate::common::i18n::pick(
+            "筛选方案条件体积过大",
+            "Filter scheme query is too large",
+        )));
+    }
+    Ok(value)
 }
 
 /// 将 PrefVo 转换为可写入库的 Model（tenant_id 随 operator 带出，归 operator 租户）
@@ -553,6 +898,236 @@ mod tests {
         assert!(
             !mutated.contains("user_pref_key("),
             "变异：拆掉 user_pref_key 后判据必须失效 ⇒ 本锁红"
+        );
+    }
+
+    #[test]
+    fn filter_schemes_roundtrip_and_keep_tour_and_unknown_keys() {
+        let schemes = vec![SavedFilterScheme {
+            id: "fs_1".into(),
+            page_key: "/system/user".into(),
+            name: "启用账号".into(),
+            query: serde_json::json!({"status": "0", "pageSizeIgnored": 10}),
+            updated_at: 1700000000000,
+        }];
+        let written = extra_with_filter_schemes(
+            Some(r#"{"tourSeenVersion":"1","futureFeature":{"x":1}}"#),
+            &schemes,
+        )
+        .expect("写方案");
+        let parsed = extra_filter_schemes(Some(&written));
+        assert_eq!(parsed, schemes);
+        assert_eq!(extra_tour_version(Some(&written)).as_deref(), Some("1"));
+        assert!(
+            written.contains("futureFeature"),
+            "未知键必须保留: {written}"
+        );
+
+        // 方案清空后只移除 filterSchemes，引导版本仍保留
+        let cleared = extra_with_filter_schemes(Some(&written), &[]).expect("仍有键");
+        assert!(!cleared.contains("filterSchemes"));
+        assert_eq!(extra_tour_version(Some(&cleared)).as_deref(), Some("1"));
+
+        // update 只写 tourSeenVersion 时也不得抹掉 filterSchemes
+        let tour_updated =
+            extra_with_tour_version(Some(&written), Some("2")).expect("更新引导版本");
+        assert_eq!(extra_filter_schemes(Some(&tour_updated)), schemes);
+        assert_eq!(
+            extra_tour_version(Some(&tour_updated)).as_deref(),
+            Some("2")
+        );
+
+        // 单条损坏只跳过该条
+        let damaged = extra_with_json_key(
+            Some(&written),
+            EXTRA_FILTER_SCHEMES_KEY,
+            Some(serde_json::json!([{"id": 1}, schemes[0]])),
+        )
+        .expect("写脏混合");
+        assert_eq!(extra_filter_schemes(Some(&damaged)).len(), 1);
+    }
+
+    #[test]
+    fn normalize_filter_query_accepts_scalars_only() {
+        let ok = normalize_filter_scheme_query(&serde_json::json!({
+            "userName": "admin",
+            "status": "0",
+            "tenantId": 1,
+            "flag": true,
+            "empty": "",
+            "nil": null
+        }))
+        .expect("合法标量应通过");
+        assert_eq!(
+            ok,
+            serde_json::json!({"userName": "admin", "status": "0", "tenantId": 1, "flag": true})
+        );
+
+        for bad in [
+            serde_json::json!({"nested": {"beginTime": "2026-01-01"}}),
+            serde_json::json!({"arr": [1, 2]}),
+            serde_json::json!({"": "x"}),
+            serde_json::json!({"__proto__": "x"}),
+            serde_json::json!({"x": "a".repeat(MAX_FILTER_SCHEME_VALUE_CHARS + 1)}),
+            serde_json::json!({}),
+        ] {
+            let err = normalize_filter_scheme_query(&bad).unwrap_err();
+            assert_eq!(err.code, 400, "非法条件必须 400: {bad}");
+        }
+        let too_many: Map<String, Value> = (0..=MAX_FILTER_SCHEME_QUERY_KEYS)
+            .map(|i| (format!("k{i}"), Value::String("v".into())))
+            .collect();
+        assert_eq!(
+            normalize_filter_scheme_query(&Value::Object(too_many))
+                .unwrap_err()
+                .code,
+            400
+        );
+        assert_eq!(
+            normalize_filter_scheme_query(&serde_json::json!(["a"]))
+                .unwrap_err()
+                .code,
+            400
+        );
+    }
+
+    /// 真迁移库 + LocalStore 回归（无需 Redis）：筛选方案 CRUD 与 extra 多键共存。
+    #[tokio::test]
+    async fn filter_scheme_crud_uses_real_db_and_local_store() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移测试库");
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysUserPrefService::new(db, store);
+        let uid = 9_628_001_i64;
+
+        svc.update(
+            uid,
+            1,
+            PrefUpdateDto {
+                email_notify: None,
+                sysmsg_notify: None,
+                announce_notify: None,
+                dnd_enabled: None,
+                dnd_start: None,
+                dnd_end: None,
+                tour_seen_version: Some("b628".into()),
+            },
+        )
+        .await
+        .expect("写引导版本");
+
+        let created = svc
+            .save_filter_scheme(
+                uid,
+                1,
+                FilterSchemeSaveDto {
+                    id: None,
+                    page_key: "/system/user".into(),
+                    name: " 启用账号 ".into(),
+                    query: serde_json::json!({
+                        "status": "0",
+                        "userName": "admin",
+                        "pageNum": 3,
+                        "pageSize": 50
+                    }),
+                },
+            )
+            .await
+            .expect("新建方案");
+        assert_eq!(created.len(), 1);
+        let first_id = created[0].id.clone();
+        assert_eq!(created[0].name, "启用账号");
+        assert_eq!(
+            created[0].query,
+            serde_json::json!({"status": "0", "userName": "admin"})
+        );
+
+        // 同页同名覆盖：id 不变、query 更新
+        let overwritten = svc
+            .save_filter_scheme(
+                uid,
+                1,
+                FilterSchemeSaveDto {
+                    id: None,
+                    page_key: "/system/user".into(),
+                    name: "启用账号".into(),
+                    query: serde_json::json!({"status": "1"}),
+                },
+            )
+            .await
+            .expect("同名覆盖");
+        assert_eq!(overwritten.len(), 1);
+        assert_eq!(overwritten[0].id, first_id);
+        assert_eq!(overwritten[0].query, serde_json::json!({"status": "1"}));
+
+        // 再写消息偏好，筛选方案必须仍在；反之引导版本也仍在
+        svc.update(
+            uid,
+            1,
+            PrefUpdateDto {
+                email_notify: None,
+                sysmsg_notify: Some("0".into()),
+                announce_notify: None,
+                dnd_enabled: None,
+                dnd_start: None,
+                dnd_end: None,
+                tour_seen_version: None,
+            },
+        )
+        .await
+        .expect("更新消息偏好");
+        let list = svc.list_filter_schemes(uid).await.expect("回读方案");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, first_id);
+        assert_eq!(
+            svc.get(uid)
+                .await
+                .expect("回读偏好")
+                .tour_seen_version
+                .as_deref(),
+            Some("b628")
+        );
+
+        // 非法嵌套条件 / 不存在 id 均拒绝，且不破坏已有方案
+        assert_eq!(
+            svc.save_filter_scheme(
+                uid,
+                1,
+                FilterSchemeSaveDto {
+                    id: None,
+                    page_key: "/system/user".into(),
+                    name: "坏条件".into(),
+                    query: serde_json::json!({"nested": {"a": 1}}),
+                },
+            )
+            .await
+            .unwrap_err()
+            .code,
+            400
+        );
+        assert_eq!(
+            svc.delete_filter_scheme(uid, "fs_missing")
+                .await
+                .unwrap_err()
+                .code,
+            404
+        );
+        assert_eq!(svc.list_filter_schemes(uid).await.expect("仍在").len(), 1);
+
+        let left = svc
+            .delete_filter_scheme(uid, &first_id)
+            .await
+            .expect("删除方案");
+        assert!(left.is_empty());
+        assert_eq!(
+            svc.get(uid)
+                .await
+                .expect("回读偏好")
+                .tour_seen_version
+                .as_deref(),
+            Some("b628")
         );
     }
 }

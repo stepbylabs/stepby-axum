@@ -5,20 +5,33 @@
 //! 白名单放行哪种操作都仅针对当前登录用户本人，无需 RBAC）：
 //! - GET  /system/profile/pref   查询当前用户消息偏好
 //! - PUT  /system/profile/pref   更新当前用户消息偏好 / 免打扰
+//! - GET  /system/profile/filter-schemes              查询筛选方案
+//! - POST /system/profile/filter-schemes              保存筛选方案
+//! - DELETE /system/profile/filter-schemes/{schemeId} 删除筛选方案
 
 use axum::Router;
-use axum::routing::get;
+use axum::routing::{delete, get};
 use std::sync::Arc;
 
 use crate::handler::sys_user_pref_handler;
 use crate::state::AppState;
 
-/// 用户消息偏好路由（需挂在鉴权中间件下）
+/// 用户消息偏好与个人筛选方案路由（需挂在鉴权中间件下）
 pub fn user_pref_routes() -> Router<Arc<AppState>> {
     Router::new()
         // GET 查询 / PUT 更新当前用户消息偏好
         .route(
             "/system/profile/pref",
             get(sys_user_pref_handler::get_pref).put(sys_user_pref_handler::update_pref),
+        )
+        // 列表筛选方案：仅操作当前登录用户本人的 extra 存档
+        .route(
+            "/system/profile/filter-schemes",
+            get(sys_user_pref_handler::list_filter_schemes)
+                .post(sys_user_pref_handler::save_filter_scheme),
+        )
+        .route(
+            "/system/profile/filter-schemes/{schemeId}",
+            delete(sys_user_pref_handler::delete_filter_scheme),
         )
 }

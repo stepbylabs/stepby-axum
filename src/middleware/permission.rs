@@ -1100,9 +1100,12 @@ pub(crate) fn is_login_only_path(method: &str, path: &str) -> bool {
             | ("PUT", "/system/user/profile/updatePwd")
             | ("POST", "/system/user/profile/avatar")
             | ("GET", "/system/user/deptTree")
-        // ===== 个人消息偏好 / 免打扰（仅本人操作，仅需登录）=====
+        // ===== 个人消息偏好 / 免打扰 / 筛选方案（仅本人操作，仅需登录）=====
             | ("GET", "/system/profile/pref")
             | ("PUT", "/system/profile/pref")
+            | ("GET", "/system/profile/filter-schemes")
+            | ("POST", "/system/profile/filter-schemes")
+            | ("DELETE", "/system/profile/filter-schemes/{schemeId}")
         // ===== 录制快捷命令（仅个人 CRUD 仅登录；execute 走 PERM_ROUTE_TABLE
         //       的 tool:recording:replay——它触发真实回放写操作，必须与直接回放
         //       同一套 middleware 判定：非 PAT 超管短路 + PAT scope 交集，避免
@@ -1951,10 +1954,17 @@ mod tests {
 
     #[test]
     fn test_pref_routes_login_only() {
-        // 个人消息偏好 / 免打扰为本人自助操作，仅需登录
+        // 个人消息偏好 / 免打扰 / 筛选方案为本人自助操作，仅需登录
         assert!(is_login_only_path("GET", "/system/profile/pref"));
         assert!(is_login_only_path("PUT", "/system/profile/pref"));
         assert!(!is_login_only_path("POST", "/system/profile/pref"));
+        assert!(is_login_only_path("GET", "/system/profile/filter-schemes"));
+        assert!(is_login_only_path("POST", "/system/profile/filter-schemes"));
+        assert!(is_login_only_path(
+            "DELETE",
+            "/system/profile/filter-schemes/{schemeId}"
+        ));
+        assert!(!is_login_only_path("PUT", "/system/profile/filter-schemes"));
     }
 
     #[test]
