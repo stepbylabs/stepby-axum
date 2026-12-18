@@ -43,12 +43,13 @@ use crate::repository::sys_user::SysUserRepository;
 use crate::repository::sys_user_role::SysUserRoleRepository;
 use crate::service::SysUserService;
 use crate::shared_store::SharedStore;
+use crate::utils::crypto::token_hash;
 use crate::utils::password::encrypt_password;
 
 /// OAuth state 保存时长（秒）
-const STATE_TTL_SECS: u64 = 600;
+pub(crate) const STATE_TTL_SECS: u64 = 600;
 /// 绑定凭据（handoff）保存时长（秒）
-const HANDOFF_TTL_SECS: u64 = 600;
+pub(crate) const HANDOFF_TTL_SECS: u64 = 600;
 /// 默认新账号初始密码长度
 const AUTH_PWD_LEN: usize = 20;
 /// 生成用户名的最大尝试次数
@@ -103,11 +104,15 @@ fn ensure_provider_writable(operator_tid: i64, provider_tid: i64) -> Result<(), 
     }
 }
 
-/// 生成授权/状态随机串（基于 CSPRNG）
+/// 生成授权/状态随机串（基于 CSPRNG，均匀抽样避免模偏差）
 fn random_token(len: usize) -> String {
+    use rand::Rng;
     const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    (0..len)
-        .map(|_| CHARS[(rand::random::<u32>() as usize) % CHARS.len()] as char)
+    let dist = rand::distributions::Uniform::new(0, CHARS.len());
+    rand::thread_rng()
+        .sample_iter(dist)
+        .take(len)
+        .map(|idx| CHARS[idx] as char)
         .collect()
 }
 
@@ -375,6 +380,40 @@ pub struct UnbindOauthDto {
 pub enum OauthCallResult {
     LoggedIn { username: String },
     NeedBind { handoff: String },
+}
+
+/// 发起授权结果（b626）
+///
+/// `state_nonce` 是发起浏览器持有证明的明文，只允许 handler 写入 HttpOnly Cookie，
+/// 不得进入 JSON 响应体或日志；服务端共享态里只保存其 SHA-256 摘要。
+#[derive(Debug)]
+pub struct OauthBeginOutcome {
+    pub vo: EnabledProviderVo,
+    pub state_nonce: String,
+}
+
+/// 授权回调结果（b626）
+///
+/// `bind_nonce` 仅在 `NeedBind` 分支存在：与 handoff 一起签发给同一发起浏览器，
+/// 由 handler 写入 HttpOnly Cookie；`bind_oauth` 必须同时校验该 Cookie 与发起 IP。
+#[derive(Debug)]
+pub struct OauthCallbackOutcome {
+    pub result: OauthCallResult,
+    pub bind_nonce: Option<String>,
+}
+
+/// 授权 state 记录（JSON 落共享态存储）
+///
+/// b626 起强制包含发起者绑定字段：旧格式（缺字段）反序列化失败按 `state_invalid`
+/// 拒绝，避免升级窗口内的无绑定 state 被继续使用（TTL 仅 10 分钟）。
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct OauthStateInfo {
+    provider_code: String,
+    tenant_tid: Option<i64>,
+    /// 发起授权的可信链客户端 IP（`extract_client_ip` 规范化结果）
+    initiator_ip: String,
+    /// 发起浏览器 nonce 的 SHA-256 摘要
+    browser_nonce_hash: String,
 }
 
 // ==================== Service ====================
@@ -1031,6 +1070,10 @@ impl SysOauthService {
     /// `tenant_tid`：请求 host 解析出的租户（`HostTenant`，台账 P1-2）。该值随 state
     /// 一并写入 Redis，回调时据此还原可见范围，使租户自建 provider 可完成整条匿名授权链路
     /// （列表可见 → 生成授权 URL → 回调换令牌），且回调侧不依赖二次 host 解析。
+    ///
+    /// b626：state 同时绑定发起浏览器 nonce 摘要与发起 IP（`client_ip`）。返回的
+    /// `state_nonce` 明文由 handler 写入 HttpOnly Cookie，回调时必须同浏览器同来源携带，
+    /// 防止攻击者把自己的 state 塞给受害者完成登录 CSRF。
     pub async fn begin_oauth(
         &self,
         provider_code: &str,
@@ -1038,7 +1081,8 @@ impl SysOauthService {
         base_scheme: &str,
         tenant_tid: Option<i64>,
         store: &Arc<dyn SharedStore>,
-    ) -> Result<EnabledProviderVo, ServiceError> {
+        client_ip: &str,
+    ) -> Result<OauthBeginOutcome, ServiceError> {
         let provider = self
             .provider_repo
             .find_by_code(provider_code, tenant_tid)
@@ -1060,14 +1104,18 @@ impl SysOauthService {
         let redirect_uri = self.resolve_redirect_uri(&provider, request_host, base_scheme);
 
         let state = random_token(32);
+        let state_nonce = random_token(32);
         let state_key = format!("oauth:state:{}", state);
-        let state_val = serde_json::json!({
-            "provider_code": provider.provider_code,
+        let state_info = OauthStateInfo {
+            provider_code: provider.provider_code.clone(),
             // P1-2：记录 host 归属租户，回调侧据此复现同一可见范围（state 为服务端随机
             // 且一次性，客户端不可伪造该字段）
-            "tenant_tid": tenant_tid,
-        })
-        .to_string();
+            tenant_tid,
+            initiator_ip: client_ip.to_string(),
+            browser_nonce_hash: token_hash(&state_nonce),
+        };
+        let state_val = serde_json::to_string(&state_info)
+            .map_err(|_| ServiceError::internal(&crate::tr!("error.oauth.unknown_error")))?;
         // 原 `SET key val EX ttl` → store.set_ex（TTL 语义等价；命令级超时由 store 内部管理）
         store
             .set_ex(&state_key, &state_val, STATE_TTL_SECS)
@@ -1093,15 +1141,18 @@ impl SysOauthService {
             urlencode(&provider.scope)
         );
 
-        Ok(EnabledProviderVo {
-            provider_id: provider.provider_id,
-            provider_code: provider.provider_code,
-            provider_name: provider.provider_name,
-            // 与公开列表同一契约：发起登录的响应也带类型，前端无需两套形状
-            // （`begin_oauth` 与 `list_enabled_providers` 产出同一个 Vo）。
-            provider_type: provider.provider_type,
-            authorize_url,
-            redirect_uri,
+        Ok(OauthBeginOutcome {
+            vo: EnabledProviderVo {
+                provider_id: provider.provider_id,
+                provider_code: provider.provider_code,
+                provider_name: provider.provider_name,
+                // 与公开列表同一契约：发起登录的响应也带类型，前端无需两套形状
+                // （`begin_oauth` 与 `list_enabled_providers` 产出同一个 Vo）。
+                provider_type: provider.provider_type,
+                authorize_url,
+                redirect_uri,
+            },
+            state_nonce,
         })
     }
 
@@ -1135,14 +1186,19 @@ impl SysOauthService {
     /// 流程：state 校验 → 授权码换令牌 → 换取用户信息 → 身份映射：
     /// - 已绑定 → LoggedIn
     /// - 未绑定且 auto_create_user='1' → 自动创建本地账号 + 绑定 → LoggedIn
-    /// - 未绑定且 auto_create_user='0' → NeedBind（返回一次性 handoff）
+    /// - 未绑定且 auto_create_user='0' → NeedBind（返回一次性 handoff + 浏览器绑定 nonce）
+    ///
+    /// b626：回调先校验 state 的发起浏览器 nonce（`state_cookie`）与发起 IP（`client_ip`），
+    /// 校验通过后才原子消费 state；校验失败不消费，避免攻击者用伪造回调烧掉受害者的 state。
     pub async fn oauth_callback(
         &self,
         dto: OauthCallbackDto,
         request_host: &str,
         base_scheme: &str,
         store: &Arc<dyn SharedStore>,
-    ) -> Result<OauthCallResult, ServiceError> {
+        client_ip: &str,
+        state_cookie: Option<&str>,
+    ) -> Result<OauthCallbackOutcome, ServiceError> {
         // 上游拒绝授权。b274（V-1）：`err` 是**攻击者/第三方可控**的查询参数——此前直接拼进
         // 错误消息、经 handler 302 到前端登录页展示，构成公开端点上的不可信字符串直出
         // （可被用于在登录页渲染任意文案做钓鱼）。改为 RFC 6749 §5.2 白名单映射：仅用户
@@ -1178,31 +1234,36 @@ impl SysOauthService {
             .state
             .ok_or_else(|| ServiceError::bad_request(&crate::tr!("error.oauth.state_invalid")))?;
 
-        // 校验 state（一次性）：从共享态存储原子取删
+        // 校验 state（b626：先非破坏性读取并验证发起者绑定，通过后再原子取删）
         let state_key = format!("oauth:state:{}", state);
+        let state_invalid = || ServiceError::bad_request(&crate::tr!("error.oauth.state_invalid"));
+        let stored_state_json = self
+            .read_redis_string(&state_key, store)
+            .await?
+            .ok_or_else(&state_invalid)?;
+        let state_info: OauthStateInfo =
+            serde_json::from_str(&stored_state_json).map_err(|_| state_invalid())?;
+        if !binding_matches(
+            &state_info.browser_nonce_hash,
+            &state_info.initiator_ip,
+            client_ip,
+            state_cookie,
+        ) {
+            tracing::warn!(
+                endpoint = "oauth_callback",
+                "OAuth state 发起者绑定校验失败（浏览器凭据或来源 IP 不匹配）"
+            );
+            return Err(state_invalid());
+        }
+        // 校验通过后原子消费；消费值必须与刚校验的版本逐字一致（防并发覆盖/替换）
+        let consumed_state = self.read_and_delete_redis_string(&state_key, store).await?;
+        if consumed_state.as_deref() != Some(stored_state_json.as_str()) {
+            return Err(state_invalid());
+        }
         // (provider_code, tenant_tid)：tenant_tid 由 begin_oauth 写入，用于复现同一
-        // 可见范围（P1-2；缺失字段时为 None，与改造前"仅平台级"行为一致）
-        let (provider_code, state_tid): (String, Option<i64>) =
-            match self.read_and_delete_redis_string(&state_key, store).await? {
-                Some(json_str) => serde_json::from_str::<serde_json::Value>(&json_str)
-                    .ok()
-                    .and_then(|v| {
-                        let code = v
-                            .get("provider_code")
-                            .and_then(|p| p.as_str())
-                            .map(String::from)?;
-                        let tid = v.get("tenant_tid").and_then(|t| t.as_i64());
-                        Some((code, tid))
-                    })
-                    .ok_or_else(|| {
-                        ServiceError::bad_request(&crate::tr!("error.oauth.state_invalid"))
-                    })?,
-                None => {
-                    return Err(ServiceError::bad_request(&crate::tr!(
-                        "error.oauth.state_invalid"
-                    )));
-                }
-            };
+        // 可见范围（P1-2）
+        let provider_code = state_info.provider_code;
+        let state_tid = state_info.tenant_tid;
 
         let provider = self
             .provider_repo
@@ -1284,46 +1345,82 @@ impl SysOauthService {
                 })
                 .await?;
 
-            Ok(OauthCallResult::LoggedIn {
-                username: user_username(&self.user_service, binding.user_id).await?,
+            Ok(OauthCallbackOutcome {
+                result: OauthCallResult::LoggedIn {
+                    username: user_username(&self.user_service, binding.user_id).await?,
+                },
+                bind_nonce: None,
             })
         } else if provider.auto_create_user == "1" {
             // 未绑定 + 自动创建 → 创建账号并绑定
             let username = self
                 .auto_create_and_bind(&provider, &userinfo, token_payload, access_token)
                 .await?;
-            Ok(OauthCallResult::LoggedIn { username })
+            Ok(OauthCallbackOutcome {
+                result: OauthCallResult::LoggedIn { username },
+                bind_nonce: None,
+            })
         } else {
-            // 未绑定 + 需人工绑定 → 返回一次性 handoff
-            let handoff = self.issue_handoff(&provider, &userinfo, store).await?;
-            Ok(OauthCallResult::NeedBind { handoff })
+            // 未绑定 + 需人工绑定 → 返回一次性 handoff + 同一发起浏览器的绑定 nonce
+            let (handoff, bind_nonce) = self
+                .issue_handoff(&provider, &userinfo, client_ip, store)
+                .await?;
+            Ok(OauthCallbackOutcome {
+                result: OauthCallResult::NeedBind { handoff },
+                bind_nonce: Some(bind_nonce),
+            })
         }
     }
 
     // ==================== 绑定管理 ====================
 
-    /// 当前登录账号绑定第三方身份（校验 handoff）
+    /// 当前登录账号绑定第三方身份（校验 handoff + 发起浏览器绑定）
     ///
     /// `operator_tid`：操作者（= 被绑定账号本人）的租户，绑定记录归属被绑定用户的租户。
+    ///
+    /// b626：handoff 是 URL 查询参数承载的一次性凭据，必须同时满足与授权回调一致的
+    /// 发起浏览器 nonce（`handoff_cookie`）与来源 IP（`client_ip`）才允许消费绑定，
+    /// 防止攻击者把自己的第三方身份 handoff 诱导受害者打开后绑定到受害者账号。
     pub async fn bind_oauth(
         &self,
         dto: BindOauthDto,
         user_id: i64,
         store: &Arc<dyn SharedStore>,
         operator_tid: i64,
+        client_ip: &str,
+        handoff_cookie: Option<&str>,
     ) -> Result<OauthBindingVo, ServiceError> {
         // b569：抢 OAuth 提供商写闸后再消费 handoff/校验提供商存活与写绑定，
         // 与提供商删除/改码串行化：已删/改码后旧 handoff 拒绝，绑定不会指向已删或旧码。
         let _provider_guard =
             crate::common::write_guard::acquire_oauth_provider_refs(&self.store).await?;
-        // 校验 handoff 并获取身份
+        // 校验 handoff 并获取身份（b626：先读并验证绑定，通过后再原子消费）
+        let handoff_invalid =
+            || ServiceError::bad_request(&crate::tr!("error.oauth.handoff_invalid"));
         let handoff_key = format!("oauth:handoff:{}", dto.handoff);
-        let json_str = self
+        let stored_json = self
+            .read_redis_string(&handoff_key, store)
+            .await?
+            .ok_or_else(&handoff_invalid)?;
+        let info: HandoffInfo =
+            serde_json::from_str(&stored_json).map_err(|_| handoff_invalid())?;
+        if !binding_matches(
+            &info.browser_nonce_hash,
+            &info.initiator_ip,
+            client_ip,
+            handoff_cookie,
+        ) {
+            tracing::warn!(
+                endpoint = "oauth2/bind",
+                "OAuth handoff 发起者绑定校验失败（浏览器凭据或来源 IP 不匹配）"
+            );
+            return Err(handoff_invalid());
+        }
+        let _consumed = self
             .read_and_delete_redis_string(&handoff_key, store)
             .await?
-            .ok_or_else(|| ServiceError::bad_request(&crate::tr!("error.oauth.handoff_invalid")))?;
-        let info: HandoffInfo = serde_json::from_str(&json_str)
-            .map_err(|_| ServiceError::bad_request(&crate::tr!("error.oauth.handoff_invalid")))?;
+            .filter(|consumed| consumed == &stored_json)
+            .ok_or_else(&handoff_invalid)?;
 
         // 提供商必须仍存活（provider_code 全局唯一）；否则不写孤儿绑定。
         if !self.provider_repo.exists_by_code(&info.provider).await? {
@@ -1421,6 +1518,18 @@ impl SysOauthService {
     }
 
     // ==================== 内部实现 ====================
+
+    /// 共享态存储读取（b626：非破坏性校验前读取）
+    async fn read_redis_string(
+        &self,
+        key: &str,
+        store: &Arc<dyn SharedStore>,
+    ) -> Result<Option<String>, ServiceError> {
+        store.get(key).await.map_err(|e| {
+            tracing::error!("共享态存储读取 oauth 凭据失败: {}", e);
+            ServiceError::internal(&crate::tr!("error.common.cache_failed"))
+        })
+    }
 
     /// 共享态存储一次性取删（原 GET+DEL 两段式 → store.consume 原子 GETDEL 等价迁移）
     async fn read_and_delete_redis_string(
@@ -1823,14 +1932,19 @@ impl SysOauthService {
         )))
     }
 
-    /// 签发绑定凭据（handoff）
+    /// 签发绑定凭据（handoff）与同一发起浏览器的绑定 nonce（b626）
+    ///
+    /// 返回 `(handoff, bind_nonce)`：handoff 经回调 302 查询参数交给前端；bind_nonce
+    /// 只写入 HttpOnly Cookie。共享态中只保存 bind_nonce 的 SHA-256 摘要与发起 IP。
     async fn issue_handoff(
         &self,
         provider: &SysOauthProviderModel,
         identity: &OauthIdentity,
+        initiator_ip: &str,
         store: &Arc<dyn SharedStore>,
-    ) -> Result<String, ServiceError> {
+    ) -> Result<(String, String), ServiceError> {
         let handoff = random_token(48);
+        let bind_nonce = random_token(32);
         let key = format!("oauth:handoff:{}", handoff);
         let info = HandoffInfo {
             provider: provider.provider_code.clone(),
@@ -1841,6 +1955,8 @@ impl SysOauthService {
             access_token: None,
             refresh_token: None,
             expires_at: None,
+            initiator_ip: initiator_ip.to_string(),
+            browser_nonce_hash: token_hash(&bind_nonce),
         };
         let json_str = serde_json::to_string(&info)
             .map_err(|_| ServiceError::internal(&crate::tr!("error.oauth.unknown_error")))?;
@@ -1852,7 +1968,7 @@ impl SysOauthService {
                 tracing::error!("OAuth handoff 写入共享态存储失败: {}", e);
                 ServiceError::internal(&crate::tr!("error.common.cache_failed"))
             })?;
-        Ok(handoff)
+        Ok((handoff, bind_nonce))
     }
 }
 
@@ -1925,9 +2041,48 @@ struct HandoffInfo {
     access_token: Option<String>,
     refresh_token: Option<String>,
     expires_at: Option<chrono::NaiveDateTime>,
+    /// b626：签发 handoff 的授权回调来源 IP（可信代理链解析结果）
+    initiator_ip: String,
+    /// b626：发起浏览器绑定 nonce 的 SHA-256 摘要（明文只在回调响应 Set-Cookie）
+    browser_nonce_hash: String,
 }
 
 // ==================== 辅助函数 ====================
+
+/// 一次性凭据的发起者绑定校验（b626）
+///
+/// 两条判据必须同时成立：
+/// 1. 浏览器 Cookie 中的 nonce 经 SHA-256 后与共享态保存的摘要一致（持有证明，主判据）；
+/// 2. 当前请求的可信链客户端 IP 与发起时记录的 IP 一致（纵深限制，防凭据被跨来源转发）。
+///
+/// 任何字段缺失（未带 Cookie、旧格式条目、空 IP）都按不匹配处理（fail-closed）。
+fn binding_matches(
+    stored_nonce_hash: &str,
+    stored_ip: &str,
+    client_ip: &str,
+    cookie_nonce: Option<&str>,
+) -> bool {
+    let Some(nonce) = cookie_nonce.map(str::trim).filter(|n| !n.is_empty()) else {
+        return false;
+    };
+    if stored_nonce_hash.is_empty() || stored_ip.is_empty() || client_ip.is_empty() {
+        return false;
+    }
+    constant_time_eq(stored_nonce_hash.as_bytes(), token_hash(nonce).as_bytes())
+        && stored_ip == client_ip
+}
+
+/// 定长摘要的常量时间比较，避免逐字节短路比较泄漏摘要前缀匹配长度。
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 
 /// RFC3986 严格百分号编码（空格 → %20、`+` → %2B，非 form_urlencoded 的 + 空格语义）。
 /// 用于把 JWT / username 放入回调 URL 查询串，避免被 parse 为空格。
@@ -2568,8 +2723,25 @@ mod tests {
         assert!(
             g < refresh
                 && callback.contains(".auto_create_and_bind(&provider")
-                && callback.contains("self.issue_handoff(&provider"),
+                && callback.contains(".issue_handoff(&provider"),
             "oauth_callback 必须先抢闸再回读最新 provider 并用其调用自动建号/签发 handoff"
+        );
+        assert!(
+            callback.contains("binding_matches(")
+                && callback.contains("state_cookie")
+                && callback.contains("state_info.initiator_ip"),
+            "oauth_callback 必须在消费 state 前校验发起浏览器 nonce 与发起 IP（b626）"
+        );
+
+        let begin = slice(
+            "pub async fn begin_oauth(",
+            "/// 根据配置 / Host 动态生成回调地址",
+        );
+        assert!(
+            begin.contains("browser_nonce_hash")
+                && begin.contains("initiator_ip")
+                && begin.contains("state_nonce"),
+            "begin_oauth 必须把发起浏览器 nonce 摘要与发起 IP 写入 state（b626）"
         );
 
         let bind = slice("pub async fn bind_oauth(", "/// 当前登录账号解绑第三方身份");
@@ -2581,6 +2753,21 @@ mod tests {
         assert!(
             bind.contains("exists_by_code(&info.provider)"),
             "bind_oauth 必须在闸内校验 handoff 中的提供商仍存活"
+        );
+        assert!(
+            bind.contains("binding_matches(")
+                && bind.contains("handoff_cookie")
+                && bind.contains("info.browser_nonce_hash"),
+            "bind_oauth 必须在消费 handoff 前校验发起浏览器 nonce 与发起 IP（b626）"
+        );
+
+        let issue = slice(
+            "async fn issue_handoff(",
+            "// ==================== 内部结构",
+        );
+        assert!(
+            issue.contains("browser_nonce_hash") && issue.contains("initiator_ip"),
+            "issue_handoff 必须把发起浏览器 nonce 摘要与发起 IP 写入 handoff（b626）"
         );
 
         let auto = slice(
@@ -2834,6 +3021,8 @@ mod tests {
             access_token: None,
             refresh_token: None,
             expires_at: None,
+            initiator_ip: "203.0.113.7".into(),
+            browser_nonce_hash: token_hash("b569-nonce"),
         };
         store
             .set_ex(
@@ -2851,6 +3040,8 @@ mod tests {
                 43,
                 &store,
                 0,
+                "203.0.113.7",
+                Some("b569-nonce"),
             )
             .await
             .expect_err("已删提供商的 handoff 必须拒绝");
@@ -2872,6 +3063,8 @@ mod tests {
             access_token: None,
             refresh_token: None,
             expires_at: None,
+            initiator_ip: "203.0.113.7".into(),
+            browser_nonce_hash: token_hash("b569-nonce"),
         };
         store
             .set_ex(
@@ -2889,9 +3082,354 @@ mod tests {
                 44,
                 &store,
                 0,
+                "203.0.113.7",
+                Some("b569-nonce"),
             )
             .await
             .expect("存活提供商 handoff 正常绑定");
         assert_eq!(bound.provider, "b569_alpha");
+    }
+
+    /// b626：state 与 handoff 必须绑定发起浏览器 nonce 与发起 IP。
+    ///
+    /// 使用真迁移库 + LocalStore 走真实 service 链路：
+    /// - state：错误/缺失 Cookie、错误 IP、旧格式（缺绑定字段）均拒绝且不消费 state；
+    ///   正主校验通过后 state 被原子消费，重放拒绝；
+    /// - handoff：错误/缺失 Cookie、错误 IP 均拒绝且不消费 handoff；匹配后绑定成功，
+    ///   重放（已消费）与旧格式均拒绝。
+    #[tokio::test]
+    async fn oauth_state_and_handoff_require_initiating_browser_and_ip() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let store: Arc<dyn SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let user_service = SysUserService::new(db.clone(), store.clone());
+        let svc = SysOauthService::new(db.clone(), user_service, store.clone());
+        let provider = svc
+            .add_provider(
+                ProviderUpsertDto {
+                    provider_id: None,
+                    provider_code: "b626_alpha".into(),
+                    provider_name: "B626".into(),
+                    provider_type: "oidc".into(),
+                    client_id: "b626-client".into(),
+                    client_secret: "b626-secret".into(),
+                    authorize_url: "https://idp.b626.example/authorize".into(),
+                    token_url: "https://idp.b626.example/token".into(),
+                    user_info_url: "https://idp.b626.example/userinfo".into(),
+                    scope: "openid profile".into(),
+                    redirect_uri: "https://app.b626.example/oauth2/callback".into(),
+                    auto_create_user: Some("0".into()),
+                    enabled: Some("1".into()),
+                    display_order: Some(1),
+                    remark: None,
+                },
+                "b626_tester",
+                0,
+            )
+            .await
+            .expect("新增 b626 测试提供商");
+
+        // ---------- state 绑定 ----------
+        let ip = "203.0.113.7";
+        let outcome = svc
+            .begin_oauth("b626_alpha", "app.b626.example", "https", None, &store, ip)
+            .await
+            .expect("发起授权");
+        let state = outcome
+            .vo
+            .authorize_url
+            .split("state=")
+            .nth(1)
+            .and_then(|s| s.split('&').next())
+            .expect("授权 URL 必须带 state")
+            .to_string();
+        let nonce = outcome.state_nonce.clone();
+        let state_key = format!("oauth:state:{state}");
+        let stored = store
+            .get(&state_key)
+            .await
+            .expect("读取 state")
+            .expect("state 必须写入共享态");
+        assert!(
+            stored.contains("browser_nonce_hash") && stored.contains("initiator_ip"),
+            "state 存储必须含发起者绑定字段"
+        );
+        assert!(
+            !stored.contains(&nonce),
+            "state 存储不得保存浏览器 nonce 明文（只存摘要）"
+        );
+
+        let callback_dto = |state: &str| OauthCallbackDto {
+            code: Some("b626-code".into()),
+            state: Some(state.to_string()),
+            error: None,
+            error_description: None,
+        };
+
+        // 未带 Cookie（攻击者把 state 塞给受害者 / 跨站伪造回调）→ 拒绝且不消费
+        let err = svc
+            .oauth_callback(
+                callback_dto(&state),
+                "app.b626.example",
+                "https",
+                &store,
+                ip,
+                None,
+            )
+            .await
+            .expect_err("缺失 state Cookie 必须拒绝");
+        assert_eq!(err.code, 400);
+        assert_eq!(err.message, crate::tr!("error.oauth.state_invalid"));
+        assert!(
+            store.get(&state_key).await.expect("查询 state").is_some(),
+            "校验失败不得消费 state（避免攻击者烧掉受害者 state）"
+        );
+
+        // Cookie nonce 不匹配 → 拒绝且不消费
+        let err = svc
+            .oauth_callback(
+                callback_dto(&state),
+                "app.b626.example",
+                "https",
+                &store,
+                ip,
+                Some("wrong-nonce"),
+            )
+            .await
+            .expect_err("错误 state Cookie 必须拒绝");
+        assert_eq!(err.code, 400);
+        assert_eq!(err.message, crate::tr!("error.oauth.state_invalid"));
+        assert!(store.get(&state_key).await.expect("查询 state").is_some());
+
+        // Cookie 正确但来源 IP 不一致 → 拒绝且不消费
+        let err = svc
+            .oauth_callback(
+                callback_dto(&state),
+                "app.b626.example",
+                "https",
+                &store,
+                "198.51.100.9",
+                Some(&nonce),
+            )
+            .await
+            .expect_err("来源 IP 不一致必须拒绝");
+        assert_eq!(err.code, 400);
+        assert_eq!(err.message, crate::tr!("error.oauth.state_invalid"));
+        assert!(store.get(&state_key).await.expect("查询 state").is_some());
+
+        // 旧格式（缺发起者绑定字段）即使带 Cookie+IP 也必须拒绝
+        store
+            .set_ex(
+                "oauth:state:b626-legacy",
+                r#"{"provider_code":"b626_alpha","tenant_tid":null}"#,
+                300,
+            )
+            .await
+            .expect("写旧格式 state");
+        let err = svc
+            .oauth_callback(
+                callback_dto("b626-legacy"),
+                "app.b626.example",
+                "https",
+                &store,
+                ip,
+                Some(&nonce),
+            )
+            .await
+            .expect_err("旧格式 state 必须拒绝");
+        assert_eq!(err.code, 400);
+        assert_eq!(err.message, crate::tr!("error.oauth.state_invalid"));
+
+        // 正主：Cookie+IP 匹配 → 消费 state；停用提供商使后续在换令牌前确定性失败
+        svc.toggle_provider(provider.provider_id, "0".into(), 0, None, "b626_tester")
+            .await
+            .expect("停用测试提供商");
+        let err = svc
+            .oauth_callback(
+                callback_dto(&state),
+                "app.b626.example",
+                "https",
+                &store,
+                ip,
+                Some(&nonce),
+            )
+            .await
+            .expect_err("停用提供商应返回 provider_disabled");
+        assert_eq!(err.message, crate::tr!("error.oauth.provider_disabled"));
+        assert!(
+            store.get(&state_key).await.expect("查询 state").is_none(),
+            "校验通过的 state 必须被原子消费"
+        );
+        let replay = svc
+            .oauth_callback(
+                callback_dto(&state),
+                "app.b626.example",
+                "https",
+                &store,
+                ip,
+                Some(&nonce),
+            )
+            .await
+            .expect_err("已消费 state 重放必须拒绝");
+        assert_eq!(replay.message, crate::tr!("error.oauth.state_invalid"));
+
+        // ---------- handoff 绑定 ----------
+        let bind_nonce = "b626-bind-nonce";
+        let handoff_info = HandoffInfo {
+            provider: "b626_alpha".into(),
+            provider_user_id: "sub-b626".into(),
+            nickname: Some("B626".into()),
+            avatar: None,
+            email: None,
+            access_token: None,
+            refresh_token: None,
+            expires_at: None,
+            initiator_ip: ip.into(),
+            browser_nonce_hash: token_hash(bind_nonce),
+        };
+        let handoff_key = "oauth:handoff:b626-h";
+        store
+            .set_ex(
+                handoff_key,
+                &serde_json::to_string(&handoff_info).expect("序列化 handoff"),
+                300,
+            )
+            .await
+            .expect("写 handoff");
+        let bind_dto = || BindOauthDto {
+            handoff: "b626-h".into(),
+        };
+        let bind_count = |db: sea_orm::DatabaseConnection| async move {
+            use crate::entity::sys_oauth_user::{Column as UserCol, Entity as UserEntity};
+            use sea_orm::PaginatorTrait;
+            UserEntity::find()
+                .filter(UserCol::ProviderUserId.eq("sub-b626"))
+                .count(&db)
+                .await
+                .expect("统计绑定数")
+        };
+        assert_eq!(bind_count(db.clone()).await, 0);
+
+        // 攻击者拿着受害者的 handoff 字符串但没有同浏览器 Cookie → 拒绝且不消费
+        let err = svc
+            .bind_oauth(bind_dto(), 44, &store, 0, ip, None)
+            .await
+            .expect_err("缺失 handoff Cookie 必须拒绝");
+        assert_eq!(err.code, 400);
+        assert_eq!(err.message, crate::tr!("error.oauth.handoff_invalid"));
+        assert!(
+            store
+                .get(handoff_key)
+                .await
+                .expect("查询 handoff")
+                .is_some()
+        );
+
+        let err = svc
+            .bind_oauth(bind_dto(), 44, &store, 0, ip, Some("wrong-nonce"))
+            .await
+            .expect_err("错误 handoff Cookie 必须拒绝");
+        assert_eq!(err.code, 400);
+        assert_eq!(err.message, crate::tr!("error.oauth.handoff_invalid"));
+        assert!(
+            store
+                .get(handoff_key)
+                .await
+                .expect("查询 handoff")
+                .is_some()
+        );
+
+        let err = svc
+            .bind_oauth(bind_dto(), 44, &store, 0, "198.51.100.9", Some(bind_nonce))
+            .await
+            .expect_err("来源 IP 不一致必须拒绝");
+        assert_eq!(err.code, 400);
+        assert_eq!(err.message, crate::tr!("error.oauth.handoff_invalid"));
+        assert!(
+            store
+                .get(handoff_key)
+                .await
+                .expect("查询 handoff")
+                .is_some()
+        );
+        assert_eq!(bind_count(db.clone()).await, 0, "被拒绝的绑定不得落库");
+
+        // 旧格式 handoff（缺绑定字段）拒绝
+        store
+            .set_ex(
+                "oauth:handoff:b626-legacy",
+                r#"{"provider":"b626_alpha","provider_user_id":"sub-legacy","nickname":null,"avatar":null,"email":null,"access_token":null,"refresh_token":null,"expires_at":null}"#,
+                300,
+            )
+            .await
+            .expect("写旧格式 handoff");
+        let err = svc
+            .bind_oauth(
+                BindOauthDto {
+                    handoff: "b626-legacy".into(),
+                },
+                44,
+                &store,
+                0,
+                ip,
+                Some(bind_nonce),
+            )
+            .await
+            .expect_err("旧格式 handoff 必须拒绝");
+        assert_eq!(err.code, 400);
+        assert_eq!(err.message, crate::tr!("error.oauth.handoff_invalid"));
+
+        // 正主同浏览器同 IP → 绑定成功；handoff 已消费，重放拒绝
+        let bound = svc
+            .bind_oauth(bind_dto(), 44, &store, 0, ip, Some(bind_nonce))
+            .await
+            .expect("同浏览器同 IP 绑定应成功");
+        assert_eq!(bound.provider, "b626_alpha");
+        assert_eq!(bind_count(db.clone()).await, 1);
+        let replay = svc
+            .bind_oauth(bind_dto(), 44, &store, 0, ip, Some(bind_nonce))
+            .await
+            .expect_err("已消费 handoff 重放必须拒绝");
+        assert_eq!(replay.code, 400);
+        assert_eq!(replay.message, crate::tr!("error.oauth.handoff_invalid"));
+    }
+
+    #[test]
+    fn binding_matches_requires_cookie_digest_and_ip() {
+        let hash = token_hash("nonce-1");
+        assert!(binding_matches(
+            &hash,
+            "203.0.113.7",
+            "203.0.113.7",
+            Some("nonce-1")
+        ));
+        assert!(!binding_matches(
+            &hash,
+            "203.0.113.7",
+            "203.0.113.7",
+            Some("nonce-2")
+        ));
+        assert!(!binding_matches(
+            &hash,
+            "203.0.113.7",
+            "203.0.113.8",
+            Some("nonce-1")
+        ));
+        assert!(!binding_matches(&hash, "203.0.113.7", "203.0.113.7", None));
+        assert!(!binding_matches(
+            &hash,
+            "203.0.113.7",
+            "203.0.113.7",
+            Some("")
+        ));
+        assert!(!binding_matches(
+            "",
+            "203.0.113.7",
+            "203.0.113.7",
+            Some("nonce-1")
+        ));
+        assert!(!binding_matches(&hash, "", "203.0.113.7", Some("nonce-1")));
     }
 }

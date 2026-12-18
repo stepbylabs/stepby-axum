@@ -1,6 +1,7 @@
 // stepby-axum/src/utils/mod.rs
 
 pub mod captcha;
+pub mod cookie;
 pub mod crypto;
 pub mod dns_txt;
 pub mod ip;

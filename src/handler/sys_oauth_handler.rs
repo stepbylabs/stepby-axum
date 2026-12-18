@@ -22,6 +22,8 @@
 //!
 //! 安全设计：
 //! - 回调为浏览器重定向流程，state 一次性校验防 CSRF/重放（Redis）
+//! - b626：state 与 handoff 均绑定发起浏览器 nonce（HttpOnly Cookie）与发起 IP，
+//!   防止攻击者把自己的 state/handoff 诱导给其他账号消费（登录 CSRF / 绑定劫持）
 //! - 回调成功后 token 以查询参数交给前端 /oauth-login 落地，前端存储后立即清理 URL
 //! - provider 出参一概脱敏 client_secret；绑定出参脱敏第三方令牌
 //! - 绑定接口要求登录态（Operator），仅能绑定/解绑自己的账号
@@ -31,8 +33,8 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::HeaderMap;
-use axum::response::Redirect;
+use axum::http::{HeaderMap, HeaderValue};
+use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 use serde::Serialize;
 use utoipa::{IntoParams, ToSchema};
@@ -43,11 +45,17 @@ use crate::middleware::Operator;
 use crate::middleware::tenant_host::HostTenant;
 use crate::service::auth_service::LoginVo;
 use crate::service::sys_oauth_service::{
-    BindOauthDto, EnabledProviderVo, OauthCallResult, ProviderQueryDto, ProviderUpsertDto,
-    ProviderVo,
+    BindOauthDto, EnabledProviderVo, HANDOFF_TTL_SECS, OauthCallResult, OauthCallbackOutcome,
+    ProviderQueryDto, ProviderUpsertDto, ProviderVo, STATE_TTL_SECS,
 };
 use crate::state::AppState;
+use crate::utils::cookie::{build_clear_cookie, build_cookie, cookie_value};
 use crate::utils::ip::{extract_client_ip, trusted_forwarded_proto};
+
+/// 发起 OAuth 授权的浏览器绑定 Cookie（b626：HttpOnly，回调校验后清除）
+const OAUTH_STATE_COOKIE: &str = "stepby_oauth_state";
+/// 绑定第三方身份的一次性 handoff 浏览器绑定 Cookie（b626：HttpOnly，绑定后清除）
+const OAUTH_HANDOFF_COOKIE: &str = "stepby_oauth_handoff";
 
 /// 合作方回调成功后，浏览器落地到前端 /oauth-login 页面（Vue 路由读取 token/handoff）
 const OAUTH_LOGIN_PAGE: &str = "oauth-login";
@@ -128,6 +136,8 @@ pub async fn list_providers(
 ///
 /// 前端拿到 authorize_url 后 `window.location.href = authorizeUrl` 跳转第三方。
 /// state 已由 service 写入 Redis（一次性，防 CSRF/重放）。
+/// b626：同时在响应中下发 HttpOnly state 绑定 Cookie（`stepby_oauth_state`），
+/// 回调必须由同一浏览器携带该 Cookie 且来源 IP 一致才可通过 state 校验。
 #[utoipa::path(
     get,
     path = "/oauth2/authorize",
@@ -145,11 +155,17 @@ pub async fn begin_oauth(
     headers: HeaderMap,
     Query(query): Query<AuthorizeQuery>,
     host_tenant: HostTenant,
-) -> Result<AuthorizeResult, AppError> {
+) -> Result<Response, AppError> {
     let (host, scheme) =
         base_host_scheme(&headers, peer_addr, &state.config.server.trusted_proxies);
+    let client_ip = extract_client_ip(
+        &headers,
+        peer_addr.ip(),
+        &state.config.server.trusted_proxies,
+    );
     // P1-2：host 归属租户随 state 落 Redis，回调侧复现同一 provider 可见范围
-    let authorize_url = state
+    // b626：state 绑定发起浏览器 nonce（HttpOnly Cookie）与发起 IP
+    let outcome = state
         .oauth_service
         .begin_oauth(
             &query.provider_code,
@@ -157,11 +173,24 @@ pub async fn begin_oauth(
             &scheme,
             host_tenant.tid(),
             &state.store,
+            &client_ip,
         )
         .await?;
-    Ok(AuthorizeResult {
-        authorize_url: authorize_url.authorize_url,
-    })
+    let mut resp = AuthorizeResult {
+        authorize_url: outcome.vo.authorize_url,
+    }
+    .into_response();
+    let secure = scheme == "https";
+    append_set_cookie(
+        &mut resp,
+        &build_cookie(
+            OAUTH_STATE_COOKIE,
+            &outcome.state_nonce,
+            STATE_TTL_SECS,
+            secure,
+        ),
+    );
+    Ok(resp)
 }
 
 /// GET /oauth2/callback?code=&state= — 授权回调（浏览器重定向流程，公开）
@@ -187,10 +216,11 @@ pub async fn callback(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(dto): Query<crate::service::sys_oauth_service::OauthCallbackDto>,
-) -> Result<Redirect, AppError> {
+) -> Result<Response, AppError> {
     let (host, scheme) =
         base_host_scheme(&headers, peer_addr, &state.config.server.trusted_proxies);
     let base = format!("{}://{}", scheme, host);
+    let secure = scheme == "https";
     let login_ip = extract_client_ip(
         &headers,
         peer_addr.ip(),
@@ -200,35 +230,67 @@ pub async fn callback(
         .get("user-agent")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
+    let state_cookie = cookie_value(&headers, OAUTH_STATE_COOKIE);
 
     let result = state
         .oauth_service
-        .oauth_callback(dto, &host, &scheme, &state.store)
+        .oauth_callback(
+            dto,
+            &host,
+            &scheme,
+            &state.store,
+            &login_ip,
+            state_cookie.as_deref(),
+        )
         .await;
 
+    // 回调响应统一清除 state Cookie（无论是登录成功、需绑定还是错误，一次性 state 已被消费或失效）
+    let mut cookies = vec![build_clear_cookie(OAUTH_STATE_COOKIE, secure)];
     let redirect = match result {
-        Ok(OauthCallResult::LoggedIn { username }) => {
-            // 复用密码登录链路：JWT 签发 + 登录日志 + 在线映射 + 旧会话清理
-            let vo: LoginVo = state
-                .auth_service
-                .oauth_finalize_login(
-                    &username,
-                    &login_ip,
-                    user_agent,
-                    &state.store,
-                    &state.config.jwt,
-                    &state.ip_locator,
-                )
-                .await?;
-            // URL 编码 username，避免昵称含特殊字符破坏查询参数
-            let bump = url_encode(&username);
-            format!(
-                "{base}/{}?token={}&username={}",
-                OAUTH_LOGIN_PAGE, vo.token, bump
-            )
-        }
-        Ok(OauthCallResult::NeedBind { handoff }) => {
-            format!("{base}/{OAUTH_LOGIN_PAGE}?handoff={handoff}")
+        Ok(outcome) => {
+            let OauthCallbackOutcome { result, bind_nonce } = outcome;
+            match result {
+                OauthCallResult::LoggedIn { username } => {
+                    // 复用密码登录链路：JWT 签发 + 登录日志 + 在线映射 + 旧会话清理
+                    let vo: LoginVo = state
+                        .auth_service
+                        .oauth_finalize_login(
+                            &username,
+                            &login_ip,
+                            user_agent,
+                            &state.store,
+                            &state.config.jwt,
+                            &state.ip_locator,
+                        )
+                        .await?;
+                    // URL 编码 username，避免昵称含特殊字符破坏查询参数
+                    let bump = url_encode(&username);
+                    format!(
+                        "{base}/{}?token={}&username={}",
+                        OAUTH_LOGIN_PAGE, vo.token, bump
+                    )
+                }
+                OauthCallResult::NeedBind { handoff } => {
+                    // b626：handoff 绑定 nonce 写入 HttpOnly Cookie，仅发起浏览器可完成绑定
+                    if let Some(nonce) = bind_nonce {
+                        cookies.push(build_cookie(
+                            OAUTH_HANDOFF_COOKIE,
+                            &nonce,
+                            HANDOFF_TTL_SECS,
+                            secure,
+                        ));
+                    } else {
+                        // 内部不变量破坏：不把无绑定 nonce 的 handoff 交给前端（否则必然绑定失败）
+                        tracing::error!("OAuth 回调 NeedBind 缺少绑定 nonce（内部不变量破坏）");
+                        let msg = url_encode(&crate::tr!("error.oauth.unknown_error"));
+                        return Ok(redirect_with_cookies(
+                            &format!("{base}/{OAUTH_LOGIN_PAGE}?error={msg}"),
+                            &cookies,
+                        ));
+                    }
+                    format!("{base}/{OAUTH_LOGIN_PAGE}?handoff={handoff}")
+                }
+            }
         }
         Err(e) => {
             let msg = url_encode(&e.message);
@@ -237,7 +299,7 @@ pub async fn callback(
     };
 
     // 安全：仅 302，且 target 恒为本站相对路径拼出的同源地址
-    Ok(Redirect::temporary(&redirect))
+    Ok(redirect_with_cookies(&redirect, &cookies))
 }
 
 // ==================== 提供商管理 Handler ====================
@@ -474,19 +536,43 @@ pub async fn my_bindings(
 )]
 pub async fn bind_oauth(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     operator: Operator,
     // `ValidatedJson` 而非裸 `Json`：否则 `BindOauthDto.handoff` 的长度规则永不执行（见该字段注释）
     ValidatedJson(dto): ValidatedJson<BindOauthDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<Response, AppError> {
     let user_id = operator.user_id_i64()?;
+    let client_ip = extract_client_ip(
+        &headers,
+        peer_addr.ip(),
+        &state.config.server.trusted_proxies,
+    );
+    let handoff_cookie = cookie_value(&headers, OAUTH_HANDOFF_COOKIE);
     let binding = state
         .oauth_service
-        .bind_oauth(dto, user_id, &state.store, operator.tenant_id())
+        .bind_oauth(
+            dto,
+            user_id,
+            &state.store,
+            operator.tenant_id(),
+            &client_ip,
+            handoff_cookie.as_deref(),
+        )
         .await?;
-    Ok(AjaxResult::success(serde_json::json!({
+    let mut resp = AjaxResult::success(serde_json::json!({
         "provider": binding.provider,
         "nickname": binding.nickname,
-    })))
+    }))
+    .into_response();
+    // handoff 已消费，成功后清除绑定 nonce Cookie，避免残留在浏览器
+    let secure = trusted_forwarded_proto(
+        &headers,
+        peer_addr.ip(),
+        &state.config.server.trusted_proxies,
+    ) == "https";
+    append_set_cookie(&mut resp, &build_clear_cookie(OAUTH_HANDOFF_COOKIE, secure));
+    Ok(resp)
 }
 
 /// DELETE /oauth2/unbind?provider=xxx — 当前账号解绑第三方身份
@@ -516,6 +602,29 @@ pub async fn unbind_oauth(
 }
 
 // ==================== 辅助函数 ====================
+
+/// 追加一条 `Set-Cookie` 响应头（b626）
+fn append_set_cookie(resp: &mut Response, cookie: &str) {
+    match HeaderValue::from_str(cookie) {
+        Ok(value) => {
+            resp.headers_mut()
+                .append(axum::http::header::SET_COOKIE, value);
+        }
+        Err(e) => {
+            // Cookie 值均为服务端生成的 ASCII 随机串，正常不可达；不记录 Cookie 内容
+            tracing::warn!(error = %e, "Set-Cookie 头构造失败，已跳过写入");
+        }
+    }
+}
+
+/// 构造带一组 `Set-Cookie` 的 302 跳转响应（b626）
+fn redirect_with_cookies(location: &str, cookies: &[String]) -> Response {
+    let mut resp = Redirect::temporary(location).into_response();
+    for cookie in cookies {
+        append_set_cookie(&mut resp, cookie);
+    }
+    resp
+}
 
 /// 计算回调 host 与 scheme（兼容反向代理部署）
 ///
@@ -547,6 +656,42 @@ fn url_encode(s: &str) -> String {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[test]
+    fn redirect_with_cookies_attaches_clear_and_set_headers() {
+        let cookies = vec![
+            build_clear_cookie(OAUTH_STATE_COOKIE, true),
+            build_cookie(OAUTH_HANDOFF_COOKIE, "bind-nonce", HANDOFF_TTL_SECS, true),
+        ];
+        let resp = redirect_with_cookies("http://app.example/oauth-login?handoff=x", &cookies);
+        assert_eq!(resp.status(), axum::http::StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            resp.headers().get("location").and_then(|v| v.to_str().ok()),
+            Some("http://app.example/oauth-login?handoff=x")
+        );
+        let set_cookies: Vec<&str> = resp
+            .headers()
+            .get_all(axum::http::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(
+            set_cookies.len(),
+            2,
+            "应同时写清除 state 与下发 handoff Cookie"
+        );
+        assert!(
+            set_cookies
+                .iter()
+                .any(|c| c.starts_with("stepby_oauth_state=;") && c.contains("Max-Age=0")),
+            "state Cookie 必须被清除: {set_cookies:?}"
+        );
+        assert!(
+            set_cookies.iter().any(|c| *c
+                == "stepby_oauth_handoff=bind-nonce; Path=/; Max-Age=600; HttpOnly; SameSite=Lax; Secure"),
+            "handoff Cookie 必须 HttpOnly+SameSite=Lax+Secure: {set_cookies:?}"
+        );
+    }
 
     #[test]
     fn base_host_scheme_trusts_forwarded_proto_only_from_trusted_proxy() {

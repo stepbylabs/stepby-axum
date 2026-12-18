@@ -40,6 +40,7 @@ use crate::service::sso_service::{
     SsoClientUpsertDto, SsoClientVo, TokenParams,
 };
 use crate::state::AppState;
+use crate::utils::cookie::cookie_value;
 
 /// 会话 Cookie 名（前端 js-cookie 以 SameSite=Lax 写入，顶层导航可携带）
 const SESSION_COOKIE: &str = "Admin-Token";
@@ -1308,20 +1309,6 @@ fn form_urldecode(s: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
-}
-
-/// 从 Cookie 头解析指定 cookie 值
-fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    let raw = headers.get(axum::http::header::COOKIE)?.to_str().ok()?;
-    for pair in raw.split(';') {
-        let pair = pair.trim();
-        if let Some((k, v)) = pair.split_once('=')
-            && k.trim() == name
-        {
-            return Some(v.trim().to_string());
-        }
-    }
-    None
 }
 
 /// 从 Authorization 头提取 Bearer 令牌

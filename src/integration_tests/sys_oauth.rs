@@ -594,3 +594,196 @@ async fn test_oauth_provider_tenant_view_matches_login_page() {
         .await
         .expect("他租删除本租行应成功");
 }
+
+/// b626：OAuth state / handoff 必须绑定发起浏览器 HttpOnly Cookie 与发起 IP。
+///
+/// 端到端校验（需本机 Redis，CI/本地集成库可用时执行）：
+/// 1. `/oauth2/authorize` 下发 `stepby_oauth_state`（HttpOnly+SameSite=Lax）；
+/// 2. 回调缺失 / 错误 state Cookie 均 302 error 并清除 state Cookie；
+/// 3. `/oauth2/bind` 缺失 handoff Cookie 返回 400 且不消费 handoff；同浏览器同 IP 成功并清除 Cookie；重放拒绝。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_oauth_state_and_handoff_require_browser_cookie_and_ip() {
+    let ctx = TestContext::new().await;
+    let created = ctx
+        .send_json(ctx.request(
+            Method::POST,
+            "/system/oauth/provider",
+            Some(serde_json::json!({
+                "providerCode": "b626_it",
+                "providerName": "B626 IT",
+                "providerType": "oidc",
+                "clientId": "b626-cid",
+                "clientSecret": "b626-csec",
+                "authorizeUrl": "https://idp.b626.example/authorize",
+                "tokenUrl": "https://idp.b626.example/token",
+                "userInfoUrl": "https://idp.b626.example/userinfo",
+                "scope": "openid profile",
+                "redirectUri": "https://app.b626.example/oauth2/callback"
+            })),
+        ))
+        .await;
+    let provider_id = created["data"]["providerId"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("新增提供商应返回 providerId，实际: {created}"));
+    ctx.put_json(
+        &format!("/system/oauth/provider/{provider_id}/status?enabled=1"),
+        serde_json::json!({}),
+    )
+    .await;
+
+    // 1. 发起授权：响应下发 HttpOnly state Cookie
+    let (status, headers, body) = ctx
+        .send_binary(ctx.request(Method::GET, "/oauth2/authorize?providerCode=b626_it", None))
+        .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "发起授权应 200");
+    let v: serde_json::Value = serde_json::from_slice(&body).expect("发起授权响应应为 JSON");
+    assert_eq!(v["code"], 200, "发起授权业务码应为 200，实际: {v}");
+    let authorize_url = v["data"]["authorizeUrl"]
+        .as_str()
+        .unwrap_or_else(|| panic!("缺少 authorizeUrl: {v}"));
+    let state = authorize_url
+        .split("state=")
+        .nth(1)
+        .and_then(|s| s.split('&').next())
+        .expect("authorizeUrl 必须带 state")
+        .to_string();
+    let set_cookies: Vec<String> = headers
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|h| h.to_str().ok())
+        .map(str::to_string)
+        .collect();
+    let state_cookie = set_cookies
+        .iter()
+        .find(|c| c.starts_with("stepby_oauth_state="))
+        .unwrap_or_else(|| panic!("发起授权必须下发 state Cookie，实际: {set_cookies:?}"));
+    assert!(
+        state_cookie.contains("HttpOnly") && state_cookie.contains("SameSite=Lax"),
+        "state Cookie 必须 HttpOnly+SameSite=Lax: {state_cookie}"
+    );
+
+    // 2. 回调缺失 / 错误 state Cookie：拒绝并清除 state Cookie
+    let callback_uri = format!("/oauth2/callback?code=it-code&state={state}");
+    let (status, headers, _) = ctx
+        .send_binary(ctx.request(Method::GET, &callback_uri, None))
+        .await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::TEMPORARY_REDIRECT,
+        "回调应 302 重定向"
+    );
+    let location = headers
+        .get("location")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        location.contains("/oauth-login?error="),
+        "缺失 state Cookie 的回调应重定向错误页，实际: {location}"
+    );
+    let cleared = headers
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|h| h.to_str().ok())
+        .any(|c| c.starts_with("stepby_oauth_state=;") && c.contains("Max-Age=0"));
+    assert!(cleared, "回调响应必须清除 state Cookie");
+
+    let mut wrong_cookie_req = ctx.request(Method::GET, &callback_uri, None);
+    wrong_cookie_req.headers_mut().insert(
+        axum::http::header::COOKIE,
+        axum::http::HeaderValue::from_static("stepby_oauth_state=wrong-nonce"),
+    );
+    let (status, headers, _) = ctx.send_binary(wrong_cookie_req).await;
+    assert_eq!(status, axum::http::StatusCode::TEMPORARY_REDIRECT);
+    let location = headers
+        .get("location")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        location.contains("/oauth-login?error="),
+        "错误 state Cookie 的回调应重定向错误页，实际: {location}"
+    );
+
+    // 3. handoff 绑定：缺失 Cookie 拒绝且不消费；携带正确 Cookie 成功；重放拒绝
+    let bind_nonce = "b626-it-bind-nonce";
+    let trusted = &ctx.state.config.server.trusted_proxies;
+    let client_ip =
+        crate::utils::ip::extract_client_ip(&axum::http::HeaderMap::new(), ctx.peer_ip, trusted);
+    let handoff_json = serde_json::json!({
+        "provider": "b626_it",
+        "provider_user_id": "b626-it-sub",
+        "nickname": "B626 IT",
+        "avatar": null,
+        "email": null,
+        "access_token": null,
+        "refresh_token": null,
+        "expires_at": null,
+        "initiator_ip": client_ip,
+        "browser_nonce_hash": crate::utils::crypto::token_hash(bind_nonce),
+    });
+    ctx.state
+        .store
+        .set_ex("oauth:handoff:b626-it", &handoff_json.to_string(), 300)
+        .await
+        .expect("写入测试 handoff");
+
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            "/oauth2/bind",
+            Some(serde_json::json!({ "handoff": "b626-it" })),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::BAD_REQUEST,
+        "缺失 handoff Cookie 应 400，实际: {status} {v}"
+    );
+    assert!(
+        ctx.state
+            .store
+            .get("oauth:handoff:b626-it")
+            .await
+            .expect("查询 handoff")
+            .is_some(),
+        "绑定校验失败不得消费 handoff"
+    );
+
+    let mut bind_req = ctx.request(
+        Method::POST,
+        "/oauth2/bind",
+        Some(serde_json::json!({ "handoff": "b626-it" })),
+    );
+    bind_req.headers_mut().insert(
+        axum::http::header::COOKIE,
+        axum::http::HeaderValue::from_str(&format!("stepby_oauth_handoff={bind_nonce}"))
+            .expect("构造 Cookie 头"),
+    );
+    let (status, headers, body) = ctx.send_binary(bind_req).await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::OK,
+        "同浏览器同 IP 绑定应 200"
+    );
+    let v: serde_json::Value = serde_json::from_slice(&body).expect("绑定响应应为 JSON");
+    assert_eq!(v["code"], 200, "绑定业务码应为 200，实际: {v}");
+    let cleared_handoff = headers
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|h| h.to_str().ok())
+        .any(|c| c.starts_with("stepby_oauth_handoff=;") && c.contains("Max-Age=0"));
+    assert!(cleared_handoff, "绑定成功后必须清除 handoff Cookie");
+
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            "/oauth2/bind",
+            Some(serde_json::json!({ "handoff": "b626-it" })),
+        ))
+        .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        v["message"],
+        crate::tr!("error.oauth.handoff_invalid"),
+        "已消费 handoff 重放必须拒绝，实际: {v}"
+    );
+}
