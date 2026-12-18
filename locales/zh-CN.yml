@@ -953,6 +953,7 @@ log:
     tenant_disabled: 租户已停用
     tenant_grace: 租户已到期（宽限期内只读）
     unlock_failed: 锁屏解锁失败（密码错误）
+    update_pwd_failed: 个人改密失败（原密码错误）
   oauth:
     login_success: "第三方登录成功（%{provider}）"
     login_failed: "第三方登录失败（%{provider}）"

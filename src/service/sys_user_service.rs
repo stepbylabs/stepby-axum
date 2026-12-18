@@ -29,6 +29,7 @@ use crate::common::i18n::pick_owned;
 use crate::common::page::{PageDomain, default_page_num, default_page_size};
 use crate::common::sort::{self, SortOrder};
 use crate::entity::sys_dept::Model as SysDeptModel;
+use crate::entity::sys_logininfor;
 use crate::entity::sys_post::Model as SysPostModel;
 use crate::entity::sys_role::Model as SysRoleModel;
 use crate::entity::sys_user::{
@@ -36,6 +37,7 @@ use crate::entity::sys_user::{
 };
 use crate::entity::sys_user_post::ActiveModel as SysUserPostActiveModel;
 use crate::repository::sys_dept::SysDeptRepository;
+use crate::repository::sys_logininfor::SysLogininforRepository;
 use crate::repository::sys_post::SysPostRepository;
 use crate::repository::sys_role::SysRoleRepository;
 use crate::repository::sys_role_dept::SysRoleDeptRepository;
@@ -44,6 +46,9 @@ use crate::repository::sys_user_dept::SysUserDeptRepository;
 use crate::repository::sys_user_post::SysUserPostRepository;
 use crate::repository::sys_user_role::SysUserRoleRepository;
 use crate::shared_store::SharedStore;
+use crate::shared_store::lockout::{
+    LOGIN_FAIL_PREFIX, LOGIN_FAIL_TTL, MAX_LOGIN_FAIL_COUNT, fail_count_from_store, login_fail_key,
+};
 use crate::utils::masking;
 use crate::utils::password::{
     encrypt_password, validate_password_complexity, verify_password_with_upgrade_hint,
@@ -862,6 +867,8 @@ pub struct SysUserService {
     role_dept_repo: SysRoleDeptRepository,
     /// 租户套餐/配额服务（多租户 §27.1 决策 10：账号配额校验）
     tenant_service: crate::service::SysTenantService,
+    /// 登录日志仓库（个人改密的旧口令失败要进管理员可见的审计面，b624）
+    logininfor_repo: SysLogininforRepository,
     /// 共享态存储（权限缓存失效）
     store: Arc<dyn SharedStore>,
 }
@@ -877,7 +884,8 @@ impl SysUserService {
             post_repo: SysPostRepository::new(db.clone()),
             role_repo: SysRoleRepository::new(db.clone()),
             tenant_service: crate::service::SysTenantService::new(db.clone(), store.clone()),
-            role_dept_repo: SysRoleDeptRepository::new(db),
+            role_dept_repo: SysRoleDeptRepository::new(db.clone()),
+            logininfor_repo: SysLogininforRepository::new(db),
             store,
         }
     }
@@ -3160,6 +3168,8 @@ impl SysUserService {
         &self,
         user_id: i64,
         dto: UserPwdUpdateDto,
+        login_ip: &str,
+        user_agent: &str,
     ) -> Result<(), ServiceError> {
         crate::common::i18n::validate(&dto)?;
 
@@ -3183,6 +3193,23 @@ impl SysUserService {
         if existing.del_flag.as_deref() == Some("2") {
             return Err(ServiceError::not_found(&crate::tr!("error.user.not_found")));
         }
+        let username = existing.user_name.clone();
+
+        // b624：旧口令再认证与登录 / 锁屏解锁共用**同一枚** `login_fail:{username}` 计数。
+        //
+        // 改造前这里是"第五条验密路径"：只受令牌桶约束，失败不计数、不写登录日志，
+        // 也不受账号锁定约束——拿着一枚被窃会话的攻击者可以在这个端点慢慢猜口令，
+        // 猜中即可改密接管账号；管理员在登录日志里看不到任何痕迹，账号锁定也不会触发。
+        // 闸门放在 Argon2 之前：已锁定时不再付一次昂贵的哈希（与 unlock 同序）。
+        self.ensure_password_recheck_allowed(
+            &username,
+            existing.tenant_id,
+            user_id,
+            login_ip,
+            user_agent,
+        )
+        .await?;
+        let fail_key = login_fail_key(LOGIN_FAIL_PREFIX, &username);
 
         // 校验旧密码（支持 MD5→Argon2 自动升级）
         // Argon2 verify 是 CPU 密集型同步操作，用 spawn_blocking 包裹避免阻塞 Tokio runtime（P0-31）
@@ -3201,6 +3228,26 @@ impl SysUserService {
             ServiceError::internal(&crate::tr!("error.auth.password_verify_failed"))
         })?;
         if !verify_result.is_valid {
+            // 记账失败必须 fail-closed：否则"计数写不进去"就等于"锁定不存在"，
+            // 攻击者只要让存储报错就能继续无限试（与登录链同一取值方向）。
+            let _: i64 = self
+                .store
+                .incr_with_ttl(&fail_key, u64::try_from(LOGIN_FAIL_TTL).unwrap_or(0))
+                .await
+                .map_err(|e| {
+                    tracing::error!("个人改密失败计数更新失败（fail-closed）: {}", e);
+                    ServiceError::new(503, crate::tr!("error.auth.auth_unavailable"))
+                })?;
+            self.write_login_log_best_effort(
+                &username,
+                login_ip,
+                user_agent,
+                "1",
+                &crate::tr!("log.auth.update_pwd_failed"),
+                existing.tenant_id,
+                user_id,
+            )
+            .await;
             return Err(ServiceError::bad_request(&crate::tr!(
                 "error.auth.old_password_wrong"
             )));
@@ -3235,7 +3282,101 @@ impl SysUserService {
             return Err(user_write_miss_error(self.db(), user_id, false).await?);
         }
 
+        // 成功后再清零：与登录成功同口径（错 4 次后输对，不应把余额留给下一次手误）。
+        // best-effort——口令已经落库，清计数失败只影响下一次的严格度，不应让用户看到失败。
+        if let Err(e) = self.store.del(&[fail_key]).await {
+            tracing::warn!("个人改密成功后失败计数清除失败（不阻断改密）: {}", e);
+        }
+
         Ok(())
+    }
+
+    /// 旧口令重认证闸：与登录/锁屏解锁共用 `login_fail:` 账号配额（b624）。
+    ///
+    /// 读取口径走 [`fail_count_from_store`]（畸形/负值 fail-closed 按已锁定）；
+    /// 存储查询失败返回 503 而非放行——否则"存储故障"就等于"锁定不存在"。
+    async fn ensure_password_recheck_allowed(
+        &self,
+        username: &str,
+        tenant_id: i64,
+        user_id: i64,
+        login_ip: &str,
+        user_agent: &str,
+    ) -> Result<(), ServiceError> {
+        let fail_key = login_fail_key(LOGIN_FAIL_PREFIX, username);
+        let (fail_count, malformed) = fail_count_from_store(
+            self.store.get(&fail_key).await.map_err(|e| {
+                tracing::error!("个人改密失败计数查询失败（fail-closed）: {}", e);
+                ServiceError::new(503, crate::tr!("error.auth.auth_unavailable"))
+            })?,
+            MAX_LOGIN_FAIL_COUNT,
+        );
+        if malformed {
+            tracing::warn!(
+                "个人改密失败计数存储值不可解析（或为负），按已锁定处理（fail-closed，TTL 后自动收敛）"
+            );
+        }
+        if fail_count >= MAX_LOGIN_FAIL_COUNT {
+            self.write_login_log_best_effort(
+                username,
+                login_ip,
+                user_agent,
+                "1",
+                &crate::tr!("log.auth.password_locked"),
+                tenant_id,
+                user_id,
+            )
+            .await;
+            return Err(
+                ServiceError::new(429, crate::tr!("error.auth.password_locked")).with_retry_after(
+                    crate::shared_store::lockout_retry_after_secs(
+                        self.store.as_ref(),
+                        &fail_key,
+                        LOGIN_FAIL_TTL as u64,
+                    )
+                    .await,
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    /// 个人改密的审计落点（best-effort：日志写失败只 WARN，不掩盖 400/429）。
+    ///
+    /// b624：与 `AuthService::write_login_log_best_effort` 同一张 `sys_logininfor` 表、
+    /// 同一组浏览器/OS 解析口径，管理员的「登录日志」页面能看到改密口的失败尝试。
+    async fn write_login_log_best_effort(
+        &self,
+        username: &str,
+        login_ip: &str,
+        user_agent: &str,
+        status: &str,
+        msg: &str,
+        tenant_id: i64,
+        user_id: i64,
+    ) {
+        let browser = crate::service::auth_service::parse_browser(user_agent);
+        let os = crate::service::auth_service::parse_os(user_agent);
+        let mut am = sys_logininfor::ActiveModel {
+            ..Default::default()
+        };
+        am.tenant_id = Set(tenant_id);
+        am.user_id = Set(user_id);
+        am.user_name = Set(Some(username.to_string()));
+        am.ipaddr = Set(Some(login_ip.to_string()));
+        am.browser = Set(Some(browser));
+        am.os = Set(Some(os));
+        am.status = Set(Some(status.to_string()));
+        am.msg = Set(Some(msg.to_string()));
+        am.login_time = Set(Some(crate::common::datetime::now_naive()));
+        if let Err(e) = self.logininfor_repo.insert(am).await {
+            tracing::warn!(
+                username,
+                status,
+                error = %e,
+                "个人改密登录日志写入失败（best-effort，不影响改密结果）"
+            );
+        }
     }
 
     /// 启停用户
@@ -4375,6 +4516,80 @@ pub(crate) async fn update_user_if_snapshot_unchanged(
 mod tests {
     use super::*;
 
+    /// b624：改密闸的行为测试（不是形状锁）——5 次失败后必须 429 且带 Retry-After，
+    /// 畸形计数按已锁定处理，清零后恢复放行。
+    #[tokio::test]
+    async fn password_recheck_gate_locks_at_threshold_and_recovers_after_clear() {
+        let path = std::env::temp_dir().join(format!(
+            "b624_pwd_gate_{}.db",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            path.to_string_lossy().replace('\\', "/")
+        );
+        let db = sea_orm::Database::connect(&url)
+            .await
+            .expect("连接临时测试库失败");
+        crate::initialize::schema::create_shared_store_tables(&db)
+            .await
+            .expect("建共享态表失败");
+        let store = Arc::new(crate::shared_store::local_store::LocalStore::new(
+            db.clone(),
+        ));
+        let svc = SysUserService::new(db.clone(), store.clone());
+        let key = login_fail_key(LOGIN_FAIL_PREFIX, "ProbeUser");
+
+        // 未失败：放行
+        svc.ensure_password_recheck_allowed("ProbeUser", 0, 1, "127.0.0.1", "UA")
+            .await
+            .expect("零失败必须放行");
+
+        // 4 次仍放行，第 5 次达到阈值即锁（与登录链 `>= MAX` 同口径）
+        for _ in 0..(MAX_LOGIN_FAIL_COUNT - 1) {
+            let _: i64 = store
+                .incr_with_ttl(&key, LOGIN_FAIL_TTL as u64)
+                .await
+                .unwrap();
+        }
+        svc.ensure_password_recheck_allowed("ProbeUser", 0, 1, "127.0.0.1", "UA")
+            .await
+            .expect("未达上限必须放行");
+        let _: i64 = store
+            .incr_with_ttl(&key, LOGIN_FAIL_TTL as u64)
+            .await
+            .unwrap();
+        let err = svc
+            .ensure_password_recheck_allowed("ProbeUser", 0, 1, "127.0.0.1", "UA")
+            .await
+            .expect_err("达到上限必须拒绝");
+        assert_eq!(err.code, 429, "锁定必须是 429（前端据此起倒计时）");
+        let retry = err.retry_after.expect("429 必须带 Retry-After");
+        assert!(
+            (1..=LOGIN_FAIL_TTL as u64).contains(&retry),
+            "Retry-After 必须落在窗口内: {retry}"
+        );
+
+        // 畸形值 fail-closed：当成已锁定，而不是"从未失败"
+        store.set_ex(&key, "not-a-number", 60).await.unwrap();
+        let malformed = svc
+            .ensure_password_recheck_allowed("ProbeUser", 0, 1, "127.0.0.1", "UA")
+            .await
+            .expect_err("畸形计数必须按已锁定处理");
+        assert_eq!(malformed.code, 429);
+
+        // 管理员解锁/成功改密走的清零出口：恢复放行
+        store.del(&[key]).await.unwrap();
+        svc.ensure_password_recheck_allowed("ProbeUser", 0, 1, "127.0.0.1", "UA")
+            .await
+            .expect("清零后必须放行");
+
+        drop(svc);
+        drop(store);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
     /// 数据规则上下文里的部门子树读取：返回"没有上抛"的调用点个数。
     ///
     /// 判据必须**逐点**查而不是"文件里出现过 `.await?`"——存在一处上抛不能证明另一处也上抛
@@ -4632,6 +4847,52 @@ mod tests {
         assert!(
             prod.contains("error.user.higher_role_forbidden"),
             "更高角色拒绝文案必须出现在导入更新分支"
+        );
+    }
+
+    /// b624 形状锁：个人改密必须接入 `login_fail:` 账号锁定族。
+    ///
+    /// 纯函数测试证明不了接线：把闸门、计数与清零整段删掉，`cargo test` 依旧全绿，
+    /// 而端点会退回"可无限猜旧口令、失败不进登录日志"的状态。这里按生产视图锁定
+    /// 四件事：闸门读取、失败自增、429 的 Retry-After、成功清零。
+    #[test]
+    fn update_user_password_is_wired_to_login_lockout() {
+        let src = include_str!("sys_user_service.rs");
+        let prod = crate::common::prod_scan::cut_at_test_attr(src);
+        let start = prod
+            .find("pub async fn update_user_password")
+            .expect("采集面异常：生产视图里找不到 update_user_password");
+        let rest = &prod[start..];
+        let end = rest
+            .find("/// 个人改密的审计落点")
+            .expect("采集面异常：找不到 update_user_password 的结束边界");
+        let body = &rest[..end];
+
+        assert!(
+            body.contains("login_fail_key(LOGIN_FAIL_PREFIX"),
+            "改密口必须使用与登录/解锁同一枚 login_fail 键"
+        );
+        assert_eq!(
+            body.matches("fail_count_from_store(").count(),
+            1,
+            "锁定闸必须读一次失败计数（多一处=两套判据，少一处=可无限试）"
+        );
+        assert_eq!(
+            body.matches("incr_with_ttl(&fail_key").count(),
+            1,
+            "旧口令错误必须自增同一枚计数"
+        );
+        assert!(
+            body.contains("with_retry_after"),
+            "锁定响应必须带 Retry-After，前端倒计时才有依据"
+        );
+        assert!(
+            body.contains("log.auth.update_pwd_failed"),
+            "失败尝试必须写入登录日志（管理员可见的审计面）"
+        );
+        assert!(
+            body.contains("store.del(&[fail_key])"),
+            "校验成功后必须清零，与登录成功同口径"
         );
     }
 

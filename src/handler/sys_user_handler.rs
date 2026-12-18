@@ -20,11 +20,12 @@
 
 use crate::common::extract::LenientForm;
 use axum::Json;
-use axum::extract::{Multipart, Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::extract::{ConnectInfo, Multipart, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use garde::Validate;
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use utoipa::{IntoParams, ToSchema};
 
@@ -1020,16 +1021,30 @@ pub async fn reset_pwd(
     responses(
         (status = 200, description = "改密成功", body = AjaxResult<serde_json::Value>),
         (status = 400, description = "参数错误或旧密码错误"),
+        (status = 429, description = "旧密码错误次数过多（账号临时锁定）"),
         (status = 500, description = "密码已修改但会话吊销失败（请重新登录）"),
     ),
     tag = "system-user"
 )]
 pub async fn update_profile_pwd(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<ProfilePwdDto>,
 ) -> Result<AjaxResult<serde_json::Value>, AppError> {
     let user_id: i64 = operator.user_id_i64()?;
+    // b624：改密口的旧口令失败要落 `login_fail:` 计数与登录日志，来源信息必须与
+    // `/login`、`/unlockscreen` 同源提取（否则审计里看到的 IP/UA 是空的）。
+    let login_ip = crate::utils::ip::extract_client_ip(
+        &headers,
+        peer_addr.ip(),
+        &state.config.server.trusted_proxies,
+    );
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let pwd_dto = UserPwdUpdateDto {
         old_password: dto.old_password,
         new_password: dto.new_password,
@@ -1047,7 +1062,7 @@ pub async fn update_profile_pwd(
     // 步骤1：更新 DB 密码
     state
         .user_service
-        .update_user_password(user_id, pwd_dto)
+        .update_user_password(user_id, pwd_dto, &login_ip, user_agent)
         .await?;
 
     // 步骤2：撤权（pwd_ver 递增 + 吊销本人全部 SSO 令牌）

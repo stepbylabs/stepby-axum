@@ -954,6 +954,7 @@ log:
     tenant_disabled: Tenant has been disabled
     tenant_grace: Tenant has expired (read-only during grace period)
     unlock_failed: Screen unlock failed (wrong password)
+    update_pwd_failed: Password change failed (incorrect old password)
   oauth:
     login_success: "Third-party login successful (%{provider})"
     login_failed: "Third-party login failed (%{provider})"

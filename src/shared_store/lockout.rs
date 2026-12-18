@@ -29,6 +29,15 @@ use super::{SharedStore, StoreError};
 /// 登录密码失败计数前缀（按归一化用户名分键）。
 pub const LOGIN_FAIL_PREFIX: &str = "login_fail";
 
+/// 口令失败次数上限（每账号，窗口 [`LOGIN_FAIL_TTL`]）。
+///
+/// b624：从 `auth_service` 迁入。登录、锁屏解锁、**个人改密**三条"证明旧口令"的链
+/// 必须共用同一配额——否则改密口就是那条第 5 次尝试仍可无限试的旁路。
+pub const MAX_LOGIN_FAIL_COUNT: i64 = 5;
+
+/// 口令失败计数 TTL（秒，5 分钟固定窗口）。
+pub const LOGIN_FAIL_TTL: i64 = 300;
+
 /// 登录 TOTP 验证码失败计数前缀（同样按归一化用户名分键）。
 ///
 /// 与密码锁定分开计数的理由：密码正确但 TOTP 连续错，说明第一因子已经失守，

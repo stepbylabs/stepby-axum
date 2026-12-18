@@ -44,10 +44,6 @@ use crate::utils::password::{
     verify_password_with_upgrade_hint,
 };
 
-/// 登录失败次数上限（每用户，5 分钟窗口）
-const MAX_LOGIN_FAIL_COUNT: i64 = 5;
-/// 登录失败计数 TTL（秒，5 分钟）
-const LOGIN_FAIL_TTL: i64 = 300;
 /// 同 IP 登录尝试上限（1 分钟窗口）
 ///
 /// L-4：从 10 提升至 20，避免企业 NAT/校园网出口 IP 共享场景下正常用户被误限流。
@@ -63,7 +59,8 @@ const LOGIN_IP_TTL: i64 = 60;
 /// 与 `admin` 同账号）解锁返回成功而账号仍然锁定。迁移后调用点只剩导入，结构上
 /// 不再有第二份 `format!` 的机会。
 use crate::shared_store::lockout::{
-    LOGIN_FAIL_PREFIX, TOTP_LOGIN_FAIL_PREFIX, fail_count_from_store, login_fail_key,
+    LOGIN_FAIL_PREFIX, LOGIN_FAIL_TTL, MAX_LOGIN_FAIL_COUNT, TOTP_LOGIN_FAIL_PREFIX,
+    fail_count_from_store, login_fail_key,
 };
 
 // ==================== DTO / Vo 定义 ====================
@@ -2238,6 +2235,12 @@ impl AuthService {
                         "error.auth.login_failed"
                     )));
                 }
+                // b624：成功解锁与登录成功同口径清零。b623 只做了"锁定闸"，未做"成功后
+                // 复位"——错 4 次再输对，计数仍停在 4，下一次手误就直接锁 5 分钟；同一枚
+                // `login_fail:` 键在登录链成功时会 DEL，解锁链不清零就是第二种复位策略。
+                if let Err(e) = store.del(&[fail_key]).await {
+                    tracing::warn!("锁屏解锁成功后失败计数清除失败（不阻断解锁）: {}", e);
+                }
                 Ok(())
             },
         )
@@ -2341,7 +2344,7 @@ impl AuthService {
 /// - 仅做子串匹配，无法识别版本号、引擎分支、移动端浏览器（如 Chrome Mobile / Samsung Internet / Opera）
 /// - UA 伪装场景下结果不准确（curl/Postman 自定义 UA 会被归类为 Unknown 或误判）
 /// - 仅用于登录日志展示，不影响鉴权安全；如需精确解析请引入 `ua-parser` 等专门 crate
-fn parse_browser(ua: &str) -> String {
+pub(crate) fn parse_browser(ua: &str) -> String {
     if ua.contains("Edg") {
         "Edge".to_string()
     } else if ua.contains("Chrome") {
@@ -2363,7 +2366,7 @@ fn parse_browser(ua: &str) -> String {
 /// - 无法区分 Windows 10 / 11、macOS 各版本、Android 各版本
 /// - 无法识别 HarmonyOS、ChromeOS、各类 Linux 发行版
 /// - 仅用于登录日志展示，不影响鉴权安全
-fn parse_os(ua: &str) -> String {
+pub(crate) fn parse_os(ua: &str) -> String {
     if ua.contains("Windows") {
         "Windows".to_string()
     } else if ua.contains("iPhone") || ua.contains("iPad") {
@@ -2944,6 +2947,28 @@ fn dummy_argon2_phc() -> String {
 mod tests {
     use super::*;
     use crate::entity::sys_menu::Model as SysMenuModel;
+
+    /// b624 形状锁：锁屏解锁成功后必须清零 `login_fail:` 计数。
+    ///
+    /// b623 只补了"锁定闸"，没补"成功后复位"：错 4 次再输对，计数仍停在 4，
+    /// 下一次手误就直接锁 5 分钟。登录链成功会 DEL 同一枚键，解锁链也必须同口径。
+    #[test]
+    fn unlock_success_clears_login_fail_counter() {
+        let src = include_str!("auth_service.rs");
+        let prod = crate::common::prod_scan::cut_at_test_attr(src);
+        let start = prod
+            .find("pub async fn unlock_screen")
+            .expect("采集面异常：生产视图里找不到 unlock_screen");
+        let rest = &prod[start..];
+        let end = rest
+            .find("// ==================== 内部辅助方法")
+            .expect("采集面异常：找不到 unlock_screen 的结束边界");
+        let body = &rest[..end];
+        assert!(
+            body.contains("store.del(&[fail_key])"),
+            "解锁成功后必须清零同一枚 login_fail 计数（否则成功不重置，余额留给下一次手误）"
+        );
+    }
 
     /// 构造测试用菜单模型
     #[allow(clippy::too_many_arguments)]
