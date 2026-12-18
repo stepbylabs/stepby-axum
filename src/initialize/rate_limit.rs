@@ -471,6 +471,47 @@ pub const SENSITIVE_LIMIT_TIERS: &[(&str, i32, f64, &str)] = &[
     ),
 ];
 
+/// 敏感限流档位的 HTTP 方法范围**例外表**。
+///
+/// `sys_rate_limit` 只按 `route_pattern` 匹配、没有 method 列；当同一路由模板同时承载
+/// **读接口**与敏感写接口（例如 `GET /system/user/profile/tokens` 列表 + `POST` 新建、
+/// `GET /system/backup/{backupId}` 详情 + `DELETE` 删除）时，若 read 请求也命中紧档位，
+/// 正常浏览（进个人中心子页、连看几条备份详情）会被误伤成 429。
+///
+/// 口径：只有登记在此表的路由按方法命中；表外的路由保持原语义（所有方法都走独立档位，
+/// 例如纯 GET 数据外带接口 `/monitor/operlog/archive/{anchorId}`、纯写端点）。
+/// 未登记路由默认放行所有方法，登记路由不在方法白名单内时由中间件回落 `*` 全局档。
+pub const SENSITIVE_TIER_METHOD_SCOPES: &[(&str, &[&str])] = &[
+    ("/system/user/profile/tokens", &["POST"]),
+    ("/system/user/{id}", &["DELETE"]),
+    ("/system/role/{id}", &["DELETE"]),
+    ("/system/menu/{id}", &["DELETE"]),
+    ("/system/role/field-perm/{roleId}", &["PUT"]),
+    ("/system/rateLimit/{id}", &["DELETE"]),
+    ("/system/backup/{backupId}", &["DELETE"]),
+    ("/system/dataRule/{id}", &["PUT", "DELETE"]),
+    (
+        "/system/oauth/client/{id}/rotate-secret",
+        &["POST", "DELETE"],
+    ),
+];
+
+/// 判断请求方法是否应命中该路由的敏感档位。
+///
+/// 未在 [`SENSITIVE_TIER_METHOD_SCOPES`] 登记 ⇒ 所有方法照旧命中独立档位；
+/// 已登记 ⇒ 仅登记的方法命中，其余方法（典型是 GET/HEAD 读接口）回落 `*` 全局档。
+pub fn sensitive_tier_method_allowed(route: &str, method: &str) -> bool {
+    match SENSITIVE_TIER_METHOD_SCOPES
+        .iter()
+        .find(|(pattern, _)| *pattern == route)
+    {
+        Some((_, methods)) => methods
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(method)),
+        None => true,
+    }
+}
+
 /// 幂等播种敏感操作限流档位。
 ///
 /// 只补**缺失**的 `route_pattern`：已存在则保持现值（运行态优先，管理员在管理端调过的
@@ -683,6 +724,93 @@ mod tests {
                 !pattern.contains(':'),
                 "{pattern} 含 `:`，疑似旧的 `:id` 路径参数写法；本仓路由模板用 `{{id}}`"
             );
+        }
+    }
+
+    /// 方法范围判定：读方法不消耗严格写档位，写方法仍按独立档位限流。
+    #[test]
+    fn sensitive_tier_method_scope_is_explicit_and_falsifiable() {
+        assert!(sensitive_tier_method_allowed(
+            "/system/user/profile/tokens",
+            "POST"
+        ));
+        assert!(sensitive_tier_method_allowed(
+            "/system/user/profile/tokens",
+            "post"
+        ));
+        assert!(!sensitive_tier_method_allowed(
+            "/system/user/profile/tokens",
+            "GET"
+        ));
+        assert!(!sensitive_tier_method_allowed(
+            "/system/backup/{backupId}",
+            "GET"
+        ));
+        assert!(sensitive_tier_method_allowed(
+            "/system/backup/{backupId}",
+            "DELETE"
+        ));
+        assert!(!sensitive_tier_method_allowed(
+            "/system/role/field-perm/{roleId}",
+            "GET"
+        ));
+        assert!(sensitive_tier_method_allowed(
+            "/system/role/field-perm/{roleId}",
+            "PUT"
+        ));
+        // 表外路由保持原语义：纯 GET 外带接口也命中独立档位
+        assert!(sensitive_tier_method_allowed(
+            "/monitor/operlog/archive/{anchorId}",
+            "GET"
+        ));
+        assert!(sensitive_tier_method_allowed(
+            "/system/user/resetPwd",
+            "GET"
+        ));
+    }
+
+    /// 反向锁：敏感档位路由若同时注册了 `get(...)` 与写方法，必须登记方法范围且不得把
+    /// GET 放进白名单——否则新增一条详情/列表 GET 就会静默被严格写档误伤成 429。
+    #[test]
+    fn mixed_read_write_sensitive_routes_declare_method_scopes() {
+        let registry = router_registry();
+        let blocks = route_blocks(&registry);
+        for (path, body) in &blocks {
+            let is_sensitive = SENSITIVE_LIMIT_TIERS.iter().any(|(r, ..)| r == path);
+            if !is_sensitive {
+                continue;
+            }
+            let has_get = body.contains("get(");
+            let has_write = ["post(", "put(", "delete(", "patch("]
+                .iter()
+                .any(|m| body.contains(m));
+            if has_get && has_write {
+                let (_, methods) = SENSITIVE_TIER_METHOD_SCOPES
+                    .iter()
+                    .find(|(r, _)| r == path)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "敏感路由 {path} 同时承载 GET 与写方法，必须在 SENSITIVE_TIER_METHOD_SCOPES 声明写方法白名单"
+                        )
+                    });
+                assert!(
+                    !methods.iter().any(|m| m.eq_ignore_ascii_case("GET")),
+                    "敏感路由 {path} 的方法白名单不得包含 GET（读请求必须回落全局档）"
+                );
+            }
+        }
+        for (pattern, methods) in SENSITIVE_TIER_METHOD_SCOPES {
+            assert!(
+                SENSITIVE_LIMIT_TIERS.iter().any(|(r, ..)| r == pattern),
+                "SENSITIVE_TIER_METHOD_SCOPES 中的 {pattern} 不在 SENSITIVE_LIMIT_TIERS 内（陈旧条目）"
+            );
+            assert!(!methods.is_empty(), "{pattern} 的方法白名单不得为空");
+            for method in *methods {
+                assert!(
+                    matches!(*method, "POST" | "PUT" | "DELETE" | "PATCH"),
+                    "{pattern} 的方法白名单含非写方法 {method}"
+                );
+            }
         }
     }
 }

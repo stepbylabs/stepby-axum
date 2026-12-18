@@ -349,9 +349,18 @@ pub async fn rate_limit_middleware(
     // b179：MatchedPath 同样带前缀，必须经 rate_limit_route_of 归一化后再查表，
     //   否则这里的"修复"反而在同源部署下让精确档位全部失配（见该函数文档）。
     let oper_url = rate_limit_route_of(&req);
+    // 同一路由模板可能同时承载读接口与敏感写接口（GET 列表/详情 + POST/PUT/DELETE 写）。
+    // 读方法不得消耗严格写档位（否则正常浏览会被 429 误伤）；此类路由在
+    // SENSITIVE_TIER_METHOD_SCOPES 登记后，非写方法以 `*` 全局档解析并回落共享桶。
+    let tier_route =
+        if crate::initialize::sensitive_tier_method_allowed(&oper_url, req.method().as_str()) {
+            oper_url.as_str()
+        } else {
+            "*"
+        };
     let tier = match state
         .rate_limit_service
-        .resolve_tier_for_route(&oper_url)
+        .resolve_tier_for_route(tier_route)
         .await
     {
         Ok(t) => t,
