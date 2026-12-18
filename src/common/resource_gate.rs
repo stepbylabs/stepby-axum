@@ -97,10 +97,12 @@ pub enum HeavyEntry {
     RecordingReplay,
     /// 操作日志链校验（b240 扩员）：**全表读 + 逐条 HMAC 重算**，成本随日志量线性增长
     ChainVerify,
+    /// 文件批量打包下载（b603）：最多 100 个文件整读进内存（上限 64 MB）+ 同步 ZIP 压缩
+    FileBatchDownload,
 }
 
 /// 成员数（数组长度与 `ALL` 共用；新增变体必须同时改这里，否则类型检查会失败）。
-const ENTRY_COUNT: usize = 18;
+const ENTRY_COUNT: usize = 19;
 
 /// 闸满后给客户端的退避提示（秒）。取 30 的理由：这一族单次耗时在 10 秒～数分钟，
 /// 30 秒既不会让人立刻重试打在同一次运行上，也不至于长到像"服务坏了"。
@@ -130,6 +132,7 @@ impl HeavyEntry {
         HeavyEntry::BoardSourceData,
         HeavyEntry::RecordingReplay,
         HeavyEntry::ChainVerify,
+        HeavyEntry::FileBatchDownload,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -152,6 +155,7 @@ impl HeavyEntry {
             HeavyEntry::BoardSourceData => "report:board-source",
             HeavyEntry::RecordingReplay => "tool:recording-replay",
             HeavyEntry::ChainVerify => "operlog:chain-verify",
+            HeavyEntry::FileBatchDownload => "file:batch-download",
         }
     }
 
@@ -220,6 +224,11 @@ impl HeavyEntry {
             // （与 `export:excel=8` / `db:bulk-delete=4` 同一条"不得制造时序性
             // 假失败"约束）；正常运维下这是人手动点的一次校验。
             HeavyEntry::ChainVerify => 4,
+            // 批量打包下载：单次最多 100 个文件、总解压体积 ≤64 MB 全部读进内存，再在
+            // 阻塞线程池同步 ZIP 压缩（CPU + 内存双峰）。取 2 的理由：正常用户一次只
+            // 点一个“批量下载”，两路并发已覆盖正常交付；再多会让数个 64 MB 包同时驻留
+            // 内存并争抢阻塞线程池，而下载是人类可重来的动作 ⇒ 闸满直接 429。
+            HeavyEntry::FileBatchDownload => 2,
         }
     }
 
@@ -243,6 +252,7 @@ impl HeavyEntry {
             HeavyEntry::BoardSourceData => 15,
             HeavyEntry::RecordingReplay => 16,
             HeavyEntry::ChainVerify => 17,
+            HeavyEntry::FileBatchDownload => 18,
         }
     }
 
@@ -440,7 +450,7 @@ mod tests {
             "成员表必须与枚举一一对应"
         );
         assert_eq!(
-            ENTRY_COUNT, 18,
+            ENTRY_COUNT, 19,
             "成员数变了 ⇒ 槽位/计数表/接线反查都要同步扩"
         );
         for (i, entry) in HeavyEntry::ALL.iter().copied().enumerate() {
@@ -777,6 +787,16 @@ mod tests {
                 "src/handler/sys_oper_log_handler.rs",
                 "verify_chain()",
             ),
+            (
+                // b603：批量打包下载此前只有 1–100 个文件 / 64 MB 的体量上限与 per-user
+                // 频率锁，**没有任何全局并发上限**。每次请求把所选文件整读进内存再同步
+                // ZIP 压缩（CPU + 内存双峰），多个管理员/多标签页同时点会把 64 MB 级
+                // 峰值叠加。取闸排在存储读取与 spawn_blocking 之前，闸满直接 429。
+                "file:batch-download",
+                "HeavyEntry::FileBatchDownload",
+                "src/handler/file_handler.rs",
+                "build_zip_archive(entries)",
+            ),
         ];
         // 正向 + 反向：ALL 与登记表必须逐成员对上（缺哪一侧都由这一条点名）。
         // 同一入口多行接线，按 label 去重后再比。
@@ -826,11 +846,12 @@ mod tests {
         }
         assert_eq!(
             files.len(),
-            21,
-            "反查必须覆盖全部 21 个接线文件（少了就是有人把接线挪出了视野）。\
+            22,
+            "反查必须覆盖全部 22 个接线文件（少了就是有人把接线挪出了视野）。\
              这是**等式**而不是下限：b140 起接线文件数由 18 增至 20（新增看板取数与备份下载\
              两条链），b147 增至 21（新增操作录制回放），b320 曾随命令 execute 增至 22、\
-             随后把取闸点移入 replay service（许可持至执行结束）又收敛回 21；\
+             随后把取闸点移入 replay service（许可持至执行结束）又收敛回 21，b603 新增\
+             文件批量打包下载增至 22；\
              等式逼着每一个改接线的人重新数一遍——\
              `>=` 会让\"删掉一行\"静默通过，而那正是本断言唯一防的事"
         );

@@ -501,6 +501,7 @@ pub async fn delete(
         (status = 401, description = "未授权"),
         (status = 404, description = "文件不存在"),
         (status = 413, description = "所选文件总大小超过上限"),
+        (status = 429, description = "并发批量打包任务过多，请稍后重试"),
     ),
     tag = "system-file"
 )]
@@ -532,6 +533,12 @@ pub async fn batch_download(
             "error.file.invalid_name"
         )));
     }
+
+    // b603：64 MB 级内存读 + 阻塞线程池 ZIP 压缩的全局并发上限（闸满 429 + Retry-After）。
+    // 取闸必须在请求校验之后、存储读取与 spawn_blocking 之前，许可持至响应构造完成。
+    let _gate_permit = crate::common::resource_gate::try_enter(
+        crate::common::resource_gate::HeavyEntry::FileBatchDownload,
+    )?;
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(names.len());
     let mut total_bytes = 0usize;
