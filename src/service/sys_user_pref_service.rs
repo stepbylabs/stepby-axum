@@ -63,6 +63,8 @@ pub const MAX_FILTER_SCHEME_NAME_CHARS: usize = 30;
 pub const MAX_FILTER_SCHEME_QUERY_KEYS: usize = 50;
 /// 单个条件字符串最大字符数。
 pub const MAX_FILTER_SCHEME_VALUE_CHARS: usize = 500;
+/// b630：单次团队共享筛选方案查询最多返回的条数（按更新时间倒序截断，避免菜单无限膨胀）。
+pub const MAX_SHARED_FILTER_SCHEMES: usize = 50;
 
 /// 从 `extra` 里取引导版本。脏 JSON / 非字符串 / 缺失一律当作"没看过"。
 fn extra_tour_version(extra: Option<&str>) -> Option<String> {
@@ -223,6 +225,12 @@ pub struct SavedFilterScheme {
     pub query: Value,
     /// 最近更新时间（Unix 毫秒）
     pub updated_at: i64,
+    /// b630：是否分享给当前租户内的团队成员（旧数据缺省为 false）
+    #[serde(default)]
+    pub shared: bool,
+    /// b630：分享者显示名快照（仅共享方案需要；个人方案为空）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
 }
 
 /// 保存 / 覆盖筛选方案入参。
@@ -235,6 +243,16 @@ pub struct FilterSchemeSaveDto {
     pub name: String,
     #[schema(value_type = Object)]
     pub query: Value,
+    /// b630：是否分享到本租户团队列表；更新时省略表示沿用原状态
+    #[serde(default)]
+    pub shared: Option<bool>,
+}
+
+/// b630：团队共享筛选方案查询入参（Query string 的 pageKey）。
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedFilterSchemeQuery {
+    pub page_key: String,
 }
 
 // ==================== Service ====================
@@ -341,11 +359,48 @@ impl SysUserPrefService {
         Ok(list)
     }
 
+    /// b630：查询当前租户内其他成员分享到指定页面的筛选方案（按更新时间倒序，最多 50 条）。
+    ///
+    /// 只扫描同租户的 `sys_user_pref.extra` 行（仓库层按紧凑 `"shared":true` 粗筛并投影），
+    /// 解析后仍按 `shared == true && page_key` 精确过滤；排除调用者自己的方案避免与个人列表重复。
+    pub async fn list_shared_filter_schemes(
+        &self,
+        user_id: i64,
+        tenant_id: i64,
+        page_key: &str,
+    ) -> Result<Vec<SavedFilterScheme>, ServiceError> {
+        let page_key = validate_filter_scheme_page_key(page_key)?;
+        let rows = self.pref_repo.find_tenant_pref_extras(tenant_id).await?;
+        let mut out = Vec::new();
+        for (owner_id, extra) in rows {
+            if owner_id == user_id {
+                continue;
+            }
+            for mut item in extra_filter_schemes(extra.as_deref()) {
+                if item.shared && item.page_key == page_key {
+                    let owner_name = item.owner_name.as_deref().map(str::trim).unwrap_or("");
+                    if owner_name.is_empty() {
+                        item.owner_name =
+                            Some(crate::common::i18n::pick("团队成员", "Team member").to_string());
+                    }
+                    out.push(item);
+                }
+            }
+        }
+        sort_filter_schemes(&mut out);
+        out.truncate(MAX_SHARED_FILTER_SCHEMES);
+        Ok(out)
+    }
+
     /// 保存 / 覆盖筛选方案（同一用户写闸内读-改-写，保留 extra 其余键）。
+    ///
+    /// b630：支持 `shared` 开关把方案分享给同租户团队；`owner_name` 由 handler 传入当前
+    /// 登录用户名作为展示快照（不用昵称/邮箱，避免把个人隐私字段暴露给团队成员）。
     pub async fn save_filter_scheme(
         &self,
         user_id: i64,
         tenant_id: i64,
+        owner_name: &str,
         dto: FilterSchemeSaveDto,
     ) -> Result<Vec<SavedFilterScheme>, ServiceError> {
         let name = dto.name.trim().to_string();
@@ -361,20 +416,15 @@ impl SysUserPrefService {
                 "Filter scheme name must not contain control characters",
             )));
         }
-        let page_key = dto.page_key.trim().to_string();
-        if page_key.is_empty()
-            || page_key.chars().count() > 200
-            || !page_key.starts_with('/')
-            || page_key.contains("//")
-            || page_key.chars().any(|c| c.is_whitespace())
-            || page_key.contains('?')
-            || page_key.contains('#')
-        {
-            return Err(ServiceError::bad_request(crate::common::i18n::pick(
-                "筛选方案页面标识非法",
-                "Invalid filter scheme page key",
-            )));
-        }
+        let page_key = validate_filter_scheme_page_key(&dto.page_key)?;
+        let owner_label: String = {
+            let trimmed = owner_name.trim();
+            if trimmed.is_empty() {
+                crate::common::i18n::pick("团队成员", "Team member").to_string()
+            } else {
+                trimmed.chars().take(64).collect()
+            }
+        };
         let query = normalize_filter_scheme_query(&dto.query)?;
         let requested_id = dto
             .id
@@ -422,6 +472,8 @@ impl SysUserPrefService {
                     item.name = name;
                     item.query = query;
                     item.updated_at = now_ms;
+                    item.shared = dto.shared.unwrap_or(item.shared);
+                    item.owner_name = item.shared.then(|| owner_label.clone());
                 } else if let Some(item) = schemes
                     .iter_mut()
                     .find(|s| s.page_key == page_key && s.name == name)
@@ -429,6 +481,8 @@ impl SysUserPrefService {
                     // 同页同名 = 覆盖，避免用户重复点保存后堆出多条同名字样。
                     item.query = query;
                     item.updated_at = now_ms;
+                    item.shared = dto.shared.unwrap_or(item.shared);
+                    item.owner_name = item.shared.then(|| owner_label.clone());
                 } else {
                     if schemes.len() >= MAX_FILTER_SCHEMES
                         || schemes.iter().filter(|s| s.page_key == page_key).count()
@@ -439,12 +493,15 @@ impl SysUserPrefService {
                             "Filter scheme limit reached; delete an old scheme first",
                         )));
                     }
+                    let shared = dto.shared.unwrap_or(false);
                     schemes.push(SavedFilterScheme {
                         id: format!("fs_{}", uuid::Uuid::new_v4().simple()),
                         page_key: page_key.clone(),
                         name: name.clone(),
                         query: query.clone(),
                         updated_at: now_ms,
+                        shared,
+                        owner_name: shared.then(|| owner_label.clone()),
                     });
                 }
 
@@ -452,6 +509,7 @@ impl SysUserPrefService {
                 let extra = extra_with_filter_schemes(base_extra.as_deref(), &schemes);
                 let mut model = existing
                     .unwrap_or_else(|| vo_to_model(&PrefVo::defaults(user_id), tenant_id, None));
+                model.tenant_id = tenant_id;
                 model.extra = extra;
                 self.pref_repo.upsert(user_id, &model).await?;
                 Ok(schemes)
@@ -611,6 +669,25 @@ fn sort_filter_schemes(list: &mut [SavedFilterScheme]) {
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.id.cmp(&b.id))
     });
+}
+
+/// 校验并规范化筛选方案页面标识（保存与共享列表共用同一口径）。
+fn validate_filter_scheme_page_key(raw: &str) -> Result<String, ServiceError> {
+    let page_key = raw.trim().to_string();
+    if page_key.is_empty()
+        || page_key.chars().count() > 200
+        || !page_key.starts_with('/')
+        || page_key.contains("//")
+        || page_key.chars().any(|c| c.is_whitespace())
+        || page_key.contains('?')
+        || page_key.contains('#')
+    {
+        return Err(ServiceError::bad_request(crate::common::i18n::pick(
+            "筛选方案页面标识非法",
+            "Invalid filter scheme page key",
+        )));
+    }
+    Ok(page_key)
 }
 
 /// 校验并收敛筛选方案条件：只接受 JSON 对象内的标量值，丢弃空值，拒绝嵌套/数组。
@@ -909,6 +986,8 @@ mod tests {
             name: "启用账号".into(),
             query: serde_json::json!({"status": "0", "pageSizeIgnored": 10}),
             updated_at: 1700000000000,
+            shared: false,
+            owner_name: None,
         }];
         let written = extra_with_filter_schemes(
             Some(r#"{"tourSeenVersion":"1","futureFeature":{"x":1}}"#),
@@ -1022,6 +1101,7 @@ mod tests {
             .save_filter_scheme(
                 uid,
                 1,
+                "alice",
                 FilterSchemeSaveDto {
                     id: None,
                     page_key: "/system/user".into(),
@@ -1032,6 +1112,7 @@ mod tests {
                         "pageNum": 3,
                         "pageSize": 50
                     }),
+                    shared: None,
                 },
             )
             .await
@@ -1049,11 +1130,13 @@ mod tests {
             .save_filter_scheme(
                 uid,
                 1,
+                "alice",
                 FilterSchemeSaveDto {
                     id: None,
                     page_key: "/system/user".into(),
                     name: "启用账号".into(),
                     query: serde_json::json!({"status": "1"}),
+                    shared: None,
                 },
             )
             .await
@@ -1095,11 +1178,13 @@ mod tests {
             svc.save_filter_scheme(
                 uid,
                 1,
+                "alice",
                 FilterSchemeSaveDto {
                     id: None,
                     page_key: "/system/user".into(),
                     name: "坏条件".into(),
                     query: serde_json::json!({"nested": {"a": 1}}),
+                    shared: None,
                 },
             )
             .await
@@ -1129,5 +1214,211 @@ mod tests {
                 .as_deref(),
             Some("b628")
         );
+    }
+
+    /// b630：共享筛选方案按租户隔离、排除自己、可取消分享，旧 JSON 缺 shared 默认 false。
+    #[tokio::test]
+    async fn shared_filter_schemes_are_tenant_scoped_and_unshareable() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移测试库");
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysUserPrefService::new(db, store);
+        let alice = 9_629_001_i64;
+        let bob = 9_629_002_i64;
+        let carol = 9_629_003_i64;
+
+        let alice_list = svc
+            .save_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeSaveDto {
+                    id: None,
+                    page_key: "/system/user".into(),
+                    name: "团队启用账号".into(),
+                    query: serde_json::json!({"status": "0"}),
+                    shared: Some(true),
+                },
+            )
+            .await
+            .expect("alice 共享保存");
+        let alice_id = alice_list[0].id.clone();
+        assert!(alice_list[0].shared);
+        assert_eq!(alice_list[0].owner_name.as_deref(), Some("alice"));
+
+        svc.save_filter_scheme(
+            bob,
+            7,
+            "bob",
+            FilterSchemeSaveDto {
+                id: None,
+                page_key: "/system/user".into(),
+                name: "bob 私有".into(),
+                query: serde_json::json!({"status": "1"}),
+                shared: Some(false),
+            },
+        )
+        .await
+        .expect("bob 私有保存");
+        svc.save_filter_scheme(
+            carol,
+            8,
+            "carol",
+            FilterSchemeSaveDto {
+                id: None,
+                page_key: "/system/user".into(),
+                name: "别的租户".into(),
+                query: serde_json::json!({"status": "2"}),
+                shared: Some(true),
+            },
+        )
+        .await
+        .expect("carol 共享保存");
+
+        // 同租户 bob 可见 alice 的共享；看不到自己私有和别的租户共享
+        let visible = svc
+            .list_shared_filter_schemes(bob, 7, "/system/user")
+            .await
+            .expect("bob 查询团队共享");
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, alice_id);
+        assert_eq!(visible[0].owner_name.as_deref(), Some("alice"));
+        assert_eq!(visible[0].query, serde_json::json!({"status": "0"}));
+        // alice 自己查询团队列表时排除自己的方案
+        let own_view = svc
+            .list_shared_filter_schemes(alice, 7, "/system/user")
+            .await
+            .expect("alice 查询团队共享");
+        assert!(own_view.is_empty());
+        // 其他页面 / 非法页面标识
+        assert!(
+            svc.list_shared_filter_schemes(bob, 7, "/monitor/operlog")
+                .await
+                .expect("其他页面")
+                .is_empty()
+        );
+        assert_eq!(
+            svc.list_shared_filter_schemes(bob, 7, "bad?x=1")
+                .await
+                .unwrap_err()
+                .code,
+            400
+        );
+
+        // 同名覆盖但省略 shared 时保留原共享状态
+        let overwritten = svc
+            .save_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeSaveDto {
+                    id: None,
+                    page_key: "/system/user".into(),
+                    name: "团队启用账号".into(),
+                    query: serde_json::json!({"status": "3"}),
+                    shared: None,
+                },
+            )
+            .await
+            .expect("同名覆盖");
+        assert!(overwritten[0].shared);
+
+        // 按 id 取消分享后团队不可见、个人方案 owner_name 清空
+        let unshared = svc
+            .save_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeSaveDto {
+                    id: Some(alice_id.clone()),
+                    page_key: "/system/user".into(),
+                    name: "团队启用账号".into(),
+                    query: serde_json::json!({"status": "0"}),
+                    shared: Some(false),
+                },
+            )
+            .await
+            .expect("取消分享");
+        assert!(!unshared[0].shared);
+        assert!(unshared[0].owner_name.is_none());
+        assert!(
+            svc.list_shared_filter_schemes(bob, 7, "/system/user")
+                .await
+                .expect("取消后查询")
+                .is_empty()
+        );
+
+        // 旧数据缺 shared/ownerName 字段：解析默认 false，不拖垮其他字段
+        let legacy = extra_filter_schemes(Some(
+            r#"{"filterSchemes":[{"id":"fs_old","pageKey":"/system/user","name":"旧方案","query":{"status":"0"},"updatedAt":1}]}"#,
+        ));
+        assert_eq!(legacy.len(), 1);
+        assert!(!legacy[0].shared);
+        assert!(legacy[0].owner_name.is_none());
+    }
+
+    /// b630 横向修复：已存在偏好行在操作者租户变化后写回必须同步 tenant_id，
+    /// 否则共享筛选方案仍留在旧租户，跨租户隔离与团队可见性都会错位。
+    #[tokio::test]
+    async fn pref_upsert_moves_tenant_id_with_operator() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移测试库");
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysUserPrefService::new(db, store);
+        let alice = 9_629_101_i64;
+        let bob = 9_629_102_i64;
+        svc.save_filter_scheme(
+            alice,
+            7,
+            "alice",
+            FilterSchemeSaveDto {
+                id: None,
+                page_key: "/system/user".into(),
+                name: "搬迁前共享".into(),
+                query: serde_json::json!({"status": "0"}),
+                shared: Some(true),
+            },
+        )
+        .await
+        .expect("保存共享方案");
+        assert_eq!(
+            svc.list_shared_filter_schemes(bob, 7, "/system/user")
+                .await
+                .expect("旧租户可见")
+                .len(),
+            1
+        );
+        svc.update(
+            alice,
+            8,
+            PrefUpdateDto {
+                email_notify: None,
+                sysmsg_notify: None,
+                announce_notify: None,
+                dnd_enabled: None,
+                dnd_start: None,
+                dnd_end: None,
+                tour_seen_version: None,
+            },
+        )
+        .await
+        .expect("按新租户更新偏好");
+        assert!(
+            svc.list_shared_filter_schemes(bob, 7, "/system/user")
+                .await
+                .expect("旧租户查询")
+                .is_empty(),
+            "租户变化后旧租户不应再看到共享方案"
+        );
+        let moved = svc
+            .list_shared_filter_schemes(bob + 100, 8, "/system/user")
+            .await
+            .expect("新租户查询");
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].name, "搬迁前共享");
     }
 }

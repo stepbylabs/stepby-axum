@@ -10,12 +10,12 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 
 use crate::common::{AjaxResult, AppError};
 use crate::middleware::Operator;
 use crate::service::sys_user_pref_service::{
-    FilterSchemeSaveDto, PrefUpdateDto, PrefVo, SavedFilterScheme,
+    FilterSchemeSaveDto, PrefUpdateDto, PrefVo, SavedFilterScheme, SharedFilterSchemeQuery,
 };
 use crate::state::AppState;
 
@@ -82,6 +82,33 @@ pub async fn list_filter_schemes(
     Ok(AjaxResult::success(list))
 }
 
+/// GET /system/profile/filter-schemes/shared — 查询同租户其他成员共享的列表筛选方案
+#[utoipa::path(
+    get,
+    path = "/system/profile/filter-schemes/shared",
+    params(
+        ("pageKey" = String, Query, description = "页面路由 path，例如 /system/user")
+    ),
+    responses(
+        (status = 200, description = "当前页面团队共享筛选方案列表", body = AjaxResult<Vec<SavedFilterScheme>>),
+        (status = 400, description = "页面标识非法"),
+        (status = 401, description = "未授权"),
+    ),
+    tag = "system-user"
+)]
+pub async fn list_shared_filter_schemes(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    Query(query): Query<SharedFilterSchemeQuery>,
+) -> Result<AjaxResult<Vec<SavedFilterScheme>>, AppError> {
+    let user_id = operator.user_id_i64()?;
+    let list = state
+        .user_pref_service
+        .list_shared_filter_schemes(user_id, operator.tenant_id(), &query.page_key)
+        .await?;
+    Ok(AjaxResult::success(list))
+}
+
 /// POST /system/profile/filter-schemes — 保存 / 覆盖当前用户筛选方案
 #[utoipa::path(
     post,
@@ -104,7 +131,7 @@ pub async fn save_filter_scheme(
     let user_id = operator.user_id_i64()?;
     let list = state
         .user_pref_service
-        .save_filter_scheme(user_id, operator.tenant_id(), dto)
+        .save_filter_scheme(user_id, operator.tenant_id(), operator.username(), dto)
         .await?;
     Ok(AjaxResult::success(list))
 }

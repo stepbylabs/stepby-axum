@@ -30,6 +30,11 @@ pub fn user_pref_routes() -> Router<Arc<AppState>> {
             get(sys_user_pref_handler::list_filter_schemes)
                 .post(sys_user_pref_handler::save_filter_scheme),
         )
+        // b630：同租户其他成员共享到指定页面的筛选方案（仅登录，租户隔离）
+        .route(
+            "/system/profile/filter-schemes/shared",
+            get(sys_user_pref_handler::list_shared_filter_schemes),
+        )
         .route(
             "/system/profile/filter-schemes/{schemeId}",
             delete(sys_user_pref_handler::delete_filter_scheme),

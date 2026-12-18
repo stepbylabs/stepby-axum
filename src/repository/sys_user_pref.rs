@@ -42,6 +42,26 @@ impl SysUserPrefRepository {
             .await
     }
 
+    /// b630：查询同租户下 `extra` 可能含共享筛选方案的用户行（只投影 user_id / extra）。
+    ///
+    /// 用紧凑 JSON 字面量 `"shared":true` 做粗筛，仅减少跨用户扫描面；最终以服务层
+    /// 反序列化后的 `shared == true` 为准，脏 JSON / 旧数据在解析时自然跳过。
+    pub async fn find_tenant_pref_extras(
+        &self,
+        tenant_id: i64,
+    ) -> Result<Vec<(i64, Option<String>)>, DbErr> {
+        use crate::entity::sys_user_pref::Entity as PrefEntity;
+        PrefEntity::find()
+            .select_only()
+            .column(Column::UserId)
+            .column(Column::Extra)
+            .filter(Column::TenantId.eq(tenant_id))
+            .filter(Column::Extra.like("%\"shared\":true%"))
+            .into_tuple::<(i64, Option<String>)>()
+            .all(self.base.db())
+            .await
+    }
+
     /// 幂等写入偏好（用户无记录则插入，有则整行更新）
     ///
     /// 使用数据库原生 upsert 语义（SQLite/PostgreSQL `ON CONFLICT ... DO UPDATE`，
@@ -57,7 +77,7 @@ impl SysUserPrefRepository {
                  (user_id, tenant_id, email_notify, sysmsg_notify, announce_notify, dnd_enabled, dnd_start, dnd_end, extra, update_time) \
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT(user_id) DO UPDATE SET \
-                    email_notify=excluded.email_notify, sysmsg_notify=excluded.sysmsg_notify, \
+                    tenant_id=excluded.tenant_id, email_notify=excluded.email_notify, sysmsg_notify=excluded.sysmsg_notify, \
                     announce_notify=excluded.announce_notify, dnd_enabled=excluded.dnd_enabled, \
                     dnd_start=excluded.dnd_start, dnd_end=excluded.dnd_end, extra=excluded.extra, update_time=excluded.update_time"
             }
@@ -66,7 +86,7 @@ impl SysUserPrefRepository {
                  (user_id, tenant_id, email_notify, sysmsg_notify, announce_notify, dnd_enabled, dnd_start, dnd_end, extra, update_time) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
                  ON CONFLICT(user_id) DO UPDATE SET \
-                    email_notify=excluded.email_notify, sysmsg_notify=excluded.sysmsg_notify, \
+                    tenant_id=excluded.tenant_id, email_notify=excluded.email_notify, sysmsg_notify=excluded.sysmsg_notify, \
                     announce_notify=excluded.announce_notify, dnd_enabled=excluded.dnd_enabled, \
                     dnd_start=excluded.dnd_start, dnd_end=excluded.dnd_end, extra=excluded.extra, update_time=excluded.update_time"
             }
@@ -75,7 +95,7 @@ impl SysUserPrefRepository {
                  (user_id, tenant_id, email_notify, sysmsg_notify, announce_notify, dnd_enabled, dnd_start, dnd_end, extra, update_time) \
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON DUPLICATE KEY UPDATE \
-                    email_notify=VALUES(email_notify), sysmsg_notify=VALUES(sysmsg_notify), \
+                    tenant_id=VALUES(tenant_id), email_notify=VALUES(email_notify), sysmsg_notify=VALUES(sysmsg_notify), \
                     announce_notify=VALUES(announce_notify), dnd_enabled=VALUES(dnd_enabled), \
                     dnd_start=VALUES(dnd_start), dnd_end=VALUES(dnd_end), extra=VALUES(extra), update_time=VALUES(update_time)"
             }

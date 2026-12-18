@@ -1107,6 +1107,7 @@ pub(crate) fn is_login_only_path(method: &str, path: &str) -> bool {
             | ("PUT", "/system/profile/pref")
             | ("GET", "/system/profile/filter-schemes")
             | ("POST", "/system/profile/filter-schemes")
+            | ("GET", "/system/profile/filter-schemes/shared")
             | ("DELETE", "/system/profile/filter-schemes/{schemeId}")
         // ===== 录制快捷命令（仅个人 CRUD 仅登录；execute 走 PERM_ROUTE_TABLE
         //       的 tool:recording:replay——它触发真实回放写操作，必须与直接回放
@@ -1966,6 +1967,10 @@ mod tests {
         assert!(!is_login_only_path("POST", "/system/profile/pref"));
         assert!(is_login_only_path("GET", "/system/profile/filter-schemes"));
         assert!(is_login_only_path("POST", "/system/profile/filter-schemes"));
+        assert!(is_login_only_path(
+            "GET",
+            "/system/profile/filter-schemes/shared"
+        ));
         assert!(is_login_only_path(
             "DELETE",
             "/system/profile/filter-schemes/{schemeId}"

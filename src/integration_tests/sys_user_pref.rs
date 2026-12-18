@@ -364,4 +364,51 @@ async fn test_user_pref_filter_schemes_chain() {
     assert_eq!(v["code"].as_i64(), Some(404), "重复删除应 404: {v}");
     let v = ctx.get_json("/system/profile/pref").await;
     assert_eq!(v["data"]["tourSeenVersion"].as_str(), Some("b628"));
+
+    // 9. b630：分享开关持久化、个人列表带 ownerName、共享端点排除自己、非法 pageKey 400
+    let v = ctx
+        .post_json(
+            "/system/profile/filter-schemes",
+            serde_json::json!({
+                "pageKey": "/system/user",
+                "name": "团队视图",
+                "query": { "status": "0" },
+                "shared": true
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    let list = v["data"].as_array().expect("列表应为数组");
+    let shared_scheme = list
+        .iter()
+        .find(|item| item["name"] == "团队视图")
+        .expect("应返回共享方案");
+    assert_eq!(shared_scheme["shared"], true, "共享标志应持久化: {v}");
+    assert_eq!(
+        shared_scheme["ownerName"], "admin",
+        "共享方案应带当前用户名快照: {v}"
+    );
+    let v = ctx
+        .get_json("/system/profile/filter-schemes/shared?pageKey=%2Fsystem%2Fuser")
+        .await;
+    ctx.assert_ok(&v);
+    assert_eq!(
+        v["data"].as_array().map(|a| a.len()),
+        Some(0),
+        "共享列表应排除调用者自己的方案: {v}"
+    );
+    let mut req = Request::builder()
+        .method("GET")
+        .uri("/system/profile/filter-schemes/shared?pageKey=bad%3Fx%3D1")
+        .header("authorization", format!("Bearer {}", ctx.token))
+        .body(Body::empty())
+        .expect("构造请求失败");
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from((ctx.peer_ip, 4323))));
+    let (status, v) = ctx.send_raw(req).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "共享查询非法 pageKey 应 400: {v}"
+    );
 }
