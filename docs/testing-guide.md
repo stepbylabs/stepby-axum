@@ -1013,7 +1013,7 @@ stepby-vue/tests/e2e/
 - **i18n 文本适配**：按钮文本匹配兼容 "确 定"/"确定"、"打 印"/"打印" 等 i18n 带空格变体；表格行内按钮匹配 "修改"/"编辑" 两种翻译
 - **锁屏状态清理**：M25 锁屏测试后显式清除 localStorage 中的 `screen-lock` 和 `screen-lock-path`，避免污染后续模块
 - **Cookie token 读取**：M32 会话过期测试从 `document.cookie` 读写 token（非 localStorage），适配 Cookie 存储模式
-- **锁屏 401 过滤**：M41 锁屏测试有意使用错误密码解锁，`/unlockscreen` 端点返回 401，通过 `unauthorizedUrls` 过滤器匹配 `/unlockscreen` URL 过滤该预期错误
+- **锁屏错误口令判定**：M41 锁屏测试有意使用错误密码解锁，b625 起 `/unlockscreen` 错误口令返回 400（与 OpenAPI `400 密码错误` 对齐；401 只保留给令牌/会话失效），e2e 断言 HTTP 400 且仍停留锁屏，console/oper-log 允许表按 400 登记（`400-unlockscreen`）
 - **TOTP 禁用表单两阶段切换**：M42 TOTP 禁用表单是条件渲染（`.disable-form`），需先点击 `.enabled-state` 中文本为"未启用"的危险按钮（`profile.totp.disabled` i18n key）才能展开禁用表单
 - **通知铃铛选择器**：M43 通知铃铛的实际选择器为 `#header-notice` 或 `.notice-trigger`（非 `.notice-bell`），图标为 `svg-icon[icon-class="bell"]`，移动端（<992px）整个右侧菜单隐藏
 - **个人中心 Tab 文本**：M46 个人中心 Tab 文本为"基本资料"（i18n: `profile.basicInfo`），不是"基本信息"；没有独立头像 Tab，头像组件在左侧卡片常驻
@@ -1105,7 +1105,7 @@ stepby-vue/tests/e2e/
 | M38 路由 404 | 不存在的 `/monitor/my-login` 路由 | 改为 `/monitor/logininfor` + Tab 切换 |
 | M40 打印按钮未找到 | i18n "打 印"（带空格），选择器过严 | 多选择器策略 + JavaScript evaluate 兜底 |
 | ResizeObserver loop 错误 | 浏览器 ResizeObserver 循环限制 | 在 console 和 pageerror 处理器中过滤该错误 |
-| M41 锁屏 401 控制台错误 | 错误密码解锁调用 `/unlockscreen` 返回 401（预期行为） | 401 过滤器添加 `/unlockscreen` URL 匹配 |
+| M41 锁屏错误口令控制台错误 | 错误密码解锁调用 `/unlockscreen` 返回 400（b625 起；此前为 401，被前端 /lock 分支误判为会话失效） | console-allowlist 登记 `400-unlockscreen`，e2e 断言 HTTP 400 且仍锁屏 |
 | M42 TOTP 禁用表单不可见 | 禁用表单是条件渲染，需先点击 `.enabled-state` 中的切换按钮 | 先点击 `.enabled-state button.el-button--danger` 展开禁用表单 |
 | M43 通知铃铛不可见 | 选择器用 `.notice-bell`，实际类名为 `#header-notice` / `.notice-trigger` | 改用 `#header-notice, .notice-trigger` 选择器 |
 | M43 通知公告新增按钮不可见 | 选择器未限定 `.app-container` 范围 | 改用 `.app-container button:has-text("新增")` 精确匹配 |

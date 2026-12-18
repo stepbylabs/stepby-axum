@@ -2161,10 +2161,12 @@ impl AuthService {
         let guard_key = login_fail_key("login_verify", &user.user_name);
         let username = user.user_name.clone();
         let password = dto.password;
+        // b625：口令要同时交给 spawn_blocking 校验与成功后的哈希升级（F4），这里留一份副本。
+        let password_for_verify = password.clone();
         let stored_password = user.password.as_deref().unwrap_or("").to_string();
         let login_ip = login_ip.to_string();
         let user_agent = user_agent.to_string();
-        crate::common::write_guard::with_write_guard(
+        let verify_result = crate::common::write_guard::with_write_guard(
             store,
             &guard_key,
             UNLOCK_GUARD_TTL_SECS,
@@ -2197,7 +2199,7 @@ impl AuthService {
                 }
                 // Argon2 verify 是 CPU 密集型同步操作，用 spawn_blocking 包裹（P0-31）
                 let verify_result = tokio::task::spawn_blocking(move || {
-                    verify_password_with_upgrade_hint(&password, &stored_password)
+                    verify_password_with_upgrade_hint(&password_for_verify, &stored_password)
                 })
                 .await
                 .map_err(|e| {
@@ -2231,7 +2233,17 @@ impl AuthService {
                         user_id,
                     )
                     .await;
-                    return Err(ServiceError::unauthorized(&crate::tr!(
+                    // b625（F1）：错误口令必须是 400，不是 401。
+                    //
+                    // 本端点由 Operator 提取器守住（令牌无效/过期/撤销在中间件层就 401 了），
+                    // 进入服务层后 401 只剩"会话失效"一种语义。此前这里返回 401 与三处契约同时冲突：
+                    // ① 本 handler 的 OpenAPI 声明写的是 `400 密码错误 / 401 未授权`；
+                    // ② 前端 request.ts 的 /lock 分支按"401 恒=会话失效"处理（b322），
+                    //    错误口令于是弹出"登录已过期，请重新登录"——与事实相反，误导用户点退出；
+                    // ③ 同族的 TOTP 关闭二次验密（totp_handler::disable）也是 400。
+                    // 错误口令是输入凭据错误，不是会话失效；改回 400 后走前端 400 分支直接提示
+                    // "用户名或密码错误"（error.auth.login_failed），锁定/限流仍是 429。
+                    return Err(ServiceError::bad_request(&crate::tr!(
                         "error.auth.login_failed"
                     )));
                 }
@@ -2241,10 +2253,26 @@ impl AuthService {
                 if let Err(e) = store.del(&[fail_key]).await {
                     tracing::warn!("锁屏解锁成功后失败计数清除失败（不阻断解锁）: {}", e);
                 }
-                Ok(())
+                Ok(verify_result)
             },
         )
-        .await
+        .await?;
+        // b625（F4）：与登录链同口径升级遗留哈希（MD5 → Argon2）。
+        // 登录在 verify 通过后调用 `upgrade_password_if_needed`，解锁此前把 `needs_upgrade`
+        // 直接丢掉：旧令牌（或迁移期写入的 MD5 哈希）持有者在锁屏页解锁成功后仍停在旧算法上，
+        // 只有再登一次才会升级。升级只是存储强度收敛（不改口令、不刷新 pwd_update_time），
+        // 失败不阻断解锁（方法内部把 DB/加密失败降级为 WARN；这里再兜一层 join 失败）。
+        if let Err(e) = self
+            .upgrade_password_if_needed(&user, &password, verify_result)
+            .await
+        {
+            tracing::warn!(
+                user_id,
+                error = %e,
+                "锁屏解锁成功后密码哈希升级失败（不阻断解锁）"
+            );
+        }
+        Ok(())
     }
 
     // ==================== 内部辅助方法 ====================
@@ -2967,6 +2995,47 @@ mod tests {
         assert!(
             body.contains("store.del(&[fail_key])"),
             "解锁成功后必须清零同一枚 login_fail 计数（否则成功不重置，余额留给下一次手误）"
+        );
+    }
+
+    /// b625 形状锁：解锁链两处与登录/OpenAPI 的对齐。
+    ///
+    /// F1：错误口令必须是 400（`error.auth.login_failed`），不得再是 401——
+    /// 本端点由 Operator 守住，服务层 401 只剩"会话失效"语义；前端 request.ts 的
+    /// /lock 分支据此把 401 统一当会话过期，错误口令会被提示成"登录已过期"。
+    /// 且 handler 的 OpenAPI 声明写的就是 `400 密码错误`。
+    ///
+    /// F4：验证通过后必须与登录链同口径调用 `upgrade_password_if_needed`，
+    /// 否则遗留 MD5 哈希在解锁成功后仍不会升级（`needs_upgrade` 被丢弃）。
+    #[test]
+    fn unlock_wrong_password_is_400_and_success_upgrades_legacy_hash() {
+        let src = include_str!("auth_service.rs");
+        let prod = crate::common::prod_scan::cut_at_test_attr(src);
+        let start = prod
+            .find("pub async fn unlock_screen")
+            .expect("采集面异常：生产视图里找不到 unlock_screen");
+        let rest = &prod[start..];
+        let end = rest
+            .find("// ==================== 内部辅助方法")
+            .expect("采集面异常：找不到 unlock_screen 的结束边界");
+        // 压平空白：断言不绑定 rustfmt 的换行/缩进
+        let squashed = rest[..end].split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            squashed
+                .contains("ServiceError::bad_request(&crate::tr!( \"error.auth.login_failed\" ))"),
+            "错误口令必须返回 400（error.auth.login_failed）：{squashed}"
+        );
+        assert!(
+            !squashed.contains("ServiceError::unauthorized("),
+            "unlock_screen 不得再产出 401——服务层 401 只代表会话失效，错误口令会误导 /lock 分支"
+        );
+        assert!(
+            squashed.contains("let password_for_verify = password.clone();"),
+            "校验用的口令副本必须保留一份给成功后的哈希升级"
+        );
+        assert!(
+            squashed.contains("upgrade_password_if_needed(&user, &password, verify_result)"),
+            "解锁成功后必须调用 upgrade_password_if_needed（与登录链同口径升级遗留 MD5 哈希）"
         );
     }
 
