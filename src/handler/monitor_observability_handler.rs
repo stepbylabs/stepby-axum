@@ -21,6 +21,7 @@ use utoipa::ToSchema;
 use crate::common::{AjaxResult, AppError, TableDataInfo};
 use crate::observability::error_log::ErrorEntry;
 use crate::observability::slow::SlowRequestRecord;
+use crate::observability::trace::TraceRecord;
 use crate::state::AppState;
 
 // ==================== 通用分页 ====================
@@ -174,6 +175,140 @@ pub async fn error_log_clear(
     ))
 }
 
+// ==================== 链路追踪（b631）====================
+
+/// 链路追踪列表查询参数（过滤 + 分页；过滤在内存有界缓冲上执行）
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceQueryDto {
+    #[serde(default = "default_page_num")]
+    pub page_num: u64,
+    #[serde(default = "default_page_size")]
+    pub page_size: u64,
+    /// HTTP 方法精确过滤（大小写不敏感）
+    pub method: Option<String>,
+    /// 路径包含过滤（大小写不敏感）
+    pub path: Option<String>,
+    /// 请求 ID 包含过滤（大小写不敏感）
+    pub request_id: Option<String>,
+    /// 响应状态码精确过滤
+    pub status: Option<u16>,
+    /// 最小耗时（毫秒，含下界）
+    pub min_duration_ms: Option<u64>,
+}
+
+/// GET /monitor/trace/list
+/// 链路追踪列表（分页，最新在前；支持 method/path/requestId/status/minDurationMs 过滤）。
+#[utoipa::path(
+    get,
+    path = "/monitor/trace/list",
+    params(TraceQueryDto),
+    responses(
+        (status = 200, description = "查询成功", body = TableDataInfo<TraceRecord>),
+    ),
+    tag = "monitor-observability"
+)]
+pub async fn trace_list(
+    State(state): State<Arc<AppState>>,
+    Query(dto): Query<TraceQueryDto>,
+) -> Result<TableDataInfo<TraceRecord>, AppError> {
+    let all = state.observability.traces.list();
+    let filtered: Vec<TraceRecord> = all
+        .into_iter()
+        .filter(|record| trace_matches(record, &dto))
+        .collect();
+    let (offset, limit) = page_slice(dto.page_num, dto.page_size);
+    let total = filtered.len();
+    let rows = filtered.into_iter().skip(offset).take(limit).collect();
+    Ok(TableDataInfo::new(total as u64, rows))
+}
+
+/// GET /monitor/trace/{traceId}
+/// 链路详情（按 trace-id 精确查找，兼容按 request-id 查找以便错误日志跨链定位）。
+#[utoipa::path(
+    get,
+    path = "/monitor/trace/{traceId}",
+    params(
+        ("traceId" = String, Path, description = "链路 traceId（兼容 requestId）")
+    ),
+    responses(
+        (status = 200, description = "查询成功", body = AjaxResult<TraceRecord>),
+        (status = 404, description = "链路不存在或已被清空"),
+    ),
+    tag = "monitor-observability"
+)]
+pub async fn trace_detail(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(trace_id): axum::extract::Path<String>,
+) -> Result<AjaxResult<TraceRecord>, AppError> {
+    let record = state
+        .observability
+        .traces
+        .find(&trace_id)
+        .ok_or_else(|| AppError::not_found(&crate::tr!("error.monitor.trace_not_found")))?;
+    Ok(AjaxResult::success(record))
+}
+
+/// DELETE /monitor/trace/clear
+/// 清空链路缓冲，返回清空条数。
+#[utoipa::path(
+    delete,
+    path = "/monitor/trace/clear",
+    responses(
+        (status = 200, description = "清空成功", body = AjaxResult<serde_json::Value>),
+    ),
+    tag = "monitor-observability"
+)]
+pub async fn trace_clear(
+    State(state): State<Arc<AppState>>,
+) -> Result<AjaxResult<serde_json::Value>, AppError> {
+    let cleared = state.observability.traces.clear();
+    Ok(AjaxResult::success(
+        serde_json::json!({ "cleared": cleared }),
+    ))
+}
+
+/// 列表过滤谓词（空白过滤项视为未提供）
+fn trace_matches(record: &TraceRecord, dto: &TraceQueryDto) -> bool {
+    if let Some(method) = dto
+        .method
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !record.method.eq_ignore_ascii_case(method)
+    {
+        return false;
+    }
+    if let Some(path) = dto.path.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && !record.path.to_lowercase().contains(&path.to_lowercase())
+    {
+        return false;
+    }
+    if let Some(request_id) = dto
+        .request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !record
+            .request_id
+            .to_lowercase()
+            .contains(&request_id.to_lowercase())
+    {
+        return false;
+    }
+    if let Some(status) = dto.status
+        && record.status != status
+    {
+        return false;
+    }
+    if let Some(min_duration_ms) = dto.min_duration_ms
+        && record.duration_ms < min_duration_ms
+    {
+        return false;
+    }
+    true
+}
+
 // ==================== Redis 运行指标 ====================
 
 /// Redis 运行指标（从 INFO 精简提取，供面板与 Prometheus 共享）
@@ -286,4 +421,70 @@ pub async fn redis_stats(
 fn page_slice(page_num: u64, page_size: u64) -> (usize, usize) {
     let (offset, limit) = crate::common::page::page_args_capped(page_num, page_size, 200);
     (offset.min(usize::MAX as u64) as usize, limit as usize)
+}
+
+#[cfg(test)]
+mod trace_filter_tests {
+    use super::*;
+    use crate::observability::trace::TraceSpanRecord;
+
+    fn sample() -> TraceRecord {
+        TraceRecord {
+            trace_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1".to_string(),
+            request_id: "req-abc-123".to_string(),
+            method: "GET".to_string(),
+            path: "/system/user/list".to_string(),
+            status: 200,
+            duration_ms: 450,
+            started_at: "2026-12-19T00:00:00Z".to_string(),
+            spans: vec![TraceSpanRecord {
+                span_id: "1111111111111111".to_string(),
+                parent_span_id: None,
+                name: "http.request".to_string(),
+                kind: "server".to_string(),
+                start_offset_ms: 0,
+                duration_ms: 450,
+            }],
+        }
+    }
+
+    fn query() -> TraceQueryDto {
+        TraceQueryDto {
+            page_num: 1,
+            page_size: 10,
+            method: None,
+            path: None,
+            request_id: None,
+            status: None,
+            min_duration_ms: None,
+        }
+    }
+
+    #[test]
+    fn trace_filters_are_inclusive_and_blank_values_ignored() {
+        let rec = sample();
+        let mut q = query();
+        q.method = Some(" get ".to_string());
+        q.path = Some("USER/LIST".to_string());
+        q.request_id = Some("ABC".to_string());
+        q.status = Some(200);
+        q.min_duration_ms = Some(450);
+        assert!(trace_matches(&rec, &q));
+        assert!(trace_matches(&rec, &query()), "全部空条件必须匹配");
+
+        q.method = Some("POST".to_string());
+        assert!(!trace_matches(&rec, &q));
+        let mut blank = query();
+        blank.method = Some("   ".to_string());
+        blank.path = Some(String::new());
+        blank.request_id = Some(" ".to_string());
+        assert!(trace_matches(&rec, &blank), "空白过滤项视为未提供");
+
+        let mut slow = query();
+        slow.min_duration_ms = Some(451);
+        assert!(!trace_matches(&rec, &slow));
+        let mut status = query();
+        status.status = Some(500);
+        assert!(!trace_matches(&rec, &status));
+    }
 }

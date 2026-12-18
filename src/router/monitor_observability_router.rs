@@ -7,6 +7,9 @@
 //! - /monitor/error-log/list               — GET    错误日志列表（过滤 + 分页）
 //! - /monitor/error-log/stats              — GET    错误聚合统计
 //! - /monitor/error-log/clear              — DELETE 清空错误缓冲
+//! - /monitor/trace/list                   — GET    链路追踪列表（过滤 + 分页）
+//! - /monitor/trace/{traceId}              — GET    链路详情（span 瀑布）
+//! - /monitor/trace/clear                  — DELETE 清空链路缓冲
 //! - /monitor/redis/stats                  — GET    Redis 运行指标
 //!
 //! 多租户安全（§27.13.4 / 原则 B）：慢请求/错误聚合为**跨租户宿主级**观测面
@@ -48,6 +51,18 @@ pub fn observability_routes() -> Router<Arc<AppState>> {
         .route(
             "/monitor/error-log/clear",
             delete(monitor_observability_handler::error_log_clear),
+        )
+        .route(
+            "/monitor/trace/list",
+            get(monitor_observability_handler::trace_list),
+        )
+        .route(
+            "/monitor/trace/clear",
+            delete(monitor_observability_handler::trace_clear),
+        )
+        .route(
+            "/monitor/trace/{traceId}",
+            get(monitor_observability_handler::trace_detail),
         )
         .route(
             "/monitor/redis/stats",

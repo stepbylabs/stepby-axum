@@ -65,6 +65,7 @@ pub async fn idempotency_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    let _trace_stage = crate::observability::trace::stage("idempotency");
     // 1. 仅写操作需要幂等性校验
     let method = req.method().clone();
     if !matches!(method, Method::POST | Method::PUT | Method::DELETE) {

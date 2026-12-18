@@ -371,6 +371,7 @@ error:
     session_invalid: 会话数据异常
     admin_force_logout_forbidden: 不允许强退超级管理员会话
     batch_logout_empty: 请选择要强退的会话
+    trace_not_found: 链路记录不存在或已被清空
   post:
     not_found: 岗位不存在
     code_exists: 岗位编码已存在

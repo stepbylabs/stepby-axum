@@ -52,6 +52,7 @@ pub async fn permission_middleware(
     req: Request,
     next: Next,
 ) -> Result<Response, AppError> {
+    let _trace_stage = crate::observability::trace::stage("permission");
     // 1. 从 extensions 提取 Claims
     let claims = req
         .extensions()
@@ -660,6 +661,10 @@ const PERM_ROUTE_TABLE: &[(&str, &str, &str)] = &[
     ("GET", "/monitor/error-log/list", "monitor:slowSql:list"),
     ("GET", "/monitor/error-log/stats", "monitor:slowSql:list"),
     ("DELETE", "/monitor/error-log/clear", "monitor:slowSql:remove"),
+    // b631：链路追踪沿用运行监控观测面权限族（查看 list / 清空 remove）
+    ("GET", "/monitor/trace/list", "monitor:slowSql:list"),
+    ("GET", "/monitor/trace/{traceId}", "monitor:slowSql:list"),
+    ("DELETE", "/monitor/trace/clear", "monitor:slowSql:remove"),
     // Redis 运行指标：与缓存监控同权（monitor:cache:list），复用缓存菜单入口
     ("GET", "/monitor/redis/stats", "monitor:cache:list"),
 
@@ -1627,6 +1632,18 @@ mod tests {
             get_required_perm("GET", "/monitor/redis/stats"),
             Some("monitor:cache:list")
         );
+        assert_eq!(
+            get_required_perm("GET", "/monitor/trace/list"),
+            Some("monitor:slowSql:list")
+        );
+        assert_eq!(
+            get_required_perm("GET", "/monitor/trace/{traceId}"),
+            Some("monitor:slowSql:list")
+        );
+        assert_eq!(
+            get_required_perm("DELETE", "/monitor/trace/clear"),
+            Some("monitor:slowSql:remove")
+        );
         // 方法混淆不应命中（GET clear、DELETE list 均不匹配）
         assert_eq!(get_required_perm("GET", "/monitor/slow-sql/clear"), None);
         assert_eq!(get_required_perm("DELETE", "/monitor/error-log/list"), None);
@@ -2263,6 +2280,9 @@ mod tests {
             ("GET", "/monitor/error-log/list"),
             ("GET", "/monitor/error-log/stats"),
             ("DELETE", "/monitor/error-log/clear"),
+            ("GET", "/monitor/trace/list"),
+            ("GET", "/monitor/trace/{traceId}"),
+            ("DELETE", "/monitor/trace/clear"),
             ("GET", "/monitor/redis/stats"),
             // sys_backup_router
             ("GET", "/system/backup/list"),

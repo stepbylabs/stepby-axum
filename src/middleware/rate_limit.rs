@@ -323,6 +323,7 @@ pub async fn rate_limit_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    let _trace_stage = crate::observability::trace::stage("rate_limit");
     // 复用 utils::ip::extract_client_ip 的可信代理白名单逻辑提取真实客户端 IP
     // （trusted_proxies 为空时仅信任直连 IP，不信任 XFF，防止伪造绕过限流）
     let peer_ip = req

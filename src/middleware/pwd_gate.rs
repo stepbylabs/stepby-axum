@@ -66,6 +66,7 @@ pub async fn pwd_gate_middleware(
     req: Request,
     next: Next,
 ) -> Result<Response, AppError> {
+    let _trace_stage = crate::observability::trace::stage("pwd_gate");
     let claims = req
         .extensions()
         .get::<Claims>()

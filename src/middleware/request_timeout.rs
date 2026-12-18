@@ -178,6 +178,7 @@ where
 /// 这与 permission / rate_limit / oper_log / op_recording 的既有口径一致
 /// （它们都调用 `normalize_api_prefix`），本层是唯一漏掉的一处。
 pub async fn request_timeout_guard(request: Request, next: Next) -> Response {
+    let _trace_stage = crate::observability::trace::stage("timeout");
     let path = crate::middleware::normalize_api_prefix(request.uri().path());
     let budget = timeout_budget(request.method(), path);
     apply_timeout(budget, next.run(request)).await

@@ -176,6 +176,7 @@ pub async fn response_cache_middleware(
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
+    let _trace_stage = crate::observability::trace::stage("response_cache");
     let method = req.method().clone();
     // b478：**必须先归一化同源部署前缀**，理由与 request_timeout 同款。
     // 本层挂在 `route_layer`（nest 内层），正常路径下 `uri().path()` 已被 StripPrefix

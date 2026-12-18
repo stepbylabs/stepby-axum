@@ -42,6 +42,7 @@ pub async fn auth_middleware(
     mut req: Request,
     next: Next,
 ) -> Result<Response, AppError> {
+    let _trace_stage = crate::observability::trace::stage("auth");
     // 1+2. 提取 Bearer token（纯函数，见 extract_bearer_token）
     let token = extract_bearer_token(req.headers())?;
 

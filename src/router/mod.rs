@@ -255,6 +255,11 @@ pub(crate) fn build_app_with_embedded_mode(state: Arc<AppState>, embedded_mode: 
         // rate_limit → idempotency → pwd_gate → permission → oper_log → cache 全部通过
         // 之后、handler 之前执行。放在这里而不是更外层，是因为它需要 `Claims`（租户/用户）
         // 与已完成的权限判定；自己再验一次令牌/权限就会与中间件形成两把尺。
+        // b631 链路追踪：route_layer 第一条最内层 ⇒ handler_stage 仅包裹真实 handler，
+        // 生成 `handler` span；其余中间件阶段 span 由各自 RAII guard 记录。
+        .route_layer(from_fn(
+            crate::observability::trace::handler_stage_middleware,
+        ))
         .route_layer(from_fn_with_state(state.clone(), op_recording_middleware))
         .route_layer(from_fn(export_gate_middleware))
         .route_layer(from_fn_with_state(
@@ -677,6 +682,8 @@ fn build_cors_layer(server_config: &ServerConfig) -> CorsLayer {
             // `accept-language` 不用列：它属 CORS-safelisted 请求头，浏览器不需要预检许可。
             HeaderName::from_static("x-request-id"),
             HeaderName::from_static("x-record-into"),
+            // b631：W3C Trace Context 入站头（网关/上游透传 traceparent）
+            HeaderName::from_static("traceparent"),
         ])
         .allow_credentials(true)
         .allow_origin(AllowOrigin::list(origins))
@@ -694,6 +701,9 @@ fn build_cors_layer(server_config: &ServerConfig) -> CorsLayer {
             HeaderName::from_static("x-page-num-clamped"),
             HeaderName::from_static("x-page-size-clamped"),
             HeaderName::from_static("x-page-size-requested"),
+            // b631：链路追踪响应头（浏览器侧报障/跨系统关联需要读取）
+            HeaderName::from_static("x-trace-id"),
+            HeaderName::from_static("traceparent"),
         ])
 }
 

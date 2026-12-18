@@ -31,7 +31,9 @@ pub fn is_export_path(path: &str) -> bool {
 /// 导出路由前置闸：闸已满 ⇒ 429 + `Retry-After`，否则原样进入下游。
 pub async fn export_gate_middleware(req: Request, next: Next) -> Result<Response, AppError> {
     if is_export_path(req.uri().path()) {
+        let _trace_stage = crate::observability::trace::stage("export_gate");
         precheck(HeavyEntry::ExcelExport)?;
+        return Ok(next.run(req).await);
     }
     Ok(next.run(req).await)
 }

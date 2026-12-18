@@ -372,6 +372,7 @@ error:
     session_invalid: Session data invalid
     admin_force_logout_forbidden: Cannot force logout the super administrator
     batch_logout_empty: Please select sessions to force logout
+    trace_not_found: Trace record not found or has been cleared
   post:
     not_found: Post does not exist
     code_exists: Post code already exists

@@ -1,10 +1,13 @@
 // stepby-axum/src/middleware/request_id.rs
 
-use axum::extract::Request;
+use axum::extract::{MatchedPath, Request};
 use axum::http::HeaderValue;
 use axum::middleware::Next;
 use axum::response::Response;
+use std::time::Instant;
 use tracing::Instrument;
+
+use crate::observability::trace;
 
 /// 请求 ID（注入到 request extensions，供 handler 提取）
 #[derive(Clone, Debug)]
@@ -77,6 +80,23 @@ pub async fn request_id_middleware(mut req: Request, next: Next) -> Response {
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     req.extensions_mut().insert(RequestId(request_id.clone()));
 
+    // b631：W3C traceparent 解析/生成 + 请求级链路采集（阶段 span 由各中间件 RAII 写入）
+    let trace_ctx = trace::resolve_trace_context(req.headers());
+    let trace_path = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|m| crate::middleware::normalize_api_prefix(m.as_str()).to_string())
+        .unwrap_or_else(|| normalize_path_for_telemetry(req.uri().path()));
+    let method = req.method().as_str().to_string();
+    let collector = trace::TraceCollector::new(
+        trace_ctx.trace_id.clone(),
+        request_id.clone(),
+        trace_ctx.span_id.clone(),
+        chrono::Utc::now().to_rfc3339(),
+        trace_ctx.sampled,
+    );
+    let started = Instant::now();
+
     // 将 request_id 注入 tracing span，使后续 handler/中间件的日志自动携带 request_id 字段（P2-10）
     let span = tracing::info_span!("request", request_id = %request_id);
     // G-13a：task-local scope 与 tracing instrument 同一 future 叠加，
@@ -85,13 +105,27 @@ pub async fn request_id_middleware(mut req: Request, next: Next) -> Response {
     let mut response = CURRENT_REQUEST_ID
         .scope(
             request_id.clone(),
-            CURRENT_REQUEST_PATH.scope(telemetry_path, next.run(req).instrument(span)),
+            CURRENT_REQUEST_PATH.scope(
+                telemetry_path,
+                trace::CURRENT_TRACE.scope(collector.clone(), next.run(req).instrument(span)),
+            ),
         )
         .await;
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    if let Some(record) = collector.finish(
+        &method,
+        &trace_path,
+        response.status().as_u16(),
+        duration_ms,
+    ) {
+        trace::TraceBus::global().record(record);
+    }
 
     if let Ok(val) = HeaderValue::from_str(&request_id) {
         response.headers_mut().insert("X-Request-Id", val);
     }
+    trace::write_trace_headers(&mut response, &trace_ctx);
     response
 }
 
@@ -377,5 +411,84 @@ mod tests {
             })
             .await;
         assert!(current_request_path().is_none());
+    }
+
+    /// b631：合法 W3C traceparent 必须沿用 trace-id、回写 X-Trace-Id/traceparent，
+    /// 并把该请求写入链路缓冲（根 span 可在列表中按 trace-id 查到）。
+    #[tokio::test]
+    async fn test_traceparent_reused_and_trace_recorded_with_headers() {
+        let trace_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1";
+        let req = Request::builder()
+            .uri("/")
+            .header("X-Request-Id", "req-trace-1")
+            .header("traceparent", format!("00-{trace_id}-00f067aa0ba902b7-01"))
+            .body(Body::empty())
+            .unwrap();
+        let (parts, _body) = call(req).await;
+        assert_eq!(
+            parts
+                .headers
+                .get("X-Trace-Id")
+                .and_then(|v| v.to_str().ok()),
+            Some(trace_id),
+            "响应头 X-Trace-Id 必须与入站 trace-id 一致"
+        );
+        let returned_tp = parts
+            .headers
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok())
+            .expect("响应必须回写 traceparent");
+        assert!(returned_tp.starts_with(&format!("00-{trace_id}-")));
+        assert!(returned_tp.ends_with("-01"));
+        let record = crate::observability::trace::TraceBus::global()
+            .find(trace_id)
+            .expect("采样请求应写入链路缓冲");
+        assert_eq!(record.request_id, "req-trace-1");
+        assert_eq!(record.status, 200);
+        assert_eq!(record.spans[0].name, "http.request");
+    }
+
+    /// b631：非法 traceparent 被丢弃并生成新 trace-id；入站 flags=00 表示不采样，
+    /// 响应仍沿用其 trace-id 但不写入缓冲。
+    #[tokio::test]
+    async fn test_invalid_traceparent_regenerated_and_unsampled_skipped() {
+        let req = Request::builder()
+            .uri("/")
+            .header("traceparent", "00-not-a-valid-traceparent")
+            .body(Body::empty())
+            .unwrap();
+        let (parts, _body) = call(req).await;
+        let generated = parts
+            .headers
+            .get("X-Trace-Id")
+            .and_then(|v| v.to_str().ok())
+            .expect("必须生成 X-Trace-Id");
+        assert_eq!(generated.len(), 32);
+        assert!(generated.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(generated, "not-a-valid-traceparent");
+
+        let unsampled_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2";
+        let req = Request::builder()
+            .uri("/")
+            .header(
+                "traceparent",
+                format!("00-{unsampled_id}-00f067aa0ba902b7-00"),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let (parts, _body) = call(req).await;
+        assert_eq!(
+            parts
+                .headers
+                .get("X-Trace-Id")
+                .and_then(|v| v.to_str().ok()),
+            Some(unsampled_id)
+        );
+        assert!(
+            crate::observability::trace::TraceBus::global()
+                .find(unsampled_id)
+                .is_none(),
+            "flags=00 的请求不得写入链路缓冲"
+        );
     }
 }

@@ -428,6 +428,10 @@ struct SwaggerAssets;
         crate::handler::monitor_alert_handler::remove,
         crate::handler::monitor_alert_handler::evaluate,
         crate::handler::monitor_alert_handler::export,
+        // ==================== 可观测性（链路追踪 b631）====================
+        crate::handler::monitor_observability_handler::trace_list,
+        crate::handler::monitor_observability_handler::trace_detail,
+        crate::handler::monitor_observability_handler::trace_clear,
         // ==================== 集成开放域（WebHook 事件目录）====================
         crate::handler::sys_webhook_event_handler::event_list,
         crate::handler::sys_webhook_event_handler::test_send,
@@ -622,6 +626,9 @@ struct SwaggerAssets;
             // ==================== 个人访问令牌（PAT：开放 API AK/SK 域）====================
             crate::service::sys_pat_service::RotateAkResult,
             crate::service::sys_pat_service::OpenProfileVo,
+            // ==================== 可观测性链路追踪（b631）====================
+            crate::observability::trace::TraceRecord,
+            crate::observability::trace::TraceSpanRecord,
         ),
     ),
     tags(
@@ -643,6 +650,7 @@ struct SwaggerAssets;
         (name = "monitor-online", description = "在线用户"),
         (name = "monitor-server", description = "服务器监控"),
         (name = "monitor-alert", description = "告警规则（监控增强）"),
+        (name = "monitor-observability", description = "运行监控（可观测性/链路追踪）"),
         (name = "monitor-webhook", description = "WebHook 事件目录（集成开放域）"),
         (name = "common", description = "通用接口"),
         (name = "tool-gen", description = "代码生成"),
@@ -1028,6 +1036,10 @@ mod tests {
             "/monitor/alert/{ids}",
             "/monitor/alert/{id}/evaluate",
             "/monitor/alert/export",
+            // monitor_observability_handler（链路追踪 b631）
+            "/monitor/trace/list",
+            "/monitor/trace/{traceId}",
+            "/monitor/trace/clear",
             // sys_webhook_event_handler（集成开放域：WebHook 事件目录）
             "/system/webhook/event/list",
             "/system/webhook/{id}/test-send",

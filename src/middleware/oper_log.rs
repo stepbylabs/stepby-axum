@@ -170,6 +170,7 @@ pub async fn oper_log_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    let _trace_stage = crate::observability::trace::stage("oper_log");
     let method = req.method().clone();
     // 归一化 nest 前缀（/prod-api|/dev-api|/stage-api）：模块推断按去前缀的路由模板匹配，
     // 否则同源部署下所有操作日志都会被推断为"其他"（W-1 同源缺陷）。

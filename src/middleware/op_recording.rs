@@ -87,6 +87,7 @@ pub async fn op_recording_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    let _trace_stage = crate::observability::trace::stage("op_recording");
     let raw = req
         .headers()
         .get(RECORD_HEADER)

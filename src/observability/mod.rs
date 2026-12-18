@@ -7,12 +7,14 @@
 //! - [`slow`]：慢请求（及慢 SQL）有界环形缓冲 + 聚合（/monitor/slow-sql/*）
 //! - [`error_log`]：Tracing Layer 采集 ERROR 日志错误总线（/monitor/error-log/*）
 //! - [`metrics`]：轻量 Prometheus 文本指标（HTTP counter + histogram）
+//! - [`trace`]：请求链路追踪（中间件/handler span 瀑布 + W3C traceparent）
 //!
 //! handler 通过 `state.observability` 或各类 `global()` 访问同一底层实例。
 
 pub mod error_log;
 pub mod metrics;
 pub mod slow;
+pub mod trace;
 
 use std::sync::{Arc, OnceLock};
 
@@ -26,6 +28,7 @@ pub struct Observability {
     pub slow: Arc<slow::SlowRequestBus>,
     pub error_log: Arc<error_log::ErrorLogBus>,
     pub metrics: Arc<metrics::MetricsRegistry>,
+    pub traces: Arc<trace::TraceBus>,
 }
 
 /// 全局可观测性根实例
@@ -40,6 +43,7 @@ impl Observability {
                     slow: slow::SlowRequestBus::global(),
                     error_log: error_log::ErrorLogBus::global(),
                     metrics: metrics::MetricsRegistry::global(),
+                    traces: trace::TraceBus::global(),
                 })
             })
             .clone()
