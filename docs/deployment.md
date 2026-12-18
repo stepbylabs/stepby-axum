@@ -440,7 +440,7 @@ server {
     # 导致前端头像加载 404（FE-AVATAR-001）
     location /prod-api/ {
         proxy_pass http://127.0.0.1:8080/;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -457,6 +457,19 @@ server {
     location /uploads/ {
         proxy_pass http://127.0.0.1:8080/uploads/;
     }
+    # OAuth 授权/回调端点（b627）：默认 redirect_uri 为 ${scheme}://${host}/oauth2/callback，
+    # 没有 /prod-api 前缀；必须反代到后端根路径 /oauth2/*，否则回调会落入 location / 的 SPA fallback。
+    # Host 透传 $http_host 保留外部端口；https 下后端按 trusted_proxies 采信 X-Forwarded-Proto
+    # 才会下发 Secure Cookie 并生成 https 回调地址。
+    location /oauth2/ {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+    }
+
 }
 ```
 
