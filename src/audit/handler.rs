@@ -244,7 +244,10 @@ fn csv_escape(field: &str) -> String {
 }
 
 /// 构造变更留痕 CSV 文本（表头中文，Excel 直接打开可读）
-fn build_csv(rows: &[AuditChangeExportRow]) -> String {
+///
+/// b632：同步导出与异步大导出 worker 共用本构造点（pub(crate)），
+/// 避免两份 CSV 表头/公式注入防护/时间换算漂移。
+pub(crate) fn build_csv(rows: &[AuditChangeExportRow]) -> String {
     let mut out = String::from("ID,操作人ID,操作人,表名,行主键,动作,变更字段,操作时间\r\n");
     for r in rows {
         let changed = r.changed_fields.replace(['"', '\n', '\r'], " ");

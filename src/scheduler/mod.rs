@@ -2816,6 +2816,40 @@ async fn cleanup_expired_logs_inner(
     let rec_run_repo = crate::repository::op_recording::OpRecordingRepository::new(db.clone());
     let task_repo = crate::repository::sys_task::SysTaskRepository::new(db.clone());
     let cutoff = crate::common::datetime::cutoff_days_ago(retention_days);
+    // b632：异步大导出产物文件随任务行保留期一起清理（删行前先删存储对象）。
+    // 存储后端在清理轮由 `storage_for_archive` 按同一套存储配置构造；None 时跳过
+    // （不阻断既有任务行清理，只记录在失败摘要由运维排查存储配置）。
+    if let Some(storage) = archive_storage.as_ref() {
+        match task_repo
+            .find_finished_by_type_before(
+                crate::service::async_export_service::ASYNC_EXPORT_TASK_TYPE,
+                cutoff,
+            )
+            .await
+        {
+            Ok(export_tasks) => {
+                for t in &export_tasks {
+                    crate::service::async_export_service::delete_job_files_with_storage(
+                        storage.as_ref(),
+                        t.task_id,
+                        t.tenant_id,
+                    )
+                    .await;
+                }
+                if !export_tasks.is_empty() {
+                    tracing::info!(
+                        "cleanup_expired_logs: 清理异步导出产物文件 {} 个（保留 {} 天）",
+                        export_tasks.len(),
+                        retention_days
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::error!("cleanup_expired_logs: 查询待清理异步导出任务失败: {}", e);
+                failures.push(format!("异步导出产物: {e}"));
+            }
+        }
+    }
     let run_del = rec_run_repo.delete_runs_older_than(cutoff, None).await;
     let task_del = task_repo.delete_finished_older_than(cutoff, None).await;
     match (run_del, task_del) {
@@ -3180,8 +3214,25 @@ mod tests {
         let body = &pv[inner..tail];
         let push_count = body.matches("failures.push(").count();
         assert_eq!(
-            push_count, 14,
-            "十四臂登记：九类 DB 清理（oper_log/logininfor/job_log/frontend_error/audit_change/msg_send/web_hook_log/ai_history/replay_run_task）各 1-2 处（replay 臂 run 与 task 可独立失败故 2 处）+ 日志文件 2 处（目录级 + 文件级）+ 备份产物保留 1 处（b420，排在 keep 早退之前）+ 回收站软删行保留 1 处（b434，同样排在 keep 早退之前），实际 {push_count} 处"
+            push_count, 15,
+            "十五臂登记：九类 DB 清理（oper_log/logininfor/job_log/frontend_error/audit_change/msg_send/web_hook_log/ai_history/replay_run_task）各 1-2 处（replay 臂 run 与 task 可独立失败故 2 处）+ 日志文件 2 处（目录级 + 文件级）+ 备份产物保留 1 处（b420，排在 keep 早退之前）+ 回收站软删行保留 1 处（b434，同样排在 keep 早退之前）+ 异步导出产物 1 处（b632，排在删任务行之前），实际 {push_count} 处"
+        );
+        // b632：第 15 臂（异步大导出产物随任务行保留期清理）必须登记失败标签，
+        // 且查询/删除发生在 `delete_finished_older_than` 之前（先删文件再删行，否则
+        // 行删掉后再也找不到 task_id，产物成永久孤儿）。
+        assert!(
+            body.contains("异步导出产物: "),
+            "异步导出产物清理失败必须登记失败标签（否则部分文件清不掉会被洗成'本轮全成功'）"
+        );
+        let export_cleanup_at = body
+            .find("find_finished_by_type_before(")
+            .expect("异步导出产物清理臂必须存在");
+        let task_delete_at = body
+            .find("delete_finished_older_than(cutoff, None)")
+            .expect("终态任务行删除器必须存在");
+        assert!(
+            export_cleanup_at < task_delete_at,
+            "异步导出产物清理必须排在终态任务行删除之前（先删文件再删行，否则无法按 task_id 找回产物）"
         );
         // b420：第 13 臂必须真的是"备份产物保留"，不能被换成别的臂来凑数
         assert!(

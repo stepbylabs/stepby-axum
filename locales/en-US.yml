@@ -382,6 +382,16 @@ error:
   task:
     not_found: Task does not exist
     id_invalid: Invalid task ID
+    async_export_forbidden: You do not have export permission for this module
+    async_export_filter_invalid: "Invalid async export filter: %{reason}"
+    async_export_fields_too_many: Too many export fields selected or a field name is too long
+    async_export_fields_unsupported: This module does not support field selection
+    async_export_module_mismatch: Async export module does not match its filter payload
+    async_export_not_success: The task has not completed successfully; no file is available yet
+    async_export_not_found: Async export task does not exist
+    async_export_download_forbidden: Only the task creator can download this export file
+    async_export_file_missing: The export file no longer exists (expired, cleaned up or deleted)
+    async_export_aborted_terminal: The task has ended (cancelled or reclaimed); export output was not written
   gen:
     time_format: Invalid time format
     int_default: Integer default value is not a valid number
@@ -924,6 +934,10 @@ msg:
   export:
     progress: "Exported %{count} rows"
     oper_log_task: "Operation log export"
+    async_task_oper_log: "Operation log export"
+    async_task_logininfor: "Login log export"
+    async_task_audit_change: "Change audit export"
+    truncated_suffix: "(row limit reached; only the first %{max} rows were exported)"
   scheduler:
     job_failed: "Task execution failed: %{err}"
     job_duration: "%{msg} (elapsed %{ms}ms)"

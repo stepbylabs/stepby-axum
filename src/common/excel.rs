@@ -349,23 +349,7 @@ where
     // （自然恰等于上限的概率极低）；与调用方显式 truncated 取或
     let auto_truncated = rows.len() as u64 >= EXPORT_MAX_ROWS;
     let final_truncated = truncated || auto_truncated;
-    let columns_owned: Vec<ExcelColumn<T>> = columns.to_vec();
-    let rows_owned: Vec<T> = rows.to_vec();
-    let fields_owned: Option<Vec<String>> = fields.map(|f| f.to_vec());
-    let sheet_name = sheet_name.to_string();
-    let filename = filename.to_string();
-
-    let xlsx_data = tokio::task::spawn_blocking(move || {
-        build_xlsx(
-            &sheet_name,
-            &columns_owned,
-            &rows_owned,
-            fields_owned.as_deref(),
-            locale,
-        )
-    })
-    .await
-    .map_err(|_| AppError::internal(&crate::tr!("error.excel.build_task_failed")))??;
+    let xlsx_data = export_xlsx_bytes(sheet_name, columns, rows, fields, &locale).await?;
 
     // 构建响应
     // P1 修复：文件名经 CRLF/控制字符清洗并按 RFC 5987 编码非 ASCII 文件名，
@@ -382,7 +366,7 @@ where
     );
     crate::common::http_download::apply_download_headers(
         response.headers_mut(),
-        &filename,
+        filename,
         "export.xlsx",
     );
     // N5：截断标记（前端 download 工具读取并提示）
@@ -392,6 +376,94 @@ where
             .insert("X-Export-Truncated", HeaderValue::from_static("true"));
     }
     Ok(response)
+}
+
+/// 字段选择解析（b632 收编为单一判据）。
+///
+/// `fields` 为空/None = 全列；非空时按输入顺序匹配列 key 或中文表头并去重；
+/// 任一未知 key 或空选择一律 400——同步导出与异步导出提交前的预校验共用本函数，
+/// 避免"同步 400、异步入队后才失败"两套严格度。
+fn resolve_selected_indices<T>(
+    columns: &[ExcelColumn<T>],
+    fields: Option<&[String]>,
+) -> Result<Vec<usize>, AppError> {
+    let selected_indices: Vec<usize> = match fields {
+        Some(list) if !list.is_empty() => {
+            let mut seen = std::collections::HashSet::new();
+            let mut unknown: Vec<&str> = Vec::new();
+            let picked: Vec<usize> = list
+                .iter()
+                .filter_map(|f| {
+                    let idx = columns.iter().position(|c| c.key == f || c.header.0 == f);
+                    match idx {
+                        Some(i) => seen.insert(i).then_some(i),
+                        None => {
+                            unknown.push(f.as_str());
+                            None
+                        }
+                    }
+                })
+                .collect();
+            if !unknown.is_empty() {
+                return Err(AppError::bad_request(&crate::tr!(
+                    "error.excel.fields_unknown",
+                    fields = unknown.join(", ")
+                )));
+            }
+            picked
+        }
+        _ => (0..columns.len()).collect(),
+    };
+
+    if selected_indices.is_empty() {
+        return Err(AppError::bad_request(&crate::tr!(
+            "error.excel.fields_empty"
+        )));
+    }
+    Ok(selected_indices)
+}
+
+/// 提交异步导出前的字段选择预校验（与 `build_xlsx_inner` 共用同一判据）。
+pub fn validate_export_fields<T>(
+    columns: &[ExcelColumn<T>],
+    fields: Option<&[String]>,
+) -> Result<(), AppError> {
+    resolve_selected_indices(columns, fields).map(|_| ())
+}
+
+/// 在阻塞线程池中构建 xlsx 字节（b632：异步导出 worker 与同步导出共用）。
+///
+/// 不在这里取 `HeavyEntry::ExcelExport` 许可：同步路径由
+/// [`export_to_excel_with_fields`] 在构造点取闸；异步 worker 在 `run_job` 中
+/// 以 `enter_waiting` 排队取同一把闸（后台任务不立即 429，而是按队列等待）。
+/// `locale` 由调用方在进入阻塞任务前捕获，避免 `tokio::spawn` 逃逸后回退默认语言。
+pub async fn export_xlsx_bytes<T>(
+    sheet_name: &str,
+    columns: &[ExcelColumn<T>],
+    rows: &[T],
+    fields: Option<&[String]>,
+    locale: &str,
+) -> Result<Vec<u8>, AppError>
+where
+    T: Clone + Send + Sync + 'static,
+{
+    let columns_owned: Vec<ExcelColumn<T>> = columns.to_vec();
+    let rows_owned: Vec<T> = rows.to_vec();
+    let fields_owned: Option<Vec<String>> = fields.map(|f| f.to_vec());
+    let sheet_name = sheet_name.to_string();
+    let locale = locale.to_string();
+
+    tokio::task::spawn_blocking(move || {
+        build_xlsx(
+            &sheet_name,
+            &columns_owned,
+            &rows_owned,
+            fields_owned.as_deref(),
+            locale,
+        )
+    })
+    .await
+    .map_err(|_| AppError::internal(&crate::tr!("error.excel.build_task_failed")))?
 }
 
 /// 同步构建 xlsx 字节（在 spawn_blocking 内执行）
@@ -465,46 +537,9 @@ fn build_xlsx_inner<T>(
 where
     T: Clone + Send + Sync + 'static,
 {
-    // 按 fields 输入顺序匹配列（兼容旧中文名过渡期），保持导出列序与前端选择一致
-    //
-    // b424：**部分未命中也要拒**。原实现只对"全部未命中"报 `fields_empty`，部分未命中
-    // 直接 `filter_map` 丢掉——于是"前端列清单与后端列 key 漂移一项"的表现是：
-    // 用户勾了 3 列、文件里只有 2 列，没有任何提示（导出是异步落盘的，用户很难对比出
-    // 少了哪一列）。同一条契约在"全错"和"错一个"上取两个严格度，正是本仓反复记过的
-    // "两份判据必漂"形态。现在既然全错已 400，部分错也必须 400 并点名未知 key。
-    let selected_indices: Vec<usize> = match fields {
-        Some(list) if !list.is_empty() => {
-            let mut seen = std::collections::HashSet::new();
-            let mut unknown: Vec<&str> = Vec::new();
-            let picked: Vec<usize> = list
-                .iter()
-                .filter_map(|f| {
-                    let idx = columns.iter().position(|c| c.key == f || c.header.0 == f);
-                    match idx {
-                        Some(i) => seen.insert(i).then_some(i),
-                        None => {
-                            unknown.push(f.as_str());
-                            None
-                        }
-                    }
-                })
-                .collect();
-            if !unknown.is_empty() {
-                return Err(AppError::bad_request(&crate::tr!(
-                    "error.excel.fields_unknown",
-                    fields = unknown.join(", ")
-                )));
-            }
-            picked
-        }
-        _ => (0..columns.len()).collect(),
-    };
-
-    if selected_indices.is_empty() {
-        return Err(AppError::bad_request(&crate::tr!(
-            "error.excel.fields_empty"
-        )));
-    }
+    // 按 fields 输入顺序匹配列（兼容旧中文名过渡期），保持导出列序与前端选择一致；
+    // b424 的部分未命中即 400 判据与提交前预校验共用 `resolve_selected_indices`。
+    let selected_indices = resolve_selected_indices(columns, fields)?;
 
     // constant_memory：行数超阈值时启用流式写盘，内存 O(1)（需 rust_xlsxwriter feature）
     // rust_xlsxwriter 0.104：`_with_constant_memory` 改返回 Result，普通 `add_worksheet` 仍为 &mut（b308 适配）

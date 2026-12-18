@@ -317,6 +317,22 @@ pub fn try_enter(entry: HeavyEntry) -> Result<OwnedSemaphorePermit, AppError> {
     }
 }
 
+/// 后台任务取闸：等待许可而不是立即 429（b632 异步导出 worker 专用）。
+///
+/// 语义与 [`try_enter`] 的唯一区别是"闸满时排队"：异步导出提交时已返回 taskId，
+/// worker 若在闸满瞬间直接 429 会把一次合法后台导出判死（用户已离开页面，无法
+/// 知道要重试）。等待期间任务保持 `running`（进度 10），拿到许可后执行并记录
+/// admitted；持到任务结束由 Drop 释放。闸本身永不 close，acquire 不会失败。
+pub async fn enter_waiting(entry: HeavyEntry) -> OwnedSemaphorePermit {
+    let permit = entry
+        .gate()
+        .acquire_owned()
+        .await
+        .expect("resource_gate semaphore 不会被 close");
+    record_decision(entry, true);
+    permit
+}
+
 /// 前置拒绝（**不取许可**）：只在闸已经为空时提前拒绝，把"闸满时重活根本不该开始"
 /// 挡在入口（b91 N-90-1：导出族的 DB 全量读发生在构造点取闸之前）。
 ///

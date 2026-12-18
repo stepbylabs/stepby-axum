@@ -7,16 +7,28 @@
 //! - GET    /system/task/{taskId}/replay-ref 回放任务的来源引用（b172 跨链）
 //!
 //! 任务创建/进度更新由其他业务模块（如 oper_log export >1000 行时）调用 SysTaskService。
+//!
+//! b632 通用异步大导出：
+//! - POST /system/async-task/submit            提交后台导出任务（模块级权限在 service 内判）
+//! - GET  /system/async-task/{taskId}/download 下载已完成任务的导出文件（归属/租户 + 出站审计）
 
-use axum::extract::{Path, Query, State};
+use axum::Json;
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::common::constants::MAX_BATCH_DELETE_SIZE;
 use crate::common::{AjaxResult, AppError, TableDataInfo};
 use crate::entity::sys_task::Model as SysTaskModel;
 use crate::middleware::Operator;
+use crate::service::async_export_service::{
+    self, ASYNC_EXPORT_TASK_TYPE, AsyncExportSubmitDto, AsyncExportSubmitVo,
+};
 use crate::service::sys_task_service::TaskQueryDto;
 use crate::state::AppState;
+use crate::utils::ip::extract_client_ip;
 use crate::utils::parse_id_list;
 
 /// GET /system/task/list
@@ -106,10 +118,25 @@ pub async fn remove(
         )));
     }
 
+    // b632：删除任务行前先抄出异步导出任务，删除成功后一并清掉存储里的产物，
+    // 避免大文件孤儿；读取失败（不存在）不提前报错，仍由 delete_tasks 维持原有 404 语义。
+    let scope = crate::common::tenant::tenant_scope(operator.tenant_id());
+    let mut export_tasks = Vec::new();
+    for id in &ids {
+        if let Ok(task) = state.task_service.get_task_by_id(*id, scope).await
+            && task.task_type == ASYNC_EXPORT_TASK_TYPE
+        {
+            export_tasks.push(task);
+        }
+    }
+
     state
         .task_service
         .delete_tasks(ids, operator.tenant_id())
         .await?;
+    if !export_tasks.is_empty() {
+        async_export_service::cleanup_job_files(&state, &export_tasks).await;
+    }
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.delete")))
 }
 
@@ -141,4 +168,115 @@ pub async fn replay_ref(
         )
         .await?;
     Ok(AjaxResult::success(vo))
+}
+
+/// POST /system/async-task/submit
+/// 提交通用异步大导出任务（b632）。
+///
+/// 路由权限挂 `system:task:list`（任务中心可见性），真正的业务模块导出权限
+/// （如 `monitor:operlog:export`）在 service 内按模块键走 `effective_perm_allows` 判定；
+/// 数据隔离沿用各模块同步导出的 `tenant_scope(operator.tenant_id())`。
+#[utoipa::path(
+    post,
+    path = "/system/async-task/submit",
+    request_body = AsyncExportSubmitDto,
+    responses(
+        (status = 200, description = "任务已提交（返回 taskId，前端引导至任务中心查看/下载）", body = AjaxResult<AsyncExportSubmitVo>),
+        (status = 400, description = "筛选参数或字段选择不合法"),
+        (status = 403, description = "缺少对应模块的导出权限"),
+        (status = 500, description = "服务器错误"),
+    ),
+    tag = "system-task"
+)]
+pub async fn submit_async_export(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    Json(dto): Json<AsyncExportSubmitDto>,
+) -> Result<AjaxResult<AsyncExportSubmitVo>, AppError> {
+    let vo = async_export_service::submit(&state, &operator, dto).await?;
+    Ok(AjaxResult::success(vo))
+}
+
+/// GET /system/async-task/{taskId}/download
+/// 下载异步导出任务产物（b632）。
+///
+/// 归属模型：仅任务创建者可下载；平台超管（非 PAT、具备 `*:*:*`）可下载所有租户任务。
+/// 文件读取成功后再落出站审计（`EgressKind::AsyncExportDownload`），失败路径不写审计。
+#[utoipa::path(
+    get,
+    path = "/system/async-task/{taskId}/download",
+    params(
+        ("taskId" = i64, Path, description = "异步导出任务 ID")
+    ),
+    responses(
+        (status = 200, description = "导出文件二进制流（xlsx 或 csv，带 download-filename 响应头）"),
+        (status = 403, description = "非任务创建者无权下载"),
+        (status = 404, description = "任务不存在、非异步导出任务或产物文件已不存在"),
+    ),
+    tag = "system-task"
+)]
+pub async fn download_async_export(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(task_id): Path<i64>,
+) -> Result<Response, AppError> {
+    let scope = crate::common::tenant::tenant_scope(operator.tenant_id());
+    let task = state.task_service.get_task_by_id(task_id, scope).await?;
+    if task.task_type != ASYNC_EXPORT_TASK_TYPE {
+        return Err(AppError::new(
+            StatusCode::NOT_FOUND.as_u16() as i32,
+            crate::tr!("error.task.async_export_not_found"),
+        ));
+    }
+
+    let user_id = operator.user_id_i64()?;
+    if task.operator_id != Some(user_id) {
+        let is_superadmin = operator.pat_scopes().is_none() && {
+            let perms = state
+                .menu_service
+                .get_permissions_by_user_id(user_id)
+                .await?;
+            perms.iter().any(|p| p == "*:*:*")
+        };
+        if !is_superadmin {
+            return Err(AppError::new(
+                403,
+                crate::tr!("error.task.async_export_download_forbidden"),
+            ));
+        }
+    }
+
+    let download = async_export_service::load_export_file(&state, &task)
+        .await?
+        .ok_or_else(|| {
+            AppError::new(
+                StatusCode::NOT_FOUND.as_u16() as i32,
+                crate::tr!("error.task.async_export_file_missing"),
+            )
+        })?;
+    let size = download.bytes.len();
+    let filename = download.filename.clone();
+    let response = async_export_service::build_download_response(download);
+
+    let client_ip = extract_client_ip(
+        &headers,
+        peer_addr.ip(),
+        &state.config.server.trusted_proxies,
+    );
+    crate::common::egress_audit::record_egress(
+        &state,
+        &operator,
+        &client_ip,
+        crate::common::egress_audit::EgressEvent {
+            kind: crate::common::egress_audit::EgressKind::AsyncExportDownload,
+            oper_url: format!("/system/async-task/{}/download", task_id),
+            oper_param: serde_json::json!({ "taskId": task_id, "taskName": task.task_name }),
+            detail: serde_json::json!({ "size": size, "filename": filename }),
+            target_tenant_id: (task.tenant_id != operator.tenant_id()).then_some(task.tenant_id),
+        },
+    );
+
+    Ok(response)
 }

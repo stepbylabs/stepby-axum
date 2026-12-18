@@ -1220,6 +1220,9 @@ const MODULE_PREFIXES: &[(&str, &str)] = &[
     ("/system/notice", "module.notice"),
     ("/system/audit-change", "module.auditChange"),
     ("/system/backup", "module.backup"),
+    // b632：异步大导出下载属于任务中心外带面，必须显式收口为 module.task；
+    // 否则 `/system/async-task/...` 不命中 `/system/task` 前缀会落成 module.other。
+    ("/system/async-task", "module.task"),
     ("/system/task", "module.task"),
     ("/system/rateLimit", "module.rateLimit"),
     ("/system/recycle", "module.recycle"),
@@ -1250,6 +1253,9 @@ const MODULE_PREFIXES: &[(&str, &str)] = &[
     ("/monitor/log", "module.observability"),
     ("/monitor/db-pool", "module.observability"),
     ("/monitor/redis", "module.observability"),
+    // b632 横向排查：b631 新增 POST /monitor/trace/clear 遗漏模块前缀，写端点会落 module.other；
+    // 链路追踪属运行观测面，与 slow-sql/error-log/db-pool 同归 module.observability。
+    ("/monitor/trace", "module.observability"),
     ("/monitor/metrics-summary", "module.observability"),
     ("/monitor/job", "module.job"),
     ("/monitor/operlog", "module.operlog"),

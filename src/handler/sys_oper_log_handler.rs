@@ -16,7 +16,7 @@ use std::sync::Arc;
 use crate::common::config_policy::{self, PolicySlot};
 use crate::common::constants::MAX_BATCH_DELETE_SIZE;
 use crate::common::error::ServiceError;
-use crate::common::excel::{CellValue, ExcelColumn, export_to_excel_with_fields};
+use crate::common::excel::export_to_excel_with_fields;
 use crate::common::{AjaxResult, AppError, TableDataInfo};
 use crate::entity::sys_oper_log::Model as SysOperLogModel;
 use crate::middleware::Operator;
@@ -358,94 +358,7 @@ pub async fn export(
         );
     }
 
-    let columns = [
-        ExcelColumn {
-            key: "operId",
-            header: ("日志编号", "Log ID"),
-            getter: |r: &SysOperLogModel| CellValue::Number(r.oper_id as f64),
-        },
-        ExcelColumn {
-            key: "title",
-            header: ("模块标题", "Module Title"),
-            getter: |r: &SysOperLogModel| {
-                CellValue::Text(
-                    crate::common::i18n::module_title(r.title.as_deref().unwrap_or_default())
-                        .into_owned()
-                        .into(),
-                )
-            },
-        },
-        ExcelColumn {
-            key: "businessType",
-            header: ("业务类型", "Business Type"),
-            getter: |r: &SysOperLogModel| {
-                // b437：此前原样输出数字码（1/2/3/5…），同一张表里"状态"列却是
-                // "正常/异常"——审计报告要给人读，数字码要读者自己去查字典。
-                // 未登记的码回退成数字串（不得被吞成空串）。
-                CellValue::Text(
-                    r.business_type
-                        .map(|b| crate::common::i18n::oper_business_type(b).into_owned())
-                        .unwrap_or_default()
-                        .into(),
-                )
-            },
-        },
-        ExcelColumn {
-            key: "requestMethod",
-            header: ("请求方式", "Request Method"),
-            getter: |r: &SysOperLogModel| {
-                CellValue::Text(r.request_method.clone().unwrap_or_default().into())
-            },
-        },
-        ExcelColumn {
-            key: "operName",
-            header: ("操作人员", "Operator"),
-            getter: |r: &SysOperLogModel| {
-                CellValue::Text(r.oper_name.clone().unwrap_or_default().into())
-            },
-        },
-        ExcelColumn {
-            key: "operUrl",
-            header: ("请求URL", "Request URL"),
-            getter: |r: &SysOperLogModel| {
-                CellValue::Text(r.oper_url.clone().unwrap_or_default().into())
-            },
-        },
-        ExcelColumn {
-            key: "operIp",
-            header: ("主机地址", "Host Address"),
-            getter: |r: &SysOperLogModel| {
-                CellValue::Text(r.oper_ip.clone().unwrap_or_default().into())
-            },
-        },
-        ExcelColumn {
-            key: "status",
-            header: ("操作状态", "Status"),
-            // b444：值已在上方 per-row 翻译成 `sys_common_status` 的标签
-            getter: |r: &SysOperLogModel| {
-                CellValue::Text(r.status.clone().unwrap_or_default().into())
-            },
-        },
-        ExcelColumn {
-            key: "errorMsg",
-            header: ("错误消息", "Error Message"),
-            getter: |r: &SysOperLogModel| {
-                CellValue::Text(r.error_msg.clone().unwrap_or_default().into())
-            },
-        },
-        ExcelColumn {
-            key: "operTime",
-            header: ("操作时间", "Operation Time"),
-            getter: |r: &SysOperLogModel| CellValue::from_opt_datetime(r.oper_time),
-        },
-        ExcelColumn {
-            key: "costTime",
-            header: ("消耗时间(ms)", "Cost Time (ms)"),
-            getter: |r: &SysOperLogModel| {
-                CellValue::Number(r.cost_time.map(|c| c as f64).unwrap_or(0.0))
-            },
-        },
-    ];
+    let columns = crate::service::export_columns::oper_log_columns();
 
     // b441：此前这里硬编码 `false` —— `export_oper_logs` 取数上限是
     // `EXPORT_MAX_ROWS`（5 万），超过就砍断，而截断标记恒 false ⇒ 前端

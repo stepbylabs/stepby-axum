@@ -132,6 +132,12 @@ pub const SENSITIVE_LIMIT_TIERS: &[(&str, i32, f64, &str)] = &[
         "整库/整租户快照下载（数据外带面：与自导出同一防线，留出失败重试额度但一分钟内多次下载即异常）",
     ),
     (
+        "/system/async-task/{taskId}/download",
+        10,
+        0.1,
+        "异步导出产物下载（b632 数据外带面：产物含全量操作/登录日志或变更留痕，独立限流并出站审计）",
+    ),
+    (
         "/system/tenant/restore/{tenantId}",
         5,
         0.05,

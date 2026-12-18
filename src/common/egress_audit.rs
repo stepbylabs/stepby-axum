@@ -40,15 +40,18 @@ pub enum EgressKind {
     AuditChangeExport,
     /// AI 历史管理导出（跨租户问答与 SQL 的批量外带）。
     AiHistoryExport,
+    /// 异步大导出产物下载（b632：任务产物可能是全量操作/登录日志或变更留痕）。
+    AsyncExportDownload,
 }
 
 impl EgressKind {
     /// 全部成员（接线反查与限流对账都以本表为采集面）。
-    pub const ALL: [EgressKind; 4] = [
+    pub const ALL: [EgressKind; 5] = [
         EgressKind::BackupDownload,
         EgressKind::OperLogArchive,
         EgressKind::AuditChangeExport,
         EgressKind::AiHistoryExport,
+        EgressKind::AsyncExportDownload,
     ];
 
     /// axum 路由模板（与限流档位、`MatchedPath` 同口径）。
@@ -58,6 +61,7 @@ impl EgressKind {
             EgressKind::OperLogArchive => "/monitor/operlog/archive/{anchorId}",
             EgressKind::AuditChangeExport => "/system/audit-change/export",
             EgressKind::AiHistoryExport => "/system/ai/history/admin/export",
+            EgressKind::AsyncExportDownload => "/system/async-task/{taskId}/download",
         }
     }
 
@@ -70,6 +74,9 @@ impl EgressKind {
             }
             EgressKind::AuditChangeExport => ("src/audit/handler.rs", "export"),
             EgressKind::AiHistoryExport => ("src/ai/handler.rs", "export_admin_history"),
+            EgressKind::AsyncExportDownload => {
+                ("src/handler/sys_task_handler.rs", "download_async_export")
+            }
         }
     }
 
@@ -201,6 +208,11 @@ mod tests {
         assert_eq!(record.request_method, "GET", "外带审计必须标明是 GET");
         assert_eq!(record.method, EgressKind::BackupDownload.route());
         assert_eq!(record.title, "module.backup");
+        let async_record = compose_record(actor(), event(EgressKind::AsyncExportDownload));
+        assert_eq!(
+            async_record.title, "module.task",
+            "异步导出下载必须归入任务中心模块而不是 module.other"
+        );
         assert_eq!(record.business_type, 5, "导出语义（5）");
         assert_eq!(record.status, "0", "只有成功发起才落审计");
         assert_eq!(record.oper_name, "admin");
@@ -331,11 +343,12 @@ mod tests {
             assert!(kind.route().starts_with('/'), "{kind:?} 路由必须是绝对路径");
         }
         assert_eq!(routes.len(), EgressKind::ALL.len());
-        // 采集面自证：四条路由覆盖四类外带形态
+        // 采集面自证：五条路由覆盖五类外带形态（b632 增加异步大导出下载）
         assert!(routes.contains("/system/backup/download/{backupId}"));
         assert!(routes.contains("/monitor/operlog/archive/{anchorId}"));
         assert!(routes.contains("/system/audit-change/export"));
         assert!(routes.contains("/system/ai/history/admin/export"));
+        assert!(routes.contains("/system/async-task/{taskId}/download"));
     }
 
     /// 每条外带路由都必须有独立限流档（与 `initialize::rate_limit` 的反向锁互补：

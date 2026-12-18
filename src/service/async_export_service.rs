@@ -1,0 +1,809 @@
+// stepby-axum/src/service/async_export_service.rs
+//! 通用异步大导出（b632）。
+//!
+//! ## 为什么需要它
+//!
+//! 现有 17 条导出端点全部是**请求内同步**：取全量（上限 `EXPORT_MAX_ROWS` = 5 万行）
+//! → 构建 xlsx/csv → 响应。操作日志、登录日志、变更留痕这类审计数据在高频写入后
+//! 接近上限，浏览器连接、请求超时、反向代理缓冲都会让同步导出变成一次长赌注；
+//! 而 `sys_task` 已经具备任务状态机、定向进度推送、终态回收与保留期清理。
+//!
+//! 本模块把"重导出"从请求链路搬到后台任务：
+//! - 提交 `POST /system/async-task/submit` 只做权限/参数校验 + 创建 `sys_task`
+//!   （`task_type = "async_export"`）并返回 `taskId`，不占用同步导出的 8 路许可；
+//! - worker 通过 `resource_gate::enter_waiting(HeavyEntry::ExcelExport)` 排队取同一把
+//!   `export:excel` 闸（后台任务排队等待，不把合法任务直接 429）；
+//! - 产物写入 `StorageBackend`（本地/S3 同一抽象，租户物理隔离），任务页下载
+//!   `GET /system/async-task/{taskId}/download` 校验归属与租户后回传；
+//! - 任务删除与保留期清理同时删除导出文件，不留孤儿大文件。
+//!
+//! ## 模块注册表
+//!
+//! 首批接入 3 个高量审计模块：`operlog`（xlsx，支持字段选择）、`logininfor`（xlsx）、
+//! `audit_change`（csv）。每个模块在 [`AsyncExportModule`] 声明**各自的导出权限键**，
+//! 提交接口路由权限只挂 `system:task:list`，真正判定按模块键走
+//! `permission::effective_perm_allows`（PAT 不可绕过 scope，超管语义只在函数内）——
+//! 避免"一个通用提交键越权导出所有模块"。
+//!
+//! 新增模块时：扩展枚举 + 权限键 + `PreparedFilters` + `render_export` 分支，
+//! 前端在对应页面调用 `submitAsyncExport({ module, filters, fields })` 即可。
+
+use std::sync::Arc;
+
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use utoipa::ToSchema;
+
+use crate::common::error::AppError;
+use crate::common::resource_gate::{self, HeavyEntry};
+use crate::entity::sys_logininfor::Model as SysLogininforModel;
+use crate::entity::sys_oper_log::Model as SysOperLogModel;
+use crate::entity::sys_task::Model as SysTaskModel;
+use crate::middleware::Operator;
+use crate::service::sys_audit_change_service::AuditChangeQueryDto;
+use crate::service::sys_logininfor_service::LogininforQueryDto;
+use crate::service::sys_oper_log_service::OperLogQueryDto;
+use crate::service::sys_task_service::TaskCreateDto;
+use crate::state::AppState;
+use crate::storage::StorageBackend;
+
+/// `sys_task.task_type` 白名单成员（同步于 `TASK_TYPES` 常量、前端任务类型筛选项、实体注释）。
+pub const ASYNC_EXPORT_TASK_TYPE: &str = "async_export";
+
+/// 异步导出产物在存储后端中的目录（租户维度由 `StorageBackend` 自动插入 `{tid}` 段）。
+///
+/// 刻意不放进 `uploads/file` / `uploads/avatar`：`/uploads/*` 受鉴权预览路由只认
+/// `resolve_kind_dir` 白名单内的 kind，本目录不在预览面内，只能经任务下载端点取回。
+pub const ASYNC_EXPORT_DIR: &str = "uploads/async_exports";
+
+pub const XLSX_CONTENT_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+pub const CSV_CONTENT_TYPE: &str = "text/csv; charset=utf-8";
+
+/// 异步导出支持的业务模块（与 `AsyncExportSubmitDto.module` 一一对应）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub enum AsyncExportModule {
+    /// 操作日志（xlsx，支持字段选择）
+    #[serde(rename = "operlog")]
+    OperLog,
+    /// 登录日志（xlsx）
+    #[serde(rename = "logininfor")]
+    Logininfor,
+    /// 数据变更留痕（csv）
+    #[serde(rename = "audit_change")]
+    AuditChange,
+}
+
+impl AsyncExportModule {
+    /// 模块编码（持久化无关，仅用于日志/文档与测试断言）。
+    pub fn code(self) -> &'static str {
+        match self {
+            AsyncExportModule::OperLog => "operlog",
+            AsyncExportModule::Logininfor => "logininfor",
+            AsyncExportModule::AuditChange => "audit_change",
+        }
+    }
+
+    /// 各模块**自己的导出权限键**——不得用通用任务权限绕过模块权限。
+    pub fn permission(self) -> &'static str {
+        match self {
+            AsyncExportModule::OperLog => "monitor:operlog:export",
+            AsyncExportModule::Logininfor => "monitor:logininfor:export",
+            AsyncExportModule::AuditChange => "system:audit-change:export",
+        }
+    }
+
+    pub fn format(self) -> ExportFormat {
+        match self {
+            AsyncExportModule::OperLog | AsyncExportModule::Logininfor => ExportFormat::Xlsx,
+            AsyncExportModule::AuditChange => ExportFormat::Csv,
+        }
+    }
+
+    /// 是否支持字段选择（目前仅操作日志，与同步导出 `fields` 契约一致）。
+    pub fn supports_fields(self) -> bool {
+        matches!(self, AsyncExportModule::OperLog)
+    }
+}
+
+/// 产物格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Xlsx,
+    Csv,
+}
+
+impl ExportFormat {
+    pub fn ext(self) -> &'static str {
+        match self {
+            ExportFormat::Xlsx => "xlsx",
+            ExportFormat::Csv => "csv",
+        }
+    }
+
+    pub fn content_type(self) -> &'static str {
+        match self {
+            ExportFormat::Xlsx => XLSX_CONTENT_TYPE,
+            ExportFormat::Csv => CSV_CONTENT_TYPE,
+        }
+    }
+}
+
+/// 提交异步导出请求。
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncExportSubmitDto {
+    /// 业务模块：`operlog` / `logininfor` / `audit_change`
+    pub module: AsyncExportModule,
+    /// 模块筛选条件（原列表查询参数；`params.beginTime/endTime` 嵌套日期会归一为顶层）
+    #[schema(value_type = Option<Object>)]
+    pub filters: Option<Value>,
+    /// 字段选择（仅 `operlog` 支持；key 与同步导出 `ExportDialog` 一致）
+    pub fields: Option<Vec<String>>,
+}
+
+/// 提交结果（只返回任务 ID，前端引导用户到任务中心查看进度并下载）。
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncExportSubmitVo {
+    pub task_id: i64,
+}
+
+/// 模块专属筛选 DTO（提交时反序列化校验，避免 worker 内才失败）。
+enum PreparedFilters {
+    OperLog(crate::handler::sys_oper_log_handler::OperLogExportDto),
+    Logininfor(LogininforQueryDto),
+    AuditChange(AuditChangeQueryDto),
+}
+
+/// 一次后台导出的完整输入。
+struct PreparedJob {
+    task_id: i64,
+    module: AsyncExportModule,
+    tenant_scope: Option<i64>,
+    /// 任务所属租户（与 `sys_task.tenant_id` 同源，用于存储路径租户隔离）
+    tenant_id: i64,
+    filters: PreparedFilters,
+    fields: Option<Vec<String>>,
+    locale: String,
+}
+
+/// 渲染产物。
+struct ExportOutput {
+    bytes: Vec<u8>,
+    format: ExportFormat,
+    row_count: usize,
+    truncated: bool,
+}
+
+/// 可下载产物。
+pub struct ExportDownload {
+    pub bytes: Vec<u8>,
+    pub filename: String,
+    pub content_type: &'static str,
+}
+
+/// 把 `sys_task` 里记录的异步导出任务转换为存储 key。
+///
+/// 只依赖 `task_id`：任务行是唯一事实源（不需要额外导出元数据表），扩展名由实际
+/// 尝试读到的格式决定；同一 task_id 的 xlsx/csv 不可能同时存在。
+pub fn storage_key(task_id: i64, ext: &str) -> String {
+    format!("task-{task_id}.{ext}")
+}
+
+/// 归一前端查询参数中的日期嵌套：`{ params: { beginTime, endTime } }` → 顶层
+/// `beginTime` / `endTime`。
+///
+/// 原因：同步导出走 `application/x-www-form-urlencoded`，`addDateRange` 生成的
+/// `params[beginTime]` 恰好命中各 DTO 的 `#[serde(alias = "params[beginTime]")]`；
+/// 异步提交走 JSON，嵌套对象不会展开成带括号的键，不归一就会静默丢掉日期过滤。
+fn normalize_filters(mut value: Value) -> Value {
+    if let Some(obj) = value.as_object_mut() {
+        let mut begin: Option<Value> = None;
+        let mut end: Option<Value> = None;
+        if let Some(params) = obj.get("params").and_then(|v| v.as_object()) {
+            begin = params
+                .get("beginTime")
+                .or_else(|| params.get("begin_time"))
+                .cloned();
+            end = params
+                .get("endTime")
+                .or_else(|| params.get("end_time"))
+                .cloned();
+        }
+        if begin.is_some() || end.is_some() {
+            obj.remove("params");
+            if let Some(b) = begin {
+                obj.entry("beginTime".to_string()).or_insert(b);
+            }
+            if let Some(e) = end {
+                obj.entry("endTime".to_string()).or_insert(e);
+            }
+        }
+    }
+    value
+}
+
+/// 字段列表归一：trim、去空、去重保序；全空视为 `None`（全列）。
+fn normalize_fields(fields: Option<Vec<String>>) -> Option<Vec<String>> {
+    let raw = fields?;
+    let mut seen = std::collections::HashSet::new();
+    let cleaned: Vec<String> = raw
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// 按模块反序列化筛选 DTO（错误在提交时即 400，不创建注定失败的任务行）。
+fn deserialize_filters(
+    module: AsyncExportModule,
+    value: Value,
+) -> Result<PreparedFilters, AppError> {
+    let value = if value.is_null() {
+        Value::Object(Default::default())
+    } else {
+        normalize_filters(value)
+    };
+    let invalid = |err: serde_json::Error| {
+        AppError::bad_request(&crate::tr!(
+            "error.task.async_export_filter_invalid",
+            reason = err
+        ))
+    };
+    Ok(match module {
+        AsyncExportModule::OperLog => PreparedFilters::OperLog(
+            serde_json::from_value::<crate::handler::sys_oper_log_handler::OperLogExportDto>(value)
+                .map_err(invalid)?,
+        ),
+        AsyncExportModule::Logininfor => PreparedFilters::Logininfor(
+            serde_json::from_value::<LogininforQueryDto>(value).map_err(invalid)?,
+        ),
+        AsyncExportModule::AuditChange => PreparedFilters::AuditChange(
+            serde_json::from_value::<AuditChangeQueryDto>(value).map_err(invalid)?,
+        ),
+    })
+}
+
+/// 任务名称（同时作为下载文件名基名；`tr!` 只接受字面量 key，故按模块分支）。
+fn module_task_name(module: AsyncExportModule) -> String {
+    match module {
+        AsyncExportModule::OperLog => crate::tr!("msg.export.async_task_oper_log").to_string(),
+        AsyncExportModule::Logininfor => crate::tr!("msg.export.async_task_logininfor").to_string(),
+        AsyncExportModule::AuditChange => {
+            crate::tr!("msg.export.async_task_audit_change").to_string()
+        }
+    }
+}
+
+/// 工作簿 sheet 名（与同步导出同一套 i18n key，保持文件名/页签一致）。
+fn module_sheet_name(module: AsyncExportModule) -> String {
+    match module {
+        AsyncExportModule::OperLog => crate::tr!("excel.sheet.oper_log").to_string(),
+        AsyncExportModule::Logininfor => crate::tr!("excel.sheet.logininfor").to_string(),
+        AsyncExportModule::AuditChange => crate::tr!("excel.sheet.audit_change").to_string(),
+    }
+}
+
+/// 提交异步导出（权限校验 → 参数校验 → 建任务 → 启动后台 worker）。
+pub async fn submit(
+    state: &Arc<AppState>,
+    operator: &Operator,
+    dto: AsyncExportSubmitDto,
+) -> Result<AsyncExportSubmitVo, AppError> {
+    let user_id = operator.user_id_i64()?;
+
+    // 1. 模块级导出权限：与同步导出同一个权限键，经 effective_perm_allows 单一事实源
+    //    （PAT 需要用户权限 + scope 同时覆盖；超管短路只在函数内）。
+    let permissions = state
+        .menu_service
+        .get_permissions_by_user_id(user_id)
+        .await?;
+    if !crate::middleware::permission::effective_perm_allows(
+        operator.pat_scopes(),
+        &permissions,
+        dto.module.permission(),
+    ) {
+        return Err(AppError::new(
+            403,
+            crate::tr!("error.task.async_export_forbidden"),
+        ));
+    }
+
+    // 2. 字段选择校验（与真实构建同一判据；异步入队前就拒未知 key/不支持字段的模块）
+    let fields = normalize_fields(dto.fields);
+    if let Some(list) = fields.as_deref() {
+        if list.len() > 64 || list.iter().any(|f| f.chars().count() > 100) {
+            return Err(AppError::bad_request(&crate::tr!(
+                "error.task.async_export_fields_too_many"
+            )));
+        }
+        if !dto.module.supports_fields() {
+            return Err(AppError::bad_request(&crate::tr!(
+                "error.task.async_export_fields_unsupported"
+            )));
+        }
+        let columns = crate::service::export_columns::oper_log_columns();
+        crate::common::excel::validate_export_fields(&columns, fields.as_deref())?;
+    }
+
+    // 3. 筛选 DTO 反序列化校验（JSON 日期嵌套归一）
+    let filters = deserialize_filters(dto.module, dto.filters.unwrap_or(Value::Null))?;
+
+    // 4. 建任务：task_name 即用户可见名称，也作为下载文件名基名（任务行是唯一事实源）。
+    let task = state
+        .task_service
+        .create_task(
+            TaskCreateDto {
+                task_type: ASYNC_EXPORT_TASK_TYPE.to_string(),
+                task_name: module_task_name(dto.module),
+                total: 100,
+                operator_id: Some(user_id),
+            },
+            operator.username(),
+            operator.tenant_id(),
+            state,
+        )
+        .await?;
+
+    let job = PreparedJob {
+        task_id: task.task_id,
+        module: dto.module,
+        tenant_scope: crate::common::tenant::tenant_scope(operator.tenant_id()),
+        tenant_id: operator.tenant_id(),
+        filters,
+        fields,
+        locale: crate::common::i18n::current_locale().to_string(),
+    };
+    let worker_state = state.clone();
+    tokio::spawn(async move {
+        run_job(worker_state, job).await;
+    });
+
+    Ok(AsyncExportSubmitVo {
+        task_id: task.task_id,
+    })
+}
+
+/// 后台 worker 外壳：注入提交时 locale（`tokio::spawn` 逃逸 task-local），
+/// 任何错误必须把任务落 failed（不得停在 running）。
+async fn run_job(state: Arc<AppState>, job: PreparedJob) {
+    let task_id = job.task_id;
+    let locale = job.locale.clone();
+    let result = crate::common::i18n::LOCALE
+        .scope(locale, execute_job(state.clone(), job))
+        .await;
+    if let Err(err) = result {
+        let msg = crate::common::redact::fold_abs_paths(&err.to_string());
+        tracing::warn!(task_id = task_id, error = %msg, "异步导出失败");
+        if let Err(e) = state.task_service.fail_task(task_id, msg, &state).await {
+            tracing::warn!(
+                task_id = task_id,
+                action = "fail_task",
+                error = %crate::common::redact::fold_abs_paths(&e.to_string()),
+                "异步导出失败终态未能落库（任务会停在 running）"
+            );
+        }
+    }
+}
+
+/// 上报进度（静默失败只记 WARN：进度缺失不影响产物与终态）。
+async fn report_progress(state: &AppState, task_id: i64, current: i64) {
+    if let Err(err) = state
+        .task_service
+        .update_progress(task_id, current, Some(100), state)
+        .await
+    {
+        tracing::warn!(
+            task_id = task_id,
+            action = "update_progress",
+            error = %crate::common::redact::fold_abs_paths(&err.to_string()),
+            "异步导出进度更新失败（任务中心不会显示中间态）"
+        );
+    }
+}
+
+async fn execute_job(state: Arc<AppState>, job: PreparedJob) -> Result<(), AppError> {
+    let task_id = job.task_id;
+    // pending → running，进度 10 = 已入队（等闸）
+    report_progress(&state, task_id, 10).await;
+
+    // 与同步导出共用 export:excel 8 路许可：后台任务排队等待，不把合法任务 429 判死。
+    let _gate = resource_gate::enter_waiting(HeavyEntry::ExcelExport).await;
+    report_progress(&state, task_id, 20).await;
+
+    let output = render_export(&state, &job).await?;
+    report_progress(&state, task_id, 80).await;
+
+    // 极端排队超过孤儿陈旧线时回收器可能已把任务判 failed；此时不得再落产物
+    // （否则任务行终态 failed 而存储里多出无主大文件，任务删除也不会再清它）。
+    let current = state.task_service.get_task_by_id(task_id, None).await?;
+    if !matches!(current.status.as_str(), "pending" | "running") {
+        return Err(AppError::new(
+            409,
+            crate::tr!("error.task.async_export_aborted_terminal"),
+        ));
+    }
+
+    let storage = state.resolve_storage().await?;
+    let key = storage_key(task_id, output.format.ext());
+    storage
+        .save(ASYNC_EXPORT_DIR, job.tenant_id, &key, "", &output.bytes)
+        .await?;
+    report_progress(&state, task_id, 95).await;
+
+    let mut result_msg = crate::tr!("msg.export.progress", count = output.row_count);
+    if output.truncated {
+        result_msg.push(' ');
+        result_msg.push_str(&crate::tr!(
+            "msg.export.truncated_suffix",
+            max = crate::common::page::EXPORT_MAX_ROWS
+        ));
+    }
+    state
+        .task_service
+        .complete_task(task_id, Some(result_msg), &state)
+        .await?;
+    Ok(())
+}
+
+/// 按模块渲染产物（取数 → 字典翻译 → 构建字节；不改库、不写存储）。
+async fn render_export(state: &AppState, job: &PreparedJob) -> Result<ExportOutput, AppError> {
+    match (&job.module, &job.filters) {
+        (AsyncExportModule::OperLog, PreparedFilters::OperLog(dto)) => {
+            render_oper_log(state, job, dto).await
+        }
+        (AsyncExportModule::Logininfor, PreparedFilters::Logininfor(dto)) => {
+            render_logininfor(state, job, dto).await
+        }
+        (AsyncExportModule::AuditChange, PreparedFilters::AuditChange(dto)) => {
+            render_audit_change(state, job, dto).await
+        }
+        _ => Err(AppError::internal(&crate::tr!(
+            "error.task.async_export_module_mismatch"
+        ))),
+    }
+}
+
+async fn render_oper_log(
+    state: &AppState,
+    job: &PreparedJob,
+    dto: &crate::handler::sys_oper_log_handler::OperLogExportDto,
+) -> Result<ExportOutput, AppError> {
+    let query = OperLogQueryDto {
+        page_num: 1,
+        page_size: crate::common::page::EXPORT_MAX_ROWS,
+        order_by_column: None,
+        is_asc: None,
+        title: dto.title.clone(),
+        business_type: dto.business_type,
+        oper_name: dto.oper_name.clone(),
+        status: dto.status.clone(),
+        begin_time: dto.begin_time.clone(),
+        end_time: dto.end_time.clone(),
+        last_id: None,
+        tenant_id: None,
+    };
+    let rows = state
+        .oper_log_service
+        .export_oper_logs(query, job.tenant_scope)
+        .await?;
+
+    // b444 同口径：状态走 sys_common_status 字典标签，导出与列表同一套词
+    let status_map = crate::common::excel::dict_label_map(
+        &state.dict_service,
+        "sys_common_status",
+        job.tenant_scope,
+    )
+    .await;
+    let rows: Vec<SysOperLogModel> = rows
+        .into_iter()
+        .map(|mut r| {
+            if let Some(s) = r.status.as_deref() {
+                r.status = Some(crate::common::excel::dict_label_or_code(&status_map, s));
+            }
+            r
+        })
+        .collect();
+    report_progress(state, job.task_id, 45).await;
+
+    let columns = crate::service::export_columns::oper_log_columns();
+    let sheet = module_sheet_name(job.module);
+    let bytes = crate::common::excel::export_xlsx_bytes(
+        &sheet,
+        &columns,
+        &rows,
+        job.fields.as_deref(),
+        crate::common::i18n::current_locale(),
+    )
+    .await?;
+    let truncated = crate::common::excel::export_is_truncated(rows.len());
+    Ok(ExportOutput {
+        bytes,
+        format: ExportFormat::Xlsx,
+        row_count: rows.len(),
+        truncated,
+    })
+}
+
+async fn render_logininfor(
+    state: &AppState,
+    job: &PreparedJob,
+    dto: &LogininforQueryDto,
+) -> Result<ExportOutput, AppError> {
+    let query = clone_logininfor_query(dto);
+    let rows = state
+        .logininfor_service
+        .export_logininfors(query, job.tenant_scope)
+        .await?;
+
+    let status_map = crate::common::excel::dict_label_map(
+        &state.dict_service,
+        "sys_common_status",
+        job.tenant_scope,
+    )
+    .await;
+    let rows: Vec<SysLogininforModel> = rows
+        .into_iter()
+        .map(|mut r| {
+            if let Some(s) = r.status.as_deref() {
+                r.status = Some(crate::common::excel::dict_label_or_code(&status_map, s));
+            }
+            r
+        })
+        .collect();
+    report_progress(state, job.task_id, 45).await;
+
+    let columns = crate::service::export_columns::logininfor_columns();
+    let sheet = module_sheet_name(job.module);
+    let bytes = crate::common::excel::export_xlsx_bytes(
+        &sheet,
+        &columns,
+        &rows,
+        None,
+        crate::common::i18n::current_locale(),
+    )
+    .await?;
+    let truncated = crate::common::excel::export_is_truncated(rows.len());
+    Ok(ExportOutput {
+        bytes,
+        format: ExportFormat::Xlsx,
+        row_count: rows.len(),
+        truncated,
+    })
+}
+
+/// 复制登录日志查询 DTO（DTO 未实现 Clone；逐字段复制避免为导出额外暴露 Clone 派生）。
+fn clone_logininfor_query(dto: &LogininforQueryDto) -> LogininforQueryDto {
+    LogininforQueryDto {
+        page_num: 1,
+        page_size: crate::common::page::EXPORT_MAX_ROWS,
+        order_by_column: dto.order_by_column.clone(),
+        is_asc: dto.is_asc.clone(),
+        ipaddr: dto.ipaddr.clone(),
+        user_name: dto.user_name.clone(),
+        status: dto.status.clone(),
+        begin_time: dto.begin_time.clone(),
+        end_time: dto.end_time.clone(),
+        last_id: None,
+        tenant_id: dto.tenant_id,
+    }
+}
+
+async fn render_audit_change(
+    state: &AppState,
+    job: &PreparedJob,
+    dto: &AuditChangeQueryDto,
+) -> Result<ExportOutput, AppError> {
+    let query = AuditChangeQueryDto {
+        page_num: 1,
+        page_size: crate::common::page::EXPORT_MAX_ROWS,
+        order_by_column: dto.order_by_column.clone(),
+        is_asc: dto.is_asc.clone(),
+        table_name: dto.table_name.clone(),
+        row_pk: dto.row_pk.clone(),
+        action: dto.action.clone(),
+        operator_name: dto.operator_name.clone(),
+        begin_time: dto.begin_time.clone(),
+        end_time: dto.end_time.clone(),
+    };
+    let rows = state
+        .audit_change_service
+        .export_changes(query, job.tenant_scope)
+        .await?;
+    report_progress(state, job.task_id, 45).await;
+
+    let csv = crate::audit::handler::build_csv(&rows);
+    let mut bytes = Vec::with_capacity(csv.len() + 3);
+    // UTF-8 BOM：Excel 识别中文表头（与同步 CSV 导出一致）
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(csv.as_bytes());
+    let truncated = crate::common::excel::export_is_truncated(rows.len());
+    Ok(ExportOutput {
+        bytes,
+        format: ExportFormat::Csv,
+        row_count: rows.len(),
+        truncated,
+    })
+}
+
+/// 读取已完成异步导出任务的产物（先试 xlsx，再试 csv；均不存在返回 `None`）。
+pub async fn load_export_file(
+    state: &AppState,
+    task: &SysTaskModel,
+) -> Result<Option<ExportDownload>, AppError> {
+    if task.status != "success" {
+        return Err(AppError::bad_request(&crate::tr!(
+            "error.task.async_export_not_success"
+        )));
+    }
+    let storage = state.resolve_storage().await?;
+    for (format, ext) in [(ExportFormat::Xlsx, "xlsx"), (ExportFormat::Csv, "csv")] {
+        let key = storage_key(task.task_id, ext);
+        if let Some(bytes) = storage.read(ASYNC_EXPORT_DIR, task.tenant_id, &key).await? {
+            let safe_task_name = crate::common::http_download::sanitize_filename(&task.task_name);
+            let base = if safe_task_name.is_empty() {
+                format!("export_{}", task.task_id)
+            } else {
+                format!("{}_{}", safe_task_name, task.task_id)
+            };
+            return Ok(Some(ExportDownload {
+                bytes,
+                filename: format!("{}.{}", base, ext),
+                content_type: format.content_type(),
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// 删除导出文件（幂等；用于任务删除与保留期清理）。
+///
+/// 失败只记 WARN：任务行已经删除/即将删除，不能因为存储抖动把删除接口回滚成失败
+/// （文件残留由运维磁盘巡检兜底，但日志必须留痕）。
+pub async fn delete_job_files_with_storage(
+    storage: &dyn StorageBackend,
+    task_id: i64,
+    tenant_id: i64,
+) {
+    for ext in ["xlsx", "csv"] {
+        let key = storage_key(task_id, ext);
+        if let Err(err) = storage.delete(ASYNC_EXPORT_DIR, tenant_id, &key).await {
+            tracing::warn!(
+                task_id = task_id,
+                ext = ext,
+                error = %crate::common::redact::fold_abs_paths(&err.to_string()),
+                "异步导出文件清理失败（文件可能残留）"
+            );
+        }
+    }
+}
+
+/// 批量删除若干任务对应的异步导出产物（仅处理 `task_type = async_export` 的任务）。
+pub async fn cleanup_job_files(state: &AppState, tasks: &[SysTaskModel]) {
+    if !tasks.iter().any(|t| t.task_type == ASYNC_EXPORT_TASK_TYPE) {
+        return;
+    }
+    let storage = match state.resolve_storage().await {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!(
+                error = %crate::common::redact::fold_abs_paths(&err.to_string()),
+                "解析存储后端失败：跳过异步导出文件清理"
+            );
+            return;
+        }
+    };
+    for task in tasks
+        .iter()
+        .filter(|t| t.task_type == ASYNC_EXPORT_TASK_TYPE)
+    {
+        delete_job_files_with_storage(storage.as_ref(), task.task_id, task.tenant_id).await;
+    }
+}
+
+/// 供 handler 返回下载响应用的响应构造（集中在此避免 handler 重复拼 content-type / 响应头对）。
+pub fn build_download_response(download: ExportDownload) -> Response {
+    use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+    let len = download.bytes.len();
+    let mut headers = HeaderMap::new();
+    if let Ok(v) = HeaderValue::from_str(download.content_type) {
+        headers.insert(header::CONTENT_TYPE, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, v);
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    crate::common::http_download::apply_download_headers(
+        &mut headers,
+        &download.filename,
+        "export.xlsx",
+    );
+    (StatusCode::OK, headers, download.bytes).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn normalize_filters_flattens_nested_params_dates() {
+        let normalized = normalize_filters(json!({
+            "operName": "alice",
+            "pageNum": 1,
+            "params": { "beginTime": "2026-12-01", "endTime": "2026-12-18" }
+        }));
+        assert_eq!(normalized["beginTime"], "2026-12-01");
+        assert_eq!(normalized["endTime"], "2026-12-18");
+        assert!(normalized.get("params").is_none());
+        assert_eq!(normalized["operName"], "alice");
+    }
+
+    #[test]
+    fn normalize_filters_keeps_explicit_top_level_dates() {
+        let normalized = normalize_filters(json!({
+            "beginTime": "2026-01-01",
+            "params": { "beginTime": "2026-12-01" }
+        }));
+        assert_eq!(normalized["beginTime"], "2026-01-01");
+    }
+
+    #[test]
+    fn normalize_fields_trims_dedupes_and_drops_empty() {
+        let out = normalize_fields(Some(vec![
+            " operId ".into(),
+            "title".into(),
+            "".into(),
+            "operId".into(),
+        ]));
+        assert_eq!(out, Some(vec!["operId".to_string(), "title".to_string()]));
+        assert_eq!(normalize_fields(Some(vec!["  ".into()])), None);
+        assert_eq!(normalize_fields(None), None);
+    }
+
+    #[test]
+    fn module_permissions_are_module_specific() {
+        assert_eq!(
+            AsyncExportModule::OperLog.permission(),
+            "monitor:operlog:export"
+        );
+        assert_eq!(
+            AsyncExportModule::Logininfor.permission(),
+            "monitor:logininfor:export"
+        );
+        assert_eq!(
+            AsyncExportModule::AuditChange.permission(),
+            "system:audit-change:export"
+        );
+    }
+
+    #[test]
+    fn deserialize_filters_uses_flattened_dates() {
+        let filters = deserialize_filters(
+            AsyncExportModule::Logininfor,
+            json!({ "userName": "bob", "params": { "beginTime": "2026-12-01", "endTime": "2026-12-02" } }),
+        )
+        .expect("合法筛选应可反序列化");
+        match filters {
+            PreparedFilters::Logininfor(dto) => {
+                assert_eq!(dto.user_name.as_deref(), Some("bob"));
+                assert_eq!(dto.begin_time.as_deref(), Some("2026-12-01"));
+                assert_eq!(dto.end_time.as_deref(), Some("2026-12-02"));
+            }
+            _ => panic!("模块匹配错误"),
+        }
+    }
+
+    #[test]
+    fn storage_key_is_deterministic_and_traversal_free() {
+        let key = storage_key(42, "xlsx");
+        assert_eq!(key, "task-42.xlsx");
+        assert!(!key.contains('/') && !key.contains(".."));
+    }
+}

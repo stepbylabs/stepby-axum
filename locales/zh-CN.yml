@@ -381,6 +381,16 @@ error:
   task:
     not_found: 任务不存在
     id_invalid: 任务 ID 不合法
+    async_export_forbidden: 当前用户缺少该模块的导出权限
+    async_export_filter_invalid: "异步导出筛选参数不合法：%{reason}"
+    async_export_fields_too_many: 导出字段选择过多或字段名过长
+    async_export_fields_unsupported: 该模块不支持字段选择导出
+    async_export_module_mismatch: 异步导出模块与筛选参数不匹配
+    async_export_not_success: 任务尚未成功完成，暂无可下载文件
+    async_export_not_found: 异步导出任务不存在
+    async_export_download_forbidden: 只有任务创建者可以下载该导出文件
+    async_export_file_missing: 导出文件已不存在（可能已过期清理或被删除）
+    async_export_aborted_terminal: 任务已结束（被取消或由系统回收），不再写入导出文件
   gen:
     time_format: 时间格式不正确
     int_default: 整数类型默认值不是有效数字
@@ -923,6 +933,10 @@ msg:
   export:
     progress: "导出 %{count} 条"
     oper_log_task: "操作日志导出"
+    async_task_oper_log: "操作日志导出"
+    async_task_logininfor: "登录日志导出"
+    async_task_audit_change: "变更留痕导出"
+    truncated_suffix: "（已达单次上限，仅导出前 %{max} 条）"
   scheduler:
     job_failed: "任务执行失败: %{err}"
     job_duration: "%{msg} (耗时 %{ms}ms)"
@@ -1001,6 +1015,7 @@ excel:
     oper_log: 操作日志
     post: 岗位数据
     logininfor: 登录日志
+    audit_change: 变更留痕
     job: 定时任务
     job_log: 调度日志
     rate_limit: 限流配置

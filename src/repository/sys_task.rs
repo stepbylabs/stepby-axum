@@ -271,6 +271,24 @@ impl SysTaskRepository {
         Ok(upd.exec(self.base.db()).await?.rows_affected)
     }
 
+    /// b632：按类型取出即将被保留期清理的终态任务（清行前先清存储产物）。
+    ///
+    /// 与 [`Self::delete_finished_older_than`] 使用同一判据（终态 + `create_time < cutoff`），
+    /// 调用方在删行前先拿到 `task_id` / `tenant_id` 删除对应导出文件；无 LIMIT：每日清理
+    /// 一次，保留期已到的异步导出任务量远小于磁盘承载，全量取回避免"只清前 N 个"漏删。
+    pub async fn find_finished_by_type_before(
+        &self,
+        task_type: &str,
+        cutoff: chrono::NaiveDateTime,
+    ) -> Result<Vec<Model>, DbErr> {
+        SysTask::find()
+            .filter(Column::TaskType.eq(task_type))
+            .filter(Column::Status.is_not_in(Self::OPEN_STATUSES.iter().copied()))
+            .filter(Column::CreateTime.lt(cutoff))
+            .all(self.base.db())
+            .await
+    }
+
     /// 保留期清理：删除早于 `cutoff` 的**终态**任务行（b407）。
     ///
     /// `sys_task` 是任务进度中心（replay / operlog_export / other），每次任务一行，

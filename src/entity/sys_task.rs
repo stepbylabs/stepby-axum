@@ -1,7 +1,7 @@
 //! sys_task 实体定义（任务进度中心表）
 //!
 //! 取值以 [`crate::service::sys_task_service::TASK_TYPES`] 为准（b148 起**写入侧强校验**）：
-//! - task_type: `operlog_export`=操作日志导出 / `replay`=录制回放 / `other`=其他
+//! - task_type: `operlog_export`=操作日志导出 / `replay`=录制回放 / `async_export`=通用异步大导出（b632）/ `other`=其他
 //! - status:    `pending`=等待 / `running`=运行中 / `success`=成功 / `failed`=失败
 //!
 //! 为什么不在这里再列一遍类型：这张表的旧注释写的是 export/import/backup/other，

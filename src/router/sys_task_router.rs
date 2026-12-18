@@ -2,9 +2,10 @@
 //!
 //! 路由结构：
 //! - /system/task/* — 任务进度（4 个接口；b172 起新增 `{taskId}/replay-ref` 跨链引用）
+//! - /system/async-task/* — 通用异步大导出（b632：submit 提交任务 / download 下载产物）
 
 use axum::Router;
-use axum::routing::get;
+use axum::routing::{get, post};
 use std::sync::Arc;
 
 use crate::handler::sys_task_handler;
@@ -24,5 +25,16 @@ pub fn task_routes() -> Router<Arc<AppState>> {
         .route(
             "/system/task/{taskId}/replay-ref",
             get(sys_task_handler::replay_ref),
+        )
+        // b632：通用异步大导出。路径刻意不含 "export" 子串也不以 /export 结尾：
+        // 提交只入队不执行重导出，不应被 export_gate 的同步导出 precheck 429 拦下；
+        // 下载是 GET 外带面，独立限流档 + EgressKind::AsyncExportDownload 出站审计。
+        .route(
+            "/system/async-task/submit",
+            post(sys_task_handler::submit_async_export),
+        )
+        .route(
+            "/system/async-task/{taskId}/download",
+            get(sys_task_handler::download_async_export),
         )
 }

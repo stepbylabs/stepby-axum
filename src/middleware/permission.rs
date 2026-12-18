@@ -753,6 +753,15 @@ const PERM_ROUTE_TABLE: &[(&str, &str, &str)] = &[
         "/system/task/{taskId}/replay-ref",
         "system:task:list",
     ),
+    // b632：通用异步大导出。路由权限只挂 system:task:list（任务中心可见性）；
+    // 提交接口的真正模块导出权限（monitor:operlog:export 等）在 service 内按模块键
+    // 走 effective_perm_allows 判定，下载接口另在 handler 内验任务创建者/超管归属。
+    ("POST", "/system/async-task/submit", "system:task:list"),
+    (
+        "GET",
+        "/system/async-task/{taskId}/download",
+        "system:task:list",
+    ),
 
     // ===== API 限流配置 =====
     // P0-3 修复：原完全缺失权限映射，任意登录用户可增删改限流规则，
@@ -2298,6 +2307,8 @@ mod tests {
             ("GET", "/system/task/{taskId}"),
             ("DELETE", "/system/task/{taskId}"),
             ("GET", "/system/task/{taskId}/replay-ref"),
+            ("POST", "/system/async-task/submit"),
+            ("GET", "/system/async-task/{taskId}/download"),
             // op_recording_router（b148 补齐：b147 只登记了权限映射，没进这份清单 ⇒ 那把
             // "受保护路由必须有权映射"的锁当时**看不到**这 10 条路，等于少锁了一层）
             ("GET", "/tool/recording/list"),

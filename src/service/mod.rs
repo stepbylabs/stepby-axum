@@ -12,10 +12,12 @@
 //! - auth_service.rs: 认证服务（登录、登出、验证码、getInfo、getRouters）
 
 pub mod acme_service;
+pub mod async_export_service;
 pub mod auth_service;
 pub mod dashboard_service;
 pub mod data_rule_service;
 pub mod event_outbox_service;
+pub mod export_columns;
 pub mod flow_definition_service;
 pub mod gen_table_service;
 pub mod global_search_service;

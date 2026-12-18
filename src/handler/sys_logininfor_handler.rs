@@ -13,7 +13,7 @@ use axum::response::Response;
 use std::sync::Arc;
 
 use crate::common::constants::{MAX_BATCH_DELETE_SIZE, SUPER_ADMIN_USER_ID};
-use crate::common::excel::{CellValue, ExcelColumn, export_to_excel};
+use crate::common::excel::export_to_excel;
 use crate::common::{AjaxResult, AppError, TableDataInfo};
 use crate::entity::sys_logininfor::Model as SysLogininforModel;
 use crate::middleware::Operator;
@@ -361,68 +361,7 @@ pub async fn export(
         })
         .collect();
 
-    let columns = [
-        ExcelColumn {
-            key: "operId",
-            header: ("日志编号", "Log ID"),
-            getter: |r: &SysLogininforModel| CellValue::Number(r.info_id as f64),
-        },
-        ExcelColumn {
-            key: "userName",
-            header: ("用户名称", "Username"),
-            getter: |r: &SysLogininforModel| {
-                CellValue::Text(r.user_name.clone().unwrap_or_default().into())
-            },
-        },
-        ExcelColumn {
-            key: "ipaddr",
-            header: ("IP地址", "IP Address"),
-            getter: |r: &SysLogininforModel| {
-                CellValue::Text(r.ipaddr.clone().unwrap_or_default().into())
-            },
-        },
-        ExcelColumn {
-            key: "loginLocation",
-            header: ("登录地点", "Login Location"),
-            getter: |r: &SysLogininforModel| {
-                CellValue::Text(r.login_location.clone().unwrap_or_default().into())
-            },
-        },
-        ExcelColumn {
-            key: "browser",
-            header: ("浏览器", "Browser"),
-            getter: |r: &SysLogininforModel| {
-                CellValue::Text(r.browser.clone().unwrap_or_default().into())
-            },
-        },
-        ExcelColumn {
-            key: "os",
-            header: ("操作系统", "OS"),
-            getter: |r: &SysLogininforModel| {
-                CellValue::Text(r.os.clone().unwrap_or_default().into())
-            },
-        },
-        ExcelColumn {
-            key: "status",
-            header: ("状态", "Status"),
-            // b444：值已在上方 per-row 翻译成 `sys_common_status` 的标签
-            getter: |r: &SysLogininforModel| {
-                CellValue::Text(r.status.clone().unwrap_or_default().into())
-            },
-        },
-        ExcelColumn {
-            key: "msg",
-            header: ("操作信息", "Message"),
-            getter: |r: &SysLogininforModel| {
-                CellValue::Text(r.msg.clone().unwrap_or_default().into())
-            },
-        },
-        ExcelColumn {
-            key: "loginTime",
-            header: ("登录时间", "Login Time"),
-            getter: |r: &SysLogininforModel| CellValue::from_opt_datetime(r.login_time),
-        },
-    ];
+    let columns = crate::service::export_columns::logininfor_columns();
 
     export_to_excel(
         &crate::tr!("excel.sheet.logininfor"),
