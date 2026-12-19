@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use crate::config::RedisConfig;
+use crate::config::settings::InfraTlsMode;
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 
 /// Redis 命令读/写超时（秒）。
@@ -59,6 +60,80 @@ fn connection_manager_config(
         .set_connection_timeout(Some(Duration::from_secs(connection_timeout_secs)))
 }
 
+/// 按 `[redis.tls]` 构造 Redis 客户端（b649）：
+/// - `url`（默认）：沿用 `redis://`/`rediss://`，配置了材料时用 `build_with_tls` 挂载；
+/// - `disable`：拒绝 `rediss://`（避免"配了禁用却仍走 TLS"）；
+/// - `verify_full`：`redis://` 自动升级为 `rediss://`，强制 TLS + 主机名/证书链校验。
+fn build_redis_client(config: &RedisConfig) -> anyhow::Result<redis::Client> {
+    let mode = config.tls.parse_mode().ok_or_else(|| {
+        anyhow::anyhow!(
+            "[redis.tls].mode 取值非法（当前 `{}`）。允许值：`url` | `disable` | `verify_full`",
+            config.tls.mode
+        )
+    })?;
+    let raw = config.url.trim();
+    let raw_lower = raw.to_ascii_lowercase();
+    let has_material = config.tls.has_material();
+    if mode == InfraTlsMode::Disable && raw_lower.starts_with("rediss://") {
+        anyhow::bail!("[redis.tls].mode = \"disable\" 与 redis.url 的 rediss:// 冲突");
+    }
+    if mode == InfraTlsMode::Disable && has_material {
+        anyhow::bail!(
+            "[redis.tls].mode = \"disable\" 时不得配置 ca_file/client_cert_file/client_key_file（配置了不会生效）"
+        );
+    }
+    let target_url = if mode == InfraTlsMode::VerifyFull {
+        if raw_lower.starts_with("rediss://") {
+            raw.to_string()
+        } else if raw_lower.starts_with("redis://") {
+            format!("rediss://{}", &raw["redis://".len()..])
+        } else {
+            anyhow::bail!("[redis.tls].mode = \"verify_full\" 仅支持 redis:// 或 rediss:// 连接串");
+        }
+    } else {
+        raw.to_string()
+    };
+    let use_tls = target_url.to_ascii_lowercase().starts_with("rediss://");
+    if mode == InfraTlsMode::Url && !use_tls && has_material {
+        anyhow::bail!(
+            "[redis.tls] 配置了 TLS 证书材料但 redis.url 不是 rediss://：请改用 rediss:// 或设置 mode = \"verify_full\"，避免证书静默不生效"
+        );
+    }
+    if use_tls && has_material {
+        let mut certs = redis::TlsCertificates {
+            client_tls: None,
+            root_cert: None,
+        };
+        let ca = config.tls.ca_file.trim();
+        if !ca.is_empty() {
+            certs.root_cert = Some(
+                crate::utils::tls::read_pem_bytes(ca, "Redis TLS CA 证书")
+                    .map_err(anyhow::Error::msg)?,
+            );
+        }
+        let cert = config.tls.client_cert_file.trim();
+        let key = config.tls.client_key_file.trim();
+        if !cert.is_empty() && !key.is_empty() {
+            certs.client_tls = Some(redis::ClientTlsConfig {
+                client_cert: crate::utils::tls::read_pem_bytes(cert, "Redis TLS 客户端证书")
+                    .map_err(anyhow::Error::msg)?,
+                client_key: crate::utils::tls::read_pem_bytes(key, "Redis TLS 客户端私钥")
+                    .map_err(anyhow::Error::msg)?,
+            });
+        }
+        redis::Client::build_with_tls(target_url.as_str(), certs)
+    } else {
+        if use_tls && mode == InfraTlsMode::VerifyFull {
+            tracing::info!("Redis verify_full 档：TLS 已强制启用（沿用客户端默认信任库）");
+        }
+        redis::Client::open(target_url.as_str())
+    }
+    .map_err(|e| {
+        tracing::error!("Redis 客户端创建失败: {}", e);
+        anyhow::anyhow!("Redis 配置错误，请检查 REDIS_URL 与 [redis.tls]")
+    })
+}
+
 /// 初始化 Redis 连接池（ConnectionManager，自动重连）
 ///
 /// 安全：连接失败时详情写 tracing 日志，对外返回通用文案，
@@ -67,10 +142,7 @@ fn connection_manager_config(
 /// R8-CONC-013：命令级超时通过 `tokio::time::timeout(REDIS_CMD_TIMEOUT_SECS, ...)` 包裹
 /// `query_async` 调用实现（见 auth_middleware / dict_service 等调用点）。
 pub async fn init_redis(config: &RedisConfig) -> anyhow::Result<ConnectionManager> {
-    let client = redis::Client::open(config.url.as_str()).map_err(|e| {
-        tracing::error!("Redis 客户端创建失败: {}", e);
-        anyhow::anyhow!("Redis 配置错误，请检查 REDIS_URL")
-    })?;
+    let client = build_redis_client(config)?;
 
     let manager_config =
         connection_manager_config(redis_cmd_timeout_secs(), REDIS_CONN_TIMEOUT_SECS);

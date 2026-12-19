@@ -77,6 +77,18 @@ pub struct Settings {
     /// 默认值与改造前行为逐字节等价（AES-256-GCM、不强制 HTTPS）。
     #[serde(default)]
     pub security: SecurityConfig,
+    /// 密钥外部化配置（b649，`[secrets]` 段）：`env`（默认，沿用环境变量）|
+    /// `file`（挂载 Secret 文件）| `vault`（HashiCorp Vault KV v2）。
+    ///
+    /// 默认 `env` = 现状逐字节等价；`file`/`vault` 在启动期解析并写入
+    /// `config_enc_key(_previous)` / `backup.encryption_key(_previous)`，后续消费点不变。
+    #[serde(default)]
+    pub secrets: SecretsConfig,
+    /// 出站 TLS 配置（b649，`[egress_tls]` 段）：`system`（默认，系统信任库/内嵌根回落）|
+    /// `custom_ca`（仅信任指定 CA）| `mtls`（自定义 CA 可选 + 客户端证书双因素）。
+    /// 作用于统一出站通道（HTTP/SMTP）与 Vault 客户端。
+    #[serde(default)]
+    pub egress_tls: EgressTlsConfig,
     /// 个人访问令牌（PAT）配置（Tier-S #3）
     #[serde(default)]
     pub pat: PatConfig,
@@ -185,6 +197,14 @@ pub struct Settings {
     ///   因此该字段不会影响任何测试语义（无需进 ⑧ 钳制表）。
     #[serde(skip)]
     pub unknown_config_paths: Vec<String>,
+    /// b649：本次启动从外部密钥源（file/vault）解析到的受管键名（仅键名，不含值）。
+    ///
+    /// 解析发生在日志系统初始化之前（`from_file_async` 阶段），因此在此暂存键名，
+    /// 由 `initialize::run` 在 `logger::init_logger` 之后输出启动日志；
+    /// 否则该日志会掉进日志订阅者创建前而消失（探针实测：文件源启动日志缺失）。
+    /// `env` 档为空；`#[serde(skip)]` 不参与序列化/配置快照。
+    #[serde(skip)]
+    pub resolved_secret_key_names: Vec<String>,
 }
 
 /// 手动实现 Debug 以脱敏 config_enc_key
@@ -209,6 +229,8 @@ impl fmt::Debug for Settings {
             .field("sys_log", &self.sys_log)
             .field("recycle", &self.recycle)
             .field("security", &self.security)
+            .field("secrets", &self.secrets)
+            .field("egress_tls", &self.egress_tls)
             .field("pat", &self.pat)
             .field("sso", &self.sso)
             .field("flow", &self.flow)
@@ -283,6 +305,17 @@ fn env_bool(name: &str) -> Option<bool> {
     std::env::var(name)
         .ok()
         .map(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1")
+}
+
+/// b649：读取非空字符串 env（空串/纯空白视同未设置，避免容器空变量覆盖配置文件值）。
+///
+/// 独立函数而非局部闭包：`helm_values_audit.py` 按 `env_non_empty("NAME")` 字面量
+/// 静态采集后端认识的 env 名，局部闭包会让这些键在审计里全部误报为"后端不认"。
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// 定时任务调度器配置（`[scheduler]` 段）
@@ -2198,6 +2231,321 @@ impl Default for SecurityConfig {
     }
 }
 
+/// 密钥外部化来源（b649，`[secrets].provider`）。
+///
+/// 枚举 + 启动期 `parse` 的目的与 `BackupEncryption` 同源：非法/拼错值必须拒绝启动，
+/// 不得静默落回 `env`（那会让"已经切到 Vault"的部署实际仍在读空环境变量）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretsProvider {
+    /// 默认：沿用 `CONFIG_ENC_KEY(_PREVIOUS)` / `BACKUP_ENCRYPTION_KEY(_PREVIOUS)` 环境变量
+    Env,
+    /// 从挂载 Secret 目录读取同名文件（K8s Secret / Vault Agent / CSI 驱动写盘的等价接入）
+    File,
+    /// HashiCorp Vault KV v2 HTTP API（标准 `X-Vault-Token` / `X-Vault-Namespace`）
+    Vault,
+}
+
+impl SecretsProvider {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "env" | "" => Some(Self::Env),
+            "file" => Some(Self::File),
+            "vault" => Some(Self::Vault),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Env => "env",
+            Self::File => "file",
+            Self::Vault => "vault",
+        }
+    }
+}
+
+fn default_secrets_provider() -> String {
+    "env".to_string()
+}
+
+fn default_vault_mount() -> String {
+    "secret".to_string()
+}
+
+fn default_vault_path() -> String {
+    "stepby".to_string()
+}
+
+fn default_vault_timeout_secs() -> u64 {
+    5
+}
+
+/// 密钥外部化配置（b649，`[secrets]` 段）。
+///
+/// 服务范围：`config_enc_key` / `config_enc_key_previous` /
+/// `backup_encryption_key` / `backup_encryption_key_previous` 四个受管密钥槽。
+/// 解析在 `Settings::from_file_async` 完成（Vault 需要异步 HTTP），失败一律拒绝启动。
+#[derive(Clone, Deserialize)]
+pub struct SecretsConfig {
+    /// `env`（默认）| `file` | `vault`
+    #[serde(default = "default_secrets_provider")]
+    pub provider: String,
+    /// `file` 档：密钥文件所在目录；文件名为
+    /// `config_enc_key` / `config_enc_key_previous` /
+    /// `backup_encryption_key` / `backup_encryption_key_previous`
+    #[serde(default)]
+    pub file_dir: String,
+    /// `vault` 档：Vault 地址，如 `https://vault.internal:8200`
+    #[serde(default)]
+    pub vault_addr: String,
+    /// `vault` 档：Token（与 `vault_token_file` 二选一，同时设置拒绝启动）
+    #[serde(default)]
+    pub vault_token: String,
+    /// `vault` 档：Token 文件（Vault Agent/K8s 认证写盘），启动时读取一次
+    #[serde(default)]
+    pub vault_token_file: String,
+    /// `vault` 档：企业版命名空间（可选）
+    #[serde(default)]
+    pub vault_namespace: String,
+    /// `vault` 档：KV v2 挂载点名（路径 `/v1/{mount}/data/{path}`）
+    #[serde(default = "default_vault_mount")]
+    pub vault_mount: String,
+    /// `vault` 档：KV v2 路径（如 `stepby/prod`）
+    #[serde(default = "default_vault_path")]
+    pub vault_path: String,
+    /// `vault` 档：单次 HTTP 请求超时（秒，1..=120）
+    #[serde(default = "default_vault_timeout_secs")]
+    pub vault_timeout_secs: u64,
+}
+
+impl Default for SecretsConfig {
+    fn default() -> Self {
+        Self {
+            provider: default_secrets_provider(),
+            file_dir: String::new(),
+            vault_addr: String::new(),
+            vault_token: String::new(),
+            vault_token_file: String::new(),
+            vault_namespace: String::new(),
+            vault_mount: default_vault_mount(),
+            vault_path: default_vault_path(),
+            vault_timeout_secs: default_vault_timeout_secs(),
+        }
+    }
+}
+
+/// 手动实现 Debug：脱敏 `vault_token`；路径类字段只输出文件名/是否设置，
+/// 不把部署目录绝对路径写进 Debug/启动日志（AGENTS C.9）。
+impl fmt::Debug for SecretsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn path_summary(v: &str) -> String {
+            if v.trim().is_empty() {
+                "<empty>".to_string()
+            } else {
+                format!("<set:{}>", crate::utils::tls::file_label(v))
+            }
+        }
+        f.debug_struct("SecretsConfig")
+            .field("provider", &self.provider)
+            .field("file_dir", &path_summary(&self.file_dir))
+            .field("vault_addr", &self.vault_addr)
+            .field(
+                "vault_token",
+                &if self.vault_token.is_empty() {
+                    "<empty>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("vault_token_file", &path_summary(&self.vault_token_file))
+            .field("vault_namespace", &self.vault_namespace)
+            .field("vault_mount", &self.vault_mount)
+            .field("vault_path", &self.vault_path)
+            .field("vault_timeout_secs", &self.vault_timeout_secs)
+            .finish()
+    }
+}
+
+/// 基础设施连接 TLS 模式（b649，`[database.tls].mode` / `[redis.tls].mode`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfraTlsMode {
+    /// 默认：沿用连接串自身语义（不改变存量行为）
+    Url,
+    /// 明确禁用 TLS（与 URL 中的 TLS 要求冲突时拒绝启动）
+    Disable,
+    /// 强制 TLS + 证书链校验 + 主机名校验（可配自定义 CA / 客户端证书）
+    VerifyFull,
+}
+
+impl InfraTlsMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "url" | "" => Some(Self::Url),
+            "disable" => Some(Self::Disable),
+            "verify_full" => Some(Self::VerifyFull),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Url => "url",
+            Self::Disable => "disable",
+            Self::VerifyFull => "verify_full",
+        }
+    }
+}
+
+fn default_infra_tls_mode() -> String {
+    "url".to_string()
+}
+
+/// 数据库 / Redis 共用的 TLS 客户端材料配置（b649，`[database.tls]` / `[redis.tls]`）。
+#[derive(Clone, Deserialize)]
+pub struct InfraTlsConfig {
+    /// `url`（默认）| `disable` | `verify_full`
+    #[serde(default = "default_infra_tls_mode")]
+    pub mode: String,
+    /// 自定义 CA（PEM，可含多张证书）；空 = 按各客户端默认信任库
+    #[serde(default)]
+    pub ca_file: String,
+    /// 客户端证书（PEM；与 `client_key_file` 成对）
+    #[serde(default)]
+    pub client_cert_file: String,
+    /// 客户端私钥（PEM；与 `client_cert_file` 成对）
+    #[serde(default)]
+    pub client_key_file: String,
+}
+
+impl Default for InfraTlsConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_infra_tls_mode(),
+            ca_file: String::new(),
+            client_cert_file: String::new(),
+            client_key_file: String::new(),
+        }
+    }
+}
+
+impl fmt::Debug for InfraTlsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn path_summary(v: &str) -> String {
+            if v.trim().is_empty() {
+                "<empty>".to_string()
+            } else {
+                format!("<set:{}>", crate::utils::tls::file_label(v))
+            }
+        }
+        f.debug_struct("InfraTlsConfig")
+            .field("mode", &self.mode)
+            .field("ca_file", &path_summary(&self.ca_file))
+            .field("client_cert_file", &path_summary(&self.client_cert_file))
+            .field("client_key_file", &path_summary(&self.client_key_file))
+            .finish()
+    }
+}
+
+impl InfraTlsConfig {
+    pub fn parse_mode(&self) -> Option<InfraTlsMode> {
+        InfraTlsMode::parse(&self.mode)
+    }
+
+    /// 是否配置了任意自定义 TLS 材料。
+    pub fn has_material(&self) -> bool {
+        !self.ca_file.trim().is_empty()
+            || !self.client_cert_file.trim().is_empty()
+            || !self.client_key_file.trim().is_empty()
+    }
+}
+
+/// 出站 TLS 模式（b649，`[egress_tls].mode`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EgressTlsMode {
+    /// 默认：系统信任库，系统库不可用时回落内嵌 webpki 根证书（与改造前等价）
+    System,
+    /// 仅信任 `ca_file` 指定的 CA（不混入系统根）
+    CustomCa,
+    /// 可选 `ca_file` + 必填客户端证书/私钥（双因素 mTLS）
+    Mtls,
+}
+
+impl EgressTlsMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "system" | "" => Some(Self::System),
+            "custom_ca" => Some(Self::CustomCa),
+            "mtls" => Some(Self::Mtls),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::CustomCa => "custom_ca",
+            Self::Mtls => "mtls",
+        }
+    }
+}
+
+fn default_egress_tls_mode() -> String {
+    "system".to_string()
+}
+
+/// 出站 TLS 配置（b649，`[egress_tls]` 段）：HTTP 出站统一通道、SMTP 与 Vault 客户端共用的
+/// 信任根 / 客户端身份材料。默认 `system` = 现状逐字节等价。
+#[derive(Clone, Deserialize)]
+pub struct EgressTlsConfig {
+    /// `system`（默认）| `custom_ca` | `mtls`
+    #[serde(default = "default_egress_tls_mode")]
+    pub mode: String,
+    /// 自定义 CA（PEM）；`custom_ca` 必填、`mtls` 可选（空 = 内嵌 webpki 根）
+    #[serde(default)]
+    pub ca_file: String,
+    /// 客户端证书（PEM）；`mtls` 必填
+    #[serde(default)]
+    pub client_cert_file: String,
+    /// 客户端私钥（PEM）；`mtls` 必填
+    #[serde(default)]
+    pub client_key_file: String,
+}
+
+impl Default for EgressTlsConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_egress_tls_mode(),
+            ca_file: String::new(),
+            client_cert_file: String::new(),
+            client_key_file: String::new(),
+        }
+    }
+}
+
+impl fmt::Debug for EgressTlsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn path_summary(v: &str) -> String {
+            if v.trim().is_empty() {
+                "<empty>".to_string()
+            } else {
+                format!("<set:{}>", crate::utils::tls::file_label(v))
+            }
+        }
+        f.debug_struct("EgressTlsConfig")
+            .field("mode", &self.mode)
+            .field("ca_file", &path_summary(&self.ca_file))
+            .field("client_cert_file", &path_summary(&self.client_cert_file))
+            .field("client_key_file", &path_summary(&self.client_key_file))
+            .finish()
+    }
+}
+
+impl EgressTlsConfig {
+    pub fn parse_mode(&self) -> Option<EgressTlsMode> {
+        EgressTlsMode::parse(&self.mode)
+    }
+}
+
 /// 备份 at-rest 加密模式（b478）。
 ///
 /// ## 为什么要把裸字符串比较收敛成枚举
@@ -2885,6 +3233,10 @@ pub struct DatabaseConfig {
     /// `sql_logging=false`（默认，不打印每条语句）时慢语句日志仍可单独开启。
     #[serde(default = "default_db_slow_sql_threshold_ms")]
     pub slow_sql_threshold_ms: u64,
+    /// 数据库连接 TLS（b649，`[database.tls]`）：默认 `mode = "url"` 沿用连接串参数；
+    /// `verify_full` 强制 TLS + 证书链 + 主机名校验；`disable` 明确禁用 TLS。
+    #[serde(default)]
+    pub tls: InfraTlsConfig,
 }
 
 /// 手动实现 Debug 以脱敏 url（含数据库密码）
@@ -2901,6 +3253,7 @@ impl fmt::Debug for DatabaseConfig {
             .field("statement_timeout_secs", &self.statement_timeout_secs)
             .field("dept_cte_max_depth", &self.dept_cte_max_depth)
             .field("slow_sql_threshold_ms", &self.slow_sql_threshold_ms)
+            .field("tls", &self.tls)
             .finish()
     }
 }
@@ -2969,6 +3322,10 @@ pub struct RedisConfig {
     /// b94：该值同时作为 ConnectionManager 的 response_timeout（库默认 500ms 会截短本项）。
     #[serde(default = "default_redis_cmd_timeout_secs")]
     pub cmd_timeout_secs: u64,
+    /// Redis 连接 TLS（b649，`[redis.tls]`）：默认 `mode = "url"` 沿用 `redis://`/`rediss://`；
+    /// `verify_full` 强制 TLS（`redis://` 自动升级为 `rediss://`）；`disable` 明确禁用 TLS。
+    #[serde(default)]
+    pub tls: InfraTlsConfig,
 }
 
 fn default_redis_cmd_timeout_secs() -> u64 {
@@ -2980,6 +3337,7 @@ impl fmt::Debug for RedisConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RedisConfig")
             .field("url", &"<redacted>")
+            .field("tls", &self.tls)
             .finish()
     }
 }
@@ -3692,6 +4050,7 @@ impl Settings {
                 Ok(content) => {
                     let mut settings = Self::from_toml_text(&content, cand)?;
                     settings.apply_env_overrides();
+                    crate::config::external_secrets::resolve_external_secrets_sync(&mut settings)?;
                     settings.validate_secrets()?;
                     if idx != 0 {
                         tracing::warn!("配置文件 {} 不存在，已回退使用 {}", path, cand);
@@ -3711,6 +4070,40 @@ impl Settings {
             path
         );
         Self::from_env_only()
+    }
+
+    /// 异步加载入口（b649）：与 [`Self::from_file`] 查链/环境覆盖/校验顺序一致，
+    /// 额外支持 `[secrets].provider = "vault"`（需要异步 HTTP 拉取 KV v2）。
+    ///
+    /// 生产启动方（`AppInitializer`）统一走本入口；同步 `from_file` 保留给测试与
+    /// `env`/`file` 两档（遇到 `vault` 会返回明确错误，不会静默跳过）。
+    pub async fn from_file_async(path: &str) -> anyhow::Result<Self> {
+        let candidates = [path, "config/config.toml.prod"];
+        for (idx, cand) in candidates.iter().enumerate() {
+            match std::fs::read_to_string(cand) {
+                Ok(content) => {
+                    let mut settings = Self::from_toml_text(&content, cand)?;
+                    settings.apply_env_overrides();
+                    crate::config::external_secrets::resolve_external_secrets_async(&mut settings)
+                        .await?;
+                    settings.validate_secrets()?;
+                    if idx != 0 {
+                        tracing::warn!("配置文件 {} 不存在，已回退使用 {}", path, cand);
+                    }
+                    return Ok(settings);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(anyhow::anyhow!("读取配置文件 {} 失败: {}", cand, e));
+                }
+            }
+        }
+
+        tracing::warn!(
+            "未找到任何配置文件（{} / config/config.toml.prod），回退到仅环境变量模式",
+            path
+        );
+        Self::from_env_only_async().await
     }
 
     /// 反序列化配置文件文本，并**同时**算出"未被任何已知字段消费的路径"。
@@ -3841,6 +4234,75 @@ impl Settings {
         }
         if let Ok(v) = std::env::var("BACKUP_ENCRYPTION_KEY_PREVIOUS") {
             self.backup.encryption_key_previous = v;
+        }
+        // b649：密钥外部化与基础设施 TLS 的 env 注入通道（容器/Helm 无需改配置文件）。
+        // 空串不覆盖，避免空环境变量意外清空配置文件里的值。
+        // 统一走 `env_non_empty("NAME")` 字面量：helm_values_audit / 配置审计按该形状
+        // 采集后端认识的 env 名（动态循环变量或局部闭包会让审计面漏掉这些键）。
+        if let Some(v) = env_non_empty("SECRETS_PROVIDER") {
+            self.secrets.provider = v;
+        }
+        if let Some(v) = env_non_empty("SECRETS_FILE_DIR") {
+            self.secrets.file_dir = v;
+        }
+        if let Some(v) = env_non_empty("VAULT_ADDR") {
+            self.secrets.vault_addr = v;
+        }
+        if let Some(v) = env_non_empty("VAULT_TOKEN") {
+            self.secrets.vault_token = v;
+        }
+        if let Some(v) = env_non_empty("VAULT_TOKEN_FILE") {
+            self.secrets.vault_token_file = v;
+        }
+        if let Some(v) = env_non_empty("VAULT_NAMESPACE") {
+            self.secrets.vault_namespace = v;
+        }
+        if let Some(v) = env_non_empty("VAULT_MOUNT") {
+            self.secrets.vault_mount = v;
+        }
+        if let Some(v) = env_non_empty("VAULT_PATH") {
+            self.secrets.vault_path = v;
+        }
+        if let Ok(v) = std::env::var("VAULT_TIMEOUT_SECS")
+            && let Ok(secs) = v.trim().parse::<u64>()
+        {
+            self.secrets.vault_timeout_secs = secs;
+        }
+        if let Some(v) = env_non_empty("DATABASE_TLS_MODE") {
+            self.database.tls.mode = v;
+        }
+        if let Some(v) = env_non_empty("DATABASE_TLS_CA_FILE") {
+            self.database.tls.ca_file = v;
+        }
+        if let Some(v) = env_non_empty("DATABASE_TLS_CLIENT_CERT_FILE") {
+            self.database.tls.client_cert_file = v;
+        }
+        if let Some(v) = env_non_empty("DATABASE_TLS_CLIENT_KEY_FILE") {
+            self.database.tls.client_key_file = v;
+        }
+        if let Some(v) = env_non_empty("REDIS_TLS_MODE") {
+            self.redis.tls.mode = v;
+        }
+        if let Some(v) = env_non_empty("REDIS_TLS_CA_FILE") {
+            self.redis.tls.ca_file = v;
+        }
+        if let Some(v) = env_non_empty("REDIS_TLS_CLIENT_CERT_FILE") {
+            self.redis.tls.client_cert_file = v;
+        }
+        if let Some(v) = env_non_empty("REDIS_TLS_CLIENT_KEY_FILE") {
+            self.redis.tls.client_key_file = v;
+        }
+        if let Some(v) = env_non_empty("EGRESS_TLS_MODE") {
+            self.egress_tls.mode = v;
+        }
+        if let Some(v) = env_non_empty("EGRESS_TLS_CA_FILE") {
+            self.egress_tls.ca_file = v;
+        }
+        if let Some(v) = env_non_empty("EGRESS_TLS_CLIENT_CERT_FILE") {
+            self.egress_tls.client_cert_file = v;
+        }
+        if let Some(v) = env_non_empty("EGRESS_TLS_CLIENT_KEY_FILE") {
+            self.egress_tls.client_key_file = v;
         }
         // 权限 fail-closed 开关（B3 / W-1）：未映射路由是否默认拒绝
         // PERMISSION_DENY_BY_DEFAULT=true 时，受保护路由中未登记权限映射且不在"仅登录白名单"的
@@ -4018,6 +4480,21 @@ impl Settings {
     /// 生成/复用 `data/secret.key`。**有配置文件的存量部署不经此路径，行为逐字节不变**
     /// （`validate_secrets` 的占位符拒绝与强度校验保持原样）。
     fn from_env_only() -> anyhow::Result<Self> {
+        let mut settings = Self::from_env_only_unvalidated()?;
+        crate::config::external_secrets::resolve_external_secrets_sync(&mut settings)?;
+        settings.validate_secrets()?;
+        Ok(settings)
+    }
+
+    /// 异步版仅环境变量入口（b649）：支持 Vault 外部密钥。
+    async fn from_env_only_async() -> anyhow::Result<Self> {
+        let mut settings = Self::from_env_only_unvalidated()?;
+        crate::config::external_secrets::resolve_external_secrets_async(&mut settings).await?;
+        settings.validate_secrets()?;
+        Ok(settings)
+    }
+
+    fn from_env_only_unvalidated() -> anyhow::Result<Self> {
         // 零配置回退：DATABASE_URL 缺省 → 本地 SQLite（单文件部署）；REDIS_URL 缺省 → 空（local 档）
         let database_url = match std::env::var("DATABASE_URL") {
             Ok(v) => v,
@@ -4070,10 +4547,12 @@ impl Settings {
                 statement_timeout_secs: 60,
                 dept_cte_max_depth: 30,
                 slow_sql_threshold_ms: 1000,
+                tls: InfraTlsConfig::default(),
             },
             redis: RedisConfig {
                 url: redis_url,
                 cmd_timeout_secs: 3,
+                tls: InfraTlsConfig::default(),
             },
             jwt: JwtConfig {
                 secret: jwt_secret,
@@ -4104,6 +4583,8 @@ impl Settings {
             recycle: RecycleConfig::default(),
             backup: BackupConfig::default(),
             security: SecurityConfig::default(),
+            secrets: SecretsConfig::default(),
+            egress_tls: EgressTlsConfig::default(),
             features: FeaturesConfig::default(),
             scheduler: SchedulerConfig::default(),
             ui: UiConfig::default(),
@@ -4118,12 +4599,12 @@ impl Settings {
             cache: CacheConfig::default(),
             health: HealthConfig::default(),
             unknown_config_paths: Vec::new(),
+            resolved_secret_key_names: Vec::new(),
         };
 
         // 零配置引导：JWT_SECRET 缺省时生成/复用 data/secret.key（仅 from_env_only 路径）
         settings.ensure_jwt_secret_file()?;
         settings.apply_env_overrides();
-        settings.validate_secrets()?;
         Ok(settings)
     }
 
@@ -4182,6 +4663,209 @@ impl Settings {
     ///
     /// 若 jwt.secret / config_enc_key / database.url 等包含占位符（CHANGE_ME），
     /// 启动时直接报错拒绝，防止生产环境使用不安全配置。
+    /// b649：密钥外部化与基础设施/出站 TLS 的启动期 fail-closed 校验。
+    fn validate_tls_settings(&self) -> anyhow::Result<()> {
+        let provider = SecretsProvider::parse(&self.secrets.provider).ok_or_else(|| {
+            anyhow::anyhow!(
+                "[secrets].provider 取值非法（当前 `{}`）。允许值：`env` | `file` | `vault`",
+                self.secrets.provider
+            )
+        })?;
+        match provider {
+            SecretsProvider::Env => {}
+            SecretsProvider::File => {
+                if self.secrets.file_dir.trim().is_empty() {
+                    anyhow::bail!("[secrets].provider = \"file\" 时必须配置 [secrets].file_dir");
+                }
+            }
+            SecretsProvider::Vault => {
+                if self.secrets.vault_addr.trim().is_empty() {
+                    anyhow::bail!(
+                        "[secrets].provider = \"vault\" 时必须配置 vault_addr（或 VAULT_ADDR）"
+                    );
+                }
+                let has_token = !self.secrets.vault_token.trim().is_empty();
+                let has_token_file = !self.secrets.vault_token_file.trim().is_empty();
+                if has_token && has_token_file {
+                    anyhow::bail!(
+                        "[secrets] vault_token 与 vault_token_file 只能二选一（当前同时配置）"
+                    );
+                }
+                if !has_token && !has_token_file {
+                    anyhow::bail!(
+                        "[secrets].provider = \"vault\" 时必须配置 vault_token 或 vault_token_file（也可用 VAULT_TOKEN / VAULT_TOKEN_FILE）"
+                    );
+                }
+                if self.secrets.vault_timeout_secs == 0 || self.secrets.vault_timeout_secs > 120 {
+                    anyhow::bail!(
+                        "[secrets].vault_timeout_secs 必须在 1..=120 之间（当前 {}）",
+                        self.secrets.vault_timeout_secs
+                    );
+                }
+            }
+        }
+
+        self.validate_infra_tls(
+            "database.tls",
+            &self.database.tls,
+            &self.database.url,
+            false,
+        )?;
+        self.validate_infra_tls("redis.tls", &self.redis.tls, &self.redis.url, true)?;
+
+        let egress_mode = EgressTlsMode::parse(&self.egress_tls.mode).ok_or_else(|| {
+            anyhow::anyhow!(
+                "[egress_tls].mode 取值非法（当前 `{}`）。允许值：`system` | `custom_ca` | `mtls`",
+                self.egress_tls.mode
+            )
+        })?;
+        let ca = self.egress_tls.ca_file.trim();
+        let cert = self.egress_tls.client_cert_file.trim();
+        let key = self.egress_tls.client_key_file.trim();
+        match egress_mode {
+            EgressTlsMode::System => {
+                if !ca.is_empty() || !cert.is_empty() || !key.is_empty() {
+                    anyhow::bail!(
+                        "[egress_tls].mode = \"system\" 时不得配置 ca_file/client_cert_file/client_key_file（配置了不会生效）；自定义 CA 请用 custom_ca，mTLS 请用 mtls"
+                    );
+                }
+            }
+            EgressTlsMode::CustomCa => {
+                if ca.is_empty() {
+                    anyhow::bail!("[egress_tls].mode = \"custom_ca\" 时必须配置 ca_file");
+                }
+                if !cert.is_empty() || !key.is_empty() {
+                    anyhow::bail!(
+                        "[egress_tls].mode = \"custom_ca\" 不启用客户端证书；需要 mTLS 请切换 mode = \"mtls\""
+                    );
+                }
+                crate::utils::tls::validate_tls_material("egress_tls", ca, "", "")
+                    .map_err(anyhow::Error::msg)?;
+            }
+            EgressTlsMode::Mtls => {
+                if cert.is_empty() || key.is_empty() {
+                    anyhow::bail!(
+                        "[egress_tls].mode = \"mtls\" 时必须同时配置 client_cert_file 与 client_key_file"
+                    );
+                }
+                crate::utils::tls::validate_tls_material("egress_tls", ca, cert, key)
+                    .map_err(anyhow::Error::msg)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_infra_tls(
+        &self,
+        context: &str,
+        tls: &InfraTlsConfig,
+        url: &str,
+        is_redis: bool,
+    ) -> anyhow::Result<()> {
+        let mode = tls.parse_mode().ok_or_else(|| {
+            anyhow::anyhow!(
+                "[{context}].mode 取值非法（当前 `{}`）。允许值：`url` | `disable` | `verify_full`",
+                tls.mode
+            )
+        })?;
+        crate::utils::tls::validate_tls_material(
+            context,
+            &tls.ca_file,
+            &tls.client_cert_file,
+            &tls.client_key_file,
+        )
+        .map_err(anyhow::Error::msg)?;
+        if mode == InfraTlsMode::Disable && tls.has_material() {
+            anyhow::bail!(
+                "[{context}].mode = \"disable\" 时不得配置 ca_file/client_cert_file/client_key_file（配置了不会生效）"
+            );
+        }
+
+        let url_lower = url.trim().to_ascii_lowercase();
+        if is_redis {
+            let is_rediss = url_lower.starts_with("rediss://");
+            match mode {
+                InfraTlsMode::Disable => {
+                    if is_rediss {
+                        anyhow::bail!(
+                            "[{context}].mode = \"disable\" 与 redis.url 的 rediss:// 冲突"
+                        );
+                    }
+                }
+                InfraTlsMode::VerifyFull => {
+                    if url.trim().is_empty() {
+                        anyhow::bail!(
+                            "[{context}].mode = \"verify_full\" 需要非空的 redis.url（redis:// 会被强制升级为 rediss://）"
+                        );
+                    }
+                    if !(url_lower.starts_with("redis://") || is_rediss) {
+                        anyhow::bail!(
+                            "[{context}].mode = \"verify_full\" 仅支持 redis:// 或 rediss:// 连接串"
+                        );
+                    }
+                }
+                InfraTlsMode::Url => {
+                    if !is_rediss && tls.has_material() {
+                        anyhow::bail!(
+                            "[{context}] 配置了 TLS 证书材料但 redis.url 不是 rediss://：请改用 rediss:// 或设置 mode = \"verify_full\"，避免证书静默不生效"
+                        );
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        // 数据库：SQLite 本地文件库不支持网络 TLS 强制档
+        let is_sqlite = url_lower.starts_with("sqlite:");
+        if is_sqlite && mode == InfraTlsMode::VerifyFull {
+            anyhow::bail!(
+                "[{context}].mode = \"verify_full\" 不适用于 SQLite 本地文件库（当前 database.url 为 sqlite:）"
+            );
+        }
+        if is_sqlite && tls.has_material() {
+            anyhow::bail!(
+                "[{context}] 配置了 TLS 证书材料但 database.url 为 SQLite 本地文件库，材料不会生效"
+            );
+        }
+        // 读取 URL query 里的 sslmode（PostgreSQL）/ ssl-mode（MySQL）
+        let query = url_lower.split_once('?').map(|(_, q)| q).unwrap_or("");
+        let mut tls_params: Vec<String> = Vec::new();
+        for pair in query.split('&') {
+            let pair = pair.split('#').next().unwrap_or(pair);
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            if matches!(k, "sslmode" | "ssl-mode") {
+                let decoded = v.replace("%5f", "_").replace("%2d", "-");
+                tls_params.push(decoded);
+            }
+        }
+        match mode {
+            InfraTlsMode::Disable => {
+                if tls_params
+                    .iter()
+                    .any(|v| !matches!(v.as_str(), "disable" | "disabled"))
+                {
+                    anyhow::bail!(
+                        "[{context}].mode = \"disable\" 与 database.url 中的 TLS 参数冲突（{tls_params:?}）"
+                    );
+                }
+            }
+            InfraTlsMode::VerifyFull => {
+                if tls_params
+                    .iter()
+                    .any(|v| matches!(v.as_str(), "disable" | "disabled"))
+                {
+                    anyhow::bail!(
+                        "[{context}].mode = \"verify_full\" 与 database.url 中的 sslmode=disable 冲突"
+                    );
+                }
+            }
+            InfraTlsMode::Url => {}
+        }
+        Ok(())
+    }
+
     fn validate_secrets(&self) -> anyhow::Result<()> {
         // A3（config_version）：当前仅支持版本 1。更高版本意味着配置由更新的程序生成，
         // 其语义（键名/默认值/结构）可能与本版本不一致——静默忽略未知版本比拒绝启动
@@ -4218,6 +4902,9 @@ impl Settings {
                 "[security].require_https=true 时必须配置 [server].trusted_proxies（或环境变量 TRUSTED_PROXIES）：本进程仅监听 HTTP，只信任可信反代写入的 X-Forwarded-Proto=https"
             );
         }
+        // b649：密钥外部化与基础设施/出站 TLS 的 fail-closed 校验（非法枚举、材料不匹配、
+        // URL 与显式模式冲突都在启动期拒绝，不留"配置了但没生效"的静默降级）。
+        self.validate_tls_settings()?;
         // B10：显式拒绝弱/占位密钥（大小写不敏感 deny-list）——单一判据 is_weak_secret，
         // 覆盖全部密钥通道（jwt.secret / previous_secrets / config_enc_key(_previous)），
         // 避免"只给 jwt.secret 装了闸、config_enc_key 却在长度上放行 .env.example 占位串"的不对称。
@@ -4783,10 +5470,12 @@ mod tests {
                 statement_timeout_secs: 60,
                 dept_cte_max_depth: 30,
                 slow_sql_threshold_ms: 1000,
+                tls: InfraTlsConfig::default(),
             },
             redis: RedisConfig {
                 url: "redis://localhost:6379".to_string(),
                 cmd_timeout_secs: 3,
+                tls: InfraTlsConfig::default(),
             },
             jwt: JwtConfig {
                 secret: "placeholder-strong-secret-0123456789abcdef".to_string(),
@@ -4814,6 +5503,8 @@ mod tests {
             recycle: RecycleConfig::default(),
             backup: BackupConfig::default(),
             security: SecurityConfig::default(),
+            secrets: SecretsConfig::default(),
+            egress_tls: EgressTlsConfig::default(),
             features: FeaturesConfig::default(),
             scheduler: SchedulerConfig::default(),
             ui: UiConfig::default(),
@@ -4828,6 +5519,7 @@ mod tests {
             cache: CacheConfig::default(),
             health: HealthConfig::default(),
             unknown_config_paths: Vec::new(),
+            resolved_secret_key_names: Vec::new(),
         }
     }
 
@@ -5465,10 +6157,12 @@ mod tests {
                 statement_timeout_secs: 60,
                 dept_cte_max_depth: 30,
                 slow_sql_threshold_ms: 1000,
+                tls: InfraTlsConfig::default(),
             },
             redis: RedisConfig {
                 url: "redis://:redispass@host:6379".to_string(),
                 cmd_timeout_secs: 3,
+                tls: InfraTlsConfig::default(),
             },
             jwt: JwtConfig {
                 secret: "a-very-long-jwt-secret-key-for-testing-32+chars".to_string(),
@@ -5505,6 +6199,8 @@ mod tests {
             recycle: RecycleConfig::default(),
             backup: BackupConfig::default(),
             security: SecurityConfig::default(),
+            secrets: SecretsConfig::default(),
+            egress_tls: EgressTlsConfig::default(),
             features: FeaturesConfig::default(),
             scheduler: SchedulerConfig::default(),
             ui: UiConfig::default(),
@@ -5519,6 +6215,7 @@ mod tests {
             cache: CacheConfig::default(),
             health: HealthConfig::default(),
             unknown_config_paths: Vec::new(),
+            resolved_secret_key_names: Vec::new(),
         };
 
         let debug_str = format!("{:?}", settings);
@@ -5563,6 +6260,7 @@ mod tests {
             statement_timeout_secs: 60,
             dept_cte_max_depth: 30,
             slow_sql_threshold_ms: 1000,
+            tls: InfraTlsConfig::default(),
         };
         let debug_str = format!("{:?}", db_config);
         assert!(
@@ -5593,6 +6291,7 @@ mod tests {
             statement_timeout_secs: 60,
             dept_cte_max_depth: 30,
             slow_sql_threshold_ms: 1000,
+            tls: InfraTlsConfig::default(),
         };
         assert_eq!(base.statement_timeout_ms(), 60_000, "默认档 60s ⇒ 60000ms");
         assert_eq!(
@@ -5720,6 +6419,7 @@ mod tests {
         let redis_config = RedisConfig {
             url: "redis://:mypassword@localhost:6379/0".to_string(),
             cmd_timeout_secs: 3,
+            tls: InfraTlsConfig::default(),
         };
         let debug_str = format!("{:?}", redis_config);
         assert!(
@@ -6208,6 +6908,226 @@ mod jwt_expire_secs_tests {
             mk(i64::MAX).effective_expire_secs(),
             8760 * 3600,
             "上溢钳到一年"
+        );
+    }
+}
+
+#[cfg(test)]
+mod b649_tls_validation_tests {
+    use super::*;
+
+    fn template_settings() -> Settings {
+        toml::from_str(include_str!("../../config/config.toml.example"))
+            .expect("config.toml.example 应可解析")
+    }
+
+    #[test]
+    fn template_defaults_pass_tls_validation() {
+        let s = template_settings();
+        assert_eq!(s.secrets.provider, "env");
+        assert_eq!(s.database.tls.mode, "url");
+        assert_eq!(s.redis.tls.mode, "url");
+        assert_eq!(s.egress_tls.mode, "system");
+        s.validate_tls_settings().expect("模板默认档必须合法");
+    }
+
+    #[test]
+    fn secrets_provider_rejects_unknown_and_incomplete_config() {
+        let mut s = template_settings();
+        s.secrets.provider = "kms-magic".to_string();
+        assert!(
+            s.validate_tls_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("取值非法")
+        );
+
+        let mut s = template_settings();
+        s.secrets.provider = "file".to_string();
+        s.secrets.file_dir = "  ".to_string();
+        assert!(
+            s.validate_tls_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("file_dir")
+        );
+
+        let mut s = template_settings();
+        s.secrets.provider = "vault".to_string();
+        assert!(
+            s.validate_tls_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("vault_addr")
+        );
+
+        let mut s = template_settings();
+        s.secrets.provider = "vault".to_string();
+        s.secrets.vault_addr = "https://vault.example:8200".to_string();
+        assert!(
+            s.validate_tls_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("vault_token")
+        );
+
+        let mut s = template_settings();
+        s.secrets.provider = "vault".to_string();
+        s.secrets.vault_addr = "https://vault.example:8200".to_string();
+        s.secrets.vault_token = "t".to_string();
+        s.secrets.vault_token_file = "/run/secrets/vault-token".to_string();
+        assert!(
+            s.validate_tls_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("二选一")
+        );
+
+        let mut s = template_settings();
+        s.secrets.provider = "vault".to_string();
+        s.secrets.vault_addr = "https://vault.example:8200".to_string();
+        s.secrets.vault_token = "t".to_string();
+        s.secrets.vault_timeout_secs = 0;
+        assert!(
+            s.validate_tls_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("1..=120")
+        );
+    }
+
+    #[test]
+    fn database_tls_mode_conflicts_are_rejected() {
+        let mut s = template_settings();
+        s.database.url = "sqlite::memory:".to_string();
+        s.database.tls.mode = "verify_full".to_string();
+        assert!(
+            s.validate_tls_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("SQLite")
+        );
+
+        let mut s = template_settings();
+        s.database.url = "postgres://u:p@db:5432/stepby".to_string();
+        s.database.tls.mode = "disable".to_string();
+        assert!(s.validate_tls_settings().is_ok());
+        s.database.url = "postgres://u:p@db:5432/stepby?sslmode=require".to_string();
+        assert!(
+            s.validate_tls_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("冲突")
+        );
+
+        let mut s = template_settings();
+        s.database.url = "postgres://u:p@db:5432/stepby?sslmode=disable".to_string();
+        s.database.tls.mode = "verify_full".to_string();
+        assert!(
+            s.validate_tls_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("冲突")
+        );
+
+        let mut s = template_settings();
+        s.database.url = "mysql://u:p@db:3306/stepby?ssl-mode=DISABLED".to_string();
+        s.database.tls.mode = "verify_full".to_string();
+        assert!(
+            s.validate_tls_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("冲突")
+        );
+    }
+
+    #[test]
+    fn redis_tls_mode_conflicts_are_rejected_and_verify_full_upgrades() {
+        let mut s = template_settings();
+        s.redis.url = "rediss://redis:6379".to_string();
+        s.redis.tls.mode = "disable".to_string();
+        assert!(
+            s.validate_tls_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("冲突")
+        );
+
+        let mut s = template_settings();
+        s.redis.url = "redis://redis:6379".to_string();
+        s.redis.tls.mode = "verify_full".to_string();
+        s.validate_tls_settings()
+            .expect("redis:// 在 verify_full 下应被允许升级");
+
+        let mut s = template_settings();
+        s.redis.url = "http://redis:6379".to_string();
+        s.redis.tls.mode = "verify_full".to_string();
+        assert!(
+            s.validate_tls_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("redis://")
+        );
+
+        let mut s = template_settings();
+        s.redis.url = "redis://redis:6379".to_string();
+        s.redis.tls.mode = "bogus".to_string();
+        assert!(
+            s.validate_tls_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("取值非法")
+        );
+    }
+
+    #[test]
+    fn egress_tls_mode_matrix_rejects_ineffective_material() {
+        let mut s = template_settings();
+        s.egress_tls.mode = "system".to_string();
+        s.egress_tls.ca_file = "ca.pem".to_string();
+        assert!(
+            s.validate_tls_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("不会生效")
+        );
+
+        let mut s = template_settings();
+        s.egress_tls.mode = "custom_ca".to_string();
+        assert!(
+            s.validate_tls_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("ca_file")
+        );
+
+        let mut s = template_settings();
+        s.egress_tls.mode = "mtls".to_string();
+        assert!(
+            s.validate_tls_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("client_cert_file")
+        );
+
+        let mut s = template_settings();
+        s.egress_tls.mode = "custom_ca".to_string();
+        s.egress_tls.ca_file = "ca.pem".to_string();
+        s.egress_tls.client_cert_file = "client.pem".to_string();
+        assert!(
+            s.validate_tls_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("custom_ca")
+        );
+
+        let mut s = template_settings();
+        s.egress_tls.mode = "off".to_string();
+        assert!(
+            s.validate_tls_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("取值非法")
         );
     }
 }

@@ -5,6 +5,7 @@ pub mod config_paths;
 /// 生成物：结构体派生的已知配置路径表（勿手工编辑，
 /// `python scripts/config_parity_scan.py --emit-schema`）
 pub mod config_schema;
+pub mod external_secrets;
 pub mod settings;
 
 pub use settings::{

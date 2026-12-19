@@ -27,7 +27,154 @@
 
 use migration::{Migrator, MigratorTrait};
 use sea_orm_migration::prelude::*;
-use sea_orm_migration::sea_orm::{Database, DatabaseConnection};
+use sea_orm_migration::sea_orm::{ConnectOptions, Database, DatabaseConnection};
+
+/// b649：迁移 CLI 与主后端共用同一组数据库 TLS 环境变量（`DATABASE_TLS_MODE` /
+/// `DATABASE_TLS_CA_FILE` / `DATABASE_TLS_CLIENT_CERT_FILE` / `DATABASE_TLS_CLIENT_KEY_FILE`）。
+/// 默认 `url` 档不改连接串语义（存量行为零变化）；`disable` / `verify_full` 与证书材料
+/// 同样作用于 `cargo run -p migration` / 容器 `/app/migration`，避免"后端走 verify_full
+/// 但迁移容器仍按 URL 明文/系统根连接"的两套严格度。非法模式、SQLite 带材料或 verify_full、
+/// 证书与私钥只配一个、URL 的 sslmode/ssl-mode 与显式模式冲突时直接拒绝执行。
+fn migration_env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn migration_database_connect_options(database_url: &str) -> Result<ConnectOptions, String> {
+    let mode = migration_env_non_empty("DATABASE_TLS_MODE")
+        .unwrap_or_else(|| "url".to_string())
+        .to_ascii_lowercase();
+    if !matches!(mode.as_str(), "url" | "disable" | "verify_full") {
+        return Err(format!(
+            "DATABASE_TLS_MODE 取值非法（当前 `{mode}`）。允许值：`url` | `disable` | `verify_full`"
+        ));
+    }
+    let ca = migration_env_non_empty("DATABASE_TLS_CA_FILE").unwrap_or_default();
+    let cert = migration_env_non_empty("DATABASE_TLS_CLIENT_CERT_FILE").unwrap_or_default();
+    let key = migration_env_non_empty("DATABASE_TLS_CLIENT_KEY_FILE").unwrap_or_default();
+    if cert.is_empty() != key.is_empty() {
+        return Err(
+            "DATABASE_TLS_CLIENT_CERT_FILE 与 DATABASE_TLS_CLIENT_KEY_FILE 必须成对配置"
+                .to_string(),
+        );
+    }
+    for (what, path) in [
+        ("DATABASE_TLS_CA_FILE", ca.as_str()),
+        ("DATABASE_TLS_CLIENT_CERT_FILE", cert.as_str()),
+        ("DATABASE_TLS_CLIENT_KEY_FILE", key.as_str()),
+    ] {
+        if !path.is_empty() {
+            let label = std::path::Path::new(path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("证书文件");
+            let meta = std::fs::metadata(path)
+                .map_err(|e| format!("{what}（{label}）不可读取（{}）", e.kind()))?;
+            if !meta.is_file() {
+                return Err(format!("{what}（{label}）不是普通文件"));
+            }
+        }
+    }
+    if mode == "disable" && (!ca.is_empty() || !cert.is_empty() || !key.is_empty()) {
+        return Err(
+            "DATABASE_TLS_MODE=disable 时不得配置 DATABASE_TLS_CA_FILE/CLIENT_CERT_FILE/CLIENT_KEY_FILE"
+                .to_string(),
+        );
+    }
+    let lower = database_url.trim().to_ascii_lowercase();
+    let is_sqlite = lower.starts_with("sqlite:");
+    if is_sqlite && mode == "verify_full" {
+        return Err(
+            "DATABASE_TLS_MODE=verify_full 不适用于 SQLite 本地文件库（当前 database.url 为 sqlite:）"
+                .to_string(),
+        );
+    }
+    if is_sqlite && (!ca.is_empty() || !cert.is_empty() || !key.is_empty()) {
+        return Err(
+            "配置了数据库 TLS 证书材料但 database.url 为 SQLite 本地文件库，材料不会生效"
+                .to_string(),
+        );
+    }
+    let query = lower.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let mut tls_params: Vec<String> = Vec::new();
+    for pair in query.split('&') {
+        let pair = pair.split('#').next().unwrap_or(pair);
+        if let Some((k, v)) = pair.split_once('=') {
+            if matches!(k, "sslmode" | "ssl-mode") {
+                tls_params.push(v.replace("%5f", "_").replace("%2d", "-"));
+            }
+        }
+    }
+    if mode == "disable"
+        && tls_params
+            .iter()
+            .any(|v| !matches!(v.as_str(), "disable" | "disabled"))
+    {
+        return Err(format!(
+            "DATABASE_TLS_MODE=disable 与 database.url 中的 TLS 参数冲突（{tls_params:?}）"
+        ));
+    }
+    if mode == "verify_full"
+        && tls_params
+            .iter()
+            .any(|v| matches!(v.as_str(), "disable" | "disabled"))
+    {
+        return Err(
+            "DATABASE_TLS_MODE=verify_full 与 database.url 中的 sslmode=disable 冲突".to_string(),
+        );
+    }
+
+    let mut opt = ConnectOptions::new(database_url);
+    if is_sqlite {
+        return Ok(opt);
+    }
+    // 与主后端 db/pool.rs 同一 sqlx 选项映射（PG: sslmode/ssl_root_cert/client cert+key；
+    // MySQL: ssl-mode/ssl_ca/client cert+key）。
+    let mode_pg = mode.clone();
+    let ca_pg = ca.clone();
+    let cert_pg = cert.clone();
+    let key_pg = key.clone();
+    if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
+        opt.map_sqlx_postgres_opts(move |mut pg| {
+            use sea_orm::sqlx::postgres::PgSslMode;
+            if mode_pg == "disable" {
+                pg = pg.ssl_mode(PgSslMode::Disable);
+            } else if mode_pg == "verify_full" {
+                pg = pg.ssl_mode(PgSslMode::VerifyFull);
+            }
+            if !ca_pg.is_empty() {
+                pg = pg.ssl_root_cert(ca_pg.clone());
+            }
+            if !cert_pg.is_empty() && !key_pg.is_empty() {
+                pg = pg
+                    .ssl_client_cert(cert_pg.clone())
+                    .ssl_client_key(key_pg.clone());
+            }
+            pg
+        });
+    } else if lower.starts_with("mysql://") {
+        opt.map_sqlx_mysql_opts(move |mut my| {
+            use sea_orm::sqlx::mysql::MySqlSslMode;
+            if mode_pg == "disable" {
+                my = my.ssl_mode(MySqlSslMode::Disabled);
+            } else if mode_pg == "verify_full" {
+                my = my.ssl_mode(MySqlSslMode::VerifyIdentity);
+            }
+            if !ca_pg.is_empty() {
+                my = my.ssl_ca(ca_pg.clone());
+            }
+            if !cert_pg.is_empty() && !key_pg.is_empty() {
+                my = my
+                    .ssl_client_cert(cert_pg.clone())
+                    .ssl_client_key(key_pg.clone());
+            }
+            my
+        });
+    }
+    Ok(opt)
+}
 
 async fn pending(db: &DatabaseConnection) -> usize {
     Migrator::get_pending_migrations(db)
@@ -118,7 +265,11 @@ async fn main() -> Result<(), DbErr> {
         std::process::exit(2);
     }
 
-    let db = Database::connect(&database_url)
+    let connect_options = migration_database_connect_options(&database_url).unwrap_or_else(|e| {
+        eprintln!("[migration] 数据库 TLS 配置非法：{e}");
+        std::process::exit(1);
+    });
+    let db = Database::connect(connect_options)
         .await
         .expect("数据库连接失败，请检查 DATABASE_URL 配置与网络");
 

@@ -99,6 +99,7 @@ mod tests {
             statement_timeout_secs: u64::MAX,
             dept_cte_max_depth: 0,
             slow_sql_threshold_ms: 1000,
+            tls: crate::config::settings::InfraTlsConfig::default(),
         };
         init(&cfg);
         // 首写优先：本进程内可能已被其他测试先行初始化，故只断"落在合法区间"

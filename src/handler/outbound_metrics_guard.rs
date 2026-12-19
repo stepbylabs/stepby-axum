@@ -88,7 +88,7 @@ mod outbound_metrics_guard_lock {
         // 消费者的通道调用点在下面**各自登记**（b144 起通道调用点也是构造点，见 `is_construction`）。
         (
             "src/common/outbound_client.rs",
-            "build_with",
+            "build_system",
             Disposition::Caller(
                 "src/service/sys_oauth_service.rs",
                 r#"OutboundGuard::start("oauth_token")"#,
@@ -96,8 +96,19 @@ mod outbound_metrics_guard_lock {
         ),
         (
             "src/common/outbound_client.rs",
-            "build_with",
+            "build_system",
             Disposition::Caller("src/service/sys_msg_service.rs", r#""sms""#),
+        ),
+        // b649：自定义 CA / mTLS 的物理构造点。Vault 客户端（密钥外部化）在全局
+        // egress TLS 初始化前就通过 `build_with_policy` 走到这里，其已发请求由
+        // `OutboundGuard::start("secrets:vault")` 统一计数。
+        (
+            "src/common/outbound_client.rs",
+            "client_with_rustls",
+            Disposition::Caller(
+                "src/config/external_secrets.rs",
+                r#"OutboundGuard::start("secrets:vault")"#,
+            ),
         ),
         (
             "src/common/upload_scan.rs",

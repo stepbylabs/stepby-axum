@@ -310,8 +310,87 @@ require_https = false               # 默认；true 时除 /health /ready 外须
 
 **边界说明**：应用内 SM4-GCM/SM3 为纯 Rust 算法实现（不引入 OpenSSL/Tongsuo 原生依赖，不改变既有
 rustls 出站链），不等同于商用密码产品认证；正式等保/密评所需的国密 TLS（TLCP）、SM2 证书体系与硬件
-密钥管理（KMS/HSM）应部署在外部国密网关/KMS。Redis TLS、数据库 TLS、S3 出站 TLS 与硬件 KMS 未在本批
-改动范围，按基础设施既有 TLS 配置执行。
+密钥管理（KMS/HSM）应部署在外部国密网关/KMS。数据库/Redis/出站 TLS 与密钥托管等价接入见 4.1.3；
+硬件 KMS/HSM 不直连厂商 SDK，由外部代理写盘或 Vault 承接。
+
+### 4.1.3 密钥外部化与基础设施 TLS / mTLS（b649）
+
+本批把 `CONFIG_ENC_KEY(_PREVIOUS)` / `BACKUP_ENCRYPTION_KEY(_PREVIOUS)` 四个受管密钥槽从环境变量
+扩展为三种来源，并统一数据库、Redis、出站（HTTP/SMTP/Vault）TLS 配置。**默认档 `env` / `url` /
+`system` 与改造前逐行为等价（零 I/O、零行为变化）**；切换后任何配置冲突、证书缺失/不匹配/非法
+均在启动期 fail-closed 拒绝，不静默回落。
+
+```toml
+[secrets]
+provider = "env"          # env（默认）| file | vault
+file_dir = ""             # file：挂载密钥目录（四个可选文件见下）
+vault_addr = ""           # vault：Vault 地址；远程必须 https，回环允许 http
+vault_token = ""          # 与 vault_token_file 二选一；推荐后者或环境变量
+vault_token_file = ""     # Vault Agent 写盘的 token 文件（64KiB 上限）
+vault_namespace = ""      # 可选 X-Vault-Namespace
+vault_mount = "secret"    # KV v2 挂载名
+vault_path = "stepby"     # KV v2 密钥路径（GET /v1/{mount}/data/{path}）
+vault_timeout_secs = 5    # 1..=60
+
+[database.tls]            # 默认 url：沿用连接串 sslmode/ssl-mode
+mode = "url"              # url | disable | verify_full
+ca_file = ""
+client_cert_file = ""
+client_key_file = ""
+
+[redis.tls]               # 默认 url：沿用 redis:// / rediss://
+mode = "url"              # url | disable | verify_full（redis:// 强制升级 rediss://）
+ca_file = ""
+client_cert_file = ""
+client_key_file = ""
+
+[egress_tls]              # 统一作用于全部出站 HTTP 客户端、SMTP 与 Vault 客户端
+mode = "system"           # system | custom_ca | mtls
+ca_file = ""
+client_cert_file = ""
+client_key_file = ""
+```
+
+| 环境变量 | 说明 |
+|---------|------|
+| `SECRETS_PROVIDER` / `SECRETS_FILE_DIR` | 密钥来源 `env` / `file` / `vault` 与 file 目录 |
+| `VAULT_ADDR` / `VAULT_TOKEN` / `VAULT_TOKEN_FILE` / `VAULT_NAMESPACE` / `VAULT_MOUNT` / `VAULT_PATH` / `VAULT_TIMEOUT_SECS` | Vault KV v2 接入参数（token 与 token 文件二选一；远程 HTTP 拒绝启动） |
+| `DATABASE_TLS_MODE` / `DATABASE_TLS_CA_FILE` / `DATABASE_TLS_CLIENT_CERT_FILE` / `DATABASE_TLS_CLIENT_KEY_FILE` | 数据库 TLS（PG/MySQL；SQLite 带材料或 verify_full 启动拒绝） |
+| `REDIS_TLS_MODE` / `REDIS_TLS_CA_FILE` / `REDIS_TLS_CLIENT_CERT_FILE` / `REDIS_TLS_CLIENT_KEY_FILE` | Redis TLS（启用 rediss 与 mTLS/自定义 CA） |
+| `EGRESS_TLS_MODE` / `EGRESS_TLS_CA_FILE` / `EGRESS_TLS_CLIENT_CERT_FILE` / `EGRESS_TLS_CLIENT_KEY_FILE` | 出站 TLS（HTTP/SMTP/Vault 共用） |
+
+**密钥外部化口径**：
+
+- `file` 档从 `file_dir` 读取四个可选文件：`config_enc_key`、`config_enc_key_previous`、
+  `backup_encryption_key`、`backup_encryption_key_previous`（去首尾空白，64KiB 上限，空文件拒绝）。
+  K8s Secret 卷、Vault Agent 模板或云 KMS/HSM 的 CSI secret-sync 写盘都走这一档（**等价接入**，
+  应用不直接集成云厂商 KMS SDK，也不接触 HSM 私钥）。
+- `vault` 档走 HashiCorp Vault KV v2 HTTP API：`GET {vault_addr}/v1/{vault_mount}/data/{vault_path}`，
+  请求头 `X-Vault-Token` 与可选 `X-Vault-Namespace`，从 `data.data` 读取同名四个键；复用出站客户端的
+  `[egress_tls]` 配置（远程 Vault https 可配 custom_ca/mTLS）。禁止跟随重定向（防长期 Token 外泄），
+  响应流式读取上限 256KiB，失败/空响应/0 个受管键一律拒绝启动；日志只记解析到的键名，不记密钥值或
+  Token。解析结果写回既有 `config_enc_key` 等字段，后续加密注入、启动回填与备份加解密消费点不变。
+- 启动日志输出 `密钥外部化解析完成（只记录键名，不记录密钥值）` 与键名列表，可用于确认外部源生效。
+
+**基础设施与出站 TLS 口径**：
+
+- `[database.tls]`：`url` 档沿用连接串（PostgreSQL `sslmode`、MySQL `ssl-mode`）；`verify_full`
+  强制证书链 + 主机名校验并挂载 `ca_file`/`client_cert_file`/`client_key_file`（PG 用
+  `ssl_root_cert` 等，MySQL 用 `ssl_ca` 等）；`disable` 显式关闭 TLS。模式与连接串要求冲突、
+  SQLite 配置 verify_full 或任何证书材料、`disable` 带材料、文件不可读/不匹配都启动拒绝。
+- `[redis.tls]`：`url` 档带证书材料但连接串不是 `rediss://` 拒绝（避免证书静默不生效）；
+  `verify_full` 将 `redis://` 升级为 `rediss://` 并用统一 rustls 配置校验证书链/主机名，支持
+  自定义 CA 与客户端证书；`disable` 拒绝 `rediss://`。依赖 redis-rs `tokio-rustls-comp` feature。
+- `[egress_tls]`：`system`（默认）保持"系统根证书 + 内嵌 webpki 回落"；`custom_ca` 只信任
+  `ca_file`（必填，不混入系统根），不得携带客户端证书；`mtls` 必填 `client_cert_file` +
+  `client_key_file`，`ca_file` 为空时用内嵌 webpki 根。统一覆盖 HTTP 出站客户端（AI、OAuth、S3、
+  WebHook、OTLP、短信/IM 等）、SMTP（`lettre`：custom_ca/mtls 按 STARTTLS/隐式 TLS 与
+  `starttls` 配置分派）以及 Vault 客户端；证书与私钥在本进程启动期真解析并校验证书匹配，
+  错误文案只输出配置项/文件名，不落绝对路径或私钥内容。
+- 原生集成 harness 需要本机 Redis 6379，本机未运行；真实 PostgreSQL/MySQL/Redis TLS 服务器、
+  外部 Vault 集群与云 KMS/HSM 在本机不具备，运行态探针用本地真实组件验证等价真实代码路径
+  （file 目录/Local HTTPS+强制客户端证书 Collector/回环 Vault KV v2 HTTP 服务/真实备份加密
+  与解密下载/启动拒绝矩阵），外部环境项的最终验收需在预发或生产同构环境执行。
 
 编辑 `config/config.toml`：
 

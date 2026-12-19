@@ -110,7 +110,7 @@ garde = { version = "0.23", features = ["full"] }
 rust-i18n = "4"
 
 # Redis
-redis = { version = "1.3", features = ["tokio-comp", "connection-manager"] }
+redis = { version = "1.3", features = ["tokio-comp", "tokio-rustls-comp", "connection-manager"] }
 
 # 验证码
 captcha = "1.0"

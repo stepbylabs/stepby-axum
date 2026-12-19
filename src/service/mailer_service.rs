@@ -21,10 +21,15 @@ use futures::stream::{self, StreamExt};
 use lettre::message::Mailbox;
 use lettre::message::header::ContentType;
 use lettre::transport::smtp::authentication::Credentials;
-use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use lettre::transport::smtp::client::{
+    Certificate, CertificateStore, Identity, Tls, TlsParameters,
+};
+use lettre::transport::smtp::{AsyncSmtpTransport, AsyncSmtpTransportBuilder};
+use lettre::{AsyncTransport, Message, Tokio1Executor};
 
 use crate::common::error::ServiceError;
 use crate::config::Settings;
+use crate::config::settings::{EgressTlsConfig, EgressTlsMode};
 
 /// 批量投递的并发度。
 ///
@@ -35,6 +40,58 @@ use crate::config::Settings;
 /// 的"最坏情况能容多少封"由 `预算 / MAIL_SEND_TIMEOUT × 本并发度` 得出，并由该模块的
 /// 编译期断言钳住。写回字面量 `5` 会让那条容量式与真实并发脱钩（AGENTS 单一事实源）。
 pub const MAIL_BATCH_CONCURRENCY: usize = 5;
+
+/// 按 `[egress_tls]` 构造 SMTP 客户端 builder（b649）：
+/// - `custom_ca`：`CertificateStore::None` + 只加入指定 CA（不混入系统根）；
+/// - `mtls`：在信任根基础上加载客户端证书/私钥（`Identity::from_pem`）；
+/// - `starttls=true` ⇒ `Tls::Required`（STARTTLS），`false` ⇒ `Tls::Wrapper`（端口 465 隐式 TLS）。
+fn build_custom_egress_smtp(
+    host: &str,
+    port: u16,
+    starttls: bool,
+    egress: &EgressTlsConfig,
+) -> Result<AsyncSmtpTransportBuilder, String> {
+    let ca = egress.ca_file.trim();
+    let mut tls_builder = TlsParameters::builder(host.to_string());
+    if ca.is_empty() {
+        // mtls 且未指定 CA：使用内嵌 webpki 根（与 HTTP 出站回落档同源，确定性）
+        tls_builder = tls_builder.certificate_store(CertificateStore::WebpkiRoots);
+    } else {
+        tls_builder = tls_builder.certificate_store(CertificateStore::None);
+        let certs = crate::utils::tls::load_cert_chain(ca, "SMTP TLS CA 证书")?;
+        for cert in certs {
+            let cert = Certificate::from_der(cert.as_ref().to_vec())
+                .map_err(|e| format!("SMTP TLS CA 证书无效: {e}"))?;
+            tls_builder = tls_builder.add_root_certificate(cert);
+        }
+    }
+    if egress.parse_mode() == Some(EgressTlsMode::Mtls) {
+        let cert_bytes = crate::utils::tls::read_pem_bytes(
+            egress.client_cert_file.trim(),
+            "SMTP TLS 客户端证书",
+        )?;
+        let key_bytes = crate::utils::tls::read_pem_bytes(
+            egress.client_key_file.trim(),
+            "SMTP TLS 客户端私钥",
+        )?;
+        let identity = Identity::from_pem(&cert_bytes, &key_bytes)
+            .map_err(|e| format!("SMTP TLS 客户端证书/私钥无效: {e}"))?;
+        tls_builder = tls_builder.identify_with(identity);
+    }
+    let params = tls_builder
+        .build()
+        .map_err(|e| format!("SMTP TLS 参数构建失败: {e}"))?;
+    let tls = if starttls {
+        Tls::Required(params)
+    } else {
+        Tls::Wrapper(params)
+    };
+    Ok(
+        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
+            .tls(tls)
+            .port(port),
+    )
+}
 
 /// HTML 邮件 Content-Type 常量
 ///
@@ -130,22 +187,49 @@ impl MailerService {
             };
         }
 
-        // 构建 SMTP 客户端
-        let builder = if mail_cfg.starttls {
-            AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&mail_cfg.host)
-                .map_err(|e| {
-                    tracing::error!("构建 STARTTLS SMTP 客户端失败: {}", e);
-                    e
-                })
-                .ok()
-        } else {
-            // SSL 直连（端口 465）
-            AsyncSmtpTransport::<Tokio1Executor>::relay(&mail_cfg.host)
-                .map_err(|e| {
-                    tracing::error!("构建 SSL SMTP 客户端失败: {}", e);
-                    e
-                })
-                .ok()
+        // 构建 SMTP 客户端（b649：`[egress_tls]` 非 system 档时用自定义 CA / mTLS 参数，
+        // 而不是 lettre `relay/starttls_relay` 的默认系统根——否则 SMTP 与 HTTP 出站
+        // 会出现"一半走自定义 CA、一半走系统根"的口径分裂）。
+        let egress_mode = config.egress_tls.parse_mode();
+        let builder: Option<AsyncSmtpTransportBuilder> = match egress_mode {
+            Some(EgressTlsMode::System) => {
+                if mail_cfg.starttls {
+                    AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&mail_cfg.host)
+                        .map_err(|e| {
+                            tracing::error!("构建 STARTTLS SMTP 客户端失败: {}", e);
+                            e
+                        })
+                        .ok()
+                } else {
+                    AsyncSmtpTransport::<Tokio1Executor>::relay(&mail_cfg.host)
+                        .map_err(|e| {
+                            tracing::error!("构建 SSL SMTP 客户端失败: {}", e);
+                            e
+                        })
+                        .ok()
+                }
+            }
+            Some(EgressTlsMode::CustomCa) | Some(EgressTlsMode::Mtls) => {
+                match build_custom_egress_smtp(
+                    &mail_cfg.host,
+                    mail_cfg.port,
+                    mail_cfg.starttls,
+                    &config.egress_tls,
+                ) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        tracing::error!("构建自定义出站 TLS 的 SMTP 客户端失败: {}", e);
+                        None
+                    }
+                }
+            }
+            None => {
+                tracing::error!(
+                    "[egress_tls].mode 取值非法（`{}`），SMTP 客户端未构建",
+                    config.egress_tls.mode
+                );
+                None
+            }
         };
 
         // AsyncSmtpTransportBuilder 的配置方法返回 self（move 语义），不能用 as_mut 链式调用
@@ -165,8 +249,8 @@ impl MailerService {
         // builder.build() 将 AsyncSmtpTransportBuilder 转为 AsyncSmtpTransport。
         // ⚠ 本版本（lettre 0.11）的 `build()` **不可失败**（返回 Transport 而非 Result，
         // 由编译器证伪——原审计报告里"`builder.map(|b| b.build())` 吞掉了 build 的 Err"
-        // 这一条不成立，见台账 b144 取证订正）。因此唯一的构建失败出口是上面
-        // `relay()` / `starttls_relay()` 返回 Err，那里已就地落 ERROR。
+        // 这一条不成立，见台账 b144 取证订正）。因此唯一的构建失败出口是上面的
+        // `relay()` / `starttls_relay()` / `build_custom_egress_smtp()` 返回 Err。
         let transporter = builder.map(|b| b.build());
         if transporter.is_none() {
             tracing::error!(

@@ -12,6 +12,11 @@
 #    - JWT_EXPIRE_HOURS：JWT 过期小时数
 #    - CONFIG_ENC_KEY：sys_config 敏感列信封加密主密钥（≥32 字符；IP 库凭据加密依赖它）
 #    - CONFIG_ENC_KEY_PREVIOUS：轮换过渡期旧信封密钥（仅解密 enc3:k0 存量，迁移完可清空）
+#    - CONFIG_ENC_KEY / CONFIG_ENC_KEY_PREVIOUS / BACKUP_ENCRYPTION_KEY(_PREVIOUS) 也可由
+#      [secrets] provider = "file"（挂载 Secret 文件 / Vault Agent / CSI）或 "vault"（KV v2）解析
+#    - SECRETS_PROVIDER / SECRETS_FILE_DIR / VAULT_ADDR / VAULT_TOKEN / VAULT_TOKEN_FILE：
+#      外部密钥提供方配置（见 [secrets] 段；Vault 远程地址必须 https，回环地址可 http）
+#    - DATABASE_TLS_* / REDIS_TLS_* / EGRESS_TLS_*：基础设施与出站 TLS 覆盖（见对应 .tls 段）
 #    - SCIM_BEARER_TOKEN：SCIM IdP↔本系统服务器对服务器凭据（[scim].enabled=true 时必填）
 #    - MAIL_PASSWORD：SMTP 密码
 #    - AI_API_KEY：AI provider API Key
@@ -198,6 +203,17 @@ dept_cte_max_depth = 30
 #   sql_logging=false（不打印每条语句）时慢语句日志仍单独开启，观测无噪音。
 slow_sql_threshold_ms = 1000
 
+[database.tls]
+# b649：数据库连接 TLS。默认 mode = "url" 沿用连接串语义（存量行为零变更）。
+# mode = "disable"：显式禁用 TLS（与 URL 中的 sslmode/ssl-mode 要求冲突时拒绝启动）；
+# mode = "verify_full"：强制 TLS + 证书链 + 主机名校验（PG: verify-full / MySQL: VERIFY_IDENTITY；
+#   SQLite 本地库不支持该档，启动期拒绝）；支持环境变量 DATABASE_TLS_MODE / DATABASE_TLS_*_FILE 覆盖。
+mode = "url"
+# 自定义 CA / 客户端证书（PEM，mTLS 需成对配置）；空 = 使用 sqlx/rustls 默认信任库。
+ca_file = ""
+client_cert_file = ""
+client_key_file = ""
+
 [redis]
 # 生产环境通过环境变量 REDIS_URL 注入（cache.mode = "local" 时本 url 不生效、不建立连接）
 # 注意：当前使用 ConnectionManager（单连接多路复用），无需配置连接池大小
@@ -209,6 +225,15 @@ url = "redis://CHANGE_ME@127.0.0.1:6379/0"
 # 因此调高在这里是真实生效的；建连超时仍由 REDIS_CONN_TIMEOUT_SECS=5 单独约束。
 
 cmd_timeout_secs = 3
+
+[redis.tls]
+# b649：Redis 连接 TLS。mode = "url"（默认）沿用 redis:// / rediss://；
+# mode = "verify_full"：强制 TLS（redis:// 自动升级为 rediss://）+ 主机名/证书链校验；
+# mode = "disable"：拒绝 rediss://；支持 REDIS_TLS_MODE / REDIS_TLS_*_FILE 环境变量覆盖。
+mode = "url"
+ca_file = ""
+client_cert_file = ""
+client_key_file = ""
 
 
 [jwt]
@@ -334,6 +359,36 @@ file_retention_days = 30
 #   仅放行来自 [server].trusted_proxies 且 X-Forwarded-Proto=https 的请求；直连 HTTP 返回 403）。
 #   本进程只监听 HTTP（TLS/TLCP 由反代/国密网关终止），开启时必须配置 trusted_proxies。
 # require_https = false
+
+[secrets]
+# b649：密钥外部化（CONFIG_ENC_KEY(_PREVIOUS) / BACKUP_ENCRYPTION_KEY(_PREVIOUS) 四个受管槽位）。
+# provider = "env"（默认）沿用环境变量/配置文件，零 I/O、与改造前逐字节等价；
+# provider = "file"：从 file_dir 读取同名文件（config_enc_key / config_enc_key_previous /
+#   backup_encryption_key / backup_encryption_key_previous），适用于 K8s Secret、Vault Agent
+#   或云 KMS/HSM 的 CSI secret-sync 挂载文件（等价外部化接入）；
+# provider = "vault"：通过 HashiCorp Vault KV v2 API 读取 `data.data` 下同名键，
+#   支持 vault_token 或 vault_token_file（Vault Agent 写盘）二选一；远程 vault_addr 必须 https，
+#   回环地址允许 http 便于本地联调；启动期解析一次，失败/空响应一律拒绝启动。
+provider = "env"
+file_dir = ""
+vault_addr = ""
+vault_token = ""
+vault_token_file = ""
+vault_namespace = ""
+vault_mount = "secret"
+vault_path = "stepby"
+vault_timeout_secs = 5
+
+[egress_tls]
+# b649：出站 TLS（统一 HTTP 客户端、SMTP 与 Vault 客户端共用）。
+# mode = "system"（默认）：系统信任库，不可用时回落内嵌 webpki 根证书（存量行为不变）；
+# mode = "custom_ca"：只信任 ca_file 指定的 CA（不混入系统根），ca_file 必填；
+# mode = "mtls"：在信任根（ca_file 为空时用内嵌 webpki 根）上加载 client_cert_file/client_key_file。
+# 配置非法/证书与私钥不匹配/文件不可读在启动期拒绝（fail-closed），不会静默回落系统根。
+mode = "system"
+ca_file = ""
+client_cert_file = ""
+client_key_file = ""
 
 [recycle]
 # 回收站与软删行保留策略（b434）。**整段缺省 = auto_purge_mode = "off"，一行都不删**，

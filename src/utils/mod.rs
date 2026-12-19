@@ -13,6 +13,7 @@ pub mod redis;
 pub mod retry;
 pub mod sanitize;
 pub mod text_norm;
+pub mod tls;
 pub mod tree;
 pub mod xdb_reader;
 

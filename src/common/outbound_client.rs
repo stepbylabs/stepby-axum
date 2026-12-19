@@ -28,7 +28,49 @@
 //! `rustls` / `webpki-roots` 显式写进 Cargo.toml，并由
 //! `fallback_client_builds`（本文件 `#[cfg(test)]` 用例，rustdoc 链不到私有 test 项）在构造期判住，而不是赌版本对齐。
 
+use crate::config::settings::{EgressTlsConfig, EgressTlsMode};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+/// 全局出站 TLS 运行时配置（b649）：默认未初始化 = `system` 档（与改造前逐字节等价）。
+///
+/// 只在 `AppInitializer` 启动期初始化一次；`Some(cfg)` 表示 `custom_ca`/`mtls`，
+/// 所有统一通道客户端都以该 `ClientConfig` 作为 TLS 后端（**不**回落系统信任库）。
+static EGRESS_TLS_RUNTIME: OnceLock<Option<Arc<rustls::ClientConfig>>> = OnceLock::new();
+
+/// 启动期注入出站 TLS 策略；失败必须让启动失败（配置了自定义 CA/mTLS 却静默回落系统根 = 假安全）。
+pub fn init_egress_tls(policy: &EgressTlsConfig) -> Result<(), String> {
+    let runtime = match policy.parse_mode() {
+        Some(EgressTlsMode::System) => None,
+        Some(EgressTlsMode::CustomCa) => {
+            let cfg = crate::utils::tls::build_rustls_client_config(policy.ca_file.trim(), "", "")
+                .map_err(|e| format!("egress_tls.custom_ca: {e}"))?;
+            Some(Arc::new(cfg))
+        }
+        Some(EgressTlsMode::Mtls) => {
+            let cfg = crate::utils::tls::build_rustls_client_config(
+                policy.ca_file.trim(),
+                policy.client_cert_file.trim(),
+                policy.client_key_file.trim(),
+            )
+            .map_err(|e| format!("egress_tls.mtls: {e}"))?;
+            Some(Arc::new(cfg))
+        }
+        None => {
+            return Err(format!(
+                "[egress_tls].mode 取值非法（当前 `{}`）。允许值：`system` | `custom_ca` | `mtls`",
+                policy.mode
+            ));
+        }
+    };
+    EGRESS_TLS_RUNTIME
+        .set(runtime)
+        .map_err(|_| "egress_tls 运行时配置已初始化，拒绝重复初始化".to_string())
+}
+
+fn global_egress_tls() -> Option<Arc<rustls::ClientConfig>> {
+    EGRESS_TLS_RUNTIME.get().and_then(|v| v.clone())
+}
 
 /// 内嵌根证书 → rustls 客户端配置。
 ///
@@ -75,6 +117,17 @@ pub fn build_with(
     label: &str,
     configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
 ) -> Result<reqwest::Client, String> {
+    if let Some(cfg) = global_egress_tls() {
+        return client_with_rustls(label, (*cfg).clone(), configure);
+    }
+    build_system(label, configure)
+}
+
+/// 系统信任库主路径 + 内嵌根证书回落路径（默认档）。
+fn build_system(
+    label: &str,
+    configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+) -> Result<reqwest::Client, String> {
     match configure(reqwest::Client::builder()).build() {
         Ok(client) => Ok(client),
         Err(primary) => {
@@ -96,6 +149,48 @@ pub fn build_with(
                 Err(e) => Err(failure_message(label, &primary, &e)),
             }
         }
+    }
+}
+
+/// 用预构造的 rustls ClientConfig 建客户端（自定义 CA / mTLS 的唯一物理构造点）。
+fn client_with_rustls(
+    label: &str,
+    cfg: rustls::ClientConfig,
+    configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+) -> Result<reqwest::Client, String> {
+    configure(reqwest::Client::builder())
+        .tls_backend_preconfigured(cfg)
+        .build()
+        .map_err(|e| format!("{label}: 出站 TLS 客户端构造失败（{e}）"))
+}
+
+/// 按显式策略构造客户端（b649）：Vault 客户端在全局 TLS 初始化之前就要出站，
+/// 因此不能只依赖 `EGRESS_TLS_RUNTIME`，改用同一个策略求值器传入配置。
+pub fn build_with_policy(
+    label: &str,
+    policy: &EgressTlsConfig,
+    configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+) -> Result<reqwest::Client, String> {
+    match policy.parse_mode() {
+        Some(EgressTlsMode::System) => build_system(label, configure),
+        Some(EgressTlsMode::CustomCa) => {
+            let cfg = crate::utils::tls::build_rustls_client_config(policy.ca_file.trim(), "", "")
+                .map_err(|e| format!("{label}: egress_tls.custom_ca 配置无效: {e}"))?;
+            client_with_rustls(label, cfg, configure)
+        }
+        Some(EgressTlsMode::Mtls) => {
+            let cfg = crate::utils::tls::build_rustls_client_config(
+                policy.ca_file.trim(),
+                policy.client_cert_file.trim(),
+                policy.client_key_file.trim(),
+            )
+            .map_err(|e| format!("{label}: egress_tls.mtls 配置无效: {e}"))?;
+            client_with_rustls(label, cfg, configure)
+        }
+        None => Err(format!(
+            "{label}: [egress_tls].mode 取值非法（当前 `{}`）",
+            policy.mode
+        )),
     }
 }
 

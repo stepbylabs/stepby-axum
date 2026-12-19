@@ -1,6 +1,7 @@
 // stepby-axum/src/db/pool.rs
 
 use crate::config::DatabaseConfig;
+use crate::config::settings::{InfraTlsConfig, InfraTlsMode};
 use crate::db::db_type::DbType;
 use crate::db::limits;
 use sea_orm::sqlx::sqlite::SqliteJournalMode;
@@ -38,6 +39,21 @@ pub async fn init_database(
         tracing::error!("数据库 URL 解析失败: {}", e);
         anyhow::anyhow!("{}", e)
     })?;
+    // b649：TLS 模式必须先收敛成枚举（非法值即使绕过 validate_secrets 也在此拒绝，fail-closed）。
+    let db_tls_mode = config.tls.parse_mode().ok_or_else(|| {
+        anyhow::anyhow!(
+            "[database.tls].mode 取值非法（当前 `{}`）。允许值：`url` | `disable` | `verify_full`",
+            config.tls.mode
+        )
+    })?;
+    if db_type == DbType::Sqlite && db_tls_mode == InfraTlsMode::VerifyFull {
+        anyhow::bail!("[database.tls].mode = \"verify_full\" 不适用于 SQLite 本地文件库");
+    }
+    if db_type == DbType::Sqlite && config.tls.has_material() {
+        anyhow::bail!(
+            "[database.tls] 配置了 TLS 证书材料但 database.url 为 SQLite 本地文件库，材料不会生效"
+        );
+    }
     tracing::info!("数据库类型: {}", db_type.name());
 
     // 进程级限制快照（递归 CTE 深度），仓库层经 db::limits 读取；
@@ -87,10 +103,12 @@ pub async fn init_database(
             &opt,
             config.statement_timeout_ms(),
             config.slow_sql_threshold_ms,
+            &config.tls,
+            db_tls_mode,
         )
         .await;
     } else if db_type == DbType::Postgres {
-        apply_postgres_options(&mut opt, config);
+        apply_postgres_options(&mut opt, config, db_tls_mode);
     }
 
     let db = Database::connect(opt).await.map_err(|e| {
@@ -113,12 +131,18 @@ pub async fn init_database(
 ///
 /// 配置 `statement_timeout_secs = 0` / `slow_sql_threshold_ms = 0` 分别显式关闭对应能力。
 /// 毫秒数一律取 `DatabaseConfig::statement_timeout_ms()`（已按上限夹取，唯一换算出口）。
-fn apply_postgres_options(opt: &mut ConnectOptions, config: &DatabaseConfig) {
+fn apply_postgres_options(
+    opt: &mut ConnectOptions,
+    config: &DatabaseConfig,
+    tls_mode: InfraTlsMode,
+) {
     let timeout_ms = config.statement_timeout_ms();
     let slow = slow_sql_logging_settings(config.slow_sql_threshold_ms);
     let stmt_ms = timeout_ms.to_string();
     let idle_txn_ms = timeout_ms.to_string();
+    let tls = config.tls.clone();
     opt.map_sqlx_postgres_opts(move |mut pg_opts| {
+        use sea_orm::sqlx::postgres::PgSslMode;
         // PgConnectOptions 的 options/log_slow_statements 均为消耗式 builder（self → Self）
         if timeout_ms > 0 {
             pg_opts = pg_opts.options([
@@ -129,6 +153,22 @@ fn apply_postgres_options(opt: &mut ConnectOptions, config: &DatabaseConfig) {
         match slow {
             Some((level, dur)) => pg_opts = pg_opts.log_slow_statements(level, dur),
             None => pg_opts = pg_opts.log_slow_statements(log::LevelFilter::Off, Duration::ZERO),
+        }
+        // b649：数据库连接 TLS。`url` 档不改 sslmode（沿用连接串语义），但配置了证书材料
+        // 时仍要挂到选项上，否则证书静默不生效；`disable`/`verify_full` 由显式模式覆盖。
+        if tls_mode == InfraTlsMode::Disable {
+            pg_opts = pg_opts.ssl_mode(PgSslMode::Disable);
+        } else if tls_mode == InfraTlsMode::VerifyFull {
+            pg_opts = pg_opts.ssl_mode(PgSslMode::VerifyFull);
+        }
+        let ca = tls.ca_file.trim();
+        if !ca.is_empty() {
+            pg_opts = pg_opts.ssl_root_cert(ca);
+        }
+        let cert = tls.client_cert_file.trim();
+        let key = tls.client_key_file.trim();
+        if !cert.is_empty() && !key.is_empty() {
+            pg_opts = pg_opts.ssl_client_cert(cert).ssl_client_key(key);
         }
         pg_opts
     });
@@ -160,16 +200,33 @@ async fn connect_mysql_with_statement_timeout(
     opt: &ConnectOptions,
     timeout_ms: u64,
     slow_sql_threshold_ms: u64,
+    tls: &InfraTlsConfig,
+    tls_mode: InfraTlsMode,
 ) -> anyhow::Result<DatabaseConnection> {
     use sea_orm::SqlxMySqlConnector;
     use sea_orm::sqlx::ConnectOptions as _;
-    use sea_orm::sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
+    use sea_orm::sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlSslMode};
 
     let pool_opts: MySqlPoolOptions = opt.clone().sqlx_pool_options();
     let mut sqlx_opts = opt
         .get_url()
         .parse::<MySqlConnectOptions>()
         .map_err(|e| anyhow::anyhow!("MySQL 连接串解析失败: {}", e))?;
+    // b649：数据库连接 TLS（与 PostgreSQL 同一口径）
+    if tls_mode == InfraTlsMode::Disable {
+        sqlx_opts = sqlx_opts.ssl_mode(MySqlSslMode::Disabled);
+    } else if tls_mode == InfraTlsMode::VerifyFull {
+        sqlx_opts = sqlx_opts.ssl_mode(MySqlSslMode::VerifyIdentity);
+    }
+    let ca = tls.ca_file.trim();
+    if !ca.is_empty() {
+        sqlx_opts = sqlx_opts.ssl_ca(ca);
+    }
+    let cert = tls.client_cert_file.trim();
+    let key = tls.client_key_file.trim();
+    if !cert.is_empty() && !key.is_empty() {
+        sqlx_opts = sqlx_opts.ssl_client_cert(cert).ssl_client_key(key);
+    }
     if !opt.get_sqlx_logging() {
         sqlx_opts = sqlx_opts.disable_statement_logging();
     } else {

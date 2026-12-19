@@ -191,8 +191,13 @@ async fn run_up_and_verify(db: &DatabaseConnection) -> anyhow::Result<()> {
 impl AppInitializer {
     /// 执行完整初始化流程，返回 AppState
     pub async fn run(config_path: &str) -> anyhow::Result<Arc<AppState>> {
-        // 1. 加载配置（含 .env 环境变量覆盖）
-        let settings = Arc::new(Settings::from_file(config_path)?);
+        // 1. 加载配置（含 .env 环境变量覆盖与外部队列密钥解析；b649 走异步入口以支持 Vault）
+        let settings = Arc::new(Settings::from_file_async(config_path).await?);
+
+        // 1.01 b649：出站 TLS 运行时策略必须在任何统一出站客户端构造之前注入
+        // （OTLP/状态构造都会经 outbound_client 建客户端）。配置非法直接拒绝启动。
+        crate::common::outbound_client::init_egress_tls(&settings.egress_tls)
+            .map_err(anyhow::Error::msg)?;
 
         // 1.05 轮换过渡期旧密钥**紧跟配置加载**注入（批八十五 项 D）：crypto 侧原先自己
         // `env::var("CONFIG_ENC_KEY_PREVIOUS")`，于是配置文件里的 `config_enc_key_previous`
@@ -238,6 +243,16 @@ impl AppInitializer {
         // 还含已知段里拼错的子键 = 该旋钮静默回落默认值）⇒ 启动 WARN。
         // 必须排在日志初始化之后（否则这条告警落不进日志），且不改变任何行为（详见 helpers）。
         init_unknown_config_paths(&settings);
+
+        // 2.05 b649：外部密钥源解析结果（只记录 provider 与键名，不记录密钥值）。
+        // 解析在配置加载阶段（logger 初始化之前）完成，此处 logger 就绪后再输出。
+        if !settings.resolved_secret_key_names.is_empty() {
+            tracing::info!(
+                provider = settings.secrets.provider.trim().to_ascii_lowercase(),
+                resolved_keys = ?settings.resolved_secret_key_names,
+                "密钥外部化解析完成（只记录键名，不记录密钥值）"
+            );
+        }
 
         // 2.1 能力位注入（三层开关的最外层：平台 config「能开什么」）。
         // 必须在任何服务/中间件读取 `common::features::platform_features()` **之前**完成，
