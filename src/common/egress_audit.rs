@@ -44,17 +44,20 @@ pub enum EgressKind {
     AsyncExportDownload,
     /// 通用异步导入失败行报告下载（b636）
     AsyncImportReport,
+    /// 公开分享链接下载（b645：免鉴权随机票据，下载异步导出产物/导入失败报告）
+    AsyncTaskPublicDownload,
 }
 
 impl EgressKind {
     /// 全部成员（接线反查与限流对账都以本表为采集面）。
-    pub const ALL: [EgressKind; 6] = [
+    pub const ALL: [EgressKind; 7] = [
         EgressKind::BackupDownload,
         EgressKind::OperLogArchive,
         EgressKind::AuditChangeExport,
         EgressKind::AiHistoryExport,
         EgressKind::AsyncExportDownload,
         EgressKind::AsyncImportReport,
+        EgressKind::AsyncTaskPublicDownload,
     ];
 
     /// axum 路由模板（与限流档位、`MatchedPath` 同口径）。
@@ -66,6 +69,9 @@ impl EgressKind {
             EgressKind::AiHistoryExport => "/system/ai/history/admin/export",
             EgressKind::AsyncExportDownload => "/system/async-task/{taskId}/download",
             EgressKind::AsyncImportReport => "/system/async-import/report/{taskId}",
+            EgressKind::AsyncTaskPublicDownload => {
+                crate::service::download_share_service::PUBLIC_DOWNLOAD_ROUTE
+            }
         }
     }
 
@@ -83,6 +89,9 @@ impl EgressKind {
             }
             EgressKind::AsyncImportReport => {
                 ("src/handler/async_import_handler.rs", "download_report")
+            }
+            EgressKind::AsyncTaskPublicDownload => {
+                ("src/handler/download_share_handler.rs", "public_download")
             }
         }
     }
@@ -176,6 +185,37 @@ pub fn record_egress(
         EgressActor {
             username: operator.username(),
             tenant_id: operator.tenant_id(),
+            client_ip,
+            location: &state.ip_locator.locate(client_ip),
+        },
+        event,
+    );
+    let service = state.oper_log_service.clone();
+    crate::common::background::spawn_tracked(
+        "egress_audit",
+        crate::common::background::LIGHT_DB_BUDGET,
+        Some(state.observability.metrics.clone()),
+        async move { service.record_oper_log(record).await },
+    );
+}
+
+/// 记录一次免鉴权公开出口的数据外带（b645：公开分享链接下载）。
+///
+/// 公开请求没有 `Operator`：`oper_name` 固定为 `public-share`（诚实标明来源是匿名链接，
+/// 不冒充分享人本人操作），`tenant_id` 取任务所属租户用于租户审计归属；链接签发人 ID
+/// 与任务/链接标识由调用方放进 `oper_param`。审计字段装配仍复用 `compose_record`，
+/// 与登录态外带共享同一份脱敏/截断实现。
+pub fn record_public_egress(
+    state: &Arc<AppState>,
+    oper_name: &str,
+    tenant_id: i64,
+    client_ip: &str,
+    event: EgressEvent,
+) {
+    let record = compose_record(
+        EgressActor {
+            username: oper_name,
+            tenant_id,
             client_ip,
             location: &state.ip_locator.locate(client_ip),
         },
@@ -358,6 +398,8 @@ mod tests {
         assert!(routes.contains("/system/async-task/{taskId}/download"));
         // b636：异步导入失败行报告下载
         assert!(routes.contains("/system/async-import/report/{taskId}"));
+        // b645：公开分享链接下载
+        assert!(routes.contains("/public/async-download/{token}"));
     }
 
     /// 每条外带路由都必须有独立限流档（与 `initialize::rate_limit` 的反向锁互补：
@@ -383,8 +425,8 @@ mod tests {
             let body = fn_body(&text, func)
                 .unwrap_or_else(|| panic!("{file} 里找不到处理器 {func}（采集面失效）"));
             assert!(
-                body.contains("record_egress("),
-                "{file}::{func} 未调用 record_egress ⇒ {kind:?} 的外带没有审计留痕"
+                body.contains("record_egress(") || body.contains("record_public_egress("),
+                "{file}::{func} 未调用 record_egress/record_public_egress ⇒ {kind:?} 的外带没有审计留痕"
             );
         }
     }
@@ -421,9 +463,13 @@ mod tests {
     #[test]
     fn wiring_lock_is_falsifiable() {
         let wired = "pub async fn f() -> u8 {\n    record_egress(&s, &o, ip, e);\n    1\n}\n";
+        let wired_public = "pub async fn f() -> u8 {\n    record_public_egress(&s, \"public-share\", 0, ip, e);\n    1\n}\n";
         let unwired = "pub async fn f() -> u8 {\n    1\n}\n";
-        assert!(fn_body(wired, "f").unwrap().contains("record_egress("));
-        assert!(!fn_body(unwired, "f").unwrap().contains("record_egress("));
+        let accepts =
+            |body: &str| body.contains("record_egress(") || body.contains("record_public_egress(");
+        assert!(accepts(&fn_body(wired, "f").unwrap()));
+        assert!(accepts(&fn_body(wired_public, "f").unwrap()));
+        assert!(!accepts(&fn_body(unwired, "f").unwrap()));
         assert!(
             fn_body("fn other() {}", "f").is_none(),
             "找不到函数必须返回 None"

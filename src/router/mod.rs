@@ -51,6 +51,7 @@ pub mod ai_router;
 pub mod auth_router;
 pub mod common_router;
 pub mod data_rule_router;
+pub mod download_share_router;
 pub mod file_router;
 pub mod flow_definition_router;
 pub mod flow_router;

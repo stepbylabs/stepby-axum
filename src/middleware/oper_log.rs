@@ -1225,6 +1225,8 @@ const MODULE_PREFIXES: &[(&str, &str)] = &[
     ("/system/async-task", "module.task"),
     // b636：异步导入（模板/预检/提交/失败行报告下载）同属任务中心。
     ("/system/async-import", "module.task"),
+    // b645：公开分享链接下载属于任务中心外带面（免鉴权出口，外带审计归 module.task）。
+    ("/public/async-download", "module.task"),
     ("/system/task", "module.task"),
     ("/system/rateLimit", "module.rateLimit"),
     ("/system/recycle", "module.recycle"),
@@ -1695,6 +1697,7 @@ mod tests {
             ("/system/uploadConfig/test", "module.uploadConfig"),
             ("/system/async-import/user/submit", "module.task"),
             ("/system/async-import/report/7", "module.task"),
+            ("/public/async-download/{token}", "module.task"),
             ("/system/config", "module.config"),
             ("/system/user/profile", "module.profile"),
             ("/system/user/profile/tokens", "module.profile"),

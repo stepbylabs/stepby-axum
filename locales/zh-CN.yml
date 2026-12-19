@@ -439,6 +439,16 @@ error:
     import_invalid_data_scope: "「%{field}」数据范围取值非法：%{value}（仅允许 1=全部 / 2=自定义 / 3=本部门 / 4=本部门及以下 / 5=仅本人）"
     import_invalid_scope: "「%{field}」作用域取值非法：%{value}（仅允许 platform_only / platform_default / tenant_private）"
     import_field_length: "「%{field}」长度必须为 %{min}~%{max} 个字符"
+  download_share:
+    link_invalid: 分享链接无效、已过期、已撤销或已失效
+    share_not_found: 分享链接不存在
+    forbidden: 只有任务创建者或平台超管可以生成分享链接
+    invalid_expire: 有效期必须在 5 分钟到 7 天之间
+    invalid_max_downloads: 最大下载次数必须为 0（不限）或 1 到 1000
+    quota_exceeded: 分享链接数量已达上限（50 条），请先撤销不再使用的链接
+    task_quota_exceeded: 该任务同时有效的分享链接已达上限（20 条），请先撤销部分链接
+    task_unsupported: 仅异步导出/导入任务支持生成分享链接
+    task_not_ready: 仅已成功完成的异步任务支持生成分享链接
   export_preset:
     name_invalid: "导出模板/订阅名称不能为空、不能含控制字符，且不超过 30 个字符"
     id_invalid: "导出模板/订阅标识不合法"

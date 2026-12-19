@@ -512,6 +512,25 @@ pub const SENSITIVE_LIMIT_TIERS: &[(&str, i32, f64, &str)] = &[
         0.1,
         "重试失败/取消的异步任务（写面：读源文件+新建任务+写幂等槽，重活入口须防批量重放）",
     ),
+    // ---- b645：公开下载分享链接（签发/撤销/匿名领取）----
+    (
+        "/system/profile/download-shares",
+        20,
+        0.2,
+        "签发异步任务产物的公开分享链接（写面：生成 bearer 级下载令牌，防批量签发与探测）",
+    ),
+    (
+        "/system/profile/download-shares/{shareId}",
+        20,
+        0.2,
+        "撤销公开下载分享链接（写面：立即失效匿名外带入口，防批量扫链接 id）",
+    ),
+    (
+        "/public/async-download/{token}",
+        30,
+        0.5,
+        "公开分享链接匿名下载（免鉴权外带出口：随机令牌防枚举 + 独立桶防高频拖取）",
+    ),
 ];
 
 /// 敏感限流档位的 HTTP 方法范围**例外表**。
@@ -537,6 +556,8 @@ pub const SENSITIVE_TIER_METHOD_SCOPES: &[(&str, &[&str])] = &[
         "/system/oauth/client/{id}/rotate-secret",
         &["POST", "DELETE"],
     ),
+    // b645：同一路径模板同时承载 GET 列表与 POST 签发，只有写方法命中紧档位
+    ("/system/profile/download-shares", &["POST"]),
 ];
 
 /// 判断请求方法是否应命中该路由的敏感档位。

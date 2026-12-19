@@ -18,6 +18,7 @@ pub mod async_task_control;
 pub mod auth_service;
 pub mod dashboard_service;
 pub mod data_rule_service;
+pub mod download_share_service;
 pub mod event_outbox_service;
 pub mod export_columns;
 pub mod export_preset_service;

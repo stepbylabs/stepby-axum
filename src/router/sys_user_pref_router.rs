@@ -95,4 +95,14 @@ pub fn user_pref_routes() -> Router<Arc<AppState>> {
             "/system/profile/export-subscriptions/{subId}/run",
             axum::routing::post(sys_user_pref_handler::run_export_subscription),
         )
+        // b645：异步任务产物的公开下载分享链接（仅当前登录用户本人；PAT 禁用；任务归属/超管在服务层复核）
+        .route(
+            "/system/profile/download-shares",
+            get(crate::handler::download_share_handler::list_download_shares)
+                .post(crate::handler::download_share_handler::create_download_share),
+        )
+        .route(
+            "/system/profile/download-shares/{shareId}",
+            delete(crate::handler::download_share_handler::revoke_download_share),
+        )
 }

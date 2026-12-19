@@ -440,6 +440,16 @@ error:
     import_invalid_data_scope: "Invalid %{field}: %{value} (allowed: 1=all, 2=custom, 3=own dept, 4=dept and below, 5=self only)"
     import_invalid_scope: "Invalid %{field}: %{value} (allowed: platform_only / platform_default / tenant_private)"
     import_field_length: "%{field} must be %{min}-%{max} characters"
+  download_share:
+    link_invalid: The share link is invalid, expired, revoked, or unavailable
+    share_not_found: Share link does not exist
+    forbidden: Only the task creator or a platform superadmin can create a share link
+    invalid_expire: Expiration must be between 5 minutes and 7 days
+    invalid_max_downloads: Max downloads must be 0 (unlimited) or between 1 and 1000
+    quota_exceeded: Share link limit reached (50); revoke unused links first
+    task_quota_exceeded: This task already has the maximum number of active share links (20); revoke some first
+    task_unsupported: Only async export/import tasks support share links
+    task_not_ready: Only successfully completed async tasks support share links
   export_preset:
     name_invalid: "Export template/subscription name is required, must not contain control characters, and must be at most 30 characters"
     id_invalid: "Invalid export template/subscription id"

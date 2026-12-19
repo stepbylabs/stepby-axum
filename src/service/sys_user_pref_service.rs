@@ -20,6 +20,11 @@ use crate::common::error::ServiceError;
 use crate::entity::sys_user_pref::Model as PrefModel;
 use crate::repository::sys_user_pref::SysUserPrefRepository;
 use crate::service::async_import_service::AsyncImportModule;
+use crate::service::download_share_service::{
+    DOWNLOAD_SHARE_HISTORY_RETENTION_MS, DownloadShareLink, MAX_ACTIVE_DOWNLOAD_SHARES_PER_TASK,
+    MAX_DOWNLOAD_SHARES_PER_USER, constant_time_eq, extra_download_shares,
+    extra_with_download_shares,
+};
 use crate::service::export_preset_service::{
     ExportSubscription, ExportSubscriptionNotifyUpdate, ExportSubscriptionRunUpdate,
     ExportTemplate, ValidatedExportSubscription, ValidatedExportTemplate,
@@ -1915,6 +1920,195 @@ impl SysUserPrefService {
         .await
     }
 
+    /// b645：列出当前用户签发的下载分享链接（只读本人 extra，不经共享可见性过滤）。
+    pub async fn list_download_shares(
+        &self,
+        user_id: i64,
+    ) -> Result<Vec<DownloadShareLink>, ServiceError> {
+        let existing = self.pref_repo.find_by_user_id(user_id).await?;
+        Ok(existing
+            .as_ref()
+            .map(|m| extra_download_shares(m.extra.as_deref()))
+            .unwrap_or_default())
+    }
+
+    /// b645：按链接 id 在当前用户 extra 中定位一条下载分享（公开领取校验用；只读）。
+    pub async fn find_download_share(
+        &self,
+        user_id: i64,
+        share_id: &str,
+    ) -> Result<Option<DownloadShareLink>, ServiceError> {
+        let existing = self.pref_repo.find_by_user_id(user_id).await?;
+        Ok(existing.as_ref().and_then(|m| {
+            extra_download_shares(m.extra.as_deref())
+                .into_iter()
+                .find(|l| l.id == share_id)
+        }))
+    }
+
+    /// b645：追加一条下载分享链接（每用户写闸内重读，清理过期历史后校验配额；
+    /// 同事务写 `sys_audit_change`）。
+    pub async fn create_download_share(
+        &self,
+        user_id: i64,
+        tenant_id: i64,
+        operator_name: &str,
+        link: DownloadShareLink,
+    ) -> Result<Vec<DownloadShareLink>, ServiceError> {
+        let owner_label = normalize_owner_label(operator_name);
+        let key = crate::common::write_guard::user_pref_key(user_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            PREF_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            async {
+                let existing = self.pref_repo.find_by_user_id(user_id).await?;
+                let base_extra = existing.as_ref().and_then(|m| m.extra.clone());
+                let now = link.created_at;
+                let mut list = extra_download_shares(base_extra.as_deref());
+                // 清理超过保留窗的历史（过期/撤销久远的条目），防止 extra 无界膨胀
+                let cutoff = now.saturating_sub(DOWNLOAD_SHARE_HISTORY_RETENTION_MS);
+                list.retain(|l| l.expires_at > cutoff && l.revoked_at.is_none_or(|r| r > cutoff));
+                if list.len() >= MAX_DOWNLOAD_SHARES_PER_USER {
+                    return Err(ServiceError::bad_request(&crate::tr!(
+                        "error.download_share.quota_exceeded"
+                    )));
+                }
+                let active_on_task = list
+                    .iter()
+                    .filter(|l| {
+                        l.task_id == link.task_id
+                            && l.revoked_at.is_none()
+                            && now < l.expires_at
+                            && (l.max_downloads == 0 || l.download_count < l.max_downloads)
+                    })
+                    .count();
+                if active_on_task >= MAX_ACTIVE_DOWNLOAD_SHARES_PER_TASK {
+                    return Err(ServiceError::bad_request(&crate::tr!(
+                        "error.download_share.task_quota_exceeded"
+                    )));
+                }
+                list.push(link.clone());
+                let extra = extra_with_download_shares(base_extra.as_deref(), &list)?;
+                let model = pref_model_with_extra(existing.as_ref(), user_id, tenant_id, extra);
+                let txn = self.pref_repo.base().db().begin().await?;
+                self.pref_repo.upsert_conn(&txn, user_id, &model).await?;
+                record_download_share_audit(
+                    &txn,
+                    user_id,
+                    &owner_label,
+                    &link.id,
+                    ACTION_INSERT,
+                    None,
+                    Some(download_share_audit_snapshot(tenant_id, user_id, &link)),
+                )
+                .await?;
+                txn.commit().await?;
+                Ok(list)
+            },
+        )
+        .await
+    }
+
+    /// b645：撤销本人签发的下载分享链接（幂等；不存在返回 404；撤销变更同事务写审计）。
+    pub async fn revoke_download_share(
+        &self,
+        user_id: i64,
+        tenant_id: i64,
+        operator_name: &str,
+        share_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<DownloadShareLink>, ServiceError> {
+        let owner_label = normalize_owner_label(operator_name);
+        let key = crate::common::write_guard::user_pref_key(user_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            PREF_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            async {
+                let existing = self.pref_repo.find_by_user_id(user_id).await?;
+                let base_extra = existing.as_ref().and_then(|m| m.extra.clone());
+                let mut list = extra_download_shares(base_extra.as_deref());
+                let Some(link) = list.iter_mut().find(|l| l.id == share_id) else {
+                    return Err(ServiceError::not_found(&crate::tr!(
+                        "error.download_share.share_not_found"
+                    )));
+                };
+                let already_revoked = link.revoked_at.is_some();
+                if !already_revoked {
+                    let before = link.clone();
+                    link.revoked_at = Some(now_ms);
+                    let after = link.clone();
+                    let extra = extra_with_download_shares(base_extra.as_deref(), &list)?;
+                    let model = pref_model_with_extra(existing.as_ref(), user_id, tenant_id, extra);
+                    let txn = self.pref_repo.base().db().begin().await?;
+                    self.pref_repo.upsert_conn(&txn, user_id, &model).await?;
+                    record_download_share_audit(
+                        &txn,
+                        user_id,
+                        &owner_label,
+                        share_id,
+                        ACTION_UPDATE,
+                        Some(download_share_audit_snapshot(tenant_id, user_id, &before)),
+                        Some(download_share_audit_snapshot(tenant_id, user_id, &after)),
+                    )
+                    .await?;
+                    txn.commit().await?;
+                }
+                Ok(list)
+            },
+        )
+        .await
+    }
+
+    /// b645：公开下载写闸内复核并原子消耗一次额度（并发下 maxDownloads=1 只有一次成功）。
+    ///
+    /// 返回 `None` 表示链接在短暂窗口内被撤销/过期/次数用尽/被删，调用方按统一 404 处理；
+    /// 消耗只更新使用计数（外带事实由公开下载 handler 写 `sys_oper_log` 出站审计），
+    /// 因此不再重复写 `sys_audit_change` 变更台账。
+    pub async fn consume_download_share(
+        &self,
+        user_id: i64,
+        share_id: &str,
+        token_hash: &str,
+        now_ms: i64,
+    ) -> Result<Option<DownloadShareLink>, ServiceError> {
+        let key = crate::common::write_guard::user_pref_key(user_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            PREF_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            async {
+                let Some(mut model) = self.pref_repo.find_by_user_id(user_id).await? else {
+                    return Ok(None);
+                };
+                let base_extra = model.extra.clone();
+                let mut list = extra_download_shares(base_extra.as_deref());
+                let Some(link) = list.iter_mut().find(|l| l.id == share_id) else {
+                    return Ok(None);
+                };
+                if !constant_time_eq(link.token_hash.as_bytes(), token_hash.as_bytes())
+                    || link.revoked_at.is_some()
+                    || now_ms >= link.expires_at
+                    || (link.max_downloads > 0 && link.download_count >= link.max_downloads)
+                {
+                    return Ok(None);
+                }
+                link.download_count = link.download_count.saturating_add(1);
+                link.last_download_at = Some(now_ms);
+                let updated = link.clone();
+                let extra = extra_with_download_shares(base_extra.as_deref(), &list)?;
+                model.extra = extra;
+                self.pref_repo.upsert(user_id, &model).await?;
+                Ok(Some(updated))
+            },
+        )
+        .await
+    }
+
     // ==================== Enforcement 判定 ====================
 
     /// 免打扰窗口当前是否生效（dnd_enabled='1' 且给定时刻落在 [start, end) 内）
@@ -2358,6 +2552,52 @@ async fn record_export_preset_audit<C: ConnectionTrait>(
         conn,
         "sys_user_pref",
         preset_id,
+        action,
+        before_value,
+        after_value,
+        (operator_id, operator_name.to_string()),
+    )
+    .await?;
+    Ok(())
+}
+
+/// b645：下载分享链接审计快照（不含令牌明文与 tokenHash，避免把凭证材料写入审计表）。
+fn download_share_audit_snapshot(
+    tenant_id: i64,
+    owner_user_id: i64,
+    link: &DownloadShareLink,
+) -> Value {
+    serde_json::json!({
+        "tenantId": tenant_id,
+        "ownerUserId": owner_user_id,
+        "kind": "downloadShare",
+        "id": link.id,
+        "taskId": link.task_id,
+        "taskType": link.task_type,
+        "taskName": link.task_name,
+        "taskTenantId": link.task_tenant_id,
+        "expiresAt": link.expires_at,
+        "maxDownloads": link.max_downloads,
+        "downloadCount": link.download_count,
+        "lastDownloadAt": link.last_download_at,
+        "revokedAt": link.revoked_at,
+    })
+}
+
+/// b645：在调用方事务连接内写一条下载分享链接审计流水（与导出模板/订阅同表同口径）。
+async fn record_download_share_audit<C: ConnectionTrait>(
+    conn: &C,
+    operator_id: i64,
+    operator_name: &str,
+    share_id: &str,
+    action: &str,
+    before_value: Option<Value>,
+    after_value: Option<Value>,
+) -> Result<(), ServiceError> {
+    record_change(
+        conn,
+        "sys_user_pref",
+        share_id,
         action,
         before_value,
         after_value,

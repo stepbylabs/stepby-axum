@@ -33,6 +33,17 @@ tokio::task_local! {
 /// 只处理路径段（调用方传 `uri().path()`，本函数不解析 query），
 /// 模板路径（`/system/user/{id}`）原样保留。
 pub fn normalize_path_for_telemetry(path: &str) -> String {
+    // b645：公开下载令牌是 bearer 级凭证（出现在 URL 路径里），遥测/错误归因路径
+    // 绝不能保留原值。命中公开下载前缀时把令牌段折叠为 `{token}`（含 nest 前缀形态）。
+    if let Some(idx) = path.find("/public/async-download/") {
+        let prefix_end = idx + "/public/async-download/".len();
+        let prefix = &path[..prefix_end];
+        let rest = &path[prefix_end..];
+        let tail = rest.split('/').next().unwrap_or("");
+        if !tail.is_empty() {
+            return format!("{prefix}{{token}}");
+        }
+    }
     path.split('/')
         .map(|seg| {
             if seg.is_empty() {
@@ -389,6 +400,20 @@ mod tests {
             "已是模板的路径不得二次改写"
         );
         assert_eq!(normalize_path_for_telemetry("/health"), "/health");
+        // b645：公开下载令牌是 bearer 级凭证，任何站点前缀形态都必须把令牌段折叠掉
+        let token = "sbdl.7.dl_0123456789abcdef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert_eq!(
+            normalize_path_for_telemetry(&format!("/public/async-download/{token}")),
+            "/public/async-download/{token}"
+        );
+        assert_eq!(
+            normalize_path_for_telemetry(&format!("/prod-api/public/async-download/{token}")),
+            "/prod-api/public/async-download/{token}"
+        );
+        assert_eq!(
+            normalize_path_for_telemetry("/public/async-download"),
+            "/public/async-download"
+        );
     }
 
     /// b282：错误总线的 path 归因通道必须在请求 scope 内可读、scope 外为空。

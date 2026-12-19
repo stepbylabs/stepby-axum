@@ -1232,6 +1232,10 @@ pub(crate) fn is_login_only_path(method: &str, path: &str) -> bool {
             | ("POST", "/system/profile/export-subscriptions")
             | ("DELETE", "/system/profile/export-subscriptions/{subId}")
             | ("POST", "/system/profile/export-subscriptions/{subId}/run")
+            // b645：公开下载分享链接（仅当前登录用户本人签发/撤销；任务归属/超管在服务层复核）
+            | ("GET", "/system/profile/download-shares")
+            | ("POST", "/system/profile/download-shares")
+            | ("DELETE", "/system/profile/download-shares/{shareId}")
         // ===== 录制快捷命令（仅个人 CRUD 仅登录；execute 走 PERM_ROUTE_TABLE
         //       的 tool:recording:replay——它触发真实回放写操作，必须与直接回放
         //       同一套 middleware 判定：非 PAT 超管短路 + PAT scope 交集，避免
@@ -1338,6 +1342,8 @@ fn is_pat_management_path(path: &str) -> bool {
         // `POST /system/profile/export-subscriptions/{id}/run` 触发 operlog 等超作用域导出。
         // 个人导出配置/触发面与凭证管理同口径，一律禁止 PAT 访问。
         || path.starts_with("/system/profile/export-")
+        // b645：公开下载分享链接签发后可被任意匿名持有者下载，PAT 不得代签/扩大外带面
+        || path.starts_with("/system/profile/download-shares")
         || path == "/oauth2/bind"
         || path == "/oauth2/unbind"
 }
@@ -1397,6 +1403,9 @@ mod tests {
             "/system/profile/export-subscriptions",
             "/system/profile/export-subscriptions/shared",
             "/system/profile/export-subscriptions/es_1/run",
+            // b645：公开下载分享链接（签发匿名 bearer 级外带凭证，必须禁 PAT）
+            "/system/profile/download-shares",
+            "/system/profile/download-shares/dl_0123456789abcdef",
         ] {
             assert!(
                 is_pat_management_path(p),
@@ -2230,6 +2239,9 @@ mod tests {
             ("POST", "/system/profile/export-subscriptions"),
             ("DELETE", "/system/profile/export-subscriptions/{subId}"),
             ("POST", "/system/profile/export-subscriptions/{subId}/run"),
+            ("GET", "/system/profile/download-shares"),
+            ("POST", "/system/profile/download-shares"),
+            ("DELETE", "/system/profile/download-shares/{shareId}"),
         ] {
             assert!(
                 is_login_only_path(method, path),
@@ -2241,6 +2253,10 @@ mod tests {
                 "{method} {path} 不得进 PERM_ROUTE_TABLE（模块权限在 service 复核）"
             );
         }
+        assert!(!is_login_only_path(
+            "PUT",
+            "/system/profile/download-shares"
+        ));
         assert!(!is_login_only_path(
             "PUT",
             "/system/profile/export-templates"

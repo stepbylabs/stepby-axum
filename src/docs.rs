@@ -350,6 +350,11 @@ struct SwaggerAssets;
         crate::handler::sys_user_pref_handler::save_export_subscription,
         crate::handler::sys_user_pref_handler::delete_export_subscription,
         crate::handler::sys_user_pref_handler::run_export_subscription,
+        // b645：异步任务产物公开下载分享链接（管理面仅登录，公开面免鉴权）
+        crate::handler::download_share_handler::list_download_shares,
+        crate::handler::download_share_handler::create_download_share,
+        crate::handler::download_share_handler::revoke_download_share,
+        crate::handler::download_share_handler::public_download,
         // ==================== WebSocket 实时通知 ====================
         crate::handler::ws_handler::ws_handler,
         // ==================== 文件管理 ====================
@@ -657,6 +662,10 @@ struct SwaggerAssets;
             crate::service::sys_user_pref_service::FilterSchemeShareOptionsVo,
             crate::service::sys_user_pref_service::FilterSchemeShareUserVo,
             crate::service::sys_user_pref_service::FilterSchemeShareRoleVo,
+            // ==================== 公开下载分享链接（b645）====================
+            crate::service::download_share_service::DownloadShareVo,
+            crate::service::download_share_service::CreateDownloadShareDto,
+            crate::service::download_share_service::CreateDownloadShareVo,
             // ==================== 异步任务人工控制（b640）====================
             crate::service::async_task_control::AsyncTaskActionVo,
             crate::service::sys_user_service::ImportErrorItem,

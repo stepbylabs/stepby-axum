@@ -14,6 +14,7 @@ pub mod data_rule_handler;
 /// 死面与假跳板总锁（批七十四）：零调用者符号必须删除或接线，不得挂抑制静默
 #[cfg(test)]
 pub mod dead_face_guard;
+pub mod download_share_handler;
 /// DTO 长度上限的计数口径锁（b368）：上限按字符（= 列宽/前端 maxlength/文案的 N）
 #[cfg(test)]
 pub mod dto_length_chars_guard;
