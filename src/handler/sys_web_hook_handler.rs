@@ -523,46 +523,7 @@ pub async fn log_export(
         })
         .collect();
 
-    let columns = [
-        ExcelColumn {
-            key: "id",
-            header: ("ID", "ID"),
-            getter: |r: &SysWebHookLogModel| CellValue::Number(r.id as f64),
-        },
-        ExcelColumn {
-            key: "hookName",
-            header: ("回调名称", "Hook Name"),
-            getter: |r: &SysWebHookLogModel| {
-                CellValue::Text(r.hook_name.clone().unwrap_or_default().into())
-            },
-        },
-        ExcelColumn {
-            key: "eventType",
-            header: ("事件类型", "Event Type"),
-            getter: |r: &SysWebHookLogModel| CellValue::Text(r.event_type.clone().into()),
-        },
-        ExcelColumn {
-            key: "targetUrl",
-            header: ("目标 URL", "Target URL"),
-            getter: |r: &SysWebHookLogModel| CellValue::Text(r.target_url.clone().into()),
-        },
-        ExcelColumn {
-            key: "status",
-            header: ("状态", "Status"),
-            // b444：值已在上方 per-row 翻译成 `sys_common_status` 的标签
-            getter: |r: &SysWebHookLogModel| CellValue::Text(r.status.clone().into()),
-        },
-        ExcelColumn {
-            key: "costMs",
-            header: ("耗时(ms)", "Cost (ms)"),
-            getter: |r: &SysWebHookLogModel| CellValue::Number(f64::from(r.cost_ms)),
-        },
-        ExcelColumn {
-            key: "createTime",
-            header: ("创建时间", "Create Time"),
-            getter: |r: &SysWebHookLogModel| CellValue::from_opt_datetime(r.create_time),
-        },
-    ];
+    let columns = crate::service::export_columns::web_hook_log_columns();
     export_to_excel(
         &crate::tr!("excel.sheet.web_hook_log"),
         &crate::tr!("excel.sheet.web_hook_log"),

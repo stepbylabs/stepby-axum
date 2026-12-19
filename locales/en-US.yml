@@ -937,6 +937,10 @@ msg:
     async_task_oper_log: "Operation log export"
     async_task_logininfor: "Login log export"
     async_task_audit_change: "Change audit export"
+    async_task_user: "User data export"
+    async_task_job_log: "Job log export"
+    async_task_web_hook_log: "Webhook delivery log export"
+    async_task_flow_doc: "Approval document export"
     truncated_suffix: "(row limit reached; only the first %{max} rows were exported)"
   scheduler:
     job_failed: "Task execution failed: %{err}"

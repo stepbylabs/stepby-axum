@@ -385,7 +385,7 @@ pub async fn export(
     operator: Operator,
     LenientForm(dto): LenientForm<FlowExportDto>,
 ) -> Result<axum::response::Response, AppError> {
-    use crate::common::excel::{CellValue, ExcelColumn, export_to_excel_with_fields};
+    use crate::common::excel::export_to_excel_with_fields;
 
     let user_id = operator.user_id_i64()?;
     let doc_scope = state.flow_service.resolve_doc_scope(user_id).await?;
@@ -411,60 +411,7 @@ pub async fn export(
                     .collect()
             });
 
-    let columns = [
-        ExcelColumn {
-            key: "docId",
-            header: ("单据编号", "Document ID"),
-            getter: |r: &FlowDemoDocModel| CellValue::Number(r.doc_id as f64),
-        },
-        ExcelColumn {
-            key: "title",
-            header: ("单据标题", "Title"),
-            getter: |r: &FlowDemoDocModel| CellValue::Text(r.title.clone().into()),
-        },
-        ExcelColumn {
-            key: "applicantName",
-            header: ("提交人", "Applicant"),
-            getter: |r: &FlowDemoDocModel| {
-                CellValue::Text(r.applicant_name.clone().unwrap_or_default().into())
-            },
-        },
-        ExcelColumn {
-            key: "leaveType",
-            header: ("请假类型", "Leave Type"),
-            getter: |r: &FlowDemoDocModel| CellValue::Text(r.leave_type.clone().into()),
-        },
-        ExcelColumn {
-            key: "days",
-            header: ("请假天数", "Days"),
-            getter: |r: &FlowDemoDocModel| CellValue::Number(r.days as f64),
-        },
-        ExcelColumn {
-            key: "flowMode",
-            header: ("审批模式", "Flow Mode"),
-            getter: |r: &FlowDemoDocModel| CellValue::Text(r.flow_mode.clone().into()),
-        },
-        ExcelColumn {
-            key: "status",
-            header: ("单据状态", "Status"),
-            getter: |r: &FlowDemoDocModel| CellValue::Text(r.status.clone().into()),
-        },
-        ExcelColumn {
-            key: "currentRound",
-            header: ("当前轮次", "Round"),
-            getter: |r: &FlowDemoDocModel| CellValue::Number(r.current_round as f64),
-        },
-        ExcelColumn {
-            key: "submittedAt",
-            header: ("提交时间", "Submitted At"),
-            getter: |r: &FlowDemoDocModel| CellValue::from_opt_datetime(r.submitted_at),
-        },
-        ExcelColumn {
-            key: "finishedAt",
-            header: ("办结时间", "Finished At"),
-            getter: |r: &FlowDemoDocModel| CellValue::from_opt_datetime(r.finished_at),
-        },
-    ];
+    let columns = crate::service::export_columns::flow_doc_columns();
 
     export_to_excel_with_fields(
         &crate::tr!("excel.sheet.flow_doc"),

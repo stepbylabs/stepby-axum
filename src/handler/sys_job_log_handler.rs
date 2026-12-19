@@ -13,7 +13,7 @@ use axum::response::Response;
 use std::sync::Arc;
 
 use crate::common::constants::MAX_BATCH_DELETE_SIZE;
-use crate::common::excel::{CellValue, ExcelColumn, export_to_excel};
+use crate::common::excel::export_to_excel;
 use crate::common::{AjaxResult, AppError, TableDataInfo};
 use crate::entity::sys_job_log::Model as SysJobLogModel;
 use crate::middleware::Operator;
@@ -209,58 +209,7 @@ pub async fn export(
         })
         .collect();
 
-    let columns = [
-        ExcelColumn {
-            key: "operId",
-            header: ("日志编号", "Log ID"),
-            getter: |r: &SysJobLogModel| CellValue::Number(r.job_log_id as f64),
-        },
-        ExcelColumn {
-            key: "jobName",
-            header: ("任务名称", "Job Name"),
-            getter: |r: &SysJobLogModel| CellValue::Text(r.job_name.clone().into()),
-        },
-        ExcelColumn {
-            key: "jobGroup",
-            header: ("任务组名", "Job Group"),
-            getter: |r: &SysJobLogModel| CellValue::Text(r.job_group.clone().into()),
-        },
-        ExcelColumn {
-            key: "invokeTarget",
-            header: ("调用目标字符串", "Invoke Target"),
-            getter: |r: &SysJobLogModel| CellValue::Text(r.invoke_target.clone().into()),
-        },
-        ExcelColumn {
-            key: "jobMessage",
-            header: ("日志信息", "Message"),
-            getter: |r: &SysJobLogModel| {
-                CellValue::Text(r.job_message.clone().unwrap_or_default().into())
-            },
-        },
-        ExcelColumn {
-            key: "execStatus",
-            header: ("执行状态", "Status"),
-            // b444：行数据已在导出前经 `dict_label_or_code(status_map, …)` 改写为
-            // `sys_common_status` 的标签（与界面 `dict-tag` 同一事实源），
-            // 这里**直接输出**，不再写 `if status == "0"` 的二元分支。
-            // 未命中时 `dict_label_or_code` 回原始 code（比冒充「失败」更可诊断）。
-            getter: |r: &SysJobLogModel| {
-                CellValue::Text(r.status.clone().unwrap_or_default().into())
-            },
-        },
-        ExcelColumn {
-            key: "exceptionInfo",
-            header: ("异常信息", "Exception"),
-            getter: |r: &SysJobLogModel| {
-                CellValue::Text(r.exception_info.clone().unwrap_or_default().into())
-            },
-        },
-        ExcelColumn {
-            key: "execTime",
-            header: ("执行时间", "Execute Time"),
-            getter: |r: &SysJobLogModel| CellValue::from_opt_datetime(r.create_time),
-        },
-    ];
+    let columns = crate::service::export_columns::job_log_columns();
 
     export_to_excel(
         &crate::tr!("excel.sheet.job_log"),

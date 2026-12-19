@@ -19,14 +19,17 @@
 //!
 //! ## 模块注册表
 //!
-//! 首批接入 3 个高量审计模块：`operlog`（xlsx，支持字段选择）、`logininfor`（xlsx）、
-//! `audit_change`（csv）。每个模块在 [`AsyncExportModule`] 声明**各自的导出权限键**，
+//! 首批 3 个高量审计模块：`operlog`（xlsx，支持字段选择）、`logininfor`（xlsx）、
+//! `audit_change`（csv）；b634 第二批接入 4 个业务/日志模块：`user`（xlsx）、
+//! `job_log`（xlsx）、`web_hook_log`（xlsx）、`flow_doc`（xlsx，支持字段选择）。
+//! 每个模块在 [`AsyncExportModule`] 声明**各自的导出权限键**，
 //! 提交接口路由权限只挂 `system:task:list`，真正判定按模块键走
 //! `permission::effective_perm_allows`（PAT 不可绕过 scope，超管语义只在函数内）——
 //! 避免"一个通用提交键越权导出所有模块"。
 //!
 //! 新增模块时：扩展枚举 + 权限键 + `PreparedFilters` + `render_export` 分支，
-//! 前端在对应页面调用 `submitAsyncExport({ module, filters, fields })` 即可。
+//! 列定义统一收在 `service::export_columns` 与同步导出共用；前端在对应页面调用
+//! `submitAsyncExport({ module, filters, fields })` 即可。
 
 use std::sync::Arc;
 
@@ -37,14 +40,19 @@ use utoipa::ToSchema;
 
 use crate::common::error::AppError;
 use crate::common::resource_gate::{self, HeavyEntry};
+use crate::entity::sys_job_log::Model as SysJobLogModel;
 use crate::entity::sys_logininfor::Model as SysLogininforModel;
 use crate::entity::sys_oper_log::Model as SysOperLogModel;
 use crate::entity::sys_task::Model as SysTaskModel;
+use crate::entity::sys_web_hook_log::Model as SysWebHookLogModel;
 use crate::middleware::Operator;
 use crate::service::sys_audit_change_service::AuditChangeQueryDto;
+use crate::service::sys_job_service::JobLogQueryDto;
 use crate::service::sys_logininfor_service::LogininforQueryDto;
 use crate::service::sys_oper_log_service::OperLogQueryDto;
 use crate::service::sys_task_service::TaskCreateDto;
+use crate::service::sys_user_service::{UserQueryDto, UserVo};
+use crate::service::sys_web_hook_service::WebHookLogQueryDto;
 use crate::state::AppState;
 use crate::storage::StorageBackend;
 
@@ -73,6 +81,18 @@ pub enum AsyncExportModule {
     /// 数据变更留痕（csv）
     #[serde(rename = "audit_change")]
     AuditChange,
+    /// 用户数据（xlsx，受数据权限与字段级权限裁剪）
+    #[serde(rename = "user")]
+    User,
+    /// 定时任务调度日志（xlsx）
+    #[serde(rename = "job_log")]
+    JobLog,
+    /// WebHook 推送记录（xlsx）
+    #[serde(rename = "web_hook_log")]
+    WebHookLog,
+    /// 审批单据（xlsx，支持字段选择，受单据数据范围约束）
+    #[serde(rename = "flow_doc")]
+    FlowDoc,
 }
 
 impl AsyncExportModule {
@@ -82,6 +102,10 @@ impl AsyncExportModule {
             AsyncExportModule::OperLog => "operlog",
             AsyncExportModule::Logininfor => "logininfor",
             AsyncExportModule::AuditChange => "audit_change",
+            AsyncExportModule::User => "user",
+            AsyncExportModule::JobLog => "job_log",
+            AsyncExportModule::WebHookLog => "web_hook_log",
+            AsyncExportModule::FlowDoc => "flow_doc",
         }
     }
 
@@ -91,19 +115,31 @@ impl AsyncExportModule {
             AsyncExportModule::OperLog => "monitor:operlog:export",
             AsyncExportModule::Logininfor => "monitor:logininfor:export",
             AsyncExportModule::AuditChange => "system:audit-change:export",
+            AsyncExportModule::User => "system:user:export",
+            AsyncExportModule::JobLog => "monitor:job:export",
+            AsyncExportModule::WebHookLog => "system:webHook:log:query",
+            AsyncExportModule::FlowDoc => "system:flow:list",
         }
     }
 
     pub fn format(self) -> ExportFormat {
         match self {
-            AsyncExportModule::OperLog | AsyncExportModule::Logininfor => ExportFormat::Xlsx,
             AsyncExportModule::AuditChange => ExportFormat::Csv,
+            AsyncExportModule::OperLog
+            | AsyncExportModule::Logininfor
+            | AsyncExportModule::User
+            | AsyncExportModule::JobLog
+            | AsyncExportModule::WebHookLog
+            | AsyncExportModule::FlowDoc => ExportFormat::Xlsx,
         }
     }
 
-    /// 是否支持字段选择（目前仅操作日志，与同步导出 `fields` 契约一致）。
+    /// 是否支持字段选择（与同步导出 `fields` 契约一致：操作日志、审批单据）。
     pub fn supports_fields(self) -> bool {
-        matches!(self, AsyncExportModule::OperLog)
+        matches!(
+            self,
+            AsyncExportModule::OperLog | AsyncExportModule::FlowDoc
+        )
     }
 }
 
@@ -134,12 +170,13 @@ impl ExportFormat {
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AsyncExportSubmitDto {
-    /// 业务模块：`operlog` / `logininfor` / `audit_change`
+    /// 业务模块：`operlog` / `logininfor` / `audit_change` / `user` / `job_log` /
+    /// `web_hook_log` / `flow_doc`
     pub module: AsyncExportModule,
     /// 模块筛选条件（原列表查询参数；`params.beginTime/endTime` 嵌套日期会归一为顶层）
     #[schema(value_type = Option<Object>)]
     pub filters: Option<Value>,
-    /// 字段选择（仅 `operlog` 支持；key 与同步导出 `ExportDialog` 一致）
+    /// 字段选择（仅 `operlog`、`flow_doc` 支持；key 与同步导出列 key 一致）
     pub fields: Option<Vec<String>>,
 }
 
@@ -155,6 +192,10 @@ enum PreparedFilters {
     OperLog(crate::handler::sys_oper_log_handler::OperLogExportDto),
     Logininfor(LogininforQueryDto),
     AuditChange(AuditChangeQueryDto),
+    User(UserQueryDto),
+    JobLog(JobLogQueryDto),
+    WebHookLog(WebHookLogQueryDto),
+    FlowDoc(crate::handler::flow_handler::FlowExportDto),
 }
 
 /// 一次后台导出的完整输入。
@@ -164,6 +205,9 @@ struct PreparedJob {
     tenant_scope: Option<i64>,
     /// 任务所属租户（与 `sys_task.tenant_id` 同源，用于存储路径租户隔离）
     tenant_id: i64,
+    /// 提交者用户 ID：数据权限（用户/审批单据）与字段级权限裁剪必须沿用提交者身份，
+    /// 不能在 worker 中退化成服务账号或少数特权视角。
+    operator_user_id: i64,
     filters: PreparedFilters,
     fields: Option<Vec<String>>,
     locale: String,
@@ -264,6 +308,19 @@ fn deserialize_filters(
         AsyncExportModule::AuditChange => PreparedFilters::AuditChange(
             serde_json::from_value::<AuditChangeQueryDto>(value).map_err(invalid)?,
         ),
+        AsyncExportModule::User => {
+            PreparedFilters::User(serde_json::from_value::<UserQueryDto>(value).map_err(invalid)?)
+        }
+        AsyncExportModule::JobLog => PreparedFilters::JobLog(
+            serde_json::from_value::<JobLogQueryDto>(value).map_err(invalid)?,
+        ),
+        AsyncExportModule::WebHookLog => PreparedFilters::WebHookLog(
+            serde_json::from_value::<WebHookLogQueryDto>(value).map_err(invalid)?,
+        ),
+        AsyncExportModule::FlowDoc => PreparedFilters::FlowDoc(
+            serde_json::from_value::<crate::handler::flow_handler::FlowExportDto>(value)
+                .map_err(invalid)?,
+        ),
     })
 }
 
@@ -275,6 +332,12 @@ fn module_task_name(module: AsyncExportModule) -> String {
         AsyncExportModule::AuditChange => {
             crate::tr!("msg.export.async_task_audit_change").to_string()
         }
+        AsyncExportModule::User => crate::tr!("msg.export.async_task_user").to_string(),
+        AsyncExportModule::JobLog => crate::tr!("msg.export.async_task_job_log").to_string(),
+        AsyncExportModule::WebHookLog => {
+            crate::tr!("msg.export.async_task_web_hook_log").to_string()
+        }
+        AsyncExportModule::FlowDoc => crate::tr!("msg.export.async_task_flow_doc").to_string(),
     }
 }
 
@@ -284,6 +347,10 @@ fn module_sheet_name(module: AsyncExportModule) -> String {
         AsyncExportModule::OperLog => crate::tr!("excel.sheet.oper_log").to_string(),
         AsyncExportModule::Logininfor => crate::tr!("excel.sheet.logininfor").to_string(),
         AsyncExportModule::AuditChange => crate::tr!("excel.sheet.audit_change").to_string(),
+        AsyncExportModule::User => crate::tr!("excel.sheet.user").to_string(),
+        AsyncExportModule::JobLog => crate::tr!("excel.sheet.job_log").to_string(),
+        AsyncExportModule::WebHookLog => crate::tr!("excel.sheet.web_hook_log").to_string(),
+        AsyncExportModule::FlowDoc => crate::tr!("excel.sheet.flow_doc").to_string(),
     }
 }
 
@@ -325,8 +392,23 @@ pub async fn submit(
                 "error.task.async_export_fields_unsupported"
             )));
         }
-        let columns = crate::service::export_columns::oper_log_columns();
-        crate::common::excel::validate_export_fields(&columns, fields.as_deref())?;
+        // 字段白名单必须按模块各自的共享列定义校验（b634：flow_doc 也支持字段选择，
+        // 此前统一拿 oper_log_columns 校验会把 flow_doc 合法字段误拒、且无法横向复用）。
+        match dto.module {
+            AsyncExportModule::OperLog => crate::common::excel::validate_export_fields(
+                &crate::service::export_columns::oper_log_columns(),
+                fields.as_deref(),
+            )?,
+            AsyncExportModule::FlowDoc => crate::common::excel::validate_export_fields(
+                &crate::service::export_columns::flow_doc_columns(),
+                fields.as_deref(),
+            )?,
+            _ => {
+                return Err(AppError::bad_request(&crate::tr!(
+                    "error.task.async_export_fields_unsupported"
+                )));
+            }
+        }
     }
 
     // 3. 筛选 DTO 反序列化校验（JSON 日期嵌套归一）
@@ -353,6 +435,7 @@ pub async fn submit(
         module: dto.module,
         tenant_scope: crate::common::tenant::tenant_scope(operator.tenant_id()),
         tenant_id: operator.tenant_id(),
+        operator_user_id: user_id,
         filters,
         fields,
         locale: crate::common::i18n::current_locale().to_string(),
@@ -460,6 +543,16 @@ async fn render_export(state: &AppState, job: &PreparedJob) -> Result<ExportOutp
         }
         (AsyncExportModule::AuditChange, PreparedFilters::AuditChange(dto)) => {
             render_audit_change(state, job, dto).await
+        }
+        (AsyncExportModule::User, PreparedFilters::User(dto)) => render_user(state, job, dto).await,
+        (AsyncExportModule::JobLog, PreparedFilters::JobLog(dto)) => {
+            render_job_log(state, job, dto).await
+        }
+        (AsyncExportModule::WebHookLog, PreparedFilters::WebHookLog(dto)) => {
+            render_web_hook_log(state, job, dto).await
+        }
+        (AsyncExportModule::FlowDoc, PreparedFilters::FlowDoc(dto)) => {
+            render_flow_doc(state, job, dto).await
         }
         _ => Err(AppError::internal(&crate::tr!(
             "error.task.async_export_module_mismatch"
@@ -629,6 +722,221 @@ async fn render_audit_change(
     })
 }
 
+/// 用户数据异步导出（b634）：数据权限、字段级隐藏与字典翻译全部沿用同步导出同口径。
+async fn render_user(
+    state: &AppState,
+    job: &PreparedJob,
+    dto: &UserQueryDto,
+) -> Result<ExportOutput, AppError> {
+    // 字段级权限（M2）：必须按提交者与提交租户判定，隐藏列在 SQL 投影阶段就省略。
+    let hidden_user_fields = state
+        .field_perm_service
+        .hidden_fields(Some(job.operator_user_id), job.tenant_id, "sys_user")
+        .await?;
+    let mut query = dto.clone();
+    query.page_num = 1;
+    query.page_size = crate::common::page::EXPORT_MAX_ROWS;
+    query.last_id = None;
+    let rows = state
+        .user_service
+        .export_users(
+            query,
+            Some(job.operator_user_id),
+            job.tenant_scope,
+            &hidden_user_fields,
+        )
+        .await?;
+
+    let sex_map =
+        crate::common::excel::dict_label_map(&state.dict_service, "sys_user_sex", job.tenant_scope)
+            .await;
+    let status_map = crate::common::excel::dict_label_map(
+        &state.dict_service,
+        "sys_normal_disable",
+        job.tenant_scope,
+    )
+    .await;
+    let rows: Vec<UserVo> = rows
+        .into_iter()
+        .map(|mut r| {
+            r.user.sex = r
+                .user
+                .sex
+                .as_deref()
+                .map(|s| crate::common::excel::dict_label_or_code(&sex_map, s));
+            r.user.status = r
+                .user
+                .status
+                .as_deref()
+                .map(|s| crate::common::excel::dict_label_or_code(&status_map, s));
+            r
+        })
+        .collect();
+    report_progress(state, job.task_id, 45).await;
+
+    let columns = crate::service::export_columns::user_columns();
+    let sheet = module_sheet_name(job.module);
+    let bytes = crate::common::excel::export_xlsx_bytes(
+        &sheet,
+        &columns,
+        &rows,
+        None,
+        crate::common::i18n::current_locale(),
+    )
+    .await?;
+    let truncated = crate::common::excel::export_is_truncated(rows.len());
+    Ok(ExportOutput {
+        bytes,
+        format: ExportFormat::Xlsx,
+        row_count: rows.len(),
+        truncated,
+    })
+}
+
+/// 调度日志异步导出（b634）：租户范围、筛选、动态排序与字典翻译同同步导出。
+async fn render_job_log(
+    state: &AppState,
+    job: &PreparedJob,
+    dto: &JobLogQueryDto,
+) -> Result<ExportOutput, AppError> {
+    let mut query = dto.clone();
+    query.page_num = 1;
+    query.page_size = crate::common::page::EXPORT_MAX_ROWS;
+    let rows = state
+        .job_service
+        .export_job_logs(query, job.tenant_scope)
+        .await?;
+
+    let group_map = crate::common::excel::dict_label_map(
+        &state.dict_service,
+        "sys_job_group",
+        job.tenant_scope,
+    )
+    .await;
+    let status_map = crate::common::excel::dict_label_map(
+        &state.dict_service,
+        "sys_common_status",
+        job.tenant_scope,
+    )
+    .await;
+    let rows: Vec<SysJobLogModel> = rows
+        .into_iter()
+        .map(|mut r| {
+            r.job_group = crate::common::excel::dict_label_or_code(&group_map, &r.job_group);
+            if let Some(s) = r.status.as_deref() {
+                r.status = Some(crate::common::excel::dict_label_or_code(&status_map, s));
+            }
+            r
+        })
+        .collect();
+    report_progress(state, job.task_id, 45).await;
+
+    let columns = crate::service::export_columns::job_log_columns();
+    let sheet = module_sheet_name(job.module);
+    let bytes = crate::common::excel::export_xlsx_bytes(
+        &sheet,
+        &columns,
+        &rows,
+        None,
+        crate::common::i18n::current_locale(),
+    )
+    .await?;
+    let truncated = crate::common::excel::export_is_truncated(rows.len());
+    Ok(ExportOutput {
+        bytes,
+        format: ExportFormat::Xlsx,
+        row_count: rows.len(),
+        truncated,
+    })
+}
+
+/// WebHook 推送记录异步导出（b634）：租户范围、筛选、动态排序与字典翻译同同步导出。
+async fn render_web_hook_log(
+    state: &AppState,
+    job: &PreparedJob,
+    dto: &WebHookLogQueryDto,
+) -> Result<ExportOutput, AppError> {
+    let mut query = dto.clone();
+    query.page_num = 1;
+    query.page_size = crate::common::page::EXPORT_MAX_ROWS;
+    let rows = state
+        .web_hook_service
+        .export_logs(query, job.tenant_id)
+        .await?;
+
+    let status_map = crate::common::excel::dict_label_map(
+        &state.dict_service,
+        "sys_common_status",
+        job.tenant_scope,
+    )
+    .await;
+    let rows: Vec<SysWebHookLogModel> = rows
+        .into_iter()
+        .map(|mut r| {
+            r.status = crate::common::excel::dict_label_or_code(&status_map, &r.status);
+            r
+        })
+        .collect();
+    report_progress(state, job.task_id, 45).await;
+
+    let columns = crate::service::export_columns::web_hook_log_columns();
+    let sheet = module_sheet_name(job.module);
+    let bytes = crate::common::excel::export_xlsx_bytes(
+        &sheet,
+        &columns,
+        &rows,
+        None,
+        crate::common::i18n::current_locale(),
+    )
+    .await?;
+    let truncated = crate::common::excel::export_is_truncated(rows.len());
+    Ok(ExportOutput {
+        bytes,
+        format: ExportFormat::Xlsx,
+        row_count: rows.len(),
+        truncated,
+    })
+}
+
+/// 审批单据异步导出（b634）：数据范围按提交者解析，支持与同步导出同契约的字段选择。
+async fn render_flow_doc(
+    state: &AppState,
+    job: &PreparedJob,
+    dto: &crate::handler::flow_handler::FlowExportDto,
+) -> Result<ExportOutput, AppError> {
+    let doc_scope = state
+        .flow_service
+        .resolve_doc_scope(job.operator_user_id)
+        .await?;
+    let query = crate::service::sys_flow_service::FlowPageQuery {
+        page_num: None,
+        page_size: None,
+        status: dto.status.clone(),
+    };
+    let (rows, truncated) = state
+        .flow_service
+        .export_docs(query, job.tenant_scope, &doc_scope)
+        .await?;
+    report_progress(state, job.task_id, 45).await;
+
+    let columns = crate::service::export_columns::flow_doc_columns();
+    let sheet = module_sheet_name(job.module);
+    let bytes = crate::common::excel::export_xlsx_bytes(
+        &sheet,
+        &columns,
+        &rows,
+        job.fields.as_deref(),
+        crate::common::i18n::current_locale(),
+    )
+    .await?;
+    Ok(ExportOutput {
+        bytes,
+        format: ExportFormat::Xlsx,
+        row_count: rows.len(),
+        truncated,
+    })
+}
+
 /// 读取已完成异步导出任务的产物（先试 xlsx，再试 csv；均不存在返回 `None`）。
 pub async fn load_export_file(
     state: &AppState,
@@ -780,6 +1088,105 @@ mod tests {
         assert_eq!(
             AsyncExportModule::AuditChange.permission(),
             "system:audit-change:export"
+        );
+        assert_eq!(AsyncExportModule::User.permission(), "system:user:export");
+        assert_eq!(AsyncExportModule::JobLog.permission(), "monitor:job:export");
+        assert_eq!(
+            AsyncExportModule::WebHookLog.permission(),
+            "system:webHook:log:query"
+        );
+        assert_eq!(AsyncExportModule::FlowDoc.permission(), "system:flow:list");
+    }
+
+    #[test]
+    fn module_codes_formats_and_field_support_are_stable() {
+        assert_eq!(AsyncExportModule::User.code(), "user");
+        assert_eq!(AsyncExportModule::JobLog.code(), "job_log");
+        assert_eq!(AsyncExportModule::WebHookLog.code(), "web_hook_log");
+        assert_eq!(AsyncExportModule::FlowDoc.code(), "flow_doc");
+        assert_eq!(AsyncExportModule::User.format(), ExportFormat::Xlsx);
+        assert_eq!(AsyncExportModule::JobLog.format(), ExportFormat::Xlsx);
+        assert_eq!(AsyncExportModule::WebHookLog.format(), ExportFormat::Xlsx);
+        assert_eq!(AsyncExportModule::FlowDoc.format(), ExportFormat::Xlsx);
+        assert_eq!(AsyncExportModule::AuditChange.format(), ExportFormat::Csv);
+        assert!(AsyncExportModule::OperLog.supports_fields());
+        assert!(AsyncExportModule::FlowDoc.supports_fields());
+        assert!(!AsyncExportModule::User.supports_fields());
+        assert!(!AsyncExportModule::JobLog.supports_fields());
+        assert!(!AsyncExportModule::WebHookLog.supports_fields());
+        assert!(!AsyncExportModule::Logininfor.supports_fields());
+        assert!(!AsyncExportModule::AuditChange.supports_fields());
+    }
+
+    #[test]
+    fn deserialize_filters_supports_b634_modules() {
+        let filters = deserialize_filters(
+            AsyncExportModule::User,
+            json!({ "userName": "alice", "deptId": 5, "params": { "beginTime": "2026-12-01" } }),
+        )
+        .expect("用户筛选应可反序列化");
+        match filters {
+            PreparedFilters::User(dto) => {
+                assert_eq!(dto.user_name.as_deref(), Some("alice"));
+                assert_eq!(dto.dept_id, Some(5));
+                assert_eq!(dto.begin_time.as_deref(), Some("2026-12-01"));
+            }
+            _ => panic!("用户模块匹配错误"),
+        }
+
+        let filters = deserialize_filters(
+            AsyncExportModule::JobLog,
+            json!({ "jobName": "demo", "status": "0", "params": { "endTime": "2026-12-31" } }),
+        )
+        .expect("调度日志筛选应可反序列化");
+        match filters {
+            PreparedFilters::JobLog(dto) => {
+                assert_eq!(dto.job_name.as_deref(), Some("demo"));
+                assert_eq!(dto.status.as_deref(), Some("0"));
+                assert_eq!(dto.end_time.as_deref(), Some("2026-12-31"));
+            }
+            _ => panic!("调度日志模块匹配错误"),
+        }
+
+        let filters = deserialize_filters(
+            AsyncExportModule::WebHookLog,
+            json!({ "hookId": 7, "eventType": "login.success", "status": "1" }),
+        )
+        .expect("推送记录筛选应可反序列化");
+        match filters {
+            PreparedFilters::WebHookLog(dto) => {
+                assert_eq!(dto.hook_id, Some(7));
+                assert_eq!(dto.event_type.as_deref(), Some("login.success"));
+                assert_eq!(dto.status.as_deref(), Some("1"));
+            }
+            _ => panic!("推送记录模块匹配错误"),
+        }
+
+        let filters =
+            deserialize_filters(AsyncExportModule::FlowDoc, json!({ "status": "submitted" }))
+                .expect("审批单据筛选应可反序列化");
+        match filters {
+            PreparedFilters::FlowDoc(dto) => {
+                assert_eq!(dto.status.as_deref(), Some("submitted"));
+                assert!(dto.fields.is_none());
+            }
+            _ => panic!("审批单据模块匹配错误"),
+        }
+    }
+
+    #[test]
+    fn flow_doc_fields_are_validated_against_flow_columns() {
+        let flow_cols = crate::service::export_columns::flow_doc_columns();
+        assert!(
+            crate::common::excel::validate_export_fields(
+                &flow_cols,
+                Some(&["docId".to_string(), "title".to_string()])
+            )
+            .is_ok()
+        );
+        assert!(
+            crate::common::excel::validate_export_fields(&flow_cols, Some(&["operId".to_string()]))
+                .is_err()
         );
     }
 

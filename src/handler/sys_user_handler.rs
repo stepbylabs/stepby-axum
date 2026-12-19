@@ -32,9 +32,7 @@ use utoipa::{IntoParams, ToSchema};
 use crate::common::ValidatedJson;
 
 use crate::common::constants::MAX_BATCH_DELETE_SIZE;
-use crate::common::excel::{
-    CellValue, ExcelColumn, ImportColumn, build_import_template_bytes, export_to_excel,
-};
+use crate::common::excel::{ImportColumn, build_import_template_bytes, export_to_excel};
 use crate::common::{AjaxResult, AppError, ServiceError, TableDataInfo, TreeSelectVo};
 use crate::entity::sys_post::Model as SysPostModel;
 use crate::entity::sys_role::Model as SysRoleModel;
@@ -212,65 +210,7 @@ pub async fn export(
         })
         .collect();
 
-    let columns = [
-        ExcelColumn {
-            key: "userId",
-            header: ("用户编号", "User ID"),
-            getter: |r: &UserVo| CellValue::Number(r.user.user_id as f64),
-        },
-        ExcelColumn {
-            key: "loginName",
-            header: ("登录名称", "Login Name"),
-            getter: |r: &UserVo| CellValue::Text(r.user.user_name.clone().into()),
-        },
-        ExcelColumn {
-            key: "nickName",
-            header: ("用户姓名", "Nickname"),
-            getter: |r: &UserVo| CellValue::Text(r.user.nick_name.clone().into()),
-        },
-        ExcelColumn {
-            key: "dept.deptName",
-            header: ("部门", "Department"),
-            getter: |r: &UserVo| {
-                CellValue::Text(
-                    r.dept
-                        .as_ref()
-                        .map(|d| d.dept_name.clone())
-                        .unwrap_or_default()
-                        .into(),
-                )
-            },
-        },
-        ExcelColumn {
-            key: "phonenumber",
-            header: ("手机号码", "Phone"),
-            getter: |r: &UserVo| {
-                CellValue::Text(r.user.phonenumber.clone().unwrap_or_default().into())
-            },
-        },
-        ExcelColumn {
-            key: "email",
-            header: ("邮箱", "Email"),
-            getter: |r: &UserVo| CellValue::Text(r.user.email.clone().unwrap_or_default().into()),
-        },
-        ExcelColumn {
-            key: "sex",
-            header: ("性别", "Gender"),
-            // 值已在上方 per-row 翻译进 `r.user.sex`（字典标签，或未命中时的原始 code）
-            getter: |r: &UserVo| CellValue::Text(r.user.sex.clone().unwrap_or_default().into()),
-        },
-        ExcelColumn {
-            key: "status",
-            header: ("状态", "Status"),
-            // b444：值已在上方 per-row 翻译进 `r.user.status`（字典标签或原始 code）
-            getter: |r: &UserVo| CellValue::Text(r.user.status.clone().unwrap_or_default().into()),
-        },
-        ExcelColumn {
-            key: "createTime",
-            header: ("创建时间", "Create Time"),
-            getter: |r: &UserVo| CellValue::from_opt_datetime(r.user.create_time),
-        },
-    ];
+    let columns = crate::service::export_columns::user_columns();
 
     export_to_excel(
         &crate::tr!("excel.sheet.user"),
@@ -1582,7 +1522,9 @@ mod b442_export_columns {
         let body = fn_body(SRC, "export");
 
         assert!(
-            body.contains("key: \"sex\""),
+            crate::service::export_columns::user_columns()
+                .iter()
+                .any(|c| c.key == "sex"),
             "用户导出缺「性别」列：详情页在显示它、编辑表单在收它，只有导出把它漏了 —— \
              导出是数据交换载体，少一列等于下游拿到的名单没有性别"
         );
@@ -1604,7 +1546,7 @@ mod b442_export_columns {
     fn fn_body_really_is_the_export_function() {
         let body = fn_body(SRC, "export");
         assert!(
-            body.contains("ExcelColumn"),
+            body.contains("user_columns"),
             "函数体解析没拿到列清单 —— 判据本身失效，上面的断言不可信"
         );
         assert!(
