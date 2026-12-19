@@ -46,6 +46,7 @@ use crate::common::error::{AppError, ServiceError};
 use crate::middleware::Operator;
 use crate::repository::sys_user::SysUserRepository;
 use crate::service::async_export_service::AsyncExportModule;
+use crate::service::sys_user_pref_service::{FilterSchemeShareScope, deserialize_share_scope};
 use crate::state::AppState;
 
 /// `sys_user_pref.extra` 中导出模板键名。
@@ -94,6 +95,27 @@ pub struct ExportTemplate {
     pub created_at: i64,
     /// 最近更新时间（Unix 毫秒）
     pub updated_at: i64,
+    /// b644：是否共享；旧数据缺省 false（个人模板行为不变）
+    #[serde(default)]
+    pub shared: bool,
+    /// b644：共享范围（沿用 `FilterSchemeShareScope`：tenant/department/custom；仅 shared 时有意义）
+    #[serde(default, deserialize_with = "deserialize_share_scope")]
+    pub share_scope: FilterSchemeShareScope,
+    /// b644：department 范围是否包含子部门
+    #[serde(default)]
+    pub include_sub_depts: bool,
+    /// b644：custom 范围指定用户 ID（升序去重）
+    #[serde(default)]
+    pub shared_user_ids: Vec<i64>,
+    /// b644：custom 范围指定角色 ID（升序去重）
+    #[serde(default)]
+    pub shared_role_ids: Vec<i64>,
+    /// b644：共享模板的分享者显示名快照（仅共享列表下发）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
+    /// b644：共享模板的分享者用户 ID（仅共享列表下发；个人列表为 None）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_user_id: Option<i64>,
 }
 
 /// 导出模板保存 DTO：`id` 为空按「同模块同名覆盖」幂等保存，提供 `id` 则按 id 更新。
@@ -106,6 +128,21 @@ pub struct ExportTemplateSaveDto {
     #[serde(default)]
     pub filters: Option<Value>,
     pub fields: Option<Vec<String>>,
+    /// b644：共享开关；省略=新建默认 false / 更新沿用原值
+    #[serde(default)]
+    pub shared: Option<bool>,
+    /// b644：共享范围；省略=沿用原范围（新建/原未共享默认 tenant）
+    #[serde(default)]
+    pub share_scope: Option<FilterSchemeShareScope>,
+    /// b644：department 范围是否含子部门；省略=沿用原值
+    #[serde(default)]
+    pub include_sub_depts: Option<bool>,
+    /// b644：custom 范围用户 ID；省略=沿用原列表
+    #[serde(default)]
+    pub shared_user_ids: Option<Vec<i64>>,
+    /// b644：custom 范围角色 ID；省略=沿用原列表
+    #[serde(default)]
+    pub shared_role_ids: Option<Vec<i64>>,
 }
 
 /// 已保存的个人定时导出订阅（`extra.exportSubscriptions[]`）。
@@ -146,6 +183,27 @@ pub struct ExportSubscription {
     /// 最近一次通知处理时间（Unix 毫秒）
     #[serde(default)]
     pub last_notify_at: Option<i64>,
+    /// b644：是否共享（旧数据缺省 false）
+    #[serde(default)]
+    pub shared: bool,
+    /// b644：共享范围
+    #[serde(default, deserialize_with = "deserialize_share_scope")]
+    pub share_scope: FilterSchemeShareScope,
+    /// b644：department 范围是否包含子部门
+    #[serde(default)]
+    pub include_sub_depts: bool,
+    /// b644：custom 范围指定用户 ID（升序去重）
+    #[serde(default)]
+    pub shared_user_ids: Vec<i64>,
+    /// b644：custom 范围指定角色 ID（升序去重）
+    #[serde(default)]
+    pub shared_role_ids: Vec<i64>,
+    /// b644：共享订阅的分享者显示名快照（仅共享列表下发）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
+    /// b644：共享订阅的分享者用户 ID（仅共享列表下发；个人列表为 None）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_user_id: Option<i64>,
 }
 
 fn default_enabled() -> bool {
@@ -168,6 +226,21 @@ pub struct ExportSubscriptionSaveDto {
     /// 结果通知渠道（b643）：缺省/`null` = 更新时保留原配置、新建时为空；`[]` = 显式关闭
     #[serde(default)]
     pub notify_channels: Option<Vec<String>>,
+    /// b644：共享开关；省略=新建默认 false / 更新沿用原值
+    #[serde(default)]
+    pub shared: Option<bool>,
+    /// b644：共享范围；省略=沿用原范围（新建/原未共享默认 tenant）
+    #[serde(default)]
+    pub share_scope: Option<FilterSchemeShareScope>,
+    /// b644：department 范围是否含子部门；省略=沿用原值
+    #[serde(default)]
+    pub include_sub_depts: Option<bool>,
+    /// b644：custom 范围用户 ID；省略=沿用原列表
+    #[serde(default)]
+    pub shared_user_ids: Option<Vec<i64>>,
+    /// b644：custom 范围角色 ID；省略=沿用原列表
+    #[serde(default)]
+    pub shared_role_ids: Option<Vec<i64>>,
 }
 
 /// 手动「立即运行」结果（返回新任务 ID 与更新后的订阅状态）。
@@ -178,6 +251,16 @@ pub struct ExportSubscriptionRunVo {
     pub subscription: ExportSubscription,
 }
 
+/// b644：导出模板/订阅共享入参（与筛选方案同语义的 Option 覆盖模型）。
+#[derive(Debug, Clone, Default)]
+pub struct ExportShareInput {
+    pub shared: Option<bool>,
+    pub share_scope: Option<FilterSchemeShareScope>,
+    pub include_sub_depts: Option<bool>,
+    pub shared_user_ids: Option<Vec<i64>>,
+    pub shared_role_ids: Option<Vec<i64>>,
+}
+
 /// 已通过名称/定义校验的模板草稿（供 `SysUserPrefService` 落 extra 用）。
 #[derive(Debug, Clone)]
 pub struct ValidatedExportTemplate {
@@ -186,6 +269,7 @@ pub struct ValidatedExportTemplate {
     pub module: AsyncExportModule,
     pub filters: Value,
     pub fields: Option<Vec<String>>,
+    pub share: ExportShareInput,
 }
 
 /// 已通过名称/cron/定义校验的订阅草稿。
@@ -200,6 +284,7 @@ pub struct ValidatedExportSubscription {
     pub enabled: bool,
     /// 已归一的通知渠道；`None` = 沿用原配置（新建时为空）。
     pub notify_channels: Option<Vec<String>>,
+    pub share: ExportShareInput,
 }
 
 /// 一次订阅触发后需要回写的运行态字段。
@@ -446,6 +531,30 @@ pub async fn list_export_templates(
     state.user_pref_service.list_export_templates(user_id).await
 }
 
+/// b644：查询当前租户其他成员共享给调用者的导出模板（排除本人、失效分享人不下发）。
+pub async fn list_shared_export_templates(
+    state: &AppState,
+    operator: &Operator,
+) -> Result<Vec<ExportTemplate>, ServiceError> {
+    let user_id = operator.user_id_i64().map_err(service_err)?;
+    state
+        .user_pref_service
+        .list_shared_export_templates(user_id, operator.tenant_id())
+        .await
+}
+
+/// b644：自定义共享目标候选（复用筛选方案的租户用户/角色候选口径）。
+pub async fn list_export_preset_share_options(
+    state: &AppState,
+    operator: &Operator,
+) -> Result<crate::service::sys_user_pref_service::FilterSchemeShareOptionsVo, ServiceError> {
+    let user_id = operator.user_id_i64().map_err(service_err)?;
+    state
+        .user_pref_service
+        .list_filter_scheme_share_options(user_id, operator.tenant_id())
+        .await
+}
+
 /// 保存导出模板（按模块权限校验 + 字段白名单/筛选 DTO 校验 + 写闸合并写入 extra）。
 pub async fn save_export_template(
     state: &Arc<AppState>,
@@ -453,6 +562,13 @@ pub async fn save_export_template(
     dto: ExportTemplateSaveDto,
 ) -> Result<Vec<ExportTemplate>, ServiceError> {
     let user_id = operator.user_id_i64().map_err(service_err)?;
+    let share = ExportShareInput {
+        shared: dto.shared,
+        share_scope: dto.share_scope,
+        include_sub_depts: dto.include_sub_depts,
+        shared_user_ids: dto.shared_user_ids,
+        shared_role_ids: dto.shared_role_ids,
+    };
     let name = validate_preset_name(&dto.name)?;
     let id = match dto.id.as_deref() {
         Some(raw) => Some(validate_preset_id(raw)?),
@@ -473,12 +589,14 @@ pub async fn save_export_template(
         .save_export_template(
             user_id,
             operator.tenant_id(),
+            operator.username(),
             ValidatedExportTemplate {
                 id,
                 name,
                 module: dto.module,
                 filters,
                 fields,
+                share,
             },
         )
         .await
@@ -494,7 +612,12 @@ pub async fn delete_export_template(
     let template_id = validate_preset_id(template_id)?;
     state
         .user_pref_service
-        .delete_export_template(user_id, operator.tenant_id(), &template_id)
+        .delete_export_template(
+            user_id,
+            operator.tenant_id(),
+            operator.username(),
+            &template_id,
+        )
         .await
 }
 
@@ -510,6 +633,18 @@ pub async fn list_export_subscriptions(
         .await
 }
 
+/// b644：查询当前租户其他成员共享给调用者的导出订阅（排除本人、失效分享人不下发）。
+pub async fn list_shared_export_subscriptions(
+    state: &AppState,
+    operator: &Operator,
+) -> Result<Vec<ExportSubscription>, ServiceError> {
+    let user_id = operator.user_id_i64().map_err(service_err)?;
+    state
+        .user_pref_service
+        .list_shared_export_subscriptions(user_id, operator.tenant_id())
+        .await
+}
+
 /// 保存导出定时订阅（cron/定义/权限校验 + 写闸合并写入 extra）。
 pub async fn save_export_subscription(
     state: &Arc<AppState>,
@@ -517,6 +652,13 @@ pub async fn save_export_subscription(
     dto: ExportSubscriptionSaveDto,
 ) -> Result<Vec<ExportSubscription>, ServiceError> {
     let user_id = operator.user_id_i64().map_err(service_err)?;
+    let share = ExportShareInput {
+        shared: dto.shared,
+        share_scope: dto.share_scope,
+        include_sub_depts: dto.include_sub_depts,
+        shared_user_ids: dto.shared_user_ids,
+        shared_role_ids: dto.shared_role_ids,
+    };
     let name = validate_preset_name(&dto.name)?;
     let id = match dto.id.as_deref() {
         Some(raw) => Some(validate_preset_id(raw)?),
@@ -548,6 +690,7 @@ pub async fn save_export_subscription(
         .save_export_subscription(
             user_id,
             operator.tenant_id(),
+            operator.username(),
             ValidatedExportSubscription {
                 id,
                 name,
@@ -557,6 +700,7 @@ pub async fn save_export_subscription(
                 cron,
                 enabled: dto.enabled,
                 notify_channels,
+                share,
             },
         )
         .await
@@ -572,7 +716,7 @@ pub async fn delete_export_subscription(
     let sub_id = validate_preset_id(sub_id)?;
     state
         .user_pref_service
-        .delete_export_subscription(user_id, operator.tenant_id(), &sub_id)
+        .delete_export_subscription(user_id, operator.tenant_id(), operator.username(), &sub_id)
         .await
 }
 
@@ -1402,6 +1546,13 @@ mod tests {
             fields: Some(vec!["operId".into(), "title".into()]),
             created_at: 1,
             updated_at: 2,
+            shared: false,
+            share_scope: FilterSchemeShareScope::Tenant,
+            include_sub_depts: false,
+            shared_user_ids: Vec::new(),
+            shared_role_ids: Vec::new(),
+            owner_name: None,
+            owner_user_id: None,
         };
         let base = r#"{"tourSeenVersion":"1","future":{"x":1}}"#;
         let written =
@@ -1447,6 +1598,13 @@ mod tests {
             last_notify_status: Some("sent".into()),
             last_notify_error: None,
             last_notify_at: Some(3),
+            shared: false,
+            share_scope: FilterSchemeShareScope::Tenant,
+            include_sub_depts: false,
+            shared_user_ids: Vec::new(),
+            shared_role_ids: Vec::new(),
+            owner_name: None,
+            owner_user_id: None,
         };
         let written = extra_with_export_subscriptions(None, std::slice::from_ref(&sub)).unwrap();
         assert_eq!(extra_export_subscriptions(written.as_deref()), vec![sub]);
@@ -1469,6 +1627,42 @@ mod tests {
         assert_eq!(parsed[0].last_notify_status, None);
         assert_eq!(parsed[0].last_notify_error, None);
         assert_eq!(parsed[0].last_notify_at, None);
+        // b644：旧数据没有共享字段 → 默认私有、范围 tenant，不改变可见性。
+        assert!(!parsed[0].shared);
+        assert_eq!(parsed[0].share_scope, FilterSchemeShareScope::Tenant);
+        assert!(parsed[0].shared_user_ids.is_empty());
+        assert!(parsed[0].owner_name.is_none());
+        assert!(parsed[0].owner_user_id.is_none());
+    }
+
+    #[test]
+    fn b644_share_scope_unknown_and_missing_fall_back_to_tenant() {
+        let template = |scope: Option<&str>| {
+            let scope_part = scope
+                .map(|s| format!(r#","shareScope":"{s}""#))
+                .unwrap_or_default();
+            format!(
+                r#"{{"id":"et_s","name":"共享模板","module":"user","filters":{{}},"fields":null,"createdAt":1,"updatedAt":2,"shared":true{scope_part}}}"#
+            )
+        };
+        // 缺字段 / 未知值 / 非字符串都回退 Tenant；共享标记保留
+        for raw in [
+            template(None),
+            template(Some("bogus")),
+            template(Some("TENANT")),
+        ] {
+            let list = extra_export_templates(Some(&format!(r#"{{"exportTemplates":[{raw}]}}"#)));
+            assert_eq!(list.len(), 1, "脏范围不得拖垮模板: {raw}");
+            assert!(list[0].shared);
+            assert_eq!(list[0].share_scope, FilterSchemeShareScope::Tenant);
+        }
+        let parsed = extra_export_templates(Some(
+            r#"{"exportTemplates":[{"id":"et_d","name":"部门","module":"user","filters":{},"fields":null,"createdAt":1,"updatedAt":2,"shared":true,"shareScope":"department","includeSubDepts":true,"sharedUserIds":[7,7,8],"sharedRoleIds":[3]}]}"#,
+        ));
+        assert_eq!(parsed[0].share_scope, FilterSchemeShareScope::Department);
+        assert!(parsed[0].include_sub_depts);
+        assert_eq!(parsed[0].shared_user_ids, vec![7, 7, 8]);
+        assert_eq!(parsed[0].shared_role_ids, vec![3]);
     }
 
     #[test]

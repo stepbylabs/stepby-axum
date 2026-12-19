@@ -60,10 +60,19 @@ pub fn user_pref_routes() -> Router<Arc<AppState>> {
             axum::routing::put(sys_user_pref_handler::save_import_template_pref),
         )
         // b642：导出模板与定时导出订阅（仅当前登录用户本人；模块权限在服务层复核）
+        // b644：共享列表与自定义共享候选（仅登录，同租户可见性在服务层判定）
         .route(
             "/system/profile/export-templates",
             get(sys_user_pref_handler::list_export_templates)
                 .post(sys_user_pref_handler::save_export_template),
+        )
+        .route(
+            "/system/profile/export-templates/shared",
+            get(sys_user_pref_handler::list_shared_export_templates),
+        )
+        .route(
+            "/system/profile/export-presets/share-options",
+            get(sys_user_pref_handler::list_export_preset_share_options),
         )
         .route(
             "/system/profile/export-templates/{templateId}",
@@ -73,6 +82,10 @@ pub fn user_pref_routes() -> Router<Arc<AppState>> {
             "/system/profile/export-subscriptions",
             get(sys_user_pref_handler::list_export_subscriptions)
                 .post(sys_user_pref_handler::save_export_subscription),
+        )
+        .route(
+            "/system/profile/export-subscriptions/shared",
+            get(sys_user_pref_handler::list_shared_export_subscriptions),
         )
         .route(
             "/system/profile/export-subscriptions/{subId}",

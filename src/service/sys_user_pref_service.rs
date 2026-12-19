@@ -321,9 +321,9 @@ pub enum FilterSchemeShareScope {
     Custom,
 }
 
-/// 旧数据/未来枚举值兼容反序列化：缺失、非字符串或未知取值均回退 `Tenant`，
-/// 绝不让一个未知范围字段导致整条筛选方案被跳过。
-fn deserialize_filter_scheme_share_scope<'de, D>(
+/// 旧数据/未来枚举值兼容反序列化（b633 筛选方案 / b644 导出模板与订阅共用同一判据）：
+/// 缺失、非字符串或未知取值均回退 `Tenant`，绝不让一个未知范围字段导致整条记录被跳过。
+pub(crate) fn deserialize_share_scope<'de, D>(
     deserializer: D,
 ) -> Result<FilterSchemeShareScope, D::Error>
 where
@@ -354,7 +354,7 @@ pub struct SavedFilterScheme {
     #[serde(default)]
     pub shared: bool,
     /// b633：共享范围（仅 `shared == true` 时有意义；旧数据缺省按 tenant 兼容）
-    #[serde(default, deserialize_with = "deserialize_filter_scheme_share_scope")]
+    #[serde(default, deserialize_with = "deserialize_share_scope")]
     pub share_scope: FilterSchemeShareScope,
     /// b635：按部门共享时是否包含子部门（仅 department 范围有效；旧数据缺省 false）
     #[serde(default)]
@@ -632,15 +632,58 @@ impl SysUserPrefService {
     ) -> Result<Vec<SavedFilterScheme>, ServiceError> {
         let page_key = validate_filter_scheme_page_key(page_key)?;
         let rows = self.pref_repo.find_tenant_pref_extras(tenant_id).await?;
+        let visibility = self
+            .build_share_visibility_context(user_id, tenant_id, &rows)
+            .await?;
+        let mut out = Vec::new();
+        for (owner_id, extra) in rows {
+            if owner_id == user_id {
+                continue;
+            }
+            for mut item in extra_filter_schemes(extra.as_deref()) {
+                if !item.shared || item.page_key != page_key {
+                    continue;
+                }
+                if !visibility.is_visible(
+                    owner_id,
+                    item.share_scope,
+                    item.include_sub_depts,
+                    &item.shared_user_ids,
+                    &item.shared_role_ids,
+                ) {
+                    continue;
+                }
+                let owner_name = item.owner_name.as_deref().map(str::trim).unwrap_or("");
+                if owner_name.is_empty() {
+                    item.owner_name = Some(normalize_owner_label(""));
+                }
+                out.push(item);
+            }
+        }
+        sort_filter_schemes(&mut out);
+        out.truncate(MAX_SHARED_FILTER_SCHEMES);
+        Ok(out)
+    }
+
+    /// b644：构造共享可见性上下文（筛选方案与导出模板/订阅共用同一来源）。
+    ///
+    /// 一次性批量查候选分享人的存活部门、调用者祖先链与有效角色集合，避免逐条 N+1。
+    /// 已软删/跨租户分享人在 `owner_dept_map` 中缺键 ⇒ [`ShareVisibilityContext::is_visible`] 直接跳过。
+    async fn build_share_visibility_context(
+        &self,
+        user_id: i64,
+        tenant_id: i64,
+        rows: &[(i64, Option<String>)],
+    ) -> Result<ShareVisibilityContext, ServiceError> {
         let mut user_ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
         if !user_ids.contains(&user_id) {
             user_ids.push(user_id);
         }
-        let dept_map = self
+        let owner_dept_map = self
             .pref_repo
             .find_alive_user_dept_ids(tenant_id, &user_ids)
             .await?;
-        let caller_dept = dept_map.get(&user_id).copied().flatten();
+        let caller_dept = owner_dept_map.get(&user_id).copied().flatten();
         let caller_ancestors = match caller_dept {
             Some(dept) if dept > 0 => {
                 let mut map = self
@@ -655,47 +698,97 @@ impl SysUserPrefService {
             .pref_repo
             .find_alive_role_ids_for_user(tenant_id, user_id)
             .await?;
+        Ok(ShareVisibilityContext {
+            user_id,
+            caller_dept,
+            caller_ancestors,
+            caller_role_ids,
+            owner_dept_map,
+        })
+    }
+
+    /// b644：列出租户内其他成员共享给调用者的导出模板（按更新时间倒序，最多 50 条）。
+    pub async fn list_shared_export_templates(
+        &self,
+        user_id: i64,
+        tenant_id: i64,
+    ) -> Result<Vec<ExportTemplate>, ServiceError> {
+        let rows = self.pref_repo.find_tenant_pref_extras(tenant_id).await?;
+        let visibility = self
+            .build_share_visibility_context(user_id, tenant_id, &rows)
+            .await?;
         let mut out = Vec::new();
         for (owner_id, extra) in rows {
             if owner_id == user_id {
                 continue;
             }
-            // 分享人必须仍是本租户存活用户；已软删/不存在的分享人其历史共享不再下发
-            let Some(owner_dept) = dept_map.get(&owner_id).copied() else {
-                continue;
-            };
-            for mut item in extra_filter_schemes(extra.as_deref()) {
-                if !item.shared || item.page_key != page_key {
+            for mut item in extra_export_templates(extra.as_deref()) {
+                if !item.shared {
                     continue;
                 }
-                let visible = match item.share_scope {
-                    FilterSchemeShareScope::Tenant => true,
-                    FilterSchemeShareScope::Department => dept_within_owner_scope(
-                        caller_dept,
-                        caller_ancestors.as_deref(),
-                        owner_dept,
-                        item.include_sub_depts,
-                    ),
-                    FilterSchemeShareScope::Custom => {
-                        item.shared_user_ids.contains(&user_id)
-                            || item
-                                .shared_role_ids
-                                .iter()
-                                .any(|role_id| caller_role_ids.contains(role_id))
-                    }
-                };
-                if !visible {
+                if !visibility.is_visible(
+                    owner_id,
+                    item.share_scope,
+                    item.include_sub_depts,
+                    &item.shared_user_ids,
+                    &item.shared_role_ids,
+                ) {
                     continue;
                 }
                 let owner_name = item.owner_name.as_deref().map(str::trim).unwrap_or("");
-                if owner_name.is_empty() {
-                    item.owner_name =
-                        Some(crate::common::i18n::pick("团队成员", "Team member").to_string());
-                }
+                item.owner_name = Some(if owner_name.is_empty() {
+                    normalize_owner_label("")
+                } else {
+                    owner_name.to_string()
+                });
+                item.owner_user_id = Some(owner_id);
                 out.push(item);
             }
         }
-        sort_filter_schemes(&mut out);
+        sort_export_presets_by_updated(&mut out, |t| (t.updated_at, t.id.as_str()));
+        out.truncate(MAX_SHARED_FILTER_SCHEMES);
+        Ok(out)
+    }
+
+    /// b644：列出租户内其他成员共享给调用者的导出订阅（按更新时间倒序，最多 50 条）。
+    pub async fn list_shared_export_subscriptions(
+        &self,
+        user_id: i64,
+        tenant_id: i64,
+    ) -> Result<Vec<ExportSubscription>, ServiceError> {
+        let rows = self.pref_repo.find_tenant_pref_extras(tenant_id).await?;
+        let visibility = self
+            .build_share_visibility_context(user_id, tenant_id, &rows)
+            .await?;
+        let mut out = Vec::new();
+        for (owner_id, extra) in rows {
+            if owner_id == user_id {
+                continue;
+            }
+            for mut item in extra_export_subscriptions(extra.as_deref()) {
+                if !item.shared {
+                    continue;
+                }
+                if !visibility.is_visible(
+                    owner_id,
+                    item.share_scope,
+                    item.include_sub_depts,
+                    &item.shared_user_ids,
+                    &item.shared_role_ids,
+                ) {
+                    continue;
+                }
+                let owner_name = item.owner_name.as_deref().map(str::trim).unwrap_or("");
+                item.owner_name = Some(if owner_name.is_empty() {
+                    normalize_owner_label("")
+                } else {
+                    owner_name.to_string()
+                });
+                item.owner_user_id = Some(owner_id);
+                out.push(item);
+            }
+        }
+        sort_export_presets_by_updated(&mut out, |s| (s.updated_at, s.id.as_str()));
         out.truncate(MAX_SHARED_FILTER_SCHEMES);
         Ok(out)
     }
@@ -837,8 +930,21 @@ impl SysUserPrefService {
                     )));
                 }
 
-                let state = resolve_filter_scheme_share_state(
-                    before_scheme.as_ref(),
+                let state = resolve_share_state(
+                    before_scheme.as_ref().is_some_and(|s| s.shared),
+                    before_scheme
+                        .as_ref()
+                        .map(|s| s.share_scope)
+                        .unwrap_or_default(),
+                    before_scheme.as_ref().is_some_and(|s| s.include_sub_depts),
+                    before_scheme
+                        .as_ref()
+                        .map(|s| s.shared_user_ids.as_slice())
+                        .unwrap_or(&[]),
+                    before_scheme
+                        .as_ref()
+                        .map(|s| s.shared_role_ids.as_slice())
+                        .unwrap_or(&[]),
                     dto.shared,
                     dto.share_scope,
                     dto.include_sub_depts,
@@ -846,9 +952,7 @@ impl SysUserPrefService {
                     dto.shared_role_ids.as_deref(),
                     caller_dept,
                 )?;
-                let state = self
-                    .finalize_filter_scheme_share_state(user_id, tenant_id, state)
-                    .await?;
+                let state = self.finalize_share_state(user_id, tenant_id, state).await?;
 
                 let mut item = before_scheme.clone().unwrap_or_else(|| SavedFilterScheme {
                     id: format!("fs_{}", uuid::Uuid::new_v4().simple()),
@@ -1153,13 +1257,13 @@ impl SysUserPrefService {
         .await
     }
 
-    /// b635：校验并规范化自定义共享目标（剔除本人、去重、上限、跨租户/停用目标拒绝）。
-    async fn finalize_filter_scheme_share_state(
+    /// b644：校验并规范化自定义共享目标（筛选方案与导出模板/订阅共用唯一实现）。
+    async fn finalize_share_state(
         &self,
         user_id: i64,
         tenant_id: i64,
-        state: FilterSchemeShareState,
-    ) -> Result<FilterSchemeShareState, ServiceError> {
+        state: ShareState,
+    ) -> Result<ShareState, ServiceError> {
         if !state.shared || state.share_scope != FilterSchemeShareScope::Custom {
             return Ok(state);
         }
@@ -1215,7 +1319,7 @@ impl SysUserPrefService {
                 )));
             }
         }
-        Ok(FilterSchemeShareState {
+        Ok(ShareState {
             shared: true,
             share_scope: FilterSchemeShareScope::Custom,
             include_sub_depts: false,
@@ -1285,16 +1389,28 @@ impl SysUserPrefService {
     }
 
     /// 保存导出模板（写闸内读-改-写 extra；`id` 缺省按「同模块同名覆盖」）。
+    ///
+    /// b644：共享开关/范围/自定义 ACL 与筛选方案共用 `resolve_share_state` +
+    /// `finalize_share_state`；共享态变化或共享模板变更/删除在业务同事务写审计。
     pub async fn save_export_template(
         &self,
         user_id: i64,
         tenant_id: i64,
+        operator_name: &str,
         draft: ValidatedExportTemplate,
     ) -> Result<Vec<ExportTemplate>, ServiceError> {
         // 纵深防御：即便调用方跳过服务入口的校验，写闸前也统一 trim + 校验名称，
         // 避免「 同名 」与「同名」并存绕过覆盖判定。
         let mut draft = draft;
         draft.name = crate::service::export_preset_service::validate_preset_name(&draft.name)?;
+        let owner_label = normalize_owner_label(operator_name);
+        let caller_dept = self
+            .pref_repo
+            .find_alive_user_dept_ids(tenant_id, &[user_id])
+            .await?
+            .get(&user_id)
+            .copied()
+            .flatten();
         let key = crate::common::write_guard::user_pref_key(user_id);
         crate::common::write_guard::with_write_guard(
             &self.store,
@@ -1336,7 +1452,29 @@ impl SysUserPrefService {
                         max = crate::service::export_preset_service::MAX_EXPORT_TEMPLATES
                     )));
                 }
-                let item = ExportTemplate {
+                let share_state = resolve_share_state(
+                    previous.as_ref().is_some_and(|t| t.shared),
+                    previous.as_ref().map(|t| t.share_scope).unwrap_or_default(),
+                    previous.as_ref().is_some_and(|t| t.include_sub_depts),
+                    previous
+                        .as_ref()
+                        .map(|t| t.shared_user_ids.as_slice())
+                        .unwrap_or(&[]),
+                    previous
+                        .as_ref()
+                        .map(|t| t.shared_role_ids.as_slice())
+                        .unwrap_or(&[]),
+                    draft.share.shared,
+                    draft.share.share_scope,
+                    draft.share.include_sub_depts,
+                    draft.share.shared_user_ids.as_deref(),
+                    draft.share.shared_role_ids.as_deref(),
+                    caller_dept,
+                )?;
+                let share_state = self
+                    .finalize_share_state(user_id, tenant_id, share_state)
+                    .await?;
+                let mut item = ExportTemplate {
                     id: previous
                         .as_ref()
                         .map(|t| t.id.clone())
@@ -1347,14 +1485,49 @@ impl SysUserPrefService {
                     fields: draft.fields,
                     created_at: previous.as_ref().map(|t| t.created_at).unwrap_or(now),
                     updated_at: now,
+                    shared: false,
+                    share_scope: FilterSchemeShareScope::Tenant,
+                    include_sub_depts: false,
+                    shared_user_ids: Vec::new(),
+                    shared_role_ids: Vec::new(),
+                    owner_name: None,
+                    owner_user_id: None,
                 };
+                apply_export_template_share(&mut item, share_state, &owner_label);
+                let after_item = item.clone();
                 match existing_idx {
                     Some(i) => list[i] = item,
                     None => list.push(item),
                 }
                 let extra = extra_with_export_templates(base_extra.as_deref(), &list)?;
                 let model = pref_model_with_extra(existing.as_ref(), user_id, tenant_id, extra);
-                self.pref_repo.upsert(user_id, &model).await?;
+                let should_audit = previous.as_ref().is_some_and(|t| t.shared) || after_item.shared;
+                let txn = self.pref_repo.base().db().begin().await?;
+                self.pref_repo.upsert_conn(&txn, user_id, &model).await?;
+                if should_audit {
+                    let action = if previous.is_some() {
+                        ACTION_UPDATE
+                    } else {
+                        ACTION_INSERT
+                    };
+                    record_export_preset_audit(
+                        &txn,
+                        user_id,
+                        &owner_label,
+                        &after_item.id,
+                        action,
+                        previous
+                            .as_ref()
+                            .map(|t| export_template_audit_snapshot(tenant_id, user_id, t)),
+                        Some(export_template_audit_snapshot(
+                            tenant_id,
+                            user_id,
+                            &after_item,
+                        )),
+                    )
+                    .await?;
+                }
+                txn.commit().await?;
                 sort_export_presets_by_updated(&mut list, |t| (t.updated_at, t.id.as_str()));
                 Ok(list)
             },
@@ -1362,13 +1535,15 @@ impl SysUserPrefService {
         .await
     }
 
-    /// 删除导出模板（不存在 404）。
+    /// 删除导出模板（不存在 404）；b644：删除共享模板同事务写审计。
     pub async fn delete_export_template(
         &self,
         user_id: i64,
         tenant_id: i64,
+        operator_name: &str,
         template_id: &str,
     ) -> Result<Vec<ExportTemplate>, ServiceError> {
+        let owner_label = normalize_owner_label(operator_name);
         let key = crate::common::write_guard::user_pref_key(user_id);
         crate::common::write_guard::with_write_guard(
             &self.store,
@@ -1379,16 +1554,29 @@ impl SysUserPrefService {
                 let existing = self.pref_repo.find_by_user_id(user_id).await?;
                 let base_extra = existing.as_ref().and_then(|m| m.extra.clone());
                 let mut list = extra_export_templates(base_extra.as_deref());
-                let before = list.len();
-                list.retain(|t| t.id != template_id);
-                if list.len() == before {
+                let Some(idx) = list.iter().position(|t| t.id == template_id) else {
                     return Err(ServiceError::not_found(&crate::tr!(
                         "error.export_preset.template_not_found"
                     )));
-                }
+                };
+                let removed = list.remove(idx);
                 let extra = extra_with_export_templates(base_extra.as_deref(), &list)?;
                 let model = pref_model_with_extra(existing.as_ref(), user_id, tenant_id, extra);
-                self.pref_repo.upsert(user_id, &model).await?;
+                let txn = self.pref_repo.base().db().begin().await?;
+                self.pref_repo.upsert_conn(&txn, user_id, &model).await?;
+                if removed.shared {
+                    record_export_preset_audit(
+                        &txn,
+                        user_id,
+                        &owner_label,
+                        &removed.id,
+                        ACTION_DELETE,
+                        Some(export_template_audit_snapshot(tenant_id, user_id, &removed)),
+                        None,
+                    )
+                    .await?;
+                }
+                txn.commit().await?;
                 sort_export_presets_by_updated(&mut list, |t| (t.updated_at, t.id.as_str()));
                 Ok(list)
             },
@@ -1410,14 +1598,26 @@ impl SysUserPrefService {
     }
 
     /// 保存导出定时订阅（写闸内合并 extra；修改定义/cron 时失效旧的运行态信息）。
+    ///
+    /// b644：共享字段与筛选方案共用 `resolve_share_state` + `finalize_share_state`；
+    /// 共享态变化不触发运行态失效（仅定义/cron/通知配置变化才清对应运行态）。
     pub async fn save_export_subscription(
         &self,
         user_id: i64,
         tenant_id: i64,
+        operator_name: &str,
         draft: ValidatedExportSubscription,
     ) -> Result<Vec<ExportSubscription>, ServiceError> {
         let mut draft = draft;
         draft.name = crate::service::export_preset_service::validate_preset_name(&draft.name)?;
+        let owner_label = normalize_owner_label(operator_name);
+        let caller_dept = self
+            .pref_repo
+            .find_alive_user_dept_ids(tenant_id, &[user_id])
+            .await?
+            .get(&user_id)
+            .copied()
+            .flatten();
         let key = crate::common::write_guard::user_pref_key(user_id);
         crate::common::write_guard::with_write_guard(
             &self.store,
@@ -1480,7 +1680,29 @@ impl SysUserPrefService {
                     .map(|s| s.notify_channels != notify_channels)
                     .unwrap_or(false);
                 let keep_notify_runtime = keep_runtime.filter(|_| !notify_changed);
-                let item = ExportSubscription {
+                let share_state = resolve_share_state(
+                    previous.as_ref().is_some_and(|s| s.shared),
+                    previous.as_ref().map(|s| s.share_scope).unwrap_or_default(),
+                    previous.as_ref().is_some_and(|s| s.include_sub_depts),
+                    previous
+                        .as_ref()
+                        .map(|s| s.shared_user_ids.as_slice())
+                        .unwrap_or(&[]),
+                    previous
+                        .as_ref()
+                        .map(|s| s.shared_role_ids.as_slice())
+                        .unwrap_or(&[]),
+                    draft.share.shared,
+                    draft.share.share_scope,
+                    draft.share.include_sub_depts,
+                    draft.share.shared_user_ids.as_deref(),
+                    draft.share.shared_role_ids.as_deref(),
+                    caller_dept,
+                )?;
+                let share_state = self
+                    .finalize_share_state(user_id, tenant_id, share_state)
+                    .await?;
+                let mut item = ExportSubscription {
                     id: previous
                         .as_ref()
                         .map(|s| s.id.clone())
@@ -1504,14 +1726,49 @@ impl SysUserPrefService {
                     last_notify_error: keep_notify_runtime
                         .and_then(|s| s.last_notify_error.clone()),
                     last_notify_at: keep_notify_runtime.and_then(|s| s.last_notify_at),
+                    shared: false,
+                    share_scope: FilterSchemeShareScope::Tenant,
+                    include_sub_depts: false,
+                    shared_user_ids: Vec::new(),
+                    shared_role_ids: Vec::new(),
+                    owner_name: None,
+                    owner_user_id: None,
                 };
+                apply_export_subscription_share(&mut item, share_state, &owner_label);
+                let after_item = item.clone();
                 match existing_idx {
                     Some(i) => list[i] = item,
                     None => list.push(item),
                 }
                 let extra = extra_with_export_subscriptions(base_extra.as_deref(), &list)?;
                 let model = pref_model_with_extra(existing.as_ref(), user_id, tenant_id, extra);
-                self.pref_repo.upsert(user_id, &model).await?;
+                let should_audit = previous.as_ref().is_some_and(|s| s.shared) || after_item.shared;
+                let txn = self.pref_repo.base().db().begin().await?;
+                self.pref_repo.upsert_conn(&txn, user_id, &model).await?;
+                if should_audit {
+                    let action = if previous.is_some() {
+                        ACTION_UPDATE
+                    } else {
+                        ACTION_INSERT
+                    };
+                    record_export_preset_audit(
+                        &txn,
+                        user_id,
+                        &owner_label,
+                        &after_item.id,
+                        action,
+                        previous
+                            .as_ref()
+                            .map(|s| export_subscription_audit_snapshot(tenant_id, user_id, s)),
+                        Some(export_subscription_audit_snapshot(
+                            tenant_id,
+                            user_id,
+                            &after_item,
+                        )),
+                    )
+                    .await?;
+                }
+                txn.commit().await?;
                 sort_export_presets_by_updated(&mut list, |s| (s.updated_at, s.id.as_str()));
                 Ok(list)
             },
@@ -1519,13 +1776,15 @@ impl SysUserPrefService {
         .await
     }
 
-    /// 删除导出定时订阅（不存在 404）。
+    /// 删除导出定时订阅（不存在 404）；b644：删除共享订阅同事务写审计。
     pub async fn delete_export_subscription(
         &self,
         user_id: i64,
         tenant_id: i64,
+        operator_name: &str,
         sub_id: &str,
     ) -> Result<Vec<ExportSubscription>, ServiceError> {
+        let owner_label = normalize_owner_label(operator_name);
         let key = crate::common::write_guard::user_pref_key(user_id);
         crate::common::write_guard::with_write_guard(
             &self.store,
@@ -1536,16 +1795,31 @@ impl SysUserPrefService {
                 let existing = self.pref_repo.find_by_user_id(user_id).await?;
                 let base_extra = existing.as_ref().and_then(|m| m.extra.clone());
                 let mut list = extra_export_subscriptions(base_extra.as_deref());
-                let before = list.len();
-                list.retain(|s| s.id != sub_id);
-                if list.len() == before {
+                let Some(idx) = list.iter().position(|s| s.id == sub_id) else {
                     return Err(ServiceError::not_found(&crate::tr!(
                         "error.export_preset.subscription_not_found"
                     )));
-                }
+                };
+                let removed = list.remove(idx);
                 let extra = extra_with_export_subscriptions(base_extra.as_deref(), &list)?;
                 let model = pref_model_with_extra(existing.as_ref(), user_id, tenant_id, extra);
-                self.pref_repo.upsert(user_id, &model).await?;
+                let txn = self.pref_repo.base().db().begin().await?;
+                self.pref_repo.upsert_conn(&txn, user_id, &model).await?;
+                if removed.shared {
+                    record_export_preset_audit(
+                        &txn,
+                        user_id,
+                        &owner_label,
+                        &removed.id,
+                        ACTION_DELETE,
+                        Some(export_subscription_audit_snapshot(
+                            tenant_id, user_id, &removed,
+                        )),
+                        None,
+                    )
+                    .await?;
+                }
+                txn.commit().await?;
                 sort_export_presets_by_updated(&mut list, |s| (s.updated_at, s.id.as_str()));
                 Ok(list)
             },
@@ -1712,7 +1986,7 @@ fn same_positive_dept(a: Option<i64>, b: Option<i64>) -> bool {
 
 /// b635：筛选方案共享状态（解析结果，校验前中间态）。
 #[derive(Debug, Clone, PartialEq)]
-struct FilterSchemeShareState {
+struct ShareState {
     shared: bool,
     share_scope: FilterSchemeShareScope,
     include_sub_depts: bool,
@@ -1727,6 +2001,74 @@ fn normalize_owner_label(name: &str) -> String {
         crate::common::i18n::pick("团队成员", "Team member").to_string()
     } else {
         trimmed.chars().take(64).collect()
+    }
+}
+
+/// b644：共享可见性上下文（筛选方案与导出模板/订阅共用，构建一次供批量列表复用）。
+struct ShareVisibilityContext {
+    user_id: i64,
+    caller_dept: Option<i64>,
+    caller_ancestors: Option<String>,
+    caller_role_ids: std::collections::HashSet<i64>,
+    /// 键存在 = 同租户存活用户（值可为 None 表示未分配部门）；缺键 = 已软删/停用/跨租户。
+    owner_dept_map: std::collections::HashMap<i64, Option<i64>>,
+}
+
+impl ShareVisibilityContext {
+    fn is_visible(
+        &self,
+        owner_id: i64,
+        scope: FilterSchemeShareScope,
+        include_sub_depts: bool,
+        shared_user_ids: &[i64],
+        shared_role_ids: &[i64],
+    ) -> bool {
+        let Some(owner_dept) = self.owner_dept_map.get(&owner_id).copied() else {
+            // 分享人必须仍是本租户存活用户；已软删/不存在的分享人其历史共享不再下发
+            return false;
+        };
+        shared_target_visible(
+            scope,
+            include_sub_depts,
+            shared_user_ids,
+            shared_role_ids,
+            self.user_id,
+            self.caller_dept,
+            self.caller_ancestors.as_deref(),
+            &self.caller_role_ids,
+            owner_dept,
+        )
+    }
+}
+
+/// b644：共享范围可见性唯一判据（纯函数）。
+///
+/// - Tenant：同租户全部存活成员可见；
+/// - Department：调用者部门在分享人部门内（`include_sub_depts` 时按祖先链覆盖子部门）；
+/// - Custom：显式指定用户包含调用者，或其有效角色集合命中指定角色。
+#[allow(clippy::too_many_arguments)]
+fn shared_target_visible(
+    scope: FilterSchemeShareScope,
+    include_sub_depts: bool,
+    shared_user_ids: &[i64],
+    shared_role_ids: &[i64],
+    caller_user_id: i64,
+    caller_dept: Option<i64>,
+    caller_ancestors: Option<&str>,
+    caller_role_ids: &std::collections::HashSet<i64>,
+    owner_dept: Option<i64>,
+) -> bool {
+    match scope {
+        FilterSchemeShareScope::Tenant => true,
+        FilterSchemeShareScope::Department => {
+            dept_within_owner_scope(caller_dept, caller_ancestors, owner_dept, include_sub_depts)
+        }
+        FilterSchemeShareScope::Custom => {
+            shared_user_ids.contains(&caller_user_id)
+                || shared_role_ids
+                    .iter()
+                    .any(|role_id| caller_role_ids.contains(role_id))
+        }
     }
 }
 
@@ -1771,27 +2113,31 @@ fn dept_within_owner_scope(
     })
 }
 
-/// b635：解析筛选方案的最终共享状态（纯函数，不查库）。
+/// b644：解析共享最终状态（筛选方案与导出模板/订阅共用唯一判据，纯函数不查库）。
 ///
-/// - `shared` 省略时沿用原值（新建默认 false）；
-/// - 未共享时范围归一为 `tenant`、清空子部门与自定义列表；
-/// - 已共享时范围省略则沿用原共享范围（新建/原未共享默认 tenant）；
+/// - `shared` 省略沿用原值（新建默认 false）；未共享时范围归一 tenant 并清空子部门/自定义列表；
+/// - 已共享时范围省略沿用原共享范围（新建/原未共享默认 tenant）；
 /// - department 要求当前账号关联有效部门（dept_id > 0），否则 400；
-/// - department 子部门开关省略时沿用原值（原非 department / 原未共享默认 false）；
-/// - custom 用户/角色列表省略时仅在原为 custom 时沿用，否则为空，随后由
-///   [`SysUserPrefService::finalize_filter_scheme_share_state`] 校验目标合法性与非空。
-fn resolve_filter_scheme_share_state(
-    existing: Option<&SavedFilterScheme>,
+/// - department 子部门开关省略沿用原值（原非 department / 原未共享默认 false）；
+/// - custom 列表仅在原共享且原范围同为 custom 时沿用，随后由
+///   [`SysUserPrefService::finalize_share_state`] 校验目标合法性与非空。
+#[allow(clippy::too_many_arguments)]
+fn resolve_share_state(
+    existing_shared: bool,
+    existing_scope: FilterSchemeShareScope,
+    existing_include_sub_depts: bool,
+    existing_user_ids: &[i64],
+    existing_role_ids: &[i64],
     dto_shared: Option<bool>,
     dto_scope: Option<FilterSchemeShareScope>,
     dto_include_sub_depts: Option<bool>,
     dto_user_ids: Option<&[i64]>,
     dto_role_ids: Option<&[i64]>,
     caller_dept: Option<i64>,
-) -> Result<FilterSchemeShareState, ServiceError> {
-    let shared = dto_shared.unwrap_or_else(|| existing.is_some_and(|s| s.shared));
+) -> Result<ShareState, ServiceError> {
+    let shared = dto_shared.unwrap_or(existing_shared);
     if !shared {
-        return Ok(FilterSchemeShareState {
+        return Ok(ShareState {
             shared: false,
             share_scope: FilterSchemeShareScope::Tenant,
             include_sub_depts: false,
@@ -1799,19 +2145,21 @@ fn resolve_filter_scheme_share_state(
             shared_role_ids: Vec::new(),
         });
     }
-    let existing_shared = existing.filter(|s| s.shared);
-    let fallback_scope = existing_shared.map(|s| s.share_scope).unwrap_or_default();
+    let fallback_scope = if existing_shared {
+        existing_scope
+    } else {
+        FilterSchemeShareScope::default()
+    };
     let scope = dto_scope.unwrap_or(fallback_scope);
     if scope == FilterSchemeShareScope::Department && !caller_dept.is_some_and(|d| d > 0) {
         return Err(ServiceError::bad_request(crate::common::i18n::pick(
-            "当前账号未关联部门，无法按部门共享筛选方案",
-            "Your account has no department and cannot share filter schemes by department",
+            "当前账号未关联部门，无法按部门共享",
+            "Your account has no department and cannot share by department",
         )));
     }
-    let existing_same_scope = existing_shared.filter(|s| s.share_scope == scope);
+    let existing_same_scope = existing_shared && existing_scope == scope;
     let include_sub_depts = if scope == FilterSchemeShareScope::Department {
-        dto_include_sub_depts
-            .unwrap_or_else(|| existing_same_scope.is_some_and(|s| s.include_sub_depts))
+        dto_include_sub_depts.unwrap_or(existing_same_scope && existing_include_sub_depts)
     } else {
         false
     };
@@ -1819,21 +2167,25 @@ fn resolve_filter_scheme_share_state(
     let mut shared_role_ids = Vec::new();
     if scope == FilterSchemeShareScope::Custom {
         shared_user_ids = dto_user_ids.map(|v| v.to_vec()).unwrap_or_else(|| {
-            existing_same_scope
-                .map(|s| s.shared_user_ids.clone())
-                .unwrap_or_default()
+            if existing_same_scope {
+                existing_user_ids.to_vec()
+            } else {
+                Vec::new()
+            }
         });
         shared_role_ids = dto_role_ids.map(|v| v.to_vec()).unwrap_or_else(|| {
-            existing_same_scope
-                .map(|s| s.shared_role_ids.clone())
-                .unwrap_or_default()
+            if existing_same_scope {
+                existing_role_ids.to_vec()
+            } else {
+                Vec::new()
+            }
         });
         shared_user_ids.sort_unstable();
         shared_user_ids.dedup();
         shared_role_ids.sort_unstable();
         shared_role_ids.dedup();
     }
-    Ok(FilterSchemeShareState {
+    Ok(ShareState {
         shared: true,
         share_scope: scope,
         include_sub_depts,
@@ -1845,7 +2197,7 @@ fn resolve_filter_scheme_share_state(
 /// b635：把校验后的共享状态写回方案字段并同步 owner_name 快照。
 fn apply_filter_scheme_share_state(
     item: &mut SavedFilterScheme,
-    state: FilterSchemeShareState,
+    state: ShareState,
     owner_label: &str,
 ) {
     item.shared = state.shared;
@@ -1901,6 +2253,111 @@ async fn record_filter_scheme_audit<C: ConnectionTrait>(
         conn,
         "sys_user_pref",
         scheme_id,
+        action,
+        before_value,
+        after_value,
+        (operator_id, operator_name.to_string()),
+    )
+    .await?;
+    Ok(())
+}
+
+/// b644：把校验后的共享状态写回导出模板并同步 owner_name 快照。
+fn apply_export_template_share(item: &mut ExportTemplate, state: ShareState, owner_label: &str) {
+    item.shared = state.shared;
+    item.share_scope = state.share_scope;
+    item.include_sub_depts = state.shared && state.include_sub_depts;
+    item.shared_user_ids = state.shared_user_ids;
+    item.shared_role_ids = state.shared_role_ids;
+    item.owner_name = state.shared.then(|| owner_label.to_string());
+    item.owner_user_id = None;
+}
+
+/// b644：把校验后的共享状态写回导出订阅并同步 owner_name 快照。
+fn apply_export_subscription_share(
+    item: &mut ExportSubscription,
+    state: ShareState,
+    owner_label: &str,
+) {
+    item.shared = state.shared;
+    item.share_scope = state.share_scope;
+    item.include_sub_depts = state.shared && state.include_sub_depts;
+    item.shared_user_ids = state.shared_user_ids;
+    item.shared_role_ids = state.shared_role_ids;
+    item.owner_name = state.shared.then(|| owner_label.to_string());
+    item.owner_user_id = None;
+}
+
+/// b644：导出模板共享审计快照（`tenantId` 供 `record_change` 提取归属租户）。
+fn export_template_audit_snapshot(
+    tenant_id: i64,
+    owner_user_id: i64,
+    item: &ExportTemplate,
+) -> Value {
+    serde_json::json!({
+        "tenantId": tenant_id,
+        "ownerUserId": owner_user_id,
+        "kind": "exportTemplate",
+        "id": item.id,
+        "name": item.name,
+        "module": item.module.code(),
+        "filters": item.filters,
+        "fields": item.fields,
+        "shared": item.shared,
+        "shareScope": item.share_scope,
+        "includeSubDepts": item.include_sub_depts,
+        "sharedUserIds": item.shared_user_ids,
+        "sharedRoleIds": item.shared_role_ids,
+        "ownerName": item.owner_name,
+        "updatedAt": item.updated_at,
+    })
+}
+
+/// b644：导出订阅共享审计快照（不含易失运行态，只记影响可见范围与执行口径的字段）。
+fn export_subscription_audit_snapshot(
+    tenant_id: i64,
+    owner_user_id: i64,
+    item: &ExportSubscription,
+) -> Value {
+    serde_json::json!({
+        "tenantId": tenant_id,
+        "ownerUserId": owner_user_id,
+        "kind": "exportSubscription",
+        "id": item.id,
+        "name": item.name,
+        "module": item.module.code(),
+        "filters": item.filters,
+        "fields": item.fields,
+        "cron": item.cron,
+        "enabled": item.enabled,
+        "notifyChannels": item.notify_channels,
+        "shared": item.shared,
+        "shareScope": item.share_scope,
+        "includeSubDepts": item.include_sub_depts,
+        "sharedUserIds": item.shared_user_ids,
+        "sharedRoleIds": item.shared_role_ids,
+        "ownerName": item.owner_name,
+        "updatedAt": item.updated_at,
+    })
+}
+
+/// b644：在调用方事务连接内写一条导出模板/订阅共享审计流水。
+///
+/// 表名用承载存储 `sys_user_pref`，行主键使用模板/订阅 id（`et_*` / `es_*`），
+/// 与筛选方案共享审计同表同操作人口径；私有模板/订阅的日常改动不留痕。
+async fn record_export_preset_audit<C: ConnectionTrait>(
+    conn: &C,
+    operator_id: i64,
+    operator_name: &str,
+    preset_id: &str,
+    action: &str,
+    before_value: Option<Value>,
+    after_value: Option<Value>,
+) -> Result<(), ServiceError> {
+    record_change(
+        conn,
+        "sys_user_pref",
+        preset_id,
         action,
         before_value,
         after_value,
@@ -4250,7 +4707,8 @@ mod tests {
     async fn export_templates_and_subscriptions_crud_merge_and_record_run() {
         use crate::service::async_export_service::AsyncExportModule;
         use crate::service::export_preset_service::{
-            ExportSubscriptionRunUpdate, ValidatedExportSubscription, ValidatedExportTemplate,
+            ExportShareInput, ExportSubscriptionRunUpdate, ValidatedExportSubscription,
+            ValidatedExportTemplate,
         };
 
         let db = crate::repository::test_support::migrated_db()
@@ -4282,12 +4740,14 @@ mod tests {
             .save_export_template(
                 uid,
                 1,
+                "tester",
                 ValidatedExportTemplate {
                     id: None,
                     name: "日志模板".into(),
                     module: AsyncExportModule::OperLog,
                     filters: serde_json::json!({"status": "0"}),
                     fields: Some(vec!["operId".into(), "title".into()]),
+                    share: ExportShareInput::default(),
                 },
             )
             .await
@@ -4301,12 +4761,14 @@ mod tests {
             .save_export_template(
                 uid,
                 1,
+                "tester",
                 ValidatedExportTemplate {
                     id: None,
                     name: " 日志模板 ".into(),
                     module: AsyncExportModule::OperLog,
                     filters: serde_json::json!({"operName": "alice"}),
                     fields: Some(vec!["title".into()]),
+                    share: ExportShareInput::default(),
                 },
             )
             .await
@@ -4321,19 +4783,21 @@ mod tests {
             .save_export_template(
                 uid,
                 1,
+                "tester",
                 ValidatedExportTemplate {
                     id: Some("et_missing".into()),
                     name: "x".into(),
                     module: AsyncExportModule::OperLog,
                     filters: serde_json::json!({}),
                     fields: None,
+                    share: ExportShareInput::default(),
                 },
             )
             .await
             .expect_err("不存在的 id 应 404");
         assert_eq!(err.code, 404);
         let err = svc
-            .delete_export_template(uid, 1, "et_missing")
+            .delete_export_template(uid, 1, "tester", "et_missing")
             .await
             .expect_err("删除不存在模板应 404");
         assert_eq!(err.code, 404);
@@ -4343,6 +4807,7 @@ mod tests {
             .save_export_subscription(
                 uid,
                 1,
+                "tester",
                 ValidatedExportSubscription {
                     id: None,
                     name: "每日用户".into(),
@@ -4352,6 +4817,7 @@ mod tests {
                     cron: "0 0 9 * * *".into(),
                     enabled: true,
                     notify_channels: Some(vec!["site".into()]),
+                    share: ExportShareInput::default(),
                 },
             )
             .await
@@ -4418,6 +4884,7 @@ mod tests {
             .save_export_subscription(
                 uid,
                 1,
+                "tester",
                 ValidatedExportSubscription {
                     id: Some(sid.clone()),
                     name: "每日用户-改".into(),
@@ -4427,6 +4894,7 @@ mod tests {
                     cron: "0 0 9 * * *".into(),
                     enabled: false,
                     notify_channels: None,
+                    share: ExportShareInput::default(),
                 },
             )
             .await
@@ -4445,6 +4913,7 @@ mod tests {
             .save_export_subscription(
                 uid,
                 1,
+                "tester",
                 ValidatedExportSubscription {
                     id: Some(sid.clone()),
                     name: "每日用户-改".into(),
@@ -4454,6 +4923,7 @@ mod tests {
                     cron: "0 0 9 * * *".into(),
                     enabled: false,
                     notify_channels: Some(vec!["email".into(), "site".into()]),
+                    share: ExportShareInput::default(),
                 },
             )
             .await
@@ -4470,6 +4940,7 @@ mod tests {
             .save_export_subscription(
                 uid,
                 1,
+                "tester",
                 ValidatedExportSubscription {
                     id: Some(sid.clone()),
                     name: "每日用户-改".into(),
@@ -4479,6 +4950,7 @@ mod tests {
                     cron: "0 0 10 * * *".into(),
                     enabled: true,
                     notify_channels: None,
+                    share: ExportShareInput::default(),
                 },
             )
             .await
@@ -4540,12 +5012,12 @@ mod tests {
         assert!(extra.contains("exportSubscriptions"));
 
         let left = svc
-            .delete_export_template(uid, 1, &tid)
+            .delete_export_template(uid, 1, "tester", &tid)
             .await
             .expect("删除模板");
         assert!(left.is_empty());
         let left = svc
-            .delete_export_subscription(uid, 1, &sid)
+            .delete_export_subscription(uid, 1, "tester", &sid)
             .await
             .expect("删除订阅");
         assert!(left.is_empty());
@@ -4558,5 +5030,317 @@ mod tests {
         assert!(extra.contains("tourSeenVersion"));
         assert!(!extra.contains("exportTemplates"));
         assert!(!extra.contains("exportSubscriptions"));
+    }
+
+    /// b644：导出模板/订阅共享范围（tenant/department+子部门/custom ACL）、失效目标拒绝、
+    /// 共享列表归属隔离与共享变更/删除审计（与筛选方案共用同一判据）。
+    #[tokio::test]
+    async fn b644_shared_export_presets_visibility_audit_and_unshare() {
+        use crate::service::async_export_service::AsyncExportModule;
+        use crate::service::export_preset_service::ExportShareInput;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移测试库");
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysUserPrefService::new(db.clone(), store);
+        let tenant = 7_i64;
+        let root_dept = 9_644_100_i64;
+        let child_dept = 9_644_101_i64;
+        let other_dept = 9_644_200_i64;
+        let alice = 9_644_001_i64;
+        let bob = 9_644_002_i64;
+        let carol = 9_644_003_i64;
+        let dave = 9_644_004_i64;
+        let eve = 9_644_005_i64;
+        let other_tenant_user = 9_644_006_i64;
+        let role_ok = 9_644_301_i64;
+        insert_test_dept(&db, root_dept, tenant, Some(0), Some("0"), "根").await;
+        insert_test_dept(
+            &db,
+            child_dept,
+            tenant,
+            Some(root_dept),
+            Some(&format!("0,{root_dept}")),
+            "子部门",
+        )
+        .await;
+        insert_test_dept(&db, other_dept, tenant, Some(0), Some("0"), "其它").await;
+        insert_test_user(&db, alice, "alice", tenant, Some(root_dept)).await;
+        insert_test_user(&db, bob, "bob", tenant, Some(root_dept)).await;
+        insert_test_user(&db, carol, "carol", tenant, Some(child_dept)).await;
+        insert_test_user(&db, dave, "dave", tenant, Some(child_dept)).await;
+        insert_test_user(&db, eve, "eve", tenant, Some(other_dept)).await;
+        insert_test_user(&db, other_tenant_user, "other", 8, Some(root_dept)).await;
+        insert_test_role(&db, role_ok, tenant, "auditor", "0").await;
+        insert_test_user_role(&db, dave, role_ok).await;
+
+        // 1) 租户级共享模板：同租户成员可见、本人共享列表排除、跨租户不可见。
+        let created = svc
+            .save_export_template(
+                alice,
+                tenant,
+                "alice",
+                ValidatedExportTemplate {
+                    id: None,
+                    name: "共享模板".into(),
+                    module: AsyncExportModule::OperLog,
+                    filters: serde_json::json!({"status": "0"}),
+                    fields: Some(vec!["title".into()]),
+                    share: ExportShareInput {
+                        shared: Some(true),
+                        share_scope: Some(FilterSchemeShareScope::Tenant),
+                        ..ExportShareInput::default()
+                    },
+                },
+            )
+            .await
+            .expect("保存租户共享模板");
+        let tid = created[0].id.clone();
+        assert!(created[0].shared);
+        assert_eq!(created[0].share_scope, FilterSchemeShareScope::Tenant);
+        assert_eq!(created[0].owner_name.as_deref(), Some("alice"));
+        assert!(created[0].owner_user_id.is_none());
+        let bob_view = svc
+            .list_shared_export_templates(bob, tenant)
+            .await
+            .expect("bob 查共享模板");
+        assert_eq!(bob_view.len(), 1);
+        assert_eq!(bob_view[0].id, tid);
+        assert_eq!(bob_view[0].owner_name.as_deref(), Some("alice"));
+        assert_eq!(bob_view[0].owner_user_id, Some(alice));
+        assert!(
+            svc.list_shared_export_templates(alice, tenant)
+                .await
+                .expect("本人共享列表")
+                .is_empty()
+        );
+        assert!(
+            svc.list_shared_export_templates(other_tenant_user, 8)
+                .await
+                .expect("跨租户共享列表")
+                .is_empty()
+        );
+
+        // 2) 部门范围 + 子部门继承：同部门 bob/子部门 carol 可见，其它部门 eve 不可见。
+        svc.save_export_template(
+            alice,
+            tenant,
+            "alice",
+            ValidatedExportTemplate {
+                id: Some(tid.clone()),
+                name: "共享模板".into(),
+                module: AsyncExportModule::OperLog,
+                filters: serde_json::json!({"status": "0"}),
+                fields: Some(vec!["title".into()]),
+                share: ExportShareInput {
+                    shared: None,
+                    share_scope: Some(FilterSchemeShareScope::Department),
+                    include_sub_depts: Some(true),
+                    ..ExportShareInput::default()
+                },
+            },
+        )
+        .await
+        .expect("切部门共享");
+        assert_eq!(
+            svc.list_shared_export_templates(bob, tenant)
+                .await
+                .expect("bob")
+                .len(),
+            1
+        );
+        assert_eq!(
+            svc.list_shared_export_templates(carol, tenant)
+                .await
+                .expect("carol 子部门")
+                .len(),
+            1
+        );
+        assert!(
+            svc.list_shared_export_templates(eve, tenant)
+                .await
+                .expect("eve 跨部门")
+                .is_empty()
+        );
+
+        // 3) 自定义 ACL：指定用户 bob + 角色成员 dave 可见；本人 ID 自动剔除、重复去重。
+        let custom_saved = svc
+            .save_export_template(
+                alice,
+                tenant,
+                "alice",
+                ValidatedExportTemplate {
+                    id: Some(tid.clone()),
+                    name: "共享模板".into(),
+                    module: AsyncExportModule::OperLog,
+                    filters: serde_json::json!({"status": "0"}),
+                    fields: Some(vec!["title".into()]),
+                    share: ExportShareInput {
+                        shared: Some(true),
+                        share_scope: Some(FilterSchemeShareScope::Custom),
+                        include_sub_depts: Some(true),
+                        shared_user_ids: Some(vec![alice, bob, bob]),
+                        shared_role_ids: Some(vec![role_ok, role_ok]),
+                    },
+                },
+            )
+            .await
+            .expect("切自定义共享");
+        assert!(!custom_saved[0].include_sub_depts);
+        assert_eq!(custom_saved[0].shared_user_ids, vec![bob]);
+        assert_eq!(custom_saved[0].shared_role_ids, vec![role_ok]);
+        assert_eq!(
+            svc.list_shared_export_templates(bob, tenant)
+                .await
+                .expect("bob custom")
+                .len(),
+            1
+        );
+        assert_eq!(
+            svc.list_shared_export_templates(dave, tenant)
+                .await
+                .expect("dave 角色成员")
+                .len(),
+            1
+        );
+        assert!(
+            svc.list_shared_export_templates(carol, tenant)
+                .await
+                .expect("carol 未授权")
+                .is_empty()
+        );
+
+        // 非法自定义目标（空目标/跨租户用户）必须 400，且不改写已保存的共享配置。
+        // 显式传入空角色列表，避免省略字段沿用上一条自定义共享的角色授权。
+        for (users, roles) in [
+            (Some(vec![]), Some(vec![])),
+            (Some(vec![other_tenant_user]), Some(vec![])),
+        ] {
+            let err = svc
+                .save_export_template(
+                    alice,
+                    tenant,
+                    "alice",
+                    ValidatedExportTemplate {
+                        id: Some(tid.clone()),
+                        name: "共享模板".into(),
+                        module: AsyncExportModule::OperLog,
+                        filters: serde_json::json!({"status": "0"}),
+                        fields: Some(vec!["title".into()]),
+                        share: ExportShareInput {
+                            shared: Some(true),
+                            share_scope: Some(FilterSchemeShareScope::Custom),
+                            shared_user_ids: users,
+                            shared_role_ids: roles,
+                            ..ExportShareInput::default()
+                        },
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, 400, "非法共享目标必须 400");
+        }
+        assert_eq!(
+            svc.list_shared_export_templates(bob, tenant)
+                .await
+                .expect("失败保存后仍保持原共享")
+                .len(),
+            1
+        );
+
+        // 4) 订阅同样支持共享列表与归属隔离（不同范围独立判定）。
+        let sub_created = svc
+            .save_export_subscription(
+                alice,
+                tenant,
+                "alice",
+                ValidatedExportSubscription {
+                    id: None,
+                    name: "共享订阅".into(),
+                    module: AsyncExportModule::User,
+                    filters: serde_json::json!({"status": "0"}),
+                    fields: None,
+                    cron: "0 0 9 * * *".into(),
+                    enabled: true,
+                    notify_channels: None,
+                    share: ExportShareInput {
+                        shared: Some(true),
+                        share_scope: Some(FilterSchemeShareScope::Custom),
+                        shared_user_ids: Some(vec![bob]),
+                        shared_role_ids: Some(vec![]),
+                        ..ExportShareInput::default()
+                    },
+                },
+            )
+            .await
+            .expect("保存共享订阅");
+        let sid = sub_created[0].id.clone();
+        let bob_subs = svc
+            .list_shared_export_subscriptions(bob, tenant)
+            .await
+            .expect("bob 查共享订阅");
+        assert_eq!(bob_subs.len(), 1);
+        assert_eq!(bob_subs[0].id, sid);
+        assert_eq!(bob_subs[0].owner_user_id, Some(alice));
+        assert_eq!(bob_subs[0].owner_name.as_deref(), Some("alice"));
+        assert!(bob_subs[0].shared);
+        assert!(
+            svc.list_shared_export_subscriptions(carol, tenant)
+                .await
+                .expect("carol 未授权订阅")
+                .is_empty()
+        );
+        assert!(
+            svc.list_shared_export_subscriptions(alice, tenant)
+                .await
+                .expect("本人共享订阅")
+                .is_empty()
+        );
+
+        // 5) 审计：模板 4 条（INSERT + 2 UPDATE + 非法失败不落痕）；共享删除追加 DELETE。
+        let tpl_audits = filter_scheme_audit_rows(&db, &tid).await;
+        assert_eq!(tpl_audits.len(), 3, "共享模板保存/改范围审计条数");
+        assert_eq!(tpl_audits[0].action, ACTION_INSERT);
+        assert_eq!(tpl_audits[1].action, ACTION_UPDATE);
+        assert_eq!(tpl_audits[2].action, ACTION_UPDATE);
+        let before_after: Value = serde_json::from_str(
+            tpl_audits[2]
+                .after_data
+                .as_deref()
+                .expect("更新审计含 after"),
+        )
+        .expect("快照为合法 JSON");
+        assert_eq!(before_after["shareScope"], "custom");
+        assert_eq!(before_after["sharedUserIds"][0], bob);
+
+        let _ = svc
+            .delete_export_template(alice, tenant, "alice", &tid)
+            .await
+            .expect("删除共享模板");
+        let del_audits = filter_scheme_audit_rows(&db, &tid).await;
+        assert_eq!(del_audits.len(), 4);
+        assert_eq!(del_audits[3].action, ACTION_DELETE);
+        assert!(
+            svc.list_shared_export_templates(bob, tenant)
+                .await
+                .expect("删除后不可见")
+                .is_empty()
+        );
+
+        let _ = svc
+            .delete_export_subscription(alice, tenant, "alice", &sid)
+            .await
+            .expect("删除共享订阅");
+        let sub_audits = filter_scheme_audit_rows(&db, &sid).await;
+        assert_eq!(sub_audits.len(), 2, "订阅 INSERT + DELETE 审计");
+        assert_eq!(sub_audits[1].action, ACTION_DELETE);
+        assert!(
+            svc.list_shared_export_subscriptions(bob, tenant)
+                .await
+                .expect("删除订阅后不可见")
+                .is_empty()
+        );
     }
 }

@@ -297,6 +297,47 @@ pub async fn list_export_templates(
     Ok(AjaxResult::success(list))
 }
 
+/// GET /system/profile/export-templates/shared — 查询同租户其他成员共享的导出模板（b644）
+#[utoipa::path(
+    get,
+    path = "/system/profile/export-templates/shared",
+    responses(
+        (status = 200, description = "共享导出模板列表", body = AjaxResult<Vec<ExportTemplate>>),
+        (status = 401, description = "未授权"),
+    ),
+    tag = "system-user"
+)]
+pub async fn list_shared_export_templates(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+) -> Result<AjaxResult<Vec<ExportTemplate>>, AppError> {
+    let list =
+        crate::service::export_preset_service::list_shared_export_templates(&state, &operator)
+            .await?;
+    Ok(AjaxResult::success(list))
+}
+
+/// GET /system/profile/export-presets/share-options — 查询导出预设自定义共享候选用户/角色（b644）
+#[utoipa::path(
+    get,
+    path = "/system/profile/export-presets/share-options",
+    responses(
+        (status = 200, description = "自定义共享目标候选（同租户启用用户/角色）", body = AjaxResult<crate::service::sys_user_pref_service::FilterSchemeShareOptionsVo>),
+        (status = 401, description = "未授权"),
+    ),
+    tag = "system-user"
+)]
+pub async fn list_export_preset_share_options(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+) -> Result<AjaxResult<crate::service::sys_user_pref_service::FilterSchemeShareOptionsVo>, AppError>
+{
+    let vo =
+        crate::service::export_preset_service::list_export_preset_share_options(&state, &operator)
+            .await?;
+    Ok(AjaxResult::success(vo))
+}
+
 /// POST /system/profile/export-templates — 保存/覆盖当前用户导出模板（b642）
 #[utoipa::path(
     post,
@@ -364,6 +405,26 @@ pub async fn list_export_subscriptions(
 ) -> Result<AjaxResult<Vec<ExportSubscription>>, AppError> {
     let list =
         crate::service::export_preset_service::list_export_subscriptions(&state, &operator).await?;
+    Ok(AjaxResult::success(list))
+}
+
+/// GET /system/profile/export-subscriptions/shared — 查询同租户其他成员共享的导出订阅（b644）
+#[utoipa::path(
+    get,
+    path = "/system/profile/export-subscriptions/shared",
+    responses(
+        (status = 200, description = "共享导出定时订阅列表", body = AjaxResult<Vec<ExportSubscription>>),
+        (status = 401, description = "未授权"),
+    ),
+    tag = "system-user"
+)]
+pub async fn list_shared_export_subscriptions(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+) -> Result<AjaxResult<Vec<ExportSubscription>>, AppError> {
+    let list =
+        crate::service::export_preset_service::list_shared_export_subscriptions(&state, &operator)
+            .await?;
     Ok(AjaxResult::success(list))
 }
 

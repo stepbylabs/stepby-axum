@@ -1223,9 +1223,12 @@ pub(crate) fn is_login_only_path(method: &str, path: &str) -> bool {
             | ("GET", "/system/profile/import-template-prefs")
             | ("PUT", "/system/profile/import-template-prefs/{module}")
             | ("GET", "/system/profile/export-templates")
+            | ("GET", "/system/profile/export-templates/shared")
             | ("POST", "/system/profile/export-templates")
             | ("DELETE", "/system/profile/export-templates/{templateId}")
+            | ("GET", "/system/profile/export-presets/share-options")
             | ("GET", "/system/profile/export-subscriptions")
+            | ("GET", "/system/profile/export-subscriptions/shared")
             | ("POST", "/system/profile/export-subscriptions")
             | ("DELETE", "/system/profile/export-subscriptions/{subId}")
             | ("POST", "/system/profile/export-subscriptions/{subId}/run")
@@ -1386,9 +1389,13 @@ mod tests {
             "/monitor/pat/list",
             "/sso/consent",
             // b642：个人导出模板/定时订阅（触发按账号全权 RBAC 复核，会绕过 PAT scope）
+            // b644：共享列表与共享候选同样走 `/system/profile/export-` 前缀阻断
             "/system/profile/export-templates",
+            "/system/profile/export-templates/shared",
             "/system/profile/export-templates/et_1",
+            "/system/profile/export-presets/share-options",
             "/system/profile/export-subscriptions",
+            "/system/profile/export-subscriptions/shared",
             "/system/profile/export-subscriptions/es_1/run",
         ] {
             assert!(
@@ -2214,9 +2221,12 @@ mod tests {
         // b642：导出模板/定时订阅为本人自助配置（模块权限由 service 复核），仅需登录
         for (method, path) in [
             ("GET", "/system/profile/export-templates"),
+            ("GET", "/system/profile/export-templates/shared"),
             ("POST", "/system/profile/export-templates"),
             ("DELETE", "/system/profile/export-templates/{templateId}"),
+            ("GET", "/system/profile/export-presets/share-options"),
             ("GET", "/system/profile/export-subscriptions"),
+            ("GET", "/system/profile/export-subscriptions/shared"),
             ("POST", "/system/profile/export-subscriptions"),
             ("DELETE", "/system/profile/export-subscriptions/{subId}"),
             ("POST", "/system/profile/export-subscriptions/{subId}/run"),
