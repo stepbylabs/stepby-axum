@@ -1,7 +1,7 @@
 //! sys_task 实体定义（任务进度中心表）
 //!
 //! 取值以 [`crate::service::sys_task_service::TASK_TYPES`] 为准（b148 起**写入侧强校验**）：
-//! - task_type: `operlog_export`=操作日志导出 / `replay`=录制回放 / `async_export`=通用异步大导出（b632）/ `other`=其他
+//! - task_type: `operlog_export`=操作日志导出 / `replay`=录制回放 / `async_export`=通用异步大导出（b632）/ `async_import`=通用异步导入（b636）/ `other`=其他
 //! - status:    `pending`=等待 / `running`=运行中 / `success`=成功 / `failed`=失败
 //!
 //! 为什么不在这里再列一遍类型：这张表的旧注释写的是 export/import/backup/other，
@@ -24,7 +24,7 @@ pub struct Model {
     pub tenant_id: i64,
     #[sea_orm(primary_key)]
     pub task_id: i64,
-    /// 任务类型（export/import/backup/other）
+    /// 任务类型（取值以 `TASK_TYPES` 为准：operlog_export/replay/async_export/async_import/other）
     pub task_type: String,
     /// 任务名称
     pub task_name: String,

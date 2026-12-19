@@ -123,7 +123,13 @@ const TASK_SORTABLE_COLUMNS: &[(&str, TaskColumn)] = &[
 /// `operlog_export` 与 `replay`，**注释与代码完全对不上**，照着注释写新代码必然造出第三种写法。
 ///
 /// 新增类型要同时改三处：本常量、前端 `task.form.taskType*` 的筛选项、实体注释。
-pub const TASK_TYPES: &[&str] = &["operlog_export", "replay", "async_export", "other"];
+pub const TASK_TYPES: &[&str] = &[
+    "operlog_export",
+    "replay",
+    "async_export",
+    "async_import",
+    "other",
+];
 
 /// 由**域内回收器**负责孤儿收敛的任务类型（b418）。
 ///

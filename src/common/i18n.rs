@@ -522,6 +522,7 @@ pub const VALIDATION_FIELD_LABELS: &[(&str, &str, &str)] = &[
     ("tour_seen_version", "引导版本", "Tour Version"),
     ("order_num", "排序", "Sort Order"),
     ("order_nums", "排序数组", "Sort Orders"),
+    ("file_names", "文件列表", "File Names"),
 ];
 
 /// 按 DTO 字段名取**用户可读**的字段标签（按当前 locale）。

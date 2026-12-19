@@ -257,6 +257,10 @@ struct SwaggerAssets;
         crate::handler::sys_task_handler::remove,
         crate::handler::sys_task_handler::submit_async_export,
         crate::handler::sys_task_handler::download_async_export,
+        crate::handler::async_import_handler::template,
+        crate::handler::async_import_handler::precheck,
+        crate::handler::async_import_handler::submit,
+        crate::handler::async_import_handler::download_report,
         // ==================== 消息中心（W-16 批量补齐）====================
         crate::handler::sys_msg_handler::channel_list,
         crate::handler::sys_msg_handler::channel_info,
@@ -618,6 +622,11 @@ struct SwaggerAssets;
             crate::service::async_export_service::AsyncExportModule,
             crate::service::async_export_service::AsyncExportSubmitDto,
             crate::service::async_export_service::AsyncExportSubmitVo,
+            // ==================== 通用异步导入（b636）====================
+            crate::service::async_import_service::AsyncImportModule,
+            crate::service::async_import_service::AsyncImportPrecheckVo,
+            crate::service::async_import_service::AsyncImportSubmitVo,
+            crate::service::sys_user_service::ImportErrorItem,
             // ==================== 监控增强（告警规则）====================
             crate::entity::sys_alert_rule::Model,
             crate::service::sys_alert_service::AlertRuleQueryDto,
@@ -1053,6 +1062,11 @@ mod tests {
             // sys_task_handler（通用异步大导出 b632）
             "/system/async-task/submit",
             "/system/async-task/{taskId}/download",
+            // async_import_handler（通用异步导入 b636）
+            "/system/async-import/{module}/template",
+            "/system/async-import/{module}/precheck",
+            "/system/async-import/{module}/submit",
+            "/system/async-import/report/{taskId}",
             // sys_webhook_event_handler（集成开放域：WebHook 事件目录）
             "/system/webhook/event/list",
             "/system/webhook/{id}/test-send",

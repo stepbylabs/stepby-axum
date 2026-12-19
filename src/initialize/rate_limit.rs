@@ -138,6 +138,30 @@ pub const SENSITIVE_LIMIT_TIERS: &[(&str, i32, f64, &str)] = &[
         "异步导出产物下载（b632 数据外带面：产物含全量操作/登录日志或变更留痕，独立限流并出站审计）",
     ),
     (
+        "/system/async-import/report/{taskId}",
+        10,
+        0.1,
+        "异步导入失败行报告下载（b636 数据外带面：含原始用户行字段，独立限流并出站审计）",
+    ),
+    (
+        "/system/async-import/{module}/template",
+        20,
+        1.0,
+        "异步导入模板下载（b636：模块权限校验后返回 xlsx 模板）",
+    ),
+    (
+        "/system/async-import/{module}/precheck",
+        20,
+        0.5,
+        "异步导入结构预检（b636：解析/校验重资源入口，配合 HeavyEntry::UserImport 并发闸）",
+    ),
+    (
+        "/system/async-import/{module}/submit",
+        5,
+        0.1,
+        "异步导入任务提交（b636：重资源 + 权限发放面，与同步用户导入同档位）",
+    ),
+    (
         "/system/tenant/restore/{tenantId}",
         5,
         0.05,

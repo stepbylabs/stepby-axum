@@ -3,6 +3,7 @@
 /// API 出口契约总锁（批七十四 轮 27）：错误契约 / 用户表列投影 / 绝对路径折叠单源
 #[cfg(test)]
 pub mod api_contract_guard;
+pub mod async_import_handler;
 pub mod auth_handler;
 pub mod common_handler;
 pub mod common_search_handler;

@@ -392,6 +392,18 @@ error:
     async_export_download_forbidden: Only the task creator can download this export file
     async_export_file_missing: The export file no longer exists (expired, cleaned up or deleted)
     async_export_aborted_terminal: The task has ended (cancelled or reclaimed); export output was not written
+    async_export_timeout: Async export timed out (aborted and marked failed)
+    async_import_forbidden: You do not have import permission for this module
+    async_import_module_unsupported: "Unsupported async import module: %{module}"
+    async_import_file_too_large: "Import file exceeds size limit (%{max} bytes)"
+    async_import_empty: The import file has no data rows (header only or blank rows)
+    async_import_input_missing: The uploaded source file no longer exists (expired or deleted)
+    async_import_not_success: The task has not completed successfully; no failure report is available yet
+    async_import_not_found: Async import task does not exist
+    async_import_download_forbidden: Only the task creator can download this failure report
+    async_import_file_missing: The failure report no longer exists (expired, cleaned up or deleted)
+    async_import_aborted_terminal: The task has ended (cancelled or reclaimed); report was not written
+    async_import_timeout: Async import timed out (aborted and marked failed)
   gen:
     time_format: Invalid time format
     int_default: Integer default value is not a valid number
@@ -931,6 +943,9 @@ msg:
     no_match: No matching cache
     key_not_found: Cache key does not exist
     cleared: "Cleared successfully, deleted %{count} keys"
+  import:
+    async_task_user: "User Data Import"
+    async_result: "Imported %{success} rows, %{failed} rows failed"
   export:
     progress: "Exported %{count} rows"
     oper_log_task: "Operation log export"
@@ -1014,12 +1029,14 @@ excel:
     config: Configuration
     user: User Data
     user_import: User Import
+    user_import_failures: User Import Failures
     role: Role Data
     dict_type: Dict Type
     dict_data: Dict Data
     oper_log: Operation Log
     post: Post Data
     logininfor: Login Log
+    audit_change: Change Audit
     job: Scheduled Tasks
     job_log: Job Log
     rate_limit: Rate Limit

@@ -21,7 +21,7 @@
 use crate::common::extract::LenientForm;
 use axum::Json;
 use axum::extract::{ConnectInfo, Multipart, Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::HeaderMap;
 use axum::response::Response;
 use garde::Validate;
 use serde::{Deserialize, Serialize};
@@ -32,7 +32,7 @@ use utoipa::{IntoParams, ToSchema};
 use crate::common::ValidatedJson;
 
 use crate::common::constants::MAX_BATCH_DELETE_SIZE;
-use crate::common::excel::{ImportColumn, build_import_template_bytes, export_to_excel};
+use crate::common::excel::{MAX_IMPORT_SIZE, export_to_excel};
 use crate::common::{AjaxResult, AppError, ServiceError, TableDataInfo, TreeSelectVo};
 use crate::entity::sys_post::Model as SysPostModel;
 use crate::entity::sys_role::Model as SysRoleModel;
@@ -45,9 +45,6 @@ use crate::service::sys_user_service::{
 use crate::service::user_erasure_service::UserErasureReport;
 use crate::state::AppState;
 use crate::utils::parse_id_list;
-
-/// 导入文件大小上限（5 MB，足够承载数百行用户数据）
-const MAX_IMPORT_SIZE: usize = 5 * 1024 * 1024;
 
 // ==================== 辅助 DTO ====================
 
@@ -245,63 +242,13 @@ pub struct ImportQuery {
 )]
 pub async fn import_template(State(state): State<Arc<AppState>>) -> Result<Response, AppError> {
     let locale_zh = crate::common::i18n::is_zh();
-    // 示例值随界面语言变化（b361）：英文界面下给 "Male"/"Enabled"，否则用户会照抄中文示例、
-    // 或在英文语境下填 "Male" 却被旧解析落成"未知性别 + 启用"（静默错值）。
-    let columns = [
-        ImportColumn {
-            header: ("登录名称", "Login Name"),
-            sample: "zhangsan",
-            width: 18.0,
-        },
-        ImportColumn {
-            header: ("用户姓名", "Nickname"),
-            sample: if locale_zh { "张三" } else { "Zhang San" },
-            width: 14.0,
-        },
-        ImportColumn {
-            header: ("部门名称", "Department"),
-            sample: if locale_zh { "研发部" } else { "R&D" },
-            width: 16.0,
-        },
-        ImportColumn {
-            header: ("手机号码", "Phone"),
-            sample: "13800138000",
-            width: 18.0,
-        },
-        ImportColumn {
-            header: ("邮箱", "Email"),
-            sample: "zhangsan@example.com",
-            width: 26.0,
-        },
-        ImportColumn {
-            header: ("性别", "Gender"),
-            sample: if locale_zh { "男" } else { "Male" },
-            width: 10.0,
-        },
-        ImportColumn {
-            header: ("状态", "Status"),
-            sample: if locale_zh { "正常" } else { "Enabled" },
-            width: 10.0,
-        },
-    ];
-    let bytes =
-        build_import_template_bytes(&crate::tr!("excel.sheet.user_import"), &columns, locale_zh)?;
+    // 模板列定义单一事实源：同步模板端点与异步导入模板端点共用（b636）。
+    let bytes = crate::service::sys_user_service::build_user_import_template(locale_zh)?;
     let _ = state;
-    let mut response = Response::new(bytes.into());
-    *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        ),
-    );
-    // b365：下载响应头对（导入模板的保存名此前只有 Content-Disposition，SPA 读不到）
-    crate::common::http_download::apply_download_headers(
-        response.headers_mut(),
+    crate::service::async_import_service::build_xlsx_download_response(
+        bytes,
         "user_import_template.xlsx",
-        "user_import_template.xlsx",
-    );
-    Ok(response)
+    )
 }
 
 /// 批量导入的初始口令兜底值（与迁移种子 `sys.user.initPassword` 的播种值一致，

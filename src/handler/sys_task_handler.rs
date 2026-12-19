@@ -26,6 +26,7 @@ use crate::middleware::Operator;
 use crate::service::async_export_service::{
     self, ASYNC_EXPORT_TASK_TYPE, AsyncExportSubmitDto, AsyncExportSubmitVo,
 };
+use crate::service::async_import_service::{self, ASYNC_IMPORT_TASK_TYPE};
 use crate::service::sys_task_service::TaskQueryDto;
 use crate::state::AppState;
 use crate::utils::ip::extract_client_ip;
@@ -118,15 +119,18 @@ pub async fn remove(
         )));
     }
 
-    // b632：删除任务行前先抄出异步导出任务，删除成功后一并清掉存储里的产物，
+    // b632/b636：删除任务行前先抄出异步导出/导入任务，删除成功后一并清掉存储里的产物/原件/报告，
     // 避免大文件孤儿；读取失败（不存在）不提前报错，仍由 delete_tasks 维持原有 404 语义。
     let scope = crate::common::tenant::tenant_scope(operator.tenant_id());
     let mut export_tasks = Vec::new();
+    let mut import_tasks = Vec::new();
     for id in &ids {
-        if let Ok(task) = state.task_service.get_task_by_id(*id, scope).await
-            && task.task_type == ASYNC_EXPORT_TASK_TYPE
-        {
-            export_tasks.push(task);
+        if let Ok(task) = state.task_service.get_task_by_id(*id, scope).await {
+            if task.task_type == ASYNC_EXPORT_TASK_TYPE {
+                export_tasks.push(task);
+            } else if task.task_type == ASYNC_IMPORT_TASK_TYPE {
+                import_tasks.push(task);
+            }
         }
     }
 
@@ -136,6 +140,9 @@ pub async fn remove(
         .await?;
     if !export_tasks.is_empty() {
         async_export_service::cleanup_job_files(&state, &export_tasks).await;
+    }
+    if !import_tasks.is_empty() {
+        async_import_service::cleanup_job_files(&state, &import_tasks).await;
     }
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.delete")))
 }

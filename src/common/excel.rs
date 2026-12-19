@@ -122,6 +122,11 @@ fn import_cell_to_string(d: &calamine::Data) -> String {
 /// 可以塞进几十万行，先解析成 `Vec<Vec<String>>` 再逐行入事务是纯内存/锁放大，
 /// 且租户配额行会在整个事务期间被 `lock_exclusive` 占住。超限在**读取阶段**就失败，
 /// 错误文案给出上限，调用方据此拆分文件。
+/// 导入文件大小上限（5 MiB）：同步用户导入与通用异步导入共用同一口径。
+pub const MAX_IMPORT_SIZE: usize = 5 * 1024 * 1024;
+
+/// 行数硬顶（b225）：上传字节上限封不住行数——短字符串行可以塞进几十万行，
+/// 解析成 `Vec<Vec<String>>` 再逐行入事务是纯内存/锁放大。
 pub const MAX_IMPORT_ROWS: usize = 10_000;
 
 /// 导入 xlsx 的列跨度硬顶（含稀疏空洞；模板仅 7 列，256 列已足够宽松）。

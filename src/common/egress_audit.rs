@@ -42,16 +42,19 @@ pub enum EgressKind {
     AiHistoryExport,
     /// 异步大导出产物下载（b632：任务产物可能是全量操作/登录日志或变更留痕）。
     AsyncExportDownload,
+    /// 通用异步导入失败行报告下载（b636）
+    AsyncImportReport,
 }
 
 impl EgressKind {
     /// 全部成员（接线反查与限流对账都以本表为采集面）。
-    pub const ALL: [EgressKind; 5] = [
+    pub const ALL: [EgressKind; 6] = [
         EgressKind::BackupDownload,
         EgressKind::OperLogArchive,
         EgressKind::AuditChangeExport,
         EgressKind::AiHistoryExport,
         EgressKind::AsyncExportDownload,
+        EgressKind::AsyncImportReport,
     ];
 
     /// axum 路由模板（与限流档位、`MatchedPath` 同口径）。
@@ -62,6 +65,7 @@ impl EgressKind {
             EgressKind::AuditChangeExport => "/system/audit-change/export",
             EgressKind::AiHistoryExport => "/system/ai/history/admin/export",
             EgressKind::AsyncExportDownload => "/system/async-task/{taskId}/download",
+            EgressKind::AsyncImportReport => "/system/async-import/report/{taskId}",
         }
     }
 
@@ -76,6 +80,9 @@ impl EgressKind {
             EgressKind::AiHistoryExport => ("src/ai/handler.rs", "export_admin_history"),
             EgressKind::AsyncExportDownload => {
                 ("src/handler/sys_task_handler.rs", "download_async_export")
+            }
+            EgressKind::AsyncImportReport => {
+                ("src/handler/async_import_handler.rs", "download_report")
             }
         }
     }
@@ -349,6 +356,8 @@ mod tests {
         assert!(routes.contains("/system/audit-change/export"));
         assert!(routes.contains("/system/ai/history/admin/export"));
         assert!(routes.contains("/system/async-task/{taskId}/download"));
+        // b636：异步导入失败行报告下载
+        assert!(routes.contains("/system/async-import/report/{taskId}"));
     }
 
     /// 每条外带路由都必须有独立限流档（与 `initialize::rate_limit` 的反向锁互补：

@@ -2816,37 +2816,66 @@ async fn cleanup_expired_logs_inner(
     let rec_run_repo = crate::repository::op_recording::OpRecordingRepository::new(db.clone());
     let task_repo = crate::repository::sys_task::SysTaskRepository::new(db.clone());
     let cutoff = crate::common::datetime::cutoff_days_ago(retention_days);
-    // b632：异步大导出产物文件随任务行保留期一起清理（删行前先删存储对象）。
+    // b632/b636：异步导出/导入文件随任务行保留期一起清理（删行前先删存储对象）。
     // 存储后端在清理轮由 `storage_for_archive` 按同一套存储配置构造；None 时跳过
     // （不阻断既有任务行清理，只记录在失败摘要由运维排查存储配置）。
     if let Some(storage) = archive_storage.as_ref() {
-        match task_repo
-            .find_finished_by_type_before(
+        let cleanup_targets = [
+            (
                 crate::service::async_export_service::ASYNC_EXPORT_TASK_TYPE,
-                cutoff,
-            )
-            .await
-        {
-            Ok(export_tasks) => {
-                for t in &export_tasks {
-                    crate::service::async_export_service::delete_job_files_with_storage(
-                        storage.as_ref(),
-                        t.task_id,
-                        t.tenant_id,
-                    )
-                    .await;
+                "异步导出产物",
+            ),
+            (
+                crate::service::async_import_service::ASYNC_IMPORT_TASK_TYPE,
+                "异步导入文件",
+            ),
+        ];
+        for (task_type, label) in cleanup_targets {
+            match task_repo
+                .find_finished_by_type_before(task_type, cutoff)
+                .await
+            {
+                Ok(tasks) => {
+                    for t in &tasks {
+                        if task_type == crate::service::async_export_service::ASYNC_EXPORT_TASK_TYPE
+                        {
+                            crate::service::async_export_service::delete_job_files_with_storage(
+                                storage.as_ref(),
+                                t.task_id,
+                                t.tenant_id,
+                            )
+                            .await;
+                        } else {
+                            crate::service::async_import_service::delete_job_files_with_storage(
+                                storage.as_ref(),
+                                t.task_id,
+                                t.tenant_id,
+                            )
+                            .await;
+                        }
+                    }
+                    if !tasks.is_empty() {
+                        tracing::info!(
+                            "cleanup_expired_logs: 清理{} {} 个（保留 {} 天）",
+                            label,
+                            tasks.len(),
+                            retention_days
+                        );
+                    }
                 }
-                if !export_tasks.is_empty() {
-                    tracing::info!(
-                        "cleanup_expired_logs: 清理异步导出产物文件 {} 个（保留 {} 天）",
-                        export_tasks.len(),
-                        retention_days
-                    );
+                Err(e) => {
+                    // 标签字面量保留在此处（而非只从循环变量拼出）：形状锁按源码点名
+                    // "异步导出产物: "，动态 label 会让锁看不见失败类别；异步导入同臂登记。
+                    let tag = if task_type
+                        == crate::service::async_export_service::ASYNC_EXPORT_TASK_TYPE
+                    {
+                        "异步导出产物: "
+                    } else {
+                        "异步导入文件: "
+                    };
+                    tracing::error!("cleanup_expired_logs: 查询待清理{}失败: {}", label, e);
+                    failures.push(format!("{tag}{e}"));
                 }
-            }
-            Err(e) => {
-                tracing::error!("cleanup_expired_logs: 查询待清理异步导出任务失败: {}", e);
-                failures.push(format!("异步导出产物: {e}"));
             }
         }
     }
@@ -3223,6 +3252,12 @@ mod tests {
         assert!(
             body.contains("异步导出产物: "),
             "异步导出产物清理失败必须登记失败标签（否则部分文件清不掉会被洗成'本轮全成功'）"
+        );
+        // b636：异步导入文件与异步导出共用同一保留期清理臂（仍计 1 处 push，不改变臂数），
+        // 其失败标签同样必须留在源码里，否则导入原件/报告清不掉会被洗成“本轮全成功”。
+        assert!(
+            body.contains("异步导入文件: "),
+            "异步导入文件清理失败必须登记失败标签（否则部分文件清不掉会被洗成'本轮全成功'）"
         );
         let export_cleanup_at = body
             .find("find_finished_by_type_before(")

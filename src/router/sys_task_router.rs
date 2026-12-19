@@ -8,7 +8,7 @@ use axum::Router;
 use axum::routing::{get, post};
 use std::sync::Arc;
 
-use crate::handler::sys_task_handler;
+use crate::handler::{async_import_handler, sys_task_handler};
 use crate::state::AppState;
 
 /// 任务进度路由
@@ -36,5 +36,25 @@ pub fn task_routes() -> Router<Arc<AppState>> {
         .route(
             "/system/async-task/{taskId}/download",
             get(sys_task_handler::download_async_export),
+        )
+        // b636：通用异步导入（模板 / 结构预检 / 后台任务提交 / 失败行报告下载）。
+        // 不注册 `/export` 端点，不会被同步导出 precheck 误拦；提交/预检内部自取
+        // HeavyEntry::UserImport 闸。报告下载是 GET 外带面，独立限流档 +
+        // EgressKind::AsyncImportReport 出站审计。
+        .route(
+            "/system/async-import/{module}/template",
+            post(async_import_handler::template),
+        )
+        .route(
+            "/system/async-import/{module}/precheck",
+            post(async_import_handler::precheck),
+        )
+        .route(
+            "/system/async-import/{module}/submit",
+            post(async_import_handler::submit),
+        )
+        .route(
+            "/system/async-import/report/{taskId}",
+            get(async_import_handler::download_report),
         )
 }

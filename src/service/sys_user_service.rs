@@ -348,6 +348,139 @@ pub struct ImportResultVo {
     pub error_list: Vec<ImportErrorItem>,
 }
 
+/// 异步导入提交前的结构预检结果（b636）。
+///
+/// 预检只做文件解析 + 纯行级校验 + 批内重复（登录名/邮箱），不触库、不落任何数据；
+/// 数据库冲突（部门不存在、邮箱占用、角色越权等）在真正导入时由同一套
+/// [`SysUserService::import_users`] 校验并以失败行报告呈现。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportPrecheckVo {
+    /// 文件内的数据行数（不含表头与空行）
+    pub total_rows: u32,
+    /// 结构校验通过、可进入导入阶段的行数
+    pub valid_rows: u32,
+    /// 结构校验失败的行数
+    pub invalid_rows: u32,
+    /// 失败行明细（按物理行号升序）
+    pub error_list: Vec<ImportErrorItem>,
+}
+
+/// 用户导入模板（同步模板端点与异步导入模板端点共用同一份列定义）。
+///
+/// 示例值随界面语言变化（b361）：英文界面下给 "Male"/"Enabled"，避免照抄中文示例
+/// 或在英文语境下填 "Male" 却被旧解析落成"未知性别 + 启用"。
+pub fn build_user_import_template(locale_zh: bool) -> Result<Vec<u8>, crate::common::AppError> {
+    use crate::common::excel::{ImportColumn, build_import_template_bytes};
+    let columns = [
+        ImportColumn {
+            header: ("登录名称", "Login Name"),
+            sample: "zhangsan",
+            width: 18.0,
+        },
+        ImportColumn {
+            header: ("用户姓名", "Nickname"),
+            sample: if locale_zh { "张三" } else { "Zhang San" },
+            width: 14.0,
+        },
+        ImportColumn {
+            header: ("部门名称", "Department"),
+            sample: if locale_zh { "研发部" } else { "R&D" },
+            width: 16.0,
+        },
+        ImportColumn {
+            header: ("手机号码", "Phone"),
+            sample: "13800138000",
+            width: 18.0,
+        },
+        ImportColumn {
+            header: ("邮箱", "Email"),
+            sample: "zhangsan@example.com",
+            width: 26.0,
+        },
+        ImportColumn {
+            header: ("性别", "Gender"),
+            sample: if locale_zh { "男" } else { "Male" },
+            width: 10.0,
+        },
+        ImportColumn {
+            header: ("状态", "Status"),
+            sample: if locale_zh { "正常" } else { "Enabled" },
+            width: 10.0,
+        },
+    ];
+    build_import_template_bytes(&crate::tr!("excel.sheet.user_import"), &columns, locale_zh)
+}
+
+/// 解析 xlsx 并做纯结构校验（同步导入与异步导入预检/执行共用同一条判定）。
+///
+/// 返回 `(结构合法的行, 失败行清单)`；文件损坏、超过行数硬顶或缺必需表头时返回
+/// `ServiceError::bad_request`（调用方直接 400，不产生任务）。
+pub fn parse_and_validate_import_rows(
+    xlsx_bytes: &[u8],
+) -> Result<(Vec<ImportUserRow>, Vec<ImportErrorItem>), ServiceError> {
+    let raw_rows = crate::common::excel::read_xlsx_rows_limited(
+        xlsx_bytes,
+        crate::common::excel::MAX_IMPORT_ROWS,
+    )
+    .map_err(|e| ServiceError::bad_request(&e.message))?;
+    let parsed = parse_import_rows(&raw_rows).map_err(|msg| ServiceError::bad_request(&msg))?;
+    let mut error_list: Vec<ImportErrorItem> = Vec::new();
+    let mut valid_rows: Vec<ImportUserRow> = Vec::new();
+    for mut row in parsed {
+        if let Err(e) = validate_import_row(&mut row) {
+            error_list.push(ImportErrorItem {
+                row_num: row.row_num,
+                error: e,
+            });
+        } else {
+            valid_rows.push(row);
+        }
+    }
+    Ok((valid_rows, error_list))
+}
+
+/// 用户导入结构预检（b636）：解析 + 行级校验 + 批内登录名/邮箱重复检查。
+pub fn precheck_import_xlsx(xlsx_bytes: &[u8]) -> Result<ImportPrecheckVo, ServiceError> {
+    use std::collections::HashSet;
+    let (valid_rows, mut error_list) = parse_and_validate_import_rows(xlsx_bytes)?;
+    let total_rows = (valid_rows.len() + error_list.len()) as u32;
+    let mut seen_login: HashSet<String> = HashSet::new();
+    let mut seen_email: HashSet<String> = HashSet::new();
+    let mut valid_count: u32 = 0;
+    for row in &valid_rows {
+        let login = row.login_name.trim().to_string();
+        if !seen_login.insert(login) {
+            error_list.push(ImportErrorItem {
+                row_num: row.row_num,
+                error: crate::tr!("error.user.import_duplicate_in_file"),
+            });
+            continue;
+        }
+        if let Some(email) = row
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            && !seen_email.insert(email.to_string())
+        {
+            error_list.push(ImportErrorItem {
+                row_num: row.row_num,
+                error: crate::tr!("error.user.import_email_duplicate_in_file"),
+            });
+            continue;
+        }
+        valid_count += 1;
+    }
+    error_list.sort_by_key(|e| e.row_num);
+    Ok(ImportPrecheckVo {
+        total_rows,
+        valid_rows: valid_count,
+        invalid_rows: total_rows.saturating_sub(valid_count),
+        error_list,
+    })
+}
+
 /// 管理员重置密码 DTO
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -3913,30 +4046,9 @@ impl SysUserService {
     ) -> Result<ImportResultVo, ServiceError> {
         use std::collections::{HashMap, HashSet};
 
-        // 行数硬顶（b225）：文件字节上限（5 MiB）封不住行数——短字符串行可以塞进几十万行，
-        // 解析成 `Vec<Vec<String>>` 再逐行入事务是纯内存/锁放大。超限直接 400 并说明上限。
-        let raw_rows = crate::common::excel::read_xlsx_rows_limited(
-            &xlsx_bytes,
-            crate::common::excel::MAX_IMPORT_ROWS,
-        )
-        .map_err(|e| ServiceError::bad_request(&e.message))?;
-        // b283：表头名不完整 ⇒ 400 点名缺哪几列（旧实现按固定下标硬读，列顺序一变就错位）
-        let parsed = parse_import_rows(&raw_rows).map_err(|msg| ServiceError::bad_request(&msg))?;
-
-        let mut error_list: Vec<ImportErrorItem> = Vec::new();
-        let mut valid_rows: Vec<ImportUserRow> = Vec::new();
-
-        // 阶段 1：结构校验（纯函数，不触库）
-        for mut row in parsed {
-            if let Err(e) = validate_import_row(&mut row) {
-                error_list.push(ImportErrorItem {
-                    row_num: row.row_num,
-                    error: e,
-                });
-            } else {
-                valid_rows.push(row);
-            }
-        }
+        // 阶段 1：解析 + 结构校验（b225 行数硬顶 / b283 表头名校验；与异步预检共用
+        // [`parse_and_validate_import_rows`] 单一判据，避免两处校验严格度漂移）。
+        let (valid_rows, mut error_list) = parse_and_validate_import_rows(&xlsx_bytes)?;
         if valid_rows.is_empty() {
             return Ok(ImportResultVo {
                 success: 0,

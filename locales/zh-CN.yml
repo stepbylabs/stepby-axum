@@ -391,6 +391,18 @@ error:
     async_export_download_forbidden: 只有任务创建者可以下载该导出文件
     async_export_file_missing: 导出文件已不存在（可能已过期清理或被删除）
     async_export_aborted_terminal: 任务已结束（被取消或由系统回收），不再写入导出文件
+    async_export_timeout: 异步导出执行超时（已终止并标记失败）
+    async_import_forbidden: 当前用户缺少该模块的导入权限
+    async_import_module_unsupported: "不支持的异步导入模块：%{module}"
+    async_import_file_too_large: "导入文件超过大小上限（%{max} 字节）"
+    async_import_empty: 导入文件没有数据行（仅表头或全是空行）
+    async_import_input_missing: 异步导入上传原件已不存在（可能已过期清理或被删除）
+    async_import_not_success: 任务尚未成功完成，暂无可下载的失败行报告
+    async_import_not_found: 异步导入任务不存在
+    async_import_download_forbidden: 只有任务创建者可以下载该失败行报告
+    async_import_file_missing: 失败行报告已不存在（可能已过期清理或被删除）
+    async_import_aborted_terminal: 任务已结束（被取消或由系统回收），不再写入报告文件
+    async_import_timeout: 异步导入执行超时（已终止并标记失败）
   gen:
     time_format: 时间格式不正确
     int_default: 整数类型默认值不是有效数字
@@ -930,6 +942,9 @@ msg:
     no_match: 无匹配缓存
     key_not_found: 缓存键不存在
     cleared: "清除成功，共删除 %{count} 个键"
+  import:
+    async_task_user: "用户数据导入"
+    async_result: "成功导入 %{success} 条，失败 %{failed} 行"
   export:
     progress: "导出 %{count} 条"
     oper_log_task: "操作日志导出"
@@ -1013,6 +1028,7 @@ excel:
     config: 参数配置
     user: 用户数据
     user_import: 用户导入
+    user_import_failures: 用户导入失败行
     role: 角色数据
     dict_type: 字典类型
     dict_data: 字典数据

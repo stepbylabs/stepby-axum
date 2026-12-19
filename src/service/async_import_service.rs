@@ -1,0 +1,819 @@
+// stepby-axum/src/service/async_import_service.rs
+//! 通用异步导入（b636）。
+//!
+//! 定位：复用现有同步导入的解析/校验/落库语义，把「上传 → 结构预检 → 后台执行 →
+//! 失败行报告 → 任务中心进度/结果下载」做成可复用的模块化框架。首个模块为用户导入
+//! （`module = "user"`），后续模块只需扩展 [`AsyncImportModule`] 并在
+//! `precheck` / `execute_job` 中接入同一套任务/存储/清理/权限基础设施。
+//!
+//! 数据不变量：
+//! - 任务类型 `async_import` 已登记到 `sys_task_service::TASK_TYPES`；任务行是进度与
+//!   归属的唯一事实源（`operator_id` + `tenant_id`）。
+//! - 上传原件与失败行报告均落在存储后端 `uploads/async_imports` 下，按
+//!   `input-{task_id}.xlsx` / `report-{task_id}.xlsx` 命名；任务删除、保留期清理与
+//!   执行结束都会清理上传原件，报告随任务保留供下载。
+//! - 权限：提交/预检/模板按模块权限（用户模块 = `system:user:import`）经
+//!   `effective_perm_allows` 判定（PAT scope 同口径）；报告下载仅任务创建者或平台超管。
+//! - 并发：worker 与同步导入共用 `HeavyEntry::UserImport` 4 路许可（`enter_waiting`
+//!   排队等待，不把合法异步任务 429 判死）；提交/预检入口用 `try_enter` 早拒。
+//! - 失败可观测：worker 外层使用 `background::spawn_tracked`（超时 + panic 隔离 + 指标），
+//!   超时/错误都会把任务落 `failed`，不会停在 `running`。
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::common::AppError;
+use crate::common::background::spawn_tracked;
+use crate::common::excel::{CellValue, ExcelColumn};
+use crate::common::resource_gate::{HeavyEntry, enter_waiting};
+use crate::entity::sys_task::Model as SysTaskModel;
+use crate::middleware::Operator;
+use crate::service::async_export_service::{ExportDownload, build_download_response};
+use crate::service::sys_task_service::TaskCreateDto;
+use crate::service::sys_user_service::{ImportErrorItem, ImportUserRow};
+use crate::state::AppState;
+
+/// `sys_task.task_type` 白名单成员（同步于 `sys_task_service::TASK_TYPES` 与前端筛选项）。
+pub const ASYNC_IMPORT_TASK_TYPE: &str = "async_import";
+
+/// 异步导入文件存储目录（上传原件 + 失败行报告）。
+pub const ASYNC_IMPORT_DIR: &str = "uploads/async_imports";
+
+/// 单个异步导入任务的执行超时（秒）。超时后 worker 主动把任务落 failed。
+pub const ASYNC_IMPORT_JOB_TIMEOUT_SECS: u64 = 1800;
+
+/// 后台任务外壳预算：比业务超时多留 30s 让超时分支完成 `fail_task` 落库与原件清理。
+const ASYNC_IMPORT_SPAWN_BUDGET: Duration = Duration::from_secs(ASYNC_IMPORT_JOB_TIMEOUT_SECS + 30);
+
+/// 预检/提交允许的模块。首个落地模块为用户导入，后续模块显式扩展。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AsyncImportModule {
+    User,
+}
+
+impl AsyncImportModule {
+    /// 解析路径中的模块代码；未登记模块返回 `None`（调用方 400）。
+    pub fn parse(code: &str) -> Option<Self> {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "user" => Some(Self::User),
+            _ => None,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::User => "user",
+        }
+    }
+
+    /// 与同步导入相同的模块权限键（经 `effective_perm_allows` 单一事实源判定）。
+    pub fn permission(self) -> &'static str {
+        match self {
+            Self::User => "system:user:import",
+        }
+    }
+
+    /// 任务中心展示用任务名（同时作为报告文件名基名）。
+    pub fn task_name(self) -> String {
+        match self {
+            Self::User => crate::tr!("msg.import.async_task_user").to_string(),
+        }
+    }
+}
+
+/// 异步导入预检结果（不落库、不写任务）。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncImportPrecheckVo {
+    /// 模块代码
+    pub module: String,
+    /// 数据行总数（不含表头/空行）
+    pub total_rows: u32,
+    /// 结构校验通过行数
+    pub valid_rows: u32,
+    /// 结构校验失败行数
+    pub invalid_rows: u32,
+    /// 失败行明细（按物理行号升序）
+    pub error_list: Vec<ImportErrorItem>,
+}
+
+/// 异步导入提交结果。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncImportSubmitVo {
+    /// 任务中心任务 ID
+    pub task_id: i64,
+}
+
+/// 后台任务参数（在请求 task-local 内捕获 locale 与默认口令，spawn 后显式注入）。
+struct PreparedJob {
+    task_id: i64,
+    module: AsyncImportModule,
+    tenant_id: i64,
+    operator_username: String,
+    operator_user_id: i64,
+    update_support: bool,
+    default_password: String,
+    locale: String,
+}
+
+/// 上传原件存储键。任务行删除后由 [`delete_job_files_with_storage`] 幂等清理。
+pub fn input_storage_key(task_id: i64) -> String {
+    format!("input-{task_id}.xlsx")
+}
+
+/// 失败行报告存储键（始终生成；全部成功时为仅含表头的空报告，下载入口无特殊情况）。
+pub fn report_storage_key(task_id: i64) -> String {
+    format!("report-{task_id}.xlsx")
+}
+
+/// 校验模块级权限（提交/预检/模板共用；PAT 需用户权限 + scope 同时覆盖）。
+async fn ensure_module_permission(
+    state: &AppState,
+    operator: &Operator,
+    module: AsyncImportModule,
+) -> Result<(), AppError> {
+    let user_id = operator.user_id_i64()?;
+    let permissions = state
+        .menu_service
+        .get_permissions_by_user_id(user_id)
+        .await?;
+    if !crate::middleware::permission::effective_perm_allows(
+        operator.pat_scopes(),
+        &permissions,
+        module.permission(),
+    ) {
+        return Err(AppError::new(
+            403,
+            crate::tr!("error.task.async_import_forbidden"),
+        ));
+    }
+    Ok(())
+}
+
+/// 校验上传文件名/大小（同步导入与异步导入同一口径：仅 xlsx、≤5 MiB）。
+pub fn validate_import_upload(file_name: Option<&str>, size: usize) -> Result<(), AppError> {
+    if let Some(name) = file_name
+        && !name.to_lowercase().ends_with(".xlsx")
+    {
+        return Err(AppError::bad_request(&crate::tr!("excel.tip_import_xlsx")));
+    }
+    if size == 0 {
+        return Err(AppError::bad_request(&crate::tr!(
+            "error.common_handler.field_not_found_file"
+        )));
+    }
+    if size > crate::common::excel::MAX_IMPORT_SIZE {
+        return Err(AppError::bad_request(&crate::tr!(
+            "error.task.async_import_file_too_large",
+            max = crate::common::excel::MAX_IMPORT_SIZE
+        )));
+    }
+    Ok(())
+}
+
+/// 模板下载响应（xlsx + 双语下载文件名响应头）。
+pub fn build_xlsx_download_response(bytes: Vec<u8>, filename: &str) -> Result<Response, AppError> {
+    use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+    let len = bytes.len();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ),
+    );
+    if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, v);
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    crate::common::http_download::apply_download_headers(&mut headers, filename, filename);
+    Ok((StatusCode::OK, headers, bytes).into_response())
+}
+
+/// 生成模块导入模板（当前仅用户模块，复用同步模板同一列定义）。
+pub fn template_bytes(module: AsyncImportModule, locale_zh: bool) -> Result<Vec<u8>, AppError> {
+    match module {
+        AsyncImportModule::User => {
+            crate::service::sys_user_service::build_user_import_template(locale_zh)
+        }
+    }
+}
+
+/// 模板端点：模块权限校验后返回 xlsx 响应。
+pub async fn template(
+    state: &AppState,
+    operator: &Operator,
+    module: AsyncImportModule,
+) -> Result<Response, AppError> {
+    ensure_module_permission(state, operator, module).await?;
+    let locale_zh = crate::common::i18n::is_zh();
+    let bytes = template_bytes(module, locale_zh)?;
+    let filename = match module {
+        AsyncImportModule::User => "user_import_template.xlsx",
+    };
+    build_xlsx_download_response(bytes, filename)
+}
+
+/// 结构预检（不落库）：解析 + 行级校验 + 批内重复检查。
+pub async fn precheck(
+    state: &AppState,
+    operator: &Operator,
+    module: AsyncImportModule,
+    file_name: Option<&str>,
+    bytes: &[u8],
+) -> Result<AsyncImportPrecheckVo, AppError> {
+    ensure_module_permission(state, operator, module).await?;
+    validate_import_upload(file_name, bytes.len())?;
+    let checked = match module {
+        AsyncImportModule::User => crate::service::sys_user_service::precheck_import_xlsx(bytes)?,
+    };
+    Ok(AsyncImportPrecheckVo {
+        module: module.code().to_string(),
+        total_rows: checked.total_rows,
+        valid_rows: checked.valid_rows,
+        invalid_rows: checked.invalid_rows,
+        error_list: checked.error_list,
+    })
+}
+
+/// 提交异步导入：权限校验 → 文件/结构预检 → 解析初始口令 → 建任务 → 持久化原件 → 启动 worker。
+#[allow(clippy::too_many_arguments)]
+pub async fn submit(
+    state: &Arc<AppState>,
+    operator: &Operator,
+    module: AsyncImportModule,
+    update_support: bool,
+    file_name: Option<&str>,
+    bytes: Vec<u8>,
+) -> Result<AsyncImportSubmitVo, AppError> {
+    let user_id = operator.user_id_i64()?;
+    ensure_module_permission(state, operator, module).await?;
+    validate_import_upload(file_name, bytes.len())?;
+
+    // 提交前做一次结构预检：损坏文件/缺表头/超行数直接 400，不产生无意义任务；
+    // 行级错误不拦截（会进入失败行报告），但完全没有数据行时拒绝空导入。
+    let checked = match module {
+        AsyncImportModule::User => crate::service::sys_user_service::precheck_import_xlsx(&bytes)?,
+    };
+    if checked.total_rows == 0 {
+        return Err(AppError::bad_request(&crate::tr!(
+            "error.task.async_import_empty"
+        )));
+    }
+
+    // 初始口令在入队前解析：读取失败按既有口径 503 且不创建任务（避免任务先成功建行再失败）。
+    let default_password = crate::handler::sys_user_handler::resolve_import_default_password(
+        state
+            .config_service
+            .get_config_value_by_key_cached("sys.user.initPassword", Some(operator.tenant_id()))
+            .await,
+    )?;
+
+    let task = state
+        .task_service
+        .create_task(
+            TaskCreateDto {
+                task_type: ASYNC_IMPORT_TASK_TYPE.to_string(),
+                task_name: module.task_name(),
+                total: 100,
+                operator_id: Some(user_id),
+            },
+            operator.username(),
+            operator.tenant_id(),
+            state,
+        )
+        .await?;
+
+    // 上传原件落存储：worker 通过任务 ID 读回，避免长任务把 5 MiB 文件常驻内存队列。
+    let storage = match state.resolve_storage().await {
+        Ok(s) => s,
+        Err(err) => {
+            let msg = crate::common::redact::fold_abs_paths(&err.to_string());
+            let _ = state.task_service.fail_task(task.task_id, msg, state).await;
+            return Err(err.into());
+        }
+    };
+    if let Err(err) = storage
+        .save(
+            ASYNC_IMPORT_DIR,
+            operator.tenant_id(),
+            &input_storage_key(task.task_id),
+            "",
+            &bytes,
+        )
+        .await
+    {
+        let msg = crate::common::redact::fold_abs_paths(&err.to_string());
+        if let Err(e) = state.task_service.fail_task(task.task_id, msg, state).await {
+            tracing::warn!(
+                task_id = task.task_id,
+                action = "fail_task",
+                error = %crate::common::redact::fold_abs_paths(&e.to_string()),
+                "异步导入原件保存失败后，失败终态未能落库"
+            );
+        }
+        return Err(err);
+    }
+
+    let job = PreparedJob {
+        task_id: task.task_id,
+        module,
+        tenant_id: operator.tenant_id(),
+        operator_username: operator.username().to_string(),
+        operator_user_id: user_id,
+        update_support,
+        default_password,
+        locale: crate::common::i18n::current_locale().to_string(),
+    };
+    let worker_state = state.clone();
+    spawn_tracked(
+        "asyncImport",
+        ASYNC_IMPORT_SPAWN_BUDGET,
+        Some(crate::observability::metrics::MetricsRegistry::global()),
+        async move {
+            run_job(worker_state, job).await;
+        },
+    );
+
+    Ok(AsyncImportSubmitVo {
+        task_id: task.task_id,
+    })
+}
+
+/// 后台 worker 外壳：注入 locale、统一超时兜底（超时主动落 failed）、任何结局都清理上传原件。
+async fn run_job(state: Arc<AppState>, job: PreparedJob) {
+    let task_id = job.task_id;
+    let tenant_id = job.tenant_id;
+    let locale = job.locale.clone();
+    let result = tokio::time::timeout(
+        Duration::from_secs(ASYNC_IMPORT_JOB_TIMEOUT_SECS),
+        crate::common::i18n::LOCALE.scope(locale, execute_job(state.clone(), job)),
+    )
+    .await;
+    let failure = match result {
+        Ok(Ok(())) => None,
+        Ok(Err(err)) => Some(crate::common::redact::fold_abs_paths(&err.to_string())),
+        Err(_) => Some(crate::tr!("error.task.async_import_timeout").to_string()),
+    };
+    if let Some(msg) = failure {
+        tracing::warn!(task_id = task_id, error = %msg, "异步导入失败");
+        if let Err(e) = state.task_service.fail_task(task_id, msg, &state).await {
+            tracing::warn!(
+                task_id = task_id,
+                action = "fail_task",
+                error = %crate::common::redact::fold_abs_paths(&e.to_string()),
+                "异步导入失败终态未能落库（任务会停在 running）"
+            );
+        }
+    }
+    // 上传原件只在执行期间需要；成功/失败/超时都清理（幂等，任务删除清理仍保留兜底）。
+    if let Ok(storage) = state.resolve_storage().await
+        && let Err(err) = storage
+            .delete(ASYNC_IMPORT_DIR, tenant_id, &input_storage_key(task_id))
+            .await
+    {
+        tracing::warn!(
+            task_id = task_id,
+            error = %crate::common::redact::fold_abs_paths(&err.to_string()),
+            "异步导入上传原件清理失败（文件可能残留）"
+        );
+    }
+}
+
+/// 上报进度（静默失败只记 WARN：进度缺失不影响产物与终态）。
+async fn report_progress(state: &AppState, task_id: i64, current: i64) {
+    if let Err(err) = state
+        .task_service
+        .update_progress(task_id, current, Some(100), state)
+        .await
+    {
+        tracing::warn!(
+            task_id = task_id,
+            action = "update_progress",
+            error = %crate::common::redact::fold_abs_paths(&err.to_string()),
+            "异步导入进度更新失败（任务中心不会显示中间态）"
+        );
+    }
+}
+
+/// 执行导入：读原件 → 等用户导入闸 → 复用 `import_users` 全量校验/upsert → 生成失败行报告 → 完成任务。
+async fn execute_job(state: Arc<AppState>, job: PreparedJob) -> Result<(), AppError> {
+    let task_id = job.task_id;
+    report_progress(&state, task_id, 10).await;
+
+    // 与同步用户导入共用同一把 4 路许可：后台任务排队等待，不把合法任务 429 判死。
+    let _gate = enter_waiting(HeavyEntry::UserImport).await;
+    report_progress(&state, task_id, 20).await;
+
+    let storage = state.resolve_storage().await?;
+    let bytes = storage
+        .read(ASYNC_IMPORT_DIR, job.tenant_id, &input_storage_key(task_id))
+        .await?
+        .ok_or_else(|| {
+            AppError::bad_request(&crate::tr!("error.task.async_import_input_missing"))
+        })?;
+
+    let result = match job.module {
+        AsyncImportModule::User => {
+            state
+                .user_service
+                .import_users(
+                    bytes.clone(),
+                    job.update_support,
+                    &job.operator_username,
+                    job.operator_user_id,
+                    job.tenant_id,
+                    &job.default_password,
+                )
+                .await?
+        }
+    };
+    report_progress(&state, task_id, 70).await;
+
+    // 极端排队/执行超过孤儿陈旧线时回收器可能已把任务判 failed；此时不得再落报告
+    // （否则任务行终态 failed 而存储里多出无主文件，任务删除也不会再清它）。
+    let current = state.task_service.get_task_by_id(task_id, None).await?;
+    if !matches!(current.status.as_str(), "pending" | "running") {
+        return Err(AppError::new(
+            409,
+            crate::tr!("error.task.async_import_aborted_terminal"),
+        ));
+    }
+
+    let locale = crate::common::i18n::current_locale();
+    let report_rows = build_failure_report_rows(&bytes, &result.error_list);
+    let report_bytes = crate::common::excel::export_xlsx_bytes(
+        &crate::tr!("excel.sheet.user_import_failures"),
+        &failure_report_columns(),
+        &report_rows,
+        None,
+        locale,
+    )
+    .await?;
+    report_progress(&state, task_id, 85).await;
+
+    storage
+        .save(
+            ASYNC_IMPORT_DIR,
+            job.tenant_id,
+            &report_storage_key(task_id),
+            "",
+            &report_bytes,
+        )
+        .await?;
+    report_progress(&state, task_id, 95).await;
+
+    let msg = crate::tr!(
+        "msg.import.async_result",
+        success = result.success,
+        failed = result.error_list.len()
+    );
+    state
+        .task_service
+        .complete_task(task_id, Some(msg.to_string()), &state)
+        .await?;
+    Ok(())
+}
+
+/// 失败行报告的一行（保留原始行关键字段 + 失败原因，便于用户修正后重传）。
+#[derive(Debug, Clone)]
+struct FailureReportRow {
+    row_num: u32,
+    login_name: String,
+    nick_name: String,
+    dept_name: String,
+    phonenumber: String,
+    email: String,
+    error: String,
+}
+
+/// 失败行报告列定义（双语表头；列 key 稳定，便于文档/前端表头对齐）。
+fn failure_report_columns() -> Vec<ExcelColumn<FailureReportRow>> {
+    vec![
+        ExcelColumn {
+            key: "rowNum",
+            header: ("行号", "Row"),
+            getter: |r: &FailureReportRow| CellValue::Number(r.row_num as f64),
+        },
+        ExcelColumn {
+            key: "loginName",
+            header: ("登录名称", "Login Name"),
+            getter: |r: &FailureReportRow| CellValue::Text(r.login_name.clone().into()),
+        },
+        ExcelColumn {
+            key: "nickName",
+            header: ("用户姓名", "Nickname"),
+            getter: |r: &FailureReportRow| CellValue::Text(r.nick_name.clone().into()),
+        },
+        ExcelColumn {
+            key: "deptName",
+            header: ("部门名称", "Department"),
+            getter: |r: &FailureReportRow| CellValue::Text(r.dept_name.clone().into()),
+        },
+        ExcelColumn {
+            key: "phonenumber",
+            header: ("手机号码", "Phone"),
+            getter: |r: &FailureReportRow| CellValue::Text(r.phonenumber.clone().into()),
+        },
+        ExcelColumn {
+            key: "email",
+            header: ("邮箱", "Email"),
+            getter: |r: &FailureReportRow| CellValue::Text(r.email.clone().into()),
+        },
+        ExcelColumn {
+            key: "error",
+            header: ("错误原因", "Error Reason"),
+            getter: |r: &FailureReportRow| CellValue::Text(r.error.clone().into()),
+        },
+    ]
+}
+
+/// 从上传原件找回失败行的原始字段，拼装失败行报告数据（按错误清单顺序）。
+fn build_failure_report_rows(
+    xlsx_bytes: &[u8],
+    errors: &[ImportErrorItem],
+) -> Vec<FailureReportRow> {
+    let parsed: HashMap<u32, ImportUserRow> = crate::common::excel::read_xlsx_rows_limited(
+        xlsx_bytes,
+        crate::common::excel::MAX_IMPORT_ROWS,
+    )
+    .ok()
+    .and_then(|raw| crate::service::sys_user_service::parse_import_rows(&raw).ok())
+    .map(|rows| rows.into_iter().map(|r| (r.row_num, r)).collect())
+    .unwrap_or_default();
+    errors
+        .iter()
+        .map(|e| {
+            let lookup = parsed.get(&e.row_num);
+            FailureReportRow {
+                row_num: e.row_num,
+                login_name: lookup
+                    .map(|r| r.login_name.trim().to_string())
+                    .unwrap_or_default(),
+                nick_name: lookup
+                    .map(|r| r.nick_name.trim().to_string())
+                    .unwrap_or_default(),
+                dept_name: lookup
+                    .and_then(|r| r.dept_name.as_deref())
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string(),
+                phonenumber: lookup
+                    .and_then(|r| r.phonenumber.as_deref())
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string(),
+                email: lookup
+                    .and_then(|r| r.email.as_deref())
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string(),
+                error: e.error.clone(),
+            }
+        })
+        .collect()
+}
+
+/// 读取已完成异步导入任务的失败行报告（任务未成功或文件缺失分别给出明确错误）。
+pub async fn load_import_report(
+    state: &AppState,
+    task: &SysTaskModel,
+) -> Result<Option<ExportDownload>, AppError> {
+    if task.status != "success" {
+        return Err(AppError::bad_request(&crate::tr!(
+            "error.task.async_import_not_success"
+        )));
+    }
+    let storage = state.resolve_storage().await?;
+    let key = report_storage_key(task.task_id);
+    let Some(bytes) = storage.read(ASYNC_IMPORT_DIR, task.tenant_id, &key).await? else {
+        return Ok(None);
+    };
+    let safe_name = crate::common::http_download::sanitize_filename(&task.task_name);
+    let base = if safe_name.is_empty() {
+        format!("import_report_{}", task.task_id)
+    } else {
+        format!("{}_{}_report", safe_name, task.task_id)
+    };
+    Ok(Some(ExportDownload {
+        bytes,
+        filename: format!("{base}.xlsx"),
+        content_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    }))
+}
+
+/// 删除异步导入任务的文件（上传原件 + 失败行报告；幂等）。失败只记 WARN，不回滚任务删除。
+pub async fn delete_job_files_with_storage(
+    storage: &dyn crate::storage::StorageBackend,
+    task_id: i64,
+    tenant_id: i64,
+) {
+    for (label, key) in [
+        ("input", input_storage_key(task_id)),
+        ("report", report_storage_key(task_id)),
+    ] {
+        if let Err(err) = storage.delete(ASYNC_IMPORT_DIR, tenant_id, &key).await {
+            tracing::warn!(
+                task_id = task_id,
+                file = label,
+                error = %crate::common::redact::fold_abs_paths(&err.to_string()),
+                "异步导入文件清理失败（文件可能残留）"
+            );
+        }
+    }
+}
+
+/// 批量清理若干任务对应的异步导入文件（仅处理 `task_type = async_import` 的任务）。
+pub async fn cleanup_job_files(state: &AppState, tasks: &[SysTaskModel]) {
+    if !tasks.iter().any(|t| t.task_type == ASYNC_IMPORT_TASK_TYPE) {
+        return;
+    }
+    let storage = match state.resolve_storage().await {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!(
+                error = %crate::common::redact::fold_abs_paths(&err.to_string()),
+                "解析存储后端失败：跳过异步导入文件清理"
+            );
+            return;
+        }
+    };
+    for task in tasks
+        .iter()
+        .filter(|t| t.task_type == ASYNC_IMPORT_TASK_TYPE)
+    {
+        delete_job_files_with_storage(storage.as_ref(), task.task_id, task.tenant_id).await;
+    }
+}
+
+/// 报告下载响应（与异步导出下载同一构造，统一 content-type / 下载头 / no-store）。
+pub fn build_report_response(download: ExportDownload) -> Response {
+    build_download_response(download)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_workbook() -> Vec<u8> {
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.set_name("users").unwrap();
+        let headers = [
+            "登录名称",
+            "用户姓名",
+            "部门名称",
+            "手机号码",
+            "邮箱",
+            "性别",
+            "状态",
+        ];
+        for (c, h) in headers.iter().enumerate() {
+            ws.write_string(0, c as u16, *h).unwrap();
+        }
+        let rows: [[&str; 7]; 3] = [
+            [
+                "alice_async",
+                "爱丽丝",
+                "",
+                "13800138001",
+                "alice_async@example.com",
+                "女",
+                "正常",
+            ],
+            [
+                "bob_async",
+                "鲍勃",
+                "",
+                "13800138002",
+                "bob_async@example.com",
+                "?? ",
+                "正常",
+            ],
+            // 与第 2 行登录名批内重复（邮箱不同，确保命中登录名重复分支）
+            [
+                "alice_async",
+                "爱丽丝二号",
+                "",
+                "13800138003",
+                "alice_async2@example.com",
+                "男",
+                "正常",
+            ],
+        ];
+        for (r, row) in rows.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                ws.write_string((r + 1) as u32, c as u16, *v).unwrap();
+            }
+        }
+        wb.save_to_buffer().unwrap()
+    }
+
+    #[test]
+    fn module_parse_permission_and_code_single_source() {
+        assert_eq!(
+            AsyncImportModule::parse("user"),
+            Some(AsyncImportModule::User)
+        );
+        assert_eq!(
+            AsyncImportModule::parse(" USER "),
+            Some(AsyncImportModule::User)
+        );
+        assert_eq!(AsyncImportModule::parse("role"), None);
+        assert_eq!(AsyncImportModule::User.code(), "user");
+        assert_eq!(AsyncImportModule::User.permission(), "system:user:import");
+        assert_eq!(ASYNC_IMPORT_TASK_TYPE, "async_import");
+    }
+
+    #[test]
+    fn validate_upload_enforces_xlsx_and_size_limit() {
+        assert!(validate_import_upload(Some("users.xlsx"), 10).is_ok());
+        assert!(validate_import_upload(Some("USERS.XLSX"), 10).is_ok());
+        assert_eq!(
+            validate_import_upload(Some("users.xls"), 10)
+                .unwrap_err()
+                .code,
+            400
+        );
+        assert_eq!(
+            validate_import_upload(Some("users.xlsx"), 0)
+                .unwrap_err()
+                .code,
+            400
+        );
+        assert_eq!(
+            validate_import_upload(
+                Some("users.xlsx"),
+                crate::common::excel::MAX_IMPORT_SIZE + 1
+            )
+            .unwrap_err()
+            .code,
+            400
+        );
+    }
+
+    #[test]
+    fn precheck_counts_valid_invalid_and_duplicates() {
+        let bytes = sample_workbook();
+        let checked = crate::service::sys_user_service::precheck_import_xlsx(&bytes).unwrap();
+        assert_eq!(checked.total_rows, 3);
+        assert_eq!(checked.valid_rows, 1);
+        assert_eq!(checked.invalid_rows, 2);
+        let rows: Vec<u32> = checked.error_list.iter().map(|e| e.row_num).collect();
+        assert_eq!(
+            rows,
+            vec![3, 4],
+            "失败行号必须按物理行号升序且与导入阶段一致"
+        );
+        assert!(
+            checked.error_list[1]
+                .error
+                .contains(&crate::tr!("error.user.import_duplicate_in_file")),
+            "第 4 行必须报告批内登录名重复"
+        );
+    }
+
+    #[test]
+    fn failure_report_keeps_original_row_values_and_error() {
+        let bytes = sample_workbook();
+        let checked = crate::service::sys_user_service::precheck_import_xlsx(&bytes).unwrap();
+        let rows = build_failure_report_rows(&bytes, &checked.error_list);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].row_num, 3);
+        assert_eq!(rows[0].login_name, "bob_async");
+        assert_eq!(rows[0].nick_name, "鲍勃");
+        assert_eq!(rows[0].phonenumber, "13800138002");
+        assert!(!rows[0].error.is_empty());
+        assert_eq!(rows[1].row_num, 4);
+        assert_eq!(rows[1].login_name, "alice_async");
+    }
+
+    #[test]
+    fn failure_report_columns_are_bilingual_and_unique() {
+        let cols = failure_report_columns();
+        assert_eq!(cols.len(), 7);
+        let mut keys = std::collections::HashSet::new();
+        for c in &cols {
+            assert!(keys.insert(c.key), "失败报告列 key 重复: {}", c.key);
+            assert!(!c.header.0.is_empty() && !c.header.1.is_empty());
+        }
+        assert!(keys.contains("rowNum") && keys.contains("error"));
+    }
+
+    #[test]
+    fn storage_keys_are_task_scoped() {
+        assert_eq!(input_storage_key(42), "input-42.xlsx");
+        assert_eq!(report_storage_key(42), "report-42.xlsx");
+        assert_ne!(input_storage_key(42), report_storage_key(42));
+    }
+}

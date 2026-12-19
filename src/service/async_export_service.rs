@@ -56,6 +56,9 @@ use crate::service::sys_web_hook_service::WebHookLogQueryDto;
 use crate::state::AppState;
 use crate::storage::StorageBackend;
 
+/// 单个异步导出任务执行超时（秒）；超时主动把任务落 failed（b636 与异步导入同口径）。
+pub const ASYNC_EXPORT_JOB_TIMEOUT_SECS: u64 = 1800;
+
 /// `sys_task.task_type` 白名单成员（同步于 `TASK_TYPES` 常量、前端任务类型筛选项、实体注释）。
 pub const ASYNC_EXPORT_TASK_TYPE: &str = "async_export";
 
@@ -441,9 +444,14 @@ pub async fn submit(
         locale: crate::common::i18n::current_locale().to_string(),
     };
     let worker_state = state.clone();
-    tokio::spawn(async move {
-        run_job(worker_state, job).await;
-    });
+    crate::common::background::spawn_tracked(
+        "asyncExport",
+        std::time::Duration::from_secs(ASYNC_EXPORT_JOB_TIMEOUT_SECS + 30),
+        Some(crate::observability::metrics::MetricsRegistry::global()),
+        async move {
+            run_job(worker_state, job).await;
+        },
+    );
 
     Ok(AsyncExportSubmitVo {
         task_id: task.task_id,
@@ -455,11 +463,17 @@ pub async fn submit(
 async fn run_job(state: Arc<AppState>, job: PreparedJob) {
     let task_id = job.task_id;
     let locale = job.locale.clone();
-    let result = crate::common::i18n::LOCALE
-        .scope(locale, execute_job(state.clone(), job))
-        .await;
-    if let Err(err) = result {
-        let msg = crate::common::redact::fold_abs_paths(&err.to_string());
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(ASYNC_EXPORT_JOB_TIMEOUT_SECS),
+        crate::common::i18n::LOCALE.scope(locale, execute_job(state.clone(), job)),
+    )
+    .await;
+    let failure = match result {
+        Ok(Ok(())) => None,
+        Ok(Err(err)) => Some(crate::common::redact::fold_abs_paths(&err.to_string())),
+        Err(_) => Some(crate::tr!("error.task.async_export_timeout").to_string()),
+    };
+    if let Some(msg) = failure {
         tracing::warn!(task_id = task_id, error = %msg, "异步导出失败");
         if let Err(e) = state.task_service.fail_task(task_id, msg, &state).await {
             tracing::warn!(
