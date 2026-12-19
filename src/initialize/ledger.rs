@@ -59,7 +59,7 @@ pub(crate) async fn ensure_audit_change_tables(db: &DatabaseConnection) -> anyho
 
 /// 开放域集成兜底（等价迁移 `m20261003_000002_webhook_event`）：
 /// - 建表 `sys_webhook_event`（事件目录）+ event_key 唯一索引
-/// - 16 个种子事件幂等 INSERT
+/// - 18 个种子事件幂等 INSERT（b643 追加 export.subscription.completed / failed）
 /// - 加列（存在性检查）：sys_web_hook.subscribed_events / sys_web_hook_log.source /
 ///   sys_pat.access_key + secret_key（AK/SK 开放 API 凭据，SK 信封加密存 VARCHAR(255)）
 /// - `uk_sys_pat_access_key` 唯一索引（AK 鉴权查库）

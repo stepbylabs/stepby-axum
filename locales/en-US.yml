@@ -451,6 +451,8 @@ error:
     subscription_name_conflict: "A subscription with the same name already exists for this export module"
     subscription_limit: "Export subscription limit reached (at most %{max})"
     owner_unavailable: "The subscription owner account is disabled, deleted or from another tenant; export cannot run"
+    notify_channel_invalid: "Result notification channels only support site or email"
+    email_unavailable: "The current account has no valid email configured; email notification is unavailable"
   gen:
     time_format: Invalid time format
     int_default: Integer default value is not a valid number

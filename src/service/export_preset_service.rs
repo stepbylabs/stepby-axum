@@ -21,6 +21,19 @@
 //!   不在每分钟调度轮里重复轰炸；
 //! - 手动「立即运行」与调度器共用 `export_sub_run_key` 单条互斥闸（同一条订阅并发只生成
 //!   一个导出任务），并共用 `async_export_service::submit_for_owner` 建任务/写元数据/spawn。
+//!
+//! ## 结果通知（b643）
+//!
+//! - 每条订阅可配置 `notifyChannels`（`site` 站内信 / `email` 账号邮箱），默认空 = 保持 b642
+//!   行为（不向个人渠道投递）；租户级 WebHook 事件 `export.subscription.completed/failed`
+//!   始终派发，由既有 WebHook 订阅按事件键过滤，无需逐订阅配置。
+//! - 触发路径：任务 worker 落终态后立即调用 `notify_export_task_terminal`；调度器
+//!   `export_sub_due` 每分钟再做一次补偿扫描（覆盖进程崩溃/任务被回收器等 worker 未能
+//!   通知的场景）。两条路径共用 `export_sub_notify_key(user, sub, task)` 闸 + 订阅内
+//!   `lastNotifyTaskId` 幂等标记，保证同一任务只通知一次。
+//! - 站内信/邮件走既有 `SysMsgService::send`（平台模板 `export_sub_notify`）：尊重用户消息
+//!   偏好/免打扰，发送失败进消息重试链；邮件发往归属账号当前有效邮箱（保存时预约校验，
+//!   发送前重读账号并复核租户/启用/邮箱格式，防保存后账号被禁用或邮箱被清空）。
 
 use std::sync::Arc;
 
@@ -52,6 +65,20 @@ pub const MAX_EXPORT_CRON_CHARS: usize = 100;
 const EXPORT_SUB_RUN_LOCK_TTL_SECS: u64 = 60;
 /// 单轮调度最多触发的到期订阅数（防瞬时大量到期把任务队列/导出闸打爆，剩余的下一分钟继续）。
 pub const MAX_DUE_PER_ROUND: usize = 20;
+/// 单轮补偿扫描最多处理的待通知订阅数（终态任务通知失败/漏发时每分钟续扫）。
+pub const MAX_NOTIFY_PER_ROUND: usize = 50;
+/// 通知渠道：站内信。
+pub const EXPORT_NOTIFY_CHANNEL_SITE: &str = "site";
+/// 通知渠道：账号邮箱邮件。
+pub const EXPORT_NOTIFY_CHANNEL_EMAIL: &str = "email";
+/// 导出订阅结果通知模板编码（站内信/邮件共用；平台默认种子可管理端修改）。
+pub const EXPORT_SUB_NOTIFY_TEMPLATE_CODE: &str = "export_sub_notify";
+/// WebHook 事件键：订阅任务成功完成。
+pub const EXPORT_SUB_EVENT_COMPLETED: &str = "export.subscription.completed";
+/// WebHook 事件键：订阅任务失败或被取消。
+pub const EXPORT_SUB_EVENT_FAILED: &str = "export.subscription.failed";
+/// 单条订阅结果通知闸 TTL（秒）：覆盖站内信/邮件投递（SMTP 超时上限内）+ 写回。
+const EXPORT_SUB_NOTIFY_LOCK_TTL_SECS: u64 = 120;
 
 /// 已保存的导出模板（`extra.exportTemplates[]`）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -104,6 +131,21 @@ pub struct ExportSubscription {
     pub last_status: Option<String>,
     /// 最近一次失败原因（已脱敏并截断）
     pub last_error: Option<String>,
+    /// 结果通知渠道（b643）：`site` / `email`；空 = 不投递个人渠道（默认，兼容 b642 存量）
+    #[serde(default)]
+    pub notify_channels: Vec<String>,
+    /// 最近一次已通知结果的导出任务 ID（与 `last_task_id` 对齐，用于幂等去重）
+    #[serde(default)]
+    pub last_notify_task_id: Option<i64>,
+    /// 最近一次通知结局：`sent` / `partial` / `queued` / `failed` / `skipped`
+    #[serde(default)]
+    pub last_notify_status: Option<String>,
+    /// 最近一次通知失败/排队原因（已脱敏并截断）
+    #[serde(default)]
+    pub last_notify_error: Option<String>,
+    /// 最近一次通知处理时间（Unix 毫秒）
+    #[serde(default)]
+    pub last_notify_at: Option<i64>,
 }
 
 fn default_enabled() -> bool {
@@ -123,6 +165,9 @@ pub struct ExportSubscriptionSaveDto {
     pub cron: String,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// 结果通知渠道（b643）：缺省/`null` = 更新时保留原配置、新建时为空；`[]` = 显式关闭
+    #[serde(default)]
+    pub notify_channels: Option<Vec<String>>,
 }
 
 /// 手动「立即运行」结果（返回新任务 ID 与更新后的订阅状态）。
@@ -153,6 +198,8 @@ pub struct ValidatedExportSubscription {
     pub fields: Option<Vec<String>>,
     pub cron: String,
     pub enabled: bool,
+    /// 已归一的通知渠道；`None` = 沿用原配置（新建时为空）。
+    pub notify_channels: Option<Vec<String>>,
 }
 
 /// 一次订阅触发后需要回写的运行态字段。
@@ -162,6 +209,15 @@ pub struct ExportSubscriptionRunUpdate {
     pub last_task_id: Option<i64>,
     pub last_status: String,
     pub last_error: Option<String>,
+}
+
+/// 一次订阅结果通知处理后需要回写的通知态字段（b643）。
+#[derive(Debug, Clone)]
+pub struct ExportSubscriptionNotifyUpdate {
+    pub task_id: i64,
+    pub status: String,
+    pub error: Option<String>,
+    pub notified_at: i64,
 }
 
 fn service_err(err: AppError) -> ServiceError {
@@ -210,6 +266,84 @@ pub fn validate_cron_expr(raw: &str) -> Result<String, ServiceError> {
     crate::common::cron_compat::parse_cron(cron)
         .map_err(|_| ServiceError::bad_request(&crate::tr!("error.export_preset.cron_invalid")))?;
     Ok(cron.to_string())
+}
+
+/// 归一结果通知渠道（b643）：只接受 `site` / `email`，去空白、去重、固定顺序
+/// `site` → `email`；未知值 400（不静默丢弃，避免用户以为已开启通知）。
+pub fn normalize_notify_channels(raw: &[String]) -> Result<Vec<String>, ServiceError> {
+    let mut site = false;
+    let mut email = false;
+    for item in raw {
+        match item.trim().to_ascii_lowercase().as_str() {
+            EXPORT_NOTIFY_CHANNEL_SITE => site = true,
+            EXPORT_NOTIFY_CHANNEL_EMAIL => email = true,
+            _ => {
+                return Err(ServiceError::bad_request(&crate::tr!(
+                    "error.export_preset.notify_channel_invalid"
+                )));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if site {
+        out.push(EXPORT_NOTIFY_CHANNEL_SITE.to_string());
+    }
+    if email {
+        out.push(EXPORT_NOTIFY_CHANNEL_EMAIL.to_string());
+    }
+    Ok(out)
+}
+
+/// 订阅任务终态对应的 WebHook 事件键（成功 → completed；失败/取消 → failed）。
+pub fn export_subscription_event_key(task_status: &str) -> &'static str {
+    if task_status == "success" {
+        EXPORT_SUB_EVENT_COMPLETED
+    } else {
+        EXPORT_SUB_EVENT_FAILED
+    }
+}
+
+/// 汇总通知结局：无渠道 = skipped；全投递 = sent；有已投递但存在失败/排队 = partial；
+/// 未投递但已进重试链 = queued；全部失败 = failed。
+pub fn summarize_notify_outcome(
+    configured: usize,
+    sent: usize,
+    queued: usize,
+    failed: usize,
+) -> &'static str {
+    if configured == 0 {
+        "skipped"
+    } else if failed == 0 && queued == 0 {
+        "sent"
+    } else if sent > 0 {
+        "partial"
+    } else if queued > 0 {
+        "queued"
+    } else {
+        "failed"
+    }
+}
+
+/// 预约校验：选择邮件通知时必须存在同租户、启用且邮箱格式有效的归属账号。
+async fn ensure_operator_email_available(
+    state: &AppState,
+    operator: &Operator,
+    user_id: i64,
+) -> Result<(), ServiceError> {
+    let user = SysUserRepository::new(state.db.clone())
+        .find_active_by_user_id(user_id)
+        .await?;
+    let valid = user
+        .filter(|u| u.tenant_id == operator.tenant_id() && u.status.as_deref() == Some("0"))
+        .and_then(|u| u.email)
+        .map(|e| crate::common::contact::is_valid_email(e.trim()))
+        .unwrap_or(false);
+    if !valid {
+        return Err(ServiceError::bad_request(&crate::tr!(
+            "error.export_preset.email_unavailable"
+        )));
+    }
+    Ok(())
 }
 
 /// 解析 `extra.exportTemplates`：单条损坏只跳过该条，不拖垮其余模板。
@@ -389,6 +523,16 @@ pub async fn save_export_subscription(
         None => None,
     };
     let cron = validate_cron_expr(&dto.cron)?;
+    let notify_channels = match dto.notify_channels {
+        Some(raw) => {
+            let normalized = normalize_notify_channels(&raw)?;
+            if normalized.iter().any(|c| c == EXPORT_NOTIFY_CHANNEL_EMAIL) {
+                ensure_operator_email_available(state, operator, user_id).await?;
+            }
+            Some(normalized)
+        }
+        None => None,
+    };
     let (fields, filters) =
         crate::service::async_export_service::validate_export_definition_for_operator(
             state,
@@ -412,6 +556,7 @@ pub async fn save_export_subscription(
                 fields,
                 cron,
                 enabled: dto.enabled,
+                notify_channels,
             },
         )
         .await
@@ -626,6 +771,421 @@ async fn run_subscription_for_user(
     .await
 }
 
+/// 截断并折叠敏感路径（结果摘要/错误文案统一口径）。
+fn sanitize_result_text(raw: Option<&str>, fallback: &str) -> String {
+    let folded = crate::common::redact::fold_abs_paths(raw.unwrap_or(""));
+    let trimmed = folded.trim();
+    let truncated: String = trimmed.chars().take(300).collect();
+    if truncated.is_empty() {
+        fallback.to_string()
+    } else {
+        truncated
+    }
+}
+
+async fn send_subscription_notify_channel(
+    state: &AppState,
+    channel: &str,
+    to_addr: &str,
+    params: &std::collections::HashMap<String, String>,
+) -> Result<crate::entity::sys_msg_send_log::Model, ServiceError> {
+    let dto = crate::service::sys_msg_service::SendDto {
+        template_code: EXPORT_SUB_NOTIFY_TEMPLATE_CODE.to_string(),
+        channel_code: Some(channel.to_string()),
+        to_addr: to_addr.to_string(),
+        params: params.clone(),
+    };
+    // 平台模板 tenant_id=0：operator_tid 传 0（与 report_push / flow 站内提醒同口径）。
+    state.msg_service.send(dto, "system", 0).await
+}
+
+/// 对一条订阅的某个终态任务投递结果通知（幂等：闸 + `last_notify_task_id` 双重去重）。
+///
+/// 返回 `Ok(None)` 表示已被另一路通知、订阅已变更/删除或任务已非当前 `lastTaskId`。
+async fn notify_one_subscription(
+    state: &Arc<AppState>,
+    user_id: i64,
+    tenant_id: i64,
+    sub_id: &str,
+    task: &crate::entity::sys_task::Model,
+) -> Result<Option<ExportSubscription>, ServiceError> {
+    let task_id = task.task_id;
+    let lock_key = crate::common::write_guard::export_sub_notify_key(user_id, sub_id, task_id);
+    crate::common::write_guard::with_write_guard(
+        &state.store,
+        &lock_key,
+        EXPORT_SUB_NOTIFY_LOCK_TTL_SECS,
+        || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+        async {
+            let Some(pref) = state.user_pref_service.find_pref_model(user_id).await? else {
+                return Ok(None);
+            };
+            if pref.tenant_id != tenant_id {
+                return Ok(None);
+            }
+            let Some(sub) = extra_export_subscriptions(pref.extra.as_deref())
+                .into_iter()
+                .find(|s| s.id == sub_id)
+            else {
+                return Ok(None);
+            };
+            if sub.last_task_id != Some(task_id) || sub.last_notify_task_id == Some(task_id) {
+                return Ok(None);
+            }
+
+            let status = task.status.as_str();
+            let (status_label, fallback_result) = match status {
+                "success" => (
+                    crate::common::i18n::pick("成功", "succeeded"),
+                    crate::common::i18n::pick(
+                        "导出文件已生成，请前往任务中心查看并下载。",
+                        "The export file is ready; view and download it in Task Center.",
+                    ),
+                ),
+                "cancelled" => (
+                    crate::common::i18n::pick("已取消", "cancelled"),
+                    crate::common::i18n::pick("任务已取消。", "The task was cancelled."),
+                ),
+                _ => (
+                    crate::common::i18n::pick("失败", "failed"),
+                    crate::common::i18n::pick("导出任务执行失败。", "The export task failed."),
+                ),
+            };
+            let result_text = sanitize_result_text(task.result_msg.as_deref(), fallback_result);
+            let module_code = sub.module.code();
+
+            // 租户级 WebHook 事件：与个人渠道开关解耦（无匹配订阅即空操作）。
+            let payload = serde_json::json!({
+                "subscriptionId": sub.id,
+                "subscriptionName": sub.name,
+                "module": module_code,
+                "taskId": task_id,
+                "taskName": task.task_name,
+                "status": status,
+                "result": result_text,
+                "ownerUserId": user_id,
+                "tenantId": tenant_id,
+            });
+            crate::service::sys_web_hook_service::emit_event(
+                state.as_ref(),
+                export_subscription_event_key(status),
+                payload,
+                tenant_id,
+            )
+            .await;
+
+            let mut sent = 0usize;
+            let mut queued = 0usize;
+            let mut failed = 0usize;
+            let mut errors: Vec<String> = Vec::new();
+            let configured = sub.notify_channels.len();
+            if configured > 0 {
+                let user_repo = SysUserRepository::new(state.db.clone());
+                let active_user = user_repo
+                    .find_active_by_user_id(user_id)
+                    .await?
+                    .filter(|u| u.tenant_id == tenant_id && u.status.as_deref() == Some("0"));
+                if active_user.is_none() {
+                    failed = configured;
+                    errors.push(crate::common::i18n::pick(
+                        "归属账号不可用（已停用/已删除或租户不符）",
+                        "Owner account is unavailable (disabled/deleted or tenant mismatch)",
+                    )
+                    .to_string());
+                } else {
+                    let params = std::collections::HashMap::from([
+                        ("sub_name".to_string(), sub.name.clone()),
+                        ("task_id".to_string(), task_id.to_string()),
+                        ("task_name".to_string(), task.task_name.clone()),
+                        ("module".to_string(), module_code.to_string()),
+                        ("status".to_string(), status.to_string()),
+                        ("status_label".to_string(), status_label.to_string()),
+                        ("result".to_string(), result_text.clone()),
+                    ]);
+                    for channel in &sub.notify_channels {
+                        let to_addr = match channel.as_str() {
+                            EXPORT_NOTIFY_CHANNEL_SITE => user_id.to_string(),
+                            EXPORT_NOTIFY_CHANNEL_EMAIL => {
+                                let email = active_user
+                                    .as_ref()
+                                    .and_then(|u| u.email.as_deref())
+                                    .map(str::trim)
+                                    .filter(|e| crate::common::contact::is_valid_email(e))
+                                    .map(str::to_string);
+                                match email {
+                                    Some(addr) => addr,
+                                    None => {
+                                        failed += 1;
+                                        errors.push(format!(
+                                            "{}: {}",
+                                            channel,
+                                            crate::common::i18n::pick(
+                                                "账号邮箱未配置或格式无效",
+                                                "Account email is missing or invalid"
+                                            )
+                                        ));
+                                        continue;
+                                    }
+                                }
+                            }
+                            _ => {
+                                failed += 1;
+                                errors.push(format!(
+                                    "{}: {}",
+                                    channel,
+                                    crate::common::i18n::pick(
+                                        "不支持的通知渠道",
+                                        "Unsupported notification channel"
+                                    )
+                                ));
+                                continue;
+                            }
+                        };
+                        match send_subscription_notify_channel(state, channel, &to_addr, &params)
+                            .await
+                        {
+                            Ok(log) => match log.status.as_deref() {
+                                Some("0") => sent += 1,
+                                Some("2") => {
+                                    queued += 1;
+                                    if let Some(err) = log.last_error.as_deref() {
+                                        errors.push(format!(
+                                            "{channel}: {}",
+                                            sanitize_failure_message(err)
+                                        ));
+                                    }
+                                }
+                                _ => {
+                                    failed += 1;
+                                    errors.push(format!(
+                                        "{channel}: {}",
+                                        sanitize_failure_message(
+                                            log.last_error.as_deref().unwrap_or("")
+                                        )
+                                    ));
+                                }
+                            },
+                            Err(err) => {
+                                failed += 1;
+                                errors.push(format!(
+                                    "{channel}: {}",
+                                    sanitize_failure_message(&err.message)
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            let outcome = summarize_notify_outcome(configured, sent, queued, failed);
+            let error = if errors.is_empty() {
+                None
+            } else {
+                Some(sanitize_failure_message(&errors.join("; ")))
+            };
+            let updated = state
+                .user_pref_service
+                .record_export_subscription_notify(
+                    user_id,
+                    tenant_id,
+                    sub_id,
+                    ExportSubscriptionNotifyUpdate {
+                        task_id,
+                        status: outcome.to_string(),
+                        error: error.clone(),
+                        notified_at: now_ms(),
+                    },
+                )
+                .await?;
+            if outcome == "sent" || outcome == "skipped" || outcome == "queued" {
+                tracing::info!(
+                    "export_sub_notify: 订阅结果通知完成 sub_id={} user_id={} task_id={} status={} triggered={}",
+                    sub_id,
+                    user_id,
+                    task_id,
+                    task.status,
+                    outcome
+                );
+            } else {
+                tracing::warn!(
+                    "export_sub_notify: 订阅结果通知异常 sub_id={} user_id={} task_id={} status={} notify={} err={}",
+                    sub_id,
+                    user_id,
+                    task_id,
+                    task.status,
+                    outcome,
+                    error.as_deref().unwrap_or("")
+                );
+            }
+            Ok(updated)
+        },
+    )
+    .await
+}
+
+/// 任务 worker 终态钩子（b643）：对所有把该任务作为 `lastTaskId` 的订阅投递结果通知。
+///
+/// 无匹配订阅（普通异步导出）时立即返回；任何通知异常只记日志，不影响任务终态。
+pub async fn notify_export_task_terminal(state: &Arc<AppState>, task_id: i64) {
+    let task = match state.task_service.get_task_by_id(task_id, None).await {
+        Ok(task) => task,
+        Err(err) => {
+            tracing::debug!(
+                task_id = task_id,
+                code = err.code,
+                "export_sub_notify: 任务查询跳过"
+            );
+            return;
+        }
+    };
+    if !matches!(task.status.as_str(), "success" | "failed" | "cancelled") {
+        return;
+    }
+    let rows = match state
+        .user_pref_service
+        .list_export_subscription_pref_rows()
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(
+                task_id = task_id,
+                error = %err.message,
+                "export_sub_notify: 订阅偏好扫描失败（由调度补偿扫描兜底）"
+            );
+            return;
+        }
+    };
+    for (user_id, tenant_id, extra) in rows {
+        if task.tenant_id != tenant_id || task.operator_id != Some(user_id) {
+            continue;
+        }
+        for sub in extra_export_subscriptions(extra.as_deref()) {
+            if sub.last_task_id != Some(task_id) || sub.last_notify_task_id == Some(task_id) {
+                continue;
+            }
+            match notify_one_subscription(state, user_id, tenant_id, &sub.id, &task).await {
+                Ok(_) => {}
+                Err(err) if err.code == 429 => {
+                    tracing::debug!(
+                        task_id = task_id,
+                        sub_id = sub.id,
+                        "export_sub_notify: 另一路正在通知，跳过"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        task_id = task_id,
+                        sub_id = sub.id,
+                        code = err.code,
+                        error = %sanitize_failure_message(&err.message),
+                        "export_sub_notify: 任务终态通知失败（由调度补偿扫描重试）"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// 调度补偿扫描（b643）：每分钟由 `export_sub_due` 调用，补齐 worker 未能通知的终态任务。
+async fn sweep_export_subscription_notifications(state: &Arc<AppState>, limit: usize) -> u64 {
+    let rows = match state
+        .user_pref_service
+        .list_export_subscription_pref_rows()
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(
+                error = %err.message,
+                "export_sub_notify: 补偿扫描读取订阅失败"
+            );
+            return 0;
+        }
+    };
+    let mut processed = 0u64;
+    'outer: for (user_id, tenant_id, extra) in rows {
+        for sub in extra_export_subscriptions(extra.as_deref()) {
+            let Some(task_id) = sub.last_task_id else {
+                continue;
+            };
+            if sub.last_notify_task_id == Some(task_id) {
+                continue;
+            }
+            if processed as usize >= limit {
+                tracing::warn!(
+                    "export_sub_notify: 单轮补偿达到上限 {} 条，剩余留待下一分钟继续",
+                    limit
+                );
+                break 'outer;
+            }
+            let task = match state.task_service.get_task_by_id(task_id, None).await {
+                Ok(task) => task,
+                Err(err) if err.code == 404 => {
+                    let _ = state
+                        .user_pref_service
+                        .record_export_subscription_notify(
+                            user_id,
+                            tenant_id,
+                            &sub.id,
+                            ExportSubscriptionNotifyUpdate {
+                                task_id,
+                                status: "skipped".to_string(),
+                                error: Some(
+                                    crate::common::i18n::pick(
+                                        "任务已不存在或已删除",
+                                        "Task no longer exists or was deleted",
+                                    )
+                                    .to_string(),
+                                ),
+                                notified_at: now_ms(),
+                            },
+                        )
+                        .await;
+                    processed += 1;
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        task_id = task_id,
+                        sub_id = sub.id,
+                        code = err.code,
+                        "export_sub_notify: 补偿扫描读取任务失败"
+                    );
+                    continue;
+                }
+            };
+            if !matches!(task.status.as_str(), "success" | "failed" | "cancelled") {
+                continue;
+            }
+            if task.tenant_id != tenant_id || task.operator_id != Some(user_id) {
+                continue;
+            }
+            match notify_one_subscription(state, user_id, tenant_id, &sub.id, &task).await {
+                Ok(Some(_)) => processed += 1,
+                Ok(None) => {}
+                Err(err) if err.code == 429 => {
+                    tracing::debug!(
+                        task_id = task_id,
+                        sub_id = sub.id,
+                        "export_sub_notify: 补偿扫描撞闸，下一轮继续"
+                    );
+                }
+                Err(err) => {
+                    processed += 1;
+                    tracing::warn!(
+                        task_id = task_id,
+                        sub_id = sub.id,
+                        code = err.code,
+                        error = %sanitize_failure_message(&err.message),
+                        "export_sub_notify: 补偿通知失败"
+                    );
+                }
+            }
+        }
+    }
+    processed
+}
+
 /// 调度器每分钟调用：扫描到期启用订阅并触发异步导出任务，返回本轮成功触发的订阅数。
 pub async fn run_due_subscriptions(state: &Arc<AppState>) -> Result<u64, ServiceError> {
     let rows = state
@@ -708,6 +1268,11 @@ pub async fn run_due_subscriptions(state: &Arc<AppState>) -> Result<u64, Service
                 }
             }
         }
+    }
+    // b643：同一轮顺带补偿扫描终态任务结果通知（与订阅触发互不依赖）。
+    let notified = sweep_export_subscription_notifications(state, MAX_NOTIFY_PER_ROUND).await;
+    if notified > 0 {
+        tracing::info!("export_sub_due: 本轮补偿处理订阅结果通知 {} 条", notified);
     }
     Ok(triggered)
 }
@@ -877,12 +1442,72 @@ mod tests {
             last_task_id: None,
             last_status: None,
             last_error: None,
+            notify_channels: vec!["site".into(), "email".into()],
+            last_notify_task_id: Some(9),
+            last_notify_status: Some("sent".into()),
+            last_notify_error: None,
+            last_notify_at: Some(3),
         };
         let written = extra_with_export_subscriptions(None, std::slice::from_ref(&sub)).unwrap();
         assert_eq!(extra_export_subscriptions(written.as_deref()), vec![sub]);
         assert_eq!(
             extra_with_export_subscriptions(written.as_deref(), &[]).unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn legacy_subscription_json_missing_notify_fields_defaults() {
+        // b642 写入的存量 JSON（无 notifyChannels / lastNotify*）必须仍可解析，不能静默丢订阅。
+        let legacy = r#"{"id":"es_legacy","name":"旧订阅","module":"user","filters":{},"fields":null,"cron":"0 0 9 * * *","enabled":true,"createdAt":1,"updatedAt":2,"lastRunAt":null,"lastTaskId":10,"lastStatus":"submitted","lastError":null}"#;
+        let parsed =
+            extra_export_subscriptions(Some(&format!(r#"{{"exportSubscriptions":[{legacy}]}}"#)));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "es_legacy");
+        assert!(parsed[0].notify_channels.is_empty());
+        assert_eq!(parsed[0].last_notify_task_id, None);
+        assert_eq!(parsed[0].last_notify_status, None);
+        assert_eq!(parsed[0].last_notify_error, None);
+        assert_eq!(parsed[0].last_notify_at, None);
+    }
+
+    #[test]
+    fn notify_channels_normalize_canonical_order_and_reject_unknown() {
+        assert_eq!(
+            normalize_notify_channels(&[
+                " Email ".to_string(),
+                "site".to_string(),
+                "email".to_string()
+            ])
+            .unwrap(),
+            vec!["site".to_string(), "email".to_string()]
+        );
+        assert_eq!(
+            normalize_notify_channels(&[]).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(normalize_notify_channels(&["sms".to_string()]).is_err());
+        assert!(normalize_notify_channels(&["".to_string()]).is_err());
+    }
+
+    #[test]
+    fn notify_outcome_and_event_key_are_stable() {
+        assert_eq!(summarize_notify_outcome(0, 0, 0, 0), "skipped");
+        assert_eq!(summarize_notify_outcome(2, 2, 0, 0), "sent");
+        assert_eq!(summarize_notify_outcome(2, 1, 1, 0), "partial");
+        assert_eq!(summarize_notify_outcome(1, 0, 1, 0), "queued");
+        assert_eq!(summarize_notify_outcome(1, 0, 0, 1), "failed");
+        assert_eq!(
+            export_subscription_event_key("success"),
+            "export.subscription.completed"
+        );
+        assert_eq!(
+            export_subscription_event_key("failed"),
+            "export.subscription.failed"
+        );
+        assert_eq!(
+            export_subscription_event_key("cancelled"),
+            "export.subscription.failed"
         );
     }
 }

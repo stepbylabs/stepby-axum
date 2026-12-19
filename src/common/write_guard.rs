@@ -651,6 +651,15 @@ pub fn export_sub_run_key(user_id: i64, sub_id: &str) -> String {
     format!("{LOCK_PREFIX}export:sub:{user_id}:{sub_id}")
 }
 
+/// b643：导出定时订阅结果通知闸（按用户 + 订阅 + 任务分片）。
+///
+/// 任务 worker 终态回调与调度器每分钟补偿扫描可能同时看到同一条终态任务；
+/// 该闸保证同一订阅的同一任务只真正投递一次（站内信/邮件/WebHook 事件）。
+/// 按任务分片而不是按订阅：旧任务通知与新一轮触发的通知互不阻塞。
+pub fn export_sub_notify_key(user_id: i64, sub_id: &str, task_id: i64) -> String {
+    format!("{LOCK_PREFIX}export:sub-notify:{user_id}:{sub_id}:{task_id}")
+}
+
 /// 抢闸 → 执行 → 释放。`on_busy` 在闸已被占用时构造错误（调用方决定 409/429 与文案）。
 ///
 /// `fut` 是惰性的：抢闸失败时它**不会**被执行，所以不要在外面先做有副作用的准备动作。

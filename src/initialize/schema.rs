@@ -1107,6 +1107,9 @@ pub(crate) async fn ensure_job_log_duration_column(db: &DatabaseConnection) -> a
 ///   变量 {{title}}/{{content}}/{{footer}} 均由调用方 html_escape 后注入。
 /// - `report_push`：报表订阅站内信模板（site 渠道，经 SysMsgService::send 统一
 ///   投递内核——尊重用户消息偏好/免打扰 + 失败进重试链）。
+/// - `export_sub_notify`（b643）：导出订阅结果通知模板（站内信/邮件共用，按渠道覆写
+///   `channel_code`）；同时幂等补齐默认 `email` 渠道（配置为空时复用全局 SMTP，
+///   与 site 渠道同样走 SysMsgService 统一投递内核）。
 ///
 /// 表不存在（极旧存量库）时跳过；与代码侧"模板缺失回落内置默认"双保险。
 pub(crate) async fn ensure_msg_template_seeds(db: &DatabaseConnection) -> anyhow::Result<()> {
@@ -1114,6 +1117,16 @@ pub(crate) async fn ensure_msg_template_seeds(db: &DatabaseConnection) -> anyhow
         return Ok(());
     }
     let now = flow_now(db);
+    if sso_table_exists(db, "sys_msg_channel").await? {
+        flow_insert(
+            db,
+            &format!(
+                "sys_msg_channel (channel_name, channel_code, channel_type, config_json, status, remark, create_by, create_time, del_flag) VALUES \
+                 ('邮件渠道', 'email', 'email', NULL, '0', '系统通知邮件渠道（复用全局 SMTP）', 'admin', {now}, '0')"
+            ),
+        )
+        .await?;
+    }
     // 公告邮件正文骨架（与 sys_notice_service 内置回落内容保持一致）
     let notice_email_content = "<div style=\"font-family: Arial, sans-serif; line-height: 1.6; max-width: 800px; margin: 0 auto; padding: 20px;\">\
 <h2 style=\"color: #409EFF; border-bottom: 2px solid #409EFF; padding-bottom: 10px;\">{{title}}</h2>\
@@ -1138,6 +1151,14 @@ pub(crate) async fn ensure_msg_template_seeds(db: &DatabaseConnection) -> anyhow
             "{{content}}",
             "G-16 报表订阅站内信模板（site 渠道统一投递）",
         ),
+        (
+            "导出订阅结果通知",
+            "export_sub_notify",
+            "site",
+            "导出订阅：{{sub_name}} {{status_label}}",
+            "导出订阅「{{sub_name}}」（任务 #{{task_id}}，{{task_name}}）已{{status_label}}。{{result}}请登录系统在任务中心查看并下载。",
+            "b643 导出订阅结果通知模板（站内信/邮件共用，按渠道覆写 channel_code）",
+        ),
     ];
     for (name, code, channel, subject, content, remark) in seeds {
         flow_insert(
@@ -1149,7 +1170,9 @@ pub(crate) async fn ensure_msg_template_seeds(db: &DatabaseConnection) -> anyhow
         )
         .await?;
     }
-    tracing::info!("平台默认消息模板 seed 完成（notice_email / report_push，G-16）");
+    tracing::info!(
+        "平台默认消息模板 seed 完成（notice_email / report_push / export_sub_notify + email 渠道，G-16/b643）"
+    );
     Ok(())
 }
 

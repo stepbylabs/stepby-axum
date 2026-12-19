@@ -21,9 +21,10 @@ use crate::entity::sys_user_pref::Model as PrefModel;
 use crate::repository::sys_user_pref::SysUserPrefRepository;
 use crate::service::async_import_service::AsyncImportModule;
 use crate::service::export_preset_service::{
-    ExportSubscription, ExportSubscriptionRunUpdate, ExportTemplate, ValidatedExportSubscription,
-    ValidatedExportTemplate, extra_export_subscriptions, extra_export_templates,
-    extra_with_export_subscriptions, extra_with_export_templates,
+    ExportSubscription, ExportSubscriptionNotifyUpdate, ExportSubscriptionRunUpdate,
+    ExportTemplate, ValidatedExportSubscription, ValidatedExportTemplate,
+    extra_export_subscriptions, extra_export_templates, extra_with_export_subscriptions,
+    extra_with_export_templates,
 };
 use crate::service::import_template::normalize_selected_fields;
 use crate::service::sys_audit_change_service::{
@@ -1468,6 +1469,17 @@ impl SysUserPrefService {
                     })
                     .unwrap_or(true);
                 let keep_runtime = previous.as_ref().filter(|_| !definition_changed);
+                let notify_channels = draft.notify_channels.clone().unwrap_or_else(|| {
+                    previous
+                        .as_ref()
+                        .map(|s| s.notify_channels.clone())
+                        .unwrap_or_default()
+                });
+                let notify_changed = previous
+                    .as_ref()
+                    .map(|s| s.notify_channels != notify_channels)
+                    .unwrap_or(false);
+                let keep_notify_runtime = keep_runtime.filter(|_| !notify_changed);
                 let item = ExportSubscription {
                     id: previous
                         .as_ref()
@@ -1485,6 +1497,13 @@ impl SysUserPrefService {
                     last_task_id: keep_runtime.and_then(|s| s.last_task_id),
                     last_status: keep_runtime.and_then(|s| s.last_status.clone()),
                     last_error: keep_runtime.and_then(|s| s.last_error.clone()),
+                    notify_channels,
+                    last_notify_task_id: keep_notify_runtime.and_then(|s| s.last_notify_task_id),
+                    last_notify_status: keep_notify_runtime
+                        .and_then(|s| s.last_notify_status.clone()),
+                    last_notify_error: keep_notify_runtime
+                        .and_then(|s| s.last_notify_error.clone()),
+                    last_notify_at: keep_notify_runtime.and_then(|s| s.last_notify_at),
                 };
                 match existing_idx {
                     Some(i) => list[i] = item,
@@ -1564,6 +1583,53 @@ impl SysUserPrefService {
                 sub.last_task_id = update.last_task_id;
                 sub.last_status = Some(update.last_status);
                 sub.last_error = update.last_error;
+                let updated = sub.clone();
+                let extra = extra_with_export_subscriptions(base_extra.as_deref(), &list)?;
+                model.tenant_id = tenant_id;
+                model.extra = extra;
+                self.pref_repo.upsert(user_id, &model).await?;
+                Ok(Some(updated))
+            },
+        )
+        .await
+    }
+
+    /// b643：回写某条订阅的最近结果通知状态（写闸内重读；要求 `last_task_id == task_id`
+    /// 且尚未对同一任务通知过，订阅已变更/删除/租户不符返回 None）。
+    pub async fn record_export_subscription_notify(
+        &self,
+        user_id: i64,
+        tenant_id: i64,
+        sub_id: &str,
+        update: ExportSubscriptionNotifyUpdate,
+    ) -> Result<Option<ExportSubscription>, ServiceError> {
+        let key = crate::common::write_guard::user_pref_key(user_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            PREF_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            async {
+                let Some(mut model) = self.pref_repo.find_by_user_id(user_id).await? else {
+                    return Ok(None);
+                };
+                if model.tenant_id != tenant_id {
+                    return Ok(None);
+                }
+                let base_extra = model.extra.clone();
+                let mut list = extra_export_subscriptions(base_extra.as_deref());
+                let Some(sub) = list.iter_mut().find(|s| s.id == sub_id) else {
+                    return Ok(None);
+                };
+                if sub.last_task_id != Some(update.task_id)
+                    || sub.last_notify_task_id == Some(update.task_id)
+                {
+                    return Ok(None);
+                }
+                sub.last_notify_task_id = Some(update.task_id);
+                sub.last_notify_status = Some(update.status);
+                sub.last_notify_error = update.error;
+                sub.last_notify_at = Some(update.notified_at);
                 let updated = sub.clone();
                 let extra = extra_with_export_subscriptions(base_extra.as_deref(), &list)?;
                 model.tenant_id = tenant_id;
@@ -4285,6 +4351,7 @@ mod tests {
                     fields: None,
                     cron: "0 0 9 * * *".into(),
                     enabled: true,
+                    notify_channels: Some(vec!["site".into()]),
                 },
             )
             .await
@@ -4292,6 +4359,7 @@ mod tests {
         assert_eq!(subs.len(), 1);
         let sid = subs[0].id.clone();
         assert!(sid.starts_with("es_"));
+        assert_eq!(subs[0].notify_channels, vec!["site".to_string()]);
         let created_sub = subs[0].clone();
 
         let recorded = svc
@@ -4312,6 +4380,40 @@ mod tests {
         assert_eq!(recorded.last_task_id, Some(77));
         assert_eq!(recorded.last_status.as_deref(), Some("submitted"));
 
+        // b643：通知态回写按 lastTaskId 幂等绑定，同任务重复回写返回 None。
+        let notified = svc
+            .record_export_subscription_notify(
+                uid,
+                1,
+                &sid,
+                ExportSubscriptionNotifyUpdate {
+                    task_id: 77,
+                    status: "sent".into(),
+                    error: None,
+                    notified_at: 1_700_000_000_500,
+                },
+            )
+            .await
+            .expect("回写通知态")
+            .expect("任务与 lastTaskId 对齐");
+        assert_eq!(notified.last_notify_task_id, Some(77));
+        assert_eq!(notified.last_notify_status.as_deref(), Some("sent"));
+        let dup = svc
+            .record_export_subscription_notify(
+                uid,
+                1,
+                &sid,
+                ExportSubscriptionNotifyUpdate {
+                    task_id: 77,
+                    status: "failed".into(),
+                    error: Some("dup".into()),
+                    notified_at: 1,
+                },
+            )
+            .await
+            .expect("重复通知查询");
+        assert!(dup.is_none());
+
         let renamed = svc
             .save_export_subscription(
                 uid,
@@ -4324,6 +4426,7 @@ mod tests {
                     fields: None,
                     cron: "0 0 9 * * *".into(),
                     enabled: false,
+                    notify_channels: None,
                 },
             )
             .await
@@ -4333,6 +4436,35 @@ mod tests {
         assert_eq!(renamed[0].created_at, created_sub.created_at);
         assert_eq!(renamed[0].last_task_id, Some(77));
         assert_eq!(renamed[0].last_run_at, Some(1_700_000_000_000));
+        // 未提交 notifyChannels（None）必须保留原通知渠道与通知运行态。
+        assert_eq!(renamed[0].notify_channels, vec!["site".to_string()]);
+        assert_eq!(renamed[0].last_notify_task_id, Some(77));
+        assert_eq!(renamed[0].last_notify_status.as_deref(), Some("sent"));
+
+        let channels_changed = svc
+            .save_export_subscription(
+                uid,
+                1,
+                ValidatedExportSubscription {
+                    id: Some(sid.clone()),
+                    name: "每日用户-改".into(),
+                    module: AsyncExportModule::User,
+                    filters: serde_json::json!({"userName": "alice"}),
+                    fields: None,
+                    cron: "0 0 9 * * *".into(),
+                    enabled: false,
+                    notify_channels: Some(vec!["email".into(), "site".into()]),
+                },
+            )
+            .await
+            .expect("修改通知渠道");
+        assert_eq!(
+            channels_changed[0].notify_channels,
+            vec!["email".to_string(), "site".to_string()]
+        );
+        // 定义未变：任务态保留；通知渠道变更：通知态清空。
+        assert_eq!(channels_changed[0].last_task_id, Some(77));
+        assert_eq!(channels_changed[0].last_notify_task_id, None);
 
         let cron_changed = svc
             .save_export_subscription(
@@ -4346,6 +4478,7 @@ mod tests {
                     fields: None,
                     cron: "0 0 10 * * *".into(),
                     enabled: true,
+                    notify_channels: None,
                 },
             )
             .await
@@ -4354,6 +4487,29 @@ mod tests {
         assert_eq!(cron_changed[0].last_task_id, None);
         assert_eq!(cron_changed[0].last_run_at, None);
         assert_eq!(cron_changed[0].last_status, None);
+        // 修改定义清空任务态/通知态，但通知渠道仍保留（未显式提交也沿用）。
+        assert_eq!(
+            cron_changed[0].notify_channels,
+            vec!["email".to_string(), "site".to_string()]
+        );
+        assert_eq!(cron_changed[0].last_notify_task_id, None);
+
+        // 任务不再匹配 lastTaskId 时，通知态回写拒绝。
+        let stale = svc
+            .record_export_subscription_notify(
+                uid,
+                1,
+                &sid,
+                ExportSubscriptionNotifyUpdate {
+                    task_id: 77,
+                    status: "sent".into(),
+                    error: None,
+                    notified_at: 1,
+                },
+            )
+            .await
+            .expect("陈旧任务通知查询");
+        assert!(stale.is_none());
 
         // 跨租户回写不生效。
         let wrong_tenant = svc

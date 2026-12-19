@@ -5,7 +5,7 @@
 //! - payload_example：真实字段样例（JSON 文本），test-send 直接用它构造真实出站投递；
 //! - enabled：'1'=启用 '0'=停用（停用仅表示目录下架展示，不影响已派发中的事件）。
 //!
-//! 迁移：m20261003_000002_webhook_event（含 16 个种子事件）。
+//! 迁移：m20261003_000002_webhook_event（含 18 个种子事件；b643 追加导出订阅事件）。
 
 use chrono::NaiveDateTime;
 use sea_orm::entity::prelude::*;

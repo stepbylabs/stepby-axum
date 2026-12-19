@@ -799,6 +799,9 @@ async fn run_job(state: Arc<AppState>, job: PreparedJob) {
             "异步导出成功后元数据清理失败（文件可能残留）"
         );
     }
+    // b643：若本任务是导出订阅的 lastTaskId，终态落库后立即投递结果通知
+    // （站内信/邮件 + WebHook 事件）；失败时调度补偿扫描兜底，不阻断任务终态。
+    crate::service::export_preset_service::notify_export_task_terminal(&state, task_id).await;
 }
 
 /// 上报进度（静默失败只记 WARN：进度缺失不影响产物与终态）。

@@ -259,6 +259,18 @@ pub const WEBHOOK_SEED_EVENTS: &[(&str, &str, &str, &str)] = &[
         "回调配置手动测试发送时触发（test-send / test 通用样例事件）",
         r#"{"hookId":1,"hookName":"示例回调","eventKey":"webhook.test","time":"2026-10-03 00:00:00"}"#,
     ),
+    (
+        "export.subscription.completed",
+        "导出订阅完成",
+        "导出定时订阅的异步导出任务成功完成后触发（payload 含订阅/任务/归属人）",
+        r#"{"subscriptionId":"es_1","subscriptionName":"每日用户导出","module":"user","taskId":100,"taskName":"用户管理导出","status":"success","ownerUserId":1,"tenantId":0,"time":"2026-12-19 00:00:00"}"#,
+    ),
+    (
+        "export.subscription.failed",
+        "导出订阅失败/取消",
+        "导出定时订阅的异步导出任务失败或被取消后触发（payload 含结果摘要，已折叠绝对路径）",
+        r#"{"subscriptionId":"es_1","subscriptionName":"每日用户导出","module":"user","taskId":100,"taskName":"用户管理导出","status":"failed","result":"导出失败","ownerUserId":1,"tenantId":0,"time":"2026-12-19 00:00:00"}"#,
+    ),
 ];
 
 // ==================== 单一事实源（迁移 up 与 initialize 兜底共用） ====================

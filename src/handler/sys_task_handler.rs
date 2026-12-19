@@ -292,13 +292,12 @@ pub async fn download_async_export(
 
     let user_id = operator.user_id_i64()?;
     if task.operator_id != Some(user_id) {
-        let is_superadmin = operator.pat_scopes().is_none() && {
-            let perms = state
-                .menu_service
-                .get_permissions_by_user_id(user_id)
-                .await?;
-            perms.iter().any(|p| p == "*:*:*")
-        };
+        let perms = state
+            .menu_service
+            .get_permissions_by_user_id(user_id)
+            .await?;
+        let is_superadmin =
+            crate::middleware::permission::is_platform_superadmin(operator.pat_scopes(), &perms);
         if !is_superadmin {
             return Err(AppError::new(
                 403,

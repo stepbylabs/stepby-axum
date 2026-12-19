@@ -1148,6 +1148,18 @@ pub(crate) fn effective_perm_allows(
     user_has && scope_ok
 }
 
+/// 非 PAT 平台超管判定（异步导出/导入的任务归属旁路单一事实源：仅任务创建者或
+/// 平台超管可下载/取消/重试，PAT 一律不享该旁路）。
+///
+/// 超管语义仍只由 [`effective_perm_allows`] 承载；三处任务归属入口（异步导出下载、
+/// 导入报告下载、任务取消/重试）统一调用本函数，避免各自手写权限串比较绕过 PAT scope。
+pub(crate) fn is_platform_superadmin(
+    pat_scopes: Option<&[String]>,
+    permissions: &[String],
+) -> bool {
+    pat_scopes.is_none() && effective_perm_allows(None, permissions, "*:*:*")
+}
+
 /// 返回路由权限映射表中出现的全部权限标识（去重、排序），供契约测试与 sys_menu.perms 比对。
 ///
 /// 这是权限契约测试（integration_tests/menu_perm_contract.rs）的单一数据源：
@@ -1344,7 +1356,8 @@ fn is_tenant_management_path(path: &str) -> bool {
 mod tests {
     use super::{
         async_import_route_alternatives, effective_perm_allows, get_required_perm,
-        is_login_only_path, is_pat_management_path, is_tenant_management_path,
+        is_login_only_path, is_pat_management_path, is_platform_superadmin,
+        is_tenant_management_path,
     };
 
     // ===== b478：PAT 不得触碰认证器 / 第二因素 / 第三方绑定 =====
@@ -1609,6 +1622,21 @@ mod tests {
             &perms,
             "system:user:list"
         ));
+    }
+
+    #[test]
+    fn platform_superadmin_bypass_rejects_pat_even_with_full_scope() {
+        let super_perms = vec!["*:*:*".to_string()];
+        assert!(is_platform_superadmin(None, &super_perms));
+        assert!(!is_platform_superadmin(
+            None,
+            &["system:task:list".to_string()]
+        ));
+        let full_scope = vec!["*:*:*".to_string()];
+        assert!(
+            !is_platform_superadmin(Some(&full_scope), &super_perms),
+            "任务归属旁路仅面向非 PAT 平台超管，PAT 一律不得借属主超管身份越权"
+        );
     }
 
     #[test]

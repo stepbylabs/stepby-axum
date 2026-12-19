@@ -450,6 +450,8 @@ error:
     subscription_name_conflict: "同一导出模块下已存在同名订阅"
     subscription_limit: "导出定时订阅数量已达上限（最多 %{max} 个）"
     owner_unavailable: "订阅归属账号已停用、已删除或租户不匹配，无法执行导出"
+    notify_channel_invalid: "结果通知渠道仅支持站内信（site）或邮件（email）"
+    email_unavailable: "当前账号未配置有效邮箱，无法选择邮件通知"
   gen:
     time_format: 时间格式不正确
     int_default: 整数类型默认值不是有效数字

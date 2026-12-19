@@ -85,13 +85,12 @@ async fn ensure_action_allowed(
     if task.operator_id == Some(user_id) {
         return Ok(());
     }
-    let is_superadmin = operator.pat_scopes().is_none() && {
-        let perms = state
-            .menu_service
-            .get_permissions_by_user_id(user_id)
-            .await?;
-        perms.iter().any(|p| p == "*:*:*")
-    };
+    let perms = state
+        .menu_service
+        .get_permissions_by_user_id(user_id)
+        .await?;
+    let is_superadmin =
+        crate::middleware::permission::is_platform_superadmin(operator.pat_scopes(), &perms);
     if is_superadmin {
         Ok(())
     } else {

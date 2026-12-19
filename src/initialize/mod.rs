@@ -772,9 +772,9 @@ impl AppInitializer {
             .await
             .map_err(|e| anyhow::anyhow!("初始化 job 日志耗时列失败: {}", e))?;
 
-        // 4.5c-c G-16：平台默认消息模板 seed（notice_email / report_push，幂等）。
-        //      公告邮件与报表订阅站内信自此走 sys_msg_template 存储（管理页可改），
-        //      模板缺失时代码回落内置默认（行为兜底，不是功能缺失）。
+        // 4.5c-c G-16/b643：平台默认消息模板 seed（notice_email / report_push / export_sub_notify
+        //      + email 渠道，幂等）。公告邮件、报表订阅站内信与导出订阅结果通知自此走
+        //      sys_msg_template 存储（管理页可改），模板缺失时代码回落内置默认（行为兜底，不是功能缺失）。
         ensure_msg_template_seeds(&db)
             .await
             .map_err(|e| anyhow::anyhow!("初始化消息模板 seed 失败: {}", e))?;
@@ -867,7 +867,7 @@ impl AppInitializer {
             .map_err(|e| anyhow::anyhow!("初始化审计合规域兜底失败: {}", e))?;
 
         // 4.5f 开放域 Webhook 兜底（等价迁移 m20261003_000002_webhook_event）：
-        //      sys_webhook_event 建表 + 16 个种子事件 + subscribed_events/source/
+        //      sys_webhook_event 建表 + 18 个种子事件 + subscribed_events/source/
         //      access_key/secret_key 列 + uk_sys_pat_access_key + 菜单按钮 3562/3563。
         ensure_webhook_event_tables(&db)
             .await
