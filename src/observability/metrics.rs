@@ -15,6 +15,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 直方图采样桶边界（秒）。默认 `[5ms,10,25,50,100,250,500,1000ms]`。
 pub const DURATION_BUCKETS_S: &[f64] = &[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0];
@@ -58,6 +59,29 @@ impl Default for DurationSeries {
     }
 }
 
+/// b650：OTLP Exemplar 快照条目（某个指标+标签序列最近一次可导出请求的 trace 关联）。
+///
+/// 只在 OTLP metrics 导出启用且当前请求 trace 通过采样时写入；`value` 语义由调用方决定：
+/// counter 固定为本次增量 1.0，histogram 为本次耗时秒数（OTLP Exemplar.asDouble）。
+#[derive(Debug, Clone)]
+pub(crate) struct MetricExemplar {
+    pub(crate) trace_id: String,
+    pub(crate) span_id: String,
+    pub(crate) value: f64,
+    pub(crate) time_unix_nano: u64,
+}
+
+/// Exemplar 有界容量（每个指标+标签序列一条，超出淘汰最旧一条）
+const EXEMPLAR_MAX_ENTRIES: usize = 1024;
+
+fn now_unix_nanos() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .min(u64::MAX as u128) as u64
+}
+
 /// 指标注册表
 pub struct MetricsRegistry {
     counters: RwLock<HashMap<LabelSet, u64>>,
@@ -96,9 +120,11 @@ pub struct MetricsRegistry {
     /// outcome：`ok` / `error` / `timeout` / `panic` / `rejected`（背压或闸门拒绝）
     outbound_counters: RwLock<HashMap<(String, String), u64>>,
     /// b646：OTLP 导出批次计数（signal, outcome）→ 次数。
-    /// signal：`traces` / `metrics` / `logs`；outcome：`ok` / `error` / `dropped`。
+    /// signal：`traces` / `metrics` / `logs`；outcome：`ok` / `error` / `dropped` / `sampled_out`。
     /// 与 `outbound_counters` 分开：导出器自身成败不能让业务出站故障率失真。
     otlp_exports: RwLock<HashMap<(String, String), u64>>,
+    /// b650：OTLP Exemplar 快照（key = 指标名 + 排序后标签键；有界，仅启用 OTLP metrics 时写入）
+    exemplars: Mutex<HashMap<String, MetricExemplar>>,
     /// b72：出站依赖 / 后台任务耗时直方图（component → 系列）
     outbound_durations: RwLock<HashMap<String, OutboundDurationSeries>>,
     /// b147：操作录制链路事件计数（phase, outcome）→ 次数。
@@ -201,6 +227,7 @@ impl Default for MetricsRegistry {
             job_durations: RwLock::new(HashMap::new()),
             outbound_counters: RwLock::new(HashMap::new()),
             otlp_exports: RwLock::new(HashMap::new()),
+            exemplars: Mutex::new(HashMap::new()),
             recording_counters: RwLock::new(HashMap::new()),
             outbound_durations: RwLock::new(HashMap::new()),
             recent_5xx: Mutex::new(VecDeque::new()),
@@ -267,7 +294,23 @@ impl MetricsRegistry {
 
     /// 记录一次请求
     pub fn record(&self, method: &str, status: u16, path: &str, duration_secs: f64) {
+        self.record_with_trace(method, status, path, duration_secs, None);
+    }
+
+    /// b650：记录一次请求并可携带请求采样上下文快照（由 `monitoring_middleware` 从响应 extensions 读取）。
+    /// `trace` 为 `None` 时回退到当前 task-local `CURRENT_TRACE`（直接调用/集成测试作用域内仍可采集）。
+    pub(crate) fn record_with_trace(
+        &self,
+        method: &str,
+        status: u16,
+        path: &str,
+        duration_secs: f64,
+        trace: Option<&crate::observability::trace::TraceSamplingSnapshot>,
+    ) {
         self.total_requests.fetch_add(1, Ordering::Relaxed);
+        // b650：在请求 trace 作用域内且导出与采样都允许时，为 HTTP counter/histogram 采集 Exemplar。
+        // OTLP 关闭时 exemplar_trace_ids 只做一次原子位图判断即返回，不产生额外锁/克隆开销。
+        let exemplar_ids = crate::observability::otlp::exemplar_trace_ids(status, trace);
         let key = LabelSet {
             method: method.to_string(),
             status: status.to_string(),
@@ -306,6 +349,78 @@ impl MetricsRegistry {
             if duration_secs <= *bound {
                 series.buckets[i] += 1;
             }
+        }
+        drop(durations);
+
+        if let Some((trace_id, span_id)) = exemplar_ids {
+            let labels = vec![
+                ("method".to_string(), method.to_string()),
+                ("status".to_string(), status.to_string()),
+                ("path".to_string(), path.to_string()),
+            ];
+            let now = now_unix_nanos();
+            self.record_exemplar(
+                "stepby_http_requests_total",
+                &labels,
+                &trace_id,
+                &span_id,
+                1.0,
+                now,
+            );
+            self.record_exemplar(
+                "stepby_http_request_duration_seconds",
+                &labels,
+                &trace_id,
+                &span_id,
+                duration_secs,
+                now,
+            );
+        }
+    }
+
+    /// b650：写入一条指标 Exemplar（同指标+标签序列后写覆盖前写；容量满淘汰最旧一条）。
+    pub(crate) fn record_exemplar(
+        &self,
+        metric_name: &str,
+        labels: &[(String, String)],
+        trace_id: &str,
+        span_id: &str,
+        value: f64,
+        time_unix_nano: u64,
+    ) {
+        if !value.is_finite() {
+            return;
+        }
+        let key = crate::observability::otlp::exemplar_key(metric_name, labels);
+        let mut map = match self.exemplars.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if !map.contains_key(&key)
+            && map.len() >= EXEMPLAR_MAX_ENTRIES
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, e)| e.time_unix_nano)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+        map.insert(
+            key,
+            MetricExemplar {
+                trace_id: trace_id.to_string(),
+                span_id: span_id.to_string(),
+                value,
+                time_unix_nano,
+            },
+        );
+    }
+
+    /// b650：获取 Exemplar 快照（供 OTLP metrics 组装；克隆量受 EXEMPLAR_MAX_ENTRIES 限定）。
+    pub(crate) fn exemplar_snapshot(&self) -> HashMap<String, MetricExemplar> {
+        match self.exemplars.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
         }
     }
 

@@ -220,12 +220,14 @@ cp config/config.toml.example config/config.toml
 
 ### 4.1.1 外部 APM / OTLP 导出（运行时可选，默认关闭）
 
-`[monitor.otlp]` 控制向外部 OTLP/HTTP（JSON）Collector 或 APM 网关导出 traces / metrics / logs。
-默认 `mode = "off"`，不启用时零出站、零行为变化；不需要安装额外 crate 或重编二进制。
+`[monitor.otlp]` 控制向外部 OTLP/HTTP Collector 或 APM 网关导出 traces / metrics / logs
+（JSON 或 protobuf 编码，均走 OTLP/HTTP 协议）。默认 `mode = "off"`，不启用时零出站、零行为变化；
+不需要安装额外 crate 或重编二进制。
 
 ```toml
 [monitor.otlp]
 mode = "otlp-http"                       # off（默认）/ otlp-http
+protocol = "http-json"                   # http-json（默认）/ http-protobuf；grpc 未实现，启动告警禁用
 endpoint = "http://127.0.0.1:4318"        # 基础地址，导出器自动追加 /v1/traces|metrics|logs
 service_name = "stepby-axum"
 timeout_secs = 5
@@ -235,6 +237,8 @@ queue_capacity = 2048
 export_traces = true
 export_metrics = true
 export_logs = true
+trace_sample_ratio = 1.0                 # 根链路采样比例 0.0..=1.0（默认全采样）
+trace_sample_errors = true               # 5xx 无视采样比例强制导出 trace
 ```
 
 常用环境变量（优先级高于配置文件，遵循 OpenTelemetry 约定）：
@@ -242,21 +246,51 @@ export_logs = true
 | 环境变量 | 说明 |
 |---------|------|
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | 非空即写入 endpoint；若 `mode = "off"` 会自动切换为 `otlp-http` |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/json` 或 `http/protobuf`（兼容 `http-json`/`http-protobuf`）；`grpc` 明确拒绝并在启动时 WARN 禁用外部导出，不静默降级 |
 | `OTEL_SERVICE_NAME` | 覆盖 `service.name` 资源属性，默认 `stepby-axum` |
 | `OTEL_EXPORTER_OTLP_TIMEOUT` | 超时毫秒数（转换为 1..=60 秒） |
 | `OTEL_METRIC_EXPORT_INTERVAL` | 指标导出周期毫秒数（转换为 1..=300 秒） |
 | `OTEL_EXPORTER_OTLP_HEADERS` | 全局鉴权/租户头，`key=value,key2=value2`；**不写入 Settings/日志** |
 | `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_HEADERS` | 按信号追加/覆盖请求头 |
+| `OTEL_TRACES_SAMPLER` | `always_on` / `parentbased_always_on`（默认）/ `always_off` / `parentbased_always_off` / `traceidratio` / `parentbased_traceidratio` |
+| `OTEL_TRACES_SAMPLER_ARG` | `traceidratio` 系列采样比例（0.0..=1.0）；非法值启动 WARN 并禁用外部导出 |
+
+编码与互操作口径：
+
+- `http-json` 发送 `application/json`，`http-protobuf` 发送官方 OTLP protobuf wire format
+  （`application/x-protobuf`）。两者复用同一套 OTLP 语义载荷（字段、时间戳、脱敏、Exemplar 组装），
+  不是两套实现；protobuf 编码器为零新增依赖的手写实现，由独立 `opentelemetry-proto` 官方解码器
+  在测试与探针中按官方类型解码校验（字段编号/类型/打包数组/Exemplar/partial_success）。
+- `grpc` 协议**未实现**：如需 gRPC 接入，请部署 OpenTelemetry Collector 的 OTLP/gRPC 接收端，
+  由 Collector 的 `otlphttp` receiver 或本导出器直接走 OTLP/HTTP（Collector 常见部署方式）。
+  应用不会伪造 gRPC 客户端，也不会把 `grpc` 配置静默降级为 JSON；启动日志 WARN 后禁用外部导出，
+  进程内 `/metrics`、TraceBus、ErrorLogBus 保持可用。
+- **采样策略**：入队前对根 trace 做确定性比例采样，按 `trace_id` 末 8 字节大端 u64 右移 1 位
+  与 `ratio * 2^63` 比较（与官方 OpenTelemetry SDK `TraceIdRatioBased` 判定一致，多实例可复现）；
+  带合法入站 `traceparent` 的链路沿用父采样（本地 TraceBus 只记录已采样父链路，等价 ParentBased）；
+  `trace_sample_errors = true` 时 `status >= 500` 无视比例强制保留；被比例丢弃计入
+  `stepby_otlp_exports_total{signal="traces",outcome="sampled_out"}`，不登记告警错误事件，
+  也不影响业务响应。默认 `trace_sample_ratio = 1.0` 行为与历史一致（全部保留）。
+- **Exemplars**：仅在 OTLP metrics 启用且请求 trace 已本地采样并通过采样判定时，为
+  `stepby_http_requests_total`（增量 1.0）与 `stepby_http_request_duration_seconds`（耗时秒数）
+  记录携带 `traceId`/`spanId`/`timeUnixNano`/`asDouble` 的 Exemplar（有界 1024 条，最旧淘汰），
+  随 JSON 与 protobuf 的 dataPoint 导出；Prometheus `/metrics` 文本格式不变。
+- **直方图桶语义**：Prometheus `_bucket` 是累计计数，OTLP HistogramDataPoint.bucketCounts 是
+  单桶增量，导出前已逐桶做差（`sum(bucketCounts) == count`），避免后端再次累加导致桶计数膨胀。
+- **partial_success**：2xx 响应体在 JSON/protobuf 两种编码下都会解析 `partial_success`
+  （`rejectedSpans`/`rejectedDataPoints`/`rejectedLogRecords` 或 snake_case 别名与 `errorMessage`；
+  响应体上限 64 KiB）；只要服务端明确部分拒绝或给出错误消息，就按 `outcome="error"` 计数、
+  登记 `otlp_export_error` 近期事件并限频 WARN（脱敏 reason），不会把 HTTP 200 误记为成功。
 
 安全与降级口径：endpoint 仅允许 `http`/`https`，禁止 userinfo/query/fragment 与 `/v1/*` 后缀；
 出站不跟随重定向，避免鉴权头被带到其它主机；有界队列满时丢弃并计入
-`stepby_otlp_exports_total{signal,outcome="dropped"}` 不阻塞业务；网络/非 2xx 失败只计入
+`stepby_otlp_exports_total{signal,outcome="dropped"}` 不阻塞业务；网络/非 2xx/partial_success 失败只计入
 `outcome="error"` 并限频输出 WARN（60 秒）；请求头 Debug 仅打印条数，错误日志/导出日志正文脱敏
 （Bearer/JWT/敏感键值/query/绝对路径）；启动配置非法或客户端构造失败只 WARN 禁用，不阻断启动；
 进程优雅停机时刷出尾部批次（内部 8 秒收敛）。Kubernetes/Helm 部署可通过 `extraEnv` 传端点，把
 `OTEL_EXPORTER_OTLP_HEADERS` 放入 Secret 并用 `extraEnvFromSecretKeys` 注入，避免明文落入 values。
-未启用或非法配置不会写入任何占位导出；采集侧需部署支持 OTLP/HTTP JSON 的 Collector/APM（如
-OpenTelemetry Collector 的 `otlphttp` receiver、Jaeger/Tempo、Prometheus OTLP receiver 等）。
+未启用或非法配置不会写入任何占位导出；采集侧需部署支持 OTLP/HTTP JSON 或 protobuf 的
+Collector/APM（如 OpenTelemetry Collector 的 `otlphttp` receiver、Jaeger/Tempo、Prometheus OTLP receiver 等）。
 
 ### 4.1.2 国密与全链路加密（b647）
 

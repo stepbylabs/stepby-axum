@@ -409,11 +409,53 @@ impl TraceCollector {
                 .unwrap_or_default(),
         )
     }
+
+    /// b650：读取采样决策所需的请求上下文（trace_id, root_span_id, 是否有上游父链路, 本地是否采样）。
+    pub fn sampling_context(&self) -> (String, String, bool, bool) {
+        let snapshot = self.sampling_snapshot();
+        (
+            snapshot.trace_id,
+            snapshot.span_id,
+            snapshot.has_parent,
+            snapshot.locally_sampled,
+        )
+    }
+
+    /// b650：采样上下文快照（由 `request_id_middleware` 写入响应 extensions，
+    /// 供位于 trace 作用域之外的 `monitoring_middleware` 采集 Exemplar）。
+    pub fn sampling_snapshot(&self) -> TraceSamplingSnapshot {
+        let (trace_id, span_id) = self.ids();
+        TraceSamplingSnapshot {
+            trace_id,
+            span_id,
+            has_parent: self.root_parent_span_id.is_some(),
+            locally_sampled: self.sampled,
+        }
+    }
+}
+
+/// b650：跨中间件传递的请求采样上下文（响应 extensions 载体）。
+///
+/// `monitoring_middleware` 位于 `request_id_middleware` 之外：其 `next.run(req).await` 返回后
+/// `CURRENT_TRACE` task-local 已退出作用域。若只在监控中间件里读取 task-local，
+/// Exemplar 将永远采集不到；由 `request_id_middleware` 将快照写入响应扩展，监控中间件读取。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraceSamplingSnapshot {
+    pub trace_id: String,
+    pub span_id: String,
+    pub has_parent: bool,
+    pub locally_sampled: bool,
 }
 
 /// b646：读取当前请求的 (trace_id, root_span_id)；后台任务/无请求作用域返回 None。
 pub fn current_trace_ids() -> Option<(String, String)> {
     CURRENT_TRACE.try_with(|c| c.ids()).ok()
+}
+
+/// b650：读取当前请求的采样上下文（Exemplar 采集与 OTLP trace 采样共用同一判定）；
+/// 后台任务/无请求作用域返回 None。
+pub(crate) fn current_trace_sampling_context() -> Option<(String, String, bool, bool)> {
+    CURRENT_TRACE.try_with(|c| c.sampling_context()).ok()
 }
 
 // 当前请求的链路采集器（task-local；后台任务/无请求上下文时不存在）

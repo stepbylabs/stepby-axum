@@ -127,6 +127,7 @@ async fn real_global_buses_export_to_local_otlp_collector() {
         export_traces: true,
         export_metrics: true,
         export_logs: true,
+        ..OtlpConfig::default()
     };
     assert!(otlp::init_from_settings(&cfg), "exporter should initialize");
     assert!(otlp::is_enabled());

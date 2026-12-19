@@ -1,21 +1,34 @@
-//! b646：外部 APM / OTLP/HTTP（JSON）可观测性导出。
+//! b646/b650：外部 APM / OTLP/HTTP（JSON / protobuf）可观测性导出。
 //!
 //! ## 目标
 //!
 //! 让系统既有的三类**真实信号**可以被任何兼容 OpenTelemetry OTLP/HTTP 的 APM 采集：
 //!
 //! - **traces**：`middleware::request_id` 采集的每条 W3C 链路（`TraceBus`，根 span + 中间件/处理器子 span，
-//!   入站 `traceparent` 的 parent-span-id 原样挂回上游链路）；
+//!   入站 `traceparent` 的 parent-span-id 原样挂回上游链路）；b650 支持按比例采样（父采样优先、5xx 强制保留）；
 //! - **metrics**：`/metrics` 同一份 `MetricsRegistry::render_prometheus()` 快照（counter/gauge/histogram
-//!   全量逐条转换为 OTLP Metrics JSON，避免"另一套漏掉指标的假导出"）；
+//!   全量逐条转换为 OTLP Metrics JSON，避免"另一套漏掉指标的假导出"）；b650 附带真实请求 Exemplar
+//!   （traceId/spanId 采样关联）并把 Prometheus 累计桶正确换算为 OTLP 单桶计数；
 //! - **logs**：`ErrorCaptureLayer` 进入 `ErrorLogBus` 的 ERROR 级事件（附带当前请求 traceId/spanId；
 //!   导出前统一脱敏：路径折叠、query 值、JSON/表单敏感键、Bearer/JWT 令牌）。
+//!
+//! ## 协议与互操作（b650）
+//!
+//! - 默认 `protocol = "http-json"` 保持零行为变化；`protocol = "http-protobuf"`（或标准环境变量
+//!   `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`）使用 `otlp_proto` 真实编码官方
+//!   `ExportTraceServiceRequest` / `ExportMetricsServiceRequest` / `ExportLogsServiceRequest`，
+//!   与 OTel Collector `otlphttp` 及官方 SDK 的默认 protobuf 传输互通；不新增 crate 依赖。
+//! - 未实现 gRPC 传输：`OTEL_EXPORTER_OTLP_PROTOCOL=grpc` 会被明确识别并在启动时告警禁用外部导出
+//!   （不静默降级 JSON、不占位假 gRPC）；需要 gRPC 的部署可由 Collector 的 OTLP/HTTP 接收端接入。
+//! - Exemplar 只在 OTLP metrics 启用且当前请求 trace 通过采样时写入 `MetricsRegistry`，
+//!   随 `stepby_http_requests_total` / `stepby_http_request_duration_seconds` 的 dataPoint 导出。
+//! - 2xx 响应会检查 `partial_success.rejected_*` / `errorMessage`；部分拒绝按失败计数、登记告警并限频 WARN。
 //!
 //! ## 为什么不是继续用旧的 `feature = "otlp"`（G-13b）
 //!
 //! 旧的 gRPC/tonic 编译期层只在 `cargo build --features otlp` 时存在、只覆盖 tracing span、不支持
 //! metrics/logs、无法在运行期灰度开关；且与现有进程内 TraceSpan 数据是两套口径。b646 改为运行期
-//! 可选（默认 `mode = "off"`）的 **OTLP/HTTP JSON** 实现：
+//! 可选（默认 `mode = "off"`）的 **OTLP/HTTP** 实现：
 //!
 //! - 零新增 crate 依赖（复用既有 `reqwest` 与 `common::outbound_client` 的 TLS 回落策略）；
 //! - 不跟随重定向（`Policy::none()`），鉴权头只发往管理员配置的 Collector 基础地址，避免 3xx 外带；
@@ -27,12 +40,13 @@
 //! ## 配置
 //!
 //! `[monitor.otlp]`（见 `config/settings.rs::OtlpConfig`），或标准环境变量
-//! `OTEL_EXPORTER_OTLP_ENDPOINT`（自动开启）、`OTEL_SERVICE_NAME`、
-//! `OTEL_EXPORTER_OTLP_TIMEOUT`（毫秒）、`OTEL_METRIC_EXPORT_INTERVAL`（毫秒）。
+//! `OTEL_EXPORTER_OTLP_ENDPOINT`（自动开启）、`OTEL_EXPORTER_OTLP_PROTOCOL`、`OTEL_SERVICE_NAME`、
+//! `OTEL_EXPORTER_OTLP_TIMEOUT`（毫秒）、`OTEL_METRIC_EXPORT_INTERVAL`（毫秒）、
+//! `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG`。
 //! 凭据类请求头只从环境变量 `OTEL_EXPORTER_OTLP_HEADERS` 与
 //! `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_HEADERS`（分信号覆盖通用头）读取，不写入 Settings / 配置文件。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -46,7 +60,8 @@ use tokio::task::JoinHandle;
 use crate::common::outbound_client;
 use crate::config::settings::OtlpConfig;
 use crate::observability::error_log::ErrorEntry;
-use crate::observability::metrics::MetricsRegistry;
+use crate::observability::metrics::{MetricExemplar, MetricsRegistry};
+use crate::observability::otlp_proto;
 use crate::observability::trace::{TraceRecord, TraceSpanRecord, current_trace_ids};
 
 /// OTLP Logs severity number：ERROR（OpenTelemetry Logs Data Model）
@@ -76,10 +91,64 @@ struct ExportedLog {
     span_id: Option<String>,
 }
 
+/// b650：OTLP/HTTP 传输编码
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OtlpWireFormat {
+    Json,
+    Protobuf,
+}
+
+impl OtlpWireFormat {
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::Json => "application/json",
+            Self::Protobuf => "application/x-protobuf",
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Json => "http-json",
+            Self::Protobuf => "http-protobuf",
+        }
+    }
+}
+
+/// b650：trace 采样运行期配置（根因判定见 [`trace_sampling_decision`]）
+#[derive(Debug, Clone, Copy)]
+struct TraceSamplingConfig {
+    ratio: f64,
+    sample_errors: bool,
+}
+
+impl Default for TraceSamplingConfig {
+    fn default() -> Self {
+        Self {
+            ratio: 1.0,
+            sample_errors: true,
+        }
+    }
+}
+
+/// b650：单条 trace 的导出采样判定结果（父采样优先；5xx 可按配置强制保留）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TraceSamplingDecision {
+    Sampled,
+    SampledErrorOverride,
+    DroppedByRatio,
+}
+
+impl TraceSamplingDecision {
+    pub(crate) fn is_sampled(self) -> bool {
+        !matches!(self, Self::DroppedByRatio)
+    }
+}
+
 /// 解析后的运行期配置（已校验 URL / 夹取边界；凭据 headers 不进此结构）
 #[derive(Debug, Clone)]
 struct ResolvedOtlpConfig {
     endpoint: String,
+    protocol: OtlpWireFormat,
     service_name: String,
     timeout: Duration,
     interval: Duration,
@@ -88,6 +157,115 @@ struct ResolvedOtlpConfig {
     export_traces: bool,
     export_metrics: bool,
     export_logs: bool,
+    trace_sample_ratio: f64,
+    trace_sample_errors: bool,
+}
+
+/// b650：全局采样配置（`init_from_settings` 写入一次；`notify_trace`/Exemplar 共用同一判定）
+static TRACE_SAMPLING: OnceLock<TraceSamplingConfig> = OnceLock::new();
+
+/// b650：确定性 trace 采样判定。
+///
+/// - 带上游父链路的记录沿用父采样（本地 `TraceBus` 只在父 `traceparent` sampled=1 时落记录，
+///   因此到达导出队列的父链路一律保留，等价 OpenTelemetry ParentBased 语义）；
+/// - 根链路按 `trace_id` 末 8 字节（大端 u64 右移 1 位）与比例阈值确定性判定，
+///   与官方 OpenTelemetry SDK `TraceIdRatioBased` 的 `sample_based_on_probability` 完全一致
+///   （同一 trace_id 在官方 SDK 服务与本服务得到相同采样决策，多实例一致）；
+/// - `sample_errors=true` 时 `status >= 500` 在比例判定前强制保留（错误链路优先排查）。
+pub(crate) fn trace_sampling_decision(
+    ratio: f64,
+    sample_errors: bool,
+    trace_id: &str,
+    has_parent: bool,
+    status: u16,
+) -> TraceSamplingDecision {
+    if has_parent {
+        return TraceSamplingDecision::Sampled;
+    }
+    if sample_errors && status >= 500 {
+        return TraceSamplingDecision::SampledErrorOverride;
+    }
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return TraceSamplingDecision::DroppedByRatio;
+    }
+    if ratio >= 1.0 {
+        return TraceSamplingDecision::Sampled;
+    }
+    // 与 opentelemetry_sdk::trace::sampler::sample_based_on_probability 保持一致：
+    // 取 trace_id 末 8 字节（最后 16 个十六进制字符）大端 u64 右移 1 位，与 ratio * 2^63 做严格小于比较。
+    let Some(suffix) = trace_id
+        .get(16..32)
+        .and_then(|raw| u64::from_str_radix(raw, 16).ok())
+    else {
+        return TraceSamplingDecision::DroppedByRatio;
+    };
+    let threshold = (ratio.max(0.0) * (1u64 << 63) as f64) as u64;
+    if (suffix >> 1) < threshold {
+        TraceSamplingDecision::Sampled
+    } else {
+        TraceSamplingDecision::DroppedByRatio
+    }
+}
+
+fn current_sampling() -> TraceSamplingConfig {
+    TRACE_SAMPLING.get().copied().unwrap_or_default()
+}
+
+/// 当前请求是否应采集 Exemplar（仅 metrics 导出启用、请求已本地采样且通过 OTLP 采样判定）。
+///
+/// `snapshot` 由外层监控中间件从响应 extensions 传入；`None` 时回退到当前 task-local
+/// `CURRENT_TRACE`（显式作用域/测试路径）。
+pub(crate) fn exemplar_trace_ids(
+    status: u16,
+    snapshot: Option<&crate::observability::trace::TraceSamplingSnapshot>,
+) -> Option<(String, String)> {
+    if ENABLED_SIGNALS.load(Ordering::Relaxed) & SIGNAL_METRICS == 0 {
+        return None;
+    }
+    let ctx = match snapshot {
+        Some(ctx) => ctx.clone(),
+        None => {
+            let (trace_id, span_id, has_parent, locally_sampled) =
+                crate::observability::trace::current_trace_sampling_context()?;
+            crate::observability::trace::TraceSamplingSnapshot {
+                trace_id,
+                span_id,
+                has_parent,
+                locally_sampled,
+            }
+        }
+    };
+    exemplar_ids_from_snapshot(status, &ctx)
+}
+
+/// b650：根据请求采样上下文快照判定是否产出 Exemplar (trace_id, span_id)。
+/// 与 `monitoring_middleware` 传入的响应扩展快照解耦，便于单测覆盖跨中间件传递后的判定。
+pub(crate) fn exemplar_ids_from_snapshot(
+    status: u16,
+    ctx: &crate::observability::trace::TraceSamplingSnapshot,
+) -> Option<(String, String)> {
+    if !ctx.locally_sampled {
+        return None;
+    }
+    let sampling = current_sampling();
+    if trace_sampling_decision(
+        sampling.ratio,
+        sampling.sample_errors,
+        &ctx.trace_id,
+        ctx.has_parent,
+        status,
+    )
+    .is_sampled()
+    {
+        Some((ctx.trace_id.clone(), ctx.span_id.clone()))
+    } else {
+        None
+    }
+}
+
+/// b650：Exemplar 存储键（指标名 + 排序后标签键，与 Prometheus 文本解析后的标签顺序解耦）。
+pub(crate) fn exemplar_key(metric_name: &str, labels: &[(String, String)]) -> String {
+    format!("{metric_name}\u{1d}{}", labels_key(labels))
 }
 
 /// 三类信号各自解析好的请求头（通用头 + 分信号覆盖）
@@ -131,9 +309,22 @@ pub fn is_enabled() -> bool {
     ITEMS_TX.get().is_some()
 }
 
-/// 向导出队列投递一条链路（未启用时不克隆；队列满计入 dropped，不阻塞）
+/// 向导出队列投递一条链路（未启用/采样丢弃时不克隆；队列满计入 dropped，不阻塞）
 pub(crate) fn notify_trace(record: &TraceRecord) {
     if ENABLED_SIGNALS.load(Ordering::Relaxed) & SIGNAL_TRACES == 0 {
+        return;
+    }
+    let sampling = current_sampling();
+    let decision = trace_sampling_decision(
+        sampling.ratio,
+        sampling.sample_errors,
+        &record.trace_id,
+        record.parent_span_id.is_some(),
+        record.status,
+    );
+    if !decision.is_sampled() {
+        // b650：比例采样丢弃是预期行为，单独计入 sampled_out，不登记告警错误事件
+        MetricsRegistry::global().record_otlp_export("traces", "sampled_out");
         return;
     }
     let Some(tx) = ITEMS_TX.get() else {
@@ -188,6 +379,29 @@ fn resolve_config(cfg: &OtlpConfig) -> Result<Option<ResolvedOtlpConfig>, String
             cfg.mode
         ));
     }
+    let protocol_raw = cfg.protocol.trim().to_ascii_lowercase();
+    let protocol = match protocol_raw.as_str() {
+        "http-json" | "json" => OtlpWireFormat::Json,
+        "http-protobuf" | "protobuf" => OtlpWireFormat::Protobuf,
+        "grpc" => {
+            return Err(
+                "protocol=grpc 未实现（本导出器仅支持 OTLP/HTTP JSON 与 protobuf；gRPC 请经 Collector 的 OTLP/HTTP 接收端接入）"
+                    .to_string(),
+            );
+        }
+        _ => {
+            return Err(format!(
+                "不支持的 monitor.otlp.protocol={:?}（仅支持 \"http-json\" 或 \"http-protobuf\"）",
+                cfg.protocol
+            ));
+        }
+    };
+    if !cfg.trace_sample_ratio.is_finite() || !(0.0..=1.0).contains(&cfg.trace_sample_ratio) {
+        return Err(format!(
+            "monitor.otlp.trace_sample_ratio 必须在 0.0..=1.0（当前 {}）",
+            cfg.trace_sample_ratio
+        ));
+    }
     let endpoint_raw = cfg.endpoint.trim();
     if endpoint_raw.is_empty() {
         return Err("mode=otlp-http 但 endpoint 为空".to_string());
@@ -231,6 +445,7 @@ fn resolve_config(cfg: &OtlpConfig) -> Result<Option<ResolvedOtlpConfig>, String
     };
     Ok(Some(ResolvedOtlpConfig {
         endpoint: parsed.as_str().trim_end_matches('/').to_string(),
+        protocol,
         service_name,
         timeout: Duration::from_secs(cfg.timeout_secs.clamp(1, 60)),
         interval: Duration::from_secs(cfg.interval_secs.clamp(1, 300)),
@@ -239,6 +454,8 @@ fn resolve_config(cfg: &OtlpConfig) -> Result<Option<ResolvedOtlpConfig>, String
         export_traces: cfg.export_traces,
         export_metrics: cfg.export_metrics,
         export_logs: cfg.export_logs,
+        trace_sample_ratio: cfg.trace_sample_ratio,
+        trace_sample_errors: cfg.trace_sample_errors,
     }))
 }
 
@@ -665,7 +882,7 @@ fn non_le_labels(labels: &[(String, String)]) -> (Vec<(String, String)>, Option<
     (out, le)
 }
 
-fn labels_key(labels: &[(String, String)]) -> String {
+pub(crate) fn labels_key(labels: &[(String, String)]) -> String {
     let mut normalized = labels.to_vec();
     normalized.sort();
     normalized
@@ -687,11 +904,13 @@ struct HistogramGroup {
 ///
 /// 覆盖本项目全部三类指标：counter → Sum(CUMULATIVE, monotonic=true)、gauge → Gauge、
 /// histogram → Histogram(CUMULATIVE，含 explicitBounds/bucketCounts/sum/count)。
+/// b650：Prometheus 桶是累计值，写入 OTLP 前换算为单桶增量；有对应 Exemplar 时挂到 dataPoint。
 fn build_metrics_payload(
     prometheus_text: &str,
     service_name: &str,
     start_nanos: u64,
     now_nanos: u64,
+    exemplars: &HashMap<String, MetricExemplar>,
 ) -> Value {
     let mut helps: BTreeMap<String, String> = BTreeMap::new();
     let mut kinds: BTreeMap<String, PromKind> = BTreeMap::new();
@@ -750,12 +969,21 @@ fn build_metrics_payload(
             PromKind::Counter | PromKind::Gauge => {
                 let mut points = Vec::new();
                 for sample in samples.iter().filter(|s| &s.name == name) {
-                    points.push(json!({
+                    let mut point = json!({
                         "attributes": labels_attributes(&sample.labels),
                         "startTimeUnixNano": start_nanos.to_string(),
                         "timeUnixNano": now_nanos.to_string(),
                         "asDouble": sample.value,
-                    }));
+                    });
+                    if let Some(exemplar) = exemplars.get(&exemplar_key(name, &sample.labels))
+                        && let Some(obj) = point.as_object_mut()
+                    {
+                        obj.insert(
+                            "exemplars".to_string(),
+                            Value::Array(vec![exemplar_json(exemplar)]),
+                        );
+                    }
+                    points.push(point);
                 }
                 if points.is_empty() {
                     continue;
@@ -824,8 +1052,14 @@ fn build_metrics_payload(
                         .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
                     let mut explicit_bounds = Vec::new();
                     let mut bucket_counts = Vec::new();
-                    for (bound, count) in &buckets {
-                        bucket_counts.push(count.to_string());
+                    // b650：Prometheus 的 `_bucket{le=...}` 是累计计数；OTLP HistogramDataPoint
+                    // 的 bucketCounts 是**单桶增量**（非累计），必须逐桶做差后写入，否则后端
+                    // 再次累加会导致桶计数成倍膨胀（真实语义缺陷修复）。
+                    let mut previous_cumulative = 0u64;
+                    for (bound, cumulative) in &buckets {
+                        let bucket_count = cumulative.saturating_sub(previous_cumulative);
+                        previous_cumulative = *cumulative;
+                        bucket_counts.push(bucket_count.to_string());
                         if bound.is_finite() {
                             explicit_bounds.push(*bound);
                         }
@@ -834,7 +1068,7 @@ fn build_metrics_payload(
                         .count
                         .or_else(|| buckets.last().map(|(_, c)| *c))
                         .unwrap_or(0);
-                    points.push(json!({
+                    let mut point = json!({
                         "attributes": labels_attributes(&group.labels),
                         "startTimeUnixNano": start_nanos.to_string(),
                         "timeUnixNano": now_nanos.to_string(),
@@ -842,7 +1076,16 @@ fn build_metrics_payload(
                         "sum": group.sum.unwrap_or(0.0),
                         "bucketCounts": bucket_counts,
                         "explicitBounds": explicit_bounds,
-                    }));
+                    });
+                    if let Some(exemplar) = exemplars.get(&exemplar_key(name, &group.labels))
+                        && let Some(obj) = point.as_object_mut()
+                    {
+                        obj.insert(
+                            "exemplars".to_string(),
+                            Value::Array(vec![exemplar_json(exemplar)]),
+                        );
+                    }
+                    points.push(point);
                 }
                 if points.is_empty() {
                     continue;
@@ -869,6 +1112,16 @@ fn build_metrics_payload(
     })
 }
 
+/// 把内部 Exemplar 快照转为 OTLP JSON Exemplar（traceId/spanId 按 OTLP JSON 规范用十六进制字符串）。
+fn exemplar_json(exemplar: &MetricExemplar) -> Value {
+    json!({
+        "timeUnixNano": exemplar.time_unix_nano.to_string(),
+        "asDouble": exemplar.value,
+        "traceId": exemplar.trace_id,
+        "spanId": exemplar.span_id,
+    })
+}
+
 struct SignalHealth {
     last_error_warn: Option<Instant>,
     was_failing: bool,
@@ -885,6 +1138,7 @@ impl SignalHealth {
 
 struct WorkerConfig {
     endpoint: String,
+    protocol: OtlpWireFormat,
     service_name: String,
     interval: Duration,
     batch_size: usize,
@@ -895,6 +1149,155 @@ struct WorkerConfig {
     headers: SignalHeaders,
     metrics: Arc<MetricsRegistry>,
     started_nanos: u64,
+}
+
+fn record_otlp_success(cfg: &WorkerConfig, signal: &str, health: &mut SignalHealth) -> bool {
+    if health.was_failing {
+        health.was_failing = false;
+        tracing::info!(
+            signal,
+            endpoint = %cfg.endpoint,
+            "OTLP 导出已恢复（Collector 重新可达）"
+        );
+    }
+    health.last_error_warn = None;
+    cfg.metrics.record_otlp_export(signal, "ok");
+    true
+}
+
+fn record_otlp_failure(
+    cfg: &WorkerConfig,
+    signal: &str,
+    health: &mut SignalHealth,
+    reason: &str,
+    started: Instant,
+) -> bool {
+    health.was_failing = true;
+    let now = Instant::now();
+    if health
+        .last_error_warn
+        .is_none_or(|t| now.duration_since(t) >= ERROR_WARN_INTERVAL)
+    {
+        health.last_error_warn = Some(now);
+        let safe_reason = sanitize_telemetry_text(reason);
+        tracing::warn!(
+            signal,
+            endpoint = %cfg.endpoint,
+            error = %safe_reason,
+            "OTLP 导出失败，本批已丢弃（不影响业务；后续周期继续尝试）"
+        );
+    }
+    cfg.metrics.record_otlp_export(signal, "error");
+    // b648：非成功批次登记近期事件，供告警指标 otlp_export_errors_5m 采集
+    cfg.metrics
+        .record_recent_event(crate::observability::metrics::RECENT_EVENT_OTLP_ERROR);
+    // 统一出站指标（B.4）：同时按 component=otlp 记一次，通用看板与告警无需了解内部信号分桶。
+    cfg.metrics
+        .record_outbound("otlp", "error", started.elapsed().as_secs_f64());
+    false
+}
+
+/// 2xx 响应体上限（OTLP partial_success 响应体通常为空或几十字节；防止异常/恶意
+/// 对端用超大 2xx 响应耗尽内存）。
+const MAX_OTLP_RESPONSE_BODY: usize = 64 * 1024;
+
+async fn read_limited_response_body(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
+    if let Some(len) = response.content_length()
+        && len > MAX_OTLP_RESPONSE_BODY as u64
+    {
+        return Err(format!(
+            "Collector 2xx 响应体超过 {MAX_OTLP_RESPONSE_BODY} 字节上限（Content-Length={len}）"
+        ));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("读取 Collector 响应失败: {e}"))?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_OTLP_RESPONSE_BODY {
+            return Err(format!(
+                "Collector 2xx 响应体超过 {MAX_OTLP_RESPONSE_BODY} 字节上限"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// b650：检查 2xx 响应里的 `partial_success`。返回 `Some(原因)` 表示服务端明确拒绝了部分数据，
+/// 按失败计数/告警处理（HTTP 层成功但数据已丢）；空体/无拒绝返回 `None`。
+fn partial_success_detail(
+    protocol: OtlpWireFormat,
+    signal: &str,
+    body: &[u8],
+) -> Result<Option<String>, String> {
+    let is_blank = body.iter().all(u8::is_ascii_whitespace);
+    if is_blank {
+        return Ok(None);
+    }
+    match protocol {
+        OtlpWireFormat::Json => {
+            let value: Value = serde_json::from_slice(body)
+                .map_err(|e| format!("2xx 响应体 JSON 解析失败: {e}"))?;
+            let Some(partial) = value
+                .get("partialSuccess")
+                .or_else(|| value.get("partial_success"))
+                .and_then(Value::as_object)
+            else {
+                return Ok(None);
+            };
+            let rejected_key = match signal {
+                "traces" => "rejectedSpans",
+                "metrics" => "rejectedDataPoints",
+                "logs" => "rejectedLogRecords",
+                _ => "rejected",
+            };
+            let rejected_alt = match signal {
+                "traces" => "rejected_spans",
+                "metrics" => "rejected_data_points",
+                "logs" => "rejected_log_records",
+                _ => "rejected",
+            };
+            let rejected = partial
+                .get(rejected_key)
+                .or_else(|| partial.get(rejected_alt))
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_u64().and_then(|n| i64::try_from(n).ok()))
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                })
+                .unwrap_or(0);
+            let message = partial
+                .get("errorMessage")
+                .or_else(|| partial.get("error_message"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if rejected > 0 || message.is_some() {
+                let msg = message
+                    .map(|m| format!("；message={m}"))
+                    .unwrap_or_default();
+                return Ok(Some(format!(
+                    "Collector 部分拒绝（rejected={rejected}{msg}）"
+                )));
+            }
+            Ok(None)
+        }
+        OtlpWireFormat::Protobuf => {
+            let Some((rejected, message)) = otlp_proto::decode_partial_success_protobuf(body)
+                .map_err(|e| format!("2xx 响应体 protobuf 解析失败: {e}"))?
+            else {
+                return Ok(None);
+            };
+            let msg = message
+                .map(|m| format!("；message={m}"))
+                .unwrap_or_default();
+            Ok(Some(format!(
+                "Collector 部分拒绝（rejected={rejected}{msg}）"
+            )))
+        }
+    }
 }
 
 async fn post_signal(
@@ -908,73 +1311,63 @@ async fn post_signal(
     let started = Instant::now();
     let path_suffix = path_suffix.trim_start_matches('/');
     let url = format!("{}/{path_suffix}", cfg.endpoint);
+    let body = match cfg.protocol {
+        OtlpWireFormat::Json => {
+            serde_json::to_vec(payload).map_err(|e| format!("请求体 JSON 序列化失败: {e}"))
+        }
+        OtlpWireFormat::Protobuf => otlp_proto::encode_request(signal, payload),
+    };
+    let body = match body {
+        Ok(body) => body,
+        Err(reason) => {
+            return record_otlp_failure(cfg, signal, health, &reason, started);
+        }
+    };
     let result = cfg
         .client
         .post(&url)
         .headers(headers.clone())
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .json(payload)
+        // 必须在 headers 之后覆盖，防止外部误配 content-type 导致 Collector 解析失败
+        .header(reqwest::header::CONTENT_TYPE, cfg.protocol.content_type())
+        .body(body)
         .send()
         .await;
-    let outcome = match result {
+    match result {
         Ok(response) if response.status().is_success() => {
-            if health.was_failing {
-                health.was_failing = false;
-                tracing::info!(
-                    signal,
-                    endpoint = %cfg.endpoint,
-                    "OTLP 导出已恢复（Collector 重新可达）"
-                );
+            let status = response.status();
+            let bytes = match read_limited_response_body(response).await {
+                Ok(bytes) => bytes,
+                Err(reason) => {
+                    return record_otlp_failure(cfg, signal, health, &reason, started);
+                }
+            };
+            match partial_success_detail(cfg.protocol, signal, &bytes) {
+                Ok(Some(detail)) => {
+                    let reason = format!("HTTP {} {detail}", status.as_u16());
+                    record_otlp_failure(cfg, signal, health, &reason, started)
+                }
+                Ok(None) => record_otlp_success(cfg, signal, health),
+                Err(reason) => record_otlp_failure(cfg, signal, health, &reason, started),
             }
-            health.last_error_warn = None;
-            "ok"
         }
         Ok(response) => {
             let status = response.status().as_u16();
-            health.was_failing = true;
-            let now = Instant::now();
-            if health
-                .last_error_warn
-                .is_none_or(|t| now.duration_since(t) >= ERROR_WARN_INTERVAL)
-            {
-                health.last_error_warn = Some(now);
-                tracing::warn!(
-                    signal,
-                    endpoint = %cfg.endpoint,
-                    status,
-                    "OTLP 导出返回非 2xx，本批已丢弃（不影响业务；后续周期继续尝试）"
-                );
-            }
-            "error"
+            record_otlp_failure(
+                cfg,
+                signal,
+                health,
+                &format!("HTTP {status}（非 2xx）"),
+                started,
+            )
         }
-        Err(err) => {
-            health.was_failing = true;
-            let now = Instant::now();
-            if health
-                .last_error_warn
-                .is_none_or(|t| now.duration_since(t) >= ERROR_WARN_INTERVAL)
-            {
-                health.last_error_warn = Some(now);
-                tracing::warn!(
-                    signal,
-                    endpoint = %cfg.endpoint,
-                    error = %err,
-                    "OTLP 导出请求失败，本批已丢弃（不影响业务；后续周期继续尝试）"
-                );
-            }
-            "error"
-        }
-    };
-    cfg.metrics.record_otlp_export(signal, outcome);
-    // b648：非成功批次登记近期事件，供告警指标 otlp_export_errors_5m 采集
-    if outcome != "ok" {
-        cfg.metrics
-            .record_recent_event(crate::observability::metrics::RECENT_EVENT_OTLP_ERROR);
+        Err(err) => record_otlp_failure(
+            cfg,
+            signal,
+            health,
+            &format!("请求发送失败: {err}"),
+            started,
+        ),
     }
-    // 统一出站指标（B.4）：同时按 component=otlp 记一次，通用看板与告警无需了解内部信号分桶。
-    cfg.metrics
-        .record_outbound("otlp", outcome, started.elapsed().as_secs_f64());
-    outcome == "ok"
 }
 
 async fn flush_traces(
@@ -1030,9 +1423,15 @@ async fn flush_metrics(cfg: &WorkerConfig, health: &mut SignalHealth) {
         return;
     }
     let prometheus_text = cfg.metrics.render_prometheus();
+    let exemplars = cfg.metrics.exemplar_snapshot();
     let now = now_unix_nanos();
-    let payload =
-        build_metrics_payload(&prometheus_text, &cfg.service_name, cfg.started_nanos, now);
+    let payload = build_metrics_payload(
+        &prometheus_text,
+        &cfg.service_name,
+        cfg.started_nanos,
+        now,
+        &exemplars,
+    );
     let count = payload
         .pointer("/resourceMetrics/0/scopeMetrics/0/metrics")
         .and_then(|v| v.as_array())
@@ -1146,6 +1545,7 @@ pub fn init_from_settings(cfg: &OtlpConfig) -> bool {
     let queue_capacity = resolved.queue_capacity;
     let worker_cfg = WorkerConfig {
         endpoint: resolved.endpoint.clone(),
+        protocol: resolved.protocol,
         service_name: resolved.service_name.clone(),
         interval: resolved.interval,
         batch_size: resolved.batch_size,
@@ -1173,6 +1573,15 @@ pub fn init_from_settings(cfg: &OtlpConfig) -> bool {
         tracing::warn!("OTLP 导出器已初始化过，忽略重复初始化");
         return false;
     }
+    if TRACE_SAMPLING
+        .set(TraceSamplingConfig {
+            ratio: resolved.trace_sample_ratio,
+            sample_errors: resolved.trace_sample_errors,
+        })
+        .is_err()
+    {
+        tracing::warn!("OTLP 采样配置已初始化过，忽略重复写入");
+    }
     let headers_debug = format!("{:?}", worker_cfg.headers);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let join = tokio::spawn(run_worker(rx, shutdown_rx, worker_cfg));
@@ -1189,18 +1598,21 @@ pub fn init_from_settings(cfg: &OtlpConfig) -> bool {
     tracing::info!(
         endpoint = %resolved.endpoint,
         service_name = %resolved.service_name,
+        protocol = %resolved.protocol.as_str(),
         signals = ?format_args!(
             "traces={},metrics={},logs={}",
             resolved.export_traces,
             resolved.export_metrics,
             resolved.export_logs
         ),
+        trace_sample_ratio = resolved.trace_sample_ratio,
+        trace_sample_errors = resolved.trace_sample_errors,
         interval_secs = resolved.interval.as_secs(),
         timeout_secs = resolved.timeout.as_secs(),
         batch_size = resolved.batch_size,
         queue_capacity,
         headers = ?headers_debug,
-        "OTLP/HTTP 外部导出已启用（b646）"
+        "OTLP/HTTP 外部导出已启用（b646/b650）"
     );
     true
 }
@@ -1460,7 +1872,7 @@ stepby_http_request_duration_seconds_bucket{path=\"/health\",le=\"0.01\"} 3\n\
 stepby_http_request_duration_seconds_bucket{path=\"/health\",le=\"+Inf\"} 4\n\
 stepby_http_request_duration_seconds_sum{path=\"/health\"} 0.25\n\
 stepby_http_request_duration_seconds_count{path=\"/health\"} 4\n";
-        let payload = build_metrics_payload(prom, "svc", 100, 200);
+        let payload = build_metrics_payload(prom, "svc", 100, 200, &HashMap::new());
         let metrics = payload
             .pointer("/resourceMetrics/0/scopeMetrics/0/metrics")
             .and_then(|v| v.as_array())
@@ -1489,7 +1901,7 @@ stepby_http_request_duration_seconds_count{path=\"/health\"} 4\n";
         assert_eq!(hist["histogram"]["aggregationTemporality"], 2);
         let dp = &hist["histogram"]["dataPoints"][0];
         assert_eq!(dp["explicitBounds"], json!([0.005, 0.01]));
-        assert_eq!(dp["bucketCounts"], json!(["1", "3", "4"]));
+        assert_eq!(dp["bucketCounts"], json!(["1", "2", "1"]));
         assert_eq!(dp["count"], "4");
         assert_eq!(dp["sum"], 0.25);
         assert_eq!(dp["attributes"][0]["value"]["stringValue"], "/health");
@@ -1635,6 +2047,7 @@ stepby_http_request_duration_seconds_count{path=\"/health\"} 4\n";
         );
         WorkerConfig {
             endpoint: format!("http://{addr}"),
+            protocol: OtlpWireFormat::Json,
             service_name: "stepby-axum-test".to_string(),
             interval,
             batch_size: 16,
@@ -1755,6 +2168,45 @@ stepby_http_request_duration_seconds_count{path=\"/health\"} 4\n";
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oversized_2xx_response_body_is_counted_as_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind oversized server");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let payload = vec![b'x'; MAX_OTLP_RESPONSE_BODY + 1024];
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&payload);
+            let _ = stream.flush();
+        });
+        let registry = Arc::new(MetricsRegistry::default());
+        let cfg = test_worker_config(addr, registry.clone(), Duration::from_secs(5));
+        let mut health = SignalHealth::new();
+        let payload = build_traces_payload(&[sample_trace(200)], "svc", 1);
+        let ok = post_signal(
+            &cfg,
+            "traces",
+            "v1/traces",
+            &cfg.headers.traces,
+            &payload,
+            &mut health,
+        )
+        .await;
+        assert!(!ok, "oversized 2xx response must fail");
+        let _ = server.join();
+        let prom = registry.render_prometheus();
+        assert!(
+            prom.contains("stepby_otlp_exports_total{signal=\"traces\",outcome=\"error\"} 1"),
+            "{prom}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn non_2xx_and_redirect_do_not_follow_or_leak_headers() {
         let (addr, captured, stop, server) = spawn_capture_server(true);
         let registry = Arc::new(MetricsRegistry::default());
@@ -1823,5 +2275,208 @@ stepby_http_request_duration_seconds_count{path=\"/health\"} 4\n";
                 .render_prometheus()
                 .contains("stepby_otlp_exports_total{signal=\"traces\",outcome=\"dropped\"}")
         );
+    }
+
+    #[test]
+    fn resolve_config_accepts_protobuf_and_rejects_grpc_or_bad_ratio() {
+        let mut cfg = OtlpConfig {
+            mode: "otlp-http".to_string(),
+            endpoint: "http://127.0.0.1:4318".to_string(),
+            protocol: "http-protobuf".to_string(),
+            trace_sample_ratio: 0.25,
+            trace_sample_errors: false,
+            ..OtlpConfig::default()
+        };
+        let resolved = resolve_config(&cfg).unwrap().unwrap();
+        assert_eq!(resolved.protocol, OtlpWireFormat::Protobuf);
+        assert_eq!(resolved.protocol.content_type(), "application/x-protobuf");
+        assert_eq!(resolved.trace_sample_ratio, 0.25);
+        assert!(!resolved.trace_sample_errors);
+
+        cfg.protocol = "grpc".to_string();
+        let err = resolve_config(&cfg).unwrap_err();
+        assert!(err.contains("grpc"), "unexpected error: {err}");
+
+        cfg.protocol = "http-json".to_string();
+        for ratio in [-0.01, 1.01, f64::NAN] {
+            cfg.trace_sample_ratio = ratio;
+            assert!(
+                resolve_config(&cfg).is_err(),
+                "ratio {ratio} must be rejected"
+            );
+        }
+        cfg.trace_sample_ratio = 1.0;
+        let resolved = resolve_config(&cfg).unwrap().unwrap();
+        assert_eq!(resolved.protocol, OtlpWireFormat::Json);
+        assert_eq!(resolved.protocol.content_type(), "application/json");
+    }
+
+    #[test]
+    fn trace_sampling_decision_is_deterministic_and_error_aware() {
+        let trace_low = "00000000000000010000000000000001";
+        // 采样只取 trace-id 末 8 字节（与官方 SDK 一致）；高位为 1 时仍按低位判定采样。
+        let trace_high = "0000000000000001ffffffffffffffff";
+        assert_eq!(
+            trace_sampling_decision(0.5, true, trace_low, false, 200),
+            TraceSamplingDecision::Sampled
+        );
+        assert_eq!(
+            trace_sampling_decision(0.5, true, trace_high, false, 200),
+            TraceSamplingDecision::DroppedByRatio
+        );
+        // 父链路由本地 TraceBus 只落采样父记录，导出阶段一律沿用父采样
+        assert_eq!(
+            trace_sampling_decision(0.0, false, trace_high, true, 200),
+            TraceSamplingDecision::Sampled
+        );
+        // 5xx 在 sample_errors=true 时无视比例强制保留；关闭后按比例丢弃
+        assert_eq!(
+            trace_sampling_decision(0.0, true, trace_high, false, 500),
+            TraceSamplingDecision::SampledErrorOverride
+        );
+        assert_eq!(
+            trace_sampling_decision(0.0, false, trace_high, false, 500),
+            TraceSamplingDecision::DroppedByRatio
+        );
+        // 边界：ratio=1 全采样、ratio=0 非错误全丢、非法 trace-id 保守丢弃
+        assert_eq!(
+            trace_sampling_decision(1.0, true, trace_high, false, 200),
+            TraceSamplingDecision::Sampled
+        );
+        assert_eq!(
+            trace_sampling_decision(0.0, true, trace_low, false, 200),
+            TraceSamplingDecision::DroppedByRatio
+        );
+        assert_eq!(
+            trace_sampling_decision(0.5, false, "not-hex", false, 200),
+            TraceSamplingDecision::DroppedByRatio
+        );
+    }
+
+    #[test]
+    fn metrics_payload_attaches_counter_and_histogram_exemplars() {
+        let prom = "\
+# TYPE stepby_http_requests_total counter\n\
+stepby_http_requests_total{method=\"GET\",status=\"200\",path=\"/health\"} 7\n\
+# TYPE stepby_http_request_duration_seconds histogram\n\
+stepby_http_request_duration_seconds_bucket{method=\"GET\",path=\"/health\",status=\"200\",le=\"0.005\"} 1\n\
+stepby_http_request_duration_seconds_bucket{method=\"GET\",path=\"/health\",status=\"200\",le=\"0.01\"} 3\n\
+stepby_http_request_duration_seconds_bucket{method=\"GET\",path=\"/health\",status=\"200\",le=\"+Inf\"} 4\n\
+stepby_http_request_duration_seconds_sum{method=\"GET\",path=\"/health\",status=\"200\"} 0.25\n\
+stepby_http_request_duration_seconds_count{method=\"GET\",path=\"/health\",status=\"200\"} 4\n";
+        let mut exemplars = HashMap::new();
+        let counter_labels = vec![
+            ("path".to_string(), "/health".to_string()),
+            ("status".to_string(), "200".to_string()),
+            ("method".to_string(), "GET".to_string()),
+        ];
+        exemplars.insert(
+            exemplar_key("stepby_http_requests_total", &counter_labels),
+            MetricExemplar {
+                trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".to_string(),
+                span_id: "1111111111111111".to_string(),
+                value: 1.0,
+                time_unix_nano: 150,
+            },
+        );
+        let hist_labels = vec![
+            ("path".to_string(), "/health".to_string()),
+            ("method".to_string(), "GET".to_string()),
+            ("status".to_string(), "200".to_string()),
+        ];
+        exemplars.insert(
+            exemplar_key("stepby_http_request_duration_seconds", &hist_labels),
+            MetricExemplar {
+                trace_id: "5bf92f3577b34da6a3ce929d0e0e4736".to_string(),
+                span_id: "2222222222222222".to_string(),
+                value: 0.012,
+                time_unix_nano: 180,
+            },
+        );
+        let payload = build_metrics_payload(prom, "svc", 100, 200, &exemplars);
+        let metrics = payload
+            .pointer("/resourceMetrics/0/scopeMetrics/0/metrics")
+            .and_then(Value::as_array)
+            .expect("metrics array");
+        let counter = metrics
+            .iter()
+            .find(|m| m["name"] == "stepby_http_requests_total")
+            .unwrap();
+        let counter_ex = &counter["sum"]["dataPoints"][0]["exemplars"][0];
+        assert_eq!(counter_ex["traceId"], "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(counter_ex["spanId"], "1111111111111111");
+        assert_eq!(counter_ex["asDouble"], 1.0);
+        assert_eq!(counter_ex["timeUnixNano"], "150");
+        let hist = metrics
+            .iter()
+            .find(|m| m["name"] == "stepby_http_request_duration_seconds")
+            .unwrap();
+        let dp = &hist["histogram"]["dataPoints"][0];
+        assert_eq!(dp["bucketCounts"], json!(["1", "2", "1"]));
+        let hist_ex = &dp["exemplars"][0];
+        assert_eq!(hist_ex["traceId"], "5bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(hist_ex["asDouble"], 0.012);
+    }
+
+    #[test]
+    fn partial_success_detail_recognizes_json_and_protobuf_rejections() {
+        let json_body = br#"{"partialSuccess":{"rejectedSpans":"2","errorMessage":"bad data"}}"#;
+        let detail = partial_success_detail(OtlpWireFormat::Json, "traces", json_body)
+            .unwrap()
+            .expect("partial success detail");
+        assert!(detail.contains("rejected=2"));
+        assert!(detail.contains("bad data"));
+        // 兼容 protojson 的 snake_case 字段（部分网关按 proto 字段名原样返回）
+        let snake = br#"{"partial_success":{"rejected_spans":1,"error_message":"snake"}}"#;
+        let detail = partial_success_detail(OtlpWireFormat::Json, "traces", snake)
+            .unwrap()
+            .expect("snake_case partial success");
+        assert!(detail.contains("rejected=1") && detail.contains("snake"));
+        assert!(
+            partial_success_detail(OtlpWireFormat::Json, "traces", b"{}")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            partial_success_detail(OtlpWireFormat::Json, "traces", b"")
+                .unwrap()
+                .is_none()
+        );
+        assert!(partial_success_detail(OtlpWireFormat::Json, "traces", b"not-json").is_err());
+
+        let proto_body = vec![0x0a, 0x07, 0x08, 0x02, 0x12, 0x03, b'b', b'a', b'd'];
+        let detail = partial_success_detail(OtlpWireFormat::Protobuf, "logs", &proto_body)
+            .unwrap()
+            .expect("protobuf partial success");
+        assert!(detail.contains("rejected=2"));
+        assert!(detail.contains("bad"));
+        assert!(
+            partial_success_detail(OtlpWireFormat::Protobuf, "logs", &[])
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn exemplar_snapshot_requires_local_sampling_and_returns_ids() {
+        let base = crate::observability::trace::TraceSamplingSnapshot {
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".to_string(),
+            span_id: "00f067aa0ba902b7".to_string(),
+            has_parent: true,
+            locally_sampled: true,
+        };
+        assert_eq!(
+            exemplar_ids_from_snapshot(200, &base),
+            Some((
+                "4bf92f3577b34da6a3ce929d0e0e4736".to_string(),
+                "00f067aa0ba902b7".to_string()
+            ))
+        );
+        let locally_dropped = crate::observability::trace::TraceSamplingSnapshot {
+            locally_sampled: false,
+            ..base
+        };
+        assert!(exemplar_ids_from_snapshot(200, &locally_dropped).is_none());
+        assert!(exemplar_ids_from_snapshot(500, &locally_dropped).is_none());
     }
 }

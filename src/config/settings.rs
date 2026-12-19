@@ -3002,17 +3002,22 @@ pub struct MonitorConfig {
     pub otlp: OtlpConfig,
 }
 
-/// b646：OTLP/HTTP（JSON）可观测性导出配置（`[monitor.otlp]`）。
+/// b646/b650：OTLP/HTTP（JSON / protobuf）可观测性导出配置（`[monitor.otlp]`）。
 ///
 /// 默认 `mode = "off"`：不建 HTTP 客户端、不建后台任务、不产生任何出站请求。
 /// 开启后由 `observability::otlp` 将三类**本进程已有真实信号**批量推送到 OTLP Collector：
-/// HTTP 请求链路（trace，含 W3C traceparent 延续）、Prometheus 指标快照（metrics）、
-/// ERROR 级错误总线（logs）。任何导出失败只告警/计数，不影响业务响应。
+/// HTTP 请求链路（trace，含 W3C traceparent 延续与可选采样）、Prometheus 指标快照（metrics，
+/// 含 Exemplars 关联）、ERROR 级错误总线（logs）。任何导出失败只告警/计数，不影响业务响应。
 #[derive(Clone, Debug, Deserialize)]
 pub struct OtlpConfig {
     /// `off`（默认）| `otlp-http`；非法值启动告警并回落 off（fail-safe）
     #[serde(default = "default_otlp_mode")]
     pub mode: String,
+    /// OTLP/HTTP 传输编码：`http-json`（默认，兼容现有 Collector）| `http-protobuf`（官方默认二进制编码）；
+    /// 标准环境变量 `OTEL_EXPORTER_OTLP_PROTOCOL` 覆盖（支持 `http/json`、`http/protobuf`，
+    /// 明确拒绝未实现的 `grpc` 并禁用外部导出）
+    #[serde(default = "default_otlp_protocol")]
+    pub protocol: String,
     /// Collector 基础地址（如 `http://collector:4318` 或 `https://otlp.example.com`）；
     /// 按 OTLP/HTTP 规范自动追加 `/v1/traces`、`/v1/metrics`、`/v1/logs`。
     /// 环境变量 `OTEL_EXPORTER_OTLP_ENDPOINT` 覆盖并自动开启导出。
@@ -3042,10 +3047,22 @@ pub struct OtlpConfig {
     /// 是否导出 ERROR 级错误日志
     #[serde(default = "default_otlp_signal_enabled")]
     pub export_logs: bool,
+    /// 根 trace 采样比例（0.0..=1.0，默认 1.0=全采样；确定性按 trace-id 末 8 字节判定，
+    /// 与官方 OpenTelemetry SDK TraceIdRatioBased 一致）；
+    /// 带合法入站 traceparent 的链路沿用父采样（本地总线只记录已采样父链路）；
+    /// 标准环境变量 `OTEL_TRACES_SAMPLER`/`OTEL_TRACES_SAMPLER_ARG` 覆盖
+    #[serde(default = "default_otlp_trace_sample_ratio")]
+    pub trace_sample_ratio: f64,
+    /// 5xx 错误请求是否无视比例强制导出 trace（默认 true；`always_off` 采样器映射为 false）
+    #[serde(default = "default_otlp_trace_sample_errors")]
+    pub trace_sample_errors: bool,
 }
 
 fn default_otlp_mode() -> String {
     "off".to_string()
+}
+fn default_otlp_protocol() -> String {
+    "http-json".to_string()
 }
 fn default_otlp_service_name() -> String {
     "stepby-axum".to_string()
@@ -3065,11 +3082,18 @@ fn default_otlp_queue_capacity() -> usize {
 fn default_otlp_signal_enabled() -> bool {
     true
 }
+fn default_otlp_trace_sample_ratio() -> f64 {
+    1.0
+}
+fn default_otlp_trace_sample_errors() -> bool {
+    true
+}
 
 impl Default for OtlpConfig {
     fn default() -> Self {
         Self {
             mode: default_otlp_mode(),
+            protocol: default_otlp_protocol(),
             endpoint: String::new(),
             service_name: default_otlp_service_name(),
             timeout_secs: default_otlp_timeout_secs(),
@@ -3079,6 +3103,8 @@ impl Default for OtlpConfig {
             export_traces: default_otlp_signal_enabled(),
             export_metrics: default_otlp_signal_enabled(),
             export_logs: default_otlp_signal_enabled(),
+            trace_sample_ratio: default_otlp_trace_sample_ratio(),
+            trace_sample_errors: default_otlp_trace_sample_errors(),
         }
     }
 }
@@ -4387,6 +4413,45 @@ impl Settings {
             && ms > 0
         {
             self.monitor.otlp.interval_secs = ms.div_ceil(1000).clamp(1, 300);
+        }
+        // b650：OTLP/HTTP 协议编码覆盖（官方 SDK/Collector 标准值 http/json | http/protobuf；
+        // grpc 未实现时保留原值交给 resolve_config 明确告警禁用，不静默降级到 JSON）
+        if let Ok(v) = std::env::var("OTEL_EXPORTER_OTLP_PROTOCOL") {
+            let raw = v.trim().to_ascii_lowercase();
+            let mapped = match raw.as_str() {
+                "http/json" | "http-json" | "json" => "http-json",
+                "http/protobuf" | "http-protobuf" | "protobuf" => "http-protobuf",
+                "grpc" => "grpc",
+                _ => raw.as_str(),
+            };
+            if !mapped.is_empty() {
+                self.monitor.otlp.protocol = mapped.to_string();
+            }
+        }
+        // b650：标准采样环境变量（核心 6 种；未知采样器保持配置文件值，不静默改变语义）
+        if let Ok(v) = std::env::var("OTEL_TRACES_SAMPLER") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "always_on" | "parentbased_always_on" => {
+                    self.monitor.otlp.trace_sample_ratio = 1.0;
+                    self.monitor.otlp.trace_sample_errors = true;
+                }
+                "always_off" | "parentbased_always_off" => {
+                    self.monitor.otlp.trace_sample_ratio = 0.0;
+                    self.monitor.otlp.trace_sample_errors = false;
+                }
+                "traceidratio" | "parentbased_traceidratio" => {
+                    if let Ok(arg) = std::env::var("OTEL_TRACES_SAMPLER_ARG") {
+                        match arg.trim().parse::<f64>() {
+                            Ok(ratio) if ratio.is_finite() && (0.0..=1.0).contains(&ratio) => {
+                                self.monitor.otlp.trace_sample_ratio = ratio;
+                            }
+                            // 非法比例写入 NaN，由 resolve_config 统一 fail-safe 告警并禁用外部导出
+                            _ => self.monitor.otlp.trace_sample_ratio = f64::NAN,
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         // 系统日志保留天数（M2）：LOG_RETENTION_DAYS 环境变量覆盖默认 90 天
         if let Ok(v) = std::env::var("LOG_RETENTION_DAYS")

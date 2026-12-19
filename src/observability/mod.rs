@@ -8,13 +8,14 @@
 //! - [`error_log`]：Tracing Layer 采集 ERROR 日志错误总线（/monitor/error-log/*）
 //! - [`metrics`]：轻量 Prometheus 文本指标（HTTP counter + histogram）
 //! - [`trace`]：请求链路追踪（中间件/handler span 瀑布 + W3C traceparent）
-//! - [`otlp`]：可选 OTLP/HTTP(JSON) 外部导出（traces/metrics/logs；默认 off，b646）
+//! - [`otlp`]：可选 OTLP/HTTP（JSON / protobuf）外部导出（traces/metrics/logs；Exemplars、采样；默认 off，b646/b650）
 //!
 //! handler 通过 `state.observability` 或各类 `global()` 访问同一底层实例。
 
 pub mod error_log;
 pub mod metrics;
 pub mod otlp;
+mod otlp_proto;
 pub mod slow;
 pub mod trace;
 
@@ -77,9 +78,19 @@ pub async fn monitoring_middleware(req: Request, next: Next) -> Response {
     let status = resp.status().as_u16();
     let obs = Observability::global();
 
-    // 指标记录（counter + histogram，秒）
-    obs.metrics
-        .record(method.as_str(), status, &path, duration.as_secs_f64());
+    // 指标记录（counter + histogram，秒）。b650：request_id_middleware 已把采样上下文快照写入
+    // 响应 extensions，即使 monitoring_middleware 位于 trace task-local 作用域之外也能采集 Exemplar。
+    let trace_ctx = resp
+        .extensions()
+        .get::<trace::TraceSamplingSnapshot>()
+        .cloned();
+    obs.metrics.record_with_trace(
+        method.as_str(),
+        status,
+        &path,
+        duration.as_secs_f64(),
+        trace_ctx.as_ref(),
+    );
     // 慢请求记录（毫秒，超阈值才入缓冲）
     obs.slow
         .record(method.as_str(), &path, status, duration.as_millis() as u64);

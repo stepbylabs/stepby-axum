@@ -292,11 +292,15 @@ error_capacity = 500
 #   ② 环境变量 OTEL_EXPORTER_OTLP_ENDPOINT（给出即自动开启，覆盖本段 endpoint）。
 # 鉴权头（APM API Key 等）只从环境变量 OTEL_EXPORTER_OTLP_HEADERS 或
 # OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_HEADERS 读取，禁止写进配置文件。
-# 支持的标准环境变量：OTEL_SERVICE_NAME、OTEL_EXPORTER_OTLP_TIMEOUT（毫秒）、
-# OTEL_METRIC_EXPORT_INTERVAL（毫秒）。
+# 支持的标准环境变量：OTEL_EXPORTER_OTLP_ENDPOINT（自动开启）、OTEL_EXPORTER_OTLP_PROTOCOL、
+# OTEL_SERVICE_NAME、OTEL_EXPORTER_OTLP_TIMEOUT（毫秒）、OTEL_METRIC_EXPORT_INTERVAL（毫秒）、
+# OTEL_TRACES_SAMPLER / OTEL_TRACES_SAMPLER_ARG。
 [monitor.otlp]
 # off | otlp-http；非法值启动 WARN 并回落 off（不阻断启动）
 mode = "off"
+# OTLP/HTTP 传输编码：http-json（默认，兼容现有 Collector）| http-protobuf（官方默认二进制编码）；
+# OTEL_EXPORTER_OTLP_PROTOCOL 支持 http/json、http/protobuf；未实现的 grpc 会启动告警并禁用外部导出
+protocol = "http-json"
 # Collector 基础地址：自动追加 /v1/traces、/v1/metrics、/v1/logs
 endpoint = ""
 # resource 的 service.name
@@ -313,6 +317,11 @@ queue_capacity = 2048
 export_traces = true
 export_metrics = true
 export_logs = true
+# 根 trace 采样比例（0.0..=1.0，默认 1.0 全采样；按 trace-id 末 8 字节确定性判定，与官方 SDK 一致；
+# 入站 traceparent 沿用父采样；OTEL_TRACES_SAMPLER/OTEL_TRACES_SAMPLER_ARG 可覆盖）
+trace_sample_ratio = 1.0
+# 5xx 错误请求是否无视比例强制导出 trace（默认 true；always_off 采样器映射为 false）
+trace_sample_errors = true
 
 [log]
 # 日志级别（枚举）：trace | debug | info | warn | error（默认 info）

@@ -125,6 +125,11 @@ pub async fn request_id_middleware(mut req: Request, next: Next) -> Response {
         .await;
 
     let duration_ms = started.elapsed().as_millis() as u64;
+    // b650：把请求采样上下文快照写入响应 extensions，供外层 monitoring_middleware 采集 Exemplar
+    // （外层拿到 response 时 CURRENT_TRACE task-local 已退出作用域）。
+    response
+        .extensions_mut()
+        .insert(collector.sampling_snapshot());
     if let Some(record) = collector.finish(
         &method,
         &trace_path,
@@ -516,5 +521,44 @@ mod tests {
                 .is_none(),
             "flags=00 的请求不得写入链路缓冲"
         );
+    }
+
+    /// b650：响应 extensions 必须携带请求采样上下文快照，供外层 monitoring_middleware
+    /// 在 task-local 作用域外采集 Exemplar（修复运行态探针发现的 Exemplar 永不记录缺陷）。
+    #[tokio::test]
+    async fn test_response_carries_trace_sampling_snapshot_for_monitoring() {
+        use crate::observability::trace::TraceSamplingSnapshot;
+        let trace_id = "ccccccccccccccccccccccccccccccc3";
+        let req = Request::builder()
+            .uri("/health")
+            .header("traceparent", format!("00-{trace_id}-00f067aa0ba902b7-01"))
+            .body(Body::empty())
+            .unwrap();
+        let (parts, _body) = call(req).await;
+        let snapshot = parts
+            .extensions
+            .get::<TraceSamplingSnapshot>()
+            .expect("响应必须携带 TraceSamplingSnapshot 扩展");
+        assert_eq!(snapshot.trace_id, trace_id);
+        assert_eq!(snapshot.span_id.len(), 16);
+        assert!(snapshot.has_parent);
+        assert!(snapshot.locally_sampled);
+
+        let unsampled_id = "ddddddddddddddddddddddddddddddd4";
+        let req = Request::builder()
+            .uri("/health")
+            .header(
+                "traceparent",
+                format!("00-{unsampled_id}-00f067aa0ba902b7-00"),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let (parts, _body) = call(req).await;
+        let snapshot = parts
+            .extensions
+            .get::<TraceSamplingSnapshot>()
+            .expect("未采样父链路同样需要快照（locally_sampled=false）");
+        assert_eq!(snapshot.trace_id, unsampled_id);
+        assert!(!snapshot.locally_sampled);
     }
 }
