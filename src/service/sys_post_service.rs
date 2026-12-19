@@ -10,6 +10,7 @@ use futures::future::FutureExt;
 use garde::Validate;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait};
 use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::common::error::ServiceError;
@@ -21,6 +22,8 @@ use crate::entity::sys_post::{
 };
 use crate::repository::sys_post::SysPostRepository;
 use crate::repository::sys_user_post::SysUserPostRepository;
+use crate::service::import_parse as ip;
+use crate::service::import_parse::{ImportErrorItem, ImportPrecheckVo, ImportResultVo};
 
 // ==================== DTO ====================
 
@@ -606,6 +609,422 @@ impl SysPostService {
             .await?;
         Ok(rows)
     }
+
+    /// 批量导入岗位（b637 异步导入岗位模块）。
+    ///
+    /// 语义：
+    /// - 按 `post_code` 识别记录（与 add_post 的唯一性判据同源，全局唯一）；
+    /// - `update_support=false` 时已存在编码进失败行；`true` 时仅允许更新租户可见行
+    ///   （租户操作者不得改其他租户岗位），并整行替换名称/排序/状态/备注；
+    /// - 整批与 `add_post`/`edit_post`/`delete_posts` 共用 `rbac_bind` 写闸，预取-判定-写
+    ///   在同一临界区；逐行 INSERT/UPDATE 与审计留痕同事务原子提交。
+    pub async fn import_posts(
+        &self,
+        xlsx_bytes: &[u8],
+        update_support: bool,
+        operator: &str,
+        operator_user_id: i64,
+        operator_tid: i64,
+    ) -> Result<ImportResultVo, ServiceError> {
+        let raw_rows = crate::common::excel::read_xlsx_rows_limited(
+            xlsx_bytes,
+            crate::common::excel::MAX_IMPORT_ROWS,
+        )
+        .map_err(|e| ServiceError::bad_request(&e.message))?;
+        let (rows, mut error_list) = parse_and_validate_post_import_rows(&raw_rows)
+            .map_err(|msg| ServiceError::bad_request(&msg))?;
+        let valid_rows = dedupe_post_rows(rows, &mut error_list);
+        if valid_rows.is_empty() {
+            error_list.sort_by_key(|e| e.row_num);
+            return Ok(ImportResultVo {
+                success: 0,
+                error_list,
+            });
+        }
+
+        let _post_guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+        // 与 add_post 的 find_by_post_code（无租户过滤）同口径：加载全部存活岗位按编码分组。
+        let existing_rows = self.post_repo.find_active_all(None).await?;
+        let mut existing_by_code: HashMap<String, Vec<SysPostModel>> = HashMap::new();
+        for model in existing_rows {
+            existing_by_code
+                .entry(model.post_code.clone())
+                .or_default()
+                .push(model);
+        }
+
+        let mut plans: Vec<PostImportPlan> = Vec::new();
+        for row in valid_rows {
+            let existing = existing_by_code.remove(&row.post_code).unwrap_or_default();
+            match existing.len() {
+                0 => plans.push(PostImportPlan::Insert(row)),
+                1 => {
+                    let target = existing.into_iter().next().expect("len=1");
+                    if !update_support {
+                        error_list.push(ImportErrorItem {
+                            row_num: row.row_num,
+                            error: crate::tr!(
+                                "error.task.import_duplicate_record",
+                                field = ip::field_label("岗位编码", "Post Code"),
+                                value = row.post_code
+                            )
+                            .to_string(),
+                        });
+                    } else if !crate::common::tenant::tenant_allowed(operator_tid, target.tenant_id)
+                    {
+                        error_list.push(ImportErrorItem {
+                            row_num: row.row_num,
+                            error: crate::tr!(
+                                "error.task.import_row_forbidden",
+                                value = row.post_code
+                            )
+                            .to_string(),
+                        });
+                    } else {
+                        plans.push(PostImportPlan::Update(row, Box::new(target)));
+                    }
+                }
+                _ => {
+                    // 历史脏数据（同编码多行）不猜测目标，要求先清理
+                    error_list.push(ImportErrorItem {
+                        row_num: row.row_num,
+                        error: crate::tr!(
+                            "error.task.import_duplicate_record_ambiguous",
+                            field = ip::field_label("岗位编码", "Post Code"),
+                            value = row.post_code
+                        )
+                        .to_string(),
+                    });
+                }
+            }
+        }
+
+        let success = if plans.is_empty() {
+            0
+        } else {
+            let post_repo = self.post_repo.clone();
+            let operator_owned = operator.to_string();
+            let plans_for_tx = plans.clone();
+            self.db()
+                .transaction::<_, u32, ServiceError>(move |txn| {
+                    let post_repo = post_repo.clone();
+                    let plans_inner = plans_for_tx.clone();
+                    let operator_owned = operator_owned.clone();
+                    Box::pin(async move {
+                        let mut success = 0u32;
+                        for plan in plans_inner {
+                            let now = crate::common::datetime::now_naive();
+                            match plan {
+                                PostImportPlan::Insert(row) => {
+                                    let am = SysPostActiveModel {
+                                        tenant_id: Set(operator_tid),
+                                        post_code: Set(row.post_code),
+                                        post_name: Set(row.post_name),
+                                        post_sort: Set(row.post_sort),
+                                        status: Set(Some(row.status)),
+                                        create_by: Set(Some(operator_owned.clone())),
+                                        create_time: Set(Some(now)),
+                                        update_by: Set(Some(operator_owned.clone())),
+                                        update_time: Set(Some(now)),
+                                        remark: Set(row.remark),
+                                        del_flag: Set(Some("0".to_string())),
+                                        ..Default::default()
+                                    };
+                                    let model = match post_repo.base().insert_conn(txn, am).await {
+                                        Ok(m) => m,
+                                        Err(e)
+                                            if crate::common::db_error::is_unique_violation(&e) =>
+                                        {
+                                            return Err(ServiceError::bad_request(&crate::tr!(
+                                                "error.post.code_exists"
+                                            )));
+                                        }
+                                        Err(e) => return Err(e.into()),
+                                    };
+                                    crate::service::sys_audit_change_service::audit_insert(
+                                        txn,
+                                        "sys_post",
+                                        &model.post_id.to_string(),
+                                        &model,
+                                        Some(operator_user_id),
+                                        Some(operator_owned.as_str()),
+                                    )
+                                    .await?;
+                                    success += 1;
+                                }
+                                PostImportPlan::Update(row, existing) => {
+                                    let before_snapshot =
+                                        crate::common::audit_snapshot::snapshot_or_null(
+                                            existing.as_ref(),
+                                            "import_posts",
+                                        );
+                                    let snapshot_update_time = existing.update_time;
+                                    let post_id = existing.post_id;
+                                    let am = SysPostActiveModel {
+                                        post_name: Set(row.post_name),
+                                        post_sort: Set(row.post_sort),
+                                        status: Set(Some(row.status)),
+                                        update_by: Set(Some(operator_owned.clone())),
+                                        update_time: Set(Some(now)),
+                                        remark: Set(row.remark),
+                                        ..Default::default()
+                                    };
+                                    let time_filter = match snapshot_update_time {
+                                        Some(t) => PostColumn::UpdateTime.eq(t),
+                                        None => PostColumn::UpdateTime.is_null(),
+                                    };
+                                    let changed = match SysPostEntity::update_many()
+                                        .set(am)
+                                        .filter(PostColumn::PostId.eq(post_id))
+                                        .filter(time_filter)
+                                        .filter(crate::common::alive::del_flag_alive_condition(
+                                            PostColumn::DelFlag,
+                                        ))
+                                        .exec(txn)
+                                        .await
+                                    {
+                                        Ok(c) => c,
+                                        Err(e)
+                                            if crate::common::db_error::is_unique_violation(&e) =>
+                                        {
+                                            return Err(ServiceError::bad_request(&crate::tr!(
+                                                "error.post.code_exists"
+                                            )));
+                                        }
+                                        Err(e) => return Err(e.into()),
+                                    };
+                                    if changed.rows_affected != 1 {
+                                        return Err(ServiceError::bad_request(&crate::tr!(
+                                            "error.post.conflict"
+                                        )));
+                                    }
+                                    let saved = post_repo
+                                        .find_active_by_id_conn(txn, post_id)
+                                        .await?
+                                        .ok_or_else(|| {
+                                            ServiceError::not_found(&crate::tr!(
+                                                "error.post.not_found"
+                                            ))
+                                        })?;
+                                    crate::service::sys_audit_change_service::audit_update(
+                                        txn,
+                                        "sys_post",
+                                        &saved.post_id.to_string(),
+                                        &before_snapshot,
+                                        &saved,
+                                        Some(operator_user_id),
+                                        Some(operator_owned.as_str()),
+                                    )
+                                    .await?;
+                                    success += 1;
+                                }
+                            }
+                        }
+                        Ok(success)
+                    })
+                })
+                .await
+                .map_err(|e| match e {
+                    sea_orm::TransactionError::Transaction(se) => se,
+                    sea_orm::TransactionError::Connection(db_err) => {
+                        tracing::error!("岗位导入事务连接错误: {}", db_err);
+                        ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                            .with_source(db_err)
+                    }
+                })?
+        };
+
+        error_list.sort_by_key(|e| e.row_num);
+        Ok(ImportResultVo {
+            success,
+            error_list,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+enum PostImportPlan {
+    Insert(PostImportRow),
+    Update(PostImportRow, Box<SysPostModel>),
+}
+
+#[derive(Debug, Clone)]
+struct PostImportRow {
+    row_num: u32,
+    post_code: String,
+    post_name: String,
+    post_sort: i32,
+    status: String,
+    remark: Option<String>,
+}
+
+fn post_import_col(header: &str) -> Option<&'static str> {
+    match header {
+        "岗位编码" | "编码" => Some("post_code"),
+        "岗位名称" | "名称" => Some("post_name"),
+        "显示顺序" | "排序" | "排序号" => Some("post_sort"),
+        "状态" => Some("status"),
+        "备注" => Some("remark"),
+        _ => match header.to_ascii_lowercase().as_str() {
+            "post code" | "post_code" | "postcode" | "code" => Some("post_code"),
+            "post name" | "post_name" | "postname" | "name" => Some("post_name"),
+            "sort" | "post sort" | "post_sort" | "postsort" | "order" => Some("post_sort"),
+            "status" => Some("status"),
+            "remark" | "remarks" | "note" => Some("remark"),
+            _ => None,
+        },
+    }
+}
+
+/// 岗位导入模板（双语表头 + 示例行）。
+pub fn build_post_import_template(locale_zh: bool) -> Result<Vec<u8>, crate::common::AppError> {
+    use crate::common::excel::{ImportColumn, build_import_template_bytes};
+    let columns = [
+        ImportColumn {
+            header: ("岗位编码", "Post Code"),
+            sample: "PM",
+            width: 18.0,
+        },
+        ImportColumn {
+            header: ("岗位名称", "Post Name"),
+            sample: if locale_zh {
+                "项目经理"
+            } else {
+                "Project Manager"
+            },
+            width: 20.0,
+        },
+        ImportColumn {
+            header: ("显示顺序", "Sort"),
+            sample: "1",
+            width: 10.0,
+        },
+        ImportColumn {
+            header: ("状态", "Status"),
+            sample: if locale_zh { "正常" } else { "Enabled" },
+            width: 10.0,
+        },
+        ImportColumn {
+            header: ("备注", "Remark"),
+            sample: if locale_zh {
+                "示例岗位"
+            } else {
+                "Sample post"
+            },
+            width: 28.0,
+        },
+    ];
+    build_import_template_bytes(&crate::tr!("excel.sheet.post_import"), &columns, locale_zh)
+}
+
+fn parse_and_validate_post_import_rows(
+    raw_rows: &[Vec<String>],
+) -> Result<(Vec<PostImportRow>, Vec<ImportErrorItem>), String> {
+    let idx = ip::resolve_headers(
+        raw_rows,
+        post_import_col,
+        &[
+            ("post_code", "岗位编码", "Post Code"),
+            ("post_name", "岗位名称", "Post Name"),
+        ],
+    )?;
+    let mut valid = Vec::new();
+    let mut errors = Vec::new();
+    for (i, row) in raw_rows.iter().enumerate().skip(1) {
+        if row
+            .iter()
+            .all(|c| crate::utils::text_norm::trim_identity(c).is_empty())
+        {
+            continue;
+        }
+        let row_num = (i + 1) as u32;
+        match validate_post_import_row(row_num, row, &idx) {
+            Ok(r) => valid.push(r),
+            Err(e) => errors.push(ImportErrorItem { row_num, error: e }),
+        }
+    }
+    Ok((valid, errors))
+}
+
+fn validate_post_import_row(
+    row_num: u32,
+    row: &[String],
+    idx: &HashMap<&'static str, usize>,
+) -> Result<PostImportRow, String> {
+    let post_code = ip::required_text(
+        ip::cell(row, idx.get("post_code").copied()),
+        "岗位编码",
+        "Post Code",
+    )?;
+    ip::ensure_max_chars(&post_code, 64, "岗位编码", "Post Code")?;
+    let post_name = ip::required_text(
+        ip::cell(row, idx.get("post_name").copied()),
+        "岗位名称",
+        "Post Name",
+    )?;
+    ip::ensure_max_chars(&post_name, 50, "岗位名称", "Post Name")?;
+    let post_sort = ip::parse_sort(
+        ip::cell(row, idx.get("post_sort").copied()),
+        "显示顺序",
+        "Sort",
+    )?;
+    let status = ip::parse_status(ip::cell(row, idx.get("status").copied()), "状态", "Status")?;
+    let remark = ip::optional_text(ip::cell(row, idx.get("remark").copied()));
+    if let Some(remark) = remark.as_deref() {
+        ip::ensure_max_chars(remark, 500, "备注", "Remark")?;
+    }
+    Ok(PostImportRow {
+        row_num,
+        post_code,
+        post_name,
+        post_sort,
+        status,
+        remark,
+    })
+}
+
+fn dedupe_post_rows(
+    rows: Vec<PostImportRow>,
+    errors: &mut Vec<ImportErrorItem>,
+) -> Vec<PostImportRow> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for row in rows {
+        if !seen.insert(row.post_code.clone()) {
+            errors.push(ImportErrorItem {
+                row_num: row.row_num,
+                error: crate::tr!(
+                    "error.task.import_duplicate_in_file",
+                    field = ip::field_label("岗位编码", "Post Code"),
+                    value = row.post_code
+                )
+                .to_string(),
+            });
+        } else {
+            out.push(row);
+        }
+    }
+    out
+}
+
+/// 岗位导入结构预检：解析 + 行级校验 + 批内岗位编码重复检查（不触库）。
+pub fn precheck_post_import_xlsx(xlsx_bytes: &[u8]) -> Result<ImportPrecheckVo, ServiceError> {
+    let raw_rows = crate::common::excel::read_xlsx_rows_limited(
+        xlsx_bytes,
+        crate::common::excel::MAX_IMPORT_ROWS,
+    )
+    .map_err(|e| ServiceError::bad_request(&e.message))?;
+    let (rows, mut error_list) = parse_and_validate_post_import_rows(&raw_rows)
+        .map_err(|msg| ServiceError::bad_request(&msg))?;
+    let total_rows = (rows.len() + error_list.len()) as u32;
+    let valid_rows = dedupe_post_rows(rows, &mut error_list);
+    error_list.sort_by_key(|e| e.row_num);
+    Ok(ImportPrecheckVo {
+        total_rows,
+        valid_rows: valid_rows.len() as u32,
+        invalid_rows: error_list.len() as u32,
+        error_list,
+    })
 }
 
 #[cfg(test)]
@@ -1176,5 +1595,143 @@ mod tests {
             .await
             .expect_err("倒置区间必须 400");
         assert_eq!(err.code, 400, "倒置时间区间返回 400");
+    }
+}
+
+#[cfg(test)]
+mod b637_tests {
+    use super::*;
+    use crate::repository::test_support::migrated_db;
+    use sea_orm::ConnectionTrait;
+
+    fn workbook(headers: &[&str], rows: &[&[&str]]) -> Vec<u8> {
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.set_name("post_import").unwrap();
+        for (c, h) in headers.iter().enumerate() {
+            ws.write_string(0, c as u16, *h).unwrap();
+        }
+        for (r, row) in rows.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                ws.write_string((r + 1) as u32, c as u16, *v).unwrap();
+            }
+        }
+        wb.save_to_buffer().unwrap()
+    }
+
+    #[tokio::test]
+    async fn post_import_inserts_updates_and_reports_row_errors() {
+        let db = migrated_db().await.expect("迁移后的临时库");
+        db.execute_unprepared(
+            "INSERT INTO sys_post (post_id, tenant_id, post_code, post_name, post_sort, status, del_flag) \
+             VALUES (9611, 8, 'IMP-X', '跨租岗位', 0, '0', '0')",
+        )
+        .await
+        .expect("播种跨租岗位");
+        let store: std::sync::Arc<dyn crate::shared_store::SharedStore> =
+            std::sync::Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysPostService::new(db.clone(), store);
+
+        let bytes = workbook(
+            &["岗位编码", "岗位名称", "显示顺序", "状态", "备注"],
+            &[
+                &["IMP-A", "岗位A", "1", "正常", "备注A"],
+                &["IMP-A", "重复岗位", "2", "正常", ""],
+                &["IMP-B", "", "0", "正常", ""],
+                &["IMP-X", "试图覆盖跨租", "0", "正常", ""],
+                &["IMP-C", "岗位C", "999", "停用", ""],
+            ],
+        );
+        let checked = precheck_post_import_xlsx(&bytes).expect("预检应成功");
+        assert_eq!(checked.total_rows, 5);
+        // row3 批内重复、row4 岗位名称必填为空；IMP-X（跨租冲突）与 IMP-C 结构合法，归属判定在导入阶段。
+        assert_eq!(checked.valid_rows, 3);
+        assert_eq!(checked.invalid_rows, 2);
+        assert_eq!(checked.error_list.len(), 2);
+        assert_eq!(checked.error_list[0].row_num, 3);
+        assert_eq!(checked.error_list[1].row_num, 4);
+
+        let result = svc
+            .import_posts(&bytes, true, "tester", 99, 7)
+            .await
+            .expect("岗位导入应成功执行");
+        assert_eq!(result.success, 2, "IMP-A 与 IMP-C 应新增成功");
+        let err_rows: Vec<u32> = result.error_list.iter().map(|e| e.row_num).collect();
+        assert_eq!(err_rows, vec![3, 4, 5], "错误行号升序且覆盖重复/必填/跨租");
+
+        let imported_a = svc
+            .post_repo
+            .find_by_post_code("IMP-A")
+            .await
+            .unwrap()
+            .expect("IMP-A 应已入库");
+        assert_eq!(imported_a.tenant_id, 7);
+        assert_eq!(imported_a.post_name, "岗位A");
+        assert_eq!(imported_a.post_sort, 1);
+        let imported_c = svc
+            .post_repo
+            .find_by_post_code("IMP-C")
+            .await
+            .unwrap()
+            .expect("IMP-C 应已入库");
+        assert_eq!(imported_c.status.as_deref(), Some("1"));
+        assert_eq!(imported_c.post_sort, 999);
+        let cross = svc
+            .post_repo
+            .find_by_post_code("IMP-X")
+            .await
+            .unwrap()
+            .expect("跨租岗位仍在");
+        assert_eq!(cross.post_name, "跨租岗位", "跨租行不得被覆盖");
+
+        // 未开启覆盖更新：已存在编码必须进入失败行且原值不变
+        let bytes_update = workbook(
+            &["岗位编码", "岗位名称", "显示顺序", "状态", "备注"],
+            &[&["IMP-A", "岗位A改", "5", "停用", "新备注"]],
+        );
+        let denied = svc
+            .import_posts(&bytes_update, false, "tester", 99, 7)
+            .await
+            .expect("导入应返回逐行错误而非整体失败");
+        assert_eq!(denied.success, 0);
+        assert_eq!(denied.error_list.len(), 1);
+        assert!(
+            denied.error_list[0].error.contains("IMP-A"),
+            "重复错误应点名岗位编码：{}",
+            denied.error_list[0].error
+        );
+        let unchanged = svc
+            .post_repo
+            .find_by_post_code("IMP-A")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.post_name, "岗位A");
+
+        // 开启覆盖更新：同租户行整行覆盖，归属租户不变
+        let updated = svc
+            .import_posts(&bytes_update, true, "tester", 99, 7)
+            .await
+            .expect("覆盖更新应成功");
+        assert_eq!(updated.success, 1);
+        assert!(updated.error_list.is_empty());
+        let after = svc
+            .post_repo
+            .find_by_post_code("IMP-A")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.post_name, "岗位A改");
+        assert_eq!(after.post_sort, 5);
+        assert_eq!(after.status.as_deref(), Some("1"));
+        assert_eq!(after.remark.as_deref(), Some("新备注"));
+        assert_eq!(after.tenant_id, 7);
+    }
+
+    #[test]
+    fn post_import_precheck_rejects_missing_required_header() {
+        let bytes = workbook(&["岗位编码", "状态"], &[&["IMP-A", "正常"]]);
+        let err = precheck_post_import_xlsx(&bytes).expect_err("缺少岗位名称列必须 400");
+        assert_eq!(err.code, 400);
     }
 }

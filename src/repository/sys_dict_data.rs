@@ -31,6 +31,32 @@ impl SysDictDataRepository {
         &self.base
     }
 
+    /// 按归属层 + dict_type 集合批量查询未删除字典数据（b637：导入预取）。
+    ///
+    /// 按 400 个类型一组分片，避免 SQLite 等方言的绑定参数上限；调用方不传空集合。
+    pub async fn find_active_by_tenant_types(
+        &self,
+        tenant_id: i64,
+        dict_types: &[String],
+    ) -> Result<Vec<Model>, DbErr> {
+        if dict_types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for chunk in dict_types.chunks(400) {
+            let rows = SysDictData::find()
+                .filter(Column::TenantId.eq(tenant_id))
+                .filter(Column::DictType.is_in(chunk.to_vec()))
+                .filter(crate::common::alive::del_flag_alive_condition(
+                    Column::DelFlag,
+                ))
+                .all(self.base.db())
+                .await?;
+            out.extend(rows);
+        }
+        Ok(out)
+    }
+
     /// 按 (tenant_id, dict_type) 查询未删除字典数据（指定归属层）。
     ///
     /// 多租户：字典数据按**类型归属层**隔离——平台类型的数据 `tenant_id=0`，

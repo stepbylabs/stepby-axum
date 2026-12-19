@@ -192,14 +192,31 @@ pub async fn permission_middleware(
 
     // 6. 权限匹配（b320：谓词收敛到 effective_perm_allows 单一事实源——
     //    用户维度超管或显式命中；PAT 额外要求 scope 按段通配覆盖，取交集）
-    if effective_perm_allows(claims.pat_scopes.as_deref(), &permissions, required_perm) {
+    //
+    // b637：异步导入路由模板含 `{module}`，中间件读不到真实模块值，只能按
+    // `AsyncImportModule::route_permissions()` 的模块基础权限集合作 any-of；
+    // 精确模块权限与覆盖更新所需的 `:edit` 权限由 async_import_service 再判一次。
+    let required_alternatives =
+        async_import_route_alternatives(method.as_str(), matched_path.as_deref());
+    let allowed = match required_alternatives {
+        Some(alts) => alts
+            .iter()
+            .any(|perm| effective_perm_allows(claims.pat_scopes.as_deref(), &permissions, perm)),
+        None => effective_perm_allows(claims.pat_scopes.as_deref(), &permissions, required_perm),
+    };
+    if allowed {
         Ok(next.run(req).await)
     } else {
+        let required_perm_display = match required_alternatives {
+            Some(alts) => alts.join("|"),
+            None => required_perm.to_string(),
+        };
         tracing::warn!(
             user_id,
             method = %method,
             path = ?matched_path,
             required_perm,
+            required_any_of = ?required_alternatives,
             via_pat = is_pat,
             "权限拒绝：用户缺少所需权限或超出令牌 scope"
         );
@@ -212,7 +229,7 @@ pub async fn permission_middleware(
             &claims,
             &method,
             matched_path.as_deref().unwrap_or(""),
-            required_perm,
+            &required_perm_display,
             &req,
         );
 
@@ -220,6 +237,27 @@ pub async fn permission_middleware(
             403,
             crate::tr!("error.auth.permission_denied"),
         ))
+    }
+}
+
+/// 异步导入路由的模块级 any-of 权限集合（b637）。
+///
+/// 路由模板是 `/system/async-import/{module}/...`，`MatchedPath` 不含真实模块值；
+/// 由 `AsyncImportModule::route_permissions()` 保持单一事实源，真实模块判定在 service。
+fn async_import_route_alternatives(
+    method: &str,
+    path: Option<&str>,
+) -> Option<&'static [&'static str]> {
+    let path = path?;
+    let method = normalize_method_for_perm(method);
+    match (method, path) {
+        ("POST", "/system/async-import/{module}/template")
+        | ("POST", "/system/async-import/{module}/precheck")
+        | ("POST", "/system/async-import/{module}/submit")
+        | ("GET", "/system/async-import/report/{taskId}") => {
+            Some(crate::service::async_import_service::AsyncImportModule::route_permissions())
+        }
+        _ => None,
     }
 }
 
@@ -762,9 +800,12 @@ const PERM_ROUTE_TABLE: &[(&str, &str, &str)] = &[
         "/system/async-task/{taskId}/download",
         "system:task:list",
     ),
-    // b636：通用异步导入。四个端点统一挂模块导入权限 `system:user:import`（当前仅
-    // user 模块；service 内仍按模块权限键再判一次 + PAT scope），报告下载另在 handler
-    // 内验任务创建者/超管归属——任务创建者必然曾持有该权限，避免"按钮可见但 403"假入口。
+    // b636/b637：通用异步导入。四个端点覆盖多模块（user/post/dict_type/dict_data），
+    // 路由模板无法携带真实模块值 ⇒ PERM_ROUTE_TABLE 仍登记一个代表键满足契约测试，
+    // 中间件实际按 `AsyncImportModule::route_permissions()` 的模块基础权限集合作
+    // any-of 放行（用户导入 / 岗位新增 / 字典新增）；service 内再按真实模块与
+    // 覆盖更新所需的 `:edit` 权限精确判定 + PAT scope。报告下载另在 handler 内验
+    // 任务创建者/超管归属。
     (
         "POST",
         "/system/async-import/{module}/template",
@@ -1269,8 +1310,8 @@ fn is_tenant_management_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        effective_perm_allows, get_required_perm, is_login_only_path, is_pat_management_path,
-        is_tenant_management_path,
+        async_import_route_alternatives, effective_perm_allows, get_required_perm,
+        is_login_only_path, is_pat_management_path, is_tenant_management_path,
     };
 
     // ===== b478：PAT 不得触碰认证器 / 第二因素 / 第三方绑定 =====
@@ -1420,6 +1461,37 @@ mod tests {
             Some("monitor:logininfor:list")
         );
         assert!(!is_login_only_path("GET", "/monitor/online/list"));
+    }
+
+    /// b637：异步导入路由按模块基础权限 any-of 放行（MatchedPath 只有 `{module}` 模板）；
+    /// 精确模块权限与覆盖更新 `:edit` 权限由 service 再判。
+    #[test]
+    fn async_import_route_alternatives_cover_all_modules() {
+        let alts =
+            async_import_route_alternatives("POST", Some("/system/async-import/{module}/submit"))
+                .expect("submit 路由必须返回 any-of 集合");
+        for code in ["user", "post", "dict_type", "dict_data"] {
+            let module = crate::service::async_import_service::AsyncImportModule::parse(code)
+                .expect("模块代码必须可解析");
+            assert!(
+                alts.contains(&module.permission()),
+                "模块 {code} 的基础权限必须覆盖：{}",
+                module.permission()
+            );
+        }
+        for path in [
+            "/system/async-import/{module}/template",
+            "/system/async-import/{module}/precheck",
+            "/system/async-import/report/{taskId}",
+        ] {
+            assert!(
+                async_import_route_alternatives("POST", Some(path)).is_some()
+                    || async_import_route_alternatives("GET", Some(path)).is_some(),
+                "路由 {path} 必须走 any-of 权限校验"
+            );
+        }
+        assert!(async_import_route_alternatives("POST", Some("/system/user")).is_none());
+        assert!(async_import_route_alternatives("POST", None).is_none());
     }
 
     // ===== effective_perm_allows（b320 单一事实源：middleware 与 handler 读侧共用的谓词）=====

@@ -14,7 +14,7 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, NotSet, QueryFilter, Set,
     Statement, TransactionTrait,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::sync::Arc;
 use ts_rs::TS;
 use utoipa::{IntoParams, ToSchema};
@@ -331,40 +331,10 @@ pub fn normalize_import_status(raw: &str) -> Option<&'static str> {
 }
 
 /// 导入结果项（回显前端：行号 + 错误信息）
-#[derive(Debug, Clone, Serialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportErrorItem {
-    pub row_num: u32,
-    pub error: String,
-}
-
-/// 导入结果 VO
-#[derive(Debug, Clone, Serialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportResultVo {
-    /// 本次导入新增/更新的用户数
-    pub success: u32,
-    /// 校验失败、被跳过的行
-    pub error_list: Vec<ImportErrorItem>,
-}
-
-/// 异步导入提交前的结构预检结果（b636）。
 ///
-/// 预检只做文件解析 + 纯行级校验 + 批内重复（登录名/邮箱），不触库、不落任何数据；
-/// 数据库冲突（部门不存在、邮箱占用、角色越权等）在真正导入时由同一套
-/// [`SysUserService::import_users`] 校验并以失败行报告呈现。
-#[derive(Debug, Clone, Serialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportPrecheckVo {
-    /// 文件内的数据行数（不含表头与空行）
-    pub total_rows: u32,
-    /// 结构校验通过、可进入导入阶段的行数
-    pub valid_rows: u32,
-    /// 结构校验失败的行数
-    pub invalid_rows: u32,
-    /// 失败行明细（按物理行号升序）
-    pub error_list: Vec<ImportErrorItem>,
-}
+/// b637：导入 DTO 已抽到 `import_parse` 单源，岗位/字典模块与用户模块共用；
+/// 此处保留 re-export 以兼容既有调用路径（`sys_user_service::ImportErrorItem`）。
+pub use crate::service::import_parse::{ImportErrorItem, ImportPrecheckVo, ImportResultVo};
 
 /// 用户导入模板（同步模板端点与异步导入模板端点共用同一份列定义）。
 ///

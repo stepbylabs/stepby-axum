@@ -10,7 +10,7 @@
 use garde::Validate;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use utoipa::{IntoParams, ToSchema};
@@ -29,6 +29,8 @@ use crate::entity::sys_dict_type::{
 };
 use crate::repository::sys_dict_data::SysDictDataRepository;
 use crate::repository::sys_dict_type::SysDictTypeRepository;
+use crate::service::import_parse as ip;
+use crate::service::import_parse::{ImportErrorItem, ImportPrecheckVo, ImportResultVo};
 use crate::shared_store::SharedStore;
 
 /// 字典缓存 key 前缀（格式：dict:{dict_type}）
@@ -1534,6 +1536,996 @@ impl SysDictService {
         tracing::debug!("刷新字典缓存：删除 {} 个键", count);
         Ok(())
     }
+
+    // ==================== 异步导入（b637） ====================
+
+    /// 批量导入字典类型（b637 异步导入 `dict_type` 模块）。
+    ///
+    /// 分层语义与 `add_dict_type`/`edit_dict_type` 同源：
+    /// - 平台操作者（`operator_tid=0`）只维护平台层；租户只能新增/更新自身层；
+    /// - 租户撞同行平台类型直接报 `error.dict.platform_type_exists`（不覆盖平台层）；
+    /// - `update_support=false` 时已存在类型进失败行，`true` 时按主体 `update_time`
+    ///   快照 CAS 覆盖名称/状态/备注并同事务写 UPDATE 审计；
+    /// - 预取-判定-写全窗持 `acquire_dict_refs` 字典写闸，提交后失效受影响类型缓存。
+    pub async fn import_dict_types(
+        &self,
+        xlsx_bytes: &[u8],
+        update_support: bool,
+        operator: &str,
+        operator_user_id: i64,
+        operator_tid: i64,
+    ) -> Result<ImportResultVo, ServiceError> {
+        let raw_rows = crate::common::excel::read_xlsx_rows_limited(
+            xlsx_bytes,
+            crate::common::excel::MAX_IMPORT_ROWS,
+        )
+        .map_err(|e| ServiceError::bad_request(&e.message))?;
+        let (rows, mut error_list) = parse_and_validate_dict_type_import_rows(&raw_rows)
+            .map_err(|msg| ServiceError::bad_request(&msg))?;
+        let valid_rows = dedupe_dict_type_rows(rows, &mut error_list);
+        if valid_rows.is_empty() {
+            error_list.sort_by_key(|e| e.row_num);
+            return Ok(ImportResultVo {
+                success: 0,
+                error_list,
+            });
+        }
+
+        let _dict_guard = crate::common::write_guard::acquire_dict_refs(&self.store).await?;
+        let requested: Vec<String> = valid_rows.iter().map(|r| r.dict_type.clone()).collect();
+        let platform_rows = self
+            .dict_type_repo
+            .find_active_by_tenant_types(0, &requested)
+            .await?;
+        let own_rows = if operator_tid == 0 {
+            platform_rows.clone()
+        } else {
+            self.dict_type_repo
+                .find_active_by_tenant_types(operator_tid, &requested)
+                .await?
+        };
+        let mut platform_types: HashSet<String> = HashSet::new();
+        for m in &platform_rows {
+            if let Some(dt) = m.dict_type.clone() {
+                platform_types.insert(dt);
+            }
+        }
+        let mut own_by_type: HashMap<String, Vec<SysDictTypeModel>> = HashMap::new();
+        for m in own_rows {
+            if let Some(dt) = m.dict_type.clone() {
+                own_by_type.entry(dt).or_default().push(m);
+            }
+        }
+
+        let mut plans: Vec<DictTypeImportPlan> = Vec::new();
+        let mut affected_types: Vec<String> = Vec::new();
+        for row in valid_rows {
+            if operator_tid != 0 && platform_types.contains(&row.dict_type) {
+                error_list.push(ImportErrorItem {
+                    row_num: row.row_num,
+                    error: crate::tr!("error.dict.platform_type_exists").to_string(),
+                });
+                continue;
+            }
+            let existing = own_by_type.remove(&row.dict_type).unwrap_or_default();
+            match existing.len() {
+                0 => {
+                    affected_types.push(row.dict_type.clone());
+                    plans.push(DictTypeImportPlan::Insert(row));
+                }
+                1 => {
+                    let target = existing.into_iter().next().expect("len=1");
+                    if !update_support {
+                        error_list.push(ImportErrorItem {
+                            row_num: row.row_num,
+                            error: crate::tr!(
+                                "error.task.import_duplicate_record",
+                                field = ip::field_label("字典类型", "Dict Type"),
+                                value = row.dict_type
+                            )
+                            .to_string(),
+                        });
+                    } else {
+                        affected_types.push(row.dict_type.clone());
+                        plans.push(DictTypeImportPlan::Update(row, Box::new(target)));
+                    }
+                }
+                _ => {
+                    error_list.push(ImportErrorItem {
+                        row_num: row.row_num,
+                        error: crate::tr!(
+                            "error.task.import_duplicate_record_ambiguous",
+                            field = ip::field_label("字典类型", "Dict Type"),
+                            value = row.dict_type
+                        )
+                        .to_string(),
+                    });
+                }
+            }
+        }
+
+        let success = if plans.is_empty() {
+            0
+        } else {
+            let dict_type_repo = self.dict_type_repo.clone();
+            let operator_owned = operator.to_string();
+            let plans_for_tx = plans.clone();
+            self.db()
+                .transaction::<_, u32, ServiceError>(move |txn| {
+                    let dict_type_repo = dict_type_repo.clone();
+                    let plans_inner = plans_for_tx.clone();
+                    let operator_owned = operator_owned.clone();
+                    Box::pin(async move {
+                        let mut success = 0u32;
+                        for plan in plans_inner {
+                            let now = crate::common::datetime::now_naive();
+                            match plan {
+                                DictTypeImportPlan::Insert(row) => {
+                                    let am = SysDictTypeActiveModel {
+                                        tenant_id: Set(operator_tid),
+                                        dict_name: Set(Some(row.dict_name)),
+                                        dict_type: Set(Some(row.dict_type)),
+                                        status: Set(Some(row.status)),
+                                        create_by: Set(Some(operator_owned.clone())),
+                                        create_time: Set(Some(now)),
+                                        update_by: Set(Some(operator_owned.clone())),
+                                        update_time: Set(Some(now)),
+                                        remark: Set(row.remark),
+                                        del_flag: Set(Some("0".to_string())),
+                                        ..Default::default()
+                                    };
+                                    let model =
+                                        match dict_type_repo.base().insert_conn(txn, am).await {
+                                            Ok(m) => m,
+                                            Err(e)
+                                                if crate::common::db_error::is_unique_violation(
+                                                    &e,
+                                                ) =>
+                                            {
+                                                return Err(ServiceError::bad_request(
+                                                    &crate::tr!("error.dict.type_exists"),
+                                                ));
+                                            }
+                                            Err(e) => return Err(e.into()),
+                                        };
+                                    crate::service::sys_audit_change_service::audit_insert(
+                                        txn,
+                                        "sys_dict_type",
+                                        &model.dict_id.to_string(),
+                                        &model,
+                                        Some(operator_user_id),
+                                        Some(operator_owned.as_str()),
+                                    )
+                                    .await?;
+                                    success += 1;
+                                }
+                                DictTypeImportPlan::Update(row, existing) => {
+                                    let before_snapshot =
+                                        crate::common::audit_snapshot::snapshot_or_null(
+                                            existing.as_ref(),
+                                            "import_dict_types",
+                                        );
+                                    let snapshot_update_time = existing.update_time;
+                                    let dict_id = existing.dict_id;
+                                    let am = SysDictTypeActiveModel {
+                                        dict_name: Set(Some(row.dict_name)),
+                                        status: Set(Some(row.status)),
+                                        update_by: Set(Some(operator_owned.clone())),
+                                        update_time: Set(Some(now)),
+                                        remark: Set(row.remark),
+                                        ..Default::default()
+                                    };
+                                    let time_filter = match snapshot_update_time {
+                                        Some(t) => DictTypeColumn::UpdateTime.eq(t),
+                                        None => DictTypeColumn::UpdateTime.is_null(),
+                                    };
+                                    let changed = match SysDictTypeEntity::update_many()
+                                        .set(am)
+                                        .filter(DictTypeColumn::DictId.eq(dict_id))
+                                        .filter(time_filter)
+                                        .filter(crate::common::alive::del_flag_alive_condition(
+                                            DictTypeColumn::DelFlag,
+                                        ))
+                                        .exec(txn)
+                                        .await
+                                    {
+                                        Ok(c) => c,
+                                        Err(e)
+                                            if crate::common::db_error::is_unique_violation(&e) =>
+                                        {
+                                            return Err(ServiceError::bad_request(&crate::tr!(
+                                                "error.dict.type_exists"
+                                            )));
+                                        }
+                                        Err(e) => return Err(e.into()),
+                                    };
+                                    if changed.rows_affected != 1 {
+                                        return Err(ServiceError::bad_request(&crate::tr!(
+                                            "error.dict.type_conflict"
+                                        )));
+                                    }
+                                    let saved = dict_type_repo
+                                        .find_active_by_id_conn(txn, dict_id)
+                                        .await?
+                                        .ok_or_else(|| {
+                                            ServiceError::not_found(&crate::tr!(
+                                                "error.dict.type_not_found"
+                                            ))
+                                        })?;
+                                    crate::service::sys_audit_change_service::audit_update(
+                                        txn,
+                                        "sys_dict_type",
+                                        &saved.dict_id.to_string(),
+                                        &before_snapshot,
+                                        &saved,
+                                        Some(operator_user_id),
+                                        Some(operator_owned.as_str()),
+                                    )
+                                    .await?;
+                                    success += 1;
+                                }
+                            }
+                        }
+                        Ok(success)
+                    })
+                })
+                .await
+                .map_err(|e| match e {
+                    sea_orm::TransactionError::Transaction(se) => se,
+                    sea_orm::TransactionError::Connection(db_err) => {
+                        tracing::error!("字典类型导入事务连接错误: {}", db_err);
+                        ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                            .with_source(db_err)
+                    }
+                })?
+        };
+
+        if !affected_types.is_empty() {
+            self.invalidate_caches(operator_tid, &affected_types).await;
+        }
+        error_list.sort_by_key(|e| e.row_num);
+        Ok(ImportResultVo {
+            success,
+            error_list,
+        })
+    }
+
+    /// 批量导入字典数据（b637 异步导入 `dict_data` 模块）。
+    ///
+    /// 与 `add_dict_data`/`edit_dict_data` 同源：
+    /// - 目标字典类型必须落在操作者归属层（平台操作者=0；租户=自建层），租户不得给
+    ///   平台类型写数据（报 `error.task.import_dict_platform_type_forbidden`）；
+    /// - 按 `(dict_type, dict_value)` 识别记录；`update_support=false` 时已存在进失败行，
+    ///   `true` 时整行覆盖标签/排序/状态/默认标记/样式/备注并同事务写审计；
+    /// - 预取-判定-写全窗持字典写闸，提交后失效受影响类型缓存。
+    pub async fn import_dict_data(
+        &self,
+        xlsx_bytes: &[u8],
+        update_support: bool,
+        operator: &str,
+        operator_user_id: i64,
+        operator_tid: i64,
+    ) -> Result<ImportResultVo, ServiceError> {
+        let raw_rows = crate::common::excel::read_xlsx_rows_limited(
+            xlsx_bytes,
+            crate::common::excel::MAX_IMPORT_ROWS,
+        )
+        .map_err(|e| ServiceError::bad_request(&e.message))?;
+        let (rows, mut error_list) = parse_and_validate_dict_data_import_rows(&raw_rows)
+            .map_err(|msg| ServiceError::bad_request(&msg))?;
+        let valid_rows = dedupe_dict_data_rows(rows, &mut error_list);
+        if valid_rows.is_empty() {
+            error_list.sort_by_key(|e| e.row_num);
+            return Ok(ImportResultVo {
+                success: 0,
+                error_list,
+            });
+        }
+
+        let _dict_guard = crate::common::write_guard::acquire_dict_refs(&self.store).await?;
+        let mut requested: Vec<String> = Vec::new();
+        let mut seen_types = HashSet::new();
+        for r in &valid_rows {
+            if seen_types.insert(r.dict_type.clone()) {
+                requested.push(r.dict_type.clone());
+            }
+        }
+        let platform_rows = self
+            .dict_type_repo
+            .find_active_by_tenant_types(0, &requested)
+            .await?;
+        let own_rows = if operator_tid == 0 {
+            platform_rows.clone()
+        } else {
+            self.dict_type_repo
+                .find_active_by_tenant_types(operator_tid, &requested)
+                .await?
+        };
+        let mut platform_types: HashSet<String> = HashSet::new();
+        for m in &platform_rows {
+            if let Some(dt) = m.dict_type.clone() {
+                platform_types.insert(dt);
+            }
+        }
+        let mut own_types: HashSet<String> = HashSet::new();
+        for m in &own_rows {
+            if let Some(dt) = m.dict_type.clone() {
+                own_types.insert(dt);
+            }
+        }
+        // 目标归属层 = 操作者归属层（租户自建类型=租户 ID / 平台类型=0）。
+        let target_tid = operator_tid;
+        let eligible: Vec<String> = requested
+            .iter()
+            .filter(|dt| own_types.contains(*dt))
+            .cloned()
+            .collect();
+        let existing_rows = self
+            .dict_data_repo
+            .find_active_by_tenant_types(target_tid, &eligible)
+            .await?;
+        let mut existing_by_key: HashMap<(String, String), Vec<SysDictDataModel>> = HashMap::new();
+        for m in existing_rows {
+            let key = (
+                m.dict_type.clone().unwrap_or_default(),
+                m.dict_value.clone().unwrap_or_default(),
+            );
+            existing_by_key.entry(key).or_default().push(m);
+        }
+
+        let mut plans: Vec<DictDataImportPlan> = Vec::new();
+        let mut affected_types: Vec<String> = Vec::new();
+        let mut affected_seen: HashSet<String> = HashSet::new();
+        for row in valid_rows {
+            if !own_types.contains(&row.dict_type) {
+                let err = if operator_tid != 0 && platform_types.contains(&row.dict_type) {
+                    crate::tr!(
+                        "error.task.import_dict_platform_type_forbidden",
+                        value = row.dict_type
+                    )
+                    .to_string()
+                } else {
+                    crate::tr!(
+                        "error.task.import_dict_type_not_found",
+                        value = row.dict_type
+                    )
+                    .to_string()
+                };
+                error_list.push(ImportErrorItem {
+                    row_num: row.row_num,
+                    error: err,
+                });
+                continue;
+            }
+            let key = (row.dict_type.clone(), row.dict_value.clone());
+            let existing = existing_by_key.remove(&key).unwrap_or_default();
+            match existing.len() {
+                0 => {
+                    if affected_seen.insert(row.dict_type.clone()) {
+                        affected_types.push(row.dict_type.clone());
+                    }
+                    plans.push(DictDataImportPlan::Insert(row));
+                }
+                1 => {
+                    let target = existing.into_iter().next().expect("len=1");
+                    if !update_support {
+                        error_list.push(ImportErrorItem {
+                            row_num: row.row_num,
+                            error: crate::tr!(
+                                "error.task.import_duplicate_record",
+                                field = ip::field_label("字典键值", "Dict Value"),
+                                value = format!("{} / {}", row.dict_type, row.dict_value)
+                            )
+                            .to_string(),
+                        });
+                    } else {
+                        if affected_seen.insert(row.dict_type.clone()) {
+                            affected_types.push(row.dict_type.clone());
+                        }
+                        plans.push(DictDataImportPlan::Update(row, Box::new(target)));
+                    }
+                }
+                _ => {
+                    error_list.push(ImportErrorItem {
+                        row_num: row.row_num,
+                        error: crate::tr!(
+                            "error.task.import_duplicate_record_ambiguous",
+                            field = ip::field_label("字典键值", "Dict Value"),
+                            value = format!("{} / {}", row.dict_type, row.dict_value)
+                        )
+                        .to_string(),
+                    });
+                }
+            }
+        }
+
+        let success = if plans.is_empty() {
+            0
+        } else {
+            let dict_data_repo = self.dict_data_repo.clone();
+            let operator_owned = operator.to_string();
+            let plans_for_tx = plans.clone();
+            self.db()
+                .transaction::<_, u32, ServiceError>(move |txn| {
+                    let dict_data_repo = dict_data_repo.clone();
+                    let plans_inner = plans_for_tx.clone();
+                    let operator_owned = operator_owned.clone();
+                    Box::pin(async move {
+                        let mut success = 0u32;
+                        for plan in plans_inner {
+                            let now = crate::common::datetime::now_naive();
+                            match plan {
+                                DictDataImportPlan::Insert(row) => {
+                                    let am = SysDictDataActiveModel {
+                                        tenant_id: Set(target_tid),
+                                        dict_sort: Set(Some(row.dict_sort)),
+                                        dict_label: Set(Some(row.dict_label)),
+                                        dict_label_en: Set(row.dict_label_en),
+                                        dict_value: Set(Some(row.dict_value)),
+                                        dict_type: Set(Some(row.dict_type)),
+                                        css_class: Set(row.css_class),
+                                        list_class: Set(row.list_class),
+                                        is_default: Set(Some(row.is_default)),
+                                        status: Set(Some(row.status)),
+                                        create_by: Set(Some(operator_owned.clone())),
+                                        create_time: Set(Some(now)),
+                                        update_by: Set(Some(operator_owned.clone())),
+                                        update_time: Set(Some(now)),
+                                        remark: Set(row.remark),
+                                        del_flag: Set(Some("0".to_string())),
+                                        ..Default::default()
+                                    };
+                                    let model =
+                                        match dict_data_repo.base().insert_conn(txn, am).await {
+                                            Ok(m) => m,
+                                            Err(e)
+                                                if crate::common::db_error::is_unique_violation(
+                                                    &e,
+                                                ) =>
+                                            {
+                                                return Err(ServiceError::bad_request(
+                                                    &crate::tr!("error.dict.data_exists"),
+                                                ));
+                                            }
+                                            Err(e) => return Err(e.into()),
+                                        };
+                                    crate::service::sys_audit_change_service::audit_insert(
+                                        txn,
+                                        "sys_dict_data",
+                                        &model.dict_code.to_string(),
+                                        &model,
+                                        Some(operator_user_id),
+                                        Some(operator_owned.as_str()),
+                                    )
+                                    .await?;
+                                    success += 1;
+                                }
+                                DictDataImportPlan::Update(row, existing) => {
+                                    let before_snapshot =
+                                        crate::common::audit_snapshot::snapshot_or_null(
+                                            existing.as_ref(),
+                                            "import_dict_data",
+                                        );
+                                    let snapshot_update_time = existing.update_time;
+                                    let dict_code = existing.dict_code;
+                                    let am = SysDictDataActiveModel {
+                                        dict_sort: Set(Some(row.dict_sort)),
+                                        dict_label: Set(Some(row.dict_label)),
+                                        dict_label_en: Set(row.dict_label_en),
+                                        css_class: Set(row.css_class),
+                                        list_class: Set(row.list_class),
+                                        is_default: Set(Some(row.is_default)),
+                                        status: Set(Some(row.status)),
+                                        update_by: Set(Some(operator_owned.clone())),
+                                        update_time: Set(Some(now)),
+                                        remark: Set(row.remark),
+                                        ..Default::default()
+                                    };
+                                    let time_filter = match snapshot_update_time {
+                                        Some(t) => DictDataColumn::UpdateTime.eq(t),
+                                        None => DictDataColumn::UpdateTime.is_null(),
+                                    };
+                                    let changed = match SysDictDataEntity::update_many()
+                                        .set(am)
+                                        .filter(DictDataColumn::DictCode.eq(dict_code))
+                                        .filter(time_filter)
+                                        .filter(crate::common::alive::del_flag_alive_condition(
+                                            DictDataColumn::DelFlag,
+                                        ))
+                                        .exec(txn)
+                                        .await
+                                    {
+                                        Ok(c) => c,
+                                        Err(e)
+                                            if crate::common::db_error::is_unique_violation(&e) =>
+                                        {
+                                            return Err(ServiceError::bad_request(&crate::tr!(
+                                                "error.dict.data_exists"
+                                            )));
+                                        }
+                                        Err(e) => return Err(e.into()),
+                                    };
+                                    if changed.rows_affected != 1 {
+                                        return Err(ServiceError::bad_request(&crate::tr!(
+                                            "error.dict.data_conflict"
+                                        )));
+                                    }
+                                    let saved = dict_data_repo
+                                        .find_active_by_id_conn(txn, dict_code)
+                                        .await?
+                                        .ok_or_else(|| {
+                                            ServiceError::not_found(&crate::tr!(
+                                                "error.dict.data_not_found"
+                                            ))
+                                        })?;
+                                    crate::service::sys_audit_change_service::audit_update(
+                                        txn,
+                                        "sys_dict_data",
+                                        &saved.dict_code.to_string(),
+                                        &before_snapshot,
+                                        &saved,
+                                        Some(operator_user_id),
+                                        Some(operator_owned.as_str()),
+                                    )
+                                    .await?;
+                                    success += 1;
+                                }
+                            }
+                        }
+                        Ok(success)
+                    })
+                })
+                .await
+                .map_err(|e| match e {
+                    sea_orm::TransactionError::Transaction(se) => se,
+                    sea_orm::TransactionError::Connection(db_err) => {
+                        tracing::error!("字典数据导入事务连接错误: {}", db_err);
+                        ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                            .with_source(db_err)
+                    }
+                })?
+        };
+
+        if !affected_types.is_empty() {
+            self.invalidate_caches(operator_tid, &affected_types).await;
+        }
+        error_list.sort_by_key(|e| e.row_num);
+        Ok(ImportResultVo {
+            success,
+            error_list,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+enum DictTypeImportPlan {
+    Insert(DictTypeImportRow),
+    Update(DictTypeImportRow, Box<SysDictTypeModel>),
+}
+
+#[derive(Debug, Clone)]
+enum DictDataImportPlan {
+    Insert(DictDataImportRow),
+    Update(DictDataImportRow, Box<SysDictDataModel>),
+}
+
+#[derive(Debug, Clone)]
+struct DictTypeImportRow {
+    row_num: u32,
+    dict_name: String,
+    dict_type: String,
+    status: String,
+    remark: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct DictDataImportRow {
+    row_num: u32,
+    dict_type: String,
+    dict_label: String,
+    dict_label_en: Option<String>,
+    dict_value: String,
+    dict_sort: i32,
+    status: String,
+    is_default: String,
+    css_class: Option<String>,
+    list_class: Option<String>,
+    remark: Option<String>,
+}
+
+fn dict_type_import_col(header: &str) -> Option<&'static str> {
+    match header {
+        "字典名称" | "名称" => Some("dict_name"),
+        "字典类型" | "类型" | "类型编码" => Some("dict_type"),
+        "状态" => Some("status"),
+        "备注" => Some("remark"),
+        _ => match header.to_ascii_lowercase().as_str() {
+            "dict name" | "dict_name" | "dictname" | "name" => Some("dict_name"),
+            "dict type" | "dict_type" | "dicttype" | "type" => Some("dict_type"),
+            "status" => Some("status"),
+            "remark" | "remarks" | "note" => Some("remark"),
+            _ => None,
+        },
+    }
+}
+
+fn dict_data_import_col(header: &str) -> Option<&'static str> {
+    match header {
+        "字典类型" | "类型" | "类型编码" => Some("dict_type"),
+        "字典标签" | "标签" => Some("dict_label"),
+        "英文标签" | "英文名称" => Some("dict_label_en"),
+        "字典键值" | "键值" | "值" => Some("dict_value"),
+        "显示顺序" | "排序" | "排序号" => Some("dict_sort"),
+        "状态" => Some("status"),
+        "是否默认" | "默认" => Some("is_default"),
+        "样式类" | "CSS类" => Some("css_class"),
+        "列表类" | "列表样式类" => Some("list_class"),
+        "备注" => Some("remark"),
+        _ => match header.to_ascii_lowercase().as_str() {
+            "dict type" | "dict_type" | "dicttype" | "type" => Some("dict_type"),
+            "dict label" | "dict_label" | "dictlabel" | "label" => Some("dict_label"),
+            "label en" | "label (en)" | "dict label en" | "dict_label_en" | "en label" => {
+                Some("dict_label_en")
+            }
+            "dict value" | "dict_value" | "dictvalue" | "value" => Some("dict_value"),
+            "sort" | "dict sort" | "dict_sort" | "dictsort" | "order" => Some("dict_sort"),
+            "status" => Some("status"),
+            "default" | "is default" | "is_default" | "isdefault" => Some("is_default"),
+            "css class" | "css_class" | "cssclass" => Some("css_class"),
+            "list class" | "list_class" | "listclass" => Some("list_class"),
+            "remark" | "remarks" | "note" => Some("remark"),
+            _ => None,
+        },
+    }
+}
+
+/// 字典类型导入模板（双语表头 + 示例行）。
+pub fn build_dict_type_import_template(
+    locale_zh: bool,
+) -> Result<Vec<u8>, crate::common::AppError> {
+    use crate::common::excel::{ImportColumn, build_import_template_bytes};
+    let columns = [
+        ImportColumn {
+            header: ("字典名称", "Dict Name"),
+            sample: if locale_zh {
+                "用户性别"
+            } else {
+                "User Gender"
+            },
+            width: 20.0,
+        },
+        ImportColumn {
+            header: ("字典类型", "Dict Type"),
+            sample: "user_gender",
+            width: 24.0,
+        },
+        ImportColumn {
+            header: ("状态", "Status"),
+            sample: if locale_zh { "正常" } else { "Enabled" },
+            width: 10.0,
+        },
+        ImportColumn {
+            header: ("备注", "Remark"),
+            sample: if locale_zh {
+                "示例字典"
+            } else {
+                "Sample dictionary"
+            },
+            width: 28.0,
+        },
+    ];
+    build_import_template_bytes(
+        &crate::tr!("excel.sheet.dict_type_import"),
+        &columns,
+        locale_zh,
+    )
+}
+
+/// 字典数据导入模板（双语表头 + 示例行）。
+pub fn build_dict_data_import_template(
+    locale_zh: bool,
+) -> Result<Vec<u8>, crate::common::AppError> {
+    use crate::common::excel::{ImportColumn, build_import_template_bytes};
+    let columns = [
+        ImportColumn {
+            header: ("字典类型", "Dict Type"),
+            sample: "user_gender",
+            width: 22.0,
+        },
+        ImportColumn {
+            header: ("字典标签", "Dict Label"),
+            sample: if locale_zh { "男" } else { "Male" },
+            width: 18.0,
+        },
+        ImportColumn {
+            header: ("英文标签", "Label (EN)"),
+            sample: "Male",
+            width: 18.0,
+        },
+        ImportColumn {
+            header: ("字典键值", "Dict Value"),
+            sample: "0",
+            width: 14.0,
+        },
+        ImportColumn {
+            header: ("显示顺序", "Sort"),
+            sample: "1",
+            width: 10.0,
+        },
+        ImportColumn {
+            header: ("状态", "Status"),
+            sample: if locale_zh { "正常" } else { "Enabled" },
+            width: 10.0,
+        },
+        ImportColumn {
+            header: ("是否默认", "Default"),
+            sample: "N",
+            width: 10.0,
+        },
+        ImportColumn {
+            header: ("样式类", "CSS Class"),
+            sample: "",
+            width: 14.0,
+        },
+        ImportColumn {
+            header: ("列表类", "List Class"),
+            sample: "default",
+            width: 14.0,
+        },
+        ImportColumn {
+            header: ("备注", "Remark"),
+            sample: "",
+            width: 24.0,
+        },
+    ];
+    build_import_template_bytes(
+        &crate::tr!("excel.sheet.dict_data_import"),
+        &columns,
+        locale_zh,
+    )
+}
+
+fn is_blank_import_row(row: &[String]) -> bool {
+    row.iter()
+        .all(|c| crate::utils::text_norm::trim_identity(c).is_empty())
+}
+
+fn parse_and_validate_dict_type_import_rows(
+    raw_rows: &[Vec<String>],
+) -> Result<(Vec<DictTypeImportRow>, Vec<ImportErrorItem>), String> {
+    let idx = ip::resolve_headers(
+        raw_rows,
+        dict_type_import_col,
+        &[
+            ("dict_name", "字典名称", "Dict Name"),
+            ("dict_type", "字典类型", "Dict Type"),
+        ],
+    )?;
+    let mut valid = Vec::new();
+    let mut errors = Vec::new();
+    for (i, row) in raw_rows.iter().enumerate().skip(1) {
+        if is_blank_import_row(row) {
+            continue;
+        }
+        let row_num = (i + 1) as u32;
+        match validate_dict_type_import_row(row_num, row, &idx) {
+            Ok(r) => valid.push(r),
+            Err(e) => errors.push(ImportErrorItem { row_num, error: e }),
+        }
+    }
+    Ok((valid, errors))
+}
+
+fn validate_dict_type_import_row(
+    row_num: u32,
+    row: &[String],
+    idx: &HashMap<&'static str, usize>,
+) -> Result<DictTypeImportRow, String> {
+    let dict_name = ip::required_text(
+        ip::cell(row, idx.get("dict_name").copied()),
+        "字典名称",
+        "Dict Name",
+    )?;
+    ip::ensure_max_chars(&dict_name, 100, "字典名称", "Dict Name")?;
+    let dict_type = ip::required_text(
+        ip::cell(row, idx.get("dict_type").copied()),
+        "字典类型",
+        "Dict Type",
+    )?;
+    ip::ensure_max_chars(&dict_type, 100, "字典类型", "Dict Type")?;
+    let status = ip::parse_status(ip::cell(row, idx.get("status").copied()), "状态", "Status")?;
+    let remark = ip::optional_text(ip::cell(row, idx.get("remark").copied()));
+    if let Some(remark) = remark.as_deref() {
+        ip::ensure_max_chars(remark, 500, "备注", "Remark")?;
+    }
+    Ok(DictTypeImportRow {
+        row_num,
+        dict_name,
+        dict_type,
+        status,
+        remark,
+    })
+}
+
+fn dedupe_dict_type_rows(
+    rows: Vec<DictTypeImportRow>,
+    errors: &mut Vec<ImportErrorItem>,
+) -> Vec<DictTypeImportRow> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for row in rows {
+        if !seen.insert(row.dict_type.clone()) {
+            errors.push(ImportErrorItem {
+                row_num: row.row_num,
+                error: crate::tr!(
+                    "error.task.import_duplicate_in_file",
+                    field = ip::field_label("字典类型", "Dict Type"),
+                    value = row.dict_type
+                )
+                .to_string(),
+            });
+        } else {
+            out.push(row);
+        }
+    }
+    out
+}
+
+fn parse_and_validate_dict_data_import_rows(
+    raw_rows: &[Vec<String>],
+) -> Result<(Vec<DictDataImportRow>, Vec<ImportErrorItem>), String> {
+    let idx = ip::resolve_headers(
+        raw_rows,
+        dict_data_import_col,
+        &[
+            ("dict_type", "字典类型", "Dict Type"),
+            ("dict_label", "字典标签", "Dict Label"),
+            ("dict_value", "字典键值", "Dict Value"),
+        ],
+    )?;
+    let mut valid = Vec::new();
+    let mut errors = Vec::new();
+    for (i, row) in raw_rows.iter().enumerate().skip(1) {
+        if is_blank_import_row(row) {
+            continue;
+        }
+        let row_num = (i + 1) as u32;
+        match validate_dict_data_import_row(row_num, row, &idx) {
+            Ok(r) => valid.push(r),
+            Err(e) => errors.push(ImportErrorItem { row_num, error: e }),
+        }
+    }
+    Ok((valid, errors))
+}
+
+fn validate_dict_data_import_row(
+    row_num: u32,
+    row: &[String],
+    idx: &HashMap<&'static str, usize>,
+) -> Result<DictDataImportRow, String> {
+    let dict_type = ip::required_text(
+        ip::cell(row, idx.get("dict_type").copied()),
+        "字典类型",
+        "Dict Type",
+    )?;
+    ip::ensure_max_chars(&dict_type, 100, "字典类型", "Dict Type")?;
+    let dict_label = ip::required_text(
+        ip::cell(row, idx.get("dict_label").copied()),
+        "字典标签",
+        "Dict Label",
+    )?;
+    ip::ensure_max_chars(&dict_label, 100, "字典标签", "Dict Label")?;
+    let dict_label_en = ip::optional_text(ip::cell(row, idx.get("dict_label_en").copied()));
+    if let Some(v) = dict_label_en.as_deref() {
+        ip::ensure_max_chars(v, 100, "英文标签", "Label (EN)")?;
+    }
+    let dict_value = ip::required_text(
+        ip::cell(row, idx.get("dict_value").copied()),
+        "字典键值",
+        "Dict Value",
+    )?;
+    ip::ensure_max_chars(&dict_value, 100, "字典键值", "Dict Value")?;
+    let dict_sort = ip::parse_sort(
+        ip::cell(row, idx.get("dict_sort").copied()),
+        "显示顺序",
+        "Sort",
+    )?;
+    let status = ip::parse_status(ip::cell(row, idx.get("status").copied()), "状态", "Status")?;
+    let is_default = ip::parse_yes_no(
+        ip::cell(row, idx.get("is_default").copied()),
+        "是否默认",
+        "Default",
+    )?;
+    let css_class = ip::optional_text(ip::cell(row, idx.get("css_class").copied()));
+    if let Some(v) = css_class.as_deref() {
+        ip::ensure_max_chars(v, 100, "样式类", "CSS Class")?;
+    }
+    let list_class = ip::optional_text(ip::cell(row, idx.get("list_class").copied()));
+    if let Some(v) = list_class.as_deref() {
+        ip::ensure_max_chars(v, 100, "列表类", "List Class")?;
+    }
+    let remark = ip::optional_text(ip::cell(row, idx.get("remark").copied()));
+    if let Some(v) = remark.as_deref() {
+        ip::ensure_max_chars(v, 500, "备注", "Remark")?;
+    }
+    Ok(DictDataImportRow {
+        row_num,
+        dict_type,
+        dict_label,
+        dict_label_en,
+        dict_value,
+        dict_sort,
+        status,
+        is_default,
+        css_class,
+        list_class,
+        remark,
+    })
+}
+
+fn dedupe_dict_data_rows(
+    rows: Vec<DictDataImportRow>,
+    errors: &mut Vec<ImportErrorItem>,
+) -> Vec<DictDataImportRow> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for row in rows {
+        let key = (row.dict_type.clone(), row.dict_value.clone());
+        if !seen.insert(key) {
+            errors.push(ImportErrorItem {
+                row_num: row.row_num,
+                error: crate::tr!(
+                    "error.task.import_duplicate_in_file",
+                    field = ip::field_label("字典键值", "Dict Value"),
+                    value = format!("{} / {}", row.dict_type, row.dict_value)
+                )
+                .to_string(),
+            });
+        } else {
+            out.push(row);
+        }
+    }
+    out
+}
+
+/// 字典类型导入结构预检：解析 + 行级校验 + 批内类型重复检查（不触库）。
+pub fn precheck_dict_type_import_xlsx(xlsx_bytes: &[u8]) -> Result<ImportPrecheckVo, ServiceError> {
+    let raw_rows = crate::common::excel::read_xlsx_rows_limited(
+        xlsx_bytes,
+        crate::common::excel::MAX_IMPORT_ROWS,
+    )
+    .map_err(|e| ServiceError::bad_request(&e.message))?;
+    let (rows, mut error_list) = parse_and_validate_dict_type_import_rows(&raw_rows)
+        .map_err(|msg| ServiceError::bad_request(&msg))?;
+    let total_rows = (rows.len() + error_list.len()) as u32;
+    let valid_rows = dedupe_dict_type_rows(rows, &mut error_list);
+    error_list.sort_by_key(|e| e.row_num);
+    Ok(ImportPrecheckVo {
+        total_rows,
+        valid_rows: valid_rows.len() as u32,
+        invalid_rows: error_list.len() as u32,
+        error_list,
+    })
+}
+
+/// 字典数据导入结构预检：解析 + 行级校验 + 批内 (类型, 键值) 重复检查（不触库）。
+pub fn precheck_dict_data_import_xlsx(xlsx_bytes: &[u8]) -> Result<ImportPrecheckVo, ServiceError> {
+    let raw_rows = crate::common::excel::read_xlsx_rows_limited(
+        xlsx_bytes,
+        crate::common::excel::MAX_IMPORT_ROWS,
+    )
+    .map_err(|e| ServiceError::bad_request(&e.message))?;
+    let (rows, mut error_list) = parse_and_validate_dict_data_import_rows(&raw_rows)
+        .map_err(|msg| ServiceError::bad_request(&msg))?;
+    let total_rows = (rows.len() + error_list.len()) as u32;
+    let valid_rows = dedupe_dict_data_rows(rows, &mut error_list);
+    error_list.sort_by_key(|e| e.row_num);
+    Ok(ImportPrecheckVo {
+        total_rows,
+        valid_rows: valid_rows.len() as u32,
+        invalid_rows: error_list.len() as u32,
+        error_list,
+    })
 }
 
 #[cfg(test)]
@@ -2447,6 +3439,280 @@ mod b572_tests {
         assert_eq!(
             soft_many_again.rows_affected, 0,
             "批量软删数据 SQL 必须带存活过滤，已删行不得再次命中"
+        );
+    }
+}
+
+#[cfg(test)]
+mod b637_tests {
+    use super::*;
+    use crate::repository::test_support::migrated_db;
+    use sea_orm::ConnectionTrait;
+
+    fn workbook(sheet: &str, headers: &[&str], rows: &[&[&str]]) -> Vec<u8> {
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.set_name(sheet).unwrap();
+        for (c, h) in headers.iter().enumerate() {
+            ws.write_string(0, c as u16, *h).unwrap();
+        }
+        for (r, row) in rows.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                ws.write_string((r + 1) as u32, c as u16, *v).unwrap();
+            }
+        }
+        wb.save_to_buffer().unwrap()
+    }
+
+    fn dict_service(db: &DatabaseConnection) -> SysDictService {
+        let store: std::sync::Arc<dyn SharedStore> =
+            std::sync::Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        SysDictService::new(db.clone(), store)
+    }
+
+    #[tokio::test]
+    async fn dict_type_import_respects_layer_and_overwrite_permission() {
+        let db = migrated_db().await.expect("迁移后的临时库");
+        db.execute_unprepared(
+            "INSERT INTO sys_dict_type (dict_id, tenant_id, dict_name, dict_type, status, del_flag) \
+             VALUES (9621, 0, '平台类型', 'pf_type', '0', '0'), \
+                    (9622, 7, '自建类型', 'own_type', '0', '0')",
+        )
+        .await
+        .expect("播种字典类型");
+        let svc = dict_service(&db);
+
+        let bytes = workbook(
+            "dict_type_import",
+            &["字典名称", "字典类型", "状态", "备注"],
+            &[
+                &["自建类型改", "own_type", "停用", "更新备注"],
+                &["撞平台名", "pf_type", "正常", ""],
+                &["新类型", "new_type", "正常", ""],
+                &["批内重复", "new_type", "正常", ""],
+            ],
+        );
+        let checked = precheck_dict_type_import_xlsx(&bytes).expect("类型预检应成功");
+        assert_eq!(checked.total_rows, 4);
+        assert_eq!(checked.valid_rows, 3);
+        assert_eq!(checked.invalid_rows, 1);
+        assert_eq!(checked.error_list[0].row_num, 5, "批内重复为第 5 行");
+
+        let result = svc
+            .import_dict_types(&bytes, true, "tester", 99, 7)
+            .await
+            .expect("字典类型导入应成功执行");
+        assert_eq!(result.success, 2, "own_type 更新 + new_type 新增");
+        let rows: Vec<u32> = result.error_list.iter().map(|e| e.row_num).collect();
+        assert_eq!(rows, vec![3, 5], "平台同名第 3 行 + 批内重复第 5 行");
+
+        let own = svc
+            .dict_type_repo
+            .find_by_tenant_dict_type(7, "own_type")
+            .await
+            .unwrap()
+            .expect("own_type 应存在");
+        assert_eq!(own.dict_name.as_deref(), Some("自建类型改"));
+        assert_eq!(own.status.as_deref(), Some("1"));
+        assert_eq!(own.remark.as_deref(), Some("更新备注"));
+        let created = svc
+            .dict_type_repo
+            .find_by_tenant_dict_type(7, "new_type")
+            .await
+            .unwrap()
+            .expect("new_type 应写入租户 7 层");
+        assert_eq!(created.tenant_id, 7);
+        let platform = svc
+            .dict_type_repo
+            .find_platform_by_dict_type("pf_type")
+            .await
+            .unwrap()
+            .expect("平台类型仍在");
+        assert_eq!(platform.dict_name.as_deref(), Some("平台类型"));
+
+        // 未开启覆盖更新：已存在类型不得被改
+        let update_bytes = workbook(
+            "dict_type_import",
+            &["字典名称", "字典类型", "状态", "备注"],
+            &[&["不应生效", "own_type", "正常", ""]],
+        );
+        let denied = svc
+            .import_dict_types(&update_bytes, false, "tester", 99, 7)
+            .await
+            .expect("应返回逐行错误");
+        assert_eq!(denied.success, 0);
+        assert_eq!(denied.error_list.len(), 1);
+        let unchanged = svc
+            .dict_type_repo
+            .find_by_tenant_dict_type(7, "own_type")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.dict_name.as_deref(), Some("自建类型改"));
+    }
+
+    #[tokio::test]
+    async fn dict_data_import_validates_type_scope_and_upserts() {
+        let db = migrated_db().await.expect("迁移后的临时库");
+        db.execute_unprepared(
+            "INSERT INTO sys_dict_type (dict_id, tenant_id, dict_name, dict_type, status, del_flag) \
+             VALUES (9631, 0, '平台类型', 'pf_type', '0', '0'), \
+                    (9632, 7, '自建类型', 'own_type', '0', '0'); \
+             INSERT INTO sys_dict_data (dict_code, tenant_id, dict_sort, dict_label, dict_value, dict_type, is_default, status, del_flag) \
+             VALUES (9633, 7, 1, '旧标签', '1', 'own_type', 'N', '0', '0')",
+        )
+        .await
+        .expect("播种字典类型与数据");
+        let svc = dict_service(&db);
+
+        let bytes = workbook(
+            "dict_data_import",
+            &[
+                "字典类型",
+                "字典标签",
+                "英文标签",
+                "字典键值",
+                "显示顺序",
+                "状态",
+                "是否默认",
+                "样式类",
+                "列表类",
+                "备注",
+            ],
+            &[
+                &[
+                    "own_type", "男", "Male", "0", "1", "正常", "是", "", "default", "",
+                ],
+                &[
+                    "own_type",
+                    "新标签",
+                    "New",
+                    "1",
+                    "5",
+                    "停用",
+                    "否",
+                    "warn",
+                    "success",
+                    "更新",
+                ],
+                &[
+                    "pf_type",
+                    "平台数据",
+                    "",
+                    "0",
+                    "1",
+                    "正常",
+                    "否",
+                    "",
+                    "",
+                    "",
+                ],
+                &[
+                    "missing_type",
+                    "缺失类型",
+                    "",
+                    "0",
+                    "1",
+                    "正常",
+                    "否",
+                    "",
+                    "",
+                    "",
+                ],
+                &[
+                    "own_type",
+                    "批内重复",
+                    "",
+                    "0",
+                    "2",
+                    "正常",
+                    "否",
+                    "",
+                    "",
+                    "",
+                ],
+            ],
+        );
+        let checked = precheck_dict_data_import_xlsx(&bytes).expect("数据预检应成功");
+        assert_eq!(checked.total_rows, 5);
+        assert_eq!(checked.valid_rows, 4);
+        assert_eq!(checked.invalid_rows, 1);
+        assert_eq!(
+            checked.error_list[0].row_num, 6,
+            "批内 (类型, 键值) 重复为第 6 行"
+        );
+
+        let result = svc
+            .import_dict_data(&bytes, true, "tester", 99, 7)
+            .await
+            .expect("字典数据导入应成功执行");
+        assert_eq!(result.success, 2, "新增 0 + 更新 1");
+        let rows: Vec<u32> = result.error_list.iter().map(|e| e.row_num).collect();
+        assert_eq!(rows, vec![4, 5, 6], "平台类型/缺失类型/批内重复");
+
+        let created = svc
+            .dict_data_repo
+            .find_by_tenant_dict_type(7, "own_type")
+            .await
+            .unwrap();
+        let by_value: HashMap<String, SysDictDataModel> = created
+            .into_iter()
+            .filter_map(|m| m.dict_value.clone().map(|v| (v, m)))
+            .collect();
+        let zero = by_value.get("0").expect("键值 0 应已新增");
+        assert_eq!(zero.dict_label.as_deref(), Some("男"));
+        assert_eq!(zero.dict_label_en.as_deref(), Some("Male"));
+        assert_eq!(zero.is_default.as_deref(), Some("Y"));
+        assert_eq!(zero.list_class.as_deref(), Some("default"));
+        let one = by_value.get("1").expect("键值 1 应已更新");
+        assert_eq!(one.dict_label.as_deref(), Some("新标签"));
+        assert_eq!(one.dict_sort, Some(5));
+        assert_eq!(one.status.as_deref(), Some("1"));
+        assert_eq!(one.remark.as_deref(), Some("更新"));
+        assert_eq!(one.is_default.as_deref(), Some("N"));
+
+        // 未开启覆盖更新：已有键值必须进失败行且不改原值
+        let update_bytes = workbook(
+            "dict_data_import",
+            &["字典类型", "字典标签", "字典键值"],
+            &[&["own_type", "不应生效", "1"]],
+        );
+        let denied = svc
+            .import_dict_data(&update_bytes, false, "tester", 99, 7)
+            .await
+            .expect("应返回逐行错误");
+        assert_eq!(denied.success, 0);
+        assert_eq!(denied.error_list.len(), 1);
+        let one_after = svc
+            .dict_data_repo
+            .find_by_tenant_dict_type(7, "own_type")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.dict_value.as_deref() == Some("1"))
+            .expect("键值 1 仍在");
+        assert_eq!(one_after.dict_label.as_deref(), Some("新标签"));
+    }
+
+    #[test]
+    fn dict_import_precheck_rejects_missing_required_headers() {
+        let type_bytes = workbook("dict_type_import", &["字典名称"], &[&["只有名称"]]);
+        assert_eq!(
+            precheck_dict_type_import_xlsx(&type_bytes)
+                .unwrap_err()
+                .code,
+            400
+        );
+        let data_bytes = workbook(
+            "dict_data_import",
+            &["字典类型", "字典标签"],
+            &[&["own_type", "标签"]],
+        );
+        assert_eq!(
+            precheck_dict_data_import_xlsx(&data_bytes)
+                .unwrap_err()
+                .code,
+            400
         );
     }
 }

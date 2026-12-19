@@ -106,6 +106,32 @@ impl SysDictTypeRepository {
             .await
     }
 
+    /// 按归属层 + dict_type 集合批量查询未删除字典类型（b637：导入预取）。
+    ///
+    /// 按 400 个一组分片，避免 SQLite 等方言的绑定参数上限；调用方不传空集合。
+    pub async fn find_active_by_tenant_types(
+        &self,
+        tenant_id: i64,
+        dict_types: &[String],
+    ) -> Result<Vec<Model>, DbErr> {
+        if dict_types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for chunk in dict_types.chunks(400) {
+            let rows = SysDictType::find()
+                .filter(Column::TenantId.eq(tenant_id))
+                .filter(Column::DictType.is_in(chunk.to_vec()))
+                .filter(crate::common::alive::del_flag_alive_condition(
+                    Column::DelFlag,
+                ))
+                .all(self.base.db())
+                .await?;
+            out.extend(rows);
+        }
+        Ok(out)
+    }
+
     /// 软删除字典类型
     pub async fn soft_delete(&self, dict_id: i64) -> Result<UpdateResult, DbErr> {
         SysDictType::update_many()

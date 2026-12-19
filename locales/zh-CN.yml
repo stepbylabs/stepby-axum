@@ -393,6 +393,8 @@ error:
     async_export_aborted_terminal: 任务已结束（被取消或由系统回收），不再写入导出文件
     async_export_timeout: 异步导出执行超时（已终止并标记失败）
     async_import_forbidden: 当前用户缺少该模块的导入权限
+    async_import_update_forbidden: 当前用户缺少该模块的编辑权限，无法覆盖更新已有数据
+    async_import_password_missing: 用户导入缺少初始口令配置（任务内部状态异常）
     async_import_module_unsupported: "不支持的异步导入模块：%{module}"
     async_import_file_too_large: "导入文件超过大小上限（%{max} 字节）"
     async_import_empty: 导入文件没有数据行（仅表头或全是空行）
@@ -403,6 +405,18 @@ error:
     async_import_file_missing: 失败行报告已不存在（可能已过期清理或被删除）
     async_import_aborted_terminal: 任务已结束（被取消或由系统回收），不再写入报告文件
     async_import_timeout: 异步导入执行超时（已终止并标记失败）
+    import_header_invalid: "导入文件缺少必填列：%{headers}"
+    import_field_required: "「%{field}」不能为空"
+    import_field_too_long: "「%{field}」长度不能超过 %{max} 个字符"
+    import_invalid_number: "「%{field}」必须为 %{min}~%{max} 的整数"
+    import_invalid_status: "「%{field}」状态值不合法（仅支持 0/1 或 正常/停用）"
+    import_invalid_flag: "「%{field}」必须为 Y/N 或 是/否"
+    import_duplicate_in_file: "「%{field}」在文件内重复：%{value}"
+    import_duplicate_record: "「%{field}」已存在：%{value}（未开启覆盖更新）"
+    import_duplicate_record_ambiguous: "「%{field}」存在多条历史记录，无法确定更新目标：%{value}"
+    import_row_forbidden: "无权修改该记录（跨租户或平台专属）：%{value}"
+    import_dict_type_not_found: "字典类型不存在或不属于当前归属层：%{value}"
+    import_dict_platform_type_forbidden: "不能给平台字典类型写入数据（租户只能维护自建字典类型）：%{value}"
   gen:
     time_format: 时间格式不正确
     int_default: 整数类型默认值不是有效数字
@@ -567,6 +581,7 @@ error:
     type_exists: 字典类型已存在
     type_conflict: 字典类型已被其他操作修改或删除，请刷新后重试
     data_not_found: 字典数据不存在
+    data_exists: 字典数据已存在（同一类型下键值重复）
     data_conflict: 字典数据已被其他操作修改或删除，请刷新后重试
     id_invalid: 字典 ID 不合法
     data_id_invalid: 字典数据 ID 不合法
@@ -944,6 +959,9 @@ msg:
     cleared: "清除成功，共删除 %{count} 个键"
   import:
     async_task_user: "用户数据导入"
+    async_task_post: "岗位数据导入"
+    async_task_dict_type: "字典类型导入"
+    async_task_dict_data: "字典数据导入"
     async_result: "成功导入 %{success} 条，失败 %{failed} 行"
   export:
     progress: "导出 %{count} 条"
@@ -1028,6 +1046,10 @@ excel:
     config: 参数配置
     user: 用户数据
     user_import: 用户导入
+    post_import: 岗位导入
+    dict_type_import: 字典类型导入
+    dict_data_import: 字典数据导入
+    import_failures: 导入失败行
     user_import_failures: 用户导入失败行
     role: 角色数据
     dict_type: 字典类型

@@ -67,11 +67,11 @@ async fn read_import_multipart(
 }
 
 /// POST /system/async-import/{module}/template
-/// 下载模块导入模板 xlsx（用户模块与同步模板端点共用列定义）。
+/// 下载模块导入模板 xlsx（各模块与同步模板端点共用列定义）。
 #[utoipa::path(
     post,
     path = "/system/async-import/{module}/template",
-    params(("module" = String, Path, description = "导入模块代码（user）")),
+    params(("module" = String, Path, description = "导入模块代码（user/post/dict_type/dict_data）")),
     responses(
         (status = 200, description = "导入模板 xlsx", content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
         (status = 400, description = "不支持的导入模块"),
@@ -93,11 +93,11 @@ pub async fn template(
 #[utoipa::path(
     post,
     path = "/system/async-import/{module}/precheck",
-    params(("module" = String, Path, description = "导入模块代码（user）")),
+    params(("module" = String, Path, description = "导入模块代码（user/post/dict_type/dict_data）")),
     responses(
         (status = 200, description = "预检结果（总行数/通过行数/失败行明细）", body = AjaxResult<AsyncImportPrecheckVo>),
         (status = 400, description = "模块不支持/文件缺失/格式或表头错误"),
-        (status = 403, description = "缺少模块导入权限"),
+        (status = 403, description = "缺少模块导入权限或覆盖更新编辑权限"),
         (status = 429, description = "导入并发已满，请稍后重试"),
     ),
     tag = "system-task"
@@ -113,10 +113,16 @@ pub async fn precheck(
     let _gate = crate::common::resource_gate::try_enter(
         crate::common::resource_gate::HeavyEntry::UserImport,
     )?;
-    let (file_name, _update_support, bytes) = read_import_multipart(&mut multipart).await?;
-    let vo =
-        async_import_service::precheck(&state, &operator, module, file_name.as_deref(), &bytes)
-            .await?;
+    let (file_name, update_support, bytes) = read_import_multipart(&mut multipart).await?;
+    let vo = async_import_service::precheck(
+        &state,
+        &operator,
+        module,
+        update_support,
+        file_name.as_deref(),
+        &bytes,
+    )
+    .await?;
     Ok(AjaxResult::success(vo))
 }
 
@@ -128,13 +134,13 @@ pub async fn precheck(
 #[utoipa::path(
     post,
     path = "/system/async-import/{module}/submit",
-    params(("module" = String, Path, description = "导入模块代码（user）")),
+    params(("module" = String, Path, description = "导入模块代码（user/post/dict_type/dict_data）")),
     responses(
         (status = 200, description = "任务已提交", body = AjaxResult<AsyncImportSubmitVo>),
         (status = 400, description = "模块不支持/文件缺失/格式错误/空文件"),
-        (status = 403, description = "缺少模块导入权限"),
+        (status = 403, description = "缺少模块导入权限或覆盖更新编辑权限"),
         (status = 429, description = "导入并发已满，请稍后重试"),
-        (status = 503, description = "初始口令配置读取失败（未创建任务）"),
+        (status = 503, description = "初始口令配置读取失败（仅用户模块，未创建任务）"),
     ),
     tag = "system-task"
 )]

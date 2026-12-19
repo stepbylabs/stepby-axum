@@ -394,6 +394,8 @@ error:
     async_export_aborted_terminal: The task has ended (cancelled or reclaimed); export output was not written
     async_export_timeout: Async export timed out (aborted and marked failed)
     async_import_forbidden: You do not have import permission for this module
+    async_import_update_forbidden: You do not have edit permission for this module and cannot overwrite existing records
+    async_import_password_missing: Initial password configuration is missing for user import (invalid task state)
     async_import_module_unsupported: "Unsupported async import module: %{module}"
     async_import_file_too_large: "Import file exceeds size limit (%{max} bytes)"
     async_import_empty: The import file has no data rows (header only or blank rows)
@@ -404,6 +406,18 @@ error:
     async_import_file_missing: The failure report no longer exists (expired, cleaned up or deleted)
     async_import_aborted_terminal: The task has ended (cancelled or reclaimed); report was not written
     async_import_timeout: Async import timed out (aborted and marked failed)
+    import_header_invalid: "Missing required columns: %{headers}"
+    import_field_required: "%{field} is required"
+    import_field_too_long: "%{field} must be at most %{max} characters"
+    import_invalid_number: "%{field} must be an integer between %{min} and %{max}"
+    import_invalid_status: "%{field} must be 0/1 or enabled/disabled"
+    import_invalid_flag: "%{field} must be Y/N or yes/no"
+    import_duplicate_in_file: "%{field} is duplicated in the file: %{value}"
+    import_duplicate_record: "%{field} already exists: %{value} (overwrite is disabled)"
+    import_duplicate_record_ambiguous: "Multiple existing records match %{field}: %{value}; cannot choose an update target"
+    import_row_forbidden: "You cannot modify this record (cross-tenant or platform-only): %{value}"
+    import_dict_type_not_found: "Dictionary type does not exist or does not belong to your scope: %{value}"
+    import_dict_platform_type_forbidden: "Cannot write data to a platform dictionary type (tenants can only maintain their own types): %{value}"
   gen:
     time_format: Invalid time format
     int_default: Integer default value is not a valid number
@@ -568,6 +582,7 @@ error:
     type_exists: Dict type already exists
     type_conflict: The dict type was modified or deleted by another operation; please refresh and retry
     data_not_found: Dict data does not exist
+    data_exists: Dict data already exists (duplicate value under the same type)
     data_conflict: The dict data was modified or deleted by another operation; please refresh and retry
     id_invalid: Invalid dict ID
     data_id_invalid: Invalid dict data ID
@@ -945,6 +960,9 @@ msg:
     cleared: "Cleared successfully, deleted %{count} keys"
   import:
     async_task_user: "User Data Import"
+    async_task_post: "Post Data Import"
+    async_task_dict_type: "Dictionary Type Import"
+    async_task_dict_data: "Dictionary Data Import"
     async_result: "Imported %{success} rows, %{failed} rows failed"
   export:
     progress: "Exported %{count} rows"
@@ -1029,6 +1047,10 @@ excel:
     config: Configuration
     user: User Data
     user_import: User Import
+    post_import: Post Import
+    dict_type_import: Dict Type Import
+    dict_data_import: Dict Data Import
+    import_failures: Import Failures
     user_import_failures: User Import Failures
     role: Role Data
     dict_type: Dict Type

@@ -19,7 +19,6 @@
 //! - 失败可观测：worker 外层使用 `background::spawn_tracked`（超时 + panic 隔离 + 指标），
 //!   超时/错误都会把任务落 `failed`，不会停在 `running`。
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,13 +28,12 @@ use utoipa::ToSchema;
 
 use crate::common::AppError;
 use crate::common::background::spawn_tracked;
-use crate::common::excel::{CellValue, ExcelColumn};
 use crate::common::resource_gate::{HeavyEntry, enter_waiting};
 use crate::entity::sys_task::Model as SysTaskModel;
 use crate::middleware::Operator;
 use crate::service::async_export_service::{ExportDownload, build_download_response};
+use crate::service::import_parse::ImportErrorItem;
 use crate::service::sys_task_service::TaskCreateDto;
-use crate::service::sys_user_service::{ImportErrorItem, ImportUserRow};
 use crate::state::AppState;
 
 /// `sys_task.task_type` 白名单成员（同步于 `sys_task_service::TASK_TYPES` 与前端筛选项）。
@@ -50,11 +48,16 @@ pub const ASYNC_IMPORT_JOB_TIMEOUT_SECS: u64 = 1800;
 /// 后台任务外壳预算：比业务超时多留 30s 让超时分支完成 `fail_task` 落库与原件清理。
 const ASYNC_IMPORT_SPAWN_BUDGET: Duration = Duration::from_secs(ASYNC_IMPORT_JOB_TIMEOUT_SECS + 30);
 
-/// 预检/提交允许的模块。首个落地模块为用户导入，后续模块显式扩展。
+/// 预检/提交允许的模块。b637 扩员：岗位、字典类型、字典数据。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum AsyncImportModule {
     User,
+    Post,
+    #[serde(rename = "dict_type")]
+    DictType,
+    #[serde(rename = "dict_data")]
+    DictData,
 }
 
 impl AsyncImportModule {
@@ -62,6 +65,9 @@ impl AsyncImportModule {
     pub fn parse(code: &str) -> Option<Self> {
         match code.trim().to_ascii_lowercase().as_str() {
             "user" => Some(Self::User),
+            "post" => Some(Self::Post),
+            "dict_type" => Some(Self::DictType),
+            "dict_data" => Some(Self::DictData),
             _ => None,
         }
     }
@@ -69,20 +75,53 @@ impl AsyncImportModule {
     pub fn code(self) -> &'static str {
         match self {
             Self::User => "user",
+            Self::Post => "post",
+            Self::DictType => "dict_type",
+            Self::DictData => "dict_data",
         }
     }
 
-    /// 与同步导入相同的模块权限键（经 `effective_perm_allows` 单一事实源判定）。
+    /// 模块基础权限（模板/预检/提交共用；经 `effective_perm_allows` 单一事实源判定）。
     pub fn permission(self) -> &'static str {
         match self {
             Self::User => "system:user:import",
+            Self::Post => "system:post:add",
+            Self::DictType | Self::DictData => "system:dict:add",
         }
+    }
+
+    /// 覆盖更新（`updateSupport=true`）所需的额外编辑权限；`None` 表示基础权限已覆盖。
+    pub fn update_permission(self) -> Option<&'static str> {
+        match self {
+            Self::User => None,
+            Self::Post => Some("system:post:edit"),
+            Self::DictType | Self::DictData => Some("system:dict:edit"),
+        }
+    }
+
+    /// 路由层 any-of 权限集合：`{module}` 在 `MatchedPath` 中是模板而非真实值，
+    /// 中间件只能按模块族放行；精确模块权限与更新权限由 service 判定。
+    pub fn route_permissions() -> &'static [&'static str] {
+        &["system:user:import", "system:post:add", "system:dict:add"]
     }
 
     /// 任务中心展示用任务名（同时作为报告文件名基名）。
     pub fn task_name(self) -> String {
         match self {
             Self::User => crate::tr!("msg.import.async_task_user").to_string(),
+            Self::Post => crate::tr!("msg.import.async_task_post").to_string(),
+            Self::DictType => crate::tr!("msg.import.async_task_dict_type").to_string(),
+            Self::DictData => crate::tr!("msg.import.async_task_dict_data").to_string(),
+        }
+    }
+
+    /// 模板下载文件名基名（不含 `.xlsx`）。
+    pub fn template_file_name(self) -> &'static str {
+        match self {
+            Self::User => "user_import_template",
+            Self::Post => "post_import_template",
+            Self::DictType => "dict_type_import_template",
+            Self::DictData => "dict_data_import_template",
         }
     }
 }
@@ -119,7 +158,7 @@ struct PreparedJob {
     operator_username: String,
     operator_user_id: i64,
     update_support: bool,
-    default_password: String,
+    default_password: Option<String>,
     locale: String,
 }
 
@@ -133,11 +172,15 @@ pub fn report_storage_key(task_id: i64) -> String {
     format!("report-{task_id}.xlsx")
 }
 
-/// 校验模块级权限（提交/预检/模板共用；PAT 需用户权限 + scope 同时覆盖）。
+/// 校验模块级权限（模板/预检/提交共用；PAT 需用户权限 + scope 同时覆盖）。
+///
+/// `require_update=true` 时再校验覆盖更新所需的编辑权限（岗位=`:edit`、字典=`:edit`）；
+/// 用户模块无额外编辑权限（`update_permission() == None`）。
 async fn ensure_module_permission(
     state: &AppState,
     operator: &Operator,
     module: AsyncImportModule,
+    require_update: bool,
 ) -> Result<(), AppError> {
     let user_id = operator.user_id_i64()?;
     let permissions = state
@@ -152,6 +195,19 @@ async fn ensure_module_permission(
         return Err(AppError::new(
             403,
             crate::tr!("error.task.async_import_forbidden"),
+        ));
+    }
+    if require_update
+        && let Some(edit_perm) = module.update_permission()
+        && !crate::middleware::permission::effective_perm_allows(
+            operator.pat_scopes(),
+            &permissions,
+            edit_perm,
+        )
+    {
+        return Err(AppError::new(
+            403,
+            crate::tr!("error.task.async_import_update_forbidden"),
         ));
     }
     Ok(())
@@ -200,11 +256,20 @@ pub fn build_xlsx_download_response(bytes: Vec<u8>, filename: &str) -> Result<Re
     Ok((StatusCode::OK, headers, bytes).into_response())
 }
 
-/// 生成模块导入模板（当前仅用户模块，复用同步模板同一列定义）。
+/// 生成模块导入模板（各模块复用同步模板同一列定义）。
 pub fn template_bytes(module: AsyncImportModule, locale_zh: bool) -> Result<Vec<u8>, AppError> {
     match module {
         AsyncImportModule::User => {
             crate::service::sys_user_service::build_user_import_template(locale_zh)
+        }
+        AsyncImportModule::Post => {
+            crate::service::sys_post_service::build_post_import_template(locale_zh)
+        }
+        AsyncImportModule::DictType => {
+            crate::service::sys_dict_service::build_dict_type_import_template(locale_zh)
+        }
+        AsyncImportModule::DictData => {
+            crate::service::sys_dict_service::build_dict_data_import_template(locale_zh)
         }
     }
 }
@@ -215,27 +280,36 @@ pub async fn template(
     operator: &Operator,
     module: AsyncImportModule,
 ) -> Result<Response, AppError> {
-    ensure_module_permission(state, operator, module).await?;
+    ensure_module_permission(state, operator, module, false).await?;
     let locale_zh = crate::common::i18n::is_zh();
     let bytes = template_bytes(module, locale_zh)?;
-    let filename = match module {
-        AsyncImportModule::User => "user_import_template.xlsx",
-    };
-    build_xlsx_download_response(bytes, filename)
+    build_xlsx_download_response(bytes, &format!("{}.xlsx", module.template_file_name()))
 }
 
 /// 结构预检（不落库）：解析 + 行级校验 + 批内重复检查。
+///
+/// `update_support=true` 时要求调用者具备模块编辑权限（与提交阶段同一判据）。
 pub async fn precheck(
     state: &AppState,
     operator: &Operator,
     module: AsyncImportModule,
+    update_support: bool,
     file_name: Option<&str>,
     bytes: &[u8],
 ) -> Result<AsyncImportPrecheckVo, AppError> {
-    ensure_module_permission(state, operator, module).await?;
+    ensure_module_permission(state, operator, module, update_support).await?;
     validate_import_upload(file_name, bytes.len())?;
     let checked = match module {
         AsyncImportModule::User => crate::service::sys_user_service::precheck_import_xlsx(bytes)?,
+        AsyncImportModule::Post => {
+            crate::service::sys_post_service::precheck_post_import_xlsx(bytes)?
+        }
+        AsyncImportModule::DictType => {
+            crate::service::sys_dict_service::precheck_dict_type_import_xlsx(bytes)?
+        }
+        AsyncImportModule::DictData => {
+            crate::service::sys_dict_service::precheck_dict_data_import_xlsx(bytes)?
+        }
     };
     Ok(AsyncImportPrecheckVo {
         module: module.code().to_string(),
@@ -257,13 +331,22 @@ pub async fn submit(
     bytes: Vec<u8>,
 ) -> Result<AsyncImportSubmitVo, AppError> {
     let user_id = operator.user_id_i64()?;
-    ensure_module_permission(state, operator, module).await?;
+    ensure_module_permission(state, operator, module, update_support).await?;
     validate_import_upload(file_name, bytes.len())?;
 
     // 提交前做一次结构预检：损坏文件/缺表头/超行数直接 400，不产生无意义任务；
     // 行级错误不拦截（会进入失败行报告），但完全没有数据行时拒绝空导入。
     let checked = match module {
         AsyncImportModule::User => crate::service::sys_user_service::precheck_import_xlsx(&bytes)?,
+        AsyncImportModule::Post => {
+            crate::service::sys_post_service::precheck_post_import_xlsx(&bytes)?
+        }
+        AsyncImportModule::DictType => {
+            crate::service::sys_dict_service::precheck_dict_type_import_xlsx(&bytes)?
+        }
+        AsyncImportModule::DictData => {
+            crate::service::sys_dict_service::precheck_dict_data_import_xlsx(&bytes)?
+        }
     };
     if checked.total_rows == 0 {
         return Err(AppError::bad_request(&crate::tr!(
@@ -271,13 +354,22 @@ pub async fn submit(
         )));
     }
 
-    // 初始口令在入队前解析：读取失败按既有口径 503 且不创建任务（避免任务先成功建行再失败）。
-    let default_password = crate::handler::sys_user_handler::resolve_import_default_password(
-        state
-            .config_service
-            .get_config_value_by_key_cached("sys.user.initPassword", Some(operator.tenant_id()))
-            .await,
-    )?;
+    // 初始口令只在用户导入入队前解析：读取失败按既有口径 503 且不创建任务
+    // （避免任务先成功建行再失败）；其他模块不需要该配置。
+    let default_password = match module {
+        AsyncImportModule::User => Some(
+            crate::handler::sys_user_handler::resolve_import_default_password(
+                state
+                    .config_service
+                    .get_config_value_by_key_cached(
+                        "sys.user.initPassword",
+                        Some(operator.tenant_id()),
+                    )
+                    .await,
+            )?,
+        ),
+        AsyncImportModule::Post | AsyncImportModule::DictType | AsyncImportModule::DictData => None,
+    };
 
     let task = state
         .task_service
@@ -425,6 +517,9 @@ async fn execute_job(state: Arc<AppState>, job: PreparedJob) -> Result<(), AppEr
 
     let result = match job.module {
         AsyncImportModule::User => {
+            let default_password = job.default_password.as_deref().ok_or_else(|| {
+                AppError::internal(&crate::tr!("error.task.async_import_password_missing"))
+            })?;
             state
                 .user_service
                 .import_users(
@@ -433,7 +528,43 @@ async fn execute_job(state: Arc<AppState>, job: PreparedJob) -> Result<(), AppEr
                     &job.operator_username,
                     job.operator_user_id,
                     job.tenant_id,
-                    &job.default_password,
+                    default_password,
+                )
+                .await?
+        }
+        AsyncImportModule::Post => {
+            state
+                .post_service
+                .import_posts(
+                    &bytes,
+                    job.update_support,
+                    &job.operator_username,
+                    job.operator_user_id,
+                    job.tenant_id,
+                )
+                .await?
+        }
+        AsyncImportModule::DictType => {
+            state
+                .dict_service
+                .import_dict_types(
+                    &bytes,
+                    job.update_support,
+                    &job.operator_username,
+                    job.operator_user_id,
+                    job.tenant_id,
+                )
+                .await?
+        }
+        AsyncImportModule::DictData => {
+            state
+                .dict_service
+                .import_dict_data(
+                    &bytes,
+                    job.update_support,
+                    &job.operator_username,
+                    job.operator_user_id,
+                    job.tenant_id,
                 )
                 .await?
         }
@@ -450,14 +581,13 @@ async fn execute_job(state: Arc<AppState>, job: PreparedJob) -> Result<(), AppEr
         ));
     }
 
-    let locale = crate::common::i18n::current_locale();
-    let report_rows = build_failure_report_rows(&bytes, &result.error_list);
-    let report_bytes = crate::common::excel::export_xlsx_bytes(
-        &crate::tr!("excel.sheet.user_import_failures"),
-        &failure_report_columns(),
-        &report_rows,
-        None,
-        locale,
+    let locale_zh = crate::common::i18n::is_zh();
+    let (report_headers, report_rows) =
+        build_failure_report_table(&bytes, &result.error_list, locale_zh);
+    let report_bytes = crate::common::excel::export_table_xlsx_bytes(
+        crate::tr!("excel.sheet.import_failures").to_string(),
+        report_headers,
+        report_rows,
     )
     .await?;
     report_progress(&state, task_id, 85).await;
@@ -485,103 +615,47 @@ async fn execute_job(state: Arc<AppState>, job: PreparedJob) -> Result<(), AppEr
     Ok(())
 }
 
-/// 失败行报告的一行（保留原始行关键字段 + 失败原因，便于用户修正后重传）。
-#[derive(Debug, Clone)]
-struct FailureReportRow {
-    row_num: u32,
-    login_name: String,
-    nick_name: String,
-    dept_name: String,
-    phonenumber: String,
-    email: String,
-    error: String,
-}
-
-/// 失败行报告列定义（双语表头；列 key 稳定，便于文档/前端表头对齐）。
-fn failure_report_columns() -> Vec<ExcelColumn<FailureReportRow>> {
-    vec![
-        ExcelColumn {
-            key: "rowNum",
-            header: ("行号", "Row"),
-            getter: |r: &FailureReportRow| CellValue::Number(r.row_num as f64),
-        },
-        ExcelColumn {
-            key: "loginName",
-            header: ("登录名称", "Login Name"),
-            getter: |r: &FailureReportRow| CellValue::Text(r.login_name.clone().into()),
-        },
-        ExcelColumn {
-            key: "nickName",
-            header: ("用户姓名", "Nickname"),
-            getter: |r: &FailureReportRow| CellValue::Text(r.nick_name.clone().into()),
-        },
-        ExcelColumn {
-            key: "deptName",
-            header: ("部门名称", "Department"),
-            getter: |r: &FailureReportRow| CellValue::Text(r.dept_name.clone().into()),
-        },
-        ExcelColumn {
-            key: "phonenumber",
-            header: ("手机号码", "Phone"),
-            getter: |r: &FailureReportRow| CellValue::Text(r.phonenumber.clone().into()),
-        },
-        ExcelColumn {
-            key: "email",
-            header: ("邮箱", "Email"),
-            getter: |r: &FailureReportRow| CellValue::Text(r.email.clone().into()),
-        },
-        ExcelColumn {
-            key: "error",
-            header: ("错误原因", "Error Reason"),
-            getter: |r: &FailureReportRow| CellValue::Text(r.error.clone().into()),
-        },
-    ]
-}
-
-/// 从上传原件找回失败行的原始字段，拼装失败行报告数据（按错误清单顺序）。
-fn build_failure_report_rows(
+/// 通用失败行报告（b637）：表头 = 原上传表头（保持原列序与全部列）+ 行号/错误原因，
+/// 数据行 = 原上传行原值 + 错误原因；不依赖任何模块的固定列定义。
+fn build_failure_report_table(
     xlsx_bytes: &[u8],
     errors: &[ImportErrorItem],
-) -> Vec<FailureReportRow> {
-    let parsed: HashMap<u32, ImportUserRow> = crate::common::excel::read_xlsx_rows_limited(
+    locale_zh: bool,
+) -> (Vec<String>, Vec<Vec<String>>) {
+    let raw_rows = crate::common::excel::read_xlsx_rows_limited(
         xlsx_bytes,
         crate::common::excel::MAX_IMPORT_ROWS,
     )
-    .ok()
-    .and_then(|raw| crate::service::sys_user_service::parse_import_rows(&raw).ok())
-    .map(|rows| rows.into_iter().map(|r| (r.row_num, r)).collect())
     .unwrap_or_default();
-    errors
-        .iter()
-        .map(|e| {
-            let lookup = parsed.get(&e.row_num);
-            FailureReportRow {
-                row_num: e.row_num,
-                login_name: lookup
-                    .map(|r| r.login_name.trim().to_string())
-                    .unwrap_or_default(),
-                nick_name: lookup
-                    .map(|r| r.nick_name.trim().to_string())
-                    .unwrap_or_default(),
-                dept_name: lookup
-                    .and_then(|r| r.dept_name.as_deref())
-                    .map(str::trim)
-                    .unwrap_or_default()
-                    .to_string(),
-                phonenumber: lookup
-                    .and_then(|r| r.phonenumber.as_deref())
-                    .map(str::trim)
-                    .unwrap_or_default()
-                    .to_string(),
-                email: lookup
-                    .and_then(|r| r.email.as_deref())
-                    .map(str::trim)
-                    .unwrap_or_default()
-                    .to_string(),
-                error: e.error.clone(),
+    let original_headers: Vec<String> = raw_rows.first().cloned().unwrap_or_default();
+    let col_count = original_headers.len();
+    let row_label = if locale_zh { "行号" } else { "Row" };
+    let err_label = if locale_zh {
+        "错误原因"
+    } else {
+        "Error Reason"
+    };
+    let mut headers = Vec::with_capacity(col_count + 2);
+    headers.push(row_label.to_string());
+    headers.extend(original_headers);
+    headers.push(err_label.to_string());
+
+    let mut rows = Vec::with_capacity(errors.len());
+    for item in errors {
+        let idx = item.row_num.saturating_sub(1) as usize;
+        let mut out_row = Vec::with_capacity(col_count + 2);
+        out_row.push(item.row_num.to_string());
+        if let Some(raw) = raw_rows.get(idx) {
+            for c in 0..col_count {
+                out_row.push(raw.get(c).cloned().unwrap_or_default());
             }
-        })
-        .collect()
+        } else {
+            out_row.extend(std::iter::repeat_n(String::new(), col_count));
+        }
+        out_row.push(item.error.clone());
+        rows.push(out_row);
+    }
+    (headers, rows)
 }
 
 /// 读取已完成异步导入任务的失败行报告（任务未成功或文件缺失分别给出明确错误）。
@@ -729,9 +803,36 @@ mod tests {
             AsyncImportModule::parse(" USER "),
             Some(AsyncImportModule::User)
         );
+        assert_eq!(
+            AsyncImportModule::parse("post"),
+            Some(AsyncImportModule::Post)
+        );
+        assert_eq!(
+            AsyncImportModule::parse("dict_type"),
+            Some(AsyncImportModule::DictType)
+        );
+        assert_eq!(
+            AsyncImportModule::parse("dict_data"),
+            Some(AsyncImportModule::DictData)
+        );
         assert_eq!(AsyncImportModule::parse("role"), None);
         assert_eq!(AsyncImportModule::User.code(), "user");
+        assert_eq!(AsyncImportModule::Post.code(), "post");
+        assert_eq!(AsyncImportModule::DictType.code(), "dict_type");
+        assert_eq!(AsyncImportModule::DictData.code(), "dict_data");
         assert_eq!(AsyncImportModule::User.permission(), "system:user:import");
+        assert_eq!(AsyncImportModule::Post.permission(), "system:post:add");
+        assert_eq!(
+            AsyncImportModule::Post.update_permission(),
+            Some("system:post:edit")
+        );
+        assert_eq!(AsyncImportModule::DictType.permission(), "system:dict:add");
+        assert_eq!(AsyncImportModule::DictData.permission(), "system:dict:add");
+        assert_eq!(
+            AsyncImportModule::DictType.update_permission(),
+            Some("system:dict:edit")
+        );
+        assert_eq!(AsyncImportModule::User.update_permission(), None);
         assert_eq!(ASYNC_IMPORT_TASK_TYPE, "async_import");
     }
 
@@ -787,27 +888,34 @@ mod tests {
     fn failure_report_keeps_original_row_values_and_error() {
         let bytes = sample_workbook();
         let checked = crate::service::sys_user_service::precheck_import_xlsx(&bytes).unwrap();
-        let rows = build_failure_report_rows(&bytes, &checked.error_list);
+        let (headers, rows) = build_failure_report_table(&bytes, &checked.error_list, true);
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].row_num, 3);
-        assert_eq!(rows[0].login_name, "bob_async");
-        assert_eq!(rows[0].nick_name, "鲍勃");
-        assert_eq!(rows[0].phonenumber, "13800138002");
-        assert!(!rows[0].error.is_empty());
-        assert_eq!(rows[1].row_num, 4);
-        assert_eq!(rows[1].login_name, "alice_async");
+        // 行号 + 原上传 7 列（原列序）+ 错误原因
+        assert_eq!(headers.len(), 9);
+        assert_eq!(headers[0], "行号");
+        assert_eq!(headers[1], "登录名称");
+        assert_eq!(headers[7], "状态");
+        assert_eq!(headers[8], "错误原因");
+        assert_eq!(rows[0][0], "3");
+        assert_eq!(rows[0][1], "bob_async");
+        assert_eq!(rows[0][2], "鲍勃");
+        assert_eq!(rows[0][4], "13800138002");
+        assert!(!rows[0][8].is_empty());
+        assert_eq!(rows[1][0], "4");
+        assert_eq!(rows[1][1], "alice_async");
     }
 
     #[test]
-    fn failure_report_columns_are_bilingual_and_unique() {
-        let cols = failure_report_columns();
-        assert_eq!(cols.len(), 7);
-        let mut keys = std::collections::HashSet::new();
-        for c in &cols {
-            assert!(keys.insert(c.key), "失败报告列 key 重复: {}", c.key);
-            assert!(!c.header.0.is_empty() && !c.header.1.is_empty());
-        }
-        assert!(keys.contains("rowNum") && keys.contains("error"));
+    fn failure_report_headers_follow_original_columns_and_locale() {
+        let bytes = sample_workbook();
+        let checked = crate::service::sys_user_service::precheck_import_xlsx(&bytes).unwrap();
+        let (headers_en, _) = build_failure_report_table(&bytes, &checked.error_list, false);
+        assert_eq!(headers_en[0], "Row");
+        assert_eq!(headers_en[1], "登录名称", "原上传表头按原样保留");
+        assert_eq!(headers_en[8], "Error Reason");
+        let (headers_empty, rows) = build_failure_report_table(&bytes, &[], true);
+        assert_eq!(headers_empty.len(), 9);
+        assert!(rows.is_empty(), "全部成功时报告只有表头");
     }
 
     #[test]

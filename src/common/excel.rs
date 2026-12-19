@@ -471,6 +471,77 @@ where
     .map_err(|_| AppError::internal(&crate::tr!("error.excel.build_task_failed")))?
 }
 
+/// 动态表头/文本行 xlsx 字节构造（b637：通用异步导入失败报告）。
+///
+/// 表头与单元格都是调用方按当前 locale 组装好的字符串（失败报告需保留用户原上传
+/// 列序，无法用固定 `ExcelColumn<T>` 静态描述）；行数超阈值时同样启用
+/// constant-memory 流式写盘，列宽按内容自适应（cap 60，避免超长错误串撑爆界面）。
+pub async fn export_table_xlsx_bytes(
+    sheet_name: String,
+    headers: Vec<String>,
+    rows: Vec<Vec<String>>,
+) -> Result<Vec<u8>, AppError> {
+    tokio::task::spawn_blocking(move || build_table_xlsx(&sheet_name, &headers, &rows))
+        .await
+        .map_err(|_| AppError::internal(&crate::tr!("error.excel.build_task_failed")))?
+}
+
+fn build_table_xlsx(
+    sheet_name: &str,
+    headers: &[String],
+    rows: &[Vec<String>],
+) -> Result<Vec<u8>, AppError> {
+    let mut workbook = Workbook::new();
+    let worksheet = if rows.len() > CONSTANT_MEMORY_THRESHOLD {
+        workbook
+            .add_worksheet_with_constant_memory()
+            .map_err(|_| AppError::internal(&crate::tr!("error.excel.sheet_create_failed")))?
+    } else {
+        workbook.add_worksheet()
+    };
+    let worksheet = worksheet
+        .set_name(sanitize_sheet_name(sheet_name))
+        .map_err(|_| AppError::internal(&crate::tr!("error.excel.sheet_create_failed")))?;
+
+    let header_format = Format::new().set_bold();
+    let mut widths: Vec<f64> = headers
+        .iter()
+        .map(|h| (h.chars().count() as f64 * 1.6 + 2.0).clamp(8.0, 60.0))
+        .collect();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            if let Some(w) = widths.get_mut(i) {
+                let candidate = (cell.chars().count() as f64 * 1.3 + 2.0).clamp(8.0, 60.0);
+                if candidate > *w {
+                    *w = candidate;
+                }
+            }
+        }
+    }
+    for (col, width) in widths.iter().enumerate() {
+        worksheet
+            .set_column_width(col as u16, *width)
+            .map_err(|_| AppError::internal(&crate::tr!("error.excel.header_write_failed")))?;
+    }
+
+    for (col, header) in headers.iter().enumerate() {
+        worksheet
+            .write_string_with_format(0, col as u16, header, &header_format)
+            .map_err(|_| AppError::internal(&crate::tr!("error.excel.header_write_failed")))?;
+    }
+    for (row_idx, row) in rows.iter().enumerate() {
+        let target_row = (row_idx + 1) as u32;
+        for (col, cell) in row.iter().enumerate() {
+            worksheet
+                .write_string(target_row, col as u16, cell)
+                .map_err(|_| AppError::internal(&crate::tr!("error.excel.data_write_failed")))?;
+        }
+    }
+    workbook
+        .save_to_buffer()
+        .map_err(|_| AppError::internal(&crate::tr!("error.excel.generate_failed")))
+}
+
 /// 同步构建 xlsx 字节（在 spawn_blocking 内执行）
 ///
 /// C-i18n：通过 [`i18n::with_locale_sync`] 注入 thread-local locale，
