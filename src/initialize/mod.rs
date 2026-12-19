@@ -1006,6 +1006,11 @@ impl AppInitializer {
             ip_location_service,
             storage,
         ));
+        // b642：导出定时订阅内置扫描任务（弱引用 AppState；测试 harness 不注册内置 cron）。
+        state
+            .job_scheduler
+            .register_export_subscription_job(&state)
+            .await;
 
         tracing::info!("=== stepby-axum 初始化完成 ===");
         log_startup_access_hint(&state.db, &server_host, server_port).await;

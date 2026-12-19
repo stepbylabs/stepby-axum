@@ -388,25 +388,23 @@ fn module_sheet_name(module: AsyncExportModule) -> String {
     }
 }
 
-/// 提交与重试共用的权限/字段/筛选校验（单一事实源，避免两条入口严格度漂移）。
+/// 模块级导出权限判定（提交/重试/模板保存/定时订阅共用的单一事实源）。
 ///
-/// 返回 `(反序列化筛选, 归一字段, 归一筛选 JSON)`；权限按传入的当前操作者判定。
-async fn validate_and_prepare_submission(
+/// 权限键与同步导出一致，经 `effective_perm_allows` 判定（PAT 需要用户权限 + scope
+/// 同时覆盖；超管短路只在该函数内部发生）。定时订阅执行时传 `pat_scopes=None`，
+/// 按订阅归属人的**当前**权限重新判定——保存时通过、后来被回收权限的订阅不会继续导出。
+pub async fn authorize_export_module(
     state: &AppState,
-    operator: &Operator,
+    user_id: i64,
+    pat_scopes: Option<&[String]>,
     module: AsyncExportModule,
-    raw_filters: Option<Value>,
-    raw_fields: Option<Vec<String>>,
-) -> Result<(PreparedFilters, Option<Vec<String>>, Value), AppError> {
-    let user_id = operator.user_id_i64()?;
-    // 1. 模块级导出权限：与同步导出同一个权限键，经 effective_perm_allows 单一事实源
-    //    （PAT 需要用户权限 + scope 同时覆盖；超管短路只在函数内）。
+) -> Result<(), AppError> {
     let permissions = state
         .menu_service
         .get_permissions_by_user_id(user_id)
         .await?;
     if !crate::middleware::permission::effective_perm_allows(
-        operator.pat_scopes(),
+        pat_scopes,
         &permissions,
         module.permission(),
     ) {
@@ -415,8 +413,19 @@ async fn validate_and_prepare_submission(
             crate::tr!("error.task.async_export_forbidden"),
         ));
     }
+    Ok(())
+}
 
-    // 2. 字段选择校验（与真实构建同一判据；异步入队前就拒未知 key/不支持字段的模块）
+/// 导出定义校验 + 归一（字段白名单 + 筛选 DTO 反序列化，不含权限判定）。
+///
+/// b642：抽出为纯函数单一事实源，供提交/重试与「导出模板/定时订阅」保存共用——
+/// 保存时就拒绝未知字段/非法筛选，不把注定失败的配置留到任务执行时才炸。
+fn normalize_export_definition_internal(
+    module: AsyncExportModule,
+    raw_filters: Option<Value>,
+    raw_fields: Option<Vec<String>>,
+) -> Result<(PreparedFilters, Option<Vec<String>>, Value), AppError> {
+    // 字段选择校验（与真实构建同一判据；异步入队前就拒未知 key/不支持字段的模块）
     let fields = normalize_fields(raw_fields);
     if let Some(list) = fields.as_deref() {
         if list.len() > 64 || list.iter().any(|f| f.chars().count() > 100) {
@@ -448,10 +457,49 @@ async fn validate_and_prepare_submission(
         }
     }
 
-    // 3. 筛选 DTO 反序列化校验（JSON null/嵌套日期归一）
+    // 筛选 DTO 反序列化校验（JSON null/嵌套日期归一）
     let filters_value = normalize_filter_input(raw_filters);
     let filters = deserialize_filters(module, filters_value.clone())?;
     Ok((filters, fields, filters_value))
+}
+
+/// 只做定义归一/校验并返回「归一字段 + 归一筛选 JSON」（b642：模板/订阅保存用）。
+pub fn normalize_export_preset_definition(
+    module: AsyncExportModule,
+    raw_filters: Option<Value>,
+    raw_fields: Option<Vec<String>>,
+) -> Result<(Option<Vec<String>>, Value), AppError> {
+    let (_filters, fields, filters_value) =
+        normalize_export_definition_internal(module, raw_filters, raw_fields)?;
+    Ok((fields, filters_value))
+}
+
+/// 按当前操作者做模块权限 + 定义校验（b642：模板/订阅保存入口用；PAT scope 同口径）。
+pub async fn validate_export_definition_for_operator(
+    state: &AppState,
+    operator: &Operator,
+    module: AsyncExportModule,
+    raw_filters: Option<Value>,
+    raw_fields: Option<Vec<String>>,
+) -> Result<(Option<Vec<String>>, Value), AppError> {
+    let user_id = operator.user_id_i64()?;
+    authorize_export_module(state, user_id, operator.pat_scopes(), module).await?;
+    normalize_export_preset_definition(module, raw_filters, raw_fields)
+}
+
+/// 提交与重试共用的权限/字段/筛选校验（单一事实源，避免两条入口严格度漂移）。
+///
+/// 返回 `(反序列化筛选, 归一字段, 归一筛选 JSON)`；权限按传入的当前操作者判定。
+async fn validate_and_prepare_submission(
+    state: &AppState,
+    operator: &Operator,
+    module: AsyncExportModule,
+    raw_filters: Option<Value>,
+    raw_fields: Option<Vec<String>>,
+) -> Result<(PreparedFilters, Option<Vec<String>>, Value), AppError> {
+    let user_id = operator.user_id_i64()?;
+    authorize_export_module(state, user_id, operator.pat_scopes(), module).await?;
+    normalize_export_definition_internal(module, raw_filters, raw_fields)
 }
 
 async fn persist_export_meta(
@@ -523,9 +571,36 @@ pub async fn submit(
     dto: AsyncExportSubmitDto,
 ) -> Result<AsyncExportSubmitVo, AppError> {
     let user_id = operator.user_id_i64()?;
+    submit_for_owner(
+        state,
+        user_id,
+        operator.tenant_id(),
+        operator.username(),
+        operator.pat_scopes(),
+        dto.module,
+        dto.filters,
+        dto.fields,
+    )
+    .await
+}
+
+/// b642：按归属用户提交异步导出（HTTP 提交与定时导出订阅共用同一实现）。
+///
+/// 调用方负责确认归属人仍是存活启用账号且租户一致；权限仍在此处按归属人的
+/// **当前**权限重新校验（`pat_scopes` 对定时任务传 `None`），不信任保存时的授权快照。
+pub(crate) async fn submit_for_owner(
+    state: &Arc<AppState>,
+    user_id: i64,
+    tenant_id: i64,
+    username: &str,
+    pat_scopes: Option<&[String]>,
+    module: AsyncExportModule,
+    raw_filters: Option<Value>,
+    raw_fields: Option<Vec<String>>,
+) -> Result<AsyncExportSubmitVo, AppError> {
+    authorize_export_module(state, user_id, pat_scopes, module).await?;
     let (filters, fields, filters_value) =
-        validate_and_prepare_submission(state, operator, dto.module, dto.filters, dto.fields)
-            .await?;
+        normalize_export_definition_internal(module, raw_filters, raw_fields)?;
 
     // 建任务：task_name 即用户可见名称，也作为下载文件名基名（任务行是唯一事实源）。
     let task = state
@@ -533,12 +608,12 @@ pub async fn submit(
         .create_task(
             TaskCreateDto {
                 task_type: ASYNC_EXPORT_TASK_TYPE.to_string(),
-                task_name: module_task_name(dto.module),
+                task_name: module_task_name(module),
                 total: 100,
                 operator_id: Some(user_id),
             },
-            operator.username(),
-            operator.tenant_id(),
+            username,
+            tenant_id,
             state,
         )
         .await?;
@@ -546,7 +621,7 @@ pub async fn submit(
     let locale = crate::common::i18n::current_locale().to_string();
     let meta = AsyncExportMeta {
         version: ASYNC_EXPORT_META_VERSION,
-        module: dto.module,
+        module,
         filters: filters_value,
         fields: fields.clone(),
         locale: locale.clone(),
@@ -554,29 +629,20 @@ pub async fn submit(
     let storage = match state.resolve_storage().await {
         Ok(storage) => storage,
         Err(err) => {
-            cleanup_created_export_task(
-                state,
-                task.task_id,
-                operator.tenant_id(),
-                &err.to_string(),
-            )
-            .await;
+            cleanup_created_export_task(state, task.task_id, tenant_id, &err.to_string()).await;
             return Err(err.into());
         }
     };
-    if let Err(err) =
-        persist_export_meta(storage.as_ref(), operator.tenant_id(), task.task_id, &meta).await
-    {
-        cleanup_created_export_task(state, task.task_id, operator.tenant_id(), &err.to_string())
-            .await;
+    if let Err(err) = persist_export_meta(storage.as_ref(), tenant_id, task.task_id, &meta).await {
+        cleanup_created_export_task(state, task.task_id, tenant_id, &err.to_string()).await;
         return Err(err);
     }
 
     let job = PreparedJob {
         task_id: task.task_id,
-        module: dto.module,
-        tenant_scope: crate::common::tenant::tenant_scope(operator.tenant_id()),
-        tenant_id: operator.tenant_id(),
+        module,
+        tenant_scope: crate::common::tenant::tenant_scope(tenant_id),
+        tenant_id,
         operator_user_id: user_id,
         filters,
         fields,
@@ -1549,5 +1615,65 @@ mod tests {
         assert_eq!(back.filters["beginTime"], "2026-12-01");
         assert!(back.filters.get("params").is_none());
         assert_eq!(normalize_filter_input(None), json!({}));
+    }
+
+    #[test]
+    fn preset_definition_normalizes_fields_and_filters_without_db() {
+        let (fields, filters) = normalize_export_preset_definition(
+            AsyncExportModule::OperLog,
+            Some(json!({
+                "operName": " alice ",
+                "status": "0",
+                "params": { "beginTime": "2026-12-01", "endTime": "2026-12-18" },
+                "pageNum": 99
+            })),
+            Some(vec![
+                " title ".into(),
+                "operId".into(),
+                "title".into(),
+                " ".into(),
+            ]),
+        )
+        .expect("合法模板定义应通过归一");
+        assert_eq!(
+            fields,
+            Some(vec!["title".to_string(), "operId".to_string()])
+        );
+        assert_eq!(filters["beginTime"], "2026-12-01");
+        assert_eq!(filters["endTime"], "2026-12-18");
+        assert!(filters.get("params").is_none());
+
+        let (fields, filters) =
+            normalize_export_preset_definition(AsyncExportModule::User, None, None)
+                .expect("无字段无筛选应按默认空对象");
+        assert!(fields.is_none());
+        assert_eq!(filters, json!({}));
+    }
+
+    #[test]
+    fn preset_definition_rejects_unknown_fields_and_unsupported_modules() {
+        let err = normalize_export_preset_definition(
+            AsyncExportModule::OperLog,
+            None,
+            Some(vec!["noSuchField".into()]),
+        )
+        .expect_err("未知字段应拒绝");
+        assert_eq!(err.code, 400);
+
+        let err = normalize_export_preset_definition(
+            AsyncExportModule::User,
+            None,
+            Some(vec!["userName".into()]),
+        )
+        .expect_err("不支持字段的模块应拒绝");
+        assert_eq!(err.code, 400);
+
+        let err = normalize_export_preset_definition(
+            AsyncExportModule::FlowDoc,
+            Some(json!({"bogusField": 1})),
+            Some(vec!["operId".into()]),
+        )
+        .expect_err("审批模块字段不属于 flow 列应拒绝");
+        assert_eq!(err.code, 400);
     }
 }

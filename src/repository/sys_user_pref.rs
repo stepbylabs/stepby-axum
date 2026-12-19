@@ -69,6 +69,25 @@ impl SysUserPrefRepository {
             .await
     }
 
+    /// b642：查询 `extra` 可能含导出定时订阅的用户行（只投影 user_id / tenant_id / extra）。
+    ///
+    /// 用紧凑 JSON 字面量 `"exportSubscriptions"` 做粗筛，减少跨用户扫描面；最终以
+    /// 服务层反序列化后的订阅结构为准，脏 JSON / 旧数据自然跳过。
+    pub async fn find_export_subscription_extras(
+        &self,
+    ) -> Result<Vec<(i64, i64, Option<String>)>, DbErr> {
+        use crate::entity::sys_user_pref::Entity as PrefEntity;
+        PrefEntity::find()
+            .select_only()
+            .column(Column::UserId)
+            .column(Column::TenantId)
+            .column(Column::Extra)
+            .filter(Column::Extra.like("%\"exportSubscriptions\"%"))
+            .into_tuple::<(i64, i64, Option<String>)>()
+            .all(self.base.db())
+            .await
+    }
+
     /// b633：批量查询同租户存活用户的所属部门（只投影 user_id / dept_id）。
     ///
     /// 共享筛选方案需要按「本部门」过滤并剔除已软删/不存在的分享人；调用方只传候选

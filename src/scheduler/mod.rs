@@ -395,6 +395,75 @@ impl JobScheduler {
         self.builtin_crons_registered
     }
 
+    /// b642：注册「导出定时订阅」内置任务（每分钟扫描到期订阅并提交异步导出）。
+    ///
+    /// 必须在 `AppState` 构造完成后调用（闭包只捕获 `Weak<AppState>`，不形成
+    /// `AppState ↔ JobScheduler` 强引用环）；测试 harness 走
+    /// `new_without_builtin_crons`，`builtin_crons_registered=false` 时直接跳过，
+    /// 不会在集成测试里产生墙钟后台写入。
+    ///
+    /// 整轮锁沿用 `cluster_mode.requires_round_lock(true)`（与 `report_sub_due`
+    /// 同款：改造前默认加锁 ⇒ `auto` 保持现状，`single`/`all` 不加锁，`leader` 加锁）。
+    pub async fn register_export_subscription_job(
+        self: &Arc<Self>,
+        state: &Arc<crate::state::AppState>,
+    ) {
+        if !self.builtin_crons_registered {
+            return;
+        }
+        let weak_state = Arc::downgrade(state);
+        let cluster_mode = crate::scheduler::cluster::ClusterMode::parse_or_auto(
+            &state.config.scheduler.cluster_mode,
+        );
+        let round_lock_needed = cluster_mode.requires_round_lock(true);
+        let scheduler = self.scheduler.clone();
+        if let Err(e) = add_builtin_job(
+            scheduler.as_ref(),
+            self.tz,
+            "export subscription task",
+            "0 */1 * * * *",
+            move |_uuid, _l| {
+                let weak_state = weak_state.clone();
+                Box::pin(async move {
+                    let Some(state) = weak_state.upgrade() else {
+                        return;
+                    };
+                    const EXPORT_SUB_LOCK_KEY: &str = "lock:scheduler:export_sub_due";
+                    let Some(_lock) = crate::scheduler::cluster::ClusterLock::acquire(
+                        state.store.clone(),
+                        EXPORT_SUB_LOCK_KEY,
+                        round_lock_needed,
+                        BUILTIN_ROUND_LOCK_TTL_SECS,
+                        "export_sub_due",
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    match crate::service::export_preset_service::run_due_subscriptions(&state).await
+                    {
+                        Ok(n) => {
+                            if n > 0 {
+                                tracing::info!("export_sub_due: 本次触发 {} 个到期的导出订阅", n);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!("export_sub_due: 扫描导出订阅失败: {}", e);
+                        }
+                    }
+                })
+            },
+        )
+        .await
+        {
+            tracing::warn!("导出订阅内置任务注册失败（不阻断启动）: {}", e);
+        } else {
+            tracing::info!(
+                "内置定时任务注册成功: export_sub_due (cron: '0 */1 * * * *', 按订阅自身 cron 到期提交异步导出)"
+            );
+        }
+    }
+
     /// cron 字段求值时区（b321：`[scheduler].timezone`）。
     /// 下次执行时间展示（`calc_next_valid_time`）与注册/校验同源：三口径同一时区，
     /// 否则"页面显示 03:00、实际 11:00 触发"的分裂复现。

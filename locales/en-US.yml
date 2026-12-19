@@ -440,6 +440,17 @@ error:
     import_invalid_data_scope: "Invalid %{field}: %{value} (allowed: 1=all, 2=custom, 3=own dept, 4=dept and below, 5=self only)"
     import_invalid_scope: "Invalid %{field}: %{value} (allowed: platform_only / platform_default / tenant_private)"
     import_field_length: "%{field} must be %{min}-%{max} characters"
+  export_preset:
+    name_invalid: "Export template/subscription name is required, must not contain control characters, and must be at most 30 characters"
+    id_invalid: "Invalid export template/subscription id"
+    cron_invalid: "Invalid cron expression (expected a 6-field cron with seconds, e.g. 0 0 9 * * *)"
+    template_not_found: "Export template not found"
+    template_name_conflict: "A template with the same name already exists for this export module"
+    template_limit: "Export template limit reached (at most %{max})"
+    subscription_not_found: "Export subscription not found"
+    subscription_name_conflict: "A subscription with the same name already exists for this export module"
+    subscription_limit: "Export subscription limit reached (at most %{max})"
+    owner_unavailable: "The subscription owner account is disabled, deleted or from another tenant; export cannot run"
   gen:
     time_format: Invalid time format
     int_default: Integer default value is not a valid number

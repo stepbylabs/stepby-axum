@@ -16,6 +16,10 @@ use axum::extract::{Path, Query, State};
 
 use crate::common::{AjaxResult, AppError};
 use crate::middleware::Operator;
+use crate::service::export_preset_service::{
+    ExportSubscription, ExportSubscriptionRunVo, ExportSubscriptionSaveDto, ExportTemplate,
+    ExportTemplateSaveDto,
+};
 use crate::service::sys_user_pref_service::{
     FilterSchemeSaveDto, FilterSchemeShareOptionsVo, FilterSchemeTransferDto,
     ImportTemplatePrefUpdateDto, ImportTemplatePrefsVo, PrefUpdateDto, PrefVo, SavedFilterScheme,
@@ -271,5 +275,170 @@ pub async fn save_import_template_pref(
         .user_pref_service
         .save_import_template_pref(user_id, operator.tenant_id(), &module_code, dto.fields)
         .await?;
+    Ok(AjaxResult::success(vo))
+}
+
+/// GET /system/profile/export-templates — 查询当前用户导出模板（b642）
+#[utoipa::path(
+    get,
+    path = "/system/profile/export-templates",
+    responses(
+        (status = 200, description = "当前用户导出模板列表", body = AjaxResult<Vec<ExportTemplate>>),
+        (status = 401, description = "未授权"),
+    ),
+    tag = "system-user"
+)]
+pub async fn list_export_templates(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+) -> Result<AjaxResult<Vec<ExportTemplate>>, AppError> {
+    let list =
+        crate::service::export_preset_service::list_export_templates(&state, &operator).await?;
+    Ok(AjaxResult::success(list))
+}
+
+/// POST /system/profile/export-templates — 保存/覆盖当前用户导出模板（b642）
+#[utoipa::path(
+    post,
+    path = "/system/profile/export-templates",
+    request_body = ExportTemplateSaveDto,
+    responses(
+        (status = 200, description = "保存后的导出模板列表", body = AjaxResult<Vec<ExportTemplate>>),
+        (status = 400, description = "名称/定义/数量非法或缺少对应模块导出权限"),
+        (status = 401, description = "未授权"),
+        (status = 404, description = "指定 id 的模板不存在"),
+        (status = 429, description = "并发写入冲突，可重试"),
+    ),
+    tag = "system-user"
+)]
+pub async fn save_export_template(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    Json(dto): Json<ExportTemplateSaveDto>,
+) -> Result<AjaxResult<Vec<ExportTemplate>>, AppError> {
+    let list =
+        crate::service::export_preset_service::save_export_template(&state, &operator, dto).await?;
+    Ok(AjaxResult::success(list))
+}
+
+/// DELETE /system/profile/export-templates/{templateId} — 删除当前用户导出模板（b642）
+#[utoipa::path(
+    delete,
+    path = "/system/profile/export-templates/{templateId}",
+    params(("templateId" = String, Path, description = "导出模板 ID（et_ 前缀）")),
+    responses(
+        (status = 200, description = "删除后的导出模板列表", body = AjaxResult<Vec<ExportTemplate>>),
+        (status = 401, description = "未授权"),
+        (status = 404, description = "模板不存在"),
+        (status = 429, description = "并发写入冲突，可重试"),
+    ),
+    tag = "system-user"
+)]
+pub async fn delete_export_template(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    Path(template_id): Path<String>,
+) -> Result<AjaxResult<Vec<ExportTemplate>>, AppError> {
+    let list = crate::service::export_preset_service::delete_export_template(
+        &state,
+        &operator,
+        &template_id,
+    )
+    .await?;
+    Ok(AjaxResult::success(list))
+}
+
+/// GET /system/profile/export-subscriptions — 查询当前用户定时导出订阅（b642）
+#[utoipa::path(
+    get,
+    path = "/system/profile/export-subscriptions",
+    responses(
+        (status = 200, description = "当前用户导出定时订阅列表", body = AjaxResult<Vec<ExportSubscription>>),
+        (status = 401, description = "未授权"),
+    ),
+    tag = "system-user"
+)]
+pub async fn list_export_subscriptions(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+) -> Result<AjaxResult<Vec<ExportSubscription>>, AppError> {
+    let list =
+        crate::service::export_preset_service::list_export_subscriptions(&state, &operator).await?;
+    Ok(AjaxResult::success(list))
+}
+
+/// POST /system/profile/export-subscriptions — 保存/覆盖当前用户定时导出订阅（b642）
+#[utoipa::path(
+    post,
+    path = "/system/profile/export-subscriptions",
+    request_body = ExportSubscriptionSaveDto,
+    responses(
+        (status = 200, description = "保存后的订阅列表", body = AjaxResult<Vec<ExportSubscription>>),
+        (status = 400, description = "名称/cron/定义/数量非法或缺少对应模块导出权限"),
+        (status = 401, description = "未授权"),
+        (status = 404, description = "指定 id 的订阅不存在"),
+        (status = 429, description = "并发写入冲突，可重试"),
+    ),
+    tag = "system-user"
+)]
+pub async fn save_export_subscription(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    Json(dto): Json<ExportSubscriptionSaveDto>,
+) -> Result<AjaxResult<Vec<ExportSubscription>>, AppError> {
+    let list =
+        crate::service::export_preset_service::save_export_subscription(&state, &operator, dto)
+            .await?;
+    Ok(AjaxResult::success(list))
+}
+
+/// DELETE /system/profile/export-subscriptions/{subId} — 删除当前用户定时导出订阅（b642）
+#[utoipa::path(
+    delete,
+    path = "/system/profile/export-subscriptions/{subId}",
+    params(("subId" = String, Path, description = "导出定时订阅 ID（es_ 前缀）")),
+    responses(
+        (status = 200, description = "删除后的订阅列表", body = AjaxResult<Vec<ExportSubscription>>),
+        (status = 401, description = "未授权"),
+        (status = 404, description = "订阅不存在"),
+        (status = 429, description = "并发写入冲突，可重试"),
+    ),
+    tag = "system-user"
+)]
+pub async fn delete_export_subscription(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    Path(sub_id): Path<String>,
+) -> Result<AjaxResult<Vec<ExportSubscription>>, AppError> {
+    let list = crate::service::export_preset_service::delete_export_subscription(
+        &state, &operator, &sub_id,
+    )
+    .await?;
+    Ok(AjaxResult::success(list))
+}
+
+/// POST /system/profile/export-subscriptions/{subId}/run — 立即运行一条导出定时订阅（b642）
+#[utoipa::path(
+    post,
+    path = "/system/profile/export-subscriptions/{subId}/run",
+    params(("subId" = String, Path, description = "导出定时订阅 ID（es_ 前缀）")),
+    responses(
+        (status = 200, description = "已创建导出任务与更新后的订阅", body = AjaxResult<ExportSubscriptionRunVo>),
+        (status = 400, description = "归属账号不可用或已无对应模块导出权限"),
+        (status = 401, description = "未授权"),
+        (status = 404, description = "订阅不存在"),
+        (status = 429, description = "该订阅正在运行或偏好并发写入冲突"),
+    ),
+    tag = "system-user"
+)]
+pub async fn run_export_subscription(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    Path(sub_id): Path<String>,
+) -> Result<AjaxResult<ExportSubscriptionRunVo>, AppError> {
+    let vo = crate::service::export_preset_service::run_export_subscription_now(
+        &state, &operator, &sub_id,
+    )
+    .await?;
     Ok(AjaxResult::success(vo))
 }

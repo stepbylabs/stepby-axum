@@ -643,6 +643,14 @@ pub fn flow_act_key(tenant_id: i64, biz_type: &str, biz_id: i64, round_no: i64) 
     format!("{LOCK_PREFIX}flow:act:{tenant_id}:{biz_type}:{biz_id}:{round_no}")
 }
 
+/// b642：导出定时订阅单条执行闸（按用户 + 订阅 id 分片）。
+///
+/// 手动「立即运行」与调度器 `run_due_subscriptions` 共用同一条闸：同一订阅并发触发时
+/// 只允许一路真正创建导出任务，另一路 429/跳过，避免重复生成两份大文件。
+pub fn export_sub_run_key(user_id: i64, sub_id: &str) -> String {
+    format!("{LOCK_PREFIX}export:sub:{user_id}:{sub_id}")
+}
+
 /// 抢闸 → 执行 → 释放。`on_busy` 在闸已被占用时构造错误（调用方决定 409/429 与文案）。
 ///
 /// `fut` 是惰性的：抢闸失败时它**不会**被执行，所以不要在外面先做有副作用的准备动作。

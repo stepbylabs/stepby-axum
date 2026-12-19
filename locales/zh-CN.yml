@@ -439,6 +439,17 @@ error:
     import_invalid_data_scope: "「%{field}」数据范围取值非法：%{value}（仅允许 1=全部 / 2=自定义 / 3=本部门 / 4=本部门及以下 / 5=仅本人）"
     import_invalid_scope: "「%{field}」作用域取值非法：%{value}（仅允许 platform_only / platform_default / tenant_private）"
     import_field_length: "「%{field}」长度必须为 %{min}~%{max} 个字符"
+  export_preset:
+    name_invalid: "导出模板/订阅名称不能为空、不能含控制字符，且不超过 30 个字符"
+    id_invalid: "导出模板/订阅标识不合法"
+    cron_invalid: "cron 表达式不合法（需为 6 字段含秒表达式，如 0 0 9 * * *）"
+    template_not_found: "导出模板不存在"
+    template_name_conflict: "同一导出模块下已存在同名模板"
+    template_limit: "导出模板数量已达上限（最多 %{max} 个）"
+    subscription_not_found: "导出定时订阅不存在"
+    subscription_name_conflict: "同一导出模块下已存在同名订阅"
+    subscription_limit: "导出定时订阅数量已达上限（最多 %{max} 个）"
+    owner_unavailable: "订阅归属账号已停用、已删除或租户不匹配，无法执行导出"
   gen:
     time_format: 时间格式不正确
     int_default: 整数类型默认值不是有效数字

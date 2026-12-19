@@ -20,6 +20,11 @@ use crate::common::error::ServiceError;
 use crate::entity::sys_user_pref::Model as PrefModel;
 use crate::repository::sys_user_pref::SysUserPrefRepository;
 use crate::service::async_import_service::AsyncImportModule;
+use crate::service::export_preset_service::{
+    ExportSubscription, ExportSubscriptionRunUpdate, ExportTemplate, ValidatedExportSubscription,
+    ValidatedExportTemplate, extra_export_subscriptions, extra_export_templates,
+    extra_with_export_subscriptions, extra_with_export_templates,
+};
 use crate::service::import_template::normalize_selected_fields;
 use crate::service::sys_audit_change_service::{
     ACTION_DELETE, ACTION_INSERT, ACTION_UPDATE, record_change,
@@ -90,7 +95,7 @@ fn extra_tour_version(extra: Option<&str>) -> Option<String> {
 }
 
 /// 把 `extra` JSON 解析为对象；脏值/非对象回退为空对象，避免一个坏键拖垮全部扩展。
-fn extra_object(extra: Option<&str>) -> Map<String, Value> {
+pub(crate) fn extra_object(extra: Option<&str>) -> Map<String, Value> {
     extra
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         .and_then(|v| v.as_object().cloned())
@@ -98,7 +103,11 @@ fn extra_object(extra: Option<&str>) -> Map<String, Value> {
 }
 
 /// 写/删 `extra` 的任意键，同时保留其它未知键；空对象回收为 `None`。
-fn extra_with_json_key(extra: Option<&str>, key: &str, value: Option<Value>) -> Option<String> {
+pub(crate) fn extra_with_json_key(
+    extra: Option<&str>,
+    key: &str,
+    value: Option<Value>,
+) -> Option<String> {
     let mut obj = extra_object(extra);
     match value {
         Some(v) => {
@@ -1247,6 +1256,325 @@ impl SysUserPrefService {
         Ok(())
     }
 
+    // ==================== b642 导出模板 / 定时导出订阅 ====================
+
+    /// 读取用户偏好原始行（导出订阅执行/回写前重新确认归属与 extra 用）。
+    pub async fn find_pref_model(&self, user_id: i64) -> Result<Option<PrefModel>, ServiceError> {
+        Ok(self.pref_repo.find_by_user_id(user_id).await?)
+    }
+
+    /// 调度器扫描候选行：`extra` 含 `exportSubscriptions` 的用户偏好投影。
+    pub async fn list_export_subscription_pref_rows(
+        &self,
+    ) -> Result<Vec<(i64, i64, Option<String>)>, ServiceError> {
+        Ok(self.pref_repo.find_export_subscription_extras().await?)
+    }
+
+    /// 列出用户导出模板（updatedAt 倒序）。
+    pub async fn list_export_templates(
+        &self,
+        user_id: i64,
+    ) -> Result<Vec<ExportTemplate>, ServiceError> {
+        let Some(model) = self.pref_repo.find_by_user_id(user_id).await? else {
+            return Ok(Vec::new());
+        };
+        let mut list = extra_export_templates(model.extra.as_deref());
+        sort_export_presets_by_updated(&mut list, |t| (t.updated_at, t.id.as_str()));
+        Ok(list)
+    }
+
+    /// 保存导出模板（写闸内读-改-写 extra；`id` 缺省按「同模块同名覆盖」）。
+    pub async fn save_export_template(
+        &self,
+        user_id: i64,
+        tenant_id: i64,
+        draft: ValidatedExportTemplate,
+    ) -> Result<Vec<ExportTemplate>, ServiceError> {
+        // 纵深防御：即便调用方跳过服务入口的校验，写闸前也统一 trim + 校验名称，
+        // 避免「 同名 」与「同名」并存绕过覆盖判定。
+        let mut draft = draft;
+        draft.name = crate::service::export_preset_service::validate_preset_name(&draft.name)?;
+        let key = crate::common::write_guard::user_pref_key(user_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            PREF_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            async {
+                let existing = self.pref_repo.find_by_user_id(user_id).await?;
+                let base_extra = existing.as_ref().and_then(|m| m.extra.clone());
+                let mut list = extra_export_templates(base_extra.as_deref());
+                let now = chrono::Utc::now().timestamp_millis();
+
+                let existing_idx =
+                    if let Some(id) = draft.id.as_deref() {
+                        let idx = list.iter().position(|t| t.id == id).ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!(
+                                "error.export_preset.template_not_found"
+                            ))
+                        })?;
+                        if list.iter().enumerate().any(|(i, t)| {
+                            i != idx && t.module == draft.module && t.name == draft.name
+                        }) {
+                            return Err(ServiceError::bad_request(&crate::tr!(
+                                "error.export_preset.template_name_conflict"
+                            )));
+                        }
+                        Some(idx)
+                    } else {
+                        list.iter()
+                            .position(|t| t.module == draft.module && t.name == draft.name)
+                    };
+
+                let previous = existing_idx.map(|i| list[i].clone());
+                if previous.is_none()
+                    && list.len() >= crate::service::export_preset_service::MAX_EXPORT_TEMPLATES
+                {
+                    return Err(ServiceError::bad_request(&crate::tr!(
+                        "error.export_preset.template_limit",
+                        max = crate::service::export_preset_service::MAX_EXPORT_TEMPLATES
+                    )));
+                }
+                let item = ExportTemplate {
+                    id: previous
+                        .as_ref()
+                        .map(|t| t.id.clone())
+                        .unwrap_or_else(|| format!("et_{}", uuid::Uuid::new_v4().simple())),
+                    name: draft.name,
+                    module: draft.module,
+                    filters: draft.filters,
+                    fields: draft.fields,
+                    created_at: previous.as_ref().map(|t| t.created_at).unwrap_or(now),
+                    updated_at: now,
+                };
+                match existing_idx {
+                    Some(i) => list[i] = item,
+                    None => list.push(item),
+                }
+                let extra = extra_with_export_templates(base_extra.as_deref(), &list)?;
+                let model = pref_model_with_extra(existing.as_ref(), user_id, tenant_id, extra);
+                self.pref_repo.upsert(user_id, &model).await?;
+                sort_export_presets_by_updated(&mut list, |t| (t.updated_at, t.id.as_str()));
+                Ok(list)
+            },
+        )
+        .await
+    }
+
+    /// 删除导出模板（不存在 404）。
+    pub async fn delete_export_template(
+        &self,
+        user_id: i64,
+        tenant_id: i64,
+        template_id: &str,
+    ) -> Result<Vec<ExportTemplate>, ServiceError> {
+        let key = crate::common::write_guard::user_pref_key(user_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            PREF_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            async {
+                let existing = self.pref_repo.find_by_user_id(user_id).await?;
+                let base_extra = existing.as_ref().and_then(|m| m.extra.clone());
+                let mut list = extra_export_templates(base_extra.as_deref());
+                let before = list.len();
+                list.retain(|t| t.id != template_id);
+                if list.len() == before {
+                    return Err(ServiceError::not_found(&crate::tr!(
+                        "error.export_preset.template_not_found"
+                    )));
+                }
+                let extra = extra_with_export_templates(base_extra.as_deref(), &list)?;
+                let model = pref_model_with_extra(existing.as_ref(), user_id, tenant_id, extra);
+                self.pref_repo.upsert(user_id, &model).await?;
+                sort_export_presets_by_updated(&mut list, |t| (t.updated_at, t.id.as_str()));
+                Ok(list)
+            },
+        )
+        .await
+    }
+
+    /// 列出用户导出定时订阅（updatedAt 倒序）。
+    pub async fn list_export_subscriptions(
+        &self,
+        user_id: i64,
+    ) -> Result<Vec<ExportSubscription>, ServiceError> {
+        let Some(model) = self.pref_repo.find_by_user_id(user_id).await? else {
+            return Ok(Vec::new());
+        };
+        let mut list = extra_export_subscriptions(model.extra.as_deref());
+        sort_export_presets_by_updated(&mut list, |s| (s.updated_at, s.id.as_str()));
+        Ok(list)
+    }
+
+    /// 保存导出定时订阅（写闸内合并 extra；修改定义/cron 时失效旧的运行态信息）。
+    pub async fn save_export_subscription(
+        &self,
+        user_id: i64,
+        tenant_id: i64,
+        draft: ValidatedExportSubscription,
+    ) -> Result<Vec<ExportSubscription>, ServiceError> {
+        let mut draft = draft;
+        draft.name = crate::service::export_preset_service::validate_preset_name(&draft.name)?;
+        let key = crate::common::write_guard::user_pref_key(user_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            PREF_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            async {
+                let existing = self.pref_repo.find_by_user_id(user_id).await?;
+                let base_extra = existing.as_ref().and_then(|m| m.extra.clone());
+                let mut list = extra_export_subscriptions(base_extra.as_deref());
+                let now = chrono::Utc::now().timestamp_millis();
+
+                let existing_idx =
+                    if let Some(id) = draft.id.as_deref() {
+                        let idx = list.iter().position(|s| s.id == id).ok_or_else(|| {
+                            ServiceError::not_found(&crate::tr!(
+                                "error.export_preset.subscription_not_found"
+                            ))
+                        })?;
+                        if list.iter().enumerate().any(|(i, s)| {
+                            i != idx && s.module == draft.module && s.name == draft.name
+                        }) {
+                            return Err(ServiceError::bad_request(&crate::tr!(
+                                "error.export_preset.subscription_name_conflict"
+                            )));
+                        }
+                        Some(idx)
+                    } else {
+                        list.iter()
+                            .position(|s| s.module == draft.module && s.name == draft.name)
+                    };
+
+                let previous = existing_idx.map(|i| list[i].clone());
+                if previous.is_none()
+                    && list.len() >= crate::service::export_preset_service::MAX_EXPORT_SUBSCRIPTIONS
+                {
+                    return Err(ServiceError::bad_request(&crate::tr!(
+                        "error.export_preset.subscription_limit",
+                        max = crate::service::export_preset_service::MAX_EXPORT_SUBSCRIPTIONS
+                    )));
+                }
+                let definition_changed = previous
+                    .as_ref()
+                    .map(|p| {
+                        p.module != draft.module
+                            || p.filters != draft.filters
+                            || p.fields != draft.fields
+                            || p.cron != draft.cron
+                    })
+                    .unwrap_or(true);
+                let keep_runtime = previous.as_ref().filter(|_| !definition_changed);
+                let item = ExportSubscription {
+                    id: previous
+                        .as_ref()
+                        .map(|s| s.id.clone())
+                        .unwrap_or_else(|| format!("es_{}", uuid::Uuid::new_v4().simple())),
+                    name: draft.name,
+                    module: draft.module,
+                    filters: draft.filters,
+                    fields: draft.fields,
+                    cron: draft.cron,
+                    enabled: draft.enabled,
+                    created_at: previous.as_ref().map(|s| s.created_at).unwrap_or(now),
+                    updated_at: now,
+                    last_run_at: keep_runtime.and_then(|s| s.last_run_at),
+                    last_task_id: keep_runtime.and_then(|s| s.last_task_id),
+                    last_status: keep_runtime.and_then(|s| s.last_status.clone()),
+                    last_error: keep_runtime.and_then(|s| s.last_error.clone()),
+                };
+                match existing_idx {
+                    Some(i) => list[i] = item,
+                    None => list.push(item),
+                }
+                let extra = extra_with_export_subscriptions(base_extra.as_deref(), &list)?;
+                let model = pref_model_with_extra(existing.as_ref(), user_id, tenant_id, extra);
+                self.pref_repo.upsert(user_id, &model).await?;
+                sort_export_presets_by_updated(&mut list, |s| (s.updated_at, s.id.as_str()));
+                Ok(list)
+            },
+        )
+        .await
+    }
+
+    /// 删除导出定时订阅（不存在 404）。
+    pub async fn delete_export_subscription(
+        &self,
+        user_id: i64,
+        tenant_id: i64,
+        sub_id: &str,
+    ) -> Result<Vec<ExportSubscription>, ServiceError> {
+        let key = crate::common::write_guard::user_pref_key(user_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            PREF_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            async {
+                let existing = self.pref_repo.find_by_user_id(user_id).await?;
+                let base_extra = existing.as_ref().and_then(|m| m.extra.clone());
+                let mut list = extra_export_subscriptions(base_extra.as_deref());
+                let before = list.len();
+                list.retain(|s| s.id != sub_id);
+                if list.len() == before {
+                    return Err(ServiceError::not_found(&crate::tr!(
+                        "error.export_preset.subscription_not_found"
+                    )));
+                }
+                let extra = extra_with_export_subscriptions(base_extra.as_deref(), &list)?;
+                let model = pref_model_with_extra(existing.as_ref(), user_id, tenant_id, extra);
+                self.pref_repo.upsert(user_id, &model).await?;
+                sort_export_presets_by_updated(&mut list, |s| (s.updated_at, s.id.as_str()));
+                Ok(list)
+            },
+        )
+        .await
+    }
+
+    /// 回写某条订阅的最近触发结果（写闸内重读订阅；订阅已被删除或租户不符返回 None）。
+    pub async fn record_export_subscription_run(
+        &self,
+        user_id: i64,
+        tenant_id: i64,
+        sub_id: &str,
+        update: ExportSubscriptionRunUpdate,
+    ) -> Result<Option<ExportSubscription>, ServiceError> {
+        let key = crate::common::write_guard::user_pref_key(user_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            PREF_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            async {
+                let Some(mut model) = self.pref_repo.find_by_user_id(user_id).await? else {
+                    return Ok(None);
+                };
+                if model.tenant_id != tenant_id {
+                    return Ok(None);
+                }
+                let base_extra = model.extra.clone();
+                let mut list = extra_export_subscriptions(base_extra.as_deref());
+                let Some(sub) = list.iter_mut().find(|s| s.id == sub_id) else {
+                    return Ok(None);
+                };
+                sub.last_run_at = Some(update.last_run_at);
+                sub.last_task_id = update.last_task_id;
+                sub.last_status = Some(update.last_status);
+                sub.last_error = update.last_error;
+                let updated = sub.clone();
+                let extra = extra_with_export_subscriptions(base_extra.as_deref(), &list)?;
+                model.tenant_id = tenant_id;
+                model.extra = extra;
+                self.pref_repo.upsert(user_id, &model).await?;
+                Ok(Some(updated))
+            },
+        )
+        .await
+    }
+
     // ==================== Enforcement 判定 ====================
 
     /// 免打扰窗口当前是否生效（dnd_enabled='1' 且给定时刻落在 [start, end) 内）
@@ -1626,6 +1954,31 @@ fn normalize_filter_scheme_query(query: &Value) -> Result<Value, ServiceError> {
         )));
     }
     Ok(value)
+}
+
+/// b642：按 base 行构造写入模型（保留通知/免打扰字段，仅替换 extra）。
+fn pref_model_with_extra(
+    existing: Option<&PrefModel>,
+    user_id: i64,
+    tenant_id: i64,
+    extra: Option<String>,
+) -> PrefModel {
+    let base = existing
+        .map(PrefVo::from_model)
+        .unwrap_or_else(|| PrefVo::defaults(user_id));
+    vo_to_model(&base, tenant_id, extra)
+}
+
+/// b642：模板/订阅列表按 (updatedAt, id) 倒序排序。
+fn sort_export_presets_by_updated<T, F>(list: &mut [T], key: F)
+where
+    F: for<'a> Fn(&'a T) -> (i64, &'a str),
+{
+    list.sort_by(|a, b| {
+        let (ua, ia) = key(a);
+        let (ub, ib) = key(b);
+        ub.cmp(&ua).then_with(|| ib.cmp(ia))
+    });
 }
 
 /// 将 PrefVo 转换为可写入库的 Model（tenant_id 随 operator 带出，归 operator 租户）
@@ -3825,5 +4178,229 @@ mod tests {
             &vec!["loginName".to_string(), "nickName".to_string()]
         );
         assert!(extra_import_template_prefs(Some("not json")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn export_templates_and_subscriptions_crud_merge_and_record_run() {
+        use crate::service::async_export_service::AsyncExportModule;
+        use crate::service::export_preset_service::{
+            ExportSubscriptionRunUpdate, ValidatedExportSubscription, ValidatedExportTemplate,
+        };
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移测试库");
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysUserPrefService::new(db, store);
+        let uid = 9_642_001_i64;
+
+        svc.update(
+            uid,
+            1,
+            PrefUpdateDto {
+                email_notify: None,
+                sysmsg_notify: None,
+                announce_notify: None,
+                dnd_enabled: None,
+                dnd_start: None,
+                dnd_end: None,
+                tour_seen_version: Some("b642".into()),
+            },
+        )
+        .await
+        .expect("写引导版本");
+
+        // 模板：无 id 同模块同名覆盖（保留 id/createdAt），列表倒序。
+        let created = svc
+            .save_export_template(
+                uid,
+                1,
+                ValidatedExportTemplate {
+                    id: None,
+                    name: "日志模板".into(),
+                    module: AsyncExportModule::OperLog,
+                    filters: serde_json::json!({"status": "0"}),
+                    fields: Some(vec!["operId".into(), "title".into()]),
+                },
+            )
+            .await
+            .expect("新建模板");
+        assert_eq!(created.len(), 1);
+        let tid = created[0].id.clone();
+        assert!(tid.starts_with("et_"));
+        assert_eq!(created[0].filters["status"], "0");
+
+        let overwritten = svc
+            .save_export_template(
+                uid,
+                1,
+                ValidatedExportTemplate {
+                    id: None,
+                    name: " 日志模板 ".into(),
+                    module: AsyncExportModule::OperLog,
+                    filters: serde_json::json!({"operName": "alice"}),
+                    fields: Some(vec!["title".into()]),
+                },
+            )
+            .await
+            .expect("同名覆盖");
+        assert_eq!(overwritten.len(), 1);
+        assert_eq!(overwritten[0].id, tid);
+        assert_eq!(overwritten[0].created_at, created[0].created_at);
+        assert_eq!(overwritten[0].filters["operName"], "alice");
+
+        // 指定 id 不存在 → 404；删除不存在 → 404。
+        let err = svc
+            .save_export_template(
+                uid,
+                1,
+                ValidatedExportTemplate {
+                    id: Some("et_missing".into()),
+                    name: "x".into(),
+                    module: AsyncExportModule::OperLog,
+                    filters: serde_json::json!({}),
+                    fields: None,
+                },
+            )
+            .await
+            .expect_err("不存在的 id 应 404");
+        assert_eq!(err.code, 404);
+        let err = svc
+            .delete_export_template(uid, 1, "et_missing")
+            .await
+            .expect_err("删除不存在模板应 404");
+        assert_eq!(err.code, 404);
+
+        // 订阅：新建 → 回写运行态 → 修改名称/启停保留运行态 → 修改 cron 清空任务态。
+        let subs = svc
+            .save_export_subscription(
+                uid,
+                1,
+                ValidatedExportSubscription {
+                    id: None,
+                    name: "每日用户".into(),
+                    module: AsyncExportModule::User,
+                    filters: serde_json::json!({"userName": "alice"}),
+                    fields: None,
+                    cron: "0 0 9 * * *".into(),
+                    enabled: true,
+                },
+            )
+            .await
+            .expect("新建订阅");
+        assert_eq!(subs.len(), 1);
+        let sid = subs[0].id.clone();
+        assert!(sid.starts_with("es_"));
+        let created_sub = subs[0].clone();
+
+        let recorded = svc
+            .record_export_subscription_run(
+                uid,
+                1,
+                &sid,
+                ExportSubscriptionRunUpdate {
+                    last_run_at: 1_700_000_000_000,
+                    last_task_id: Some(77),
+                    last_status: "submitted".into(),
+                    last_error: None,
+                },
+            )
+            .await
+            .expect("回写运行态")
+            .expect("订阅仍存在");
+        assert_eq!(recorded.last_task_id, Some(77));
+        assert_eq!(recorded.last_status.as_deref(), Some("submitted"));
+
+        let renamed = svc
+            .save_export_subscription(
+                uid,
+                1,
+                ValidatedExportSubscription {
+                    id: Some(sid.clone()),
+                    name: "每日用户-改".into(),
+                    module: AsyncExportModule::User,
+                    filters: serde_json::json!({"userName": "alice"}),
+                    fields: None,
+                    cron: "0 0 9 * * *".into(),
+                    enabled: false,
+                },
+            )
+            .await
+            .expect("仅改名停用");
+        assert_eq!(renamed[0].name, "每日用户-改");
+        assert!(!renamed[0].enabled);
+        assert_eq!(renamed[0].created_at, created_sub.created_at);
+        assert_eq!(renamed[0].last_task_id, Some(77));
+        assert_eq!(renamed[0].last_run_at, Some(1_700_000_000_000));
+
+        let cron_changed = svc
+            .save_export_subscription(
+                uid,
+                1,
+                ValidatedExportSubscription {
+                    id: Some(sid.clone()),
+                    name: "每日用户-改".into(),
+                    module: AsyncExportModule::User,
+                    filters: serde_json::json!({"userName": "alice"}),
+                    fields: None,
+                    cron: "0 0 10 * * *".into(),
+                    enabled: true,
+                },
+            )
+            .await
+            .expect("修改 cron");
+        assert_eq!(cron_changed[0].cron, "0 0 10 * * *");
+        assert_eq!(cron_changed[0].last_task_id, None);
+        assert_eq!(cron_changed[0].last_run_at, None);
+        assert_eq!(cron_changed[0].last_status, None);
+
+        // 跨租户回写不生效。
+        let wrong_tenant = svc
+            .record_export_subscription_run(
+                uid,
+                999,
+                &sid,
+                ExportSubscriptionRunUpdate {
+                    last_run_at: 1,
+                    last_task_id: None,
+                    last_status: "failed".into(),
+                    last_error: Some("x".into()),
+                },
+            )
+            .await
+            .expect("跨租户返回 None");
+        assert!(wrong_tenant.is_none());
+
+        // extra 合并：引导版本与新增键共存，删除到空只移除导出键。
+        let model = svc
+            .find_pref_model(uid)
+            .await
+            .expect("读偏好行")
+            .expect("偏好行存在");
+        let extra = model.extra.clone().unwrap_or_default();
+        assert!(extra.contains("tourSeenVersion"));
+        assert!(extra.contains("exportTemplates"));
+        assert!(extra.contains("exportSubscriptions"));
+
+        let left = svc
+            .delete_export_template(uid, 1, &tid)
+            .await
+            .expect("删除模板");
+        assert!(left.is_empty());
+        let left = svc
+            .delete_export_subscription(uid, 1, &sid)
+            .await
+            .expect("删除订阅");
+        assert!(left.is_empty());
+        let model = svc
+            .find_pref_model(uid)
+            .await
+            .expect("读偏好行")
+            .expect("偏好行存在");
+        let extra = model.extra.unwrap_or_default();
+        assert!(extra.contains("tourSeenVersion"));
+        assert!(!extra.contains("exportTemplates"));
+        assert!(!extra.contains("exportSubscriptions"));
     }
 }

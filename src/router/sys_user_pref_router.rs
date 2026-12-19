@@ -59,4 +59,27 @@ pub fn user_pref_routes() -> Router<Arc<AppState>> {
             "/system/profile/import-template-prefs/{module}",
             axum::routing::put(sys_user_pref_handler::save_import_template_pref),
         )
+        // b642：导出模板与定时导出订阅（仅当前登录用户本人；模块权限在服务层复核）
+        .route(
+            "/system/profile/export-templates",
+            get(sys_user_pref_handler::list_export_templates)
+                .post(sys_user_pref_handler::save_export_template),
+        )
+        .route(
+            "/system/profile/export-templates/{templateId}",
+            delete(sys_user_pref_handler::delete_export_template),
+        )
+        .route(
+            "/system/profile/export-subscriptions",
+            get(sys_user_pref_handler::list_export_subscriptions)
+                .post(sys_user_pref_handler::save_export_subscription),
+        )
+        .route(
+            "/system/profile/export-subscriptions/{subId}",
+            delete(sys_user_pref_handler::delete_export_subscription),
+        )
+        .route(
+            "/system/profile/export-subscriptions/{subId}/run",
+            axum::routing::post(sys_user_pref_handler::run_export_subscription),
+        )
 }

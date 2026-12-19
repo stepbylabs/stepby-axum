@@ -20,6 +20,7 @@ pub mod dashboard_service;
 pub mod data_rule_service;
 pub mod event_outbox_service;
 pub mod export_columns;
+pub mod export_preset_service;
 pub mod flow_definition_service;
 pub mod gen_table_service;
 pub mod global_search_service;

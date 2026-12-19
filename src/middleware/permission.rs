@@ -1210,6 +1210,13 @@ pub(crate) fn is_login_only_path(method: &str, path: &str) -> bool {
             | ("DELETE", "/system/profile/filter-schemes/{schemeId}")
             | ("GET", "/system/profile/import-template-prefs")
             | ("PUT", "/system/profile/import-template-prefs/{module}")
+            | ("GET", "/system/profile/export-templates")
+            | ("POST", "/system/profile/export-templates")
+            | ("DELETE", "/system/profile/export-templates/{templateId}")
+            | ("GET", "/system/profile/export-subscriptions")
+            | ("POST", "/system/profile/export-subscriptions")
+            | ("DELETE", "/system/profile/export-subscriptions/{subId}")
+            | ("POST", "/system/profile/export-subscriptions/{subId}/run")
         // ===== 录制快捷命令（仅个人 CRUD 仅登录；execute 走 PERM_ROUTE_TABLE
         //       的 tool:recording:replay——它触发真实回放写操作，必须与直接回放
         //       同一套 middleware 判定：非 PAT 超管短路 + PAT scope 交集，避免
@@ -1311,6 +1318,11 @@ fn is_pat_management_path(path: &str) -> bool {
         // TOTP 自助面（setup/verify/disable）同理——PAT 不得改第二因素。
         || path.starts_with("/system/user/webauthn/")
         || path.starts_with("/system/user/totp/")
+        // b642：导出模板/定时订阅是「仅登录」自助入口，模块权限按账号当前 RBAC 复核；
+        // PAT 的作用域只约束 RBAC 键，若不禁止，一枚被缩权到 user:list 的 PAT 可通过
+        // `POST /system/profile/export-subscriptions/{id}/run` 触发 operlog 等超作用域导出。
+        // 个人导出配置/触发面与凭证管理同口径，一律禁止 PAT 访问。
+        || path.starts_with("/system/profile/export-")
         || path == "/oauth2/bind"
         || path == "/oauth2/unbind"
 }
@@ -1360,6 +1372,11 @@ mod tests {
             "/system/pat/1/rotate-ak",
             "/monitor/pat/list",
             "/sso/consent",
+            // b642：个人导出模板/定时订阅（触发按账号全权 RBAC 复核，会绕过 PAT scope）
+            "/system/profile/export-templates",
+            "/system/profile/export-templates/et_1",
+            "/system/profile/export-subscriptions",
+            "/system/profile/export-subscriptions/es_1/run",
         ] {
             assert!(
                 is_pat_management_path(p),
@@ -2165,6 +2182,38 @@ mod tests {
         assert!(!is_login_only_path(
             "POST",
             "/system/profile/import-template-prefs"
+        ));
+        // b642：导出模板/定时订阅为本人自助配置（模块权限由 service 复核），仅需登录
+        for (method, path) in [
+            ("GET", "/system/profile/export-templates"),
+            ("POST", "/system/profile/export-templates"),
+            ("DELETE", "/system/profile/export-templates/{templateId}"),
+            ("GET", "/system/profile/export-subscriptions"),
+            ("POST", "/system/profile/export-subscriptions"),
+            ("DELETE", "/system/profile/export-subscriptions/{subId}"),
+            ("POST", "/system/profile/export-subscriptions/{subId}/run"),
+        ] {
+            assert!(
+                is_login_only_path(method, path),
+                "{method} {path} 必须在仅登录白名单里（否则 deny_by_default 下不可达）"
+            );
+            assert_eq!(
+                get_required_perm(method, path),
+                None,
+                "{method} {path} 不得进 PERM_ROUTE_TABLE（模块权限在 service 复核）"
+            );
+        }
+        assert!(!is_login_only_path(
+            "PUT",
+            "/system/profile/export-templates"
+        ));
+        assert!(!is_login_only_path(
+            "GET",
+            "/system/profile/export-subscriptions/{subId}/run"
+        ));
+        assert!(!is_login_only_path(
+            "DELETE",
+            "/system/profile/export-subscriptions"
         ));
     }
 

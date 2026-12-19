@@ -339,6 +339,14 @@ struct SwaggerAssets;
         crate::handler::sys_user_pref_handler::delete_filter_scheme,
         crate::handler::sys_user_pref_handler::get_import_template_prefs,
         crate::handler::sys_user_pref_handler::save_import_template_pref,
+        // b642：导出模板与定时导出订阅
+        crate::handler::sys_user_pref_handler::list_export_templates,
+        crate::handler::sys_user_pref_handler::save_export_template,
+        crate::handler::sys_user_pref_handler::delete_export_template,
+        crate::handler::sys_user_pref_handler::list_export_subscriptions,
+        crate::handler::sys_user_pref_handler::save_export_subscription,
+        crate::handler::sys_user_pref_handler::delete_export_subscription,
+        crate::handler::sys_user_pref_handler::run_export_subscription,
         // ==================== WebSocket 实时通知 ====================
         crate::handler::ws_handler::ws_handler,
         // ==================== 文件管理 ====================
@@ -637,6 +645,12 @@ struct SwaggerAssets;
             crate::service::import_template::ImportTemplateFieldsVo,
             crate::service::sys_user_pref_service::ImportTemplatePrefUpdateDto,
             crate::service::sys_user_pref_service::ImportTemplatePrefsVo,
+            // ==================== 导出模板与定时订阅（b642）====================
+            crate::service::export_preset_service::ExportTemplate,
+            crate::service::export_preset_service::ExportTemplateSaveDto,
+            crate::service::export_preset_service::ExportSubscription,
+            crate::service::export_preset_service::ExportSubscriptionSaveDto,
+            crate::service::export_preset_service::ExportSubscriptionRunVo,
             // ==================== 异步任务人工控制（b640）====================
             crate::service::async_task_control::AsyncTaskActionVo,
             crate::service::sys_user_service::ImportErrorItem,
@@ -1020,6 +1034,11 @@ mod tests {
             "/system/profile/filter-schemes/share-options",
             "/system/profile/filter-schemes/transfer",
             "/system/profile/filter-schemes/{schemeId}",
+            "/system/profile/export-templates",
+            "/system/profile/export-templates/{templateId}",
+            "/system/profile/export-subscriptions",
+            "/system/profile/export-subscriptions/{subId}",
+            "/system/profile/export-subscriptions/{subId}/run",
             // ws_handler
             "/ws",
             // file_handler
