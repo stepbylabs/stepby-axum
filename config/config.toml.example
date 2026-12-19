@@ -261,6 +261,34 @@ slow_capacity = 200
 # 错误聚合缓冲容量（保留最近 N 条 ERROR 日志）
 error_capacity = 500
 
+# b646：外部 APM / OTLP/HTTP（JSON）导出（默认 off = 零出站、与改造前完全等价）。
+# 开启方式二选一：
+#   ① 本段 mode = "otlp-http" 且填 endpoint（Collector 基础地址，如 http://collector:4318）；
+#   ② 环境变量 OTEL_EXPORTER_OTLP_ENDPOINT（给出即自动开启，覆盖本段 endpoint）。
+# 鉴权头（APM API Key 等）只从环境变量 OTEL_EXPORTER_OTLP_HEADERS 或
+# OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_HEADERS 读取，禁止写进配置文件。
+# 支持的标准环境变量：OTEL_SERVICE_NAME、OTEL_EXPORTER_OTLP_TIMEOUT（毫秒）、
+# OTEL_METRIC_EXPORT_INTERVAL（毫秒）。
+[monitor.otlp]
+# off | otlp-http；非法值启动 WARN 并回落 off（不阻断启动）
+mode = "off"
+# Collector 基础地址：自动追加 /v1/traces、/v1/metrics、/v1/logs
+endpoint = ""
+# resource 的 service.name
+service_name = "stepby-axum"
+# 单次导出 HTTP 超时（秒，1..=60）
+timeout_secs = 5
+# 批量导出周期（秒，1..=300；trace/log 满 batch_size 立即刷）
+interval_secs = 10
+# trace/log 单批条数（1..=2000）
+batch_size = 256
+# trace/log 有界队列容量（64..=65536；满则丢弃新条目并计入 dropped 指标，不阻塞业务）
+queue_capacity = 2048
+# 导出信号开关（默认全开；至少保留一个为 true）
+export_traces = true
+export_metrics = true
+export_logs = true
+
 [log]
 # 日志级别（枚举）：trace | debug | info | warn | error（默认 info）
 # 也可通过环境变量 RUST_LOG 覆盖（如 RUST_LOG=debug）

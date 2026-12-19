@@ -431,6 +431,7 @@ mod trace_filter_tests {
     fn sample() -> TraceRecord {
         TraceRecord {
             trace_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1".to_string(),
+            parent_span_id: None,
             request_id: "req-abc-123".to_string(),
             method: "GET".to_string(),
             path: "/system/user/list".to_string(),

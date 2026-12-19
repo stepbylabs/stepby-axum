@@ -191,6 +191,17 @@ async fn async_main() -> anyhow::Result<()> {
         ),
     }
 
+    // b646：优雅停机时把 OTLP 队列尾部批次与指标快照刷出（内部 6s 超时保护，不阻断退出）
+    match tokio::time::timeout(
+        Duration::from_secs(8),
+        stepby_axum::observability::otlp::shutdown(),
+    )
+    .await
+    {
+        Ok(_) => tracing::info!("OTLP 导出器已刷出并停止"),
+        Err(_) => tracing::warn!("OTLP 导出器关闭等待超时（>8s），继续退出"),
+    }
+
     tracing::info!("服务已优雅关闭");
     Ok(())
 }

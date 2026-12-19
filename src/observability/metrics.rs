@@ -95,6 +95,10 @@ pub struct MetricsRegistry {
     /// b72（AGENTS #4 组件级指标）：出站依赖 / 后台任务计数（component,outcome）→ 次数。
     /// outcome：`ok` / `error` / `timeout` / `panic` / `rejected`（背压或闸门拒绝）
     outbound_counters: RwLock<HashMap<(String, String), u64>>,
+    /// b646：OTLP 导出批次计数（signal, outcome）→ 次数。
+    /// signal：`traces` / `metrics` / `logs`；outcome：`ok` / `error` / `dropped`。
+    /// 与 `outbound_counters` 分开：导出器自身成败不能让业务出站故障率失真。
+    otlp_exports: RwLock<HashMap<(String, String), u64>>,
     /// b72：出站依赖 / 后台任务耗时直方图（component → 系列）
     outbound_durations: RwLock<HashMap<String, OutboundDurationSeries>>,
     /// b147：操作录制链路事件计数（phase, outcome）→ 次数。
@@ -178,6 +182,7 @@ impl Default for MetricsRegistry {
             job_counters: RwLock::new(HashMap::new()),
             job_durations: RwLock::new(HashMap::new()),
             outbound_counters: RwLock::new(HashMap::new()),
+            otlp_exports: RwLock::new(HashMap::new()),
             recording_counters: RwLock::new(HashMap::new()),
             outbound_durations: RwLock::new(HashMap::new()),
             recent_5xx: Mutex::new(VecDeque::new()),
@@ -849,6 +854,41 @@ impl MetricsRegistry {
         }
     }
 
+    /// b646：记录一次 OTLP 导出批次结局（signal ∈ traces/metrics/logs；outcome ∈ ok/error/dropped）
+    pub fn record_otlp_export(&self, signal: &str, outcome: &str) {
+        let mut counters = match self.otlp_exports.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *counters
+            .entry((signal.to_string(), outcome.to_string()))
+            .or_insert(0) += 1;
+    }
+
+    /// b646：渲染 OTLP 导出器自身指标（Prometheus 文本格式）
+    fn render_otlp_prometheus(&self) -> String {
+        let mut s = String::new();
+        let counters = match self.otlp_exports.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        s.push_str("# HELP stepby_otlp_exports_total OTLP 导出批次计数（signal,outcome）\n");
+        s.push_str("# TYPE stepby_otlp_exports_total counter\n");
+        let mut keys: Vec<&(String, String)> = counters.keys().collect();
+        keys.sort();
+        for (signal, outcome) in keys {
+            if let Some(c) = counters.get(&(signal.clone(), outcome.clone())) {
+                s.push_str(&format!(
+                    "stepby_otlp_exports_total{{signal=\"{}\",outcome=\"{}\"}} {}\n",
+                    escape_label(signal),
+                    escape_label(outcome),
+                    c
+                ));
+            }
+        }
+        s
+    }
+
     /// 渲染出站依赖 / 后台任务指标（Prometheus 文本格式）
     fn render_outbound_prometheus(&self) -> String {
         let mut s = String::new();
@@ -1001,6 +1041,8 @@ impl MetricsRegistry {
         s.push_str(&self.render_job_prometheus());
         // b72：出站依赖 / 后台任务指标（AGENTS #4 组件级内建）
         s.push_str(&self.render_outbound_prometheus());
+        // b646：OTLP 导出器自身批次计数（ok/error/dropped）
+        s.push_str(&self.render_otlp_prometheus());
         s
     }
 }

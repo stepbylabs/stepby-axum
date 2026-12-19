@@ -105,6 +105,7 @@ pub async fn request_id_middleware(mut req: Request, next: Next) -> Response {
         trace_ctx.span_id.clone(),
         chrono::Utc::now().to_rfc3339(),
         trace_ctx.sampled,
+        trace_ctx.parent_span_id.clone(),
     );
     let started = Instant::now();
 

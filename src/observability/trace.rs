@@ -60,6 +60,10 @@ pub struct TraceSpanRecord {
 pub struct TraceRecord {
     /// W3C trace-id（32 位小写十六进制）
     pub trace_id: String,
+    /// b646：上游 W3C traceparent 的 parent-span-id（若有合法入站链路）；
+    /// 供 OTLP trace 导出把根 span 正确挂回上游链路（前端瀑布图不需要此字段）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_span_id: Option<String>,
     /// 既有请求 ID（X-Request-Id，错误体 trace_id 同源）
     pub request_id: String,
     /// HTTP 方法
@@ -114,7 +118,10 @@ impl TraceBus {
     }
 
     /// 写入一条链路记录（超出容量丢弃最旧）
+    ///
+    /// b646：提交给本地 OTLP exporter（若启用）在锁外完成克隆与入队，锁内只做缓冲写入。
     pub fn record(&self, record: TraceRecord) {
+        crate::observability::otlp::notify_trace(&record);
         let mut inner = self
             .inner
             .write()
@@ -285,6 +292,8 @@ pub struct TraceCollector {
     request_id: String,
     sampled: bool,
     started_at: String,
+    /// b646：上游 parent-span-id（根 span 的父，用于 OTLP 导出链路连续性）
+    root_parent_span_id: Option<String>,
     state: Mutex<CollectorState>,
 }
 
@@ -304,12 +313,14 @@ impl TraceCollector {
         root_span_id: String,
         started_at: String,
         sampled: bool,
+        root_parent_span_id: Option<String>,
     ) -> Arc<Self> {
         Arc::new(Self {
             trace_id,
             request_id,
             sampled,
             started_at,
+            root_parent_span_id,
             state: Mutex::new(CollectorState {
                 start_instant: Instant::now(),
                 active: vec![root_span_id.clone()],
@@ -372,6 +383,7 @@ impl TraceCollector {
         spans.extend(children.into_iter().take(MAX_SPANS_PER_TRACE));
         Some(TraceRecord {
             trace_id: self.trace_id.clone(),
+            parent_span_id: self.root_parent_span_id.clone(),
             request_id: self.request_id.clone(),
             method: method.to_string(),
             path: path.to_string(),
@@ -386,6 +398,22 @@ impl TraceCollector {
     pub fn sampled(&self) -> bool {
         self.sampled
     }
+
+    /// b646：读取当前请求的 (trace_id, root_span_id)（日志导出关联用；不在请求作用域返回 None）
+    pub fn ids(&self) -> (String, String) {
+        (
+            self.trace_id.clone(),
+            self.state
+                .lock()
+                .map(|s| s.root_span_id.clone())
+                .unwrap_or_default(),
+        )
+    }
+}
+
+/// b646：读取当前请求的 (trace_id, root_span_id)；后台任务/无请求作用域返回 None。
+pub fn current_trace_ids() -> Option<(String, String)> {
+    CURRENT_TRACE.try_with(|c| c.ids()).ok()
 }
 
 // 当前请求的链路采集器（task-local；后台任务/无请求上下文时不存在）
@@ -475,6 +503,7 @@ mod tests {
             "1111111111111111".to_string(),
             "2026-12-19T00:00:00Z".to_string(),
             true,
+            None,
         );
         {
             let _outer = collector.begin_span("timeout", "middleware");
@@ -590,6 +619,7 @@ mod tests {
             "2222222222222222".to_string(),
             "2026-12-19T00:00:00Z".to_string(),
             false,
+            None,
         );
         assert!(!collector.sampled());
         assert!(collector.finish("GET", "/x", 200, 1).is_none());
@@ -611,6 +641,7 @@ mod tests {
                 "1111111111111111".to_string(),
                 "2026-12-19T00:00:00Z".to_string(),
                 true,
+                None,
             );
             let rec = collector.finish("GET", "/x", 200, i as u64).unwrap();
             bus.record(rec);

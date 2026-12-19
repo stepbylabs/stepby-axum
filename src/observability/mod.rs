@@ -8,11 +8,13 @@
 //! - [`error_log`]：Tracing Layer 采集 ERROR 日志错误总线（/monitor/error-log/*）
 //! - [`metrics`]：轻量 Prometheus 文本指标（HTTP counter + histogram）
 //! - [`trace`]：请求链路追踪（中间件/handler span 瀑布 + W3C traceparent）
+//! - [`otlp`]：可选 OTLP/HTTP(JSON) 外部导出（traces/metrics/logs；默认 off，b646）
 //!
 //! handler 通过 `state.observability` 或各类 `global()` 访问同一底层实例。
 
 pub mod error_log;
 pub mod metrics;
+pub mod otlp;
 pub mod slow;
 pub mod trace;
 

@@ -218,6 +218,46 @@ WebHook/消息/OAuth/SCIM/flow/租户/报表/PAT/前端错误采集/代码生成
 cp config/config.toml.example config/config.toml
 ```
 
+### 4.1.1 外部 APM / OTLP 导出（运行时可选，默认关闭）
+
+`[monitor.otlp]` 控制向外部 OTLP/HTTP（JSON）Collector 或 APM 网关导出 traces / metrics / logs。
+默认 `mode = "off"`，不启用时零出站、零行为变化；不需要安装额外 crate 或重编二进制。
+
+```toml
+[monitor.otlp]
+mode = "otlp-http"                       # off（默认）/ otlp-http
+endpoint = "http://127.0.0.1:4318"        # 基础地址，导出器自动追加 /v1/traces|metrics|logs
+service_name = "stepby-axum"
+timeout_secs = 5
+interval_secs = 10
+batch_size = 256
+queue_capacity = 2048
+export_traces = true
+export_metrics = true
+export_logs = true
+```
+
+常用环境变量（优先级高于配置文件，遵循 OpenTelemetry 约定）：
+
+| 环境变量 | 说明 |
+|---------|------|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | 非空即写入 endpoint；若 `mode = "off"` 会自动切换为 `otlp-http` |
+| `OTEL_SERVICE_NAME` | 覆盖 `service.name` 资源属性，默认 `stepby-axum` |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | 超时毫秒数（转换为 1..=60 秒） |
+| `OTEL_METRIC_EXPORT_INTERVAL` | 指标导出周期毫秒数（转换为 1..=300 秒） |
+| `OTEL_EXPORTER_OTLP_HEADERS` | 全局鉴权/租户头，`key=value,key2=value2`；**不写入 Settings/日志** |
+| `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_HEADERS` | 按信号追加/覆盖请求头 |
+
+安全与降级口径：endpoint 仅允许 `http`/`https`，禁止 userinfo/query/fragment 与 `/v1/*` 后缀；
+出站不跟随重定向，避免鉴权头被带到其它主机；有界队列满时丢弃并计入
+`stepby_otlp_exports_total{signal,outcome="dropped"}` 不阻塞业务；网络/非 2xx 失败只计入
+`outcome="error"` 并限频输出 WARN（60 秒）；请求头 Debug 仅打印条数，错误日志/导出日志正文脱敏
+（Bearer/JWT/敏感键值/query/绝对路径）；启动配置非法或客户端构造失败只 WARN 禁用，不阻断启动；
+进程优雅停机时刷出尾部批次（内部 8 秒收敛）。Kubernetes/Helm 部署可通过 `extraEnv` 传端点，把
+`OTEL_EXPORTER_OTLP_HEADERS` 放入 Secret 并用 `extraEnvFromSecretKeys` 注入，避免明文落入 values。
+未启用或非法配置不会写入任何占位导出；采集侧需部署支持 OTLP/HTTP JSON 的 Collector/APM（如
+OpenTelemetry Collector 的 `otlphttp` receiver、Jaeger/Tempo、Prometheus OTLP receiver 等）。
+
 编辑 `config/config.toml`：
 
 ```toml

@@ -2593,6 +2593,90 @@ pub struct MonitorConfig {
     /// 错误聚合缓冲容量（默认 500）
     #[serde(default = "default_error_capacity")]
     pub error_capacity: usize,
+    /// b646：外部 APM / OTLP/HTTP 导出（默认 off = 零出站、与改造前等价）
+    #[serde(default)]
+    pub otlp: OtlpConfig,
+}
+
+/// b646：OTLP/HTTP（JSON）可观测性导出配置（`[monitor.otlp]`）。
+///
+/// 默认 `mode = "off"`：不建 HTTP 客户端、不建后台任务、不产生任何出站请求。
+/// 开启后由 `observability::otlp` 将三类**本进程已有真实信号**批量推送到 OTLP Collector：
+/// HTTP 请求链路（trace，含 W3C traceparent 延续）、Prometheus 指标快照（metrics）、
+/// ERROR 级错误总线（logs）。任何导出失败只告警/计数，不影响业务响应。
+#[derive(Clone, Debug, Deserialize)]
+pub struct OtlpConfig {
+    /// `off`（默认）| `otlp-http`；非法值启动告警并回落 off（fail-safe）
+    #[serde(default = "default_otlp_mode")]
+    pub mode: String,
+    /// Collector 基础地址（如 `http://collector:4318` 或 `https://otlp.example.com`）；
+    /// 按 OTLP/HTTP 规范自动追加 `/v1/traces`、`/v1/metrics`、`/v1/logs`。
+    /// 环境变量 `OTEL_EXPORTER_OTLP_ENDPOINT` 覆盖并自动开启导出。
+    #[serde(default)]
+    pub endpoint: String,
+    /// resource 的 `service.name`；环境变量 `OTEL_SERVICE_NAME` 覆盖
+    #[serde(default = "default_otlp_service_name")]
+    pub service_name: String,
+    /// 单次导出 HTTP 超时（秒，夹在 1..=60）
+    #[serde(default = "default_otlp_timeout_secs")]
+    pub timeout_secs: u64,
+    /// 批量导出周期（秒，夹在 1..=300）；trace/log 满批（batch_size）时立即刷
+    #[serde(default = "default_otlp_interval_secs")]
+    pub interval_secs: u64,
+    /// trace/log 单批条数（夹在 1..=2000）
+    #[serde(default = "default_otlp_batch_size")]
+    pub batch_size: usize,
+    /// trace/log 内存队列上限（夹在 64..=65536）；满时丢弃新条目并计数，不阻塞业务线程
+    #[serde(default = "default_otlp_queue_capacity")]
+    pub queue_capacity: usize,
+    /// 是否导出 HTTP 请求链路
+    #[serde(default = "default_otlp_signal_enabled")]
+    pub export_traces: bool,
+    /// 是否导出指标快照
+    #[serde(default = "default_otlp_signal_enabled")]
+    pub export_metrics: bool,
+    /// 是否导出 ERROR 级错误日志
+    #[serde(default = "default_otlp_signal_enabled")]
+    pub export_logs: bool,
+}
+
+fn default_otlp_mode() -> String {
+    "off".to_string()
+}
+fn default_otlp_service_name() -> String {
+    "stepby-axum".to_string()
+}
+fn default_otlp_timeout_secs() -> u64 {
+    5
+}
+fn default_otlp_interval_secs() -> u64 {
+    10
+}
+fn default_otlp_batch_size() -> usize {
+    256
+}
+fn default_otlp_queue_capacity() -> usize {
+    2048
+}
+fn default_otlp_signal_enabled() -> bool {
+    true
+}
+
+impl Default for OtlpConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_otlp_mode(),
+            endpoint: String::new(),
+            service_name: default_otlp_service_name(),
+            timeout_secs: default_otlp_timeout_secs(),
+            interval_secs: default_otlp_interval_secs(),
+            batch_size: default_otlp_batch_size(),
+            queue_capacity: default_otlp_queue_capacity(),
+            export_traces: default_otlp_signal_enabled(),
+            export_metrics: default_otlp_signal_enabled(),
+            export_logs: default_otlp_signal_enabled(),
+        }
+    }
 }
 
 /// 手动实现 Debug 以脱敏 metrics_token
@@ -2603,6 +2687,7 @@ impl fmt::Debug for MonitorConfig {
             .field("slow_request_ms", &self.slow_request_ms)
             .field("slow_capacity", &self.slow_capacity)
             .field("error_capacity", &self.error_capacity)
+            .field("otlp", &self.otlp)
             .finish()
     }
 }
@@ -2614,6 +2699,7 @@ impl Default for MonitorConfig {
             slow_request_ms: default_slow_request_ms(),
             slow_capacity: default_slow_capacity(),
             error_capacity: default_error_capacity(),
+            otlp: OtlpConfig::default(),
         }
     }
 }
@@ -3724,6 +3810,39 @@ impl Settings {
         // 可观测性监控配置（Prometheus 指标 token 脱敏注入，避免明文写入配置文件）
         if let Ok(v) = std::env::var("MONITOR_METRICS_TOKEN") {
             self.monitor.metrics_token = v;
+        }
+        // b646：标准 OTLP/OpenTelemetry 环境变量（容器/Helm 形态无需改配置文件即可接入 APM）。
+        // 凭据类 headers 只从环境变量读取（OTEL_EXPORTER_OTLP_HEADERS / 分信号 *_HEADERS），
+        // 刻意不落 Settings/配置文件，避免进入配置文件模板或 Debug 输出。
+        if let Ok(v) = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
+            let endpoint = v.trim().to_string();
+            if !endpoint.is_empty() {
+                self.monitor.otlp.endpoint = endpoint;
+                // 标准 OTel 语义：只给出 endpoint 即可开始导出。显式写 off 且不设环境变量时保持 off。
+                if self.monitor.otlp.mode.trim().eq_ignore_ascii_case("off") {
+                    self.monitor.otlp.mode = "otlp-http".to_string();
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("OTEL_SERVICE_NAME") {
+            let name = v.trim();
+            if !name.is_empty() {
+                self.monitor.otlp.service_name = name.to_string();
+            }
+        }
+        // OTLP 标准超时单位为毫秒；换算为秒并向上取整（下限 1s）
+        if let Ok(v) = std::env::var("OTEL_EXPORTER_OTLP_TIMEOUT")
+            && let Ok(ms) = v.trim().parse::<u64>()
+            && ms > 0
+        {
+            self.monitor.otlp.timeout_secs = ms.div_ceil(1000).clamp(1, 60);
+        }
+        // 标准指标导出周期同样为毫秒（本进程三类信号共用一个批量周期）
+        if let Ok(v) = std::env::var("OTEL_METRIC_EXPORT_INTERVAL")
+            && let Ok(ms) = v.trim().parse::<u64>()
+            && ms > 0
+        {
+            self.monitor.otlp.interval_secs = ms.div_ceil(1000).clamp(1, 300);
         }
         // 系统日志保留天数（M2）：LOG_RETENTION_DAYS 环境变量覆盖默认 90 天
         if let Ok(v) = std::env::var("LOG_RETENTION_DAYS")

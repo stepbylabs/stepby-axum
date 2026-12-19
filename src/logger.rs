@@ -55,7 +55,7 @@ pub fn init_logger(log_config: &LogConfig) {
     // ② **ANSI 只给真终端**：stdout 被重定向（systemd/容器/CI/e2e 起进程）时打颜色
     //    只会污染捕获文件，故按 `IsTerminal` 判定。
     let stdout_ansi = std::io::IsTerminal::is_terminal(&std::io::stdout());
-    let (subscriber, otlp_enabled) = build_subscriber(
+    let subscriber = build_subscriber(
         non_blocking_file_writer,
         stdout_handle,
         log_config,
@@ -67,7 +67,6 @@ pub fn init_logger(log_config: &LogConfig) {
         level = %log_config.level,
         file_path = %log_config.file_path,
         json_stdout = log_config.json_stdout,
-        otlp = otlp_enabled,
         "日志系统初始化完成（stdout + 按日轮转文件）"
     );
 }
@@ -77,13 +76,12 @@ pub fn init_logger(log_config: &LogConfig) {
 ///
 /// 单独成函数是为了让"顺序"可被单测直接验证：`init_logger` 走 `.init()` 全局安装且绑定
 /// `WorkerGuard`，测试无法复用；本函数只接收 writer，两层在函数内构造，链式类型保持具体。
-/// 第二返回值告知调用方 OTLP 层是否真的装了（避免为打启动日志再构造一个 exporter）。
 fn build_subscriber<W1, W2>(
     file_writer: W1,
     stdout_writer: W2,
     log_config: &LogConfig,
     stdout_ansi: bool,
-) -> (impl tracing::Subscriber + Send + Sync, bool)
+) -> impl tracing::Subscriber + Send + Sync
 where
     W1: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
     W2: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
@@ -121,75 +119,18 @@ where
             )
         };
 
-    // G-13b：OTLP 追踪导出层（可选编译特性；未启用/未配置 endpoint 时为 None，零影响）
-    let otlp_layer = build_otlp_layer();
-    let otlp_enabled = otlp_layer.is_some();
-
-    (
-        tracing_subscriber::registry()
-            .with(env_filter)
-            .with(file_layer)
-            .with(stdout_layer)
-            .with(otlp_layer)
-            // ErrorCaptureLayer：采集 ERROR 级别日志事件到进程内错误总线（供 /monitor/error-log/* 查询）。
-            // 需 registry 提供 LookupSpan，以读取当前 request span 上的 request_id/path 进行关联。
-            .with(ErrorCaptureLayer::new()),
-        otlp_enabled,
-    )
-}
-
-/// G-13b：OTLP 追踪导出层构建
-///
-/// - 未启用 `otlp` feature → 恒 `None`（零依赖、零出站）；
-/// - 已启用但 `OTEL_EXPORTER_OTLP_ENDPOINT` 未配置/为空 → `None`（零出站，
-///   与 upload_scan 默认 off 同款"未配置即不存在"哲学）；
-/// - 已配置 → OTLP gRPC（tonic）batch exporter + OpenTelemetryLayer，
-///   服务名标签取 `OTEL_SERVICE_NAME`（缺省 `stepby-axum`）。
-#[cfg(feature = "otlp")]
-fn build_otlp_layer<S>() -> Option<Box<dyn tracing_subscriber::Layer<S> + Send + Sync>>
-where
-    S: tracing::Subscriber + Send + Sync + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
-{
-    // opentelemetry 0.28：with_endpoint 在 WithExportConfig trait、tracer() 在
-    // TracerProvider trait——均需显式引入作用域
-    use opentelemetry::trace::TracerProvider as _;
-    use opentelemetry_otlp::WithExportConfig;
-
-    let endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())?;
-
-    let exporter = opentelemetry_otlp::SpanExporter::builder()
-        .with_tonic()
-        .with_endpoint(&endpoint)
-        .build()
-        .map_err(|e| {
-            tracing::warn!("OTLP exporter 构建失败（追踪层跳过）: {e}");
-            e
-        })
-        .ok()?;
-
-    let service_name =
-        std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| "stepby-axum".to_string());
-    let resource = opentelemetry_sdk::Resource::builder()
-        .with_attribute(opentelemetry::KeyValue::new("service.name", service_name))
-        .build();
-
-    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
-        .with_batch_exporter(exporter)
-        .with_resource(resource)
-        .build();
-
-    let tracer = provider.tracer("stepby-axum");
-    tracing::info!(endpoint = %endpoint, "OTLP 追踪导出已启用（G-13b）");
-    Some(Box::new(tracing_opentelemetry::layer().with_tracer(tracer)))
-}
-
-/// G-13b：未启用 `otlp` feature 时恒 None（零依赖路径）
-#[cfg(not(feature = "otlp"))]
-fn build_otlp_layer<S>() -> Option<Box<dyn tracing_subscriber::Layer<S> + Send + Sync>> {
-    None
+    // b646：外部 APM/OTLP 导出不在 tracing-subscriber 里塞第二套 exporter（旧的
+    // `feature = "otlp"` gRPC 编译期层已移除：零配置不可用、gRPC 需重编、且无法覆盖
+    // metrics/logs）。改由 `observability::otlp` 在运行期订阅本进程的 TraceBus/ErrorLogBus
+    // 与 Prometheus 指标快照，默认 off、运行期可配，三类信号同源出口。
+    tracing_subscriber::registry()
+        .with(env_filter)
+        .with(file_layer)
+        .with(stdout_layer)
+        // ErrorCaptureLayer：采集 ERROR 级别日志事件到进程内错误总线（供 /monitor/error-log/* 查询
+        // 与 b646 OTLP logs 导出）。需 registry 提供 LookupSpan，以读取当前 request span 上的
+        // request_id/path 进行关联。
+        .with(ErrorCaptureLayer::new())
 }
 
 #[cfg(test)]
@@ -248,13 +189,12 @@ mod tests {
         let file_buf = SharedBuf::default();
         let stdout_buf = SharedBuf::default();
 
-        let (subscriber, otlp_enabled) = build_subscriber(
+        let subscriber = build_subscriber(
             file_buf.clone(),
             stdout_buf.clone(),
             &log_config(false),
             true, // stdout 在真终端（模拟开发机交互式启动）
         );
-        assert!(!otlp_enabled, "未配置 OTLP endpoint 时不应装追踪层");
         let _guard = tracing::subscriber::set_default(subscriber);
 
         let span = tracing::info_span!("request", request_id = %"cafe1234-0000");
@@ -331,7 +271,7 @@ mod tests {
         let file_buf = SharedBuf::default();
         let stdout_buf = SharedBuf::default();
 
-        let (subscriber, _) = build_subscriber(
+        let subscriber = build_subscriber(
             file_buf.clone(),
             stdout_buf.clone(),
             &log_config(true),
@@ -364,7 +304,7 @@ mod tests {
         let stdout_buf = SharedBuf::default();
 
         // stdout_ansi = false ⇒ 等价于 systemd/容器/e2e 里 stdout 被重定向的场景
-        let (subscriber, _) = build_subscriber(
+        let subscriber = build_subscriber(
             file_buf.clone(),
             stdout_buf.clone(),
             &log_config(false),

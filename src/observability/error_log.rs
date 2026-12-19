@@ -101,7 +101,10 @@ impl ErrorLogBus {
     }
 
     /// 写入一条错误记录（有界丢弃最旧）
+    ///
+    /// b646：启用 OTLP logs 时在锁外把记录（含关联 trace_id）投递到本地导出队列。
     pub fn record(&self, entry: ErrorEntry) {
+        crate::observability::otlp::notify_log(&entry);
         let mut inner = match self.inner.write() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -235,8 +238,11 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-        // 仅采集 ERROR 及以上级别（含 panic 通过 tracing::error 记录的场景）
-        if *event.metadata().level() < Level::ERROR {
+        // 仅采集 ERROR 级别（含 panic 通过 tracing::error 记录的场景）。
+        // b646：`tracing::Level` 的 `PartialOrd` 按"严重度越高越小"反转实现
+        // （ERROR < WARN < INFO），旧写法 `< Level::ERROR` 对 INFO/WARN/DEBUG/TRACE
+        // 恒为 false，等于完全不筛；必须用显式不等判断。
+        if *event.metadata().level() != Level::ERROR {
             return;
         }
 
@@ -439,5 +445,29 @@ mod tests {
         // 0 值忽略
         bus.set_capacity(0);
         assert_eq!(bus.list(None, None, 0, 0).0, 3);
+    }
+
+    /// b646：`tracing::Level` 的 PartialOrd 是反转序（ERROR 最小），旧滤镜
+    /// `< Level::ERROR` 会把 INFO/WARN 全部放进错误总线（OTLP 再统一标成 ERROR）。
+    /// 回归锁：采集层只接受 ERROR，其余级别一律不入队。
+    #[test]
+    fn capture_layer_collects_only_error_events() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let bus = test_instance();
+        let subscriber =
+            tracing_subscriber::registry().with(ErrorCaptureLayer { bus: bus.clone() });
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::trace!("trace-should-not-capture");
+            tracing::debug!("debug-should-not-capture");
+            tracing::info!("info-should-not-capture");
+            tracing::warn!("warn-should-not-capture");
+            tracing::error!("error-must-capture");
+        });
+
+        let (total, page) = bus.list(None, None, 0, 0);
+        assert_eq!(total, 1, "仅 ERROR 事件应进入错误总线，实际: {page:?}");
+        assert_eq!(page[0].message, "error-must-capture");
+        assert_eq!(page[0].level, "ERROR");
     }
 }

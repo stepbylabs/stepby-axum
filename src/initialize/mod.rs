@@ -210,8 +210,11 @@ impl AppInitializer {
 
         // 2. 初始化日志
         logger::init_logger(&settings.log);
+        // b646：外部 APM / OTLP 导出（默认 off = 零出站；配置非法/客户端构造失败只 WARN 禁用，
+        // 不阻断启动；在日志系统之后初始化，启用日志随启动日志可见）
+        let otlp_enabled = crate::observability::otlp::init_from_settings(&settings.monitor.otlp);
 
-        tracing::info!("=== stepby-axum 初始化中 ===");
+        tracing::info!(otlp_enabled, "=== stepby-axum 初始化中 ===");
 
         // 2.0 配置文件里**未被识别的条目**（段名拼错 = 整段静默回落默认值；b85 项 B 起
         // 还含已知段里拼错的子键 = 该旋钮静默回落默认值）⇒ 启动 WARN。
