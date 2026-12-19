@@ -203,18 +203,14 @@ def main():
     check("notice_get", is_ok(st, b) and b.get("data", {}).get("noticeTitle") == title, msg(st, b))
     st, b = req("PUT", "/system/notice", token, {
         "noticeId": notice_id, "noticeTitle": title + "改", "noticeType": "2",
-        "noticeContent": "updated content", "status": "1",
+        "noticeContent": "updated content", "status": "0",
     })
     check("notice_update", is_ok(st, b), msg(st, b))
     st, b = req("GET", f"/system/notice/{notice_id}", token)
     check("notice_get_after_update", is_ok(st, b) and b.get("data", {}).get("noticeTitle") == title + "改"
-          and b.get("data", {}).get("status") == "1", msg(st, b))
-    st, b = req("DELETE", f"/system/notice/{notice_id}", token)
-    check("notice_delete", is_ok(st, b), msg(st, b))
-    st, b = req("GET", f"/system/notice/{notice_id}", token)
-    check("notice_get_after_delete_not_found", not is_ok(st, b), msg(st, b))
+          and b.get("data", {}).get("status") == "0", msg(st, b))
 
-    # 3. 参数 CRUD + configKey 读取
+    # 3. 参数 CRUD + configKey 读取（平台公告/参数在租户隔离校验期间保持启用存活，避免用已删行做隔离断言）
     cfg_key = CFG_KEY
     st, b = req("POST", "/system/config", token, {
         "configName": "b652冒烟参数", "configKey": cfg_key, "configValue": "v1",
@@ -236,10 +232,6 @@ def main():
     check("config_update", is_ok(st, b), msg(st, b))
     st, b = req("GET", f"/system/config/configKey/{urllib.parse.quote(cfg_key)}", token)
     check("config_get_key_v2", is_ok(st, b) and b.get("data") == "v2", msg(st, b))
-    st, b = req("DELETE", f"/system/config/{cfg_id}", token)
-    check("config_delete", is_ok(st, b), msg(st, b))
-    st, b = req("GET", f"/system/config/{cfg_id}", token)
-    check("config_get_after_delete_not_found", not is_ok(st, b), msg(st, b))
 
     # 4. 异步导出 -> 完成 -> 下载 -> 分享 -> 公开下载 -> 撤销
     st, b = req("POST", "/system/async-task/submit", token, {
@@ -339,6 +331,16 @@ def main():
             check("tenant_config_update", is_ok(st, b), msg(st, b))
             st, b = req("DELETE", f"/system/config/{tcfg_id}", ttoken)
             check("tenant_config_delete", is_ok(st, b), msg(st, b))
+
+    # 平台公告/参数在租户隔离校验完成后再删除，确保隔离断言面对的是存活平台数据
+    st, b = req("DELETE", f"/system/notice/{notice_id}", token)
+    check("notice_delete", is_ok(st, b), msg(st, b))
+    st, b = req("GET", f"/system/notice/{notice_id}", token)
+    check("notice_get_after_delete_not_found", not is_ok(st, b), msg(st, b))
+    st, b = req("DELETE", f"/system/config/{cfg_id}", token)
+    check("config_delete", is_ok(st, b), msg(st, b))
+    st, b = req("GET", f"/system/config/{cfg_id}", token)
+    check("config_get_after_delete_not_found", not is_ok(st, b), msg(st, b))
 
     # 清理隔离岗位（物理删走回收站 purge）
     if iso_post_id:
