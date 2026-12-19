@@ -468,8 +468,18 @@ async fn cleanup_created_import_task(state: &AppState, task_id: i64, tenant_id: 
             return;
         }
     }
-    if let Ok(storage) = state.resolve_storage().await {
-        delete_job_files_with_storage(storage.as_ref(), task_id, tenant_id).await;
+    match state.resolve_storage().await {
+        Ok(storage) => {
+            delete_job_files_with_storage(storage.as_ref(), task_id, tenant_id).await;
+        }
+        Err(err) => {
+            tracing::warn!(
+                task_id = task_id,
+                action = "cleanup_created_import_task",
+                error = %crate::common::redact::fold_abs_paths(&err.to_string()),
+                "异步导入创建失败清理：解析存储后端失败，跳过文件清理（文件可能残留）"
+            );
+        }
     }
     if let Err(err) = state
         .task_service
@@ -765,19 +775,29 @@ async fn run_job(state: Arc<AppState>, job: PreparedJob) {
     }
     // b640：成功任务清理原件与元数据（不可重试）；失败/取消保留原件与元数据直到任务删除
     // 或保留期清理，供任务中心重试。清理幂等，任务删除清理仍保留兜底。
-    if result.as_ref().is_ok_and(|inner| inner.is_ok())
-        && let Ok(storage) = state.resolve_storage().await
-    {
-        for (label, key) in [
-            ("input", input_storage_key(task_id)),
-            ("meta", meta_storage_key(task_id)),
-        ] {
-            if let Err(err) = storage.delete(ASYNC_IMPORT_DIR, tenant_id, &key).await {
+    if result.as_ref().is_ok_and(|inner| inner.is_ok()) {
+        match state.resolve_storage().await {
+            Ok(storage) => {
+                for (label, key) in [
+                    ("input", input_storage_key(task_id)),
+                    ("meta", meta_storage_key(task_id)),
+                ] {
+                    if let Err(err) = storage.delete(ASYNC_IMPORT_DIR, tenant_id, &key).await {
+                        tracing::warn!(
+                            task_id = task_id,
+                            file = label,
+                            error = %crate::common::redact::fold_abs_paths(&err.to_string()),
+                            "异步导入成功后文件清理失败（文件可能残留）"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
                 tracing::warn!(
                     task_id = task_id,
-                    file = label,
+                    action = "cleanup_import_files",
                     error = %crate::common::redact::fold_abs_paths(&err.to_string()),
-                    "异步导入成功后文件清理失败（文件可能残留）"
+                    "异步导入成功后文件清理：解析存储后端失败（文件可能残留）"
                 );
             }
         }

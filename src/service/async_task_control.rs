@@ -176,21 +176,31 @@ async fn abort_unspawned_retry(
         );
         return;
     }
-    if let Ok(storage) = state.resolve_storage().await {
-        if source.task_type == ASYNC_EXPORT_TASK_TYPE {
-            async_export_service::delete_job_files_with_storage(
-                storage.as_ref(),
-                new_task_id,
-                source.tenant_id,
-            )
-            .await;
-        } else {
-            async_import_service::delete_job_files_with_storage(
-                storage.as_ref(),
-                new_task_id,
-                source.tenant_id,
-            )
-            .await;
+    match state.resolve_storage().await {
+        Ok(storage) => {
+            if source.task_type == ASYNC_EXPORT_TASK_TYPE {
+                async_export_service::delete_job_files_with_storage(
+                    storage.as_ref(),
+                    new_task_id,
+                    source.tenant_id,
+                )
+                .await;
+            } else {
+                async_import_service::delete_job_files_with_storage(
+                    storage.as_ref(),
+                    new_task_id,
+                    source.tenant_id,
+                )
+                .await;
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                task_id = new_task_id,
+                action = "abort_unspawned_retry",
+                error = %crate::common::redact::fold_abs_paths(&err.to_string()),
+                "重试幂等槽写入失败清理：解析存储后端失败，跳过文件清理（文件可能残留）"
+            );
         }
     }
     if let Err(err) = state

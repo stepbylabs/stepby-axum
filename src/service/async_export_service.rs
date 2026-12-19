@@ -535,8 +535,18 @@ async fn cleanup_created_export_task(state: &AppState, task_id: i64, tenant_id: 
         );
         return;
     }
-    if let Ok(storage) = state.resolve_storage().await {
-        delete_job_files_with_storage(storage.as_ref(), task_id, tenant_id).await;
+    match state.resolve_storage().await {
+        Ok(storage) => {
+            delete_job_files_with_storage(storage.as_ref(), task_id, tenant_id).await;
+        }
+        Err(err) => {
+            tracing::warn!(
+                task_id = task_id,
+                action = "cleanup_created_export_task",
+                error = %crate::common::redact::fold_abs_paths(&err.to_string()),
+                "异步导出创建失败清理：解析存储后端失败，跳过文件清理（文件可能残留）"
+            );
+        }
     }
     if let Err(err) = state
         .task_service
@@ -787,17 +797,29 @@ async fn run_job(state: Arc<AppState>, job: PreparedJob) {
         }
     }
     // b640：成功任务清理元数据（不可重试）；失败/取消保留到任务删除/保留期清理。
-    if result.as_ref().is_ok_and(|inner| inner.is_ok())
-        && let Ok(storage) = state.resolve_storage().await
-        && let Err(err) = storage
-            .delete(ASYNC_EXPORT_DIR, tenant_id, &meta_storage_key(task_id))
-            .await
-    {
-        tracing::warn!(
-            task_id = task_id,
-            error = %crate::common::redact::fold_abs_paths(&err.to_string()),
-            "异步导出成功后元数据清理失败（文件可能残留）"
-        );
+    if result.as_ref().is_ok_and(|inner| inner.is_ok()) {
+        match state.resolve_storage().await {
+            Ok(storage) => {
+                if let Err(err) = storage
+                    .delete(ASYNC_EXPORT_DIR, tenant_id, &meta_storage_key(task_id))
+                    .await
+                {
+                    tracing::warn!(
+                        task_id = task_id,
+                        error = %crate::common::redact::fold_abs_paths(&err.to_string()),
+                        "异步导出成功后元数据清理失败（文件可能残留）"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    task_id = task_id,
+                    action = "cleanup_export_meta",
+                    error = %crate::common::redact::fold_abs_paths(&err.to_string()),
+                    "异步导出成功后元数据清理：解析存储后端失败（文件可能残留）"
+                );
+            }
+        }
     }
     // b643：若本任务是导出订阅的 lastTaskId，终态落库后立即投递结果通知
     // （站内信/邮件 + WebHook 事件）；失败时调度补偿扫描兜底，不阻断任务终态。

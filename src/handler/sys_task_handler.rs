@@ -125,11 +125,23 @@ pub async fn remove(
     let mut export_tasks = Vec::new();
     let mut import_tasks = Vec::new();
     for id in &ids {
-        if let Ok(task) = state.task_service.get_task_by_id(*id, scope).await {
-            if task.task_type == ASYNC_EXPORT_TASK_TYPE {
-                export_tasks.push(task);
-            } else if task.task_type == ASYNC_IMPORT_TASK_TYPE {
-                import_tasks.push(task);
+        match state.task_service.get_task_by_id(*id, scope).await {
+            Ok(task) => {
+                if task.task_type == ASYNC_EXPORT_TASK_TYPE {
+                    export_tasks.push(task);
+                } else if task.task_type == ASYNC_IMPORT_TASK_TYPE {
+                    import_tasks.push(task);
+                }
+            }
+            // 404 属"不存在/跨租户"的正常业务分支，仍由 delete_tasks 维持既有错误语义。
+            Err(err) if err.code == 404 => {}
+            Err(err) => {
+                tracing::warn!(
+                    task_id = *id,
+                    action = "delete_tasks_prefetch",
+                    error = %crate::common::redact::fold_abs_paths(&err.to_string()),
+                    "删除任务前预读任务失败（无法识别异步任务类型，产物清理可能遗漏）"
+                );
             }
         }
     }
