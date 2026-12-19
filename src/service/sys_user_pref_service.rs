@@ -2707,9 +2707,17 @@ fn normalize_filter_scheme_query(query: &Value) -> Result<Value, ServiceError> {
         )));
     }
     let value = Value::Object(out);
-    let size = serde_json::to_string(&value)
-        .map(|s| s.len())
-        .unwrap_or(usize::MAX);
+    let size = match serde_json::to_string(&value) {
+        Ok(s) => s.len(),
+        Err(err) => {
+            // 不再用 unwrap_or(usize::MAX) 把序列化失败伪装成"体积过大"（静态锁禁止未追踪折叠）。
+            tracing::warn!(error = %err, "筛选方案条件序列化失败");
+            return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                "筛选方案条件无法序列化",
+                "Failed to serialize filter scheme query",
+            )));
+        }
+    };
     if size > 32 * 1024 {
         return Err(ServiceError::bad_request(crate::common::i18n::pick(
             "筛选方案条件体积过大",

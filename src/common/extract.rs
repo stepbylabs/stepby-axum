@@ -428,9 +428,10 @@ mod tests {
         let extract = prod_scan::squeezed_prod_view("src/common/extract.rs");
         assert_eq!(
             extract.matches("rejection_to_app_error(status)").count(),
-            4,
-            "四个拒绝出口都必须经同一映射：ValidatedJson 1 + ValidatedQuery 1 + \
-             LenientForm 2（读体失败 / 表单解析失败）——每新增一个提取器就要在这里加一"
+            6,
+            "六个拒绝出口都必须经同一映射：ValidatedJson 1 + ValidatedQuery 1 + \
+             LenientForm 2（读体失败 / 表单解析失败）+ OptionalLenientForm 2（读体失败 / 表单解析失败）\
+             ——每新增一个提取器就要在这里加一"
         );
         assert!(
             !extract.contains(r#"AppError::bad_request(&crate::tr!("error.common.parse_failed"))"#),

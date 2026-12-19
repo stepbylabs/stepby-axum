@@ -69,6 +69,98 @@ const SALT_LEN: usize = 16;
 /// 即可对低熵场景提供充足防御，同时保持每次解密延迟在可接受范围（数十毫秒）。
 const PBKDF2_ITERATIONS: u32 = 50_000;
 
+/// 加密值前缀（v4，b647：国密 SM4-GCM 信封）
+///
+/// 格式：`enc4:<key_id>:<base64(salt[16] || nonce[12] || ciphertext || tag[16])>`
+///
+/// 与 v3 外壳完全同构（key_id 段、盐/nonce 布局、轮换语义一致），仅密文段算法不同：
+/// - KDF：PBKDF2-HMAC-SM3 5 万次 + 每值 16 字节随机盐 → 16 字节 SM4-128 密钥；
+/// - AEAD：SM4-GCM（12 字节 nonce，16 字节认证标签）。
+///
+/// 读侧按前缀自动选算法（`enc4:` ⇒ SM4，`enc3:/enc2:/enc:` ⇒ AES），因此
+/// `security.encryption_algorithm = "aes256gcm" | "sm4gcm"` 可随时切换：
+/// 写侧按当前算法产出 `enc3:k1` 或 `enc4:k1`，启动回填把存量统一迁到当前信封。
+pub const ENCRYPTED_PREFIX_V4: &str = "enc4:";
+
+/// 信封/备份对称加密算法（b647 加密敏捷）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CryptoAlgorithm {
+    /// AES-256-GCM + PBKDF2-HMAC-SHA256（默认，存量行为）
+    Aes256Gcm,
+    /// 国密 SM4-GCM + PBKDF2-HMAC-SM3
+    Sm4Gcm,
+}
+
+impl CryptoAlgorithm {
+    /// 解析配置值；仅接受规范拼写（大小写/首尾空白容错），拼写错误返回 `None`
+    /// （调用方必须拒绝启动，不得静默回落默认算法造成"以为开了国密实际是 AES"）。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "aes256gcm" => Some(Self::Aes256Gcm),
+            "sm4gcm" => Some(Self::Sm4Gcm),
+            _ => None,
+        }
+    }
+
+    /// 配置值规范拼写（日志/审计用）
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Aes256Gcm => "aes256gcm",
+            Self::Sm4Gcm => "sm4gcm",
+        }
+    }
+
+    /// 当前算法新写入使用的信封前缀（`enc3:` / `enc4:`）
+    pub fn envelope_prefix(self) -> &'static str {
+        match self {
+            Self::Aes256Gcm => ENCRYPTED_PREFIX_V3,
+            Self::Sm4Gcm => ENCRYPTED_PREFIX_V4,
+        }
+    }
+
+    /// 当前算法备份文件使用的魔数（`SBEN1` / `SBEN2`）
+    pub fn backup_magic(self) -> &'static [u8] {
+        match self {
+            Self::Aes256Gcm => BINARY_MAGIC,
+            Self::Sm4Gcm => BINARY_MAGIC_SM4,
+        }
+    }
+}
+
+/// 进程级加密算法选择（AppInitializer 在配置加载后注入；首写优先，默认 AES 保持兼容）
+static RUNTIME_ENCRYPTION_ALGORITHM: OnceLock<CryptoAlgorithm> = OnceLock::new();
+
+/// 注入运行期数据加密算法（启动期调用一次；首写优先，冲突只 WARN 不留密钥）
+pub fn set_runtime_encryption_algorithm(algorithm: CryptoAlgorithm) -> KeyInjection {
+    let existing = RUNTIME_ENCRYPTION_ALGORITHM.get().map(|a| a.as_str());
+    let outcome = classify_key_injection(existing, algorithm.as_str());
+    if outcome == KeyInjection::Adopted && RUNTIME_ENCRYPTION_ALGORITHM.set(algorithm).is_err() {
+        return classify_key_injection(
+            RUNTIME_ENCRYPTION_ALGORITHM.get().map(|a| a.as_str()),
+            algorithm.as_str(),
+        );
+    }
+    if outcome == KeyInjection::Conflicting {
+        let live = RUNTIME_ENCRYPTION_ALGORITHM
+            .get()
+            .map(|a| a.as_str())
+            .unwrap_or("aes256gcm");
+        tracing::warn!(
+            "security.encryption_algorithm 已生效为 `{live}`，本次注入 `{}` 被忽略（首写优先）",
+            algorithm.as_str()
+        );
+    }
+    outcome
+}
+
+/// 当前生效的数据加密算法（未注入 ⇒ `Aes256Gcm`，与改造前行为一致）
+pub fn runtime_encryption_algorithm() -> CryptoAlgorithm {
+    RUNTIME_ENCRYPTION_ALGORITHM
+        .get()
+        .copied()
+        .unwrap_or(CryptoAlgorithm::Aes256Gcm)
+}
+
 /// 从主密钥（任意长度字符串）派生 32 字节 AES-256 密钥
 ///
 /// 使用 SHA-256 派生：无论主密钥长度如何，都生成固定 32 字节的 AES 密钥。
@@ -120,9 +212,9 @@ fn derive_aes_key_v2(master_key: &str, salt: &[u8]) -> [u8; 32] {
 /// - 入参为空串 → 原样返回（空值无需加密，属永久正常态，不参与"待自愈"统计）
 /// - `CONFIG_ENC_KEY` 未配置 → 原样明文（迁移期 fail-open，与 id_token_secret 策略一致；
 ///   **配好密钥后可由启动回填补上**，因此这一支与上一支的整改动作不同，必须分开可观测）
-/// - 值已带 `enc3:`/`enc2:`/`enc:` 前缀 → 原样返回（**防双重加密**：出参明文回显→前端回传→重复 seal；
-///   格式升级（enc2:→enc3:）由启动回填 [`crate::initialize`] 专职负责，seal 保持纯幂等）
-/// - 其余 → 信封加密（enc3:k1，失败返回 Err，调用方**无法**在上层拒绝（`Into<Value>` 由
+/// - 值已带 `enc:`/`enc2:`/`enc3:`/`enc4:` 前缀 → 原样返回（**防双重加密**：出参明文回显→前端回传→重复 seal；
+///   格式升级与 AES↔SM4 迁移由启动回填 [`crate::initialize`] 专职负责，seal 保持纯幂等）
+/// - 其余 → 按运行期算法信封加密（`enc3:k1` 或 `enc4:k1`，失败返回 Err，调用方**无法**在上层拒绝（`Into<Value>` 由
 ///   sea-orm 内部调用，没有失败通道），结局见 [`crate::common::encrypted_value::SealOutcome::Degraded`]）
 pub fn seal_sensitive_value(plaintext: &str, master_key: &str) -> anyhow::Result<String> {
     // 三种"原样返回"的**原因不同、整改动作也不同**，因此逐条分支而不是一条 `||`：
@@ -166,45 +258,68 @@ pub fn unseal_sensitive_value(stored: &str, master_key: &str) -> String {
     })
 }
 
-/// 加密敏感配置值（G-14：v3 信封，`enc3:k1:<base64(salt[16] || nonce[12] || ciphertext)>`）
+/// 加密敏感配置值（按当前运行期算法产出 `enc3:k1` 或 `enc4:k1` 信封）
 ///
-/// 信封密文段与 v2 完全一致（PBKDF2-HMAC-SHA256 派生 + AES-256-GCM），仅新增 key_id 段
-/// 支撑零停机密钥轮换（见 [`ENCRYPTED_PREFIX_V3`] 文档）。salt/nonce 每次独立随机，
-/// 相同明文 + 相同主密钥的密文互不相同。
+/// - AES（默认）：`enc3:k1:<base64(salt[16] || nonce[12] || ciphertext)>`，
+///   PBKDF2-HMAC-SHA256 派生 + AES-256-GCM；
+/// - 国密（`security.encryption_algorithm = "sm4gcm"`）：`enc4:k1:<同布局>`，
+///   PBKDF2-HMAC-SM3 派生 + SM4-GCM。
 ///
-/// 历史 v1（`enc:`）/ v2（`enc2:`）数据仍可被 [`decrypt_config_value`] 解密，
-/// 新加密统一 v3。签名与 v2 时期保持不变（调用点零改动，格式无缝升级）。
+/// 每次加密的 salt/nonce 独立随机，相同明文 + 相同主密钥的密文互不相同。
+/// 历史 v1（`enc:`）/ v2（`enc2:`）/ v3（`enc3:`）/ v4（`enc4:`）数据仍可被
+/// [`decrypt_config_value`] 解密（按前缀自动选算法），新加密统一走当前算法信封。
 pub fn encrypt_config_value(plaintext: &str, master_key: &str) -> anyhow::Result<String> {
-    encrypt_config_value_with_key_id(plaintext, master_key, CURRENT_KEY_ID)
+    encrypt_config_value_with_algorithm(plaintext, master_key, runtime_encryption_algorithm())
 }
 
-/// 按 key_id 加密（v3 信封内核；供启动回填 re-encrypt 与测试使用）
-fn encrypt_config_value_with_key_id(
+/// 按显式算法加密（测试/迁移工具用；生产入口 [`encrypt_config_value`] 消费运行期选择）
+pub fn encrypt_config_value_with_algorithm(
+    plaintext: &str,
+    master_key: &str,
+    algorithm: CryptoAlgorithm,
+) -> anyhow::Result<String> {
+    encrypt_config_value_with_key_id_and_algorithm(plaintext, master_key, CURRENT_KEY_ID, algorithm)
+}
+
+/// 按 key_id + 算法加密（v3/v4 信封内核；供启动回填 re-encrypt 与测试使用）
+fn encrypt_config_value_with_key_id_and_algorithm(
     plaintext: &str,
     master_key: &str,
     key_id: &str,
+    algorithm: CryptoAlgorithm,
 ) -> anyhow::Result<String> {
     // 生成随机盐与 nonce
     let mut salt = [0u8; SALT_LEN];
     let mut nonce_bytes = [0u8; NONCE_LEN];
     use rand::RngCore;
-    // OsRng：加密安全 OS RNG（rand 0.9；ThreadRng 在 0.9 也是 CryptoRng，但 OsRng 语义更直白）
     let mut rng = rand::rngs::OsRng;
     rng.fill_bytes(&mut salt);
     rng.fill_bytes(&mut nonce_bytes);
-    // P3-7：aes-gcm 0.10 的 Nonce::from_slice 内部调用 generic_array::GenericArray::from_slice，
-    // 该 API 在 generic-array 0.14.7+ 被标记为 deprecated。Nonce::from_slice 仍是 aes-gcm 推荐用法，
-    // 升级到 aes-gcm 新 major 版本前用 #[allow(deprecated)] 抑制上游警告。
-    #[allow(deprecated)]
-    let nonce = Nonce::from_slice(&nonce_bytes);
 
-    let key = derive_aes_key_v2(master_key, &salt);
-    let cipher = Aes256Gcm::new(&key.into());
-
-    // 加密（AES-GCM 自动附加认证标签 tag）
-    let ciphertext = cipher
-        .encrypt(nonce, plaintext.as_bytes())
-        .map_err(|e| anyhow::anyhow!("AES-GCM 加密失败: {}", e))?;
+    let ciphertext = match algorithm {
+        CryptoAlgorithm::Aes256Gcm => {
+            // P3-7：aes-gcm 0.10 的 Nonce::from_slice 内部调用 GenericArray::from_slice，
+            // 该 API 在 generic-array 0.14.7+ 被标记为 deprecated；升级前用 allow 抑制。
+            #[allow(deprecated)]
+            let nonce = Nonce::from_slice(&nonce_bytes);
+            let key = derive_aes_key_v2(master_key, &salt);
+            let cipher = Aes256Gcm::new(&key.into());
+            cipher
+                .encrypt(nonce, plaintext.as_bytes())
+                .map_err(|e| anyhow::anyhow!("AES-GCM 加密失败: {}", e))?
+        }
+        CryptoAlgorithm::Sm4Gcm => {
+            if master_key.trim().is_empty() {
+                anyhow::bail!(
+                    "SM4-GCM 主密钥未配置（CONFIG_ENC_KEY 为空），拒绝以空口令派生国密密钥"
+                );
+            }
+            let key = super::gm::pbkdf2_hmac_sm3(master_key.as_bytes(), &salt, PBKDF2_ITERATIONS);
+            let nonce: [u8; super::gm::SM4_GCM_NONCE_LEN] =
+                nonce_bytes.as_slice().try_into().expect("nonce 长度为 12");
+            super::gm::sm4_gcm_seal(&key, &nonce, plaintext.as_bytes())
+        }
+    };
 
     // 拼接 salt + nonce + ciphertext（含 tag），Base64 编码
     let mut combined = Vec::with_capacity(SALT_LEN + NONCE_LEN + ciphertext.len());
@@ -213,7 +328,7 @@ fn encrypt_config_value_with_key_id(
     combined.extend_from_slice(&ciphertext);
 
     let b64 = base64::engine::general_purpose::STANDARD.encode(&combined);
-    Ok(format!("{}{}:{}", ENCRYPTED_PREFIX_V3, key_id, b64))
+    Ok(format!("{}{}:{}", algorithm.envelope_prefix(), key_id, b64))
 }
 
 /// sha2 0.11 的 finalize() 返回 Array<u8, N>（无 LowerHex），统一 hex 编码辅助
@@ -374,13 +489,13 @@ fn decrypt_with_rotation_fallback(
     })
 }
 
-/// 用当前主密钥与轮换旧密钥重写一条密文（启动回填/密钥轮换迁移专用）。
+/// 用当前主密钥与轮换旧密钥重写一条密文（启动回填/密钥轮换/国密切换迁移专用）。
 ///
 /// 返回：
-/// - `Ok(None)`：已是当前密钥可解密的 `enc3:k1`，无需改写（幂等跳过）；
-/// - `Ok(Some(new))`：已重写为当前密钥的 `enc3:k1` 信封，调用方应写回存储
-///   （覆盖 v1/v2 格式升级、`enc3:k0` 旧密钥信封、以及前缀同为 `k1` 但由旧密钥
-///   加密的轮换前存量）；
+/// - `Ok(None)`：已是当前算法 + 当前密钥可解密的 `<当前前缀>k1`，无需改写（幂等跳过）；
+/// - `Ok(Some(new))`：已重写为当前算法 + 当前密钥的 `k1` 信封（覆盖 v1/v2 格式升级、
+///   `k0` 旧密钥信封、旧算法信封如 AES↔SM4 切换、以及前缀同为 `k1` 但由旧密钥加密的
+///   轮换前存量），调用方应写回存储；
 /// - `Err`：带信封但两把密钥都解不开（数据损坏或旧密钥缺失），保持原值并告警。
 ///
 /// 明文（不带信封前缀）不由本函数处理，调用方走 [`seal_sensitive_value`]。
@@ -389,20 +504,38 @@ pub fn rewrap_encrypted_value_with_previous(
     master_key: &str,
     previous: Option<&str>,
 ) -> anyhow::Result<Option<String>> {
+    rewrap_encrypted_value_with_algorithm(
+        stored_value,
+        master_key,
+        previous,
+        runtime_encryption_algorithm(),
+    )
+}
+
+/// 按显式目标算法重写密文（测试/迁移工具用；生产入口消费运行期算法）
+pub fn rewrap_encrypted_value_with_algorithm(
+    stored_value: &str,
+    master_key: &str,
+    previous: Option<&str>,
+    algorithm: CryptoAlgorithm,
+) -> anyhow::Result<Option<String>> {
     if master_key.is_empty() {
         anyhow::bail!("CONFIG_ENC_KEY 未配置，无法重写密文信封");
     }
     if !is_encrypted(stored_value) {
         anyhow::bail!("值不带加密信封前缀，不能按密文重写");
     }
-    // 已是 v3:k1：只有当前密钥能解开才算"无需迁移"；轮换前旧密钥写的 k1 需回退解密后重写
-    if stored_value.starts_with(&format!("{ENCRYPTED_PREFIX_V3}{CURRENT_KEY_ID}:"))
+    let target_prefix = format!("{}{CURRENT_KEY_ID}:", algorithm.envelope_prefix());
+    // 已是目标算法 + k1：只有当前密钥能解开才算"无需迁移"；旧密钥写的 k1 需回退解密后重写
+    if stored_value.starts_with(&target_prefix)
         && decrypt_config_value_with_previous(stored_value, master_key, None).is_ok()
     {
         return Ok(None);
     }
     let plaintext = decrypt_config_value_with_previous(stored_value, master_key, previous)?;
-    Ok(Some(encrypt_config_value(&plaintext, master_key)?))
+    Ok(Some(encrypt_config_value_with_algorithm(
+        &plaintext, master_key, algorithm,
+    )?))
 }
 
 /// 解密敏感配置值（显式注入轮换旧密钥——测试友好，避免 env 并行污染）
@@ -435,7 +568,30 @@ pub fn decrypt_config_value_with_previous(
         if master_key.is_empty() {
             return Ok(stored_value.to_string());
         }
-        anyhow::bail!("敏感值未加密存储（缺少 enc:/enc2:/enc3: 前缀），拒绝解密");
+        anyhow::bail!("敏感值未加密存储（缺少 enc:/enc2:/enc3:/enc4: 前缀），拒绝解密");
+    }
+
+    // v4 信封（enc4:<key_id>:payload）：国密 SM4-GCM，key_id 语义与 v3 完全一致
+    if let Some(rest) = stored_value.strip_prefix(ENCRYPTED_PREFIX_V4) {
+        let (key_id, b64) = rest
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("v4 信封缺少 key_id 段"))?;
+        return match key_id {
+            CURRENT_KEY_ID => decrypt_with_rotation_fallback(master_key, previous, |key| {
+                decrypt_v4_payload(b64, key)
+            }),
+            PREVIOUS_KEY_ID => {
+                let prev = previous.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "v4 信封 key_id={PREVIOUS_KEY_ID}（轮换过渡期旧密钥），\
+                         但旧密钥未配置，无法解密——请恢复 config_enc_key_previous \
+                         （或环境变量 CONFIG_ENC_KEY_PREVIOUS）后重启"
+                    )
+                })?;
+                decrypt_v4_payload(b64, prev)
+            }
+            other => anyhow::bail!("未知的 v4 key_id: {other}"),
+        };
     }
 
     // v3 信封（enc3:<key_id>:payload）：k1 当前密钥 + 旧密钥回退，k0 仅旧密钥
@@ -519,37 +675,79 @@ fn decrypt_v2_payload(b64: &str, master_key: &str) -> anyhow::Result<String> {
     String::from_utf8(plaintext).map_err(|e| anyhow::anyhow!("解密后非 UTF-8: {}", e))
 }
 
-/// 判断存储值是否为加密格式（带 `enc:` / `enc2:` / `enc3:` 前缀）
+/// v4 信封密文段解析（`base64(salt[16] || nonce[12] || ciphertext || tag[16])`）
+///
+/// KDF：PBKDF2-HMAC-SM3 → SM4-128；AEAD：SM4-GCM（认证失败返回错误，不产出部分明文）。
+fn decrypt_v4_payload(b64: &str, master_key: &str) -> anyhow::Result<String> {
+    if master_key.trim().is_empty() {
+        anyhow::bail!("SM4-GCM 主密钥未配置（CONFIG_ENC_KEY 为空），无法解密 v4 信封");
+    }
+    let combined = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| anyhow::anyhow!("Base64 解码失败: {}", e))?;
+    if combined.len() < SALT_LEN + NONCE_LEN + super::gm::SM4_GCM_TAG_LEN {
+        anyhow::bail!("SM4-GCM 加密数据长度不足，无法提取 salt/nonce/tag");
+    }
+    let (salt, rest) = combined.split_at(SALT_LEN);
+    let (nonce_bytes, ciphertext) = rest.split_at(NONCE_LEN);
+    let nonce: [u8; super::gm::SM4_GCM_NONCE_LEN] =
+        nonce_bytes.try_into().expect("nonce 段长度已校验");
+    let key = super::gm::pbkdf2_hmac_sm3(master_key.as_bytes(), salt, PBKDF2_ITERATIONS);
+    let plaintext = super::gm::sm4_gcm_open(&key, &nonce, ciphertext)?;
+    String::from_utf8(plaintext).map_err(|e| anyhow::anyhow!("解密后非 UTF-8: {}", e))
+}
+
+/// 判断存储值是否为加密格式（带 `enc:` / `enc2:` / `enc3:` / `enc4:` 前缀）
 pub fn is_encrypted(stored_value: &str) -> bool {
     stored_value.starts_with(ENCRYPTED_PREFIX)
         || stored_value.starts_with(ENCRYPTED_PREFIX_V2)
         || stored_value.starts_with(ENCRYPTED_PREFIX_V3)
+        || stored_value.starts_with(ENCRYPTED_PREFIX_V4)
 }
 
 // ==================== 二进制文件加密（b395：备份 at-rest 能力位） ====================
 
-/// 二进制加密文件魔数（5 字节 ASCII）：**自描述格式**——恢复/下载侧按文件头就地
-/// 识别"这份备份是密文还是明文"，不依赖配置状态。于是：encryption 关闭后，加密期
-/// 产出的存量备份依然可恢复（读到魔数走解密）；encryption 开启后，开启前的明文
-/// 存量备份（无魔数）照常直通——两代文件共存无需迁移。
+/// 二进制加密文件魔数（5 字节 ASCII）：AES-256-GCM 格式（`SBEN1`）
 pub const BINARY_MAGIC: &[u8] = b"SBEN1";
 
-/// 二进制加密文件格式：`SBEN1 || key_id_len[1] || key_id(ASCII) || salt[16] || nonce[12] || ciphertext`
+/// 二进制加密文件魔数（5 字节 ASCII）：国密 SM4-GCM 格式（`SBEN2`，b647）
+///
+/// 与 `SBEN1` 共用相同的 `key_id + salt + nonce + ciphertext/tag` 布局，仅魔数与
+/// 密文算法不同（KDF=PBKDF2-HMAC-SM3，AEAD=SM4-GCM）。解密侧只看文件头前 5 字节
+/// 自动分派，存量 AES 备份与新增 SM4 备份可以长期共存。
+pub const BINARY_MAGIC_SM4: &[u8] = b"SBEN2";
+
+/// 二进制加密文件格式：`<MAGIC> || key_id_len[1] || key_id(ASCII) || salt[16] || nonce[12] || ciphertext`
 ///
 /// - **整块 GCM（单 nonce 单认证标签）**：dump 产物是几十 MB 量级（resource_gate 已把
 ///   备份入口并发钳在 2 permits），整块读入的内存代价可接受，换来格式最简（无分块
 ///   索引/无流式状态机——那类实现一旦错一位就是整份备份不可恢复）。
-/// - KDF 与 enc3 信封同一套（PBKDF2-HMAC-SHA256 5 万次 + 每文件独立随机盐），
-///   key_id 复用 k1/k0 双密钥轮换方法论（密钥轮换的零停机流程见 [`ENCRYPTED_PREFIX_V3`]）。
+/// - AES 通道：KDF=PBKDF2-HMAC-SHA256 5 万次，AES-256-GCM 原地加密（1× 峰值）。
+/// - 国密通道：KDF=PBKDF2-HMAC-SM3 5 万次，SM4-GCM；nonce/tag 与 AES 通道等长。
+///   `encrypt_bytes_in_place` 保持 AES 默认（存量调用零行为变化），国密由
+///   `encrypt_bytes_in_place_with_algorithm` 显式选择（备份服务按 `[backup].encryption` 分派）。
+/// - 每文件独立随机盐；key_id 复用 k1/k0 双密钥轮换方法论（流程见 [`ENCRYPTED_PREFIX_V3`]）。
 pub fn encrypt_bytes(plaintext: &[u8], master_key: &str) -> anyhow::Result<Vec<u8>> {
     encrypt_bytes_in_place(plaintext.to_vec(), master_key)
 }
 
-/// b405：原地加密版——`encrypt_bytes` 的所有权形态，供大文件调用方把
-/// `tokio::fs::read` 产物直接 move 进来：明文 buffer **原地变密文**（尾部追加 tag
-/// 得到组合格式），消除「明文 Vec + 密文 Vec 共存」的 2× 峰值（b404-3 解密侧同法）。
+/// b405：原地加密版——`encrypt_bytes` 的所有权形态（AES-256-GCM，默认兼容通道）。
 pub fn encrypt_bytes_in_place(plaintext: Vec<u8>, master_key: &str) -> anyhow::Result<Vec<u8>> {
-    encrypt_bytes_with_key_id_in_place(plaintext, master_key, CURRENT_KEY_ID)
+    encrypt_bytes_with_key_id_in_place(
+        plaintext,
+        master_key,
+        CURRENT_KEY_ID,
+        CryptoAlgorithm::Aes256Gcm,
+    )
+}
+
+/// 按显式算法加密备份产物（b647）：`Aes256Gcm` ⇒ SBEN1，`Sm4Gcm` ⇒ SBEN2。
+pub fn encrypt_bytes_in_place_with_algorithm(
+    plaintext: Vec<u8>,
+    master_key: &str,
+    algorithm: CryptoAlgorithm,
+) -> anyhow::Result<Vec<u8>> {
+    encrypt_bytes_with_key_id_in_place(plaintext, master_key, CURRENT_KEY_ID, algorithm)
 }
 
 /// copy 形态的 key_id 变体（轮换测试用 k0 构造存量文件）——in-place 实现的薄包装；
@@ -560,15 +758,20 @@ fn encrypt_bytes_with_key_id(
     master_key: &str,
     key_id: &str,
 ) -> anyhow::Result<Vec<u8>> {
-    encrypt_bytes_with_key_id_in_place(plaintext.to_vec(), master_key, key_id)
+    encrypt_bytes_with_key_id_in_place(
+        plaintext.to_vec(),
+        master_key,
+        key_id,
+        CryptoAlgorithm::Aes256Gcm,
+    )
 }
 
-/// 唯一实现：头部格式 / 空密钥 fail-closed / KDF 与 copy 版单源（b405 重构——
-/// 此前 copy 版独立实现整段头部拼接，两份实现是漂移温床）。
+/// 唯一实现：头部格式 / 空密钥 fail-closed / 两种算法共用同一头部拼接函数。
 fn encrypt_bytes_with_key_id_in_place(
     mut plaintext: Vec<u8>,
     master_key: &str,
     key_id: &str,
+    algorithm: CryptoAlgorithm,
 ) -> anyhow::Result<Vec<u8>> {
     if master_key.is_empty() {
         anyhow::bail!("备份加密密钥未配置（encryption_key 为空）");
@@ -584,34 +787,58 @@ fn encrypt_bytes_with_key_id_in_place(
     let mut rng = rand::rngs::OsRng;
     rng.fill_bytes(&mut salt);
     rng.fill_bytes(&mut nonce_bytes);
-    #[allow(deprecated)]
-    let nonce = Nonce::from_slice(&nonce_bytes);
 
-    let key = derive_aes_key_v2(master_key, &salt);
-    let cipher = Aes256Gcm::new(&key.into());
-    // 原地加密：buffer 前 pt_len 字节变密文，**tag 由 API 自动追加到尾部**（Postfix
-    // 组合格式，与 `encrypt` 的 Standard 输出一致）。加密失败时 buffer 处于半加密态——
-    // 直接丢弃（调用方拿到 Err 不再使用）。
-    cipher
-        .encrypt_in_place(nonce, &[], &mut plaintext)
-        .map_err(|e| anyhow::anyhow!("AES-GCM 加密失败: {}", e))?;
+    match algorithm {
+        CryptoAlgorithm::Aes256Gcm => {
+            #[allow(deprecated)]
+            let nonce = Nonce::from_slice(&nonce_bytes);
+            let key = derive_aes_key_v2(master_key, &salt);
+            let cipher = Aes256Gcm::new(&key.into());
+            // 原地加密：buffer 前 pt_len 字节变密文，**tag 由 API 自动追加到尾部**（Postfix
+            // 组合格式，与 `encrypt` 的 Standard 输出一致）。加密失败时 buffer 处于半加密态——
+            // 直接丢弃（调用方拿到 Err 不再使用）。
+            cipher
+                .encrypt_in_place(nonce, &[], &mut plaintext)
+                .map_err(|e| anyhow::anyhow!("AES-GCM 加密失败: {}", e))?;
+        }
+        CryptoAlgorithm::Sm4Gcm => {
+            let key = super::gm::pbkdf2_hmac_sm3(master_key.as_bytes(), &salt, PBKDF2_ITERATIONS);
+            let nonce: [u8; super::gm::SM4_GCM_NONCE_LEN] =
+                nonce_bytes.as_slice().try_into().expect("nonce 长度为 12");
+            // SM4-GCM crate 返回新的 `ciphertext || tag` Vec；替换旧明文 Vec 释放明文缓冲。
+            plaintext = super::gm::sm4_gcm_seal(&key, &nonce, &plaintext);
+        }
+    }
 
-    let mut out = Vec::with_capacity(
-        BINARY_MAGIC.len() + 1 + key_id_bytes.len() + SALT_LEN + NONCE_LEN + plaintext.len(),
-    );
-    out.extend_from_slice(BINARY_MAGIC);
+    let mut header =
+        build_binary_header(algorithm.backup_magic(), key_id_bytes, &salt, &nonce_bytes)?;
+    header.extend_from_slice(&plaintext);
+    Ok(header)
+}
+
+/// 唯一头部拼接函数（b647：SBEN1/SBEN2 共用布局，避免两份哨兵偏移实现漂移）
+fn build_binary_header(
+    magic: &[u8],
+    key_id_bytes: &[u8],
+    salt: &[u8; SALT_LEN],
+    nonce_bytes: &[u8; NONCE_LEN],
+) -> anyhow::Result<Vec<u8>> {
+    if key_id_bytes.len() > u8::MAX as usize {
+        anyhow::bail!("key_id 过长（>255 字节），格式无法承载");
+    }
+    let mut out = Vec::with_capacity(magic.len() + 1 + key_id_bytes.len() + SALT_LEN + NONCE_LEN);
+    out.extend_from_slice(magic);
     out.push(key_id_bytes.len() as u8);
     out.extend_from_slice(key_id_bytes);
-    out.extend_from_slice(&salt);
-    out.extend_from_slice(&nonce_bytes);
-    out.append(&mut plaintext);
+    out.extend_from_slice(salt);
+    out.extend_from_slice(nonce_bytes);
     Ok(out)
 }
 
-/// 纯判定：文件头是否为 [`BINARY_MAGIC`] 加密格式。只看前 5 字节——**大文件不用整读**，
+/// 纯判定：文件头是否为 `SBEN1` / `SBEN2` 加密格式。只看前 5 字节——**大文件不用整读**，
 /// 调用方用 `File::read` 取一个头部长度的小缓冲即可判定，再决定走解密还是直通。
 pub fn is_encrypted_file(head: &[u8]) -> bool {
-    head.len() >= BINARY_MAGIC.len() && &head[..BINARY_MAGIC.len()] == BINARY_MAGIC
+    head.starts_with(BINARY_MAGIC) || head.starts_with(BINARY_MAGIC_SM4)
 }
 
 /// 解密二进制加密文件。`previous_key` 为轮换过渡期旧密钥（k0），空串 = 未启用轮换。
@@ -628,10 +855,19 @@ pub fn decrypt_bytes_with_previous(
     master_key: &str,
     previous_key: &str,
 ) -> anyhow::Result<Vec<u8>> {
-    if !is_encrypted_file(&blob) {
-        anyhow::bail!("文件头不是 SBEN1 加密格式");
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BinaryFormat {
+        Aes,
+        Sm4,
     }
-    let mut off = BINARY_MAGIC.len();
+    let (format, magic_len) = if blob.starts_with(BINARY_MAGIC) {
+        (BinaryFormat::Aes, BINARY_MAGIC.len())
+    } else if blob.starts_with(BINARY_MAGIC_SM4) {
+        (BinaryFormat::Sm4, BINARY_MAGIC_SM4.len())
+    } else {
+        anyhow::bail!("文件头不是 SBEN1/SBEN2 加密格式");
+    };
+    let mut off = magic_len;
 
     // key_id：1 字节长度 + ASCII 内容
     if blob.len() < off + 1 {
@@ -664,7 +900,7 @@ pub fn decrypt_bytes_with_previous(
         anyhow::bail!("备份解密主密钥未配置（encryption_key 为空），无法解密");
     }
 
-    // salt[16] + nonce[12]：**复制成栈上拥有值**——b404 的原地解密要 `&mut blob`，
+    // salt[16] + nonce[12]：**复制成栈上拥有值**——AES 原地解密要 `&mut blob`，
     // 对 blob 的只读借用（salt/nonce）必须先结束
     if blob.len() < off + SALT_LEN + NONCE_LEN {
         anyhow::bail!("加密文件被截断（salt/nonce 段不完整）");
@@ -678,14 +914,37 @@ pub fn decrypt_bytes_with_previous(
         .expect("nonce 段长度已校验");
     off += NONCE_LEN;
 
-    // 密文段 = blob[off..]（尾部 16B 是 tag）。新版 aes-gcm 的 `decrypt_in_place`
-    // 只做「原地解密 + 尾部 tag 校验」、**不截短 buffer**——明文长度 = 段长 - tag，
-    // 截短必须显式做（roundtrip 测试钉住）。契约与旧实现一致：**返回纯明文**
-    //（头段随之丢弃，体量只有几十字节）。
+    // 密文段 = blob[off..]（尾部 16B 是 tag）。两种算法都要求至少 16B 认证标签。
     let ct_and_tag = blob.len() - off;
     if ct_and_tag < TAG_LEN {
         anyhow::bail!("加密文件被截断（密文段不完整）");
     }
+
+    // SBEN2：国密 SM4-GCM（PBKDF2-HMAC-SM3；SM4-GCM crate 返回新 Vec，不原地解密）
+    if format == BinaryFormat::Sm4 {
+        let try_decrypt_sm4 = |key_str: &str, data: &[u8]| -> anyhow::Result<Vec<u8>> {
+            let key = super::gm::pbkdf2_hmac_sm3(key_str.as_bytes(), &salt, PBKDF2_ITERATIONS);
+            let nonce: [u8; super::gm::SM4_GCM_NONCE_LEN] =
+                nonce_bytes.as_slice().try_into().expect("nonce 长度为 12");
+            super::gm::sm4_gcm_open(&key, &nonce, data)
+        };
+        let ct = &blob[off..];
+        if key_id == CURRENT_KEY_ID && !previous_key.is_empty() && previous_key != master_key {
+            return match try_decrypt_sm4(master_key, ct) {
+                Ok(plaintext) => Ok(plaintext),
+                Err(current_err) => match try_decrypt_sm4(previous_key, ct) {
+                    Ok(plaintext) => Ok(plaintext),
+                    Err(_) => Err(current_err),
+                },
+            };
+        }
+        return try_decrypt_sm4(chosen, ct);
+    }
+
+    // SBEN1：AES-256-GCM 原地解密；新版 aes-gcm 的 `decrypt_in_place` 只做
+    // 「原地解密 + 尾部 tag 校验」、**不截短 buffer**——明文长度 = 段长 - tag，
+    // 截短必须显式做（roundtrip 测试钉住）。契约与旧实现一致：**返回纯明文**
+    //（头段随之丢弃，体量只有几十字节）。
     let pt_len = ct_and_tag - TAG_LEN;
     let try_decrypt_in_place = |key_str: &str, buf: &mut Vec<u8>| -> anyhow::Result<()> {
         let key = derive_aes_key_v2(key_str, &salt);
@@ -1432,20 +1691,151 @@ mod crypto_tests {
             prod.contains("encrypt_bytes_in_place(plaintext.to_vec(), master_key)"),
             "copy 版 encrypt_bytes 必须是 in-place 版的薄包装（双份头部拼接 = 格式漂移温床）"
         );
-        let n_header = prod.matches("out.extend_from_slice(BINARY_MAGIC)").count();
-        assert_eq!(n_header, 1, "SBEN1 头部拼接必须单源（实际 {n_header} 处）");
+        // SBEN1/SBEN2 头部拼接必须单源：唯一拼接点在 build_binary_header 的
+        // `out.extend_from_slice(magic)`，任何副本都会让计数 > 1。
+        let n_header = prod.matches("out.extend_from_slice(magic)").count();
+        assert_eq!(
+            n_header, 1,
+            "SBEN1/SBEN2 头部拼接必须单源（实际 {n_header} 处）"
+        );
+        assert!(
+            prod.contains("algorithm.backup_magic()"),
+            "头部魔数必须由算法枚举单点分派（禁止在调用点硬编码魔数）"
+        );
 
         // 备份钩子：明文必须 move 进去（&plaintext 引用形态 = 2× 峰值复辟）
         let bsrc = include_str!("../service/sys_backup_service.rs");
         let bprod = bsrc.split("#[cfg(test)]").next().unwrap_or(bsrc);
         assert!(
-            bprod.contains("encrypt_bytes_in_place(plaintext, &key)"),
-            "备份加密钩子必须 move 明文进 in-place 版（峰值 1×）"
+            bprod.contains("encrypt_bytes_in_place_with_algorithm(plaintext, &key, algorithm)"),
+            "备份加密钩子必须 move 明文进 in-place 版（AES 峰值 1×）"
         );
         assert!(
             !bprod.contains("encrypt_bytes(&plaintext"),
             "加密钩子不得退回 copy 版引用形态（2× 峰值）"
         );
+    }
+
+    /// b647：配置算法解析只认规范拼写（大小写/空白容错），非法值返回 None 供配置校验拒绝
+    #[test]
+    fn crypto_algorithm_parse_is_strict_and_roundtrips() {
+        assert_eq!(
+            CryptoAlgorithm::parse("aes256gcm"),
+            Some(CryptoAlgorithm::Aes256Gcm)
+        );
+        assert_eq!(
+            CryptoAlgorithm::parse(" SM4GCM "),
+            Some(CryptoAlgorithm::Sm4Gcm)
+        );
+        for bad in ["", "sm4", "sm4-gcm", "aes-256-gcm", "gm", "off"] {
+            assert!(
+                CryptoAlgorithm::parse(bad).is_none(),
+                "非法算法值 {bad:?} 不得被静默接受"
+            );
+        }
+        for alg in [CryptoAlgorithm::Aes256Gcm, CryptoAlgorithm::Sm4Gcm] {
+            assert_eq!(CryptoAlgorithm::parse(alg.as_str()), Some(alg));
+            assert!(alg.envelope_prefix().starts_with("enc"));
+            assert_eq!(alg.backup_magic().len(), 5);
+        }
+    }
+
+    /// b647：enc4（SM4-GCM + PBKDF2-HMAC-SM3）roundtrip、轮换回退与 AES 存量互通
+    #[test]
+    fn test_v4_sm4_envelope_roundtrip_and_migration() {
+        let old = "previous-master-key-for-sm4-migration";
+        let new = "current-master-key-for-sm4-migration";
+        let plaintext = "国密配置敏感值-sm4-secret-123";
+
+        let sm4 =
+            encrypt_config_value_with_algorithm(plaintext, new, CryptoAlgorithm::Sm4Gcm).unwrap();
+        assert!(sm4.starts_with(&format!("{ENCRYPTED_PREFIX_V4}{CURRENT_KEY_ID}:")));
+        assert_eq!(
+            decrypt_config_value_with_previous(&sm4, new, None).unwrap(),
+            plaintext
+        );
+        assert!(
+            decrypt_config_value_with_previous(&sm4, old, None).is_err(),
+            "SM4 信封不得被无关密钥解出"
+        );
+        assert_eq!(
+            decrypt_config_value_with_previous(&sm4, "wrong-key", Some(new)).unwrap(),
+            plaintext,
+            "轮换旧密钥回退语义在 enc4 上必须与 enc3 一致"
+        );
+
+        // 存量 enc3:AES（旧密钥）→ 切 sm4gcm + 新密钥 → 启动回填旧密钥回退后迁为 enc4:k1
+        let legacy =
+            encrypt_config_value_with_algorithm(plaintext, old, CryptoAlgorithm::Aes256Gcm)
+                .unwrap();
+        assert!(legacy.starts_with(&format!("{ENCRYPTED_PREFIX_V3}{CURRENT_KEY_ID}:")));
+        let migrated =
+            rewrap_encrypted_value_with_algorithm(&legacy, new, Some(old), CryptoAlgorithm::Sm4Gcm)
+                .unwrap()
+                .expect("旧算法信封必须重写");
+        assert!(migrated.starts_with(&format!("{ENCRYPTED_PREFIX_V4}{CURRENT_KEY_ID}:")));
+        assert_eq!(
+            decrypt_config_value_with_previous(&migrated, new, None).unwrap(),
+            plaintext,
+            "迁移后单新密钥即可解密（加密信封不依赖 previous）"
+        );
+        assert!(
+            rewrap_encrypted_value_with_algorithm(
+                &migrated,
+                new,
+                Some(old),
+                CryptoAlgorithm::Sm4Gcm
+            )
+            .unwrap()
+            .is_none(),
+            "已是当前算法可解 k1：幂等跳过"
+        );
+
+        // 切回 AES：enc4 → enc3，仍可正常读取
+        let back =
+            rewrap_encrypted_value_with_algorithm(&migrated, new, None, CryptoAlgorithm::Aes256Gcm)
+                .unwrap()
+                .expect("算法回切必须重写为 enc3");
+        assert!(back.starts_with(&format!("{ENCRYPTED_PREFIX_V3}{CURRENT_KEY_ID}:")));
+        assert_eq!(
+            decrypt_config_value_with_previous(&back, new, None).unwrap(),
+            plaintext
+        );
+
+        // enc4:k0 只允许旧密钥解；未注入 previous 时给出可指引错误
+        let k0 = encrypt_config_value_with_key_id_and_algorithm(
+            plaintext,
+            old,
+            PREVIOUS_KEY_ID,
+            CryptoAlgorithm::Sm4Gcm,
+        )
+        .unwrap();
+        assert!(k0.starts_with(&format!("{ENCRYPTED_PREFIX_V4}{PREVIOUS_KEY_ID}:")));
+        let err = decrypt_config_value_with_previous(&k0, new, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("CONFIG_ENC_KEY_PREVIOUS"),
+            "错误需指引旧密钥: {err}"
+        );
+        assert_eq!(
+            decrypt_config_value_with_previous(&k0, new, Some(old)).unwrap(),
+            plaintext
+        );
+
+        // 密文/标签篡改必须 fail-closed（解码 → 翻转密文区某字节 → 重新编码，避免 base64 padding 位空翻）
+        let (prefix, payload) = sm4.rsplit_once(':').expect("enc4 信封含 payload 分隔符");
+        let mut raw = base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .unwrap();
+        let mid = raw.len() / 2;
+        raw[mid] ^= 0x01;
+        let tampered = format!(
+            "{prefix}:{}",
+            base64::engine::general_purpose::STANDARD.encode(&raw)
+        );
+        assert!(decrypt_config_value_with_previous(&tampered, new, None).is_err());
+        assert!(is_encrypted(&sm4));
     }
 
     /// 空文件与单字节文件的边界（dump_empty 挡在 create 层，但加密函数自身必须
@@ -1467,13 +1857,97 @@ mod crypto_tests {
         assert!(decrypt_bytes(enc, "wrong-key-32-chars-long-ghijkl!").is_err());
     }
 
-    /// 明文直通判定：SBEN1 魔数只认文件头——明文 dump（SQL/SQLite 文件）不会被误判。
+    /// 明文直通判定：SBEN1/SBEN2 魔数只认文件头——明文 dump（SQL/SQLite 文件）不会被误判。
     #[test]
     fn binary_file_magic_only_matches_encrypted_head() {
         assert!(!is_encrypted_file(b"-- SQLite dump\nCREATE TABLE"));
         assert!(!is_encrypted_file(b""));
         assert!(!is_encrypted_file(b"SBEN")); // 不完整魔数
         assert!(is_encrypted_file(b"SBEN1anything..."));
+        assert!(is_encrypted_file(b"SBEN2anything..."));
+        assert!(!is_encrypted_file(b"SBEN3anything..."));
+    }
+
+    /// b647：SBEN2（SM4-GCM）roundtrip、与 SBEN1 互不可混用、篡改/截断 fail-closed、轮换 k0
+    #[test]
+    fn binary_file_sm4_format_roundtrip_rotation_and_fail_closed() {
+        let key = "backup-sm4-key-0123456789abcdef";
+        let plaintext: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+        let enc =
+            encrypt_bytes_in_place_with_algorithm(plaintext.clone(), key, CryptoAlgorithm::Sm4Gcm)
+                .unwrap();
+        assert!(
+            enc.starts_with(BINARY_MAGIC_SM4),
+            "国密备份必须使用 SBEN2 魔数"
+        );
+        assert!(is_encrypted_file(&enc));
+        assert_ne!(enc, plaintext);
+        assert_eq!(decrypt_bytes(enc.clone(), key).unwrap(), plaintext);
+        // 错密钥 / 篡改标签 / 截断 全部 fail-closed，不得产出部分明文
+        assert!(decrypt_bytes(enc.clone(), "wrong-key-0123456789abcdef").is_err());
+        let mut tampered = enc.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        assert!(decrypt_bytes(tampered, key).is_err());
+        // 只抽查边界截断长度：每个通过头部校验的截断样本都会执行一次 PBKDF2-HMAC-SM3
+        // （5 万轮），若对 4KB 明文逐字节穷举会退化成数小时单测。
+        let overhead = enc.len() - plaintext.len();
+        let cuts = [
+            BINARY_MAGIC_SM4.len(),
+            BINARY_MAGIC_SM4.len() + 1,
+            overhead.saturating_sub(16),
+            overhead,
+            overhead + 1,
+            enc.len() - 16,
+            enc.len() - 1,
+        ];
+        for cut in cuts {
+            if cut < BINARY_MAGIC_SM4.len() || cut >= enc.len() {
+                continue;
+            }
+            let res = std::panic::catch_unwind(|| decrypt_bytes(enc[..cut].to_vec(), key));
+            if let Ok(r) = res {
+                assert!(r.is_err(), "SM4 备份截断到 {cut} 字节必须失败");
+            }
+        }
+        // 随机 salt/nonce ⇒ 两次密文不同；空密钥拒绝
+        let enc2 =
+            encrypt_bytes_in_place_with_algorithm(plaintext.clone(), key, CryptoAlgorithm::Sm4Gcm)
+                .unwrap();
+        assert_ne!(enc, enc2);
+        assert!(
+            encrypt_bytes_in_place_with_algorithm(vec![1], "", CryptoAlgorithm::Sm4Gcm).is_err()
+        );
+
+        // k0 轮换语义与 AES 通道一致：单密钥拒绝，previous 注入可解
+        let old = "old-backup-sm4-key-0123456789abc";
+        let k0 = encrypt_bytes_with_key_id_in_place(
+            b"old-sm4".to_vec(),
+            old,
+            PREVIOUS_KEY_ID,
+            CryptoAlgorithm::Sm4Gcm,
+        )
+        .unwrap();
+        assert!(k0.starts_with(BINARY_MAGIC_SM4));
+        assert!(decrypt_bytes(k0.clone(), key).is_err());
+        let err = decrypt_bytes_with_previous(k0.clone(), key, "").unwrap_err();
+        assert!(err.to_string().contains("轮换旧密钥未配置"));
+        assert_eq!(
+            decrypt_bytes_with_previous(k0, key, old).unwrap(),
+            b"old-sm4"
+        );
+        // 新旧密钥 k1 回退：old 写的 k1 在轮换窗口内可用 previous 解
+        let old_k1 = encrypt_bytes_in_place_with_algorithm(
+            b"old-k1-sm4".to_vec(),
+            old,
+            CryptoAlgorithm::Sm4Gcm,
+        )
+        .unwrap();
+        assert!(decrypt_bytes(old_k1.clone(), key).is_err());
+        assert_eq!(
+            decrypt_bytes_with_previous(old_k1, key, old).unwrap(),
+            b"old-k1-sm4"
+        );
     }
 
     /// 轮换：k1 加密 → k0/k1 双密钥读取期 → 单 k1 拒绝（与 enc3 同一套方法论）。

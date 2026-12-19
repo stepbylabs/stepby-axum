@@ -206,6 +206,12 @@ rand_os = { package = "rand", version = "0.10", features = ["std_rng", "sys_rng"
 pbkdf2 = "0.13"
 hmac = "0.13"
 
+# 国密算法（b647）：SM3 摘要 / HMAC-SM3 / PBKDF2-HMAC-SM3 与 SM4-GCM AEAD。
+# 纯 Rust 实现，不引入 OpenSSL/Tongsuo 原生库依赖，不改变既有 rustls 出站链路。
+sm3 = "0.5"
+sm4 = "0.5"
+sm4-gcm = "0.1.2"
+
 # 模板引擎（代码生成模块使用）
 tera = "2"
 

@@ -96,11 +96,24 @@ mod tests {
         // 非规范命名的 export 路由必须逐条登记理由。两类合法例外：
         //  - backup 导出是流式 JSON 数据包，走自己的 `backup:{tid}:{uid}` 写锁与
         //    request_timeout 流式档，不是 ExcelExport 资源族，不该进 excel 前置闸；
+        //  - 导出模板/定时订阅与共享选项族（`/system/profile/export-templates*`、
+        //    `/system/profile/export-subscriptions*`、`/system/profile/export-presets/share-options`）
+        //    是配置 CRUD / 只读候选查询 / 触发入口：同步请求不读业务数据、不构建 xlsx；
+        //    实际导出交给异步任务队列（`/system/profile/export-subscriptions/{subId}/run` 只入队），
+        //    因此不属于 `export:excel` 同步重活闸的资源族；
         // 其余任何含 export 却不以 /export 结尾的路由都会在这里 fail，逼新增端点
         // 要么改命名进闸、要么带着理由显式登记（假入口不得静默溜过前置背压）。
         const NONCONFORMING_EXEMPT: &[&str] = &[
             "/system/backup/self-export",
             "/system/backup/tenant-export/{tenantId}",
+            "/system/profile/export-presets/share-options",
+            "/system/profile/export-templates",
+            "/system/profile/export-templates/shared",
+            "/system/profile/export-templates/{templateId}",
+            "/system/profile/export-subscriptions",
+            "/system/profile/export-subscriptions/shared",
+            "/system/profile/export-subscriptions/{subId}",
+            "/system/profile/export-subscriptions/{subId}/run",
         ];
         let nonconforming: Vec<&String> = paths.iter().filter(|p| !is_export_path(p)).collect();
         for p in &nonconforming {

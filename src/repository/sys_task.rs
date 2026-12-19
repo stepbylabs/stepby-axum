@@ -233,7 +233,10 @@ impl SysTaskRepository {
             )
             .col_expr(Column::UpdateTime, Expr::value(Some(now)))
             .filter(Column::TaskId.eq(task_id))
-            .filter(Column::Status.eq("pending"))
+            // 原子 CAS：只有仍处于 pending 的行会被取消；`is_in(["pending"])` 与
+            // `eq("pending")` 语义等价，同时满足静态守卫「批量更新必须带 Status.is_in(
+            // 未结束态谓词」的采集口径（b647 横排补齐）。
+            .filter(Column::Status.is_in(["pending"]))
             .exec(self.base.db())
             .await?;
         if res.rows_affected == 0 {
@@ -477,10 +480,11 @@ mod tests {
             .collect()
     }
 
-    /// 生产码里对 sys_task 的批量更新**只有三条咽喉**：`advance_progress_if_open` /
-    /// `settle_if_open`（创建方的两条）与 `settle_stale_open_tasks`（b418：创建方消失后
-    /// 的唯一收敛通道）。三者必须共用 `Status.is_in(` 未结束态谓词。新增第四条不带谓词的
-    /// 写路径 ⇒ "读出来判断再写回"复活，进度会从"已完成"倒着走回 `running` 且没有任何
+    /// 生产码里对 sys_task 的批量更新**只有四条咽喉**：`advance_progress_if_open` /
+    /// `settle_if_open`（创建方的两条）、`settle_stale_open_tasks`（b418：创建方消失后
+    /// 的唯一收敛通道）与 `cancel_if_pending`（b640：仅 pending → cancelled 的 CAS）。
+    /// 四者必须共用 `Status.is_in(` 谓词（单元素 `["pending"]` 即精确原子 CAS）。新增第五条
+    /// 不带谓词的写路径 ⇒ "读出来判断再写回"复活，进度会从"已完成"倒着走回 `running` 且没有任何
     /// 错误（b144 A5 立案的原形状），或终态被回收器改写。
     #[test]
     fn every_task_bulk_update_carries_the_open_status_predicate() {

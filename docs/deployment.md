@@ -258,6 +258,61 @@ export_logs = true
 未启用或非法配置不会写入任何占位导出；采集侧需部署支持 OTLP/HTTP JSON 的 Collector/APM（如
 OpenTelemetry Collector 的 `otlphttp` receiver、Jaeger/Tempo、Prometheus OTLP receiver 等）。
 
+### 4.1.2 国密与全链路加密（b647）
+
+后端进程只监听 HTTP，TLS/TLCP 由前端 Nginx、Ingress 或国密网关终止。本批提供**应用层国密算法敏捷**
+（SM4-GCM + PBKDF2-HMAC-SM3）、**入站 HTTPS 强约束**与**国密备份格式**，不内置 TLCP/SM2 证书握手；
+需要 TLCP 时由外部国密网关/支持国密双证书的 Nginx（如 Tongsuo）终止协议，再按可信反代链路转发给后端。
+
+```toml
+[security]
+encryption_algorithm = "aes256gcm"  # 默认；sm4gcm = 国密 SM4-GCM + PBKDF2-HMAC-SM3
+require_https = false               # 默认；true 时除 /health /ready 外须可信反代 https
+```
+
+| 环境变量 | 说明 |
+|---------|------|
+| `ENCRYPTION_ALGORITHM` | 覆盖 `[security].encryption_algorithm`，仅接受 `aes256gcm` / `sm4gcm`（大小写与首尾空白不敏感，非法启动期拒绝） |
+| `REQUIRE_HTTPS` | 覆盖 `[security].require_https`；true 必须同时配置 `TRUSTED_PROXIES` / `[server].trusted_proxies` |
+| `BACKUP_ENCRYPTION` | 覆盖 `[backup].encryption`，`off` / `aes256gcm` / `sm4gcm` |
+| `BACKUP_ENCRYPTION_KEY` / `BACKUP_ENCRYPTION_KEY_PREVIOUS` | 备份加密主密钥与轮换旧密钥（开启加密时主密钥 ≥32 随机字符且过弱密钥校验） |
+
+**数据加密与迁移口径**：
+
+- 默认 `aes256gcm` 与存量部署逐字节兼容：配置/敏感列信封 `enc3:k1:...`、备份魔数 `SBEN1`。
+- 显式切换 `sm4gcm` 后新写入配置/敏感列（`EncryptedString`、`sys_config` 密封键、TOTP 密钥等）使用
+  `enc4:k1:<base64(salt16||nonce12||SM4-GCM ct+tag)>`（KDF=PBKDF2-HMAC-SM3 5 万次），备份产物使用
+  `SBEN2`；读侧按前缀/魔数自动分派 AES 与国密，存量 `enc:`/`enc2:`/`enc3:`、`enc3:k0`、`SBEN1`
+  在迁移前仍可读。启动回填会按当前算法把存量信封统一重写为 `enc3:k1` 或 `enc4:k1`；支持 AES↔SM4
+  双向切换（旧数据自动解密并重写），不需要数据库迁移脚本。
+- `sm4gcm` 必须配置强 `CONFIG_ENC_KEY`；轮换期用 `CONFIG_ENC_KEY_PREVIOUS` 解密旧信封并在启动回填迁移，
+  确认日志无回填失败后再清空旧密钥。备份密钥独立轮换（`BACKUP_ENCRYPTION_KEY_PREVIOUS`），旧备份不会
+  自动重写，退役旧密钥前需确认旧备份已重生成/归档。
+- 加密算法与备份加密取值非法、弱/占位密钥、开启 sm4gcm 缺主密钥、`require_https=true` 但
+  `trusted_proxies` 为空时均**启动期拒绝**（fail-closed），不静默回落 AES 或明文。
+
+**入站 HTTPS 强约束**：`require_https=true` 时，`/health`、`/ready` 探活豁免；其余请求必须来自
+`[server].trusted_proxies` 指定的对端 IP 且 `X-Forwarded-Proto: https`（多段头取紧邻可信代理的末段），
+否则返回 403 `error.security.https_required`（按 `Accept-Language` 本地化），响应带 HSTS 与
+`Connection: close`，且不进入业务监控/操作日志。反代必须用**自身终止的协议**覆盖写入
+`X-Forwarded-Proto $scheme`，不可透传客户端原值；前端 Nginx 的 `/prod-api/`、`/oauth2/`、`/ws`、
+`/uploads/`、`/health`、`/swagger-ui` 均已接线该头。后端端口应仅对可信反代网络开放，应用层只校验
+可信对端 + 转发协议头，不替代网络隔离。
+
+**部署矩阵**：
+
+| 场景 | 入口协议 | `[security]` | 入口要求 |
+|------|---------|--------------|---------|
+| 本地开发 / 内网 HTTP | HTTP | 默认 `aes256gcm` + `require_https=false` | 存量行为不变 |
+| 标准 HTTPS | 入口 Nginx/Ingress 终止 TLS | `aes256gcm`（或 `sm4gcm`）+ `require_https=true` | `trusted_proxies` 覆盖反代网段；反代覆写 `X-Forwarded-Proto: https`；后端端口不直连公网 |
+| 国密 TLCP / SM2 双证书 | 外部国密网关或 Tongsuo Nginx 终止 TLCP | `sm4gcm` + `require_https=true` | 证书、双证书握手、密码套件与国密合规由国密网关承担；网关到后端写入可信对端与 `X-Forwarded-Proto: https`；应用内不伪装 TLCP 握手 |
+| 任意外部扫描/直连后端 HTTP | 直连后端 | `require_https=true` | 非可信对端或无 `X-Forwarded-Proto=https` 返回 403（探活除外） |
+
+**边界说明**：应用内 SM4-GCM/SM3 为纯 Rust 算法实现（不引入 OpenSSL/Tongsuo 原生依赖，不改变既有
+rustls 出站链），不等同于商用密码产品认证；正式等保/密评所需的国密 TLS（TLCP）、SM2 证书体系与硬件
+密钥管理（KMS/HSM）应部署在外部国密网关/KMS。Redis TLS、数据库 TLS、S3 出站 TLS 与硬件 KMS 未在本批
+改动范围，按基础设施既有 TLS 配置执行。
+
 编辑 `config/config.toml`：
 
 ```toml

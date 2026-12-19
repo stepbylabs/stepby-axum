@@ -312,15 +312,28 @@ file_retention_days = 30
 
 [backup]
 # 备份 at-rest 加密（b395 能力位；整段缺省 = off，与存量部署零行为差异）
-# encryption = "off"    # off（默认，dump 明文落盘）| aes256gcm（AES-256-GCM 整块加密）
+# encryption = "off"    # off（默认，dump 明文落盘）| aes256gcm（SBEN1）| sm4gcm（国密 SM4-GCM，SBEN2；b647）
 # encryption_key = ""   # 加密开启时必填：≥32 随机字符（与 CONFIG_ENC_KEY 同强度标准，弱/占位密钥启动期拒绝）
 # encryption_key_previous = ""  # 轮换过渡期旧密钥（可选）：换 key 后配置旧值，存量旧密钥备份仍可恢复；迁移完成后清空
+# b647：容器/零配置形态可用环境变量 BACKUP_ENCRYPTION / BACKUP_ENCRYPTION_KEY / BACKUP_ENCRYPTION_KEY_PREVIOUS 覆盖
 # 租户数据包（backup_type = tenant_export）自动保留份数（b420）。
 #   0 = 不自动清理（默认，与改造前完全一致）；>0 = 每次导出成功后 + 每日 03:00 清理任务
 #   各保留最近 N 份成功数据包（文件 + 日志行一起删，走与手动删除相同的路径校验）。
 #   整库备份的份数轮转（manual/auto，固定保留最近 10 份）是**另一个池**，不受本项影响。
 #   数据包是合规留档，删不删由部署方决定——所以给配置而不改默认。
 # tenant_export_retain_count = 0
+
+[security]
+# 安全合规（b647）：以下均为默认值，存量部署零行为变化。
+# 应用层 at-rest 数据加密算法：aes256gcm（默认，enc3 信封 + SBEN1 备份）|
+#   sm4gcm（国密 SM4-GCM + PBKDF2-HMAC-SM3，新写入 enc4 信封 + SBEN2 备份；
+#   启动回填自动把存量 enc:/enc2:/enc3: 解密后重写为 enc4:k1，可随时切回 aes256gcm）。
+#   非法取值启动期拒绝（不静默回落 AES）；sm4gcm 必须同时配置强 CONFIG_ENC_KEY（≥32 字符）。
+# encryption_algorithm = "aes256gcm"
+# 入站 HTTPS 强约束：false（默认，兼容本地 HTTP 开发）| true（除 /health、/ready 探活外，
+#   仅放行来自 [server].trusted_proxies 且 X-Forwarded-Proto=https 的请求；直连 HTTP 返回 403）。
+#   本进程只监听 HTTP（TLS/TLCP 由反代/国密网关终止），开启时必须配置 trusted_proxies。
+# require_https = false
 
 [recycle]
 # 回收站与软删行保留策略（b434）。**整段缺省 = auto_purge_mode = "off"，一行都不删**，

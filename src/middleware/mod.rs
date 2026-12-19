@@ -5,6 +5,8 @@ pub mod auth;
 pub mod export_gate;
 /// 提取器拒绝的统一错误契约（b143）：Query/Path/Json/Form/Multipart/413/415 → JSON
 pub mod extractor_contract;
+/// 入站 HTTPS 强约束（b647，`[security].require_https`）
+pub mod https_enforcement;
 pub mod idempotency;
 pub mod locale;
 pub mod op_recording;
@@ -29,6 +31,9 @@ pub mod uri_limit;
 pub use ak_sign::{AkIdentity, ak_protected_routes, ak_sign_middleware};
 pub use auth::{Operator, auth_middleware};
 pub use export_gate::export_gate_middleware;
+pub use https_enforcement::{
+    HTTPS_EXEMPT_PATHS, HttpsGuardConfig, https_enforcement_middleware, is_secure_request,
+};
 pub use idempotency::idempotency_middleware;
 pub use locale::{locale_middleware, negotiate};
 pub use oper_log::{TargetTenant, oper_log_middleware};

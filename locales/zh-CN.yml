@@ -15,6 +15,8 @@ error:
   fieldperm:
     disabled: 字段级权限功能未开启（平台开关或租户套餐能力位未启用）
     table_not_allowed: 业务表不在字段级权限白名单内
+  security:
+    https_required: 本服务已启用全链路 HTTPS，请使用 https:// 访问
   common:
     success: 操作成功
     not_found: 数据不存在

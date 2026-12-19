@@ -4,6 +4,7 @@ pub mod captcha;
 pub mod cookie;
 pub mod crypto;
 pub mod dns_txt;
+pub mod gm;
 pub mod ip;
 pub mod ip_location;
 pub mod masking;

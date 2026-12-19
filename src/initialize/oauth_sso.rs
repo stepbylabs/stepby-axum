@@ -716,7 +716,9 @@ pub(crate) async fn ensure_runtime_secrets_encrypted(db: &DatabaseConnection, en
     }
     if reencrypted_total > 0 {
         tracing::info!(
-            "G-14 密钥轮换/格式迁移：存量信封已以当前密钥重写为 enc3:k1 共 {reencrypted_total} 条"
+            "G-14/b647 密钥轮换/格式迁移：存量信封已以当前算法/密钥重写为 {}{} 共 {reencrypted_total} 条",
+            crate::utils::crypto::runtime_encryption_algorithm().envelope_prefix(),
+            crate::utils::crypto::CURRENT_KEY_ID
         );
     }
 }
@@ -920,7 +922,9 @@ pub(crate) async fn rewrap_totp_enabled_secrets(store: &dyn SharedStore, enc_key
     }
     if reencrypted > 0 {
         tracing::info!(
-            "G-14 密钥轮换/格式迁移：Redis TOTP 启用密钥已重写为 enc3:k1 共 {reencrypted} 条"
+            "G-14/b647 密钥轮换/格式迁移：Redis TOTP 启用密钥已重写为 {}{} 共 {reencrypted} 条",
+            crate::utils::crypto::runtime_encryption_algorithm().envelope_prefix(),
+            crate::utils::crypto::CURRENT_KEY_ID
         );
     }
 }

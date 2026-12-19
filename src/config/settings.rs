@@ -73,6 +73,10 @@ pub struct Settings {
     /// 备份配置（b395：at-rest 加密能力位，默认关）
     #[serde(default)]
     pub backup: BackupConfig,
+    /// 安全合规配置（b647，`[security]` 段）：数据加密算法与 HTTPS 强约束。
+    /// 默认值与改造前行为逐字节等价（AES-256-GCM、不强制 HTTPS）。
+    #[serde(default)]
+    pub security: SecurityConfig,
     /// 个人访问令牌（PAT）配置（Tier-S #3）
     #[serde(default)]
     pub pat: PatConfig,
@@ -204,6 +208,7 @@ impl fmt::Debug for Settings {
             .field("monitor", &self.monitor)
             .field("sys_log", &self.sys_log)
             .field("recycle", &self.recycle)
+            .field("security", &self.security)
             .field("pat", &self.pat)
             .field("sso", &self.sso)
             .field("flow", &self.flow)
@@ -2155,6 +2160,44 @@ fn default_backup_encryption_mode() -> String {
     "off".to_string()
 }
 
+fn default_encryption_algorithm() -> String {
+    "aes256gcm".to_string()
+}
+
+/// 安全合规配置（b647，`[security]` 段）。
+///
+/// - `encryption_algorithm`：应用层 at-rest 数据加密算法。
+///   - `aes256gcm`（默认）：`enc3:k1` 信封 / `SBEN1` 备份，兼容现状；
+///   - `sm4gcm`：国密 SM4-GCM + PBKDF2-HMAC-SM3，新写入 `enc4:k1` 信封 / `SBEN2` 备份；
+///     启动回填（v5-E6）自动把存量 `enc:`/`enc2:`/`enc3:`（含 k0 旧密钥信封）解密后
+///     重写为 `enc4:k1`；原 AES 存量在迁移前仍可读（按前缀自动选算法）。
+///   - 非法取值在启动期由 `validate_secrets` 拒绝，不静默回落默认算法。
+/// - `require_https`：是否强制入站请求走 HTTPS。
+///   - 默认 `false`（兼容本地 HTTP 开发）；
+///   - `true` 时除 `/health`、`/ready` 探活端点外，仅放行**来自
+///     `[server].trusted_proxies` 且 `X-Forwarded-Proto: https`** 的请求；
+///     直连 HTTP 或伪造头的不可信来源返回 403（`error.security.https_required`）。
+///   - 本进程仅监听 HTTP（TLS 由反向代理/国密网关终止），因此开启时
+///     `trusted_proxies` 不能为空，否则启动即拒绝（fail-closed）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct SecurityConfig {
+    /// 数据加密算法：`aes256gcm`（默认）| `sm4gcm`
+    #[serde(default = "default_encryption_algorithm")]
+    pub encryption_algorithm: String,
+    /// 是否强制入站 HTTPS（依赖可信反代的 `X-Forwarded-Proto: https`）
+    #[serde(default)]
+    pub require_https: bool,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            encryption_algorithm: default_encryption_algorithm(),
+            require_https: false,
+        }
+    }
+}
+
 /// 备份 at-rest 加密模式（b478）。
 ///
 /// ## 为什么要把裸字符串比较收敛成枚举
@@ -2180,6 +2223,8 @@ pub enum BackupEncryption {
     Off,
     /// AES-256-GCM 整块加密（SBEN1 自描述格式）
     Aes256Gcm,
+    /// 国密 SM4-GCM 整块加密（SBEN2 自描述格式，b647）
+    Sm4Gcm,
 }
 
 impl BackupEncryption {
@@ -2188,6 +2233,7 @@ impl BackupEncryption {
         match raw.trim().to_ascii_lowercase().as_str() {
             "off" => Some(Self::Off),
             "aes256gcm" => Some(Self::Aes256Gcm),
+            "sm4gcm" => Some(Self::Sm4Gcm),
             _ => None,
         }
     }
@@ -2197,6 +2243,16 @@ impl BackupEncryption {
         match self {
             Self::Off => "off",
             Self::Aes256Gcm => "aes256gcm",
+            Self::Sm4Gcm => "sm4gcm",
+        }
+    }
+
+    /// 对应的二进制文件加密算法（`Off` 无算法 ⇒ `None`）
+    pub fn crypto_algorithm(self) -> Option<crate::utils::crypto::CryptoAlgorithm> {
+        match self {
+            Self::Off => None,
+            Self::Aes256Gcm => Some(crate::utils::crypto::CryptoAlgorithm::Aes256Gcm),
+            Self::Sm4Gcm => Some(crate::utils::crypto::CryptoAlgorithm::Sm4Gcm),
         }
     }
 }
@@ -3756,9 +3812,35 @@ impl Settings {
         if let Ok(v) = std::env::var("CONFIG_ENC_KEY") {
             self.config_enc_key = v;
         }
-        // G-14：轮换过渡期旧密钥（enc3:k0 解密用，可选）
+        // G-14：轮换过渡期旧密钥（enc3/enc4 k0 解密用，可选）
         if let Ok(v) = std::env::var("CONFIG_ENC_KEY_PREVIOUS") {
             self.config_enc_key_previous = v;
+        }
+        // b647：应用层数据加密算法切换（aes256gcm | sm4gcm），容器形态无需改配置文件
+        if let Ok(v) = std::env::var("ENCRYPTION_ALGORITHM") {
+            let value = v.trim();
+            if !value.is_empty() {
+                self.security.encryption_algorithm = value.to_string();
+            }
+        }
+        // b647：入站 HTTPS 强约束（需同时配置 TRUSTED_PROXIES / [server].trusted_proxies）
+        if let Some(v) = env_bool("REQUIRE_HTTPS") {
+            self.security.require_https = v;
+        }
+        // b647 补口：备份加密此前仅能从 config.toml 配置，容器/零配置形态（from_env_only +
+        // Helm env）无配置文件 ⇒ 备份加密无法开启。补齐与 CONFIG_ENC_KEY 同级的 env 注入通道；
+        // 非法值仍由 validate_secrets 启动期拒绝（fail-closed）。
+        if let Ok(v) = std::env::var("BACKUP_ENCRYPTION") {
+            let value = v.trim();
+            if !value.is_empty() {
+                self.backup.encryption = value.to_string();
+            }
+        }
+        if let Ok(v) = std::env::var("BACKUP_ENCRYPTION_KEY") {
+            self.backup.encryption_key = v;
+        }
+        if let Ok(v) = std::env::var("BACKUP_ENCRYPTION_KEY_PREVIOUS") {
+            self.backup.encryption_key_previous = v;
         }
         // 权限 fail-closed 开关（B3 / W-1）：未映射路由是否默认拒绝
         // PERMISSION_DENY_BY_DEFAULT=true 时，受保护路由中未登记权限映射且不在"仅登录白名单"的
@@ -4021,6 +4103,7 @@ impl Settings {
             sys_log: SysLogConfig::default(),
             recycle: RecycleConfig::default(),
             backup: BackupConfig::default(),
+            security: SecurityConfig::default(),
             features: FeaturesConfig::default(),
             scheduler: SchedulerConfig::default(),
             ui: UiConfig::default(),
@@ -4108,6 +4191,31 @@ impl Settings {
                 "config_version = {} 高于当前程序支持的版本 1：该配置由更新版本的 stepby-axum \
                  生成，请升级程序或按新版 config.toml.example 手工迁移本文件",
                 self.config_version
+            );
+        }
+        // b647：安全合规段的 fail-closed 校验必须前置（配置错了应在启动期暴露，不得运行期静默降级）。
+        // ① encryption_algorithm 非法拼写不得回落默认算法（否则"以为开了 sm4gcm 实际是 AES"）；
+        // ② sm4gcm 必须配置 CONFIG_ENC_KEY（否则 seal_sensitive_value 会按空密钥明文落库）；
+        // ③ require_https 依赖可信反代的 X-Forwarded-Proto（本进程仅监听 HTTP），
+        //    trusted_proxies 为空则没有任何合法请求能通过，启动即拒绝而非整站 403。
+        let Some(enc_alg) =
+            crate::utils::crypto::CryptoAlgorithm::parse(&self.security.encryption_algorithm)
+        else {
+            anyhow::bail!(
+                "[security].encryption_algorithm 取值非法（当前 `{}`）。允许值：`aes256gcm` | `sm4gcm`（大小写与首尾空白不敏感）",
+                self.security.encryption_algorithm
+            );
+        };
+        if enc_alg == crate::utils::crypto::CryptoAlgorithm::Sm4Gcm
+            && self.config_enc_key.trim().is_empty()
+        {
+            anyhow::bail!(
+                "[security].encryption_algorithm=sm4gcm 时必须配置 CONFIG_ENC_KEY（≥32 随机字符），否则敏感值无法信封加密"
+            );
+        }
+        if self.security.require_https && self.server.trusted_proxies.is_empty() {
+            anyhow::bail!(
+                "[security].require_https=true 时必须配置 [server].trusted_proxies（或环境变量 TRUSTED_PROXIES）：本进程仅监听 HTTP，只信任可信反代写入的 X-Forwarded-Proto=https"
             );
         }
         // B10：显式拒绝弱/占位密钥（大小写不敏感 deny-list）——单一判据 is_weak_secret，
@@ -4233,11 +4341,12 @@ impl Settings {
         // ② 读取侧走 `BackupEncryption::parse` 而非裸字符串比较（见该枚举文档）。
         match BackupEncryption::parse(&self.backup.encryption) {
             Some(BackupEncryption::Off) => {}
-            Some(BackupEncryption::Aes256Gcm) => {
+            Some(mode @ (BackupEncryption::Aes256Gcm | BackupEncryption::Sm4Gcm)) => {
                 let key = self.backup.encryption_key.trim();
                 if key.is_empty() {
                     anyhow::bail!(
-                        "备份加密 encryption=aes256gcm 时必须配置 encryption_key（≥32 随机字符）"
+                        "备份加密 encryption={} 时必须配置 encryption_key（≥32 随机字符）",
+                        mode.as_str()
                     );
                 }
                 if is_weak_secret(key) {
@@ -4251,7 +4360,7 @@ impl Settings {
                 }
             }
             None => anyhow::bail!(
-                "[backup].encryption 取值非法（当前 `{}`）。允许值：`off` | `aes256gcm`\
+                "[backup].encryption 取值非法（当前 `{}`）。允许值：`off` | `aes256gcm` | `sm4gcm`\
                  （大小写与首尾空白不敏感）。拒绝启动的理由：非法值会被读取侧当成 off ⇒\
                  整库 dump 明文落盘且无任何告警。",
                 self.backup.encryption
@@ -4704,6 +4813,7 @@ mod tests {
             sys_log: SysLogConfig::default(),
             recycle: RecycleConfig::default(),
             backup: BackupConfig::default(),
+            security: SecurityConfig::default(),
             features: FeaturesConfig::default(),
             scheduler: SchedulerConfig::default(),
             ui: UiConfig::default(),
@@ -5394,6 +5504,7 @@ mod tests {
             sys_log: SysLogConfig::default(),
             recycle: RecycleConfig::default(),
             backup: BackupConfig::default(),
+            security: SecurityConfig::default(),
             features: FeaturesConfig::default(),
             scheduler: SchedulerConfig::default(),
             ui: UiConfig::default(),

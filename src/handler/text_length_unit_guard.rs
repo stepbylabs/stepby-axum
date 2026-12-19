@@ -248,6 +248,36 @@ mod text_length_unit_guard_lock {
             Unit::Bytes,
             "口令强度评分按字节（安全侧不收紧，见 constants 注释）",
         ),
+        // b647 横排补齐：以下四处协议/结构标识由 ASCII 字符集或 XML 字节名构成，字节 == 字符，
+        // 且比较的是协议原始长度而非用户可见文本字数。
+        (
+            "src/common/office_preview.rs",
+            "key",
+            1,
+            Unit::Bytes,
+            "XML QName 原始字节比较：带命名空间前缀 `r:id` 必须比本地名 `id` 字节更长（同 XML 字节名）",
+        ),
+        (
+            "src/observability/trace.rs",
+            "value",
+            1,
+            Unit::Bytes,
+            "W3C traceparent ASCII 头值上限 256 字节（字符集限定为 ASCII，字节 == 字符）",
+        ),
+        (
+            "src/service/download_share_service.rs",
+            "token",
+            1,
+            Unit::Bytes,
+            "签名下载令牌仅含 ASCII（前缀/数字/hex/base64url/点），96 字节上限（字节 == 字符）",
+        ),
+        (
+            "src/service/download_share_service.rs",
+            "share_id",
+            1,
+            Unit::Bytes,
+            "下载分享 id 仅含 ASCII（字母数字），64 字节上限（字节 == 字符）",
+        ),
     ];
 
     fn is_text_receiver(recv: &str) -> bool {

@@ -526,6 +526,10 @@ mod tests {
         // `/common/download/resource` 的**唯一**响应构造点，此前因为只写
         // `download-filename`（没有裸拼 `attachment; filename=`）而从这把锁的视野里漏过，
         // 也正是它漏掉 `Content-Disposition` 长期无人发现的原因。
+        //
+        // b644/b645 后 `handler/sys_user_handler.rs` 的导入模板下载已统一委托
+        // `async_import_service::build_xlsx_download_response`，本文件不再直接构造下载响应，
+        // 活性正控改钉委托后的唯一响应构造点 `async_import_service.rs`。
         for rel in [
             "src/common/excel.rs",
             "src/audit/handler.rs",
@@ -533,7 +537,7 @@ mod tests {
             "src/handler/sys_backup_handler.rs",
             "src/handler/sys_oper_log_handler.rs",
             "src/handler/tool_gen_handler.rs",
-            "src/handler/sys_user_handler.rs",
+            "src/service/async_import_service.rs",
         ] {
             let f = files
                 .iter()

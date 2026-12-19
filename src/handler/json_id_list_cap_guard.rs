@@ -81,6 +81,69 @@ mod json_id_list_cap_guard_lock {
         // 上限判据盯着的 id 数组入口（PG 参数上限 65535 / SQLite 默认 999，超了是驱动层
         // 报错，用户只会看到一句看不懂的 500）。
         ("src/handler/recycle_handler.rs", "RecycleIdBody", "ids"),
+        // b647 横排补齐：导出模板/订阅与筛选方案的「自定义共享 ACL」目标（用户/角色）同为
+        // `Vec<i64>` JSON 数组，均经 `SysUserPrefService::finalize_share_state` 做归属校验、
+        // 去重并卡 `MAX_FILTER_SCHEME_SHARE_TARGETS`（50）；这里登记保证新增共享入口不会绕过上限。
+        (
+            "src/service/export_preset_service.rs",
+            "ExportSubscription",
+            "shared_role_ids",
+        ),
+        (
+            "src/service/export_preset_service.rs",
+            "ExportSubscription",
+            "shared_user_ids",
+        ),
+        (
+            "src/service/export_preset_service.rs",
+            "ExportSubscriptionSaveDto",
+            "shared_role_ids",
+        ),
+        (
+            "src/service/export_preset_service.rs",
+            "ExportSubscriptionSaveDto",
+            "shared_user_ids",
+        ),
+        (
+            "src/service/export_preset_service.rs",
+            "ExportTemplate",
+            "shared_role_ids",
+        ),
+        (
+            "src/service/export_preset_service.rs",
+            "ExportTemplate",
+            "shared_user_ids",
+        ),
+        (
+            "src/service/export_preset_service.rs",
+            "ExportTemplateSaveDto",
+            "shared_role_ids",
+        ),
+        (
+            "src/service/export_preset_service.rs",
+            "ExportTemplateSaveDto",
+            "shared_user_ids",
+        ),
+        (
+            "src/service/sys_user_pref_service.rs",
+            "FilterSchemeSaveDto",
+            "shared_role_ids",
+        ),
+        (
+            "src/service/sys_user_pref_service.rs",
+            "FilterSchemeSaveDto",
+            "shared_user_ids",
+        ),
+        (
+            "src/service/sys_user_pref_service.rs",
+            "SavedFilterScheme",
+            "shared_role_ids",
+        ),
+        (
+            "src/service/sys_user_pref_service.rs",
+            "SavedFilterScheme",
+            "shared_user_ids",
+        ),
     ];
 
     /// 登记表②：消费入口必须自带上限判据 = `(文件, 函数签名片段, 判据字面, 期望次数)`
@@ -131,6 +194,14 @@ mod json_id_list_cap_guard_lock {
             "src/service/data_rule_service.rs",
             "fn validate_dto(",
             "MAX_BATCH_DELETE_SIZE",
+            2,
+        ),
+        // b647：共享 ACL 目标（用户列表 + 角色列表）在唯一咽喉 `finalize_share_state` 校验并卡上限，
+        // 导出模板/订阅与筛选方案共用这一处；比较两处（users / roles）共享同一常量。
+        (
+            "src/service/sys_user_pref_service.rs",
+            "async fn finalize_share_state(",
+            "MAX_FILTER_SCHEME_SHARE_TARGETS",
             2,
         ),
         // b433：回收站的两个写入口各自在**进入服务层之前**过单源上限判据。

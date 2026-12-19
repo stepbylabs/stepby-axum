@@ -345,6 +345,14 @@ mod fail_closed_mod {
                  超时/子进程异常两条分支都 `writer.abort()`；panic 已由 catch_unwind 收敛为\
                  io 错误。给它单独套超时会截断仍然合法的长拷贝（与子进程读取速度耦合）",
             ),
+            (
+                "src/observability/otlp.rs",
+                "run_worker(rx, shutdown_rx, worker_cfg)",
+                "OTLP 后台长驻导出 worker：带 shutdown oneshot 优雅停机（shutdown() 最多等 6 秒\
+                 后 abort），每次 HTTP 导出由 reqwest Client 的 timeout 兜底，循环期间无界等待不存在；\
+                 给整条长驻循环套 spawn_tracked 的固定超时会截断合法的长批次导出，\
+                 且它是 best-effort 旁路，失败不阻塞业务请求",
+            ),
         ];
         let mut violations = Vec::new();
         let mut checked = 0usize;

@@ -98,8 +98,10 @@ pub fn extract_client_ip(
 /// 解析可信代理链路下外部访问协议（`X-Forwarded-Proto`）。
 ///
 /// 仅当 TCP 对端位于 `trusted_proxies` 白名单时才采信该头（与 `extract_client_ip`
-/// 共用同一个代理信任边界）；取逗号链首段并大小写归一，只接受 `http` / `https`，
-/// 空值、未知协议或不可信来源一律回退 `http`，避免将畸形值拼进回调/Issuer URL。
+/// 共用同一个代理信任边界）；多段逗号链取**末段**（紧邻后端、由最近一跳可信代理
+/// 追加的协议值，避免客户端伪造首段 `https` 被链路尾部 `http` 追加后误放行），
+/// 大小写归一且只接受 `http` / `https`，空值、未知协议或不可信来源一律回退 `http`，
+/// 避免将畸形值拼进回调/Issuer URL。
 pub(crate) fn trusted_forwarded_proto(
     headers: &HeaderMap,
     peer_ip: std::net::IpAddr,
@@ -119,7 +121,7 @@ pub(crate) fn trusted_forwarded_proto(
     let joined = proto_lines.join(",");
     joined
         .split(',')
-        .next()
+        .next_back()
         .map(str::trim)
         .and_then(|s| {
             if s.eq_ignore_ascii_case("https") {
@@ -330,8 +332,14 @@ mod tests {
         );
         assert_eq!(
             trusted_forwarded_proto(&headers, trusted_peer, &trusted),
+            "http",
+            "多段链末段为 http 时必须拒绝（客户端伪造首段 https 不得绕过）"
+        );
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("http, HTTPS"));
+        assert_eq!(
+            trusted_forwarded_proto(&headers, trusted_peer, &trusted),
             "https",
-            "可信代理的转发协议取首段并归一为小写"
+            "可信代理在链末追加的 HTTPS 应归一为小写并采信"
         );
 
         headers.insert("x-forwarded-proto", HeaderValue::from_static("ftp"));

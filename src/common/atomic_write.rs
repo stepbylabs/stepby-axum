@@ -602,12 +602,11 @@ mod tests {
     #[test]
     fn async_private_write_has_no_sync_fallback_or_blocking_sleep() {
         let src = include_str!("atomic_write.rs");
-        let start = src
+        let prod = crate::common::prod_scan::cut_at_test_attr(src);
+        let start = prod
             .find("pub async fn write_atomic_private_async")
             .expect("异步入口必须存在");
-        let tail = &src[start..];
-        let end = tail.find("#[cfg(test)]").unwrap_or(tail.len());
-        let body = &tail[..end];
+        let body = &prod[start..];
         assert!(
             !body.contains("write_atomic_sync"),
             "异步私有写不得调用同步实现（Windows 上会阻塞 tokio worker）"

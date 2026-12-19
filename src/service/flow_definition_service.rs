@@ -756,12 +756,9 @@ mod tests {
             !pub_body.contains("old_am.update(&txn)"),
             "禁回退：按主键无条件 update 会覆盖并发发布的 is_latest"
         );
-        let rem_at = src.find("pub async fn remove(").expect("remove 必须存在");
-        let rem_end = src[rem_at..]
-            .find("#[cfg(test)]")
-            .expect("remove 与测试模块边界必须存在")
-            + rem_at;
-        let rem_body = &src[rem_at..rem_end];
+        let prod = crate::common::prod_scan::cut_at_test_attr(src);
+        let rem_at = prod.find("pub async fn remove(").expect("remove 必须存在");
+        let rem_body = &prod[rem_at..];
         assert!(
             rem_body.contains("removed.rows_affected != 1")
                 && rem_body.contains("error.flow.def_not_found"),

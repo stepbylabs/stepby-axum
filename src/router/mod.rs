@@ -419,6 +419,11 @@ pub(crate) fn build_app_with_embedded_mode(state: Arc<AppState>, embedded_mode: 
 
     // `uri_length_guard` 要读 `[server].max_uri_bytes`，而 `state` 下一行就被 `with_state` 消费
     let uri_state = Arc::clone(&state);
+    // b647：入站 HTTPS 强约束配置快照（不把 AppState 当 layer state，便于中间件单测独立构造）
+    let https_guard = Arc::new(crate::middleware::HttpsGuardConfig {
+        require_https: state.config.security.require_https,
+        trusted_proxies: state.config.server.trusted_proxies.clone(),
+    });
     let app = app.with_state(state);
 
     // 叠加全局中间件（顺序：后添加的先执行）
@@ -526,6 +531,14 @@ pub(crate) fn build_app_with_embedded_mode(state: Arc<AppState>, embedded_mode: 
         crate::middleware::uri_limit::uri_length_guard,
     ))
     .layer(axum::middleware::from_fn(monitoring_middleware))
+    // b647 入站 HTTPS 强约束：挂在 locale **之内**（403 文案按协商语言输出）、
+    // monitoring **之外**（被拒的明文请求不进入业务监控/操作日志；避免攻击流量刷爆指标，
+    // 且 TCP 对端 ConnectInfo 仍由 axum serve 注入）；security_headers 在更外层，
+    // 被拒响应同样带 HSTS 等安全头。默认 require_https=false 时本层零开销直通。
+    .layer(axum::middleware::from_fn_with_state(
+        https_guard,
+        crate::middleware::https_enforcement_middleware,
+    ))
     // locale 中间件（T-05）：Accept-Language → 协商 → task-local 注入（包裹全部内层，handler/AppError 均可读）
     .layer(axum::middleware::from_fn(locale_middleware))
     // 安全响应头中间件（最外层，确保所有响应都带安全头）

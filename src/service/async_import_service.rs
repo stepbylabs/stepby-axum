@@ -1042,10 +1042,14 @@ fn build_failure_report_table(
 
     let mut rows = Vec::with_capacity(errors.len());
     for item in errors {
-        let idx = item.row_num.saturating_sub(1) as usize;
+        // 行号是 1-based；row_num=0 视为无对应原始行（走下方空白补齐），不用 saturating_sub 蒙混成第 1 行。
+        let idx = item
+            .row_num
+            .checked_sub(1)
+            .and_then(|n| usize::try_from(n).ok());
         let mut out_row = Vec::with_capacity(col_count + 2);
         out_row.push(item.row_num.to_string());
-        if let Some(raw) = raw_rows.get(idx) {
+        if let Some(raw) = idx.and_then(|i| raw_rows.get(i)) {
             for c in 0..col_count {
                 let header = original_headers.get(c).map(String::as_str).unwrap_or("");
                 let value = raw.get(c).map(String::as_str).unwrap_or("");

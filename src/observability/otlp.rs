@@ -167,7 +167,10 @@ pub(crate) fn notify_log(entry: &ErrorEntry) {
 
 fn enqueue_or_count(tx: &mpsc::Sender<ExportItem>, item: ExportItem, signal: &str) {
     if tx.try_send(item).is_err() {
-        MetricsRegistry::global().record_otlp_export(signal, "dropped");
+        let metrics = MetricsRegistry::global();
+        metrics.record_otlp_export(signal, "dropped");
+        // 统一出站指标（B.4）：OTLP 有独立的按信号桶，同时按组件计入统一出口，供通用看板消费。
+        metrics.record_outbound("otlp", "dropped", 0.0);
     }
 }
 
@@ -900,6 +903,7 @@ async fn post_signal(
     payload: &Value,
     health: &mut SignalHealth,
 ) -> bool {
+    let started = Instant::now();
     let path_suffix = path_suffix.trim_start_matches('/');
     let url = format!("{}/{path_suffix}", cfg.endpoint);
     let result = cfg
@@ -910,9 +914,8 @@ async fn post_signal(
         .json(payload)
         .send()
         .await;
-    match result {
+    let outcome = match result {
         Ok(response) if response.status().is_success() => {
-            cfg.metrics.record_otlp_export(signal, "ok");
             if health.was_failing {
                 health.was_failing = false;
                 tracing::info!(
@@ -922,11 +925,10 @@ async fn post_signal(
                 );
             }
             health.last_error_warn = None;
-            true
+            "ok"
         }
         Ok(response) => {
             let status = response.status().as_u16();
-            cfg.metrics.record_otlp_export(signal, "error");
             health.was_failing = true;
             let now = Instant::now();
             if health
@@ -941,10 +943,9 @@ async fn post_signal(
                     "OTLP 导出返回非 2xx，本批已丢弃（不影响业务；后续周期继续尝试）"
                 );
             }
-            false
+            "error"
         }
         Err(err) => {
-            cfg.metrics.record_otlp_export(signal, "error");
             health.was_failing = true;
             let now = Instant::now();
             if health
@@ -959,9 +960,14 @@ async fn post_signal(
                     "OTLP 导出请求失败，本批已丢弃（不影响业务；后续周期继续尝试）"
                 );
             }
-            false
+            "error"
         }
-    }
+    };
+    cfg.metrics.record_otlp_export(signal, outcome);
+    // 统一出站指标（B.4）：同时按 component=otlp 记一次，通用看板与告警无需了解内部信号分桶。
+    cfg.metrics
+        .record_outbound("otlp", outcome, started.elapsed().as_secs_f64());
+    outcome == "ok"
 }
 
 async fn flush_traces(
@@ -1163,10 +1169,16 @@ pub fn init_from_settings(cfg: &OtlpConfig) -> bool {
     let headers_debug = format!("{:?}", worker_cfg.headers);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let join = tokio::spawn(run_worker(rx, shutdown_rx, worker_cfg));
-    let _ = RUNTIME.set(RuntimeHandles {
-        shutdown: tokio::sync::Mutex::new(Some(shutdown_tx)),
-        join: tokio::sync::Mutex::new(Some(join)),
-    });
+    if RUNTIME
+        .set(RuntimeHandles {
+            shutdown: tokio::sync::Mutex::new(Some(shutdown_tx)),
+            join: tokio::sync::Mutex::new(Some(join)),
+        })
+        .is_err()
+    {
+        // 写入失败说明运行期句柄已被另一初始化占据；按守卫要求不能静默丢弃结局。
+        tracing::warn!("OTLP 运行期句柄已初始化过，忽略重复写入");
+    }
     tracing::info!(
         endpoint = %resolved.endpoint,
         service_name = %resolved.service_name,

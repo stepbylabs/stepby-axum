@@ -1077,7 +1077,9 @@ impl SysBackupService {
         // 用户以为开启了加密，实际拿到明文整库 dump 且无任何日志。
         // 启动期 `validate_secrets` 已会拒绝非法值；这里再兜一层是因为
         // 配置也可能在运行期被热改（`sys_config` 之外的路径），两层缺一不可。
-        match crate::config::settings::BackupEncryption::parse(&self.config.backup.encryption) {
+        let algorithm = match crate::config::settings::BackupEncryption::parse(
+            &self.config.backup.encryption,
+        ) {
             Some(crate::config::settings::BackupEncryption::Off) => {
                 // off：不动文件，返回当前大小
                 let meta = tokio::fs::metadata(file_path).await.map_err(|_| {
@@ -1085,7 +1087,9 @@ impl SysBackupService {
                 })?;
                 return Ok(meta.len() as i64);
             }
-            Some(crate::config::settings::BackupEncryption::Aes256Gcm) => {}
+            Some(mode) => mode.crypto_algorithm().ok_or_else(|| {
+                ServiceError::internal(&crate::tr!("error.backup.encryption_mode_invalid"))
+            })?,
             None => {
                 // 用户要求了加密但取值读不懂 ⇒ 备份失败（不得交付明文）
                 tracing::error!(
@@ -1096,17 +1100,17 @@ impl SysBackupService {
                     "error.backup.encryption_mode_invalid"
                 )));
             }
-        }
+        };
 
         let plaintext = tokio::fs::read(file_path)
             .await
             .map_err(|_| ServiceError::internal(&crate::tr!("error.backup.file_not_found")))?;
         let plaintext_len = plaintext.len() as i64;
         let key = self.config.backup.encryption_key.clone();
-        // b405：明文 buffer move 进去原地加密（加密窗口峰值 1×；旧 encrypt_bytes
-        // 产出第二份密文 Vec，GB 级备份的加密窗口 ≈ 2×——与 b404-3 解密侧对称）
+        // b405/b647：明文 buffer move 进去原地加密（AES 通道峰值 1×；SM4-GCM crate
+        // 返回独立密文 Vec，峰值 2×，由 `[backup].encryption=sm4gcm` 显式选择）。
         let encrypted = tokio::task::spawn_blocking(move || {
-            crate::utils::crypto::encrypt_bytes_in_place(plaintext, &key)
+            crate::utils::crypto::encrypt_bytes_in_place_with_algorithm(plaintext, &key, algorithm)
         })
         .await
         .map_err(|e| ServiceError::internal(&e.to_string()))?
@@ -1123,7 +1127,8 @@ impl SysBackupService {
             .map_err(|e| ServiceError::internal("加密产物替换失败").with_source(e))?;
 
         tracing::info!(
-            "备份产物已加密 (file={}, plaintext_bytes={}, cipher_bytes={})",
+            "备份产物已加密 (algorithm={}, file={}, plaintext_bytes={}, cipher_bytes={})",
+            algorithm.as_str(),
             crate::common::redact::file_name_of(file_path),
             plaintext_len,
             encrypted.len()
@@ -3895,8 +3900,7 @@ mod b581_backup_log_lifecycle_tests {
     #[test]
     fn b581_backup_log_lifecycle_uses_running_state_cas() {
         let src = include_str!("sys_backup_service.rs");
-        let prod_end = src.find("#[cfg(test)]").unwrap_or(src.len());
-        let prod = &src[..prod_end];
+        let prod = crate::common::prod_scan::cut_at_test_attr(src);
         assert!(
             !prod.contains("self.backup_repo.update("),
             "生产段不得再出现整行无条件 update（必须走状态机 CAS）"

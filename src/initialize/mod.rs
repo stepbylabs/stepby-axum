@@ -200,6 +200,19 @@ impl AppInitializer {
         // 且必须排在任何解密调用之前——OnceLock 首写优先，晚注入等于没注入。
         crate::utils::crypto::set_runtime_previous_key(settings.config_enc_key_previous.clone());
 
+        // 1.06 b647：数据加密算法必须早于 4.3 启动回填（ensure_runtime_secrets_encrypted /
+        // rewrap_totp_enabled_secrets 会按当前算法把存量信封重写为 enc3/enc4）；OnceLock
+        // 首写优先，此处未校验异常直接拒绝启动（与 validate_secrets 双保险）。
+        let encryption_algorithm =
+            crate::utils::crypto::CryptoAlgorithm::parse(&settings.security.encryption_algorithm)
+                .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "[security].encryption_algorithm 取值非法：`{}`",
+                    settings.security.encryption_algorithm
+                )
+            })?;
+        crate::utils::crypto::set_runtime_encryption_algorithm(encryption_algorithm);
+
         // 1.1 零配置引导：data 目录自建（SQLite 落盘 / secret.key 引导密钥的宿主目录）。
         // 失败不阻断——SQLite 初始化会再报真实错误；有 config.toml 的存量部署目录已存在（幂等）。
         if let Err(e) = std::fs::create_dir_all("data") {
@@ -214,7 +227,12 @@ impl AppInitializer {
         // 不阻断启动；在日志系统之后初始化，启用日志随启动日志可见）
         let otlp_enabled = crate::observability::otlp::init_from_settings(&settings.monitor.otlp);
 
-        tracing::info!(otlp_enabled, "=== stepby-axum 初始化中 ===");
+        tracing::info!(
+            otlp_enabled,
+            encryption_algorithm = encryption_algorithm.as_str(),
+            require_https = settings.security.require_https,
+            "=== stepby-axum 初始化中 ==="
+        );
 
         // 2.0 配置文件里**未被识别的条目**（段名拼错 = 整段静默回落默认值；b85 项 B 起
         // 还含已知段里拼错的子键 = 该旋钮静默回落默认值）⇒ 启动 WARN。

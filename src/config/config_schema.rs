@@ -127,6 +127,8 @@ pub const KNOWN_CONFIG_PATHS: &[&str] = &[
     "scim.bearer_token",
     "scim.enabled",
     "scim.tenant_id",
+    "security.encryption_algorithm",
+    "security.require_https",
     "server.cors_origins",
     "server.docs_enabled",
     "server.host",
