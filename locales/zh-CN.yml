@@ -330,6 +330,9 @@ error:
     key_retired: 该参数键已退役（无任何运行时消费者），不再支持新建或修改
     tenant_value_required: 租户覆盖参数必须填写参数键值（覆盖为空请提交空串）
     governance_platform_only: 参数治理视图属平台专属，仅平台管理员可查看
+    sealed_key_dedicated: 该参数为信封加密凭据，请通过对应配置页面（AI / 对象存储 / IP 库）修改，不能在参数管理中直接新增或改值
+    masked_value_forbidden: 敏感参数必须填写真实值，不能使用掩码 *** 作为参数键值
+    sensitive_rename_requires_value: 敏感参数改名为非敏感键时必须显式填写新的参数键值，不能沿用掩码或省略值
   dept:
     not_found: 部门不存在
     conflict: 部门已被其他操作修改或删除，请刷新后重试
@@ -421,6 +424,7 @@ error:
     import_parent_not_found: "上级部门路径不存在：%{value}"
     import_protected_record: "系统内置/受保护记录不允许通过导入修改：%{value}"
     import_invalid_data_scope: "「%{field}」数据范围取值非法：%{value}（仅允许 1=全部 / 2=自定义 / 3=本部门 / 4=本部门及以下 / 5=仅本人）"
+    import_invalid_scope: "「%{field}」作用域取值非法：%{value}（仅允许 platform_only / platform_default / tenant_private）"
     import_field_length: "「%{field}」长度必须为 %{min}~%{max} 个字符"
   gen:
     time_format: 时间格式不正确
@@ -969,6 +973,7 @@ msg:
     async_task_dict_data: "字典数据导入"
     async_task_dept: "部门数据导入"
     async_task_role: "角色数据导入"
+    async_task_config: "参数配置导入"
     async_result: "成功导入 %{success} 条，失败 %{failed} 行"
   export:
     progress: "导出 %{count} 条"
@@ -1056,6 +1061,7 @@ excel:
     post_import: 岗位导入
     dept_import: 部门导入
     role_import: 角色导入
+    config_import: 参数配置导入
     dict_type_import: 字典类型导入
     dict_data_import: 字典数据导入
     import_failures: 导入失败行

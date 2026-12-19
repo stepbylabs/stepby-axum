@@ -330,6 +330,24 @@ pub const SIDE_THEME_LEGACY_VALUE: &str = "theme-dark";
 /// 不变式里已经付出过一次代价）。
 pub const RETIRED_CONFIG_KEYS: &[&str] = &["sys.index.skinName", "sys.login.background"];
 
+/// **信封密文落库**的敏感配置键（b639 单一事实源）。
+///
+/// 这些键的值由专属服务以标准信封（`enc3:`）加密后写入 `sys_config.config_value`，
+/// 读取时 unseal；通用参数管理/异步导入若写入明文会直接破坏密文结构，使对应功能
+/// 在下次读取时报解密失败或把明文当密文。启动迁移 `rewrap_secret_column`、
+/// 参数新增/编辑闸与配置导入预检都消费本清单，禁止再各写一份本地数组。
+pub const SEALED_CONFIG_KEYS: &[&str] = &[
+    "sys.ai.api_key",
+    "sys.upload.s3.secret_key",
+    "ip_location.maxmind_account_id",
+    "ip_location.maxmind_license_key",
+];
+
+/// 该键是否由信封密文落库（通用配置面不得直接写入明文值）。
+pub fn is_sealed_config_key(key: &str) -> bool {
+    SEALED_CONFIG_KEYS.contains(&key)
+}
+
 /// **参数项注册表**（按 key 字典序）。
 ///
 /// 定位：`sys_config` 治理列的 **seed 单一事实源**。运行期真相仍在 DB 行

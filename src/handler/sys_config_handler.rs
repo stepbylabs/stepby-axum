@@ -49,15 +49,11 @@ pub async fn list(
         .get_config_page(query, Some(operator.tenant_id()))
         .await?;
     // b349：敏感值掩码（与详情端点 `configKey/{key}` 同一 `is_sensitive_key` 判定）——
-    // 此前列表 JSON 明文直出，详情 *** 而列表明文 = 同一操作者两面口径自相矛盾
+    // 此前列表 JSON 明文直出，详情 *** 而列表明文 = 同一操作者两面口径自相矛盾；
+    // b639：列表/详情/导出统一走 `mask_sensitive_model` 单一出口，详情此前漏掩码一并收口。
     let rows: Vec<SysConfigModel> = rows
         .into_iter()
-        .map(|mut r| {
-            if SysConfigService::is_sensitive_key(&r.config_key) {
-                r.config_value = Some("***".to_string());
-            }
-            r
-        })
+        .map(SysConfigService::mask_sensitive_model)
         .collect();
     Ok(TableDataInfo::new(total, rows))
 }
@@ -147,7 +143,11 @@ pub async fn get_info(
         .config_service
         .get_config_by_id(config_id, Some(operator.tenant_id()))
         .await?;
-    Ok(AjaxResult::success(model))
+    // b639：详情与列表/导出共用同一敏感掩码出口（此前详情返回明文/密文，掩码只剩列表装饰）；
+    // 编辑表单回显 `***` 后提交由 edit_config 按"掩码=不改值"处理，不会覆盖真实值。
+    Ok(AjaxResult::success(SysConfigService::mask_sensitive_model(
+        model,
+    )))
 }
 
 /// POST /system/config
@@ -303,10 +303,15 @@ pub async fn export(
     LenientForm(query): LenientForm<ConfigQueryDto>,
 ) -> Result<Response, AppError> {
     // 治理视图（§27.8）：平台操作者全量导出；租户导出生效视图（绝不导出 platform_only）
-    let rows = state
+    // b639：敏感值/信封密文键与列表/详情共用同一 `mask_sensitive_model` 出口，
+    // 不再在导出行内联一份掩码判据（此前三处判据各自维护）。
+    let rows: Vec<SysConfigModel> = state
         .config_service
         .export_configs(query, Some(operator.tenant_id()))
-        .await?;
+        .await?
+        .into_iter()
+        .map(SysConfigService::mask_sensitive_model)
+        .collect();
 
     let columns = [
         ExcelColumn {
@@ -329,14 +334,9 @@ pub async fn export(
         ExcelColumn {
             key: "configValue",
             header: ("参数键值", "Config Value"),
-            // b349：敏感键掩码（与详情/列表同一 `is_sensitive_key` 判定）——
-            // 此前详情 *** 而导出 Excel 明文，密钥明文随可下载文件离开服务器
+            // b349/b639：rows 已由 `mask_sensitive_model` 统一掩码，这里只负责取值。
             getter: |r: &SysConfigModel| {
-                if SysConfigService::is_sensitive_key(&r.config_key) {
-                    CellValue::Text("***".into())
-                } else {
-                    CellValue::Text(r.config_value.clone().unwrap_or_default().into())
-                }
+                CellValue::Text(r.config_value.clone().unwrap_or_default().into())
             },
         },
         ExcelColumn {
@@ -499,13 +499,32 @@ mod b442_config_governance_columns {
         assert!(body.contains("export_to_excel"), "函数体解析没覆盖导出调用");
     }
 
-    /// 安全：敏感键掩码必须还在（b349）—— 加列不得把这条挤掉。
+    /// 安全：敏感值掩码必须还在（b349/b639）—— 加列不得把这条挤掉，且导出与列表/详情共用单一掩码出口。
     #[test]
     fn sensitive_values_stay_masked_after_adding_columns() {
         let body = fn_body(SRC, "export");
         assert!(
-            body.contains("is_sensitive_key") && body.contains(r#""***""#),
-            "参数导出的敏感键掩码被删了：密钥会以明文随可下载文件离开服务器（b349 回归）"
+            body.contains("mask_sensitive_model"),
+            "参数导出必须复用 mask_sensitive_model 统一掩码出口（b349/b639 回归）"
+        );
+    }
+
+    /// b639：详情端点此前返回明文/密文，与列表/导出掩码口径分裂；必须走同一掩码出口。
+    #[test]
+    fn config_detail_uses_shared_sensitive_mask() {
+        let body = fn_body(SRC, "get_info");
+        assert!(
+            body.contains("mask_sensitive_model"),
+            "参数详情端点必须与列表/导出共用 mask_sensitive_model 掩码出口"
+        );
+        assert!(
+            body.contains("is_sensitive_key") || body.contains("mask_sensitive_model"),
+            "详情掩码必须以敏感键判据为准"
+        );
+        let list_body = fn_body(SRC, "list");
+        assert!(
+            list_body.contains("mask_sensitive_model"),
+            "参数列表也必须复用同一掩码出口，避免两处各写一套"
         );
     }
 }

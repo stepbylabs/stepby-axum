@@ -30,6 +30,7 @@ use sea_orm::{
     TransactionTrait,
 };
 use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use utoipa::{IntoParams, ToSchema};
 
@@ -42,9 +43,13 @@ use crate::entity::sys_config::{
     Model as SysConfigModel,
 };
 use crate::repository::sys_config::SysConfigRepository;
+use crate::service::import_parse::{ImportErrorItem, ImportPrecheckVo, ImportResultVo};
 use crate::shared_store::SharedStore;
 
 // ==================== 治理常量（§27.8 硬规则① / ③，单一事实源）====================
+
+/// 敏感参数响应/导入回显掩码统一哨兵（b639）。
+const CONFIG_MASK_SENTINEL: &str = "***";
 
 /// `platform_only`（平台安全项）config key 集合——**注册表锁死，界面不允许下放**。
 ///
@@ -747,9 +752,9 @@ impl SysConfigService {
         let masked = match tenant_id.filter(|t| *t != 0) {
             Some(_) => {
                 model.tenant_id == 0 && model.visible_to_tenant.as_deref() != Some("1")
-                    || Self::is_sensitive_key(config_key)
+                    || Self::is_masked_key(config_key)
             }
-            None => Self::is_sensitive_key(config_key),
+            None => Self::is_masked_key(config_key),
         };
         if masked {
             Ok("***".to_string())
@@ -781,6 +786,24 @@ impl SysConfigService {
             || lower.contains("口令")
     }
 
+    /// 响应/读取面统一掩码判据（b639）：敏感命名启发式 + 信封密文键清单。
+    ///
+    /// 信封密文键的两个 maxmind 键名不含敏感子串，仅靠启发式会以密文原文出现在
+    /// 列表/详情/导出里；统一收口到本函数，避免三处各写一套判据再次分叉。
+    pub(crate) fn is_masked_key(key: &str) -> bool {
+        Self::is_sensitive_key(key) || governance::is_sealed_config_key(key)
+    }
+
+    /// 响应面敏感值统一掩码（b639）：列表/详情/导出共用同一出口与同一判据。
+    /// 此前列表/导出已掩码而详情明文返回，同一操作者两个端点口径分裂；详情改走本函数后
+    /// 编辑表单回显 `***`，提交时由 edit_config 按"掩码=不改值"处理，不会覆盖真实密钥。
+    pub(crate) fn mask_sensitive_model(mut row: SysConfigModel) -> SysConfigModel {
+        if Self::is_masked_key(&row.config_key) {
+            row.config_value = Some(CONFIG_MASK_SENTINEL.to_string());
+        }
+        row
+    }
+
     /// 新增参数配置（写治理，§27.8）
     ///
     /// - **平台操作者（operator_tid=0）**：全权，可管理治理列（`scope`/`editable`/`visible`）；
@@ -806,6 +829,22 @@ impl SysConfigService {
 
         // 批八十六 N-1/N-2：退役键不得新建、带值域键的取值必须命中集合
         Self::ensure_value_writable(&dto.config_key, dto.config_value.as_deref())?;
+
+        // b639：信封密文凭据只能由专属配置页（AI / OSS / IP 库）加解密写入；
+        // 通用参数管理直接写明文会破坏密文结构，显式拒绝并指路。
+        if governance::is_sealed_config_key(&dto.config_key) {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.config.sealed_key_dedicated"
+            )));
+        }
+        // b639：敏感键新增必须给真实值；列表/导出/详情回显的 `***` 是掩码不是字面值。
+        if Self::is_sensitive_key(&dto.config_key)
+            && dto.config_value.as_deref() == Some(CONFIG_MASK_SENTINEL)
+        {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.config.masked_value_forbidden"
+            )));
+        }
 
         // b349：租户覆盖行必须带值——config_value=None 落库的覆盖行在读取侧
         // 是"行存在但值 NULL"，若不拒绝会把"显式覆盖为空"与"未覆盖"两类状态
@@ -961,8 +1000,61 @@ impl SysConfigService {
             )));
         }
 
-        // config_key 变更时校验唯一性（排除自身，限于同一租户层）
+        // b639：信封密文凭据保护——不得改名进出该集合，也不得把密文改成其它值；
+        // 仅允许元数据（名称/排序/备注/治理列）修改，值可用 None/`***`/原密文表示不动。
         let old_key = existing.config_key.clone();
+        let sealed_existing = governance::is_sealed_config_key(&old_key);
+        let sealed_target = governance::is_sealed_config_key(&dto.config_key);
+        if sealed_existing || sealed_target {
+            if dto.config_key != old_key {
+                return Err(ServiceError::bad_request(&crate::tr!(
+                    "error.config.sealed_key_dedicated"
+                )));
+            }
+            let incoming = dto.config_value.as_deref();
+            let unchanged = incoming.is_none()
+                || incoming == Some(CONFIG_MASK_SENTINEL)
+                || incoming == existing.config_value.as_deref();
+            if !unchanged {
+                return Err(ServiceError::bad_request(&crate::tr!(
+                    "error.config.sealed_key_dedicated"
+                )));
+            }
+            if incoming == Some(CONFIG_MASK_SENTINEL) {
+                dto.config_value = None;
+            }
+        } else {
+            let old_sensitive = Self::is_sensitive_key(&old_key);
+            let new_sensitive = Self::is_sensitive_key(&dto.config_key);
+            if dto.config_value.as_deref() == Some(CONFIG_MASK_SENTINEL) {
+                // 敏感键编辑回显 `***` = 不改值（部分更新语义）；非敏感键的 `***` 仍是普通字面值。
+                if old_sensitive {
+                    // 敏感键改名为非敏感键时沿用掩码 = 把原密文/明文搬进一个不再掩码的键，
+                    // 列表/详情/导出会直接明文展示（b639 横向排查）。
+                    if !new_sensitive && dto.config_key != old_key {
+                        return Err(ServiceError::bad_request(&crate::tr!(
+                            "error.config.sensitive_rename_requires_value"
+                        )));
+                    }
+                    dto.config_value = None;
+                } else if new_sensitive {
+                    return Err(ServiceError::bad_request(&crate::tr!(
+                        "error.config.masked_value_forbidden"
+                    )));
+                }
+            } else if dto.config_value.is_none()
+                && old_sensitive
+                && !new_sensitive
+                && dto.config_key != old_key
+            {
+                // 省略值 + 改名同样会保留旧敏感值并落入非敏感键，必须在写前拦截。
+                return Err(ServiceError::bad_request(&crate::tr!(
+                    "error.config.sensitive_rename_requires_value"
+                )));
+            }
+        }
+
+        // config_key 变更时校验唯一性（排除自身，限于同一租户层）
         let row_tid = existing.tenant_id;
         if dto.config_key != old_key {
             if operator_tid != 0 {
@@ -1360,6 +1452,391 @@ impl SysConfigService {
         };
         Ok(rows)
     }
+
+    /// 异步导入参数配置（b639）：逐行复用 [`Self::add_config`] / [`Self::edit_config`] 写路径。
+    ///
+    /// 设计取舍：配置表规模小但治理/敏感值/缓存/审计语义最重，重写一套批量事务极易与
+    /// add/edit 漂移；逐行复用保证与页面单条操作**同一写闸、同一治理判定、同一同事务审计、
+    /// 同一精确缓存失效**。行级可预期错误进失败清单，5xx 基础设施错误整任务失败。
+    pub async fn import_configs(
+        &self,
+        xlsx_bytes: &[u8],
+        update_support: bool,
+        operator: &str,
+        operator_user_id: i64,
+        operator_tid: i64,
+    ) -> Result<ImportResultVo, ServiceError> {
+        let raw_rows = crate::common::excel::read_xlsx_rows_limited(
+            xlsx_bytes,
+            crate::common::excel::MAX_IMPORT_ROWS,
+        )
+        .map_err(|e| ServiceError::bad_request(&e.message))?;
+        let (rows, mut error_list) = parse_and_validate_config_import_rows(&raw_rows)
+            .map_err(|msg| ServiceError::bad_request(&msg))?;
+        let valid_rows = dedupe_config_rows(rows, &mut error_list);
+        if valid_rows.is_empty() {
+            error_list.sort_by_key(|e| e.row_num);
+            return Ok(ImportResultVo {
+                success: 0,
+                error_list,
+            });
+        }
+        let existing_rows = self.config_repo.find_all_by_tenant(operator_tid).await?;
+        let existing_by_key: HashMap<String, SysConfigModel> = existing_rows
+            .into_iter()
+            .map(|m| (m.config_key.clone(), m))
+            .collect();
+        let mut success = 0u32;
+        for row in valid_rows {
+            let outcome = match existing_by_key.get(&row.config_key) {
+                Some(existing) => {
+                    if !update_support {
+                        Err(ServiceError::bad_request(&crate::tr!(
+                            "error.task.import_duplicate_record",
+                            field =
+                                crate::service::import_parse::field_label("参数键名", "Config Key"),
+                            value = row.config_key
+                        )))
+                    } else {
+                        self.edit_config(
+                            ConfigEditDto {
+                                config_id: existing.config_id,
+                                config_name: Some(row.config_name),
+                                config_key: row.config_key.clone(),
+                                // 敏感键的 `***` 在 edit_config 内按"不改值"归一，不会覆盖密文/明文。
+                                config_value: Some(row.config_value),
+                                config_type: row.config_type,
+                                scope: row.scope,
+                                tenant_editable: row.tenant_editable,
+                                visible_to_tenant: row.visible_to_tenant,
+                                remark: Some(row.remark.unwrap_or_default()),
+                            },
+                            operator,
+                            operator_tid,
+                            Some(operator_user_id),
+                        )
+                        .await
+                    }
+                }
+                None => {
+                    self.add_config(
+                        ConfigAddDto {
+                            config_name: Some(row.config_name),
+                            config_key: row.config_key.clone(),
+                            config_value: Some(row.config_value),
+                            config_type: row.config_type,
+                            scope: row.scope,
+                            tenant_editable: row.tenant_editable,
+                            visible_to_tenant: row.visible_to_tenant,
+                            remark: row.remark,
+                        },
+                        operator,
+                        operator_tid,
+                        Some(operator_user_id),
+                    )
+                    .await
+                }
+            };
+            match outcome {
+                Ok(_) => success += 1,
+                Err(e) if e.code < 500 => error_list.push(ImportErrorItem {
+                    row_num: row.row_num,
+                    error: e.message,
+                }),
+                Err(e) => return Err(e),
+            }
+        }
+        error_list.sort_by_key(|e| e.row_num);
+        Ok(ImportResultVo {
+            success,
+            error_list,
+        })
+    }
+}
+
+/// 参数导入行（b639）。
+#[derive(Debug, Clone)]
+struct ConfigImportRow {
+    row_num: u32,
+    config_name: String,
+    config_key: String,
+    config_value: String,
+    config_type: Option<String>,
+    scope: Option<String>,
+    tenant_editable: Option<String>,
+    visible_to_tenant: Option<String>,
+    remark: Option<String>,
+}
+
+/// 参数导入表头解析（b639）：中文/英文别名；与导出列名对齐，导出文件去掉主键/时间列可直接导入。
+fn config_import_col(header: &str) -> Option<&'static str> {
+    match header {
+        "参数名称" | "名称" => Some("config_name"),
+        "参数键名" | "键名" | "参数键" => Some("config_key"),
+        "参数键值" | "键值" | "参数值" => Some("config_value"),
+        "系统内置" | "内置" => Some("config_type"),
+        "作用域" | "治理域" => Some("scope"),
+        "租户可见" | "租户可见性" => Some("visible_to_tenant"),
+        "租户可改" | "租户可编辑" => Some("tenant_editable"),
+        "备注" | "说明" => Some("remark"),
+        _ => match header.to_ascii_lowercase().as_str() {
+            "config name" | "config_name" | "configname" | "parameter name" | "name" => {
+                Some("config_name")
+            }
+            "config key" | "config_key" | "configkey" | "parameter key" | "key" => {
+                Some("config_key")
+            }
+            "config value" | "config_value" | "configvalue" | "parameter value" | "value" => {
+                Some("config_value")
+            }
+            "built-in" | "built in" | "config type" | "config_type" | "configtype" => {
+                Some("config_type")
+            }
+            "scope" | "config scope" => Some("scope"),
+            "tenant visible" | "visible_to_tenant" | "visibletotenant" => Some("visible_to_tenant"),
+            "tenant editable" | "tenant_editable" | "tenanteditable" => Some("tenant_editable"),
+            "remark" | "remarks" | "note" => Some("remark"),
+            _ => None,
+        },
+    }
+}
+
+/// 参数导入模板（b639，双语表头 + 示例行）。
+pub fn build_config_import_template(locale_zh: bool) -> Result<Vec<u8>, crate::common::AppError> {
+    use crate::common::excel::{ImportColumn, build_import_template_bytes};
+    let columns = [
+        ImportColumn {
+            header: ("参数名称", "Config Name"),
+            sample: if locale_zh {
+                "示例参数"
+            } else {
+                "Sample Config"
+            },
+            width: 22.0,
+        },
+        ImportColumn {
+            header: ("参数键名", "Config Key"),
+            sample: "b639.sample.key",
+            width: 26.0,
+        },
+        ImportColumn {
+            header: ("参数键值", "Config Value"),
+            sample: "sample-value",
+            width: 24.0,
+        },
+        ImportColumn {
+            header: ("系统内置", "Built-in"),
+            sample: if locale_zh { "否" } else { "N" },
+            width: 10.0,
+        },
+        ImportColumn {
+            header: ("作用域", "Scope"),
+            sample: "platform_only",
+            width: 18.0,
+        },
+        ImportColumn {
+            header: ("租户可见", "Tenant Visible"),
+            sample: if locale_zh { "否" } else { "N" },
+            width: 12.0,
+        },
+        ImportColumn {
+            header: ("租户可改", "Tenant Editable"),
+            sample: if locale_zh { "否" } else { "N" },
+            width: 12.0,
+        },
+        ImportColumn {
+            header: ("备注", "Remark"),
+            sample: if locale_zh {
+                "示例参数"
+            } else {
+                "Sample config"
+            },
+            width: 28.0,
+        },
+    ];
+    build_import_template_bytes(
+        &crate::tr!("excel.sheet.config_import"),
+        &columns,
+        locale_zh,
+    )
+}
+
+fn parse_and_validate_config_import_rows(
+    raw_rows: &[Vec<String>],
+) -> Result<(Vec<ConfigImportRow>, Vec<ImportErrorItem>), String> {
+    let idx = crate::service::import_parse::resolve_headers(
+        raw_rows,
+        config_import_col,
+        &[
+            ("config_name", "参数名称", "Config Name"),
+            ("config_key", "参数键名", "Config Key"),
+            ("config_value", "参数键值", "Config Value"),
+        ],
+    )?;
+    let mut valid = Vec::new();
+    let mut errors = Vec::new();
+    for (i, row) in raw_rows.iter().enumerate().skip(1) {
+        if row
+            .iter()
+            .all(|c| crate::utils::text_norm::trim_identity(c).is_empty())
+        {
+            continue;
+        }
+        let row_num = (i + 1) as u32;
+        match validate_config_import_row(row_num, row, &idx) {
+            Ok(r) => valid.push(r),
+            Err(e) => errors.push(ImportErrorItem { row_num, error: e }),
+        }
+    }
+    Ok((valid, errors))
+}
+
+fn parse_optional_config_flag(
+    raw: Option<String>,
+    field_zh: &'static str,
+    field_en: &'static str,
+) -> Result<Option<String>, String> {
+    let Some(v) = raw else {
+        return Ok(None);
+    };
+    match crate::service::import_parse::normalize_yes_no(&v) {
+        Some("Y") => Ok(Some("1".to_string())),
+        Some("N") => Ok(Some("0".to_string())),
+        _ => Err(crate::tr!(
+            "error.task.import_invalid_flag",
+            field = crate::service::import_parse::field_label(field_zh, field_en)
+        )
+        .to_string()),
+    }
+}
+
+fn validate_config_import_row(
+    row_num: u32,
+    row: &[String],
+    idx: &HashMap<&'static str, usize>,
+) -> Result<ConfigImportRow, String> {
+    use crate::service::import_parse as ip;
+    let config_name = ip::required_text(
+        ip::cell(row, idx.get("config_name").copied()),
+        "参数名称",
+        "Config Name",
+    )?;
+    ip::ensure_chars_range(&config_name, 1, 100, "参数名称", "Config Name")?;
+    let config_key = ip::required_text(
+        ip::cell(row, idx.get("config_key").copied()),
+        "参数键名",
+        "Config Key",
+    )?;
+    ip::ensure_chars_range(&config_key, 1, 100, "参数键名", "Config Key")?;
+    if governance::is_sealed_config_key(&config_key) {
+        return Err(crate::tr!("error.config.sealed_key_dedicated").to_string());
+    }
+    // 参数键值列必填表头但单元格可为空（空串是合法的显式值）；保持原样不做默认值推断。
+    let config_value = ip::cell(row, idx.get("config_value").copied()).unwrap_or_default();
+    ip::ensure_max_chars(&config_value, 255, "参数键值", "Config Value")?;
+    SysConfigService::ensure_value_writable(&config_key, Some(&config_value))
+        .map_err(|e| e.message)?;
+    let config_type = match ip::cell(row, idx.get("config_type").copied()) {
+        None => None,
+        Some(v) => match ip::normalize_yes_no(&v) {
+            Some(n) => Some(n.to_string()),
+            None => {
+                return Err(crate::tr!(
+                    "error.task.import_invalid_flag",
+                    field = ip::field_label("系统内置", "Built-in")
+                )
+                .to_string());
+            }
+        },
+    };
+    let scope = match ip::cell(row, idx.get("scope").copied()) {
+        None => None,
+        Some(v)
+            if matches!(
+                v.as_str(),
+                "platform_only" | "platform_default" | "tenant_private"
+            ) =>
+        {
+            Some(v)
+        }
+        Some(v) => {
+            return Err(crate::tr!(
+                "error.task.import_invalid_scope",
+                field = ip::field_label("作用域", "Scope"),
+                value = v
+            )
+            .to_string());
+        }
+    };
+    let tenant_editable = parse_optional_config_flag(
+        ip::cell(row, idx.get("tenant_editable").copied()),
+        "租户可改",
+        "Tenant Editable",
+    )?;
+    let visible_to_tenant = parse_optional_config_flag(
+        ip::cell(row, idx.get("visible_to_tenant").copied()),
+        "租户可见",
+        "Tenant Visible",
+    )?;
+    let remark = ip::optional_text(ip::cell(row, idx.get("remark").copied()));
+    if let Some(remark) = remark.as_deref() {
+        ip::ensure_max_chars(remark, 500, "备注", "Remark")?;
+    }
+    Ok(ConfigImportRow {
+        row_num,
+        config_name,
+        config_key,
+        config_value,
+        config_type,
+        scope,
+        tenant_editable,
+        visible_to_tenant,
+        remark,
+    })
+}
+
+fn dedupe_config_rows(
+    rows: Vec<ConfigImportRow>,
+    errors: &mut Vec<ImportErrorItem>,
+) -> Vec<ConfigImportRow> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for row in rows {
+        if !seen.insert(row.config_key.clone()) {
+            errors.push(ImportErrorItem {
+                row_num: row.row_num,
+                error: crate::tr!(
+                    "error.task.import_duplicate_in_file",
+                    field = crate::service::import_parse::field_label("参数键名", "Config Key"),
+                    value = row.config_key
+                )
+                .to_string(),
+            });
+        } else {
+            out.push(row);
+        }
+    }
+    out
+}
+
+/// 预检（b639）：解析 + 行级校验（含退役键/值域/信封密文键静态闸）+ 批内 config_key 重复检查（不触库）。
+pub fn precheck_config_import_xlsx(xlsx_bytes: &[u8]) -> Result<ImportPrecheckVo, ServiceError> {
+    let raw_rows = crate::common::excel::read_xlsx_rows_limited(
+        xlsx_bytes,
+        crate::common::excel::MAX_IMPORT_ROWS,
+    )
+    .map_err(|e| ServiceError::bad_request(&e.message))?;
+    let (rows, mut error_list) = parse_and_validate_config_import_rows(&raw_rows)
+        .map_err(|msg| ServiceError::bad_request(&msg))?;
+    let total_rows = (rows.len() + error_list.len()) as u32;
+    let valid_rows = dedupe_config_rows(rows, &mut error_list);
+    error_list.sort_by_key(|e| e.row_num);
+    Ok(ImportPrecheckVo {
+        total_rows,
+        valid_rows: valid_rows.len() as u32,
+        invalid_rows: error_list.len() as u32,
+        error_list,
+    })
 }
 
 #[cfg(test)]
@@ -2319,5 +2796,777 @@ mod tests {
                 .is_none(),
             "删除租户覆盖行必须失效租户层缓存"
         );
+    }
+}
+
+#[cfg(test)]
+mod b639_tests {
+    use super::*;
+    use crate::shared_store::{LocalStore, SharedStore};
+
+    const HEADERS: [&str; 8] = [
+        "参数名称",
+        "参数键名",
+        "参数键值",
+        "系统内置",
+        "作用域",
+        "租户可见",
+        "租户可改",
+        "备注",
+    ];
+
+    fn workbook(rows: &[[&str; 8]]) -> Vec<u8> {
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.set_name("configs").unwrap();
+        for (c, h) in HEADERS.iter().enumerate() {
+            ws.write_string(0, c as u16, *h).unwrap();
+        }
+        for (r, row) in rows.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                ws.write_string((r + 1) as u32, c as u16, *v).unwrap();
+            }
+        }
+        wb.save_to_buffer().unwrap()
+    }
+
+    fn add_platform_dto(key: &str, value: &str) -> ConfigAddDto {
+        ConfigAddDto {
+            config_name: Some(format!("{key} name")),
+            config_key: key.into(),
+            config_value: Some(value.into()),
+            config_type: Some("N".into()),
+            scope: Some("platform_default".into()),
+            tenant_editable: Some("1".into()),
+            visible_to_tenant: Some("1".into()),
+            remark: Some("b639 seed".into()),
+        }
+    }
+
+    #[test]
+    fn config_import_template_and_precheck_contract() {
+        let tpl = build_config_import_template(true).expect("模板应生成");
+        let header = crate::common::excel::read_xlsx_rows_limited(&tpl, 10)
+            .expect("读取模板")
+            .remove(0);
+        assert_eq!(header.len(), 8);
+        assert_eq!(header[1], "参数键名");
+        assert_eq!(header[4], "作用域");
+
+        let long_value = "x".repeat(256);
+        let bytes = workbook(&[
+            [
+                "新参数",
+                "b639.alpha",
+                "v1",
+                "否",
+                "platform_default",
+                "是",
+                "是",
+                "ok",
+            ],
+            [
+                "更新参数",
+                "b639.beta",
+                "v2",
+                "否",
+                "platform_default",
+                "是",
+                "是",
+                "",
+            ],
+            [
+                "重复键",
+                "b639.alpha",
+                "v3",
+                "否",
+                "platform_only",
+                "否",
+                "否",
+                "",
+            ],
+            [
+                "坏作用域",
+                "b639.scope",
+                "v",
+                "否",
+                "public",
+                "否",
+                "否",
+                "",
+            ],
+            [
+                "坏标志",
+                "b639.flag",
+                "v",
+                "否",
+                "platform_only",
+                "maybe",
+                "否",
+                "",
+            ],
+            [
+                "密封键",
+                "sys.ai.api_key",
+                "plain",
+                "否",
+                "platform_only",
+                "否",
+                "否",
+                "",
+            ],
+            [
+                "退役键",
+                "sys.index.skinName",
+                "v",
+                "否",
+                "platform_default",
+                "是",
+                "是",
+                "",
+            ],
+            [
+                "非法值域",
+                "sys.index.sideTheme",
+                "evil",
+                "否",
+                "platform_default",
+                "是",
+                "是",
+                "",
+            ],
+            [
+                "超长值",
+                "b639.long",
+                long_value.as_str(),
+                "否",
+                "platform_only",
+                "否",
+                "否",
+                "",
+            ],
+        ]);
+        let checked = precheck_config_import_xlsx(&bytes).expect("预检应返回行级结果");
+        assert_eq!(checked.total_rows, 9);
+        assert_eq!(checked.valid_rows, 2);
+        assert_eq!(checked.invalid_rows, 7);
+
+        // 导出文件按原列序（多出主键/创建时间列）可回读导入：未知列忽略、表头别名对齐
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let ws = wb.add_worksheet();
+        let export_headers = [
+            "参数主键",
+            "参数名称",
+            "参数键名",
+            "参数键值",
+            "系统内置",
+            "备注",
+            "作用域",
+            "租户可见",
+            "租户可改",
+            "创建时间",
+        ];
+        for (c, h) in export_headers.iter().enumerate() {
+            ws.write_string(0, c as u16, *h).unwrap();
+        }
+        let export_row = [
+            "12",
+            "导出参数",
+            "b639.exported",
+            "v",
+            "否",
+            "r",
+            "platform_default",
+            "是",
+            "是",
+            "2026-12-19 00:00:00",
+        ];
+        for (c, v) in export_row.iter().enumerate() {
+            ws.write_string(1, c as u16, *v).unwrap();
+        }
+        let export_bytes = wb.save_to_buffer().unwrap();
+        let roundtrip = precheck_config_import_xlsx(&export_bytes).expect("导出行可预检");
+        assert_eq!(roundtrip.total_rows, 1);
+        assert_eq!(roundtrip.valid_rows, 1);
+        assert_eq!(roundtrip.invalid_rows, 0);
+        let rows: Vec<u32> = checked.error_list.iter().map(|e| e.row_num).collect();
+        assert_eq!(rows, vec![4, 5, 6, 7, 8, 9, 10]);
+        assert!(checked.error_list[0].error.contains("在文件内重复"));
+        assert!(checked.error_list[1].error.contains("作用域取值非法"));
+        assert!(checked.error_list[2].error.contains("必须为 Y/N"));
+        assert!(checked.error_list[3].error.contains("信封加密凭据"));
+        assert!(checked.error_list[4].error.contains("已退役"));
+        assert!(checked.error_list[5].error.contains("参数值不合法"));
+        assert!(checked.error_list[6].error.contains("长度不能超过"));
+    }
+
+    #[tokio::test]
+    async fn config_import_insert_update_mask_governance_cache_and_audit() {
+        use crate::entity::sys_audit_change::{Column as AuditCol, Entity as AuditEntity};
+        use crate::entity::sys_config::{Column as ConfigCol, Entity as ConfigEntity};
+        use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+        use std::sync::Arc;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移临时库");
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let svc = SysConfigService::new(db.clone(), store.clone());
+        let token = svc
+            .add_config(
+                add_platform_dto("b639.custom.token", "real-secret"),
+                "seed",
+                0,
+                Some(1),
+            )
+            .await
+            .expect("种子敏感键");
+        let plain = svc
+            .add_config(add_platform_dto("b639.plain", "old"), "seed", 0, Some(1))
+            .await
+            .expect("种子普通键");
+        let sealed_before = ConfigEntity::find()
+            .filter(ConfigCol::ConfigKey.eq("sys.ai.api_key"))
+            .one(&db)
+            .await
+            .expect("查密封键")
+            .expect("种子密封键存在")
+            .config_value;
+        store
+            .set_ex(&default_cache_key("b639.imp.new1"), "stale-new", 300)
+            .await
+            .expect("预置新键缓存");
+        store
+            .set_ex(&default_cache_key("b639.plain"), "stale-plain", 300)
+            .await
+            .expect("预置旧键缓存");
+
+        let bytes = workbook(&[
+            [
+                "新参数1",
+                "b639.imp.new1",
+                "new-value",
+                "否",
+                "platform_default",
+                "是",
+                "是",
+                "r1",
+            ],
+            ["新参数2", "b639.imp.new2", "", "", "", "", "", ""],
+            [
+                "敏感改名",
+                "b639.custom.token",
+                "***",
+                "",
+                "",
+                "",
+                "",
+                "masked",
+            ],
+            ["普通更新", "b639.plain", "v2", "", "", "", "", ""],
+            ["密封键", "sys.ai.api_key", "attacker", "", "", "", "", ""],
+        ]);
+        let res = svc
+            .import_configs(&bytes, true, "importer", 77, 0)
+            .await
+            .expect("导入应执行");
+        assert_eq!(res.success, 4, "错误: {:?}", res.error_list);
+        assert_eq!(res.error_list.len(), 1);
+        assert_eq!(res.error_list[0].row_num, 6);
+        assert!(res.error_list[0].error.contains("信封加密凭据"));
+
+        let new1 = svc
+            .config_repo
+            .find_by_tenant_key(0, "b639.imp.new1")
+            .await
+            .expect("查新1")
+            .expect("新1存在");
+        assert_eq!(new1.config_value.as_deref(), Some("new-value"));
+        assert_eq!(new1.scope.as_deref(), Some("platform_default"));
+        assert_eq!(new1.visible_to_tenant.as_deref(), Some("1"));
+        assert_eq!(new1.tenant_editable.as_deref(), Some("1"));
+        assert_eq!(new1.create_by.as_deref(), Some("importer"));
+        let new2 = svc
+            .config_repo
+            .find_by_tenant_key(0, "b639.imp.new2")
+            .await
+            .expect("查新2")
+            .expect("新2存在");
+        assert_eq!(new2.config_value.as_deref(), Some(""));
+        assert_eq!(
+            new2.scope.as_deref(),
+            Some("platform_only"),
+            "缺省作用域必须 fail-closed"
+        );
+        assert_eq!(new2.visible_to_tenant.as_deref(), Some("0"));
+        assert_eq!(new2.tenant_editable.as_deref(), Some("0"));
+
+        let token_after = svc
+            .config_repo
+            .find_by_tenant_key(0, "b639.custom.token")
+            .await
+            .expect("查敏感键")
+            .expect("敏感键存在");
+        assert_eq!(
+            token_after.config_value.as_deref(),
+            Some("real-secret"),
+            "*** 必须不改值"
+        );
+        assert_eq!(token_after.config_name.as_deref(), Some("敏感改名"));
+        assert_eq!(token_after.remark.as_deref(), Some("masked"));
+        assert_eq!(
+            token_after.scope.as_deref(),
+            Some("platform_default"),
+            "空治理列必须保留现值"
+        );
+        let plain_after = svc
+            .config_repo
+            .find_by_tenant_key(0, "b639.plain")
+            .await
+            .expect("查普通键")
+            .expect("普通键存在");
+        assert_eq!(plain_after.config_value.as_deref(), Some("v2"));
+        assert_eq!(plain_after.config_name.as_deref(), Some("普通更新"));
+
+        for key in [
+            "b639.imp.new1",
+            "b639.imp.new2",
+            "b639.custom.token",
+            "b639.plain",
+        ] {
+            assert!(
+                store
+                    .get(&default_cache_key(key))
+                    .await
+                    .expect("读缓存")
+                    .is_none(),
+                "导入写后必须精确失效缓存: {key}"
+            );
+        }
+        // 同事务审计：2 INSERT + 2 UPDATE，操作者为 77
+        for (id, action) in [
+            (new1.config_id, "INSERT"),
+            (new2.config_id, "INSERT"),
+            (token.config_id, "UPDATE"),
+            (plain.config_id, "UPDATE"),
+        ] {
+            let count = AuditEntity::find()
+                .filter(AuditCol::TableName.eq("sys_config"))
+                .filter(AuditCol::RowPk.eq(id.to_string()))
+                .filter(AuditCol::Action.eq(action))
+                .count(&db)
+                .await
+                .expect("统计审计");
+            assert_eq!(count, 1, "行 {id} 必须恰有一条 {action} 审计");
+        }
+        let sealed_after = ConfigEntity::find()
+            .filter(ConfigCol::ConfigKey.eq("sys.ai.api_key"))
+            .filter(ConfigCol::TenantId.eq(0))
+            .one(&db)
+            .await
+            .expect("查密封键")
+            .expect("密封键行保留")
+            .config_value;
+        assert_eq!(sealed_after, sealed_before, "导入不得改动信封密文键值");
+
+        // 无覆盖更新：现有 4 行全部报重复（外加密封键静态错误），零写入
+        let again = svc
+            .import_configs(&bytes, false, "importer", 77, 0)
+            .await
+            .expect("重复导入应返回行级错误");
+        assert_eq!(again.success, 0);
+        assert_eq!(again.error_list.len(), 5);
+        assert!(again.error_list[0].error.contains("未开启覆盖更新"));
+
+        // 新增敏感键用掩码哨兵必须拒绝；非敏感键的 *** 是合法字面值
+        let masked_new = workbook(&[
+            ["新敏感", "b639.new.token", "***", "否", "", "", "", ""],
+            ["普通星号", "b639.plain", "***", "", "", "", "", ""],
+        ]);
+        let res2 = svc
+            .import_configs(&masked_new, true, "importer", 77, 0)
+            .await
+            .expect("掩码新增应返回行级错误");
+        assert_eq!(res2.success, 1, "普通键的 *** 应作为合法字面值写入");
+        assert_eq!(res2.error_list[0].row_num, 2);
+        assert!(res2.error_list[0].error.contains("不能使用掩码"));
+        assert!(
+            svc.config_repo
+                .find_by_tenant_key(0, "b639.new.token")
+                .await
+                .expect("查")
+                .is_none()
+        );
+        assert_eq!(
+            res2.error_list.len(),
+            1,
+            "非敏感键 *** 不应报错: {:?}",
+            res2.error_list
+        );
+        let plain_star = svc
+            .config_repo
+            .find_by_tenant_key(0, "b639.plain")
+            .await
+            .expect("查普通键")
+            .expect("普通键存在");
+        assert_eq!(plain_star.config_value.as_deref(), Some("***"));
+    }
+
+    #[tokio::test]
+    async fn sealed_keys_block_writes_but_allow_metadata_edit_and_detail_mask() {
+        use std::sync::Arc;
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移临时库");
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let svc = SysConfigService::new(db.clone(), store);
+        svc.set_platform_value("sys.ai.api_key", "enc3:k1:cipher")
+            .await
+            .expect("种子密文键");
+        let row = svc
+            .config_repo
+            .find_platform_by_key("sys.ai.api_key")
+            .await
+            .expect("查密文键")
+            .expect("密文键存在");
+        let add_err = svc
+            .add_config(
+                ConfigAddDto {
+                    config_name: Some("x".into()),
+                    config_key: "sys.ai.api_key".into(),
+                    config_value: Some("plain".into()),
+                    config_type: None,
+                    scope: None,
+                    tenant_editable: None,
+                    visible_to_tenant: None,
+                    remark: None,
+                },
+                "admin",
+                0,
+                Some(1),
+            )
+            .await
+            .expect_err("密文键不得通用新增");
+        assert_eq!(add_err.code, 400);
+        assert!(add_err.message.contains("信封加密凭据"));
+
+        let edit_bad = svc
+            .edit_config(
+                ConfigEditDto {
+                    config_id: row.config_id,
+                    config_name: None,
+                    config_key: "sys.ai.api_key".into(),
+                    config_value: Some("plaintext-attacker".into()),
+                    config_type: None,
+                    scope: None,
+                    tenant_editable: None,
+                    visible_to_tenant: None,
+                    remark: None,
+                },
+                "admin",
+                0,
+                Some(1),
+            )
+            .await
+            .expect_err("密文键不得改值");
+        assert!(edit_bad.message.contains("信封加密凭据"));
+        let renamed = svc
+            .edit_config(
+                ConfigEditDto {
+                    config_id: row.config_id,
+                    config_name: None,
+                    config_key: "sys.ai.api_key_renamed".into(),
+                    config_value: None,
+                    config_type: None,
+                    scope: None,
+                    tenant_editable: None,
+                    visible_to_tenant: None,
+                    remark: None,
+                },
+                "admin",
+                0,
+                Some(1),
+            )
+            .await
+            .expect_err("密文键不得改名");
+        assert!(renamed.message.contains("信封加密凭据"));
+        let edited = svc
+            .edit_config(
+                ConfigEditDto {
+                    config_id: row.config_id,
+                    config_name: Some("AI Key 元数据".into()),
+                    config_key: "sys.ai.api_key".into(),
+                    config_value: Some("***".into()),
+                    config_type: None,
+                    scope: None,
+                    tenant_editable: None,
+                    visible_to_tenant: None,
+                    remark: Some("metadata-only".into()),
+                },
+                "admin",
+                0,
+                Some(1),
+            )
+            .await
+            .expect("密文键允许只改元数据");
+        assert_eq!(edited.config_value.as_deref(), Some("enc3:k1:cipher"));
+        assert_eq!(edited.config_name.as_deref(), Some("AI Key 元数据"));
+        assert_eq!(edited.remark.as_deref(), Some("metadata-only"));
+
+        let masked = SysConfigService::mask_sensitive_model(edited.clone());
+        assert_eq!(masked.config_value.as_deref(), Some("***"));
+        let normal = SysConfigService::mask_sensitive_model(SysConfigModel {
+            config_key: "b639.normal".into(),
+            config_value: Some("visible".into()),
+            ..edited.clone()
+        });
+        assert_eq!(normal.config_value.as_deref(), Some("visible"));
+        let maxmind = SysConfigService::mask_sensitive_model(SysConfigModel {
+            config_key: "ip_location.maxmind_account_id".into(),
+            config_value: Some("enc3:k1:abc".into()),
+            ..edited.clone()
+        });
+        assert_eq!(
+            maxmind.config_value.as_deref(),
+            Some("***"),
+            "maxmind 密文键名无敏感子串，也必须按信封密文键清单掩码"
+        );
+
+        let sensitive = svc
+            .add_config(
+                ConfigAddDto {
+                    config_name: Some("敏感".into()),
+                    config_key: "b639.custom.token".into(),
+                    config_value: Some("secret-1".into()),
+                    config_type: Some("N".into()),
+                    scope: Some("platform_only".into()),
+                    tenant_editable: None,
+                    visible_to_tenant: None,
+                    remark: None,
+                },
+                "admin",
+                0,
+                Some(1),
+            )
+            .await
+            .expect("普通敏感键可建");
+        let changed = svc
+            .edit_config(
+                ConfigEditDto {
+                    config_id: sensitive.config_id,
+                    config_name: None,
+                    config_key: "b639.custom.token".into(),
+                    config_value: Some("secret-2".into()),
+                    config_type: None,
+                    scope: None,
+                    tenant_editable: None,
+                    visible_to_tenant: None,
+                    remark: None,
+                },
+                "admin",
+                0,
+                Some(1),
+            )
+            .await
+            .expect("非信封敏感键可改真实值");
+        assert_eq!(changed.config_value.as_deref(), Some("secret-2"));
+        let preserved = svc
+            .edit_config(
+                ConfigEditDto {
+                    config_id: sensitive.config_id,
+                    config_name: None,
+                    config_key: "b639.custom.token".into(),
+                    config_value: Some("***".into()),
+                    config_type: None,
+                    scope: None,
+                    tenant_editable: None,
+                    visible_to_tenant: None,
+                    remark: Some("keep".into()),
+                },
+                "admin",
+                0,
+                Some(1),
+            )
+            .await
+            .expect("*** 回显应保留原值");
+        assert_eq!(preserved.config_value.as_deref(), Some("secret-2"));
+
+        // 敏感 → 非敏感改名：沿用掩码或省略值都会把旧密钥搬进不再掩码的键，必须拒绝
+        for value in [Some(CONFIG_MASK_SENTINEL.to_string()), None] {
+            let err = svc
+                .edit_config(
+                    ConfigEditDto {
+                        config_id: sensitive.config_id,
+                        config_name: None,
+                        config_key: "b639.declassified".into(),
+                        config_value: value,
+                        config_type: None,
+                        scope: None,
+                        tenant_editable: None,
+                        visible_to_tenant: None,
+                        remark: None,
+                    },
+                    "admin",
+                    0,
+                    Some(1),
+                )
+                .await
+                .expect_err("敏感键改名为非敏感键不得沿用掩码/省略值");
+            assert!(
+                err.message.contains("敏感参数改名"),
+                "应命中专门守卫文案: {}",
+                err.message
+            );
+        }
+        let still_sensitive = svc
+            .config_repo
+            .find_by_tenant_key(0, "b639.custom.token")
+            .await
+            .expect("查敏感键")
+            .expect("敏感键仍在");
+        assert_eq!(still_sensitive.config_value.as_deref(), Some("secret-2"));
+        assert!(
+            svc.config_repo
+                .find_by_tenant_key(0, "b639.declassified")
+                .await
+                .expect("查非敏感键")
+                .is_none()
+        );
+        let renamed = svc
+            .edit_config(
+                ConfigEditDto {
+                    config_id: sensitive.config_id,
+                    config_name: None,
+                    config_key: "b639.declassified".into(),
+                    config_value: Some("fresh-plain".into()),
+                    config_type: None,
+                    scope: None,
+                    tenant_editable: None,
+                    visible_to_tenant: None,
+                    remark: None,
+                },
+                "admin",
+                0,
+                Some(1),
+            )
+            .await
+            .expect("显式新值改名应允许");
+        assert_eq!(renamed.config_key, "b639.declassified");
+        assert_eq!(renamed.config_value.as_deref(), Some("fresh-plain"));
+    }
+
+    #[tokio::test]
+    async fn config_import_tenant_layer_isolates_platform_rows() {
+        use std::sync::Arc;
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移临时库");
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let svc = SysConfigService::new(db.clone(), store);
+        svc.add_config(
+            add_platform_dto("b639.tenant.override", "plat"),
+            "seed",
+            0,
+            Some(1),
+        )
+        .await
+        .expect("种子可下放键");
+        svc.add_config(
+            ConfigAddDto {
+                config_name: Some("平台锁定".into()),
+                config_key: "b639.tenant.locked".into(),
+                config_value: Some("lock".into()),
+                config_type: Some("N".into()),
+                scope: Some("platform_only".into()),
+                tenant_editable: Some("0".into()),
+                visible_to_tenant: Some("0".into()),
+                remark: None,
+            },
+            "seed",
+            0,
+            Some(1),
+        )
+        .await
+        .expect("种子锁定键");
+
+        let bytes = workbook(&[
+            [
+                "租户覆盖",
+                "b639.tenant.override",
+                "tenant-v",
+                "否",
+                "tenant_private",
+                "是",
+                "是",
+                "",
+            ],
+            ["租户自建", "b639.tenant.own", "own-v", "", "", "", "", ""],
+            ["越权锁定", "b639.tenant.locked", "hack", "", "", "", "", ""],
+            ["密封键", "sys.ai.api_key", "x", "", "", "", "", ""],
+        ]);
+        let res = svc
+            .import_configs(&bytes, true, "tenant_admin", 88, 7)
+            .await
+            .expect("租户导入执行");
+        assert_eq!(res.success, 2, "错误: {:?}", res.error_list);
+        assert_eq!(
+            res.error_list.iter().map(|e| e.row_num).collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+        let own = svc
+            .config_repo
+            .find_by_tenant_key(7, "b639.tenant.own")
+            .await
+            .expect("查租户行")
+            .expect("租户自建行存在");
+        assert_eq!(own.scope.as_deref(), Some("tenant_private"));
+        assert_eq!(own.tenant_editable.as_deref(), Some("1"));
+        assert_eq!(own.visible_to_tenant.as_deref(), Some("1"));
+        let plat = svc
+            .config_repo
+            .find_by_tenant_key(0, "b639.tenant.override")
+            .await
+            .expect("查平台行")
+            .expect("平台行存在");
+        assert_eq!(
+            plat.config_value.as_deref(),
+            Some("plat"),
+            "租户覆盖不得改平台行"
+        );
+        let over = svc
+            .config_repo
+            .find_by_tenant_key(7, "b639.tenant.override")
+            .await
+            .expect("查租户覆盖行")
+            .expect("租户覆盖行存在");
+        assert_eq!(over.config_value.as_deref(), Some("tenant-v"));
+        assert_eq!(over.scope.as_deref(), Some("tenant_private"));
+        assert!(
+            svc.config_repo
+                .find_by_tenant_key(7, "b639.tenant.locked")
+                .await
+                .expect("查锁定行")
+                .is_none(),
+            "platform_only 键不得被租户写入"
+        );
+    }
+
+    #[test]
+    fn sealed_config_keys_are_registered_and_locked() {
+        for key in governance::SEALED_CONFIG_KEYS {
+            assert!(
+                platform_locked_keys().any(|k| k == *key),
+                "密文键必须登记为平台锁定: {key}"
+            );
+            assert!(governance::is_sealed_config_key(key));
+        }
+        assert!(!governance::is_sealed_config_key("sys.index.sideTheme"));
+        // 信封密文键名不全命中启发式（maxmind_account_id 无敏感子串），掩码判据必须并集清单
+        for key in governance::SEALED_CONFIG_KEYS {
+            assert!(
+                SysConfigService::is_masked_key(key),
+                "密文键必须进入掩码面: {key}"
+            );
+        }
     }
 }

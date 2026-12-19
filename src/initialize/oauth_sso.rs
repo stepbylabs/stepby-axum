@@ -657,13 +657,8 @@ pub(crate) async fn ensure_runtime_secrets_encrypted(db: &DatabaseConnection, en
     // 手写加密/可空字段（实体列类型不是 EncryptedString，不能混进 TARGETS 契约数组）：
     // 同标准信封加密，不重写的话轮换结束清空 PREVIOUS 后这些字段将永久解不开。
     let mut stats = SecretRewrapStats::default();
-    // 1) sys_config 敏感键（键名来源：ai/s3/ip_location 配置服务硬编码）
-    let config_keys = [
-        "sys.ai.api_key",
-        "sys.upload.s3.secret_key",
-        "ip_location.maxmind_account_id",
-        "ip_location.maxmind_license_key",
-    ];
+    // 1) sys_config 敏感键（b639：清单收敛到 governance::SEALED_CONFIG_KEYS 单一事实源）
+    let config_keys = governance::SEALED_CONFIG_KEYS;
     let placeholders: Vec<String> = (1..=config_keys.len()).map(|i| ph(backend, i)).collect();
     let config_where = format!("AND config_key IN ({})", placeholders.join(", "));
     let config_params: Vec<sea_orm::Value> = config_keys

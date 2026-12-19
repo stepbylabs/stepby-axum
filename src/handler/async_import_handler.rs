@@ -71,7 +71,7 @@ async fn read_import_multipart(
 #[utoipa::path(
     post,
     path = "/system/async-import/{module}/template",
-    params(("module" = String, Path, description = "导入模块代码（user/post/dict_type/dict_data/dept/role）")),
+    params(("module" = String, Path, description = "导入模块代码（user/post/dict_type/dict_data/dept/role/config）")),
     responses(
         (status = 200, description = "导入模板 xlsx", content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
         (status = 400, description = "不支持的导入模块"),
@@ -93,7 +93,7 @@ pub async fn template(
 #[utoipa::path(
     post,
     path = "/system/async-import/{module}/precheck",
-    params(("module" = String, Path, description = "导入模块代码（user/post/dict_type/dict_data/dept/role）")),
+    params(("module" = String, Path, description = "导入模块代码（user/post/dict_type/dict_data/dept/role/config）")),
     responses(
         (status = 200, description = "预检结果（总行数/通过行数/失败行明细）", body = AjaxResult<AsyncImportPrecheckVo>),
         (status = 400, description = "模块不支持/文件缺失/格式或表头错误"),
@@ -134,7 +134,7 @@ pub async fn precheck(
 #[utoipa::path(
     post,
     path = "/system/async-import/{module}/submit",
-    params(("module" = String, Path, description = "导入模块代码（user/post/dict_type/dict_data/dept/role）")),
+    params(("module" = String, Path, description = "导入模块代码（user/post/dict_type/dict_data/dept/role/config）")),
     responses(
         (status = 200, description = "任务已提交", body = AjaxResult<AsyncImportSubmitVo>),
         (status = 400, description = "模块不支持/文件缺失/格式错误/空文件"),

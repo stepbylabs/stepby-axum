@@ -3,7 +3,7 @@
 //!
 //! 定位：复用现有同步导入的解析/校验/落库语义，把「上传 → 结构预检 → 后台执行 →
 //! 失败行报告 → 任务中心进度/结果下载」做成可复用的模块化框架。b638 已接入用户、岗位、
-//! 字典类型、字典数据、部门、角色六个模块；后续模块只需扩展 [`AsyncImportModule`] 并在
+//! 字典类型、字典数据、部门、角色、参数配置七个模块；后续模块只需扩展 [`AsyncImportModule`] 并在
 //! `precheck` / `execute_job` 中接入同一套任务/存储/清理/权限基础设施。
 //!
 //! 数据不变量：
@@ -48,7 +48,7 @@ pub const ASYNC_IMPORT_JOB_TIMEOUT_SECS: u64 = 1800;
 /// 后台任务外壳预算：比业务超时多留 30s 让超时分支完成 `fail_task` 落库与原件清理。
 const ASYNC_IMPORT_SPAWN_BUDGET: Duration = Duration::from_secs(ASYNC_IMPORT_JOB_TIMEOUT_SECS + 30);
 
-/// 预检/提交允许的模块。b637 扩员岗位/字典；b638 扩员部门/角色。
+/// 预检/提交允许的模块。b637 扩员岗位/字典；b638 扩员部门/角色；b639 扩员参数配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum AsyncImportModule {
@@ -60,6 +60,7 @@ pub enum AsyncImportModule {
     DictData,
     Dept,
     Role,
+    Config,
 }
 
 impl AsyncImportModule {
@@ -72,6 +73,7 @@ impl AsyncImportModule {
             "dict_data" => Some(Self::DictData),
             "dept" => Some(Self::Dept),
             "role" => Some(Self::Role),
+            "config" => Some(Self::Config),
             _ => None,
         }
     }
@@ -84,6 +86,7 @@ impl AsyncImportModule {
             Self::DictData => "dict_data",
             Self::Dept => "dept",
             Self::Role => "role",
+            Self::Config => "config",
         }
     }
 
@@ -95,6 +98,7 @@ impl AsyncImportModule {
             Self::DictType | Self::DictData => "system:dict:add",
             Self::Dept => "system:dept:add",
             Self::Role => "system:role:add",
+            Self::Config => "system:config:add",
         }
     }
 
@@ -106,6 +110,7 @@ impl AsyncImportModule {
             Self::DictType | Self::DictData => Some("system:dict:edit"),
             Self::Dept => Some("system:dept:edit"),
             Self::Role => Some("system:role:edit"),
+            Self::Config => Some("system:config:edit"),
         }
     }
 
@@ -118,6 +123,7 @@ impl AsyncImportModule {
             "system:dict:add",
             "system:dept:add",
             "system:role:add",
+            "system:config:add",
         ]
     }
 
@@ -130,6 +136,7 @@ impl AsyncImportModule {
             Self::DictData => crate::tr!("msg.import.async_task_dict_data").to_string(),
             Self::Dept => crate::tr!("msg.import.async_task_dept").to_string(),
             Self::Role => crate::tr!("msg.import.async_task_role").to_string(),
+            Self::Config => crate::tr!("msg.import.async_task_config").to_string(),
         }
     }
 
@@ -142,6 +149,7 @@ impl AsyncImportModule {
             Self::DictData => "dict_data_import_template",
             Self::Dept => "dept_import_template",
             Self::Role => "role_import_template",
+            Self::Config => "config_import_template",
         }
     }
 }
@@ -194,7 +202,7 @@ pub fn report_storage_key(task_id: i64) -> String {
 
 /// 校验模块级权限（模板/预检/提交共用；PAT 需用户权限 + scope 同时覆盖）。
 ///
-/// `require_update=true` 时再校验覆盖更新所需的编辑权限（岗位/字典/部门/角色=`:edit`）；
+/// `require_update=true` 时再校验覆盖更新所需的编辑权限（岗位/字典/部门/角色/参数=`:edit`）；
 /// 用户模块无额外编辑权限（`update_permission() == None`）。
 async fn ensure_module_permission(
     state: &AppState,
@@ -297,6 +305,9 @@ pub fn template_bytes(module: AsyncImportModule, locale_zh: bool) -> Result<Vec<
         AsyncImportModule::Role => {
             crate::service::sys_role_service::build_role_import_template(locale_zh)
         }
+        AsyncImportModule::Config => {
+            crate::service::sys_config_service::build_config_import_template(locale_zh)
+        }
     }
 }
 
@@ -321,6 +332,9 @@ fn precheck_module_bytes(
         }
         AsyncImportModule::Role => {
             crate::service::sys_role_service::precheck_role_import_xlsx(bytes)
+        }
+        AsyncImportModule::Config => {
+            crate::service::sys_config_service::precheck_config_import_xlsx(bytes)
         }
     }
 }
@@ -401,7 +415,8 @@ pub async fn submit(
         | AsyncImportModule::DictType
         | AsyncImportModule::DictData
         | AsyncImportModule::Dept
-        | AsyncImportModule::Role => None,
+        | AsyncImportModule::Role
+        | AsyncImportModule::Config => None,
     };
 
     let task = state
@@ -617,6 +632,18 @@ async fn execute_job(state: Arc<AppState>, job: PreparedJob) -> Result<(), AppEr
             state
                 .role_service
                 .import_roles(
+                    &bytes,
+                    job.update_support,
+                    &job.operator_username,
+                    job.operator_user_id,
+                    job.tenant_id,
+                )
+                .await?
+        }
+        AsyncImportModule::Config => {
+            state
+                .config_service
+                .import_configs(
                     &bytes,
                     job.update_support,
                     &job.operator_username,
@@ -880,13 +907,18 @@ mod tests {
             AsyncImportModule::parse("role"),
             Some(AsyncImportModule::Role)
         );
-        assert_eq!(AsyncImportModule::parse("config"), None);
+        assert_eq!(
+            AsyncImportModule::parse("config"),
+            Some(AsyncImportModule::Config)
+        );
+        assert_eq!(AsyncImportModule::parse("unknown"), None);
         assert_eq!(AsyncImportModule::User.code(), "user");
         assert_eq!(AsyncImportModule::Post.code(), "post");
         assert_eq!(AsyncImportModule::DictType.code(), "dict_type");
         assert_eq!(AsyncImportModule::DictData.code(), "dict_data");
         assert_eq!(AsyncImportModule::Dept.code(), "dept");
         assert_eq!(AsyncImportModule::Role.code(), "role");
+        assert_eq!(AsyncImportModule::Config.code(), "config");
         assert_eq!(AsyncImportModule::User.permission(), "system:user:import");
         assert_eq!(AsyncImportModule::Post.permission(), "system:post:add");
         assert_eq!(
@@ -909,6 +941,11 @@ mod tests {
             AsyncImportModule::Role.update_permission(),
             Some("system:role:edit")
         );
+        assert_eq!(AsyncImportModule::Config.permission(), "system:config:add");
+        assert_eq!(
+            AsyncImportModule::Config.update_permission(),
+            Some("system:config:edit")
+        );
         assert_eq!(AsyncImportModule::User.update_permission(), None);
         for module in [
             AsyncImportModule::User,
@@ -917,6 +954,7 @@ mod tests {
             AsyncImportModule::DictData,
             AsyncImportModule::Dept,
             AsyncImportModule::Role,
+            AsyncImportModule::Config,
         ] {
             assert!(
                 AsyncImportModule::route_permissions().contains(&module.permission()),

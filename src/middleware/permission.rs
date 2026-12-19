@@ -800,7 +800,7 @@ const PERM_ROUTE_TABLE: &[(&str, &str, &str)] = &[
         "/system/async-task/{taskId}/download",
         "system:task:list",
     ),
-    // b636/b637/b638：通用异步导入。四个端点覆盖多模块（user/post/dict_type/dict_data/dept/role），
+    // b636/b637/b638/b639：通用异步导入。四个端点覆盖多模块（user/post/dict_type/dict_data/dept/role/config），
     // 路由模板无法携带真实模块值 ⇒ PERM_ROUTE_TABLE 仍登记一个代表键满足契约测试，
     // 中间件实际按 `AsyncImportModule::route_permissions()` 的模块基础权限集合作
     // any-of 放行（用户导入 / 岗位新增 / 字典新增 / 部门新增 / 角色新增）；service 内再按真实
@@ -1470,7 +1470,15 @@ mod tests {
         let alts =
             async_import_route_alternatives("POST", Some("/system/async-import/{module}/submit"))
                 .expect("submit 路由必须返回 any-of 集合");
-        for code in ["user", "post", "dict_type", "dict_data", "dept", "role"] {
+        for code in [
+            "user",
+            "post",
+            "dict_type",
+            "dict_data",
+            "dept",
+            "role",
+            "config",
+        ] {
             let module = crate::service::async_import_service::AsyncImportModule::parse(code)
                 .expect("模块代码必须可解析");
             assert!(

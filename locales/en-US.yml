@@ -331,6 +331,9 @@ error:
     key_retired: This configuration key has been retired (no runtime consumer) and cannot be created or modified
     tenant_value_required: Tenant override config requires a value (submit an empty string to override as empty)
     governance_platform_only: Config governance view is platform-only
+    sealed_key_dedicated: This configuration is an envelope-encrypted credential; update it from its dedicated settings page (AI / Object Storage / IP Location) instead of the config page
+    masked_value_forbidden: Sensitive configuration requires a real value; the masked placeholder *** cannot be used as config value
+    sensitive_rename_requires_value: Renaming a sensitive key to a non-sensitive key requires an explicit new value; a masked or omitted value cannot be reused
   dept:
     not_found: Department does not exist
     conflict: The department was modified or deleted by another operation; please refresh and retry
@@ -422,6 +425,7 @@ error:
     import_parent_not_found: "Parent department path does not exist: %{value}"
     import_protected_record: "Built-in/protected records cannot be modified via import: %{value}"
     import_invalid_data_scope: "Invalid %{field}: %{value} (allowed: 1=all, 2=custom, 3=own dept, 4=dept and below, 5=self only)"
+    import_invalid_scope: "Invalid %{field}: %{value} (allowed: platform_only / platform_default / tenant_private)"
     import_field_length: "%{field} must be %{min}-%{max} characters"
   gen:
     time_format: Invalid time format
@@ -970,6 +974,7 @@ msg:
     async_task_dict_data: "Dictionary Data Import"
     async_task_dept: "Department Data Import"
     async_task_role: "Role Data Import"
+    async_task_config: "Config Data Import"
     async_result: "Imported %{success} rows, %{failed} rows failed"
   export:
     progress: "Exported %{count} rows"
@@ -1057,6 +1062,7 @@ excel:
     post_import: Post Import
     dept_import: Dept Import
     role_import: Role Import
+    config_import: Config Import
     dict_type_import: Dict Type Import
     dict_data_import: Dict Data Import
     import_failures: Import Failures

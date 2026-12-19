@@ -91,6 +91,14 @@ impl SysConfigRepository {
             .await
     }
 
+    /// 查询某归属层的全部配置行（b639：配置异步导入一次性预取，避免逐行 N+1）。
+    pub async fn find_all_by_tenant(&self, tenant_id: i64) -> Result<Vec<Model>, DbErr> {
+        SysConfig::find()
+            .filter(Column::TenantId.eq(tenant_id))
+            .all(self.base.db())
+            .await
+    }
+
     /// 按 config_key 查询平台行（`tenant_id = 0`）——平台默认层的唯一事实来源。
     pub async fn find_platform_by_key(&self, config_key: &str) -> Result<Option<Model>, DbErr> {
         self.find_by_tenant_key(0, config_key).await
