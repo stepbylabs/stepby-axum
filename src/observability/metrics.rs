@@ -118,11 +118,29 @@ pub struct MetricsRegistry {
     /// 有界时间戳队列：`count_recent_5xx` 按窗口过滤计数。进程内口径
     /// （重启清零、多实例各自统计），与 Prometheus 抓取口径互补不冲突。
     recent_5xx: Mutex<VecDeque<std::time::Instant>>,
+    /// b648：通用最近事件时间戳环形缓冲（告警指标源）。
+    ///
+    /// 键必须是编译期常量（`&'static str`），因此不存在按请求路径/用户拼接导致 Map 无界增长的
+    /// 风险。当前键：`otlp_export_error` / `otlp_export_dropped` / `https_rejected` /
+    /// `backup_failure_unlogged`，分别服务告警指标 `otlp_export_errors_5m` /
+    /// `otlp_export_dropped_5m` / `https_rejected_5m` / `backup_failed_24h` 的进程内补充计数。
+    recent_events: Mutex<HashMap<&'static str, VecDeque<std::time::Instant>>>,
+    /// b648：HTTPS 强约束拒绝累计次数（Prometheus `stepby_https_rejections_total`）。
+    https_rejections_total: AtomicU64,
 }
+
+/// b648：最近事件键（跨模块共用的单一事实源，避免告警采集与埋点各写一份字面量）
+pub const RECENT_EVENT_OTLP_ERROR: &str = "otlp_export_error";
+pub const RECENT_EVENT_OTLP_DROPPED: &str = "otlp_export_dropped";
+pub const RECENT_EVENT_HTTPS_REJECTED: &str = "https_rejected";
+/// 未落 `sys_backup_log` 失败行的备份前置失败（如磁盘余量闸/路径校验/数据库类型解析失败）。
+pub const RECENT_EVENT_BACKUP_FAILURE_UNLOGGED: &str = "backup_failure_unlogged";
 
 /// 5xx 环形缓冲容量上限（超出丢弃最旧记录）：
 /// 极端场景（5 分钟内 >4096 个 5xx）下告警已必然触发，无需无限累积。
 const RECENT_5XX_MAX_ENTRIES: usize = 4096;
+/// b648：每个事件键的近期时间戳容量上限（与 5xx 缓冲同口径）。
+const RECENT_EVENT_MAX_ENTRIES: usize = 4096;
 
 /// Web Vitals 直方图系列（桶边界与 DurationSeries 不同，独立类型避免长度耦合）
 struct VitalSeries {
@@ -186,6 +204,8 @@ impl Default for MetricsRegistry {
             recording_counters: RwLock::new(HashMap::new()),
             outbound_durations: RwLock::new(HashMap::new()),
             recent_5xx: Mutex::new(VecDeque::new()),
+            recent_events: Mutex::new(HashMap::new()),
+            https_rejections_total: AtomicU64::new(0),
         }
     }
 }
@@ -310,6 +330,49 @@ impl MetricsRegistry {
             }
         }
         ring.len() as u64
+    }
+
+    /// b648：登记一次近期事件（告警窗口指标源；键必须为静态常量）。
+    pub fn record_recent_event(&self, key: &'static str) {
+        let mut events = match self.recent_events.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let ring = events.entry(key).or_default();
+        if ring.len() >= RECENT_EVENT_MAX_ENTRIES {
+            ring.pop_front();
+        }
+        ring.push_back(std::time::Instant::now());
+    }
+
+    /// b648：最近 `window` 时间窗内指定事件的次数（惰性清理过期记录）。
+    pub fn count_recent_event(&self, key: &str, window: std::time::Duration) -> u64 {
+        let mut events = match self.recent_events.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let Some(ring) = events.get_mut(key) else {
+            return 0;
+        };
+        while let Some(front) = ring.front() {
+            if front.elapsed() > window {
+                ring.pop_front();
+            } else {
+                break;
+            }
+        }
+        ring.len() as u64
+    }
+
+    /// b648：记录一次入站 HTTPS 强约束拒绝（累计 + 近期窗口双写，供 Prometheus 与告警指标消费）。
+    pub fn record_https_rejection(&self) {
+        self.https_rejections_total.fetch_add(1, Ordering::Relaxed);
+        self.record_recent_event(RECENT_EVENT_HTTPS_REJECTED);
+    }
+
+    /// b648：HTTPS 强约束拒绝累计次数（供契约测试与诊断读取）。
+    pub fn https_rejections_total(&self) -> u64 {
+        self.https_rejections_total.load(Ordering::Relaxed)
     }
 
     /// v5-D7：记录一次 SSO 事件计数（event/outcome 标签组）
@@ -1043,6 +1106,15 @@ impl MetricsRegistry {
         s.push_str(&self.render_outbound_prometheus());
         // b646：OTLP 导出器自身批次计数（ok/error/dropped）
         s.push_str(&self.render_otlp_prometheus());
+        // b648：HTTPS 强约束拒绝累计数（安全告警与看板共用）
+        s.push_str(
+            "# HELP stepby_https_rejections_total 入站 HTTPS 强约束拒绝次数（require_https=true 且请求不满足可信 HTTPS）\n",
+        );
+        s.push_str("# TYPE stepby_https_rejections_total counter\n");
+        s.push_str(&format!(
+            "stepby_https_rejections_total {}\n",
+            self.https_rejections_total()
+        ));
         s
     }
 }
@@ -1086,6 +1158,56 @@ mod tests {
         assert_eq!(reg.count_recent_5xx(std::time::Duration::ZERO), 0);
         // 清理后计数归零
         assert_eq!(reg.count_recent_5xx(std::time::Duration::from_secs(300)), 0);
+    }
+
+    /// b648：近期事件环形缓冲按 key 隔离、窗口过期惰性清理，HTTPS 拒绝双写累计与窗口。
+    #[test]
+    fn test_recent_event_window_and_https_rejection_metric() {
+        let reg = test_instance();
+        reg.record_recent_event(RECENT_EVENT_OTLP_ERROR);
+        reg.record_recent_event(RECENT_EVENT_OTLP_ERROR);
+        reg.record_recent_event(RECENT_EVENT_OTLP_DROPPED);
+        assert_eq!(
+            reg.count_recent_event(RECENT_EVENT_OTLP_ERROR, std::time::Duration::from_secs(300)),
+            2
+        );
+        assert_eq!(
+            reg.count_recent_event(
+                RECENT_EVENT_OTLP_DROPPED,
+                std::time::Duration::from_secs(300)
+            ),
+            1
+        );
+        assert_eq!(
+            reg.count_recent_event("unknown", std::time::Duration::from_secs(300)),
+            0
+        );
+        // 窗口为零时过期记录被清理
+        assert_eq!(
+            reg.count_recent_event(RECENT_EVENT_OTLP_ERROR, std::time::Duration::ZERO),
+            0
+        );
+        assert_eq!(
+            reg.count_recent_event(RECENT_EVENT_OTLP_ERROR, std::time::Duration::from_secs(300)),
+            0
+        );
+
+        let before = reg.https_rejections_total();
+        reg.record_https_rejection();
+        reg.record_https_rejection();
+        assert_eq!(reg.https_rejections_total(), before + 2);
+        assert_eq!(
+            reg.count_recent_event(
+                RECENT_EVENT_HTTPS_REJECTED,
+                std::time::Duration::from_secs(300)
+            ),
+            2
+        );
+        let text = reg.render_prometheus();
+        assert!(
+            text.contains(&format!("stepby_https_rejections_total {}", before + 2)),
+            "Prometheus 必须输出 HTTPS 拒绝累计值: {text}"
+        );
     }
 
     #[test]

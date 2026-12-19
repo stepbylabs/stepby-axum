@@ -1381,13 +1381,24 @@ impl SysBackupService {
     /// 5. 记录备份日志（成功/失败均记录）
     pub async fn create_backup(&self, operator: &str) -> Result<BackupCreateVo, ServiceError> {
         let db_url = self.config.database.url.clone();
-        let kind = parse_db_kind(&db_url)?;
+        // b648：以下预检失败发生在写入 running 日志行之前，sys_backup_log 无失败行可查；
+        // 显式登记到近期事件，由 backup_failed_24h 指标（失败日志行 + 未落行前置失败）统一告警。
+        let kind = parse_db_kind(&db_url).inspect_err(|_| {
+            crate::observability::metrics::MetricsRegistry::global().record_recent_event(
+                crate::observability::metrics::RECENT_EVENT_BACKUP_FAILURE_UNLOGGED,
+            );
+        })?;
 
         // b420：落盘前的磁盘余量闸。必须排在插入 `running` 占位行之前——否则被拒的那次
         // 会留下一条永不终结的任务行（也正是 b418 要收敛的那类孤儿）。
         // 需要的空间按"最近一次成功整库备份的体积"估计（备份只会变大，125% 系数兜住增量）。
         self.ensure_disk_headroom(self.latest_backup_size_hint().await)
-            .await?;
+            .await
+            .inspect_err(|_| {
+                crate::observability::metrics::MetricsRegistry::global().record_recent_event(
+                    crate::observability::metrics::RECENT_EVENT_BACKUP_FAILURE_UNLOGGED,
+                );
+            })?;
 
         let ts = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
         let uuid_str = uuid::Uuid::new_v4().simple().to_string();
@@ -1397,7 +1408,11 @@ impl SysBackupService {
             DbKind::Sqlite => "db",
         };
         let file_name = format!("{}_{}.{}", ts, uuid_str, ext);
-        let file_path = validate_backup_path(&file_name).await?;
+        let file_path = validate_backup_path(&file_name).await.inspect_err(|_| {
+            crate::observability::metrics::MetricsRegistry::global().record_recent_event(
+                crate::observability::metrics::RECENT_EVENT_BACKUP_FAILURE_UNLOGGED,
+            );
+        })?;
         let file_path_str = file_path.to_string_lossy().to_string();
 
         let now = crate::common::datetime::now_naive();

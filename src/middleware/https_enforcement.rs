@@ -92,6 +92,12 @@ pub async fn https_enforcement_middleware(
     if is_secure_request(req.uri().path(), req.headers(), peer, &cfg.trusted_proxies) {
         return next.run(req).await;
     }
+    // b648：拒绝事实写入进程内指标（Prometheus 累计 + 告警指标 https_rejected_5m 的 5 分钟窗口）。
+    crate::observability::metrics::MetricsRegistry::global().record_https_rejection();
+    tracing::debug!(
+        path = %req.uri().path(),
+        "入站 HTTPS 强约束拒绝明文/不可信协议请求（require_https=true）；累计与近期窗口已计入指标"
+    );
     let mut response =
         crate::common::error::AppError::forbidden(&crate::tr!("error.security.https_required"))
             .into_response();
@@ -156,6 +162,13 @@ mod tests {
     #[tokio::test]
     async fn enabled_rejects_plain_http_and_untrusted_spoof_with_json_403() {
         let app = test_router(true);
+        let registry = crate::observability::metrics::MetricsRegistry::global();
+        let before_total = registry.https_rejections_total();
+        let before_recent = registry.count_recent_event(
+            crate::observability::metrics::RECENT_EVENT_HTTPS_REJECTED,
+            std::time::Duration::from_secs(300),
+        );
+        let mut rejected = 0u64;
         for req in [
             // 直连不可信对端：即使伪造 XFP https 也必须拒绝
             req_with_peer("/api/ping", None, Some("203.0.113.9:1234")),
@@ -173,6 +186,7 @@ mod tests {
         ] {
             let resp = app.clone().oneshot(req).await.unwrap();
             assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            rejected += 1;
             assert_eq!(
                 resp.headers().get("strict-transport-security").unwrap(),
                 "max-age=31536000; includeSubDomains",
@@ -189,6 +203,19 @@ mod tests {
                 "403 文案应说明需要 HTTPS: {json}"
             );
         }
+        // b648：每个被拒请求都必须进入累计 counter 与近期窗口（告警指标 https_rejected_5m 数据源）。
+        // 使用 >= 防止同进程并行测试同时递增；同时验证确实有增量（不可恒为 0）。
+        assert!(
+            registry.https_rejections_total() >= before_total + rejected,
+            "HTTPS 拒绝累计数应至少增加 {rejected}"
+        );
+        assert!(
+            registry.count_recent_event(
+                crate::observability::metrics::RECENT_EVENT_HTTPS_REJECTED,
+                std::time::Duration::from_secs(300),
+            ) >= before_recent + rejected,
+            "HTTPS 拒绝近期窗口应至少增加 {rejected}"
+        );
     }
 
     #[tokio::test]

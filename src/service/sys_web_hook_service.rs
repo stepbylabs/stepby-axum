@@ -2539,6 +2539,20 @@ fn truncate_utf8(s: &str, cap: usize) -> String {
     format!("{}…[截断 {}→{}bytes]", &s[..end], end, s.len())
 }
 
+/// 为事件负载补全事件上下文（对象负载注入 `eventKey` / `time`；非对象负载原样透传）。
+fn with_event_context(event_key: &str, mut payload: serde_json::Value) -> serde_json::Value {
+    if let serde_json::Value::Object(ref mut m) = payload {
+        m.entry("eventKey")
+            .or_insert_with(|| serde_json::json!(event_key));
+        m.entry("time")
+            .or_insert_with(|| serde_json::json!(crate::common::datetime::now_naive().to_string()));
+    }
+    payload
+}
+
+/// b648：告警触发事件目录键（告警服务派发与事件目录种子共用的单一事实源）
+pub const ALERT_TRIGGERED_EVENT_KEY: &str = "alert.triggered";
+
 /// 业务事件派发入口（开放域统一事件源，m20261003_000002_webhook_event）
 ///
 /// 供各业务模块在**事务提交成功后**调用（handler 层于 service 成功返回后触发，
@@ -2569,21 +2583,24 @@ fn truncate_utf8(s: &str, cap: usize) -> String {
 pub async fn emit_event(
     state: &crate::state::AppState,
     event_key: &str,
-    mut payload: serde_json::Value,
+    payload: serde_json::Value,
     tenant_id: i64,
 ) {
-    // 注入事件上下文（对象负载时；非对象负载原样透传，不吞业务数据）
-    let payload = if let serde_json::Value::Object(ref mut m) = payload {
-        m.entry("eventKey")
-            .or_insert_with(|| serde_json::json!(event_key));
-        m.entry("time")
-            .or_insert_with(|| serde_json::json!(crate::common::datetime::now_naive().to_string()));
-        payload
-    } else {
-        payload
-    };
     // emit 内部 tokio::spawn 火后即忘，本 await 仅收敛调用侧语义（无阻塞投递）
-    state.web_hook_service.emit(event_key, payload, tenant_id);
+    state
+        .web_hook_service
+        .emit_event(event_key, payload, tenant_id);
+}
+
+impl SysWebHookService {
+    /// b648：实例版事件派发入口（供 `SysAlertService` 等不持有 `AppState` 的服务复用）。
+    ///
+    /// 与 free 函数 [`emit_event`] 共用 `with_event_context` 与 `Self::emit`，不另起一套
+    /// 租户过滤/订阅匹配/签名投递逻辑；告警触发等后台服务可凭 db+store 构造的实例直接派发。
+    pub fn emit_event(&self, event_key: &str, payload: serde_json::Value, tenant_id: i64) {
+        let payload = with_event_context(event_key, payload);
+        self.emit(event_key, payload, tenant_id);
+    }
 }
 
 #[cfg(test)]
@@ -3898,5 +3915,28 @@ mod tests {
             .await
             .expect("复查 UPDATE 审计");
         assert_eq!(updates_after, 1, "删除后的编辑失败不得追加 UPDATE 审计");
+    }
+
+    /// b648：事件上下文注入与实例版 emit_event 的路径：缺省补齐 eventKey/time、已有值不覆盖、
+    /// 非对象负载原样透传（与既有 free 函数 emit_event 共用同一实现）。
+    #[test]
+    fn with_event_context_injects_event_key_and_time_without_overwriting() {
+        let payload = serde_json::json!({ "ruleId": 1 });
+        let out = with_event_context(ALERT_TRIGGERED_EVENT_KEY, payload);
+        assert_eq!(out["eventKey"], "alert.triggered");
+        assert!(out["time"].as_str().is_some_and(|s| !s.is_empty()));
+
+        let existing = serde_json::json!({
+            "eventKey": "custom.key",
+            "time": "2026-01-01 00:00:00",
+            "x": 1
+        });
+        let out = with_event_context("alert.triggered", existing);
+        assert_eq!(out["eventKey"], "custom.key");
+        assert_eq!(out["time"], "2026-01-01 00:00:00");
+        assert_eq!(out["x"], 1);
+
+        let array = serde_json::json!([1, 2, 3]);
+        assert_eq!(with_event_context("alert.triggered", array.clone()), array);
     }
 }

@@ -12,7 +12,8 @@
 //! 2. 种子事件 16 个（真实业务事件源盘点）：
 //!    user.created/updated/deleted、role.created/updated/deleted、
 //!    login.success/failed、tenant.created/disabled、config.updated、dict.updated、
-//!    notice.published、job.executed/failed、webhook.test
+//!    notice.published、job.executed/failed、webhook.test、
+//!    export.subscription.completed/failed、alert.triggered（b648）
 //! 3. 加列（幂等，NULL 兼容存量行）：
 //!    - sys_web_hook.subscribed_events TEXT NULL（NULL/空=订阅全部，兼容存量）
 //!    - sys_web_hook_log.source VARCHAR(16) NULL（NULL=事件派发，'test'=手动测试发送）
@@ -270,6 +271,12 @@ pub const WEBHOOK_SEED_EVENTS: &[(&str, &str, &str, &str)] = &[
         "导出订阅失败/取消",
         "导出定时订阅的异步导出任务失败或被取消后触发（payload 含结果摘要，已折叠绝对路径）",
         r#"{"subscriptionId":"es_1","subscriptionName":"每日用户导出","module":"user","taskId":100,"taskName":"用户管理导出","status":"failed","result":"导出失败","ownerUserId":1,"tenantId":0,"time":"2026-12-19 00:00:00"}"#,
+    ),
+    (
+        "alert.triggered",
+        "告警触发",
+        "平台告警规则命中阈值并抢占静默期触发权后派发（payload 含指标/阈值/当前值与通知状态；平台租户事件）",
+        r#"{"ruleId":1,"ruleName":"备份失败告警","metric":"backup_failed_24h","comparator":"ge","threshold":1,"value":1,"notifyStatus":"delivered","tenantId":0,"time":"2026-12-20 00:00:00"}"#,
     ),
 ];
 

@@ -199,15 +199,16 @@ mod single_source_sql_tests {
             "webhook.test",
             "export.subscription.completed",
             "export.subscription.failed",
+            "alert.triggered",
         ];
         let events = webhook_mig::WEBHOOK_SEED_EVENTS;
-        assert_eq!(events.len(), 18, "种子事件应为 18 个");
+        assert_eq!(events.len(), 19, "种子事件应为 19 个");
         for (i, key) in LEGACY_KEYS.iter().enumerate() {
             assert_eq!(&events[i].0, key, "第 {i} 个事件键漂移");
         }
         // 语句体：转义 + NOW() 形态 + enabled '1' 与重构前手抄一致
         let bodies = webhook_mig::webhook_event_seed_bodies("NOW()");
-        assert_eq!(bodies.len(), 18);
+        assert_eq!(bodies.len(), 19);
         assert_eq!(
             bodies[0],
             "sys_webhook_event (event_key, name, description, payload_example, enabled, created_at, updated_at) VALUES ('user.created', '用户创建', '新用户创建成功后触发（sys_user 新增事务提交后）', '{\"userId\":1,\"userName\":\"admin\",\"nickName\":\"超级管理员\",\"tenantId\":0,\"time\":\"2026-10-03 00:00:00\"}', '1', NOW(), NOW())"

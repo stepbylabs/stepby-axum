@@ -169,6 +169,8 @@ fn enqueue_or_count(tx: &mpsc::Sender<ExportItem>, item: ExportItem, signal: &st
     if tx.try_send(item).is_err() {
         let metrics = MetricsRegistry::global();
         metrics.record_otlp_export(signal, "dropped");
+        // b648：登记近期事件，供告警指标 otlp_export_dropped_5m 采集（累计 counter 无法回答窗口问题）
+        metrics.record_recent_event(crate::observability::metrics::RECENT_EVENT_OTLP_DROPPED);
         // 统一出站指标（B.4）：OTLP 有独立的按信号桶，同时按组件计入统一出口，供通用看板消费。
         metrics.record_outbound("otlp", "dropped", 0.0);
     }
@@ -964,6 +966,11 @@ async fn post_signal(
         }
     };
     cfg.metrics.record_otlp_export(signal, outcome);
+    // b648：非成功批次登记近期事件，供告警指标 otlp_export_errors_5m 采集
+    if outcome != "ok" {
+        cfg.metrics
+            .record_recent_event(crate::observability::metrics::RECENT_EVENT_OTLP_ERROR);
+    }
     // 统一出站指标（B.4）：同时按 component=otlp 记一次，通用看板与告警无需了解内部信号分桶。
     cfg.metrics
         .record_outbound("otlp", outcome, started.elapsed().as_secs_f64());
@@ -1754,6 +1761,10 @@ stepby_http_request_duration_seconds_count{path=\"/health\"} 4\n";
         let cfg = test_worker_config(addr, registry.clone(), Duration::from_secs(60));
         let mut health = SignalHealth::new();
         let payload = build_traces_payload(&[sample_trace(200)], "svc", 1);
+        let err_before = registry.count_recent_event(
+            crate::observability::metrics::RECENT_EVENT_OTLP_ERROR,
+            Duration::from_secs(300),
+        );
         let ok = post_signal(
             &cfg,
             "traces",
@@ -1776,5 +1787,41 @@ stepby_http_request_duration_seconds_count{path=\"/health\"} 4\n";
         let _ = server.await;
         let prom = registry.render_prometheus();
         assert!(prom.contains("stepby_otlp_exports_total{signal=\"traces\",outcome=\"error\"} 1"));
+        let err_after = registry.count_recent_event(
+            crate::observability::metrics::RECENT_EVENT_OTLP_ERROR,
+            Duration::from_secs(300),
+        );
+        assert!(
+            err_after > err_before,
+            "OTLP 导出失败必须登记近期错误事件供 otlp_export_errors_5m 告警（before={err_before}, after={err_after}）"
+        );
+    }
+
+    /// b648：队列满丢弃路径除累计 counter 外必须登记近期事件，供 `otlp_export_dropped_5m`
+    /// 告警采集（真实走 `enqueue_or_count` 的 try_send 失败分支，不直接调用指标方法）。
+    #[tokio::test]
+    async fn queue_full_records_recent_dropped_event_for_alert_metric() {
+        let (tx, _rx) = mpsc::channel(1);
+        let tr = sample_trace(500);
+        tx.try_send(ExportItem::Trace(Box::new(tr.clone())))
+            .expect("first enqueue fills capacity=1");
+        let before = MetricsRegistry::global().count_recent_event(
+            crate::observability::metrics::RECENT_EVENT_OTLP_DROPPED,
+            Duration::from_secs(300),
+        );
+        enqueue_or_count(&tx, ExportItem::Trace(Box::new(tr)), "traces");
+        let after = MetricsRegistry::global().count_recent_event(
+            crate::observability::metrics::RECENT_EVENT_OTLP_DROPPED,
+            Duration::from_secs(300),
+        );
+        assert!(
+            after > before,
+            "队列满丢弃必须登记近期事件供告警采集（before={before}, after={after}）"
+        );
+        assert!(
+            MetricsRegistry::global()
+                .render_prometheus()
+                .contains("stepby_otlp_exports_total{signal=\"traces\",outcome=\"dropped\"}")
+        );
     }
 }

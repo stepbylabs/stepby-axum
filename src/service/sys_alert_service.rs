@@ -50,6 +50,7 @@ use crate::entity::sys_alert_rule::{
     ActiveModel as AlertRuleActiveModel, Column as AlertRuleColumn, Entity as SysAlertRule,
     Model as AlertRuleModel,
 };
+use crate::entity::sys_backup_log;
 use crate::entity::sys_job_log;
 use crate::entity::sys_logininfor;
 use crate::entity::sys_msg_channel::Model as SysMsgChannelModel;
@@ -59,6 +60,7 @@ use crate::repository::sys_alert_rule::SysAlertRuleRepository;
 use crate::repository::sys_msg_channel::SysMsgChannelRepository;
 use crate::repository::sys_msg_template::SysMsgTemplateRepository;
 use crate::service::sys_msg_service::{SendDto, SysMsgService};
+use crate::service::sys_web_hook_service::{ALERT_TRIGGERED_EVENT_KEY, SysWebHookService};
 use crate::shared_store::SharedStore;
 
 /// 管理员用户主键（站内信/邮箱收件人约定，与种子数据 admin 一致）
@@ -107,11 +109,19 @@ pub enum AlertMetric {
     CpuUsage,
     MemUsage,
     DiskUsage,
+    /// b648：24h 内失败备份日志数 + 未落日志行的备份前置失败近期事件数
+    BackupFailed24h,
+    /// b648：5min 内入站 HTTPS 强约束拒绝次数（require_https=true）
+    HttpsRejected5m,
+    /// b648：5min 内 OTLP 导出错误批次数（非 2xx / 网络错误 / 超时）
+    OtlpExportErrors5m,
+    /// b648：5min 内 OTLP 导出队列满丢弃条目数
+    OtlpExportDropped5m,
 }
 
 impl AlertMetric {
     /// 全部受支持指标（顺序即前端下拉顺序）
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 11] = [
         Self::LoginFailed5m,
         Self::Http5xx5m,
         Self::JobFailed24h,
@@ -119,6 +129,10 @@ impl AlertMetric {
         Self::CpuUsage,
         Self::MemUsage,
         Self::DiskUsage,
+        Self::BackupFailed24h,
+        Self::HttpsRejected5m,
+        Self::OtlpExportErrors5m,
+        Self::OtlpExportDropped5m,
     ];
 
     /// 持久化值（`sys_alert_rule.metric`）
@@ -131,6 +145,10 @@ impl AlertMetric {
             Self::CpuUsage => "cpu_usage",
             Self::MemUsage => "mem_usage",
             Self::DiskUsage => "disk_usage",
+            Self::BackupFailed24h => "backup_failed_24h",
+            Self::HttpsRejected5m => "https_rejected_5m",
+            Self::OtlpExportErrors5m => "otlp_export_errors_5m",
+            Self::OtlpExportDropped5m => "otlp_export_dropped_5m",
         }
     }
 
@@ -346,6 +364,9 @@ pub struct SysAlertService {
     db: DatabaseConnection,
     store: Arc<dyn SharedStore>,
     msg_service: SysMsgService,
+    /// b648：告警触发的 WebHook 事件派发（与业务事件共用 SysWebHookService::emit，
+    /// 只对平台租户启用回调匹配；不依赖 AppState，供调度任务/手动评估共用）。
+    web_hook_service: SysWebHookService,
     /// 通知目标的「按 ID 取行」用（启用态/软删判定交给 `msg_service::resolve_send_targets`，
     /// 那里才是发送侧真正消费的那一份）
     channel_repo: SysMsgChannelRepository,
@@ -357,6 +378,7 @@ impl SysAlertService {
         Self {
             repo: SysAlertRuleRepository::new(db.clone()),
             msg_service: SysMsgService::new(db.clone(), config, store.clone()),
+            web_hook_service: SysWebHookService::new(db.clone(), store.clone()),
             channel_repo: SysMsgChannelRepository::new(db.clone()),
             template_repo: SysMsgTemplateRepository::new(db.clone()),
             db,
@@ -1006,6 +1028,19 @@ impl SysAlertService {
         // 抢占成功：发送通知（无渠道配置时跳过发送——last_fired_at 已更新，日志留痕）
         let notify_note = self.notify(rule, value).await;
 
+        // b648：抢占成功即派发平台 WebHook 事件 `alert.triggered`（无论是否配置站内信/邮件渠道；
+        // 静默期淘汰的并发评估在上面已返回，不会重复派发）。事件异步投递，不阻断评估结果。
+        let notify_configured =
+            rule.notify_channel_id.is_some() && rule.notify_template_id.is_some();
+        let notify_status = if !notify_configured {
+            "unconfigured"
+        } else if notify_note.is_none() {
+            "delivered"
+        } else {
+            "attention"
+        };
+        self.emit_alert_triggered(rule, value, notify_status);
+
         Ok(AlertEvaluateResult {
             metric_value: value,
             fired: true,
@@ -1019,6 +1054,27 @@ impl SysAlertService {
                 )
             }),
         })
+    }
+
+    /// b648：派发 `alert.triggered` WebHook 事件。
+    ///
+    /// 告警规则与评估引擎均为平台运维面（`ALERT_OPERATOR_TID = 0`），因此事件租户固定为
+    /// 平台租户：只有平台租户的启用回调会收到，租户回调不会串收平台告警。负载只含规则
+    /// 配置与数值/状态，不含收件人邮箱、消息正文或任何密钥材料；`eventKey` / `time` 由
+    /// `SysWebHookService::emit_event` 统一补齐（与种子 `payload_example` 对齐）。
+    fn emit_alert_triggered(&self, rule: &AlertRuleModel, value: f64, notify_status: &str) {
+        let payload = serde_json::json!({
+            "ruleId": rule.id,
+            "ruleName": rule.name,
+            "metric": rule.metric,
+            "comparator": rule.comparator,
+            "threshold": rule.threshold,
+            "value": value,
+            "notifyStatus": notify_status,
+            "tenantId": ALERT_OPERATOR_TID,
+        });
+        self.web_hook_service
+            .emit_event(ALERT_TRIGGERED_EVENT_KEY, payload, ALERT_OPERATOR_TID);
     }
 
     /// 按规则配置发送通知（真实调用消息中心）
@@ -1212,6 +1268,11 @@ impl SysAlertService {
     /// - `online_users`：共享态存储 `online:*` 键计数（登录会话真实登记）
     /// - `cpu_usage` / `mem_usage` / `disk_usage`：sysinfo 采集（0-100，百分比；
     ///   disk_usage 取全部挂载点中的最大已用百分比）
+    /// - `backup_failed_24h`（b648）：sys_backup_log 最近 24h status='failed' 计数
+    ///   + 未落日志行的备份前置失败近期事件数（磁盘余量闸/路径校验/数据库类型解析）
+    /// - `https_rejected_5m`（b648）：MetricsRegistry 最近 5 分钟入站 HTTPS 强约束拒绝次数
+    /// - `otlp_export_errors_5m` / `otlp_export_dropped_5m`（b648）：MetricsRegistry 最近
+    ///   5 分钟 OTLP 导出非成功批次 / 队列满丢弃条目数（进程内口径，与 stepby_otlp_exports_total 互补）
     pub async fn metric_value(&self, metric: AlertMetric) -> Result<f64, ServiceError> {
         // b414：`match` 对枚举穷尽——新增指标变体不实现采集就编译失败，
         // 不再依赖"记得同步改白名单/实现/前端"这三处人肉纪律。
@@ -1257,6 +1318,39 @@ impl SysAlertService {
                         ServiceError::internal(&crate::tr!("error.alert.metric_fetch_failed"))
                     })?
             }
+            AlertMetric::BackupFailed24h => {
+                let since = crate::common::datetime::now_naive() - chrono::Duration::hours(24);
+                let logged_failed = sys_backup_log::Entity::find()
+                    .filter(sys_backup_log::Column::Status.eq("failed"))
+                    .filter(sys_backup_log::Column::CreateTime.gte(since))
+                    .count(&self.db)
+                    .await?;
+                // 未落 sys_backup_log 失败行的备份前置失败（如磁盘余量不足在插 running 行前被拒）
+                let unlogged = crate::observability::metrics::MetricsRegistry::global()
+                    .count_recent_event(
+                        crate::observability::metrics::RECENT_EVENT_BACKUP_FAILURE_UNLOGGED,
+                        std::time::Duration::from_secs(24 * 3600),
+                    );
+                Ok((logged_failed + unlogged) as f64)
+            }
+            AlertMetric::HttpsRejected5m => Ok(
+                crate::observability::metrics::MetricsRegistry::global().count_recent_event(
+                    crate::observability::metrics::RECENT_EVENT_HTTPS_REJECTED,
+                    std::time::Duration::from_secs(300),
+                ) as f64,
+            ),
+            AlertMetric::OtlpExportErrors5m => Ok(
+                crate::observability::metrics::MetricsRegistry::global().count_recent_event(
+                    crate::observability::metrics::RECENT_EVENT_OTLP_ERROR,
+                    std::time::Duration::from_secs(300),
+                ) as f64,
+            ),
+            AlertMetric::OtlpExportDropped5m => Ok(
+                crate::observability::metrics::MetricsRegistry::global().count_recent_event(
+                    crate::observability::metrics::RECENT_EVENT_OTLP_DROPPED,
+                    std::time::Duration::from_secs(300),
+                ) as f64,
+            ),
         }
     }
 
@@ -2748,5 +2842,119 @@ mod tests {
             .delete_channel(vec![channel_id], 0, Some(1), "b570")
             .await
             .expect("解除模板与告警引用后可删渠道");
+    }
+
+    /// b648：新告警指标必须从真实数据源采集——备份失败读 sys_backup_log（只计 24h 内 failed），
+    /// HTTPS 拒绝 / OTLP 错误 / OTLP 丢弃读 MetricsRegistry 近期窗口（不造常量、不依赖外部服务）。
+    #[tokio::test]
+    async fn new_alert_metrics_read_real_backup_log_and_recent_event_sources() {
+        use crate::entity::sys_backup_log::ActiveModel as BackupActive;
+        use crate::shared_store::{LocalStore, SharedStore};
+        use sea_orm::{ActiveModelTrait, Set};
+        use std::sync::Arc;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let config_path = format!("{}/config/config.toml", env!("CARGO_MANIFEST_DIR"));
+        let config = Arc::new(crate::config::settings::Settings::from_file(&config_path).unwrap());
+        let svc = super::SysAlertService::new(db.clone(), store, config);
+        let now = crate::common::datetime::now_naive();
+        for (id, status, created_at) in [
+            (648001_i64, "failed", now),
+            (648002_i64, "success", now),
+            (648003_i64, "failed", now - chrono::Duration::hours(25)),
+        ] {
+            BackupActive {
+                tenant_id: Set(0),
+                backup_id: Set(id),
+                file_name: Set(format!("b648_{id}.sql")),
+                file_path: Set(format!("/tmp/b648_{id}.sql")),
+                file_size: Set(1),
+                backup_type: Set("manual".into()),
+                status: Set(status.into()),
+                error_msg: Set(None),
+                create_by: Set(Some("b648".into())),
+                create_time: Set(Some(created_at)),
+            }
+            .insert(&db)
+            .await
+            .expect("插入备份日志测试行");
+        }
+        assert_eq!(
+            svc.metric_value(super::AlertMetric::BackupFailed24h)
+                .await
+                .expect("采集 backup_failed_24h"),
+            1.0,
+            "只能计最近 24h 的 failed 行（success 与 25h 前失败不得混入）"
+        );
+
+        let reg = crate::observability::metrics::MetricsRegistry::global();
+        let https_before = svc
+            .metric_value(super::AlertMetric::HttpsRejected5m)
+            .await
+            .unwrap();
+        reg.record_https_rejection();
+        let https_after = svc
+            .metric_value(super::AlertMetric::HttpsRejected5m)
+            .await
+            .unwrap();
+        assert!(
+            https_after >= https_before + 1.0,
+            "https_rejected_5m 必须真实读取近期事件窗口（before={https_before}, after={https_after}）"
+        );
+
+        let err_before = svc
+            .metric_value(super::AlertMetric::OtlpExportErrors5m)
+            .await
+            .unwrap();
+        reg.record_recent_event(crate::observability::metrics::RECENT_EVENT_OTLP_ERROR);
+        let err_after = svc
+            .metric_value(super::AlertMetric::OtlpExportErrors5m)
+            .await
+            .unwrap();
+        assert!(
+            err_after >= err_before + 1.0,
+            "otlp_export_errors_5m 必须读取错误事件窗口"
+        );
+
+        let drop_before = svc
+            .metric_value(super::AlertMetric::OtlpExportDropped5m)
+            .await
+            .unwrap();
+        reg.record_recent_event(crate::observability::metrics::RECENT_EVENT_OTLP_DROPPED);
+        let drop_after = svc
+            .metric_value(super::AlertMetric::OtlpExportDropped5m)
+            .await
+            .unwrap();
+        assert!(
+            drop_after >= drop_before + 1.0,
+            "otlp_export_dropped_5m 必须读取丢弃事件窗口"
+        );
+
+        // b648 形状锁：告警触发只在抢占成功路径上派发 alert.triggered，且事件键走常量。
+        let src = include_str!("sys_alert_service.rs");
+        let eval = crate::common::prod_scan::fn_body(src, "async fn evaluate_rule_detailed(")
+            .expect("evaluate_rule_detailed 必须存在");
+        assert!(eval.contains("emit_alert_triggered(rule, value, notify_status)"));
+        let emit = crate::common::prod_scan::fn_body(src, "fn emit_alert_triggered(")
+            .expect("emit_alert_triggered 必须存在");
+        assert!(emit.contains("ALERT_TRIGGERED_EVENT_KEY"));
+        assert!(emit.contains("ALERT_OPERATOR_TID"));
+        for field in [
+            "ruleId",
+            "ruleName",
+            "metric",
+            "comparator",
+            "threshold",
+            "value",
+            "notifyStatus",
+        ] {
+            assert!(
+                emit.contains(&format!("\"{field}\"")),
+                "WebHook 负载缺字段 {field}"
+            );
+        }
     }
 }
