@@ -9,6 +9,9 @@ pub mod atomic_write;
 pub mod audit_snapshot;
 pub mod audit_tables;
 pub mod background;
+// 异步任务取消的进程内加速通知（b640）：权威事实源仍是 sys_task 状态机，
+// 本模块只唤醒当前实例上排队取闸的 worker；必须在首个 #[cfg(test)] 之前声明。
+pub mod async_task_cancel;
 // 批量操作入参归一（去重保序的唯一实现；重复 id 不得被判成"不存在"）
 pub mod batch_ids;
 // 「按时间区间清理」判据的单一事实源（b419）：空白串不得被当成区间模式，

@@ -385,6 +385,16 @@ error:
   task:
     not_found: Task does not exist
     id_invalid: Invalid task ID
+    async_task_control_unsupported: Only async import/export tasks support this action
+    async_task_action_forbidden: Only the task creator or a platform superadmin can operate on this task
+    async_task_cancel_not_pending: The task has started or finished and cannot be cancelled (only queued tasks can be cancelled)
+    async_task_retry_not_terminal: Only failed or cancelled tasks can be retried
+    async_task_retry_unsupported: Only async import/export tasks support retry
+    async_task_retry_source_missing: Source input file or execution metadata no longer exists; cannot retry
+    async_task_meta_invalid: Task execution metadata is corrupted or has an unsupported version
+    async_task_store_unavailable: Shared-state store is temporarily unavailable, please retry later
+    async_export_cancelled: Task cancelled before export started
+    async_import_cancelled: Task cancelled before import started
     async_export_forbidden: You do not have export permission for this module
     async_export_filter_invalid: "Invalid async export filter: %{reason}"
     async_export_fields_too_many: Too many export fields selected or a field name is too long
@@ -919,6 +929,8 @@ error:
     not_found: "Rule not found"
 
 msg:
+  task:
+    async_cancelled_by_user: Cancelled by user
   flow:
     todo_created: You have a new approval task to handle
   success:

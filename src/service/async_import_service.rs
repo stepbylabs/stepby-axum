@@ -27,14 +27,16 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::common::AppError;
+use crate::common::async_task_cancel;
 use crate::common::background::spawn_tracked;
-use crate::common::resource_gate::{HeavyEntry, enter_waiting};
+use crate::common::resource_gate::HeavyEntry;
 use crate::entity::sys_task::Model as SysTaskModel;
 use crate::middleware::Operator;
 use crate::service::async_export_service::{ExportDownload, build_download_response};
 use crate::service::import_parse::ImportErrorItem;
 use crate::service::sys_task_service::TaskCreateDto;
 use crate::state::AppState;
+use crate::storage::StorageBackend;
 
 /// `sys_task.task_type` 白名单成员（同步于 `sys_task_service::TASK_TYPES` 与前端筛选项）。
 pub const ASYNC_IMPORT_TASK_TYPE: &str = "async_import";
@@ -178,8 +180,11 @@ pub struct AsyncImportSubmitVo {
     pub task_id: i64,
 }
 
+/// 异步导入元数据版本（侧车 JSON，供失败/取消任务重试；成功任务会清理该文件）。
+pub const ASYNC_IMPORT_META_VERSION: u32 = 1;
+
 /// 后台任务参数（在请求 task-local 内捕获 locale 与默认口令，spawn 后显式注入）。
-struct PreparedJob {
+pub(crate) struct PreparedJob {
     task_id: i64,
     module: AsyncImportModule,
     tenant_id: i64,
@@ -190,6 +195,19 @@ struct PreparedJob {
     locale: String,
 }
 
+/// 重试所需的持久化元数据（b640）：只保存执行必需的非敏感参数，不落任何口令。
+///
+/// 失败/取消任务保留原上传文件 + 本元数据侧车，直到任务被删除或保留期清理；
+/// 重试时由当前操作者权限重新校验，用户模块的初始口令按重试时租户配置重新解析。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncImportMeta {
+    pub version: u32,
+    pub module: AsyncImportModule,
+    pub update_support: bool,
+    pub locale: String,
+}
+
 /// 上传原件存储键。任务行删除后由 [`delete_job_files_with_storage`] 幂等清理。
 pub fn input_storage_key(task_id: i64) -> String {
     format!("input-{task_id}.xlsx")
@@ -198,6 +216,11 @@ pub fn input_storage_key(task_id: i64) -> String {
 /// 失败行报告存储键（始终生成；全部成功时为仅含表头的空报告，下载入口无特殊情况）。
 pub fn report_storage_key(task_id: i64) -> String {
     format!("report-{task_id}.xlsx")
+}
+
+/// 重试元数据侧车存储键（b640）；成功任务清理，失败/取消任务保留供重试。
+pub fn meta_storage_key(task_id: i64) -> String {
+    format!("meta-{task_id}.json")
 }
 
 /// 校验模块级权限（模板/预检/提交共用；PAT 需用户权限 + scope 同时覆盖）。
@@ -374,7 +397,96 @@ pub async fn precheck(
     })
 }
 
-/// 提交异步导入：权限校验 → 文件/结构预检 → 解析初始口令 → 建任务 → 持久化原件 → 启动 worker。
+/// 用户模块初始口令在入队前解析（读取失败按 503 且不创建任务；重试时按源任务租户重解析）。
+async fn resolve_default_password(
+    state: &AppState,
+    module: AsyncImportModule,
+    tenant_id: i64,
+) -> Result<Option<String>, AppError> {
+    match module {
+        AsyncImportModule::User => Ok(Some(
+            crate::handler::sys_user_handler::resolve_import_default_password(
+                state
+                    .config_service
+                    .get_config_value_by_key_cached("sys.user.initPassword", Some(tenant_id))
+                    .await,
+            )?,
+        )),
+        AsyncImportModule::Post
+        | AsyncImportModule::DictType
+        | AsyncImportModule::DictData
+        | AsyncImportModule::Dept
+        | AsyncImportModule::Role
+        | AsyncImportModule::Config => Ok(None),
+    }
+}
+
+async fn persist_import_meta(
+    storage: &dyn StorageBackend,
+    tenant_id: i64,
+    task_id: i64,
+    meta: &AsyncImportMeta,
+) -> Result<(), AppError> {
+    let bytes = serde_json::to_vec(meta).map_err(|err| {
+        tracing::warn!(task_id = task_id, error = %err, "异步导入元数据序列化失败");
+        AppError::internal(&crate::tr!("error.task.async_task_meta_invalid"))
+    })?;
+    storage
+        .save(
+            ASYNC_IMPORT_DIR,
+            tenant_id,
+            &meta_storage_key(task_id),
+            "",
+            &bytes,
+        )
+        .await?;
+    Ok(())
+}
+
+/// 任务行已建但输入/元数据持久化失败时的事务性清理（b640）：
+/// 先落 failed 再删除任务行与可能残留的文件，避免用户收到提交失败却在任务中心看到幽灵行。
+async fn cleanup_created_import_task(state: &AppState, task_id: i64, tenant_id: i64, reason: &str) {
+    let msg = crate::common::redact::fold_abs_paths(reason);
+    match state.task_service.fail_task(task_id, msg, state).await {
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(
+                task_id = task_id,
+                error = %crate::common::redact::fold_abs_paths(&err.to_string()),
+                "异步导入创建失败清理：failed 终态未落库，保留任务行"
+            );
+            return;
+        }
+    }
+    if let Ok(storage) = state.resolve_storage().await {
+        delete_job_files_with_storage(storage.as_ref(), task_id, tenant_id).await;
+    }
+    if let Err(err) = state
+        .task_service
+        .delete_tasks(vec![task_id], tenant_id)
+        .await
+    {
+        tracing::warn!(
+            task_id = task_id,
+            error = %crate::common::redact::fold_abs_paths(&err.to_string()),
+            "异步导入创建失败清理：删除任务行失败（行已 failed，可由用户手动删除）"
+        );
+    }
+}
+
+/// 启动已准备好的异步导入 worker（submit 与 retry 共用同一入口，避免两套 spawn 参数漂移）。
+pub(crate) fn spawn_prepared_job(state: Arc<AppState>, job: PreparedJob) {
+    spawn_tracked(
+        "asyncImport",
+        ASYNC_IMPORT_SPAWN_BUDGET,
+        Some(crate::observability::metrics::MetricsRegistry::global()),
+        async move {
+            run_job(state, job).await;
+        },
+    );
+}
+
+/// 提交异步导入：权限校验 → 文件/结构预检 → 解析初始口令 → 建任务 → 持久化原件/元数据 → 启动 worker。
 #[allow(clippy::too_many_arguments)]
 pub async fn submit(
     state: &Arc<AppState>,
@@ -399,25 +511,7 @@ pub async fn submit(
 
     // 初始口令只在用户导入入队前解析：读取失败按既有口径 503 且不创建任务
     // （避免任务先成功建行再失败）；其他模块不需要该配置。
-    let default_password = match module {
-        AsyncImportModule::User => Some(
-            crate::handler::sys_user_handler::resolve_import_default_password(
-                state
-                    .config_service
-                    .get_config_value_by_key_cached(
-                        "sys.user.initPassword",
-                        Some(operator.tenant_id()),
-                    )
-                    .await,
-            )?,
-        ),
-        AsyncImportModule::Post
-        | AsyncImportModule::DictType
-        | AsyncImportModule::DictData
-        | AsyncImportModule::Dept
-        | AsyncImportModule::Role
-        | AsyncImportModule::Config => None,
-    };
+    let default_password = resolve_default_password(state, module, operator.tenant_id()).await?;
 
     let task = state
         .task_service
@@ -438,8 +532,13 @@ pub async fn submit(
     let storage = match state.resolve_storage().await {
         Ok(s) => s,
         Err(err) => {
-            let msg = crate::common::redact::fold_abs_paths(&err.to_string());
-            let _ = state.task_service.fail_task(task.task_id, msg, state).await;
+            cleanup_created_import_task(
+                state,
+                task.task_id,
+                operator.tenant_id(),
+                &err.to_string(),
+            )
+            .await;
             return Err(err.into());
         }
     };
@@ -453,15 +552,23 @@ pub async fn submit(
         )
         .await
     {
-        let msg = crate::common::redact::fold_abs_paths(&err.to_string());
-        if let Err(e) = state.task_service.fail_task(task.task_id, msg, state).await {
-            tracing::warn!(
-                task_id = task.task_id,
-                action = "fail_task",
-                error = %crate::common::redact::fold_abs_paths(&e.to_string()),
-                "异步导入原件保存失败后，失败终态未能落库"
-            );
-        }
+        cleanup_created_import_task(state, task.task_id, operator.tenant_id(), &err.to_string())
+            .await;
+        return Err(err);
+    }
+
+    let locale = crate::common::i18n::current_locale().to_string();
+    let meta = AsyncImportMeta {
+        version: ASYNC_IMPORT_META_VERSION,
+        module,
+        update_support,
+        locale: locale.clone(),
+    };
+    if let Err(err) =
+        persist_import_meta(storage.as_ref(), operator.tenant_id(), task.task_id, &meta).await
+    {
+        cleanup_created_import_task(state, task.task_id, operator.tenant_id(), &err.to_string())
+            .await;
         return Err(err);
     }
 
@@ -473,60 +580,197 @@ pub async fn submit(
         operator_user_id: user_id,
         update_support,
         default_password,
-        locale: crate::common::i18n::current_locale().to_string(),
+        locale,
     };
-    let worker_state = state.clone();
-    spawn_tracked(
-        "asyncImport",
-        ASYNC_IMPORT_SPAWN_BUDGET,
-        Some(crate::observability::metrics::MetricsRegistry::global()),
-        async move {
-            run_job(worker_state, job).await;
-        },
-    );
+    spawn_prepared_job(state.clone(), job);
 
     Ok(AsyncImportSubmitVo {
         task_id: task.task_id,
     })
 }
 
-/// 后台 worker 外壳：注入 locale、统一超时兜底（超时主动落 failed）、任何结局都清理上传原件。
+/// 由失败/取消的异步导入任务构造新任务（b640，不 spawn）。
+///
+/// 仅校验/读取与建行落盘；重试幂等槽由 `async_task_control` 在新任务落盘后、
+/// spawn 之前写入，保证槽写入失败时不会留下已启动的孤儿 worker。
+pub(crate) async fn prepare_retry_job(
+    state: &Arc<AppState>,
+    operator: &Operator,
+    source: &SysTaskModel,
+) -> Result<(i64, PreparedJob), AppError> {
+    if source.task_type != ASYNC_IMPORT_TASK_TYPE {
+        return Err(AppError::bad_request(&crate::tr!(
+            "error.task.async_task_retry_unsupported"
+        )));
+    }
+    if !matches!(source.status.as_str(), "failed" | "cancelled") {
+        return Err(AppError::conflict(&crate::tr!(
+            "error.task.async_task_retry_not_terminal"
+        )));
+    }
+    let storage = state.resolve_storage().await?;
+    let Some(input_bytes) = storage
+        .read(
+            ASYNC_IMPORT_DIR,
+            source.tenant_id,
+            &input_storage_key(source.task_id),
+        )
+        .await?
+    else {
+        return Err(AppError::conflict(&crate::tr!(
+            "error.task.async_task_retry_source_missing"
+        )));
+    };
+    let Some(meta_bytes) = storage
+        .read(
+            ASYNC_IMPORT_DIR,
+            source.tenant_id,
+            &meta_storage_key(source.task_id),
+        )
+        .await?
+    else {
+        return Err(AppError::conflict(&crate::tr!(
+            "error.task.async_task_retry_source_missing"
+        )));
+    };
+    let meta: AsyncImportMeta = serde_json::from_slice(&meta_bytes).map_err(|err| {
+        tracing::warn!(task_id = source.task_id, error = %err, "异步导入重试元数据损坏");
+        AppError::conflict(&crate::tr!("error.task.async_task_meta_invalid"))
+    })?;
+    if meta.version != ASYNC_IMPORT_META_VERSION {
+        return Err(AppError::conflict(&crate::tr!(
+            "error.task.async_task_meta_invalid"
+        )));
+    }
+    // 权限按**当前重试操作者**重新校验（不能沿用源任务创建时权限——可能已被回收）。
+    ensure_module_permission(state, operator, meta.module, meta.update_support).await?;
+    validate_import_upload(Some("retry.xlsx"), input_bytes.len())?;
+    let checked = precheck_module_bytes(meta.module, &input_bytes)?;
+    if checked.total_rows == 0 {
+        return Err(AppError::bad_request(&crate::tr!(
+            "error.task.async_import_empty"
+        )));
+    }
+    let user_id = operator.user_id_i64()?;
+    let default_password = resolve_default_password(state, meta.module, source.tenant_id).await?;
+
+    let task = state
+        .task_service
+        .create_task(
+            TaskCreateDto {
+                task_type: ASYNC_IMPORT_TASK_TYPE.to_string(),
+                // 沿用源任务名称，保持任务中心可追溯（同一业务对象的重试记录成对出现）
+                task_name: source.task_name.clone(),
+                total: 100,
+                operator_id: Some(user_id),
+            },
+            operator.username(),
+            source.tenant_id,
+            state,
+        )
+        .await?;
+
+    if let Err(err) = storage
+        .save(
+            ASYNC_IMPORT_DIR,
+            source.tenant_id,
+            &input_storage_key(task.task_id),
+            "",
+            &input_bytes,
+        )
+        .await
+    {
+        cleanup_created_import_task(state, task.task_id, source.tenant_id, &err.to_string()).await;
+        return Err(err);
+    }
+    let new_meta = AsyncImportMeta {
+        version: ASYNC_IMPORT_META_VERSION,
+        module: meta.module,
+        update_support: meta.update_support,
+        locale: if meta.locale.trim().is_empty() {
+            "zh-CN".to_string()
+        } else {
+            meta.locale
+        },
+    };
+    if let Err(err) =
+        persist_import_meta(storage.as_ref(), source.tenant_id, task.task_id, &new_meta).await
+    {
+        cleanup_created_import_task(state, task.task_id, source.tenant_id, &err.to_string()).await;
+        return Err(err);
+    }
+
+    let job = PreparedJob {
+        task_id: task.task_id,
+        module: new_meta.module,
+        tenant_id: source.tenant_id,
+        operator_username: operator.username().to_string(),
+        operator_user_id: user_id,
+        update_support: new_meta.update_support,
+        default_password,
+        locale: new_meta.locale,
+    };
+    Ok((task.task_id, job))
+}
+
+/// 后台 worker 外壳：注入 locale、统一超时兜底（超时主动落 failed）、按结局保留/清理文件。
 async fn run_job(state: Arc<AppState>, job: PreparedJob) {
     let task_id = job.task_id;
     let tenant_id = job.tenant_id;
     let locale = job.locale.clone();
+    // b640：注册本地取消通道（仅用于低延迟唤醒等闸；权威状态仍是 sys_task）。
+    let (_cancel_guard, cancel_rx) = async_task_cancel::register(task_id);
     let result = tokio::time::timeout(
         Duration::from_secs(ASYNC_IMPORT_JOB_TIMEOUT_SECS),
-        crate::common::i18n::LOCALE.scope(locale, execute_job(state.clone(), job)),
+        crate::common::i18n::LOCALE.scope(locale, execute_job(state.clone(), job, cancel_rx)),
     )
     .await;
-    let failure = match result {
+    let failure = match &result {
         Ok(Ok(())) => None,
         Ok(Err(err)) => Some(crate::common::redact::fold_abs_paths(&err.to_string())),
         Err(_) => Some(crate::tr!("error.task.async_import_timeout").to_string()),
     };
     if let Some(msg) = failure {
-        tracing::warn!(task_id = task_id, error = %msg, "异步导入失败");
-        if let Err(e) = state.task_service.fail_task(task_id, msg, &state).await {
-            tracing::warn!(
+        match state
+            .task_service
+            .fail_task(task_id, msg.clone(), &state)
+            .await
+        {
+            Ok(row) if row.status == crate::service::sys_task_service::TASK_STATUS_CANCELLED => {
+                tracing::info!(
+                    task_id = task_id,
+                    "异步导入已取消（保留原件与元数据供重试）"
+                );
+            }
+            Ok(_) => {
+                tracing::warn!(task_id = task_id, error = %msg, "异步导入失败（保留原件与元数据供重试）")
+            }
+            Err(e) => tracing::warn!(
                 task_id = task_id,
                 action = "fail_task",
                 error = %crate::common::redact::fold_abs_paths(&e.to_string()),
                 "异步导入失败终态未能落库（任务会停在 running）"
-            );
+            ),
         }
     }
-    // 上传原件只在执行期间需要；成功/失败/超时都清理（幂等，任务删除清理仍保留兜底）。
-    if let Ok(storage) = state.resolve_storage().await
-        && let Err(err) = storage
-            .delete(ASYNC_IMPORT_DIR, tenant_id, &input_storage_key(task_id))
-            .await
+    // b640：成功任务清理原件与元数据（不可重试）；失败/取消保留原件与元数据直到任务删除
+    // 或保留期清理，供任务中心重试。清理幂等，任务删除清理仍保留兜底。
+    if result.as_ref().is_ok_and(|inner| inner.is_ok())
+        && let Ok(storage) = state.resolve_storage().await
     {
-        tracing::warn!(
-            task_id = task_id,
-            error = %crate::common::redact::fold_abs_paths(&err.to_string()),
-            "异步导入上传原件清理失败（文件可能残留）"
-        );
+        for (label, key) in [
+            ("input", input_storage_key(task_id)),
+            ("meta", meta_storage_key(task_id)),
+        ] {
+            if let Err(err) = storage.delete(ASYNC_IMPORT_DIR, tenant_id, &key).await {
+                tracing::warn!(
+                    task_id = task_id,
+                    file = label,
+                    error = %crate::common::redact::fold_abs_paths(&err.to_string()),
+                    "异步导入成功后文件清理失败（文件可能残留）"
+                );
+            }
+        }
     }
 }
 
@@ -546,13 +790,55 @@ async fn report_progress(state: &AppState, task_id: i64, current: i64) {
     }
 }
 
-/// 执行导入：读原件 → 等用户导入闸 → 按模块复用对应导入校验/落库 → 生成失败行报告 → 完成任务。
-async fn execute_job(state: Arc<AppState>, job: PreparedJob) -> Result<(), AppError> {
+/// 执行导入：等用户导入闸（可取消）→ 确认 pending→running → 读原件 → 按模块复用对应
+/// 导入校验/落库 → 生成失败行报告 → 完成任务。
+///
+/// b640 取消语义：任务在排队阶段保持 `pending`，只有取到许可后才由
+/// `update_progress` 原子推进为 `running`；取消接口只 CAS `pending → cancelled`，
+/// 二者在同一行上互斥 ⇒ 不会出现"数据已写入却显示已取消"的假终态。
+async fn execute_job(
+    state: Arc<AppState>,
+    job: PreparedJob,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), AppError> {
     let task_id = job.task_id;
-    report_progress(&state, task_id, 10).await;
 
-    // 与同步用户导入共用同一把 4 路许可：后台任务排队等待，不把合法任务 429 判死。
-    let _gate = enter_waiting(HeavyEntry::UserImport).await;
+    // 与同步用户导入共用同一把 4 路许可：后台任务排队等待，不把合法任务 429 判死；
+    // 排队期间监听取消通知 + 周期回查 DB（跨实例取消也能在等闸时收敛）。
+    let gate = {
+        let wait_state = state.clone();
+        crate::common::resource_gate::enter_waiting_cancellable(
+            HeavyEntry::UserImport,
+            async move {
+                async_task_cancel::wait_until_cancelled(
+                    &wait_state,
+                    task_id,
+                    &mut cancel_rx,
+                    Duration::from_secs(1),
+                )
+                .await;
+            },
+        )
+        .await
+    };
+    let Some(_gate) = gate else {
+        return Err(AppError::new(
+            409,
+            crate::tr!("error.task.async_import_cancelled"),
+        ));
+    };
+
+    // 原子认领 pending→running（若取消 CAS 先赢，这里返回 cancelled 行 → 中止且不读文件）。
+    let claimed = state
+        .task_service
+        .update_progress(task_id, 10, Some(100), &state)
+        .await?;
+    if claimed.status != "running" {
+        return Err(AppError::new(
+            409,
+            crate::tr!("error.task.async_import_aborted_terminal"),
+        ));
+    }
     report_progress(&state, task_id, 20).await;
 
     let storage = state.resolve_storage().await?;
@@ -692,10 +978,28 @@ async fn execute_job(state: Arc<AppState>, job: PreparedJob) -> Result<(), AppEr
         success = result.success,
         failed = result.error_list.len()
     );
-    state
+    let done = state
         .task_service
         .complete_task(task_id, Some(msg.to_string()), &state)
         .await?;
+    if done.status != "success" {
+        // 终态竞争失败（极端超时被回收器判 failed/取消）：清掉刚落盘的无主报告。
+        let report_key = report_storage_key(task_id);
+        if let Err(err) = storage
+            .delete(ASYNC_IMPORT_DIR, job.tenant_id, &report_key)
+            .await
+        {
+            tracing::warn!(
+                task_id = task_id,
+                error = %crate::common::redact::fold_abs_paths(&err.to_string()),
+                "异步导入终态竞争失败后的无主报告清理失败（文件可能残留）"
+            );
+        }
+        return Err(AppError::new(
+            409,
+            crate::tr!("error.task.async_import_aborted_terminal"),
+        ));
+    }
     Ok(())
 }
 
@@ -779,6 +1083,7 @@ pub async fn delete_job_files_with_storage(
     for (label, key) in [
         ("input", input_storage_key(task_id)),
         ("report", report_storage_key(task_id)),
+        ("meta", meta_storage_key(task_id)),
     ] {
         if let Err(err) = storage.delete(ASYNC_IMPORT_DIR, tenant_id, &key).await {
             tracing::warn!(
@@ -1051,6 +1356,23 @@ mod tests {
     fn storage_keys_are_task_scoped() {
         assert_eq!(input_storage_key(42), "input-42.xlsx");
         assert_eq!(report_storage_key(42), "report-42.xlsx");
+        assert_eq!(meta_storage_key(42), "meta-42.json");
         assert_ne!(input_storage_key(42), report_storage_key(42));
+        assert_ne!(report_storage_key(42), meta_storage_key(42));
+    }
+
+    #[test]
+    fn retry_meta_roundtrip_keeps_module_update_and_locale() {
+        let meta = AsyncImportMeta {
+            version: ASYNC_IMPORT_META_VERSION,
+            module: AsyncImportModule::Config,
+            update_support: true,
+            locale: "en-US".to_string(),
+        };
+        let raw = serde_json::to_vec(&meta).unwrap();
+        let back: AsyncImportMeta = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(back, meta);
+        assert!(raw.windows(15).any(|w| w == b"\"updateSupport\""));
+        assert!(!String::from_utf8_lossy(&raw).contains("password"));
     }
 }

@@ -26,6 +26,16 @@ pub fn task_routes() -> Router<Arc<AppState>> {
             "/system/task/{taskId}/replay-ref",
             get(sys_task_handler::replay_ref),
         )
+        // b640：异步导入/导出任务控制（仅页面可见任务 + service 归属/模块权限；
+        // 取消只允许排队态 pending，重试只允许 failed/cancelled 并新建任务）。
+        .route(
+            "/system/task/{taskId}/cancel",
+            post(sys_task_handler::cancel_async_task),
+        )
+        .route(
+            "/system/task/{taskId}/retry",
+            post(sys_task_handler::retry_async_task),
+        )
         // b632：通用异步大导出。路径刻意不含 "export" 子串也不以 /export 结尾：
         // 提交只入队不执行重导出，不应被 export_gate 的同步导出 precheck 429 拦下；
         // 下载是 GET 外带面，独立限流档 + EgressKind::AsyncExportDownload 出站审计。

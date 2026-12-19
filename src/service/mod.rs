@@ -14,6 +14,7 @@
 pub mod acme_service;
 pub mod async_export_service;
 pub mod async_import_service;
+pub mod async_task_control;
 pub mod auth_service;
 pub mod dashboard_service;
 pub mod data_rule_service;

@@ -177,6 +177,58 @@ pub async fn replay_ref(
     Ok(AjaxResult::success(vo))
 }
 
+/// POST /system/task/{taskId}/cancel
+/// 取消仍在排队中的异步导入/导出任务（b640）。
+///
+/// 路由权限挂 `system:task:remove`（任务管理写面）；服务层校验任务创建者或非 PAT 平台超管归属，
+/// 仅 `pending` 任务可取消（`running` 返回 409），终态 `cancelled` 幂等返回。
+#[utoipa::path(
+    post,
+    path = "/system/task/{taskId}/cancel",
+    params(("taskId" = i64, Path, description = "异步任务 ID")),
+    responses(
+        (status = 200, description = "已取消", body = AjaxResult<crate::service::async_task_control::AsyncTaskActionVo>),
+        (status = 403, description = "非任务创建者/超管无权操作"),
+        (status = 404, description = "任务不存在"),
+        (status = 409, description = "任务已开始执行或已结束，无法取消"),
+    ),
+    tag = "system-task"
+)]
+pub async fn cancel_async_task(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    Path(task_id): Path<i64>,
+) -> Result<AjaxResult<crate::service::async_task_control::AsyncTaskActionVo>, AppError> {
+    let vo = crate::service::async_task_control::cancel(&state, &operator, task_id).await?;
+    Ok(AjaxResult::success(vo))
+}
+
+/// POST /system/task/{taskId}/retry
+/// 重试失败/已取消的异步导入/导出任务（b640，新建一条任务并返回新 taskId）。
+///
+/// 幂等：同一源任务的重复请求返回同一个子任务；重试前按当前操作者重新校验模块权限。
+#[utoipa::path(
+    post,
+    path = "/system/task/{taskId}/retry",
+    params(("taskId" = i64, Path, description = "源异步任务 ID")),
+    responses(
+        (status = 200, description = "已创建重试任务（返回新 taskId 或幂等命中的子任务）", body = AjaxResult<crate::service::async_task_control::AsyncTaskActionVo>),
+        (status = 403, description = "非任务创建者/超管或缺少模块权限"),
+        (status = 404, description = "任务不存在"),
+        (status = 409, description = "任务状态或源元数据不满足重试条件"),
+        (status = 503, description = "共享态存储不可用"),
+    ),
+    tag = "system-task"
+)]
+pub async fn retry_async_task(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    Path(task_id): Path<i64>,
+) -> Result<AjaxResult<crate::service::async_task_control::AsyncTaskActionVo>, AppError> {
+    let vo = crate::service::async_task_control::retry(&state, &operator, task_id).await?;
+    Ok(AjaxResult::success(vo))
+}
+
 /// POST /system/async-task/submit
 /// 提交通用异步大导出任务（b632）。
 ///

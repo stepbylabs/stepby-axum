@@ -32,8 +32,9 @@ impl SysTaskRepository {
     /// 未结束态（可以被推进/落终态的状态）。
     ///
     /// 取值集合与前端 `TaskProgress` 的"进行中"过滤**同源**（`pending` / `running`），
-    /// 终态即 `success` / `failed`——两侧各写一份必然漂，故这里只登记"未结束"那一侧，
-    /// 新状态默认按"未结束"处理（漏登记的结果是进度被拒绝写入，而不是终态被覆盖）。
+    /// 终态即 `success` / `failed` / `cancelled`（b640 新增取消终态）——两侧各写一份
+    /// 必然漂，故这里只登记"未结束"那一侧，新状态默认按"未结束"处理（漏登记的结果是
+    /// 进度被拒绝写入，而不是终态被覆盖）。
     pub const OPEN_STATUSES: &'static [&'static str] = &["pending", "running"];
 
     /// 多条件分页查询
@@ -200,6 +201,39 @@ impl SysTaskRepository {
         let res = upd
             .filter(Column::TaskId.eq(task_id))
             .filter(Column::Status.is_in(Self::OPEN_STATUSES.iter().copied()))
+            .exec(self.base.db())
+            .await?;
+        if res.rows_affected == 0 {
+            return Ok(None);
+        }
+        self.find_by_id(task_id).await
+    }
+
+    /// 取消**仍在排队（pending）**的任务（b640）。
+    ///
+    /// 只允许 `pending → cancelled`，与 worker 取闸后的 `advance_progress_if_open`
+    /// （`pending → running`）在同一行上构成互斥 CAS：二者只有一个能改到行。
+    /// 已 `running` 的任务不提供中断——导入事务/逐行写入无法安全回滚，导出渲染也
+    /// 不受取消检查点控制，硬标取消会出现"界面已取消但数据已落库/产物已写出"的
+    /// 假终态。调用方拿到 `Ok(None)` 后重读当前状态决定 409 或幂等返回。
+    pub async fn cancel_if_pending(
+        &self,
+        task_id: i64,
+        result_msg: &str,
+        now: NaiveDateTime,
+    ) -> Result<Option<Model>, DbErr> {
+        let res = SysTask::update_many()
+            .col_expr(Column::Status, Expr::value("cancelled".to_string()))
+            .col_expr(
+                Column::ResultMsg,
+                Expr::value(Some(crate::common::text_limit::clamp_chars(
+                    result_msg,
+                    crate::common::text_limit::LOG_TEXT_COLUMN_MAX_CHARS,
+                ))),
+            )
+            .col_expr(Column::UpdateTime, Expr::value(Some(now)))
+            .filter(Column::TaskId.eq(task_id))
+            .filter(Column::Status.eq("pending"))
             .exec(self.base.db())
             .await?;
         if res.rows_affected == 0 {

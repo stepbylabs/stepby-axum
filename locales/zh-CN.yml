@@ -384,6 +384,16 @@ error:
   task:
     not_found: 任务不存在
     id_invalid: 任务 ID 不合法
+    async_task_control_unsupported: 仅异步导入/导出任务支持该操作
+    async_task_action_forbidden: 只有任务创建者或平台超管可以操作该任务
+    async_task_cancel_not_pending: 任务已开始执行或已结束，无法取消（仅排队中的任务可取消）
+    async_task_retry_not_terminal: 仅失败或已取消的任务可以重试
+    async_task_retry_unsupported: 仅异步导入/导出任务支持重试
+    async_task_retry_source_missing: 原任务输入文件或执行元数据已不存在，无法重试
+    async_task_meta_invalid: 任务执行元数据损坏或版本不支持
+    async_task_store_unavailable: 共享态存储暂不可用，请稍后重试
+    async_export_cancelled: 任务已取消（未开始执行导出）
+    async_import_cancelled: 任务已取消（未开始执行导入）
     async_export_forbidden: 当前用户缺少该模块的导出权限
     async_export_filter_invalid: "异步导出筛选参数不合法：%{reason}"
     async_export_fields_too_many: 导出字段选择过多或字段名过长
@@ -918,6 +928,8 @@ error:
     not_found: "规则不存在"
 
 msg:
+  task:
+    async_cancelled_by_user: 用户手动取消
   flow:
     todo_created: 您有新的审批待办，请及时处理
   success:

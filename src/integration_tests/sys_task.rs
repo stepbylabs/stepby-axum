@@ -344,3 +344,174 @@ async fn test_open_task_cannot_be_deleted() {
         "删除后应查不到"
     );
 }
+
+/// b640：异步任务取消/重试状态机与守卫。
+///
+/// - 仅 `async_import`/`async_export` 支持取消/重试（其它类型 400）；
+/// - 取消只允许 `pending → cancelled`，重复取消幂等；`running` 取消返回 409；
+/// - 取消后迟到的 update_progress/complete/fail 均不得改写终态；
+/// - 重试仅 `failed`/`cancelled` 可发起；源输入/元数据缺失时明确 409 拒绝而非伪造成功。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_async_task_cancel_state_machine_and_retry_guards() {
+    use crate::service::sys_task_service::{SysTaskService, TaskCreateDto};
+
+    let ctx = TestContext::new().await;
+    let svc = SysTaskService::new(ctx.state.db.clone());
+    let mk = |ty: &str, name: &str| TaskCreateDto {
+        task_type: ty.to_string(),
+        task_name: name.to_string(),
+        total: 100,
+        operator_id: Some(1),
+    };
+
+    // 1) pending → cancelled（HTTP 200），重复取消幂等返回 cancelled
+    let task = svc
+        .create_task(
+            mk("async_export", "b640-cancel-pending"),
+            "admin",
+            0,
+            &ctx.state,
+        )
+        .await
+        .expect("创建 pending 任务应成功");
+    let id = task.task_id;
+    let v = ctx
+        .post_json(&format!("/system/task/{id}/cancel"), serde_json::json!({}))
+        .await;
+    assert_eq!(
+        v["data"]["status"], "cancelled",
+        "取消应返回 cancelled: {v}"
+    );
+    assert_eq!(v["data"]["taskId"], id, "取消应返回原任务 ID: {v}");
+    let v = ctx
+        .post_json(&format!("/system/task/{id}/cancel"), serde_json::json!({}))
+        .await;
+    assert_eq!(v["data"]["status"], "cancelled", "重复取消应幂等: {v}");
+
+    // 2) cancelled 是终态：迟到的进度/完成/失败回调都不得改写
+    let after = svc
+        .update_progress(id, 50, Some(100), &ctx.state)
+        .await
+        .expect("update_progress 应返回现状");
+    assert_eq!(
+        after.status, "cancelled",
+        "cancelled 不得被改回 running: {after:?}"
+    );
+    assert_eq!(
+        after.progress, 0,
+        "cancelled 进度不得被迟到回调改写: {after:?}"
+    );
+    let after = svc
+        .complete_task(id, Some("late success".to_string()), &ctx.state)
+        .await
+        .expect("complete_task 应返回现状");
+    assert_eq!(
+        after.status, "cancelled",
+        "cancelled 不得被迟到成功覆盖: {after:?}"
+    );
+    let after = svc
+        .fail_task(id, "late failure".to_string(), &ctx.state)
+        .await
+        .expect("fail_task 应返回现状");
+    assert_eq!(
+        after.status, "cancelled",
+        "cancelled 不得被迟到失败覆盖: {after:?}"
+    );
+
+    // 3) 列表可按 cancelled 筛选到该行
+    let v = ctx
+        .get_json("/system/task/list?status=cancelled&pageNum=1&pageSize=20")
+        .await;
+    let rows = v["rows"].as_array().expect("rows 应为数组");
+    assert!(
+        rows.iter().any(|r| r["taskId"].as_i64() == Some(id)),
+        "cancelled 筛选应包含被取消任务: {v}"
+    );
+
+    // 4) 重试 cancelled 但源侧车元数据不存在 ⇒ 409 明确拒绝（不伪造成功）
+    let (status, body) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            &format!("/system/task/{id}/retry"),
+            Some(serde_json::json!({})),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "缺元数据重试应 409，实际 {status}: {body}"
+    );
+    assert_ne!(body["code"], 200, "缺元数据重试业务码不得为 200: {body}");
+
+    // 5) running 任务不可取消（409）
+    let running = svc
+        .create_task(
+            mk("async_import", "b640-cancel-running"),
+            "admin",
+            0,
+            &ctx.state,
+        )
+        .await
+        .expect("创建任务应成功");
+    let row = svc
+        .update_progress(running.task_id, 10, Some(100), &ctx.state)
+        .await
+        .expect("推进到 running 应成功");
+    assert_eq!(row.status, "running");
+    let (status, body) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            &format!("/system/task/{}/cancel", running.task_id),
+            Some(serde_json::json!({})),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "running 取消应 409，实际 {status}: {body}"
+    );
+    assert_ne!(body["code"], 200, "running 取消业务码不得为 200: {body}");
+
+    // 6) 非异步任务类型不支持取消/重试（400）
+    let other = svc
+        .create_task(mk("other", "b640-other"), "admin", 0, &ctx.state)
+        .await
+        .expect("创建 other 任务应成功");
+    let (status, body) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            &format!("/system/task/{}/cancel", other.task_id),
+            Some(serde_json::json!({})),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "非异步类型取消应 400，实际 {status}: {body}"
+    );
+    assert_ne!(body["code"], 200, "非异步类型取消业务码不得为 200: {body}");
+
+    // 7) pending 任务不可重试（409，仅 failed/cancelled 可重试）
+    let pending = svc
+        .create_task(
+            mk("async_export", "b640-retry-pending"),
+            "admin",
+            0,
+            &ctx.state,
+        )
+        .await
+        .expect("创建 pending 任务应成功");
+    let (status, body) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            &format!("/system/task/{}/retry", pending.task_id),
+            Some(serde_json::json!({})),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "pending 重试应 409，实际 {status}: {body}"
+    );
+    assert_ne!(body["code"], 200, "pending 重试业务码不得为 200: {body}");
+}

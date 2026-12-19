@@ -791,6 +791,19 @@ const PERM_ROUTE_TABLE: &[(&str, &str, &str)] = &[
         "/system/task/{taskId}/replay-ref",
         "system:task:list",
     ),
+    // b640：异步任务取消/重试。取消/重试是写操作，路由挂任务管理写权限
+    // system:task:remove（只读观察者不可操作）；归属（创建者或非 PAT 超管）与重试时
+    // 当前操作者的模块权限/字段白名单在 async_task_control 服务层精确判定。
+    (
+        "POST",
+        "/system/task/{taskId}/cancel",
+        "system:task:remove",
+    ),
+    (
+        "POST",
+        "/system/task/{taskId}/retry",
+        "system:task:remove",
+    ),
     // b632：通用异步大导出。路由权限只挂 system:task:list（任务中心可见性）；
     // 提交接口的真正模块导出权限（monitor:operlog:export 等）在 service 内按模块键
     // 走 effective_perm_allows 判定，下载接口另在 handler 内验任务创建者/超管归属。

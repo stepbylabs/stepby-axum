@@ -115,6 +115,9 @@ const TASK_SORTABLE_COLUMNS: &[(&str, TaskColumn)] = &[
     ("update_time", TaskColumn::UpdateTime),
 ];
 
+/// 任务取消终态（b640）。与 `success`/`failed` 同属终态，不进 `OPEN_STATUSES`。
+pub const TASK_STATUS_CANCELLED: &str = "cancelled";
+
 /// 允许的任务类型白名单。
 ///
 /// 为什么收成白名单（b148）：`task_type` 是前端筛选与标签映射的**唯一键**。开放任意字符串
@@ -300,6 +303,27 @@ impl SysTaskService {
         }
     }
 
+    /// 取消仍在排队（`pending`）的任务（b640）：原子 CAS `pending → cancelled`。
+    ///
+    /// 与 worker 的 `update_progress`（`pending → running`）互斥：`Ok(None)` 表示任务
+    /// 已进入 running 或其它终态，调用方须重读现状决定 409/幂等返回。
+    pub async fn cancel_pending_task(
+        &self,
+        task_id: i64,
+        reason: String,
+        state: &AppState,
+    ) -> Result<Option<SysTaskModel>, ServiceError> {
+        let now = crate::common::datetime::now_naive();
+        let written = self
+            .task_repo
+            .cancel_if_pending(task_id, &reason, now)
+            .await?;
+        if let Some(model) = &written {
+            Self::push_task_progress(state, model);
+        }
+        Ok(written)
+    }
+
     /// 完成任务（success）
     ///
     /// b144 A5：同 `update_progress`——终态之间不得互相覆盖。重复完成（幂等）返回现状
@@ -393,6 +417,11 @@ impl SysTaskService {
                 match row.status.as_str() {
                     "failed" => {
                         tracing::debug!(task_id = task_id, "任务已失败，重复 fail 幂等返回");
+                    }
+                    "cancelled" => {
+                        // b640：取消后 worker 迟到的失败回调（中止/清理阶段）正常现象，
+                        // 不得把 cancelled 覆盖成 failed，也不值得告警刷屏。
+                        tracing::debug!(task_id = task_id, "任务已取消，忽略迟到的 fail 回调");
                     }
                     other => {
                         tracing::warn!(

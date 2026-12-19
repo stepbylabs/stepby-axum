@@ -255,6 +255,8 @@ struct SwaggerAssets;
         crate::handler::sys_task_handler::list,
         crate::handler::sys_task_handler::get_info,
         crate::handler::sys_task_handler::remove,
+        crate::handler::sys_task_handler::cancel_async_task,
+        crate::handler::sys_task_handler::retry_async_task,
         crate::handler::sys_task_handler::submit_async_export,
         crate::handler::sys_task_handler::download_async_export,
         crate::handler::async_import_handler::template,
@@ -626,6 +628,8 @@ struct SwaggerAssets;
             crate::service::async_import_service::AsyncImportModule,
             crate::service::async_import_service::AsyncImportPrecheckVo,
             crate::service::async_import_service::AsyncImportSubmitVo,
+            // ==================== 异步任务人工控制（b640）====================
+            crate::service::async_task_control::AsyncTaskActionVo,
             crate::service::sys_user_service::ImportErrorItem,
             // ==================== 监控增强（告警规则）====================
             crate::entity::sys_alert_rule::Model,

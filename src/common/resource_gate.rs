@@ -321,8 +321,9 @@ pub fn try_enter(entry: HeavyEntry) -> Result<OwnedSemaphorePermit, AppError> {
 ///
 /// 语义与 [`try_enter`] 的唯一区别是"闸满时排队"：异步导出提交时已返回 taskId，
 /// worker 若在闸满瞬间直接 429 会把一次合法后台导出判死（用户已离开页面，无法
-/// 知道要重试）。等待期间任务保持 `running`（进度 10），拿到许可后执行并记录
-/// admitted；持到任务结束由 Drop 释放。闸本身永不 close，acquire 不会失败。
+/// 知道要重试）。等待期间任务保持 `pending`（进度 0），拿到许可后才由 worker
+/// 推进为 `running`（b640：取消仅对 pending 生效，排队阶段可被取消）。持到任务
+/// 结束由 Drop 释放。闸本身永不 close，acquire 不会失败。
 pub async fn enter_waiting(entry: HeavyEntry) -> OwnedSemaphorePermit {
     let permit = entry
         .gate()
@@ -331,6 +332,30 @@ pub async fn enter_waiting(entry: HeavyEntry) -> OwnedSemaphorePermit {
         .expect("resource_gate semaphore 不会被 close");
     record_decision(entry, true);
     permit
+}
+
+/// 可取消的后台任务取闸（b640）：与 [`enter_waiting`] 共用同一把闸，但允许
+/// 任务在排队等待期间被取消——取消 future 先完成时直接返回 `None`，**不占许可、
+/// 不记 admitted/rejected**（这不是容量拒绝，也不消耗闸额度）。
+///
+/// 调用方在拿到 `Some(permit)` 后仍须做一次 DB 终态确认（跨实例取消不会经过
+/// 本地通知通道）。
+pub async fn enter_waiting_cancellable<F>(
+    entry: HeavyEntry,
+    cancelled: F,
+) -> Option<OwnedSemaphorePermit>
+where
+    F: std::future::Future<Output = ()>,
+{
+    tokio::pin!(cancelled);
+    tokio::select! {
+        permit = entry.gate().acquire_owned() => {
+            let permit = permit.expect("resource_gate semaphore 不会被 close");
+            record_decision(entry, true);
+            Some(permit)
+        }
+        _ = &mut cancelled => None,
+    }
 }
 
 /// 前置拒绝（**不取许可**）：只在闸已经为空时提前拒绝，把"闸满时重活根本不该开始"

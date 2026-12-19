@@ -2,7 +2,7 @@
 //!
 //! 取值以 [`crate::service::sys_task_service::TASK_TYPES`] 为准（b148 起**写入侧强校验**）：
 //! - task_type: `operlog_export`=操作日志导出 / `replay`=录制回放 / `async_export`=通用异步大导出（b632）/ `async_import`=通用异步导入（b636）/ `other`=其他
-//! - status:    `pending`=等待 / `running`=运行中 / `success`=成功 / `failed`=失败
+//! - status:    `pending`=等待 / `running`=运行中 / `success`=成功 / `failed`=失败 / `cancelled`=已取消（b640）
 //!
 //! 为什么不在这里再列一遍类型：这张表的旧注释写的是 export/import/backup/other，
 //! 与真实取值 operlog_export / replay **完全对不上**——注释漂了两年没人发现，因为
@@ -28,7 +28,7 @@ pub struct Model {
     pub task_type: String,
     /// 任务名称
     pub task_name: String,
-    /// 状态（pending/running/success/failed）
+    /// 状态（pending/running/success/failed/cancelled）
     pub status: String,
     /// 进度 0-100
     pub progress: i32,
