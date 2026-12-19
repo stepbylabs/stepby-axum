@@ -12,6 +12,7 @@ use futures::future::FutureExt;
 use garde::Validate;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait};
 use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use ts_rs::TS;
 use utoipa::{IntoParams, ToSchema};
@@ -38,6 +39,7 @@ use crate::repository::sys_role_field_perm::SysRoleFieldPermRepository;
 use crate::repository::sys_role_menu::SysRoleMenuRepository;
 use crate::repository::sys_user::SysUserRepository;
 use crate::repository::sys_user_role::SysUserRoleRepository;
+use crate::service::import_parse::{ImportErrorItem, ImportPrecheckVo, ImportResultVo};
 use crate::shared_store::SharedStore;
 use crate::utils::parse_id_list;
 
@@ -2407,6 +2409,277 @@ impl SysRoleService {
         })
     }
 
+    // ==================== 异步导入（b638） ====================
+
+    /// 角色异步导入（b638）：按 `role_key` 在操作者自身租户层定位角色。
+    ///
+    /// - 只操作操作者自身租户层（租户=本租户，平台=tenant_id=0），创建的角色不绑定任何
+    ///   菜单/部门数据权限（新角色默认最小权限，菜单需在角色页显式分配）；
+    /// - 系统内置角色（role_id=1 或 `is_system=true`）禁止通过导入修改，进入失败行；
+    /// - 覆盖更新仅改名称/顺序/数据范围/状态/备注，保留 role_key、菜单绑定、严格开关；
+    /// - 整批持有与 add/edit/delete 同一把 `rbac_bind` 写闸；逐行 CAS + 同事务审计；
+    ///   有变更提交后失效权限缓存。
+    pub async fn import_roles(
+        &self,
+        xlsx_bytes: &[u8],
+        update_support: bool,
+        operator: &str,
+        operator_user_id: i64,
+        operator_tid: i64,
+    ) -> Result<ImportResultVo, ServiceError> {
+        let raw_rows = crate::common::excel::read_xlsx_rows_limited(
+            xlsx_bytes,
+            crate::common::excel::MAX_IMPORT_ROWS,
+        )
+        .map_err(|e| ServiceError::bad_request(&e.message))?;
+        let (rows, mut error_list) = parse_and_validate_role_import_rows(&raw_rows)
+            .map_err(|msg| ServiceError::bad_request(&msg))?;
+        let valid_rows = dedupe_role_rows(rows, &mut error_list);
+        if valid_rows.is_empty() {
+            error_list.sort_by_key(|e| e.row_num);
+            return Ok(ImportResultVo {
+                success: 0,
+                error_list,
+            });
+        }
+        let _guard = crate::common::write_guard::acquire_rbac_bind(&self.store).await?;
+        let existing_rows = self.role_repo.find_active_all(Some(operator_tid)).await?;
+        // b638：按 role_key 分组而不是「首条覆盖」——历史脏数据/并发写入若留下同层多条
+        // 同键角色，静默取第一条会把更新落到不确定目标上；与部门导入同口径报歧义。
+        let mut existing_by_key: HashMap<String, Vec<SysRoleModel>> = HashMap::new();
+        for model in existing_rows {
+            existing_by_key
+                .entry(model.role_key.clone())
+                .or_default()
+                .push(model);
+        }
+        let mut plans: Vec<RoleImportPlan> = Vec::new();
+        for row in valid_rows {
+            match existing_by_key.get(&row.role_key).cloned() {
+                None => plans.push(RoleImportPlan::Insert(row)),
+                Some(targets) if targets.len() > 1 => {
+                    error_list.push(ImportErrorItem {
+                        row_num: row.row_num,
+                        error: crate::tr!(
+                            "error.task.import_duplicate_record_ambiguous",
+                            field = crate::service::import_parse::field_label(
+                                "角色权限字符",
+                                "Role Key"
+                            ),
+                            value = row.role_key
+                        )
+                        .to_string(),
+                    });
+                }
+                Some(targets) => {
+                    let target = targets.into_iter().next().ok_or_else(|| {
+                        ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                    })?;
+                    if target.role_id == SUPER_ADMIN_ROLE_ID || target.is_system {
+                        error_list.push(ImportErrorItem {
+                            row_num: row.row_num,
+                            error: crate::tr!(
+                                "error.task.import_protected_record",
+                                value = row.role_key
+                            )
+                            .to_string(),
+                        });
+                    } else if !crate::common::tenant::tenant_allowed(operator_tid, target.tenant_id)
+                    {
+                        error_list.push(ImportErrorItem {
+                            row_num: row.row_num,
+                            error: crate::tr!(
+                                "error.task.import_row_forbidden",
+                                value = row.role_key
+                            )
+                            .to_string(),
+                        });
+                    } else if !update_support {
+                        error_list.push(ImportErrorItem {
+                            row_num: row.row_num,
+                            error: crate::tr!(
+                                "error.task.import_duplicate_record",
+                                field = crate::service::import_parse::field_label(
+                                    "角色权限字符",
+                                    "Role Key"
+                                ),
+                                value = row.role_key
+                            )
+                            .to_string(),
+                        });
+                    } else {
+                        plans.push(RoleImportPlan::Update(row, Box::new(target)));
+                    }
+                }
+            }
+        }
+
+        let success = if plans.is_empty() {
+            0
+        } else {
+            let role_repo = self.role_repo.clone();
+            let role_dept_repo = self.role_dept_repo.clone();
+            let operator_owned = operator.to_string();
+            let plans_for_tx = plans.clone();
+            self.db()
+                .transaction::<_, u32, ServiceError>(move |txn| {
+                    let role_repo = role_repo.clone();
+                    let role_dept_repo = role_dept_repo.clone();
+                    let plans_inner = plans_for_tx.clone();
+                    let operator_owned = operator_owned.clone();
+                    Box::pin(async move {
+                        let mut success = 0u32;
+                        for plan in plans_inner {
+                            let now = crate::common::datetime::now_naive();
+                            match plan {
+                                RoleImportPlan::Insert(row) => {
+                                    let am = SysRoleActiveModel {
+                                        tenant_id: Set(operator_tid),
+                                        role_name: Set(row.role_name),
+                                        role_key: Set(row.role_key),
+                                        role_sort: Set(row.role_sort),
+                                        data_scope: Set(Some(row.data_scope)),
+                                        menu_check_strictly: Set(None),
+                                        dept_check_strictly: Set(None),
+                                        status: Set(row.status),
+                                        is_system: Set(false),
+                                        del_flag: Set(Some("0".to_string())),
+                                        create_by: Set(Some(operator_owned.clone())),
+                                        create_time: Set(Some(now)),
+                                        update_by: Set(Some(operator_owned.clone())),
+                                        update_time: Set(Some(now)),
+                                        remark: Set(row.remark),
+                                        ..Default::default()
+                                    };
+                                    let model = match role_repo.base().insert_conn(txn, am).await {
+                                        Ok(m) => m,
+                                        Err(e)
+                                            if crate::common::db_error::is_unique_violation(&e) =>
+                                        {
+                                            return Err(ServiceError::bad_request(&crate::tr!(
+                                                "error.role.perm_key_exists"
+                                            )));
+                                        }
+                                        Err(e) => return Err(e.into()),
+                                    };
+                                    crate::service::sys_audit_change_service::audit_insert(
+                                        txn,
+                                        "sys_role",
+                                        &model.role_id.to_string(),
+                                        &model,
+                                        Some(operator_user_id),
+                                        Some(operator_owned.as_str()),
+                                    )
+                                    .await?;
+                                    success += 1;
+                                }
+                                RoleImportPlan::Update(row, existing) => {
+                                    let before_snapshot =
+                                        crate::common::audit_snapshot::snapshot_or_null(
+                                            existing.as_ref(),
+                                            "import_roles",
+                                        );
+                                    let snapshot_update_time = existing.update_time;
+                                    let role_id = existing.role_id;
+                                    // b638：模板不含部门清单，data_scope 被导入改写时不能静默沿用/复活旧的
+                                    // sys_role_dept 绑定——离开自定义范围时清旧绑定；进入自定义范围(2)时也
+                                    // 清一次旧残留（随后由管理员在数据权限弹窗显式配置）；仅原本就是 2 且
+                                    // 本次仍为 2 时保留现状。
+                                    let keep_scope_bindings = row.data_scope == "2"
+                                        && existing.data_scope.as_deref() == Some("2");
+                                    let am = SysRoleActiveModel {
+                                        role_name: Set(row.role_name),
+                                        role_sort: Set(row.role_sort),
+                                        data_scope: Set(Some(row.data_scope)),
+                                        status: Set(row.status),
+                                        remark: Set(row.remark),
+                                        update_by: Set(Some(operator_owned.clone())),
+                                        update_time: Set(Some(now)),
+                                        ..Default::default()
+                                    };
+                                    let time_filter = match snapshot_update_time {
+                                        Some(t) => RoleColumn::UpdateTime.eq(t),
+                                        None => RoleColumn::UpdateTime.is_null(),
+                                    };
+                                    let changed = match SysRoleEntity::update_many()
+                                        .set(am)
+                                        .filter(RoleColumn::RoleId.eq(role_id))
+                                        .filter(time_filter)
+                                        .filter(crate::common::alive::role_alive_condition())
+                                        .exec(txn)
+                                        .await
+                                    {
+                                        Ok(c) => c,
+                                        Err(e)
+                                            if crate::common::db_error::is_unique_violation(&e) =>
+                                        {
+                                            return Err(ServiceError::bad_request(&crate::tr!(
+                                                "error.role.perm_key_exists"
+                                            )));
+                                        }
+                                        Err(e) => return Err(e.into()),
+                                    };
+                                    if changed.rows_affected != 1 {
+                                        let alive =
+                                            role_repo.find_active_by_id_conn(txn, role_id).await?;
+                                        return Err(if alive.is_some() {
+                                            ServiceError::bad_request(&crate::tr!(
+                                                "error.role.conflict"
+                                            ))
+                                        } else {
+                                            ServiceError::not_found(&crate::tr!(
+                                                "error.role.not_found"
+                                            ))
+                                        });
+                                    }
+                                    let saved = role_repo
+                                        .find_active_by_id_conn(txn, role_id)
+                                        .await?
+                                        .ok_or_else(|| {
+                                            ServiceError::not_found(&crate::tr!(
+                                                "error.role.not_found"
+                                            ))
+                                        })?;
+                                    if !keep_scope_bindings {
+                                        role_dept_repo.delete_by_role_id_conn(txn, role_id).await?;
+                                    }
+                                    crate::service::sys_audit_change_service::audit_update(
+                                        txn,
+                                        "sys_role",
+                                        &saved.role_id.to_string(),
+                                        &before_snapshot,
+                                        &saved,
+                                        Some(operator_user_id),
+                                        Some(operator_owned.as_str()),
+                                    )
+                                    .await?;
+                                    success += 1;
+                                }
+                            }
+                        }
+                        Ok(success)
+                    })
+                })
+                .await
+                .map_err(|e| match e {
+                    sea_orm::TransactionError::Transaction(se) => se,
+                    sea_orm::TransactionError::Connection(db_err) => {
+                        tracing::error!("角色导入事务连接错误: {}", db_err);
+                        ServiceError::internal(&crate::tr!("error.common.tx_failed"))
+                            .with_source(db_err)
+                    }
+                })?
+        };
+        if success > 0 {
+            self.invalidate_all_perm_cache().await;
+        }
+        error_list.sort_by_key(|e| e.row_num);
+        Ok(ImportResultVo {
+            success,
+            error_list,
+        })
+    }
+
     // ==================== 内部辅助方法 ====================
 
     /// 查询角色已绑定的菜单 ID 列表
@@ -2415,6 +2688,216 @@ impl SysRoleService {
         let menu_ids: Vec<i64> = role_menus.into_iter().map(|rm| rm.menu_id).collect();
         Ok(menu_ids)
     }
+}
+
+#[derive(Debug, Clone)]
+enum RoleImportPlan {
+    Insert(RoleImportRow),
+    Update(RoleImportRow, Box<SysRoleModel>),
+}
+
+#[derive(Debug, Clone)]
+struct RoleImportRow {
+    row_num: u32,
+    role_name: String,
+    role_key: String,
+    role_sort: i32,
+    data_scope: String,
+    status: String,
+    remark: Option<String>,
+}
+
+fn role_import_col(header: &str) -> Option<&'static str> {
+    match header {
+        "角色名称" | "名称" => Some("role_name"),
+        "角色权限字符" | "权限字符" | "角色编码" | "角色标识" => Some("role_key"),
+        "显示顺序" | "排序" | "排序号" => Some("role_sort"),
+        "数据范围" | "数据权限" => Some("data_scope"),
+        "状态" => Some("status"),
+        "备注" => Some("remark"),
+        _ => match header.to_ascii_lowercase().as_str() {
+            "role name" | "role_name" | "rolename" | "name" => Some("role_name"),
+            "role key" | "role_key" | "rolekey" | "key" => Some("role_key"),
+            "sort" | "role sort" | "role_sort" | "rolesort" | "order" => Some("role_sort"),
+            "data scope" | "data_scope" | "datascope" => Some("data_scope"),
+            "status" => Some("status"),
+            "remark" | "remarks" | "note" => Some("remark"),
+            _ => None,
+        },
+    }
+}
+
+/// 角色导入模板（双语表头 + 示例行）。
+pub fn build_role_import_template(locale_zh: bool) -> Result<Vec<u8>, crate::common::AppError> {
+    use crate::common::excel::{ImportColumn, build_import_template_bytes};
+    let columns = [
+        ImportColumn {
+            header: ("角色名称", "Role Name"),
+            sample: if locale_zh {
+                "示例角色"
+            } else {
+                "Sample Role"
+            },
+            width: 20.0,
+        },
+        ImportColumn {
+            header: ("角色权限字符", "Role Key"),
+            sample: "sample_role",
+            width: 20.0,
+        },
+        ImportColumn {
+            header: ("显示顺序", "Sort"),
+            sample: "1",
+            width: 10.0,
+        },
+        ImportColumn {
+            header: ("数据范围", "Data Scope"),
+            sample: "1",
+            width: 12.0,
+        },
+        ImportColumn {
+            header: ("状态", "Status"),
+            sample: if locale_zh { "正常" } else { "Enabled" },
+            width: 10.0,
+        },
+        ImportColumn {
+            header: ("备注", "Remark"),
+            sample: if locale_zh {
+                "示例角色"
+            } else {
+                "Sample role"
+            },
+            width: 28.0,
+        },
+    ];
+    build_import_template_bytes(&crate::tr!("excel.sheet.role_import"), &columns, locale_zh)
+}
+
+fn parse_and_validate_role_import_rows(
+    raw_rows: &[Vec<String>],
+) -> Result<(Vec<RoleImportRow>, Vec<ImportErrorItem>), String> {
+    let idx = crate::service::import_parse::resolve_headers(
+        raw_rows,
+        role_import_col,
+        &[
+            ("role_name", "角色名称", "Role Name"),
+            ("role_key", "角色权限字符", "Role Key"),
+        ],
+    )?;
+    let mut valid = Vec::new();
+    let mut errors = Vec::new();
+    for (i, row) in raw_rows.iter().enumerate().skip(1) {
+        if row
+            .iter()
+            .all(|c| crate::utils::text_norm::trim_identity(c).is_empty())
+        {
+            continue;
+        }
+        let row_num = (i + 1) as u32;
+        match validate_role_import_row(row_num, row, &idx) {
+            Ok(r) => valid.push(r),
+            Err(e) => errors.push(ImportErrorItem { row_num, error: e }),
+        }
+    }
+    Ok((valid, errors))
+}
+
+fn validate_role_import_row(
+    row_num: u32,
+    row: &[String],
+    idx: &HashMap<&'static str, usize>,
+) -> Result<RoleImportRow, String> {
+    use crate::service::import_parse as ip;
+    let role_name = ip::required_text(
+        ip::cell(row, idx.get("role_name").copied()),
+        "角色名称",
+        "Role Name",
+    )?;
+    ip::ensure_chars_range(&role_name, 2, 30, "角色名称", "Role Name")?;
+    let role_key = ip::required_text(
+        ip::cell(row, idx.get("role_key").copied()),
+        "角色权限字符",
+        "Role Key",
+    )?;
+    ip::ensure_chars_range(&role_key, 2, 100, "角色权限字符", "Role Key")?;
+    let role_sort = ip::parse_sort(
+        ip::cell(row, idx.get("role_sort").copied()),
+        "显示顺序",
+        "Sort",
+    )?;
+    let data_scope = match ip::cell(row, idx.get("data_scope").copied()) {
+        None => "1".to_string(),
+        Some(v) => {
+            if crate::common::data_scope::is_valid_data_scope(&v) {
+                v
+            } else {
+                return Err(crate::tr!(
+                    "error.task.import_invalid_data_scope",
+                    field = ip::field_label("数据范围", "Data Scope"),
+                    value = v
+                )
+                .to_string());
+            }
+        }
+    };
+    let status = ip::parse_status(ip::cell(row, idx.get("status").copied()), "状态", "Status")?;
+    let remark = ip::optional_text(ip::cell(row, idx.get("remark").copied()));
+    if let Some(remark) = remark.as_deref() {
+        ip::ensure_max_chars(remark, 500, "备注", "Remark")?;
+    }
+    Ok(RoleImportRow {
+        row_num,
+        role_name,
+        role_key,
+        role_sort,
+        data_scope,
+        status,
+        remark,
+    })
+}
+
+fn dedupe_role_rows(
+    rows: Vec<RoleImportRow>,
+    errors: &mut Vec<ImportErrorItem>,
+) -> Vec<RoleImportRow> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for row in rows {
+        if !seen.insert(row.role_key.clone()) {
+            errors.push(ImportErrorItem {
+                row_num: row.row_num,
+                error: crate::tr!(
+                    "error.task.import_duplicate_in_file",
+                    field = crate::service::import_parse::field_label("角色权限字符", "Role Key"),
+                    value = row.role_key
+                )
+                .to_string(),
+            });
+        } else {
+            out.push(row);
+        }
+    }
+    out
+}
+
+/// 预检（b638）：解析 + 行级校验 + 批内 role_key 重复检查（不触库）。
+pub fn precheck_role_import_xlsx(xlsx_bytes: &[u8]) -> Result<ImportPrecheckVo, ServiceError> {
+    let raw_rows = crate::common::excel::read_xlsx_rows_limited(
+        xlsx_bytes,
+        crate::common::excel::MAX_IMPORT_ROWS,
+    )
+    .map_err(|e| ServiceError::bad_request(&e.message))?;
+    let (rows, mut error_list) = parse_and_validate_role_import_rows(&raw_rows)
+        .map_err(|msg| ServiceError::bad_request(&msg))?;
+    let total_rows = (rows.len() + error_list.len()) as u32;
+    let valid_rows = dedupe_role_rows(rows, &mut error_list);
+    error_list.sort_by_key(|e| e.row_num);
+    Ok(ImportPrecheckVo {
+        total_rows,
+        valid_rows: valid_rows.len() as u32,
+        invalid_rows: error_list.len() as u32,
+        error_list,
+    })
 }
 
 /// 角色下拉选项出参 VO（optionselect）
@@ -2985,5 +3468,263 @@ mod b574_role_write_tests {
             .await
             .unwrap();
         assert_eq!(leftover, 0, "脏绑定必须已删除");
+    }
+}
+
+#[cfg(test)]
+mod b638_tests {
+    use super::*;
+    use crate::repository::test_support::migrated_db;
+    use sea_orm::{ConnectionTrait, Statement};
+
+    fn workbook(headers: &[&str], rows: &[&[&str]]) -> Vec<u8> {
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.set_name("role_import").unwrap();
+        for (c, h) in headers.iter().enumerate() {
+            ws.write_string(0, c as u16, *h).unwrap();
+        }
+        for (r, row) in rows.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                ws.write_string((r + 1) as u32, c as u16, *v).unwrap();
+            }
+        }
+        wb.save_to_buffer().unwrap()
+    }
+
+    async fn scalar_count(db: &DatabaseConnection, sql: &str) -> i64 {
+        let row = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                sql.to_string(),
+            ))
+            .await
+            .expect("query")
+            .expect("row");
+        row.try_get::<i64>("", "c").unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn role_import_inserts_updates_protects_system_and_audits() {
+        let db = migrated_db().await.expect("迁移后的临时库");
+        db.execute_unprepared(
+            "INSERT INTO sys_role (role_id, tenant_id, role_name, role_key, role_sort, data_scope, status, is_system, del_flag) VALUES \
+             (9801, 7, '旧角色', 'IMP_OLD', 1, '2', '0', 0, '0'), \
+             (9802, 7, '系统角色', 'IMP_SYS', 1, '1', '0', 1, '0'), \
+             (9803, 8, '跨租角色', 'IMP_X', 1, '1', '0', 0, '0')",
+        )
+        .await
+        .expect("播种角色");
+        let store: std::sync::Arc<dyn crate::shared_store::SharedStore> =
+            std::sync::Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysRoleService::new(db.clone(), store);
+
+        let headers = [
+            "角色名称",
+            "角色权限字符",
+            "显示顺序",
+            "数据范围",
+            "状态",
+            "备注",
+        ];
+        let bytes = workbook(
+            &headers,
+            &[
+                &["新角色", "IMP_NEW", "2", "3", "正常", "备注"],
+                &["重复角色", "IMP_NEW", "3", "1", "正常", ""],
+                &["短", "IMP_BAD", "1", "1", "正常", ""],
+                &["改角色", "IMP_OLD", "5", "4", "停用", "新备注"],
+                &["系统角色", "IMP_SYS", "5", "4", "停用", "尝试修改"],
+                &["跨租同名", "IMP_X", "2", "1", "正常", ""],
+                &["坏范围", "IMP_SCOPE", "1", "9", "正常", ""],
+            ],
+        );
+        let checked = precheck_role_import_xlsx(&bytes).expect("预检应成功");
+        assert_eq!(checked.total_rows, 7);
+        assert_eq!(checked.invalid_rows, 3, "批内重复/名称过短/数据范围非法");
+        let invalid_rows: Vec<u32> = checked.error_list.iter().map(|e| e.row_num).collect();
+        assert_eq!(invalid_rows, vec![3, 4, 8]);
+
+        let result = svc
+            .import_roles(&bytes, true, "b638", 99, 7)
+            .await
+            .expect("角色导入应执行");
+        assert_eq!(result.success, 3, "IMP_NEW/IMP_X 新增 + IMP_OLD 更新");
+        let err_rows: Vec<u32> = result.error_list.iter().map(|e| e.row_num).collect();
+        assert_eq!(err_rows, vec![3, 4, 6, 8]);
+
+        let new_role = svc
+            .role_repo
+            .find_by_role_key_in_tenant("IMP_NEW", 7)
+            .await
+            .unwrap()
+            .expect("新角色已入库");
+        assert_eq!(new_role.role_name, "新角色");
+        assert_eq!(new_role.tenant_id, 7);
+        assert!(!new_role.is_system, "导入创建角色一律非系统角色");
+        assert_eq!(new_role.data_scope.as_deref(), Some("3"));
+        let new_menu_cnt = scalar_count(
+            &db,
+            &format!(
+                "SELECT COUNT(*) AS c FROM sys_role_menu WHERE role_id = {}",
+                new_role.role_id
+            ),
+        )
+        .await;
+        assert_eq!(new_menu_cnt, 0, "新角色默认无菜单授权");
+
+        let old_role = svc
+            .role_repo
+            .find_active_by_id(9801)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_role.role_name, "改角色");
+        assert_eq!(old_role.role_sort, 5);
+        assert_eq!(old_role.data_scope.as_deref(), Some("4"));
+        assert_eq!(old_role.status, "1");
+        assert_eq!(old_role.remark.as_deref(), Some("新备注"));
+        assert_eq!(old_role.role_key, "IMP_OLD", "覆盖更新不修改 role_key");
+
+        let sys_role = svc
+            .role_repo
+            .find_active_by_id(9802)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sys_role.role_name, "系统角色");
+        assert_eq!(sys_role.status, "0", "系统内置角色不得被导入修改");
+        let cross = svc
+            .role_repo
+            .find_active_by_id(9803)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cross.role_name, "跨租角色");
+        assert_eq!(cross.tenant_id, 8);
+        let tenant7_same_key = svc
+            .role_repo
+            .find_by_role_key_in_tenant("IMP_X", 7)
+            .await
+            .unwrap()
+            .expect("同 key 在自身租户层创建独立角色");
+        assert_eq!(tenant7_same_key.tenant_id, 7);
+
+        let audit = scalar_count(
+            &db,
+            "SELECT COUNT(*) AS c FROM sys_audit_change WHERE table_name = 'sys_role' AND row_pk = '9801' AND action = 'UPDATE'",
+        )
+        .await;
+        assert_eq!(audit, 1, "覆盖更新同事务写 UPDATE 审计");
+
+        let again = workbook(
+            &headers,
+            &[&["旧角色被改", "IMP_OLD", "9", "1", "正常", ""]],
+        );
+        let denied = svc
+            .import_roles(&again, false, "b638", 99, 7)
+            .await
+            .expect("导入应返回逐行错误");
+        assert_eq!(denied.success, 0);
+        assert_eq!(denied.error_list.len(), 1);
+        let unchanged = svc
+            .role_repo
+            .find_active_by_id(9801)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.role_name, "改角色");
+        assert_eq!(unchanged.role_sort, 5);
+    }
+
+    #[tokio::test]
+    async fn role_import_scope_change_clears_stale_role_dept_bindings() {
+        let db = migrated_db().await.expect("迁移后的临时库");
+        db.execute_unprepared(
+            "INSERT INTO sys_dept (dept_id, tenant_id, parent_id, ancestors, dept_name, order_num, status, del_flag) VALUES \
+             (9831, 7, 0, '0', '数据一部', 1, '0', '0'), \
+             (9832, 7, 0, '0', '数据二部', 2, '0', '0'); \
+             INSERT INTO sys_role (role_id, tenant_id, role_name, role_key, role_sort, data_scope, status, is_system, del_flag) VALUES \
+             (9811, 7, '自定义改他范围', 'IMP_S2', 1, '2', '0', 0, '0'), \
+             (9812, 7, '自定义保持', 'IMP_S2_KEEP', 1, '2', '0', 0, '0'), \
+             (9813, 7, '非自定义转自定义', 'IMP_S3', 1, '1', '0', 0, '0'); \
+             INSERT INTO sys_role_dept (role_id, dept_id) VALUES (9811, 9831), (9812, 9832), (9813, 9831);",
+        )
+        .await
+        .expect("播种角色/部门/自定义数据权限");
+        let store: std::sync::Arc<dyn crate::shared_store::SharedStore> =
+            std::sync::Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysRoleService::new(db.clone(), store);
+        let bytes = workbook(
+            &[
+                "角色名称",
+                "角色权限字符",
+                "显示顺序",
+                "数据范围",
+                "状态",
+                "备注",
+            ],
+            &[
+                &["自定义改他范围", "IMP_S2", "1", "4", "正常", ""],
+                &["自定义保持", "IMP_S2_KEEP", "2", "2", "正常", ""],
+                &["非自定义转自定义", "IMP_S3", "3", "2", "正常", ""],
+            ],
+        );
+        let result = svc
+            .import_roles(&bytes, true, "b638", 99, 7)
+            .await
+            .expect("角色导入应执行");
+        assert_eq!(result.success, 3, "三行均更新成功");
+        assert!(result.error_list.is_empty());
+        let cnt = |role_id: i64| {
+            let db = db.clone();
+            async move {
+                scalar_count(
+                    &db,
+                    &format!("SELECT COUNT(*) AS c FROM sys_role_dept WHERE role_id = {role_id}"),
+                )
+                .await
+            }
+        };
+        assert_eq!(cnt(9811).await, 0, "离开自定义范围必须清掉旧部门绑定");
+        assert_eq!(
+            cnt(9812).await,
+            1,
+            "原本自定义且仍为自定义时保留现有部门绑定"
+        );
+        assert_eq!(
+            cnt(9813).await,
+            0,
+            "进入自定义范围时先清残留绑定，待管理员显式配置"
+        );
+        let s2 = svc
+            .role_repo
+            .find_active_by_id(9811)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s2.data_scope.as_deref(), Some("4"));
+    }
+
+    #[test]
+    fn role_import_precheck_rejects_missing_header_and_bad_scope() {
+        let missing = workbook(&["角色名称"], &[&["缺键角色"]]);
+        assert_eq!(
+            precheck_role_import_xlsx(&missing)
+                .expect_err("缺角色权限字符列必须 400")
+                .code,
+            400
+        );
+        let bad_scope = workbook(
+            &["角色名称", "角色权限字符", "数据范围"],
+            &[&["坏范围", "IMP_BAD_SCOPE", "7"]],
+        );
+        let checked = precheck_role_import_xlsx(&bad_scope).expect("预检应返回行级错误");
+        assert_eq!(checked.invalid_rows, 1);
+        let msg = &checked.error_list[0].error;
+        assert!(
+            msg.contains("import_invalid_data_scope") || msg.contains("7"),
+            "预检必须报数据范围非法，实际: {msg}"
+        );
     }
 }

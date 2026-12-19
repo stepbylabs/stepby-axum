@@ -2,8 +2,8 @@
 //! 通用异步导入（b636）。
 //!
 //! 定位：复用现有同步导入的解析/校验/落库语义，把「上传 → 结构预检 → 后台执行 →
-//! 失败行报告 → 任务中心进度/结果下载」做成可复用的模块化框架。首个模块为用户导入
-//! （`module = "user"`），后续模块只需扩展 [`AsyncImportModule`] 并在
+//! 失败行报告 → 任务中心进度/结果下载」做成可复用的模块化框架。b638 已接入用户、岗位、
+//! 字典类型、字典数据、部门、角色六个模块；后续模块只需扩展 [`AsyncImportModule`] 并在
 //! `precheck` / `execute_job` 中接入同一套任务/存储/清理/权限基础设施。
 //!
 //! 数据不变量：
@@ -48,7 +48,7 @@ pub const ASYNC_IMPORT_JOB_TIMEOUT_SECS: u64 = 1800;
 /// 后台任务外壳预算：比业务超时多留 30s 让超时分支完成 `fail_task` 落库与原件清理。
 const ASYNC_IMPORT_SPAWN_BUDGET: Duration = Duration::from_secs(ASYNC_IMPORT_JOB_TIMEOUT_SECS + 30);
 
-/// 预检/提交允许的模块。b637 扩员：岗位、字典类型、字典数据。
+/// 预检/提交允许的模块。b637 扩员岗位/字典；b638 扩员部门/角色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum AsyncImportModule {
@@ -58,6 +58,8 @@ pub enum AsyncImportModule {
     DictType,
     #[serde(rename = "dict_data")]
     DictData,
+    Dept,
+    Role,
 }
 
 impl AsyncImportModule {
@@ -68,6 +70,8 @@ impl AsyncImportModule {
             "post" => Some(Self::Post),
             "dict_type" => Some(Self::DictType),
             "dict_data" => Some(Self::DictData),
+            "dept" => Some(Self::Dept),
+            "role" => Some(Self::Role),
             _ => None,
         }
     }
@@ -78,6 +82,8 @@ impl AsyncImportModule {
             Self::Post => "post",
             Self::DictType => "dict_type",
             Self::DictData => "dict_data",
+            Self::Dept => "dept",
+            Self::Role => "role",
         }
     }
 
@@ -87,6 +93,8 @@ impl AsyncImportModule {
             Self::User => "system:user:import",
             Self::Post => "system:post:add",
             Self::DictType | Self::DictData => "system:dict:add",
+            Self::Dept => "system:dept:add",
+            Self::Role => "system:role:add",
         }
     }
 
@@ -96,13 +104,21 @@ impl AsyncImportModule {
             Self::User => None,
             Self::Post => Some("system:post:edit"),
             Self::DictType | Self::DictData => Some("system:dict:edit"),
+            Self::Dept => Some("system:dept:edit"),
+            Self::Role => Some("system:role:edit"),
         }
     }
 
     /// 路由层 any-of 权限集合：`{module}` 在 `MatchedPath` 中是模板而非真实值，
     /// 中间件只能按模块族放行；精确模块权限与更新权限由 service 判定。
     pub fn route_permissions() -> &'static [&'static str] {
-        &["system:user:import", "system:post:add", "system:dict:add"]
+        &[
+            "system:user:import",
+            "system:post:add",
+            "system:dict:add",
+            "system:dept:add",
+            "system:role:add",
+        ]
     }
 
     /// 任务中心展示用任务名（同时作为报告文件名基名）。
@@ -112,6 +128,8 @@ impl AsyncImportModule {
             Self::Post => crate::tr!("msg.import.async_task_post").to_string(),
             Self::DictType => crate::tr!("msg.import.async_task_dict_type").to_string(),
             Self::DictData => crate::tr!("msg.import.async_task_dict_data").to_string(),
+            Self::Dept => crate::tr!("msg.import.async_task_dept").to_string(),
+            Self::Role => crate::tr!("msg.import.async_task_role").to_string(),
         }
     }
 
@@ -122,6 +140,8 @@ impl AsyncImportModule {
             Self::Post => "post_import_template",
             Self::DictType => "dict_type_import_template",
             Self::DictData => "dict_data_import_template",
+            Self::Dept => "dept_import_template",
+            Self::Role => "role_import_template",
         }
     }
 }
@@ -174,7 +194,7 @@ pub fn report_storage_key(task_id: i64) -> String {
 
 /// 校验模块级权限（模板/预检/提交共用；PAT 需用户权限 + scope 同时覆盖）。
 ///
-/// `require_update=true` 时再校验覆盖更新所需的编辑权限（岗位=`:edit`、字典=`:edit`）；
+/// `require_update=true` 时再校验覆盖更新所需的编辑权限（岗位/字典/部门/角色=`:edit`）；
 /// 用户模块无额外编辑权限（`update_permission() == None`）。
 async fn ensure_module_permission(
     state: &AppState,
@@ -271,6 +291,37 @@ pub fn template_bytes(module: AsyncImportModule, locale_zh: bool) -> Result<Vec<
         AsyncImportModule::DictData => {
             crate::service::sys_dict_service::build_dict_data_import_template(locale_zh)
         }
+        AsyncImportModule::Dept => {
+            crate::service::sys_dept_service::build_dept_import_template(locale_zh)
+        }
+        AsyncImportModule::Role => {
+            crate::service::sys_role_service::build_role_import_template(locale_zh)
+        }
+    }
+}
+
+/// 模块结构预检统一分派（预检端点与提交前置校验共用同一路径，避免两份 match 漂移）。
+fn precheck_module_bytes(
+    module: AsyncImportModule,
+    bytes: &[u8],
+) -> Result<crate::service::import_parse::ImportPrecheckVo, crate::common::error::ServiceError> {
+    match module {
+        AsyncImportModule::User => crate::service::sys_user_service::precheck_import_xlsx(bytes),
+        AsyncImportModule::Post => {
+            crate::service::sys_post_service::precheck_post_import_xlsx(bytes)
+        }
+        AsyncImportModule::DictType => {
+            crate::service::sys_dict_service::precheck_dict_type_import_xlsx(bytes)
+        }
+        AsyncImportModule::DictData => {
+            crate::service::sys_dict_service::precheck_dict_data_import_xlsx(bytes)
+        }
+        AsyncImportModule::Dept => {
+            crate::service::sys_dept_service::precheck_dept_import_xlsx(bytes)
+        }
+        AsyncImportModule::Role => {
+            crate::service::sys_role_service::precheck_role_import_xlsx(bytes)
+        }
     }
 }
 
@@ -299,18 +350,7 @@ pub async fn precheck(
 ) -> Result<AsyncImportPrecheckVo, AppError> {
     ensure_module_permission(state, operator, module, update_support).await?;
     validate_import_upload(file_name, bytes.len())?;
-    let checked = match module {
-        AsyncImportModule::User => crate::service::sys_user_service::precheck_import_xlsx(bytes)?,
-        AsyncImportModule::Post => {
-            crate::service::sys_post_service::precheck_post_import_xlsx(bytes)?
-        }
-        AsyncImportModule::DictType => {
-            crate::service::sys_dict_service::precheck_dict_type_import_xlsx(bytes)?
-        }
-        AsyncImportModule::DictData => {
-            crate::service::sys_dict_service::precheck_dict_data_import_xlsx(bytes)?
-        }
-    };
+    let checked = precheck_module_bytes(module, bytes)?;
     Ok(AsyncImportPrecheckVo {
         module: module.code().to_string(),
         total_rows: checked.total_rows,
@@ -336,18 +376,7 @@ pub async fn submit(
 
     // 提交前做一次结构预检：损坏文件/缺表头/超行数直接 400，不产生无意义任务；
     // 行级错误不拦截（会进入失败行报告），但完全没有数据行时拒绝空导入。
-    let checked = match module {
-        AsyncImportModule::User => crate::service::sys_user_service::precheck_import_xlsx(&bytes)?,
-        AsyncImportModule::Post => {
-            crate::service::sys_post_service::precheck_post_import_xlsx(&bytes)?
-        }
-        AsyncImportModule::DictType => {
-            crate::service::sys_dict_service::precheck_dict_type_import_xlsx(&bytes)?
-        }
-        AsyncImportModule::DictData => {
-            crate::service::sys_dict_service::precheck_dict_data_import_xlsx(&bytes)?
-        }
-    };
+    let checked = precheck_module_bytes(module, &bytes)?;
     if checked.total_rows == 0 {
         return Err(AppError::bad_request(&crate::tr!(
             "error.task.async_import_empty"
@@ -368,7 +397,11 @@ pub async fn submit(
                     .await,
             )?,
         ),
-        AsyncImportModule::Post | AsyncImportModule::DictType | AsyncImportModule::DictData => None,
+        AsyncImportModule::Post
+        | AsyncImportModule::DictType
+        | AsyncImportModule::DictData
+        | AsyncImportModule::Dept
+        | AsyncImportModule::Role => None,
     };
 
     let task = state
@@ -498,7 +531,7 @@ async fn report_progress(state: &AppState, task_id: i64, current: i64) {
     }
 }
 
-/// 执行导入：读原件 → 等用户导入闸 → 复用 `import_users` 全量校验/upsert → 生成失败行报告 → 完成任务。
+/// 执行导入：读原件 → 等用户导入闸 → 按模块复用对应导入校验/落库 → 生成失败行报告 → 完成任务。
 async fn execute_job(state: Arc<AppState>, job: PreparedJob) -> Result<(), AppError> {
     let task_id = job.task_id;
     report_progress(&state, task_id, 10).await;
@@ -560,6 +593,30 @@ async fn execute_job(state: Arc<AppState>, job: PreparedJob) -> Result<(), AppEr
             state
                 .dict_service
                 .import_dict_data(
+                    &bytes,
+                    job.update_support,
+                    &job.operator_username,
+                    job.operator_user_id,
+                    job.tenant_id,
+                )
+                .await?
+        }
+        AsyncImportModule::Dept => {
+            state
+                .dept_service
+                .import_depts(
+                    &bytes,
+                    job.update_support,
+                    &job.operator_username,
+                    job.operator_user_id,
+                    job.tenant_id,
+                )
+                .await?
+        }
+        AsyncImportModule::Role => {
+            state
+                .role_service
+                .import_roles(
                     &bytes,
                     job.update_support,
                     &job.operator_username,
@@ -815,11 +872,21 @@ mod tests {
             AsyncImportModule::parse("dict_data"),
             Some(AsyncImportModule::DictData)
         );
-        assert_eq!(AsyncImportModule::parse("role"), None);
+        assert_eq!(
+            AsyncImportModule::parse("dept"),
+            Some(AsyncImportModule::Dept)
+        );
+        assert_eq!(
+            AsyncImportModule::parse("role"),
+            Some(AsyncImportModule::Role)
+        );
+        assert_eq!(AsyncImportModule::parse("config"), None);
         assert_eq!(AsyncImportModule::User.code(), "user");
         assert_eq!(AsyncImportModule::Post.code(), "post");
         assert_eq!(AsyncImportModule::DictType.code(), "dict_type");
         assert_eq!(AsyncImportModule::DictData.code(), "dict_data");
+        assert_eq!(AsyncImportModule::Dept.code(), "dept");
+        assert_eq!(AsyncImportModule::Role.code(), "role");
         assert_eq!(AsyncImportModule::User.permission(), "system:user:import");
         assert_eq!(AsyncImportModule::Post.permission(), "system:post:add");
         assert_eq!(
@@ -832,7 +899,31 @@ mod tests {
             AsyncImportModule::DictType.update_permission(),
             Some("system:dict:edit")
         );
+        assert_eq!(AsyncImportModule::Dept.permission(), "system:dept:add");
+        assert_eq!(
+            AsyncImportModule::Dept.update_permission(),
+            Some("system:dept:edit")
+        );
+        assert_eq!(AsyncImportModule::Role.permission(), "system:role:add");
+        assert_eq!(
+            AsyncImportModule::Role.update_permission(),
+            Some("system:role:edit")
+        );
         assert_eq!(AsyncImportModule::User.update_permission(), None);
+        for module in [
+            AsyncImportModule::User,
+            AsyncImportModule::Post,
+            AsyncImportModule::DictType,
+            AsyncImportModule::DictData,
+            AsyncImportModule::Dept,
+            AsyncImportModule::Role,
+        ] {
+            assert!(
+                AsyncImportModule::route_permissions().contains(&module.permission()),
+                "route_permissions 必须包含模块 {} 的基础权限",
+                module.code()
+            );
+        }
         assert_eq!(ASYNC_IMPORT_TASK_TYPE, "async_import");
     }
 

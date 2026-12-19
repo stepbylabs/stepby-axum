@@ -418,6 +418,11 @@ error:
     import_row_forbidden: "You cannot modify this record (cross-tenant or platform-only): %{value}"
     import_dict_type_not_found: "Dictionary type does not exist or does not belong to your scope: %{value}"
     import_dict_platform_type_forbidden: "Cannot write data to a platform dictionary type (tenants can only maintain their own types): %{value}"
+    import_invalid_path: "%{field} is invalid: it cannot contain '/' or empty path segments"
+    import_parent_not_found: "Parent department path does not exist: %{value}"
+    import_protected_record: "Built-in/protected records cannot be modified via import: %{value}"
+    import_invalid_data_scope: "Invalid %{field}: %{value} (allowed: 1=all, 2=custom, 3=own dept, 4=dept and below, 5=self only)"
+    import_field_length: "%{field} must be %{min}-%{max} characters"
   gen:
     time_format: Invalid time format
     int_default: Integer default value is not a valid number
@@ -963,6 +968,8 @@ msg:
     async_task_post: "Post Data Import"
     async_task_dict_type: "Dictionary Type Import"
     async_task_dict_data: "Dictionary Data Import"
+    async_task_dept: "Department Data Import"
+    async_task_role: "Role Data Import"
     async_result: "Imported %{success} rows, %{failed} rows failed"
   export:
     progress: "Exported %{count} rows"
@@ -1048,6 +1055,8 @@ excel:
     user: User Data
     user_import: User Import
     post_import: Post Import
+    dept_import: Dept Import
+    role_import: Role Import
     dict_type_import: Dict Type Import
     dict_data_import: Dict Data Import
     import_failures: Import Failures

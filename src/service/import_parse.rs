@@ -1,7 +1,8 @@
 // stepby-axum/src/service/import_parse.rs
 //! 通用异步导入解析/校验工具（b637）。
 //!
-//! 用户、岗位、字典类型、字典数据四个导入模块共用同一套导入结果 DTO 与单元格校验口径：
+//! 用户、岗位、字典类型、字典数据、部门、角色六个导入模块共用同一套导入结果 DTO 与
+//! 单元格校验口径：
 //! - 表头按**列名**映射，不绑定列位置（与用户导入 b283 同源纪律）；
 //! - 状态/是否默认支持中英文模板与数字码归一，无法识别一律报错，不静默落默认值；
 //! - 字段长度按**字符数**校验，与 garde 写侧约束同口径（避免 SQLite 通过、MySQL/PG 500）。
@@ -134,6 +135,27 @@ pub fn ensure_max_chars(
     Ok(())
 }
 
+/// 字符数区间校验（与 garde `length(chars, min = ..., max = ...)` 同口径）。
+pub fn ensure_chars_range(
+    value: &str,
+    min: usize,
+    max: usize,
+    field_zh: &'static str,
+    field_en: &'static str,
+) -> Result<(), String> {
+    let len = value.chars().count();
+    if len < min || len > max {
+        return Err(crate::tr!(
+            "error.task.import_field_length",
+            field = field_label(field_zh, field_en),
+            min = min,
+            max = max
+        )
+        .to_string());
+    }
+    Ok(())
+}
+
 /// 状态归一：中/英/数字三种写法；无法识别返回 `None`。
 pub fn normalize_status(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -253,6 +275,9 @@ mod tests {
         );
         assert!(ensure_max_chars(&"中".repeat(3), 3, "名称", "Name").is_ok());
         assert!(ensure_max_chars(&"中".repeat(4), 3, "名称", "Name").is_err());
+        assert!(ensure_chars_range("ab", 2, 3, "名称", "Name").is_ok());
+        assert!(ensure_chars_range("a", 2, 3, "名称", "Name").is_err());
+        assert!(ensure_chars_range("abcd", 2, 3, "名称", "Name").is_err());
     }
 
     #[test]

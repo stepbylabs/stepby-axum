@@ -14,6 +14,7 @@ use sea_orm::{
     QueryFilter, Set, Statement, TransactionTrait,
 };
 use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::common::constants::SUPER_ADMIN_USER_ID;
@@ -29,6 +30,7 @@ use crate::repository::sys_dept::SysDeptRepository;
 use crate::repository::sys_role::SysRoleRepository;
 use crate::repository::sys_role_dept::SysRoleDeptRepository;
 use crate::repository::sys_user::SysUserRepository;
+use crate::service::import_parse::{ImportErrorItem, ImportPrecheckVo, ImportResultVo};
 use crate::utils::parse_id_list;
 
 // 部门树组装函数抽取至 service/mod.rs，复用 sys_role_service 的实现
@@ -1034,6 +1036,357 @@ impl SysDeptService {
         }
     }
 
+    // ==================== 异步导入（b638） ====================
+
+    /// 部门异步导入（b638）：按「上级部门路径」+「部门名称」定位同一租户层内的部门。
+    ///
+    /// 语义边界：
+    /// - 只操作操作者自身租户层（租户操作者=本租户，平台操作者=平台根层 `tenant_id=0`），
+    ///   跨层父路径一律解析不到（不提供跨租户写入面）；
+    /// - 文件内支持父行后置（按路径拓扑排序执行，失败行仍按物理行号回报）；
+    /// - 已存在同路径部门且开启覆盖更新时，仅更新顺序/负责人/电话/邮箱/状态，
+    ///   不改部门名称、父级与 ancestors（导入不做移动/改键，避免污染子树祖先链）；
+    /// - 整批持有与 add/edit/delete 同一把 `dept_tree_key` 树闸；逐行写入与同事务审计。
+    pub async fn import_depts(
+        &self,
+        xlsx_bytes: &[u8],
+        update_support: bool,
+        operator: &str,
+        operator_user_id: i64,
+        operator_tid: i64,
+    ) -> Result<ImportResultVo, ServiceError> {
+        let raw_rows = crate::common::excel::read_xlsx_rows_limited(
+            xlsx_bytes,
+            crate::common::excel::MAX_IMPORT_ROWS,
+        )
+        .map_err(|e| ServiceError::bad_request(&e.message))?;
+        let (rows, source_errors) = parse_and_validate_dept_import_rows(&raw_rows)
+            .map_err(|msg| ServiceError::bad_request(&msg))?;
+        let mut error_list = source_errors;
+        let valid_rows = dedupe_dept_rows(rows, &mut error_list);
+        if valid_rows.is_empty() {
+            error_list.sort_by_key(|e| e.row_num);
+            return Ok(ImportResultVo {
+                success: 0,
+                error_list,
+            });
+        }
+        let key = crate::common::write_guard::dept_tree_key(operator_tid);
+        let operator_owned = operator.to_string();
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            DEPT_TREE_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            self.import_depts_locked(
+                valid_rows,
+                error_list,
+                update_support,
+                &operator_owned,
+                operator_user_id,
+                operator_tid,
+            ),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn import_depts_locked(
+        &self,
+        valid_rows: Vec<DeptImportRow>,
+        mut error_list: Vec<ImportErrorItem>,
+        update_support: bool,
+        operator: &str,
+        operator_user_id: i64,
+        operator_tid: i64,
+    ) -> Result<ImportResultVo, ServiceError> {
+        let existing_rows = self.dept_repo.find_active_all(Some(operator_tid)).await?;
+        let paths = compute_dept_paths(&existing_rows);
+        let mut existing_by_path: HashMap<String, Vec<SysDeptModel>> = HashMap::new();
+        for model in &existing_rows {
+            if let Some(path) = paths.get(&model.dept_id) {
+                existing_by_path
+                    .entry(path.clone())
+                    .or_default()
+                    .push(model.clone());
+            }
+        }
+        let mut ambiguous_paths: HashSet<String> = HashSet::new();
+        let mut path_info: HashMap<String, (i64, String)> = HashMap::new();
+        let mut known_paths: HashSet<String> = HashSet::new();
+        for (path, models) in &existing_by_path {
+            if models.len() == 1 {
+                let m = &models[0];
+                known_paths.insert(path.clone());
+                path_info.insert(
+                    path.clone(),
+                    (
+                        m.dept_id,
+                        m.ancestors.clone().unwrap_or_else(|| "0".to_string()),
+                    ),
+                );
+            } else {
+                ambiguous_paths.insert(path.clone());
+            }
+        }
+
+        let mut plans: Vec<DeptImportPlan> = Vec::new();
+        let mut pending = valid_rows;
+        loop {
+            if pending.is_empty() {
+                break;
+            }
+            let mut progressed = false;
+            let mut next_pending = Vec::new();
+            for row in pending {
+                if let Some(parent_path) = row.parent_path.as_deref() {
+                    if ambiguous_paths.contains(parent_path) {
+                        error_list.push(ImportErrorItem {
+                            row_num: row.row_num,
+                            error: crate::tr!(
+                                "error.task.import_duplicate_record_ambiguous",
+                                field = crate::service::import_parse::field_label(
+                                    "上级部门路径",
+                                    "Parent Dept Path"
+                                ),
+                                value = parent_path
+                            )
+                            .to_string(),
+                        });
+                        progressed = true;
+                        continue;
+                    }
+                    if !known_paths.contains(parent_path) {
+                        next_pending.push(row);
+                        continue;
+                    }
+                }
+                progressed = true;
+                match existing_by_path.get(&row.full_path) {
+                    Some(models) if models.len() > 1 => {
+                        error_list.push(ImportErrorItem {
+                            row_num: row.row_num,
+                            error: crate::tr!(
+                                "error.task.import_duplicate_record_ambiguous",
+                                field = crate::service::import_parse::field_label(
+                                    "部门路径",
+                                    "Dept Path"
+                                ),
+                                value = row.full_path
+                            )
+                            .to_string(),
+                        });
+                    }
+                    Some(models) => {
+                        let target = models[0].clone();
+                        if !crate::common::tenant::tenant_allowed(operator_tid, target.tenant_id) {
+                            error_list.push(ImportErrorItem {
+                                row_num: row.row_num,
+                                error: crate::tr!(
+                                    "error.task.import_row_forbidden",
+                                    value = row.full_path
+                                )
+                                .to_string(),
+                            });
+                        } else if !update_support {
+                            error_list.push(ImportErrorItem {
+                                row_num: row.row_num,
+                                error: crate::tr!(
+                                    "error.task.import_duplicate_record",
+                                    field = crate::service::import_parse::field_label(
+                                        "部门路径",
+                                        "Dept Path"
+                                    ),
+                                    value = row.full_path
+                                )
+                                .to_string(),
+                            });
+                        } else {
+                            plans.push(DeptImportPlan::Update(row, Box::new(target)));
+                        }
+                    }
+                    None => {
+                        known_paths.insert(row.full_path.clone());
+                        plans.push(DeptImportPlan::Insert(row));
+                    }
+                }
+            }
+            if next_pending.is_empty() {
+                break;
+            }
+            if !progressed {
+                for row in next_pending {
+                    let parent_path = row.parent_path.unwrap_or_default();
+                    error_list.push(ImportErrorItem {
+                        row_num: row.row_num,
+                        error: crate::tr!(
+                            "error.task.import_parent_not_found",
+                            value = parent_path
+                        )
+                        .to_string(),
+                    });
+                }
+                break;
+            }
+            pending = next_pending;
+        }
+
+        let success = if plans.is_empty() {
+            0
+        } else {
+            let dept_repo = self.dept_repo.clone();
+            let operator_owned = operator.to_string();
+            let plans_for_tx = plans.clone();
+            let path_info_for_tx = path_info.clone();
+            let operator_tid_owned = operator_tid;
+            self.db()
+                .transaction::<_, u32, ServiceError>(move |txn| {
+                    let dept_repo = dept_repo.clone();
+                    let plans_inner = plans_for_tx.clone();
+                    let mut path_info = path_info_for_tx.clone();
+                    let operator_owned = operator_owned.clone();
+                    Box::pin(async move {
+                        let mut success = 0u32;
+                        for plan in plans_inner {
+                            let now = crate::common::datetime::now_naive();
+                            match plan {
+                                DeptImportPlan::Insert(row) => {
+                                    let (parent_id, parent_ancestors) =
+                                        match row.parent_path.as_deref() {
+                                            Some(pp) => {
+                                                path_info.get(pp).cloned().ok_or_else(|| {
+                                                    ServiceError::internal(&crate::tr!(
+                                                        "error.common.tx_failed"
+                                                    ))
+                                                })?
+                                            }
+                                            None => (0i64, "0".to_string()),
+                                        };
+                                    let ancestors = if parent_id == 0 {
+                                        "0".to_string()
+                                    } else {
+                                        format!("{parent_ancestors},{parent_id}")
+                                    };
+                                    if ancestors.chars().count() > 500 {
+                                        return Err(ServiceError::bad_request(&crate::tr!(
+                                            "error.task.import_field_too_long",
+                                            field = crate::service::import_parse::field_label(
+                                                "部门层级",
+                                                "Dept Ancestors"
+                                            ),
+                                            max = 500
+                                        )));
+                                    }
+                                    let am = SysDeptActiveModel {
+                                        tenant_id: Set(operator_tid_owned),
+                                        parent_id: Set(Some(parent_id)),
+                                        ancestors: Set(Some(ancestors.clone())),
+                                        dept_name: Set(row.dept_name),
+                                        order_num: Set(Some(row.order_num)),
+                                        leader: Set(row.leader),
+                                        phone: Set(row.phone),
+                                        email: Set(row.email),
+                                        status: Set(Some(row.status)),
+                                        create_by: Set(Some(operator_owned.clone())),
+                                        create_time: Set(Some(now)),
+                                        update_by: Set(Some(operator_owned.clone())),
+                                        update_time: Set(Some(now)),
+                                        del_flag: Set(Some("0".to_string())),
+                                        ..Default::default()
+                                    };
+                                    let model = dept_repo.base().insert_conn(txn, am).await?;
+                                    crate::service::sys_audit_change_service::audit_insert(
+                                        txn,
+                                        "sys_dept",
+                                        &model.dept_id.to_string(),
+                                        &model,
+                                        Some(operator_user_id),
+                                        Some(operator_owned.as_str()),
+                                    )
+                                    .await?;
+                                    path_info.insert(row.full_path, (model.dept_id, ancestors));
+                                    success += 1;
+                                }
+                                DeptImportPlan::Update(row, existing) => {
+                                    let before_snapshot =
+                                        crate::common::audit_snapshot::snapshot_or_null(
+                                            existing.as_ref(),
+                                            "import_depts",
+                                        );
+                                    let snapshot_update_time = existing.update_time;
+                                    let dept_id = existing.dept_id;
+                                    let am = SysDeptActiveModel {
+                                        order_num: Set(Some(row.order_num)),
+                                        leader: Set(row.leader),
+                                        phone: Set(row.phone),
+                                        email: Set(row.email),
+                                        status: Set(Some(row.status)),
+                                        update_by: Set(Some(operator_owned.clone())),
+                                        update_time: Set(Some(now)),
+                                        ..Default::default()
+                                    };
+                                    let time_filter = match snapshot_update_time {
+                                        Some(t) => DeptColumn::UpdateTime.eq(t),
+                                        None => DeptColumn::UpdateTime.is_null(),
+                                    };
+                                    let changed = SysDept::update_many()
+                                        .set(am)
+                                        .filter(DeptColumn::DeptId.eq(dept_id))
+                                        .filter(time_filter)
+                                        .filter(crate::common::alive::del_flag_alive_condition(
+                                            DeptColumn::DelFlag,
+                                        ))
+                                        .exec(txn)
+                                        .await?;
+                                    if changed.rows_affected != 1 {
+                                        let alive =
+                                            dept_repo.find_active_by_id_conn(txn, dept_id).await?;
+                                        return Err(if alive.is_some() {
+                                            ServiceError::bad_request(&crate::tr!(
+                                                "error.dept.conflict"
+                                            ))
+                                        } else {
+                                            ServiceError::not_found(&crate::tr!(
+                                                "error.dept.not_found"
+                                            ))
+                                        });
+                                    }
+                                    let saved = dept_repo
+                                        .find_active_by_id_conn(txn, dept_id)
+                                        .await?
+                                        .ok_or_else(|| {
+                                            ServiceError::not_found(&crate::tr!(
+                                                "error.dept.not_found"
+                                            ))
+                                        })?;
+                                    crate::service::sys_audit_change_service::audit_update(
+                                        txn,
+                                        "sys_dept",
+                                        &saved.dept_id.to_string(),
+                                        &before_snapshot,
+                                        &saved,
+                                        Some(operator_user_id),
+                                        Some(operator_owned.as_str()),
+                                    )
+                                    .await?;
+                                    success += 1;
+                                }
+                            }
+                        }
+                        Ok(success)
+                    })
+                })
+                .await
+                .map_err(Self::map_dept_tx_error)?
+        };
+
+        error_list.sort_by_key(|e| e.row_num);
+        Ok(ImportResultVo {
+            success,
+            error_list,
+        })
+    }
+
     // ==================== 内部辅助方法 ====================
 
     /// 防环校验：判断 candidate_parent_id 是否是 dept_id 的后代节点
@@ -1075,6 +1428,310 @@ impl SysDeptService {
         // ancestors 不包含 dept_id，或者 ancestors 为空（根节点）
         Ok(false)
     }
+}
+
+#[derive(Debug, Clone)]
+enum DeptImportPlan {
+    Insert(DeptImportRow),
+    Update(DeptImportRow, Box<SysDeptModel>),
+}
+
+#[derive(Debug, Clone)]
+struct DeptImportRow {
+    row_num: u32,
+    dept_name: String,
+    parent_path: Option<String>,
+    full_path: String,
+    order_num: i32,
+    leader: Option<String>,
+    phone: Option<String>,
+    email: Option<String>,
+    status: String,
+}
+
+fn dept_import_col(header: &str) -> Option<&'static str> {
+    match header {
+        "部门名称" | "名称" => Some("dept_name"),
+        "上级部门路径" | "上级部门" | "父部门路径" | "父部门" => {
+            Some("parent_path")
+        }
+        "显示顺序" | "排序" | "排序号" => Some("order_num"),
+        "负责人" => Some("leader"),
+        "联系电话" | "电话" | "手机号" => Some("phone"),
+        "邮箱" | "电子邮箱" => Some("email"),
+        "状态" => Some("status"),
+        _ => match header.to_ascii_lowercase().as_str() {
+            "dept name" | "dept_name" | "name" => Some("dept_name"),
+            "parent dept path" | "parent path" | "parent_path" | "parent" => Some("parent_path"),
+            "sort" | "order" | "order_num" | "order num" => Some("order_num"),
+            "leader" => Some("leader"),
+            "phone" | "phone number" => Some("phone"),
+            "email" | "e-mail" => Some("email"),
+            "status" => Some("status"),
+            _ => None,
+        },
+    }
+}
+
+/// 部门导入模板（双语表头 + 示例行）。上级部门路径可选；路径段以 `/` 分隔。
+pub fn build_dept_import_template(locale_zh: bool) -> Result<Vec<u8>, crate::common::AppError> {
+    use crate::common::excel::{ImportColumn, build_import_template_bytes};
+    let columns = [
+        ImportColumn {
+            header: ("部门名称", "Dept Name"),
+            sample: if locale_zh {
+                "示例部门"
+            } else {
+                "Sample Dept"
+            },
+            width: 22.0,
+        },
+        ImportColumn {
+            header: ("上级部门路径", "Parent Dept Path"),
+            sample: if locale_zh {
+                "总部/研发部"
+            } else {
+                "Headquarters/R&D"
+            },
+            width: 28.0,
+        },
+        ImportColumn {
+            header: ("显示顺序", "Sort"),
+            sample: "1",
+            width: 10.0,
+        },
+        ImportColumn {
+            header: ("负责人", "Leader"),
+            sample: if locale_zh { "张三" } else { "Alice" },
+            width: 16.0,
+        },
+        ImportColumn {
+            header: ("联系电话", "Phone"),
+            sample: "13800138000",
+            width: 16.0,
+        },
+        ImportColumn {
+            header: ("邮箱", "Email"),
+            sample: "dept@example.com",
+            width: 24.0,
+        },
+        ImportColumn {
+            header: ("状态", "Status"),
+            sample: if locale_zh { "正常" } else { "Enabled" },
+            width: 10.0,
+        },
+    ];
+    build_import_template_bytes(&crate::tr!("excel.sheet.dept_import"), &columns, locale_zh)
+}
+
+fn normalize_dept_parent_path(raw: Option<String>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let mut parts = Vec::new();
+    for part in raw.split('/') {
+        let seg = crate::utils::text_norm::trim_identity(part);
+        if seg.is_empty() {
+            return Err(crate::tr!(
+                "error.task.import_invalid_path",
+                field =
+                    crate::service::import_parse::field_label("上级部门路径", "Parent Dept Path")
+            )
+            .to_string());
+        }
+        crate::service::import_parse::ensure_chars_range(
+            seg,
+            2,
+            30,
+            "上级部门路径",
+            "Parent Dept Path",
+        )?;
+        parts.push(seg.to_string());
+    }
+    Ok(Some(parts.join("/")))
+}
+
+fn parse_and_validate_dept_import_rows(
+    raw_rows: &[Vec<String>],
+) -> Result<(Vec<DeptImportRow>, Vec<ImportErrorItem>), String> {
+    let idx = crate::service::import_parse::resolve_headers(
+        raw_rows,
+        dept_import_col,
+        &[("dept_name", "部门名称", "Dept Name")],
+    )?;
+    let mut valid = Vec::new();
+    let mut errors = Vec::new();
+    for (i, row) in raw_rows.iter().enumerate().skip(1) {
+        if row
+            .iter()
+            .all(|c| crate::utils::text_norm::trim_identity(c).is_empty())
+        {
+            continue;
+        }
+        let row_num = (i + 1) as u32;
+        match validate_dept_import_row(row_num, row, &idx) {
+            Ok(r) => valid.push(r),
+            Err(e) => errors.push(ImportErrorItem { row_num, error: e }),
+        }
+    }
+    Ok((valid, errors))
+}
+
+fn validate_dept_import_row(
+    row_num: u32,
+    row: &[String],
+    idx: &HashMap<&'static str, usize>,
+) -> Result<DeptImportRow, String> {
+    use crate::service::import_parse as ip;
+    let dept_name = ip::required_text(
+        ip::cell(row, idx.get("dept_name").copied()),
+        "部门名称",
+        "Dept Name",
+    )?;
+    if dept_name.contains('/') {
+        return Err(crate::tr!(
+            "error.task.import_invalid_path",
+            field = ip::field_label("部门名称", "Dept Name")
+        )
+        .to_string());
+    }
+    ip::ensure_chars_range(&dept_name, 2, 30, "部门名称", "Dept Name")?;
+    let parent_path = normalize_dept_parent_path(ip::cell(row, idx.get("parent_path").copied()))?;
+    let full_path = match &parent_path {
+        Some(p) => format!("{p}/{dept_name}"),
+        None => dept_name.clone(),
+    };
+    ip::ensure_max_chars(&full_path, 500, "部门路径", "Dept Path")?;
+    if full_path.split('/').count() > 30 {
+        return Err(crate::tr!(
+            "error.task.import_field_too_long",
+            field = ip::field_label("部门层级", "Dept Depth"),
+            max = 30
+        )
+        .to_string());
+    }
+    let order_num = ip::parse_sort(
+        ip::cell(row, idx.get("order_num").copied()),
+        "显示顺序",
+        "Sort",
+    )?;
+    let leader = ip::optional_text(ip::cell(row, idx.get("leader").copied()));
+    if let Some(leader) = leader.as_deref() {
+        ip::ensure_chars_range(leader, 1, 20, "负责人", "Leader")?;
+    }
+    let phone = ip::optional_text(ip::cell(row, idx.get("phone").copied()));
+    if let Some(phone) = phone.as_deref() {
+        ip::ensure_max_chars(phone, 11, "联系电话", "Phone")?;
+        crate::common::contact::validate_phone_by_region(&Some(phone.to_string()), &None)
+            .map_err(|e| e.message)?;
+    }
+    let email = ip::optional_text(ip::cell(row, idx.get("email").copied()));
+    if let Some(email) = email.as_deref() {
+        ip::ensure_max_chars(email, 50, "邮箱", "Email")?;
+        if !crate::common::contact::is_valid_email(email) {
+            return Err(crate::tr!("error.user.email_invalid").to_string());
+        }
+    }
+    let status = ip::parse_status(ip::cell(row, idx.get("status").copied()), "状态", "Status")?;
+    Ok(DeptImportRow {
+        row_num,
+        dept_name,
+        parent_path,
+        full_path,
+        order_num,
+        leader,
+        phone,
+        email,
+        status,
+    })
+}
+
+fn dedupe_dept_rows(
+    rows: Vec<DeptImportRow>,
+    errors: &mut Vec<ImportErrorItem>,
+) -> Vec<DeptImportRow> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for row in rows {
+        if !seen.insert(row.full_path.clone()) {
+            errors.push(ImportErrorItem {
+                row_num: row.row_num,
+                error: crate::tr!(
+                    "error.task.import_duplicate_in_file",
+                    field = crate::service::import_parse::field_label("部门路径", "Dept Path"),
+                    value = row.full_path
+                )
+                .to_string(),
+            });
+        } else {
+            out.push(row);
+        }
+    }
+    out
+}
+
+/// 预检（b638）：解析 + 行级校验 + 批内完整部门路径重复检查（不触库）。
+pub fn precheck_dept_import_xlsx(xlsx_bytes: &[u8]) -> Result<ImportPrecheckVo, ServiceError> {
+    let raw_rows = crate::common::excel::read_xlsx_rows_limited(
+        xlsx_bytes,
+        crate::common::excel::MAX_IMPORT_ROWS,
+    )
+    .map_err(|e| ServiceError::bad_request(&e.message))?;
+    let (rows, mut error_list) = parse_and_validate_dept_import_rows(&raw_rows)
+        .map_err(|msg| ServiceError::bad_request(&msg))?;
+    let total_rows = (rows.len() + error_list.len()) as u32;
+    let valid_rows = dedupe_dept_rows(rows, &mut error_list);
+    error_list.sort_by_key(|e| e.row_num);
+    Ok(ImportPrecheckVo {
+        total_rows,
+        valid_rows: valid_rows.len() as u32,
+        invalid_rows: error_list.len() as u32,
+        error_list,
+    })
+}
+
+/// 由存活部门行计算完整路径（父链 -> `a/b/c`）；孤儿/成环行回退到自身名称，绝不无限递归。
+fn compute_dept_paths(rows: &[SysDeptModel]) -> HashMap<i64, String> {
+    let by_id: HashMap<i64, &SysDeptModel> = rows.iter().map(|m| (m.dept_id, m)).collect();
+    let mut cache: HashMap<i64, String> = HashMap::new();
+    for model in rows {
+        let mut visiting = HashSet::new();
+        let path = compute_dept_path_inner(model.dept_id, &by_id, &mut cache, &mut visiting);
+        cache.insert(model.dept_id, path);
+    }
+    cache
+}
+
+fn compute_dept_path_inner(
+    id: i64,
+    by_id: &HashMap<i64, &SysDeptModel>,
+    cache: &mut HashMap<i64, String>,
+    visiting: &mut HashSet<i64>,
+) -> String {
+    if let Some(path) = cache.get(&id) {
+        return path.clone();
+    }
+    let Some(model) = by_id.get(&id) else {
+        return String::new();
+    };
+    let name = crate::utils::text_norm::trim_identity(&model.dept_name).to_string();
+    if !visiting.insert(id) {
+        return name;
+    }
+    let parent_id = model.parent_id.unwrap_or(0);
+    let path = if parent_id > 0 && by_id.contains_key(&parent_id) {
+        let parent = compute_dept_path_inner(parent_id, by_id, cache, visiting);
+        if parent.is_empty() {
+            name
+        } else {
+            format!("{parent}/{name}")
+        }
+    } else {
+        name
+    };
+    visiting.remove(&id);
+    cache.insert(id, path.clone());
+    path
 }
 
 // ==================== 模块级辅助函数 ====================
@@ -1192,13 +1849,13 @@ mod tests {
         assert!(!prod.contains(&bad), "真树不得含合成反例");
     }
 
-    /// 接线反查：部门树**三写口同闸**（b348 扩展原"edit 唯一入口"口径）。
+    /// 接线反查：部门树**四写口同闸**（b348 three writers + b638 import_depts）。
     ///
-    /// add（防环/父行校验与插入互斥）与 edit（防环）走 `with_write_guard` 同键；
-    /// delete 经 `acquire_named_lock` 持同一把树键（长函数中途持锁形态）；
+    /// add（防环/父行校验与插入互斥）、edit（防环）、import_depts（整批拓扑建树/覆盖更新）走
+    /// `with_write_guard` 同键；delete 经 `acquire_named_lock` 持同一把树键（长函数中途持锁形态）；
     /// 键必须由 `dept_tree_key` 单点派生（分片：按目标部门所属租户）。
     #[test]
-    fn dept_tree_three_writers_share_one_guard_key() {
+    fn dept_tree_writers_share_one_guard_key() {
         let src = production_src();
         assert_eq!(
             src.matches("edit_dept_locked(").count(),
@@ -1212,13 +1869,13 @@ mod tests {
         );
         assert_eq!(
             src.matches("with_write_guard(").count(),
-            2,
-            "with_write_guard 只允许在 add_dept/edit_dept 里各抢一次"
+            3,
+            "with_write_guard 只允许在 add_dept/edit_dept/import_depts 里各抢一次"
         );
         assert_eq!(
             src.matches("dept_tree_key(").count(),
-            3,
-            "b348：树键三写口（add/edit/delete）必须由 dept_tree_key 单点派生"
+            4,
+            "b638：树键四写口（add/edit/delete/import）必须由 dept_tree_key 单点派生"
         );
         assert_eq!(
             src.matches("acquire_named_lock(").count(),
@@ -1693,6 +2350,165 @@ mod b575_dept_write_tests {
             audit_count(&db, "sys_dept", &a.dept_id.to_string(), "DELETE").await,
             1,
             "删除 A 只写一条 DELETE 审计"
+        );
+    }
+}
+
+#[cfg(test)]
+mod b638_tests {
+    use super::*;
+    use crate::repository::test_support::migrated_db;
+    use sea_orm::{ConnectionTrait, Statement};
+
+    fn workbook(headers: &[&str], rows: &[&[&str]]) -> Vec<u8> {
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.set_name("dept_import").unwrap();
+        for (c, h) in headers.iter().enumerate() {
+            ws.write_string(0, c as u16, *h).unwrap();
+        }
+        for (r, row) in rows.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                ws.write_string((r + 1) as u32, c as u16, *v).unwrap();
+            }
+        }
+        wb.save_to_buffer().unwrap()
+    }
+
+    async fn scalar_count(db: &DatabaseConnection, sql: &str) -> i64 {
+        let row = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                sql.to_string(),
+            ))
+            .await
+            .expect("query")
+            .expect("row");
+        row.try_get::<i64>("", "c").unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn dept_import_parent_topology_updates_and_reports_errors() {
+        let db = migrated_db().await.expect("迁移后的临时库");
+        db.execute_unprepared(
+            "INSERT INTO sys_dept (dept_id, tenant_id, parent_id, ancestors, dept_name, order_num, leader, status, del_flag) VALUES \
+             (9701, 7, 0, '0', '总部', 1, '旧负责人', '0', '0'), \
+             (9702, 7, 9701, '0,9701', '研发部', 2, '', '0', '0')",
+        )
+        .await
+        .expect("播种部门");
+        let store: std::sync::Arc<dyn crate::shared_store::SharedStore> =
+            std::sync::Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysDeptService::new(db.clone(), store);
+
+        let headers = [
+            "部门名称",
+            "上级部门路径",
+            "显示顺序",
+            "负责人",
+            "联系电话",
+            "邮箱",
+            "状态",
+        ];
+        let bytes = workbook(
+            &headers,
+            &[
+                &[
+                    "前端组",
+                    "总部/研发部",
+                    "2",
+                    "李四",
+                    "13800138001",
+                    "fe@example.com",
+                    "正常",
+                ],
+                &["测试部", "总部", "3", "", "", "", "正常"],
+                &["自动化组", "总部/测试部", "1", "", "", "", "停用"],
+                &["总部", "", "8", "王五", "", "", "停用"],
+                &["前端组", "总部/研发部", "3", "", "", "", "正常"],
+                &["孤儿组", "不存在部", "0", "", "", "", "正常"],
+            ],
+        );
+        let checked = precheck_dept_import_xlsx(&bytes).expect("预检应成功");
+        assert_eq!(checked.total_rows, 6);
+        assert_eq!(
+            checked.invalid_rows, 1,
+            "仅文件内重复路径失败；父路径存在性在导入阶段判"
+        );
+        assert_eq!(checked.error_list[0].row_num, 6);
+
+        let result = svc
+            .import_depts(&bytes, true, "b638", 99, 7)
+            .await
+            .expect("部门导入应执行");
+        assert_eq!(result.success, 4, "3 个新增 + 1 个更新");
+        let err_rows: Vec<u32> = result.error_list.iter().map(|e| e.row_num).collect();
+        assert_eq!(err_rows, vec![6, 7], "重复行 + 缺失父路径行");
+
+        let all = svc.dept_repo.find_active_all(Some(7)).await.unwrap();
+        let by_name = |name: &str| all.iter().find(|d| d.dept_name == name).cloned();
+        let fe = by_name("前端组").expect("前端组已入库");
+        assert_eq!(fe.parent_id, Some(9702));
+        assert_eq!(fe.ancestors.as_deref(), Some("0,9701,9702"));
+        assert_eq!(fe.email.as_deref(), Some("fe@example.com"));
+        let test_dept = by_name("测试部").expect("测试部已入库");
+        assert_eq!(test_dept.parent_id, Some(9701));
+        let auto = by_name("自动化组").expect("自动化组已入库（父行后置仍可拓扑解析）");
+        assert_eq!(auto.parent_id, Some(test_dept.dept_id));
+        assert_eq!(
+            auto.ancestors.as_deref(),
+            Some(format!("0,9701,{}", test_dept.dept_id).as_str())
+        );
+        assert_eq!(auto.status.as_deref(), Some("1"));
+        let root = by_name("总部").expect("总部仍在");
+        assert_eq!(root.order_num, Some(8));
+        assert_eq!(root.leader.as_deref(), Some("王五"));
+        assert_eq!(root.status.as_deref(), Some("1"));
+
+        let audit = scalar_count(
+            &db,
+            "SELECT COUNT(*) AS c FROM sys_audit_change WHERE table_name = 'sys_dept' AND row_pk = '9701' AND action = 'UPDATE'",
+        )
+        .await;
+        assert_eq!(audit, 1, "覆盖更新同事务写 UPDATE 审计");
+
+        // 不开启覆盖更新：已有部门路径进失败行且原值不变
+        let again = workbook(
+            &headers,
+            &[&["研发部", "总部", "9", "新负责人", "", "", "停用"]],
+        );
+        let denied = svc
+            .import_depts(&again, false, "b638", 99, 7)
+            .await
+            .expect("导入应返回逐行错误");
+        assert_eq!(denied.success, 0);
+        assert_eq!(denied.error_list.len(), 1);
+        let yanfa = svc
+            .dept_repo
+            .find_active_by_id(9702)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(yanfa.order_num, Some(2));
+        assert_eq!(yanfa.leader.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn dept_import_precheck_rejects_missing_header_and_bad_path() {
+        let missing = workbook(&["状态"], &[&["正常"]]);
+        assert_eq!(
+            precheck_dept_import_xlsx(&missing)
+                .expect_err("缺部门名称列必须 400")
+                .code,
+            400
+        );
+        let bad_path = workbook(&["部门名称", "上级部门路径"], &[&["子部门", "总部//研发"]]);
+        let checked = precheck_dept_import_xlsx(&bad_path).expect("预检应返回行级错误");
+        assert_eq!(checked.invalid_rows, 1);
+        let msg = &checked.error_list[0].error;
+        assert!(
+            msg.contains("import_invalid_path") || msg.contains("/"),
+            "预检必须报路径非法，实际: {msg}"
         );
     }
 }

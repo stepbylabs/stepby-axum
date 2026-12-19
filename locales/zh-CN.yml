@@ -417,6 +417,11 @@ error:
     import_row_forbidden: "无权修改该记录（跨租户或平台专属）：%{value}"
     import_dict_type_not_found: "字典类型不存在或不属于当前归属层：%{value}"
     import_dict_platform_type_forbidden: "不能给平台字典类型写入数据（租户只能维护自建字典类型）：%{value}"
+    import_invalid_path: "「%{field}」格式不合法：不能包含路径分隔符「/」，也不能出现空白路径段"
+    import_parent_not_found: "上级部门路径不存在：%{value}"
+    import_protected_record: "系统内置/受保护记录不允许通过导入修改：%{value}"
+    import_invalid_data_scope: "「%{field}」数据范围取值非法：%{value}（仅允许 1=全部 / 2=自定义 / 3=本部门 / 4=本部门及以下 / 5=仅本人）"
+    import_field_length: "「%{field}」长度必须为 %{min}~%{max} 个字符"
   gen:
     time_format: 时间格式不正确
     int_default: 整数类型默认值不是有效数字
@@ -962,6 +967,8 @@ msg:
     async_task_post: "岗位数据导入"
     async_task_dict_type: "字典类型导入"
     async_task_dict_data: "字典数据导入"
+    async_task_dept: "部门数据导入"
+    async_task_role: "角色数据导入"
     async_result: "成功导入 %{success} 条，失败 %{failed} 行"
   export:
     progress: "导出 %{count} 条"
@@ -1047,6 +1054,8 @@ excel:
     user: 用户数据
     user_import: 用户导入
     post_import: 岗位导入
+    dept_import: 部门导入
+    role_import: 角色导入
     dict_type_import: 字典类型导入
     dict_data_import: 字典数据导入
     import_failures: 导入失败行
