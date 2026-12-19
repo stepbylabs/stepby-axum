@@ -4,8 +4,12 @@
 //! 以 user_id 为主键，每用户至多一行。提供单用户查询、批量查询（enforcement 用）
 //! 与安全的 upsert 写入（跨 SQLite / PostgreSQL / MySQL 均采用原生冲突处理语义）。
 
+use std::collections::HashMap;
+
 use sea_orm::*;
 
+use crate::common::alive::user_alive_condition;
+use crate::entity::sys_user::{Column as UserColumn, Entity as UserEntity};
 use crate::entity::sys_user_pref::{Column, Entity as SysUserPref, Model};
 use crate::repository::base::BaseRepository;
 
@@ -60,6 +64,33 @@ impl SysUserPrefRepository {
             .into_tuple::<(i64, Option<String>)>()
             .all(self.base.db())
             .await
+    }
+
+    /// b633：批量查询同租户存活用户的所属部门（只投影 user_id / dept_id）。
+    ///
+    /// 共享筛选方案需要按「本部门」过滤并剔除已软删/不存在的分享人；调用方只传候选
+    /// user_id（通常 ≤ 少量共享者），此查询一次批量取回，避免逐用户 N+1 查询。
+    /// 存活口径复用 `common::alive::user_alive_condition()`（NULL 视为存活）。
+    /// 返回映射中「存在键且值为 None」表示存活但未分配部门；键缺失表示非本租户/不存在/已删除。
+    pub async fn find_alive_user_dept_ids(
+        &self,
+        tenant_id: i64,
+        user_ids: &[i64],
+    ) -> Result<HashMap<i64, Option<i64>>, DbErr> {
+        if user_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = UserEntity::find()
+            .select_only()
+            .column(UserColumn::UserId)
+            .column(UserColumn::DeptId)
+            .filter(UserColumn::TenantId.eq(tenant_id))
+            .filter(UserColumn::UserId.is_in(user_ids.iter().copied()))
+            .filter(user_alive_condition())
+            .into_tuple::<(i64, Option<i64>)>()
+            .all(self.base.db())
+            .await?;
+        Ok(rows.into_iter().collect())
     }
 
     /// 幂等写入偏好（用户无记录则插入，有则整行更新）
