@@ -252,6 +252,7 @@ fn async_import_route_alternatives(
     let method = normalize_method_for_perm(method);
     match (method, path) {
         ("POST", "/system/async-import/{module}/template")
+        | ("GET", "/system/async-import/{module}/template-fields")
         | ("POST", "/system/async-import/{module}/precheck")
         | ("POST", "/system/async-import/{module}/submit")
         | ("GET", "/system/async-import/report/{taskId}") => {
@@ -825,6 +826,11 @@ const PERM_ROUTE_TABLE: &[(&str, &str, &str)] = &[
         "system:user:import",
     ),
     (
+        "GET",
+        "/system/async-import/{module}/template-fields",
+        "system:user:import",
+    ),
+    (
         "POST",
         "/system/async-import/{module}/precheck",
         "system:user:import",
@@ -1202,6 +1208,8 @@ pub(crate) fn is_login_only_path(method: &str, path: &str) -> bool {
             | ("GET", "/system/profile/filter-schemes/share-options")
             | ("POST", "/system/profile/filter-schemes/transfer")
             | ("DELETE", "/system/profile/filter-schemes/{schemeId}")
+            | ("GET", "/system/profile/import-template-prefs")
+            | ("PUT", "/system/profile/import-template-prefs/{module}")
         // ===== 录制快捷命令（仅个人 CRUD 仅登录；execute 走 PERM_ROUTE_TABLE
         //       的 tool:recording:replay——它触发真实回放写操作，必须与直接回放
         //       同一套 middleware 判定：非 PAT 超管短路 + PAT scope 交集，避免
@@ -1502,6 +1510,7 @@ mod tests {
         }
         for path in [
             "/system/async-import/{module}/template",
+            "/system/async-import/{module}/template-fields",
             "/system/async-import/{module}/precheck",
             "/system/async-import/report/{taskId}",
         ] {
@@ -1511,6 +1520,13 @@ mod tests {
                 "路由 {path} 必须走 any-of 权限校验"
             );
         }
+        assert!(
+            async_import_route_alternatives(
+                "GET",
+                Some("/system/async-import/{module}/template-fields")
+            )
+            .is_some()
+        );
         assert!(async_import_route_alternatives("POST", Some("/system/user")).is_none());
         assert!(async_import_route_alternatives("POST", None).is_none());
     }
@@ -2137,6 +2153,19 @@ mod tests {
             "/system/profile/filter-schemes/transfer"
         ));
         assert!(!is_login_only_path("PUT", "/system/profile/filter-schemes"));
+        // b641：导入模板字段偏好仅为本人保存的界面偏好，仅需登录
+        assert!(is_login_only_path(
+            "GET",
+            "/system/profile/import-template-prefs"
+        ));
+        assert!(is_login_only_path(
+            "PUT",
+            "/system/profile/import-template-prefs/{module}"
+        ));
+        assert!(!is_login_only_path(
+            "POST",
+            "/system/profile/import-template-prefs"
+        ));
     }
 
     #[test]
@@ -2445,6 +2474,7 @@ mod tests {
             ("POST", "/system/async-task/submit"),
             ("GET", "/system/async-task/{taskId}/download"),
             ("POST", "/system/async-import/{module}/template"),
+            ("GET", "/system/async-import/{module}/template-fields"),
             ("POST", "/system/async-import/{module}/precheck"),
             ("POST", "/system/async-import/{module}/submit"),
             ("GET", "/system/async-import/report/{taskId}"),

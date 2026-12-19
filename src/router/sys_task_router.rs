@@ -55,6 +55,11 @@ pub fn task_routes() -> Router<Arc<AppState>> {
             "/system/async-import/{module}/template",
             post(async_import_handler::template),
         )
+        // b641：模板字段元数据（供前端自定义列集合与顺序）
+        .route(
+            "/system/async-import/{module}/template-fields",
+            get(async_import_handler::template_fields),
+        )
         .route(
             "/system/async-import/{module}/precheck",
             post(async_import_handler::precheck),

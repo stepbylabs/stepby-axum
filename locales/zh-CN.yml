@@ -409,6 +409,9 @@ error:
     async_import_update_forbidden: 当前用户缺少该模块的编辑权限，无法覆盖更新已有数据
     async_import_password_missing: 用户导入缺少初始口令配置（任务内部状态异常）
     async_import_module_unsupported: "不支持的异步导入模块：%{module}"
+    import_template_fields_unknown: "不支持的模板字段：%{fields}"
+    import_template_fields_empty: 模板至少需要选择一个字段
+    import_template_fields_required: "模板字段缺少必填列：%{fields}"
     async_import_file_too_large: "导入文件超过大小上限（%{max} 字节）"
     async_import_empty: 导入文件没有数据行（仅表头或全是空行）
     async_import_input_missing: 异步导入上传原件已不存在（可能已过期清理或被删除）

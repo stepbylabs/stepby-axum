@@ -25,6 +25,7 @@ pub mod gen_table_service;
 pub mod global_search_service;
 pub mod im_robot_provider;
 pub mod import_parse;
+pub mod import_template;
 pub mod ip_location_service;
 pub mod mailer_service;
 pub mod op_recording;

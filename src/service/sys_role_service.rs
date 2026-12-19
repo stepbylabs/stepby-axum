@@ -2729,48 +2729,11 @@ fn role_import_col(header: &str) -> Option<&'static str> {
 
 /// 角色导入模板（双语表头 + 示例行）。
 pub fn build_role_import_template(locale_zh: bool) -> Result<Vec<u8>, crate::common::AppError> {
-    use crate::common::excel::{ImportColumn, build_import_template_bytes};
-    let columns = [
-        ImportColumn {
-            header: ("角色名称", "Role Name"),
-            sample: if locale_zh {
-                "示例角色"
-            } else {
-                "Sample Role"
-            },
-            width: 20.0,
-        },
-        ImportColumn {
-            header: ("角色权限字符", "Role Key"),
-            sample: "sample_role",
-            width: 20.0,
-        },
-        ImportColumn {
-            header: ("显示顺序", "Sort"),
-            sample: "1",
-            width: 10.0,
-        },
-        ImportColumn {
-            header: ("数据范围", "Data Scope"),
-            sample: "1",
-            width: 12.0,
-        },
-        ImportColumn {
-            header: ("状态", "Status"),
-            sample: if locale_zh { "正常" } else { "Enabled" },
-            width: 10.0,
-        },
-        ImportColumn {
-            header: ("备注", "Remark"),
-            sample: if locale_zh {
-                "示例角色"
-            } else {
-                "Sample role"
-            },
-            width: 28.0,
-        },
-    ];
-    build_import_template_bytes(&crate::tr!("excel.sheet.role_import"), &columns, locale_zh)
+    crate::service::import_template::build_template(
+        crate::service::async_import_service::AsyncImportModule::Role,
+        locale_zh,
+        None,
+    )
 }
 
 fn parse_and_validate_role_import_rows(

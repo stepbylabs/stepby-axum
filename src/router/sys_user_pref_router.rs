@@ -50,4 +50,13 @@ pub fn user_pref_routes() -> Router<Arc<AppState>> {
             "/system/profile/filter-schemes/{schemeId}",
             delete(sys_user_pref_handler::delete_filter_scheme),
         )
+        // b641：各导入模块模板字段偏好（仅当前登录用户本人）
+        .route(
+            "/system/profile/import-template-prefs",
+            get(sys_user_pref_handler::get_import_template_prefs),
+        )
+        .route(
+            "/system/profile/import-template-prefs/{module}",
+            axum::routing::put(sys_user_pref_handler::save_import_template_pref),
+        )
 }

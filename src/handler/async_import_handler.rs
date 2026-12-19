@@ -2,25 +2,38 @@
 //! 通用异步导入 Handler（b636）。
 //!
 //! 接口：
-//! - POST /system/async-import/{module}/template   下载模块导入模板
-//! - POST /system/async-import/{module}/precheck   上传文件做结构预检（同步返回，不落库）
-//! - POST /system/async-import/{module}/submit     上传文件并提交后台导入任务（返回 taskId）
-//! - GET  /system/async-import/report/{taskId}     下载已完成任务的失败行报告（出站审计）
+//! - POST /system/async-import/{module}/template        下载模块导入模板（可选 fields 字段子集）
+//! - GET  /system/async-import/{module}/template-fields 查询模板字段元数据（b641）
+//! - POST /system/async-import/{module}/precheck        上传文件做结构预检（同步返回，不落库）
+//! - POST /system/async-import/{module}/submit          上传文件并提交后台导入任务（返回 taskId）
+//! - GET  /system/async-import/report/{taskId}          下载已完成任务的失败行报告（出站审计，b641 敏感列脱敏）
 
 use axum::extract::{ConnectInfo, Multipart, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
+use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use utoipa::ToSchema;
 
 use crate::common::excel::MAX_IMPORT_SIZE;
+use crate::common::extract::OptionalLenientForm;
 use crate::common::{AjaxResult, AppError};
 use crate::middleware::Operator;
 use crate::service::async_import_service::{
     self, ASYNC_IMPORT_TASK_TYPE, AsyncImportModule, AsyncImportPrecheckVo, AsyncImportSubmitVo,
 };
+use crate::service::import_template::ImportTemplateFieldsVo;
 use crate::state::AppState;
 use crate::utils::ip::extract_client_ip;
+
+/// 模板下载表单体（b641）：`fields` 为逗号分隔的字段 key 列表；缺省/空白 = 全部字段。
+#[derive(Debug, Default, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncImportTemplateDto {
+    #[serde(default)]
+    pub fields: Option<String>,
+}
 
 fn parse_module(code: &str) -> Result<AsyncImportModule, AppError> {
     AsyncImportModule::parse(code).ok_or_else(|| {
@@ -67,14 +80,15 @@ async fn read_import_multipart(
 }
 
 /// POST /system/async-import/{module}/template
-/// 下载模块导入模板 xlsx（各模块与同步模板端点共用列定义）。
+/// 下载模块导入模板 xlsx（各模块与同步模板端点共用列定义；可传 `fields` 指定字段子集与顺序）。
 #[utoipa::path(
     post,
     path = "/system/async-import/{module}/template",
     params(("module" = String, Path, description = "导入模块代码（user/post/dict_type/dict_data/dept/role/config）")),
+    request_body(content = AsyncImportTemplateDto, content_type = "application/x-www-form-urlencoded"),
     responses(
         (status = 200, description = "导入模板 xlsx", content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-        (status = 400, description = "不支持的导入模块"),
+        (status = 400, description = "不支持的导入模块或模板字段非法（未知字段/缺少必填列）"),
         (status = 403, description = "缺少模块导入权限"),
     ),
     tag = "system-task"
@@ -83,9 +97,34 @@ pub async fn template(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(module_code): Path<String>,
+    OptionalLenientForm(dto): OptionalLenientForm<AsyncImportTemplateDto>,
 ) -> Result<Response, AppError> {
     let module = parse_module(&module_code)?;
-    async_import_service::template(&state, &operator, module).await
+    let fields = async_import_service::parse_template_fields(dto.fields.as_deref());
+    async_import_service::template(&state, &operator, module, fields).await
+}
+
+/// GET /system/async-import/{module}/template-fields
+/// 查询模块导入模板的字段元数据（key/双语标签/必填/是否敏感），供前端自定义模板列。
+#[utoipa::path(
+    get,
+    path = "/system/async-import/{module}/template-fields",
+    params(("module" = String, Path, description = "导入模块代码（user/post/dict_type/dict_data/dept/role/config）")),
+    responses(
+        (status = 200, description = "模板字段元数据", body = AjaxResult<ImportTemplateFieldsVo>),
+        (status = 400, description = "不支持的导入模块"),
+        (status = 403, description = "缺少模块导入权限"),
+    ),
+    tag = "system-task"
+)]
+pub async fn template_fields(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    Path(module_code): Path<String>,
+) -> Result<AjaxResult<ImportTemplateFieldsVo>, AppError> {
+    let module = parse_module(&module_code)?;
+    let vo = async_import_service::template_fields(&state, &operator, module).await?;
+    Ok(AjaxResult::success(vo))
 }
 
 /// POST /system/async-import/{module}/precheck

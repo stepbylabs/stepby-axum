@@ -17,8 +17,9 @@ use axum::extract::{Path, Query, State};
 use crate::common::{AjaxResult, AppError};
 use crate::middleware::Operator;
 use crate::service::sys_user_pref_service::{
-    FilterSchemeSaveDto, FilterSchemeShareOptionsVo, FilterSchemeTransferDto, PrefUpdateDto,
-    PrefVo, SavedFilterScheme, SharedFilterSchemeQuery,
+    FilterSchemeSaveDto, FilterSchemeShareOptionsVo, FilterSchemeTransferDto,
+    ImportTemplatePrefUpdateDto, ImportTemplatePrefsVo, PrefUpdateDto, PrefVo, SavedFilterScheme,
+    SharedFilterSchemeQuery,
 };
 use crate::state::AppState;
 
@@ -221,4 +222,54 @@ pub async fn delete_filter_scheme(
         )
         .await?;
     Ok(AjaxResult::success(list))
+}
+
+/// GET /system/profile/import-template-prefs — 查询当前用户各导入模块的模板字段偏好（b641）
+#[utoipa::path(
+    get,
+    path = "/system/profile/import-template-prefs",
+    responses(
+        (status = 200, description = "当前用户导入模板字段偏好", body = AjaxResult<ImportTemplatePrefsVo>),
+        (status = 401, description = "未授权"),
+    ),
+    tag = "system-user"
+)]
+pub async fn get_import_template_prefs(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+) -> Result<AjaxResult<ImportTemplatePrefsVo>, AppError> {
+    let user_id = operator.user_id_i64()?;
+    let vo = state
+        .user_pref_service
+        .get_import_template_prefs(user_id)
+        .await?;
+    Ok(AjaxResult::success(vo))
+}
+
+/// PUT /system/profile/import-template-prefs/{module} — 保存/清除当前用户某模块模板字段偏好（b641）
+#[utoipa::path(
+    put,
+    path = "/system/profile/import-template-prefs/{module}",
+    params(("module" = String, Path, description = "导入模块代码（user/post/dict_type/dict_data/dept/role/config）")),
+    request_body = ImportTemplatePrefUpdateDto,
+    responses(
+        (status = 200, description = "保存后的导入模板字段偏好", body = AjaxResult<ImportTemplatePrefsVo>),
+        (status = 400, description = "模块不支持/未知字段/缺少必填列"),
+        (status = 401, description = "未授权"),
+        (status = 429, description = "并发写入冲突，可重试"),
+    ),
+    tag = "system-user"
+)]
+pub async fn save_import_template_pref(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    Path(module_code): Path<String>,
+    Json(dto): Json<ImportTemplatePrefUpdateDto>,
+) -> Result<AjaxResult<ImportTemplatePrefsVo>, AppError> {
+    let user_id = operator.user_id_i64()?;
+    let vo = state
+        .user_pref_service
+        .save_import_template_pref(user_id, operator.tenant_id(), &module_code, dto.fields)
+        .await?;
+    Ok(AjaxResult::success(vo))
 }

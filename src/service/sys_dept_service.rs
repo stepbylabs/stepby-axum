@@ -1475,53 +1475,11 @@ fn dept_import_col(header: &str) -> Option<&'static str> {
 
 /// 部门导入模板（双语表头 + 示例行）。上级部门路径可选；路径段以 `/` 分隔。
 pub fn build_dept_import_template(locale_zh: bool) -> Result<Vec<u8>, crate::common::AppError> {
-    use crate::common::excel::{ImportColumn, build_import_template_bytes};
-    let columns = [
-        ImportColumn {
-            header: ("部门名称", "Dept Name"),
-            sample: if locale_zh {
-                "示例部门"
-            } else {
-                "Sample Dept"
-            },
-            width: 22.0,
-        },
-        ImportColumn {
-            header: ("上级部门路径", "Parent Dept Path"),
-            sample: if locale_zh {
-                "总部/研发部"
-            } else {
-                "Headquarters/R&D"
-            },
-            width: 28.0,
-        },
-        ImportColumn {
-            header: ("显示顺序", "Sort"),
-            sample: "1",
-            width: 10.0,
-        },
-        ImportColumn {
-            header: ("负责人", "Leader"),
-            sample: if locale_zh { "张三" } else { "Alice" },
-            width: 16.0,
-        },
-        ImportColumn {
-            header: ("联系电话", "Phone"),
-            sample: "13800138000",
-            width: 16.0,
-        },
-        ImportColumn {
-            header: ("邮箱", "Email"),
-            sample: "dept@example.com",
-            width: 24.0,
-        },
-        ImportColumn {
-            header: ("状态", "Status"),
-            sample: if locale_zh { "正常" } else { "Enabled" },
-            width: 10.0,
-        },
-    ];
-    build_import_template_bytes(&crate::tr!("excel.sheet.dept_import"), &columns, locale_zh)
+    crate::service::import_template::build_template(
+        crate::service::async_import_service::AsyncImportModule::Dept,
+        locale_zh,
+        None,
+    )
 }
 
 fn normalize_dept_parent_path(raw: Option<String>) -> Result<Option<String>, String> {

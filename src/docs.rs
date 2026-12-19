@@ -260,6 +260,7 @@ struct SwaggerAssets;
         crate::handler::sys_task_handler::submit_async_export,
         crate::handler::sys_task_handler::download_async_export,
         crate::handler::async_import_handler::template,
+        crate::handler::async_import_handler::template_fields,
         crate::handler::async_import_handler::precheck,
         crate::handler::async_import_handler::submit,
         crate::handler::async_import_handler::download_report,
@@ -336,6 +337,8 @@ struct SwaggerAssets;
         crate::handler::sys_user_pref_handler::list_filter_scheme_share_options,
         crate::handler::sys_user_pref_handler::transfer_filter_scheme,
         crate::handler::sys_user_pref_handler::delete_filter_scheme,
+        crate::handler::sys_user_pref_handler::get_import_template_prefs,
+        crate::handler::sys_user_pref_handler::save_import_template_pref,
         // ==================== WebSocket 实时通知 ====================
         crate::handler::ws_handler::ws_handler,
         // ==================== 文件管理 ====================
@@ -628,6 +631,12 @@ struct SwaggerAssets;
             crate::service::async_import_service::AsyncImportModule,
             crate::service::async_import_service::AsyncImportPrecheckVo,
             crate::service::async_import_service::AsyncImportSubmitVo,
+            // ==================== 导入模板字段自定义与脱敏（b641）====================
+            crate::handler::async_import_handler::AsyncImportTemplateDto,
+            crate::service::import_template::ImportTemplateFieldVo,
+            crate::service::import_template::ImportTemplateFieldsVo,
+            crate::service::sys_user_pref_service::ImportTemplatePrefUpdateDto,
+            crate::service::sys_user_pref_service::ImportTemplatePrefsVo,
             // ==================== 异步任务人工控制（b640）====================
             crate::service::async_task_control::AsyncTaskActionVo,
             crate::service::sys_user_service::ImportErrorItem,

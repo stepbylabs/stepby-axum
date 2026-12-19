@@ -202,6 +202,63 @@ where
     }
 }
 
+/// 空体宽容表单提取器（b641）：空请求体/无 Content-Type 时返回 `T::default()`，
+/// 非空时沿用 [`LenientForm`] 同一套空值归一与错误映射。
+///
+/// 用于「旧调用方无 body，新调用方可选传表单字段」的向后兼容端点（导入模板下载）。
+#[derive(Debug)]
+pub struct OptionalLenientForm<T>(pub T);
+
+impl<T, S> FromRequest<S> for OptionalLenientForm<T>
+where
+    T: DeserializeOwned + Default,
+    S: Send + Sync,
+{
+    type Rejection = AppError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let (parts, body) = req.into_parts();
+        let bytes = axum::body::to_bytes(body, crate::router::DEFAULT_BODY_LIMIT_BYTES)
+            .await
+            .map_err(|e| {
+                let source = std::error::Error::source(&e);
+                let too_large = source
+                    .as_ref()
+                    .is_some_and(|s| s.is::<http_body_util::LengthLimitError>());
+                let status = if too_large {
+                    axum::http::StatusCode::PAYLOAD_TOO_LARGE
+                } else {
+                    axum::http::StatusCode::BAD_REQUEST
+                };
+                tracing::warn!(status = %status, error = %e, "表单体读取失败");
+                rejection_to_app_error(status)
+            })?;
+        if bytes.is_empty() {
+            return Ok(OptionalLenientForm(T::default()));
+        }
+        let rewritten = match std::str::from_utf8(&bytes) {
+            Ok(text) => {
+                let normalized = crate::common::query_norm::normalize_query_pairs(text);
+                if normalized == text {
+                    bytes
+                } else {
+                    axum::body::Bytes::from(normalized)
+                }
+            }
+            Err(_) => bytes,
+        };
+        let rebuilt = Request::from_parts(parts, axum::body::Body::from(rewritten));
+        let axum::Form(value) = axum::Form::<T>::from_request(rebuilt, state)
+            .await
+            .map_err(|e| {
+                let status = e.status();
+                tracing::warn!(status = %status, error = %e, "表单体解析失败");
+                rejection_to_app_error(status)
+            })?;
+        Ok(OptionalLenientForm(value))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! 覆盖意图：`ValidatedJson` 提取器三条路径——合法 JSON 且校验通过（Ok）、

@@ -18,7 +18,8 @@
 //! - GET    /system/user/authRole/{userId}          查询授权角色（user/roles 在顶层）
 //! - GET    /system/user/deptTree                   部门下拉树
 
-use crate::common::extract::LenientForm;
+use crate::common::extract::{LenientForm, OptionalLenientForm};
+use crate::handler::async_import_handler::AsyncImportTemplateDto;
 use axum::Json;
 use axum::extract::{ConnectInfo, Multipart, Path, Query, State};
 use axum::http::HeaderMap;
@@ -234,16 +235,25 @@ pub struct ImportQuery {
 #[utoipa::path(
     post,
     path = "/system/user/importTemplate",
+    request_body(content = AsyncImportTemplateDto, content_type = "application/x-www-form-urlencoded"),
     responses(
         (status = 200, description = "导入模板 xlsx", content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        (status = 400, description = "模板字段非法"),
         (status = 500, description = "服务器错误"),
     ),
     tag = "system-user"
 )]
-pub async fn import_template(State(state): State<Arc<AppState>>) -> Result<Response, AppError> {
+pub async fn import_template(
+    State(state): State<Arc<AppState>>,
+    OptionalLenientForm(dto): OptionalLenientForm<AsyncImportTemplateDto>,
+) -> Result<Response, AppError> {
     let locale_zh = crate::common::i18n::is_zh();
-    // 模板列定义单一事实源：同步模板端点与异步导入模板端点共用（b636）。
-    let bytes = crate::service::sys_user_service::build_user_import_template(locale_zh)?;
+    // 模板列定义单一事实源：同步模板端点与异步导入模板端点共用（b636/b641）。
+    let fields = crate::service::async_import_service::parse_template_fields(dto.fields.as_deref());
+    let bytes = crate::service::sys_user_service::build_user_import_template_with_fields(
+        locale_zh,
+        fields.as_deref(),
+    )?;
     let _ = state;
     crate::service::async_import_service::build_xlsx_download_response(
         bytes,

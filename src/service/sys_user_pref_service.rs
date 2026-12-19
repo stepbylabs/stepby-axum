@@ -19,6 +19,8 @@ use utoipa::ToSchema;
 use crate::common::error::ServiceError;
 use crate::entity::sys_user_pref::Model as PrefModel;
 use crate::repository::sys_user_pref::SysUserPrefRepository;
+use crate::service::async_import_service::AsyncImportModule;
+use crate::service::import_template::normalize_selected_fields;
 use crate::service::sys_audit_change_service::{
     ACTION_DELETE, ACTION_INSERT, ACTION_UPDATE, record_change,
 };
@@ -55,6 +57,8 @@ impl PrefChannel {
 const EXTRA_TOUR_KEY: &str = "tourSeenVersion";
 /// `extra` 扩展列里承载列表筛选方案的键名（b628）。
 const EXTRA_FILTER_SCHEMES_KEY: &str = "filterSchemes";
+/// `extra` 扩展列里承载各导入模块模板字段偏好的键名（b641）。
+const EXTRA_IMPORT_TEMPLATE_PREFS_KEY: &str = "importTemplatePrefs";
 
 /// 单个用户最多保存的筛选方案数（总上限，防 extra 无界膨胀）。
 pub const MAX_FILTER_SCHEMES: usize = 30;
@@ -137,13 +141,84 @@ fn extra_filter_schemes(extra: Option<&str>) -> Vec<SavedFilterScheme> {
 }
 
 /// 把筛选方案列表写进 `extra`，保留 `tourSeenVersion` 与未知键；空列表移除该键。
-fn extra_with_filter_schemes(extra: Option<&str>, schemes: &[SavedFilterScheme]) -> Option<String> {
+///
+/// 序列化失败直接上抛（`ServiceError: From<serde_json::Error>`），不把失败折成
+/// "移除筛选方案"——否则用户会以为方案被静默清空。
+fn extra_with_filter_schemes(
+    extra: Option<&str>,
+    schemes: &[SavedFilterScheme],
+) -> Result<Option<String>, ServiceError> {
     let value = if schemes.is_empty() {
         None
     } else {
-        serde_json::to_value(schemes).ok()
+        Some(serde_json::to_value(schemes)?)
     };
-    extra_with_json_key(extra, EXTRA_FILTER_SCHEMES_KEY, value)
+    Ok(extra_with_json_key(extra, EXTRA_FILTER_SCHEMES_KEY, value))
+}
+
+/// 从 `extra.importTemplatePrefs` 解析用户各导入模块的模板字段偏好（b641）。
+/// 只接受已知模块与字符串数组；未知模块/损坏项静默跳过，不让一条坏偏好拖垮其余模块。
+fn extra_import_template_prefs(
+    extra: Option<&str>,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(obj) = extra_object(extra)
+        .get(EXTRA_IMPORT_TEMPLATE_PREFS_KEY)
+        .and_then(|v| v.as_object())
+        .cloned()
+    else {
+        return out;
+    };
+    for (module_code, value) in obj {
+        if AsyncImportModule::parse(&module_code).is_none() {
+            continue;
+        }
+        let Some(arr) = value.as_array() else {
+            continue;
+        };
+        let fields: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !fields.is_empty() {
+            out.insert(module_code, fields);
+        }
+    }
+    out
+}
+
+/// 把模块模板字段偏好写进 `extra`，保留其它键；空映射移除该键。
+fn extra_with_import_template_prefs(
+    extra: Option<&str>,
+    prefs: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Result<Option<String>, ServiceError> {
+    let value = if prefs.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_value(prefs)?)
+    };
+    Ok(extra_with_json_key(
+        extra,
+        EXTRA_IMPORT_TEMPLATE_PREFS_KEY,
+        value,
+    ))
+}
+
+/// 导入模板字段偏好更新 DTO（b641）：空数组 = 恢复模块默认（移除已保存偏好）。
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportTemplatePrefUpdateDto {
+    #[serde(default)]
+    pub fields: Vec<String>,
+}
+
+/// 当前用户各模块已保存的导入模板字段偏好（只包含显式保存过的模块）。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportTemplatePrefsVo {
+    pub prefs: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// 消息偏好出参 VO
@@ -457,6 +532,80 @@ impl SysUserPrefService {
         Ok(list)
     }
 
+    /// 查询当前用户各导入模块的模板字段偏好（b641；未保存的模块不出现在映射中）。
+    pub async fn get_import_template_prefs(
+        &self,
+        user_id: i64,
+    ) -> Result<ImportTemplatePrefsVo, ServiceError> {
+        let Some(model) = self.pref_repo.find_by_user_id(user_id).await? else {
+            return Ok(ImportTemplatePrefsVo {
+                prefs: std::collections::BTreeMap::new(),
+            });
+        };
+        Ok(ImportTemplatePrefsVo {
+            prefs: extra_import_template_prefs(model.extra.as_deref()),
+        })
+    }
+
+    /// 保存/清除当前用户某导入模块的模板字段偏好（b641）。
+    ///
+    /// `fields` 为空/全空白 = 恢复默认（移除该模块已保存偏好）；非空时必须通过模块级字段
+    /// 校验（未知字段/缺少必填列 400）。与既有偏好更新共用同一把 `user_pref_key` 写闸，
+    /// 闸内重读 `extra` 后合并，避免与消息偏好/筛选方案并发写互相覆盖。
+    pub async fn save_import_template_pref(
+        &self,
+        user_id: i64,
+        tenant_id: i64,
+        module_code: &str,
+        fields: Vec<String>,
+    ) -> Result<ImportTemplatePrefsVo, ServiceError> {
+        let module = AsyncImportModule::parse(module_code).ok_or_else(|| {
+            ServiceError::bad_request(&crate::tr!(
+                "error.task.async_import_module_unsupported",
+                module = module_code
+            ))
+        })?;
+        let cleaned = if fields.iter().all(|s| s.trim().is_empty()) {
+            None
+        } else {
+            Some(
+                normalize_selected_fields(module, &fields)
+                    .map_err(|msg| ServiceError::bad_request(&msg))?,
+            )
+        };
+
+        let key = crate::common::write_guard::user_pref_key(user_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            PREF_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            async {
+                let existing = self.pref_repo.find_by_user_id(user_id).await?;
+                let base_extra = existing.as_ref().and_then(|m| m.extra.clone());
+                let mut prefs = extra_import_template_prefs(base_extra.as_deref());
+                match &cleaned {
+                    Some(list) => {
+                        prefs.insert(module.code().to_string(), list.clone());
+                    }
+                    None => {
+                        prefs.remove(module.code());
+                    }
+                }
+                let extra = extra_with_import_template_prefs(base_extra.as_deref(), &prefs)?;
+                let base = existing
+                    .as_ref()
+                    .map(PrefVo::from_model)
+                    .unwrap_or_else(|| PrefVo::defaults(user_id));
+                self.pref_repo
+                    .upsert(user_id, &vo_to_model(&base, tenant_id, extra))
+                    .await?;
+                Ok(ImportTemplatePrefsVo { prefs })
+            },
+        )
+        .await
+    }
+
     /// b630/b633/b635：查询当前租户内其他成员分享到指定页面的筛选方案（按更新时间倒序，最多 50 条）。
     ///
     /// 只扫描同租户的 `sys_user_pref.extra` 行（仓库层按紧凑 `"shared":true` 粗筛并投影），
@@ -716,7 +865,7 @@ impl SysUserPrefService {
                 }
 
                 sort_filter_schemes(&mut schemes);
-                let extra = extra_with_filter_schemes(base_extra.as_deref(), &schemes);
+                let extra = extra_with_filter_schemes(base_extra.as_deref(), &schemes)?;
                 let mut model = existing
                     .unwrap_or_else(|| vo_to_model(&PrefVo::defaults(user_id), tenant_id, None));
                 model.tenant_id = tenant_id;
@@ -792,7 +941,7 @@ impl SysUserPrefService {
                 let removed = schemes.remove(idx);
                 sort_filter_schemes(&mut schemes);
                 model.tenant_id = tenant_id;
-                model.extra = extra_with_filter_schemes(base_extra.as_deref(), &schemes);
+                model.extra = extra_with_filter_schemes(base_extra.as_deref(), &schemes)?;
                 let txn = self.pref_repo.base().db().begin().await?;
                 self.pref_repo.upsert_conn(&txn, user_id, &model).await?;
                 if removed.shared {
@@ -958,13 +1107,13 @@ impl SysUserPrefService {
                         });
                         target_model.tenant_id = tenant_id;
                         target_model.extra =
-                            extra_with_filter_schemes(target_extra.as_deref(), &target_schemes);
+                            extra_with_filter_schemes(target_extra.as_deref(), &target_schemes)?;
 
                         source_schemes.remove(idx);
                         sort_filter_schemes(&mut source_schemes);
                         source_model.tenant_id = tenant_id;
                         source_model.extra =
-                            extra_with_filter_schemes(source_extra.as_deref(), &source_schemes);
+                            extra_with_filter_schemes(source_extra.as_deref(), &source_schemes)?;
 
                         let txn = self.pref_repo.base().db().begin().await?;
                         self.pref_repo
@@ -1766,7 +1915,8 @@ mod tests {
             Some(r#"{"tourSeenVersion":"1","futureFeature":{"x":1}}"#),
             &schemes,
         )
-        .expect("写方案");
+        .expect("写方案")
+        .expect("有筛选方案时必有 extra");
         let parsed = extra_filter_schemes(Some(&written));
         assert_eq!(parsed, schemes);
         assert_eq!(extra_tour_version(Some(&written)).as_deref(), Some("1"));
@@ -1776,7 +1926,9 @@ mod tests {
         );
 
         // 方案清空后只移除 filterSchemes，引导版本仍保留
-        let cleared = extra_with_filter_schemes(Some(&written), &[]).expect("仍有键");
+        let cleared = extra_with_filter_schemes(Some(&written), &[])
+            .expect("序列化筛选方案")
+            .expect("仍有键");
         assert!(!cleared.contains("filterSchemes"));
         assert_eq!(extra_tour_version(Some(&cleared)).as_deref(), Some("1"));
 
@@ -3622,5 +3774,56 @@ mod tests {
         assert_eq!(del_audits[1].action, ACTION_DELETE);
         assert_eq!(del_audits[1].operator_id, Some(alice));
         assert!(del_audits[1].after_data.is_none());
+    }
+
+    #[test]
+    fn import_template_prefs_roundtrip_preserves_other_extra_keys() {
+        let base = serde_json::json!({
+            "tourSeenVersion": "2",
+            "filterSchemes": [],
+            "unknownKey": {"keep": true}
+        })
+        .to_string();
+        let mut prefs = std::collections::BTreeMap::new();
+        prefs.insert(
+            "user".to_string(),
+            vec!["loginName".to_string(), "nickName".to_string()],
+        );
+        let written = extra_with_import_template_prefs(Some(&base), &prefs)
+            .expect("序列化模板偏好")
+            .expect("应写回 extra");
+        let parsed_json: serde_json::Value = serde_json::from_str(&written).expect("合法 JSON");
+        assert_eq!(parsed_json["tourSeenVersion"], "2");
+        assert_eq!(parsed_json["unknownKey"]["keep"], true);
+        assert_eq!(
+            extra_import_template_prefs(Some(&written)).get("user"),
+            prefs.get("user")
+        );
+        let cleared =
+            extra_with_import_template_prefs(Some(&written), &std::collections::BTreeMap::new())
+                .expect("序列化模板偏好")
+                .expect("仍有其它键");
+        assert!(!cleared.contains(EXTRA_IMPORT_TEMPLATE_PREFS_KEY));
+        assert!(cleared.contains("tourSeenVersion"));
+    }
+
+    #[test]
+    fn import_template_prefs_skips_unknown_module_and_bad_values() {
+        let damaged = serde_json::json!({
+            "importTemplatePrefs": {
+                "user": ["loginName", " nickName ", "", 123],
+                "evil_module": ["x"],
+                "post": "not-an-array",
+                "empty": []
+            }
+        })
+        .to_string();
+        let parsed = extra_import_template_prefs(Some(&damaged));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed.get("user").expect("user 偏好"),
+            &vec!["loginName".to_string(), "nickName".to_string()]
+        );
+        assert!(extra_import_template_prefs(Some("not json")).is_empty());
     }
 }

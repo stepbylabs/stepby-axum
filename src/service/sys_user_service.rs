@@ -341,45 +341,23 @@ pub use crate::service::import_parse::{ImportErrorItem, ImportPrecheckVo, Import
 /// 示例值随界面语言变化（b361）：英文界面下给 "Male"/"Enabled"，避免照抄中文示例
 /// 或在英文语境下填 "Male" 却被旧解析落成"未知性别 + 启用"。
 pub fn build_user_import_template(locale_zh: bool) -> Result<Vec<u8>, crate::common::AppError> {
-    use crate::common::excel::{ImportColumn, build_import_template_bytes};
-    let columns = [
-        ImportColumn {
-            header: ("登录名称", "Login Name"),
-            sample: "zhangsan",
-            width: 18.0,
-        },
-        ImportColumn {
-            header: ("用户姓名", "Nickname"),
-            sample: if locale_zh { "张三" } else { "Zhang San" },
-            width: 14.0,
-        },
-        ImportColumn {
-            header: ("部门名称", "Department"),
-            sample: if locale_zh { "研发部" } else { "R&D" },
-            width: 16.0,
-        },
-        ImportColumn {
-            header: ("手机号码", "Phone"),
-            sample: "13800138000",
-            width: 18.0,
-        },
-        ImportColumn {
-            header: ("邮箱", "Email"),
-            sample: "zhangsan@example.com",
-            width: 26.0,
-        },
-        ImportColumn {
-            header: ("性别", "Gender"),
-            sample: if locale_zh { "男" } else { "Male" },
-            width: 10.0,
-        },
-        ImportColumn {
-            header: ("状态", "Status"),
-            sample: if locale_zh { "正常" } else { "Enabled" },
-            width: 10.0,
-        },
-    ];
-    build_import_template_bytes(&crate::tr!("excel.sheet.user_import"), &columns, locale_zh)
+    crate::service::import_template::build_template(
+        crate::service::async_import_service::AsyncImportModule::User,
+        locale_zh,
+        None,
+    )
+}
+
+/// 用户导入模板（可选字段子集与顺序；同步模板端点映射 `fields` 表单参数）。
+pub fn build_user_import_template_with_fields(
+    locale_zh: bool,
+    fields: Option<&[String]>,
+) -> Result<Vec<u8>, crate::common::AppError> {
+    crate::service::import_template::build_template(
+        crate::service::async_import_service::AsyncImportModule::User,
+        locale_zh,
+        fields,
+    )
 }
 
 /// 解析 xlsx 并做纯结构校验（同步导入与异步导入预检/执行共用同一条判定）。

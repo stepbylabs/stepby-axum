@@ -2183,41 +2183,10 @@ fn dict_data_import_col(header: &str) -> Option<&'static str> {
 pub fn build_dict_type_import_template(
     locale_zh: bool,
 ) -> Result<Vec<u8>, crate::common::AppError> {
-    use crate::common::excel::{ImportColumn, build_import_template_bytes};
-    let columns = [
-        ImportColumn {
-            header: ("字典名称", "Dict Name"),
-            sample: if locale_zh {
-                "用户性别"
-            } else {
-                "User Gender"
-            },
-            width: 20.0,
-        },
-        ImportColumn {
-            header: ("字典类型", "Dict Type"),
-            sample: "user_gender",
-            width: 24.0,
-        },
-        ImportColumn {
-            header: ("状态", "Status"),
-            sample: if locale_zh { "正常" } else { "Enabled" },
-            width: 10.0,
-        },
-        ImportColumn {
-            header: ("备注", "Remark"),
-            sample: if locale_zh {
-                "示例字典"
-            } else {
-                "Sample dictionary"
-            },
-            width: 28.0,
-        },
-    ];
-    build_import_template_bytes(
-        &crate::tr!("excel.sheet.dict_type_import"),
-        &columns,
+    crate::service::import_template::build_template(
+        crate::service::async_import_service::AsyncImportModule::DictType,
         locale_zh,
+        None,
     )
 }
 
@@ -2225,63 +2194,10 @@ pub fn build_dict_type_import_template(
 pub fn build_dict_data_import_template(
     locale_zh: bool,
 ) -> Result<Vec<u8>, crate::common::AppError> {
-    use crate::common::excel::{ImportColumn, build_import_template_bytes};
-    let columns = [
-        ImportColumn {
-            header: ("字典类型", "Dict Type"),
-            sample: "user_gender",
-            width: 22.0,
-        },
-        ImportColumn {
-            header: ("字典标签", "Dict Label"),
-            sample: if locale_zh { "男" } else { "Male" },
-            width: 18.0,
-        },
-        ImportColumn {
-            header: ("英文标签", "Label (EN)"),
-            sample: "Male",
-            width: 18.0,
-        },
-        ImportColumn {
-            header: ("字典键值", "Dict Value"),
-            sample: "0",
-            width: 14.0,
-        },
-        ImportColumn {
-            header: ("显示顺序", "Sort"),
-            sample: "1",
-            width: 10.0,
-        },
-        ImportColumn {
-            header: ("状态", "Status"),
-            sample: if locale_zh { "正常" } else { "Enabled" },
-            width: 10.0,
-        },
-        ImportColumn {
-            header: ("是否默认", "Default"),
-            sample: "N",
-            width: 10.0,
-        },
-        ImportColumn {
-            header: ("样式类", "CSS Class"),
-            sample: "",
-            width: 14.0,
-        },
-        ImportColumn {
-            header: ("列表类", "List Class"),
-            sample: "default",
-            width: 14.0,
-        },
-        ImportColumn {
-            header: ("备注", "Remark"),
-            sample: "",
-            width: 24.0,
-        },
-    ];
-    build_import_template_bytes(
-        &crate::tr!("excel.sheet.dict_data_import"),
-        &columns,
+    crate::service::import_template::build_template(
+        crate::service::async_import_service::AsyncImportModule::DictData,
         locale_zh,
+        None,
     )
 }
 

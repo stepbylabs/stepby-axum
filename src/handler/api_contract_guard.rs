@@ -2412,6 +2412,8 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
     /// `sys_audit_change_service::audit_insert/audit_update/audit_delete` 辅助函数，
     /// 序列化统一落到该文件自身已登记的 4 处 `snapshot_or_null` 出口；这里同步移除
     /// 过期的直接消费者登记，实测 **60 处 / 15 个服务文件**。
+    /// b641：复核发现 sys_dict_service 已有 2 处直接消费此前未登记，补登记后实测
+    /// **62 处 / 16 个服务文件**。
     const SNAPSHOT_WIRING: &[(&str, usize)] = &[
         ("src/service/flow_definition_service.rs", 6),
         ("src/service/gen_table_service.rs", 1),
@@ -2419,6 +2421,7 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
         ("src/service/scim_service.rs", 5),
         ("src/service/sys_audit_change_service.rs", 4),
         ("src/service/sys_dept_service.rs", 2),
+        ("src/service/sys_dict_service.rs", 2),
         ("src/service/sys_job_service.rs", 1),
         ("src/service/sys_menu_service.rs", 2),
         ("src/service/sys_post_service.rs", 1),
@@ -2432,7 +2435,7 @@ async fn q(ValidatedJson(dto): ValidatedJson cfg::QdDto) {}
 
     /// 表条数与站点总数由编译期钉住：漏登记一个文件、或改一处而不改表 ⇒ **构建失败**，
     /// 不必等谁记得跑判据（前言 ⑥/㉘：真实树照样全绿的那族形状就是"登记表少一行"）。
-    const _: () = assert!(SNAPSHOT_WIRING.len() == 15);
+    const _: () = assert!(SNAPSHOT_WIRING.len() == 16);
 
     /// 接线计数：限定路径写法只有一条来路（`use …::snapshot_or_null` 的裸名调用不在本仓写法里，
     /// 而把它算进来会让本文件里那条断言字符串自己顶住计数——㉔：反向 needle 不得由自己的字面量供给）。

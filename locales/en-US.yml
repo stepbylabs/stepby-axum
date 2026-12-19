@@ -410,6 +410,9 @@ error:
     async_import_update_forbidden: You do not have edit permission for this module and cannot overwrite existing records
     async_import_password_missing: Initial password configuration is missing for user import (invalid task state)
     async_import_module_unsupported: "Unsupported async import module: %{module}"
+    import_template_fields_unknown: "Unsupported template field(s): %{fields}"
+    import_template_fields_empty: Select at least one template field
+    import_template_fields_required: "Template is missing required field(s): %{fields}"
     async_import_file_too_large: "Import file exceeds size limit (%{max} bytes)"
     async_import_empty: The import file has no data rows (header only or blank rows)
     async_import_input_missing: The uploaded source file no longer exists (expired or deleted)

@@ -878,43 +878,11 @@ fn post_import_col(header: &str) -> Option<&'static str> {
 
 /// 岗位导入模板（双语表头 + 示例行）。
 pub fn build_post_import_template(locale_zh: bool) -> Result<Vec<u8>, crate::common::AppError> {
-    use crate::common::excel::{ImportColumn, build_import_template_bytes};
-    let columns = [
-        ImportColumn {
-            header: ("岗位编码", "Post Code"),
-            sample: "PM",
-            width: 18.0,
-        },
-        ImportColumn {
-            header: ("岗位名称", "Post Name"),
-            sample: if locale_zh {
-                "项目经理"
-            } else {
-                "Project Manager"
-            },
-            width: 20.0,
-        },
-        ImportColumn {
-            header: ("显示顺序", "Sort"),
-            sample: "1",
-            width: 10.0,
-        },
-        ImportColumn {
-            header: ("状态", "Status"),
-            sample: if locale_zh { "正常" } else { "Enabled" },
-            width: 10.0,
-        },
-        ImportColumn {
-            header: ("备注", "Remark"),
-            sample: if locale_zh {
-                "示例岗位"
-            } else {
-                "Sample post"
-            },
-            width: 28.0,
-        },
-    ];
-    build_import_template_bytes(&crate::tr!("excel.sheet.post_import"), &columns, locale_zh)
+    crate::service::import_template::build_template(
+        crate::service::async_import_service::AsyncImportModule::Post,
+        locale_zh,
+        None,
+    )
 }
 
 fn parse_and_validate_post_import_rows(

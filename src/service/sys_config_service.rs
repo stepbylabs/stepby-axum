@@ -1603,61 +1603,10 @@ fn config_import_col(header: &str) -> Option<&'static str> {
 
 /// 参数导入模板（b639，双语表头 + 示例行）。
 pub fn build_config_import_template(locale_zh: bool) -> Result<Vec<u8>, crate::common::AppError> {
-    use crate::common::excel::{ImportColumn, build_import_template_bytes};
-    let columns = [
-        ImportColumn {
-            header: ("参数名称", "Config Name"),
-            sample: if locale_zh {
-                "示例参数"
-            } else {
-                "Sample Config"
-            },
-            width: 22.0,
-        },
-        ImportColumn {
-            header: ("参数键名", "Config Key"),
-            sample: "b639.sample.key",
-            width: 26.0,
-        },
-        ImportColumn {
-            header: ("参数键值", "Config Value"),
-            sample: "sample-value",
-            width: 24.0,
-        },
-        ImportColumn {
-            header: ("系统内置", "Built-in"),
-            sample: if locale_zh { "否" } else { "N" },
-            width: 10.0,
-        },
-        ImportColumn {
-            header: ("作用域", "Scope"),
-            sample: "platform_only",
-            width: 18.0,
-        },
-        ImportColumn {
-            header: ("租户可见", "Tenant Visible"),
-            sample: if locale_zh { "否" } else { "N" },
-            width: 12.0,
-        },
-        ImportColumn {
-            header: ("租户可改", "Tenant Editable"),
-            sample: if locale_zh { "否" } else { "N" },
-            width: 12.0,
-        },
-        ImportColumn {
-            header: ("备注", "Remark"),
-            sample: if locale_zh {
-                "示例参数"
-            } else {
-                "Sample config"
-            },
-            width: 28.0,
-        },
-    ];
-    build_import_template_bytes(
-        &crate::tr!("excel.sheet.config_import"),
-        &columns,
+    crate::service::import_template::build_template(
+        crate::service::async_import_service::AsyncImportModule::Config,
         locale_zh,
+        None,
     )
 }
 

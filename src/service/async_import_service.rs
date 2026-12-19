@@ -307,31 +307,40 @@ pub fn build_xlsx_download_response(bytes: Vec<u8>, filename: &str) -> Result<Re
     Ok((StatusCode::OK, headers, bytes).into_response())
 }
 
-/// 生成模块导入模板（各模块复用同步模板同一列定义）。
+/// 生成模块导入模板（各模块复用同一份列定义，默认全部字段）。
 pub fn template_bytes(module: AsyncImportModule, locale_zh: bool) -> Result<Vec<u8>, AppError> {
-    match module {
-        AsyncImportModule::User => {
-            crate::service::sys_user_service::build_user_import_template(locale_zh)
-        }
-        AsyncImportModule::Post => {
-            crate::service::sys_post_service::build_post_import_template(locale_zh)
-        }
-        AsyncImportModule::DictType => {
-            crate::service::sys_dict_service::build_dict_type_import_template(locale_zh)
-        }
-        AsyncImportModule::DictData => {
-            crate::service::sys_dict_service::build_dict_data_import_template(locale_zh)
-        }
-        AsyncImportModule::Dept => {
-            crate::service::sys_dept_service::build_dept_import_template(locale_zh)
-        }
-        AsyncImportModule::Role => {
-            crate::service::sys_role_service::build_role_import_template(locale_zh)
-        }
-        AsyncImportModule::Config => {
-            crate::service::sys_config_service::build_config_import_template(locale_zh)
-        }
-    }
+    crate::service::import_template::build_template(module, locale_zh, None)
+}
+
+/// 按用户选中的字段子集/顺序生成模块导入模板（b641）。
+pub fn template_bytes_with_fields(
+    module: AsyncImportModule,
+    locale_zh: bool,
+    fields: Option<&[String]>,
+) -> Result<Vec<u8>, AppError> {
+    crate::service::import_template::build_template(module, locale_zh, fields)
+}
+
+/// 解析模板下载表单中的 `fields`（逗号/中文逗号分隔；缺省或全空白 = 全部字段）。
+pub fn parse_template_fields(raw: Option<&str>) -> Option<Vec<String>> {
+    let raw = raw?;
+    let items: Vec<String> = raw
+        .split([',', '，'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if items.is_empty() { None } else { Some(items) }
+}
+
+/// 模块模板字段元数据（供前端自定义模板列）。
+pub async fn template_fields(
+    state: &AppState,
+    operator: &Operator,
+    module: AsyncImportModule,
+) -> Result<crate::service::import_template::ImportTemplateFieldsVo, AppError> {
+    ensure_module_permission(state, operator, module, false).await?;
+    Ok(crate::service::import_template::template_fields(module))
 }
 
 /// 模块结构预检统一分派（预检端点与提交前置校验共用同一路径，避免两份 match 漂移）。
@@ -362,15 +371,16 @@ fn precheck_module_bytes(
     }
 }
 
-/// 模板端点：模块权限校验后返回 xlsx 响应。
+/// 模板端点：模块权限校验后按可选字段子集/顺序返回 xlsx 响应。
 pub async fn template(
     state: &AppState,
     operator: &Operator,
     module: AsyncImportModule,
+    fields: Option<Vec<String>>,
 ) -> Result<Response, AppError> {
     ensure_module_permission(state, operator, module, false).await?;
     let locale_zh = crate::common::i18n::is_zh();
-    let bytes = template_bytes(module, locale_zh)?;
+    let bytes = template_bytes_with_fields(module, locale_zh, fields.as_deref())?;
     build_xlsx_download_response(bytes, &format!("{}.xlsx", module.template_file_name()))
 }
 
@@ -953,7 +963,7 @@ async fn execute_job(
 
     let locale_zh = crate::common::i18n::is_zh();
     let (report_headers, report_rows) =
-        build_failure_report_table(&bytes, &result.error_list, locale_zh);
+        build_failure_report_table(job.module, &bytes, &result.error_list, locale_zh);
     let report_bytes = crate::common::excel::export_table_xlsx_bytes(
         crate::tr!("excel.sheet.import_failures").to_string(),
         report_headers,
@@ -1003,9 +1013,11 @@ async fn execute_job(
     Ok(())
 }
 
-/// 通用失败行报告（b637）：表头 = 原上传表头（保持原列序与全部列）+ 行号/错误原因，
-/// 数据行 = 原上传行原值 + 错误原因；不依赖任何模块的固定列定义。
+/// 通用失败行报告（b637；b641 增加敏感列脱敏）：表头 = 原上传表头（保持原列序与全部列）+
+/// 行号/错误原因，数据行 = 原上传行（敏感列按模块+表头自动脱敏）+ 错误原因。
+/// 不依赖任何模块的固定列定义，未知表头原样保留。
 fn build_failure_report_table(
+    module: AsyncImportModule,
     xlsx_bytes: &[u8],
     errors: &[ImportErrorItem],
     locale_zh: bool,
@@ -1025,7 +1037,7 @@ fn build_failure_report_table(
     };
     let mut headers = Vec::with_capacity(col_count + 2);
     headers.push(row_label.to_string());
-    headers.extend(original_headers);
+    headers.extend(original_headers.iter().cloned());
     headers.push(err_label.to_string());
 
     let mut rows = Vec::with_capacity(errors.len());
@@ -1035,7 +1047,11 @@ fn build_failure_report_table(
         out_row.push(item.row_num.to_string());
         if let Some(raw) = raw_rows.get(idx) {
             for c in 0..col_count {
-                out_row.push(raw.get(c).cloned().unwrap_or_default());
+                let header = original_headers.get(c).map(String::as_str).unwrap_or("");
+                let value = raw.get(c).map(String::as_str).unwrap_or("");
+                out_row.push(crate::service::import_template::mask_report_cell(
+                    module, header, value,
+                ));
             }
         } else {
             out_row.extend(std::iter::repeat_n(String::new(), col_count));
@@ -1322,7 +1338,8 @@ mod tests {
     fn failure_report_keeps_original_row_values_and_error() {
         let bytes = sample_workbook();
         let checked = crate::service::sys_user_service::precheck_import_xlsx(&bytes).unwrap();
-        let (headers, rows) = build_failure_report_table(&bytes, &checked.error_list, true);
+        let (headers, rows) =
+            build_failure_report_table(AsyncImportModule::User, &bytes, &checked.error_list, true);
         assert_eq!(rows.len(), 2);
         // 行号 + 原上传 7 列（原列序）+ 错误原因
         assert_eq!(headers.len(), 9);
@@ -1333,7 +1350,8 @@ mod tests {
         assert_eq!(rows[0][0], "3");
         assert_eq!(rows[0][1], "bob_async");
         assert_eq!(rows[0][2], "鲍勃");
-        assert_eq!(rows[0][4], "13800138002");
+        // b641：失败报告不再明文落库手机号/邮箱，手机号按展示口径脱敏
+        assert_eq!(rows[0][4], "138****8002");
         assert!(!rows[0][8].is_empty());
         assert_eq!(rows[1][0], "4");
         assert_eq!(rows[1][1], "alice_async");
@@ -1343,11 +1361,13 @@ mod tests {
     fn failure_report_headers_follow_original_columns_and_locale() {
         let bytes = sample_workbook();
         let checked = crate::service::sys_user_service::precheck_import_xlsx(&bytes).unwrap();
-        let (headers_en, _) = build_failure_report_table(&bytes, &checked.error_list, false);
+        let (headers_en, _) =
+            build_failure_report_table(AsyncImportModule::User, &bytes, &checked.error_list, false);
         assert_eq!(headers_en[0], "Row");
         assert_eq!(headers_en[1], "登录名称", "原上传表头按原样保留");
         assert_eq!(headers_en[8], "Error Reason");
-        let (headers_empty, rows) = build_failure_report_table(&bytes, &[], true);
+        let (headers_empty, rows) =
+            build_failure_report_table(AsyncImportModule::User, &bytes, &[], true);
         assert_eq!(headers_empty.len(), 9);
         assert!(rows.is_empty(), "全部成功时报告只有表头");
     }
