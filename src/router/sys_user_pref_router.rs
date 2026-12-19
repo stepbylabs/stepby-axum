@@ -7,6 +7,8 @@
 //! - PUT  /system/profile/pref   更新当前用户消息偏好 / 免打扰
 //! - GET  /system/profile/filter-schemes              查询筛选方案
 //! - POST /system/profile/filter-schemes              保存筛选方案
+//! - GET  /system/profile/filter-schemes/share-options 自定义共享目标候选
+//! - POST /system/profile/filter-schemes/transfer     转移筛选方案所有权
 //! - DELETE /system/profile/filter-schemes/{schemeId} 删除筛选方案
 
 use axum::Router;
@@ -34,6 +36,15 @@ pub fn user_pref_routes() -> Router<Arc<AppState>> {
         .route(
             "/system/profile/filter-schemes/shared",
             get(sys_user_pref_handler::list_shared_filter_schemes),
+        )
+        // b635：自定义共享目标候选与所有权转移（仅登录，作用域限同租户）
+        .route(
+            "/system/profile/filter-schemes/share-options",
+            get(sys_user_pref_handler::list_filter_scheme_share_options),
+        )
+        .route(
+            "/system/profile/filter-schemes/transfer",
+            axum::routing::post(sys_user_pref_handler::transfer_filter_scheme),
         )
         .route(
             "/system/profile/filter-schemes/{schemeId}",

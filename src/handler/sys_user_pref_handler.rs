@@ -5,6 +5,8 @@
 //! - PUT    /system/profile/pref                        更新当前用户消息偏好 / 免打扰
 //! - GET    /system/profile/filter-schemes              查询当前用户已保存筛选方案
 //! - POST   /system/profile/filter-schemes              保存 / 覆盖筛选方案
+//! - GET    /system/profile/filter-schemes/share-options 自定义共享目标候选（用户/角色）
+//! - POST   /system/profile/filter-schemes/transfer     把本人筛选方案所有权转移给同租户用户
 //! - DELETE /system/profile/filter-schemes/{schemeId}   删除筛选方案
 
 use std::sync::Arc;
@@ -15,7 +17,8 @@ use axum::extract::{Path, Query, State};
 use crate::common::{AjaxResult, AppError};
 use crate::middleware::Operator;
 use crate::service::sys_user_pref_service::{
-    FilterSchemeSaveDto, PrefUpdateDto, PrefVo, SavedFilterScheme, SharedFilterSchemeQuery,
+    FilterSchemeSaveDto, FilterSchemeShareOptionsVo, FilterSchemeTransferDto, PrefUpdateDto,
+    PrefVo, SavedFilterScheme, SharedFilterSchemeQuery,
 };
 use crate::state::AppState;
 
@@ -136,6 +139,56 @@ pub async fn save_filter_scheme(
     Ok(AjaxResult::success(list))
 }
 
+/// GET /system/profile/filter-schemes/share-options — 查询自定义共享目标候选（同租户启用用户/角色）
+#[utoipa::path(
+    get,
+    path = "/system/profile/filter-schemes/share-options",
+    responses(
+        (status = 200, description = "当前租户可共享的用户与角色候选（用户侧排除当前登录人）", body = AjaxResult<FilterSchemeShareOptionsVo>),
+        (status = 401, description = "未授权"),
+    ),
+    tag = "system-user"
+)]
+pub async fn list_filter_scheme_share_options(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+) -> Result<AjaxResult<FilterSchemeShareOptionsVo>, AppError> {
+    let user_id = operator.user_id_i64()?;
+    let vo = state
+        .user_pref_service
+        .list_filter_scheme_share_options(user_id, operator.tenant_id())
+        .await?;
+    Ok(AjaxResult::success(vo))
+}
+
+/// POST /system/profile/filter-schemes/transfer — 将本人一条筛选方案所有权转移给同租户启用用户
+#[utoipa::path(
+    post,
+    path = "/system/profile/filter-schemes/transfer",
+    request_body = FilterSchemeTransferDto,
+    responses(
+        (status = 200, description = "转移后当前用户筛选方案列表", body = AjaxResult<Vec<SavedFilterScheme>>),
+        (status = 400, description = "参数非法/目标用户不可用/目标容量或共享态不兼容"),
+        (status = 401, description = "未授权"),
+        (status = 404, description = "筛选方案不存在"),
+        (status = 409, description = "目标用户已存在同名筛选方案"),
+        (status = 429, description = "并发写入冲突，可重试"),
+    ),
+    tag = "system-user"
+)]
+pub async fn transfer_filter_scheme(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    Json(dto): Json<FilterSchemeTransferDto>,
+) -> Result<AjaxResult<Vec<SavedFilterScheme>>, AppError> {
+    let user_id = operator.user_id_i64()?;
+    let list = state
+        .user_pref_service
+        .transfer_filter_scheme(user_id, operator.tenant_id(), operator.username(), dto)
+        .await?;
+    Ok(AjaxResult::success(list))
+}
+
 /// DELETE /system/profile/filter-schemes/{schemeId} — 删除当前用户筛选方案
 #[utoipa::path(
     delete,
@@ -160,7 +213,12 @@ pub async fn delete_filter_scheme(
     let user_id = operator.user_id_i64()?;
     let list = state
         .user_pref_service
-        .delete_filter_scheme(user_id, &scheme_id)
+        .delete_filter_scheme(
+            user_id,
+            operator.tenant_id(),
+            operator.username(),
+            &scheme_id,
+        )
         .await?;
     Ok(AjaxResult::success(list))
 }

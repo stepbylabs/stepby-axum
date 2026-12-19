@@ -327,6 +327,8 @@ struct SwaggerAssets;
         crate::handler::sys_user_pref_handler::list_filter_schemes,
         crate::handler::sys_user_pref_handler::list_shared_filter_schemes,
         crate::handler::sys_user_pref_handler::save_filter_scheme,
+        crate::handler::sys_user_pref_handler::list_filter_scheme_share_options,
+        crate::handler::sys_user_pref_handler::transfer_filter_scheme,
         crate::handler::sys_user_pref_handler::delete_filter_scheme,
         // ==================== WebSocket 实时通知 ====================
         crate::handler::ws_handler::ws_handler,
@@ -993,6 +995,8 @@ mod tests {
             "/system/profile/pref",
             "/system/profile/filter-schemes",
             "/system/profile/filter-schemes/shared",
+            "/system/profile/filter-schemes/share-options",
+            "/system/profile/filter-schemes/transfer",
             "/system/profile/filter-schemes/{schemeId}",
             // ws_handler
             "/ws",

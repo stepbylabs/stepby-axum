@@ -4,13 +4,16 @@
 //! 以 user_id 为主键，每用户至多一行。提供单用户查询、批量查询（enforcement 用）
 //! 与安全的 upsert 写入（跨 SQLite / PostgreSQL / MySQL 均采用原生冲突处理语义）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sea_orm::*;
 
-use crate::common::alive::user_alive_condition;
+use crate::common::alive::{del_flag_alive_condition, role_alive_condition, user_alive_condition};
+use crate::entity::sys_dept::{Column as DeptColumn, Entity as DeptEntity};
+use crate::entity::sys_role::{Column as RoleColumn, Entity as RoleEntity};
 use crate::entity::sys_user::{Column as UserColumn, Entity as UserEntity};
 use crate::entity::sys_user_pref::{Column, Entity as SysUserPref, Model};
+use crate::entity::sys_user_role::{Column as UserRoleColumn, Entity as UserRoleEntity};
 use crate::repository::base::BaseRepository;
 
 /// 用户消息偏好 Repository
@@ -93,14 +96,164 @@ impl SysUserPrefRepository {
         Ok(rows.into_iter().collect())
     }
 
+    /// b635：批量查询同租户**启用且存活**的用户档案（user_name / dept_id）。
+    ///
+    /// 用于共享目标校验与所有权转移目标校验：软删、停用、跨租户或不存在的用户均不返回。
+    /// 调用方按 `profiles.len()` 判断是否全部合法；映射缺失即非法目标。
+    pub async fn find_enabled_user_profiles(
+        &self,
+        tenant_id: i64,
+        user_ids: &[i64],
+    ) -> Result<HashMap<i64, (String, Option<i64>)>, DbErr> {
+        if user_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = UserEntity::find()
+            .select_only()
+            .column(UserColumn::UserId)
+            .column(UserColumn::UserName)
+            .column(UserColumn::DeptId)
+            .filter(UserColumn::TenantId.eq(tenant_id))
+            .filter(UserColumn::UserId.is_in(user_ids.iter().copied()))
+            .filter(user_alive_condition())
+            .filter(UserColumn::Status.eq("0"))
+            .into_tuple::<(i64, String, Option<i64>)>()
+            .all(self.base.db())
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, name, dept)| (id, (name, dept)))
+            .collect())
+    }
+
+    /// b635：批量查询同租户存活部门的祖先链（`sys_dept.ancestors`，CSV 字符串）。
+    ///
+    /// 用于「按部门共享 + 包含子部门」判定：调用者部门祖先链中包含分享人部门即命中。
+    /// 键缺失表示部门不存在、已软删或属于其它租户（调用方按不命中处理，fail-closed）。
+    pub async fn find_alive_dept_ancestors(
+        &self,
+        tenant_id: i64,
+        dept_ids: &[i64],
+    ) -> Result<HashMap<i64, Option<String>>, DbErr> {
+        if dept_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = DeptEntity::find()
+            .select_only()
+            .column(DeptColumn::DeptId)
+            .column(DeptColumn::Ancestors)
+            .filter(DeptColumn::TenantId.eq(tenant_id))
+            .filter(DeptColumn::DeptId.is_in(dept_ids.iter().copied()))
+            .filter(del_flag_alive_condition(DeptColumn::DelFlag))
+            .into_tuple::<(i64, Option<String>)>()
+            .all(self.base.db())
+            .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// b635：批量校验同租户**启用且存活**的角色 ID（自定义共享目标校验用）。
+    pub async fn find_alive_role_ids(
+        &self,
+        tenant_id: i64,
+        role_ids: &[i64],
+    ) -> Result<HashSet<i64>, DbErr> {
+        if role_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let rows: Vec<i64> = RoleEntity::find()
+            .select_only()
+            .column(RoleColumn::RoleId)
+            .filter(RoleColumn::TenantId.eq(tenant_id))
+            .filter(RoleColumn::RoleId.is_in(role_ids.iter().copied()))
+            .filter(RoleColumn::Status.eq("0"))
+            .filter(role_alive_condition())
+            .into_tuple::<i64>()
+            .all(self.base.db())
+            .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// b635：查询用户在本租户下的有效角色 ID 集合（启用 + 存活 + 同租户）。
+    ///
+    /// 共享列表过滤自定义 ACL 时一次取回调用者角色集合，避免每条共享方案重复查库。
+    pub async fn find_alive_role_ids_for_user(
+        &self,
+        tenant_id: i64,
+        user_id: i64,
+    ) -> Result<HashSet<i64>, DbErr> {
+        let role_ids: Vec<i64> = UserRoleEntity::find()
+            .select_only()
+            .column(UserRoleColumn::RoleId)
+            .filter(UserRoleColumn::UserId.eq(user_id))
+            .into_tuple::<i64>()
+            .all(self.base.db())
+            .await?;
+        self.find_alive_role_ids(tenant_id, &role_ids).await
+    }
+
+    /// b635：共享目标候选用户列表（同租户启用存活用户，按 user_id 升序，限量）。
+    pub async fn list_enabled_share_users(
+        &self,
+        tenant_id: i64,
+        limit: u64,
+    ) -> Result<Vec<(i64, String, String)>, DbErr> {
+        UserEntity::find()
+            .select_only()
+            .column(UserColumn::UserId)
+            .column(UserColumn::UserName)
+            .column(UserColumn::NickName)
+            .filter(UserColumn::TenantId.eq(tenant_id))
+            .filter(user_alive_condition())
+            .filter(UserColumn::Status.eq("0"))
+            .order_by_asc(UserColumn::UserId)
+            .limit(limit)
+            .into_tuple::<(i64, String, String)>()
+            .all(self.base.db())
+            .await
+    }
+
+    /// b635：共享目标候选角色列表（同租户启用存活角色，按 role_sort / role_id 升序，限量）。
+    pub async fn list_enabled_share_roles(
+        &self,
+        tenant_id: i64,
+        limit: u64,
+    ) -> Result<Vec<(i64, String, String)>, DbErr> {
+        RoleEntity::find()
+            .select_only()
+            .column(RoleColumn::RoleId)
+            .column(RoleColumn::RoleName)
+            .column(RoleColumn::RoleKey)
+            .filter(RoleColumn::TenantId.eq(tenant_id))
+            .filter(RoleColumn::Status.eq("0"))
+            .filter(role_alive_condition())
+            .order_by_asc(RoleColumn::RoleSort)
+            .order_by_asc(RoleColumn::RoleId)
+            .limit(limit)
+            .into_tuple::<(i64, String, String)>()
+            .all(self.base.db())
+            .await
+    }
+
     /// 幂等写入偏好（用户无记录则插入，有则整行更新）
     ///
     /// 使用数据库原生 upsert 语义（SQLite/PostgreSQL `ON CONFLICT ... DO UPDATE`，
     /// MySQL `ON DUPLICATE KEY UPDATE`），避免「先查后写」的 TOCTOU 竞态，
     /// 并规避 BaseRepository::insert 在 MySQL 复合/非自增主键表上的局限（本表主键为 user_id）。
     pub async fn upsert(&self, user_id: i64, model: &Model) -> Result<(), DbErr> {
-        let db = self.base.db();
-        let backend = db.get_database_backend();
+        self.upsert_conn(self.base.db(), user_id, model).await
+    }
+
+    /// b635：事务连接上的幂等写入（所有权转移需在同一事务写源/目标两行 + 审计流水）。
+    ///
+    /// SQL 与 [`Self::upsert`] 逐字同源，仅把执行连接从默认连接换成调用方传入的
+    /// `ConnectionTrait`（SQLite/MySQL/PG 的事务句柄与普通连接共用该 trait）。
+    pub async fn upsert_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        user_id: i64,
+        model: &Model,
+    ) -> Result<(), DbErr> {
+        let backend = conn.get_database_backend();
         let now = crate::common::datetime::now_naive();
         let sql = match backend {
             DatabaseBackend::Sqlite => {
@@ -148,7 +301,7 @@ impl SysUserPrefRepository {
             now.into(),
         ];
         let stmt = Statement::from_sql_and_values(backend, sql, values);
-        db.execute_raw(stmt).await?;
+        conn.execute_raw(stmt).await?;
         Ok(())
     }
 }

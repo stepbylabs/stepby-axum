@@ -10,7 +10,7 @@
 //! 数据访问委托 Repository 层，状态/错误使用 ServiceError。
 
 use garde::Validate;
-use sea_orm::DatabaseConnection;
+use sea_orm::{ConnectionTrait, DatabaseConnection, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -19,6 +19,9 @@ use utoipa::ToSchema;
 use crate::common::error::ServiceError;
 use crate::entity::sys_user_pref::Model as PrefModel;
 use crate::repository::sys_user_pref::SysUserPrefRepository;
+use crate::service::sys_audit_change_service::{
+    ACTION_DELETE, ACTION_INSERT, ACTION_UPDATE, record_change,
+};
 use crate::shared_store::SharedStore;
 
 /// 通知渠道 / 类型分类（用于 enforcement 判定）
@@ -65,6 +68,12 @@ pub const MAX_FILTER_SCHEME_QUERY_KEYS: usize = 50;
 pub const MAX_FILTER_SCHEME_VALUE_CHARS: usize = 500;
 /// b630：单次团队共享筛选方案查询最多返回的条数（按更新时间倒序截断，避免菜单无限膨胀）。
 pub const MAX_SHARED_FILTER_SCHEMES: usize = 50;
+/// b635：自定义共享单个方案最多指定的用户数 / 角色数（防 extra 无界膨胀）。
+pub const MAX_FILTER_SCHEME_SHARE_TARGETS: usize = 50;
+/// b635：共享目标候选用户列表上限（共享弹窗选择器一次加载量）。
+pub const MAX_FILTER_SCHEME_SHARE_OPTION_USERS: u64 = 500;
+/// b635：共享目标候选角色列表上限。
+pub const MAX_FILTER_SCHEME_SHARE_OPTION_ROLES: u64 = 200;
 
 /// 从 `extra` 里取引导版本。脏 JSON / 非字符串 / 缺失一律当作"没看过"。
 fn extra_tour_version(extra: Option<&str>) -> Option<String> {
@@ -212,16 +221,19 @@ pub struct PrefUpdateDto {
     pub tour_seen_version: Option<String>,
 }
 
-/// b633：筛选方案共享范围。
+/// b633/b635：筛选方案共享范围。
 ///
 /// - `Tenant`：同租户全部存活成员可见（b630 原有行为，旧数据缺省回退到此后保持兼容）；
-/// - `Department`：仅与分享人同一部门（dept_id 相同且 > 0）的存活成员可见。
+/// - `Department`：同部门（dept_id 相同且 > 0）可见；`include_sub_depts` 为 true 时
+///   同时覆盖子部门（依据 `sys_dept.ancestors` 祖先链判定）；
+/// - `Custom`：仅指定用户（`shared_user_ids`）与指定有效角色成员（`shared_role_ids`）可见。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum FilterSchemeShareScope {
     #[default]
     Tenant,
     Department,
+    Custom,
 }
 
 /// 旧数据/未来枚举值兼容反序列化：缺失、非字符串或未知取值均回退 `Tenant`，
@@ -235,6 +247,7 @@ where
     let value = Value::deserialize(deserializer).unwrap_or(Value::Null);
     Ok(match value.as_str() {
         Some("department") => FilterSchemeShareScope::Department,
+        Some("custom") => FilterSchemeShareScope::Custom,
         _ => FilterSchemeShareScope::Tenant,
     })
 }
@@ -258,6 +271,15 @@ pub struct SavedFilterScheme {
     /// b633：共享范围（仅 `shared == true` 时有意义；旧数据缺省按 tenant 兼容）
     #[serde(default, deserialize_with = "deserialize_filter_scheme_share_scope")]
     pub share_scope: FilterSchemeShareScope,
+    /// b635：按部门共享时是否包含子部门（仅 department 范围有效；旧数据缺省 false）
+    #[serde(default)]
+    pub include_sub_depts: bool,
+    /// b635：自定义共享的指定用户 ID 列表（仅 custom 范围有效，按升序去重存储）
+    #[serde(default)]
+    pub shared_user_ids: Vec<i64>,
+    /// b635：自定义共享的指定角色 ID 列表（仅 custom 范围有效，按升序去重存储）
+    #[serde(default)]
+    pub shared_role_ids: Vec<i64>,
     /// b630：分享者显示名快照（仅共享方案需要；个人方案为空）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_name: Option<String>,
@@ -279,6 +301,49 @@ pub struct FilterSchemeSaveDto {
     /// b633：共享范围；省略时新建/原未共享默认 tenant，更新已共享方案沿用原范围
     #[serde(default)]
     pub share_scope: Option<FilterSchemeShareScope>,
+    /// b635：department 范围是否包含子部门；省略时沿用原值（原非 department 默认 false）
+    #[serde(default)]
+    pub include_sub_depts: Option<bool>,
+    /// b635：custom 范围共享用户 ID 列表；省略时沿用原有 custom 列表
+    #[serde(default)]
+    pub shared_user_ids: Option<Vec<i64>>,
+    /// b635：custom 范围共享角色 ID 列表；省略时沿用原有 custom 列表
+    #[serde(default)]
+    pub shared_role_ids: Option<Vec<i64>>,
+}
+
+/// b635：所有权转移入参（把当前用户的一条筛选方案转给同租户另一启用用户）。
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FilterSchemeTransferDto {
+    pub scheme_id: String,
+    pub target_user_id: i64,
+}
+
+/// b635：共享目标候选用户选项（只包含 ID 与展示名，不暴露联系方式）。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FilterSchemeShareUserVo {
+    pub user_id: i64,
+    pub user_name: String,
+    pub nick_name: String,
+}
+
+/// b635：共享目标候选角色选项。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FilterSchemeShareRoleVo {
+    pub role_id: i64,
+    pub role_name: String,
+    pub role_key: String,
+}
+
+/// b635：自定义共享目标候选（同租户启用存活用户/角色，用户侧排除当前登录人）。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FilterSchemeShareOptionsVo {
+    pub users: Vec<FilterSchemeShareUserVo>,
+    pub roles: Vec<FilterSchemeShareRoleVo>,
 }
 
 /// b630：团队共享筛选方案查询入参（Query string 的 pageKey）。
@@ -392,12 +457,14 @@ impl SysUserPrefService {
         Ok(list)
     }
 
-    /// b630/b633：查询当前租户内其他成员分享到指定页面的筛选方案（按更新时间倒序，最多 50 条）。
+    /// b630/b633/b635：查询当前租户内其他成员分享到指定页面的筛选方案（按更新时间倒序，最多 50 条）。
     ///
     /// 只扫描同租户的 `sys_user_pref.extra` 行（仓库层按紧凑 `"shared":true` 粗筛并投影），
     /// 解析后仍按 `shared == true && page_key` 精确过滤；排除调用者自己的方案避免与个人列表重复。
     /// b633：批量查询候选分享人与调用者的存活/部门信息——已删除或不存在的分享人不再下发
     /// 其共享方案；`share_scope == department` 仅同部门（dept_id 相同且 > 0）可见。
+    /// b635：department + `include_sub_depts` 沿 `sys_dept.ancestors` 覆盖子部门；
+    /// custom 范围按指定用户 ID / 调用者有效角色集合精确匹配（fail-closed）。
     pub async fn list_shared_filter_schemes(
         &self,
         user_id: i64,
@@ -415,6 +482,20 @@ impl SysUserPrefService {
             .find_alive_user_dept_ids(tenant_id, &user_ids)
             .await?;
         let caller_dept = dept_map.get(&user_id).copied().flatten();
+        let caller_ancestors = match caller_dept {
+            Some(dept) if dept > 0 => {
+                let mut map = self
+                    .pref_repo
+                    .find_alive_dept_ancestors(tenant_id, &[dept])
+                    .await?;
+                map.remove(&dept).flatten()
+            }
+            _ => None,
+        };
+        let caller_role_ids = self
+            .pref_repo
+            .find_alive_role_ids_for_user(tenant_id, user_id)
+            .await?;
         let mut out = Vec::new();
         for (owner_id, extra) in rows {
             if owner_id == user_id {
@@ -428,9 +509,23 @@ impl SysUserPrefService {
                 if !item.shared || item.page_key != page_key {
                     continue;
                 }
-                if item.share_scope == FilterSchemeShareScope::Department
-                    && !same_positive_dept(caller_dept, owner_dept)
-                {
+                let visible = match item.share_scope {
+                    FilterSchemeShareScope::Tenant => true,
+                    FilterSchemeShareScope::Department => dept_within_owner_scope(
+                        caller_dept,
+                        caller_ancestors.as_deref(),
+                        owner_dept,
+                        item.include_sub_depts,
+                    ),
+                    FilterSchemeShareScope::Custom => {
+                        item.shared_user_ids.contains(&user_id)
+                            || item
+                                .shared_role_ids
+                                .iter()
+                                .any(|role_id| caller_role_ids.contains(role_id))
+                    }
+                };
+                if !visible {
                     continue;
                 }
                 let owner_name = item.owner_name.as_deref().map(str::trim).unwrap_or("");
@@ -446,10 +541,48 @@ impl SysUserPrefService {
         Ok(out)
     }
 
+    /// b635：自定义共享目标候选（同租户启用存活用户/角色；排除当前登录用户）。
+    pub async fn list_filter_scheme_share_options(
+        &self,
+        user_id: i64,
+        tenant_id: i64,
+    ) -> Result<FilterSchemeShareOptionsVo, ServiceError> {
+        let users = self
+            .pref_repo
+            .list_enabled_share_users(tenant_id, MAX_FILTER_SCHEME_SHARE_OPTION_USERS)
+            .await?;
+        let roles = self
+            .pref_repo
+            .list_enabled_share_roles(tenant_id, MAX_FILTER_SCHEME_SHARE_OPTION_ROLES)
+            .await?;
+        Ok(FilterSchemeShareOptionsVo {
+            users: users
+                .into_iter()
+                .filter(|(id, _, _)| *id != user_id)
+                .map(|(user_id, user_name, nick_name)| FilterSchemeShareUserVo {
+                    user_id,
+                    user_name,
+                    nick_name,
+                })
+                .collect(),
+            roles: roles
+                .into_iter()
+                .map(|(role_id, role_name, role_key)| FilterSchemeShareRoleVo {
+                    role_id,
+                    role_name,
+                    role_key,
+                })
+                .collect(),
+        })
+    }
+
     /// 保存 / 覆盖筛选方案（同一用户写闸内读-改-写，保留 extra 其余键）。
     ///
     /// b630：支持 `shared` 开关把方案分享给同租户团队；`owner_name` 由 handler 传入当前
     /// 登录用户名作为展示快照（不用昵称/邮箱，避免把个人隐私字段暴露给团队成员）。
+    /// b635：共享范围支持 tenant / department（可选子部门）/ custom（指定用户与角色）；
+    /// 共享态变化（含新建共享/取消共享/共享中改条件）与共享方案删除均在业务事务内
+    /// 写入 `sys_audit_change`（table=`sys_user_pref`，row_pk=方案 id，操作人=当前用户）。
     pub async fn save_filter_scheme(
         &self,
         user_id: i64,
@@ -471,14 +604,7 @@ impl SysUserPrefService {
             )));
         }
         let page_key = validate_filter_scheme_page_key(&dto.page_key)?;
-        let owner_label: String = {
-            let trimmed = owner_name.trim();
-            if trimmed.is_empty() {
-                crate::common::i18n::pick("团队成员", "Team member").to_string()
-            } else {
-                trimmed.chars().take(64).collect()
-            }
-        };
+        let owner_label = normalize_owner_label(owner_name);
         let query = normalize_filter_scheme_query(&dto.query)?;
         let requested_id = dto
             .id
@@ -508,8 +634,10 @@ impl SysUserPrefService {
                 let mut schemes = extra_filter_schemes(base_extra.as_deref());
                 let now_ms = chrono::Utc::now().timestamp_millis();
 
-                if let Some(id) = requested_id {
-                    let Some(idx) = schemes.iter().position(|s| s.id == id) else {
+                let mut existing_idx: Option<usize> = None;
+                let mut before_scheme: Option<SavedFilterScheme> = None;
+                if let Some(id) = requested_id.as_ref() {
+                    let Some(idx) = schemes.iter().position(|s| s.id == *id) else {
                         return Err(ServiceError::not_found(crate::common::i18n::pick(
                             "筛选方案不存在",
                             "Filter scheme not found",
@@ -531,65 +659,60 @@ impl SysUserPrefService {
                             "A filter scheme with the same name already exists",
                         )));
                     }
-                    let (shared, share_scope) = resolve_filter_scheme_share_state(
-                        Some(schemes[idx].shared),
-                        Some(schemes[idx].share_scope),
-                        dto.shared,
-                        dto.share_scope,
-                        caller_dept,
-                    )?;
-                    let item = &mut schemes[idx];
-                    item.name = name;
-                    item.query = query;
-                    item.updated_at = now_ms;
-                    item.shared = shared;
-                    item.share_scope = share_scope;
-                    item.owner_name = shared.then(|| owner_label.clone());
+                    existing_idx = Some(idx);
+                    before_scheme = Some(schemes[idx].clone());
                 } else if let Some(idx) = schemes
                     .iter()
                     .position(|s| s.page_key == page_key && s.name == name)
                 {
-                    let (shared, share_scope) = resolve_filter_scheme_share_state(
-                        Some(schemes[idx].shared),
-                        Some(schemes[idx].share_scope),
-                        dto.shared,
-                        dto.share_scope,
-                        caller_dept,
-                    )?;
                     // 同页同名 = 覆盖，避免用户重复点保存后堆出多条同名字样。
-                    let item = &mut schemes[idx];
-                    item.query = query;
-                    item.updated_at = now_ms;
-                    item.shared = shared;
-                    item.share_scope = share_scope;
-                    item.owner_name = shared.then(|| owner_label.clone());
+                    existing_idx = Some(idx);
+                    before_scheme = Some(schemes[idx].clone());
+                } else if schemes.len() >= MAX_FILTER_SCHEMES
+                    || schemes.iter().filter(|s| s.page_key == page_key).count()
+                        >= MAX_FILTER_SCHEMES_PER_PAGE
+                {
+                    return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                        "筛选方案数量已达上限，请先删除旧方案",
+                        "Filter scheme limit reached; delete an old scheme first",
+                    )));
+                }
+
+                let state = resolve_filter_scheme_share_state(
+                    before_scheme.as_ref(),
+                    dto.shared,
+                    dto.share_scope,
+                    dto.include_sub_depts,
+                    dto.shared_user_ids.as_deref(),
+                    dto.shared_role_ids.as_deref(),
+                    caller_dept,
+                )?;
+                let state = self
+                    .finalize_filter_scheme_share_state(user_id, tenant_id, state)
+                    .await?;
+
+                let mut item = before_scheme.clone().unwrap_or_else(|| SavedFilterScheme {
+                    id: format!("fs_{}", uuid::Uuid::new_v4().simple()),
+                    page_key: page_key.clone(),
+                    name: name.clone(),
+                    query: query.clone(),
+                    updated_at: now_ms,
+                    shared: false,
+                    share_scope: FilterSchemeShareScope::Tenant,
+                    include_sub_depts: false,
+                    shared_user_ids: Vec::new(),
+                    shared_role_ids: Vec::new(),
+                    owner_name: None,
+                });
+                item.name = name.clone();
+                item.query = query.clone();
+                item.updated_at = now_ms;
+                apply_filter_scheme_share_state(&mut item, state, &owner_label);
+                let after_scheme = item.clone();
+                if let Some(idx) = existing_idx {
+                    schemes[idx] = item;
                 } else {
-                    if schemes.len() >= MAX_FILTER_SCHEMES
-                        || schemes.iter().filter(|s| s.page_key == page_key).count()
-                            >= MAX_FILTER_SCHEMES_PER_PAGE
-                    {
-                        return Err(ServiceError::bad_request(crate::common::i18n::pick(
-                            "筛选方案数量已达上限，请先删除旧方案",
-                            "Filter scheme limit reached; delete an old scheme first",
-                        )));
-                    }
-                    let (shared, share_scope) = resolve_filter_scheme_share_state(
-                        None,
-                        None,
-                        dto.shared,
-                        dto.share_scope,
-                        caller_dept,
-                    )?;
-                    schemes.push(SavedFilterScheme {
-                        id: format!("fs_{}", uuid::Uuid::new_v4().simple()),
-                        page_key: page_key.clone(),
-                        name: name.clone(),
-                        query: query.clone(),
-                        updated_at: now_ms,
-                        shared,
-                        share_scope,
-                        owner_name: shared.then(|| owner_label.clone()),
-                    });
+                    schemes.push(item);
                 }
 
                 sort_filter_schemes(&mut schemes);
@@ -598,7 +721,29 @@ impl SysUserPrefService {
                     .unwrap_or_else(|| vo_to_model(&PrefVo::defaults(user_id), tenant_id, None));
                 model.tenant_id = tenant_id;
                 model.extra = extra;
-                self.pref_repo.upsert(user_id, &model).await?;
+                let should_audit =
+                    before_scheme.as_ref().is_some_and(|s| s.shared) || after_scheme.shared;
+                let txn = self.pref_repo.base().db().begin().await?;
+                self.pref_repo.upsert_conn(&txn, user_id, &model).await?;
+                if should_audit {
+                    let action = if before_scheme.is_some() {
+                        ACTION_UPDATE
+                    } else {
+                        ACTION_INSERT
+                    };
+                    record_filter_scheme_audit(
+                        &txn,
+                        tenant_id,
+                        user_id,
+                        &owner_label,
+                        &after_scheme.id,
+                        action,
+                        before_scheme.as_ref().map(|s| (user_id, s)),
+                        Some((user_id, &after_scheme)),
+                    )
+                    .await?;
+                }
+                txn.commit().await?;
                 Ok(schemes)
             },
         )
@@ -606,9 +751,13 @@ impl SysUserPrefService {
     }
 
     /// 删除当前用户的一条筛选方案（幂等性由 404 明确告知，不静默成功）。
+    ///
+    /// b635：删除共享方案时同事务写入 `sys_audit_change` DELETE 流水；删除私有方案不留痕。
     pub async fn delete_filter_scheme(
         &self,
         user_id: i64,
+        tenant_id: i64,
+        operator_name: &str,
         scheme_id: &str,
     ) -> Result<Vec<SavedFilterScheme>, ServiceError> {
         let scheme_id = scheme_id.trim();
@@ -618,6 +767,7 @@ impl SysUserPrefService {
                 "Invalid filter scheme id",
             )));
         }
+        let owner_label = normalize_owner_label(operator_name);
         let key = crate::common::write_guard::user_pref_key(user_id);
         crate::common::write_guard::with_write_guard(
             &self.store,
@@ -633,21 +783,286 @@ impl SysUserPrefService {
                 };
                 let base_extra = model.extra.clone();
                 let mut schemes = extra_filter_schemes(base_extra.as_deref());
-                let before = schemes.len();
-                schemes.retain(|s| s.id != scheme_id);
-                if schemes.len() == before {
+                let Some(idx) = schemes.iter().position(|s| s.id == scheme_id) else {
                     return Err(ServiceError::not_found(crate::common::i18n::pick(
                         "筛选方案不存在",
                         "Filter scheme not found",
                     )));
-                }
+                };
+                let removed = schemes.remove(idx);
                 sort_filter_schemes(&mut schemes);
+                model.tenant_id = tenant_id;
                 model.extra = extra_with_filter_schemes(base_extra.as_deref(), &schemes);
-                self.pref_repo.upsert(user_id, &model).await?;
+                let txn = self.pref_repo.base().db().begin().await?;
+                self.pref_repo.upsert_conn(&txn, user_id, &model).await?;
+                if removed.shared {
+                    record_filter_scheme_audit(
+                        &txn,
+                        tenant_id,
+                        user_id,
+                        &owner_label,
+                        &removed.id,
+                        ACTION_DELETE,
+                        Some((user_id, &removed)),
+                        None,
+                    )
+                    .await?;
+                }
+                txn.commit().await?;
                 Ok(schemes)
             },
         )
         .await
+    }
+
+    /// b635：把当前用户的一条筛选方案所有权转移给同租户另一启用存活用户。
+    ///
+    /// 并发控制：按 `user_pref_key` 字典序依次获取源/目标两把写闸（稳定顺序避免死锁）；
+    /// 原子性：源/目标两行偏好与 `sys_audit_change` 流水在同一个数据库事务内提交；
+    /// 约束：拒绝转给自己 / 非本租户或停用目标 / 目标同名冲突 / 目标容量或每页上限；
+    /// 共享态适配：department 范围要求目标有有效部门；custom 范围剔除源/目标本人后
+    /// 仍须至少保留一个共享对象，否则拒绝并要求先调整共享范围；owner_name 更新为目标用户名。
+    pub async fn transfer_filter_scheme(
+        &self,
+        user_id: i64,
+        tenant_id: i64,
+        operator_name: &str,
+        dto: FilterSchemeTransferDto,
+    ) -> Result<Vec<SavedFilterScheme>, ServiceError> {
+        let scheme_id = dto.scheme_id.trim().to_string();
+        if scheme_id.is_empty() || scheme_id.chars().count() > 80 {
+            return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                "筛选方案标识非法",
+                "Invalid filter scheme id",
+            )));
+        }
+        let target_user_id = dto.target_user_id;
+        if target_user_id <= 0 {
+            return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                "目标用户标识非法",
+                "Invalid target user id",
+            )));
+        }
+        if target_user_id == user_id {
+            return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                "不能将筛选方案转移给自己",
+                "Cannot transfer a filter scheme to yourself",
+            )));
+        }
+        let profiles = self
+            .pref_repo
+            .find_enabled_user_profiles(tenant_id, &[target_user_id])
+            .await?;
+        let Some((target_name, target_dept)) = profiles.get(&target_user_id) else {
+            return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                "目标用户不存在、已停用或不属于当前租户",
+                "Target user does not exist, is disabled, or belongs to another tenant",
+            )));
+        };
+        let target_owner_label = normalize_owner_label(target_name);
+        let operator_label = normalize_owner_label(operator_name);
+        let key_a = crate::common::write_guard::user_pref_key(user_id);
+        let key_b = crate::common::write_guard::user_pref_key(target_user_id);
+        let (first, second) = if key_a <= key_b {
+            (key_a, key_b)
+        } else {
+            (key_b, key_a)
+        };
+        let store = self.store.clone();
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &first,
+            PREF_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            async {
+                crate::common::write_guard::with_write_guard(
+                    &store,
+                    &second,
+                    PREF_LOCK_TTL_SECS,
+                    || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+                    async {
+                        let Some(mut source_model) = self.pref_repo.find_by_user_id(user_id).await?
+                        else {
+                            return Err(ServiceError::not_found(crate::common::i18n::pick(
+                                "筛选方案不存在",
+                                "Filter scheme not found",
+                            )));
+                        };
+                        let source_extra = source_model.extra.clone();
+                        let mut source_schemes = extra_filter_schemes(source_extra.as_deref());
+                        let Some(idx) = source_schemes.iter().position(|s| s.id == scheme_id)
+                        else {
+                            return Err(ServiceError::not_found(crate::common::i18n::pick(
+                                "筛选方案不存在",
+                                "Filter scheme not found",
+                            )));
+                        };
+                        let before_scheme = source_schemes[idx].clone();
+                        let mut moving = before_scheme.clone();
+                        if moving.shared
+                            && moving.share_scope == FilterSchemeShareScope::Department
+                            && !target_dept.is_some_and(|d| d > 0)
+                        {
+                            return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                                "目标用户未关联部门，无法承接按部门共享的筛选方案",
+                                "Target user has no department and cannot receive a department-shared filter scheme",
+                            )));
+                        }
+                        if moving.shared && moving.share_scope == FilterSchemeShareScope::Custom
+                        {
+                            moving
+                                .shared_user_ids
+                                .retain(|id| *id != user_id && *id != target_user_id);
+                            if moving.shared_user_ids.is_empty() && moving.shared_role_ids.is_empty()
+                            {
+                                return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                                    "转移后共享对象为空，请先调整共享范围或取消共享",
+                                    "No share targets remain after transfer; adjust the share scope or unshare first",
+                                )));
+                            }
+                        }
+                        moving.owner_name = moving.shared.then(|| target_owner_label.clone());
+
+                        let target_model = self.pref_repo.find_by_user_id(target_user_id).await?;
+                        let target_extra = target_model.as_ref().and_then(|m| m.extra.clone());
+                        let mut target_schemes = extra_filter_schemes(target_extra.as_deref());
+                        if target_schemes
+                            .iter()
+                            .any(|s| s.page_key == moving.page_key && s.name == moving.name)
+                        {
+                            return Err(ServiceError::new(
+                                409,
+                                crate::common::i18n::pick(
+                                    "目标用户已存在同名筛选方案",
+                                    "Target user already has a filter scheme with the same name",
+                                ),
+                            ));
+                        }
+                        if target_schemes.len() >= MAX_FILTER_SCHEMES
+                            || target_schemes
+                                .iter()
+                                .filter(|s| s.page_key == moving.page_key)
+                                .count()
+                                >= MAX_FILTER_SCHEMES_PER_PAGE
+                        {
+                            return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                                "目标用户筛选方案数量已达上限",
+                                "Target user's filter scheme limit reached",
+                            )));
+                        }
+
+                        target_schemes.push(moving.clone());
+                        sort_filter_schemes(&mut target_schemes);
+                        let mut target_model = target_model.unwrap_or_else(|| {
+                            vo_to_model(&PrefVo::defaults(target_user_id), tenant_id, None)
+                        });
+                        target_model.tenant_id = tenant_id;
+                        target_model.extra =
+                            extra_with_filter_schemes(target_extra.as_deref(), &target_schemes);
+
+                        source_schemes.remove(idx);
+                        sort_filter_schemes(&mut source_schemes);
+                        source_model.tenant_id = tenant_id;
+                        source_model.extra =
+                            extra_with_filter_schemes(source_extra.as_deref(), &source_schemes);
+
+                        let txn = self.pref_repo.base().db().begin().await?;
+                        self.pref_repo
+                            .upsert_conn(&txn, user_id, &source_model)
+                            .await?;
+                        self.pref_repo
+                            .upsert_conn(&txn, target_user_id, &target_model)
+                            .await?;
+                        record_filter_scheme_audit(
+                            &txn,
+                            tenant_id,
+                            user_id,
+                            &operator_label,
+                            &scheme_id,
+                            ACTION_UPDATE,
+                            Some((user_id, &before_scheme)),
+                            Some((target_user_id, &moving)),
+                        )
+                        .await?;
+                        txn.commit().await?;
+                        Ok(source_schemes)
+                    },
+                )
+                .await
+            },
+        )
+        .await
+    }
+
+    /// b635：校验并规范化自定义共享目标（剔除本人、去重、上限、跨租户/停用目标拒绝）。
+    async fn finalize_filter_scheme_share_state(
+        &self,
+        user_id: i64,
+        tenant_id: i64,
+        state: FilterSchemeShareState,
+    ) -> Result<FilterSchemeShareState, ServiceError> {
+        if !state.shared || state.share_scope != FilterSchemeShareScope::Custom {
+            return Ok(state);
+        }
+        let mut users = state.shared_user_ids;
+        let mut roles = state.shared_role_ids;
+        if users.iter().any(|id| *id <= 0) || roles.iter().any(|id| *id <= 0) {
+            return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                "共享目标包含非法标识",
+                "Share target contains an invalid id",
+            )));
+        }
+        // 自定义目标里的本人无意义（自己的方案本来就在个人列表），静默剔除后再校验非空
+        users.retain(|id| *id != user_id);
+        users.sort_unstable();
+        users.dedup();
+        roles.sort_unstable();
+        roles.dedup();
+        if users.is_empty() && roles.is_empty() {
+            return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                "请至少选择一个共享用户或角色",
+                "Select at least one shared user or role",
+            )));
+        }
+        if users.len() > MAX_FILTER_SCHEME_SHARE_TARGETS
+            || roles.len() > MAX_FILTER_SCHEME_SHARE_TARGETS
+        {
+            return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                "共享目标数量超出上限",
+                "Too many share targets",
+            )));
+        }
+        if !users.is_empty() {
+            let found = self
+                .pref_repo
+                .find_enabled_user_profiles(tenant_id, &users)
+                .await?;
+            if found.len() != users.len() {
+                return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                    "共享目标用户不存在、已停用或不属于当前租户",
+                    "Shared user does not exist, is disabled, or belongs to another tenant",
+                )));
+            }
+        }
+        if !roles.is_empty() {
+            let found = self
+                .pref_repo
+                .find_alive_role_ids(tenant_id, &roles)
+                .await?;
+            if found.len() != roles.len() {
+                return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                    "共享目标角色不存在、已停用或不属于当前租户",
+                    "Shared role does not exist, is disabled, or belongs to another tenant",
+                )));
+            }
+        }
+        Ok(FilterSchemeShareState {
+            shared: true,
+            share_scope: FilterSchemeShareScope::Custom,
+            include_sub_depts: false,
+            shared_user_ids: users,
+            shared_role_ids: roles,
+        })
     }
 
     /// 校验更新 DTO 的取值与时间格式
@@ -752,38 +1167,204 @@ fn same_positive_dept(a: Option<i64>, b: Option<i64>) -> bool {
     matches!((a, b), (Some(x), Some(y)) if x > 0 && x == y)
 }
 
-/// b633：解析并校验筛选方案的最终共享状态。
+/// b635：筛选方案共享状态（解析结果，校验前中间态）。
+#[derive(Debug, Clone, PartialEq)]
+struct FilterSchemeShareState {
+    shared: bool,
+    share_scope: FilterSchemeShareScope,
+    include_sub_depts: bool,
+    shared_user_ids: Vec<i64>,
+    shared_role_ids: Vec<i64>,
+}
+
+/// b635：分享者显示名快照归一（去首尾空白、空值回退团队成员、截断 64 字符）。
+fn normalize_owner_label(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        crate::common::i18n::pick("团队成员", "Team member").to_string()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+/// b635：判断调用者部门是否处于分享人部门范围内。
+///
+/// - 两侧部门均须 > 0；同部门恒命中；
+/// - `include_sub == false` 仅同部门命中；
+/// - `include_sub == true` 时，调用者 `sys_dept.ancestors`（形如 `0,100,101`）含分享人
+///   部门 ID 即命中（直接/多层子部门）；祖先链缺失或脏值按不命中 fail-closed。
+fn dept_within_owner_scope(
+    caller_dept: Option<i64>,
+    caller_ancestors: Option<&str>,
+    owner_dept: Option<i64>,
+    include_sub: bool,
+) -> bool {
+    if same_positive_dept(caller_dept, owner_dept) {
+        return true;
+    }
+    if !include_sub {
+        return false;
+    }
+    let (Some(caller), Some(owner)) = (caller_dept, owner_dept) else {
+        return false;
+    };
+    if caller <= 0 || owner <= 0 {
+        return false;
+    }
+    caller_ancestors.is_some_and(|raw| {
+        let mut found = false;
+        for part in raw.split(',') {
+            match part.trim().parse::<i64>() {
+                Ok(id) if id >= 0 => {
+                    if id == owner {
+                        found = true;
+                    }
+                }
+                // 祖先链任一节点为脏值即整链判定不命中（fail-closed），不采纳部分可解析结果
+                _ => return false,
+            }
+        }
+        found
+    })
+}
+
+/// b635：解析筛选方案的最终共享状态（纯函数，不查库）。
 ///
 /// - `shared` 省略时沿用原值（新建默认 false）；
-/// - 未共享时范围归一为 `tenant`，避免私有方案残留无意义的 department；
+/// - 未共享时范围归一为 `tenant`、清空子部门与自定义列表；
 /// - 已共享时范围省略则沿用原共享范围（新建/原未共享默认 tenant）；
-/// - 按部门共享要求当前账号关联有效部门（dept_id > 0），否则 400。
+/// - department 要求当前账号关联有效部门（dept_id > 0），否则 400；
+/// - department 子部门开关省略时沿用原值（原非 department / 原未共享默认 false）；
+/// - custom 用户/角色列表省略时仅在原为 custom 时沿用，否则为空，随后由
+///   [`SysUserPrefService::finalize_filter_scheme_share_state`] 校验目标合法性与非空。
 fn resolve_filter_scheme_share_state(
-    existing_shared: Option<bool>,
-    existing_scope: Option<FilterSchemeShareScope>,
+    existing: Option<&SavedFilterScheme>,
     dto_shared: Option<bool>,
     dto_scope: Option<FilterSchemeShareScope>,
+    dto_include_sub_depts: Option<bool>,
+    dto_user_ids: Option<&[i64]>,
+    dto_role_ids: Option<&[i64]>,
     caller_dept: Option<i64>,
-) -> Result<(bool, FilterSchemeShareScope), ServiceError> {
-    let shared = dto_shared.unwrap_or_else(|| existing_shared.unwrap_or(false));
-    let fallback_scope = if existing_shared == Some(true) {
-        existing_scope.unwrap_or_default()
-    } else {
-        FilterSchemeShareScope::Tenant
-    };
-    let scope = if shared {
-        dto_scope.unwrap_or(fallback_scope)
-    } else {
-        FilterSchemeShareScope::Tenant
-    };
-    if shared && scope == FilterSchemeShareScope::Department && !caller_dept.is_some_and(|d| d > 0)
-    {
+) -> Result<FilterSchemeShareState, ServiceError> {
+    let shared = dto_shared.unwrap_or_else(|| existing.is_some_and(|s| s.shared));
+    if !shared {
+        return Ok(FilterSchemeShareState {
+            shared: false,
+            share_scope: FilterSchemeShareScope::Tenant,
+            include_sub_depts: false,
+            shared_user_ids: Vec::new(),
+            shared_role_ids: Vec::new(),
+        });
+    }
+    let existing_shared = existing.filter(|s| s.shared);
+    let fallback_scope = existing_shared.map(|s| s.share_scope).unwrap_or_default();
+    let scope = dto_scope.unwrap_or(fallback_scope);
+    if scope == FilterSchemeShareScope::Department && !caller_dept.is_some_and(|d| d > 0) {
         return Err(ServiceError::bad_request(crate::common::i18n::pick(
             "当前账号未关联部门，无法按部门共享筛选方案",
             "Your account has no department and cannot share filter schemes by department",
         )));
     }
-    Ok((shared, scope))
+    let existing_same_scope = existing_shared.filter(|s| s.share_scope == scope);
+    let include_sub_depts = if scope == FilterSchemeShareScope::Department {
+        dto_include_sub_depts
+            .unwrap_or_else(|| existing_same_scope.is_some_and(|s| s.include_sub_depts))
+    } else {
+        false
+    };
+    let mut shared_user_ids = Vec::new();
+    let mut shared_role_ids = Vec::new();
+    if scope == FilterSchemeShareScope::Custom {
+        shared_user_ids = dto_user_ids.map(|v| v.to_vec()).unwrap_or_else(|| {
+            existing_same_scope
+                .map(|s| s.shared_user_ids.clone())
+                .unwrap_or_default()
+        });
+        shared_role_ids = dto_role_ids.map(|v| v.to_vec()).unwrap_or_else(|| {
+            existing_same_scope
+                .map(|s| s.shared_role_ids.clone())
+                .unwrap_or_default()
+        });
+        shared_user_ids.sort_unstable();
+        shared_user_ids.dedup();
+        shared_role_ids.sort_unstable();
+        shared_role_ids.dedup();
+    }
+    Ok(FilterSchemeShareState {
+        shared: true,
+        share_scope: scope,
+        include_sub_depts,
+        shared_user_ids,
+        shared_role_ids,
+    })
+}
+
+/// b635：把校验后的共享状态写回方案字段并同步 owner_name 快照。
+fn apply_filter_scheme_share_state(
+    item: &mut SavedFilterScheme,
+    state: FilterSchemeShareState,
+    owner_label: &str,
+) {
+    item.shared = state.shared;
+    item.share_scope = state.share_scope;
+    item.include_sub_depts = state.shared && state.include_sub_depts;
+    item.shared_user_ids = state.shared_user_ids;
+    item.shared_role_ids = state.shared_role_ids;
+    item.owner_name = state.shared.then(|| owner_label.to_string());
+}
+
+/// b635：构造共享审计快照（`tenantId` 供 `record_change` 提取归属租户）。
+fn filter_scheme_audit_snapshot(
+    tenant_id: i64,
+    owner_user_id: i64,
+    scheme: &SavedFilterScheme,
+) -> Value {
+    serde_json::json!({
+        "tenantId": tenant_id,
+        "ownerUserId": owner_user_id,
+        "id": scheme.id,
+        "pageKey": scheme.page_key,
+        "name": scheme.name,
+        "query": scheme.query,
+        "shared": scheme.shared,
+        "shareScope": scheme.share_scope,
+        "includeSubDepts": scheme.include_sub_depts,
+        "sharedUserIds": scheme.shared_user_ids,
+        "sharedRoleIds": scheme.shared_role_ids,
+        "ownerName": scheme.owner_name,
+        "updatedAt": scheme.updated_at,
+    })
+}
+
+/// b635：在调用方事务连接内写一条筛选方案共享审计流水。
+///
+/// 表名用实际承载存储 `sys_user_pref`，行主键使用方案 id（`fs_*`），
+/// 操作人取当前登录用户（`operator_id` / `operator_name` 双非空，满足审计可归因）。
+async fn record_filter_scheme_audit<C: ConnectionTrait>(
+    conn: &C,
+    tenant_id: i64,
+    operator_id: i64,
+    operator_name: &str,
+    scheme_id: &str,
+    action: &str,
+    before: Option<(i64, &SavedFilterScheme)>,
+    after: Option<(i64, &SavedFilterScheme)>,
+) -> Result<(), ServiceError> {
+    let before_value =
+        before.map(|(owner_id, scheme)| filter_scheme_audit_snapshot(tenant_id, owner_id, scheme));
+    let after_value =
+        after.map(|(owner_id, scheme)| filter_scheme_audit_snapshot(tenant_id, owner_id, scheme));
+    record_change(
+        conn,
+        "sys_user_pref",
+        scheme_id,
+        action,
+        before_value,
+        after_value,
+        (operator_id, operator_name.to_string()),
+    )
+    .await?;
+    Ok(())
 }
 
 /// 筛选方案统一排序：最近更新优先，其次按页面与名称稳定排序。
@@ -1176,6 +1757,9 @@ mod tests {
             updated_at: 1700000000000,
             shared: false,
             share_scope: FilterSchemeShareScope::Tenant,
+            include_sub_depts: false,
+            shared_user_ids: Vec::new(),
+            shared_role_ids: Vec::new(),
             owner_name: None,
         }];
         let written = extra_with_filter_schemes(
@@ -1303,6 +1887,9 @@ mod tests {
                     }),
                     shared: None,
                     share_scope: None,
+                    include_sub_depts: None,
+                    shared_user_ids: None,
+                    shared_role_ids: None,
                 },
             )
             .await
@@ -1328,6 +1915,9 @@ mod tests {
                     query: serde_json::json!({"status": "1"}),
                     shared: None,
                     share_scope: None,
+                    include_sub_depts: None,
+                    shared_user_ids: None,
+                    shared_role_ids: None,
                 },
             )
             .await
@@ -1377,6 +1967,9 @@ mod tests {
                     query: serde_json::json!({"nested": {"a": 1}}),
                     shared: None,
                     share_scope: None,
+                    include_sub_depts: None,
+                    shared_user_ids: None,
+                    shared_role_ids: None,
                 },
             )
             .await
@@ -1385,7 +1978,7 @@ mod tests {
             400
         );
         assert_eq!(
-            svc.delete_filter_scheme(uid, "fs_missing")
+            svc.delete_filter_scheme(uid, 1, "alice", "fs_missing")
                 .await
                 .unwrap_err()
                 .code,
@@ -1394,7 +1987,7 @@ mod tests {
         assert_eq!(svc.list_filter_schemes(uid).await.expect("仍在").len(), 1);
 
         let left = svc
-            .delete_filter_scheme(uid, &first_id)
+            .delete_filter_scheme(uid, 1, "alice", &first_id)
             .await
             .expect("删除方案");
         assert!(left.is_empty());
@@ -1436,6 +2029,9 @@ mod tests {
                     query: serde_json::json!({"status": "0"}),
                     shared: Some(true),
                     share_scope: None,
+                    include_sub_depts: None,
+                    shared_user_ids: None,
+                    shared_role_ids: None,
                 },
             )
             .await
@@ -1455,6 +2051,9 @@ mod tests {
                 query: serde_json::json!({"status": "1"}),
                 shared: Some(false),
                 share_scope: None,
+                include_sub_depts: None,
+                shared_user_ids: None,
+                shared_role_ids: None,
             },
         )
         .await
@@ -1470,6 +2069,9 @@ mod tests {
                 query: serde_json::json!({"status": "2"}),
                 shared: Some(true),
                 share_scope: None,
+                include_sub_depts: None,
+                shared_user_ids: None,
+                shared_role_ids: None,
             },
         )
         .await
@@ -1518,6 +2120,9 @@ mod tests {
                     query: serde_json::json!({"status": "3"}),
                     shared: None,
                     share_scope: None,
+                    include_sub_depts: None,
+                    shared_user_ids: None,
+                    shared_role_ids: None,
                 },
             )
             .await
@@ -1537,6 +2142,9 @@ mod tests {
                     query: serde_json::json!({"status": "0"}),
                     shared: Some(false),
                     share_scope: None,
+                    include_sub_depts: None,
+                    shared_user_ids: None,
+                    shared_role_ids: None,
                 },
             )
             .await
@@ -1585,6 +2193,9 @@ mod tests {
                 query: serde_json::json!({"status": "0"}),
                 shared: Some(true),
                 share_scope: None,
+                include_sub_depts: None,
+                shared_user_ids: None,
+                shared_role_ids: None,
             },
         )
         .await
@@ -1662,6 +2273,9 @@ mod tests {
                         query: serde_json::json!({"status": "0"}),
                         shared: Some(true),
                         share_scope: Some(FilterSchemeShareScope::Department),
+                        include_sub_depts: None,
+                        shared_user_ids: None,
+                        shared_role_ids: None,
                     },
                 )
                 .await
@@ -1682,6 +2296,9 @@ mod tests {
                     query: serde_json::json!({"status": "0"}),
                     shared: Some(true),
                     share_scope: Some(FilterSchemeShareScope::Department),
+                    include_sub_depts: None,
+                    shared_user_ids: None,
+                    shared_role_ids: None,
                 },
             )
             .await
@@ -1722,6 +2339,9 @@ mod tests {
                     query: serde_json::json!({"status": "1"}),
                     shared: Some(true),
                     share_scope: Some(FilterSchemeShareScope::Tenant),
+                    include_sub_depts: None,
+                    shared_user_ids: None,
+                    shared_role_ids: None,
                 },
             )
             .await
@@ -1760,6 +2380,9 @@ mod tests {
                     query: serde_json::json!({"status": "0"}),
                     shared: None,
                     share_scope: Some(FilterSchemeShareScope::Tenant),
+                    include_sub_depts: None,
+                    shared_user_ids: None,
+                    shared_role_ids: None,
                 },
             )
             .await
@@ -1790,6 +2413,9 @@ mod tests {
                     query: serde_json::json!({"status": "0"}),
                     shared: None,
                     share_scope: Some(FilterSchemeShareScope::Department),
+                    include_sub_depts: None,
+                    shared_user_ids: None,
+                    shared_role_ids: None,
                 },
             )
             .await
@@ -1821,6 +2447,9 @@ mod tests {
                     query: serde_json::json!({"status": "1"}),
                     shared: Some(false),
                     share_scope: Some(FilterSchemeShareScope::Department),
+                    include_sub_depts: None,
+                    shared_user_ids: None,
+                    shared_role_ids: None,
                 },
             )
             .await
@@ -1845,6 +2474,9 @@ mod tests {
                     query: serde_json::json!({"status": "1"}),
                     shared: Some(true),
                     share_scope: None,
+                    include_sub_depts: None,
+                    shared_user_ids: None,
+                    shared_role_ids: None,
                 },
             )
             .await
@@ -1878,5 +2510,1117 @@ mod tests {
         ));
         assert_eq!(legacy.len(), 1);
         assert_eq!(legacy[0].share_scope, FilterSchemeShareScope::Tenant);
+    }
+
+    /// b635：插入测试部门（指定租户/父级/祖先链）。
+    async fn insert_test_dept(
+        db: &DatabaseConnection,
+        dept_id: i64,
+        tenant_id: i64,
+        parent_id: Option<i64>,
+        ancestors: Option<&str>,
+        dept_name: &str,
+    ) {
+        use crate::entity::sys_dept::{
+            ActiveModel as DeptActiveModel, Column as DeptColumn, Entity as DeptEntity,
+        };
+        use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+        let exists = DeptEntity::find()
+            .filter(DeptColumn::DeptId.eq(dept_id))
+            .one(db)
+            .await
+            .expect("查测试部门");
+        if exists.is_none() {
+            DeptActiveModel {
+                tenant_id: Set(tenant_id),
+                dept_id: Set(dept_id),
+                parent_id: Set(parent_id),
+                ancestors: Set(ancestors.map(str::to_string)),
+                dept_name: Set(dept_name.to_string()),
+                order_num: Set(Some(0)),
+                status: Set(Some("0".to_string())),
+                del_flag: Set(Some("0".to_string())),
+                ..Default::default()
+            }
+            .insert(db)
+            .await
+            .expect("插入测试部门");
+        }
+    }
+
+    /// b635：软删测试部门（验证祖先链查询 fail-closed）。
+    async fn soft_delete_test_dept(db: &DatabaseConnection, dept_id: i64) {
+        use crate::entity::sys_dept::{
+            ActiveModel as DeptActiveModel, Column as DeptColumn, Entity as DeptEntity,
+        };
+        use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+        let dept = DeptEntity::find()
+            .filter(DeptColumn::DeptId.eq(dept_id))
+            .one(db)
+            .await
+            .expect("查测试部门")
+            .expect("测试部门必须存在");
+        let mut active: DeptActiveModel = dept.into();
+        active.del_flag = Set(Some("2".to_string()));
+        active.update(db).await.expect("软删测试部门");
+    }
+
+    /// b635：插入测试角色（指定租户/状态）。
+    async fn insert_test_role(
+        db: &DatabaseConnection,
+        role_id: i64,
+        tenant_id: i64,
+        role_key: &str,
+        status: &str,
+    ) {
+        use crate::entity::sys_role::{
+            ActiveModel as RoleActiveModel, Column as RoleColumn, Entity as RoleEntity,
+        };
+        use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+        let exists = RoleEntity::find()
+            .filter(RoleColumn::RoleId.eq(role_id))
+            .one(db)
+            .await
+            .expect("查测试角色");
+        if exists.is_none() {
+            RoleActiveModel {
+                tenant_id: Set(tenant_id),
+                role_id: Set(role_id),
+                role_name: Set(format!("测试角色{role_id}")),
+                role_key: Set(role_key.to_string()),
+                role_sort: Set(0),
+                status: Set(status.to_string()),
+                is_system: Set(false),
+                del_flag: Set(Some("0".to_string())),
+                ..Default::default()
+            }
+            .insert(db)
+            .await
+            .expect("插入测试角色");
+        }
+    }
+
+    /// b635：修改测试角色启用状态。
+    async fn set_test_role_status(db: &DatabaseConnection, role_id: i64, status: &str) {
+        use crate::entity::sys_role::{
+            ActiveModel as RoleActiveModel, Column as RoleColumn, Entity as RoleEntity,
+        };
+        use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+        let role = RoleEntity::find()
+            .filter(RoleColumn::RoleId.eq(role_id))
+            .one(db)
+            .await
+            .expect("查测试角色")
+            .expect("测试角色必须存在");
+        let mut active: RoleActiveModel = role.into();
+        active.status = Set(status.to_string());
+        active.update(db).await.expect("更新测试角色状态");
+    }
+
+    /// b635：修改测试用户启用状态（status='1' 为停用）。
+    async fn set_test_user_status(db: &DatabaseConnection, user_id: i64, status: &str) {
+        use crate::entity::sys_user::{
+            ActiveModel as UserActiveModel, Column as UserColumn, Entity as UserEntity,
+        };
+        use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+        let user = UserEntity::find()
+            .filter(UserColumn::UserId.eq(user_id))
+            .one(db)
+            .await
+            .expect("查测试用户")
+            .expect("测试用户必须存在");
+        let mut active: UserActiveModel = user.into();
+        active.status = Set(Some(status.to_string()));
+        active.update(db).await.expect("更新测试用户状态");
+    }
+
+    /// b635：绑定测试用户角色。
+    async fn insert_test_user_role(db: &DatabaseConnection, user_id: i64, role_id: i64) {
+        use crate::entity::sys_user_role::{
+            ActiveModel as UserRoleActiveModel, Column as UserRoleColumn, Entity as UserRoleEntity,
+        };
+        use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+        let exists = UserRoleEntity::find()
+            .filter(UserRoleColumn::UserId.eq(user_id))
+            .filter(UserRoleColumn::RoleId.eq(role_id))
+            .one(db)
+            .await
+            .expect("查测试用户角色");
+        if exists.is_none() {
+            UserRoleActiveModel {
+                user_id: Set(user_id),
+                role_id: Set(role_id),
+                source: Set("admin".to_string()),
+            }
+            .insert(db)
+            .await
+            .expect("绑定测试用户角色");
+        }
+    }
+
+    /// b635：解绑测试用户角色。
+    async fn remove_test_user_role(db: &DatabaseConnection, user_id: i64, role_id: i64) {
+        use crate::entity::sys_user_role::{Column as UserRoleColumn, Entity as UserRoleEntity};
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        UserRoleEntity::delete_many()
+            .filter(UserRoleColumn::UserId.eq(user_id))
+            .filter(UserRoleColumn::RoleId.eq(role_id))
+            .exec(db)
+            .await
+            .expect("解绑测试用户角色");
+    }
+
+    /// b635：查询某筛选方案的审计流水（按 id 升序）。
+    async fn filter_scheme_audit_rows(
+        db: &DatabaseConnection,
+        scheme_id: &str,
+    ) -> Vec<crate::entity::sys_audit_change::Model> {
+        use crate::entity::sys_audit_change::{Column as AuditColumn, Entity as AuditEntity};
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+        AuditEntity::find()
+            .filter(AuditColumn::TableName.eq("sys_user_pref"))
+            .filter(AuditColumn::RowPk.eq(scheme_id))
+            .order_by_asc(AuditColumn::Id)
+            .all(db)
+            .await
+            .expect("查筛选方案审计流水")
+    }
+
+    /// b635：子部门范围纯函数边界 + 新字段/自定义范围旧数据反序列化兼容。
+    #[test]
+    fn b635_dept_inheritance_helpers_and_custom_scope_deserialize() {
+        // 同部门命中；include_sub=false 时子部门不命中
+        assert!(dept_within_owner_scope(
+            Some(100),
+            Some("0"),
+            Some(100),
+            false
+        ));
+        assert!(!dept_within_owner_scope(
+            Some(101),
+            Some("0,100"),
+            Some(100),
+            false
+        ));
+        // include_sub=true：直接子部门与多层后代均命中，跨分支/无部门/零部门不命中
+        assert!(dept_within_owner_scope(
+            Some(101),
+            Some("0,100"),
+            Some(100),
+            true
+        ));
+        assert!(dept_within_owner_scope(
+            Some(102),
+            Some("0,100,101"),
+            Some(100),
+            true
+        ));
+        assert!(!dept_within_owner_scope(
+            Some(200),
+            Some("0,200"),
+            Some(100),
+            true
+        ));
+        assert!(!dept_within_owner_scope(None, None, Some(100), true));
+        assert!(!dept_within_owner_scope(
+            Some(0),
+            Some("0,100"),
+            Some(100),
+            true
+        ));
+        assert!(!dept_within_owner_scope(
+            Some(101),
+            Some("bad,100"),
+            Some(100),
+            true
+        ));
+
+        // custom 范围与新增 ACL 字段可往返；旧数据缺字段回退 false/空数组
+        let parsed = extra_filter_schemes(Some(
+            r#"{"filterSchemes":[{"id":"fs_custom","pageKey":"/system/user","name":"定制","query":{"status":"0"},"updatedAt":1,"shared":true,"shareScope":"custom","includeSubDepts":false,"sharedUserIds":[5,3,5],"sharedRoleIds":[9],"ownerName":"alice"}]}"#,
+        ));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].share_scope, FilterSchemeShareScope::Custom);
+        assert_eq!(parsed[0].shared_user_ids, vec![5, 3, 5]);
+        assert_eq!(parsed[0].shared_role_ids, vec![9]);
+        assert!(!parsed[0].include_sub_depts);
+
+        let legacy = extra_filter_schemes(Some(
+            r#"{"filterSchemes":[{"id":"fs_old","pageKey":"/system/user","name":"旧","query":{"status":"0"},"updatedAt":1,"shared":true,"shareScope":"department","ownerName":"alice"}]}"#,
+        ));
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].share_scope, FilterSchemeShareScope::Department);
+        assert!(!legacy[0].include_sub_depts);
+        assert!(legacy[0].shared_user_ids.is_empty());
+        assert!(legacy[0].shared_role_ids.is_empty());
+    }
+
+    /// b635：自定义共享（指定用户/角色）校验、可见性、角色撤销/停用即时失效与选项接口。
+    #[tokio::test]
+    async fn b635_custom_shared_filter_schemes_enforce_user_role_acl() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移测试库");
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysUserPrefService::new(db.clone(), store);
+        let alice = 9_635_001_i64;
+        let bob = 9_635_002_i64;
+        let dave = 9_635_003_i64;
+        let carol = 9_635_004_i64;
+        let disabled = 9_635_005_i64;
+        let other_tenant = 9_635_006_i64;
+        let role_ok = 9_635_101_i64;
+        let role_disabled = 9_635_102_i64;
+        let role_other = 9_635_103_i64;
+        insert_test_user(&db, alice, "alice", 7, Some(100)).await;
+        insert_test_user(&db, bob, "bob", 7, Some(200)).await;
+        insert_test_user(&db, dave, "dave", 7, Some(200)).await;
+        insert_test_user(&db, carol, "carol", 7, Some(200)).await;
+        insert_test_user(&db, disabled, "disabled", 7, Some(200)).await;
+        set_test_user_status(&db, disabled, "1").await;
+        insert_test_user(&db, other_tenant, "other", 8, Some(200)).await;
+        insert_test_role(&db, role_ok, 7, "auditor", "0").await;
+        insert_test_role(&db, role_disabled, 7, "disabled_role", "1").await;
+        insert_test_role(&db, role_other, 8, "other_role", "0").await;
+        insert_test_user_role(&db, dave, role_ok).await;
+
+        // 保存自定义共享：本人 ID 自动剔除、重复 ID 去重；包含用户 bob 与角色 role_ok
+        let saved = svc
+            .save_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeSaveDto {
+                    id: None,
+                    page_key: "/system/user".into(),
+                    name: "定制共享".into(),
+                    query: serde_json::json!({"status": "0"}),
+                    shared: Some(true),
+                    share_scope: Some(FilterSchemeShareScope::Custom),
+                    include_sub_depts: Some(true),
+                    shared_user_ids: Some(vec![alice, bob, bob]),
+                    shared_role_ids: Some(vec![role_ok, role_ok]),
+                },
+            )
+            .await
+            .expect("保存自定义共享");
+        assert_eq!(saved.len(), 1);
+        let scheme_id = saved[0].id.clone();
+        assert!(saved[0].shared);
+        assert_eq!(saved[0].share_scope, FilterSchemeShareScope::Custom);
+        assert!(!saved[0].include_sub_depts, "custom 范围不保留子部门开关");
+        assert_eq!(saved[0].shared_user_ids, vec![bob]);
+        assert_eq!(saved[0].shared_role_ids, vec![role_ok]);
+        assert_eq!(saved[0].owner_name.as_deref(), Some("alice"));
+
+        // 指定用户 bob 可见；指定角色成员 dave 可见；未授权 carol 不可见；自己排除
+        let bob_view = svc
+            .list_shared_filter_schemes(bob, 7, "/system/user")
+            .await
+            .expect("bob 查询");
+        assert_eq!(bob_view.len(), 1);
+        assert_eq!(bob_view[0].id, scheme_id);
+        assert_eq!(bob_view[0].share_scope, FilterSchemeShareScope::Custom);
+        let dave_view = svc
+            .list_shared_filter_schemes(dave, 7, "/system/user")
+            .await
+            .expect("dave 查询");
+        assert_eq!(dave_view.len(), 1);
+        assert!(
+            svc.list_shared_filter_schemes(carol, 7, "/system/user")
+                .await
+                .expect("carol 查询")
+                .is_empty()
+        );
+        assert!(
+            svc.list_shared_filter_schemes(alice, 7, "/system/user")
+                .await
+                .expect("alice 查询")
+                .is_empty()
+        );
+
+        // 目标候选：同租户启用用户/角色，用户排除本人；停用/跨租户不出现
+        let options = svc
+            .list_filter_scheme_share_options(alice, 7)
+            .await
+            .expect("共享目标候选");
+        let user_ids: Vec<i64> = options.users.iter().map(|u| u.user_id).collect();
+        assert!(user_ids.contains(&bob));
+        assert!(user_ids.contains(&dave));
+        assert!(!user_ids.contains(&alice));
+        assert!(!user_ids.contains(&disabled));
+        assert!(!user_ids.contains(&other_tenant));
+        let role_ids: Vec<i64> = options.roles.iter().map(|r| r.role_id).collect();
+        assert!(role_ids.contains(&role_ok));
+        assert!(!role_ids.contains(&role_disabled));
+        assert!(!role_ids.contains(&role_other));
+
+        // 非法自定义目标：空目标 / 不存在 / 停用 / 跨租户用户 / 停用 / 跨租户角色 均 400
+        for (users, roles) in [
+            (Some(vec![alice]), None),
+            (Some(vec![9_635_999]), None),
+            (Some(vec![disabled]), None),
+            (Some(vec![other_tenant]), None),
+            (None, Some(vec![role_disabled])),
+            (None, Some(vec![role_other])),
+            (None, Some(vec![9_635_998])),
+            (Some(vec![bob]), Some(vec![alice])),
+        ] {
+            let err = svc
+                .save_filter_scheme(
+                    alice,
+                    7,
+                    "alice",
+                    FilterSchemeSaveDto {
+                        id: None,
+                        page_key: "/system/user".into(),
+                        name: "非法共享".into(),
+                        query: serde_json::json!({"status": "0"}),
+                        shared: Some(true),
+                        share_scope: Some(FilterSchemeShareScope::Custom),
+                        include_sub_depts: None,
+                        shared_user_ids: users.clone(),
+                        shared_role_ids: roles.clone(),
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, 400, "非法自定义目标必须 400: {users:?}/{roles:?}");
+        }
+        // 超过上限（51 个）直接 400
+        let too_many: Vec<i64> = (1..=51).map(|i| 9_635_500 + i).collect();
+        assert_eq!(
+            svc.save_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeSaveDto {
+                    id: None,
+                    page_key: "/system/user".into(),
+                    name: "超限共享".into(),
+                    query: serde_json::json!({"status": "0"}),
+                    shared: Some(true),
+                    share_scope: Some(FilterSchemeShareScope::Custom),
+                    include_sub_depts: None,
+                    shared_user_ids: Some(too_many),
+                    shared_role_ids: None,
+                },
+            )
+            .await
+            .unwrap_err()
+            .code,
+            400
+        );
+
+        // 撤销 dave 角色后立即不可见；重新绑定但停用角色后仍不可见
+        remove_test_user_role(&db, dave, role_ok).await;
+        assert!(
+            svc.list_shared_filter_schemes(dave, 7, "/system/user")
+                .await
+                .expect("撤销角色后 dave 查询")
+                .is_empty()
+        );
+        insert_test_user_role(&db, dave, role_ok).await;
+        set_test_role_status(&db, role_ok, "1").await;
+        assert!(
+            svc.list_shared_filter_schemes(dave, 7, "/system/user")
+                .await
+                .expect("停用角色后 dave 查询")
+                .is_empty()
+        );
+        set_test_role_status(&db, role_ok, "0").await;
+        assert_eq!(
+            svc.list_shared_filter_schemes(dave, 7, "/system/user")
+                .await
+                .expect("恢复角色后 dave 查询")
+                .len(),
+            1
+        );
+
+        // 切换为按部门共享：自定义用户/角色列表清空；再切回 custom 缺目标时 400，显式目标成功
+        let switched = svc
+            .save_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeSaveDto {
+                    id: Some(scheme_id.clone()),
+                    page_key: "/system/user".into(),
+                    name: "定制共享".into(),
+                    query: serde_json::json!({"status": "0"}),
+                    shared: None,
+                    share_scope: Some(FilterSchemeShareScope::Department),
+                    include_sub_depts: None,
+                    shared_user_ids: None,
+                    shared_role_ids: None,
+                },
+            )
+            .await
+            .expect("切部门范围");
+        assert!(switched[0].shared_user_ids.is_empty());
+        assert!(switched[0].shared_role_ids.is_empty());
+        let err = svc
+            .save_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeSaveDto {
+                    id: Some(scheme_id.clone()),
+                    page_key: "/system/user".into(),
+                    name: "定制共享".into(),
+                    query: serde_json::json!({"status": "0"}),
+                    shared: None,
+                    share_scope: Some(FilterSchemeShareScope::Custom),
+                    include_sub_depts: None,
+                    shared_user_ids: None,
+                    shared_role_ids: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, 400);
+        let restored = svc
+            .save_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeSaveDto {
+                    id: Some(scheme_id.clone()),
+                    page_key: "/system/user".into(),
+                    name: "定制共享".into(),
+                    query: serde_json::json!({"status": "0"}),
+                    shared: None,
+                    share_scope: Some(FilterSchemeShareScope::Custom),
+                    include_sub_depts: None,
+                    shared_user_ids: Some(vec![bob]),
+                    shared_role_ids: Some(vec![role_ok]),
+                },
+            )
+            .await
+            .expect("恢复自定义范围");
+        assert_eq!(restored[0].shared_user_ids, vec![bob]);
+        assert_eq!(restored[0].shared_role_ids, vec![role_ok]);
+    }
+
+    /// b635：按部门共享 + 子部门继承（sys_dept.ancestors 判定、开关沿用/关闭、软删部门 fail-closed）。
+    #[tokio::test]
+    async fn b635_department_share_supports_subdepartment_inheritance() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移测试库");
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysUserPrefService::new(db.clone(), store);
+        let root_dept = 9_635_200_i64;
+        let child_dept = 9_635_201_i64;
+        let grand_dept = 9_635_202_i64;
+        let other_dept = 9_635_300_i64;
+        let alice = 9_635_211_i64;
+        let bob = 9_635_212_i64;
+        let carol = 9_635_213_i64;
+        let eve = 9_635_214_i64;
+        let dave = 9_635_215_i64;
+        insert_test_dept(&db, root_dept, 7, Some(0), Some("0"), "根部门").await;
+        insert_test_dept(
+            &db,
+            child_dept,
+            7,
+            Some(root_dept),
+            Some(&format!("0,{root_dept}")),
+            "子部门",
+        )
+        .await;
+        insert_test_dept(
+            &db,
+            grand_dept,
+            7,
+            Some(child_dept),
+            Some(&format!("0,{root_dept},{child_dept}")),
+            "孙部门",
+        )
+        .await;
+        insert_test_dept(&db, other_dept, 7, Some(0), Some("0"), "其他部门").await;
+        insert_test_user(&db, alice, "alice", 7, Some(root_dept)).await;
+        insert_test_user(&db, bob, "bob", 7, Some(root_dept)).await;
+        insert_test_user(&db, carol, "carol", 7, Some(child_dept)).await;
+        insert_test_user(&db, eve, "eve", 7, Some(grand_dept)).await;
+        insert_test_user(&db, dave, "dave", 7, Some(other_dept)).await;
+
+        let saved = svc
+            .save_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeSaveDto {
+                    id: None,
+                    page_key: "/system/user".into(),
+                    name: "部门含子级".into(),
+                    query: serde_json::json!({"status": "0"}),
+                    shared: Some(true),
+                    share_scope: Some(FilterSchemeShareScope::Department),
+                    include_sub_depts: Some(true),
+                    shared_user_ids: Some(vec![bob]),
+                    shared_role_ids: Some(vec![1]),
+                },
+            )
+            .await
+            .expect("保存含子部门共享");
+        let scheme_id = saved[0].id.clone();
+        assert!(saved[0].include_sub_depts);
+        assert!(saved[0].shared_user_ids.is_empty());
+
+        // 同部门 bob、直接子部门 carol、孙部门 eve 均可见；跨部门 dave 不可见
+        for uid in [bob, carol, eve] {
+            let view = svc
+                .list_shared_filter_schemes(uid, 7, "/system/user")
+                .await
+                .expect("部门范围内查询");
+            assert_eq!(view.len(), 1, "部门范围内成员应可见");
+            assert!(view[0].include_sub_depts);
+        }
+        assert!(
+            svc.list_shared_filter_schemes(dave, 7, "/system/user")
+                .await
+                .expect("跨部门查询")
+                .is_empty()
+        );
+
+        // 关闭子部门开关（省略 shared 沿用共享、省略 includeSubDepts 用显式 false）
+        let narrowed = svc
+            .save_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeSaveDto {
+                    id: Some(scheme_id.clone()),
+                    page_key: "/system/user".into(),
+                    name: "部门含子级".into(),
+                    query: serde_json::json!({"status": "0"}),
+                    shared: None,
+                    share_scope: None,
+                    include_sub_depts: Some(false),
+                    shared_user_ids: None,
+                    shared_role_ids: None,
+                },
+            )
+            .await
+            .expect("关闭子部门");
+        assert!(
+            narrowed
+                .iter()
+                .find(|s| s.id == scheme_id)
+                .is_some_and(|s| s.shared && !s.include_sub_depts)
+        );
+        assert_eq!(
+            svc.list_shared_filter_schemes(bob, 7, "/system/user")
+                .await
+                .expect("同部门查询")
+                .len(),
+            1
+        );
+        assert!(
+            svc.list_shared_filter_schemes(carol, 7, "/system/user")
+                .await
+                .expect("子部门关闭后查询")
+                .is_empty()
+        );
+
+        // 省略 includeSubDepts 再次开启前先显式打开，再通过省略更新其他字段应沿用 true
+        svc.save_filter_scheme(
+            alice,
+            7,
+            "alice",
+            FilterSchemeSaveDto {
+                id: Some(scheme_id.clone()),
+                page_key: "/system/user".into(),
+                name: "部门含子级".into(),
+                query: serde_json::json!({"status": "0"}),
+                shared: None,
+                share_scope: None,
+                include_sub_depts: Some(true),
+                shared_user_ids: None,
+                shared_role_ids: None,
+            },
+        )
+        .await
+        .expect("重新打开子部门");
+        let kept = svc
+            .save_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeSaveDto {
+                    id: Some(scheme_id.clone()),
+                    page_key: "/system/user".into(),
+                    name: "部门含子级".into(),
+                    query: serde_json::json!({"status": "1"}),
+                    shared: None,
+                    share_scope: None,
+                    include_sub_depts: None,
+                    shared_user_ids: None,
+                    shared_role_ids: None,
+                },
+            )
+            .await
+            .expect("省略开关沿用");
+        assert!(
+            kept.iter()
+                .any(|s| s.id == scheme_id && s.include_sub_depts)
+        );
+
+        // 软删子部门后祖先链查询不到该部门 -> 子部门成员 fail-closed 不再可见
+        soft_delete_test_dept(&db, child_dept).await;
+        assert!(
+            svc.list_shared_filter_schemes(carol, 7, "/system/user")
+                .await
+                .expect("软删子部门后查询")
+                .is_empty()
+        );
+    }
+
+    /// b635：所有权转移（双锁 + 单事务 + 目标校验/冲突/共享态适配 + 审计流水）
+    /// 以及共享保存/更新/取消/删除的审计动作覆盖。
+    #[tokio::test]
+    async fn b635_transfer_filter_scheme_and_share_audit_flow() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移测试库");
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysUserPrefService::new(db.clone(), store);
+        let alice = 9_635_401_i64;
+        let bob = 9_635_402_i64;
+        let nodept = 9_635_403_i64;
+        let disabled = 9_635_404_i64;
+        let other_tenant = 9_635_405_i64;
+        let role_id = 9_635_411_i64;
+        insert_test_user(&db, alice, "alice", 7, Some(100)).await;
+        insert_test_user(&db, bob, "bob", 7, Some(200)).await;
+        insert_test_user(&db, nodept, "nodept", 7, None).await;
+        insert_test_user(&db, disabled, "disabled", 7, Some(200)).await;
+        set_test_user_status(&db, disabled, "1").await;
+        insert_test_user(&db, other_tenant, "other", 8, Some(200)).await;
+        insert_test_role(&db, role_id, 7, "reviewer", "0").await;
+
+        // 源用户已有引导版本与私有方案；目标用户已有消息偏好与自己的方案
+        svc.update(
+            alice,
+            7,
+            PrefUpdateDto {
+                email_notify: None,
+                sysmsg_notify: None,
+                announce_notify: None,
+                dnd_enabled: None,
+                dnd_start: None,
+                dnd_end: None,
+                tour_seen_version: Some("b635".into()),
+            },
+        )
+        .await
+        .expect("写 alice 引导版本");
+        svc.update(
+            bob,
+            7,
+            PrefUpdateDto {
+                email_notify: Some("0".into()),
+                sysmsg_notify: None,
+                announce_notify: None,
+                dnd_enabled: None,
+                dnd_start: None,
+                dnd_end: None,
+                tour_seen_version: Some("bob-tour".into()),
+            },
+        )
+        .await
+        .expect("写 bob 偏好");
+        svc.save_filter_scheme(
+            bob,
+            7,
+            "bob",
+            FilterSchemeSaveDto {
+                id: None,
+                page_key: "/system/user".into(),
+                name: "bob 自有".into(),
+                query: serde_json::json!({"status": "1"}),
+                shared: None,
+                share_scope: None,
+                include_sub_depts: None,
+                shared_user_ids: None,
+                shared_role_ids: None,
+            },
+        )
+        .await
+        .expect("bob 自有方案");
+
+        let alice_saved = svc
+            .save_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeSaveDto {
+                    id: None,
+                    page_key: "/system/user".into(),
+                    name: "待转移共享".into(),
+                    query: serde_json::json!({"status": "0"}),
+                    shared: Some(true),
+                    share_scope: Some(FilterSchemeShareScope::Custom),
+                    include_sub_depts: None,
+                    shared_user_ids: Some(vec![bob]),
+                    shared_role_ids: Some(vec![role_id]),
+                },
+            )
+            .await
+            .expect("保存待转移共享方案");
+        let scheme_id = alice_saved[0].id.clone();
+        let alice_saved2 = svc
+            .save_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeSaveDto {
+                    id: None,
+                    page_key: "/system/user".into(),
+                    name: "私有也转移".into(),
+                    query: serde_json::json!({"status": "2"}),
+                    shared: Some(false),
+                    share_scope: None,
+                    include_sub_depts: None,
+                    shared_user_ids: None,
+                    shared_role_ids: None,
+                },
+            )
+            .await
+            .expect("保存私有方案");
+        let private_id = alice_saved2
+            .iter()
+            .find(|s| s.name == "私有也转移")
+            .expect("私有方案")
+            .id
+            .clone();
+
+        // 保存共享产生 INSERT、更新共享产生 UPDATE、取消共享产生 UPDATE 审计流水
+        let audit_before_transfer = filter_scheme_audit_rows(&db, &scheme_id).await;
+        assert_eq!(audit_before_transfer.len(), 1);
+        assert_eq!(audit_before_transfer[0].action, ACTION_INSERT);
+        assert_eq!(audit_before_transfer[0].operator_id, Some(alice));
+        assert_eq!(
+            audit_before_transfer[0].operator_name.as_deref(),
+            Some("alice")
+        );
+        assert_eq!(audit_before_transfer[0].tenant_id, 7);
+
+        let updated = svc
+            .save_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeSaveDto {
+                    id: Some(scheme_id.clone()),
+                    page_key: "/system/user".into(),
+                    name: "待转移共享".into(),
+                    query: serde_json::json!({"status": "3"}),
+                    shared: None,
+                    share_scope: None,
+                    include_sub_depts: None,
+                    shared_user_ids: None,
+                    shared_role_ids: None,
+                },
+            )
+            .await
+            .expect("更新共享方案条件");
+        assert!(updated.iter().any(|s| s.id == scheme_id && s.shared));
+        let audit_after_update = filter_scheme_audit_rows(&db, &scheme_id).await;
+        assert_eq!(audit_after_update.len(), 2);
+        assert_eq!(audit_after_update[1].action, ACTION_UPDATE);
+        assert!(audit_after_update[1].changed_fields.contains("query"));
+
+        // 转移前校验失败路径：自己 / 不存在 / 停用 / 跨租户目标均 400，且不丢方案
+        for target in [alice, 9_635_999, disabled, other_tenant] {
+            let err = svc
+                .transfer_filter_scheme(
+                    alice,
+                    7,
+                    "alice",
+                    FilterSchemeTransferDto {
+                        scheme_id: scheme_id.clone(),
+                        target_user_id: target,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, 400, "非法转移目标 {target} 必须 400");
+        }
+        assert_eq!(svc.list_filter_schemes(alice).await.expect("仍在").len(), 2);
+
+        // custom 范围剔除本人与目标后必须有剩余共享对象：该方案仅目标 bob 是用户，
+        // 但有角色 role_id 仍在，因此转移成功；仅剩目标用户的方案另测拒绝
+        let moved = svc
+            .transfer_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeTransferDto {
+                    scheme_id: scheme_id.clone(),
+                    target_user_id: bob,
+                },
+            )
+            .await
+            .expect("转移共享方案");
+        assert!(moved.iter().all(|s| s.id != scheme_id));
+        assert!(moved.iter().any(|s| s.id == private_id));
+        // 源用户 extra 其它键（引导版本）保留；目标消息偏好与自有方案保留
+        assert_eq!(
+            svc.get(alice)
+                .await
+                .expect("alice 偏好")
+                .tour_seen_version
+                .as_deref(),
+            Some("b635")
+        );
+        let bob_pref = svc.get(bob).await.expect("bob 偏好");
+        assert_eq!(bob_pref.email_notify, "0");
+        assert_eq!(bob_pref.tour_seen_version.as_deref(), Some("bob-tour"));
+        let bob_schemes = svc.list_filter_schemes(bob).await.expect("bob 方案");
+        let moved_scheme = bob_schemes
+            .iter()
+            .find(|s| s.id == scheme_id)
+            .expect("目标应收到方案");
+        assert_eq!(moved_scheme.owner_name.as_deref(), Some("bob"));
+        assert_eq!(moved_scheme.shared_user_ids, Vec::<i64>::new());
+        assert_eq!(moved_scheme.shared_role_ids, vec![role_id]);
+        assert!(bob_schemes.iter().any(|s| s.name == "bob 自有"));
+
+        // 转移审计：UPDATE，before 归属 alice / after 归属 bob，操作人 alice
+        let transfer_audits = filter_scheme_audit_rows(&db, &scheme_id).await;
+        assert_eq!(transfer_audits.len(), 3);
+        let transfer_audit = &transfer_audits[2];
+        assert_eq!(transfer_audit.action, ACTION_UPDATE);
+        assert_eq!(transfer_audit.operator_id, Some(alice));
+        assert!(transfer_audit.changed_fields.contains("ownerUserId"));
+        assert!(transfer_audit.changed_fields.contains("ownerName"));
+        let before_data = transfer_audit.before_data.clone().unwrap_or_default();
+        let after_data = transfer_audit.after_data.clone().unwrap_or_default();
+        assert!(before_data.contains(&format!("\"ownerUserId\":{alice}")));
+        assert!(after_data.contains(&format!("\"ownerUserId\":{bob}")));
+        assert!(after_data.contains("\"ownerName\":\"bob\""));
+
+        // 转移私有方案：成功且目标收到、owner_name 为空
+        svc.transfer_filter_scheme(
+            alice,
+            7,
+            "alice",
+            FilterSchemeTransferDto {
+                scheme_id: private_id.clone(),
+                target_user_id: bob,
+            },
+        )
+        .await
+        .expect("转移私有方案");
+        let bob_schemes = svc.list_filter_schemes(bob).await.expect("bob 方案");
+        assert!(
+            bob_schemes
+                .iter()
+                .find(|s| s.id == private_id)
+                .is_some_and(|s| s.owner_name.is_none() && !s.shared)
+        );
+
+        // 同名冲突 409：bob 已有“bob 自有”，alice 建同名后转移被拒且双方保持原状
+        svc.save_filter_scheme(
+            alice,
+            7,
+            "alice",
+            FilterSchemeSaveDto {
+                id: None,
+                page_key: "/system/user".into(),
+                name: "bob 自有".into(),
+                query: serde_json::json!({"status": "9"}),
+                shared: None,
+                share_scope: None,
+                include_sub_depts: None,
+                shared_user_ids: None,
+                shared_role_ids: None,
+            },
+        )
+        .await
+        .expect("alice 同名方案");
+        let conflict_id = svc
+            .list_filter_schemes(alice)
+            .await
+            .expect("alice 列表")
+            .into_iter()
+            .find(|s| s.name == "bob 自有")
+            .expect("同名方案")
+            .id;
+        let err = svc
+            .transfer_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeTransferDto {
+                    scheme_id: conflict_id.clone(),
+                    target_user_id: bob,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, 409);
+        assert!(
+            svc.list_filter_schemes(alice)
+                .await
+                .expect("alice 仍在")
+                .iter()
+                .any(|s| s.id == conflict_id)
+        );
+
+        // 按部门共享的方案不能转给无部门用户
+        let dept_saved = svc
+            .save_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeSaveDto {
+                    id: None,
+                    page_key: "/system/user".into(),
+                    name: "部门方案".into(),
+                    query: serde_json::json!({"status": "4"}),
+                    shared: Some(true),
+                    share_scope: Some(FilterSchemeShareScope::Department),
+                    include_sub_depts: None,
+                    shared_user_ids: None,
+                    shared_role_ids: None,
+                },
+            )
+            .await
+            .expect("保存部门共享");
+        let dept_scheme_id = dept_saved
+            .iter()
+            .find(|s| s.name == "部门方案")
+            .expect("部门方案")
+            .id
+            .clone();
+        let err = svc
+            .transfer_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeTransferDto {
+                    scheme_id: dept_scheme_id.clone(),
+                    target_user_id: nodept,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, 400);
+
+        // 自定义共享只剩目标本人时，转移后共享对象为空 -> 400
+        let self_only = svc
+            .save_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeSaveDto {
+                    id: None,
+                    page_key: "/system/user".into(),
+                    name: "只剩目标".into(),
+                    query: serde_json::json!({"status": "5"}),
+                    shared: Some(true),
+                    share_scope: Some(FilterSchemeShareScope::Custom),
+                    include_sub_depts: None,
+                    shared_user_ids: Some(vec![bob]),
+                    shared_role_ids: None,
+                },
+            )
+            .await
+            .expect("保存仅目标的自定义共享");
+        let self_only_id = self_only
+            .iter()
+            .find(|s| s.name == "只剩目标")
+            .expect("只剩目标方案")
+            .id
+            .clone();
+        let err = svc
+            .transfer_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeTransferDto {
+                    scheme_id: self_only_id.clone(),
+                    target_user_id: bob,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, 400);
+
+        // 取消分享（UPDATE）与共享方案删除（DELETE）均写审计；私有方案删除不留痕
+        let unshared = svc
+            .save_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeSaveDto {
+                    id: Some(self_only_id.clone()),
+                    page_key: "/system/user".into(),
+                    name: "只剩目标".into(),
+                    query: serde_json::json!({"status": "5"}),
+                    shared: Some(false),
+                    share_scope: None,
+                    include_sub_depts: None,
+                    shared_user_ids: None,
+                    shared_role_ids: None,
+                },
+            )
+            .await
+            .expect("取消分享");
+        assert!(unshared.iter().any(|s| s.id == self_only_id && !s.shared));
+        let unshare_audits = filter_scheme_audit_rows(&db, &self_only_id).await;
+        assert_eq!(unshare_audits.len(), 2);
+        assert_eq!(unshare_audits[1].action, ACTION_UPDATE);
+        let deleted = svc
+            .delete_filter_scheme(alice, 7, "alice", &self_only_id)
+            .await
+            .expect("删除已取消共享方案");
+        assert!(deleted.iter().all(|s| s.id != self_only_id));
+        assert_eq!(
+            filter_scheme_audit_rows(&db, &self_only_id).await.len(),
+            2,
+            "删除未共享方案不额外留痕"
+        );
+
+        // 仍共享的方案删除 -> DELETE 流水
+        let shared_del = svc
+            .save_filter_scheme(
+                alice,
+                7,
+                "alice",
+                FilterSchemeSaveDto {
+                    id: None,
+                    page_key: "/system/user".into(),
+                    name: "待删共享".into(),
+                    query: serde_json::json!({"status": "6"}),
+                    shared: Some(true),
+                    share_scope: Some(FilterSchemeShareScope::Tenant),
+                    include_sub_depts: None,
+                    shared_user_ids: None,
+                    shared_role_ids: None,
+                },
+            )
+            .await
+            .expect("保存待删共享");
+        let shared_del_id = shared_del
+            .iter()
+            .find(|s| s.name == "待删共享")
+            .expect("待删共享方案")
+            .id
+            .clone();
+        svc.delete_filter_scheme(alice, 7, "alice", &shared_del_id)
+            .await
+            .expect("删除共享方案");
+        let del_audits = filter_scheme_audit_rows(&db, &shared_del_id).await;
+        assert_eq!(del_audits.len(), 2);
+        assert_eq!(del_audits[1].action, ACTION_DELETE);
+        assert_eq!(del_audits[1].operator_id, Some(alice));
+        assert!(del_audits[1].after_data.is_none());
     }
 }

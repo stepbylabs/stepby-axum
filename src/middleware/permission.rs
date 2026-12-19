@@ -1122,6 +1122,8 @@ pub(crate) fn is_login_only_path(method: &str, path: &str) -> bool {
             | ("GET", "/system/profile/filter-schemes")
             | ("POST", "/system/profile/filter-schemes")
             | ("GET", "/system/profile/filter-schemes/shared")
+            | ("GET", "/system/profile/filter-schemes/share-options")
+            | ("POST", "/system/profile/filter-schemes/transfer")
             | ("DELETE", "/system/profile/filter-schemes/{schemeId}")
         // ===== 录制快捷命令（仅个人 CRUD 仅登录；execute 走 PERM_ROUTE_TABLE
         //       的 tool:recording:replay——它触发真实回放写操作，必须与直接回放
@@ -2004,6 +2006,19 @@ mod tests {
         assert!(is_login_only_path(
             "DELETE",
             "/system/profile/filter-schemes/{schemeId}"
+        ));
+        // b635：自定义共享目标候选与所有权转移同为本人自助协作操作，仅需登录
+        assert!(is_login_only_path(
+            "GET",
+            "/system/profile/filter-schemes/share-options"
+        ));
+        assert!(is_login_only_path(
+            "POST",
+            "/system/profile/filter-schemes/transfer"
+        ));
+        assert!(!is_login_only_path(
+            "GET",
+            "/system/profile/filter-schemes/transfer"
         ));
         assert!(!is_login_only_path("PUT", "/system/profile/filter-schemes"));
     }

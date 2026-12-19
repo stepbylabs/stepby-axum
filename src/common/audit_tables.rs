@@ -274,7 +274,7 @@ pub const AUDIT_TABLES: &[AuditTable] = &[
     AuditTable {
         table: "sys_user_pref",
         class: Data,
-        why: "用户偏好（主题/语言）：只影响该用户自己的界面，不改变任何访问能力",
+        why: "用户偏好（主题/语言/通知开关）本身只影响本人界面；b635 起共享筛选方案的创建共享/改共享/取消共享/删除/所有权转移在写路径显式写入 sys_audit_change（仅共享治理动作留痕，普通私有偏好与未共享方案不逐次审计）",
         acts: &[],
     },
     AuditTable {
