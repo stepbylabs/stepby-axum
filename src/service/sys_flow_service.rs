@@ -3251,9 +3251,16 @@ impl SysFlowService {
                 i64::try_from(escalate_days).unwrap_or(i64::MAX),
             )
         });
+        // b656：超时提醒/升级都会写流水并向外发站内信；非 Active 租户不扫描（其待办也不得
+        // 占满 batch_limit 饿死活租户）。租户事实读取失败直接上抛（fail-closed）。
+        let tenant_service = crate::service::sys_tenant_service::SysTenantService::new(
+            self.db.clone(),
+            self.store.clone(),
+        );
+        let active_tenant_ids = tenant_service.active_tenant_ids().await?;
         let candidates = self
             .task_repo()
-            .find_timeout_candidates(now, escalate_cutoff, limit)
+            .find_timeout_candidates(now, escalate_cutoff, limit, &active_tenant_ids)
             .await?;
         let mut outcome = FlowScanOutcome::default();
         for task in candidates {
@@ -4652,6 +4659,91 @@ mod tests {
             reload >= 2,
             "审批/加签分支必须在提交后回载任务行（`outcome.task = self.task_by_id(...)`），\
              实际 {reload} 处"
+        );
+    }
+
+    /// b656：超时扫描候选 SQL 层过滤非 Active 租户——缺失租户的超期待办不提醒、不占批次；
+    /// 恢复为平台租户 0（Active）后同一任务立即被正常提醒。使用隔离迁移库 + LocalStore，
+    /// 不依赖 Redis 集成测试夹具。
+    #[tokio::test]
+    async fn b656_timeout_scan_skips_non_active_tenant_until_active() {
+        use crate::entity::sys_flow_task::{ActiveModel, Column, Entity};
+        use sea_orm::{EntityTrait, QueryFilter, Set};
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let content = std::fs::read_to_string("config/config.toml.example")
+            .expect("入库模板 config/config.toml.example 必须存在");
+        let settings: Arc<crate::config::Settings> =
+            Arc::new(toml::from_str(&content).expect("示例配置应可反序列化"));
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let msg_service = SysMsgService::new(db.clone(), settings.clone(), store.clone());
+        let svc = SysFlowService::new(db.clone(), settings, msg_service, store.clone());
+
+        let now = crate::common::datetime::now_naive();
+        let due_at = now - chrono::Duration::hours(1);
+        let row = Entity::insert(ActiveModel {
+            biz_type: Set("b656_timeout".to_string()),
+            biz_id: Set(656001),
+            round_no: Set(1),
+            node_seq: Set(1),
+            node_name: Set(Some("b656 节点".to_string())),
+            assignee_id: Set(1),
+            task_type: Set("single".to_string()),
+            status: Set("pending".to_string()),
+            title: Set(Some("b656 超时测试".to_string())),
+            applicant_id: Set(2),
+            applicant_name: Set(Some("b656".to_string())),
+            due_at: Set(Some(due_at)),
+            weight: Set(1),
+            // 指向不存在的租户 ID ⇒ 运行态判定 fail-closed 为非 Active。
+            tenant_id: Set(999_991),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await
+        .expect("插入超时待办");
+        let task_id = row.last_insert_id;
+
+        let skipped = svc
+            .scan_timeouts_with_redis(store.clone(), 200)
+            .await
+            .expect("扫描非 Active 租户不应失败");
+        assert_eq!(skipped.reminded, 0, "非 Active 租户待办不得产生超时提醒");
+        assert_eq!(skipped.escalated, 0, "非 Active 租户待办不得产生升级提醒");
+        let task = Entity::find()
+            .filter(Column::TaskId.eq(task_id))
+            .one(&db)
+            .await
+            .expect("回查任务")
+            .expect("任务存在");
+        assert!(
+            task.last_reminded_at.is_none(),
+            "非 Active 租户任务不得被写入提醒时间"
+        );
+
+        let mut am: ActiveModel = task.into();
+        am.tenant_id = Set(0);
+        Entity::update(am)
+            .exec(&db)
+            .await
+            .expect("恢复平台租户任务");
+        let active = svc
+            .scan_timeouts_with_redis(store, 200)
+            .await
+            .expect("恢复 Active 后扫描应成功");
+        assert_eq!(active.reminded, 1, "恢复 Active 后同一超时任务应被正常提醒");
+        let task = Entity::find()
+            .filter(Column::TaskId.eq(task_id))
+            .one(&db)
+            .await
+            .expect("回查任务")
+            .expect("任务存在");
+        assert!(
+            task.last_reminded_at.is_some(),
+            "Active 租户任务应写入提醒时间"
         );
     }
 }

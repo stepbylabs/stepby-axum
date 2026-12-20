@@ -700,6 +700,8 @@ pub struct SysWebHookService {
     /// 而不是新开一个结局类。
     http: Option<reqwest::Client>,
     db: DatabaseConnection,
+    /// b656：平台代管/租户人工重试失败回调同样属于租户出站副作用，需要租户运行时门禁。
+    tenant_service: crate::service::sys_tenant_service::SysTenantService,
     /// b232：失败日志重试闸（按 log_id 分片，与报表订阅闸同族）。共享态走 SharedStore 抽象。
     store: Arc<dyn crate::shared_store::SharedStore>,
 }
@@ -724,6 +726,10 @@ impl SysWebHookService {
             log_repo: SysWebHookLogRepository::new(db.clone()),
             event_repo: SysWebhookEventRepository::new(db.clone()),
             http,
+            tenant_service: crate::service::sys_tenant_service::SysTenantService::new(
+                db.clone(),
+                store.clone(),
+            ),
             db,
             store,
         }
@@ -1945,6 +1951,10 @@ impl SysWebHookService {
             log_repo: SysWebHookLogRepository::new(db.clone()),
             event_repo: SysWebhookEventRepository::new(db.clone()),
             http: Some((*http).clone()),
+            tenant_service: crate::service::sys_tenant_service::SysTenantService::new(
+                db.clone(),
+                store.clone(),
+            ),
             db,
             store,
         }
@@ -2152,6 +2162,16 @@ impl SysWebHookService {
             return Err(ServiceError::forbidden(&crate::tr!(
                 "error.common.forbidden"
             )));
+        }
+        // b656：人工重试会真实再发一次 HTTP 出站；目标租户非 Active 时拒绝（与站内消息/
+        // 报表订阅/导出订阅同一口径），平台代管也不能替停用/只读租户触发外发。
+        let mut checked_tenants = std::collections::HashSet::new();
+        for log in &failed {
+            if log.tenant_id != 0 && checked_tenants.insert(log.tenant_id) {
+                self.tenant_service
+                    .ensure_tenant_active(log.tenant_id)
+                    .await?;
+            }
         }
         let mut ok_count = 0usize;
         // b71 三项同点治理（retry_logs 此前为该族唯一遗漏点）：
@@ -3938,5 +3958,58 @@ mod tests {
 
         let array = serde_json::json!([1, 2, 3]);
         assert_eq!(with_event_context("alert.triggered", array.clone()), array);
+    }
+
+    /// b656 真迁移库回归：平台代管人工重试失败 WebHook 记录前必须校验目标租户 Active；
+    /// 非 Active/缺失租户返回 403，且不会尝试出站、也不会追加新的投递记录。
+    #[tokio::test]
+    async fn b656_webhook_retry_rejects_non_active_tenant_before_outbound() {
+        use crate::entity::sys_web_hook_log::{Column as LogCol, Entity as LogEntity};
+        use sea_orm::{ConnectionTrait, PaginatorTrait, QueryFilter};
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let svc = SysWebHookService::new(
+            db.clone(),
+            Arc::new(crate::shared_store::local_store::LocalStore::new(
+                db.clone(),
+            )),
+        );
+        db.execute_unprepared(
+            "INSERT INTO sys_tenant (tenant_id, tenant_code, tenant_name, status, expire_time, \
+             create_by, create_time, update_by, update_time, remark, del_flag) \
+             VALUES (9622, 'b656_h9622', 'b656 停用回调租户', '1', NULL, 'seed', \
+             '2026-12-05 00:00:00', 'seed', '2026-12-05 00:00:00', '', '0')",
+        )
+        .await
+        .expect("插入停用租户");
+        db.execute_unprepared(
+            "INSERT INTO sys_web_hook_log (tenant_id, id, hook_id, hook_name, event_type, \
+             target_url, payload, status, status_code, response, error_msg, cost_ms, source, \
+             create_time) VALUES (9622, 96221, NULL, 'b656-hook', 'user.created', \
+             'http://127.0.0.1:1/b656', '{\"a\":1}', '1', 500, NULL, 'failed', 1, NULL, \
+             '2026-12-05 00:00:00')",
+        )
+        .await
+        .expect("插入失败回调记录");
+        let before = LogEntity::find().count(&db).await.expect("统计回调记录");
+        let err = svc
+            .retry_logs(vec![96221], 0)
+            .await
+            .expect_err("停用租户失败回调不得被平台代管重试");
+        assert_eq!(
+            err.code, 403,
+            "停用租户 WebHook 重试必须 403，实际: {}",
+            err.message
+        );
+        let after = LogEntity::find().count(&db).await.expect("统计回调记录");
+        assert_eq!(after, before, "被拒绝的重试不得产生新的出站记录");
+        let row = LogEntity::find()
+            .filter(LogCol::Id.eq(96221))
+            .one(&db)
+            .await
+            .expect("回查回调记录")
+            .expect("原记录存在");
+        assert_eq!(row.error_msg.as_deref(), Some("failed"));
     }
 }

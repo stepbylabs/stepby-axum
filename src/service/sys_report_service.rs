@@ -470,6 +470,8 @@ pub struct SysReportService {
     logininfor_service: SysLogininforService,
     /// G-16：站内信推送改走统一投递内核（模板渲染 + dispatch + 重试链），不再直插 send_log
     msg_service: crate::service::sys_msg_service::SysMsgService,
+    /// b656：定时/手动订阅推送的租户运行时门禁（停用/宽限只读/缺失均不得生成快照与外发）。
+    tenant_service: crate::service::sys_tenant_service::SysTenantService,
     /// b232：订阅推送跨实例互斥闸（手动 `sub_run` 与定时 `run_due_subscriptions` 共用）。
     /// 共享态走 SharedStore 统一抽象（auto/local/redis 三档），不硬编码 Redis。
     store: Arc<dyn crate::shared_store::SharedStore>,
@@ -514,8 +516,12 @@ impl SysReportService {
             mailer: MailerService::new(config.clone()),
             logininfor_service: SysLogininforService::new(db.clone()),
             msg_service: crate::service::sys_msg_service::SysMsgService::new(
-                db,
+                db.clone(),
                 config.clone(),
+                store.clone(),
+            ),
+            tenant_service: crate::service::sys_tenant_service::SysTenantService::new(
+                db,
                 store.clone(),
             ),
             store,
@@ -1733,7 +1739,30 @@ impl SysReportService {
         let groups = self.sub_repo.find_all_enabled().await?;
         let now = now_naive();
         let mut ran = 0u64;
-        for (_tid, subs) in groups {
+        for (tenant_id, subs) in groups {
+            // b656：定时推送按租户分组先过运行时门禁。非 Active（停用/到期宽限/已删/脏状态）
+            // 整组跳过且不推进 last_run_time；不逐分钟刷 WARN（恢复 Active 后到期仍会补发）。
+            match self.tenant_service.ensure_tenant_active(tenant_id).await {
+                Ok(()) => {}
+                Err(e) if e.code == 403 => {
+                    tracing::debug!(
+                        tenant_id,
+                        subscriptions = subs.len(),
+                        reason = %e.message,
+                        "报表订阅定时推送跳过：租户非 Active"
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        tenant_id,
+                        subscriptions = subs.len(),
+                        error = %e.message,
+                        "报表订阅定时推送跳过：租户运行时状态读取失败（fail-closed）"
+                    );
+                    continue;
+                }
+            }
             for sub in subs {
                 match parse_cron(&sub.cron) {
                     Ok(cron) if is_due(&cron, sub.last_run_time, now, self.tz) => {
@@ -1790,6 +1819,11 @@ impl SysReportService {
         &self,
         sub: &SysReportSubModel,
     ) -> Result<PushSummaryVo, ServiceError> {
+        // b656：闸内再判一次租户 Active——覆盖"定时分组预检通过后租户被停用"的竞态，
+        // 同时让平台代管手动 run_sub_now 与定时路径共用同一门禁（403 明确反馈）。
+        self.tenant_service
+            .ensure_tenant_active(sub.tenant_id)
+            .await?;
         let report = self
             .report_repo
             .find_by_id(sub.report_id)
@@ -3237,5 +3271,124 @@ mod tests {
             .expect("查询报表")
             .expect("报表存在");
         assert_eq!(row.create_by.as_deref(), Some("alice"));
+    }
+
+    /// b656 真迁移库回归：报表订阅定时与平台代管手动触发都必须以租户 Active 为前提。
+    /// 停用/宽限期租户的到期订阅不得生成快照/投递，也不得推进 `last_run_time`；
+    /// 同一轮中 Active 租户照常执行（证明是租户级门禁而不是整轮停摆）。
+    #[tokio::test]
+    async fn b656_report_subscription_gate_skips_non_active_and_keeps_active_running() {
+        use sea_orm::ConnectionTrait;
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let content = std::fs::read_to_string("config/config.toml.example")
+            .expect("入库模板 config/config.toml.example 必须存在");
+        let settings: Settings = toml::from_str(&content).expect("示例配置应可反序列化");
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysReportService::new(db.clone(), Arc::new(settings), store);
+        let now = crate::common::datetime::now_naive();
+        let fmt = |dt: chrono::NaiveDateTime| dt.format("%Y-%m-%d %H:%M:%S").to_string();
+        let future = fmt(now + chrono::Duration::days(30));
+        let grace_exp = fmt(now - chrono::Duration::days(1));
+        for (tid, status, expire) in [
+            (9321, "'1'", "NULL".to_string()),
+            (9322, "'0'", format!("'{grace_exp}'")),
+            (9323, "'0'", format!("'{future}'")),
+        ] {
+            db.execute_unprepared(&format!(
+                "INSERT INTO sys_tenant (tenant_id, tenant_code, tenant_name, status, expire_time, \
+                 create_by, create_time, update_by, update_time, remark, del_flag) \
+                 VALUES ({tid}, 'b656_r{tid}', 'b656 报表租户{tid}', {status}, {expire}, 'seed', \
+                 '2026-12-05 00:00:00', 'seed', '2026-12-05 00:00:00', '', '0')"
+            ))
+            .await
+            .expect("插入测试租户");
+            let rid = tid * 10;
+            let sid = tid * 10 + 1;
+            db.execute_unprepared(&format!(
+                "INSERT INTO sys_report (tenant_id, report_id, report_code, report_name, report_type, \
+                 config, status, remark, create_by, create_time, update_time, del_flag) \
+                 VALUES ({tid}, {rid}, 'b656_rpt_{tid}', 'b656报表{tid}', 'login_stats', \
+                 '{{\"days\":7}}', '0', '', 'seed', '2026-12-05 00:00:00', \
+                 '2026-12-05 00:00:00', '0')"
+            ))
+            .await
+            .expect("插入测试报表");
+            db.execute_unprepared(&format!(
+                "INSERT INTO sys_report_sub (tenant_id, sub_id, report_id, sub_name, cron, \
+                 push_email, receive_email, push_sys_msg, receive_user_ids, status, last_run_time, \
+                 remark, create_by, create_time, update_by, update_time, del_flag) \
+                 VALUES ({tid}, {sid}, {rid}, 'b656订阅{tid}', '0 0 9 * * *', '0', NULL, '0', \
+                 NULL, '0', NULL, '', 'seed', '2026-12-05 00:00:00', 'seed', \
+                 '2026-12-05 00:00:00', '0')"
+            ))
+            .await
+            .expect("插入测试订阅");
+        }
+
+        let ran = svc
+            .run_due_subscriptions()
+            .await
+            .expect("定时订阅扫描不应因非 Active 租户整轮失败");
+        assert_eq!(
+            ran, 1,
+            "一轮中只应执行 Active 租户的到期订阅（停用/宽限租户必须整组跳过）"
+        );
+        let last_run = |sid: i64| {
+            let db = db.clone();
+            async move {
+                use crate::entity::sys_report_sub::{Column, Entity};
+                Entity::find()
+                    .filter(Column::SubId.eq(sid))
+                    .one(&db)
+                    .await
+                    .expect("查询订阅")
+                    .expect("订阅存在")
+                    .last_run_time
+            }
+        };
+        assert_eq!(
+            last_run(93211).await,
+            None,
+            "停用租户订阅不得推进 last_run_time"
+        );
+        assert_eq!(
+            last_run(93221).await,
+            None,
+            "宽限期租户订阅不得推进 last_run_time"
+        );
+        assert!(
+            last_run(93231).await.is_some(),
+            "Active 租户的到期订阅必须照常执行并推进 last_run_time"
+        );
+
+        let disabled_manual = svc
+            .run_sub_now(93211, 0)
+            .await
+            .expect_err("平台代管手动触发停用租户订阅必须拒绝");
+        assert_eq!(
+            disabled_manual.code, 403,
+            "停用租户手动推送必须 fail-closed 403，实际: {}",
+            disabled_manual.message
+        );
+        let grace_manual = svc
+            .run_sub_now(93221, 0)
+            .await
+            .expect_err("平台代管手动触发宽限期租户订阅必须拒绝");
+        assert_eq!(
+            grace_manual.code, 403,
+            "宽限期只读租户手动推送必须 403，实际: {}",
+            grace_manual.message
+        );
+        svc.run_sub_now(93231, 0)
+            .await
+            .expect("Active 租户手动触发应放行");
+        assert_eq!(
+            last_run(93211).await,
+            None,
+            "被拒绝的手动触发不得写 last_run_time"
+        );
     }
 }

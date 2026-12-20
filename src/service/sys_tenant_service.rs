@@ -2537,6 +2537,25 @@ impl SysTenantService {
         }
     }
 
+    /// b656：当前处于 Active 的租户 ID（含平台租户 0）。
+    ///
+    /// 供后台批处理在**候选查询的 SQL 层**排除非 Active 租户：
+    /// - 不能只加载一批后内存过滤：停用租户的积压行会占满 `limit`，活租户永久被饿死；
+    /// - 不能回退成“读不到就不限制”：读租户事实失败一律 `Err` 上抛，由调用方 fail-closed；
+    /// - 判定复用 `project_runtime_state` 唯一状态机（Grace/Disabled/脏状态/软删行均不在列表内）。
+    pub async fn active_tenant_ids(&self) -> Result<Vec<i64>, ServiceError> {
+        let now = now_naive();
+        let mut ids = vec![0];
+        for tenant in self.tenant_repo.find_all_active().await? {
+            if project_runtime_state(tenant.status.as_deref(), tenant.expire_time, now)
+                == TENANT_STATE_ACTIVE
+            {
+                ids.push(tenant.tenant_id);
+            }
+        }
+        Ok(ids)
+    }
+
     /// 读一次租户事实并同步运行时键，返回运行时三态与“停用是否由到期日期导致”的提示分类。
     async fn load_runtime_snapshot(
         &self,
@@ -5403,6 +5422,119 @@ mod tests {
             body(user_handler, "pub async fn import_data(")
                 .contains("ensure_module_update_permission"),
             "同步用户导入覆盖更新必须复用异步导入同一权限判据"
+        );
+    }
+
+    /// b656：后台批处理候选层使用的 Active 租户清单必须与运行时三态同一状态机：
+    /// 只含平台 0 与 Active 租户；Grace/Disabled/超期/脏状态/软删租户一律不进清单，
+    /// 防止停用租户的积压行占满批次配额（内存过滤会饿死活租户）。
+    #[tokio::test]
+    async fn b656_active_tenant_ids_excludes_non_active_tenants() {
+        use sea_orm::ConnectionTrait;
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysTenantService::new(db.clone(), store);
+        let now = crate::common::datetime::now_naive();
+        let fmt = |dt: chrono::NaiveDateTime| dt.format("%Y-%m-%d %H:%M:%S").to_string();
+        let future = fmt(now + chrono::Duration::days(30));
+        let grace_exp = fmt(now - chrono::Duration::days(1));
+        for (id, status, expire, del_flag) in [
+            (9421, "'0'", format!("'{future}'"), "'0'"),
+            (9422, "'0'", format!("'{grace_exp}'"), "'0'"),
+            (9423, "'1'", "NULL".to_string(), "'0'"),
+            (9424, "'0'", "NULL".to_string(), "'2'"),
+            (9425, "'9'", "NULL".to_string(), "'0'"),
+        ] {
+            db.execute_unprepared(&format!(
+                "INSERT INTO sys_tenant (tenant_id, tenant_code, tenant_name, status, expire_time, \
+                 create_by, create_time, update_by, update_time, remark, del_flag) \
+                 VALUES ({id}, 'b656_t{id}', 'b656 租户{id}', {status}, {expire}, 'seed', \
+                 '2026-12-05 00:00:00', 'seed', '2026-12-05 00:00:00', '', {del_flag})"
+            ))
+            .await
+            .expect("插入测试租户");
+        }
+        let ids = svc.active_tenant_ids().await.expect("读取 Active 租户清单");
+        assert!(ids.contains(&0), "平台租户 0 必须恒在 Active 清单内");
+        assert!(ids.contains(&9421), "正常租户必须在 Active 清单内");
+        for inactive in [9422, 9423, 9424, 9425] {
+            assert!(
+                !ids.contains(&inactive),
+                "非 Active 租户 {inactive} 不得进入后台候选清单"
+            );
+        }
+    }
+
+    /// b656 形状锁：后台任务与平台代管旁路的租户运行态门禁不得回退——
+    /// 报表订阅（定时/手动）、sys_job（定时/手动共用执行入口）、消息重试（定时/人工）、
+    /// 流程超时扫描、WebHook 失败重试都必须过同一 `ensure_tenant_active` / `active_tenant_ids` 判据。
+    #[test]
+    fn b656_background_tenant_gates_cover_scheduler_report_msg_flow_webhook() {
+        let body = |src: &str, sig: &str| {
+            crate::common::prod_scan::fn_body(src, sig)
+                .unwrap_or_else(|| panic!("采集失败：找不到函数 {sig}"))
+        };
+        let sched = include_str!("../scheduler/mod.rs");
+        let helper = body(sched, "async fn ensure_job_tenant_active(");
+        assert!(
+            helper.contains("ensure_tenant_active(tenant_id)"),
+            "调度任务租户门禁辅助函数必须调用 ensure_tenant_active(tenant_id)"
+        );
+        let exec = body(sched, "async fn execute_with_logging(");
+        assert!(
+            exec.contains("ensure_job_tenant_active(db, &store, job.tenant_id)"),
+            "execute_with_logging 必须在取锁/执行前统一校验任务所属租户"
+        );
+        let add = body(sched, "pub async fn add_job(");
+        assert!(
+            add.contains("ensure_job_tenant_active(&db, &store, job.tenant_id)"),
+            "cron 触发闭包必须在派发前预检租户状态（非 Active 安静跳过，不刷 WARN）"
+        );
+
+        let report = include_str!("sys_report_service.rs");
+        let due = body(report, "pub async fn run_due_subscriptions(");
+        assert!(
+            due.contains("ensure_tenant_active(tenant_id)"),
+            "报表订阅定时推送必须按租户分组预检运行态"
+        );
+        let locked = body(report, "async fn run_subscription_locked(");
+        assert!(
+            locked.contains("ensure_tenant_active(sub.tenant_id)"),
+            "报表订阅执行体必须再判 Active（覆盖手动平台代管与调度竞态）"
+        );
+
+        let msg = include_str!("sys_msg_service.rs");
+        let pending = body(msg, "pub async fn retry_pending(");
+        assert!(
+            pending.contains("active_tenant_ids()")
+                && pending.contains("find_pending_retry(")
+                && pending.contains("&active_tenant_ids"),
+            "消息定时重试必须在候选查询层按 Active 租户清单过滤"
+        );
+        let msg_manual = body(msg, "pub async fn retry_logs(");
+        assert!(
+            msg_manual.contains("ensure_tenant_active(log.tenant_id)"),
+            "消息人工重试必须校验目标租户 Active"
+        );
+
+        let hook = include_str!("sys_web_hook_service.rs");
+        let hook_manual = body(hook, "pub async fn retry_logs(");
+        assert!(
+            hook_manual.contains("ensure_tenant_active(log.tenant_id)"),
+            "WebHook 失败重试必须校验目标租户 Active"
+        );
+
+        let flow = include_str!("sys_flow_service.rs");
+        let flow_scan = body(flow, "pub async fn scan_timeouts_with_redis(");
+        assert!(
+            flow_scan.contains("active_tenant_ids()")
+                && flow_scan.contains(
+                    "find_timeout_candidates(now, escalate_cutoff, limit, &active_tenant_ids)"
+                ),
+            "流程超时扫描必须在候选查询层按 Active 租户清单过滤"
         );
     }
 }

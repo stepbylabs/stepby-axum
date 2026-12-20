@@ -173,11 +173,14 @@ impl SysMsgSendLogRepository {
         &self,
         limit: u64,
         tenant_scope: Option<i64>,
+        active_tenant_ids: &[i64],
     ) -> Result<Vec<Model>, DbErr> {
         let mut q = SysMsgSendLog::find();
         q = q.filter(Column::Status.eq("2"));
         // retry_count < max_retry_count（跨库兼容写法：使用原样表达式）
         q = q.filter(Expr::col(Column::RetryCount).lt(Expr::col(Column::MaxRetryCount)));
+        // b656：非 Active 租户的出站消息不重试；在 SQL 候选层排除，避免其积压行占满批次饿死活租户。
+        q = q.filter(Column::TenantId.is_in(active_tenant_ids.to_vec()));
         if let Some(tid) = tenant_scope {
             q = q.filter(Column::TenantId.eq(tid));
         }

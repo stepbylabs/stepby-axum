@@ -545,6 +545,7 @@ impl SysFlowTaskRepository {
         now: NaiveDateTime,
         escalate_cutoff: Option<NaiveDateTime>,
         limit: u64,
+        active_tenant_ids: &[i64],
     ) -> Result<Vec<Model>, DbErr> {
         let mut cond = Condition::any().add(Column::LastRemindedAt.is_null());
         if let Some(cutoff) = escalate_cutoff {
@@ -555,6 +556,8 @@ impl SysFlowTaskRepository {
             .filter(Column::DueAt.is_not_null())
             .filter(Column::DueAt.lt(now))
             .filter(cond)
+            // b656：只扫描 Active 租户的待办，非 Active 租户不产生提醒/升级外发，也不占满批次配额。
+            .filter(Column::TenantId.is_in(active_tenant_ids.to_vec()))
             .order_by_asc(Column::DueAt)
             .limit(limit)
             .all(self.base.db())

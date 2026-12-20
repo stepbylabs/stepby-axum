@@ -558,6 +558,8 @@ pub struct SysMsgService {
     mailer: MailerService,
     /// 用户消息偏好 Repository（site 站内信需尊重用户的站内信开关与免打扰）
     pref_repo: SysUserPrefRepository,
+    /// b656：后台重试/人工重试的租户运行态门禁（非 Active 不出站、不重试积压）。
+    tenant_service: crate::service::sys_tenant_service::SysTenantService,
     /// b331：重试写闸的共享态后端。dispatch 是不可回滚的外部投递（短信/邮件），
     /// CAS 认领只挡"同一快照并发"，挡不住"dispatch 在途 + 新快照二次认领"——
     /// 必须按 log_id 加跨实例闸覆盖"认领 → 投递 → 回写"整窗。
@@ -588,7 +590,11 @@ impl SysMsgService {
             send_log_repo: SysMsgSendLogRepository::new(db.clone()),
             alert_rule_repo: SysAlertRuleRepository::new(db.clone()),
             mailer: MailerService::new(config.clone()),
-            pref_repo: SysUserPrefRepository::new(db),
+            pref_repo: SysUserPrefRepository::new(db.clone()),
+            tenant_service: crate::service::sys_tenant_service::SysTenantService::new(
+                db,
+                store.clone(),
+            ),
             store,
         }
     }
@@ -2324,6 +2330,16 @@ impl SysMsgService {
                 "error.common.forbidden"
             )));
         }
+        // b656：人工重试也是出站副作用——平台代管/租户自管都必须以目标租户 Active 为前提
+        // （Grace 只读、Disabled/缺失/脏状态均拒绝，不发送任何邮件/短信）。
+        let mut checked_tenants = std::collections::HashSet::new();
+        for log in &logs {
+            if log.tenant_id != 0 && checked_tenants.insert(log.tenant_id) {
+                self.tenant_service
+                    .ensure_tenant_active(log.tenant_id)
+                    .await?;
+            }
+        }
         self.retry_loaded_logs(logs, RetryPreconditionPolicy::AbortBatch)
             .await
     }
@@ -2827,11 +2843,15 @@ impl SysMsgService {
         batch_limit: u64,
         operator_tid: i64,
     ) -> Result<u64, ServiceError> {
+        // b656：候选查询只取 Active 租户（含平台 0）。租户事实读取失败直接上抛（fail-closed），
+        // 不得把"读不到"退化成"不限制"——否则停用租户的待重试消息照旧在后台发出。
+        let active_tenant_ids = self.tenant_service.active_tenant_ids().await?;
         let pending = self
             .send_log_repo
             .find_pending_retry(
                 batch_limit,
                 crate::common::tenant::tenant_scope(operator_tid),
+                &active_tenant_ids,
             )
             .await?;
         if pending.is_empty() {
@@ -4756,5 +4776,116 @@ mod tests {",
         assert!(zh.contains("template_conflict: 消息模板已被其他操作修改或删除"));
         assert!(en.contains("channel_conflict: The message channel was modified or deleted"));
         assert!(en.contains("template_conflict: The message template was modified or deleted"));
+    }
+
+    /// b656 真迁移库回归：消息重试（后台定时 + 人工点名）都以目标租户 Active 为前提。
+    /// - 停用租户的待重试行不进入候选（不会占满 batch_limit 饿死活租户）；
+    /// - 平台代管人工重试停用租户记录返回 403，且不改写发送记录/不触发投递；
+    /// - Active 租户与平台租户 0 仍正常进入候选。
+    #[tokio::test]
+    async fn b656_msg_retry_gate_excludes_non_active_and_blocks_manual_retry() {
+        use sea_orm::ConnectionTrait;
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let content = std::fs::read_to_string("config/config.toml.example")
+            .expect("入库模板 config/config.toml.example 必须存在");
+        let settings: Settings = toml::from_str(&content).expect("示例配置应可反序列化");
+        let store: Arc<dyn SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysMsgService::new(db.clone(), Arc::new(settings), store);
+        let now = crate::common::datetime::now_naive();
+        let future = (now + chrono::Duration::days(30))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        for (tid, status, expire) in [
+            (9521, "'0'", format!("'{future}'")),
+            (9522, "'1'", "NULL".to_string()),
+        ] {
+            db.execute_unprepared(&format!(
+                "INSERT INTO sys_tenant (tenant_id, tenant_code, tenant_name, status, expire_time, \
+                 create_by, create_time, update_by, update_time, remark, del_flag) \
+                 VALUES ({tid}, 'b656_m{tid}', 'b656 消息租户{tid}', {status}, {expire}, 'seed', \
+                 '2026-12-05 00:00:00', 'seed', '2026-12-05 00:00:00', '', '0')"
+            ))
+            .await
+            .expect("插入测试租户");
+        }
+        let insert_log = |log_id: i64, tenant_id: i64, status: &str| {
+            let sql = format!(
+                "INSERT INTO sys_msg_send_log (tenant_id, log_id, template_code, channel_code, \
+                 to_addr, subject, content, sms_params, status, retry_count, max_retry_count, \
+                 last_error, send_time, remark, create_time) \
+                 VALUES ({tenant_id}, {log_id}, 'b656_tpl', 'email', 'nobody@example.com', \
+                 NULL, NULL, NULL, '{status}', 0, 3, 'previous failure', NULL, NULL, \
+                 '2026-12-05 00:00:00')"
+            );
+            let db = db.clone();
+            async move {
+                use sea_orm::ConnectionTrait;
+                db.execute_unprepared(&sql).await.expect("插入发送记录");
+            }
+        };
+        // 先只放停用租户的待重试行：定时重试不得认领/改写它。
+        insert_log(95222, 9522, "2").await;
+        let retried = svc
+            .retry_pending(10, 0)
+            .await
+            .expect("定时重试扫描不应因停用租户报错");
+        assert_eq!(retried, 0, "停用租户的待重试消息不得被定时重试认领");
+        let disabled_row = sys_msg_send_log_entity(&db, 95222).await;
+        assert_eq!(disabled_row.status.as_deref(), Some("2"));
+        assert_eq!(
+            disabled_row.retry_count,
+            Some(0),
+            "被门禁跳过的行不得消耗重试次数"
+        );
+
+        let manual_err = svc
+            .retry_logs(vec![95222], 0)
+            .await
+            .expect_err("平台代管人工重试停用租户消息必须拒绝");
+        assert_eq!(
+            manual_err.code, 403,
+            "人工重试非 Active 租户必须 403，实际: {}",
+            manual_err.message
+        );
+        let still = sys_msg_send_log_entity(&db, 95222).await;
+        assert_eq!(still.status.as_deref(), Some("2"), "拒绝分支不得改写原记录");
+        assert_eq!(still.retry_count, Some(0));
+
+        insert_log(95221, 9521, "2").await;
+        insert_log(95223, 0, "2").await;
+        let active_ids = svc
+            .tenant_service
+            .active_tenant_ids()
+            .await
+            .expect("读取 Active 租户清单");
+        let repo = SysMsgSendLogRepository::new(db.clone());
+        let pending = repo
+            .find_pending_retry(10, None, &active_ids)
+            .await
+            .expect("候选查询");
+        let ids: Vec<i64> = pending.iter().map(|l| l.log_id).collect();
+        assert!(ids.contains(&95221), "Active 租户待重试行必须在候选内");
+        assert!(ids.contains(&95223), "平台租户 0 待重试行必须在候选内");
+        assert!(
+            !ids.contains(&95222),
+            "停用租户待重试行不得进入 SQL 候选集（防批次饥饿）"
+        );
+    }
+
+    async fn sys_msg_send_log_entity(
+        db: &sea_orm::DatabaseConnection,
+        log_id: i64,
+    ) -> crate::entity::sys_msg_send_log::Model {
+        use crate::entity::sys_msg_send_log::{Column, Entity};
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        Entity::find()
+            .filter(Column::LogId.eq(log_id))
+            .one(db)
+            .await
+            .expect("查询发送记录")
+            .expect("发送记录存在")
     }
 }

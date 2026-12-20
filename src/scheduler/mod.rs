@@ -1498,6 +1498,31 @@ impl JobScheduler {
                     return;
                 }
 
+                // b656：任务执行前的租户运行时门禁（统一入口：定时触发与手动 run_once/run_once_observed）。
+                // 非 Active（停用/到期宽限只读/已删/脏状态）跳过本次执行，不推进任何副作用也不写 job_log；
+                // 恢复 Active 后下一次触发自然继续。读取租户事实失败同样跳过（fail-closed）并留 WARN。
+                match ensure_job_tenant_active(&db, &store, job.tenant_id).await {
+                    Ok(()) => {}
+                    Err(e) if e.code == 403 => {
+                        tracing::debug!(
+                            job_id = job.job_id,
+                            tenant_id = job.tenant_id,
+                            reason = %e.message,
+                            "定时任务跳过：所属租户非 Active"
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            job_id = job.job_id,
+                            tenant_id = job.tenant_id,
+                            error = %e.message,
+                            "定时任务跳过：租户运行时状态读取失败（fail-closed）"
+                        );
+                        return;
+                    }
+                }
+
                 // catch_unwind 捕获 async fn 内部的 panic，防止 panic 影响调度器运行时
                 // 注意：std::panic::catch_unwind 无法捕获 async fn poll 时的 panic，
                 // 必须使用 futures::FutureExt::catch_unwind 对 Future 本身进行捕获
@@ -1954,6 +1979,24 @@ impl Drop for JobLockGuard {
 /// 并发控制：concurrent='1' 时通过原子 check-and-set 跳过重叠执行（P0-6/P0-30）
 /// 超时控制：60 秒
 /// 异常隔离：使用 ExecutingFlagGuard 确保即使 panic 标记也被清除
+/// b656：任务所属租户必须处于 Active（平台租户 0 恒放行）。
+///
+/// 定时触发在闭包内先做一次预检（非 Active 用 DEBUG 跳过，避免每分钟刷 WARN）；
+/// `execute_with_logging` 再做权威判定，统一兜住手动 `run_once`/`run_once_observed`
+/// 与预检后瞬间被停用的竞态。租户事实读取失败 fail-closed 返回 Err。
+async fn ensure_job_tenant_active(
+    db: &DatabaseConnection,
+    store: &Arc<dyn crate::shared_store::SharedStore>,
+    tenant_id: i64,
+) -> Result<(), crate::common::error::ServiceError> {
+    if tenant_id == 0 {
+        return Ok(());
+    }
+    let tenant_service =
+        crate::service::sys_tenant_service::SysTenantService::new(db.clone(), store.clone());
+    tenant_service.ensure_tenant_active(tenant_id).await
+}
+
 async fn execute_with_logging(
     db: &DatabaseConnection,
     store: Arc<dyn crate::shared_store::SharedStore>,
@@ -1961,6 +2004,18 @@ async fn execute_with_logging(
     job: &SysJobModel,
     preacquired: Option<ExecutingFlagGuard>,
 ) -> TaskRunReport {
+    // b656：租户运行态权威门禁（先于分布式锁/并发占位/执行/日志落库）。
+    // 非 Active 返回 failed=true 的 not_run：手动接口如实返回 4xx 原因，定时路径预检已跳过。
+    if let Err(e) = ensure_job_tenant_active(db, &store, job.tenant_id).await {
+        tracing::warn!(
+            job_id = job.job_id,
+            job_name = %job.job_name,
+            tenant_id = job.tenant_id,
+            error = %e.message,
+            "任务未执行：所属租户非 Active 或运行时状态读取失败（fail-closed）"
+        );
+        return TaskRunReport::not_run(&e.message);
+    }
     // 分布式锁：TTL 90 秒（REGRESS-008：原 30s < 任务 60s 超时，锁过期后可重复执行）
     // 多实例部署时，其他实例获取锁失败则跳过本次执行
     // P0-6/30 改进：fencing token（UUID）由 store 实现层生成并封装进 LockHandle，
@@ -4954,5 +5009,87 @@ mod tests {
                 .expect("B renew 不得报存储错误"),
             "A 的陈旧释放不得删掉 B 的锁（fencing CAS 必须生效）"
         );
+    }
+
+    /// b656 真迁移库回归：定时/手动共用的 execute_with_logging 在取锁与执行前校验任务
+    /// 所属租户 Active——停用租户任务不得被调用、不得写 job_log；Active 租户照常执行。
+    #[tokio::test]
+    async fn b656_job_execution_skips_non_active_tenant_and_allows_active() {
+        use sea_orm::ConnectionTrait;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let now = crate::common::datetime::now_naive();
+        let future = (now + chrono::Duration::days(30))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        for (tid, status, expire) in [
+            (9721, "'0'", format!("'{future}'")),
+            (9722, "'1'", "NULL".to_string()),
+        ] {
+            db.execute_unprepared(&format!(
+                "INSERT INTO sys_tenant (tenant_id, tenant_code, tenant_name, status, expire_time, \
+                 create_by, create_time, update_by, update_time, remark, del_flag) \
+                 VALUES ({tid}, 'b656_j{tid}', 'b656 任务租户{tid}', {status}, {expire}, 'seed', \
+                 '2026-12-05 00:00:00', 'seed', '2026-12-05 00:00:00', '', '0')"
+            ))
+            .await
+            .expect("插入测试租户");
+        }
+        let target = "unitTest.scheduler.b656TenantGate";
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_task = calls.clone();
+        registry::register_tenant_neutral_task(
+            target,
+            Arc::new(move || {
+                let calls = calls_for_task.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok("b656-ok".to_string())
+                })
+            }),
+        );
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(LocalStore::new(db.clone()));
+        let executing = Arc::new(std::sync::Mutex::new(HashMap::new()));
+
+        let mut disabled_job = job(9722, "b656-disabled", "0 0 3 * * *", target);
+        disabled_job.tenant_id = 9722;
+        let report =
+            execute_with_logging(&db, store.clone(), &executing, &disabled_job, None).await;
+        assert!(report.failed, "停用租户任务必须返回 not_run(failed=true)");
+        assert!(
+            report.message.contains("任务未执行"),
+            "manual 执行需如实回报未执行原因: {}",
+            report.message
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "停用租户任务函数不得被调用（更不得执行外部副作用）"
+        );
+        let logs = SysJobLogRepository::new(db.clone())
+            .find_by_job_name("b656-disabled", None)
+            .await
+            .expect("查询任务日志");
+        assert!(logs.is_empty(), "被门禁跳过的任务不得写 job_log");
+
+        let mut active_job = job(9724, "b656-active", "0 0 3 * * *", target);
+        active_job.tenant_id = 9721;
+        let report = execute_with_logging(&db, store, &executing, &active_job, None).await;
+        assert!(
+            !report.failed,
+            "Active 租户任务应正常执行: {}",
+            report.message
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let logs = SysJobLogRepository::new(db.clone())
+            .find_by_job_name("b656-active", None)
+            .await
+            .expect("查询任务日志");
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].status.as_deref(), Some("0"));
+        assert_eq!(logs[0].tenant_id, 9721, "任务日志归属必须保持任务租户");
     }
 }
