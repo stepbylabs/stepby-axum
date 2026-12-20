@@ -37,8 +37,8 @@ use crate::common::session_owner::{LegacyOwnerLookup, OwnerVerdict};
 // 绑定/会话解码结局的判定通道（"解不开"不得折成"不是本租户的"；计数 + 首告 + `/metrics`）
 use crate::common::tenant::{
     TENANT_STATE_ACTIVE, TENANT_STATE_DISABLED, TENANT_STATE_GRACE, TENANT_STATUS_DISABLED,
-    TENANT_STATUS_NORMAL, TenantRuntimeState, project_runtime_state, tenant_expire_key,
-    tenant_state_key,
+    TENANT_STATUS_NORMAL, TenantGateChannel, TenantGateDecision, TenantGateReason,
+    TenantRuntimeState, project_runtime_state, tenant_expire_key, tenant_state_key,
 };
 use crate::common::token_binding::{self, Site, Verdict};
 use crate::entity::sys_dept::{self, Column as DeptColumn, Entity as SysDept};
@@ -67,6 +67,7 @@ use crate::entity::sys_user::{
     ActiveModel as SysUserActiveModel, Column as UserColumn, Entity as SysUser,
 };
 use crate::entity::sys_user_role::ActiveModel as SysUserRoleActiveModel;
+use crate::observability::metrics::MetricsRegistry;
 use crate::repository::sys_dept::SysDeptRepository;
 use crate::repository::sys_role::SysRoleRepository;
 use crate::repository::sys_role_menu::SysRoleMenuRepository;
@@ -862,6 +863,23 @@ pub struct TenantStatusDto {
 struct TenantRuntimeSnapshot {
     state: TenantRuntimeState,
     expired_by_date: bool,
+}
+
+/// b657：租户事实探测结果。`state=None` 表示行不存在/已软删（与 Disabled 分开归类，
+/// 供脱敏指标区分 `missing` 与 `disabled`，同时对外错误语义保持原样 403）。
+#[derive(Debug, Clone, Copy)]
+struct TenantRuntimeProbe {
+    state: Option<TenantRuntimeState>,
+    expired_by_date: bool,
+}
+
+/// b657：记录一次脱敏门禁判定（标签全部来自 `common::tenant` 固定枚举）。
+fn record_tenant_gate(
+    channel: TenantGateChannel,
+    decision: TenantGateDecision,
+    reason: TenantGateReason,
+) {
+    MetricsRegistry::global().record_tenant_runtime_gate(channel, decision, reason);
 }
 
 /// 登录态三态判定结果（到期三态：正常 / 宽限期只读 / 停用或超期）
@@ -2537,6 +2555,85 @@ impl SysTenantService {
         }
     }
 
+    /// b657：带脱敏指标观测的运行时三态判定。
+    ///
+    /// - `allow_grace=false`：Grace 记为 `denied_decision`（调用方按只读拒绝处理）；
+    /// - `allow_grace=true`：Grace 记为 `allowed/grace`（读放行类旁路）；
+    /// - 行不存在/已软删 → `denied_decision/missing` + 原 403（fail-closed 不变）；
+    /// - 租户事实读取失败 → `denied_decision/read_error` + 原 Err（fail-closed 不变）。
+    ///
+    /// 返回值形状与 [`Self::resolve_runtime_state`] 一致（Disabled 仍以 `Ok(Disabled)` 返回，
+    /// 由调用方按既有分支拒绝；指标已按门禁判定记录 `denied_decision/disabled`）。
+    pub async fn resolve_runtime_state_observed(
+        &self,
+        channel: TenantGateChannel,
+        denied_decision: TenantGateDecision,
+        allow_grace: bool,
+        tenant_id: i64,
+    ) -> Result<TenantRuntimeState, ServiceError> {
+        let probe = match self.probe_runtime_state(tenant_id).await {
+            Ok(probe) => probe,
+            Err(err) => {
+                record_tenant_gate(channel, denied_decision, TenantGateReason::ReadError);
+                return Err(err);
+            }
+        };
+        match probe.state {
+            None => {
+                record_tenant_gate(channel, denied_decision, TenantGateReason::Missing);
+                Err(ServiceError::forbidden(&crate::tr!(
+                    "error.tenant.disabled"
+                )))
+            }
+            Some(TenantRuntimeState::Active) => {
+                record_tenant_gate(
+                    channel,
+                    TenantGateDecision::Allowed,
+                    TenantGateReason::Active,
+                );
+                Ok(TenantRuntimeState::Active)
+            }
+            Some(TenantRuntimeState::Grace) => {
+                if allow_grace {
+                    record_tenant_gate(
+                        channel,
+                        TenantGateDecision::Allowed,
+                        TenantGateReason::Grace,
+                    );
+                } else {
+                    record_tenant_gate(channel, denied_decision, TenantGateReason::Grace);
+                }
+                Ok(TenantRuntimeState::Grace)
+            }
+            Some(TenantRuntimeState::Disabled) => {
+                record_tenant_gate(channel, denied_decision, TenantGateReason::Disabled);
+                Ok(TenantRuntimeState::Disabled)
+            }
+        }
+    }
+
+    /// b657：带脱敏指标观测的 Active-only 门禁（`ensure_tenant_active` 的可观测同语义入口）。
+    /// 供所有后台通道/手动旁路使用：后台跳过传 `Skipped`，人工/HTTP 拒绝传 `Rejected`。
+    pub async fn ensure_tenant_active_observed(
+        &self,
+        channel: TenantGateChannel,
+        denied_decision: TenantGateDecision,
+        tenant_id: i64,
+    ) -> Result<(), ServiceError> {
+        match self
+            .resolve_runtime_state_observed(channel, denied_decision, false, tenant_id)
+            .await?
+        {
+            TenantRuntimeState::Active => Ok(()),
+            TenantRuntimeState::Grace => Err(ServiceError::forbidden(&crate::tr!(
+                "error.tenant.expired_readonly"
+            ))),
+            TenantRuntimeState::Disabled => Err(ServiceError::forbidden(&crate::tr!(
+                "error.tenant.disabled"
+            ))),
+        }
+    }
+
     /// b656：当前处于 Active 的租户 ID（含平台租户 0）。
     ///
     /// 供后台批处理在**候选查询的 SQL 层**排除非 Active 租户：
@@ -2544,13 +2641,58 @@ impl SysTenantService {
     /// - 不能回退成“读不到就不限制”：读租户事实失败一律 `Err` 上抛，由调用方 fail-closed；
     /// - 判定复用 `project_runtime_state` 唯一状态机（Grace/Disabled/脏状态/软删行均不在列表内）。
     pub async fn active_tenant_ids(&self) -> Result<Vec<i64>, ServiceError> {
+        self.collect_active_tenant_ids(None).await
+    }
+
+    /// b657：带脱敏指标观测的 Active 租户清单（供 SQL 层过滤的后台通道）。
+    ///
+    /// 每个被评估的租户记一条判定：Active → `allowed/active`（含平台租户 0）；
+    /// Grace/Disabled → `skipped/grace|disabled`。候选行在仓储查询已排除软删行
+    /// （`missing` 在这条路径上不是候选，不会虚报跳过）。读取租户事实失败记
+    /// `skipped/read_error` 并原样 `Err`（fail-closed，不回退成不限制）。
+    pub async fn active_tenant_ids_observed(
+        &self,
+        channel: TenantGateChannel,
+    ) -> Result<Vec<i64>, ServiceError> {
+        self.collect_active_tenant_ids(Some(channel)).await
+    }
+
+    async fn collect_active_tenant_ids(
+        &self,
+        channel: Option<TenantGateChannel>,
+    ) -> Result<Vec<i64>, ServiceError> {
         let now = now_naive();
         let mut ids = vec![0];
-        for tenant in self.tenant_repo.find_all_active().await? {
-            if project_runtime_state(tenant.status.as_deref(), tenant.expire_time, now)
-                == TENANT_STATE_ACTIVE
-            {
+        if let Some(ch) = channel {
+            record_tenant_gate(ch, TenantGateDecision::Allowed, TenantGateReason::Active);
+        }
+        let tenants = match self.tenant_repo.find_all_active().await {
+            Ok(rows) => rows,
+            Err(err) => {
+                if let Some(ch) = channel {
+                    record_tenant_gate(
+                        ch,
+                        TenantGateDecision::Skipped,
+                        TenantGateReason::ReadError,
+                    );
+                }
+                return Err(err.into());
+            }
+        };
+        for tenant in tenants {
+            let state = project_runtime_state(tenant.status.as_deref(), tenant.expire_time, now);
+            if state == TENANT_STATE_ACTIVE {
                 ids.push(tenant.tenant_id);
+                if let Some(ch) = channel {
+                    record_tenant_gate(ch, TenantGateDecision::Allowed, TenantGateReason::Active);
+                }
+            } else if let Some(ch) = channel {
+                let reason = if state == TENANT_STATE_GRACE {
+                    TenantGateReason::Grace
+                } else {
+                    TenantGateReason::Disabled
+                };
+                record_tenant_gate(ch, TenantGateDecision::Skipped, reason);
             }
         }
         Ok(ids)
@@ -2561,17 +2703,35 @@ impl SysTenantService {
         &self,
         tenant_id: i64,
     ) -> Result<TenantRuntimeSnapshot, ServiceError> {
+        let probe = self.probe_runtime_state(tenant_id).await?;
+        match probe.state {
+            Some(state) => Ok(TenantRuntimeSnapshot {
+                state,
+                expired_by_date: probe.expired_by_date,
+            }),
+            None => Err(ServiceError::forbidden(&crate::tr!(
+                "error.tenant.disabled"
+            ))),
+        }
+    }
+
+    /// b657：唯一租户事实探测（保留 `missing` 与 `disabled` 区分；同步运行时键行为不变）。
+    async fn probe_runtime_state(
+        &self,
+        tenant_id: i64,
+    ) -> Result<TenantRuntimeProbe, ServiceError> {
         if tenant_id == 0 {
-            return Ok(TenantRuntimeSnapshot {
-                state: TenantRuntimeState::Active,
+            return Ok(TenantRuntimeProbe {
+                state: Some(TenantRuntimeState::Active),
                 expired_by_date: false,
             });
         }
-        let tenant = self
-            .tenant_repo
-            .find_active_by_id(tenant_id)
-            .await?
-            .ok_or_else(|| ServiceError::forbidden(&crate::tr!("error.tenant.disabled")))?;
+        let Some(tenant) = self.tenant_repo.find_active_by_id(tenant_id).await? else {
+            return Ok(TenantRuntimeProbe {
+                state: None,
+                expired_by_date: false,
+            });
+        };
         let status = tenant.status.as_deref();
         let projected = project_runtime_state(status, tenant.expire_time, now_naive());
         self.sync_runtime_keys(tenant_id, status, tenant.expire_time)
@@ -2581,8 +2741,8 @@ impl SysTenantService {
             TENANT_STATE_GRACE => TenantRuntimeState::Grace,
             _ => TenantRuntimeState::Active,
         };
-        Ok(TenantRuntimeSnapshot {
-            state,
+        Ok(TenantRuntimeProbe {
+            state: Some(state),
             expired_by_date: status.is_none() || status == Some(TENANT_STATUS_NORMAL),
         })
     }
@@ -5370,52 +5530,59 @@ mod tests {
         let oauth = include_str!("sys_oauth_service.rs");
         let oauth_cb = body(oauth, "pub async fn oauth_callback");
         assert!(
-            oauth_cb.contains("resolve_runtime_state(provider.tenant_id)"),
-            "OAuth 回调必须校验供应商租户状态"
+            oauth_cb.contains("resolve_runtime_state_observed(")
+                && oauth_cb.contains("TenantGateChannel::OauthCallback")
+                && oauth_cb.contains("TenantGateDecision::Rejected"),
+            "OAuth 回调必须校验供应商租户状态并记录脱敏门禁指标"
         );
         assert!(
-            oauth_cb.contains("ensure_tenant_active(provider.tenant_id)"),
-            "OAuth 自动建号（写）必须要求租户 Active"
+            oauth_cb.contains("ensure_tenant_active_observed(")
+                && oauth_cb.contains("TenantGateChannel::OauthCallback"),
+            "OAuth 自动建号（写）必须要求租户 Active 并记录脱敏门禁指标"
         );
         let scim = include_str!("../handler/scim_handler.rs");
         let scim_check = body(scim, "async fn check_access");
         assert!(
-            scim_check.contains("resolve_runtime_state(tenant_id)"),
-            "SCIM 公开通道必须校验租户运行时状态"
+            scim_check.contains("resolve_runtime_state_observed(")
+                && scim_check.contains("TenantGateChannel::ScimAccess"),
+            "SCIM 公开通道必须校验租户运行时状态并记录脱敏门禁指标"
         );
         let share = include_str!("download_share_service.rs");
         assert!(
             body(share, "pub async fn resolve_public_download")
-                .contains("resolve_runtime_state(owner.tenant_id)"),
-            "公开下载必须校验分享人租户运行时状态"
+                .contains("TenantGateChannel::PublicDownload")
+                && body(share, "pub async fn resolve_public_download")
+                    .contains("resolve_runtime_state_observed("),
+            "公开下载必须校验分享人租户运行时状态并记录脱敏门禁指标"
         );
         let preset = include_str!("export_preset_service.rs");
         let sub_run = body(preset, "async fn run_subscription_for_user(");
         assert!(
-            sub_run.contains("resolve_runtime_state(tenant_id)")
-                && sub_run.contains("ensure_tenant_active(tenant_id)"),
-            "订阅调度/手动运行必须校验租户运行时状态"
+            sub_run.contains("resolve_runtime_state_observed(")
+                && sub_run.contains("ensure_tenant_active_observed(")
+                && sub_run.contains("TenantGateChannel::ExportPreset"),
+            "订阅调度/手动运行必须校验租户运行时状态并记录脱敏门禁指标"
         );
         assert!(
             body(preset, "async fn notify_one_subscription(")
-                .contains("resolve_runtime_state(tenant_id)"),
-            "订阅通知必须校验租户运行时状态"
+                .contains("TenantGateChannel::ExportNotify"),
+            "订阅通知必须校验租户运行时状态并记录脱敏门禁指标"
         );
         assert!(
             body(
                 include_str!("async_import_service.rs"),
                 "async fn execute_job("
             )
-            .contains("ensure_tenant_active(job.tenant_id)"),
-            "异步导入 worker 必须校验租户运行时状态"
+            .contains("TenantGateChannel::AsyncImport"),
+            "异步导入 worker 必须校验租户运行时状态并记录脱敏门禁指标"
         );
         assert!(
             body(
                 include_str!("async_export_service.rs"),
                 "async fn execute_job("
             )
-            .contains("ensure_tenant_active(job.tenant_id)"),
-            "异步导出 worker 必须校验租户运行时状态"
+            .contains("TenantGateChannel::AsyncExport"),
+            "异步导出 worker 必须校验租户运行时状态并记录脱敏门禁指标"
         );
         let user_handler = include_str!("../handler/sys_user_handler.rs");
         assert!(
@@ -5480,61 +5647,306 @@ mod tests {
         let sched = include_str!("../scheduler/mod.rs");
         let helper = body(sched, "async fn ensure_job_tenant_active(");
         assert!(
-            helper.contains("ensure_tenant_active(tenant_id)"),
-            "调度任务租户门禁辅助函数必须调用 ensure_tenant_active(tenant_id)"
+            helper.contains("ensure_tenant_active_observed(")
+                && helper.contains("TenantGateChannel::SchedulerJob"),
+            "调度任务租户门禁辅助函数必须调用带脱敏指标的 ensure_tenant_active_observed"
         );
         let exec = body(sched, "async fn execute_with_logging(");
         assert!(
-            exec.contains("ensure_job_tenant_active(db, &store, job.tenant_id)"),
-            "execute_with_logging 必须在取锁/执行前统一校验任务所属租户"
+            exec.contains("ensure_job_tenant_active(")
+                && exec.contains("TenantGateDecision::Rejected"),
+            "execute_with_logging 必须在取锁/执行前统一校验任务所属租户并记录 Rejected"
         );
         let add = body(sched, "pub async fn add_job(");
         assert!(
-            add.contains("ensure_job_tenant_active(&db, &store, job.tenant_id)"),
-            "cron 触发闭包必须在派发前预检租户状态（非 Active 安静跳过，不刷 WARN）"
+            add.contains("ensure_job_tenant_active(")
+                && add.contains("TenantGateDecision::Skipped"),
+            "cron 触发闭包必须在派发前预检租户状态并记录 Skipped"
         );
 
         let report = include_str!("sys_report_service.rs");
         let due = body(report, "pub async fn run_due_subscriptions(");
         assert!(
-            due.contains("ensure_tenant_active(tenant_id)"),
-            "报表订阅定时推送必须按租户分组预检运行态"
+            due.contains("ensure_tenant_active_observed(")
+                && due.contains("TenantGateChannel::ReportSubscription")
+                && due.contains("TenantGateDecision::Skipped"),
+            "报表订阅定时推送必须按租户分组预检运行态并记录 Skipped"
         );
         let locked = body(report, "async fn run_subscription_locked(");
         assert!(
-            locked.contains("ensure_tenant_active(sub.tenant_id)"),
-            "报表订阅执行体必须再判 Active（覆盖手动平台代管与调度竞态）"
+            locked.contains("ensure_tenant_active_observed(")
+                && locked.contains("TenantGateChannel::ReportSubscription")
+                && locked.contains("TenantGateDecision::Rejected"),
+            "报表订阅执行体必须再判 Active（覆盖手动平台代管与调度竞态）并记录 Rejected"
         );
 
         let msg = include_str!("sys_msg_service.rs");
         let pending = body(msg, "pub async fn retry_pending(");
         assert!(
-            pending.contains("active_tenant_ids()")
+            pending.contains("active_tenant_ids_observed(")
+                && pending.contains("TenantGateChannel::MsgRetry")
                 && pending.contains("find_pending_retry(")
                 && pending.contains("&active_tenant_ids"),
-            "消息定时重试必须在候选查询层按 Active 租户清单过滤"
+            "消息定时重试必须在候选查询层按 Active 租户清单过滤并记录跳过指标"
         );
         let msg_manual = body(msg, "pub async fn retry_logs(");
         assert!(
-            msg_manual.contains("ensure_tenant_active(log.tenant_id)"),
-            "消息人工重试必须校验目标租户 Active"
+            msg_manual.contains("ensure_tenant_active_observed(")
+                && msg_manual.contains("TenantGateChannel::MsgRetry")
+                && msg_manual.contains("TenantGateDecision::Rejected"),
+            "消息人工重试必须校验目标租户 Active 并记录 Rejected"
         );
 
         let hook = include_str!("sys_web_hook_service.rs");
         let hook_manual = body(hook, "pub async fn retry_logs(");
         assert!(
-            hook_manual.contains("ensure_tenant_active(log.tenant_id)"),
-            "WebHook 失败重试必须校验目标租户 Active"
+            hook_manual.contains("ensure_tenant_active_observed(")
+                && hook_manual.contains("TenantGateChannel::WebhookRetry")
+                && hook_manual.contains("TenantGateDecision::Rejected"),
+            "WebHook 失败重试必须校验目标租户 Active 并记录 Rejected"
         );
 
         let flow = include_str!("sys_flow_service.rs");
         let flow_scan = body(flow, "pub async fn scan_timeouts_with_redis(");
         assert!(
-            flow_scan.contains("active_tenant_ids()")
+            flow_scan.contains("active_tenant_ids_observed(")
+                && flow_scan.contains("TenantGateChannel::FlowTimeoutScan")
                 && flow_scan.contains(
                     "find_timeout_candidates(now, escalate_cutoff, limit, &active_tenant_ids)"
                 ),
-            "流程超时扫描必须在候选查询层按 Active 租户清单过滤"
+            "流程超时扫描必须在候选查询层按 Active 租户清单过滤并记录跳过指标"
+        );
+    }
+
+    /// b657：带观测门禁的所有结局（allowed / skipped / rejected + active/grace/disabled/
+    /// missing/read_error）都必须真实写入脱敏计数族，且错误码/状态投影与旧入口完全一致。
+    #[tokio::test]
+    async fn b657_observed_tenant_gates_record_sanitized_metric_outcomes() {
+        use crate::common::tenant::{TenantGateChannel, TenantGateDecision, TenantGateReason};
+        use crate::observability::metrics::MetricsRegistry;
+        use sea_orm::ConnectionTrait;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysTenantService::new(db.clone(), store);
+        let now = crate::common::datetime::now_naive();
+        let fmt = |dt: chrono::NaiveDateTime| dt.format("%Y-%m-%d %H:%M:%S").to_string();
+        let future = fmt(now + chrono::Duration::days(30));
+        let grace_exp = fmt(now - chrono::Duration::days(1));
+        for (id, status, expire, del_flag) in [
+            (9501, "'0'", format!("'{future}'"), "'0'"),
+            (9502, "'0'", format!("'{grace_exp}'"), "'0'"),
+            (9503, "'1'", "NULL".to_string(), "'0'"),
+            (9504, "'0'", "NULL".to_string(), "'2'"),
+        ] {
+            db.execute_unprepared(&format!(
+                "INSERT INTO sys_tenant (tenant_id, tenant_code, tenant_name, status, expire_time, \
+                 create_by, create_time, update_by, update_time, remark, del_flag) \
+                 VALUES ({id}, 'b657_t{id}', 'b657 租户{id}', {status}, {expire}, 'seed', \
+                 '2026-12-05 00:00:00', 'seed', '2026-12-05 00:00:00', '', {del_flag})"
+            ))
+            .await
+            .expect("插入测试租户");
+        }
+        let reg = MetricsRegistry::global();
+
+        let c = |ch, d, r| reg.tenant_gate_count(ch, d, r);
+        let before_active = c(
+            TenantGateChannel::AsyncExport,
+            TenantGateDecision::Allowed,
+            TenantGateReason::Active,
+        );
+        assert!(
+            svc.ensure_tenant_active_observed(
+                TenantGateChannel::AsyncExport,
+                TenantGateDecision::Skipped,
+                9501
+            )
+            .await
+            .is_ok()
+        );
+        assert_eq!(
+            c(
+                TenantGateChannel::AsyncExport,
+                TenantGateDecision::Allowed,
+                TenantGateReason::Active
+            ),
+            before_active + 1,
+            "Active 租户应记 allowed/active"
+        );
+
+        let before_grace = c(
+            TenantGateChannel::AsyncImport,
+            TenantGateDecision::Skipped,
+            TenantGateReason::Grace,
+        );
+        let grace_err = svc
+            .ensure_tenant_active_observed(
+                TenantGateChannel::AsyncImport,
+                TenantGateDecision::Skipped,
+                9502,
+            )
+            .await
+            .expect_err("Grace 租户拒绝后台写");
+        assert_eq!(grace_err.code, 403);
+        assert_eq!(
+            c(
+                TenantGateChannel::AsyncImport,
+                TenantGateDecision::Skipped,
+                TenantGateReason::Grace
+            ),
+            before_grace + 1,
+            "Grace 租户应记 skipped/grace"
+        );
+
+        let before_disabled = c(
+            TenantGateChannel::ExportPreset,
+            TenantGateDecision::Skipped,
+            TenantGateReason::Disabled,
+        );
+        let disabled_err = svc
+            .ensure_tenant_active_observed(
+                TenantGateChannel::ExportPreset,
+                TenantGateDecision::Skipped,
+                9503,
+            )
+            .await
+            .expect_err("Disabled 租户拒绝后台写");
+        assert_eq!(disabled_err.code, 403);
+        assert_eq!(
+            c(
+                TenantGateChannel::ExportPreset,
+                TenantGateDecision::Skipped,
+                TenantGateReason::Disabled
+            ),
+            before_disabled + 1,
+            "Disabled 租户应记 skipped/disabled"
+        );
+
+        let before_missing = c(
+            TenantGateChannel::ExportNotify,
+            TenantGateDecision::Skipped,
+            TenantGateReason::Missing,
+        );
+        let missing_err = svc
+            .ensure_tenant_active_observed(
+                TenantGateChannel::ExportNotify,
+                TenantGateDecision::Skipped,
+                999_998,
+            )
+            .await
+            .expect_err("不存在租户 fail-closed 403");
+        assert_eq!(missing_err.code, 403);
+        assert_eq!(
+            c(
+                TenantGateChannel::ExportNotify,
+                TenantGateDecision::Skipped,
+                TenantGateReason::Missing
+            ),
+            before_missing + 1,
+            "不存在/软删租户应记 skipped/missing（不混入 disabled）"
+        );
+
+        let before_grace_allowed = c(
+            TenantGateChannel::OauthCallback,
+            TenantGateDecision::Allowed,
+            TenantGateReason::Grace,
+        );
+        assert_eq!(
+            svc.resolve_runtime_state_observed(
+                TenantGateChannel::OauthCallback,
+                TenantGateDecision::Rejected,
+                true,
+                9502,
+            )
+            .await
+            .expect("读放行类旁路允许 Grace"),
+            TenantRuntimeState::Grace
+        );
+        assert_eq!(
+            c(
+                TenantGateChannel::OauthCallback,
+                TenantGateDecision::Allowed,
+                TenantGateReason::Grace
+            ),
+            before_grace_allowed + 1,
+            "allow_grace=true 时 Grace 应记 allowed/grace"
+        );
+
+        let before_list_active = c(
+            TenantGateChannel::FlowTimeoutScan,
+            TenantGateDecision::Allowed,
+            TenantGateReason::Active,
+        );
+        let before_list_grace = c(
+            TenantGateChannel::FlowTimeoutScan,
+            TenantGateDecision::Skipped,
+            TenantGateReason::Grace,
+        );
+        let before_list_disabled = c(
+            TenantGateChannel::FlowTimeoutScan,
+            TenantGateDecision::Skipped,
+            TenantGateReason::Disabled,
+        );
+        let ids = svc
+            .active_tenant_ids_observed(TenantGateChannel::FlowTimeoutScan)
+            .await
+            .expect("读取 Active 租户清单");
+        assert!(ids.contains(&0) && ids.contains(&9501));
+        assert!(!ids.contains(&9502) && !ids.contains(&9503) && !ids.contains(&9504));
+        assert_eq!(
+            c(
+                TenantGateChannel::FlowTimeoutScan,
+                TenantGateDecision::Allowed,
+                TenantGateReason::Active
+            ),
+            before_list_active + ids.len() as u64,
+            "清单过滤每个 Active（含平台 0）各记一条 allowed/active"
+        );
+        assert!(
+            c(
+                TenantGateChannel::FlowTimeoutScan,
+                TenantGateDecision::Skipped,
+                TenantGateReason::Grace
+            ) >= before_list_grace + 1,
+            "Grace 租户在清单过滤中记 skipped/grace"
+        );
+        assert!(
+            c(
+                TenantGateChannel::FlowTimeoutScan,
+                TenantGateDecision::Skipped,
+                TenantGateReason::Disabled
+            ) >= before_list_disabled + 1,
+            "Disabled 租户在清单过滤中记 skipped/disabled"
+        );
+
+        // 读取租户事实失败：记 read_error 并原样上抛（fail-closed，不得回退成放行）。
+        let before_read_error = c(
+            TenantGateChannel::ReportSubscription,
+            TenantGateDecision::Skipped,
+            TenantGateReason::ReadError,
+        );
+        db.close().await.expect("关闭测试库连接");
+        assert!(
+            svc.ensure_tenant_active_observed(
+                TenantGateChannel::ReportSubscription,
+                TenantGateDecision::Skipped,
+                9501,
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            c(
+                TenantGateChannel::ReportSubscription,
+                TenantGateDecision::Skipped,
+                TenantGateReason::ReadError
+            ),
+            before_read_error + 1,
+            "租户事实读失败应记 skipped/read_error"
         );
     }
 }

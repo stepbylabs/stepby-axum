@@ -553,7 +553,12 @@ pub async fn resolve_public_download(
     if owner.tenant_id != 0 {
         match state
             .tenant_service
-            .resolve_runtime_state(owner.tenant_id)
+            .resolve_runtime_state_observed(
+                crate::common::tenant::TenantGateChannel::PublicDownload,
+                crate::common::tenant::TenantGateDecision::Rejected,
+                true,
+                owner.tenant_id,
+            )
             .await
         {
             Ok(

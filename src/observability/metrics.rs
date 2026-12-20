@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::common::tenant::{TenantGateChannel, TenantGateDecision, TenantGateReason};
+
 /// 直方图采样桶边界（秒）。默认 `[5ms,10,25,50,100,250,500,1000ms]`。
 pub const DURATION_BUCKETS_S: &[f64] = &[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0];
 
@@ -137,6 +139,12 @@ pub struct MetricsRegistry {
     /// 把"这次请求因为路径在排除清单里所以没录"记进去，会让出站故障率出现
     /// 与自己无关的噪声（AGENTS B.4「口径失真比缺指标更糟」）。
     recording_counters: RwLock<HashMap<(String, String), u64>>,
+    /// b657：租户运行时门禁判定计数（channel, decision, reason）→ 次数。
+    ///
+    /// 三个维度都来自 `common::tenant` 的固定枚举（类型层面禁止租户 id/用户名/
+    /// 错误原文进入标签），与 `outbound_counters` 分开：门禁跳过是**业务保护**，
+    /// 不是出站依赖故障，混入会让 `stepby_outbound_requests_total` 的故障率失真。
+    tenant_gate_counters: RwLock<HashMap<(&'static str, &'static str, &'static str), u64>>,
     /// 告警指标源：最近 5xx 响应时间戳环形缓冲（真实记录点 =
     /// [`MetricsRegistry::record`]，由 monitoring_middleware 每请求调用）。
     ///
@@ -229,6 +237,7 @@ impl Default for MetricsRegistry {
             otlp_exports: RwLock::new(HashMap::new()),
             exemplars: Mutex::new(HashMap::new()),
             recording_counters: RwLock::new(HashMap::new()),
+            tenant_gate_counters: RwLock::new(HashMap::new()),
             outbound_durations: RwLock::new(HashMap::new()),
             recent_5xx: Mutex::new(VecDeque::new()),
             recent_events: Mutex::new(HashMap::new()),
@@ -638,6 +647,70 @@ impl MetricsRegistry {
                     "stepby_credential_verify_duration_seconds_count{{algorithm=\"{}\"}} {}\n",
                     escape_label(algorithm),
                     series.count
+                ));
+            }
+        }
+        s
+    }
+
+    /// b657：记录一次租户运行时门禁判定（脱敏固定枚举标签）。
+    ///
+    /// 与 `record_recording` 同族（独立计数族，不并入出站健康度）。标签值全部来自
+    /// `TenantGateChannel/Decision/Reason::as_str` 的编译期常量，天然不含租户 id、
+    /// 用户名、URL 或错误原文；渲染按元组排序，输出稳定。
+    pub fn record_tenant_runtime_gate(
+        &self,
+        channel: TenantGateChannel,
+        decision: TenantGateDecision,
+        reason: TenantGateReason,
+    ) {
+        let mut counters = match self.tenant_gate_counters.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *counters
+            .entry((channel.as_str(), decision.as_str(), reason.as_str()))
+            .or_insert(0) += 1;
+    }
+
+    /// b657：读取某个固定标签组合的累计值（测试与运维诊断用；标签为枚举，无基数面）。
+    pub fn tenant_gate_count(
+        &self,
+        channel: TenantGateChannel,
+        decision: TenantGateDecision,
+        reason: TenantGateReason,
+    ) -> u64 {
+        let counters = match self.tenant_gate_counters.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        counters
+            .get(&(channel.as_str(), decision.as_str(), reason.as_str()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// b657：渲染租户运行时门禁判定指标（Prometheus 文本格式）。
+    fn render_tenant_gate_prometheus(&self) -> String {
+        let mut s = String::new();
+        let counters = match self.tenant_gate_counters.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        s.push_str(
+            "# HELP stepby_tenant_runtime_gate_decisions_total 租户运行时门禁判定次数（channel,decision,reason；脱敏固定枚举）\n",
+        );
+        s.push_str("# TYPE stepby_tenant_runtime_gate_decisions_total counter\n");
+        let mut keys: Vec<&(&'static str, &'static str, &'static str)> = counters.keys().collect();
+        keys.sort();
+        for key in keys {
+            if let Some(c) = counters.get(key) {
+                s.push_str(&format!(
+                    "stepby_tenant_runtime_gate_decisions_total{{channel=\"{}\",decision=\"{}\",reason=\"{}\"}} {}\n",
+                    escape_label(key.0),
+                    escape_label(key.1),
+                    escape_label(key.2),
+                    c
                 ));
             }
         }
@@ -1219,6 +1292,8 @@ impl MetricsRegistry {
         s.push_str(&self.render_job_prometheus());
         // b72：出站依赖 / 后台任务指标（AGENTS #4 组件级内建）
         s.push_str(&self.render_outbound_prometheus());
+        // b657：租户运行时门禁判定（独立计数族，不与出站健康度混口径）
+        s.push_str(&self.render_tenant_gate_prometheus());
         // b646：OTLP 导出器自身批次计数（ok/error/dropped）
         s.push_str(&self.render_otlp_prometheus());
         // b648：HTTPS 强约束拒绝累计数（安全告警与看板共用）
@@ -1511,5 +1586,90 @@ mod tests {
         assert_eq!(s.count, 1);
         assert!(s.buckets[DURATION_BUCKETS_S.len() - 1] >= 1);
         assert_eq!(s.sum_secs, 0.05);
+    }
+
+    /// b657：租户运行时门禁指标按固定枚举输出、独立成族，且不污染出站健康度。
+    #[test]
+    fn b657_tenant_gate_metrics_are_sanitized_and_rendered() {
+        let reg = test_instance();
+        reg.record_tenant_runtime_gate(
+            TenantGateChannel::SchedulerJob,
+            TenantGateDecision::Skipped,
+            TenantGateReason::Grace,
+        );
+        reg.record_tenant_runtime_gate(
+            TenantGateChannel::SchedulerJob,
+            TenantGateDecision::Skipped,
+            TenantGateReason::Grace,
+        );
+        reg.record_tenant_runtime_gate(
+            TenantGateChannel::WebhookRetry,
+            TenantGateDecision::Rejected,
+            TenantGateReason::Disabled,
+        );
+        reg.record_tenant_runtime_gate(
+            TenantGateChannel::ReportSubscription,
+            TenantGateDecision::Allowed,
+            TenantGateReason::Active,
+        );
+        assert_eq!(
+            reg.tenant_gate_count(
+                TenantGateChannel::SchedulerJob,
+                TenantGateDecision::Skipped,
+                TenantGateReason::Grace
+            ),
+            2
+        );
+        let text = reg.render_prometheus();
+        assert!(text.contains("# HELP stepby_tenant_runtime_gate_decisions_total"));
+        assert!(text.contains("# TYPE stepby_tenant_runtime_gate_decisions_total counter"));
+        assert!(text.contains(
+            "stepby_tenant_runtime_gate_decisions_total{channel=\"scheduler_job\",decision=\"skipped\",reason=\"grace\"} 2"
+        ));
+        assert!(text.contains(
+            "stepby_tenant_runtime_gate_decisions_total{channel=\"webhook_retry\",decision=\"rejected\",reason=\"disabled\"} 1"
+        ));
+        assert!(text.contains(
+            "stepby_tenant_runtime_gate_decisions_total{channel=\"report_subscription\",decision=\"allowed\",reason=\"active\"} 1"
+        ));
+        // 门禁保护不是出站故障：不得写进 outbound 族。
+        assert!(!text.contains("stepby_outbound_requests_total{component=\"webhook_retry\""));
+        // 枚举标签只来自固定常量，不含租户 id / 邮箱 / 错误原文。
+        let families: Vec<&str> = TenantGateChannel::ALL.iter().map(|c| c.as_str()).collect();
+        assert_eq!(families.len(), 12);
+        let mut dedup = families.clone();
+        dedup.sort_unstable();
+        dedup.dedup();
+        assert_eq!(
+            dedup.len(),
+            families.len(),
+            "channel 标签值必须一一对应且唯一"
+        );
+        for value in families {
+            assert!(
+                value.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "标签必须是小写蛇形固定白名单: {value}"
+            );
+        }
+        for d in [
+            TenantGateDecision::Allowed,
+            TenantGateDecision::Skipped,
+            TenantGateDecision::Rejected,
+        ] {
+            assert!(d.as_str().chars().all(|c| c.is_ascii_lowercase()));
+        }
+        for r in [
+            TenantGateReason::Active,
+            TenantGateReason::Grace,
+            TenantGateReason::Disabled,
+            TenantGateReason::Missing,
+            TenantGateReason::ReadError,
+        ] {
+            assert!(
+                r.as_str()
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c == '_')
+            );
+        }
     }
 }

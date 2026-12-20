@@ -849,7 +849,11 @@ async fn execute_job(
     if job.tenant_id != 0 {
         state
             .tenant_service
-            .ensure_tenant_active(job.tenant_id)
+            .ensure_tenant_active_observed(
+                crate::common::tenant::TenantGateChannel::AsyncImport,
+                crate::common::tenant::TenantGateDecision::Skipped,
+                job.tenant_id,
+            )
             .await?;
     }
 

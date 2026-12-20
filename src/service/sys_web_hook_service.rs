@@ -2167,9 +2167,13 @@ impl SysWebHookService {
         // 报表订阅/导出订阅同一口径），平台代管也不能替停用/只读租户触发外发。
         let mut checked_tenants = std::collections::HashSet::new();
         for log in &failed {
-            if log.tenant_id != 0 && checked_tenants.insert(log.tenant_id) {
+            if checked_tenants.insert(log.tenant_id) {
                 self.tenant_service
-                    .ensure_tenant_active(log.tenant_id)
+                    .ensure_tenant_active_observed(
+                        crate::common::tenant::TenantGateChannel::WebhookRetry,
+                        crate::common::tenant::TenantGateDecision::Rejected,
+                        log.tenant_id,
+                    )
                     .await?;
             }
         }

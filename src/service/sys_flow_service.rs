@@ -3257,7 +3257,9 @@ impl SysFlowService {
             self.db.clone(),
             self.store.clone(),
         );
-        let active_tenant_ids = tenant_service.active_tenant_ids().await?;
+        let active_tenant_ids = tenant_service
+            .active_tenant_ids_observed(crate::common::tenant::TenantGateChannel::FlowTimeoutScan)
+            .await?;
         let candidates = self
             .task_repo()
             .find_timeout_candidates(now, escalate_cutoff, limit, &active_tenant_ids)

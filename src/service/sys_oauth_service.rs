@@ -1317,7 +1317,12 @@ impl SysOauthService {
         if provider.tenant_id != 0 {
             match self
                 .tenant_service
-                .resolve_runtime_state(provider.tenant_id)
+                .resolve_runtime_state_observed(
+                    crate::common::tenant::TenantGateChannel::OauthCallback,
+                    crate::common::tenant::TenantGateDecision::Rejected,
+                    true,
+                    provider.tenant_id,
+                )
                 .await
             {
                 Ok(
@@ -1397,7 +1402,11 @@ impl SysOauthService {
             // b655：自动建号是写操作，宽限期只读与停用/到期租户一律拒绝（与租户写门禁同口径）。
             if provider.tenant_id != 0 {
                 self.tenant_service
-                    .ensure_tenant_active(provider.tenant_id)
+                    .ensure_tenant_active_observed(
+                        crate::common::tenant::TenantGateChannel::OauthCallback,
+                        crate::common::tenant::TenantGateDecision::Rejected,
+                        provider.tenant_id,
+                    )
                     .await?;
             }
             // 未绑定 + 自动创建 → 创建账号并绑定

@@ -1501,7 +1501,14 @@ impl JobScheduler {
                 // b656：任务执行前的租户运行时门禁（统一入口：定时触发与手动 run_once/run_once_observed）。
                 // 非 Active（停用/到期宽限只读/已删/脏状态）跳过本次执行，不推进任何副作用也不写 job_log；
                 // 恢复 Active 后下一次触发自然继续。读取租户事实失败同样跳过（fail-closed）并留 WARN。
-                match ensure_job_tenant_active(&db, &store, job.tenant_id).await {
+                match ensure_job_tenant_active(
+                    &db,
+                    &store,
+                    job.tenant_id,
+                    crate::common::tenant::TenantGateDecision::Skipped,
+                )
+                .await
+                {
                     Ok(()) => {}
                     Err(e) if e.code == 403 => {
                         tracing::debug!(
@@ -1988,13 +1995,18 @@ async fn ensure_job_tenant_active(
     db: &DatabaseConnection,
     store: &Arc<dyn crate::shared_store::SharedStore>,
     tenant_id: i64,
+    denied_decision: crate::common::tenant::TenantGateDecision,
 ) -> Result<(), crate::common::error::ServiceError> {
-    if tenant_id == 0 {
-        return Ok(());
-    }
     let tenant_service =
         crate::service::sys_tenant_service::SysTenantService::new(db.clone(), store.clone());
-    tenant_service.ensure_tenant_active(tenant_id).await
+    // b657：带脱敏指标观测的门禁（定时预检 Skipped / 权威执行入口 Rejected）。
+    tenant_service
+        .ensure_tenant_active_observed(
+            crate::common::tenant::TenantGateChannel::SchedulerJob,
+            denied_decision,
+            tenant_id,
+        )
+        .await
 }
 
 async fn execute_with_logging(
@@ -2006,7 +2018,14 @@ async fn execute_with_logging(
 ) -> TaskRunReport {
     // b656：租户运行态权威门禁（先于分布式锁/并发占位/执行/日志落库）。
     // 非 Active 返回 failed=true 的 not_run：手动接口如实返回 4xx 原因，定时路径预检已跳过。
-    if let Err(e) = ensure_job_tenant_active(db, &store, job.tenant_id).await {
+    if let Err(e) = ensure_job_tenant_active(
+        db,
+        &store,
+        job.tenant_id,
+        crate::common::tenant::TenantGateDecision::Rejected,
+    )
+    .await
+    {
         tracing::warn!(
             job_id = job.job_id,
             job_name = %job.job_name,

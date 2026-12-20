@@ -890,7 +890,16 @@ async fn run_subscription_for_user(
                 // b655：调度器不经 HTTP 鉴权，必须在此补租户运行时门禁——停用/到期（含宽限期
                 // 只读）租户不再自动建导出任务；不写 lastRunAt，恢复后下一轮到点继续执行。
                 if tenant_id != 0 {
-                    match state.tenant_service.resolve_runtime_state(tenant_id).await {
+                    match state
+                        .tenant_service
+                        .resolve_runtime_state_observed(
+                            crate::common::tenant::TenantGateChannel::ExportPreset,
+                            crate::common::tenant::TenantGateDecision::Skipped,
+                            false,
+                            tenant_id,
+                        )
+                        .await
+                    {
                         Ok(crate::common::tenant::TenantRuntimeState::Active) => {}
                         Ok(
                             crate::common::tenant::TenantRuntimeState::Grace
@@ -902,7 +911,14 @@ async fn run_subscription_for_user(
                 }
             } else if tenant_id != 0 {
                 // 手动运行虽经 HTTP 鉴权，但服务层被内部调用时也需同一门禁（单一事实源）。
-                state.tenant_service.ensure_tenant_active(tenant_id).await?;
+                state
+                    .tenant_service
+                    .ensure_tenant_active_observed(
+                        crate::common::tenant::TenantGateChannel::ExportPreset,
+                        crate::common::tenant::TenantGateDecision::Rejected,
+                        tenant_id,
+                    )
+                    .await?;
             }
 
             let now = now_ms();
@@ -1058,7 +1074,16 @@ async fn notify_one_subscription(
             let blocked_reason = if tenant_id == 0 {
                 None
             } else {
-                match state.tenant_service.resolve_runtime_state(tenant_id).await {
+                match state
+                    .tenant_service
+                    .resolve_runtime_state_observed(
+                        crate::common::tenant::TenantGateChannel::ExportNotify,
+                        crate::common::tenant::TenantGateDecision::Skipped,
+                        false,
+                        tenant_id,
+                    )
+                    .await
+                {
                     Ok(crate::common::tenant::TenantRuntimeState::Active) => None,
                     Ok(crate::common::tenant::TenantRuntimeState::Grace) => Some(
                         crate::common::i18n::pick(

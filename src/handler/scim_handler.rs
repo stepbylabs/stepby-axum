@@ -46,7 +46,16 @@ async fn check_access(state: &AppState, headers: &HeaderMap) -> Result<(), Respo
     // 目标租户停用/到期（含宽限期只读）时拒绝全部 SCIM 请求，避免继续建/改/停用用户与组。
     let tenant_id = state.config.scim.tenant_id;
     if tenant_id != 0 {
-        match state.tenant_service.resolve_runtime_state(tenant_id).await {
+        match state
+            .tenant_service
+            .resolve_runtime_state_observed(
+                crate::common::tenant::TenantGateChannel::ScimAccess,
+                crate::common::tenant::TenantGateDecision::Rejected,
+                true,
+                tenant_id,
+            )
+            .await
+        {
             Ok(crate::common::tenant::TenantRuntimeState::Active) => {}
             Ok(
                 crate::common::tenant::TenantRuntimeState::Grace

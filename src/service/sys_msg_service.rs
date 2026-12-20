@@ -2334,9 +2334,13 @@ impl SysMsgService {
         // （Grace 只读、Disabled/缺失/脏状态均拒绝，不发送任何邮件/短信）。
         let mut checked_tenants = std::collections::HashSet::new();
         for log in &logs {
-            if log.tenant_id != 0 && checked_tenants.insert(log.tenant_id) {
+            if checked_tenants.insert(log.tenant_id) {
                 self.tenant_service
-                    .ensure_tenant_active(log.tenant_id)
+                    .ensure_tenant_active_observed(
+                        crate::common::tenant::TenantGateChannel::MsgRetry,
+                        crate::common::tenant::TenantGateDecision::Rejected,
+                        log.tenant_id,
+                    )
                     .await?;
             }
         }
@@ -2845,7 +2849,10 @@ impl SysMsgService {
     ) -> Result<u64, ServiceError> {
         // b656：候选查询只取 Active 租户（含平台 0）。租户事实读取失败直接上抛（fail-closed），
         // 不得把"读不到"退化成"不限制"——否则停用租户的待重试消息照旧在后台发出。
-        let active_tenant_ids = self.tenant_service.active_tenant_ids().await?;
+        let active_tenant_ids = self
+            .tenant_service
+            .active_tenant_ids_observed(crate::common::tenant::TenantGateChannel::MsgRetry)
+            .await?;
         let pending = self
             .send_log_repo
             .find_pending_retry(

@@ -71,6 +71,117 @@ pub enum TenantRuntimeState {
     Disabled,
 }
 
+/// b657：租户运行时门禁判定所在的**通道**（指标标签白名单）。
+///
+/// 用枚举而不是字符串传参，是为了让「租户 id / 用户名 / 错误原文进标签」在类型层面
+/// 不可能发生（Prometheus 标签一旦带上租户 id，基数随租户数增长，且把内部 id 暴露在
+/// `/metrics` 面；错误原文更会把可变文本变成无限系列）。新增通道必须在此显式加一支，
+/// 由 `exhaustive` 的 `as_str` 映射保证标签值与枚举同步。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TenantGateChannel {
+    /// 报表订阅定时/手动执行
+    ReportSubscription,
+    /// sys_job 定时触发/手动执行
+    SchedulerJob,
+    /// 消息发送记录定时/人工重试
+    MsgRetry,
+    /// 流程超时扫描
+    FlowTimeoutScan,
+    /// WebHook 失败日志人工重试
+    WebhookRetry,
+    /// 异步导出后台 worker
+    AsyncExport,
+    /// 异步导入后台 worker
+    AsyncImport,
+    /// 导出订阅定时/手动运行
+    ExportPreset,
+    /// 导出订阅结果通知投递
+    ExportNotify,
+    /// OAuth 回调/自动建号
+    OauthCallback,
+    /// SCIM 服务器间通道
+    ScimAccess,
+    /// 公开分享下载
+    PublicDownload,
+}
+
+impl TenantGateChannel {
+    pub const ALL: &'static [TenantGateChannel] = &[
+        Self::ReportSubscription,
+        Self::SchedulerJob,
+        Self::MsgRetry,
+        Self::FlowTimeoutScan,
+        Self::WebhookRetry,
+        Self::AsyncExport,
+        Self::AsyncImport,
+        Self::ExportPreset,
+        Self::ExportNotify,
+        Self::OauthCallback,
+        Self::ScimAccess,
+        Self::PublicDownload,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReportSubscription => "report_subscription",
+            Self::SchedulerJob => "scheduler_job",
+            Self::MsgRetry => "msg_retry",
+            Self::FlowTimeoutScan => "flow_timeout_scan",
+            Self::WebhookRetry => "webhook_retry",
+            Self::AsyncExport => "async_export",
+            Self::AsyncImport => "async_import",
+            Self::ExportPreset => "export_preset",
+            Self::ExportNotify => "export_notify",
+            Self::OauthCallback => "oauth_callback",
+            Self::ScimAccess => "scim_access",
+            Self::PublicDownload => "public_download",
+        }
+    }
+}
+
+/// b657：门禁判定（指标标签白名单）：
+/// `allowed` 放行 / `skipped` 后台通道跳过 / `rejected` 人工或 HTTP 旁路拒绝。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TenantGateDecision {
+    Allowed,
+    Skipped,
+    Rejected,
+}
+
+impl TenantGateDecision {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed",
+            Self::Skipped => "skipped",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+/// b657：判定原因（固定枚举，脱敏；不携带租户状态原文/错误消息）。
+/// `active` 正常 / `grace` 宽限期只读 / `disabled` 停用或脏状态 /
+/// `missing` 行不存在或已软删 / `read_error` 租户事实读取失败（fail-closed）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TenantGateReason {
+    Active,
+    Grace,
+    Disabled,
+    Missing,
+    ReadError,
+}
+
+impl TenantGateReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Grace => "grace",
+            Self::Disabled => "disabled",
+            Self::Missing => "missing",
+            Self::ReadError => "read_error",
+        }
+    }
+}
+
 /// 求值租户运行时状态（纯函数，便于单测；键缺失时视为 Active——
 /// 事实源仍是库表，登录闸门与任何租户变更都会重写这两个键）。
 ///

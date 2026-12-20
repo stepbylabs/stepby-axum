@@ -780,6 +780,134 @@ mod tests {
         assert_eq!(res.unwrap_err().code, 400, "地址解析失败应返回 400");
     }
 
+    /// b657：本地 SMTP 收件桩——验证真实 SMTP 协议投递（EHLO/MAIL/RCPT/DATA/QUIT）、
+    /// 正文送达与 RCPT 拒绝时的失败边界（失败必须返回 Err，不得伪装成功）。
+    #[tokio::test]
+    async fn b657_local_smtp_listener_receives_mail_and_rejects_failure_boundary() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        async fn run_stub(
+            listener: tokio::net::TcpListener,
+            reject_rcpt: bool,
+        ) -> (String, String) {
+            let (stream, _) = listener.accept().await.expect("接受 SMTP 连接");
+            let (read_half, mut write_half) = tokio::io::split(stream);
+            let mut reader = BufReader::new(read_half);
+            write_half
+                .write_all(b"220 localhost ESMTP b657-stub\r\n")
+                .await
+                .unwrap();
+            let mut transcript = String::new();
+            let mut data = String::new();
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                transcript.push_str(&line);
+                let upper = line.trim().to_ascii_uppercase();
+                if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                    write_half
+                        .write_all(b"250-localhost\r\n250 OK\r\n")
+                        .await
+                        .unwrap();
+                } else if upper.starts_with("MAIL FROM") {
+                    write_half.write_all(b"250 OK\r\n").await.unwrap();
+                } else if upper.starts_with("RCPT TO") {
+                    if reject_rcpt {
+                        write_half
+                            .write_all(b"550 5.1.1 mailbox unavailable\r\n")
+                            .await
+                            .unwrap();
+                    } else {
+                        write_half.write_all(b"250 OK\r\n").await.unwrap();
+                    }
+                } else if upper.starts_with("DATA") {
+                    write_half
+                        .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                        .await
+                        .unwrap();
+                    loop {
+                        let mut dl = String::new();
+                        let dn = reader.read_line(&mut dl).await.unwrap();
+                        if dn == 0 || dl.trim_end_matches(['\r', '\n']) == "." {
+                            break;
+                        }
+                        data.push_str(&dl);
+                    }
+                    write_half.write_all(b"250 OK queued\r\n").await.unwrap();
+                } else if upper.starts_with("QUIT") {
+                    write_half.write_all(b"221 Bye\r\n").await.unwrap();
+                    break;
+                } else if upper.starts_with("RSET") || upper.starts_with("NOOP") {
+                    write_half.write_all(b"250 OK\r\n").await.unwrap();
+                } else {
+                    write_half.write_all(b"250 OK\r\n").await.unwrap();
+                }
+            }
+            (transcript, data)
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(run_stub(listener, false));
+        let transporter = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1")
+            .port(port)
+            .build();
+        let svc = MailerService {
+            transporter: Some(transporter),
+            from_email: "noreply@example.com".to_string(),
+            from_name: "Stepby".to_string(),
+            enabled: true,
+        };
+        svc.send_text("b657@example.com", "b657 local subject", "b657-local-body")
+            .await
+            .expect("本地 SMTP 桩应接收成功");
+        let (transcript, data) = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("SMTP 桩超时")
+            .expect("SMTP 桩任务");
+        assert!(transcript.to_ascii_uppercase().contains("RCPT TO"));
+        let normalized = data.replace("=\r\n", "").replace("=\n", "");
+        assert!(
+            normalized.contains("b657-local-body"),
+            "DATA 段必须收到真实 HTML 正文，实际:\n{data}"
+        );
+        assert!(
+            data.contains("b657 local subject"),
+            "邮件必须带 Subject 头，实际:\n{data}"
+        );
+
+        // 失败边界：RCPT 被拒（550）时 send 必须返回 Err，不得伪装成功。
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let server2 = tokio::spawn(run_stub(listener2, true));
+        let transporter2 = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1")
+            .port(port2)
+            .build();
+        let svc2 = MailerService {
+            transporter: Some(transporter2),
+            from_email: "noreply@example.com".to_string(),
+            from_name: "Stepby".to_string(),
+            enabled: true,
+        };
+        let err = svc2
+            .send("fail@example.com", "b657 reject", "<p>b657</p>")
+            .await
+            .expect_err("RCPT 550 必须导致投递失败");
+        assert_eq!(
+            err.code, 500,
+            "SMTP 投递失败走统一内部错误码，实际 {}",
+            err.code
+        );
+        let (transcript2, _) = tokio::time::timeout(std::time::Duration::from_secs(5), server2)
+            .await
+            .expect("SMTP 失败桩超时")
+            .expect("SMTP 失败桩任务");
+        assert!(transcript2.to_ascii_uppercase().contains("RCPT TO"));
+    }
+
     #[tokio::test]
     async fn test_send_unreachable_smtp_times_out() {
         // P1 修复核心：慢/不可达 SMTP 必须在 MAIL_SEND_TIMEOUT 内返回 Err，而非无限挂起

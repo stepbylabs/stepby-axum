@@ -1742,7 +1742,15 @@ impl SysReportService {
         for (tenant_id, subs) in groups {
             // b656：定时推送按租户分组先过运行时门禁。非 Active（停用/到期宽限/已删/脏状态）
             // 整组跳过且不推进 last_run_time；不逐分钟刷 WARN（恢复 Active 后到期仍会补发）。
-            match self.tenant_service.ensure_tenant_active(tenant_id).await {
+            match self
+                .tenant_service
+                .ensure_tenant_active_observed(
+                    crate::common::tenant::TenantGateChannel::ReportSubscription,
+                    crate::common::tenant::TenantGateDecision::Skipped,
+                    tenant_id,
+                )
+                .await
+            {
                 Ok(()) => {}
                 Err(e) if e.code == 403 => {
                     tracing::debug!(
@@ -1822,7 +1830,11 @@ impl SysReportService {
         // b656：闸内再判一次租户 Active——覆盖"定时分组预检通过后租户被停用"的竞态，
         // 同时让平台代管手动 run_sub_now 与定时路径共用同一门禁（403 明确反馈）。
         self.tenant_service
-            .ensure_tenant_active(sub.tenant_id)
+            .ensure_tenant_active_observed(
+                crate::common::tenant::TenantGateChannel::ReportSubscription,
+                crate::common::tenant::TenantGateDecision::Rejected,
+                sub.tenant_id,
+            )
             .await?;
         let report = self
             .report_repo
