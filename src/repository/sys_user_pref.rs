@@ -88,12 +88,15 @@ impl SysUserPrefRepository {
             .await
     }
 
-    /// b633：批量查询同租户存活用户的所属部门（只投影 user_id / dept_id）。
+    /// b633：批量查询同租户**启用且存活**用户的所属部门（只投影 user_id / dept_id）。
     ///
-    /// 共享筛选方案需要按「本部门」过滤并剔除已软删/不存在的分享人；调用方只传候选
-    /// user_id（通常 ≤ 少量共享者），此查询一次批量取回，避免逐用户 N+1 查询。
-    /// 存活口径复用 `common::alive::user_alive_condition()`（NULL 视为存活）。
-    /// 返回映射中「存在键且值为 None」表示存活但未分配部门；键缺失表示非本租户/不存在/已删除。
+    /// 共享筛选方案/导出模板/导出订阅需要按「本部门」过滤并剔除已软删、停用或不存在的
+    /// 分享人；调用方只传候选 user_id（通常 ≤ 少量共享者），此查询一次批量取回，避免
+    /// 逐用户 N+1 查询。
+    /// 存活口径复用 `common::alive::user_alive_condition()`（NULL 视为存活），并显式要求
+    /// `status = '0'`（启用）：停用账号的历史共享必须与软删账号同口径不再下发（b653）。
+    /// 返回映射中「存在键且值为 None」表示启用存活但未分配部门；键缺失表示非本租户/
+    /// 不存在/已删除/已停用。
     pub async fn find_alive_user_dept_ids(
         &self,
         tenant_id: i64,
@@ -109,6 +112,7 @@ impl SysUserPrefRepository {
             .filter(UserColumn::TenantId.eq(tenant_id))
             .filter(UserColumn::UserId.is_in(user_ids.iter().copied()))
             .filter(user_alive_condition())
+            .filter(UserColumn::Status.eq("0"))
             .into_tuple::<(i64, Option<i64>)>()
             .all(self.base.db())
             .await?;

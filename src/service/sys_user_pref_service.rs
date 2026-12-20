@@ -672,8 +672,8 @@ impl SysUserPrefService {
 
     /// b644：构造共享可见性上下文（筛选方案与导出模板/订阅共用同一来源）。
     ///
-    /// 一次性批量查候选分享人的存活部门、调用者祖先链与有效角色集合，避免逐条 N+1。
-    /// 已软删/跨租户分享人在 `owner_dept_map` 中缺键 ⇒ [`ShareVisibilityContext::is_visible`] 直接跳过。
+    /// 一次性批量查候选分享人的启用存活部门、调用者祖先链与有效角色集合，避免逐条 N+1。
+    /// 已软删/停用/跨租户分享人在 `owner_dept_map` 中缺键 ⇒ [`ShareVisibilityContext::is_visible`] 直接跳过。
     async fn build_share_visibility_context(
         &self,
         user_id: i64,
@@ -5590,5 +5590,175 @@ mod tests {
                 .expect("删除订阅后不可见")
                 .is_empty()
         );
+    }
+
+    /// b653：停用分享人（status='1'）的历史共享必须与软删同口径立即隐藏：
+    /// 覆盖筛选方案、导出模板、导出订阅三类共享列表（共用
+    /// `find_alive_user_dept_ids` + `ShareVisibilityContext` 判据）。
+    #[tokio::test]
+    async fn disabled_owner_shared_presets_are_hidden() {
+        use crate::service::async_export_service::AsyncExportModule;
+        use crate::service::export_preset_service::ExportShareInput;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移测试库");
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysUserPrefService::new(db.clone(), store);
+        let tenant = 7_i64;
+        let dept = 9_653_100_i64;
+        let alice = 9_653_001_i64;
+        let bob = 9_653_002_i64;
+        insert_test_dept(&db, dept, tenant, Some(0), Some("0"), "b653部").await;
+        insert_test_user(&db, alice, "alice", tenant, Some(dept)).await;
+        insert_test_user(&db, bob, "bob", tenant, Some(dept)).await;
+
+        // 1) alice 保存全租户共享筛选方案、共享导出模板与定向共享导出订阅。
+        let schemes = svc
+            .save_filter_scheme(
+                alice,
+                tenant,
+                "alice",
+                FilterSchemeSaveDto {
+                    id: None,
+                    page_key: "/system/user".into(),
+                    name: "b653停用分享人方案".into(),
+                    query: serde_json::json!({"status": "0"}),
+                    shared: Some(true),
+                    share_scope: Some(FilterSchemeShareScope::Tenant),
+                    include_sub_depts: None,
+                    shared_user_ids: None,
+                    shared_role_ids: None,
+                },
+            )
+            .await
+            .expect("保存共享筛选方案");
+        assert!(schemes.iter().any(|s| s.shared));
+
+        let tpls = svc
+            .save_export_template(
+                alice,
+                tenant,
+                "alice",
+                ValidatedExportTemplate {
+                    id: None,
+                    name: "b653停用分享人模板".into(),
+                    module: AsyncExportModule::OperLog,
+                    filters: serde_json::json!({"status": "0"}),
+                    fields: Some(vec!["title".into()]),
+                    share: ExportShareInput {
+                        shared: Some(true),
+                        share_scope: Some(FilterSchemeShareScope::Tenant),
+                        ..ExportShareInput::default()
+                    },
+                },
+            )
+            .await
+            .expect("保存共享导出模板");
+        let tpl_id = tpls[0].id.clone();
+
+        let subs = svc
+            .save_export_subscription(
+                alice,
+                tenant,
+                "alice",
+                ValidatedExportSubscription {
+                    id: None,
+                    name: "b653停用分享人订阅".into(),
+                    module: AsyncExportModule::User,
+                    filters: serde_json::json!({"status": "0"}),
+                    fields: None,
+                    cron: "0 0 9 * * *".into(),
+                    enabled: true,
+                    notify_channels: None,
+                    share: ExportShareInput {
+                        shared: Some(true),
+                        share_scope: Some(FilterSchemeShareScope::Custom),
+                        shared_user_ids: Some(vec![bob]),
+                        shared_role_ids: Some(vec![]),
+                        ..ExportShareInput::default()
+                    },
+                },
+            )
+            .await
+            .expect("保存共享导出订阅");
+        let sub_id = subs[0].id.clone();
+
+        // 启用态下 bob 三类共享均可见（证明后续隐藏来自停用过滤而非从未下发）。
+        assert_eq!(
+            svc.list_shared_filter_schemes(bob, tenant, "/system/user")
+                .await
+                .expect("启用态查询共享方案")
+                .len(),
+            1
+        );
+        assert_eq!(
+            svc.list_shared_export_templates(bob, tenant)
+                .await
+                .expect("启用态查询共享模板")
+                .len(),
+            1
+        );
+        assert_eq!(
+            svc.list_shared_export_subscriptions(bob, tenant)
+                .await
+                .expect("启用态查询共享订阅")
+                .len(),
+            1
+        );
+
+        // 2) 停用分享人：三类历史共享全部立即隐藏。
+        set_test_user_status(&db, alice, "1").await;
+        assert!(
+            svc.list_shared_filter_schemes(bob, tenant, "/system/user")
+                .await
+                .expect("停用后查询共享方案")
+                .is_empty(),
+            "停用分享人的共享筛选方案不应继续下发"
+        );
+        assert!(
+            svc.list_shared_export_templates(bob, tenant)
+                .await
+                .expect("停用后查询共享模板")
+                .is_empty(),
+            "停用分享人的共享导出模板不应继续下发"
+        );
+        assert!(
+            svc.list_shared_export_subscriptions(bob, tenant)
+                .await
+                .expect("停用后查询共享订阅")
+                .is_empty(),
+            "停用分享人的共享导出订阅不应继续下发"
+        );
+
+        // 3) 重新启用后恢复可见（过滤基于当前启用状态而非永久删除）。
+        set_test_user_status(&db, alice, "0").await;
+        assert_eq!(
+            svc.list_shared_filter_schemes(bob, tenant, "/system/user")
+                .await
+                .expect("重新启用后查询共享方案")
+                .len(),
+            1
+        );
+        assert_eq!(
+            svc.list_shared_export_templates(bob, tenant)
+                .await
+                .expect("重新启用后查询共享模板")
+                .len(),
+            1
+        );
+        assert_eq!(
+            svc.list_shared_export_subscriptions(bob, tenant)
+                .await
+                .expect("重新启用后查询共享订阅")
+                .len(),
+            1
+        );
+
+        let ids: Vec<String> = schemes.into_iter().map(|s| s.id).collect();
+        assert!(!ids.is_empty());
+        assert!(!tpl_id.is_empty());
+        assert!(!sub_id.is_empty());
     }
 }
