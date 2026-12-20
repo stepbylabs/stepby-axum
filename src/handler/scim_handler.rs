@@ -19,10 +19,10 @@ use std::sync::Arc;
 use crate::service::scim_service::ScimError;
 use crate::state::AppState;
 
-/// Bearer 校验 + 禁用短路。返回 Ok(()) 表示通过；Err 为已构造好的 SCIM 错误 Response。
+/// Bearer 校验 + 禁用短路 + 租户运行时门禁。返回 Ok(()) 表示通过；Err 为已构造好的 SCIM 错误 Response。
 /// （clippy result_large_err：Err 携带完整 Response 属有意设计——SCIM 错误体自成协议，不经 AppError）
 #[allow(clippy::result_large_err)]
-fn check_access(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+async fn check_access(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
     if !state.config.scim.enabled {
         return Err((StatusCode::NOT_FOUND, Json(json!({}))).into_response());
     }
@@ -41,6 +41,36 @@ fn check_access(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
             401,
             ScimError::new(401, "无效的 SCIM 凭据"),
         ));
+    }
+    // b655：SCIM 是绕过登录/鉴权中间件的公开服务器间通道，必须在此补租户运行时门禁：
+    // 目标租户停用/到期（含宽限期只读）时拒绝全部 SCIM 请求，避免继续建/改/停用用户与组。
+    let tenant_id = state.config.scim.tenant_id;
+    if tenant_id != 0 {
+        match state.tenant_service.resolve_runtime_state(tenant_id).await {
+            Ok(crate::common::tenant::TenantRuntimeState::Active) => {}
+            Ok(
+                crate::common::tenant::TenantRuntimeState::Grace
+                | crate::common::tenant::TenantRuntimeState::Disabled,
+            ) => {
+                return Err(scim_error_response(
+                    403,
+                    ScimError::new(403, "租户已停用或已到期，SCIM 通道不可用"),
+                ));
+            }
+            Err(err) if err.code == 403 => {
+                return Err(scim_error_response(
+                    403,
+                    ScimError::new(403, "租户已停用或已到期，SCIM 通道不可用"),
+                ));
+            }
+            Err(err) => {
+                tracing::warn!(tenant_id, error = %err, "SCIM 租户运行时状态查询失败");
+                return Err(scim_error_response(
+                    503,
+                    ScimError::new(503, "租户运行状态暂不可用"),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -145,7 +175,7 @@ pub async fn list_users(
     headers: HeaderMap,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    if let Err(resp) = check_access(&state, &headers) {
+    if let Err(resp) = check_access(&state, &headers).await {
         return resp;
     }
     let base = base_url_of(&headers);
@@ -187,7 +217,7 @@ pub async fn get_user(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Response {
-    if let Err(resp) = check_access(&state, &headers) {
+    if let Err(resp) = check_access(&state, &headers).await {
         return resp;
     }
     let base = base_url_of(&headers);
@@ -216,7 +246,7 @@ pub async fn create_user(
     headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    if let Err(resp) = check_access(&state, &headers) {
+    if let Err(resp) = check_access(&state, &headers).await {
         return resp;
     }
     let base = base_url_of(&headers);
@@ -260,7 +290,7 @@ pub async fn put_user(
     Path(id): Path<i64>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    if let Err(resp) = check_access(&state, &headers) {
+    if let Err(resp) = check_access(&state, &headers).await {
         return resp;
     }
     let base = base_url_of(&headers);
@@ -291,7 +321,7 @@ pub async fn patch_user(
     Path(id): Path<i64>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    if let Err(resp) = check_access(&state, &headers) {
+    if let Err(resp) = check_access(&state, &headers).await {
         return resp;
     }
     let base = base_url_of(&headers);
@@ -321,7 +351,7 @@ pub async fn delete_user(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Response {
-    if let Err(resp) = check_access(&state, &headers) {
+    if let Err(resp) = check_access(&state, &headers).await {
         return resp;
     }
     // deprovision 事件需要 userName——先读取（404 时直接返回错误响应）
@@ -371,7 +401,7 @@ pub async fn list_groups(
     headers: HeaderMap,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    if let Err(resp) = check_access(&state, &headers) {
+    if let Err(resp) = check_access(&state, &headers).await {
         return resp;
     }
     let base = base_url_of(&headers);
@@ -411,7 +441,7 @@ pub async fn get_group(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Response {
-    if let Err(resp) = check_access(&state, &headers) {
+    if let Err(resp) = check_access(&state, &headers).await {
         return resp;
     }
     let base = base_url_of(&headers);
@@ -440,7 +470,7 @@ pub async fn create_group(
     headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    if let Err(resp) = check_access(&state, &headers) {
+    if let Err(resp) = check_access(&state, &headers).await {
         return resp;
     }
     let base = base_url_of(&headers);
@@ -483,7 +513,7 @@ pub async fn put_group(
     Path(id): Path<i64>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    if let Err(resp) = check_access(&state, &headers) {
+    if let Err(resp) = check_access(&state, &headers).await {
         return resp;
     }
     let base = base_url_of(&headers);
@@ -514,7 +544,7 @@ pub async fn patch_group(
     Path(id): Path<i64>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    if let Err(resp) = check_access(&state, &headers) {
+    if let Err(resp) = check_access(&state, &headers).await {
         return resp;
     }
     let base = base_url_of(&headers);
@@ -542,7 +572,7 @@ pub async fn delete_group(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Response {
-    if let Err(resp) = check_access(&state, &headers) {
+    if let Err(resp) = check_access(&state, &headers).await {
         return resp;
     }
     let base = base_url_of(&headers);

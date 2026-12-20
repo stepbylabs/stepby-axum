@@ -849,6 +849,15 @@ async fn execute_job(
 ) -> Result<(), AppError> {
     let task_id = job.task_id;
 
+    // 租户运行时门禁（b655）：入队后租户被停用/到期（含宽限期只读）时不得继续生成并落盘
+    // 导出产物；放在取资源闸之前，失败由 run_job 落 failed 并保留元数据/原件供恢复后重试。
+    if job.tenant_id != 0 {
+        state
+            .tenant_service
+            .ensure_tenant_active(job.tenant_id)
+            .await?;
+    }
+
     // 与同步导出共用 export:excel 8 路许可：后台任务排队等待，不把合法任务 429 判死；
     // b640：排队阶段保持 pending，可被取消（本地通知 + 周期回查 DB，跨实例也收敛）。
     let gate = {

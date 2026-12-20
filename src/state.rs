@@ -441,7 +441,7 @@ impl AppState {
             notice_service: SysNoticeService::new(db.clone(), store.clone()),
             dept_service: SysDeptService::new(db.clone(), store.clone()),
             // 多租户 Phase 3：租户服务需要共享态存储（运行时状态键 + 定向会话吊销）
-            tenant_service,
+            tenant_service: tenant_service.clone(),
             tenant_domain_service,
             tenant_nav_service,
             auth_service,
@@ -481,7 +481,12 @@ impl AppState {
                 SysMsgService::new(db.clone(), config.clone(), store.clone()),
                 store.clone(),
             ),
-            oauth_service: SysOauthService::new(db.clone(), user_service.clone(), store.clone()),
+            oauth_service: SysOauthService::new(
+                db.clone(),
+                user_service.clone(),
+                store.clone(),
+                tenant_service.clone(),
+            ),
             flow_definition_service:
                 crate::service::flow_definition_service::FlowDefinitionService::new(db.clone()),
             report_dataset_service:

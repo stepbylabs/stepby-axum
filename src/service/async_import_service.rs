@@ -107,7 +107,7 @@ impl AsyncImportModule {
     /// 覆盖更新（`updateSupport=true`）所需的额外编辑权限；`None` 表示基础权限已覆盖。
     pub fn update_permission(self) -> Option<&'static str> {
         match self {
-            Self::User => None,
+            Self::User => Some("system:user:edit"),
             Self::Post => Some("system:post:edit"),
             Self::DictType | Self::DictData => Some("system:dict:edit"),
             Self::Dept => Some("system:dept:edit"),
@@ -225,9 +225,9 @@ pub fn meta_storage_key(task_id: i64) -> String {
 
 /// 校验模块级权限（模板/预检/提交共用；PAT 需用户权限 + scope 同时覆盖）。
 ///
-/// `require_update=true` 时再校验覆盖更新所需的编辑权限（岗位/字典/部门/角色/参数=`:edit`）；
-/// 用户模块无额外编辑权限（`update_permission() == None`）。
-async fn ensure_module_permission(
+/// `require_update=true` 时再校验覆盖更新所需的编辑权限（全部模块统一 `:edit`，
+/// 用户模块为 `system:user:edit`——b655 起与同步导入、其它模块同一判据）。
+pub(crate) async fn ensure_module_permission(
     state: &AppState,
     operator: &Operator,
     module: AsyncImportModule,
@@ -262,6 +262,16 @@ async fn ensure_module_permission(
         ));
     }
     Ok(())
+}
+
+/// 覆盖更新权限校验（同步导入与异步导入共用同一判据）：
+/// 同时要求模块基础权限与模块编辑权限，且 PAT 需用户权限与 scope 双覆盖。
+pub(crate) async fn ensure_module_update_permission(
+    state: &AppState,
+    operator: &Operator,
+    module: AsyncImportModule,
+) -> Result<(), AppError> {
+    ensure_module_permission(state, operator, module, true).await
 }
 
 /// 校验上传文件名/大小（同步导入与异步导入同一口径：仅 xlsx、≤5 MiB）。
@@ -833,6 +843,16 @@ async fn execute_job(
 ) -> Result<(), AppError> {
     let task_id = job.task_id;
 
+    // 租户运行时门禁（b655）：入队后租户被停用/到期（含宽限期只读）时不得再执行写导入。
+    // 放在取资源闸之前：受限租户不占用全局并发许可；失败走 run_job 落 failed 并保留原件/元数据，
+    // 续费或恢复后可重试。
+    if job.tenant_id != 0 {
+        state
+            .tenant_service
+            .ensure_tenant_active(job.tenant_id)
+            .await?;
+    }
+
     // 与同步用户导入共用同一把 4 路许可：后台任务排队等待，不把合法任务 429 判死；
     // 排队期间监听取消通知 + 周期回查 DB（跨实例取消也能在等闸时收敛）。
     let gate = {
@@ -1291,7 +1311,11 @@ mod tests {
             AsyncImportModule::Config.update_permission(),
             Some("system:config:edit")
         );
-        assert_eq!(AsyncImportModule::User.update_permission(), None);
+        assert_eq!(
+            AsyncImportModule::User.update_permission(),
+            Some("system:user:edit"),
+            "b655：用户覆盖导入必须要求 system:user:edit（同步/异步同一判据）"
+        );
         for module in [
             AsyncImportModule::User,
             AsyncImportModule::Post,

@@ -2067,6 +2067,23 @@ impl AuthService {
                 "error.oauth.local_user_not_found"
             )));
         }
+        // b655：租户运行时登录闸门——与密码登录/WebAuthn 同口径（停用/到期/已删除 ⇒ 拒绝，
+        // 宽限期只读 ⇒ 允许登录），对外统一 local_user_not_found 不暴露租户状态。
+        if user.tenant_id != 0 {
+            match self
+                .tenant_service
+                .resolve_login_state(user.tenant_id)
+                .await
+            {
+                Ok(_) => {}
+                Err(err) if err.code == 403 => {
+                    return Err(ServiceError::unauthorized(&crate::tr!(
+                        "error.oauth.local_user_not_found"
+                    )));
+                }
+                Err(err) => return Err(err),
+            }
+        }
 
         let browser = parse_browser(user_agent);
         let os = parse_os(user_agent);

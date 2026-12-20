@@ -548,6 +548,32 @@ pub async fn resolve_public_download(
     if owner.status.as_deref() != Some("0") {
         return Err(link_invalid());
     }
+    // 租户运行时门禁（b655）：分享人所属租户停用/到期后公开链接不得继续外带数据，
+    // 统一 404 不暴露租户状态；宽限期只读允许领取（与登录闸门一致），数据库故障传播 5xx。
+    if owner.tenant_id != 0 {
+        match state
+            .tenant_service
+            .resolve_runtime_state(owner.tenant_id)
+            .await
+        {
+            Ok(
+                crate::common::tenant::TenantRuntimeState::Active
+                | crate::common::tenant::TenantRuntimeState::Grace,
+            ) => {}
+            Ok(crate::common::tenant::TenantRuntimeState::Disabled) => {
+                return Err(link_invalid());
+            }
+            Err(err) if err.code == 403 => return Err(link_invalid()),
+            Err(err) => {
+                tracing::warn!(
+                    tenant_id = owner.tenant_id,
+                    error = %err,
+                    "公开分享下载：租户运行时状态查询失败"
+                );
+                return Err(err.into());
+            }
+        }
+    }
 
     // 任务必须仍存在且与签链时快照一致（防任务删除后 id 复用指向别的任务）
     let task = state

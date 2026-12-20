@@ -441,6 +441,8 @@ pub struct SysOauthService {
     user_repo: SysUserRepository,
     user_role_repo: SysUserRoleRepository,
     user_service: SysUserService,
+    /// 租户服务（b655：OAuth 回调与自动建号补租户运行时门禁，与密码/WebAuthn 登录同口径）
+    tenant_service: crate::service::SysTenantService,
     /// 共享态存储（b338：OAuth 自动建号要绑默认角色，与 `delete_role` 共用 RBAC 闸）
     store: std::sync::Arc<dyn SharedStore>,
     /// 出站客户端可能在**宿主没有系统信任库**时构建失败（见 [`crate::common::outbound_client`]）。
@@ -481,6 +483,7 @@ impl SysOauthService {
         db: DatabaseConnection,
         user_service: SysUserService,
         store: std::sync::Arc<dyn SharedStore>,
+        tenant_service: crate::service::SysTenantService,
     ) -> Self {
         Self {
             provider_repo: SysOauthProviderRepository::new(db.clone()),
@@ -488,6 +491,7 @@ impl SysOauthService {
             user_repo: SysUserRepository::new(db.clone()),
             user_role_repo: SysUserRoleRepository::new(db),
             user_service,
+            tenant_service,
             store,
             // §5.35（逐文件审计 S-B-1）：出站 Client 必须带超时——零超时会在
             // IdP/上游无响应时挂死 worker（AGENTS.md B.6 超时重试铁律）；
@@ -1308,6 +1312,31 @@ impl SysOauthService {
                 "error.oauth.provider_disabled"
             )));
         }
+        // b655：供应商归属租户停用/到期后，回调不得再换令牌/写绑定/自动建号（租户宽限期
+        // 仅允许既有账号只读登录；自动建号在下方分支额外要求 Active）。
+        if provider.tenant_id != 0 {
+            match self
+                .tenant_service
+                .resolve_runtime_state(provider.tenant_id)
+                .await
+            {
+                Ok(
+                    crate::common::tenant::TenantRuntimeState::Active
+                    | crate::common::tenant::TenantRuntimeState::Grace,
+                ) => {}
+                Ok(crate::common::tenant::TenantRuntimeState::Disabled) => {
+                    return Err(ServiceError::forbidden(&crate::tr!(
+                        "error.tenant.disabled"
+                    )));
+                }
+                Err(err) if err.code == 403 => {
+                    return Err(ServiceError::forbidden(&crate::tr!(
+                        "error.tenant.disabled"
+                    )));
+                }
+                Err(err) => return Err(err),
+            }
+        }
 
         // 3. 身份映射
         let existing_binding = self
@@ -1326,6 +1355,19 @@ impl SysOauthService {
                     "error.oauth.local_user_not_found"
                 )));
             };
+            // b655：与密码/WebAuthn 登录同口径补租户登录闸门（平台供应商 tenant_id=0 时，
+            // 被绑定用户自身租户可能已停用/到期）；在更新绑定 last_login_time 之前拒绝。
+            if u.tenant_id != 0 {
+                match self.tenant_service.resolve_login_state(u.tenant_id).await {
+                    Ok(_) => {}
+                    Err(err) if err.code == 403 => {
+                        return Err(ServiceError::unauthorized(&crate::tr!(
+                            "error.oauth.local_user_not_found"
+                        )));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
             // 已绑定 → 更新令牌信息并直接登录（G-14：EncryptedString 列类型，
             // Set 转换时自动加密；access_token 后续 auto_create 分支仍需使用故 clone）
             let refresh_plain = token_payload
@@ -1352,6 +1394,12 @@ impl SysOauthService {
                 bind_nonce: None,
             })
         } else if provider.auto_create_user == "1" {
+            // b655：自动建号是写操作，宽限期只读与停用/到期租户一律拒绝（与租户写门禁同口径）。
+            if provider.tenant_id != 0 {
+                self.tenant_service
+                    .ensure_tenant_active(provider.tenant_id)
+                    .await?;
+            }
             // 未绑定 + 自动创建 → 创建账号并绑定
             let username = self
                 .auto_create_and_bind(&provider, &userinfo, token_payload, access_token)
@@ -2810,7 +2858,8 @@ mod tests {
         let store: Arc<dyn SharedStore> =
             Arc::new(crate::shared_store::LocalStore::new(db.clone()));
         let user_service = SysUserService::new(db.clone(), store.clone());
-        let svc = SysOauthService::new(db.clone(), user_service, store.clone());
+        let tenant_service = crate::service::SysTenantService::new(db.clone(), store.clone());
+        let svc = SysOauthService::new(db.clone(), user_service, store.clone(), tenant_service);
         let old = chrono::NaiveDateTime::parse_from_str("2020-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
             .expect("构造旧时间");
         let dto = |code: &str, name: &str| ProviderUpsertDto {
@@ -3105,7 +3154,8 @@ mod tests {
         let store: Arc<dyn SharedStore> =
             Arc::new(crate::shared_store::LocalStore::new(db.clone()));
         let user_service = SysUserService::new(db.clone(), store.clone());
-        let svc = SysOauthService::new(db.clone(), user_service, store.clone());
+        let tenant_service = crate::service::SysTenantService::new(db.clone(), store.clone());
+        let svc = SysOauthService::new(db.clone(), user_service, store.clone(), tenant_service);
         let provider = svc
             .add_provider(
                 ProviderUpsertDto {

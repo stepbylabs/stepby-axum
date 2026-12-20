@@ -317,6 +317,17 @@ pub async fn import_data(
     Query(query): Query<ImportQuery>,
     mut multipart: Multipart,
 ) -> Result<AjaxResult<ImportResultVo>, AppError> {
+    // 覆盖更新会改写已存在用户资料（含状态/部门等字段）：与异步导入、其它模块同一判据，
+    // `updateSupport=1` 必须同时具备 `system:user:import` 与 `system:user:edit`
+    // （PAT 需用户权限与 scope 双覆盖）。放在读取文件与占资源许可之前，403 不消耗配额。
+    if query.update_support == 1 {
+        crate::service::async_import_service::ensure_module_update_permission(
+            &state,
+            &operator,
+            crate::service::async_import_service::AsyncImportModule::User,
+        )
+        .await?;
+    }
     // 全局并发上限（A-2）：导入是**逐行 upsert**，行图由上传文件决定 ⇒ 单个请求的
     // 写放大没有上界（`MAX_IMPORT_SIZE` 只封文件字节，不封行数成本），
     // 多路同时导入会把连接池占满。上限 4 的理由见 `resource_gate::HeavyEntry::UserImport`。

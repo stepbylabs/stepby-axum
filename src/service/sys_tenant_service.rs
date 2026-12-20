@@ -37,7 +37,8 @@ use crate::common::session_owner::{LegacyOwnerLookup, OwnerVerdict};
 // 绑定/会话解码结局的判定通道（"解不开"不得折成"不是本租户的"；计数 + 首告 + `/metrics`）
 use crate::common::tenant::{
     TENANT_STATE_ACTIVE, TENANT_STATE_DISABLED, TENANT_STATE_GRACE, TENANT_STATUS_DISABLED,
-    TENANT_STATUS_NORMAL, project_runtime_state, tenant_expire_key, tenant_state_key,
+    TENANT_STATUS_NORMAL, TenantRuntimeState, project_runtime_state, tenant_expire_key,
+    tenant_state_key,
 };
 use crate::common::token_binding::{self, Site, Verdict};
 use crate::entity::sys_dept::{self, Column as DeptColumn, Entity as SysDept};
@@ -854,6 +855,13 @@ pub struct TenantStatusDto {
     pub tenant_id: i64,
     /// '0' 正常 / '1' 停用（停用立即吊销该租户全部会话）
     pub status: String,
+}
+
+/// 租户运行时快照（三态 + 停用是否由到期日期导致）。
+#[derive(Debug, Clone, Copy)]
+struct TenantRuntimeSnapshot {
+    state: TenantRuntimeState,
+    expired_by_date: bool,
 }
 
 /// 登录态三态判定结果（到期三态：正常 / 宽限期只读 / 停用或超期）
@@ -2506,6 +2514,60 @@ impl SysTenantService {
 
     // ---------- 登录/会话链路（供 auth_service 与鉴权中间件复用） ----------
 
+    /// 非 HTTP 路径（公开下载、后台任务/调度/通知、SCIM、OAuth 回调）复用的租户运行时三态判定：
+    /// 与登录闸门/鉴权中间件共用 `project_runtime_state` 唯一出口并同步投影键。
+    /// 租户行不存在/已删除返回 403（fail-closed），平台租户恒 Active。
+    pub async fn resolve_runtime_state(
+        &self,
+        tenant_id: i64,
+    ) -> Result<TenantRuntimeState, ServiceError> {
+        Ok(self.load_runtime_snapshot(tenant_id).await?.state)
+    }
+
+    /// 后台写链路/重新调度前门禁：仅 Active 放行；Grace 返回只读错误，Disabled 返回停用错误。
+    pub async fn ensure_tenant_active(&self, tenant_id: i64) -> Result<(), ServiceError> {
+        match self.resolve_runtime_state(tenant_id).await? {
+            TenantRuntimeState::Active => Ok(()),
+            TenantRuntimeState::Grace => Err(ServiceError::forbidden(&crate::tr!(
+                "error.tenant.expired_readonly"
+            ))),
+            TenantRuntimeState::Disabled => Err(ServiceError::forbidden(&crate::tr!(
+                "error.tenant.disabled"
+            ))),
+        }
+    }
+
+    /// 读一次租户事实并同步运行时键，返回运行时三态与“停用是否由到期日期导致”的提示分类。
+    async fn load_runtime_snapshot(
+        &self,
+        tenant_id: i64,
+    ) -> Result<TenantRuntimeSnapshot, ServiceError> {
+        if tenant_id == 0 {
+            return Ok(TenantRuntimeSnapshot {
+                state: TenantRuntimeState::Active,
+                expired_by_date: false,
+            });
+        }
+        let tenant = self
+            .tenant_repo
+            .find_active_by_id(tenant_id)
+            .await?
+            .ok_or_else(|| ServiceError::forbidden(&crate::tr!("error.tenant.disabled")))?;
+        let status = tenant.status.as_deref();
+        let projected = project_runtime_state(status, tenant.expire_time, now_naive());
+        self.sync_runtime_keys(tenant_id, status, tenant.expire_time)
+            .await;
+        let state = match projected {
+            TENANT_STATE_DISABLED => TenantRuntimeState::Disabled,
+            TENANT_STATE_GRACE => TenantRuntimeState::Grace,
+            _ => TenantRuntimeState::Active,
+        };
+        Ok(TenantRuntimeSnapshot {
+            state,
+            expired_by_date: status.is_none() || status == Some(TENANT_STATUS_NORMAL),
+        })
+    }
+
     /// 登录闸门：租户行不存在/已删除/停用 → 403；到期三态 →
     /// 正常 / 宽限期只读（`TenantLoginState::Grace`）/ 超期拒绝。
     /// 同时把运行时键（state/exp）重置为最新，保证已登录会话的中间件判定与登录一致。
@@ -2518,25 +2580,13 @@ impl SysTenantService {
         &self,
         tenant_id: i64,
     ) -> Result<TenantLoginState, ServiceError> {
-        if tenant_id == 0 {
-            return Ok(TenantLoginState::Active);
-        }
-        let tenant = self
-            .tenant_repo
-            .find_active_by_id(tenant_id)
-            .await?
-            .ok_or_else(|| ServiceError::forbidden(&crate::tr!("error.tenant.disabled")))?;
-        let status = tenant.status.as_deref();
-        let projected = project_runtime_state(status, tenant.expire_time, now_naive());
-        self.sync_runtime_keys(tenant_id, status, tenant.expire_time)
-            .await;
-        match projected {
-            TENANT_STATE_DISABLED => {
+        let snapshot = self.load_runtime_snapshot(tenant_id).await?;
+        match snapshot.state {
+            TenantRuntimeState::Disabled => {
                 // 状态列本身是停用（或脏值）⇒ 报"停用"；只有状态正常而**日期超期**才报"已到期"。
                 // 把未知状态说成"已到期"会让人去查一个并不存在的到期时间（前言 ⑨：错误提示
                 // 不得把人支使去把事实签反）。
-                let expired_by_date = status.is_none() || status == Some(TENANT_STATUS_NORMAL);
-                if expired_by_date {
+                if snapshot.expired_by_date {
                     Err(ServiceError::forbidden(&crate::tr!("error.tenant.expired")))
                 } else {
                     Err(ServiceError::forbidden(&crate::tr!(
@@ -2544,8 +2594,8 @@ impl SysTenantService {
                     )))
                 }
             }
-            TENANT_STATE_GRACE => Ok(TenantLoginState::Grace),
-            _ => Ok(TenantLoginState::Active),
+            TenantRuntimeState::Grace => Ok(TenantLoginState::Grace),
+            TenantRuntimeState::Active => Ok(TenantLoginState::Active),
         }
     }
 
@@ -5202,5 +5252,157 @@ mod tests {
         assert!(en.contains(
             "package_conflict: Package feature settings have been modified by another operation; please refresh and retry"
         ));
+    }
+
+    /// b655：非 HTTP 旁路门禁的运行时三态判定（Active / Grace / Disabled）与写门禁
+    /// `ensure_tenant_active` 共用 `project_runtime_state`，覆盖正常、宽限期、停用、
+    /// 超期、脏状态、已删除与不存在的租户，平台租户 0 恒 Active。
+    #[tokio::test]
+    async fn b655_runtime_state_gate_covers_three_states_and_fail_closed() {
+        use sea_orm::ConnectionTrait;
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysTenantService::new(db.clone(), store);
+        let now = crate::common::datetime::now_naive();
+        let fmt = |dt: chrono::NaiveDateTime| dt.format("%Y-%m-%d %H:%M:%S").to_string();
+        let future = fmt(now + chrono::Duration::days(30));
+        let grace_exp = fmt(now - chrono::Duration::days(1));
+        let past = fmt(now - chrono::Duration::days(30));
+        for (id, status, expire, del_flag) in [
+            (9311, "'0'", format!("'{future}'"), "'0'"),
+            (9312, "'0'", format!("'{grace_exp}'"), "'0'"),
+            (9313, "'1'", "NULL".to_string(), "'0'"),
+            (9314, "'0'", format!("'{past}'"), "'0'"),
+            (9315, "'0'", "NULL".to_string(), "'2'"),
+            (9317, "'9'", "NULL".to_string(), "'0'"),
+        ] {
+            db.execute_unprepared(&format!(
+                "INSERT INTO sys_tenant (tenant_id, tenant_code, tenant_name, status, expire_time, \
+                 create_by, create_time, update_by, update_time, remark, del_flag) \
+                 VALUES ({id}, 'b655_t{id}', 'b655 租户{id}', {status}, {expire}, 'seed', \
+                 '2026-12-05 00:00:00', 'seed', '2026-12-05 00:00:00', '', {del_flag})"
+            ))
+            .await
+            .expect("插入测试租户");
+        }
+        assert_eq!(
+            svc.resolve_runtime_state(9311).await.expect("正常租户"),
+            TenantRuntimeState::Active
+        );
+        assert!(svc.ensure_tenant_active(9311).await.is_ok());
+        assert_eq!(
+            svc.resolve_runtime_state(9312).await.expect("宽限期租户"),
+            TenantRuntimeState::Grace
+        );
+        assert_eq!(
+            svc.ensure_tenant_active(9312)
+                .await
+                .expect_err("宽限期只读拒绝后台写")
+                .code,
+            403
+        );
+        for id in [9313, 9314, 9315, 9317, 999_999] {
+            let state = match svc.resolve_runtime_state(id).await {
+                Ok(state) => state,
+                Err(err) => {
+                    assert_eq!(err.code, 403, "租户 {id} 应 fail-closed 403");
+                    continue;
+                }
+            };
+            assert_eq!(
+                state,
+                TenantRuntimeState::Disabled,
+                "租户 {id} 必须判为 Disabled"
+            );
+            assert_eq!(
+                svc.ensure_tenant_active(id)
+                    .await
+                    .expect_err("停用租户拒绝后台写")
+                    .code,
+                403
+            );
+        }
+        assert_eq!(
+            svc.resolve_runtime_state(0).await.expect("平台租户"),
+            TenantRuntimeState::Active
+        );
+        assert!(svc.ensure_tenant_active(0).await.is_ok());
+    }
+
+    /// b655 形状锁：所有绕过 HTTP 鉴权中间件的旁路入口（公开下载、异步导入/导出 worker、
+    /// 订阅调度/通知、SCIM、OAuth 回调/登录完成）都必须调用租户运行时门禁，且同步用户导入
+    /// 覆盖更新必须复用 `ensure_module_update_permission`（PAT scope 同口径）。
+    /// 每个断言失败即点名对应旁路，防止新增同类通道漏接。
+    #[test]
+    fn b655_non_http_bypass_channels_call_tenant_runtime_gate() {
+        let body = |src: &str, sig: &str| {
+            crate::common::prod_scan::fn_body(src, sig)
+                .unwrap_or_else(|| panic!("采集失败：找不到函数 {sig}"))
+        };
+        let auth = include_str!("auth_service.rs");
+        assert!(
+            body(auth, "pub async fn oauth_finalize_login")
+                .contains("resolve_login_state(user.tenant_id)"),
+            "OAuth 登录完成必须校验租户运行时状态"
+        );
+        let oauth = include_str!("sys_oauth_service.rs");
+        let oauth_cb = body(oauth, "pub async fn oauth_callback");
+        assert!(
+            oauth_cb.contains("resolve_runtime_state(provider.tenant_id)"),
+            "OAuth 回调必须校验供应商租户状态"
+        );
+        assert!(
+            oauth_cb.contains("ensure_tenant_active(provider.tenant_id)"),
+            "OAuth 自动建号（写）必须要求租户 Active"
+        );
+        let scim = include_str!("../handler/scim_handler.rs");
+        let scim_check = body(scim, "async fn check_access");
+        assert!(
+            scim_check.contains("resolve_runtime_state(tenant_id)"),
+            "SCIM 公开通道必须校验租户运行时状态"
+        );
+        let share = include_str!("download_share_service.rs");
+        assert!(
+            body(share, "pub async fn resolve_public_download")
+                .contains("resolve_runtime_state(owner.tenant_id)"),
+            "公开下载必须校验分享人租户运行时状态"
+        );
+        let preset = include_str!("export_preset_service.rs");
+        let sub_run = body(preset, "async fn run_subscription_for_user(");
+        assert!(
+            sub_run.contains("resolve_runtime_state(tenant_id)")
+                && sub_run.contains("ensure_tenant_active(tenant_id)"),
+            "订阅调度/手动运行必须校验租户运行时状态"
+        );
+        assert!(
+            body(preset, "async fn notify_one_subscription(")
+                .contains("resolve_runtime_state(tenant_id)"),
+            "订阅通知必须校验租户运行时状态"
+        );
+        assert!(
+            body(
+                include_str!("async_import_service.rs"),
+                "async fn execute_job("
+            )
+            .contains("ensure_tenant_active(job.tenant_id)"),
+            "异步导入 worker 必须校验租户运行时状态"
+        );
+        assert!(
+            body(
+                include_str!("async_export_service.rs"),
+                "async fn execute_job("
+            )
+            .contains("ensure_tenant_active(job.tenant_id)"),
+            "异步导出 worker 必须校验租户运行时状态"
+        );
+        let user_handler = include_str!("../handler/sys_user_handler.rs");
+        assert!(
+            body(user_handler, "pub async fn import_data(")
+                .contains("ensure_module_update_permission"),
+            "同步用户导入覆盖更新必须复用异步导入同一权限判据"
+        );
     }
 }

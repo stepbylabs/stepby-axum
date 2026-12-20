@@ -887,6 +887,22 @@ async fn run_subscription_for_user(
                         return Ok(None);
                     }
                 }
+                // b655：调度器不经 HTTP 鉴权，必须在此补租户运行时门禁——停用/到期（含宽限期
+                // 只读）租户不再自动建导出任务；不写 lastRunAt，恢复后下一轮到点继续执行。
+                if tenant_id != 0 {
+                    match state.tenant_service.resolve_runtime_state(tenant_id).await {
+                        Ok(crate::common::tenant::TenantRuntimeState::Active) => {}
+                        Ok(
+                            crate::common::tenant::TenantRuntimeState::Grace
+                            | crate::common::tenant::TenantRuntimeState::Disabled,
+                        ) => return Ok(None),
+                        Err(err) if err.code == 403 => return Ok(None),
+                        Err(err) => return Err(err),
+                    }
+                }
+            } else if tenant_id != 0 {
+                // 手动运行虽经 HTTP 鉴权，但服务层被内部调用时也需同一门禁（单一事实源）。
+                state.tenant_service.ensure_tenant_active(tenant_id).await?;
             }
 
             let now = now_ms();
@@ -1035,6 +1051,70 @@ async fn notify_one_subscription(
             };
             if sub.last_task_id != Some(task_id) || sub.last_notify_task_id == Some(task_id) {
                 return Ok(None);
+            }
+
+            // b655：租户运行时门禁——停用/到期（含宽限期只读）租户不再外发站内信/邮件或
+            // 租户 WebHook 事件，并把该任务记为已处理（failed/skipped），避免每分钟 sweep 重试。
+            let blocked_reason = if tenant_id == 0 {
+                None
+            } else {
+                match state.tenant_service.resolve_runtime_state(tenant_id).await {
+                    Ok(crate::common::tenant::TenantRuntimeState::Active) => None,
+                    Ok(crate::common::tenant::TenantRuntimeState::Grace) => Some(
+                        crate::common::i18n::pick(
+                            "租户已到期（宽限期只读），未投递订阅通知",
+                            "Tenant is in read-only grace period; subscription notification was not delivered",
+                        )
+                        .to_string(),
+                    ),
+                    Ok(crate::common::tenant::TenantRuntimeState::Disabled) => Some(
+                        crate::common::i18n::pick(
+                            "租户已停用或已到期，未投递订阅通知",
+                            "Tenant is disabled or expired; subscription notification was not delivered",
+                        )
+                        .to_string(),
+                    ),
+                    Err(err) if err.code == 403 => Some(
+                        crate::common::i18n::pick(
+                            "租户已停用或已到期，未投递订阅通知",
+                            "Tenant is disabled or expired; subscription notification was not delivered",
+                        )
+                        .to_string(),
+                    ),
+                    Err(err) => return Err(err),
+                }
+            };
+            if let Some(reason) = blocked_reason {
+                let configured = sub.notify_channels.len();
+                let outcome = summarize_notify_outcome(configured, 0, 0, configured);
+                let error = if configured > 0 {
+                    Some(sanitize_failure_message(&reason))
+                } else {
+                    None
+                };
+                let updated = state
+                    .user_pref_service
+                    .record_export_subscription_notify(
+                        user_id,
+                        tenant_id,
+                        sub_id,
+                        ExportSubscriptionNotifyUpdate {
+                            task_id,
+                            status: outcome.to_string(),
+                            error: error.clone(),
+                            notified_at: now_ms(),
+                        },
+                    )
+                    .await?;
+                tracing::warn!(
+                    "export_sub_notify: 租户受限跳过订阅通知 sub_id={} tenant_id={} task_id={} notify={} err={}",
+                    sub_id,
+                    tenant_id,
+                    task_id,
+                    outcome,
+                    error.as_deref().unwrap_or("")
+                );
+                return Ok(updated);
             }
 
             let status = task.status.as_str();
