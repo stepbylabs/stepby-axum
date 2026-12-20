@@ -531,16 +531,66 @@ pub async fn list_export_templates(
     state.user_pref_service.list_export_templates(user_id).await
 }
 
-/// b644：查询当前租户其他成员共享给调用者的导出模板（排除本人、失效分享人不下发）。
+/// b654：共享导出模板按调用者**当前有效导出权限**过滤（单一事实源 = 模块权限键 +
+/// `effective_perm_allows`，PAT 仍需用户权限与 scope 同时覆盖）。
+///
+/// 共享列表会下发「立即导出 / 复制为我的」入口；若只按分享范围可见、不按模块导出权限
+/// 过滤，会形成菜单层可见但提交必 403 的假入口（租户标准角色默认没有任何导出权限）。
+fn filter_shared_templates_by_permission(
+    pat_scopes: Option<&[String]>,
+    permissions: &[String],
+    items: Vec<ExportTemplate>,
+) -> Vec<ExportTemplate> {
+    items
+        .into_iter()
+        .filter(|item| {
+            crate::middleware::permission::effective_perm_allows(
+                pat_scopes,
+                permissions,
+                item.module.permission(),
+            )
+        })
+        .collect()
+}
+
+/// b654：共享导出订阅按调用者当前有效导出权限过滤（与模板同口径）。
+fn filter_shared_subscriptions_by_permission(
+    pat_scopes: Option<&[String]>,
+    permissions: &[String],
+    items: Vec<ExportSubscription>,
+) -> Vec<ExportSubscription> {
+    items
+        .into_iter()
+        .filter(|item| {
+            crate::middleware::permission::effective_perm_allows(
+                pat_scopes,
+                permissions,
+                item.module.permission(),
+            )
+        })
+        .collect()
+}
+
+/// b644：查询当前租户其他成员共享给调用者的导出模板（排除本人、失效分享人不下发；
+/// b654：再按调用者当前有效模块导出权限过滤，读不出权限一律失败而非放行）。
 pub async fn list_shared_export_templates(
     state: &AppState,
     operator: &Operator,
 ) -> Result<Vec<ExportTemplate>, ServiceError> {
     let user_id = operator.user_id_i64().map_err(service_err)?;
-    state
+    let permissions = state
+        .menu_service
+        .get_permissions_by_user_id(user_id)
+        .await?;
+    let items = state
         .user_pref_service
         .list_shared_export_templates(user_id, operator.tenant_id())
-        .await
+        .await?;
+    Ok(filter_shared_templates_by_permission(
+        operator.pat_scopes(),
+        &permissions,
+        items,
+    ))
 }
 
 /// b644：自定义共享目标候选（复用筛选方案的租户用户/角色候选口径）。
@@ -633,16 +683,26 @@ pub async fn list_export_subscriptions(
         .await
 }
 
-/// b644：查询当前租户其他成员共享给调用者的导出订阅（排除本人、失效分享人不下发）。
+/// b644：查询当前租户其他成员共享给调用者的导出订阅（排除本人、失效分享人不下发；
+/// b654：再按调用者当前有效模块导出权限过滤，读不出权限一律失败而非放行）。
 pub async fn list_shared_export_subscriptions(
     state: &AppState,
     operator: &Operator,
 ) -> Result<Vec<ExportSubscription>, ServiceError> {
     let user_id = operator.user_id_i64().map_err(service_err)?;
-    state
+    let permissions = state
+        .menu_service
+        .get_permissions_by_user_id(user_id)
+        .await?;
+    let items = state
         .user_pref_service
         .list_shared_export_subscriptions(user_id, operator.tenant_id())
-        .await
+        .await?;
+    Ok(filter_shared_subscriptions_by_permission(
+        operator.pat_scopes(),
+        &permissions,
+        items,
+    ))
 }
 
 /// 保存导出定时订阅（cron/定义/权限校验 + 写闸合并写入 extra）。
@@ -1703,5 +1763,109 @@ mod tests {
             export_subscription_event_key("cancelled"),
             "export.subscription.failed"
         );
+    }
+
+    fn sample_template(id: &str, module: AsyncExportModule) -> ExportTemplate {
+        ExportTemplate {
+            id: id.to_string(),
+            name: format!("模板-{id}"),
+            module,
+            filters: json!({}),
+            fields: None,
+            created_at: 1,
+            updated_at: 2,
+            shared: true,
+            share_scope: FilterSchemeShareScope::Tenant,
+            include_sub_depts: false,
+            shared_user_ids: Vec::new(),
+            shared_role_ids: Vec::new(),
+            owner_name: Some("alice".to_string()),
+            owner_user_id: Some(7),
+        }
+    }
+
+    fn sample_subscription(id: &str, module: AsyncExportModule) -> ExportSubscription {
+        ExportSubscription {
+            id: id.to_string(),
+            name: format!("订阅-{id}"),
+            module,
+            filters: json!({}),
+            fields: None,
+            cron: "0 0 9 * * *".to_string(),
+            enabled: true,
+            created_at: 1,
+            updated_at: 2,
+            last_run_at: None,
+            last_task_id: None,
+            last_status: None,
+            last_error: None,
+            notify_channels: Vec::new(),
+            last_notify_task_id: None,
+            last_notify_status: None,
+            last_notify_error: None,
+            last_notify_at: None,
+            shared: true,
+            share_scope: FilterSchemeShareScope::Tenant,
+            include_sub_depts: false,
+            shared_user_ids: Vec::new(),
+            shared_role_ids: Vec::new(),
+            owner_name: Some("alice".to_string()),
+            owner_user_id: Some(7),
+        }
+    }
+
+    #[test]
+    fn b654_shared_export_templates_filtered_by_effective_module_permission() {
+        let items = vec![
+            sample_template("et_oper", AsyncExportModule::OperLog),
+            sample_template("et_user", AsyncExportModule::User),
+        ];
+        // 无导出权限：共享入口不得下发（否则“立即导出/复制为我的”必 403）。
+        assert!(filter_shared_templates_by_permission(None, &[], items.clone()).is_empty());
+        // 仅具操作日志导出权限：只保留 operlog 模板。
+        let got = filter_shared_templates_by_permission(
+            None,
+            &["monitor:operlog:export".to_string()],
+            items.clone(),
+        );
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, "et_oper");
+        // 非 PAT 超管短路：全部可见。
+        let all =
+            filter_shared_templates_by_permission(None, &["*:*:*".to_string()], items.clone());
+        assert_eq!(all.len(), 2);
+        // PAT 仍需用户权限与 scope 同时覆盖：monitor:* 只能看操作日志模板。
+        let pat_scopes = vec!["monitor:*".to_string()];
+        let pat =
+            filter_shared_templates_by_permission(Some(&pat_scopes), &["*:*:*".to_string()], items);
+        assert_eq!(pat.len(), 1);
+        assert_eq!(pat[0].id, "et_oper");
+    }
+
+    #[test]
+    fn b654_shared_export_subscriptions_filtered_by_effective_module_permission() {
+        let items = vec![
+            sample_subscription("es_login", AsyncExportModule::Logininfor),
+            sample_subscription("es_user", AsyncExportModule::User),
+        ];
+        assert!(filter_shared_subscriptions_by_permission(None, &[], items.clone()).is_empty());
+        let got = filter_shared_subscriptions_by_permission(
+            None,
+            &["system:user:export".to_string()],
+            items.clone(),
+        );
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, "es_user");
+        let all =
+            filter_shared_subscriptions_by_permission(None, &["*:*:*".to_string()], items.clone());
+        assert_eq!(all.len(), 2);
+        let pat_scopes = vec!["system:user:*".to_string()];
+        let pat = filter_shared_subscriptions_by_permission(
+            Some(&pat_scopes),
+            &["*:*:*".to_string()],
+            items,
+        );
+        assert_eq!(pat.len(), 1);
+        assert_eq!(pat[0].id, "es_user");
     }
 }
