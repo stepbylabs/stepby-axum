@@ -41,6 +41,21 @@ pub struct Model {
     pub status: String,
     /// HTTP 状态码
     pub status_code: Option<i32>,
+    /// b658：重试序号（0=首次投递，N=第 N 次重试；手动与自动重试共用同一计数）
+    pub retry_count: i32,
+    /// b658：自动重试上限快照（默认 3；测试来源或截断载荷为 0）
+    pub max_retry_count: i32,
+    /// b658：下次自动重试到期时间（UTC；NULL=不再排队：成功/死信/测试/存量行）
+    #[serde(
+        serialize_with = "datetime::serialize_opt",
+        deserialize_with = "datetime::deserialize_opt"
+    )]
+    #[ts(as = "Option<String>")]
+    pub next_retry_time: Option<NaiveDateTime>,
+    /// b658：落库 payload 是否被截断（截断体不得作为重试原文重发，fail-closed）
+    pub payload_truncated: bool,
+    /// b658：死信标记（自动重试耗尽或不可自动重试的失败终态，仍可人工重试）
+    pub dead_letter: bool,
     /// 响应体（截断存储）
     pub response: Option<String>,
     /// 错误信息

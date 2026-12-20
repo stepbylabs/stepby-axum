@@ -332,6 +332,26 @@ pub fn web_hook_log_columns() -> Vec<ExcelColumn<SysWebHookLogModel>> {
             header: ("耗时(ms)", "Cost (ms)"),
             getter: |r: &SysWebHookLogModel| CellValue::Number(f64::from(r.cost_ms)),
         },
+        // b658：自动重试/死信治理字段（与列表页同源）
+        ExcelColumn {
+            key: "retryCount",
+            header: ("重试次数/上限", "Retry Count / Max"),
+            getter: |r: &SysWebHookLogModel| {
+                CellValue::Text(format!("{}/{}", r.retry_count, r.max_retry_count).into())
+            },
+        },
+        ExcelColumn {
+            key: "nextRetryTime",
+            header: ("下次重试时间", "Next Retry Time"),
+            getter: |r: &SysWebHookLogModel| CellValue::from_opt_datetime(r.next_retry_time),
+        },
+        ExcelColumn {
+            key: "deadLetter",
+            header: ("死信", "Dead Letter"),
+            getter: |r: &SysWebHookLogModel| {
+                CellValue::Text(if r.dead_letter { "true" } else { "false" }.into())
+            },
+        },
         ExcelColumn {
             key: "createTime",
             header: ("创建时间", "Create Time"),
@@ -485,6 +505,9 @@ mod tests {
                 "targetUrl",
                 "status",
                 "costMs",
+                "retryCount",
+                "nextRetryTime",
+                "deadLetter",
                 "createTime"
             ]
         );

@@ -69,6 +69,7 @@ pub(crate) async fn ensure_webhook_event_tables(db: &DatabaseConnection) -> anyh
     // （原本地 WEBHOOK_SEED_EVENTS 手抄副本已删除；sys_web_hook_service.rs 侧不受影响）
     use migration::m20261003_000002_webhook_event as mig;
     use migration::m20261004_000002_webhook_event_edit as mig_edit;
+    use migration::m20261220_000001_webhook_retry_deadletter as mig_retry;
 
     let backend = db.get_database_backend();
 
@@ -97,6 +98,22 @@ pub(crate) async fn ensure_webhook_event_tables(db: &DatabaseConnection) -> anyh
                 "ALTER TABLE sys_web_hook_log ADD COLUMN {}",
                 mig::WEB_HOOK_LOG_SOURCE_DDL
             ),
+        )
+        .await?;
+    }
+    if sso_table_exists(db, "sys_web_hook_log").await? {
+        // b658：自动退避重试/死信列（DDL 单一来源 = m20261220_000001；三方言通用）
+        for (col, ddl) in mig_retry::WEBHOOK_RETRY_COLUMNS {
+            if !sso_has_column(db, "sys_web_hook_log", col).await? {
+                flow_exec(db, format!("ALTER TABLE sys_web_hook_log ADD COLUMN {ddl}")).await?;
+            }
+        }
+        ensure_tenant_index(
+            db,
+            "sys_web_hook_log",
+            mig_retry::WEBHOOK_RETRY_INDEX_NAME,
+            mig_retry::WEBHOOK_RETRY_INDEX_COLUMNS,
+            false,
         )
         .await?;
     }

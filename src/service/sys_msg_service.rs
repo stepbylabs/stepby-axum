@@ -66,6 +66,30 @@ const DEFAULT_MAX_RETRY: i32 = 3;
 /// （正常释放不依赖 TTL，故取值不影响吞吐，只影响故障止损时长）。
 const MSG_RETRY_LOCK_TTL_SECS: u64 = 120;
 
+/// b658：通知收件地址的日志脱敏口径（日志永远不写完整邮箱/手机号/用户标识）。
+///
+/// - 含 `@` 或 email 渠道：`log_mask_email`（保留首字符与域名，本地部分 `***`）；
+/// - sms 渠道或纯电话形状（数字/`+`/`-`/空格）：`log_mask_phone`（保留前 3 后 4）；
+/// - 其它（site 用户 id、异常形态）：保留首尾各 1 位（过短 fail-closed `***`）。
+///
+/// 统一 trim；空串返回 `***`，避免"空串看起来像没脱敏"。
+pub(crate) fn log_mask_recipient(channel_type: &str, to_addr: &str) -> String {
+    let t = to_addr.trim();
+    if t.is_empty() {
+        return "***".to_string();
+    }
+    if channel_type == "email" || t.contains('@') {
+        return crate::utils::masking::log_mask_email(t);
+    }
+    let phone_shaped = t
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | ' ' | '(' | ')'));
+    if channel_type == "sms" || phone_shaped {
+        return crate::utils::masking::log_mask_phone(t);
+    }
+    crate::utils::masking::mask_keep(t, 1, 1)
+}
+
 /// `sys_msg_channel` / `sys_msg_template` 的启用态取值（'0'=启用 / '1'=停用）。
 const MSG_STATUS_ENABLED: &str = "0";
 
@@ -1728,6 +1752,8 @@ impl SysMsgService {
         content: &str,
         sms_ctx: Option<SmsCloudCtx>,
     ) -> Result<(), ServiceError> {
+        // b658：日志只用脱敏收件地址，完整邮箱/手机号不得进入 tracing。
+        let masked_to = log_mask_recipient(&channel.channel_type, to_addr);
         match channel.channel_type.as_str() {
             "email" => {
                 // b144：与渠道测试同一三态口径。此前这里 `!is_enabled()` 直接返回
@@ -1781,7 +1807,7 @@ impl SysMsgService {
                                 tracing::error!(
                                     "短信投递失败渠道={} to={}: {}",
                                     channel.channel_code,
-                                    to_addr,
+                                    masked_to,
                                     e
                                 );
                                 ServiceError::internal(&crate::tr!("error.msg.sms_send_failed"))
@@ -1794,7 +1820,7 @@ impl SysMsgService {
                         tracing::info!(
                             "短信投递受理成功渠道={} to={} 网关回执={}",
                             channel.channel_code,
-                            to_addr,
+                            masked_to,
                             gateway_id
                         );
                     }
@@ -1845,7 +1871,7 @@ impl SysMsgService {
                                     "云厂商短信受理成功渠道={} provider={:?} to={} code={} 回执={}",
                                     channel.channel_code,
                                     kind,
-                                    to_addr,
+                                    masked_to,
                                     ctx.template_code,
                                     receipt
                                 );
@@ -1860,7 +1886,7 @@ impl SysMsgService {
                                 tracing::error!(
                                     "云厂商短信投递失败渠道={} to={}: {}",
                                     channel.channel_code,
-                                    to_addr,
+                                    masked_to,
                                     e
                                 );
                                 return Err(ServiceError::internal(&crate::tr!(
@@ -1882,7 +1908,7 @@ impl SysMsgService {
                 // 可归因）。非数字/非正数/目标用户不存在一律 Err ⇒ 上层落 '2'、进重试链。
                 let user_id = to_addr.trim().parse::<i64>().map_err(|_| {
                     tracing::warn!(
-                        to_addr = %to_addr,
+                        to_addr = %masked_to,
                         channel = %channel.channel_code,
                         "site 渠道 to_addr 非数字用户 id（此前被静默折成投递成功）"
                     );
@@ -1918,7 +1944,7 @@ impl SysMsgService {
                 match self.pref_repo.find_by_user_id(user_id).await {
                     Ok(Some(pref)) => {
                         if !allows_delivery(PrefChannel::Sysmsg, &pref, &now_hm_str()) {
-                            tracing::info!("站内信被用户消息偏好/免打扰拦截: to={}", to_addr);
+                            tracing::info!("站内信被用户消息偏好/免打扰拦截: to={}", masked_to);
                             return Ok(());
                         }
                     }
@@ -1927,7 +1953,7 @@ impl SysMsgService {
                         tracing::warn!(user_id, error = %e, "站内信偏好读取失败，按默认口径投递（免打扰可能未生效）");
                     }
                 }
-                tracing::info!("消息渠道 site 站内信投递（系统内记录）: to={}", to_addr);
+                tracing::info!("消息渠道 site 站内信投递（系统内记录）: to={}", masked_to);
                 Ok(())
             }
             // 批次十八（G-15b 更优替代）：IM 群机器人——模板渲染后的 content 组装为
@@ -2210,6 +2236,8 @@ impl SysMsgService {
             &content_missing,
         );
         let now = crate::common::datetime::now_naive();
+        // b658：前置校验/发送失败日志同样只写脱敏收件地址。
+        let masked_to = log_mask_recipient(&channel.channel_type, &dto.to_addr);
 
         // G-07 扩展：sms 渠道记录原始参数快照（云厂商重试还原用）；云端模板 code 存在时
         // 组装模板制投递上下文（generic 网关忽略 sms_ctx，自由文本照投）。
@@ -2245,7 +2273,7 @@ impl SysMsgService {
                         tracing::warn!(
                             "消息发送失败 template={}, to={}: {}",
                             dto.template_code,
-                            dto.to_addr,
+                            masked_to,
                             e.message
                         );
                         // 投递失败 → 待重试
@@ -2263,7 +2291,7 @@ impl SysMsgService {
                 tracing::warn!(
                     "消息前置校验失败 template={}, to={}: {}（落 status='2' 待重试行后上抛）",
                     dto.template_code,
-                    dto.to_addr,
+                    masked_to,
                     e.message
                 );
                 (
@@ -4894,5 +4922,83 @@ mod tests {",
             .await
             .expect("查询发送记录")
             .expect("发送记录存在")
+    }
+
+    // ==================== b658 收件地址 PII 日志脱敏 ====================
+
+    #[test]
+    fn b658_log_mask_recipient_masks_contact_and_short_values() {
+        assert_eq!(
+            log_mask_recipient("email", "alice@example.com"),
+            "a***@example.com"
+        );
+        assert_eq!(log_mask_recipient("sms", "13812345678"), "138****5678");
+        let intl = log_mask_recipient("sms", "+8613812345678");
+        assert!(
+            !intl.contains("13812345678"),
+            "国际号码不得完整出现: {intl}"
+        );
+        assert_eq!(
+            log_mask_recipient("site", "alice@example.com"),
+            "a***@example.com",
+            "site 渠道误填邮箱也必须按邮箱口径脱敏"
+        );
+        // 纯数字短串会被识别为电话号码形状：<=7 位 fail-closed 整值掩码
+        assert_eq!(log_mask_recipient("site", "12345"), "***");
+        assert_eq!(log_mask_recipient("site", "abcde"), "a***e");
+        assert_eq!(log_mask_recipient("sms", ""), "***");
+        assert_eq!(log_mask_recipient("site", "   "), "***");
+        assert_eq!(log_mask_recipient("sms", "1"), "***");
+        let opaque = log_mask_recipient("wecom_robot", "opaque-target");
+        assert!(opaque.starts_with('o') && opaque.ends_with('t'));
+        assert!(!opaque.contains("opaque-target"));
+        // 任一口径输出都不得包含完整原始地址
+        for (ch, raw) in [
+            ("email", "bob.smith@example.org"),
+            ("sms", "13900001111"),
+            ("site", "user-12345678"),
+        ] {
+            assert!(!log_mask_recipient(ch, raw).contains(raw));
+        }
+    }
+
+    /// b658 形状锁：生产代码里的 tracing 日志不得把 `to_addr` / `%to_addr` / `dto.to_addr`
+    /// 直接作为收件人插值（必须走 `log_mask_recipient` 的 masked_to）。
+    /// 扫描粒度 = 每条 `tracing::...!(` 到第一个 `);` 的宏体（跨行日志也能命中）。
+    #[test]
+    fn b658_tracing_logs_never_interpolate_raw_recipient() {
+        let src = include_str!("sys_msg_service.rs");
+        let prod = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
+        let mut checked = 0usize;
+        for chunk in prod.split("tracing::").skip(1) {
+            let body = chunk.split(");").next().unwrap_or(chunk);
+            let mentions_recipient = body.contains("to={}")
+                || body.contains("to={ ")
+                || body.contains("to_addr = %")
+                || body.contains("to={:?}");
+            if !mentions_recipient {
+                continue;
+            }
+            checked += 1;
+            for raw in ["dto.to_addr", "%to_addr", ", to_addr,", "to_addr\n"] {
+                assert!(
+                    !body.contains(raw),
+                    "tracing 日志仍直接输出原始收件地址（{raw}），必须改用 masked_to: {}",
+                    body.trim()
+                );
+            }
+        }
+        assert!(
+            checked >= 5,
+            "形状锁采集面塌陷：应扫到 >=5 条带收件人字段的 tracing 日志，实际 {checked}"
+        );
+        assert!(
+            prod.contains("fn log_mask_recipient"),
+            "脱敏 helper 必须存在于生产代码"
+        );
+        assert!(
+            prod.matches("masked_to").count() >= 10,
+            "调度/发送/前置校验日志必须统一引用 masked_to"
+        );
     }
 }

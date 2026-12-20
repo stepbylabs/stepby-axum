@@ -33,7 +33,7 @@ use crate::entity::sys_web_hook_log::{
     Model as SysWebHookLogModel,
 };
 use crate::repository::sys_web_hook::SysWebHookRepository;
-use crate::repository::sys_web_hook_log::SysWebHookLogRepository;
+use crate::repository::sys_web_hook_log::{LogCompletion, SysWebHookLogRepository};
 use crate::repository::sys_webhook_event::SysWebhookEventRepository;
 
 // ==================== 出站投递并发闸（AGENTS.md 工程硬基线 #2）====================
@@ -55,6 +55,16 @@ fn webhook_delivery_gate() -> Arc<tokio::sync::Semaphore> {
     static GATE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     GATE.get_or_init(|| Arc::new(tokio::sync::Semaphore::const_new(WEBHOOK_DELIVERY_PERMITS)))
         .clone()
+}
+
+/// b658：全局出站许可的**唯一获取点**（首次投递与自动重试共用）。
+/// 与 `webhook_delivery_gate()` 一起收敛"全仓只有一处取许可"，防止新增链路绕闸。
+async fn acquire_webhook_delivery_permit() -> Result<tokio::sync::OwnedSemaphorePermit, ServiceError>
+{
+    let gate = webhook_delivery_gate();
+    gate.acquire_owned()
+        .await
+        .map_err(|_| ServiceError::internal(&crate::tr!("error.common.internal")))
 }
 
 // ==================== 事件常量 ====================
@@ -152,8 +162,13 @@ fn legacy_subscribed_column(event_types: &str) -> Result<Option<String>, Service
     encode_subscribed_column(convert_legacy_event_types(event_types))
 }
 
-/// 出站请求最大体长（1 MiB，防止 payload 异常膨胀）
-const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
+/// 出站请求落库最大体长（60 KiB，防止 payload 异常膨胀）。
+///
+/// b658：MySQL `TEXT` 上限 65,535 字节，旧值 1 MiB 在 MySQL 严格模式下会让日志行
+/// 插入直接失败（= 整次业务事件投递失败），且截断标记还会再占用几十字节。降到
+/// 60 KiB 留足标记余量；截断只影响**落库留痕**，真实出站仍发送完整 body；
+/// 一旦截断（`payload_truncated=true`）该行禁止自动/手动重试（fail-closed）。
+const MAX_PAYLOAD_BYTES: usize = 60 * 1024;
 /// 响应体截断存储上限（8 KiB）
 const MAX_STORED_RESPONSE_BYTES: usize = 8 * 1024;
 /// 出站投递超时上限（秒）
@@ -164,8 +179,81 @@ const MAX_SUBSCRIBED_EVENT_KEYS: usize = 100;
 pub const LOG_SOURCE_TEST: &str = "test";
 /// 投递来源：事件派发（emit_event / dispatch_event）
 pub const LOG_SOURCE_DISPATCH: &str = "dispatch";
-/// 投递来源：失败重试
+/// 投递来源：失败重试（手动重试生成的新日志行；自动重试就地更新原行）
 pub const LOG_SOURCE_RETRY: &str = "retry";
+/// b658：新写入失败行的默认自动重试上限（3 次：30s / 120s / 600s 退避）。
+pub const DEFAULT_MAX_RETRY_COUNT: i32 = 3;
+/// b658：自动重试认领租约（秒）。投递中途进程崩溃时，租约到期后由下一轮重投
+/// （至少一次语义；外部回调不可回滚，租约期间不重复认领）。
+const WEBHOOK_AUTO_RETRY_LEASE_SECS: i64 = 300;
+
+/// b658：第 `next_retry_number` 次自动重试（1 起）前的退避秒数。
+///
+/// 采用 30s → 120s → 600s 的递增退避（超出默认 3 次后按 1800s 封顶，防止
+/// 调大上限时线性膨胀）；`next_retry_number <= 1` 统一按 30s 处理。
+pub fn retry_backoff_secs(next_retry_number: i32) -> i64 {
+    match next_retry_number {
+        i32::MIN..=1 => 30,
+        2 => 120,
+        3 => 600,
+        _ => 1800,
+    }
+}
+
+/// b658：失败后的自动重试调度决策（初始投递、自动重试、手动重试子行共用同一状态机）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RetrySchedule {
+    next_retry_time: Option<chrono::NaiveDateTime>,
+    dead_letter: bool,
+}
+
+/// 计算失败行的下一次自动重试时间与死信标记。
+///
+/// 规则（单一事实源）：
+/// - 手动测试（source='test'）：不自动重试，也不标死信（只是测试结果，不进入业务重试链）；
+/// - 载荷被截断：无法原样重发 ⇒ 立即死信（fail-closed，绝不发出损坏 JSON）；
+/// - 重试序号已达上限（`retry_count >= max_retry_count`）：死信；
+/// - 否则：安排下一次重试（退避取 `retry_backoff_secs(retry_count + 1)`）。
+fn schedule_after_failure(
+    now: chrono::NaiveDateTime,
+    retry_count: i32,
+    max_retry_count: i32,
+    payload_truncated: bool,
+    source_is_test: bool,
+) -> RetrySchedule {
+    if source_is_test {
+        return RetrySchedule {
+            next_retry_time: None,
+            dead_letter: false,
+        };
+    }
+    if payload_truncated || retry_count >= max_retry_count {
+        return RetrySchedule {
+            next_retry_time: None,
+            dead_letter: true,
+        };
+    }
+    let next_number = retry_count.saturating_add(1);
+    RetrySchedule {
+        next_retry_time: Some(now + chrono::Duration::seconds(retry_backoff_secs(next_number))),
+        dead_letter: false,
+    }
+}
+
+/// b658：自动重试批处理结果（调度日志与单测共用）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AutoRetryReport {
+    /// 本轮真正发起投递的次数
+    pub attempted: u64,
+    /// 重投成功
+    pub succeeded: u64,
+    /// 重投失败但仍会继续退避（未死信）
+    pub failed: u64,
+    /// 本次失败后进入死信（或到期时发现不可再投递而停止）
+    pub dead_lettered: u64,
+    /// 被其他实例/请求占用、已不满足到期条件等原因跳过
+    pub skipped: u64,
+}
 
 // ==================== DTO ====================
 
@@ -473,6 +561,26 @@ pub struct DeliveryResult {
     pub log_id: i64,
 }
 
+/// b658：自动重试单条结局。
+enum AutoRetryOutcome {
+    Succeeded,
+    Failed,
+    DeadLettered,
+    /// 到期但因租户非 Active / 回调停用或删除 / 载荷不能原样重发而停止自动重试（未出站）
+    Stopped,
+    Skipped,
+}
+
+/// b658：单次 HTTP 出站结果（`send_outbound` 返回值；首次投递与自动重试共用）。
+struct OutboundOutcome {
+    /// "0"=HTTP 2xx 成功，"1"=失败
+    stored_status: &'static str,
+    status_code: Option<i32>,
+    response: Option<String>,
+    error_msg: Option<String>,
+    cost_ms: i32,
+}
+
 /// 回调查配置**出参 VO**（脱敏）
 ///
 /// 安全约束（为何需要独立 VO）：`secret` 是出站请求的 HMAC 签名密钥，若随
@@ -667,6 +775,10 @@ const WEB_HOOK_LOG_SORTABLE_COLUMNS: &[(&str, WebHookLogColumn)] = &[
     ("status", WebHookLogColumn::Status),
     ("status_code", WebHookLogColumn::StatusCode),
     ("cost_ms", WebHookLogColumn::CostMs),
+    // b658：前端重试次数/下次重试时间列可排序（白名单命中才生效）
+    ("retry_count", WebHookLogColumn::RetryCount),
+    ("next_retry_time", WebHookLogColumn::NextRetryTime),
+    ("dead_letter", WebHookLogColumn::DeadLetter),
     ("create_time", WebHookLogColumn::CreateTime),
 ];
 
@@ -1521,6 +1633,8 @@ impl SysWebHookService {
     /// sys_msg_service 已治理的"空参数短信"同族（存 Value + 失败上抛 + 三态）。
     /// 这里让 body 原文直达出站，签名按原 body 重算，content_type 由调用方按真实配置传入，
     /// 从结构上消除"序列化产物反推原始载荷"的降级链。
+    ///
+    /// b658：默认初始重试元数据（0 次已试；业务派发上限 3，手动测试上限 0 不自动重试）。
     async fn deliver_body(
         &self,
         hook: &SysWebHookModel,
@@ -1528,27 +1642,49 @@ impl SysWebHookService {
         body: &str,
         source: Option<&str>,
     ) -> Result<DeliveryResult, ServiceError> {
+        let max_retry_count = if source == Some(LOG_SOURCE_TEST) {
+            0
+        } else {
+            DEFAULT_MAX_RETRY_COUNT
+        };
+        self.deliver_body_with_retry(hook, event_type, body, source, 0, max_retry_count)
+            .await
+    }
+
+    /// b658：按已构造 body 执行出站投递并落一条新日志行（含自动重试链元数据）。
+    ///
+    /// `retry_count`/`max_retry_count` 由调用方传入：首次投递为 0 / 默认上限；
+    /// 手动重试子行为 `parent.retry_count + 1` / `parent.max_retry_count`。
+    async fn deliver_body_with_retry(
+        &self,
+        hook: &SysWebHookModel,
+        event_type: &str,
+        body: &str,
+        source: Option<&str>,
+        retry_count: i32,
+        max_retry_count: i32,
+    ) -> Result<DeliveryResult, ServiceError> {
         // b345：把 16 permits 的出站闸收敛到**唯一出站构造点**。此前 dispatch_event /
         // 事件目录两处各自取闸，而手动测试发送、事件样例发送、失败重试三条链路直接调
         // 本函数绕闸——AGENTS A.2 承诺的"WebHook 投递 16 permits（排队）"对那三条
         // 从来不成立，两个管理员同时重试两批即可各自并发打爆接收方。
         // 必须在**落日志行之前**取闸：闸关闭时若先插 status='0' 行再跳过投递，
         // 那行会永久停在"进行中"（b272 同型死信）。关门只返回 Err、不留半截行。
-        let gate = webhook_delivery_gate();
-        let Ok(_permit) = gate.acquire_owned().await else {
-            tracing::warn!(
-                hook_id = hook.id,
-                event = %event_type,
-                "WebHook 投递闸已关闭，跳过本次出站投递"
-            );
-            return Err(ServiceError::internal(&crate::tr!("error.common.internal")));
+        let _permit = match acquire_webhook_delivery_permit().await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(
+                    hook_id = hook.id,
+                    event = %event_type,
+                    "WebHook 投递闸已关闭，跳过本次出站投递"
+                );
+                return Err(e);
+            }
         };
-        let start = Instant::now();
-        let timeout =
-            Duration::from_secs(hook.timeout_secs.clamp(1, MAX_TIMEOUT_SECS as i32) as u64);
 
-        // 构造日志行（先落库，便于投递期间即可查询“进行中”状态）
         let now = crate::common::datetime::now_naive();
+        let payload_truncated = body.len() > MAX_PAYLOAD_BYTES;
+        let source_is_test = source == Some(LOG_SOURCE_TEST);
         let log_am = SysWebHookLogActiveModel {
             // 运行期产物：归该 WebHook 配置所属租户（可能由事件分发/重试异步触发，无操作者上下文）
             tenant_id: Set(hook.tenant_id),
@@ -1559,6 +1695,11 @@ impl SysWebHookService {
             payload: Set(Some(truncate_utf8(body, MAX_PAYLOAD_BYTES))),
             status: Set("0".to_string()), // 0=处理中/成功，1=失败
             status_code: Set(None),
+            retry_count: Set(retry_count),
+            max_retry_count: Set(max_retry_count),
+            next_retry_time: Set(None),
+            payload_truncated: Set(payload_truncated),
+            dead_letter: Set(false),
             response: Set(None),
             error_msg: Set(None),
             cost_ms: Set(0),
@@ -1569,10 +1710,106 @@ impl SysWebHookService {
         let saved = self.log_repo.insert(log_am).await?;
         let log_id = saved.id;
 
+        // 真正出站：首次投递与自动重试共用 `send_outbound` 单一实现。
+        // 构造请求失败/传输失败也归入失败终态（照常回填），绝不提前 return 留卡死行。
+        let outcome = self.send_outbound(hook, event_type, body).await;
+        let is_ok = outcome.stored_status == "0";
+        let schedule = if is_ok {
+            RetrySchedule {
+                next_retry_time: None,
+                dead_letter: false,
+            }
+        } else {
+            schedule_after_failure(
+                now,
+                retry_count,
+                max_retry_count,
+                payload_truncated,
+                source_is_test,
+            )
+        };
+        let completion_error = if !is_ok && payload_truncated && !source_is_test {
+            Some(format!(
+                "{}；落库载荷超过 {} 字节上限已截断，禁止原样重发",
+                outcome
+                    .error_msg
+                    .clone()
+                    .unwrap_or_else(|| "投递失败".to_string()),
+                MAX_PAYLOAD_BYTES
+            ))
+        } else {
+            outcome.error_msg.clone()
+        };
+        let completion = LogCompletion {
+            status: outcome.stored_status,
+            status_code: outcome.status_code,
+            response: outcome.response.clone(),
+            error_msg: completion_error,
+            cost_ms: outcome.cost_ms,
+            retry_count,
+            next_retry_time: schedule.next_retry_time,
+            dead_letter: schedule.dead_letter,
+        };
+
+        // 回填结果。b272：回填失败先重试一次（DB 抖动多为瞬时）——重试仍失败才上抛。
+        // 卡死在"进行中"的数据面后果由 webhookStaleConverge 每日任务兜底收敛为失败终态。
+        let finish_result = match self
+            .log_repo
+            .finish_log_with_retry(log_id, completion.clone())
+            .await
+        {
+            Ok(r) => Ok(r),
+            Err(first) => {
+                tracing::warn!(
+                    log_id,
+                    error = %first,
+                    "WebHook 投递日志回填失败，立即重试一次"
+                );
+                self.log_repo
+                    .finish_log_with_retry(log_id, completion)
+                    .await
+                    .map_err(|second| {
+                        tracing::error!(
+                            log_id,
+                            error = %second,
+                            "WebHook 投递日志回填重试仍失败：该行将停留「进行中」\
+                             （webhookStaleConverge 每日任务会把超时在途行收敛为失败终态）"
+                        );
+                        second
+                    })
+            }
+        };
+        finish_result?;
+
+        // b72（AGENTS #4 组件级指标内建）：出站投递的请求数/耗时/结局在**唯一一处**记录。
+        // 注意 finish_log 失败走 `?` 提前返回、不计入本指标——那是"审计写入故障"而非
+        // "出站投递故障"，混记会让 webhook 健康度被 DB 抖动冒充（口径失真比缺指标更糟）。
+        self.record_webhook_outcome(&outcome);
+
+        Ok(DeliveryResult {
+            ok: is_ok,
+            status_code: outcome.status_code.unwrap_or(0),
+            response: outcome.response.unwrap_or_default(),
+            error: outcome.error_msg,
+            cost_ms: outcome.cost_ms as u64,
+            log_id,
+        })
+    }
+
+    /// b658：执行一次 HTTP 出站（SSRF 投递期守卫 + 签名 + 超时 + 响应体截断），
+    /// 不含并发闸/落库/回填，首次投递与自动重试共用这一份实现。
+    async fn send_outbound(
+        &self,
+        hook: &SysWebHookModel,
+        event_type: &str,
+        body: &str,
+    ) -> OutboundOutcome {
+        let start = Instant::now();
+        let timeout =
+            Duration::from_secs(hook.timeout_secs.clamp(1, MAX_TIMEOUT_SECS as i32) as u64);
+
         // 出站请求。构造请求本身就需要客户端，所以缺客户端时**在这一条语句里**就归入
-        // "传输失败"终态（Err(String) ⇒ stored_status=1 + error_msg），下面照常 finish_log 回填。
-        // 刻意不在插入日志行之后提前 return：那会把这行永久留在 status="0"（进行中），
-        // 那是数据面上真实的卡死态（db_state_audit 会报，且与"投递失败"混在一起更难查）。
+        // "传输失败"终态（Err(String) ⇒ stored_status=1 + error_msg），由调用方回填。
         // 也不 panic：宿主没有系统信任库是运维事实，不是编程错误
         // （构造与内嵌根证书回落见 [`crate::common::outbound_client`]）。
         //
@@ -1631,11 +1868,11 @@ impl SysWebHookService {
                         builder =
                             builder.header("X-Webhook-Signature", format!("sha256={}", signature));
                     }
-                    // b191：`.build()?` 曾在日志行 insert（1270）之后把 ServiceError 直接上抛，
+                    // b191：`.build()?` 曾在日志行 insert 之后把 ServiceError 直接上抛，
                     // 跳过 finish_log + record_outbound ⇒ 该行永久卡 status="0"（进行中）、重试队列
                     // 每轮跳过、管理端永远显示"投递中"，且出站指标漏记一次失败。构建失败（多为
                     // target_url 非法）与 execute 失败同属"传输失败"终态：映射成 Err(String) 融入
-                    // resp，照常走下面统一的 finish_log + 指标，绝不提前 return（见 1273 注释）。
+                    // resp，照常走下面统一的 finish_log + 指标，绝不提前 return。
                     match builder.body(body.to_string()).build() {
                         Ok(req) => http.execute(req).await.map_err(|e| e.to_string()),
                         Err(e) => Err(format!("WebHook 出站请求构建失败: {e}")),
@@ -1663,7 +1900,7 @@ impl SysWebHookService {
                 };
                 let ok = (200..300).contains(&code);
                 (
-                    if ok { "0" } else { "1" }.to_string(),
+                    if ok { "0" } else { "1" },
                     Some(code),
                     Some(txt),
                     if ok {
@@ -1673,72 +1910,29 @@ impl SysWebHookService {
                     },
                 )
             }
-            Err(e) => ("1".to_string(), None, Some(String::new()), Some(e)),
+            Err(e) => ("1", None, Some(String::new()), Some(e)),
         };
         let cost_ms = start.elapsed().as_millis() as i32;
+        OutboundOutcome {
+            stored_status,
+            status_code,
+            response,
+            error_msg,
+            cost_ms,
+        }
+    }
 
-        // 回填结果。b272：回填失败先重试一次（DB 抖动多为瞬时）——重试仍失败才上抛。
-        // 卡死在"进行中"的数据面后果由 webhookStaleConverge 每日任务兜底收敛为失败终态。
-        let finish_result = match self
-            .log_repo
-            .finish_log(
-                log_id,
-                &stored_status,
-                status_code,
-                response.clone(),
-                error_msg.clone(),
-                cost_ms,
-            )
-            .await
-        {
-            Ok(r) => Ok(r),
-            Err(first) => {
-                tracing::warn!(
-                    log_id,
-                    error = %first,
-                    "WebHook 投递日志回填失败，立即重试一次"
-                );
-                self.log_repo
-                    .finish_log(
-                        log_id,
-                        &stored_status,
-                        status_code,
-                        // clone：response/error_msg 原值在下方 DeliveryResult 里还要用
-                        response.clone(),
-                        error_msg.clone(),
-                        cost_ms,
-                    )
-                    .await
-                    .map_err(|second| {
-                        tracing::error!(
-                            log_id,
-                            error = %second,
-                            "WebHook 投递日志回填重试仍失败：该行将停留「进行中」\
-                             （webhookStaleConverge 每日任务会把超时在途行收敛为失败终态）"
-                        );
-                        second
-                    })
-            }
-        };
-        finish_result?;
-
-        // b72（AGENTS #4 组件级指标内建）：出站投递的请求数/耗时/结局在**唯一一处**记录。
-        // 注意 `finish_log` 失败走 `?` 提前返回、不计入本指标——那是"审计写入故障"而非
-        // "出站投递故障"，混记会让 webhook 健康度被 DB 抖动冒充（口径失真比缺指标更糟）。
+    /// b658：记录 WebHook 出站指标（首次投递与自动重试共用，唯一口径）。
+    fn record_webhook_outcome(&self, outcome: &OutboundOutcome) {
         crate::observability::metrics::MetricsRegistry::global().record_outbound(
             "webhook",
-            if stored_status == "0" { "ok" } else { "error" },
-            cost_ms as f64 / 1000.0,
+            if outcome.stored_status == "0" {
+                "ok"
+            } else {
+                "error"
+            },
+            outcome.cost_ms as f64 / 1000.0,
         );
-
-        Ok(DeliveryResult {
-            ok: stored_status == "0",
-            status_code: status_code.unwrap_or(0),
-            response: response.unwrap_or_default(),
-            error: error_msg,
-            cost_ms: cost_ms as u64,
-            log_id,
-        })
     }
 
     /// 手动测试推送（同步投递并返回结果；不要求回调已保存）
@@ -2144,7 +2338,280 @@ impl SysWebHookService {
         Ok(n)
     }
 
+    /// b658：自动重试调度入口（`webhook_retry_due` 内置任务每分钟调用）。
+    ///
+    /// 处理流程（全部 fail-closed）：
+    /// 1. 取 Active 租户清单（含平台租户 0；读租户事实失败直接 Err，不回退不限制）；
+    /// 2. 查 `status='1' AND next_retry_time <= now` 的到期行（仅在 Active 租户内，防停用租户饿死活租户）；
+    /// 3. 逐行在 `webhook_retry_key(log_id)` 跨实例写闸内：重读行 → Active 门禁观测 →
+    ///    载荷截断/回调停用检查 → CAS 认领租约 → `send_outbound` → 回填结果与下一次退避；
+    /// 4. 自动重试成功置 `status='0'`；失败未耗尽继续排下一次；耗尽/不可投递置 `dead_letter=true`。
+    pub async fn process_due_retries(
+        &self,
+        batch_limit: usize,
+    ) -> Result<AutoRetryReport, ServiceError> {
+        let mut report = AutoRetryReport::default();
+        if batch_limit == 0 {
+            return Ok(report);
+        }
+        let now = crate::common::datetime::now_naive();
+        // b656/b657 同口径：Active 租户过滤在 SQL 层完成；读失败 Err 上抛（不得回退不限制）。
+        let active_tenant_ids = self.tenant_service.active_tenant_ids().await?;
+        let due = self
+            .log_repo
+            .find_due_retry(now, &active_tenant_ids, batch_limit as u64)
+            .await?;
+        if due.is_empty() {
+            return Ok(report);
+        }
+        let hook_ids: Vec<i64> = due.iter().filter_map(|l| l.hook_id).collect();
+        let hooks: std::collections::HashMap<i64, SysWebHookModel> = if hook_ids.is_empty() {
+            Default::default()
+        } else {
+            self.hook_repo
+                .find_by_ids(&hook_ids)
+                .await?
+                .into_iter()
+                .map(|h| (h.id, h))
+                .collect()
+        };
+        for log in due {
+            let log_id = log.id;
+            let hook = log.hook_id.and_then(|id| hooks.get(&id));
+            match self.auto_retry_one(log, hook).await {
+                Ok(AutoRetryOutcome::Succeeded) => {
+                    report.attempted += 1;
+                    report.succeeded += 1;
+                }
+                Ok(AutoRetryOutcome::Failed) => {
+                    report.attempted += 1;
+                    report.failed += 1;
+                }
+                Ok(AutoRetryOutcome::DeadLettered) => {
+                    report.attempted += 1;
+                    report.dead_lettered += 1;
+                }
+                Ok(AutoRetryOutcome::Stopped) => {
+                    // 未真正出站（租户非 Active / 回调停用 / 载荷不可重发等）：
+                    // 记入死信治理数，但不计入 attempted（避免把"没发"报成"重试过"）。
+                    report.dead_lettered += 1;
+                }
+                Ok(AutoRetryOutcome::Skipped) => {
+                    report.skipped += 1;
+                }
+                Err(e) => {
+                    report.skipped += 1;
+                    tracing::error!(
+                        log_id,
+                        error = %e,
+                        "WebHook 自动重试单条处理失败（保留到期状态，下轮继续）"
+                    );
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// b658：自动重试单行（写闸内完成，返回本轮结局）。
+    async fn auto_retry_one(
+        &self,
+        log: SysWebHookLogModel,
+        hook: Option<&SysWebHookModel>,
+    ) -> Result<AutoRetryOutcome, ServiceError> {
+        let log_id = log.id;
+        let hook_cloned = hook.cloned();
+        let key = crate::common::write_guard::webhook_retry_key(log_id);
+        let result = crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            WEBHOOK_RETRY_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            async {
+                // 重读：查询到现在的窗口内可能已被人工重试、删除或改期。
+                let Some(current) = self.log_repo.find_by_id(log_id).await? else {
+                    return Ok(AutoRetryOutcome::Skipped);
+                };
+                if current.status != "1" {
+                    return Ok(AutoRetryOutcome::Skipped);
+                }
+                let now = crate::common::datetime::now_naive();
+                let Some(due_at) = current.next_retry_time else {
+                    return Ok(AutoRetryOutcome::Skipped);
+                };
+                if due_at > now {
+                    return Ok(AutoRetryOutcome::Skipped);
+                }
+                // 单行门禁观测（b657 通道 WebhookRetry；后台跳过传 Skipped，HTTP 人工传 Rejected）。
+                match self
+                    .tenant_service
+                    .ensure_tenant_active_observed(
+                        crate::common::tenant::TenantGateChannel::WebhookRetry,
+                        crate::common::tenant::TenantGateDecision::Skipped,
+                        current.tenant_id,
+                    )
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(e) if e.code == 403 => {
+                        let msg = format!(
+                            "{}；目标租户当前非 Active，自动重试已停止（恢复后可人工重试）",
+                            current.error_msg.clone().unwrap_or_default()
+                        );
+                        self.log_repo
+                            .stop_auto_retry_as_dead_letter(
+                                current.id,
+                                current.retry_count,
+                                Some(msg),
+                            )
+                            .await?;
+                        return Ok(AutoRetryOutcome::Stopped);
+                    }
+                    Err(e) => return Err(e),
+                }
+                // 不可原样重发的终态：截断载荷 / 回调已删除 / 回调已停用 / 载荷缺失。
+                let dead_reason: Option<String> = if current.payload_truncated {
+                    Some(format!(
+                        "{}；原载荷超过存储上限被截断，禁止原样重发",
+                        current.error_msg.clone().unwrap_or_default()
+                    ))
+                } else {
+                    match &hook_cloned {
+                        None => Some(format!(
+                            "{}；回调配置已删除，自动重试已停止",
+                            current.error_msg.clone().unwrap_or_default()
+                        )),
+                        Some(h) if h.status != "0" => Some(format!(
+                            "{}；回调配置已停用，自动重试已停止（重新启用后可人工重试）",
+                            current.error_msg.clone().unwrap_or_default()
+                        )),
+                        Some(_) => None,
+                    }
+                };
+                if let Some(msg) = dead_reason {
+                    self.log_repo
+                        .stop_auto_retry_as_dead_letter(current.id, current.retry_count, Some(msg))
+                        .await?;
+                    return Ok(AutoRetryOutcome::Stopped);
+                }
+                let h = hook_cloned.as_ref().expect("上方已排除 None 分支");
+                let Some((body, content_type)) =
+                    retry_body_from_log(current.payload.as_deref(), Some(&h.content_type))
+                else {
+                    let msg = format!(
+                        "{}；原记录无 payload，无法原样重发",
+                        current.error_msg.clone().unwrap_or_default()
+                    );
+                    self.log_repo
+                        .stop_auto_retry_as_dead_letter(current.id, current.retry_count, Some(msg))
+                        .await?;
+                    return Ok(AutoRetryOutcome::Stopped);
+                };
+                let virtual_hook = SysWebHookModel {
+                    // 投递归属沿用原记录租户，目标/密钥/超时取当前回调配置
+                    tenant_id: current.tenant_id,
+                    id: h.id,
+                    hook_name: current
+                        .hook_name
+                        .clone()
+                        .unwrap_or_else(|| h.hook_name.clone()),
+                    event_types: String::new(),
+                    subscribed_events: None,
+                    target_url: h.target_url.clone(),
+                    secret: h.secret.clone(),
+                    content_type,
+                    timeout_secs: h.timeout_secs,
+                    status: "0".to_string(),
+                    remark: None,
+                    create_by: None,
+                    create_time: None,
+                    update_by: None,
+                    update_time: None,
+                    del_flag: "0".to_string(),
+                };
+                // 16 permits 出站闸仍走唯一构造点语义：先取闸再认领租约，闸关闭时不消耗租约。
+                let Ok(_permit) = acquire_webhook_delivery_permit().await else {
+                    tracing::warn!(log_id, "WebHook 自动重试闸已关闭，保留到期状态");
+                    return Ok(AutoRetryOutcome::Skipped);
+                };
+                // CAS 认领：把 next_retry_time 置为租约截止时间；并发认领只有一个成功。
+                let lease_until = now + chrono::Duration::seconds(WEBHOOK_AUTO_RETRY_LEASE_SECS);
+                let claimed = self
+                    .log_repo
+                    .claim_due_retry(current.id, now, lease_until)
+                    .await?;
+                if claimed == 0 {
+                    return Ok(AutoRetryOutcome::Skipped);
+                }
+                let outcome = self
+                    .send_outbound(&virtual_hook, &current.event_type, &body)
+                    .await;
+                let is_ok = outcome.stored_status == "0";
+                let new_retry_count = current.retry_count.saturating_add(1);
+                let schedule = if is_ok {
+                    RetrySchedule {
+                        next_retry_time: None,
+                        dead_letter: false,
+                    }
+                } else {
+                    schedule_after_failure(
+                        crate::common::datetime::now_naive(),
+                        new_retry_count,
+                        current.max_retry_count,
+                        current.payload_truncated,
+                        false,
+                    )
+                };
+                let completion = LogCompletion {
+                    status: outcome.stored_status,
+                    status_code: outcome.status_code,
+                    response: outcome.response.clone(),
+                    error_msg: outcome.error_msg.clone(),
+                    cost_ms: outcome.cost_ms,
+                    retry_count: new_retry_count,
+                    next_retry_time: schedule.next_retry_time,
+                    dead_letter: schedule.dead_letter,
+                };
+                self.log_repo
+                    .finish_log_with_retry(current.id, completion)
+                    .await?;
+                self.record_webhook_outcome(&outcome);
+                if is_ok {
+                    tracing::info!(
+                        log_id,
+                        retry_count = new_retry_count,
+                        "WebHook 自动重试成功"
+                    );
+                    Ok(AutoRetryOutcome::Succeeded)
+                } else if schedule.dead_letter {
+                    tracing::warn!(
+                        log_id,
+                        retry_count = new_retry_count,
+                        "WebHook 自动重试耗尽，进入死信（保留人工重试入口）"
+                    );
+                    Ok(AutoRetryOutcome::DeadLettered)
+                } else {
+                    tracing::warn!(
+                        log_id,
+                        retry_count = new_retry_count,
+                        "WebHook 自动重试仍未成功，已安排下一次退避"
+                    );
+                    Ok(AutoRetryOutcome::Failed)
+                }
+            },
+        )
+        .await;
+        match result {
+            Ok(outcome) => Ok(outcome),
+            Err(e) if e.code == 429 => Ok(AutoRetryOutcome::Skipped),
+            Err(e) => Err(e),
+        }
+    }
+
     /// 重试失败记录（按已保存的 payload 重新投递到原目标）
+    ///
+    /// b658：手动重试生成一条新日志行（保留原失败行审计），子行继承重试序号与上限；
+    /// 成功/失败回填后清空父行 `next_retry_time`（人工接管，避免自动调度重复投递）。
+    /// `payload_truncated=true` 的行一律 fail-closed 跳过（截断体无法原样重发）。
     pub async fn retry_logs(
         &self,
         ids: Vec<i64>,
@@ -2178,14 +2645,6 @@ impl SysWebHookService {
             }
         }
         let mut ok_count = 0usize;
-        // b71 三项同点治理（retry_logs 此前为该族唯一遗漏点）：
-        // ① N+1：hook 快照由循环逐个 `find_by_id` 收敛为一次 `find_by_ids` 批查；
-        // ② 吞错：原 `_ =>` 分支把**数据库故障**与"hook 已删除"折叠成同一条兜底路径，
-        //    故障时静默改用记录快照 URL + **无密钥**投递——接收方按签名校验必然拒收，
-        //    接口却回报成功（fail-open）。现在 DB 故障经 `?` 显式上抛；
-        // ③ 谎报成功：原实现丢弃 `deliver` 结果并无条件 `ok_count += 1`，与紧邻注释
-        //    "成功以交付结果为准"自相矛盾——返回的是"尝试数"而非"成功数"，运维据此
-        //    会误判链路已恢复。现在只计 `DeliveryResult.ok`，失败逐条 WARN 留痕。
         let hook_ids: Vec<i64> = failed.iter().filter_map(|l| l.hook_id).collect();
         let hooks: std::collections::HashMap<i64, SysWebHookModel> = if hook_ids.is_empty() {
             Default::default()
@@ -2198,35 +2657,35 @@ impl SysWebHookService {
                 .collect()
         };
         for log in failed {
-            // 依据记录快照构造虚拟 hook 重新投递（hook 可能已删除：删除态历史密钥不可恢复，
-            // 按原样以无密钥投递，语义与改造前一致）
-            // G-14：EncryptedString 读取已自动 unseal——虚拟 hook 直接持有
-            // Option<EncryptedString>（deliver 签名点统一从 .0 取明文）
-            let (hook_id, target_url, secret, hook_content_type) =
+            // b658：截断载荷无法原样重发（先于任何出站/写闸判定，fail-closed 跳过）。
+            if log.payload_truncated {
+                tracing::warn!(
+                    retry_of_log = log.id,
+                    "WebHook 重试跳过：原载荷已截断，禁止原样重发"
+                );
+                continue;
+            }
+            let (hook_id, target_url, secret, hook_content_type, timeout_secs) =
                 match log.hook_id.and_then(|id| hooks.get(&id)) {
                     Some(h) => (
                         h.id,
                         h.target_url.clone(),
                         h.secret.clone(),
                         Some(h.content_type.clone()),
+                        h.timeout_secs,
                     ),
                     None => (
                         log.hook_id.unwrap_or(-1),
                         log.target_url.clone(),
                         None,
                         None,
+                        10,
                     ),
                 };
-            // b216：原样重发 log.payload 里保存的**投递体文本**，不再反序列化回 Value
-            // 再重建 body。此前 `from_str(..).ok().unwrap_or_else(空壳)` 对 form-urlencoded
-            // （存的是 `a=1&b=2`）与超长截断体必然失败，静默发出丢失全部业务字段的空壳事件，
-            // 且 content_type 硬编码 json。出站事实不可撤回，解析失败不得回退占位载荷。
             let (body, content_type) =
                 match retry_body_from_log(log.payload.as_deref(), hook_content_type.as_deref()) {
                     Some(v) => v,
                     None => {
-                        // 历史脏数据：payload 缺失 ⇒ 没有可重发的原始事实，fail-closed 跳过，
-                        // 绝不凭 event_type 编一个空壳投出去（与 sys_msg_service 三态同口径）。
                         tracing::warn!(
                             retry_of_log = log.id,
                             "WebHook 重试跳过：原记录无 payload，无法原样重发"
@@ -2234,8 +2693,18 @@ impl SysWebHookService {
                         continue;
                     }
                 };
+            let child_source = if log.source.as_deref() == Some(LOG_SOURCE_TEST) {
+                LOG_SOURCE_TEST
+            } else {
+                LOG_SOURCE_RETRY
+            };
+            let child_max_retry = if log.source.as_deref() == Some(LOG_SOURCE_TEST) {
+                0
+            } else {
+                log.max_retry_count.max(0)
+            };
+            let child_retry_count = log.retry_count.saturating_add(1);
             let hook = SysWebHookModel {
-                // 投递用临时构造（不入库）：tenant_id 沿用原记录，保证重试产物归属不变
                 tenant_id: log.tenant_id,
                 id: hook_id,
                 hook_name: log.hook_name.clone().unwrap_or_default(),
@@ -2244,7 +2713,7 @@ impl SysWebHookService {
                 target_url,
                 secret,
                 content_type,
-                timeout_secs: 10,
+                timeout_secs,
                 status: "0".to_string(),
                 remark: None,
                 create_by: None,
@@ -2253,11 +2722,6 @@ impl SysWebHookService {
                 update_time: None,
                 del_flag: "0".to_string(),
             };
-            // b232：按 log_id 抢跨实例互斥闸，覆盖"投递 → 写新日志行"整窗。
-            // 两次并发重试同一条失败日志时只有一个拿到闸，另一个跳过——否则目标端点
-            // 收到两份相同签名的重放 payload（外部事实不可撤回）。
-            // 闸放在所有前置判定（租户校验、payload 原样解析）之后：判定失败的分支先
-            // `continue`，不会"认领了却没投"；抢不到闸时把该条当作"另一路正在重试"跳过。
             let log_id = log.id;
             let key = crate::common::write_guard::webhook_retry_key(log_id);
             let deliver = crate::common::write_guard::with_write_guard(
@@ -2266,20 +2730,31 @@ impl SysWebHookService {
                 WEBHOOK_RETRY_LOCK_TTL_SECS,
                 || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
                 async {
-                    // deliver_body 内部会再写一条新记录；成功以交付结果为准
                     match self
-                        .deliver_body(&hook, &log.event_type, &body, Some(LOG_SOURCE_RETRY))
+                        .deliver_body_with_retry(
+                            &hook,
+                            &log.event_type,
+                            &body,
+                            Some(child_source),
+                            child_retry_count,
+                            child_max_retry,
+                        )
                         .await
                     {
-                        Ok(r) if r.ok => Ok(true),
                         Ok(r) => {
-                            tracing::warn!(
-                                retry_of_log = log_id,
-                                status_code = r.status_code,
-                                error = ?r.error,
-                                "WebHook 重试投递未成功"
-                            );
-                            Ok(false)
+                            // 人工已接管：清空父行自动重试排期，防止后续调度重复投递同一事件。
+                            self.log_repo.clear_next_retry(log_id).await?;
+                            if r.ok {
+                                Ok(true)
+                            } else {
+                                tracing::warn!(
+                                    retry_of_log = log_id,
+                                    status_code = r.status_code,
+                                    error = ?r.error,
+                                    "WebHook 重试投递未成功"
+                                );
+                                Ok(false)
+                            }
                         }
                         Err(e) => {
                             tracing::warn!(retry_of_log = log_id, error = %e, "WebHook 重试投递异常");
@@ -2296,7 +2771,7 @@ impl SysWebHookService {
                     retry_of_log = log_id,
                     "WebHook 重试跳过：另一路正在重试同一条日志（跨实例互斥闸）"
                 ),
-                Err(e) => return Err(e), // 存储不可用 fail-closed，不得静默吞成"跳过"
+                Err(e) => return Err(e),
             }
         }
         Ok(ok_count)
@@ -3541,17 +4016,18 @@ mod tests {
             .next()
             .expect("测试模块边界必须存在");
 
+        // b658：两条互斥写路径（人工 retry_logs / 自动 auto_retry_one）各有一处且仅一处写闸
         assert_eq!(
             src.matches("with_write_guard(").count(),
-            1,
-            "重试闸只允许抢一次"
+            2,
+            "写闸调用点应恰为 2：人工重试 + 自动重试各一处（新增路径必须登记）"
         );
         assert_eq!(
-            src.matches("webhook_retry_key(").count(),
-            1,
-            "锁键必须由 webhook_retry_key 单点派生"
+            src.matches("write_guard::webhook_retry_key(").count(),
+            2,
+            "锁键必须由 webhook_retry_key 单点派生（两条路径各一次）"
         );
-        // 抢闸语句必须出现在 retry_logs 函数体内
+        // 人工重试：抢闸在 retry_logs 内且先于投递
         let start = src
             .find("pub async fn retry_logs(")
             .expect("retry_logs 必须存在");
@@ -3560,27 +4036,60 @@ mod tests {
             .expect("retry_logs 之后应有边界注释");
         let body = &src[start..start + next_fn];
         assert!(
-            body.contains("with_write_guard("),
-            "抢闸必须在 retry_logs 内"
+            body.matches("with_write_guard(").count() == 1,
+            "抢闸必须在 retry_logs 内且唯一"
         );
         assert!(
-            body.find("with_write_guard(").unwrap() < body.find("deliver_body(").unwrap(),
+            body.find("with_write_guard(").unwrap()
+                < body.find("deliver_body_with_retry(").unwrap(),
             "必须先抢闸再投递（顺序反了等于没闸）"
         );
         assert!(
             body.contains("webhook_retry_key(log_id)"),
             "锁键必须按日志主键分片"
         );
-        // fail-closed：429 分支不可静默吞成跳过（存储不可用必须上抛）
+        // fail-closed：非 429 错误必须上抛（存储不可用必须 fail-closed，不得吞成跳过）
         assert!(
             body.contains("Err(e) => return Err(e)"),
             "存储不可用必须 fail-closed 上抛，不得吞成跳过"
         );
+        // 自动重试：写闸 → 认领租约 → 出站，三段顺序不可倒置
+        let a_start = src
+            .find("async fn auto_retry_one(")
+            .expect("auto_retry_one 必须存在");
+        let a_end = src[a_start..]
+            .find("/// 重试失败记录")
+            .expect("auto_retry_one 之后应有下一方法注释");
+        let a_body = &src[a_start..a_start + a_end];
+        assert!(
+            a_body.matches("with_write_guard(").count() == 1,
+            "自动重试抢闸必须唯一落在 auto_retry_one 内"
+        );
+        let guard_at = a_body.find("with_write_guard(").unwrap();
+        let claim_at = a_body
+            .find("claim_due_retry(")
+            .expect("自动重试必须 CAS 认领租约");
+        let send_at = a_body
+            .find("send_outbound(")
+            .expect("自动重试必须走统一出站实现");
+        assert!(
+            guard_at < claim_at && claim_at < send_at,
+            "自动重试顺序必须为 写闸 → CAS 认领 → 出站"
+        );
+        // 自动重试对锁忙(429)跳过、对存储故障(503 等)上抛，不能把后端故障吞成跳过
+        assert!(
+            a_body.contains("Err(e) if e.code == 429 => Ok(AutoRetryOutcome::Skipped)"),
+            "仅 429 锁忙可转为 Skipped"
+        );
+        assert!(
+            a_body.contains("Err(e) => Err(e)"),
+            "存储不可用必须 fail-closed 上抛"
+        );
     }
 
-    /// b345：16 permits 的出站闸必须在**唯一出站构造点** `deliver_body()` 取一次。
-    /// 此前事件派发两处各取一次，而测试发送/样例发送/失败重试直接绕闸 ⇒
-    /// AGENTS A.2 的"WebHook 投递 16 permits（排队）"对那三条链不成立。
+    /// b345/b658：16 permits 的出站闸必须收敛到**唯一许可获取函数** `acquire_webhook_delivery_permit()`；
+    /// 首次投递（deliver_body_with_retry）与自动重试（auto_retry_one）都必须调用它，
+    /// 且首次投递在落日志行之前、自动重试在 CAS 认领/出站之前取闸。
     #[test]
     fn every_webhook_outbound_takes_the_shared_delivery_gate() {
         const FULL: &str = include_str!("../service/sys_web_hook_service.rs");
@@ -3588,21 +4097,27 @@ mod tests {
             .split("#[cfg(test)]")
             .next()
             .expect("测试模块边界必须存在");
-        let take = "let gate = webhook_delivery_gate();";
+        let gate_fn = "fn webhook_delivery_gate() -> Arc<tokio::sync::Semaphore>";
         assert_eq!(
-            src.matches(take).count(),
+            src.matches(gate_fn).count(),
             1,
-            "取闸点必须唯一；派发/测试/重试各自取闸等于没有任何一条能约束全局并发"
+            "全局 Semaphore 构造点必须唯一"
         );
         assert_eq!(
-            src.matches("acquire_owned().await").count(),
+            src.matches("gate.acquire_owned()").count(),
             1,
-            "许可获取点必须唯一（b345 收口后派发侧不再重复取）"
+            "许可 acquire 必须唯一收敛在 acquire_webhook_delivery_permit 内"
         );
-        // 花括号配对取体（b324 取体陷阱：不能用下一个 fn 名粗切，函数体内可能同名）
+        assert_eq!(
+            src.matches("acquire_webhook_delivery_permit().await")
+                .count(),
+            2,
+            "首次投递与自动重试两条真实出站路径都必须走统一许可获取点"
+        );
+        // 花括号配对取 deliver_body_with_retry 函数体
         let start = src
-            .find("async fn deliver_body(")
-            .expect("deliver_body 必须存在");
+            .find("async fn deliver_body_with_retry(")
+            .expect("deliver_body_with_retry 必须存在");
         let open = start + src[start..].find('{').expect("函数体必须存在");
         let mut depth = 0usize;
         let mut end = None;
@@ -3617,16 +4132,33 @@ mod tests {
                 }
             }
         }
-        let body = &src[start..end.expect("deliver_body 花括号必须闭合")];
+        let body = &src[start..end.expect("deliver_body_with_retry 花括号必须闭合")];
         let at = body
-            .find(take)
-            .expect("取闸必须落在 deliver_body 体内（不是外面包一层）");
+            .find("acquire_webhook_delivery_permit().await")
+            .expect("取闸必须落在 deliver_body_with_retry 体内（不是外面包一层）");
         let insert = body
             .find("let saved = self.log_repo.insert(log_am)")
             .expect("落日志行的语句必须存在（顺序判据的锚点）");
         assert!(
             at < insert,
             "闸必须在落 status='0' 日志行之前：先落行再发现闸关闭会留下永久'进行中'死信"
+        );
+        // 自动重试同样在本函数体内取闸，且先于 CAS 认领与出站
+        let a_start = src
+            .find("async fn auto_retry_one(")
+            .expect("auto_retry_one 必须存在");
+        let a_end = src[a_start..]
+            .find("/// 重试失败记录")
+            .expect("auto_retry_one 之后应有下一方法注释");
+        let a_body = &src[a_start..a_start + a_end];
+        let a_at = a_body
+            .find("acquire_webhook_delivery_permit().await")
+            .expect("自动重试必须走统一许可获取点");
+        let a_claim = a_body.find("claim_due_retry(").expect("必须有 CAS 认领");
+        let a_send = a_body.find("send_outbound(").expect("必须有出站调用");
+        assert!(
+            a_at < a_claim && a_claim < a_send,
+            "自动重试必须先取闸再 CAS 认领再出站（否则闸满会白耗租约）"
         );
     }
 
@@ -4015,5 +4547,426 @@ mod tests {
             .expect("回查回调记录")
             .expect("原记录存在");
         assert_eq!(row.error_msg.as_deref(), Some("failed"));
+    }
+
+    // ==================== b658 自动退避重试 / 死信治理 ====================
+
+    #[test]
+    fn b658_retry_backoff_and_schedule_matrix() {
+        let now = chrono::NaiveDateTime::parse_from_str("2026-12-20 12:00:00", "%Y-%m-%d %H:%M:%S")
+            .unwrap();
+        assert_eq!(retry_backoff_secs(1), 30);
+        assert_eq!(retry_backoff_secs(2), 120);
+        assert_eq!(retry_backoff_secs(3), 600);
+        assert_eq!(retry_backoff_secs(9), 1800);
+        assert_eq!(retry_backoff_secs(0), 30);
+
+        // 首次失败：安排 30s 后第 1 次自动重试
+        let s0 = schedule_after_failure(now, 0, DEFAULT_MAX_RETRY_COUNT, false, false);
+        assert_eq!(
+            s0.next_retry_time,
+            Some(now + chrono::Duration::seconds(30))
+        );
+        assert!(!s0.dead_letter);
+        // 第 1 次重试失败：安排 120s 后第 2 次
+        let s1 = schedule_after_failure(now, 1, DEFAULT_MAX_RETRY_COUNT, false, false);
+        assert_eq!(
+            s1.next_retry_time,
+            Some(now + chrono::Duration::seconds(120))
+        );
+        assert!(!s1.dead_letter);
+        // 第 2 次重试失败：安排 600s 后第 3 次
+        let s2 = schedule_after_failure(now, 2, DEFAULT_MAX_RETRY_COUNT, false, false);
+        assert_eq!(
+            s2.next_retry_time,
+            Some(now + chrono::Duration::seconds(600))
+        );
+        assert!(!s2.dead_letter);
+        // 耗尽（retry_count == max）：不再排队并标死信
+        let s3 = schedule_after_failure(now, 3, DEFAULT_MAX_RETRY_COUNT, false, false);
+        assert_eq!(s3.next_retry_time, None);
+        assert!(s3.dead_letter);
+        // 上限 0（测试来源 / 显式禁止）：立即死信
+        let s4 = schedule_after_failure(now, 0, 0, false, false);
+        assert_eq!(s4.next_retry_time, None);
+        assert!(s4.dead_letter);
+        // 截断载荷：即使还有预算也立即死信（fail-closed）
+        let s5 = schedule_after_failure(now, 0, 3, true, false);
+        assert_eq!(s5.next_retry_time, None);
+        assert!(s5.dead_letter);
+        // 手动测试（source=test）：不自动重试、也不标死信（与业务失败链分离）
+        let s6 = schedule_after_failure(now, 0, 3, false, true);
+        assert_eq!(s6.next_retry_time, None);
+        assert!(!s6.dead_letter);
+    }
+
+    #[test]
+    fn b658_payload_budget_fits_mysql_text_column() {
+        // MySQL TEXT 上限 65,535 字节：上限 + 截断标记必须留足余量
+        let sample = "中".repeat(MAX_PAYLOAD_BYTES); // 3 bytes/char
+        let stored = truncate_utf8(&sample, MAX_PAYLOAD_BYTES);
+        assert!(
+            stored.len() <= MAX_PAYLOAD_BYTES + 128,
+            "截断产物必须 <= 上限 + 标记余量，实际 {}",
+            stored.len()
+        );
+        assert!(
+            stored.len() < 65_535,
+            "截断产物必须能写入 MySQL TEXT，实际 {}",
+            stored.len()
+        );
+        assert!(stored.contains("…[截断 "), "截断标记必须保留以便诊断");
+    }
+
+    async fn b658_insert_hook(
+        db: &DatabaseConnection,
+        target_url: String,
+        timeout_secs: i32,
+    ) -> SysWebHookModel {
+        let repo = SysWebHookRepository::new(db.clone());
+        repo.insert(SysWebHookActiveModel {
+            tenant_id: Set(0),
+            hook_name: Set("b658-autoretry".to_string()),
+            event_types: Set("login.success".to_string()),
+            subscribed_events: Set(None),
+            target_url: Set(target_url),
+            secret: Set(None),
+            content_type: Set("json".to_string()),
+            timeout_secs: Set(timeout_secs),
+            status: Set("0".to_string()),
+            remark: Set(None),
+            create_by: Set(None),
+            create_time: Set(None),
+            update_by: Set(None),
+            update_time: Set(None),
+            del_flag: Set("0".to_string()),
+            id: sea_orm::NotSet,
+        })
+        .await
+        .expect("插入 b658 回调")
+    }
+
+    /// 启动本地 HTTP 接收桩：按 `statuses` 顺序逐个连接应答，返回 `(url, captured_requests)`。
+    async fn b658_spawn_listener(
+        statuses: Vec<u16>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for status in statuses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut tmp = vec![0u8; 16 * 1024];
+                loop {
+                    let n = match tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        socket.read(&mut tmp),
+                    )
+                    .await
+                    {
+                        Ok(Ok(n)) => n,
+                        _ => 0,
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    let Some(hpos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&raw[..hpos]).to_ascii_lowercase();
+                    let cl = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if raw.len() >= hpos + 4 + cl {
+                        break;
+                    }
+                }
+                captured.push(String::from_utf8_lossy(&raw).to_string());
+                let body = r#"{"b658":true}"#;
+                let reason = if status == 200 { "OK" } else { "ERR" };
+                let resp = format!(
+                    "HTTP/1.1 {} {}\r\ncontent-length: {}\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{}",
+                    status,
+                    reason,
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+            captured
+        });
+        (format!("http://{}:{}/hook", addr.ip(), addr.port()), handle)
+    }
+
+    async fn b658_force_due(db: &DatabaseConnection, log_id: i64) {
+        use sea_orm::ConnectionTrait;
+        let past = (crate::common::datetime::now_naive() - chrono::Duration::minutes(1))
+            .format("%Y-%m-%d %H:%M:%S");
+        db.execute_unprepared(&format!(
+            "UPDATE sys_web_hook_log SET next_retry_time = '{past}' WHERE id = {log_id}"
+        ))
+        .await
+        .expect("把到期时间改到过去");
+    }
+
+    #[tokio::test]
+    async fn b658_auto_retry_succeeds_and_updates_same_row() {
+        let (url, server) = b658_spawn_listener(vec![500, 200]).await;
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let svc = SysWebHookService::new(
+            db.clone(),
+            Arc::new(crate::shared_store::local_store::LocalStore::new(
+                db.clone(),
+            )),
+        );
+        let hook = b658_insert_hook(&db, url, 5).await;
+        let first = svc
+            .deliver(
+                &hook,
+                "login.success",
+                &serde_json::json!({"b658":"retry-ok"}),
+                Some(LOG_SOURCE_DISPATCH),
+            )
+            .await
+            .expect("首次投递调用成功（HTTP 500 落失败日志）");
+        assert!(!first.ok, "首次应失败");
+        let failed = svc.get_log_by_id(first.log_id, 0).await.unwrap();
+        assert_eq!(failed.status, "1");
+        assert_eq!(failed.retry_count, 0);
+        assert_eq!(failed.max_retry_count, DEFAULT_MAX_RETRY_COUNT);
+        assert!(
+            failed.next_retry_time.is_some(),
+            "首次失败必须安排下次自动重试"
+        );
+        assert!(!failed.dead_letter);
+        assert!(!failed.payload_truncated);
+        b658_force_due(&db, failed.id).await;
+
+        let report = svc.process_due_retries(10).await.expect("自动重试批处理");
+        assert_eq!(report.attempted, 1, "应真正发起一次自动重试: {report:?}");
+        assert_eq!(report.succeeded, 1, "第二次 200 应成功: {report:?}");
+        let done = svc.get_log_by_id(failed.id, 0).await.unwrap();
+        assert_eq!(done.status, "0");
+        assert_eq!(done.retry_count, 1, "重试序号应递增");
+        assert!(done.next_retry_time.is_none(), "成功后不再排队");
+        assert!(!done.dead_letter);
+        assert_eq!(done.status_code, Some(200));
+
+        let reqs = server.await.unwrap();
+        assert_eq!(reqs.len(), 2, "应真实收到 2 次出站请求");
+        assert!(
+            reqs.iter().all(|r| r.contains("retry-ok")),
+            "自动重试必须原样重发首次 payload"
+        );
+        // 再次扫描无到期行
+        let again = svc.process_due_retries(10).await.unwrap();
+        assert_eq!(again.attempted, 0);
+    }
+
+    #[tokio::test]
+    async fn b658_auto_retry_exhaustion_marks_dead_letter() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let svc = SysWebHookService::new(
+            db.clone(),
+            Arc::new(crate::shared_store::local_store::LocalStore::new(
+                db.clone(),
+            )),
+        );
+        let hook = b658_insert_hook(&db, "http://127.0.0.1:1/b658-dead".to_string(), 2).await;
+        let first = svc
+            .deliver(
+                &hook,
+                "login.success",
+                &serde_json::json!({"b658":"dead-letter"}),
+                Some(LOG_SOURCE_DISPATCH),
+            )
+            .await
+            .expect("首次投递落失败日志");
+        assert!(!first.ok);
+        let log_id = first.log_id;
+        for attempt in 1..=DEFAULT_MAX_RETRY_COUNT {
+            b658_force_due(&db, log_id).await;
+            let report = svc.process_due_retries(10).await.expect("自动重试批处理");
+            assert_eq!(report.attempted, 1, "第 {attempt} 次自动重试应出站");
+            if attempt < DEFAULT_MAX_RETRY_COUNT {
+                assert_eq!(report.failed, 1, "第 {attempt} 次失败但未耗尽");
+            } else {
+                assert_eq!(report.dead_lettered, 1, "第 {attempt} 次失败后应进入死信");
+            }
+        }
+        let log = svc.get_log_by_id(log_id, 0).await.unwrap();
+        assert_eq!(log.status, "1");
+        assert_eq!(log.retry_count, DEFAULT_MAX_RETRY_COUNT);
+        assert!(log.next_retry_time.is_none(), "耗尽后不得再排队");
+        assert!(log.dead_letter, "耗尽后必须标记死信");
+        let again = svc.process_due_retries(10).await.unwrap();
+        assert_eq!(again.attempted, 0, "死信行不得再次自动投递");
+    }
+
+    #[tokio::test]
+    async fn b658_truncated_payload_is_dead_letter_and_never_retried() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let svc = SysWebHookService::new(
+            db.clone(),
+            Arc::new(crate::shared_store::local_store::LocalStore::new(
+                db.clone(),
+            )),
+        );
+        let hook = b658_insert_hook(&db, "http://127.0.0.1:1/b658-trunc".to_string(), 2).await;
+        let huge = "x".repeat(MAX_PAYLOAD_BYTES + 1024);
+        let first = svc
+            .deliver(
+                &hook,
+                "login.success",
+                &serde_json::json!({"huge": huge}),
+                Some(LOG_SOURCE_DISPATCH),
+            )
+            .await
+            .expect("超大载荷首次投递仍应落日志");
+        assert!(!first.ok);
+        let log = svc.get_log_by_id(first.log_id, 0).await.unwrap();
+        assert!(log.payload_truncated, "超限载荷必须标记截断");
+        assert!(log.next_retry_time.is_none(), "截断载荷不得自动排队");
+        assert!(log.dead_letter, "截断载荷失败直接死信");
+        assert!(
+            log.error_msg
+                .as_deref()
+                .unwrap_or("")
+                .contains("禁止原样重发")
+        );
+        let retried = svc.retry_logs(vec![log.id], 0).await.unwrap();
+        assert_eq!(retried, 0, "截断载荷必须 fail-closed 拒绝手动重试");
+        let rows = crate::entity::sys_web_hook_log::Entity::find()
+            .filter(WebHookLogColumn::HookId.eq(hook.id))
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "截断载荷重试不得生成新日志行");
+        let due = svc.process_due_retries(10).await.unwrap();
+        assert_eq!(due.attempted, 0);
+    }
+
+    #[tokio::test]
+    async fn b658_manual_retry_takeover_clears_parent_schedule_and_continues_chain() {
+        let (url, server) = b658_spawn_listener(vec![500, 200]).await;
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let svc = SysWebHookService::new(
+            db.clone(),
+            Arc::new(crate::shared_store::local_store::LocalStore::new(
+                db.clone(),
+            )),
+        );
+        let hook = b658_insert_hook(&db, url, 5).await;
+        let first = svc
+            .deliver(
+                &hook,
+                "login.success",
+                &serde_json::json!({"b658":"manual-takeover"}),
+                Some(LOG_SOURCE_DISPATCH),
+            )
+            .await
+            .unwrap();
+        assert!(!first.ok);
+        let parent_id = first.log_id;
+        let parent = svc.get_log_by_id(parent_id, 0).await.unwrap();
+        assert!(parent.next_retry_time.is_some(), "父行初始应已排队");
+
+        let ok = svc.retry_logs(vec![parent_id], 0).await.expect("人工重试");
+        assert_eq!(ok, 1, "人工重试应成功一次");
+        let parent_after = svc.get_log_by_id(parent_id, 0).await.unwrap();
+        assert!(
+            parent_after.next_retry_time.is_none(),
+            "人工接管后必须清空父行自动重试排期（防重复投递）"
+        );
+        let rows = crate::entity::sys_web_hook_log::Entity::find()
+            .filter(WebHookLogColumn::HookId.eq(hook.id))
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2, "人工重试应追加子行保留原失败行审计");
+        let child = rows.into_iter().find(|r| r.id != parent_id).unwrap();
+        assert_eq!(child.status, "0");
+        assert_eq!(child.retry_count, 1, "子行继承并递增重试序号");
+        assert_eq!(child.max_retry_count, DEFAULT_MAX_RETRY_COUNT);
+        assert_eq!(child.source.as_deref(), Some(LOG_SOURCE_RETRY));
+        let due = svc.process_due_retries(10).await.unwrap();
+        assert_eq!(due.attempted, 0, "已人工接管成功的链不得再自动重试");
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn b658_auto_retry_stops_when_hook_disabled_without_outbound() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let svc = SysWebHookService::new(
+            db.clone(),
+            Arc::new(crate::shared_store::local_store::LocalStore::new(
+                db.clone(),
+            )),
+        );
+        let hook = b658_insert_hook(&db, "http://127.0.0.1:1/b658-disabled".to_string(), 2).await;
+        let first = svc
+            .deliver(
+                &hook,
+                "login.success",
+                &serde_json::json!({"b658":"disabled"}),
+                Some(LOG_SOURCE_DISPATCH),
+            )
+            .await
+            .unwrap();
+        assert!(!first.ok);
+        use sea_orm::ConnectionTrait;
+        db.execute_unprepared(&format!(
+            "UPDATE sys_web_hook SET status = '1' WHERE id = {}",
+            hook.id
+        ))
+        .await
+        .unwrap();
+        b658_force_due(&db, first.log_id).await;
+        let report = svc.process_due_retries(10).await.unwrap();
+        assert_eq!(report.attempted, 0, "回调停用不得发起自动出站");
+        assert_eq!(report.dead_lettered, 1, "停用后应停止自动重试并标死信");
+        let log = svc.get_log_by_id(first.log_id, 0).await.unwrap();
+        assert!(log.dead_letter);
+        assert!(log.next_retry_time.is_none());
+        assert!(
+            log.error_msg
+                .as_deref()
+                .unwrap_or("")
+                .contains("回调配置已停用"),
+            "死信原因必须可归因: {:?}",
+            log.error_msg
+        );
+    }
+
+    #[test]
+    fn b658_scheduler_registers_webhook_auto_retry_job() {
+        let sched = include_str!("../scheduler/mod.rs");
+        let prod = sched.split("#[cfg(test)]").next().unwrap_or(sched);
+        assert!(prod.contains("webhook_retry_due"));
+        assert!(prod.contains("WEBHOOK_AUTO_RETRY_BATCH"));
+        assert!(
+            prod.contains("process_due_retries(WEBHOOK_AUTO_RETRY_BATCH)"),
+            "调度任务必须调用唯一自动重试入口 process_due_retries"
+        );
+        assert!(
+            prod.contains("webhook_retry_round_lock_needed"),
+            "内置任务必须纳入 cluster_mode 整轮锁治理"
+        );
     }
 }

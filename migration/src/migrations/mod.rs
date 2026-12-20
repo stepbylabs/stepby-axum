@@ -146,3 +146,4 @@ pub mod m20261203_000001_oper_url_truncate;
 pub mod m20261203_000002_soft_delete_time_backfill;
 pub mod m20261204_000001_drop_duplicate_indexes;
 pub mod m20261205_000001_platform_only_upload_config;
+pub mod m20261220_000001_webhook_retry_deadletter;

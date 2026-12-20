@@ -35,6 +35,9 @@ const LOCK_TTL_SECS: u64 = TASK_TIMEOUT_SECS * 3 / 2;
 const LOCK_RENEW_INTERVAL_SECS: u64 = TASK_TIMEOUT_SECS / 2;
 /// 消息发送失败单批次重试上限（防止单次重试耗时过长）
 const MESSAGE_RETRY_BATCH: u64 = 100;
+/// b658：WebHook 自动重试单批上限（每行最长 30s 出站超时 + 16 permits 并发闸；
+/// 每轮最多 20 行，避免单轮在单实例上堆积过久）。
+const WEBHOOK_AUTO_RETRY_BATCH: usize = 20;
 /// 内置"整轮"任务锁 TTL（秒）——`ClusterLock` **没有续期任务**（只有用户任务
 /// `JobLockGuard` 有 `lock_renew`），所以 TTL 的语义是"崩溃兜底"，不是"周期 + 余量"。
 ///
@@ -494,6 +497,9 @@ impl JobScheduler {
         let msg_retry_db = db.clone();
         let msg_retry_config = config.clone();
         let msg_retry_store = store.clone();
+        // b658：WebHook 到期自动重试任务所需（在 cleanup_job move 前 clone）
+        let webhook_retry_db = db.clone();
+        let webhook_retry_store = store.clone();
         // G-10：孤儿分片清理任务同样需要 config 快照（TTL 阈值读取）
         let chunk_cleanup_config = config.clone();
         // 报表订阅推送任务同样需在 cleanup_job / msg_retry_job move 前 clone
@@ -539,6 +545,10 @@ impl JobScheduler {
         // 三个任务改造前均**始终加锁**，故 legacy_enabled 传 true ⇒ `auto` 保持现状（零行为变更），
         // `single`/`all` 不加锁，`leader` 加锁。
         let msg_retry_round_lock_needed = cluster_mode.requires_round_lock(true);
+        // b658：WebHook 自动重试改造前不存在（无历史开关）⇒ 默认需要整轮锁（auto 下等价
+        // 多副本只让持锁实例整轮扫描；single/all 不加锁，leader 加锁），同时每行仍有
+        // `webhook_retry_key(log_id)` 跨实例写闸 + DB CAS 双层互斥。
+        let webhook_retry_round_lock_needed = cluster_mode.requires_round_lock(true);
         let report_sub_round_lock_needed = cluster_mode.requires_round_lock(true);
         let chunk_cleanup_round_lock_needed = cluster_mode.requires_round_lock(true);
         tracing::info!(
@@ -547,6 +557,7 @@ impl JobScheduler {
             flow_round_lock = flow_round_lock_needed,
             mmdb_round_lock = mmdb_round_lock_needed,
             msg_retry_round_lock = msg_retry_round_lock_needed,
+            webhook_retry_round_lock = webhook_retry_round_lock_needed,
             report_sub_round_lock = report_sub_round_lock_needed,
             chunk_cleanup_round_lock = chunk_cleanup_round_lock_needed,
             "调度器集群模式已解析（内置任务整轮互斥锁；sys_job 逐任务防重入锁不受本开关影响）"
@@ -856,6 +867,70 @@ impl JobScheduler {
         tracing::info!(
             "内置定时任务注册成功: msg_send_retry (cron: '0 */1 * * * *', 单批次上限 {} 条)",
             MESSAGE_RETRY_BATCH
+        );
+
+        // b658：WebHook 失败投递自动退避重试 / 死信治理（每分钟扫描到期行）。
+        // 退避计划（30s → 120s → 600s）与死信判定在 service 内是单一状态机；
+        // 租户门禁观测走 TenantGateChannel::WebhookRetry（b657），非 Active 租户在
+        // SQL 候选集已排除并在行内复核，读租户事实失败 fail-closed 整轮 Err 留待下轮。
+        add_builtin_job(
+            scheduler,
+            tz,
+            "webhook auto retry task",
+            "0 */1 * * * *",
+            move |_uuid, _l| {
+                let db = webhook_retry_db.clone();
+                let store = webhook_retry_store.clone();
+                Box::pin(async move {
+                    tracing::debug!("内置任务 webhook_retry_due 开始执行：扫描到期自动重试行");
+
+                    const WEBHOOK_RETRY_LOCK_KEY: &str = "lock:scheduler:webhook_retry_due";
+                    let Some(_lock) = crate::scheduler::cluster::ClusterLock::acquire(
+                        store.clone(),
+                        WEBHOOK_RETRY_LOCK_KEY,
+                        webhook_retry_round_lock_needed,
+                        BUILTIN_ROUND_LOCK_TTL_SECS,
+                        "webhook_retry_due",
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+
+                    let svc = crate::service::sys_web_hook_service::SysWebHookService::new(
+                        db,
+                        store.clone(),
+                    );
+                    match svc.process_due_retries(WEBHOOK_AUTO_RETRY_BATCH).await {
+                        Ok(report) => {
+                            if report.attempted > 0 || report.dead_lettered > 0 {
+                                tracing::info!(
+                                    attempted = report.attempted,
+                                    succeeded = report.succeeded,
+                                    failed = report.failed,
+                                    dead_lettered = report.dead_lettered,
+                                    skipped = report.skipped,
+                                    "webhook_retry_due: 本轮自动重试 {} 条（成功 {} / 失败 {} / 死信 {} / 跳过 {}）",
+                                    report.attempted,
+                                    report.succeeded,
+                                    report.failed,
+                                    report.dead_lettered,
+                                    report.skipped
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!("webhook_retry_due: 扫描自动重试失败: {}", e);
+                        }
+                    }
+                })
+            },
+        )
+        .await?;
+
+        tracing::info!(
+            "内置定时任务注册成功: webhook_retry_due (cron: '0 */1 * * * *', 单批上限 {} 条，30s/120s/600s 退避)",
+            WEBHOOK_AUTO_RETRY_BATCH
         );
 
         // 报表订阅推送任务：每分钟扫描一次到期的启用订阅（cron: "0 */1 * * * *"）并推送。

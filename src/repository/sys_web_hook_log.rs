@@ -17,6 +17,22 @@ use crate::common::sort::SortOrder;
 use crate::entity::sys_web_hook_log::{ActiveModel, Column, Entity as SysWebHookLog, Model};
 use crate::repository::base::BaseRepository;
 
+/// 投递结束回填参数（首次投递与自动重试共用）。
+#[derive(Debug, Clone)]
+pub struct LogCompletion {
+    pub status: &'static str,
+    pub status_code: Option<i32>,
+    pub response: Option<String>,
+    pub error_msg: Option<String>,
+    pub cost_ms: i32,
+    /// b658：本行已完成的重试序号（0=首次投递）
+    pub retry_count: i32,
+    /// b658：下次自动重试到期时间（None=成功/死信/测试/不再排队）
+    pub next_retry_time: Option<NaiveDateTime>,
+    /// b658：是否死信终态
+    pub dead_letter: bool,
+}
+
 /// WebHook 推送记录 Repository
 #[derive(Clone)]
 pub struct SysWebHookLogRepository {
@@ -60,6 +76,93 @@ impl SysWebHookLogRepository {
             .filter(Column::Status.eq("1"))
             .all(self.base.db())
             .await
+    }
+
+    /// b658：查询到期的自动重试行（仅 Active 租户范围内，避免停用租户积压饿死活租户）。
+    ///
+    /// 条件：`status='1' AND next_retry_time IS NOT NULL AND next_retry_time <= now`
+    /// 且 `tenant_id IN active_tenant_ids`。`active_tenant_ids` 为空直接返回空。
+    pub async fn find_due_retry(
+        &self,
+        now: NaiveDateTime,
+        active_tenant_ids: &[i64],
+        limit: u64,
+    ) -> Result<Vec<Model>, DbErr> {
+        if active_tenant_ids.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        SysWebHookLog::find()
+            .filter(Column::Status.eq("1"))
+            .filter(Column::NextRetryTime.is_not_null())
+            .filter(Column::NextRetryTime.lte(now))
+            .filter(Column::TenantId.is_in(active_tenant_ids.to_vec()))
+            .order_by_asc(Column::NextRetryTime)
+            .order_by_asc(Column::Id)
+            .limit(limit)
+            .all(self.base.db())
+            .await
+    }
+
+    /// b658：自动重试认领（CAS）。把到期行 `next_retry_time` 置为租约截止时间。
+    ///
+    /// 条件 `status='1' AND next_retry_time <= now` 保证同一到期槽只有一个认领者成功
+    /// （即使调用方未持写闸，多副本也不会同时投递）；租约到期未回填则下一轮可重试
+    /// （至少一次语义，与出站不可回滚事实一致）。
+    pub async fn claim_due_retry(
+        &self,
+        id: i64,
+        now: NaiveDateTime,
+        lease_until: NaiveDateTime,
+    ) -> Result<u64, DbErr> {
+        let res = SysWebHookLog::update_many()
+            .col_expr(Column::NextRetryTime, Expr::value(Some(lease_until)))
+            .filter(Column::Id.eq(id))
+            .filter(Column::Status.eq("1"))
+            .filter(Column::NextRetryTime.lte(now))
+            .exec(self.base.db())
+            .await?;
+        Ok(res.rows_affected)
+    }
+
+    /// b658：人工重试接管一条已排队的失败行——清空其 `next_retry_time`，
+    /// 防止自动调度在人工重试子行之后再次投递同一事件（重复外部副作用）。
+    pub async fn clear_next_retry(&self, id: i64) -> Result<UpdateResult, DbErr> {
+        SysWebHookLog::update_many()
+            .col_expr(
+                Column::NextRetryTime,
+                Expr::value(Option::<NaiveDateTime>::None),
+            )
+            .filter(Column::Id.eq(id))
+            .exec(self.base.db())
+            .await
+    }
+
+    /// b658：停止某行的自动重试并标记死信（租户非 Active / 回调停用或已删除等不可投递场景）。
+    ///
+    /// 保留最后一次 HTTP 结果字段（status_code/response/cost_ms），只更新治理字段与错误说明。
+    pub async fn stop_auto_retry_as_dead_letter(
+        &self,
+        id: i64,
+        retry_count: i32,
+        error_msg: Option<String>,
+    ) -> Result<UpdateResult, DbErr> {
+        let mut update = SysWebHookLog::update_many()
+            .col_expr(
+                Column::NextRetryTime,
+                Expr::value(Option::<NaiveDateTime>::None),
+            )
+            .col_expr(Column::DeadLetter, Expr::value(true))
+            .col_expr(Column::RetryCount, Expr::value(retry_count));
+        if let Some(msg) = error_msg {
+            update = update.col_expr(
+                Column::ErrorMsg,
+                Expr::value(Some(crate::common::text_limit::clamp_chars(
+                    &msg,
+                    crate::common::text_limit::LOG_TEXT_COLUMN_MAX_CHARS,
+                ))),
+            );
+        }
+        update.filter(Column::Id.eq(id)).exec(self.base.db()).await
     }
 
     /// 统计 `since` 之后某状态的投递条数（外部依赖探活的**被动**口径，AGENTS #5）。
@@ -233,20 +336,19 @@ impl SysWebHookLogRepository {
         Ok(res.rows_affected)
     }
 
-    /// 更新补写响应详情（投递完成后回填 status_code/response/error_msg/cost_ms）
-    pub async fn finish_log(
+    /// 更新补写响应详情（投递完成后回填状态码/响应/错误/耗时与自动重试治理字段）
+    ///
+    /// 首次投递与自动重试就地更新共用本方法：`retry_count`/`next_retry_time`/`dead_letter`
+    /// 由服务层按同一退避规则算出后传入（单一事实源，避免两处各写一套状态机）。
+    pub async fn finish_log_with_retry(
         &self,
         id: i64,
-        status: &str,
-        status_code: Option<i32>,
-        response: Option<String>,
-        error_msg: Option<String>,
-        cost_ms: i32,
+        completion: LogCompletion,
     ) -> Result<UpdateResult, DbErr> {
         SysWebHookLog::update_many()
-            .col_expr(Column::Status, Expr::value(status.to_string()))
-            .col_expr(Column::StatusCode, Expr::value(status_code))
-            .col_expr(Column::Response, Expr::value(response))
+            .col_expr(Column::Status, Expr::value(completion.status.to_string()))
+            .col_expr(Column::StatusCode, Expr::value(completion.status_code))
+            .col_expr(Column::Response, Expr::value(completion.response))
             // b417：`error_msg` 是 `VARCHAR(1000)`，内容来自 `reqwest` 错误链
             // （`e.to_string()` 含 URL 与 source 展开）——长度不受控。SQLite 不校验列宽
             // ⇒ 本仓测试看不见；MySQL 严格模式/PG 会拒绝这条**回填**，行永远停在
@@ -254,11 +356,17 @@ impl SysWebHookLogRepository {
             .col_expr(
                 Column::ErrorMsg,
                 Expr::value(crate::common::text_limit::clamp_opt_chars(
-                    error_msg,
+                    completion.error_msg,
                     crate::common::text_limit::LOG_TEXT_COLUMN_MAX_CHARS,
                 )),
             )
-            .col_expr(Column::CostMs, Expr::value(cost_ms))
+            .col_expr(Column::CostMs, Expr::value(completion.cost_ms))
+            .col_expr(Column::RetryCount, Expr::value(completion.retry_count))
+            .col_expr(
+                Column::NextRetryTime,
+                Expr::value(completion.next_retry_time),
+            )
+            .col_expr(Column::DeadLetter, Expr::value(completion.dead_letter))
             .filter(Column::Id.eq(id))
             .exec(self.base.db())
             .await
@@ -288,6 +396,11 @@ impl SysWebHookLogRepository {
                     crate::common::text_limit::LOG_TEXT_COLUMN_MAX_CHARS,
                 ))),
             )
+            .col_expr(
+                Column::NextRetryTime,
+                Expr::value(Option::<NaiveDateTime>::None),
+            )
+            .col_expr(Column::DeadLetter, Expr::value(true))
             .filter(Column::Status.eq("0"))
             .filter(Column::StatusCode.is_null())
             .filter(Column::CreateTime.lt(cutoff))
