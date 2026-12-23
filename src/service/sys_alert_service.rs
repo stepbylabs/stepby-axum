@@ -117,11 +117,17 @@ pub enum AlertMetric {
     OtlpExportErrors5m,
     /// b648：5min 内 OTLP 导出队列满丢弃条目数
     OtlpExportDropped5m,
+    /// b667：5min 内通知渠道投递失败次数（SMTP/SMS/IM/WebHook 统一口径，进程内窗口）
+    NotifyFailed5m,
+    /// b667：5min 内通知渠道进入死信/重试耗尽终态的次数（自动重试 → 死信 → 告警闭环）
+    NotifyDeadLetter5m,
+    /// b667：当前全部通知渠道中的最大连续失败次数（某渠道成功只归零该渠道）
+    NotifyConsecutiveFailures,
 }
 
 impl AlertMetric {
     /// 全部受支持指标（顺序即前端下拉顺序）
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 14] = [
         Self::LoginFailed5m,
         Self::Http5xx5m,
         Self::JobFailed24h,
@@ -133,6 +139,9 @@ impl AlertMetric {
         Self::HttpsRejected5m,
         Self::OtlpExportErrors5m,
         Self::OtlpExportDropped5m,
+        Self::NotifyFailed5m,
+        Self::NotifyDeadLetter5m,
+        Self::NotifyConsecutiveFailures,
     ];
 
     /// 持久化值（`sys_alert_rule.metric`）
@@ -149,6 +158,9 @@ impl AlertMetric {
             Self::HttpsRejected5m => "https_rejected_5m",
             Self::OtlpExportErrors5m => "otlp_export_errors_5m",
             Self::OtlpExportDropped5m => "otlp_export_dropped_5m",
+            Self::NotifyFailed5m => "notify_failed_5m",
+            Self::NotifyDeadLetter5m => "notify_dead_letter_5m",
+            Self::NotifyConsecutiveFailures => "notify_consecutive_failures",
         }
     }
 
@@ -1273,6 +1285,12 @@ impl SysAlertService {
     /// - `https_rejected_5m`（b648）：MetricsRegistry 最近 5 分钟入站 HTTPS 强约束拒绝次数
     /// - `otlp_export_errors_5m` / `otlp_export_dropped_5m`（b648）：MetricsRegistry 最近
     ///   5 分钟 OTLP 导出非成功批次 / 队列满丢弃条目数（进程内口径，与 stepby_otlp_exports_total 互补）
+    /// - `notify_failed_5m`（b667）：MetricsRegistry 最近 5 分钟通知渠道投递失败次数
+    ///   （失败埋点在 `record_notify_channel_delivery` 单点，覆盖 SMTP/短信/IM/WebHook）
+    /// - `notify_dead_letter_5m`（b667）：MetricsRegistry 最近 5 分钟通知渠道死信/重试耗尽终态次数
+    ///   （WebHook 死信 + 消息重试达上限终态；"自动重试 → 死信 → 告警"闭环的指标源）
+    /// - `notify_consecutive_failures`（b667）：当前全部通知渠道中的最大连续失败次数
+    ///   （单渠道成功只归零该渠道；反映"某个渠道是否在持续失败"）
     pub async fn metric_value(&self, metric: AlertMetric) -> Result<f64, ServiceError> {
         // b414：`match` 对枚举穷尽——新增指标变体不实现采集就编译失败，
         // 不再依赖"记得同步改白名单/实现/前端"这三处人肉纪律。
@@ -1351,6 +1369,22 @@ impl SysAlertService {
                     std::time::Duration::from_secs(300),
                 ) as f64,
             ),
+            AlertMetric::NotifyFailed5m => Ok(
+                crate::observability::metrics::MetricsRegistry::global().count_recent_event(
+                    crate::observability::metrics::RECENT_EVENT_NOTIFY_FAILED,
+                    std::time::Duration::from_secs(300),
+                ) as f64,
+            ),
+            AlertMetric::NotifyDeadLetter5m => Ok(
+                crate::observability::metrics::MetricsRegistry::global().count_recent_event(
+                    crate::observability::metrics::RECENT_EVENT_NOTIFY_DEAD_LETTER,
+                    std::time::Duration::from_secs(300),
+                ) as f64,
+            ),
+            AlertMetric::NotifyConsecutiveFailures => {
+                Ok(crate::observability::metrics::MetricsRegistry::global()
+                    .notify_channel_max_consecutive_failures() as f64)
+            }
         }
     }
 
@@ -2954,6 +2988,101 @@ mod tests {
             assert!(
                 emit.contains(&format!("\"{field}\"")),
                 "WebHook 负载缺字段 {field}"
+            );
+        }
+    }
+
+    /// b667：通知渠道失败/死信/连续失败三项告警指标必须读取真实数据源
+    /// （MetricsRegistry 近期事件窗口与全渠道最大连续失败计数），
+    /// 支撑 "自动重试 → 死信（告警指标）→ 告警规则引擎 → 站内信 + alert.triggered" 闭环。
+    #[tokio::test]
+    async fn notify_alert_metrics_read_real_notify_failure_and_dead_letter_sources() {
+        use crate::shared_store::{LocalStore, SharedStore};
+        use std::sync::Arc;
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let config_path = format!("{}/config/config.toml", env!("CARGO_MANIFEST_DIR"));
+        let config = Arc::new(crate::config::settings::Settings::from_file(&config_path).unwrap());
+        let svc = super::SysAlertService::new(db.clone(), store, config);
+
+        // 用全局注册表里其它单测不触碰的渠道类型（wecom_robot），降低并行扰动；
+        // 断言一律取增量下界（>= before + n），并发只可能让计数更大、不会让判据误红。
+        let reg = crate::observability::metrics::MetricsRegistry::global();
+        let failed_before = svc
+            .metric_value(super::AlertMetric::NotifyFailed5m)
+            .await
+            .unwrap();
+        let dead_before = svc
+            .metric_value(super::AlertMetric::NotifyDeadLetter5m)
+            .await
+            .unwrap();
+
+        reg.record_notify_channel_delivery("wecom_robot", false);
+        reg.record_notify_channel_delivery("wecom_robot", false);
+        reg.record_notify_channel_delivery("wecom_robot", false);
+        let failed_after = svc
+            .metric_value(super::AlertMetric::NotifyFailed5m)
+            .await
+            .unwrap();
+        assert!(
+            failed_after >= failed_before + 3.0,
+            "notify_failed_5m 必须真实读取失败事件窗口（before={failed_before}, after={failed_after}）"
+        );
+        let consec = svc
+            .metric_value(super::AlertMetric::NotifyConsecutiveFailures)
+            .await
+            .unwrap();
+        assert!(
+            consec >= 3.0 && consec >= reg.notify_channel_max_consecutive_failures() as f64,
+            "notify_consecutive_failures 必须反映全渠道最大连续失败次数（actual={consec}）"
+        );
+
+        reg.record_notify_channel_dead_letter("wecom_robot");
+        let dead_after = svc
+            .metric_value(super::AlertMetric::NotifyDeadLetter5m)
+            .await
+            .unwrap();
+        assert!(
+            dead_after >= dead_before + 1.0,
+            "notify_dead_letter_5m 必须真实读取死信事件窗口（before={dead_before}, after={dead_after}）"
+        );
+        // 恢复渠道健康态（连续失败归零），避免污染依赖全局注册表的其它用例。
+        reg.record_notify_channel_delivery("wecom_robot", true);
+
+        // 形状锁：三项指标必须分别读取各自的常量/函数（读错窗口会变成"另一个指标在监控"）。
+        let src = include_str!("sys_alert_service.rs");
+        let body = crate::common::prod_scan::fn_body(src, "pub async fn metric_value(")
+            .expect("metric_value 必须存在");
+        assert!(
+            body.contains("RECENT_EVENT_NOTIFY_FAILED"),
+            "notify_failed_5m 必须读取失败事件窗口"
+        );
+        assert!(
+            body.contains("RECENT_EVENT_NOTIFY_DEAD_LETTER"),
+            "notify_dead_letter_5m 必须读取死信事件窗口"
+        );
+        assert!(
+            body.contains("notify_channel_max_consecutive_failures()"),
+            "notify_consecutive_failures 必须读取全渠道最大连续失败次数"
+        );
+        for name in [
+            "notify_failed_5m",
+            "notify_dead_letter_5m",
+            "notify_consecutive_failures",
+        ] {
+            assert!(
+                super::AlertMetric::parse(name).is_some(),
+                "AlertMetric 白名单必须接受 {name}"
+            );
+            assert!(
+                crate::observability::metrics::RECENT_EVENT_NOTIFY_FAILED
+                    == "notify_channel_failed"
+                    && crate::observability::metrics::RECENT_EVENT_NOTIFY_DEAD_LETTER
+                        == "notify_channel_dead_letter",
+                "近期事件键是跨模块单一事实源，不得改名漂移"
             );
         }
     }

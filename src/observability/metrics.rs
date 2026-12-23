@@ -221,8 +221,9 @@ pub struct MetricsRegistry {
     ///
     /// 键必须是编译期常量（`&'static str`），因此不存在按请求路径/用户拼接导致 Map 无界增长的
     /// 风险。当前键：`otlp_export_error` / `otlp_export_dropped` / `https_rejected` /
-    /// `backup_failure_unlogged`，分别服务告警指标 `otlp_export_errors_5m` /
-    /// `otlp_export_dropped_5m` / `https_rejected_5m` / `backup_failed_24h` 的进程内补充计数。
+    /// `backup_failure_unlogged` / `notify_channel_failed` / `notify_channel_dead_letter`，
+    /// 分别服务告警指标 `otlp_export_errors_5m` / `otlp_export_dropped_5m` / `https_rejected_5m` /
+    /// `backup_failed_24h` / `notify_failed_5m` / `notify_dead_letter_5m` 的进程内窗口计数。
     recent_events: Mutex<HashMap<&'static str, VecDeque<std::time::Instant>>>,
     /// b648：HTTPS 强约束拒绝累计次数（Prometheus `stepby_https_rejections_total`）。
     https_rejections_total: AtomicU64,
@@ -234,6 +235,12 @@ pub const RECENT_EVENT_OTLP_DROPPED: &str = "otlp_export_dropped";
 pub const RECENT_EVENT_HTTPS_REJECTED: &str = "https_rejected";
 /// 未落 `sys_backup_log` 失败行的备份前置失败（如磁盘余量闸/路径校验/数据库类型解析失败）。
 pub const RECENT_EVENT_BACKUP_FAILURE_UNLOGGED: &str = "backup_failure_unlogged";
+/// b667：通知渠道投递失败（`record_notify_channel_delivery(_, false)`）最近事件键，
+/// 服务告警指标 `notify_failed_5m`（覆盖 SMTP/SMS/IM/WebHook 等全部通知渠道）。
+pub const RECENT_EVENT_NOTIFY_FAILED: &str = "notify_channel_failed";
+/// b667：通知渠道进入死信/重试耗尽终态（`record_notify_channel_dead_letter`）最近事件键，
+/// 服务告警指标 `notify_dead_letter_5m`（"自动重试 → 死信 → 告警"闭环的指标源）。
+pub const RECENT_EVENT_NOTIFY_DEAD_LETTER: &str = "notify_channel_dead_letter";
 
 /// 5xx 环形缓冲容量上限（超出丢弃最旧记录）：
 /// 极端场景（5 分钟内 >4096 个 5xx）下告警已必然触发，无需无限累积。
@@ -790,6 +797,10 @@ impl MetricsRegistry {
     ///
     /// - `email` 统一在 `MailerService::send` 记录（覆盖消息中心、通知公告、报表订阅、告警邮件）；
     /// - 其余消息渠道在 `SysMsgService::dispatch` 记录；WebHook 在 `record_webhook_outcome` 记录。
+    ///
+    /// b667：失败结局同时写入近期事件窗口（[`RECENT_EVENT_NOTIFY_FAILED`]），
+    /// 供站内告警指标 `notify_failed_5m` 的 5 分钟窗口计数消费——埋点在本方法单点完成，
+    /// 所有调用方（SMTP/短信/IM/WebHook）自动覆盖，不需要各自记得再记一次。
     pub fn record_notify_channel_delivery(&self, channel_type: &str, ok: bool) {
         let channel = normalize_notify_channel_type(channel_type);
         let outcome = if ok { "ok" } else { "failed" };
@@ -800,30 +811,41 @@ impl MetricsRegistry {
             };
             *counters.entry((channel, outcome)).or_insert(0) += 1;
         }
-        let mut health = match self.notify_health.write() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let state = health.entry(channel).or_insert(NotifyChannelState {
-            healthy: true,
-            consecutive_failures: 0,
-        });
-        state.healthy = ok;
-        if ok {
-            state.consecutive_failures = 0;
-        } else {
-            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        {
+            let mut health = match self.notify_health.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let state = health.entry(channel).or_insert(NotifyChannelState {
+                healthy: true,
+                consecutive_failures: 0,
+            });
+            state.healthy = ok;
+            if ok {
+                state.consecutive_failures = 0;
+            } else {
+                state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+            }
+        }
+        if !ok {
+            self.record_recent_event(RECENT_EVENT_NOTIFY_FAILED);
         }
     }
 
     /// b659：记录通知渠道进入死信/重试耗尽的终态失败（WebHook 死信、消息重试达上限）。
+    ///
+    /// b667：同时写入近期事件窗口（[`RECENT_EVENT_NOTIFY_DEAD_LETTER`]），
+    /// 供站内告警指标 `notify_dead_letter_5m` 消费。
     pub fn record_notify_channel_dead_letter(&self, channel_type: &str) {
         let channel = normalize_notify_channel_type(channel_type);
-        let mut counters = match self.notify_dead_letters.write() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        *counters.entry(channel).or_insert(0) += 1;
+        {
+            let mut counters = match self.notify_dead_letters.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *counters.entry(channel).or_insert(0) += 1;
+        }
+        self.record_recent_event(RECENT_EVENT_NOTIFY_DEAD_LETTER);
     }
 
     /// b659：测试/诊断读取某渠道类型累计投递次数（固定枚举键，无基数风险）。
@@ -847,6 +869,20 @@ impl MetricsRegistry {
         health
             .get(channel)
             .map(|s| s.consecutive_failures)
+            .unwrap_or(0)
+    }
+
+    /// b667：全部通知渠道中的最大连续失败次数（任一渠道成功只归零该渠道；无记录时为 0）。
+    /// 服务站内告警指标 `notify_consecutive_failures`（"是否有渠道在持续失败"）。
+    pub fn notify_channel_max_consecutive_failures(&self) -> u64 {
+        let health = match self.notify_health.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        health
+            .values()
+            .map(|s| s.consecutive_failures)
+            .max()
             .unwrap_or(0)
     }
 
@@ -2021,6 +2057,66 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// b667：通知渠道投递失败 / 死信必须双写"累计指标 + 近期事件窗口"，
+    /// 且 `notify_channel_max_consecutive_failures` 取全渠道最大值、单渠道成功只归零自己。
+    /// 站内告警指标 `notify_failed_5m` / `notify_dead_letter_5m` / `notify_consecutive_failures`
+    /// 读的就是这三个出口（`sys_alert_service::metric_value`）。
+    #[test]
+    fn b667_notify_failures_and_dead_letters_feed_recent_event_windows() {
+        let reg = test_instance();
+        let five_min = std::time::Duration::from_secs(300);
+        assert_eq!(
+            reg.count_recent_event(RECENT_EVENT_NOTIFY_FAILED, five_min),
+            0
+        );
+        assert_eq!(
+            reg.count_recent_event(RECENT_EVENT_NOTIFY_DEAD_LETTER, five_min),
+            0
+        );
+
+        // 成功投递不得计入失败窗口（窗口口径是"失败次数"，不是"投递次数"）。
+        reg.record_notify_channel_delivery("email", true);
+        assert_eq!(
+            reg.count_recent_event(RECENT_EVENT_NOTIFY_FAILED, five_min),
+            0
+        );
+        assert_eq!(reg.notify_channel_max_consecutive_failures(), 0);
+
+        reg.record_notify_channel_delivery("email", false);
+        reg.record_notify_channel_delivery("email", false);
+        assert_eq!(
+            reg.count_recent_event(RECENT_EVENT_NOTIFY_FAILED, five_min),
+            2
+        );
+        assert_eq!(reg.notify_channel_consecutive_failures("email"), 2);
+        assert_eq!(reg.notify_channel_max_consecutive_failures(), 2);
+
+        // 另一渠道连续失败更多 ⇒ 最大值取 sms=3；email 成功只归零 email，最大值仍由 sms 保持。
+        reg.record_notify_channel_delivery("sms", false);
+        reg.record_notify_channel_delivery("sms", false);
+        reg.record_notify_channel_delivery("sms", false);
+        assert_eq!(
+            reg.count_recent_event(RECENT_EVENT_NOTIFY_FAILED, five_min),
+            5
+        );
+        assert_eq!(reg.notify_channel_max_consecutive_failures(), 3);
+        reg.record_notify_channel_delivery("email", true);
+        assert_eq!(reg.notify_channel_consecutive_failures("email"), 0);
+        assert_eq!(reg.notify_channel_max_consecutive_failures(), 3);
+        reg.record_notify_channel_delivery("sms", true);
+        assert_eq!(reg.notify_channel_max_consecutive_failures(), 0);
+
+        // 死信事件窗口与累计 counter 同步增长（未知渠道归 other，窗口键仍是常量）。
+        reg.record_notify_channel_dead_letter("email");
+        reg.record_notify_channel_dead_letter("notify-address@example.com");
+        assert_eq!(
+            reg.count_recent_event(RECENT_EVENT_NOTIFY_DEAD_LETTER, five_min),
+            2
+        );
+        assert_eq!(reg.notify_channel_dead_letter_count("email"), 1);
+        assert_eq!(reg.notify_channel_dead_letter_count("other"), 1);
     }
 
     /// b662：Alertmanager 入站结局指标只接受固定枚举，任意业务值必须折叠为 other。
