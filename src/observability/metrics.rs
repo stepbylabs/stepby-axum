@@ -84,6 +84,43 @@ fn now_unix_nanos() -> u64 {
         .min(u64::MAX as u128) as u64
 }
 
+/// b659：通知渠道健康状态（按通道类型聚合；不保存收件人/渠道编码，避免 PII 与基数膨胀）
+#[derive(Debug, Clone, Copy)]
+struct NotifyChannelState {
+    healthy: bool,
+    consecutive_failures: u64,
+}
+
+/// b659：通知渠道类型固定枚举（与 sys_msg_channel.channel_type 及 webhook 对齐）。
+/// 未知/异常输入统一归入 `other`，保证 Prometheus 标签基数有界且不泄露业务值。
+pub const NOTIFY_CHANNEL_TYPES: [&str; 7] = [
+    "email",
+    "sms",
+    "site",
+    "wecom_robot",
+    "dingtalk_robot",
+    "webhook",
+    "other",
+];
+
+fn normalize_notify_channel_type(raw: &str) -> &'static str {
+    if raw.eq_ignore_ascii_case("email") {
+        "email"
+    } else if raw.eq_ignore_ascii_case("sms") {
+        "sms"
+    } else if raw.eq_ignore_ascii_case("site") {
+        "site"
+    } else if raw.eq_ignore_ascii_case("wecom_robot") {
+        "wecom_robot"
+    } else if raw.eq_ignore_ascii_case("dingtalk_robot") {
+        "dingtalk_robot"
+    } else if raw.eq_ignore_ascii_case("webhook") {
+        "webhook"
+    } else {
+        "other"
+    }
+}
+
 /// 指标注册表
 pub struct MetricsRegistry {
     counters: RwLock<HashMap<LabelSet, u64>>,
@@ -145,6 +182,16 @@ pub struct MetricsRegistry {
     /// 错误原文进入标签），与 `outbound_counters` 分开：门禁跳过是**业务保护**，
     /// 不是出站依赖故障，混入会让 `stepby_outbound_requests_total` 的故障率失真。
     tenant_gate_counters: RwLock<HashMap<(&'static str, &'static str, &'static str), u64>>,
+    /// b659：通知渠道投递结局（channel_type, outcome）→ 次数。
+    ///
+    /// `channel_type` 经固定白名单归一（未知值落入 `other`），绝不使用渠道编码/收件人/
+    /// 错误原文作标签；`outcome` 只有 `ok` / `failed`。与 `outbound_counters` 分开：
+    /// 出站族衡量外部依赖，本族衡量业务侧"通知渠道是否送达"（含配置/收件人校验失败）。
+    notify_deliveries: RwLock<HashMap<(&'static str, &'static str), u64>>,
+    /// b659：通知渠道最近一次投递健康状态与连续失败次数（按 channel_type 聚合）。
+    notify_health: RwLock<HashMap<&'static str, NotifyChannelState>>,
+    /// b659：通知渠道进入死信/重试耗尽的终态失败计数（channel_type）。
+    notify_dead_letters: RwLock<HashMap<&'static str, u64>>,
     /// 告警指标源：最近 5xx 响应时间戳环形缓冲（真实记录点 =
     /// [`MetricsRegistry::record`]，由 monitoring_middleware 每请求调用）。
     ///
@@ -238,6 +285,9 @@ impl Default for MetricsRegistry {
             exemplars: Mutex::new(HashMap::new()),
             recording_counters: RwLock::new(HashMap::new()),
             tenant_gate_counters: RwLock::new(HashMap::new()),
+            notify_deliveries: RwLock::new(HashMap::new()),
+            notify_health: RwLock::new(HashMap::new()),
+            notify_dead_letters: RwLock::new(HashMap::new()),
             outbound_durations: RwLock::new(HashMap::new()),
             recent_5xx: Mutex::new(VecDeque::new()),
             recent_events: Mutex::new(HashMap::new()),
@@ -711,6 +761,160 @@ impl MetricsRegistry {
                     escape_label(key.1),
                     escape_label(key.2),
                     c
+                ));
+            }
+        }
+        s
+    }
+
+    /// b659：记录一次通知渠道投递结局并更新健康状态/连续失败次数。
+    ///
+    /// - `email` 统一在 `MailerService::send` 记录（覆盖消息中心、通知公告、报表订阅、告警邮件）；
+    /// - 其余消息渠道在 `SysMsgService::dispatch` 记录；WebHook 在 `record_webhook_outcome` 记录。
+    pub fn record_notify_channel_delivery(&self, channel_type: &str, ok: bool) {
+        let channel = normalize_notify_channel_type(channel_type);
+        let outcome = if ok { "ok" } else { "failed" };
+        {
+            let mut counters = match self.notify_deliveries.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *counters.entry((channel, outcome)).or_insert(0) += 1;
+        }
+        let mut health = match self.notify_health.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let state = health.entry(channel).or_insert(NotifyChannelState {
+            healthy: true,
+            consecutive_failures: 0,
+        });
+        state.healthy = ok;
+        if ok {
+            state.consecutive_failures = 0;
+        } else {
+            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        }
+    }
+
+    /// b659：记录通知渠道进入死信/重试耗尽的终态失败（WebHook 死信、消息重试达上限）。
+    pub fn record_notify_channel_dead_letter(&self, channel_type: &str) {
+        let channel = normalize_notify_channel_type(channel_type);
+        let mut counters = match self.notify_dead_letters.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *counters.entry(channel).or_insert(0) += 1;
+    }
+
+    /// b659：测试/诊断读取某渠道类型累计投递次数（固定枚举键，无基数风险）。
+    pub fn notify_channel_delivery_count(&self, channel_type: &str, outcome: &str) -> u64 {
+        let channel = normalize_notify_channel_type(channel_type);
+        let outcome: &'static str = if outcome == "ok" { "ok" } else { "failed" };
+        let counters = match self.notify_deliveries.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        counters.get(&(channel, outcome)).copied().unwrap_or(0)
+    }
+
+    /// b659：测试/诊断读取某渠道类型连续失败次数。
+    pub fn notify_channel_consecutive_failures(&self, channel_type: &str) -> u64 {
+        let channel = normalize_notify_channel_type(channel_type);
+        let health = match self.notify_health.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        health
+            .get(channel)
+            .map(|s| s.consecutive_failures)
+            .unwrap_or(0)
+    }
+
+    /// b659：测试/诊断读取某渠道类型累计死信/终态失败次数。
+    pub fn notify_channel_dead_letter_count(&self, channel_type: &str) -> u64 {
+        let channel = normalize_notify_channel_type(channel_type);
+        let counters = match self.notify_dead_letters.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        counters.get(channel).copied().unwrap_or(0)
+    }
+
+    /// b659：渲染通知渠道健康与失败告警指标（固定枚举标签 + 有界基数）。
+    fn render_notify_channel_prometheus(&self) -> String {
+        let mut s = String::new();
+        s.push_str(
+            "# HELP stepby_notify_channel_deliveries_total 通知渠道投递结局次数（channel_type,outcome；固定枚举，无收件人/渠道编码标签）\n",
+        );
+        s.push_str("# TYPE stepby_notify_channel_deliveries_total counter\n");
+        let deliveries = match self.notify_deliveries.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut keys: Vec<&(&'static str, &'static str)> = deliveries.keys().collect();
+        keys.sort();
+        for key in keys {
+            if let Some(count) = deliveries.get(key) {
+                s.push_str(&format!(
+                    "stepby_notify_channel_deliveries_total{{channel_type=\"{}\",outcome=\"{}\"}} {}\n",
+                    escape_label(key.0),
+                    escape_label(key.1),
+                    count
+                ));
+            }
+        }
+
+        s.push_str(
+            "# HELP stepby_notify_channel_health 通知渠道最近一次投递健康状态（1=成功 0=失败；按 channel_type 聚合）\n",
+        );
+        s.push_str("# TYPE stepby_notify_channel_health gauge\n");
+        let health = match self.notify_health.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut channels: Vec<&'static str> = health.keys().copied().collect();
+        channels.sort();
+        for channel in &channels {
+            if let Some(state) = health.get(channel) {
+                s.push_str(&format!(
+                    "stepby_notify_channel_health{{channel_type=\"{}\"}} {}\n",
+                    escape_label(channel),
+                    if state.healthy { 1 } else { 0 }
+                ));
+            }
+        }
+
+        s.push_str(
+            "# HELP stepby_notify_channel_consecutive_failures 通知渠道连续投递失败次数（成功归零；按 channel_type 聚合）\n",
+        );
+        s.push_str("# TYPE stepby_notify_channel_consecutive_failures gauge\n");
+        for channel in &channels {
+            if let Some(state) = health.get(channel) {
+                s.push_str(&format!(
+                    "stepby_notify_channel_consecutive_failures{{channel_type=\"{}\"}} {}\n",
+                    escape_label(channel),
+                    state.consecutive_failures
+                ));
+            }
+        }
+
+        s.push_str(
+            "# HELP stepby_notify_channel_dead_letters_total 通知渠道进入死信/重试耗尽的终态失败次数（channel_type）\n",
+        );
+        s.push_str("# TYPE stepby_notify_channel_dead_letters_total counter\n");
+        let dead = match self.notify_dead_letters.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut dead_channels: Vec<&'static str> = dead.keys().copied().collect();
+        dead_channels.sort();
+        for channel in dead_channels {
+            if let Some(count) = dead.get(channel) {
+                s.push_str(&format!(
+                    "stepby_notify_channel_dead_letters_total{{channel_type=\"{}\"}} {}\n",
+                    escape_label(channel),
+                    count
                 ));
             }
         }
@@ -1294,6 +1498,8 @@ impl MetricsRegistry {
         s.push_str(&self.render_outbound_prometheus());
         // b657：租户运行时门禁判定（独立计数族，不与出站健康度混口径）
         s.push_str(&self.render_tenant_gate_prometheus());
+        // b659：通知渠道健康/连续失败/死信（固定枚举标签，供失败告警规则消费）
+        s.push_str(&self.render_notify_channel_prometheus());
         // b646：OTLP 导出器自身批次计数（ok/error/dropped）
         s.push_str(&self.render_otlp_prometheus());
         // b648：HTTPS 强约束拒绝累计数（安全告警与看板共用）
@@ -1670,6 +1876,84 @@ mod tests {
                     .chars()
                     .all(|c| c.is_ascii_lowercase() || c == '_')
             );
+        }
+    }
+
+    /// b659：通知渠道指标固定枚举、未知渠道归入 other、连续失败/健康/死信口径正确，
+    /// 且任何业务值（邮箱/渠道编码/错误原文）不得进入标签。
+    #[test]
+    fn b659_notify_channel_metrics_are_sanitized_and_rendered() {
+        let reg = test_instance();
+        reg.record_notify_channel_delivery("email", true);
+        reg.record_notify_channel_delivery("email", false);
+        reg.record_notify_channel_delivery("email", false);
+        reg.record_notify_channel_delivery("sms", true);
+        // 首次失败 -> health=0；成功 -> 归零。
+        reg.record_notify_channel_delivery("webhook", false);
+        assert_eq!(reg.notify_channel_consecutive_failures("webhook"), 1);
+        reg.record_notify_channel_delivery("webhook", true);
+        assert_eq!(reg.notify_channel_consecutive_failures("webhook"), 0);
+        // 未知渠道（可能误传渠道编码/邮箱）必须落到 other，且不得原样输出。
+        reg.record_notify_channel_delivery("b659-user@example.com", false);
+        reg.record_notify_channel_dead_letter("email");
+        reg.record_notify_channel_dead_letter("b659-code-with@sign");
+
+        assert_eq!(reg.notify_channel_delivery_count("email", "ok"), 1);
+        assert_eq!(reg.notify_channel_delivery_count("email", "failed"), 2);
+        assert_eq!(reg.notify_channel_consecutive_failures("email"), 2);
+        assert_eq!(reg.notify_channel_dead_letter_count("email"), 1);
+        assert_eq!(reg.notify_channel_dead_letter_count("other"), 1);
+
+        let text = reg.render_prometheus();
+        for token in [
+            "# HELP stepby_notify_channel_deliveries_total",
+            "# TYPE stepby_notify_channel_deliveries_total counter",
+            "# HELP stepby_notify_channel_health",
+            "# TYPE stepby_notify_channel_health gauge",
+            "# HELP stepby_notify_channel_consecutive_failures",
+            "# TYPE stepby_notify_channel_consecutive_failures gauge",
+            "# HELP stepby_notify_channel_dead_letters_total",
+            "# TYPE stepby_notify_channel_dead_letters_total counter",
+        ] {
+            assert!(text.contains(token), "缺少指标元数据: {token}");
+        }
+        assert!(text.contains(
+            "stepby_notify_channel_deliveries_total{channel_type=\"email\",outcome=\"ok\"} 1"
+        ));
+        assert!(text.contains(
+            "stepby_notify_channel_deliveries_total{channel_type=\"email\",outcome=\"failed\"} 2"
+        ));
+        assert!(text.contains("stepby_notify_channel_health{channel_type=\"email\"} 0"));
+        assert!(text.contains("stepby_notify_channel_health{channel_type=\"webhook\"} 1"));
+        assert!(text.contains("stepby_notify_channel_health{channel_type=\"other\"} 0"));
+        assert!(
+            text.contains("stepby_notify_channel_consecutive_failures{channel_type=\"email\"} 2")
+        );
+        assert!(
+            text.contains("stepby_notify_channel_consecutive_failures{channel_type=\"webhook\"} 0")
+        );
+        assert!(
+            text.contains("stepby_notify_channel_dead_letters_total{channel_type=\"email\"} 1")
+        );
+        assert!(
+            text.contains("stepby_notify_channel_dead_letters_total{channel_type=\"other\"} 1")
+        );
+        // 标签只能出现固定枚举；本轮输入的业务值不得泄漏到 /metrics。
+        assert!(!text.contains("example.com"));
+        assert!(!text.contains("b659-code-with@sign"));
+        let allowed = NOTIFY_CHANNEL_TYPES.join(",");
+        for line in text
+            .lines()
+            .filter(|l| l.starts_with("stepby_notify_channel_"))
+        {
+            if let Some(start) = line.find("channel_type=\"") {
+                let rest = &line[start + "channel_type=\"".len()..];
+                let value = rest.split('"').next().unwrap_or("");
+                assert!(
+                    allowed.split(',').any(|v| v == value),
+                    "channel_type 标签不在固定白名单: {line}"
+                );
+            }
         }
     }
 }

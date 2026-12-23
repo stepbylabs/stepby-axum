@@ -1737,14 +1737,33 @@ impl SysMsgService {
 
     // ==================== 投递内核 ====================
 
-    /// 按渠道类型实际投递消息
+    /// 按渠道类型实际投递消息（b659：统一包装通知渠道指标）
     ///
-    /// - email：经 MailerService（全局 SMTP 配置）真实发送
-    /// - sms：按渠道 `config_json.provider` 分发——generic 走自由文本 HTTP 网关，
-    ///   aliyun/tencent 走云厂商模板制投递（需 `sms_ctx` 携带云端模板 code 与原始参数；
-    ///   `send_log.sms_params` 快照保证重试可还原）
-    /// - site：站内信投递（尊重用户偏好）
+    /// - `email` 由 `MailerService::send` 唯一记账（覆盖消息中心、公告、订阅、告警邮件），
+    ///   本包装层不重复计数；但 `email` 在到达 MailerService 前因 `Broken` 被拒时在本层记账
+    ///   （`Off` 属关闭态，不记失败）；
+    /// - `sms` / `site` / `wecom_robot` / `dingtalk_robot` 及未知类型在本层按一次 dispatch 的
+    ///   最终成败记一次；渠道类型由 metrics 层按固定白名单归一，绝不把渠道编码/收件人作标签。
     async fn dispatch(
+        &self,
+        channel: &SysMsgChannelModel,
+        to_addr: &str,
+        subject: &str,
+        content: &str,
+        sms_ctx: Option<SmsCloudCtx>,
+    ) -> Result<(), ServiceError> {
+        let result = self
+            .dispatch_inner(channel, to_addr, subject, content, sms_ctx)
+            .await;
+        if channel.channel_type != "email" {
+            crate::observability::metrics::MetricsRegistry::global()
+                .record_notify_channel_delivery(&channel.channel_type, result.is_ok());
+        }
+        result
+    }
+
+    /// 投递内核（指标口径统一由 `dispatch` 包装层与 `MailerService::send` 负责）。
+    async fn dispatch_inner(
         &self,
         channel: &SysMsgChannelModel,
         to_addr: &str,
@@ -1767,6 +1786,10 @@ impl SysMsgService {
                         )));
                     }
                     crate::service::mailer_service::MailAvailability::Broken => {
+                        // b659：Broken 时未调用 MailerService::send，本层补记 email 渠道失败，
+                        // 防止 SMTP 构建失败长期静默（Off 是关闭态，不计失败）。
+                        crate::observability::metrics::MetricsRegistry::global()
+                            .record_notify_channel_delivery("email", false);
                         return Err(ServiceError::new(
                             503,
                             crate::tr!("error.mail.transport_unavailable"),
@@ -2811,6 +2834,7 @@ impl SysMsgService {
                         }
                     };
 
+                    let terminal_dead = status == "1";
                     let am = SysMsgSendLogActiveModel {
                         log_id: Set(log_id),
                         status: Set(Some(status)),
@@ -2820,6 +2844,10 @@ impl SysMsgService {
                         ..Default::default()
                     };
                     self.send_log_repo.update(am).await?;
+                    if terminal_dead {
+                        crate::observability::metrics::MetricsRegistry::global()
+                            .record_notify_channel_dead_letter(&channel.channel_type);
+                    }
                     Ok(true)
                 },
             )

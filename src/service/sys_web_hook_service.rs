@@ -1785,6 +1785,10 @@ impl SysWebHookService {
         // 注意 finish_log 失败走 `?` 提前返回、不计入本指标——那是"审计写入故障"而非
         // "出站投递故障"，混记会让 webhook 健康度被 DB 抖动冒充（口径失真比缺指标更糟）。
         self.record_webhook_outcome(&outcome);
+        if schedule.dead_letter {
+            crate::observability::metrics::MetricsRegistry::global()
+                .record_notify_channel_dead_letter("webhook");
+        }
 
         Ok(DeliveryResult {
             ok: is_ok,
@@ -1924,15 +1928,16 @@ impl SysWebHookService {
 
     /// b658：记录 WebHook 出站指标（首次投递与自动重试共用，唯一口径）。
     fn record_webhook_outcome(&self, outcome: &OutboundOutcome) {
-        crate::observability::metrics::MetricsRegistry::global().record_outbound(
+        let ok = outcome.stored_status == "0";
+        let metrics = crate::observability::metrics::MetricsRegistry::global();
+        metrics.record_outbound(
             "webhook",
-            if outcome.stored_status == "0" {
-                "ok"
-            } else {
-                "error"
-            },
+            if ok { "ok" } else { "error" },
             outcome.cost_ms as f64 / 1000.0,
         );
+        // b659：WebHook 作为通知渠道之一，与消息渠道共用健康/连续失败/失败率告警口径
+        // （固定 channel_type="webhook"，不带 hook id/URL/响应原文，避免基数与信息泄漏）。
+        metrics.record_notify_channel_delivery("webhook", ok);
     }
 
     /// 手动测试推送（同步投递并返回结果；不要求回调已保存）
@@ -2575,6 +2580,10 @@ impl SysWebHookService {
                     .finish_log_with_retry(current.id, completion)
                     .await?;
                 self.record_webhook_outcome(&outcome);
+                if schedule.dead_letter {
+                    crate::observability::metrics::MetricsRegistry::global()
+                        .record_notify_channel_dead_letter("webhook");
+                }
                 if is_ok {
                     tracing::info!(
                         log_id,

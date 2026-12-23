@@ -358,7 +358,27 @@ impl MailerService {
     /// - `html_body`：HTML 邮件正文
     ///
     /// 配置未启用时直接返回 Ok(())，不实际发送。
+    ///
+    /// b659：所有真实邮件投递（消息中心、公告、订阅、告警）统一经本入口更新通知渠道指标：
+    /// `Off` 是"未启用"而非失败，不计数；`Broken` 与实际投递成败按 `email` 渠道记录，
+    /// 供 `stepby_notify_channel_health` / `..._consecutive_failures` 告警消费。
     pub async fn send(
+        &self,
+        to_email: &str,
+        subject: &str,
+        html_body: &str,
+    ) -> Result<(), ServiceError> {
+        if self.availability() == MailAvailability::Off {
+            return self.send_inner(to_email, subject, html_body).await;
+        }
+        let result = self.send_inner(to_email, subject, html_body).await;
+        crate::observability::metrics::MetricsRegistry::global()
+            .record_notify_channel_delivery("email", result.is_ok());
+        result
+    }
+
+    /// 单封邮件实际发送实现（调用方必须已经过 `send` 的 Off 跳过与渠道指标包装）。
+    async fn send_inner(
         &self,
         to_email: &str,
         subject: &str,
@@ -456,7 +476,15 @@ impl MailerService {
         subject: &str,
         html_body: &str,
     ) -> Result<MailBatchResult, ServiceError> {
-        if !self.send_gate()? {
+        let ready = match self.send_gate() {
+            Ok(ready) => ready,
+            Err(e) => {
+                crate::observability::metrics::MetricsRegistry::global()
+                    .record_notify_channel_delivery("email", false);
+                return Err(e);
+            }
+        };
+        if !ready {
             tracing::debug!("邮件功能未启用，跳过批量发送（{} 封）", to_emails.len());
             return Ok(MailBatchResult {
                 total: to_emails.len() as u32,
@@ -690,14 +718,26 @@ mod tests {
             4,
             "字段集合必须仍是 transporter/from_email/from_name/enabled 四个，实际:\n{fields}"
         );
-        // 活性正控：闸门只有一处实现，且**每个**发送入口都接上了它
-        // （三处各写 match 必漂；"闸门存在但某个入口没接"是同一族的另一半）。
+        // b659：send 的 Off 跳过与指标包装在 send_inner 之外，闸门仍只实现一次。
         assert_eq!(text.matches("fn send_gate(").count(), 1);
+        // 这里按调用点计数 `self.send_gate()`（含 send_inner 内的 `?` 形态），
+        // 并显式要求 send_batch 的 Broken 分支同样记 email 失败，防止新增入口绕过指标或闸门。
         assert_eq!(
-            text.matches("self.send_gate()?").count(),
+            text.matches("self.send_gate()").count(),
             2,
-            "send 与 send_batch 两个入口都必须走闸门，实际命中 {}",
-            text.matches("self.send_gate()?").count()
+            "send_inner 与 send_batch 两个入口都必须走闸门，实际命中 {}",
+            text.matches("self.send_gate()").count()
+        );
+        let batch_body = fn_body(&text, "pub async fn send_batch(").expect("send_batch 必须存在");
+        assert!(
+            batch_body.contains("record_notify_channel_delivery(\"email\", false)"),
+            "send_batch 的 Broken 分支必须记 email 失败指标"
+        );
+        let send_wrapper = fn_body(&text, "pub async fn send(").expect("send 包装入口必须存在");
+        assert!(
+            send_wrapper.contains("send_inner(")
+                && send_wrapper.contains("record_notify_channel_delivery(\"email\""),
+            "send 包装入口必须调用 send_inner 并记录 email 渠道结局"
         );
         assert_eq!(
             text.matches("if !self.is_enabled()").count(),
@@ -707,7 +747,7 @@ mod tests {
         // 上面三条的正控：缺陷形状确实会被抓到
         let defective = "pub async fn send(&self) { if !self.is_enabled() { return Ok(()); } }";
         assert_eq!(defective.matches("if !self.is_enabled()").count(), 1);
-        assert_eq!(defective.matches("self.send_gate()?").count(), 0);
+        assert_eq!(defective.matches("self.send_gate()").count(), 0);
     }
 
     /// 从 `needle` 处取到该顶层条目结束的函数体（按花括号配平，够用且可证伪）。
@@ -906,6 +946,456 @@ mod tests {
             .expect("SMTP 失败桩超时")
             .expect("SMTP 失败桩任务");
         assert!(transcript2.to_ascii_uppercase().contains("RCPT TO"));
+    }
+
+    // ==================== b659：SMTP STARTTLS / 465 隐式 TLS 双模式本地真实 TLS 桩 ====================
+    //
+    // 夹具证书仅用于本机 127.0.0.1 单元测试（有效期 2026-12-23 ~ 2036-12-20，CN=stepby-b659-test-ca，
+    // SAN=IP:127.0.0.1,DNS:localhost）；对应私钥是一次性测试密钥，不用于任何部署环境。
+    const B659_SMTP_TEST_CA_PEM: &str = r#"-----BEGIN CERTIFICATE-----
+MIIDDDCCAfSgAwIBAgIUXpNmnVThRumcEzxMDBtc/gl6Iq4wDQYJKoZIhvcNAQEL
+BQAwHjEcMBoGA1UEAwwTc3RlcGJ5LWI2NTktdGVzdC1jYTAeFw0yNjEyMjMwODI1
+MDRaFw0zNjEyMjAwODI1MDRaMB4xHDAaBgNVBAMME3N0ZXBieS1iNjU5LXRlc3Qt
+Y2EwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCau8gp+0XBnuWadKQM
+3o6WMAS/41ToGYAh9rq7TEzBiGpsVpshs0lI0h6Gn94I1GY2Hq/E+V9QYOU4E2E6
+d7/jy/bS+exONBvAPTpcDgX+tpH9iyibti9ZD6cKyPrvFkpMlBRcLgjHFKua0Bjc
++0jmrGv3ThkghPlCloI+xDb64cA7kgr3aWw6DjZG1kvV6oz5KB51O2otWGEg60iX
+MnKHyG96Zt8DezZcW3giFaifmyDc3OGnkPlgYeuyFBhd0QeQxr8dZEvVWNu0uLUl
+cbiz4UIt+HK83jY/aeLf3hflIv+X3lFO8craX2akpkdRzbLFQx2ZCkMiX3zZjQxI
+gPaPAgMBAAGjQjBAMB0GA1UdDgQWBBTLp6r5EG8YrsP/0UezihIuAcC8qDAPBgNV
+HRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjANBgkqhkiG9w0BAQsFAAOCAQEA
+QGq8AjbJHXsHrNMpQun+wB1Hbed6HTaqyZXSzgjhxT8hrCpCXnib7LNrTOz8J7di
+K61vSm1SaB8om2I/I8HsXQ//fYcnXJ8rJeIjydSqtc7VGGyJ0vR5Xw51AEojMC4z
+WL0aBGFyCdpcRdKIuxFESQjq5YXwqfq6INJOwF1hMbQGVe3/Abz4ypy7IXyylcsT
+HLLH8xpbbwWADVMdS/ZfYuzBbCp0N7CCQllO36lZIMWO9qfM8DZqVYFkZzK0SHz6
+cKMb3MQ5/X4eYzYGiobK/xeTR9UVYJJQyMrGBiEUCsJCAD+F8iqyemfi0uCoNIww
+6ZCAzspGq9Jb7veKGIptCg==
+-----END CERTIFICATE-----
+"#;
+    const B659_SMTP_TEST_SERVER_CERT_PEM: &str = r#"-----BEGIN CERTIFICATE-----
+MIIC3jCCAcagAwIBAgIUKVL0opcCEKnUZMIBRiEpEldIU+EwDQYJKoZIhvcNAQEL
+BQAwHjEcMBoGA1UEAwwTc3RlcGJ5LWI2NTktdGVzdC1jYTAeFw0yNjEyMjMwODI1
+MDRaFw0zNjEyMjAwODI1MDRaMBQxEjAQBgNVBAMMCTEyNy4wLjAuMTCCASIwDQYJ
+KoZIhvcNAQEBBQADggEPADCCAQoCggEBAKvcYQx9KIxYIdBrQShjP2Hqy+AqXS7z
+vQPduxu3EFbQ5WrC32B94PDovFHzytSjgqQZdVFLmf/fHZ+j6s5ed1Z4sMeQq+yL
+ftij5nPzLQ91OgHI3rHTCeg4FSACzhcoOtuKEzMVhVKiqzxKFJsknI++sEuHjnqS
+i3CKwMb7i05m5YVM+8KWT9nlluiyYoxTIh3AEUMLpjbrQaVatOBfPdNQbzPjKLRq
+L/X0tHp0HWNoaE2AzOFmcQKWQuuGADTMP0tcddUV4CROQ85+Y1Ba5wM5AhgkEqKG
+3w5kflgN3/hkEHDWr5HkmtPqKLAJlyQMesGW3LFLibpgyu5AgMWRmosCAwEAAaMe
+MBwwGgYDVR0RBBMwEYcEfwAAAYIJbG9jYWxob3N0MA0GCSqGSIb3DQEBCwUAA4IB
+AQBQbkgwDhlnFPlJzyt/iJZuqmTnLDxoZpNWxzv/RmkF7nxyUaWC8kRRICaK8BGw
+622amHP2Aq+aaPmQE78VJCjTeBCMu+9My6wtQ1zcGhN5Cmt/YpcieNv3huZvdBEc
+Zqt1Y7WbPYj8E1CB3Biqf/38pkEG+DR9EABoeerDsiavEsiYiW0rk0ekZGdSYDSo
+GrXEm7BLhcLvPr5CrlJnnJ5NlyYt0T/V/AWZaTP4H00gM7O3fC7G6X5Q4iuQzkUN
+jXLW/jQ5DqKxD3KLUsATtHlX/o50LIEKlU4SUN4B5DXhOAU4zERgW9eNnHbXogUj
+QFWLdPtqr0Of9W5gJTpW1B+s
+-----END CERTIFICATE-----
+"#;
+    const B659_SMTP_TEST_SERVER_KEY_PEM: &str = r#"-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCr3GEMfSiMWCHQ
+a0EoYz9h6svgKl0u870D3bsbtxBW0OVqwt9gfeDw6LxR88rUo4KkGXVRS5n/3x2f
+o+rOXndWeLDHkKvsi37Yo+Zz8y0PdToByN6x0wnoOBUgAs4XKDrbihMzFYVSoqs8
+ShSbJJyPvrBLh456kotwisDG+4tOZuWFTPvClk/Z5ZbosmKMUyIdwBFDC6Y260Gl
+WrTgXz3TUG8z4yi0ai/19LR6dB1jaGhNgMzhZnEClkLrhgA0zD9LXHXVFeAkTkPO
+fmNQWucDOQIYJBKiht8OZH5YDd/4ZBBw1q+R5JrT6iiwCZckDHrBltyxS4m6YMru
+QIDFkZqLAgMBAAECggEARMvG06OEaE3dV1uf7SVxmWZOr5D11VY/mz0W6fzJnx8n
+Pyn8Flm9gmKABERVtPIxWTRRuLXNU1aCusV4uJyrI+PTTEfW8q1SnTFbDp5RMudn
+zZAVyVRkGl/c4QAOdMmnafunPONIB/DTICK9he9NduNMGigM+ncQN4BrtBu8w6iX
+cKd4ISOBLXfa18ZCuPUzyCDvLvAwBhB7Tkwb2tBliXe0k9ys5ywca53msiJ+b38E
+H/eiuAWMz2HZhWe0JjUob7MVOusm1x/XC1v3MTraAvJ177bz8B7dfjxlSb4H5qQr
+6av+tXqA4tuPiTZnImVRz68++4kULURzIdVm1+7zyQKBgQDlJ0bEX3CFMyu40rQ2
+h50Y0PVEMIgtZs30JmuJA6yjAA/WOID0OsDkh0SWJ334PWlYNDFHhmXc8nDKGhe+
+/EEb+S9hTq+u66DQ3dt6INGgfU7wdqx1px/VORJmVtq0wx85gIjLPFTOctCQ6J7M
+5ANgNFdM4jEo31c+NLe2Foyp0wKBgQC//suirVFlzRcBhraJlkxlr9SSH+cqltbI
+KaiflG0plBIkvMhcQruKnncvt7UlO0FCzWZFLLT+UfVnfrGu2X8G1p+IvBWzH70k
+r/+S3j2fhPLT8+K2U/5kFxn1tpYEcnJmXEss6mGOS2I9CQvPhsDWeBoRwCSpTnNU
+NmsxjP1haQKBgQDdnzHTBBbXzBiSBL4kKt5lvNoom+NoPZAce/fuqG4TqyCl5znY
+euZJXwWXTxSGvCYhF0E90p67pIIvBDNJE8CIpGQNcUN6IgsDVj5JDGqRE///klbS
+5tJjrnG8Jm4Y+sk9HLGwFWZT0DkknMXQlQkqxxRTmENBK1e+ItA2O/LI3wKBgQCx
+i/FKXZahWphEzAvvjjLV8lTUUHZYdybl8UhDUmHkik6A9KcgUoHVvZcgZHU6meJO
+4V0K6T3y1V3oOEweEnmanEzpiG1UuSwTSkJA0g4Qf0SDZsynqWLdslNKW2+9awyJ
+xh2qypAuo12UbdIjNk0LyALrmVEN1ENog+564xPJyQKBgBRv7azHdZ+h9PcWQlPt
+TsRXYl5gcIPDk0t44waNp7BhMJicQRJrKV2JnIiImWN49y7taFSFao9CWdLWsrTJ
+3JmjmeRDQUmHJSt+8GqdEZJSKhVmb4BtZP+tP55syBR1ruQ5+DWz/0auEkrir4rr
+68ueYlYtRirpfYAFAmb1ec7t
+-----END PRIVATE KEY-----
+"#;
+
+    fn b659_tls_acceptor() -> tokio_rustls::TlsAcceptor {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        // 单测进程没有走 main.rs 的 provider 安装；显式安装 aws-lc-rs（与生产同源），
+        // 用 Once 避免并行测试重复安装的竞态。
+        static B659_CRYPTO_INIT: std::sync::Once = std::sync::Once::new();
+        B659_CRYPTO_INIT.call_once(|| {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        });
+        let cert = CertificateDer::from_pem_slice(B659_SMTP_TEST_SERVER_CERT_PEM.as_bytes())
+            .expect("b659 测试服务器证书可解析");
+        let key = PrivateKeyDer::from_pem_slice(B659_SMTP_TEST_SERVER_KEY_PEM.as_bytes())
+            .expect("b659 测试服务器私钥可解析");
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .expect("b659 测试 TLS ServerConfig 可构建");
+        tokio_rustls::TlsAcceptor::from(Arc::new(config))
+    }
+
+    async fn b659_smtp_dialog<S>(
+        stream: S,
+        transcript: &mut String,
+        data: &mut String,
+        prefix: &str,
+        send_greeting: bool,
+    ) -> Result<(), String>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        if send_greeting {
+            // 隐式 TLS（465）在握手完成后由服务端先发 220 banner；
+            // STARTTLS 升级后不得重发 banner（RFC 3207 客户端会立刻发 EHLO）。
+            write_half
+                .write_all(b"220 localhost ESMTP b659-implicit\r\n")
+                .await
+                .map_err(|e| format!("greeting: {e}"))?;
+        }
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .await
+                .map_err(|e| format!("stub read: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            transcript.push_str(prefix);
+            transcript.push_str(&line);
+            let upper = line.trim().to_ascii_uppercase();
+            if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                write_half
+                    .write_all(b"250-localhost\r\n250 OK\r\n")
+                    .await
+                    .map_err(|e| format!("stub write: {e}"))?;
+            } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                write_half
+                    .write_all(b"250 OK\r\n")
+                    .await
+                    .map_err(|e| format!("stub write: {e}"))?;
+            } else if upper.starts_with("DATA") {
+                write_half
+                    .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                    .await
+                    .map_err(|e| format!("stub write: {e}"))?;
+                loop {
+                    let mut dl = String::new();
+                    let dn = reader
+                        .read_line(&mut dl)
+                        .await
+                        .map_err(|e| format!("stub data read: {e}"))?;
+                    if dn == 0 || dl.trim_end_matches(['\r', '\n']) == "." {
+                        break;
+                    }
+                    data.push_str(&dl);
+                }
+                write_half
+                    .write_all(b"250 OK queued\r\n")
+                    .await
+                    .map_err(|e| format!("stub write: {e}"))?;
+            } else if upper.starts_with("QUIT") {
+                write_half
+                    .write_all(b"221 Bye\r\n")
+                    .await
+                    .map_err(|e| format!("stub write: {e}"))?;
+                break;
+            } else if upper.starts_with("RSET") || upper.starts_with("NOOP") {
+                write_half
+                    .write_all(b"250 OK\r\n")
+                    .await
+                    .map_err(|e| format!("stub write: {e}"))?;
+            } else {
+                write_half
+                    .write_all(b"250 OK\r\n")
+                    .await
+                    .map_err(|e| format!("stub write: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 本地 STARTTLS 收件桩：先明文 EHLO/STARTTLS 升级，再在 TLS 内完成 SMTP 对话。
+    async fn b659_starttls_stub(
+        listener: tokio::net::TcpListener,
+        offer_starttls: bool,
+    ) -> Result<(String, String), String> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (stream, _) = listener
+            .accept()
+            .await
+            .map_err(|e| format!("accept: {e}"))?;
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut reader = BufReader::new(read_half);
+        write_half
+            .write_all(b"220 localhost ESMTP b659-starttls\r\n")
+            .await
+            .map_err(|e| format!("greeting: {e}"))?;
+        let mut transcript = String::new();
+        let mut data = String::new();
+        loop {
+            let mut line = String::new();
+            let n = reader
+                .read_line(&mut line)
+                .await
+                .map_err(|e| format!("plaintext read: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            transcript.push_str("PLAIN:");
+            transcript.push_str(&line);
+            let upper = line.trim().to_ascii_uppercase();
+            if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                let reply: &[u8] = if offer_starttls {
+                    b"250-localhost\r\n250-STARTTLS\r\n250 OK\r\n"
+                } else {
+                    b"250-localhost\r\n250 OK\r\n"
+                };
+                write_half
+                    .write_all(reply)
+                    .await
+                    .map_err(|e| format!("ehlo reply: {e}"))?;
+            } else if upper.starts_with("STARTTLS") {
+                if !offer_starttls {
+                    write_half
+                        .write_all(b"502 command not implemented\r\n")
+                        .await
+                        .map_err(|e| format!("starttls reject: {e}"))?;
+                    continue;
+                }
+                write_half
+                    .write_all(b"220 2.0.0 Ready to start TLS\r\n")
+                    .await
+                    .map_err(|e| format!("starttls ready: {e}"))?;
+                let read_half = reader.into_inner();
+                let stream = read_half.unsplit(write_half);
+                let tls = b659_tls_acceptor()
+                    .accept(stream)
+                    .await
+                    .map_err(|e| format!("starttls handshake: {e}"))?;
+                transcript.push_str("TLS_ACCEPTED\n");
+                b659_smtp_dialog(tls, &mut transcript, &mut data, "TLS:", false).await?;
+                return Ok((transcript, data));
+            } else if upper.starts_with("MAIL FROM")
+                || upper.starts_with("RCPT TO")
+                || upper.starts_with("DATA")
+            {
+                // 未升级就试图发信：明确记录违规并拒绝，确保降级不会被误判为成功。
+                transcript.push_str("PLAINTEXT_VIOLATION\n");
+                write_half
+                    .write_all(b"530 Must issue STARTTLS first\r\n")
+                    .await
+                    .map_err(|e| format!("plaintext reject: {e}"))?;
+            } else if upper.starts_with("QUIT") {
+                write_half
+                    .write_all(b"221 Bye\r\n")
+                    .await
+                    .map_err(|e| format!("quit: {e}"))?;
+                break;
+            } else {
+                write_half
+                    .write_all(b"250 OK\r\n")
+                    .await
+                    .map_err(|e| format!("plaintext reply: {e}"))?;
+            }
+        }
+        Ok((transcript, data))
+    }
+
+    /// 本地 465 隐式 TLS 收件桩：TCP 建连后立即 TLS 握手，再完成 SMTP 对话。
+    async fn b659_implicit_tls_stub(
+        listener: tokio::net::TcpListener,
+    ) -> Result<(String, String), String> {
+        let (stream, _) = listener
+            .accept()
+            .await
+            .map_err(|e| format!("accept: {e}"))?;
+        let tls = b659_tls_acceptor()
+            .accept(stream)
+            .await
+            .map_err(|e| format!("implicit tls handshake: {e}"))?;
+        let mut transcript = String::from("TLS_ACCEPTED\n");
+        let mut data = String::new();
+        b659_smtp_dialog(tls, &mut transcript, &mut data, "TLS:", true).await?;
+        Ok((transcript, data))
+    }
+
+    fn b659_custom_ca_egress(ca_path: &std::path::Path) -> EgressTlsConfig {
+        EgressTlsConfig {
+            mode: "custom_ca".to_string(),
+            ca_file: ca_path.to_string_lossy().to_string(),
+            client_cert_file: String::new(),
+            client_key_file: String::new(),
+        }
+    }
+
+    fn b659_mailer_with_custom_tls(
+        port: u16,
+        starttls: bool,
+        ca_path: &std::path::Path,
+    ) -> MailerService {
+        let egress = b659_custom_ca_egress(ca_path);
+        let builder = build_custom_egress_smtp("127.0.0.1", port, starttls, &egress)
+            .expect("b659 自定义 CA SMTP builder 必须可构建");
+        MailerService {
+            transporter: Some(builder.build()),
+            from_email: "noreply@example.com".to_string(),
+            from_name: "Stepby".to_string(),
+            enabled: true,
+        }
+    }
+
+    /// b659：STARTTLS 模式（587/自定义 CA）——明文 EHLO 广告 STARTTLS，升级为真实 TLS 后再投递，
+    /// 明文阶段不得出现 MAIL FROM；同时验证 email 渠道成功指标递增。
+    #[tokio::test]
+    async fn b659_smtp_starttls_custom_ca_local_tls_stub_delivers() {
+        let ca_path = std::env::temp_dir().join(format!(
+            "stepby-b659-starttls-ca-{}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&ca_path, B659_SMTP_TEST_CA_PEM).expect("写测试 CA");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(b659_starttls_stub(listener, true));
+        let svc = b659_mailer_with_custom_tls(port, true, &ca_path);
+        let ok_before = crate::observability::metrics::MetricsRegistry::global()
+            .notify_channel_delivery_count("email", "ok");
+        svc.send_text(
+            "b659-starttls@example.com",
+            "b659 starttls",
+            "b659-STARTTLS-BODY",
+        )
+        .await
+        .expect("STARTTLS 本地 TLS 桩必须成功投递");
+        let (transcript, data) = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("STARTTLS 桩超时")
+            .expect("STARTTLS 桩任务")
+            .expect("STARTTLS 桩结果");
+        assert!(
+            transcript.to_ascii_uppercase().contains("PLAIN:STARTTLS"),
+            "明文阶段必须先发起 STARTTLS，实际:\n{transcript}"
+        );
+        let tls_pos = transcript.find("TLS_ACCEPTED").expect("必须完成 TLS 升级");
+        let plain_phase = transcript[..tls_pos].to_ascii_uppercase();
+        assert!(
+            !plain_phase.contains("MAIL FROM"),
+            "STARTTLS 升级前不得发送邮件信封，实际:\n{transcript}"
+        );
+        assert!(
+            transcript[tls_pos..]
+                .to_ascii_uppercase()
+                .contains("TLS:MAIL FROM"),
+            "TLS 升级后必须完成 MAIL FROM，实际:\n{transcript}"
+        );
+        let normalized = data.replace("=\r\n", "").replace("=\n", "");
+        assert!(
+            normalized.contains("b659-STARTTLS-BODY"),
+            "TLS 内 DATA 段必须收到真实正文，实际:\n{data}"
+        );
+        let ok_after = crate::observability::metrics::MetricsRegistry::global()
+            .notify_channel_delivery_count("email", "ok");
+        assert!(ok_after >= ok_before + 1, "email 成功指标必须递增");
+        let _ = std::fs::remove_file(&ca_path);
+    }
+
+    /// b659：465 隐式 TLS 模式——TCP 建连后立即 TLS 握手，不存在明文 SMTP 阶段。
+    #[tokio::test]
+    async fn b659_smtp_implicit_tls_custom_ca_local_tls_stub_delivers() {
+        let ca_path = std::env::temp_dir().join(format!(
+            "stepby-b659-implicit-ca-{}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&ca_path, B659_SMTP_TEST_CA_PEM).expect("写测试 CA");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(b659_implicit_tls_stub(listener));
+        let svc = b659_mailer_with_custom_tls(port, false, &ca_path);
+        svc.send_text(
+            "b659-implicit@example.com",
+            "b659 implicit",
+            "b659-IMPLICIT-BODY",
+        )
+        .await
+        .expect("465 隐式 TLS 本地桩必须成功投递");
+        let (transcript, data) = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("隐式 TLS 桩超时")
+            .expect("隐式 TLS 桩任务")
+            .expect("隐式 TLS 桩结果");
+        assert!(
+            transcript.starts_with("TLS_ACCEPTED"),
+            "465 模式必须先完成 TLS 握手，不得有明文阶段，实际:\n{transcript}"
+        );
+        assert!(
+            !transcript.contains("PLAIN:"),
+            "465 模式不得出现明文 SMTP 命令，实际:\n{transcript}"
+        );
+        assert!(
+            transcript.to_ascii_uppercase().contains("TLS:MAIL FROM"),
+            "TLS 内必须完成 MAIL FROM，实际:\n{transcript}"
+        );
+        let normalized = data.replace("=\r\n", "").replace("=\n", "");
+        assert!(
+            normalized.contains("b659-IMPLICIT-BODY"),
+            "TLS 内 DATA 段必须收到真实正文，实际:\n{data}"
+        );
+        let _ = std::fs::remove_file(&ca_path);
+    }
+
+    /// b659：STARTTLS 严格失败边界——服务端不广告 STARTTLS 时，`starttls=true` 必须报错，
+    /// 不得静默降级为明文投递；同时验证失败指标递增。
+    #[tokio::test]
+    async fn b659_smtp_starttls_required_refuses_plaintext_downgrade() {
+        let ca_path = std::env::temp_dir().join(format!(
+            "stepby-b659-downgrade-ca-{}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&ca_path, B659_SMTP_TEST_CA_PEM).expect("写测试 CA");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(b659_starttls_stub(listener, false));
+        let svc = b659_mailer_with_custom_tls(port, true, &ca_path);
+        let failed_before = crate::observability::metrics::MetricsRegistry::global()
+            .notify_channel_delivery_count("email", "failed");
+        let err = svc
+            .send(
+                "b659-downgrade@example.com",
+                "b659 downgrade",
+                "<p>b659</p>",
+            )
+            .await
+            .expect_err("服务端不支持 STARTTLS 时必须失败");
+        assert_eq!(err.code, 500, "投递失败应走统一内部错误码");
+        let (transcript, data) = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("降级桩超时")
+            .expect("降级桩任务")
+            .expect("降级桩结果");
+        assert!(
+            !transcript.to_ascii_uppercase().contains("MAIL FROM"),
+            "STARTTLS 不可用时不得明文继续 MAIL FROM，实际:\n{transcript}"
+        );
+        assert!(
+            !transcript.contains("PLAINTEXT_VIOLATION"),
+            "不得发生明文投递违规，实际:\n{transcript}"
+        );
+        assert!(data.is_empty(), "不得有任何明文 DATA 落入收件桩");
+        let failed_after = crate::observability::metrics::MetricsRegistry::global()
+            .notify_channel_delivery_count("email", "failed");
+        assert!(failed_after >= failed_before + 1, "email 失败指标必须递增");
+        let _ = std::fs::remove_file(&ca_path);
     }
 
     #[tokio::test]

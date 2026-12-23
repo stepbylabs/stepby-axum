@@ -287,5 +287,7 @@ tokio-tungstenite = "0.30"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 p256 = "0.14"
 coset = "0.4.2"
+# b659：SMTP STARTTLS / 465 隐式 TLS 双模式本地真实 TLS 收件桩单测（复用已有 rustls 0.23 依赖树）
+tokio-rustls = "0.26"
 # criterion：criterion 基准框架（benches/hot_paths.rs，AGENTS.md D11 真实基准）
 criterion = "0.8.2"

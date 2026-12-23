@@ -5537,6 +5537,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-cron-scheduler",
+ "tokio-rustls",
  "tokio-tungstenite 0.30.0",
  "toml 1.1.6+spec-1.1.0",
  "totp-rs",
