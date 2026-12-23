@@ -468,8 +468,8 @@ pub struct TemplateEditDto {
     pub remark: Option<String>,
 }
 
-/// 发送记录分页查询 DTO
-#[derive(Debug, Clone, Deserialize, IntoParams)]
+/// 发送记录分页查询 DTO（也用于导出表单体）
+#[derive(Debug, Clone, Deserialize, IntoParams, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SendLogQueryDto {
     #[serde(default = "default_page_num")]
@@ -1669,13 +1669,15 @@ impl SysMsgService {
 
     // ==================== 发送记录 ====================
 
-    /// 分页查询发送记录
-    pub async fn get_send_log_page(
+    /// 发送记录查询统一实现：列表分页与导出共用同一套筛选/时间/排序/租户谓词。
+    async fn query_send_logs(
         &self,
-        query: SendLogQueryDto,
+        query: &SendLogQueryDto,
+        offset: u64,
+        limit: u64,
         operator_tid: i64,
     ) -> Result<(Vec<SysMsgSendLogModel>, u64), ServiceError> {
-        let page = PageDomain::from(&query);
+        let page = PageDomain::from(query);
         // 动态排序：白名单命中才生效，未命中/缺省由 repository 回退默认排序
         let sort = page.order_by_column.as_deref().and_then(|prop| {
             sort::resolve_column::<crate::entity::sys_msg_send_log::Entity>(
@@ -1691,11 +1693,10 @@ impl SysMsgService {
         )?;
         let begin_time = __time_range.begin;
         let end_time = __time_range.end;
-        let (rows, total) = self
-            .send_log_repo
+        self.send_log_repo
             .find_page_filtered(
-                page.offset(),
-                page.limit(),
+                offset,
+                limit,
                 query.to_addr.as_deref(),
                 query.template_code.as_deref(),
                 query.channel_code.as_deref(),
@@ -1705,8 +1706,39 @@ impl SysMsgService {
                 crate::common::tenant::tenant_scope(operator_tid),
                 sort,
             )
+            .await
+            .map_err(ServiceError::from)
+    }
+
+    /// 分页查询发送记录
+    pub async fn get_send_log_page(
+        &self,
+        query: SendLogQueryDto,
+        operator_tid: i64,
+    ) -> Result<(Vec<SysMsgSendLogModel>, u64), ServiceError> {
+        let page = PageDomain::from(&query);
+        self.query_send_logs(&query, page.offset(), page.limit(), operator_tid)
+            .await
+    }
+
+    /// 导出查询发送记录（与列表同过滤/时间/排序/租户口径，上限 EXPORT_MAX_ROWS）。
+    ///
+    /// 关键用途：按 `status='1'` 筛选即可导出失败终态（死信）记录归档；
+    /// 与 `delete_older_than` 的终态口径互补，清理前可留档。
+    pub async fn export_send_logs(
+        &self,
+        query: SendLogQueryDto,
+        operator_tid: i64,
+    ) -> Result<Vec<SysMsgSendLogModel>, ServiceError> {
+        let (rows, _total) = self
+            .query_send_logs(
+                &query,
+                0,
+                crate::common::page::EXPORT_MAX_ROWS,
+                operator_tid,
+            )
             .await?;
-        Ok((rows, total))
+        Ok(rows)
     }
 
     /// 批量删除发送记录
@@ -1740,14 +1772,19 @@ impl SysMsgService {
         Ok(())
     }
 
-    /// 保留期清理：删除 days 天前已完成投递的发送记录（批五十七）
+    /// 保留期清理：删除 days 天前已结束的发送记录（成功 + 失败终态；仍可重试的
+    /// status='2' 保留，重试额度耗尽的僵尸待重试按终态清理）。
+    ///
+    /// 终态按 `create_time < cutoff` 判定：失败终态的 `send_time` 恒为 NULL，
+    /// 旧实现按 `send_time` 删除导致死信永不清理；`status='2'` 且仍有重试额度
+    /// 的记录永不清理。
     pub async fn clean_send_logs_expired(&self, days: i64) -> Result<u64, ServiceError> {
         let cutoff = crate::common::datetime::cutoff_days_ago(days);
         let result = self.send_log_repo.delete_older_than(cutoff, None).await?;
         Ok(result.rows_affected)
     }
 
-    /// 清空发送记录（按操作者租户维度，禁止跨租户 mass-clean）
+    /// 清空发送记录（按操作者租户维度，禁止跨租户 mass-clean；仅清终态，保留待重试）
     pub async fn clean_send_logs(
         &self,
         limit: Option<u64>,
@@ -4970,6 +5007,83 @@ mod tests {",
             !ids.contains(&95222),
             "停用租户待重试行不得进入 SQL 候选集（防批次饥饿）"
         );
+    }
+
+    /// b666：消息发送记录导出与列表共用同一过滤/租户/排序口径；
+    /// `status='1'`（失败终态/死信）筛选能精确导出，不夹带成功或待重试行。
+    #[tokio::test]
+    async fn b666_export_send_logs_matches_list_filters_and_tenant_scope() {
+        use sea_orm::ConnectionTrait;
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let content = std::fs::read_to_string("config/config.toml.example")
+            .expect("入库模板 config/config.toml.example 必须存在");
+        let settings: Settings = toml::from_str(&content).expect("示例配置应可反序列化");
+        let store: Arc<dyn SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysMsgService::new(db.clone(), Arc::new(settings), store);
+        for (id, tid, status, addr) in [
+            (96661, 1, "1", "dead1@example.test"),
+            (96662, 1, "0", "ok1@example.test"),
+            (96663, 1, "2", "pending1@example.test"),
+            (96664, 2, "1", "dead2@example.test"),
+        ] {
+            let sql = format!(
+                "INSERT INTO sys_msg_send_log (tenant_id, log_id, template_code, channel_code, \
+                 to_addr, subject, content, sms_params, status, retry_count, max_retry_count, \
+                 last_error, send_time, remark, create_time) \
+                 VALUES ({tid}, {id}, 'b666_tpl', 'email', '{addr}', 'subj', 'body', NULL, \
+                 '{status}', 3, 3, 'smtp failed', NULL, NULL, '2026-12-05 00:00:00')"
+            );
+            db.execute_unprepared(&sql).await.expect("插入发送记录");
+        }
+        let query = |status: Option<&str>| SendLogQueryDto {
+            page_num: 1,
+            page_size: 10,
+            order_by_column: Some("logId".to_string()),
+            is_asc: Some("asc".to_string()),
+            to_addr: None,
+            template_code: Some("b666_tpl".to_string()),
+            channel_code: None,
+            status: status.map(str::to_string),
+            begin_time: None,
+            end_time: None,
+        };
+
+        // 租户 1 只看到本租户的失败终态（status='1'）死信
+        let rows = svc
+            .export_send_logs(query(Some("1")), 1)
+            .await
+            .expect("导出发送记录");
+        let ids: Vec<i64> = rows.iter().map(|r| r.log_id).collect();
+        assert_eq!(ids, vec![96661], "只导出本租户失败终态行，实际: {ids:?}");
+
+        // 导出与列表在同筛选下完全同集（仅分页上限不同）
+        let (page_rows, total) = svc
+            .get_send_log_page(query(None), 1)
+            .await
+            .expect("查询列表");
+        let exported = svc
+            .export_send_logs(query(None), 1)
+            .await
+            .expect("导出全量查询");
+        assert_eq!(total, 3, "租户 1 共 3 条记录");
+        assert_eq!(
+            exported.iter().map(|r| r.log_id).collect::<Vec<_>>(),
+            page_rows.iter().map(|r| r.log_id).collect::<Vec<_>>(),
+            "列表与导出必须同过滤/同排序"
+        );
+
+        // 平台视角（tenant_id=0 操作者）可导出全部租户，含租户 2 死信
+        let all_dead: Vec<i64> = svc
+            .export_send_logs(query(Some("1")), 0)
+            .await
+            .expect("平台导出")
+            .into_iter()
+            .map(|r| r.log_id)
+            .collect();
+        assert_eq!(all_dead, vec![96661, 96664]);
     }
 
     async fn sys_msg_send_log_entity(

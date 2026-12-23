@@ -13,6 +13,7 @@
 //! - PUT    /system/msg/template                 修改消息模板
 //! - DELETE /system/msg/template/{templateIds}   批量删除消息模板
 //! - GET    /system/msg/log/list                 分页查询发送记录
+//! - POST   /system/msg/log/export               导出发送记录（支持状态/死信筛选）
 //! - DELETE /system/msg/log/{logIds}             批量删除发送记录
 //! - DELETE /system/msg/log/clean                清空发送记录
 //! - POST   /system/msg/send                     直接发送（按模板 + 渠道 + 参数）
@@ -20,11 +21,14 @@
 //! - POST   /system/msg/log/retryPending/{batch} 触发待重试批次批量重试
 //! - POST   /system/msg/log/markPending/{logIds} 将发送记录标记为待重试
 
+use crate::common::extract::LenientForm;
 use axum::extract::{Path, Query, State};
+use axum::response::Response;
 use std::sync::Arc;
 
 use crate::common::ValidatedJson;
 use crate::common::constants::MAX_BATCH_DELETE_SIZE;
+use crate::common::excel::export_to_excel;
 use crate::common::{AjaxResult, AppError, TableDataInfo};
 use crate::entity::sys_msg_send_log::Model as SysMsgSendLogModel;
 use crate::entity::sys_msg_template::Model as SysMsgTemplateModel;
@@ -365,6 +369,57 @@ pub async fn send_log_list(
     Ok(TableDataInfo::new(total, rows))
 }
 
+/// POST /system/msg/log/export
+/// 导出发送记录（与列表同过滤/时间/排序/租户口径；status='1' 即失败终态死信归档）
+#[utoipa::path(
+    post,
+    path = "/system/msg/log/export",
+    request_body(content = inline(SendLogQueryDto), content_type = "application/x-www-form-urlencoded"),
+    responses(
+        (status = 200, description = "导出成功", content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        (status = 500, description = "服务器错误"),
+    ),
+    tag = "system-msg"
+)]
+pub async fn send_log_export(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    LenientForm(mut query): LenientForm<SendLogQueryDto>,
+) -> Result<Response, AppError> {
+    query.page_num = 1;
+    query.page_size = crate::common::page::EXPORT_MAX_ROWS;
+    let rows = state
+        .msg_service
+        .export_send_logs(query, operator.tenant_id())
+        .await?;
+    // 状态翻译与列表页 msg.log.status.* 同一套词；未知 code 原样保留（不冒充任一状态）
+    let rows: Vec<SysMsgSendLogModel> = rows
+        .into_iter()
+        .map(|mut r| {
+            r.status = r.status.map(|s| send_log_status_label(&s));
+            r
+        })
+        .collect();
+    let columns = crate::service::export_columns::msg_send_log_columns();
+    export_to_excel(
+        &crate::tr!("excel.sheet.msg_send_log"),
+        &crate::tr!("excel.sheet.msg_send_log"),
+        &columns,
+        &rows,
+    )
+    .await
+}
+
+/// 发送记录状态码 → 当前语言展示文案；未知 code 原样返回（至少可诊断）。
+fn send_log_status_label(code: &str) -> String {
+    match code {
+        "0" => crate::tr!("msg.send_status.success").to_string(),
+        "1" => crate::tr!("msg.send_status.failed").to_string(),
+        "2" => crate::tr!("msg.send_status.pending").to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// DELETE /system/msg/log/{logIds}
 /// 批量删除发送记录
 #[utoipa::path(
@@ -547,4 +602,30 @@ pub async fn mark_pending_retry(
         .mark_pending_retry(&ids, operator.tenant_id())
         .await?;
     Ok(AjaxResult::success(count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn b666_send_log_status_label_translates_and_keeps_unknown_code() {
+        assert_eq!(
+            send_log_status_label("0"),
+            crate::tr!("msg.send_status.success").to_string()
+        );
+        assert_eq!(
+            send_log_status_label("1"),
+            crate::tr!("msg.send_status.failed").to_string()
+        );
+        assert_eq!(
+            send_log_status_label("2"),
+            crate::tr!("msg.send_status.pending").to_string()
+        );
+        assert_eq!(
+            send_log_status_label("9"),
+            "9",
+            "未知状态码不得被冒充成其他档位"
+        );
+    }
 }

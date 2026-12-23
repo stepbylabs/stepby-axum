@@ -282,6 +282,7 @@ struct SwaggerAssets;
         crate::handler::sys_msg_handler::template_edit,
         crate::handler::sys_msg_handler::template_remove,
         crate::handler::sys_msg_handler::send_log_list,
+        crate::handler::sys_msg_handler::send_log_export,
         crate::handler::sys_msg_handler::send_log_remove,
         crate::handler::sys_msg_handler::send_log_clean,
         crate::handler::sys_msg_handler::send,

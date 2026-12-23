@@ -958,6 +958,10 @@ error:
     not_found: "Rule not found"
 
 msg:
+  send_status:
+    success: Success
+    failed: Failed
+    pending: Pending Retry
   task:
     async_cancelled_by_user: Cancelled by user
   flow:
@@ -1120,6 +1124,7 @@ excel:
     rate_limit: Rate Limit
     web_hook: WebHooks
     web_hook_log: Delivery Logs
+    msg_send_log: Message Send Logs
     flow_doc: Approval Documents
     alert_rule: Alert Rules
     ai_history: AI Query History

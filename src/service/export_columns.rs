@@ -14,6 +14,7 @@ use crate::common::excel::{CellValue, ExcelColumn};
 use crate::entity::flow_demo_doc::Model as FlowDemoDocModel;
 use crate::entity::sys_job_log::Model as SysJobLogModel;
 use crate::entity::sys_logininfor::Model as SysLogininforModel;
+use crate::entity::sys_msg_send_log::Model as SysMsgSendLogModel;
 use crate::entity::sys_oper_log::Model as SysOperLogModel;
 use crate::entity::sys_web_hook_log::Model as SysWebHookLogModel;
 use crate::service::sys_user_service::UserVo;
@@ -360,6 +361,84 @@ pub fn web_hook_log_columns() -> Vec<ExcelColumn<SysWebHookLogModel>> {
     ]
 }
 
+/// 消息发送记录导出列（`POST /system/msg/log/export`）。
+///
+/// 状态值由导出链路按 `msg.send_status.*` 逐行翻译后传入（未知 code 原样保留），
+/// 与列表页 `msg.log.status.*` 同一套中文/英文标签。
+pub fn msg_send_log_columns() -> Vec<ExcelColumn<SysMsgSendLogModel>> {
+    vec![
+        ExcelColumn {
+            key: "logId",
+            header: ("日志编号", "Log ID"),
+            getter: |r: &SysMsgSendLogModel| CellValue::Number(r.log_id as f64),
+        },
+        ExcelColumn {
+            key: "templateCode",
+            header: ("模板编码", "Template Code"),
+            getter: |r: &SysMsgSendLogModel| {
+                CellValue::Text(r.template_code.clone().unwrap_or_default().into())
+            },
+        },
+        ExcelColumn {
+            key: "channelCode",
+            header: ("渠道编码", "Channel Code"),
+            getter: |r: &SysMsgSendLogModel| {
+                CellValue::Text(r.channel_code.clone().unwrap_or_default().into())
+            },
+        },
+        ExcelColumn {
+            key: "toAddr",
+            header: ("收件地址", "Recipient"),
+            getter: |r: &SysMsgSendLogModel| CellValue::Text(r.to_addr.clone().into()),
+        },
+        ExcelColumn {
+            key: "subject",
+            header: ("主题", "Subject"),
+            getter: |r: &SysMsgSendLogModel| {
+                CellValue::Text(r.subject.clone().unwrap_or_default().into())
+            },
+        },
+        ExcelColumn {
+            key: "status",
+            header: ("状态", "Status"),
+            getter: |r: &SysMsgSendLogModel| {
+                CellValue::Text(r.status.clone().unwrap_or_default().into())
+            },
+        },
+        ExcelColumn {
+            key: "retryCount",
+            header: ("重试次数/上限", "Retry Count / Max"),
+            getter: |r: &SysMsgSendLogModel| {
+                CellValue::Text(
+                    format!(
+                        "{}/{}",
+                        r.retry_count.unwrap_or(0),
+                        r.max_retry_count.unwrap_or(0)
+                    )
+                    .into(),
+                )
+            },
+        },
+        ExcelColumn {
+            key: "lastError",
+            header: ("最后错误", "Last Error"),
+            getter: |r: &SysMsgSendLogModel| {
+                CellValue::Text(r.last_error.clone().unwrap_or_default().into())
+            },
+        },
+        ExcelColumn {
+            key: "sendTime",
+            header: ("发送时间", "Send Time"),
+            getter: |r: &SysMsgSendLogModel| CellValue::from_opt_datetime(r.send_time),
+        },
+        ExcelColumn {
+            key: "createTime",
+            header: ("创建时间", "Create Time"),
+            getter: |r: &SysMsgSendLogModel| CellValue::from_opt_datetime(r.create_time),
+        },
+    ]
+}
+
 /// 审批单据导出列（同步 `POST /system/flow/export` 与异步 `flow_doc` 共用）。
 pub fn flow_doc_columns() -> Vec<ExcelColumn<FlowDemoDocModel>> {
     vec![
@@ -525,6 +604,27 @@ mod tests {
                 "currentRound",
                 "submittedAt",
                 "finishedAt"
+            ]
+        );
+    }
+
+    /// b666：消息发送记录导出列 key 稳定（前端/测试按列 key 对齐，不含 content 大字段）。
+    #[test]
+    fn b666_msg_send_log_column_keys_are_stable() {
+        let keys: Vec<&str> = msg_send_log_columns().iter().map(|c| c.key).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "logId",
+                "templateCode",
+                "channelCode",
+                "toAddr",
+                "subject",
+                "status",
+                "retryCount",
+                "lastError",
+                "sendTime",
+                "createTime"
             ]
         );
     }

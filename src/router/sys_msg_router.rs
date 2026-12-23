@@ -13,6 +13,7 @@
 //! - /system/msg/template                  PUT     修改消息模板
 //! - /system/msg/template/{templateIds}    DELETE  批量删除消息模板
 //! - /system/msg/log/list                  GET     分页查询发送记录
+//! - /system/msg/log/export                POST    导出发送记录（含失败终态/死信筛选）
 //! - /system/msg/log/{logIds}              DELETE  批量删除发送记录
 //! - /system/msg/log/clean                 DELETE  清空发送记录
 //! - /system/msg/send                      POST    直接发送
@@ -23,7 +24,8 @@
 //! 权限由 permission_middleware 中间件按 (method, path) 映射执行：
 //! - system:msg:channel:list/query/add/edit/remove/test
 //! - system:msg:template:list/query/add/edit/remove
-//! - system:msg:log:list/remove/clean/retry（send / retry / markPending 对齐 log:retry）
+//! - system:msg:log:list/remove/clean/retry（send / retry / markPending 对齐 log:retry；
+//!   导出复用 log:list，不新增权限键）
 
 use axum::Router;
 use axum::routing::{delete, get, post, put};
@@ -75,6 +77,11 @@ pub fn msg_routes() -> Router<Arc<AppState>> {
         // ===== 发送记录 =====
         // GET /system/msg/log/list 分页查询发送记录
         .route("/system/msg/log/list", get(sys_msg_handler::send_log_list))
+        // POST /system/msg/log/export 导出发送记录（静态路由先于动态 {logIds}）
+        .route(
+            "/system/msg/log/export",
+            post(sys_msg_handler::send_log_export),
+        )
         // DELETE /system/msg/log/{logIds} 批量删除发送记录（静态 clean 路由优先于动态路由）
         .route(
             "/system/msg/log/{logIds}",

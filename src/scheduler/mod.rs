@@ -2940,8 +2940,10 @@ async fn cleanup_expired_logs_inner(
         }
     }
 
-    // sys_msg_send_log：已完成投递记录按保留期清理（批五十七；
-    // send_time IS NULL 的待发送/重试中记录永不清理），默认 90 天
+    // sys_msg_send_log：按 create_time 清理过期终态（成功 status='0' / 失败终态
+    // status='1'，失败终态 send_time 恒 NULL 故旧口径永远漏删）；
+    // 仍有重试额度的 status='2' 待重试永不清理；重试额度耗尽（retry_count>=max）
+    // 的僵尸待重试行已不可再投递，按终态纳入清理，默认 90 天
     // （[sys_log].msg_send_log_retention_days）。
     let msg_service = crate::service::sys_msg_service::SysMsgService::new(
         db.clone(),

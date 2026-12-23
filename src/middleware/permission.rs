@@ -872,6 +872,7 @@ pub(crate) const PERM_ROUTE_TABLE: &[(&str, &str, &str)] = &[
     ("PUT", "/system/msg/template", "system:msg:template:edit"),
     ("DELETE", "/system/msg/template/{templateId}", "system:msg:template:remove"),
     ("GET", "/system/msg/log/list", "system:msg:log:list"),
+    ("POST", "/system/msg/log/export", "system:msg:log:list"),
     ("DELETE", "/system/msg/log/{logIds}", "system:msg:log:remove"),
     ("DELETE", "/system/msg/log/clean", "system:msg:log:clean"),
     // 直接发送 / 重试 / 标记重试 / 批量重试均为"消息发出"类操作，统一对齐 log:retry 按钮权限（3123）
@@ -2637,6 +2638,7 @@ mod tests {
             ("PUT", "/system/msg/template"),
             ("DELETE", "/system/msg/template/{templateId}"),
             ("GET", "/system/msg/log/list"),
+            ("POST", "/system/msg/log/export"),
             ("DELETE", "/system/msg/log/{logIds}"),
             ("DELETE", "/system/msg/log/clean"),
             ("POST", "/system/msg/send"),
@@ -3080,6 +3082,11 @@ mod tests {
         assert_eq!(
             get_required_perm("GET", "/system/msg/log/list"),
             Some("system:msg:log:list")
+        );
+        assert_eq!(
+            get_required_perm("POST", "/system/msg/log/export"),
+            Some("system:msg:log:list"),
+            "导出复用列表权限，不新增权限键"
         );
         assert_eq!(
             get_required_perm("DELETE", "/system/msg/log/{logIds}"),

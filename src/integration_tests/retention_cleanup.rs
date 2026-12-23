@@ -2,7 +2,8 @@
 //! 保留期清理链路集成测试（批五十八，对齐 b57 接线的方法级覆盖）：
 //! - sys_audit_change clean_expired：过期行删除、新鲜行保留、返回受影响行数
 //! - sys_msg_send_log delete_older_than（经 clean_send_logs_expired）：
-//!   过期已完成行删除、**待发送（send_time NULL）永不清理**、新鲜行保留
+//!   按 create_time 清理过期终态（成功/'0' 与失败终态/'1'），**待重试（status='2'）永不清理**、
+//!   未知状态且无发送时间的行保留、新鲜/边界行保留
 //!
 //! 数据说明：迁移种子无 audit_change / msg_send_log 行，本测试直插带可控时间戳的
 //! 行（实体 ActiveModel），清理断言按标记行精确核对，不触碰其他数据。
@@ -70,7 +71,10 @@ async fn audit_change_insert(
     am.insert(db).await.expect("留痕行插入应成功");
 }
 
-/// 消息发送记录保留期清理：过期已完成删除、**待发送（send_time NULL）保留**、新鲜行保留。
+/// 消息发送记录保留期清理（b666）：
+/// - 过期成功（status='0'）与过期失败终态（status='1'，send_time=NULL）均按 create_time 清理；
+/// - **待重试（status='2'）/未知状态未发送行永不清理**；
+/// - 新鲜行与 cutoff 边界行保留。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn it_ret_msg_send_log_clean_expired() {
     let ctx = TestContext::new().await;
@@ -78,13 +82,38 @@ async fn it_ret_msg_send_log_clean_expired() {
     let now = now_naive();
 
     use crate::entity::sys_msg_send_log::{ActiveModel, Entity};
-    // (send_time, marker)
-    let cases: [(Option<NaiveDateTime>, &str); 3] = [
-        (Some(now - Duration::days(120)), "it_ret_old_done"),
-        (None, "it_ret_pending"),
-        (Some(now - Duration::days(1)), "it_ret_fresh_done"),
+    // (status, send_time, create_time, marker)
+    let cases: [(&str, Option<NaiveDateTime>, NaiveDateTime, &str); 6] = [
+        (
+            "0",
+            Some(now - Duration::days(120)),
+            now - Duration::days(120),
+            "it_ret_old_success",
+        ),
+        // 失败终态 send_time 恒 NULL：旧实现按 send_time 删除会永远漏删
+        (
+            "1",
+            None,
+            now - Duration::days(120),
+            "it_ret_old_failed_dead",
+        ),
+        // 待重试：仍在队列中，必须保留
+        ("2", None, now - Duration::days(120), "it_ret_old_pending"),
+        ("1", None, now - Duration::days(1), "it_ret_fresh_failed"),
+        (
+            "1",
+            None,
+            now - Duration::days(89),
+            "it_ret_inside_retention_failed",
+        ),
+        (
+            "0",
+            Some(now - Duration::days(1)),
+            now - Duration::days(1),
+            "it_ret_fresh_done",
+        ),
     ];
-    for (send_time, marker) in cases {
+    for (status, send_time, create_time, marker) in cases {
         let am = ActiveModel {
             log_id: sea_orm::ActiveValue::NotSet,
             tenant_id: Set(0),
@@ -94,13 +123,13 @@ async fn it_ret_msg_send_log_clean_expired() {
             subject: Set(Some(marker.to_string())),
             content: Set(Some("it".to_string())),
             sms_params: Set(None),
-            status: Set(Some("1".to_string())),
+            status: Set(Some(status.to_string())),
             retry_count: Set(Some(0)),
             max_retry_count: Set(Some(3)),
             last_error: Set(None),
             send_time: Set(send_time),
             remark: Set(None),
-            create_time: Set(Some(now)),
+            create_time: Set(Some(create_time)),
         };
         am.insert(&db).await.expect("发送记录插入应成功");
     }
@@ -116,24 +145,32 @@ async fn it_ret_msg_send_log_clean_expired() {
         .await
         .expect("clean_send_logs_expired 应成功");
     assert_eq!(
-        affected, 1,
-        "应恰好清理 1 条过期已完成记录，实际 {affected}"
+        affected, 2,
+        "应恰好清理 2 条过期终态（成功 + 失败终态），实际 {affected}"
     );
 
     let all = Entity::find().all(&db).await.expect("查询应成功");
     let markers: Vec<&str> = all.iter().map(|r| r.to_addr.as_str()).collect();
-    assert!(
-        !markers.contains(&"it_ret_old_done@it.test"),
-        "过期已完成记录应被删除，实际: {markers:?}"
-    );
-    assert!(
-        markers.contains(&"it_ret_pending@it.test"),
-        "待发送（send_time NULL）记录永不清理"
-    );
-    assert!(
-        markers.contains(&"it_ret_fresh_done@it.test"),
-        "新鲜记录必须保留"
-    );
+    for gone in [
+        "it_ret_old_success@it.test",
+        "it_ret_old_failed_dead@it.test",
+    ] {
+        assert!(
+            !markers.contains(&gone),
+            "过期终态记录应被删除: {gone}，实际: {markers:?}"
+        );
+    }
+    for kept in [
+        "it_ret_old_pending@it.test",
+        "it_ret_fresh_failed@it.test",
+        "it_ret_inside_retention_failed@it.test",
+        "it_ret_fresh_done@it.test",
+    ] {
+        assert!(
+            markers.contains(&kept),
+            "必须保留的记录丢失: {kept}，实际: {markers:?}"
+        );
+    }
 }
 
 /// b73：清理体成功后必须写「上次成功」标记——它是启动补跑判定的**唯一依据**。

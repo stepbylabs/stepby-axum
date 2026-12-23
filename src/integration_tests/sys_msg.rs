@@ -3,7 +3,7 @@
 //! - 消息渠道 CRUD（列表/新增/详情/修改/删除 + 异常路径）
 //! - 渠道连通性测试 channel/test
 //! - 消息模板 CRUD（列表/新增/详情/修改/删除 + 异常路径）
-//! - 发送记录生命周期（send → 日志查询 → retry → markPending → retryPending → clean → 删除单条）
+//! - 发送记录生命周期（send → 日志查询 → 导出 xlsx → retry → markPending → retryPending → clean → 删除单条）
 //! - markPending 交回队列语义（只认失败终态 + 重算额度，见
 //!   `test_msg_mark_pending_requeues_failed_log`）
 //!
@@ -542,7 +542,7 @@ async fn test_msg_template_crud_chain() {
     );
 }
 
-/// 发送记录生命周期：send → 查询日志 → retry → markPending → retryPending → clean → 删除单条 + 非法 ID 400。
+/// 发送记录生命周期：send → 查询日志 → 导出 xlsx → retry → markPending → retryPending → clean → 删除单条 + 非法 ID 400。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_msg_send_log_lifecycle() {
     let _outbound = MSG_OUTBOUND_TEST_LOCK.lock().await;
@@ -656,6 +656,39 @@ ok";
         .await;
     let rows = v["rows"].as_array().expect("rows 应为数组");
     assert!(!rows.is_empty(), "应查到发送记录，实际: {v}");
+
+    // 3b. 导出与列表同筛选（b666）：真实 HTTP 表单请求返回 xlsx 附件
+    //     （pageNum/pageSize 由 handler 强制为 1/EXPORT_MAX_ROWS，不受表单值影响）
+    let mut export_req = Request::builder()
+        .method(Method::POST)
+        .uri("/system/msg/log/export")
+        .header("authorization", format!("Bearer {}", ctx.token))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(
+            "toAddr=13800000000&channelCode=it_msg_log_ch&status=0&pageNum=9&pageSize=1",
+        ))
+        .expect("构造导出请求失败");
+    export_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from((ctx.peer_ip, 4321))));
+    let (status, headers, bytes) = ctx.send_binary(export_req).await;
+    assert_eq!(status, StatusCode::OK, "导出应 HTTP 200，实际: {status}");
+    assert!(
+        headers
+            .get("content-type")
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|ct| ct.contains("spreadsheetml.sheet")),
+        "导出应返回 xlsx Content-Type，实际: {headers:?}"
+    );
+    assert!(
+        bytes.starts_with(b"PK\x03\x04"),
+        "导出响应体应是真实 xlsx（ZIP 魔数 PK），len={}",
+        bytes.len()
+    );
+    assert!(
+        headers.get("content-disposition").is_some(),
+        "导出应带下载文件名响应头，实际: {headers:?}"
+    );
 
     // 4. 重试（status='0' 记录重发，仍成功）
     let v = ctx
