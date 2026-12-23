@@ -1427,3 +1427,11 @@ cargo tarpaulin --out Html
 - **前端守卫/构建**：`src/views/system/webHook/log/deadLetterReplay.guard.test.ts`（2 tests，含反例夹具证明非恒真）；受影响 5 个守卫测试文件合计 42 passed；`npm run typecheck`、ESLint、Prettier、`npm run build:prod`、`check-perf-budget.mjs`、`check-vuetsc.mjs` 均 EXIT=0。
 - **隔离 HTTP 运行态探针**：`_logs/b661_probe_prep.py` + `_logs/b661_probe.py`（独立 SQLite + `127.0.0.1:18096` 后端 + `18097` 收件桩，绝不写主库/8080）**20/20 PASS**：OpenAPI 新增 path 与 `WebHookDeadLetterReplayDto`/`WebHookDeadLetterReplayResult` schema、deadLetter 列表过滤与排除、空参数归一、limit 0/201→400、导出 xlsx、批量重放计数 1/1/0/0、真实出站 1 次带 HMAC 签名、父行 deadLetter=false/无 nextRetryTime、子行 retry 成功、二次重放 selected=0 且不重复出站。
 - **边界**：真实外部 SMTP/第三方 WebHook 服务与依赖本机 Redis 的集成测试套件未纳入本批（不 mock、不宣称通过）；本批只测变化/影响面。
+
+
+## 附录 · b662 Alertmanager 入站 receiver 测试口径（2026-12-23）
+
+- **后端定向单测**：`cargo test --lib --offline alertmanager`（6 passed，含 payload 校验、路由匹配/坏 status、HTML 转义+指纹稳定、fail-closed 配置）、`settings::tests`（41 passed）、`docs::tests`（4 passed）、`common::bearer_auth`（1 passed）、`service::sys_msg_service::tests::delivery_tail_has_exactly_one_implementation`（1 passed）、`alertmanager_webhook_metrics_use_bounded_outcomes`（1 passed）；去重后合计 **54 passed / 0 failed**（`_logs/b662_backend_targeted.log`）。`cargo fmt --all -- --check`、`cargo clippy --lib --tests --offline -- -D warnings`、`cargo build --offline` 均 EXIT=0。
+- **隔离 HTTP 运行态探针**：`_logs/b662_probe_prep.py` + `_logs/b662_probe.py`（独立 SQLite + `127.0.0.1:18098`，两阶段：关闭态与开启态，绝不写主库/8080）**30/30 PASS**：关闭态带正确/错误 Bearer 均 404 空 JSON；OpenAPI path+schema 存在且无悬空 ref；开启态缺/错 Bearer 401、非法 JSON/空 alerts/非法 status/超 max_alerts 400、超 1 MiB 413；receiver/severity/status 不匹配均 200 ignored；首条 sent=1、重复 duplicates=1 且不新增发送日志、不同指纹 sent=1；停用 `alertmanager_alert` 模板 503 后恢复 sent=1；`/metrics` 暴露 `stepby_alertmanager_webhook_events_total{outcome}` 且不含 payload 标签；DB 校验 seed 模板、3 条发送日志（管理员 `1`、status='0'、remark operator=alertmanager）、HTML 转义、参数渲染、SharedStore 去重键≥3、无 status='2' 残留；Bearer token 不进入 backend.log、无 panic。
+- **配置/文档门禁**：`python scripts/config_parity_scan.py --gate` EXIT=0（204 已知路径 / 1 开放前缀）；`python scripts/metrics_doc_coverage.py` EXIT=0（54 族/59 token）；静态矩阵 `_logs/b662_run_static.ps1` 39 节全部 EXIT=0（link 基线 routes 493→494）。
+- **边界**：真实 Alertmanager 实例/外部 SMTP/IM 服务与依赖本机 Redis 的集成测试套件未运行（不 mock、不宣称通过）；本批只测变化/影响面。

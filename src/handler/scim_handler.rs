@@ -26,17 +26,7 @@ async fn check_access(state: &AppState, headers: &HeaderMap) -> Result<(), Respo
     if !state.config.scim.enabled {
         return Err((StatusCode::NOT_FOUND, Json(json!({}))).into_response());
     }
-    let presented = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or_default();
-    let expected_hash = crate::utils::crypto::token_hash(state.config.scim.bearer_token.trim());
-    let presented_hash = crate::utils::crypto::token_hash(presented);
-    if presented.is_empty()
-        || state.config.scim.bearer_token.trim().is_empty()
-        || !constant_time_eq(&presented_hash, &expected_hash)
-    {
+    if !crate::common::bearer_auth::bearer_token_matches(headers, &state.config.scim.bearer_token) {
         return Err(scim_error_response(
             401,
             ScimError::new(401, "无效的 SCIM 凭据"),
@@ -82,16 +72,6 @@ async fn check_access(state: &AppState, headers: &HeaderMap) -> Result<(), Respo
         }
     }
     Ok(())
-}
-
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.bytes()
-        .zip(b.bytes())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-        == 0
 }
 
 fn scim_error_response(status: u16, e: ScimError) -> Response {

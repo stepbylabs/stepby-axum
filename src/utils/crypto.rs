@@ -16,6 +16,21 @@ pub fn token_hash(token: &str) -> String {
     hex_encode_digest(&hasher.finalize())
 }
 
+/// 常量时间字节比较（避免按字节提前返回泄露哈希前缀匹配长度）。
+///
+/// b662：收敛 ak_sign / password / scim / download_share / oauth 与 Alertmanager
+/// 入站 receiver 的六份私有副本到单一实现——同一判据写多份时严格度会各自漂移。
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 // ==================== AES-256-GCM 加解密（用于敏感配置加密存储） ====================
 
 /// 加密值前缀（v1，无盐 SHA256 派生），用于标识该值为加密存储

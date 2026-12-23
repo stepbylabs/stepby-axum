@@ -182,17 +182,8 @@ pub(crate) fn extra_with_download_shares(
     ))
 }
 
-/// 常量时间比较（避免按字节提前返回泄露哈希前缀匹配长度）。
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
+/// 常量时间比较的共享实现（保留本模块导出路径供既有调用方使用；b662 单源化）。
+pub(crate) use crate::utils::crypto::constant_time_eq;
 
 fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))

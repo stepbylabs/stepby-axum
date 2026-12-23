@@ -1,5 +1,6 @@
 // stepby-axum/src/handler/mod.rs
 
+pub mod alertmanager_handler;
 /// API 出口契约总锁（批七十四 轮 27）：错误契约 / 用户表列投影 / 绝对路径折叠单源
 #[cfg(test)]
 pub mod api_contract_guard;

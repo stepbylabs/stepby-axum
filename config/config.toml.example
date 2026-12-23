@@ -18,6 +18,7 @@
 #      外部密钥提供方配置（见 [secrets] 段；Vault 远程地址必须 https，回环地址可 http）
 #    - DATABASE_TLS_* / REDIS_TLS_* / EGRESS_TLS_*：基础设施与出站 TLS 覆盖（见对应 .tls 段）
 #    - SCIM_BEARER_TOKEN：SCIM IdP↔本系统服务器对服务器凭据（[scim].enabled=true 时必填）
+#    - ALERTMANAGER_BEARER_TOKEN：Alertmanager 入站 webhook 凭据（[alertmanager].enabled=true 时必填）
 #    - MAIL_PASSWORD：SMTP 密码
 #    - AI_API_KEY：AI provider API Key
 #    - MONITOR_METRICS_TOKEN：/metrics 抓取凭据（留空 = 匿名可抓，生产强烈建议设置）
@@ -611,6 +612,27 @@ consent_ticket_ttl_secs = 300
 # 本系统内的 SCIM 组管理走常规 RBAC（/system/scimGroup/*），与本段无关。
 [scim]
 enabled = false
+
+# ==================== Alertmanager 入站 receiver（b662）====================
+# 整个 [alertmanager] 段可省略（全部走结构体缺省）；下列取值与代码缺省一一对应。
+# 默认关闭（关闭态即安全态）：enabled = false 时 POST /public/alertmanager/webhook
+# 在凭据校验前直接 404（不暴露端点存在性）。
+# 开启前置（validate_self fail-closed，配错直接**拒绝启动**）：
+#   ① ALERTMANAGER_BEARER_TOKEN 环境变量注入（≥32 随机字符），**刻意不落本文件**；
+#   ② route 按 receiver/status/severity 匹配后复用平台消息模板与渠道投递；
+#      status 只能是 firing|resolved|any；* 表示通配。
+# 去重窗口按「告警指纹 + 状态 + 路由目标」使用 SharedStore 原子抢占（默认 300 秒；
+# 0 = 显式关闭去重）；共享态存储不可用时 fail-closed 返回 503，交由 Alertmanager 重试。
+[alertmanager]
+enabled = false
+max_alerts = 200
+dedup_ttl_secs = 300
+[alertmanager.route]
+receiver = "*"
+status = "any"
+severity = "*"
+channel_code = "site"
+template_code = "alertmanager_alert"
 
 # ==================== 审批工作流（m20260923_000002 flow_module）====================
 # 整个 [flow] 段可省略（全部走结构体缺省）；下列取值与代码缺省一一对应。

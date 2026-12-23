@@ -2129,17 +2129,8 @@ fn binding_matches(
         && stored_ip == client_ip
 }
 
-/// 定长摘要的常量时间比较，避免逐字节短路比较泄漏摘要前缀匹配长度。
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
+/// 定长摘要的常量时间比较复用 utils::crypto 单一实现（b662 去重）。
+use crate::utils::crypto::constant_time_eq;
 
 /// RFC3986 严格百分号编码（空格 → %20、`+` → %2B，非 form_urlencoded 的 + 空格语义）。
 /// 用于把 JWT / username 放入回调 URL 查询串，避免被 parse 为空格。

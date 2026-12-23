@@ -1110,6 +1110,8 @@ pub(crate) async fn ensure_job_log_duration_column(db: &DatabaseConnection) -> a
 /// - `export_sub_notify`（b643）：导出订阅结果通知模板（站内信/邮件共用，按渠道覆写
 ///   `channel_code`）；同时幂等补齐默认 `email` 渠道（配置为空时复用全局 SMTP，
 ///   与 site 渠道同样走 SysMsgService 统一投递内核）。
+/// - `alertmanager_alert`（b662）：Prometheus Alertmanager 入站 receiver 告警通知模板
+///   （默认 site 渠道，可按路由覆写 channel_code；所有变量由 receiver 侧 html_escape 后注入）。
 ///
 /// 表不存在（极旧存量库）时跳过；与代码侧"模板缺失回落内置默认"双保险。
 pub(crate) async fn ensure_msg_template_seeds(db: &DatabaseConnection) -> anyhow::Result<()> {
@@ -1159,6 +1161,14 @@ pub(crate) async fn ensure_msg_template_seeds(db: &DatabaseConnection) -> anyhow
             "导出订阅「{{sub_name}}」（任务 #{{task_id}}，{{task_name}}）已{{status_label}}。{{result}}请登录系统在任务中心查看并下载。",
             "b643 导出订阅结果通知模板（站内信/邮件共用，按渠道覆写 channel_code）",
         ),
+        (
+            "Alertmanager 告警通知",
+            "alertmanager_alert",
+            "site",
+            "[{{status_label}}] {{alert_name}} ({{severity}})",
+            "Alertmanager 告警（receiver={{receiver}}）\n告警：{{alert_name}}\n状态：{{status_label}}\n级别：{{severity}}\n摘要：{{summary}}\n描述：{{description}}\n指纹：{{fingerprint}}\n开始：{{starts_at}}\n结束：{{ends_at}}",
+            "b662 Alertmanager 入站 receiver 告警通知模板（默认 site，可按路由覆写 channel_code）",
+        ),
     ];
     for (name, code, channel, subject, content, remark) in seeds {
         flow_insert(
@@ -1171,7 +1181,7 @@ pub(crate) async fn ensure_msg_template_seeds(db: &DatabaseConnection) -> anyhow
         .await?;
     }
     tracing::info!(
-        "平台默认消息模板 seed 完成（notice_email / report_push / export_sub_notify + email 渠道，G-16/b643）"
+        "平台默认消息模板 seed 完成（notice_email / report_push / export_sub_notify / alertmanager_alert + email 渠道，G-16/b643/b662）"
     );
     Ok(())
 }

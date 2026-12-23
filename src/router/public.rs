@@ -31,5 +31,9 @@ pub fn public_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         // b645：公开分享链接下载（免鉴权 + 独立限流档 + 出站审计）
         .merge(crate::router::download_share_router::public_download_share_routes(state.clone()))
         // v5-D12：SCIM 2.0（Bearer 自校验，禁用时 404）
-        .merge(crate::router::scim_router::public_scim_routes(state))
+        .merge(crate::router::scim_router::public_scim_routes(
+            state.clone(),
+        ))
+        // b662：Alertmanager 入站 receiver（Bearer 自校验，禁用时 404）
+        .merge(crate::router::alertmanager_router::public_alertmanager_routes(state))
 }

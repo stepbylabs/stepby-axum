@@ -48,6 +48,7 @@
 // 集成测试/e2e 断言全链（参照 b70 死代码清理三层标准），并回写本清单与注册处注释。
 
 pub mod ai_router;
+pub mod alertmanager_router;
 pub mod auth_router;
 pub mod common_router;
 pub mod data_rule_router;

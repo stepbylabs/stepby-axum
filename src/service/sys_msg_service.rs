@@ -527,6 +527,31 @@ pub struct SendDto {
     pub params: HashMap<String, String>,
 }
 
+/// b662：标记「发送日志本身落库失败」这一唯一无重试载体的 Err 分支。
+///
+/// `send_resolved` 对前置校验/投递失败会先落 status='2' 重试行再返回 Err（内部重试链
+/// 可兜底）；只有日志 insert 失败时无任何持久化载体。Alertmanager receiver 通过
+/// `ServiceError.source` 的向下转型区分两者：前者视为已受理（不重复投递），后者必须
+/// 503 让 Alertmanager 重试。
+#[derive(Debug)]
+pub(crate) struct SendLogPersistFailed {
+    inner: Option<Box<dyn std::error::Error + Send + Sync>>,
+}
+
+impl std::fmt::Display for SendLogPersistFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("消息发送日志落库失败")
+    }
+}
+
+impl std::error::Error for SendLogPersistFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.inner
+            .as_deref()
+            .map(|e| e as &(dyn std::error::Error + 'static))
+    }
+}
+
 // ==================== Service ====================
 
 /// 允许排序的渠道列白名单（数据库列名 snake_case；前端 prop 经 camel_to_snake 归一后匹配）。
@@ -2346,8 +2371,17 @@ impl SysMsgService {
             ..Default::default()
         };
         // 无论前置校验还是投递失败，日志行都在 Err 返回**之前**落库 ⇒ 重试链有行可认领。
-        // 唯一例外是 insert 自身失败（存储故障）：那条 Err 无法凭空造出一行，按原样上抛。
-        let model = self.send_log_repo.insert(am).await?;
+        // 唯一例外是 insert 自身失败（存储故障）：那条 Err 无法凭空造出一行，按原样上抛，
+        // 并打上 `SendLogPersistFailed` 来源标记（b662）供上层区分"无重试载体"。
+        let model = match self.send_log_repo.insert(am).await {
+            Ok(model) => model,
+            Err(db_err) => {
+                let mut e = ServiceError::from(db_err);
+                let inner = e.source.take();
+                e.source = Some(Box::new(SendLogPersistFailed { inner }));
+                return Err(e);
+            }
+        };
         if let Some(e) = deferred_error {
             return Err(e);
         }

@@ -379,6 +379,8 @@ struct SwaggerAssets;
         crate::handler::scim_handler::put_group,
         crate::handler::scim_handler::patch_group,
         crate::handler::scim_handler::delete_group,
+        // ==================== Alertmanager 入站 receiver（b662）====================
+        crate::handler::alertmanager_handler::webhook,
         // ==================== 第三方登录 / OAuth2 ====================
         crate::handler::sys_oauth_handler::list_providers,
         crate::handler::sys_oauth_handler::begin_oauth,
@@ -644,6 +646,10 @@ struct SwaggerAssets;
             crate::service::scim_group_service::ScimGroupAdminDetail,
             crate::service::scim_group_service::ScimGroupAdminMember,
             crate::handler::sys_scim_group_handler::ScimGroupAdminUpsertDto,
+            // ==================== Alertmanager 入站 receiver（b662） ====================
+            crate::service::alertmanager_service::AlertmanagerWebhookPayload,
+            crate::service::alertmanager_service::AlertmanagerAlert,
+            crate::service::alertmanager_service::AlertmanagerWebhookResult,
             // ==================== DTO ====================
             // 认证
             crate::service::auth_service::LoginDto,
@@ -873,6 +879,7 @@ struct SwaggerAssets;
         (name = "system-file", description = "文件管理"),
         (name = "ws", description = "WebSocket 实时通知"),
         (name = "scim", description = "SCIM 2.0 用户/组同步"),
+        (name = "alertmanager", description = "Alertmanager 入站 webhook receiver（b662）"),
         (name = "oauth", description = "第三方登录 / OAuth2"),
         (name = "sso", description = "单点登录 / OIDC Provider"),
         (name = "ai", description = "AI 问数与配置管理"),
@@ -1244,6 +1251,8 @@ mod tests {
             // scim_handler
             "/scim/v2/Users",
             "/scim/v2/Groups",
+            // alertmanager_handler（b662）
+            "/public/alertmanager/webhook",
             // sys_oauth_handler
             "/oauth2/providers",
             "/oauth2/authorize",

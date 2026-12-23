@@ -1395,7 +1395,7 @@ impl SysAlertService {
     ///   不能留到触发期打一条 WARN）
     /// - `wecom_robot` / `dingtalk_robot` → 群即收件人（to_addr 占位空串，dispatch 忽略）
     /// - `sms` → 明确不支持：告警链路没有"管理员手机号"这一来源
-    async fn recipient_for(
+    pub(crate) async fn recipient_for(
         db: &DatabaseConnection,
         channel: &SysMsgChannelModel,
     ) -> Result<String, ServiceError> {

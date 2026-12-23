@@ -103,19 +103,9 @@ fn sha256_hex(data: &[u8]) -> String {
     crate::utils::crypto::hex_encode_digest(&hasher.finalize())
 }
 
-/// constant-time 字节串比较（等价 subtle::ConstantTimeEq 语义：逐字节异或累积，
-/// 总耗时只与长度有关、与差异位置无关，防时序侧信道逐位猜签名）
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        // 长度差异本身公开无害（签名长度是固定协议常量）
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
+/// constant-time 字节串比较复用 utils::crypto 单一实现（b662 去重；
+/// 等价 subtle::ConstantTimeEq 语义：逐字节异或累积，总耗时只与长度有关）。
+use crate::utils::crypto::constant_time_eq;
 
 /// 验签失败构造宏：401 + 统一契约 body（code/msg，msg 为 error.ak.* 本地化文案），
 /// 同时从 key 字面量派生指标失败原因标签（如 "error.ak.nonce_reused" → "nonce_reused"），

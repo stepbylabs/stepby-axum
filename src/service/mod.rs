@@ -12,6 +12,7 @@
 //! - auth_service.rs: 认证服务（登录、登出、验证码、getInfo、getRouters）
 
 pub mod acme_service;
+pub mod alertmanager_service;
 pub mod async_export_service;
 pub mod async_import_service;
 pub mod async_task_control;

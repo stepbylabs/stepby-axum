@@ -121,6 +121,22 @@ fn normalize_notify_channel_type(raw: &str) -> &'static str {
     }
 }
 
+/// b662：Alertmanager 入站 webhook 结局归一为固定枚举（无 receiver/指纹/告警名标签）。
+fn normalize_alertmanager_outcome(raw: &str) -> &'static str {
+    match raw {
+        "accepted" => "accepted",
+        "sent" => "sent",
+        "duplicate" => "duplicate",
+        "ignored" => "ignored",
+        "queued" => "queued",
+        "send_failed" => "send_failed",
+        "rejected" => "rejected",
+        "store_error" => "store_error",
+        "misconfigured" => "misconfigured",
+        _ => "other",
+    }
+}
+
 /// 指标注册表
 pub struct MetricsRegistry {
     counters: RwLock<HashMap<LabelSet, u64>>,
@@ -192,6 +208,8 @@ pub struct MetricsRegistry {
     notify_health: RwLock<HashMap<&'static str, NotifyChannelState>>,
     /// b659：通知渠道进入死信/重试耗尽的终态失败计数（channel_type）。
     notify_dead_letters: RwLock<HashMap<&'static str, u64>>,
+    /// b662：Alertmanager 入站 webhook 结局计数（outcome 固定枚举，无 receiver/指纹标签）。
+    alertmanager_events: RwLock<HashMap<&'static str, u64>>,
     /// 告警指标源：最近 5xx 响应时间戳环形缓冲（真实记录点 =
     /// [`MetricsRegistry::record`]，由 monitoring_middleware 每请求调用）。
     ///
@@ -288,6 +306,7 @@ impl Default for MetricsRegistry {
             notify_deliveries: RwLock::new(HashMap::new()),
             notify_health: RwLock::new(HashMap::new()),
             notify_dead_letters: RwLock::new(HashMap::new()),
+            alertmanager_events: RwLock::new(HashMap::new()),
             outbound_durations: RwLock::new(HashMap::new()),
             recent_5xx: Mutex::new(VecDeque::new()),
             recent_events: Mutex::new(HashMap::new()),
@@ -921,6 +940,51 @@ impl MetricsRegistry {
         s
     }
 
+    /// b662：记录一次 Alertmanager 入站 webhook 结局（固定枚举，无高基数/敏感标签）。
+    pub fn record_alertmanager_event(&self, outcome: &str) {
+        let outcome = normalize_alertmanager_outcome(outcome);
+        let mut counters = match self.alertmanager_events.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *counters.entry(outcome).or_insert(0) += 1;
+    }
+
+    /// 测试/诊断读取 Alertmanager webhook 指定结局的累计次数。
+    pub fn alertmanager_event_count(&self, outcome: &str) -> u64 {
+        let outcome = normalize_alertmanager_outcome(outcome);
+        let counters = match self.alertmanager_events.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        counters.get(outcome).copied().unwrap_or(0)
+    }
+
+    /// b662：渲染 Alertmanager 入站 webhook 结局指标。
+    fn render_alertmanager_prometheus(&self) -> String {
+        let mut s = String::new();
+        s.push_str(
+            "# HELP stepby_alertmanager_webhook_events_total Alertmanager 入站 webhook 结局次数（outcome；固定枚举，无 receiver/指纹/告警名标签）\n",
+        );
+        s.push_str("# TYPE stepby_alertmanager_webhook_events_total counter\n");
+        let counters = match self.alertmanager_events.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut keys: Vec<&'static str> = counters.keys().copied().collect();
+        keys.sort();
+        for key in keys {
+            if let Some(count) = counters.get(key) {
+                s.push_str(&format!(
+                    "stepby_alertmanager_webhook_events_total{{outcome=\"{}\"}} {}\n",
+                    escape_label(key),
+                    count
+                ));
+            }
+        }
+        s
+    }
+
     /// 操作录制链路事件计数（phase, outcome）→ `stepby_recording_events_total`。
     ///
     /// 调用点两处：采集中间件（每次带 `X-Record-Into` 的非读请求一条）与回放执行器
@@ -1500,6 +1564,8 @@ impl MetricsRegistry {
         s.push_str(&self.render_tenant_gate_prometheus());
         // b659：通知渠道健康/连续失败/死信（固定枚举标签，供失败告警规则消费）
         s.push_str(&self.render_notify_channel_prometheus());
+        // b662：Alertmanager 入站 webhook 结局（固定枚举标签）
+        s.push_str(&self.render_alertmanager_prometheus());
         // b646：OTLP 导出器自身批次计数（ok/error/dropped）
         s.push_str(&self.render_otlp_prometheus());
         // b648：HTTPS 强约束拒绝累计数（安全告警与看板共用）
@@ -1955,5 +2021,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// b662：Alertmanager 入站结局指标只接受固定枚举，任意业务值必须折叠为 other。
+    #[test]
+    fn alertmanager_webhook_metrics_use_bounded_outcomes() {
+        let reg = MetricsRegistry::default();
+        reg.record_alertmanager_event("accepted");
+        reg.record_alertmanager_event("sent");
+        reg.record_alertmanager_event("accepted");
+        reg.record_alertmanager_event("receiver=team-secret");
+        assert_eq!(reg.alertmanager_event_count("accepted"), 2);
+        assert_eq!(reg.alertmanager_event_count("sent"), 1);
+        assert_eq!(reg.alertmanager_event_count("other"), 1);
+
+        let text = reg.render_prometheus();
+        assert!(text.contains("# HELP stepby_alertmanager_webhook_events_total"));
+        assert!(text.contains("stepby_alertmanager_webhook_events_total{outcome=\"accepted\"} 2"));
+        assert!(text.contains("stepby_alertmanager_webhook_events_total{outcome=\"other\"} 1"));
+        assert!(!text.contains("team-secret"));
     }
 }

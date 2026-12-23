@@ -98,6 +98,9 @@ pub struct Settings {
     /// v5-D12：SCIM 2.0 用户目录同步配置（供外部 IdP provisioning 调用，默认关闭）
     #[serde(default)]
     pub scim: ScimConfig,
+    /// b662：Prometheus Alertmanager 入站 webhook receiver（默认关闭，关闭态 404）
+    #[serde(default)]
+    pub alertmanager: AlertmanagerConfig,
     /// 审批工作流配置（m20260923_000002；cron 为空 = 禁用超时扫描）
     #[serde(default)]
     pub flow: FlowConfig,
@@ -233,6 +236,7 @@ impl fmt::Debug for Settings {
             .field("egress_tls", &self.egress_tls)
             .field("pat", &self.pat)
             .field("sso", &self.sso)
+            .field("alertmanager", &self.alertmanager)
             .field("flow", &self.flow)
             .field("features", &self.features)
             .field("scheduler", &self.scheduler)
@@ -2979,6 +2983,195 @@ fn default_scim_disabled() -> bool {
     false
 }
 
+/// Alertmanager 路由状态匹配档位（b662）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlertmanagerStatusFilter {
+    Firing,
+    Resolved,
+    Any,
+}
+
+impl AlertmanagerStatusFilter {
+    /// 严格解析（大小写/首尾空白容错，拼写错误返回 `None`，由启动校验拒绝）。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "firing" => Some(Self::Firing),
+            "resolved" => Some(Self::Resolved),
+            "any" => Some(Self::Any),
+            _ => None,
+        }
+    }
+
+    /// 该档位是否接受给定告警状态（仅 `firing` / `resolved`）。
+    pub fn accepts(self, status: &str) -> bool {
+        match self {
+            Self::Any => matches!(status, "firing" | "resolved"),
+            Self::Firing => status == "firing",
+            Self::Resolved => status == "resolved",
+        }
+    }
+}
+
+pub const ALERTMANAGER_DEFAULT_MAX_ALERTS: usize = 200;
+pub const ALERTMANAGER_MAX_ALERTS_LIMIT: usize = 1000;
+pub const ALERTMANAGER_DEFAULT_DEDUP_TTL_SECS: u64 = 300;
+pub const ALERTMANAGER_MAX_DEDUP_TTL_SECS: u64 = 86_400;
+
+/// b662：Alertmanager 入站 webhook 的路由模板。
+///
+/// 单条规则按 `receiver`（精确或 `*`）+ `status`（`firing|resolved|any`）+
+/// `severity`（标签精确或 `*`）匹配，命中后复用平台既有消息模板/渠道投递。
+#[derive(Clone, Debug, Deserialize)]
+pub struct AlertmanagerRouteConfig {
+    #[serde(default = "default_alertmanager_receiver")]
+    pub receiver: String,
+    #[serde(default = "default_alertmanager_status")]
+    pub status: String,
+    #[serde(default = "default_alertmanager_severity")]
+    pub severity: String,
+    #[serde(default = "default_alertmanager_channel_code")]
+    pub channel_code: String,
+    #[serde(default = "default_alertmanager_template_code")]
+    pub template_code: String,
+}
+
+fn default_alertmanager_receiver() -> String {
+    "*".to_string()
+}
+fn default_alertmanager_status() -> String {
+    "any".to_string()
+}
+fn default_alertmanager_severity() -> String {
+    "*".to_string()
+}
+fn default_alertmanager_channel_code() -> String {
+    "site".to_string()
+}
+fn default_alertmanager_template_code() -> String {
+    "alertmanager_alert".to_string()
+}
+
+impl Default for AlertmanagerRouteConfig {
+    fn default() -> Self {
+        Self {
+            receiver: default_alertmanager_receiver(),
+            status: default_alertmanager_status(),
+            severity: default_alertmanager_severity(),
+            channel_code: default_alertmanager_channel_code(),
+            template_code: default_alertmanager_template_code(),
+        }
+    }
+}
+
+/// b662：Prometheus Alertmanager 入站 receiver 配置（`[alertmanager]` 段）。
+///
+/// 默认 `enabled = false`（关闭态即安全态，端点直接 404 不暴露存在性）。
+/// 开启时 `ALERTMANAGER_BEARER_TOKEN`（≥32 字节）为必填；凭据刻意不写配置文件模板。
+#[derive(Clone, Deserialize)]
+pub struct AlertmanagerConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub bearer_token: String,
+    #[serde(default = "default_alertmanager_max_alerts")]
+    pub max_alerts: usize,
+    #[serde(default = "default_alertmanager_dedup_ttl_secs")]
+    pub dedup_ttl_secs: u64,
+    #[serde(default)]
+    pub route: AlertmanagerRouteConfig,
+}
+
+impl Default for AlertmanagerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bearer_token: String::new(),
+            max_alerts: default_alertmanager_max_alerts(),
+            dedup_ttl_secs: default_alertmanager_dedup_ttl_secs(),
+            route: AlertmanagerRouteConfig::default(),
+        }
+    }
+}
+
+fn default_alertmanager_max_alerts() -> usize {
+    ALERTMANAGER_DEFAULT_MAX_ALERTS
+}
+fn default_alertmanager_dedup_ttl_secs() -> u64 {
+    ALERTMANAGER_DEFAULT_DEDUP_TTL_SECS
+}
+
+impl AlertmanagerConfig {
+    /// 解析路由状态档位。返回 `None` 表示配置拼错（运行期按 503 拒绝，启动期拒启）。
+    pub fn route_status_filter(&self) -> Option<AlertmanagerStatusFilter> {
+        AlertmanagerStatusFilter::parse(&self.route.status)
+    }
+
+    /// 开启态配置自洽校验（fail-closed：配错直接拒绝启动，不留"开了但收不了告警"的假入口）。
+    pub fn validate_self(&self) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let bt = self.bearer_token.trim();
+        if bt.is_empty() {
+            anyhow::bail!(
+                "ALERTMANAGER_ENABLED=true 时必须显式配置 ALERTMANAGER_BEARER_TOKEN（≥32 随机字符）"
+            );
+        }
+        if bt.len() < 32 {
+            anyhow::bail!(
+                "ALERTMANAGER_BEARER_TOKEN 长度不足 32 字节（当前 {} 字节），低熵令牌无法抵御枚举攻击",
+                bt.len()
+            );
+        }
+        if self.max_alerts == 0 || self.max_alerts > ALERTMANAGER_MAX_ALERTS_LIMIT {
+            anyhow::bail!(
+                "alertmanager.max_alerts 必须在 1..={} 之间（当前 {}）",
+                ALERTMANAGER_MAX_ALERTS_LIMIT,
+                self.max_alerts
+            );
+        }
+        if self.dedup_ttl_secs > ALERTMANAGER_MAX_DEDUP_TTL_SECS {
+            anyhow::bail!(
+                "alertmanager.dedup_ttl_secs 不得超过 {} 秒（当前 {}；0 = 显式关闭去重）",
+                ALERTMANAGER_MAX_DEDUP_TTL_SECS,
+                self.dedup_ttl_secs
+            );
+        }
+        let route = &self.route;
+        if route.receiver.trim().is_empty() || route.receiver.chars().count() > 128 {
+            anyhow::bail!("alertmanager.route.receiver 必须非空且不超过 128 字符（或 \"*\"）");
+        }
+        if AlertmanagerStatusFilter::parse(&route.status).is_none() {
+            anyhow::bail!(
+                "alertmanager.route.status 只能为 firing|resolved|any（当前 {:?}）",
+                route.status
+            );
+        }
+        if route.severity.trim().is_empty() || route.severity.chars().count() > 64 {
+            anyhow::bail!("alertmanager.route.severity 必须非空且不超过 64 字符（或 \"*\"）");
+        }
+        if route.channel_code.trim().is_empty() || route.channel_code.chars().count() > 64 {
+            anyhow::bail!("alertmanager.route.channel_code 必须非空且不超过 64 字符");
+        }
+        if route.template_code.trim().is_empty() || route.template_code.chars().count() > 64 {
+            anyhow::bail!("alertmanager.route.template_code 必须非空且不超过 64 字符");
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for AlertmanagerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlertmanagerConfig")
+            .field("enabled", &self.enabled)
+            .field("bearer_token", &"<redacted>")
+            .field("max_alerts", &self.max_alerts)
+            .field("dedup_ttl_secs", &self.dedup_ttl_secs)
+            .field("route", &self.route)
+            .finish()
+    }
+}
+
 /// 可观测性监控配置（慢请求 / 错误聚合 / Prometheus 指标）
 #[derive(Clone, Deserialize)]
 pub struct MonitorConfig {
@@ -4500,6 +4693,13 @@ impl Settings {
         {
             self.scim.tenant_id = n;
         }
+        // b662：Alertmanager 入站 receiver（显式开启 + 独立 Bearer 凭据环境变量注入）
+        if let Some(v) = env_bool("ALERTMANAGER_ENABLED") {
+            self.alertmanager.enabled = v;
+        }
+        if let Ok(v) = std::env::var("ALERTMANAGER_BEARER_TOKEN") {
+            self.alertmanager.bearer_token = v;
+        }
         // PAT 每用户有效令牌上限（PAT_MAX_PER_USER）：容器/E2E 场景用环境变量调整额度
         // （E2E 每轮创建 2-3 个令牌不删，固定额度易在流水线中触顶 400）。
         // 非法（非数字或 ≤ 0）时忽略并告警，保持配置文件/内置默认值（50）。
@@ -4588,6 +4788,7 @@ impl Settings {
             sso: SsoConfig::default(),
             flow: FlowConfig::default(),
             scim: ScimConfig::default(),
+            alertmanager: AlertmanagerConfig::default(),
             ai: AiConfig::default(),
             tenant: TenantConfig::default(),
             register: RegisterConfig::default(),
@@ -5076,6 +5277,7 @@ impl Settings {
                 );
             }
         }
+        self.alertmanager.validate_self()?;
         // b395：备份加密开启时密钥强度校验（与 CONFIG_ENC_KEY 同一标准：≥32 字符 + deny-list）。
         // 开启态必须真加密：弱密钥等于把"加密备份"做成假安全（AES-256-GCM 对低熵密钥的
         // PBKDF2 防御有限），启动期拒绝优于首次恢复时才发现解不开。
@@ -5511,6 +5713,7 @@ mod tests {
             pat: PatConfig::default(),
             sso: SsoConfig::default(),
             scim: ScimConfig::default(),
+            alertmanager: AlertmanagerConfig::default(),
             ai: AiConfig::default(),
             tenant: TenantConfig::default(),
             register: RegisterConfig::default(),
@@ -6198,6 +6401,7 @@ mod tests {
             pat: PatConfig::default(),
             sso: SsoConfig::default(),
             scim: ScimConfig::default(),
+            alertmanager: AlertmanagerConfig::default(),
             ai: AiConfig::default(),
             tenant: TenantConfig::default(),
             register: RegisterConfig::default(),
