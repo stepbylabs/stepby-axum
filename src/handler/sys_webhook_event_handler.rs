@@ -90,7 +90,7 @@ pub async fn change_event_enabled(
     operator: Operator,
     Path(id): Path<i64>,
     ValidatedJson(dto): ValidatedJson<WebhookEventEnabledDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // b478：操作人必须落审计——事件目录是全平台共用的治理面（无 tenant_id，
     // 改一行影响所有租户）。此前签名不接 operator，审计说不出"谁停用了这个事件"。
     state

@@ -138,8 +138,8 @@ pub async fn channel_edit(
 /// 批量删除消息渠道
 #[utoipa::path(
     delete,
-    path = "/system/msg/channel/{channelIds}",
-    params(("channelIds" = String, Path, description = "渠道 ID 列表（逗号分隔）")),
+    path = "/system/msg/channel/{channelId}",
+    params(("channelId" = String, Path, description = "渠道 ID 列表（逗号分隔）")),
     responses(
         (status = 200, description = "删除成功"),
         (status = 400, description = "参数错误"),
@@ -150,7 +150,7 @@ pub async fn channel_remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(ids): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids = crate::service::SysMsgService::parse_ids(&ids)?;
     if ids.is_empty() {
         return Err(AppError::bad_request(&crate::tr!(
@@ -191,7 +191,7 @@ pub async fn channel_test(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(channel_id): Path<i64>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .msg_service
         .test_channel(channel_id, operator.tenant_id())
@@ -302,8 +302,8 @@ pub async fn template_edit(
 /// 批量删除消息模板
 #[utoipa::path(
     delete,
-    path = "/system/msg/template/{templateIds}",
-    params(("templateIds" = String, Path, description = "模板 ID 列表（逗号分隔）")),
+    path = "/system/msg/template/{templateId}",
+    params(("templateId" = String, Path, description = "模板 ID 列表（逗号分隔）")),
     responses(
         (status = 200, description = "删除成功"),
         (status = 400, description = "参数错误"),
@@ -314,7 +314,7 @@ pub async fn template_remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(ids): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids = crate::service::SysMsgService::parse_ids(&ids)?;
     if ids.is_empty() {
         return Err(AppError::bad_request(&crate::tr!(
@@ -381,7 +381,7 @@ pub async fn send_log_remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(ids): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids = crate::service::SysMsgService::parse_ids(&ids)?;
     if ids.is_empty() {
         return Err(AppError::bad_request(&crate::tr!(

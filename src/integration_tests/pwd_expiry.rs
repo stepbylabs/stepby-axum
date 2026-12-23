@@ -99,7 +99,7 @@ async fn as_token(
     body: Option<serde_json::Value>,
 ) -> (StatusCode, serde_json::Value) {
     let builder = Request::builder().method(method).uri(uri);
-    let req = match body {
+    let mut req = match body {
         Some(b) => builder
             .header("authorization", format!("Bearer {token}"))
             .header("content-type", "application/json")
@@ -110,6 +110,11 @@ async fn as_token(
             .body(Body::empty())
             .expect("构造请求失败"),
     };
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            ctx.peer_ip,
+            4321,
+        ))));
     ctx.send_raw(req).await
 }
 

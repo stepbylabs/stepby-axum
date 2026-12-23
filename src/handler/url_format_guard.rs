@@ -109,6 +109,12 @@ mod url_format_guard_lock {
             "src/service/sys_oper_log_service.rs",
             "exempt:审计记录的入站请求路径（展示/过滤字段，非出口配置）",
         ),
+        // Alertmanager 入站 webhook payload（b662）：external_url / generator_url 是
+        // 告警源携带并原样展示/透传到通知参数的外来 URL，不是本服务发起出站的配置值。
+        (
+            "src/service/alertmanager_service.rs",
+            "exempt:Alertmanager 入站告警载荷展示字段（外来 URL，非本服务出站配置）",
+        ),
     ];
 
     /// URL 家族字段声明形态：`pub xxx_url:` / `pub xxx_uris:` / `pub url:`

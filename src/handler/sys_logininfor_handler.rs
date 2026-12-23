@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use crate::common::constants::{MAX_BATCH_DELETE_SIZE, SUPER_ADMIN_USER_ID};
 use crate::common::excel::export_to_excel;
-use crate::common::{AjaxResult, AppError, TableDataInfo};
+use crate::common::{AffectedVo, AjaxResult, AppError, TableDataInfo};
 use crate::entity::sys_logininfor::Model as SysLogininforModel;
 use crate::middleware::Operator;
 use crate::service::sys_logininfor_service::{LoginDailyStat, LogininforQueryDto};
@@ -100,7 +100,7 @@ pub async fn my_login_list(
         ("infoIds" = String, Path, description = "登录日志 ID 列表（逗号分隔）")
     ),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "日志 ID 不合法"),
     ),
     tag = "monitor-logininfor"
@@ -109,7 +109,7 @@ pub async fn remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(info_ids): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids: Vec<i64> = parse_id_list::<i64>(&info_ids)?;
 
     if ids.is_empty() {
@@ -157,7 +157,7 @@ fn unlock_target_allowed(operator_tid: i64, target_tenant_id: Option<i64>) -> bo
         ("userName" = String, Path, description = "用户名")
     ),
     responses(
-        (status = 200, description = "解锁成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "解锁成功", body = AjaxResult<crate::common::NoData>),
         (status = 404, description = "用户不存在"),
     ),
     tag = "monitor-logininfor"
@@ -166,7 +166,7 @@ pub async fn unlock(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(user_name): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // 超管保护（P0-R81-006）：禁止解锁超级管理员账号（M-2 + M-3 Major：使用常量替代硬编码）
     // 防止通过解锁接口重置超管的登录失败计数。
     // b71 吞错治理：原写法 `if let Ok(Some(user)) = …await` 把**数据库故障**折叠成"不是超管"，
@@ -263,7 +263,7 @@ pub struct LogininforCleanQuery {
     path = "/monitor/logininfor/clean",
     params(LogininforCleanQuery),
     responses(
-        (status = 200, description = "清空成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "清空成功", body = AjaxResult<AffectedVo>),
         (status = 500, description = "服务器错误"),
     ),
     tag = "monitor-logininfor"
@@ -272,7 +272,7 @@ pub async fn clean(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Query(query): Query<LogininforCleanQuery>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<AffectedVo>, AppError> {
     let _gate = crate::common::resource_gate::try_enter(
         crate::common::resource_gate::HeavyEntry::BulkDelete,
     )?;
@@ -309,9 +309,7 @@ pub async fn clean(
             .await?;
         0 // 全量清空不返回具体数量，兼容既有契约
     };
-    Ok(AjaxResult::success(
-        serde_json::json!({ "affected": affected }),
-    ))
+    Ok(AjaxResult::success(AffectedVo { affected }))
 }
 
 /// POST /monitor/logininfor/export

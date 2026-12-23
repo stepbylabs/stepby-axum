@@ -86,7 +86,7 @@ pub async fn get_info(
     path = "/system/notice",
     request_body = NoticeAddDto,
     responses(
-        (status = 200, description = "新增成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "新增成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
     ),
     tag = "system-notice"
@@ -95,7 +95,7 @@ pub async fn add(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<NoticeAddDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // 提前取出公告标题（dto 将被 add_notice 按值消费）
     let notice_title = dto.notice_title.clone();
     state
@@ -125,7 +125,7 @@ pub async fn add(
     path = "/system/notice",
     request_body = NoticeEditDto,
     responses(
-        (status = 200, description = "修改成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "修改成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
         (status = 404, description = "通知公告不存在"),
     ),
@@ -135,7 +135,7 @@ pub async fn edit(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<NoticeEditDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .notice_service
         .edit_notice(dto, operator.username(), operator.tenant_id(), Some(&state))
@@ -147,12 +147,12 @@ pub async fn edit(
 /// 批量删除通知公告（noticeIds 为逗号分隔的 ID 字符串，物理删除）
 #[utoipa::path(
     delete,
-    path = "/system/notice/{noticeIds}",
+    path = "/system/notice/{noticeId}",
     params(
-        ("noticeIds" = String, Path, description = "通知公告 ID 列表（逗号分隔）")
+        ("noticeId" = String, Path, description = "通知公告 ID 列表（逗号分隔）")
     ),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "通知公告 ID 不合法"),
     ),
     tag = "system-notice"
@@ -161,7 +161,7 @@ pub async fn remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(notice_ids): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids: Vec<i64> = parse_id_list::<i64>(&notice_ids)?;
 
     if ids.is_empty() {
@@ -247,7 +247,7 @@ pub async fn list_top(
     path = "/system/notice/markRead",
     params(NoticeMarkReadParams),
     responses(
-        (status = 200, description = "标记成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "标记成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
     ),
     tag = "system-notice"
@@ -256,7 +256,7 @@ pub async fn mark_read(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Query(params): Query<NoticeMarkReadParams>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let user_id: i64 = parse_operator_id(&operator)?;
     state
         .notice_service
@@ -272,7 +272,7 @@ pub async fn mark_read(
     path = "/system/notice/markReadAll",
     params(NoticeMarkReadAllParams),
     responses(
-        (status = 200, description = "批量标记成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "批量标记成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误或 ID 列表超上限"),
     ),
     tag = "system-notice"
@@ -281,7 +281,7 @@ pub async fn mark_read_all(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Query(params): Query<NoticeMarkReadAllParams>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let user_id: i64 = parse_operator_id(&operator)?;
     // P1 修复：ids 条数上限（防恶意构造超长 ID 列表引发大查询）
     if !params.ids.trim().is_empty()

@@ -386,7 +386,7 @@ pub(crate) fn spawn_permission_denied_audit(
 /// - `all_required_perm_keys` 汇总全部权限标识，供集成测试与 sys_menu.perms 比对，
 ///   实现「后端所需权限 ⊆ 菜单可授予权限」契约，杜绝权限键漂移。
 #[rustfmt::skip]
-const PERM_ROUTE_TABLE: &[(&str, &str, &str)] = &[
+pub(crate) const PERM_ROUTE_TABLE: &[(&str, &str, &str)] = &[
     // ===== AI 助手（NL2SQL v4.1：能力位 ai.copilot + ai:chat）=====
     ("POST", "/ai/chat", "ai:chat"),
     ("GET", "/ai/tables", "ai:chat"),
@@ -1118,7 +1118,7 @@ fn normalize_method_for_perm(method: &str) -> &str {
     if method == "HEAD" { "GET" } else { method }
 }
 
-fn get_required_perm(method: &str, path: &str) -> Option<&'static str> {
+pub(crate) fn get_required_perm(method: &str, path: &str) -> Option<&'static str> {
     let method = normalize_method_for_perm(method);
     PERM_ROUTE_TABLE
         .iter()

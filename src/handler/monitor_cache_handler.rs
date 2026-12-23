@@ -507,7 +507,7 @@ pub async fn get_value(
         ("cacheName" = String, Path, description = "缓存名称（前缀）")
     ),
     responses(
-        (status = 200, description = "清除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "清除成功", body = AjaxResult<crate::common::NoData>),
         (status = 500, description = "服务器错误"),
     ),
     tag = "monitor-cache"
@@ -515,7 +515,7 @@ pub async fn get_value(
 pub async fn clear_cache_name(
     State(state): State<Arc<AppState>>,
     Path(cache_name): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let _gate = crate::common::resource_gate::try_enter(
         crate::common::resource_gate::HeavyEntry::CacheMaintenance,
     )?;
@@ -554,7 +554,7 @@ pub async fn clear_cache_name(
         ("cacheKey" = String, Path, description = "缓存键名")
     ),
     responses(
-        (status = 200, description = "清除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "清除成功", body = AjaxResult<crate::common::NoData>),
         (status = 500, description = "服务器错误"),
     ),
     tag = "monitor-cache"
@@ -562,7 +562,7 @@ pub async fn clear_cache_name(
 pub async fn clear_cache_key(
     State(state): State<Arc<AppState>>,
     Path(cache_key): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // 校验缓存键前缀白名单，防止误删关键键
     validate_cache_prefix(&cache_key)?;
 

@@ -38,6 +38,16 @@ impl<T> AjaxResult<T> {
         }
     }
 
+    /// 成功响应（显式消息 + 数据；用于需保持既有线上 msg 文案的接口）
+    pub fn success_with_msg(msg: &str, data: T) -> Self {
+        Self {
+            code: 200,
+            msg: msg.to_string(),
+            data: Some(data),
+            trace_id: None,
+        }
+    }
+
     /// 成功响应（仅消息）
     pub fn success_msg(msg: &str) -> Self {
         Self {
@@ -64,6 +74,42 @@ impl<T> AjaxResult<T> {
         self
     }
 }
+
+/// 无响应数据的占位类型：仅用于 OpenAPI 注解 `AjaxResult<NoData>`。
+///
+/// utoipa 的 `#[utoipa::path]` 无法解析单元类型 `()`（会 panic: Type::Tuple），
+/// 因此所有仅返回消息、`data` 缺省的接口统一用该命名类型标注；运行时仍走
+/// `AjaxResult::success_msg`（`data: None`，序列化时该字段省略，线上报文不变）。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct NoData;
+
+/// 清空类端点统一响应体：`{ "cleared": N }`（内存观测缓冲清空）。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ClearedVo {
+    pub cleared: usize,
+}
+
+/// 清理类端点统一响应体：`{ "affected": N }`（日志按时间范围/保留期清理）。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AffectedVo {
+    pub affected: u64,
+}
+
+/// 计数类端点统一响应体：`{ "count": N }`（WebHook 重试条数等）。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct CountVo {
+    pub count: usize,
+}
+
+/// 前端异常上报响应体：`{ "reported": N }`。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ReportedVo {
+    pub reported: u64,
+}
+
+/// 空对象 data：`{}`（删除类接口保持既有 wire 形态）。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct EmptyVo {}
 
 /// AjaxResult 直接实现 IntoResponse
 /// handler 可直接返回 `Result<AjaxResult<T>, AppError>`，无需手动包 Json

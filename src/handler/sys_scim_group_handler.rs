@@ -178,7 +178,7 @@ pub async fn edit(
         ("id" = String, Path, description = "SCIM 组 ID（单个 id 或逗号分隔 id 列表）")
     ),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "ID 不合法 / 超出批量上限"),
         (status = 404, description = "组不存在"),
     ),
@@ -188,7 +188,7 @@ pub async fn remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(ids): Path<String>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let id_list: Vec<i64> = parse_id_list::<i64>(&ids)?;
 
     if id_list.is_empty() {

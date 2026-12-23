@@ -24,7 +24,7 @@ use std::sync::Arc;
 use crate::common::ValidatedJson;
 use crate::common::constants::MAX_BATCH_DELETE_SIZE;
 use crate::common::excel::{CellValue, ExcelColumn, export_to_excel};
-use crate::common::{AjaxResult, AppError, TableDataInfo};
+use crate::common::{AjaxResult, AppError, CountVo, TableDataInfo};
 use crate::entity::sys_web_hook_log::Model as SysWebHookLogModel;
 use crate::middleware::Operator;
 use crate::service::sys_web_hook_service::{
@@ -33,6 +33,8 @@ use crate::service::sys_web_hook_service::{
 };
 use crate::state::AppState;
 use crate::utils::parse_id_list;
+use serde::Serialize;
+use utoipa::ToSchema;
 
 /// GET /monitor/webHook/list —— 分页查询回调配置
 ///
@@ -90,7 +92,7 @@ pub async fn get_info(
     path = "/monitor/webHook",
     request_body = WebHookAddDto,
     responses(
-        (status = 200, description = "新增成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "新增成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误或目标 URL 被 SSRF 拦截"),
     ),
     tag = "monitor-webhook"
@@ -99,7 +101,7 @@ pub async fn add(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<WebHookAddDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .web_hook_service
         .add(dto, operator.username(), operator.tenant_id())
@@ -113,7 +115,7 @@ pub async fn add(
     path = "/monitor/webHook",
     request_body = WebHookEditDto,
     responses(
-        (status = 200, description = "修改成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "修改成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误或目标 URL 被 SSRF 拦截"),
         (status = 404, description = "回调不存在"),
     ),
@@ -123,7 +125,7 @@ pub async fn edit(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<WebHookEditDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .web_hook_service
         .edit(dto, operator.username(), operator.tenant_id())
@@ -138,7 +140,7 @@ pub async fn edit(
     params(("id" = i64, Path, description = "回调 ID")),
     request_body = serde_json::Value,
     responses(
-        (status = 200, description = "操作成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "操作成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
     ),
     tag = "monitor-webhook"
@@ -148,7 +150,7 @@ pub async fn change_status(
     operator: Operator,
     Path(id): Path<i64>,
     axum::Json(body): axum::Json<serde_json::Value>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let status = body
         .get("status")
         .and_then(|v| v.as_str())
@@ -288,10 +290,10 @@ pub async fn export(
 /// DELETE /monitor/webHook/{ids} —— 批量删除回调配置
 #[utoipa::path(
     delete,
-    path = "/monitor/webHook/{ids}",
-    params(("ids" = String, Path, description = "回调 ID 列表（逗号分隔）")),
+    path = "/monitor/webHook/{id}",
+    params(("id" = String, Path, description = "回调 ID 列表（逗号分隔）")),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数 ID 不合法"),
     ),
     tag = "monitor-webhook"
@@ -300,7 +302,7 @@ pub async fn remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(ids): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids: Vec<i64> = parse_id_list::<i64>(&ids)?;
     if ids.is_empty() {
         return Err(AppError::bad_request(&crate::tr!(
@@ -374,10 +376,10 @@ pub async fn log_info(
 /// DELETE /monitor/webHook/log/{ids} —— 删除推送记录
 #[utoipa::path(
     delete,
-    path = "/monitor/webHook/log/{ids}",
-    params(("ids" = String, Path, description = "记录 ID 列表（逗号分隔）")),
+    path = "/monitor/webHook/log/{id}",
+    params(("id" = String, Path, description = "记录 ID 列表（逗号分隔）")),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数 ID 不合法"),
     ),
     tag = "monitor-webhook"
@@ -386,7 +388,7 @@ pub async fn log_remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(ids): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids: Vec<i64> = parse_id_list::<i64>(&ids)?;
     if ids.is_empty() {
         return Err(AppError::bad_request(&crate::tr!(
@@ -406,19 +408,29 @@ pub async fn log_remove(
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.delete")))
 }
 
+/// WebHook 推送记录清理结果
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WebHookLogCleanVo {
+    /// 按保留期清理的过期记录数
+    pub expired: u64,
+    /// 本次清空/清理的总记录数
+    pub cleaned: u64,
+}
+
 /// DELETE /monitor/webHook/log/clean —— 清空推送记录
 #[utoipa::path(
     delete,
     path = "/monitor/webHook/log/clean",
     responses(
-        (status = 200, description = "清空成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "清空成功", body = AjaxResult<WebHookLogCleanVo>),
     ),
     tag = "monitor-webhook"
 )]
 pub async fn log_clean(
     State(state): State<Arc<AppState>>,
     operator: Operator,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<WebHookLogCleanVo>, AppError> {
     let _gate = crate::common::resource_gate::try_enter(
         crate::common::resource_gate::HeavyEntry::BulkDelete,
     )?;
@@ -430,10 +442,7 @@ pub async fn log_clean(
             state.config.sys_log.web_hook_log_retention_days(),
         )
         .await?;
-    Ok(AjaxResult::success(serde_json::json!({
-        "expired": expired,
-        "cleaned": cleaned
-    })))
+    Ok(AjaxResult::success(WebHookLogCleanVo { expired, cleaned }))
 }
 
 /// POST /monitor/webHook/log/{ids}/retry —— 失败记录重试
@@ -442,7 +451,7 @@ pub async fn log_clean(
     path = "/monitor/webHook/log/{ids}/retry",
     params(("ids" = String, Path, description = "记录 ID 列表（逗号分隔）")),
     responses(
-        (status = 200, description = "重试完成", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "重试完成", body = AjaxResult<CountVo>),
         (status = 400, description = "参数 ID 不合法"),
     ),
     tag = "monitor-webhook"
@@ -451,7 +460,7 @@ pub async fn log_retry(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(ids): Path<String>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<CountVo>, AppError> {
     let ids: Vec<i64> = parse_id_list::<i64>(&ids)?;
     if ids.is_empty() {
         return Err(AppError::bad_request(&crate::tr!(
@@ -468,7 +477,7 @@ pub async fn log_retry(
         .web_hook_service
         .retry_logs(ids, operator.tenant_id())
         .await?;
-    Ok(AjaxResult::success(serde_json::json!({ "count": count })))
+    Ok(AjaxResult::success(CountVo { count }))
 }
 
 /// POST /monitor/webHook/log/dead-letter/retry —— 批量重放待处理死信

@@ -90,7 +90,7 @@ pub async fn get_info_by_id(
     path = "/monitor/job",
     request_body = JobAddDto,
     responses(
-        (status = 200, description = "新增成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "新增成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误或 cron 表达式不合法"),
     ),
     tag = "monitor-job"
@@ -99,7 +99,7 @@ pub async fn add(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<JobAddDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .job_service
         .add_job(dto, operator.username(), operator.tenant_id())
@@ -114,7 +114,7 @@ pub async fn add(
     path = "/monitor/job",
     request_body = JobEditDto,
     responses(
-        (status = 200, description = "修改成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "修改成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
         (status = 404, description = "任务不存在"),
     ),
@@ -124,7 +124,7 @@ pub async fn edit(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<JobEditDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .job_service
         .edit_job(dto, operator.username(), operator.tenant_id())
@@ -136,12 +136,12 @@ pub async fn edit(
 /// 批量删除任务（jobIds 为逗号分隔的 ID 字符串）
 #[utoipa::path(
     delete,
-    path = "/monitor/job/{jobIds}",
+    path = "/monitor/job/{jobId}",
     params(
-        ("jobIds" = String, Path, description = "任务 ID 列表（逗号分隔）")
+        ("jobId" = String, Path, description = "任务 ID 列表（逗号分隔）")
     ),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "任务 ID 不合法"),
     ),
     tag = "monitor-job"
@@ -150,7 +150,7 @@ pub async fn remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(job_ids): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids: Vec<i64> = parse_id_list::<i64>(&job_ids)?;
 
     if ids.is_empty() {
@@ -177,7 +177,7 @@ pub async fn remove(
     path = "/monitor/job/changeStatus",
     request_body = JobStatusDto,
     responses(
-        (status = 200, description = "状态修改成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "状态修改成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
     ),
     tag = "monitor-job"
@@ -186,7 +186,7 @@ pub async fn change_status(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<JobStatusDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .job_service
         .change_status(dto, operator.tenant_id())
@@ -203,7 +203,7 @@ pub async fn change_status(
     path = "/monitor/job/run",
     request_body = JobRunDto,
     responses(
-        (status = 200, description = "执行成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "执行成功", body = AjaxResult<crate::service::sys_job_service::JobRunReportVo>),
         (status = 400, description = "参数错误"),
         (status = 404, description = "任务不存在"),
     ),

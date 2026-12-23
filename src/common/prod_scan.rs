@@ -922,9 +922,11 @@ mod selftests {
             .iter()
             .filter(|l| l.contains("Client::builder("))
             .count();
+        // b649 新增显式策略（自定义 CA / mTLS）的 `client_with_rustls` 物理构造点，
+        // 与主路径、内嵌根回退路径共三处；outbound_metrics_guard 的登记表已按三处对账。
         assert_eq!(
-            sites, 2,
-            "主路径 + 回退路径两处构造点必须都数得到（登记表按重数对账，少一处就是一条假腐化）"
+            sites, 3,
+            "主路径 + 回退路径 + 显式 TLS 策略路径三处构造点必须都数得到（登记表按重数对账，少一处就是一条假腐化）"
         );
 
         // b140：`src/service/sys_job_service.rs` 是既有限制（下一条用例钉住的那一条）在**本仓

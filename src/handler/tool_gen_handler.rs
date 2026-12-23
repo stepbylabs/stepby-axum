@@ -98,7 +98,7 @@ pub async fn get_table(
     path = "/tool/gen/importTable",
     params(ImportTableParams),
     responses(
-        (status = 200, description = "导入成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "导入成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "未选择表或表名非法"),
         (status = 403, description = "非平台操作者"),
     ),
@@ -108,7 +108,7 @@ pub async fn import_table(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Query(params): Query<ImportTableParams>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let table_names: Vec<&str> = params
         .tables
         .split(',')
@@ -181,7 +181,7 @@ pub async fn create_table(
     path = "/tool/gen",
     request_body = GenTableEditDto,
     responses(
-        (status = 200, description = "修改成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "修改成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
         (status = 403, description = "非平台操作者"),
         (status = 404, description = "业务表不存在"),
@@ -192,7 +192,7 @@ pub async fn update_table(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<GenTableEditDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .gen_table_service
         .update_table(dto, operator.username())
@@ -204,10 +204,10 @@ pub async fn update_table(
 /// 批量删除代码生成业务表
 #[utoipa::path(
     delete,
-    path = "/tool/gen/{tableIds}",
-    params(("tableIds" = String, Path, description = "业务表 ID 列表（逗号分隔）")),
+    path = "/tool/gen/{tableId}",
+    params(("tableId" = String, Path, description = "业务表 ID 列表（逗号分隔）")),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "ID 不合法或超过批量上限"),
         (status = 403, description = "非平台操作者"),
     ),
@@ -217,7 +217,7 @@ pub async fn delete_table(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(table_ids): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids: Vec<i64> = parse_id_list::<i64>(&table_ids)?;
     if ids.is_empty() {
         return Err(AppError::bad_request(&crate::tr!(
@@ -345,7 +345,7 @@ pub async fn gen_code(
         ("tableName" = String, Path, description = "表名")
     ),
     responses(
-        (status = 200, description = "同步成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "同步成功", body = AjaxResult<crate::common::NoData>),
     ),
     tag = "tool-gen"
 )]
@@ -353,7 +353,7 @@ pub async fn synch_db(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(table_name): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // SEC-004：白名单校验表名
     validate_table_name(&table_name)?;
 

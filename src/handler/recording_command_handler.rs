@@ -21,7 +21,7 @@ use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 
 use crate::common::i18n::pick;
-use crate::common::{AjaxResult, AppError};
+use crate::common::{AjaxResult, AppError, EmptyVo};
 use crate::middleware::Operator;
 use crate::service::recording_command_service::{CommandVo, CommandWriteDto};
 use crate::state::AppState;
@@ -97,14 +97,14 @@ pub async fn update(
     delete,
     path = "/tool/recording-command/{commandId}",
     params(("commandId" = i64, Path, description = "命令 ID")),
-    responses((status = 200, description = "删除成功")),
+    responses((status = 200, description = "删除成功", body = AjaxResult<EmptyVo>)),
     tag = "tool-recording-command"
 )]
 pub async fn remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(command_id): Path<i64>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<EmptyVo>, AppError> {
     let removed = state
         .recording_command_service
         .remove(command_id, operator.tenant_id(), operator.user_id_i64()?)
@@ -112,7 +112,7 @@ pub async fn remove(
     if !removed {
         return Err(AppError::not_found(pick("命令不存在", "Command not found")));
     }
-    Ok(AjaxResult::success(serde_json::json!({})))
+    Ok(AjaxResult::success(EmptyVo {}))
 }
 
 /// POST /tool/recording-command/{commandId}/execute

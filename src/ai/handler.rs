@@ -4,11 +4,10 @@
 //!   + 平台层 `[ai].enabled` 三重校验；PAT 会话一律 403（v4.1-B2）。
 
 use axum::{
-    Json,
     extract::{ConnectInfo, Query, State},
     http::HeaderMap,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -28,6 +27,60 @@ pub struct AiChatDto {
     /// 自然语言问题（≤500 字）
     #[garde(length(chars, min = 1, max = 500))]
     pub question: String,
+}
+
+/// AI 问数响应数据（b665：从裸 `Json<Value>` 收敛为具名 ToSchema VO，JSON 字段名保持不变）。
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AiChatVo {
+    pub answer: String,
+    pub sql: String,
+    pub tables: Vec<String>,
+    pub columns: Vec<String>,
+    pub rows: Vec<Value>,
+    pub row_count: usize,
+    pub token_usage: Option<crate::ai::provider::TokenUsage>,
+}
+
+/// AI 历史重放响应数据（重放不返回 tokenUsage，保持既有前端契约）。
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AiReplayVo {
+    pub answer: String,
+    pub sql: String,
+    pub tables: Vec<String>,
+    pub columns: Vec<String>,
+    pub rows: Vec<Value>,
+    pub row_count: usize,
+}
+
+/// AI 历史分页响应数据（items 的单行结构见 `ai::service::history_item`）。
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AiHistoryPageVo {
+    pub items: Vec<Value>,
+    pub total: i64,
+}
+
+/// 删除本人 AI 历史结果。
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AiDeletedVo {
+    pub deleted: bool,
+}
+
+/// 白名单表的一列。
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AiTableColumnVo {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub data_type: String,
+}
+
+/// 白名单表 schema。
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AiTableSchemaVo {
+    pub table: String,
+    pub columns: Vec<AiTableColumnVo>,
 }
 
 /// b72（AGENTS A.2 资源硬上限 + 背压）：占用一个推理许可。
@@ -60,7 +113,7 @@ fn admit_inference(state: &AppState) -> Result<crate::ai::gate::InferencePermit,
     path = "/ai/chat",
     request_body = AiChatDto,
     responses(
-        (status = 200, description = "问数结果（含 rows/rowCount/tokenUsage 的 JSON 响应体）", body = serde_json::Value),
+        (status = 200, description = "问数结果（含 rows/rowCount/tokenUsage）", body = AjaxResult<AiChatVo>),
         (status = 400, description = "问题为空或超长"),
         (status = 403, description = "AI 未启用、租户能力位关闭或 PAT 会话被拒"),
         (status = 429, description = "推理并发闸已满（Retry-After 给出重试秒数）"),
@@ -72,7 +125,7 @@ pub async fn chat(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<AiChatDto>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<AjaxResult<AiChatVo>, AppError> {
     // 1. 平台层开关（§5.39 AI-01：运行时有效配置 sys.ai.* 覆盖 config.toml）
     let effective = state.ai_config_service.get_effective().await?;
     if !effective.enabled {
@@ -164,19 +217,19 @@ pub async fn chat(
         );
     }
 
-    Ok(Json(json!({
-        "code": 200,
-        "msg": "ok",
-        "data": {
-            "answer": outcome.answer,
-            "sql": outcome.sql,
-            "tables": outcome.tables,
-            "columns": outcome.columns,
-            "rows": outcome.rows,
-            "rowCount": outcome.rows.len(),
-            "tokenUsage": outcome.token_usage,
-        }
-    })))
+    let row_count = outcome.rows.len();
+    Ok(AjaxResult::success_with_msg(
+        "ok",
+        AiChatVo {
+            answer: outcome.answer,
+            sql: outcome.sql,
+            tables: outcome.tables,
+            columns: outcome.columns,
+            rows: outcome.rows,
+            row_count,
+            token_usage: outcome.token_usage,
+        },
+    ))
 }
 
 /// GET /ai/tables —— 白名单表 schema（供前端展示"可查询范围"）
@@ -184,7 +237,7 @@ pub async fn chat(
     get,
     path = "/ai/tables",
     responses(
-        (status = 200, description = "白名单表与列结构", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "白名单表与列结构", body = AjaxResult<Vec<AiTableSchemaVo>>),
         (status = 403, description = "AI 未启用或 PAT 会话被拒"),
         (status = 500, description = "服务器错误"),
     ),
@@ -193,7 +246,7 @@ pub async fn chat(
 pub async fn tables(
     State(state): State<Arc<AppState>>,
     operator: Operator,
-) -> Result<AjaxResult<Value>, AppError> {
+) -> Result<AjaxResult<Vec<AiTableSchemaVo>>, AppError> {
     let effective = state.ai_config_service.get_effective().await?;
     if !effective.enabled {
         return Err(AppError::forbidden(&tr!("error.ai.disabled")));
@@ -203,20 +256,17 @@ pub async fn tables(
     }
     let service = AiService::new(state.db.clone(), effective);
     let schema = service.build_schema().await?;
-    let data = Value::Array(
-        schema
-            .into_iter()
-            .map(|t| {
-                json!({
-                    "table": t.name,
-                    "columns": t.columns
-                        .into_iter()
-                        .map(|(c, ty)| json!({"name": c, "type": ty}))
-                        .collect::<Vec<_>>(),
-                })
-            })
-            .collect(),
-    );
+    let data = schema
+        .into_iter()
+        .map(|t| AiTableSchemaVo {
+            table: t.name,
+            columns: t
+                .columns
+                .into_iter()
+                .map(|(name, data_type)| AiTableColumnVo { name, data_type })
+                .collect(),
+        })
+        .collect();
     Ok(AjaxResult::success(data))
 }
 
@@ -256,7 +306,7 @@ pub async fn get_config(
     path = "/system/aiConfig",
     request_body = config_service::AiConfigUpdateDto,
     responses(
-        (status = 200, description = "更新成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "更新成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数校验失败或 base_url 未通过 SSRF 校验"),
         (status = 403, description = "仅平台租户可访问"),
         (status = 500, description = "服务器错误"),
@@ -267,7 +317,7 @@ pub async fn update_config(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<config_service::AiConfigUpdateDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     ensure_platform(&operator)?;
     let operator_name = operator.user_id();
     state.ai_config_service.update(&dto).await?;
@@ -288,7 +338,7 @@ pub async fn update_config(
     path = "/system/aiConfig/test",
     request_body = config_service::AiConfigUpdateDto,
     responses(
-        (status = 200, description = "连通性测试结果消息", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "连通性测试结果消息", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数校验失败"),
         (status = 403, description = "仅平台租户可访问"),
         (status = 500, description = "服务器错误"),
@@ -299,7 +349,7 @@ pub async fn test_config(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<config_service::AiConfigUpdateDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     ensure_platform(&operator)?;
     let msg = state
         .ai_config_service
@@ -328,7 +378,7 @@ pub struct AiHistoryPageDto {
         ("size" = Option<u64>, Query, description = "每页条数（默认 20）"),
     ),
     responses(
-        (status = 200, description = "本人 AI 问数历史分页（data.items/data.total）", body = serde_json::Value),
+        (status = 200, description = "本人 AI 问数历史分页（data.items/data.total）", body = AjaxResult<AiHistoryPageVo>),
         (status = 401, description = "未授权"),
         (status = 500, description = "服务器错误"),
     ),
@@ -338,7 +388,7 @@ pub async fn list_my_history(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Query(q): Query<AiHistoryPageDto>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<AjaxResult<AiHistoryPageVo>, AppError> {
     let tid = operator.tenant_id();
     let uid = operator.user_id_i64()?;
     let effective = state.ai_config_service.get_effective().await?;
@@ -351,8 +401,9 @@ pub async fn list_my_history(
             tracing::error!(error = %e, "查询 AI 历史失败");
             AppError::internal(&crate::tr!("error.common.internal"))
         })?;
-    Ok(Json(
-        json!({ "code": 200, "msg": "ok", "data": { "items": items, "total": total } }),
+    Ok(AjaxResult::success_with_msg(
+        "ok",
+        AiHistoryPageVo { items, total },
     ))
 }
 
@@ -366,7 +417,7 @@ pub async fn list_my_history(
         ("tenantFilter" = Option<i64>, Query, description = "租户筛选（仅平台租户有效，租户管理员强制本租户）"),
     ),
     responses(
-        (status = 200, description = "AI 问数历史分页（data.items/data.total）", body = serde_json::Value),
+        (status = 200, description = "AI 问数历史分页（data.items/data.total）", body = AjaxResult<AiHistoryPageVo>),
         (status = 403, description = "无权访问或租户越权"),
         (status = 500, description = "服务器错误"),
     ),
@@ -376,7 +427,7 @@ pub async fn list_admin_history(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Query(q): Query<AiHistoryPageDto>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<AjaxResult<AiHistoryPageVo>, AppError> {
     let tid = operator.tenant_id();
     let effective = state.ai_config_service.get_effective().await?;
     let service = AiService::new(state.db.clone(), effective);
@@ -393,8 +444,9 @@ pub async fn list_admin_history(
             tracing::error!(error = %e, "查询 AI 历史失败");
             AppError::internal(&crate::tr!("error.common.internal"))
         })?;
-    Ok(Json(
-        json!({ "code": 200, "msg": "ok", "data": { "items": items, "total": total } }),
+    Ok(AjaxResult::success_with_msg(
+        "ok",
+        AiHistoryPageVo { items, total },
     ))
 }
 
@@ -555,7 +607,7 @@ pub async fn export_admin_history(
     path = "/system/ai/history/{id}",
     params(("id" = i64, Path, description = "AI 历史记录 ID")),
     responses(
-        (status = 200, description = "删除结果（data.deleted 为是否实际删除；不存在或非本人记录返回 false，不泄露归属）", body = serde_json::Value),
+        (status = 200, description = "删除结果（data.deleted 为是否实际删除；不存在或非本人记录返回 false，不泄露归属）", body = AjaxResult<AiDeletedVo>),
         (status = 401, description = "未授权"),
         (status = 500, description = "服务器错误"),
     ),
@@ -565,7 +617,7 @@ pub async fn remove_my_history(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     axum::extract::Path(id): axum::extract::Path<i64>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<AjaxResult<AiDeletedVo>, AppError> {
     let tid = operator.tenant_id();
     let uid = operator.user_id_i64()?;
     let effective = state.ai_config_service.get_effective().await?;
@@ -575,9 +627,7 @@ pub async fn remove_my_history(
         tracing::error!(error = %e, "删除 AI 历史失败");
         AppError::internal(&crate::tr!("error.common.internal"))
     })?;
-    Ok(Json(
-        json!({ "code": 200, "msg": "ok", "data": { "deleted": deleted } }),
-    ))
+    Ok(AjaxResult::success_with_msg("ok", AiDeletedVo { deleted }))
 }
 
 /// POST /ai/replay —— 重放本人历史（AI-02 决策 2；三层校验同 chat，
@@ -600,7 +650,7 @@ pub struct AiReplayDto {
     path = "/ai/replay",
     request_body = AiReplayDto,
     responses(
-        (status = 200, description = "重放结果（含 rows/rowCount/tokenUsage 的 JSON 响应体）", body = serde_json::Value),
+        (status = 200, description = "重放结果（含 rows/rowCount 的 JSON 响应体）", body = AjaxResult<AiReplayVo>),
         (status = 400, description = "historyId 非法、历史不存在/非本人或历史 SQL 未通过白名单/安全校验"),
         (status = 403, description = "AI 未启用、租户能力位关闭或 PAT 会话被拒"),
         (status = 429, description = "推理并发闸已满（Retry-After 给出重试秒数）"),
@@ -612,7 +662,7 @@ pub async fn replay(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<AiReplayDto>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<AjaxResult<AiReplayVo>, AppError> {
     // 1. 平台层开关（运行时有效配置）
     let effective = state.ai_config_service.get_effective().await?;
     if !effective.enabled {
@@ -698,16 +748,16 @@ pub async fn replay(
             },
         );
     }
-    Ok(Json(json!({
-        "code": 200,
-        "msg": "ok",
-        "data": {
-            "answer": outcome.answer,
-            "sql": outcome.sql,
-            "tables": outcome.tables,
-            "columns": outcome.columns,
-            "rows": outcome.rows,
-            "rowCount": outcome.rows.len(),
-        }
-    })))
+    let row_count = outcome.rows.len();
+    Ok(AjaxResult::success_with_msg(
+        "ok",
+        AiReplayVo {
+            answer: outcome.answer,
+            sql: outcome.sql,
+            tables: outcome.tables,
+            columns: outcome.columns,
+            rows: outcome.rows,
+            row_count,
+        },
+    ))
 }

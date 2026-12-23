@@ -326,7 +326,7 @@ mod tests {
     async fn test_error_body_carries_trace_id_matching_header() {
         use crate::common::{AjaxResult, AppError};
 
-        async fn failing_handler() -> Result<AjaxResult<()>, AppError> {
+        async fn failing_handler() -> Result<AjaxResult<crate::common::NoData>, AppError> {
             Err(AppError::internal("boom"))
         }
         let app = Router::new()

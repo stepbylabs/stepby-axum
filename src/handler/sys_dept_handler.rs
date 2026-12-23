@@ -61,7 +61,7 @@ pub async fn list(
     path = "/system/dept/updateSort",
     request_body = DeptSortDto,
     responses(
-        (status = 200, description = "排序成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "排序成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
     ),
     tag = "system-dept"
@@ -70,7 +70,7 @@ pub async fn update_sort(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Json(dto): Json<DeptSortDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .dept_service
         .update_dept_sort(dto, operator.username(), operator.tenant_id())
@@ -178,7 +178,7 @@ pub async fn get_info(
     path = "/system/dept",
     request_body = DeptAddDto,
     responses(
-        (status = 200, description = "新增成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "新增成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误或部门名称重复"),
     ),
     tag = "system-dept"
@@ -187,7 +187,7 @@ pub async fn add(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Json(dto): Json<DeptAddDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let dept = state
         .dept_service
         .add_dept(dto, operator.username(), operator.tenant_id())
@@ -205,7 +205,7 @@ pub async fn add(
     path = "/system/dept",
     request_body = DeptEditDto,
     responses(
-        (status = 200, description = "修改成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "修改成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
         (status = 404, description = "部门不存在"),
     ),
@@ -216,7 +216,7 @@ pub async fn edit(
     operator: Operator,
     target_tenant: TargetTenant,
     Json(dto): Json<DeptEditDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // 多租户 Phase 3：记录被操作部门所属租户，供审计 target_tenant_id（平台代管场景）
     // b71 吞错治理：归属预读失败不得静默——审计留痕会落到操作者租户（平台代管场景下即"归属张冠李戴"）。
     // 取舍保留（不因此阻断主操作），但必须 WARN 留痕。
@@ -246,7 +246,7 @@ pub async fn edit(
         ("deptId" = i64, Path, description = "部门 ID")
     ),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "存在子部门不允许删除"),
     ),
     tag = "system-dept"
@@ -256,7 +256,7 @@ pub async fn remove(
     operator: Operator,
     target_tenant: TargetTenant,
     Path(dept_id): Path<i64>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // 多租户 Phase 3：记录被删部门所属租户，供审计 target_tenant_id（平台代管场景）
     // b71 吞错治理：归属预读失败必须留痕（见 edit 端点同注释）。
     match state.dept_service.get_dept_by_id(dept_id, None, None).await {

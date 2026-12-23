@@ -148,7 +148,7 @@ pub async fn set_primary(
     path = "/system/tenant/domain/changeStatus",
     request_body = TenantDomainStatusDto,
     responses(
-        (status = 200, description = "操作成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "操作成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
         (status = 403, description = "仅平台管理员可管理域名"),
         (status = 404, description = "域名不存在"),
@@ -160,7 +160,7 @@ pub async fn change_status(
     operator: Operator,
     target_tenant: TargetTenant,
     Json(dto): Json<TenantDomainStatusDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let tid = state
         .tenant_domain_service
         .change_status(dto, operator.username(), operator.tenant_id())
@@ -175,7 +175,7 @@ pub async fn change_status(
     path = "/system/tenant/domain/{domainId}",
     params(("domainId" = i64, Path, description = "域名绑定 ID")),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 403, description = "仅平台管理员可管理域名"),
         (status = 404, description = "域名不存在"),
     ),
@@ -186,7 +186,7 @@ pub async fn remove(
     operator: Operator,
     target_tenant: TargetTenant,
     Path(domain_id): Path<i64>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let tid = state
         .tenant_domain_service
         .remove(domain_id, operator.username(), operator.tenant_id())

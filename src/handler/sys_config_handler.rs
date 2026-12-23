@@ -157,7 +157,7 @@ pub async fn get_info(
     path = "/system/config",
     request_body = ConfigAddDto,
     responses(
-        (status = 200, description = "新增成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "新增成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误或参数键名重复"),
     ),
     tag = "system-config"
@@ -166,7 +166,7 @@ pub async fn add(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<ConfigAddDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .config_service
         .add_config(
@@ -186,7 +186,7 @@ pub async fn add(
     path = "/system/config",
     request_body = ConfigEditDto,
     responses(
-        (status = 200, description = "修改成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "修改成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
         (status = 404, description = "参数不存在"),
     ),
@@ -196,7 +196,7 @@ pub async fn edit(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<ConfigEditDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .config_service
         .edit_config(
@@ -213,12 +213,12 @@ pub async fn edit(
 /// 批量删除参数配置（configIds 为逗号分隔的 ID 字符串）
 #[utoipa::path(
     delete,
-    path = "/system/config/{configIds}",
+    path = "/system/config/{configId}",
     params(
-        ("configIds" = String, Path, description = "参数 ID 列表（逗号分隔）")
+        ("configId" = String, Path, description = "参数 ID 列表（逗号分隔）")
     ),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数 ID 不合法"),
     ),
     tag = "system-config"
@@ -227,7 +227,7 @@ pub async fn remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(config_ids): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids: Vec<i64> = parse_id_list::<i64>(&config_ids)?;
 
     if ids.is_empty() {
@@ -262,7 +262,7 @@ pub async fn remove(
     delete,
     path = "/system/config/refreshCache",
     responses(
-        (status = 200, description = "刷新成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "刷新成功", body = AjaxResult<crate::common::NoData>),
         (status = 429, description = "缓存维护入口繁忙"),
         (status = 500, description = "扫描或删除缓存键失败"),
     ),
@@ -271,7 +271,7 @@ pub async fn remove(
 pub async fn refresh_cache(
     State(state): State<Arc<AppState>>,
     operator: Operator,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let _gate = crate::common::resource_gate::try_enter(
         crate::common::resource_gate::HeavyEntry::CacheMaintenance,
     )?;

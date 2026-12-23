@@ -157,7 +157,7 @@ pub async fn edit(
     path = "/system/tenant/changeStatus",
     request_body = TenantStatusDto,
     responses(
-        (status = 200, description = "操作成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "操作成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
         (status = 403, description = "仅平台管理员可启停租户"),
     ),
@@ -168,7 +168,7 @@ pub async fn change_status(
     operator: Operator,
     target_tenant: TargetTenant,
     Json(dto): Json<TenantStatusDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // 多租户 Phase 3：记录被操作租户，供审计 target_tenant_id
     target_tenant.set(dto.tenant_id);
     // 事件载荷需在 dto 被消费前取出
@@ -196,7 +196,7 @@ pub async fn change_status(
     path = "/system/tenant/{tenantId}",
     params(("tenantId" = i64, Path, description = "租户 ID（独立 id 空间）")),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "租户内仍有用户"),
         (status = 403, description = "仅平台管理员可删除租户"),
     ),
@@ -207,7 +207,7 @@ pub async fn remove(
     operator: Operator,
     target_tenant: TargetTenant,
     Path(tenant_id): Path<i64>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // 多租户 Phase 3：记录被删租户，供审计 target_tenant_id
     target_tenant.set(tenant_id);
     state

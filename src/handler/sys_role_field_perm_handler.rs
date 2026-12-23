@@ -83,7 +83,7 @@ pub async fn save_matrix(
     Path(role_id): Path<i64>,
     Query(query): Query<FieldPermQuery>,
     crate::common::ValidatedJson(dto): crate::common::ValidatedJson<FieldPermSaveDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .field_perm_service
         .save_matrix(

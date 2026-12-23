@@ -448,7 +448,7 @@ pub async fn get_info_by_id(
     path = "/system/user",
     request_body = UserAddDto,
     responses(
-        (status = 200, description = "新增成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "新增成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误或用户名重复"),
     ),
     tag = "system-user"
@@ -457,7 +457,7 @@ pub async fn add(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Json(dto): Json<UserAddDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let user = state
         .user_service
         .add_user(
@@ -496,7 +496,7 @@ pub async fn add(
     path = "/system/user",
     request_body = UserEditDto,
     responses(
-        (status = 200, description = "修改成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "修改成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
         (status = 404, description = "用户不存在"),
     ),
@@ -507,7 +507,7 @@ pub async fn edit(
     operator: Operator,
     target_tenant: TargetTenant,
     Json(dto): Json<UserEditDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let operator_user_id: i64 = operator.user_id_i64()?;
     // 多租户 Phase 3：记录被操作用户所属租户，供审计 target_tenant_id（平台代管场景）
     // 安全审查轮修复：user.updated 事件的租户口径 = **事件主体租户**（目标用户所属租户）
@@ -549,19 +549,19 @@ pub async fn edit(
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.edit")))
 }
 
-/// DELETE /system/user/{ids}
+/// DELETE /system/user/{id}
 /// 删除用户（支持批量逗号分隔，R8-API-002）
 ///
-/// 路径参数 ids 接受单个 ID 或逗号分隔的多个 ID（如 `1` 或 `1,2,3`）。
+/// 路径参数 `{id}` 接受单个 ID 或逗号分隔的多个 ID（如 `1` 或 `1,2,3`）。
 /// 批量删除在 service 层包装在单个事务中，保证原子性（部分失败回滚）。
 #[utoipa::path(
     delete,
-    path = "/system/user/{ids}",
+    path = "/system/user/{id}",
     params(
-        ("ids" = String, Path, description = "用户 ID 列表（逗号分隔）")
+        ("id" = String, Path, description = "用户 ID 或逗号分隔的用户 ID 列表")
     ),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "不允许删除超级管理员或 ID 不合法"),
         (status = 404, description = "用户不存在"),
         (status = 500, description = "会话吊销失败，已取消删除（可重试）"),
@@ -573,7 +573,7 @@ pub async fn remove(
     operator: Operator,
     target_tenant: TargetTenant,
     Path(ids): Path<String>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let operator_user_id: i64 = operator.user_id_i64()?;
 
     // R8-API-002：解析逗号分隔的 ID 列表
@@ -734,7 +734,7 @@ async fn auto_reassign_flow_tasks(state: &AppState, user_id: i64) {
     path = "/system/user/{userId}/anonymize/precheck",
     params(("userId" = i64, Path, description = "用户 ID")),
     responses(
-        (status = 200, description = "匿名化预检报告", body = UserErasureReport),
+        (status = 200, description = "匿名化预检报告", body = AjaxResult<UserErasureReport>),
         (status = 404, description = "能力位未开启 / 非平台操作者 / 用户不存在"),
         (status = 400, description = "平台用户或超级管理员不可匿名化"),
     ),
@@ -770,7 +770,7 @@ pub async fn anonymize_precheck(
     path = "/system/user/{userId}/anonymize",
     params(("userId" = i64, Path, description = "用户 ID")),
     responses(
-        (status = 200, description = "匿名化完成报告", body = UserErasureReport),
+        (status = 200, description = "匿名化完成报告", body = AjaxResult<UserErasureReport>),
         (status = 404, description = "能力位未开启 / 非平台操作者 / 用户不存在"),
         (status = 400, description = "平台用户或超级管理员不可匿名化"),
     ),
@@ -812,7 +812,7 @@ pub async fn anonymize_user(
     path = "/system/user/changeStatus",
     request_body = ChangeStatusDto,
     responses(
-        (status = 200, description = "修改成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "修改成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误或不允许停用超管"),
         (status = 500, description = "状态已更新但会话吊销失败（可重试）"),
     ),
@@ -822,7 +822,7 @@ pub async fn change_status(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<ChangeStatusDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let operator_user_id: i64 = operator.user_id_i64()?;
 
     // P0-C1 / P0-R81-007：停用后旧 token 立即失效（版本号机制），
@@ -866,7 +866,7 @@ pub async fn change_status(
     path = "/system/user/resetPwd",
     request_body = UserPwdResetDto,
     responses(
-        (status = 200, description = "重置成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "重置成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
         (status = 404, description = "用户不存在"),
         (status = 500, description = "密码已重置但会话吊销失败（可重试）"),
@@ -877,7 +877,7 @@ pub async fn reset_pwd(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Json(dto): Json<UserPwdResetDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // P0-R81-007：捕获 user_id 用于改密后递增 pwd_ver 标记
     let user_id = dto.user_id;
     let operator_user_id: i64 = operator.user_id_i64()?;
@@ -927,7 +927,7 @@ pub async fn reset_pwd(
     path = "/system/user/profile/updatePwd",
     request_body = ProfilePwdDto,
     responses(
-        (status = 200, description = "改密成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "改密成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误或旧密码错误"),
         (status = 429, description = "旧密码错误次数过多（账号临时锁定）"),
         (status = 500, description = "密码已修改但会话吊销失败（请重新登录）"),
@@ -940,7 +940,7 @@ pub async fn update_profile_pwd(
     headers: HeaderMap,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<ProfilePwdDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let user_id: i64 = operator.user_id_i64()?;
     // b624：改密口的旧口令失败要落 `login_fail:` 计数与登录日志，来源信息必须与
     // `/login`、`/unlockscreen` 同源提取（否则审计里看到的 IP/UA 是空的）。
@@ -1028,7 +1028,7 @@ pub async fn get_profile(
     path = "/system/user/profile",
     request_body = ProfileUpdateDto,
     responses(
-        (status = 200, description = "修改成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "修改成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
     ),
     tag = "system-user"
@@ -1037,7 +1037,7 @@ pub async fn update_profile(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<ProfileUpdateDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let user_id: i64 = operator.user_id_i64()?;
     state.user_service.update_profile(user_id, dto).await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.edit")))
@@ -1090,7 +1090,7 @@ pub async fn get_roles_for_user_form(
     path = "/system/user/authRole",
     params(AssignAuthRoleDto),
     responses(
-        (status = 200, description = "分配成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "分配成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误或角色层级越权"),
     ),
     tag = "system-user"
@@ -1099,7 +1099,7 @@ pub async fn auth_role(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Query(dto): Query<AssignAuthRoleDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     crate::common::i18n::validate(&dto)?;
     // 垂直越权校验（P0-R81-005）：传入 operator_user_id 进行角色层级校验
     let operator_user_id: i64 = operator.user_id_i64()?;

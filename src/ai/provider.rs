@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 /// Token 用量观测（§5.57 AI-02 token 计费可见性）：
 /// OpenAI 兼容协议响应 `usage` 字段的标准三值；provider 未返回时为 None。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsage {
     pub prompt_tokens: i64,

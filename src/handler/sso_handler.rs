@@ -27,9 +27,9 @@ use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use utoipa::IntoParams;
+use utoipa::{IntoParams, ToSchema};
 
 use crate::common::AppError;
 use crate::common::constants::MAX_BATCH_DELETE_SIZE;
@@ -875,6 +875,14 @@ pub async fn logout(
     })
 }
 
+/// POST /sso/consent 响应体：同意/拒绝后的跳转地址
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SsoConsentVo {
+    /// 前端应跳转到的地址（同意 = 携带 code 的回调，拒绝 = 携带 error 的回调）
+    pub redirect: String,
+}
+
 // ==================== 同意端点（受保护） ====================
 
 /// POST /sso/consent —— 返回 { redirect } 供前端跳转
@@ -883,7 +891,7 @@ pub async fn logout(
     path = "/sso/consent",
     request_body = ConsentDto,
     responses(
-        (status = 200, description = "同意/拒绝结果（返回跳转地址）", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "同意/拒绝结果（返回跳转地址）", body = AjaxResult<SsoConsentVo>),
         (status = 400, description = "同意参数非法或同意票校验失败"),
         (status = 401, description = "未授权"),
     ),
@@ -893,7 +901,7 @@ pub async fn consent(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Json(dto): Json<ConsentDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<SsoConsentVo>, AppError> {
     let user_id: i64 = operator.user_id_i64()?;
     // auth_time 权威来源：服务端登录 JWT 的 iat（v3 P1'-1）。
     // 前端不传或传错均以服务端为准，避免"认证时刻"被客户端伪造。
@@ -910,9 +918,7 @@ pub async fn consent(
             &state.config.sso,
         )
         .await?;
-    Ok(AjaxResult::success(
-        serde_json::json!({ "redirect": redirect }),
-    ))
+    Ok(AjaxResult::success(SsoConsentVo { redirect }))
 }
 
 // ==================== 客户端管理（受保护） ====================
@@ -1019,10 +1025,10 @@ pub async fn client_edit(
 /// DELETE /system/oauth/client/{ids}
 #[utoipa::path(
     delete,
-    path = "/system/oauth/client/{ids}",
-    params(("ids" = String, Path, description = "客户端 ID 列表（逗号分隔）")),
+    path = "/system/oauth/client/{id}",
+    params(("id" = String, Path, description = "客户端 ID 列表（逗号分隔）")),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "ID 不合法或超过批量上限"),
     ),
     tag = "sso"
@@ -1031,7 +1037,7 @@ pub async fn client_delete(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(ids): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids = crate::utils::parse_id_list::<i64>(&ids)?;
     if ids.is_empty() {
         return Err(AppError::bad_request(&crate::tr!(
@@ -1066,7 +1072,7 @@ pub async fn client_delete(
         ToggleQuery,
     ),
     responses(
-        (status = 200, description = "启停成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "启停成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "enabled 取值非法"),
         (status = 404, description = "客户端不存在"),
     ),
@@ -1077,7 +1083,7 @@ pub async fn client_toggle(
     operator: Operator,
     Path(id): Path<i64>,
     Query(q): Query<ToggleQuery>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // v5-S6：停用时按 client 粒度吊销该客户端名下全部用户的 SSO AT
     state
         .sso_service
@@ -1127,7 +1133,7 @@ pub async fn client_rotate_secret(
     path = "/system/oauth/client/{id}/rotate-secret",
     params(("id" = i64, Path, description = "客户端主键 ID")),
     responses(
-        (status = 200, description = "已结束双密钥读取期（幂等）", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "已结束双密钥读取期（幂等）", body = AjaxResult<crate::common::NoData>),
         (status = 404, description = "客户端不存在"),
     ),
     tag = "sso"
@@ -1136,7 +1142,7 @@ pub async fn client_clear_previous_secret(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(id): Path<i64>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .sso_service
         .clear_previous_client_secret(id, operator.username(), operator.tenant_id())
@@ -1171,7 +1177,7 @@ pub async fn grant_list(
     path = "/system/user/profile/sso-grants/{clientId}",
     params(("clientId" = String, Path, description = "OIDC 客户端 ID")),
     responses(
-        (status = 200, description = "撤销成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "撤销成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "clientId 为空"),
         (status = 401, description = "未授权"),
     ),
@@ -1181,7 +1187,7 @@ pub async fn grant_revoke(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(client_id): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let user_id: i64 = operator.user_id_i64()?;
     let client_id = client_id.trim().to_string();
     if client_id.is_empty() {

@@ -136,10 +136,10 @@ pub async fn report_edit(
 /// 批量删除报表定义
 #[utoipa::path(
     delete,
-    path = "/system/report/{reportIds}",
-    params(("reportIds" = String, Path, description = "报表 ID 集合，逗号分隔")),
+    path = "/system/report/{reportId}",
+    params(("reportId" = String, Path, description = "报表 ID 集合，逗号分隔")),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
     ),
     tag = "system-report"
 )]
@@ -147,7 +147,7 @@ pub async fn report_remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(ids): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids = crate::utils::parse_id_list::<i64>(&ids)?;
     if ids.is_empty() {
         return Err(AppError::bad_request(&crate::tr!("error.report.id_empty")));
@@ -177,7 +177,7 @@ pub async fn report_remove(
     path = "/system/report/{reportId}/status",
     request_body = ReportStatusDto,
     responses(
-        (status = 200, description = "启停成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "启停成功", body = AjaxResult<crate::common::NoData>),
     ),
     tag = "system-report"
 )]
@@ -188,7 +188,7 @@ pub async fn report_status(
     // 批七十四 B2：裸 `Json` 使 `status` 的 `length(1,1)` 永不执行——服务层直接把入参
     // 写进 `sys_report.status`（无二次校验），空串/任意长串都会落库。
     ValidatedJson(mut dto): ValidatedJson<ReportStatusDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     dto.report_id = report_id;
     state
         .report_service
@@ -330,10 +330,10 @@ pub async fn sub_edit(
 /// 批量删除报表订阅
 #[utoipa::path(
     delete,
-    path = "/system/report/sub/{subIds}",
-    params(("subIds" = String, Path, description = "订阅 ID 集合，逗号分隔")),
+    path = "/system/report/sub/{subId}",
+    params(("subId" = String, Path, description = "订阅 ID 集合，逗号分隔")),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
     ),
     tag = "system-report"
 )]
@@ -341,7 +341,7 @@ pub async fn sub_remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(ids): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids = crate::utils::parse_id_list::<i64>(&ids)?;
     if ids.is_empty() {
         return Err(AppError::bad_request(&crate::tr!(
@@ -373,7 +373,7 @@ pub async fn sub_remove(
     path = "/system/report/sub/{subId}/status",
     request_body = SubStatusDto,
     responses(
-        (status = 200, description = "启停成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "启停成功", body = AjaxResult<crate::common::NoData>),
     ),
     tag = "system-report"
 )]
@@ -383,7 +383,7 @@ pub async fn sub_status(
     operator: Operator,
     // 与 `report_status` 同理：裸 `Json` 会让 `status` 长度规则形同虚设
     ValidatedJson(mut dto): ValidatedJson<SubStatusDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     dto.sub_id = sub_id;
     state
         .report_service

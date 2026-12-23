@@ -136,7 +136,7 @@ pub async fn update(
     path = "/system/dataRule/{id}",
     params(("id" = i64, Path, description = "数据权限规则 ID")),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "规则不存在"),
         (status = 401, description = "未授权"),
         (status = 403, description = "租户越权"),
@@ -148,7 +148,7 @@ pub async fn remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(id): Path<i64>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let tid = operator.tenant_id();
     let service = DataRuleService::new(std::sync::Arc::new(state.db.clone()));
     // b473：删除数据权限规则 = 该角色可见面放宽，审计必须能归因到人（原传 None/None）。

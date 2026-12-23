@@ -94,7 +94,7 @@ pub async fn dict_type_optionselect(
     delete,
     path = "/system/dict/type/refreshCache",
     responses(
-        (status = 200, description = "刷新成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "刷新成功", body = AjaxResult<crate::common::NoData>),
         (status = 429, description = "缓存维护入口繁忙"),
         (status = 500, description = "服务器错误"),
     ),
@@ -103,7 +103,7 @@ pub async fn dict_type_optionselect(
 pub async fn dict_type_refresh_cache(
     State(state): State<Arc<AppState>>,
     operator: Operator,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // b140：与参数侧 `refresh_cache` 同一条闸（`cache:maintenance`）。这条链同样是**无上限
     // SCAN**（`refresh_all_dict_cache` 扫 `dict:*` 后整批 DEL），此前只有参数侧接了闸——
     // 同一个语义的两个入口，一个有背压、一个没有，等于"看运气"。字典刷新比参数刷新更频繁
@@ -241,7 +241,7 @@ pub async fn dict_type_get_info(
     path = "/system/dict/type",
     request_body = DictTypeAddDto,
     responses(
-        (status = 200, description = "新增成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "新增成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误或字典类型重复"),
     ),
     tag = "system-dict"
@@ -250,7 +250,7 @@ pub async fn dict_type_add(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<DictTypeAddDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .dict_service
         .add_dict_type(dto, operator.username(), operator.tenant_id())
@@ -267,7 +267,7 @@ pub async fn dict_type_add(
     path = "/system/dict/type",
     request_body = DictTypeEditDto,
     responses(
-        (status = 200, description = "修改成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "修改成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
         (status = 404, description = "字典类型不存在"),
     ),
@@ -277,7 +277,7 @@ pub async fn dict_type_edit(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<DictTypeEditDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .dict_service
         .edit_dict_type(dto, operator.username(), operator.tenant_id())
@@ -291,12 +291,12 @@ pub async fn dict_type_edit(
 /// 批量删除字典类型（dictIds 为逗号分隔的 ID 字符串）
 #[utoipa::path(
     delete,
-    path = "/system/dict/type/{dictIds}",
+    path = "/system/dict/type/{dictId}",
     params(
-        ("dictIds" = String, Path, description = "字典类型 ID 列表（逗号分隔）")
+        ("dictId" = String, Path, description = "字典类型 ID 列表（逗号分隔）")
     ),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "字典 ID 不合法"),
     ),
     tag = "system-dict"
@@ -305,7 +305,7 @@ pub async fn dict_type_remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(dict_ids): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids: Vec<i64> = parse_id_list::<i64>(&dict_ids)?;
 
     if ids.is_empty() {
@@ -416,7 +416,7 @@ pub async fn dict_data_get_info(
     path = "/system/dict/data",
     request_body = DictDataAddDto,
     responses(
-        (status = 200, description = "新增成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "新增成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
     ),
     tag = "system-dict"
@@ -425,7 +425,7 @@ pub async fn dict_data_add(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<DictDataAddDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .dict_service
         .add_dict_data(dto, operator.username(), operator.tenant_id())
@@ -440,7 +440,7 @@ pub async fn dict_data_add(
     path = "/system/dict/data",
     request_body = DictDataEditDto,
     responses(
-        (status = 200, description = "修改成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "修改成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
         (status = 404, description = "字典数据不存在"),
     ),
@@ -450,7 +450,7 @@ pub async fn dict_data_edit(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<DictDataEditDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .dict_service
         .edit_dict_data(dto, operator.username(), operator.tenant_id())
@@ -462,12 +462,12 @@ pub async fn dict_data_edit(
 /// 批量删除字典数据（dictCodes 为逗号分隔的 ID 字符串）
 #[utoipa::path(
     delete,
-    path = "/system/dict/data/{dictCodes}",
+    path = "/system/dict/data/{dictCode}",
     params(
-        ("dictCodes" = String, Path, description = "字典数据 ID 列表（逗号分隔）")
+        ("dictCode" = String, Path, description = "字典数据 ID 列表（逗号分隔）")
     ),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "字典数据 ID 不合法"),
     ),
     tag = "system-dict"
@@ -476,7 +476,7 @@ pub async fn dict_data_remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(dict_codes): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids: Vec<i64> = parse_id_list::<i64>(&dict_codes)?;
 
     if ids.is_empty() {

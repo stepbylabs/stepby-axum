@@ -233,7 +233,7 @@ pub async fn setup(
     path = "/system/user/totp/verify",
     request_body = TotpVerifyRequest,
     responses(
-        (status = 200, description = "验证通过并启用 TOTP", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "验证通过并启用 TOTP", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "验证码错误 / pending 已过期 / 已启用"),
         (status = 503, description = "Redis 查询失败（fail-closed）"),
     ),
@@ -243,7 +243,7 @@ pub async fn verify(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Json(req): Json<TotpVerifyRequest>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     crate::common::i18n::validate(&req)?;
     let user_id: i64 = operator.user_id_i64()?;
 
@@ -370,7 +370,7 @@ pub async fn verify(
     // b416：成功后清零失败计数（"连续失败"语义，与登录链同口径）
     clear_fail_counter(&state, &fail_key, user_id, "verify").await;
 
-    Ok(AjaxResult::success(()))
+    Ok(AjaxResult::success(crate::common::NoData))
 }
 
 /// GET /system/user/totp/status
@@ -408,7 +408,7 @@ pub async fn status(
     path = "/system/user/totp/disable",
     request_body = TotpDisableRequest,
     responses(
-        (status = 200, description = "已关闭 TOTP", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "已关闭 TOTP", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "密码或验证码错误 / 未启用 TOTP"),
         (status = 503, description = "Redis 查询失败（fail-closed）"),
     ),
@@ -418,7 +418,7 @@ pub async fn disable(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Json(req): Json<TotpDisableRequest>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     crate::common::i18n::validate(&req)?;
     let user_id: i64 = operator.user_id_i64()?;
 
@@ -546,7 +546,7 @@ pub async fn disable(
     // b416：成功后清零失败计数（旧密码/旧验证码的失败不再与后续操作相关）
     clear_fail_counter(&state, &fail_key, user_id, "disable").await;
 
-    Ok(AjaxResult::success(()))
+    Ok(AjaxResult::success(crate::common::NoData))
 }
 
 #[cfg(test)]

@@ -782,7 +782,7 @@ async fn test_oauth_state_and_handoff_require_browser_cookie_and_ip() {
         .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(
-        v["message"],
+        v["msg"],
         crate::tr!("error.oauth.handoff_invalid"),
         "已消费 handoff 重放必须拒绝，实际: {v}"
     );

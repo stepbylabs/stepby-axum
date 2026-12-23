@@ -516,6 +516,21 @@ async fn test_report_sub_recipients_are_tenant_scoped() {
     let ctx = TestContext::new().await;
     let db = &ctx.state.db;
 
+    // b656 起订阅推送按租户运行时门禁校验 Active；测试租户必须先落真实 sys_tenant 行。
+    for tid in [TID_A, TID_B] {
+        crate::entity::sys_tenant::ActiveModel {
+            tenant_id: Set(tid),
+            tenant_code: Set(format!("it_rpt_scope_{tid}")),
+            tenant_name: Set(format!("IT-RPT-SCOPE-{tid}")),
+            status: Set(Some("0".to_string())),
+            del_flag: Set(Some("0".to_string())),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("插入测试租户失败");
+    }
+
     // 站内信必须有 report_push 模板，否则投递整批跳过 ⇒ 断言会 vacuous 成立
     let v = ctx
         .post_json(

@@ -143,7 +143,7 @@ pub async fn list_providers(
     path = "/oauth2/authorize",
     params(AuthorizeQuery),
     responses(
-        (status = 200, description = "第三方授权 URL", body = AuthorizeResult),
+        (status = 200, description = "第三方授权 URL", body = AjaxResult<AuthorizeResult>),
         (status = 400, description = "provider_code 无效或未启用"),
     ),
     security(()),
@@ -176,9 +176,9 @@ pub async fn begin_oauth(
             &client_ip,
         )
         .await?;
-    let mut resp = AuthorizeResult {
+    let mut resp = AjaxResult::success(AuthorizeResult {
         authorize_url: outcome.vo.authorize_url,
-    }
+    })
     .into_response();
     let secure = scheme == "https";
     append_set_cookie(
@@ -403,10 +403,10 @@ pub async fn provider_edit(
 /// DELETE /system/oauth/provider/{providerIds} — 批量删除提供商
 #[utoipa::path(
     delete,
-    path = "/system/oauth/provider/{providerIds}",
-    params(("providerIds" = String, Path, description = "提供商 ID 列表（逗号分隔）")),
+    path = "/system/oauth/provider/{providerId}",
+    params(("providerId" = String, Path, description = "提供商 ID 列表（逗号分隔）")),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "ID 不合法或超过批量上限"),
     ),
     tag = "oauth"
@@ -415,7 +415,7 @@ pub async fn provider_delete(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(ids): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids = crate::utils::parse_id_list::<i64>(&ids)?;
     if ids.is_empty() {
         return Err(AppError::bad_request(&crate::tr!(
@@ -449,7 +449,7 @@ pub async fn provider_delete(
         ToggleQuery,
     ),
     responses(
-        (status = 200, description = "启停成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "启停成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "enabled 取值非法"),
         (status = 404, description = "提供商不存在"),
     ),
@@ -460,7 +460,7 @@ pub async fn provider_toggle(
     operator: Operator,
     Path(provider_id): Path<i64>,
     Query(query): Query<ToggleQuery>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .oauth_service
         .toggle_provider(
@@ -522,13 +522,23 @@ pub async fn my_bindings(
     Ok(AjaxResult::success(vos))
 }
 
+/// 绑定第三方身份结果
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BindOAuthVo {
+    /// 第三方提供方标识
+    pub provider: String,
+    /// 第三方账号昵称（已脱敏，第三方可能不返回）
+    pub nickname: Option<String>,
+}
+
 /// POST /oauth2/bind — 当前登录账号绑定第三方身份（命中 handoff）
 #[utoipa::path(
     post,
     path = "/oauth2/bind",
     request_body = BindOauthDto,
     responses(
-        (status = 200, description = "绑定成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "绑定成功", body = AjaxResult<BindOAuthVo>),
         (status = 400, description = "handoff 无效或已过期"),
         (status = 401, description = "未授权"),
     ),
@@ -560,10 +570,10 @@ pub async fn bind_oauth(
             handoff_cookie.as_deref(),
         )
         .await?;
-    let mut resp = AjaxResult::success(serde_json::json!({
-        "provider": binding.provider,
-        "nickname": binding.nickname,
-    }))
+    let mut resp = AjaxResult::success(BindOAuthVo {
+        provider: binding.provider,
+        nickname: binding.nickname,
+    })
     .into_response();
     // handoff 已消费，成功后清除绑定 nonce Cookie，避免残留在浏览器
     let secure = trusted_forwarded_proto(
@@ -581,7 +591,7 @@ pub async fn bind_oauth(
     path = "/oauth2/unbind",
     params(UnbindQuery),
     responses(
-        (status = 200, description = "解绑成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "解绑成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "provider 参数缺失或无法反序列化"),
         (status = 404, description = "该 provider 未绑定到当前账号（error.oauth.no_binding）"),
         (status = 401, description = "未授权"),
@@ -592,7 +602,7 @@ pub async fn unbind_oauth(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Query(query): Query<UnbindQuery>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let user_id = operator.user_id_i64()?;
     state
         .oauth_service

@@ -101,7 +101,7 @@ async fn test_dict_sort_boundary() {
     );
 
     // 上界 999 通过且真的落库（否则"拒绝"可能只是另一种静默）。
-    // 注意：POST /system/dict/data 返回 AjaxResult<()>（不带 id），须经 list 查回。
+    // 注意：POST /system/dict/data 返回 AjaxResult<crate::common::NoData>（不带 id），须经 list 查回。
     let v = ctx
         .post_json(
             "/system/dict/data",
@@ -167,7 +167,7 @@ async fn test_post_sort_boundary() {
         )
         .await;
     ctx.assert_ok(&v);
-    // POST /system/post 同样返回 AjaxResult<()>，须经 list 查回 postId
+    // POST /system/post 同样返回 AjaxResult<crate::common::NoData>，须经 list 查回 postId
     let v = ctx
         .get_json("/system/post/list?pageNum=1&pageSize=10&postCode=b374_max")
         .await;

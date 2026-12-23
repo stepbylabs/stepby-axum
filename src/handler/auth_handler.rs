@@ -253,7 +253,7 @@ pub async fn login(
     path = "/register",
     request_body = RegisterDto,
     responses(
-        (status = 200, description = "注册成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "注册成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误、验证码失效或用户名已存在"),
     ),
     security(()),
@@ -265,7 +265,7 @@ pub async fn register(
     headers: HeaderMap,
     host_tenant: HostTenant,
     Json(dto): Json<RegisterDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let start = std::time::Instant::now();
     // 提取客户端 IP，用于验证码绑定校验（与生成时一致）
     let ip = extract_client_ip(
@@ -362,7 +362,7 @@ pub async fn register(
     post,
     path = "/logout",
     responses(
-        (status = 200, description = "登出成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "登出成功", body = AjaxResult<crate::common::NoData>),
         (status = 401, description = "未授权或 token 缺失"),
     ),
     tag = "auth"
@@ -370,7 +370,7 @@ pub async fn register(
 pub async fn logout(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // 从 Authorization header 提取 Bearer token
     let auth_header = headers
         .get("authorization")
@@ -467,7 +467,7 @@ pub async fn get_routers(
     path = "/unlockscreen",
     request_body = UnlockScreenDto,
     responses(
-        (status = 200, description = "解锁成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "解锁成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "密码错误"),
         (status = 401, description = "未授权"),
     ),
@@ -479,7 +479,7 @@ pub async fn unlock_screen(
     headers: HeaderMap,
     operator: Operator,
     Json(dto): Json<UnlockScreenDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let user_id: i64 = operator.user_id_i64()?;
     // b478：锁屏解锁要落失败计数与登录日志，必须带来源信息（与 login 同源提取）
     let login_ip = extract_client_ip(

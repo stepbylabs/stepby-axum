@@ -17,7 +17,7 @@ use crate::common::config_policy::{self, PolicySlot};
 use crate::common::constants::MAX_BATCH_DELETE_SIZE;
 use crate::common::error::ServiceError;
 use crate::common::excel::export_to_excel_with_fields;
-use crate::common::{AjaxResult, AppError, TableDataInfo};
+use crate::common::{AffectedVo, AjaxResult, AppError, TableDataInfo};
 use crate::entity::sys_oper_log::Model as SysOperLogModel;
 use crate::middleware::Operator;
 use crate::service::sys_config_service::SysConfigService;
@@ -71,7 +71,7 @@ pub async fn list(
         ("operIds" = String, Path, description = "操作日志 ID 列表（逗号分隔）")
     ),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "日志 ID 不合法"),
     ),
     tag = "monitor-operlog"
@@ -80,7 +80,7 @@ pub async fn remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(oper_ids): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids: Vec<i64> = parse_id_list::<i64>(&oper_ids)?;
 
     if ids.is_empty() {
@@ -134,7 +134,7 @@ pub struct OperLogCleanQuery {
     path = "/monitor/operlog/clean",
     params(OperLogCleanQuery),
     responses(
-        (status = 200, description = "清空成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "清空成功", body = AjaxResult<AffectedVo>),
         (status = 400, description = "时间范围参数不完整"),
         (status = 500, description = "服务器错误"),
     ),
@@ -144,7 +144,7 @@ pub async fn clean(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Query(query): Query<OperLogCleanQuery>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<AffectedVo>, AppError> {
     let _gate = crate::common::resource_gate::try_enter(
         crate::common::resource_gate::HeavyEntry::BulkDelete,
     )?;
@@ -186,9 +186,7 @@ pub async fn clean(
             .clean_oper_logs(days, tenant_scope)
             .await?
     };
-    Ok(AjaxResult::success(
-        serde_json::json!({ "affected": affected }),
-    ))
+    Ok(AjaxResult::success(AffectedVo { affected }))
 }
 
 /// POST /monitor/operlog/export
@@ -713,7 +711,7 @@ pub async fn alarm_status(
     get,
     path = "/monitor/operlog/verify-chain",
     responses(
-        (status = 200, description = "校验完成（valid=false 时携带断裂位置；gap_count>0 表示含清理缺口）", body = crate::common::AjaxResult<crate::service::sys_oper_log_service::ChainVerifyVo>),
+        (status = 200, description = "校验完成（valid=false 时携带断裂位置；gap_count>0 表示含清理缺口）", body = AjaxResult<crate::service::sys_oper_log_service::ChainVerifyVo>),
         (status = 400, description = "链能力未启用"),
         (status = 500, description = "服务器错误"),
     ),

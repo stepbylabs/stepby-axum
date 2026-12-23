@@ -93,7 +93,7 @@ pub async fn list(
         ("jobLogIds" = String, Path, description = "任务日志 ID 列表（逗号分隔）")
     ),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "日志 ID 不合法"),
     ),
     tag = "monitor-joblog"
@@ -102,7 +102,7 @@ pub async fn remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(job_log_ids): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids: Vec<i64> = parse_id_list::<i64>(&job_log_ids)?;
 
     if ids.is_empty() {
@@ -130,7 +130,7 @@ pub async fn remove(
     delete,
     path = "/monitor/jobLog/clean",
     responses(
-        (status = 200, description = "清空成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "清空成功", body = AjaxResult<crate::common::NoData>),
         (status = 500, description = "服务器错误"),
     ),
     tag = "monitor-joblog"
@@ -138,7 +138,7 @@ pub async fn remove(
 pub async fn clean(
     State(state): State<Arc<AppState>>,
     operator: Operator,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let _gate = crate::common::resource_gate::try_enter(
         crate::common::resource_gate::HeavyEntry::BulkDelete,
     )?;

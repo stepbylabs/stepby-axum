@@ -154,7 +154,7 @@ pub async fn create(
     path = "/system/user/profile/tokens/{patId}",
     params(("patId" = String, Path, description = "令牌 ID")),
     responses(
-        (status = 200, description = "吊销成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "吊销成功", body = AjaxResult<crate::common::NoData>),
         (status = 404, description = "令牌不存在"),
     ),
     tag = "pat"
@@ -163,7 +163,7 @@ pub async fn revoke_mine(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(pat_id): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let user_id = operator.user_id_i64()?;
     state.pat_service.revoke_mine(&pat_id, user_id).await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.delete")))
@@ -199,7 +199,7 @@ pub async fn list_all(
     path = "/monitor/pat/{patId}",
     params(("patId" = String, Path, description = "令牌 ID")),
     responses(
-        (status = 200, description = "吊销成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "吊销成功", body = AjaxResult<crate::common::NoData>),
         (status = 404, description = "令牌不存在"),
     ),
     tag = "pat"
@@ -208,7 +208,7 @@ pub async fn revoke_by_admin(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(pat_id): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // 多租户：租户操作者仅能吊销本租户令牌；平台（tenant_id=0）不限
     state
         .pat_service
@@ -293,7 +293,7 @@ pub async fn revoke_ak(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(pat_id): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let user_id = operator.user_id_i64()?;
     enforce_ak_sensitive_limit(&state, user_id, "revoke").await?;
     state.pat_service.revoke_ak(&pat_id, user_id).await?;

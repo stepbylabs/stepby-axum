@@ -467,7 +467,7 @@ pub async fn upload(
     path = "/system/file/delete",
     request_body = FileDeleteRequest,
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "文件名非法（路径穿越等）"),
         (status = 401, description = "未授权"),
     ),
@@ -477,7 +477,7 @@ pub async fn delete(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Json(req): Json<FileDeleteRequest>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let file_name = validate_common_file_name(&req.file_name)?;
 
     let upload_cfg = &state.config.upload;
@@ -491,7 +491,7 @@ pub async fn delete(
 
     tracing::info!(file_name = %file_name, "文件已删除");
 
-    Ok(AjaxResult::success(()))
+    Ok(AjaxResult::success(crate::common::NoData))
 }
 
 /// POST /system/file/batch-download

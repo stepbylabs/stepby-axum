@@ -66,15 +66,61 @@ mod api_contract_mod {
 
     // ==================== 判据本体（纯函数，供真实码与控制组共用） ====================
 
-    /// 判据 1：返回**手搓契约体**的位置（字面 `"code": 200` / 裸 `Json<serde_json::Value>` 成功体）
+    /// 收集本文件里 `serde_json::Value` 的别名（b665：补 alias 盲区）。
+    /// 兼容 `use serde_json::Value as JsonValue;` 与 `use serde_json::{Value as V, json};`。
+    fn serde_json_value_aliases(text: &str) -> Vec<String> {
+        let mut aliases = vec!["Value".to_string(), "serde_json::Value".to_string()];
+        for line in text.lines() {
+            let t = line.trim();
+            if !t.starts_with("use ") || !t.contains("serde_json") {
+                continue;
+            }
+            let body = t.trim_start_matches("use ").trim_end_matches(';').trim();
+            let body = body.strip_prefix("serde_json::").unwrap_or(body);
+            let body = body.trim_matches(|c| c == '{' || c == '}');
+            for part in body.split(',') {
+                let part = part.trim();
+                if let Some((src, alias)) = part.split_once(" as ")
+                    && src.trim() == "Value"
+                    && !alias.trim().is_empty()
+                {
+                    aliases.push(alias.trim().to_string());
+                }
+            }
+        }
+        aliases
+    }
+
+    /// 该行是否声明了裸 `Result<Json<Value>, _>`（含 `Value` 的导入别名与限定名）。
+    fn line_returns_raw_json_value(line: &str, aliases: &[String]) -> bool {
+        let t = line.replace(' ', "");
+        let Some(pos) = t.find("Result<") else {
+            return false;
+        };
+        let rest = &t[pos..];
+        let Some(json_at) = rest.find("Json<") else {
+            return false;
+        };
+        let inner = &rest[json_at + "Json<".len()..];
+        aliases
+            .iter()
+            .any(|alias| inner.starts_with(&format!("{alias}>")))
+    }
+
+    /// 判据 1：返回**手搓契约体**的位置（字面 `"code": 200` / 裸 `Json<Value>` 成功体）
+    ///
+    /// b665：原实现只认字面 `Result<Json<serde_json::Value>`，漏掉 AI handler 那种
+    /// `use serde_json::Value` 后的 `Json<Value>`（以及任意 `as` 别名）。现在按本文件
+    /// 的 `serde_json::Value` 别名集合判定，采集面不再依赖书写形态。
     fn contract_hits(text: &str) -> Vec<String> {
+        let aliases = serde_json_value_aliases(text);
         let mut hits = Vec::new();
         for line in text.lines() {
             let t = line.replace(' ', "");
             if t.contains("\"code\":200") {
                 hits.push(format!("手搓 code=200 体: {}", line.trim()));
             }
-            if line.contains("Result<Json<serde_json::Value>") {
+            if line_returns_raw_json_value(line, &aliases) {
                 hits.push(format!("裸 Json<Value> 成功体: {}", line.trim()));
             }
         }
@@ -1501,6 +1547,32 @@ mod api_contract_mod {
                 "pub async fn save(...) -> Result<AjaxResult<SavedVo>, AppError> {\n    Ok(AjaxResult::success(vo))\n}"
             )
             .is_empty()
+        );
+        // b665 alias 盲区控制组：`use serde_json::Value` 后的 `Json<Value>`、`use ... as`
+        // 别名与限定名都必须命中（旧实现只认字面 `serde_json::Value`，全部漏报）。
+        let imported = concat!(
+            "use serde_json::Value;\n",
+            "pub async fn chat(...) -> Result<Json<Value>, AppError> {\n",
+            "    Ok(Json(Value::Null))\n",
+            "}\n",
+        );
+        assert_eq!(contract_hits(imported).len(), 1, "Json<Value> 必须被抓");
+        let aliased = concat!(
+            "use serde_json::{Value as JsonValue, json};\n",
+            "pub async fn chat(...) -> Result<Json<JsonValue>, AppError> {\n",
+            "    Ok(Json(json!({})))\n",
+            "}\n",
+        );
+        assert_eq!(
+            contract_hits(aliased).len(),
+            1,
+            "导入别名 Json<JsonValue> 必须被抓"
+        );
+        let qualified = "pub async fn chat(...) -> Result<axum::Json<serde_json::Value>, AppError> { Ok(axum::Json(serde_json::Value::Null)) }";
+        assert_eq!(
+            contract_hits(qualified).len(),
+            1,
+            "限定名 axum::Json<serde_json::Value> 必须被抓"
         );
     }
 

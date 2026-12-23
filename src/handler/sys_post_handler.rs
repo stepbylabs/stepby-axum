@@ -107,7 +107,7 @@ pub async fn get_info(
     path = "/system/post",
     request_body = PostAddDto,
     responses(
-        (status = 200, description = "新增成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "新增成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误或岗位名称/编码重复"),
     ),
     tag = "system-post"
@@ -116,7 +116,7 @@ pub async fn add(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<PostAddDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .post_service
         .add_post(dto, operator.username(), operator.tenant_id())
@@ -131,7 +131,7 @@ pub async fn add(
     path = "/system/post",
     request_body = PostEditDto,
     responses(
-        (status = 200, description = "修改成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "修改成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
         (status = 404, description = "岗位不存在"),
     ),
@@ -142,7 +142,7 @@ pub async fn edit(
     operator: Operator,
     target_tenant: TargetTenant,
     ValidatedJson(dto): ValidatedJson<PostEditDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // 多租户 Phase 3：记录被操作岗位所属租户，供审计 target_tenant_id（平台代管场景）
     // b71 吞错治理：归属预读失败必须留痕，不得静默回落到操作者租户。
     match state
@@ -166,12 +166,12 @@ pub async fn edit(
 /// 批量删除岗位（postIds 为逗号分隔的 ID 字符串）
 #[utoipa::path(
     delete,
-    path = "/system/post/{postIds}",
+    path = "/system/post/{postId}",
     params(
-        ("postIds" = String, Path, description = "岗位 ID 列表（逗号分隔）")
+        ("postId" = String, Path, description = "岗位 ID 列表（逗号分隔）")
     ),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "岗位 ID 不合法"),
     ),
     tag = "system-post"
@@ -181,7 +181,7 @@ pub async fn remove(
     operator: Operator,
     target_tenant: TargetTenant,
     Path(post_ids): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids: Vec<i64> = parse_id_list::<i64>(&post_ids)?;
 
     if ids.is_empty() {

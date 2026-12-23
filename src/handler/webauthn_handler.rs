@@ -94,7 +94,7 @@ pub async fn register_start(
     path = "/system/user/webauthn/register/finish",
     request_body = WebauthnRegisterFinishDto,
     responses(
-        (status = 200, description = "绑定成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "绑定成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "响应无效或重复注册"),
         (status = 404, description = "能力位未开启"),
     ),
@@ -105,7 +105,7 @@ pub async fn register_finish(
     _enabled: WebauthnEnabled,
     operator: Operator,
     Json(dto): Json<WebauthnRegisterFinishDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let user_id = operator_user_id(&operator)?;
     state.webauthn_service.register_finish(user_id, dto).await?;
     Ok(AjaxResult::success_msg(&crate::tr!(
@@ -147,7 +147,7 @@ pub async fn list_credentials(
     path = "/system/user/webauthn/credentials/{credId}",
     params(("credId" = i64, Path, description = "凭据 ID")),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 404, description = "能力位未开启 / 凭据不存在或不属于本人"),
     ),
     tag = "system-user"
@@ -157,7 +157,7 @@ pub async fn delete_credential(
     _enabled: WebauthnEnabled,
     operator: Operator,
     Path(cred_id): Path<i64>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let user_id = operator_user_id(&operator)?;
     state
         .webauthn_service

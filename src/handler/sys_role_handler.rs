@@ -223,7 +223,7 @@ pub async fn get_info_by_id(
     path = "/system/role",
     request_body = RoleAddDto,
     responses(
-        (status = 200, description = "新增成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "新增成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误或角色权限字符重复"),
     ),
     tag = "system-role"
@@ -232,7 +232,7 @@ pub async fn add(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Json(dto): Json<RoleAddDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let role = state
         .role_service
         .add_role(
@@ -270,7 +270,7 @@ pub async fn add(
     path = "/system/role",
     request_body = RoleEditDto,
     responses(
-        (status = 200, description = "修改成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "修改成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
         (status = 404, description = "角色不存在"),
     ),
@@ -281,7 +281,7 @@ pub async fn edit(
     operator: Operator,
     target_tenant: TargetTenant,
     Json(dto): Json<RoleEditDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // 多租户 Phase 3：记录被操作角色所属租户，供审计 target_tenant_id（平台代管场景）。
     // b198：一次权威读取同时供审计归属与 WebHook 事件租户（与 user.updated 的 b71 修复同构）。
     // 平台管理员（tid=0）代管编辑租户角色时，role.updated 事件必须投递给**角色所属租户**的
@@ -325,12 +325,12 @@ pub async fn edit(
 /// 删除角色（支持批量逗号分隔的 String Path）
 #[utoipa::path(
     delete,
-    path = "/system/role/{ids}",
+    path = "/system/role/{id}",
     params(
-        ("ids" = String, Path, description = "角色 ID 列表（逗号分隔）")
+        ("id" = String, Path, description = "角色 ID 列表（逗号分隔）")
     ),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "角色 ID 不合法或不允许删除超管角色"),
     ),
     tag = "system-role"
@@ -340,7 +340,7 @@ pub async fn remove(
     operator: Operator,
     target_tenant: TargetTenant,
     Path(ids): Path<String>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // 支持逗号分隔的批量删除
     let role_ids: Vec<i64> = parse_id_list::<i64>(&ids)?;
 
@@ -415,7 +415,7 @@ pub async fn remove(
     path = "/system/role/changeStatus",
     request_body = RoleStatusDto,
     responses(
-        (status = 200, description = "修改成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "修改成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误或不允许停用超管角色"),
     ),
     tag = "system-role"
@@ -424,7 +424,7 @@ pub async fn change_status(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<RoleStatusDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .role_service
         .update_role_status(
@@ -444,7 +444,7 @@ pub async fn change_status(
     path = "/system/role/dataScope",
     request_body = DataScopeDto,
     responses(
-        (status = 200, description = "修改成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "修改成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
         (status = 404, description = "角色不存在"),
     ),
@@ -454,7 +454,7 @@ pub async fn data_scope(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Json(dto): Json<DataScopeDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .role_service
         .update_data_scope(dto, operator.username(), operator.tenant_id())
@@ -523,7 +523,7 @@ pub async fn unallocated_user_list(
     path = "/system/role/authUser/cancel",
     request_body = CancelAuthUserDto,
     responses(
-        (status = 200, description = "取消授权成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "取消授权成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
     ),
     tag = "system-role"
@@ -532,7 +532,7 @@ pub async fn auth_user_cancel(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Json(dto): Json<CancelAuthUserDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let operator_user_id: i64 = operator.user_id_i64()?;
     state
         .role_service
@@ -550,7 +550,7 @@ pub async fn auth_user_cancel(
     path = "/system/role/authUser/cancelAll",
     params(AuthUserSelectDto),
     responses(
-        (status = 200, description = "批量取消授权成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "批量取消授权成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
     ),
     tag = "system-role"
@@ -559,7 +559,7 @@ pub async fn auth_user_cancel_all(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Query(dto): Query<AuthUserSelectDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let operator_user_id: i64 = operator.user_id_i64()?;
     state
         .role_service
@@ -577,7 +577,7 @@ pub async fn auth_user_cancel_all(
     path = "/system/role/authUser/selectAll",
     params(AuthUserSelectDto),
     responses(
-        (status = 200, description = "批量授权成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "批量授权成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
     ),
     tag = "system-role"
@@ -586,7 +586,7 @@ pub async fn auth_user_select_all(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Query(dto): Query<AuthUserSelectDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let operator_user_id: i64 = operator.user_id_i64()?;
     state
         .role_service

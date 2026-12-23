@@ -74,7 +74,7 @@ pub async fn get_info(
     path = "/system/rateLimit",
     request_body = RateLimitAddDto,
     responses(
-        (status = 200, description = "新增成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "新增成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误或路由前缀重复"),
     ),
     tag = "system-rate-limit"
@@ -83,7 +83,7 @@ pub async fn add(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<RateLimitAddDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .rate_limit_service
         .add(dto, operator.username())
@@ -98,7 +98,7 @@ pub async fn add(
     path = "/system/rateLimit",
     request_body = RateLimitEditDto,
     responses(
-        (status = 200, description = "修改成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "修改成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
         (status = 404, description = "限流配置不存在"),
     ),
@@ -108,7 +108,7 @@ pub async fn edit(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<RateLimitEditDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .rate_limit_service
         .edit(dto, operator.username())
@@ -120,12 +120,12 @@ pub async fn edit(
 /// 批量删除限流配置（ids 为逗号分隔的 ID 字符串）
 #[utoipa::path(
     delete,
-    path = "/system/rateLimit/{ids}",
+    path = "/system/rateLimit/{id}",
     params(
-        ("ids" = String, Path, description = "限流配置 ID 列表（逗号分隔）")
+        ("id" = String, Path, description = "限流配置 ID 列表（逗号分隔）")
     ),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数 ID 不合法"),
     ),
     tag = "system-rate-limit"
@@ -134,7 +134,7 @@ pub async fn remove(
     State(state): State<Arc<AppState>>,
     Path(ids): Path<String>,
     operator: Operator,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids: Vec<i64> = parse_id_list::<i64>(&ids)?;
 
     if ids.is_empty() {

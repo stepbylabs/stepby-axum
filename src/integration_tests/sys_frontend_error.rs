@@ -354,6 +354,16 @@ async fn it_clean_split_vital_is_atomic() {
         .await
         .expect("插入前端异常行失败");
     }
+    // ActiveModelBehavior 插入时会把 create_time 归一为当前时刻（只追加日志的兜底），
+    // 因此这里必须再把两份样本回拨到 10 天前，才能真正构造"超过保留期"的清理输入。
+    ctx.state
+        .db
+        .execute_unprepared(&format!(
+            "UPDATE sys_frontend_error SET create_time = '{}'",
+            old.format("%Y-%m-%d %H:%M:%S")
+        ))
+        .await
+        .expect("回拨前端异常样本时间失败");
 
     // 第二条 DELETE（source NOT IN ('vital')）真实失败
     ctx.state
@@ -366,7 +376,7 @@ async fn it_clean_split_vital_is_atomic() {
         .expect("创建触发器失败");
 
     let err = svc
-        .clean_split_vital(0, 0, None)
+        .clean_split_vital(1, 1, None)
         .await
         .expect_err("第二条 DELETE 失败时整轮必须报错");
     assert_eq!(err.code, 500, "数据库故障属内部错误");
@@ -387,7 +397,7 @@ async fn it_clean_split_vital_is_atomic() {
         .await
         .expect("删除触发器失败");
     let (vitals, others) = svc
-        .clean_split_vital(0, 0, None)
+        .clean_split_vital(1, 1, None)
         .await
         .expect("移除故障后清理必须成功");
     assert_eq!((vitals, others), (1, 1), "两档计数必须各自正确");

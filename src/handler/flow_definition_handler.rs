@@ -162,8 +162,8 @@ pub async fn definition_publish(
 /// DELETE /system/flow/definition/{flowIds}
 #[utoipa::path(
     delete,
-    path = "/system/flow/definition/{flowIds}",
-    params(("flowIds" = String, Path, description = "流程定义 ID 列表（逗号分隔）")),
+    path = "/system/flow/definition/{flowId}",
+    params(("flowId" = String, Path, description = "流程定义 ID 列表（逗号分隔）")),
     responses((status = 200, description = "删除成功")),
     tag = "system-flow"
 )]

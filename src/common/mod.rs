@@ -165,7 +165,10 @@ pub mod fuzz_invariants;
 pub use error::{AppError, ServiceError};
 pub use extract::ValidatedJson;
 pub use page::PageDomain;
-pub use response::{AjaxResult, TableDataInfo, TreeSelectVo};
+pub use response::{
+    AffectedVo, AjaxResult, ClearedVo, CountVo, EmptyVo, NoData, ReportedVo, TableDataInfo,
+    TreeSelectVo,
+};
 pub use upload::{
     delete_upload_file, gen_uuid_filename, resolve_kind_dir, resolve_upload_dir,
     resolve_upload_root, resolve_upload_roots, resolve_upload_roots_async, write_upload_file,

@@ -132,7 +132,7 @@ pub async fn edit(
     path = "/system/tenant/menu/{l3Id}",
     params(("l3Id" = i64, Path, description = "L3 导航行 ID")),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "存在子节点，无法删除"),
         (status = 403, description = "能力位未开启、只读档、或跨租户"),
         (status = 404, description = "导航行不存在"),
@@ -144,7 +144,7 @@ pub async fn remove(
     operator: Operator,
     target_tenant: TargetTenant,
     Path(l3_id): Path<i64>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let tid = state
         .tenant_nav_service
         .remove(l3_id, operator.username(), operator.tenant_id())

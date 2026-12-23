@@ -58,7 +58,7 @@ pub fn rejection_to_app_error(status: StatusCode) -> AppError {
 /// pub async fn add(
 ///     State(state): State<Arc<AppState>>,
 ///     ValidatedJson(dto): ValidatedJson<NoticeAddDto>,
-/// ) -> Result<AjaxResult<()>, AppError> {
+/// ) -> Result<AjaxResult<crate::common::NoData>, AppError> {
 ///     // 无需手动调用 dto.validate()
 ///     state.notice_service.add_notice(dto, ...).await?;
 ///     Ok(AjaxResult::success_msg("新增成功"))

@@ -160,9 +160,9 @@ mod text_length_unit_guard_lock {
         (
             "src/config/settings.rs",
             "bt",
-            1,
+            2,
             Unit::Bytes,
-            "SCIM bearer token（随机 ASCII 令牌），熵按字节",
+            "SCIM 与 Alertmanager 入站 bearer token（随机 ASCII 令牌），熵按字节",
         ),
         (
             "src/config/settings.rs",

@@ -124,7 +124,7 @@ pub async fn edit(
     path = "/monitor/alert/changeEnabled",
     request_body = AlertRuleEnabledDto,
     responses(
-        (status = 200, description = "切换成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "切换成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "enabled 取值非法"),
         (status = 404, description = "告警规则不存在"),
     ),
@@ -134,7 +134,7 @@ pub async fn change_enabled(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<AlertRuleEnabledDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .alert_service
         .change_enabled(dto, operator.username())
@@ -146,12 +146,12 @@ pub async fn change_enabled(
 /// 批量删除告警规则（ids 为逗号分隔的 ID 字符串）
 #[utoipa::path(
     delete,
-    path = "/monitor/alert/{ids}",
+    path = "/monitor/alert/{id}",
     params(
-        ("ids" = String, Path, description = "告警规则 ID 列表（逗号分隔）")
+        ("id" = String, Path, description = "告警规则 ID 列表（逗号分隔）")
     ),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数 ID 不合法"),
     ),
     tag = "monitor-alert"
@@ -160,7 +160,7 @@ pub async fn remove(
     State(state): State<Arc<AppState>>,
     Path(ids): Path<String>,
     operator: Operator,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids: Vec<i64> = parse_id_list::<i64>(&ids)?;
 
     if ids.is_empty() {

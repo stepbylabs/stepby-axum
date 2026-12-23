@@ -1227,6 +1227,8 @@ const MODULE_PREFIXES: &[(&str, &str)] = &[
     ("/system/async-import", "module.task"),
     // b645：公开分享链接下载属于任务中心外带面（免鉴权出口，外带审计归 module.task）。
     ("/public/async-download", "module.task"),
+    // b662：Alertmanager 入站 webhook 告警接收（写端点），归告警规则模块。
+    ("/public/alertmanager", "module.alert"),
     ("/system/task", "module.task"),
     ("/system/rateLimit", "module.rateLimit"),
     ("/system/recycle", "module.recycle"),

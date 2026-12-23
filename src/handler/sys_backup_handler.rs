@@ -230,7 +230,7 @@ async fn acquire_rate_lock(
         ("backupId" = i64, Path, description = "备份日志 ID")
     ),
     responses(
-        (status = 200, description = "恢复成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "恢复成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "备份记录状态不允许恢复"),
         (status = 404, description = "备份记录或文件不存在"),
         (status = 500, description = "恢复失败"),
@@ -241,7 +241,7 @@ pub async fn restore(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(backup_id): Path<i64>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // b473：整库恢复是比 create 更重的入口（restore 子进程覆写全库表），此前**只有**
     // 一把 10 分钟互斥锁：闸满时返回 400 而非统一 429 + Retry-After + metrics，
     // 且 HeavyEntry 族里没有它的成员 ⇒ `heavy_entries_are_wired_into_handlers` 看不见。
@@ -497,12 +497,12 @@ pub async fn download(
 /// 批量删除备份日志及文件（逗号分隔的 ID 字符串）
 #[utoipa::path(
     delete,
-    path = "/system/backup/{backupIds}",
+    path = "/system/backup/{backupId}",
     params(
-        ("backupIds" = String, Path, description = "备份日志 ID 列表（逗号分隔）")
+        ("backupId" = String, Path, description = "备份日志 ID 列表（逗号分隔）")
     ),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "ID 不合法"),
     ),
     tag = "system-backup"
@@ -510,7 +510,7 @@ pub async fn download(
 pub async fn remove(
     State(state): State<Arc<AppState>>,
     Path(backup_ids): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids: Vec<i64> = parse_id_list::<i64>(&backup_ids)?;
 
     if ids.is_empty() {

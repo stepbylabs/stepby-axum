@@ -144,7 +144,7 @@ pub async fn get_config(
     path = "/system/ipLocation/config",
     request_body = SaveConfigDto,
     responses(
-        (status = 200, description = "保存成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "保存成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
         (status = 500, description = "服务器错误"),
     ),
@@ -154,7 +154,7 @@ pub async fn save_config(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<SaveConfigDto>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // 校验 update_source 合法性
     let source = dto.update_source.to_lowercase();
     if source != "maxmind" && source != "p3terx" {
@@ -332,7 +332,7 @@ pub async fn update_now(
     post,
     path = "/system/ipLocation/reload",
     responses(
-        (status = 200, description = "热加载成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "热加载成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "mmdb 文件不存在或无效"),
     ),
     tag = "system-ip-location"
@@ -340,7 +340,7 @@ pub async fn update_now(
 pub async fn reload(
     State(state): State<Arc<AppState>>,
     operator: Operator,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // "文件不存在"是运维状态而不是服务内部故障：本端点的 utoipa 契约早就声明了 400，
     // 原实现却把 anyhow 的错误串洗成 500「系统内部错误，请联系管理员」——客户端拿不到
     // 可执行的下一步，后端日志还平白多一条 ERROR 噪声（本轮 e2e 功能18/19 实测形状）。
@@ -379,7 +379,7 @@ pub async fn reload(
     post,
     path = "/system/ipLocation/reloadXdb",
     responses(
-        (status = 200, description = "xdb 热加载成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "xdb 热加载成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "xdb 文件不存在或无效"),
     ),
     tag = "system-ip-location"
@@ -387,7 +387,7 @@ pub async fn reload(
 pub async fn reload_xdb(
     State(state): State<Arc<AppState>>,
     operator: Operator,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // 与 reload（mmdb）同口径：缺文件 ⇒ 显式 400 + 可读文案，路径仅入日志。
     let xdb_path = state.config.ip_location.xdb_path.clone();
     match tokio::fs::try_exists(&xdb_path).await {

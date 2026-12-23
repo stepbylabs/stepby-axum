@@ -13,6 +13,8 @@
 use std::sync::Arc;
 
 use axum::extract::State;
+use serde::Serialize;
+use utoipa::ToSchema;
 
 use crate::common::i18n::pick_owned;
 use crate::common::{AjaxResult, AppError, ValidatedJson};
@@ -27,6 +29,14 @@ fn ensure_platform(operator: &Operator) -> Result<(), AppError> {
         return Err(AppError::forbidden(&tr!("error.common.forbidden")));
     }
     Ok(())
+}
+
+/// 档位热切换结果
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchBackendResultVo {
+    pub mode: String,
+    pub message: String,
 }
 
 /// GET /system/uploadConfig —— 读有效配置（敏感字段掩码，永不返回明文）
@@ -57,7 +67,7 @@ pub async fn get_config(
     path = "/system/uploadConfig",
     request_body = UploadConfigUpdateDto,
     responses(
-        (status = 200, description = "更新成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "更新成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数校验失败或 endpoint 未通过 SSRF 校验"),
         (status = 403, description = "仅平台租户可访问"),
         (status = 500, description = "服务器错误"),
@@ -68,7 +78,7 @@ pub async fn update_config(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<UploadConfigUpdateDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     ensure_platform(&operator)?;
     let operator_name = operator.user_id();
     state.upload_config_service.update(&dto).await?;
@@ -94,7 +104,7 @@ pub struct SwitchBackendDto {
     path = "/system/uploadConfig/switchBackend",
     request_body = SwitchBackendDto,
     responses(
-        (status = 200, description = "档位切换成功（data.mode/data.message）", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "档位切换成功（data.mode/data.message）", body = AjaxResult<SwitchBackendResultVo>),
         (status = 400, description = "mode 非法或目标档位配置不完整"),
         (status = 403, description = "仅平台租户可访问"),
         (status = 500, description = "服务器错误"),
@@ -105,7 +115,7 @@ pub async fn switch_backend(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<SwitchBackendDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<SwitchBackendResultVo>, AppError> {
     ensure_platform(&operator)?;
     let mode = dto.mode.trim().to_lowercase();
     if mode != "local" && mode != "s3" {
@@ -131,10 +141,10 @@ pub async fn switch_backend(
         mode = %mode,
         "OSS 存储档位已热切换（无需重启，即时生效）"
     );
-    Ok(AjaxResult::success(serde_json::json!({
-        "mode": mode,
-        "message": format!("存储档位已切换为 {mode}，立即生效")
-    })))
+    Ok(AjaxResult::success(SwitchBackendResultVo {
+        message: format!("存储档位已切换为 {mode}，立即生效"),
+        mode,
+    }))
 }
 
 /// POST /system/uploadConfig/test —— 连通性测试（ListObjectsV2 探活）

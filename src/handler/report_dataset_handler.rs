@@ -5,14 +5,14 @@
 //! - GET/POST/PUT/DELETE /report/dashboard（+/{id}）
 
 use axum::extract::{Path, Query, State};
-use serde_json::json;
 use std::sync::Arc;
 
 use crate::common::ValidatedJson;
 use crate::common::{AjaxResult, AppError, TableDataInfo};
 use crate::middleware::Operator;
 use crate::service::report_dataset_service::{
-    DashboardQueryDto, DashboardUpsertDto, DatasetPreviewDto, DatasetQueryDto, DatasetUpsertDto,
+    DashboardQueryDto, DashboardUpsertDto, DatasetPreviewDto, DatasetPreviewVo, DatasetQueryDto,
+    DatasetUpsertDto,
 };
 use crate::state::AppState;
 use crate::utils::parse_id_list;
@@ -102,8 +102,8 @@ pub async fn dataset_edit(
 /// DELETE /report/dataset/{datasetIds}
 #[utoipa::path(
     delete,
-    path = "/report/dataset/{datasetIds}",
-    params(("datasetIds" = String, Path, description = "数据集 ID 列表（逗号分隔）")),
+    path = "/report/dataset/{datasetId}",
+    params(("datasetId" = String, Path, description = "数据集 ID 列表（逗号分隔）")),
     responses((status = 200, description = "删除成功")),
     tag = "report"
 )]
@@ -126,7 +126,7 @@ pub async fn dataset_remove(
     path = "/report/dataset/preview",
     request_body = DatasetPreviewDto,
     responses(
-        (status = 200, description = "试跑成功（≤100 行）"),
+        (status = 200, description = "试跑成功（≤100 行）", body = AjaxResult<DatasetPreviewVo>),
         (status = 400, description = "参数缺失 / SQL 校验失败"),
         (status = 500, description = "并发满 / 查询超时"),
     ),
@@ -136,16 +136,12 @@ pub async fn dataset_preview(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<DatasetPreviewDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<DatasetPreviewVo>, AppError> {
     let vo = state
         .report_dataset_service
         .preview_dataset(dto, operator.tenant_id())
         .await?;
-    Ok(AjaxResult::success(json!({
-        "columns": vo.columns,
-        "rows": vo.rows,
-        "truncated": vo.truncated
-    })))
+    Ok(AjaxResult::success(vo))
 }
 
 /// GET /report/dashboard/list
@@ -238,8 +234,8 @@ pub async fn dashboard_save(
 /// DELETE /report/dashboard/{dashboardIds}
 #[utoipa::path(
     delete,
-    path = "/report/dashboard/{dashboardIds}",
-    params(("dashboardIds" = String, Path, description = "大屏 ID 列表（逗号分隔）")),
+    path = "/report/dashboard/{dashboardId}",
+    params(("dashboardId" = String, Path, description = "大屏 ID 列表（逗号分隔）")),
     responses((status = 200, description = "删除成功")),
     tag = "report"
 )]

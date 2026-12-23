@@ -189,8 +189,8 @@ pub async fn update(
 /// DELETE /tool/recording/{recordingIds}
 #[utoipa::path(
     delete,
-    path = "/tool/recording/{recordingIds}",
-    params(("recordingIds" = String, Path, description = "逗号分隔的录制 ID")),
+    path = "/tool/recording/{recordingId}",
+    params(("recordingId" = String, Path, description = "逗号分隔的录制 ID")),
     responses((status = 200, description = "删除成功")),
     tag = "tool-recording"
 )]

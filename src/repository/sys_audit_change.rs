@@ -412,7 +412,10 @@ mod tests {
                     .unwrap_or(&p)
                     .to_string_lossy()
                     .replace('\\', "/");
-                if rel.starts_with("src/config/") {
+                // 排除配置定义与白名单本身，但不排除 `src/config/external_secrets.rs`
+                // 这类真正消费配置字段的运行时模块（b649 消费方就在 config 目录内，
+                // 整目录排除会把真实 reader 误报成孤儿）。
+                if rel == "src/config/settings.rs" || rel == "src/config/config_schema.rs" {
                     continue;
                 }
                 let Ok(src) = fs::read_to_string(&p) else {

@@ -27,7 +27,7 @@ use crate::middleware::auth::Operator;
 use crate::state::AppState;
 
 /// init 请求体
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ChunkInitDto {
     /// 原始文件名（取扩展名做白名单校验；complete 后回显）
@@ -71,6 +71,16 @@ pub struct ChunkProgressVo {
 }
 
 /// POST /common/upload/chunk/init —— 创建分片会话
+#[utoipa::path(
+    post,
+    path = "/common/upload/chunk/init",
+    request_body = ChunkInitDto,
+    responses(
+        (status = 200, description = "分片会话创建成功", body = AjaxResult<ChunkInitVo>),
+        (status = 400, description = "参数非法或文件类型/大小被拒绝"),
+    ),
+    tag = "common"
+)]
 pub async fn chunk_init(
     State(state): State<Arc<AppState>>,
     operator: Operator,
@@ -208,6 +218,15 @@ async fn read_text_field_limited(
 /// POST /common/upload/chunk/part —— 上传单片
 ///
 /// multipart 字段：`sessionId` / `partIndex` / `file`（流式限长 ≤ 单请求 body 上限）。
+#[utoipa::path(
+    post,
+    path = "/common/upload/chunk/part",
+    responses(
+        (status = 200, description = "分片上传成功", body = AjaxResult<ChunkProgressVo>),
+        (status = 400, description = "会话/序号/分片不合法"),
+    ),
+    tag = "common"
+)]
 pub async fn chunk_part(
     State(state): State<Arc<AppState>>,
     operator: Operator,
@@ -348,6 +367,16 @@ pub async fn chunk_part(
 }
 
 /// GET /common/upload/chunk/session/{sessionId} —— 断点续传查询（已收分片索引）
+#[utoipa::path(
+    get,
+    path = "/common/upload/chunk/session/{sessionId}",
+    params(("sessionId" = String, Path, description = "分片会话 ID")),
+    responses(
+        (status = 200, description = "已收分片状态与索引", body = AjaxResult<ChunkProgressVo>),
+        (status = 400, description = "会话 ID 非法或会话不存在"),
+    ),
+    tag = "common"
+)]
 pub async fn chunk_session(
     State(state): State<Arc<AppState>>,
     operator: Operator,
@@ -391,6 +420,17 @@ pub async fn chunk_session(
 ///
 /// 校验链与单文件上传完全一致（`save_upload_bytes`：白名单/magic bytes/UUID 命名）
 /// + `ensure_clean` 扫描闸门（分片阶段不扫描，**merge 后整对象扫描**——深审约束 1）。
+#[utoipa::path(
+    post,
+    path = "/common/upload/chunk/complete",
+    request_body = ChunkCompleteDto,
+    responses(
+        (status = 200, description = "分片合并并落库成功（幂等回放同一结果）", body = AjaxResult<CommonUploadResult>),
+        (status = 400, description = "会话不存在/分片不齐/校验失败"),
+        (status = 429, description = "分片合并并发已满"),
+    ),
+    tag = "common"
+)]
 pub async fn chunk_complete(
     State(state): State<Arc<AppState>>,
     operator: Operator,
@@ -531,18 +571,28 @@ pub async fn chunk_complete(
 }
 
 /// complete 请求体
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ChunkCompleteDto {
     pub session_id: String,
 }
 
 /// DELETE /common/upload/chunk/{sessionId} —— 主动放弃（清理会话与暂存分片）
+#[utoipa::path(
+    delete,
+    path = "/common/upload/chunk/{sessionId}",
+    params(("sessionId" = String, Path, description = "分片会话 ID")),
+    responses(
+        (status = 200, description = "已放弃并清理暂存分片", body = AjaxResult<crate::common::NoData>),
+        (status = 400, description = "会话 ID 非法"),
+    ),
+    tag = "common"
+)]
 pub async fn chunk_abort(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     AxumPath(session_id): AxumPath<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     validate_session_id(&session_id)?;
     // b140：失效结果必须可见。此前是裸 `let _ =`——分片目录随后被清掉，而会话键残留到 TTL，
     // 于是"键在、分片没了"的不一致态整段无人知晓：用户重新发起同一会话的 complete 会得到

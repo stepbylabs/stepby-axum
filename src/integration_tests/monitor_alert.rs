@@ -843,8 +843,8 @@ async fn test_alert_send_resolved_preflight_failure_leaves_retriable_log() {
         .await
         .expect_err("非法模板编码必须在 send_resolved 返回 Err");
     assert!(
-        err.message.contains("template_code"),
-        "错误必须可归因到失败字段，实际：{}",
+        err.message.contains("模板编码"),
+        "错误必须可归因到失败字段（b482 起显示中文标签，不再透出 snake_case），实际：{}",
         err.message
     );
 
@@ -870,7 +870,7 @@ async fn test_alert_send_resolved_preflight_failure_leaves_retriable_log() {
     assert!(
         row.last_error
             .as_deref()
-            .is_some_and(|m| m.contains("template_code")),
+            .is_some_and(|m| m.contains("模板编码")),
         "待重试行必须记下前置校验失败原因：{row:?}"
     );
     assert!(

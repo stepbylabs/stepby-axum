@@ -690,7 +690,12 @@ mod tests {
             parsed_a.token_hash.as_bytes()
         ));
         let mut tampered = parsed_a.clone();
-        tampered.token_hash = hash_a.replace('0', "1");
+        // 确定性翻转首个十六进制位：旧写法 `hash_a.replace('0', "1")` 在哈希恰好
+        // 不含 '0' 时返回原串（约 1.6% 概率随随机 token 偶发失败），不是时间比较缺陷。
+        let mut flipped: Vec<char> = hash_a.chars().collect();
+        flipped[0] = if flipped[0] == '0' { '1' } else { '0' };
+        tampered.token_hash = flipped.into_iter().collect();
+        assert_ne!(tampered.token_hash, hash_a);
         assert!(!constant_time_eq(
             hash_a.as_bytes(),
             tampered.token_hash.as_bytes()

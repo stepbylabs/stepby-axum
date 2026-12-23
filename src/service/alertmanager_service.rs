@@ -438,7 +438,7 @@ fn alert_fingerprint(alert: &AlertmanagerAlert) -> String {
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    let canonical = serde_json::to_string(&sorted).unwrap_or_default();
+    let canonical = crate::common::json_text::to_json_text(&sorted, "alertmanager_labels", "{}");
     token_hash(&canonical)
 }
 

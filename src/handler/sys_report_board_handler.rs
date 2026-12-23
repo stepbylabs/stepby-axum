@@ -149,7 +149,7 @@ pub async fn board_remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(board_id): Path<i64>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let user_id = operator.user_id_i64()?;
     state.report_board_service.delete(board_id, user_id).await?;
     Ok(AjaxResult::success_msg(&crate::tr!("msg.success.default")))

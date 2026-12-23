@@ -337,17 +337,25 @@ async fn test_user_pref_filter_schemes_chain() {
     let (status, v) = ctx.send_raw(req).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "非法 pageKey 应 400: {v}");
 
-    let v = ctx
-        .post_json(
-            "/system/profile/filter-schemes",
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/system/profile/filter-schemes")
+        .header("authorization", format!("Bearer {}", ctx.token))
+        .header("content-type", "application/json")
+        .body(Body::from(
             serde_json::json!({
                 "id": "fs_missing",
                 "pageKey": "/system/user",
                 "name": "不存在",
                 "query": { "status": "0" }
-            }),
-        )
-        .await;
+            })
+            .to_string(),
+        ))
+        .expect("构造请求失败");
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from((ctx.peer_ip, 4323))));
+    let (status, v) = ctx.send_raw(req).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "不存在的 id 应 404: {v}");
     assert_eq!(v["code"].as_i64(), Some(404), "不存在的 id 应 404: {v}");
 
     // 8. 删除一条后再回读：另一条与引导版本仍在
@@ -358,9 +366,16 @@ async fn test_user_pref_filter_schemes_chain() {
     let list = v["data"].as_array().expect("列表应为数组");
     assert_eq!(list.len(), 1, "删除后应剩 1 条: {v}");
     assert_eq!(list[0]["name"], "失败请求");
-    let v = ctx
-        .delete_json("/system/profile/filter-schemes/fs_missing")
-        .await;
+    let mut req = Request::builder()
+        .method("DELETE")
+        .uri("/system/profile/filter-schemes/fs_missing")
+        .header("authorization", format!("Bearer {}", ctx.token))
+        .body(Body::empty())
+        .expect("构造请求失败");
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from((ctx.peer_ip, 4324))));
+    let (status, v) = ctx.send_raw(req).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "重复删除应 404: {v}");
     assert_eq!(v["code"].as_i64(), Some(404), "重复删除应 404: {v}");
     let v = ctx.get_json("/system/profile/pref").await;
     assert_eq!(v["data"]["tourSeenVersion"].as_str(), Some("b628"));

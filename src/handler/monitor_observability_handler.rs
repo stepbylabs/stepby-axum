@@ -18,7 +18,7 @@ use axum::extract::{Query, State};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::common::{AjaxResult, AppError, TableDataInfo};
+use crate::common::{AjaxResult, AppError, ClearedVo, TableDataInfo};
 use crate::observability::error_log::ErrorEntry;
 use crate::observability::slow::SlowRequestRecord;
 use crate::observability::trace::TraceRecord;
@@ -88,17 +88,15 @@ pub async fn slow_sql_stats(
     delete,
     path = "/monitor/slow-sql/clear",
     responses(
-        (status = 200, description = "清空成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "清空成功", body = AjaxResult<ClearedVo>),
     ),
     tag = "monitor-observability"
 )]
 pub async fn slow_sql_clear(
     State(state): State<Arc<AppState>>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<ClearedVo>, AppError> {
     let cleared = state.observability.slow.clear();
-    Ok(AjaxResult::success(
-        serde_json::json!({ "cleared": cleared }),
-    ))
+    Ok(AjaxResult::success(ClearedVo { cleared }))
 }
 
 // ==================== 错误聚合 ====================
@@ -162,17 +160,15 @@ pub async fn error_log_stats(
     delete,
     path = "/monitor/error-log/clear",
     responses(
-        (status = 200, description = "清空成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "清空成功", body = AjaxResult<ClearedVo>),
     ),
     tag = "monitor-observability"
 )]
 pub async fn error_log_clear(
     State(state): State<Arc<AppState>>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<ClearedVo>, AppError> {
     let cleared = state.observability.error_log.clear();
-    Ok(AjaxResult::success(
-        serde_json::json!({ "cleared": cleared }),
-    ))
+    Ok(AjaxResult::success(ClearedVo { cleared }))
 }
 
 // ==================== 链路追踪（b631）====================
@@ -255,17 +251,15 @@ pub async fn trace_detail(
     delete,
     path = "/monitor/trace/clear",
     responses(
-        (status = 200, description = "清空成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "清空成功", body = AjaxResult<ClearedVo>),
     ),
     tag = "monitor-observability"
 )]
 pub async fn trace_clear(
     State(state): State<Arc<AppState>>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<ClearedVo>, AppError> {
     let cleared = state.observability.traces.clear();
-    Ok(AjaxResult::success(
-        serde_json::json!({ "cleared": cleared }),
-    ))
+    Ok(AjaxResult::success(ClearedVo { cleared }))
 }
 
 /// 列表过滤谓词（空白过滤项视为未提供）

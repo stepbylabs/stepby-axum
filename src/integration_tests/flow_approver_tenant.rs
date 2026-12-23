@@ -35,6 +35,22 @@ const TID_A: i64 = 9030;
 const TID_B: i64 = 9040;
 const DEPT_A: i64 = 9300;
 
+/// 直插一个启用、未删除的租户（b656 起超时扫描按 active_tenant_ids 收窄，
+/// 租户行缺失/停用会被视为非 Active，测试必须先落真实租户事实）。
+async fn insert_tenant(db: &DatabaseConnection, id: i64) {
+    crate::entity::sys_tenant::ActiveModel {
+        tenant_id: Set(id),
+        tenant_code: Set(format!("it_b152_{id}")),
+        tenant_name: Set(format!("IT-B152-{id}")),
+        status: Set(Some("0".to_string())),
+        del_flag: Set(Some("0".to_string())),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("插入 sys_tenant 失败");
+}
+
 /// 直插一个启用、未删除、归属指定租户的用户。
 async fn insert_user(db: &DatabaseConnection, id: i64, tid: i64, dept: Option<i64>) {
     sys_user::ActiveModel {
@@ -529,6 +545,8 @@ async fn it_dirty_dept_leader_is_not_an_escalation_target() {
     let ctx = TestContext::new().await;
     let db = &ctx.state.db;
 
+    insert_tenant(db, TID_A).await;
+    insert_tenant(db, TID_B).await;
     insert_dept(db, DEPT_A, TID_A, None).await;
     insert_user(db, 9451, TID_A, Some(DEPT_A)).await; // 待办持有人
     insert_user(db, 9452, TID_A, Some(DEPT_A)).await; // 申请人（主管取**他**的部门）

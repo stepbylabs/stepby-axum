@@ -92,12 +92,12 @@ pub async fn get_info(
 /// 批量删除任务（逗号分隔的 ID 字符串）
 #[utoipa::path(
     delete,
-    path = "/system/task/{taskIds}",
+    path = "/system/task/{taskId}",
     params(
-        ("taskIds" = String, Path, description = "任务 ID 列表（逗号分隔）")
+        ("taskId" = String, Path, description = "任务 ID 列表（逗号分隔）")
     ),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "ID 不合法"),
     ),
     tag = "system-task"
@@ -106,7 +106,7 @@ pub async fn remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(task_ids): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids: Vec<i64> = parse_id_list::<i64>(&task_ids)?;
 
     if ids.is_empty() {

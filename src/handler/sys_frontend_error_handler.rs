@@ -12,7 +12,7 @@ use axum::extract::{Json, Path, Query, State};
 use std::sync::Arc;
 
 use crate::common::constants::MAX_BATCH_DELETE_SIZE;
-use crate::common::{AjaxResult, AppError, TableDataInfo};
+use crate::common::{AffectedVo, AjaxResult, AppError, ReportedVo, TableDataInfo};
 use crate::entity::sys_frontend_error::Model as SysFrontendErrorModel;
 use crate::middleware::Operator;
 use crate::service::sys_frontend_error_service::{
@@ -31,7 +31,7 @@ const FRONTEND_ERROR_CLEAN_RETAIN_DAYS: i64 = 30;
     path = "/monitor/frontendError/report",
     request_body = FrontendReportDto,
     responses(
-        (status = 200, description = "上报成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "上报成功", body = AjaxResult<ReportedVo>),
         (status = 401, description = "未登录"),
         (status = 500, description = "服务器错误"),
     ),
@@ -41,7 +41,7 @@ pub async fn report(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Json(body): Json<FrontendReportDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<ReportedVo>, AppError> {
     let reported = state
         .frontend_error_service
         .report(
@@ -50,9 +50,7 @@ pub async fn report(
             operator.tenant_id(),
         )
         .await?;
-    Ok(AjaxResult::success(
-        serde_json::json!({ "reported": reported }),
-    ))
+    Ok(AjaxResult::success(ReportedVo { reported }))
 }
 
 /// GET /monitor/frontendError/list
@@ -108,10 +106,10 @@ pub async fn info(
 /// DELETE /monitor/frontendError/{ids}
 #[utoipa::path(
     delete,
-    path = "/monitor/frontendError/{ids}",
-    params(("ids" = String, Path, description = "记录 ID 列表（逗号分隔）")),
+    path = "/monitor/frontendError/{id}",
+    params(("id" = String, Path, description = "记录 ID 列表（逗号分隔）")),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "ID 不合法"),
     ),
     tag = "monitor-frontend-error"
@@ -120,7 +118,7 @@ pub async fn remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(ids): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let ids: Vec<i64> = parse_id_list::<i64>(&ids)?;
     if ids.is_empty() {
         return Err(AppError::bad_request(&crate::tr!(
@@ -160,7 +158,7 @@ pub struct FrontendErrorCleanQuery {
     path = "/monitor/frontendError/clean",
     params(FrontendErrorCleanQuery),
     responses(
-        (status = 200, description = "清空成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "清空成功", body = AjaxResult<AffectedVo>),
         (status = 500, description = "服务器错误"),
     ),
     tag = "monitor-frontend-error"
@@ -169,7 +167,7 @@ pub async fn clean(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Query(query): Query<FrontendErrorCleanQuery>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<AffectedVo>, AppError> {
     let _gate = crate::common::resource_gate::try_enter(
         crate::common::resource_gate::HeavyEntry::BulkDelete,
     )?;
@@ -207,9 +205,7 @@ pub async fn clean(
             .clean(days, tenant_scope)
             .await?
     };
-    Ok(AjaxResult::success(
-        serde_json::json!({ "affected": affected }),
-    ))
+    Ok(AjaxResult::success(AffectedVo { affected }))
 }
 
 /// 统计查询参数

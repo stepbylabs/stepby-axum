@@ -142,7 +142,7 @@ pub async fn get_info_by_id(
     path = "/system/menu",
     request_body = MenuAddDto,
     responses(
-        (status = 200, description = "新增成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "新增成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
     ),
     tag = "system-menu"
@@ -151,7 +151,7 @@ pub async fn add(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Json(dto): Json<MenuAddDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let menu = state
         .menu_service
         .add_menu(dto, operator.username())
@@ -169,7 +169,7 @@ pub async fn add(
     path = "/system/menu",
     request_body = MenuEditDto,
     responses(
-        (status = 200, description = "修改成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "修改成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
         (status = 404, description = "菜单不存在"),
     ),
@@ -179,7 +179,7 @@ pub async fn edit(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Json(dto): Json<MenuEditDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .menu_service
         .edit_menu(dto, operator.username())
@@ -194,7 +194,7 @@ pub async fn edit(
     path = "/system/menu/updateSort",
     request_body = MenuSortDto,
     responses(
-        (status = 200, description = "排序成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "排序成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
     ),
     tag = "system-menu"
@@ -203,7 +203,7 @@ pub async fn update_sort(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Json(dto): Json<MenuSortDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .menu_service
         .update_menu_sort(dto, operator.username())
@@ -220,7 +220,7 @@ pub async fn update_sort(
         ("id" = i64, Path, description = "菜单 ID")
     ),
     responses(
-        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "菜单不存在子菜单不允许删除"),
     ),
     tag = "system-menu"
@@ -229,7 +229,7 @@ pub async fn remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(menu_id): Path<i64>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     state
         .menu_service
         .delete_menu(menu_id, operator.username())

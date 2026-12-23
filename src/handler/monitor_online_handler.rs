@@ -531,7 +531,7 @@ async fn fallback_to_logininfor(
         ("tokenHash" = String, Path, description = "会话编号（token 的 SHA-256 哈希）")
     ),
     responses(
-        (status = 200, description = "强退成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "强退成功", body = AjaxResult<crate::common::NoData>),
         (status = 403, description = "不允许强退超级管理员 / 跨租户越权"),
         (status = 404, description = "会话不存在或已过期"),
         (status = 503, description = "认证服务暂时不可用"),
@@ -542,7 +542,7 @@ pub async fn force_logout(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(token_hash): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     let (user_id, username) = revoke_one_session(state.as_ref(), &operator, &token_hash).await?;
 
     // 定向推送 forceLogout 事件，仅通知被强退用户的客户端跳转登录页
@@ -695,7 +695,7 @@ async fn revoke_one_session(
     path = "/monitor/online/batchLogout",
     request_body = BatchLogoutDto,
     responses(
-        (status = 200, description = "批量强退完成（含逐项结果）", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "批量强退完成（含逐项结果）", body = AjaxResult<BatchLogoutResultVo>),
         (status = 400, description = "token 列表为空或超出批量上限"),
     ),
     tag = "monitor-online"
@@ -704,7 +704,7 @@ pub async fn batch_logout(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Json(dto): Json<BatchLogoutDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<BatchLogoutResultVo>, AppError> {
     // 去空 + 去重，保留首次出现顺序
     let mut seen = std::collections::HashSet::new();
     let hashes: Vec<String> = dto
@@ -763,12 +763,20 @@ pub async fn batch_logout(
         .await;
 
     let success_count = results.iter().filter(|r| r.code == 200).count();
-    let failed: Vec<&BatchLogoutItem> = results.iter().filter(|r| r.code != 200).collect();
+    let failed: Vec<BatchLogoutItem> = results.into_iter().filter(|r| r.code != 200).collect();
 
-    Ok(AjaxResult::success(serde_json::json!({
-        "successCount": success_count,
-        "failed": failed,
-    })))
+    Ok(AjaxResult::success(BatchLogoutResultVo {
+        success_count,
+        failed,
+    }))
+}
+
+/// 批量强退结果：成功数 + 逐项失败列表
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchLogoutResultVo {
+    pub success_count: usize,
+    pub failed: Vec<BatchLogoutItem>,
 }
 
 /// POST /monitor/online/batchLogout 入参
@@ -839,7 +847,7 @@ pub async fn my_session_list(
         ("tokenHash" = String, Path, description = "会话编号（token 的 SHA-256 哈希）")
     ),
     responses(
-        (status = 200, description = "注销成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "注销成功", body = AjaxResult<crate::common::NoData>),
         (status = 403, description = "只能注销本人的会话"),
         (status = 404, description = "会话不存在或已过期"),
         (status = 503, description = "认证服务暂时不可用"),
@@ -850,7 +858,7 @@ pub async fn my_session_logout(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(token_hash): Path<String>,
-) -> Result<AjaxResult<()>, AppError> {
+) -> Result<AjaxResult<crate::common::NoData>, AppError> {
     // b427：走 b96 单一事实源 `user_id_i64()`——畸形令牌必须 **401**（不是 500）。
     // 旧实现是 `operator.user_id().parse().map_err(→ internal)`：既绕过了单一事实源，
     // 又把"令牌形状异常"报成服务端错误（客户端不会重新登录，只会重试）。

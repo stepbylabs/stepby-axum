@@ -5698,7 +5698,14 @@ mod tests {
         );
 
         let hook = include_str!("sys_web_hook_service.rs");
-        let hook_manual = body(hook, "pub async fn retry_logs(");
+        let hook_wrapper = body(hook, "pub async fn retry_logs(");
+        // b658：人工重试的唯一实现沉到 retry_logs_report；retry_logs 只做计数委托。
+        // 租户门禁必须在唯一实现内（并覆盖批量死信重放路径），而不是留在已变薄的包装层。
+        assert!(
+            hook_wrapper.contains("retry_logs_report("),
+            "WebHook retry_logs 必须委托给唯一实现 retry_logs_report"
+        );
+        let hook_manual = body(hook, "pub async fn retry_logs_report(");
         assert!(
             hook_manual.contains("ensure_tenant_active_observed(")
                 && hook_manual.contains("TenantGateChannel::WebhookRetry")

@@ -210,6 +210,11 @@ struct SwaggerAssets;
         crate::handler::common_handler::upload,
         crate::handler::common_handler::download,
         crate::handler::common_handler::download_resource,
+        crate::handler::upload_chunk_handler::chunk_init,
+        crate::handler::upload_chunk_handler::chunk_part,
+        crate::handler::upload_chunk_handler::chunk_session,
+        crate::handler::upload_chunk_handler::chunk_complete,
+        crate::handler::upload_chunk_handler::chunk_abort,
         crate::handler::common_search_handler::global_search,
         // ==================== 代码生成（补充） ====================
         crate::handler::tool_gen_handler::batch_gen_code,
@@ -768,6 +773,10 @@ struct SwaggerAssets;
             crate::common::TreeSelectVo,
             // ==================== 通用接口 ====================
             crate::handler::common_handler::CommonUploadResult,
+            crate::handler::upload_chunk_handler::ChunkInitDto,
+            crate::handler::upload_chunk_handler::ChunkInitVo,
+            crate::handler::upload_chunk_handler::ChunkProgressVo,
+            crate::handler::upload_chunk_handler::ChunkCompleteDto,
             // 全局搜索
             crate::service::global_search_service::GlobalSearchItem,
             // ==================== 个人访问令牌（PAT） ====================
@@ -837,6 +846,13 @@ struct SwaggerAssets;
             crate::ai::handler::AiChatDto,
             crate::ai::handler::AiHistoryPageDto,
             crate::ai::handler::AiReplayDto,
+            crate::ai::handler::AiChatVo,
+            crate::ai::handler::AiReplayVo,
+            crate::ai::handler::AiHistoryPageVo,
+            crate::ai::handler::AiDeletedVo,
+            crate::ai::handler::AiTableSchemaVo,
+            crate::ai::handler::AiTableColumnVo,
+            crate::ai::provider::TokenUsage,
             crate::ai::config_service::AiConfigMaskedVo,
             crate::ai::config_service::AiConfigUpdateDto,
             crate::entity::sys_data_rule::Model,
@@ -846,6 +862,20 @@ struct SwaggerAssets;
             crate::service::upload_config_service::UploadConfigMaskedVo,
             crate::service::upload_config_service::UploadConfigUpdateDto,
             crate::handler::upload_config_handler::SwitchBackendDto,
+            crate::handler::upload_config_handler::SwitchBackendResultVo,
+            // ==================== b665：响应 VO 化（消除裸 Value 响应）====================
+            crate::common::response::NoData,
+            crate::common::response::ClearedVo,
+            crate::common::response::AffectedVo,
+            crate::common::response::CountVo,
+            crate::common::response::ReportedVo,
+            crate::common::response::EmptyVo,
+            crate::handler::monitor_online_handler::BatchLogoutResultVo,
+            crate::handler::monitor_online_handler::BatchLogoutItem,
+            crate::service::report_dataset_service::DatasetPreviewVo,
+            crate::handler::sso_handler::SsoConsentVo,
+            crate::handler::sys_oauth_handler::BindOAuthVo,
+            crate::handler::sys_web_hook_handler::WebHookLogCleanVo,
         ),
     ),
     tags(
@@ -1019,9 +1049,54 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
         "bearerAuth",
         Vec::<String>::new(),
     )]);
+    inject_permission_metadata(&mut doc);
     strip_export_pagination_params(&mut doc);
     openapi_ids::disambiguate_operation_ids(&mut doc);
     doc
+}
+
+/// 将 RBAC 路由权限表的元数据注入每个 OpenAPI Operation（b665）。
+///
+/// 单一事实源就是运行时权限中间件消费的 [`crate::middleware::permission::get_required_perm`]
+/// 与仅登录白名单 [`crate::middleware::permission::is_login_only_path`]；
+/// `x-stepby-platform-only` 复用 [`crate::common::tenant::is_platform_only_perm`]，
+/// 不在文档侧另维护一份权限/平台归属表。这样 Swagger 消费者看到的就是服务端实际执行的授权口径。
+fn inject_permission_metadata(doc: &mut UtoipaOpenApi) {
+    use crate::common::tenant::is_platform_only_perm;
+    use crate::middleware::permission::{get_required_perm, is_login_only_path};
+
+    for (path, item) in doc.paths.paths.iter_mut() {
+        let operations = [
+            ("GET", item.get.as_mut()),
+            ("POST", item.post.as_mut()),
+            ("PUT", item.put.as_mut()),
+            ("DELETE", item.delete.as_mut()),
+            ("PATCH", item.patch.as_mut()),
+            ("HEAD", item.head.as_mut()),
+            ("OPTIONS", item.options.as_mut()),
+            ("TRACE", item.trace.as_mut()),
+        ];
+        for (method, op) in operations {
+            let Some(op) = op else { continue };
+            if let Some(perm) = get_required_perm(method, path) {
+                let ext = op.extensions.get_or_insert_with(Default::default);
+                ext.insert(
+                    "x-stepby-perm".to_string(),
+                    serde_json::Value::String(perm.to_string()),
+                );
+                ext.insert(
+                    "x-stepby-platform-only".to_string(),
+                    serde_json::Value::Bool(is_platform_only_perm(perm)),
+                );
+            } else if is_login_only_path(method, path) {
+                let ext = op.extensions.get_or_insert_with(Default::default);
+                ext.insert(
+                    "x-stepby-auth".to_string(),
+                    serde_json::Value::String("login-only".to_string()),
+                );
+            }
+        }
+    }
 }
 
 /// 缓存的 OpenAPI JSON（首次访问时生成，后续直接返回）
@@ -1284,7 +1359,7 @@ mod tests {
             "/monitor/alert/{id}",
             "/monitor/alert",
             "/monitor/alert/changeEnabled",
-            "/monitor/alert/{ids}",
+            "/monitor/alert/{id}",
             "/monitor/alert/{id}/evaluate",
             "/monitor/alert/export",
             // monitor_observability_handler（链路追踪 b631）
@@ -1444,10 +1519,13 @@ mod tests {
             );
         }
         // b660 前基线 93 条无文档路径清零后，运行面非豁免 409 条全部入文档；
-        // 通配段按 OpenAPI 命名参数展开后规范内 path 数为 425（含 serve_upload）。
+        // 通配段按 OpenAPI 命名参数展开后规范内 path 数为 406（含 serve_upload）。
+        // b665 将 DELETE 批量路由注解占位符统一为运行时/权限表的单数形式（{id}/{datasetId} 等），
+        // 原先「同一路径的 GET 与 DELETE 拆成两个 path 项」的 19 个伪重复合并，故由 425 降为 406；
+        // 方法+路径组合仍为 487 条不得回退（见下方 exact 断言）。
         assert!(
-            doc.paths.paths.len() >= 425,
-            "OpenAPI 规范 path 数不得回退（b660 清零后应为 425，实际 {}）",
+            doc.paths.paths.len() >= 406,
+            "OpenAPI 规范 path 数不得回退（b665 占位符归一后应为 406，实际 {}）",
             doc.paths.paths.len()
         );
     }
@@ -1504,6 +1582,127 @@ mod tests {
     }
 
     /// b660：operationId 消歧后仍须全局唯一（OpenAPI 生成器与客户端 SDK 的硬要求）。
+    /// b665：OpenAPI Operation 必须携带与运行时同源的 RBAC/平台专属/仅登录元数据。
+    /// 断言不是只查一个样例——遍历规范里的全部 operation，逐条与 `get_required_perm` /
+    /// `is_login_only_path` 对账；同时反查权限表路由确实在文档中且带上了 perm，防止
+    /// "注入函数没被调用"或"采集面塌陷"导致恒绿。
+    #[test]
+    fn openapi_spec_injects_rbac_metadata_from_permission_source() {
+        use crate::common::tenant::is_platform_only_perm;
+        use crate::middleware::permission::{
+            PERM_ROUTE_TABLE, get_required_perm, is_login_only_path,
+        };
+
+        let doc = openapi_spec();
+        let mut checked_ops = 0usize;
+        let mut perm_ops = 0usize;
+        for (path, item) in &doc.paths.paths {
+            let ops = [
+                ("GET", item.get.as_ref()),
+                ("POST", item.post.as_ref()),
+                ("PUT", item.put.as_ref()),
+                ("DELETE", item.delete.as_ref()),
+                ("PATCH", item.patch.as_ref()),
+                ("HEAD", item.head.as_ref()),
+                ("OPTIONS", item.options.as_ref()),
+                ("TRACE", item.trace.as_ref()),
+            ];
+            for (method, op) in ops {
+                let Some(op) = op else { continue };
+                checked_ops += 1;
+                match get_required_perm(method, path) {
+                    Some(perm) => {
+                        perm_ops += 1;
+                        let ext = op.extensions.as_ref().unwrap_or_else(|| {
+                            panic!("{method} {path} 缺少权限扩展（应含 {perm}）")
+                        });
+                        assert_eq!(
+                            ext.get("x-stepby-perm").and_then(|v| v.as_str()),
+                            Some(perm),
+                            "{method} {path} 的 x-stepby-perm 与运行时权限表不一致"
+                        );
+                        assert_eq!(
+                            ext.get("x-stepby-platform-only").and_then(|v| v.as_bool()),
+                            Some(is_platform_only_perm(perm)),
+                            "{method} {path} 的 x-stepby-platform-only 与单一事实源不一致"
+                        );
+                    }
+                    None if is_login_only_path(method, path) => {
+                        let ext = op.extensions.as_ref().unwrap_or_else(|| {
+                            panic!("{method} {path} 是仅登录路由，缺少 x-stepby-auth 标记")
+                        });
+                        assert_eq!(
+                            ext.get("x-stepby-auth").and_then(|v| v.as_str()),
+                            Some("login-only"),
+                            "{method} {path} 的 x-stepby-auth 标记错误"
+                        );
+                    }
+                    None => {}
+                }
+            }
+        }
+        assert!(
+            checked_ops >= 400,
+            "OpenAPI 操作采集面塌陷：仅 {checked_ops} 条"
+        );
+        assert!(
+            perm_ops >= 200,
+            "带 RBAC 权限的 OpenAPI 操作过少：{perm_ops} 条"
+        );
+
+        let user_export = doc
+            .paths
+            .paths
+            .get("/system/user/export")
+            .and_then(|item| item.post.as_ref())
+            .and_then(|op| op.extensions.as_ref())
+            .expect("POST /system/user/export 应带权限元数据");
+        assert_eq!(
+            user_export.get("x-stepby-perm").and_then(|v| v.as_str()),
+            Some("system:user:export")
+        );
+        let cache = doc
+            .paths
+            .paths
+            .get("/monitor/cache")
+            .and_then(|item| item.get.as_ref())
+            .and_then(|op| op.extensions.as_ref())
+            .expect("GET /monitor/cache 应带权限元数据");
+        assert_eq!(
+            cache
+                .get("x-stepby-platform-only")
+                .and_then(|v| v.as_bool()),
+            Some(true),
+            "monitor:cache 应标记为平台专属"
+        );
+
+        // 反向对账：权限表中的每条路由方法都必须在规范中有对应 operation 且带同一 perm。
+        for (method, path, perm) in PERM_ROUTE_TABLE {
+            let item =
+                doc.paths.paths.get(*path).unwrap_or_else(|| {
+                    panic!("权限表路由 {method} {path} 未出现在 OpenAPI 文档中")
+                });
+            let op = match *method {
+                "GET" => item.get.as_ref(),
+                "POST" => item.post.as_ref(),
+                "PUT" => item.put.as_ref(),
+                "DELETE" => item.delete.as_ref(),
+                "PATCH" => item.patch.as_ref(),
+                other => panic!("权限表出现未处理的方法 {other}"),
+            }
+            .unwrap_or_else(|| panic!("权限表路由 {method} {path} 缺少对应 operation"));
+            let ext = op
+                .extensions
+                .as_ref()
+                .unwrap_or_else(|| panic!("权限表路由 {method} {path} 缺少扩展"));
+            assert_eq!(
+                ext.get("x-stepby-perm").and_then(|v| v.as_str()),
+                Some(*perm),
+                "权限表路由 {method} {path} 的 perm 元数据不一致"
+            );
+        }
+    }
+
     #[test]
     fn openapi_spec_operation_ids_are_unique() {
         let doc = openapi_spec();
