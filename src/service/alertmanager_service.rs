@@ -33,7 +33,7 @@ use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::config::settings::{AlertmanagerStatusFilter, Settings};
+use crate::config::settings::{AlertmanagerRouteConfig, AlertmanagerStatusFilter, Settings};
 use crate::observability::metrics::MetricsRegistry;
 use crate::service::sys_alert_service::SysAlertService;
 use crate::service::sys_msg_service::{SendDto, SendLogPersistFailed, SysMsgService};
@@ -154,12 +154,12 @@ impl AlertmanagerService {
             self.metrics.record_alertmanager_event("rejected");
             return Err(AlertmanagerWebhookError::InvalidPayload(reason));
         }
-        let filter = match cfg.route_status_filter() {
-            Some(f) => f,
+        let routes = match cfg.effective_routes_with_filters() {
+            Some(routes) => routes,
             None => {
                 self.metrics.record_alertmanager_event("misconfigured");
                 tracing::error!(
-                    route_status = %cfg.route.status,
+                    routes = cfg.routes.len(),
                     "Alertmanager 路由 status 非法（启动校验被绕过），拒绝受理"
                 );
                 return Err(AlertmanagerWebhookError::Misconfigured);
@@ -173,25 +173,26 @@ impl AlertmanagerService {
             ignored: 0,
             queued: 0,
         };
-        // 路由目标按需解析一次并复用（同一批 payload 共享同一路由模板）
-        let mut resolved: Option<ResolvedRoute> = None;
+        // b663：多路由逐条首匹配，路由目标按路由下标按需解析一次并复用；
+        // 命中路由配置错误一律 fail-closed 503，不回落到后面的通配路由（避免静默改道）。
+        let mut resolved: Vec<Option<ResolvedRoute>> = (0..routes.len()).map(|_| None).collect();
 
         for alert in &payload.alerts {
-            if !route_matches(cfg, filter, &payload.receiver, alert) {
+            let Some(route_index) = matching_route_index(&routes, &payload.receiver, alert) else {
                 result.ignored += 1;
                 self.metrics.record_alertmanager_event("ignored");
                 continue;
-            }
-            if resolved.is_none() {
-                match self.resolve_route().await {
-                    Ok(r) => resolved = Some(r),
+            };
+            if resolved[route_index].is_none() {
+                match self.resolve_route(routes[route_index].0).await {
+                    Ok(r) => resolved[route_index] = Some(r),
                     Err(()) => {
                         self.metrics.record_alertmanager_event("misconfigured");
                         return Err(AlertmanagerWebhookError::Misconfigured);
                     }
                 }
             }
-            let Some(route) = resolved.as_ref() else {
+            let Some(route) = resolved[route_index].as_ref() else {
                 return Err(AlertmanagerWebhookError::Misconfigured);
             };
 
@@ -276,8 +277,7 @@ impl AlertmanagerService {
         Ok(result)
     }
 
-    async fn resolve_route(&self) -> Result<ResolvedRoute, ()> {
-        let route = &self.config.alertmanager.route;
+    async fn resolve_route(&self, route: &AlertmanagerRouteConfig) -> Result<ResolvedRoute, ()> {
         let (template, channel) = self
             .msg_service
             .resolve_send_targets(
@@ -378,26 +378,49 @@ pub fn validate_payload(
     Ok(())
 }
 
+/// b663：按声明顺序取首条命中路由（receiver/status/severity/alertname）。
+fn matching_route_index(
+    routes: &[(&AlertmanagerRouteConfig, AlertmanagerStatusFilter)],
+    receiver: &str,
+    alert: &AlertmanagerAlert,
+) -> Option<usize> {
+    routes
+        .iter()
+        .position(|(route, filter)| route_matches(route, *filter, receiver, alert))
+}
+
 fn route_matches(
-    cfg: &crate::config::settings::AlertmanagerConfig,
+    route: &AlertmanagerRouteConfig,
     filter: AlertmanagerStatusFilter,
     receiver: &str,
     alert: &AlertmanagerAlert,
 ) -> bool {
-    let route = &cfg.route;
     let receiver_ok = route.receiver.trim() == "*" || route.receiver.trim() == receiver.trim();
     if !receiver_ok || !filter.accepts(alert.status.as_str()) {
         return false;
     }
     let severity_filter = route.severity.trim();
-    if severity_filter == "*" {
-        return true;
+    if severity_filter != "*"
+        && !alert
+            .labels
+            .get("severity")
+            .map(|s| s.trim().eq_ignore_ascii_case(severity_filter))
+            .unwrap_or(false)
+    {
+        return false;
     }
-    alert
-        .labels
-        .get("severity")
-        .map(|s| s.trim().eq_ignore_ascii_case(severity_filter))
-        .unwrap_or(false)
+    let alertname_filter = route.alertname.trim();
+    if alertname_filter != "*" {
+        let alertname_ok = alert
+            .labels
+            .get("alertname")
+            .map(|s| s.trim() == alertname_filter)
+            .unwrap_or(false);
+        if !alertname_ok {
+            return false;
+        }
+    }
+    true
 }
 
 fn alert_fingerprint(alert: &AlertmanagerAlert) -> String {
@@ -506,6 +529,7 @@ fn template_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::settings::ALERTMANAGER_MAX_ROUTES;
     use crate::config::settings::{AlertmanagerConfig, AlertmanagerRouteConfig};
 
     fn alert(status: &str, labels: &[(&str, &str)]) -> AlertmanagerAlert {
@@ -557,46 +581,130 @@ mod tests {
     }
 
     #[test]
-    fn route_match_honors_receiver_status_and_severity() {
-        let mut cfg = AlertmanagerConfig {
-            route: AlertmanagerRouteConfig {
-                receiver: "ops".to_string(),
-                status: "firing".to_string(),
-                severity: "critical".to_string(),
-                channel_code: "site".to_string(),
-                template_code: "alertmanager_alert".to_string(),
-            },
-            ..AlertmanagerConfig::default()
+    fn route_match_honors_receiver_status_severity_and_alertname() {
+        let mut route = AlertmanagerRouteConfig {
+            receiver: "ops".to_string(),
+            status: "firing".to_string(),
+            severity: "critical".to_string(),
+            alertname: "HighErrorRate".to_string(),
+            channel_code: "site".to_string(),
+            template_code: "alertmanager_alert".to_string(),
         };
-        let filter = cfg.route_status_filter().unwrap();
-        let critical = alert("firing", &[("severity", "critical")]);
-        assert!(route_matches(&cfg, filter, "ops", &critical));
-        assert!(!route_matches(&cfg, filter, "other", &critical));
+        let filter = cfg_route_filter(&route);
+        let critical = alert(
+            "firing",
+            &[("severity", "critical"), ("alertname", "HighErrorRate")],
+        );
+        assert!(route_matches(&route, filter, "ops", &critical));
+        assert!(!route_matches(&route, filter, "other", &critical));
         assert!(!route_matches(
-            &cfg,
+            &route,
             filter,
             "ops",
-            &alert("resolved", &[("severity", "critical")])
+            &alert(
+                "firing",
+                &[("severity", "critical"), ("alertname", "OtherAlert")]
+            )
         ));
         assert!(!route_matches(
-            &cfg,
+            &route,
             filter,
             "ops",
-            &alert("firing", &[("severity", "warning")])
+            &alert(
+                "resolved",
+                &[("severity", "critical"), ("alertname", "HighErrorRate")]
+            )
+        ));
+        assert!(!route_matches(
+            &route,
+            filter,
+            "ops",
+            &alert(
+                "firing",
+                &[("severity", "warning"), ("alertname", "HighErrorRate")]
+            )
         ));
 
-        cfg.route.receiver = "*".to_string();
-        cfg.route.severity = "*".to_string();
-        cfg.route.status = "any".to_string();
-        let filter = cfg.route_status_filter().unwrap();
+        route.receiver = "*".to_string();
+        route.severity = "*".to_string();
+        route.alertname = "*".to_string();
+        route.status = "any".to_string();
+        let filter = cfg_route_filter(&route);
         assert!(route_matches(
-            &cfg,
+            &route,
             filter,
             "anything",
             &alert("resolved", &[])
         ));
-        cfg.route.status = "bogus".to_string();
-        assert!(cfg.route_status_filter().is_none());
+        route.status = "bogus".to_string();
+        assert!(AlertmanagerStatusFilter::parse(&route.status).is_none());
+    }
+
+    fn cfg_route_filter(route: &AlertmanagerRouteConfig) -> AlertmanagerStatusFilter {
+        AlertmanagerStatusFilter::parse(&route.status).unwrap()
+    }
+
+    #[test]
+    fn multi_route_first_match_and_legacy_fallback() {
+        let legacy = AlertmanagerRouteConfig {
+            receiver: "legacy".to_string(),
+            ..AlertmanagerRouteConfig::default()
+        };
+        let cfg = AlertmanagerConfig {
+            route: legacy,
+            ..AlertmanagerConfig::default()
+        };
+        assert_eq!(cfg.effective_routes().len(), 1);
+        assert_eq!(cfg.effective_routes()[0].receiver, "legacy");
+
+        let critical = AlertmanagerRouteConfig {
+            receiver: "ops".to_string(),
+            status: "firing".to_string(),
+            severity: "critical".to_string(),
+            alertname: "HighErrorRate".to_string(),
+            channel_code: "site".to_string(),
+            template_code: "alertmanager_alert".to_string(),
+        };
+        let fallback = AlertmanagerRouteConfig {
+            receiver: "*".to_string(),
+            status: "any".to_string(),
+            severity: "*".to_string(),
+            alertname: "*".to_string(),
+            channel_code: "site".to_string(),
+            template_code: "alertmanager_recovered".to_string(),
+        };
+        let cfg = AlertmanagerConfig {
+            routes: vec![critical.clone(), fallback.clone()],
+            ..AlertmanagerConfig::default()
+        };
+        let routes = cfg.effective_routes_with_filters().unwrap();
+        assert_eq!(routes.len(), 2, "routes 非空时忽略单条 legacy route");
+        let high = alert(
+            "firing",
+            &[("severity", "critical"), ("alertname", "HighErrorRate")],
+        );
+        assert_eq!(matching_route_index(&routes, "ops", &high), Some(0));
+        let other = alert(
+            "firing",
+            &[("severity", "warning"), ("alertname", "DiskFull")],
+        );
+        assert_eq!(matching_route_index(&routes, "any", &other), Some(1));
+
+        let no_catch_all = AlertmanagerConfig {
+            routes: vec![critical],
+            ..AlertmanagerConfig::default()
+        };
+        let routes = no_catch_all.effective_routes_with_filters().unwrap();
+        assert_eq!(matching_route_index(&routes, "ops", &other), None);
+
+        let mut broken = fallback;
+        broken.status = "oops".to_string();
+        let bad = AlertmanagerConfig {
+            routes: vec![broken],
+            ..AlertmanagerConfig::default()
+        };
+        assert!(bad.effective_routes_with_filters().is_none());
+        assert!(bad.route_status_filter().is_none());
     }
 
     #[test]
@@ -643,5 +751,21 @@ mod tests {
         assert!(cfg.validate_self().is_ok(), "0 表示显式关闭去重");
         cfg.route.status = "unknown".to_string();
         assert!(cfg.validate_self().is_err());
+        cfg.route.status = "any".to_string();
+        cfg.routes = vec![
+            AlertmanagerRouteConfig {
+                status: "bad".to_string(),
+                ..AlertmanagerRouteConfig::default()
+            };
+            1
+        ];
+        assert!(cfg.validate_self().is_err());
+        cfg.routes = vec![AlertmanagerRouteConfig::default(); ALERTMANAGER_MAX_ROUTES + 1];
+        assert!(cfg.validate_self().is_err());
+        cfg.routes = vec![AlertmanagerRouteConfig::default()];
+        assert!(
+            cfg.validate_self().is_ok(),
+            "routes 非空时只校验生效路由，忽略 legacy route"
+        );
     }
 }

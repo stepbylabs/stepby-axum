@@ -3016,11 +3016,14 @@ pub const ALERTMANAGER_DEFAULT_MAX_ALERTS: usize = 200;
 pub const ALERTMANAGER_MAX_ALERTS_LIMIT: usize = 1000;
 pub const ALERTMANAGER_DEFAULT_DEDUP_TTL_SECS: u64 = 300;
 pub const ALERTMANAGER_MAX_DEDUP_TTL_SECS: u64 = 86_400;
+/// b663：多路由规则数量硬上限（防配置膨胀与逐告警 O(routes) 线性扫描失控）。
+pub const ALERTMANAGER_MAX_ROUTES: usize = 32;
 
-/// b662：Alertmanager 入站 webhook 的路由模板。
+/// b662/b663：Alertmanager 入站 webhook 的单条路由模板。
 ///
-/// 单条规则按 `receiver`（精确或 `*`）+ `status`（`firing|resolved|any`）+
-/// `severity`（标签精确或 `*`）匹配，命中后复用平台既有消息模板/渠道投递。
+/// 规则按 `receiver`（精确或 `*`）+ `status`（`firing|resolved|any`）+
+/// `severity`（标签精确忽略大小写或 `*`）+ `alertname`（`alertname` 标签精确或 `*`）
+/// 匹配，命中后复用平台既有消息模板/渠道投递。
 #[derive(Clone, Debug, Deserialize)]
 pub struct AlertmanagerRouteConfig {
     #[serde(default = "default_alertmanager_receiver")]
@@ -3029,6 +3032,8 @@ pub struct AlertmanagerRouteConfig {
     pub status: String,
     #[serde(default = "default_alertmanager_severity")]
     pub severity: String,
+    #[serde(default = "default_alertmanager_alertname")]
+    pub alertname: String,
     #[serde(default = "default_alertmanager_channel_code")]
     pub channel_code: String,
     #[serde(default = "default_alertmanager_template_code")]
@@ -3044,6 +3049,9 @@ fn default_alertmanager_status() -> String {
 fn default_alertmanager_severity() -> String {
     "*".to_string()
 }
+fn default_alertmanager_alertname() -> String {
+    "*".to_string()
+}
 fn default_alertmanager_channel_code() -> String {
     "site".to_string()
 }
@@ -3057,16 +3065,18 @@ impl Default for AlertmanagerRouteConfig {
             receiver: default_alertmanager_receiver(),
             status: default_alertmanager_status(),
             severity: default_alertmanager_severity(),
+            alertname: default_alertmanager_alertname(),
             channel_code: default_alertmanager_channel_code(),
             template_code: default_alertmanager_template_code(),
         }
     }
 }
 
-/// b662：Prometheus Alertmanager 入站 receiver 配置（`[alertmanager]` 段）。
+/// b662/b663：Prometheus Alertmanager 入站 receiver 配置（`[alertmanager]` 段）。
 ///
 /// 默认 `enabled = false`（关闭态即安全态，端点直接 404 不暴露存在性）。
 /// 开启时 `ALERTMANAGER_BEARER_TOKEN`（≥32 字节）为必填；凭据刻意不写配置文件模板。
+/// 多路由：`routes` 非空时按声明顺序取首条命中（忽略 `route`）；为空时回落到单条 `route`。
 #[derive(Clone, Deserialize)]
 pub struct AlertmanagerConfig {
     #[serde(default)]
@@ -3079,6 +3089,9 @@ pub struct AlertmanagerConfig {
     pub dedup_ttl_secs: u64,
     #[serde(default)]
     pub route: AlertmanagerRouteConfig,
+    /// b663：有序多路由规则（`[[alertmanager.routes]]` 或内联数组；首条命中）。
+    #[serde(default)]
+    pub routes: Vec<AlertmanagerRouteConfig>,
 }
 
 impl Default for AlertmanagerConfig {
@@ -3089,6 +3102,7 @@ impl Default for AlertmanagerConfig {
             max_alerts: default_alertmanager_max_alerts(),
             dedup_ttl_secs: default_alertmanager_dedup_ttl_secs(),
             route: AlertmanagerRouteConfig::default(),
+            routes: Vec::new(),
         }
     }
 }
@@ -3101,9 +3115,56 @@ fn default_alertmanager_dedup_ttl_secs() -> u64 {
 }
 
 impl AlertmanagerConfig {
-    /// 解析路由状态档位。返回 `None` 表示配置拼错（运行期按 503 拒绝，启动期拒启）。
+    /// b663：生效路由列表（`routes` 非空时按声明顺序；否则回落到单条 `route`）。
+    pub fn effective_routes(&self) -> Vec<&AlertmanagerRouteConfig> {
+        if self.routes.is_empty() {
+            vec![&self.route]
+        } else {
+            self.routes.iter().collect()
+        }
+    }
+
+    /// b663：生效路由及其已解析状态档位；任一路由 status 拼错返回 `None`
+    /// （运行期按 503 拒绝，启动期 `validate_self` 拒启）。
+    pub fn effective_routes_with_filters(
+        &self,
+    ) -> Option<Vec<(&AlertmanagerRouteConfig, AlertmanagerStatusFilter)>> {
+        let mut out = Vec::new();
+        for route in self.effective_routes() {
+            out.push((route, AlertmanagerStatusFilter::parse(&route.status)?));
+        }
+        Some(out)
+    }
+
+    /// 兼容保留：返回生效路由列表中第一条的 status 档位。
     pub fn route_status_filter(&self) -> Option<AlertmanagerStatusFilter> {
-        AlertmanagerStatusFilter::parse(&self.route.status)
+        let route = self.effective_routes().into_iter().next()?;
+        AlertmanagerStatusFilter::parse(&route.status)
+    }
+
+    fn validate_route(label: &str, route: &AlertmanagerRouteConfig) -> anyhow::Result<()> {
+        if route.receiver.trim().is_empty() || route.receiver.chars().count() > 128 {
+            anyhow::bail!("{label}.receiver 必须非空且不超过 128 字符（或 \"*\"）");
+        }
+        if AlertmanagerStatusFilter::parse(&route.status).is_none() {
+            anyhow::bail!(
+                "{label}.status 只能为 firing|resolved|any（当前 {:?}）",
+                route.status
+            );
+        }
+        if route.severity.trim().is_empty() || route.severity.chars().count() > 64 {
+            anyhow::bail!("{label}.severity 必须非空且不超过 64 字符（或 \"*\"）");
+        }
+        if route.alertname.trim().is_empty() || route.alertname.chars().count() > 128 {
+            anyhow::bail!("{label}.alertname 必须非空且不超过 128 字符（或 \"*\"）");
+        }
+        if route.channel_code.trim().is_empty() || route.channel_code.chars().count() > 64 {
+            anyhow::bail!("{label}.channel_code 必须非空且不超过 64 字符");
+        }
+        if route.template_code.trim().is_empty() || route.template_code.chars().count() > 64 {
+            anyhow::bail!("{label}.template_code 必须非空且不超过 64 字符");
+        }
+        Ok(())
     }
 
     /// 开启态配置自洽校验（fail-closed：配错直接拒绝启动，不留"开了但收不了告警"的假入口）。
@@ -3137,24 +3198,19 @@ impl AlertmanagerConfig {
                 self.dedup_ttl_secs
             );
         }
-        let route = &self.route;
-        if route.receiver.trim().is_empty() || route.receiver.chars().count() > 128 {
-            anyhow::bail!("alertmanager.route.receiver 必须非空且不超过 128 字符（或 \"*\"）");
-        }
-        if AlertmanagerStatusFilter::parse(&route.status).is_none() {
+        if self.routes.len() > ALERTMANAGER_MAX_ROUTES {
             anyhow::bail!(
-                "alertmanager.route.status 只能为 firing|resolved|any（当前 {:?}）",
-                route.status
+                "alertmanager.routes 数量不得超过 {} 条（当前 {}）",
+                ALERTMANAGER_MAX_ROUTES,
+                self.routes.len()
             );
         }
-        if route.severity.trim().is_empty() || route.severity.chars().count() > 64 {
-            anyhow::bail!("alertmanager.route.severity 必须非空且不超过 64 字符（或 \"*\"）");
-        }
-        if route.channel_code.trim().is_empty() || route.channel_code.chars().count() > 64 {
-            anyhow::bail!("alertmanager.route.channel_code 必须非空且不超过 64 字符");
-        }
-        if route.template_code.trim().is_empty() || route.template_code.chars().count() > 64 {
-            anyhow::bail!("alertmanager.route.template_code 必须非空且不超过 64 字符");
+        if self.routes.is_empty() {
+            Self::validate_route("alertmanager.route", &self.route)?;
+        } else {
+            for (i, route) in self.routes.iter().enumerate() {
+                Self::validate_route(&format!("alertmanager.routes[{i}]"), route)?;
+            }
         }
         Ok(())
     }
@@ -3168,6 +3224,7 @@ impl fmt::Debug for AlertmanagerConfig {
             .field("max_alerts", &self.max_alerts)
             .field("dedup_ttl_secs", &self.dedup_ttl_secs)
             .field("route", &self.route)
+            .field("routes", &self.routes)
             .finish()
     }
 }
@@ -5327,6 +5384,75 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// b663：多路由配置支持 TOML `[[alertmanager.routes]]` 数组表（缺省字段走默认值），
+    /// 开启态校验逐条路由且限制上限；`routes` 为空时回落到单条 legacy `route`。
+    #[test]
+    fn alertmanager_multi_routes_parse_validate_and_fallback() {
+        let token = "x".repeat(32);
+        let cfg: AlertmanagerConfig = toml::from_str(&format!(
+            r#"
+enabled = true
+bearer_token = "{token}"
+max_alerts = 10
+dedup_ttl_secs = 60
+[[routes]]
+receiver = "ops"
+status = "firing"
+severity = "critical"
+alertname = "HighErrorRate"
+template_code = "alertmanager_alert"
+[[routes]]
+receiver = "*"
+status = "resolved"
+severity = "*"
+channel_code = "site"
+template_code = "alertmanager_recovered"
+"#
+        ))
+        .expect("TOML 多路由数组必须可反序列化");
+        assert_eq!(cfg.routes.len(), 2);
+        assert_eq!(cfg.routes[0].channel_code, "site", "省略字段用默认渠道");
+        assert_eq!(cfg.routes[0].alertname, "HighErrorRate");
+        assert_eq!(cfg.routes[1].alertname, "*", "省略 alertname 默认通配");
+        assert!(cfg.validate_self().is_ok());
+        assert_eq!(cfg.effective_routes().len(), 2);
+
+        let mut bad_status = cfg.clone();
+        bad_status.routes[1].status = "pending".to_string();
+        let err = bad_status.validate_self().unwrap_err().to_string();
+        assert!(err.contains("alertmanager.routes[1].status"), "{err}");
+        assert!(bad_status.effective_routes_with_filters().is_none());
+
+        let mut bad_alertname = cfg.clone();
+        bad_alertname.routes[0].alertname = " ".to_string();
+        assert!(bad_alertname.validate_self().is_err());
+
+        let mut too_many = cfg.clone();
+        too_many.routes = vec![AlertmanagerRouteConfig::default(); ALERTMANAGER_MAX_ROUTES + 1];
+        let err = too_many.validate_self().unwrap_err().to_string();
+        assert!(err.contains("routes 数量不得超过"), "{err}");
+
+        // routes 为空 ⇒ legacy route 生效；即使 routes 非空时 legacy 内容非法，也不阻断（未被消费）
+        let mut legacy = AlertmanagerConfig {
+            enabled: true,
+            bearer_token: token,
+            ..AlertmanagerConfig::default()
+        };
+        assert_eq!(legacy.effective_routes().len(), 1);
+        legacy.route.status = "bogus".to_string();
+        assert!(legacy.validate_self().is_err());
+        legacy.routes = vec![AlertmanagerRouteConfig::default()];
+        assert!(
+            legacy.validate_self().is_ok(),
+            "routes 非空时忽略 legacy route，不校验未消费配置"
+        );
+        assert_eq!(legacy.effective_routes().len(), 1);
+        assert_eq!(
+            legacy.effective_routes()[0].template_code,
+            "alertmanager_alert"
+        );
+    }
 
     /// b434：`[recycle]` 自动彻底删除的默认值必须是「关」。
     ///

@@ -1112,6 +1112,8 @@ pub(crate) async fn ensure_job_log_duration_column(db: &DatabaseConnection) -> a
 ///   与 site 渠道同样走 SysMsgService 统一投递内核）。
 /// - `alertmanager_alert`（b662）：Prometheus Alertmanager 入站 receiver 告警通知模板
 ///   （默认 site 渠道，可按路由覆写 channel_code；所有变量由 receiver 侧 html_escape 后注入）。
+/// - `alertmanager_recovered`（b663）：多路由恢复通知模板（与 `alertmanager_alert` 同为
+///   site 渠道，配合路由模板按 firing/resolved 分别投递）。
 ///
 /// 表不存在（极旧存量库）时跳过；与代码侧"模板缺失回落内置默认"双保险。
 pub(crate) async fn ensure_msg_template_seeds(db: &DatabaseConnection) -> anyhow::Result<()> {
@@ -1169,6 +1171,14 @@ pub(crate) async fn ensure_msg_template_seeds(db: &DatabaseConnection) -> anyhow
             "Alertmanager 告警（receiver={{receiver}}）\n告警：{{alert_name}}\n状态：{{status_label}}\n级别：{{severity}}\n摘要：{{summary}}\n描述：{{description}}\n指纹：{{fingerprint}}\n开始：{{starts_at}}\n结束：{{ends_at}}",
             "b662 Alertmanager 入站 receiver 告警通知模板（默认 site，可按路由覆写 channel_code）",
         ),
+        (
+            "Alertmanager 告警恢复通知",
+            "alertmanager_recovered",
+            "site",
+            "[{{status_label}}] {{alert_name}} ({{severity}})",
+            "Alertmanager 恢复通知（receiver={{receiver}}）\n告警：{{alert_name}}\n状态：{{status_label}}\n级别：{{severity}}\n摘要：{{summary}}\n描述：{{description}}\n指纹：{{fingerprint}}\n开始：{{starts_at}}\n恢复：{{ends_at}}",
+            "b663 Alertmanager 多路由恢复通知模板（默认 site，可按路由覆写 channel_code）",
+        ),
     ];
     for (name, code, channel, subject, content, remark) in seeds {
         flow_insert(
@@ -1181,7 +1191,7 @@ pub(crate) async fn ensure_msg_template_seeds(db: &DatabaseConnection) -> anyhow
         .await?;
     }
     tracing::info!(
-        "平台默认消息模板 seed 完成（notice_email / report_push / export_sub_notify / alertmanager_alert + email 渠道，G-16/b643/b662）"
+        "平台默认消息模板 seed 完成（notice_email / report_push / export_sub_notify / alertmanager_alert / alertmanager_recovered + email 渠道，G-16/b643/b662/b663）"
     );
     Ok(())
 }
