@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use utoipa::ToSchema;
 
 use crate::ai::FEATURE_AI_COPILOT;
 use crate::ai::config_service;
@@ -22,7 +23,7 @@ use crate::middleware::auth::Operator;
 use crate::state::AppState;
 use crate::tr;
 
-#[derive(Debug, Deserialize, garde::Validate)]
+#[derive(Debug, Deserialize, garde::Validate, ToSchema)]
 pub struct AiChatDto {
     /// 自然语言问题（≤500 字）
     #[garde(length(chars, min = 1, max = 500))]
@@ -54,6 +55,19 @@ fn admit_inference(state: &AppState) -> Result<crate::ai::gate::InferencePermit,
 }
 
 /// POST /ai/chat —— 自然语言问数据
+#[utoipa::path(
+    post,
+    path = "/ai/chat",
+    request_body = AiChatDto,
+    responses(
+        (status = 200, description = "问数结果（含 rows/rowCount/tokenUsage 的 JSON 响应体）", body = serde_json::Value),
+        (status = 400, description = "问题为空或超长"),
+        (status = 403, description = "AI 未启用、租户能力位关闭或 PAT 会话被拒"),
+        (status = 429, description = "推理并发闸已满（Retry-After 给出重试秒数）"),
+        (status = 500, description = "服务器错误"),
+    ),
+    tag = "ai"
+)]
 pub async fn chat(
     State(state): State<Arc<AppState>>,
     operator: Operator,
@@ -166,6 +180,16 @@ pub async fn chat(
 }
 
 /// GET /ai/tables —— 白名单表 schema（供前端展示"可查询范围"）
+#[utoipa::path(
+    get,
+    path = "/ai/tables",
+    responses(
+        (status = 200, description = "白名单表与列结构", body = AjaxResult<serde_json::Value>),
+        (status = 403, description = "AI 未启用或 PAT 会话被拒"),
+        (status = 500, description = "服务器错误"),
+    ),
+    tag = "ai"
+)]
 pub async fn tables(
     State(state): State<Arc<AppState>>,
     operator: Operator,
@@ -207,6 +231,16 @@ fn ensure_platform(operator: &Operator) -> Result<(), AppError> {
 }
 
 /// GET /system/aiConfig —— 读有效配置（api_key 掩码回显，永不返回明文）
+#[utoipa::path(
+    get,
+    path = "/system/aiConfig",
+    responses(
+        (status = 200, description = "AI 有效配置（api_key 掩码回显）", body = AjaxResult<config_service::AiConfigMaskedVo>),
+        (status = 403, description = "仅平台租户可访问"),
+        (status = 500, description = "服务器错误"),
+    ),
+    tag = "ai"
+)]
 pub async fn get_config(
     State(state): State<Arc<AppState>>,
     operator: Operator,
@@ -217,6 +251,18 @@ pub async fn get_config(
 
 /// PUT /system/aiConfig —— 更新配置（api_key 传空保留原值；SSRF 校验 base_url；
 /// 写后 refreshCache 热生效）
+#[utoipa::path(
+    put,
+    path = "/system/aiConfig",
+    request_body = config_service::AiConfigUpdateDto,
+    responses(
+        (status = 200, description = "更新成功", body = AjaxResult<serde_json::Value>),
+        (status = 400, description = "参数校验失败或 base_url 未通过 SSRF 校验"),
+        (status = 403, description = "仅平台租户可访问"),
+        (status = 500, description = "服务器错误"),
+    ),
+    tag = "ai"
+)]
 pub async fn update_config(
     State(state): State<Arc<AppState>>,
     operator: Operator,
@@ -237,6 +283,18 @@ pub async fn update_config(
 ///
 /// b341 立项：改造前该端点没有 body，只能测已存配置——管理员改完 base_url/model 点"测试"
 /// 拿到的是旧值结果（与 `upload_config` 的同类坑同一判据，那边已有 draft 通道）。
+#[utoipa::path(
+    post,
+    path = "/system/aiConfig/test",
+    request_body = config_service::AiConfigUpdateDto,
+    responses(
+        (status = 200, description = "连通性测试结果消息", body = AjaxResult<serde_json::Value>),
+        (status = 400, description = "参数校验失败"),
+        (status = 403, description = "仅平台租户可访问"),
+        (status = 500, description = "服务器错误"),
+    ),
+    tag = "ai"
+)]
 pub async fn test_config(
     State(state): State<Arc<AppState>>,
     operator: Operator,
@@ -252,7 +310,7 @@ pub async fn test_config(
 
 // ==================== AI-02：查询历史（§5.42） ====================
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AiHistoryPageDto {
     pub page: Option<u64>,
@@ -262,6 +320,20 @@ pub struct AiHistoryPageDto {
 }
 
 /// GET /system/ai/history —— 本人历史分页（ai:chat 自查）
+#[utoipa::path(
+    get,
+    path = "/system/ai/history",
+    params(
+        ("page" = Option<u64>, Query, description = "页码（默认 1）"),
+        ("size" = Option<u64>, Query, description = "每页条数（默认 20）"),
+    ),
+    responses(
+        (status = 200, description = "本人 AI 问数历史分页（data.items/data.total）", body = serde_json::Value),
+        (status = 401, description = "未授权"),
+        (status = 500, description = "服务器错误"),
+    ),
+    tag = "ai"
+)]
 pub async fn list_my_history(
     State(state): State<Arc<AppState>>,
     operator: Operator,
@@ -285,6 +357,21 @@ pub async fn list_my_history(
 }
 
 /// GET /system/ai/history/admin —— 管理/平台视图（monitor:aiHistory:list）
+#[utoipa::path(
+    get,
+    path = "/system/ai/history/admin",
+    params(
+        ("page" = Option<u64>, Query, description = "页码（默认 1）"),
+        ("size" = Option<u64>, Query, description = "每页条数（默认 20）"),
+        ("tenantFilter" = Option<i64>, Query, description = "租户筛选（仅平台租户有效，租户管理员强制本租户）"),
+    ),
+    responses(
+        (status = 200, description = "AI 问数历史分页（data.items/data.total）", body = serde_json::Value),
+        (status = 403, description = "无权访问或租户越权"),
+        (status = 500, description = "服务器错误"),
+    ),
+    tag = "ai"
+)]
 pub async fn list_admin_history(
     State(state): State<Arc<AppState>>,
     operator: Operator,
@@ -312,6 +399,19 @@ pub async fn list_admin_history(
 }
 
 /// GET /system/ai/history/admin/export —— AI 问数历史导出（Excel，monitor:aiHistory:list）
+#[utoipa::path(
+    get,
+    path = "/system/ai/history/admin/export",
+    params(
+        ("tenantFilter" = Option<i64>, Query, description = "租户筛选（仅平台租户有效，租户管理员强制本租户）"),
+    ),
+    responses(
+        (status = 200, description = "AI 问数历史 Excel 文件流", content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        (status = 403, description = "无权访问或租户越权"),
+        (status = 500, description = "服务器错误"),
+    ),
+    tag = "ai"
+)]
 pub async fn export_admin_history(
     State(state): State<Arc<AppState>>,
     operator: Operator,
@@ -450,6 +550,17 @@ pub async fn export_admin_history(
 }
 
 /// DELETE /system/ai/history/{id} —— 删除本人历史（横向越权防护在 service 层）
+#[utoipa::path(
+    delete,
+    path = "/system/ai/history/{id}",
+    params(("id" = i64, Path, description = "AI 历史记录 ID")),
+    responses(
+        (status = 200, description = "删除结果（data.deleted 为是否实际删除；不存在或非本人记录返回 false，不泄露归属）", body = serde_json::Value),
+        (status = 401, description = "未授权"),
+        (status = 500, description = "服务器错误"),
+    ),
+    tag = "ai"
+)]
 pub async fn remove_my_history(
     State(state): State<Arc<AppState>>,
     operator: Operator,
@@ -477,13 +588,26 @@ pub async fn remove_my_history(
 /// 少了这一行时**重放按钮必然 400 `error.common.parse_failed`**——b85 实测本仓 48 个
 /// `ValidatedJson/Query` DTO 里只有这一处漏了，所以它是漏网而非另一种约定。
 /// 由 `api_contract_guard::dto_wire_shape_hits` 常驻钉住（含"这个 DTO 必须在采集面里"的真实文件正控）。
-#[derive(Debug, Deserialize, garde::Validate)]
+#[derive(Debug, Deserialize, garde::Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AiReplayDto {
     #[garde(range(min = 1))]
     pub history_id: i64,
 }
 
+#[utoipa::path(
+    post,
+    path = "/ai/replay",
+    request_body = AiReplayDto,
+    responses(
+        (status = 200, description = "重放结果（含 rows/rowCount/tokenUsage 的 JSON 响应体）", body = serde_json::Value),
+        (status = 400, description = "historyId 非法、历史不存在/非本人或历史 SQL 未通过白名单/安全校验"),
+        (status = 403, description = "AI 未启用、租户能力位关闭或 PAT 会话被拒"),
+        (status = 429, description = "推理并发闸已满（Retry-After 给出重试秒数）"),
+        (status = 500, description = "服务器错误"),
+    ),
+    tag = "ai"
+)]
 pub async fn replay(
     State(state): State<Arc<AppState>>,
     operator: Operator,

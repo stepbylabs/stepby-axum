@@ -15,11 +15,12 @@ use axum::extract::{Path, Query, State};
 use serde::Deserialize;
 use serde::Serialize;
 use std::sync::Arc;
+use utoipa::ToSchema;
 
 /// `POST /system/dataRule` 成功体（保存后的规则主键）
 ///
 /// 前端 `main.mjs` F101 与页面本身都按 `data.ruleId` 取值，字段名不得改。
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DataRuleSavedVo {
     pub rule_id: i64,
@@ -32,6 +33,20 @@ pub struct DataRuleListQuery {
 }
 
 /// GET /system/dataRule/list
+#[utoipa::path(
+    get,
+    path = "/system/dataRule/list",
+    params(
+        ("page" = Option<u64>, Query, description = "页码（默认 1）"),
+        ("size" = Option<u64>, Query, description = "每页条数（默认 20）"),
+    ),
+    responses(
+        (status = 200, description = "数据权限规则分页列表（含已绑定角色集）", body = TableDataInfo<DataRuleVo>),
+        (status = 401, description = "未授权"),
+        (status = 500, description = "服务器错误"),
+    ),
+    tag = "system-data-rule"
+)]
 pub async fn list(
     State(state): State<Arc<AppState>>,
     operator: Operator,
@@ -54,6 +69,18 @@ pub async fn list(
 /// 响应契约（C.8）：走 `AjaxResult` 统一出口（`code` + i18n `msg` + `data`），
 /// 不再手搓 `{"code":200,"msg":"ok"}`——手搓体绕过 i18n、绕过 trace_id、
 /// 也让"错误契约静态守卫"看不见这一族端点（b74 §一.5）。
+#[utoipa::path(
+    post,
+    path = "/system/dataRule",
+    request_body = DataRuleDto,
+    responses(
+        (status = 200, description = "保存成功（data.ruleId 为规则主键）", body = AjaxResult<DataRuleSavedVo>),
+        (status = 400, description = "规则名校验失败、角色数量超限或表/列名不在白名单"),
+        (status = 401, description = "未授权"),
+        (status = 500, description = "服务器错误"),
+    ),
+    tag = "system-data-rule"
+)]
 pub async fn save(
     State(state): State<Arc<AppState>>,
     operator: Operator,
@@ -75,6 +102,20 @@ pub async fn save(
 ///
 /// **路径 id 为准**：body 里的 `ruleId` 一概覆盖为路径值，避免"路径写 A、body 写 B"
 /// 的越权歧义（服务层再按该 id 做存在性与租户归属校验）。
+#[utoipa::path(
+    put,
+    path = "/system/dataRule/{id}",
+    params(("id" = i64, Path, description = "数据权限规则 ID")),
+    request_body = DataRuleDto,
+    responses(
+        (status = 200, description = "更新成功（data.ruleId 为规则主键）", body = AjaxResult<DataRuleSavedVo>),
+        (status = 400, description = "参数非法或规则不存在"),
+        (status = 401, description = "未授权"),
+        (status = 403, description = "租户越权"),
+        (status = 500, description = "服务器错误"),
+    ),
+    tag = "system-data-rule"
+)]
 pub async fn update(
     State(state): State<Arc<AppState>>,
     operator: Operator,
@@ -90,6 +131,19 @@ pub async fn update(
 }
 
 /// DELETE /system/dataRule/{id}
+#[utoipa::path(
+    delete,
+    path = "/system/dataRule/{id}",
+    params(("id" = i64, Path, description = "数据权限规则 ID")),
+    responses(
+        (status = 200, description = "删除成功", body = AjaxResult<serde_json::Value>),
+        (status = 400, description = "规则不存在"),
+        (status = 401, description = "未授权"),
+        (status = 403, description = "租户越权"),
+        (status = 500, description = "服务器错误"),
+    ),
+    tag = "system-data-rule"
+)]
 pub async fn remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,

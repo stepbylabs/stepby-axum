@@ -13,6 +13,7 @@
 use serde::Serialize;
 use std::sync::Arc;
 use ts_rs::TS;
+use utoipa::ToSchema;
 
 use crate::common::ServiceError;
 use crate::common::i18n::pick_owned;
@@ -36,7 +37,7 @@ pub struct AiConfigService {
 }
 
 /// 管理页回显 VO（api_key 掩码，永不回显明文）
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, TS, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct AiConfigMaskedVo {
@@ -50,7 +51,7 @@ pub struct AiConfigMaskedVo {
 }
 
 /// 管理页更新入参（api_key 为 None/空串 = 保留原值）
-#[derive(Debug, Clone, serde::Deserialize, garde::Validate)]
+#[derive(Debug, Clone, serde::Deserialize, garde::Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AiConfigUpdateDto {
     #[garde(skip)]

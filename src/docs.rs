@@ -469,6 +469,142 @@ struct SwaggerAssets;
         crate::handler::sys_pat_handler::revoke_ak,
         // AK/SK 开放 API（签名保护，见 middleware/ak_sign.rs）
         crate::middleware::ak_sign::open_profile,
+        // ==================== b660：OpenAPI 历史欠账全部补全（93 条无文档路径 / 113 个 handler） ====================
+        // AI 问数、配置与历史（10）
+        crate::ai::handler::chat,
+        crate::ai::handler::tables,
+        crate::ai::handler::get_config,
+        crate::ai::handler::update_config,
+        crate::ai::handler::test_config,
+        crate::ai::handler::list_my_history,
+        crate::ai::handler::list_admin_history,
+        crate::ai::handler::export_admin_history,
+        crate::ai::handler::remove_my_history,
+        crate::ai::handler::replay,
+        // 数据权限规则（4）
+        crate::handler::data_rule_handler::list,
+        crate::handler::data_rule_handler::save,
+        crate::handler::data_rule_handler::update,
+        crate::handler::data_rule_handler::remove,
+        // OSS 存储配置（4）
+        crate::handler::upload_config_handler::get_config,
+        crate::handler::upload_config_handler::update_config,
+        crate::handler::upload_config_handler::test_config,
+        crate::handler::upload_config_handler::switch_backend,
+        // 仪表盘统计（2）
+        crate::handler::common_handler::dashboard_stats,
+        crate::handler::common_handler::user_stats,
+        // 流程定义与流程任务（8）
+        crate::handler::flow_definition_handler::definition_list,
+        crate::handler::flow_definition_handler::definition_publish,
+        crate::handler::flow_definition_handler::definition_remove,
+        crate::handler::flow_definition_handler::definition_info,
+        crate::handler::flow_definition_handler::definition_add,
+        crate::handler::flow_definition_handler::definition_edit,
+        crate::handler::flow_handler::submit_graph,
+        crate::handler::flow_handler::countersign_del,
+        // IP 归属地（6）
+        crate::handler::ip_location_handler::status,
+        crate::handler::ip_location_handler::get_config,
+        crate::handler::ip_location_handler::save_config,
+        crate::handler::ip_location_handler::update_now,
+        crate::handler::ip_location_handler::reload,
+        crate::handler::ip_location_handler::reload_xdb,
+        // 缓存监控补充（2）
+        crate::handler::monitor_cache_handler::get_hot_keys,
+        crate::handler::monitor_cache_handler::get_prefix_stats,
+        // 可观测性（慢 SQL / 错误日志 / Redis，7）
+        crate::handler::monitor_observability_handler::slow_sql_list,
+        crate::handler::monitor_observability_handler::slow_sql_stats,
+        crate::handler::monitor_observability_handler::slow_sql_clear,
+        crate::handler::monitor_observability_handler::error_log_list,
+        crate::handler::monitor_observability_handler::error_log_stats,
+        crate::handler::monitor_observability_handler::error_log_clear,
+        crate::handler::monitor_observability_handler::redis_stats,
+        // 在线用户批量下线（1）
+        crate::handler::monitor_online_handler::batch_logout,
+        // 操作录制（14）
+        crate::handler::op_recording_handler::list,
+        crate::handler::op_recording_handler::import_script,
+        crate::handler::op_recording_handler::create,
+        crate::handler::op_recording_handler::update,
+        crate::handler::op_recording_handler::detail,
+        crate::handler::op_recording_handler::remove,
+        crate::handler::op_recording_handler::append_step,
+        crate::handler::op_recording_handler::clear_steps,
+        crate::handler::op_recording_handler::update_step,
+        crate::handler::op_recording_handler::remove_step,
+        crate::handler::op_recording_handler::export,
+        crate::handler::op_recording_handler::replay,
+        crate::handler::op_recording_handler::list_runs,
+        crate::handler::op_recording_handler::run_detail,
+        // 录制命令（5）
+        crate::handler::recording_command_handler::create,
+        crate::handler::recording_command_handler::update,
+        crate::handler::recording_command_handler::remove,
+        crate::handler::recording_command_handler::execute,
+        crate::handler::recording_command_handler::list,
+        // 报表数据集与看板（11）
+        crate::handler::report_dataset_handler::dataset_list,
+        crate::handler::report_dataset_handler::dataset_preview,
+        crate::handler::report_dataset_handler::dataset_remove,
+        crate::handler::report_dataset_handler::dataset_info,
+        crate::handler::report_dataset_handler::dataset_sql,
+        crate::handler::report_dataset_handler::dataset_add,
+        crate::handler::report_dataset_handler::dataset_edit,
+        crate::handler::report_dataset_handler::dashboard_list,
+        crate::handler::report_dataset_handler::dashboard_remove,
+        crate::handler::report_dataset_handler::dashboard_info,
+        crate::handler::report_dataset_handler::dashboard_save,
+        // 数据库备份与租户导出（8）
+        crate::handler::sys_backup_handler::list,
+        crate::handler::sys_backup_handler::get_info,
+        crate::handler::sys_backup_handler::remove,
+        crate::handler::sys_backup_handler::create,
+        crate::handler::sys_backup_handler::restore,
+        crate::handler::sys_backup_handler::download,
+        crate::handler::sys_backup_handler::export_tenant,
+        crate::handler::sys_backup_handler::self_export,
+        // 治理锁定键 / 任务日志统计 / 登录日志统计 / 操作日志归档（5）
+        crate::handler::sys_config_handler::governance_locked_keys,
+        crate::handler::sys_job_log_handler::stats,
+        crate::handler::sys_logininfor_handler::stats,
+        crate::handler::sys_oper_log_handler::archive_anchors,
+        crate::handler::sys_oper_log_handler::archive_download,
+        // 限流规则（6）
+        crate::handler::sys_rate_limit_handler::list,
+        crate::handler::sys_rate_limit_handler::export,
+        crate::handler::sys_rate_limit_handler::add,
+        crate::handler::sys_rate_limit_handler::edit,
+        crate::handler::sys_rate_limit_handler::get_info,
+        crate::handler::sys_rate_limit_handler::remove,
+        // 字段隐藏 / 角色选项 / 任务重放引用（3）
+        crate::handler::sys_role_field_perm_handler::get_field_hidden,
+        crate::handler::sys_role_handler::optionselect,
+        crate::handler::sys_task_handler::replay_ref,
+        // 租户导航（5）
+        crate::handler::sys_tenant_nav_handler::list,
+        crate::handler::sys_tenant_nav_handler::options,
+        crate::handler::sys_tenant_nav_handler::add,
+        crate::handler::sys_tenant_nav_handler::edit,
+        crate::handler::sys_tenant_nav_handler::remove,
+        // 租户管理（10）
+        crate::handler::sys_tenant_handler::list,
+        crate::handler::sys_tenant_handler::package_options,
+        crate::handler::sys_tenant_handler::set_package_features,
+        crate::handler::sys_tenant_handler::package_features,
+        crate::handler::sys_tenant_handler::add,
+        crate::handler::sys_tenant_handler::edit,
+        crate::handler::sys_tenant_handler::change_status,
+        crate::handler::sys_tenant_handler::restore,
+        crate::handler::sys_tenant_handler::remove,
+        crate::handler::sys_tenant_handler::get_info,
+        // WebHook 事件启停（1）
+        crate::handler::sys_webhook_event_handler::change_event_enabled,
+        // 代码生成表结构同步（1）
+        crate::handler::tool_gen_handler::synch_db,
+        // 上传文件预览（最后一个仅有注解但未导出的 handler，补齐后 480 声明 / 480 出口）
+        crate::handler::common_handler::serve_upload,
     ),
     components(
         schemas(
@@ -688,6 +824,19 @@ struct SwaggerAssets;
             // ==================== 可观测性链路追踪（b631）====================
             crate::observability::trace::TraceRecord,
             crate::observability::trace::TraceSpanRecord,
+            // ==================== b660：历史欠账补全的请求/响应类型 ====================
+            crate::ai::handler::AiChatDto,
+            crate::ai::handler::AiHistoryPageDto,
+            crate::ai::handler::AiReplayDto,
+            crate::ai::config_service::AiConfigMaskedVo,
+            crate::ai::config_service::AiConfigUpdateDto,
+            crate::entity::sys_data_rule::Model,
+            crate::service::data_rule_service::DataRuleDto,
+            crate::service::data_rule_service::DataRuleVo,
+            crate::handler::data_rule_handler::DataRuleSavedVo,
+            crate::service::upload_config_service::UploadConfigMaskedVo,
+            crate::service::upload_config_service::UploadConfigUpdateDto,
+            crate::handler::upload_config_handler::SwitchBackendDto,
         ),
     ),
     tags(
@@ -723,6 +872,27 @@ struct SwaggerAssets;
         (name = "scim", description = "SCIM 2.0 用户/组同步"),
         (name = "oauth", description = "第三方登录 / OAuth2"),
         (name = "sso", description = "单点登录 / OIDC Provider"),
+        (name = "ai", description = "AI 问数与配置管理"),
+        (name = "system-data-rule", description = "数据权限规则（结构化行级权限）"),
+        (name = "system-upload-config", description = "OSS 存储配置（平台专属）"),
+        (name = "dashboard", description = "工作台仪表盘统计"),
+        (name = "report", description = "报表看板"),
+        (name = "system-report", description = "配置化报表管理"),
+        (name = "tool-report-board", description = "报表看板设计工具"),
+        (name = "monitor-frontend-error", description = "前端错误上报与查询"),
+        (name = "system-audit-change", description = "审计变更记录"),
+        (name = "system-backup", description = "数据库备份与租户导出"),
+        (name = "system-ip-location", description = "IP 归属地配置与更新"),
+        (name = "system-msg", description = "站内消息与通知"),
+        (name = "system-rate-limit", description = "路由限流规则"),
+        (name = "system-recycle", description = "回收站与软删恢复"),
+        (name = "system-role-field-perm", description = "角色字段级权限"),
+        (name = "system-scim-group", description = "SCIM 组管理"),
+        (name = "system-task", description = "通用异步任务与重放"),
+        (name = "system-tenant", description = "租户与套餐能力管理"),
+        (name = "system-tenant-nav", description = "租户导航菜单管理"),
+        (name = "tool-recording", description = "操作录制回放"),
+        (name = "tool-recording-command", description = "录制命令模板与执行"),
     ),
 )]
 pub struct ApiDoc;
@@ -1010,9 +1180,9 @@ const SWAGGER_UI_HTML: &str = r#"<!DOCTYPE html>
 
 #[cfg(test)]
 mod tests {
-    use super::ApiDoc;
+    use super::{ApiDoc, openapi_spec};
     use utoipa::OpenApi;
-    use utoipa::openapi::path::PathItem;
+    use utoipa::openapi::path::{Operation, PathItem};
 
     /// PathItem 上是否存在至少一个 HTTP 操作（get/put/post/delete/patch/head/options/trace）
     fn has_operation(item: &PathItem) -> bool {
@@ -1131,6 +1301,221 @@ mod tests {
                 .get(path)
                 .unwrap_or_else(|| panic!("OpenAPI 文档缺少路径: {path}"));
             assert!(has_operation(item), "路径 {path} 未登记任何 HTTP 操作");
+        }
+    }
+
+    fn all_operations(item: &PathItem) -> Vec<&Operation> {
+        [
+            item.get.as_ref(),
+            item.put.as_ref(),
+            item.post.as_ref(),
+            item.delete.as_ref(),
+            item.patch.as_ref(),
+            item.head.as_ref(),
+            item.options.as_ref(),
+            item.trace.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// b660：93 条历史无文档路径（现全部导出）必须真实出现在运行时 OpenAPI 规范中，
+    /// 且每个方法都有对应操作（不只判路径存在）。
+    #[test]
+    fn b660_debt_paths_and_methods_are_documented() {
+        let doc = openapi_spec();
+        let expected: &[&str] = &[
+            "/ai/chat",
+            "/ai/replay",
+            "/ai/tables",
+            "/dashboard/stats",
+            "/dashboard/user-stats",
+            "/monitor/cache/hotKeys",
+            "/monitor/cache/prefixStats",
+            "/monitor/error-log/clear",
+            "/monitor/error-log/list",
+            "/monitor/error-log/stats",
+            "/monitor/jobLog/stats",
+            "/monitor/logininfor/stats",
+            "/monitor/online/batchLogout",
+            "/monitor/operlog/archive-anchors",
+            "/monitor/operlog/archive/{anchorId}",
+            "/monitor/redis/stats",
+            "/monitor/slow-sql/clear",
+            "/monitor/slow-sql/list",
+            "/monitor/slow-sql/stats",
+            "/report/dashboard",
+            "/report/dashboard/{dashboardId}",
+            "/report/dashboard/list",
+            "/report/dataset",
+            "/report/dataset/{datasetId}",
+            "/report/dataset/{datasetId}/sql",
+            "/report/dataset/list",
+            "/report/dataset/preview",
+            "/system/ai/history",
+            "/system/ai/history/{id}",
+            "/system/ai/history/admin",
+            "/system/ai/history/admin/export",
+            "/system/aiConfig",
+            "/system/aiConfig/test",
+            "/system/backup",
+            "/system/backup/{backupId}",
+            "/system/backup/download/{backupId}",
+            "/system/backup/list",
+            "/system/backup/restore/{backupId}",
+            "/system/backup/self-export",
+            "/system/backup/tenant-export/{tenantId}",
+            "/system/config/governance-locked",
+            "/system/dataRule",
+            "/system/dataRule/{id}",
+            "/system/dataRule/list",
+            "/system/flow/definition",
+            "/system/flow/definition/{flowId}",
+            "/system/flow/definition/list",
+            "/system/flow/definition/publish/{flowId}",
+            "/system/flow/graph/submit",
+            "/system/flow/task/{taskId}/countersign-del",
+            "/system/ipLocation/config",
+            "/system/ipLocation/reload",
+            "/system/ipLocation/reloadXdb",
+            "/system/ipLocation/status",
+            "/system/ipLocation/update",
+            "/system/rateLimit",
+            "/system/rateLimit/{id}",
+            "/system/rateLimit/export",
+            "/system/rateLimit/list",
+            "/system/role/optionselect",
+            "/system/task/{taskId}/replay-ref",
+            "/system/tenant",
+            "/system/tenant/{tenantId}",
+            "/system/tenant/changeStatus",
+            "/system/tenant/list",
+            "/system/tenant/menu",
+            "/system/tenant/menu/{l3Id}",
+            "/system/tenant/menu/list",
+            "/system/tenant/menu/options",
+            "/system/tenant/package/{packageId}/features",
+            "/system/tenant/package/features",
+            "/system/tenant/package/options",
+            "/system/tenant/restore/{tenantId}",
+            "/system/uploadConfig",
+            "/system/uploadConfig/switchBackend",
+            "/system/uploadConfig/test",
+            "/system/user/field-hidden",
+            "/system/webhook/event/{id}/enabled",
+            "/tool/gen/synchDb/{tableName}",
+            "/tool/recording",
+            "/tool/recording-command",
+            "/tool/recording-command/{commandId}",
+            "/tool/recording-command/{commandId}/execute",
+            "/tool/recording-command/list",
+            "/tool/recording/{recordingId}",
+            "/tool/recording/{recordingId}/export",
+            "/tool/recording/{recordingId}/replay",
+            "/tool/recording/{recordingId}/runs",
+            "/tool/recording/{recordingId}/runs/{runId}",
+            "/tool/recording/{recordingId}/steps",
+            "/tool/recording/{recordingId}/steps/{stepId}",
+            "/tool/recording/import",
+            "/tool/recording/list",
+        ];
+        for path in expected {
+            let item = doc
+                .paths
+                .paths
+                .get(*path)
+                .unwrap_or_else(|| panic!("OpenAPI 规范缺少既定路径: {path}"));
+            assert!(
+                !all_operations(item).is_empty(),
+                "路径 {path} 未登记任何 HTTP 操作"
+            );
+        }
+        // b660 前基线 93 条无文档路径清零后，运行面非豁免 409 条全部入文档；
+        // 通配段按 OpenAPI 命名参数展开后规范内 path 数为 425（含 serve_upload）。
+        assert!(
+            doc.paths.paths.len() >= 425,
+            "OpenAPI 规范 path 数不得回退（b660 清零后应为 425，实际 {}）",
+            doc.paths.paths.len()
+        );
+    }
+
+    /// b660：规范里任何 `$ref` 都必须能在 components.schemas 找到，避免 Swagger UI
+    /// 渲染时才暴露 missing schema（历史上仅导出部分 handler 时无人校验引用完整性）。
+    #[test]
+    fn openapi_spec_has_no_dangling_schema_refs() {
+        let doc = openapi_spec();
+        let value = serde_json::to_value(&doc).expect("OpenAPI 规范应可序列化");
+        let schemas = value
+            .get("components")
+            .and_then(|c| c.get("schemas"))
+            .and_then(|s| s.as_object())
+            .expect("OpenAPI 规范应包含 components.schemas");
+        let mut refs = Vec::new();
+        collect_refs(&value, &mut refs);
+        let mut dangling = Vec::new();
+        for r in refs {
+            let Some(name) = r.strip_prefix("#/components/schemas/") else {
+                dangling.push(format!("非 schema 引用: {r}"));
+                continue;
+            };
+            if !schemas.contains_key(name) {
+                dangling.push(format!("缺失 schema: {name}"));
+            }
+        }
+        dangling.sort();
+        dangling.dedup();
+        assert!(
+            dangling.is_empty(),
+            "OpenAPI 规范存在无法解析的 $ref：{}",
+            dangling.join("; ")
+        );
+    }
+
+    fn collect_refs(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::String(r)) = map.get("$ref") {
+                    out.push(r.clone());
+                }
+                for v in map.values() {
+                    collect_refs(v, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for v in items {
+                    collect_refs(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// b660：operationId 消歧后仍须全局唯一（OpenAPI 生成器与客户端 SDK 的硬要求）。
+    #[test]
+    fn openapi_spec_operation_ids_are_unique() {
+        let doc = openapi_spec();
+        let mut ids = std::collections::BTreeMap::<String, String>::new();
+        for (path, item) in &doc.paths.paths {
+            for (method, op) in [
+                ("get", item.get.as_ref()),
+                ("put", item.put.as_ref()),
+                ("post", item.post.as_ref()),
+                ("delete", item.delete.as_ref()),
+                ("patch", item.patch.as_ref()),
+                ("head", item.head.as_ref()),
+                ("options", item.options.as_ref()),
+                ("trace", item.trace.as_ref()),
+            ] {
+                let Some(op) = op else { continue };
+                let id = op
+                    .operation_id
+                    .clone()
+                    .unwrap_or_else(|| panic!("{method} {path} 缺少 operationId"));
+                if let Some(prev) = ids.insert(id.clone(), format!("{method} {path}")) {
+                    panic!("operationId 重复: {id}（{prev} 与 {method} {path}）");
+                }
+            }
         }
     }
 }

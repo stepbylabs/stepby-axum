@@ -30,6 +30,16 @@ fn ensure_platform(operator: &Operator) -> Result<(), AppError> {
 }
 
 /// GET /system/uploadConfig —— 读有效配置（敏感字段掩码，永不返回明文）
+#[utoipa::path(
+    get,
+    path = "/system/uploadConfig",
+    responses(
+        (status = 200, description = "OSS 有效配置（access_key/secret_key 掩码回显）", body = AjaxResult<UploadConfigMaskedVo>),
+        (status = 403, description = "仅平台租户可访问"),
+        (status = 500, description = "服务器错误"),
+    ),
+    tag = "system-upload-config"
+)]
 pub async fn get_config(
     State(state): State<Arc<AppState>>,
     operator: Operator,
@@ -42,6 +52,18 @@ pub async fn get_config(
 
 /// PUT /system/uploadConfig —— 更新配置（敏感字段传空保留原值；SSRF 校验 endpoint；
 /// 写后 refreshCache 热生效 + 后端缓存重置）
+#[utoipa::path(
+    put,
+    path = "/system/uploadConfig",
+    request_body = UploadConfigUpdateDto,
+    responses(
+        (status = 200, description = "更新成功", body = AjaxResult<serde_json::Value>),
+        (status = 400, description = "参数校验失败或 endpoint 未通过 SSRF 校验"),
+        (status = 403, description = "仅平台租户可访问"),
+        (status = 500, description = "服务器错误"),
+    ),
+    tag = "system-upload-config"
+)]
 pub async fn update_config(
     State(state): State<Arc<AppState>>,
     operator: Operator,
@@ -67,6 +89,18 @@ pub struct SwitchBackendDto {
     pub mode: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/system/uploadConfig/switchBackend",
+    request_body = SwitchBackendDto,
+    responses(
+        (status = 200, description = "档位切换成功（data.mode/data.message）", body = AjaxResult<serde_json::Value>),
+        (status = 400, description = "mode 非法或目标档位配置不完整"),
+        (status = 403, description = "仅平台租户可访问"),
+        (status = 500, description = "服务器错误"),
+    ),
+    tag = "system-upload-config"
+)]
 pub async fn switch_backend(
     State(state): State<Arc<AppState>>,
     operator: Operator,
@@ -113,6 +147,18 @@ pub async fn switch_backend(
 /// 立项原因（AGENTS 67(a) 同族）：改造前这个按钮**只能**测已存配置，管理员改完
 /// endpoint/bucket 点"测试"拿到的是旧值的结果 —— 于是"测通了、保存后上传全挂"
 /// 与"测失败了、但改的其实是对的"两种误导都无解。屏上那句话必须有判据支撑。
+#[utoipa::path(
+    post,
+    path = "/system/uploadConfig/test",
+    request_body = UploadConfigUpdateDto,
+    responses(
+        (status = 200, description = "连通性测试结果消息", body = AjaxResult<String>),
+        (status = 400, description = "参数校验失败"),
+        (status = 403, description = "仅平台租户可访问"),
+        (status = 500, description = "服务器错误"),
+    ),
+    tag = "system-upload-config"
+)]
 pub async fn test_config(
     State(state): State<Arc<AppState>>,
     operator: Operator,

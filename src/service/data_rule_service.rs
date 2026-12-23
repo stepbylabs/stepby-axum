@@ -17,6 +17,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use utoipa::ToSchema;
 
 pub struct DataRuleService {
     pub db: Arc<DatabaseConnection>,
@@ -54,7 +55,7 @@ pub struct DataRuleContext {
     pub dept_children: Vec<i64>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DataRuleDto {
     pub rule_id: Option<i64>,
@@ -74,7 +75,7 @@ pub struct DataRuleDto {
 /// 管理端编辑需回显"当前绑定了哪些角色"——原实现只返回 `sys_data_rule::Model`
 /// （无 role_ids），前端编辑弹窗角色多选恒为空，管理员误以为未绑定，
 /// 一旦改动即触发 upsert 全量覆盖、静默删除原有绑定。故列表必须带 role_ids。
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DataRuleVo {
     #[serde(flatten)]
