@@ -419,6 +419,8 @@ pub struct WebHookLogQueryDto {
     pub event_type: Option<String>,
     /// 0=成功 1=失败
     pub status: Option<String>,
+    /// 是否仅看死信（true=仅死信 false=排除死信 缺省=不过滤）
+    pub dead_letter: Option<bool>,
     /// 创建时间范围-起（兼容前端 addDateRange 嵌套格式 `params[beginTime]`）
     #[serde(alias = "params[beginTime]", default)]
     pub begin_time: Option<String>,
@@ -426,6 +428,39 @@ pub struct WebHookLogQueryDto {
     #[serde(alias = "params[endTime]", default)]
     pub end_time: Option<String>,
 }
+
+/// b661：死信批量重放请求 DTO（按当前筛选条件选待处理死信，受硬上限约束）
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WebHookDeadLetterReplayDto {
+    /// 可选：仅重放某个回调的死信
+    pub hook_id: Option<i64>,
+    /// 可选：事件类型（模糊匹配，与列表筛选同口径）
+    pub event_type: Option<String>,
+    /// 可选：创建时间起（兼容前端 `params[beginTime]`）
+    #[serde(alias = "params[beginTime]", default)]
+    pub begin_time: Option<String>,
+    /// 可选：创建时间止（兼容前端 `params[endTime]`）
+    #[serde(alias = "params[endTime]", default)]
+    pub end_time: Option<String>,
+    /// 本批最多重放条数（默认 50，硬上限 200；越界 400 不静默截断）
+    pub limit: Option<u32>,
+}
+
+/// b661：死信批量重放结果（与筛选面同口径，计数恒有界可对账）
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+#[schema(as = WebHookDeadLetterReplayResult)]
+pub struct DeadLetterReplayResult {
+    pub selected: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub skipped: usize,
+}
+
+/// 死信批量重放硬上限（与前端确认文案同源，避免一次点出无界出站风暴）
+pub const DEAD_LETTER_REPLAY_DEFAULT_LIMIT: u32 = 50;
+pub const DEAD_LETTER_REPLAY_MAX_LIMIT: u32 = 200;
 
 impl From<&WebHookLogQueryDto> for PageDomain {
     fn from(dto: &WebHookLogQueryDto) -> Self {
@@ -568,6 +603,21 @@ enum AutoRetryOutcome {
     DeadLettered,
     /// 到期但因租户非 Active / 回调停用或删除 / 载荷不能原样重发而停止自动重试（未出站）
     Stopped,
+    Skipped,
+}
+
+/// b661：人工重试/批量死信重放统一计数（选中 = 成功 + 失败 + 跳过）。
+#[derive(Debug, Default)]
+pub struct RetryLogsReport {
+    pub succeeded: usize,
+    pub failed: usize,
+    pub skipped: usize,
+}
+
+/// b661：人工重试单条结局（写闸内二次确认后的内部态）。
+enum ManualRetryOutcome {
+    Succeeded,
+    Failed,
     Skipped,
 }
 
@@ -2210,6 +2260,7 @@ impl SysWebHookService {
                 query.hook_id,
                 query.event_type.as_deref(),
                 query.status.as_deref(),
+                query.dead_letter,
                 begin_time,
                 end_time,
                 crate::common::tenant::tenant_scope(operator_tid),
@@ -2252,6 +2303,7 @@ impl SysWebHookService {
                 query.hook_id,
                 query.event_type.as_deref(),
                 query.status.as_deref(),
+                query.dead_letter,
                 begin_time,
                 end_time,
                 crate::common::tenant::tenant_scope(operator_tid),
@@ -2260,6 +2312,56 @@ impl SysWebHookService {
             .await
             .map_err(ServiceError::from)?;
         Ok(rows)
+    }
+
+    /// b661：按筛选条件批量重放待人工处理死信（单次受硬上限约束）。
+    ///
+    /// 与列表/导出共用 `tenant_scope` 与时间解析；只选 `status='1' AND dead_letter=true
+    /// AND payload_truncated=false` 的行。逐条进入人工重试同一实现（写闸互斥 + 子行审计），
+    /// 并在写闸内重读死信标记，防止并发/重复提交让已接管死信被再次投递。
+    pub async fn replay_dead_letters(
+        &self,
+        query: WebHookDeadLetterReplayDto,
+        operator_tid: i64,
+    ) -> Result<DeadLetterReplayResult, ServiceError> {
+        let limit = query.limit.unwrap_or(DEAD_LETTER_REPLAY_DEFAULT_LIMIT);
+        if limit == 0 || limit > DEAD_LETTER_REPLAY_MAX_LIMIT {
+            return Err(ServiceError::bad_request(&crate::tr!(
+                "error.web_hook.dead_letter_limit_invalid",
+                max = DEAD_LETTER_REPLAY_MAX_LIMIT
+            )));
+        }
+        let range = crate::common::datetime::parse_query_range(
+            query.begin_time.as_deref(),
+            query.end_time.as_deref(),
+        )?;
+        let ids = self
+            .log_repo
+            .find_dead_letter_ids_filtered(
+                query.hook_id,
+                query.event_type.as_deref(),
+                range.begin,
+                range.end,
+                crate::common::tenant::tenant_scope(operator_tid),
+                u64::from(limit),
+            )
+            .await?;
+        if ids.is_empty() {
+            return Ok(DeadLetterReplayResult {
+                selected: 0,
+                succeeded: 0,
+                failed: 0,
+                skipped: 0,
+            });
+        }
+        let selected = ids.len();
+        let report = self.retry_logs_report(ids, operator_tid, true).await?;
+        Ok(DeadLetterReplayResult {
+            selected,
+            succeeded: report.succeeded,
+            failed: report.failed,
+            skipped: report.skipped,
+        })
     }
 
     /// 根据 id 查询推送记录详情（跨租户按主键访问 → 403）
@@ -2621,13 +2723,29 @@ impl SysWebHookService {
     /// b658：手动重试生成一条新日志行（保留原失败行审计），子行继承重试序号与上限；
     /// 成功/失败回填后清空父行 `next_retry_time`（人工接管，避免自动调度重复投递）。
     /// `payload_truncated=true` 的行一律 fail-closed 跳过（截断体无法原样重发）。
+    ///
+    /// b661：批量死信重放复用同一实现（`only_dead_letter=true`），在写闸内重读
+    /// `dead_letter` 标记并在接管时清除父行死信，保证重复/并发提交不会重复投递。
     pub async fn retry_logs(
         &self,
         ids: Vec<i64>,
         operator_tid: i64,
     ) -> Result<usize, ServiceError> {
+        Ok(self
+            .retry_logs_report(ids, operator_tid, false)
+            .await?
+            .succeeded)
+    }
+
+    /// 人工重试统一实现：`only_dead_letter` 仅允许批量死信重放使用（写闸内二次确认死信态）。
+    pub async fn retry_logs_report(
+        &self,
+        ids: Vec<i64>,
+        operator_tid: i64,
+        only_dead_letter: bool,
+    ) -> Result<RetryLogsReport, ServiceError> {
         if ids.is_empty() {
-            return Ok(0);
+            return Ok(RetryLogsReport::default());
         }
         let failed = self.log_repo.find_failed_by_ids(&ids).await?;
         // 越权防护：租户管理员不得跨租户重试推送记录
@@ -2653,7 +2771,11 @@ impl SysWebHookService {
                     .await?;
             }
         }
-        let mut ok_count = 0usize;
+        // 未命中失败行（已成功/已删除/并发状态变化）计入跳过，保证 selected = 各项之和。
+        let mut report = RetryLogsReport {
+            skipped: ids.len().saturating_sub(failed.len()),
+            ..Default::default()
+        };
         let hook_ids: Vec<i64> = failed.iter().filter_map(|l| l.hook_id).collect();
         let hooks: std::collections::HashMap<i64, SysWebHookModel> = if hook_ids.is_empty() {
             Default::default()
@@ -2672,6 +2794,7 @@ impl SysWebHookService {
                     retry_of_log = log.id,
                     "WebHook 重试跳过：原载荷已截断，禁止原样重发"
                 );
+                report.skipped += 1;
                 continue;
             }
             let (hook_id, target_url, secret, hook_content_type, timeout_secs) =
@@ -2699,6 +2822,7 @@ impl SysWebHookService {
                             retry_of_log = log.id,
                             "WebHook 重试跳过：原记录无 payload，无法原样重发"
                         );
+                        report.skipped += 1;
                         continue;
                     }
                 };
@@ -2739,6 +2863,22 @@ impl SysWebHookService {
                 WEBHOOK_RETRY_LOCK_TTL_SECS,
                 || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
                 async {
+                    if only_dead_letter {
+                        // b661：写闸内重读死信态，防止与另一路批量/人工重放并发重复投递。
+                        let still_dead = self
+                            .log_repo
+                            .find_by_id(log_id)
+                            .await?
+                            .map(|r| r.status == "1" && r.dead_letter && !r.payload_truncated)
+                            .unwrap_or(false);
+                        if !still_dead {
+                            tracing::info!(
+                                retry_of_log = log_id,
+                                "WebHook 批量死信重放跳过：记录已不处于待处理死信态"
+                            );
+                            return Ok(ManualRetryOutcome::Skipped);
+                        }
+                    }
                     match self
                         .deliver_body_with_retry(
                             &hook,
@@ -2751,10 +2891,11 @@ impl SysWebHookService {
                         .await
                     {
                         Ok(r) => {
-                            // 人工已接管：清空父行自动重试排期，防止后续调度重复投递同一事件。
-                            self.log_repo.clear_next_retry(log_id).await?;
+                            // 人工已接管：清空父行自动重试排期并清除死信态，防止后续调度
+                            // 或批量重放重复投递同一事件；失败态由新建子行承接。
+                            self.log_repo.mark_manual_takeover(log_id).await?;
                             if r.ok {
-                                Ok(true)
+                                Ok(ManualRetryOutcome::Succeeded)
                             } else {
                                 tracing::warn!(
                                     retry_of_log = log_id,
@@ -2762,28 +2903,32 @@ impl SysWebHookService {
                                     error = ?r.error,
                                     "WebHook 重试投递未成功"
                                 );
-                                Ok(false)
+                                Ok(ManualRetryOutcome::Failed)
                             }
                         }
                         Err(e) => {
                             tracing::warn!(retry_of_log = log_id, error = %e, "WebHook 重试投递异常");
-                            Ok(false)
+                            Ok(ManualRetryOutcome::Failed)
                         }
                     }
                 },
             )
             .await;
             match deliver {
-                Ok(true) => ok_count += 1,
-                Ok(false) => {}
-                Err(e) if e.code == 429 => tracing::info!(
-                    retry_of_log = log_id,
-                    "WebHook 重试跳过：另一路正在重试同一条日志（跨实例互斥闸）"
-                ),
+                Ok(ManualRetryOutcome::Succeeded) => report.succeeded += 1,
+                Ok(ManualRetryOutcome::Failed) => report.failed += 1,
+                Ok(ManualRetryOutcome::Skipped) => report.skipped += 1,
+                Err(e) if e.code == 429 => {
+                    tracing::info!(
+                        retry_of_log = log_id,
+                        "WebHook 重试跳过：另一路正在重试同一条日志（跨实例互斥闸）"
+                    );
+                    report.skipped += 1;
+                }
                 Err(e) => return Err(e),
             }
         }
-        Ok(ok_count)
+        Ok(report)
     }
 
     // ==================== 事件目录 ====================
@@ -3114,6 +3259,7 @@ impl SysWebHookService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sea_orm::ActiveModelTrait;
 
     /// b198：主体租户决议三态锁。把 `unwrap_or` 换成恒定 `operator_tenant`（=旧缺陷口径）
     /// 时，前两例必红；换成恒定 `subject`（无回落）时第三例必红——双向钉死口径。
@@ -4036,17 +4182,29 @@ mod tests {
             2,
             "锁键必须由 webhook_retry_key 单点派生（两条路径各一次）"
         );
-        // 人工重试：抢闸在 retry_logs 内且先于投递
-        let start = src
+        // 人工重试：抢闸在唯一实现 retry_logs_report 内且先于投递；retry_logs 只做计数委托
+        let wrapper = src
             .find("pub async fn retry_logs(")
             .expect("retry_logs 必须存在");
+        let report_at = wrapper
+            + src[wrapper..]
+                .find("pub async fn retry_logs_report(")
+                .expect("统一实现紧随其后");
+        let wrapper_body = &src[wrapper..report_at];
+        assert!(
+            wrapper_body.contains("retry_logs_report("),
+            "retry_logs 必须委托给唯一人工重试实现"
+        );
+        let start = src
+            .find("pub async fn retry_logs_report(")
+            .expect("retry_logs_report 必须存在");
         let next_fn = src[start..]
             .find("// ==================== 事件目录")
-            .expect("retry_logs 之后应有边界注释");
+            .expect("retry_logs_report 之后应有边界注释");
         let body = &src[start..start + next_fn];
         assert!(
             body.matches("with_write_guard(").count() == 1,
-            "抢闸必须在 retry_logs 内且唯一"
+            "抢闸必须在 retry_logs_report 内且唯一"
         );
         assert!(
             body.find("with_write_guard(").unwrap()
@@ -4960,6 +5118,383 @@ mod tests {
                 .contains("回调配置已停用"),
             "死信原因必须可归因: {:?}",
             log.error_msg
+        );
+    }
+
+    // ==================== b661 死信筛选 / 批量重放 ====================
+
+    #[allow(clippy::too_many_arguments)]
+    async fn b661_insert_log(
+        db: &DatabaseConnection,
+        tenant_id: i64,
+        hook_id: Option<i64>,
+        target_url: &str,
+        event_type: &str,
+        status: &str,
+        dead_letter: bool,
+        payload_truncated: bool,
+        payload: Option<&str>,
+    ) -> i64 {
+        SysWebHookLogActiveModel {
+            tenant_id: Set(tenant_id),
+            id: sea_orm::NotSet,
+            hook_id: Set(hook_id),
+            hook_name: Set(Some("b661-tests".to_string())),
+            event_type: Set(event_type.to_string()),
+            target_url: Set(target_url.to_string()),
+            payload: Set(payload.map(str::to_string)),
+            status: Set(status.to_string()),
+            status_code: Set(Some(500)),
+            retry_count: Set(3),
+            max_retry_count: Set(3),
+            next_retry_time: Set(None),
+            payload_truncated: Set(payload_truncated),
+            dead_letter: Set(dead_letter),
+            response: Set(None),
+            error_msg: Set(Some("simulated failure".to_string())),
+            cost_ms: Set(1),
+            source: Set(Some(LOG_SOURCE_DISPATCH.to_string())),
+            create_time: Set(None),
+        }
+        .insert(db)
+        .await
+        .expect("插入 b661 推送记录")
+        .id
+    }
+
+    fn b661_empty_query(dead_letter: Option<bool>) -> WebHookLogQueryDto {
+        WebHookLogQueryDto {
+            page_num: 1,
+            page_size: 20,
+            order_by_column: None,
+            is_asc: None,
+            hook_id: None,
+            event_type: None,
+            status: None,
+            dead_letter,
+            begin_time: None,
+            end_time: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn b661_dead_letter_filter_applies_to_list_export_and_tenant_scope() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let svc = SysWebHookService::new(
+            db.clone(),
+            Arc::new(crate::shared_store::local_store::LocalStore::new(
+                db.clone(),
+            )),
+        );
+        let dead_retryable = b661_insert_log(
+            &db,
+            0,
+            None,
+            "http://127.0.0.1:1/b661-dead",
+            "b661.dead",
+            "1",
+            true,
+            false,
+            Some(r#"{"k":1}"#),
+        )
+        .await;
+        let _dead_truncated = b661_insert_log(
+            &db,
+            0,
+            None,
+            "http://127.0.0.1:1/b661-trunc",
+            "b661.trunc",
+            "1",
+            true,
+            true,
+            Some("x"),
+        )
+        .await;
+        let _failed = b661_insert_log(
+            &db,
+            0,
+            None,
+            "http://127.0.0.1:1/b661-failed",
+            "b661.failed",
+            "1",
+            false,
+            false,
+            Some(r#"{"k":2}"#),
+        )
+        .await;
+        let _ok = b661_insert_log(
+            &db,
+            0,
+            None,
+            "http://127.0.0.1:1/b661-ok",
+            "b661.ok",
+            "0",
+            false,
+            false,
+            Some(r#"{"k":3}"#),
+        )
+        .await;
+        let _tenant5_dead = b661_insert_log(
+            &db,
+            5,
+            None,
+            "http://127.0.0.1:1/b661-t5",
+            "b661.dead",
+            "1",
+            true,
+            false,
+            Some(r#"{"k":4}"#),
+        )
+        .await;
+
+        // 死信过滤：true 命中全部死信（含不可重试的截断死信），false 为互补集合
+        let (rows, total) = svc
+            .list_logs(b661_empty_query(Some(true)), 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            total, 3,
+            "平台视角：2 条可重试死信 + 1 条截断死信 + 租户5死信"
+        );
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| r.dead_letter));
+        let (rows, total) = svc
+            .list_logs(b661_empty_query(Some(false)), 0)
+            .await
+            .unwrap();
+        assert_eq!(total, 2, "非死信集合不得混入死信");
+        assert!(rows.iter().all(|r| !r.dead_letter));
+        let (rows, total) = svc.list_logs(b661_empty_query(None), 0).await.unwrap();
+        assert_eq!(total, 5);
+        assert_eq!(rows.len(), 5);
+        let (_, total) = svc.list_logs(b661_empty_query(None), 5).await.unwrap();
+        assert_eq!(total, 1, "租户管理员仅见本租户记录");
+        assert_eq!(
+            svc.export_logs(b661_empty_query(Some(true)), 0)
+                .await
+                .unwrap()
+                .len(),
+            3,
+            "同步导出必须与列表同 deadLetter 过滤"
+        );
+        assert_eq!(
+            svc.export_logs(b661_empty_query(Some(false)), 0)
+                .await
+                .unwrap()
+                .len(),
+            2,
+            "导出 deadLetter=false 同样排除死信"
+        );
+
+        // 批量选择器只选可重试死信（截断死信排除），租户范围与列表同谓词
+        let ids = svc
+            .log_repo
+            .find_dead_letter_ids_filtered(None, None, None, None, None, 50)
+            .await
+            .unwrap();
+        assert_eq!(ids, vec![dead_retryable, _tenant5_dead]);
+        let tenant_ids = svc
+            .log_repo
+            .find_dead_letter_ids_filtered(None, None, None, None, Some(5), 50)
+            .await
+            .unwrap();
+        assert_eq!(tenant_ids, vec![_tenant5_dead]);
+    }
+
+    #[tokio::test]
+    async fn b661_replay_dead_letters_delivers_once_and_clears_parent_dead_state() {
+        let (url, server) = b658_spawn_listener(vec![200, 200]).await;
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let svc = SysWebHookService::new(
+            db.clone(),
+            Arc::new(crate::shared_store::local_store::LocalStore::new(
+                db.clone(),
+            )),
+        );
+        let hook = b658_insert_hook(&db, url, 5).await;
+        let first_id = b661_insert_log(
+            &db,
+            0,
+            Some(hook.id),
+            "http://127.0.0.1:1/old",
+            "login.success",
+            "1",
+            true,
+            false,
+            Some(r#"{"b661":"one"}"#),
+        )
+        .await;
+        let second_id = b661_insert_log(
+            &db,
+            0,
+            Some(hook.id),
+            "http://127.0.0.1:1/old",
+            "login.success",
+            "1",
+            true,
+            false,
+            Some(r#"{"b661":"two"}"#),
+        )
+        .await;
+        // 截断死信必须被选中器排除，不能被计入 selected/出站。
+        let _truncated = b661_insert_log(
+            &db,
+            0,
+            Some(hook.id),
+            "http://127.0.0.1:1/old",
+            "login.success",
+            "1",
+            true,
+            true,
+            Some("truncated"),
+        )
+        .await;
+
+        let result = svc
+            .replay_dead_letters(
+                WebHookDeadLetterReplayDto {
+                    hook_id: Some(hook.id),
+                    event_type: Some("login.success".to_string()),
+                    begin_time: None,
+                    end_time: None,
+                    limit: Some(10),
+                },
+                0,
+            )
+            .await
+            .expect("批量重放应成功");
+        assert_eq!(result.selected, 2);
+        assert_eq!(result.succeeded, 2);
+        assert_eq!(result.failed, 0);
+        assert_eq!(result.skipped, 0);
+        assert_eq!(
+            result.selected,
+            result.succeeded + result.failed + result.skipped
+        );
+
+        let reqs = server.await.unwrap();
+        assert_eq!(reqs.len(), 2, "两条可重试死信各真实出站一次");
+        assert!(reqs.iter().any(|r| r.contains("one")));
+        assert!(reqs.iter().any(|r| r.contains("two")));
+        for id in [first_id, second_id] {
+            let parent = svc.get_log_by_id(id, 0).await.unwrap();
+            assert!(!parent.dead_letter, "父行应已清除死信标记");
+        }
+
+        // 再次批量重放：已接管父行不再是死信，只选器返回 0，不再出站。
+        let again = svc
+            .replay_dead_letters(
+                WebHookDeadLetterReplayDto {
+                    hook_id: Some(hook.id),
+                    event_type: Some("login.success".to_string()),
+                    begin_time: None,
+                    end_time: None,
+                    limit: Some(10),
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(again.selected, 0);
+        assert_eq!(again.succeeded, 0);
+
+        let rows = crate::entity::sys_web_hook_log::Entity::find()
+            .filter(WebHookLogColumn::HookId.eq(hook.id))
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 5, "原 3 条死信 + 2 条重试子行");
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.source.as_deref() == Some(LOG_SOURCE_RETRY)
+                    && r.status == "0"
+                    && !r.dead_letter)
+                .count(),
+            2,
+            "成功子行应落库为 retry 来源且无死信标记"
+        );
+    }
+
+    #[tokio::test]
+    async fn b661_replay_dead_letters_counts_failure_and_rejects_invalid_limit() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+        let svc = SysWebHookService::new(
+            db.clone(),
+            Arc::new(crate::shared_store::local_store::LocalStore::new(
+                db.clone(),
+            )),
+        );
+        let dead_id = b661_insert_log(
+            &db,
+            0,
+            None,
+            "http://127.0.0.1:1/b661-unreachable",
+            "b661.fail",
+            "1",
+            true,
+            false,
+            Some(r#"{"b661":"fail"}"#),
+        )
+        .await;
+
+        let zero = svc
+            .replay_dead_letters(
+                WebHookDeadLetterReplayDto {
+                    hook_id: None,
+                    event_type: None,
+                    begin_time: None,
+                    end_time: None,
+                    limit: Some(0),
+                },
+                0,
+            )
+            .await
+            .expect_err("limit=0 必须拒绝");
+        assert_eq!(zero.code, 400);
+        let too_big = svc
+            .replay_dead_letters(
+                WebHookDeadLetterReplayDto {
+                    hook_id: None,
+                    event_type: None,
+                    begin_time: None,
+                    end_time: None,
+                    limit: Some(DEAD_LETTER_REPLAY_MAX_LIMIT + 1),
+                },
+                0,
+            )
+            .await
+            .expect_err("超过硬上限必须拒绝，不得静默截断");
+        assert_eq!(too_big.code, 400);
+        let still_dead = svc.get_log_by_id(dead_id, 0).await.unwrap();
+        assert!(still_dead.dead_letter, "被拒绝的请求不得改变死信状态");
+
+        let result = svc
+            .replay_dead_letters(
+                WebHookDeadLetterReplayDto {
+                    hook_id: None,
+                    event_type: Some("b661.fail".to_string()),
+                    begin_time: None,
+                    end_time: None,
+                    limit: Some(5),
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.selected, 1);
+        assert_eq!(result.succeeded, 0);
+        assert_eq!(result.failed, 1);
+        assert_eq!(result.skipped, 0);
+        let parent = svc.get_log_by_id(dead_id, 0).await.unwrap();
+        assert!(
+            !parent.dead_letter,
+            "人工/批量重放已接管父行（无论子行成败）；失败态由子行承接"
         );
     }
 

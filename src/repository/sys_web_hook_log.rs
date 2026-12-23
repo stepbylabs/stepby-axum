@@ -124,14 +124,16 @@ impl SysWebHookLogRepository {
         Ok(res.rows_affected)
     }
 
-    /// b658：人工重试接管一条已排队的失败行——清空其 `next_retry_time`，
-    /// 防止自动调度在人工重试子行之后再次投递同一事件（重复外部副作用）。
-    pub async fn clear_next_retry(&self, id: i64) -> Result<UpdateResult, DbErr> {
+    /// b658/b661：人工重试接管一条失败/死信行——清空 `next_retry_time` **并清除
+    /// `dead_letter`**。否则人工重放后的父行仍显示"死信"，会被后续批量重放反复选中
+    /// 导致同一事件向第三方重复投递；失败态由新建子行承接（保留原失败审计）。
+    pub async fn mark_manual_takeover(&self, id: i64) -> Result<UpdateResult, DbErr> {
         SysWebHookLog::update_many()
             .col_expr(
                 Column::NextRetryTime,
                 Expr::value(Option::<NaiveDateTime>::None),
             )
+            .col_expr(Column::DeadLetter, Expr::value(false))
             .filter(Column::Id.eq(id))
             .exec(self.base.db())
             .await
@@ -181,7 +183,7 @@ impl SysWebHookLogRepository {
         query.count(self.base.db()).await
     }
 
-    /// 分页查询记录（hook_id/event_type/status 过滤；create_time 范围）
+    /// 分页查询记录（hook_id/event_type/status/dead_letter 过滤；create_time 范围）
     ///
     /// `sort`：动态排序（方案 B，白名单已在 service 层解析为 `SortOrder`）；
     /// `None` 时回退默认 `id DESC`。
@@ -193,6 +195,7 @@ impl SysWebHookLogRepository {
         hook_id: Option<i64>,
         event_type: Option<&str>,
         status: Option<&str>,
+        dead_letter: Option<bool>,
         begin_time: Option<NaiveDateTime>,
         end_time: Option<NaiveDateTime>,
         tenant_scope: Option<i64>,
@@ -210,6 +213,9 @@ impl SysWebHookLogRepository {
         }
         if let Some(st) = status {
             query = query.filter(Column::Status.eq(st));
+        }
+        if let Some(dl) = dead_letter {
+            query = query.filter(Column::DeadLetter.eq(dl));
         }
         if let Some(begin) = begin_time {
             query = query.filter(Column::CreateTime.gte(begin));
@@ -231,13 +237,14 @@ impl SysWebHookLogRepository {
         Ok((rows, total))
     }
 
-    /// 分页全量查询（导出用）
+    /// 分页全量查询（导出/兼容调用用；b661 增加 dead_letter 过滤，与分页查询同判据）
     #[allow(clippy::too_many_arguments)]
     pub async fn find_all_filtered(
         &self,
         hook_id: Option<i64>,
         event_type: Option<&str>,
         status: Option<&str>,
+        dead_letter: Option<bool>,
         tenant_scope: Option<i64>,
     ) -> Result<Vec<Model>, DbErr> {
         let mut query = SysWebHookLog::find();
@@ -253,11 +260,57 @@ impl SysWebHookLogRepository {
         if let Some(st) = status {
             query = query.filter(Column::Status.eq(st));
         }
+        if let Some(dl) = dead_letter {
+            query = query.filter(Column::DeadLetter.eq(dl));
+        }
         query
             .order_by_desc(Column::Id)
             .limit(crate::common::page::EXPORT_MAX_ROWS)
             .all(self.base.db())
             .await
+    }
+
+    /// b661：选出待人工批量重放的死信（仅可原样重发者）。
+    ///
+    /// 条件：`status='1' AND dead_letter=true AND payload_truncated=false`；
+    /// 截断载荷不可重发（`retry_logs` 也会跳过，这里提前排除避免占满批次上限）。
+    /// 按 id 升序（先处理最老的死信），`limit` 由服务层按硬上限校验。
+    /// 租户范围复用 `tenant_scope` 单一谓词（租户管理员仅本租户，平台可为全部）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn find_dead_letter_ids_filtered(
+        &self,
+        hook_id: Option<i64>,
+        event_type: Option<&str>,
+        begin_time: Option<NaiveDateTime>,
+        end_time: Option<NaiveDateTime>,
+        tenant_scope: Option<i64>,
+        limit: u64,
+    ) -> Result<Vec<i64>, DbErr> {
+        let mut query = SysWebHookLog::find()
+            .filter(Column::Status.eq("1"))
+            .filter(Column::DeadLetter.eq(true))
+            .filter(Column::PayloadTruncated.eq(false));
+        if let Some(tid) = tenant_scope {
+            query = query.filter(Column::TenantId.eq(tid));
+        }
+        if let Some(hid) = hook_id {
+            query = query.filter(Column::HookId.eq(hid));
+        }
+        if let Some(ev) = event_type {
+            query = query.filter(Column::EventType.like(like_contains(ev)));
+        }
+        if let Some(begin) = begin_time {
+            query = query.filter(Column::CreateTime.gte(begin));
+        }
+        if let Some(end) = end_time {
+            query = query.filter(Column::CreateTime.lte(end));
+        }
+        let rows = query
+            .order_by_asc(Column::Id)
+            .limit(limit)
+            .all(self.base.db())
+            .await?;
+        Ok(rows.into_iter().map(|r| r.id).collect())
     }
 
     /// 按 ID 列表物理删除

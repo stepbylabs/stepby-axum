@@ -54,6 +54,10 @@ pub fn web_hook_routes() -> Router<Arc<AppState>> {
             delete(sys_web_hook_handler::log_clean),
         )
         .route(
+            "/monitor/webHook/log/dead-letter/retry",
+            post(sys_web_hook_handler::log_replay_dead_letters),
+        )
+        .route(
             "/monitor/webHook/log/{ids}/retry",
             post(sys_web_hook_handler::log_retry),
         )

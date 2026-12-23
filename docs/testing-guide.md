@@ -1419,3 +1419,11 @@ cargo tarpaulin --out Html
 - **测试口径**：`cargo test --lib`（含 `common::like_escape_tests` 4 项）——**任何新增 LIKE 查询路径都必须经 `like_escape` 包裹**，不得手写转义。
 - **业务级更严约束**：用户名/手机号等高频搜索字段在 service 层另有 50 字符截断（`clamp_like_param`）。
 - **e2e 口径**：超长关键词（>100 字符）搜索应正常返回（截断后查询），不得 500。
+
+
+## 附录 · b661 WebHook 死信治理测试口径（2026-12-23）
+
+- **后端定向单测**：`cargo test --lib --offline sys_web_hook_service::tests`（43 passed，含 `b661_dead_letter_filter_applies_to_list_export_and_tenant_scope`、`b661_replay_dead_letters_delivers_once_and_clears_parent_dead_state`、`b661_replay_dead_letters_counts_failure_and_rejects_invalid_limit`）、`docs::tests`（4 passed）、`middleware::permission::tests`（61 passed）、`middleware::oper_log::tests::test_infer_business_type_webhook_operations`（1 passed）、`service::async_export_service::tests`（12 passed）；合计 121 passed / 0 failed。形状锁 `webhook_retry_is_guarded_before_delivery` 指向唯一实现 `retry_logs_report` 并断言 `retry_logs` 委托。
+- **前端守卫/构建**：`src/views/system/webHook/log/deadLetterReplay.guard.test.ts`（2 tests，含反例夹具证明非恒真）；受影响 5 个守卫测试文件合计 42 passed；`npm run typecheck`、ESLint、Prettier、`npm run build:prod`、`check-perf-budget.mjs`、`check-vuetsc.mjs` 均 EXIT=0。
+- **隔离 HTTP 运行态探针**：`_logs/b661_probe_prep.py` + `_logs/b661_probe.py`（独立 SQLite + `127.0.0.1:18096` 后端 + `18097` 收件桩，绝不写主库/8080）**20/20 PASS**：OpenAPI 新增 path 与 `WebHookDeadLetterReplayDto`/`WebHookDeadLetterReplayResult` schema、deadLetter 列表过滤与排除、空参数归一、limit 0/201→400、导出 xlsx、批量重放计数 1/1/0/0、真实出站 1 次带 HMAC 签名、父行 deadLetter=false/无 nextRetryTime、子行 retry 成功、二次重放 selected=0 且不重复出站。
+- **边界**：真实外部 SMTP/第三方 WebHook 服务与依赖本机 Redis 的集成测试套件未纳入本批（不 mock、不宣称通过）；本批只测变化/影响面。

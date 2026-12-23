@@ -5911,7 +5911,7 @@ mod tests {
                 TenantGateChannel::FlowTimeoutScan,
                 TenantGateDecision::Skipped,
                 TenantGateReason::Grace
-            ) >= before_list_grace + 1,
+            ) > before_list_grace,
             "Grace 租户在清单过滤中记 skipped/grace"
         );
         assert!(
@@ -5919,7 +5919,7 @@ mod tests {
                 TenantGateChannel::FlowTimeoutScan,
                 TenantGateDecision::Skipped,
                 TenantGateReason::Disabled
-            ) >= before_list_disabled + 1,
+            ) > before_list_disabled,
             "Disabled 租户在清单过滤中记 skipped/disabled"
         );
 

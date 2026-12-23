@@ -13,6 +13,7 @@
 //! - DELETE /monitor/webHook/log/{ids}          删除推送记录
 //! - DELETE /monitor/webHook/log/clean          清空推送记录
 //! - POST   /monitor/webHook/log/{ids}/retry    失败记录重试
+//! - POST   /monitor/webHook/log/dead-letter/retry 批量重放待处理死信
 //! - POST   /monitor/webHook/log/export         导出推送记录
 
 use crate::common::extract::LenientForm;
@@ -27,7 +28,8 @@ use crate::common::{AjaxResult, AppError, TableDataInfo};
 use crate::entity::sys_web_hook_log::Model as SysWebHookLogModel;
 use crate::middleware::Operator;
 use crate::service::sys_web_hook_service::{
-    WebHookAddDto, WebHookEditDto, WebHookLogQueryDto, WebHookQueryDto, WebHookTestDto, WebHookVo,
+    DeadLetterReplayResult, WebHookAddDto, WebHookDeadLetterReplayDto, WebHookEditDto,
+    WebHookLogQueryDto, WebHookQueryDto, WebHookTestDto, WebHookVo,
 };
 use crate::state::AppState;
 use crate::utils::parse_id_list;
@@ -469,6 +471,30 @@ pub async fn log_retry(
     Ok(AjaxResult::success(serde_json::json!({ "count": count })))
 }
 
+/// POST /monitor/webHook/log/dead-letter/retry —— 批量重放待处理死信
+#[utoipa::path(
+    post,
+    path = "/monitor/webHook/log/dead-letter/retry",
+    request_body(content = WebHookDeadLetterReplayDto, content_type = "application/json"),
+    responses(
+        (status = 200, description = "批量重放完成", body = AjaxResult<DeadLetterReplayResult>),
+        (status = 400, description = "批次上限或筛选条件不合法"),
+        (status = 403, description = "无权跨租户重试"),
+    ),
+    tag = "monitor-webhook"
+)]
+pub async fn log_replay_dead_letters(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    axum::Json(dto): axum::Json<WebHookDeadLetterReplayDto>,
+) -> Result<AjaxResult<DeadLetterReplayResult>, AppError> {
+    let result = state
+        .web_hook_service
+        .replay_dead_letters(dto, operator.tenant_id())
+        .await?;
+    Ok(AjaxResult::success(result))
+}
+
 /// POST /monitor/webHook/log/export —— 导出推送记录
 #[utoipa::path(
     post,
@@ -499,6 +525,7 @@ pub async fn log_export(
                 event_type: query.event_type,
                 // b228：同上——未选状态必须是 None（不过滤），不得折成 Some("") 恒空。
                 status: query.status,
+                dead_letter: query.dead_letter,
                 begin_time: query.begin_time,
                 end_time: query.end_time,
             },

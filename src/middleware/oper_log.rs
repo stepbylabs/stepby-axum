@@ -2413,6 +2413,10 @@ mod tests {
             infer_business_type(Method::POST, "/monitor/webHook/log/{ids}/retry"),
             1
         );
+        assert_eq!(
+            infer_business_type(Method::POST, "/monitor/webHook/log/dead-letter/retry"),
+            1
+        );
         // 启停回调是修改 → PUT=2
         assert_eq!(
             infer_business_type(Method::PUT, "/monitor/webHook/{id}/status"),

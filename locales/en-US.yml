@@ -708,6 +708,7 @@ error:
     event_empty: Subscribe to at least one event type
     event_key_unknown: Event key %{key} is not in the event catalog
     event_disabled: Event is disabled (delisted from catalog); subscribe and test-send are rejected
+    dead_letter_limit_invalid: Invalid dead-letter replay batch limit (must be 1..%{max})
   alert:
     rule_not_found: Alert rule does not exist
     conflict: The alert rule was modified or deleted by another operation; please refresh and retry

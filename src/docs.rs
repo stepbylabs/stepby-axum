@@ -297,6 +297,7 @@ struct SwaggerAssets;
         crate::handler::sys_web_hook_handler::log_remove,
         crate::handler::sys_web_hook_handler::log_clean,
         crate::handler::sys_web_hook_handler::log_retry,
+        crate::handler::sys_web_hook_handler::log_replay_dead_letters,
         crate::handler::sys_web_hook_handler::log_export,
         // ==================== 审批工作流（方案 B′，W-16）====================
         crate::handler::flow_handler::todo,
@@ -707,6 +708,8 @@ struct SwaggerAssets;
             // WebHook 回调配置出参 VO（脱敏：不含 secret 原文，仅 hasSecret）
             crate::service::sys_web_hook_service::WebHookVo,
             crate::service::sys_web_hook_service::DeliveryResult,
+            crate::service::sys_web_hook_service::WebHookDeadLetterReplayDto,
+            crate::service::sys_web_hook_service::DeadLetterReplayResult,
             // 审计合规报告
             crate::service::sys_oper_log_service::AuditStatsVo,
             crate::service::sys_oper_log_service::AuditSummary,

@@ -1568,7 +1568,7 @@ mod tests {
 
         let filters = deserialize_filters(
             AsyncExportModule::WebHookLog,
-            json!({ "hookId": 7, "eventType": "login.success", "status": "1" }),
+            json!({ "hookId": 7, "eventType": "login.success", "status": "1", "deadLetter": true }),
         )
         .expect("推送记录筛选应可反序列化");
         match filters {
@@ -1576,6 +1576,11 @@ mod tests {
                 assert_eq!(dto.hook_id, Some(7));
                 assert_eq!(dto.event_type.as_deref(), Some("login.success"));
                 assert_eq!(dto.status.as_deref(), Some("1"));
+                assert_eq!(
+                    dto.dead_letter,
+                    Some(true),
+                    "b661：异步导出必须保留死信筛选"
+                );
             }
             _ => panic!("推送记录模块匹配错误"),
         }

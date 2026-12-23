@@ -955,6 +955,7 @@ const PERM_ROUTE_TABLE: &[(&str, &str, &str)] = &[
     // 推送记录导出与记录查询同权
     ("POST", "/monitor/webHook/log/export", "system:webHook:log:query"),
     ("DELETE", "/monitor/webHook/log/clean", "system:webHook:log:clean"),
+    ("POST", "/monitor/webHook/log/dead-letter/retry", "system:webHook:log:retry"),
     ("POST", "/monitor/webHook/log/{ids}/retry", "system:webHook:log:retry"),
     // 记录详情与列表同权
     ("GET", "/monitor/webHook/log/{id}", "system:webHook:log:list"),
@@ -2681,6 +2682,7 @@ mod tests {
             ("GET", "/monitor/webHook/log/list"),
             ("POST", "/monitor/webHook/log/export"),
             ("DELETE", "/monitor/webHook/log/clean"),
+            ("POST", "/monitor/webHook/log/dead-letter/retry"),
             ("POST", "/monitor/webHook/log/{ids}/retry"),
             ("GET", "/monitor/webHook/log/{id}"),
             ("DELETE", "/monitor/webHook/log/{id}"),

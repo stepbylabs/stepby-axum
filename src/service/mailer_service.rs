@@ -880,9 +880,8 @@ mod tests {
                 } else if upper.starts_with("QUIT") {
                     write_half.write_all(b"221 Bye\r\n").await.unwrap();
                     break;
-                } else if upper.starts_with("RSET") || upper.starts_with("NOOP") {
-                    write_half.write_all(b"250 OK\r\n").await.unwrap();
                 } else {
+                    // RSET / NOOP 与其它非 DATA 命令同属无副作用应答分支（b661 clippy 收敛）。
                     write_half.write_all(b"250 OK\r\n").await.unwrap();
                 }
             }
@@ -1306,7 +1305,7 @@ TsRXYl5gcIPDk0t44waNp7BhMJicQRJrKV2JnIiImWN49y7taFSFao9CWdLWsrTJ
         );
         let ok_after = crate::observability::metrics::MetricsRegistry::global()
             .notify_channel_delivery_count("email", "ok");
-        assert!(ok_after >= ok_before + 1, "email 成功指标必须递增");
+        assert!(ok_after > ok_before, "email 成功指标必须递增");
         let _ = std::fs::remove_file(&ca_path);
     }
 
@@ -1394,7 +1393,7 @@ TsRXYl5gcIPDk0t44waNp7BhMJicQRJrKV2JnIiImWN49y7taFSFao9CWdLWsrTJ
         assert!(data.is_empty(), "不得有任何明文 DATA 落入收件桩");
         let failed_after = crate::observability::metrics::MetricsRegistry::global()
             .notify_channel_delivery_count("email", "failed");
-        assert!(failed_after >= failed_before + 1, "email 失败指标必须递增");
+        assert!(failed_after > failed_before, "email 失败指标必须递增");
         let _ = std::fs::remove_file(&ca_path);
     }
 
