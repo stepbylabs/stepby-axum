@@ -24,6 +24,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use passkey_server::error::{PasskeyError, Result as PasskeyResult};
 use passkey_server::types::{
@@ -40,7 +42,7 @@ use utoipa::ToSchema;
 
 use crate::common::ServiceError;
 use crate::common::features::{FeatureSet, mode_reaches};
-use crate::config::settings::{ResolvedWebauthn, Settings};
+use crate::config::settings::{ResolvedWebauthn, ResolvedWebauthnEntry, Settings};
 use crate::entity::sys_user::Model as SysUserModel;
 use crate::entity::sys_user_credential::{
     ActiveModel as CredentialActiveModel, Model as CredentialModel,
@@ -275,11 +277,11 @@ impl WebauthnService {
             .ok_or_else(|| ServiceError::new(503, crate::tr!("error.webauthn.config_missing")))
     }
 
-    fn passkey_config(&self, r: &ResolvedWebauthn) -> PasskeyConfig {
+    fn passkey_config(&self, r: &ResolvedWebauthn, entry: &ResolvedWebauthnEntry) -> PasskeyConfig {
         PasskeyConfig {
-            rp_id: r.rp_id.clone(),
+            rp_id: entry.rp_id.clone(),
             rp_name: r.rp_name.clone(),
-            origin: r.origin.clone(),
+            origin: entry.origin.clone(),
             state_ttl: i64::try_from(r.state_ttl_secs).unwrap_or(300),
         }
     }
@@ -326,11 +328,19 @@ impl WebauthnService {
     // ---------- 自助：注册 / 管理 ----------
 
     /// 开始注册：返回发送给 `navigator.credentials.create` 的 options（JSON）。
-    pub async fn register_start(&self, user_id: i64) -> Result<serde_json::Value, ServiceError> {
+    ///
+    /// `origin_header`：浏览器 `Origin` 请求头（b671 多信任入口时用于选择 `rp.id`；
+    /// 缺省/未知 ⇒ 回落主入口，保持单入口兼容）。
+    pub async fn register_start(
+        &self,
+        user_id: i64,
+        origin_header: Option<&str>,
+    ) -> Result<serde_json::Value, ServiceError> {
         self.ensure_enabled()?;
         let resolved = self.ensure_ready()?.clone();
+        let entry = select_entry_for_origin_header(&resolved, origin_header);
         let user = self.load_active_user(user_id).await?;
-        let config = self.passkey_config(&resolved);
+        let config = self.passkey_config(&resolved, entry);
         let display_name = if user.nick_name.trim().is_empty() {
             user.user_name.clone()
         } else {
@@ -358,7 +368,10 @@ impl WebauthnService {
         self.ensure_enabled()?;
         let resolved = self.ensure_ready()?.clone();
         let user = self.load_active_user(user_id).await?;
-        let config = self.passkey_config(&resolved);
+        // b671：按 clientDataJSON.origin 匹配信任入口，再以该入口的 rp_id 校验 rpIdHash。
+        // 未知 origin 回落主入口（库返回 OriginMismatch，统一 400，不泄露允许列表）。
+        let entry = select_entry_for_client_data(&resolved, &dto.response.client_data_json);
+        let config = self.passkey_config(&resolved, entry);
         // b274（W-2）：指纹在 move 进 lib 前提取（见 claim_assertion_consumed）。
         let digest = assertion_digest(
             &dto.id,
@@ -470,10 +483,18 @@ impl WebauthnService {
     /// `allowCredentials` 限定为**该用户已绑定的凭据**。
     ///
     /// 反枚举：用户不存在 / 停用 / 租户停用 / 无凭据 ⇒ 统一 401（与密码登录失败同形）。
-    pub async fn login_start(&self, username: &str) -> Result<serde_json::Value, ServiceError> {
+    ///
+    /// `origin_header`：浏览器 `Origin` 请求头（b671 多信任入口时选择入口的 `rp.id`；
+    /// 缺省/未知 ⇒ 回落主入口）。
+    pub async fn login_start(
+        &self,
+        username: &str,
+        origin_header: Option<&str>,
+    ) -> Result<serde_json::Value, ServiceError> {
         self.ensure_enabled()?;
         let resolved = self.ensure_ready()?.clone();
-        let config = self.passkey_config(&resolved);
+        let entry = select_entry_for_origin_header(&resolved, origin_header);
+        let config = self.passkey_config(&resolved, entry);
         let user = self.load_login_user(username).await?;
         let credentials = self
             .cred_repo
@@ -506,8 +527,11 @@ impl WebauthnService {
     ) -> Result<SysUserModel, ServiceError> {
         self.ensure_enabled()?;
         let resolved = self.ensure_ready()?.clone();
-        let config = self.passkey_config(&resolved);
         let user = self.load_login_user(username).await?;
+        // b671：按 clientDataJSON.origin 匹配信任入口，再以该入口的 rp_id 校验 rpIdHash。
+        // 未知 origin 回落主入口（库返回 OriginMismatch，统一 401，不泄露允许列表）。
+        let entry = select_entry_for_client_data(&resolved, &dto.response.client_data_json);
+        let config = self.passkey_config(&resolved, entry);
         // b274（W-2）：指纹在 move 进 lib 前提取（见 claim_assertion_consumed）。
         let digest = assertion_digest(
             &dto.id,
@@ -525,6 +549,54 @@ impl WebauthnService {
         self.claim_assertion_consumed(&digest).await?;
         Ok(user)
     }
+}
+
+/// `clientDataJSON` Base64url 长度上限（真实负载通常 < 300B；超过即视为异常输入，
+/// 不解码以避免大请求体造成额外内存放大）。
+const CLIENT_DATA_MAX_B64_LEN: usize = 16 * 1024;
+
+/// 开始阶段（options 生成）按浏览器 `Origin` 头选择信任入口。
+///
+/// 规则：`Origin` 头存在且经 [`normalized_origin`](crate::common::url_check::normalized_origin)
+/// 归一后命中 `bindings` ⇒ 用命中入口（多 rp_id 时 `rp.id` 随之变化）；缺省 / `null` /
+/// 未知来源 ⇒ 主入口（存量单入口行为逐字节不变）。未知来源不会在这里报错——完成阶段
+/// 仍会按 `clientDataJSON.origin` 严格匹配，错误来源最终由库返回 `OriginMismatch`。
+fn select_entry_for_origin_header<'a>(
+    resolved: &'a ResolvedWebauthn,
+    origin_header: Option<&str>,
+) -> &'a ResolvedWebauthnEntry {
+    origin_header
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(crate::common::url_check::normalized_origin)
+        .and_then(|origin| resolved.find_by_origin(&origin))
+        .unwrap_or_else(|| resolved.primary())
+}
+
+/// 从 Base64url `clientDataJSON` 解出归一化 `origin`（失败/超长/非字符串 ⇒ `None`）。
+///
+/// 与 `passkey-server` 同口径使用无填充 Base64url 解码；不校验 challenge/type（那是库的
+/// 职责），这里只做"选哪一个信任入口"的只读判定，不改变库的密码学校验。
+pub(crate) fn client_data_origin(client_data_json_b64: &str) -> Option<String> {
+    let trimmed = client_data_json_b64.trim();
+    if trimmed.is_empty() || trimmed.len() > CLIENT_DATA_MAX_B64_LEN {
+        return None;
+    }
+    let bytes = URL_SAFE_NO_PAD.decode(trimmed).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let origin = value.get("origin")?.as_str()?;
+    crate::common::url_check::normalized_origin(origin.trim())
+}
+
+/// 完成阶段按 `clientDataJSON.origin` 选择信任入口；未知来源回落主入口
+/// （库随即返回 `OriginMismatch`，统一 400/401，不向客户端泄露允许入口列表）。
+fn select_entry_for_client_data<'a>(
+    resolved: &'a ResolvedWebauthn,
+    client_data_json_b64: &str,
+) -> &'a ResolvedWebauthnEntry {
+    client_data_origin(client_data_json_b64)
+        .and_then(|origin| resolved.find_by_origin(&origin))
+        .unwrap_or_else(|| resolved.primary())
 }
 
 // ==================== PasskeyStore 实现（SeaORM 落库 + 共享态存储临时态） ====================
@@ -885,8 +957,8 @@ fn map_passkey_error(e: PasskeyError) -> ServiceError {
             tracing::warn!(
                 expected = %expected,
                 got = %got,
-                "WebAuthn 来源失配：配置 origin 与页面服务源不一致 —— 请核对 [webauthn].origin / \
-                 环境变量 WEBAUTHN_ORIGIN 是否等于前端页面真实来源"
+                "WebAuthn 来源失配：页面服务源不在 [webauthn].origin 或 [[webauthn.bindings]] 允许列表内 —— \
+                 请核对 [webauthn].origin / WEBAUTHN_ORIGIN 或 bindings / WEBAUTHN_BINDINGS 与前端页面真实来源"
             );
             ServiceError::bad_request(&crate::tr!("error.webauthn.invalid_response"))
         }
@@ -1102,6 +1174,133 @@ mod tests {
         assert!(
             !body.contains("audit_"),
             "update_counter 是认证记账（数据面），不得写审计——\n             每次登录都会写，加了就等于用登录流水淹没真实变更信号。\n             见 AGENTS 第 21 条：判定问法是「这一行被改掉之后谁的能力变了」。"
+        );
+    }
+
+    /// b671：两份入口（同 rp_id 多 origin + 独立 rp_id），用于入口选择单测。
+    fn multi_entry_resolved() -> ResolvedWebauthn {
+        ResolvedWebauthn {
+            rp_name: "Stepby".into(),
+            state_ttl_secs: 300,
+            entries: vec![
+                ResolvedWebauthnEntry {
+                    rp_id: "localhost".into(),
+                    origin: "http://localhost:5173".into(),
+                },
+                ResolvedWebauthnEntry {
+                    rp_id: "127.0.0.1".into(),
+                    origin: "http://127.0.0.1:8080".into(),
+                },
+            ],
+        }
+    }
+
+    fn b64_json(value: serde_json::Value) -> String {
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&value).expect("JSON 编码失败"))
+    }
+
+    /// b671：开始阶段按 `Origin` 头命中入口；缺省 / 归一化后命中 / 未知 / `null` 的行为。
+    #[test]
+    fn origin_header_selects_matching_entry_and_falls_back_to_primary() {
+        let resolved = multi_entry_resolved();
+        assert_eq!(
+            select_entry_for_origin_header(&resolved, Some("http://127.0.0.1:8080")).rp_id,
+            "127.0.0.1"
+        );
+        assert_eq!(
+            select_entry_for_origin_header(&resolved, Some("HTTP://127.0.0.1:8080")).rp_id,
+            "127.0.0.1",
+            "Origin 头应经归一化后匹配"
+        );
+        assert_eq!(
+            select_entry_for_origin_header(&resolved, Some("http://localhost:5173/")).rp_id,
+            "localhost",
+            "带尾斜杠的 Origin 应归一化后命中主入口"
+        );
+        for fallback in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("null"),
+            Some("https://evil.example"),
+        ] {
+            assert_eq!(
+                select_entry_for_origin_header(&resolved, fallback).rp_id,
+                "localhost",
+                "未知/缺失 Origin 必须回落主入口: {fallback:?}"
+            );
+        }
+    }
+
+    /// b671：clientDataJSON.origin 提取的严格性（大小上限 / 非法编码 / 非法 origin 均 None）。
+    #[test]
+    fn client_data_origin_is_extracted_strictly() {
+        let ok = b64_json(serde_json::json!({
+            "type": "webauthn.get",
+            "challenge": "x",
+            "origin": "http://127.0.0.1:8080"
+        }));
+        assert_eq!(
+            client_data_origin(&ok).as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        let upper = b64_json(serde_json::json!({
+            "origin": "HTTP://LOCALHOST:5173"
+        }));
+        assert_eq!(
+            client_data_origin(&upper).as_deref(),
+            Some("http://localhost:5173")
+        );
+
+        assert!(client_data_origin("not-base64!!!").is_none());
+        assert!(client_data_origin(&URL_SAFE_NO_PAD.encode(b"not-json")).is_none());
+        assert!(
+            client_data_origin(&b64_json(serde_json::json!({"type": "webauthn.get"}))).is_none(),
+            "缺少 origin 必须 None"
+        );
+        assert!(
+            client_data_origin(&b64_json(serde_json::json!({
+                "origin": "https://example.com/path"
+            })))
+            .is_none(),
+            "带路径的 origin 不是合法浏览器 origin"
+        );
+        assert!(
+            client_data_origin(&"A".repeat(CLIENT_DATA_MAX_B64_LEN + 1)).is_none(),
+            "超长 clientDataJSON 不得解码"
+        );
+    }
+
+    /// b671：完成阶段按 clientDataJSON.origin 选入口（含 rp_id 成对）；未知/坏包回落主入口
+    /// （由库返回 OriginMismatch / 校验失败，不在此处放宽）。
+    #[test]
+    fn client_data_selection_uses_origin_bound_entry_and_falls_back() {
+        let resolved = multi_entry_resolved();
+        let second = b64_json(serde_json::json!({
+            "type": "webauthn.get",
+            "challenge": "c",
+            "origin": "http://127.0.0.1:8080"
+        }));
+        assert_eq!(
+            select_entry_for_client_data(&resolved, &second).rp_id,
+            "127.0.0.1",
+            "命中的 origin 必须选用其成对 rp_id"
+        );
+
+        let unknown = b64_json(serde_json::json!({
+            "type": "webauthn.get",
+            "challenge": "c",
+            "origin": "https://evil.example"
+        }));
+        assert_eq!(
+            select_entry_for_client_data(&resolved, &unknown).rp_id,
+            "localhost",
+            "未知 origin 回落主入口（随后由库判 OriginMismatch）"
+        );
+        assert_eq!(
+            select_entry_for_client_data(&resolved, "garbage").rp_id,
+            "localhost",
+            "无法解析的 clientDataJSON 回落主入口（随后由库判无效响应）"
         );
     }
 }

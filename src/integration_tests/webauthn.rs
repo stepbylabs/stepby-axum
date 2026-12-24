@@ -25,6 +25,7 @@ use axum::http::{Method, Request, StatusCode};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 
 use super::TestContext;
+use crate::config::settings::WebauthnBinding;
 use crate::entity::sys_user_credential;
 
 const FEATURE: &str = "auth.webauthn";
@@ -621,6 +622,252 @@ async fn test_login_wrong_origin_or_rp_id_rejected() {
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "错误 rp_id 必须被拒: {v}");
     assert_eq!(v["code"], 401);
+}
+
+// ==================== b671：多信任入口（多 origin / 多 rp_id） ====================
+
+/// 多信任入口上下文：主入口 localhost:5173（rp_id=localhost），
+/// 额外绑定 localhost:8080（同 rp_id 多 origin）与 127.0.0.1:8080（独立 rp_id）。
+async fn webauthn_multi_ctx() -> TestContext {
+    TestContext::new_with(&[(FEATURE, "on")], |s| {
+        s.webauthn.rp_id = "localhost".to_string();
+        s.webauthn.origin = TEST_ORIGIN.to_string();
+        s.webauthn.bindings = vec![
+            WebauthnBinding {
+                origin: "http://localhost:8080".to_string(),
+                rp_id: "localhost".to_string(),
+            },
+            WebauthnBinding {
+                origin: "http://127.0.0.1:8080".to_string(),
+                rp_id: "127.0.0.1".to_string(),
+            },
+        ];
+    })
+    .await
+}
+
+fn with_origin(mut req: Request<Body>, origin: &str) -> Request<Body> {
+    req.headers_mut()
+        .insert("origin", origin.parse().expect("构造 Origin 头失败"));
+    req
+}
+
+async fn register_start_with_origin(ctx: &TestContext, origin: &str) -> serde_json::Value {
+    let req = with_origin(
+        authed_request(
+            ctx,
+            Method::POST,
+            "/system/user/webauthn/register/start",
+            Some(serde_json::json!({})),
+        ),
+        origin,
+    );
+    let (status, v) = ctx.send_raw(req).await;
+    assert_eq!(status, StatusCode::OK, "register/start 应成功: {v}");
+    assert_eq!(v["code"], 200, "register/start 业务码应为 200: {v}");
+    v["data"].clone()
+}
+
+/// 用给定 origin + start 返回的 options 完成注册（证明对象按 options.rp.id 生成）
+async fn register_finish_with_options(
+    ctx: &TestContext,
+    auth: &SoftAuthenticator,
+    name: &str,
+    origin: &str,
+    options: &serde_json::Value,
+) {
+    let challenge = options["challenge"]
+        .as_str()
+        .expect("options 应含 challenge");
+    let rp_id = options["rp"]["id"].as_str().expect("options 应含 rp.id");
+    let (client_data_json, attestation_object) = auth.attest(rp_id, challenge, origin);
+    let body = serde_json::json!({
+        "id": auth.credential_id_b64(),
+        "rawId": auth.credential_id_b64(),
+        "type": "public-key",
+        "response": {
+            "clientDataJSON": client_data_json,
+            "attestationObject": attestation_object,
+        },
+        "name": name,
+    });
+    let v = ctx
+        .post_json("/system/user/webauthn/register/finish", body)
+        .await;
+    assert_eq!(v["code"], 200, "多入口注册应成功: {v}");
+}
+
+async fn login_start_with_origin(ctx: &TestContext, origin: Option<&str>) -> serde_json::Value {
+    let req = public_request(
+        ctx,
+        "/login/webauthn/start",
+        serde_json::json!({ "username": "admin" }),
+    );
+    let req = match origin {
+        Some(o) => with_origin(req, o),
+        None => req,
+    };
+    let (status, v) = ctx.send_raw(req).await;
+    assert_eq!(status, StatusCode::OK, "login/start 应成功: {v}");
+    assert_eq!(v["code"], 200);
+    v["data"].clone()
+}
+
+/// ⑩ 多信任入口完整链路：多 origin 同 rp_id + 独立 rp_id 的注册/登录；
+/// 并验证"origin ↔ rp_id 必须成对"（允许的 origin 配错误的 rpIdHash、未知 origin 均被拒）。
+#[tokio::test]
+async fn test_multi_trust_anchor_origin_and_rp_id_roundtrip() {
+    let ctx = webauthn_multi_ctx().await;
+
+    // ---------- A. 独立 rp_id 入口（127.0.0.1:8080）----------
+    let auth_rp = SoftAuthenticator::new();
+    let start_options = register_start_with_origin(&ctx, "http://127.0.0.1:8080").await;
+    assert_eq!(
+        start_options["rp"]["id"], "127.0.0.1",
+        "Origin 头应选择对应 rp_id 入口: {start_options}"
+    );
+    register_finish_with_options(
+        &ctx,
+        &auth_rp,
+        "rp-key",
+        "http://127.0.0.1:8080",
+        &start_options,
+    )
+    .await;
+
+    let options = login_start_with_origin(&ctx, Some("http://127.0.0.1:8080")).await;
+    assert_eq!(
+        options["rpId"], "127.0.0.1",
+        "登录开始 options.rpId 应随之切换: {options}"
+    );
+    let challenge = options["challenge"].as_str().expect("应含 challenge");
+    let assertion = auth_rp.assert("127.0.0.1", challenge, "http://127.0.0.1:8080", 1);
+    let (status, v) = ctx
+        .send_raw(public_request(
+            &ctx,
+            "/login/webauthn/finish",
+            assertion.login_body(&auth_rp.credential_id_b64()),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "独立 rp_id 入口登录应成功: {v}");
+    assert_eq!(v["code"], 200);
+    let token = v["token"].as_str().expect("应返回 token").to_string();
+    let mut req = Request::builder()
+        .method(Method::GET)
+        .uri("/getInfo")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .expect("构造 getInfo 请求失败");
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from((ctx.peer_ip, 4321))));
+    let (status, v) = ctx.send_raw(req).await;
+    assert_eq!(status, StatusCode::OK, "多入口登录令牌应可用: {v}");
+    assert_eq!(v["user"]["userName"], "admin");
+
+    // ---------- B. 同 rp_id 多 origin（localhost:8080）----------
+    let auth_origin = SoftAuthenticator::new();
+    let start_options = register_start_with_origin(&ctx, "http://localhost:8080").await;
+    assert_eq!(
+        start_options["rp"]["id"], "localhost",
+        "同 rp_id 多 origin 入口应使用 localhost: {start_options}"
+    );
+    register_finish_with_options(
+        &ctx,
+        &auth_origin,
+        "origin-key",
+        "http://localhost:8080",
+        &start_options,
+    )
+    .await;
+
+    let options = login_start_with_origin(&ctx, Some("http://localhost:8080")).await;
+    assert_eq!(options["rpId"], "localhost");
+    let challenge = options["challenge"].as_str().expect("应含 challenge");
+    let assertion = auth_origin.assert("localhost", challenge, "http://localhost:8080", 1);
+    let (status, v) = ctx
+        .send_raw(public_request(
+            &ctx,
+            "/login/webauthn/finish",
+            assertion.login_body(&auth_origin.credential_id_b64()),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "第二 origin 入口登录应成功: {v}");
+    assert_eq!(v["code"], 200);
+
+    // ---------- C. 负路径：允许的 origin + 错误的 rp_id（非同一条绑定）----------
+    let options = login_start_with_origin(&ctx, Some("http://localhost:8080")).await;
+    let challenge = options["challenge"].as_str().expect("应含 challenge");
+    let mismatched_rp = auth_rp.assert("127.0.0.1", challenge, "http://localhost:8080", 2);
+    let (status, v) = ctx
+        .send_raw(public_request(
+            &ctx,
+            "/login/webauthn/finish",
+            mismatched_rp.login_body(&auth_rp.credential_id_b64()),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "允许的 origin 配非本入口的 rp_id 必须被拒（防信任锚并集绕过）: {v}"
+    );
+    assert_eq!(v["code"], 401);
+
+    // ---------- D. 负路径：未知 origin ----------
+    let options = login_start_with_origin(&ctx, Some("http://localhost:8080")).await;
+    let challenge = options["challenge"].as_str().expect("应含 challenge");
+    let unknown_origin = auth_origin.assert("localhost", challenge, "http://evil.example", 2);
+    let (status, v) = ctx
+        .send_raw(public_request(
+            &ctx,
+            "/login/webauthn/finish",
+            unknown_origin.login_body(&auth_origin.credential_id_b64()),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "未知 origin 即使 rp_id 在允许列表也必须被拒: {v}"
+    );
+    assert_eq!(v["code"], 401);
+
+    // ---------- E. 缺省 Origin 头回落主入口（存量兼容）----------
+    let options = login_start_with_origin(&ctx, None).await;
+    assert_eq!(
+        options["rpId"], "localhost",
+        "无 Origin 头时应回落主入口 rp_id: {options}"
+    );
+}
+
+/// ⑪ 多信任入口配置非法（rp_id 不是 origin host 的后缀）⇒ `resolved()` 返回 None，
+/// 端点返回 503（fail-closed），不得跳过坏项仍用合法主入口放行。
+#[tokio::test]
+async fn test_invalid_bindings_fail_closed_with_503() {
+    let ctx = TestContext::new_with(&[(FEATURE, "on")], |s| {
+        s.webauthn.rp_id = "localhost".to_string();
+        s.webauthn.origin = TEST_ORIGIN.to_string();
+        s.webauthn.bindings = vec![WebauthnBinding {
+            origin: "https://app.example.com".to_string(),
+            rp_id: "evil.example".to_string(),
+        }];
+    })
+    .await;
+
+    let req = with_origin(
+        authed_request(
+            &ctx,
+            Method::POST,
+            "/system/user/webauthn/register/start",
+            Some(serde_json::json!({})),
+        ),
+        TEST_ORIGIN,
+    );
+    let (status, v) = ctx.send_raw(req).await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "非法 bindings 必须整体 fail-closed 返回 503: {v}"
+    );
+    assert_eq!(v["code"], 503);
 }
 
 /// 软件认证器（纯 Rust 真密码学）：ES256 密钥 + COSE_Key/authData/attestationObject + 真签名。

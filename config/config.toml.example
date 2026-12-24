@@ -882,6 +882,22 @@ rp_id = ""               # 留空 ⇒ 从 [server].cors_origins 首个来源的 
 rp_name = "Stepby"        # 浏览器 passkey 提示中展示的依赖方名称
 origin = ""              # 留空 ⇒ 取 [server].cors_origins 首个来源
 state_ttl_secs = 300     # 挑战 / 会话临时态 TTL（秒，至少 1）
+bindings = []            # b671：额外信任入口（多 origin / 多 rp_id）；空 = 仅用上方主入口（存量行为不变）
+#
+# 多信任入口（b671）：同一实例同时服务多个前端 origin，或同一 origin 使用独立 rp_id。
+# 追加条目时把上面 `bindings = []` 这一行删掉，改用下面的数组表写法（可重复）：
+# [[webauthn.bindings]]
+# origin = "https://admin.example.com"   # 前端真实服务源（含 scheme；会规范化为浏览器 origin 序列化）
+# rp_id = "example.com"                  # 留空 ⇒ 从该 origin 推导注册域；必须等于 origin host 或是其子域
+#
+# [[webauthn.bindings]]
+# origin = "https://ops.example.com"
+# rp_id = "ops.example.com"              # 允许独立 rp_id（浏览器按 rp_id 隔离凭据）
+#
+# 整段 fail-closed：任一 entry 非法 / 同一 origin 绑定不同 rp_id / 超过 32 条 ⇒ 全部入口视为未就绪（请求期 503）。
+# 若主入口 origin/rp_id 都留空且 bindings 非空 ⇒ 不再从 cors_origins 推导主入口，只使用 bindings。
+# 开始阶段按浏览器 Origin 头选择 rp.id；完成阶段按 clientDataJSON.origin 匹配 entry 并校验对应 rp_id 的 rpIdHash。
+# 环境变量 WEBAUTHN_BINDINGS 可用 JSON 数组覆盖：[{"origin":"https://app.example.com","rp_id":"example.com"}]
 #
 # ⚠️ origin 是 WebAuthn 的**信任锚**，必须等于**前端页面的真实服务源**（含 scheme + host + 端口）。
 #    它决定浏览器 clientDataJSON.origin 的比对基准；不一致 ⇒ register/finish 一律 400

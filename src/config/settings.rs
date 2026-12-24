@@ -1561,6 +1561,25 @@ fn default_upload_scan_fail_closed() -> bool {
     true
 }
 
+/// WebAuthn 额外信任入口（b671）：把 `origin` 与可选的 `rp_id` 绑定在一起。
+///
+/// 用途：同一实例同时服务多个前端来源（例如 `https://admin.example.com` 与
+/// `https://ops.example.com`，或租户自定义域名），或同一来源下使用独立 `rp_id`。
+/// 每一项都必须满足 WebAuthn 的同源后缀约束（`origin` 的 host == `rp_id` 或是其子域）；
+/// 任一非法项会让整段配置 fail-closed（请求期 503），不静默丢弃错误项。
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct WebauthnBinding {
+    /// 前端真实服务源（含 scheme，如 `https://admin.example.com`）。
+    #[serde(default)]
+    pub origin: String,
+    /// 依赖方标识（不含 scheme/端口）。留空 ⇒ 从该 `origin` 推导注册域。
+    #[serde(default)]
+    pub rp_id: String,
+}
+
+/// 额外信任入口上限（防配置膨胀导致每请求线性扫描放大；超限 fail-closed）。
+const WEBAUTHN_MAX_BINDINGS: usize = 32;
+
 /// WebAuthn / Passkey 配置（`[webauthn]` 段）——能力位 `auth.webauthn` 的**配置面**。
 ///
 /// # 定位
@@ -1570,29 +1589,41 @@ fn default_upload_scan_fail_closed() -> bool {
 ///   `clientDataJSON.origin` 校验），配错即认证恒失败；
 /// - 二者留空时从 `[server].cors_origins` 首个来源**推导兜底**（见 [`Self::resolved`]）——
 ///   同源部署（后端嵌入前端）下推导结果与浏览器实际 origin 一致，开箱可用；
+/// - `bindings`（b671）可追加**多个可信入口**（多 origin / 多 rp_id）：请求开始阶段按
+///   浏览器 `Origin` 头选择入口（缺省回落主入口），完成阶段按 `clientDataJSON.origin`
+///   匹配入口，再以该入口的 `rp_id` 校验 `rpIdHash`；`bindings` 为空时与单入口逐字节等价；
 /// - 能力位开启但推导/配置仍为空或非法时，启动打 **WARN**（拒绝静默失效，参照 `[acme]` /
 ///   `[events]` 的既有写法），请求期返回 503（服务器未就绪）而非静默 500。
 ///
 /// # 安全姿态
 ///
-/// 默认值（`rp_id` / `origin` 空）= 与"未配置"等价；能力位缺省 `off` ⇒ 端点 404，
-/// 与改造前逐字节等价（关闭态即安全态）。
+/// 默认值（`rp_id` / `origin` 空、`bindings` 空）= 与"未配置"等价；能力位缺省 `off` ⇒
+/// 端点 404，与改造前逐字节等价（关闭态即安全态）。`bindings` 任一非法项 /
+/// 超过 `WEBAUTHN_MAX_BINDINGS`（32） / 同一 origin 绑定不同 rp_id ⇒ 整体视为未就绪
+/// （fail-closed：宁可不启用也不放行相互矛盾的信任锚）。
 #[derive(Clone, Debug, Deserialize)]
 pub struct WebauthnConfig {
-    /// 依赖方标识（如 `example.com`；**不含 scheme 与端口**）。留空 ⇒ 从
+    /// 主依赖方标识（如 `example.com`；**不含 scheme 与端口**）。留空 ⇒ 从
     /// `[server].cors_origins` 首个来源的 host 推导注册域。
     #[serde(default)]
     pub rp_id: String,
-    /// 依赖方显示名（浏览器 passkey 提示中展示）。默认 `Stepby`。
+    /// 主依赖方显示名（浏览器 passkey 提示中展示）。默认 `Stepby`。
     #[serde(default = "default_webauthn_rp_name")]
     pub rp_name: String,
-    /// 期望来源（如 `https://example.com`，**含 scheme**）。留空 ⇒ 取
+    /// 主期望来源（如 `https://example.com`，**含 scheme**）。留空 ⇒ 取
     /// `[server].cors_origins` 首个来源。
     #[serde(default)]
     pub origin: String,
     /// 挑战 / 会话临时态 TTL（秒，默认 300，至少 1）
     #[serde(default = "default_webauthn_state_ttl_secs")]
     pub state_ttl_secs: u64,
+    /// 额外信任入口（`[[webauthn.bindings]]`，b671，多 origin / 多 rp_id）。
+    ///
+    /// 留空 = 只用上方主入口（含 `cors_origins` 推导，存量部署行为不变）。
+    /// 若主入口字段（`origin` / `rp_id`）都留空且本列表非空 ⇒ 不再从 `cors_origins`
+    /// 推导主入口，仅使用本列表（避免"没配主入口却悄悄多信任一个来源"）。
+    #[serde(default)]
+    pub bindings: Vec<WebauthnBinding>,
 }
 
 impl Default for WebauthnConfig {
@@ -1602,26 +1633,35 @@ impl Default for WebauthnConfig {
             rp_name: default_webauthn_rp_name(),
             origin: String::new(),
             state_ttl_secs: default_webauthn_state_ttl_secs(),
+            bindings: Vec::new(),
         }
     }
 }
 
 impl WebauthnConfig {
-    /// 解析出**本次运行的有效 WebAuthn 参数**；`None` = 未配置且无法推导 / 推导结果非法。
+    /// 解析出**本次运行的有效 WebAuthn 参数**；`None` = 未配置且无法推导 / 存在非法项。
     ///
     /// 推导规则（仅在对应字段为空时启用）：
-    /// - `origin` ← `[server].cors_origins` 首个非空来源；
-    /// - `rp_id` ← 该 origin 的 host 的**注册域**（去掉最左子域：`app.example.com` ⇒ `example.com`；
-    ///   `localhost` / IP 原样保留）。
+    /// - 主入口 `origin` ← `[server].cors_origins` 首个非空来源；
+    /// - 主入口 `rp_id` ← 该 origin 的 host 的**注册域**（去掉最左子域：`app.example.com` ⇒ `example.com`；
+    ///   `localhost` / IP 原样保留）；
+    /// - `bindings` 中每项 `rp_id` 留空时按该 `origin` 同法推导。
+    ///
+    /// 主入口与每个 `bindings` 项都必须满足：origin 是合法 http(s) origin（规范化为浏览器
+    /// 序列化）、rp_id 合法、且 `origin` 的 host 等于 `rp_id` 或是其子域（域名的注册后缀关系；
+    /// `localhost` / IP 必须精确相等）。同一 origin 出现不同 rp_id ⇒ 歧义 ⇒ 整体 `None`。
     ///
     /// ⚠️ 注册域推导是**保守启发式**（取末两段标签），对 `a.b.co.uk` 之类的多级公共后缀不精确；
     /// 生产环境请**显式配置** `rp_id`。推导值仅在"使用者未配置"时兜底，且非法时返回 `None`
     /// （fail-closed，宁可不启用也不放行错误信任锚）。
     pub fn resolved(&self, server: &ServerConfig) -> Option<ResolvedWebauthn> {
-        let raw_origin = {
-            let explicit = self.origin.trim();
-            if !explicit.is_empty() {
-                explicit.to_string()
+        let mut entries: Vec<ResolvedWebauthnEntry> = Vec::new();
+        let has_explicit_primary = !self.origin.trim().is_empty() || !self.rp_id.trim().is_empty();
+        // 存量兼容：没配置 bindings 时主入口始终解析（含 cors_origins 推导）；
+        // 配置了 bindings 但主入口两字段都空时，仅使用显式 bindings（不额外推导）。
+        if has_explicit_primary || self.bindings.is_empty() {
+            let raw_origin = if !self.origin.trim().is_empty() {
+                self.origin.trim().to_string()
             } else {
                 server
                     .cors_origins
@@ -1629,38 +1669,112 @@ impl WebauthnConfig {
                     .map(|s| s.trim())
                     .find(|s| !s.is_empty())?
                     .to_string()
+            };
+            // b524：origin 归一为浏览器 origin 序列化（去默认端口/尾斜杠、拒绝路径/查询/凭据），
+            // 避免 `https://example.com:443/` 与浏览器发送的 `https://example.com` 永久失配。
+            let origin = is_valid_webauthn_origin(&raw_origin)?;
+            let rp_id = {
+                let explicit = self.rp_id.trim();
+                if !explicit.is_empty() {
+                    explicit.to_string()
+                } else {
+                    registrable_domain_of_origin(&origin)?
+                }
+            };
+            entries.push(validate_webauthn_entry(origin, rp_id)?);
+        }
+        if self.bindings.len() > WEBAUTHN_MAX_BINDINGS {
+            return None;
+        }
+        for binding in &self.bindings {
+            let origin = is_valid_webauthn_origin(binding.origin.trim())?;
+            let rp_id = {
+                let explicit = binding.rp_id.trim();
+                if !explicit.is_empty() {
+                    explicit.to_string()
+                } else {
+                    registrable_domain_of_origin(&origin)?
+                }
+            };
+            let entry = validate_webauthn_entry(origin, rp_id)?;
+            if let Some(existing) = entries.iter().find(|e| e.origin == entry.origin) {
+                if existing.rp_id == entry.rp_id {
+                    continue; // 完全重复项幂等去重
+                }
+                return None; // 同一 origin 绑定不同 rp_id：信任锚歧义，整体 fail-closed
             }
-        };
-        // b524：origin 归一为浏览器 origin 序列化（去默认端口/尾斜杠、拒绝路径/查询/凭据），
-        // 避免 `https://example.com:443/` 与浏览器发送的 `https://example.com` 永久失配。
-        let origin = is_valid_webauthn_origin(&raw_origin)?;
-        let rp_id = {
-            let explicit = self.rp_id.trim();
-            if !explicit.is_empty() {
-                explicit.to_string()
-            } else {
-                registrable_domain_of_origin(&origin)?
-            }
-        };
-        if !is_valid_rp_id(&rp_id) {
+            entries.push(entry);
+        }
+        if entries.is_empty() {
             return None;
         }
         Some(ResolvedWebauthn {
-            rp_id,
             rp_name: self.rp_name.clone(),
-            origin,
             state_ttl_secs: self.state_ttl_secs.max(1),
+            entries,
         })
     }
 }
 
-/// [`WebauthnConfig::resolved`] 的解析结果（rp_id / origin 必定非空且通过基本合法性校验）。
+/// 校验并规范化单个信任入口（origin 已归一化，rp_id 为原始候选）。
+fn validate_webauthn_entry(origin: String, rp_id: String) -> Option<ResolvedWebauthnEntry> {
+    let rp_id = rp_id.trim().to_ascii_lowercase();
+    if !is_valid_rp_id(&rp_id) {
+        return None;
+    }
+    let parsed = url::Url::parse(&origin).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let matches = if host == rp_id {
+        true
+    } else {
+        let is_ip = host.parse::<std::net::IpAddr>().is_ok();
+        let is_localhost = host == "localhost";
+        // WebAuthn 规范：rp_id 必须等于 host 或是其可注册域后缀；
+        // IP / localhost 只允许精确相等；子域关系要求 rp_id 至少含一个点（拒绝把 TLD 当 rp_id）。
+        !is_ip
+            && !is_localhost
+            && rp_id != "localhost"
+            && rp_id.contains('.')
+            && !rp_id.starts_with('.')
+            && !rp_id.ends_with('.')
+            && !rp_id.contains("..")
+            && host.ends_with(&format!(".{rp_id}"))
+    };
+    if !matches {
+        return None;
+    }
+    Some(ResolvedWebauthnEntry { rp_id, origin })
+}
+
+/// [`WebauthnConfig::resolved`] 的解析结果（至少一个信任入口，均通过合法性校验）。
 #[derive(Clone, Debug)]
 pub struct ResolvedWebauthn {
-    pub rp_id: String,
     pub rp_name: String,
-    pub origin: String,
     pub state_ttl_secs: u64,
+    /// 信任入口列表；`entries[0]` 为主入口（兼容单入口配置）。
+    pub entries: Vec<ResolvedWebauthnEntry>,
+}
+
+/// 单个 WebAuthn 信任入口：`origin` 与必须匹配的 `rp_id` 成对绑定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedWebauthnEntry {
+    pub rp_id: String,
+    pub origin: String,
+}
+
+impl ResolvedWebauthn {
+    /// 主入口（`resolved()` 保证至少一项；手工构造空表时属调用方违约）。
+    pub fn primary(&self) -> &ResolvedWebauthnEntry {
+        self.entries
+            .first()
+            .expect("ResolvedWebauthn::entries 必须非空")
+    }
+
+    /// 按已归一化的浏览器 origin 精确查找入口；未命中返回 `None`。
+    pub fn find_by_origin(&self, origin: &str) -> Option<&ResolvedWebauthnEntry> {
+        self.entries.iter().find(|entry| entry.origin == origin)
+    }
 }
 
 fn default_webauthn_rp_name() -> String {
@@ -4402,7 +4516,7 @@ impl Settings {
     /// 覆盖项：DATABASE_URL / REDIS_URL / JWT_SECRET / JWT_EXPIRE_HOURS /
     /// SERVER_HOST / SERVER_PORT / CORS_ORIGINS（可选，逗号分隔）/
     /// MAIL_PASSWORD / CONFIG_ENC_KEY / …（另见下方 SCIM_* / PAT_* /
-    /// WEBAUTHN_ORIGIN / WEBAUTHN_RP_ID 等）
+    /// WEBAUTHN_ORIGIN / WEBAUTHN_RP_ID / WEBAUTHN_BINDINGS 等）
     fn apply_env_overrides(&mut self) {
         if let Ok(v) = std::env::var("DATABASE_URL") {
             self.database.url = v;
@@ -4766,7 +4880,7 @@ impl Settings {
         {
             self.pat.max_per_user = n;
         }
-        // WebAuthn 信任锚（WEBAUTHN_ORIGIN / WEBAUTHN_RP_ID）：容器/CI/E2E 场景自含注入，
+        // WebAuthn 信任锚（WEBAUTHN_ORIGIN / WEBAUTHN_RP_ID / WEBAUTHN_BINDINGS）：容器/CI/E2E 场景自含注入，
         // 无需改（且不得改）gitignore 的本机 config.toml。
         //
         // ⚠️ origin 必须是**前端页面的真实服务源**（WebAuthn 的信任锚）。E2E 由后端在
@@ -4784,6 +4898,28 @@ impl Settings {
             && !v.trim().is_empty()
         {
             self.webauthn.rp_id = v;
+        }
+        // b671：多信任入口（JSON 数组 `[{"origin":"https://...","rp_id":"..."}]`）。
+        // 空白 ⇒ 忽略（保持文件值）；非空白但解析失败 ⇒ 置一条非法占位使
+        // `resolved()` 返回 None（请求期 503，fail-closed），绝不静默回退到单入口
+        // 让管理员误以为第二条入口已生效。
+        if let Ok(v) = std::env::var("WEBAUTHN_BINDINGS") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                match serde_json::from_str::<Vec<WebauthnBinding>>(trimmed) {
+                    Ok(bindings) => self.webauthn.bindings = bindings,
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "WEBAUTHN_BINDINGS 不是合法 JSON 数组（需 [{{\"origin\":\"...\",\"rp_id\":\"...\"}}]）⇒ WebAuthn 按 fail-closed 置未就绪"
+                        );
+                        self.webauthn.bindings = vec![WebauthnBinding {
+                            origin: "invalid:webauthn-bindings-env".to_string(),
+                            rp_id: String::new(),
+                        }];
+                    }
+                }
+            }
         }
     }
 
@@ -6881,7 +7017,7 @@ template_code = "alertmanager_recovered"
         );
     }
 
-    /// WEBAUTHN_ORIGIN / WEBAUTHN_RP_ID 环境覆盖（容器/CI/E2E 自含，无需改 gitignore 的本机配置）。
+    /// WEBAUTHN_ORIGIN / WEBAUTHN_RP_ID / WEBAUTHN_BINDINGS 环境覆盖（容器/CI/E2E 自含，无需改 gitignore 的本机配置）。
     ///
     /// 可证伪：① 显式非空 ⇒ 覆盖文件值；② 空白/空串 ⇒ **忽略**（fail-safe，不把信任锚清空
     /// 致请求期 503）。环境变量为进程级——本仓**仅本用例**读写 `WEBAUTHN_*`，且断言前后
@@ -6890,16 +7026,21 @@ template_code = "alertmanager_recovered"
     fn test_webauthn_env_override() {
         let old_origin = std::env::var("WEBAUTHN_ORIGIN").ok();
         let old_rp_id = std::env::var("WEBAUTHN_RP_ID").ok();
+        let old_bindings = std::env::var("WEBAUTHN_BINDINGS").ok();
 
         let mut s = make_test_settings();
         s.webauthn.origin = "http://from-file.example".to_string();
         s.webauthn.rp_id = "from-file.example".to_string();
 
         // ① 显式非空 ⇒ 覆盖
-        // SAFETY: 单测内成对设置/还原；仅本用例读写该两变量。
+        // SAFETY: 单测内成对设置/还原；仅本用例读写该三变量。
         unsafe {
             std::env::set_var("WEBAUTHN_ORIGIN", "http://localhost:8080");
             std::env::set_var("WEBAUTHN_RP_ID", "localhost");
+            std::env::set_var(
+                "WEBAUTHN_BINDINGS",
+                r#"[{"origin":"http://localhost:8080","rp_id":"localhost"},{"origin":"http://127.0.0.1:8080","rp_id":"127.0.0.1"}]"#,
+            );
         }
         s.apply_env_overrides();
         assert_eq!(
@@ -6907,11 +7048,17 @@ template_code = "alertmanager_recovered"
             "显式 origin 应覆盖文件值"
         );
         assert_eq!(s.webauthn.rp_id, "localhost", "显式 rp_id 应覆盖文件值");
+        assert_eq!(
+            s.webauthn.bindings.len(),
+            2,
+            "显式 JSON 数组应覆盖 bindings"
+        );
 
         // ② 空白/空串 ⇒ 忽略（保持上次值，不静默清空信任锚）
         unsafe {
             std::env::set_var("WEBAUTHN_ORIGIN", "   ");
             std::env::set_var("WEBAUTHN_RP_ID", "");
+            std::env::set_var("WEBAUTHN_BINDINGS", "   ");
         }
         s.apply_env_overrides();
         assert_eq!(
@@ -6921,6 +7068,21 @@ template_code = "alertmanager_recovered"
         assert_eq!(
             s.webauthn.rp_id, "localhost",
             "空 rp_id 应忽略（保持上次值）"
+        );
+        assert_eq!(
+            s.webauthn.bindings.len(),
+            2,
+            "空白 bindings 应忽略（保持上次值）"
+        );
+
+        // ③ 非空白但非法 JSON ⇒ 置未就绪（fail-closed），不回退成单入口假成功
+        unsafe {
+            std::env::set_var("WEBAUTHN_BINDINGS", "not-json");
+        }
+        s.apply_env_overrides();
+        assert!(
+            s.webauthn.resolved(&s.server).is_none(),
+            "非法 WEBAUTHN_BINDINGS 必须 fail-closed 使 resolved 返回 None"
         );
 
         // 还原进程环境
@@ -6932,6 +7094,10 @@ template_code = "alertmanager_recovered"
             match old_rp_id {
                 Some(v) => std::env::set_var("WEBAUTHN_RP_ID", v),
                 None => std::env::remove_var("WEBAUTHN_RP_ID"),
+            }
+            match old_bindings {
+                Some(v) => std::env::set_var("WEBAUTHN_BINDINGS", v),
+                None => std::env::remove_var("WEBAUTHN_BINDINGS"),
             }
         }
     }
@@ -7268,6 +7434,195 @@ mod url_policy_tests {
         ] {
             assert!(!is_valid_rp_id(bad), "{bad:?} 不得作为 rp_id");
         }
+    }
+
+    fn server_with_cors(cors: &[&str]) -> ServerConfig {
+        let mut s: Settings = toml::from_str(include_str!("../../config/config.toml.example"))
+            .expect("config.toml.example 应可解析");
+        s.server.cors_origins = cors.iter().map(|v| (*v).to_string()).collect();
+        s.server
+    }
+
+    /// b671：存量单入口配置解析结果与改造前等价（主入口仍在 entries[0]）。
+    #[test]
+    fn webauthn_legacy_single_anchor_resolves_unchanged() {
+        let cfg = WebauthnConfig {
+            rp_id: "Example.COM".into(),
+            origin: "https://app.example.com:443/".into(),
+            ..Default::default()
+        };
+        let resolved = cfg.resolved(&server_with_cors(&[])).expect("单入口应解析");
+        assert_eq!(resolved.entries.len(), 1);
+        assert_eq!(resolved.primary().origin, "https://app.example.com");
+        assert_eq!(resolved.primary().rp_id, "example.com");
+        assert_eq!(resolved.state_ttl_secs, 300);
+        assert_eq!(resolved.rp_name, "Stepby");
+    }
+
+    /// b671：多 origin（同 rp_id）与多 rp_id 入口同时解析；rp_id 留空按该 origin 推导；
+    /// 完全重复的 binding 幂等去重，不增加入口数。
+    #[test]
+    fn webauthn_bindings_support_multi_origin_and_multi_rp_id() {
+        let cfg = WebauthnConfig {
+            rp_id: "localhost".into(),
+            origin: "http://localhost:5173".into(),
+            bindings: vec![
+                WebauthnBinding {
+                    origin: "http://localhost:8080".into(),
+                    rp_id: String::new(),
+                },
+                WebauthnBinding {
+                    origin: "https://ops.example.com:443/".into(),
+                    rp_id: "OPS.Example.COM".into(),
+                },
+                WebauthnBinding {
+                    origin: "http://localhost:5173".into(),
+                    rp_id: "localhost".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let resolved = cfg.resolved(&server_with_cors(&[])).expect("多入口应解析");
+        assert_eq!(
+            resolved.entries.len(),
+            3,
+            "重复项应去重: {:?}",
+            resolved.entries
+        );
+        assert_eq!(
+            resolved
+                .find_by_origin("http://localhost:8080")
+                .map(|e| e.rp_id.as_str()),
+            Some("localhost"),
+            "localhost origin 的 rp_id 推导为 localhost"
+        );
+        assert_eq!(
+            resolved
+                .find_by_origin("https://ops.example.com")
+                .map(|e| e.rp_id.as_str()),
+            Some("ops.example.com"),
+            "显式 rp_id 应小写规范化并按 origin 精确匹配"
+        );
+        assert_eq!(resolved.primary().origin, "http://localhost:5173");
+    }
+
+    /// b671：主入口两字段都空且 bindings 非空 ⇒ 只使用显式 bindings，
+    /// 不再从 cors_origins 悄悄推导额外主入口。
+    #[test]
+    fn webauthn_bindings_only_skips_cors_derived_primary() {
+        let cfg = WebauthnConfig {
+            bindings: vec![WebauthnBinding {
+                origin: "https://admin.example.com".into(),
+                rp_id: "example.com".into(),
+            }],
+            ..Default::default()
+        };
+        let resolved = cfg
+            .resolved(&server_with_cors(&["http://localhost:5173"]))
+            .expect("仅 bindings 应解析");
+        assert_eq!(resolved.entries.len(), 1);
+        assert_eq!(resolved.primary().origin, "https://admin.example.com");
+        assert_eq!(resolved.primary().rp_id, "example.com");
+    }
+
+    /// b671：任一 bindings 项非法 / 同 origin 绑定不同 rp_id / 超过上限 ⇒ 整体 None（fail-closed）。
+    /// 每个反例都必须是"跳过坏项仍能用好项"会静默放行错误信任锚的形态。
+    #[test]
+    fn webauthn_bindings_fail_closed_on_invalid_or_ambiguous_entries() {
+        let base = || WebauthnConfig {
+            rp_id: "localhost".into(),
+            origin: "http://localhost:5173".into(),
+            ..Default::default()
+        };
+        let bad_cases = [
+            // origin 带路径
+            WebauthnBinding {
+                origin: "https://example.com/app".into(),
+                rp_id: "example.com".into(),
+            },
+            // rp_id 不是 origin host 的后缀
+            WebauthnBinding {
+                origin: "https://app.example.com".into(),
+                rp_id: "evil.example".into(),
+            },
+            // 拒绝把 TLD 当 rp_id（app.example.com 的 ".com" 后缀不算合法信任关系）
+            WebauthnBinding {
+                origin: "https://app.example.com".into(),
+                rp_id: "com".into(),
+            },
+            // IP 只允许精确相等，不接受 "0.0.1" 之类的后缀
+            WebauthnBinding {
+                origin: "http://127.0.0.1:8080".into(),
+                rp_id: "0.0.1".into(),
+            },
+            // localhost 只允许精确相等
+            WebauthnBinding {
+                origin: "http://foo.localhost:8080".into(),
+                rp_id: "localhost".into(),
+            },
+            // 空 origin
+            WebauthnBinding {
+                origin: "  ".into(),
+                rp_id: "example.com".into(),
+            },
+        ];
+        for binding in bad_cases {
+            let mut cfg = base();
+            cfg.bindings = vec![
+                WebauthnBinding {
+                    origin: "https://ok.example.com".into(),
+                    rp_id: "example.com".into(),
+                },
+                binding.clone(),
+            ];
+            assert!(
+                cfg.resolved(&server_with_cors(&[])).is_none(),
+                "非法 binding 必须整段 fail-closed: {binding:?}"
+            );
+        }
+
+        // 同一 origin 绑定不同 rp_id（两者单独看都满足后缀关系）⇒ 歧义 ⇒ fail-closed
+        let ambiguous = WebauthnConfig {
+            rp_id: "app.example.com".into(),
+            origin: "https://app.example.com".into(),
+            bindings: vec![WebauthnBinding {
+                origin: "https://app.example.com".into(),
+                rp_id: "example.com".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(
+            ambiguous.resolved(&server_with_cors(&[])).is_none(),
+            "同 origin 绑定不同 rp_id 必须 fail-closed"
+        );
+
+        // 超过上限
+        let mut too_many = base();
+        too_many.bindings = (0..=WEBAUTHN_MAX_BINDINGS)
+            .map(|i| WebauthnBinding {
+                origin: format!("https://a{i}.example.com"),
+                rp_id: "example.com".into(),
+            })
+            .collect();
+        assert!(
+            too_many.resolved(&server_with_cors(&[])).is_none(),
+            "bindings 超过上限必须 fail-closed"
+        );
+    }
+
+    /// b671：出厂模板 `bindings = []` 缺省为空 ⇒ resolved 仍走原推导路径。
+    #[test]
+    fn webauthn_template_defaults_to_empty_bindings() {
+        let s: Settings = toml::from_str(include_str!("../../config/config.toml.example"))
+            .expect("config.toml.example 应可解析");
+        assert!(s.webauthn.bindings.is_empty());
+        let resolved = s
+            .webauthn
+            .resolved(&server_with_cors(&["http://localhost:5173"]))
+            .expect("模板应可解析出主入口");
+        assert_eq!(resolved.entries.len(), 1);
+        assert_eq!(resolved.primary().origin, "http://localhost:5173");
+        assert_eq!(resolved.primary().rp_id, "localhost");
     }
 }
 

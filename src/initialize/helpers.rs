@@ -108,10 +108,17 @@ pub(crate) fn init_webauthn_output(settings: &Settings) {
             );
         }
         (true, Some(r)) => {
+            // b671：多信任入口时逐条列出，便于运维核对"浏览器访问源 ↔ rp_id"绑定。
+            let entries = r
+                .entries
+                .iter()
+                .map(|e| format!("{} -> {}", e.origin, e.rp_id))
+                .collect::<Vec<_>>()
+                .join(", ");
             tracing::info!(
-                rp_id = %r.rp_id,
                 rp_name = %r.rp_name,
-                origin = %r.origin,
+                entry_count = r.entries.len(),
+                trust_anchors = %entries,
                 state_ttl_secs = r.state_ttl_secs,
                 "WebAuthn/Passkey：已启用（rp_id / origin 为 WebAuthn 信任锚，配置变更后浏览器旧凭据将失效）"
             );

@@ -58,6 +58,13 @@ fn operator_user_id(operator: &Operator) -> Result<i64, AppError> {
 
 // ==================== 自助：注册 / 凭据管理 ====================
 
+/// 浏览器 `Origin` 请求头（b671）：多信任入口时用于选择 `rp.id`，缺失/非法返回 `None`。
+fn origin_header(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+}
+
 /// POST /system/user/webauthn/register/start
 ///
 /// 开始绑定 passkey：返回发送给 `navigator.credentials.create` 的 options（`data` 即 options）。
@@ -75,9 +82,15 @@ pub async fn register_start(
     State(state): State<Arc<AppState>>,
     _enabled: WebauthnEnabled,
     operator: Operator,
+    headers: HeaderMap,
 ) -> Result<AjaxResult<serde_json::Value>, AppError> {
     let user_id = operator_user_id(&operator)?;
-    let options = state.webauthn_service.register_start(user_id).await?;
+    // b671：多信任入口（多 origin / 多 rp_id）按浏览器 Origin 头选择 rp.id；
+    // 缺省/未知来源回落主入口（单入口行为不变）。
+    let options = state
+        .webauthn_service
+        .register_start(user_id, origin_header(&headers))
+        .await?;
     Ok(AjaxResult {
         code: 200,
         msg: crate::tr!("msg.success.default"),
@@ -193,9 +206,14 @@ pub async fn delete_credential(
 pub async fn login_start(
     State(state): State<Arc<AppState>>,
     _enabled: WebauthnEnabled,
+    headers: HeaderMap,
     Json(dto): Json<WebauthnLoginStartDto>,
 ) -> Result<AjaxResult<serde_json::Value>, AppError> {
-    let options = state.webauthn_service.login_start(&dto.username).await?;
+    // b671：按浏览器 Origin 头选择 rp.id（多 rp_id 信任入口）；未知来源回落主入口。
+    let options = state
+        .webauthn_service
+        .login_start(&dto.username, origin_header(&headers))
+        .await?;
     Ok(AjaxResult {
         code: 200,
         msg: crate::tr!("msg.success.default"),

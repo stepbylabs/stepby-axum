@@ -218,6 +218,7 @@ pub const KNOWN_CONFIG_PATHS: &[&str] = &[
     "upload_scan.timeout_secs",
     "upload_scan.token",
     "upload_scan.url",
+    "webauthn.bindings",
     "webauthn.origin",
     "webauthn.rp_id",
     "webauthn.rp_name",
