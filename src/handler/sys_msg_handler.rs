@@ -20,6 +20,12 @@
 //! - POST   /system/msg/log/retry/{logIds}       重试指定发送记录
 //! - POST   /system/msg/log/retryPending/{batch} 触发待重试批次批量重试
 //! - POST   /system/msg/log/markPending/{logIds} 将发送记录标记为待重试
+//!
+//! b678：收件人站内信收件箱（仅登录自助接口，见 `router/sys_user_pref_router.rs`）：
+//! - GET    /system/profile/messages                我的站内信分页
+//! - GET    /system/profile/messages/unread-count   我的未读站内信数
+//! - POST   /system/profile/messages/read/{logIds}  标记本人指定站内信已读
+//! - POST   /system/profile/messages/read-all       标记本人全部站内信已读
 
 use crate::common::extract::LenientForm;
 use axum::extract::{Path, Query, State};
@@ -34,8 +40,9 @@ use crate::entity::sys_msg_send_log::Model as SysMsgSendLogModel;
 use crate::entity::sys_msg_template::Model as SysMsgTemplateModel;
 use crate::middleware::Operator;
 use crate::service::sys_msg_service::{
-    ChannelAddDto, ChannelEditDto, ChannelQueryDto, ChannelVo, SendDto, SendLogQueryDto,
-    TemplateAddDto, TemplateEditDto, TemplateQueryDto,
+    ChannelAddDto, ChannelEditDto, ChannelQueryDto, ChannelVo, MyMessageQueryDto,
+    MyMessageUnreadVo, MyMessageVo, SendDto, SendLogQueryDto, TemplateAddDto, TemplateEditDto,
+    TemplateQueryDto,
 };
 use crate::state::AppState;
 
@@ -601,6 +608,117 @@ pub async fn mark_pending_retry(
         .msg_service
         .mark_pending_retry(&ids, operator.tenant_id())
         .await?;
+    Ok(AjaxResult::success(count))
+}
+
+// ==================== b678：收件人站内信收件箱 ====================
+
+/// 解析路径里的站内信 log_id 列表并校验非空与批大小上限（单条/全部已读共用）。
+///
+/// 走路径逗号分隔而非 JSON 数组体：与 `/system/msg/log/retry/{logIds}` 同口径，
+/// 解析期即由 `MAX_BATCH_DELETE_SIZE` 卡住上限，不新增无界 `Vec<i64>` JSON 入口。
+fn parse_my_message_ids(ids: &str) -> Result<Vec<i64>, AppError> {
+    let ids = crate::service::SysMsgService::parse_ids(ids)?;
+    if ids.is_empty() {
+        return Err(AppError::bad_request(&crate::tr!(
+            "error.msg.log_id_invalid"
+        )));
+    }
+    if ids.len() > MAX_BATCH_DELETE_SIZE {
+        return Err(AppError::bad_request(&crate::tr!(
+            "error.common.batch_size_exceeded",
+            max = MAX_BATCH_DELETE_SIZE
+        )));
+    }
+    Ok(ids)
+}
+
+/// GET /system/profile/messages
+/// 我的站内信分页（收件人 = 当前登录用户）
+#[utoipa::path(
+    get,
+    path = "/system/profile/messages",
+    params(MyMessageQueryDto),
+    responses(
+        (status = 200, description = "查询成功", body = TableDataInfo<MyMessageVo>),
+        (status = 401, description = "未登录"),
+    ),
+    tag = "system-msg"
+)]
+pub async fn my_message_list(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    Query(query): Query<MyMessageQueryDto>,
+) -> Result<TableDataInfo<MyMessageVo>, AppError> {
+    let user_id = operator.user_id_i64()?;
+    let (rows, total) = state.msg_service.my_message_page(user_id, query).await?;
+    Ok(TableDataInfo::new(total, rows))
+}
+
+/// GET /system/profile/messages/unread-count
+/// 我的未读站内信数
+#[utoipa::path(
+    get,
+    path = "/system/profile/messages/unread-count",
+    responses(
+        (status = 200, description = "查询成功", body = AjaxResult<MyMessageUnreadVo>),
+        (status = 401, description = "未登录"),
+    ),
+    tag = "system-msg"
+)]
+pub async fn my_message_unread_count(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+) -> Result<AjaxResult<MyMessageUnreadVo>, AppError> {
+    let user_id = operator.user_id_i64()?;
+    let vo = state.msg_service.my_message_unread_count(user_id).await?;
+    Ok(AjaxResult::success(vo))
+}
+
+/// POST /system/profile/messages/read/{logIds}
+/// 标记本人指定站内信已读（返回实际从未读转为已读的条数）
+#[utoipa::path(
+    post,
+    path = "/system/profile/messages/read/{logIds}",
+    params(("logIds" = String, Path, description = "站内信发送记录 ID 列表（逗号分隔）")),
+    responses(
+        (status = 200, description = "返回实际标记已读条数", body = AjaxResult<u64>),
+        (status = 400, description = "ID 列表非法或超上限"),
+        (status = 401, description = "未登录"),
+    ),
+    tag = "system-msg"
+)]
+pub async fn my_message_mark_read(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    Path(ids): Path<String>,
+) -> Result<AjaxResult<u64>, AppError> {
+    let user_id = operator.user_id_i64()?;
+    let ids = parse_my_message_ids(&ids)?;
+    let count = state
+        .msg_service
+        .mark_my_messages_read(user_id, &ids)
+        .await?;
+    Ok(AjaxResult::success(count))
+}
+
+/// POST /system/profile/messages/read-all
+/// 标记本人全部站内信已读（返回实际标记条数）
+#[utoipa::path(
+    post,
+    path = "/system/profile/messages/read-all",
+    responses(
+        (status = 200, description = "返回实际标记已读条数", body = AjaxResult<u64>),
+        (status = 401, description = "未登录"),
+    ),
+    tag = "system-msg"
+)]
+pub async fn my_message_mark_all_read(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+) -> Result<AjaxResult<u64>, AppError> {
+    let user_id = operator.user_id_i64()?;
+    let count = state.msg_service.mark_all_my_messages_read(user_id).await?;
     Ok(AjaxResult::success(count))
 }
 

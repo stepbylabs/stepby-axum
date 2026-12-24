@@ -289,6 +289,11 @@ struct SwaggerAssets;
         crate::handler::sys_msg_handler::retry_logs,
         crate::handler::sys_msg_handler::retry_pending,
         crate::handler::sys_msg_handler::mark_pending_retry,
+        // b678：站内信收件人收件箱（仅登录自助接口）
+        crate::handler::sys_msg_handler::my_message_list,
+        crate::handler::sys_msg_handler::my_message_unread_count,
+        crate::handler::sys_msg_handler::my_message_mark_read,
+        crate::handler::sys_msg_handler::my_message_mark_all_read,
         // ==================== WebHook 订阅（W-16 批量补齐）====================
         crate::handler::sys_web_hook_handler::list,
         crate::handler::sys_web_hook_handler::get_info,
@@ -617,6 +622,10 @@ struct SwaggerAssets;
     ),
     components(
         schemas(
+            // ==================== 站内信收件箱（b678） ====================
+            crate::service::sys_msg_service::MyMessageQueryDto,
+            crate::service::sys_msg_service::MyMessageVo,
+            crate::service::sys_msg_service::MyMessageUnreadVo,
             // ==================== 报表看板（配置化只读报表 v1） ====================
             crate::entity::sys_report_board::Model,
             crate::service::sys_report_board_service::BoardVo,

@@ -1238,6 +1238,11 @@ pub(crate) fn is_login_only_path(method: &str, path: &str) -> bool {
             | ("GET", "/system/profile/download-shares")
             | ("POST", "/system/profile/download-shares")
             | ("DELETE", "/system/profile/download-shares/{shareId}")
+            // b678：站内信收件人收件箱（仅当前登录用户本人；收件人由登录态决定，无 RBAC 权限键）
+            | ("GET", "/system/profile/messages")
+            | ("GET", "/system/profile/messages/unread-count")
+            | ("POST", "/system/profile/messages/read/{logIds}")
+            | ("POST", "/system/profile/messages/read-all")
         // ===== 录制快捷命令（仅个人 CRUD 仅登录；execute 走 PERM_ROUTE_TABLE
         //       的 tool:recording:replay——它触发真实回放写操作，必须与直接回放
         //       同一套 middleware 判定：非 PAT 超管短路 + PAT scope 交集，避免
@@ -2275,6 +2280,25 @@ mod tests {
             "DELETE",
             "/system/profile/export-subscriptions"
         ));
+        // b678：站内信收件箱为本人自助读取/标已读，仅需登录，不得进 RBAC 路由表
+        for (method, path) in [
+            ("GET", "/system/profile/messages"),
+            ("GET", "/system/profile/messages/unread-count"),
+            ("POST", "/system/profile/messages/read/{logIds}"),
+            ("POST", "/system/profile/messages/read-all"),
+        ] {
+            assert!(
+                is_login_only_path(method, path),
+                "{method} {path} 必须在仅登录白名单里（否则普通用户读不到自己的站内信）"
+            );
+            assert_eq!(
+                get_required_perm(method, path),
+                None,
+                "{method} {path} 不得进 PERM_ROUTE_TABLE（否则无该权限键的普通用户被 403）"
+            );
+        }
+        assert!(!is_login_only_path("POST", "/system/profile/messages"));
+        assert!(!is_login_only_path("DELETE", "/system/profile/messages"));
     }
 
     #[test]

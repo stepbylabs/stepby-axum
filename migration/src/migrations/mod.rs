@@ -147,3 +147,4 @@ pub mod m20261203_000002_soft_delete_time_backfill;
 pub mod m20261204_000001_drop_duplicate_indexes;
 pub mod m20261205_000001_platform_only_upload_config;
 pub mod m20261220_000001_webhook_retry_deadletter;
+pub mod m20261225_000001_msg_send_log_read_time;

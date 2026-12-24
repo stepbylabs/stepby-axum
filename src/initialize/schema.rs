@@ -1224,6 +1224,34 @@ pub(crate) async fn ensure_sms_cloud_columns(db: &DatabaseConnection) -> anyhow:
     Ok(())
 }
 
+/// b678（存量库兜底，等价迁移 `m20261225_000001_msg_send_log_read_time`）：
+/// `sys_msg_send_log.read_time` 记录站内信收件人的已读时刻（NULL = 未读）。
+///
+/// 为何必须有本兜底：embedded/存量库不跑 `Migrator::up`，而实体已带 `read_time`
+/// 字段 ⇒ 缺列时站内信收件箱/未读数查询全链 `no such column: read_time`（500）。
+/// 幂等：表不存在或列已存在直接返回。
+pub(crate) async fn ensure_msg_send_log_read_time_column(
+    db: &DatabaseConnection,
+) -> anyhow::Result<()> {
+    if !sso_table_exists(db, "sys_msg_send_log").await? {
+        return Ok(());
+    }
+    if sso_has_column(db, "sys_msg_send_log", "read_time").await? {
+        return Ok(());
+    }
+    let col_type = match db.get_database_backend() {
+        sea_orm::DatabaseBackend::Postgres => "TIMESTAMP NULL",
+        _ => "DATETIME NULL",
+    };
+    db.execute_raw(Statement::from_string(
+        db.get_database_backend(),
+        format!("ALTER TABLE sys_msg_send_log ADD COLUMN read_time {col_type}"),
+    ))
+    .await?;
+    tracing::info!("sys_msg_send_log.read_time 已补列（b678 站内信收件箱存量库兜底）");
+    Ok(())
+}
+
 /// 台账（第八批，存量库兜底，等价迁移 `m20260926_000009`）：代码生成列元数据的
 /// **Java 遗留命名 → Rust 命名** —— `gen_table_column.java_type/java_field`
 /// → `rust_type/rust_field`。

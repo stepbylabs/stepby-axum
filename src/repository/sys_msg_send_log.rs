@@ -11,7 +11,7 @@
 //! - 按 log_id 更新记录
 
 use chrono::NaiveDateTime;
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, Query, SelectStatement};
 use sea_orm::*;
 
 use crate::common::like_contains;
@@ -302,6 +302,77 @@ impl SysMsgSendLogRepository {
             .await
     }
 
+    // ==================== b678：站内信收件箱（收件人视角） ====================
+
+    /// 收件人「我的站内信」分页（按 `log_id DESC`，最新在前）。
+    ///
+    /// 谓词统一来自同模块 `my_site_message_condition`：列表 / 未读数 / 单条/全部已读四条路径
+    /// 共用同一份过滤（`to_addr = 用户 id` + `status='0'` + `send_time IS NOT NULL` +
+    /// site 渠道），避免分页能看见但未读数不算、或能越权把别人的记录标已读。
+    pub async fn find_my_site_page(
+        &self,
+        user_id: i64,
+        offset: u64,
+        limit: u64,
+    ) -> Result<(Vec<Model>, u64), DbErr> {
+        let query = SysMsgSendLog::find().filter(my_site_message_condition(user_id));
+        let total = query.clone().count(self.base.db()).await?;
+        let rows = query
+            .order_by_desc(Column::LogId)
+            .offset(offset)
+            .limit(limit)
+            .all(self.base.db())
+            .await?;
+        Ok((rows, total))
+    }
+
+    /// 收件人未读站内信数（`read_time IS NULL`）。
+    pub async fn count_my_site_unread(&self, user_id: i64) -> Result<u64, DbErr> {
+        SysMsgSendLog::find()
+            .filter(my_site_message_condition(user_id))
+            .filter(Column::ReadTime.is_null())
+            .count(self.base.db())
+            .await
+    }
+
+    /// 把本人指定 log_id 的**未读**站内信标为已读，返回实际更新条数。
+    ///
+    /// 谓词里带 `to_addr = user_id` 与 `read_time IS NULL`：别人的 log_id 传进来命中 0 行
+    /// （不泄露存在性、不能越权改他人阅读状态），重复标记同一条返回 0（幂等，不刷新已读时刻）。
+    pub async fn mark_my_site_read(
+        &self,
+        log_ids: &[i64],
+        user_id: i64,
+        now: NaiveDateTime,
+    ) -> Result<u64, DbErr> {
+        if log_ids.is_empty() {
+            return Ok(0);
+        }
+        SysMsgSendLog::update_many()
+            .col_expr(Column::ReadTime, Expr::value(now))
+            .filter(my_site_message_condition(user_id))
+            .filter(Column::LogId.is_in(log_ids.to_vec()))
+            .filter(Column::ReadTime.is_null())
+            .exec(self.base.db())
+            .await
+            .map(|r| r.rows_affected)
+    }
+
+    /// 把本人全部未读站内信标为已读，返回实际更新条数。
+    pub async fn mark_all_my_site_read(
+        &self,
+        user_id: i64,
+        now: NaiveDateTime,
+    ) -> Result<u64, DbErr> {
+        SysMsgSendLog::update_many()
+            .col_expr(Column::ReadTime, Expr::value(now))
+            .filter(my_site_message_condition(user_id))
+            .filter(Column::ReadTime.is_null())
+            .exec(self.base.db())
+            .await
+            .map(|r| r.rows_affected)
+    }
+
     /// 插入发送记录
     ///
     /// b417：`last_error` 是 `VARCHAR(1000)`，内容来自 SMTP/网关错误链（`format!("{e}")`）
@@ -332,6 +403,41 @@ fn terminal_send_log_condition() -> Condition {
             Condition::all()
                 .add(Column::Status.is_null())
                 .add(Column::SendTime.is_not_null()),
+        )
+}
+
+/// site 类型渠道编码子查询（`sys_msg_channel.channel_type = 'site'`）。
+///
+/// 历史/既有渠道不一定编码为字面量 `site`（例如 `c_site`、`site_inner`），
+/// 所以收件箱判定不能只写 `channel_code = 'site'`，必须同时认渠道表里类型为 site 的编码。
+fn site_channel_code_subquery() -> SelectStatement {
+    Query::select()
+        .column(crate::entity::sys_msg_channel::Column::ChannelCode)
+        .from(crate::entity::sys_msg_channel::Entity)
+        .and_where(crate::entity::sys_msg_channel::Column::ChannelType.eq("site"))
+        .to_owned()
+}
+
+/// 「某用户的可见站内信」唯一谓词（列表 / 未读数 / 标记已读 / 全部已读共用）。
+///
+/// 四条约束缺一不可：
+/// - `to_addr = user_id.to_string()`：站内信投递约定 `to_addr` 是目标用户 id 字符串；
+///   **不能**按 `tenant_id` 过滤——发送记录归模板租户（平台模板为 0），不归收件人租户；
+/// - `status='0'`：仅成功行；
+/// - `send_time IS NOT NULL`：被用户偏好/免打扰抑制的站内信写 `status='0'` 但无发送时间
+///   （b678 DispatchOutcome::Suppressed），不属于收件箱可见消息；
+/// - `channel_code = 'site' OR channel_code IN (site 类型渠道)`：排除投递给同一用户 id
+///   字符串的邮件/短信等其它渠道记录（例如 to_addr 恰为数字串的邮件地址）。
+fn my_site_message_condition(user_id: i64) -> Condition {
+    let site_codes = site_channel_code_subquery();
+    Condition::all()
+        .add(Column::ToAddr.eq(user_id.to_string()))
+        .add(Column::Status.eq("0"))
+        .add(Column::SendTime.is_not_null())
+        .add(
+            Condition::any()
+                .add(Column::ChannelCode.eq("site"))
+                .add(Expr::col(Column::ChannelCode).in_subquery(site_codes)),
         )
 }
 

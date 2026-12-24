@@ -593,6 +593,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261204_000001_drop_duplicate_indexes::Migration),
             Box::new(m20261205_000001_platform_only_upload_config::Migration),
             Box::new(m20261220_000001_webhook_retry_deadletter::Migration),
+            Box::new(m20261225_000001_msg_send_log_read_time::Migration),
         ]
     }
 }

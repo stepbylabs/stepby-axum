@@ -509,6 +509,67 @@ impl From<&SendLogQueryDto> for PageDomain {
     }
 }
 
+/// b678：收件人「我的消息」分页查询 DTO（仅分页；收件人从登录态取，不接受请求指定用户）
+#[derive(Debug, Clone, Deserialize, IntoParams, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MyMessageQueryDto {
+    #[serde(default = "default_page_num")]
+    pub page_num: u64,
+    #[serde(default = "default_page_size")]
+    pub page_size: u64,
+}
+
+impl From<&MyMessageQueryDto> for PageDomain {
+    fn from(dto: &MyMessageQueryDto) -> Self {
+        PageDomain {
+            page_num: dto.page_num,
+            page_size: dto.page_size,
+            order_by_column: None,
+            is_asc: None,
+        }
+    }
+}
+
+/// b678：收件人视角的单条站内信（不暴露 tenant_id / to_addr / last_error 等内部字段）
+#[derive(Debug, Clone, serde::Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MyMessageVo {
+    pub log_id: i64,
+    pub template_code: Option<String>,
+    pub subject: Option<String>,
+    pub content: Option<String>,
+    pub send_time: Option<String>,
+    pub read_time: Option<String>,
+    pub create_time: Option<String>,
+    /// 已读标记（`read_time IS NOT NULL`；与 `read_time` 同源派生，前端无需自行判空）
+    pub is_read: bool,
+}
+
+impl MyMessageVo {
+    fn from_model(m: &SysMsgSendLogModel) -> Self {
+        let fmt = |dt: Option<chrono::NaiveDateTime>| {
+            dt.map(crate::common::datetime::format_utc_naive_local)
+        };
+        Self {
+            log_id: m.log_id,
+            template_code: m.template_code.clone(),
+            subject: m.subject.clone(),
+            content: m.content.clone(),
+            send_time: fmt(m.send_time),
+            read_time: fmt(m.read_time),
+            create_time: fmt(m.create_time),
+            is_read: m.read_time.is_some(),
+        }
+    }
+}
+
+/// b678：未读站内信数（收件箱角标）
+#[derive(Debug, Clone, serde::Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MyMessageUnreadVo {
+    pub unread_count: u64,
+}
+
 /// 直接发送 DTO（按模板 + 渠道 + 参数落地）
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -550,6 +611,15 @@ impl std::error::Error for SendLogPersistFailed {
             .as_deref()
             .map(|e| e as &(dyn std::error::Error + 'static))
     }
+}
+
+/// b678：投递内核的真实结局（见 `SysMsgService::dispatch` 注释）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchOutcome {
+    /// 真正投递（或站内信落入收件箱可见集合）
+    Delivered,
+    /// 收件人消息偏好/免打扰主动抑制：不重试、不进收件箱、不计渠道投递量
+    Suppressed,
 }
 
 // ==================== Service ====================
@@ -1721,7 +1791,57 @@ impl SysMsgService {
             .await
     }
 
-    /// 导出查询发送记录（与列表同过滤/时间/排序/租户口径，上限 EXPORT_MAX_ROWS）。
+    // ==================== b678：收件人站内信收件箱 ====================
+
+    /// 收件人本人的站内信分页（`user_id` 来自登录态，不接受请求参数指定他人）。
+    pub async fn my_message_page(
+        &self,
+        user_id: i64,
+        query: MyMessageQueryDto,
+    ) -> Result<(Vec<MyMessageVo>, u64), ServiceError> {
+        let page = PageDomain::from(&query);
+        let (rows, total) = self
+            .send_log_repo
+            .find_my_site_page(user_id, page.offset(), page.limit())
+            .await?;
+        Ok((rows.iter().map(MyMessageVo::from_model).collect(), total))
+    }
+
+    /// 收件人本人未读站内信数。
+    pub async fn my_message_unread_count(
+        &self,
+        user_id: i64,
+    ) -> Result<MyMessageUnreadVo, ServiceError> {
+        let unread_count = self.send_log_repo.count_my_site_unread(user_id).await?;
+        Ok(MyMessageUnreadVo { unread_count })
+    }
+
+    /// 把本人指定 log_id 的未读站内信标为已读；返回实际更新条数（重复/他人的 id 不计）。
+    pub async fn mark_my_messages_read(
+        &self,
+        user_id: i64,
+        log_ids: &[i64],
+    ) -> Result<u64, ServiceError> {
+        let log_ids = crate::common::batch_ids::dedupe_preserving_order(log_ids);
+        let now = crate::common::datetime::now_naive();
+        let affected = self
+            .send_log_repo
+            .mark_my_site_read(&log_ids, user_id, now)
+            .await?;
+        Ok(affected)
+    }
+
+    /// 把本人全部未读站内信标为已读；返回实际更新条数。
+    pub async fn mark_all_my_messages_read(&self, user_id: i64) -> Result<u64, ServiceError> {
+        let now = crate::common::datetime::now_naive();
+        let affected = self
+            .send_log_repo
+            .mark_all_my_site_read(user_id, now)
+            .await?;
+        Ok(affected)
+    }
+
+    /// 导出发送记录（与列表同过滤/时间/排序/租户口径，上限 EXPORT_MAX_ROWS）。
     ///
     /// 关键用途：按 `status='1'` 筛选即可导出失败终态（死信）记录归档；
     /// 与 `delete_older_than` 的终态口径互补，清理前可留档。
@@ -1806,6 +1926,13 @@ impl SysMsgService {
     ///   （`Off` 属关闭态，不记失败）；
     /// - `sms` / `site` / `wecom_robot` / `dingtalk_robot` 及未知类型在本层按一次 dispatch 的
     ///   最终成败记一次；渠道类型由 metrics 层按固定白名单归一，绝不把渠道编码/收件人作标签。
+    ///
+    /// b678：投递结局区分「已投递」与「被收件人偏好/免打扰主动抑制」。
+    ///
+    /// 此前被抑制的站内信也返回 `Ok(())`，上层落 `status='0'` + `send_time=Some(now)`，
+    /// 与真正送达完全同形——收件箱按 `status='0'` 查会把用户明确关掉/免打扰的消息展示出来。
+    /// 抑制是成功处理（不重试、不计失败指标），但不是投递：`send_time` 留空，收件箱
+    /// 谓词 `send_time IS NOT NULL` 因此天然排除。
     async fn dispatch(
         &self,
         channel: &SysMsgChannelModel,
@@ -1813,13 +1940,16 @@ impl SysMsgService {
         subject: &str,
         content: &str,
         sms_ctx: Option<SmsCloudCtx>,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<DispatchOutcome, ServiceError> {
         let result = self
             .dispatch_inner(channel, to_addr, subject, content, sms_ctx)
             .await;
         if channel.channel_type != "email" {
-            crate::observability::metrics::MetricsRegistry::global()
-                .record_notify_channel_delivery(&channel.channel_type, result.is_ok());
+            // 用户偏好主动抑制不是渠道失败，也不冒充一次成功投递（不计入渠道投递量）。
+            if !matches!(result, Ok(DispatchOutcome::Suppressed)) {
+                crate::observability::metrics::MetricsRegistry::global()
+                    .record_notify_channel_delivery(&channel.channel_type, result.is_ok());
+            }
         }
         result
     }
@@ -1832,7 +1962,7 @@ impl SysMsgService {
         subject: &str,
         content: &str,
         sms_ctx: Option<SmsCloudCtx>,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<DispatchOutcome, ServiceError> {
         // b658：日志只用脱敏收件地址，完整邮箱/手机号不得进入 tracing。
         let masked_to = log_mask_recipient(&channel.channel_type, to_addr);
         match channel.channel_type.as_str() {
@@ -1859,7 +1989,7 @@ impl SysMsgService {
                     }
                 }
                 self.mailer.send_text(to_addr, subject, content).await?;
-                Ok(())
+                Ok(DispatchOutcome::Delivered)
             }
             "sms" => {
                 // G-07：真实投递——按渠道 config_json 的 provider 分发。
@@ -1981,7 +2111,7 @@ impl SysMsgService {
                         }
                     }
                 }
-                Ok(())
+                Ok(DispatchOutcome::Delivered)
             }
             "site" => {
                 // 站内信投递尊重目标用户消息偏好（站内信开关 sysmsg_notify + 免打扰窗口）：
@@ -2030,7 +2160,7 @@ impl SysMsgService {
                     Ok(Some(pref)) => {
                         if !allows_delivery(PrefChannel::Sysmsg, &pref, &now_hm_str()) {
                             tracing::info!("站内信被用户消息偏好/免打扰拦截: to={}", masked_to);
-                            return Ok(());
+                            return Ok(DispatchOutcome::Suppressed);
                         }
                     }
                     Ok(None) => {}
@@ -2039,7 +2169,7 @@ impl SysMsgService {
                     }
                 }
                 tracing::info!("消息渠道 site 站内信投递（系统内记录）: to={}", masked_to);
-                Ok(())
+                Ok(DispatchOutcome::Delivered)
             }
             // 批次十八（G-15b 更优替代）：IM 群机器人——模板渲染后的 content 组装为
             // text 消息 POST 到群 webhook；errcode != 0 / HTTP 失败 → Err（走重试链）。
@@ -2079,7 +2209,7 @@ impl SysMsgService {
                             channel.channel_code,
                             channel.channel_type
                         );
-                        Ok(())
+                        Ok(DispatchOutcome::Delivered)
                     }
                     Err(e) => {
                         crate::observability::metrics::MetricsRegistry::global().record_outbound(
@@ -2353,7 +2483,13 @@ impl SysMsgService {
                     .dispatch(&channel, &dto.to_addr, &subject, &content, sms_ctx)
                     .await
                 {
-                    Ok(()) => (sms_params_snapshot, "0".to_string(), None, Some(now), None),
+                    Ok(DispatchOutcome::Delivered) => {
+                        (sms_params_snapshot, "0".to_string(), None, Some(now), None)
+                    }
+                    Ok(DispatchOutcome::Suppressed) => {
+                        // b678：被收件人偏好/免打扰抑制 —— 不重试、不进收件箱、无发送时刻。
+                        (sms_params_snapshot, "0".to_string(), None, None, None)
+                    }
                     Err(e) => {
                         tracing::warn!(
                             "消息发送失败 template={}, to={}: {}",
@@ -2885,11 +3021,17 @@ impl SysMsgService {
                         .dispatch(&channel, &log.to_addr, &subject, &content, sms_ctx)
                         .await
                     {
-                        Ok(()) => (
+                        Ok(DispatchOutcome::Delivered) => (
                             "0".to_string(),
                             None,
                             Some(now),
                             // 认领时已把 retry_count 加到 expected+1，这里写回同一个值。
+                            expected_retry_count + 1,
+                        ),
+                        Ok(DispatchOutcome::Suppressed) => (
+                            "0".to_string(),
+                            None,
+                            None,
                             expected_retry_count + 1,
                         ),
                         Err(e) => {
@@ -3237,6 +3379,7 @@ mod tests {",
             max_retry_count: Some(3),
             last_error: None,
             send_time: None,
+            read_time: None,
             remark: None,
             create_time: None,
         }

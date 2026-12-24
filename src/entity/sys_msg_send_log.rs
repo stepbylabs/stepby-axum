@@ -3,6 +3,7 @@
 //! status: "0"=成功, "1"=失败, "2"=待重试
 //! retry_count: 已重试次数；max_retry_count: 最大重试次数（默认 3）
 //! last_error: 最近一次失败原因
+//! read_time: 站内信收件人已读时刻（b678，NULL=未读；仅 site 渠道本人记录使用）
 //! 本表仅 create_time（无 update_time），不使用时间戳自动维护宏。
 
 use chrono::NaiveDateTime;
@@ -55,6 +56,13 @@ pub struct Model {
     )]
     #[ts(as = "Option<String>")]
     pub send_time: Option<NaiveDateTime>,
+    /// 站内信收件人已读时刻（b678；NULL = 未读，仅 site 渠道本人记录使用）
+    #[serde(
+        serialize_with = "datetime::serialize_opt",
+        deserialize_with = "datetime::deserialize_opt"
+    )]
+    #[ts(as = "Option<String>")]
+    pub read_time: Option<NaiveDateTime>,
     pub remark: Option<String>,
     #[serde(
         serialize_with = "datetime::serialize_opt",

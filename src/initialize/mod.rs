@@ -887,6 +887,11 @@ impl AppInitializer {
         ensure_sms_cloud_columns(&db)
             .await
             .map_err(|e| anyhow::anyhow!("初始化短信云运营商支撑列失败: {}", e))?;
+        // b678：站内信收件箱已读时刻（sys_msg_send_log.read_time，存量库兜底，等价迁移
+        //      m20261225_000001_msg_send_log_read_time；has_column 守卫幂等）
+        ensure_msg_send_log_read_time_column(&db)
+            .await
+            .map_err(|e| anyhow::anyhow!("初始化站内信已读时刻列失败: {}", e))?;
 
         // 4.5d E2-a：性能索引兜底（存量库不跑 Migrator::up，等价迁移
         //      m20261002_000001_perf_indexes）：flow_demo_doc.tenant_id 与

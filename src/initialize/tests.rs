@@ -1178,6 +1178,8 @@ mod schema_equivalence_lock_tests {
         ensure_flow_task_action_columns(db).await?;
         ensure_flow_graph_doc_table(db).await?;
         ensure_sms_cloud_columns(db).await?;
+        // b678：站内信收件箱已读时刻（等价迁移 m20261225_000001_msg_send_log_read_time）
+        ensure_msg_send_log_read_time_column(db).await?;
         // 4.5d 性能索引（等价 m20261002_000001）
         ensure_perf_indexes(db).await?;
         // 4.5e 审计合规域（等价 m20261003_000001）
@@ -2220,6 +2222,8 @@ mod schema_equivalence_lock_tests {
             "ensure_flow_task_action_columns",
             "ensure_flow_graph_doc_table",
             "ensure_sms_cloud_columns",
+            // b678：站内信收件箱已读时刻列（兜底与迁移 m20261225_000001 双写，空库/缺表 no-op）
+            "ensure_msg_send_log_read_time_column",
             "ensure_perf_indexes",
             "ensure_audit_change_tables",
             "ensure_webhook_event_tables",

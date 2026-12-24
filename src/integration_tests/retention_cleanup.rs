@@ -128,6 +128,7 @@ async fn it_ret_msg_send_log_clean_expired() {
             max_retry_count: Set(Some(3)),
             last_error: Set(None),
             send_time: Set(send_time),
+            read_time: Set(None),
             remark: Set(None),
             create_time: Set(Some(create_time)),
         };

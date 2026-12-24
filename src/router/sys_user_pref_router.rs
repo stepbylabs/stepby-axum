@@ -10,12 +10,18 @@
 //! - GET  /system/profile/filter-schemes/share-options 自定义共享目标候选
 //! - POST /system/profile/filter-schemes/transfer     转移筛选方案所有权
 //! - DELETE /system/profile/filter-schemes/{schemeId} 删除筛选方案
+//!
+//! b678：站内信收件人收件箱（仅当前登录用户本人）：
+//! - GET  /system/profile/messages                我的站内信分页
+//! - GET  /system/profile/messages/unread-count   我的未读站内信数
+//! - POST /system/profile/messages/read/{logIds}  标记本人指定记录已读
+//! - POST /system/profile/messages/read-all       标记本人全部记录已读
 
 use axum::Router;
-use axum::routing::{delete, get};
+use axum::routing::{delete, get, post};
 use std::sync::Arc;
 
-use crate::handler::sys_user_pref_handler;
+use crate::handler::{sys_msg_handler, sys_user_pref_handler};
 use crate::state::AppState;
 
 /// 用户消息偏好与个人筛选方案路由（需挂在鉴权中间件下）
@@ -104,5 +110,22 @@ pub fn user_pref_routes() -> Router<Arc<AppState>> {
         .route(
             "/system/profile/download-shares/{shareId}",
             delete(crate::handler::download_share_handler::revoke_download_share),
+        )
+        // b678：站内信收件人收件箱（仅当前登录用户本人；收件人由登录态决定）
+        .route(
+            "/system/profile/messages",
+            get(sys_msg_handler::my_message_list),
+        )
+        .route(
+            "/system/profile/messages/unread-count",
+            get(sys_msg_handler::my_message_unread_count),
+        )
+        .route(
+            "/system/profile/messages/read-all",
+            post(sys_msg_handler::my_message_mark_all_read),
+        )
+        .route(
+            "/system/profile/messages/read/{logIds}",
+            post(sys_msg_handler::my_message_mark_read),
         )
 }

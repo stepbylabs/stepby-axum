@@ -1784,3 +1784,344 @@ async fn test_msg_channel_test_guards_gateway_address_shape() {
         "三个合法形态（含自托管内网网关）必须都放行：{verdicts:?}"
     );
 }
+
+/// b678：站内信收件人「我的消息」全链路（发送 → 收件箱可见 → 未读数 → 标记已读 → 全部已读
+/// → 偏好抑制不可见；并验证他人记录/其它渠道/被抑制行不泄露也不可借 ID 越权标已读）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_my_site_message_inbox_chain() {
+    use crate::entity::sys_msg_send_log as log_entity;
+    use sea_orm::EntityTrait;
+    use sea_orm::Set;
+
+    let ctx = TestContext::new().await;
+    let suffix = unique_suffix();
+    let channel_code = format!("it_inbox_site_{suffix}");
+    let template_code = format!("it_inbox_tpl_{suffix}");
+    let admin_id = 1_i64;
+
+    ctx.assert_ok(
+        &ctx.post_json(
+            "/system/msg/channel",
+            serde_json::json!({
+                "channelName": "it_inbox_站内渠道",
+                "channelCode": channel_code,
+                "channelType": "site",
+                "status": "0"
+            }),
+        )
+        .await,
+    );
+    ctx.assert_ok(
+        &ctx.post_json(
+            "/system/msg/template",
+            serde_json::json!({
+                "templateName": "it_inbox_站内模板",
+                "templateCode": template_code,
+                "channelCode": channel_code,
+                "templateSubject": "【收件箱】{{title}}",
+                "templateContent": "站内信正文：{{title}}",
+                "status": "0"
+            }),
+        )
+        .await,
+    );
+
+    let before_unread =
+        ctx.get_json("/system/profile/messages/unread-count").await["data"]["unreadCount"]
+            .as_u64()
+            .expect("未读数应为数字");
+
+    // ① 真实发送两条站内信给 admin（user_id=1）→ 收件箱可见、未读 +2
+    let mut delivered_ids = Vec::new();
+    for title in ["第一条站内信", "第二条站内信"] {
+        let v = ctx
+            .post_json(
+                "/system/msg/send",
+                serde_json::json!({
+                    "templateCode": template_code,
+                    "channelCode": channel_code,
+                    "toAddr": admin_id.to_string(),
+                    "params": { "title": title }
+                }),
+            )
+            .await;
+        ctx.assert_ok(&v);
+        assert_eq!(
+            v["data"]["status"].as_str(),
+            Some("0"),
+            "站内信应落成功: {v}"
+        );
+        assert!(
+            v["data"]["sendTime"].is_string(),
+            "真实送达的站内信必须有 sendTime: {v}"
+        );
+        delivered_ids.push(v["data"]["logId"].as_i64().expect("send 应返回 logId"));
+    }
+
+    // ② 噪声行：他人站内信 / 同收件地址的 email 行 / 被偏好抑制（status=0 但无 send_time）行
+    let now = crate::common::datetime::now_naive();
+    let other_user_log = log_entity::Entity::insert(log_entity::ActiveModel {
+        tenant_id: Set(0),
+        template_code: Set(Some(template_code.clone())),
+        channel_code: Set(Some(channel_code.clone())),
+        to_addr: Set("2".to_string()),
+        subject: Set(Some("他人消息".to_string())),
+        content: Set(Some("other-user-secret".to_string())),
+        status: Set(Some("0".to_string())),
+        send_time: Set(Some(now)),
+        create_time: Set(Some(now)),
+        ..Default::default()
+    })
+    .exec_with_returning(&ctx.state.db)
+    .await
+    .expect("插入他人站内信行");
+    let email_log = log_entity::Entity::insert(log_entity::ActiveModel {
+        tenant_id: Set(0),
+        template_code: Set(Some(template_code.clone())),
+        channel_code: Set(Some("email".to_string())),
+        to_addr: Set(admin_id.to_string()),
+        subject: Set(Some("数字地址邮件".to_string())),
+        content: Set(Some("email-content".to_string())),
+        status: Set(Some("0".to_string())),
+        send_time: Set(Some(now)),
+        create_time: Set(Some(now)),
+        ..Default::default()
+    })
+    .exec_with_returning(&ctx.state.db)
+    .await
+    .expect("插入 email 行");
+    let suppressed_log = log_entity::Entity::insert(log_entity::ActiveModel {
+        tenant_id: Set(0),
+        template_code: Set(Some(template_code.clone())),
+        channel_code: Set(Some(channel_code.clone())),
+        to_addr: Set(admin_id.to_string()),
+        subject: Set(Some("被抑制消息".to_string())),
+        content: Set(Some("suppressed-content".to_string())),
+        status: Set(Some("0".to_string())),
+        send_time: Set(None),
+        create_time: Set(Some(now)),
+        ..Default::default()
+    })
+    .exec_with_returning(&ctx.state.db)
+    .await
+    .expect("插入被抑制站内信行");
+
+    let list = ctx
+        .get_json("/system/profile/messages?pageNum=1&pageSize=20")
+        .await;
+    let rows = list["rows"].as_array().expect("rows 应为数组");
+    let list_ids: Vec<i64> = rows.iter().filter_map(|r| r["logId"].as_i64()).collect();
+    for id in &delivered_ids {
+        assert!(
+            list_ids.contains(id),
+            "真实送达的站内信必须出现在收件箱: {list}"
+        );
+    }
+    for noise in [
+        other_user_log.log_id,
+        email_log.log_id,
+        suppressed_log.log_id,
+    ] {
+        assert!(
+            !list_ids.contains(&noise),
+            "他人/非 site 渠道/被抑制记录不得出现在我的收件箱（log_id={noise}）: {list}"
+        );
+    }
+    for row in rows.iter().filter(|r| {
+        r["logId"]
+            .as_i64()
+            .is_some_and(|id| delivered_ids.contains(&id))
+    }) {
+        assert_eq!(row["isRead"], false, "新消息默认未读: {row}");
+        assert!(
+            row["readTime"].is_null(),
+            "未读消息 readTime 必须为空: {row}"
+        );
+        assert!(
+            row["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("站内信正文")
+        );
+    }
+    let unread_after_send =
+        ctx.get_json("/system/profile/messages/unread-count").await["data"]["unreadCount"]
+            .as_u64()
+            .expect("未读数应为数字");
+    assert_eq!(
+        unread_after_send,
+        before_unread + 2,
+        "两条新站内信后未读数应 +2（噪声行不计）"
+    );
+
+    // ③ 标记已读：混入他人 log_id 只能更新自己的那条（1 条），重复标记幂等（0 条）
+    let v = ctx
+        .post_json(
+            &format!(
+                "/system/profile/messages/read/{},{}",
+                delivered_ids[0], other_user_log.log_id
+            ),
+            serde_json::json!({}),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    assert_eq!(
+        v["data"].as_u64(),
+        Some(1),
+        "只能标记自己的 1 条未读消息: {v}"
+    );
+    let row_other = log_entity::Entity::find_by_id(other_user_log.log_id)
+        .one(&ctx.state.db)
+        .await
+        .unwrap()
+        .expect("他人记录仍在");
+    assert!(
+        row_other.read_time.is_none(),
+        "绝不能让当前用户标已读他人记录"
+    );
+
+    let v = ctx
+        .post_json(
+            &format!("/system/profile/messages/read/{}", delivered_ids[0]),
+            serde_json::json!({}),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    assert_eq!(
+        v["data"].as_u64(),
+        Some(0),
+        "重复标记同一已读消息应为 0: {v}"
+    );
+
+    // 被抑制/非 site 行即使拿到真实 log_id 也不能标已读（谓词与列表同源）
+    for excluded in [
+        suppressed_log.log_id,
+        email_log.log_id,
+        other_user_log.log_id,
+    ] {
+        let v = ctx
+            .post_json(
+                &format!("/system/profile/messages/read/{excluded}"),
+                serde_json::json!({}),
+            )
+            .await;
+        ctx.assert_ok(&v);
+        assert_eq!(
+            v["data"].as_u64(),
+            Some(0),
+            "可见集之外的记录标记已读必须 0: {v}"
+        );
+    }
+
+    let list = ctx
+        .get_json("/system/profile/messages?pageNum=1&pageSize=20")
+        .await;
+    let first = list["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["logId"].as_i64() == Some(delivered_ids[0]))
+        .expect("已读消息仍在收件箱");
+    assert_eq!(first["isRead"], true, "已标记后 isRead 应为 true: {first}");
+    assert!(
+        first["readTime"].is_string(),
+        "已读消息必须带 readTime: {first}"
+    );
+    assert_eq!(
+        ctx.get_json("/system/profile/messages/unread-count").await["data"]["unreadCount"].as_u64(),
+        Some(before_unread + 1),
+        "标已读 1 条后未读数应只剩 1 条新增未读"
+    );
+
+    // ④ 再发一条 → 全部已读清零
+    let v = ctx
+        .post_json(
+            "/system/msg/send",
+            serde_json::json!({
+                "templateCode": template_code,
+                "channelCode": channel_code,
+                "toAddr": admin_id.to_string(),
+                "params": { "title": "第三条站内信" }
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    let v = ctx
+        .post_json("/system/profile/messages/read-all", serde_json::json!({}))
+        .await;
+    ctx.assert_ok(&v);
+    assert!(
+        v["data"].as_u64().unwrap_or(0) >= 2,
+        "read-all 应至少标记剩余两条未读: {v}"
+    );
+    assert_eq!(
+        ctx.get_json("/system/profile/messages/unread-count").await["data"]["unreadCount"].as_u64(),
+        Some(0),
+        "全部已读后未读数必须清零"
+    );
+    let v = ctx
+        .post_json("/system/profile/messages/read-all", serde_json::json!({}))
+        .await;
+    ctx.assert_ok(&v);
+    assert_eq!(
+        v["data"].as_u64(),
+        Some(0),
+        "再次全部已读应为幂等 0 条: {v}"
+    );
+
+    // ⑤ 偏好抑制语义：关闭站内信通知后发送 → status=0 但无 sendTime、不进收件箱、不触发重试
+    ctx.assert_ok(
+        &ctx.put_json(
+            "/system/profile/pref",
+            serde_json::json!({ "sysmsgNotify": "0" }),
+        )
+        .await,
+    );
+    let v = ctx
+        .post_json(
+            "/system/msg/send",
+            serde_json::json!({
+                "templateCode": template_code,
+                "channelCode": channel_code,
+                "toAddr": admin_id.to_string(),
+                "params": { "title": "偏好关闭期间的消息" }
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    assert_eq!(
+        v["data"]["status"].as_str(),
+        Some("0"),
+        "抑制是成功处理、不重试: {v}"
+    );
+    assert!(
+        v["data"]["sendTime"].is_null(),
+        "被偏好抑制不是真实送达，sendTime 必须为空（与已送达区分）: {v}"
+    );
+    let suppressed_real_id = v["data"]["logId"].as_i64().expect("send 应返回 logId");
+    assert_eq!(
+        ctx.get_json("/system/profile/messages/unread-count").await["data"]["unreadCount"].as_u64(),
+        Some(0),
+        "偏好关闭期间发送的消息不得产生未读"
+    );
+    let list = ctx
+        .get_json("/system/profile/messages?pageNum=1&pageSize=50")
+        .await;
+    assert!(
+        !list["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["logId"].as_i64() == Some(suppressed_real_id)),
+        "偏好关闭期间发送的消息不得进收件箱: {list}"
+    );
+
+    // 恢复偏好，后续其它用例/发送不受影响
+    ctx.assert_ok(
+        &ctx.put_json(
+            "/system/profile/pref",
+            serde_json::json!({ "sysmsgNotify": "1" }),
+        )
+        .await,
+    );
+}
