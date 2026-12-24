@@ -283,7 +283,7 @@ pub struct UserEditDto {
 
 // ==================== 批量导入（B3） ====================
 
-/// 导入用户行（模板列：登录名称* / 用户姓名* / 部门名称 / 手机号码 / 邮箱 / 性别 / 状态）
+/// 导入用户行（模板列：登录名称 / 用户姓名 / 部门名称 / 手机号码 / 邮箱 / 性别 / 状态；与 import_template 字段表逐字一致）
 #[derive(Debug, Clone)]
 pub struct ImportUserRow {
     pub row_num: u32,

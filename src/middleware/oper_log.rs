@@ -20,7 +20,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::body::{Body, to_bytes};
+use axum::body::{Body, HttpBody, to_bytes};
 use axum::extract::{ConnectInfo, MatchedPath, Request, State};
 use axum::http::{HeaderMap, Method};
 use axum::middleware::Next;
@@ -125,6 +125,31 @@ pub(crate) const MAX_LOG_FIELD_LEN: usize = 2000;
 /// 操作日志异步写入的超时上限（R6-RUST-13）
 /// 超时后 spawn 任务直接放弃，避免日志写入卡死导致 spawn 任务累积
 const OPER_LOG_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 解析响应体的**已知长度**（b668 修复 b477 引入的审计盲区）。
+///
+/// b477 为保护流式导出（`Body::from_stream`，size_hint 上界未知）免于 `to_bytes` 失败丢响应，
+/// 在“响应无 Content-Length 头”时一律跳过缓冲、把 `json_result` 记成占位符。
+/// 但 Axum 的 `Json`/`Bytes` 响应在真机 HTTP/1.1 下通常**不带** `Content-Length` 头
+/// （由 hyper 选择 chunked 发送），其 `Body` 的 `size_hint` 却是精确值——把两者混为一谈
+/// 会让几乎所有写操作的 `json_result` 退化成 `[streaming response, not buffered]`，
+/// 业务错误消息（`json_result.msg`）随之丢失，`oper-log-audit` 的 `msg` 判据全部失配。
+///
+/// 口径：头长度与 size_hint 精确值取较大者（两者任一存在即可判定已知大小）；
+/// 只有真正未知大小（无头且 size_hint 上界缺失/不精确）才返回 `None`，走直传分支。
+fn resolve_resp_body_len(header_len: Option<usize>, body: &Body) -> Option<usize> {
+    let hint = body.size_hint();
+    let exact = match (hint.lower(), hint.upper()) {
+        (lower, Some(upper)) if lower == upper => usize::try_from(upper).ok(),
+        _ => None,
+    };
+    match (header_len, exact) {
+        (Some(h), Some(e)) => Some(h.max(e)),
+        (Some(h), None) => Some(h),
+        (None, Some(e)) => Some(e),
+        (None, None) => None,
+    }
+}
 
 /// 安全截断字符串到指定字节数，确保不截断在 UTF-8 字符中间（C-1 新 P0）
 ///
@@ -380,8 +405,12 @@ pub async fn oper_log_middleware(
         || resp_content_type.starts_with("text/")
         || resp_content_type.starts_with("application/x-www-form-urlencoded");
 
+    // b668：响应是否可安全缓冲不能只看 Content-Length 头——Axum Json 响应在真机通常无此头，
+    // 但 Body::size_hint 精确；只有真正未知大小的流式 body 才走直传分支（见 resolve_resp_body_len）。
+    let known_resp_len = resolve_resp_body_len(resp_content_length, &resp_body);
+
     let (json_result_raw, response) = if !is_textual {
-        let json_result_raw = match resp_content_length {
+        let json_result_raw = match known_resp_len {
             Some(len) if len > 0 => {
                 format!("[binary: {}, {} bytes, skipped]", resp_content_type, len)
             }
@@ -389,9 +418,9 @@ pub async fn oper_log_middleware(
         };
         let response = Response::from_parts(resp_parts, resp_body);
         (json_result_raw, response)
-    } else if resp_content_length.is_some_and(|len| len > MAX_BODY_BYTES) {
+    } else if known_resp_len.is_some_and(|len| len > MAX_BODY_BYTES) {
         // 超大响应体：直接透传，不缓冲
-        let len = resp_content_length.unwrap_or(0);
+        let len = known_resp_len.unwrap_or(0);
         tracing::debug!(
             len,
             threshold = MAX_BODY_BYTES,
@@ -400,14 +429,14 @@ pub async fn oper_log_middleware(
         let json_result_raw = format!("[response too large: {} bytes, skipped]", len);
         let response = Response::from_parts(resp_parts, resp_body);
         (json_result_raw, response)
-    } else if resp_content_length.is_none() {
-        // b477：没有 Content-Length（chunked / 流式）⇒ 大小未知，**不缓冲直接透传**。
-        // `to_bytes` 一旦失败，body 已被消费、无法透传 —— 原实现把失败折成空字节却原样
-        // 回传 200，客户端收到 "200 + 空响应体"（流式 CSV/文本导出超 10MB 必现）：数据静默丢失。
-        // 损失只是这一条日志的 json_result（记占位），换响应完整性。
+    } else if known_resp_len.is_none() {
+        // b477：已知长度也不可得（无 Content-Length 且 size_hint 不精确）⇒ 大小未知，
+        // **不缓冲直接透传**。`to_bytes` 一旦失败，body 已被消费、无法透传 —— 原实现把失败
+        // 折成空字节却原样回传 200，客户端收到 "200 + 空响应体"（流式 CSV/文本导出超 10MB 必现）：
+        // 数据静默丢失。损失只是这一条日志的 json_result（记占位），换响应完整性。
         tracing::debug!(
             content_type = %resp_content_type,
-            "响应无 Content-Length（流式），跳过缓冲直接透传（json_result 记占位）"
+            "响应无已知长度（流式），跳过缓冲直接透传（json_result 记占位）"
         );
         let json_result_raw = "[streaming response, not buffered]".to_string();
         let response = Response::from_parts(resp_parts, resp_body);
@@ -2426,13 +2455,16 @@ mod tests {
         );
     }
 
-    /// b477：响应无 Content-Length（chunked / 流式）时**不得缓冲**——`to_bytes` 一旦失败，
-    /// body 已被消费、无法透传，原实现会回传 "200 + 空响应体"（流式导出超上限必现）。
+    /// b477/b668：未知长度（无 Content-Length 且 size_hint 不精确，如 chunked/流式）时
+    /// **不得缓冲**——`to_bytes` 一旦失败，body 已被消费、无法透传，原实现会回传
+    /// "200 + 空响应体"（流式导出超上限必现）；但长度已知（含无头 + size_hint 精确的
+    /// Axum Json 响应）必须缓冲脱敏，否则所有写操作的 json_result 退化成占位符。
     ///
     /// 三条判据（形状锁，采集面 = 生产码去掉测试模块）：
-    /// ① 有独立的"无 Content-Length ⇒ 直传"分支，且其窗口内不得出现 `to_bytes(`；
+    /// ① 有独立的"未知长度 ⇒ 直传"分支，且其窗口内不得出现 `to_bytes(`；
     /// ② 该分支出现在 `to_bytes(` **之前**（顺序即保护）；
-    /// ③ 变异自检：把该分支删掉必须让 ① 变红（否则锁只是装饰）。
+    /// ③ 已知长度判定必须同时消费 Content-Length 与 size_hint（不能只看头）；
+    /// ④ 变异自检：把该分支删掉必须让 ① 变红（否则锁只是装饰）。
     #[test]
     fn missing_content_length_streams_past_instead_of_buffering() {
         let cfg = crate::common::prod_scan::Scan {
@@ -2444,9 +2476,39 @@ mod tests {
         };
         let text = crate::common::prod_scan::prod_file("src/middleware/oper_log.rs", &cfg).text();
 
+        let resolve = text
+            .find("fn resolve_resp_body_len(")
+            .expect("缺少响应体已知长度解析函数（b668）");
+        let resolve_end = text[resolve..]
+            .find("\n}\n")
+            .map(|i| resolve + i + 3)
+            .unwrap_or(text.len());
+        let resolve_window = &text[resolve..resolve_end];
+        assert!(
+            resolve_window.contains("resp_body.size_hint()")
+                || resolve_window.contains(".size_hint()"),
+            "已知长度解析必须读取 Body::size_hint：{resolve_window}"
+        );
+        let calc = text
+            .find("let known_resp_len = resolve_resp_body_len(")
+            .expect("响应分支缺少 known_resp_len 计算");
+        let calc_line_end = text[calc..]
+            .find('\n')
+            .map(|i| calc + i)
+            .unwrap_or(text.len());
+        let calc_line = &text[calc..calc_line_end];
+        assert!(
+            calc_line.contains("resp_content_length"),
+            "known_resp_len 必须接收 Content-Length 头：{calc_line}"
+        );
+        assert!(
+            calc_line.contains("&resp_body"),
+            "known_resp_len 必须接收响应体 size_hint 来源：{calc_line}"
+        );
+
         let guard = text
-            .find("} else if resp_content_length.is_none() {")
-            .expect("缺少『响应无 Content-Length ⇒ 直传』分支（b477）");
+            .find("} else if known_resp_len.is_none() {")
+            .expect("缺少『响应未知长度 ⇒ 直传』分支（b477/b668）");
         let rest = &text[guard..];
         let end = rest
             .find("\n    } else {")
@@ -2454,10 +2516,10 @@ mod tests {
         let window = &rest[..end];
         assert!(
             !window.contains("to_bytes("),
-            "无 Content-Length 的分支不得缓冲（body 读失败即无法透传），实际窗口：{window}"
+            "无已知长度的分支不得缓冲（body 读失败即无法透传），实际窗口：{window}"
         );
         assert!(
-            window.contains("Body::from") || window.contains("Response::from_parts"),
+            window.contains("Response::from_parts"),
             "该分支必须把原 body 原样透传回去"
         );
 
@@ -2467,19 +2529,53 @@ mod tests {
             .expect("响应体缓冲处消失");
         assert!(
             guard < to_bytes_at,
-            "『无 Content-Length 直传』必须在响应体缓冲之前判定（否则已经读过 body）"
+            "『无已知长度直传』必须在响应体缓冲之前判定（否则已经读过 body）"
         );
 
         // 变异：删掉该分支，判据必须变红
         let mutated = text.replacen(
-            "} else if resp_content_length.is_none() {",
+            "} else if known_resp_len.is_none() {",
             "} else if false {",
             1,
         );
         assert_ne!(mutated, text, "变异未生效：分支文本已变");
         assert!(
-            !mutated.contains("} else if resp_content_length.is_none() {"),
+            !mutated.contains("} else if known_resp_len.is_none() {"),
             "变异后仍能找到原分支 ⇒ 判据采集面失效"
+        );
+    }
+
+    /// b668 行为判据：Axum `Body::from(bytes)` 无 Content-Length 头时 size_hint 精确 ⇒ 必须判为已知；
+    /// 真正未知大小的流式 body（StreamBody）⇒ None 走直传；头与 size_hint 取较大者（防头少报绕过超大跳过）。
+    #[test]
+    fn resolve_resp_body_len_distinguishes_exact_from_streaming() {
+        let exact = Body::from(vec![b'x'; 128]);
+        assert_eq!(
+            resolve_resp_body_len(None, &exact),
+            Some(128),
+            "无 Content-Length 的精确大小响应不得被当成流式（否则 json_result 全部退化成占位符）"
+        );
+        assert_eq!(
+            resolve_resp_body_len(Some(4096), &exact),
+            Some(4096),
+            "头与 size_hint 取较大者"
+        );
+        assert_eq!(
+            resolve_resp_body_len(Some(2 * 1024 * 1024), &Body::empty()),
+            Some(2 * 1024 * 1024),
+            "只有头也必须得到已知长度"
+        );
+
+        let streaming = Body::from_stream(futures::stream::iter(vec![Ok::<
+            axum::body::Bytes,
+            std::io::Error,
+        >(
+            axum::body::Bytes::from_static(b"chunk"),
+        )]));
+        assert_eq!(
+            resolve_resp_body_len(None, &streaming),
+            None,
+            "未知大小流式响应必须走直传，不得缓冲"
         );
     }
 

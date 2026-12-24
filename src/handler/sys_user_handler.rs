@@ -231,7 +231,7 @@ pub struct ImportQuery {
 /// POST /system/user/importTemplate
 /// 下载用户导入模板 xlsx（表头 + 示例行）
 ///
-/// 模板列：登录名称* / 用户姓名* / 部门名称 / 手机号码 / 邮箱 / 性别 / 状态
+/// 模板列：登录名称 / 用户姓名 / 部门名称 / 手机号码 / 邮箱 / 性别 / 状态（与 import_template 字段表逐字一致，必填由模板元数据标注）
 #[utoipa::path(
     post,
     path = "/system/user/importTemplate",
