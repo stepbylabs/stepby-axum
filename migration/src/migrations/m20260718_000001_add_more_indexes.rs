@@ -117,7 +117,9 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        // 按反序删除索引
+        // 按反序删除索引（b669 同类收口：走跨迁移唯一幂等实现，避免索引已缺失时
+        // 无条件 DROP INDEX 中断整条回滚链；MySQL 先探测再删，SQLite/PG 走 IF EXISTS）。
+        let conn = manager.get_connection();
         for (idx_name, table) in [
             ("idx_sys_job_del_flag", "sys_job"),
             ("idx_sys_dict_data_del_flag", "sys_dict_data"),
@@ -132,14 +134,7 @@ impl MigrationTrait for Migration {
             ("idx_sys_user_phonenumber", "sys_user"),
             ("idx_sys_dict_data_label", "sys_dict_data"),
         ] {
-            manager
-                .drop_index(
-                    Index::drop()
-                        .name(idx_name)
-                        .table(Alias::new(table))
-                        .to_owned(),
-                )
-                .await?;
+            crate::drop_index_idempotent(conn, table, idx_name).await?;
         }
         Ok(())
     }

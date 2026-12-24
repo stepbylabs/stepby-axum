@@ -41,14 +41,13 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .drop_index(
-                Index::drop()
-                    .name("idx_sys_notice_read_user_tenant_notice")
-                    .table(Alias::new("sys_notice_read"))
-                    .to_owned(),
-            )
-            .await?;
+        // b669 同类收口：统一走跨迁移幂等删索引实现（三方言唯一入口）。
+        crate::drop_index_idempotent(
+            manager.get_connection(),
+            "sys_notice_read",
+            "idx_sys_notice_read_user_tenant_notice",
+        )
+        .await?;
         Ok(())
     }
 }

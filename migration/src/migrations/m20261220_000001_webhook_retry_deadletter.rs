@@ -29,7 +29,13 @@ pub const WEBHOOK_RETRY_COLUMNS: [(&str, &str); 5] = [
         "max_retry_count",
         "max_retry_count INTEGER NOT NULL DEFAULT 3",
     ),
-    ("next_retry_time", "next_retry_time TIMESTAMP NULL"),
+    // b669：显式 `DEFAULT NULL`——可空列在存量行上本就补 NULL，写出来让
+    // `ddl_constants_cover_every_governance_column` 的「新增列必须带默认值」检查
+    // 与三方言语义一致（SQLite/PG/MySQL 均接受 `TIMESTAMP NULL DEFAULT NULL`）。
+    (
+        "next_retry_time",
+        "next_retry_time TIMESTAMP NULL DEFAULT NULL",
+    ),
     (
         "payload_truncated",
         "payload_truncated BOOLEAN NOT NULL DEFAULT FALSE",

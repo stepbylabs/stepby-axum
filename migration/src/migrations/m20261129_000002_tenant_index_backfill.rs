@@ -78,19 +78,15 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        // b669：后续 `m20261204_000001_drop_duplicate_indexes` 的 up() 已删除其中
+        // flow_demo_doc / sys_audit_change 的 `_tid` 重复索引（down 有意不重建）；
+        // 本 down 原先在 MySQL 支无条件 `DROP INDEX ... ON` 会因索引不存在而中断回滚。
+        // 改用跨迁移唯一实现 `crate::drop_index_idempotent`：三方言统一，MySQL 先探测
+        // 再删，SQLite/PG 走 IF EXISTS，不再在本文件手写一份方言分支。
         let conn = manager.get_connection();
-        let sqlite_or_pg = matches!(
-            manager.get_database_backend(),
-            sea_orm::DatabaseBackend::Sqlite | sea_orm::DatabaseBackend::Postgres
-        );
         for table in TABLES {
-            if sqlite_or_pg {
-                conn.execute_unprepared(&format!("DROP INDEX IF EXISTS idx_{table}_tid"))
-                    .await?;
-            } else {
-                conn.execute_unprepared(&format!("DROP INDEX idx_{table}_tid ON {table}"))
-                    .await?;
-            }
+            let index = format!("idx_{table}_tid");
+            crate::drop_index_idempotent(conn, table, &index).await?;
         }
         Ok(())
     }

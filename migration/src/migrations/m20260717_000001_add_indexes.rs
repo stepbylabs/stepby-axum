@@ -61,30 +61,16 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .drop_index(
-                Index::drop()
-                    .name("idx_sys_logininfor_ipaddr")
-                    .table(Alias::new("sys_logininfor"))
-                    .to_owned(),
-            )
-            .await?;
-        manager
-            .drop_index(
-                Index::drop()
-                    .name("idx_sys_oper_log_oper_ip")
-                    .table(Alias::new("sys_oper_log"))
-                    .to_owned(),
-            )
-            .await?;
-        manager
-            .drop_index(
-                Index::drop()
-                    .name("idx_sys_oper_log_oper_name")
-                    .table(Alias::new("sys_oper_log"))
-                    .to_owned(),
-            )
-            .await?;
+        // b669 同类收口：down 删除索引走跨迁移唯一幂等实现 `drop_index_idempotent`
+        // （原 `manager.drop_index` 在索引已被更晚迁移删除/缺失时会让整条回滚链中断）。
+        let conn = manager.get_connection();
+        for (idx_name, table) in [
+            ("idx_sys_oper_log_oper_name", "sys_oper_log"),
+            ("idx_sys_oper_log_oper_ip", "sys_oper_log"),
+            ("idx_sys_logininfor_ipaddr", "sys_logininfor"),
+        ] {
+            crate::drop_index_idempotent(conn, table, idx_name).await?;
+        }
         Ok(())
     }
 }

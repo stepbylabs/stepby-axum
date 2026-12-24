@@ -85,21 +85,20 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        // 按反序删除索引
+        // b669：全量回滚 smoke 实测失败——后续 `m20261204_000001_drop_duplicate_indexes`
+        // 的 up() 已删除 idx_sys_oper_log_oper_time / idx_sys_logininfor_login_time，且其
+        // down() 有意不重建；本迁移若用 `manager.drop_index(...)` 无条件删除，回滚到本
+        // 步会因 `no such index` 失败（SQLite 实测；MySQL 同样没有 DROP INDEX IF EXISTS）。
+        // 统一走跨迁移幂等实现 `crate::drop_index_idempotent`（SQLite/PG 直发 IF EXISTS，
+        // MySQL 先探测再删），不按错误文案吞错、不另写第二套方言分派。
+        let conn = manager.get_connection();
         for (idx_name, table) in [
             ("idx_sys_notice_read_notice_user", "sys_notice_read"),
             ("idx_sys_logininfor_status_login_time", "sys_logininfor"),
             ("idx_sys_logininfor_login_time", "sys_logininfor"),
             ("idx_sys_oper_log_oper_time", "sys_oper_log"),
         ] {
-            manager
-                .drop_index(
-                    Index::drop()
-                        .name(idx_name)
-                        .table(Alias::new(table))
-                        .to_owned(),
-                )
-                .await?;
+            crate::drop_index_idempotent(conn, table, idx_name).await?;
         }
         Ok(())
     }

@@ -20,19 +20,24 @@ on:
     branches: [main, master]
   pull_request:
     branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # ==================== 后端：Rust ====================
   backend:
     name: Backend (Rust)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     services:
       redis:
@@ -78,22 +83,34 @@ jobs:
           rm -rf frontend-dist && mkdir -p frontend-dist
           cp -r "$GITHUB_WORKSPACE/stepby-vue/dist/." frontend-dist/
 
+      # b669：backend 构建出的 embedded dist 同时是 migration-matrix（cargo test --lib
+      # live_db_smoke 会编译根 crate → build.rs 依赖 frontend-dist/）的构建前置；
+      # 此前 migration-matrix 单独 job 只 checkout 自身、不产出 frontend-dist ⇒ fresh
+      # runner 上 build.rs panic。与根仓 CI 同法：backend 产出 artifact，下游显式消费。
+      - name: Upload embedded frontend dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend-dist
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Fetch dependencies
-        run: cargo fetch
+        run: cargo fetch --locked
 
       - name: Format check
-        run: cargo fmt -- --check
+        run: cargo fmt --all -- --check
 
       - name: Clippy (deny warnings)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Doc check (deny rustdoc warnings)
         # b70：intra-doc 断链 / 未闭合 HTML 标签 / 公有文档链私有项共 107 条历史存量
         # 清零后设常驻门禁——文档面与代码面同一质量基线（开源项目文档即交付物）。
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items
 
       - name: Test (SQLite in-memory)
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
         env:
           DATABASE_URL: "sqlite::memory:"
           # 2 核 runner 高并发下"写后读"类用例存在负载型偶发（run 38278563900：
@@ -116,6 +133,7 @@ jobs:
     name: Migration (${{ matrix.db }})
     needs: backend
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     strategy:
       fail-fast: false
@@ -166,6 +184,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Download embedded frontend dist (build.rs precondition)
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend-dist
+
+      - name: Verify embedded frontend dist
+        run: test -f frontend-dist/index.html
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -173,7 +200,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run migration
-        run: cargo run -p migration
+        run: cargo run --locked -p migration
         env:
           DATABASE_URL: ${{ matrix.database_url }}
 
@@ -186,7 +213,7 @@ jobs:
         run: |
           set -e
           mkdir -p target
-          cargo test -j 4 --lib live_db_smoke -- --ignored --nocapture
+          cargo test --locked -j 4 --lib live_db_smoke -- --ignored --nocapture
         env:
           STEPBY_SMOKE_DATABASE_URL: ${{ matrix.smoke_url }}
           DATABASE_URL: ${{ matrix.database_url }}
@@ -195,6 +222,7 @@ jobs:
   compose-config:
     name: Compose config validation
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
