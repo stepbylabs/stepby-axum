@@ -4033,7 +4033,7 @@ pub struct MonitorConfig {
     pub otlp: OtlpConfig,
 }
 
-/// b646/b650：OTLP/HTTP（JSON / protobuf）可观测性导出配置（`[monitor.otlp]`）。
+/// b646/b650/b674：OTLP（HTTP JSON / HTTP protobuf / gRPC）可观测性导出配置（`[monitor.otlp]`）。
 ///
 /// 默认 `mode = "off"`：不建 HTTP 客户端、不建后台任务、不产生任何出站请求。
 /// 开启后由 `observability::otlp` 将三类**本进程已有真实信号**批量推送到 OTLP Collector：
@@ -4041,16 +4041,18 @@ pub struct MonitorConfig {
 /// 含 Exemplars 关联）、ERROR 级错误总线（logs）。任何导出失败只告警/计数，不影响业务响应。
 #[derive(Clone, Debug, Deserialize)]
 pub struct OtlpConfig {
-    /// `off`（默认）| `otlp-http`；非法值启动告警并回落 off（fail-safe）
+    /// `off`（默认）| `otlp-http` | `otlp-grpc`；非法值启动告警并回落 off（fail-safe）
     #[serde(default = "default_otlp_mode")]
     pub mode: String,
-    /// OTLP/HTTP 传输编码：`http-json`（默认，兼容现有 Collector）| `http-protobuf`（官方默认二进制编码）；
-    /// 标准环境变量 `OTEL_EXPORTER_OTLP_PROTOCOL` 覆盖（支持 `http/json`、`http/protobuf`，
-    /// 明确拒绝未实现的 `grpc` 并禁用外部导出）
+    /// `otlp-http` 传输编码：`http-json`（默认，兼容现有 Collector）| `http-protobuf`（官方默认二进制编码）；
+    /// `otlp-grpc` 固定走 OTLP/gRPC（忽略此项）。
+    /// 标准环境变量 `OTEL_EXPORTER_OTLP_PROTOCOL` 覆盖（支持 `http/json`、`http/protobuf`、`grpc`；
+    /// `grpc` 会把已启用的导出切换为 `otlp-grpc`，`http/*` 会把 `otlp-grpc` 切回 `otlp-http`）
     #[serde(default = "default_otlp_protocol")]
     pub protocol: String,
-    /// Collector 基础地址（如 `http://collector:4318` 或 `https://otlp.example.com`）；
-    /// 按 OTLP/HTTP 规范自动追加 `/v1/traces`、`/v1/metrics`、`/v1/logs`。
+    /// Collector 基础地址：`otlp-http` 如 `http://collector:4318`（自动追加 `/v1/traces` 等）；
+    /// `otlp-grpc` 如 `http://collector:4317` 或 `https://collector:4317`（按标准 gRPC 服务路径直连，
+    /// 不得携带路径；缺省端口按 URL 语义取 http=80 / https=443）。
     /// 环境变量 `OTEL_EXPORTER_OTLP_ENDPOINT` 覆盖并自动开启导出。
     #[serde(default)]
     pub endpoint: String,
@@ -4137,6 +4139,40 @@ impl Default for OtlpConfig {
             trace_sample_ratio: default_otlp_trace_sample_ratio(),
             trace_sample_errors: default_otlp_trace_sample_errors(),
         }
+    }
+}
+
+/// b674：`OTEL_EXPORTER_OTLP_PROTOCOL` 的纯映射（标准值 `http/json`、`http/protobuf`、`grpc`）。
+/// 空/纯空白返回 `None`（忽略，不覆盖）；未知非空值原样转小写返回，交给 `resolve_config` 明确拒绝。
+fn map_otel_protocol_env(raw: &str) -> Option<String> {
+    let raw = raw.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(match raw.as_str() {
+        "http/json" | "http-json" | "json" => "http-json".to_string(),
+        "http/protobuf" | "http-protobuf" | "protobuf" => "http-protobuf".to_string(),
+        "grpc" => "grpc".to_string(),
+        _ => raw,
+    })
+}
+
+/// b674：把协议环境变量应用到已启用的 OTLP 配置。
+///
+/// - `grpc`：`otlp-http`（或已是 `otlp-grpc`）切到 `otlp-grpc`；
+/// - `http-json` / `http-protobuf`：`otlp-grpc` 反向切回 `otlp-http`；
+/// - `mode=off`（或无法识别的 mode）不被协议变量单独开启/修复，仍由 mode 解析层决定；
+/// - 未知协议值仍写入 `protocol`，由 `resolve_config` 拒绝（不静默降级）。
+fn apply_otel_protocol_override(otlp: &mut OtlpConfig, raw: &str) {
+    let Some(mapped) = map_otel_protocol_env(raw) else {
+        return;
+    };
+    let mode = otlp.mode.trim().to_ascii_lowercase();
+    otlp.protocol = mapped.clone();
+    if mapped == "grpc" && (mode == "otlp-http" || mode == "otlp-grpc") {
+        otlp.mode = "otlp-grpc".to_string();
+    } else if mode == "otlp-grpc" && matches!(mapped.as_str(), "http-json" | "http-protobuf") {
+        otlp.mode = "otlp-http".to_string();
     }
 }
 
@@ -5445,19 +5481,11 @@ impl Settings {
         {
             self.monitor.otlp.interval_secs = ms.div_ceil(1000).clamp(1, 300);
         }
-        // b650：OTLP/HTTP 协议编码覆盖（官方 SDK/Collector 标准值 http/json | http/protobuf；
-        // grpc 未实现时保留原值交给 resolve_config 明确告警禁用，不静默降级到 JSON）
+        // b650/b674：OTLP 协议编码与传输覆盖（官方 SDK/Collector 标准值 http/json | http/protobuf | grpc）。
+        // grpc 不是把 HTTP mode 当 gRPC 用，而是把已启用的导出切到 mode=otlp-grpc；http/* 反向切回 otlp-http。
+        // mode=off 时仅记录 protocol 值，不因协议环境变量单独开启外部导出（仍由 endpoint 环境变量或配置显式开启）。
         if let Ok(v) = std::env::var("OTEL_EXPORTER_OTLP_PROTOCOL") {
-            let raw = v.trim().to_ascii_lowercase();
-            let mapped = match raw.as_str() {
-                "http/json" | "http-json" | "json" => "http-json",
-                "http/protobuf" | "http-protobuf" | "protobuf" => "http-protobuf",
-                "grpc" => "grpc",
-                _ => raw.as_str(),
-            };
-            if !mapped.is_empty() {
-                self.monitor.otlp.protocol = mapped.to_string();
-            }
+            apply_otel_protocol_override(&mut self.monitor.otlp, &v);
         }
         // b650：标准采样环境变量（核心 6 种；未知采样器保持配置文件值，不静默改变语义）
         if let Ok(v) = std::env::var("OTEL_TRACES_SAMPLER") {
@@ -8915,5 +8943,52 @@ mod b649_tls_validation_tests {
         s.siem.protocol = "udp".to_string();
         let err = s.validate_secrets().unwrap_err().to_string();
         assert!(err.contains("[siem].protocol"), "实际: {err}");
+    }
+
+    /// b674：`OTEL_EXPORTER_OTLP_PROTOCOL` 覆盖口径（纯函数，无进程环境竞态）。
+    #[test]
+    fn otel_protocol_env_maps_transport_without_enabling_off() {
+        // grpc：已启用的 otlp-http 切到 otlp-grpc
+        let mut c = OtlpConfig {
+            mode: "otlp-http".to_string(),
+            protocol: "http-json".to_string(),
+            ..OtlpConfig::default()
+        };
+        apply_otel_protocol_override(&mut c, "grpc");
+        assert_eq!(c.mode, "otlp-grpc");
+        assert_eq!(c.protocol, "grpc");
+
+        // http/protobuf：otlp-grpc 反向切回 otlp-http 并保留编码
+        apply_otel_protocol_override(&mut c, "http/protobuf");
+        assert_eq!(c.mode, "otlp-http");
+        assert_eq!(c.protocol, "http-protobuf");
+
+        // 标准 http/json 与空白值
+        apply_otel_protocol_override(&mut c, " HTTP/JSON ");
+        assert_eq!(c.protocol, "http-json");
+        apply_otel_protocol_override(&mut c, "   ");
+        assert_eq!(c.mode, "otlp-http");
+        assert_eq!(c.protocol, "http-json");
+
+        // off 不因协议变量单独开启；未知 mode 不被静默修复
+        let mut off = OtlpConfig::default();
+        apply_otel_protocol_override(&mut off, "grpc");
+        assert_eq!(off.mode, "off");
+        assert_eq!(off.protocol, "grpc");
+        let mut bad_mode = OtlpConfig {
+            mode: "otlp-typo".to_string(),
+            ..OtlpConfig::default()
+        };
+        apply_otel_protocol_override(&mut bad_mode, "grpc");
+        assert_eq!(bad_mode.mode, "otlp-typo");
+
+        // 未知协议值原样小写落存，交给 resolve_config 拒绝（不静默降级）
+        let mut unknown = OtlpConfig {
+            mode: "otlp-http".to_string(),
+            ..OtlpConfig::default()
+        };
+        apply_otel_protocol_override(&mut unknown, " THRIFT ");
+        assert_eq!(unknown.protocol, "thrift");
+        assert_eq!(unknown.mode, "otlp-http");
     }
 }

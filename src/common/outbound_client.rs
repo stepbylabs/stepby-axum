@@ -72,6 +72,20 @@ fn global_egress_tls() -> Option<Arc<rustls::ClientConfig>> {
     EGRESS_TLS_RUNTIME.get().and_then(|v| v.clone())
 }
 
+/// b674：供非 reqwest 的 HTTP/2 出站（OTLP/gRPC）复用同一 `[egress_tls]` 信任策略。
+///
+/// - 已初始化 `custom_ca` / `mtls` ⇒ 克隆该配置（不回落内嵌根，保持"只信任指定 CA"语义）；
+/// - 默认 `system` 档 ⇒ 与 `bundled_client_config` 同源的内嵌根配置；
+/// - 只补充 HTTP/2 必需的 ALPN `h2`，不改动信任根/客户端证书。
+pub(crate) fn build_h2_rustls_config() -> Result<rustls::ClientConfig, String> {
+    let mut cfg = match global_egress_tls() {
+        Some(cfg) => (*cfg).clone(),
+        None => bundled_client_config()?,
+    };
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    Ok(cfg)
+}
+
 /// 内嵌根证书 → rustls 客户端配置。
 ///
 /// provider 显式取 `aws_lc_rs`（与 reqwest 的 `rustls` feature 同源）：不显式取时

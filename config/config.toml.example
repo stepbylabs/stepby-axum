@@ -297,16 +297,19 @@ error_capacity = 500
 # OTEL_SERVICE_NAME、OTEL_EXPORTER_OTLP_TIMEOUT（毫秒）、OTEL_METRIC_EXPORT_INTERVAL（毫秒）、
 # OTEL_TRACES_SAMPLER / OTEL_TRACES_SAMPLER_ARG。
 [monitor.otlp]
-# off | otlp-http；非法值启动 WARN 并回落 off（不阻断启动）
+# off | otlp-http | otlp-grpc；非法值启动 WARN 并回落 off（不阻断启动）
 mode = "off"
-# OTLP/HTTP 传输编码：http-json（默认，兼容现有 Collector）| http-protobuf（官方默认二进制编码）；
-# OTEL_EXPORTER_OTLP_PROTOCOL 支持 http/json、http/protobuf；未实现的 grpc 会启动告警并禁用外部导出
+# otlp-http 的传输编码：http-json（默认，兼容现有 Collector）| http-protobuf（官方默认二进制编码）；
+# otlp-grpc 固定走 OTLP/gRPC（忽略此项）；OTEL_EXPORTER_OTLP_PROTOCOL 支持 http/json、http/protobuf、grpc，
+# grpc 会把已启用的导出切到 otlp-grpc，http/* 会把 otlp-grpc 切回 otlp-http（mode=off 不因该变量单独开启）
 protocol = "http-json"
-# Collector 基础地址：自动追加 /v1/traces、/v1/metrics、/v1/logs
+# Collector 基础地址：otlp-http 如 http://collector:4318（自动追加 /v1/traces、/v1/metrics、/v1/logs）；
+# otlp-grpc 如 http://collector:4317 或 https://collector:4317（不得带路径；缺省端口按 URL 语义 http=80/https=443；
+# HTTPS 复用 [egress_tls] 信任策略并强制 ALPN h2）
 endpoint = ""
 # resource 的 service.name
 service_name = "stepby-axum"
-# 单次导出 HTTP 超时（秒，1..=60）
+# 单次导出超时（秒，1..=60；otlp-grpc 同时写入 grpc-timeout 头并约束整次连接/响应）
 timeout_secs = 5
 # 批量导出周期（秒，1..=300；trace/log 满 batch_size 立即刷）
 interval_secs = 10

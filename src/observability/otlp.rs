@@ -1,4 +1,4 @@
-//! b646/b650：外部 APM / OTLP/HTTP（JSON / protobuf）可观测性导出。
+//! b646/b650/b674：外部 APM / OTLP（HTTP JSON / HTTP protobuf / gRPC）可观测性导出。
 //!
 //! ## 目标
 //!
@@ -17,9 +17,12 @@
 //! - 默认 `protocol = "http-json"` 保持零行为变化；`protocol = "http-protobuf"`（或标准环境变量
 //!   `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`）使用 `otlp_proto` 真实编码官方
 //!   `ExportTraceServiceRequest` / `ExportMetricsServiceRequest` / `ExportLogsServiceRequest`，
-//!   与 OTel Collector `otlphttp` 及官方 SDK 的默认 protobuf 传输互通；不新增 crate 依赖。
-//! - 未实现 gRPC 传输：`OTEL_EXPORTER_OTLP_PROTOCOL=grpc` 会被明确识别并在启动时告警禁用外部导出
-//!   （不静默降级 JSON、不占位假 gRPC）；需要 gRPC 的部署可由 Collector 的 OTLP/HTTP 接收端接入。
+//!   与 OTel Collector `otlphttp` 及官方 SDK 的默认 protobuf 传输互通。
+//! - b674：`mode = "otlp-grpc"`（或 `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` 且导出已启用）走标准
+//!   OTLP/gRPC：单依赖 `h2` 建立 HTTP/2 连接，5 字节 gRPC 成帧 + 现有 `otlp_proto` 编码，
+//!   调用官方 `opentelemetry.proto.collector.{trace,metrics,logs}.v1.*Service/Export` 路径，
+//!   校验 HTTP 200、`content-type: application/grpc`、响应头/trailers 的 `grpc-status`，
+//!   并解析 protobuf 响应体中的 `partial_success`；TLS 下强制 ALPN `h2`。不引入 tonic/prost 运行时。
 //! - Exemplar 只在 OTLP metrics 启用且当前请求 trace 通过采样时写入 `MetricsRegistry`，
 //!   随 `stepby_http_requests_total` / `stepby_http_request_duration_seconds` 的 dataPoint 导出。
 //! - 2xx 响应会检查 `partial_success.rejected_*` / `errorMessage`；部分拒绝按失败计数、登记告警并限频 WARN。
@@ -47,13 +50,18 @@
 //! `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_HEADERS`（分信号覆盖通用头）读取，不写入 Settings / 配置文件。
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
+use axum::http::{Request as HttpRequest, Uri};
 use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use rustls::pki_types::ServerName;
 use serde_json::{Map, Value, json};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -91,11 +99,12 @@ struct ExportedLog {
     span_id: Option<String>,
 }
 
-/// b650：OTLP/HTTP 传输编码
+/// b650/b674：OTLP 传输编码 / 协议
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OtlpWireFormat {
     Json,
     Protobuf,
+    Grpc,
 }
 
 impl OtlpWireFormat {
@@ -103,6 +112,7 @@ impl OtlpWireFormat {
         match self {
             Self::Json => "application/json",
             Self::Protobuf => "application/x-protobuf",
+            Self::Grpc => "application/grpc",
         }
     }
 
@@ -110,8 +120,19 @@ impl OtlpWireFormat {
         match self {
             Self::Json => "http-json",
             Self::Protobuf => "http-protobuf",
+            Self::Grpc => "grpc",
         }
     }
+}
+
+/// b674：OTLP/gRPC 目标地址（校验后的 scheme/host/port；不含鉴权材料）
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GrpcTarget {
+    scheme: &'static str,
+    host: String,
+    authority: String,
+    port: u16,
+    tls: bool,
 }
 
 /// b650：trace 采样运行期配置（根因判定见 [`trace_sampling_decision`]）
@@ -149,6 +170,7 @@ impl TraceSamplingDecision {
 struct ResolvedOtlpConfig {
     endpoint: String,
     protocol: OtlpWireFormat,
+    grpc_target: Option<GrpcTarget>,
     service_name: String,
     timeout: Duration,
     interval: Duration,
@@ -367,33 +389,67 @@ fn enqueue_or_count(tx: &mpsc::Sender<ExportItem>, item: ExportItem, signal: &st
     }
 }
 
+/// b674：把已校验的 URL 转成 gRPC 目标。缺省端口遵循 URL 语义（http=80 / https=443），
+/// 因此 Collector 的常规 4317 需显式写在 endpoint 中（如 `http://collector:4317`）。
+fn parse_grpc_target(parsed: &reqwest::Url) -> Result<GrpcTarget, String> {
+    let tls = parsed.scheme() == "https";
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "endpoint 缺少主机名".to_string())?
+        .to_string();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "endpoint 缺少端口且无法推断默认端口".to_string())?;
+    let authority = if host.starts_with('[') {
+        format!("{host}:{port}")
+    } else if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok(GrpcTarget {
+        scheme: if tls { "https" } else { "http" },
+        host,
+        authority,
+        port,
+        tls,
+    })
+}
+
 /// 解析并校验配置。`Ok(None)` = 明确关闭（零出站）；`Err` = 配置非法（调用方告警并回落关闭）。
 fn resolve_config(cfg: &OtlpConfig) -> Result<Option<ResolvedOtlpConfig>, String> {
     let mode = cfg.mode.trim().to_ascii_lowercase();
     if mode == "off" {
         return Ok(None);
     }
-    if mode != "otlp-http" {
+    if mode != "otlp-http" && mode != "otlp-grpc" {
         return Err(format!(
-            "不支持的 monitor.otlp.mode={:?}（仅支持 \"off\" 或 \"otlp-http\"）",
+            "不支持的 monitor.otlp.mode={:?}（仅支持 \"off\"、\"otlp-http\" 或 \"otlp-grpc\"）",
             cfg.mode
         ));
     }
-    let protocol_raw = cfg.protocol.trim().to_ascii_lowercase();
-    let protocol = match protocol_raw.as_str() {
-        "http-json" | "json" => OtlpWireFormat::Json,
-        "http-protobuf" | "protobuf" => OtlpWireFormat::Protobuf,
-        "grpc" => {
-            return Err(
-                "protocol=grpc 未实现（本导出器仅支持 OTLP/HTTP JSON 与 protobuf；gRPC 请经 Collector 的 OTLP/HTTP 接收端接入）"
-                    .to_string(),
-            );
-        }
-        _ => {
-            return Err(format!(
-                "不支持的 monitor.otlp.protocol={:?}（仅支持 \"http-json\" 或 \"http-protobuf\"）",
-                cfg.protocol
-            ));
+    let is_grpc = mode == "otlp-grpc";
+    let protocol = if is_grpc {
+        // otlp-grpc 固定 gRPC；protocol 默认值 http-json 来自历史模板，不构成冲突。
+        OtlpWireFormat::Grpc
+    } else {
+        let protocol_raw = cfg.protocol.trim().to_ascii_lowercase();
+        match protocol_raw.as_str() {
+            "http-json" | "json" => OtlpWireFormat::Json,
+            "http-protobuf" | "protobuf" => OtlpWireFormat::Protobuf,
+            "grpc" => {
+                return Err(
+                    "mode=otlp-http 与 protocol=grpc 冲突；请改用 mode=\"otlp-grpc\"（或设置 \
+                     OTEL_EXPORTER_OTLP_PROTOCOL=grpc）"
+                        .to_string(),
+                );
+            }
+            _ => {
+                return Err(format!(
+                    "不支持的 monitor.otlp.protocol={:?}（仅支持 \"http-json\" 或 \"http-protobuf\"）",
+                    cfg.protocol
+                ));
+            }
         }
     };
     if !cfg.trace_sample_ratio.is_finite() || !(0.0..=1.0).contains(&cfg.trace_sample_ratio) {
@@ -404,7 +460,7 @@ fn resolve_config(cfg: &OtlpConfig) -> Result<Option<ResolvedOtlpConfig>, String
     }
     let endpoint_raw = cfg.endpoint.trim();
     if endpoint_raw.is_empty() {
-        return Err("mode=otlp-http 但 endpoint 为空".to_string());
+        return Err(format!("mode={mode} 但 endpoint 为空"));
     }
     let parsed =
         reqwest::Url::parse(endpoint_raw).map_err(|e| format!("endpoint URL 解析失败: {e}"))?;
@@ -423,7 +479,17 @@ fn resolve_config(cfg: &OtlpConfig) -> Result<Option<ResolvedOtlpConfig>, String
         return Err("endpoint 不得携带 query 或 fragment".to_string());
     }
     let path = parsed.path().trim_end_matches('/');
-    if path.ends_with("/v1/traces") || path.ends_with("/v1/metrics") || path.ends_with("/v1/logs") {
+    if is_grpc {
+        if !path.is_empty() {
+            return Err(
+                "mode=otlp-grpc 的 endpoint 必须是 Collector 基础地址（如 http://collector:4317），不得包含路径"
+                    .to_string(),
+            );
+        }
+    } else if path.ends_with("/v1/traces")
+        || path.ends_with("/v1/metrics")
+        || path.ends_with("/v1/logs")
+    {
         return Err(
             "endpoint 应为 Collector 基础地址（如 http://collector:4318），不要包含 /v1/* 路径"
                 .to_string(),
@@ -434,6 +500,11 @@ fn resolve_config(cfg: &OtlpConfig) -> Result<Option<ResolvedOtlpConfig>, String
             "export_traces/export_metrics/export_logs 全部为 false，无信号可导出".to_string(),
         );
     }
+    let grpc_target = if is_grpc {
+        Some(parse_grpc_target(&parsed)?)
+    } else {
+        None
+    };
     let service_name = {
         let trimmed = cfg.service_name.trim();
         let base = if trimmed.is_empty() {
@@ -446,6 +517,7 @@ fn resolve_config(cfg: &OtlpConfig) -> Result<Option<ResolvedOtlpConfig>, String
     Ok(Some(ResolvedOtlpConfig {
         endpoint: parsed.as_str().trim_end_matches('/').to_string(),
         protocol,
+        grpc_target,
         service_name,
         timeout: Duration::from_secs(cfg.timeout_secs.clamp(1, 60)),
         interval: Duration::from_secs(cfg.interval_secs.clamp(1, 300)),
@@ -1139,7 +1211,9 @@ impl SignalHealth {
 struct WorkerConfig {
     endpoint: String,
     protocol: OtlpWireFormat,
+    grpc_target: Option<GrpcTarget>,
     service_name: String,
+    timeout: Duration,
     interval: Duration,
     batch_size: usize,
     export_traces: bool,
@@ -1284,7 +1358,7 @@ fn partial_success_detail(
             }
             Ok(None)
         }
-        OtlpWireFormat::Protobuf => {
+        OtlpWireFormat::Protobuf | OtlpWireFormat::Grpc => {
             let Some((rejected, message)) = otlp_proto::decode_partial_success_protobuf(body)
                 .map_err(|e| format!("2xx 响应体 protobuf 解析失败: {e}"))?
             else {
@@ -1300,6 +1374,330 @@ fn partial_success_detail(
     }
 }
 
+/// b674：OTLP/gRPC 三信号的官方 service 路径（opentelemetry-proto v1）
+fn grpc_service_path(signal: &str) -> Result<&'static str, String> {
+    match signal {
+        "traces" => Ok("/opentelemetry.proto.collector.trace.v1.TraceService/Export"),
+        "metrics" => Ok("/opentelemetry.proto.collector.metrics.v1.MetricsService/Export"),
+        "logs" => Ok("/opentelemetry.proto.collector.logs.v1.LogsService/Export"),
+        other => Err(format!("未知 OTLP 信号: {other}")),
+    }
+}
+
+/// gRPC 长度前缀成帧：1 字节压缩标志（0=未压缩）+ 4 字节大端消息长度 + protobuf 消息。
+fn encode_grpc_frame(message: &[u8]) -> Result<Vec<u8>, String> {
+    let len =
+        u32::try_from(message.len()).map_err(|_| "OTLP gRPC 单条消息超过 4GiB 上限".to_string())?;
+    let mut frame = Vec::with_capacity(5 + message.len());
+    frame.push(0);
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(message);
+    Ok(frame)
+}
+
+/// 解析单条 gRPC 响应消息体（无压缩）。空体 = 无响应消息（导出响应允许空）；
+/// 多帧/截断/压缩标志非 0 都按协议错误处理，避免把半截数据当成功。
+fn decode_grpc_single_message(body: &[u8]) -> Result<Vec<u8>, String> {
+    if body.is_empty() {
+        return Ok(Vec::new());
+    }
+    if body.len() < 5 {
+        return Err("gRPC 响应帧头不足 5 字节".to_string());
+    }
+    if body[0] != 0 {
+        return Err(format!(
+            "gRPC 响应使用了不支持的压缩标志 {}（仅支持未压缩消息）",
+            body[0]
+        ));
+    }
+    let len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+    let expected = 5usize
+        .checked_add(len)
+        .ok_or_else(|| "gRPC 响应帧长度溢出".to_string())?;
+    if body.len() != expected {
+        return Err(format!(
+            "gRPC 响应帧长度不匹配（声明 {len} 字节，实际消息体 {} 字节）",
+            body.len().saturating_sub(5)
+        ));
+    }
+    Ok(body[5..].to_vec())
+}
+
+fn decode_grpc_message_text(raw: &str) -> String {
+    percent_encoding::percent_decode_str(raw)
+        .decode_utf8_lossy()
+        .chars()
+        .take(256)
+        .collect()
+}
+
+fn grpc_status_name(status: &str) -> &'static str {
+    match status {
+        "1" => "CANCELLED",
+        "2" => "UNKNOWN",
+        "3" => "INVALID_ARGUMENT",
+        "4" => "DEADLINE_EXCEEDED",
+        "5" => "NOT_FOUND",
+        "6" => "ALREADY_EXISTS",
+        "7" => "PERMISSION_DENIED",
+        "8" => "RESOURCE_EXHAUSTED",
+        "9" => "FAILED_PRECONDITION",
+        "10" => "ABORTED",
+        "11" => "OUT_OF_RANGE",
+        "12" => "UNIMPLEMENTED",
+        "13" => "INTERNAL",
+        "14" => "UNAVAILABLE",
+        "15" => "DATA_LOSS",
+        "16" => "UNAUTHENTICATED",
+        _ => "UNKNOWN",
+    }
+}
+
+fn grpc_status_error(status: &str, raw_message: Option<&str>) -> String {
+    let message = raw_message
+        .map(decode_grpc_message_text)
+        .unwrap_or_default();
+    let name = grpc_status_name(status);
+    if message.is_empty() {
+        format!("gRPC 错误（status={status} {name}）")
+    } else {
+        format!("gRPC 错误（status={status} {name}）：{message}")
+    }
+}
+
+fn grpc_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    // 与 OTLP/HTTP 共用 `[egress_tls]` 信任策略（custom_ca / mtls / system 默认档），只补充 ALPN h2。
+    let cfg = outbound_client::build_h2_rustls_config()
+        .map_err(|e| format!("OTLP gRPC TLS 配置失败: {e}"))?;
+    Ok(Arc::new(cfg))
+}
+
+fn grpc_server_name(host: &str) -> Result<ServerName<'static>, String> {
+    let cleaned = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = cleaned.parse::<IpAddr>() {
+        return Ok(ServerName::IpAddress(ip.into()));
+    }
+    ServerName::try_from(cleaned.to_string())
+        .map_err(|e| format!("OTLP gRPC TLS 主机名校验失败: {e}"))
+}
+
+fn is_reserved_grpc_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "content-type"
+            | "te"
+            | "grpc-timeout"
+            | "grpc-encoding"
+            | "grpc-accept-encoding"
+            | "host"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
+async fn send_grpc_body(send: &mut h2::SendStream<Bytes>, frame: Bytes) -> Result<(), String> {
+    if frame.is_empty() {
+        return send
+            .send_data(Bytes::new(), true)
+            .map_err(|e| format!("gRPC 请求体发送失败: {e}"));
+    }
+    let total = frame.len();
+    let mut offset = 0usize;
+    while offset < total {
+        let mut capacity = send.capacity();
+        if capacity == 0 {
+            send.reserve_capacity(total - offset);
+            let _ = std::future::poll_fn(|cx| send.poll_capacity(cx))
+                .await
+                .ok_or_else(|| "gRPC 请求流在发送完成前关闭".to_string())?
+                .map_err(|e| format!("gRPC 请求流等待发送窗口失败: {e}"))?;
+            capacity = send.capacity();
+            if capacity == 0 {
+                continue;
+            }
+        }
+        let end = (offset + capacity).min(total);
+        let chunk = frame.slice(offset..end);
+        let is_last = end == total;
+        send.send_data(chunk, is_last)
+            .map_err(|e| format!("gRPC 请求体发送失败: {e}"))?;
+        offset = end;
+    }
+    Ok(())
+}
+
+/// 在单个 HTTP/2 连接上完成一次 gRPC unary 调用；同时驱动连接与请求，避免额外 spawn。
+async fn grpc_exchange<S>(
+    io: S,
+    target: &GrpcTarget,
+    path: &str,
+    headers: &HeaderMap,
+    frame: Vec<u8>,
+    timeout: Duration,
+) -> Result<Vec<u8>, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut send_request, conn) = h2::client::handshake(io)
+        .await
+        .map_err(|e| format!("gRPC HTTP/2 握手失败: {e}"))?;
+    let uri = Uri::try_from(format!("{}://{}{}", target.scheme, target.authority, path))
+        .map_err(|e| format!("gRPC 请求 URI 非法: {e}"))?;
+    let mut builder = HttpRequest::builder().method("POST").uri(uri);
+    let request_headers = builder
+        .headers_mut()
+        .ok_or_else(|| "gRPC 请求头构造失败".to_string())?;
+    for (name, value) in headers {
+        if !is_reserved_grpc_header(name.as_str()) {
+            request_headers.insert(name.clone(), value.clone());
+        }
+    }
+    request_headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/grpc"),
+    );
+    request_headers.insert(
+        HeaderName::from_static("te"),
+        HeaderValue::from_static("trailers"),
+    );
+    request_headers.insert(
+        reqwest::header::USER_AGENT,
+        HeaderValue::from_str(&format!("stepby-axum-otlp/{}", env!("CARGO_PKG_VERSION")))
+            .map_err(|e| format!("gRPC User-Agent 构造失败: {e}"))?,
+    );
+    let timeout_ms = timeout.as_millis().max(1).min(u128::from(u32::MAX));
+    request_headers.insert(
+        HeaderName::from_static("grpc-timeout"),
+        HeaderValue::from_str(&format!("{timeout_ms}m"))
+            .map_err(|e| format!("gRPC timeout 头构造失败: {e}"))?,
+    );
+    let request = builder
+        .body(())
+        .map_err(|e| format!("gRPC 请求构造失败: {e}"))?;
+    let (response_future, mut send_stream) = send_request
+        .send_request(request, false)
+        .map_err(|e| format!("gRPC 请求提交失败: {e}"))?;
+    let exchange = async {
+        send_grpc_body(&mut send_stream, Bytes::from(frame)).await?;
+        let response = response_future
+            .await
+            .map_err(|e| format!("gRPC 响应失败: {e}"))?;
+        if response.status() != axum::http::StatusCode::OK {
+            return Err(format!(
+                "gRPC HTTP 状态 {}（非 200）",
+                response.status().as_u16()
+            ));
+        }
+        let is_grpc = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.trim()
+                    .to_ascii_lowercase()
+                    .starts_with("application/grpc")
+            });
+        if !is_grpc {
+            return Err("gRPC 响应 content-type 不是 application/grpc".to_string());
+        }
+        let header_status = response
+            .headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let header_message = response
+            .headers()
+            .get("grpc-message")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let mut body_stream = response.into_body();
+        let mut body = Vec::new();
+        while let Some(chunk) = body_stream.data().await {
+            let chunk = chunk.map_err(|e| format!("读取 gRPC 响应失败: {e}"))?;
+            if body.len().saturating_add(chunk.len()) > MAX_OTLP_RESPONSE_BODY {
+                return Err(format!("gRPC 响应体超过 {MAX_OTLP_RESPONSE_BODY} 字节上限"));
+            }
+            let len = chunk.len();
+            body.extend_from_slice(&chunk);
+            let _ = body_stream.flow_control().release_capacity(len);
+        }
+        let trailers = body_stream
+            .trailers()
+            .await
+            .map_err(|e| format!("读取 gRPC trailers 失败: {e}"))?;
+        let trailer_status = trailers
+            .as_ref()
+            .and_then(|t| t.get("grpc-status"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let trailer_message = trailers
+            .as_ref()
+            .and_then(|t| t.get("grpc-message"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let status = trailer_status.or(header_status);
+        let message = trailer_message.or(header_message);
+        let Some(status) = status else {
+            return Err("gRPC 响应缺少 grpc-status".to_string());
+        };
+        if status != "0" {
+            return Err(grpc_status_error(&status, message.as_deref()));
+        }
+        decode_grpc_single_message(&body)
+    };
+    let mut conn = std::pin::pin!(conn);
+    let mut exchange = std::pin::pin!(exchange);
+    tokio::select! {
+        result = &mut exchange => result,
+        conn_result = &mut conn => match conn_result {
+            Ok(()) => Err("gRPC 连接在响应完成前关闭".to_string()),
+            Err(e) => Err(format!("gRPC HTTP/2 连接失败: {e}")),
+        },
+    }
+}
+
+async fn post_signal_grpc(
+    cfg: &WorkerConfig,
+    target: &GrpcTarget,
+    signal: &str,
+    headers: &HeaderMap,
+    payload: &Value,
+) -> Result<Option<String>, String> {
+    let path = grpc_service_path(signal)?;
+    let protobuf = otlp_proto::encode_request(signal, payload)?;
+    let frame = encode_grpc_frame(&protobuf)?;
+    let exchange = async {
+        let connect_host = target.host.trim_start_matches('[').trim_end_matches(']');
+        let tcp = tokio::net::TcpStream::connect((connect_host, target.port))
+            .await
+            .map_err(|e| format!("gRPC TCP 连接失败: {e}"))?;
+        let _ = tcp.set_nodelay(true);
+        if target.tls {
+            let tls_config = grpc_tls_config()?;
+            let server_name = grpc_server_name(&target.host)?;
+            let connector = tokio_rustls::TlsConnector::from(tls_config);
+            let tls = connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(|e| format!("gRPC TLS 握手失败: {e}"))?;
+            grpc_exchange(tls, target, path, headers, frame, cfg.timeout).await
+        } else {
+            grpc_exchange(tcp, target, path, headers, frame, cfg.timeout).await
+        }
+    };
+    let message = match tokio::time::timeout(cfg.timeout, exchange).await {
+        Ok(Ok(message)) => message,
+        Ok(Err(reason)) => return Err(reason),
+        Err(_) => {
+            return Err(format!("gRPC 请求超时（{}s）", cfg.timeout.as_secs()));
+        }
+    };
+    partial_success_detail(OtlpWireFormat::Grpc, signal, &message)
+}
+
 async fn post_signal(
     cfg: &WorkerConfig,
     signal: &str,
@@ -1309,6 +1707,22 @@ async fn post_signal(
     health: &mut SignalHealth,
 ) -> bool {
     let started = Instant::now();
+    if cfg.protocol == OtlpWireFormat::Grpc {
+        let Some(target) = cfg.grpc_target.as_ref() else {
+            return record_otlp_failure(
+                cfg,
+                signal,
+                health,
+                "gRPC 导出缺少解析后的目标地址",
+                started,
+            );
+        };
+        return match post_signal_grpc(cfg, target, signal, headers, payload).await {
+            Ok(Some(detail)) => record_otlp_failure(cfg, signal, health, &detail, started),
+            Ok(None) => record_otlp_success(cfg, signal, health),
+            Err(reason) => record_otlp_failure(cfg, signal, health, &reason, started),
+        };
+    }
     let path_suffix = path_suffix.trim_start_matches('/');
     let url = format!("{}/{path_suffix}", cfg.endpoint);
     let body = match cfg.protocol {
@@ -1316,6 +1730,7 @@ async fn post_signal(
             serde_json::to_vec(payload).map_err(|e| format!("请求体 JSON 序列化失败: {e}"))
         }
         OtlpWireFormat::Protobuf => otlp_proto::encode_request(signal, payload),
+        OtlpWireFormat::Grpc => Err("gRPC 传输不应走 HTTP 请求体编码".to_string()),
     };
     let body = match body {
         Ok(body) => body,
@@ -1546,7 +1961,9 @@ pub fn init_from_settings(cfg: &OtlpConfig) -> bool {
     let worker_cfg = WorkerConfig {
         endpoint: resolved.endpoint.clone(),
         protocol: resolved.protocol,
+        grpc_target: resolved.grpc_target.clone(),
         service_name: resolved.service_name.clone(),
+        timeout: resolved.timeout,
         interval: resolved.interval,
         batch_size: resolved.batch_size,
         export_traces: resolved.export_traces,
@@ -1612,7 +2029,7 @@ pub fn init_from_settings(cfg: &OtlpConfig) -> bool {
         batch_size = resolved.batch_size,
         queue_capacity,
         headers = ?headers_debug,
-        "OTLP/HTTP 外部导出已启用（b646/b650）"
+        "OTLP 外部导出已启用（b646/b650/b674）"
     );
     true
 }
@@ -2048,7 +2465,9 @@ stepby_http_request_duration_seconds_count{path=\"/health\"} 4\n";
         WorkerConfig {
             endpoint: format!("http://{addr}"),
             protocol: OtlpWireFormat::Json,
+            grpc_target: None,
             service_name: "stepby-axum-test".to_string(),
+            timeout: Duration::from_secs(2),
             interval,
             batch_size: 16,
             export_traces: true,
@@ -2478,5 +2897,429 @@ stepby_http_request_duration_seconds_count{method=\"GET\",path=\"/health\",statu
         };
         assert!(exemplar_ids_from_snapshot(200, &locally_dropped).is_none());
         assert!(exemplar_ids_from_snapshot(500, &locally_dropped).is_none());
+    }
+
+    #[test]
+    fn resolve_config_grpc_transport_and_endpoint_contract() {
+        let mut cfg = OtlpConfig {
+            mode: "otlp-grpc".to_string(),
+            endpoint: "http://127.0.0.1:4317/".to_string(),
+            ..OtlpConfig::default()
+        };
+        let resolved = resolve_config(&cfg).unwrap().unwrap();
+        assert_eq!(resolved.protocol, OtlpWireFormat::Grpc);
+        assert_eq!(resolved.endpoint, "http://127.0.0.1:4317");
+        let target = resolved.grpc_target.expect("grpc target");
+        assert_eq!(target.scheme, "http");
+        assert!(!target.tls);
+        assert_eq!(target.host, "127.0.0.1");
+        assert_eq!(target.port, 4317);
+        assert_eq!(target.authority, "127.0.0.1:4317");
+
+        cfg.endpoint = "https://collector.example.com/".to_string();
+        cfg.protocol = "http-json".to_string();
+        let resolved = resolve_config(&cfg).unwrap().unwrap();
+        assert_eq!(resolved.protocol, OtlpWireFormat::Grpc);
+        let target = resolved.grpc_target.expect("tls grpc target");
+        assert_eq!(target.scheme, "https");
+        assert!(target.tls);
+        assert_eq!(target.authority, "collector.example.com:443");
+
+        cfg.endpoint = "http://[::1]:4317".to_string();
+        let resolved = resolve_config(&cfg).unwrap().unwrap();
+        let target = resolved.grpc_target.expect("ipv6 grpc target");
+        assert_eq!(target.authority, "[::1]:4317");
+
+        for endpoint in [
+            "http://collector:4317/v1/traces",
+            "http://collector:4317/custom",
+            "http://user:pass@collector:4317",
+            "http://collector:4317?x=1",
+            "not-a-url",
+        ] {
+            cfg.endpoint = endpoint.to_string();
+            assert!(
+                resolve_config(&cfg).is_err(),
+                "must reject grpc endpoint={endpoint:?}"
+            );
+        }
+
+        cfg.endpoint = "http://collector:4317".to_string();
+        cfg.export_traces = false;
+        cfg.export_metrics = false;
+        cfg.export_logs = false;
+        assert!(
+            resolve_config(&cfg).is_err(),
+            "no enabled signals must reject"
+        );
+
+        let mut http = OtlpConfig {
+            mode: "otlp-http".to_string(),
+            protocol: "grpc".to_string(),
+            endpoint: "http://collector:4318".to_string(),
+            ..OtlpConfig::default()
+        };
+        let err = resolve_config(&http).unwrap_err();
+        assert!(err.contains("otlp-grpc"), "unexpected error: {err}");
+        http.mode = "grpc".to_string();
+        let err = resolve_config(&http).unwrap_err();
+        assert!(err.contains("otlp-grpc"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn grpc_framing_status_and_tls_helpers_are_strict() {
+        assert_eq!(
+            grpc_service_path("traces").unwrap(),
+            "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
+        );
+        assert_eq!(
+            grpc_service_path("metrics").unwrap(),
+            "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export"
+        );
+        assert_eq!(
+            grpc_service_path("logs").unwrap(),
+            "/opentelemetry.proto.collector.logs.v1.LogsService/Export"
+        );
+        assert!(grpc_service_path("unknown").is_err());
+
+        let frame = encode_grpc_frame(&[1, 2, 3]).unwrap();
+        assert_eq!(frame, vec![0, 0, 0, 0, 3, 1, 2, 3]);
+        assert_eq!(decode_grpc_single_message(&frame).unwrap(), vec![1, 2, 3]);
+        assert!(decode_grpc_single_message(&[]).unwrap().is_empty());
+        assert!(decode_grpc_single_message(&[0, 0, 0]).is_err());
+        assert!(decode_grpc_single_message(&[1, 0, 0, 0, 0]).is_err());
+        assert!(decode_grpc_single_message(&[0, 0, 0, 0, 4, 1]).is_err());
+        assert!(decode_grpc_single_message(&[0, 0, 0, 0, 0, 1]).is_err());
+
+        assert!(grpc_status_error("7", Some("policy%20denied")).contains("policy denied"));
+        assert!(grpc_status_error("14", None).contains("UNAVAILABLE"));
+        assert!(is_reserved_grpc_header("Content-Type"));
+        assert!(is_reserved_grpc_header("te"));
+        assert!(!is_reserved_grpc_header("x-trace-header"));
+
+        let proto_body = vec![0x0a, 0x07, 0x08, 0x02, 0x12, 0x03, b'b', b'a', b'd'];
+        let detail = partial_success_detail(OtlpWireFormat::Grpc, "metrics", &proto_body)
+            .unwrap()
+            .expect("grpc partial success");
+        assert!(detail.contains("rejected=2") && detail.contains("bad"));
+
+        let tls = grpc_tls_config().unwrap();
+        assert_eq!(tls.alpn_protocols, vec![b"h2".to_vec()]);
+        assert!(grpc_server_name("127.0.0.1").is_ok());
+        assert!(grpc_server_name("collector.example.com").is_ok());
+    }
+
+    #[derive(Debug, Clone)]
+    struct GrpcCaptured {
+        method: String,
+        path: String,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    /// 真实 h2 服务端的 OTLP/gRPC 接收端：按路径返回成功 / partial_success / trailers-only 错误。
+    fn spawn_grpc_capture_server() -> (
+        std::net::SocketAddr,
+        Arc<Mutex<Vec<GrpcCaptured>>>,
+        Arc<std::sync::atomic::AtomicBool>,
+        JoinHandle<()>,
+    ) {
+        let std_listener = TcpListener::bind("127.0.0.1:0").expect("bind grpc capture server");
+        let addr = std_listener.local_addr().unwrap();
+        std_listener
+            .set_nonblocking(true)
+            .expect("set_nonblocking grpc capture server");
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let captured_clone = captured.clone();
+        let stop_clone = stop.clone();
+        let handle = tokio::spawn(async move {
+            let listener =
+                tokio::net::TcpListener::from_std(std_listener).expect("tokio grpc listener");
+            loop {
+                if stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let accepted =
+                    tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+                let Ok(Ok((stream, _))) = accepted else {
+                    continue;
+                };
+                let captured_conn = captured_clone.clone();
+                // 每条连接独立驱动：`conn.accept().await` 必须持续被轮询才能收发 DATA/WINDOW_UPDATE，
+                // 每个请求再交给独立任务读请求体并回响应，避免大请求体触发流控后双方互等。
+                tokio::spawn(async move {
+                    let Ok(mut conn) = h2::server::handshake(stream).await else {
+                        return;
+                    };
+                    while let Some(request) = conn.accept().await {
+                        let Ok((request, mut respond)) = request else {
+                            break;
+                        };
+                        let captured_req = captured_conn.clone();
+                        tokio::spawn(async move {
+                            let (parts, mut body_stream) = request.into_parts();
+                            let mut body = Vec::new();
+                            while let Some(chunk) = body_stream.data().await {
+                                let Ok(chunk) = chunk else {
+                                    break;
+                                };
+                                let len = chunk.len();
+                                body.extend_from_slice(&chunk);
+                                let _ = body_stream.flow_control().release_capacity(len);
+                            }
+                            let headers: HashMap<String, String> = parts
+                                .headers
+                                .iter()
+                                .filter_map(|(k, v)| {
+                                    v.to_str()
+                                        .ok()
+                                        .map(|v| (k.as_str().to_string(), v.to_string()))
+                                })
+                                .collect();
+                            let path = parts.uri.path().to_string();
+                            captured_req.lock().unwrap().push(GrpcCaptured {
+                                method: parts.method.to_string(),
+                                path: path.clone(),
+                                headers,
+                                body,
+                            });
+                            let response_builder = axum::http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc");
+                            if path.ends_with(".LogsService/Export") {
+                                let response = response_builder
+                                    .header("grpc-status", "7")
+                                    .header("grpc-message", "policy%20denied")
+                                    .body(())
+                                    .unwrap();
+                                let _ = respond.send_response(response, true);
+                                return;
+                            }
+                            let response = response_builder.body(()).unwrap();
+                            let Ok(mut send) = respond.send_response(response, false) else {
+                                return;
+                            };
+                            if path.ends_with(".MetricsService/Export") {
+                                let msg =
+                                    vec![0x0a, 0x07, 0x08, 0x02, 0x12, 0x03, b'b', b'a', b'd'];
+                                let mut frame = Vec::with_capacity(5 + msg.len());
+                                frame.push(0);
+                                frame.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+                                frame.extend_from_slice(&msg);
+                                let _ = send.send_data(Bytes::from(frame), false);
+                            } else {
+                                let _ = send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false);
+                            }
+                            let mut trailers = HeaderMap::new();
+                            trailers.insert(
+                                HeaderName::from_static("grpc-status"),
+                                HeaderValue::from_static("0"),
+                            );
+                            let _ = send.send_trailers(trailers);
+                        });
+                    }
+                });
+            }
+        });
+        (addr, captured, stop, handle)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn grpc_transport_exports_all_signals_over_real_h2() {
+        let (addr, captured, stop, server) = spawn_grpc_capture_server();
+        let registry = Arc::new(MetricsRegistry::default());
+        let model_cfg = OtlpConfig {
+            mode: "otlp-grpc".to_string(),
+            endpoint: format!("http://{addr}"),
+            timeout_secs: 5,
+            ..OtlpConfig::default()
+        };
+        let resolved = resolve_config(&model_cfg).unwrap().unwrap();
+        let mut base_headers = HeaderMap::new();
+        base_headers.insert(
+            HeaderName::from_static("authorization"),
+            HeaderValue::from_static("Bearer grpc-secret"),
+        );
+        // 外部误配 content-type 时必须在 gRPC 请求上被保留头覆盖为 application/grpc
+        base_headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain"),
+        );
+        let mut trace_headers = base_headers.clone();
+        trace_headers.insert(
+            HeaderName::from_static("x-trace-header"),
+            HeaderValue::from_static("trace-only"),
+        );
+        let cfg = WorkerConfig {
+            endpoint: resolved.endpoint,
+            protocol: resolved.protocol,
+            grpc_target: resolved.grpc_target,
+            service_name: "svc".to_string(),
+            timeout: resolved.timeout,
+            interval: Duration::from_secs(60),
+            batch_size: 400,
+            export_traces: true,
+            export_metrics: true,
+            export_logs: true,
+            client: build_client(Duration::from_secs(2)).expect("test otlp client"),
+            headers: SignalHeaders {
+                traces: trace_headers,
+                metrics: base_headers.clone(),
+                logs: base_headers,
+            },
+            metrics: registry.clone(),
+            started_nanos: 1,
+        };
+
+        // 400 条 trace 让 protobuf 请求体超过 h2 默认 64 KiB 流窗口，覆盖流控分片发送路径
+        let records: Vec<TraceRecord> = (0..400)
+            .map(|i| {
+                let mut trace = sample_trace(200);
+                trace.request_id = format!("req-{i}");
+                trace
+            })
+            .collect();
+        let traces_payload = build_traces_payload(&records, "svc", 1);
+        let prom = "\
+# TYPE stepby_http_requests_total counter\n\
+stepby_http_requests_total{method=\"GET\",status=\"200\",path=\"/health\"} 1\n";
+        let metrics_payload = build_metrics_payload(prom, "svc", 1, 2, &HashMap::new());
+        let logs_payload = build_logs_payload(
+            &[ExportedLog {
+                entry: ErrorEntry {
+                    request_id: "req-log".to_string(),
+                    path: "/health".to_string(),
+                    message: "grpc log".to_string(),
+                    module: "test::mod".to_string(),
+                    level: "ERROR".to_string(),
+                    at: "2026-12-19T00:00:00Z".to_string(),
+                },
+                trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".to_string()),
+                span_id: Some("1111111111111111".to_string()),
+            }],
+            "svc",
+            1,
+        );
+
+        let mut health = SignalHealth::new();
+        assert!(
+            post_signal(
+                &cfg,
+                "traces",
+                "v1/traces",
+                &cfg.headers.traces,
+                &traces_payload,
+                &mut health,
+            )
+            .await,
+            "empty success response must count as ok"
+        );
+        assert!(
+            !post_signal(
+                &cfg,
+                "metrics",
+                "v1/metrics",
+                &cfg.headers.metrics,
+                &metrics_payload,
+                &mut health,
+            )
+            .await,
+            "grpc partial_success rejected count must count as failure"
+        );
+        assert!(
+            !post_signal(
+                &cfg,
+                "logs",
+                "v1/logs",
+                &cfg.headers.logs,
+                &logs_payload,
+                &mut health,
+            )
+            .await,
+            "trailers-only grpc-status error must count as failure"
+        );
+        assert!(health.was_failing);
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+        let requests = captured.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3, "requests={requests:?}");
+        let find = |path: &str| {
+            requests
+                .iter()
+                .find(|c| c.path == path)
+                .unwrap_or_else(|| panic!("missing {path}: {requests:?}"))
+        };
+        let traces_req = find("/opentelemetry.proto.collector.trace.v1.TraceService/Export");
+        let metrics_req = find("/opentelemetry.proto.collector.metrics.v1.MetricsService/Export");
+        let logs_req = find("/opentelemetry.proto.collector.logs.v1.LogsService/Export");
+        for req in [traces_req, metrics_req, logs_req] {
+            assert_eq!(req.method, "POST");
+            assert_eq!(
+                req.headers.get("content-type").map(String::as_str),
+                Some("application/grpc")
+            );
+            assert_eq!(req.headers.get("te").map(String::as_str), Some("trailers"));
+            assert_eq!(
+                req.headers.get("authorization").map(String::as_str),
+                Some("Bearer grpc-secret")
+            );
+            assert!(
+                req.headers
+                    .get("grpc-timeout")
+                    .is_some_and(|v| v.ends_with('m')),
+                "headers={:?}",
+                req.headers
+            );
+            assert!(
+                req.headers
+                    .get("user-agent")
+                    .is_some_and(|v| v.starts_with("stepby-axum-otlp/")),
+                "headers={:?}",
+                req.headers
+            );
+        }
+        assert_eq!(
+            traces_req.headers.get("x-trace-header").map(String::as_str),
+            Some("trace-only")
+        );
+        assert!(!metrics_req.headers.contains_key("x-trace-header"));
+        assert!(!logs_req.headers.contains_key("x-trace-header"));
+        assert!(
+            traces_req.body.len() > 65_535,
+            "large trace batch must exercise h2 flow control: {} bytes",
+            traces_req.body.len()
+        );
+
+        let expected_traces =
+            encode_grpc_frame(&otlp_proto::encode_request("traces", &traces_payload).unwrap())
+                .unwrap();
+        let expected_metrics =
+            encode_grpc_frame(&otlp_proto::encode_request("metrics", &metrics_payload).unwrap())
+                .unwrap();
+        let expected_logs =
+            encode_grpc_frame(&otlp_proto::encode_request("logs", &logs_payload).unwrap()).unwrap();
+        assert_eq!(traces_req.body, expected_traces);
+        assert_eq!(metrics_req.body, expected_metrics);
+        assert_eq!(logs_req.body, expected_logs);
+
+        let prom = registry.render_prometheus();
+        assert!(
+            prom.contains("stepby_otlp_exports_total{signal=\"traces\",outcome=\"ok\"} 1"),
+            "prom={prom}"
+        );
+        assert!(
+            prom.contains("stepby_otlp_exports_total{signal=\"metrics\",outcome=\"error\"} 1"),
+            "prom={prom}"
+        );
+        assert!(
+            prom.contains("stepby_otlp_exports_total{signal=\"logs\",outcome=\"error\"} 1"),
+            "prom={prom}"
+        );
+        assert!(
+            prom.contains("stepby_outbound_requests_total{component=\"otlp\",outcome=\"error\"} 2"),
+            "prom={prom}"
+        );
     }
 }
