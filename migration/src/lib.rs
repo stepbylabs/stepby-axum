@@ -132,6 +132,41 @@ pub fn parse_index_ddl(sql: &str) -> Option<(String, String)> {
     Some((name, table))
 }
 
+/// 将索引 DDL 适配为目标方言。
+///
+/// MySQL 8.0 不支持 `CREATE [UNIQUE] INDEX IF NOT EXISTS ...`（MariaDB 专属子句，
+/// MySQL 实测 `ERROR 1064`）。`ensure_index_ddl_impl` 已在执行前按数据字典探过
+/// 存在性，因此真正要发 DDL 时把 `INDEX IF NOT EXISTS` 里的三词从句剥掉即可。
+/// SQLite / PostgreSQL 原生支持该从句，原样返回。
+///
+/// 只剥紧跟在 `INDEX` 之后的那组三个 token（按完整词比较，大小写不敏感），
+/// 不碰索引名/列清单里可能出现的同名单词；找不到该形态时原样返回，让真实错误暴露。
+pub(crate) fn index_ddl_for_backend<'a>(backend: DatabaseBackend, sql: &'a str) -> Cow<'a, str> {
+    if backend != DatabaseBackend::MySql {
+        return Cow::Borrowed(sql);
+    }
+    let tokens: Vec<&str> = sql.split_whitespace().collect();
+    let Some(index_at) = tokens.iter().position(|t| t.eq_ignore_ascii_case("INDEX")) else {
+        return Cow::Borrowed(sql);
+    };
+    let is_if_ne = tokens
+        .get(index_at + 1)
+        .is_some_and(|t| t.eq_ignore_ascii_case("IF"))
+        && tokens
+            .get(index_at + 2)
+            .is_some_and(|t| t.eq_ignore_ascii_case("NOT"))
+        && tokens
+            .get(index_at + 3)
+            .is_some_and(|t| t.eq_ignore_ascii_case("EXISTS"));
+    if !is_if_ne {
+        return Cow::Borrowed(sql);
+    }
+    let mut kept = Vec::with_capacity(tokens.len() - 3);
+    kept.extend_from_slice(&tokens[..=index_at]);
+    kept.extend_from_slice(&tokens[index_at + 4..]);
+    Cow::Owned(kept.join(" "))
+}
+
 /// 表名令牌 → 标识符。`ON sys_pat(token_hash)` 这种列清单不带空格的写法在兜底段里
 /// 是真实形态（活库 smoke 实测：解析不出来就退化成"直接执行"，MySQL 撞 1061），
 /// 所以先按 `(` 截断再走 `clean_ident`。
@@ -210,7 +245,12 @@ where
         // `ERROR 1305 SAVEPOINT stepby_idx_ddl_sp does not exist` 失败（活库 smoke 实测
         // ——此前"SAVEPOINT 对 MySQL 无害"的注释是未验证的推断）。
         // 非事务上下文（兜底段）同理：既没有需要保住的事务，SAVEPOINT 还会直接被 PG 拒。
-        return conn.execute_unprepared(sql).await.map(|_| ());
+        //
+        // MySQL 8.0 不认 `CREATE INDEX IF NOT EXISTS`（MariaDB 扩展；b676 活库 smoke
+        // 在 m20261125_000002 实测 1064）。存在性已由上面的探测接管，发 DDL 前必须
+        // 去掉该从句；其它方言原生支持，保持原样。
+        let exec_sql = index_ddl_for_backend(backend, sql);
+        return conn.execute_unprepared(&exec_sql).await.map(|_| ());
     }
     // PG / SQLite 且确在事务内：这一条失败会污染事务（PG 首错即 aborted），
     // 用 SAVEPOINT 把它隔开，失败回滚到保存点后原样上抛，事务仍然可用
@@ -587,6 +627,40 @@ pub fn seed_now_expr() -> String {
 #[cfg(test)]
 mod tests {
     use super::parse_index_ddl;
+    use sea_orm_migration::sea_orm::DatabaseBackend;
+
+    #[test]
+    fn index_ddl_for_backend_剥掉_mysql_不认的_if_not_exists_从句() {
+        use super::index_ddl_for_backend;
+        let with_ine =
+            "CREATE INDEX IF NOT EXISTS idx_msg_send_log_send_time ON sys_msg_send_log (send_time)";
+        assert_eq!(
+            index_ddl_for_backend(DatabaseBackend::MySql, with_ine).as_ref(),
+            "CREATE INDEX idx_msg_send_log_send_time ON sys_msg_send_log (send_time)",
+            "MySQL 8.0 无 IF NOT EXISTS，存在性探测后必须剥掉从句再发 DDL"
+        );
+        // 大小写/换行都不影响剥离，且 UNIQUE 形态同源处理
+        let multiline = "create unique index\n  if not exists uq_x\n  on t (a, b)";
+        assert_eq!(
+            index_ddl_for_backend(DatabaseBackend::MySql, multiline).as_ref(),
+            "create unique index uq_x on t (a, b)"
+        );
+        // 已不带该从句 / 同名单词出现在列清单里：原样返回，不误删
+        let plain = "CREATE INDEX idx_if ON t (if, not, exists)";
+        assert_eq!(
+            index_ddl_for_backend(DatabaseBackend::MySql, plain).as_ref(),
+            plain
+        );
+        // SQLite / PG 原生支持，原样返回
+        assert_eq!(
+            index_ddl_for_backend(DatabaseBackend::Sqlite, with_ine).as_ref(),
+            with_ine
+        );
+        assert_eq!(
+            index_ddl_for_backend(DatabaseBackend::Postgres, with_ine).as_ref(),
+            with_ine
+        );
+    }
 
     #[test]
     fn parse_index_ddl_取到三方言调用点的索引与表() {

@@ -1658,7 +1658,9 @@ pub(crate) async fn ensure_soft_delete_time_backfilled(
     let mut total = 0u64;
     let mut failed: Vec<String> = Vec::new();
     for sql in
-        migration::migrations::m20261203_000002_soft_delete_time_backfill::backfill_statements()
+        migration::migrations::m20261203_000002_soft_delete_time_backfill::backfill_statements_for_backend(
+            backend,
+        )
     {
         match db.execute_raw(Statement::from_string(backend, sql)).await {
             Ok(res) => total += res.rows_affected(),

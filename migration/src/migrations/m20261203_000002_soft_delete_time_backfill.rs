@@ -79,7 +79,7 @@ pub const BACKFILL_TABLES: &[(&str, &str)] = &[
     ("sys_tenant_menu", "l3_id"),
 ];
 
-/// 单表回填语句。
+/// 单表回填语句（默认按 SQLite/PostgreSQL 口径，用 `VARCHAR(64)`）。
 ///
 /// 口径（三方言都支持）：
 /// - `UPDATE {t} SET update_time = (子查询)` —— 子查询取该行**最后一次** DELETE 的时刻；
@@ -89,27 +89,73 @@ pub const BACKFILL_TABLES: &[(&str, &str)] = &[
 ///
 /// 为什么不用 `UPDATE ... FROM`：MySQL 支持 `UPDATE t JOIN`、PG 支持 `UPDATE ... FROM`、
 /// SQLite 3.33+ 才支持 `UPDATE ... FROM`——三方言唯一的共同写法就是相关子查询。
+///
+/// ⚠ `CAST(... AS VARCHAR(64))` 在 MySQL 8.0 是语法错误（b676 活库 smoke 实测 1064，
+/// MySQL 的 CAST 目标类型只能是 `CHAR` / `SIGNED` / `DECIMAL` 等，没有 `VARCHAR`）。
+/// 因此迁移与启动兜底必须走 [`backfill_statements_for_backend`]，按方言选 CAST 目标。
 pub fn backfill_sql(table: &str, pk: &str) -> String {
+    backfill_sql_for_backend(
+        sea_orm_migration::sea_orm::DatabaseBackend::Sqlite,
+        table,
+        pk,
+    )
+}
+
+/// 按目标方言生成单表回填语句：MySQL 用 `CAST(... AS CHAR)`，其余沿用
+/// `CAST(... AS VARCHAR(64))`（PG/SQLite 均合法，且与已落库迁移保持同一文本）。
+pub fn backfill_sql_for_backend(
+    backend: sea_orm_migration::sea_orm::DatabaseBackend,
+    table: &str,
+    pk: &str,
+) -> String {
+    let (row_pk, a_pk, a2_pk) = match backend {
+        sea_orm_migration::sea_orm::DatabaseBackend::MySql => {
+            // `BINARY` 两侧同时转二进制比较：MySQL 8.0 在库级 collation 不是连接默认
+            // （如 utf8mb4_unicode_ci vs utf8mb4_0900_ai_ci）时，`CAST(... AS CHAR)`
+            // 与 `row_pk` 两个隐式 collation 会直接报 1267 Illegal mix of collations。
+            // 审计主键是整数字符串，按字节比较与数值字符串等价，且不挑库/连接排序规则。
+            (
+                format!("BINARY CAST({table}.{pk} AS CHAR)"),
+                "BINARY a.row_pk",
+                "BINARY a2.row_pk",
+            )
+        }
+        _ => (
+            format!("CAST({table}.{pk} AS VARCHAR(64))"),
+            "a.row_pk",
+            "a2.row_pk",
+        ),
+    };
     format!(
         "UPDATE {table} SET update_time = ( \
              SELECT MAX(a.operated_at) FROM sys_audit_change a \
              WHERE a.table_name = '{table}' AND a.action = 'DELETE' \
-               AND a.row_pk = CAST({table}.{pk} AS VARCHAR(64)) \
+               AND {a_pk} = {row_pk} \
          ) \
          WHERE {table}.update_time IS NULL AND {table}.del_flag <> '0' \
            AND EXISTS ( \
              SELECT 1 FROM sys_audit_change a2 \
              WHERE a2.table_name = '{table}' AND a2.action = 'DELETE' \
-               AND a2.row_pk = CAST({table}.{pk} AS VARCHAR(64)) \
+               AND {a2_pk} = {row_pk} \
          )"
     )
 }
 
-/// 全部回填语句（迁移与启动兜底共用**同一份**生成器，单一事实源）。
+/// 全部回填语句（不携带方言信息的历史入口；迁移与启动兜底改用带 backend 的版本）。
 pub fn backfill_statements() -> Vec<String> {
     BACKFILL_TABLES
         .iter()
         .map(|(t, pk)| backfill_sql(t, pk))
+        .collect()
+}
+
+/// 全部回填语句（按目标方言生成，迁移与启动兜底共用的单一事实源）。
+pub fn backfill_statements_for_backend(
+    backend: sea_orm_migration::sea_orm::DatabaseBackend,
+) -> Vec<String> {
+    BACKFILL_TABLES
+        .iter()
+        .map(|(t, pk)| backfill_sql_for_backend(backend, t, pk))
         .collect()
 }
 
@@ -123,7 +169,7 @@ impl MigrationName for Migration {
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let conn = manager.get_connection();
-        for sql in backfill_statements() {
+        for sql in backfill_statements_for_backend(conn.get_database_backend()) {
             // 逐表独立：某张表不存在（老库裁剪过）不该让整轮失败，其余表照常回填。
             // 迁移框架里不能用 `let _ =`（错误会被吞成"成功"），故只对
             // "表/列不存在"这一类做容错——其余错误照常上抛。
@@ -200,6 +246,44 @@ mod tests {
         for (t, _) in BACKFILL_TABLES {
             assert!(seen.insert(*t), "重复登记的表: {t}");
         }
+    }
+
+    /// 方言分支：MySQL 的 CAST 目标必须是 `CHAR`（`VARCHAR(64)` 在 MySQL 8.0 实测 1064），
+    /// PG/SQLite 保持 `VARCHAR(64)`；调用方必须按 backend 取语句。
+    #[test]
+    fn mysql_uses_char_cast_and_others_keep_varchar() {
+        use sea_orm_migration::sea_orm::DatabaseBackend;
+        let mysql = backfill_statements_for_backend(DatabaseBackend::MySql);
+        let pg = backfill_statements_for_backend(DatabaseBackend::Postgres);
+        let sqlite = backfill_statements_for_backend(DatabaseBackend::Sqlite);
+        assert_eq!(mysql.len(), BACKFILL_TABLES.len());
+        for sql in &mysql {
+            assert!(
+                sql.contains("BINARY a.row_pk = BINARY CAST("),
+                "MySQL 两侧必须按二进制比较（避免库级/连接级 collation 1267）: {sql}"
+            );
+            assert!(
+                !sql.to_ascii_uppercase().contains("AS VARCHAR"),
+                "MySQL 不认 CAST AS VARCHAR: {sql}"
+            );
+        }
+        for sql in pg.iter().chain(sqlite.iter()) {
+            assert!(
+                sql.contains("AND a.row_pk = CAST("),
+                "PG/SQLite 保持既有列比较文本（BINARY 不是通用语法）: {sql}"
+            );
+            assert!(
+                !sql.contains("BINARY"),
+                "PG/SQLite 不得出现 MySQL 专属的 BINARY 运算符: {sql}"
+            );
+            assert!(
+                sql.contains("AS VARCHAR(64))"),
+                "PG/SQLite 保持既有 CAST 文本: {sql}"
+            );
+        }
+        assert!(backfill_statements()
+            .iter()
+            .all(|s| s.contains("AS VARCHAR(64))")));
     }
 
     /// 采集面自检：清单不能塌成个位数（路径/常量改错时判据会恒绿）。
