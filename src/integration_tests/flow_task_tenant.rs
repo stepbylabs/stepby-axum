@@ -261,11 +261,7 @@ async fn it_task_detail_rejects_cross_tenant_managers() {
         .task_detail(9722, TID_B, false, 9_700_021)
         .await
         .expect("同租申请人必须能查看自己的任务");
-    assert_eq!(
-        detail["task"]["taskId"].as_i64(),
-        Some(9_700_021),
-        "返回的必须是目标任务"
-    );
+    assert_eq!(detail.task.task_id, 9_700_021, "返回的必须是目标任务");
 }
 
 /// ④ 审批人解析的最后一个出口：`User` 策略指向他租用户必须响亮拒绝，

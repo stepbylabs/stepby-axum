@@ -79,7 +79,7 @@ pub async fn test_send(
     params(("id" = i64, Path, description = "事件目录 id")),
     request_body = WebhookEventEnabledDto,
     responses(
-        (status = 200, description = "切换成功"),
+        (status = 200, description = "切换成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "enabled 取值不合法"),
         (status = 404, description = "事件不存在"),
     ),

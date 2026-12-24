@@ -145,7 +145,7 @@ pub async fn channel_edit(
     path = "/system/msg/channel/{channelId}",
     params(("channelId" = String, Path, description = "渠道 ID 列表（逗号分隔）")),
     responses(
-        (status = 200, description = "删除成功"),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
     ),
     tag = "system-msg"
@@ -186,7 +186,7 @@ pub async fn channel_remove(
     path = "/system/msg/channel/test/{channelId}",
     params(("channelId" = i64, Path, description = "渠道 ID")),
     responses(
-        (status = 200, description = "测试成功"),
+        (status = 200, description = "测试成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "测试失败"),
     ),
     tag = "system-msg"
@@ -309,7 +309,7 @@ pub async fn template_edit(
     path = "/system/msg/template/{templateId}",
     params(("templateId" = String, Path, description = "模板 ID 列表（逗号分隔）")),
     responses(
-        (status = 200, description = "删除成功"),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
     ),
     tag = "system-msg"
@@ -427,7 +427,7 @@ fn send_log_status_label(code: &str) -> String {
     path = "/system/msg/log/{logIds}",
     params(("logIds" = String, Path, description = "发送记录 ID 列表（逗号分隔）")),
     responses(
-        (status = 200, description = "删除成功"),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
     ),
     tag = "system-msg"

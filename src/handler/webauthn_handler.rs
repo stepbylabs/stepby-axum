@@ -20,7 +20,8 @@ use crate::common::{AjaxResult, AppError};
 use crate::handler::auth_handler::LoginResult;
 use crate::middleware::Operator;
 use crate::service::webauthn_service::{
-    WebauthnCredentialVo, WebauthnLoginFinishDto, WebauthnLoginStartDto, WebauthnRegisterFinishDto,
+    WebauthnCreationOptionsVo, WebauthnCredentialVo, WebauthnLoginFinishDto, WebauthnLoginStartDto,
+    WebauthnRegisterFinishDto, WebauthnRequestOptionsVo,
 };
 use crate::state::AppState;
 use crate::utils::ip::extract_client_ip;
@@ -72,7 +73,7 @@ fn origin_header(headers: &HeaderMap) -> Option<&str> {
     post,
     path = "/system/user/webauthn/register/start",
     responses(
-        (status = 200, description = "创建选项（WebAuthn PublicKeyCredentialCreationOptions）", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "创建选项（WebAuthn PublicKeyCredentialCreationOptions）", body = AjaxResult<WebauthnCreationOptionsVo>),
         (status = 404, description = "能力位未开启"),
         (status = 503, description = "rp_id/origin 未配置"),
     ),
@@ -83,7 +84,7 @@ pub async fn register_start(
     _enabled: WebauthnEnabled,
     operator: Operator,
     headers: HeaderMap,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<WebauthnCreationOptionsVo>, AppError> {
     let user_id = operator_user_id(&operator)?;
     // b671：多信任入口（多 origin / 多 rp_id）按浏览器 Origin 头选择 rp.id；
     // 缺省/未知来源回落主入口（单入口行为不变）。
@@ -196,7 +197,7 @@ pub async fn delete_credential(
     path = "/login/webauthn/start",
     request_body = WebauthnLoginStartDto,
     responses(
-        (status = 200, description = "请求选项（WebAuthn PublicKeyCredentialRequestOptions）", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "请求选项（WebAuthn PublicKeyCredentialRequestOptions）", body = AjaxResult<WebauthnRequestOptionsVo>),
         (status = 401, description = "登录失败（与密码登录同形，防用户名枚举）"),
         (status = 404, description = "能力位未开启"),
     ),
@@ -208,7 +209,7 @@ pub async fn login_start(
     _enabled: WebauthnEnabled,
     headers: HeaderMap,
     Json(dto): Json<WebauthnLoginStartDto>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<WebauthnRequestOptionsVo>, AppError> {
     // b671：按浏览器 Origin 头选择 rp.id（多 rp_id 信任入口）；未知来源回落主入口。
     let options = state
         .webauthn_service

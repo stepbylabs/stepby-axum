@@ -666,6 +666,13 @@ struct SwaggerAssets;
             crate::service::webauthn_service::WebauthnLoginFinishDto,
             crate::service::webauthn_service::AssertionResponseDto,
             crate::service::webauthn_service::WebauthnCredentialVo,
+            crate::service::webauthn_service::WebauthnCreationOptionsVo,
+            crate::service::webauthn_service::WebauthnRequestOptionsVo,
+            crate::service::webauthn_service::WebauthnRpEntityVo,
+            crate::service::webauthn_service::WebauthnUserEntityVo,
+            crate::service::webauthn_service::WebauthnPubKeyCredParamVo,
+            crate::service::webauthn_service::WebauthnCredentialDescriptorVo,
+            crate::service::webauthn_service::WebauthnAuthenticatorSelectionVo,
             // 用户
             crate::service::sys_user_service::UserAddDto,
             crate::service::sys_user_service::UserEditDto,
@@ -721,6 +728,7 @@ struct SwaggerAssets;
             crate::service::sys_web_hook_service::WebHookVo,
             crate::service::sys_web_hook_service::DeliveryResult,
             crate::service::sys_web_hook_service::WebHookDeadLetterReplayDto,
+            crate::service::sys_web_hook_service::WebHookStatusDto,
             crate::service::sys_web_hook_service::DeadLetterReplayResult,
             // 审计合规报告
             crate::service::sys_oper_log_service::AuditStatsVo,
@@ -793,6 +801,7 @@ struct SwaggerAssets;
             crate::service::sys_flow_service::FlowActionDto,
             crate::service::sys_flow_service::FlowCountersignDto,
             crate::service::sys_flow_service::FlowDoneVo,
+            crate::service::sys_flow_service::FlowTaskDetailVo,
             crate::handler::flow_handler::FlowExportDto,
             // ==================== 通用异步大导出（b632）====================
             crate::service::async_export_service::AsyncExportModule,
@@ -877,6 +886,19 @@ struct SwaggerAssets;
             crate::handler::sso_handler::SsoConsentVo,
             crate::handler::sys_oauth_handler::BindOAuthVo,
             crate::handler::sys_web_hook_handler::WebHookLogCleanVo,
+            // ==================== b675：OpenAPI 契约二期收官（2xx 响应补全）====================
+            crate::service::flow_definition_service::FlowDefPublishVo,
+            crate::service::report_dataset_service::DatasetVo,
+            crate::service::report_dataset_service::DashboardVo,
+            crate::service::op_recording::RecordingDetailVo,
+            crate::service::op_recording_replay::ReplayStartVo,
+            crate::service::op_recording_replay::StepPreview,
+            crate::service::op_recording_replay::RunDetailVo,
+            crate::service::op_recording_replay::StepOutcome,
+            crate::service::recording_command_service::CommandVo,
+            crate::entity::sys_op_recording::Model,
+            crate::entity::sys_op_recording_step::Model,
+            crate::entity::sys_op_recording_run::Model,
         ),
     ),
     tags(
@@ -1056,12 +1078,38 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
     doc
 }
 
-/// 将 RBAC 路由权限表的元数据注入每个 OpenAPI Operation（b665）。
+/// 租户可见性分类枚举值（b675，`x-stepby-tenant-scope`）：
+/// - `platform`：平台专属权限（`is_platform_only_perm=true`，租户角色不可授予）；
+/// - `tenant`：租户可授予的 RBAC 权限（租户管理员可按角色授权，数据面受租户隔离）；
+/// - `login`：仅登录路由（任意已登录用户可访问，归属/本人范围由 handler 校验）；
+/// - `public`：无 RBAC 映射且非仅登录路由（公开/协议端点，如登录、OAuth/OIDC、SCIM 等）。
+const TENANT_SCOPE_PLATFORM: &str = "platform";
+const TENANT_SCOPE_TENANT: &str = "tenant";
+const TENANT_SCOPE_LOGIN: &str = "login";
+const TENANT_SCOPE_PUBLIC: &str = "public";
+
+/// 从运行时单一事实源推导某 operation 的租户可见性分类（b675）。
+fn tenant_scope_label(method: &str, path: &str) -> &'static str {
+    use crate::common::tenant::is_platform_only_perm;
+    use crate::middleware::permission::{get_required_perm, is_login_only_path};
+
+    match get_required_perm(method, path) {
+        Some(perm) if is_platform_only_perm(perm) => TENANT_SCOPE_PLATFORM,
+        Some(_) => TENANT_SCOPE_TENANT,
+        None if is_login_only_path(method, path) => TENANT_SCOPE_LOGIN,
+        None => TENANT_SCOPE_PUBLIC,
+    }
+}
+
+/// 将 RBAC 路由权限表的元数据注入每个 OpenAPI Operation（b665 / b675）。
 ///
 /// 单一事实源就是运行时权限中间件消费的 [`crate::middleware::permission::get_required_perm`]
 /// 与仅登录白名单 [`crate::middleware::permission::is_login_only_path`]；
 /// `x-stepby-platform-only` 复用 [`crate::common::tenant::is_platform_only_perm`]，
 /// 不在文档侧另维护一份权限/平台归属表。这样 Swagger 消费者看到的就是服务端实际执行的授权口径。
+///
+/// b675：每个 operation 额外注入 `x-stepby-tenant-scope`（`platform` / `tenant` / `login` /
+/// `public`，由 [`tenant_scope_label`] 同源推导），供生成式客户端按租户可见性分层。
 fn inject_permission_metadata(doc: &mut UtoipaOpenApi) {
     use crate::common::tenant::is_platform_only_perm;
     use crate::middleware::permission::{get_required_perm, is_login_only_path};
@@ -1079,8 +1127,12 @@ fn inject_permission_metadata(doc: &mut UtoipaOpenApi) {
         ];
         for (method, op) in operations {
             let Some(op) = op else { continue };
+            let ext = op.extensions.get_or_insert_with(Default::default);
+            ext.insert(
+                "x-stepby-tenant-scope".to_string(),
+                serde_json::Value::String(tenant_scope_label(method, path).to_string()),
+            );
             if let Some(perm) = get_required_perm(method, path) {
-                let ext = op.extensions.get_or_insert_with(Default::default);
                 ext.insert(
                     "x-stepby-perm".to_string(),
                     serde_json::Value::String(perm.to_string()),
@@ -1090,7 +1142,6 @@ fn inject_permission_metadata(doc: &mut UtoipaOpenApi) {
                     serde_json::Value::Bool(is_platform_only_perm(perm)),
                 );
             } else if is_login_only_path(method, path) {
-                let ext = op.extensions.get_or_insert_with(Default::default);
                 ext.insert(
                     "x-stepby-auth".to_string(),
                     serde_json::Value::String("login-only".to_string()),
@@ -1266,7 +1317,10 @@ const SWAGGER_UI_HTML: &str = r#"<!DOCTYPE html>
 
 #[cfg(test)]
 mod tests {
-    use super::{ApiDoc, openapi_spec};
+    use super::{
+        ApiDoc, TENANT_SCOPE_LOGIN, TENANT_SCOPE_PLATFORM, TENANT_SCOPE_PUBLIC,
+        TENANT_SCOPE_TENANT, openapi_spec, tenant_scope_label,
+    };
     use utoipa::OpenApi;
     use utoipa::openapi::path::{Operation, PathItem};
 
@@ -1597,6 +1651,7 @@ mod tests {
         let doc = openapi_spec();
         let mut checked_ops = 0usize;
         let mut perm_ops = 0usize;
+        let mut scope_counts = std::collections::BTreeMap::<&'static str, usize>::new();
         for (path, item) in &doc.paths.paths {
             let ops = [
                 ("GET", item.get.as_ref()),
@@ -1611,12 +1666,19 @@ mod tests {
             for (method, op) in ops {
                 let Some(op) = op else { continue };
                 checked_ops += 1;
+                let ext = op.extensions.as_ref().unwrap_or_else(|| {
+                    panic!("{method} {path} 缺少扩展元数据（x-stepby-tenant-scope 等）")
+                });
+                let expected_scope = tenant_scope_label(method, path);
+                assert_eq!(
+                    ext.get("x-stepby-tenant-scope").and_then(|v| v.as_str()),
+                    Some(expected_scope),
+                    "{method} {path} 的 x-stepby-tenant-scope 与运行时单一事实源不一致"
+                );
+                *scope_counts.entry(expected_scope).or_default() += 1;
                 match get_required_perm(method, path) {
                     Some(perm) => {
                         perm_ops += 1;
-                        let ext = op.extensions.as_ref().unwrap_or_else(|| {
-                            panic!("{method} {path} 缺少权限扩展（应含 {perm}）")
-                        });
                         assert_eq!(
                             ext.get("x-stepby-perm").and_then(|v| v.as_str()),
                             Some(perm),
@@ -1629,16 +1691,22 @@ mod tests {
                         );
                     }
                     None if is_login_only_path(method, path) => {
-                        let ext = op.extensions.as_ref().unwrap_or_else(|| {
-                            panic!("{method} {path} 是仅登录路由，缺少 x-stepby-auth 标记")
-                        });
                         assert_eq!(
                             ext.get("x-stepby-auth").and_then(|v| v.as_str()),
                             Some("login-only"),
                             "{method} {path} 的 x-stepby-auth 标记错误"
                         );
                     }
-                    None => {}
+                    None => {
+                        assert!(
+                            ext.get("x-stepby-perm").is_none(),
+                            "{method} {path} 无 RBAC 映射却带 x-stepby-perm"
+                        );
+                        assert!(
+                            ext.get("x-stepby-auth").is_none(),
+                            "{method} {path} 非仅登录路由却带 x-stepby-auth"
+                        );
+                    }
                 }
             }
         }
@@ -1650,6 +1718,17 @@ mod tests {
             perm_ops >= 200,
             "带 RBAC 权限的 OpenAPI 操作过少：{perm_ops} 条"
         );
+        for scope in [
+            TENANT_SCOPE_PLATFORM,
+            TENANT_SCOPE_TENANT,
+            TENANT_SCOPE_LOGIN,
+            TENANT_SCOPE_PUBLIC,
+        ] {
+            assert!(
+                scope_counts.get(scope).copied().unwrap_or(0) > 0,
+                "x-stepby-tenant-scope 分类 {scope} 在规范中缺失（实际计数：{scope_counts:?}）"
+            );
+        }
 
         let user_export = doc
             .paths
@@ -1700,6 +1779,287 @@ mod tests {
                 ext.get("x-stepby-perm").and_then(|v| v.as_str()),
                 Some(*perm),
                 "权限表路由 {method} {path} 的 perm 元数据不一致"
+            );
+        }
+    }
+
+    /// b675：生成式客户端契约测试。
+    ///
+    /// 客户端 SDK 生成器依赖的最小契约集合逐项校验（fail-closed）：
+    /// 1. 每个 operation 有非空 `operationId` 与非空 `tags`；
+    /// 2. 每个 operation 携带合法 `x-stepby-tenant-scope`，且与权限扩展自洽
+    ///    （`platform` ↔ `platform-only=true`、`tenant` ↔ `platform-only=false`、
+    ///    `login` ↔ `x-stepby-auth=login-only`、`public` ↔ 无权限/仅登录扩展）；
+    /// 3. 路径模板中的每个 `{param}` 都在 Path 参数中声明且 `required=true`；
+    /// 4. 每个 2xx JSON 响应都有非空 schema（OIDC/SCIM 等协议自由 JSON 端点除外）；
+    /// 5. 每个请求体媒体类型都有 schema（同上协议豁免）。
+    #[test]
+    fn openapi_spec_meets_generated_client_contract() {
+        let doc = openapi_spec();
+        let value = serde_json::to_value(&doc).expect("OpenAPI 规范应可序列化");
+        let paths = value
+            .get("paths")
+            .and_then(|p| p.as_object())
+            .expect("OpenAPI 规范应包含 paths");
+        let methods = [
+            "get", "post", "put", "delete", "patch", "head", "options", "trace",
+        ];
+        let mut checked_ops = 0usize;
+        let mut json_ok_schemas = 0usize;
+        let mut redirect_ops = 0usize;
+        let mut issues: Vec<String> = Vec::new();
+        for (path, item) in paths {
+            let Some(item_obj) = item.as_object() else {
+                issues.push(format!("{path} 的 path item 不是对象"));
+                continue;
+            };
+            let placeholders = path_param_placeholders(path);
+            let protocol_free = ["/oauth2/", "/sso/", "/scim/", "/.well-known/"]
+                .iter()
+                .any(|prefix| path.starts_with(prefix));
+            for method in methods {
+                let Some(op) = item_obj.get(method).and_then(|v| v.as_object()) else {
+                    continue;
+                };
+                let key = format!("{method} {path}");
+                checked_ops += 1;
+                match op.get("operationId").and_then(|v| v.as_str()) {
+                    Some(id) if !id.trim().is_empty() => {}
+                    _ => issues.push(format!("{key} 缺少非空 operationId")),
+                }
+                match op.get("tags").and_then(|v| v.as_array()) {
+                    Some(tags) if !tags.is_empty() => {}
+                    _ => issues.push(format!("{key} 缺少非空 tags（客户端分组依赖）")),
+                }
+                let scope = op.get("x-stepby-tenant-scope").and_then(|v| v.as_str());
+                let perm = op.get("x-stepby-perm").and_then(|v| v.as_str());
+                let platform_only = op.get("x-stepby-platform-only").and_then(|v| v.as_bool());
+                let auth = op.get("x-stepby-auth").and_then(|v| v.as_str());
+                match scope {
+                    Some(TENANT_SCOPE_PLATFORM) => {
+                        if perm.is_none() || platform_only != Some(true) {
+                            issues.push(format!(
+                                "{key} platform 扩展不一致：perm={perm:?} platform_only={platform_only:?}"
+                            ));
+                        }
+                    }
+                    Some(TENANT_SCOPE_TENANT) => {
+                        if perm.is_none() || platform_only != Some(false) {
+                            issues.push(format!(
+                                "{key} tenant 扩展不一致：perm={perm:?} platform_only={platform_only:?}"
+                            ));
+                        }
+                    }
+                    Some(TENANT_SCOPE_LOGIN) => {
+                        if perm.is_some() || auth != Some("login-only") {
+                            issues.push(format!(
+                                "{key} login 扩展不一致：perm={perm:?} auth={auth:?}"
+                            ));
+                        }
+                    }
+                    Some(TENANT_SCOPE_PUBLIC) => {
+                        if perm.is_some() || auth.is_some() {
+                            issues.push(format!(
+                                "{key} public 扩展不一致：perm={perm:?} auth={auth:?}"
+                            ));
+                        }
+                    }
+                    other => {
+                        issues.push(format!("{key} 缺少/未知 x-stepby-tenant-scope={other:?}"))
+                    }
+                }
+
+                // 3. 路径参数声明完整且 required=true（path 级 + operation 级共享参数合并）。
+                if !placeholders.is_empty() {
+                    let mut declared = std::collections::BTreeSet::<String>::new();
+                    for params in [item_obj.get("parameters"), op.get("parameters")] {
+                        let Some(list) = params.and_then(|v| v.as_array()) else {
+                            continue;
+                        };
+                        for p in list {
+                            if p.get("in").and_then(|v| v.as_str()) == Some("path") {
+                                let Some(name) = p.get("name").and_then(|v| v.as_str()) else {
+                                    issues.push(format!("{key} 的 Path 参数缺 name"));
+                                    continue;
+                                };
+                                if p.get("required").and_then(|v| v.as_bool()) != Some(true) {
+                                    issues.push(format!(
+                                        "{key} 的 Path 参数 {name} 必须 required=true"
+                                    ));
+                                }
+                                declared.insert(name.to_string());
+                            }
+                        }
+                    }
+                    for ph in &placeholders {
+                        if !declared.contains(ph) {
+                            issues.push(format!(
+                                "{key} 的路径占位符 {{{ph}}} 未声明为 Path 参数（实际：{declared:?}）"
+                            ));
+                        }
+                    }
+                }
+
+                // 4/5. 请求体与 2xx 响应 schema 可被客户端生成器解析。
+                if let Some(rb) = op.get("requestBody") {
+                    match rb.get("content").and_then(|v| v.as_object()) {
+                        Some(content) if !content.is_empty() => {
+                            for (media_type, media) in content {
+                                let schema = media.get("schema").and_then(|v| v.as_object());
+                                if !protocol_free {
+                                    match schema {
+                                        Some(s) if !s.is_empty() => {}
+                                        Some(_) => issues.push(format!(
+                                            "{key} 请求体 {media_type} 为匿名空 schema"
+                                        )),
+                                        None => issues
+                                            .push(format!("{key} 请求体 {media_type} 缺少 schema")),
+                                    }
+                                }
+                            }
+                        }
+                        _ => issues.push(format!("{key} requestBody 缺少非空 content")),
+                    }
+                }
+                let Some(responses) = op.get("responses").and_then(|v| v.as_object()) else {
+                    issues.push(format!("{key} 缺少 responses"));
+                    continue;
+                };
+                if responses.is_empty() {
+                    issues.push(format!("{key} 的 responses 为空"));
+                    continue;
+                }
+                let ok = responses.iter().find(|(status, _)| status.starts_with('2'));
+                let Some((_ok_status, ok_resp)) = ok else {
+                    if responses.keys().any(|s| s.starts_with('3') || s == "101") {
+                        // 浏览器重定向流程（OAuth2 callback 302）或 WebSocket 协议升级（101）
+                        // 无 JSON 响应体，允许。
+                        redirect_ops += 1;
+                    } else {
+                        issues.push(format!("{key} 缺少 2xx/3xx/101 响应"));
+                    }
+                    continue;
+                };
+                let Some(content) = ok_resp.get("content").and_then(|v| v.as_object()) else {
+                    // OIDC/SCIM 协议中的 204/空体 200 允许不带 content；业务端点必须声明响应体。
+                    if !protocol_free {
+                        issues.push(format!("{key} 的 2xx 响应缺少 content"));
+                    }
+                    continue;
+                };
+                if content.is_empty() {
+                    if !protocol_free {
+                        issues.push(format!("{key} 的 2xx 响应 content 为空"));
+                    }
+                    continue;
+                }
+                for (media_type, media) in content {
+                    let schema = media.get("schema").and_then(|v| v.as_object());
+                    if media_type.starts_with("application/json") && !protocol_free {
+                        match schema {
+                            Some(s) if !s.is_empty() => json_ok_schemas += 1,
+                            Some(_) => {
+                                issues.push(format!("{key} 响应 {media_type} 为匿名空 schema"))
+                            }
+                            None => issues.push(format!("{key} 响应 {media_type} 缺少 schema")),
+                        }
+                    }
+                }
+            }
+        }
+        if !issues.is_empty() {
+            panic!(
+                "生成式客户端契约存在 {} 项缺口：\n{}",
+                issues.len(),
+                issues
+                    .iter()
+                    .take(120)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
+        assert!(
+            checked_ops >= 480,
+            "生成式客户端契约采集面塌陷：仅 {checked_ops} 个 operation"
+        );
+        assert!(
+            json_ok_schemas >= 400,
+            "JSON 2xx schema 校验面过小：仅 {json_ok_schemas} 个"
+        );
+        assert!(
+            redirect_ops >= 2,
+            "重定向/协议升级流程识别面塌陷：redirect_ops={redirect_ops}"
+        );
+    }
+
+    fn path_param_placeholders(path: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = path;
+        while let Some(start) = rest.find('{') {
+            let after = &rest[start + 1..];
+            let Some(end) = after.find('}') else { break };
+            let name = &after[..end];
+            if !name.is_empty() && !out.iter().any(|n| n == name) {
+                out.push(name.to_string());
+            }
+            rest = &after[end + 1..];
+        }
+        out
+    }
+
+    /// b675：已具名化的三个原 `AjaxResult<Value>` 响应在 components.schemas 中必须有
+    /// 与历史 JSON 字段一致的结构（不是空壳对象），防止"为过门禁造空 schema"。
+    #[test]
+    fn openapi_named_response_vos_keep_legacy_json_shapes() {
+        let doc = openapi_spec();
+        let value = serde_json::to_value(&doc).expect("OpenAPI 规范应可序列化");
+        let schemas = value
+            .get("components")
+            .and_then(|v| v.get("schemas"))
+            .and_then(|v| v.as_object())
+            .expect("OpenAPI 规范应包含 components.schemas");
+
+        let detail_props = schemas
+            .get("FlowTaskDetailVo")
+            .and_then(|s| s.get("properties"))
+            .and_then(|p| p.as_object())
+            .expect("FlowTaskDetailVo 应包含 properties");
+        let mut detail_keys: Vec<&str> = detail_props.keys().map(String::as_str).collect();
+        detail_keys.sort_unstable();
+        assert_eq!(
+            detail_keys,
+            vec!["doc", "task", "timeline"],
+            "FlowTaskDetailVo 字段名必须与历史 json!({{task,doc,timeline}}) 一致"
+        );
+
+        let creation_props = schemas
+            .get("WebauthnCreationOptionsVo")
+            .and_then(|s| s.get("properties"))
+            .and_then(|p| p.as_object())
+            .expect("WebauthnCreationOptionsVo 应包含 properties");
+        for key in [
+            "rp",
+            "user",
+            "challenge",
+            "pubKeyCredParams",
+            "excludeCredentials",
+            "authenticatorSelection",
+        ] {
+            assert!(
+                creation_props.contains_key(key),
+                "WebauthnCreationOptionsVo 缺少协议字段 {key}"
+            );
+        }
+        let request_props = schemas
+            .get("WebauthnRequestOptionsVo")
+            .and_then(|s| s.get("properties"))
+            .and_then(|p| p.as_object())
+            .expect("WebauthnRequestOptionsVo 应包含 properties");
+        for key in ["challenge", "rpId", "allowCredentials", "userVerification"] {
+            assert!(
+                request_props.contains_key(key),
+                "WebauthnRequestOptionsVo 缺少协议字段 {key}"
             );
         }
     }

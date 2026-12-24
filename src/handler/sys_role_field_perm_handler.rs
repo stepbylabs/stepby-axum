@@ -71,7 +71,7 @@ pub async fn get_matrix(
     ),
     request_body = FieldPermSaveDto,
     responses(
-        (status = 200, description = "保存成功"),
+        (status = 200, description = "保存成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "tableKey / fieldKey 不在白名单"),
         (status = 403, description = "字段级权限开关未开启（平台开关/套餐能力位）"),
     ),

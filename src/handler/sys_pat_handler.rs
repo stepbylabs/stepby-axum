@@ -283,7 +283,7 @@ pub async fn rotate_ak(
     path = "/system/pat/{patId}/revoke-ak",
     params(("patId" = String, Path, description = "令牌 ID")),
     responses(
-        (status = 200, description = "吊销成功"),
+        (status = 200, description = "吊销成功", body = AjaxResult<crate::common::NoData>),
         (status = 404, description = "令牌不存在"),
         (status = 429, description = "操作过于频繁"),
     ),

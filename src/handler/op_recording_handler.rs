@@ -62,7 +62,7 @@ pub(crate) fn self_base_url(state: &AppState) -> Result<String, AppError> {
     get,
     path = "/tool/recording/list",
     params(RecordingQueryDto),
-    responses((status = 200, description = "查询成功")),
+    responses((status = 200, description = "查询成功", body = TableDataInfo<crate::entity::sys_op_recording::Model>)),
     tag = "tool-recording"
 )]
 pub async fn list(
@@ -85,7 +85,7 @@ pub async fn list(
     get,
     path = "/tool/recording/{recordingId}",
     params(("recordingId" = i64, Path, description = "录制 ID")),
-    responses((status = 200, description = "查询成功"), (status = 404, description = "不存在")),
+    responses((status = 200, description = "查询成功", body = AjaxResult<RecordingDetailVo>), (status = 404, description = "不存在")),
     tag = "tool-recording"
 )]
 pub async fn detail(
@@ -108,7 +108,7 @@ pub async fn detail(
     post,
     path = "/tool/recording",
     request_body = RecordingCreateDto,
-    responses((status = 200, description = "创建成功")),
+    responses((status = 200, description = "创建成功", body = AjaxResult<crate::entity::sys_op_recording::Model>)),
     tag = "tool-recording"
 )]
 pub async fn create(
@@ -138,7 +138,7 @@ pub async fn create(
     path = "/tool/recording/import",
     request_body = RecordingImportDto,
     responses(
-        (status = 200, description = "导入成功（返回抬头 + 步骤）"),
+        (status = 200, description = "导入成功（返回抬头 + 步骤）", body = AjaxResult<RecordingDetailVo>),
         (status = 400, description = "脚本内容不合法（点名第几步）"),
     ),
     tag = "tool-recording"
@@ -166,7 +166,7 @@ pub async fn import_script(
     put,
     path = "/tool/recording",
     request_body = RecordingUpdateDto,
-    responses((status = 200, description = "更新成功")),
+    responses((status = 200, description = "更新成功", body = AjaxResult<u64>)),
     tag = "tool-recording"
 )]
 pub async fn update(
@@ -191,7 +191,7 @@ pub async fn update(
     delete,
     path = "/tool/recording/{recordingId}",
     params(("recordingId" = String, Path, description = "逗号分隔的录制 ID")),
-    responses((status = 200, description = "删除成功")),
+    responses((status = 200, description = "删除成功", body = AjaxResult<u64>)),
     tag = "tool-recording"
 )]
 pub async fn remove(
@@ -224,7 +224,7 @@ pub async fn remove(
     path = "/tool/recording/{recordingId}/steps",
     params(("recordingId" = i64, Path, description = "录制 ID")),
     request_body = StepWriteDto,
-    responses((status = 200, description = "追加成功")),
+    responses((status = 200, description = "追加成功", body = AjaxResult<crate::entity::sys_op_recording_step::Model>)),
     tag = "tool-recording"
 )]
 pub async fn append_step(
@@ -259,7 +259,7 @@ pub async fn append_step(
     ),
     request_body = StepWriteDto,
     responses(
-        (status = 200, description = "保存成功"),
+        (status = 200, description = "保存成功", body = AjaxResult<crate::entity::sys_op_recording_step::Model>),
         (status = 400, description = "内容不合法 / 录制已归档"),
         (status = 404, description = "录制或步骤不存在"),
     ),
@@ -293,7 +293,7 @@ pub async fn update_step(
         ("stepId" = i64, Path, description = "步骤 ID")
     ),
     responses(
-        (status = 200, description = "删除成功"),
+        (status = 200, description = "删除成功", body = AjaxResult<i32>),
         (status = 400, description = "录制已归档"),
         (status = 404, description = "步骤不存在")
     ),
@@ -321,7 +321,7 @@ pub async fn remove_step(
     path = "/tool/recording/{recordingId}/steps",
     params(("recordingId" = i64, Path, description = "录制 ID")),
     responses(
-        (status = 200, description = "清空成功"),
+        (status = 200, description = "清空成功", body = AjaxResult<i32>),
         (status = 400, description = "录制已归档"),
         (status = 404, description = "录制不存在")
     ),
@@ -352,7 +352,7 @@ pub async fn clear_steps(
     path = "/tool/recording/{recordingId}/replay",
     params(("recordingId" = i64, Path, description = "录制 ID")),
     request_body = ReplayOptions,
-    responses((status = 200, description = "已启动"), (status = 429, description = "闸满")),
+    responses((status = 200, description = "已启动", body = AjaxResult<ReplayStartVo>), (status = 429, description = "闸满")),
     tag = "tool-recording"
 )]
 pub async fn replay(
@@ -414,7 +414,7 @@ pub async fn replay(
         ("recordingId" = i64, Path, description = "录制 ID"),
         ("format" = Option<String>, Query, description = "curl | http | json，默认 curl")
     ),
-    responses((status = 200, description = "脚本内容")),
+    responses((status = 200, description = "脚本内容（curl=text/x-shellscript、http=text/plain、json=application/json）", content_type = "text/plain")),
     tag = "tool-recording"
 )]
 pub async fn export(
@@ -467,7 +467,7 @@ pub struct ExportQuery {
         ("recordingId" = i64, Path, description = "录制 ID"),
         ("limit" = Option<u64>, Query, description = "最近 N 次，默认 20")
     ),
-    responses((status = 200, description = "查询成功")),
+    responses((status = 200, description = "查询成功", body = AjaxResult<Vec<crate::entity::sys_op_recording_run::Model>>)),
     tag = "tool-recording"
 )]
 pub async fn list_runs(
@@ -505,7 +505,7 @@ pub struct RunsQuery {
         ("recordingId" = i64, Path, description = "录制 ID"),
         ("runId" = i64, Path, description = "运行 ID")
     ),
-    responses((status = 200, description = "查询成功")),
+    responses((status = 200, description = "查询成功", body = AjaxResult<RunDetailVo>)),
     tag = "tool-recording"
 )]
 pub async fn run_detail(

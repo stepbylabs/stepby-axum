@@ -108,7 +108,7 @@ pub async fn revoke_download_share(
     path = "/public/async-download/{token}",
     params(("token" = String, Path, description = "公开下载令牌（创建分享链接时一次性返回）")),
     responses(
-        (status = 200, description = "任务产物文件流（xlsx / csv，带 download-filename 响应头）"),
+        (status = 200, description = "任务产物文件流（xlsx / csv，带 download-filename 响应头）", content_type = "application/octet-stream"),
         (status = 404, description = "链接无效、已过期、已撤销或任务产物已不存在（统一文案，不区分原因）"),
         (status = 429, description = "公开下载触发限流，请稍后重试"),
     ),

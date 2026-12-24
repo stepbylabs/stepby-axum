@@ -687,6 +687,18 @@ pub struct FlowDoneVo {
     pub acted_at: Option<NaiveDateTime>,
 }
 
+/// 审批任务详情响应（b675）：任务行 + 示例单据（仅 demo_doc 内联）+ 时间线。
+///
+/// 字段名与历史 `json!({"task","doc","timeline"})` 完全一致，序列化输出零变化；
+/// 具名 `ToSchema` 让 OpenAPI 不再出现 `AjaxResult<serde_json::Value>` 匿名响应。
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowTaskDetailVo {
+    pub task: sys_flow_task::Model,
+    pub doc: Option<flow_demo_doc::Model>,
+    pub timeline: Vec<sys_flow_log::Model>,
+}
+
 /// 离岗自动转办结果项（W-4）：调用方据此推送"新待办"通知与站内审计
 #[derive(Debug, Clone)]
 pub struct FlowReassignItem {
@@ -3162,7 +3174,7 @@ impl SysFlowService {
         operator_tid: i64,
         is_manager: bool,
         task_id: i64,
-    ) -> Result<serde_json::Value, ServiceError> {
+    ) -> Result<FlowTaskDetailVo, ServiceError> {
         let task = self.task_by_id(task_id).await?;
         if !crate::common::tenant::tenant_allowed(operator_tid, task.tenant_id) {
             return Err(ServiceError::forbidden(&crate::tr!(
@@ -3205,11 +3217,11 @@ impl SysFlowService {
         } else {
             None
         };
-        Ok(serde_json::json!({
-            "task": task,
-            "doc": doc,
-            "timeline": timeline,
-        }))
+        Ok(FlowTaskDetailVo {
+            task,
+            doc,
+            timeline,
+        })
     }
 
     // ---------- 超时扫描（scheduler 调用；V7-E1 路径② / V5 §1.2） ----------

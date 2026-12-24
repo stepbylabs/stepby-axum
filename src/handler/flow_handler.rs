@@ -34,7 +34,8 @@ use crate::entity::flow_graph_doc::Model as FlowGraphDocModel;
 use crate::entity::sys_flow_task::Model as SysFlowTaskModel;
 use crate::middleware::Operator;
 use crate::service::sys_flow_service::{
-    FlowActionDto, FlowCountersignDto, FlowDoneVo, FlowGraphSubmitDto, FlowPageQuery, FlowSubmitDto,
+    FlowActionDto, FlowCountersignDto, FlowDoneVo, FlowGraphSubmitDto, FlowPageQuery,
+    FlowSubmitDto, FlowTaskDetailVo,
 };
 use crate::state::AppState;
 
@@ -217,7 +218,7 @@ pub async fn list(
     path = "/system/flow/task/{taskId}",
     params(("taskId" = i64, Path, description = "任务 ID")),
     responses(
-        (status = 200, description = "查询成功", body = AjaxResult<serde_json::Value>),
+        (status = 200, description = "查询成功", body = AjaxResult<FlowTaskDetailVo>),
         (status = 403, description = "非归属人且无管理权限"),
         (status = 404, description = "任务不存在"),
     ),
@@ -227,7 +228,7 @@ pub async fn task_detail(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(task_id): Path<i64>,
-) -> Result<AjaxResult<serde_json::Value>, AppError> {
+) -> Result<AjaxResult<FlowTaskDetailVo>, AppError> {
     let user_id = operator.user_id_i64()?;
     let is_manager = is_flow_manager(&state, &operator).await?;
     let detail = state

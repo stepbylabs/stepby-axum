@@ -29,7 +29,7 @@ use crate::entity::sys_web_hook_log::Model as SysWebHookLogModel;
 use crate::middleware::Operator;
 use crate::service::sys_web_hook_service::{
     DeadLetterReplayResult, WebHookAddDto, WebHookDeadLetterReplayDto, WebHookEditDto,
-    WebHookLogQueryDto, WebHookQueryDto, WebHookTestDto, WebHookVo,
+    WebHookLogQueryDto, WebHookQueryDto, WebHookStatusDto, WebHookTestDto, WebHookVo,
 };
 use crate::state::AppState;
 use crate::utils::parse_id_list;
@@ -138,7 +138,7 @@ pub async fn edit(
     put,
     path = "/monitor/webHook/{id}/status",
     params(("id" = i64, Path, description = "回调 ID")),
-    request_body = serde_json::Value,
+    request_body = WebHookStatusDto,
     responses(
         (status = 200, description = "操作成功", body = AjaxResult<crate::common::NoData>),
         (status = 400, description = "参数错误"),
@@ -149,15 +149,11 @@ pub async fn change_status(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(id): Path<i64>,
-    axum::Json(body): axum::Json<serde_json::Value>,
+    ValidatedJson(dto): ValidatedJson<WebHookStatusDto>,
 ) -> Result<AjaxResult<crate::common::NoData>, AppError> {
-    let status = body
-        .get("status")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| AppError::bad_request(&crate::tr!("error.common.invalid_param")))?;
     state
         .web_hook_service
-        .change_status(id, status, operator.tenant_id())
+        .change_status(id, &dto.status, operator.tenant_id())
         .await?;
     Ok(AjaxResult::success_msg(&crate::tr!(
         "msg.success.operation"

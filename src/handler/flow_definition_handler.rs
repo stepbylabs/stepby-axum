@@ -142,7 +142,7 @@ pub async fn definition_edit(
     path = "/system/flow/definition/publish/{flowId}",
     params(("flowId" = i64, Path, description = "流程定义 ID")),
     responses(
-        (status = 200, description = "发布成功（返回新版本号）"),
+        (status = 200, description = "发布成功（返回新版本号）", body = AjaxResult<crate::service::flow_definition_service::FlowDefPublishVo>),
         (status = 400, description = "graph_json 校验失败"),
     ),
     tag = "system-flow"
@@ -164,18 +164,18 @@ pub async fn definition_publish(
     delete,
     path = "/system/flow/definition/{flowId}",
     params(("flowId" = String, Path, description = "流程定义 ID 列表（逗号分隔）")),
-    responses((status = 200, description = "删除成功")),
+    responses((status = 200, description = "删除成功", body = AjaxResult<String>)),
     tag = "system-flow"
 )]
 pub async fn definition_remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(flow_ids): Path<String>,
-) -> Result<AjaxResult<&'static str>, AppError> {
+) -> Result<AjaxResult<String>, AppError> {
     let ids: Vec<i64> = parse_id_list(&flow_ids)?;
     state
         .flow_definition_service
         .remove(ids, operator.username(), operator.tenant_id())
         .await?;
-    Ok(AjaxResult::success("删除成功"))
+    Ok(AjaxResult::success("删除成功".to_string()))
 }

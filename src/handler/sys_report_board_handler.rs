@@ -139,7 +139,7 @@ pub async fn board_edit(
     path = "/tool/report-board/{boardId}",
     params(("boardId" = i64, Path, description = "看板 ID")),
     responses(
-        (status = 200, description = "删除成功"),
+        (status = 200, description = "删除成功", body = AjaxResult<crate::common::NoData>),
         (status = 404, description = "看板不存在或非本人"),
         (status = 401, description = "未授权"),
     ),

@@ -189,6 +189,163 @@ impl From<CredentialModel> for WebauthnCredentialVo {
     }
 }
 
+/// WebAuthn RP 实体（`PublicKeyCredentialCreationOptions.rp`）。
+#[derive(Debug, Clone, Serialize, PartialEq, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WebauthnRpEntityVo {
+    pub name: String,
+    pub id: String,
+}
+
+/// WebAuthn 用户实体（`PublicKeyCredentialCreationOptions.user`）。
+#[derive(Debug, Clone, Serialize, PartialEq, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WebauthnUserEntityVo {
+    pub id: String,
+    pub name: String,
+    pub display_name: String,
+}
+
+/// WebAuthn 公钥算法参数（`pubKeyCredParams` 项）。
+#[derive(Debug, Clone, Serialize, PartialEq, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WebauthnPubKeyCredParamVo {
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub alg: i32,
+}
+
+/// WebAuthn 凭据描述符（`excludeCredentials` / `allowCredentials` 项）。
+#[derive(Debug, Clone, Serialize, PartialEq, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WebauthnCredentialDescriptorVo {
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transports: Option<Vec<String>>,
+}
+
+/// WebAuthn 认证器选择偏好（可选字段按标准省略 null）。
+#[derive(Debug, Clone, Serialize, PartialEq, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WebauthnAuthenticatorSelectionVo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authenticator_attachment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_resident_key: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resident_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_verification: Option<String>,
+}
+
+/// 注册选项响应（b675）：对应 `navigator.credentials.create().publicKey`。
+///
+/// 字段/序列化规则与 `passkey_server::types::PublicKeyCredentialCreationOptions`
+/// 逐字镜像（同一 `camelCase`、`pubKeyCredParams`、`type` 重命名与 null 省略），
+/// 仅用于把 OpenAPI 响应从裸 `Value` 收敛为具名 `ToSchema`；JSON 输出不变。
+#[derive(Debug, Clone, Serialize, PartialEq, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WebauthnCreationOptionsVo {
+    pub rp: WebauthnRpEntityVo,
+    pub user: WebauthnUserEntityVo,
+    pub challenge: String,
+    pub pub_key_cred_params: Vec<WebauthnPubKeyCredParamVo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude_credentials: Option<Vec<WebauthnCredentialDescriptorVo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authenticator_selection: Option<WebauthnAuthenticatorSelectionVo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<String>,
+}
+
+/// 登录选项响应（b675）：对应 `navigator.credentials.get().publicKey`。
+///
+/// 字段/序列化规则与 `passkey_server::types::PublicKeyCredentialRequestOptions`
+/// 逐字镜像（`rpId`、可选 `allowCredentials`/`userVerification` 省略 null），
+/// 仅用于 OpenAPI 具名 schema，JSON 输出不变。
+#[derive(Debug, Clone, Serialize, PartialEq, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WebauthnRequestOptionsVo {
+    pub challenge: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+    pub rp_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_credentials: Option<Vec<WebauthnCredentialDescriptorVo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_verification: Option<String>,
+}
+
+impl From<CredentialDescriptor> for WebauthnCredentialDescriptorVo {
+    fn from(d: CredentialDescriptor) -> Self {
+        Self {
+            type_: d.type_,
+            id: d.id,
+            transports: d.transports,
+        }
+    }
+}
+
+impl From<PublicKeyCredentialCreationOptions> for WebauthnCreationOptionsVo {
+    fn from(options: PublicKeyCredentialCreationOptions) -> Self {
+        Self {
+            rp: WebauthnRpEntityVo {
+                name: options.rp.name,
+                id: options.rp.id,
+            },
+            user: WebauthnUserEntityVo {
+                id: options.user.id,
+                name: options.user.name,
+                display_name: options.user.display_name,
+            },
+            challenge: options.challenge,
+            pub_key_cred_params: options
+                .pub_key_cred_params
+                .into_iter()
+                .map(|p| WebauthnPubKeyCredParamVo {
+                    type_: p.type_,
+                    alg: p.alg,
+                })
+                .collect(),
+            timeout: options.timeout,
+            exclude_credentials: options.exclude_credentials.map(|list| {
+                list.into_iter()
+                    .map(WebauthnCredentialDescriptorVo::from)
+                    .collect()
+            }),
+            authenticator_selection: options.authenticator_selection.map(|a| {
+                WebauthnAuthenticatorSelectionVo {
+                    authenticator_attachment: a.authenticator_attachment,
+                    require_resident_key: a.require_resident_key,
+                    resident_key: a.resident_key,
+                    user_verification: a.user_verification,
+                }
+            }),
+            attestation: options.attestation,
+        }
+    }
+}
+
+impl From<PublicKeyCredentialRequestOptions> for WebauthnRequestOptionsVo {
+    fn from(options: PublicKeyCredentialRequestOptions) -> Self {
+        Self {
+            challenge: options.challenge,
+            timeout: options.timeout,
+            rp_id: options.rp_id,
+            allow_credentials: options.allow_credentials.map(|list| {
+                list.into_iter()
+                    .map(WebauthnCredentialDescriptorVo::from)
+                    .collect()
+            }),
+            user_verification: options.user_verification,
+        }
+    }
+}
+
 impl WebauthnRegisterFinishDto {
     fn into_lib(self) -> RegistrationResponse {
         RegistrationResponse {
@@ -335,7 +492,7 @@ impl WebauthnService {
         &self,
         user_id: i64,
         origin_header: Option<&str>,
-    ) -> Result<serde_json::Value, ServiceError> {
+    ) -> Result<WebauthnCreationOptionsVo, ServiceError> {
         self.ensure_enabled()?;
         let resolved = self.ensure_ready()?.clone();
         let entry = select_entry_for_origin_header(&resolved, origin_header);
@@ -356,7 +513,7 @@ impl WebauthnService {
         )
         .await
         .map_err(map_passkey_error)?;
-        serde_json::to_value(options).map_err(Into::into)
+        Ok(options.into())
     }
 
     /// 完成注册：校验证明对象后落库（同凭据/同名重复注册 ⇒ 400）。
@@ -490,7 +647,7 @@ impl WebauthnService {
         &self,
         username: &str,
         origin_header: Option<&str>,
-    ) -> Result<serde_json::Value, ServiceError> {
+    ) -> Result<WebauthnRequestOptionsVo, ServiceError> {
         self.ensure_enabled()?;
         let resolved = self.ensure_ready()?.clone();
         let entry = select_entry_for_origin_header(&resolved, origin_header);
@@ -516,7 +673,7 @@ impl WebauthnService {
                 })
                 .collect(),
         );
-        serde_json::to_value(options).map_err(Into::into)
+        Ok(options.into())
     }
 
     /// 完成登录：校验断言并返回**已认证用户**（令牌签发由既有登录完成链路承担）。
@@ -1011,6 +1168,72 @@ mod tests {
     }
 
     /// 其余校验类失败（挑战失配 / rp_id 哈希 / 签名 / 操作类型）同样统一 400。
+    /// b675：镜像 VO 的序列化输出必须与 passkey-server 协议类型逐字节一致。
+    ///
+    /// 前端 `navigator.credentials.create/get` 直接消费该 JSON；若本地 VO 的
+    /// `camelCase`/`type` 重命名或 `skip_serializing_if` 漏掉字段，OpenAPI 看起来
+    /// 正常但真实 WebAuthn 流程会断裂。这里用含可选字段的全量样本做值等价断言。
+    #[test]
+    fn webauthn_options_vo_mirror_passkey_server_json() {
+        use passkey_server::types::{
+            AuthenticatorSelection, PubKeyCredParam, RpEntity, UserEntity,
+        };
+
+        let creation = PublicKeyCredentialCreationOptions {
+            rp: RpEntity {
+                name: "Stepby".to_string(),
+                id: "example.com".to_string(),
+            },
+            user: UserEntity {
+                id: "42".to_string(),
+                name: "alice".to_string(),
+                display_name: "Alice".to_string(),
+            },
+            challenge: "challenge-b64".to_string(),
+            pub_key_cred_params: vec![PubKeyCredParam {
+                type_: "public-key".to_string(),
+                alg: -7,
+            }],
+            timeout: Some(60_000),
+            exclude_credentials: Some(vec![CredentialDescriptor {
+                type_: "public-key".to_string(),
+                id: "cred-1".to_string(),
+                transports: Some(vec!["internal".to_string()]),
+            }]),
+            authenticator_selection: Some(AuthenticatorSelection {
+                authenticator_attachment: Some("platform".to_string()),
+                require_resident_key: Some(true),
+                resident_key: Some("required".to_string()),
+                user_verification: Some("preferred".to_string()),
+            }),
+            attestation: Some("none".to_string()),
+        };
+        let creation_mirror = WebauthnCreationOptionsVo::from(creation.clone());
+        assert_eq!(
+            serde_json::to_value(&creation_mirror).expect("镜像注册选项应可序列化"),
+            serde_json::to_value(&creation).expect("协议注册选项应可序列化"),
+            "注册选项镜像 VO 的 JSON 必须与 passkey-server 逐字段一致"
+        );
+
+        let request = PublicKeyCredentialRequestOptions {
+            challenge: "challenge-b64".to_string(),
+            timeout: Some(60_000),
+            rp_id: "example.com".to_string(),
+            allow_credentials: Some(vec![CredentialDescriptor {
+                type_: "public-key".to_string(),
+                id: "cred-1".to_string(),
+                transports: None,
+            }]),
+            user_verification: Some("preferred".to_string()),
+        };
+        let request_mirror = WebauthnRequestOptionsVo::from(request.clone());
+        assert_eq!(
+            serde_json::to_value(&request_mirror).expect("镜像登录选项应可序列化"),
+            serde_json::to_value(&request).expect("协议登录选项应可序列化"),
+            "登录选项镜像 VO 的 JSON 必须与 passkey-server 逐字段一致"
+        );
+    }
+
     #[test]
     fn other_validation_failures_map_to_400() {
         for e in [

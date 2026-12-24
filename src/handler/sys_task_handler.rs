@@ -280,7 +280,7 @@ pub async fn submit_async_export(
         ("taskId" = i64, Path, description = "异步导出任务 ID")
     ),
     responses(
-        (status = 200, description = "导出文件二进制流（xlsx 或 csv，带 download-filename 响应头）"),
+        (status = 200, description = "导出文件二进制流（xlsx 或 csv，带 download-filename 响应头）", content_type = "application/octet-stream"),
         (status = 403, description = "非任务创建者无权下载"),
         (status = 404, description = "任务不存在、非异步导出任务或产物文件已不存在"),
     ),

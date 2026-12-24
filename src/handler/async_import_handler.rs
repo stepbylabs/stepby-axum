@@ -218,7 +218,7 @@ pub async fn submit(
     path = "/system/async-import/report/{taskId}",
     params(("taskId" = i64, Path, description = "异步导入任务 ID")),
     responses(
-        (status = 200, description = "失败行报告 xlsx（带 download-filename 响应头）"),
+        (status = 200, description = "失败行报告 xlsx（带 download-filename 响应头）", content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
         (status = 400, description = "任务尚未成功完成"),
         (status = 403, description = "非任务创建者无权下载"),
         (status = 404, description = "任务不存在、非异步导入任务或报告文件已不存在"),

@@ -30,7 +30,7 @@ use crate::state::AppState;
 #[utoipa::path(
     get,
     path = "/tool/recording-command/list",
-    responses((status = 200, description = "当前用户的命令列表")),
+    responses((status = 200, description = "当前用户的命令列表", body = AjaxResult<Vec<CommandVo>>)),
     tag = "tool-recording-command"
 )]
 pub async fn list(
@@ -49,7 +49,7 @@ pub async fn list(
     post,
     path = "/tool/recording-command",
     request_body = CommandWriteDto,
-    responses((status = 200, description = "新建的命令")),
+    responses((status = 200, description = "新建的命令", body = AjaxResult<CommandVo>)),
     tag = "tool-recording-command"
 )]
 pub async fn create(
@@ -70,7 +70,7 @@ pub async fn create(
     path = "/tool/recording-command/{commandId}",
     params(("commandId" = i64, Path, description = "命令 ID")),
     request_body = CommandWriteDto,
-    responses((status = 200, description = "更新后的命令"), (status = 404, description = "命令不存在")),
+    responses((status = 200, description = "更新后的命令", body = AjaxResult<CommandVo>), (status = 404, description = "命令不存在")),
     tag = "tool-recording-command"
 )]
 pub async fn update(
@@ -124,7 +124,7 @@ pub async fn remove(
     path = "/tool/recording-command/{commandId}/execute",
     params(("commandId" = i64, Path, description = "命令 ID")),
     responses(
-        (status = 200, description = "已启动回放"),
+        (status = 200, description = "已启动回放", body = AjaxResult<crate::service::op_recording_replay::ReplayStartVo>),
         (status = 403, description = "缺少回放权限"),
         (status = 429, description = "闸满"),
     ),

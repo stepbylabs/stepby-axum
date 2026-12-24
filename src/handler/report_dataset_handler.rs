@@ -44,7 +44,7 @@ pub async fn dataset_list(
     get,
     path = "/report/dataset/{datasetId}",
     params(("datasetId" = i64, Path, description = "数据集 ID")),
-    responses((status = 200, description = "查询成功")),
+    responses((status = 200, description = "查询成功", body = AjaxResult<crate::service::report_dataset_service::DatasetVo>)),
     tag = "report"
 )]
 pub async fn dataset_info(
@@ -64,7 +64,7 @@ pub async fn dataset_info(
     post,
     path = "/report/dataset",
     request_body = DatasetUpsertDto,
-    responses((status = 200, description = "新增成功"), (status = 400, description = "SQL 白名单校验失败")),
+    responses((status = 200, description = "新增成功", body = AjaxResult<crate::service::report_dataset_service::DatasetVo>), (status = 400, description = "SQL 白名单校验失败")),
     tag = "report"
 )]
 pub async fn dataset_add(
@@ -84,7 +84,7 @@ pub async fn dataset_add(
     put,
     path = "/report/dataset",
     request_body = DatasetUpsertDto,
-    responses((status = 200, description = "修改成功"), (status = 400, description = "SQL 白名单校验失败")),
+    responses((status = 200, description = "修改成功", body = AjaxResult<crate::service::report_dataset_service::DatasetVo>), (status = 400, description = "SQL 白名单校验失败")),
     tag = "report"
 )]
 pub async fn dataset_edit(
@@ -104,20 +104,20 @@ pub async fn dataset_edit(
     delete,
     path = "/report/dataset/{datasetId}",
     params(("datasetId" = String, Path, description = "数据集 ID 列表（逗号分隔）")),
-    responses((status = 200, description = "删除成功")),
+    responses((status = 200, description = "删除成功", body = AjaxResult<String>)),
     tag = "report"
 )]
 pub async fn dataset_remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(dataset_ids): Path<String>,
-) -> Result<AjaxResult<&'static str>, AppError> {
+) -> Result<AjaxResult<String>, AppError> {
     let ids: Vec<i64> = parse_id_list(&dataset_ids)?;
     state
         .report_dataset_service
         .remove_dataset(ids, operator.username(), operator.tenant_id())
         .await?;
-    Ok(AjaxResult::success("删除成功"))
+    Ok(AjaxResult::success("删除成功".to_string()))
 }
 
 /// POST /report/dataset/preview
@@ -149,7 +149,7 @@ pub async fn dataset_preview(
     get,
     path = "/report/dashboard/list",
     params(DashboardQueryDto),
-    responses((status = 200, description = "查询成功")),
+    responses((status = 200, description = "查询成功", body = TableDataInfo<crate::service::report_dataset_service::DashboardVo>)),
     tag = "report"
 )]
 pub async fn dashboard_list(
@@ -196,7 +196,7 @@ pub async fn dataset_sql(
     get,
     path = "/report/dashboard/{dashboardId}",
     params(("dashboardId" = i64, Path, description = "大屏 ID")),
-    responses((status = 200, description = "查询成功")),
+    responses((status = 200, description = "查询成功", body = AjaxResult<crate::service::report_dataset_service::DashboardVo>)),
     tag = "report"
 )]
 pub async fn dashboard_info(
@@ -216,7 +216,7 @@ pub async fn dashboard_info(
     post,
     path = "/report/dashboard",
     request_body = DashboardUpsertDto,
-    responses((status = 200, description = "保存成功"), (status = 400, description = "layout_json 校验失败")),
+    responses((status = 200, description = "保存成功", body = AjaxResult<crate::service::report_dataset_service::DashboardVo>), (status = 400, description = "layout_json 校验失败")),
     tag = "report"
 )]
 pub async fn dashboard_save(
@@ -236,20 +236,20 @@ pub async fn dashboard_save(
     delete,
     path = "/report/dashboard/{dashboardId}",
     params(("dashboardId" = String, Path, description = "大屏 ID 列表（逗号分隔）")),
-    responses((status = 200, description = "删除成功")),
+    responses((status = 200, description = "删除成功", body = AjaxResult<String>)),
     tag = "report"
 )]
 pub async fn dashboard_remove(
     State(state): State<Arc<AppState>>,
     operator: Operator,
     Path(dashboard_ids): Path<String>,
-) -> Result<AjaxResult<&'static str>, AppError> {
+) -> Result<AjaxResult<String>, AppError> {
     let ids: Vec<i64> = parse_id_list(&dashboard_ids)?;
     state
         .report_dataset_service
         .remove_dashboard(ids, operator.username(), operator.tenant_id())
         .await?;
-    Ok(AjaxResult::success("删除成功"))
+    Ok(AjaxResult::success("删除成功".to_string()))
 }
 
 #[cfg(test)]

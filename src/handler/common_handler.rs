@@ -360,7 +360,7 @@ pub async fn download_resource(
     path = "/uploads/{path}",
     params(("path" = String, Path, description = "租户维度相对路径 {tid}/{kind}/{filename}")),
     responses(
-        (status = 200, description = "文件二进制流"),
+        (status = 200, description = "文件二进制流（按扩展名动态设置 Content-Type，以便浏览器内联预览）", content_type = "application/octet-stream"),
         (status = 403, description = "无权访问该租户文件"),
         (status = 404, description = "文件不存在"),
     ),

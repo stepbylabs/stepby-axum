@@ -400,6 +400,15 @@ pub struct WebHookTestDto {
     pub payload: Option<serde_json::Value>,
 }
 
+/// 回调启停 DTO（b675）：替代匿名 `Json<Value>` 请求体，OpenAPI 可生成具名请求 schema。
+#[derive(Debug, Deserialize, Validate, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WebHookStatusDto {
+    /// 0=启用 1=停用（具体取值校验由 `change_status` 统一执行，保持既有 400 文案）
+    #[garde(length(chars, min = 1, max = 2))]
+    pub status: String,
+}
+
 /// 推送记录分页查询 DTO
 #[derive(Debug, Clone, Deserialize, IntoParams, ToSchema)]
 #[serde(rename_all = "camelCase")]
