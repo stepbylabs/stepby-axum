@@ -78,11 +78,20 @@ fn request_body_property_names(doc: &Value, operation: &Value) -> Vec<String> {
     names
 }
 
+/// 不是 LenientForm 列表导出的 POST `/export`：脚本导出只从查询串读 `format`，
+/// 前端固定以 `?format=...` 调用（`src/api/tool/recording.ts`），OpenAPI 已正确声明
+/// query 参数。判据不能要求它虚构表单请求体（b670 全量集成测试首次暴露）。
+const QUERY_DRIVEN_EXPORTS: &[(&str, &str)] = &[(
+    "/tool/recording/{recordingId}/export",
+    "脚本导出：Query<ExportQuery>.format，无列表过滤器/分页，前端走 ?format=",
+)];
+
 #[tokio::test]
 async fn post_export_operations_document_form_body_instead_of_query_filters() {
     let doc = fetch_doc().await;
     let paths = doc["paths"].as_object().expect("OpenAPI 缺少 paths");
     let mut post_exports = 0usize;
+    let mut query_driven_seen = 0usize;
 
     for (path, item) in paths {
         if !path.ends_with("/export") {
@@ -91,6 +100,19 @@ async fn post_export_operations_document_form_body_instead_of_query_filters() {
         let Some(operation) = item.get("post") else {
             continue;
         };
+        if let Some((_, reason)) = QUERY_DRIVEN_EXPORTS.iter().find(|(p, _)| p == path) {
+            let names = parameter_names(&operation["parameters"]);
+            assert!(
+                names.contains(&"format"),
+                "{path} 是查询串驱动的脚本导出（{reason}），必须声明 format query 参数，实际 {names:?}"
+            );
+            assert!(
+                !names.iter().any(|n| is_pagination_field(n)),
+                "{path} 不得暴露分页 query 字段：{names:?}"
+            );
+            query_driven_seen += 1;
+            continue;
+        }
         post_exports += 1;
 
         let content = operation
@@ -115,7 +137,12 @@ async fn post_export_operations_document_form_body_instead_of_query_filters() {
 
     assert!(
         post_exports >= 14,
-        "采集面塌陷：只检查到 {post_exports} 个已文档化 POST 导出（应覆盖全部 POST /export）"
+        "采集面塌陷：只检查到 {post_exports} 个已文档化表单 POST 导出（应覆盖全部表单导出）"
+    );
+    assert_eq!(
+        query_driven_seen,
+        QUERY_DRIVEN_EXPORTS.len(),
+        "查询串驱动导出的例外表有腐化条目（对应 doc 路径不存在或不是 POST）"
     );
 
     // 具体样例：过滤器必须在 body 里，而不是继续伪装成 query 参数。

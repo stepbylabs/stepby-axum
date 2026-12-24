@@ -2427,27 +2427,36 @@ mod tests {
         let ttl = s.ttl("sso:sess:7").await.unwrap().expect("集合键应带 TTL");
         assert!((550..=600).contains(&ttl), "set_add 应刷新 TTL，实测 {ttl}");
 
-        // 2) 并发 add/rem 混合：所有操作都成功且最终成员满足集合运算
-        let mut handles = Vec::new();
+        // 2) 并发 add 全部落定后再测并发 set_rem：set_add 的语义是刷新 TTL，
+        // 若有 add 仍在飞就抓 expire_at 基线，快照后完成的 add 会把 TTL 合法顺延 1s
+        // 并被误判成“set_rem 续期”（b670 全量并行实测 flaky：left=+1, right 基线）。
+        // 并发 add/rem 的线性化竞态由下方第 3 步单独覆盖。
+        let mut add_handles = Vec::new();
         for m in ["c", "d", "e", "f"] {
             let store = LocalStore::new(db.clone());
-            handles.push(tokio::spawn(async move {
+            add_handles.push(tokio::spawn(async move {
                 store.set_add("sso:sess:8", m, 300).await
             }));
         }
         s.set_add("sso:sess:8", "a", 300).await.unwrap();
         s.set_add("sso:sess:8", "b", 300).await.unwrap();
+        for h in add_handles {
+            h.await
+                .expect("集合写任务不得 panic")
+                .expect("并发 set_add 不得失败");
+        }
         let exp_before = kv_expire_at(&db, "sso:sess:8").await;
+        let mut rem_handles = Vec::new();
         for m in ["a", "b"] {
             let store = LocalStore::new(db.clone());
-            handles.push(tokio::spawn(
+            rem_handles.push(tokio::spawn(
                 async move { store.set_rem("sso:sess:8", m).await },
             ));
         }
-        for h in handles {
+        for h in rem_handles {
             h.await
                 .expect("集合写任务不得 panic")
-                .expect("并发 set_add/set_rem 不得失败");
+                .expect("并发 set_rem 不得失败");
         }
         let mut members = s.set_members("sso:sess:8").await.unwrap();
         members.sort();

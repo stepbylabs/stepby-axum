@@ -3964,9 +3964,36 @@ mod tests;
     /// 立的案：`export_rules` / `export_changes` 的 DTO 都收 `orderByColumn/isAsc`，
     /// 页面也确实在发送；但导出服务固定 id DESC。用户按名称/表名排序后导出，
     /// 文件行序与屏幕不同且无任何提示——这是"同一件事在两处有两套严格度"（AGENTS 5）。
+    fn fn_signature_name(sig: &str) -> Option<&str> {
+        let pos = sig.find("fn ")? + 3;
+        let rest = &sig[pos..];
+        let name = rest
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("");
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// 导出函数直接解析排序白名单，或委托给同文件里已解析白名单的查询 helper，都算合规。
+    ///
+    /// b670：`sys_msg_service::export_send_logs` 与列表共用 `query_send_logs`
+    ///（helper 内 `PageDomain::from + resolve_column`），导出函数体本身不再重复一遍解析。
+    /// 判据守行为不变式“导出最终经过排序白名单”，不钉“必须把两行代码复制进每个导出函数”。
     fn export_query_services_without_sort(text: &str) -> Vec<String> {
+        let items = fn_item_ranges(text);
+        let sort_helpers: Vec<&str> = items
+            .iter()
+            .filter_map(|(start, end, sig)| {
+                let body = &text[*start..*end];
+                if body.contains("PageDomain::from(") && body.contains("resolve_column") {
+                    fn_signature_name(sig)
+                } else {
+                    None
+                }
+            })
+            .collect();
         let mut hits = Vec::new();
-        for (start, end, sig) in fn_item_ranges(text) {
+        for (start, end, sig) in &items {
             let Some(pos) = sig.find("export_") else {
                 continue;
             };
@@ -3977,8 +4004,16 @@ mod tests;
             if !sig.contains("QueryDto") {
                 continue;
             }
-            let body = &text[start..end];
-            if !body.contains("PageDomain::from(") || !body.contains("resolve_column") {
+            let body = &text[*start..*end];
+            let direct = body.contains("PageDomain::from(") && body.contains("resolve_column");
+            // rustfmt 会把 `self\n    .query_send_logs(` 折行；按去空白表单判委托，
+            // 否则“同一 helper、不同换行”就决定守卫红绿（b670 实测）。
+            let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+            let delegates = sort_helpers.iter().any(|helper| {
+                compact.contains(&format!("self.{helper}("))
+                    || compact.contains(&format!("Self::{helper}("))
+            });
+            if !direct && !delegates {
                 hits.push(name.to_string());
             }
         }
@@ -4017,6 +4052,31 @@ mod tests;
         assert!(
             export_query_services_without_sort(good).is_empty(),
             "合规导出不得被误伤"
+        );
+
+        // 委托同文件排序 helper：合规；委托不含白名单解析的 helper：仍须被抓。
+        let delegated_good = "\
+            async fn query_good(q: &FooQueryDto) { let page = PageDomain::from(q); let _ = sort::resolve_column::<X>(p, C); }\n\
+            pub async fn export_good(&self, q: FooQueryDto) { let _ = self.query_good(&q).await; }\n";
+        assert!(
+            export_query_services_without_sort(delegated_good).is_empty(),
+            "委托同文件已解析排序白名单的 helper 应视为合规"
+        );
+        let delegated_bad = "\
+            async fn query_plain(q: &FooQueryDto) { let _ = q; }\n\
+            pub async fn export_bad(&self, q: FooQueryDto) { let _ = self.query_plain(&q).await; }\n";
+        assert_eq!(
+            export_query_services_without_sort(delegated_bad),
+            vec!["export_bad"],
+            "委托不含排序白名单的 helper 必须仍被抓"
+        );
+        let same_name_but_not_helper = "\
+            async fn query_with_sort(q: &FooQueryDto) { let page = PageDomain::from(q); let _ = sort::resolve_column::<X>(p, C); }\n\
+            pub async fn export_bad(&self, q: FooQueryDto) { other.query_with_sort(&q).await; }\n";
+        assert_eq!(
+            export_query_services_without_sort(same_name_but_not_helper),
+            vec!["export_bad"],
+            "只有 self./Self:: 委托才可视为同服务 helper 复用"
         );
     }
 

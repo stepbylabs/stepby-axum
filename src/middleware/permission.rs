@@ -1925,11 +1925,14 @@ mod tests {
     // - 通用异步大导出提交（b632/b634 预存守卫欠账修复）：语义是有权限的只读导出，
     //   路由只验任务中心可见性；真正的模块导出权限（如 `system:user:export` /
     //   `system:flow:list`）在 service 内逐模块走 effective_perm_allows，提交仅建任务与产物。
+    // - 消息发送记录导出（b670 补登 b666 新增端点）：只读导出失败终态（死信）归档，
+    //   与列表共用 `system:msg:log:list` 及 `SendLogQueryDto` 过滤/租户口径，无写副作用。
     const NON_GET_READ_PERM_ALLOW: &[(&str, &str)] = &[
         ("POST", "/monitor/webHook/export"),
         ("POST", "/monitor/webHook/log/export"),
         ("POST", "/monitor/alert/export"),
         ("POST", "/system/flow/export"),
+        ("POST", "/system/msg/log/export"),
         ("POST", "/tool/http-debug/execute"),
         ("POST", "/system/async-task/submit"),
     ];
@@ -1961,7 +1964,7 @@ mod tests {
         );
 
         // 采集面自证：非 GET + 读权限的端点必须恰好等于显式例外表（多一条=未分类写面，
-        // 少一条=例外表腐化）。含 b634 补登异步导出提交例外后应为 6 条。
+        // 少一条=例外表腐化）。b634 补登异步导出提交后为 6 条，b670 补登消息日志导出后为 7 条。
         let non_get_read_count = super::PERM_ROUTE_TABLE
             .iter()
             .filter(|(m, _, perm)| {
@@ -1991,6 +1994,7 @@ mod tests {
             ("DELETE", "/report/dashboard/{id}", "report:dashboard:view"),
             ("POST", "/report/dashboard", "report:dashboard:edit"),
             ("POST", "/monitor/webHook/export", "system:webHook:query"),
+            ("POST", "/system/msg/log/export", "system:msg:log:list"),
             ("GET", "/report/dashboard", "report:dashboard:view"),
         ];
         assert_eq!(
