@@ -81,6 +81,9 @@ mod json_id_list_cap_guard_lock {
         // 上限判据盯着的 id 数组入口（PG 参数上限 65535 / SQLite 默认 999，超了是驱动层
         // 报错，用户只会看到一句看不懂的 500）。
         ("src/handler/recycle_handler.rs", "RecycleIdBody", "ids"),
+        // b672：SIEM 配置的租户过滤列表（服务器 config.toml，非请求体）。上限
+        // SIEM_MAX_TENANT_FILTER_IDS = 64 在 SiemConfig::resolved 启动期强制（见 CAP_WIRING）。
+        ("src/config/settings.rs", "SiemConfig", "tenant_ids"),
         // b647 横排补齐：导出模板/订阅与筛选方案的「自定义共享 ACL」目标（用户/角色）同为
         // `Vec<i64>` JSON 数组，均经 `SysUserPrefService::finalize_share_state` 做归属校验、
         // 去重并卡 `MAX_FILTER_SCHEME_SHARE_TARGETS`（50）；这里登记保证新增共享入口不会绕过上限。
@@ -231,6 +234,14 @@ mod json_id_list_cap_guard_lock {
             "src/handler/recycle_handler.rs",
             "fn ensure_ids_within_limit(",
             "MAX_BATCH_DELETE_SIZE",
+            2,
+        ),
+        // b672：SIEM 租户过滤列表不是 HTTP 请求体，上限在配置解析期强制；
+        // 常量出现 2 次 = 比较处 1 + 错误文案 1，删除任一处都会让上限/文案漂移。
+        (
+            "src/config/settings.rs",
+            "pub fn resolved(",
+            "SIEM_MAX_TENANT_FILTER_IDS",
             2,
         ),
     ];

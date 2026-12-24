@@ -1001,6 +1001,38 @@ token = ""               # 可选 Bearer 令牌（面向需鉴权的 AV 网关�
 timeout_secs = 10        # 请求超时秒数（夹在 1..=60）；扫描在上传主链路上，超时即按 fail_closed 处置
 fail_closed = true       # 扫描器不可用时：true（默认）= 拒绝上传（503）；false = 记 WARN 后放行
 
+# ==================== SIEM 安全日志导出（b672，默认关闭） ====================
+# 平台级合规能力：后台 worker 按自增游标把三类安全日志导出到外部 syslog（TCP/TLS，
+# JSON/CEF 报文），用于对接 Splunk / Elastic / QRadar / rsyslog 等外部 SIEM。
+# 只读出站、无入站 API、无前端页面；本段**启动只读**，改后需重启生效。
+# 默认 off ⇒ 不启动 worker、不读审计/登录/操作日志表、不建连接、一个字节都不出站。
+#
+# 报文契约：RFC5424 syslog 头 + 换行分帧（RFC6587 §3.4.1，每条一行 `\n` 结尾）；
+#   format = "json" ⇒ 头后为 JSON 对象；format = "cef" ⇒ 头后为 CEF:0|Stepby|Stepby|...
+#   每条事件含稳定 eventId（如 `sys_audit_change:123`，SIEM 侧按它去重）与 occurredAt（UTC RFC3339）。
+# 游标与可靠性：游标持久化在共享态存储（`siem_export:cursor:<source>:<租户过滤签名>`，无 TTL）；
+#   发送成功才推进游标 ⇒ 网络失败下一轮重发（at-least-once，eventId 幂等）；
+#   多实例部署由 scheduler.cluster_mode 的整轮锁保证同一时刻只有一个实例在导出。
+# 安全边界：配置面在服务器文件（最高权限，高于任何租户接口）；tenant_ids 留空 = 全部租户，
+#   每条事件带 tenantId 字段；payload_mode = "summary"（默认）不导出 before/after/操作参数原文。
+[siem]
+mode = "off"                     # off（默认 = 现状）| syslog
+protocol = "tls"                 # tls（默认，信任策略沿用 [egress_tls]，支持自定义 CA / mTLS）| tcp（明文）
+format = "json"                  # json（默认）| cef（ArcSight CEF）
+address = ""                     # 接收端 host:port（IPv6 用 [addr]:port）；mode = "syslog" 时必填
+facility = 13                    # syslog facility 0..=23（默认 13 = log audit）
+app_name = "stepby"              # RFC5424 APP-NAME（ASCII 标识符，≤48 字节）
+hostname = "stepby"              # RFC5424 HOSTNAME（ASCII 标识符，≤255 字节）
+sources = ["audit", "login", "oper"]  # 数据源子集：审计变更 / 登录日志 / 操作日志
+payload_mode = "summary"         # summary（默认，最小必要字段）| full（附 before/after/操作参数原文）
+initial_position = "tail"        # tail（默认，首启只导新事件）| head（首启从现存最早一行回填）
+tenant_ids = []                  # 空 = 全部租户；非空最多 64 个非负租户 ID（自动去重排序）
+batch_size = 200                 # 每轮最多发送事件数（1..=500；按启用源数均分，保证各源不饿死）
+poll_seconds = 10                # 轮询间隔秒数（1..=300）；失败时指数退避最多 300 秒
+connect_timeout_seconds = 5      # DNS/连接/TLS 握手总超时秒数（1..=60）
+io_timeout_seconds = 10          # 单轮写发送超时秒数（1..=60）
+max_message_bytes = 8192         # 单条 syslog 报文最大字节数（1024..=65536；超限按字段截断并标 truncated）
+
 # ── 运维提示：sys_config 运行时开关（captchaEnabled/registerUser 等）──────────
 # 这些开关存于数据库 sys_config 表（不在本文件），管理端「参数设置」页修改后自动刷新缓存、立即生效。
 # ⚠️ 安全默认：`sys.account.captchaEnabled` 种子值为 **true**（登录验证码默认开启 = 防撞库的企业级安全默认，

@@ -1112,6 +1112,12 @@ impl AppInitializer {
             Err(e) => tracing::error!("审计链校验失败（不阻断启动）: {}", e),
         }
 
+        // b672：SIEM 安全日志导出后台 worker（mode = off 时零动作；开启态配置/TLS 非法在启动期拒绝）。
+        // 置于启动期自愈/审计链重算之后：避免首轮导出读到尚未回填的旧链哈希。
+        crate::service::siem_export_service::start_from_settings(&state)
+            .await
+            .map_err(anyhow::Error::msg)?;
+
         Ok(state)
     }
 }

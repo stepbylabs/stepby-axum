@@ -303,6 +303,17 @@ impl SharedStore for RedisStore {
         Ok(())
     }
 
+    /// b672：无 TTL 持久写入（裸 `SET`，不带 `EX`/`PX`）；供 SIEM 游标等跨重启状态使用。
+    async fn set_persistent(&self, key: &str, val: &str) -> Result<(), StoreError> {
+        let mut redis = self.conn.clone();
+        let _: () = crate::utils::redis::cmd_timeout(
+            redis::cmd("SET").arg(key).arg(val).query_async(&mut redis),
+        )
+        .await
+        .map_err(|e| StoreError::backend(&e))?;
+        Ok(())
+    }
+
     /// SET NX EX（`middleware/idempotency.rs:147-156` 同款）：Some = 抢占成功
     async fn set_nx_ex(&self, key: &str, val: &str, ttl_secs: u64) -> Result<bool, StoreError> {
         let mut redis = self.conn.clone();

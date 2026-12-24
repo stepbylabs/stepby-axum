@@ -353,6 +353,15 @@ mod fail_closed_mod {
                  给整条长驻循环套 spawn_tracked 的固定超时会截断合法的长批次导出，\
                  且它是 best-effort 旁路，失败不阻塞业务请求",
             ),
+            (
+                "src/service/siem_export_service.rs",
+                "run_worker(exporter, db, store, round_lock_needed)",
+                "b672 SIEM 安全日志导出 worker：长驻循环消费三类日志表并按 syslog 出站。\
+                 带 common::shutdown watch 优雅停机；单轮 DNS/TCP/TLS 握手与写发送均有超时\
+                 （connect/io timeout），循环外层仅等待可中断的轮询 sleep；失败不回退游标并\
+                 指数退避重试 + ERROR 留痕，OutboundGuard::start(\"siem\") 记结局指标，\
+                 不阻塞任何业务请求。给整条长驻循环套固定总超时会截断合法的多批导出",
+            ),
         ];
         let mut violations = Vec::new();
         let mut checked = 0usize;

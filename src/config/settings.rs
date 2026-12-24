@@ -164,6 +164,13 @@ pub struct Settings {
     /// 使用者把 `url` 指向自己的 AV 网关（ClamAV REST / VirusTotal 代理 / 自研）即可开启。
     #[serde(default)]
     pub upload_scan: UploadScanConfig,
+    /// **SIEM 安全日志导出**（`[siem]` 段，b672）：默认 `off` ⇒ 不建连接、不发一个字节。
+    ///
+    /// 开启后后台 worker 把审计变更 / 登录日志 / 操作日志按自增游标导出到外部
+    /// syslog 接收端（TCP 或 TLS，JSON 或 CEF）。属于**平台级只读出站合规能力**：
+    /// 配置面在 `config.toml`（启动只读），无租户 API；可用 `tenant_ids` 过滤租户。
+    #[serde(default)]
+    pub siem: SiemConfig,
     /// 共享态存储配置（`[cache]` 段）：`auto`（**默认**，按 `[redis].url` 裁决）| `local` | `redis`。
     ///
     /// 方案：`docs/optimization/ZERO-DEPENDENCY-DEPLOYMENT-PLAN-2026-10-01.md` v5.1。
@@ -248,6 +255,7 @@ impl fmt::Debug for Settings {
             .field("rate_limit", &self.rate_limit)
             .field("risk_control", &self.risk_control)
             .field("upload_scan", &self.upload_scan)
+            .field("siem", &self.siem)
             .field("cache", &self.cache)
             .field("health", &self.health)
             // 只打**路径名**：未知键的值可能是误写进配置的凭据，不得进日志/Debug 输出
@@ -1559,6 +1567,567 @@ fn default_upload_scan_timeout_secs() -> u64 {
 
 fn default_upload_scan_fail_closed() -> bool {
     true
+}
+
+// ==================== SIEM 安全日志导出（[siem]） ====================
+
+/// SIEM 导出档位字面量（`off` 默认 = 现状；`syslog` = 开启出站导出）。
+pub const SIEM_MODES: &[&str] = &["off", "syslog"];
+/// SIEM 传输协议字面量（顺序：安全默认在前 ⇒ `tls`）。
+pub const SIEM_PROTOCOLS: &[&str] = &["tls", "tcp"];
+/// SIEM 载荷格式字面量（`json` 默认；`cef` = ArcSight CEF）。
+pub const SIEM_FORMATS: &[&str] = &["json", "cef"];
+/// SIEM 数据源字面量。
+pub const SIEM_SOURCES: &[&str] = &["audit", "login", "oper"];
+/// SIEM 载荷详细度（`summary` 默认最少披露字段；`full` 追加快照/参数原文）。
+pub const SIEM_PAYLOAD_MODES: &[&str] = &["summary", "full"];
+/// SIEM 首次启用位置（`tail` 默认只导新事件；`head` 从现存最早一行回填）。
+pub const SIEM_INITIAL_POSITIONS: &[&str] = &["tail", "head"];
+/// 允许过滤的租户数量上限（防配置膨胀；覆盖大量租户用留空 = 全部）。
+pub const SIEM_MAX_TENANT_FILTER_IDS: usize = 64;
+/// SIEM 轮询/批次/超时/报文长度的合法区间。
+pub const SIEM_BATCH_SIZE_MIN: usize = 1;
+pub const SIEM_BATCH_SIZE_MAX: usize = 500;
+pub const SIEM_POLL_SECONDS_MIN: u64 = 1;
+pub const SIEM_POLL_SECONDS_MAX: u64 = 300;
+pub const SIEM_TIMEOUT_SECONDS_MIN: u64 = 1;
+pub const SIEM_TIMEOUT_SECONDS_MAX: u64 = 60;
+pub const SIEM_MAX_MESSAGE_BYTES_MIN: usize = 1024;
+pub const SIEM_MAX_MESSAGE_BYTES_MAX: usize = 65536;
+/// RFC5424 facility 上限（RFC5424 仅定义 0..=23）。
+pub const SIEM_FACILITY_MAX: u8 = 23;
+
+/// SIEM 导出档位（枚举化：非法取值在启动校验期拒绝，不做裸字符串比较）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SiemMode {
+    /// **默认 = 现状**：不启动 worker、不建连接。
+    #[default]
+    Off,
+    /// 经 syslog（TCP/TLS）导出安全日志。
+    Syslog,
+}
+
+impl SiemMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "" => Some(Self::Off),
+            "syslog" => Some(Self::Syslog),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Syslog => "syslog",
+        }
+    }
+}
+
+/// SIEM 传输协议。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SiemProtocol {
+    /// 明文 TCP syslog（内网受控链路；生产建议 `tls`）。
+    Tcp,
+    /// **默认**：TLS（校验服务端证书，信任策略沿用 `[egress_tls]`）。
+    #[default]
+    Tls,
+}
+
+impl SiemProtocol {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tcp" => Some(Self::Tcp),
+            "tls" | "" => Some(Self::Tls),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Tls => "tls",
+        }
+    }
+}
+
+/// SIEM 载荷格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SiemFormat {
+    /// **默认**：RFC5424 头 + JSON 对象。
+    #[default]
+    Json,
+    /// RFC5424 头 + CEF（ArcSight Common Event Format）。
+    Cef,
+}
+
+impl SiemFormat {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "json" | "" => Some(Self::Json),
+            "cef" => Some(Self::Cef),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Cef => "cef",
+        }
+    }
+}
+
+/// SIEM 数据源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SiemSource {
+    /// `sys_audit_change`（业务行级变更留痕）
+    Audit,
+    /// `sys_logininfor`（登录成功/失败记录）
+    Login,
+    /// `sys_oper_log`（接口操作日志）
+    Oper,
+}
+
+impl SiemSource {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "audit" => Some(Self::Audit),
+            "login" => Some(Self::Login),
+            "oper" => Some(Self::Oper),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Audit => "audit",
+            Self::Login => "login",
+            Self::Oper => "oper",
+        }
+    }
+}
+
+/// SIEM 载荷详细度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SiemPayloadMode {
+    /// **默认**：最小必要字段（审计快照/操作参数不导出，少披露 PII）。
+    #[default]
+    Summary,
+    /// 追加 `before` / `after` / 操作参数等原文（受单条报文长度上限截断）。
+    Full,
+}
+
+impl SiemPayloadMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "summary" | "" => Some(Self::Summary),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Summary => "summary",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// 首次启用（无持久游标）时的起始位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SiemInitialPosition {
+    /// **默认**：从当前最新位置开始（只导开启后的新事件，避免开启瞬间回灌全量历史）。
+    #[default]
+    Tail,
+    /// 从现存最早一行开始回填（一次性大批量导出，受 `batch_size` 限速）。
+    Head,
+}
+
+impl SiemInitialPosition {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tail" | "" => Some(Self::Tail),
+            "head" => Some(Self::Head),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tail => "tail",
+            Self::Head => "head",
+        }
+    }
+}
+
+/// SIEM 安全日志导出配置（`[siem]` 段，b672）。
+///
+/// # 定位
+///
+/// 平台级、只读出站合规能力：把 `sys_audit_change` / `sys_logininfor` / `sys_oper_log`
+/// 三类安全日志按自增主键游标导出到外部 syslog 接收端（Splunk / Elastic / QRadar / rsyslog）。
+/// **不内置 SIEM、不建入站 API**；配置只在 `config.toml`（启动只读，改后需重启）。
+///
+/// # 默认关闭即安全态
+///
+/// `mode = "off"` 时不启动 worker、不读日志表、不建任何连接、不发一个字节。
+/// 开启 `syslog` 后所有字段严格校验（非法枚举/地址/区间一律启动拒绝，不静默回落）。
+///
+/// # 安全与多租户边界
+///
+/// - 配置面在服务器文件系统（平台管理员权限），比任何租户接口更高；
+///   请求期无租户可改此段，因而不存在租户越权开启外发路径。
+/// - `tenant_ids = []`（默认）= 导出全部租户事件，每条事件带 `tenantId` 字段；
+///   非空 = 仅导出列出的租户（最多 [`SIEM_MAX_TENANT_FILTER_IDS`] 个）。
+/// - `payload_mode = "summary"`（默认）不导出业务快照与操作参数原文；
+///   `full` 才追加（单条报文仍受 [`SiemConfig::max_message_bytes`] 截断）。
+#[derive(Clone, Debug, Deserialize)]
+pub struct SiemConfig {
+    /// 档位：`off`（默认）| `syslog`。
+    #[serde(default = "default_siem_mode")]
+    pub mode: String,
+    /// 传输协议：`tls`（默认）| `tcp`。
+    #[serde(default = "default_siem_protocol")]
+    pub protocol: String,
+    /// 报文格式：`json`（默认）| `cef`。
+    #[serde(default = "default_siem_format")]
+    pub format: String,
+    /// 接收端地址 `host:port`（IPv6 用 `[addr]:port`）；`mode = "syslog"` 时必填。
+    #[serde(default)]
+    pub address: String,
+    /// syslog facility（0..=23，默认 13 = log audit）。
+    #[serde(default = "default_siem_facility")]
+    pub facility: u8,
+    /// RFC5424 APP-NAME（默认 `stepby`；ASCII 标识符，≤48 字节）。
+    #[serde(default = "default_siem_app_name")]
+    pub app_name: String,
+    /// RFC5424 HOSTNAME（默认 `stepby`；ASCII 标识符，≤255 字节）。
+    #[serde(default = "default_siem_hostname")]
+    pub hostname: String,
+    /// 数据源子集：`audit` / `login` / `oper`（默认三者全开；去重后不得为空）。
+    #[serde(default = "default_siem_sources")]
+    pub sources: Vec<String>,
+    /// 载荷详细度：`summary`（默认）| `full`。
+    #[serde(default = "default_siem_payload_mode")]
+    pub payload_mode: String,
+    /// 首次启动起始位置：`tail`（默认，仅新事件）| `head`（现存最早回填）。
+    #[serde(default = "default_siem_initial_position")]
+    pub initial_position: String,
+    /// 租户过滤（默认空 = 全部租户；最多 64 个，非负、自动去重排序）。
+    #[serde(default)]
+    pub tenant_ids: Vec<i64>,
+    /// 每轮最多发送事件数（1..=500，默认 200；按启用源数均分配额保证各源不饿死）。
+    #[serde(default = "default_siem_batch_size")]
+    pub batch_size: usize,
+    /// 轮询间隔秒数（1..=300，默认 10；失败时指数退避至最多 300 秒）。
+    #[serde(default = "default_siem_poll_seconds")]
+    pub poll_seconds: u64,
+    /// 连接/解析/握手总超时秒数（1..=60，默认 5）。
+    #[serde(default = "default_siem_connect_timeout_seconds")]
+    pub connect_timeout_seconds: u64,
+    /// 单轮写发送超时秒数（1..=60，默认 10）。
+    #[serde(default = "default_siem_io_timeout_seconds")]
+    pub io_timeout_seconds: u64,
+    /// 单条 syslog 报文最大字节数（含头与换行前内容，1024..=65536，默认 8192）。
+    #[serde(default = "default_siem_max_message_bytes")]
+    pub max_message_bytes: usize,
+}
+
+fn default_siem_mode() -> String {
+    SiemMode::default().as_str().to_string()
+}
+fn default_siem_protocol() -> String {
+    SiemProtocol::default().as_str().to_string()
+}
+fn default_siem_format() -> String {
+    SiemFormat::default().as_str().to_string()
+}
+fn default_siem_facility() -> u8 {
+    13
+}
+fn default_siem_app_name() -> String {
+    "stepby".to_string()
+}
+fn default_siem_hostname() -> String {
+    "stepby".to_string()
+}
+fn default_siem_sources() -> Vec<String> {
+    SIEM_SOURCES.iter().map(|s| (*s).to_string()).collect()
+}
+fn default_siem_payload_mode() -> String {
+    SiemPayloadMode::default().as_str().to_string()
+}
+fn default_siem_initial_position() -> String {
+    SiemInitialPosition::default().as_str().to_string()
+}
+fn default_siem_batch_size() -> usize {
+    200
+}
+fn default_siem_poll_seconds() -> u64 {
+    10
+}
+fn default_siem_connect_timeout_seconds() -> u64 {
+    5
+}
+fn default_siem_io_timeout_seconds() -> u64 {
+    10
+}
+fn default_siem_max_message_bytes() -> usize {
+    8192
+}
+
+impl Default for SiemConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_siem_mode(),
+            protocol: default_siem_protocol(),
+            format: default_siem_format(),
+            address: String::new(),
+            facility: default_siem_facility(),
+            app_name: default_siem_app_name(),
+            hostname: default_siem_hostname(),
+            sources: default_siem_sources(),
+            payload_mode: default_siem_payload_mode(),
+            initial_position: default_siem_initial_position(),
+            tenant_ids: Vec::new(),
+            batch_size: default_siem_batch_size(),
+            poll_seconds: default_siem_poll_seconds(),
+            connect_timeout_seconds: default_siem_connect_timeout_seconds(),
+            io_timeout_seconds: default_siem_io_timeout_seconds(),
+            max_message_bytes: default_siem_max_message_bytes(),
+        }
+    }
+}
+
+/// 校验通过并归一化后的 SIEM 运行配置（`SiemConfig::resolved` 的唯一产物）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedSiemConfig {
+    pub protocol: SiemProtocol,
+    pub format: SiemFormat,
+    pub payload_mode: SiemPayloadMode,
+    pub initial_position: SiemInitialPosition,
+    pub sources: Vec<SiemSource>,
+    pub address: String,
+    pub host: String,
+    pub port: u16,
+    pub facility: u8,
+    pub app_name: String,
+    pub hostname: String,
+    pub tenant_ids: Vec<i64>,
+    pub batch_size: usize,
+    pub poll_seconds: u64,
+    pub connect_timeout_seconds: u64,
+    pub io_timeout_seconds: u64,
+    pub max_message_bytes: usize,
+}
+
+fn require_siem_enum<T>(
+    field: &str,
+    raw: &str,
+    allowed: &[&str],
+    parse: fn(&str) -> Option<T>,
+) -> Result<T, String> {
+    parse(raw).ok_or_else(|| {
+        format!(
+            "[siem].{field} 取值非法（当前 `{}`）。允许值：{}",
+            raw,
+            allowed.join(" | ")
+        )
+    })
+}
+
+fn parse_siem_address(raw: &str) -> Result<(String, String, u16), String> {
+    let addr = raw.trim();
+    if addr.is_empty() {
+        return Err("[siem].address 在 mode = \"syslog\" 时必填（host:port）".to_string());
+    }
+    if addr.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("[siem].address 不得包含空白或控制字符".to_string());
+    }
+    let (host, port_raw) = if let Some(rest) = addr.strip_prefix('[') {
+        let Some(close) = rest.find(']') else {
+            return Err("[siem].address IPv6 缺少 `]`（应为 `[addr]:port`）".to_string());
+        };
+        let host = &rest[..close];
+        let Some(after) = rest[close + 1..].strip_prefix(':') else {
+            return Err("[siem].address 缺少端口（应为 `host:port`）".to_string());
+        };
+        if host.is_empty() || after.contains(':') {
+            return Err("[siem].address 格式非法（应为 `[IPv6]:port` 或 `host:port`）".to_string());
+        }
+        (host, after)
+    } else {
+        let Some((host, port)) = addr.rsplit_once(':') else {
+            return Err("[siem].address 缺少端口（应为 `host:port`）".to_string());
+        };
+        if host.is_empty() || host.contains(':') || port.contains(':') {
+            return Err(
+                "[siem].address 格式非法（IPv6 请加方括号 `[addr]:port`，主机与端口均不得为空）"
+                    .to_string(),
+            );
+        }
+        (host, port)
+    };
+    let port: u16 = port_raw
+        .parse()
+        .map_err(|_| format!("[siem].address 端口非法（`{port_raw}` 不是 0..=65535 的整数）"))?;
+    if port == 0 {
+        return Err("[siem].address 端口必须为 1..=65535（0 非法）".to_string());
+    }
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+    {
+        return Err(
+            "[siem].address 主机名只允许 ASCII 字母数字与 `.` `-` `_` `:`（IPv6 字面量）"
+                .to_string(),
+        );
+    }
+    Ok((addr.to_string(), host.to_string(), port))
+}
+
+fn validate_siem_header_token(raw: &str, field: &str, max_len: usize) -> Result<String, String> {
+    let token = raw.trim();
+    if token.is_empty() || token.len() > max_len {
+        return Err(format!(
+            "[siem].{field} 长度必须在 1..={max_len} 字节之间（当前 {}）",
+            token.len()
+        ));
+    }
+    if !token
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err(format!(
+            "[siem].{field} 只允许 ASCII 字母数字与 `.` `-` `_`（防 syslog 头注入/空白）"
+        ));
+    }
+    Ok(token.to_string())
+}
+
+impl SiemConfig {
+    /// 解析并校验运行配置。`mode = off` 返回 `Ok(None)`（不校验其余字段 = 关闭态即现状）。
+    pub fn resolved(&self) -> Result<Option<ResolvedSiemConfig>, String> {
+        let mode = require_siem_enum("mode", &self.mode, SIEM_MODES, SiemMode::parse)?;
+        if mode == SiemMode::Off {
+            return Ok(None);
+        }
+        let protocol = require_siem_enum(
+            "protocol",
+            &self.protocol,
+            SIEM_PROTOCOLS,
+            SiemProtocol::parse,
+        )?;
+        let format = require_siem_enum("format", &self.format, SIEM_FORMATS, SiemFormat::parse)?;
+        let payload_mode = require_siem_enum(
+            "payload_mode",
+            &self.payload_mode,
+            SIEM_PAYLOAD_MODES,
+            SiemPayloadMode::parse,
+        )?;
+        let initial_position = require_siem_enum(
+            "initial_position",
+            &self.initial_position,
+            SIEM_INITIAL_POSITIONS,
+            SiemInitialPosition::parse,
+        )?;
+        let (address, host, port) = parse_siem_address(&self.address)?;
+        if self.facility > SIEM_FACILITY_MAX {
+            return Err(format!(
+                "[siem].facility 必须在 0..={SIEM_FACILITY_MAX} 之间（当前 {}）",
+                self.facility
+            ));
+        }
+        let app_name = validate_siem_header_token(&self.app_name, "app_name", 48)?;
+        let hostname = validate_siem_header_token(&self.hostname, "hostname", 255)?;
+        let mut sources = Vec::new();
+        for raw in &self.sources {
+            let parsed = require_siem_enum("sources[]", raw, SIEM_SOURCES, SiemSource::parse)?;
+            if !sources.contains(&parsed) {
+                sources.push(parsed);
+            }
+        }
+        if sources.is_empty() {
+            return Err(
+                "[siem].sources 不能为空（mode = \"syslog\" 时至少启用 audit / login / oper 之一）"
+                    .to_string(),
+            );
+        }
+        if self.tenant_ids.len() > SIEM_MAX_TENANT_FILTER_IDS {
+            return Err(format!(
+                "[siem].tenant_ids 最多 {} 项（当前 {}）；覆盖大量租户请留空 = 全部",
+                SIEM_MAX_TENANT_FILTER_IDS,
+                self.tenant_ids.len()
+            ));
+        }
+        if let Some(bad) = self.tenant_ids.iter().find(|id| **id < 0) {
+            return Err(format!(
+                "[siem].tenant_ids 只允许非负租户 ID（0 = 平台租户），当前包含 {bad}"
+            ));
+        }
+        let mut tenant_ids = self.tenant_ids.clone();
+        tenant_ids.sort_unstable();
+        tenant_ids.dedup();
+        if !(SIEM_BATCH_SIZE_MIN..=SIEM_BATCH_SIZE_MAX).contains(&self.batch_size) {
+            return Err(format!(
+                "[siem].batch_size 必须在 {}..={} 之间（当前 {}）",
+                SIEM_BATCH_SIZE_MIN, SIEM_BATCH_SIZE_MAX, self.batch_size
+            ));
+        }
+        if !(SIEM_POLL_SECONDS_MIN..=SIEM_POLL_SECONDS_MAX).contains(&self.poll_seconds) {
+            return Err(format!(
+                "[siem].poll_seconds 必须在 {}..={} 之间（当前 {}）",
+                SIEM_POLL_SECONDS_MIN, SIEM_POLL_SECONDS_MAX, self.poll_seconds
+            ));
+        }
+        for (name, value) in [
+            ("connect_timeout_seconds", self.connect_timeout_seconds),
+            ("io_timeout_seconds", self.io_timeout_seconds),
+        ] {
+            if !(SIEM_TIMEOUT_SECONDS_MIN..=SIEM_TIMEOUT_SECONDS_MAX).contains(&value) {
+                return Err(format!(
+                    "[siem].{name} 必须在 {}..={} 之间（当前 {value}）",
+                    SIEM_TIMEOUT_SECONDS_MIN, SIEM_TIMEOUT_SECONDS_MAX
+                ));
+            }
+        }
+        if !(SIEM_MAX_MESSAGE_BYTES_MIN..=SIEM_MAX_MESSAGE_BYTES_MAX)
+            .contains(&self.max_message_bytes)
+        {
+            return Err(format!(
+                "[siem].max_message_bytes 必须在 {}..={} 之间（当前 {}）",
+                SIEM_MAX_MESSAGE_BYTES_MIN, SIEM_MAX_MESSAGE_BYTES_MAX, self.max_message_bytes
+            ));
+        }
+        Ok(Some(ResolvedSiemConfig {
+            protocol,
+            format,
+            payload_mode,
+            initial_position,
+            sources,
+            address,
+            host,
+            port,
+            facility: self.facility,
+            app_name,
+            hostname,
+            tenant_ids,
+            batch_size: self.batch_size,
+            poll_seconds: self.poll_seconds,
+            connect_timeout_seconds: self.connect_timeout_seconds,
+            io_timeout_seconds: self.io_timeout_seconds,
+            max_message_bytes: self.max_message_bytes,
+        }))
+    }
+
+    /// 启动期校验入口（`validate_secrets` 调用）：非法配置直接拒绝启动，不静默降级。
+    pub fn validate_self(&self) -> anyhow::Result<()> {
+        self.resolved()
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
 }
 
 /// WebAuthn 额外信任入口（b671）：把 `origin` 与可选的 `rp_id` 绑定在一起。
@@ -5054,6 +5623,7 @@ impl Settings {
             rate_limit: RateLimitSettings::default(),
             risk_control: RiskControlConfig::default(),
             upload_scan: UploadScanConfig::default(),
+            siem: SiemConfig::default(),
             config_version: 1,
             cache: CacheConfig::default(),
             health: HealthConfig::default(),
@@ -5471,6 +6041,8 @@ impl Settings {
             }
         }
         self.alertmanager.validate_self()?;
+        // b672：SIEM 安全日志导出配置（默认 off ⇒ 无行为变化；开启态非法枚举/地址/区间启动拒绝）。
+        self.siem.validate_self()?;
         // b395：备份加密开启时密钥强度校验（与 CONFIG_ENC_KEY 同一标准：≥32 字符 + deny-list）。
         // 开启态必须真加密：弱密钥等于把"加密备份"做成假安全（AES-256-GCM 对低熵密钥的
         // PBKDF2 防御有限），启动期拒绝优于首次恢复时才发现解不开。
@@ -6045,6 +6617,7 @@ template_code = "alertmanager_recovered"
             rate_limit: RateLimitSettings::default(),
             risk_control: RiskControlConfig::default(),
             upload_scan: UploadScanConfig::default(),
+            siem: SiemConfig::default(),
             config_version: 1,
             cache: CacheConfig::default(),
             health: HealthConfig::default(),
@@ -6742,6 +7315,7 @@ template_code = "alertmanager_recovered"
             rate_limit: RateLimitSettings::default(),
             risk_control: RiskControlConfig::default(),
             upload_scan: UploadScanConfig::default(),
+            siem: SiemConfig::default(),
             config_version: 1,
             cache: CacheConfig::default(),
             health: HealthConfig::default(),
@@ -7879,5 +8453,369 @@ mod b649_tls_validation_tests {
                 .to_string()
                 .contains("取值非法")
         );
+    }
+
+    fn valid_siem_config() -> SiemConfig {
+        SiemConfig {
+            mode: "syslog".to_string(),
+            protocol: "tls".to_string(),
+            format: "json".to_string(),
+            address: "siem.example.com:6514".to_string(),
+            ..SiemConfig::default()
+        }
+    }
+
+    /// b672：SIEM 默认关闭（`off` 不校验其余字段 = 关闭态即现状）；开启态按枚举解析并归一化。
+    #[test]
+    fn siem_defaults_off_and_resolves_valid_syslog() {
+        let off = SiemConfig::default();
+        assert_eq!(off.mode, "off");
+        assert_eq!(off.protocol, "tls");
+        assert_eq!(off.format, "json");
+        assert_eq!(off.payload_mode, "summary");
+        assert_eq!(off.initial_position, "tail");
+        assert_eq!(off.facility, 13);
+        assert_eq!(
+            off.resolved().expect("off 默认必须合法"),
+            None,
+            "off 档必须不产出运行配置"
+        );
+
+        // 关闭态不校验其余字段（模板未填 address 也必须可启动）。
+        let mut off_with_junk = off.clone();
+        off_with_junk.address = "not-an-address".to_string();
+        off_with_junk.protocol = "bogus".to_string();
+        assert!(
+            off_with_junk
+                .resolved()
+                .expect("off 忽略其余字段")
+                .is_none()
+        );
+
+        let cfg = SiemConfig {
+            mode: "SYSL0G".to_string(),
+            ..SiemConfig::default()
+        };
+        assert!(
+            cfg.resolved().unwrap_err().contains("[siem].mode"),
+            "非法 mode 必须拒绝，不得回落 off"
+        );
+
+        let cfg = SiemConfig {
+            mode: "syslog".to_string(),
+            protocol: "TLS".to_string(),
+            format: "CEF".to_string(),
+            payload_mode: "FULL".to_string(),
+            initial_position: "HEAD".to_string(),
+            address: "  [::1]:6514  ".to_string(),
+            sources: vec!["oper".to_string(), "audit".to_string(), "oper".to_string()],
+            tenant_ids: vec![9, 2, 9],
+            facility: 23,
+            app_name: "stepby-edge".to_string(),
+            hostname: "edge-01".to_string(),
+            batch_size: 500,
+            poll_seconds: 300,
+            connect_timeout_seconds: 60,
+            io_timeout_seconds: 60,
+            max_message_bytes: 65536,
+        };
+        let resolved = cfg
+            .resolved()
+            .expect("合法配置必须解析成功")
+            .expect("应启用");
+        assert_eq!(resolved.protocol, SiemProtocol::Tls);
+        assert_eq!(resolved.format, SiemFormat::Cef);
+        assert_eq!(resolved.payload_mode, SiemPayloadMode::Full);
+        assert_eq!(resolved.initial_position, SiemInitialPosition::Head);
+        assert_eq!(resolved.address, "[::1]:6514");
+        assert_eq!(resolved.host, "::1");
+        assert_eq!(resolved.port, 6514);
+        assert_eq!(
+            resolved.sources,
+            vec![SiemSource::Oper, SiemSource::Audit],
+            "数据源按输入顺序去重"
+        );
+        assert_eq!(resolved.tenant_ids, vec![2, 9], "租户过滤排序去重");
+        assert_eq!(resolved.facility, 23);
+        assert_eq!(resolved.app_name, "stepby-edge");
+        assert_eq!(resolved.hostname, "edge-01");
+        assert_eq!(resolved.batch_size, 500);
+        assert_eq!(resolved.poll_seconds, 300);
+        assert_eq!(resolved.connect_timeout_seconds, 60);
+        assert_eq!(resolved.io_timeout_seconds, 60);
+        assert_eq!(resolved.max_message_bytes, 65536);
+    }
+
+    /// b672：非法枚举/地址/字段在启动校验期 fail-closed 拒绝，不静默回落。
+    #[test]
+    fn siem_rejects_invalid_values_with_field_name() {
+        let cases: Vec<(&str, SiemConfig)> = vec![
+            (
+                "protocol",
+                SiemConfig {
+                    protocol: "udp".to_string(),
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "format",
+                SiemConfig {
+                    format: "leef".to_string(),
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "payload_mode",
+                SiemConfig {
+                    payload_mode: "all".to_string(),
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "initial_position",
+                SiemConfig {
+                    initial_position: "latest".to_string(),
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "address",
+                SiemConfig {
+                    address: "".to_string(),
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "address",
+                SiemConfig {
+                    address: "siem.example.com".to_string(),
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "address",
+                SiemConfig {
+                    address: ":514".to_string(),
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "address",
+                SiemConfig {
+                    address: "siem.example.com:0".to_string(),
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "address",
+                SiemConfig {
+                    address: "siem.example.com:70000".to_string(),
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "address",
+                SiemConfig {
+                    address: "bad host:514".to_string(),
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "address",
+                SiemConfig {
+                    address: "2001:db8::1:514".to_string(),
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "address",
+                SiemConfig {
+                    address: "[2001:db8::1]".to_string(),
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "address",
+                SiemConfig {
+                    address: "host/path:514".to_string(),
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "facility",
+                SiemConfig {
+                    facility: 24,
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "app_name",
+                SiemConfig {
+                    app_name: "bad name".to_string(),
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "app_name",
+                SiemConfig {
+                    app_name: "a".repeat(49),
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "hostname",
+                SiemConfig {
+                    hostname: "edge\n02".to_string(),
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "hostname",
+                SiemConfig {
+                    hostname: "a".repeat(256),
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "sources",
+                SiemConfig {
+                    sources: vec![],
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "sources",
+                SiemConfig {
+                    sources: vec!["audit".to_string(), "bogus".to_string()],
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "tenant_ids",
+                SiemConfig {
+                    tenant_ids: vec![-1],
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "tenant_ids",
+                SiemConfig {
+                    tenant_ids: (0..=SIEM_MAX_TENANT_FILTER_IDS as i64).collect(),
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "batch_size",
+                SiemConfig {
+                    batch_size: 0,
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "batch_size",
+                SiemConfig {
+                    batch_size: 501,
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "poll_seconds",
+                SiemConfig {
+                    poll_seconds: 0,
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "poll_seconds",
+                SiemConfig {
+                    poll_seconds: 301,
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "connect_timeout_seconds",
+                SiemConfig {
+                    connect_timeout_seconds: 0,
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "io_timeout_seconds",
+                SiemConfig {
+                    io_timeout_seconds: 61,
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "max_message_bytes",
+                SiemConfig {
+                    max_message_bytes: 1023,
+                    ..valid_siem_config()
+                },
+            ),
+            (
+                "max_message_bytes",
+                SiemConfig {
+                    max_message_bytes: 65537,
+                    ..valid_siem_config()
+                },
+            ),
+        ];
+        for (field, cfg) in cases {
+            let err = cfg
+                .resolved()
+                .expect_err(&format!("{field} 非法配置必须被拒绝"));
+            assert!(
+                err.contains(field),
+                "错误信息应点名非法字段 `{field}`，实际: {err}"
+            );
+        }
+    }
+
+    /// b672：交付模板必须带默认关闭的 `[siem]` 段（默认 = 现状；值均为合法关闭态）。
+    #[test]
+    fn siem_template_defaults_off_and_validates() {
+        let tpl = include_str!("../../config/config.toml.example");
+        let start = tpl
+            .find("[siem]")
+            .expect("config.toml.example 必须包含 [siem] 段");
+        let tail = &tpl[start..];
+        assert!(
+            tail.lines()
+                .any(|l| l.trim_start().starts_with("mode = \"off\"")),
+            "[siem] 段模板默认必须 mode = \"off\""
+        );
+        let settings = template_settings();
+        assert_eq!(settings.siem.mode, "off");
+        assert!(
+            settings
+                .siem
+                .resolved()
+                .expect("模板 [siem] 必须合法")
+                .is_none()
+        );
+    }
+
+    /// b672：validate_secrets 把 SIEM 非法配置变成启动失败（不是只告警）。
+    #[test]
+    fn siem_validate_secrets_fails_closed() {
+        let mut s = template_settings();
+        // 模板自带 CHANGE_ME 占位（validate_secrets 会按设计拒绝），替换为测试强值后再验证 SIEM 段。
+        s.database.url = "sqlite::memory:".to_string();
+        s.jwt.secret = "b672-siem-test-strong-jwt-secret-0123456789abcdef".to_string();
+        assert!(
+            s.validate_secrets().is_ok(),
+            "基线强密钥配置应通过: {:?}",
+            s.validate_secrets()
+        );
+        s.siem = valid_siem_config();
+        assert!(
+            s.validate_secrets().is_ok(),
+            "合法启用态 config 应通过 validate_secrets: {:?}",
+            s.siem.resolved()
+        );
+        s.siem.protocol = "udp".to_string();
+        let err = s.validate_secrets().unwrap_err().to_string();
+        assert!(err.contains("[siem].protocol"), "实际: {err}");
     }
 }

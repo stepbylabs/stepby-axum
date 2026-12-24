@@ -212,6 +212,10 @@ sm3 = "0.5"
 sm4 = "0.5"
 sm4-gcm = "0.1.2"
 
+# b672：SIEM syslog 出站 TLS 客户端（生产代码 `siem_export_service.rs`）复用同一 rustls 依赖树；
+# 此前仅在 dev-dependencies（b659 SMTP 测试收件桩），生产 lib/bin 无法解析 `tokio_rustls`。
+tokio-rustls = "0.26"
+
 # 模板引擎（代码生成模块使用）
 tera = "2"
 
@@ -287,7 +291,5 @@ tokio-tungstenite = "0.30"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 p256 = "0.14"
 coset = "0.4.2"
-# b659：SMTP STARTTLS / 465 隐式 TLS 双模式本地真实 TLS 收件桩单测（复用已有 rustls 0.23 依赖树）
-tokio-rustls = "0.26"
 # criterion：criterion 基准框架（benches/hot_paths.rs，AGENTS.md D11 真实基准）
 criterion = "0.8.2"

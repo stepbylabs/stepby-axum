@@ -76,6 +76,7 @@ mod scim;
 mod scim_groups;
 mod shared_store_bootstrap;
 mod shared_store_gc;
+mod siem;
 mod sort_order_num_b374;
 mod sso;
 mod switch_modes;
@@ -410,6 +411,10 @@ async fn build_isolated_state_with(
     settings.sys_log.frontend_error_retention_days =
         crate::config::settings::SysLogConfig::default().frontend_error_retention_days;
     settings.sys_log.frontend_vital_retention_days = None;
+    // b672（AGENTS 开关规范⑧登记）：`[siem]` 是启动只读部署态开关段；本机 config 若把 mode 翻成 syslog，
+    // 每个 TestContext 虽不启动 worker，但 config 快照会随部署态漂移。钳制为 Default（off）；
+    // 需要开启的用例在自己的 configure 里显式设置（如 integration_tests::siem）。
+    settings.siem = crate::config::settings::SiemConfig::default();
 
     // v5-D12：测试环境统一开启 SCIM（Bearer 固定测试值）——其它测试不请求 /scim/*
     // 故无干扰；SCIM 用例依赖此配置。

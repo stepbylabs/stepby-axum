@@ -431,6 +431,12 @@ impl SharedStore for LocalStore {
         self.upsert_kv(key, val, Some(exp)).await
     }
 
+    /// b672：写入无过期时间的持久键（SIEM 导出游标等；`expire_at = NULL`）。
+    /// 读路径 `get` 仅对 `Some(exp)` 判定过期；抢锁路径也以 `expire_at IS NOT NULL` 排除永久行。
+    async fn set_persistent(&self, key: &str, val: &str) -> Result<(), StoreError> {
+        self.upsert_kv(key, val, None).await
+    }
+
     /// 原子抢占：事务内「惰性抢占过期行 → INSERT」，PK 冲突 = 已被未过期行占用
     async fn set_nx_ex(&self, key: &str, val: &str, ttl_secs: u64) -> Result<bool, StoreError> {
         let now = now_secs();
@@ -1633,6 +1639,46 @@ mod tests {
             Some("3"),
             "未列入 del 的键存活"
         );
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// b672：`set_persistent` 必须写 `expire_at = NULL` 的永久行，且重复写覆盖值不改变永久性
+    /// （SIEM 游标一旦带 TTL 过期，重启后 tail 会静默跳过停摆期间的全部事件）。
+    #[tokio::test]
+    async fn set_persistent_writes_no_expiry_and_overwrites_value() {
+        let (s, db, path) = new_store().await;
+        s.set_persistent("siem:cursor:audit:all", r#"{"id":5}"#)
+            .await
+            .unwrap();
+        let row = KvEntity::find_by_id("siem:cursor:audit:all")
+            .one(&db)
+            .await
+            .unwrap()
+            .expect("持久键必须落库");
+        assert_eq!(row.kv_value, r#"{"id":5}"#);
+        assert!(
+            row.expire_at.is_none(),
+            "set_persistent 必须写 expire_at=NULL（当前 {:?}）",
+            row.expire_at
+        );
+        assert_eq!(
+            s.get("siem:cursor:audit:all").await.unwrap().as_deref(),
+            Some(r#"{"id":5}"#)
+        );
+        // 覆盖写：值更新，过期时间仍为 NULL（即使旧值曾由 set_ex 带 TTL 写入）。
+        s.set_ex("siem:cursor:audit:all", r#"{"id":6}"#, 60)
+            .await
+            .unwrap();
+        s.set_persistent("siem:cursor:audit:all", r#"{"id":7}"#)
+            .await
+            .unwrap();
+        let row = KvEntity::find_by_id("siem:cursor:audit:all")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.kv_value, r#"{"id":7}"#);
+        assert!(row.expire_at.is_none());
         let _ = std::fs::remove_file(path);
     }
 

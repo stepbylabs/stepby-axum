@@ -299,6 +299,15 @@ pub trait SharedStore: Send + Sync {
     /// 写入并带 TTL（S3 cache-aside 通用 SETEX；S2 短期态写入）
     async fn set_ex(&self, key: &str, val: &str, ttl_secs: u64) -> Result<(), StoreError>;
 
+    /// 写入**不带过期时间**的持久键（b672：SIEM 导出游标）。
+    ///
+    /// 为什么不复用 [`SharedStore::set_ex`]：游标一旦过期会回到"无游标"状态——
+    /// `initial_position=tail` 会把停摆期间的全部事件静默跳过（合规导出漏行），
+    /// 长 TTL 只是把事故推迟。local 档写 `sys_shared_kv.expire_at = NULL`
+    /// （读/抢锁路径已排除 `expire_at IS NULL` 的永久行），redis 档走裸 `SET`。
+    /// 调用方仍需幂等：失败重试/重启后重复导出由事件 `eventId` 去重。
+    async fn set_persistent(&self, key: &str, val: &str) -> Result<(), StoreError>;
+
     /// 原子抢占（SET NX EX；幂等槽位/互提醒窗）。返回 true = 抢占成功（首次）。
     async fn set_nx_ex(&self, key: &str, val: &str, ttl_secs: u64) -> Result<bool, StoreError>;
 

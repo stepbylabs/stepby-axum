@@ -39,6 +39,7 @@ pub mod recycle_service;
 pub mod report_dataset_service;
 pub mod scim_group_service;
 pub mod scim_service;
+pub mod siem_export_service;
 pub mod sms_provider;
 pub mod sso_service;
 pub mod sys_alert_service;

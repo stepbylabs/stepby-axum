@@ -166,6 +166,13 @@ mod text_length_unit_guard_lock {
         ),
         (
             "src/config/settings.rs",
+            "token",
+            1,
+            Unit::Bytes,
+            "RFC5424 APP-NAME/HOSTNAME 头 token 限定 ASCII 字母数字与 `.` `-` `_`（防头注入/空白），协议字节上限且 ASCII 下字节==字符",
+        ),
+        (
+            "src/config/settings.rs",
             "key",
             1,
             Unit::Bytes,
