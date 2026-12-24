@@ -35,6 +35,10 @@ async fn create_custom_report(ctx: &TestContext, code: &str, name: &str) -> i64 
 /// 报表定义全链路：空列表 → 新增 → 列表 → 详情 → 修改 → 预览 → 启停 → 删除 + 参数校验。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_report_chain() {
+    // b677：与其它真实进入 report:snapshot 闸的测试串行（2 permits，>2 并发会偶发 429）
+    let _snapshot_guard = crate::common::resource_gate::REPORT_SNAPSHOT_TEST_LOCK
+        .lock()
+        .await;
     let ctx = TestContext::new().await;
 
     // 1. 初始列表应为空（无种子报表定义）
@@ -223,6 +227,9 @@ async fn test_report_chain() {
 /// 报表订阅全链路：创建父报表 → 新增订阅 → 列表 → 详情 → 修改 → 启停 → 手动推送 → 删除 + 参数校验。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_report_sub_chain() {
+    let _snapshot_guard = crate::common::resource_gate::REPORT_SNAPSHOT_TEST_LOCK
+        .lock()
+        .await;
     let ctx = TestContext::new().await;
 
     // G-16：站内信改走 SysMsgService::send 统一投递内核——前置 seed report_push
@@ -507,6 +514,9 @@ async fn test_report_sub_recipients_are_tenant_scoped() {
     use axum::http::Method;
     use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 
+    let _snapshot_guard = crate::common::resource_gate::REPORT_SNAPSHOT_TEST_LOCK
+        .lock()
+        .await;
     const TID_A: i64 = 9010;
     const TID_B: i64 = 9020;
     const UID_A: i64 = 9301;
@@ -670,6 +680,9 @@ async fn test_report_sub_recipients_are_tenant_scoped() {
 async fn test_subscription_all_delivery_failed_does_not_advance_last_run_time() {
     use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 
+    let _snapshot_guard = crate::common::resource_gate::REPORT_SNAPSHOT_TEST_LOCK
+        .lock()
+        .await;
     const SUB_ID: i64 = 95_001;
     const UID: i64 = 95_002;
 
@@ -796,5 +809,206 @@ async fn test_subscription_all_delivery_failed_does_not_advance_last_run_time() 
     assert!(
         after_ok.last_run_time.is_some(),
         "成功执行后必须写入 last_run_time"
+    );
+}
+
+/// b677：站内信平台模板 `report_push` 缺失/停用属于配置错误，不得被当成
+/// "没有尝试"而返回成功并推进 `last_run_time`（否则调度器不再补发、收件人永久漏收）。
+///
+/// 真实链路取证：
+/// ① 无 `report_push` 模板时手动触发 ⇒ 非 200、错误文案点名 report_push、
+///    `last_run_time` 保持 NULL、零发送日志；
+/// ② 创建并启用模板后同一订阅 ⇒ 200 且 `siteMsgs=1`、`last_run_time` 写入（证明判据
+///    不是"任何情况都拒绝"）；
+/// ③ 停用模板并把 `last_run_time` 重置为 NULL 再触发 ⇒ 仍非 200 且不推进时间；
+/// ④ 重新启用模板再触发 ⇒ 恢复正常，证明配置修复后下个周期可补发。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_subscription_site_template_missing_fails_closed_and_recovers() {
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
+
+    let _snapshot_guard = crate::common::resource_gate::REPORT_SNAPSHOT_TEST_LOCK
+        .lock()
+        .await;
+    const SUB_ID: i64 = 95_101;
+    const UID: i64 = 95_102;
+    let ctx = TestContext::new().await;
+    let db = &ctx.state.db;
+
+    // 集成测试库默认不跑平台模板 seed；仍显式清理一次，避免用例依赖执行顺序
+    crate::entity::sys_msg_template::Entity::delete_many()
+        .filter(crate::entity::sys_msg_template::Column::TemplateCode.eq("report_push"))
+        .exec(db)
+        .await
+        .expect("清理 report_push 模板失败");
+
+    let report_id = create_custom_report(&ctx, "it_rpt_tplmiss", "it_rpt_tplmiss_name").await;
+
+    crate::entity::sys_user::ActiveModel {
+        user_id: Set(UID),
+        user_name: Set(format!("it_rpt_tplmiss_{UID}")),
+        nick_name: Set("IT-RPT-TPLMISS".to_string()),
+        tenant_id: Set(0),
+        status: Set(Some("0".to_string())),
+        del_flag: Set(Some("0".to_string())),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("插入接收人失败");
+
+    crate::entity::sys_report_sub::ActiveModel {
+        sub_id: Set(SUB_ID),
+        tenant_id: Set(0),
+        report_id: Set(report_id),
+        sub_name: Set("it_rpt_tplmiss_sub".to_string()),
+        cron: Set("0 0 3 1 1 *".to_string()),
+        push_email: Set("0".to_string()),
+        receive_email: Set(None),
+        push_sys_msg: Set("1".to_string()),
+        receive_user_ids: Set(Some(UID.to_string())),
+        status: Set("0".to_string()),
+        last_run_time: Set(None),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("插入订阅失败");
+
+    // ① 模板缺失：必须失败且不推进执行时间、不产生发送日志
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            &format!("/system/report/sub/{}/run", SUB_ID),
+            Some(serde_json::json!({})),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "模板缺失应返回 400（可归因配置错误），实际: {v}"
+    );
+    assert_ne!(v["code"], 200, "模板缺失不得返回业务成功码，实际: {v}");
+    assert!(
+        v["msg"].as_str().unwrap_or("").contains("report_push"),
+        "错误文案必须点名缺失的模板 report_push，实际: {v}"
+    );
+    let sub_after_missing = crate::entity::sys_report_sub::Entity::find_by_id(SUB_ID)
+        .one(db)
+        .await
+        .unwrap()
+        .expect("订阅必须仍在");
+    assert!(
+        sub_after_missing.last_run_time.is_none(),
+        "模板缺失不得推进 last_run_time，实际: {:?}",
+        sub_after_missing.last_run_time
+    );
+    let logs_after_missing = crate::entity::sys_msg_send_log::Entity::find()
+        .filter(crate::entity::sys_msg_send_log::Column::ToAddr.eq(UID.to_string()))
+        .count(db)
+        .await
+        .unwrap();
+    assert_eq!(
+        logs_after_missing, 0,
+        "模板缺失时不应产生任何发送日志（无假装投递）"
+    );
+
+    // ② 创建并启用模板 ⇒ 同一订阅正常投递并推进 last_run_time
+    let v = ctx
+        .post_json(
+            "/system/msg/template",
+            serde_json::json!({
+                "templateName": "it_rpt_tplmiss 模板",
+                "templateCode": "report_push",
+                "channelCode": "site",
+                "templateSubject": "报表推送：{{report_name}}",
+                "templateContent": "{{content}}",
+                "status": "0"
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    let v = ctx
+        .post_json(
+            &format!("/system/report/sub/{}/run", SUB_ID),
+            serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(
+        v["data"]["siteMsgs"].as_i64(),
+        Some(1),
+        "模板恢复后必须正常投 1 封，实际: {v}"
+    );
+    let sub_after_ok = crate::entity::sys_report_sub::Entity::find_by_id(SUB_ID)
+        .one(db)
+        .await
+        .unwrap()
+        .expect("订阅必须仍在");
+    assert!(
+        sub_after_ok.last_run_time.is_some(),
+        "成功执行后必须写入 last_run_time"
+    );
+
+    // ③ 停用模板并把 last_run_time 重置为 NULL ⇒ 仍须 fail-closed
+    let template = crate::entity::sys_msg_template::Entity::find()
+        .filter(crate::entity::sys_msg_template::Column::TemplateCode.eq("report_push"))
+        .one(db)
+        .await
+        .unwrap()
+        .expect("上一步创建的 report_push 模板应存在");
+    let template_id = template.template_id;
+    let mut tpl_am: crate::entity::sys_msg_template::ActiveModel = template.into();
+    tpl_am.status = Set(Some("1".to_string()));
+    tpl_am.update(db).await.expect("停用 report_push 模板失败");
+
+    let mut sub_am: crate::entity::sys_report_sub::ActiveModel = sub_after_ok.into();
+    sub_am.last_run_time = Set(None);
+    sub_am.update(db).await.expect("重置 last_run_time 失败");
+
+    let (status, v) = ctx
+        .send_raw(ctx.request(
+            Method::POST,
+            &format!("/system/report/sub/{}/run", SUB_ID),
+            Some(serde_json::json!({})),
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "模板停用应返回 400（可归因配置错误），实际: {v}"
+    );
+    assert!(
+        v["msg"].as_str().unwrap_or("").contains("report_push"),
+        "错误文案必须点名停用的模板 report_push，实际: {v}"
+    );
+    let sub_after_disabled = crate::entity::sys_report_sub::Entity::find_by_id(SUB_ID)
+        .one(db)
+        .await
+        .unwrap()
+        .expect("订阅必须仍在");
+    assert!(
+        sub_after_disabled.last_run_time.is_none(),
+        "模板停用不得推进 last_run_time，实际: {:?}",
+        sub_after_disabled.last_run_time
+    );
+
+    // ④ 重新启用模板 ⇒ 恢复投递
+    let template = crate::entity::sys_msg_template::Entity::find_by_id(template_id)
+        .one(db)
+        .await
+        .unwrap()
+        .expect("模板必须仍在");
+    let mut tpl_am: crate::entity::sys_msg_template::ActiveModel = template.into();
+    tpl_am.status = Set(Some("0".to_string()));
+    tpl_am.update(db).await.expect("启用 report_push 模板失败");
+    let v = ctx
+        .post_json(
+            &format!("/system/report/sub/{}/run", SUB_ID),
+            serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(
+        v["data"]["siteMsgs"].as_i64(),
+        Some(1),
+        "模板重新启用后必须恢复投递，实际: {v}"
     );
 }

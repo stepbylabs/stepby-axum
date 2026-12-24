@@ -482,6 +482,16 @@ fn rejected(entry: HeavyEntry) -> AppError {
 /// **真实业务链路**（`sys_backup.rs` 真跑 `POST /system/backup`），测试占住许可会让那条
 /// 链路偶发 429，即"门禁绿红由并行时序决定"（AGENTS 前言 ㉒ 那一族）。因此下面那组
 /// 单元测试一律用**局部** `Semaphore` 证形状，不去动全局闸。
+///
+/// b677：`ReportSnapshot` 实际有多条集成测试真实经过（`sys_report` 集成测试的预览与订阅立即执行、
+/// `resource_gate` 的满闸用例）；`sys_report_service` 的 b656 用例直连 service 不经过 HTTP 闸，
+/// 作为防御性未来接线也一并持锁。这些测试并行运行时 2 permits 会被三个以上并发请求同时索取，
+/// 正常业务断言会偶发 429。统一用本锁把**所有会进入该闸的测试（以及防御性同族用例）**串行化——
+/// 只约束测试时序，不改生产 permits、不放松业务断言。
+#[cfg(test)]
+pub(crate) static REPORT_SNAPSHOT_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
 pub fn available_permits(entry: HeavyEntry) -> usize {
     entry.available()
 }

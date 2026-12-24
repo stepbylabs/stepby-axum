@@ -1867,6 +1867,70 @@ impl SysReportService {
         // 下一个 cron 周期到来前不会再重试。
         let mut delivery_attempts = 0u64;
 
+        // b677：站内信模板 / 接收人解析必须在**任何投递动作之前**完成（fail-closed 收敛）。
+        //
+        // 旧实现把模板预检放在邮件投递之后，且 `Ok(None)`（模板缺失或停用）与 `Err`
+        // （模板查询失败）都只打 WARN、不计 attempts ⇒ 只配站内信的订阅会 0 投递却返回
+        // 成功并推进 last_run_time（调度器不再补发）；只配邮件且模板查询失败的订阅在邮件
+        // 已经发出后才发现错误，若上抛则重试会重复发邮件。收敛后的语义与
+        // `sys_alert_service::notify`、Alertmanager 入站、导出订阅通知同一判据：
+        // - 接收人解析失败 / 模板查询失败（基础设施或脏数据）⇒ 直接失败，零投递、不推进时间；
+        // - 模板缺失或停用（配置错误）⇒ 每个待投递接收人计一次失败尝试，全部失败时返回
+        //   可归因错误且不推进 last_run_time；配置恢复后下个周期仍会到期并补发；
+        // - 接收人在本租户内全部失效（deliverable 为空）仍按 b98"收件人为空"语义算完成。
+        let mut site_recipients: Option<Vec<i64>> = None;
+        let mut site_template_missing_recipients = 0u64;
+        let params_tpl = std::collections::HashMap::from([
+            ("report_name".to_string(), report.report_name.clone()),
+            ("report_code".to_string(), report.report_code.clone()),
+            ("content".to_string(), text_body.clone()),
+        ]);
+        if sub.push_sys_msg == "1" {
+            let user_ids = sub
+                .receive_user_ids
+                .as_deref()
+                .map(parse_id_list::<i64>)
+                .transpose()?
+                .unwrap_or_default();
+            // 投递侧再收敛一次（与写侧共用 `partition_recipients`）：订阅落库后用户可能已被
+            // 删除或迁租，存量 `receive_user_ids` 不得继续把本报表内容投进别租的收件箱。
+            // 剔出的必须留痕——静默少发会让"为什么没收到"变成不可复盘的问题。
+            let (deliverable, dropped) = if user_ids.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                let owned = self
+                    .user_repo
+                    .find_tenant_ids_by_user_ids(&user_ids)
+                    .await?;
+                Self::partition_recipients(&user_ids, &owned, sub.tenant_id)
+            };
+            if !dropped.is_empty() {
+                tracing::warn!(
+                    "报表订阅站内信接收人已不在本租户范围（或已删除），跳过投递 sub_id={}, tenant_id={}, users={:?}",
+                    sub.sub_id,
+                    sub.tenant_id,
+                    dropped
+                );
+            }
+            if !deliverable.is_empty() {
+                match self
+                    .msg_service
+                    .render_template_by_code("report_push", &params_tpl)
+                    .await?
+                {
+                    Some(_) => site_recipients = Some(deliverable),
+                    None => {
+                        site_template_missing_recipients = deliverable.len() as u64;
+                        tracing::warn!(
+                            "报表订阅站内信推送失败：平台模板 report_push 缺失或已停用（sub_id={}，待投递接收人 {} 人）",
+                            sub.sub_id,
+                            deliverable.len()
+                        );
+                    }
+                }
+            }
+        }
+
         // 邮件推送：逐封发送。
         // b232-B1：此前直接调 `send_text`——MailerService 未启用时它走 `send_gate()` 的
         // Off 分支返回 `Ok(())` no-op，被本处计成 `emails_sent += 1`，于是"全部失败不推进
@@ -1907,94 +1971,49 @@ impl SysReportService {
 
         // 站内信推送（G-16：改走 SysMsgService::send 统一投递内核——模板渲染 + site
         // 渠道 dispatch（尊重用户消息偏好/免打扰）+ 发送记录落库 + 失败进重试链）。
-        // 此前直插 sys_msg_send_log 且 max_retry_count=0，绕过了重试与偏好语义。
-        if sub.push_sys_msg == "1" {
-            let user_ids = sub
-                .receive_user_ids
-                .as_deref()
-                .map(parse_id_list::<i64>)
-                .transpose()?
-                .unwrap_or_default();
-            // 投递侧再收敛一次（与写侧共用 `partition_recipients`）：订阅落库后用户可能已被
-            // 删除或迁租，存量 `receive_user_ids` 不得继续把本报表内容投进别租的收件箱。
-            // 剔出的必须留痕——静默少发会让"为什么没收到"变成不可复盘的问题。
-            let (deliverable, dropped) = if user_ids.is_empty() {
-                (Vec::new(), Vec::new())
-            } else {
-                let owned = self
-                    .user_repo
-                    .find_tenant_ids_by_user_ids(&user_ids)
-                    .await?;
-                Self::partition_recipients(&user_ids, &owned, sub.tenant_id)
-            };
-            if !dropped.is_empty() {
-                tracing::warn!(
-                    "报表订阅站内信接收人已不在本租户范围（或已删除），跳过投递 sub_id={}, tenant_id={}, users={:?}",
-                    sub.sub_id,
-                    sub.tenant_id,
-                    dropped
-                );
-            }
-            let user_ids = deliverable;
-            // 模板可用性预检：缺失/停用只 warn 一次，避免逐用户刷屏（send 侧 404 语义不变）
-            let params_tpl = std::collections::HashMap::from([
-                ("report_name".to_string(), report.report_name.clone()),
-                ("report_code".to_string(), report.report_code.clone()),
-                ("content".to_string(), text_body.clone()),
-            ]);
-            match self
-                .msg_service
-                .render_template_by_code("report_push", &params_tpl)
-                .await
-            {
-                Ok(Some(_)) => {
-                    for uid in user_ids {
-                        let dto = crate::service::sys_msg_service::SendDto {
-                            template_code: "report_push".to_string(),
-                            channel_code: Some("site".to_string()),
-                            to_addr: uid.to_string(),
-                            params: params_tpl.clone(),
-                        };
-                        // 对齐 flow 站内提醒范式：operator="system"、operator_tid=0（平台触发）
-                        delivery_attempts += 1;
-                        match self.msg_service.send(dto, "system", 0).await {
-                            Ok(log) => {
-                                // "0"=投递成功 / "2"=待重试（已受理，重试链兜底）均计数；
-                                // "1"=重试耗尽失败不计数
-                                if log.status.as_deref() != Some("1") {
-                                    site_msgs += 1;
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    "报表订阅站内信推送失败 sub_id={}, to={}: {}",
-                                    sub.sub_id,
-                                    uid,
-                                    e.message
-                                );
-                            }
+        // b677：模板可用性与接收人收敛已在上方、邮件投递之前完成——此处只消费预检结果。
+        if let Some(user_ids) = site_recipients {
+            for uid in user_ids {
+                let dto = crate::service::sys_msg_service::SendDto {
+                    template_code: "report_push".to_string(),
+                    channel_code: Some("site".to_string()),
+                    to_addr: uid.to_string(),
+                    params: params_tpl.clone(),
+                };
+                // 对齐 flow 站内提醒范式：operator="system"、operator_tid=0（平台触发）
+                delivery_attempts += 1;
+                match self.msg_service.send(dto, "system", 0).await {
+                    Ok(log) => {
+                        // "0"=投递成功 / "2"=待重试（已受理，重试链兜底）均计数；
+                        // "1"=重试耗尽失败不计数
+                        if log.status.as_deref() != Some("1") {
+                            site_msgs += 1;
                         }
                     }
-                }
-                Ok(None) => {
-                    tracing::warn!(
-                        "报表订阅站内信推送跳过：平台模板 report_push 缺失或已停用（sub_id={}）",
-                        sub.sub_id
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "报表订阅站内信推送跳过：模板查询失败（sub_id={}）: {}",
-                        sub.sub_id,
-                        e.message
-                    );
+                    Err(e) => {
+                        tracing::warn!(
+                            "报表订阅站内信推送失败 sub_id={}, to={}: {}",
+                            sub.sub_id,
+                            uid,
+                            e.message
+                        );
+                    }
                 }
             }
         }
+        // 模板缺失/停用不是"没有尝试"：按待投递接收人数计入失败尝试，
+        // 使下方"全部失败"判定生效（旧实现此处 attempts=0 ⇒ 0 投递却推进 last_run_time）。
+        delivery_attempts += site_template_missing_recipients;
 
         // 全部尝试都失败 ⇒ 本轮不算"已执行"：不推进 last_run_time（否则调度器
         // 下一个 cron 周期到来前不会再重试，一封没发出去却记成成功）。
         if delivery_attempts > 0 && emails_sent + site_msgs == 0 {
+            if site_template_missing_recipients > 0 {
+                return Err(ServiceError::bad_request(&crate::tr!(
+                    "error.report_sub.push_template_missing",
+                    recipients = site_template_missing_recipients
+                )));
+            }
             return Err(ServiceError::internal(&crate::tr!(
                 "error.report_sub.push_all_failed",
                 attempts = delivery_attempts
@@ -3291,6 +3310,11 @@ mod tests {
     #[tokio::test]
     async fn b656_report_subscription_gate_skips_non_active_and_keeps_active_running() {
         use sea_orm::ConnectionTrait;
+        // b677：本用例直连 service（不经过 HTTP handler 的 report:snapshot 闸），仍持有同一把
+        // 报表快照测试串行锁，避免未来改走 HTTP 入口后与其它同闸测试并发回流
+        let _snapshot_guard = crate::common::resource_gate::REPORT_SNAPSHOT_TEST_LOCK
+            .lock()
+            .await;
         let db = crate::repository::test_support::migrated_db()
             .await
             .expect("迁移后的临时库");

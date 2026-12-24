@@ -698,6 +698,7 @@ error:
     user_ids_invalid: Invalid target user IDs
     user_ids_foreign: Target users must be existing, non-deleted users within this tenant (site-message recipients are resolved in the subscription's own tenant)
     push_all_failed: "Report subscription delivery failed for every attempt (%{attempts} attempts, 0 succeeded): last-run time was not advanced and the next cycle will retry"
+    push_template_missing: "Report subscription site-message delivery failed: platform template report_push is missing or disabled (%{recipients} recipients); last-run time was not advanced, restore the template and retry"
   web_hook:
     id_invalid: Invalid webhook ID
     not_found: Webhook configuration does not exist

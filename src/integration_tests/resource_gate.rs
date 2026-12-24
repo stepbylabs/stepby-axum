@@ -146,11 +146,15 @@ async fn export_route_is_not_broken_by_the_precheck_layer() {
     );
 }
 
-/// 第二个入口的端到端形状：证明扩员不是只改了枚举（`ReportSnapshot` 无任何测试占用，
-/// 因此可以安全地把两路许可全部占住）。释放后同一个请求必须穿过闸门落到业务层
-/// （报表不存在 ⇒ 400/404 都算诚实结局），而不是恢复成 200。
+/// 第二个入口的端到端形状：证明扩员不是只改了枚举（所有会真实进入 `report:snapshot`
+/// 闸的测试共用 `REPORT_SNAPSHOT_TEST_LOCK` 串行化，因此本用例可以安全地把两路许可全部
+/// 占住）。释放后同一个请求必须穿过闸门落到业务层（报表不存在 ⇒ 400/404 都算诚实结局），
+/// 而不是恢复成 200。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn report_preview_rejects_when_gate_is_full_then_reaches_business_layer() {
+    let _snapshot_guard = crate::common::resource_gate::REPORT_SNAPSHOT_TEST_LOCK
+        .lock()
+        .await;
     let ctx = TestContext::new().await;
     let entry = HeavyEntry::ReportSnapshot;
     let uri = "/system/report/999999/preview";

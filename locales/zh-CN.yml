@@ -697,6 +697,7 @@ error:
     user_ids_invalid: 目标用户 ID 不合法
     user_ids_foreign: 目标用户不存在、已删除或不属于本租户（站内信接收人必须是本租户的在用用户）
     push_all_failed: "报表订阅推送全部失败（尝试 %{attempts} 次、成功 0 次）：未推进上次执行时间，将在下个周期重试"
+    push_template_missing: "报表订阅站内信推送失败：平台模板 report_push 缺失或已停用（待投递 %{recipients} 人）；未推进上次执行时间，请恢复模板后重试"
   web_hook:
     id_invalid: 回调 ID 不合法
     not_found: 回调配置不存在
