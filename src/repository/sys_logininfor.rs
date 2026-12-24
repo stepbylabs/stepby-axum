@@ -171,35 +171,61 @@ impl SysLogininforRepository {
             .await
     }
 
-    /// 查询某用户名**最近一次成功登录**的归属地（`[risk_control].login_geo_alert` 集成点用）。
+    /// 查询某用户名**最近一次成功登录**的完整日志行（`[risk_control]` 风险评分与异地告警共用）。
     ///
-    /// 语义：`status = "0"`（登录成功）按 `login_time` 倒序取 **1 条**，只返回 `login_location`。
-    /// 返回 `None` 表示"无可比对的上一跳"（首次成功登录 / 归属地为空）。
-    ///
-    /// 多租户：`tenant_scope = Some(tid)` → 仅在本租户内比对。**调用方必须传租户**
-    /// （同一用户名可能存在于不同租户，跨租户比对既会误报也是跨租户信息泄漏）。
-    ///
-    /// 调用时机：必须在写入**本次**登录日志**之前**调用，否则"最近一次"会命中本次记录。
-    /// 仅在档位 `alert` 时被调用 ⇒ 关闭态零查询（默认 = 现状）。
-    pub async fn find_latest_success_location(
+    /// 语义：`status = "0"` 按 `login_time DESC, info_id DESC` 取 1 条；`tenant_scope` 必须传调用者
+    /// 所在租户（避免跨租户误报/信息泄漏）。调用时机必须在写入本次成功日志之前。
+    pub async fn find_latest_success(
         &self,
         user_name: &str,
         tenant_scope: Option<i64>,
-    ) -> Result<Option<String>, DbErr> {
+    ) -> Result<Option<Model>, DbErr> {
         let mut query = SysLogininfor::find()
             .filter(Column::Status.eq("0"))
             .filter(Column::UserName.eq(user_name));
         if let Some(t) = tenant_scope {
             query = query.filter(Column::TenantId.eq(t));
         }
-        let row = query
+        query
             .order_by_desc(Column::LoginTime)
             .order_by_desc(Column::InfoId)
             .one(self.base.db())
-            .await?;
-        Ok(row
+            .await
+    }
+
+    /// 查询某用户名**最近一次成功登录**的归属地（`[risk_control].login_geo_alert` 集成点用）。
+    ///
+    /// 复用 [`Self::find_latest_success`] 的同一查询口径；返回 `None` 表示"无可比对的上一跳"
+    /// （首次成功登录 / 归属地为空）。
+    pub async fn find_latest_success_location(
+        &self,
+        user_name: &str,
+        tenant_scope: Option<i64>,
+    ) -> Result<Option<String>, DbErr> {
+        Ok(self
+            .find_latest_success(user_name, tenant_scope)
+            .await?
             .and_then(|m| m.login_location)
             .filter(|s| !s.trim().is_empty()))
+    }
+
+    /// 统计某用户名在 `since` 之后（含）的失败登录次数（`[risk_control].login_risk_mode` 用）。
+    ///
+    /// 只统计 `status = "1"` 的失败日志；`tenant_scope` 与成功登录查询保持同一租户隔离口径。
+    pub async fn count_failures_since(
+        &self,
+        user_name: &str,
+        tenant_scope: Option<i64>,
+        since: NaiveDateTime,
+    ) -> Result<u64, DbErr> {
+        let mut query = SysLogininfor::find()
+            .filter(Column::Status.eq("1"))
+            .filter(Column::UserName.eq(user_name))
+            .filter(Column::LoginTime.gte(since));
+        if let Some(t) = tenant_scope {
+            query = query.filter(Column::TenantId.eq(t));
+        }
+        query.count(self.base.db()).await
     }
 
     /// 批量删除登录日志（物理删除）

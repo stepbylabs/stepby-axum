@@ -85,6 +85,7 @@ error:
     unavailable: File security scanning service is unavailable, please try again later
   auth:
     ua_blocked: This login client signature is not allowed; please sign in with a browser
+    risk_step_up_required: This login environment is high-risk; please complete two-factor authentication (TOTP) before signing in
     ip_blacklisted: Login is not allowed from this network environment
     captcha_expired: Captcha expired or does not exist
     captcha_wrong: Incorrect captcha
@@ -1065,6 +1066,8 @@ log:
     ua_blocked: Login client signature rejected by risk-control policy
     ip_blacklisted: Login source IP hit the blacklist (sys.login.blackIPList)
     geo_alert: "Impossible-travel alert: region changed from %{prev} to %{now}"
+    risk_prefix: "Login risk score matched: "
+    risk_step_up_required: High-risk login rejected because TOTP is not enabled; two-factor authentication required
     tenant_disabled: Tenant has been disabled
     tenant_grace: Tenant has expired (read-only during grace period)
     unlock_failed: Screen unlock failed (wrong password)

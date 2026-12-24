@@ -1371,6 +1371,64 @@ impl LoginGeoAlertMode {
     }
 }
 
+/// 登录面「风险自适应」处置档位字面量（顺序：默认项在前 ⇒ "默认为现状"）
+pub const LOGIN_RISK_MODES: &[&str] = &["off", "monitor", "enforce"];
+
+/// 登录风险评分的阈值下限/上限（0 分会命中一切登录，100 分要求全部信号叠加；均无运维意义）
+pub const LOGIN_RISK_THRESHOLD_MIN: i64 = 1;
+pub const LOGIN_RISK_THRESHOLD_MAX: i64 = 100;
+
+/// 失败计数回看窗口下限/上限（分钟）
+pub const LOGIN_RISK_WINDOW_MINUTES_MIN: i64 = 1;
+pub const LOGIN_RISK_WINDOW_MINUTES_MAX: i64 = 1440;
+
+/// 登录面「风险自适应」处置档位。
+///
+/// 风险评分由 [`crate::common::risk_control::login_risk_assessment`] 纯内核计算（近期失败、
+/// IP/浏览器/OS 变化、异地、异常时段），本档位只决定处置方式：
+/// - `off`（默认 = 现状）：不查历史、不评分、零行为变化；
+/// - `monitor`：达到阈值时打 WARN + 把评分与因子写入本次成功登录日志 `msg`，**不拦截**；
+/// - `enforce`：达到阈值时，**仅密码单因素链路**在用户未通过 TOTP 的情况下拒绝登录
+///   （403 + 失败登录日志）；已启用 TOTP 的用户正常通过，Passkey/OAuth 本身已是强多因素也放行。
+///   开启 `enforce` 前应先让需要登录的用户完成 TOTP 绑定，否则高风险环境下的纯密码登录会被拒绝。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoginRiskMode {
+    /// **默认 = 现状**：不评分、不查历史登录。
+    #[default]
+    Off,
+    /// 仅评分与审计留痕，不改变登录结果。
+    Monitor,
+    /// 高风险密码单因素登录要求 TOTP 二次验证（未启用 TOTP ⇒ 拒绝）。
+    Enforce,
+}
+
+impl LoginRiskMode {
+    /// 解析配置串（大小写无关、两端 trim）；未登记取值一律回落 [`Self::Off`] 并打 WARN。
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "monitor" => Self::Monitor,
+            "enforce" => Self::Enforce,
+            "off" => Self::Off,
+            other => {
+                tracing::warn!(
+                    value = %other,
+                    allowed = ?LOGIN_RISK_MODES,
+                    "配置 [risk_control].login_risk_mode 取值非法，已回落 off（= 现状：不评分）"
+                );
+                Self::Off
+            }
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Monitor => "monitor",
+            Self::Enforce => "enforce",
+        }
+    }
+}
+
 /// 内置的「工具型 UA」特征清单（仅当使用者未自定义 `login_ua_blocklist` 时生效）。
 ///
 /// 只收录**明显不是浏览器**的命令行/抓取工具标识；刻意**不含** `node` / `axios` / `okhttp` 等
@@ -1391,7 +1449,7 @@ pub const DEFAULT_UA_BLOCKLIST: &[&str] = &[
 ///
 /// # 关闭态 = 现状
 ///
-/// 两个档位默认均为 `off` ⇒ 不读取 UA 判定、不查历史登录、**不产生额外审计行**，
+/// 三个档位默认均为 `off` ⇒ 不读取 UA 判定、不查历史登录、不评分、**不产生额外审计行**，
 /// 与改造前逐字节等价。开启后才产生对应行为（可选集成点）。
 #[derive(Clone, Debug, Deserialize)]
 pub struct RiskControlConfig {
@@ -1405,6 +1463,15 @@ pub struct RiskControlConfig {
     /// 登录面异地告警（`off` | `alert`），默认 `off`。
     #[serde(default = "default_login_geo_alert")]
     pub login_geo_alert: String,
+    /// 登录面风险自适应处置（`off` | `monitor` | `enforce`），默认 `off`。
+    #[serde(default = "default_login_risk_mode")]
+    pub login_risk_mode: String,
+    /// 风险评分阈值（1..=100），默认 `50`；超出范围按端点钳制。
+    #[serde(default = "default_login_risk_threshold")]
+    pub login_risk_threshold: i64,
+    /// 近期登录失败回看窗口（分钟，1..=1440），默认 `30`；超出范围按端点钳制。
+    #[serde(default = "default_login_risk_window_minutes")]
+    pub login_risk_window_minutes: i64,
 }
 
 impl Default for RiskControlConfig {
@@ -1413,6 +1480,9 @@ impl Default for RiskControlConfig {
             login_ua_filter: default_login_ua_filter(),
             login_ua_blocklist: Vec::new(),
             login_geo_alert: default_login_geo_alert(),
+            login_risk_mode: default_login_risk_mode(),
+            login_risk_threshold: default_login_risk_threshold(),
+            login_risk_window_minutes: default_login_risk_window_minutes(),
         }
     }
 }
@@ -1424,6 +1494,22 @@ impl RiskControlConfig {
 
     pub fn geo_alert(&self) -> LoginGeoAlertMode {
         LoginGeoAlertMode::parse(&self.login_geo_alert)
+    }
+
+    pub fn risk_mode(&self) -> LoginRiskMode {
+        LoginRiskMode::parse(&self.login_risk_mode)
+    }
+
+    /// 生效阈值（钳制到 1..=100，避免配置 0 时所有登录都触发风控）。
+    pub fn risk_threshold(&self) -> u8 {
+        self.login_risk_threshold
+            .clamp(LOGIN_RISK_THRESHOLD_MIN, LOGIN_RISK_THRESHOLD_MAX) as u8
+    }
+
+    /// 生效回看窗口（分钟，钳制到 1..=1440）。
+    pub fn risk_window_minutes(&self) -> i64 {
+        self.login_risk_window_minutes
+            .clamp(LOGIN_RISK_WINDOW_MINUTES_MIN, LOGIN_RISK_WINDOW_MINUTES_MAX)
     }
 
     /// 生效的 UA 特征清单（已小写化；配置为空 ⇒ 内置默认清单）。
@@ -1450,6 +1536,18 @@ fn default_login_ua_filter() -> String {
 
 fn default_login_geo_alert() -> String {
     LoginGeoAlertMode::default().as_str().to_string()
+}
+
+fn default_login_risk_mode() -> String {
+    LoginRiskMode::default().as_str().to_string()
+}
+
+fn default_login_risk_threshold() -> i64 {
+    50
+}
+
+fn default_login_risk_window_minutes() -> i64 {
+    30
 }
 
 // ==================== 上传文件病毒扫描集成点（[upload_scan]） ====================

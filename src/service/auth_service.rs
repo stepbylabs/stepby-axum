@@ -640,15 +640,29 @@ impl AuthService {
         // 5.5 TOTP 多因子校验（P0-4 登录链路集成）
         // 用户启用 TOTP 后必须提供有效验证码；未提供/错误返回业务码 1003，
         // 前端据此进入 TOTP 输入步骤二次提交。
-        self.verify_totp_if_enabled(store, &ctx, &user, dto.totp_code.as_deref())
+        let totp_verified = self
+            .verify_totp_if_enabled(store, &ctx, &user, dto.totp_code.as_deref())
+            .await?;
+
+        // 风控集成点（`[risk_control].login_risk_mode`，默认 `off` ⇒ 不查库、零行为变更）：
+        // 必须在 finalize_login 写入本次成功日志之前评估（历史基线取"上一跳"）。
+        // 高风险密码单因素且未通过 TOTP ⇒ enforce 档直接拒绝，不签发 token。
+        let risk_note = self
+            .enforce_login_risk(
+                &ctx,
+                &user,
+                crate::common::risk_control::LoginRiskPath::Password,
+                totp_verified,
+            )
             .await?;
 
         // 风控集成点（`[risk_control].login_geo_alert`，默认 `off` ⇒ 不查库、零行为变更）：
         // 必须在 finalize_login 写入本次成功日志**之前**取"上一跳"，否则会读到本次记录。
         let geo_note = self.evaluate_login_geo(&ctx, user.tenant_id).await;
+        let audit_note = combine_login_notes(geo_note, risk_note);
 
         // 6. JWT 签发 + 登录日志（成功）+ 在线映射 + 更新登录信息 + 清除失败计数
-        self.finalize_login(&user, store, jwt_config, &ctx, geo_note)
+        self.finalize_login(&user, store, jwt_config, &ctx, audit_note)
             .await
     }
 
@@ -790,6 +804,149 @@ impl AuthService {
         Some(crate::tr!("log.auth.geo_alert", prev = prev, now = now).to_string())
     }
 
+    /// 风控集成点：登录风险评分与自适应处置（`[risk_control].login_risk_mode`）。
+    ///
+    /// 关闭态（默认 `off`）**不查库、不评分、零行为变更**。开启后从本租户登录日志提取证据：
+    /// 回看窗口内失败次数、与最近一次成功登录相比的 IP/浏览器/OS/粗粒度归属地变化、异常时段。
+    /// 评分与处置策略分别由 [`crate::common::risk_control::login_risk_assessment`] /
+    /// [`crate::common::risk_control::login_risk_action`] 纯函数给出，本方法只负责取数与落地：
+    /// - 未达阈值 / `off` ⇒ `Ok(None)`；
+    /// - `monitor` 或强认证入口达到阈值 ⇒ 打 WARN，返回风险说明供成功登录日志留痕；
+    /// - `enforce` 下密码单因素且未通过 TOTP 达到阈值 ⇒ 写失败登录日志并返回 403。
+    ///
+    /// 历史查询失败按"不评分"降级并打 WARN（与异地告警同一可用性口径：登录日志是补充防线，
+    /// 不应因审计表抖动把所有用户拒之门外；验证码/限流/失败锁定/TOTP 仍正常生效）。
+    async fn enforce_login_risk(
+        &self,
+        ctx: &LoginContext<'_>,
+        user: &SysUserModel,
+        path: crate::common::risk_control::LoginRiskPath,
+        totp_verified: bool,
+    ) -> Result<Option<String>, ServiceError> {
+        use crate::common::risk_control::{
+            LoginRiskAction, LoginRiskEvidence, login_risk_action, login_risk_assessment,
+        };
+        use crate::config::settings::LoginRiskMode;
+
+        let cfg = &self.config.risk_control;
+        let mode = cfg.risk_mode();
+        if mode == LoginRiskMode::Off {
+            return Ok(None);
+        }
+
+        let window_start = crate::common::datetime::now_naive()
+            - chrono::Duration::minutes(cfg.risk_window_minutes());
+        let previous = match self
+            .logininfor_repo
+            .find_latest_success(ctx.username, Some(user.tenant_id))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    username = ctx.username,
+                    "登录风险评分：历史成功登录查询失败（降级为不评分，不阻断登录）"
+                );
+                return Ok(None);
+            }
+        };
+        let recent_failures = match self
+            .logininfor_repo
+            .count_failures_since(ctx.username, Some(user.tenant_id), window_start)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    username = ctx.username,
+                    "登录风险评分：窗口失败次数查询失败（降级为不评分，不阻断登录）"
+                );
+                return Ok(None);
+            }
+        };
+
+        let prev_location = previous.as_ref().and_then(|m| m.login_location.as_deref());
+        let evidence = LoginRiskEvidence {
+            recent_failures: u32::try_from(recent_failures).unwrap_or(u32::MAX),
+            ip_changed: login_field_changed(
+                previous.as_ref().and_then(|m| m.ipaddr.as_deref()),
+                ctx.login_ip,
+            ),
+            browser_changed: login_field_changed(
+                previous.as_ref().and_then(|m| m.browser.as_deref()),
+                ctx.browser,
+            ),
+            os_changed: login_field_changed(
+                previous.as_ref().and_then(|m| m.os.as_deref()),
+                ctx.os,
+            ),
+            geo_changed: prev_location
+                .map(|prev| {
+                    crate::common::risk_control::geo_alert(
+                        crate::config::settings::LoginGeoAlertMode::Alert,
+                        Some(prev),
+                        ctx.login_location,
+                    )
+                    .is_some()
+                })
+                .unwrap_or(false),
+            off_hours: {
+                use chrono::Timelike;
+                chrono::Local::now().hour() < 6
+            },
+        };
+        let assessment = login_risk_assessment(&evidence);
+        let action =
+            login_risk_action(mode, path, &assessment, cfg.risk_threshold(), totp_verified);
+        let factors = assessment.factors.join(",");
+
+        match action {
+            LoginRiskAction::Allow => Ok(None),
+            LoginRiskAction::Monitor => {
+                let note = format!(
+                    "{} [score={} factors={}]",
+                    crate::tr!("log.auth.risk_prefix"),
+                    assessment.score,
+                    factors
+                );
+                tracing::warn!(
+                    username = ctx.username,
+                    login_ip = ctx.login_ip,
+                    score = assessment.score,
+                    factors = %factors,
+                    path = ?path,
+                    mode = mode.as_str(),
+                    "登录风险评分命中（仅留痕，不拦截）"
+                );
+                Ok(Some(note))
+            }
+            LoginRiskAction::BlockStepUpRequired => {
+                let detail = format!(
+                    "{} [score={} factors={}]",
+                    crate::tr!("log.auth.risk_step_up_required"),
+                    assessment.score,
+                    factors
+                );
+                tracing::warn!(
+                    username = ctx.username,
+                    login_ip = ctx.login_ip,
+                    score = assessment.score,
+                    factors = %factors,
+                    path = ?path,
+                    mode = mode.as_str(),
+                    "登录风险评分命中：密码单因素且未通过 TOTP，拒绝登录并要求双因素认证"
+                );
+                self.write_login_log_best_effort(ctx, "1", &detail, user.tenant_id, user.user_id)
+                    .await;
+                Err(ServiceError::forbidden(&crate::tr!(
+                    "error.auth.risk_step_up_required"
+                )))
+            }
+        }
+    }
+
     /// TOTP 多因子校验（P0-4 登录链路集成）
     ///
     /// 登录时若用户已启用 TOTP（Redis key `totp:enabled:{user_id}` 存在），
@@ -805,7 +962,7 @@ impl AuthService {
         ctx: &LoginContext<'_>,
         user: &SysUserModel,
         totp_code: Option<&str>,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<bool, ServiceError> {
         let redis_key = format!("totp:enabled:{}", user.user_id);
         let encrypted: Option<String> = store
             .get(&redis_key)
@@ -816,8 +973,8 @@ impl AuthService {
             })?;
 
         let Some(encrypted) = encrypted else {
-            // 未启用 TOTP：直接放行
-            return Ok(());
+            // 未启用 TOTP：直接放行（返回 false 供风险自适应策略判断是否具备第二因素）
+            return Ok(false);
         };
 
         // 已启用 TOTP：先做失败限流检查（防暴力枚举验证码）
@@ -963,7 +1120,7 @@ impl AuthService {
         if let Err(e) = store.del(&[fail_key]).await {
             tracing::warn!(error = %e, "TOTP 失败计数清除失败，后续失败可能提前触发账号锁定")
         }
-        Ok(())
+        Ok(true)
     }
 
     /// IP 限流校验（同 IP 1 分钟内 ≤10 次）
@@ -1355,15 +1512,15 @@ impl AuthService {
     /// - logout 未 DEL online key，用户登出后仍显示在线 30 分钟
     /// - 30 分钟硬窗口与 JWT 24h 有效期不一致
     ///
-    /// `geo_note`：风控集成点产出的**异地登录告警说明**（[`Self::evaluate_login_geo`]）；
-    /// `None`（默认，档位 `off`）⇒ 日志消息仍是 `log.auth.login_success`，逐字节等价于改造前。
+    /// `audit_note`：风控集成点产出的**登录审计补充说明**（异地告警 + 风险评分留痕；
+    /// 关闭态恒 `None` ⇒ 日志消息仍是 `log.auth.login_success`，逐字节等价于改造前）。
     async fn finalize_login(
         &self,
         user: &SysUserModel,
         store: &Arc<dyn SharedStore>,
         jwt_config: &JwtConfig,
         ctx: &LoginContext<'_>,
-        geo_note: Option<String>,
+        audit_note: Option<String>,
     ) -> Result<LoginVo, ServiceError> {
         // 1. JWT 签发（M-7：generate_token 同时返回 claims，避免后续重复 verify）
         //    P0-R81-007：签发时读取当前密码版本号写入 claim，
@@ -1401,7 +1558,7 @@ impl AuthService {
         //    H-3：日志消息改用 tr!("log.auth.login_success") 支持多语言
         //    风控集成点：命中异地告警时用告警说明替换成功文案（`off` 档下 geo_note 恒 None）
         let login_msg =
-            geo_note.unwrap_or_else(|| crate::tr!("log.auth.login_success").to_string());
+            audit_note.unwrap_or_else(|| crate::tr!("log.auth.login_success").to_string());
         self.write_login_log_best_effort(ctx, "0", &login_msg, user.tenant_id, user.user_id)
             .await;
 
@@ -1586,8 +1743,18 @@ impl AuthService {
         // 本路径已识别用户 ⇒ 日志归属传真实 tenant_id / user_id。
         self.enforce_login_ua(user_agent, &ctx, user.tenant_id, user.user_id)
             .await?;
+        // 风险自适应：Passkey 本身已是强多因素，达到阈值只留痕不拦截。
+        let risk_note = self
+            .enforce_login_risk(
+                &ctx,
+                user,
+                crate::common::risk_control::LoginRiskPath::Webauthn,
+                true,
+            )
+            .await?;
         let geo_note = self.evaluate_login_geo(&ctx, user.tenant_id).await;
-        self.finalize_login(user, store, jwt_config, &ctx, geo_note)
+        let audit_note = combine_login_notes(geo_note, risk_note);
+        self.finalize_login(user, store, jwt_config, &ctx, audit_note)
             .await
     }
 
@@ -2101,8 +2268,18 @@ impl AuthService {
         // 风控集成点：与密码登录**同一判据**（本路径已识别用户 ⇒ 日志归属传真实值）。
         self.enforce_login_ua(user_agent, &ctx, user.tenant_id, user.user_id)
             .await?;
+        // 风险自适应：OAuth 已完成外部 IdP 强认证，达到阈值只留痕不拦截。
+        let risk_note = self
+            .enforce_login_risk(
+                &ctx,
+                &user,
+                crate::common::risk_control::LoginRiskPath::Oauth,
+                true,
+            )
+            .await?;
         let geo_note = self.evaluate_login_geo(&ctx, user.tenant_id).await;
-        self.finalize_login(&user, store, jwt_config, &ctx, geo_note)
+        let audit_note = combine_login_notes(geo_note, risk_note);
+        self.finalize_login(&user, store, jwt_config, &ctx, audit_note)
             .await
     }
 
@@ -2136,7 +2313,8 @@ impl AuthService {
             os: &os,
         };
         self.verify_totp_if_enabled(store, &ctx, user, totp_code)
-            .await
+            .await?;
+        Ok(())
     }
 
     /// 锁屏解锁（需登录态，校验当前用户密码）
@@ -2378,6 +2556,31 @@ impl AuthService {
 }
 
 // ==================== 辅助函数 ====================
+
+/// 判断登录上下文字段相对历史成功登录是否发生变化。
+///
+/// 任一侧为空/空白（历史数据缺失、UA 未解析出值）一律返回 `false`，避免把"没有基线"
+/// 误报成"发生变化"；比较忽略 ASCII 大小写（IP 十六进制、浏览器/OS 名称稳定）。
+fn login_field_changed(previous: Option<&str>, current: &str) -> bool {
+    let Some(prev) = previous.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let cur = current.trim();
+    if cur.is_empty() {
+        return false;
+    }
+    !prev.eq_ignore_ascii_case(cur)
+}
+
+/// 合并异地告警与风险评分两类登录审计说明（均为 `None` ⇒ `None`，保持原成功文案）。
+fn combine_login_notes(geo_note: Option<String>, risk_note: Option<String>) -> Option<String> {
+    match (geo_note, risk_note) {
+        (Some(a), Some(b)) => Some(format!("{a} | {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
 
 /// 从 User-Agent 简单提取浏览器名称
 ///

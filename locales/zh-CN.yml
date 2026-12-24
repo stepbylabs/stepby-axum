@@ -84,6 +84,7 @@ error:
     unavailable: 文件安全扫描服务不可用，请稍后再试
   auth:
     ua_blocked: 当前登录客户端特征不被允许，请使用浏览器登录
+    risk_step_up_required: 当前登录环境风险较高，需要完成双因素认证（TOTP）后再登录
     ip_blacklisted: 当前网络环境不允许登录
     captcha_expired: 验证码已过期或不存在
     captcha_wrong: 验证码错误
@@ -1064,6 +1065,8 @@ log:
     ua_blocked: 登录客户端特征被风控策略拒绝
     ip_blacklisted: 登录来源 IP 命中黑名单（sys.login.blackIPList）
     geo_alert: "异地登录告警：%{prev} 变更为 %{now}"
+    risk_prefix: "登录风险评分命中："
+    risk_step_up_required: 登录风险过高且未启用 TOTP，已拒绝并提示双因素认证
     tenant_disabled: 租户已停用
     tenant_grace: 租户已到期（宽限期内只读）
     unlock_failed: 锁屏解锁失败（密码错误）

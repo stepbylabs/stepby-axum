@@ -8,7 +8,7 @@
 //! **关闭态 = 现状**：两个档位默认均为 `off` ⇒ [`ua_verdict`] 恒 `Allow`、
 //! [`geo_alert`] 恒 `None`，不产生任何额外日志与审计行，与改造前逐字节等价。
 
-use crate::config::settings::{LoginGeoAlertMode, LoginUaFilterMode};
+use crate::config::settings::{LoginGeoAlertMode, LoginRiskMode, LoginUaFilterMode};
 
 /// 「工具型 UA」判定结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +124,123 @@ pub fn geo_alert(
         return None;
     }
     Some((prev, cur))
+}
+
+/// 登录风险评分上限。各信号权重之和可达 120，但对外统一封顶 100，便于配置阈值 1..=100。
+pub const LOGIN_RISK_MAX_SCORE: u8 = 100;
+
+/// 登录风险证据：由服务层从 `sys_logininfor` 历史与本次请求上下文提取，再交给本内核评分。
+///
+/// 所有字段均显式传入（内核不读时钟、不查库），便于单测逐信号证伪。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LoginRiskEvidence {
+    /// 回看窗口内该账号的失败登录次数（调用方从登录日志统计）。
+    pub recent_failures: u32,
+    /// 本次 IP 与最近一次成功登录不同（两侧均非空才判定）。
+    pub ip_changed: bool,
+    /// 本次浏览器标识与最近一次成功登录不同。
+    pub browser_changed: bool,
+    /// 本次操作系统标识与最近一次成功登录不同。
+    pub os_changed: bool,
+    /// 本次粗粒度归属地（国家+省份）与最近一次成功登录不同。
+    pub geo_changed: bool,
+    /// 本次登录是否落在异常时段（本地时间 00:00-05:59）。
+    pub off_hours: bool,
+}
+
+/// 登录入口类型：风险处置策略按认证强度区分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginRiskPath {
+    /// 密码单因素（可叠加已启用的 TOTP）。
+    Password,
+    /// WebAuthn / Passkey（持有 + 用户验证的强多因素）。
+    Webauthn,
+    /// OAuth / SSO 联邦登录（外部 IdP 已完成强认证）。
+    Oauth,
+}
+
+/// 风险评分结果（`factors` 顺序稳定，仅供日志/审计，不回显给未认证客户端）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginRiskAssessment {
+    pub score: u8,
+    pub factors: Vec<&'static str>,
+}
+
+/// 达到阈值后的处置动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginRiskAction {
+    /// 未达阈值或档位关闭：不记录风险、不改变登录结果。
+    Allow,
+    /// 达到阈值：留痕（WARN + 成功登录日志 msg），放行。
+    Monitor,
+    /// 达到阈值且为未通过 TOTP 的密码单因素登录：拒绝并要求先完成双因素认证。
+    BlockStepUpRequired,
+}
+
+/// 登录风险评分纯函数。
+///
+/// 权重：近期失败 8 分/次（最多计 5 次 = 40）、IP 变化 20、浏览器变化 15、OS 变化 10、
+/// 粗粒度异地 25、异常时段 10；总分封顶 [`LOGIN_RISK_MAX_SCORE`]。无任何信号时为 0。
+pub fn login_risk_assessment(evidence: &LoginRiskEvidence) -> LoginRiskAssessment {
+    let mut score: u32 = 0;
+    let mut factors: Vec<&'static str> = Vec::new();
+    if evidence.recent_failures > 0 {
+        score += evidence.recent_failures.min(5) * 8;
+        factors.push("recent_failures");
+    }
+    if evidence.ip_changed {
+        score += 20;
+        factors.push("new_ip");
+    }
+    if evidence.browser_changed {
+        score += 15;
+        factors.push("new_browser");
+    }
+    if evidence.os_changed {
+        score += 10;
+        factors.push("new_os");
+    }
+    if evidence.geo_changed {
+        score += 25;
+        factors.push("geo_change");
+    }
+    if evidence.off_hours {
+        score += 10;
+        factors.push("off_hours");
+    }
+    LoginRiskAssessment {
+        score: score.min(u32::from(LOGIN_RISK_MAX_SCORE)) as u8,
+        factors,
+    }
+}
+
+/// 根据配置档位、登录入口与 TOTP 通过状态决定处置动作（单一策略点，服务层不自行分支）。
+///
+/// - `off` 或未达阈值 ⇒ [`LoginRiskAction::Allow`]；
+/// - `monitor` 达阈值 ⇒ [`LoginRiskAction::Monitor`]；
+/// - `enforce` 达阈值：仅密码入口且未通过 TOTP ⇒ [`LoginRiskAction::BlockStepUpRequired`]；
+///   密码入口已通过 TOTP、以及 Passkey/OAuth 强认证入口 ⇒ [`LoginRiskAction::Monitor`]。
+pub fn login_risk_action(
+    mode: LoginRiskMode,
+    path: LoginRiskPath,
+    assessment: &LoginRiskAssessment,
+    threshold: u8,
+    totp_verified: bool,
+) -> LoginRiskAction {
+    if mode == LoginRiskMode::Off || assessment.score < threshold {
+        return LoginRiskAction::Allow;
+    }
+    match mode {
+        LoginRiskMode::Off => LoginRiskAction::Allow,
+        LoginRiskMode::Monitor => LoginRiskAction::Monitor,
+        LoginRiskMode::Enforce => {
+            if path == LoginRiskPath::Password && !totp_verified {
+                LoginRiskAction::BlockStepUpRequired
+            } else {
+                LoginRiskAction::Monitor
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -270,5 +387,177 @@ mod tests {
         assert_eq!(geo_alert(mode, Some(""), "中国 广东省 深圳市"), None);
         assert_eq!(geo_alert(mode, Some("中国 广东省 深圳市"), ""), None);
         assert_eq!(geo_alert(mode, Some("中国 广东省"), "中国"), None);
+    }
+
+    #[test]
+    fn test_login_risk_empty_evidence_is_zero() {
+        let a = login_risk_assessment(&LoginRiskEvidence::default());
+        assert_eq!(a.score, 0);
+        assert!(a.factors.is_empty(), "无信号时不得凭空产生因子");
+    }
+
+    #[test]
+    fn test_login_risk_weights_and_factors() {
+        let a = login_risk_assessment(&LoginRiskEvidence {
+            recent_failures: 2,
+            ip_changed: true,
+            browser_changed: true,
+            os_changed: true,
+            geo_changed: true,
+            off_hours: true,
+        });
+        // 2*8 + 20 + 15 + 10 + 25 + 10 = 96
+        assert_eq!(a.score, 96);
+        assert_eq!(
+            a.factors,
+            vec![
+                "recent_failures",
+                "new_ip",
+                "new_browser",
+                "new_os",
+                "geo_change",
+                "off_hours"
+            ]
+        );
+
+        // 失败次数封顶 5 次（40 分），且总分封顶 100
+        let capped = login_risk_assessment(&LoginRiskEvidence {
+            recent_failures: 99,
+            ip_changed: true,
+            browser_changed: true,
+            os_changed: true,
+            geo_changed: true,
+            off_hours: true,
+        });
+        assert_eq!(capped.score, LOGIN_RISK_MAX_SCORE);
+        assert_eq!(capped.factors.len(), 6);
+    }
+
+    #[test]
+    fn test_login_risk_action_matrix() {
+        let high = login_risk_assessment(&LoginRiskEvidence {
+            ip_changed: true,
+            browser_changed: true,
+            os_changed: true,
+            recent_failures: 1,
+            ..Default::default()
+        }); // 20+15+10+8 = 53
+        let low = login_risk_assessment(&LoginRiskEvidence {
+            ip_changed: true,
+            recent_failures: 1,
+            ..Default::default()
+        }); // 28
+
+        assert_eq!(
+            login_risk_action(
+                LoginRiskMode::Off,
+                LoginRiskPath::Password,
+                &high,
+                50,
+                false
+            ),
+            LoginRiskAction::Allow,
+            "off 档即便超过阈值也必须放行（默认=现状）"
+        );
+        assert_eq!(
+            login_risk_action(
+                LoginRiskMode::Enforce,
+                LoginRiskPath::Password,
+                &low,
+                50,
+                false
+            ),
+            LoginRiskAction::Allow,
+            "低于阈值不得触发任何处置"
+        );
+        assert_eq!(
+            login_risk_action(
+                LoginRiskMode::Monitor,
+                LoginRiskPath::Password,
+                &high,
+                50,
+                false
+            ),
+            LoginRiskAction::Monitor,
+            "monitor 达阈值只留痕不拦截"
+        );
+        assert_eq!(
+            login_risk_action(
+                LoginRiskMode::Enforce,
+                LoginRiskPath::Password,
+                &high,
+                50,
+                false
+            ),
+            LoginRiskAction::BlockStepUpRequired,
+            "enforce 下未通过 TOTP 的高风险密码登录必须要求二次认证"
+        );
+        assert_eq!(
+            login_risk_action(
+                LoginRiskMode::Enforce,
+                LoginRiskPath::Password,
+                &high,
+                50,
+                true
+            ),
+            LoginRiskAction::Monitor,
+            "已通过 TOTP 的密码登录达阈值只留痕"
+        );
+        assert_eq!(
+            login_risk_action(
+                LoginRiskMode::Enforce,
+                LoginRiskPath::Webauthn,
+                &high,
+                50,
+                false
+            ),
+            LoginRiskAction::Monitor,
+            "Passkey 已是强多因素，高风险仅留痕"
+        );
+        assert_eq!(
+            login_risk_action(
+                LoginRiskMode::Enforce,
+                LoginRiskPath::Oauth,
+                &high,
+                50,
+                false
+            ),
+            LoginRiskAction::Monitor,
+            "OAuth 已是外部强认证，高风险仅留痕"
+        );
+    }
+
+    #[test]
+    fn test_login_risk_mode_parse_and_threshold_clamp() {
+        use crate::config::settings::{LOGIN_RISK_MODES, RiskControlConfig};
+        assert_eq!(LoginRiskMode::parse(" OFF "), LoginRiskMode::Off);
+        assert_eq!(LoginRiskMode::parse("Monitor"), LoginRiskMode::Monitor);
+        assert_eq!(LoginRiskMode::parse("enforce"), LoginRiskMode::Enforce);
+        assert_eq!(
+            LoginRiskMode::parse("bogus"),
+            LoginRiskMode::Off,
+            "非法取值必须回落 off（fail-safe）"
+        );
+        assert_eq!(
+            LOGIN_RISK_MODES,
+            &["off", "monitor", "enforce"],
+            "默认项必须排第一"
+        );
+        let cfg = RiskControlConfig {
+            login_risk_mode: "monitor".into(),
+            login_risk_threshold: 0,
+            login_risk_window_minutes: 99999,
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.risk_threshold(),
+            1,
+            "阈值 0 会命中所有登录，必须钳到下限 1"
+        );
+        assert_eq!(
+            cfg.risk_window_minutes(),
+            1440,
+            "回看窗口过大必须钳到上限 1440 分钟"
+        );
     }
 }
