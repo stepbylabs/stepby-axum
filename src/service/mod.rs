@@ -76,6 +76,7 @@ pub mod upload_config_service;
 pub mod user_erasure_service;
 pub mod user_private_data;
 pub mod webauthn_service;
+pub mod ws_realtime_service;
 
 pub use auth_service::AuthService;
 pub use gen_table_service::GenTableService;

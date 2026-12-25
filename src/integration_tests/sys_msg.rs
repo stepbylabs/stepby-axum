@@ -2316,3 +2316,144 @@ async fn test_site_message_ws_push_chain() {
 
     let _ = ws.close(None).await;
 }
+
+/// b680：跨实例 WebSocket 实时推送端到端（真实 Redis Pub/Sub）
+///
+/// 两个独立 WsHub（模拟两个后端实例）各自带独立 PubSub 客户端与 worker：
+/// ① 实例 A `broadcast_to_user` → A 本机即时收到 + 实例 B 远端连接收到同一帧，且 A 不因
+///    总线回环重复收到（origin 去重）；
+/// ② 实例 A `broadcast_to_tenant` → 只投递实例 B 上同租户连接，不串租户；
+/// ③ 全程走真实 publish/subscribe 与真实握手脚本，不做任何 mock。
+#[tokio::test]
+async fn test_ws_realtime_fanout_cross_instance_via_redis() {
+    use crate::service::ws_realtime_service;
+    use crate::shared_store::{RedisStore, SharedStore};
+    use std::sync::Arc;
+    use tokio::sync::{mpsc, watch};
+
+    let ctx = TestContext::new().await;
+    let url = ctx.state.config.redis.url.clone();
+    let client_a = redis::Client::open(url.as_str()).expect("构造实例 A Pub/Sub 客户端失败");
+    let client_b = redis::Client::open(url.as_str()).expect("构造实例 B Pub/Sub 客户端失败");
+    let store_a: Arc<dyn SharedStore> = Arc::new(
+        RedisStore::new(ctx.redis.clone(), ctx.state.db.clone()).with_pubsub_client(client_a),
+    );
+    let store_b: Arc<dyn SharedStore> = Arc::new(
+        RedisStore::new(ctx.redis.clone(), ctx.state.db.clone()).with_pubsub_client(client_b),
+    );
+    assert!(
+        store_a.supports_realtime_bus(),
+        "注入 PubSub 客户端后应支持实时总线"
+    );
+
+    let (hub_a, rx_a) = ws_realtime_service::new_ws_hub(&store_a);
+    let (hub_b, rx_b) = ws_realtime_service::new_ws_hub(&store_b);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    assert!(
+        ws_realtime_service::start_realtime_workers_with_shutdown(
+            store_a.clone(),
+            hub_a.clone(),
+            rx_a,
+            shutdown_rx.clone(),
+        ),
+        "实例 A 应启动发布/订阅 worker"
+    );
+    assert!(
+        ws_realtime_service::start_realtime_workers_with_shutdown(
+            store_b.clone(),
+            hub_b.clone(),
+            rx_b,
+            shutdown_rx,
+        ),
+        "实例 B 应启动发布/订阅 worker"
+    );
+
+    // 就绪探测：订阅建连是异步的，用同一提示帧反复重试直到远端 B 收到（最多 5 秒）。
+    let probe_user = 900_001_i64;
+    let (probe_tx, mut probe_rx) = mpsc::channel(8);
+    hub_b.register(probe_user, 1, probe_tx);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        hub_a.broadcast_to_user(
+            probe_user,
+            "siteMessage",
+            serde_json::json!({ "action": "received", "logId": 1 }),
+        );
+        if tokio::time::timeout(std::time::Duration::from_millis(250), probe_rx.recv())
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "等待实例 B 订阅就绪超时（Redis Pub/Sub 链路未打通）"
+        );
+    }
+    while probe_rx.try_recv().is_ok() {}
+
+    // ① 定向推送：A 本机连接 + B 远端连接都应收到，且 A 不重复。
+    let user_id = 900_002_i64;
+    let (tx_a, mut rx_a_conn) = mpsc::channel(8);
+    let (tx_b, mut rx_b_conn) = mpsc::channel(8);
+    hub_a.register(user_id, 1, tx_a);
+    hub_b.register(user_id, 1, tx_b);
+    hub_a.broadcast_to_user(
+        user_id,
+        "siteMessage",
+        serde_json::json!({ "action": "received", "logId": 680_001 }),
+    );
+    let local = tokio::time::timeout(std::time::Duration::from_secs(2), rx_a_conn.recv())
+        .await
+        .expect("实例 A 本地推送超时")
+        .expect("实例 A 连接通道关闭");
+    assert_eq!(local.r#type, "siteMessage");
+    assert_eq!(local.data["logId"], 680_001);
+
+    let remote = tokio::time::timeout(std::time::Duration::from_secs(5), rx_b_conn.recv())
+        .await
+        .expect("实例 B 跨实例推送超时（Redis Pub/Sub 未送达）")
+        .expect("实例 B 连接通道关闭");
+    assert_eq!(remote.r#type, "siteMessage");
+    assert_eq!(remote.data["action"], "received");
+    assert_eq!(remote.data["logId"], 680_001);
+
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), rx_a_conn.recv())
+            .await
+            .is_err(),
+        "发布实例 A 不得因总线回环重复收到同一条提示帧"
+    );
+
+    // ② 租户广播：B 上同租户两个连接都收到，其它租户连接不收到。
+    let tenant_id = 900_777_i64;
+    let (t71, mut r71) = mpsc::channel(8);
+    let (t72, mut r72) = mpsc::channel(8);
+    let (t8, mut r8) = mpsc::channel(8);
+    hub_b.register(900_071, tenant_id, t71);
+    hub_b.register(900_072, tenant_id, t72);
+    hub_b.register(900_081, 900_778, t8);
+    hub_a.broadcast_to_tenant(
+        tenant_id,
+        "notice",
+        serde_json::json!({ "action": "published", "noticeId": 680 }),
+    );
+    for (label, rx) in [("租户用户1", &mut r71), ("租户用户2", &mut r72)] {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("实例 B {label} 等待跨实例公告超时"))
+            .expect("连接通道关闭");
+        assert_eq!(msg.r#type, "notice");
+        assert_eq!(msg.data["noticeId"], 680);
+    }
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), r8.recv())
+            .await
+            .is_err(),
+        "其它租户连接不得收到跨实例租户广播"
+    );
+
+    // 优雅停止 worker，避免后台任务占用隔离 Redis 槽位。
+    let _ = shutdown_tx.send(true);
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+}

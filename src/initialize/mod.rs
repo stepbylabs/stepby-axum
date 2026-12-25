@@ -673,7 +673,11 @@ impl AppInitializer {
         let store: Arc<dyn SharedStore> = match cache_mode {
             CacheMode::Redis => {
                 let conn = db::init_redis(&settings.redis).await?;
-                let rs = crate::shared_store::RedisStore::new(conn.clone(), db.clone());
+                // b680：跨实例 WS 推送需要独立 Pub/Sub 客户端（与命令连接同一份
+                // [redis]/[redis.tls] 配置，不能让 TLS 证书材料在订阅侧绕过）。
+                let pubsub_client = db::redis::build_redis_client(&settings.redis)?;
+                let rs = crate::shared_store::RedisStore::new(conn.clone(), db.clone())
+                    .with_pubsub_client(pubsub_client);
                 redis_conn = Some(conn);
                 // 启动期幂等回填：DB 吊销权威层（sys_token_revocation）→ Redis（档位切换无缝）
                 rs.bootstrap_from_db(&db).await;
@@ -996,7 +1000,9 @@ impl AppInitializer {
         // 6. 创建调度器并加载任务（注入 ip_location_service 以支持 mmdb_auto_update 内置任务）
         // b679：先建共享 WsHub，再同时注入调度器内置任务与 AppState（同一注册表），
         // 保证后台任务产生的站内信实时提醒能到达当前进程的在线连接。
-        let ws_hub = Arc::new(crate::state::WsHub::default());
+        // b680：共享态支持实时总线（Redis 档）时同时挂上跨实例发布队列；local 档
+        // 返回 None（单进程语义），worker 不启动。
+        let (ws_hub, ws_realtime_rx) = crate::service::ws_realtime_service::new_ws_hub(&store);
         tracing::info!("=== 初始化定时任务调度器 ===");
         let job_scheduler = Arc::new(
             JobScheduler::new_with_ws_hub(
@@ -1052,6 +1058,17 @@ impl AppInitializer {
             storage,
             ws_hub,
         ));
+        // b680：启动跨实例 WS 推送发布/订阅 worker（仅 Redis 档 + 已注入 Pub/Sub 客户端；
+        // local 档 rx=None 零动作）。订阅 worker 必须与 AppState 共用同一 ws_hub。
+        let ws_realtime_enabled = crate::service::ws_realtime_service::start_realtime_workers(
+            state.store.clone(),
+            state.ws_hub.clone(),
+            ws_realtime_rx,
+        );
+        tracing::info!(
+            ws_realtime_enabled,
+            "跨实例 WebSocket 推送总线初始化完成（false = 单进程模式）"
+        );
         // b642：导出定时订阅内置扫描任务（弱引用 AppState；测试 harness 不注册内置 cron）。
         state
             .job_scheduler

@@ -64,7 +64,7 @@ fn connection_manager_config(
 /// - `url`（默认）：沿用 `redis://`/`rediss://`，配置了材料时用 `build_with_tls` 挂载；
 /// - `disable`：拒绝 `rediss://`（避免"配了禁用却仍走 TLS"）；
 /// - `verify_full`：`redis://` 自动升级为 `rediss://`，强制 TLS + 主机名/证书链校验。
-fn build_redis_client(config: &RedisConfig) -> anyhow::Result<redis::Client> {
+pub(crate) fn build_redis_client(config: &RedisConfig) -> anyhow::Result<redis::Client> {
     let mode = config.tls.parse_mode().ok_or_else(|| {
         anyhow::anyhow!(
             "[redis.tls].mode 取值非法（当前 `{}`）。允许值：`url` | `disable` | `verify_full`",

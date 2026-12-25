@@ -36,10 +36,11 @@
 //!   （吊销行 → blacklist 键；password_version 列 → pwd_ver 键），实现双档无缝切换。
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use redis::aio::ConnectionManager;
 use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
 
-use crate::shared_store::{AuthGate, LockHandle, SharedStore, StoreError};
+use crate::shared_store::{AuthGate, LockHandle, RealtimeSubscription, SharedStore, StoreError};
 
 /// 强退/踢线三键 Lua（原样复制自 `handler/monitor_online_handler.rs:44-49` FORCE_LOGOUT_SCRIPT）
 ///
@@ -109,12 +110,31 @@ pub struct RedisStore {
     conn: ConnectionManager,
     /// DB 权威层连接（S1 双写 / 启动回填）
     db: DatabaseConnection,
+    /// 实时消息总线专用 Redis 客户端（b680；`None` = 未接线，禁用跨实例发布订阅）
+    ///
+    /// 必须与 `conn` 从同一份 `[redis]` + `[redis.tls]` 配置构造（TLS 证书材料不能绕过）；
+    /// 订阅不从 `ConnectionManager` 拆连接——Pub/Sub 独占连接，命令与订阅混用会互相阻塞。
+    pubsub_client: Option<redis::Client>,
 }
 
 impl RedisStore {
     /// 构造（local/redis 两档由 initialize 的存储工厂接线）
     pub fn new(conn: ConnectionManager, db: DatabaseConnection) -> Self {
-        Self { conn, db }
+        Self {
+            conn,
+            db,
+            pubsub_client: None,
+        }
+    }
+
+    /// 注入实时消息总线专用客户端（b680；由 `db::redis::build_redis_client` 按同一份
+    /// `[redis]`/`[redis.tls]` 配置构造，确保 `rediss://` 与证书材料生效）。
+    ///
+    /// 保留 [`Self::new`] 签名不变：既有测试替身不接总线时 `supports_realtime_bus()`
+    /// 为 `false`（单进程语义），业务调用点无需感知。
+    pub fn with_pubsub_client(mut self, client: redis::Client) -> Self {
+        self.pubsub_client = Some(client);
+        self
     }
 
     /// DB 权威层幂等落库（S1 双写核心）：`sys_token_revocation` 已有行取 expire_at 更大值
@@ -705,6 +725,60 @@ impl SharedStore for RedisStore {
                 .await
                 .map_err(|e| StoreError::backend(&e))?;
         Ok(info)
+    }
+
+    fn supports_realtime_bus(&self) -> bool {
+        self.pubsub_client.is_some()
+    }
+
+    async fn publish_realtime(&self, channel: &str, payload: &str) -> Result<usize, StoreError> {
+        let mut redis = self.conn.clone();
+        // PUBLISH 走普通命令连接（可复用连接池）并受统一命令级超时保护；
+        // 失败由上层记日志，不阻塞业务写入（提示帧是 best-effort 通道，客户端可回源刷新）。
+        crate::utils::redis::cmd_timeout(
+            redis::cmd("PUBLISH")
+                .arg(channel)
+                .arg(payload)
+                .query_async::<usize>(&mut redis),
+        )
+        .await
+        .map_err(|e| StoreError::backend(&e))
+    }
+
+    async fn subscribe_realtime(&self, channel: &str) -> Result<RealtimeSubscription, StoreError> {
+        let client = self.pubsub_client.as_ref().ok_or_else(|| {
+            StoreError::Backend(
+                "RedisStore 未注入 Pub/Sub 客户端（未接线实时消息总线）".to_string(),
+            )
+        })?;
+        let deadline = std::time::Duration::from_secs(crate::db::redis::REDIS_CONN_TIMEOUT_SECS);
+        let pubsub = tokio::time::timeout(deadline, async {
+            let mut ps = client
+                .get_async_pubsub()
+                .await
+                .map_err(|e| StoreError::backend(&e))?;
+            ps.subscribe(channel)
+                .await
+                .map_err(|e| StoreError::backend(&e))?;
+            Ok::<_, StoreError>(ps)
+        })
+        .await
+        .map_err(|_| StoreError::Backend("Redis Pub/Sub 订阅建立超时".to_string()))??;
+        // Pub/Sub 流产出非 UTF-8 载荷时丢弃并告警，不中断整条订阅（单帧损坏不应
+        // 让该实例永久失去跨实例推送能力）。
+        let stream = pubsub
+            .into_on_message()
+            .filter_map(|msg| async move {
+                match msg.get_payload::<String>() {
+                    Ok(payload) => Some(payload),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "实时总线消息载荷非 UTF-8，已丢弃");
+                        None
+                    }
+                }
+            })
+            .boxed();
+        Ok(RealtimeSubscription::new(stream))
     }
 }
 

@@ -40,6 +40,48 @@ pub struct WsConn {
     pub tx: mpsc::Sender<WsMessage>,
 }
 
+/// 跨实例 WebSocket 推送总线的 Redis Pub/Sub 频道（b680）
+///
+/// 所有实例订阅同一频道；帧内带 `origin` 实例标识用于跳过本实例（本地投递已在调用点完成，
+/// 不重复入队）。
+pub const WS_REALTIME_CHANNEL: &str = "stepby:ws:fanout";
+
+/// 跨实例推送本地待发布队列容量（b680）
+///
+/// 有界队列 + 非阻塞 `try_send`：Redis 故障/积压时最多丢失提示帧，不拖慢业务请求；
+/// 提示帧本就要求客户端回源刷新，丢弃不造成状态不一致。
+pub const WS_REALTIME_QUEUE_CAPACITY: usize = 1024;
+
+/// 跨实例推送单帧最大字节数（防御被污染的频道消息占用内存）
+pub const WS_REALTIME_MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// 跨实例 WebSocket 推送帧（b680）
+///
+/// 只承载"投给谁的哪类提示帧"：`origin` = 发布实例标识（接收端据此跳过自身，防回环重复），
+/// `scope` = `"user"` | `"tenant"`，`target_id` 对应 `user_id` / `tenant_id`。
+/// 帧内容与本地 `WsHub::broadcast_to_user/tenant` 的 `msg_type + data` 完全同形。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RealtimeFanoutFrame {
+    pub origin: String,
+    pub scope: String,
+    pub target_id: i64,
+    pub msg_type: String,
+    pub data: serde_json::Value,
+}
+
+/// 跨实例推送帧目标合法性唯一判据（b680）
+///
+/// 用户 scope 目标必须为正（`user_id > 0`）；租户 scope 允许 `0`（平台租户，平台公告
+/// 发给 `tid=0` 的在线操作者），只拒绝负数。未知 scope 一律非法。解析校验与远端投递
+/// 共用本函数，避免两端各写一份规则漂移。
+pub fn realtime_target_is_valid(scope: &str, target_id: i64) -> bool {
+    match scope {
+        "user" => target_id > 0,
+        "tenant" => target_id >= 0,
+        _ => false,
+    }
+}
+
 /// 进程内 WebSocket 连接注册表与定向投递入口（b679 从 `AppState` 抽出）
 ///
 /// 消息/告警/报表/流程/调度器等后台 Service 需要向在线用户的 WebSocket 连接推送提示，
@@ -47,14 +89,166 @@ pub struct WsConn {
 /// 由启动引导创建同一份实例并注入 `AppState` 与调度器，所有发送路径消费同一注册表，
 /// 不需要为推送再引入全局静态或第二套连接表。
 ///
-/// 多实例部署语义与既有定向推送一致：本注册表只覆盖**当前进程**的连接；
-/// 跨实例扩展可后续改为 Redis Pub/Sub。
-#[derive(Default)]
+/// 多实例部署语义（b680）：本地注册表只覆盖**当前进程**的连接；Redis 共享态档由
+/// `with_realtime_bus` 注入有界发布队列，`broadcast_to_user/tenant` 在完成本地投递的
+/// 同时把同一帧广播到跨实例总线，其它实例的订阅 worker 收到后只投本地连接（按 `origin`
+/// 跳过发布者自己）。local 档无总线（单进程语义，`realtime_tx = None`）。
 pub struct WsHub {
     users: RwLock<HashMap<i64, Vec<WsConn>>>,
+    /// 本实例唯一标识（跨实例总线去重判据；单测/单机 `default()` 也生成独立值）
+    instance_id: String,
+    /// 跨实例发布队列发送端（`None` = 不启用跨实例扇出）
+    realtime_tx: Option<mpsc::Sender<RealtimeFanoutFrame>>,
+}
+
+impl Default for WsHub {
+    fn default() -> Self {
+        Self {
+            users: RwLock::new(HashMap::new()),
+            instance_id: new_instance_id(),
+            realtime_tx: None,
+        }
+    }
+}
+
+/// 生成实例唯一标识（UUID v4；日志/总线帧内只用于同源去重，不承载业务语义）
+fn new_instance_id() -> String {
+    format!("inst-{}", uuid::Uuid::new_v4().simple())
 }
 
 impl WsHub {
+    /// 以共享态存储构造带跨实例总线的 WsHub（b680）
+    ///
+    /// 返回 `(hub, publisher_rx)`：`publisher_rx = Some` 时调用方必须启动发布/订阅 worker
+    /// （`service::ws_realtime_service::start_realtime_workers`），否则帧只进队列无人发布。
+    /// 存储不支持实时总线（local 档 / 未注入 PubSub 客户端的 RedisStore）时
+    /// 返回 `(默认 WsHub, None)` —— 单进程语义，调用点零分支。
+    pub fn with_realtime_bus(
+        store: &Arc<dyn crate::shared_store::SharedStore>,
+    ) -> (Self, Option<mpsc::Receiver<RealtimeFanoutFrame>>) {
+        if !store.supports_realtime_bus() {
+            return (Self::default(), None);
+        }
+        let (tx, rx) = mpsc::channel(WS_REALTIME_QUEUE_CAPACITY);
+        (
+            Self {
+                users: RwLock::new(HashMap::new()),
+                instance_id: new_instance_id(),
+                realtime_tx: Some(tx),
+            },
+            Some(rx),
+        )
+    }
+
+    /// 本实例标识（测试/诊断用；跨实例去重判据）
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    /// 测试专用：构造一条内存跨实例发布队列（不依赖真实 Redis）
+    #[cfg(test)]
+    pub(crate) fn for_test_with_fanout() -> (Self, mpsc::Receiver<RealtimeFanoutFrame>) {
+        let (tx, rx) = mpsc::channel(WS_REALTIME_QUEUE_CAPACITY);
+        (
+            Self {
+                users: RwLock::new(HashMap::new()),
+                instance_id: new_instance_id(),
+                realtime_tx: Some(tx),
+            },
+            rx,
+        )
+    }
+
+    /// 把一帧提示消息放入跨实例发布队列（非阻塞有界；本方法不直接触碰 Redis）
+    fn enqueue_fanout(
+        &self,
+        scope: &'static str,
+        target_id: i64,
+        msg_type: &str,
+        data: &serde_json::Value,
+    ) {
+        let Some(tx) = self.realtime_tx.as_ref() else {
+            return;
+        };
+        let frame = RealtimeFanoutFrame {
+            origin: self.instance_id.clone(),
+            scope: scope.to_string(),
+            target_id,
+            msg_type: msg_type.to_string(),
+            data: data.clone(),
+        };
+        match tx.try_send(frame) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(
+                    scope,
+                    target_id,
+                    msg_type,
+                    "跨实例 WS 推送队列已满，已丢弃该帧（提示通道，客户端可回源刷新）"
+                );
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::debug!(scope, target_id, msg_type, "跨实例 WS 发布 worker 已停止");
+            }
+        }
+    }
+
+    /// 应用来自跨实例总线的一帧（只投本地连接，不再入发布队列）
+    ///
+    /// 同 `origin` 直接跳过：发布实例在调用点已完成本地投递，回环再投会让本机在线用户
+    /// 重复收到同一提示。非法 scope/非正目标 id 丢弃并留痕（防御脏消息）。
+    pub fn apply_remote_frame(&self, frame: &RealtimeFanoutFrame) {
+        if frame.origin == self.instance_id {
+            return;
+        }
+        // 目标 id 合法性按 scope 区分（唯一判据见 realtime_target_is_valid）。
+        if !realtime_target_is_valid(&frame.scope, frame.target_id) {
+            tracing::warn!(
+                origin = %frame.origin,
+                scope = %frame.scope,
+                target_id = frame.target_id,
+                "跨实例 WS 帧目标 id 非法，已丢弃"
+            );
+            return;
+        }
+        let msg = WsMessage::new(&frame.msg_type, frame.data.clone());
+        let users = self.users.read().unwrap_or_else(|e| e.into_inner());
+        match frame.scope.as_str() {
+            "user" => {
+                if let Some(conns) = users.get(&frame.target_id) {
+                    for conn in conns {
+                        if ws_queue::deliver(ws_queue::Scope::User, &conn.tx, msg.clone())
+                            != ws_queue::QueueOutcome::Delivered
+                        {
+                            tracing::debug!(
+                                user_id = frame.target_id,
+                                msg_type = %frame.msg_type,
+                                "跨实例 WS 定向投递未入队（结局与规模见 /metrics 的 stepby_ws_queue_total）"
+                            );
+                        }
+                    }
+                }
+            }
+            "tenant" => {
+                for conns in users.values() {
+                    for conn in conns.iter().filter(|c| c.tenant_id == frame.target_id) {
+                        if ws_queue::deliver(ws_queue::Scope::Tenant, &conn.tx, msg.clone())
+                            != ws_queue::QueueOutcome::Delivered
+                        {
+                            tracing::debug!(
+                                tenant_id = frame.target_id,
+                                msg_type = %frame.msg_type,
+                                "跨实例 WS 租户广播未入队（结局与规模见 /metrics 的 stepby_ws_queue_total）"
+                            );
+                        }
+                    }
+                }
+            }
+            other => {
+                tracing::warn!(scope = other, "跨实例 WS 帧 scope 非法，已丢弃");
+            }
+        }
+    }
     /// 注册一个用户的 WebSocket 连接发送端（连接建立时调用）
     pub fn register(&self, user_id: i64, tenant_id: i64, tx: mpsc::Sender<WsMessage>) {
         let mut users = self.users.write().unwrap_or_else(|e| e.into_inner());
@@ -80,6 +274,8 @@ impl WsHub {
     /// 队列满时丢这一帧并计数（见 [`crate::common::ws_queue`]）；帧是提示通道，
     /// 客户端收到后应回源读取权威状态。
     pub fn broadcast_to_user(&self, user_id: i64, msg_type: &str, data: serde_json::Value) {
+        // b680：先入跨实例发布队列（非阻塞有界 try_send），再做本地投递；无总线时为 no-op。
+        self.enqueue_fanout("user", user_id, msg_type, &data);
         let msg = WsMessage::new(msg_type, data);
         let users = self.users.read().unwrap_or_else(|e| e.into_inner());
         if let Some(conns) = users.get(&user_id) {
@@ -104,6 +300,8 @@ impl WsHub {
         msg_type: &str,
         data: serde_json::Value,
     ) -> usize {
+        // b680：与定向推送同一口径——本地广播 + 跨实例队列，其它实例的订阅 worker 只投本地连接。
+        self.enqueue_fanout("tenant", tenant_id, msg_type, &data);
         let msg = WsMessage::new(msg_type, data);
         let users = self.users.read().unwrap_or_else(|e| e.into_inner());
         let mut delivered = 0usize;

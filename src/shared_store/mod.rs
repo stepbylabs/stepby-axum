@@ -32,6 +32,7 @@ pub mod local_store;
 pub mod lockout;
 pub mod redis_store;
 
+use futures::StreamExt;
 use sea_orm::ConnectionTrait;
 
 /// 清理 `sys_token_revocation` 中已过期的吊销行（调度任务 `tokenRevocationCleanup` 用）
@@ -232,6 +233,27 @@ pub struct LockHandle {
     pub token: String,
 }
 
+/// 实时消息总线订阅句柄（b680：跨实例 WebSocket 定向/租户推送）
+///
+/// 只负责把共享态后端订阅到的消息文本交给调用方；连接断开时 [`Self::recv`] 返回
+/// `None`，由调用方（长驻订阅 worker）决定重连与退避。类型不暴露具体后端（Redis
+/// Pub/Sub / 未来其它实现），业务层仍经 [`SharedStore`] 拿句柄，不直接触碰原生连接。
+pub struct RealtimeSubscription {
+    stream: futures::stream::BoxStream<'static, String>,
+}
+
+impl RealtimeSubscription {
+    /// 由共享态实现包装一条消息流（消息体为 UTF-8 文本；非法编码的帧在实现内丢弃）
+    pub fn new(stream: futures::stream::BoxStream<'static, String>) -> Self {
+        Self { stream }
+    }
+
+    /// 等待下一条消息；连接断开/流结束返回 `None`
+    pub async fn recv(&mut self) -> Option<String> {
+        self.stream.next().await
+    }
+}
+
 /// 共享态存储 trait（双实现：[`RedisStore`] / [`LocalStore`]）
 #[async_trait]
 pub trait SharedStore: Send + Sync {
@@ -412,6 +434,36 @@ pub trait SharedStore: Send + Sync {
 
     /// 运行摘要（`/metrics` 用）：redis 档 = INFO 精简文本；local 档 = 条目/锁/吊销行计数
     async fn info_summary(&self) -> Result<String, StoreError>;
+
+    // ══ S5 实时消息总线（b680：跨实例 WebSocket 推送）══
+
+    /// 是否支持跨实例实时消息总线（发布/订阅）。
+    ///
+    /// local 档恒为 `false`（单进程、业务同库承载，无跨实例推送能力）；redis 档仅在
+    /// 构造时注入了 Pub/Sub 专用客户端后为 `true`。调用方必须同时尊重该判据，不能
+    /// 假定"配置了 redis 就一定能发布"。
+    fn supports_realtime_bus(&self) -> bool {
+        false
+    }
+
+    /// 向实时总线频道发布一条消息文本，返回订阅端接收计数。
+    ///
+    /// 默认实现为 no-op（local 档 / 未接线的存储替身）：单进程语义下本地直投已覆盖
+    /// 全部连接，没有远端实例需要唤醒。实现不得裸用业务连接池；Redis 档走专用
+    /// Pub/Sub 客户端与命令级超时。
+    async fn publish_realtime(&self, _channel: &str, _payload: &str) -> Result<usize, StoreError> {
+        Ok(0)
+    }
+
+    /// 订阅实时总线频道，返回消息流句柄。
+    ///
+    /// 默认实现 fail-closed 返回错误（不支持即明确报错，不得伪装成"订阅成功但永不
+    /// 来消息"）；调用方在建连失败时按退避无限重试（bus 故障不应拖垮业务进程）。
+    async fn subscribe_realtime(&self, _channel: &str) -> Result<RealtimeSubscription, StoreError> {
+        Err(StoreError::Backend(
+            "当前共享态存储不支持实时消息总线".to_string(),
+        ))
+    }
 }
 
 /// 从已按首个 `:` 拆分的 Redis INFO 键值对中提取当前选用数据库的键数量。

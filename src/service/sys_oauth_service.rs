@@ -1244,7 +1244,7 @@ impl SysOauthService {
         let stored_state_json = self
             .read_redis_string(&state_key, store)
             .await?
-            .ok_or_else(&state_invalid)?;
+            .ok_or_else(state_invalid)?;
         let state_info: OauthStateInfo =
             serde_json::from_str(&stored_state_json).map_err(|_| state_invalid())?;
         if !binding_matches(
@@ -1458,7 +1458,7 @@ impl SysOauthService {
         let stored_json = self
             .read_redis_string(&handoff_key, store)
             .await?
-            .ok_or_else(&handoff_invalid)?;
+            .ok_or_else(handoff_invalid)?;
         let info: HandoffInfo =
             serde_json::from_str(&stored_json).map_err(|_| handoff_invalid())?;
         if !binding_matches(
@@ -1477,7 +1477,7 @@ impl SysOauthService {
             .read_and_delete_redis_string(&handoff_key, store)
             .await?
             .filter(|consumed| consumed == &stored_json)
-            .ok_or_else(&handoff_invalid)?;
+            .ok_or_else(handoff_invalid)?;
 
         // 提供商必须仍存活（provider_code 全局唯一）；否则不写孤儿绑定。
         if !self.provider_repo.exists_by_code(&info.provider).await? {

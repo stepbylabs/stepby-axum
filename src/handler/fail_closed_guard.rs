@@ -362,6 +362,23 @@ mod fail_closed_mod {
                  指数退避重试 + ERROR 留痕，OutboundGuard::start(\"siem\") 记结局指标，\
                  不阻塞任何业务请求。给整条长驻循环套固定总超时会截断合法的多批导出",
             ),
+            (
+                "src/service/ws_realtime_service.rs",
+                "run_publisher_worker(store, rx, publisher_shutdown)",
+                "b680 跨实例 WS 推送发布 worker：长驻循环（带 common::shutdown 优雅停机）。\
+                 每帧 publish_realtime 内部有 Redis 命令级 cmd_timeout 超时，并逐帧 \
+                 AssertUnwindSafe + catch_unwind 隔离 panic；队列有界 try_send，Redis 故障\
+                 只丢弃提示帧并 WARN，不阻塞业务请求。给整条长驻循环套固定总超时会让 worker \
+                 到期退出、跨实例推送永久失效",
+            ),
+            (
+                "src/service/ws_realtime_service.rs",
+                "run_subscriber_worker(sub_store, hub, subscriber_shutdown)",
+                "b680 跨实例 WS 推送订阅 worker：长驻循环（带 common::shutdown 优雅停机）。\
+                 建连受 REDIS_CONN_TIMEOUT_SECS 超时限制，收帧受 SUBSCRIBE_IDLE_TIMEOUT 空闲\
+                 看门狗限制（超时即重建连接），建连与帧处理均逐次 AssertUnwindSafe + \
+                 catch_unwind 隔离 panic，断线按指数退避重连并 WARN 留痕；不得套固定总超时",
+            ),
         ];
         let mut violations = Vec::new();
         let mut checked = 0usize;

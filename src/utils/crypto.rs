@@ -1009,6 +1009,51 @@ pub fn decrypt_bytes(blob: Vec<u8>, master_key: &str) -> anyhow::Result<Vec<u8>>
     decrypt_bytes_with_previous(blob, master_key, "")
 }
 
+/// 在线会话信息（P1-19 方案 B：存储于 Redis `online:{token_hash}`）
+///
+/// 登录时由 `auth_service::finalize_login` 写入，登出/强退时删除。
+/// 替代旧的 `online:{info_id}` → token 方案，解决：
+/// - logout 未 DEL online key 导致用户登出后仍显示在线 30 分钟
+/// - 30 分钟硬窗口与 JWT 24h 有效期不一致
+///
+/// JSON 序列化后存入 Redis，list 接口 SCAN + MGET 直接解析，无需查 sys_logininfor 表。
+///
+/// 字段兼容性：`dept_name` 为 v2.9 新增字段，使用 `#[serde(default)]` 保证旧版本写入的
+/// JSON 在反序列化时填默认空字符串，避免旧会话因字段缺失反序列化失败。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OnlineSession {
+    /// 用户 ID
+    pub user_id: i64,
+    /// 用户名
+    pub username: String,
+    /// 登录 IP
+    pub ip: String,
+    /// 登录时间（`%Y-%m-%d %H:%M:%S` 格式）
+    pub login_time: String,
+    /// 浏览器类型
+    pub browser: String,
+    /// 操作系统
+    pub os: String,
+    /// JWT 唯一 ID（关联 JWT claims.jti）
+    pub jti: String,
+    /// 部门名称（v2.9 新增，旧 JSON 反序列化时默认空字符串）
+    #[serde(default)]
+    pub dept_name: String,
+    /// JWT 过期时间戳（UTC 秒，v2.13 新增用于 force_logout 精确计算黑名单 TTL）
+    /// 旧 JSON 反序列化时默认 0，force_logout 时回退到 jwt.expire_hours 保守上界
+    #[serde(default)]
+    pub exp: i64,
+    /// 令牌来源（v4-F2 新增）：`login` = 平台登录会话（缺省），`sso` = SSO Provider 签发的
+    /// 不透明 access_token。旧 JSON 反序列化时默认 `login`，在线列表/强退据此区分展示与清理。
+    #[serde(default)]
+    pub source: String,
+    /// 所属租户 ID（Phase 3 新增，`0` = 平台租户）。在线用户域按租户分层展示与
+    /// 定向踢线（租户停用/删除/到期）依赖此字段；旧 JSON 反序列化时默认 0，
+    /// 踢线侧对 0 值按 `user_id` 回查 `sys_user.tenant_id` 兜底。
+    #[serde(default)]
+    pub tenant_id: i64,
+}
+
 #[cfg(test)]
 mod crypto_tests {
     use super::*;
@@ -2034,49 +2079,4 @@ mod crypto_tests {
         // 空密钥加密必须拒绝（encrypt 侧 fail-closed）
         assert!(encrypt_bytes(b"x", "").is_err());
     }
-}
-
-/// 在线会话信息（P1-19 方案 B：存储于 Redis `online:{token_hash}`）
-///
-/// 登录时由 `auth_service::finalize_login` 写入，登出/强退时删除。
-/// 替代旧的 `online:{info_id}` → token 方案，解决：
-/// - logout 未 DEL online key 导致用户登出后仍显示在线 30 分钟
-/// - 30 分钟硬窗口与 JWT 24h 有效期不一致
-///
-/// JSON 序列化后存入 Redis，list 接口 SCAN + MGET 直接解析，无需查 sys_logininfor 表。
-///
-/// 字段兼容性：`dept_name` 为 v2.9 新增字段，使用 `#[serde(default)]` 保证旧版本写入的
-/// JSON 在反序列化时填默认空字符串，避免旧会话因字段缺失反序列化失败。
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct OnlineSession {
-    /// 用户 ID
-    pub user_id: i64,
-    /// 用户名
-    pub username: String,
-    /// 登录 IP
-    pub ip: String,
-    /// 登录时间（`%Y-%m-%d %H:%M:%S` 格式）
-    pub login_time: String,
-    /// 浏览器类型
-    pub browser: String,
-    /// 操作系统
-    pub os: String,
-    /// JWT 唯一 ID（关联 JWT claims.jti）
-    pub jti: String,
-    /// 部门名称（v2.9 新增，旧 JSON 反序列化时默认空字符串）
-    #[serde(default)]
-    pub dept_name: String,
-    /// JWT 过期时间戳（UTC 秒，v2.13 新增用于 force_logout 精确计算黑名单 TTL）
-    /// 旧 JSON 反序列化时默认 0，force_logout 时回退到 jwt.expire_hours 保守上界
-    #[serde(default)]
-    pub exp: i64,
-    /// 令牌来源（v4-F2 新增）：`login` = 平台登录会话（缺省），`sso` = SSO Provider 签发的
-    /// 不透明 access_token。旧 JSON 反序列化时默认 `login`，在线列表/强退据此区分展示与清理。
-    #[serde(default)]
-    pub source: String,
-    /// 所属租户 ID（Phase 3 新增，`0` = 平台租户）。在线用户域按租户分层展示与
-    /// 定向踢线（租户停用/删除/到期）依赖此字段；旧 JSON 反序列化时默认 0，
-    /// 踢线侧对 0 值按 `user_id` 回查 `sys_user.tenant_id` 兜底。
-    #[serde(default)]
-    pub tenant_id: i64,
 }
