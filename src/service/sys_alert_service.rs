@@ -398,6 +398,12 @@ impl SysAlertService {
         }
     }
 
+    /// 注入进程内 WebSocket 定向通道（b679）：告警通知走站内信渠道时实时提醒收件人。
+    pub fn with_ws_hub(mut self, ws_hub: Arc<crate::state::WsHub>) -> Self {
+        self.msg_service.set_ws_hub(ws_hub);
+        self
+    }
+
     // ==================== CRUD ====================
 
     /// 分页查询告警规则（name 模糊 / metric 精确 / enabled 精确 + 动态排序）
@@ -1622,6 +1628,7 @@ pub async fn alert_eval_once(
     db: DatabaseConnection,
     store: Arc<dyn SharedStore>,
     config: Arc<Settings>,
+    ws_hub: Option<Arc<crate::state::WsHub>>,
 ) -> Result<AlertEvalOutcome, Box<dyn std::error::Error + Send + Sync>> {
     // b92 N-90-2：调度器与 registry 手动执行都走这里，必须与单条手动评估共用同一把闸。
     // 闸满 ⇒ 本轮跳过（下一分钟重试，规则不丢），但 WARN + 决策指标都要留痕——
@@ -1641,7 +1648,10 @@ pub async fn alert_eval_once(
             return Ok(AlertEvalOutcome::GateBusy);
         }
     };
-    let service = SysAlertService::new(db, store, config);
+    let service = match ws_hub {
+        Some(ws_hub) => SysAlertService::new(db, store, config).with_ws_hub(ws_hub),
+        None => SysAlertService::new(db, store, config),
+    };
     let stats = service.evaluate_all().await?;
     if stats.evaluated == 0 {
         return Ok(AlertEvalOutcome::NoEnabledRules);
@@ -1667,6 +1677,7 @@ pub fn register_alert_eval_task(
     db: DatabaseConnection,
     store: Arc<dyn SharedStore>,
     config: Arc<Settings>,
+    ws_hub: Option<Arc<crate::state::WsHub>>,
 ) {
     crate::scheduler::registry::register_task(
         "alertEvalTask.run",
@@ -1674,11 +1685,12 @@ pub fn register_alert_eval_task(
             let db = db.clone();
             let store = store.clone();
             let config = config.clone();
+            let ws_hub = ws_hub.clone();
             // 手动执行页展示的是人话摘要：结局类型 → `message()`（与自动调度同一份文案，
             // 避免两处各写一份）。b412 起结局是类型而非字符串，日志级别由调度器按
             // `did_work()` 判定。
             Box::pin(async move {
-                alert_eval_once(db, store, config)
+                alert_eval_once(db, store, config, ws_hub)
                     .await
                     .map(|outcome| outcome.message())
             })

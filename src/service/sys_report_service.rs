@@ -529,6 +529,12 @@ impl SysReportService {
         }
     }
 
+    /// 注入进程内 WebSocket 定向通道（b679）：报表订阅站内信推送成功时实时提醒。
+    pub fn with_ws_hub(mut self, ws_hub: Arc<crate::state::WsHub>) -> Self {
+        self.msg_service.set_ws_hub(ws_hub);
+        self
+    }
+
     /// 解析逗号分隔 id 列表（严格：任一项非法即 400，不静默丢弃）
     pub fn parse_ids(ids: &str) -> Result<Vec<i64>, ServiceError> {
         Ok(parse_id_list::<i64>(ids)?)

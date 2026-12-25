@@ -683,6 +683,9 @@ pub struct SysMsgService {
     /// CAS 认领只挡"同一快照并发"，挡不住"dispatch 在途 + 新快照二次认领"——
     /// 必须按 log_id 加跨实例闸覆盖"认领 → 投递 → 回写"整窗。
     store: Arc<dyn SharedStore>,
+    /// b679：站内信成功投递/重试成功后向目标用户在线连接推 `siteMessage` 提示帧。
+    /// `None` = 无在线通道（单元测试、仅做清理的临时实例），推送静默跳过，不影响落库。
+    ws_hub: Option<Arc<crate::state::WsHub>>,
 }
 
 /// 云厂商模板制投递上下文（G-07 扩展）：云端模板 code + **已解析**的渲染参数。
@@ -715,7 +718,52 @@ impl SysMsgService {
                 store.clone(),
             ),
             store,
+            ws_hub: None,
         }
+    }
+
+    /// 注入进程内 WebSocket 定向通道注册表（b679）
+    ///
+    /// 需与 `AppState.ws_hub` 为同一 `Arc`，否则推送会发往另一份空注册表。
+    pub fn with_ws_hub(mut self, ws_hub: Arc<crate::state::WsHub>) -> Self {
+        self.ws_hub = Some(ws_hub);
+        self
+    }
+
+    /// 就地注入 WebSocket 定向通道注册表（供外层 Service 的 builder 透传）
+    pub fn set_ws_hub(&mut self, ws_hub: Arc<crate::state::WsHub>) {
+        self.ws_hub = Some(ws_hub);
+    }
+
+    /// 站内信真实送达后向收件人推 `siteMessage` 提示帧（b679）
+    ///
+    /// 判据与收件箱可见条件同形：仅 `site` 渠道 + 成功且带 `send_time`（被偏好抑制的
+    /// 记录不算送达，不推送）。帧只带 `action` 与 `logId`，不携带主题/正文；前端收到后
+    /// 重新拉取收件箱与未读数，权限与租户边界仍由 HTTP 登录态校验，不依赖 WS 载荷。
+    fn notify_site_delivered(
+        &self,
+        channel: &SysMsgChannelModel,
+        log_id: i64,
+        to_addr: &str,
+        delivered: bool,
+    ) {
+        if !delivered || channel.channel_type != "site" {
+            return;
+        }
+        let Some(ws_hub) = self.ws_hub.as_ref() else {
+            return;
+        };
+        let Ok(user_id) = to_addr.trim().parse::<i64>() else {
+            return;
+        };
+        if user_id <= 0 {
+            return;
+        }
+        ws_hub.broadcast_to_user(
+            user_id,
+            "siteMessage",
+            serde_json::json!({ "action": "received", "logId": log_id }),
+        );
     }
 
     /// G-16：按编码渲染平台默认模板（不做渠道查找/不落发送记录）
@@ -2558,6 +2606,10 @@ impl SysMsgService {
         if let Some(e) = deferred_error {
             return Err(e);
         }
+        // 收件箱可见条件同源（b678）：只有真实送达才写 send_time；被偏好抑制写 status='0'
+        // 但 send_time=None，不得推送提醒。只认 send_time，不再另写一遍状态字面比较。
+        let delivered = model.send_time.is_some();
+        self.notify_site_delivered(&channel, model.log_id, &model.to_addr, delivered);
         Ok(model)
     }
 
@@ -3048,6 +3100,9 @@ impl SysMsgService {
                     };
 
                     let terminal_dead = status == "1";
+                    // b679：重试真实送达（带 send_time）同样触发站内信实时提醒；
+                    // 被偏好抑制（无 send_time）与失败行不推送。与收件箱同源判据只认 send_time。
+                    let delivered = send_time.is_some();
                     let am = SysMsgSendLogActiveModel {
                         log_id: Set(log_id),
                         status: Set(Some(status)),
@@ -3057,6 +3112,7 @@ impl SysMsgService {
                         ..Default::default()
                     };
                     self.send_log_repo.update(am).await?;
+                    self.notify_site_delivered(&channel, log_id, &log.to_addr, delivered);
                     if terminal_dead {
                         crate::observability::metrics::MetricsRegistry::global()
                             .record_notify_channel_dead_letter(&channel.channel_type);

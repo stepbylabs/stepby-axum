@@ -144,6 +144,12 @@ impl AlertmanagerService {
         }
     }
 
+    /// 注入进程内 WebSocket 定向通道（b679）：Alertmanager 入站路由到站内信渠道时实时提醒。
+    pub fn with_ws_hub(mut self, ws_hub: Arc<crate::state::WsHub>) -> Self {
+        self.msg_service.set_ws_hub(ws_hub);
+        self
+    }
+
     /// 处理一批 Alertmanager 告警。
     pub async fn process(
         &self,

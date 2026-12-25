@@ -2125,3 +2125,194 @@ async fn test_my_site_message_inbox_chain() {
         .await,
     );
 }
+
+/// b679：站内信「真实送达 → WebSocket 定向提醒」全链路。
+///
+/// 启动真实 HTTP 服务并以生产唯一方式（`Sec-WebSocket-Protocol: bearer.<jwt>`）建立
+/// admin 的 WS 连接，验证：
+/// 1. `POST /system/msg/send` 站内信真实送达（status=0 + sendTime）→ 立即收到
+///    `siteMessage` 帧，载荷带 `action=received` 与对应 `logId`；
+/// 2. `retry_pending` 把待重试站内信真实送达 → 同样收到 `siteMessage`（重试路径不漏推）；
+/// 3. 投递失败（目标用户不存在，status=2 无 sendTime）→ 不推送（不得把失败提示成新消息）。
+type SiteWsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// 带超时读取站内信提醒测试的下一帧文本（避免测试挂起）。
+async fn recv_site_ws_text(ws: &mut SiteWsStream, label: &str) -> String {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message as WsFrame;
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+        .await
+        .unwrap_or_else(|_| panic!("{label}: 等待服务端消息超时"))
+        .expect("连接意外关闭");
+    match frame {
+        Ok(WsFrame::Text(text)) => text.to_string(),
+        other => panic!("{label}: 期望文本帧，实际: {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_site_message_ws_push_chain() {
+    use crate::entity::sys_msg_send_log as log_entity;
+    use futures_util::StreamExt;
+    use sea_orm::{EntityTrait, Set};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let ctx = TestContext::new().await;
+    let suffix = unique_suffix();
+    let channel_code = format!("it_push_site_{suffix}");
+    let template_code = format!("it_push_tpl_{suffix}");
+    let admin_id = 1_i64;
+
+    ctx.assert_ok(
+        &ctx.post_json(
+            "/system/msg/channel",
+            serde_json::json!({
+                "channelName": "it_push_站内渠道",
+                "channelCode": channel_code,
+                "channelType": "site",
+                "status": "0"
+            }),
+        )
+        .await,
+    );
+    ctx.assert_ok(
+        &ctx.post_json(
+            "/system/msg/template",
+            serde_json::json!({
+                "templateName": "it_push_站内模板",
+                "templateCode": template_code,
+                "channelCode": channel_code,
+                "templateSubject": "【实时提醒】{{title}}",
+                "templateContent": "站内信正文：{{title}}",
+                "status": "0"
+            }),
+        )
+        .await,
+    );
+
+    // 真实 HTTP 服务（含 `/ws` 路由）
+    let app = crate::router::build_app(ctx.state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定测试端口失败");
+    let addr = listener.local_addr().expect("获取监听地址失败");
+    tokio::spawn(async move {
+        let router = app.into_make_service_with_connect_info::<SocketAddr>();
+        if let Err(e) = axum::serve(listener, router).await {
+            eprintln!("测试站内信 WS 服务异常退出: {e}");
+        }
+    });
+
+    let mut request = format!("ws://{addr}/ws")
+        .into_client_request()
+        .expect("构造握手请求失败");
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        axum::http::HeaderValue::from_str(&format!("bearer.{}", ctx.token))
+            .expect("token 可作为合法头部值"),
+    );
+    let (mut ws, _resp) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("WS 握手应成功");
+
+    // 欢迎帧
+    let welcome = recv_site_ws_text(&mut ws, "欢迎").await;
+    let welcome_json: serde_json::Value =
+        serde_json::from_str(&welcome).expect("欢迎消息 JSON 解析失败");
+    assert_eq!(welcome_json["type"], "system", "欢迎帧类型应为 system");
+    assert_eq!(welcome_json["data"]["kind"], "connected");
+
+    // ① 首投成功 → 定向 siteMessage 帧
+    let v = ctx
+        .post_json(
+            "/system/msg/send",
+            serde_json::json!({
+                "templateCode": template_code,
+                "channelCode": channel_code,
+                "toAddr": admin_id.to_string(),
+                "params": { "title": "实时提醒-首投" }
+            }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    let first_log_id = v["data"]["logId"].as_i64().expect("send 应返回 logId");
+    assert_eq!(
+        v["data"]["status"].as_str(),
+        Some("0"),
+        "站内信应落成功: {v}"
+    );
+    let pushed_text = recv_site_ws_text(&mut ws, "首投提醒").await;
+    let pushed: serde_json::Value =
+        serde_json::from_str(&pushed_text).expect("siteMessage JSON 解析失败");
+    assert_eq!(
+        pushed["type"], "siteMessage",
+        "应收到 siteMessage 帧: {pushed}"
+    );
+    assert_eq!(pushed["data"]["action"], "received");
+    assert_eq!(pushed["data"]["logId"].as_i64(), Some(first_log_id));
+
+    // ② 重试路径：插入待重试站内信 → retry_pending 真实送达 → 同样收到提醒
+    let now = crate::common::datetime::now_naive();
+    let pending = log_entity::Entity::insert(log_entity::ActiveModel {
+        tenant_id: Set(0),
+        template_code: Set(Some(template_code.clone())),
+        channel_code: Set(Some(channel_code.clone())),
+        to_addr: Set(admin_id.to_string()),
+        subject: Set(Some("【实时提醒】重试消息".to_string())),
+        content: Set(Some("站内信正文：重试".to_string())),
+        status: Set(Some("2".to_string())),
+        retry_count: Set(Some(0)),
+        max_retry_count: Set(Some(2)),
+        last_error: Set(Some("首次投递失败".to_string())),
+        create_time: Set(Some(now)),
+        ..Default::default()
+    })
+    .exec_with_returning(&ctx.state.db)
+    .await
+    .expect("插入待重试站内信行");
+    let processed = ctx
+        .state
+        .msg_service
+        .retry_pending(10, 0)
+        .await
+        .expect("retry_pending 应成功");
+    assert!(processed >= 1, "刚插入的待重试行应被本轮处理");
+    let retry_text = recv_site_ws_text(&mut ws, "重试提醒").await;
+    let retry_pushed: serde_json::Value =
+        serde_json::from_str(&retry_text).expect("重试 siteMessage JSON 解析失败");
+    assert_eq!(retry_pushed["type"], "siteMessage");
+    assert_eq!(retry_pushed["data"]["action"], "received");
+    assert_eq!(
+        retry_pushed["data"]["logId"].as_i64(),
+        Some(pending.log_id),
+        "重试成功后应推送对应 logId"
+    );
+
+    // ③ 投递失败（目标用户不存在）→ 不推送
+    let failed = ctx
+        .post_json(
+            "/system/msg/send",
+            serde_json::json!({
+                "templateCode": template_code,
+                "channelCode": channel_code,
+                "toAddr": "999999999",
+                "params": { "title": "失败不应提醒" }
+            }),
+        )
+        .await;
+    ctx.assert_ok(&failed);
+    assert_eq!(
+        failed["data"]["status"].as_str(),
+        Some("2"),
+        "不存在的站内信目标应落待重试失败: {failed}"
+    );
+    let no_push = tokio::time::timeout(std::time::Duration::from_millis(300), ws.next()).await;
+    assert!(
+        no_push.is_err(),
+        "投递失败不得推送 siteMessage（否则用户会被失败通知误导）"
+    );
+
+    let _ = ws.close(None).await;
+}

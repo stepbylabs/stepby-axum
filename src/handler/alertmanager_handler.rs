@@ -103,7 +103,8 @@ pub async fn webhook(
         state.store.clone(),
         state.config.clone(),
         state.observability.metrics.clone(),
-    );
+    )
+    .with_ws_hub(state.ws_hub.clone());
     match service.process(payload).await {
         Ok(result) => json_response(StatusCode::OK, result),
         Err(AlertmanagerWebhookError::InvalidPayload(reason)) => {

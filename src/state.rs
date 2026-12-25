@@ -40,6 +40,111 @@ pub struct WsConn {
     pub tx: mpsc::Sender<WsMessage>,
 }
 
+/// 进程内 WebSocket 连接注册表与定向投递入口（b679 从 `AppState` 抽出）
+///
+/// 消息/告警/报表/流程/调度器等后台 Service 需要向在线用户的 WebSocket 连接推送提示，
+/// 但它们的构造过程拿不到完整的 `AppState`。把连接注册表做成可共享的 `Arc<WsHub>`，
+/// 由启动引导创建同一份实例并注入 `AppState` 与调度器，所有发送路径消费同一注册表，
+/// 不需要为推送再引入全局静态或第二套连接表。
+///
+/// 多实例部署语义与既有定向推送一致：本注册表只覆盖**当前进程**的连接；
+/// 跨实例扩展可后续改为 Redis Pub/Sub。
+#[derive(Default)]
+pub struct WsHub {
+    users: RwLock<HashMap<i64, Vec<WsConn>>>,
+}
+
+impl WsHub {
+    /// 注册一个用户的 WebSocket 连接发送端（连接建立时调用）
+    pub fn register(&self, user_id: i64, tenant_id: i64, tx: mpsc::Sender<WsMessage>) {
+        let mut users = self.users.write().unwrap_or_else(|e| e.into_inner());
+        users
+            .entry(user_id)
+            .or_default()
+            .push(WsConn { tenant_id, tx });
+    }
+
+    /// 注销一个用户的 WebSocket 连接发送端（连接关闭时调用）
+    pub fn unregister(&self, user_id: i64, tx: &mpsc::Sender<WsMessage>) {
+        let mut users = self.users.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(conns) = users.get_mut(&user_id) {
+            conns.retain(|c| !c.tx.same_channel(tx));
+            if conns.is_empty() {
+                users.remove(&user_id);
+            }
+        }
+    }
+
+    /// 定向推送消息到指定用户的全部活跃 WebSocket 连接（P0-2）
+    ///
+    /// 队列满时丢这一帧并计数（见 [`crate::common::ws_queue`]）；帧是提示通道，
+    /// 客户端收到后应回源读取权威状态。
+    pub fn broadcast_to_user(&self, user_id: i64, msg_type: &str, data: serde_json::Value) {
+        let msg = WsMessage::new(msg_type, data);
+        let users = self.users.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(conns) = users.get(&user_id) {
+            for conn in conns {
+                if ws_queue::deliver(ws_queue::Scope::User, &conn.tx, msg.clone())
+                    != ws_queue::QueueOutcome::Delivered
+                {
+                    tracing::debug!(
+                        user_id,
+                        msg_type,
+                        "WebSocket 定向投递未入队（结局与规模见 /metrics 的 stepby_ws_queue_total）"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 向指定租户的全部活跃连接推送消息（公告实时链路，b100）
+    pub fn broadcast_to_tenant(
+        &self,
+        tenant_id: i64,
+        msg_type: &str,
+        data: serde_json::Value,
+    ) -> usize {
+        let msg = WsMessage::new(msg_type, data);
+        let users = self.users.read().unwrap_or_else(|e| e.into_inner());
+        let mut delivered = 0usize;
+        for conns in users.values() {
+            for conn in conns.iter().filter(|c| c.tenant_id == tenant_id) {
+                if ws_queue::deliver(ws_queue::Scope::Tenant, &conn.tx, msg.clone())
+                    == ws_queue::QueueOutcome::Delivered
+                {
+                    delivered += 1;
+                } else {
+                    tracing::debug!(
+                        tenant_id,
+                        msg_type,
+                        "WebSocket 租户广播未入队（结局与规模见 /metrics 的 stepby_ws_queue_total）"
+                    );
+                }
+            }
+        }
+        delivered
+    }
+
+    /// 定向队列的实时快照（`/metrics` 的"事实"那一栏，b156）
+    pub fn ws_queue_snapshot(&self) -> ws_queue::QueueSnapshot {
+        let users = self.users.read().unwrap_or_else(|e| e.into_inner());
+        let mut live_connections = 0usize;
+        let mut min_remaining_frames: Option<usize> = None;
+        for conns in users.values() {
+            for conn in conns {
+                live_connections += 1;
+                let remaining = conn.tx.capacity();
+                min_remaining_frames =
+                    Some(min_remaining_frames.map_or(remaining, |cur| cur.min(remaining)));
+            }
+        }
+        ws_queue::QueueSnapshot {
+            live_connections,
+            min_remaining_frames,
+        }
+    }
+}
+
 /// 应用全局共享状态
 /// 通过 Axum `State<Arc<AppState>>` 注入到所有 handler
 /// 注：AppState 本身无需 Clone，因始终通过 `Arc<AppState>` 共享
@@ -166,19 +271,14 @@ pub struct AppState {
     pub hot_storage: arc_swap::ArcSwapOption<HotStorageBackend>,
     /// WebSocket 全局广播通道（实时通知推送）
     pub ws_broadcast: broadcast::Sender<WsMessage>,
-    /// WebSocket 按用户定向通道注册表（user_id → 该用户全部活跃连接）
+    /// WebSocket 按用户/租户定向通道注册表（b679：由 `WsHub` 统一承载并共享给后台 Service）
     ///
-    /// 安全设计（P0-2 越权广播修复）：`forceLogout`、`taskProgress` 等含他人会话/身份
-    /// 信息的消息不再经全局广播推送给所有在线客户端，而是通过本注册表**定向**投递到
-    /// 目标用户的连接。全局广播（`broadcast`）仅保留给公告等公开消息。
+    /// 安全设计（P0-2 越权广播修复）：`forceLogout`、`taskProgress`、`siteMessage` 等
+    /// 含用户身份/会话信息的消息不再经全局广播推送给所有在线客户端，而是通过本注册表
+    /// **定向**投递到目标用户的连接。全局广播（`broadcast`）仅保留给公告等公开消息。
     ///
     /// 每条连接登记**握手时的租户**（b100）：公告发布/关闭/删除只推给同租户在线客户端。
-    /// 租户从 JWT `tid` 取（与 auth 中间件的租户判定同源），不在推送时回查数据库。
-    ///
-    /// 注意：本注册表为进程内内存结构，仅覆盖当前实例的连接；多实例部署时定向消息
-    /// 只投递到本实例内的目标用户连接（与限流/调度器一致的单实例语义），跨实例扩展
-    /// 可后续改为 Redis Pub/Sub。
-    pub ws_users: RwLock<HashMap<i64, Vec<WsConn>>>,
+    pub ws_hub: Arc<WsHub>,
     /// 应用可观测性句柄（慢请求缓冲 / 错误聚合总线 / Prometheus 指标）
     ///
     /// 由 `observability::Observability::global()` 提供（进程级全局共享），
@@ -203,117 +303,42 @@ impl AppState {
     ///
     /// `tenant_id` 为握手 JWT 的 `tid`；公告推送按它过滤（见 [`WsConn`]）。
     pub fn register_ws_user(&self, user_id: i64, tenant_id: i64, tx: mpsc::Sender<WsMessage>) {
-        // 锁中毒容错：与 broadcast_to_user 同款范式（unwrap_or_else into_inner），
-        // 避免某线程 panic 污染锁后，WS 注册/注销链路被放大为进程级连锁 panic（W-6/5-3）
-        let mut users = self.ws_users.write().unwrap_or_else(|e| e.into_inner());
-        users
-            .entry(user_id)
-            .or_default()
-            .push(WsConn { tenant_id, tx });
+        self.ws_hub.register(user_id, tenant_id, tx);
     }
 
     /// 注销一个用户的 WebSocket 连接发送端（连接关闭时调用）
     pub fn unregister_ws_user(&self, user_id: i64, tx: &mpsc::Sender<WsMessage>) {
-        let mut users = self.ws_users.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(conns) = users.get_mut(&user_id) {
-            conns.retain(|c| !c.tx.same_channel(tx));
-            if conns.is_empty() {
-                users.remove(&user_id);
-            }
-        }
+        self.ws_hub.unregister(user_id, tx);
     }
 
     /// 定向推送消息到指定用户的全部活跃 WebSocket 连接（P0-2）
     ///
     /// 与全局广播不同，仅目标用户的连接收到；用户不在线时静默丢弃。
-    /// 用于 forceLogout（含 tokenHash/userId/userName）与 taskProgress 等
+    /// 用于 forceLogout（含 tokenHash/userId/userName）、taskProgress 与 siteMessage 等
     /// 仅与特定用户相关的消息，杜绝跨用户信息泄漏。
-    ///
-    /// 队列满时**丢这一帧并计数**（不阻塞、不报错）：WS 帧是提示通道，撤权权威在
-    /// 共享态、进度权威在库，客户端下一次取数即补齐 —— 理由与三档结局见
-    /// [`crate::common::ws_queue`] 的模块文档（b156 收 N-155-E）。
     pub fn broadcast_to_user(&self, user_id: i64, msg_type: &str, data: serde_json::Value) {
-        let msg = WsMessage::new(msg_type, data);
-        // 锁中毒容错：与 scheduler/registry.rs 同款范式（unwrap_or_else into_inner），
-        // 避免某线程 panic 污染锁后，所有发送方（含审批超时扫描任务）连锁 panic（V6-E6/5-3）
-        let users = self.ws_users.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(conns) = users.get(&user_id) {
-            for conn in conns {
-                // 投递一律经唯一通道：入队 + 计数 + 首告 WARN 一起做（两处发送点各写一遍
-                // 就有两个严格度，㉘）。结局只在本函数用于 debug 归因——
-                // 「谁被丢了」按 user_id 定位，「丢过没有」按 /metrics 定位。
-                if ws_queue::deliver(ws_queue::Scope::User, &conn.tx, msg.clone())
-                    != ws_queue::QueueOutcome::Delivered
-                {
-                    tracing::debug!(
-                        user_id,
-                        msg_type,
-                        "WebSocket 定向投递未入队（结局与规模见 /metrics 的 stepby_ws_queue_total）"
-                    );
-                }
-            }
-        }
+        self.ws_hub.broadcast_to_user(user_id, msg_type, data);
     }
 
     /// 向**指定租户**的全部活跃连接推送消息（公告实时链路，b100）
     ///
-    /// 为什么不是全局广播：`sys_notice` 带 `tenant_id`，租户 A 的公告不该出现在
-    /// 租户 B 的通知铃铛里。此前 `broadcast()` 全仓零调用点（前端订阅 `notice`
-    /// 却永远收不到），本方法把"公告发布"接上，同时把越权面收在租户边界内。
-    ///
     /// 返回投递到的连接数（0 = 该租户无在线用户，属正常路径）。
-    ///
-    /// "投递到"只算**真的入队**的那些连接：队列满与连接收尾都不计入，
-    /// 三档各自的规模由 `/metrics` 的 `stepby_ws_queue_total{scope="tenant"}` 给，
-    /// 这个返回值只回答"这次有几条连接收到了提示"。
+    /// "投递到"只算**真的入队**的那些连接：队列满与连接收尾都不计入。
     pub fn broadcast_to_tenant(
         &self,
         tenant_id: i64,
         msg_type: &str,
         data: serde_json::Value,
     ) -> usize {
-        let msg = WsMessage::new(msg_type, data);
-        let users = self.ws_users.read().unwrap_or_else(|e| e.into_inner());
-        let mut delivered = 0usize;
-        for conns in users.values() {
-            for conn in conns.iter().filter(|c| c.tenant_id == tenant_id) {
-                if ws_queue::deliver(ws_queue::Scope::Tenant, &conn.tx, msg.clone())
-                    == ws_queue::QueueOutcome::Delivered
-                {
-                    delivered += 1;
-                } else {
-                    tracing::debug!(
-                        tenant_id,
-                        msg_type,
-                        "WebSocket 租户广播未入队（结局与规模见 /metrics 的 stepby_ws_queue_total）"
-                    );
-                }
-            }
-        }
-        delivered
+        self.ws_hub.broadcast_to_tenant(tenant_id, msg_type, data)
     }
 
     /// 定向队列的实时快照（`/metrics` 的"事实"那一栏，b156）。
     ///
-    /// 取 `min` 而不是均值或总和：均值会把"一条连接彻底堵死"摊平成"整体还有余量"，
-    /// 而那恰恰是运维需要看见的那一条。没有在册连接 ⇒ `None`（不是 0、不是容量）：
+    /// 没有在册连接 ⇒ `None`（不是 0、不是容量）：
     /// "没人"与"很空"必须是两个读数（与台账 b149 那条"故障与没有必须可区分"同族）。
     pub fn ws_queue_snapshot(&self) -> ws_queue::QueueSnapshot {
-        let users = self.ws_users.read().unwrap_or_else(|e| e.into_inner());
-        let mut live_connections = 0usize;
-        let mut min_remaining_frames: Option<usize> = None;
-        for conns in users.values() {
-            for conn in conns {
-                live_connections += 1;
-                let remaining = conn.tx.capacity();
-                min_remaining_frames =
-                    Some(min_remaining_frames.map_or(remaining, |cur| cur.min(remaining)));
-            }
-        }
-        ws_queue::QueueSnapshot {
-            live_connections,
-            min_remaining_frames,
-        }
+        self.ws_hub.ws_queue_snapshot()
     }
 
     /// 构建 AppState 时初始化全部 Service
@@ -333,6 +358,36 @@ impl AppState {
         ip_locator: Arc<IpLocator>,
         ip_location_service: IpLocationService,
         storage: Arc<dyn crate::storage::StorageBackend>,
+    ) -> Self {
+        Self::new_with_ws_hub(
+            db,
+            store,
+            redis_conn,
+            config,
+            job_scheduler,
+            ip_locator,
+            ip_location_service,
+            storage,
+            Arc::new(WsHub::default()),
+        )
+    }
+
+    /// 以调用方共享的 `WsHub` 构造 AppState（b679）
+    ///
+    /// 启动引导需让调度器内置任务与 AppState 共用同一连接注册表：调度器在
+    /// `AppState::new` 之前创建，两者各自 `Arc::new(WsHub)` 会导致后台任务推送只进
+    /// 自己的空注册表、在线用户永远收不到。集成测试与单元测试走 `new` 自建即可。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_ws_hub(
+        db: DatabaseConnection,
+        store: Arc<dyn crate::shared_store::SharedStore>,
+        redis_conn: Option<redis::aio::ConnectionManager>,
+        config: Arc<Settings>,
+        job_scheduler: Arc<JobScheduler>,
+        ip_locator: Arc<IpLocator>,
+        ip_location_service: IpLocationService,
+        storage: Arc<dyn crate::storage::StorageBackend>,
+        ws_hub: Arc<WsHub>,
     ) -> Self {
         // WebSocket 广播通道（容量 256，超出后旧消息被丢弃；客户端按需订阅）
         let (ws_broadcast, _) = broadcast::channel::<WsMessage>(256);
@@ -462,7 +517,8 @@ impl AppState {
             rate_limit_service: SysRateLimitService::new(db.clone(), store.clone()),
             // b304c：响应缓存句柄与 route_layer 挂载处共享同一实例（写路径失效需要）
             response_cache: crate::middleware::ResponseCache::default(),
-            alert_service: SysAlertService::new(db.clone(), store.clone(), config.clone()),
+            alert_service: SysAlertService::new(db.clone(), store.clone(), config.clone())
+                .with_ws_hub(ws_hub.clone()),
             // 字段级权限 M2：矩阵服务（三层开关判定链单一入口）
             field_perm_service,
             logininfor_service: SysLogininforService::new(db.clone()),
@@ -474,11 +530,13 @@ impl AppState {
                 crate::service::op_recording_replay::OpRecordingReplayService::new(db.clone()),
             recording_command_service:
                 crate::service::recording_command_service::RecordingCommandService::new(db.clone()),
-            msg_service: SysMsgService::new(db.clone(), config.clone(), store.clone()),
+            msg_service: SysMsgService::new(db.clone(), config.clone(), store.clone())
+                .with_ws_hub(ws_hub.clone()),
             flow_service: SysFlowService::new(
                 db.clone(),
                 config.clone(),
-                SysMsgService::new(db.clone(), config.clone(), store.clone()),
+                SysMsgService::new(db.clone(), config.clone(), store.clone())
+                    .with_ws_hub(ws_hub.clone()),
                 store.clone(),
             ),
             oauth_service: SysOauthService::new(
@@ -508,7 +566,8 @@ impl AppState {
                 store.clone(),
             ),
             http_debug_service: SysHttpDebugService::default(),
-            report_service: SysReportService::new(db.clone(), config.clone(), store.clone()),
+            report_service: SysReportService::new(db.clone(), config.clone(), store.clone())
+                .with_ws_hub(ws_hub.clone()),
             report_board_service:
                 crate::service::sys_report_board_service::SysReportBoardService::new(
                     db.clone(),
@@ -541,7 +600,7 @@ impl AppState {
             storage,
             hot_storage: arc_swap::ArcSwapOption::new(None),
             ws_broadcast,
-            ws_users: RwLock::new(HashMap::new()),
+            ws_hub,
             observability,
         }
     }

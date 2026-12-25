@@ -994,13 +994,17 @@ impl AppInitializer {
         );
 
         // 6. 创建调度器并加载任务（注入 ip_location_service 以支持 mmdb_auto_update 内置任务）
+        // b679：先建共享 WsHub，再同时注入调度器内置任务与 AppState（同一注册表），
+        // 保证后台任务产生的站内信实时提醒能到达当前进程的在线连接。
+        let ws_hub = Arc::new(crate::state::WsHub::default());
         tracing::info!("=== 初始化定时任务调度器 ===");
         let job_scheduler = Arc::new(
-            JobScheduler::new(
+            JobScheduler::new_with_ws_hub(
                 db.clone(),
                 store.clone(),
                 ip_location_service.clone(),
                 settings.clone(),
+                ws_hub.clone(),
             )
             .await?,
         );
@@ -1037,7 +1041,7 @@ impl AppInitializer {
         // 8. 构建 AppState（传入 scheduler + ip_locator + ip_location_service + storage）
         // 启动打印所需的监听地址（settings 的 Arc 即将移入 AppState，先取出）
         let (server_host, server_port) = (settings.server.host.clone(), settings.server.port);
-        let state = Arc::new(AppState::new(
+        let state = Arc::new(AppState::new_with_ws_hub(
             db,
             store,
             redis_conn,
@@ -1046,6 +1050,7 @@ impl AppInitializer {
             ip_locator,
             ip_location_service,
             storage,
+            ws_hub,
         ));
         // b642：导出定时订阅内置扫描任务（弱引用 AppState；测试 harness 不注册内置 cron）。
         state

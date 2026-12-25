@@ -302,7 +302,27 @@ impl JobScheduler {
         ip_location_service: crate::service::IpLocationService,
         config: Arc<Settings>,
     ) -> Result<Self, SchedulerError> {
-        Self::build(db, store, ip_location_service, config, true).await
+        Self::build(
+            db,
+            store,
+            ip_location_service,
+            config,
+            Arc::new(crate::state::WsHub::default()),
+            true,
+        )
+        .await
+    }
+
+    /// b679：生产引导用——与 `AppState` 共享同一份 `WsHub`，让内置任务的站内信实时推送
+    /// 能到达当前进程的在线连接（其余行为与 [`Self::new`] 等价，注册内置 cron）。
+    pub async fn new_with_ws_hub(
+        db: DatabaseConnection,
+        store: Arc<dyn crate::shared_store::SharedStore>,
+        ip_location_service: crate::service::IpLocationService,
+        config: Arc<Settings>,
+        ws_hub: Arc<crate::state::WsHub>,
+    ) -> Result<Self, SchedulerError> {
+        Self::build(db, store, ip_location_service, config, ws_hub, true).await
     }
 
     /// 测试 harness 专用：**不注册内置 cron**（invoke_target 注册照旧）。
@@ -323,7 +343,15 @@ impl JobScheduler {
         ip_location_service: crate::service::IpLocationService,
         config: Arc<Settings>,
     ) -> Result<Self, SchedulerError> {
-        Self::build(db, store, ip_location_service, config, false).await
+        Self::build(
+            db,
+            store,
+            ip_location_service,
+            config,
+            Arc::new(crate::state::WsHub::default()),
+            false,
+        )
+        .await
     }
 
     async fn build(
@@ -331,6 +359,7 @@ impl JobScheduler {
         store: Arc<dyn crate::shared_store::SharedStore>,
         ip_location_service: crate::service::IpLocationService,
         config: Arc<Settings>,
+        ws_hub: Arc<crate::state::WsHub>,
         register_builtin_crons: bool,
     ) -> Result<Self, SchedulerError> {
         let scheduler = TokioScheduler::new().await.map_err(|e| {
@@ -360,6 +389,7 @@ impl JobScheduler {
                 store.clone(),
                 ip_location_service,
                 config.clone(),
+                ws_hub.clone(),
             )
             .await
             {
@@ -486,10 +516,16 @@ impl JobScheduler {
         store: Arc<dyn crate::shared_store::SharedStore>,
         ip_location_service: crate::service::IpLocationService,
         config: Arc<Settings>,
+        ws_hub: Arc<crate::state::WsHub>,
     ) -> Result<(), SchedulerError> {
         // 先 clone 出登录异常检测任务所需的 db/store，避免被 cleanup_job 闭包 move 后无法使用
         let anomaly_db = db.clone();
         let anomaly_store = store.clone();
+        // b679：各内置任务闭包各自持有一份 WsHub（与 AppState 同一注册表）
+        let msg_retry_ws_hub = ws_hub.clone();
+        let report_sub_ws_hub = ws_hub.clone();
+        let alert_ws_hub = ws_hub.clone();
+        let flow_scan_ws_hub = ws_hub;
         // 审批超时扫描（flow_timeout_scan）所需：同样必须在 cleanup_job move db 之前克隆
         let flow_scan_db = db.clone();
         let flow_scan_store = store.clone();
@@ -630,6 +666,7 @@ impl JobScheduler {
             alert_db.clone(),
             alert_store.clone(),
             alert_config.clone(),
+            Some(alert_ws_hub.clone()),
         );
         add_builtin_job(
             scheduler,
@@ -640,9 +677,15 @@ impl JobScheduler {
                 let db = alert_db.clone();
                 let store = alert_store.clone();
                 let config = alert_config.clone();
+                let ws_hub = alert_ws_hub.clone();
                 Box::pin(async move {
-                    match crate::service::sys_alert_service::alert_eval_once(db, store, config)
-                        .await
+                    match crate::service::sys_alert_service::alert_eval_once(
+                        db,
+                        store,
+                        config,
+                        Some(ws_hub),
+                    )
+                    .await
                     {
                         // b412：只有**真评估过**才 info。默认部署（无启用告警规则）每分钟一轮，
                         // 无条件 info 等于 1440 行/天纯噪音，把真正的信号埋掉；同文件的
@@ -824,6 +867,7 @@ impl JobScheduler {
                 let db = msg_retry_db.clone();
                 let config = msg_retry_config.clone();
                 let store = msg_retry_store.clone();
+                let ws_hub = msg_retry_ws_hub.clone();
                 Box::pin(async move {
                     tracing::debug!("内置任务 msg_send_retry 开始执行：重试待重试消息批次");
 
@@ -847,7 +891,8 @@ impl JobScheduler {
                         db,
                         config,
                         store.clone(),
-                    );
+                    )
+                    .with_ws_hub(ws_hub);
 
                     match msg_service.retry_pending(MESSAGE_RETRY_BATCH, 0).await {
                         Ok(n) => {
@@ -946,6 +991,7 @@ impl JobScheduler {
                 let db = report_db.clone();
                 let config = report_config.clone();
                 let store = report_sub_store.clone();
+                let ws_hub = report_sub_ws_hub.clone();
                 Box::pin(async move {
                     tracing::debug!("内置任务 report_sub_due 开始执行：扫描到期的报表订阅");
 
@@ -967,7 +1013,8 @@ impl JobScheduler {
 
                     let report_service = crate::service::sys_report_service::SysReportService::new(
                         db, config, store,
-                    );
+                    )
+                    .with_ws_hub(ws_hub);
 
                     match report_service.run_due_subscriptions().await {
                         Ok(n) => {
@@ -1131,6 +1178,7 @@ impl JobScheduler {
                 let db = flow_scan_db.clone();
                 let config = flow_scan_config.clone();
                 let store = flow_scan_store.clone();
+                let ws_hub = flow_scan_ws_hub.clone();
                 Box::pin(async move {
                     // S-1 / 批次 1a：整轮互斥锁统一由 `[scheduler].cluster_mode` 驱动
                     // （`single`/`all` 不加锁；`leader` 一律加锁；`auto` 沿用
@@ -1151,7 +1199,8 @@ impl JobScheduler {
                         db.clone(),
                         config.clone(),
                         store.clone(),
-                    );
+                    )
+                    .with_ws_hub(ws_hub);
                     let flow_service = crate::service::sys_flow_service::SysFlowService::new(
                         db.clone(),
                         config.clone(),
@@ -3642,14 +3691,44 @@ mod tests {
         while let Some(pos) = body[idx..].find(needle) {
             let abs = idx + pos;
             let tail = &body[abs..];
-            let close = tail.find(')')?;
-            let call = &tail[..close];
-            let flag = if call.trim_end().ends_with(", true") {
-                true
-            } else if call.trim_end().ends_with(", false") {
-                false
-            } else {
-                return None; // 委派值不是字面量布尔 ⇒ 判据输入坏了，不猜
+            // 括号配平取完整实参表：实参里可能有 `Arc::new(WsHub::default())`
+            // 这类自带 `)` 的表达式，取第一个 `)` 会把调用截断成「非字面量」。
+            let mut depth = 0usize;
+            let mut close = None;
+            for (i, ch) in tail.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let close = close?;
+            // rustfmt 多行调用会在末参后留尾逗号：先去掉尾部空白与尾逗号再取末参。
+            let args = tail[needle.len()..close]
+                .trim_end()
+                .trim_end_matches(',')
+                .trim_end();
+            // 末位顶层实参必须恰为字面量 `true` / `false`（不靠字符串后缀猜）。
+            let mut arg_depth = 0usize;
+            let mut last_start = 0usize;
+            for (i, ch) in args.char_indices() {
+                match ch {
+                    '(' | '{' | '[' => arg_depth += 1,
+                    ')' | '}' | ']' => arg_depth = arg_depth.saturating_sub(1),
+                    ',' if arg_depth == 0 => last_start = i + 1,
+                    _ => {}
+                }
+            }
+            let flag = match args[last_start..].trim() {
+                "true" => true,
+                "false" => false,
+                _ => return None, // 委派值不是字面量布尔 ⇒ 判据输入坏了，不猜
             };
             hits.push(flag);
             idx = abs + needle.len();
@@ -3672,6 +3751,12 @@ mod tests {
             Some(false),
             "harness 入口必须委派 `Self::build(..., false)`（不注册内置 cron）"
         );
+        // b679：共享 WsHub 的生产入口同样必须注册内置 cron（调度器后台任务要推送站内信）
+        assert_eq!(
+            delegated_flag(src, "new_with_ws_hub"),
+            Some(true),
+            "共享 WsHub 入口必须委派 `Self::build(..., true)`（注册内置 cron）"
+        );
         // 反脆弱：判据自己必须能对坏形状返回 None（否则"恒 Some(true)"也能过）
         assert_eq!(
             delegated_flag("pub async fn new(   ) { Self::build(a, b, c, d) }", "new"),
@@ -3686,11 +3771,11 @@ mod tests {
             None,
             "一个函数里出现两个委派点必须判坏"
         );
-        // 采集面自证：生产视图里真的有两处 `Self::build(`（不是扫了个空文件）
+        // 采集面自证：生产视图里真的有三处 `Self::build(`（不是扫了个空文件）
         assert_eq!(
             src.matches("Self::build(").count(),
-            2,
-            "生产视图必须恰有两条委派点（new / new_without_builtin_crons）"
+            3,
+            "生产视图必须恰有三条委派点（new / new_without_builtin_crons / new_with_ws_hub）"
         );
     }
 
