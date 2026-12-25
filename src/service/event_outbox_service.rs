@@ -1,15 +1,18 @@
 // stepby-axum/src/service/event_outbox_service.rs
-//! 出站**领域事件**集成点（`[events]` 段）——**不是**内置消息队列。
+//! 出站**领域事件**集成点（`[events]` 段）——当前内置实现仅 webhook 契约。
 //!
 //! # 定位（项目准则⑥：原判"不进本仓"改为"提供集成点/开关"）
 //!
-//! 使用者对"事件驱动 / MQ / 数据同步"的诉求真实存在，但**不应**由本仓内置
-//! Kafka / RabbitMQ / Redis Stream：那会把使用者锁死在单一技术栈上，而绝大多数
-//! 中后台场景用不到真正的 MQ。故本模块只提供**出站事件契约**：
+//! 本模块当前只提供**出站事件契约**（默认 `off` 零依赖，不锁死任何 MQ 技术栈）：
 //!
 //! - `outbound = "webhook"` 时，领域事件以 HTTP POST 推到使用者自己声明的地址；
 //! - 接收端由使用者自己写（转发到 MQ / 发通知 / 灌数仓 / 归档审计）；
 //! - 契约稳定：信封 `{ source, event, occurredAt, data }`，事件名见下方 `EVENT_*` 常量。
+//!
+//! 可插拔 MQ（`[mq].provider = off | redis_stream | rabbitmq | kafka | nats`，默认 `off`，
+//! 启用后经事务型 outbox 投递）已纳入路线图
+//! `docs/optimization/message-queue-roadmap-2026-12-25.md`；在对应阶段真实落地前，
+//! 本模块不暴露未实现的 provider 或假分支。
 //!
 //! # 关闭态即现状
 //!
