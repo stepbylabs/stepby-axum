@@ -32,6 +32,7 @@ pub mod import_template;
 pub mod ip_location_service;
 pub mod mailer_service;
 pub mod mq_admin_service;
+pub mod mq_drivers;
 pub mod mq_service;
 pub mod op_recording;
 pub mod op_recording_replay;

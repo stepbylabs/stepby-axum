@@ -873,15 +873,16 @@ timeout_secs = 5         # 单次推送超时（秒），夹在 1..=60
 
 # ==================== 可插拔消息队列（MQ，b682） ====================
 # 默认 provider = "off"：不建连、不启 worker、不写 outbox，与改造前逐字节等价。
-# 启用时显式选择真实实现（当前已实现：off | redis_stream）：
-# - 非法/未实现 provider、缺必填连接项、Redis URL 为占位符或协议非法 ⇒ 启动 fail-closed 拒绝；
+# 启用时显式选择真实实现（当前已实现：off | redis_stream | rabbitmq | kafka | nats；
+# b685 外部驱动需分别以 Cargo feature mq-rabbitmq / mq-kafka / mq-nats 编译，未编译即拒启）：
+# - 非法/未实现 provider、未编译驱动、缺必填连接项、连接 URL 为占位符或协议非法 ⇒ 启动 fail-closed 拒绝；
 # - broker 暂时不可达不阻断启动（WARN + 指标 stepby_mq_* 可见积压），dispatcher 自动重试；
 # - 业务事件与 outbox 行同事务写入；回滚共沉；至少一次投递，下游按线消息顶层 id 幂等；
 # - broker 失败按指数退避重试，超过 max_attempts 进入 dead（保留行，不删除）；
 # - 租户事件还需平台 `[features] "mq.outbound"` 与租户套餐能力位放行（默认 off）；
 # - 管理面 /monitor/mq/*（列表/重放/概览）为平台专属，需权限 monitor:mq:list / replay。
 [mq]
-provider = "off"          # off | redis_stream
+provider = "off"          # off | redis_stream | rabbitmq | kafka | nats
 topic_prefix = "stepby.events"
 max_attempts = 5          # 1..=100（含首次）
 batch_size = 50           # 1..=1000
@@ -892,6 +893,26 @@ poll_interval_ms = 1000   # 100..=60000；空闲轮询间隔（有积压立即�
 # stream 留空 ⇒ 回落 "{topic_prefix}:stream"；复用 [redis] / [redis.tls] 连接配置
 stream = "stepby:events"
 max_len = 100000          # XADD MAXLEN ~ 近似上限，>= 1000
+
+[mq.rabbitmq]
+# provider = "rabbitmq" 时生效（需 feature mq-rabbitmq）；url 可用 MQ_RABBITMQ_URL 环境变量
+# 或 [secrets] file/vault 的 `mq_rabbitmq_url` 键注入（Debug/日志始终掩码）
+# 持久 topic exchange + 耐久队列 "{exchange}.queue"（绑定 "{topic_prefix}.#"，AMQP 通配符 #）+ publisher confirms
+url = ""                  # amqp://user:pass@host:5672/%2f 或 amqps://...
+exchange = "stepby.events"
+
+[mq.kafka]
+# provider = "kafka" 时生效（需 feature mq-kafka）；brokers 可用 MQ_KAFKA_BROKERS（逗号分隔）注入
+# acks=all + 幂等生产者；消息 key = "{event_type}:{tenant_id}"；当前构建仅支持 PLAINTEXT 内网形态
+brokers = []              # 例：["kafka-1:9092", "kafka-2:9092"]
+topic = "stepby.events"
+
+[mq.nats]
+# provider = "nats" 时生效（需 feature mq-nats）；url 可用 MQ_NATS_URL 环境变量
+# 或 [secrets] file/vault 的 `mq_nats_url` 键注入（Debug/日志始终掩码）
+# JetStream File 持久流（流名由 subject 大写派生，如 STEPBY_EVENTS）；subject 必须等于 topic_prefix
+url = ""                  # nats://user:pass@host:4222 或 tls://...
+subject = "stepby.events"
 
 # ==================== WebAuthn / Passkey ====================
 # 能力位 `auth.webauthn`（[features] 段，默认 off）的**配置面**。

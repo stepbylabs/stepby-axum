@@ -137,7 +137,7 @@ pub struct Settings {
     #[serde(default)]
     pub events: EventsConfig,
     /// 可插拔消息队列（`[mq]` 段，b682 M1–M3）：`provider = "off"`（默认，零依赖零连接）
-    /// 或 `"redis_stream"`（事务型 outbox + Redis Stream 真实驱动）。启动只读配置；
+    /// 或 `"redis_stream"` / `"rabbitmq"` / `"kafka"` / `"nats"`（事务型 outbox + 真实驱动）。启动只读配置；
     /// 非法/不可用 provider 或缺必填连接项在启动期 fail-closed 拒绝，不静默降级。
     #[serde(default)]
     pub mq: MqConfig,
@@ -829,11 +829,13 @@ impl EventsConfig {
 ///
 /// 默认 `provider = "off"` ⇒ 零连接、零 worker、零 outbox 写入（与改造前逐字节等价）。
 /// 启用 `redis_stream` 时复用 `[redis]` / `[redis.tls]` 构造客户端（与 `[cache].mode`
-/// 解耦：`local` 缓存档 + 显式可用 Redis URL 也可启用 MQ）；启动只做配置形态校验，
+/// 解耦：`local` 缓存档 + 显式可用 Redis URL 也可启用 MQ）；`rabbitmq` / `kafka` / `nats`
+/// 使用本段各自的连接配置且由 Cargo feature 条件编译（b685）。启动只做配置形态校验，
 /// broker 暂时不可达不阻断启动，由后台 dispatcher 重试并在指标 `stepby_mq_*` 暴露积压。
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct MqConfig {
-    /// `off`（默认）| `redis_stream`；非法值/未实现 provider 启动拒绝（fail-closed）
+    /// `off`（默认）| `redis_stream` | `rabbitmq` | `kafka` | `nats`；
+    /// 非法值/未编译驱动启动拒绝（fail-closed）
     #[serde(default = "default_mq_provider")]
     pub provider: String,
     /// 逻辑主题前缀（投递时作为线消息顶层 `topic = \"{prefix}.{event}\"`）
@@ -854,6 +856,111 @@ pub struct MqConfig {
     /// Redis Stream 驱动配置（仅 `provider = \"redis_stream\"` 生效）
     #[serde(default)]
     pub redis_stream: MqRedisStreamConfig,
+    /// RabbitMQ 驱动配置（仅 `provider = \"rabbitmq\"` 生效，b685）
+    #[serde(default)]
+    pub rabbitmq: MqRabbitmqConfig,
+    /// Kafka 驱动配置（仅 `provider = \"kafka\"` 生效，b685）
+    #[serde(default)]
+    pub kafka: MqKafkaConfig,
+    /// NATS JetStream 驱动配置（仅 `provider = \"nats\"` 生效，b685）
+    #[serde(default)]
+    pub nats: MqNatsConfig,
+}
+
+/// RabbitMQ 驱动配置。`url` 可含口令，Debug 一律掩码，不打印到日志/快照。
+#[derive(Clone, Deserialize)]
+pub struct MqRabbitmqConfig {
+    /// AMQP 连接串（`amqp://` 或 `amqps://`）；支持 `MQ_RABBITMQ_URL` 环境变量覆盖
+    #[serde(default)]
+    pub url: String,
+    /// 持久化 topic 交换机名；同时派生耐久队列 `{exchange}.queue`（绑定 `{topic_prefix}.#`）
+    #[serde(default = "default_mq_topic_prefix")]
+    pub exchange: String,
+}
+
+impl Default for MqRabbitmqConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            exchange: default_mq_topic_prefix(),
+        }
+    }
+}
+
+impl fmt::Debug for MqRabbitmqConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MqRabbitmqConfig")
+            .field("url", &"<redacted>")
+            .field("exchange", &self.exchange)
+            .finish()
+    }
+}
+
+/// Kafka 驱动配置（纯明文 PLAINTEXT 内网形态；TLS/SASL 需后续独立原生依赖特性）。
+#[derive(Clone, Debug, Deserialize)]
+pub struct MqKafkaConfig {
+    /// bootstrap brokers 列表（如 `["kafka-1:9092", "kafka-2:9092"]`）；
+    /// 支持 `MQ_KAFKA_BROKERS`（逗号分隔）环境变量覆盖
+    #[serde(default)]
+    pub brokers: Vec<String>,
+    /// 目标 topic（所有领域事件写入该 topic；消息 key = `{event_type}:{tenant_id}`）
+    #[serde(default = "default_mq_topic_prefix")]
+    pub topic: String,
+}
+
+impl Default for MqKafkaConfig {
+    fn default() -> Self {
+        Self {
+            brokers: Vec::new(),
+            topic: default_mq_topic_prefix(),
+        }
+    }
+}
+
+/// NATS JetStream 驱动配置。`url` 可含口令，Debug 一律掩码。
+#[derive(Clone, Deserialize)]
+pub struct MqNatsConfig {
+    /// NATS 连接串（`nats://` 或 `tls://`）；支持 `MQ_NATS_URL` 环境变量覆盖
+    #[serde(default)]
+    pub url: String,
+    /// 业务主题前缀（非通配；JetStream 流自动绑定 `{subject}.>`，流名由 subject 大写派生）
+    #[serde(default = "default_mq_topic_prefix")]
+    pub subject: String,
+}
+
+impl Default for MqNatsConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            subject: default_mq_topic_prefix(),
+        }
+    }
+}
+
+impl fmt::Debug for MqNatsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MqNatsConfig")
+            .field("url", &"<redacted>")
+            .field("subject", &self.subject)
+            .finish()
+    }
+}
+
+impl fmt::Debug for MqConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MqConfig")
+            .field("provider", &self.provider)
+            .field("topic_prefix", &self.topic_prefix)
+            .field("max_attempts", &self.max_attempts)
+            .field("batch_size", &self.batch_size)
+            .field("lease_secs", &self.lease_secs)
+            .field("poll_interval_ms", &self.poll_interval_ms)
+            .field("redis_stream", &self.redis_stream)
+            .field("rabbitmq", &self.rabbitmq)
+            .field("kafka", &self.kafka)
+            .field("nats", &self.nats)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -907,6 +1014,9 @@ impl Default for MqConfig {
             lease_secs: default_mq_lease_secs(),
             poll_interval_ms: default_mq_poll_interval_ms(),
             redis_stream: MqRedisStreamConfig::default(),
+            rabbitmq: MqRabbitmqConfig::default(),
+            kafka: MqKafkaConfig::default(),
+            nats: MqNatsConfig::default(),
         }
     }
 }
@@ -919,18 +1029,55 @@ pub enum MqProvider {
     Off,
     /// 内置 Redis Stream 驱动（XADD + MAXLEN ~）
     RedisStream,
+    /// RabbitMQ 驱动（AMQP topic exchange + 耐久队列 + publisher confirms；feature `mq-rabbitmq`）
+    Rabbitmq,
+    /// Kafka 驱动（acks=all + 幂等生产者；feature `mq-kafka`）
+    Kafka,
+    /// NATS JetStream 驱动（File 持久流 + Nats-Msg-Id 幂等；feature `mq-nats`）
+    Nats,
 }
 
 impl MqProvider {
-    pub const ALL: &'static [&'static str] = &["off", "redis_stream"];
+    /// 全部可识别取值（含需显式 Cargo feature 编译的驱动）。
+    pub const ALL: &'static [&'static str] = &["off", "redis_stream", "rabbitmq", "kafka", "nats"];
 
     /// 严格解析（fail-closed）：非法取值/未编译驱动返回 Err，绝不静默回落 off。
     pub fn parse_strict(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "off" => Ok(Self::Off),
             "redis_stream" => Ok(Self::RedisStream),
+            "rabbitmq" => {
+                #[cfg(feature = "mq-rabbitmq")]
+                {
+                    Ok(Self::Rabbitmq)
+                }
+                #[cfg(not(feature = "mq-rabbitmq"))]
+                {
+                    Err(Self::uncompiled_err("rabbitmq", "mq-rabbitmq"))
+                }
+            }
+            "kafka" => {
+                #[cfg(feature = "mq-kafka")]
+                {
+                    Ok(Self::Kafka)
+                }
+                #[cfg(not(feature = "mq-kafka"))]
+                {
+                    Err(Self::uncompiled_err("kafka", "mq-kafka"))
+                }
+            }
+            "nats" => {
+                #[cfg(feature = "mq-nats")]
+                {
+                    Ok(Self::Nats)
+                }
+                #[cfg(not(feature = "mq-nats"))]
+                {
+                    Err(Self::uncompiled_err("nats", "mq-nats"))
+                }
+            }
             "" => Err(format!(
-                "[mq].provider 不能为空；允许值：{}",
+                "[mq].provider 不能为空；允许值：{}（rabbitmq/kafka/nats 需对应 Cargo feature 编译）",
                 Self::ALL.join(" | ")
             )),
             other => Err(format!(
@@ -940,10 +1087,25 @@ impl MqProvider {
         }
     }
 
+    /// 未编译驱动的 fail-closed 文案：点名 provider 与所需 Cargo feature（启动直接拒绝）。
+    #[cfg(any(
+        not(feature = "mq-rabbitmq"),
+        not(feature = "mq-kafka"),
+        not(feature = "mq-nats")
+    ))]
+    fn uncompiled_err(provider: &str, feature: &str) -> String {
+        format!(
+            "[mq].provider = \"{provider}\" 需要启用构建特性 `{feature}`（当前构建未编译该驱动，拒绝启动）"
+        )
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::RedisStream => "redis_stream",
+            Self::Rabbitmq => "rabbitmq",
+            Self::Kafka => "kafka",
+            Self::Nats => "nats",
         }
     }
 }
@@ -965,6 +1127,64 @@ impl MqConfig {
             format!("{}:stream", self.topic_prefix.trim())
         } else {
             explicit.to_string()
+        }
+    }
+
+    /// RabbitMQ 耐久队列名（由 exchange 派生，带固定后缀 `.queue`）
+    pub fn rabbitmq_queue_name(&self) -> String {
+        format!("{}.queue", self.rabbitmq.exchange.trim())
+    }
+
+    /// RabbitMQ 队列绑定键：仅接收本部署 `topic_prefix` 前缀下的路由键。
+    /// AMQP topic exchange 的通配符是 `*`（单词）与 `#`（零到多词）——`>` 是 NATS 通配符，
+    /// 在 RabbitMQ 会被当字面量导致路由键不匹配、消息被交换机静默丢弃（真实 broker 联调抓到）。
+    pub fn rabbitmq_binding_key(&self) -> String {
+        format!("{}.#", self.topic_prefix.trim().trim_end_matches('.'))
+    }
+
+    /// NATS JetStream 流名：由 subject 大写并把非字母数字替换为 `_`（NATS 流名不允许点号）
+    pub fn nats_stream_name(&self) -> String {
+        let base: String = self
+            .nats
+            .subject
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        base
+    }
+
+    /// NATS 流捕获主题：`{subject}.>`（发布主题为 `{topic_prefix}.{event}`）
+    pub fn nats_stream_subject_wildcard(&self) -> String {
+        format!("{}.>", self.nats.subject.trim())
+    }
+
+    /// 启动日志用的非敏感目标摘要（绝不包含连接串/口令）
+    pub fn public_target_summary(&self) -> String {
+        match self.provider_enum() {
+            Ok(MqProvider::Rabbitmq) => format!(
+                "exchange={},queue={}",
+                self.rabbitmq.exchange.trim(),
+                self.rabbitmq_queue_name()
+            ),
+            Ok(MqProvider::Kafka) => format!(
+                "brokers={},topic={}",
+                self.kafka.brokers.len(),
+                self.kafka.topic.trim()
+            ),
+            Ok(MqProvider::Nats) => format!(
+                "stream={},subject={}.>",
+                self.nats_stream_name(),
+                self.nats.subject.trim()
+            ),
+            Ok(MqProvider::RedisStream) => format!("stream={}", self.redis_stream_key()),
+            _ => "off".to_string(),
         }
     }
 
@@ -1032,6 +1252,102 @@ impl MqConfig {
                 crate::db::redis::build_redis_client(redis).map_err(|e| {
                     anyhow::anyhow!("[mq].provider = \"redis_stream\" 的 Redis 配置非法：{e}")
                 })?;
+            }
+            MqProvider::Rabbitmq => {
+                let cfg = &self.rabbitmq;
+                let url = cfg.url.trim();
+                if url.is_empty() || url.to_ascii_lowercase().contains("change_me") {
+                    anyhow::bail!(
+                        "[mq].provider = \"rabbitmq\" 需要显式可用的 [mq.rabbitmq].url（不能为空或占位符 CHANGE_ME）"
+                    );
+                }
+                if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    anyhow::bail!("[mq.rabbitmq].url 不得包含空白或控制字符");
+                }
+                if !(url.starts_with("amqp://") || url.starts_with("amqps://")) {
+                    anyhow::bail!(
+                        "[mq.rabbitmq].url 必须以 amqp:// 或 amqps:// 开头（当前协议非法）"
+                    );
+                }
+                if cfg.exchange.trim().is_empty()
+                    || cfg.exchange.trim().chars().any(char::is_whitespace)
+                {
+                    anyhow::bail!("[mq.rabbitmq].exchange 必须非空且不含空白字符");
+                }
+                if cfg.exchange.trim().len() > 200 {
+                    anyhow::bail!("[mq.rabbitmq].exchange 长度不得超过 200 字节");
+                }
+            }
+            MqProvider::Kafka => {
+                let cfg = &self.kafka;
+                if cfg.brokers.is_empty() {
+                    anyhow::bail!(
+                        "[mq].provider = \"kafka\" 需要显式可用的 [mq.kafka].brokers（至少一个 host:port）"
+                    );
+                }
+                for (idx, raw) in cfg.brokers.iter().enumerate() {
+                    let b = raw.trim();
+                    if b.is_empty()
+                        || b.chars().any(|c| c.is_whitespace() || c.is_control())
+                        || b.contains("://")
+                        || b.to_ascii_lowercase().contains("change_me")
+                    {
+                        anyhow::bail!(
+                            "[mq.kafka].brokers[{idx}] 非法：需要 host:port 形式（不含协议前缀/空白/占位符）"
+                        );
+                    }
+                    if !b.contains(':') {
+                        anyhow::bail!(
+                            "[mq.kafka].brokers[{idx}] 非法：缺少端口（需要 host:port 形式）"
+                        );
+                    }
+                }
+                let topic = cfg.topic.trim();
+                if topic.is_empty()
+                    || topic.len() > 249
+                    || !topic
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                {
+                    anyhow::bail!(
+                        "[mq.kafka].topic 必须非空、长度 <= 249，且只允许字母/数字/`.`/`_`/`-`"
+                    );
+                }
+            }
+            MqProvider::Nats => {
+                let cfg = &self.nats;
+                let url = cfg.url.trim();
+                if url.is_empty() || url.to_ascii_lowercase().contains("change_me") {
+                    anyhow::bail!(
+                        "[mq].provider = \"nats\" 需要显式可用的 [mq.nats].url（不能为空或占位符 CHANGE_ME）"
+                    );
+                }
+                if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    anyhow::bail!("[mq.nats].url 不得包含空白或控制字符");
+                }
+                if !(url.starts_with("nats://") || url.starts_with("tls://")) {
+                    anyhow::bail!("[mq.nats].url 必须以 nats:// 或 tls:// 开头（当前协议非法）");
+                }
+                let subject = cfg.subject.trim();
+                if subject.is_empty()
+                    || subject.len() > 200
+                    || !subject
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                    || subject.starts_with('.')
+                    || subject.ends_with('.')
+                    || subject.contains("..")
+                {
+                    anyhow::bail!(
+                        "[mq.nats].subject 必须是非空非通配主题前缀（只允许字母/数字/`.`/`_`/`-`，不得以点开头/结尾或连续点）"
+                    );
+                }
+                if subject != self.topic_prefix.trim() {
+                    anyhow::bail!(
+                        "[mq.nats].subject 必须与 [mq].topic_prefix 一致（当前 subject=`{subject}`，topic_prefix=`{}`）；否则发布主题不会被 JetStream 流 `{subject}.>` 捕获，消息会静默丢失",
+                        self.topic_prefix.trim()
+                    );
+                }
             }
         }
         Ok(())
@@ -5445,6 +5761,24 @@ impl Settings {
         }
         if let Ok(v) = std::env::var("REDIS_URL") {
             self.redis.url = v;
+        }
+        // b685：MQ 外部驱动连接项的 env 注入（容器/Helm 形态不改配置文件；空串不覆盖）。
+        // 连接串可能含口令，只写字段不打印；Debug 已对 url 掩码。
+        if let Some(v) = env_non_empty("MQ_RABBITMQ_URL") {
+            self.mq.rabbitmq.url = v;
+        }
+        if let Some(v) = env_non_empty("MQ_KAFKA_BROKERS") {
+            let brokers: Vec<String> = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !brokers.is_empty() {
+                self.mq.kafka.brokers = brokers;
+            }
+        }
+        if let Some(v) = env_non_empty("MQ_NATS_URL") {
+            self.mq.nats.url = v;
         }
         if let Ok(v) = std::env::var("JWT_SECRET") {
             self.jwt.secret = v;

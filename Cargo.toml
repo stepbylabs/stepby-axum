@@ -11,12 +11,25 @@ rust-version = "1.96"
 # 显式指定默认运行主服务二进制，避免回归。导出类型请用 `cargo ts`（见 .cargo/config.toml alias）。
 default-run = "stepby-axum"
 
+# b685：MQ 外部驱动按 Cargo feature 独立编译（默认全 off ⇒ 依赖树/体积与默认构建不变）。
+# 只有启用对应 feature 的构建才把 provider 纳入 [mq].provider 允许集合；未编译即 fail-closed 拒启。
+[features]
+default = []
+mq-rabbitmq = ["dep:lapin"]
+mq-kafka = ["dep:rdkafka"]
+mq-nats = ["dep:async-nats"]
+
 # b646：外部 APM/OTLP 可观测性改为运行期可选功能（默认 off，零新增依赖）：
 # 由 src/observability/otlp.rs 使用既有 reqwest + 现有 TraceBus/MetricsRegistry/ErrorLogBus
 # 推送 OTLP/HTTP(JSON) 三类信号（traces/metrics/logs）。旧 G-13b 的编译期 `otlp` feature
 # （gRPC/tonic，仅 trace、须重编才能启用）已移除，避免两套 exporter 并存与重复导出。
 
 [dependencies]
+# b685：可选 MQ 驱动依赖（全部 optional，默认不编译；离线构建时需先 vendor/缓存对应 crate）。
+lapin = { version = "4.13", optional = true, default-features = false, features = ["rustls--aws_lc_rs", "tokio"] }
+async-nats = { version = "0.53", optional = true, default-features = false, features = ["jetstream", "ring", "nkeys", "crypto"] }
+# Kafka：纯明文 PLAINTEXT（内网）librdkafka 由 VS BuildTools CMake 构建；TLS/SASL 未启用（见报告边界）。
+rdkafka = { version = "0.40", optional = true, default-features = false, features = ["tokio", "cmake-build"] }
 # 项目内共享 crate：治理项注册表（单一事实源，与 migration 共用；刻意零第三方依赖）
 governance = { path = "governance" }
 

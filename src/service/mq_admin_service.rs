@@ -43,7 +43,7 @@ pub const MQ_OUTBOX_REPLAY_LOCK_TTL_SECS: u64 = 30;
 pub struct MqOverviewVo {
     /// provider 是否启用（`[mq].provider != off`）
     pub enabled: bool,
-    /// provider 名称：off | redis_stream
+    /// provider 名称：off | redis_stream | rabbitmq | kafka | nats
     pub provider: String,
     /// 待投递（含重试退避等待中）行数
     pub pending: i64,

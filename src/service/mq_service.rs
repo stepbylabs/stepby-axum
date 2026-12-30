@@ -5,8 +5,10 @@
 //! - `[mq].provider = "off"`（默认）⇒ 不建连、不启 worker、入队零写入，与改造前等价；
 //! - `[mq].provider = "redis_stream"` ⇒ 领域事件在业务事务内写 `sys_event_outbox`，
 //!   后台 dispatcher 按租约领取并 `XADD` 到 Redis Stream（真实驱动，非占位）；
+//! - b685 起可选外部驱动 `rabbitmq` / `kafka` / `nats`（分别由 Cargo feature
+//!   `mq-rabbitmq` / `mq-kafka` / `mq-nats` 条件编译，见 `mq_drivers.rs`）；
+//!   未编译的 provider 在启动校验 fail-closed 拒绝，绝不暴露假分支；
 //! - 当前只发布已冻结的租户生命周期事件（见 `event_outbox_service::ALL_EVENTS`）；
-//!   RabbitMQ / Kafka / NATS 驱动尚未实现，因此不进入运行期允许集合（非法值拒启）。
 //!
 //! 投递语义：**至少一次**（outbox 标记 `published` 与 `XADD` 之间存在窄重复窗口，
 //! 下游必须按线消息顶层 `id` 幂等去重）；失败按指数退避重试，超过 `max_attempts`
@@ -153,6 +155,7 @@ pub trait MessageQueuePublisher: Send + Sync {
         &self,
         topic: &str,
         event_id: &str,
+        tenant_id: i64,
         event_type: &str,
         message: &str,
     ) -> Result<(), String>;
@@ -186,6 +189,7 @@ impl MessageQueuePublisher for RedisStreamPublisher {
         &self,
         topic: &str,
         event_id: &str,
+        tenant_id: i64,
         event_type: &str,
         message: &str,
     ) -> Result<(), String> {
@@ -206,6 +210,8 @@ impl MessageQueuePublisher for RedisStreamPublisher {
             .arg(event_id)
             .arg("event")
             .arg(event_type)
+            .arg("tenant")
+            .arg(tenant_id)
             .arg("topic")
             .arg(topic)
             .arg("message")
@@ -365,12 +371,69 @@ impl MqService {
         let publisher: Arc<dyn MessageQueuePublisher> = match self.provider() {
             MqProvider::Off => return false,
             MqProvider::RedisStream => match RedisStreamPublisher::new(&self.redis, &self.config) {
-                Ok(p) => Arc::new(p),
+                Ok(p) => Arc::new(p) as Arc<dyn MessageQueuePublisher>,
                 Err(e) => {
                     tracing::error!(error = %e, "MQ Redis Stream 驱动初始化失败，dispatcher 不启动");
                     return false;
                 }
             },
+            MqProvider::Rabbitmq => {
+                #[cfg(feature = "mq-rabbitmq")]
+                {
+                    match crate::service::mq_drivers::RabbitMqPublisher::new(&self.config) {
+                        Ok(p) => Arc::new(p) as Arc<dyn MessageQueuePublisher>,
+                        Err(e) => {
+                            tracing::error!(error = %e, "MQ RabbitMQ 驱动初始化失败，dispatcher 不启动");
+                            return false;
+                        }
+                    }
+                }
+                #[cfg(not(feature = "mq-rabbitmq"))]
+                {
+                    tracing::error!(
+                        "[mq].provider = rabbitmq 未在当前构建启用 feature mq-rabbitmq，dispatcher 不启动"
+                    );
+                    return false;
+                }
+            }
+            MqProvider::Kafka => {
+                #[cfg(feature = "mq-kafka")]
+                {
+                    match crate::service::mq_drivers::KafkaPublisher::new(&self.config) {
+                        Ok(p) => Arc::new(p) as Arc<dyn MessageQueuePublisher>,
+                        Err(e) => {
+                            tracing::error!(error = %e, "MQ Kafka 驱动初始化失败，dispatcher 不启动");
+                            return false;
+                        }
+                    }
+                }
+                #[cfg(not(feature = "mq-kafka"))]
+                {
+                    tracing::error!(
+                        "[mq].provider = kafka 未在当前构建启用 feature mq-kafka，dispatcher 不启动"
+                    );
+                    return false;
+                }
+            }
+            MqProvider::Nats => {
+                #[cfg(feature = "mq-nats")]
+                {
+                    match crate::service::mq_drivers::NatsPublisher::new(&self.config) {
+                        Ok(p) => Arc::new(p) as Arc<dyn MessageQueuePublisher>,
+                        Err(e) => {
+                            tracing::error!(error = %e, "MQ NATS 驱动初始化失败，dispatcher 不启动");
+                            return false;
+                        }
+                    }
+                }
+                #[cfg(not(feature = "mq-nats"))]
+                {
+                    tracing::error!(
+                        "[mq].provider = nats 未在当前构建启用 feature mq-nats，dispatcher 不启动"
+                    );
+                    return false;
+                }
+            }
         };
         let db_clone = db.clone();
         let service = Arc::clone(self);
@@ -488,7 +551,13 @@ pub async fn dispatch_once<C: ConnectionTrait>(
         {
             Ok(message) => {
                 publisher
-                    .publish(&topic, &row.event_id, &row.event_type, &message)
+                    .publish(
+                        &topic,
+                        &row.event_id,
+                        row.tenant_id,
+                        &row.event_type,
+                        &message,
+                    )
                     .await
             }
             Err(e) => Err(e),
@@ -784,7 +853,14 @@ mod tests {
         fn provider_name(&self) -> &'static str {
             "redis_stream"
         }
-        async fn publish(&self, _t: &str, _i: &str, _e: &str, _m: &str) -> Result<(), String> {
+        async fn publish(
+            &self,
+            _t: &str,
+            _i: &str,
+            _tid: i64,
+            _e: &str,
+            _m: &str,
+        ) -> Result<(), String> {
             Err("broker_unreachable: test".to_string())
         }
     }
@@ -795,7 +871,14 @@ mod tests {
         fn provider_name(&self) -> &'static str {
             "redis_stream"
         }
-        async fn publish(&self, _t: &str, _i: &str, _e: &str, _m: &str) -> Result<(), String> {
+        async fn publish(
+            &self,
+            _t: &str,
+            _i: &str,
+            _tid: i64,
+            _e: &str,
+            _m: &str,
+        ) -> Result<(), String> {
             Ok(())
         }
     }
@@ -806,11 +889,34 @@ mod tests {
         assert_eq!(cfg.provider_enum().unwrap(), MqProvider::Off);
         assert!(!cfg.is_enabled());
         assert!(cfg.validate_self(&test_redis()).is_ok());
-        for bad in ["kafka", "rabbitmq", "nats", "offx", ""] {
+        for bad in ["offx", ""] {
             let mut c = cfg.clone();
             c.provider = bad.to_string();
             assert!(c.provider_enum().is_err(), "{bad} 必须被严格拒绝");
             assert!(c.validate_self(&test_redis()).is_err());
+        }
+        // 外部驱动：feature 未编译必须解析期 fail-closed；已编译但未填 broker 配置
+        // 必须在校验期拒绝启动（绝不允许带着空配置进入运行态）。
+        for (name, compiled) in [
+            ("rabbitmq", cfg!(feature = "mq-rabbitmq")),
+            ("kafka", cfg!(feature = "mq-kafka")),
+            ("nats", cfg!(feature = "mq-nats")),
+        ] {
+            let mut c = cfg.clone();
+            c.provider = name.to_string();
+            if compiled {
+                assert!(c.provider_enum().is_ok(), "{name} 已编译应能解析");
+                assert!(
+                    c.validate_self(&test_redis()).is_err(),
+                    "{name} 空连接配置必须被 validate_self 拒绝"
+                );
+            } else {
+                assert!(
+                    c.provider_enum().is_err(),
+                    "{name} 未编译 feature 必须被严格拒绝"
+                );
+                assert!(c.validate_self(&test_redis()).is_err());
+            }
         }
         // 启用 redis_stream 但 Redis URL 为占位符/非法协议 ⇒ 拒绝启动
         let mut c = cfg.clone();

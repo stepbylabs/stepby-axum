@@ -333,7 +333,7 @@ pub(crate) fn init_mq_output(settings: &Settings) {
         Ok(provider) => {
             tracing::info!(
                 provider = provider.as_str(),
-                stream = %cfg.redis_stream_key(),
+                target = %cfg.public_target_summary(),
                 max_attempts = cfg.max_attempts,
                 batch_size = cfg.batch_size,
                 lease_secs = cfg.lease_secs,

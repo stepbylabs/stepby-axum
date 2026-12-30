@@ -2,9 +2,10 @@
 //! 密钥外部化解析（b649）：`[secrets].provider = env | file | vault`。
 //!
 //! ## 设计取舍
-//! - **单点解析、消费点不变**：外部密钥最终写回 `Settings` 既有四个字段
+//! - **单点解析、消费点不变**：外部密钥最终写回 `Settings` 既有字段
 //!   （`config_enc_key` / `config_enc_key_previous` / `backup.encryption_key` /
-//!   `backup.encryption_key_previous`），crypto 注入、启动回填、备份加解密全部沿用既有逻辑；
+//!   `backup.encryption_key_previous` / `mq.rabbitmq.url` / `mq.nats.url`），
+//!   crypto 注入、启动回填、备份加解密、MQ 驱动连接全部沿用既有逻辑；
 //!   不在各消费点二次读取 Vault/文件，避免"两处读两个来源"的口径分裂。
 //! - **默认零变更**：`provider = "env"`（缺省）不走本模块任何 I/O，与改造前逐字节等价。
 //! - **启动期 fail-closed**：
@@ -27,11 +28,13 @@ const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
 /// Vault 响应体上限：KV v2 资产远小于 256 KiB。
 const MAX_VAULT_BODY_BYTES: usize = 256 * 1024;
 
-const SECRET_FILE_NAMES: [&str; 4] = [
+const SECRET_FILE_NAMES: [&str; 6] = [
     "config_enc_key",
     "config_enc_key_previous",
     "backup_encryption_key",
     "backup_encryption_key_previous",
+    "mq_rabbitmq_url",
+    "mq_nats_url",
 ];
 
 /// 同步入口（`Settings::from_file` / `from_env_only`）：支持 `env` 与 `file`；
@@ -101,6 +104,8 @@ struct ResolvedSecrets {
     config_enc_key_previous: Option<String>,
     backup_encryption_key: Option<String>,
     backup_encryption_key_previous: Option<String>,
+    mq_rabbitmq_url: Option<String>,
+    mq_nats_url: Option<String>,
 }
 
 impl ResolvedSecrets {
@@ -114,6 +119,8 @@ impl ResolvedSecrets {
             "config_enc_key_previous" => self.config_enc_key_previous = Some(value),
             "backup_encryption_key" => self.backup_encryption_key = Some(value),
             "backup_encryption_key_previous" => self.backup_encryption_key_previous = Some(value),
+            "mq_rabbitmq_url" => self.mq_rabbitmq_url = Some(value),
+            "mq_nats_url" => self.mq_nats_url = Some(value),
             _ => {}
         }
         Ok(())
@@ -124,6 +131,8 @@ impl ResolvedSecrets {
             && self.config_enc_key_previous.is_none()
             && self.backup_encryption_key.is_none()
             && self.backup_encryption_key_previous.is_none()
+            && self.mq_rabbitmq_url.is_none()
+            && self.mq_nats_url.is_none()
     }
 }
 
@@ -138,7 +147,7 @@ fn apply_resolved(
             provider.as_str()
         );
     }
-    let mut names: Vec<&'static str> = Vec::with_capacity(4);
+    let mut names: Vec<&'static str> = Vec::with_capacity(6);
     if let Some(v) = resolved.config_enc_key {
         settings.config_enc_key = v;
         names.push("config_enc_key");
@@ -154,6 +163,14 @@ fn apply_resolved(
     if let Some(v) = resolved.backup_encryption_key_previous {
         settings.backup.encryption_key_previous = v;
         names.push("backup_encryption_key_previous");
+    }
+    if let Some(v) = resolved.mq_rabbitmq_url {
+        settings.mq.rabbitmq.url = v;
+        names.push("mq_rabbitmq_url");
+    }
+    if let Some(v) = resolved.mq_nats_url {
+        settings.mq.nats.url = v;
+        names.push("mq_nats_url");
     }
     // b649：解析发生在 logger 初始化之前，此处只暂存键名，由 initialize::run 在日志
     // 订阅者就绪后统一输出（否则启动日志会丢失）；不得把密钥值写入任何日志/字段。
@@ -287,7 +304,7 @@ fn resolve_vault_token(cfg: &SecretsConfig) -> anyhow::Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// 从 Vault KV v2 响应 JSON 提取四个受管密钥（缺省槽位保持 None）。
+/// 从 Vault KV v2 响应 JSON 提取受管密钥（缺省槽位保持 None；b685 起含 MQ broker URL）。
 fn parse_vault_kv_v2_body(body: &[u8]) -> anyhow::Result<ResolvedSecrets> {
     if body.len() > MAX_VAULT_BODY_BYTES {
         anyhow::bail!("Vault 响应体超过 {} 字节上限", MAX_VAULT_BODY_BYTES);
@@ -465,6 +482,43 @@ mod tests {
                 "backup_encryption_key".to_string(),
             ]
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_provider_reads_mq_broker_urls_without_logging_values() {
+        let dir = unique_tmp_dir("file-mq");
+        write(
+            &dir,
+            "mq_rabbitmq_url",
+            "amqp://user:file-rabbit-secret@mq.local:5672/%2f\n",
+        );
+        write(
+            &dir,
+            "mq_nats_url",
+            "nats://user:file-nats-secret@nats.local:4222\n",
+        );
+        let mut settings = base_settings();
+        settings.secrets = SecretsConfig {
+            provider: "file".to_string(),
+            file_dir: dir.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        resolve_external_secrets_sync(&mut settings).expect("file provider should resolve MQ URLs");
+        assert_eq!(
+            settings.mq.rabbitmq.url,
+            "amqp://user:file-rabbit-secret@mq.local:5672/%2f"
+        );
+        assert_eq!(
+            settings.mq.nats.url,
+            "nats://user:file-nats-secret@nats.local:4222"
+        );
+        assert_eq!(
+            settings.resolved_secret_key_names,
+            vec!["mq_rabbitmq_url".to_string(), "mq_nats_url".to_string()]
+        );
+        let dbg = format!("{:?}", settings.mq);
+        assert!(!dbg.contains("file-rabbit-secret") && !dbg.contains("file-nats-secret"));
         let _ = fs::remove_dir_all(&dir);
     }
 
