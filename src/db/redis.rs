@@ -65,6 +65,9 @@ fn connection_manager_config(
 /// - `disable`：拒绝 `rediss://`（避免"配了禁用却仍走 TLS"）；
 /// - `verify_full`：`redis://` 自动升级为 `rediss://`，强制 TLS + 主机名/证书链校验。
 pub(crate) fn build_redis_client(config: &RedisConfig) -> anyhow::Result<redis::Client> {
+    // b687：redis-rs 的 TLS 客户端内部走 `ClientConfig::builder()`，依赖进程级 provider。
+    // 依赖图同时启用 aws-lc-rs 与 ring 时未安装会 panic，必须在构造前统一安装（幂等）。
+    crate::utils::tls::install_crypto_provider_once();
     let mode = config.tls.parse_mode().ok_or_else(|| {
         anyhow::anyhow!(
             "[redis.tls].mode 取值非法（当前 `{}`）。允许值：`url` | `disable` | `verify_full`",
@@ -226,5 +229,75 @@ mod tests {
             cfg.connection_timeout(),
             Some(Duration::from_secs(REDIS_CONN_TIMEOUT_SECS))
         );
+    }
+
+    /// b687：真实 Redis TLS/mTLS 握手回归（`#[ignore]`，需外部已启动的 TLS Redis 实例）。
+    ///
+    /// 环境变量约定（均由外部测试编排注入，不写入仓库/日志）：
+    /// - `STEPBY_REDIS_TLS_IT_URL`：`redis://` 或 `rediss://` 连接串（必填，含测试密码）；
+    /// - `STEPBY_REDIS_TLS_IT_MODE`：`url` | `disable` | `verify_full`（默认 `verify_full`）；
+    /// - `STEPBY_REDIS_TLS_IT_CA_FILE` / `_CERT_FILE` / `_KEY_FILE`：PEM 路径（可空）；
+    /// - `STEPBY_REDIS_TLS_IT_EXPECT`：`ok`（默认：握手成功 + PING/SET/GET/DEL 往返）
+    ///   或 `reject`（必须 fail-closed 返回 Err，不允许 panic）。
+    ///
+    /// 该测试覆盖 b687 首跑暴露的进程级 rustls CryptoProvider 缺失 panic：
+    /// `init_redis` 内 `build_redis_client` 必须先幂等安装 provider，再交给 redis-rs 建连。
+    #[tokio::test]
+    #[ignore = "需要真实 Redis TLS 实例与证书材料（见 docs/optimization/admin-console-audit-2026-12-18-b687.md）"]
+    async fn redis_tls_it_real_handshake() {
+        let url = std::env::var("STEPBY_REDIS_TLS_IT_URL")
+            .expect("需设置 STEPBY_REDIS_TLS_IT_URL 指向真实 Redis TLS 实例");
+        let mode =
+            std::env::var("STEPBY_REDIS_TLS_IT_MODE").unwrap_or_else(|_| "verify_full".to_string());
+        let env_or_empty = |name: &str| std::env::var(name).unwrap_or_default();
+        let expect =
+            std::env::var("STEPBY_REDIS_TLS_IT_EXPECT").unwrap_or_else(|_| "ok".to_string());
+        let cfg = RedisConfig {
+            url,
+            cmd_timeout_secs: 3,
+            tls: crate::config::settings::InfraTlsConfig {
+                mode,
+                ca_file: env_or_empty("STEPBY_REDIS_TLS_IT_CA_FILE"),
+                client_cert_file: env_or_empty("STEPBY_REDIS_TLS_IT_CERT_FILE"),
+                client_key_file: env_or_empty("STEPBY_REDIS_TLS_IT_KEY_FILE"),
+            },
+        };
+
+        if expect == "reject" {
+            let result = tokio::time::timeout(Duration::from_secs(8), init_redis(&cfg)).await;
+            assert!(
+                matches!(result, Ok(Err(_))),
+                "EXPECT=reject 时必须 fail-closed 返回 Err（不允许成功或 panic）"
+            );
+            return;
+        }
+
+        let mut conn = init_redis(&cfg)
+            .await
+            .expect("EXPECT=ok 时真实 TLS 握手与初始化必须成功");
+        let pong: String = redis::cmd("PING")
+            .query_async(&mut conn)
+            .await
+            .expect("PING 必须成功");
+        assert_eq!(pong, "PONG");
+
+        let key = format!("stepby:b687:it:{}", std::process::id());
+        let _: () = redis::cmd("SET")
+            .arg(&key)
+            .arg("ok")
+            .query_async(&mut conn)
+            .await
+            .expect("SET 必须成功");
+        let got: String = redis::cmd("GET")
+            .arg(&key)
+            .query_async(&mut conn)
+            .await
+            .expect("GET 必须成功");
+        assert_eq!(got, "ok");
+        let _: i64 = redis::cmd("DEL")
+            .arg(&key)
+            .query_async(&mut conn)
+            .await
+            .expect("DEL 必须成功");
     }
 }

@@ -517,14 +517,16 @@ mod tests {
 
     #[test]
     fn mq_config_debug_redacts_broker_urls_and_nats_derived_names() {
-        let mut cfg = MqConfig::default();
-        cfg.rabbitmq = MqRabbitmqConfig {
-            url: "amqp://user:supersecret@127.0.0.1:5672/%2f".to_string(),
-            exchange: "stepby.events".to_string(),
-        };
-        cfg.nats = MqNatsConfig {
-            url: "nats://user:supersecret@127.0.0.1:4222".to_string(),
-            subject: "stepby.events".to_string(),
+        let cfg = MqConfig {
+            rabbitmq: MqRabbitmqConfig {
+                url: "amqp://user:supersecret@127.0.0.1:5672/%2f".to_string(),
+                exchange: "stepby.events".to_string(),
+            },
+            nats: MqNatsConfig {
+                url: "nats://user:supersecret@127.0.0.1:4222".to_string(),
+                subject: "stepby.events".to_string(),
+            },
+            ..Default::default()
         };
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("supersecret"), "Debug 不得泄露 broker 口令");

@@ -191,6 +191,10 @@ async fn run_up_and_verify(db: &DatabaseConnection) -> anyhow::Result<()> {
 impl AppInitializer {
     /// 执行完整初始化流程，返回 AppState
     pub async fn run(config_path: &str) -> anyhow::Result<Arc<AppState>> {
+        // 0. b687：rustls 依赖图同时含 aws-lc-rs 与 ring，必须先装进程级 CryptoProvider，
+        // 否则 redis-rs 等走默认 provider 的 TLS 客户端在构造期 panic（真机首跑实证）。
+        crate::utils::tls::install_crypto_provider_once();
+
         // 1. 加载配置（含 .env 环境变量覆盖与外部队列密钥解析；b649 走异步入口以支持 Vault）
         let settings = Arc::new(Settings::from_file_async(config_path).await?);
 

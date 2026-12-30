@@ -15,6 +15,25 @@
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::fs;
 use std::path::Path;
+use std::sync::Once;
+
+/// 进程级 rustls CryptoProvider 只安装一次。
+///
+/// 依赖图同时启用了 `aws-lc-rs`（reqwest/hyper-rustls 与直接 `rustls` 依赖）和
+/// `ring`（sqlx/lettre 特性），当调用方使用 `ClientConfig::builder()` 而依赖图
+/// 无法自动裁决单一 provider 时 rustls 会直接 panic（redis-rs 的 TLS 连接即走
+/// 该路径，b687 真机首跑实证）。这里统一安装与出站/TLS 构造同源的 `aws-lc-rs`，
+/// 必须在任何默认 provider TLS 客户端构造之前调用；多次调用幂等。
+static RUSTLS_PROVIDER_INIT: Once = Once::new();
+
+/// 安装进程级 rustls CryptoProvider（`aws-lc-rs`，与 `build_rustls_client_config` /
+/// `outbound_client` 显式 provider 同源）。失败仅在已由其他组件安装时发生，因此忽略
+/// 返回值；调用后进程必有可用默认 provider。
+pub fn install_crypto_provider_once() {
+    RUSTLS_PROVIDER_INIT.call_once(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
+}
 
 /// PEM 文件大小上限：正常证书链/私钥远小于 1 MiB，超限直接拒绝以免启动期被大文件拖垮。
 const MAX_PEM_FILE_BYTES: u64 = 1024 * 1024;
@@ -142,6 +161,16 @@ mod tests {
     #[test]
     fn empty_material_is_allowed() {
         assert!(validate_tls_material("egress", "", "", "").is_ok());
+    }
+
+    #[test]
+    fn crypto_provider_install_is_idempotent_and_leaves_default_available() {
+        install_crypto_provider_once();
+        install_crypto_provider_once();
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_some(),
+            "安装后进程级 rustls CryptoProvider 必须可用（redis-rs 等默认 builder 不再 panic）"
+        );
     }
 
     #[test]

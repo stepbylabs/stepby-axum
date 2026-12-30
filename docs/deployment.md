@@ -415,16 +415,22 @@ client_key_file = ""
 - `[redis.tls]`：`url` 档带证书材料但连接串不是 `rediss://` 拒绝（避免证书静默不生效）；
   `verify_full` 将 `redis://` 升级为 `rediss://` 并用统一 rustls 配置校验证书链/主机名，支持
   自定义 CA 与客户端证书；`disable` 拒绝 `rediss://`。依赖 redis-rs `tokio-rustls-comp` feature。
+  **b687**：rustls 依赖图同时启用 `aws-lc-rs` 与 `ring`，进程启动入口（`AppInitializer::run`）与
+  `build_redis_client` 都会幂等安装进程级 `aws-lc-rs` CryptoProvider，避免 redis-rs 默认
+  `ClientConfig::builder()` 在真实 TLS 建连时 panic；已用 3 台真实 Redis 7 TLS/mTLS 容器完成
+  8 场景握手级联调（认证成功、mTLS、错 CA/错主机名/缺客户端证书/无 CA 拒绝、disable 冲突）。
 - `[egress_tls]`：`system`（默认）保持"系统根证书 + 内嵌 webpki 回落"；`custom_ca` 只信任
   `ca_file`（必填，不混入系统根），不得携带客户端证书；`mtls` 必填 `client_cert_file` +
   `client_key_file`，`ca_file` 为空时用内嵌 webpki 根。统一覆盖 HTTP 出站客户端（AI、OAuth、S3、
   WebHook、OTLP、短信/IM 等）、SMTP（`lettre`：custom_ca/mtls 按 STARTTLS/隐式 TLS 与
   `starttls` 配置分派）以及 Vault 客户端；证书与私钥在本进程启动期真解析并校验证书匹配，
   错误文案只输出配置项/文件名，不落绝对路径或私钥内容。
-- 原生集成 harness 需要本机 Redis 6379，本机未运行；真实 PostgreSQL/MySQL/Redis TLS 服务器、
+- 原生集成 harness 需要本机 Redis 6379，本机未运行；真实 PostgreSQL/MySQL TLS 服务器、
   外部 Vault 集群与云 KMS/HSM 在本机不具备，运行态探针用本地真实组件验证等价真实代码路径
   （file 目录/Local HTTPS+强制客户端证书 Collector/回环 Vault KV v2 HTTP 服务/真实备份加密
   与解密下载/启动拒绝矩阵），外部环境项的最终验收需在预发或生产同构环境执行。
+  Redis TLS/mTLS 已在 b687 用本机临时 Docker 真实 Redis 7 容器完成握手级联调（单机三端点，
+  含 mTLS 与负向拒绝矩阵），多主机跨网络 Redis Cluster/Sentinel 拓扑仍未验证。
 
 编辑 `config/config.toml`：
 
