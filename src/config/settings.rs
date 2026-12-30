@@ -136,6 +136,11 @@ pub struct Settings {
     /// 默认 `off` ⇒ 一个字节都不发（与改造前逐字节等价）。
     #[serde(default)]
     pub events: EventsConfig,
+    /// 可插拔消息队列（`[mq]` 段，b682 M1–M3）：`provider = "off"`（默认，零依赖零连接）
+    /// 或 `"redis_stream"`（事务型 outbox + Redis Stream 真实驱动）。启动只读配置；
+    /// 非法/不可用 provider 或缺必填连接项在启动期 fail-closed 拒绝，不静默降级。
+    #[serde(default)]
+    pub mq: MqConfig,
     /// WebAuthn / Passkey 配置（`[webauthn]` 段）：能力位 `auth.webauthn` 的配置面。
     #[serde(default)]
     pub webauthn: WebauthnConfig,
@@ -250,6 +255,7 @@ impl fmt::Debug for Settings {
             .field("ui", &self.ui)
             .field("acme", &self.acme)
             .field("events", &self.events)
+            .field("mq", &self.mq)
             .field("webauthn", &self.webauthn)
             .field("resilience", &self.resilience)
             .field("rate_limit", &self.rate_limit)
@@ -816,6 +822,219 @@ impl EventsConfig {
             .as_deref()
             .map(str::trim)
             .filter(|u| crate::common::webhook::url_is_http(u))
+    }
+}
+
+/// 可插拔消息队列配置（`[mq]` 段，b682）。
+///
+/// 默认 `provider = "off"` ⇒ 零连接、零 worker、零 outbox 写入（与改造前逐字节等价）。
+/// 启用 `redis_stream` 时复用 `[redis]` / `[redis.tls]` 构造客户端（与 `[cache].mode`
+/// 解耦：`local` 缓存档 + 显式可用 Redis URL 也可启用 MQ）；启动只做配置形态校验，
+/// broker 暂时不可达不阻断启动，由后台 dispatcher 重试并在指标 `stepby_mq_*` 暴露积压。
+#[derive(Clone, Debug, Deserialize)]
+pub struct MqConfig {
+    /// `off`（默认）| `redis_stream`；非法值/未实现 provider 启动拒绝（fail-closed）
+    #[serde(default = "default_mq_provider")]
+    pub provider: String,
+    /// 逻辑主题前缀（投递时作为线消息顶层 `topic = \"{prefix}.{event}\"`）
+    #[serde(default = "default_mq_topic_prefix")]
+    pub topic_prefix: String,
+    /// 单条事件最大投递尝试次数（含首次），1..=100
+    #[serde(default = "default_mq_max_attempts")]
+    pub max_attempts: u32,
+    /// 每轮领取上限，1..=1000
+    #[serde(default = "default_mq_batch_size")]
+    pub batch_size: u32,
+    /// 租约时长（秒），5..=3600；多实例按租约 CAS 领取，过期可被接管
+    #[serde(default = "default_mq_lease_secs")]
+    pub lease_secs: u64,
+    /// 空闲轮询间隔（毫秒），100..=60000；不使用无界忙等
+    #[serde(default = "default_mq_poll_interval_ms")]
+    pub poll_interval_ms: u64,
+    /// Redis Stream 驱动配置（仅 `provider = \"redis_stream\"` 生效）
+    #[serde(default)]
+    pub redis_stream: MqRedisStreamConfig,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct MqRedisStreamConfig {
+    /// Stream key；留空时回落 `{topic_prefix}:stream`
+    #[serde(default)]
+    pub stream: String,
+    /// `XADD MAXLEN ~` 上限（保留近似上限），需 >= 1000，避免无限增长
+    #[serde(default = "default_mq_stream_max_len")]
+    pub max_len: u64,
+}
+
+impl Default for MqRedisStreamConfig {
+    fn default() -> Self {
+        Self {
+            stream: String::new(),
+            max_len: default_mq_stream_max_len(),
+        }
+    }
+}
+
+fn default_mq_provider() -> String {
+    MqProvider::Off.as_str().to_string()
+}
+fn default_mq_topic_prefix() -> String {
+    "stepby.events".to_string()
+}
+fn default_mq_max_attempts() -> u32 {
+    5
+}
+fn default_mq_batch_size() -> u32 {
+    50
+}
+fn default_mq_lease_secs() -> u64 {
+    30
+}
+fn default_mq_poll_interval_ms() -> u64 {
+    1000
+}
+fn default_mq_stream_max_len() -> u64 {
+    100_000
+}
+
+impl Default for MqConfig {
+    fn default() -> Self {
+        Self {
+            provider: default_mq_provider(),
+            topic_prefix: default_mq_topic_prefix(),
+            max_attempts: default_mq_max_attempts(),
+            batch_size: default_mq_batch_size(),
+            lease_secs: default_mq_lease_secs(),
+            poll_interval_ms: default_mq_poll_interval_ms(),
+            redis_stream: MqRedisStreamConfig::default(),
+        }
+    }
+}
+
+/// MQ 运行时可选驱动（只登记已真实实现并可验收的 provider）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MqProvider {
+    /// 关闭：不建连、不启 dispatcher、不写 outbox（默认）
+    #[default]
+    Off,
+    /// 内置 Redis Stream 驱动（XADD + MAXLEN ~）
+    RedisStream,
+}
+
+impl MqProvider {
+    pub const ALL: &'static [&'static str] = &["off", "redis_stream"];
+
+    /// 严格解析（fail-closed）：非法取值/未编译驱动返回 Err，绝不静默回落 off。
+    pub fn parse_strict(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "redis_stream" => Ok(Self::RedisStream),
+            "" => Err(format!(
+                "[mq].provider 不能为空；允许值：{}",
+                Self::ALL.join(" | ")
+            )),
+            other => Err(format!(
+                "[mq].provider 取值非法或当前构建未实现：`{other}`；已实现允许值：{}",
+                Self::ALL.join(" | ")
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::RedisStream => "redis_stream",
+        }
+    }
+}
+
+impl MqConfig {
+    /// 解析 provider（严格；启动校验通过后调用方不会拿到 Err）
+    pub fn provider_enum(&self) -> Result<MqProvider, String> {
+        MqProvider::parse_strict(&self.provider)
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        !matches!(self.provider_enum(), Ok(MqProvider::Off))
+    }
+
+    /// 生效的 Stream key（`[mq.redis_stream].stream` 优先，否则 `{topic_prefix}:stream`）
+    pub fn redis_stream_key(&self) -> String {
+        let explicit = self.redis_stream.stream.trim();
+        if explicit.is_empty() {
+            format!("{}:stream", self.topic_prefix.trim())
+        } else {
+            explicit.to_string()
+        }
+    }
+
+    /// 启动期自洽校验（fail-closed）：非法枚举、未实现 provider、缺必填连接项、
+    /// TLS/URL 冲突均拒绝启动并点名字段。
+    pub fn validate_self(&self, redis: &RedisConfig) -> anyhow::Result<()> {
+        let provider = self.provider_enum().map_err(anyhow::Error::msg)?;
+        if provider == MqProvider::Off {
+            return Ok(());
+        }
+        if self.topic_prefix.trim().is_empty()
+            || self.topic_prefix.trim().chars().any(char::is_whitespace)
+        {
+            anyhow::bail!("[mq].topic_prefix 必须非空且不含空白字符");
+        }
+        if !(1..=100).contains(&self.max_attempts) {
+            anyhow::bail!(
+                "[mq].max_attempts 必须在 1..=100 之间（当前 {}）",
+                self.max_attempts
+            );
+        }
+        if !(1..=1000).contains(&self.batch_size) {
+            anyhow::bail!(
+                "[mq].batch_size 必须在 1..=1000 之间（当前 {}）",
+                self.batch_size
+            );
+        }
+        if !(5..=3600).contains(&self.lease_secs) {
+            anyhow::bail!(
+                "[mq].lease_secs 必须在 5..=3600 之间（当前 {}）",
+                self.lease_secs
+            );
+        }
+        if !(100..=60_000).contains(&self.poll_interval_ms) {
+            anyhow::bail!(
+                "[mq].poll_interval_ms 必须在 100..=60000 之间（当前 {}）",
+                self.poll_interval_ms
+            );
+        }
+        match provider {
+            MqProvider::Off => {}
+            MqProvider::RedisStream => {
+                let stream = self.redis_stream_key();
+                if stream.is_empty() || stream.chars().any(char::is_whitespace) {
+                    anyhow::bail!("[mq.redis_stream].stream 必须非空且不含空白字符");
+                }
+                if self.redis_stream.max_len < 1000 {
+                    anyhow::bail!(
+                        "[mq.redis_stream].max_len 必须 >= 1000（当前 {}）",
+                        self.redis_stream.max_len
+                    );
+                }
+                let url = redis.url.trim();
+                if url.is_empty() || url.to_ascii_lowercase().contains("change_me") {
+                    anyhow::bail!(
+                        "[mq].provider = \"redis_stream\" 需要显式可用的 [redis].url（不能为空或占位符 CHANGE_ME）"
+                    );
+                }
+                if !(url.starts_with("redis://") || url.starts_with("rediss://")) {
+                    anyhow::bail!(
+                        "[mq].provider = \"redis_stream\" 要求 [redis].url 以 redis:// 或 rediss:// 开头"
+                    );
+                }
+                // 复用 Redis TLS/URL 构造校验（rediss 与 disable 冲突、证书材料等）
+                crate::db::redis::build_redis_client(redis).map_err(|e| {
+                    anyhow::anyhow!("[mq].provider = \"redis_stream\" 的 Redis 配置非法：{e}")
+                })?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -5755,6 +5974,7 @@ impl Settings {
             health: HealthConfig::default(),
             unknown_config_paths: Vec::new(),
             resolved_secret_key_names: Vec::new(),
+            mq: MqConfig::default(),
         };
 
         // 零配置引导：JWT_SECRET 缺省时生成/复用 data/secret.key（仅 from_env_only 路径）
@@ -6211,6 +6431,8 @@ impl Settings {
                 self.backup.encryption
             ),
         }
+        // b682：[mq] 配置严格校验（默认 off 直接通过；启用态非法 provider/缺连接项拒绝启动）
+        self.mq.validate_self(&self.redis)?;
         Ok(())
     }
 }
@@ -6749,6 +6971,7 @@ template_code = "alertmanager_recovered"
             health: HealthConfig::default(),
             unknown_config_paths: Vec::new(),
             resolved_secret_key_names: Vec::new(),
+            mq: MqConfig::default(),
         }
     }
 
@@ -7447,6 +7670,7 @@ template_code = "alertmanager_recovered"
             health: HealthConfig::default(),
             unknown_config_paths: Vec::new(),
             resolved_secret_key_names: Vec::new(),
+            mq: MqConfig::default(),
         };
 
         let debug_str = format!("{:?}", settings);

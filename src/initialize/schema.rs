@@ -1252,6 +1252,78 @@ pub(crate) async fn ensure_msg_send_log_read_time_column(
     Ok(())
 }
 
+/// b682（存量库兜底，等价迁移 `m20261230_000001_event_outbox`）：
+/// 可插拔 MQ 事务型 outbox 表 `sys_event_outbox` + 三索引。
+///
+/// 存量库不跑 `Migrator::up`；若启用 `[mq].provider = "redis_stream"` 而缺表，
+/// 业务事务内 enqueue 会直接失败（fail-closed，不会静默丢事件）。本兜底幂等建表建索引。
+pub(crate) async fn ensure_event_outbox_table(db: &DatabaseConnection) -> anyhow::Result<()> {
+    let backend = db.get_database_backend();
+    let create_sql = match backend {
+        sea_orm::DatabaseBackend::Sqlite => {
+            r#"CREATE TABLE IF NOT EXISTS sys_event_outbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id VARCHAR(64) NOT NULL,
+            tenant_id BIGINT NOT NULL DEFAULT 0,
+            event_type VARCHAR(128) NOT NULL,
+            payload TEXT NOT NULL,
+            status VARCHAR(16) NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_retry_at DATETIME,
+            lease_owner VARCHAR(128),
+            lease_until DATETIME,
+            last_error VARCHAR(512),
+            created_at DATETIME NOT NULL,
+            published_at DATETIME
+        )"#
+        }
+        sea_orm::DatabaseBackend::Postgres => {
+            r#"CREATE TABLE IF NOT EXISTS sys_event_outbox (
+            id BIGSERIAL PRIMARY KEY,
+            event_id VARCHAR(64) NOT NULL,
+            tenant_id BIGINT NOT NULL DEFAULT 0,
+            event_type VARCHAR(128) NOT NULL,
+            payload TEXT NOT NULL,
+            status VARCHAR(16) NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_retry_at TIMESTAMP,
+            lease_owner VARCHAR(128),
+            lease_until TIMESTAMP,
+            last_error VARCHAR(512),
+            created_at TIMESTAMP NOT NULL,
+            published_at TIMESTAMP
+        )"#
+        }
+        _ => {
+            r#"CREATE TABLE IF NOT EXISTS sys_event_outbox (
+            id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            event_id VARCHAR(64) NOT NULL,
+            tenant_id BIGINT NOT NULL DEFAULT 0,
+            event_type VARCHAR(128) NOT NULL,
+            payload TEXT NOT NULL,
+            status VARCHAR(16) NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_retry_at DATETIME,
+            lease_owner VARCHAR(128),
+            lease_until DATETIME,
+            last_error VARCHAR(512),
+            created_at DATETIME NOT NULL,
+            published_at DATETIME
+        )"#
+        }
+    };
+    db.execute_raw(Statement::from_string(backend, create_sql.to_string()))
+        .await?;
+    for ddl in [
+        "CREATE UNIQUE INDEX uk_sys_event_outbox_event_id ON sys_event_outbox (event_id)",
+        "CREATE INDEX idx_sys_event_outbox_status_retry ON sys_event_outbox (status, next_retry_at)",
+        "CREATE INDEX idx_sys_event_outbox_tenant_created ON sys_event_outbox (tenant_id, created_at)",
+    ] {
+        migration::ensure_index_ddl(db, ddl).await?;
+    }
+    Ok(())
+}
+
 /// 台账（第八批，存量库兜底，等价迁移 `m20260926_000009`）：代码生成列元数据的
 /// **Java 遗留命名 → Rust 命名** —— `gen_table_column.java_type/java_field`
 /// → `rust_type/rust_field`。

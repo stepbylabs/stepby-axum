@@ -432,6 +432,10 @@ pub async fn metrics(
     // 所以必须有两个数而不是一个"回退了"的数（AGENTS 69(a) 在配置读侧的断面）。
     s.push_str(&crate::common::config_policy::render_prometheus());
 
+    // b682：可插拔 MQ outbox 结局/积压指标（enqueued/published/failed/retry/dead、
+    // pending、oldest_pending_age；固定指标族无高基数标签，不暴露 payload/连接串）。
+    s.push_str(&crate::service::mq_service::metrics::render_prometheus());
+
     Ok(s)
 }
 

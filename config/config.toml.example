@@ -866,6 +866,26 @@ outbound = "off"
 # secret = ""            # 可选；设置后请求带 HMAC-SHA256 签名供接收端验签
 timeout_secs = 5         # 单次推送超时（秒），夹在 1..=60
 
+# ==================== 可插拔消息队列（MQ，b682） ====================
+# 默认 provider = "off"：不建连、不启 worker、不写 outbox，与改造前逐字节等价。
+# 启用时显式选择真实实现（当前已实现：off | redis_stream）：
+# - 非法/未实现 provider、缺必填连接项、Redis URL 为占位符或协议非法 ⇒ 启动 fail-closed 拒绝；
+# - broker 暂时不可达不阻断启动（WARN + 指标 stepby_mq_* 可见积压），dispatcher 自动重试；
+# - 业务事件与 outbox 行同事务写入；回滚共沉；至少一次投递，下游按线消息顶层 id 幂等；
+# - broker 失败按指数退避重试，超过 max_attempts 进入 dead（保留行，不删除）。
+[mq]
+provider = "off"          # off | redis_stream
+topic_prefix = "stepby.events"
+max_attempts = 5          # 1..=100（含首次）
+batch_size = 50           # 1..=1000
+lease_secs = 30           # 5..=3600；多实例租约 CAS 防重复领取
+poll_interval_ms = 1000   # 100..=60000；空闲轮询间隔（有积压立即继续下一轮）
+
+[mq.redis_stream]
+# stream 留空 ⇒ 回落 "{topic_prefix}:stream"；复用 [redis] / [redis.tls] 连接配置
+stream = "stepby:events"
+max_len = 100000          # XADD MAXLEN ~ 近似上限，>= 1000
+
 # ==================== WebAuthn / Passkey ====================
 # 能力位 `auth.webauthn`（[features] 段，默认 off）的**配置面**。
 #

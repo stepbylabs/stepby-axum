@@ -319,3 +319,29 @@ pub(crate) fn init_events_output(settings: &Settings) {
         }
     }
 }
+
+/// 启动打印可插拔 MQ 的有效姿态（`[mq]` 段）。配置非法在 `validate_secrets` 已拒绝启动，
+/// 此处只输出运行态摘要（不打印任何连接串/凭据）。
+pub(crate) fn init_mq_output(settings: &Settings) {
+    let cfg = &settings.mq;
+    match cfg.provider_enum() {
+        Ok(crate::config::settings::MqProvider::Off) => {
+            tracing::info!(
+                "消息队列：[mq].provider = off（默认，不建连接、不启 worker、不写 outbox）"
+            );
+        }
+        Ok(provider) => {
+            tracing::info!(
+                provider = provider.as_str(),
+                stream = %cfg.redis_stream_key(),
+                max_attempts = cfg.max_attempts,
+                batch_size = cfg.batch_size,
+                lease_secs = cfg.lease_secs,
+                "消息队列已启用（事务型 outbox + 后台 dispatcher）"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "消息队列配置非法（应已在启动校验阶段拒绝）");
+        }
+    }
+}

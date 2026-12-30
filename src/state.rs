@@ -477,6 +477,8 @@ pub struct AppState {
     ///
     /// 每条连接登记**握手时的租户**（b100）：公告发布/关闭/删除只推给同租户在线客户端。
     pub ws_hub: Arc<WsHub>,
+    /// 可插拔消息队列服务句柄（b682；`[mq].provider = off` 默认零动作）
+    pub mq_service: Arc<crate::service::mq_service::MqService>,
     /// 应用可观测性句柄（慢请求缓冲 / 错误聚合总线 / Prometheus 指标）
     ///
     /// 由 `observability::Observability::global()` 提供（进程级全局共享），
@@ -616,7 +618,13 @@ impl AppState {
 
         // 多租户 Phase 3：tenant_service 提前实例化（登录闸门 + 运行时状态键 + 定向踢线），
         // clone 一份注入 AuthService，保证同一实例共享（避免重复 Repository）
-        let tenant_service = SysTenantService::new(db.clone(), store.clone());
+        // b682：可插拔 MQ（默认 off 零动作；启用后租户生命周期事件与业务写同事务入 outbox）
+        let mq_service = Arc::new(crate::service::mq_service::MqService::new(
+            &config.mq,
+            &config.redis,
+        ));
+        let tenant_service =
+            SysTenantService::new(db.clone(), store.clone()).with_mq(mq_service.clone());
 
         // 多租户 Phase 3 域名链路：域名服务持有独立共享态存储（host 缓存 tenant:host:{domain}）
         // 批次 4：注入 config 以承载 `[acme]` 证书需求输出集成点（默认 off = 不发请求）
@@ -799,6 +807,7 @@ impl AppState {
             hot_storage: arc_swap::ArcSwapOption::new(None),
             ws_broadcast,
             ws_hub,
+            mq_service,
             observability,
         }
     }

@@ -56,6 +56,7 @@ mod migration_registry;
 mod monitor;
 mod monitor_alert;
 mod monitor_extra;
+mod mq_outbox;
 mod null_del_flag_alive;
 mod null_del_flag_same_family;
 mod null_del_flag_service_reads;
@@ -416,6 +417,11 @@ async fn build_isolated_state_with(
     // 每个 TestContext 虽不启动 worker，但 config 快照会随部署态漂移。钳制为 Default（off）；
     // 需要开启的用例在自己的 configure 里显式设置（如 integration_tests::siem）。
     settings.siem = crate::config::settings::SiemConfig::default();
+    // b682（开关规范⑧登记）：`[mq]` 是启动只读部署态开关段（provider 默认 off 零依赖）。
+    // 本机 config 若配了启用态，测试 harness 不启动 initialize dispatcher 但 AppState 会带着它，
+    // 既有用例的"off 零 outbox"断言与性能都会漂移 ⇒ 基线钳回 Default；需要验证 MQ 的用例在
+    // configure 内显式设置（见 integration_tests::mq_outbox）。
+    settings.mq = crate::config::settings::MqConfig::default();
 
     // v5-D12：测试环境统一开启 SCIM（Bearer 固定测试值）——其它测试不请求 /scim/*
     // 故无干扰；SCIM 用例依赖此配置。

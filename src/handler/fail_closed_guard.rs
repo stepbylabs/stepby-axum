@@ -379,6 +379,14 @@ mod fail_closed_mod {
                  看门狗限制（超时即重建连接），建连与帧处理均逐次 AssertUnwindSafe + \
                  catch_unwind 隔离 panic，断线按指数退避重连并 WARN 留痕；不得套固定总超时",
             ),
+            (
+                "src/service/mq_service.rs",
+                "run_dispatcher_worker(db_clone, service, publisher, shutdown).await",
+                "b682 MQ outbox dispatcher：长驻循环（带 common::shutdown 优雅停机）。\
+                 每轮领取/发布受租约与 Redis 命令级超时约束，AssertUnwindSafe + \
+                 catch_unwind 隔离单轮 panic，失败按退避重试并记录 stepby_mq_* 指标与 WARN；\
+                 不阻塞业务请求，给整条长驻循环套固定总超时会截断持续投递",
+            ),
         ];
         let mut violations = Vec::new();
         let mut checked = 0usize;

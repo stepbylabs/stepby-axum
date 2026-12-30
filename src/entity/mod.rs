@@ -23,6 +23,7 @@ pub mod sys_data_rule;
 pub mod sys_dept;
 pub mod sys_dict_data;
 pub mod sys_dict_type;
+pub mod sys_event_outbox;
 pub mod sys_flow_log;
 pub mod sys_flow_task;
 pub mod sys_frontend_error;

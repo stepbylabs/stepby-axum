@@ -270,6 +270,7 @@ impl AppInitializer {
 
         // 2.3 出站领域事件姿态（`[events]`）：默认 off；配了 webhook 但地址非法时告警（同上）。
         init_events_output(&settings);
+        init_mq_output(&settings);
 
         // 2.4 WebAuthn / Passkey 姿态（`[features].auth.webauthn` + `[webauthn]`）：
         // 能力位开启但 rp_id/origin 未配置且无法推导/推导非法时打 **WARN**（拒绝静默失效）。
@@ -896,6 +897,11 @@ impl AppInitializer {
         ensure_msg_send_log_read_time_column(&db)
             .await
             .map_err(|e| anyhow::anyhow!("初始化站内信已读时刻列失败: {}", e))?;
+        // b682：可插拔 MQ 事务型 outbox 表（sys_event_outbox，存量库兜底，等价迁移
+        //      m20261230_000001_event_outbox；IF NOT EXISTS + 幂等建索引）
+        ensure_event_outbox_table(&db)
+            .await
+            .map_err(|e| anyhow::anyhow!("初始化 MQ outbox 表失败: {}", e))?;
 
         // 4.5d E2-a：性能索引兜底（存量库不跑 Migrator::up，等价迁移
         //      m20261002_000001_perf_indexes）：flow_demo_doc.tenant_id 与
@@ -1064,6 +1070,15 @@ impl AppInitializer {
             state.store.clone(),
             state.ws_hub.clone(),
             ws_realtime_rx,
+        );
+        // b682：启动 MQ outbox dispatcher（provider = off 时零动作；启用时投递积压并刷新指标）
+        let mq_dispatcher_enabled = state
+            .mq_service
+            .start_dispatcher(state.db.clone(), crate::common::shutdown::subscribe());
+        tracing::info!(
+            mq_dispatcher_enabled,
+            provider = state.mq_service.provider().as_str(),
+            "MQ outbox dispatcher 初始化完成（false = provider 为 off）"
         );
         tracing::info!(
             ws_realtime_enabled,

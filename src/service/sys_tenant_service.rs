@@ -921,6 +921,8 @@ pub struct SysTenantService {
     role_repo: SysRoleRepository,
     role_menu_repo: SysRoleMenuRepository,
     user_role_repo: SysUserRoleRepository,
+    /// b682：可插拔 MQ 服务（None 或 provider=off ⇒ 事件入队显式 no-op）
+    mq: Option<Arc<crate::service::mq_service::MqService>>,
 }
 
 impl SysTenantService {
@@ -934,7 +936,14 @@ impl SysTenantService {
             user_role_repo: SysUserRoleRepository::new(db.clone()),
             db,
             store,
+            mq: None,
         }
+    }
+
+    /// 注入 MQ 服务（b682）：租户生命周期事件在业务事务内写入 outbox。
+    pub fn with_mq(mut self, mq: Arc<crate::service::mq_service::MqService>) -> Self {
+        self.mq = Some(mq);
+        self
     }
 
     // ---------- 归属/权限 ----------
@@ -1528,6 +1537,7 @@ impl SysTenantService {
         let dto_contact_email = dto.contact_email.clone();
         let dto_expire = dto.expire_time;
 
+        let mq_c = self.mq.clone();
         let outcome = db
             .transaction::<_, TenantInitOutcome, ServiceError>(move |txn| {
                 async move {
@@ -1687,6 +1697,25 @@ impl SysTenantService {
                         source: Set("admin".to_owned()),
                     };
                     user_role_repo.insert_many_conn(txn, vec![ur_am]).await?;
+
+                    // b682：MQ 启用时，领域事件 outbox 与租户初始化同事务写入（回滚共沉）
+                    if let Some(mq) = mq_c.as_ref() {
+                        let data = serde_json::json!({
+                            "tenantId": tenant.tenant_id,
+                            "tenantCode": code_owned,
+                            "tenantName": name_owned,
+                            "operator": operator_owned,
+                        });
+                        mq.enqueue_envelope_conn(
+                            txn,
+                            tenant.tenant_id,
+                            crate::service::event_outbox_service::EVENT_TENANT_CREATED,
+                            data,
+                            now,
+                        )
+                        .await
+                        .map_err(ServiceError::from)?;
+                    }
 
                     Ok(TenantInitOutcome {
                         tenant_id: tenant.tenant_id,
@@ -2092,47 +2121,78 @@ impl SysTenantService {
             .status
             .clone()
             .unwrap_or_else(|| TENANT_STATUS_NORMAL.to_string());
-        // CAS 只改 status 列；停用分支的 PAT 吊销在同一事务内（形状锁钉住）。
-        // 跃迁没真正发生（CAS 落败）时事务里什么都不写 ⇒ 吊销也一次都不发生。
+        // CAS 只改 status 列；停用分支的 PAT 吊销与 MQ outbox 入队**同一事务**（b682）：
+        // 跃迁没真正发生（CAS 落败）时事务里什么都不写 ⇒ 吊销与事件都不发生。
         let tid = dto.tenant_id;
-        let from = old_status.clone();
-        let to = dto.status.clone();
-        let update_by = operator.to_string();
+        let from_c = old_status.clone();
+        let to_c = dto.status.clone();
+        let update_by_c = operator.to_string();
         let now = now_naive();
+        let disabling = to_c == TENANT_STATUS_DISABLED;
+        let mq_c = self.mq.clone();
+        let tenant_repo = self.tenant_repo.clone();
+        let to_c_closure = to_c.clone();
         let cas_won = self
-            .tenant_repo
-            .cas_update_status(self.db(), tid, &from, &to, &update_by, now)
-            .await?;
-        if !cas_won {
-            // 落败 ⇒ 陈旧快照或并发方已完成跃迁；重读裁决
-            let now_model = self.load_tenant(tid).await?;
-            let now_status = now_model
-                .status
-                .unwrap_or_else(|| TENANT_STATUS_NORMAL.to_string());
-            if now_status == to {
-                // 并发方已完成同一跃迁（并已执行对应的吊销/踢线）⇒ 幂等成功
-                return Ok(());
-            }
-            return Err(ServiceError::new(
-                409,
-                crate::tr!("error.tenant.status_conflict"),
-            ));
-        }
-        let disabling = to == TENANT_STATUS_DISABLED;
-        // 停用与 PAT 吊销同一事务：PAT 是库内凭据，撤权失败却照常返回成功 =
-        // "停用"只停了一半——租户被重新启用后旧令牌复活。共享态会话吊销无法入事务，
-        // 仍保留在提交之后（`sync_runtime_keys` + `revoke_tenant_sessions`）。
-        // （CAS 已在事务外先行锁定跃迁权，这里的事务只承载吊销这一不可逆副作用；
-        // 吊销失败整体回滚时 status 保持旧值——与改造前"状态+吊销同事务"语义一致。）
-        if disabling {
-            self.db()
-                .transaction::<_, u64, sea_orm::DbErr>(|txn| {
-                    Box::pin(async move { revoke_tenant_pats_conn(txn, tid).await })
+            .db()
+            .transaction::<_, bool, ServiceError>(move |txn| {
+                Box::pin(async move {
+                    let won = tenant_repo
+                        .cas_update_status(txn, tid, &from_c, &to_c_closure, &update_by_c, now)
+                        .await
+                        .map_err(ServiceError::from)?;
+                    if !won {
+                        // 落败 ⇒ 陈旧快照或并发方已完成跃迁；重读裁决（无写入、无事件）
+                        let latest = SysTenant::find()
+                            .filter(TenantColumn::TenantId.eq(tid))
+                            .one(txn)
+                            .await
+                            .map_err(ServiceError::from)?;
+                        let now_status = latest
+                            .and_then(|m| m.status)
+                            .unwrap_or_else(|| TENANT_STATUS_NORMAL.to_string());
+                        if now_status == to_c_closure {
+                            return Ok(false);
+                        }
+                        return Err(ServiceError::new(
+                            409,
+                            crate::tr!("error.tenant.status_conflict"),
+                        ));
+                    }
+                    if disabling {
+                        revoke_tenant_pats_conn(txn, tid)
+                            .await
+                            .map_err(ServiceError::from)?;
+                    }
+                    if let Some(mq) = mq_c.as_ref() {
+                        let data = serde_json::json!({
+                            "tenantId": tid,
+                            "status": to_c_closure,
+                            "operator": update_by_c,
+                        });
+                        mq.enqueue_envelope_conn(
+                            txn,
+                            tid,
+                            crate::service::event_outbox_service::EVENT_TENANT_STATUS_CHANGED,
+                            data,
+                            now,
+                        )
+                        .await
+                        .map_err(ServiceError::from)?;
+                    }
+                    Ok(true)
                 })
-                .await?;
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Connection(db) => ServiceError::from(db),
+                sea_orm::TransactionError::Transaction(se) => se,
+            })?;
+        if !cas_won {
+            // 并发方已完成同一跃迁，幂等成功（事件仅由获胜方入队）
+            return Ok(());
         }
 
-        self.sync_runtime_keys(tid, Some(to.as_str()), tenant.expire_time)
+        self.sync_runtime_keys(tid, Some(to_c.as_str()), tenant.expire_time)
             .await;
         if disabling {
             let kicked = self.revoke_tenant_sessions(tid).await;
@@ -2218,9 +2278,10 @@ impl SysTenantService {
         let before_snapshot = crate::common::audit_snapshot::snapshot_or_null(&tenant, "remove");
         let tid = tenant_id;
         let operator_name = operator.to_string();
+        let mq_c = self.mq.clone();
         let roles = self
             .db()
-            .transaction::<_, sea_orm::UpdateResult, ServiceError>(|txn| {
+            .transaction::<_, sea_orm::UpdateResult, ServiceError>(move |txn| {
                 async move {
                     // ⓪ b336：用户数复检**在事务内**（与 `delete_dept` 的 TOCTOU 修复同范式）。
                     //    事务外那次预检查只为快速失败并带出人数文案，不能当权威判据：
@@ -2319,7 +2380,7 @@ impl SysTenantService {
                     // ⑤ E1-c：租户自建导航菜单级联软删（restore 对称恢复）
                     let mam: TenantMenuActiveModel = TenantMenuActiveModel {
                         del_flag: Set(Some("2".to_string())),
-                        update_by: Set(Some(operator_name)),
+                        update_by: Set(Some(operator_name.clone())),
                         update_time: Set(Some(now)),
                         ..Default::default()
                     };
@@ -2333,6 +2394,22 @@ impl SysTenantService {
                     // ⑥ PAT 即时吊销（同事务）：删掉的租户若在恢复后仍持有旧 PAT，
                     //    等于"删除"只删了名录——凭据撤不掉就不许提交删除。
                     revoke_tenant_pats_conn(txn, tid).await?;
+                    // ⑦ b682：MQ 启用时领域事件 outbox 与软删级联同事务写入
+                    if let Some(mq) = mq_c.as_ref() {
+                        let data = serde_json::json!({
+                            "tenantId": tid,
+                            "operator": operator_name,
+                        });
+                        mq.enqueue_envelope_conn(
+                            txn,
+                            tid,
+                            crate::service::event_outbox_service::EVENT_TENANT_DELETED,
+                            data,
+                            now_naive(),
+                        )
+                        .await
+                        .map_err(ServiceError::from)?;
+                    }
                     Ok(roles)
                 }
                 .boxed()
@@ -2422,9 +2499,10 @@ impl SysTenantService {
         // 同一事务——此前非事务，部分失败会留"租户已恢复但其余仍软删"的半恢复态
         // 且无整体回滚。缓存失效与运行时键同步在事务提交后执行（失败回滚不污染缓存）。
         let operator_name = operator.to_string();
+        let mq_c = self.mq.clone();
         let tenant_row = self
             .db()
-            .transaction::<_, u64, ServiceError>(|txn| {
+            .transaction::<_, u64, ServiceError>(move |txn| {
                 Box::pin(async move {
                     let changed = update_tenant_deleted_if_snapshot_unchanged(
                         txn,
@@ -2501,6 +2579,22 @@ impl SysTenantService {
                         .exec(txn)
                         .await?;
 
+                    // b682：MQ 启用时恢复事件 outbox 与恢复事务同事务写入
+                    if let Some(mq) = mq_c.as_ref() {
+                        let data = serde_json::json!({
+                            "tenantId": tenant_id,
+                            "operator": operator_name,
+                        });
+                        mq.enqueue_envelope_conn(
+                            txn,
+                            tenant_id,
+                            crate::service::event_outbox_service::EVENT_TENANT_RESTORED,
+                            data,
+                            now_naive(),
+                        )
+                        .await
+                        .map_err(ServiceError::from)?;
+                    }
                     Ok(roles.rows_affected)
                 })
             })
@@ -5136,7 +5230,7 @@ mod tests {
             .unwrap_or_else(|| panic!("change_status 函数体采集失败：改名必须同步改这里"));
         for needle in [
             "cas_update_status(",
-            "if !cas_won",
+            "if !won",
             "error.tenant.status_conflict",
             "revoke_tenant_pats_conn(txn",
         ] {
@@ -5145,14 +5239,20 @@ mod tests {
                 "change_status 缺少 `{needle}`（CAS 闸/落败裁决/事务内吊销三要素）"
             );
         }
-        // 吊销必须在 `if !cas_won` 分支之后（即只在 CAS 胜出后执行）
-        let cas_fail_at = body.find("if !cas_won").expect("CAS 落败分支");
+        // b682：CAS、落败裁决、吊销与事件入队同处一个事务闭包；
+        // 吊销必须在事务内 `if !won` 落败裁决之后（即只在 CAS 胜出后执行）
+        let cas_fail_at = body.find("if !won").expect("CAS 落败分支");
         let revoke_at = body
             .find("revoke_tenant_pats_conn(txn")
             .expect("事务内吊销");
         assert!(
             cas_fail_at < revoke_at,
             "PAT 吊销必须排在 CAS 落败裁决之后（跃迁权先于不可逆副作用）"
+        );
+        let enqueue_at = body.find("enqueue_envelope_conn(").expect("事务内事件入队");
+        assert!(
+            cas_fail_at < enqueue_at,
+            "MQ 事件入队必须排在 CAS 落败裁决之后（落败不写事件）"
         );
         // 旧形状不得复活：无条件 update_conn 全量写（绕过 CAS）
         assert!(
