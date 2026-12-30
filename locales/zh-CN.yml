@@ -79,6 +79,14 @@ error:
     skip_parent_deleted: "上级记录（表 %{table}）仍在回收站，请先恢复上级"
     blocked_by_references: "该记录仍被 %{count} 条数据引用（表 %{table}），彻底删除会留下指向不存在父级的孤儿数据；请先处理这些关联数据"
 
+  mq:
+    platform_only: "MQ outbox 管理面为平台专属，仅平台管理员可访问"
+    ids_required: "请先选择要重放的死信记录"
+    invalid_status: "状态过滤取值非法（仅支持 pending / dead / published）"
+    invalid_tenant: "租户过滤取值非法（tenantId 不能为负数）"
+    skip_not_found: "记录不存在（可能已被清理）"
+    skip_not_dead: "仅 dead 状态可重放（记录已不在死信队列，幂等跳过）"
+
   upload_scan:
     rejected: 上传文件未通过安全扫描，已拒绝
     unavailable: 文件安全扫描服务不可用，请稍后再试

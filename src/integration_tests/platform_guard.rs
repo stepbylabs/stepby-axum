@@ -26,10 +26,12 @@ use axum::http::{Method, Request, StatusCode};
 /// `/system/menu/list` 是 b95 新纳入平台面的全局定义（`sys_menu` 无 tenant_id），
 /// 与缓存/代码生成同一层守卫。**只读菜单树不在清单里**：角色授权页要用它，
 /// 服务层按租户过滤可授予面（`it_tenant_menu_tree_is_scoped_not_blocked` 钉住）。
-const PLATFORM_ONLY_ENDPOINTS: [&str; 3] = [
+/// `/monitor/mq/overview` 是 b684 新增 MQ 管理面（平台运维基础设施，整组 platform_only_guard）。
+const PLATFORM_ONLY_ENDPOINTS: [&str; 4] = [
     "/monitor/cache",
     "/tool/gen/list?pageNum=1&pageSize=10",
     "/system/menu/list",
+    "/monitor/mq/overview",
 ];
 
 /// 用当前测试进程的 JWT 配置签发一份指定 `tid` 的合成令牌。
@@ -125,6 +127,10 @@ async fn it_tenant_router_tree_prunes_menu_management() {
     assert!(
         !paths.iter().any(|p| p == "/system/menu" || p == "menu"),
         "租户 getRouters 不得含菜单管理（平台专属），实际路径: {paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|p| p == "/monitor/mq" || p == "mq"),
+        "租户 getRouters 不得含 MQ 监控（b684 平台专属），实际路径: {paths:?}"
     );
 }
 

@@ -27,6 +27,7 @@
 //! | `storage` | s3 → ListObjectsV2；local → 上传根目录写-删往返（可判只读挂载）     | —        |
 //! | `webhook` | **被动**：启用回调数 + 近 24h 失败留痕（不打用户端点）              | SKIPPED  |
 //! | `ip_geo`  | 归属地库是否已加载（内存态，零 IO）                                 | SKIPPED  |
+//! | `mq`      | **被动**：outbox 计数（dead / pending / 最老 pending 年龄，不读 payload） | SKIPPED  |
 //!
 //! `webhook` 刻意**不**主动 POST 使用者配置的回调地址：那等于用公开端点驱动任意出站
 //! 请求（SSRF 面 + 骚扰接收端），而投递健康已由 `web_hook_log` 留痕完整覆盖。
@@ -75,7 +76,7 @@ impl ProbeStatus {
 #[derive(Clone, Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalProbeVo {
-    /// 依赖名（`mail` / `ai` / `storage` / `webhook` / `ip_geo`）
+    /// 依赖名（`mail` / `ai` / `storage` / `webhook` / `ip_geo` / `mq`）
     pub name: String,
     /// `"UP"` / `"DEGRADED"` / `"DOWN"` / `"SKIPPED"`
     pub status: String,
@@ -89,7 +90,7 @@ pub struct ExternalProbeVo {
 ///
 /// ⚠️ 新增外部依赖时：在此登记一项 **且** 在 `probe_inner` 补对应分支，两处缺一即被
 /// 单测 `registered_probes_are_all_implemented` 判红（防"清单里有、实际不探"的假健康）。
-pub const BASIC_PROBES: &[&str] = &["mail", "ai", "storage", "webhook", "ip_geo"];
+pub const BASIC_PROBES: &[&str] = &["mail", "ai", "storage", "webhook", "ip_geo", "mq"];
 
 /// 本次档位应执行的探针名（`off` 档为空 ⇒ 结构上就发不出任何外部请求）
 pub fn plan(mode: ExternalProbeMode) -> &'static [&'static str] {
@@ -336,6 +337,7 @@ async fn probe_inner(
         "storage" => probe_storage(&state).await,
         "webhook" => probe_webhook(&state).await,
         "ip_geo" => probe_ip_geo(&state).await,
+        "mq" => probe_mq(&state).await,
         other => Err(ServiceError::internal(&format!(
             "探针 `{other}` 已登记但未实现（BASIC_PROBES 与 probe_inner 漂移）"
         ))),
@@ -518,6 +520,46 @@ async fn probe_webhook(
     }
 }
 
+/// MQ outbox 被动探针（b684 / 路线图 M5）：零出站请求，只读计数。
+///
+/// - `[mq].provider = off`（默认）⇒ `SKIPPED`（可选依赖未启用不是故障，且默认档零开销）；
+/// - 启用时：存在死信（`dead > 0`）或最老待投递年龄超过 300 秒 ⇒ `DEGRADED`；
+/// - 其余（含 pending = 0 或仅有正常积压）⇒ `UP`。
+///
+/// detail 只报数字，**绝不读取或输出 payload**（`/health` 是免鉴权公开端点）。
+async fn probe_mq(state: &Arc<AppState>) -> Result<(ProbeStatus, Option<String>), ServiceError> {
+    if !state.mq_service.enabled() {
+        return Ok((
+            ProbeStatus::Skipped,
+            Some(
+                pick(
+                    "MQ 未启用（mq.provider=off）",
+                    "MQ is disabled (mq.provider=off)",
+                )
+                .to_string(),
+            ),
+        ));
+    }
+    let c = crate::service::mq_admin_service::counters(&state.db)
+        .await
+        .map_err(|e| ServiceError::internal("读取 MQ outbox 计数失败").with_source(e))?;
+    let detail = pick_owned(
+        format!(
+            "dead={} pending={} oldestPendingAgeSeconds={}",
+            c.dead, c.pending, c.oldest_pending_age_seconds
+        ),
+        format!(
+            "dead={} pending={} oldestPendingAgeSeconds={}",
+            c.dead, c.pending, c.oldest_pending_age_seconds
+        ),
+    );
+    if c.dead > 0 || c.oldest_pending_age_seconds > 300 {
+        Ok((ProbeStatus::Degraded, Some(detail)))
+    } else {
+        Ok((ProbeStatus::Up, Some(detail)))
+    }
+}
+
 async fn probe_ip_geo(
     state: &Arc<AppState>,
 ) -> Result<(ProbeStatus, Option<String>), ServiceError> {
@@ -601,7 +643,7 @@ mod health_probes_mod {
         );
         let basic = plan(ExternalProbeMode::Basic);
         assert_eq!(basic, BASIC_PROBES, "basic 档应执行登记清单全集");
-        assert_eq!(basic.len(), 5, "清单条目数漂移请同步更新本文档表格");
+        assert_eq!(basic.len(), 6, "清单条目数漂移请同步更新本文档表格");
     }
 
     /// 清单与实现不得漂移：每个登记名都要有 `probe_inner` 的分支（防"清单有、实际不探"）

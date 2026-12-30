@@ -60,6 +60,7 @@ pub mod ip_location_router;
 pub mod monitor_alert_router;
 pub mod monitor_cache_router;
 pub mod monitor_log_router;
+pub mod monitor_mq_router;
 pub mod monitor_observability_router;
 pub mod monitor_online_router;
 pub mod monitor_server_router;
@@ -226,6 +227,7 @@ pub(crate) fn build_app_with_embedded_mode(state: Arc<AppState>, embedded_mode: 
         .merge(monitor_log_router::log_routes())
         .merge(monitor_observability_router::observability_routes())
         .merge(monitor_alert_router::monitor_alert_routes())
+        .merge(monitor_mq_router::monitor_mq_routes())
         .merge(crate::audit::router::audit_change_routes())
         .merge(sys_backup_router::backup_routes())
         .merge(ip_location_router::ip_location_routes())

@@ -319,6 +319,9 @@ pub const PLATFORM_ONLY_PERM_PREFIXES: &[&str] = &[
     "monitor:health:",
     "monitor:operlogArchive:",
     "monitor:alert:",
+    // b684：MQ outbox 管理面（概览/列表/死信重放）是平台运维基础设施，租户不可见；
+    // 路由层 platform_only_guard + handler/service tid==0 已双保险，此处收口授权面防假入口。
+    "monitor:mq:",
     // b328：IP 归属地库管理暴露 `mmdb_path`（服务器文件路径）、可改下载源并触发服务端
     // 出网抓取（`POST /system/ipLocation/update`）——与已在表内的 cache/health/slowSql 同类，
     // 是**平台级运维能力**，不是租户能力。此前漏登记 ⇒ 租户管理员可读路径、可把下载源

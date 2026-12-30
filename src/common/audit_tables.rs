@@ -390,6 +390,19 @@ pub const AUDIT_TABLES: &[AuditTable] = &[
         acts: &[AuditAct::Update],
     },
     AuditTable {
+        table: "sys_event_outbox",
+        class: Governance,
+        why: "MQ 事务型 outbox：`status` 决定一条领域事件是待投递、已投递还是死信；\
+              b684 起人工死信重放（`POST /monitor/mq/outbox/replay`）把 dead 行重置回 \
+              pending 并清零 attempts = 改变出站补投决定、让事件重新对外可见，属运维治理动作，\
+              该路径逐行写 `audit_update`（before/after 取不含 payload 的状态机字段视图）。\
+              dispatcher 自动状态流转（pending→published/dead、重试计数）是数据面流水，\
+              **不逐条留痕**——否则每条事件两次以上状态更新会淹没真实人工操作信号。\
+              只声明 Update：本表没有面向 API 的 DELETE 入口，INSERT 由业务事务写入\
+              （domain_events 的出站副本，非治理动作）。",
+        acts: &[AuditAct::Update],
+    },
+    AuditTable {
         table: "sys_scim_group_binding",
         class: Infra,
         why: "SCIM 组→角色绑定：由 sys_scim_group 的写路径联动产生。\

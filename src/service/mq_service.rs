@@ -25,6 +25,7 @@ use futures::FutureExt;
 use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
+use crate::common::features::FeatureSet;
 use crate::config::settings::{MqConfig, MqProvider, RedisConfig};
 use crate::entity::sys_event_outbox::{
     ActiveModel as OutboxActiveModel, Column as OutboxColumn, Entity as SysEventOutbox,
@@ -222,10 +223,13 @@ pub struct MqService {
     config: MqConfig,
     redis: RedisConfig,
     instance_id: String,
+    /// 平台层 `[features]` 天花板（按实例注入，便于集成测试独立配置；
+    /// 租户事件入队按 `platform_features.narrowed_by(套餐).is_on("mq.outbound")` 判定）。
+    platform_features: FeatureSet,
 }
 
 impl MqService {
-    pub fn new(config: &MqConfig, redis: &RedisConfig) -> Self {
+    pub fn new(config: &MqConfig, redis: &RedisConfig, platform_features: FeatureSet) -> Self {
         // 启动校验已 fail-closed；这里对非法值按 off 处理只影响单测直构，绝不产生假投递。
         let instance_id = format!(
             "{}-{}",
@@ -236,6 +240,7 @@ impl MqService {
             config: config.clone(),
             redis: redis.clone(),
             instance_id,
+            platform_features,
         }
     }
 
@@ -255,8 +260,61 @@ impl MqService {
         &self.instance_id
     }
 
+    /// 租户事件出站能力位判定（b684）：平台事件 `tenant_id = 0` 只受 `[mq].provider` 约束；
+    /// 租户事件（`tenant_id != 0`）必须在同一事务连接上按「平台层天花板 ∩ 租户套餐」判定。
+    ///
+    /// 读侧故意**不过滤租户 `del_flag`**：`tenant.deleted` 事件在事务内先软删租户再入队，
+    /// 若按存活租户查会落回平台层，导致开启套餐的租户反而丢掉删除事件（读-判-写共用同一
+    /// 事实源）。租户行不存在 ⇒ fail-closed 拒绝，不回落平台层放行。
+    async fn tenant_outbound_allowed<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        tenant_id: i64,
+    ) -> Result<bool, DbErr> {
+        if tenant_id == 0 {
+            return Ok(true);
+        }
+        if !self.platform_features.is_on("mq.outbound") {
+            return Ok(false);
+        }
+        use crate::entity::sys_tenant::{Column as TenantColumn, Entity as SysTenant};
+        use crate::entity::sys_tenant_package::{
+            Column as TenantPackageColumn, Entity as SysTenantPackage,
+        };
+        // 只取 package_id，避免依赖实体全列（单测/迁移演化时更稳）。
+        let tenant_row: Option<(Option<i64>,)> = SysTenant::find()
+            .select_only()
+            .column(TenantColumn::PackageId)
+            .filter(TenantColumn::TenantId.eq(tenant_id))
+            .into_tuple()
+            .one(conn)
+            .await?;
+        let Some((package_id,)) = tenant_row else {
+            return Ok(false);
+        };
+        let package_features = match package_id {
+            Some(pid) if pid > 0 => {
+                let package_row: Option<(Option<String>,)> = SysTenantPackage::find()
+                    .select_only()
+                    .column(TenantPackageColumn::Features)
+                    .filter(TenantPackageColumn::PackageId.eq(pid))
+                    .filter(TenantPackageColumn::DelFlag.eq("0"))
+                    .into_tuple()
+                    .one(conn)
+                    .await?;
+                FeatureSet::from_json(package_row.and_then(|(f,)| f).as_deref())
+            }
+            _ => FeatureSet::default(),
+        };
+        Ok(self
+            .platform_features
+            .narrowed_by(&package_features)
+            .is_on("mq.outbound"))
+    }
+
     /// 业务事务内入队：`provider = off` 直接 `Ok(false)`（零 SQL 零副作用）；
-    /// 启用后 INSERT 与调用方业务写共用同一 `conn`，事务回滚则 outbox 行回滚。
+    /// 启用后先做租户能力位判定（b684），再 INSERT 与调用方业务写共用同一 `conn`，
+    /// 事务回滚则 outbox 行回滚。
     pub async fn enqueue_envelope_conn<C: ConnectionTrait>(
         &self,
         conn: &C,
@@ -266,6 +324,9 @@ impl MqService {
         occurred_at: NaiveDateTime,
     ) -> Result<bool, DbErr> {
         if !self.enabled() {
+            return Ok(false);
+        }
+        if !self.tenant_outbound_allowed(conn, tenant_id).await? {
             return Ok(false);
         }
         let event_id = uuid::Uuid::new_v4().to_string();
@@ -659,7 +720,39 @@ mod tests {
         )
         .await
         .unwrap();
+        db.execute_unprepared(
+            r#"CREATE TABLE sys_tenant (
+                tenant_id BIGINT PRIMARY KEY,
+                package_id BIGINT
+            )"#,
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            r#"CREATE TABLE sys_tenant_package (
+                package_id BIGINT PRIMARY KEY,
+                features TEXT,
+                del_flag VARCHAR(4)
+            )"#,
+        )
+        .await
+        .unwrap();
+        for tid in [1_i64, 9, 10, 11, 42] {
+            db.execute_unprepared(&format!(
+                "INSERT INTO sys_tenant (tenant_id, package_id) VALUES ({tid}, NULL)"
+            ))
+            .await
+            .unwrap();
+        }
         db
+    }
+
+    fn features_on() -> FeatureSet {
+        FeatureSet::sanitized([("mq.outbound".to_string(), "on".to_string())])
+    }
+
+    fn features_off() -> FeatureSet {
+        FeatureSet::default()
     }
 
     fn test_redis() -> RedisConfig {
@@ -756,7 +849,7 @@ mod tests {
     #[tokio::test]
     async fn off_provider_enqueues_zero_rows() {
         let db = sqlite_with_outbox().await;
-        let mq = MqService::new(&MqConfig::default(), &test_redis());
+        let mq = MqService::new(&MqConfig::default(), &test_redis(), features_on());
         let inserted = mq
             .enqueue_envelope_conn(
                 &db,
@@ -774,7 +867,11 @@ mod tests {
     #[tokio::test]
     async fn transaction_rollback_also_rolls_back_outbox() {
         let db = sqlite_with_outbox().await;
-        let mq = Arc::new(MqService::new(&enabled_cfg(3), &test_redis()));
+        let mq = Arc::new(MqService::new(
+            &enabled_cfg(3),
+            &test_redis(),
+            features_on(),
+        ));
         let mq_tx = mq.clone();
         let outcome: Result<(), DbErr> = db
             .transaction::<_, (), DbErr>(move |txn| {
@@ -804,7 +901,7 @@ mod tests {
     async fn dispatcher_retries_then_deadletters_and_success_marks_published() {
         let db = sqlite_with_outbox().await;
         let cfg = enabled_cfg(2);
-        let mq = MqService::new(&cfg, &test_redis());
+        let mq = MqService::new(&cfg, &test_redis(), features_on());
         let now = NaiveDateTime::default();
         mq.enqueue_envelope_conn(
             &db,
@@ -868,7 +965,7 @@ mod tests {
     async fn lease_prevents_second_instance_from_claiming_active_row() {
         let db = sqlite_with_outbox().await;
         let cfg = enabled_cfg(5);
-        let mq = MqService::new(&cfg, &test_redis());
+        let mq = MqService::new(&cfg, &test_redis(), features_on());
         let now = NaiveDateTime::default();
         mq.enqueue_envelope_conn(
             &db,
@@ -902,5 +999,87 @@ mod tests {
             .unwrap();
         assert_eq!(stats2.claimed, 1);
         assert_eq!(stats2.published, 1);
+    }
+
+    /// b684：租户事件出站必须同时通过平台层天花板 + 租户套餐能力位；
+    /// 平台事件（tenant_id=0）只受 provider 配置约束；缺失租户 fail-closed。
+    #[tokio::test]
+    async fn tenant_outbound_requires_capability_and_platform_ceiling() {
+        let db = sqlite_with_outbox().await;
+        let cfg = enabled_cfg(3);
+        let now = NaiveDateTime::default();
+
+        let off = MqService::new(&cfg, &test_redis(), features_off());
+        assert!(
+            !off.enqueue_envelope_conn(
+                &db,
+                9,
+                "tenant.created",
+                serde_json::json!({"tenantId": 9}),
+                now
+            )
+            .await
+            .unwrap(),
+            "平台层 mq.outbound=off 时租户事件必须被拦截"
+        );
+        assert!(
+            off.enqueue_envelope_conn(&db, 0, "platform.event", serde_json::json!({"id": 0}), now)
+                .await
+                .unwrap(),
+            "平台事件 tenant_id=0 只受 provider 约束"
+        );
+
+        let on = MqService::new(&cfg, &test_redis(), features_on());
+        assert!(
+            !on.enqueue_envelope_conn(
+                &db,
+                999,
+                "tenant.created",
+                serde_json::json!({"tenantId": 999}),
+                now
+            )
+            .await
+            .unwrap(),
+            "租户行不存在必须 fail-closed，不回落平台层放行"
+        );
+        assert!(
+            on.enqueue_envelope_conn(
+                &db,
+                9,
+                "tenant.created",
+                serde_json::json!({"tenantId": 9}),
+                now
+            )
+            .await
+            .unwrap(),
+            "平台层 on 且套餐缺省跟随 ⇒ 租户 9 允许入队"
+        );
+
+        // 租户套餐显式 off 可收窄平台层 on
+        db.execute_unprepared(
+            "INSERT INTO sys_tenant_package (package_id, features, del_flag) VALUES (88, '{\"mq.outbound\":\"off\"}', '0')",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared("UPDATE sys_tenant SET package_id = 88 WHERE tenant_id = 9")
+            .await
+            .unwrap();
+        assert!(
+            !on.enqueue_envelope_conn(
+                &db,
+                9,
+                "tenant.deleted",
+                serde_json::json!({"tenantId": 9}),
+                now
+            )
+            .await
+            .unwrap(),
+            "套餐显式 off 必须收窄平台层 on（租户不能反向抬高）"
+        );
+        assert_eq!(
+            SysEventOutbox::find().all(&db).await.unwrap().len(),
+            2,
+            "只有平台事件 + 允许的租户 9 创建事件落库"
+        );
     }
 }

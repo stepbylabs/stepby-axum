@@ -123,11 +123,17 @@ pub enum AlertMetric {
     NotifyDeadLetter5m,
     /// b667：当前全部通知渠道中的最大连续失败次数（某渠道成功只归零该渠道）
     NotifyConsecutiveFailures,
+    /// b684：当前 MQ outbox 待投递（pending）行数（积压告警）
+    MqPending,
+    /// b684：当前 MQ outbox 死信（dead）行数（重试耗尽，需人工重放）
+    MqDead,
+    /// b684：最老 pending 行的待投递时长（秒，反映投递延迟/停摆）
+    MqOldestPendingAgeSeconds,
 }
 
 impl AlertMetric {
     /// 全部受支持指标（顺序即前端下拉顺序）
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 17] = [
         Self::LoginFailed5m,
         Self::Http5xx5m,
         Self::JobFailed24h,
@@ -142,6 +148,9 @@ impl AlertMetric {
         Self::NotifyFailed5m,
         Self::NotifyDeadLetter5m,
         Self::NotifyConsecutiveFailures,
+        Self::MqPending,
+        Self::MqDead,
+        Self::MqOldestPendingAgeSeconds,
     ];
 
     /// 持久化值（`sys_alert_rule.metric`）
@@ -161,6 +170,9 @@ impl AlertMetric {
             Self::NotifyFailed5m => "notify_failed_5m",
             Self::NotifyDeadLetter5m => "notify_dead_letter_5m",
             Self::NotifyConsecutiveFailures => "notify_consecutive_failures",
+            Self::MqPending => "mq_pending",
+            Self::MqDead => "mq_dead",
+            Self::MqOldestPendingAgeSeconds => "mq_oldest_pending_age_seconds",
         }
     }
 
@@ -1390,6 +1402,22 @@ impl SysAlertService {
             AlertMetric::NotifyConsecutiveFailures => {
                 Ok(crate::observability::metrics::MetricsRegistry::global()
                     .notify_channel_max_consecutive_failures() as f64)
+            }
+            AlertMetric::MqPending
+            | AlertMetric::MqDead
+            | AlertMetric::MqOldestPendingAgeSeconds => {
+                let c = crate::service::mq_admin_service::counters(&self.db)
+                    .await
+                    .map_err(|e| {
+                        tracing::error!("MQ outbox 告警指标采集失败: {}", e.message);
+                        ServiceError::internal(&crate::tr!("error.alert.metric_fetch_failed"))
+                    })?;
+                Ok(match metric {
+                    AlertMetric::MqPending => c.pending as f64,
+                    AlertMetric::MqDead => c.dead as f64,
+                    AlertMetric::MqOldestPendingAgeSeconds => c.oldest_pending_age_seconds as f64,
+                    _ => unreachable!(),
+                })
             }
         }
     }

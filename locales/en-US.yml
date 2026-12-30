@@ -80,6 +80,14 @@ error:
     skip_parent_deleted: "Parent row (table %{table}) is still in the recycle bin; restore it first"
     blocked_by_references: "Still referenced by %{count} row(s) in %{table}; purging it would leave orphan data pointing at a missing parent — handle those rows first"
 
+  mq:
+    platform_only: "The MQ outbox console is platform-admin only"
+    ids_required: "Select at least one dead-letter record first"
+    invalid_status: "Invalid status filter (only pending / dead / published are supported)"
+    invalid_tenant: "Invalid tenant filter (tenantId cannot be negative)"
+    skip_not_found: "Record does not exist (it may have been purged)"
+    skip_not_dead: "Only dead rows can be replayed (the row is no longer a dead letter; skipped idempotently)"
+
   upload_scan:
     rejected: The uploaded file did not pass the security scan and was rejected
     unavailable: File security scanning service is unavailable, please try again later

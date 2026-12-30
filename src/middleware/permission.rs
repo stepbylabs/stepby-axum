@@ -988,6 +988,14 @@ pub(crate) const PERM_ROUTE_TABLE: &[(&str, &str, &str)] = &[
     ("POST", "/monitor/alert/{id}/evaluate", "monitor:alert:edit"),
     ("DELETE", "/monitor/alert/{id}", "monitor:alert:remove"),
 
+    // ===== 可插拔 MQ 管理面（b684 / 路线图 M5，m20261230_000002_mq_menu）=====
+    // 权限标识与 sys_menu 种子 menu_id 4220-4221 对齐：
+    // monitor:mq:list（概览/列表）、monitor:mq:replay（死信人工重放）；
+    // monitor:mq: 前缀在 PLATFORM_ONLY_PERM_PREFIXES 内（平台专属面，整组 platform_only_guard）。
+    ("GET", "/monitor/mq/overview", "monitor:mq:list"),
+    ("GET", "/monitor/mq/outbox/list", "monitor:mq:list"),
+    ("POST", "/monitor/mq/outbox/replay", "monitor:mq:replay"),
+
     // ===== 审计变更留痕（m20261003_000001_audit_change）=====
     // 权限标识与 sys_menu 种子 menu_id 4000-4002 对齐：
     // 变更留痕 system:audit-change:list、变更查询 query、变更导出 export
@@ -2590,6 +2598,10 @@ mod tests {
             ("GET", "/monitor/trace/{traceId}"),
             ("DELETE", "/monitor/trace/clear"),
             ("GET", "/monitor/redis/stats"),
+            // monitor_mq_router（b684 / 路线图 M5）
+            ("GET", "/monitor/mq/overview"),
+            ("GET", "/monitor/mq/outbox/list"),
+            ("POST", "/monitor/mq/outbox/replay"),
             // sys_backup_router
             ("GET", "/system/backup/list"),
             ("GET", "/system/backup/{backupId}"),

@@ -1197,6 +1197,8 @@ mod schema_equivalence_lock_tests {
         ensure_report_board_tables(db).await?;
         // 4.5zz-b433 回收站菜单（与 mod.rs 同序：发放类兜底必须排在治理之前）
         ensure_recycle_menu(db).await?;
+        // b684 MQ 管理面菜单（平台专属无发放；与 mod.rs 同序排在治理之前）
+        ensure_mq_menu(db).await?;
         // 4.5z 租户角色菜单治理（与 mod.rs 同序：收回必须晚于全部发放类兜底）
         ensure_tenant_role_menu_governance(db).await?;
         Ok(())
@@ -2234,6 +2236,8 @@ mod schema_equivalence_lock_tests {
             "ensure_role_field_perm_tables",
             "ensure_report_board_tables",
             "ensure_recycle_menu",
+            // b684：MQ 管理面菜单（平台专属，兜底与迁移 m20261230_000002 共用 menu_seed_bodies）
+            "ensure_mq_menu",
             // b456：软删时刻存量回填（数据兜底；harness 已在 3.3b-3 位串接）。
             // 它只改**数据**、不改 schema/种子，故不参与 schema 等价性对账——
             // 与 `ensure_oper_url_within_column_width` 同一性质（后者也在 harness 里）。

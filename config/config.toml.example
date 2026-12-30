@@ -736,6 +736,11 @@ scan_lock_ttl_secs = 300       # 扫描锁 TTL（秒）；须大于单轮扫描�
 #   平台层主开关是 sys_config `sys.fieldPerm.enabled`（参数管理页，默认 false）；
 #   off 时角色页"字段权限"按钮同步隐藏（getInfo showFieldPerm 与矩阵接口守卫同源）。
 "role.field_perm" = "off"
+# MQ 领域事件出站能力位（b684 / 路线图 M5，默认 off）：off | on
+#   - 平台层未开（默认 off）⇒ 所有租户事件不写 outbox（平台事件 tenant_id=0 只受 [mq].provider 约束）；
+#   - 平台层开启后，租户套餐 features 可显式 `"mq.outbound":"off"` 收窄，缺省跟随平台层；
+#   - 启用前需同时配置 [mq].provider（off | redis_stream）；管理面 /monitor/mq/* 仅平台专属。
+"mq.outbound" = "off"
 
 # ==================== 租户域（[tenant]）====================
 # 治理对象：平台侧**多租户管理面**的整体启停（2026-10-05 两态差异化）。
@@ -872,7 +877,9 @@ timeout_secs = 5         # 单次推送超时（秒），夹在 1..=60
 # - 非法/未实现 provider、缺必填连接项、Redis URL 为占位符或协议非法 ⇒ 启动 fail-closed 拒绝；
 # - broker 暂时不可达不阻断启动（WARN + 指标 stepby_mq_* 可见积压），dispatcher 自动重试；
 # - 业务事件与 outbox 行同事务写入；回滚共沉；至少一次投递，下游按线消息顶层 id 幂等；
-# - broker 失败按指数退避重试，超过 max_attempts 进入 dead（保留行，不删除）。
+# - broker 失败按指数退避重试，超过 max_attempts 进入 dead（保留行，不删除）；
+# - 租户事件还需平台 `[features] "mq.outbound"` 与租户套餐能力位放行（默认 off）；
+# - 管理面 /monitor/mq/*（列表/重放/概览）为平台专属，需权限 monitor:mq:list / replay。
 [mq]
 provider = "off"          # off | redis_stream
 topic_prefix = "stepby.events"

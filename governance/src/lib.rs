@@ -225,6 +225,14 @@ pub const FEATURES: &[Item] = &[
     //（受 features 测试"白名单必须 is_platform_only_perm"约束）。
     // 服务层守卫：写面（add/edit/publish/remove）按有效档位收敛（批次十二接入）。
     feat("flow.designer", &[OFF, "view", "full"], &[]),
+    // MQ 领域事件出站能力位（b684 / 路线图 M5，默认 off）：off | on。
+    //   - 平台层 `[features]` 是天花板：未开则任何租户套餐写 on 都不生效；
+    //   - 租户层 `sys_tenant_package.features` 显式 off 可收窄，缺省跟随平台层；
+    //   - 仅 `tenant_id != 0` 的业务/租户事件受本能力位约束；平台事件（tenant_id=0）
+    //     只受 `[mq].provider` 配置约束（平台内部出站，不属于租户能力）。
+    // `unlocked = &[]`：不向租户下放任何平台专属 perm；MQ 管理面仍为平台专属
+    // （`monitor:mq:*` 在 PLATFORM_ONLY_PERM_PREFIXES 内），不占解锁语义。
+    feat("mq.outbound", &[OFF, "on"], &[]),
     // 租户自建导航 L3：`view_only` 只给只读入口，`full` 才给写面。
     // 服务层 `SysTenantNavService::resolve_scope` 按同档位守卫，故按档解锁不会造出
     // "菜单可见但请求 403"的假入口。

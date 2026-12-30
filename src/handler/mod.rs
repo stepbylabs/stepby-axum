@@ -37,6 +37,7 @@ pub mod json_id_list_cap_guard;
 pub mod monitor_alert_handler;
 pub mod monitor_cache_handler;
 pub mod monitor_log_handler;
+pub mod monitor_mq_handler;
 pub mod monitor_observability_handler;
 pub mod monitor_online_handler;
 pub mod monitor_server_handler;

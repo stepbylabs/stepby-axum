@@ -830,6 +830,57 @@ pub(crate) async fn ensure_recycle_menu(db: &DatabaseConnection) -> anyhow::Resu
     Ok(())
 }
 
+/// MQ 管理面菜单（b684 / 路线图 M5，存量库兜底）。
+///
+/// menu_id：**4220 页面 + 4221 重放按钮**（4210-4212 回收站之后的下一段 4220）。
+/// - 4220 页面「MQ 监控」`monitor/mq/index`，perms `monitor:mq:list`
+/// - 4221 按钮「死信重放」`monitor:mq:replay`
+///
+/// 平台专属（`monitor:mq:` 在 `PLATFORM_ONLY_PERM_PREFIXES` 内）：**不向 common 发授权**，
+/// 避免平台专属菜单被授予租户角色形成假入口；超管靠 `*:*:*` 可见。
+/// SQL 体仅在迁移 `m20261230_000002_mq_menu::menu_seed_bodies` 定义，两处共用防漂移。
+const MQ_PAGE_MENU_ID: i64 = migration::migrations::m20261230_000002_mq_menu::PAGE_MENU_ID;
+const MQ_PAGE_COMPONENT: &str = "monitor/mq/index";
+
+pub(crate) async fn ensure_mq_menu(db: &DatabaseConnection) -> anyhow::Result<()> {
+    if !sso_table_exists(db, "sys_menu").await? {
+        return Ok(());
+    }
+    let backend = db.get_database_backend();
+    let occupied = db
+        .query_all_raw(Statement::from_string(
+            backend,
+            format!("SELECT component FROM sys_menu WHERE menu_id = {MQ_PAGE_MENU_ID}"),
+        ))
+        .await?;
+    let already_ours = if occupied.is_empty() {
+        false
+    } else {
+        let existing = occupied
+            .first()
+            .map(|r| crate::common::raw_cell::required_str(r, "component"))
+            .transpose();
+        let ours = matches!(&existing, Ok(Some(c)) if c == MQ_PAGE_COMPONENT);
+        if !ours {
+            tracing::warn!(
+                "menu_id={MQ_PAGE_MENU_ID} 已被其它菜单占用（component={:?}）——MQ 管理面菜单补建跳过；\
+                 请清理占位菜单后重启",
+                existing
+            );
+            return Ok(());
+        }
+        true
+    };
+    if !already_ours {
+        for body in migration::migrations::m20261230_000002_mq_menu::menu_seed_bodies(&flow_now(db))
+        {
+            flow_insert(db, &body).await?;
+        }
+        tracing::info!("MQ 管理面菜单已补建（4220-4221，b684 存量库兜底）");
+    }
+    Ok(())
+}
+
 /// G-11（存量库兜底，等价迁移 `m20261007_000002`）：OSS 存储配置管理页菜单
 /// （menu_id 4103，platform-only，perms `system:uploadConfig:edit`）。
 ///

@@ -8,13 +8,16 @@
 //!    `XADD` 到真实 Redis Stream；线消息顶层带 `id` / `attempt` / `topic` 且保留信封字段；
 //!    outbox 行最终标记 `published`。
 
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde_json::json;
 use std::time::Duration;
 use tokio::sync::watch;
 
 use crate::config::settings::{MqConfig, MqProvider, MqRedisStreamConfig};
-use crate::entity::sys_event_outbox::{Column as OutboxColumn, Entity as SysEventOutbox};
+use crate::entity::sys_audit_change::{Column as AuditColumn, Entity as SysAuditChange};
+use crate::entity::sys_event_outbox::{
+    ActiveModel as OutboxActiveModel, Column as OutboxColumn, Entity as SysEventOutbox,
+};
 use crate::integration_tests::TestContext;
 
 fn scalar_string(v: &redis::Value) -> Option<String> {
@@ -80,7 +83,7 @@ async fn test_mq_off_tenant_create_writes_no_outbox_and_stays_green() {
 async fn test_mq_redis_stream_tenant_lifecycle_enqueue_dispatch_and_xadd() {
     let stream = format!("stepby:events:it:{}", uuid::Uuid::new_v4());
     let stream_cfg = stream.clone();
-    let ctx = TestContext::new_with(&[], move |s| {
+    let ctx = TestContext::new_with(&[("mq.outbound", "on")], move |s| {
         s.mq = MqConfig {
             provider: MqProvider::RedisStream.as_str().to_string(),
             poll_interval_ms: 100,
@@ -273,4 +276,303 @@ async fn test_mq_redis_stream_tenant_lifecycle_enqueue_dispatch_and_xadd() {
     assert!(metrics_v.contains("stepby_mq_events_total{outcome=\"published\"}"));
     assert!(metrics_v.contains("stepby_mq_pending"));
     assert!(metrics_v.contains("stepby_mq_oldest_pending_age_seconds"));
+}
+
+fn redis_stream_mq_config(stream: String, poll_interval_ms: u64) -> MqConfig {
+    MqConfig {
+        provider: MqProvider::RedisStream.as_str().to_string(),
+        poll_interval_ms,
+        lease_secs: 5,
+        batch_size: 20,
+        redis_stream: MqRedisStreamConfig {
+            stream,
+            max_len: 10_000,
+        },
+        ..Default::default()
+    }
+}
+
+/// M5：平台 MQ 管理面全链——能力位开启后写 outbox → 列表不含 payload →
+/// 构造 dead → 概览/过滤可见 → 重放幂等（首次重置+审计，二次 skipped 不重复审计）
+/// → 审计快照不含 payload；末尾验证新增告警指标 `mq_dead` 可创建并真实评估命中。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_mq_admin_console_lists_without_payload_and_replays_dead_idempotently() {
+    let stream = format!("stepby:events:admin-it:{}", uuid::Uuid::new_v4());
+    let ctx = TestContext::new_with(&[("mq.outbound", "on")], move |s| {
+        // 不启动 dispatcher（poll interval 很大），让行保持 pending 供管理面断言
+        s.mq = redis_stream_mq_config(stream, 600_000);
+    })
+    .await;
+
+    let v = ctx
+        .post_json(
+            "/system/tenant",
+            json!({ "tenantName": "b684 MQ 管理面租户" }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    let tid = v["data"]["tenantId"]
+        .as_i64()
+        .expect("创建租户应返回 tenantId");
+
+    let row = SysEventOutbox::find()
+        .filter(OutboxColumn::TenantId.eq(tid))
+        .one(&ctx.state.db)
+        .await
+        .expect("查询 outbox 失败")
+        .expect("开放能力位后租户创建应写入 outbox");
+    assert_eq!(row.status, "pending");
+    let id = row.id;
+    let event_id = row.event_id.clone();
+    let original_payload = row.payload.clone();
+
+    // 1) 列表：JSON 响应没有 payload 字段，也不回显 payload 原文
+    let list_v = ctx
+        .get_json(&format!(
+            "/monitor/mq/outbox/list?status=pending&tenantId={tid}&pageNum=1&pageSize=20"
+        ))
+        .await;
+    ctx.assert_ok(&list_v);
+    let rows = list_v["rows"].as_array().expect("列表应返回 rows");
+    assert_eq!(rows.len(), 1, "应命中刚写入的 1 行 outbox：{list_v}");
+    assert_eq!(rows[0]["id"].as_i64(), Some(id));
+    assert_eq!(rows[0]["tenantId"].as_i64(), Some(tid));
+    assert_eq!(rows[0]["eventType"].as_str(), Some("tenant.created"));
+    assert!(
+        rows[0].get("payload").is_none(),
+        "列表 DTO 不得包含 payload 字段"
+    );
+    assert!(
+        !list_v.to_string().contains(&original_payload),
+        "列表响应不得回显 payload 原文"
+    );
+
+    // 2) 构造 dead 行，同时把 payload 替换成唯一标记，验证管理面/审计/探针全链不泄露
+    const PAYLOAD_MARKER: &str = "b684-secret-payload-marker";
+    let mut am: OutboxActiveModel = row.into();
+    am.payload = Set(format!("{{\"secret\":\"{PAYLOAD_MARKER}\"}}"));
+    am.status = Set("dead".to_string());
+    am.attempts = Set(3);
+    am.last_error = Set(Some("simulated broker failure".to_string()));
+    am.next_retry_at = Set(None);
+    am.published_at = Set(None);
+    am.update(&ctx.state.db)
+        .await
+        .expect("更新 outbox 为 dead 失败");
+
+    let overview = ctx.get_json("/monitor/mq/overview").await;
+    ctx.assert_ok(&overview);
+    assert_eq!(overview["data"]["enabled"].as_bool(), Some(true));
+    assert_eq!(overview["data"]["provider"].as_str(), Some("redis_stream"));
+    assert!(
+        overview["data"]["dead"].as_i64().unwrap_or(0) >= 1,
+        "概览 dead 应 >=1：{overview}"
+    );
+    assert!(
+        overview["data"]["pending"].as_i64().is_some(),
+        "概览应返回 pending：{overview}"
+    );
+    assert!(overview["data"]["published"].as_i64().is_some());
+    assert!(
+        overview["data"]["oldestPendingAgeSeconds"]
+            .as_i64()
+            .is_some()
+    );
+
+    let dead_list = ctx
+        .get_json(&format!(
+            "/monitor/mq/outbox/list?status=dead&tenantId={tid}&pageNum=1&pageSize=20"
+        ))
+        .await;
+    ctx.assert_ok(&dead_list);
+    let dead_rows = dead_list["rows"].as_array().expect("dead 列表应返回 rows");
+    assert_eq!(dead_rows.len(), 1, "dead 过滤应命中目标行：{dead_list}");
+    assert_eq!(dead_rows[0]["id"].as_i64(), Some(id));
+    assert!(
+        dead_rows[0].get("payload").is_none(),
+        "列表 DTO 不得包含 payload 字段"
+    );
+    assert!(
+        !dead_list.to_string().contains(PAYLOAD_MARKER),
+        "列表响应不得泄露 payload 原文"
+    );
+
+    // 3) 首次重放：dead → pending/attempts=0/lease 清空/last_error 清空/保留 event_id
+    let replay1 = ctx
+        .post_json("/monitor/mq/outbox/replay", json!({ "ids": [id] }))
+        .await;
+    ctx.assert_ok(&replay1);
+    assert_eq!(replay1["data"]["requested"].as_u64(), Some(1), "{replay1}");
+    assert_eq!(replay1["data"]["replayed"].as_u64(), Some(1), "{replay1}");
+    assert_eq!(replay1["data"]["skipped"].as_u64(), Some(0), "{replay1}");
+    assert_eq!(
+        replay1["data"]["items"][0]["outcome"].as_str(),
+        Some("replayed")
+    );
+
+    let after = SysEventOutbox::find_by_id(id)
+        .one(&ctx.state.db)
+        .await
+        .expect("重放后查询失败")
+        .expect("重放后行应仍存在");
+    assert_eq!(after.status, "pending");
+    assert_eq!(after.attempts, 0);
+    assert!(after.next_retry_at.is_none());
+    assert!(after.lease_owner.is_none());
+    assert!(after.lease_until.is_none());
+    assert!(after.last_error.is_none());
+    assert!(after.published_at.is_none());
+    assert_eq!(
+        after.event_id, event_id,
+        "重放必须保留原 event_id 供下游幂等去重"
+    );
+
+    // 4) 审计：恰有一条 UPDATE；before=dead/after=pending；快照不含 payload 标记
+    let audits = SysAuditChange::find()
+        .filter(AuditColumn::TableName.eq("sys_event_outbox"))
+        .order_by_asc(AuditColumn::Id)
+        .all(&ctx.state.db)
+        .await
+        .expect("查询审计失败");
+    assert_eq!(
+        audits.len(),
+        1,
+        "首次重放应写 1 条审计，实际 {}",
+        audits.len()
+    );
+    let audit = &audits[0];
+    assert_eq!(audit.action, "UPDATE");
+    assert_eq!(audit.row_pk, id.to_string());
+    let before: serde_json::Value =
+        serde_json::from_str(audit.before_data.as_deref().unwrap_or("null")).expect("before JSON");
+    let after_data: serde_json::Value =
+        serde_json::from_str(audit.after_data.as_deref().unwrap_or("null")).expect("after JSON");
+    assert_eq!(before["status"].as_str(), Some("dead"));
+    assert_eq!(after_data["status"].as_str(), Some("pending"));
+    assert!(after_data["attempts"].as_i64() == Some(0));
+    for snapshot in [&before, &after_data] {
+        assert!(
+            snapshot.get("payload").is_none(),
+            "审计快照不得包含 payload 字段"
+        );
+        assert!(
+            !snapshot.to_string().contains(PAYLOAD_MARKER),
+            "审计快照不得包含 payload 原文"
+        );
+    }
+
+    // 5) 二次重放同一 id：幂等 skipped，不重复重置、不新增审计
+    let replay2 = ctx
+        .post_json("/monitor/mq/outbox/replay", json!({ "ids": [id] }))
+        .await;
+    ctx.assert_ok(&replay2);
+    assert_eq!(replay2["data"]["replayed"].as_u64(), Some(0), "{replay2}");
+    assert_eq!(replay2["data"]["skipped"].as_u64(), Some(1), "{replay2}");
+    assert_eq!(
+        replay2["data"]["items"][0]["outcome"].as_str(),
+        Some("skipped")
+    );
+    assert!(replay2["data"]["items"][0]["reason"].is_string());
+    let audits_after = SysAuditChange::find()
+        .filter(AuditColumn::TableName.eq("sys_event_outbox"))
+        .all(&ctx.state.db)
+        .await
+        .expect("二次查询审计失败");
+    assert_eq!(audits_after.len(), 1, "幂等 skipped 不得新增审计");
+
+    // 6) 告警指标 mq_dead：可创建规则并被手动评估读到真实计数（先重置回 dead=1 再评估）
+    let mut am2: OutboxActiveModel = after.into();
+    am2.status = Set("dead".to_string());
+    am2.attempts = Set(3);
+    am2.update(&ctx.state.db)
+        .await
+        .expect("重置 dead 供告警评估失败");
+    let rule = ctx
+        .post_json(
+            "/monitor/alert",
+            json!({
+                "name": "b684_mq_dead_it",
+                "metric": "mq_dead",
+                "comparator": "ge",
+                "threshold": 1,
+                "silentMinutes": 0,
+                "enabled": "1"
+            }),
+        )
+        .await;
+    ctx.assert_ok(&rule);
+    let rule_id = rule["data"]["id"].as_i64().expect("新增告警规则应返回 id");
+    let eval = ctx
+        .post_json(&format!("/monitor/alert/{rule_id}/evaluate"), json!(null))
+        .await;
+    ctx.assert_ok(&eval);
+    assert!(
+        eval["data"]["metricValue"].as_f64().unwrap_or(0.0) >= 1.0,
+        "mq_dead 评估值应 >=1：{eval}"
+    );
+    assert_eq!(
+        eval["data"]["fired"].as_bool(),
+        Some(true),
+        "阈值命中应触发：{eval}"
+    );
+}
+
+/// M5：`/health` 的 `mq` 探针——启用且存在死信时 DEGRADED，detail 只报计数不泄 payload。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_mq_health_probe_degrades_on_dead_and_never_leaks_payload() {
+    let stream = format!("stepby:events:probe-it:{}", uuid::Uuid::new_v4());
+    let ctx = TestContext::new_with(&[("mq.outbound", "on")], move |s| {
+        s.mq = redis_stream_mq_config(stream, 600_000);
+        s.health.external_probes = "basic".to_string();
+    })
+    .await;
+
+    let v = ctx
+        .post_json(
+            "/system/tenant",
+            json!({ "tenantName": "b684 MQ 探针租户" }),
+        )
+        .await;
+    ctx.assert_ok(&v);
+    let tid = v["data"]["tenantId"]
+        .as_i64()
+        .expect("创建租户应返回 tenantId");
+    let row = SysEventOutbox::find()
+        .filter(OutboxColumn::TenantId.eq(tid))
+        .one(&ctx.state.db)
+        .await
+        .expect("查询 outbox 失败")
+        .expect("应写入 outbox 行");
+    const MARKER: &str = "b684-probe-secret-marker";
+    let mut am: OutboxActiveModel = row.into();
+    am.payload = Set(format!("{{\"secret\":\"{MARKER}\"}}"));
+    am.status = Set("dead".to_string());
+    am.attempts = Set(3);
+    am.last_error = Set(Some("probe-simulated-failure".to_string()));
+    am.update(&ctx.state.db).await.expect("更新为 dead 失败");
+
+    let health = ctx.get_json("/health").await;
+    assert_eq!(
+        health["data"]["status"].as_str(),
+        Some("UP"),
+        "外部探针不得改核心 status：{health}"
+    );
+    let probes = health["data"]["external"]
+        .as_array()
+        .expect("basic 档应有 external 数组");
+    let mq = probes
+        .iter()
+        .find(|p| p["name"].as_str() == Some("mq"))
+        .unwrap_or_else(|| panic!("external 数组应包含 mq 探针：{health}"));
+    assert_eq!(
+        mq["status"].as_str(),
+        Some("DEGRADED"),
+        "存在死信时 mq 探针应为 DEGRADED：{mq}"
+    );
+    let detail = mq["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("dead=1"), "detail 应报死信计数：{detail}");
+    assert!(
+        !health.to_string().contains(MARKER),
+        "/health 响应绝不能泄露 outbox payload 原文：{health}"
+    );
 }

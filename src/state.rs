@@ -655,6 +655,7 @@ impl AppState {
         let mq_service = Arc::new(crate::service::mq_service::MqService::new(
             &config.mq,
             &config.redis,
+            crate::common::features::FeatureSet::sanitized(config.features.0.clone()),
         ));
         let tenant_service =
             SysTenantService::new(db.clone(), store.clone()).with_mq(mq_service.clone());

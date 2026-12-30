@@ -471,6 +471,10 @@ struct SwaggerAssets;
         crate::handler::monitor_alert_handler::remove,
         crate::handler::monitor_alert_handler::evaluate,
         crate::handler::monitor_alert_handler::export,
+        // ==================== MQ 管理面（b684 / 路线图 M5）====================
+        crate::handler::monitor_mq_handler::overview,
+        crate::handler::monitor_mq_handler::list,
+        crate::handler::monitor_mq_handler::replay,
         // ==================== 可观测性（链路追踪 b631）====================
         crate::handler::monitor_observability_handler::trace_list,
         crate::handler::monitor_observability_handler::trace_detail,
@@ -849,6 +853,13 @@ struct SwaggerAssets;
             crate::service::sys_alert_service::AlertRuleEditDto,
             crate::service::sys_alert_service::AlertRuleEnabledDto,
             crate::service::sys_alert_service::AlertEvaluateResult,
+            // ==================== MQ 管理面（b684 / 路线图 M5）====================
+            crate::service::mq_admin_service::MqOverviewVo,
+            crate::service::mq_admin_service::MqOutboxRowVo,
+            crate::service::mq_admin_service::MqOutboxListQuery,
+            crate::service::mq_admin_service::MqReplayItem,
+            crate::service::mq_admin_service::MqReplayReport,
+            crate::handler::monitor_mq_handler::MqReplayBody,
             // ==================== 字段级权限 M2（角色字段权限矩阵）====================
             crate::service::sys_role_field_perm_service::FieldPermItem,
             crate::service::sys_role_field_perm_service::FieldPermSaveDto,

@@ -971,6 +971,10 @@ impl AppInitializer {
         ensure_recycle_menu(&db)
             .await
             .map_err(|e| anyhow::anyhow!("初始化回收站菜单失败: {}", e))?;
+        // b684：MQ 管理面菜单（4220-4221，平台专属，不向 common 发授权）；同样排在治理之前。
+        ensure_mq_menu(&db)
+            .await
+            .map_err(|e| anyhow::anyhow!("初始化 MQ 管理面菜单失败: {}", e))?;
         ensure_tenant_role_menu_governance(&db)
             .await
             .map_err(|e| anyhow::anyhow!("初始化多租户 Phase 3.5h 租户角色菜单治理失败: {}", e))?;
