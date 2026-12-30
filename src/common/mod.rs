@@ -113,6 +113,7 @@ pub mod token_binding;
 // ⚠ 与 `store_outcome` 同侧（排在下面那批 `#[cfg(test)]` 声明**之前**）：本文件的生产视图
 // 刀口取第一个 `#[cfg(test)]` 行，落到它之后 = 这条声明从读 `common/mod.rs` 的判据眼里消失。
 pub mod ws_queue;
+pub mod ws_realtime_metrics;
 // 形状锁共用的生产码采集器：**只在测试构建存在**（`pub(crate)` 供各锁模块的 tests 使用）。
 // 采集口径（`#[cfg(test)]` 截断、注释行处理、自豁免、体量下限）收在这一个文件里，
 // 理由与六份旧实现的口径对照见该模块文档。

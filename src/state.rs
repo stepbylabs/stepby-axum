@@ -6,6 +6,7 @@
 //! 调用点通过 trait 方法读写共享态，不再感知具体档位。
 
 use crate::common::ws_queue;
+use crate::common::ws_realtime_metrics::{self, FanoutQueueOutcome};
 use crate::config::Settings;
 use crate::handler::ws_handler::WsMessage;
 use crate::observability::Observability;
@@ -178,8 +179,11 @@ impl WsHub {
             data: data.clone(),
         };
         match tx.try_send(frame) {
-            Ok(()) => {}
+            Ok(()) => {
+                ws_realtime_metrics::record_queue(FanoutQueueOutcome::Enqueued);
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
+                ws_realtime_metrics::record_queue(FanoutQueueOutcome::DroppedFull);
                 tracing::warn!(
                     scope,
                     target_id,
@@ -188,6 +192,7 @@ impl WsHub {
                 );
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
+                ws_realtime_metrics::record_queue(FanoutQueueOutcome::Closed);
                 tracing::debug!(scope, target_id, msg_type, "跨实例 WS 发布 worker 已停止");
             }
         }
@@ -199,10 +204,16 @@ impl WsHub {
     /// 重复收到同一提示。非法 scope/非正目标 id 丢弃并留痕（防御脏消息）。
     pub fn apply_remote_frame(&self, frame: &RealtimeFanoutFrame) {
         if frame.origin == self.instance_id {
+            ws_realtime_metrics::record_remote_frame(
+                ws_realtime_metrics::RemoteFrameOutcome::LoopbackSkipped,
+            );
             return;
         }
         // 目标 id 合法性按 scope 区分（唯一判据见 realtime_target_is_valid）。
         if !realtime_target_is_valid(&frame.scope, frame.target_id) {
+            ws_realtime_metrics::record_remote_frame(
+                ws_realtime_metrics::RemoteFrameOutcome::Rejected,
+            );
             tracing::warn!(
                 origin = %frame.origin,
                 scope = %frame.scope,
@@ -211,19 +222,21 @@ impl WsHub {
             );
             return;
         }
+        ws_realtime_metrics::record_remote_frame(ws_realtime_metrics::RemoteFrameOutcome::Applied);
         let msg = WsMessage::new(&frame.msg_type, frame.data.clone());
         let users = self.users.read().unwrap_or_else(|e| e.into_inner());
         match frame.scope.as_str() {
             "user" => {
                 if let Some(conns) = users.get(&frame.target_id) {
                     for conn in conns {
-                        if ws_queue::deliver(ws_queue::Scope::User, &conn.tx, msg.clone())
-                            != ws_queue::QueueOutcome::Delivered
-                        {
+                        let outcome =
+                            ws_queue::deliver(ws_queue::Scope::User, &conn.tx, msg.clone());
+                        ws_realtime_metrics::record_remote_delivery("user", outcome);
+                        if outcome != ws_queue::QueueOutcome::Delivered {
                             tracing::debug!(
                                 user_id = frame.target_id,
                                 msg_type = %frame.msg_type,
-                                "跨实例 WS 定向投递未入队（结局与规模见 /metrics 的 stepby_ws_queue_total）"
+                                "跨实例 WS 定向投递未入队（结局见 /metrics 的 stepby_ws_realtime_remote_deliveries_total 与 stepby_ws_queue_total）"
                             );
                         }
                     }
@@ -232,19 +245,22 @@ impl WsHub {
             "tenant" => {
                 for conns in users.values() {
                     for conn in conns.iter().filter(|c| c.tenant_id == frame.target_id) {
-                        if ws_queue::deliver(ws_queue::Scope::Tenant, &conn.tx, msg.clone())
-                            != ws_queue::QueueOutcome::Delivered
-                        {
+                        let outcome =
+                            ws_queue::deliver(ws_queue::Scope::Tenant, &conn.tx, msg.clone());
+                        ws_realtime_metrics::record_remote_delivery("tenant", outcome);
+                        if outcome != ws_queue::QueueOutcome::Delivered {
                             tracing::debug!(
                                 tenant_id = frame.target_id,
                                 msg_type = %frame.msg_type,
-                                "跨实例 WS 租户广播未入队（结局与规模见 /metrics 的 stepby_ws_queue_total）"
+                                "跨实例 WS 租户广播未入队（结局见 /metrics 的 stepby_ws_realtime_remote_deliveries_total 与 stepby_ws_queue_total）"
                             );
                         }
                     }
                 }
             }
             other => {
+                // realtime_target_is_valid 已拦下未知 scope，这里仅作防御性留痕；
+                // 非法帧的 rejected 计数已在函数入口统一记过一次，不重复记账。
                 tracing::warn!(scope = other, "跨实例 WS 帧 scope 非法，已丢弃");
             }
         }
@@ -339,6 +355,18 @@ impl WsHub {
         ws_queue::QueueSnapshot {
             live_connections,
             min_remaining_frames,
+        }
+    }
+
+    /// 跨实例发布队列的实时快照（`/metrics` 渲染"承诺/事实"；未启用总线时为 0/0）
+    pub fn ws_realtime_queue_snapshot(&self) -> ws_realtime_metrics::QueueGauges {
+        let Some(tx) = self.realtime_tx.as_ref() else {
+            return ws_realtime_metrics::QueueGauges::default();
+        };
+        let remaining = tx.capacity();
+        ws_realtime_metrics::QueueGauges {
+            capacity: WS_REALTIME_QUEUE_CAPACITY as u64,
+            depth: WS_REALTIME_QUEUE_CAPACITY.saturating_sub(remaining) as u64,
         }
     }
 }
@@ -539,6 +567,11 @@ impl AppState {
     /// "没人"与"很空"必须是两个读数（与台账 b149 那条"故障与没有必须可区分"同族）。
     pub fn ws_queue_snapshot(&self) -> ws_queue::QueueSnapshot {
         self.ws_hub.ws_queue_snapshot()
+    }
+
+    /// 跨实例发布队列的实时快照（`/metrics` 的 `stepby_ws_realtime_queue_*` 事实栏）
+    pub fn ws_realtime_queue_snapshot(&self) -> ws_realtime_metrics::QueueGauges {
+        self.ws_hub.ws_realtime_queue_snapshot()
     }
 
     /// 构建 AppState 时初始化全部 Service

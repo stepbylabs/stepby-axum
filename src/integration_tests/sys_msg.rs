@@ -2324,6 +2324,39 @@ async fn test_site_message_ws_push_chain() {
 ///    总线回环重复收到（origin 去重）；
 /// ② 实例 A `broadcast_to_tenant` → 只投递实例 B 上同租户连接，不串租户；
 /// ③ 全程走真实 publish/subscribe 与真实握手脚本，不做任何 mock。
+/// 拉取测试应用的 `/metrics` 文本（若配置了 metrics_token 则带 Bearer；与 b682 MQ 集成同口径）
+async fn fetch_metrics_body(ctx: &TestContext) -> String {
+    let mut builder = axum::http::Request::builder().uri("/metrics");
+    if !ctx.state.config.monitor.metrics_token.is_empty() {
+        builder = builder.header(
+            "authorization",
+            format!("Bearer {}", ctx.state.config.monitor.metrics_token),
+        );
+    }
+    let req = builder
+        .body(axum::body::Body::empty())
+        .expect("构造 /metrics 请求失败");
+    let resp = tower::ServiceExt::oneshot(ctx.app.clone(), req)
+        .await
+        .expect("/metrics 请求失败");
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("/metrics 读取体失败");
+    String::from_utf8_lossy(&body).to_string()
+}
+
+/// 从 `/metrics` 读取某个固定指标行的数值（不存在或非数值直接失败，避免静默读成 0）
+fn metrics_value_or_panic(text: &str, prefix: &str) -> u64 {
+    let line = text
+        .lines()
+        .find(|line| line.starts_with(prefix))
+        .unwrap_or_else(|| panic!("metrics 缺少指标行：{prefix}"));
+    line.split_whitespace()
+        .last()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("metrics 行无法解析为数值：{line}"))
+}
+
 #[tokio::test]
 async fn test_ws_realtime_fanout_cross_instance_via_redis() {
     use crate::service::ws_realtime_service;
@@ -2453,7 +2486,98 @@ async fn test_ws_realtime_fanout_cross_instance_via_redis() {
         "其它租户连接不得收到跨实例租户广播"
     );
 
-    // 优雅停止 worker，避免后台任务占用隔离 Redis 槽位。
+    // ③ b683（R2）：真实跨实例链路跑通后，/metrics 必须能看见发布/订阅/远端投递指标。
+    let metrics = fetch_metrics_body(&ctx).await;
+    for needle in [
+        "stepby_ws_realtime_publish_total{scope=\"user\",outcome=\"published\"}",
+        "stepby_ws_realtime_publish_total{scope=\"tenant\",outcome=\"published\"}",
+        "stepby_ws_realtime_subscribe_total{outcome=\"connected\"}",
+        "stepby_ws_realtime_remote_frames_total{outcome=\"applied\"}",
+        "stepby_ws_realtime_remote_frames_total{outcome=\"loopback_skipped\"}",
+        "stepby_ws_realtime_remote_deliveries_total{scope=\"user\",outcome=\"delivered\"}",
+        "stepby_ws_realtime_remote_deliveries_total{scope=\"tenant\",outcome=\"delivered\"}",
+        "stepby_ws_realtime_queue_total{outcome=\"enqueued\"}",
+        "stepby_ws_realtime_queue_capacity",
+        "stepby_ws_realtime_queue_depth",
+        "stepby_ws_realtime_publish_subscribers",
+        "stepby_ws_realtime_active_subscriptions",
+    ] {
+        assert!(
+            metrics.contains(needle),
+            "/metrics 缺少跨实例 WS 指标：{needle}"
+        );
+    }
+    assert!(
+        metrics_value_or_panic(
+            &metrics,
+            "stepby_ws_realtime_publish_total{scope=\"user\",outcome=\"published\"} "
+        ) >= 1,
+        "真实跨实例发布后 user/published 必须 >=1"
+    );
+    assert!(
+        metrics_value_or_panic(
+            &metrics,
+            "stepby_ws_realtime_publish_total{scope=\"tenant\",outcome=\"published\"} "
+        ) >= 1,
+        "真实跨实例发布后 tenant/published 必须 >=1"
+    );
+    assert!(
+        metrics_value_or_panic(&metrics, "stepby_ws_realtime_publish_subscribers ") >= 1,
+        "两实例订阅就绪时 PUBLISH 订阅端计数必须 >=1"
+    );
+    assert!(
+        metrics_value_or_panic(
+            &metrics,
+            "stepby_ws_realtime_subscribe_total{outcome=\"connected\"} "
+        ) >= 2,
+        "两个实例订阅成功应至少记 2 次 connected"
+    );
+    assert!(
+        metrics_value_or_panic(&metrics, "stepby_ws_realtime_active_subscriptions ") >= 2,
+        "运行期活跃订阅数必须 >=2（两实例各一条订阅 worker）"
+    );
+    assert!(
+        metrics_value_or_panic(
+            &metrics,
+            "stepby_ws_realtime_remote_frames_total{outcome=\"applied\"} "
+        ) >= 2,
+        "远端合法帧累计必须 >=2（首帧探测 + 定向/租户广播）"
+    );
+    assert!(
+        metrics_value_or_panic(
+            &metrics,
+            "stepby_ws_realtime_remote_frames_total{outcome=\"loopback_skipped\"} "
+        ) >= 1,
+        "发布实例收到自身回环帧必须计入 loopback_skipped"
+    );
+    assert!(
+        metrics_value_or_panic(
+            &metrics,
+            "stepby_ws_realtime_remote_deliveries_total{scope=\"user\",outcome=\"delivered\"} "
+        ) >= 1,
+        "远端定向帧必须计到 user/delivered"
+    );
+    assert!(
+        metrics_value_or_panic(
+            &metrics,
+            "stepby_ws_realtime_remote_deliveries_total{scope=\"tenant\",outcome=\"delivered\"} "
+        ) >= 2,
+        "远端租户广播必须向两个同租户连接各计一次 delivered"
+    );
+
+    // 优雅停止 worker，避免后台任务占用隔离 Redis 槽位；轮询活跃订阅归零，不用固定 sleep。
     let _ = shutdown_tx.send(true);
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let after = fetch_metrics_body(&ctx).await;
+        let active = metrics_value_or_panic(&after, "stepby_ws_realtime_active_subscriptions ");
+        if active == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "停机后跨实例 WS 活跃订阅数应归零，当前 {active}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }

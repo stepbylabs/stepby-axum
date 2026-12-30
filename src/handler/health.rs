@@ -410,6 +410,13 @@ pub async fn metrics(
         state.ws_queue_snapshot(),
     ));
 
+    // b683（R2）：跨实例 WS 总线可观测性（发布队列容量/深度/丢弃、发布结局与订阅端数、
+    // 订阅生命周期/重连原因/活跃订阅、远端帧与远端逐连接投递）。固定标签枚举，无高基数，
+    // 不暴露 origin/user_id/payload；local 档无总线时仍输出 0 值族便于发现"未启用"。
+    s.push_str(&crate::common::ws_realtime_metrics::render_prometheus(
+        state.ws_realtime_queue_snapshot(),
+    ));
+
     // b156：看板/用户统计**读点结局**两态（采集面 = `Item::ALL × Outcome::ALL`）。
     // 这一族立项是因为看板此前把「读不出来」直接折成 0 与空数组：首页写着"用户总数 0"
     // 「最近操作日志无」，而事实是那一次查询失败——界面、日志、指标三层同时全绿。

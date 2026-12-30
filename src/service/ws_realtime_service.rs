@@ -27,6 +27,7 @@ use std::time::Duration;
 use futures::FutureExt;
 use tokio::sync::mpsc;
 
+use crate::common::ws_realtime_metrics::{self, PublishOutcome, ReconnectReason, SubscribeOutcome};
 use crate::shared_store::SharedStore;
 use crate::state::{
     RealtimeFanoutFrame, WS_REALTIME_CHANNEL, WS_REALTIME_MAX_PAYLOAD_BYTES, WsHub,
@@ -133,6 +134,10 @@ async fn run_publisher_worker(
             frame = rx.recv() => {
                 let Some(frame) = frame else { break; };
                 let Ok(payload) = serde_json::to_string(&frame) else {
+                    ws_realtime_metrics::record_publish(
+                        &frame.scope,
+                        PublishOutcome::SerializeFailed,
+                    );
                     tracing::warn!(
                         scope = %frame.scope,
                         target_id = frame.target_id,
@@ -142,6 +147,7 @@ async fn run_publisher_worker(
                     continue;
                 };
                 if payload.len() > WS_REALTIME_MAX_PAYLOAD_BYTES {
+                    ws_realtime_metrics::record_publish(&frame.scope, PublishOutcome::TooLarge);
                     tracing::warn!(
                         scope = %frame.scope,
                         target_id = frame.target_id,
@@ -159,6 +165,8 @@ async fn run_publisher_worker(
                 .await;
                 match outcome {
                     Ok(Ok(subscribers)) => {
+                        ws_realtime_metrics::record_publish(&frame.scope, PublishOutcome::Published);
+                        ws_realtime_metrics::record_publish_subscribers(subscribers);
                         tracing::trace!(
                             scope = %frame.scope,
                             target_id = frame.target_id,
@@ -168,6 +176,7 @@ async fn run_publisher_worker(
                         );
                     }
                     Ok(Err(e)) => {
+                        ws_realtime_metrics::record_publish(&frame.scope, PublishOutcome::Failed);
                         tracing::warn!(
                             origin = %frame.origin,
                             scope = %frame.scope,
@@ -178,6 +187,7 @@ async fn run_publisher_worker(
                         );
                     }
                     Err(_) => {
+                        ws_realtime_metrics::record_publish(&frame.scope, PublishOutcome::Panic);
                         tracing::error!(
                             origin = %frame.origin,
                             scope = %frame.scope,
@@ -213,6 +223,8 @@ async fn run_subscriber_worker(
             Ok(Err(e)) => {
                 failure_streak = failure_streak.saturating_add(1);
                 let wait = reconnect_backoff(failure_streak);
+                ws_realtime_metrics::record_subscribe(SubscribeOutcome::ConnectFailed);
+                ws_realtime_metrics::record_reconnect(ReconnectReason::ConnectFailed);
                 tracing::warn!(
                     instance_id = %hub.instance_id(),
                     attempt = failure_streak,
@@ -228,6 +240,8 @@ async fn run_subscriber_worker(
             Err(_) => {
                 failure_streak = failure_streak.saturating_add(1);
                 let wait = reconnect_backoff(failure_streak);
+                ws_realtime_metrics::record_subscribe(SubscribeOutcome::ConnectPanic);
+                ws_realtime_metrics::record_reconnect(ReconnectReason::ConnectPanic);
                 tracing::error!(
                     instance_id = %hub.instance_id(),
                     attempt = failure_streak,
@@ -241,6 +255,8 @@ async fn run_subscriber_worker(
             }
         };
 
+        ws_realtime_metrics::record_subscribe(SubscribeOutcome::Connected);
+        let subscription_guard = ws_realtime_metrics::subscription_guard();
         tracing::info!(
             instance_id = %hub.instance_id(),
             channel = WS_REALTIME_CHANNEL,
@@ -248,7 +264,7 @@ async fn run_subscriber_worker(
         );
         failure_streak = 0;
 
-        loop {
+        let disconnect_reason = loop {
             tokio::select! {
                 biased;
                 changed = shutdown.changed() => {
@@ -264,6 +280,7 @@ async fn run_subscriber_worker(
                                 handle_realtime_payload(&hub, &payload)
                             }));
                             if outcome.is_err() {
+                                ws_realtime_metrics::record_subscribe(SubscribeOutcome::FramePanic);
                                 tracing::error!(
                                     instance_id = %hub.instance_id(),
                                     "跨实例 WS 帧处理 panic 已隔离"
@@ -271,24 +288,28 @@ async fn run_subscriber_worker(
                             }
                         }
                         Ok(None) => {
+                            ws_realtime_metrics::record_subscribe(SubscribeOutcome::Disconnected);
                             tracing::warn!(
                                 instance_id = %hub.instance_id(),
                                 "跨实例 WS 订阅连接已断开，准备重连"
                             );
-                            break;
+                            break ReconnectReason::Disconnected;
                         }
                         Err(_) => {
+                            ws_realtime_metrics::record_subscribe(SubscribeOutcome::IdleTimeout);
                             tracing::debug!(
                                 instance_id = %hub.instance_id(),
                                 idle_secs = SUBSCRIBE_IDLE_TIMEOUT.as_secs(),
                                 "跨实例 WS 订阅空闲超时，重建连接以探测半开连接"
                             );
-                            break;
+                            break ReconnectReason::IdleTimeout;
                         }
                     }
                 }
             }
-        }
+        };
+        drop(subscription_guard);
+        ws_realtime_metrics::record_reconnect(disconnect_reason);
 
         // 已建立的连接断开/空闲重建：从 1 次失败基线开始退避（1s 起），避免断线风暴。
         failure_streak = failure_streak.saturating_add(1);
@@ -317,11 +338,11 @@ async fn wait_or_shutdown(
 /// 返回 `true` 表示帧合法并已处理（含同源跳过），`false` 表示脏帧被丢弃。
 fn handle_realtime_payload(hub: &Arc<WsHub>, payload: &str) -> bool {
     let Some(frame) = parse_realtime_frame(payload) else {
+        ws_realtime_metrics::record_remote_frame(ws_realtime_metrics::RemoteFrameOutcome::Rejected);
         return false;
     };
-    if frame.origin == hub.instance_id() {
-        return true;
-    }
+    // origin 去重、目标校验、远端帧结局与逐连接投递计数统一在 apply_remote_frame 记账，
+    // 不在本函数重复一份判据（两处各判一次会出现"跳过回环"与"非法帧"被记成同一档）。
     hub.apply_remote_frame(&frame);
     true
 }
@@ -373,6 +394,19 @@ mod tests {
             .await
             .expect("等待 WS 帧超时")
             .expect("WS 帧通道已关闭")
+    }
+
+    /// 从 `/metrics` 文本读取某个固定标签行的当前值（用于断言计数确实前进）
+    fn metric_value(prefix: &str) -> u64 {
+        let text = ws_realtime_metrics::render_prometheus(Default::default());
+        let line = text
+            .lines()
+            .find(|line| line.starts_with(prefix))
+            .unwrap_or_else(|| panic!("指标文本缺少行：{prefix}\n{text}"));
+        line.split_whitespace()
+            .last()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("指标行无法解析为数值：{line}"))
     }
 
     #[test]
@@ -428,10 +462,15 @@ mod tests {
         hub_a.register(8, 1, tx_a8);
         hub_b.register(7, 1, tx_b7);
 
+        let enqueued_before = metric_value("stepby_ws_realtime_queue_total{outcome=\"enqueued\"} ");
         hub_a.broadcast_to_user(
             7,
             "siteMessage",
             serde_json::json!({ "action": "received", "logId": 42 }),
+        );
+        assert!(
+            metric_value("stepby_ws_realtime_queue_total{outcome=\"enqueued\"} ") > enqueued_before,
+            "跨实例发布队列入队必须计入 stepby_ws_realtime_queue_total{{outcome=\"enqueued\"}}"
         );
 
         // A 本机立即收到（本地投递不受总线影响），且不误投用户 8。
@@ -450,13 +489,36 @@ mod tests {
         let payload = serde_json::to_string(&frame).unwrap();
 
         // 远端 B：应收到一帧且内容一致。
+        let applied_before =
+            metric_value("stepby_ws_realtime_remote_frames_total{outcome=\"applied\"} ");
+        let delivered_before = metric_value(
+            "stepby_ws_realtime_remote_deliveries_total{scope=\"user\",outcome=\"delivered\"} ",
+        );
         assert!(handle_realtime_payload(&hub_b, &payload));
+        assert!(
+            metric_value("stepby_ws_realtime_remote_frames_total{outcome=\"applied\"} ")
+                > applied_before,
+            "合法远端帧必须计入 remote_frames_total{{outcome=\"applied\"}}"
+        );
+        assert!(
+            metric_value(
+                "stepby_ws_realtime_remote_deliveries_total{scope=\"user\",outcome=\"delivered\"} "
+            ) > delivered_before,
+            "远端定向投递必须计入 remote_deliveries_total{{scope=\"user\",outcome=\"delivered\"}}"
+        );
         let remote = recv_msg(&mut rx_b7).await;
         assert_eq!(remote.r#type, "siteMessage");
         assert_eq!(remote.data["logId"], 42);
 
         // 同源 A：即便收到总线回环也必须跳过，A 的本地连接不得出现第二帧。
+        let loopback_before =
+            metric_value("stepby_ws_realtime_remote_frames_total{outcome=\"loopback_skipped\"} ");
         assert!(handle_realtime_payload(&hub_a, &payload));
+        assert!(
+            metric_value("stepby_ws_realtime_remote_frames_total{outcome=\"loopback_skipped\"} ")
+                > loopback_before,
+            "同源回环必须计入 remote_frames_total{{outcome=\"loopback_skipped\"}}"
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(100), rx_a7.recv())
                 .await
@@ -464,8 +526,48 @@ mod tests {
             "同源帧回环不得重复投递"
         );
 
-        // 脏帧：返回 false 且不投递。
+        // 脏帧：返回 false 且不投递，同时计入 rejected。
+        let rejected_before =
+            metric_value("stepby_ws_realtime_remote_frames_total{outcome=\"rejected\"} ");
         assert!(!handle_realtime_payload(&hub_b, "{\"origin\":\"inst-x\"}"));
+        assert!(
+            metric_value("stepby_ws_realtime_remote_frames_total{outcome=\"rejected\"} ")
+                > rejected_before,
+            "坏帧必须计入 remote_frames_total{{outcome=\"rejected\"}}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fanout_queue_metrics_count_full_closed_and_live_depth() {
+        let (hub, rx) = WsHub::for_test_with_fanout();
+        let snapshot = hub.ws_realtime_queue_snapshot();
+        assert_eq!(
+            snapshot.capacity,
+            crate::state::WS_REALTIME_QUEUE_CAPACITY as u64
+        );
+        assert_eq!(snapshot.depth, 0);
+
+        let full_before = metric_value("stepby_ws_realtime_queue_total{outcome=\"dropped_full\"} ");
+        for _ in 0..=crate::state::WS_REALTIME_QUEUE_CAPACITY {
+            hub.broadcast_to_user(1, "siteMessage", serde_json::json!({}));
+        }
+        assert!(
+            metric_value("stepby_ws_realtime_queue_total{outcome=\"dropped_full\"} ") > full_before,
+            "发布队列写满后必须计入 dropped_full"
+        );
+        let full_snapshot = hub.ws_realtime_queue_snapshot();
+        assert_eq!(
+            full_snapshot.depth, full_snapshot.capacity,
+            "队列写满时实时深度必须等于容量（事实栏不得恒 0）"
+        );
+
+        drop(rx);
+        let closed_before = metric_value("stepby_ws_realtime_queue_total{outcome=\"closed\"} ");
+        hub.broadcast_to_user(1, "siteMessage", serde_json::json!({}));
+        assert!(
+            metric_value("stepby_ws_realtime_queue_total{outcome=\"closed\"} ") > closed_before,
+            "发布 worker 停止后入队必须计入 closed"
+        );
     }
 
     #[tokio::test]
