@@ -62,6 +62,20 @@ jobs:
           ref: main
           path: stepby-vue
 
+      # b694（E1 远端 CI 首跑实证）：cargo test 里的跨仓镜像守卫按
+      # `CARGO_MANIFEST_DIR/../../stepby-vue`（= $GITHUB_WORKSPACE/../stepby-vue）读前端源码
+      # （governance/src/lib.rs::side_theme_domain_matches_frontend_mirror 读
+      # src/utils/sideTheme.ts 与 src/settings.ts 等），而 checkout 落点是
+      # $GITHUB_WORKSPACE/stepby-vue ⇒ fresh runner 上两者不是同一目录，单测恒红。
+      # 建同级软链让 `../stepby-vue`、`../../stepby-vue` 与 TS_RS 导出目标指向同一工作区。
+      - name: Link sibling stepby-vue (cross-repo mirror guards)
+        run: |
+          set -euo pipefail
+          ln -sfn "$GITHUB_WORKSPACE/stepby-vue" "$GITHUB_WORKSPACE/../stepby-vue"
+          test -d "$GITHUB_WORKSPACE/../stepby-vue"
+          test -f "$GITHUB_WORKSPACE/../stepby-vue/src/utils/sideTheme.ts"
+          test -f "$GITHUB_WORKSPACE/../stepby-vue/src/settings.ts"
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
