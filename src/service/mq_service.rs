@@ -775,18 +775,28 @@ pub async fn dispatch_once<C: ConnectionTrait>(
         }
     }
 
-    // 积压观测：每轮扫描后刷新（失败不影响投递结论，沿用上一轮 gauge）
-    if let Ok(pending_rows) = SysEventOutbox::find()
+    // 积压观测：每轮扫描后刷新（失败不影响投递结论，沿用上一轮 gauge）。
+    // b694：显式 match 分流——旧写法 `if let Ok(..)` 会把 Err 静默折叠（iflet_ok_scan 判红），
+    // 刷新失败必须留下可观测出口（warn）而不是无声沿用旧 gauge。
+    match SysEventOutbox::find()
         .filter(OutboxColumn::Status.eq(OUTBOX_STATUS_PENDING))
         .all(conn)
         .await
     {
-        let oldest_age = pending_rows
-            .iter()
-            .map(|r| std::cmp::max((now - r.created_at).num_seconds(), 0) as u64)
-            .max()
-            .unwrap_or(0);
-        metrics::set_backlog(pending_rows.len() as i64, oldest_age);
+        Ok(pending_rows) => {
+            let oldest_age = pending_rows
+                .iter()
+                .map(|r| std::cmp::max((now - r.created_at).num_seconds(), 0) as u64)
+                .max()
+                .unwrap_or(0);
+            metrics::set_backlog(pending_rows.len() as i64, oldest_age);
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "MQ 积压观测刷新失败（沿用上一轮 gauge，不影响本轮投递结论）"
+            );
+        }
     }
     Ok(stats)
 }
