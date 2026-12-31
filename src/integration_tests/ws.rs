@@ -43,7 +43,7 @@ struct WsEnv {
     user_id: i64,
     state: Arc<AppState>,
     /// 测试断言专用的原生 Redis 连接（redis 档；裸 redis::cmd 断言用）
-    redis: redis::aio::ConnectionManager,
+    redis: crate::db::redis::RedisConnection,
     _slot: RedisSlot,
 }
 

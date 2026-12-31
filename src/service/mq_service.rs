@@ -162,44 +162,56 @@ pub trait MessageQueuePublisher: Send + Sync {
 }
 
 /// Redis Stream 真实驱动：`XADD <stream> MAXLEN ~ <max_len> * ...`
+///
+/// b692：连接构造统一走 `RedisClientProvider`（与 `initialize`/Pub/Sub 同一份
+/// `[redis]`/`[redis.tls]`/`[redis.sentinel]` 拓扑）；Sentinel 模式下缓存当前主节点
+/// 客户端，发布遇到连接错误或 READONLY 时清缓存、重新向 Sentinel 解析主节点并重试一次。
 pub struct RedisStreamPublisher {
-    client: redis::Client,
+    client_provider: crate::db::redis::RedisClientProvider,
+    cached_client: tokio::sync::RwLock<Option<redis::Client>>,
     stream: String,
     max_len: u64,
 }
 
 impl RedisStreamPublisher {
     pub fn new(redis: &RedisConfig, cfg: &MqConfig) -> Result<Self, String> {
-        let client = crate::db::redis::build_redis_client(redis).map_err(|e| e.to_string())?;
+        let client_provider =
+            crate::db::redis::RedisClientProvider::from_config(redis).map_err(|e| e.to_string())?;
         Ok(Self {
-            client,
+            client_provider,
+            cached_client: tokio::sync::RwLock::new(None),
             stream: cfg.redis_stream_key(),
             max_len: cfg.redis_stream.max_len,
         })
     }
-}
 
-#[async_trait::async_trait]
-impl MessageQueuePublisher for RedisStreamPublisher {
-    fn provider_name(&self) -> &'static str {
-        MqProvider::RedisStream.as_str()
+    async fn resolve_client(&self) -> Result<redis::Client, String> {
+        if let Some(client) = self.cached_client.read().await.clone() {
+            return Ok(client);
+        }
+        let discovered = self
+            .client_provider
+            .client()
+            .await
+            .map_err(|e| format!("redis_discovery_failed: {e}"))?;
+        *self.cached_client.write().await = Some(discovered.clone());
+        Ok(discovered)
     }
 
-    async fn publish(
+    async fn publish_once(
         &self,
+        client: &redis::Client,
         topic: &str,
         event_id: &str,
         tenant_id: i64,
         event_type: &str,
         message: &str,
     ) -> Result<(), String> {
-        let mut conn = tokio::time::timeout(
-            MQ_REDIS_TIMEOUT,
-            self.client.get_multiplexed_async_connection(),
-        )
-        .await
-        .map_err(|_| "redis_connect_timeout".to_string())?
-        .map_err(|e| format!("redis_connect_failed: {e}"))?;
+        let mut conn =
+            tokio::time::timeout(MQ_REDIS_TIMEOUT, client.get_multiplexed_async_connection())
+                .await
+                .map_err(|_| "redis_connect_timeout".to_string())?
+                .map_err(|e| format!("redis_connect_failed: {e}"))?;
         let mut cmd = redis::cmd("XADD");
         cmd.arg(&self.stream)
             .arg("MAXLEN")
@@ -221,6 +233,45 @@ impl MessageQueuePublisher for RedisStreamPublisher {
             .map_err(|_| "redis_xadd_timeout".to_string())?
             .map_err(|e| format!("redis_xadd_failed: {e}"))?;
         Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl MessageQueuePublisher for RedisStreamPublisher {
+    fn provider_name(&self) -> &'static str {
+        MqProvider::RedisStream.as_str()
+    }
+
+    async fn publish(
+        &self,
+        topic: &str,
+        event_id: &str,
+        tenant_id: i64,
+        event_type: &str,
+        message: &str,
+    ) -> Result<(), String> {
+        let sentinel = self.client_provider.is_sentinel();
+        let max_attempts = if sentinel { 2 } else { 1 };
+        let mut last_err = String::new();
+        for attempt in 0..max_attempts {
+            let client = self.resolve_client().await?;
+            match self
+                .publish_once(&client, topic, event_id, tenant_id, event_type, message)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last_err = err;
+                    // 清掉缓存：Sentinel 模式下旧 Client 指向的主节点可能已降级/下线；
+                    // 直连模式同样清缓存不影响既有单次失败语义（下次重建等价）。
+                    *self.cached_client.write().await = None;
+                    if attempt + 1 >= max_attempts {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_err)
     }
 }
 
@@ -829,6 +880,7 @@ mod tests {
             url: "redis://127.0.0.1:6379/0".to_string(),
             cmd_timeout_secs: 3,
             tls: Default::default(),
+            sentinel: Default::default(),
         }
     }
 

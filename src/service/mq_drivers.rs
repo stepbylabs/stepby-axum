@@ -581,6 +581,7 @@ mod tests {
             url: "redis://127.0.0.1:6379/0".to_string(),
             cmd_timeout_secs: 3,
             tls: Default::default(),
+            sentinel: Default::default(),
         }
     }
 

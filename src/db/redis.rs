@@ -2,9 +2,13 @@
 
 use std::time::Duration;
 
+use redis::aio::ConnectionLike;
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
+use redis::sentinel::{SentinelClient, SentinelClientBuilder, SentinelServerType};
+use redis::{AsyncConnectionConfig, ConnectionAddr, TlsCertificates};
+
 use crate::config::RedisConfig;
 use crate::config::settings::InfraTlsMode;
-use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 
 /// Redis 命令读/写超时（秒）。
 ///
@@ -82,6 +86,7 @@ pub(crate) enum RedisInitFailureKind {
     ConnectionRefused,
     DnsResolution,
     Timeout,
+    SentinelDiscoveryFailed,
     Other,
 }
 
@@ -99,6 +104,7 @@ impl RedisInitFailureKind {
         Self::ConnectionRefused,
         Self::DnsResolution,
         Self::Timeout,
+        Self::SentinelDiscoveryFailed,
         Self::Other,
     ];
 
@@ -115,6 +121,7 @@ impl RedisInitFailureKind {
             Self::ConnectionRefused => "redis.connection_refused",
             Self::DnsResolution => "redis.dns_resolution_failed",
             Self::Timeout => "redis.timeout",
+            Self::SentinelDiscoveryFailed => "redis.sentinel.discovery_failed",
             Self::Other => "redis.connection_failed",
         }
     }
@@ -151,6 +158,9 @@ impl RedisInitFailureKind {
             }
             Self::Timeout => {
                 "Redis 连接失败[redis.timeout]：连接或握手超时，请检查网络连通性、防火墙与 TLS 握手耗时"
+            }
+            Self::SentinelDiscoveryFailed => {
+                "Redis 连接失败[redis.sentinel.discovery_failed]：无法通过 Sentinel 发现主节点，请检查 [redis.sentinel] 的 master_name/nodes、Sentinel 服务状态与认证/TLS 配置"
             }
             Self::Other => {
                 "Redis 连接失败[redis.connection_failed]：无法建立 Redis 连接，请检查 REDIS_URL 配置与网络（原始错误见服务端日志）"
@@ -352,6 +362,14 @@ fn classify_error_sources(
 
 /// 把 redis-rs 的连接/握手错误归类为稳定的启动诊断类别（b691）。
 pub(crate) fn classify_redis_error(err: &redis::RedisError) -> RedisInitFailureKind {
+    if matches!(
+        err.kind(),
+        redis::ErrorKind::MasterNameNotFoundBySentinel
+            | redis::ErrorKind::EmptySentinelList
+            | redis::ErrorKind::NoValidReplicasFoundBySentinel
+    ) {
+        return RedisInitFailureKind::SentinelDiscoveryFailed;
+    }
     if err.kind() == redis::ErrorKind::AuthenticationFailed {
         return RedisInitFailureKind::AuthFailed;
     }
@@ -409,14 +427,15 @@ async fn preflight_redis_connect(
     }
 }
 
-/// 按 `[redis.tls]` 构造 Redis 客户端（b649）：
-/// - `url`（默认）：沿用 `redis://`/`rediss://`，配置了材料时用 `build_with_tls` 挂载；
-/// - `disable`：拒绝 `rediss://`（避免"配了禁用却仍走 TLS"）；
-/// - `verify_full`：`redis://` 自动升级为 `rediss://`，强制 TLS + 主机名/证书链校验。
-pub(crate) fn build_redis_client(config: &RedisConfig) -> anyhow::Result<redis::Client> {
-    // b687：redis-rs 的 TLS 客户端内部走 `ClientConfig::builder()`，依赖进程级 provider。
-    // 依赖图同时启用 aws-lc-rs 与 ring 时未安装会 panic，必须在构造前统一安装（幂等）。
-    crate::utils::tls::install_crypto_provider_once();
+/// 单端点连接目标解析结果（b692：抽自 b649 `build_redis_client`，供直连与 Sentinel 共用）。
+struct RedisTargetSpec {
+    target_url: String,
+    use_tls: bool,
+    certs: Option<TlsCertificates>,
+}
+
+/// 按 `[redis.tls]` 解析单端点连接串、有效 TLS 开关与证书材料（b649 口径单一事实源）。
+fn resolve_redis_target(config: &RedisConfig) -> anyhow::Result<RedisTargetSpec> {
     let mode = config.tls.parse_mode().ok_or_else(|| {
         anyhow::anyhow!(
             "[redis.tls].mode 取值非法（当前 `{}`）。允许值：`url` | `disable` | `verify_full`",
@@ -451,14 +470,15 @@ pub(crate) fn build_redis_client(config: &RedisConfig) -> anyhow::Result<redis::
             "[redis.tls] 配置了 TLS 证书材料但 redis.url 不是 rediss://：请改用 rediss:// 或设置 mode = \"verify_full\"，避免证书静默不生效"
         );
     }
+    let mut certs = None;
     if use_tls && has_material {
-        let mut certs = redis::TlsCertificates {
+        let mut loaded = TlsCertificates {
             client_tls: None,
             root_cert: None,
         };
         let ca = config.tls.ca_file.trim();
         if !ca.is_empty() {
-            certs.root_cert = Some(
+            loaded.root_cert = Some(
                 crate::utils::tls::read_pem_bytes(ca, "Redis TLS CA 证书")
                     .map_err(anyhow::Error::msg)?,
             );
@@ -466,13 +486,43 @@ pub(crate) fn build_redis_client(config: &RedisConfig) -> anyhow::Result<redis::
         let cert = config.tls.client_cert_file.trim();
         let key = config.tls.client_key_file.trim();
         if !cert.is_empty() && !key.is_empty() {
-            certs.client_tls = Some(redis::ClientTlsConfig {
+            loaded.client_tls = Some(redis::ClientTlsConfig {
                 client_cert: crate::utils::tls::read_pem_bytes(cert, "Redis TLS 客户端证书")
                     .map_err(anyhow::Error::msg)?,
                 client_key: crate::utils::tls::read_pem_bytes(key, "Redis TLS 客户端私钥")
                     .map_err(anyhow::Error::msg)?,
             });
         }
+        certs = Some(loaded);
+    }
+    Ok(RedisTargetSpec {
+        target_url,
+        use_tls,
+        certs,
+    })
+}
+
+/// 按 `[redis.tls]` 构造单端点 Redis 客户端（b649）：
+/// - `url`（默认）：沿用 `redis://`/`rediss://`，配置了材料时用 `build_with_tls` 挂载；
+/// - `disable`：拒绝 `rediss://`（避免"配了禁用却仍走 TLS"）；
+/// - `verify_full`：`redis://` 自动升级为 `rediss://`，强制 TLS + 主机名/证书链校验。
+///
+/// b692：Sentinel 模式不使用本函数（数据主节点地址由 Sentinel 动态解析），
+/// 配置了 `[redis.sentinel]` 时这里 fail-closed，避免调用方绕过 Sentinel 直连旧主节点。
+pub(crate) fn build_redis_client(config: &RedisConfig) -> anyhow::Result<redis::Client> {
+    if config.sentinel.is_requested() {
+        anyhow::bail!(
+            "[redis.sentinel] 已配置：Sentinel 模式不能直接构造单端点 Redis 客户端，请使用 init_redis / RedisClientProvider"
+        );
+    }
+    // b687：redis-rs 的 TLS 客户端内部走 `ClientConfig::builder()`，依赖进程级 provider。
+    // 依赖图同时启用 aws-lc-rs 与 ring 时未安装会 panic，必须在构造前统一安装（幂等）。
+    crate::utils::tls::install_crypto_provider_once();
+    let target = resolve_redis_target(config)?;
+    let mode = config.tls.parse_mode().unwrap_or(InfraTlsMode::Url);
+    let use_tls = target.use_tls;
+    let target_url = target.target_url;
+    if let Some(certs) = target.certs {
         redis::Client::build_with_tls(target_url.as_str(), certs)
     } else {
         if use_tls && mode == InfraTlsMode::VerifyFull {
@@ -486,14 +536,586 @@ pub(crate) fn build_redis_client(config: &RedisConfig) -> anyhow::Result<redis::
     })
 }
 
-/// 初始化 Redis 连接池（ConnectionManager，自动重连）
+/// Sentinel 模式的不可变拓扑规格（b692）：只在启动/刷新时用于构造 SentinelClient 并解析主节点。
+#[derive(Clone)]
+struct RedisSentinelSpec {
+    master_name: String,
+    sentinel_addrs: Vec<ConnectionAddr>,
+    sentinels_tls: bool,
+    data_tls: bool,
+    data_username: Option<String>,
+    data_password: Option<String>,
+    data_db: i64,
+    sentinel_username: Option<String>,
+    sentinel_password: Option<String>,
+    certs: Option<TlsCertificates>,
+    cmd_timeout_secs: u64,
+}
+
+/// 由 `[redis]` + `[redis.tls]` + `[redis.sentinel]` 构造 Sentinel 拓扑规格（不建连）。
+fn build_redis_sentinel_spec(config: &RedisConfig) -> anyhow::Result<RedisSentinelSpec> {
+    config.sentinel.validate_shape()?;
+    let target = resolve_redis_target(config)?;
+    let parsed = redis::Client::open(target.target_url.as_str()).map_err(|_| {
+        anyhow::anyhow!("Redis 配置错误：REDIS_URL 无法解析（Sentinel 模式用于认证/DB/TLS 方案）")
+    })?;
+    let data = parsed.get_connection_info().redis_settings().clone();
+    let mut sentinel_addrs = Vec::with_capacity(config.sentinel.nodes.len());
+    let mut tls_flag: Option<bool> = None;
+    for (idx, node) in config.sentinel.nodes.iter().enumerate() {
+        let node = node.trim();
+        if node.is_empty() {
+            anyhow::bail!("[redis.sentinel].nodes[{idx}] 为空地址");
+        }
+        let parsed_node = redis::Client::open(node).map_err(|_| {
+            anyhow::anyhow!(
+                "[redis.sentinel].nodes[{idx}] 地址非法（需 redis:// 或 rediss:// host:port）"
+            )
+        })?;
+        let is_tls = match parsed_node.get_connection_info().addr() {
+            ConnectionAddr::Tcp(host, port) => {
+                sentinel_addrs.push(ConnectionAddr::Tcp(host.clone(), *port));
+                false
+            }
+            ConnectionAddr::TcpTls {
+                host,
+                port,
+                insecure,
+                ..
+            } => {
+                if *insecure {
+                    anyhow::bail!(
+                        "[redis.sentinel].nodes[{idx}] 使用了 #insecure 跳过证书校验；请改用 [redis.tls].ca_file 提供 CA"
+                    );
+                }
+                sentinel_addrs.push(ConnectionAddr::TcpTls {
+                    host: host.clone(),
+                    port: *port,
+                    insecure: false,
+                    tls_params: None,
+                });
+                true
+            }
+            _ => anyhow::bail!(
+                "[redis.sentinel].nodes[{idx}] 仅支持 TCP/rediss 地址（不支持 Unix socket）"
+            ),
+        };
+        match tls_flag {
+            Some(prev) if prev != is_tls => {
+                anyhow::bail!(
+                    "[redis.sentinel].nodes 不能混用 redis:// 与 rediss://（Sentinel 与数据节点同一 TLS 口径）"
+                )
+            }
+            _ => tls_flag = Some(is_tls),
+        }
+    }
+    let sentinels_tls = tls_flag.unwrap_or(false);
+    if sentinels_tls && !target.use_tls {
+        anyhow::bail!(
+            "[redis.sentinel].nodes 使用 rediss:// 时数据连接也必须启用 TLS（REDIS_URL 用 rediss:// 或 [redis.tls].mode = \"verify_full\"）"
+        );
+    }
+    Ok(RedisSentinelSpec {
+        master_name: config.sentinel.master_name.trim().to_string(),
+        sentinel_addrs,
+        sentinels_tls,
+        data_tls: target.use_tls,
+        data_username: data
+            .username()
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
+        data_password: data
+            .password()
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
+        data_db: data.db(),
+        sentinel_username: Some(config.sentinel.username.trim())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
+        sentinel_password: Some(config.sentinel.password.as_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
+        certs: target.certs,
+        cmd_timeout_secs: config.cmd_timeout_secs,
+    })
+}
+
+/// 由 Sentinel 规格构造 `redis::sentinel::SentinelClient`（同步；不建立网络连接）。
+fn build_sentinel_client(spec: &RedisSentinelSpec) -> redis::RedisResult<SentinelClient> {
+    let mut builder = SentinelClientBuilder::new(
+        spec.sentinel_addrs.clone(),
+        spec.master_name.as_str(),
+        SentinelServerType::Master,
+    )?
+    .set_client_to_redis_db(spec.data_db);
+    if spec.data_tls {
+        builder = builder.set_client_to_redis_tls_mode(redis::TlsMode::Secure);
+    }
+    if let Some(username) = spec.data_username.as_deref() {
+        builder = builder.set_client_to_redis_username(username);
+    }
+    if let Some(password) = spec.data_password.as_deref() {
+        builder = builder.set_client_to_redis_password(password);
+    }
+    if let Some(certs) = spec.certs.as_ref() {
+        builder = builder.set_client_to_redis_certificates(certs.clone());
+    }
+    if spec.sentinels_tls {
+        builder = builder.set_client_to_sentinel_tls_mode(redis::TlsMode::Secure);
+        if let Some(username) = spec.sentinel_username.as_deref() {
+            builder = builder.set_client_to_sentinel_username(username);
+        }
+        if let Some(password) = spec.sentinel_password.as_deref() {
+            builder = builder.set_client_to_sentinel_password(password);
+        }
+        if let Some(certs) = spec.certs.as_ref() {
+            builder = builder.set_client_to_sentinel_certificates(certs.clone());
+        }
+    }
+    builder.build()
+}
+
+fn sentinel_timeout_error(stage: &'static str) -> redis::RedisError {
+    redis::RedisError::from((redis::ErrorKind::Io, stage))
+}
+
+/// 通过 Sentinel 解析当前主节点 `Client`（带 `REDIS_CONN_TIMEOUT_SECS` 预算）。
+async fn resolve_sentinel_master_client(
+    spec: &RedisSentinelSpec,
+) -> redis::RedisResult<redis::Client> {
+    let mut sentinel = build_sentinel_client(spec)?;
+    match tokio::time::timeout(
+        Duration::from_secs(REDIS_CONN_TIMEOUT_SECS),
+        sentinel.async_get_client(),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(sentinel_timeout_error("sentinel discovery timed out")),
+    }
+}
+
+/// 对已解析出的主节点 `Client` 建立多路复用连接（response/connection 超时与应用配置同源）。
+async fn open_multiplexed_to(
+    client: &redis::Client,
+    cmd_timeout_secs: u64,
+) -> redis::RedisResult<redis::aio::MultiplexedConnection> {
+    let cfg = AsyncConnectionConfig::new()
+        .set_connection_timeout(Some(Duration::from_secs(REDIS_CONN_TIMEOUT_SECS)))
+        .set_response_timeout(Some(Duration::from_secs(cmd_timeout_secs)));
+    client
+        .get_multiplexed_async_connection_with_config(&cfg)
+        .await
+}
+
+/// Sentinel 动态连接状态（b692）：缓存当前主节点的 `MultiplexedConnection` 与代际号。
 ///
-/// 安全：连接失败时详情写 tracing 日志，对外返回通用文案，
+/// 为什么不用 `ConnectionManager`：它在连接断开后会以库内置退避重试**旧主节点**，
+/// 而 Sentinel 故障切换后旧主节点永久不再成为主（可能已停止或降级为只读副本），
+/// 持续重试只会把命令拖到外层超时；这里改由每次失败后向 Sentinel 重新解析主节点。
+struct SentinelConnState {
+    conn: redis::aio::MultiplexedConnection,
+    generation: u64,
+}
+
+struct SentinelRuntime {
+    spec: RedisSentinelSpec,
+    state: tokio::sync::RwLock<SentinelConnState>,
+    refresh_lock: tokio::sync::Mutex<()>,
+}
+
+impl SentinelRuntime {
+    /// 单次命令尝试预算：比外层 `cmd_timeout` 少 500ms（下限 500ms），
+    /// 保证旧主节点失联时外层超时之前还能完成一次「向 Sentinel 重新解析 + 重试」。
+    fn attempt_timeout(&self) -> Duration {
+        Duration::from_secs(self.spec.cmd_timeout_secs)
+            .saturating_sub(Duration::from_millis(500))
+            .max(Duration::from_millis(500))
+    }
+
+    async fn current(&self) -> (redis::aio::MultiplexedConnection, u64) {
+        let guard = self.state.read().await;
+        (guard.conn.clone(), guard.generation)
+    }
+
+    async fn connect_master(&self) -> redis::RedisResult<redis::aio::MultiplexedConnection> {
+        let client = resolve_sentinel_master_client(&self.spec).await?;
+        match tokio::time::timeout(
+            Duration::from_secs(REDIS_CONN_TIMEOUT_SECS),
+            open_multiplexed_to(&client, self.spec.cmd_timeout_secs),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(sentinel_timeout_error("sentinel master connect timed out")),
+        }
+    }
+
+    /// 刷新主节点连接；并发失败时只有第一个进入者真的重连（代际号去重）。
+    async fn refresh(
+        &self,
+        failed_generation: u64,
+    ) -> redis::RedisResult<redis::aio::MultiplexedConnection> {
+        let _guard = self.refresh_lock.lock().await;
+        {
+            let state = self.state.read().await;
+            if state.generation != failed_generation {
+                return Ok(state.conn.clone());
+            }
+        }
+        let fresh = self.connect_master().await?;
+        let mut state = self.state.write().await;
+        state.conn = fresh.clone();
+        state.generation = state.generation.wrapping_add(1);
+        Ok(fresh)
+    }
+
+    async fn execute_command(&self, cmd: &redis::Cmd) -> redis::RedisResult<redis::Value> {
+        let (mut conn, generation) = self.current().await;
+        match tokio::time::timeout(self.attempt_timeout(), conn.req_packed_command(cmd)).await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(err)) if sentinel_should_refresh(&err) => {
+                self.retry_command(cmd, generation, Some(err)).await
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => self.retry_command(cmd, generation, None).await,
+        }
+    }
+
+    async fn retry_command(
+        &self,
+        cmd: &redis::Cmd,
+        failed_generation: u64,
+        original: Option<redis::RedisError>,
+    ) -> redis::RedisResult<redis::Value> {
+        match self.refresh(failed_generation).await {
+            Ok(mut fresh) => {
+                match tokio::time::timeout(self.attempt_timeout(), fresh.req_packed_command(cmd))
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(original
+                        .unwrap_or_else(|| sentinel_timeout_error("sentinel retry timed out"))),
+                }
+            }
+            Err(refresh_err) => {
+                tracing::warn!(error = %refresh_err, "Redis Sentinel 主节点刷新失败");
+                Err(original.unwrap_or(refresh_err))
+            }
+        }
+    }
+
+    async fn execute_pipeline(
+        &self,
+        pipeline: &redis::Pipeline,
+        offset: usize,
+        count: usize,
+    ) -> redis::RedisResult<Vec<redis::Value>> {
+        let (mut conn, generation) = self.current().await;
+        match tokio::time::timeout(
+            self.attempt_timeout(),
+            conn.req_packed_commands(pipeline, offset, count),
+        )
+        .await
+        {
+            Ok(Ok(values)) => Ok(values),
+            Ok(Err(err)) if sentinel_should_refresh(&err) => {
+                self.retry_pipeline(pipeline, offset, count, generation, Some(err))
+                    .await
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => {
+                self.retry_pipeline(pipeline, offset, count, generation, None)
+                    .await
+            }
+        }
+    }
+
+    async fn retry_pipeline(
+        &self,
+        pipeline: &redis::Pipeline,
+        offset: usize,
+        count: usize,
+        failed_generation: u64,
+        original: Option<redis::RedisError>,
+    ) -> redis::RedisResult<Vec<redis::Value>> {
+        match self.refresh(failed_generation).await {
+            Ok(mut fresh) => {
+                match tokio::time::timeout(
+                    self.attempt_timeout(),
+                    fresh.req_packed_commands(pipeline, offset, count),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(original
+                        .unwrap_or_else(|| sentinel_timeout_error("sentinel retry timed out"))),
+                }
+            }
+            Err(refresh_err) => {
+                tracing::warn!(error = %refresh_err, "Redis Sentinel 主节点刷新失败");
+                Err(original.unwrap_or(refresh_err))
+            }
+        }
+    }
+}
+
+/// 哪些错误值得触发「重新向 Sentinel 解析主节点 + 重试一次」。
+///
+/// - 连接断开/IO/超时：旧主节点停止、网络切换或响应超时；
+/// - `READONLY`：旧主节点已被 Sentinel 降级为只读副本（故障切换已完成但连接仍指向旧主）；
+/// - `MASTERDOWN`/`LOADING`：主节点切换窗口的临时状态。
+fn sentinel_should_refresh(err: &redis::RedisError) -> bool {
+    if err.is_connection_dropped() || err.is_io_error() || err.is_timeout() {
+        return true;
+    }
+    matches!(
+        err.code().map(|c| c.to_ascii_uppercase()).as_deref(),
+        Some("READONLY" | "MASTERDOWN" | "LOADING")
+    )
+}
+
+/// 统一 Redis 连接句柄（b692）：直连 = 原 `ConnectionManager`；Sentinel = 动态主节点连接。
+///
+/// 对调用方实现 `redis::aio::ConnectionLike`，因此 `query_async` / `Pipeline` / `scan` /
+/// 限流 Lua 等全部既有用法无需感知底层是单端点还是 Sentinel。
+#[derive(Clone)]
+pub struct RedisConnection {
+    kind: RedisConnectionKind,
+}
+
+#[derive(Clone)]
+enum RedisConnectionKind {
+    Direct(ConnectionManager),
+    Sentinel(std::sync::Arc<SentinelRuntime>),
+}
+
+impl RedisConnection {
+    fn direct(conn: ConnectionManager) -> Self {
+        Self {
+            kind: RedisConnectionKind::Direct(conn),
+        }
+    }
+
+    fn sentinel(runtime: SentinelRuntime) -> Self {
+        Self {
+            kind: RedisConnectionKind::Sentinel(std::sync::Arc::new(runtime)),
+        }
+    }
+
+    /// 是否为 Sentinel 动态主节点连接（MQ 发布器用于决定失败后是否刷新重试）。
+    pub fn is_sentinel(&self) -> bool {
+        matches!(self.kind, RedisConnectionKind::Sentinel(_))
+    }
+}
+
+impl ConnectionLike for RedisConnection {
+    fn req_packed_command<'a>(
+        &'a mut self,
+        cmd: &'a redis::Cmd,
+    ) -> redis::RedisFuture<'a, redis::Value> {
+        match &mut self.kind {
+            RedisConnectionKind::Direct(manager) => manager.req_packed_command(cmd),
+            RedisConnectionKind::Sentinel(runtime) => {
+                let runtime = runtime.clone();
+                Box::pin(async move { runtime.execute_command(cmd).await })
+            }
+        }
+    }
+
+    fn req_packed_commands<'a>(
+        &'a mut self,
+        pipeline: &'a redis::Pipeline,
+        offset: usize,
+        count: usize,
+    ) -> redis::RedisFuture<'a, Vec<redis::Value>> {
+        match &mut self.kind {
+            RedisConnectionKind::Direct(manager) => {
+                manager.req_packed_commands(pipeline, offset, count)
+            }
+            RedisConnectionKind::Sentinel(runtime) => {
+                let runtime = runtime.clone();
+                Box::pin(async move { runtime.execute_pipeline(pipeline, offset, count).await })
+            }
+        }
+    }
+
+    fn get_db(&self) -> i64 {
+        match &self.kind {
+            RedisConnectionKind::Direct(manager) => ConnectionLike::get_db(manager),
+            RedisConnectionKind::Sentinel(runtime) => runtime.spec.data_db,
+        }
+    }
+}
+
+/// Redis 客户端提供器（b692）：直连模式给固定 `Client`；Sentinel 模式每次调用向 Sentinel
+/// 解析当前主节点（Pub/Sub 重连与 MQ 发布器刷新共用同一份 `[redis]`/`[redis.tls]`/
+/// `[redis.sentinel]` 拓扑，避免任何旁路直连旧主节点）。
+#[derive(Clone)]
+pub struct RedisClientProvider {
+    inner: std::sync::Arc<RedisClientProviderInner>,
+}
+
+#[derive(Clone)]
+enum RedisClientProviderInner {
+    Direct(Box<redis::Client>),
+    Sentinel(std::sync::Arc<RedisSentinelSpec>),
+}
+
+impl RedisClientProvider {
+    /// 直接包装一个已构造的固定 `redis::Client`（用于测试注入口）。
+    pub fn direct(client: redis::Client) -> Self {
+        Self {
+            inner: std::sync::Arc::new(RedisClientProviderInner::Direct(Box::new(client))),
+        }
+    }
+
+    /// 从 `[redis]` + `[redis.tls]` + `[redis.sentinel]` 构造提供器（同步、不建连）。
+    pub fn from_config(config: &RedisConfig) -> anyhow::Result<Self> {
+        crate::utils::tls::install_crypto_provider_once();
+        if config.sentinel.is_requested() {
+            Ok(Self {
+                inner: std::sync::Arc::new(RedisClientProviderInner::Sentinel(
+                    std::sync::Arc::new(build_redis_sentinel_spec(config)?),
+                )),
+            })
+        } else {
+            Ok(Self::direct(build_redis_client(config)?))
+        }
+    }
+
+    /// 是否通过 Sentinel 动态解析主节点。
+    pub fn is_sentinel(&self) -> bool {
+        matches!(self.inner.as_ref(), RedisClientProviderInner::Sentinel(_))
+    }
+
+    /// 取得当前可用的 `redis::Client`（Sentinel 模式每次向 Sentinel 解析主节点）。
+    pub async fn client(&self) -> redis::RedisResult<redis::Client> {
+        match self.inner.as_ref() {
+            RedisClientProviderInner::Direct(client) => Ok(client.as_ref().clone()),
+            RedisClientProviderInner::Sentinel(spec) => resolve_sentinel_master_client(spec).await,
+        }
+    }
+}
+
+/// 校验 Redis 客户端配置（不建连）：直连走 `build_redis_client` 的全部校验；
+/// Sentinel 模式校验 `[redis.sentinel]` / `[redis.tls]` 形态与证书可读性。
+pub(crate) fn validate_redis_client_config(config: &RedisConfig) -> anyhow::Result<()> {
+    if config.sentinel.is_requested() {
+        build_redis_sentinel_spec(config).map(|_| ())
+    } else {
+        build_redis_client(config).map(|_| ())
+    }
+}
+
+/// 构造与 `init_redis` 同源的 Redis 客户端提供器（b692：取代 initialize 里的
+/// `build_redis_client` 直连调用，保证 Pub/Sub 订阅在 Sentinel 故障切换后也能解析新主节点）。
+pub(crate) fn build_redis_client_provider(
+    config: &RedisConfig,
+) -> anyhow::Result<RedisClientProvider> {
+    RedisClientProvider::from_config(config)
+}
+
+/// Sentinel 模式初始化（b692）：解析主节点 → 单次预检分类 → 建多路复用连接 → PING。
+async fn init_redis_sentinel(config: &RedisConfig) -> anyhow::Result<RedisConnection> {
+    crate::utils::tls::install_crypto_provider_once();
+    let spec = build_redis_sentinel_spec(config)?;
+    let client = match tokio::time::timeout(
+        Duration::from_secs(REDIS_CONN_TIMEOUT_SECS),
+        resolve_sentinel_master_client(&spec),
+    )
+    .await
+    {
+        Ok(Ok(client)) => client,
+        Ok(Err(e)) => {
+            return Err(fail_redis_init(
+                "sentinel_discovery",
+                classify_redis_error(&e),
+                Some(&e.to_string()),
+            ));
+        }
+        Err(_) => {
+            return Err(fail_redis_init(
+                "sentinel_discovery_timeout",
+                RedisInitFailureKind::Timeout,
+                None,
+            ));
+        }
+    };
+    if let Err((kind, raw)) = preflight_redis_connect(&client).await {
+        return Err(fail_redis_init("preflight", kind, raw.as_deref()));
+    }
+    let mut conn = match tokio::time::timeout(
+        Duration::from_secs(REDIS_CONN_TIMEOUT_SECS),
+        open_multiplexed_to(&client, spec.cmd_timeout_secs),
+    )
+    .await
+    {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(e)) => {
+            return Err(fail_redis_init(
+                "sentinel_connect",
+                classify_redis_error(&e),
+                Some(&e.to_string()),
+            ));
+        }
+        Err(_) => {
+            return Err(fail_redis_init(
+                "sentinel_connect_timeout",
+                RedisInitFailureKind::Timeout,
+                None,
+            ));
+        }
+    };
+    let pong: String = match tokio::time::timeout(
+        Duration::from_secs(spec.cmd_timeout_secs),
+        redis::cmd("PING").query_async::<String>(&mut conn),
+    )
+    .await
+    {
+        Ok(Ok(pong)) => pong,
+        Ok(Err(e)) => {
+            return Err(fail_redis_init(
+                "ping",
+                classify_redis_error(&e),
+                Some(&e.to_string()),
+            ));
+        }
+        Err(_) => {
+            return Err(fail_redis_init(
+                "ping_timeout",
+                RedisInitFailureKind::Timeout,
+                None,
+            ));
+        }
+    };
+    tracing::info!(
+        "Redis Sentinel 连接成功 (master={}, PING -> {}, cmd_timeout={}s)",
+        spec.master_name,
+        pong,
+        spec.cmd_timeout_secs
+    );
+    Ok(RedisConnection::sentinel(SentinelRuntime {
+        spec,
+        state: tokio::sync::RwLock::new(SentinelConnState {
+            conn,
+            generation: 0,
+        }),
+        refresh_lock: tokio::sync::Mutex::new(()),
+    }))
+}
+
+/// 初始化 Redis 连接（b692：返回统一 `RedisConnection`，支持单端点与 Sentinel 多主机发现）
+///
+/// 安全：连接失败时详情写 tracing 日志，对外返回通用分类文案，
 /// 避免连接串（可能含密码）经 anyhow 传播到 stderr。
 ///
 /// R8-CONC-013：命令级超时通过 `tokio::time::timeout(REDIS_CMD_TIMEOUT_SECS, ...)` 包裹
 /// `query_async` 调用实现（见 auth_middleware / dict_service 等调用点）。
-pub async fn init_redis(config: &RedisConfig) -> anyhow::Result<ConnectionManager> {
+pub async fn init_redis(config: &RedisConfig) -> anyhow::Result<RedisConnection> {
+    if config.sentinel.is_requested() {
+        return init_redis_sentinel(config).await;
+    }
     let client = build_redis_client(config)?;
 
     // b691：先单次预检，确定性失败（CA 不匹配、主机名不符、缺客户端证书、认证失败、
@@ -557,7 +1179,7 @@ pub async fn init_redis(config: &RedisConfig) -> anyhow::Result<ConnectionManage
         redis_cmd_timeout_secs()
     );
 
-    Ok(conn)
+    Ok(RedisConnection::direct(conn))
 }
 
 #[cfg(test)]
@@ -782,6 +1404,7 @@ mod tests {
                 client_cert_file: env_or_empty("STEPBY_REDIS_TLS_IT_CERT_FILE"),
                 client_key_file: env_or_empty("STEPBY_REDIS_TLS_IT_KEY_FILE"),
             },
+            sentinel: Default::default(),
         };
 
         if expect == "reject" {
@@ -840,5 +1463,360 @@ mod tests {
             .query_async(&mut conn)
             .await
             .expect("DEL 必须成功");
+    }
+
+    fn sentinel_test_config(
+        url: &str,
+        master_name: &str,
+        nodes: &[&str],
+        tls_mode: &str,
+        ca_file: &str,
+    ) -> RedisConfig {
+        RedisConfig {
+            url: url.to_string(),
+            cmd_timeout_secs: 3,
+            tls: crate::config::settings::InfraTlsConfig {
+                mode: tls_mode.to_string(),
+                ca_file: ca_file.to_string(),
+                client_cert_file: String::new(),
+                client_key_file: String::new(),
+            },
+            sentinel: crate::config::settings::RedisSentinelConfig {
+                master_name: master_name.to_string(),
+                nodes: nodes.iter().map(|n| n.to_string()).collect(),
+                username: String::new(),
+                password: String::new(),
+            },
+        }
+    }
+
+    /// b692：Sentinel 配置形态校验必须 fail-closed——半截配置/混用明文与 TLS/缺数据 TLS 均拒绝。
+    #[test]
+    fn redis_sentinel_config_shape_validation_rejects_partial_and_mixed_modes() {
+        let partial_master = sentinel_test_config(
+            "redis://:pass@127.0.0.1:6379/0",
+            "stepby-master",
+            &[],
+            "url",
+            "",
+        );
+        let err = validate_redis_client_config(&partial_master)
+            .expect_err("master_name 单独配置必须拒绝");
+        assert!(err.to_string().contains("nodes 为空"), "{err}");
+
+        let partial_nodes = sentinel_test_config(
+            "redis://:pass@127.0.0.1:6379/0",
+            "",
+            &["redis://127.0.0.1:26379"],
+            "url",
+            "",
+        );
+        let err = validate_redis_client_config(&partial_nodes).expect_err("nodes 单独配置必须拒绝");
+        assert!(err.to_string().contains("master_name 为空"), "{err}");
+
+        let mixed = sentinel_test_config(
+            "redis://:pass@127.0.0.1:6379/0",
+            "stepby-master",
+            &["redis://127.0.0.1:26379", "rediss://127.0.0.1:26380"],
+            "verify_full",
+            "",
+        );
+        let err = validate_redis_client_config(&mixed).expect_err("混用协议必须拒绝");
+        assert!(err.to_string().contains("不能混用"), "{err}");
+
+        let tls_sentinel_plain_data = sentinel_test_config(
+            "redis://:pass@127.0.0.1:6379/0",
+            "stepby-master",
+            &["rediss://127.0.0.1:26379"],
+            "url",
+            "",
+        );
+        let err = validate_redis_client_config(&tls_sentinel_plain_data)
+            .expect_err("Sentinel TLS 而数据明文必须拒绝");
+        assert!(err.to_string().contains("数据连接也必须启用 TLS"), "{err}");
+
+        let valid = sentinel_test_config(
+            "redis://:pass@127.0.0.1:6379/2",
+            " stepby-master ",
+            &["rediss://sentinel-a:26379", "rediss://sentinel-b:26379"],
+            "verify_full",
+            "",
+        );
+        let spec = build_redis_sentinel_spec(&valid).expect("合法 Sentinel 配置应通过");
+        assert_eq!(spec.master_name, "stepby-master");
+        assert_eq!(spec.sentinel_addrs.len(), 2);
+        assert!(spec.sentinels_tls);
+        assert!(spec.data_tls);
+        assert_eq!(spec.data_db, 2);
+        assert_eq!(spec.data_password.as_deref(), Some("pass"));
+        assert!(spec.certs.is_none());
+
+        // Sentinel 模式下不得绕过 Sentinel 直接造单端点客户端（防止旁路旧主节点）。
+        let err = build_redis_client(&valid).expect_err("Sentinel 配置不得直连构造");
+        assert!(
+            err.to_string().contains("Sentinel 模式不能直接构造"),
+            "{err}"
+        );
+    }
+
+    /// b692：Sentinel 发现失败必须归类到稳定诊断码；需刷新判据只对连接/只读类错误放行。
+    #[test]
+    fn redis_sentinel_error_classification_and_refresh_predicate() {
+        let not_found = redis::RedisError::from((
+            redis::ErrorKind::MasterNameNotFoundBySentinel,
+            "master not found",
+        ));
+        assert_eq!(
+            classify_redis_error(&not_found),
+            RedisInitFailureKind::SentinelDiscoveryFailed
+        );
+
+        let readonly = redis::RedisError::from((
+            redis::ErrorKind::Server(redis::ServerErrorKind::ReadOnly),
+            "READONLY You can't write against a read only replica.",
+        ));
+        assert_eq!(readonly.code(), Some("READONLY"));
+        assert!(sentinel_should_refresh(&readonly));
+
+        let io = redis::RedisError::from(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset",
+        ));
+        assert!(sentinel_should_refresh(&io));
+
+        let wrong_type = redis::RedisError::from((
+            redis::ErrorKind::Server(redis::ServerErrorKind::ResponseError),
+            "WRONGTYPE Operation against a key holding the wrong kind of value",
+        ));
+        assert!(!sentinel_should_refresh(&wrong_type));
+    }
+
+    /// b692：真实 Redis Sentinel TLS 故障切换回归（`#[ignore]`，由
+    /// `scripts/redis_sentinel_it_ci.sh` 拉起 1 主 1 从 2 哨兵真实容器驱动）。
+    ///
+    /// 环境变量（测试编排注入，不写入仓库）：
+    /// - `STEPBY_REDIS_SENTINEL_IT_URL`：数据连接串（含认证/DB，Sentinel 模式下 host:port 不参与选址）；
+    /// - `STEPBY_REDIS_SENTINEL_IT_MASTER_NAME`：Sentinel 服务名；
+    /// - `STEPBY_REDIS_SENTINEL_IT_NODES`：逗号分隔的 Sentinel 地址（`rediss://host:port`）；
+    /// - `STEPBY_REDIS_SENTINEL_IT_CA_FILE`：CA PEM 路径；
+    /// - `STEPBY_REDIS_SENTINEL_IT_EXPECT`：`ok`（默认：触发真实 FAILOVER 并验证既有连接透明恢复）
+    ///   或 `reject`（必须 fail-closed 且错误包含 `_EXPECT_REASON`，可选 `_EXPECT_MAX_MS`）。
+    #[tokio::test]
+    #[ignore = "需要真实 Redis Sentinel TLS 集群（见 docs/optimization/admin-console-audit-2026-12-18-b692.md）"]
+    async fn redis_sentinel_it_real_failover() {
+        let env_or_empty = |name: &str| std::env::var(name).unwrap_or_default();
+        let url = env_or_empty("STEPBY_REDIS_SENTINEL_IT_URL");
+        let master_name = env_or_empty("STEPBY_REDIS_SENTINEL_IT_MASTER_NAME");
+        let nodes_raw = env_or_empty("STEPBY_REDIS_SENTINEL_IT_NODES");
+        let nodes: Vec<String> = nodes_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        assert!(
+            !url.is_empty() && !master_name.is_empty() && !nodes.is_empty(),
+            "需设置 STEPBY_REDIS_SENTINEL_IT_URL / _MASTER_NAME / _NODES"
+        );
+        let cfg = sentinel_test_config_fields(
+            url,
+            master_name,
+            nodes,
+            env_or_empty("STEPBY_REDIS_SENTINEL_IT_CA_FILE"),
+        );
+        let expect =
+            std::env::var("STEPBY_REDIS_SENTINEL_IT_EXPECT").unwrap_or_else(|_| "ok".to_string());
+
+        if expect == "reject" {
+            let started = std::time::Instant::now();
+            let result = tokio::time::timeout(Duration::from_secs(8), init_redis(&cfg)).await;
+            let elapsed_ms = started.elapsed().as_millis();
+            let msg = match result {
+                Ok(Err(e)) => e.to_string(),
+                Ok(Ok(_)) => panic!("EXPECT=reject 时必须 fail-closed 返回 Err，实际连接成功"),
+                Err(_) => panic!("EXPECT=reject 时必须在 8s 外层预算内返回 Err，实际超时"),
+            };
+            if let Ok(expected) = std::env::var("STEPBY_REDIS_SENTINEL_IT_EXPECT_REASON") {
+                let expected = expected.trim();
+                assert!(
+                    expected.is_empty() || msg.contains(expected),
+                    "EXPECT=reject 错误分类不符：期望包含 `{expected}`，实际 `{msg}`"
+                );
+            }
+            if let Some(max_ms) = std::env::var("STEPBY_REDIS_SENTINEL_IT_EXPECT_MAX_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u128>().ok())
+            {
+                assert!(
+                    elapsed_ms <= max_ms,
+                    "EXPECT=reject 要求 fail-fast <= {max_ms}ms，实际 {elapsed_ms}ms（msg=`{msg}`）"
+                );
+            }
+            eprintln!("SENTINEL REJECT verified: {msg} ({elapsed_ms}ms)");
+            return;
+        }
+
+        let mut conn = init_redis(&cfg)
+            .await
+            .expect("Sentinel TLS 初始化（发现主节点 + 预检 + PING）必须成功");
+        let pong: String = redis::cmd("PING")
+            .query_async(&mut conn)
+            .await
+            .expect("PING 必须成功");
+        assert_eq!(pong, "PONG");
+        let key_before = format!("stepby:b692:sentinel:{}:before", std::process::id());
+        let _: () = redis::cmd("SET")
+            .arg(&key_before)
+            .arg("before")
+            .query_async(&mut conn)
+            .await
+            .expect("故障切换前 SET 必须成功");
+
+        // 直接连 Sentinel 节点（TLS + CA），读取当前主节点并触发真实 FAILOVER。
+        let ca_bytes = std::fs::read(cfg.tls.ca_file.trim()).expect("必须能读取 Sentinel CA 文件");
+        let sentinel_client = redis::Client::build_with_tls(
+            cfg.sentinel.nodes[0].as_str(),
+            TlsCertificates {
+                client_tls: None,
+                root_cert: Some(ca_bytes),
+            },
+        )
+        .expect("构造 Sentinel TLS 客户端必须成功");
+        let mut sentinel_conn = tokio::time::timeout(
+            Duration::from_secs(5),
+            sentinel_client.get_multiplexed_async_connection(),
+        )
+        .await
+        .expect("Sentinel 建连不得超时")
+        .expect("Sentinel TLS 建连必须成功");
+        let addr_before: (String, String) = redis::cmd("SENTINEL")
+            .arg("get-master-addr-by-name")
+            .arg(&cfg.sentinel.master_name)
+            .query_async(&mut sentinel_conn)
+            .await
+            .expect("读取当前主节点地址必须成功");
+        let old_port: u16 = addr_before.1.parse().expect("主节点端口必须是合法 u16");
+
+        let _: () = tokio::time::timeout(
+            Duration::from_secs(5),
+            redis::cmd("SENTINEL")
+                .arg("FAILOVER")
+                .arg(&cfg.sentinel.master_name)
+                .query_async::<()>(&mut sentinel_conn),
+        )
+        .await
+        .expect("SENTINEL FAILOVER 不得超时")
+        .expect("SENTINEL FAILOVER 必须被接受");
+
+        let mut new_port: Option<u16> = None;
+        for _ in 0..160 {
+            let addr: redis::RedisResult<(String, String)> = redis::cmd("SENTINEL")
+                .arg("get-master-addr-by-name")
+                .arg(&cfg.sentinel.master_name)
+                .query_async(&mut sentinel_conn)
+                .await;
+            if let Ok((_host, port_raw)) = addr
+                && let Ok(port) = port_raw.parse::<u16>()
+                && port != old_port
+            {
+                new_port = Some(port);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let new_port = new_port.expect("Sentinel 必须在 40s 内宣布新的主节点");
+        assert_ne!(new_port, old_port);
+
+        // 等旧主节点被 Sentinel 降级并出现在 replicas 列表（replica-announce-port == old_port），
+        // 确保随后对既有连接写入确实命中旧主的 READONLY 响应，而不是仍写旧主。
+        let old_port_str = old_port.to_string();
+        let mut demoted = false;
+        for _ in 0..160 {
+            let replicas: redis::RedisResult<Vec<std::collections::HashMap<String, String>>> =
+                redis::cmd("SENTINEL")
+                    .arg("replicas")
+                    .arg(&cfg.sentinel.master_name)
+                    .query_async(&mut sentinel_conn)
+                    .await;
+            if let Ok(list) = replicas
+                && list
+                    .iter()
+                    .any(|r| r.get("port").is_some_and(|p| p == &old_port_str))
+            {
+                demoted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(
+            demoted,
+            "旧主节点必须在 40s 内降级为副本并出现在 Sentinel replicas 列表"
+        );
+
+        // 关键断言：持有旧主连接的既有 `RedisConnection` 不重建，写入旧主得到 READONLY 后
+        // 必须自动向 Sentinel 重新解析新主节点并重试成功（对调用方完全透明）。
+        let key_after = format!("stepby:b692:sentinel:{}:after", std::process::id());
+        let set_after: redis::RedisResult<()> = tokio::time::timeout(
+            Duration::from_secs(6),
+            redis::cmd("SET")
+                .arg(&key_after)
+                .arg("after")
+                .query_async::<()>(&mut conn),
+        )
+        .await
+        .expect("故障切换后既有连接 SET 不得超外层预算");
+        set_after.expect("故障切换后既有连接必须自动刷新主节点并写入成功");
+        let got_after: String = redis::cmd("GET")
+            .arg(&key_after)
+            .query_async(&mut conn)
+            .await
+            .expect("故障切换后 GET 必须成功");
+        assert_eq!(got_after, "after");
+
+        let role: Vec<redis::Value> = redis::cmd("ROLE")
+            .query_async(&mut conn)
+            .await
+            .expect("故障切换后 ROLE 必须成功");
+        match role.first() {
+            Some(redis::Value::SimpleString(s)) => assert_eq!(s, "master"),
+            Some(redis::Value::BulkString(bytes)) => {
+                assert_eq!(String::from_utf8_lossy(bytes), "master")
+            }
+            other => panic!("ROLE 首元素应为 master，实际 {other:?}"),
+        }
+
+        let _: redis::RedisResult<i64> = redis::cmd("DEL")
+            .arg(&key_before)
+            .arg(&key_after)
+            .query_async(&mut conn)
+            .await;
+        eprintln!(
+            "SENTINEL FAILOVER verified: old_port={old_port} new_port={new_port} keys_after_failover=ok"
+        );
+    }
+
+    /// 测试专用构造函数（允许任意 Vec<String> Sentinel 节点与 CA 路径）。
+    fn sentinel_test_config_fields(
+        url: String,
+        master_name: String,
+        nodes: Vec<String>,
+        ca_file: String,
+    ) -> RedisConfig {
+        RedisConfig {
+            url,
+            cmd_timeout_secs: 3,
+            tls: crate::config::settings::InfraTlsConfig {
+                mode: "verify_full".to_string(),
+                ca_file,
+                client_cert_file: String::new(),
+                client_key_file: String::new(),
+            },
+            sentinel: crate::config::settings::RedisSentinelConfig {
+                master_name,
+                nodes,
+                username: String::new(),
+                password: String::new(),
+            },
+        }
     }
 }

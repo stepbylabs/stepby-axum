@@ -37,9 +37,9 @@
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use redis::aio::ConnectionManager;
 use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
 
+use crate::db::redis::{RedisClientProvider, RedisConnection};
 use crate::shared_store::{AuthGate, LockHandle, RealtimeSubscription, SharedStore, StoreError};
 
 /// 强退/踢线三键 Lua（原样复制自 `handler/monitor_online_handler.rs:44-49` FORCE_LOGOUT_SCRIPT）
@@ -106,20 +106,21 @@ fn now_secs() -> i64 {
 
 /// redis 档共享态存储（Redis 当期安全 + DB 权威层双写 + 启动回填）
 pub struct RedisStore {
-    /// Redis 连接管理器（内部自动重连；方法内 clone 后使用）
-    conn: ConnectionManager,
+    /// Redis 统一连接句柄（b692：直连 ConnectionManager / Sentinel 动态主节点；方法内 clone 后使用）
+    conn: RedisConnection,
     /// DB 权威层连接（S1 双写 / 启动回填）
     db: DatabaseConnection,
     /// 实时消息总线专用 Redis 客户端（b680；`None` = 未接线，禁用跨实例发布订阅）
     ///
-    /// 必须与 `conn` 从同一份 `[redis]` + `[redis.tls]` 配置构造（TLS 证书材料不能绕过）；
-    /// 订阅不从 `ConnectionManager` 拆连接——Pub/Sub 独占连接，命令与订阅混用会互相阻塞。
-    pubsub_client: Option<redis::Client>,
+    /// 必须与 `conn` 从同一份 `[redis]` + `[redis.tls]`（及 `[redis.sentinel]`）配置构造
+    /// （TLS 证书材料不能绕过）；订阅不从命令连接拆连接——Pub/Sub 独占连接，命令与订阅混用
+    /// 会互相阻塞。b692：改存 `RedisClientProvider`，Sentinel 模式每次重连都解析当前主节点。
+    pubsub_client: Option<RedisClientProvider>,
 }
 
 impl RedisStore {
     /// 构造（local/redis 两档由 initialize 的存储工厂接线）
-    pub fn new(conn: ConnectionManager, db: DatabaseConnection) -> Self {
+    pub fn new(conn: RedisConnection, db: DatabaseConnection) -> Self {
         Self {
             conn,
             db,
@@ -133,7 +134,14 @@ impl RedisStore {
     /// 保留 [`Self::new`] 签名不变：既有测试替身不接总线时 `supports_realtime_bus()`
     /// 为 `false`（单进程语义），业务调用点无需感知。
     pub fn with_pubsub_client(mut self, client: redis::Client) -> Self {
-        self.pubsub_client = Some(client);
+        self.pubsub_client = Some(RedisClientProvider::direct(client));
+        self
+    }
+
+    /// 注入实时消息总线客户端提供器（b692：initialize 与 MQ 发布器共用同一构造路径，
+    /// Sentinel 模式下每次订阅重连都向 Sentinel 解析当前主节点）。
+    pub fn with_pubsub_provider(mut self, provider: RedisClientProvider) -> Self {
+        self.pubsub_client = Some(provider);
         self
     }
 
@@ -753,7 +761,9 @@ impl SharedStore for RedisStore {
         })?;
         let deadline = std::time::Duration::from_secs(crate::db::redis::REDIS_CONN_TIMEOUT_SECS);
         let pubsub = tokio::time::timeout(deadline, async {
-            let mut ps = client
+            // b692：提供器每次调用解析当前主节点（直连模式为固定 Client 克隆）。
+            let resolved = client.client().await.map_err(|e| StoreError::backend(&e))?;
+            let mut ps = resolved
                 .get_async_pubsub()
                 .await
                 .map_err(|e| StoreError::backend(&e))?;

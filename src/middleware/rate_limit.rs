@@ -285,7 +285,7 @@ fn redis_bucket_ttl_ms(config: RateLimitConfig, configured_ttl_secs: u64) -> u64
 /// 返回 `(是否放行, Retry-After 秒数)`。**不吞错**：Redis 命令失败原样返回，
 /// 由调用方 fail-closed 处置（503），绝不在限流器不可用时静默放行。
 pub async fn try_acquire_redis(
-    redis: &mut redis::aio::ConnectionManager,
+    redis: &mut crate::db::redis::RedisConnection,
     key: &str,
     config: RateLimitConfig,
     configured_ttl_secs: u64,

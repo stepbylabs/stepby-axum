@@ -777,7 +777,7 @@ pub struct TestContext {
     pub state: Arc<AppState>,
     /// 测试断言专用的原生 Redis 连接（与 app 共享同一隔离 DB）。
     /// SharedStore 迁移收尾：裸 `redis::cmd` 断言统一取自本字段（redis 档测试语义不变）。
-    pub redis: redis::aio::ConnectionManager,
+    pub redis: crate::db::redis::RedisConnection,
     /// 独占的 Redis DB 槽位（drop 时自动归还，保证并行测试 DB 索引唯一）
     _slot: RedisSlot,
 }
@@ -820,7 +820,7 @@ impl TestContext {
     }
 
     /// 测试专属的 Redis 连接（与 app 共享同一隔离 DB）
-    pub fn redis(&self) -> redis::aio::ConnectionManager {
+    pub fn redis(&self) -> crate::db::redis::RedisConnection {
         self.redis.clone()
     }
 

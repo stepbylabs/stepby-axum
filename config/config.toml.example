@@ -236,6 +236,20 @@ ca_file = ""
 client_cert_file = ""
 client_key_file = ""
 
+[redis.sentinel]
+# b692：Redis Sentinel 多主机发现。缺省空 = 单端点（零行为变更）。
+# 启用：master_name 与 nodes 必须同时非空（任一 Sentinel 字段非空即视为启用，缺项拒绝启动）。
+# - master_name：sentinel monitor <name> ... 中的服务名；
+# - nodes：Sentinel 节点地址列表（redis://host:port 或 rediss://host:port，必须全部同方案且至少一个）；
+# - [redis].url 在 Sentinel 模式下仅提供数据节点认证、DB 号与 TLS 方案（host:port 不参与选址）；
+# - TLS 证书材料与主机名校验仍由 [redis.tls] 统一提供（nodes 用 rediss:// 时数据连接也必须 TLS）。
+# - 可用 REDIS_SENTINEL_MASTER_NAME / REDIS_SENTINEL_NODES（逗号分隔）/ REDIS_SENTINEL_USERNAME /
+#   REDIS_SENTINEL_PASSWORD 环境变量覆盖。
+master_name = ""
+nodes = []
+username = ""
+password = ""
+
 
 [jwt]
 # 生产环境通过环境变量 JWT_SECRET 注入（至少 32 字符）

@@ -70,7 +70,7 @@ pub const DEL_BATCH_SIZE: usize = 500;
 /// let keys = crate::utils::redis::scan_keys(redis, "user_sessions:1:*", 5000).await?;
 /// ```
 pub async fn scan_keys(
-    redis: &mut redis::aio::ConnectionManager,
+    redis: &mut crate::db::redis::RedisConnection,
     pattern: &str,
     max_results: usize,
 ) -> Result<Vec<String>, ServiceError> {
@@ -88,7 +88,7 @@ pub async fn scan_keys(
 /// 约定：调用方必须给出**足够具体**的 pattern（如 `sso:rt:*` / `online:*`），
 /// 禁止 `*`（那会把整库 key 收进内存）；本函数不为内存做上限保护，正确性优先。
 pub async fn scan_keys_all(
-    redis: &mut redis::aio::ConnectionManager,
+    redis: &mut crate::db::redis::RedisConnection,
     pattern: &str,
 ) -> Result<Vec<String>, ServiceError> {
     scan_keys_inner(redis, pattern, None).await
@@ -96,7 +96,7 @@ pub async fn scan_keys_all(
 
 /// SCAN 共用实现：`max_results = None` → 扫到游标归零（不截断）
 async fn scan_keys_inner(
-    redis: &mut redis::aio::ConnectionManager,
+    redis: &mut crate::db::redis::RedisConnection,
     pattern: &str,
     max_results: Option<usize>,
 ) -> Result<Vec<String>, ServiceError> {

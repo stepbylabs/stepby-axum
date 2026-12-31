@@ -1418,7 +1418,7 @@ impl MqConfig {
                 let url = redis.url.trim();
                 if url.is_empty() || url.to_ascii_lowercase().contains("change_me") {
                     anyhow::bail!(
-                        "[mq].provider = \"redis_stream\" 需要显式可用的 [redis].url（不能为空或占位符 CHANGE_ME）"
+                        "[mq].provider = \"redis_stream\" 需要显式可用的 [redis].url（不能为空或占位符 CHANGE_ME；Sentinel 模式下用于认证/DB/TLS 方案）"
                     );
                 }
                 if !(url.starts_with("redis://") || url.starts_with("rediss://")) {
@@ -1426,8 +1426,8 @@ impl MqConfig {
                         "[mq].provider = \"redis_stream\" 要求 [redis].url 以 redis:// 或 rediss:// 开头"
                     );
                 }
-                // 复用 Redis TLS/URL 构造校验（rediss 与 disable 冲突、证书材料等）
-                crate::db::redis::build_redis_client(redis).map_err(|e| {
+                // 复用 Redis TLS/URL/Sentinel 构造校验（rediss 与 disable 冲突、证书材料、Sentinel 形态等）
+                crate::db::redis::validate_redis_client_config(redis).map_err(|e| {
                     anyhow::anyhow!("[mq].provider = \"redis_stream\" 的 Redis 配置非法：{e}")
                 })?;
             }
@@ -5248,6 +5248,69 @@ impl DatabaseConfig {
     }
 }
 
+/// Redis Sentinel 多主机发现配置（b692，`[redis.sentinel]`）。
+///
+/// 启用判据：`master_name` 或 `nodes` 任一非空即视为对 Sentinel 的显式请求
+/// （二者必须同时给出，缺一项启动期 fail-closed，避免"写了一半配置却静默连单机"）。
+/// 数据节点地址完全由 Sentinel 解析（`[redis].url` 仅提供认证、DB 号与 TLS 方案，
+/// 其中的 host:port 不参与数据节点选址）；`nodes` 为 Sentinel 节点地址列表，
+/// 支持 `redis://host:port`（明文）或 `rediss://host:port`（TLS，必须全部同方案），
+/// TLS 证书材料与服务端名校验复用 `[redis.tls]`。
+#[derive(Clone, Default, Deserialize)]
+pub struct RedisSentinelConfig {
+    /// Sentinel 服务名（`sentinel monitor <master_name> ...` 中的名字）。
+    #[serde(default)]
+    pub master_name: String,
+    /// Sentinel 节点地址列表（`redis://` 或 `rediss://`，全部同方案）。
+    #[serde(default)]
+    pub nodes: Vec<String>,
+    /// Sentinel 节点认证用户名（可选；Redis 6+ ACL）。
+    #[serde(default)]
+    pub username: String,
+    /// Sentinel 节点认证口令（可选；Debug 输出脱敏）。
+    #[serde(default)]
+    pub password: String,
+}
+
+impl RedisSentinelConfig {
+    /// 是否显式请求 Sentinel 模式（任一字段非空）。
+    pub fn is_requested(&self) -> bool {
+        !self.master_name.trim().is_empty()
+            || !self.nodes.is_empty()
+            || !self.username.trim().is_empty()
+            || !self.password.is_empty()
+    }
+
+    /// 字段形态校验（不建连）：启用时 `master_name` 与 `nodes` 必须同时非空。
+    pub fn validate_shape(&self) -> anyhow::Result<()> {
+        if !self.is_requested() {
+            return Ok(());
+        }
+        if self.master_name.trim().is_empty() {
+            anyhow::bail!(
+                "[redis.sentinel] 已配置但 master_name 为空（必须同时配置 master_name 与 nodes）"
+            );
+        }
+        if self.nodes.is_empty() {
+            anyhow::bail!(
+                "[redis.sentinel] 已配置但 nodes 为空（必须同时配置 master_name 与 nodes）"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for RedisSentinelConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedisSentinelConfig")
+            .field("master_name", &self.master_name)
+            .field("nodes", &self.nodes.len())
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
 #[derive(Clone, Deserialize)]
 pub struct RedisConfig {
     pub url: String,
@@ -5262,6 +5325,16 @@ pub struct RedisConfig {
     /// `verify_full` 强制 TLS（`redis://` 自动升级为 `rediss://`）；`disable` 明确禁用 TLS。
     #[serde(default)]
     pub tls: InfraTlsConfig,
+    /// Redis Sentinel 多主机发现（b692，`[redis.sentinel]`）；缺省空 = 单端点（零行为变更）。
+    #[serde(default)]
+    pub sentinel: RedisSentinelConfig,
+}
+
+impl RedisConfig {
+    /// 是否启用 Sentinel 模式（任一 Sentinel 字段非空）。
+    pub fn sentinel_requested(&self) -> bool {
+        self.sentinel.is_requested()
+    }
 }
 
 fn default_redis_cmd_timeout_secs() -> u64 {
@@ -5273,7 +5346,9 @@ impl fmt::Debug for RedisConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RedisConfig")
             .field("url", &"<redacted>")
+            .field("cmd_timeout_secs", &self.cmd_timeout_secs)
             .field("tls", &self.tls)
+            .field("sentinel", &self.sentinel)
             .finish()
     }
 }
@@ -6276,6 +6351,24 @@ impl Settings {
         if let Some(v) = env_non_empty("REDIS_TLS_CLIENT_KEY_FILE") {
             self.redis.tls.client_key_file = v;
         }
+        // b692：Sentinel 多主机发现（REDIS_SENTINEL_NODES 为逗号分隔的 Sentinel 地址）。
+        if let Some(v) = env_non_empty("REDIS_SENTINEL_MASTER_NAME") {
+            self.redis.sentinel.master_name = v;
+        }
+        if let Some(v) = env_non_empty("REDIS_SENTINEL_NODES") {
+            self.redis.sentinel.nodes = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(v) = env_non_empty("REDIS_SENTINEL_USERNAME") {
+            self.redis.sentinel.username = v;
+        }
+        if let Some(v) = env_non_empty("REDIS_SENTINEL_PASSWORD") {
+            self.redis.sentinel.password = v;
+        }
         if let Some(v) = env_non_empty("EGRESS_TLS_MODE") {
             self.egress_tls.mode = v;
         }
@@ -6598,6 +6691,7 @@ impl Settings {
                 url: redis_url,
                 cmd_timeout_secs: 3,
                 tls: InfraTlsConfig::default(),
+                sentinel: RedisSentinelConfig::default(),
             },
             jwt: JwtConfig {
                 secret: jwt_secret,
@@ -7598,6 +7692,7 @@ template_code = "alertmanager_recovered"
                 url: "redis://localhost:6379".to_string(),
                 cmd_timeout_secs: 3,
                 tls: InfraTlsConfig::default(),
+                sentinel: RedisSentinelConfig::default(),
             },
             jwt: JwtConfig {
                 secret: "placeholder-strong-secret-0123456789abcdef".to_string(),
@@ -8288,6 +8383,7 @@ template_code = "alertmanager_recovered"
                 url: "redis://:redispass@host:6379".to_string(),
                 cmd_timeout_secs: 3,
                 tls: InfraTlsConfig::default(),
+                sentinel: RedisSentinelConfig::default(),
             },
             jwt: JwtConfig {
                 secret: "a-very-long-jwt-secret-key-for-testing-32+chars".to_string(),
@@ -8547,6 +8643,7 @@ template_code = "alertmanager_recovered"
             url: "redis://:mypassword@localhost:6379/0".to_string(),
             cmd_timeout_secs: 3,
             tls: InfraTlsConfig::default(),
+            sentinel: RedisSentinelConfig::default(),
         };
         let debug_str = format!("{:?}", redis_config);
         assert!(

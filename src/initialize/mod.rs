@@ -670,7 +670,7 @@ impl AppInitializer {
             );
         }
         // Redis 档保留一条原生连接仅供 rate_limit 的 Lua 令牌桶使用（与 local 档互斥，None = fail-closed）
-        let mut redis_conn: Option<redis::aio::ConnectionManager> = None;
+        let mut redis_conn: Option<crate::db::redis::RedisConnection> = None;
         // 批三十八：命令超时配置化——启动期一次性注入（默认 3 = R8-CONC-013 原常量）。
         // 注入必须在 match 之前：auth 闸门超时包装器在 local 档同样生效（LocalStore 的
         // auth_gate_check 也被同一 timeout 包裹，批三十八实证 local 档超时源自 SQLite 负载尖峰）。
@@ -680,9 +680,11 @@ impl AppInitializer {
                 let conn = db::init_redis(&settings.redis).await?;
                 // b680：跨实例 WS 推送需要独立 Pub/Sub 客户端（与命令连接同一份
                 // [redis]/[redis.tls] 配置，不能让 TLS 证书材料在订阅侧绕过）。
-                let pubsub_client = db::redis::build_redis_client(&settings.redis)?;
+                // b692：统一走 RedisClientProvider——Sentinel 模式下每次订阅重连都重新向
+                // Sentinel 解析当前主节点，不会在故障切换后仍连旧主节点。
+                let pubsub_provider = db::redis::build_redis_client_provider(&settings.redis)?;
                 let rs = crate::shared_store::RedisStore::new(conn.clone(), db.clone())
-                    .with_pubsub_client(pubsub_client);
+                    .with_pubsub_provider(pubsub_provider);
                 redis_conn = Some(conn);
                 // 启动期幂等回填：DB 吊销权威层（sys_token_revocation）→ Redis（档位切换无缝）
                 rs.bootstrap_from_db(&db).await;

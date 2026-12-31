@@ -383,7 +383,7 @@ pub struct AppState {
     /// 仅供 `[rate_limit].mode = "redis"` 的 Lua 令牌桶使用的原生 Redis 连接。
     /// 该模式与 local 档互斥：local 档（或 Redis 未初始化）时为 None，
     /// 中间件对此 fail-closed（与 Redis 命令失败同口径返回 503）。
-    pub redis_conn: Option<redis::aio::ConnectionManager>,
+    pub redis_conn: Option<crate::db::redis::RedisConnection>,
     /// 全局配置
     pub config: Arc<Settings>,
     /// 用户模块 Service
@@ -585,7 +585,7 @@ impl AppState {
     pub fn new(
         db: DatabaseConnection,
         store: Arc<dyn crate::shared_store::SharedStore>,
-        redis_conn: Option<redis::aio::ConnectionManager>,
+        redis_conn: Option<crate::db::redis::RedisConnection>,
         config: Arc<Settings>,
         job_scheduler: Arc<JobScheduler>,
         ip_locator: Arc<IpLocator>,
@@ -614,7 +614,7 @@ impl AppState {
     pub fn new_with_ws_hub(
         db: DatabaseConnection,
         store: Arc<dyn crate::shared_store::SharedStore>,
-        redis_conn: Option<redis::aio::ConnectionManager>,
+        redis_conn: Option<crate::db::redis::RedisConnection>,
         config: Arc<Settings>,
         job_scheduler: Arc<JobScheduler>,
         ip_locator: Arc<IpLocator>,
