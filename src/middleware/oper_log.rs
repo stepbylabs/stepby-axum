@@ -1282,6 +1282,9 @@ const MODULE_PREFIXES: &[(&str, &str)] = &[
     ("/ai/", "module.ai"),
     ("/monitor/webHook", "module.webHook"),
     ("/monitor/alert", "module.alert"),
+    // b694：MQ outbox 管理面（b684 新增写端点 /monitor/mq/outbox/replay）此前落
+    // module.other；MQ 为独立运维面，登记 module.mq（i18n 与前端字典同步）。
+    ("/monitor/mq", "module.mq"),
     ("/monitor/frontendError", "module.frontendError"),
     ("/monitor/error-log", "module.observability"),
     ("/monitor/slow-sql", "module.observability"),

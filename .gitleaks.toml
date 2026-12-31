@@ -16,6 +16,26 @@ regexes = [
   '''placeholder-strong-secret-''',
   '''attacker-key-0123456789''',
   '''a-valid-strong-jwt-secret-key-''',
+  # b694：CI Security Scan 全历史实跑暴露的 16 处测试夹具占位值（逐条核对为假数据，
+  # 零真实凭据）。regexTarget="match" 的目标是"赋值上下文片段"（如
+  # `cfg.kafka.sasl_password = "..."`），故按**完整测试字面量值**匹配；截断 JWT 用
+  # 带闭合引号的上下文锚定，不会放行真实（更长的）JWT。
+  '''secret-tail-1234567890''',
+  '''b672-siem-test-strong-jwt-secret-0123456789abcdef''',
+  '''b667-probe-jwt-secret-0123456789abcdef''',
+  '''k[12]-strong-0123456789abcdef-012345''',
+  '''eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.abcdefghijk''',
+  '''0123456789abcdef0123456789abcdef''',
+  '''s3-plain-secret''',
+  '''ak0123456789abcdef''',
+  '''9f3a7c1e5b8d2046af9c2e7d581b3c40''',
+  '''c1e5b8d2046af9c2e7d581b3c409f3a7''',
+  '''sk-abcdef123456''',
+  # egress_audit.rs 测试中的截断 JWT 头（要求紧随闭合引号，真实 JWT 不会命中）
+  '''accessToken":\s*"eyJhbGciOiJIUzI1"''',
+  # integration_tests/siem.rs 与 service/mailer_service.rs 共用的自签测试私钥体首行
+  # （仅测试夹具；该私钥未用于任何生产 TLS/SMTP 端点）
+  '''MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCr3GEMfSiMWCHQ''',
 ]
 paths = [
   # testing-guide.md curl 命令行示例（localhost，无凭据）

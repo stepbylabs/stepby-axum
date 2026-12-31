@@ -252,6 +252,7 @@ pub const MODULE_TITLES: &[(&str, &str, &str)] = &[
     ("module.recording", "操作录制", "Op Recording"),
     ("module.httpDebug", "HTTP 调试", "HTTP Debug"),
     ("module.sso", "SSO 协议端点", "SSO Endpoints"),
+    ("module.mq", "消息队列", "Message Queue"),
     ("module.other", "其他", "Other"),
 ];
 

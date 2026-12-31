@@ -285,6 +285,22 @@ mod text_length_unit_guard_lock {
             Unit::Bytes,
             "下载分享 id 仅含 ASCII（字母数字），64 字节上限（字节 == 字符）",
         ),
+        // b694：MQ Kafka SASL 凭据配置校验（b689 新增，漏登记）。authcid / password
+        // 是 SASL 线协议字段，上限按 UTF-8 字节计（与 broker 侧长度口径一致）。
+        (
+            "src/config/settings.rs",
+            "username",
+            1,
+            Unit::Bytes,
+            "Kafka SASL authcid 按 UTF-8 字节上线，256 字节上限防止超长认证字段",
+        ),
+        (
+            "src/config/settings.rs",
+            "sasl_password",
+            1,
+            Unit::Bytes,
+            "Kafka SASL password 按 UTF-8 字节上线，4096 字节封顶防超长凭据",
+        ),
     ];
 
     fn is_text_receiver(recv: &str) -> bool {

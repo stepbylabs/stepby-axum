@@ -147,6 +147,9 @@ mod json_id_list_cap_guard_lock {
             "SavedFilterScheme",
             "shared_user_ids",
         ),
+        // b694：MQ 死信人工重放请求体（b684 新增漏登记）。上限双保险：handler 的
+        // garde(length(min=1,max=100)) + 服务层 ensure_id_list_len / MQ_OUTBOX_MAX_REPLAY_BATCH。
+        ("src/handler/monitor_mq_handler.rs", "MqReplayBody", "ids"),
     ];
 
     /// 登记表②：消费入口必须自带上限判据 = `(文件, 函数签名片段, 判据字面, 期望次数)`
@@ -242,6 +245,19 @@ mod json_id_list_cap_guard_lock {
             "src/config/settings.rs",
             "pub fn resolved(",
             "SIEM_MAX_TENANT_FILTER_IDS",
+            2,
+        ),
+        // b694：MQ 重放 ids 上限（b684 新增入口漏登记）——服务层通用上限 + 业务批量上限。
+        (
+            "src/service/mq_admin_service.rs",
+            "pub async fn replay_outbox(",
+            "ensure_id_list_len(",
+            1,
+        ),
+        (
+            "src/service/mq_admin_service.rs",
+            "pub async fn replay_outbox(",
+            "MQ_OUTBOX_MAX_REPLAY_BATCH",
             2,
         ),
     ];

@@ -1416,7 +1416,7 @@ impl SysAlertService {
                     AlertMetric::MqPending => c.pending as f64,
                     AlertMetric::MqDead => c.dead as f64,
                     AlertMetric::MqOldestPendingAgeSeconds => c.oldest_pending_age_seconds as f64,
-                    _ => unreachable!(),
+                    other => unreachable!("MQ 告警指标分支出现意外值: {other:?}"),
                 })
             }
         }

@@ -18,22 +18,23 @@ use tower::ServiceExt;
 
 use super::TestContext;
 
-/// 取得配置里被允许的来源（预检必须命中 `AllowOrigin::list` 才算数）。
-fn allowed_origin(ctx: &TestContext) -> String {
-    ctx.state
-        .config
-        .server
-        .cors_origins
-        .first()
-        .cloned()
-        .expect("config.toml 的 [server].cors_origins 至少配置一个来源（集成测试前提）")
+/// 测试专属允许来源：**不读部署态 `config.toml`**（b694：CI fresh checkout 没有
+/// 被 gitignore 的 config/config.toml ⇒ `cors_origins` 为空，用例在
+/// `allowed_origin().expect(...)` 处必红）。实例级注入与部署配置解耦。
+const TEST_CORS_ORIGIN: &str = "https://spa.cors-test.example";
+
+async fn cors_ctx() -> TestContext {
+    TestContext::new_with(&[], |s| {
+        s.server.cors_origins = vec![TEST_CORS_ORIGIN.to_string()];
+    })
+    .await
 }
 
 /// 预检：前端发送的自定义请求头必须全部在 `access-control-allow-headers` 里。
 #[tokio::test]
 async fn preflight_allows_every_custom_request_header_the_spa_sends() {
-    let ctx = TestContext::new().await;
-    let origin = allowed_origin(&ctx);
+    let ctx = cors_ctx().await;
+    let origin = TEST_CORS_ORIGIN.to_string();
 
     let req = Request::builder()
         .method(Method::OPTIONS)
@@ -74,8 +75,8 @@ async fn preflight_allows_every_custom_request_header_the_spa_sends() {
 /// 普通请求：前端读取的自定义响应头必须全部出现在 `access-control-expose-headers`。
 #[tokio::test]
 async fn responses_expose_every_custom_header_the_spa_reads() {
-    let ctx = TestContext::new().await;
-    let origin = allowed_origin(&ctx);
+    let ctx = cors_ctx().await;
+    let origin = TEST_CORS_ORIGIN.to_string();
 
     let req = Request::builder()
         .uri("/health")

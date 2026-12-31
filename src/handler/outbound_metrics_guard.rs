@@ -236,13 +236,31 @@ mod outbound_metrics_guard_lock {
         s.split_whitespace().collect::<Vec<_>>().join("")
     }
 
+    /// 子串命中要求左侧是**标识符边界**：`ClusterClient::builder(` 不是
+    /// `Client::builder(`（b694：b693 的 Redis Cluster 构造点 `ClusterClient::builder(`
+    /// 被裸子串匹配误判为未登记的 reqwest 出站构造点 ⇒ 真机 CI 红）。
+    fn contains_call_at_ident_boundary(line: &str, needle: &str) -> bool {
+        let mut from = 0usize;
+        while let Some(pos) = line[from..].find(needle) {
+            let at = from + pos;
+            let prev = line[..at].chars().last();
+            let is_ident_char = prev.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            if !is_ident_char {
+                return true;
+            }
+            from = at + 1;
+        }
+        false
+    }
+
     fn is_construction(line: &str) -> bool {
         // 覆盖 `reqwest::Client::builder()`、`reqwest::Client::new()`，以及
-        // `use reqwest::Client;` 之后的 `Client::builder()` 简写形态
-        line.contains("reqwest::Client::builder(")
-            || line.contains("reqwest::Client::new(")
-            || line.contains("Client::builder(")
-            || line.contains("Client::new(")
+        // `use reqwest::Client;` 之后的 `Client::builder()` 简写形态；
+        // 简写形态必须按标识符边界匹配（防 `ClusterClient::builder(` 之类误报）。
+        contains_call_at_ident_boundary(line, "reqwest::Client::builder(")
+            || contains_call_at_ident_boundary(line, "reqwest::Client::new(")
+            || contains_call_at_ident_boundary(line, "Client::builder(")
+            || contains_call_at_ident_boundary(line, "Client::new(")
             // b144：出站构造收口进 `common::outbound_client` 之后，**裸构造在消费者侧一个都不剩**。
             // 若仍只认裸形状，本锁会在"全部改走唯一通道"的那一刻把采集面清空 ⇒ 从此对新增出站面
             // 全盲且照常绿（AGENTS ⑩ 推论"扫描器的目标面必须跟着迁移面走"）。通道的三个入口
@@ -250,9 +268,9 @@ mod outbound_metrics_guard_lock {
             // 它必须说明结局由谁记，与裸构造同一条纪律。
             // 只认**限定形态**：通道内部 `build`/`build_delivery_client` 裸调 `build_with(`
             // 属同一条已登记的构造链，不是新的出站面。
-            || line.contains("outbound_client::build(")
-            || line.contains("outbound_client::build_with(")
-            || line.contains("outbound_client::build_delivery_client(")
+            || contains_call_at_ident_boundary(line, "outbound_client::build(")
+            || contains_call_at_ident_boundary(line, "outbound_client::build_with(")
+            || contains_call_at_ident_boundary(line, "outbound_client::build_delivery_client(")
     }
 
     /// 一行是否是**函数头**（`fn` 之前只允许可见性与限定词，否则是类型标注之类的 `fn` 出现）
@@ -593,5 +611,25 @@ async fn send() {
             }
         }
         assert!(missing.is_empty(), "登记表引用了不存在的文件：{missing:?}");
+    }
+
+    /// b694 控制组：`ClusterClient::builder(` 不是 reqwest 的 `Client::builder(`；
+    /// 真出站构造（带边界或限定路径）仍必须被识别。
+    #[test]
+    fn client_short_form_requires_identifier_boundary() {
+        assert!(
+            !is_construction("let mut builder = ClusterClient::builder(initial_nodes)"),
+            "ClusterClient::builder 不得误判为 reqwest::Client 构造点"
+        );
+        assert!(
+            !is_construction("let c = MyClient::new();"),
+            "MyClient::new 不得误判为 Client::new"
+        );
+        assert!(is_construction("let c = Client::builder();"));
+        assert!(is_construction("let c = reqwest::Client::new();"));
+        assert!(is_construction("let c = Client::new();"));
+        assert!(is_construction(
+            "let c = common::outbound_client::build_with(\"x\", |b| b);"
+        ));
     }
 }

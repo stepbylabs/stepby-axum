@@ -87,10 +87,17 @@ pub fn contains_abs_path(text: &str) -> bool {
 
 /// 只取路径的**最后一段**（文件名/目录名），用于"日志里要看得见是哪个文件，
 /// 但不能把部署目录交出去"的场合（C.9：源头只报 `file_name()`）。
+///
+/// b694：按**两种分隔符**切分，不依赖 `std::path::Path::file_name()` 的宿主平台语义。
+/// 该函数会在 Linux 上处理 Windows 形态的路径（日志/配置/测试夹具里的 `D:\a\b\x.bin`），
+/// 而 Linux 的 `Path` 不把 `\` 当分隔符 ⇒ 旧实现把整条带盘符路径原样返回（脱敏泄漏 +
+/// 跨平台单测红）。与 [`file_name_only`] 同口径，`.`/`..`/空路径回退 `<unknown>`。
 pub fn file_name_of(path: &std::path::Path) -> String {
-    path.file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "<unknown>".to_string())
+    let raw = path.to_string_lossy();
+    match raw.rsplit(['/', '\\']).find(|seg| !seg.is_empty()) {
+        Some(seg) if seg != "." && seg != ".." => seg.to_string(),
+        _ => "<unknown>".to_string(),
+    }
 }
 
 /// 把**文件系统路径字符串**折叠成只有文件名（`D:\a\b\x.db` → `x.db`；`/srv/db/x.db` → `x.db`）。

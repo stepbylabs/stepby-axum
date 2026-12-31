@@ -1186,6 +1186,17 @@ enum RedisConnectionKind {
     Cluster(ClusterConnection),
 }
 
+/// 只打印拓扑档位，不暴露连接地址/凭据（panic 归因与日志脱敏同口径）。
+impl std::fmt::Debug for RedisConnectionKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Direct(_) => "Direct",
+            Self::Sentinel(_) => "Sentinel",
+            Self::Cluster(_) => "Cluster",
+        })
+    }
+}
+
 impl RedisConnection {
     fn direct(conn: ConnectionManager) -> Self {
         Self {
@@ -1234,8 +1245,9 @@ impl RedisConnection {
         pattern: &str,
         max_results: Option<usize>,
     ) -> redis::RedisResult<Vec<String>> {
-        let RedisConnectionKind::Cluster(cluster) = &self.kind else {
-            unreachable!("cluster_scan_inner 仅在 Cluster 连接上调用");
+        let cluster = match &self.kind {
+            RedisConnectionKind::Cluster(cluster) => cluster,
+            other => unreachable!("仅 Cluster 连接可扫描，实际: {other:?}"),
         };
         let mut conn = cluster.clone();
         let slots_raw: redis::Value = crate::utils::redis::cmd_timeout(

@@ -596,6 +596,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261225_000001_msg_send_log_read_time::Migration),
             Box::new(m20261230_000001_event_outbox::Migration),
             Box::new(m20261230_000002_mq_menu::Migration),
+            Box::new(m20270101_000001_platform_only_mq::Migration),
         ]
     }
 }

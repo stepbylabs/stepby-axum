@@ -1895,9 +1895,10 @@ mod tests {
         // 批 478：新增 `system:uploadConfig:`（4103 三端点 handler 恒平台门控，perms 漏登记
         // ⇒ 租户可见的假入口）⇒ 最新全量迁移推进到
         // `m20261205_000001_platform_only_upload_config`（16 项）。
-        const LATEST_SRC: &str = include_str!(
-            "../../migration/src/migrations/m20261205_000001_platform_only_upload_config.rs"
-        );
+        // b684/b694：新增 `monitor:mq:`（MQ outbox 管理面平台专属）⇒ 最新全量迁移推进到
+        // `m20270101_000001_platform_only_mq`（19 项；b684 漏开迁移，b694 CI 首跑补迁）。
+        const LATEST_SRC: &str =
+            include_str!("../../migration/src/migrations/m20270101_000001_platform_only_mq.rs");
         // 历史迁移（其项必须仍在常量中，防"常量删了但迁移还留着"的漂移）
         const M000001_SRC: &str =
             include_str!("../../migration/src/migrations/m20261008_000001_log_archive_anchor.rs");
@@ -1919,7 +1920,7 @@ mod tests {
             assert!(
                 LATEST_SRC.contains(p),
                 "平台专属前缀 `{p}` 未出现在最新迁移清单（LATEST_SRC = \
-                 m20261026_000003_platform_only_menu_manage）—— 新增前缀必须同步开一个携带\
+                 m20270101_000001_platform_only_mq）—— 新增前缀必须同步开一个携带\
                  完整清单的新迁移并把 LATEST_SRC 推进过去，否则走迁移的新库不会剔除\
                  对应菜单（假入口）"
             );
