@@ -62,19 +62,37 @@ jobs:
           ref: main
           path: stepby-vue
 
+      # b694（E1 远端 CI 首跑实证）：standalone axum 单测里还有两条跨仓契约读取父仓根目录：
+      # `common::tenant::tests::matrix_matches_ledger_doc` 读 `../docs/optimization/tier2-filter-matrix-2026-09-25.md`，
+      # `service::sys_task_service::tests::stale_line_matches_the_audit_horizon` 读
+      # `../scripts/db_state_audit.py`。独立 checkout 时父目录没有这两个文件 ⇒ 两测在 fresh runner 上
+      # 恒 panic。这里检出 stepby 根仓作为唯一事实源，并软链到父目录（与本地根仓嵌套布局同一份文件，
+      # 不复制、不引入第二份可漂移副本）。
+      - name: Checkout stepby root (cross-repo docs/scripts contracts)
+        uses: actions/checkout@v4
+        with:
+          repository: stepbylabs/stepby
+          ref: main
+          path: stepby-root
+
       # b694（E1 远端 CI 首跑实证）：cargo test 里的跨仓镜像守卫按
       # `CARGO_MANIFEST_DIR/../../stepby-vue`（= $GITHUB_WORKSPACE/../stepby-vue）读前端源码
       # （governance/src/lib.rs::side_theme_domain_matches_frontend_mirror 读
       # src/utils/sideTheme.ts 与 src/settings.ts 等），而 checkout 落点是
       # $GITHUB_WORKSPACE/stepby-vue ⇒ fresh runner 上两者不是同一目录，单测恒红。
-      # 建同级软链让 `../stepby-vue`、`../../stepby-vue` 与 TS_RS 导出目标指向同一工作区。
-      - name: Link sibling stepby-vue (cross-repo mirror guards)
+      # 建同级软链让 `../stepby-vue`、`../../stepby-vue`、TS_RS 导出目标、
+      # `../docs` 与 `../scripts` 都指向同一工作区。
+      - name: Link sibling stepby-vue and root contracts (cross-repo mirror guards)
         run: |
           set -euo pipefail
           ln -sfn "$GITHUB_WORKSPACE/stepby-vue" "$GITHUB_WORKSPACE/../stepby-vue"
           test -d "$GITHUB_WORKSPACE/../stepby-vue"
           test -f "$GITHUB_WORKSPACE/../stepby-vue/src/utils/sideTheme.ts"
           test -f "$GITHUB_WORKSPACE/../stepby-vue/src/settings.ts"
+          ln -sfn "$GITHUB_WORKSPACE/stepby-root/docs" "$GITHUB_WORKSPACE/../docs"
+          ln -sfn "$GITHUB_WORKSPACE/stepby-root/scripts" "$GITHUB_WORKSPACE/../scripts"
+          test -f "$GITHUB_WORKSPACE/../docs/optimization/tier2-filter-matrix-2026-09-25.md"
+          test -f "$GITHUB_WORKSPACE/../scripts/db_state_audit.py"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
