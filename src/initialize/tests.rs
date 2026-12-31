@@ -801,6 +801,17 @@ mod data_migration_fallback_lock_tests {
             "m20261205_000001_platform_only_upload_config",
             "ensure_tenant_role_menu_governance",
         ),
+        (
+            // b694：`monitor:mq:` 纳入平台专属前缀后补开的完整清单迁移（19 项）。
+            // 与 m20261205 同款：存量库不跑 Migrator::up，启动兜底复用既有的
+            // `ensure_tenant_role_menu_governance`（以 PLATFORM_ONLY_PERM_PREFIXES
+            // 为唯一事实源做能力位感知回收，新增前缀自动覆盖、天然幂等），
+            // 不再另写第二份清理语句（AGENTS ㉘）。
+            // 注：initialize::mod.rs 的 run() 里已存在该治理调用，且受不变式约束
+            // 必须排在所有发菜单的 ensure_* 兜底之后（governance_runs_after_all_menu_granting_fallbacks）。
+            "m20270101_000001_platform_only_mq",
+            "ensure_tenant_role_menu_governance",
+        ),
     ];
 
     /// 取"非 `down()` 部分"：到 `async fn down(` 为止（找不到就整篇）。
