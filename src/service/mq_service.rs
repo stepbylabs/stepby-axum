@@ -163,12 +163,15 @@ pub trait MessageQueuePublisher: Send + Sync {
 
 /// Redis Stream 真实驱动：`XADD <stream> MAXLEN ~ <max_len> * ...`
 ///
-/// b692：连接构造统一走 `RedisClientProvider`（与 `initialize`/Pub/Sub 同一份
-/// `[redis]`/`[redis.tls]`/`[redis.sentinel]` 拓扑）；Sentinel 模式下缓存当前主节点
-/// 客户端，发布遇到连接错误或 READONLY 时清缓存、重新向 Sentinel 解析主节点并重试一次。
+/// b692/b693：连接构造统一走 `RedisClientProvider`（与 `initialize`/Pub/Sub 同一份
+/// `[redis]`/`[redis.tls]`/`[redis.sentinel]`/`[redis.cluster]` 拓扑）；Sentinel 模式下
+/// 缓存当前主节点客户端，发布遇到连接错误或 READONLY 时清缓存、重新向 Sentinel 解析
+/// 主节点并重试一次；Cluster 模式经 `ClusterConnection` 按槽路由 XADD（拓扑/重定向由
+/// 集群连接自动处理），失败清缓存重建并重试一次。
 pub struct RedisStreamPublisher {
     client_provider: crate::db::redis::RedisClientProvider,
     cached_client: tokio::sync::RwLock<Option<redis::Client>>,
+    cached_cluster: tokio::sync::RwLock<Option<redis::cluster_async::ClusterConnection>>,
     stream: String,
     max_len: u64,
 }
@@ -180,38 +183,20 @@ impl RedisStreamPublisher {
         Ok(Self {
             client_provider,
             cached_client: tokio::sync::RwLock::new(None),
+            cached_cluster: tokio::sync::RwLock::new(None),
             stream: cfg.redis_stream_key(),
             max_len: cfg.redis_stream.max_len,
         })
     }
 
-    async fn resolve_client(&self) -> Result<redis::Client, String> {
-        if let Some(client) = self.cached_client.read().await.clone() {
-            return Ok(client);
-        }
-        let discovered = self
-            .client_provider
-            .client()
-            .await
-            .map_err(|e| format!("redis_discovery_failed: {e}"))?;
-        *self.cached_client.write().await = Some(discovered.clone());
-        Ok(discovered)
-    }
-
-    async fn publish_once(
+    fn build_xadd_cmd(
         &self,
-        client: &redis::Client,
         topic: &str,
         event_id: &str,
         tenant_id: i64,
         event_type: &str,
         message: &str,
-    ) -> Result<(), String> {
-        let mut conn =
-            tokio::time::timeout(MQ_REDIS_TIMEOUT, client.get_multiplexed_async_connection())
-                .await
-                .map_err(|_| "redis_connect_timeout".to_string())?
-                .map_err(|e| format!("redis_connect_failed: {e}"))?;
+    ) -> redis::Cmd {
         let mut cmd = redis::cmd("XADD");
         cmd.arg(&self.stream)
             .arg("MAXLEN")
@@ -228,6 +213,70 @@ impl RedisStreamPublisher {
             .arg(topic)
             .arg("message")
             .arg(message);
+        cmd
+    }
+
+    async fn resolve_client(&self) -> Result<redis::Client, String> {
+        if let Some(client) = self.cached_client.read().await.clone() {
+            return Ok(client);
+        }
+        let discovered = self
+            .client_provider
+            .client()
+            .await
+            .map_err(|e| format!("redis_discovery_failed: {e}"))?;
+        *self.cached_client.write().await = Some(discovered.clone());
+        Ok(discovered)
+    }
+
+    async fn resolve_cluster_connection(
+        &self,
+    ) -> Result<redis::cluster_async::ClusterConnection, String> {
+        if let Some(conn) = self.cached_cluster.read().await.clone() {
+            return Ok(conn);
+        }
+        let discovered =
+            tokio::time::timeout(MQ_REDIS_TIMEOUT, self.client_provider.cluster_connection())
+                .await
+                .map_err(|_| "redis_connect_timeout".to_string())?
+                .map_err(|e| format!("redis_connect_failed: {e}"))?;
+        *self.cached_cluster.write().await = Some(discovered.clone());
+        Ok(discovered)
+    }
+
+    async fn publish_once_cluster(
+        &self,
+        cluster: &redis::cluster_async::ClusterConnection,
+        topic: &str,
+        event_id: &str,
+        tenant_id: i64,
+        event_type: &str,
+        message: &str,
+    ) -> Result<(), String> {
+        let mut conn = cluster.clone();
+        let cmd = self.build_xadd_cmd(topic, event_id, tenant_id, event_type, message);
+        tokio::time::timeout(MQ_REDIS_TIMEOUT, cmd.query_async::<String>(&mut conn))
+            .await
+            .map_err(|_| "redis_xadd_timeout".to_string())?
+            .map_err(|e| format!("redis_xadd_failed: {e}"))?;
+        Ok(())
+    }
+
+    async fn publish_once(
+        &self,
+        client: &redis::Client,
+        topic: &str,
+        event_id: &str,
+        tenant_id: i64,
+        event_type: &str,
+        message: &str,
+    ) -> Result<(), String> {
+        let mut conn =
+            tokio::time::timeout(MQ_REDIS_TIMEOUT, client.get_multiplexed_async_connection())
+                .await
+                .map_err(|_| "redis_connect_timeout".to_string())?
+                .map_err(|e| format!("redis_connect_failed: {e}"))?;
+        let cmd = self.build_xadd_cmd(topic, event_id, tenant_id, event_type, message);
         tokio::time::timeout(MQ_REDIS_TIMEOUT, cmd.query_async::<String>(&mut conn))
             .await
             .map_err(|_| "redis_xadd_timeout".to_string())?
@@ -250,6 +299,27 @@ impl MessageQueuePublisher for RedisStreamPublisher {
         event_type: &str,
         message: &str,
     ) -> Result<(), String> {
+        if self.client_provider.is_cluster() {
+            let mut last_err = String::new();
+            for attempt in 0..2u8 {
+                let cluster = self.resolve_cluster_connection().await?;
+                match self
+                    .publish_once_cluster(&cluster, topic, event_id, tenant_id, event_type, message)
+                    .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        last_err = err;
+                        // 清缓存：拓扑变化/节点切换后重新向种子节点建立集群连接。
+                        *self.cached_cluster.write().await = None;
+                        if attempt + 1 >= 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+            return Err(last_err);
+        }
         let sentinel = self.client_provider.is_sentinel();
         let max_attempts = if sentinel { 2 } else { 1 };
         let mut last_err = String::new();
@@ -881,6 +951,7 @@ mod tests {
             cmd_timeout_secs: 3,
             tls: Default::default(),
             sentinel: Default::default(),
+            cluster: Default::default(),
         }
     }
 

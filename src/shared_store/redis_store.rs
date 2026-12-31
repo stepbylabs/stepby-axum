@@ -728,11 +728,15 @@ impl SharedStore for RedisStore {
     /// 运行摘要：INFO 原文（`/metrics` 消费端自行解析）
     async fn info_summary(&self) -> Result<String, StoreError> {
         let mut redis = self.conn.clone();
-        let info: String =
+        let raw: redis::Value =
             crate::utils::redis::cmd_timeout(redis::cmd("INFO").query_async(&mut redis))
                 .await
                 .map_err(|e| StoreError::backend(&e))?;
-        Ok(info)
+        // b693：单端点/Sentinel 返回字符串；Cluster 下 INFO 广播到全部主节点后为
+        // `Map<节点地址, 文本>`，统一由 `info_value_to_text` 规范化为单节点文本。
+        crate::db::redis::info_value_to_text(&raw).ok_or_else(|| {
+            StoreError::Backend("Redis INFO 响应格式不受支持（无法解析为文本）".to_string())
+        })
     }
 
     fn supports_realtime_bus(&self) -> bool {
@@ -761,12 +765,9 @@ impl SharedStore for RedisStore {
         })?;
         let deadline = std::time::Duration::from_secs(crate::db::redis::REDIS_CONN_TIMEOUT_SECS);
         let pubsub = tokio::time::timeout(deadline, async {
-            // b692：提供器每次调用解析当前主节点（直连模式为固定 Client 克隆）。
-            let resolved = client.client().await.map_err(|e| StoreError::backend(&e))?;
-            let mut ps = resolved
-                .get_async_pubsub()
-                .await
-                .map_err(|e| StoreError::backend(&e))?;
+            // b692/b693：由提供器按拓扑建立订阅连接（Direct 固定 / Sentinel 解析当前主节点 /
+            // Cluster 按种子节点顺序取任一可达节点；集群内经典 Pub/Sub 跨节点广播）。
+            let mut ps = client.pubsub().await.map_err(|e| StoreError::backend(&e))?;
             ps.subscribe(channel)
                 .await
                 .map_err(|e| StoreError::backend(&e))?;

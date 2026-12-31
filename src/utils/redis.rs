@@ -100,6 +100,14 @@ async fn scan_keys_inner(
     pattern: &str,
     max_results: Option<usize>,
 ) -> Result<Vec<String>, ServiceError> {
+    // b693：Cluster 模式下单个 SCAN 只覆盖路由到的那个节点，必须按全部主节点扇出，
+    // 否则吊销/清理类「全量扫描」会静默漏掉其它分片的键（fail-open 安全缺陷）。
+    if let Some(result) = redis.cluster_scan(pattern, max_results).await {
+        return result.map_err(|e| {
+            tracing::error!("执行 Redis Cluster SCAN 失败: {}", e);
+            ServiceError::internal(&crate::tr!("error.common.cache_failed"))
+        });
+    }
     let mut keys = Vec::new();
     let mut cursor: u64 = 0;
     loop {

@@ -5311,6 +5311,46 @@ impl fmt::Debug for RedisSentinelConfig {
     }
 }
 
+/// Redis Cluster 分片拓扑配置（b693，`[redis.cluster]`）。
+///
+/// 启用判据：`nodes` 非空即视为对 Cluster 模式的显式请求；与 `[redis.sentinel]` 互斥
+/// （同时配置启动期 fail-closed）。`nodes` 为初始种子节点地址列表（`redis://host:port`
+/// 或 `rediss://host:port`，必须全部同方案）；`[redis].url` 仅提供认证、DB 号（Cluster
+/// 仅支持 DB 0）与 TLS 方案，其中的 host:port 不参与节点选址。槽位路由、MOVED/ASK 重定向
+/// 与拓扑刷新由 redis-rs `ClusterConnection` 承担，TLS 证书材料复用 `[redis.tls]`。
+#[derive(Clone, Default, Deserialize)]
+pub struct RedisClusterConfig {
+    /// 初始种子节点地址列表（`redis://` 或 `rediss://`，全部同方案）。
+    #[serde(default)]
+    pub nodes: Vec<String>,
+}
+
+impl RedisClusterConfig {
+    /// 是否显式请求 Cluster 模式（nodes 非空）。
+    pub fn is_requested(&self) -> bool {
+        !self.nodes.is_empty()
+    }
+
+    /// 字段形态校验（不建连）：启用时 nodes 不得只含空条目。
+    pub fn validate_shape(&self) -> anyhow::Result<()> {
+        if !self.is_requested() {
+            return Ok(());
+        }
+        if self.nodes.iter().all(|n| n.trim().is_empty()) {
+            anyhow::bail!("[redis.cluster].nodes 不能只包含空地址（至少提供一个种子节点）");
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for RedisClusterConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedisClusterConfig")
+            .field("nodes", &self.nodes.len())
+            .finish()
+    }
+}
+
 #[derive(Clone, Deserialize)]
 pub struct RedisConfig {
     pub url: String,
@@ -5328,12 +5368,20 @@ pub struct RedisConfig {
     /// Redis Sentinel 多主机发现（b692，`[redis.sentinel]`）；缺省空 = 单端点（零行为变更）。
     #[serde(default)]
     pub sentinel: RedisSentinelConfig,
+    /// Redis Cluster 分片拓扑（b693，`[redis.cluster]`）；缺省空 = 非集群（零行为变更）。
+    #[serde(default)]
+    pub cluster: RedisClusterConfig,
 }
 
 impl RedisConfig {
     /// 是否启用 Sentinel 模式（任一 Sentinel 字段非空）。
     pub fn sentinel_requested(&self) -> bool {
         self.sentinel.is_requested()
+    }
+
+    /// 是否启用 Cluster 模式（nodes 非空）。
+    pub fn cluster_requested(&self) -> bool {
+        self.cluster.is_requested()
     }
 }
 
@@ -5349,6 +5397,7 @@ impl fmt::Debug for RedisConfig {
             .field("cmd_timeout_secs", &self.cmd_timeout_secs)
             .field("tls", &self.tls)
             .field("sentinel", &self.sentinel)
+            .field("cluster", &self.cluster)
             .finish()
     }
 }
@@ -6369,6 +6418,15 @@ impl Settings {
         if let Some(v) = env_non_empty("REDIS_SENTINEL_PASSWORD") {
             self.redis.sentinel.password = v;
         }
+        // b693：Redis Cluster 分片拓扑（REDIS_CLUSTER_NODES 为逗号分隔的种子节点地址）。
+        if let Some(v) = env_non_empty("REDIS_CLUSTER_NODES") {
+            self.redis.cluster.nodes = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
         if let Some(v) = env_non_empty("EGRESS_TLS_MODE") {
             self.egress_tls.mode = v;
         }
@@ -6692,6 +6750,7 @@ impl Settings {
                 cmd_timeout_secs: 3,
                 tls: InfraTlsConfig::default(),
                 sentinel: RedisSentinelConfig::default(),
+                cluster: RedisClusterConfig::default(),
             },
             jwt: JwtConfig {
                 secret: jwt_secret,
@@ -6853,6 +6912,14 @@ impl Settings {
             false,
         )?;
         self.validate_infra_tls("redis.tls", &self.redis.tls, &self.redis.url, true)?;
+        // b693：Cluster 拓扑形态校验（与 Sentinel 互斥；nodes 启用时不得只含空条目）。
+        // 启动期 fail-closed：互斥/空配置不会被静默当作单端点连接。
+        self.redis.cluster.validate_shape()?;
+        if self.redis.sentinel.is_requested() && self.redis.cluster.is_requested() {
+            anyhow::bail!(
+                "[redis.sentinel] 与 [redis.cluster] 不能同时启用（互为互斥的 Redis 拓扑模式，请二选一）"
+            );
+        }
 
         let egress_mode = EgressTlsMode::parse(&self.egress_tls.mode).ok_or_else(|| {
             anyhow::anyhow!(
@@ -7693,6 +7760,7 @@ template_code = "alertmanager_recovered"
                 cmd_timeout_secs: 3,
                 tls: InfraTlsConfig::default(),
                 sentinel: RedisSentinelConfig::default(),
+                cluster: RedisClusterConfig::default(),
             },
             jwt: JwtConfig {
                 secret: "placeholder-strong-secret-0123456789abcdef".to_string(),
@@ -8384,6 +8452,7 @@ template_code = "alertmanager_recovered"
                 cmd_timeout_secs: 3,
                 tls: InfraTlsConfig::default(),
                 sentinel: RedisSentinelConfig::default(),
+                cluster: RedisClusterConfig::default(),
             },
             jwt: JwtConfig {
                 secret: "a-very-long-jwt-secret-key-for-testing-32+chars".to_string(),
@@ -8644,6 +8713,7 @@ template_code = "alertmanager_recovered"
             cmd_timeout_secs: 3,
             tls: InfraTlsConfig::default(),
             sentinel: RedisSentinelConfig::default(),
+            cluster: RedisClusterConfig::default(),
         };
         let debug_str = format!("{:?}", redis_config);
         assert!(

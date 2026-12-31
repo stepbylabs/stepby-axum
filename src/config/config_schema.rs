@@ -155,6 +155,7 @@ pub const KNOWN_CONFIG_PATHS: &[&str] = &[
     "recycle.auto_purge_batch_limit",
     "recycle.auto_purge_mode",
     "recycle.auto_purge_retention_days",
+    "redis.cluster.nodes",
     "redis.cmd_timeout_secs",
     "redis.sentinel.master_name",
     "redis.sentinel.nodes",

@@ -250,6 +250,17 @@ nodes = []
 username = ""
 password = ""
 
+[redis.cluster]
+# b693：Redis Cluster 分片拓扑。缺省空 = 非集群模式（零行为变更）。
+# 启用：nodes 至少一个种子节点（redis://host:port 或 rediss://host:port，必须全部同方案）；
+# - 与 [redis.sentinel] 互斥（同时配置拒绝启动）；
+# - [redis].url 在 Cluster 模式下仅提供认证、DB 号（必须为 0，Cluster 仅支持 DB 0）与 TLS 方案，
+#   host:port 不参与节点选址；
+# - 客户端按槽位路由（MOVED/ASK 重定向与拓扑刷新自动处理），跨槽多键命令/管道自动拆分逐条执行、
+#   SCAN 扇出到全部主节点；TLS 证书材料与主机名校验仍由 [redis.tls] 统一提供；
+# - 可用 REDIS_CLUSTER_NODES（逗号分隔）环境变量覆盖。
+nodes = []
+
 
 [jwt]
 # 生产环境通过环境变量 JWT_SECRET 注入（至少 32 字符）

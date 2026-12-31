@@ -582,6 +582,7 @@ mod tests {
             cmd_timeout_secs: 3,
             tls: Default::default(),
             sentinel: Default::default(),
+            cluster: Default::default(),
         }
     }
 
