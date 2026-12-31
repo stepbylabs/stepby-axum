@@ -166,7 +166,7 @@ moka = { version = "0.12", features = ["future"] }
 rust_xlsxwriter = { version = "0.104", features = ["constant_memory"] }
 
 # Excel 导入解析（B3：用户批量导入，读取 xlsx 工作表）
-calamine = "0.38"
+calamine = "0.39"
 
 # 系统监控（CPU/内存/磁盘信息采集）
 sysinfo = "0.39"

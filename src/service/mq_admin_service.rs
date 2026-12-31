@@ -229,7 +229,7 @@ pub async fn list_outbox(
         if let Some(et) = event_type {
             // b694：跨层模糊搜索统一走 like_contains（自动转义 %/_/! 并声明 ESCAPE '!'，
             // 由 repository::sys_webhook_event 的形状锁逐层对账）。
-            q = q.filter(OutboxColumn::EventType.like(crate::common::like_contains(&et)));
+            q = q.filter(OutboxColumn::EventType.like(crate::common::like_contains(et)));
         }
         if let Some(tid) = query.tenant_id {
             q = q.filter(OutboxColumn::TenantId.eq(tid));

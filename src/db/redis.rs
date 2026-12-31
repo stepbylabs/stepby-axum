@@ -2682,11 +2682,37 @@ mod tests {
         )
         .await
         .expect("CLUSTER SLOTS 必须成功");
-        let slots = parse_cluster_slots(&slots_raw);
+        let mut slots = parse_cluster_slots(&slots_raw);
+        // b694：拓扑收敛等待。脚本/集群侧已等副本复制链路 up，但 gossip 传播到
+        // 客户端实际读取的 CLUSTER SLOTS 视图可能略滞后（Linux CI 0.15s 竞态实证：
+        // 某分片 replicas 暂为空）。这里做有界等待（30s），避免把传播延迟当成拓扑缺失。
+        for attempt in 0..60 {
+            if slots.len() >= 3 && slots.iter().all(|s| !s.replicas.is_empty()) {
+                break;
+            }
+            if attempt == 59 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let refreshed: redis::Value = crate::utils::redis::cmd_timeout(
+                redis::cmd("CLUSTER").arg("SLOTS").query_async(&mut conn),
+            )
+            .await
+            .expect("CLUSTER SLOTS 必须成功");
+            slots = parse_cluster_slots(&refreshed);
+        }
         assert!(
             slots.len() >= 3,
             "至少应有 3 段槽区间，实际 {}",
             slots.len()
+        );
+        assert!(
+            slots.iter().all(|s| !s.replicas.is_empty()),
+            "每个主分片都应暴露至少一个副本（30s 内未收敛）：{:?}",
+            slots
+                .iter()
+                .map(|s| (s.port, s.replicas.len()))
+                .collect::<Vec<_>>()
         );
 
         let mut picked: Vec<(String, ClusterSlotInfo)> = Vec::new();
