@@ -569,9 +569,9 @@ pub use nats::NatsPublisher;
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "mq-kafka")]
-    use crate::config::settings::MqKafkaConfig;
-    use crate::config::settings::{MqConfig, MqNatsConfig, MqRabbitmqConfig};
+    // b691：`MqKafkaConfig` 结构体本身在所有 feature 组合下都存在（仅驱动实现按 feature
+    // 编译）；此处无条件导入，否则默认 feature 的 `cargo test --lib` 会因测试引用它而编译失败。
+    use crate::config::settings::{MqConfig, MqKafkaConfig, MqNatsConfig, MqRabbitmqConfig};
     #[cfg(any(feature = "mq-rabbitmq", feature = "mq-kafka", feature = "mq-nats"))]
     use crate::config::settings::{MqProvider, RedisConfig};
 
