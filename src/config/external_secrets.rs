@@ -4,7 +4,8 @@
 //! ## 设计取舍
 //! - **单点解析、消费点不变**：外部密钥最终写回 `Settings` 既有字段
 //!   （`config_enc_key` / `config_enc_key_previous` / `backup.encryption_key` /
-//!   `backup.encryption_key_previous` / `mq.rabbitmq.url` / `mq.nats.url`），
+//!   `backup.encryption_key_previous` / `mq.rabbitmq.url` / `mq.nats.url` /
+//!   `mq.kafka.sasl_password` / `mq.kafka.ssl_key_password`），
 //!   crypto 注入、启动回填、备份加解密、MQ 驱动连接全部沿用既有逻辑；
 //!   不在各消费点二次读取 Vault/文件，避免"两处读两个来源"的口径分裂。
 //! - **默认零变更**：`provider = "env"`（缺省）不走本模块任何 I/O，与改造前逐字节等价。
@@ -28,13 +29,15 @@ const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
 /// Vault 响应体上限：KV v2 资产远小于 256 KiB。
 const MAX_VAULT_BODY_BYTES: usize = 256 * 1024;
 
-const SECRET_FILE_NAMES: [&str; 6] = [
+const SECRET_FILE_NAMES: [&str; 8] = [
     "config_enc_key",
     "config_enc_key_previous",
     "backup_encryption_key",
     "backup_encryption_key_previous",
     "mq_rabbitmq_url",
     "mq_nats_url",
+    "mq_kafka_sasl_password",
+    "mq_kafka_ssl_key_password",
 ];
 
 /// 同步入口（`Settings::from_file` / `from_env_only`）：支持 `env` 与 `file`；
@@ -106,6 +109,8 @@ struct ResolvedSecrets {
     backup_encryption_key_previous: Option<String>,
     mq_rabbitmq_url: Option<String>,
     mq_nats_url: Option<String>,
+    mq_kafka_sasl_password: Option<String>,
+    mq_kafka_ssl_key_password: Option<String>,
 }
 
 impl ResolvedSecrets {
@@ -121,6 +126,8 @@ impl ResolvedSecrets {
             "backup_encryption_key_previous" => self.backup_encryption_key_previous = Some(value),
             "mq_rabbitmq_url" => self.mq_rabbitmq_url = Some(value),
             "mq_nats_url" => self.mq_nats_url = Some(value),
+            "mq_kafka_sasl_password" => self.mq_kafka_sasl_password = Some(value),
+            "mq_kafka_ssl_key_password" => self.mq_kafka_ssl_key_password = Some(value),
             _ => {}
         }
         Ok(())
@@ -133,6 +140,8 @@ impl ResolvedSecrets {
             && self.backup_encryption_key_previous.is_none()
             && self.mq_rabbitmq_url.is_none()
             && self.mq_nats_url.is_none()
+            && self.mq_kafka_sasl_password.is_none()
+            && self.mq_kafka_ssl_key_password.is_none()
     }
 }
 
@@ -147,7 +156,7 @@ fn apply_resolved(
             provider.as_str()
         );
     }
-    let mut names: Vec<&'static str> = Vec::with_capacity(6);
+    let mut names: Vec<&'static str> = Vec::with_capacity(8);
     if let Some(v) = resolved.config_enc_key {
         settings.config_enc_key = v;
         names.push("config_enc_key");
@@ -171,6 +180,14 @@ fn apply_resolved(
     if let Some(v) = resolved.mq_nats_url {
         settings.mq.nats.url = v;
         names.push("mq_nats_url");
+    }
+    if let Some(v) = resolved.mq_kafka_sasl_password {
+        settings.mq.kafka.sasl_password = v;
+        names.push("mq_kafka_sasl_password");
+    }
+    if let Some(v) = resolved.mq_kafka_ssl_key_password {
+        settings.mq.kafka.ssl_key_password = v;
+        names.push("mq_kafka_ssl_key_password");
     }
     // b649：解析发生在 logger 初始化之前，此处只暂存键名，由 initialize::run 在日志
     // 订阅者就绪后统一输出（否则启动日志会丢失）；不得把密钥值写入任何日志/字段。
@@ -498,6 +515,8 @@ mod tests {
             "mq_nats_url",
             "nats://user:file-nats-secret@nats.local:4222\n",
         );
+        write(&dir, "mq_kafka_sasl_password", "file-kafka-sasl-secret\n");
+        write(&dir, "mq_kafka_ssl_key_password", "file-kafka-key-secret\n");
         let mut settings = base_settings();
         settings.secrets = SecretsConfig {
             provider: "file".to_string(),
@@ -513,12 +532,24 @@ mod tests {
             settings.mq.nats.url,
             "nats://user:file-nats-secret@nats.local:4222"
         );
+        assert_eq!(settings.mq.kafka.sasl_password, "file-kafka-sasl-secret");
+        assert_eq!(settings.mq.kafka.ssl_key_password, "file-kafka-key-secret");
         assert_eq!(
             settings.resolved_secret_key_names,
-            vec!["mq_rabbitmq_url".to_string(), "mq_nats_url".to_string()]
+            vec![
+                "mq_rabbitmq_url".to_string(),
+                "mq_nats_url".to_string(),
+                "mq_kafka_sasl_password".to_string(),
+                "mq_kafka_ssl_key_password".to_string(),
+            ]
         );
         let dbg = format!("{:?}", settings.mq);
-        assert!(!dbg.contains("file-rabbit-secret") && !dbg.contains("file-nats-secret"));
+        assert!(
+            !dbg.contains("file-rabbit-secret")
+                && !dbg.contains("file-nats-secret")
+                && !dbg.contains("file-kafka-sasl-secret")
+                && !dbg.contains("file-kafka-key-secret")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

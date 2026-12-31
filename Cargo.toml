@@ -16,7 +16,7 @@ default-run = "stepby-axum"
 [features]
 default = []
 mq-rabbitmq = ["dep:lapin"]
-mq-kafka = ["dep:rdkafka"]
+mq-kafka = ["dep:rdkafka", "dep:sasl2-sys"]
 mq-nats = ["dep:async-nats"]
 
 # b646：外部 APM/OTLP 可观测性改为运行期可选功能（默认 off，零新增依赖）：
@@ -28,8 +28,13 @@ mq-nats = ["dep:async-nats"]
 # b685：可选 MQ 驱动依赖（全部 optional，默认不编译；离线构建时需先 vendor/缓存对应 crate）。
 lapin = { version = "4.13", optional = true, default-features = false, features = ["rustls--aws_lc_rs", "tokio"] }
 async-nats = { version = "0.53", optional = true, default-features = false, features = ["jetstream", "ring", "nkeys", "crypto"] }
-# Kafka：纯明文 PLAINTEXT（内网）librdkafka 由 VS BuildTools CMake 构建；TLS/SASL 未启用（见报告边界）。
-rdkafka = { version = "0.40", optional = true, default-features = false, features = ["tokio", "cmake-build"] }
+# Kafka（b689）：librdkafka 由 CMake 构建（Linux 需 cmake/OpenSSL 开发包；Windows 需 VS C++
+# 构建工具 + OpenSSL 3 开发库，详见 deploy/README.md MQ 段）；启用 OpenSSL 与内置 SASL
+# PLAIN/SCRAM（不引入 Kerberos）。SASL2 静态源码构建只为满足 rdkafka-sys/sasl 的链接依赖，
+# Windows 需在 Developer PowerShell 中提供 nmake/cl，并用 OPENSSL_DIR/DEP_OPENSSL_ROOT 指向
+# 同一 OpenSSL 开发根目录；默认构建不启用 mq-kafka，不受影响。
+rdkafka = { version = "0.40", optional = true, default-features = false, features = ["tokio", "cmake-build", "ssl", "sasl"] }
+sasl2-sys = { version = "0.1.22", optional = true, default-features = false, features = ["vendored", "plain", "scram"] }
 # 项目内共享 crate：治理项注册表（单一事实源，与 migration 共用；刻意零第三方依赖）
 governance = { path = "governance" }
 

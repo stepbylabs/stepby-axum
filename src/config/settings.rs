@@ -896,8 +896,112 @@ impl fmt::Debug for MqRabbitmqConfig {
     }
 }
 
-/// Kafka 驱动配置（纯明文 PLAINTEXT 内网形态；TLS/SASL 需后续独立原生依赖特性）。
-#[derive(Clone, Debug, Deserialize)]
+/// Kafka 传输层安全协议（`[mq.kafka].security_protocol`，b689）。
+///
+/// 取值决定认证与加密档位，必须经 `parse` 收敛为枚举后使用；非法值在启动校验期拒绝，
+/// 不得静默回落 `plaintext`（AGENTS 铁律 6：取值决定安全档位不得靠裸字符串判定）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MqKafkaSecurityProtocol {
+    /// 无 TLS、无 SASL（内网/开发默认，保持 b685 现状）
+    Plaintext,
+    /// TLS 服务端认证（可选 mTLS 客户端证书）
+    Ssl,
+    /// 明文 TCP + SASL 认证
+    SaslPlaintext,
+    /// TLS + SASL 认证（生产推荐）
+    SaslSsl,
+}
+
+impl MqKafkaSecurityProtocol {
+    /// 允许的配置值（启动校验错误文案与模板共用同一事实源）
+    pub const ALL: &'static [&'static str] = &["plaintext", "ssl", "sasl_plaintext", "sasl_ssl"];
+
+    /// 解析配置值（trim + 大小写不敏感；非法值返回 `None`，由调用方 fail-closed）。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "plaintext" => Some(Self::Plaintext),
+            "ssl" => Some(Self::Ssl),
+            "sasl_plaintext" => Some(Self::SaslPlaintext),
+            "sasl_ssl" => Some(Self::SaslSsl),
+            _ => None,
+        }
+    }
+
+    /// 规范化取值（透传给 librdkafka `security.protocol`）
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plaintext => "plaintext",
+            Self::Ssl => "ssl",
+            Self::SaslPlaintext => "sasl_plaintext",
+            Self::SaslSsl => "sasl_ssl",
+        }
+    }
+
+    /// 是否要求 TLS（`ssl` / `sasl_ssl`）
+    pub fn uses_tls(self) -> bool {
+        matches!(self, Self::Ssl | Self::SaslSsl)
+    }
+
+    /// 是否要求 SASL 认证（`sasl_plaintext` / `sasl_ssl`）
+    pub fn uses_sasl(self) -> bool {
+        matches!(self, Self::SaslPlaintext | Self::SaslSsl)
+    }
+}
+
+/// Kafka SASL 机制（`[mq.kafka].sasl_mechanism`，b689）。
+///
+/// 仅开放 librdkafka 内置且无需 Kerberos 的三种机制；不提供"默认 PLAIN"——
+/// 启用 SASL 必须显式声明机制，避免配置遗漏被静默降级为最弱机制。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MqKafkaSaslMechanism {
+    Plain,
+    ScramSha256,
+    ScramSha512,
+}
+
+impl MqKafkaSaslMechanism {
+    /// 允许的配置值（启动校验错误文案与模板共用同一事实源）
+    pub const ALL: &'static [&'static str] = &["plain", "scram-sha-256", "scram-sha-512"];
+
+    /// 解析配置值（trim + 大小写不敏感；非法值返回 `None`）。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "plain" => Some(Self::Plain),
+            "scram-sha-256" => Some(Self::ScramSha256),
+            "scram-sha-512" => Some(Self::ScramSha512),
+            _ => None,
+        }
+    }
+
+    /// 规范化配置值（小写，用于模板/文档/日志摘要）
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::ScramSha256 => "scram-sha-256",
+            Self::ScramSha512 => "scram-sha-512",
+        }
+    }
+
+    /// librdkafka `sasl.mechanism` 取值（大写，与 broker 通告机制名一致）
+    pub fn librdkafka_name(self) -> &'static str {
+        match self {
+            Self::Plain => "PLAIN",
+            Self::ScramSha256 => "SCRAM-SHA-256",
+            Self::ScramSha512 => "SCRAM-SHA-512",
+        }
+    }
+}
+
+fn default_mq_kafka_security_protocol() -> String {
+    MqKafkaSecurityProtocol::Plaintext.as_str().to_string()
+}
+
+/// Kafka 驱动配置（b689 支持 PLAINTEXT / SSL / SASL_PLAINTEXT / SASL_SSL）。
+///
+/// 默认值保持 `plaintext`（b685 现状，升级零行为变化）；口令字段支持
+/// `[secrets]`（`mq_kafka_sasl_password` / `mq_kafka_ssl_key_password`）与环境变量注入，
+/// Debug 一律掩码，文件路径只显示文件名（不打印绝对路径）。
+#[derive(Clone, Deserialize)]
 pub struct MqKafkaConfig {
     /// bootstrap brokers 列表（如 `["kafka-1:9092", "kafka-2:9092"]`）；
     /// 支持 `MQ_KAFKA_BROKERS`（逗号分隔）环境变量覆盖
@@ -906,6 +1010,33 @@ pub struct MqKafkaConfig {
     /// 目标 topic（所有领域事件写入该 topic；消息 key = `{event_type}:{tenant_id}`）
     #[serde(default = "default_mq_topic_prefix")]
     pub topic: String,
+    /// 安全协议：`plaintext`（默认）| `ssl` | `sasl_plaintext` | `sasl_ssl`；
+    /// 支持 `MQ_KAFKA_SECURITY_PROTOCOL` 环境变量覆盖
+    #[serde(default = "default_mq_kafka_security_protocol")]
+    pub security_protocol: String,
+    /// SASL 机制：启用 SASL 时必填 `plain` | `scram-sha-256` | `scram-sha-512`；
+    /// 支持 `MQ_KAFKA_SASL_MECHANISM` 环境变量覆盖
+    #[serde(default)]
+    pub sasl_mechanism: String,
+    /// SASL 用户名；支持 `MQ_KAFKA_SASL_USERNAME` 环境变量覆盖
+    #[serde(default)]
+    pub sasl_username: String,
+    /// SASL 口令（敏感）：`MQ_KAFKA_SASL_PASSWORD` 或 `[secrets].mq_kafka_sasl_password` 注入
+    #[serde(default)]
+    pub sasl_password: String,
+    /// TLS CA 证书 PEM 路径（可选；留空使用系统信任库）；支持 `MQ_KAFKA_SSL_CA_LOCATION`
+    #[serde(default)]
+    pub ssl_ca_location: String,
+    /// TLS 客户端证书 PEM 路径（可选，mTLS；与 `ssl_key_location` 成对出现）
+    #[serde(default)]
+    pub ssl_certificate_location: String,
+    /// TLS 客户端私钥 PEM 路径（可选，mTLS；与 `ssl_certificate_location` 成对出现）
+    #[serde(default)]
+    pub ssl_key_location: String,
+    /// TLS 客户端私钥口令（敏感；仅配置客户端私钥时允许）；
+    /// `MQ_KAFKA_SSL_KEY_PASSWORD` 或 `[secrets].mq_kafka_ssl_key_password` 注入
+    #[serde(default)]
+    pub ssl_key_password: String,
 }
 
 impl Default for MqKafkaConfig {
@@ -913,7 +1044,43 @@ impl Default for MqKafkaConfig {
         Self {
             brokers: Vec::new(),
             topic: default_mq_topic_prefix(),
+            security_protocol: default_mq_kafka_security_protocol(),
+            sasl_mechanism: String::new(),
+            sasl_username: String::new(),
+            sasl_password: String::new(),
+            ssl_ca_location: String::new(),
+            ssl_certificate_location: String::new(),
+            ssl_key_location: String::new(),
+            ssl_key_password: String::new(),
         }
+    }
+}
+
+impl fmt::Debug for MqKafkaConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let path_or_empty = |p: &str| {
+            if p.trim().is_empty() {
+                "<unset>".to_string()
+            } else {
+                crate::utils::tls::file_label(p)
+            }
+        };
+        f.debug_struct("MqKafkaConfig")
+            .field("brokers", &self.brokers)
+            .field("topic", &self.topic)
+            .field("security_protocol", &self.security_protocol)
+            .field("sasl_mechanism", &self.sasl_mechanism)
+            // 用户名可能为邮箱/账号标识，与 RabbitMQ/NATS URL 一样整体掩码
+            .field("sasl_username", &"<redacted>")
+            .field("sasl_password", &"<redacted>")
+            .field("ssl_ca_location", &path_or_empty(&self.ssl_ca_location))
+            .field(
+                "ssl_certificate_location",
+                &path_or_empty(&self.ssl_certificate_location),
+            )
+            .field("ssl_key_location", &path_or_empty(&self.ssl_key_location))
+            .field("ssl_key_password", &"<redacted>")
+            .finish()
     }
 }
 
@@ -1173,11 +1340,22 @@ impl MqConfig {
                 self.rabbitmq.exchange.trim(),
                 self.rabbitmq_queue_name()
             ),
-            Ok(MqProvider::Kafka) => format!(
-                "brokers={},topic={}",
-                self.kafka.brokers.len(),
-                self.kafka.topic.trim()
-            ),
+            Ok(MqProvider::Kafka) => {
+                let protocol = MqKafkaSecurityProtocol::parse(&self.kafka.security_protocol);
+                let mut summary = format!(
+                    "brokers={},topic={},protocol={}",
+                    self.kafka.brokers.len(),
+                    self.kafka.topic.trim(),
+                    protocol.map(|p| p.as_str()).unwrap_or("invalid")
+                );
+                if protocol.is_some_and(MqKafkaSecurityProtocol::uses_sasl) {
+                    let mechanism = MqKafkaSaslMechanism::parse(&self.kafka.sasl_mechanism)
+                        .map(|m| m.as_str())
+                        .unwrap_or("invalid");
+                    summary.push_str(&format!(",mechanism={mechanism}"));
+                }
+                summary
+            }
             Ok(MqProvider::Nats) => format!(
                 "stream={},subject={}.>",
                 self.nats_stream_name(),
@@ -1290,10 +1468,12 @@ impl MqConfig {
                     if b.is_empty()
                         || b.chars().any(|c| c.is_whitespace() || c.is_control())
                         || b.contains("://")
+                        || b.contains('@')
+                        || b.chars().any(|c| matches!(c, '/' | '?' | '#'))
                         || b.to_ascii_lowercase().contains("change_me")
                     {
                         anyhow::bail!(
-                            "[mq.kafka].brokers[{idx}] 非法：需要 host:port 形式（不含协议前缀/空白/占位符）"
+                            "[mq.kafka].brokers[{idx}] 非法：需要 host:port 形式（不含协议前缀/空白/占位符/内嵌凭据；SASL 用户名口令请配置 sasl_username/sasl_password）"
                         );
                     }
                     if !b.contains(':') {
@@ -1313,6 +1493,7 @@ impl MqConfig {
                         "[mq.kafka].topic 必须非空、长度 <= 249，且只允许字母/数字/`.`/`_`/`-`"
                     );
                 }
+                validate_mq_kafka_security(cfg)?;
             }
             MqProvider::Nats => {
                 let cfg = &self.nats;
@@ -1352,6 +1533,133 @@ impl MqConfig {
         }
         Ok(())
     }
+}
+
+/// Kafka TLS/SASL 配置的 fail-closed 校验（b689）。
+///
+/// 校验原则（与 `mq.rabbitmq` URL 校验、`utils::tls` 材料校验同口径）：
+/// - 非法枚举值直接拒绝启动，不回落 `plaintext`；
+/// - 未启用 SASL/TLS 却配置了对应字段 ⇒ 拒绝启动（避免"配了凭据却在明文上裸奔"的误判）；
+/// - 文件路径只报字段名与文件名，不把绝对路径写进错误串（AGENTS C.9）。
+fn validate_mq_kafka_security(cfg: &MqKafkaConfig) -> anyhow::Result<()> {
+    let protocol = MqKafkaSecurityProtocol::parse(&cfg.security_protocol).ok_or_else(|| {
+        anyhow::anyhow!(
+            "[mq.kafka].security_protocol 取值非法：`{}`；允许值：{}",
+            cfg.security_protocol.trim(),
+            MqKafkaSecurityProtocol::ALL.join(" | ")
+        )
+    })?;
+
+    let sasl_field_present = !cfg.sasl_mechanism.trim().is_empty()
+        || !cfg.sasl_username.trim().is_empty()
+        || !cfg.sasl_password.is_empty();
+    if !protocol.uses_sasl() && sasl_field_present {
+        anyhow::bail!(
+            "[mq.kafka].security_protocol = \"{}\" 未启用 SASL，但配置了 sasl_* 项；请改用 sasl_plaintext/sasl_ssl 或清空（拒绝静默忽略认证配置）",
+            protocol.as_str()
+        );
+    }
+
+    let tls_field_present = !cfg.ssl_ca_location.trim().is_empty()
+        || !cfg.ssl_certificate_location.trim().is_empty()
+        || !cfg.ssl_key_location.trim().is_empty()
+        || !cfg.ssl_key_password.is_empty();
+    if !protocol.uses_tls() && tls_field_present {
+        anyhow::bail!(
+            "[mq.kafka].security_protocol = \"{}\" 未启用 TLS，但配置了 ssl_* 项；请改用 ssl/sasl_ssl 或清空（拒绝静默忽略 TLS 配置）",
+            protocol.as_str()
+        );
+    }
+
+    if protocol.uses_sasl() {
+        let raw_mech = cfg.sasl_mechanism.trim();
+        if raw_mech.is_empty() {
+            anyhow::bail!(
+                "[mq.kafka].security_protocol = \"{}\" 启用 SASL，必须显式配置 sasl_mechanism（{}）",
+                protocol.as_str(),
+                MqKafkaSaslMechanism::ALL.join(" | ")
+            );
+        }
+        if MqKafkaSaslMechanism::parse(raw_mech).is_none() {
+            anyhow::bail!(
+                "[mq.kafka].sasl_mechanism 取值非法：`{raw_mech}`；允许值：{}",
+                MqKafkaSaslMechanism::ALL.join(" | ")
+            );
+        }
+        let username = cfg.sasl_username.trim();
+        if username.is_empty()
+            || username.len() > 256
+            || username.chars().any(|c| c.is_control())
+            || username.to_ascii_lowercase().contains("change_me")
+        {
+            anyhow::bail!(
+                "[mq.kafka].sasl_username 非法：必须非空、长度 <= 256、不含控制字符/占位符 CHANGE_ME"
+            );
+        }
+        if cfg.sasl_password.is_empty()
+            || cfg.sasl_password.len() > 4096
+            || cfg.sasl_password.chars().any(|c| c.is_control())
+            || cfg.sasl_password.to_ascii_lowercase().contains("change_me")
+        {
+            anyhow::bail!(
+                "[mq.kafka].sasl_password 非法：必须非空、长度 <= 4096、不含控制字符/占位符 CHANGE_ME（支持 MQ_KAFKA_SASL_PASSWORD 或 [secrets].mq_kafka_sasl_password 注入）"
+            );
+        }
+    }
+
+    if protocol.uses_tls() {
+        let ca = cfg.ssl_ca_location.trim();
+        let cert = cfg.ssl_certificate_location.trim();
+        let key = cfg.ssl_key_location.trim();
+        let key_password = &cfg.ssl_key_password;
+        for (label, value) in [
+            ("ssl_ca_location", ca),
+            ("ssl_certificate_location", cert),
+            ("ssl_key_location", key),
+        ] {
+            if !value.is_empty()
+                && (value.chars().any(|c| c.is_control())
+                    || value.to_ascii_lowercase().contains("change_me"))
+            {
+                anyhow::bail!("[mq.kafka].{label} 非法：不得包含控制字符或占位符 CHANGE_ME");
+            }
+        }
+        if !key_password.is_empty()
+            && (key_password.chars().any(|c| c.is_control())
+                || key_password.to_ascii_lowercase().contains("change_me"))
+        {
+            anyhow::bail!("[mq.kafka].ssl_key_password 非法：不得包含控制字符或占位符 CHANGE_ME");
+        }
+        if cert.is_empty() != key.is_empty() {
+            anyhow::bail!(
+                "[mq.kafka].ssl_certificate_location 与 [mq.kafka].ssl_key_location 必须成对配置（mTLS 客户端身份）"
+            );
+        }
+        if !key_password.is_empty() && key.is_empty() {
+            anyhow::bail!(
+                "[mq.kafka].ssl_key_password 仅在配置 [mq.kafka].ssl_key_location 时允许"
+            );
+        }
+        if key_password.is_empty() {
+            // 空 key_password：用统一 TLS 材料校验器做真解析 + 客户端证书/私钥配对校验。
+            crate::utils::tls::build_rustls_client_config(ca, cert, key)
+                .map_err(|e| anyhow::anyhow!("[mq.kafka] TLS 材料校验失败：{e}"))?;
+        } else {
+            // 带口令的加密私钥无法用 rustls 的 PEM 加载器解析；CA/证书仍做真解析，
+            // 私钥只做文件可读/类型/大小上限校验，实际口令正确性由 librdkafka 建链验证。
+            if !ca.is_empty() {
+                crate::utils::tls::load_cert_chain(ca, "[mq.kafka].ssl_ca_location")
+                    .map_err(|e| anyhow::anyhow!("[mq.kafka] TLS 材料校验失败：{e}"))?;
+            }
+            if !cert.is_empty() {
+                crate::utils::tls::load_cert_chain(cert, "[mq.kafka].ssl_certificate_location")
+                    .map_err(|e| anyhow::anyhow!("[mq.kafka] TLS 材料校验失败：{e}"))?;
+            }
+            crate::utils::tls::read_pem_bytes(key, "[mq.kafka].ssl_key_location")
+                .map_err(|e| anyhow::anyhow!("[mq.kafka] TLS 材料校验失败：{e}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn default_events_outbound() -> String {
@@ -5777,6 +6085,36 @@ impl Settings {
                 self.mq.kafka.brokers = brokers;
             }
         }
+        // b689：Kafka TLS/SASL 环境变量覆盖（非敏感项 trim 后非空才覆盖；口令用 raw 非空判断，
+        // 避免 trim 改动口令内容；空串不覆盖文件/默认值）。
+        if let Some(v) = env_non_empty("MQ_KAFKA_SECURITY_PROTOCOL") {
+            self.mq.kafka.security_protocol = v;
+        }
+        if let Some(v) = env_non_empty("MQ_KAFKA_SASL_MECHANISM") {
+            self.mq.kafka.sasl_mechanism = v;
+        }
+        if let Some(v) = env_non_empty("MQ_KAFKA_SASL_USERNAME") {
+            self.mq.kafka.sasl_username = v;
+        }
+        if let Ok(v) = std::env::var("MQ_KAFKA_SASL_PASSWORD")
+            && !v.is_empty()
+        {
+            self.mq.kafka.sasl_password = v;
+        }
+        if let Some(v) = env_non_empty("MQ_KAFKA_SSL_CA_LOCATION") {
+            self.mq.kafka.ssl_ca_location = v;
+        }
+        if let Some(v) = env_non_empty("MQ_KAFKA_SSL_CERTIFICATE_LOCATION") {
+            self.mq.kafka.ssl_certificate_location = v;
+        }
+        if let Some(v) = env_non_empty("MQ_KAFKA_SSL_KEY_LOCATION") {
+            self.mq.kafka.ssl_key_location = v;
+        }
+        if let Ok(v) = std::env::var("MQ_KAFKA_SSL_KEY_PASSWORD")
+            && !v.is_empty()
+        {
+            self.mq.kafka.ssl_key_password = v;
+        }
         if let Some(v) = env_non_empty("MQ_NATS_URL") {
             self.mq.nats.url = v;
         }
@@ -8356,6 +8694,83 @@ template_code = "alertmanager_recovered"
             match old_bindings {
                 Some(v) => std::env::set_var("WEBAUTHN_BINDINGS", v),
                 None => std::env::remove_var("WEBAUTHN_BINDINGS"),
+            }
+        }
+    }
+
+    /// b689：Kafka TLS/SASL 的 `MQ_KAFKA_*` 环境变量覆盖（容器/Helm 不改文件即可注入；
+    /// 空串/空白不静默清空已有配置；口令保持原始内容不经 trim；只覆盖本组变量）。
+    #[test]
+    fn test_mq_kafka_security_env_override() {
+        let names = [
+            "MQ_KAFKA_SECURITY_PROTOCOL",
+            "MQ_KAFKA_SASL_MECHANISM",
+            "MQ_KAFKA_SASL_USERNAME",
+            "MQ_KAFKA_SASL_PASSWORD",
+            "MQ_KAFKA_SSL_CA_LOCATION",
+            "MQ_KAFKA_SSL_CERTIFICATE_LOCATION",
+            "MQ_KAFKA_SSL_KEY_LOCATION",
+            "MQ_KAFKA_SSL_KEY_PASSWORD",
+        ];
+        let old: Vec<Option<String>> = names.iter().map(|n| std::env::var(n).ok()).collect();
+        // SAFETY: 单测内成对设置/还原；全仓仅本用例读写这 8 个 MQ_KAFKA_* 变量。
+        unsafe {
+            for n in names {
+                std::env::remove_var(n);
+            }
+        }
+
+        let mut s = make_test_settings();
+        s.mq.kafka.security_protocol = "plaintext".to_string();
+        s.mq.kafka.sasl_mechanism = String::new();
+        s.mq.kafka.sasl_username = String::new();
+        s.mq.kafka.sasl_password = "file-password".to_string();
+        s.mq.kafka.ssl_ca_location = "file-ca.pem".to_string();
+        unsafe {
+            std::env::set_var("MQ_KAFKA_SECURITY_PROTOCOL", " sasl_ssl ");
+            std::env::set_var("MQ_KAFKA_SASL_MECHANISM", "scram-sha-512");
+            std::env::set_var("MQ_KAFKA_SASL_USERNAME", "alice");
+            std::env::set_var("MQ_KAFKA_SASL_PASSWORD", " env-secret ");
+            std::env::set_var("MQ_KAFKA_SSL_CA_LOCATION", " C:\\certs\\ca.pem ");
+            std::env::set_var("MQ_KAFKA_SSL_CERTIFICATE_LOCATION", "C:\\certs\\client.pem");
+            std::env::set_var("MQ_KAFKA_SSL_KEY_LOCATION", "C:\\certs\\client.key");
+            std::env::set_var("MQ_KAFKA_SSL_KEY_PASSWORD", "key-secret");
+        }
+        s.apply_env_overrides();
+        assert_eq!(s.mq.kafka.security_protocol, "sasl_ssl");
+        assert_eq!(s.mq.kafka.sasl_mechanism, "scram-sha-512");
+        assert_eq!(s.mq.kafka.sasl_username, "alice");
+        assert_eq!(
+            s.mq.kafka.sasl_password, " env-secret ",
+            "口令应保持原始字节（不经 trim）"
+        );
+        assert_eq!(s.mq.kafka.ssl_ca_location, "C:\\certs\\ca.pem");
+        assert_eq!(s.mq.kafka.ssl_certificate_location, "C:\\certs\\client.pem");
+        assert_eq!(s.mq.kafka.ssl_key_location, "C:\\certs\\client.key");
+        assert_eq!(s.mq.kafka.ssl_key_password, "key-secret");
+
+        // ② 空串/空白 ⇒ 忽略（不静默清空已生效的认证/证书配置）
+        unsafe {
+            for n in names {
+                std::env::set_var(n, "   ");
+            }
+            std::env::set_var("MQ_KAFKA_SASL_PASSWORD", "");
+            std::env::set_var("MQ_KAFKA_SSL_KEY_PASSWORD", "");
+        }
+        s.apply_env_overrides();
+        assert_eq!(s.mq.kafka.security_protocol, "sasl_ssl");
+        assert_eq!(s.mq.kafka.sasl_mechanism, "scram-sha-512");
+        assert_eq!(s.mq.kafka.sasl_username, "alice");
+        assert_eq!(s.mq.kafka.sasl_password, " env-secret ");
+        assert_eq!(s.mq.kafka.ssl_ca_location, "C:\\certs\\ca.pem");
+        assert_eq!(s.mq.kafka.ssl_key_password, "key-secret");
+
+        unsafe {
+            for (n, v) in names.iter().zip(old) {
+                match v {
+                    Some(val) => std::env::set_var(n, val),
+                    None => std::env::remove_var(n),
+                }
             }
         }
     }

@@ -903,9 +903,20 @@ exchange = "stepby.events"
 
 [mq.kafka]
 # provider = "kafka" 时生效（需 feature mq-kafka）；brokers 可用 MQ_KAFKA_BROKERS（逗号分隔）注入
-# acks=all + 幂等生产者；消息 key = "{event_type}:{tenant_id}"；当前构建仅支持 PLAINTEXT 内网形态
-brokers = []              # 例：["kafka-1:9092", "kafka-2:9092"]
+# acks=all + 幂等生产者；消息 key = "{event_type}:{tenant_id}"
+# b689：security_protocol 默认 plaintext（= 旧现状）；支持 ssl | sasl_plaintext | sasl_ssl。
+# 启用 SASL 必须显式写 sasl_mechanism（plain | scram-sha-256 | scram-sha-512），不默认降级 PLAIN；
+# 未启用 SASL/TLS 却配置对应字段会被启动校验拒绝（避免误以为凭据/加密已生效）。
+brokers = []              # 例：["kafka-1:9093", "kafka-2:9093"]（TLS/SASL 可经 MQ_KAFKA_* 覆盖）
 topic = "stepby.events"
+security_protocol = "plaintext"   # plaintext | ssl | sasl_plaintext | sasl_ssl
+sasl_mechanism = ""               # 启用 SASL 时必填：plain | scram-sha-256 | scram-sha-512
+sasl_username = ""                # 支持 MQ_KAFKA_SASL_USERNAME
+sasl_password = ""                # 支持 MQ_KAFKA_SASL_PASSWORD 或 [secrets].mq_kafka_sasl_password 注入
+ssl_ca_location = ""              # TLS CA PEM 路径（留空=系统信任库；支持 MQ_KAFKA_SSL_CA_LOCATION）
+ssl_certificate_location = ""     # 可选 mTLS 客户端证书 PEM（与 ssl_key_location 成对；MQ_KAFKA_SSL_CERTIFICATE_LOCATION）
+ssl_key_location = ""             # 可选 mTLS 客户端私钥 PEM（MQ_KAFKA_SSL_KEY_LOCATION）
+ssl_key_password = ""             # 私钥口令（支持 MQ_KAFKA_SSL_KEY_PASSWORD 或 [secrets].mq_kafka_ssl_key_password）
 
 [mq.nats]
 # provider = "nats" 时生效（需 feature mq-nats）；url 可用 MQ_NATS_URL 环境变量
