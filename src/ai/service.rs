@@ -6,9 +6,12 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 use crate::ai::policy;
-use crate::ai::provider::{AiProvider, OpenAiCompatibleProvider};
+use crate::ai::provider::{
+    AiProvider, CompletionChunk, CompletionResult, OpenAiCompatibleProvider,
+};
 use crate::ai::semantic::{self, AiSemanticConfig};
 use crate::ai::sql_guard::{self, TablePolicy};
+use crate::ai::stream::{AiStreamSink, AiStreamStage};
 use crate::config::settings::AiConfig;
 use crate::entity::sys_user;
 use crate::repository::sys_dept::SysDeptRepository;
@@ -16,6 +19,7 @@ use crate::repository::sys_role::SysRoleRepository;
 use crate::service::data_rule_service::{
     DataRuleContext, DataRuleService, EvaluatedRule, RuleOperand,
 };
+use futures::StreamExt;
 use sea_orm::EntityTrait;
 
 /// 每用户 AI 历史滑动窗口缺省值（条数）。
@@ -1076,6 +1080,44 @@ impl AiService {
         prompt_tokens.saturating_add(completion_tokens)
     }
 
+    /// 单次 LLM 调用：非流式走 `complete_detailed`，流式走 `complete_stream` 并把增量
+    /// 事件逐块转给 SSE sink（同时累计完整文本与最终 usage，后续守卫/重写/计费口径不变）。
+    async fn complete_prompt(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        attempt: u8,
+        sink: Option<&AiStreamSink>,
+    ) -> Result<CompletionResult> {
+        let Some(sink) = sink else {
+            return self
+                .provider()
+                .complete_detailed(system_prompt, user_prompt)
+                .await;
+        };
+        sink.note_attempt(attempt, system_prompt, user_prompt);
+        let mut stream = self
+            .provider()
+            .complete_stream(system_prompt, user_prompt)
+            .await?;
+        let mut text = String::new();
+        let mut usage = None;
+        while let Some(chunk) = stream.next().await {
+            match chunk? {
+                CompletionChunk::Text(delta) => {
+                    if !delta.is_empty() {
+                        text.push_str(&delta);
+                        sink.delta(attempt, delta).await?;
+                    }
+                }
+                CompletionChunk::Usage(reported) => {
+                    usage = Some(reported);
+                }
+            }
+        }
+        Ok(CompletionResult { text, usage })
+    }
+
     /// 主编排：question → LLM → 守卫 →（可选一次受控重写）→ 受控执行
     ///
     /// b348：失败以 [`AiChatFailure`] 携带已消耗的 token 用量——LLM 调用成功但
@@ -1092,7 +1134,7 @@ impl AiService {
         caller_tid: i64,
         caller_uid: i64,
     ) -> Result<AiChatOutcome, AiChatFailure> {
-        self.chat_with_turns(question, caller_tid, caller_uid, &[])
+        self.chat_with_turns(question, caller_tid, caller_uid, &[], None)
             .await
     }
 
@@ -1159,7 +1201,41 @@ impl AiService {
                 });
             }
         };
-        self.chat_with_turns(question, caller_tid, caller_uid, &turns)
+        self.chat_with_turns(question, caller_tid, caller_uid, &turns, None)
+            .await
+    }
+
+    /// b702（R6-X2）：带会话上下文的 SSE 流式问数——完整复用多轮上下文、schema/语义层、
+    /// SQL 守卫、一次受控重写、数据权限与受控执行链路，只在 LLM 调用阶段把增量转给 sink。
+    pub async fn chat_with_conversation_stream(
+        &self,
+        question: &str,
+        caller_tid: i64,
+        caller_uid: i64,
+        conversation_id: &str,
+        sink: AiStreamSink,
+    ) -> Result<AiChatOutcome, AiChatFailure> {
+        if let Err(error) = sink.stage(AiStreamStage::LoadingContext).await {
+            return Err(AiChatFailure {
+                error,
+                token_usage: None,
+                accounted_tokens: 0,
+            });
+        }
+        let turns = match self
+            .load_conversation_turns(caller_tid, caller_uid, conversation_id)
+            .await
+        {
+            Ok(turns) => turns,
+            Err(error) => {
+                return Err(AiChatFailure {
+                    error: error.context("加载对话上下文失败"),
+                    token_usage: None,
+                    accounted_tokens: 0,
+                });
+            }
+        };
+        self.chat_with_turns(question, caller_tid, caller_uid, &turns, Some(&sink))
             .await
     }
 
@@ -1169,6 +1245,7 @@ impl AiService {
         caller_tid: i64,
         caller_uid: i64,
         context_turns: &[ConversationTurn],
+        sink: Option<&AiStreamSink>,
     ) -> Result<AiChatOutcome, AiChatFailure> {
         let pre_llm = async {
             let q = question.trim();
@@ -1186,10 +1263,12 @@ impl AiService {
             let semantic_context = self.build_semantic_context(&schema, caller_tid).await;
             let system_prompt = Self::append_semantic_context(base_prompt, &semantic_context);
             let user_prompt = build_contextual_user_prompt(q, context_turns);
+            if let Some(sink) = sink {
+                sink.stage(AiStreamStage::Generating).await?;
+            }
             // §5.57 token 观测：complete_detailed 返回文本 + provider 上报的用量（None=未上报）
             let completion = self
-                .provider()
-                .complete_detailed(&system_prompt, &user_prompt)
+                .complete_prompt(&system_prompt, &user_prompt, 1, sink)
                 .await?;
             Ok::<_, anyhow::Error>((
                 schema,
@@ -1215,6 +1294,15 @@ impl AiService {
             &[first_answer.as_str()],
         );
         // LLM 已成功（计费已发生）：此后的失败把 usage 带出去（见 AiChatFailure 文档）
+        if let Some(sink) = sink
+            && let Err(error) = sink.stage(AiStreamStage::Validating).await
+        {
+            return Err(AiChatFailure {
+                error,
+                token_usage: first_usage,
+                accounted_tokens: first_accounted,
+            });
+        }
         let (answer, guarded, token_usage, accounted_tokens) = match self.guard_answer(
             &schema,
             &first_answer,
@@ -1224,9 +1312,17 @@ impl AiService {
             Err(first_error) => {
                 let rewrite_prompt =
                     Self::build_rewrite_user_prompt(&user_prompt, &first_answer, &first_error);
+                if let Some(sink) = sink
+                    && let Err(error) = sink.stage(AiStreamStage::Rewriting).await
+                {
+                    return Err(AiChatFailure {
+                        error,
+                        token_usage: first_usage,
+                        accounted_tokens: first_accounted,
+                    });
+                }
                 let retry = self
-                    .provider()
-                    .complete_detailed(&system_prompt, &rewrite_prompt)
+                    .complete_prompt(&system_prompt, &rewrite_prompt, 2, sink)
                     .await
                     .map_err(|e| AiChatFailure {
                         error: e.context(format!(
@@ -1242,6 +1338,15 @@ impl AiService {
                     &[user_prompt.as_str(), rewrite_prompt.as_str()],
                     &[first_answer.as_str(), retry.text.as_str()],
                 );
+                if let Some(sink) = sink
+                    && let Err(error) = sink.stage(AiStreamStage::Validating).await
+                {
+                    return Err(AiChatFailure {
+                        error,
+                        token_usage: combined_usage,
+                        accounted_tokens: combined_accounted,
+                    });
+                }
                 match self.guard_answer(&schema, &retry.text, caller_tid) {
                     Ok(g) => (retry.text, g, combined_usage, combined_accounted),
                     Err(second_error) => {
@@ -1256,6 +1361,15 @@ impl AiService {
                 }
             }
         };
+        if let Some(sink) = sink
+            && let Err(error) = sink.stage(AiStreamStage::Executing).await
+        {
+            return Err(AiChatFailure {
+                error,
+                token_usage,
+                accounted_tokens,
+            });
+        }
         // S2：数据权限谓词只注入执行 SQL，不写回 guarded.sql（历史/响应保持守卫后的 SQL）
         let exec_sql = match self
             .apply_data_rule_scope(&guarded, caller_tid, caller_uid)
@@ -3668,5 +3782,164 @@ mod tests {
         );
         // 非法 ID 本身不得被读取，也不得触达 LLM（recorded 仍为 1）
         assert_eq!(prompts.lock().expect("prompts lock").len(), 1);
+    }
+
+    /// b702（R6-X2）：流式问数走真实 OpenAI 兼容 SSE 上游——增量文本、阶段事件、
+    /// 守卫失败后的一次受控重写、终态 SQL 与数据结果必须全部连通且提示词一致。
+    #[tokio::test]
+    async fn chat_with_conversation_stream_emits_stages_deltas_and_rewrites_once() {
+        use crate::ai::stream::{AiStreamMessage, AiStreamSink, AiStreamStage};
+
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连");
+        db.execute_unprepared(
+            "CREATE TABLE sys_user (user_id INTEGER, tenant_id INTEGER, del_flag TEXT, password TEXT)",
+        )
+        .await
+        .expect("建 sys_user");
+        db.execute_unprepared(
+            "INSERT INTO sys_user (user_id, tenant_id, del_flag, password) VALUES (1, 7, '0', 'secret')",
+        )
+        .await
+        .expect("插用户行");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定本地桩端口");
+        let addr = listener.local_addr().expect("取端口");
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post({
+                let calls = calls.clone();
+                let bodies = bodies.clone();
+                move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let calls = calls.clone();
+                    let bodies = bodies.clone();
+                    async move {
+                        bodies.lock().expect("bodies lock").push(body.clone());
+                        let mut n = calls.lock().expect("calls lock");
+                        *n += 1;
+                        let attempt = *n;
+                        drop(n);
+                        let text = if attempt == 1 {
+                            // 缺少 tenant_id 过滤，必须被守卫拒绝并触发受控重写
+                            "```sql\nSELECT user_id FROM sys_user\n```"
+                        } else {
+                            "```sql\nSELECT user_id FROM sys_user WHERE tenant_id = 7\n```"
+                        };
+                        let mid = text.len() / 2;
+                        let (a, b) = text.split_at(mid);
+                        let chunks: Vec<
+                            Result<axum::response::sse::Event, std::convert::Infallible>,
+                        > = vec![
+                            Ok(axum::response::sse::Event::default().data(
+                                serde_json::json!({"choices":[{"delta":{"content": a}}]})
+                                    .to_string(),
+                            )),
+                            Ok(axum::response::sse::Event::default().data(
+                                serde_json::json!({"choices":[{"delta":{"content": b}}]})
+                                    .to_string(),
+                            )),
+                            Ok(axum::response::sse::Event::default().data("[DONE]")),
+                        ];
+                        axum::response::Sse::new(futures::stream::iter(chunks))
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let svc = AiService::new(
+            db,
+            AiConfig {
+                enabled: true,
+                base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+                api_key: "test-key".into(),
+                model: "test-model".into(),
+                allowed_tables: vec!["sys_user".into()],
+                timeout_secs: 10,
+                ..AiConfig::default()
+            },
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<AiStreamMessage>(64);
+        let sink = AiStreamSink::new(tx);
+        let outcome = svc
+            .chat_with_conversation_stream("列出用户", 7, 1, "", sink)
+            .await
+            .expect("流式问数应成功");
+        server.abort();
+
+        let mut stages = Vec::new();
+        let mut deltas_by_attempt: std::collections::BTreeMap<u8, String> =
+            std::collections::BTreeMap::new();
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                AiStreamMessage::Stage(stage) => stages.push(stage),
+                AiStreamMessage::Delta { attempt, text } => {
+                    deltas_by_attempt
+                        .entry(attempt)
+                        .or_default()
+                        .push_str(&text);
+                }
+                other => panic!("服务层不应发送终态消息: {other:?}"),
+            }
+        }
+        assert_eq!(
+            stages,
+            vec![
+                AiStreamStage::LoadingContext,
+                AiStreamStage::Generating,
+                AiStreamStage::Validating,
+                AiStreamStage::Rewriting,
+                AiStreamStage::Validating,
+                AiStreamStage::Executing,
+            ],
+            "阶段事件必须覆盖 首次生成→校验失败→重写（承载第二次生成增量）→再校验→执行"
+        );
+        assert!(
+            deltas_by_attempt[&1].contains("SELECT user_id FROM sys_user")
+                && !deltas_by_attempt[&1].contains("tenant_id"),
+            "首次尝试增量必须完整透传: {:?}",
+            deltas_by_attempt
+        );
+        assert!(
+            deltas_by_attempt[&2].contains("WHERE tenant_id = 7"),
+            "重写尝试增量必须带 attempt=2 完整透传: {:?}",
+            deltas_by_attempt
+        );
+        assert_eq!(outcome.rows.len(), 1, "受控执行结果应返回 1 行");
+        assert!(
+            outcome.sql.contains("tenant_id = 7"),
+            "终态 SQL 必须是重写后通过守卫的版本: {}",
+            outcome.sql
+        );
+        let recorded = bodies.lock().expect("bodies lock").clone();
+        assert_eq!(recorded.len(), 2, "应触发一次受控重写（共 2 次 LLM 调用）");
+        assert!(
+            recorded.iter().all(|b| b["stream"] == true),
+            "每次流式调用都必须向兼容端点传 stream:true"
+        );
+
+        // 客户端已断开（接收端先 drop）：首个 stage 发送即失败，不得继续触达 LLM
+        let (dead_tx, dead_rx) = tokio::sync::mpsc::channel::<AiStreamMessage>(1);
+        drop(dead_rx);
+        let err = svc
+            .chat_with_conversation_stream("不会发到上游", 7, 1, "", AiStreamSink::new(dead_tx))
+            .await
+            .expect_err("断流后应失败");
+        assert!(
+            err.error.to_string().contains("客户端连接已关闭"),
+            "断流错误应可归因: {}",
+            err.error
+        );
+        assert_eq!(
+            calls.lock().expect("calls lock").to_string(),
+            "2",
+            "断流后不得再发起上游 LLM 调用"
+        );
     }
 }

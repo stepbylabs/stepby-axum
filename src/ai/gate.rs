@@ -218,8 +218,13 @@ mod tests {
         // 不钉 `?` 的实现形态（`admit_inference(&state)?` 同样包含该子串）。
         let admits = prod.matches("admit_inference(&state)").count();
         assert_eq!(
-            admits, 2,
-            "chat 与 replay 两条入口应各调用一次 admit_inference，实际 {admits} 次"
+            admits, 3,
+            "chat / chat_stream（SSE）/ replay 三条入口应各调用一次 admit_inference，实际 {admits} 次"
+        );
+        let router = std::fs::read_to_string(manifest.join("src/router/ai_router.rs")).unwrap();
+        assert!(
+            router.contains(".route(\"/ai/chat/stream\", post(handler::chat_stream))"),
+            "SSE 流式入口 /ai/chat/stream 必须在 ai_router 注册（否则形状锁有漏网点）"
         );
         for locale in ["locales/zh-CN.yml", "locales/en-US.yml"] {
             let text = std::fs::read_to_string(manifest.join(locale)).unwrap();

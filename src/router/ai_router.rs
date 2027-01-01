@@ -17,6 +17,8 @@ use crate::state::AppState;
 pub fn ai_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/ai/chat", post(handler::chat))
+        // b702（R6-X2）：SSE 流式问数（与 /ai/chat 共用同一份入口校验与终态 AiChatVo）
+        .route("/ai/chat/stream", post(handler::chat_stream))
         .route("/ai/tables", get(handler::tables))
         // AI-01：运行时配置管理（平台专属，handler 内 tenant_id==0 门控）
         .route("/system/aiConfig", get(handler::get_config))

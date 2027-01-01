@@ -83,7 +83,10 @@ const _: () = assert!(
 /// 只登记"handler 在请求 future 内等待 ≥ 一个长预算"的端点。刻意**不**登记的同类：
 /// - `GET /system/backup/download/{backupId}`：流式出 body，`next.run()` 的 future 只到
 ///   **响应头就绪**为止，body 不在本层计时——把下载卷进来只会让档位失去意义；
-/// - `POST /system/backup/self-export`、归档下载：同一形状（流式）。
+/// - `POST /system/backup/self-export`、归档下载：同一形状（流式）；
+/// - `POST /ai/chat/stream`（b702 SSE）：前置校验通过后 handler 立刻返回响应头，LLM 流式
+///   生成在 `spawn_tracked` 任务里由 `chat_stream_budget`（2×timeout+30s）约束，
+///   并发许可由 SSE 响应流持有、客户端断开即归还——纳入本层默认档没有意义。
 pub const LONG_RUNNING_ROUTES: &[(&Method, &str)] = &[
     (&Method::POST, "/system/backup"),
     (&Method::POST, "/system/backup/restore/{backupId}"),

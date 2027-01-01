@@ -6,19 +6,29 @@
 use axum::{
     extract::{ConnectInfo, Query, State},
     http::HeaderMap,
+    response::{
+        IntoResponse, Response,
+        sse::{KeepAlive, Sse},
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use tokio::sync::{mpsc, watch};
 use utoipa::ToSchema;
 
 use crate::ai::FEATURE_AI_COPILOT;
 use crate::ai::config_service;
 use crate::ai::service::AiService;
+use crate::ai::stream::{
+    AiStreamMessage, AiStreamSink, AiStreamStage, GuardedEventStream, StreamLifecycle,
+    event_stream_from_receiver,
+};
 use crate::common::i18n::pick_owned;
 use crate::common::{AjaxResult, AppError, ValidatedJson};
+use crate::config::settings::AiConfig;
 use crate::middleware::auth::Operator;
 use crate::state::AppState;
 use crate::tr;
@@ -299,6 +309,327 @@ async fn load_hidden_fields(
     Ok(out)
 }
 
+/// 入口公共前置（平台开关/PAT/租户能力位/会话 ID 校验）：`/ai/chat` 与 `/ai/chat/stream`
+/// 必须走同一份校验，避免两条入口的拒绝口径（403/400 文案、指标 outcome）漂开。
+struct ChatBase {
+    effective: AiConfig,
+    tid: i64,
+    uid: i64,
+    conversation_id: String,
+    started: std::time::Instant,
+}
+
+async fn prepare_chat_base(
+    state: &AppState,
+    operator: &Operator,
+    raw_conversation_id: Option<&str>,
+    endpoint: &'static str,
+) -> Result<ChatBase, AppError> {
+    let started = std::time::Instant::now();
+    // 1. 平台层开关（§5.39 AI-01：运行时有效配置 sys.ai.* 覆盖 config.toml）
+    let effective = state.ai_config_service.get_effective().await?;
+    if !effective.enabled {
+        record_ai_request(endpoint, "rejected_disabled", started);
+        return Err(AppError::forbidden(&tr!("error.ai.disabled")));
+    }
+    // 2. PAT 会话拒绝（v4.1-B2：AI 面板仅对交互式会话开放）
+    if operator.is_pat() {
+        record_ai_request(endpoint, "rejected_pat", started);
+        return Err(AppError::forbidden(&tr!("error.ai.pat_forbidden")));
+    }
+    // 3. 租户层能力位 ai.copilot（平台租户恒 on——平台层开关已单独校验；租户 fail-closed）
+    let tid = operator.tenant_id();
+    let fs = state.tenant_service.tenant_features(tid).await?;
+    if tid != 0 && !fs.is_on(FEATURE_AI_COPILOT) {
+        record_ai_request(endpoint, "rejected_capability", started);
+        return Err(AppError::forbidden(&tr!("error.ai.capability_off")));
+    }
+    // 4. 角色层：ai:chat 由 permission_middleware fail-closed 校验（路由映射已登记）。
+    let uid = operator.user_id_i64()?;
+    // 4.1 b701（R6-X1）：会话 ID 校验放在推理闸/配额之前——非法参数不得消耗配额或占用许可
+    let conversation_id = match crate::ai::service::normalize_conversation_id(raw_conversation_id) {
+        Ok(id) => id,
+        Err(_) => {
+            return Err(AppError::bad_request(&pick_owned(
+                "conversationId 仅允许字母、数字、-、_，且最长 64 个字符".to_string(),
+                "conversationId allows only letters, digits, - and _ (max 64 chars)".to_string(),
+            )));
+        }
+    };
+    Ok(ChatBase {
+        effective,
+        tid,
+        uid,
+        conversation_id,
+        started,
+    })
+}
+
+/// 推理闸之后的后置准备（配额/隐藏列/语义层/服务装配）：两入口共用，不重复写口径。
+struct PreparedChat {
+    base: ChatBase,
+    limits: crate::ai::quota::AiQuotaLimits,
+    service: AiService,
+    inference_permit: crate::ai::gate::InferencePermit,
+}
+
+async fn prepare_chat_after_gate(
+    state: &AppState,
+    operator: &Operator,
+    base: ChatBase,
+    inference_permit: crate::ai::gate::InferencePermit,
+    endpoint: &'static str,
+) -> Result<PreparedChat, AppError> {
+    // R6-Q：token 预检 + 请求数原子占位（限额全 0 时零共享态访问）
+    let limits = crate::ai::quota::AiQuotaLimits::from(&base.effective);
+    if let Err((e, outcome)) = enforce_ai_quota(state, &limits, base.tid, base.uid, true).await {
+        record_ai_request(endpoint, outcome, base.started);
+        return Err(e);
+    }
+    let hidden = match load_hidden_fields(state, operator).await {
+        Ok(h) => h,
+        Err(e) => {
+            record_ai_request(endpoint, "failed", base.started);
+            return Err(e);
+        }
+    };
+    let semantic = match state.ai_config_service.semantic_config().await {
+        Ok(s) => s,
+        Err(e) => {
+            record_ai_request(endpoint, "failed", base.started);
+            return Err(e.into());
+        }
+    };
+    let service = AiService::new(state.db.clone(), base.effective.clone())
+        .with_hidden_fields(hidden)
+        .with_semantic_config(semantic);
+    Ok(PreparedChat {
+        base,
+        limits,
+        service,
+        inference_permit,
+    })
+}
+
+/// AI-02 失败留痕（异步，不阻塞响应；写入失败只由 `spawn_tracked` 记背景指标）。
+fn spawn_ai_failure_history(
+    state: &AppState,
+    effective: &AiConfig,
+    tid: i64,
+    uid: i64,
+    conversation_id: &str,
+    question: &str,
+    started: std::time::Instant,
+    error_message: String,
+    token_usage: Option<crate::ai::provider::TokenUsage>,
+) {
+    let db = state.db.clone();
+    let eff = effective.clone();
+    let q = question.to_string();
+    let cid = conversation_id.to_string();
+    crate::common::background::spawn_tracked(
+        "ai_save_history",
+        crate::common::background::LIGHT_DB_BUDGET,
+        Some(crate::observability::metrics::MetricsRegistry::global()),
+        async move {
+            let svc = AiService::new(db, eff);
+            svc.save_history(
+                tid,
+                uid,
+                &cid,
+                &q,
+                "",
+                &[],
+                &[],
+                0,
+                started.elapsed().as_millis(),
+                false,
+                Some(&error_message),
+                token_usage,
+            )
+            .await;
+        },
+    );
+}
+
+/// 流式任务的完整上下文（避免 10+ 参数散落；也便于单测直接构造）。
+struct ChatStreamTask {
+    state: Arc<AppState>,
+    service: AiService,
+    effective: AiConfig,
+    limits: crate::ai::quota::AiQuotaLimits,
+    tid: i64,
+    uid: i64,
+    conversation_id: String,
+    question: String,
+    started: std::time::Instant,
+    tx: mpsc::Sender<AiStreamMessage>,
+    sink: AiStreamSink,
+    cancel_rx: watch::Receiver<bool>,
+    lifecycle: Arc<StreamLifecycle>,
+    error_prefix: String,
+}
+
+/// 等待客户端断开信号；取消发送端被 drop 也按取消处理（宁可保守收口，不留悬挂任务）。
+async fn wait_for_stream_cancel(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn finalize_cancelled_stream(task: &ChatStreamTask) {
+    task.lifecycle.finish("cancelled");
+    let estimated = task.sink.estimate_accounted_tokens();
+    settle_ai_tokens(
+        &task.state,
+        &task.limits,
+        task.tid,
+        task.uid,
+        None,
+        estimated,
+    )
+    .await;
+    spawn_ai_failure_history(
+        &task.state,
+        &task.effective,
+        task.tid,
+        task.uid,
+        &task.conversation_id,
+        &task.question,
+        task.started,
+        "客户端已断开连接（流式请求已取消）".to_string(),
+        None,
+    );
+}
+
+async fn run_chat_stream_task(task: ChatStreamTask) {
+    let mut cancel_rx = task.cancel_rx.clone();
+    let result = {
+        let chat_future = task.service.chat_with_conversation_stream(
+            &task.question,
+            task.tid,
+            task.uid,
+            &task.conversation_id,
+            task.sink.clone(),
+        );
+        tokio::pin!(chat_future);
+        tokio::select! {
+            res = &mut chat_future => res,
+            _ = wait_for_stream_cancel(&mut cancel_rx) => {
+                finalize_cancelled_stream(&task).await;
+                return;
+            }
+        }
+    };
+    if *cancel_rx.borrow() && result.is_err() {
+        finalize_cancelled_stream(&task).await;
+        return;
+    }
+    match result {
+        Ok(outcome) => {
+            // 终态一确定就先收口指标：此后即使客户端断开，也不应把已完成的推理记成 cancelled。
+            task.lifecycle.finish("success");
+            settle_ai_tokens(
+                &task.state,
+                &task.limits,
+                task.tid,
+                task.uid,
+                outcome.token_usage,
+                outcome.accounted_tokens,
+            )
+            .await;
+            let _ = task.sink.stage(AiStreamStage::Finalizing).await;
+            task.service
+                .save_history(
+                    task.tid,
+                    task.uid,
+                    &task.conversation_id,
+                    &task.question,
+                    &outcome.sql,
+                    &outcome.tables,
+                    &outcome.columns,
+                    outcome.rows.len(),
+                    task.started.elapsed().as_millis(),
+                    true,
+                    None,
+                    outcome.token_usage,
+                )
+                .await;
+            let row_count = outcome.rows.len();
+            let vo = AiChatVo {
+                answer: outcome.answer,
+                sql: outcome.sql,
+                tables: outcome.tables,
+                columns: outcome.columns,
+                rows: outcome.rows,
+                row_count,
+                token_usage: outcome.token_usage,
+                conversation_id: if task.conversation_id.is_empty() {
+                    None
+                } else {
+                    Some(task.conversation_id.clone())
+                },
+            };
+            let payload = match serde_json::to_value(&vo) {
+                Ok(value) => value,
+                Err(error) => {
+                    tracing::warn!(error = %error, "AI 流式结果序列化失败");
+                    Value::Null
+                }
+            };
+            let _ = task.tx.send(AiStreamMessage::Result(payload)).await;
+        }
+        Err(failure) => {
+            task.lifecycle.finish("failed");
+            settle_ai_tokens(
+                &task.state,
+                &task.limits,
+                task.tid,
+                task.uid,
+                failure.token_usage,
+                failure.accounted_tokens,
+            )
+            .await;
+            let emsg = failure.error.to_string();
+            spawn_ai_failure_history(
+                &task.state,
+                &task.effective,
+                task.tid,
+                task.uid,
+                &task.conversation_id,
+                &task.question,
+                task.started,
+                emsg.clone(),
+                failure.token_usage,
+            );
+            let _ = task
+                .tx
+                .send(AiStreamMessage::Error(format!(
+                    "{}: {}",
+                    task.error_prefix, emsg
+                )))
+                .await;
+        }
+    }
+}
+
+fn chat_stream_budget(effective: &AiConfig) -> std::time::Duration {
+    // 至多两次 LLM 调用（首次 + 受控重写），每次受 timeout_secs 约束；另留 30s 给
+    // 上下文加载、SQL 执行、配额结算与历史落库，避免外层追踪超时误杀正常收尾。
+    std::time::Duration::from_secs(
+        effective
+            .timeout_secs
+            .max(1)
+            .saturating_mul(2)
+            .saturating_add(30),
+    )
+}
+
 /// POST /ai/chat —— 自然语言问数据
 #[utoipa::path(
     post,
@@ -319,70 +650,30 @@ pub async fn chat(
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<AiChatDto>,
 ) -> Result<AjaxResult<AiChatVo>, AppError> {
-    let started = std::time::Instant::now();
-    // 1. 平台层开关（§5.39 AI-01：运行时有效配置 sys.ai.* 覆盖 config.toml）
-    let effective = state.ai_config_service.get_effective().await?;
-    if !effective.enabled {
-        record_ai_request("chat", "rejected_disabled", started);
-        return Err(AppError::forbidden(&tr!("error.ai.disabled")));
-    }
-    // 2. PAT 会话拒绝（v4.1-B2：AI 面板仅对交互式会话开放）
-    if operator.is_pat() {
-        record_ai_request("chat", "rejected_pat", started);
-        return Err(AppError::forbidden(&tr!("error.ai.pat_forbidden")));
-    }
-    // 3. 租户层能力位 ai.copilot（平台租户恒 on——平台层开关已单独校验；租户 fail-closed）
-    let tid = operator.tenant_id();
-    let fs = state.tenant_service.tenant_features(tid).await?;
-    if tid != 0 && !fs.is_on(FEATURE_AI_COPILOT) {
-        record_ai_request("chat", "rejected_capability", started);
-        return Err(AppError::forbidden(&tr!("error.ai.capability_off")));
-    }
-    // 4. 角色层：ai:chat 由 permission_middleware fail-closed 校验（路由映射已登记）。
-    let uid = operator.user_id_i64()?;
-    // 4.1 b701（R6-X1）：会话 ID 校验放在推理闸/配额之前——非法参数不得消耗配额或占用许可
-    let conversation_id =
-        match crate::ai::service::normalize_conversation_id(dto.conversation_id.as_deref()) {
-            Ok(id) => id,
-            Err(_) => {
-                return Err(AppError::bad_request(&pick_owned(
-                    "conversationId 仅允许字母、数字、-、_，且最长 64 个字符".to_string(),
-                    "conversationId allows only letters, digits, - and _ (max 64 chars)"
-                        .to_string(),
-                )));
-            }
-        };
+    let base = prepare_chat_base(&state, &operator, dto.conversation_id.as_deref(), "chat").await?;
     // 4.5 b72（AGENTS A.2）：推理并发闸，闸满立即 429（口径见 [`admit_inference`]）
-    let _inference_permit = match admit_inference(&state) {
+    let inference_permit = match admit_inference(&state) {
         Ok(p) => p,
         Err(e) => {
-            record_ai_request("chat", "rejected_busy", started);
+            record_ai_request("chat", "rejected_busy", base.started);
             return Err(e);
         }
     };
-    // 4.6 R6-Q：token 预检 + 请求数原子占位（限额全 0 时零共享态访问）
-    let limits = crate::ai::quota::AiQuotaLimits::from(&effective);
-    if let Err((e, outcome)) = enforce_ai_quota(&state, &limits, tid, uid, true).await {
-        record_ai_request("chat", outcome, started);
-        return Err(e);
-    }
-    let hidden = match load_hidden_fields(&state, &operator).await {
-        Ok(h) => h,
-        Err(e) => {
-            record_ai_request("chat", "failed", started);
-            return Err(e);
-        }
-    };
-    let semantic = match state.ai_config_service.semantic_config().await {
-        Ok(s) => s,
-        Err(e) => {
-            record_ai_request("chat", "failed", started);
-            return Err(e.into());
-        }
-    };
-    let service = AiService::new(state.db.clone(), effective.clone())
-        .with_hidden_fields(hidden)
-        .with_semantic_config(semantic);
+    let prepared =
+        prepare_chat_after_gate(&state, &operator, base, inference_permit, "chat").await?;
+    let PreparedChat {
+        base,
+        limits,
+        service,
+        inference_permit: _,
+    } = prepared;
+    let ChatBase {
+        effective,
+        tid,
+        uid,
+        conversation_id,
+        started,
+    } = base;
     // AI-02：成功/失败都留痕（spawn 不阻塞响应；写入失败仅日志）
     // b348：失败分支携带 LLM 已消耗的 token 用量（守卫拒绝时计费已发生，
     // 此前 usage 随 Err 丢弃 ⇒ 失败留痕三列 NULL，失败流量成本观测整体失真）
@@ -402,34 +693,16 @@ pub async fn chat(
             )
             .await;
             record_ai_request("chat", "failed", started);
-            let db = state.db.clone();
-            let eff = effective.clone();
-            let q = dto.question.clone();
-            let emsg = failure.error.to_string();
-            let usage = failure.token_usage;
-            let cid = conversation_id.clone();
-            crate::common::background::spawn_tracked(
-                "ai_save_history",
-                crate::common::background::LIGHT_DB_BUDGET,
-                Some(crate::observability::metrics::MetricsRegistry::global()),
-                async move {
-                    let svc = AiService::new(db, eff);
-                    svc.save_history(
-                        tid,
-                        uid,
-                        &cid,
-                        &q,
-                        "",
-                        &[],
-                        &[],
-                        0,
-                        started.elapsed().as_millis(),
-                        false,
-                        Some(&emsg),
-                        usage,
-                    )
-                    .await;
-                },
+            spawn_ai_failure_history(
+                &state,
+                &effective,
+                tid,
+                uid,
+                &conversation_id,
+                &dto.question,
+                started,
+                failure.error.to_string(),
+                failure.token_usage,
             );
             return Err(AppError::bad_request(&pick_owned(
                 format!("AI 查询失败: {}", failure.error),
@@ -485,6 +758,101 @@ pub async fn chat(
             },
         },
     ))
+}
+
+/// POST /ai/chat/stream —— 自然语言问数据（SSE 流式版，b702 / R6-X2）
+///
+/// 协议：`text/event-stream`；事件 `stage`（进度阶段）/ `delta`（模型文本增量，
+/// `attempt` 区分首次与受控重写）/ `result`（终态完整 `AiChatVo`）/ `error`（终态脱敏错误）。
+/// 入口前的平台开关/PAT/租户能力位/会话 ID/推理闸/配额/隐藏列/语义层与 `/ai/chat`
+/// 共用同一份前置函数，任何一项拒绝都在建立 SSE 之前返回普通 JSON 错误响应。
+#[utoipa::path(
+    post,
+    path = "/ai/chat/stream",
+    request_body = AiChatDto,
+    responses(
+        (status = 200, description = "SSE 事件流（stage/delta/result/error）；终态 result 的 data 与 /ai/chat 的 data 同构", content_type = "text/event-stream"),
+        (status = 400, description = "问题为空或超长"),
+        (status = 403, description = "AI 未启用、租户能力位关闭或 PAT 会话被拒"),
+        (status = 429, description = "推理并发闸已满或租户/用户日请求数/token 配额超限（Retry-After 给出重试秒数）"),
+        (status = 500, description = "服务器错误"),
+        (status = 503, description = "AI 配额共享态不可用（fail-closed）"),
+    ),
+    tag = "ai"
+)]
+pub async fn chat_stream(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    ValidatedJson(dto): ValidatedJson<AiChatDto>,
+) -> Result<Response, AppError> {
+    let base = prepare_chat_base(
+        &state,
+        &operator,
+        dto.conversation_id.as_deref(),
+        "chat_stream",
+    )
+    .await?;
+    let inference_permit = match admit_inference(&state) {
+        Ok(p) => p,
+        Err(e) => {
+            record_ai_request("chat_stream", "rejected_busy", base.started);
+            return Err(e);
+        }
+    };
+    let prepared =
+        prepare_chat_after_gate(&state, &operator, base, inference_permit, "chat_stream").await?;
+    let PreparedChat {
+        base,
+        limits,
+        service,
+        inference_permit,
+    } = prepared;
+    let ChatBase {
+        effective,
+        tid,
+        uid,
+        conversation_id,
+        started,
+    } = base;
+
+    let (tx, rx) = mpsc::channel::<AiStreamMessage>(64);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let lifecycle = Arc::new(StreamLifecycle::new("chat_stream", started));
+    let sink = AiStreamSink::new(tx.clone());
+    let error_prefix = pick_owned("AI 查询失败".to_string(), "AI query failed".to_string());
+    let fallback_error = pick_owned(
+        "AI 流式响应异常终止".to_string(),
+        "AI streaming response terminated unexpectedly".to_string(),
+    );
+    let task = ChatStreamTask {
+        state: state.clone(),
+        service,
+        effective: effective.clone(),
+        limits,
+        tid,
+        uid,
+        conversation_id,
+        question: dto.question,
+        started,
+        tx,
+        sink,
+        cancel_rx,
+        lifecycle: lifecycle.clone(),
+        error_prefix,
+    };
+    crate::common::background::spawn_tracked(
+        "ai_chat_stream",
+        chat_stream_budget(&effective),
+        Some(crate::observability::metrics::MetricsRegistry::global()),
+        run_chat_stream_task(task),
+    );
+
+    let events = event_stream_from_receiver(rx, lifecycle.clone(), fallback_error);
+    let guarded = GuardedEventStream::new(events, inference_permit, cancel_tx, lifecycle);
+    let response = Sse::new(guarded)
+        .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)))
+        .into_response();
+    Ok(response)
 }
 
 /// GET /ai/tables —— 白名单表 schema（供前端展示"可查询范围"）

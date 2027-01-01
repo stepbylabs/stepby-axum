@@ -21,6 +21,7 @@ pub mod quota;
 pub mod semantic;
 pub mod service;
 pub mod sql_guard;
+pub mod stream;
 
 /// 能力位键（与 `governance::FEATURES` 登记项逐字一致）
 pub const FEATURE_AI_COPILOT: &str = "ai.copilot";

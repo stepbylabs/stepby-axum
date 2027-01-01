@@ -494,6 +494,7 @@ struct SwaggerAssets;
         // ==================== b660：OpenAPI 历史欠账全部补全（93 条无文档路径 / 113 个 handler） ====================
         // AI 问数、配置与历史（10）
         crate::ai::handler::chat,
+        crate::ai::handler::chat_stream,
         crate::ai::handler::tables,
         crate::ai::handler::get_config,
         crate::ai::handler::update_config,
@@ -1498,6 +1499,7 @@ mod tests {
         let doc = openapi_spec();
         let expected: &[&str] = &[
             "/ai/chat",
+            "/ai/chat/stream",
             "/ai/replay",
             "/ai/tables",
             "/dashboard/stats",

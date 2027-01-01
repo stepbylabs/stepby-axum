@@ -389,6 +389,8 @@ pub(crate) fn spawn_permission_denied_audit(
 pub(crate) const PERM_ROUTE_TABLE: &[(&str, &str, &str)] = &[
     // ===== AI 助手（NL2SQL v4.1：能力位 ai.copilot + ai:chat）=====
     ("POST", "/ai/chat", "ai:chat"),
+    // b702（R6-X2）：SSE 流式问数与 /ai/chat 同权（同一业务流程的两种传输方式）
+    ("POST", "/ai/chat/stream", "ai:chat"),
     ("GET", "/ai/tables", "ai:chat"),
     // ===== 用户管理 =====
     ("GET", "/system/user/list", "system:user:list"),
@@ -2540,6 +2542,7 @@ mod tests {
             ("GET", "/system/ai/history"),
             ("DELETE", "/system/ai/history/{id}"),
             ("GET", "/system/ai/history/admin"),
+            ("POST", "/ai/chat/stream"),
             ("POST", "/ai/replay"),
             ("GET", "/system/config/configKey/{configKey}"),
             ("POST", "/system/config"),

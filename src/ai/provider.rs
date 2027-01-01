@@ -5,7 +5,9 @@
 //! 新增 provider 只需实现 [`AiProvider`] trait，路由与服务层零改动。
 
 use anyhow::{Context, Result};
+use futures::StreamExt;
 use serde::Deserialize;
+use std::pin::Pin;
 
 /// Token 用量观测（§5.57 AI-02 token 计费可见性）：
 /// OpenAI 兼容协议响应 `usage` 字段的标准三值；provider 未返回时为 None。
@@ -66,6 +68,16 @@ pub struct CompletionResult {
     pub usage: Option<TokenUsage>,
 }
 
+/// 流式补全事件：文本增量按上游到达顺序逐块产出，最终可选上报一次用量。
+#[derive(Debug, Clone)]
+pub enum CompletionChunk {
+    Text(String),
+    Usage(TokenUsage),
+}
+
+/// 流式补全事件流（`'static` 便于 handler 在 SSE 任务中独立持有）。
+pub type CompletionStream = Pin<Box<dyn futures::Stream<Item = Result<CompletionChunk>> + Send>>;
+
 /// Provider 能力抽象（ NL2SQL v4-X11：仅后端持有密钥与出站调用）
 #[async_trait::async_trait]
 pub trait AiProvider: Send + Sync {
@@ -89,6 +101,21 @@ pub trait AiProvider: Send + Sync {
             usage: None,
         })
     }
+
+    /// 流式补全（b702 / R6-X2）：默认退化为一次完整补全并作为单个文本块产出；
+    /// 支持 SSE 的 provider（OpenAI 兼容协议）覆写本方法逐块读取上游增量。
+    async fn complete_stream(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<CompletionStream> {
+        let result = self.complete_detailed(system_prompt, user_prompt).await?;
+        let mut chunks: Vec<Result<CompletionChunk>> = vec![Ok(CompletionChunk::Text(result.text))];
+        if let Some(usage) = result.usage {
+            chunks.push(Ok(CompletionChunk::Usage(usage)));
+        }
+        Ok(Box::pin(futures::stream::iter(chunks)))
+    }
 }
 
 /// OpenAI 兼容 provider（覆盖绝大多数 LLM 服务与本地推理栈）
@@ -110,6 +137,9 @@ struct ChatRequest<'a> {
     model: &'a str,
     messages: [ChatMessage<'a>; 2],
     temperature: f32,
+    /// 仅流式请求带 `stream: true`；非流式请求保持与改造前逐字节一致的载荷。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
 }
 
 #[derive(serde::Serialize)]
@@ -142,7 +172,202 @@ struct ChatMessageOut {
     content: Option<String>,
 }
 
+/// OpenAI 兼容流式分片（只取本系统需要的字段；`reasoning_content` 等思维链字段不
+/// 外传给前端，避免把上游内部推理内容带进响应）。
+#[derive(Deserialize)]
+struct ChatStreamChunk {
+    #[serde(default)]
+    choices: Vec<ChatStreamChoice>,
+    usage: Option<ChatUsage>,
+    error: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct ChatStreamChoice {
+    delta: Option<ChatStreamDelta>,
+}
+
+#[derive(Deserialize)]
+struct ChatStreamDelta {
+    content: Option<String>,
+}
+
+/// 单条 SSE `data:` 行的解析结果。
+enum SseLineAction {
+    Ignore,
+    Done,
+    Event {
+        text: Option<String>,
+        usage: Option<TokenUsage>,
+    },
+    UpstreamError,
+}
+
+fn parse_sse_data_line(raw: &[u8]) -> Result<SseLineAction> {
+    let line = std::str::from_utf8(raw).context("LLM 流式响应行不是合法 UTF-8")?;
+    let line = line.trim_end_matches('\r');
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with(':') {
+        return Ok(SseLineAction::Ignore);
+    }
+    let Some(rest) = trimmed.strip_prefix("data:") else {
+        return Ok(SseLineAction::Ignore);
+    };
+    let payload = rest.trim_start();
+    if payload == "[DONE]" {
+        return Ok(SseLineAction::Done);
+    }
+    let chunk: ChatStreamChunk = serde_json::from_str(payload).context("LLM 流式响应解析失败")?;
+    if chunk.error.is_some() {
+        tracing::warn!("LLM 流式响应返回错误事件（内容不回传客户端）");
+        return Ok(SseLineAction::UpstreamError);
+    }
+    let text = chunk
+        .choices
+        .first()
+        .and_then(|c| c.delta.as_ref())
+        .and_then(|d| d.content.as_deref())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let usage = chunk.usage.map(|u| TokenUsage {
+        prompt_tokens: u.prompt_tokens.unwrap_or(0),
+        completion_tokens: u.completion_tokens.unwrap_or(0),
+        total_tokens: u.total_tokens.unwrap_or(0),
+    });
+    if text.is_none() && usage.is_none() {
+        return Ok(SseLineAction::Ignore);
+    }
+    Ok(SseLineAction::Event { text, usage })
+}
+
+/// 把上游字节流解析成增量文本/用量事件；按字节找换行，保证跨 chunk 拆开的 UTF-8 字符
+/// 不会被错误解码。`OutboundGuard` 随流状态一起存活：只有干净读到 `[DONE]` 或 EOF
+/// 才记成功，客户端断流/上游错误/解析失败都会在 Drop 时记 `error`。
+fn openai_sse_stream<S, B>(
+    upstream: S,
+    tel: crate::observability::metrics::OutboundGuard,
+) -> CompletionStream
+where
+    S: futures::Stream<Item = reqwest::Result<B>> + Send + 'static,
+    B: AsRef<[u8]> + Send + 'static,
+{
+    struct SseState<S> {
+        upstream: Pin<Box<S>>,
+        buffer: Vec<u8>,
+        usage: Option<TokenUsage>,
+        eof: bool,
+        done: bool,
+        finished: bool,
+        tel: crate::observability::metrics::OutboundGuard,
+    }
+    let state = SseState {
+        upstream: Box::pin(upstream),
+        buffer: Vec::new(),
+        usage: None,
+        eof: false,
+        done: false,
+        finished: false,
+        tel,
+    };
+    let stream = futures::stream::unfold(state, |mut state| async move {
+        loop {
+            if state.finished {
+                return None;
+            }
+            // 收到 [DONE] 或上游 EOF 且残留行已处理完：先补发用量（若有），再干净收尾。
+            if (state.done || state.eof) && state.buffer.is_empty() {
+                if let Some(usage) = state.usage.take() {
+                    return Some((Ok(CompletionChunk::Usage(usage)), state));
+                }
+                state.tel.succeeded();
+                return None;
+            }
+            if let Some(pos) = state.buffer.iter().position(|b| *b == b'\n') {
+                let mut raw: Vec<u8> = state.buffer.drain(..=pos).collect();
+                raw.pop();
+                match parse_sse_data_line(&raw) {
+                    Ok(SseLineAction::Ignore) => continue,
+                    Ok(SseLineAction::Done) => {
+                        state.done = true;
+                        state.buffer.clear();
+                        continue;
+                    }
+                    Ok(SseLineAction::Event { text, usage }) => {
+                        if let Some(usage) = usage {
+                            state.usage = Some(usage);
+                        }
+                        if let Some(text) = text {
+                            return Some((Ok(CompletionChunk::Text(text)), state));
+                        }
+                        continue;
+                    }
+                    Ok(SseLineAction::UpstreamError) => {
+                        state.finished = true;
+                        return Some((Err(anyhow::anyhow!("LLM 流式响应返回错误")), state));
+                    }
+                    Err(error) => {
+                        state.finished = true;
+                        return Some((Err(error), state));
+                    }
+                }
+            }
+            if state.eof {
+                // 最后一行没有以换行结尾：补一个换行让它走同一解析路径。
+                state.buffer.push(b'\n');
+                continue;
+            }
+            match state.upstream.next().await {
+                Some(Ok(chunk)) => {
+                    state.buffer.extend_from_slice(chunk.as_ref());
+                }
+                Some(Err(error)) => {
+                    state.finished = true;
+                    return Some((
+                        Err(anyhow::Error::new(error)
+                            .context("LLM 流式响应读取失败（上游可能已断开连接）")),
+                        state,
+                    ));
+                }
+                None => {
+                    state.eof = true;
+                }
+            }
+        }
+    });
+    Box::pin(stream)
+}
+
 impl OpenAiCompatibleProvider {
+    /// 统一的就绪校验：base_url/api_key/出站客户端任一缺失都在发请求前给出可归因错误。
+    fn ready_client(&self) -> Result<reqwest::Client> {
+        if self.base_url.is_empty() {
+            anyhow::bail!("AI base_url 未配置（config [ai].base_url）");
+        }
+        if self.api_key.is_empty() {
+            anyhow::bail!("AI api_key 未配置（建议通过环境变量 AI_API_KEY 注入）");
+        }
+        self.client.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "LLM 出站客户端不可用：{}",
+                self.build_failure.as_deref().unwrap_or("未知原因")
+            )
+        })
+    }
+
+    fn post_chat(
+        &self,
+        client: &reqwest::Client,
+        body: &ChatRequest<'_>,
+    ) -> reqwest::RequestBuilder {
+        let url = format!("{}/chat/completions", self.base_url);
+        client
+            .post(&url)
+            // 请求级超时（与客户端级同值，取 max(1) 防"配 0 = 永不超时"的挂死形态）
+            .timeout(std::time::Duration::from_secs(self.timeout_secs.max(1)))
+            .bearer_auth(&self.api_key)
+            .json(body)
+    }
+
     pub fn new(base_url: &str, api_key: &str, model: &str, timeout_secs: u64) -> Self {
         // b144：裸 `Client::builder().build()` 的兜底是 `reqwest::Client::new()`——
         // 而 `new()` 内部就是 `builder().build().expect(...)`：**兜底路径自己会 panic**，
@@ -193,13 +418,7 @@ impl AiProvider for OpenAiCompatibleProvider {
         // b72（AGENTS #4）：LLM 出站遥测。本函数有 5 条失败出口（未配置 base_url/api_key、
         // 发送失败、非 2xx、解析失败、缺 choices 字段），故用 RAII 守卫保证"任何路径都记一次"。
         let mut tel = crate::observability::metrics::OutboundGuard::start("ai");
-        if self.base_url.is_empty() {
-            anyhow::bail!("AI base_url 未配置（config [ai].base_url）");
-        }
-        if self.api_key.is_empty() {
-            anyhow::bail!("AI api_key 未配置（建议通过环境变量 AI_API_KEY 注入）");
-        }
-        let url = format!("{}/chat/completions", self.base_url);
+        let client = self.ready_client()?;
         let body = ChatRequest {
             model: &self.model,
             messages: [
@@ -213,21 +432,10 @@ impl AiProvider for OpenAiCompatibleProvider {
                 },
             ],
             temperature: 0.1, // SQL 生成要确定性，压低随机性
+            stream: None,
         };
-        // 客户端取不到时**这次请求不得发出**，并把原因说清楚（缺的是哪一路信任库），
-        // 而不是让运维在 provider 侧的报错里猜"是不是密钥/地址写错了"。
-        let client = self.client.as_ref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "LLM 出站客户端不可用：{}",
-                self.build_failure.as_deref().unwrap_or("未知原因")
-            )
-        })?;
-        let resp = client
-            .post(&url)
-            // 请求级超时（与客户端级同值，取 max(1) 防"配 0 = 永不超时"的挂死形态）
-            .timeout(std::time::Duration::from_secs(self.timeout_secs.max(1)))
-            .bearer_auth(&self.api_key)
-            .json(&body)
+        let resp = self
+            .post_chat(&client, &body)
             .send()
             .await
             .context("LLM 请求发送失败")?;
@@ -265,10 +473,80 @@ impl AiProvider for OpenAiCompatibleProvider {
             usage,
         })
     }
+
+    async fn complete_stream(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<CompletionStream> {
+        let mut tel = crate::observability::metrics::OutboundGuard::start("ai");
+        let client = self.ready_client()?;
+        let body = ChatRequest {
+            model: &self.model,
+            messages: [
+                ChatMessage {
+                    role: "system",
+                    content: system_prompt,
+                },
+                ChatMessage {
+                    role: "user",
+                    content: user_prompt,
+                },
+            ],
+            temperature: 0.1,
+            stream: Some(true),
+        };
+        let resp = self
+            .post_chat(&client, &body)
+            .send()
+            .await
+            .context("LLM 流式请求发送失败")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let snippet =
+                crate::common::outbound_error_body::read_error_body(resp, "ai:stream").await;
+            tracing::warn!("LLM 流式服务返回异常状态 {status}，响应体摘要：{snippet}");
+            anyhow::bail!("LLM 服务返回异常状态: {status}");
+        }
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        // 少数兼容端点忽略 `stream: true` 仍返回完整 JSON：读到什么就按什么解析，
+        // 不把合法完整响应误报成 "SSE 解析失败"。
+        if !content_type.contains("text/event-stream") {
+            let text = resp
+                .text()
+                .await
+                .context("LLM 流式响应体读取失败（上游可能已断开连接）")?;
+            let parsed: ChatResponse =
+                serde_json::from_str(&text).context("LLM 流式响应解析失败（非 SSE 完整响应）")?;
+            let content = parsed
+                .choices
+                .first()
+                .and_then(|c| c.message.content.clone())
+                .context("LLM 响应缺少 choices[0].message.content")?;
+            let usage = parsed.usage.map(|u| TokenUsage {
+                prompt_tokens: u.prompt_tokens.unwrap_or(0),
+                completion_tokens: u.completion_tokens.unwrap_or(0),
+                total_tokens: u.total_tokens.unwrap_or(0),
+            });
+            tel.succeeded();
+            let mut chunks: Vec<Result<CompletionChunk>> = vec![Ok(CompletionChunk::Text(content))];
+            if let Some(usage) = usage {
+                chunks.push(Ok(CompletionChunk::Usage(usage)));
+            }
+            return Ok(Box::pin(futures::stream::iter(chunks)));
+        }
+        Ok(openai_sse_stream(resp.bytes_stream(), tel))
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::common::prod_scan::{ProdFile, Scan, prod_file};
 
     const FILE: &str = "src/ai/provider.rs";
@@ -325,5 +603,177 @@ mod tests {
             "    .unwrap_or_else(|e| { tracing::error!(%e); reqwest::Client::new() }),".to_string(),
         ];
         assert_eq!(unbounded_build_sites(&ok), 0, "合规的响亮兜底不得误报");
+    }
+
+    // ==================== b702（R6-X2）SSE 流式解析与真实 HTTP 往返 ====================
+
+    use futures::StreamExt;
+    use std::convert::Infallible;
+
+    /// 纯字节流解析：分片落在 JSON 中间、多字节 UTF-8 字符中间都能正确重组；
+    /// usage 与 [DONE] 在末尾补发一次，不丢增量文本。
+    #[tokio::test]
+    async fn openai_sse_stream_reassembles_split_chunks_and_usage() {
+        let payload = concat!(
+            ": keep-alive\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"，世界\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":4,\"total_tokens\":11}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let bytes = payload.as_bytes();
+        // 每 3 字节切一刀：必然切开多字节 UTF-8 与 JSON 行
+        let chunks: Vec<Vec<u8>> = bytes.chunks(3).map(|c| c.to_vec()).collect();
+        let upstream = futures::stream::iter(
+            chunks
+                .into_iter()
+                .map(Ok::<Vec<u8>, reqwest::Error>)
+                .collect::<Vec<_>>(),
+        );
+        let tel = crate::observability::metrics::OutboundGuard::start("ai");
+        let mut stream = openai_sse_stream(upstream, tel);
+        let mut text = String::new();
+        let mut usage = None;
+        while let Some(item) = stream.next().await {
+            match item.expect("合法 SSE 分片不应报错") {
+                CompletionChunk::Text(delta) => text.push_str(&delta),
+                CompletionChunk::Usage(u) => usage = Some(u),
+            }
+        }
+        assert_eq!(text, "你好，世界");
+        let usage = usage.expect("末尾 usage 必须被解析并产出");
+        assert_eq!(usage.total_tokens, 11);
+    }
+
+    #[tokio::test]
+    async fn openai_sse_stream_reports_malformed_and_upstream_error_events() {
+        let malformed = futures::stream::iter(vec![Ok::<Vec<u8>, reqwest::Error>(
+            b"data: {not-json}\n\n".to_vec(),
+        )]);
+        let mut stream = openai_sse_stream(
+            malformed,
+            crate::observability::metrics::OutboundGuard::start("ai"),
+        );
+        let err = stream
+            .next()
+            .await
+            .expect("应产出一个错误项")
+            .expect_err("畸形 JSON 必须报错");
+        assert!(
+            err.to_string().contains("LLM 流式响应解析失败"),
+            "错误必须可归因: {err}"
+        );
+
+        let upstream_error = futures::stream::iter(vec![Ok::<Vec<u8>, reqwest::Error>(
+            b"data: {\"error\":{\"message\":\"quota exceeded\"}}\n\n".to_vec(),
+        )]);
+        let mut stream = openai_sse_stream(
+            upstream_error,
+            crate::observability::metrics::OutboundGuard::start("ai"),
+        );
+        let err = stream
+            .next()
+            .await
+            .expect("应产出一个错误项")
+            .expect_err("上游 error 事件必须报错");
+        assert!(
+            err.to_string().contains("LLM 流式响应返回错误"),
+            "不得把上游 error 当正常输出: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_stream_reads_openai_compatible_sse_endpoint() {
+        use axum::response::sse::{Event, Sse};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let addr = listener.local_addr().expect("stub addr");
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(
+                |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    assert_eq!(
+                        body["stream"], true,
+                        "流式请求必须向 OpenAI 兼容端点传 stream:true"
+                    );
+                    let chunks: Vec<Result<Event, Infallible>> = vec![
+                        Ok(Event::default().data(
+                            serde_json::json!({"choices":[{"delta":{"content":"SELECT "}}]})
+                                .to_string(),
+                        )),
+                        Ok(Event::default().data(
+                            serde_json::json!({"choices":[{"delta":{"content":"1"}}]}).to_string(),
+                        )),
+                        Ok(Event::default().data("[DONE]")),
+                    ];
+                    Sse::new(futures::stream::iter(chunks))
+                },
+            ),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let provider = OpenAiCompatibleProvider::new(
+            &format!("http://127.0.0.1:{}/v1", addr.port()),
+            "test-key",
+            "test-model",
+            10,
+        );
+        let mut stream = provider
+            .complete_stream("system", "question")
+            .await
+            .expect("发起流式请求");
+        let mut text = String::new();
+        while let Some(item) = stream.next().await {
+            if let CompletionChunk::Text(delta) = item.expect("流式分片") {
+                text.push_str(&delta);
+            }
+        }
+        server.abort();
+        assert_eq!(text, "SELECT 1");
+    }
+
+    #[tokio::test]
+    async fn complete_stream_falls_back_when_endpoint_returns_plain_json() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let addr = listener.local_addr().expect("stub addr");
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|| async {
+                // 模拟忽略 stream:true、直接返回完整 JSON 的兼容端点
+                axum::Json(serde_json::json!({
+                    "choices": [{ "message": { "content": "SELECT 42" } }],
+                    "usage": { "prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5 }
+                }))
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let provider = OpenAiCompatibleProvider::new(
+            &format!("http://127.0.0.1:{}/v1", addr.port()),
+            "test-key",
+            "test-model",
+            10,
+        );
+        let mut stream = provider
+            .complete_stream("system", "question")
+            .await
+            .expect("发起流式请求");
+        let mut text = String::new();
+        let mut usage = None;
+        while let Some(item) = stream.next().await {
+            match item.expect("兼容回退分片") {
+                CompletionChunk::Text(delta) => text.push_str(&delta),
+                CompletionChunk::Usage(u) => usage = Some(u),
+            }
+        }
+        server.abort();
+        assert_eq!(text, "SELECT 42");
+        assert_eq!(usage.expect("usage").total_tokens, 5);
     }
 }
