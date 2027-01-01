@@ -410,7 +410,10 @@ mod fail_closed_mod {
                 let block = spawn_window(&prod, idx);
                 // 走 background helper 即视为两项齐备（超时与 panic 隔离都发生在 helper 内部，
                 // 调用点文本看不到 catch_unwind）
-                let via_helper = block.contains("run_tracked(") || block.contains("spawn_tracked(");
+                let via_helper = block.contains("run_tracked(")
+                    || block.contains("run_tracked_capture(")
+                    || block.contains("spawn_tracked(")
+                    || block.contains("spawn_tracked_capture(");
                 let panic_guarded =
                     block.contains("catch_unwind") || block.contains("AssertUnwindSafe");
                 let time_guarded = block.contains("timeout(");

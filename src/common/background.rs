@@ -47,22 +47,20 @@ impl TaskOutcome {
 }
 
 /// 执行一个受守卫的一次性后台任务：超时 → 记 WARN；panic → 隔离并记 WARN；两者都计入指标。
-///
-/// 供测试直接 await；业务侧用 [`spawn_tracked`]。
-pub async fn run_tracked<T: Send + 'static>(
+async fn run_tracked_capture<T: Send + 'static>(
     label: &'static str,
     budget: Duration,
     metrics: Option<Arc<MetricsRegistry>>,
     task: impl Future<Output = T> + Send + 'static,
-) -> TaskOutcome {
+) -> (TaskOutcome, Option<T>) {
     let started = Instant::now();
     // Pin<Box<_>> 使 `Unpin` 成立（async block 本身 !Unpin），同时保留 Send 供 spawn 使用
-    let outcome =
+    let (outcome, value) =
         match tokio::time::timeout(budget, AssertUnwindSafe(Box::pin(task)).catch_unwind()).await {
-            Ok(Ok(_)) => TaskOutcome::Completed,
+            Ok(Ok(value)) => (TaskOutcome::Completed, Some(value)),
             // panic payload 可能是任意类型（非 Send），只记"已隔离"，不尝试打印载荷
-            Ok(Err(_)) => TaskOutcome::Panicked,
-            Err(_) => TaskOutcome::TimedOut,
+            Ok(Err(_)) => (TaskOutcome::Panicked, None),
+            Err(_) => (TaskOutcome::TimedOut, None),
         };
     let secs = started.elapsed().as_secs_f64();
     match outcome {
@@ -81,10 +79,24 @@ pub async fn run_tracked<T: Send + 'static>(
     if let Some(m) = metrics {
         m.record_outbound(&format!("bg:{label}"), outcome.as_str(), secs);
     }
-    outcome
+    (outcome, value)
 }
 
-/// 在当前运行时上派生一个受守卫的后台任务（丢弃 `JoinHandle` = 有意 detached）。
+/// 执行一个受守卫的一次性后台任务并只返回结局（供测试直接 await；业务侧用 [`spawn_tracked`]）。
+pub async fn run_tracked<T: Send + 'static>(
+    label: &'static str,
+    budget: Duration,
+    metrics: Option<Arc<MetricsRegistry>>,
+    task: impl Future<Output = T> + Send + 'static,
+) -> TaskOutcome {
+    run_tracked_capture(label, budget, metrics, task).await.0
+}
+
+/// 在当前运行时上派生一个受守卫的后台任务（fire-and-forget 形态），返回可 await 的句柄。
+///
+/// **取消语义**：调用方丢弃/取消 `await` 只 detach，不取消已 spawn 的任务。需要读取任务
+/// 返回值时改用 [`spawn_tracked_capture`]（本函数丢弃输出，适合审计/遥测等不需要结果的
+/// 写操作；handler 若把 `None` 当失败处理，必须用 capture 版才能区分正常完成与超时/panic）。
 pub fn spawn_tracked<T: Send + 'static>(
     label: &'static str,
     budget: Duration,
@@ -92,8 +104,23 @@ pub fn spawn_tracked<T: Send + 'static>(
     task: impl Future<Output = T> + Send + 'static,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        run_tracked(label, budget, metrics, task).await;
+        let _ = run_tracked_capture(label, budget, metrics, task).await;
     })
+}
+
+/// 与 [`spawn_tracked`] 同一守卫实现，但把任务输出带回等待句柄（`None` = panic 或超时）。
+///
+/// **取消语义**：与 `spawn_tracked` 相同——调用方丢弃/取消 `await` 只 detach，不取消已
+/// spawn 的任务。Alertmanager 入站等 HTTP 调用方（Alertmanager）超时断开时，正在进行的
+/// 投递必须继续完成，否则「已占去重键、却未落发送日志」会让重试被误判 duplicate，通知
+/// 永久丢失；调用方正常等待句柄时又能把 200 摘要/503 映射回调用方。
+pub fn spawn_tracked_capture<T: Send + 'static>(
+    label: &'static str,
+    budget: Duration,
+    metrics: Option<Arc<MetricsRegistry>>,
+    task: impl Future<Output = T> + Send + 'static,
+) -> JoinHandle<Option<T>> {
+    tokio::spawn(async move { run_tracked_capture(label, budget, metrics, task).await.1 })
 }
 
 #[cfg(test)]
@@ -204,5 +231,39 @@ mod tests {
         })
         .await
         .expect("等待方被取消后，已 spawn 的任务仍必须继续执行到完成");
+    }
+
+    /// b696：正常完成时 `spawn_tracked` 的等待句柄必须把任务输出带回来（Alertmanager 入站
+    /// 依赖它把 200 摘要/503 映射回调用方）；panic 与超时则统一返回 `None`（handler 映射 503）。
+    #[tokio::test]
+    async fn spawned_task_returns_output_or_none_on_panic_and_timeout() {
+        let ok = spawn_tracked_capture("spawned_value", budget(), None, async { 42u32 });
+        assert_eq!(
+            ok.await.expect("joiner 必须正常完成"),
+            Some(42),
+            "正常完成必须返回任务输出"
+        );
+
+        let panicked = spawn_tracked_capture("spawned_panic", budget(), None, async {
+            panic!("boom: spawned panic must be isolated");
+        });
+        assert_eq!(
+            panicked.await.expect("panic 被隔离后 joiner 仍返回 Ok"),
+            None,
+            "任务 panic 必须返回 None 而不是把 panic 抛给等待方"
+        );
+
+        let timed_out =
+            spawn_tracked_capture("spawned_timeout", Duration::from_millis(20), None, async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                7u8
+            });
+        assert_eq!(
+            timed_out
+                .await
+                .expect("超时由 run_tracked 内层处理，joiner 仍返回 Ok"),
+            None,
+            "任务超时必须返回 None"
+        );
     }
 }

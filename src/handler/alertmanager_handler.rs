@@ -105,7 +105,27 @@ pub async fn webhook(
         state.observability.metrics.clone(),
     )
     .with_ws_hub(state.ws_hub.clone());
-    match service.process(payload).await {
+    // b696：Alertmanager 的 HTTP 客户端 deadline 可能早于慢速 SMTP 投递完成（真实联调中
+    // 1s group_interval 下第一次请求在 SMTP 返回前被取消）。把整段 `process` 放进受守卫的
+    // 后台任务并 await：正常时保持原有同步结果；调用方超时断开时只 detach、不取消任务，
+    // 已占用的去重键由任务完成后落到真实发送日志，避免「重试被误判 duplicate」而丢告警。
+    let metrics = state.observability.metrics.clone();
+    let handle = crate::common::background::spawn_tracked_capture(
+        "alertmanager_webhook",
+        std::time::Duration::from_secs(120),
+        Some(metrics),
+        async move { service.process(payload).await },
+    );
+    let result = match handle.await {
+        Ok(Some(result)) => result,
+        Ok(None) | Err(_) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "alertmanager processing interrupted",
+            );
+        }
+    };
+    match result {
         Ok(result) => json_response(StatusCode::OK, result),
         Err(AlertmanagerWebhookError::InvalidPayload(reason)) => {
             error_response(StatusCode::BAD_REQUEST, reason)

@@ -23,6 +23,10 @@
 //! - 消息投递内部复用 `send_resolved`：失败时既有消息重试链以 status='2' 行兜底，
 //!   此时保留去重键避免「内部重试 + Alertmanager 重试」双重投递；仅当发送日志本身
 //!   落库失败（无任何重试载体，`SendLogPersistFailed`）时删除去重键并 503。
+//! - b696（真实 Alertmanager 联调复现）：Alertmanager 的 HTTP deadline 可能早于慢速 SMTP
+//!   投递完成而中途断开。handler 用 `spawn_tracked_capture` 把 `process` 放进取消安全任务：
+//!   断开只会 detach 不会取消投递；去重键由 `IdempotencySlot` RAII 守卫持有（任务被超时/
+//!   panic 丢弃时 Drop 后台删键），只有落库成 status='0' 才算 sent，status='2' 计 queued。
 //! - 路由引用的模板/渠道/收件人缺失属于服务端配置错误：返回 503 而不是 200 静默丢告警，
 //!   让 Alertmanager 持续重试并在指标 `misconfigured` 上可见。
 
@@ -128,6 +132,13 @@ pub struct AlertmanagerService {
     metrics: Arc<MetricsRegistry>,
 }
 
+// b696：去重键复用 `common::idempotency_slot::IdempotencySlot`（b184/b530 的「已抢占键」
+// RAII 守卫，幂等中间件与写闸同源）：受理并落发送日志后 `keep()` 解除守卫；发送日志落库
+// 失败（无可重试载体）时 `release()` 删除键；请求 future 被取消/超时/panic 丢弃时由 Drop
+// 派生后台删除，让 Alertmanager 重试能重新认领并真实投递。重复实现一份守卫会分裂取消
+// 安全语义（AGENTS 铁律 5），故此处只复用，不再内联 Drop/spawn 逻辑。
+use crate::common::idempotency_slot::IdempotencySlot;
+
 impl AlertmanagerService {
     pub fn new(
         db: DatabaseConnection,
@@ -205,13 +216,17 @@ impl AlertmanagerService {
             let fingerprint_raw = alert_fingerprint(alert);
             let dedup_key = dedup_key(&payload.receiver, &fingerprint_raw, &alert.status, route);
             let dedup_enabled = cfg.dedup_ttl_secs > 0;
+            let mut dedup_guard: Option<IdempotencySlot<dyn SharedStore>> = None;
             if dedup_enabled {
                 match self
                     .store
                     .set_nx_ex(&dedup_key, "1", cfg.dedup_ttl_secs)
                     .await
                 {
-                    Ok(true) => {}
+                    Ok(true) => {
+                        dedup_guard =
+                            Some(IdempotencySlot::new(self.store.clone(), dedup_key.clone()));
+                    }
                     Ok(false) => {
                         result.duplicates += 1;
                         self.metrics.record_alertmanager_event("duplicate");
@@ -245,9 +260,24 @@ impl AlertmanagerService {
                 )
                 .await
             {
-                Ok(_) => {
-                    result.sent += 1;
-                    self.metrics.record_alertmanager_event("sent");
+                Ok(model) => {
+                    // 已落发送日志行（status='0' 即时送达，或 status='2' 待内部重试链），
+                    // 去重键必须保留以避免「内部重试 + Alertmanager 重试」双投。
+                    if let Some(guard) = dedup_guard.as_mut() {
+                        guard.keep();
+                    }
+                    if send_log_delivered_immediately(model.status.as_deref()) {
+                        result.sent += 1;
+                        self.metrics.record_alertmanager_event("sent");
+                    } else {
+                        result.queued += 1;
+                        self.metrics.record_alertmanager_event("queued");
+                        tracing::warn!(
+                            log_id = model.log_id,
+                            status = ?model.status,
+                            "Alertmanager webhook 投递未即时送达，已落待重试日志行"
+                        );
+                    }
                 }
                 Err(err) => {
                     let persist_failed = err
@@ -256,9 +286,10 @@ impl AlertmanagerService {
                         .and_then(|s| s.downcast_ref::<SendLogPersistFailed>())
                         .is_some();
                     if persist_failed {
-                        if dedup_enabled {
-                            // 删除失败无法再保证重试幂等，仍按存储不可用返回；键会按 TTL 自愈
-                            let _ = self.store.del(&[dedup_key]).await;
+                        if let Some(guard) = dedup_guard.as_mut() {
+                            // 删除失败由 IdempotencySlot 记录告警并按 TTL 自愈；不能保留
+                            // armed 等 Drop 再删一次（release 是幂等守卫的统一口径）。
+                            guard.release().await;
                         }
                         self.metrics.record_alertmanager_event("send_failed");
                         tracing::error!(
@@ -269,6 +300,9 @@ impl AlertmanagerService {
                     }
                     // 发送日志已落 status='2' 待重试行，由既有消息重试链兜底；
                     // 保留去重键避免 Alertmanager 重试造成双投。
+                    if let Some(guard) = dedup_guard.as_mut() {
+                        guard.keep();
+                    }
                     result.queued += 1;
                     self.metrics.record_alertmanager_event("queued");
                     tracing::warn!(
@@ -277,6 +311,7 @@ impl AlertmanagerService {
                     );
                 }
             }
+            drop(dedup_guard);
         }
 
         self.metrics.record_alertmanager_event("accepted");
@@ -316,6 +351,12 @@ impl AlertmanagerService {
             to_addr,
         })
     }
+}
+
+/// 发送日志行是否属于「即时送达」：仅 `status='0'` 计 sent；`status='2'`（模板/渠道派发失败
+/// 但日志行已落库，等待内部重试链）与 `status='1'` 都必须计 queued，不能记成已投递。
+fn send_log_delivered_immediately(status: Option<&str>) -> bool {
+    status == Some("0")
 }
 
 struct ResolvedRoute {
@@ -773,5 +814,16 @@ mod tests {
             cfg.validate_self().is_ok(),
             "routes 非空时只校验生效路由，忽略 legacy route"
         );
+    }
+
+    #[test]
+    fn only_status_zero_counts_as_immediately_delivered() {
+        assert!(send_log_delivered_immediately(Some("0")));
+        assert!(
+            !send_log_delivered_immediately(Some("2")),
+            "status='2' 已落待重试日志行但派发失败，必须计 queued 而不是 sent"
+        );
+        assert!(!send_log_delivered_immediately(Some("1")));
+        assert!(!send_log_delivered_immediately(None));
     }
 }
