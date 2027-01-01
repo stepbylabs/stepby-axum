@@ -60,7 +60,7 @@ pub struct DataRuleContext {
 pub enum RuleOperand {
     /// 标量数值（fixed 可解析为 i64 或动态用户/部门/租户 ID）
     Number(i64),
-    /// 标量字符串（fixed 非数值，或 like 的 `%pattern%`）
+    /// 标量字符串（fixed 非数值；like 时为原始子串，由 Condition / AI SQL 两处消费方各自包 `%`）
     Text(String),
     /// IN 数值列表（current_dept_children 的部门子树）
     NumberList(Vec<i64>),
@@ -648,11 +648,12 @@ impl DataRuleService {
                         return None;
                     }
                     // b185：like 模式串只允许 fixed 且非空；其它值类型没有输入框，
-                    // 硬拼 `%` 会匹配全表。
+                    // 硬拼 `%` 会匹配全表。通配符包装留在 `build_conditions` 调用点，
+                    // 保持 b74 B2 形状锁能审计该 like 站点（白名单登记同源）。
                     return Some(EvaluatedRule {
                         field_name: r.field_name.clone(),
                         op: "like".into(),
-                        operand: RuleOperand::Text(format!("%{v}%")),
+                        operand: RuleOperand::Text(v),
                     });
                 }
                 match v.parse::<i64>() {
@@ -729,7 +730,7 @@ impl DataRuleService {
                 ("ge", RuleOperand::Text(v)) => field_expr.gte(Expr::value(v)),
                 ("le", RuleOperand::Number(v)) => field_expr.lte(Expr::value(v)),
                 ("le", RuleOperand::Text(v)) => field_expr.lte(Expr::value(v)),
-                ("like", RuleOperand::Text(v)) => field_expr.like(v),
+                ("like", RuleOperand::Text(v)) => field_expr.like(format!("%{v}%")),
                 ("in", RuleOperand::NumberList(v)) => field_expr.is_in(v),
                 ("in", RuleOperand::TextList(v)) => field_expr.is_in(v),
                 _ => continue,

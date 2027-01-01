@@ -294,7 +294,7 @@ mod tests {
         "src/service/data_rule_service.rs",
         // 判据报出的违规串从 `.like(` 起算（不含接收者 `field_expr.`），
         // 登记串必须与那个形状逐字对齐，否则"登记了却永远不命中"。
-        r#".like(format!("%{}%", r.rule_value.as_deref().unwrap_or("")))"#,
+        r#".like(format!("%{v}%"))"#,
         "b74 B2：数据规则 like 的 rule_value 由管理员编写，`%` 是**有意**的通配符；\
          且 like_escape 的 100 字符兜底会砍掉 500 字符规则能力（写入侧另有 RULE_VALUE_MAX 上限）",
     )];

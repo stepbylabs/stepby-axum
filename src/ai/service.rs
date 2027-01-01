@@ -690,7 +690,14 @@ impl AiService {
         };
         let rhs = match &rule.operand {
             RuleOperand::Number(n) => n.to_string(),
-            RuleOperand::Text(s) => Self::sql_string_literal(s, backend),
+            RuleOperand::Text(s) => {
+                let rendered = if rule.op == "like" {
+                    format!("%{s}%")
+                } else {
+                    s.clone()
+                };
+                Self::sql_string_literal(&rendered, backend)
+            }
             RuleOperand::NumberList(items) if !items.is_empty() => format!(
                 "({})",
                 items
@@ -2454,5 +2461,37 @@ mod tests {
         let (_, rows) = svc.execute_rows(&exec_norole).await.expect("执行");
         let ids: Vec<i64> = rows.iter().filter_map(|r| r["user_id"].as_i64()).collect();
         assert_eq!(ids, vec![8807]);
+    }
+
+    /// b698 S2：规则操作数 `Text` 存原始值后，AI 侧渲染 like 必须自行包 `%`
+    /// （与管理面 `DataRuleService::build_conditions` 的 `%{v}%` 同口径），非 like 不得误加通配符。
+    #[test]
+    fn s2_render_rule_clause_like_wraps_pattern_without_affecting_eq() {
+        let rule = |op: &str, value: &str| EvaluatedRule {
+            field_name: "user_name".into(),
+            op: op.into(),
+            operand: RuleOperand::Text(value.into()),
+        };
+        let like = AiService::render_rule_clause(
+            "sys_user.user_name",
+            &rule("like", "ali"),
+            DbBackend::Sqlite,
+        )
+        .expect("like 规则应可渲染");
+        assert_eq!(like, "sys_user.user_name LIKE '%ali%'");
+        let eq = AiService::render_rule_clause(
+            "sys_user.user_name",
+            &rule("eq", "ali"),
+            DbBackend::Sqlite,
+        )
+        .expect("eq 规则应可渲染");
+        assert_eq!(eq, "sys_user.user_name = 'ali'");
+        let quoted = AiService::render_rule_clause(
+            "sys_user.user_name",
+            &rule("like", "O'Brien"),
+            DbBackend::Sqlite,
+        )
+        .expect("含单引号 like 规则应转义");
+        assert_eq!(quoted, "sys_user.user_name LIKE '%O''Brien%'");
     }
 }

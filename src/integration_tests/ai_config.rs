@@ -408,7 +408,8 @@ async fn test_ai_config_across_deployment_modes() {
 }
 
 /// AI-02 重放三断言（§5.49 遗漏修复：决策 2"SQL 可重放"补真实实现）：
-/// ①成功重放：本人成功历史 → guard 重校验 + 受控执行返回结果；
+/// ①成功重放：本人成功历史 → guard 重校验 + 受控执行返回结果（b698 S2 后超管 uid=1 短路 DP-01；
+///   非超管无角色 uid=100 重放同一 SQL 按 DP-01「仅本人」只剩空集，作为边界对照）；
 /// ②横向越权：他人历史 id 重放 → 拒绝；
 /// ③失败留痕行（sql_text 空）→ 明确拒绝不可重放。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -417,12 +418,19 @@ async fn test_ai_replay_guard_and_ownership() {
     let db = &ctx.state.db;
     let backend = DatabaseBackend::Sqlite;
 
-    // 造三条历史：user 100 的成功行（真 SQL）/ 失败行（sql_text 空）/ user 200 的成功行
+    // 造四条历史：超管 uid=1 的成功行（真 SQL，DP-01 短路）/ user 100 的成功行（真 SQL，
+    // 非超管无角色 → DP-01 仅本人）/ 失败行（sql_text 空）/ user 200 的成功行
     for (id, uid, q, sql) in [
+        (
+            9004i64,
+            1i64,
+            "超管重放成功用例",
+            "SELECT user_id, user_name FROM sys_user WHERE user_id = 1",
+        ),
         (
             9001i64,
             100i64,
-            "重放成功用例",
+            "无角色重放（DP-01 仅本人）",
             "SELECT user_id, user_name FROM sys_user WHERE user_id = 1",
         ),
         (9002i64, 100i64, "失败留痕行", ""),
@@ -446,12 +454,23 @@ async fn test_ai_replay_guard_and_ownership() {
     let effective = ctx.state.ai_config_service.get_effective().await.unwrap();
     let svc = crate::ai::service::AiService::new(ctx.state.db.clone(), effective);
 
-    // ① 成功重放：guard 重校验通过 → 受控执行返回行
-    let outcome = svc.replay(9001, 0, 100).await.expect("重放成功历史应通过");
+    // ① 成功重放（超管 uid=1，DP-01 短路）：guard 重校验通过 → 受控执行返回种子行
+    let outcome = svc.replay(9004, 0, 1).await.expect("重放成功历史应通过");
     assert_eq!(outcome.tables, vec!["sys_user"], "重放应报告引用表");
     assert!(
         !outcome.rows.is_empty(),
-        "sys_user 有种子行，重放应返回数据"
+        "sys_user 有种子行，超管重放应返回数据"
+    );
+
+    // ①b 非超管无角色 uid=100 重放同一 SQL：DP-01 仅本人谓词生效 → 查不到 user_id=1
+    let restricted = svc
+        .replay(9001, 0, 100)
+        .await
+        .expect("重放本人历史应通过（仅结果受数据权限约束）");
+    assert_eq!(restricted.tables, vec!["sys_user"], "受限重放应报告引用表");
+    assert!(
+        restricted.rows.is_empty(),
+        "无角色用户重放只能见本人数据，不得看到 user_id=1 种子行"
     );
 
     // ② 横向越权：user 100 重放 user 200 的行 → 拒绝
