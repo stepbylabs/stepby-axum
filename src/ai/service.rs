@@ -245,37 +245,43 @@ impl AiService {
             // 列名与列型是喂给模型的 schema 文本本身：读失败折成空串会得到
             // `- orders(,)` 这种**看着合法**的残缺 schema，模型据此生成的 SQL 只会莫名其妙失败，
             // 而运维从界面看不出"schema 探测坏了"。这里函数已在 Result 链上，一律上抛。
-            let mut cols = Vec::with_capacity(rows.len());
-            let mut has_del_flag = false;
-            let mut has_sensitive_columns = false;
-            let mut hidden_columns: Vec<String> = Vec::new();
-            let table_hidden = self.hidden_columns_for(table);
+            let mut raw_columns = Vec::with_capacity(rows.len());
             for r in &rows {
                 let name = crate::common::raw_cell::required_str(r, "name")
                     .map_err(|e| anyhow::anyhow!("表 `{table}` 的 information_schema 列名：{e}"))?;
                 let col_type = crate::common::raw_cell::required_str(r, "type")
                     .map_err(|e| anyhow::anyhow!("表 `{table}` 的 information_schema 列型：{e}"))?;
-                let name_lower = name.to_ascii_lowercase();
-                if name_lower == "del_flag" {
-                    has_del_flag = true;
-                }
-                // 字段级权限（M2）：当前角色被隐藏的列与敏感列一样从 prompt/tables 剔除，
-                // 但单独记录到 hidden_columns 供守卫按表拒绝显式引用。
-                if table_hidden.contains(&name_lower) {
-                    hidden_columns.push(name_lower);
-                    continue;
-                }
-                // S1：敏感列不进入 schema（提示词与 /ai/tables 均看不到）；但表级标记
-                // 保留，守卫据此拒绝 `SELECT *` / `alias.*`。
-                if policy::is_sensitive_column_name(&name) {
-                    has_sensitive_columns = true;
-                    continue;
-                }
-                cols.push((name, col_type));
+                raw_columns.push((name, col_type));
             }
+            let table_hidden = self.hidden_columns_for(table);
+            // 能力标记从真实列集合派生（不可变）：不写"先 false 后置 true"的可变占位形态，
+            // 否则占位能力位门禁（R1）会把它当成恒假能力位——这里确实是逐列算出来的。
+            let has_del_flag = raw_columns
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("del_flag"));
+            let mut hidden_columns: Vec<String> = raw_columns
+                .iter()
+                .map(|(name, _)| name.to_ascii_lowercase())
+                .filter(|name| table_hidden.contains(name))
+                .collect();
+            // 字段级权限（M2）：当前角色被隐藏的列与敏感列一样从 prompt/tables 剔除，
+            // 但单独记录到 hidden_columns 供守卫按表拒绝显式引用。
+            hidden_columns.sort();
+            hidden_columns.dedup();
+            // S1：敏感列不进入 schema（提示词与 /ai/tables 均看不到）；但表级标记
+            // 保留，守卫据此拒绝 `SELECT *` / `alias.*`。
+            let has_sensitive_columns = raw_columns.iter().any(|(name, _)| {
+                let lower = name.to_ascii_lowercase();
+                !table_hidden.contains(&lower) && policy::is_sensitive_column_name(name)
+            });
+            let cols: Vec<(String, String)> = raw_columns
+                .into_iter()
+                .filter(|(name, _)| {
+                    let lower = name.to_ascii_lowercase();
+                    !table_hidden.contains(&lower) && !policy::is_sensitive_column_name(name)
+                })
+                .collect();
             if !cols.is_empty() {
-                hidden_columns.sort();
-                hidden_columns.dedup();
                 out.push(TableSchema {
                     name: table.clone(),
                     columns: cols,

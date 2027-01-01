@@ -6,7 +6,7 @@
 //! 1. [`crate::ai::service::AiService::build_schema`]：构建喂给 LLM 的 schema 时剔除敏感列；
 //! 2. [`crate::ai::sql_guard::guard`]：拒绝显式引用敏感列、以及在含敏感列的表上使用
 //!    `SELECT *` / `alias.*`；
-//! 3. [`crate::ai::service::AiService::execute_rows`]：返回前按结果列名做兜底剔除
+//! 3. `AiService::execute_rows_with_hidden`：返回前按结果列名做兜底剔除
 //!    （即使前两道被新语法绕过，凭据类列也不会落进响应体/历史记录列清单）。
 //!
 //! 判定方向：**宁严勿松**。清单按列名（库列名与序列化列名同形，均为 snake_case）
