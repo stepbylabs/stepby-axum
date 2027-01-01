@@ -70,6 +70,13 @@ const EXTRA_TOUR_KEY: &str = "tourSeenVersion";
 const EXTRA_FILTER_SCHEMES_KEY: &str = "filterSchemes";
 /// `extra` 扩展列里承载各导入模块模板字段偏好的键名（b641）。
 const EXTRA_IMPORT_TEMPLATE_PREFS_KEY: &str = "importTemplatePrefs";
+/// `extra` 扩展列里承载 AI 问数常用问题收藏的键名（b701：R6-X1）。
+const EXTRA_AI_FAVORITES_KEY: &str = "aiFavorites";
+
+/// 单个用户最多保存的 AI 常用问题数（与筛选方案同口径，防 extra 无界膨胀）。
+pub const MAX_AI_FAVORITES: usize = 30;
+/// AI 收藏问题最大字符数（与 `/ai/chat` 问题长度上限一致）。
+pub const MAX_AI_FAVORITE_QUESTION_CHARS: usize = 500;
 
 /// 单个用户最多保存的筛选方案数（总上限，防 extra 无界膨胀）。
 pub const MAX_FILTER_SCHEMES: usize = 30;
@@ -169,6 +176,64 @@ fn extra_with_filter_schemes(
         Some(serde_json::to_value(schemes)?)
     };
     Ok(extra_with_json_key(extra, EXTRA_FILTER_SCHEMES_KEY, value))
+}
+
+/// 从 `extra.aiFavorites` 解析 AI 常用问题；单条损坏只跳过该条，不拖垮其余收藏。
+fn extra_ai_favorites(extra: Option<&str>) -> Vec<AiFavorite> {
+    let Some(arr) = extra_object(extra)
+        .get(EXTRA_AI_FAVORITES_KEY)
+        .and_then(|v| v.as_array())
+        .cloned()
+    else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .filter_map(|item| serde_json::from_value::<AiFavorite>(item).ok())
+        .filter(|item| !item.id.trim().is_empty() && !item.question.trim().is_empty())
+        .collect()
+}
+
+/// 把 AI 常用问题写进 `extra`，保留其它键；空列表移除该键。
+fn extra_with_ai_favorites(
+    extra: Option<&str>,
+    favorites: &[AiFavorite],
+) -> Result<Option<String>, ServiceError> {
+    let value = if favorites.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_value(favorites)?)
+    };
+    Ok(extra_with_json_key(extra, EXTRA_AI_FAVORITES_KEY, value))
+}
+
+/// AI 常用问题排序：最近收藏在前；同一毫秒按 id 升序保证稳定。
+fn sort_ai_favorites(favorites: &mut [AiFavorite]) {
+    favorites.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+/// 校验并归一 AI 收藏问题（trim + 长度 + 控制字符）。
+fn validate_ai_favorite_question(raw: &str) -> Result<String, ServiceError> {
+    let question = raw.trim();
+    if question.is_empty() || question.chars().count() > MAX_AI_FAVORITE_QUESTION_CHARS {
+        return Err(ServiceError::bad_request(crate::common::i18n::pick(
+            "收藏问题长度必须在 1-500 个字符之间",
+            "Favorite question must be 1-500 characters",
+        )));
+    }
+    if question
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(ServiceError::bad_request(crate::common::i18n::pick(
+            "收藏问题不能包含控制字符",
+            "Favorite question must not contain control characters",
+        )));
+    }
+    Ok(question.to_string())
 }
 
 /// 从 `extra.importTemplatePrefs` 解析用户各导入模块的模板字段偏好（b641）。
@@ -375,6 +440,24 @@ pub struct SavedFilterScheme {
     pub owner_name: Option<String>,
 }
 
+/// b701（R6-X1）：AI 问数常用问题收藏（落在 `sys_user_pref.extra.aiFavorites`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AiFavorite {
+    pub id: String,
+    pub question: String,
+    /// 收藏时间（Unix 毫秒）
+    pub created_at: i64,
+}
+
+/// b701（R6-X1）：收藏 AI 问题入参。
+#[derive(Debug, Deserialize, Validate, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AiFavoriteSaveDto {
+    #[garde(length(chars, min = 1, max = 500))]
+    pub question: String,
+}
+
 /// 保存 / 覆盖筛选方案入参。
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -529,6 +612,105 @@ impl SysUserPrefService {
                     .upsert(user_id, &vo_to_model(&vo, tenant_id, extra))
                     .await?;
                 Ok(vo)
+            },
+        )
+        .await
+    }
+
+    /// b701（R6-X1）：查询当前用户的 AI 问数常用问题（按收藏时间倒序）。
+    pub async fn list_ai_favorites(&self, user_id: i64) -> Result<Vec<AiFavorite>, ServiceError> {
+        let Some(model) = self.pref_repo.find_by_user_id(user_id).await? else {
+            return Ok(Vec::new());
+        };
+        let mut list = extra_ai_favorites(model.extra.as_deref());
+        sort_ai_favorites(&mut list);
+        Ok(list)
+    }
+
+    /// b701（R6-X1）：收藏一条 AI 问题（幂等：同用户同问题不重复插入）。
+    ///
+    /// 与偏好/筛选方案共用 `user_pref_key` 写闸：读 extra → 合并 → upsert 整窗互斥，
+    /// 避免与消息偏好或筛选方案并发保存时把对方的键覆盖回旧值。
+    pub async fn save_ai_favorite(
+        &self,
+        user_id: i64,
+        tenant_id: i64,
+        dto: AiFavoriteSaveDto,
+    ) -> Result<Vec<AiFavorite>, ServiceError> {
+        crate::common::i18n::validate(&dto)?;
+        let question = validate_ai_favorite_question(&dto.question)?;
+        let key = crate::common::write_guard::user_pref_key(user_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            PREF_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            async {
+                let existing = self.pref_repo.find_by_user_id(user_id).await?;
+                let base_extra = existing.as_ref().and_then(|m| m.extra.clone());
+                let mut favorites = extra_ai_favorites(base_extra.as_deref());
+                if favorites.iter().any(|f| f.question == question) {
+                    // 幂等返回：不重复写库、不改收藏时间，避免用户重复点收藏把列表顺序打乱。
+                    let mut list = favorites.clone();
+                    sort_ai_favorites(&mut list);
+                    return Ok(list);
+                }
+                if favorites.len() >= MAX_AI_FAVORITES {
+                    return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                        "常用问题收藏数量已达上限，请先删除旧收藏",
+                        "Favorite question limit reached; delete an old favorite first",
+                    )));
+                }
+                favorites.push(AiFavorite {
+                    id: format!("fav_{}", uuid::Uuid::new_v4().simple()),
+                    question: question.clone(),
+                    created_at: chrono::Utc::now().timestamp_millis(),
+                });
+                sort_ai_favorites(&mut favorites);
+                let extra = extra_with_ai_favorites(base_extra.as_deref(), &favorites)?;
+                let model = pref_model_with_extra(existing.as_ref(), user_id, tenant_id, extra);
+                self.pref_repo.upsert(user_id, &model).await?;
+                Ok(favorites)
+            },
+        )
+        .await
+    }
+
+    /// b701（R6-X1）：删除当前用户的一条 AI 常用问题（不存在明确 404，不静默成功）。
+    pub async fn delete_ai_favorite(
+        &self,
+        user_id: i64,
+        tenant_id: i64,
+        favorite_id: &str,
+    ) -> Result<Vec<AiFavorite>, ServiceError> {
+        let favorite_id = favorite_id.trim();
+        if favorite_id.is_empty() || favorite_id.chars().count() > 64 {
+            return Err(ServiceError::bad_request(crate::common::i18n::pick(
+                "收藏标识非法",
+                "Invalid favorite id",
+            )));
+        }
+        let key = crate::common::write_guard::user_pref_key(user_id);
+        crate::common::write_guard::with_write_guard(
+            &self.store,
+            &key,
+            PREF_LOCK_TTL_SECS,
+            || ServiceError::new(429, crate::tr!("error.common.concurrent_conflict")),
+            async {
+                let existing = self.pref_repo.find_by_user_id(user_id).await?;
+                let base_extra = existing.as_ref().and_then(|m| m.extra.clone());
+                let mut favorites = extra_ai_favorites(base_extra.as_deref());
+                let Some(idx) = favorites.iter().position(|f| f.id == favorite_id) else {
+                    return Err(ServiceError::not_found(crate::common::i18n::pick(
+                        "常用问题收藏不存在",
+                        "Favorite question not found",
+                    )));
+                };
+                favorites.remove(idx);
+                let extra = extra_with_ai_favorites(base_extra.as_deref(), &favorites)?;
+                let model = pref_model_with_extra(existing.as_ref(), user_id, tenant_id, extra);
+                self.pref_repo.upsert(user_id, &model).await?;
+                Ok(favorites)
             },
         )
         .await
@@ -5760,5 +5942,189 @@ mod tests {
         assert!(!ids.is_empty());
         assert!(!tpl_id.is_empty());
         assert!(!sub_id.is_empty());
+    }
+
+    /// b701（R6-X1）：AI 常用问题走真实迁移库 + LocalStore 写闸：幂等收藏、
+    /// 上限、删除 404、跨用户隔离与 extra 未知键保留必须同时成立。
+    #[tokio::test]
+    async fn ai_favorites_crud_uses_write_guard_and_preserves_extra_keys() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移测试库");
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysUserPrefService::new(db, store);
+        let uid = 9_701_001_i64;
+        let other = 9_701_002_i64;
+
+        // 先写引导版本，验证收藏读写不覆盖 extra 的其它键
+        svc.update(
+            uid,
+            1,
+            PrefUpdateDto {
+                email_notify: None,
+                sysmsg_notify: None,
+                announce_notify: None,
+                dnd_enabled: None,
+                dnd_start: None,
+                dnd_end: None,
+                tour_seen_version: Some("b701".into()),
+            },
+        )
+        .await
+        .expect("写引导版本");
+        assert!(svc.list_ai_favorites(uid).await.expect("空列表").is_empty());
+
+        let first = svc
+            .save_ai_favorite(
+                uid,
+                1,
+                AiFavoriteSaveDto {
+                    question: "  每个部门有多少用户？  ".into(),
+                },
+            )
+            .await
+            .expect("收藏成功");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].question, "每个部门有多少用户？");
+        assert!(first[0].id.starts_with("fav_"));
+        assert!(first[0].created_at > 0);
+        let first_id = first[0].id.clone();
+
+        // 同问题重复收藏幂等：不新增行、id 不变
+        let duplicate = svc
+            .save_ai_favorite(
+                uid,
+                1,
+                AiFavoriteSaveDto {
+                    question: "每个部门有多少用户？".into(),
+                },
+            )
+            .await
+            .expect("幂等收藏");
+        assert_eq!(duplicate.len(), 1);
+        assert_eq!(duplicate[0].id, first_id);
+
+        let two = svc
+            .save_ai_favorite(
+                uid,
+                1,
+                AiFavoriteSaveDto {
+                    question: "最近 10 条登录日志".into(),
+                },
+            )
+            .await
+            .expect("收藏第二条");
+        assert_eq!(two.len(), 2);
+        assert_ne!(two[0].id, two[1].id);
+
+        // 跨用户隔离：另一用户看不到，也删不掉别人的收藏
+        assert!(
+            svc.list_ai_favorites(other)
+                .await
+                .expect("他人列表")
+                .is_empty()
+        );
+        let err = svc
+            .delete_ai_favorite(other, 1, &first_id)
+            .await
+            .expect_err("他人收藏不可删除");
+        assert_eq!(err.code, 404);
+        assert_eq!(
+            svc.list_ai_favorites(uid).await.expect("原用户列表").len(),
+            2
+        );
+
+        // 参数校验：空白、超长、控制字符均 400
+        for bad in [
+            "   ".to_string(),
+            "问".repeat(501),
+            "a\u{0007}b".to_string(),
+        ] {
+            let err = svc
+                .save_ai_favorite(uid, 1, AiFavoriteSaveDto { question: bad })
+                .await
+                .expect_err("非法问题必须拒绝");
+            assert_eq!(err.code, 400);
+        }
+
+        // 删除成功；再次删除 404；extra 的其它键仍在
+        let left = svc
+            .delete_ai_favorite(uid, 1, &first_id)
+            .await
+            .expect("删除收藏");
+        assert_eq!(left.len(), 1);
+        assert_ne!(left[0].id, first_id);
+        let err = svc
+            .delete_ai_favorite(uid, 1, &first_id)
+            .await
+            .expect_err("重复删除 404");
+        assert_eq!(err.code, 404);
+        assert_eq!(
+            svc.get(uid)
+                .await
+                .expect("回读偏好")
+                .tour_seen_version
+                .as_deref(),
+            Some("b701")
+        );
+
+        // 上限 30：直接预置满额 extra，再收藏必须 400 且不写坏原有键
+        let full: Vec<AiFavorite> = (0..MAX_AI_FAVORITES)
+            .map(|i| AiFavorite {
+                id: format!("fav_{i}"),
+                question: format!("q{i}"),
+                created_at: i as i64,
+            })
+            .collect();
+        let extra = extra_with_ai_favorites(Some(r#"{"tourSeenVersion":"b701"}"#), &full)
+            .expect("序列化满额收藏");
+        svc.pref_repo
+            .upsert(uid, &vo_to_model(&PrefVo::defaults(uid), 1, extra))
+            .await
+            .expect("预置满额收藏");
+        let err = svc
+            .save_ai_favorite(
+                uid,
+                1,
+                AiFavoriteSaveDto {
+                    question: "overflow".into(),
+                },
+            )
+            .await
+            .expect_err("超过上限必须拒绝");
+        assert_eq!(err.code, 400);
+        assert_eq!(
+            svc.list_ai_favorites(uid).await.expect("满额列表").len(),
+            MAX_AI_FAVORITES
+        );
+        assert_eq!(
+            svc.get(uid)
+                .await
+                .expect("上限校验后 extra")
+                .tour_seen_version
+                .as_deref(),
+            Some("b701")
+        );
+    }
+
+    /// b701：extra 解析容错与未知键保留（坏条目只跳过自身，不拖垮其余收藏）。
+    #[test]
+    fn extra_ai_favorites_skips_corrupt_entries_and_keeps_unknown_keys() {
+        let raw = r#"{"other":1,"aiFavorites":[{"id":"fav_1","question":"ok","createdAt":1},{"id":"","question":"bad","createdAt":2},{"id":"fav_2","question":"","createdAt":3}]}"#;
+        let list = extra_ai_favorites(Some(raw));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "fav_1");
+        let written = extra_with_ai_favorites(Some(raw), &list).expect("写回");
+        assert!(written.as_deref().unwrap_or("").contains("\"other\""));
+        assert_eq!(extra_ai_favorites(written.as_deref()).len(), 1);
+        let cleared = extra_with_ai_favorites(written.as_deref(), &[]).expect("清空");
+        assert!(cleared.as_deref().unwrap_or("").contains("\"other\""));
+        assert!(
+            !cleared
+                .as_deref()
+                .unwrap_or("")
+                .contains(EXTRA_AI_FAVORITES_KEY)
+        );
     }
 }

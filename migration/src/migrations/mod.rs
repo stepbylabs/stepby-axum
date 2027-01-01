@@ -154,3 +154,4 @@ pub mod m20270101_000001_platform_only_mq;
 pub mod m20270101_000002_ai_allowed_tables_tighten;
 pub mod m20270101_000003_ai_quota_config_keys;
 pub mod m20270101_000004_ai_semantic_config;
+pub mod m20270101_000005_ai_chat_conversation;

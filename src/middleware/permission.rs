@@ -1230,6 +1230,9 @@ pub(crate) fn is_login_only_path(method: &str, path: &str) -> bool {
             | ("GET", "/system/profile/filter-schemes/share-options")
             | ("POST", "/system/profile/filter-schemes/transfer")
             | ("DELETE", "/system/profile/filter-schemes/{schemeId}")
+            | ("GET", "/system/profile/ai-favorites")
+            | ("POST", "/system/profile/ai-favorites")
+            | ("DELETE", "/system/profile/ai-favorites/{favoriteId}")
             | ("GET", "/system/profile/import-template-prefs")
             | ("PUT", "/system/profile/import-template-prefs/{module}")
             | ("GET", "/system/profile/export-templates")
@@ -2233,6 +2236,18 @@ mod tests {
             "/system/profile/filter-schemes/transfer"
         ));
         assert!(!is_login_only_path("PUT", "/system/profile/filter-schemes"));
+        // b701：AI 常用问题收藏仅当前登录用户本人
+        assert!(is_login_only_path("GET", "/system/profile/ai-favorites"));
+        assert!(is_login_only_path("POST", "/system/profile/ai-favorites"));
+        assert!(is_login_only_path(
+            "DELETE",
+            "/system/profile/ai-favorites/{favoriteId}"
+        ));
+        assert!(!is_login_only_path("PUT", "/system/profile/ai-favorites"));
+        assert!(!is_login_only_path(
+            "DELETE",
+            "/system/profile/ai-favorites"
+        ));
         // b641：导入模板字段偏好仅为本人保存的界面偏好，仅需登录
         assert!(is_login_only_path(
             "GET",

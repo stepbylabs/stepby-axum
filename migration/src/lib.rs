@@ -600,6 +600,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270101_000002_ai_allowed_tables_tighten::Migration),
             Box::new(m20270101_000003_ai_quota_config_keys::Migration),
             Box::new(m20270101_000004_ai_semantic_config::Migration),
+            Box::new(m20270101_000005_ai_chat_conversation::Migration),
         ]
     }
 }

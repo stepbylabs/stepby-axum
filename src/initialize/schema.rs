@@ -127,6 +127,13 @@ pub(crate) async fn ensure_shared_store_tables(db: &DatabaseConnection) -> anyho
         let ddl = format!("ALTER TABLE ai_chat_history ADD COLUMN {col} BIGINT NULL");
         db.execute_raw(Statement::from_string(backend, ddl)).await?;
     }
+    // 批 701（R6-X1）：AI 多轮会话归属列兜底（与迁移 m20270101_000005 共用
+    // `ensure_ai_chat_conversation_column`；存量库不跑 Migrator 时由本段补列，默认空串 =
+    // 单轮模式，旧行为不变）。必须排在 init_ai_config_and_history 之后（表刚被建出的场景）。
+    migration::migrations::m20270101_000005_ai_chat_conversation::ensure_ai_chat_conversation_column(
+        db,
+    )
+    .await?;
     tracing::info!(
         "AI 助手：ai_chat_history 表与 sys.ai.* 配置种子已就绪（幂等，管理页可改热生效）"
     );

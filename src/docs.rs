@@ -349,6 +349,10 @@ struct SwaggerAssets;
         crate::handler::sys_user_pref_handler::list_filter_scheme_share_options,
         crate::handler::sys_user_pref_handler::transfer_filter_scheme,
         crate::handler::sys_user_pref_handler::delete_filter_scheme,
+        // b701（R6-X1）：AI 问数常用问题收藏（仅当前登录用户本人）
+        crate::handler::sys_user_pref_handler::list_ai_favorites,
+        crate::handler::sys_user_pref_handler::save_ai_favorite,
+        crate::handler::sys_user_pref_handler::delete_ai_favorite,
         crate::handler::sys_user_pref_handler::get_import_template_prefs,
         crate::handler::sys_user_pref_handler::save_import_template_pref,
         // b642：导出模板与定时导出订阅；b644：共享列表与共享候选
@@ -830,6 +834,9 @@ struct SwaggerAssets;
             crate::service::import_template::ImportTemplateFieldsVo,
             crate::service::sys_user_pref_service::ImportTemplatePrefUpdateDto,
             crate::service::sys_user_pref_service::ImportTemplatePrefsVo,
+            // ==================== AI 常用问题收藏（b701）====================
+            crate::service::sys_user_pref_service::AiFavorite,
+            crate::service::sys_user_pref_service::AiFavoriteSaveDto,
             // ==================== 导出模板与定时订阅（b642 / b644 共享）====================
             crate::service::export_preset_service::ExportTemplate,
             crate::service::export_preset_service::ExportTemplateSaveDto,
@@ -1379,6 +1386,8 @@ mod tests {
             "/system/profile/filter-schemes/share-options",
             "/system/profile/filter-schemes/transfer",
             "/system/profile/filter-schemes/{schemeId}",
+            "/system/profile/ai-favorites",
+            "/system/profile/ai-favorites/{favoriteId}",
             "/system/profile/export-templates",
             "/system/profile/export-templates/shared",
             "/system/profile/export-presets/share-options",

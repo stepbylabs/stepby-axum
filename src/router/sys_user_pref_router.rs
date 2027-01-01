@@ -16,6 +16,11 @@
 //! - GET  /system/profile/messages/unread-count   我的未读站内信数
 //! - POST /system/profile/messages/read/{logIds}  标记本人指定记录已读
 //! - POST /system/profile/messages/read-all       标记本人全部记录已读
+//!
+//! b701：AI 问数常用问题收藏（仅当前登录用户本人，落 `sys_user_pref.extra.aiFavorites`）：
+//! - GET    /system/profile/ai-favorites                 查询本人收藏
+//! - POST   /system/profile/ai-favorites                 收藏当前问题（幂等）
+//! - DELETE /system/profile/ai-favorites/{favoriteId}    删除本人一条收藏
 
 use axum::Router;
 use axum::routing::{delete, get, post};
@@ -127,5 +132,15 @@ pub fn user_pref_routes() -> Router<Arc<AppState>> {
         .route(
             "/system/profile/messages/read/{logIds}",
             post(sys_msg_handler::my_message_mark_read),
+        )
+        // b701（R6-X1）：AI 问数常用问题收藏（仅当前登录用户本人，落 sys_user_pref.extra）
+        .route(
+            "/system/profile/ai-favorites",
+            get(sys_user_pref_handler::list_ai_favorites)
+                .post(sys_user_pref_handler::save_ai_favorite),
+        )
+        .route(
+            "/system/profile/ai-favorites/{favoriteId}",
+            delete(sys_user_pref_handler::delete_ai_favorite),
         )
 }

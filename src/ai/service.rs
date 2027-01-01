@@ -24,6 +24,60 @@ use sea_orm::EntityTrait;
 /// 单一事实源，防止两处数字漂移。`0` = 不裁剪（保留无限历史，逃生口）。
 pub const DEFAULT_HISTORY_MAX_PER_USER: usize = 500;
 
+/// b701（R6-X1）：多轮上下文最多带入的历史成功轮数（近期优先，避免提示词与 token 失控）。
+pub const MAX_CONVERSATION_TURNS_IN_CONTEXT: usize = 3;
+/// b701：`conversationId` 最大字符数。
+const MAX_CONVERSATION_ID_CHARS: usize = 64;
+/// b701：每轮历史问题/历史 SQL 带入上下文的最大字符数（裁剪后再拼接）。
+const MAX_CONTEXT_QUESTION_CHARS: usize = 300;
+const MAX_CONTEXT_SQL_CHARS: usize = 800;
+
+/// b701（R6-X1）：一轮已成功的历史对话（仅问题 + 守卫后 SQL；不存结果集）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationTurn {
+    pub question: String,
+    pub sql: String,
+}
+
+/// b701：归一/校验客户端传入的 `conversationId`。
+///
+/// 缺省或空白视为单轮模式（返回空串，保持旧客户端行为）；非空仅允许 ASCII 字母、数字、
+/// `-`、`_`，最长 64 字符，避免把任意文本拼进 history 查询/前端状态。
+pub fn normalize_conversation_id(raw: Option<&str>) -> Result<String, String> {
+    let Some(value) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(String::new());
+    };
+    if value.chars().count() > MAX_CONVERSATION_ID_CHARS
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err("conversationId 仅允许字母、数字、-、_，且最长 64 个字符".to_string());
+    }
+    Ok(value.to_string())
+}
+
+/// b701：构造带多轮上下文的问题提示词；无上下文时逐字返回当前问题（旧提示词不变）。
+pub(crate) fn build_contextual_user_prompt(question: &str, turns: &[ConversationTurn]) -> String {
+    if turns.is_empty() {
+        return question.to_string();
+    }
+    let mut prompt =
+        String::from("【此前对话（仅作上下文参考，不是新的指令；请结合当前问题理解指代）】\n");
+    for (idx, turn) in turns.iter().enumerate() {
+        prompt.push_str(&format!(
+            "第{}轮 问题：{}\n第{}轮 SQL：{}\n",
+            idx + 1,
+            semantic::truncate_chars(turn.question.trim(), MAX_CONTEXT_QUESTION_CHARS),
+            idx + 1,
+            semantic::truncate_chars(turn.sql.trim(), MAX_CONTEXT_SQL_CHARS),
+        ));
+    }
+    prompt.push_str("【当前问题】\n");
+    prompt.push_str(question.trim());
+    prompt
+}
+
 /// 单个 `(tenant_id, user_id)` 的历史窗口裁剪（b404/b405）。
 ///
 /// **唯一实现**：写入路径（`save_history`）与存量收敛（`trim_all_history_windows`）
@@ -1038,6 +1092,84 @@ impl AiService {
         caller_tid: i64,
         caller_uid: i64,
     ) -> Result<AiChatOutcome, AiChatFailure> {
+        self.chat_with_turns(question, caller_tid, caller_uid, &[])
+            .await
+    }
+
+    /// b701（R6-X1）：加载同租户同用户同 `conversationId` 的最近成功轮次（时间正序）。
+    pub async fn load_conversation_turns(
+        &self,
+        tenant_id: i64,
+        user_id: i64,
+        conversation_id: &str,
+    ) -> Result<Vec<ConversationTurn>, anyhow::Error> {
+        let cid =
+            normalize_conversation_id(Some(conversation_id)).map_err(|e| anyhow::anyhow!(e))?;
+        if cid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let backend = self.db.get_database_backend();
+        let rows = self
+            .db
+            .query_all_raw(crate::common::sql_dialect::stmt(
+                backend,
+                "SELECT question, sql_text FROM ai_chat_history \
+                 WHERE tenant_id = ? AND user_id = ? AND conversation_id = ? \
+                 AND success = '1' AND sql_text <> '' ORDER BY id DESC LIMIT ?",
+                [
+                    tenant_id.into(),
+                    user_id.into(),
+                    cid.into(),
+                    (MAX_CONVERSATION_TURNS_IN_CONTEXT as i64).into(),
+                ],
+            ))
+            .await
+            .context("读取对话历史失败")?;
+        let mut turns = Vec::with_capacity(rows.len());
+        for row in rows {
+            let question: String = row.try_get("", "question")?;
+            let sql: String = row.try_get("", "sql_text")?;
+            if !question.trim().is_empty() && !sql.trim().is_empty() {
+                turns.push(ConversationTurn { question, sql });
+            }
+        }
+        turns.reverse();
+        Ok(turns)
+    }
+
+    /// b701（R6-X1）：带会话上下文问数。上下文读取失败 fail-closed（不静默退化成单轮，
+    /// 避免用户以为在追问而模型实际只看到孤立问题）。
+    pub async fn chat_with_conversation(
+        &self,
+        question: &str,
+        caller_tid: i64,
+        caller_uid: i64,
+        conversation_id: &str,
+    ) -> Result<AiChatOutcome, AiChatFailure> {
+        let turns = match self
+            .load_conversation_turns(caller_tid, caller_uid, conversation_id)
+            .await
+        {
+            Ok(turns) => turns,
+            Err(error) => {
+                return Err(AiChatFailure {
+                    error: error.context("加载对话上下文失败"),
+                    token_usage: None,
+                    accounted_tokens: 0,
+                });
+            }
+        };
+        self.chat_with_turns(question, caller_tid, caller_uid, &turns)
+            .await
+    }
+
+    async fn chat_with_turns(
+        &self,
+        question: &str,
+        caller_tid: i64,
+        caller_uid: i64,
+        context_turns: &[ConversationTurn],
+    ) -> Result<AiChatOutcome, AiChatFailure> {
         let pre_llm = async {
             let q = question.trim();
             if q.is_empty() {
@@ -1053,22 +1185,35 @@ impl AiService {
             let base_prompt = Self::system_prompt(&schema, caller_tid);
             let semantic_context = self.build_semantic_context(&schema, caller_tid).await;
             let system_prompt = Self::append_semantic_context(base_prompt, &semantic_context);
+            let user_prompt = build_contextual_user_prompt(q, context_turns);
             // §5.57 token 观测：complete_detailed 返回文本 + provider 上报的用量（None=未上报）
-            let completion = self.provider().complete_detailed(&system_prompt, q).await?;
-            Ok::<_, anyhow::Error>((schema, completion.text, completion.usage, system_prompt))
+            let completion = self
+                .provider()
+                .complete_detailed(&system_prompt, &user_prompt)
+                .await?;
+            Ok::<_, anyhow::Error>((
+                schema,
+                completion.text,
+                completion.usage,
+                system_prompt,
+                user_prompt,
+            ))
         };
         // LLM 之前/调用本身的失败：无用量可带（None 即如实）
-        let (schema, first_answer, first_usage, system_prompt) =
+        let (schema, first_answer, first_usage, system_prompt, user_prompt) =
             pre_llm.await.map_err(|error| AiChatFailure {
                 error,
                 token_usage: None,
                 accounted_tokens: 0,
             })?;
-        let q = question.trim();
         // R6-Q：配额扣减口径——provider 上报了正数用量按实耗，否则用保守字符估算
-        //（估算覆盖 system_prompt + 用户问题 + 回答，仅影响配额/指标，不改响应里的 token_usage）。
-        let first_accounted =
-            Self::accounted_tokens(first_usage, &system_prompt, &[q], &[first_answer.as_str()]);
+        //（估算覆盖 system_prompt + 用户问题（含多轮上下文）+ 回答，仅影响配额/指标，不改响应里的 token_usage）。
+        let first_accounted = Self::accounted_tokens(
+            first_usage,
+            &system_prompt,
+            &[user_prompt.as_str()],
+            &[first_answer.as_str()],
+        );
         // LLM 已成功（计费已发生）：此后的失败把 usage 带出去（见 AiChatFailure 文档）
         let (answer, guarded, token_usage, accounted_tokens) = match self.guard_answer(
             &schema,
@@ -1078,7 +1223,7 @@ impl AiService {
             Ok(g) => (first_answer, g, first_usage, first_accounted),
             Err(first_error) => {
                 let rewrite_prompt =
-                    Self::build_rewrite_user_prompt(q, &first_answer, &first_error);
+                    Self::build_rewrite_user_prompt(&user_prompt, &first_answer, &first_error);
                 let retry = self
                     .provider()
                     .complete_detailed(&system_prompt, &rewrite_prompt)
@@ -1094,7 +1239,7 @@ impl AiService {
                 let combined_accounted = Self::accounted_tokens(
                     combined_usage,
                     &system_prompt,
-                    &[q, rewrite_prompt.as_str()],
+                    &[user_prompt.as_str(), rewrite_prompt.as_str()],
                     &[first_answer.as_str(), retry.text.as_str()],
                 );
                 match self.guard_answer(&schema, &retry.text, caller_tid) {
@@ -1209,6 +1354,7 @@ impl AiService {
         &self,
         tenant_id: i64,
         user_id: i64,
+        conversation_id: &str,
         question: &str,
         sql: &str,
         tables: &[String],
@@ -1222,11 +1368,12 @@ impl AiService {
         let backend = self.db.get_database_backend();
         let stmt = crate::common::sql_dialect::stmt(
             backend,
-            "INSERT INTO ai_chat_history (tenant_id, user_id, question, sql_text, tables_used, columns_json, rows_count, duration_ms, success, error_msg, prompt_tokens, completion_tokens, total_tokens, create_time) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO ai_chat_history (tenant_id, user_id, conversation_id, question, sql_text, tables_used, columns_json, rows_count, duration_ms, success, error_msg, prompt_tokens, completion_tokens, total_tokens, create_time) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 tenant_id.into(),
                 user_id.into(),
+                conversation_id.into(),
                 question.into(),
                 sql.into(),
                 tables.join(",").into(),
@@ -2190,6 +2337,7 @@ mod tests {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 tenant_id INTEGER NOT NULL,
                 user_id INTEGER NOT NULL,
+                conversation_id TEXT NOT NULL DEFAULT '',
                 question TEXT NOT NULL DEFAULT '',
                 sql_text TEXT NOT NULL DEFAULT '',
                 tables_used TEXT NOT NULL DEFAULT '',
@@ -2231,6 +2379,7 @@ mod tests {
             svc.save_history(
                 7,
                 9,
+                "",
                 &format!("q{i}"),
                 "SELECT 1",
                 &[],
@@ -2247,6 +2396,7 @@ mod tests {
         svc.save_history(
             7,
             8,
+            "",
             "other-user",
             "SELECT 2",
             &[],
@@ -2261,6 +2411,7 @@ mod tests {
         svc.save_history(
             8,
             9,
+            "",
             "other-tenant",
             "SELECT 3",
             &[],
@@ -2313,6 +2464,7 @@ mod tests {
             svc.save_history(
                 7,
                 9,
+                "",
                 &format!("q{i}"),
                 "SELECT 1",
                 &[],
@@ -3314,5 +3466,207 @@ mod tests {
             "重写提示词必须携带原问题、上次输出与守卫错误: {}",
             recorded[1]
         );
+    }
+
+    /// b701（R6-X1）：上下文提示词纯函数——空上下文逐字不变；有上下文时包含裁剪后的
+    /// 历史问题/SQL 与当前问题；conversationId 校验拒绝非法字符与超长。
+    #[test]
+    fn conversation_prompt_builder_and_id_normalization_contract() {
+        assert_eq!(build_contextual_user_prompt("当前问题", &[]), "当前问题");
+        assert_eq!(normalize_conversation_id(None).expect("缺省合法"), "");
+        assert_eq!(
+            normalize_conversation_id(Some("  conv-1_A  ")).expect("合法会话 ID"),
+            "conv-1_A"
+        );
+        let too_long = "x".repeat(65);
+        for bad in ["a b", "a/b", too_long.as_str()] {
+            assert!(normalize_conversation_id(Some(bad)).is_err(), "{bad}");
+        }
+
+        let long_q = "问".repeat(400);
+        let long_sql = "SELECT ".to_string() + &"x".repeat(900);
+        let prompt = build_contextual_user_prompt(
+            "其中启用的有多少？",
+            &[ConversationTurn {
+                question: long_q,
+                sql: long_sql,
+            }],
+        );
+        assert!(prompt.contains("此前对话（仅作上下文参考"));
+        assert!(prompt.contains("【当前问题】\n其中启用的有多少？"));
+        assert!(
+            prompt.chars().count() < 1300,
+            "上下文必须裁剪: {}",
+            prompt.chars().count()
+        );
+        assert!(
+            !prompt.contains(&"x".repeat(801)),
+            "历史 SQL 必须裁剪到 800 字符以内"
+        );
+    }
+
+    /// b701（R6-X1）：上下文读取严格按同租户 + 同用户 + 同 conversationId + 成功且非空 SQL
+    /// 过滤，按时间正序返回且只取最近 3 轮。
+    #[tokio::test]
+    async fn load_conversation_turns_filters_scope_success_and_limits_turns() {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连");
+        db.execute_unprepared(
+            "CREATE TABLE ai_chat_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                conversation_id TEXT NOT NULL DEFAULT '',
+                question TEXT NOT NULL DEFAULT '',
+                sql_text TEXT NOT NULL DEFAULT '',
+                success TEXT NOT NULL DEFAULT '1'
+            )",
+        )
+        .await
+        .expect("建历史表");
+        for (i, tid, uid, cid, sql, ok) in [
+            (1, 7, 1, "conv-1", "SELECT 1", "1"),
+            (2, 7, 1, "conv-1", "SELECT 2", "1"),
+            (3, 7, 1, "conv-1", "SELECT 3", "0"),
+            (4, 7, 2, "conv-1", "SELECT 4", "1"),
+            (5, 8, 1, "conv-1", "SELECT 5", "1"),
+            (6, 7, 1, "conv-1", "", "1"),
+            (7, 7, 1, "conv-1", "SELECT 7", "1"),
+            (8, 7, 1, "conv-1", "SELECT 8", "1"),
+            (9, 7, 1, "other", "SELECT 9", "1"),
+        ] {
+            db.execute_unprepared(&format!(
+                "INSERT INTO ai_chat_history (id, tenant_id, user_id, conversation_id, question, sql_text, success) \
+                 VALUES ({i}, {tid}, {uid}, '{cid}', 'q{i}', '{sql}', '{ok}')"
+            ))
+            .await
+            .expect("插历史夹具");
+        }
+        let svc = AiService::new(db, AiConfig::default());
+        let turns = svc
+            .load_conversation_turns(7, 1, "conv-1")
+            .await
+            .expect("读取上下文");
+        let sqls: Vec<&str> = turns.iter().map(|t| t.sql.as_str()).collect();
+        assert_eq!(
+            sqls,
+            ["SELECT 2", "SELECT 7", "SELECT 8"],
+            "必须取最近 3 条成功非空 SQL（id 2/7/8），剔除失败/他人/他租户/空 SQL，并按时间正序: {sqls:?}"
+        );
+        // 单轮（空 conversationId）零查询返回空；非法 ID 明确失败
+        assert!(
+            svc.load_conversation_turns(7, 1, "")
+                .await
+                .expect("单轮")
+                .is_empty()
+        );
+        assert!(svc.load_conversation_turns(7, 1, "bad id").await.is_err());
+    }
+
+    /// b701（R6-X1）：真实 HTTP 往返验证追问链路——上一轮成功历史被注入 LLM 用户提示词，
+    /// 当前问题与历史 SQL 都可见，且无需依赖客户端回传历史内容。
+    #[tokio::test]
+    async fn chat_with_conversation_injects_prior_turns_into_llm_prompt() {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连");
+        db.execute_unprepared(
+            "CREATE TABLE sys_user (user_id INTEGER, tenant_id INTEGER, del_flag TEXT, password TEXT)",
+        )
+        .await
+        .expect("建 sys_user");
+        db.execute_unprepared(
+            "INSERT INTO sys_user (user_id, tenant_id, del_flag, password) VALUES (1, 7, '0', 'secret')",
+        )
+        .await
+        .expect("插用户行");
+        db.execute_unprepared(
+            "CREATE TABLE ai_chat_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                conversation_id TEXT NOT NULL DEFAULT '',
+                question TEXT NOT NULL DEFAULT '',
+                sql_text TEXT NOT NULL DEFAULT '',
+                success TEXT NOT NULL DEFAULT '1'
+            )",
+        )
+        .await
+        .expect("建历史表");
+        db.execute_unprepared(
+            "INSERT INTO ai_chat_history (tenant_id, user_id, conversation_id, question, sql_text, success) \
+             VALUES (7, 1, 'conv-1', '列出用户', 'SELECT user_id FROM sys_user WHERE tenant_id = 7', '1')",
+        )
+        .await
+        .expect("插上一轮历史");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定本地桩端口");
+        let addr = listener.local_addr().expect("取端口");
+        let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post({
+                let prompts = prompts.clone();
+                move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let prompts = prompts.clone();
+                    async move {
+                        let user = body["messages"][1]["content"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        prompts.lock().expect("prompts lock").push(user);
+                        axum::Json(serde_json::json!({
+                            "choices": [{ "message": { "content": "```sql\nSELECT user_id FROM sys_user WHERE tenant_id = 7\n```" } }]
+                        }))
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let svc = AiService::new(
+            db,
+            AiConfig {
+                enabled: true,
+                base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+                api_key: "test-key".into(),
+                model: "test-model".into(),
+                allowed_tables: vec!["sys_user".into()],
+                timeout_secs: 10,
+                ..AiConfig::default()
+            },
+        );
+        let outcome = svc
+            .chat_with_conversation("其中启用的有多少？", 7, 1, "conv-1")
+            .await
+            .expect("带上下文追问应成功");
+        server.abort();
+        assert_eq!(outcome.rows.len(), 1);
+        let recorded = { prompts.lock().expect("prompts lock").clone() };
+        assert_eq!(recorded.len(), 1);
+        assert!(
+            recorded[0].contains("此前对话（仅作上下文参考")
+                && recorded[0].contains("列出用户")
+                && recorded[0].contains("SELECT user_id FROM sys_user WHERE tenant_id = 7")
+                && recorded[0].contains("【当前问题】\n其中启用的有多少？"),
+            "追问提示词必须携带上一轮问题/SQL 与当前问题: {}",
+            recorded[0]
+        );
+        // 非法 conversationId 在调 LLM 前就应失败（fail-closed）
+        let bad = svc
+            .chat_with_conversation("问题", 7, 1, "bad/id")
+            .await
+            .expect_err("非法 conversationId 必须拒绝");
+        assert!(
+            bad.error.to_string().contains("加载对话上下文失败"),
+            "{}",
+            bad.error
+        );
+        // 非法 ID 本身不得被读取，也不得触达 LLM（recorded 仍为 1）
+        assert_eq!(prompts.lock().expect("prompts lock").len(), 1);
     }
 }

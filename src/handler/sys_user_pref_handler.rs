@@ -21,9 +21,9 @@ use crate::service::export_preset_service::{
     ExportTemplateSaveDto,
 };
 use crate::service::sys_user_pref_service::{
-    FilterSchemeSaveDto, FilterSchemeShareOptionsVo, FilterSchemeTransferDto,
-    ImportTemplatePrefUpdateDto, ImportTemplatePrefsVo, PrefUpdateDto, PrefVo, SavedFilterScheme,
-    SharedFilterSchemeQuery,
+    AiFavorite, AiFavoriteSaveDto, FilterSchemeSaveDto, FilterSchemeShareOptionsVo,
+    FilterSchemeTransferDto, ImportTemplatePrefUpdateDto, ImportTemplatePrefsVo, PrefUpdateDto,
+    PrefVo, SavedFilterScheme, SharedFilterSchemeQuery,
 };
 use crate::state::AppState;
 
@@ -502,4 +502,78 @@ pub async fn run_export_subscription(
     )
     .await?;
     Ok(AjaxResult::success(vo))
+}
+
+/// b701（R6-X1）：GET `/system/profile/ai-favorites` — 查询当前用户 AI 常用问题收藏
+#[utoipa::path(
+    get,
+    path = "/system/profile/ai-favorites",
+    responses(
+        (status = 200, description = "当前用户 AI 常用问题列表（按收藏时间倒序）", body = AjaxResult<Vec<AiFavorite>>),
+        (status = 401, description = "未授权"),
+    ),
+    tag = "system-user"
+)]
+pub async fn list_ai_favorites(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+) -> Result<AjaxResult<Vec<AiFavorite>>, AppError> {
+    let user_id = operator.user_id_i64()?;
+    let list = state.user_pref_service.list_ai_favorites(user_id).await?;
+    Ok(AjaxResult::success(list))
+}
+
+/// b701（R6-X1）：POST `/system/profile/ai-favorites` — 收藏一条 AI 问题（幂等）
+#[utoipa::path(
+    post,
+    path = "/system/profile/ai-favorites",
+    request_body = AiFavoriteSaveDto,
+    responses(
+        (status = 200, description = "收藏后的当前用户 AI 常用问题列表", body = AjaxResult<Vec<AiFavorite>>),
+        (status = 400, description = "问题为空、超长、含控制字符或收藏数量已达上限"),
+        (status = 401, description = "未授权"),
+        (status = 429, description = "并发写入冲突，可重试"),
+    ),
+    tag = "system-user"
+)]
+pub async fn save_ai_favorite(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    Json(dto): Json<AiFavoriteSaveDto>,
+) -> Result<AjaxResult<Vec<AiFavorite>>, AppError> {
+    let user_id = operator.user_id_i64()?;
+    let list = state
+        .user_pref_service
+        .save_ai_favorite(user_id, operator.tenant_id(), dto)
+        .await?;
+    Ok(AjaxResult::success(list))
+}
+
+/// b701（R6-X1）：DELETE `/system/profile/ai-favorites/{favoriteId}` — 删除一条 AI 收藏
+#[utoipa::path(
+    delete,
+    path = "/system/profile/ai-favorites/{favoriteId}",
+    params(
+        ("favoriteId" = String, Path, description = "AI 常用问题收藏 ID（fav_ 前缀）")
+    ),
+    responses(
+        (status = 200, description = "删除后的当前用户 AI 常用问题列表", body = AjaxResult<Vec<AiFavorite>>),
+        (status = 400, description = "收藏标识非法"),
+        (status = 401, description = "未授权"),
+        (status = 404, description = "常用问题收藏不存在"),
+        (status = 429, description = "并发写入冲突，可重试"),
+    ),
+    tag = "system-user"
+)]
+pub async fn delete_ai_favorite(
+    State(state): State<Arc<AppState>>,
+    operator: Operator,
+    Path(favorite_id): Path<String>,
+) -> Result<AjaxResult<Vec<AiFavorite>>, AppError> {
+    let user_id = operator.user_id_i64()?;
+    let list = state
+        .user_pref_service
+        .delete_ai_favorite(user_id, operator.tenant_id(), &favorite_id)
+        .await?;
+    Ok(AjaxResult::success(list))
 }

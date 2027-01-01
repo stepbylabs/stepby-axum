@@ -24,10 +24,14 @@ use crate::state::AppState;
 use crate::tr;
 
 #[derive(Debug, Deserialize, garde::Validate, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct AiChatDto {
     /// 自然语言问题（≤500 字）
     #[garde(length(chars, min = 1, max = 500))]
     pub question: String,
+    /// b701（R6-X1）：多轮会话 ID（可选；缺省/空白 = 单轮模式，与旧客户端等价）
+    #[garde(skip)]
+    pub conversation_id: Option<String>,
 }
 
 /// AI 问数响应数据（b665：从裸 `Json<Value>` 收敛为具名 ToSchema VO，JSON 字段名保持不变）。
@@ -41,6 +45,9 @@ pub struct AiChatVo {
     pub rows: Vec<Value>,
     pub row_count: usize,
     pub token_usage: Option<crate::ai::provider::TokenUsage>,
+    /// b701（R6-X1）：服务端确认的多轮会话 ID（单轮模式省略，保持旧响应形状）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
 }
 
 /// AI 历史重放响应数据（重放不返回 tokenUsage，保持既有前端契约）。
@@ -333,6 +340,18 @@ pub async fn chat(
     }
     // 4. 角色层：ai:chat 由 permission_middleware fail-closed 校验（路由映射已登记）。
     let uid = operator.user_id_i64()?;
+    // 4.1 b701（R6-X1）：会话 ID 校验放在推理闸/配额之前——非法参数不得消耗配额或占用许可
+    let conversation_id =
+        match crate::ai::service::normalize_conversation_id(dto.conversation_id.as_deref()) {
+            Ok(id) => id,
+            Err(_) => {
+                return Err(AppError::bad_request(&pick_owned(
+                    "conversationId 仅允许字母、数字、-、_，且最长 64 个字符".to_string(),
+                    "conversationId allows only letters, digits, - and _ (max 64 chars)"
+                        .to_string(),
+                )));
+            }
+        };
     // 4.5 b72（AGENTS A.2）：推理并发闸，闸满立即 429（口径见 [`admit_inference`]）
     let _inference_permit = match admit_inference(&state) {
         Ok(p) => p,
@@ -367,7 +386,10 @@ pub async fn chat(
     // AI-02：成功/失败都留痕（spawn 不阻塞响应；写入失败仅日志）
     // b348：失败分支携带 LLM 已消耗的 token 用量（守卫拒绝时计费已发生，
     // 此前 usage 随 Err 丢弃 ⇒ 失败留痕三列 NULL，失败流量成本观测整体失真）
-    let outcome = match service.chat(&dto.question, tid, uid).await {
+    let outcome = match service
+        .chat_with_conversation(&dto.question, tid, uid, &conversation_id)
+        .await
+    {
         Ok(o) => o,
         Err(failure) => {
             settle_ai_tokens(
@@ -385,6 +407,7 @@ pub async fn chat(
             let q = dto.question.clone();
             let emsg = failure.error.to_string();
             let usage = failure.token_usage;
+            let cid = conversation_id.clone();
             crate::common::background::spawn_tracked(
                 "ai_save_history",
                 crate::common::background::LIGHT_DB_BUDGET,
@@ -394,6 +417,7 @@ pub async fn chat(
                     svc.save_history(
                         tid,
                         uid,
+                        &cid,
                         &q,
                         "",
                         &[],
@@ -423,34 +447,25 @@ pub async fn chat(
     )
     .await;
     record_ai_request("chat", "success", started);
-    {
-        let db = state.db.clone();
-        let eff = effective.clone();
-        let q = dto.question.clone();
-        let oc = outcome.clone();
-        crate::common::background::spawn_tracked(
-            "ai_save_history",
-            crate::common::background::LIGHT_DB_BUDGET,
-            Some(crate::observability::metrics::MetricsRegistry::global()),
-            async move {
-                let svc = AiService::new(db, eff);
-                svc.save_history(
-                    tid,
-                    uid,
-                    &q,
-                    &oc.sql,
-                    &oc.tables,
-                    &oc.columns,
-                    oc.rows.len(),
-                    started.elapsed().as_millis(),
-                    true,
-                    None,
-                    oc.token_usage,
-                )
-                .await;
-            },
-        );
-    }
+    // b701（R6-X1）：成功历史改为**等待写入**后再响应——多轮下一轮依赖本轮成功历史作为
+    // 上下文，原先后台 spawn 存在「下一轮已到、上一轮尚未落库」的竞态（首轮追问丢上下文）。
+    // 写入失败仍只记日志不改变成功响应（与 save_history 既有语义一致）。
+    service
+        .save_history(
+            tid,
+            uid,
+            &conversation_id,
+            &dto.question,
+            &outcome.sql,
+            &outcome.tables,
+            &outcome.columns,
+            outcome.rows.len(),
+            started.elapsed().as_millis(),
+            true,
+            None,
+            outcome.token_usage,
+        )
+        .await;
 
     let row_count = outcome.rows.len();
     Ok(AjaxResult::success_with_msg(
@@ -463,6 +478,11 @@ pub async fn chat(
             rows: outcome.rows,
             row_count,
             token_usage: outcome.token_usage,
+            conversation_id: if conversation_id.is_empty() {
+                None
+            } else {
+                Some(conversation_id)
+            },
         },
     ))
 }
@@ -977,6 +997,7 @@ pub async fn replay(
                     svc.save_history(
                         tid,
                         uid,
+                        "",
                         &q,
                         "",
                         &[],
@@ -1011,6 +1032,7 @@ pub async fn replay(
                 svc.save_history(
                     tid,
                     uid,
+                    "",
                     &q,
                     &oc.sql,
                     &oc.tables,
