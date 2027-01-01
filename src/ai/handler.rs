@@ -9,6 +9,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use utoipa::ToSchema;
@@ -107,6 +108,27 @@ fn admit_inference(state: &AppState) -> Result<crate::ai::gate::InferencePermit,
     })
 }
 
+/// 当前调用者的字段级权限（M2）隐藏列：按 `FIELD_PERM_TABLES` 全量求值（新增受控表
+/// 自动纳入，不需要逐个 handler 记得加），读取失败一律上抛（fail-closed，不放开隐藏列）。
+async fn load_hidden_fields(
+    state: &AppState,
+    operator: &Operator,
+) -> Result<HashMap<String, HashSet<String>>, AppError> {
+    let uid = operator.user_id_i64()?;
+    let tid = operator.tenant_id();
+    let mut out = HashMap::new();
+    for (table_key, _) in crate::service::sys_role_field_perm_service::FIELD_PERM_TABLES {
+        let hidden = state
+            .field_perm_service
+            .hidden_fields(Some(uid), tid, table_key)
+            .await?;
+        if !hidden.is_empty() {
+            out.insert((*table_key).to_string(), hidden);
+        }
+    }
+    Ok(out)
+}
+
 /// POST /ai/chat —— 自然语言问数据
 #[utoipa::path(
     post,
@@ -146,13 +168,14 @@ pub async fn chat(
     // 4.5 b72（AGENTS A.2）：推理并发闸，闸满立即 429（口径见 [`admit_inference`]）
     let _inference_permit = admit_inference(&state)?;
 
-    let service = AiService::new(state.db.clone(), effective.clone());
+    let hidden = load_hidden_fields(&state, &operator).await?;
+    let service = AiService::new(state.db.clone(), effective.clone()).with_hidden_fields(hidden);
     let started = std::time::Instant::now();
     let uid = operator.user_id_i64()?;
     // AI-02：成功/失败都留痕（spawn 不阻塞响应；写入失败仅日志）
     // b348：失败分支携带 LLM 已消耗的 token 用量（守卫拒绝时计费已发生，
     // 此前 usage 随 Err 丢弃 ⇒ 失败留痕三列 NULL，失败流量成本观测整体失真）
-    let outcome = match service.chat(&dto.question, tid).await {
+    let outcome = match service.chat(&dto.question, tid, uid).await {
         Ok(o) => o,
         Err(failure) => {
             let db = state.db.clone();
@@ -254,7 +277,8 @@ pub async fn tables(
     if operator.is_pat() {
         return Err(AppError::forbidden(&tr!("error.ai.pat_forbidden")));
     }
-    let service = AiService::new(state.db.clone(), effective);
+    let hidden = load_hidden_fields(&state, &operator).await?;
+    let service = AiService::new(state.db.clone(), effective).with_hidden_fields(hidden);
     let schema = service.build_schema().await?;
     let data = schema
         .into_iter()
@@ -683,7 +707,8 @@ pub async fn replay(
     // 与 chat 共用同一个闸（不得一条有闸一条没有）。
     let _inference_permit = admit_inference(&state)?;
     let uid = operator.user_id_i64()?;
-    let service = AiService::new(state.db.clone(), effective.clone());
+    let hidden = load_hidden_fields(&state, &operator).await?;
+    let service = AiService::new(state.db.clone(), effective.clone()).with_hidden_fields(hidden);
     let started = std::time::Instant::now();
     let outcome = match service.replay(dto.history_id, tid, uid).await {
         Ok(o) => o,

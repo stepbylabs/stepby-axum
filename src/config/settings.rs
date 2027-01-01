@@ -5920,20 +5920,22 @@ fn default_ai_timeout_secs() -> u64 {
 fn default_ai_max_concurrency() -> usize {
     crate::ai::gate::DEFAULT_MAX_CONCURRENCY
 }
+/// 默认允许 NL2SQL 查询的表（最小惊讶 + 默认安全）：
+/// - 保留业务/组织/字典/通知/任务与登录日志等只读元数据表；
+/// - 不再默认包含 `sys_config`（配置明文值）与 `sys_tenant`（租户主数据）；
+///   管理员确有需要可在 AI 配置页显式加回（加回后敏感列仍受 S1 列级防护）。
 fn default_ai_allowed_tables() -> Vec<String> {
     vec![
         "sys_user".into(),
         "sys_dept".into(),
         "sys_role".into(),
         "sys_post".into(),
-        "sys_config".into(),
         "sys_dict_type".into(),
         "sys_dict_data".into(),
         "sys_notice".into(),
         "sys_job".into(),
         "sys_logininfor".into(),
         "sys_oper_log".into(),
-        "sys_tenant".into(),
     ]
 }
 

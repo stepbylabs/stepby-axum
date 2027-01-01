@@ -3,7 +3,7 @@
 //!
 //! 1. `sys_config` 种子 `sys.ai.*` 6 键（幂等 INSERT，不 UPDATE——尊重管理员已改值）：
 //!    enabled(false) / provider(openai) / base_url('') / api_key('') /
-//!    model(gpt-4o-mini) / allowed_tables(内置 7 表)。
+//!    model(gpt-4o-mini) / allowed_tables(内置 10 表，b698 安全白名单：不含 sys_config/sys_tenant)。
 //!    **双源语义**：config.toml `[ai]` 段为出厂缺省；`sys.ai.*` 键存在即覆盖
 //!    （启动后以管理页/sys_config 为准，改 [ai] 需先清空对应键——运维口径见
 //!    config.toml.example [ai] 段注释）。
@@ -85,7 +85,7 @@ pub const AI_CONFIG_SEEDS: &[(&str, &str, &str)] = &[
     ("sys.ai.model", "gpt-4o-mini", "模型名"),
     (
         "sys.ai.allowed_tables",
-        "sys_user,sys_dept,sys_role,sys_post,sys_config,sys_dict_type,sys_dict_data",
+        "sys_user,sys_dept,sys_role,sys_post,sys_dict_type,sys_dict_data,sys_notice,sys_job,sys_logininfor,sys_oper_log",
         "AI 可查询表白名单（逗号分隔）",
     ),
 ];
@@ -210,7 +210,7 @@ pub fn ai_config_seed_bodies(now_expr: &str) -> Vec<String> {
             9035,
             "AI 可查询表白名单",
             "sys.ai.allowed_tables",
-            "sys_user,sys_dept,sys_role,sys_post,sys_config,sys_dict_type,sys_dict_data",
+            "sys_user,sys_dept,sys_role,sys_post,sys_dict_type,sys_dict_data,sys_notice,sys_job,sys_logininfor,sys_oper_log",
         ),
     ];
     specs

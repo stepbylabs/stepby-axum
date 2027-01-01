@@ -97,6 +97,11 @@ pub(crate) async fn ensure_shared_store_tables(db: &DatabaseConnection) -> anyho
     // 与 m20261006_000001 迁移同源（pub fn 单一事实源）；存量库启动不跑 Migrator 时由本段兜底。
     migration::migrations::m20261006_000001_ai_config_and_history::init_ai_config_and_history(db)
         .await?;
+    // 批 698（R6-S1）：存量库 `sys.ai.allowed_tables` 旧默认（含 sys_config/sys_tenant）
+    // 收紧为新 10 表默认——只精确匹配旧默认值，管理员自定义值不动；与迁移
+    // m20270101_000002 共用 `tighten_ai_allowed_tables_default`（单一事实源）。
+    migration::migrations::m20270101_000002_ai_allowed_tables_tighten::tighten_ai_allowed_tables_default(db)
+        .await?;
     // §5.57 token 观测列兜底（等价迁移 m20261006_000003）：存量库 ai_chat_history
     // 幂等补三列（逐列 has_column 探测后 ALTER，真失败硬上抛——见下方 R-11 注释）。
     // ⚠️ 必须在 init_ai_config_and_history **之后**执行：极老存量库的 ai_chat_history

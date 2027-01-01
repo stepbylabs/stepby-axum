@@ -218,9 +218,9 @@ fn lex(sql: &str) -> Vec<Tok> {
 /// 一个表引用：`name` 是（可能带 schema 的）名字，`alias` 是可直接用于谓词限定的名字
 /// （无别名时等于 name）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TableRef {
-    name: String,
-    alias: String,
+pub struct TableRef {
+    pub name: String,
+    pub alias: String,
 }
 
 /// 会终止 `FROM` 表清单的保留字
@@ -520,10 +520,113 @@ fn enforce_limit(sql: &str, tokens: &[Tok], max_rows: u32) -> Result<String, Gua
 
 /// 校验结果：通过的 SQL（可能被改写：注入/收敛 LIMIT）与引用的表白名单
 pub struct Guarded {
-    /// 校验并改写后的 SQL（LIMIT 已对齐 max_rows）
+    /// 校验并改写后的 SQL（LIMIT 已对齐 max_rows；不含运行时软删/数据权限谓词，
+    /// 用于响应展示与历史留痕，重放时会按当时策略重新校验与注入）
     pub sql: String,
+    /// 实际执行的 SQL：[`Self::sql`] + 软删过滤（`COALESCE(alias.del_flag, '0') = '0'`）。
+    /// 单独的 `sql` 只用于留存与展示——历史里不能带仅对某次调用有效的行级谓词，
+    /// 否则重放会被当时守卫的 OR 规则误拒或把旧数据范围固化下来。
+    pub exec_sql: String,
     /// SQL 引用的表（已验证全部在白名单内；同一表多次出现会重复列出）
     pub tables: Vec<String>,
+    /// 每个表引用的 `(name, alias)`（用于运行时数据权限规则按别名拼谓词）
+    pub refs: Vec<TableRef>,
+}
+
+/// 白名单表的守卫元数据（由 `build_schema` 按真实表结构构建）
+#[derive(Debug, Clone)]
+pub struct TablePolicy {
+    pub name: String,
+    /// 真实表结构是否含 `del_flag` 列（S3：读取时统一过滤软删行）
+    pub has_del_flag: bool,
+    /// 真实表结构是否含敏感列（S1：存在敏感列时禁止 `SELECT *` / `alias.*`）
+    pub has_sensitive_columns: bool,
+    /// 当前调用者不可见的列（字段级权限 M2：如 sys_user 的 phonenumber/email 被角色隐藏）。
+    /// 列名统一小写；守卫拒绝显式引用，并把存在隐藏列的表按"禁止通配符"处理。
+    pub hidden_columns: Vec<String>,
+}
+
+/// 向已通过守卫的 SQL 追加一组 `AND (...)` 谓词（软删用，运行时数据权限注入共用）。
+///
+/// 已有 `WHERE` 时把原表达式整体括起来再 `AND`，防止平台型查询里的 `OR` 让
+/// 追加谓词只作用于最后一个分支；没有 `WHERE` 时插到 `GROUP/ORDER/LIMIT/HAVING`
+/// 之前。`sql` 必须已经过 [`guard`] 校验（单条顶层 SELECT、无子查询/注释）。
+pub fn inject_and_predicate(sql: &str, predicate: &str) -> Result<String, GuardViolation> {
+    let tokens = lex(sql);
+    let clause_words = [
+        "group", "order", "limit", "having", "offset", "window", "for", "qualify",
+    ];
+    let tok_start = |t: &Tok| match t {
+        Tok::Word { start, .. } | Tok::Punct { start, .. } => *start,
+    };
+    let where_idx = tokens.iter().position(|t| t.word() == Some("where"));
+    if let Some(wi) = where_idx {
+        let Tok::Word { end: where_end, .. } = &tokens[wi] else {
+            return Err(GuardViolation("WHERE 子句形态无法识别".into()));
+        };
+        let boundary = tokens[wi + 1..]
+            .iter()
+            .find(|t| t.word().is_some_and(|w| clause_words.contains(&w)))
+            .map(tok_start)
+            .unwrap_or(sql.len());
+        let expr = sql[*where_end..boundary].trim();
+        if expr.is_empty() {
+            return Err(GuardViolation("WHERE 子句为空".into()));
+        }
+        let mut out = String::with_capacity(sql.len() + predicate.len() + 12);
+        out.push_str(&sql[..*where_end]);
+        out.push_str(" (");
+        out.push_str(expr);
+        out.push_str(") AND (");
+        out.push_str(predicate);
+        out.push(')');
+        if boundary < sql.len() {
+            out.push(' ');
+            out.push_str(&sql[boundary..]);
+        }
+        Ok(out)
+    } else {
+        let insert_pos = tokens
+            .iter()
+            .find(|t| t.word().is_some_and(|w| clause_words.contains(&w)))
+            .map(tok_start)
+            .unwrap_or(sql.len());
+        let mut out = String::with_capacity(sql.len() + predicate.len() + 9);
+        out.push_str(sql[..insert_pos].trim_end());
+        out.push_str(" WHERE (");
+        out.push_str(predicate);
+        out.push(')');
+        if insert_pos < sql.len() {
+            out.push(' ');
+            out.push_str(&sql[insert_pos..]);
+        }
+        Ok(out)
+    }
+}
+
+/// SELECT 列表是否含通配符（`*` / `alias.*`）；`COUNT(*)` 等函数内 `*` 不算。
+fn select_list_has_wildcard(tokens: &[Tok]) -> bool {
+    let from_idx = tokens
+        .iter()
+        .position(|t| t.word() == Some("from"))
+        .unwrap_or(tokens.len());
+    for i in 1..from_idx {
+        if matches!(tokens[i], Tok::Punct { ch: '*', .. }) {
+            let wildcard_ctx = match i.checked_sub(1).and_then(|p| tokens.get(p)) {
+                Some(Tok::Punct { ch: ',', .. }) | Some(Tok::Punct { ch: '.', .. }) => true,
+                Some(Tok::Word { text, .. })
+                    if matches!(text.as_str(), "select" | "distinct" | "all") =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if wildcard_ctx {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // 危险函数清单的**单一事实源**在 `common::sql_funcs`（b283）：AI 问数面与报表数据集面
@@ -552,14 +655,15 @@ const FORBIDDEN_KEYWORDS: &[&str] = &[
 /// 守卫主入口
 ///
 /// - `caller_tid`：调用者租户 id（0 = 平台）。非 0 时逐表强制 `tenant_id` 过滤
-/// - `allowed_tables`：表白名单（来自 `[ai].allowed_tables`）
+/// - `tables`：白名单表策略（来自 schema 探测：表名 + 是否含软删列 + 是否含敏感列）
 /// - `max_rows`：行数上限（缺失时写入 LIMIT；超限时改写）
 pub fn guard(
     raw_sql: &str,
     caller_tid: i64,
-    allowed_tables: &[String],
+    tables: &[TablePolicy],
     max_rows: u32,
 ) -> Result<Guarded, GuardViolation> {
+    use crate::ai::policy::is_sensitive_column_name;
     // b549：先拒绝引号边界跨方言歧义与 dollar-quote。lex / strip_comments 按「引号先结束」
     // 扫描；若数据库（MySQL 默认模式 / PG dollar-quote）认为后面仍在字面量内或反之，
     // 两种口径的奇偶错位会把 UNION / 分号 / 额外表引用藏进幻影字符串，绕过单 SELECT、
@@ -609,6 +713,15 @@ pub fn guard(
         }
     }
 
+    // 3.5 敏感列：任何显式引用（含引号标识符、别名/表达式里的列名）一律拒绝
+    for token in &tokens {
+        if let Some(word) = token.word()
+            && is_sensitive_column_name(word)
+        {
+            return Err(GuardViolation(format!("SQL 引用了敏感列: {word}")));
+        }
+    }
+
     // 4. 危险函数（`name(` 形状，允许函数名与括号之间有空白）
     for (i, token) in tokens.iter().enumerate() {
         let Some(word) = token.word() else { continue };
@@ -625,13 +738,66 @@ pub fn guard(
         return Err(GuardViolation("未能识别查询的表".into()));
     }
     for r in &refs {
-        if !allowed_tables
-            .iter()
-            .any(|a| a.eq_ignore_ascii_case(&r.name))
-        {
+        if !tables.iter().any(|a| a.name.eq_ignore_ascii_case(&r.name)) {
             return Err(GuardViolation(format!(
                 "表 `{}` 不在允许查询的白名单内",
                 r.name
+            )));
+        }
+        // 别名会被拼进软删/数据权限谓词：只接受合法标识符，拒绝引号别名夹带语法
+        if !crate::common::sql_dialect::is_valid_identifier(&r.alias) {
+            return Err(GuardViolation(format!(
+                "表 `{}` 的别名不是合法标识符，无法安全应用行级过滤",
+                r.name
+            )));
+        }
+    }
+    // 5.5 敏感/隐藏列防护：
+    //    - 任一被引用表含敏感列或调用者隐藏列 ⇒ 禁止 `SELECT *` / `alias.*`（避免整行带出）；
+    //    - 字段级权限（M2）：引用到的表存在调用者隐藏列时，显式列出该列名同样拒绝
+    //      （列名已小写归一；别名/表达式里的引用与引号标识符都会命中 token）。
+    let ref_policies: Vec<&TablePolicy> = refs
+        .iter()
+        .filter_map(|r| tables.iter().find(|t| t.name.eq_ignore_ascii_case(&r.name)))
+        .collect();
+    let has_restricted_columns = ref_policies
+        .iter()
+        .any(|t| t.has_sensitive_columns || !t.hidden_columns.is_empty());
+    if has_restricted_columns && select_list_has_wildcard(&tokens) {
+        return Err(GuardViolation(
+            "查询的表含敏感列或当前角色隐藏列，禁止使用 SELECT * 或 alias.*，请显式列出允许查询的列"
+                .into(),
+        ));
+    }
+    for (idx, token) in tokens.iter().enumerate() {
+        let Some(word) = token.word() else { continue };
+        // 隐藏列按表生效：若列被限定在某个**未隐藏该列**的引用表别名下
+        // （如 `d.email`，而隐藏的是 `sys_user.email`），不得误伤同名普通列。
+        // 未限定列或限定在隐藏该列的表下，仍一律拒绝（保守优先）。
+        let hidden_by_any_ref = ref_policies
+            .iter()
+            .any(|t| t.hidden_columns.iter().any(|h| h == word));
+        if !hidden_by_any_ref {
+            continue;
+        }
+        let qualified_safe = if matches!(
+            idx.checked_sub(1).and_then(|i| tokens.get(i)),
+            Some(Tok::Punct { ch: '.', .. })
+        ) {
+            match idx.checked_sub(2).and_then(|i| tokens.get(i)) {
+                Some(Tok::Word { text: alias, .. }) => refs
+                    .iter()
+                    .find(|r| r.alias.eq_ignore_ascii_case(alias))
+                    .and_then(|r| tables.iter().find(|t| t.name.eq_ignore_ascii_case(&r.name)))
+                    .is_some_and(|t| !t.hidden_columns.iter().any(|h| h == word)),
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if !qualified_safe {
+            return Err(GuardViolation(format!(
+                "SQL 引用了当前角色不可查询的隐藏列: {word}"
             )));
         }
     }
@@ -649,9 +815,31 @@ pub fn guard(
     // 7. 行数上限
     let sql = enforce_limit(trimmed, &tokens, max_rows)?;
 
+    // 8. 软删过滤（S3）：只进实际执行 SQL，不写进历史留痕的 `sql`。
+    //    表结构由 schema 探测给出，存在 `del_flag` 即过滤（NULL 视为存活，与
+    //    recycle_service 的回收站存活口径 `del_flag IS NULL OR del_flag = '0'` 一致；
+    //    `COALESCE` 写法不含 OR，重放守卫不会误伤）。
+    let soft_delete_predicates: Vec<String> = refs
+        .iter()
+        .filter(|r| {
+            tables
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(&r.name))
+                .is_some_and(|t| t.has_del_flag)
+        })
+        .map(|r| format!("COALESCE({}.del_flag, '0') = '0'", r.alias))
+        .collect();
+    let exec_sql = if soft_delete_predicates.is_empty() {
+        sql.clone()
+    } else {
+        inject_and_predicate(&sql, &soft_delete_predicates.join(" AND "))?
+    };
+
     Ok(Guarded {
         sql,
-        tables: refs.into_iter().map(|r| r.name).collect(),
+        exec_sql,
+        tables: refs.iter().map(|r| r.name.clone()).collect(),
+        refs,
     })
 }
 
@@ -659,11 +847,26 @@ pub fn guard(
 mod tests {
     use super::*;
 
-    fn tables() -> Vec<String> {
+    fn tables() -> Vec<TablePolicy> {
         vec![
-            "sys_user".into(),
-            "sys_dept".into(),
-            "sys_logininfor".into(),
+            TablePolicy {
+                name: "sys_user".into(),
+                has_del_flag: true,
+                has_sensitive_columns: true,
+                hidden_columns: vec![],
+            },
+            TablePolicy {
+                name: "sys_dept".into(),
+                has_del_flag: true,
+                has_sensitive_columns: false,
+                hidden_columns: vec![],
+            },
+            TablePolicy {
+                name: "sys_logininfor".into(),
+                has_del_flag: false,
+                has_sensitive_columns: false,
+                hidden_columns: vec![],
+            },
         ]
     }
 
@@ -708,7 +911,7 @@ mod tests {
         assert!(guard("SELECT * FROM sys_user, secret_table", 0, &tables(), 100).is_err());
         assert!(
             guard(
-                "SELECT * FROM sys_user u, sys_dept d WHERE u.dept_id = d.dept_id",
+                "SELECT u.user_name, d.dept_name FROM sys_user u, sys_dept d WHERE u.dept_id = d.dept_id",
                 0,
                 &tables(),
                 100
@@ -723,7 +926,7 @@ mod tests {
     fn quoted_table_names_are_still_checked() {
         assert!(guard("SELECT * FROM `secret_table`", 0, &tables(), 100).is_err());
         assert!(guard("SELECT * FROM \"secret_table\"", 0, &tables(), 100).is_err());
-        assert!(guard("SELECT * FROM `sys_user`", 0, &tables(), 100).is_ok());
+        assert!(guard("SELECT user_name FROM `sys_user`", 0, &tables(), 100).is_ok());
     }
 
     /// 子查询/UNION 一律拒绝：它们能在 WHERE 之外再造一个无租户谓词的读面。
@@ -767,10 +970,10 @@ mod tests {
 
     #[test]
     fn rejects_missing_tenant_filter_for_tenant_caller() {
-        assert!(guard("SELECT * FROM sys_user", 5, &tables(), 100).is_err());
+        assert!(guard("SELECT user_name FROM sys_user", 5, &tables(), 100).is_err());
         assert!(
             guard(
-                "SELECT * FROM sys_user WHERE tenant_id = 5",
+                "SELECT user_name FROM sys_user WHERE tenant_id = 5",
                 5,
                 &tables(),
                 100
@@ -780,7 +983,7 @@ mod tests {
         // 无空格变体也要认
         assert!(
             guard(
-                "SELECT * FROM sys_user WHERE tenant_id=5",
+                "SELECT user_name FROM sys_user WHERE tenant_id=5",
                 5,
                 &tables(),
                 100
@@ -788,7 +991,7 @@ mod tests {
             .is_ok()
         );
         // 平台调用者不受限
-        assert!(guard("SELECT * FROM sys_user", 0, &tables(), 100).is_ok());
+        assert!(guard("SELECT user_name FROM sys_user", 0, &tables(), 100).is_ok());
     }
 
     /// b98 立案：`tenant_id = 50` 曾经命中 `tenant_id = 5` 的子串判据 ⇒ 越租过滤。
@@ -796,7 +999,7 @@ mod tests {
     fn tenant_number_must_match_exactly() {
         assert!(
             guard(
-                "SELECT * FROM sys_user WHERE tenant_id = 50",
+                "SELECT user_name FROM sys_user WHERE tenant_id = 50",
                 5,
                 &tables(),
                 100
@@ -806,7 +1009,7 @@ mod tests {
         );
         assert!(
             guard(
-                "SELECT * FROM sys_user WHERE tenant_id = 5 AND status = '1'",
+                "SELECT user_name FROM sys_user WHERE tenant_id = 5 AND status = '1'",
                 5,
                 &tables(),
                 100
@@ -819,10 +1022,10 @@ mod tests {
     #[test]
     fn tenant_predicate_must_be_a_plain_connector() {
         for sql in [
-            "SELECT * FROM sys_user WHERE tenant_id = 5 IS NOT NULL",
-            "SELECT * FROM sys_user WHERE (tenant_id = 5)",
-            "SELECT * FROM sys_user WHERE tenant_id = 5 + 1",
-            "SELECT * FROM sys_user WHERE tenant_id = 5 OR 1=1",
+            "SELECT user_name FROM sys_user WHERE tenant_id = 5 IS NOT NULL",
+            "SELECT user_name FROM sys_user WHERE (tenant_id = 5)",
+            "SELECT user_name FROM sys_user WHERE tenant_id = 5 + 1",
+            "SELECT user_name FROM sys_user WHERE tenant_id = 5 OR 1=1",
             "SELECT tenant_id = 5 FROM sys_user",
         ] {
             assert!(
@@ -966,7 +1169,7 @@ mod tests {
         // 字面量内的 '#' 不是注释，不得误伤：真实谓词在 WHERE 中应放行
         assert!(
             guard(
-                "SELECT * FROM sys_user WHERE note = 'a#b' AND tenant_id = 5",
+                "SELECT user_name FROM sys_user WHERE note = 'a#b' AND tenant_id = 5",
                 5,
                 &tables(),
                 100
@@ -1027,5 +1230,191 @@ mod tests {
                 .unwrap_or_else(|e| panic!("合法 SQL 被误伤: {sql} -> {e}"));
             assert!(g.sql.ends_with("LIMIT 100"), "{}", g.sql);
         }
+    }
+
+    // ==================== S1/S3/字段级权限（b698）专项判据 ====================
+
+    #[test]
+    fn s1_sensitive_columns_cannot_be_explicitly_selected_or_wildcarded() {
+        for sql in [
+            "SELECT password FROM sys_user",
+            "SELECT u.password FROM sys_user u",
+            "SELECT `password` FROM sys_user",
+            "SELECT \"password\" FROM sys_user",
+            "SELECT user_id, password AS p FROM sys_user",
+            "SELECT * FROM sys_user",
+            "SELECT u.* FROM sys_user u",
+            "SELECT user_id, * FROM sys_user",
+            "SELECT s.* FROM sys_user s, sys_dept d WHERE s.tenant_id = d.tenant_id",
+        ] {
+            let err = guard(sql, 0, &tables(), 100)
+                .err()
+                .unwrap_or_else(|| panic!("必须拒绝: {sql}"));
+            assert!(
+                err.0.contains("敏感列") || err.0.contains("通配符") || err.0.contains("SELECT *"),
+                "拒绝原因应点名敏感列/通配符: {sql} -> {err}"
+            );
+        }
+        // 无敏感列的表 / 函数内 `*` 不得误伤
+        assert!(guard("SELECT * FROM sys_dept", 0, &tables(), 100).is_ok());
+        assert!(
+            guard("SELECT COUNT(*) FROM sys_user", 0, &tables(), 100).is_ok(),
+            "COUNT(*) 不返回列内容，应放行"
+        );
+        assert!(guard("SELECT user_id, user_name FROM sys_user", 0, &tables(), 100).is_ok());
+    }
+
+    #[test]
+    fn s1_hidden_columns_are_rejected_for_referenced_table_only() {
+        let mut ts = tables();
+        ts.push(TablePolicy {
+            name: "sys_notice".into(),
+            has_del_flag: false,
+            has_sensitive_columns: false,
+            hidden_columns: vec!["publisher".into()],
+        });
+        for sql in [
+            "SELECT publisher FROM sys_notice",
+            "SELECT n.publisher FROM sys_notice n",
+            "SELECT notice_title, publisher AS p FROM sys_notice",
+            "SELECT publisher FROM sys_notice n, sys_dept d WHERE n.tenant_id = d.tenant_id",
+            "SELECT * FROM sys_notice",
+        ] {
+            assert!(guard(sql, 0, &ts, 100).is_err(), "隐藏列必须拒绝: {sql}");
+        }
+        // 未引用 sys_notice 时，别的表里的同名词不受该策略影响
+        assert!(
+            guard(
+                "SELECT user_name FROM sys_user WHERE user_name = 'publisher'",
+                0,
+                &ts,
+                100
+            )
+            .is_ok(),
+            "单引号字面量里的词不是列引用，不得误伤"
+        );
+        assert!(guard("SELECT dept_name FROM sys_dept", 0, &ts, 100).is_ok());
+        // 按别名限定的同名普通列不得被其它表的隐藏策略误伤
+        assert!(
+            guard(
+                "SELECT d.publisher FROM sys_notice n JOIN sys_dept d ON n.tenant_id = d.tenant_id",
+                0,
+                &ts,
+                100
+            )
+            .is_ok(),
+            "限定在未隐藏该列的表别名下应放行"
+        );
+        assert!(
+            guard(
+                "SELECT n.publisher, d.publisher FROM sys_notice n JOIN sys_dept d ON n.tenant_id = d.tenant_id",
+                0,
+                &ts,
+                100
+            )
+            .is_err(),
+            "只要有一个引用命中受限别名就必须拒绝"
+        );
+        assert!(
+            guard(
+                "SELECT publisher FROM sys_notice n JOIN sys_dept d ON n.tenant_id = d.tenant_id",
+                0,
+                &ts,
+                100
+            )
+            .is_err(),
+            "未限定列可能来自受限表，保守拒绝"
+        );
+    }
+
+    #[test]
+    fn s3_soft_delete_predicate_only_in_exec_sql_and_wrapped_around_or() {
+        let g = guard(
+            "SELECT user_id FROM sys_user WHERE status = '0' OR status = '1' ORDER BY user_id",
+            0,
+            &tables(),
+            100,
+        )
+        .expect("平台调用者的 OR 查询应通过并安全包裹");
+        assert!(
+            !g.sql.contains("del_flag"),
+            "展示/留痕 SQL 不得固化软删谓词: {}",
+            g.sql
+        );
+        assert!(
+            g.exec_sql.contains(
+                "WHERE (status = '0' OR status = '1') AND (COALESCE(sys_user.del_flag, '0') = '0')"
+            ),
+            "既有 WHERE 的 OR 必须整体括起后再 AND 软删谓词: {}",
+            g.exec_sql
+        );
+        assert!(
+            g.exec_sql.ends_with("ORDER BY user_id LIMIT 100"),
+            "{}",
+            g.exec_sql
+        );
+
+        // 无 WHERE 且带 ORDER/LIMIT：谓词插在 ORDER 之前
+        let g2 = guard(
+            "SELECT user_id FROM sys_user ORDER BY user_id LIMIT 5",
+            0,
+            &tables(),
+            100,
+        )
+        .expect("无 WHERE 查询应注入软删谓词");
+        assert!(
+            g2.exec_sql.contains(
+                "WHERE (COALESCE(sys_user.del_flag, '0') = '0') ORDER BY user_id LIMIT 5"
+            ),
+            "{}",
+            g2.exec_sql
+        );
+        // 重放（以留痕 sql 再跑一次守卫）不叠加谓词，结果逐字节一致
+        let repl = guard(&g.sql, 0, &tables(), 100).expect("留痕 SQL 必须可重放");
+        assert_eq!(repl.exec_sql, g.exec_sql, "重放不得叠加/漂移软删谓词");
+        assert_eq!(repl.sql, g.sql);
+    }
+
+    #[test]
+    fn s3_soft_delete_applies_per_joined_table_and_skips_tables_without_del_flag() {
+        let g = guard(
+            "SELECT u.user_name, d.dept_name FROM sys_user u JOIN sys_dept d ON u.dept_id = d.dept_id",
+            0,
+            &tables(),
+            100,
+        )
+        .expect("JOIN 查询");
+        assert!(
+            g.exec_sql.contains("COALESCE(u.del_flag, '0') = '0'"),
+            "{}",
+            g.exec_sql
+        );
+        assert!(
+            g.exec_sql.contains("COALESCE(d.del_flag, '0') = '0'"),
+            "{}",
+            g.exec_sql
+        );
+
+        let g2 = guard("SELECT user_name FROM sys_logininfor", 0, &tables(), 100)
+            .expect("无 del_flag 表");
+        assert!(!g2.exec_sql.contains("del_flag"), "{}", g2.exec_sql);
+        assert_eq!(g2.exec_sql, g2.sql);
+    }
+
+    #[test]
+    fn inject_and_predicate_preserves_clauses_and_parenthesizes_existing_where() {
+        let out = inject_and_predicate(
+            "SELECT a FROM t WHERE x = 1 OR y = 2 GROUP BY a ORDER BY a LIMIT 5",
+            "p = 1",
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "SELECT a FROM t WHERE (x = 1 OR y = 2) AND (p = 1) GROUP BY a ORDER BY a LIMIT 5"
+        );
+        let out = inject_and_predicate("SELECT a FROM t ORDER BY a LIMIT 5", "p = 1").unwrap();
+        assert_eq!(out, "SELECT a FROM t WHERE (p = 1) ORDER BY a LIMIT 5");
+        let out = inject_and_predicate("SELECT a FROM t WHERE x = 1 LIMIT 5", "p = 1").unwrap();
+        assert_eq!(out, "SELECT a FROM t WHERE (x = 1) AND (p = 1) LIMIT 5");
     }
 }

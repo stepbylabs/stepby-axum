@@ -151,3 +151,4 @@ pub mod m20261225_000001_msg_send_log_read_time;
 pub mod m20261230_000001_event_outbox;
 pub mod m20261230_000002_mq_menu;
 pub mod m20270101_000001_platform_only_mq;
+pub mod m20270101_000002_ai_allowed_tables_tighten;

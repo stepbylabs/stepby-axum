@@ -55,6 +55,27 @@ pub struct DataRuleContext {
     pub dept_children: Vec<i64>,
 }
 
+/// 单条规则求值后的操作数（结构化表示；`Condition` 面与 AI 文本 SQL 面共用）
+#[derive(Debug, Clone, PartialEq)]
+pub enum RuleOperand {
+    /// 标量数值（fixed 可解析为 i64 或动态用户/部门/租户 ID）
+    Number(i64),
+    /// 标量字符串（fixed 非数值，或 like 的 `%pattern%`）
+    Text(String),
+    /// IN 数值列表（current_dept_children 的部门子树）
+    NumberList(Vec<i64>),
+    /// IN 字符串列表（fixed 的逗号分隔值；保持与既有 `is_in(Vec<String>)` 口径一致）
+    TextList(Vec<String>),
+}
+
+/// 单条规则求值结果（字段 + 操作符 + 操作数）
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvaluatedRule {
+    pub field_name: String,
+    pub op: String,
+    pub operand: RuleOperand,
+}
+
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DataRuleDto {
@@ -564,6 +585,112 @@ impl DataRuleService {
         Ok(sel.all(self.db.as_ref()).await?)
     }
 
+    /// 求值目标表在当前角色集下的启用规则（**结构化**，供 Condition 与 AI 文本 SQL 共用）。
+    ///
+    /// 跳过无法求值的规则（`current_dept` 无部门、`current_dept_children` 空子树、
+    /// `like` 非 fixed/空值、空 `in` 列表、未知操作符/值类型）——与既有 `build_conditions`
+    /// 的 b185/b560 口径逐条一致，避免两处严格度漂移。
+    pub async fn evaluate_rules_for_table(
+        &self,
+        ctx: &DataRuleContext,
+        table_name: &str,
+        role_ids: &[i64],
+    ) -> Result<Vec<EvaluatedRule>, ServiceError> {
+        let rules = self.rules_for_roles(ctx, role_ids).await?;
+        let mut out = Vec::new();
+        for r in rules.into_iter().filter(|r| r.table_name == table_name) {
+            if let Some(ev) = Self::evaluate_rule(ctx, &r) {
+                out.push(ev);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 单条规则求值（纯函数；跳过不可求值规则返回 None）
+    fn evaluate_rule(ctx: &DataRuleContext, r: &sys_data_rule::Model) -> Option<EvaluatedRule> {
+        // b560：current_dept_children 必须走真正的动态子树 IN 求值，只允许 in 语义；
+        // 空子树/标量动态值无法求值时跳过（不放宽也不收紧）。
+        if r.op == "in" {
+            if r.value_type == "current_dept_children" {
+                if ctx.dept_children.is_empty() {
+                    return None;
+                }
+                return Some(EvaluatedRule {
+                    field_name: r.field_name.clone(),
+                    op: "in".into(),
+                    operand: RuleOperand::NumberList(ctx.dept_children.clone()),
+                });
+            }
+            // 与旧实现一致：in 分支从 rule_value 拆列表（写入校验只允许 fixed/dept_children；
+            // 存量非 fixed 脏规则沿用按 rule_value 字面量拆分，不静默放全表）。
+            let raw = r.rule_value.clone().unwrap_or_default();
+            let items: Vec<String> = raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if items.is_empty() {
+                return None;
+            }
+            return Some(EvaluatedRule {
+                field_name: r.field_name.clone(),
+                op: "in".into(),
+                operand: RuleOperand::TextList(items),
+            });
+        }
+
+        // 标量 / like 路径
+        let value = match r.value_type.as_str() {
+            "fixed" => {
+                let v = r.rule_value.clone().unwrap_or_default();
+                if r.op == "like" {
+                    if v.trim().is_empty() {
+                        return None;
+                    }
+                    // b185：like 模式串只允许 fixed 且非空；其它值类型没有输入框，
+                    // 硬拼 `%` 会匹配全表。
+                    return Some(EvaluatedRule {
+                        field_name: r.field_name.clone(),
+                        op: "like".into(),
+                        operand: RuleOperand::Text(format!("%{v}%")),
+                    });
+                }
+                match v.parse::<i64>() {
+                    Ok(n) => RuleOperand::Number(n),
+                    Err(_) => RuleOperand::Text(v),
+                }
+            }
+            "current_user" => {
+                if r.op == "like" {
+                    return None;
+                }
+                RuleOperand::Number(ctx.user_id)
+            }
+            "current_dept" => {
+                if r.op == "like" {
+                    return None;
+                }
+                RuleOperand::Number(ctx.dept_id?)
+            }
+            "current_tenant" => {
+                if r.op == "like" {
+                    return None;
+                }
+                RuleOperand::Number(ctx.tenant_id)
+            }
+            _ => return None,
+        };
+
+        if !matches!(r.op.as_str(), "eq" | "ne" | "gt" | "lt" | "ge" | "le") {
+            return None;
+        }
+        Some(EvaluatedRule {
+            field_name: r.field_name.clone(),
+            op: r.op.clone(),
+            operand: value,
+        })
+    }
+
     /// 求值：按目标表返回附加 Condition（多规则 OR 合并）。
     ///
     /// **返回 None = 无适用规则（调用方不得 and_where）**——空 Condition::any()
@@ -577,95 +704,37 @@ impl DataRuleService {
         table_name: &str,
         role_ids: &[i64],
     ) -> Result<Option<Condition>, ServiceError> {
+        use sea_orm::sea_query::Alias;
         use sea_orm::sea_query::Expr;
         use sea_orm::sea_query::ExprTrait;
-        let rules = self.rules_for_roles(ctx, role_ids).await?;
-        let rules: Vec<_> = rules
-            .into_iter()
-            .filter(|r| r.table_name == table_name)
-            .collect();
-        if rules.is_empty() {
-            return Ok(None); // 无规则 = 不注入（opt-in 渐进）
+        let evaluated = self
+            .evaluate_rules_for_table(ctx, table_name, role_ids)
+            .await?;
+        if evaluated.is_empty() {
+            return Ok(None);
         }
         let mut cond = Condition::any();
-        let mut emitted = false;
-        for r in rules {
-            let field_expr = Expr::col((
-                sea_orm::sea_query::Alias::new(&r.table_name),
-                sea_orm::sea_query::Alias::new(&r.field_name),
-            ));
-            // b560：current_dept_children 必须走真正的动态子树 IN 求值。旧实现在
-            // 统一的 `in` 分支里只拆 rule_value 字面量，前面算出的部门子树 Expr
-            // 被完全丢弃：op=in 时规则变成常量列表；op=eq/gt 时把 Vec 值交给标量
-            // 比较生成非法 SQL。这里先截获子树类型，直接用 ctx.dept_children 绑定 IN。
-            let single = if r.value_type == "current_dept_children" {
-                if ctx.dept_children.is_empty() {
-                    continue; // 无部门子树信息无法求值——跳过该规则（不放宽也不收紧）
-                }
-                field_expr.is_in(ctx.dept_children.clone())
-            } else {
-                // §5.53（类型感知绑定）：fixed 值可解析为 i64 时用数值绑定——
-                // 避免 SQLite/PG 下 TEXT '1' 与 INTEGER 列比较的类型排序陷阱
-                let value_expr: Expr = match r.value_type.as_str() {
-                    "fixed" => {
-                        let v = r.rule_value.clone().unwrap_or_default();
-                        match v.parse::<i64>() {
-                            Ok(n) => Expr::value(n),
-                            Err(_) => Expr::value(v),
-                        }
-                    }
-                    "current_user" => Expr::value(ctx.user_id),
-                    "current_dept" => {
-                        if let Some(d) = ctx.dept_id {
-                            Expr::value(d)
-                        } else {
-                            continue; // 无部门信息无法求值——跳过该规则（不放宽也不收紧）
-                        }
-                    }
-                    "current_tenant" => Expr::value(ctx.tenant_id),
-                    _ => continue,
-                };
-                match r.op.as_str() {
-                    "eq" => field_expr.eq(value_expr),
-                    "ne" => field_expr.ne(value_expr),
-                    "like" => {
-                        // b185 fail-open 收口：like 是字面子串匹配，模式串必须来自 fixed 的
-                        // rule_value。旧实现直接用 rule_value.unwrap_or_default()，非 fixed 值类型
-                        // （current_user/current_tenant 等，前端不展示输入框）或空值都会拼成
-                        // LIKE '%%' 匹配全部行；Condition::any() 的 OR 语意下一条命中即放行全表
-                        // ⇒ 数据权限静默失效。与 in/current_dept 同口径：求不出有效约束就跳过。
-                        // 写入侧 validate_dto 已拒绝 like+非fixed 与 like+空值，这里防存量脏数据。
-                        if r.value_type != "fixed"
-                            || r.rule_value.as_deref().unwrap_or("").trim().is_empty()
-                        {
-                            continue;
-                        }
-                        field_expr.like(format!("%{}%", r.rule_value.as_deref().unwrap_or("")))
-                    }
-                    "gt" => field_expr.gt(value_expr),
-                    "lt" => field_expr.lt(value_expr),
-                    "ge" => field_expr.gte(value_expr),
-                    "le" => field_expr.lte(value_expr),
-                    "in" => {
-                        let raw = r.rule_value.clone().unwrap_or_default();
-                        let items: Vec<String> = raw
-                            .split(',')
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                        if items.is_empty() {
-                            continue;
-                        }
-                        field_expr.is_in(items)
-                    }
-                    _ => continue,
-                }
+        for r in evaluated {
+            let field_expr = Expr::col((Alias::new(table_name), Alias::new(&r.field_name)));
+            let single = match (r.op.as_str(), r.operand) {
+                ("eq", RuleOperand::Number(v)) => field_expr.eq(Expr::value(v)),
+                ("eq", RuleOperand::Text(v)) => field_expr.eq(Expr::value(v)),
+                ("ne", RuleOperand::Number(v)) => field_expr.ne(Expr::value(v)),
+                ("ne", RuleOperand::Text(v)) => field_expr.ne(Expr::value(v)),
+                ("gt", RuleOperand::Number(v)) => field_expr.gt(Expr::value(v)),
+                ("gt", RuleOperand::Text(v)) => field_expr.gt(Expr::value(v)),
+                ("lt", RuleOperand::Number(v)) => field_expr.lt(Expr::value(v)),
+                ("lt", RuleOperand::Text(v)) => field_expr.lt(Expr::value(v)),
+                ("ge", RuleOperand::Number(v)) => field_expr.gte(Expr::value(v)),
+                ("ge", RuleOperand::Text(v)) => field_expr.gte(Expr::value(v)),
+                ("le", RuleOperand::Number(v)) => field_expr.lte(Expr::value(v)),
+                ("le", RuleOperand::Text(v)) => field_expr.lte(Expr::value(v)),
+                ("like", RuleOperand::Text(v)) => field_expr.like(v),
+                ("in", RuleOperand::NumberList(v)) => field_expr.is_in(v),
+                ("in", RuleOperand::TextList(v)) => field_expr.is_in(v),
+                _ => continue,
             };
             cond = cond.add(single);
-            emitted = true;
-        }
-        if !emitted {
-            return Ok(None);
         }
         Ok(Some(cond))
     }

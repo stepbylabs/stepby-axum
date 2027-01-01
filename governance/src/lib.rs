@@ -476,7 +476,7 @@ pub const CONFIG_DEFAULTS: &[(&str, &str, &str)] = &[
     (
         "sys.ai.allowed_tables",
         "AI 可查询表白名单",
-        "sys_user,sys_dept,sys_role,sys_post,sys_config,sys_dict_type,sys_dict_data",
+        "sys_user,sys_dept,sys_role,sys_post,sys_dict_type,sys_dict_data,sys_notice,sys_job,sys_logininfor,sys_oper_log",
     ),
     ("sys.ai.api_key", "AI API Key", ""),
     (

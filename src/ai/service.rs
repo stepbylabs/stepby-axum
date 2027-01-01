@@ -3,10 +3,19 @@
 use anyhow::{Context as _, Result};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 
+use crate::ai::policy;
 use crate::ai::provider::{AiProvider, OpenAiCompatibleProvider};
-use crate::ai::sql_guard;
+use crate::ai::sql_guard::{self, TablePolicy};
 use crate::config::settings::AiConfig;
+use crate::entity::sys_user;
+use crate::repository::sys_dept::SysDeptRepository;
+use crate::repository::sys_role::SysRoleRepository;
+use crate::service::data_rule_service::{
+    DataRuleContext, DataRuleService, EvaluatedRule, RuleOperand,
+};
+use sea_orm::EntityTrait;
 
 /// 每用户 AI 历史滑动窗口缺省值（条数）。
 ///
@@ -79,9 +88,29 @@ pub async fn trim_all_history_windows(
 }
 
 /// 表/列的轻量 schema 描述（喂给 LLM 的知识面 = 白名单表结构，别无其它）
+///
+/// `columns` 已经剔除敏感列（[`policy::is_sensitive_column_name`]），只包含
+/// 允许暴露给模型/前端 `/ai/tables` 的安全列；`has_sensitive_columns` 与
+/// `has_del_flag` 来自真实表结构探测，供 SQL 守卫决定是否禁止通配符、注入软删过滤。
 pub struct TableSchema {
     pub name: String,
     pub columns: Vec<(String, String)>,
+    pub has_sensitive_columns: bool,
+    pub has_del_flag: bool,
+    /// 当前调用者被字段级权限（M2）隐藏、且真实存在于该表的列（小写）。
+    /// 与敏感列一样不进 prompt / `/ai/tables`；守卫逐表拒绝显式引用与通配符。
+    pub hidden_columns: Vec<String>,
+}
+
+impl TableSchema {
+    pub fn guard_policy(&self) -> TablePolicy {
+        TablePolicy {
+            name: self.name.clone(),
+            has_del_flag: self.has_del_flag,
+            has_sensitive_columns: self.has_sensitive_columns,
+            hidden_columns: self.hidden_columns.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -112,11 +141,43 @@ pub struct AiChatFailure {
 pub struct AiService {
     pub db: DatabaseConnection,
     pub config: AiConfig,
+    /// 字段级权限（M2）裁剪集合：表名（小写）→ 该调用者不可见列名（小写）。
+    /// 由 handler 从 `SysRoleFieldPermService::hidden_fields` 解析后注入；直接构造
+    /// `AiService` 的测试/内部调用默认为空 = 关闭态零行为变化。
+    pub hidden_fields: HashMap<String, HashSet<String>>,
 }
 
 impl AiService {
     pub fn new(db: DatabaseConnection, config: AiConfig) -> Self {
-        Self { db, config }
+        Self {
+            db,
+            config,
+            hidden_fields: HashMap::new(),
+        }
+    }
+
+    /// 注入当前调用者的字段级权限隐藏列（表名/列名大小写不敏感）。
+    pub fn with_hidden_fields(mut self, hidden: HashMap<String, HashSet<String>>) -> Self {
+        self.hidden_fields = hidden
+            .into_iter()
+            .map(|(table, cols)| {
+                (
+                    table.trim().to_ascii_lowercase(),
+                    cols.into_iter()
+                        .map(|c| c.trim().to_ascii_lowercase())
+                        .filter(|c| !c.is_empty())
+                        .collect(),
+                )
+            })
+            .collect();
+        self
+    }
+
+    fn hidden_columns_for(&self, table: &str) -> &HashSet<String> {
+        static EMPTY: std::sync::LazyLock<HashSet<String>> = std::sync::LazyLock::new(HashSet::new);
+        self.hidden_fields
+            .get(&table.to_ascii_lowercase())
+            .unwrap_or(&EMPTY)
     }
 
     fn provider(&self) -> OpenAiCompatibleProvider {
@@ -185,17 +246,42 @@ impl AiService {
             // `- orders(,)` 这种**看着合法**的残缺 schema，模型据此生成的 SQL 只会莫名其妙失败，
             // 而运维从界面看不出"schema 探测坏了"。这里函数已在 Result 链上，一律上抛。
             let mut cols = Vec::with_capacity(rows.len());
+            let mut has_del_flag = false;
+            let mut has_sensitive_columns = false;
+            let mut hidden_columns: Vec<String> = Vec::new();
+            let table_hidden = self.hidden_columns_for(table);
             for r in &rows {
                 let name = crate::common::raw_cell::required_str(r, "name")
                     .map_err(|e| anyhow::anyhow!("表 `{table}` 的 information_schema 列名：{e}"))?;
                 let col_type = crate::common::raw_cell::required_str(r, "type")
                     .map_err(|e| anyhow::anyhow!("表 `{table}` 的 information_schema 列型：{e}"))?;
+                let name_lower = name.to_ascii_lowercase();
+                if name_lower == "del_flag" {
+                    has_del_flag = true;
+                }
+                // 字段级权限（M2）：当前角色被隐藏的列与敏感列一样从 prompt/tables 剔除，
+                // 但单独记录到 hidden_columns 供守卫按表拒绝显式引用。
+                if table_hidden.contains(&name_lower) {
+                    hidden_columns.push(name_lower);
+                    continue;
+                }
+                // S1：敏感列不进入 schema（提示词与 /ai/tables 均看不到）；但表级标记
+                // 保留，守卫据此拒绝 `SELECT *` / `alias.*`。
+                if policy::is_sensitive_column_name(&name) {
+                    has_sensitive_columns = true;
+                    continue;
+                }
                 cols.push((name, col_type));
             }
             if !cols.is_empty() {
+                hidden_columns.sort();
+                hidden_columns.dedup();
                 out.push(TableSchema {
                     name: table.clone(),
                     columns: cols,
+                    has_sensitive_columns,
+                    has_del_flag,
+                    hidden_columns,
                 });
             }
         }
@@ -230,11 +316,13 @@ impl AiService {
              1. 只能生成一条顶层 SELECT 语句，禁止任何写操作/多语句/注释，禁止子查询与 UNION。\n\
              2. 只允许使用下列白名单表及其列，禁止查询其它任何表。\n\
              3. 输出格式：先给出 SQL（用 ```sql ``` 代码块包裹），再用一两句话说明查询意图。除 SQL 外不要输出其它代码。\n\
-             4. 优先 SELECT 明确列而非 *；结果集尽量精简。\n\
+             4. 必须显式列出要查询的列，禁止使用 * 或 `别名.*`（含敏感列的表会被守卫拒绝）；结果集尽量精简。\n\
              5. 时间字段为 TEXT/DATETIME 格式（YYYY-MM-DD HH:MM:SS）。\n\
              6. {tenant_rule}\n\
              7. 日期比较使用字符串比较即可（如 create_time >= '2026-01-01'）。\n\
-             8. 禁止调用有副作用或放大资源的函数（如 pg_read_file、load_file、sleep、randomblob）。\n\n\
+             8. 禁止调用有副作用或放大资源的函数（如 pg_read_file、load_file、sleep、randomblob）。\n\
+             9. 只能使用下方列出的安全列；已软删除的数据由系统自动过滤，无需另写 del_flag 条件。\n\
+             10. 角色数据范围（部门/本人/自定义）与行级数据权限规则由系统自动附加，无需也不会绕过；不要自行猜测用户身份列。\n\n\
              白名单表：\n{schema_text}"
         )
     }
@@ -281,15 +369,27 @@ impl AiService {
         None
     }
 
-    /// 受控执行守卫通过的 SQL，返回 (列名, 行数组)。
-    ///
-    /// 三库共用 sea-orm 的 `query_all_raw` 一条通路，单元格一律经
-    /// [`crate::common::raw_cell::cell_json`] 解码。此前这里为三方言各写一遍 sqlx 裸通路，
-    /// 且 `try_get(i).unwrap_or(Value::Null)` 把"解不出来"折成 `null`——盘上实测 SQLite 的
-    /// TEXT / INTEGER 列**根本解不出** `serde_json::Value`（sqlx 分别报 `expected value` 与
-    /// `mismatched types`），于是 AI 问数的结果表格整片空白，而界面与日志都说不出为什么
-    /// （AGENTS ㉘：同一句纪律写几遍就有几个严格度；b149：故障不得折成默认值）。
-    async fn execute_rows(&self, sql: &str) -> Result<(Vec<String>, Vec<Value>)> {
+    /// 按本次查询引用到的表收集隐藏列（字段级权限 M2 是按表生效的：`sys_user.email`
+    /// 被隐藏时不得误伤 `sys_dept.email` 这类同名但未受控的列）。
+    async fn execute_rows_for_refs(
+        &self,
+        sql: &str,
+        refs: &[sql_guard::TableRef],
+    ) -> Result<(Vec<String>, Vec<Value>)> {
+        let mut hidden = HashSet::new();
+        for r in refs {
+            if let Some(cols) = self.hidden_fields.get(&r.name.to_ascii_lowercase()) {
+                hidden.extend(cols.iter().cloned());
+            }
+        }
+        self.execute_rows_with_hidden(sql, &hidden).await
+    }
+
+    async fn execute_rows_with_hidden(
+        &self,
+        sql: &str,
+        hidden_for_query: &HashSet<String>,
+    ) -> Result<(Vec<String>, Vec<Value>)> {
         let backend = self.db.get_database_backend();
         // 执行预算：`[ai].timeout_secs` 同时约束 LLM 请求与受控 SQL 执行。守卫挡得住
         // 越权与超大 LIMIT，但挡不住"合法 SELECT 的笛卡尔/聚合慢查询"——没有这一层，
@@ -303,10 +403,17 @@ impl AiService {
             .await
             .map_err(|_| anyhow::anyhow!("查询超时（已等待 {} 秒）", budget.as_secs()))?
             .context("SQL 执行失败，请调整问题表述后重试")?;
-        let columns = rows
+        let raw_columns = rows
             .first()
             .map(sea_orm::QueryResult::column_names)
             .unwrap_or_default();
+        // S1 + M2 兜底：结果列名若命中敏感列清单/本次引用表的隐藏列，直接剔除
+        // （前两道守卫理论上已挡住，这里保证任何新语法/别名歧义都不会把列返回）。
+        let columns: Vec<String> = raw_columns
+            .into_iter()
+            .filter(|name| !policy::is_sensitive_column_name(name))
+            .filter(|name| !hidden_for_query.contains(&name.to_ascii_lowercase()))
+            .collect();
         let rows_json = rows
             .iter()
             .map(|row| {
@@ -320,6 +427,296 @@ impl AiService {
         Ok((columns, rows_json))
     }
 
+    /// S2：把 DP-01 两层行级数据权限（角色 `data_scope` 与 `sys_data_rule` 规则引擎）
+    /// 同口径注入实际执行 SQL（AND 叠加，规则间 OR）。
+    ///
+    /// - 规则/角色/部门子树读取失败、规则字段名非法 → 一律上抛（fail-closed），
+    ///   不回退成"不限制"；
+    /// - 角色 `data_scope` 对 `sys_user` / `sys_dept` / `sys_role` 与各自管理面列表
+    ///   （`sys_user_service::resolve_data_scope`、`sys_dept_service::resolve_scope_dept_ids`、
+    ///   `sys_role_service::resolve_scope_role_ids`）完全同口径：取所有角色最小档位（最宽松）；
+    ///   无角色/未知档位安全失败为最严档（仅本人/本部门/仅本人角色/租户能力位内），
+    ///   数据范围读失败一律上抛（fail-closed）；
+    /// - `sys_data_rule` 按表求值（与 `sys_user_service` 列表/导出共用
+    ///   `DataRuleService::evaluate_rules_for_table`，多角色 OR 合并、规则间 OR、表间 AND）；
+    /// - 超管（`SUPER_ADMIN_USER_ID`）短路，与管理面一致；
+    /// - 注入只发生在 `exec_sql` 上，历史留痕的 `sql` 仍是不含行级谓词的守卫 SQL，
+    ///   重放时按调用当时的角色/规则重新求值，不会固化旧范围，也不会触发守卫的 OR 拒绝。
+    async fn apply_data_rule_scope(
+        &self,
+        guarded: &sql_guard::Guarded,
+        caller_tid: i64,
+        caller_uid: i64,
+    ) -> Result<String, anyhow::Error> {
+        if caller_uid == crate::common::constants::SUPER_ADMIN_USER_ID {
+            return Ok(guarded.exec_sql.clone());
+        }
+        let role_repo = SysRoleRepository::new(self.db.clone());
+        let roles = role_repo
+            .find_by_user_id(caller_uid)
+            .await
+            .context("加载调用者角色失败，无法应用数据权限")?;
+        let role_ids: Vec<i64> = roles.iter().map(|r| r.role_id).collect();
+        let user = sys_user::Entity::find_by_id(caller_uid)
+            .one(&self.db)
+            .await
+            .context("加载调用者部门信息失败，无法应用数据权限")?;
+        let dept_id = user.as_ref().and_then(|u| u.dept_id);
+        let dept_children = if let Some(d) = dept_id {
+            // 与 sys_user_service DP-01 接入点同口径：子树读取失败必须上抛，不得折成空子树
+            // （空子树会让部门维度规则被跳过 ⇒ 可见面变宽）。
+            SysDeptRepository::new(self.db.clone())
+                .find_descendant_ids(d)
+                .await
+                .context("加载调用者部门子树失败，无法应用数据权限")?
+        } else {
+            Vec::new()
+        };
+        let scope = crate::common::data_scope::min_data_scope(&roles);
+        // data_scope=2（自定义）：聚合所有 data_scope=2 角色在 sys_role_dept 绑定的部门。
+        // 只在查询涉及有"部门"语义的两张表时读取，与 sys_dept_service/sys_user_service 同源。
+        let needs_custom_depts = scope == Some(2)
+            && guarded.refs.iter().any(|r| {
+                r.name.eq_ignore_ascii_case("sys_user") || r.name.eq_ignore_ascii_case("sys_dept")
+            });
+        let custom_dept_ids: Vec<i64> = if needs_custom_depts {
+            let custom_role_ids: Vec<i64> = roles
+                .iter()
+                .filter(|r| r.data_scope.as_deref() == Some("2"))
+                .map(|r| r.role_id)
+                .collect();
+            crate::repository::sys_role_dept::SysRoleDeptRepository::new(self.db.clone())
+                .find_by_role_ids(&custom_role_ids)
+                .await
+                .context("加载自定义数据权限部门失败，拒绝执行查询")?
+                .into_iter()
+                .map(|rd| rd.dept_id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let rule_ctx = DataRuleContext {
+            tenant_id: caller_tid,
+            user_id: caller_uid,
+            dept_id,
+            dept_children: dept_children.clone(),
+        };
+        let rule_service = DataRuleService::new(std::sync::Arc::new(self.db.clone()));
+        let backend = self.db.get_database_backend();
+        let mut rules_cache: HashMap<String, Vec<EvaluatedRule>> = HashMap::new();
+        let mut custom_user_conds: Option<
+            Option<Vec<crate::common::custom_scope::CustomCondition>>,
+        > = None;
+        let mut table_predicates: Vec<String> = Vec::new();
+        for r in &guarded.refs {
+            let table_key = r.name.to_ascii_lowercase();
+            if let Some(scope_pred) = Self::render_data_scope_predicate(
+                &table_key,
+                &r.alias,
+                scope,
+                caller_uid,
+                dept_id,
+                &dept_children,
+                &custom_dept_ids,
+                &role_ids,
+                &roles,
+                &mut custom_user_conds,
+                backend,
+            )? {
+                table_predicates.push(scope_pred);
+            }
+            if !rules_cache.contains_key(&table_key) {
+                let rules = rule_service
+                    .evaluate_rules_for_table(&rule_ctx, &r.name, &role_ids)
+                    .await
+                    .with_context(|| format!("加载表 `{}` 的数据权限规则失败", r.name))?;
+                rules_cache.insert(table_key.clone(), rules);
+            }
+            let rules = &rules_cache[&table_key];
+            if !rules.is_empty() {
+                let mut clauses = Vec::with_capacity(rules.len());
+                for rule in rules {
+                    if !crate::common::sql_dialect::is_valid_identifier(&rule.field_name) {
+                        anyhow::bail!(
+                            "数据权限规则字段 `{}` 不是合法标识符，拒绝执行",
+                            rule.field_name
+                        );
+                    }
+                    let field = format!("{}.{}", r.alias, rule.field_name);
+                    clauses.push(Self::render_rule_clause(&field, rule, backend)?);
+                }
+                if !clauses.is_empty() {
+                    table_predicates.push(format!("({})", clauses.join(" OR ")));
+                }
+            }
+        }
+        if table_predicates.is_empty() {
+            return Ok(guarded.exec_sql.clone());
+        }
+        let predicate = table_predicates.join(" AND ");
+        sql_guard::inject_and_predicate(&guarded.exec_sql, &predicate)
+            .map_err(|v| anyhow::anyhow!("应用数据权限失败: {v}"))
+    }
+
+    /// 按表生成角色 `data_scope` 的 SQL 谓词（与三张主数据表的 Service 管理面同口径）。
+    ///
+    /// - `sys_user`：1 全部；2 自定义（绑定部门 AND 白名单 custom_sql 条件）；3 本部门；
+    ///   4 本部门及以下；5/未知/无角色 → 仅本人（`user_id = 当前用户`）。
+    /// - `sys_dept`：1 全部；2 自定义部门；4 本部门及以下；3/5/未知/无角色 → 本部门。
+    /// - `sys_role`：1 全部；2/3/4/5/未知/无角色 → 仅本人已绑定的角色。
+    /// - 其余表：不臆造部门/用户列语义，交由 `sys_data_rule` 规则引擎处理。
+    ///
+    /// 空部门/空角色集合用永假式 `1 = 0`（对应管理面的"返回空结果"）。
+    #[allow(clippy::too_many_arguments)]
+    fn render_data_scope_predicate(
+        table_key: &str,
+        alias: &str,
+        scope: Option<i32>,
+        caller_uid: i64,
+        dept_id: Option<i64>,
+        dept_children: &[i64],
+        custom_dept_ids: &[i64],
+        role_ids: &[i64],
+        roles: &[crate::entity::sys_role::Model],
+        custom_user_conds: &mut Option<Option<Vec<crate::common::custom_scope::CustomCondition>>>,
+        backend: DbBackend,
+    ) -> Result<Option<String>, anyhow::Error> {
+        let qualified = |col: &str| format!("{alias}.{col}");
+        let in_or_false = |field: &str, ids: &[i64]| -> String {
+            if ids.is_empty() {
+                "1 = 0".to_string()
+            } else {
+                format!(
+                    "{field} IN ({})",
+                    ids.iter()
+                        .map(|v| v.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        };
+        let eq_or_false = |field: &str, value: Option<i64>| -> String {
+            value
+                .map(|v| format!("{field} = {v}"))
+                .unwrap_or_else(|| "1 = 0".to_string())
+        };
+        match table_key {
+            "sys_user" => match scope {
+                Some(1) => Ok(None),
+                Some(2) => {
+                    if custom_user_conds.is_none() {
+                        let derived =
+                            crate::common::custom_scope::derive_user_custom_conditions(roles)
+                                .map_err(|e| {
+                                    anyhow::anyhow!(
+                                        "数据权限 custom_sql 解析失败，已拒绝执行查询: {e}"
+                                    )
+                                })?;
+                        *custom_user_conds = Some(derived);
+                    }
+                    let mut parts = vec![in_or_false(&qualified("dept_id"), custom_dept_ids)];
+                    if let Some(Some(conds)) = custom_user_conds.as_ref()
+                        && !conds.is_empty()
+                    {
+                        let mut rendered = Vec::with_capacity(conds.len());
+                        for c in conds {
+                            if !crate::common::sql_dialect::is_valid_identifier(&c.column) {
+                                anyhow::bail!(
+                                    "数据权限 custom_sql 列 `{}` 不是合法标识符，拒绝执行",
+                                    c.column
+                                );
+                            }
+                            let op = match c.op {
+                                crate::common::custom_scope::Op::Eq => "=",
+                                crate::common::custom_scope::Op::Ne => "<>",
+                                crate::common::custom_scope::Op::Gt => ">",
+                                crate::common::custom_scope::Op::Gte => ">=",
+                                crate::common::custom_scope::Op::Lt => "<",
+                                crate::common::custom_scope::Op::Lte => "<=",
+                                crate::common::custom_scope::Op::Like => "LIKE",
+                            };
+                            let rhs = match &c.value {
+                                crate::common::custom_scope::Value::Int(v) => v.to_string(),
+                                crate::common::custom_scope::Value::Str(s) => {
+                                    Self::sql_string_literal(s, backend)
+                                }
+                            };
+                            rendered.push(format!("{} {} {rhs}", qualified(&c.column), op));
+                        }
+                        parts.push(format!("({})", rendered.join(" AND ")));
+                    }
+                    Ok(Some(format!("({})", parts.join(" AND "))))
+                }
+                Some(3) => Ok(Some(eq_or_false(&qualified("dept_id"), dept_id))),
+                Some(4) => Ok(Some(in_or_false(&qualified("dept_id"), dept_children))),
+                _ => Ok(Some(format!("{}.user_id = {caller_uid}", alias))),
+            },
+            "sys_dept" => match scope {
+                Some(1) => Ok(None),
+                Some(2) => Ok(Some(in_or_false(&qualified("dept_id"), custom_dept_ids))),
+                Some(4) => Ok(Some(in_or_false(&qualified("dept_id"), dept_children))),
+                _ => Ok(Some(eq_or_false(&qualified("dept_id"), dept_id))),
+            },
+            "sys_role" => match scope {
+                Some(1) => Ok(None),
+                _ => Ok(Some(in_or_false(&qualified("role_id"), role_ids))),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    /// 单条求值规则 → SQL 文本片段（字段/操作符均来自白名单校验；值做方言转义）
+    fn render_rule_clause(
+        field: &str,
+        rule: &EvaluatedRule,
+        backend: DbBackend,
+    ) -> Result<String, anyhow::Error> {
+        let op_sql = match rule.op.as_str() {
+            "eq" => "=",
+            "ne" => "<>",
+            "like" => "LIKE",
+            "gt" => ">",
+            "lt" => "<",
+            "ge" => ">=",
+            "le" => "<=",
+            "in" => "IN",
+            other => anyhow::bail!("数据权限规则操作符 `{other}` 不受支持"),
+        };
+        let rhs = match &rule.operand {
+            RuleOperand::Number(n) => n.to_string(),
+            RuleOperand::Text(s) => Self::sql_string_literal(s, backend),
+            RuleOperand::NumberList(items) if !items.is_empty() => format!(
+                "({})",
+                items
+                    .iter()
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            RuleOperand::TextList(items) if !items.is_empty() => format!(
+                "({})",
+                items
+                    .iter()
+                    .map(|s| Self::sql_string_literal(s, backend))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            _ => anyhow::bail!("数据权限规则操作数为空"),
+        };
+        Ok(format!("{field} {op_sql} {rhs}"))
+    }
+
+    /// 字符串字面量转义：单引号双写；MySQL 额外把反斜杠双写（默认 sql_mode 下
+    /// 反斜杠是转义符，只双写引号会让 `a\` 吃掉闭合引号造成注入）。PG/SQLite 的
+    /// 反斜杠是普通字符，保持不变以维持值语义。
+    fn sql_string_literal(value: &str, backend: DbBackend) -> String {
+        let escaped = match backend {
+            DbBackend::MySql => value.replace('\\', "\\\\").replace('\'', "''"),
+            _ => value.replace('\'', "''"),
+        };
+        format!("'{escaped}'")
+    }
+
     /// 主编排：question → LLM → 守卫 → 受控执行
     ///
     /// b348：失败以 [`AiChatFailure`] 携带已消耗的 token 用量——LLM 调用成功但
@@ -330,6 +727,7 @@ impl AiService {
         &self,
         question: &str,
         caller_tid: i64,
+        caller_uid: i64,
     ) -> Result<AiChatOutcome, AiChatFailure> {
         let pre_llm = async {
             let q = question.trim();
@@ -346,10 +744,10 @@ impl AiService {
             let system_prompt = Self::system_prompt(&schema, caller_tid);
             // §5.57 token 观测：complete_detailed 返回文本 + provider 上报的用量（None=未上报）
             let completion = self.provider().complete_detailed(&system_prompt, q).await?;
-            Ok::<_, anyhow::Error>((completion.text, completion.usage))
+            Ok::<_, anyhow::Error>((schema, completion.text, completion.usage))
         };
         // LLM 之前/调用本身的失败：无用量可带（None 即如实）
-        let (answer, token_usage) = pre_llm.await.map_err(|error| AiChatFailure {
+        let (schema, answer, token_usage) = pre_llm.await.map_err(|error| AiChatFailure {
             error,
             token_usage: None,
         })?;
@@ -357,14 +755,14 @@ impl AiService {
         let post_llm = async {
             let raw_sql = Self::extract_sql(&answer)
                 .context("未能从 AI 回复中提取 SQL，请换个问法或稍后再试")?;
-            let guarded = sql_guard::guard(
-                &raw_sql,
-                caller_tid,
-                &self.config.allowed_tables,
-                self.config.max_rows,
-            )
-            .map_err(|v| anyhow::anyhow!("AI 生成的 SQL 未通过安全校验: {v}"))?;
-            let (columns, rows) = self.execute_rows(&guarded.sql).await?;
+            let policies: Vec<TablePolicy> = schema.iter().map(TableSchema::guard_policy).collect();
+            let guarded = sql_guard::guard(&raw_sql, caller_tid, &policies, self.config.max_rows)
+                .map_err(|v| anyhow::anyhow!("AI 生成的 SQL 未通过安全校验: {v}"))?;
+            // S2：数据权限谓词只注入执行 SQL，不写回 guarded.sql（历史/响应保持守卫后的 SQL）
+            let exec_sql = self
+                .apply_data_rule_scope(&guarded, caller_tid, caller_uid)
+                .await?;
+            let (columns, rows) = self.execute_rows_for_refs(&exec_sql, &guarded.refs).await?;
             Ok(AiChatOutcome {
                 sql: guarded.sql,
                 tables: guarded.tables,
@@ -406,16 +804,22 @@ impl AiService {
         if sql.trim().is_empty() {
             anyhow::bail!("该历史为失败留痕（无可重放 SQL）");
         }
-        let guarded = sql_guard::guard(
-            &sql,
-            tenant_id,
-            &self.config.allowed_tables,
-            self.config.max_rows,
-        )
-        .map_err(|v| {
-            anyhow::anyhow!("历史 SQL 未通过当前安全校验（白名单或租户范围可能已变更）: {v}")
-        })?;
-        let (columns, rows) = self.execute_rows(&guarded.sql).await?;
+        let schema = self
+            .build_schema()
+            .await
+            .context("构建当前白名单表 schema 失败，无法重放")?;
+        if schema.is_empty() {
+            anyhow::bail!("白名单表 schema 为空（请检查 [ai].allowed_tables）");
+        }
+        let policies: Vec<TablePolicy> = schema.iter().map(TableSchema::guard_policy).collect();
+        let guarded =
+            sql_guard::guard(&sql, tenant_id, &policies, self.config.max_rows).map_err(|v| {
+                anyhow::anyhow!("历史 SQL 未通过当前安全校验（白名单或租户范围可能已变更）: {v}")
+            })?;
+        let exec_sql = self
+            .apply_data_rule_scope(&guarded, tenant_id, user_id)
+            .await?;
+        let (columns, rows) = self.execute_rows_for_refs(&exec_sql, &guarded.refs).await?;
         Ok(AiChatOutcome {
             sql: guarded.sql,
             tables: guarded.tables,
@@ -893,6 +1297,28 @@ mod tests {
     use super::*;
     use sea_orm::Database;
 
+    impl AiService {
+        /// 仅测试用便捷入口：按 union 全部隐藏列执行（生产查询一律走
+        /// `execute_rows_for_refs`，按引用表精确过滤）。
+        ///
+        /// 三库共用 sea-orm 的 `query_all_raw` 一条通路，单元格一律经
+        /// [`crate::common::raw_cell::cell_json`] 解码。此前这里为三方言各写一遍 sqlx 裸通路，
+        /// 且 `try_get(i).unwrap_or(Value::Null)` 把"解不出来"折成 `null`——盘上实测 SQLite 的
+        /// TEXT / INTEGER 列**根本解不出** `serde_json::Value`（sqlx 分别报 `expected value` 与
+        /// `mismatched types`），于是 AI 问数的结果表格整片空白，而界面与日志都说不出为什么
+        /// （AGENTS ㉘：同一句纪律写几遍就有几个严格度；b149：故障不得折成默认值）。
+        ///
+        /// 不放在生产 impl 上：`include_str!` 形状锁按首个 `#[cfg(test)]` 截断生产视图，
+        /// 生产方法加 `#[cfg(test)]` 会把 `ai_history_window_trim_is_wired` 的判据面截掉。
+        async fn execute_rows(&self, sql: &str) -> Result<(Vec<String>, Vec<Value>)> {
+            let mut all_hidden = HashSet::new();
+            for cols in self.hidden_fields.values() {
+                all_hidden.extend(cols.iter().cloned());
+            }
+            self.execute_rows_with_hidden(sql, &all_hidden).await
+        }
+    }
+
     /// 提示词自身也要可复核：规则编号不得重复（b98 修掉"6. 6."），
     /// 且租户规则必须把"逐表谓词 / 禁子查询与 UNION 与 OR"说清——LLM 是
     /// 守卫的上游，提示词与守卫口径不一致时，用户会反复收到"未通过安全校验"。
@@ -901,6 +1327,9 @@ mod tests {
         let schema = vec![TableSchema {
             name: "sys_user".into(),
             columns: vec![("user_id".into(), "INTEGER".into())],
+            has_sensitive_columns: true,
+            has_del_flag: true,
+            hidden_columns: vec![],
         }];
         let tenant = AiService::system_prompt(&schema, 7);
         assert!(!tenant.contains("6. 6."), "规则编号不得重复: {tenant}");
@@ -1534,5 +1963,490 @@ mod tests {
             prod.contains("pub async fn trim_all_history_windows("),
             "存量收敛入口缺失（写入路径裁剪对不再写入的用户是空头支票）"
         );
+    }
+
+    // ==================== S1/S2/S3 + 字段级权限（b698）专项判据 ====================
+
+    #[tokio::test]
+    async fn s1_schema_hides_sensitive_and_hidden_columns_and_result_fallback_filters_them() {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连");
+        db.execute_unprepared(
+            "CREATE TABLE sys_user (user_id INTEGER PRIMARY KEY, user_name TEXT, password TEXT, \
+             phonenumber TEXT, email TEXT, del_flag TEXT)",
+        )
+        .await
+        .expect("建表");
+        db.execute_unprepared(
+            "INSERT INTO sys_user VALUES (10, 'alice', 'secret-hash', '13800000000', 'a@example.com', '0')",
+        )
+        .await
+        .expect("插入");
+        let cfg = AiConfig {
+            allowed_tables: vec!["sys_user".into()],
+            ..AiConfig::default()
+        };
+        let mut hidden = HashMap::new();
+        hidden.insert(
+            "sys_user".to_string(),
+            HashSet::from(["phonenumber".to_string()]),
+        );
+        let svc = AiService::new(db, cfg).with_hidden_fields(hidden);
+        let schema = svc.build_schema().await.expect("schema");
+        assert_eq!(schema.len(), 1);
+        let names: Vec<&str> = schema[0].columns.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"user_id") && names.contains(&"user_name"));
+        assert!(names.contains(&"email"), "未隐藏的普通列应保留: {names:?}");
+        assert!(!names.contains(&"password"), "敏感列不得进入 prompt/tables");
+        assert!(
+            !names.contains(&"phonenumber"),
+            "调用者隐藏列不得进入 schema"
+        );
+        assert!(schema[0].has_sensitive_columns);
+        assert!(schema[0].has_del_flag);
+        assert_eq!(schema[0].hidden_columns, vec!["phonenumber".to_string()]);
+
+        let policy = schema[0].guard_policy();
+        assert!(
+            sql_guard::guard(
+                "SELECT * FROM sys_user",
+                0,
+                std::slice::from_ref(&policy),
+                100
+            )
+            .is_err(),
+            "含敏感列/隐藏列的表必须拒绝 SELECT *"
+        );
+        assert!(
+            sql_guard::guard(
+                "SELECT phonenumber FROM sys_user",
+                0,
+                std::slice::from_ref(&policy),
+                100
+            )
+            .is_err()
+        );
+        assert!(
+            sql_guard::guard(
+                "SELECT password FROM sys_user",
+                0,
+                std::slice::from_ref(&policy),
+                100
+            )
+            .is_err()
+        );
+        assert!(
+            sql_guard::guard(
+                "SELECT email FROM sys_user",
+                0,
+                std::slice::from_ref(&policy),
+                100
+            )
+            .is_ok()
+        );
+
+        // 结果列名兜底：敏感别名/隐藏列即使绕过前两道，也不得落进响应列
+        let (cols, rows) = svc
+            .execute_rows(
+                "SELECT user_id, user_name AS password, email AS phonenumber FROM sys_user",
+            )
+            .await
+            .expect("受控执行");
+        assert_eq!(cols, vec!["user_id".to_string()]);
+        assert!(rows[0].get("password").is_none());
+        assert!(rows[0].get("phonenumber").is_none());
+        assert_eq!(rows[0]["user_id"], 10);
+    }
+
+    #[tokio::test]
+    async fn m2_hidden_column_result_fallback_is_table_scoped() {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连");
+        db.execute_unprepared(
+            "CREATE TABLE sys_user (user_id INTEGER PRIMARY KEY, user_name TEXT, email TEXT, del_flag TEXT)",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "CREATE TABLE sys_dept (dept_id INTEGER PRIMARY KEY, dept_name TEXT, email TEXT, tenant_id INTEGER, del_flag TEXT)",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared("INSERT INTO sys_user VALUES (1, 'alice', 'user@example.com', '0')")
+            .await
+            .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO sys_dept VALUES (7, '研发部', 'dept@example.com', 1, '0')",
+        )
+        .await
+        .unwrap();
+        let cfg = AiConfig {
+            allowed_tables: vec!["sys_user".into(), "sys_dept".into()],
+            ..AiConfig::default()
+        };
+        let mut hidden = HashMap::new();
+        hidden.insert("sys_user".to_string(), HashSet::from(["email".to_string()]));
+        let svc = AiService::new(db, cfg).with_hidden_fields(hidden);
+        let schema = svc.build_schema().await.expect("schema");
+        let policies: Vec<TablePolicy> = schema.iter().map(TableSchema::guard_policy).collect();
+
+        // sys_user.email 隐藏不得误伤 sys_dept.email（按引用表收集隐藏列）
+        let g_dept = sql_guard::guard(
+            "SELECT dept_name, email FROM sys_dept WHERE tenant_id = 1",
+            1,
+            &policies,
+            100,
+        )
+        .expect("sys_dept.email 未被隐藏应放行");
+        let (cols, rows) = svc
+            .execute_rows_for_refs(&g_dept.exec_sql, &g_dept.refs)
+            .await
+            .expect("执行");
+        assert_eq!(cols, vec!["dept_name".to_string(), "email".to_string()]);
+        assert_eq!(rows[0]["email"], "dept@example.com");
+
+        // sys_user.email 在 schema 中不可见 → 显式引用被守卫拒绝
+        assert!(
+            sql_guard::guard(
+                "SELECT email FROM sys_user WHERE tenant_id = 1",
+                1,
+                &policies,
+                100
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn s2_render_data_scope_predicate_matches_admin_scope_semantics() {
+        use crate::common::custom_scope::CustomCondition;
+        let mk_role = |id: i64, scope: Option<&str>, custom_sql: Option<&str>| {
+            crate::entity::sys_role::Model {
+                tenant_id: 1,
+                role_id: id,
+                role_name: format!("r{id}"),
+                role_key: format!("k{id}"),
+                role_sort: 0,
+                data_scope: scope.map(str::to_string),
+                custom_sql: custom_sql.map(str::to_string),
+                menu_check_strictly: None,
+                dept_check_strictly: None,
+                status: "0".into(),
+                is_system: false,
+                del_flag: Some("0".into()),
+                create_by: None,
+                create_time: None,
+                update_by: None,
+                update_time: None,
+                remark: None,
+            }
+        };
+        let backend = DbBackend::Sqlite;
+        let call = |table: &str,
+                    scope: Option<i32>,
+                    dept: Option<i64>,
+                    children: &[i64],
+                    custom_depts: &[i64],
+                    role_ids: &[i64],
+                    roles: &[crate::entity::sys_role::Model]| {
+            let mut cache: Option<Option<Vec<CustomCondition>>> = None;
+            AiService::render_data_scope_predicate(
+                table,
+                "t",
+                scope,
+                99,
+                dept,
+                children,
+                custom_depts,
+                role_ids,
+                roles,
+                &mut cache,
+                backend,
+            )
+        };
+
+        // sys_user：1 全量 / 2 自定义 + custom_sql / 3 本部门 / 4 子树 / 5+None 仅本人
+        assert_eq!(
+            call("sys_user", Some(1), Some(7), &[], &[], &[5], &[]).unwrap(),
+            None
+        );
+        let roles2 = vec![mk_role(
+            5,
+            Some("2"),
+            Some("status = '0' AND dept_id >= 100"),
+        )];
+        let p = call("sys_user", Some(2), Some(7), &[], &[11, 12], &[5], &roles2)
+            .unwrap()
+            .expect("scope2 必须有谓词");
+        assert!(p.contains("t.dept_id IN (11, 12)"), "{p}");
+        assert!(p.contains("t.status = '0'"), "{p}");
+        assert!(p.contains("t.dept_id >= 100"), "{p}");
+        assert!(p.contains(" AND "), "部门与 custom_sql 条件是与关系: {p}");
+        assert!(
+            call("sys_user", Some(2), Some(7), &[], &[], &[5], &roles2)
+                .unwrap()
+                .unwrap()
+                .contains("1 = 0"),
+            "自定义部门为空必须恒假（与管理面返回空一致）"
+        );
+        assert_eq!(
+            call("sys_user", Some(3), Some(7), &[], &[], &[5], &[]).unwrap(),
+            Some("t.dept_id = 7".into())
+        );
+        assert_eq!(
+            call("sys_user", Some(3), None, &[], &[], &[5], &[]).unwrap(),
+            Some("1 = 0".into())
+        );
+        assert_eq!(
+            call("sys_user", Some(4), Some(7), &[7, 8], &[], &[5], &[]).unwrap(),
+            Some("t.dept_id IN (7, 8)".into())
+        );
+        assert_eq!(
+            call("sys_user", Some(4), Some(7), &[], &[], &[5], &[]).unwrap(),
+            Some("1 = 0".into())
+        );
+        assert_eq!(
+            call("sys_user", Some(5), Some(7), &[], &[], &[5], &[]).unwrap(),
+            Some("t.user_id = 99".into())
+        );
+        assert_eq!(
+            call("sys_user", None, Some(7), &[], &[], &[], &[]).unwrap(),
+            Some("t.user_id = 99".into()),
+            "无角色/无效档位不得 fail-open，按管理面降级为仅本人"
+        );
+
+        // sys_dept：1 全量；2 自定义部门；4 子树；3/5/未知/无角色 → 本部门
+        assert_eq!(
+            call("sys_dept", Some(1), Some(7), &[], &[], &[5], &[]).unwrap(),
+            None
+        );
+        assert_eq!(
+            call("sys_dept", Some(2), Some(7), &[], &[11, 12], &[5], &[]).unwrap(),
+            Some("t.dept_id IN (11, 12)".into())
+        );
+        assert_eq!(
+            call("sys_dept", Some(4), Some(7), &[7, 8], &[], &[5], &[]).unwrap(),
+            Some("t.dept_id IN (7, 8)".into())
+        );
+        for scope in [Some(3), Some(5), None] {
+            assert_eq!(
+                call("sys_dept", scope, Some(7), &[], &[], &[5], &[]).unwrap(),
+                Some("t.dept_id = 7".into()),
+                "scope={scope:?}"
+            );
+        }
+        assert_eq!(
+            call("sys_dept", Some(3), None, &[], &[], &[5], &[]).unwrap(),
+            Some("1 = 0".into())
+        );
+
+        // sys_role：1 全量；其余/未知/无角色 → 仅本人角色；空角色集恒假
+        assert_eq!(
+            call("sys_role", Some(1), Some(7), &[], &[], &[5], &[]).unwrap(),
+            None
+        );
+        for scope in [Some(2), Some(3), Some(4), Some(5), None] {
+            assert_eq!(
+                call("sys_role", scope, Some(7), &[], &[], &[5, 6], &[]).unwrap(),
+                Some("t.role_id IN (5, 6)".into()),
+                "scope={scope:?}"
+            );
+        }
+        assert_eq!(
+            call("sys_role", None, Some(7), &[], &[], &[], &[]).unwrap(),
+            Some("1 = 0".into())
+        );
+
+        // 其它表不臆造部门/用户列语义（交由 dp 规则引擎）
+        assert_eq!(
+            call("sys_oper_log", Some(5), Some(7), &[], &[], &[5], &[]).unwrap(),
+            None
+        );
+
+        // custom_sql 解析失败必须 fail-closed（不得忽略条件放全量）
+        let bad_roles = vec![mk_role(
+            5,
+            Some("2"),
+            Some("status = '0'; DROP TABLE sys_user"),
+        )];
+        assert!(
+            call("sys_user", Some(2), Some(7), &[], &[11], &[5], &bad_roles).is_err(),
+            "非法 custom_sql 必须拒绝查询"
+        );
+    }
+
+    #[tokio::test]
+    async fn s2_apply_scope_end_to_end_with_rule_or_merge_soft_delete_and_tenant() {
+        use sea_orm::{ActiveModelTrait, Set};
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移后的临时库");
+
+        for (id, parent, ancestors) in [
+            (7001_i64, None::<i64>, "0"),
+            (7002, Some(7001), "0,7001"),
+            (7003, None, "0"),
+        ] {
+            crate::entity::sys_dept::ActiveModel {
+                dept_id: Set(id),
+                dept_name: Set(format!("b698_dept_{id}")),
+                tenant_id: Set(1),
+                parent_id: Set(parent),
+                ancestors: Set(Some(ancestors.to_string())),
+                status: Set(Some("0".into())),
+                del_flag: Set(Some("0".into())),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .expect("插入部门");
+        }
+        let insert_user = |id: i64, tid: i64, dept: i64, status: &str, del: &str| {
+            let db = db.clone();
+            let status = status.to_string();
+            let del = del.to_string();
+            async move {
+                crate::entity::sys_user::ActiveModel {
+                    user_id: Set(id),
+                    user_name: Set(format!("b698_user_{id}")),
+                    nick_name: Set(format!("b698-{id}")),
+                    tenant_id: Set(tid),
+                    dept_id: Set(Some(dept)),
+                    status: Set(Some(status)),
+                    del_flag: Set(Some(del)),
+                    ..Default::default()
+                }
+                .insert(&db)
+                .await
+                .expect("插入用户");
+            }
+        };
+        // 8801=operator（7001）；8802=子树内；8803=范围外；8804=范围内但 status=1；
+        // 8805=他租户；8806=已软删；8807=无角色用户（放在子树外 7003，确保第一条断言只验
+        // 调用者 8801 的 scope4+规则，不被“无角色目标行”干扰；无角色降级由下方单独验证）
+        insert_user(8801, 1, 7001, "0", "0").await;
+        insert_user(8802, 1, 7002, "0", "0").await;
+        insert_user(8803, 1, 7003, "0", "0").await;
+        insert_user(8804, 1, 7001, "1", "0").await;
+        insert_user(8805, 2, 7002, "0", "0").await;
+        insert_user(8806, 1, 7002, "0", "2").await;
+        insert_user(8807, 1, 7003, "0", "0").await;
+
+        crate::entity::sys_role::ActiveModel {
+            role_id: Set(8801),
+            role_name: Set("b698_scope4".into()),
+            role_key: Set("b698_scope4".into()),
+            role_sort: Set(10),
+            data_scope: Set(Some("4".into())),
+            status: Set("0".into()),
+            tenant_id: Set(1),
+            is_system: Set(false),
+            del_flag: Set(Some("0".into())),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("插入角色");
+        crate::entity::sys_user_role::ActiveModel {
+            user_id: Set(8801),
+            role_id: Set(8801),
+            source: Set("admin".into()),
+        }
+        .insert(&db)
+        .await
+        .expect("绑定用户角色");
+
+        // 两条规则 OR：status='0' OR user_id=8804
+        for (rid, field, op, value) in [
+            (9901_i64, "status", "eq", "0"),
+            (9902_i64, "user_id", "eq", "8804"),
+        ] {
+            crate::entity::sys_data_rule::ActiveModel {
+                rule_id: Set(rid),
+                rule_name: Set(format!("b698_rule_{rid}")),
+                table_name: Set("sys_user".into()),
+                field_name: Set(field.into()),
+                op: Set(op.into()),
+                value_type: Set("fixed".into()),
+                rule_value: Set(Some(value.into())),
+                status: Set("0".into()),
+                tenant_id: Set(1),
+                del_flag: Set(Some("0".into())),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .expect("插入规则");
+            crate::entity::sys_role_data_rule::ActiveModel {
+                role_id: Set(8801),
+                rule_id: Set(rid),
+            }
+            .insert(&db)
+            .await
+            .expect("绑定角色规则");
+        }
+
+        let svc = AiService::new(
+            db.clone(),
+            AiConfig {
+                allowed_tables: vec!["sys_user".into()],
+                ..AiConfig::default()
+            },
+        );
+        let schema = svc.build_schema().await.expect("schema");
+        let policies: Vec<TablePolicy> = schema.iter().map(TableSchema::guard_policy).collect();
+        let guarded = sql_guard::guard(
+            "SELECT user_id FROM sys_user WHERE tenant_id = 1 ORDER BY user_id",
+            1,
+            &policies,
+            100,
+        )
+        .expect("守卫");
+        assert!(
+            guarded
+                .exec_sql
+                .contains("COALESCE(sys_user.del_flag, '0') = '0'"),
+            "执行 SQL 必须带软删过滤: {}",
+            guarded.exec_sql
+        );
+        let exec = svc
+            .apply_data_rule_scope(&guarded, 1, 8801)
+            .await
+            .expect("注入数据权限");
+        assert!(
+            exec.contains("IN (7001, 7002)"),
+            "scope4 子树谓词缺失: {exec}"
+        );
+        assert!(exec.contains("OR"), "多规则必须 OR 合并: {exec}");
+        let (_, rows) = svc.execute_rows(&exec).await.expect("执行");
+        let mut ids: Vec<i64> = rows.iter().filter_map(|r| r["user_id"].as_i64()).collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            vec![8801, 8802, 8804],
+            "须同时满足租户/软删/scope4 子树，并保留规则 OR 命中 8804"
+        );
+
+        // 超管短路：不注入任何行级谓词（与管理面一致）
+        let admin = svc
+            .apply_data_rule_scope(&guarded, 1, crate::common::constants::SUPER_ADMIN_USER_ID)
+            .await
+            .expect("超管短路");
+        assert_eq!(admin, guarded.exec_sql);
+
+        // 无角色用户安全失败：仅本人（8807），不得因为无角色而放开全表或跳过规则
+        let exec_norole = svc
+            .apply_data_rule_scope(&guarded, 1, 8807)
+            .await
+            .expect("无角色降级");
+        assert!(
+            exec_norole.contains("sys_user.user_id = 8807"),
+            "{exec_norole}"
+        );
+        let (_, rows) = svc.execute_rows(&exec_norole).await.expect("执行");
+        let ids: Vec<i64> = rows.iter().filter_map(|r| r["user_id"].as_i64()).collect();
+        assert_eq!(ids, vec![8807]);
     }
 }

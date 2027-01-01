@@ -1171,7 +1171,12 @@ max_concurrency = 4
 # 窗口裁剪 + 每日存量收敛"而非日期保留期：历史是个人查询记录语义，条数封顶对任何用户都够
 # 用且预算可估（500 × 约 2KB ≈ 1MB/用户）。裁剪幂等收敛，并发写最终一致。
 history_max_per_user = 500
-allowed_tables = ["sys_user", "sys_dept", "sys_role", "sys_post", "sys_config", "sys_dict_type", "sys_dict_data", "sys_notice", "sys_job", "sys_logininfor", "sys_oper_log", "sys_tenant"]
+# 默认 10 表（b698 收紧）：不含 sys_config（config_value 配置明文）与 sys_tenant（租户主数据）。
+# 白名单只决定可查询表，不放开以下始终生效的护栏：敏感列（password/token/secret/config_value/
+# oper_param 等）被 schema 剔除且守卫拒绝引用/通配；字段级权限隐藏列对当前用户不可见；
+# 含 del_flag 的表自动过滤软删行（COALESCE(alias.del_flag,'0')='0'）；
+# 查询自动叠加当前用户的角色 data_scope（sys_user/sys_dept/sys_role）与 sys_data_rule 行级规则。
+allowed_tables = ["sys_user", "sys_dept", "sys_role", "sys_post", "sys_dict_type", "sys_dict_data", "sys_notice", "sys_job", "sys_logininfor", "sys_oper_log"]
 # ⚠ 表名必须是合法 SQL 标识符（字母/下划线开头，只含字母、数字、下划线）：
 #   它们会进入 `PRAGMA table_info(...)` 等无法参数化的位置。非法条目在读取时被忽略
 #   并打 WARN（收窄可查询面），管理页保存时直接 400（不留半应用配置）。

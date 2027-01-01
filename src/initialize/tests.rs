@@ -812,6 +812,13 @@ mod data_migration_fallback_lock_tests {
             "m20270101_000001_platform_only_mq",
             "ensure_tenant_role_menu_governance",
         ),
+        (
+            // b698：NL2SQL 默认表白名单收紧（旧 7 表种子 / 旧 12 表 example → 新 10 表）。
+            // 存量库不跑 Migrator::up，兜底挂在 `ensure_shared_store_tables` 内、与迁移共用
+            // `tighten_ai_allowed_tables_default()`（只改旧默认精确值，管理员自定义值不动）。
+            "m20270101_000002_ai_allowed_tables_tighten",
+            "ensure_shared_store_tables",
+        ),
     ];
 
     /// 取"非 `down()` 部分"：到 `async fn down(` 为止（找不到就整篇）。
